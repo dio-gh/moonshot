@@ -101,5 +101,11 @@ projects' source code. Those files keep the projects' notices:
   GNU LGPL 2.1 or later rather than MIT. Their complete source is here, so
   you can change them and rebuild Moonshot.exe with `build.ps1`.
 
+These adapted parts will be replaced in upcoming releases: rewritten from
+the specifications wherever the specifications allow, and reworked
+independently where they don't (MLP/TrueHD, PGS and LZO1X have no public
+specification). Each notice above will be removed once the files it covers
+have been replaced.
+
 The Wuffs base library compiled into the player keeps its MIT/Apache-2.0
 license. Full license texts: `THIRD_PARTY_NOTICES.txt`.
