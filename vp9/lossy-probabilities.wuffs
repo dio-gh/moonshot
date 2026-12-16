@@ -1,0 +1,202 @@
+// VP9 compressed-header probabilities, draft §§6.3.2–6.3.8.
+// Probability defaults and the remap table are from libvpx.
+// Copyright (c) 2010 The WebM project authors. All Rights Reserved.
+// Distributed under LICENSE-libvpx. See also PATENTS-libvpx.
+
+pri const LOSSY_DEFAULT_TX_PROBS : roarray[24] base.u8 = [
+        0, 0, 0, 0, 0, 0,
+        100, 0, 0, 66, 0, 0,
+        20, 152, 0, 15, 101, 0,
+        3, 136, 37, 5, 52, 13,
+]
+
+pub func lossy_header.tx_probability(max_tx: base.u32, context: base.u32, node: base.u32) base.u32 {
+    if (args.max_tx >= 4) or (args.context >= 2) or (args.node >= 3) or (args.node >= args.max_tx) {
+        return 0
+    }
+    if this.transform_mode == 4 {
+        return this.tx_probs[(args.max_tx * 6) + (args.context * 3) + args.node] as base.u32
+    }
+    return LOSSY_DEFAULT_TX_PROBS[(args.max_tx * 6) + (args.context * 3) + args.node] as base.u32
+}
+
+// Whether the complete working intra coefficient model for this transform
+// size differs from the defaults through current or inherited updates.
+pub func lossy_header.coefficient_updates(tx_size: base.u32) base.u32[..= 1] {
+    if args.tx_size >= 4 {
+        return 0
+    }
+    return (this.coefficient_updated >> args.tx_size) & 1
+}
+
+pri func lossy_header.read_tx_probability_updates!(src: roslice base.u8) {
+    var tx_size : base.u32[..= 4]
+    var context : base.u32[..= 2]
+    var node    : base.u32[..= 3]
+    var index   : base.u32
+
+    tx_size = 1
+    while tx_size < 4 {
+        context = 0
+        while context < 2,
+                inv tx_size < 4,
+        {
+            node = 0
+            while (node < tx_size) and (node < 3),
+                    inv tx_size < 4,
+                    inv context < 2,
+            {
+                index = (tx_size * 6) + (context * 3) + node
+                this.tx_probs[index] = this.bools.diff_update_probability!(src: args.src, prior: this.tx_probs[index])
+                node += 1
+            }
+            context += 1
+        }
+        tx_size += 1
+    }
+}
+
+pri func lossy_header.read_coefficient_probability_updates!(src: roslice base.u8, tx_size: base.u32[..= 3]) base.u32[..= 1] {
+    var plane         : base.u32[..= 2]
+    var band          : base.u32[..= 6]
+    var context       : base.u32[..= 6]
+    var context_count : base.u32[..= 6]
+    var node          : base.u32[..= 3]
+    var model_index   : base.u32
+    var probability   : base.u8
+    var updated       : base.u32[..= 1]
+
+    while plane < 2 {
+        band = 0
+        while band < 6,
+                inv plane < 2,
+        {
+            context_count = 6
+            if band == 0 {
+                context_count = 3
+            }
+            context = 0
+            while (context < context_count) and (context < 6),
+                    inv plane < 2,
+                    inv band < 6,
+            {
+                node = 0
+                while node < 3,
+                        inv plane < 2,
+                        inv band < 6,
+                        inv context < 6,
+                {
+                    model_index = (((args.tx_size * 2) + plane) * 108) + (band * 18) + (context * 3) + node
+                    probability = this.bools.diff_update_probability!(src: args.src,
+                            prior: this.coefficient_probs[model_index])
+                    this.coefficient_probs[model_index] = probability
+                    if probability <> LOSSY_INTRA_PROBS[args.tx_size][plane][band][context][node] {
+                        updated = 1
+                    }
+                    node += 1
+                }
+                context += 1
+            }
+            band += 1
+        }
+
+        // The wire order is plane, reference type, band, context, node.
+        // The intra model for each plane is followed by 99 inter entries.
+        this.read_inter_coefficient_probability_updates!(src: args.src, tx_size: args.tx_size, plane: plane)
+        plane += 1
+    }
+    return updated
+}
+
+pri func bool_reader.diff_update_probability!(src: roslice base.u8, prior: base.u8) base.u8 {
+    var bit    : base.u32[..= 1]
+    var delta  : base.u32[..= 254]
+    var mapped : base.u32[..= 254]
+    var center : base.u32[..= 254]
+    var value  : base.u32[..= 254]
+
+    bit = this.read!(src: args.src, probability: 252)
+    if bit == 0 {
+        return args.prior
+    }
+    delta = this.read_probability_delta!(src: args.src)
+    mapped = VP9_INV_PROBABILITY_MAP[delta] as base.u32
+    center = (args.prior as base.u32) ~sat- 1
+    if center < 128 {
+        value = this.inverse_recenter_probability(value: mapped, center: center)
+        return (value + 1) as base.u8
+    }
+    value = this.inverse_recenter_probability(value: mapped, center: (254 ~sat- center) & 127)
+    return (255 - value) as base.u8
+}
+
+pri func bool_reader.read_probability_delta!(src: roslice base.u8) base.u32[..= 254] {
+    var bit   : base.u32[..= 1]
+    var value : base.u32[..= 127]
+
+    bit = this.read!(src: args.src, probability: 128)
+    if bit == 0 {
+        value = this.read_probability_literal!(src: args.src, n: 4)
+        return value & 15
+    }
+    bit = this.read!(src: args.src, probability: 128)
+    if bit == 0 {
+        value = this.read_probability_literal!(src: args.src, n: 4)
+        return 16 + (value & 15)
+    }
+    bit = this.read!(src: args.src, probability: 128)
+    if bit == 0 {
+        value = this.read_probability_literal!(src: args.src, n: 5)
+        return 32 + (value & 31)
+    }
+
+    value = this.read_probability_literal!(src: args.src, n: 7)
+    if value < 65 {
+        return 64 + value
+    }
+    bit = this.read!(src: args.src, probability: 128)
+    return ((value << 1) ~sat- 1) + bit
+}
+
+pri func bool_reader.read_probability_literal!(src: roslice base.u8, n: base.u32[..= 7]) base.u32[..= 127] {
+    var i     : base.u32[..= 7]
+    var value : base.u32[..= 127]
+    var bit   : base.u32[..= 1]
+
+    while (i < args.n) and (i < 7) {
+        bit = this.read!(src: args.src, probability: 128)
+        value = ((value & 63) << 1) | bit
+        i += 1
+    }
+    return value
+}
+
+pri func bool_reader.inverse_recenter_probability(value: base.u32[..= 254], center: base.u32[..= 127]) base.u32[..= 254] {
+    if args.value > (2 * args.center) {
+        return args.value
+    }
+    if (args.value & 1) <> 0 {
+        return args.center ~sat- ((args.value + 1) >> 1)
+    }
+    return args.center + (args.value >> 1)
+}
+
+pri const VP9_INV_PROBABILITY_MAP : roarray[255] base.u8[..= 254] = [
+        7, 20, 33, 46, 59, 72, 85, 98, 111, 124, 137, 150, 163, 176, 189,
+        202, 215, 228, 241, 254, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11,
+        12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27,
+        28, 29, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+        44, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60,
+        61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 73, 74, 75, 76,
+        77, 78, 79, 80, 81, 82, 83, 84, 86, 87, 88, 89, 90, 91, 92,
+        93, 94, 95, 96, 97, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108,
+        109, 110, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 125,
+        126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 138, 139, 140, 141,
+        142, 143, 144, 145, 146, 147, 148, 149, 151, 152, 153, 154, 155, 156, 157,
+        158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173,
+        174, 175, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 190,
+        191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 203, 204, 205, 206,
+        207, 208, 209, 210, 211, 212, 213, 214, 216, 217, 218, 219, 220, 221, 222,
+        223, 224, 225, 226, 227, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238,
+        239, 240, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 253,
+]

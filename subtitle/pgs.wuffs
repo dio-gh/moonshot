@@ -1,0 +1,1132 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Follows FFmpeg's PGS subtitle decoder (libavcodec/pgssubdec.c).
+// FFmpeg is copyright the FFmpeg developers and licensed under the GNU
+// LGPL 2.1 or later; see THIRD_PARTY_NOTICES.txt.
+// HDMV Presentation Graphic Stream (PGS, Blu-ray bitmap subtitles) decoder.
+//
+// This follows FFmpeg 9.0.1's libavcodec/pgssubdec.c with its default
+// options (no AV_EF_EXPLODE, forced_subs_only off) bit for bit, including how
+// it handles damaged data: most errors only skip the segment (or leave one
+// rectangle empty) and decoding goes on with the next segment, as FFmpeg
+// does. Segment types: PCS 0x16, WDS 0x17 (ignored), PDS 0x14, ODS 0x15 and
+// END 0x80. The one deliberate difference: composition object cropping (see
+// below), which FFmpeg parses but ignores.
+//
+// ---- Object cropping (adjudicated; FFmpeg's behaviour is the defect)
+//
+// A PCS composition object is object_id_ref u16, window_id_ref u8, a flags
+// byte (0x80 object_cropped_flag, 0x40 forced_on_flag), x u16, y u16, then,
+// only when cropped, object_cropping_horizontal_position,
+// _vertical_position, _width and _height (u16 each).
+//
+//   - Format: the Blu-ray PG semantics as published in Panasonic's patents
+//     (e.g. US 8,490,017 B2): the cropping rectangle "defines the region, of
+//     the graphics object to be cropped", is addressed in a coordinate
+//     system with its origin at the top left of the graphics object (not the
+//     screen), and the cropped part is rendered with its top left pixel at
+//     the composition object's x, y. Cropping is how PG/IG streams do
+//     Scroll, Wipe-In/Out and Cut-In/Out over one stored object.
+//   - libbluray (the reference Blu-ray library): pg_decode.c
+//     pg_decode_composition_object reads crop_flag and the four 16-bit crop
+//     fields; graphics_controller.c _render_composition_object applies
+//     them with rle.c rle_crop_object (overlay at cobj->x, cobj->y, size
+//     crop_w x crop_h). It does not validate the rectangle against the
+//     object (rle_crop_object trusts the data).
+//   - FFmpeg 9.0.1 pgssubdec.c parse_presentation_segment reads the crop
+//     fields and never uses them ("@todo TODO: Implement cropping" on
+//     display_end_segment); a 2023 patch to implement it (ffmpeg-devel,
+//     "libavcodec/pgssubdec: Implement cropping") was never applied. mpv
+//     (sd_lavc.c) and VLC (modules/codec/avcodec/subtitle.c) decode PGS
+//     tracks through libavcodec and inherit the defect; VLC's Blu-ray disc
+//     path gets overlays already cropped by libbluray.
+//
+// So when the flag is set, rectangle i is the crop rectangle of the object,
+// intersected with the object (a sensible, memory-safe reading of a
+// rectangle that a conforming stream keeps inside the object; libbluray
+// would read out of range), placed at the composition object's x, y. A crop
+// with no overlap (zero width or height, or starting past the object's
+// right or bottom edge) gives an empty rectangle (width and height 0) at x,
+// y. The object must still decode completely, as in FFmpeg, or the
+// rectangle is empty. Streams without the flag decode exactly as in FFmpeg;
+// set_ignore_cropping!(true) gives FFmpeg's output for all streams.
+//
+// ---- Memory model
+//
+// Wuffs code cannot allocate and a Wuffs struct cannot keep a slice, so the
+// object bitmaps (RLE data) live in an arena that the C caller allocates and
+// passes, unchanged, to every decode! and render_rgba! call. The decoder only
+// records offsets into it. The arena holds the RLE bytes received so far for
+// every object defined in the current epoch (at most 64; room is taken as
+// fragments arrive, not from the declared object length) plus a copy of the
+// RLE data of each rectangle of the last display set (so that later segments
+// cannot change a display set that was already output). It is compacted
+// when needed. PGS_DECODER_ARENA_SIZE (4 MiB) holds anything a Blu-ray
+// stream may carry (the HDMV decoder model has a 1 MiB coded object buffer).
+// When the arena is too small, decode! fails with "#pgs: arena too small"
+// and drops the rest of the packet, like FFmpeg on ENOMEM, where FFmpeg
+// would instead have allocated more.
+//
+// The arena's contents must not be changed by the caller between calls. Its
+// length may grow between calls (copy the old contents over), not shrink.
+//
+// ---- C usage
+//
+//   wuffs_subtitle__pgs_decoder* d = wuffs_subtitle__pgs_decoder__alloc();
+//   uint8_t* arena = malloc(WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE);
+//   wuffs_base__slice_u8 a =
+//       wuffs_base__make_slice_u8(arena, WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE);
+//   for each Matroska S_HDMV/PGS block (or merged .sup display set) {
+//     wuffs_base__status s = wuffs_subtitle__pgs_decoder__decode(
+//         d, wuffs_base__make_slice_u8(block, block_len), a);
+//     // s may be an error ("#pgs: ..."): the block was damaged. The decoder
+//     // still holds FFmpeg's state and a display set may still be ready.
+//     if (wuffs_subtitle__pgs_decoder__display_set_ready(d)) {
+//       uint32_t n = wuffs_subtitle__pgs_decoder__rect_count(d);  // 0: clear
+//       for (uint32_t i = 0; i < n; i++) {
+//         uint32_t w = ..._rect_width(d, i), h = ..._rect_height(d, i);
+//         if (!w || !h) continue;  // an empty rect (damaged or missing object)
+//         uint8_t* rgba = malloc((size_t)w * h * 4);
+//         ..._render_rgba(d, i, wuffs_base__make_slice_u8(rgba, w * h * 4), a);
+//         // draw rgba (straight alpha) at ..._rect_x(d, i), ..._rect_y(d, i)
+//       }
+//     }
+//   }
+
+pub status "#pgs: arena too small"
+pub status "#pgs: bad argument"
+pub status "#pgs: duplicate display segment"
+pub status "#pgs: insufficient RLE data"
+pub status "#pgs: invalid bitmap dimensions"
+pub status "#pgs: invalid object data length"
+pub status "#pgs: invalid object id"
+pub status "#pgs: invalid palette id"
+pub status "#pgs: invalid presentation"
+pub status "#pgs: invalid segment"
+pub status "#pgs: invalid video size"
+pub status "#pgs: too many objects"
+pub status "#pgs: too many palettes"
+pub status "#pgs: truncated packet"
+pub status "#pgs: unknown segment type"
+
+// The recommended arena length in bytes.
+pub const PGS_DECODER_ARENA_SIZE : base.u32 = 0x40_0000
+
+// Arena regions: 0 to 63 hold objects (in FFmpeg's object array order), 64
+// and 65 the RLE copies of the output rectangles.
+pri const PGS_REGIONS : base.u32 = 66
+
+pub struct pgs_decoder?(
+    video_w : base.u32,
+    video_h : base.u32,
+
+    // The presentation (composition) of the last PCS.
+    pres_palette_id : base.u32,
+    pres_object_count : base.u32,
+    pres_obj_id : array[2] base.u32,
+    pres_obj_flags : array[2] base.u32,
+    pres_obj_x : array[2] base.u32,
+    pres_obj_y : array[2] base.u32,
+    pres_crop_x : array[2] base.u32,
+    pres_crop_y : array[2] base.u32,
+    pres_crop_w : array[2] base.u32,
+    pres_crop_h : array[2] base.u32,
+
+    // 1: ignore the crop like FFmpeg (set_ignore_cropping!).
+    ignore_cropping : base.u32,
+
+    // The objects of the epoch.
+    obj_count : base.u32,
+    obj_id : array[64] base.u32,
+    obj_w : array[64] base.u32,
+    obj_h : array[64] base.u32,
+    obj_has_rle : array[64] base.u8,
+    obj_data_len : array[64] base.u64,
+    obj_remaining : array[64] base.u64,
+
+    // Arena regions.
+    reg_live : array[66] base.u8,
+    reg_off : array[66] base.u64,
+    reg_cap : array[66] base.u64,
+    reg_moved : array[66] base.u8,
+
+    // The palettes of the epoch: 8 slots of 256 ARGB values. A slot keeps
+    // its old colours when a later epoch reuses it, as in FFmpeg.
+    pal_count : base.u32,
+    pal_id : array[8] base.u32,
+    clut : array[2048] base.u32,
+
+    // The output of the last display set.
+    got : base.u32,
+    ready : base.u32,
+    out_count : base.u32,
+    out_x : array[2] base.u32,
+    out_y : array[2] base.u32,
+    out_w : array[2] base.u32,
+    out_h : array[2] base.u32,
+    // The rectangle's object size and its offset in the object (the crop).
+    out_obj_w : array[2] base.u32,
+    out_obj_h : array[2] base.u32,
+    out_crop_x : array[2] base.u32,
+    out_crop_y : array[2] base.u32,
+    out_forced : array[2] base.u32,
+    out_rgba : array[256] base.u32,
+)
+
+// ---------------- Public API
+
+// Decode one packet: one or more whole segments (type u8, length u16be,
+// payload), without the 13-byte "PG" headers of a .sup file. This is what a
+// Matroska S_HDMV/PGS block holds; FFmpeg's pgs_frame_merge puts one display
+// set (PCS ... END) in each block, but any split works. The return value is
+// the first error met, if any; decoding goes on after errors exactly as
+// pgssubdec.c does, so the next call always works.
+pub func pgs_decoder.decode!(src: roslice base.u8, arena: slice base.u8) base.status {
+    var pos : base.u64
+    var end : base.u64
+    var kind : base.u32
+    var length : base.u64
+    var result : base.status
+    var first : base.status
+
+    this.ready = 0
+    this.got = 0
+    end = args.src.length()
+    if end == 0 {
+        return ok
+    }
+    if end < 3 {
+        return "#pgs: truncated packet"
+    }
+    while pos < end {
+        kind = this.peek_u8(src: args.src, pos: pos)
+        length = this.peek_u16be(src: args.src, pos: pos ~sat+ 1) as base.u64
+        pos ~sat+= 3
+        if (kind <> 0x80) and ((pos > end) or (length > (end ~mod- pos))) {
+            break
+        }
+        result = ok
+        if kind == 0x14 {
+            result = this.do_pds!(src: args.src, pos: pos, length: length)
+        } else if kind == 0x15 {
+            result = this.do_ods!(src: args.src, pos: pos, length: length, arena: args.arena)
+        } else if kind == 0x16 {
+            result = this.do_pcs!(src: args.src, pos: pos, length: length)
+        } else if kind == 0x17 {
+            // The WDS carries nothing FFmpeg uses.
+        } else if kind == 0x80 {
+            if this.got <> 0 {
+                result = "#pgs: duplicate display segment"
+            } else {
+                result = this.do_end!(arena: args.arena)
+            }
+        } else {
+            result = "#pgs: unknown segment type"
+        }
+        if not result.is_ok() {
+            if first.is_ok() {
+                first = result
+            }
+            // FFmpeg gives up on the packet (and any display set in it) only
+            // on ENOMEM; these two are our counterparts.
+            if (result == "#pgs: arena too small") or
+                    (result == "#pgs: invalid object data length") {
+                return result
+            }
+        }
+        pos ~sat+= length
+    }
+    this.ready = this.got
+    return first
+}
+
+// 1 when the last decode! call completed a display set (an END segment that
+// FFmpeg would output as a subtitle), else 0. The rect_* functions and
+// render_rgba! describe that display set.
+pub func pgs_decoder.display_set_ready() base.u32 {
+    return this.ready
+}
+
+// Optional, before the first decode!: the size that FFmpeg's decoder context
+// starts with (AVCodecContext width and height, which libavformat probes
+// from the stream's first PCS). It only matters for segments that come
+// before the first PCS; the default is 0 x 0, like a fresh AVCodecContext.
+pub func pgs_decoder.set_video_size!(width: base.u32, height: base.u32) {
+    this.video_w = args.width
+    this.video_h = args.height
+}
+
+// Optional: with ignore true, composition object cropping is ignored and
+// every rectangle is the whole object, exactly as FFmpeg's pgssubdec.c
+// outputs it (for differential tests; see "Object cropping" above). It
+// takes effect from the next display set. The default (false) applies the
+// crop as the format specifies.
+pub func pgs_decoder.set_ignore_cropping!(ignore: base.bool) {
+    if args.ignore {
+        this.ignore_cropping = 1
+    } else {
+        this.ignore_cropping = 0
+    }
+}
+
+// The video size from the last PCS (0 when it was invalid or none came yet).
+pub func pgs_decoder.video_width() base.u32 {
+    return this.video_w
+}
+
+pub func pgs_decoder.video_height() base.u32 {
+    return this.video_h
+}
+
+// The number of rectangles (0 to 2) of the display set; 0 clears the screen.
+// A rectangle can be empty (width and height 0) when its object is missing
+// or damaged, as in FFmpeg, or when its crop rectangle misses the object.
+// rect_x and rect_y are the composition object's position; rect_width and
+// rect_height the size of the (cropped) image drawn there.
+pub func pgs_decoder.rect_count() base.u32 {
+    return this.out_count
+}
+
+pub func pgs_decoder.rect_x(i: base.u32) base.u32 {
+    if args.i < 2 {
+        return this.out_x[args.i]
+    }
+    return 0
+}
+
+pub func pgs_decoder.rect_y(i: base.u32) base.u32 {
+    if args.i < 2 {
+        return this.out_y[args.i]
+    }
+    return 0
+}
+
+pub func pgs_decoder.rect_width(i: base.u32) base.u32 {
+    if args.i < 2 {
+        return this.out_w[args.i]
+    }
+    return 0
+}
+
+pub func pgs_decoder.rect_height(i: base.u32) base.u32 {
+    if args.i < 2 {
+        return this.out_h[args.i]
+    }
+    return 0
+}
+
+// 1 when the composition object is forced (flag 0x40), else 0.
+pub func pgs_decoder.rect_forced(i: base.u32) base.u32 {
+    if args.i < 2 {
+        return this.out_forced[args.i]
+    }
+    return 0
+}
+
+// The display set's palette entry as FFmpeg's ARGB value (a << 24 | r << 16
+// | g << 8 | b). Both rectangles of a display set share the palette.
+pub func pgs_decoder.palette_argb(index: base.u32) base.u32 {
+    var v : base.u32
+    if args.index < 256 {
+        v = this.out_rgba[args.index]
+        return (v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF)
+    }
+    return 0
+}
+
+// Write rectangle i as straight-alpha RGBA, 4 bytes per pixel, rows of
+// rect_width * 4 bytes, the colours of FFmpeg's palette. dst must hold
+// rect_width * rect_height * 4 bytes. arena is the one given to decode!.
+pub func pgs_decoder.render_rgba!(i: base.u32, dst: slice base.u8, arena: slice base.u8) base.status {
+    var w : base.u32
+    var h : base.u32
+    var obj_w : base.u32
+    var obj_h : base.u32
+    var crop_x : base.u32
+    var crop_y : base.u32
+    var off : base.u64
+    var len : base.u64
+    var ok_rle : base.bool
+    var data : roslice base.u8
+
+    if (args.i >= this.out_count) or (args.i >= 2) {
+        return "#pgs: bad argument"
+    }
+    w = this.out_w[args.i]
+    h = this.out_h[args.i]
+    if (w == 0) or (h == 0) {
+        return ok
+    }
+    obj_w = this.out_obj_w[args.i]
+    obj_h = this.out_obj_h[args.i]
+    crop_x = this.out_crop_x[args.i]
+    crop_y = this.out_crop_y[args.i]
+    if (((w & 0xFFFF) as base.u64) * ((h & 0xFFFF) as base.u64) * 4) > args.dst.length() {
+        return "#pgs: bad argument"
+    }
+    if args.i == 0 {
+        off = this.reg_off[64]
+        len = this.reg_cap[64]
+    } else {
+        off = this.reg_off[65]
+        len = this.reg_cap[65]
+    }
+    if off > args.arena.length() {
+        return "#pgs: bad argument"
+    }
+    data = args.arena[off ..]
+    if len > data.length() {
+        return "#pgs: bad argument"
+    }
+    ok_rle = this.rle!(src: data[.. len], w: obj_w, h: obj_h, dst: args.dst, draw: true,
+            crop_x: crop_x, crop_y: crop_y, crop_w: w, crop_h: h)
+    if not ok_rle {
+        return "#pgs: bad argument"
+    }
+    return ok
+}
+
+// ---------------- Segments
+
+// pgssubdec.c parse_presentation_segment. Fields are read at absolute packet
+// positions: like FFmpeg, a short PCS reads on into what follows it.
+pri func pgs_decoder.do_pcs!(src: roslice base.u8, pos: base.u64, length: base.u64) base.status {
+    var p : base.u64
+    var seg_end : base.u64
+    var w : base.u32
+    var h : base.u32
+    var count : base.u32
+    var flags : base.u32
+    var x : base.u32
+    var y : base.u32
+    var i : base.u32
+    var result : base.status
+
+    p = args.pos
+    seg_end = args.pos ~sat+ args.length
+    w = this.peek_u16be(src: args.src, pos: p)
+    h = this.peek_u16be(src: args.src, pos: p ~sat+ 2)
+    p ~sat+= 4
+    // ff_set_dimensions: av_image_check_size2 with AV_PIX_FMT_NONE.
+    if (w == 0) or (h == 0) or
+            (((((w as base.u64) * 8) + 1024) * ((h as base.u64) + 128)) >= 0x7FFF_FFFF) {
+        this.video_w = 0
+        this.video_h = 0
+        return "#pgs: invalid video size"
+    }
+    this.video_w = w
+    this.video_h = h
+    p ~sat+= 3  // Frame rate and composition number.
+    if (this.peek_u8(src: args.src, pos: p) >> 6) <> 0 {
+        this.flush!()
+    }
+    p ~sat+= 2  // State and palette update flag.
+    this.pres_palette_id = this.peek_u8(src: args.src, pos: p)
+    count = this.peek_u8(src: args.src, pos: p ~sat+ 1)
+    p ~sat+= 2
+    if count > 2 {
+        count = 2
+        result = "#pgs: invalid presentation"
+    }
+    this.pres_object_count = count
+    while (i < count) and (i < 2) {
+        if (p > seg_end) or ((seg_end ~mod- p) < 8) {
+            this.pres_object_count = i
+            return "#pgs: invalid presentation"
+        }
+        this.pres_obj_id[i] = this.peek_u16be(src: args.src, pos: p)
+        flags = this.peek_u8(src: args.src, pos: p ~sat+ 3)
+        this.pres_obj_flags[i] = flags
+        x = this.peek_u16be(src: args.src, pos: p ~sat+ 4)
+        y = this.peek_u16be(src: args.src, pos: p ~sat+ 6)
+        p ~sat+= 8
+        this.pres_crop_x[i] = 0
+        this.pres_crop_y[i] = 0
+        this.pres_crop_w[i] = 0
+        this.pres_crop_h[i] = 0
+        if (flags & 0x80) <> 0 {
+            // Like FFmpeg, these may read on past the segment.
+            this.pres_crop_x[i] = this.peek_u16be(src: args.src, pos: p)
+            this.pres_crop_y[i] = this.peek_u16be(src: args.src, pos: p ~sat+ 2)
+            this.pres_crop_w[i] = this.peek_u16be(src: args.src, pos: p ~sat+ 4)
+            this.pres_crop_h[i] = this.peek_u16be(src: args.src, pos: p ~sat+ 6)
+            p ~sat+= 8
+        }
+        if (x > this.video_w) or (y > this.video_h) {
+            x = 0
+            y = 0
+            if result.is_ok() {
+                result = "#pgs: invalid presentation"
+            }
+        }
+        this.pres_obj_x[i] = x
+        this.pres_obj_y[i] = y
+        i ~sat+= 1
+    }
+    return result
+}
+
+// pgssubdec.c flush_cache: forget the epoch's objects and palettes (the
+// palette slots keep their colours).
+pri func pgs_decoder.flush!() {
+    var i : base.u32
+
+    this.obj_count = 0
+    this.pal_count = 0
+    while i < 64 {
+        this.obj_has_rle[i] = 0
+        this.obj_data_len[i] = 0
+        this.obj_remaining[i] = 0
+        this.reg_live[i] = 0
+        i ~sat+= 1
+    }
+}
+
+// pgssubdec.c parse_palette_segment.
+pri func pgs_decoder.do_pds!(src: roslice base.u8, pos: base.u64, length: base.u64) base.status {
+    var id : base.u32
+    var slot : base.u32
+    var p : base.u64
+    var seg_end : base.u64
+    var index : base.u32
+    var y : base.u32
+    var cr : base.u32
+    var cb : base.u32
+    var alpha : base.u32
+    var bt709 : base.bool
+    var r : base.u32
+    var g : base.u32
+    var b : base.u32
+
+    id = this.peek_u8(src: args.src, pos: args.pos)
+    slot = 0
+    while slot < this.pal_count {
+        if slot >= 8 {
+            return "#pgs: too many palettes"
+        }
+        if this.pal_id[slot] == id {
+            break
+        }
+        slot ~sat+= 1
+    }
+    if slot >= this.pal_count {
+        if this.pal_count >= 8 {
+            return "#pgs: too many palettes"
+        }
+        slot = this.pal_count
+        this.pal_count += 1
+        this.pal_id[slot & 7] = id
+    }
+    slot &= 7
+    bt709 = (this.video_h == 0) or (this.video_h > 576)
+    p = args.pos ~sat+ 2
+    seg_end = args.pos ~sat+ args.length
+    while p < seg_end {
+        index = this.peek_u8(src: args.src, pos: p)
+        y = this.peek_u8(src: args.src, pos: p ~sat+ 1)
+        cr = this.peek_u8(src: args.src, pos: p ~sat+ 2)
+        cb = this.peek_u8(src: args.src, pos: p ~sat+ 3)
+        alpha = this.peek_u8(src: args.src, pos: p ~sat+ 4)
+        p ~sat+= 5
+        // libavutil/colorspace.h YUV_TO_RGB1_CCIR(_BT709) and
+        // YUV_TO_RGB2_CCIR, offset by 2048 << 10 to stay unsigned (an exact
+        // stand-in for C's arithmetic >> of negative ints).
+        y = y * 1192
+        if bt709 {
+            r = this.clip(v: (y + (1836 * cr) + (1843584)) >> 10)
+            g = this.clip(v: ((y + (2176384)) -
+                    ((218 * cb) + (546 * cr))) >> 10)
+            b = this.clip(v: (y + (2163 * cb) + (1801728)) >> 10)
+        } else {
+            r = this.clip(v: (y + (1634 * cr) + (1869440)) >> 10)
+            g = this.clip(v: ((y + (2236416)) -
+                    ((401 * cb) + (832 * cr))) >> 10)
+            b = this.clip(v: (y + (2066 * cb) + (1814144)) >> 10)
+        }
+        this.clut[((slot & 7) << 8) | index] = (alpha << 24) | (r << 16) | (g << 8) | b
+    }
+    return ok
+}
+
+// ff_crop_tab after the 2048 offset.
+pri func pgs_decoder.clip(v: base.u32) base.u32[..= 255] {
+    if args.v <= 2048 {
+        return 0
+    } else if args.v >= (2048 + 255) {
+        return 255
+    }
+    return (args.v ~mod- 2048) & 255
+}
+
+// pgssubdec.c parse_object_segment.
+pri func pgs_decoder.do_ods!(src: roslice base.u8, pos: base.u64, length: base.u64, arena: slice base.u8) base.status {
+    var size : base.u64
+    var id : base.u32
+    var slot : base.u32
+    var p : base.u64
+    var total : base.u64
+    var width : base.u32
+    var height : base.u32
+    var off : base.u64
+    var fits : base.bool
+
+    if args.length <= 4 {
+        return "#pgs: invalid segment"
+    }
+    size = args.length - 4
+    id = this.peek_u16be(src: args.src, pos: args.pos)
+    slot = 0
+    while slot < this.obj_count {
+        if slot >= 64 {
+            return "#pgs: too many objects"
+        }
+        if this.obj_id[slot] == id {
+            break
+        }
+        slot ~sat+= 1
+    }
+    if slot >= this.obj_count {
+        if this.obj_count >= 64 {
+            return "#pgs: too many objects"
+        }
+        slot = this.obj_count
+        this.obj_count += 1
+        this.obj_id[slot & 63] = id
+    }
+    slot &= 63
+    p = args.pos ~sat+ 4
+    if (this.peek_u8(src: args.src, pos: args.pos ~sat+ 3) & 0x80) == 0 {
+        // A later fragment: append to the object's data.
+        if size > this.obj_remaining[slot] {
+            return "#pgs: invalid segment"
+        }
+        if (this.obj_has_rle[slot] == 0) or (this.reg_live[slot] == 0) {
+            return "#pgs: invalid segment"
+        }
+        fits = this.grow!(region: slot, extra: size, arena: args.arena)
+        if not fits {
+            return "#pgs: arena too small"
+        }
+        off = this.reg_off[slot] ~sat+ this.obj_data_len[slot]
+        fits = this.copy!(dst: args.arena, dst_off: off, src: args.src, src_off: p, len: size)
+        if not fits {
+            return "#pgs: arena too small"
+        }
+        this.obj_data_len[slot] ~sat+= size
+        this.obj_remaining[slot] ~sat-= size
+        return ok
+    }
+    if size <= 7 {
+        return "#pgs: invalid segment"
+    }
+    size -= 7
+    total = (this.peek_u16be(src: args.src, pos: p) as base.u64) << 8
+    total |= this.peek_u8(src: args.src, pos: p ~sat+ 2) as base.u64
+    p ~sat+= 3
+    // FFmpeg's unsigned length - 4 wraps below 4, and then its allocation
+    // of about 4 GiB fails (ENOMEM).
+    if (total >= 4) and (size > (total ~mod- 4)) {
+        return "#pgs: invalid segment"
+    }
+    width = this.peek_u16be(src: args.src, pos: p)
+    height = this.peek_u16be(src: args.src, pos: p ~sat+ 2)
+    p ~sat+= 4
+    if (this.video_w < width) or (this.video_h < height) or (width == 0) or (height == 0) {
+        return "#pgs: invalid bitmap dimensions"
+    }
+    this.obj_w[slot] = width
+    this.obj_h[slot] = height
+    this.obj_has_rle[slot] = 0
+    this.obj_data_len[slot] = 0
+    this.obj_remaining[slot] = 0
+    if total < 4 {
+        this.reg_live[slot] = 0
+        return "#pgs: invalid object data length"
+    }
+    total -= 4
+    fits = this.place!(region: slot, size: size, arena: args.arena)
+    if not fits {
+        return "#pgs: arena too small"
+    }
+    fits = this.copy!(dst: args.arena, dst_off: this.reg_off[slot], src: args.src, src_off: p, len: size)
+    if not fits {
+        this.reg_live[slot] = 0
+        return "#pgs: arena too small"
+    }
+    this.obj_has_rle[slot] = 1
+    this.obj_data_len[slot] = size
+    this.obj_remaining[slot] = total ~mod- size
+    return ok
+}
+
+// pgssubdec.c display_end_segment: build the display set's rectangles.
+pri func pgs_decoder.do_end!(arena: slice base.u8) base.status {
+    var slot : base.u32
+    var i : base.u32
+    var j : base.u32
+    var id : base.u32
+    var v : base.u32
+    var len : base.u64
+    var dst_off : base.u64
+    var data : roslice base.u8
+    var ok_rle : base.bool
+    var result : base.status
+    var ow : base.u32
+    var oh : base.u32
+    var cx : base.u32
+    var cy : base.u32
+    var cx_end : base.u32
+    var cy_end : base.u32
+
+    if this.pres_object_count == 0 {
+        this.out_count = 0
+        this.reg_live[64] = 0
+        this.reg_live[65] = 0
+        this.got = 1
+        return ok
+    }
+    slot = 0
+    while slot < this.pal_count {
+        if slot >= 8 {
+            return "#pgs: invalid palette id"
+        }
+        if this.pal_id[slot] == this.pres_palette_id {
+            break
+        }
+        slot ~sat+= 1
+    }
+    if (slot >= this.pal_count) or (slot >= 8) {
+        return "#pgs: invalid palette id"
+    }
+    j = 0
+    while j < 256 {
+        v = this.clut[((slot & 7) << 8) | (j & 255)]
+        this.out_rgba[j] = (v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF)
+        j ~sat+= 1
+    }
+    this.out_count = this.pres_object_count
+    this.reg_live[64] = 0
+    this.reg_live[65] = 0
+    i = 0
+    while i < 2 {
+        this.out_x[i] = 0
+        this.out_y[i] = 0
+        this.out_w[i] = 0
+        this.out_h[i] = 0
+        this.out_obj_w[i] = 0
+        this.out_obj_h[i] = 0
+        this.out_crop_x[i] = 0
+        this.out_crop_y[i] = 0
+        this.out_forced[i] = 0
+        i ~sat+= 1
+    }
+    i = 0
+    while (i < this.pres_object_count) and (i < 2) {
+        id = this.pres_obj_id[i]
+        slot = 0
+        while (slot < this.obj_count) and (slot < 64),
+                inv i < 2,
+        {
+            if this.obj_id[slot] == id {
+                break
+            }
+            slot ~sat+= 1
+        }
+        if (slot >= this.obj_count) or (slot >= 64) {
+            // Missing object: an empty rectangle at (0, 0).
+            if result.is_ok() {
+                result = "#pgs: invalid object id"
+            }
+            i ~sat+= 1
+            continue
+        }
+        if (this.pres_obj_flags[i] & 0x40) <> 0 {
+            this.out_forced[i] = 1
+        }
+        this.out_x[i] = this.pres_obj_x[i]
+        this.out_y[i] = this.pres_obj_y[i]
+        if this.obj_has_rle[slot] == 0 {
+            i ~sat+= 1
+            continue
+        }
+        // Copy the RLE data so that later segments cannot change it.
+        len = this.obj_data_len[slot]
+        ok_rle = this.place!(region: 64 + i, size: len, arena: args.arena)
+        if not ok_rle {
+            return "#pgs: arena too small"
+        }
+        // place! may have moved the object.
+        dst_off = this.reg_off[64 + i]
+        ok_rle = this.copy!(dst: args.arena, dst_off: dst_off, src: args.arena,
+                src_off: this.reg_off[slot], len: len)
+        if (not ok_rle) or (dst_off > args.arena.length()) {
+            return "#pgs: arena too small"
+        }
+        data = args.arena[dst_off ..]
+        if len > data.length() {
+            return "#pgs: arena too small"
+        }
+        ok_rle = this.rle!(src: data[.. len],
+                w: this.obj_w[slot], h: this.obj_h[slot], dst: args.arena[.. 0], draw: false,
+                crop_x: 0, crop_y: 0, crop_w: 0, crop_h: 0)
+        if ok_rle {
+            ow = this.obj_w[slot]
+            oh = this.obj_h[slot]
+            this.out_obj_w[i] = ow
+            this.out_obj_h[i] = oh
+            if ((this.pres_obj_flags[i] & 0x80) <> 0) and (this.ignore_cropping == 0) {
+                // The crop rectangle intersected with the object.
+                cx = this.pres_crop_x[i].min(no_more_than: ow)
+                cy = this.pres_crop_y[i].min(no_more_than: oh)
+                cx_end = this.pres_crop_x[i] ~sat+ this.pres_crop_w[i]
+                cx_end = cx_end.min(no_more_than: ow)
+                cy_end = this.pres_crop_y[i] ~sat+ this.pres_crop_h[i]
+                cy_end = cy_end.min(no_more_than: oh)
+                if (cx_end > cx) and (cy_end > cy) {
+                    this.out_crop_x[i] = cx
+                    this.out_crop_y[i] = cy
+                    ow = cx_end - cx
+                    oh = cy_end - cy
+                } else {
+                    ow = 0
+                    oh = 0
+                }
+            }
+            this.out_w[i] = ow
+            this.out_h[i] = oh
+        } else if result.is_ok() {
+            result = "#pgs: insufficient RLE data"
+        }
+        i ~sat+= 1
+    }
+    this.got = 1
+    return result
+}
+
+// pgssubdec.c decode_rle. Bytes read past the data are 0, as in FFmpeg's
+// zeroed padding. It returns whether the data covered all w * h pixels.
+// With draw, write the pixels of the window crop_x, crop_y, crop_w x crop_h
+// of the w x h bitmap (which must lie inside it) as RGBA to dst (which holds
+// crop_w * crop_h * 4 bytes). Like FFmpeg, pixels are counted over the whole
+// bitmap, so pixel k is at (k % w, k / w) whatever the line ends say.
+pri func pgs_decoder.rle!(src: roslice base.u8, w: base.u32, h: base.u32, dst: slice base.u8, draw: base.bool, crop_x: base.u32, crop_y: base.u32, crop_w: base.u32, crop_h: base.u32) base.bool {
+    var pos : base.u64
+    var n : base.u64
+    var total : base.u64
+    var count : base.u64
+    var lines : base.u32
+    var color : base.u32
+    var flags : base.u32
+    var run : base.u64
+    var rgba : base.u32
+    var q : base.u64
+    var q_end : base.u64
+    var d : slice base.u8
+    var w64 : base.u64
+    var win_x : base.u64
+    var win_y : base.u64
+    var win_x_end : base.u64
+    var win_y_end : base.u64
+    var win_w : base.u64
+    var row : base.u64
+    var row_start : base.u64
+    var row_end : base.u64
+    var k : base.u64
+    var k_end : base.u64
+    var seg_end : base.u64
+    var a : base.u64
+    var b : base.u64
+
+    n = args.src.length()
+    total = (args.w as base.u64) * (args.h as base.u64)
+    w64 = args.w as base.u64
+    win_x = args.crop_x as base.u64
+    win_y = args.crop_y as base.u64
+    win_w = args.crop_w as base.u64
+    win_x_end = win_x + win_w
+    win_y_end = win_y + (args.crop_h as base.u64)
+    while (pos < n) and (lines < args.h) {
+        color = this.peek_u8(src: args.src, pos: pos)
+        pos ~sat+= 1
+        run = 1
+        if color == 0 {
+            flags = this.peek_u8(src: args.src, pos: pos)
+            pos ~sat+= 1
+            run = (flags & 0x3F) as base.u64
+            if (flags & 0x40) <> 0 {
+                run = (run << 8) | (this.peek_u8(src: args.src, pos: pos) as base.u64)
+                pos ~sat+= 1
+            }
+            if (flags & 0x80) <> 0 {
+                color = this.peek_u8(src: args.src, pos: pos)
+                pos ~sat+= 1
+            }
+        }
+        if (run > 0) and (run <= total) and (count <= (total ~mod- run)) {
+            if args.draw {
+                rgba = this.out_rgba[color & 255]
+                // Split the run at line ends (row, row_start: the line of
+                // pixel count) and draw the part of each in the window.
+                k = count
+                k_end = count ~mod+ run
+                while k < k_end {
+                    row_end = row_start ~sat+ w64
+                    seg_end = k_end.min(no_more_than: row_end)
+                    if seg_end <= k {
+                        break  // Cannot happen: row_start <= k < row_end.
+                    }
+                    if (row >= win_y) and (row < win_y_end) {
+                        a = k ~mod- row_start
+                        a = a.max(no_less_than: win_x)
+                        b = seg_end ~mod- row_start
+                        b = b.min(no_more_than: win_x_end)
+                        if a < b {
+                            q = (((row ~mod- win_y) ~mod* win_w) ~mod+ (a ~mod- win_x)) ~mod* 4
+                            q_end = q ~mod+ ((b ~mod- a) ~mod* 4)
+                            if q_end <= args.dst.length() {
+                                while q < q_end {
+                                    if q > args.dst.length() {
+                                        break
+                                    }
+                                    d = args.dst[q ..]
+                                    if d.length() < 4 {
+                                        break
+                                    }
+                                    d.poke_u32le!(a: rgba)
+                                    q ~sat+= 4
+                                }
+                            }
+                        }
+                    }
+                    if seg_end >= row_end {
+                        row ~sat+= 1
+                        row_start = row_end
+                    }
+                    k = seg_end
+                }
+            }
+            count ~sat+= run
+        } else if run == 0 {
+            lines ~sat+= 1
+        }
+    }
+    return count >= total
+}
+
+// ---------------- Arena
+//
+// Each live region holds exactly the bytes received so far, so the arena
+// needs room for the data actually sent, not for declared lengths.
+
+// The end of the highest live region.
+pri func pgs_decoder.top() base.u64 {
+    var k : base.u32
+    var top : base.u64
+
+    while k < 66 {
+        if this.reg_live[k] <> 0 {
+            top = top.max(no_less_than: this.reg_off[k] ~sat+ this.reg_cap[k])
+        }
+        k ~sat+= 1
+    }
+    return top
+}
+
+// Move the live regions down to the start of the arena, lowest offset first,
+// and return the new top.
+pri func pgs_decoder.compact!(arena: slice base.u8) base.u64 {
+    var k : base.u32
+    var best : base.u32
+    var top : base.u64
+    var have : base.u64
+    var off : base.u64
+    var cap : base.u64
+    var moved : base.bool
+
+    have = args.arena.length()
+    while k < 66 {
+        this.reg_moved[k] = 0
+        k ~sat+= 1
+    }
+    while true {
+        best = 66
+        k = 0
+        while k < 66 {
+            if (this.reg_live[k] <> 0) and (this.reg_moved[k] == 0) {
+                if best >= 66 {
+                    best = k
+                } else if this.reg_off[k] < this.reg_off[best] {
+                    best = k
+                }
+            }
+            k ~sat+= 1
+        }
+        if best >= 66 {
+            break
+        }
+        this.reg_moved[best] = 1
+        off = this.reg_off[best]
+        cap = this.reg_cap[best]
+        if off <> top {
+            moved = this.copy!(dst: args.arena, dst_off: top, src: args.arena, src_off: off, len: cap)
+            if not moved {
+                // Corrupt bookkeeping (cannot happen): drop the region.
+                this.reg_live[best] = 0
+                continue
+            }
+            this.reg_off[best] = top
+        }
+        top ~sat+= cap
+    }
+    if top > have {
+        return have
+    }
+    return top
+}
+
+// Give region a fresh block of size bytes (its old contents are dropped). It
+// returns false when the arena is too small.
+pri func pgs_decoder.place!(region: base.u32, size: base.u64, arena: slice base.u8) base.bool {
+    var r : base.u32
+    var top : base.u64
+    var have : base.u64
+
+    r = args.region
+    if r >= 66 {
+        return false
+    }
+    this.reg_live[r] = 0
+    have = args.arena.length()
+    top = this.top()
+    if (top > have) or (args.size > (have ~mod- top)) {
+        top = this.compact!(arena: args.arena)
+        if args.size > (have ~mod- top) {
+            return false
+        }
+    }
+    if r >= 66 {
+        return false
+    }
+    this.reg_off[r] = top
+    this.reg_cap[r] = args.size
+    this.reg_live[r] = 1
+    return true
+}
+
+// Make live region room for extra more bytes after its contents, moving it
+// to the top of the arena if needed. It returns false when the arena is too
+// small (the region is then unchanged, though perhaps moved).
+pri func pgs_decoder.grow!(region: base.u32, extra: base.u64, arena: slice base.u8) base.bool {
+    var r : base.u32
+    var top : base.u64
+    var have : base.u64
+    var off : base.u64
+    var cap : base.u64
+    var need : base.u64
+    var moved : base.bool
+    var pass : base.u32
+
+    r = args.region
+    if r >= 66 {
+        return false
+    }
+    if this.reg_live[r] == 0 {
+        return false
+    }
+    have = args.arena.length()
+    while pass < 2 {
+        if r >= 66 {
+            return false
+        }
+        if pass == 1 {
+            top = this.compact!(arena: args.arena)
+        } else {
+            top = this.top()
+        }
+        if r >= 66 {
+            return false
+        }
+        off = this.reg_off[r]
+        cap = this.reg_cap[r]
+        need = cap ~sat+ args.extra
+        if ((off ~sat+ cap) == top) and (off <= have) and (need <= (have ~mod- off)) {
+            // The region is the highest one: extend it in place.
+            this.reg_cap[r] = need
+            return true
+        }
+        if (top <= have) and (need <= (have ~mod- top)) {
+            // Move it up to the free tail.
+            moved = this.copy!(dst: args.arena, dst_off: top, src: args.arena, src_off: off, len: cap)
+            if not moved {
+                return false
+            }
+            if r >= 66 {
+                return false
+            }
+            this.reg_off[r] = top
+            this.reg_cap[r] = need
+            return true
+        }
+        if (pass == 1) and (top <= have) and (cap <= (have ~mod- top)) {
+            // Move it to the end, close the gap it leaves, then extend it.
+            moved = this.copy!(dst: args.arena, dst_off: top, src: args.arena, src_off: off, len: cap)
+            if not moved {
+                return false
+            }
+            if r >= 66 {
+                return false
+            }
+            this.reg_off[r] = top
+            top = this.compact!(arena: args.arena)
+            if r >= 66 {
+                return false
+            }
+            off = this.reg_off[r]
+            if ((off ~sat+ cap) == top) and (off <= have) and (need <= (have ~mod- off)) {
+                this.reg_cap[r] = need
+                return true
+            }
+            return false
+        }
+        pass += 1
+    }
+    return false
+}
+
+// ---------------- Bytes
+
+// Copy len bytes from src[src_off ..] to dst[dst_off ..] (memmove), or
+// return false when either range is out of bounds.
+pri func pgs_decoder.copy!(dst: slice base.u8, dst_off: base.u64, src: roslice base.u8, src_off: base.u64, len: base.u64) base.bool {
+    var d : slice base.u8
+    var s : roslice base.u8
+
+    if args.dst_off > args.dst.length() {
+        return false
+    }
+    d = args.dst[args.dst_off ..]
+    if args.src_off > args.src.length() {
+        return false
+    }
+    s = args.src[args.src_off ..]
+    if args.len > d.length() {
+        return false
+    }
+    if args.len > s.length() {
+        return false
+    }
+    d.copy_from_slice!(s: s[.. args.len])
+    return true
+}
+
+// The byte at pos, or 0 past the end (FFmpeg's zeroed packet padding).
+pri func pgs_decoder.peek_u8(src: roslice base.u8, pos: base.u64) base.u32[..= 255] {
+    if args.pos < args.src.length() {
+        return args.src[args.pos] as base.u32
+    }
+    return 0
+}
+
+pri func pgs_decoder.peek_u16be(src: roslice base.u8, pos: base.u64) base.u32[..= 0xFFFF] {
+    return (this.peek_u8(src: args.src, pos: args.pos) << 8) |
+            this.peek_u8(src: args.src, pos: args.pos ~sat+ 1)
+}

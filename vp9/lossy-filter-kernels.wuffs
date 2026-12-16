@@ -1,0 +1,254 @@
+// VP9 8-bit loop-filter kernels, draft v0.7 section 8.8.3.
+// Based on libvpx v1.15.2 vpx_dsp/loopfilter.c.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+// Apply a 4-, 8- or 16-sample filter along eight pixels of one edge.
+// offset names q0 of the first pixel. step crosses the edge and run_step
+// goes along it. The caller handles the plane and edge geometry.
+pri func lossy_filter.filter_run!(dst: slice base.u8, offset: base.u64, step: base.u32[..= 8192], run_step: base.u32[..= 8192], count: base.u32[..= 16]) base.status {
+    var status : base.status
+    var window : base.u32[..= 16]
+    var before : base.u64
+    var start  : base.u64
+    var end    : base.u64
+
+    if this.high <> 0 {
+        status = this.filter_run_high!(dst: args.dst, offset: args.offset, step: args.step,
+                run_step: args.run_step, count: args.count)
+        return status
+    }
+    if ((args.count <> 4) and (args.count <> 8) and (args.count <> 16)) or (args.step == 0) or (args.run_step == 0) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    window = 8
+    if args.count == 16 {
+        window = 16
+    }
+    before = ((window >> 1) * args.step) as base.u64
+    if args.offset < before {
+        return "#invalid vp9 loop filter bounds"
+    }
+    start = args.offset - before
+    end = (start ~sat+ (((window ~sat- 1) * args.step) as base.u64)) ~sat+ ((7 * args.run_step) as base.u64)
+    if (end >= args.dst.length()) or (start > args.dst.length()) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    if not this.kernel_chosen {
+        choose filter_window = [filter_window_x86_sse42]
+        choose transpose_filter_words = [transpose_filter_words_x86_sse42]
+        this.kernel_chosen = true
+    }
+    status = this.filter_window!(dst: args.dst[start ..],
+            step: args.step, run_step: args.run_step, count: args.count)
+    return status
+}
+
+pri func lossy_filter.filter_window!(dst: slice base.u8, step: base.u32[..= 8192],
+        run_step: base.u32[..= 8192], count: base.u32[..= 16]) base.status,
+        choosy,
+{
+    var status : base.status
+    status = this.filter_window_scalar!(dst: args.dst, step: args.step, run_step: args.run_step, count: args.count)
+    return status
+}
+
+pri func lossy_filter.filter_window_scalar!(dst: slice base.u8, step: base.u32[..= 8192],
+        run_step: base.u32[..= 8192], count: base.u32[..= 16]) base.status {
+    var status : base.status
+    var start  : base.u64
+    var i      : base.u32
+    while i < 8 {
+        status = this.filter_one!(dst: args.dst, start: start, step: args.step, count: args.count)
+        if not status.is_ok() {
+            return status
+        }
+        start ~sat+= args.run_step as base.u64
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_filter.filter_one!(dst: slice base.u8, start: base.u64, step: base.u32[..= 8192], count: base.u32[..= 16]) base.status {
+    var read_start : base.u32[..= 4]
+    var first      : base.u32[..= 16]
+    var end        : base.u32[..= 16]
+    var i          : base.u32
+    var index      : base.u32
+    var offset     : base.u64
+    var far_offset : base.u64
+    var radius     : base.u32[..= 7]
+    var shift      : base.u32[..= 4]
+    var lower      : base.u32[..= 4]
+    var upper      : base.u32[..= 15]
+    var k          : base.u32
+    var sum        : base.u32
+    var remove     : base.u32
+    var append     : base.u32
+    var values     : array[16] base.u32[..= 255]
+    var p1         : base.u32[..= 255]
+    var p0         : base.u32[..= 255]
+    var q0         : base.u32[..= 255]
+    var q1         : base.u32[..= 255]
+    var hev        : base.bool
+    var outer_flat : base.bool
+    var change     : base.u32[..= 255]
+    var a          : base.u32[..= 31]
+    var b          : base.u32[..= 31]
+    var c          : base.u32[..= 16]
+
+    read_start = 4
+    offset = args.start
+    if args.count == 16 {
+        read_start = 0
+        offset ~sat+= (4 * args.step) as base.u64
+    }
+    // The mask and narrow filter use only p3..q3. The outer samples of a
+    // 16-tap filter are needed only when those inner samples are flat.
+    i = 4
+    while i < 12 {
+        if offset >= args.dst.length() {
+            return "#invalid vp9 loop filter bounds"
+        }
+        this.taps[i] = args.dst[offset] as base.u32
+        offset ~sat+= args.step as base.u64
+        i += 1
+    }
+    if not this.should_filter() {
+        return ok
+    }
+
+    if (args.count >= 8) and this.is_flat(first: 4, end: 12) {
+        lower = 4
+        upper = 11
+        radius = 3
+        shift = 3
+        if args.count == 16 {
+            outer_flat = true
+            i = 0
+            offset = args.start
+            far_offset = args.start ~sat+ ((12 * args.step) as base.u64)
+            while outer_flat and (i < 4) {
+                if (offset >= args.dst.length()) or (far_offset >= args.dst.length()) {
+                    return "#invalid vp9 loop filter bounds"
+                }
+                this.taps[i] = args.dst[offset] as base.u32
+                this.taps[i + 12] = args.dst[far_offset] as base.u32
+                outer_flat = (this.difference(a: this.taps[i], b: this.taps[7]) <= 1) and
+                        (this.difference(a: this.taps[i + 12], b: this.taps[8]) <= 1)
+                offset ~sat+= args.step as base.u64
+                far_offset ~sat+= args.step as base.u64
+                i += 1
+            }
+            if outer_flat {
+                lower = 0
+                upper = 15
+                radius = 7
+                shift = 4
+            }
+        }
+        first = lower + 1
+        end = upper
+        // The flat filters sum a clamped window of unit weights and count
+        // its center twice. Only two samples change when the window moves.
+        i = first
+        while k <= (2 * radius) {
+            index = (first ~sat+ k) ~sat- radius
+            index = index.max(no_less_than: lower)
+            index = index.min(no_more_than: upper)
+            sum ~sat+= this.taps[index & 15]
+            k ~sat+= 1
+        }
+        while (i < end) and (i < 16) {
+            values[i] = (((sum ~sat+ this.taps[i]) ~sat+ ((1 as base.u32) << (shift ~sat- 1))) >> shift) & 255
+            remove = i ~sat- radius
+            remove = remove.max(no_less_than: lower)
+            append = i + radius + 1
+            append = append.min(no_more_than: upper)
+            sum = (sum ~sat- this.taps[remove]) ~sat+ this.taps[append]
+            i = (i & 15) + 1
+        }
+    } else {
+        p1 = this.taps[6]
+        p0 = this.taps[7]
+        q0 = this.taps[8]
+        q1 = this.taps[9]
+        hev = (this.difference(a: this.taps[6], b: this.taps[7]) > this.hev_limit) or
+                (this.difference(a: this.taps[9], b: this.taps[8]) > this.hev_limit)
+        // Bias the signed-byte clamp by 128. After the rounded divisions,
+        // a and b are biased by 16 and c by 8. This gives arithmetic shifts
+        // on unsigned values and keeps the final pixel clamps exact.
+        change = 128
+        if hev {
+            change = this.clip_pel(value: (128 + p1) ~sat- q1)
+        }
+        change = this.clip_pel(value: (change + (3 * q0)) ~sat- (3 * p0))
+        if change == 128 {
+            return ok
+        }
+        a = this.clip_pel(value: change + 4) >> 3
+        b = this.clip_pel(value: change + 3) >> 3
+        c = 8
+        if not hev {
+            c = (a + 1) >> 1
+        }
+        values[6] = this.clip_pel(value: (p1 + c) ~sat- 8)
+        values[7] = this.clip_pel(value: (p0 + b) ~sat- 16)
+        values[8] = this.clip_pel(value: (q0 + 16) ~sat- a)
+        values[9] = this.clip_pel(value: (q1 + 8) ~sat- c)
+        first = 6
+        end = 10
+    }
+    i = first
+    while (i < end) and (i < 16) {
+        offset = args.start ~sat+ (((i ~sat- read_start) * args.step) as base.u64)
+        if offset >= args.dst.length() {
+            return "#invalid vp9 loop filter bounds"
+        }
+        args.dst[offset] = values[i] as base.u8
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_filter.difference(a: base.u32[..= 255], b: base.u32[..= 255]) base.u32[..= 255] {
+    if args.a > args.b {
+        return args.a - args.b
+    }
+    return args.b ~sat- args.a
+}
+
+pri func lossy_filter.should_filter() base.bool {
+    return (((2 * this.difference(a: this.taps[7], b: this.taps[8])) + (this.difference(a: this.taps[6], b: this.taps[9]) >> 1)) <= this.block_limit) and
+            (this.difference(a: this.taps[4], b: this.taps[5]) <= this.limit) and
+            (this.difference(a: this.taps[5], b: this.taps[6]) <= this.limit) and
+            (this.difference(a: this.taps[6], b: this.taps[7]) <= this.limit) and
+            (this.difference(a: this.taps[8], b: this.taps[9]) <= this.limit) and
+            (this.difference(a: this.taps[9], b: this.taps[10]) <= this.limit) and
+            (this.difference(a: this.taps[10], b: this.taps[11]) <= this.limit)
+}
+
+pri func lossy_filter.is_flat(first: base.u32, end: base.u32) base.bool {
+    var i      : base.u32
+    var center : base.u32[..= 255]
+
+    i = args.first
+    while (i < args.end) and (i < 16) {
+        center = this.taps[7]
+        if i >= 8 {
+            center = this.taps[8]
+        }
+        if this.difference(a: this.taps[i], b: center) > 1 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pri func lossy_filter.clip_pel(value: base.u32) base.u32[..= 255] {
+    if args.value > 255 {
+        return 255
+    }
+    return args.value
+}

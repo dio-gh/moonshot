@@ -1,0 +1,341 @@
+// CELT mono/stereo synthesis for a decoded fixed-point 48 kHz spectrum.
+// The delayed comb filter and de-emphasis follow scalar libopus 1.6.1
+// celt/celt.c and celt/celt_decoder.c without QEXT or RES24.
+// Copyright (c) 2005-2011 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for the redistribution terms and disclaimer.
+
+pub status "#invalid CELT PCM synthesis arguments"
+
+pri const CELT_SIGNAL_LIMIT : base.u32 = 0x1FFF_FFFF
+pri const CELT_SIGN_BIT     : base.u32 = 0x8000_0000
+pri const CELT_COMB_TAPS    : roarray[16] base.u16 = [
+        10048, 7112, 4248, 0,
+        15200, 8784, 0, 0,
+        26208, 3280, 0, 0,
+        0, 0, 0, 0,
+]
+
+pub struct celt_pcm?(
+        util           : base.utility,
+        transform      : array[8192] base.u8,
+        history        : array[4096] base.u32,
+        deemphasis     : array[2] base.u32,
+        cursor         : base.u32[..= 2047],
+        channels       : base.u32[..= 2],
+        downsample     : base.u32[..= 6],
+        older_filter   : base.u32,
+        current_filter : base.u32,
+        plc_pitch_lag  : base.u32,
+        plc_overlap    : base.bool,
+) + (
+        inverse   : celt_synthesis,
+        pitch     : celt_plc_pitch,
+        periodic  : celt_plc_periodic,
+        plc_frame : array[1080] base.u32,
+        plc_tail  : array[256] base.u32,
+)
+
+pri func celt_pcm.filter_config(period: base.u32, gain_index: base.u32, tapset: base.u32) base.u32 {
+    // Bits 0–9 hold the lag, 10–13 the gain index, and 14–15 the tapset.
+    // The all-zero setting is off. Clamp its lag when computing taps.
+    return (args.period & 1023) | ((args.gain_index & 15) << 10) | ((args.tapset & 3) << 14)
+}
+
+pri func celt_pcm.filter_period(config: base.u32) base.u32 {
+    var period : base.u32
+    period = args.config & 1023
+    return period.max(no_less_than: 15)
+}
+
+pri func celt_pcm.filter_taps(config: base.u32, negative: base.bool) base.u64 {
+    var gain : base.u32
+    var tap  : base.u32
+    var t0   : base.u32
+    var t1   : base.u32
+    var t2   : base.u32
+    gain = 3072 * ((args.config >> 10) & 15)
+    if args.negative {
+        gain = (0 as base.u32) ~mod- gain
+    }
+    tap = ((args.config >> 14) & 3) << 2
+    // The reference rounds this multiplication before doing any of
+    // the window weighting or filtering of the delayed signal.
+    t0 = (((gain ~mod* (CELT_COMB_TAPS[tap] as base.u32)) ~mod+ 16384) >> 15) & 65535
+    t1 = (((gain ~mod* (CELT_COMB_TAPS[tap | 1] as base.u32)) ~mod+ 16384) >> 15) & 65535
+    t2 = (((gain ~mod* (CELT_COMB_TAPS[tap | 2] as base.u32)) ~mod+ 16384) >> 15) & 65535
+    return (t0 as base.u64) | ((t1 as base.u64) << 16) | ((t2 as base.u64) << 32)
+}
+
+pri func celt_pcm.filtered_delta(channel: base.u32, pos: base.u32, lag: base.u32, taps: base.u64, weight: base.u32) base.u32 {
+    var base_index : base.u32
+    var index      : base.u32
+    var a          : base.u32
+    var b          : base.u32
+    var c          : base.u32
+    var t0         : base.u16
+    var t1         : base.u16
+    var t2         : base.u16
+    if args.taps == 0 {
+        return 0
+    }
+    // A 15-sample minimum guarantees earlier filtered samples.
+    base_index = (args.channel & 1) << 11
+    index = args.pos ~mod- args.lag
+    a = this.history[base_index | (index & 2047)]
+    b = this.history[base_index | ((index ~mod- 1) & 2047)] ~mod+
+            this.history[base_index | ((index ~mod+ 1) & 2047)]
+    c = this.history[base_index | ((index ~mod- 2) & 2047)] ~mod+
+            this.history[base_index | ((index ~mod+ 2) & 2047)]
+    t0 = (args.taps & 0xFFFF) as base.u16
+    t1 = ((args.taps >> 16) & 0xFFFF) as base.u16
+    t2 = ((args.taps >> 32) & 0xFFFF) as base.u16
+    // 32768 is exact unity. A constant filter skips this multiply.
+    if args.weight < 32768 {
+        t0 = ((this.inverse.multiply_q15(a: args.weight, b: t0)) & 0xFFFF) as base.u16
+        t1 = ((this.inverse.multiply_q15(a: args.weight, b: t1)) & 0xFFFF) as base.u16
+        t2 = ((this.inverse.multiply_q15(a: args.weight, b: t2)) & 0xFFFF) as base.u16
+    }
+    return (this.inverse.multiply_q15(a: a, b: t0) ~mod+
+            this.inverse.multiply_q15(a: b, b: t1)) ~mod+
+            this.inverse.multiply_q15(a: c, b: t2)
+}
+
+pri func celt_pcm.clip(value: base.u32, min_bits: base.u32, max_bits: base.u32) base.u32 {
+    var ordered : base.u32
+    ordered = args.value ^ CELT_SIGN_BIT
+    if ordered < (args.min_bits ^ CELT_SIGN_BIT) {
+        return args.min_bits
+    }
+    if ordered > (args.max_bits ^ CELT_SIGN_BIT) {
+        return args.max_bits
+    }
+    return args.value
+}
+
+pri func celt_pcm.clip_signal(value: base.u32) base.u32 {
+    return this.clip(value: args.value, min_bits: 0xE000_0001, max_bits: CELT_SIGNAL_LIMIT)
+}
+
+pri func celt_pcm.s16(value: base.u32) base.u16 {
+    var bits : base.u32
+    bits = this.util.sign_extend_rshift_u32(a: args.value ~mod+ 2048, n: 12)
+    bits = this.clip(value: bits, min_bits: 0xFFFF_8000, max_bits: 32767)
+    return (bits & 0xFFFF) as base.u16
+}
+
+pri func celt_pcm.filter_channel!(channel: base.u32[..= 1], signal: roslice base.u8, output: slice base.u8,
+        new_config: base.u32, stride: base.u32[..= 4], downsample: base.u32[..= 6], accumulate: base.bool) {
+    var src          : roslice base.u8
+    var dst          : slice base.u8
+    var word         : slice base.u8
+    var i            : base.u32
+    var window_index : base.u32
+    var base_index   : base.u32
+    var pos          : base.u32[..= 2047]
+    var from_config  : base.u32
+    var to_config    : base.u32
+    var from_lag     : base.u32
+    var to_lag       : base.u32
+    var from_taps    : base.u64
+    var to_taps      : base.u64
+    var window       : base.u16
+    var weight       : base.u32
+    var old          : base.u32
+    var delayed      : base.u32
+    var sample       : base.u32
+    var mem          : base.u32
+    var out_sample   : base.u16
+    var sum          : base.u32
+    var phase        : base.u32[..= 6]
+    var transition   : base.bool
+
+    src = args.signal
+    dst = args.output
+    from_config = this.older_filter
+    to_config = this.current_filter
+    mem = this.deemphasis[args.channel]
+    base_index = args.channel << 11
+    pos = this.cursor
+    // The first short block transitions from the two previous settings.
+    // For longer frames the second short block transitions to this frame's
+    // signaled settings. Later blocks use the constant filter.
+    from_lag = this.filter_period(config: from_config)
+    to_lag = this.filter_period(config: to_config)
+    from_taps = this.filter_taps(config: from_config, negative: false)
+    to_taps = this.filter_taps(config: to_config, negative: false)
+    transition = ((from_taps <> 0) or (to_taps <> 0)) and (from_config <> to_config)
+    while src.length() >= 4 {
+        if i == 120 {
+            from_config = to_config
+            from_lag = to_lag
+            from_taps = to_taps
+            to_config = args.new_config
+            to_lag = this.filter_period(config: to_config)
+            to_taps = this.filter_taps(config: to_config, negative: false)
+            transition = ((from_taps <> 0) or (to_taps <> 0)) and (from_config <> to_config)
+            window_index = 0
+        }
+        sample = this.clip_signal(value: src.peek_u32le())
+        if transition and (window_index < 120) {
+            window = CELT_MDCT_WINDOW[window_index]
+            weight = this.inverse.multiply_q15(a: window as base.u32, b: window)
+            old = this.filtered_delta(channel: args.channel, pos: pos, lag: from_lag, taps: from_taps,
+                    weight: (32767 as base.u32) ~mod- weight)
+            delayed = this.filtered_delta(channel: args.channel, pos: pos, lag: to_lag, taps: to_taps,
+                    weight: weight)
+            sample = this.clip_signal(value: ((sample ~mod+ old) ~mod+ delayed) ~mod- 3)
+        } else if to_taps <> 0 {
+            delayed = this.filtered_delta(channel: args.channel, pos: pos, lag: to_lag, taps: to_taps,
+                    weight: 32768)
+            sample = this.clip_signal(value: (sample ~mod+ delayed) ~mod- 1)
+        }
+        this.history[(base_index | pos) & 4095] = sample
+        sample = this.clip_signal(value: sample ~mod+ mem)
+        mem = this.inverse.multiply_q15(a: sample, b: 27853)
+        src = src[4 ..]
+        // De-emphasis uses every 48 kHz sample. Decimation controls only
+        // which values are converted to PCM and written to the output.
+        if (phase == 0) and (dst.length() >= 2) {
+            out_sample = this.s16(value: sample)
+            word = dst[.. 2]
+            if args.accumulate {
+                sum = this.util.sign_extend_convert_u16_u32(a: out_sample) ~mod+
+                        this.util.sign_extend_convert_u16_u32(a: word.peek_u16le())
+                sum = this.clip(value: sum, min_bits: 0xFFFF_8000, max_bits: 32767)
+                out_sample = (sum & 65535) as base.u16
+            }
+            if (args.stride == 4) and (dst.length() >= 4) {
+                dst = dst[4 ..]
+            } else {
+                dst = dst[2 ..]
+            }
+            word.poke_u16le!(a: out_sample)
+            phase = args.downsample
+        }
+        phase ~sat-= 1
+        i ~mod+= 1
+        window_index ~mod+= 1
+        pos = (pos + 1) & 2047
+    }
+    this.deemphasis[args.channel] = mem
+}
+
+// Render one complete 48 kHz CELT frame from planar denormalized spectra.
+// Spectra are signed LE32, exactly 4 * frame_size bytes each. A transient
+// uses interleaved bins, with blocks=frame_size/120. Mono supplies an
+// empty right plane. The result is interleaved signed LE16, exactly
+// 2 * channels * frame_size bytes. Use one receiver per fixed output
+// channel count and initialize it when beginning a new stream.
+// period, gain_index and tapset are the CELT entropy prefix values.
+pub func celt_pcm.render!(frame_size: base.u32, blocks: base.u32, channels: base.u32, period: base.u32, gain_index: base.u32, tapset: base.u32,
+        left: roslice base.u8, right: roslice base.u8, output: slice base.u8) base.status {
+    var status : base.status
+    status = this.render_downsampled!(frame_size: args.frame_size, blocks: args.blocks, channels: args.channels,
+            period: args.period, gain_index: args.gain_index, tapset: args.tapset, downsample: 1,
+            left: args.left, right: args.right, output: args.output)
+    return status
+}
+
+// As render!, with a fixed factor of 48000 / output_rate. The caller zeros
+// denormalized transform bins at and above frame_size / downsample.
+pub func celt_pcm.render_downsampled!(frame_size: base.u32, blocks: base.u32, channels: base.u32,
+        period: base.u32, gain_index: base.u32, tapset: base.u32, downsample: base.u32,
+        left: roslice base.u8, right: roslice base.u8, output: slice base.u8) base.status {
+    var status : base.status
+    status = this.render_opus!(frame_size: args.frame_size, blocks: args.blocks, channels: args.channels,
+            period: args.period, gain_index: args.gain_index, tapset: args.tapset, downsample: args.downsample,
+            left: args.left, right: args.right, output: args.output, accumulate: false)
+    return status
+}
+
+pri func celt_pcm.render_opus!(frame_size: base.u32, blocks: base.u32, channels: base.u32,
+        period: base.u32, gain_index: base.u32, tapset: base.u32, downsample: base.u32,
+        left: roslice base.u8, right: roslice base.u8, output: slice base.u8, accumulate: base.bool) base.status {
+    var status         : base.status
+    var bytes          : base.u64[..= 3840]
+    var output_size    : base.u64
+    var config         : base.u32
+    var stride         : base.u32[..= 4]
+    var transform_size : base.u64[..= 4080]
+    var carry          : roslice base.u8
+    var prior          : slice base.u8
+    if (args.downsample == 0) or (args.downsample == 5) or (args.downsample > 6) or
+            ((this.downsample <> 0) and (this.downsample <> args.downsample)) {
+        return "#invalid CELT PCM synthesis arguments"
+    }
+    if (args.frame_size > 960) or (args.channels < 1) or (args.channels > 2) or (args.period > 1022) or
+            (args.gain_index > 8) or (args.tapset > 2) or
+            ((args.gain_index <> 0) and (args.period < 15)) or
+            ((this.channels <> 0) and (this.channels <> args.channels)) {
+        return "#invalid CELT PCM synthesis arguments"
+    }
+    bytes = (4 * args.frame_size) as base.u64
+    output_size = (2 * (args.frame_size / args.downsample) * args.channels) as base.u64
+    if (args.output.length() <> output_size) or (args.left.length() <> bytes) or
+            ((args.frame_size % args.downsample) <> 0) or
+            ((args.channels == 2) and (args.right.length() <> bytes)) or
+            ((args.channels == 1) and (args.right.length() <> 0)) {
+        return "#invalid CELT PCM synthesis arguments"
+    }
+    transform_size = bytes + 240
+    this.prefilter_overlap!()
+    status = this.inverse.inverse!(frame_size: args.frame_size, blocks: args.blocks, input: args.left,
+            output: this.transform[.. transform_size])
+    if not status.is_ok() {
+        return status
+    }
+    if args.channels == 2 {
+        status = this.inverse.inverse!(frame_size: args.frame_size, blocks: args.blocks, input: args.right,
+                output: this.transform[4096 .. (4096 + transform_size)])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.channels = args.channels
+    this.downsample = args.downsample
+    config = this.filter_config(period: args.period, gain_index: args.gain_index, tapset: args.tapset)
+    stride = 2 * args.channels
+    if args.channels == 2 {
+        if args.output.length() < 2 {
+            return "#invalid CELT PCM synthesis arguments"
+        }
+        this.filter_channel!(channel: 1, signal: this.transform[4096 .. (4096 + bytes)], output: args.output[2 ..],
+                new_config: config, stride: 4, downsample: this.downsample, accumulate: args.accumulate)
+        carry = this.transform[(4096 + bytes) ..]
+        prior = this.transform[4096 .. 4336]
+        prior.copy_from_slice!(s: carry)
+    }
+    this.filter_channel!(channel: 0, signal: this.transform[.. bytes], output: args.output,
+            new_config: config, stride: stride, downsample: this.downsample, accumulate: args.accumulate)
+    carry = this.transform[bytes ..]
+    prior = this.transform[.. 240]
+    prior.copy_from_slice!(s: carry)
+    this.cursor = (this.cursor ~mod+ args.frame_size) & 2047
+    this.older_filter = this.current_filter
+    this.current_filter = config
+    if args.frame_size > 120 {
+        this.older_filter = config
+    }
+    return ok
+}
+
+pri func celt_pcm.reset_opus!() {
+    var i : base.u32
+    this.deemphasis[0] = 0
+    this.deemphasis[1] = 0
+    this.cursor = 0
+    this.older_filter = 0
+    this.current_filter = 0
+    this.plc_pitch_lag = 0
+    this.plc_overlap = false
+    while i < 4096 {
+        this.history[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 240 {
+        this.transform[i] = 0
+        this.transform[4096 + i] = 0
+        i += 1
+    }
+}

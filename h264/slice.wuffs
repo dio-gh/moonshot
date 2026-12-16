@@ -1,0 +1,552 @@
+// Slice headers (clause 7.3.3). Input is the RBSP after the NAL header byte.
+
+pub func decoder.parse_slice_header!(src: roslice base.u8, nal_unit_type: base.u32, nal_ref_idc: base.u32) base.status {
+    var flag : base.u32
+    var v : base.u32
+    var n : base.u32
+    var t : base.u32
+    var pps : base.u32[..= 255]
+    var sps : base.u32[..= 31]
+    var list : base.u32[..= 2]
+    var i : base.u32[..= 32]
+    var idc : base.u32
+    var count : base.u32[..= 72]
+    var flags : base.u32
+    var w : base.u32
+    var o : base.u32
+    var j : base.u32[..= 2]
+    var op : base.u32
+    var slice_qp : base.u32
+    var bd : base.u32[..= 6]
+    var deflt : base.u32
+
+    this.sh_valid = false
+    this.bitpos = 0
+    this.bit_overrun = false
+    if ((args.nal_unit_type <> 1) and (args.nal_unit_type <> 5)) or (args.nal_ref_idc > 3) {
+        return "#bad h264 argument"
+    }
+    this.sh_nal_type = 1
+    if args.nal_unit_type == 5 {
+        this.sh_nal_type = 5
+    }
+    this.sh_nal_ref_idc = args.nal_ref_idc & 3
+    this.sh_first_mb = this.read_ue!(src: args.src)
+    t = this.read_ue!(src: args.src)
+    if t > 9 {
+        return "#bad h264 slice header"
+    }
+    this.sh_raw_type = t
+    if t >= 5 {
+        t -= 5
+    }
+    this.sh_sp = false
+    if t == 3 {
+        // SP slices (Extended profile) decode as P slices, with the SP
+        // decoding process of clause 8.6.1 for their inter macroblocks.
+        this.sh_sp = true
+        t = 0
+    } else if t > 3 {
+        // SI slices.
+        return "#unsupported h264 feature"
+    }
+    this.sh_type = t.min(no_more_than: 2)
+    v = this.read_ue!(src: args.src)
+    if v > 255 {
+        return "#bad h264 slice header"
+    }
+    pps = v
+    if this.tpps_valid[pps] == 0 {
+        return "#bad h264 slice header"
+    }
+    this.sh_pps = pps
+    sps = (this.tpps_sps[pps] & 31) as base.u32
+    if this.tsps_valid[sps] == 0 {
+        return "#bad h264 slice header"
+    }
+    this.sh_sps = sps
+    // colour_plane_id with separate_colour_plane_flag.
+    this.scp = this.tsps_scp[sps] <> 0
+    this.sh_plane = 0
+    if this.scp {
+        v = this.read_bits!(src: args.src, n: 2)
+        if v > 2 {
+            return "#bad h264 slice header"
+        }
+        this.sh_plane = v
+    }
+    this.resolve_scaling!(pps: pps, sps: sps, plane: this.sh_plane)
+    slice_qp = this.tsps_bit_depth[sps] as base.u32
+    bd = slice_qp.max(no_less_than: 8).min(no_more_than: 14) - 8
+    this.bd_shift = bd
+    this.bd_off = 6 * bd
+    this.pix_max = ((1 as base.u32) << (bd + 8)) - 1
+    this.hbd = bd > 0
+    this.sh_lossless = this.tsps_lossless[sps] <> 0
+    this.chroma_fmt = (this.tsps_chroma_format[sps] as base.u32) & 3
+    if this.scp {
+        // ChromaArrayType 0: each colour plane is coded like monochrome.
+        this.chroma_fmt = 0
+    }
+    if (args.nal_unit_type == 5) and (t <> 2) {
+        return "#bad h264 slice header"
+    }
+    n = this.tsps_log2_max_frame_num[sps] as base.u32
+    this.sh_frame_num = this.read_bits!(src: args.src, n: n.min(no_more_than: 16))
+    this.sh_field_pic = false
+    this.sh_bottom = 0
+    if this.tsps_frame_mbs_only[sps] == 0 {
+        flag = this.read_bit!(src: args.src)
+        this.sh_field_pic = flag <> 0
+        if this.sh_field_pic {
+            this.sh_bottom = this.read_bit!(src: args.src)
+        }
+    }
+    this.sh_mbaff = (this.tsps_mbaff[sps] <> 0) and (not this.sh_field_pic)
+    this.sh_idr_pic_id = 0
+    if args.nal_unit_type == 5 {
+        this.sh_idr_pic_id = this.read_ue!(src: args.src)
+    }
+    this.sh_poc_lsb = 0
+    this.sh_delta_poc_bottom = 0
+    this.sh_delta_poc0 = 0
+    this.sh_delta_poc1 = 0
+    if this.tsps_poc_type[sps] == 0 {
+        n = this.tsps_log2_max_poc_lsb[sps] as base.u32
+        this.sh_poc_lsb = this.read_bits!(src: args.src, n: n.min(no_more_than: 16))
+        if (this.tpps_bottom_poc[pps] <> 0) and (not this.sh_field_pic) {
+            this.sh_delta_poc_bottom = this.read_se!(src: args.src)
+        }
+    } else if (this.tsps_poc_type[sps] == 1) and (this.tsps_delta_poc_zero[sps] == 0) {
+        this.sh_delta_poc0 = this.read_se!(src: args.src)
+        if (this.tpps_bottom_poc[pps] <> 0) and (not this.sh_field_pic) {
+            this.sh_delta_poc1 = this.read_se!(src: args.src)
+        }
+    }
+    this.sh_redundant_pic_cnt = 0
+    if this.tpps_redundant[pps] <> 0 {
+        this.sh_redundant_pic_cnt = this.read_ue!(src: args.src)
+    }
+    this.sh_direct_spatial = false
+    if t == 1 {
+        flag = this.read_bit!(src: args.src)
+        this.sh_direct_spatial = flag <> 0
+    }
+    this.sh_num_ref0 = 0
+    this.sh_num_ref1 = 0
+    if t <> 2 {
+        v = this.tpps_num_ref[(pps * 2) + 0] as base.u32
+        n = this.tpps_num_ref[(pps * 2) + 1] as base.u32
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {
+            v = this.read_ue!(src: args.src)
+            if v > 31 {
+                return "#bad h264 slice header"
+            }
+            v += 1
+            if t == 1 {
+                n = this.read_ue!(src: args.src)
+                if n > 31 {
+                    return "#bad h264 slice header"
+                }
+                n += 1
+            }
+        }
+        if (v > 32) or (n > 32) {
+            return "#bad h264 slice header"
+        }
+        this.sh_num_ref0 = v
+        if t == 1 {
+            this.sh_num_ref1 = n
+        }
+    }
+
+    // ref_pic_list_modification().
+    this.sh_mod_count[0] = 0
+    this.sh_mod_count[1] = 0
+    list = 0
+    while list < 2 {
+        if (t == 2) or ((list == 1) and (t <> 1)) {
+            break
+        }
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {
+            count = 0
+            while true,
+                    inv list < 2,
+            {
+                idc = this.read_ue!(src: args.src)
+                if idc == 3 {
+                    break
+                }
+                if (idc > 5) or this.bit_overrun {
+                    return "#bad h264 slice header"
+                }
+                if count >= 33 {
+                    return "#bad h264 slice header"
+                }
+                v = this.read_ue!(src: args.src)
+                this.sh_mod_idc[(list * 33) + count] = (idc & 7) as base.u8
+                this.sh_mod_val[(list * 33) + count] = v
+                count += 1
+            }
+            this.sh_mod_count[list] = count
+        }
+        list += 1
+    }
+
+    // pred_weight_table().
+    this.sh_explicit_weights = false
+    this.sh_luma_log2_wd = 0
+    this.sh_chroma_log2_wd = 0
+    if ((t == 0) and (this.tpps_weighted_pred[pps] <> 0)) or
+            ((t == 1) and (this.tpps_weighted_bipred[pps] == 1)) {
+        this.sh_explicit_weights = true
+        v = this.read_ue!(src: args.src)
+        n = 0
+        if this.chroma_fmt <> 0 {
+            n = this.read_ue!(src: args.src)
+        }
+        if (v > 7) or (n > 7) {
+            return "#bad h264 slice header"
+        }
+        this.sh_luma_log2_wd = v
+        this.sh_chroma_log2_wd = n
+        list = 0
+        while list < 2 {
+            n = this.sh_num_ref0
+            if list == 1 {
+                if t <> 1 {
+                    break
+                }
+                n = this.sh_num_ref1
+            }
+            i = 0
+            while (i < n) and (i < 32),
+                    inv list < 2,
+            {
+                flags = 0
+                deflt = (1 as base.u32) << this.sh_luma_log2_wd
+                w = deflt
+                o = 0
+                flag = this.read_bit!(src: args.src)
+                if flag <> 0 {
+                    flags |= 1
+                    w = this.read_se!(src: args.src)
+                    o = this.read_se!(src: args.src)
+                    if (not this.se_in(v: w, bias: 128, hi: 255)) or (not this.se_in(v: o, bias: 128, hi: 255)) {
+                        return "#bad h264 slice header"
+                    }
+                }
+                this.sh_luma_w[(list * 32) + i] = w
+                this.sh_luma_o[(list * 32) + i] = o
+                deflt = (1 as base.u32) << this.sh_chroma_log2_wd
+                j = 0
+                flag = 0
+                if this.chroma_fmt <> 0 {
+                    flag = this.read_bit!(src: args.src)
+                }
+                if flag <> 0 {
+                    flags |= 2
+                    while j < 2,
+                            inv list < 2,
+                            inv i < 32,
+                    {
+                        w = this.read_se!(src: args.src)
+                        o = this.read_se!(src: args.src)
+                        if (not this.se_in(v: w, bias: 128, hi: 255)) or (not this.se_in(v: o, bias: 128, hi: 255)) {
+                            return "#bad h264 slice header"
+                        }
+                        this.sh_chroma_w[(list * 64) + (i * 2) + j] = w
+                        this.sh_chroma_o[(list * 64) + (i * 2) + j] = o
+                        j += 1
+                    }
+                } else {
+                    this.sh_chroma_w[(list * 64) + (i * 2) + 0] = deflt
+                    this.sh_chroma_o[(list * 64) + (i * 2) + 0] = 0
+                    this.sh_chroma_w[(list * 64) + (i * 2) + 1] = deflt
+                    this.sh_chroma_o[(list * 64) + (i * 2) + 1] = 0
+                }
+                this.sh_weight_flags[(list * 32) + i] = (flags & 3) as base.u8
+                i += 1
+            }
+            list += 1
+        }
+    }
+
+    // dec_ref_pic_marking().
+    this.sh_no_output_prior = false
+    this.sh_long_term_ref = false
+    this.sh_adaptive_marking = false
+    this.sh_mmco_count = 0
+    if args.nal_ref_idc <> 0 {
+        if args.nal_unit_type == 5 {
+            flag = this.read_bit!(src: args.src)
+            this.sh_no_output_prior = flag <> 0
+            flag = this.read_bit!(src: args.src)
+            this.sh_long_term_ref = flag <> 0
+        } else {
+            flag = this.read_bit!(src: args.src)
+        }
+        if (args.nal_unit_type <> 5) and (flag <> 0) {
+            this.sh_adaptive_marking = true
+            count = 0
+            while true {
+                op = this.read_ue!(src: args.src)
+                if op == 0 {
+                    break
+                }
+                if (op > 6) or this.bit_overrun {
+                    return "#bad h264 slice header"
+                }
+                if count >= 72 {
+                    return "#bad h264 slice header"
+                }
+                v = 0
+                n = 0
+                if (op == 1) or (op == 3) {
+                    v = this.read_ue!(src: args.src)
+                } else if op == 2 {
+                    v = this.read_ue!(src: args.src)
+                }
+                if (op == 3) or (op == 6) {
+                    n = this.read_ue!(src: args.src)
+                } else if op == 4 {
+                    n = this.read_ue!(src: args.src)
+                }
+                this.sh_mmco_op[count] = (op & 7) as base.u8
+                this.sh_mmco_v1[count] = v
+                this.sh_mmco_v2[count] = n
+                count += 1
+            }
+            this.sh_mmco_count = count
+        }
+    }
+
+    this.sh_cabac_init_idc = 0
+    if (t <> 2) and (this.tpps_cabac[pps] <> 0) {
+        v = this.read_ue!(src: args.src)
+        if v > 2 {
+            return "#bad h264 slice header"
+        }
+        this.sh_cabac_init_idc = v
+    }
+    v = this.read_se!(src: args.src)
+    // SliceQP'Y = pic_init_qp + slice_qp_delta + QpBdOffsetY.
+    slice_qp = ((this.tpps_init_qp[pps] as base.u32) ~mod+ v) ~mod- (36 - this.bd_off)
+    if slice_qp > (51 + this.bd_off) {
+        return "#bad h264 slice header"
+    }
+    this.sh_qp = slice_qp.min(no_more_than: 87)
+    this.sh_sp_switch = false
+    this.sh_qs = 0
+    if this.sh_sp {
+        flag = this.read_bit!(src: args.src)
+        this.sh_sp_switch = flag <> 0
+        v = this.read_se!(src: args.src)
+        // QSY = 26 + pic_init_qs_minus26 + slice_qs_delta, in 0 ..= 51.
+        v = ((this.tpps_init_qs[pps] as base.u32) ~mod+ v) ~mod- 26
+        if v > 51 {
+            return "#bad h264 slice header"
+        }
+        this.sh_qs = v
+    }
+    this.sh_disable_deblock = 0
+    this.sh_alpha_off = 12
+    this.sh_beta_off = 12
+    if this.tpps_deblock_control[pps] <> 0 {
+        v = this.read_ue!(src: args.src)
+        if v > 2 {
+            return "#bad h264 slice header"
+        }
+        this.sh_disable_deblock = v
+        if v <> 1 {
+            v = this.read_se!(src: args.src)
+            n = this.read_se!(src: args.src)
+            if (not this.se_in(v: v, bias: 6, hi: 12)) or (not this.se_in(v: n, bias: 6, hi: 12)) {
+                return "#bad h264 slice header"
+            }
+            v = ((v ~mod+ 6) & 15) * 2
+            n = ((n ~mod+ 6) & 15) * 2
+            if v > 24 {
+                return "#bad h264 slice header"
+            }
+            if n > 24 {
+                return "#bad h264 slice header"
+            }
+            this.sh_alpha_off = v
+            this.sh_beta_off = n
+        }
+    }
+    this.sh_sg_cycle = 0
+    if this.tpps_sg_num[pps] > 1 {
+        v = this.tpps_sg_type[pps] as base.u32
+        if (v >= 3) and (v <= 5) {
+            this.sh_sg_cycle = this.read_bits!(src: args.src, n: this.sg_cycle_bits(pps: pps, sps: sps))
+        }
+    }
+    if this.bit_overrun {
+        return "#bad h264 slice header"
+    }
+    // With CAVLC, slice data starts at the next bit; with CABAC, after
+    // cabac_alignment_one_bit at the next byte boundary.
+    this.sh_data_bit = this.bitpos
+    this.sh_data_byte = (this.bitpos ~mod+ 7) >> 3
+    if this.sh_data_byte > args.src.length() {
+        return "#bad h264 slice header"
+    }
+    this.sh_valid = true
+    return ok
+}
+
+pub func decoder.slice_first_mb() base.u32 {
+    return this.sh_first_mb
+}
+
+// colour_plane_id: 0, 1 or 2 with separate_colour_plane_flag, else 0.
+pub func decoder.slice_colour_plane() base.u32 {
+    return this.sh_plane
+}
+
+// 0 P, 1 B, 2 I.
+// field_pic_flag.
+pub func decoder.slice_field_pic() base.u32 {
+    if this.sh_field_pic {
+        return 1
+    }
+    return 0
+}
+
+// bottom_field_flag.
+pub func decoder.slice_bottom_field() base.u32 {
+    return this.sh_bottom
+}
+
+// MbaffFrameFlag.
+pub func decoder.slice_mbaff() base.u32 {
+    if this.sh_mbaff {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.slice_type() base.u32 {
+    return this.sh_type
+}
+
+pub func decoder.slice_pps_id() base.u32 {
+    return this.sh_pps
+}
+
+pub func decoder.slice_sps_id() base.u32 {
+    return this.sh_sps
+}
+
+pub func decoder.slice_frame_num() base.u32 {
+    return this.sh_frame_num
+}
+
+pub func decoder.slice_idr_pic_id() base.u32 {
+    return this.sh_idr_pic_id
+}
+
+pub func decoder.slice_poc_lsb() base.u32 {
+    return this.sh_poc_lsb
+}
+
+pub func decoder.slice_delta_poc_bottom() base.u32 {
+    return this.sh_delta_poc_bottom
+}
+
+pub func decoder.slice_delta_poc(i: base.u32) base.u32 {
+    if args.i == 0 {
+        return this.sh_delta_poc0
+    }
+    return this.sh_delta_poc1
+}
+
+pub func decoder.slice_redundant_pic_cnt() base.u32 {
+    return this.sh_redundant_pic_cnt
+}
+
+pub func decoder.slice_direct_spatial() base.u32 {
+    if this.sh_direct_spatial {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.slice_num_ref(list: base.u32) base.u32 {
+    if args.list == 0 {
+        return this.sh_num_ref0
+    }
+    return this.sh_num_ref1
+}
+
+pub func decoder.slice_mod_count(list: base.u32) base.u32 {
+    return this.sh_mod_count[args.list & 1]
+}
+
+pub func decoder.slice_mod_idc(list: base.u32, i: base.u32) base.u32 {
+    if args.i >= 33 {
+        return 3
+    }
+    return this.sh_mod_idc[((args.list & 1) * 33) + args.i] as base.u32
+}
+
+pub func decoder.slice_mod_value(list: base.u32, i: base.u32) base.u32 {
+    if args.i >= 33 {
+        return 0
+    }
+    return this.sh_mod_val[((args.list & 1) * 33) + args.i]
+}
+
+pub func decoder.slice_no_output_of_prior_pics() base.u32 {
+    if this.sh_no_output_prior {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.slice_long_term_reference() base.u32 {
+    if this.sh_long_term_ref {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.slice_adaptive_marking() base.u32 {
+    if this.sh_adaptive_marking {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.slice_mmco_count() base.u32 {
+    return this.sh_mmco_count
+}
+
+pub func decoder.slice_mmco_op(i: base.u32) base.u32 {
+    if args.i >= 72 {
+        return 0
+    }
+    return this.sh_mmco_op[args.i] as base.u32
+}
+
+pub func decoder.slice_mmco_value1(i: base.u32) base.u32 {
+    if args.i >= 72 {
+        return 0
+    }
+    return this.sh_mmco_v1[args.i]
+}
+
+pub func decoder.slice_mmco_value2(i: base.u32) base.u32 {
+    if args.i >= 72 {
+        return 0
+    }
+    return this.sh_mmco_v2[args.i]
+}
+
+pub func decoder.slice_weighted_bipred_idc() base.u32 {
+    return this.tpps_weighted_bipred[this.sh_pps] as base.u32
+}

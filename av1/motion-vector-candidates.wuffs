@@ -1,0 +1,787 @@
+// AV1 v1.0.0 Errata 1 §7.10.2. Reference-MV candidates for single-reference
+// blocks and the shared state used by compound reference selection.
+
+pri const MV_NEAR_WEIGHT : base.u32 = 640
+
+pri struct motion_vector_candidates?(
+        count : base.u32[..= 8],
+        // NEWMV in bits 0–2, GLOBALMV in bit 3, REFMV in bits 4–6.
+        mode_context : base.u32,
+        tile_cols    : base.u32[..= 1024],
+        tile_rows    : base.u32[..= 4096],
+        frame_x      : base.u32[..= 16383],
+        frame_y      : base.u32[..= 16383],
+        frame_cols   : base.u32[..= 16384],
+        frame_rows   : base.u32[..= 16384],
+        sign_bias    : base.u32,
+        global_refs  : base.u32,
+        // The frame enables reference MVs, but has no temporal motion field.
+        temporal_empty : base.bool,
+        // Every sample in the projected temporal motion field is available
+        // and zero. The caller establishes this from the source pictures.
+        temporal_zero : base.bool,
+        have_pairs    : base.bool,
+        intra_copy    : base.bool,
+        target_ref    : base.u32[..= 7],
+        target_global_row : base.i32,
+        target_global_col : base.i32,
+        target_global_row2 : base.i32,
+        target_global_col2 : base.i32,
+        matches       : base.u32[..= 3],
+        found_new     : base.bool,
+) + (
+        rows           : array[8] base.i32,
+        cols           : array[8] base.i32,
+        rows2          : array[8] base.i32,
+        cols2          : array[8] base.i32,
+        weights        : array[8] base.u32,
+        fallback_mv    : array[2] array[2] array[2] base.u32,
+        fallback_count : array[2] array[2] base.u32,
+        // At most a 32-MI superblock row and five preceding rows are live.
+        // The full tile-relative MI row stamp distinguishes recycled cells.
+        // Each cell stores the MV components, block sizes, reference and mode.
+        map          : array[40] array[1024] base.u64,
+        motion_field : inter_motion_field,
+)
+
+pri func motion_vector_candidates.begin!(cols: base.u32[..= 1024], rows: base.u32[..= 4096],
+        frame_x: base.u32[..= 16383], frame_y: base.u32[..= 16383],
+        frame_cols: base.u32[..= 16384], frame_rows: base.u32[..= 16384], sign_bias: base.u32) base.status {
+    var row           : base.u32[..= 40]
+    var col           : base.u32[..= 1024]
+    var rows_to_clear : base.u32[..= 40]
+
+    this.tile_cols = 0
+    this.tile_rows = 0
+    if (args.cols == 0) or (args.rows == 0) or
+            ((args.frame_x + args.cols) > args.frame_cols) or ((args.frame_y + args.rows) > args.frame_rows) {
+        return "#bad AV1 bitstream"
+    }
+    this.tile_cols = args.cols
+    this.tile_rows = args.rows
+    this.frame_x = args.frame_x
+    this.frame_y = args.frame_y
+    this.frame_cols = args.frame_cols
+    this.frame_rows = args.frame_rows
+    this.sign_bias = args.sign_bias
+    this.global_refs = 0
+    this.temporal_empty = false
+    this.temporal_zero = false
+    this.have_pairs = false
+    this.intra_copy = false
+    rows_to_clear = args.rows.min(no_more_than: 40)
+    while row < 40 {
+        if row >= rows_to_clear {
+            break
+        }
+        col = 0
+        while (col < 1024) and (col < this.tile_cols),
+                inv row < 40, {
+            this.map[row][col & 1023] = 0
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+// Set the named references whose global models are ROTZOOM or AFFINE.
+pri func motion_vector_candidates.set_global_references!(mask: base.u32) {
+    this.global_refs = args.mask
+}
+
+// Store the original block width and height in every visible MI. The
+// spatial scan advances by those dimensions even when it starts mid-block.
+pri func motion_vector_candidates.record!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7], new_mv: base.bool,
+        row: base.i32, col: base.i32) base.status {
+    var empty  : slice base.u8
+    var status : base.status
+
+    status = this.record_full!(x: args.x, y: args.y, w: args.w, h: args.h, ref: args.ref, ref2: 0,
+            new_mv: args.new_mv, row: args.row, col: args.col, row2: 0, col2: 0,
+            filter_x: 0, filter_y: 0, workspace: empty)
+    return status
+}
+
+pri func motion_vector_candidates.pair_workbuf_len() base.u64 {
+    return 160 * (this.tile_cols as base.u64)
+}
+
+// The optional rolling pair map holds only the second MV. The primary
+// cell's valid row stamp and second reference gate reads of that map.
+pri func motion_vector_candidates.record_full!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7], ref2: base.u32[..= 7],
+        new_mv: base.bool, row: base.i32, col: base.i32, row2: base.i32, col2: base.i32,
+        filter_x: base.u32[..= 3], filter_y: base.u32[..= 3], workspace: slice base.u8) base.status {
+    var status : base.status
+    status = this.record_full_with_global!(x: args.x, y: args.y, w: args.w, h: args.h,
+            ref: args.ref, ref2: args.ref2, new_mv: args.new_mv, global_mv: false,
+            row: args.row, col: args.col, row2: args.row2, col2: args.col2,
+            filter_x: args.filter_x, filter_y: args.filter_y, workspace: args.workspace)
+    return status
+}
+
+pri func motion_vector_candidates.record_full_with_global!(x: base.u32[..= 1023],
+        y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7],
+        ref2: base.u32[..= 7], new_mv: base.bool, global_mv: base.bool, row: base.i32,
+        col: base.i32, row2: base.i32, col2: base.i32, filter_x: base.u32[..= 3],
+        filter_y: base.u32[..= 3], workspace: slice base.u8) base.status {
+    var edge     : base.u32[..= 4127]
+    var right    : base.u32[..= 1024]
+    var bottom   : base.u32[..= 4096]
+    var x        : base.u32
+    var y        : base.u32
+    var row      : base.i64[-2147_483648 ..= 2147_483647]
+    var col      : base.i64[-2147_483648 ..= 2147_483647]
+    var metadata : base.u64
+    var cell     : base.u64
+    var row2     : base.i64
+    var col2     : base.i64
+    var pair     : base.u32
+    var offset   : base.u64
+    var end      : base.u64
+
+    row = args.row as base.i64
+    col = args.col as base.i64
+    if (args.x >= this.tile_cols) or (args.y >= this.tile_rows) or
+            (row < -16383) or (row > 16383) or (col < -16383) or (col > 16383) {
+        return "#bad AV1 bitstream"
+    }
+    metadata = ((row + 32768) as base.u64) |
+            (((col + 32768) as base.u64) << 16) |
+            ((args.w as base.u64) << 32) | ((args.h as base.u64) << 35) | ((args.ref as base.u64) << 38) |
+            ((args.ref2 as base.u64) << 54) | ((args.filter_x as base.u64) << 57) | ((args.filter_y as base.u64) << 59)
+    if args.new_mv {
+        metadata |= (1 as base.u64) << 41
+    }
+    if args.global_mv and (args.w > 0) and (args.h > 0) {
+        metadata |= (1 as base.u64) << 62
+    }
+    if args.ref2 <> 0 {
+        row2 = args.row2 as base.i64
+        col2 = args.col2 as base.i64
+        if (args.ref == 0) or (args.ref == args.ref2) or
+                (row2 < -16383) or (row2 > 16383) or (col2 < -16383) or (col2 > 16383) {
+            return "#bad AV1 bitstream"
+        }
+        if this.pair_workbuf_len() > args.workspace.length() {
+            return "#short AV1 work buffer"
+        }
+        pair = ((row2 + 32768) as base.u32) | (((col2 + 32768) as base.u32) << 16)
+        this.have_pairs = true
+    }
+    edge = args.x + ((1 as base.u32) << args.w)
+    right = edge.min(no_more_than: this.tile_cols)
+    edge = args.y + ((1 as base.u32) << args.h)
+    bottom = edge.min(no_more_than: this.tile_rows)
+    y = args.y
+    while y < bottom {
+        // The zero-based row fits bits 42..53, including row 4095.
+        // Bit 54 starts ref2. A cleared row-zero cell still reads as
+        // zero. Every recorded cell has a nonzero biased MV component.
+        cell = metadata | (((y & 4095) as base.u64) << 42)
+        x = args.x
+        while x < right {
+            if pair <> 0 {
+                offset = 4 * ((((y % 40) as base.u64) * (this.tile_cols as base.u64)) + ((x & 1023) as base.u64))
+                end = offset + 4
+                if (offset > end) or (end > args.workspace.length()) {
+                    return "#short AV1 work buffer"
+                }
+                if args.workspace[offset .. end].length() < 4 {
+                    return "#short AV1 work buffer"
+                }
+                args.workspace[offset .. end].poke_u32le!(a: pair)
+            }
+            this.map[y % 40][x & 1023] = cell
+            x ~sat+= 1
+        }
+        y ~sat+= 1
+    }
+    return ok
+}
+
+pri func motion_vector_candidates.cell(x: base.u32, y: base.u32) base.u64 {
+    var cell : base.u64
+
+    if (args.x >= this.tile_cols) or (args.y >= this.tile_rows) {
+        return 0
+    }
+    cell = this.map[args.y % 40][args.x & 1023]
+    if ((cell >> 42) & 4095) <> (args.y as base.u64) {
+        return 0
+    }
+    return cell
+}
+
+pri func motion_vector_candidates.cell_ref0(cell: base.u64) base.u32[..= 7] {
+    return ((args.cell >> 38) & 7) as base.u32
+}
+
+pri func motion_vector_candidates.cell_ref1(cell: base.u64) base.u32[..= 7] {
+    return ((args.cell >> 54) & 7) as base.u32
+}
+
+pri func motion_vector_candidates.cell_new(cell: base.u64) base.bool {
+    return (args.cell & ((1 as base.u64) << 41)) <> 0
+}
+
+pri func motion_vector_candidates.cell_filter_x(cell: base.u64) base.u32[..= 3] {
+    return ((args.cell >> 57) & 3) as base.u32
+}
+
+pri func motion_vector_candidates.cell_filter_y(cell: base.u64) base.u32[..= 3] {
+    return ((args.cell >> 59) & 3) as base.u32
+}
+
+pri func motion_vector_candidates.cell_row(cell: base.u64) base.i32[-32768 ..= 32767] {
+    return ((args.cell & 65535) as base.i32) - (32768 as base.i32)
+}
+
+pri func motion_vector_candidates.cell_col(cell: base.u64) base.i32[-32768 ..= 32767] {
+    return (((args.cell >> 16) & 65535) as base.i32) - (32768 as base.i32)
+}
+
+pri func motion_vector_candidates.pair_cell(workspace: roslice base.u8,
+        x: base.u32, y: base.u32) base.u32 {
+    var offset : base.u64
+    var end    : base.u64
+
+    if this.cell_ref1(cell: this.cell(x: args.x, y: args.y)) == 0 {
+        return 0
+    }
+    offset = 4 * ((((args.y % 40) as base.u64) * (this.tile_cols as base.u64)) + ((args.x & 1023) as base.u64))
+    end = offset + 4
+    if (offset > end) or (end > args.workspace.length()) {
+        return 0
+    }
+    if args.workspace[offset .. end].length() < 4 {
+        return 0
+    }
+    return args.workspace[offset .. end].peek_u32le()
+}
+
+pri func motion_vector_candidates.pair_row(cell: base.u32) base.i32[-32768 ..= 32767] {
+    return ((args.cell & 65535) as base.i32) - (32768 as base.i32)
+}
+
+pri func motion_vector_candidates.pair_col(cell: base.u32) base.i32[-32768 ..= 32767] {
+    return (((args.cell >> 16) & 65535) as base.i32) - (32768 as base.i32)
+}
+
+pri func motion_vector_candidates.cell_size(cell: base.u64, left: base.bool) base.u32[..= 32] {
+    var exponent : base.u32[..= 7]
+
+    if args.left {
+        exponent = ((args.cell >> 35) & 7) as base.u32
+    } else {
+        exponent = ((args.cell >> 32) & 7) as base.u32
+    }
+    return (1 as base.u32) << exponent.min(no_more_than: 5)
+}
+
+pri func motion_vector_candidates.find!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7],
+        global_row: base.i32, global_col: base.i32, has_top_right: base.bool) base.status {
+    var status : base.status
+    var empty  : roslice base.u8
+
+    status = this.find_with_field!(x: args.x, y: args.y, w: args.w, h: args.h, ref: args.ref,
+            global_row: args.global_row, global_col: args.global_col, has_top_right: args.has_top_right,
+            field: empty, workspace: empty, target_distance: 0, force_integer: false, allow_high_precision: true)
+    return status
+}
+
+// An empty field slice uses the legacy absent or uniform-zero modes.
+// Otherwise it contains the frame-wide projected 8x8 field, including
+// any unavailable samples, before scaling to the chosen reference.
+pri func motion_vector_candidates.find_with_field!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7],
+        global_row: base.i32, global_col: base.i32, has_top_right: base.bool,
+        field: roslice base.u8, workspace: roslice base.u8, target_distance: base.i32,
+        force_integer: base.bool, allow_high_precision: base.bool) base.status {
+    var width           : base.u32[..= 32]
+    var height          : base.u32[..= 32]
+    var far_x           : base.u32[..= 6]
+    var far_y           : base.u32[..= 6]
+    var adj_x           : base.u32[..= 1]
+    var adj_y           : base.u32[..= 1]
+    var processed_x     : base.u32
+    var processed_y     : base.u32
+    var distance_x      : base.u32[..= 7]
+    var distance_y      : base.u32[..= 7]
+    var distance        : base.u32[..= 7]
+    var near_count      : base.u32[..= 8]
+    var close_matches   : base.u32[..= 2]
+    var total_matches   : base.u32[..= 2]
+    var new_mv          : base.bool
+    var extra_limit     : base.u32[..= 16]
+    var required_field  : base.u64
+    var temporal_weight : base.u32
+    var i               : base.u32[..= 8]
+
+    this.count = 0
+    this.mode_context = 0
+    // Section 7.10.2.1 produces global candidates before assign_mv.
+    // The 14-bit magnitude limit applies to assigned MVs in 6.10,
+    // not unused candidates. Keep the warper's full signed range here.
+    if (args.x >= this.tile_cols) or (args.y >= this.tile_rows) or (args.ref == 0) or
+            (args.global_row < -32768) or ((args.global_row as base.i64) > 32767) or
+            (args.global_col < -32768) or ((args.global_col as base.i64) > 32767) {
+        return "#bad AV1 bitstream"
+    }
+    if args.field.length() <> 0 {
+        required_field = 4 * ((((this.frame_cols + 1) >> 1) as base.u64) *
+                (((this.frame_rows + 1) >> 1) as base.u64))
+        if args.field.length() < required_field {
+            return "#short AV1 work buffer"
+        }
+    }
+    if this.have_pairs and (args.workspace.length() < this.pair_workbuf_len()) {
+        return "#short AV1 work buffer"
+    }
+    this.target_ref = args.ref
+    this.target_global_row = args.global_row
+    this.target_global_col = args.global_col
+    this.matches = 0
+    this.found_new = false
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    far_x = 6
+    far_y = 6
+    if width == 1 {
+        adj_x = args.x & 1
+        far_x = 4 ~sat- adj_x
+    }
+    if height == 1 {
+        adj_y = args.y & 1
+        far_y = 4 ~sat- adj_y
+    }
+    far_x = far_x.min(no_more_than: args.x)
+    far_y = far_y.min(no_more_than: args.y)
+    if far_y >= 1 {
+        processed_y = this.scan_edge!(along: args.x, across: args.y, length: width,
+                distance: 1, max_distance: far_y, left: false, workspace: args.workspace)
+    }
+    if far_x >= 1 {
+        processed_x = this.scan_edge!(along: args.y, across: args.x, length: height,
+                distance: 1, max_distance: far_x, left: true, workspace: args.workspace)
+    }
+    if args.has_top_right and (width <= 16) and (height <= 16) and (args.y > 0) {
+        this.add_matching!(x: args.x + width, y: args.y ~sat- 1, weight: 4, left: false,
+                workspace: args.workspace)
+    }
+    close_matches = (this.matches & 1) + (this.matches >> 1)
+    near_count = this.count
+    new_mv = this.found_new
+    while (i < 8) and (i < near_count) {
+        this.weights[i & 7] ~sat+= MV_NEAR_WEIGHT
+        i += 1
+    }
+
+    if args.field.length() <> 0 {
+        this.scan_temporal!(x: args.x, y: args.y, width: width, height: height,
+                field: args.field, target_distance: args.target_distance, force_integer: args.force_integer,
+                allow_high_precision: args.allow_high_precision, global_row: args.global_row, global_col: args.global_col)
+    } else if this.temporal_zero {
+        temporal_weight = this.zero_temporal_weight(x: args.x, y: args.y, width: width, height: height)
+        if temporal_weight > 0 {
+            this.add!(row: 0, col: 0, weight: temporal_weight, extend: false)
+        }
+        if (not this.has_temporal_sample(x: args.x, y: args.y, dx: 0, dy: 0, extension: false)) or
+                (args.global_row < -15) or ((args.global_row as base.i64) > 15) or
+                (args.global_col < -15) or ((args.global_col as base.i64) > 15) {
+            this.mode_context = 8
+        }
+    } else if this.temporal_empty {
+        this.mode_context = 8
+    }
+
+    if (args.x > 0) and (args.y > 0) {
+        this.add_matching!(x: args.x ~sat- 1, y: args.y ~sat- 1, weight: 4, left: false,
+                workspace: args.workspace)
+    }
+    distance = 3
+    while distance <= 5 {
+        distance_y = distance ~sat- adj_y
+        distance_x = distance ~sat- adj_x
+        if (distance_y <= far_y) and (distance_y > processed_y) {
+            processed_y = this.scan_edge!(along: args.x, across: args.y, length: width,
+                    distance: distance_y, max_distance: far_y, left: false, workspace: args.workspace)
+        }
+        if (distance_x <= far_x) and (distance_x > processed_x) {
+            processed_x = this.scan_edge!(along: args.y, across: args.x, length: height,
+                    distance: distance_x, max_distance: far_x, left: true, workspace: args.workspace)
+        }
+        distance += 2
+    }
+    total_matches = (this.matches & 1) + (this.matches >> 1)
+    this.set_mode_context!(close_matches: close_matches, total_matches: total_matches, new_mv: new_mv)
+    this.sort!(start: 0, end: near_count)
+    this.sort!(start: near_count, end: this.count)
+
+    // §7.10.2.13 accepts only candRef > INTRA_FRAME. In an IntraBC
+    // tile, even a nonzero internal INTRABC_REFERENCE denotes INTRA_FRAME.
+    // Keep the normal spatial scan, but skip this extra search entirely.
+    if (this.count < 2) and (not this.intra_copy) {
+        extra_limit = width.min(no_more_than: 16).min(no_more_than: height)
+        extra_limit = extra_limit.min(no_more_than: this.tile_cols ~sat- args.x)
+        extra_limit = extra_limit.min(no_more_than: this.tile_rows ~sat- args.y)
+        if args.y > 0 {
+            this.extend!(along: args.x, across: args.y ~sat- 1, limit: extra_limit, left: false,
+                    workspace: args.workspace)
+        }
+        if args.x > 0 {
+            this.extend!(along: args.y, across: args.x ~sat- 1, limit: extra_limit, left: true,
+                    workspace: args.workspace)
+        }
+    }
+    i = 0
+    while (i < 8) and (i < this.count) {
+        this.rows[i & 7] = this.clamp(value: this.rows[i & 7], position: this.frame_y + args.y,
+                size: height, dimension: this.frame_rows)
+        this.cols[i & 7] = this.clamp(value: this.cols[i & 7], position: this.frame_x + args.x,
+                size: width, dimension: this.frame_cols)
+        i += 1
+    }
+    // The first two candidates are always usable. Global motion padding
+    // does not contribute to count or DRL signaling.
+    while i < 2 {
+        this.rows[i] = args.global_row
+        this.cols[i] = args.global_col
+        this.weights[i] = 0
+        i += 1
+    }
+    return ok
+}
+
+pri func motion_vector_candidates.set_mode_context!(close_matches: base.u32[..= 2],
+        total_matches: base.u32[..= 2], new_mv: base.bool) {
+    var new_context : base.u32
+    var ref_context : base.u32[..= 5]
+
+    ref_context = args.total_matches
+    if args.close_matches == 0 {
+        if args.total_matches > 0 {
+            new_context = 1
+        }
+    } else if args.close_matches == 1 {
+        new_context = 3
+        if args.new_mv {
+            new_context = 2
+        }
+        ref_context += 2
+    } else {
+        new_context = 5
+        if args.new_mv {
+            new_context = 4
+        }
+        ref_context = 5
+    }
+    this.mode_context |= new_context | (ref_context << 4)
+}
+
+// §7.10.2.5. Sample the already projected 8x8 field. Identical zero
+// candidates can be added together, retaining their total weight.
+pri func motion_vector_candidates.zero_temporal_weight(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 32], height: base.u32[..= 32]) base.u32 {
+    var dx     : base.u32[..= 20]
+    var dy     : base.u32[..= 20]
+    var step_x : base.u32[..= 4]
+    var step_y : base.u32[..= 4]
+    var weight : base.u32
+
+    step_x = 2
+    step_y = 2
+    if args.width >= 16 {
+        step_x = 4
+    }
+    if args.height >= 16 {
+        step_y = 4
+    }
+    while (dy < 16) and (dy < args.height) {
+        dx = 0
+        while (dx < 16) and (dx < args.width),
+                inv dy < 16, {
+            if this.has_temporal_sample(x: args.x, y: args.y, dx: dx as base.i32,
+                    dy: dy as base.i32, extension: false) {
+                weight ~sat+= 2
+            }
+            dx += step_x
+        }
+        dy += step_y
+    }
+    if (args.width >= 2) and (args.width < 16) and (args.height >= 2) and (args.height < 16) {
+        if this.has_temporal_sample(x: args.x, y: args.y, dx: -2,
+                dy: args.height as base.i32, extension: true) {
+            weight ~sat+= 2
+        }
+        if this.has_temporal_sample(x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: args.height as base.i32, extension: true) {
+            weight ~sat+= 2
+        }
+        if this.has_temporal_sample(x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: (args.height ~sat- 2) as base.i32, extension: true) {
+            weight ~sat+= 2
+        }
+    }
+    return weight
+}
+
+pri func motion_vector_candidates.has_temporal_sample(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        dx: base.i32[-2 ..= 16], dy: base.i32[-2 ..= 16], extension: base.bool) base.bool {
+    var row : base.i64
+    var col : base.i64
+
+    if args.extension {
+        row = (((this.frame_y + args.y) & 15) as base.i64) + (args.dy as base.i64)
+        col = (((this.frame_x + args.x) & 15) as base.i64) + (args.dx as base.i64)
+        if (row < (0 as base.i64)) or (row >= (16 as base.i64)) or
+                (col < (0 as base.i64)) or (col >= (16 as base.i64)) {
+            return false
+        }
+    }
+    row = ((args.y + (1 ^ ((this.frame_y + args.y) & 1))) as base.i64) + (args.dy as base.i64)
+    col = ((args.x + (1 ^ ((this.frame_x + args.x) & 1))) as base.i64) + (args.dx as base.i64)
+    return (row >= (0 as base.i64)) and (row < (this.tile_rows as base.i64)) and
+            (col >= (0 as base.i64)) and (col < (this.tile_cols as base.i64))
+}
+
+pri func motion_vector_candidates.scan_edge!(along: base.u32[..= 4095], across: base.u32[..= 4095],
+        length: base.u32[..= 32], distance: base.u32[..= 6], max_distance: base.u32[..= 6],
+        left: base.bool, workspace: roslice base.u8) base.u32 {
+    var available     : base.u32[..= 4096]
+    var end           : base.u32[..= 16]
+    var start         : base.u32[..= 1]
+    var offset        : base.u32[..= 48]
+    var sample_along  : base.u32[..= 4112]
+    var sample_across : base.u32[..= 4095]
+    var cell          : base.u64
+    var size          : base.u32[..= 32]
+    var step          : base.u32[..= 32]
+    var minimum_step  : base.u32[..= 4]
+    var covered       : base.u32[..= 7]
+    var processed     : base.u32
+    var weight        : base.u32[..= 7]
+    var x             : base.u32
+    var y             : base.u32
+
+    available = this.tile_cols
+    if args.left {
+        available = this.tile_rows
+    }
+    end = args.length.min(no_more_than: 16).min(no_more_than: available ~sat- args.along)
+    minimum_step = 1
+    if args.distance > 1 {
+        start = 1
+        if args.length == 1 {
+            start ~sat-= args.along & 1
+        }
+        minimum_step = 2
+    }
+    if args.length >= 16 {
+        minimum_step = 4
+    }
+    sample_across = args.across ~sat- args.distance
+    while (offset < 16) and (offset < end) {
+        sample_along = args.along + start + offset
+        if sample_along >= available {
+            break
+        }
+        if args.left {
+            x = sample_across
+            y = sample_along
+        } else {
+            x = sample_along
+            y = sample_across
+        }
+        cell = this.cell(x: x, y: y)
+        size = this.cell_size(cell: cell, left: args.left)
+        step = args.length.min(no_more_than: size).max(no_less_than: minimum_step)
+        weight = 2
+        if (args.length >= 2) and (args.length <= size) {
+            covered = (args.max_distance ~sat- args.distance) + 1
+            covered = covered.min(no_more_than: this.cell_size(cell: cell, left: not args.left))
+            weight = weight.max(no_less_than: covered)
+            processed = (covered + args.distance) ~sat- 1
+        }
+        this.add_matching!(x: x, y: y, weight: step * weight, left: args.left, workspace: args.workspace)
+        offset += step
+    }
+    return processed
+}
+
+pri func motion_vector_candidates.add_matching!(x: base.u32, y: base.u32, weight: base.u32,
+        left: base.bool, workspace: roslice base.u8) {
+    var cell : base.u64
+    var pair : base.u32
+    var row  : base.i32
+    var col  : base.i32
+
+    cell = this.cell(x: args.x, y: args.y)
+    if this.cell_ref0(cell: cell) == this.target_ref {
+        row = this.cell_row(cell: cell)
+        col = this.cell_col(cell: cell)
+    } else if this.cell_ref1(cell: cell) == this.target_ref {
+        pair = this.pair_cell(workspace: args.workspace, x: args.x, y: args.y)
+        if pair == 0 {
+            return nothing
+        }
+        row = this.pair_row(cell: pair)
+        col = this.pair_col(cell: pair)
+    } else {
+        return nothing
+    }
+    if args.left {
+        this.matches |= 2
+    } else {
+        this.matches |= 1
+    }
+    if this.cell_new(cell: cell) {
+        this.found_new = true
+    }
+    if this.use_current_global(cell: cell, ref: this.target_ref) {
+        row = this.target_global_row
+        col = this.target_global_col
+    }
+    this.add!(row: row, col: col, weight: args.weight, extend: false)
+}
+
+// A matching global neighbor under a non-translational model uses the
+// vector projected at this block's center. Fallback scans keep recorded
+// neighbor vectors even when the neighbor used global prediction.
+pri func motion_vector_candidates.use_current_global(cell: base.u64,
+        ref: base.u32[..= 7]) base.bool {
+    return (((args.cell >> 62) & 1) <> 0) and (((this.global_refs >> args.ref) & 1) <> 0)
+}
+
+pri func motion_vector_candidates.add!(row: base.i32, col: base.i32, weight: base.u32, extend: base.bool) {
+    var i : base.u32[..= 8]
+
+    while (i < 8) and (i < this.count) {
+        if (this.rows[i & 7] == args.row) and (this.cols[i & 7] == args.col) {
+            if not args.extend {
+                this.weights[i & 7] ~sat+= args.weight
+            }
+            return nothing
+        }
+        i += 1
+    }
+    if this.count < 8 {
+        this.rows[this.count] = args.row
+        this.cols[this.count] = args.col
+        this.weights[this.count] = args.weight
+        this.count += 1
+    }
+}
+
+pri func motion_vector_candidates.sort!(start: base.u32[..= 8], end: base.u32[..= 8]) {
+    var i          : base.u32[..= 9]
+    var p          : base.u32[..= 7]
+    var q          : base.u32[..= 7]
+    var limit      : base.u32[..= 8]
+    var next_limit : base.u32[..= 8]
+    var row        : base.i32
+    var col        : base.i32
+    var weight     : base.u32
+
+    limit = args.end
+    while limit > args.start {
+        next_limit = args.start
+        i = args.start + 1
+        while (i < 8) and (i < limit) {
+            p = (i ~sat- 1) & 7
+            q = i & 7
+            if this.weights[p] < this.weights[q] {
+                row = this.rows[p]
+                col = this.cols[p]
+                weight = this.weights[p]
+                this.rows[p] = this.rows[q]
+                this.cols[p] = this.cols[q]
+                this.weights[p] = this.weights[q]
+                this.rows[q] = row
+                this.cols[q] = col
+                this.weights[q] = weight
+                next_limit = q
+            }
+            i += 1
+        }
+        limit = next_limit
+    }
+}
+
+pri func motion_vector_candidates.extend!(along: base.u32[..= 4095], across: base.u32[..= 4095],
+        limit: base.u32[..= 16], left: base.bool, workspace: roslice base.u8) {
+    var offset : base.u32[..= 48]
+    var cell   : base.u64
+    var size   : base.u32[..= 32]
+    var ref    : base.u32[..= 7]
+    var x      : base.u32
+    var y      : base.u32
+    var pair   : base.u32
+
+    while (offset < 16) and (offset < args.limit) and (this.count < 2) {
+        if args.left {
+            x = args.across
+            y = args.along + offset
+        } else {
+            x = args.along + offset
+            y = args.across
+        }
+        cell = this.cell(x: x, y: y)
+        ref = this.cell_ref0(cell: cell)
+        if ref > 0 {
+            this.extend_candidate!(row: this.cell_row(cell: cell), col: this.cell_col(cell: cell), ref: ref)
+        }
+        ref = this.cell_ref1(cell: cell)
+        // The stopping condition applies between neighboring blocks.
+        // Both references from the final compound neighbor may be added.
+        if ref > 0 {
+            pair = this.pair_cell(workspace: args.workspace, x: x, y: y)
+            if pair <> 0 {
+                this.extend_candidate!(row: this.pair_row(cell: pair), col: this.pair_col(cell: pair), ref: ref)
+            }
+        }
+        size = this.cell_size(cell: cell, left: args.left)
+        offset += size
+    }
+}
+
+pri func motion_vector_candidates.extend_candidate!(row: base.i32[-32768 ..= 32767],
+        col: base.i32[-32768 ..= 32767], ref: base.u32[..= 7]) {
+    if (((this.sign_bias >> args.ref) ^ (this.sign_bias >> this.target_ref)) & 1) <> 0 {
+        this.add!(row: -args.row, col: -args.col, weight: 2, extend: true)
+    } else {
+        this.add!(row: args.row, col: args.col, weight: 2, extend: true)
+    }
+}
+
+pri func motion_vector_candidates.clamp(value: base.i32, position: base.u32[..= 20478],
+        size: base.u32[..= 32], dimension: base.u32[..= 16384]) base.i32 {
+    var lower : base.i32
+    var upper : base.i32
+
+    lower = -((((args.position + args.size) * 32) + 128) as base.i32)
+    upper = ((((args.dimension as base.i32) - (args.position as base.i32)) * (32 as base.i32)) + (128 as base.i32))
+    if args.value < lower {
+        return lower
+    }
+    if args.value > upper {
+        return upper
+    }
+    return args.value
+}
+
+pri func motion_vector_candidates.drl_context(index: base.u32[..= 6]) base.u32[..= 2] {
+    if (args.index + 1) >= this.count {
+        return 0
+    }
+    if this.weights[args.index + 1] < MV_NEAR_WEIGHT {
+        if this.weights[args.index] < MV_NEAR_WEIGHT {
+            return 2
+        }
+        return 1
+    }
+    return 0
+}

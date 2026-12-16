@@ -1,0 +1,144 @@
+// AV1 v1.0.0 Errata 1, palette mode info.
+
+// For luma, neighbors is the number of neighboring blocks using a palette.
+// For chroma, it is 1 if the current block uses a luma palette and 0 otherwise.
+// The caller checks screen content, block dimensions and DC prediction first.
+pri func symbol_reader.read_palette_size!(src: roslice base.u8,
+        cdfs: ptr array[108] array[15] base.u16, adapt: base.bool, plane: base.u32[..= 1],
+        block_context: base.u32[..= 6], neighbors: base.u32[..= 2]) base.u32[..= 8] {
+    var model : base.u32[..= 106]
+    var symbol : base.u32
+
+    model = 70 + (3 * args.block_context) + args.neighbors
+    if args.plane <> 0 {
+        model = 91 + args.neighbors.min(no_more_than: 1)
+    }
+    symbol = this.read_symbol!(src: args.src,
+            cdf: args.cdfs[model][..] as ptr array[15] base.u16, n: 2, adapt: args.adapt)
+    if symbol == 0 {
+        return 0
+    }
+    model = 93 + (7 * args.plane) + args.block_context
+    symbol = this.read_symbol!(src: args.src,
+            cdf: args.cdfs[model][..] as ptr array[15] base.u16, n: 7, adapt: args.adapt)
+    return symbol.min(no_more_than: 6) + 2
+}
+
+// Decode luma or U colors from the sorted, deduplicated neighboring cache and
+// the noncached colors signaled with monotonically increasing deltas.
+pri func symbol_reader.read_palette_base_colors!(src: roslice base.u8,
+        cdf: ptr array[15] base.u16, cache: ptr array[16] base.u16, cache_size: base.u32[..= 16],
+        colors: ptr array[8] base.u16, count: base.u32[..= 8], luma: base.bool,
+        bit_depth: base.u32[8 ..= 12]) base.status {
+    var selected : array[8] base.u16
+    var fresh : array[8] base.u16
+    var i : base.u32[..= 16]
+    var cached : base.u32[..= 8]
+    var transmitted : base.u32[..= 8]
+    var used_cache : base.u32[..= 8]
+    var used_fresh : base.u32[..= 8]
+    var bit : base.u32
+    var bits : base.u32[..= 12]
+    var color : base.u32
+    var ceiling : base.u32[..= 4095]
+    var delta : base.u32
+    var remaining : base.u32
+    var spacing : base.u32[..= 1]
+
+    while (i < 16) and (i < args.cache_size) and (cached < args.count) and (cached < 8) {
+        bit = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 1)
+        if bit <> 0 {
+            selected[cached] = args.cache[i]
+            cached += 1
+        }
+        i += 1
+    }
+    ceiling = ((1 as base.u32) << args.bit_depth) - 1
+    if args.luma {
+        spacing = 1
+    }
+    if cached < args.count {
+        color = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: args.bit_depth)
+        color = color & ceiling
+        fresh[0] = color as base.u16
+        transmitted = 1
+        if (cached + transmitted) < args.count {
+            bit = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 2)
+            bits = (args.bit_depth - 3) + (bit & 3)
+            while (transmitted < 8) and ((cached + transmitted) < args.count) {
+                delta = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: bits)
+                color ~sat+= delta
+                color ~sat+= spacing
+                color = color.min(no_more_than: ceiling)
+                fresh[transmitted] = color as base.u16
+                remaining = (ceiling + 1) ~sat- spacing
+                remaining ~sat-= color
+                while (bits > 0) and (((1 as base.u32) << (bits ~sat- 1)) >= remaining),
+                        inv transmitted < 8, {
+                    bits -= 1
+                }
+                transmitted += 1
+            }
+        }
+    }
+    i = 0
+    while (i < 8) and (i < args.count) {
+        if (used_cache < cached) and (used_cache < 8) and
+                ((used_fresh >= transmitted) or (selected[used_cache & 7] <= fresh[used_fresh & 7])) {
+            args.colors[i] = selected[used_cache]
+            used_cache += 1
+        } else if used_fresh < 8 {
+            args.colors[i] = fresh[used_fresh]
+            used_fresh += 1
+        }
+        i += 1
+    }
+    if this.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+// V values are transmitted as literals or as signed differences modulo the
+// sample range. Their order follows the U palette rather than a value sort.
+pri func symbol_reader.read_palette_v_colors!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        colors: ptr array[8] base.u16, count: base.u32[..= 8], bit_depth: base.u32[8 ..= 12]) base.status {
+    var use_delta : base.u32
+    var bits : base.u32[..= 12]
+    var i : base.u32[..= 8]
+    var literal : base.u32
+    var sign : base.u32
+    var color : base.u32
+    var ceiling : base.u32[..= 4095]
+
+    if args.count == 0 {
+        return ok
+    }
+    ceiling = ((1 as base.u32) << args.bit_depth) - 1
+    use_delta = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 1)
+    if use_delta <> 0 {
+        literal = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 2)
+        bits = (args.bit_depth - 4) + (literal & 3)
+    }
+    while (i < 8) and (i < args.count) {
+        if (use_delta == 0) or (i == 0) {
+            color = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: args.bit_depth)
+        } else {
+            literal = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: bits)
+            if literal <> 0 {
+                sign = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 1)
+                if sign == 0 {
+                    color ~mod+= literal
+                } else {
+                    color ~mod-= literal
+                }
+            }
+        }
+        args.colors[i] = (color & ceiling) as base.u16
+        i += 1
+    }
+    if this.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}

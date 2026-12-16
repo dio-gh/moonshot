@@ -1,0 +1,415 @@
+// AV1 v1.0.0 Errata 1, §§5.11.39 and 8.3. The reverse coefficient pass
+// uses a row-major grid padded by four rows and columns.
+
+pri const COLOR_COEFF_CLASS_2D : base.u32 = 0
+pri const COLOR_COEFF_CLASS_HORIZ : base.u32 = 1
+pri const COLOR_COEFF_CLASS_VERT : base.u32 = 2
+
+pri const COLOR_COEFF_MODEL_EOB_EXTRA : base.u32 = 28
+pri const COLOR_COEFF_MODEL_BASE_EOB : base.u32 = 118
+pri const COLOR_COEFF_MODEL_BASE : base.u32 = 158
+pri const COLOR_COEFF_MODEL_BR : base.u32 = 578
+
+pri func color_tile_state.begin_coeff_cdfs!() {
+    var i : base.u32[..= 28]
+    var j : base.u32[..= 12]
+    var k : base.u32[..= 718]
+    var q_context : base.u32[..= 3]
+    var eob_offset : base.u32[..= 84]
+    var coeff_offset : base.u32[..= 2154]
+
+    q_context = this.coeff_q_context()
+    eob_offset = 28 * q_context
+    coeff_offset = 718 * q_context
+    while i < 28 {
+        j = 0
+        while j < 12,
+                inv i < 28, {
+            this.coeff_cdf[i][j] = COLOR_EOB_CDF[eob_offset + i][j]
+            j += 1
+        }
+        i += 1
+    }
+    while k < 718 {
+        j = 0
+        while j < 5,
+                inv k < 718, {
+            this.coeff_cdf[28 + k][j] = COLOR_COEFF_CDF[coeff_offset + k][j]
+            j += 1
+        }
+        k += 1
+    }
+    this.coeff_cdfs_ready = true
+}
+
+pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base.u32[..= 2],
+        log2_width: base.u32[..= 6], log2_height: base.u32[..= 6], tx_type: base.u32[..= 15],
+        sign_context: base.u32[..= 2],
+        fill_block: base.bool, use_matrix: base.bool) base.status {
+    var plane_type : base.u32[..= 1]
+    var coded_log2_width : base.u32[..= 5]
+    var coded_log2_height : base.u32[..= 5]
+    var size_ctx : base.u32[..= 4]
+    var area_ctx : base.u32[..= 6]
+    var br_size_ctx : base.u32[..= 3]
+    var coded_width : base.u32[..= 32]
+    var coded_height : base.u32[..= 32]
+    var area : base.u32[..= 1024]
+    var raw_scan_offset : base.u32
+    var scan_offset : base.u32[..= 3343]
+    var tx_ctx : base.u32[..= 24]
+    var tx_class : base.u32[..= 2]
+    var ctx : base.u32[..= 3]
+    var model : base.u32[..= 745]
+    var sign_model : base.u32[..= 92]
+    var br_model_base : base.u32[..= 725]
+    var symbols : base.u32[..= 11]
+    var symbol : base.u32
+    var eob : base.u32[..= 1024]
+    var eob_offset : base.u32
+    var eob_shift : base.u32[..= 8]
+    var i : base.u32[..= 1024]
+    var level_index : base.u32[..= 1296]
+    var level_end : base.u32[..= 1296]
+    var last : base.u32[..= 1023]
+    var coefficient_pos : base.u32[..= 1023]
+    var coefficient : base.i32
+    var row : base.u32[..= 31]
+    var col : base.u32[..= 31]
+    var grid_pos : base.u32[..= 1147]
+    var level : base.u32
+    var tmp : base.u32
+    var word : base.u32[..= 0x8F7F_FFFF]
+    var sum : base.u32
+    var base_offset : base.u32[..= 36]
+    var br_offset : base.u32[..= 14]
+    var base_mag : base.u32[..= 4]
+    var br_mag : base.u32[..= 6]
+    var neighbor3 : base.u32[..= 72]
+    var neighbor4 : base.u32[..= 108]
+    var neighbor5 : base.u32[..= 144]
+    var rect_mask : base.u32
+    var rect_offset : base.u32[..= 16]
+    var packed : base.u32
+    var start : base.u32
+    var total : base.u32
+    var extension : base.u32
+    var sign : base.i32[..= 1]
+    var matrix_level : base.u32[..= 15]
+    var matrix_row : base.u32[..= 31]
+    var weight : base.u32[..= 255]
+    var dc_q : base.i32
+    var ac_q : base.i32
+    var dc_step : base.u32[..= 65535]
+    var ac_step : base.u32[..= 65535]
+    var depth : base.u32[..= 12]
+    var shift : base.u32[..= 2]
+    var limit : base.u32[..= 524287]
+    var clip_limit : base.u32[..= 524288]
+    var mag : base.u32
+    var step : base.u32[..= 65535]
+
+    if not this.lossy.coeff_cdfs_ready {
+        this.lossy.begin_coeff_cdfs!()
+    }
+    if args.plane <> 0 {
+        plane_type = 1
+    }
+    matrix_level = this.lossy.matrix_y
+    dc_q = this.color_qindex(delta: this.lossy.delta_q_y_dc)
+    ac_q = this.lossy.current_q as base.i32
+    if args.plane == 1 {
+        matrix_level = this.lossy.matrix_u
+        dc_q = this.color_qindex(delta: this.lossy.delta_q_u_dc)
+        ac_q = this.color_qindex(delta: this.lossy.delta_q_u_ac)
+    } else if args.plane == 2 {
+        matrix_level = this.lossy.matrix_v
+        dc_q = this.color_qindex(delta: this.lossy.delta_q_v_dc)
+        ac_q = this.color_qindex(delta: this.lossy.delta_q_v_ac)
+    }
+    if (not args.use_matrix) or (args.log2_width < 2) or (args.log2_height < 2) {
+        matrix_level = 15
+    }
+    matrix_row = (matrix_level << 1) + plane_type
+    coded_log2_width = args.log2_width.min(no_more_than: 5)
+    coded_log2_height = args.log2_height.min(no_more_than: 5)
+    area_ctx = (coded_log2_width + coded_log2_height) ~sat- 4
+    size_ctx = (((args.log2_width + args.log2_height + 1) >> 1) ~sat- 2)
+    br_size_ctx = size_ctx.min(no_more_than: 3)
+    coded_width = (1 as base.u32) << coded_log2_width
+    coded_height = (1 as base.u32) << coded_log2_height
+    area = coded_width * coded_height
+    tx_class = this.color_coeff_class(tx_type: args.tx_type)
+    tx_ctx = (5 * (args.log2_width ~sat- 2)) + (args.log2_height ~sat- 2)
+    raw_scan_offset = COLOR_COEFF_SCAN_OFFSET[tx_ctx] as base.u32
+    if (raw_scan_offset + area) > 3344 {
+        return "#unsupported AV1 feature"
+    }
+    scan_offset = raw_scan_offset.min(no_more_than: 3343)
+    symbols = coded_log2_width + coded_log2_height + 1
+    model = (4 * area_ctx) + (2 * plane_type)
+    if tx_class <> COLOR_COEFF_CLASS_2D {
+        model += 1
+    }
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, n: symbols, adapt: this.adapt)
+    if symbol >= symbols {
+        return "#bad AV1 bitstream"
+    }
+    eob_offset = symbol ~sat+ 1
+    if (symbol >= 2) and (symbol < 11) {
+        eob_shift = symbol ~sat- 2
+        model = COLOR_COEFF_MODEL_EOB_EXTRA + (18 * size_ctx) + (9 * plane_type) + eob_shift
+        eob_offset = this.entropy.read_symbol!(src: args.src,
+                cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+        eob_offset = (1 + ((2 as base.u32) << eob_shift)) + ((eob_offset & 1) << eob_shift)
+        if eob_shift > 0 {
+            eob_offset ~sat+= this.read_color_literal!(src: args.src, n: eob_shift)
+        }
+    }
+    if (eob_offset == 0) or (eob_offset > area) or (eob_offset > 1024) {
+        return "#bad AV1 bitstream"
+    }
+    eob = eob_offset.min(no_more_than: 1024)
+    last = (eob ~sat- 1) & 1023
+    this.lossy.eob = eob
+    if eob > 1 {
+        // The largest neighbor offset is four rows below the last
+        // coefficient. Clear just those rows plus the coded height.
+        level_end = (coded_height + 4) * 36
+        while (level_index < 1296) and (level_index < level_end) {
+            this.lossy.coeff_levels[level_index] = 0
+            level_index += 1
+        }
+    }
+    if (eob > 1) or args.fill_block {
+        while (i < 1024) and (i < area) {
+            this.lossy.dequantized[i] = 0
+            i += 1
+        }
+    }
+    br_model_base = COLOR_COEFF_MODEL_BR + (42 * br_size_ctx) + (21 * plane_type)
+    // The base and BR contexts share three neighboring levels. Their
+    // low nibbles hold clipped levels. The three high nibbles contribute
+    // to BR alone. Sum them before decoding the base symbol.
+    neighbor3 = 37
+    neighbor4 = 2
+    neighbor5 = 72
+    if tx_class == COLOR_COEFF_CLASS_HORIZ {
+        neighbor3 = 2
+        neighbor4 = 3
+        neighbor5 = 4
+    } else if tx_class == COLOR_COEFF_CLASS_VERT {
+        neighbor3 = 72
+        neighbor4 = 108
+        neighbor5 = 144
+    }
+    // Two rectangular shapes use the square 32x32 scan but take the
+    // rectangular context in their first two rows or columns, except DC.
+    if (args.log2_width == 5) and (args.log2_height == 6) {
+        rect_mask = 0x8_0000
+        rect_offset = 11
+    } else if (args.log2_width == 6) and (args.log2_height == 5) {
+        rect_mask = 0x10_0000
+        rect_offset = 16
+    }
+
+    // Read the final position first. Unlike the remaining symbols,
+    // its model depends on the scan index, not neighboring levels.
+    if last == 0 {
+        ctx = 0
+    } else if last <= (area >> 3) {
+        ctx = 1
+    } else if last <= (area >> 2) {
+        ctx = 2
+    } else {
+        ctx = 3
+    }
+    model = COLOR_COEFF_MODEL_BASE_EOB + (8 * size_ctx) + (4 * plane_type) + ctx
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, n: 3, adapt: this.adapt)
+    symbol = (symbol & 3) + 1
+    i = eob
+    start = eob
+    while i > 0 {
+        i ~sat-= 1
+        if tx_class == COLOR_COEFF_CLASS_2D {
+            tmp = scan_offset + i
+            word = COLOR_COEFF_SCAN[tmp.min(no_more_than: 3343)]
+            coefficient_pos = word & 1023
+            grid_pos = word >> 21
+            base_offset = (word >> 10) & 31
+            if (word & rect_mask) <> 0 {
+                base_offset = rect_offset
+            }
+        } else {
+            if tx_class == COLOR_COEFF_CLASS_HORIZ {
+                col = (i >> coded_log2_height) & 31
+                row = i & (coded_height ~sat- 1) & 31
+                coefficient_pos = ((row << coded_log2_width) + col) & 1023
+            } else {
+                coefficient_pos = i & 1023
+                col = coefficient_pos & (coded_width ~sat- 1) & 31
+                row = (coefficient_pos >> coded_log2_width) & 31
+            }
+            grid_pos = (36 * row) + col
+            if tx_class == COLOR_COEFF_CLASS_HORIZ {
+                base_offset = 26 + (5 * col.min(no_more_than: 2))
+            } else {
+                base_offset = 26 + (5 * row.min(no_more_than: 2))
+            }
+            if coefficient_pos == 0 {
+                br_offset = 0
+            } else if base_offset == 26 {
+                br_offset = 7
+            } else {
+                br_offset = 14
+            }
+        }
+        sum = 0
+        if i == last {
+            level = symbol
+        } else {
+            sum = (this.lossy.coeff_levels[grid_pos + 1] as base.u32) +
+                    (this.lossy.coeff_levels[grid_pos + 36] as base.u32) +
+                    (this.lossy.coeff_levels[grid_pos + neighbor3] as base.u32)
+            tmp = (((sum + (this.lossy.coeff_levels[grid_pos + neighbor4] as base.u32) +
+                    (this.lossy.coeff_levels[grid_pos + neighbor5] as base.u32)) & 15) + 1) >> 1
+            base_mag = tmp.min(no_more_than: 4)
+            if base_offset == 0 {
+                base_mag = 0
+            }
+            model = COLOR_COEFF_MODEL_BASE + (84 * size_ctx) + (42 * plane_type) + base_offset + base_mag
+            symbol = this.entropy.read_four!(src: args.src,
+                    cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, adapt: this.adapt)
+            level = symbol & 3
+        }
+        if level > 2 {
+            if tx_class == COLOR_COEFF_CLASS_2D {
+                tmp = (word >> 15) & 15
+                br_offset = tmp.min(no_more_than: 14)
+            }
+            tmp = ((sum >> 4) + 1) >> 1
+            br_mag = tmp.min(no_more_than: 6)
+            model = br_model_base + br_offset + br_mag
+            level ~sat+= this.read_color_br!(src: args.src, model: model)
+        }
+        // BR extends only a 3, so the base symbol is min(level, 3).
+        // Even summing five of those cannot carry into the high nibble.
+        this.lossy.coeff_levels[grid_pos] = (((level & 15) << 4) + (symbol & 3)) as base.u8
+        // At most one entry per visited position, so here
+        // i + 1 <= start <= eob <= 1024. Neither subtraction can
+        // wrap. Only nonzeros commit the store to the compact list.
+        this.lossy.residual[(start ~mod- 1) & 1023] = (((level & 15) << 10) | coefficient_pos) as base.i32
+        start ~mod-= level.min(no_more_than: 1)
+    }
+
+    sign_model = COLOR_DC_SIGN_MODEL
+    if plane_type <> 0 {
+        sign_model = COLOR_CHROMA_DC_SIGN_MODEL + args.sign_context
+    } else if args.sign_context <> 0 {
+        sign_model = COLOR_DC_NEIGHBOR_SIGN_MODEL + (args.sign_context ~sat- 1)
+    }
+    depth = this.lossy.bit_depth()
+    dc_step = this.lossy.dequant.quantizer(qindex: dc_q, bit_depth: depth, dc: true)
+    ac_step = this.lossy.dequant.quantizer(qindex: ac_q, bit_depth: depth, dc: false)
+    limit = ((1 as base.u32) << (7 + depth)) ~sat- 1
+    if (args.log2_width + args.log2_height) > 10 {
+        shift = 2
+    } else if (args.log2_width + args.log2_height) > 8 {
+        shift = 1
+    }
+    this.lossy.dc_sign = 0
+    i = start.min(no_more_than: 1024)
+    while (i < 1024) and (i < eob) {
+        // A signed scratch slot holds 10 position bits and 4 level bits.
+        // Bias before narrowing to an unsigned type, keeping the low 14.
+        packed = (((this.lossy.residual[i] as base.i64) + 0x8000_0000) as base.u32) & 0x3FFF
+        coefficient_pos = packed & 1023
+        level = packed >> 10
+        // All three scan orders put DC at coefficient position zero.
+        if coefficient_pos == 0 {
+            symbol = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.lossy.cdf[sign_model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+            this.lossy.dc_sign = 2 ~sat- (symbol & 1)
+        } else {
+            symbol = this.entropy.read_fixed_bit!(src: args.src,
+                    cdf: this.lossy.cdf[COLOR_LITERAL_MODEL][..] as ptr array[15] base.u16)
+        }
+        sign = (symbol & 1) as base.i32
+        if level >= 15 {
+            extension = this.read_color_golomb!(src: args.src)
+            if extension == 0 {
+                return "#bad AV1 bitstream"
+            }
+            level = (extension ~sat+ 14) & 0xF_FFFF
+        }
+        total ~sat+= level
+        step = ac_step
+        if coefficient_pos == 0 {
+            step = dc_step
+        }
+        mag = step
+        if matrix_row < 30 {
+            // The matrix and scan share their per-shape offsets. All
+            // scans return natural row-major positions below area.
+            tmp = scan_offset + coefficient_pos
+            weight = INVERSE_QUANT_MATRICES[matrix_row][tmp.min(no_more_than: 3343)] as base.u32
+            mag = ((step * weight) + 16) >> 5
+        }
+        // Even a 12-bit weighted product can wrap modulo 2^32 here.
+        // Section 7.12.3 keeps only its low 24 bits before division.
+        mag = ((level ~mod* mag) & 0xFF_FFFF) >> shift
+        // A negative coefficient has one more unit of headroom.
+        clip_limit = limit + (sign as base.u32)
+        coefficient = ((1 as base.i32) - ((2 as base.i32) * sign)) *
+                (mag.min(no_more_than: clip_limit) as base.i32)
+        this.lossy.dequantized[coefficient_pos] = coefficient
+        i += 1
+    }
+    this.lossy.cul_level = total.min(no_more_than: 63)
+    if this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func tile_decoder.color_coeff_class(tx_type: base.u32[..= 15]) base.u32[..= 2] {
+    if args.tx_type < 10 {
+        return COLOR_COEFF_CLASS_2D
+    }
+    if (args.tx_type & 1) <> 0 {
+        return COLOR_COEFF_CLASS_HORIZ
+    }
+    return COLOR_COEFF_CLASS_VERT
+}
+
+pri func tile_decoder.color_qindex(delta: base.i32) base.i32 {
+    var adjusted : base.i64
+
+    adjusted = (this.lossy.current_q as base.i64) + (args.delta as base.i64)
+    if adjusted < 0 {
+        return 0
+    } else if adjusted > 255 {
+        return 255
+    }
+    return adjusted as base.i32
+}
+
+pri func tile_decoder.read_color_br!(src: roslice base.u8,
+        model: base.u32[..= 745]) base.u32 {
+    var i : base.u32[..= 4]
+    var symbol : base.u32
+    var level : base.u32
+
+    while i < 4 {
+        symbol = this.entropy.read_four!(src: args.src,
+                cdf: this.lossy.coeff_cdf[args.model][..] as ptr array[15] base.u16, adapt: this.adapt)
+        level ~sat+= symbol
+        if symbol < 3 {
+            break
+        }
+        i += 1
+    }
+    return level
+}

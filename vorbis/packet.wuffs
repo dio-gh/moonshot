@@ -1,0 +1,623 @@
+// Audio packet decode up to the dot product (4.3.1 to 4.3.5): mode, floor 1
+// curves (7.2.3, 7.2.4), residues (8.6.2 to 8.6.5) and inverse coupling, all
+// in exact integers. Residue values are in units of 2^-scale_e.
+
+// Signed comparison of two's-complement words.
+pri func decoder.less(a: base.u64, b: base.u64) base.bool {
+    return (args.a ^ 0x8000_0000_0000_0000) < (args.b ^ 0x8000_0000_0000_0000)
+}
+
+// Decode the packet's integer stages. Sets audio (false for a non-audio
+// packet), block_log and, per channel, floor_unused, floor_idx and resid.
+// An end of packet during the floors leaves every channel unused (4.3.2).
+pri func decoder.decode_packet!(src: roslice base.u8) base.status {
+    var status  : base.status
+    var mode    : base.u32
+    var mapping : base.u32[..= 63]
+    var n2      : base.u32[..= 4096]
+    var c       : base.u32
+    var sub     : base.u32
+    var f       : base.u32
+    var m       : base.u32
+    var a       : base.u32
+    var count   : base.u32
+    var k       : base.u32
+
+    this.audio = false
+    this.start_bits!(src: args.src)
+    this.rv0 = this.read_bit!(src: args.src)
+    if this.rv0 <> 0 {
+        if this.eop {
+            return "#invalid Vorbis audio packet"
+        }
+        return ok
+    }
+    mode = this.read_bits!(src: args.src, n: this.ilog(v: this.mode_count ~mod- 1) & 31)
+    if this.eop or (mode >= this.mode_count) {
+        return "#invalid Vorbis audio packet"
+    }
+    this.block_log = this.log_bs0
+    if this.mode_blockflag[mode & 63] <> 0 {
+        this.block_log = this.log_bs1
+        // The window flags are read but the shape follows the block sizes.
+        k = this.read_bits!(src: args.src, n: 2)
+        if this.eop {
+            return "#invalid Vorbis audio packet"
+        }
+    }
+    mapping = (this.mode_mapping[mode & 63] as base.u32) & 63
+    n2 = ((1 as base.u32) << (this.block_log & 15)) >> 1
+    if n2 > 4096 {
+        return "#invalid Vorbis audio packet"
+    }
+    this.audio = true
+
+    c = 0
+    while c < this.channel_count {
+        sub = this.m_mux[((mapping ~mod* 256) ~mod+ c) & 16383] as base.u32
+        f = this.m_floor[((mapping ~mod* 16) ~mod+ sub) & 1023] as base.u32
+        if this.f_type[f & 63] == 0 {
+            this.decode_floor0!(src: args.src, f: f & 63, c: c & 255, n2: n2)
+        } else {
+            this.chan_f0[c & 255] = 0
+            this.decode_floor1!(src: args.src, f: f & 63, c: c & 255, n2: n2)
+        }
+        if this.bad {
+            return "#invalid Vorbis audio packet"
+        } else if this.eop {
+            k = 0
+            while k < 256 {
+                this.floor_unused[k] = 1
+                k ~mod+= 1
+            }
+            return ok
+        }
+        c ~mod+= 1
+    }
+
+    // Nonzero vector propagation (4.3.3).
+    c = 0
+    while c < 256 {
+        this.no_residue[c] = this.floor_unused[c]
+        c ~mod+= 1
+    }
+    k = this.m_coupling[mapping]
+    while k > 0 {
+        k ~mod-= 1
+        m = (this.m_magnitude[((mapping ~mod* 256) ~mod+ k) & 16383] as base.u32) & 255
+        a = (this.m_angle[((mapping ~mod* 256) ~mod+ k) & 16383] as base.u32) & 255
+        if (this.no_residue[m] == 0) or (this.no_residue[a] == 0) {
+            this.no_residue[m] = 0
+            this.no_residue[a] = 0
+        }
+    }
+
+    // Residues per submap (4.3.4).
+    c = 0
+    while c < this.channel_count {
+        k = 0
+        while k < n2 {
+            this.resid[((c ~mod* 4096) ~mod+ k) & 0xF_FFFF] = 0
+            k ~mod+= 1
+        }
+        c ~mod+= 1
+    }
+    sub = 0
+    while sub < (this.m_submaps[mapping] as base.u32) {
+        count = 0
+        c = 0
+        while c < this.channel_count {
+            if (this.m_mux[((mapping ~mod* 256) ~mod+ c) & 16383] as base.u32) == sub {
+                this.sub_channels[count & 255] = (c & 0xFF) as base.u8
+                this.do_not_decode[count & 255] = this.no_residue[c & 255]
+                count ~mod+= 1
+            }
+            c ~mod+= 1
+        }
+        if count > 0 {
+            status = this.decode_residue!(src: args.src,
+                    r: (this.m_residue[((mapping ~mod* 16) ~mod+ sub) & 1023] as base.u32) & 63,
+                    count: count & 255, n2: n2)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        sub ~mod+= 1
+    }
+
+    // Inverse coupling (4.3.5), in reverse order.
+    k = this.m_coupling[mapping]
+    while k > 0 {
+        k ~mod-= 1
+        m = (this.m_magnitude[((mapping ~mod* 256) ~mod+ k) & 16383] as base.u32) & 255
+        a = (this.m_angle[((mapping ~mod* 256) ~mod+ k) & 16383] as base.u32) & 255
+        status = this.couple!(m: m, a: a, n2: n2)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func decoder.couple!(m: base.u32[..= 255], a: base.u32[..= 255], n2: base.u32[..= 4096]) base.status {
+    var i     : base.u32
+    var mv    : base.u64
+    var av    : base.u64
+    var new_m : base.u64
+    var new_a : base.u64
+
+    while i < args.n2 {
+        mv = this.resid[((args.m ~mod* 4096) ~mod+ i) & 0xF_FFFF]
+        av = this.resid[((args.a ~mod* 4096) ~mod+ i) & 0xF_FFFF]
+        new_m = mv
+        new_a = av
+        if this.less(a: 0, b: mv) {
+            if this.less(a: 0, b: av) {
+                new_a = mv ~mod- av
+            } else {
+                new_a = mv
+                new_m = mv ~mod+ av
+            }
+        } else {
+            if this.less(a: 0, b: av) {
+                new_a = mv ~mod+ av
+            } else {
+                new_a = mv
+                new_m = mv ~mod- av
+            }
+        }
+        // Inputs stay below 2^62 in magnitude, so the sums cannot wrap.
+        if (this.wide.magnitude(v: new_m) >= 0x4000_0000_0000_0000) or
+                (this.wide.magnitude(v: new_a) >= 0x4000_0000_0000_0000) {
+            return "#unsupported Vorbis spectrum range"
+        }
+        this.resid[((args.m ~mod* 4096) ~mod+ i) & 0xF_FFFF] = new_m
+        this.resid[((args.a ~mod* 4096) ~mod+ i) & 0xF_FFFF] = new_a
+        i ~mod+= 1
+    }
+    return ok
+}
+
+// render_point (9.2.6) on two's-complement values.
+pri func decoder.render_point(x0: base.u32, y0: base.u64, x1: base.u32, y1: base.u64, x: base.u32) base.u64 {
+    var dy  : base.u64
+    var ady : base.u64
+    var adx : base.u64
+    var off : base.u64
+
+    dy = args.y1 ~mod- args.y0
+    ady = this.wide.magnitude(v: dy)
+    adx = ((args.x1 ~mod- args.x0) & 0xFFFF) as base.u64
+    if adx == 0 {
+        return args.y0
+    }
+    off = ((ady & 0xFFFF_FFFF) * ((((args.x ~mod- args.x0) & 0xFFFF) as base.u64))) / adx
+    if (dy >> 63) <> 0 {
+        return args.y0 ~mod- off
+    }
+    return args.y0 ~mod+ off
+}
+
+// Floor 1 packet decode and curve computation (7.2.3, 7.2.4).
+pri func decoder.decode_floor1!(src: roslice base.u8, f: base.u32[..= 63], c: base.u32[..= 255], n2: base.u32[..= 4096]) {
+    var mult      : base.u32
+    var rng       : base.u64
+    var b         : base.u32
+    var values    : base.u32
+    var base_index : base.u32
+    var offset    : base.u32
+    var i         : base.u32
+    var j         : base.u32
+    var cls       : base.u32
+    var cdim      : base.u32
+    var cbits     : base.u32[..= 3]
+    var cval      : base.u32
+    var book      : base.u32
+    var lo        : base.u32
+    var hi        : base.u32
+    var predicted : base.u64
+    var val       : base.u64
+    var highroom  : base.u64
+    var lowroom   : base.u64
+    var room      : base.u64
+    var final     : base.u64
+    var lx        : base.u32
+    var ly        : base.u32
+    var hx        : base.u32
+    var hy        : base.u32
+
+    this.rv0 = this.read_bit!(src: args.src)
+    if this.rv0 == 0 {
+        this.floor_unused[args.c] = 1
+        return nothing
+    }
+    this.floor_unused[args.c] = 0
+    mult = this.f_multiplier[args.f] as base.u32
+    rng = FLOOR1_RANGE[(mult ~mod- 1) & 3] as base.u64
+    b = this.ilog(v: ((rng ~mod- 1) & 0xFFFF_FFFF) as base.u32) & 31
+    this.rv0 = this.read_bits!(src: args.src, n: b)
+    this.fy[0] = this.rv0 as base.u64
+    this.rv0 = this.read_bits!(src: args.src, n: b)
+    this.fy[1] = this.rv0 as base.u64
+    base_index = args.f * 128
+    offset = 2
+    i = 0
+    while i < (this.f_partitions[args.f] as base.u32) {
+        cls = (this.f_pclass[((args.f ~mod* 32) ~mod+ i) & 2047] as base.u32) & 15
+        cdim = this.f_cdim[((args.f ~mod* 16) ~mod+ cls) & 1023] as base.u32
+        cbits = (this.f_csub[((args.f ~mod* 16) ~mod+ cls) & 1023] as base.u32) & 3
+        cval = 0
+        if cbits > 0 {
+            cval = this.decode_scalar!(src: args.src, book: (this.f_cmaster[((args.f ~mod* 16) ~mod+ cls) & 1023] as base.u32) & 255)
+            if this.eop or this.bad {
+                return nothing
+            }
+        }
+        j = 0
+        while j < cdim {
+            book = this.f_subbook[(((args.f ~mod* 128) ~mod+ (cls ~mod* 8)) ~mod+ (cval & (((1 as base.u32) << cbits) ~mod- 1))) & 8191] as base.u32
+            cval >>= cbits
+            this.fy[offset & 127] = 0
+            if book > 0 {
+                this.rv0 = this.decode_scalar!(src: args.src, book: (book ~mod- 1) & 255)
+                this.fy[offset & 127] = this.rv0 as base.u64
+                if this.eop or this.bad {
+                    return nothing
+                }
+            }
+            offset ~mod+= 1
+            j ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    if this.eop {
+        return nothing
+    }
+
+    // Step 1: amplitude value synthesis.
+    values = (this.f_values[args.f] as base.u32) & 127
+    i = 0
+    while i < 128 {
+        this.fstep2[i] = 0
+        i ~mod+= 1
+    }
+    this.fstep2[0] = 1
+    this.fstep2[1] = 1
+    this.ffinal[0] = this.fy[0]
+    this.ffinal[1] = this.fy[1]
+    i = 2
+    while i < values {
+        lo = (this.f_low[(base_index ~mod+ i) & 8191] as base.u32) & 127
+        hi = (this.f_high[(base_index ~mod+ i) & 8191] as base.u32) & 127
+        predicted = this.render_point(
+                x0: this.f_x[(base_index ~mod+ lo) & 8191] as base.u32, y0: this.ffinal[lo],
+                x1: this.f_x[(base_index ~mod+ hi) & 8191] as base.u32, y1: this.ffinal[hi],
+                x: this.f_x[(base_index ~mod+ i) & 8191] as base.u32)
+        val = this.fy[i & 127]
+        highroom = rng ~mod- predicted
+        lowroom = predicted
+        if this.less(a: highroom, b: lowroom) {
+            room = highroom ~mod* 2
+        } else {
+            room = lowroom ~mod* 2
+        }
+        if val <> 0 {
+            this.fstep2[lo] = 1
+            this.fstep2[hi] = 1
+            this.fstep2[i & 127] = 1
+            if not this.less(a: val, b: room) {
+                if this.less(a: lowroom, b: highroom) {
+                    final = (val ~mod- lowroom) ~mod+ predicted
+                } else {
+                    final = ((predicted ~mod- val) ~mod+ highroom) ~mod- 1
+                }
+            } else if (val & 1) <> 0 {
+                final = predicted ~mod- ((val ~mod+ 1) >> 1)
+            } else {
+                final = predicted ~mod+ (val >> 1)
+            }
+        } else {
+            final = predicted
+        }
+        this.ffinal[i & 127] = final
+        i ~mod+= 1
+    }
+    // Clamp final_Y to [0, range) as 7.2.4 suggests, then scale.
+    i = 0
+    while i < values {
+        final = this.ffinal[i & 127]
+        if (final >> 63) <> 0 {
+            final = 0
+        } else if final >= rng {
+            final = rng ~mod- 1
+        }
+        this.ffinal[i & 127] = (final & 0xFF) * (mult as base.u64)
+        i ~mod+= 1
+    }
+
+    // Step 2: curve synthesis in ascending X order.
+    ly = (this.ffinal[0] & 0xFFFF) as base.u32
+    hy = ly
+    i = 1
+    while i < values {
+        j = (this.f_sorted[(base_index ~mod+ i) & 8191] as base.u32) & 127
+        if this.fstep2[j] <> 0 {
+            hy = (this.ffinal[j] & 0xFFFF) as base.u32
+            hx = this.f_x[(base_index ~mod+ j) & 8191] as base.u32
+            this.render_line!(x0: lx, y0: ly, x1: hx, y1: hy, c: args.c, n: args.n2)
+            lx = hx
+            ly = hy
+        }
+        i ~mod+= 1
+    }
+    if hx < args.n2 {
+        this.render_line!(x0: hx, y0: hy, x1: args.n2, y1: hy, c: args.c, n: args.n2)
+    }
+}
+
+// render_line (9.2.7) into floor_idx for x in [x0, min(x1, n)).
+pri func decoder.render_line!(x0: base.u32, y0: base.u32, x1: base.u32, y1: base.u32, c: base.u32[..= 255], n: base.u32[..= 4096]) {
+    var adx  : base.u32
+    var ady  : base.u32
+    var bse  : base.u32
+    var sy   : base.u32
+    var x    : base.u32
+    var y    : base.u32
+    var err  : base.u32
+    var neg  : base.bool
+
+    if args.x1 <= args.x0 {
+        return nothing
+    }
+    adx = args.x1 ~mod- args.x0
+    if adx == 0 {
+        return nothing
+    }
+    neg = args.y1 < args.y0
+    if neg {
+        ady = (args.y0 ~mod- args.y1) & 0xFFFF
+    } else {
+        ady = (args.y1 ~mod- args.y0) & 0xFFFF
+    }
+    bse = ady / adx
+    ady ~mod-= bse ~mod* adx
+    sy = bse ~mod+ 1
+    if neg {
+        bse = (0 as base.u32) ~mod- bse
+        sy = (0 as base.u32) ~mod- sy
+    }
+    x = args.x0
+    y = args.y0
+    if x < args.n {
+        this.floor_idx[((args.c ~mod* 4096) ~mod+ x) & 0xF_FFFF] = (y & 0xFF) as base.u8
+    }
+    x ~mod+= 1
+    while (x < args.x1) and (x < args.n) {
+        err ~mod+= ady
+        if err >= adx {
+            err ~mod-= adx
+            y ~mod+= sy
+        } else {
+            y ~mod+= bse
+        }
+        this.floor_idx[((args.c ~mod* 4096) ~mod+ x) & 0xF_FFFF] = (y & 0xFF) as base.u8
+        x ~mod+= 1
+    }
+}
+
+// One VQ scalar of entry, dimension d (3.3), given the running last value.
+pri func decoder.vq_value(book: base.u32[..= 255], entry: base.u32, d: base.u32, divisor: base.u64) base.u64 {
+    var lv  : base.u64
+    var idx : base.u64
+    var mul : base.u64
+
+    lv = this.book_lookup_values[args.book] as base.u64
+    if this.book_lookup[args.book] == 1 {
+        if lv == 0 {
+            return 0
+        } else if args.divisor == 0 {
+            return 0
+        }
+        idx = ((args.entry as base.u64) / args.divisor) % lv
+    } else {
+        idx = ((args.entry as base.u64) * (this.book_dims[args.book] as base.u64)) + (args.d as base.u64)
+    }
+    if idx >= lv {
+        return 0
+    }
+    mul = this.mults[((this.book_mult_start[args.book] as base.u64) ~mod+ idx) & 0xFF_FFFF] as base.u64
+    return (mul ~mod* this.book_a[args.book]) ~mod+ this.book_b[args.book]
+}
+
+// Add value to position t of the residue vector j of the current submap.
+pri func decoder.add_residue!(j: base.u32, t: base.u32, value: base.u64) {
+    var ch    : base.u32
+    var bin   : base.u32
+    var count : base.u32
+
+    if this.res_interleaved {
+        count = this.res_count
+        if count == 0 {
+            return nothing
+        }
+        ch = (this.sub_channels[(args.t % count) & 255] as base.u32) & 255
+        bin = args.t / count
+    } else {
+        ch = (this.sub_channels[args.j & 255] as base.u32) & 255
+        bin = args.t
+    }
+    if bin < 4096 {
+        this.resid[((ch ~mod* 4096) ~mod+ bin) & 0xF_FFFF] ~mod+= args.value
+    }
+}
+
+// Decode one VQ vector from book and add it at offset (step apart for
+// format 0, consecutive for formats 1 and 2, dropping values at or past
+// limit). Returns the scalars consumed.
+pri func decoder.add_vector!(src: roslice base.u8, book: base.u32[..= 255], j: base.u32, offset: base.u32, step: base.u32, limit: base.u32) {
+    var entry   : base.u32
+    var dims    : base.u32
+    var d       : base.u32
+    var last    : base.u64
+    var value   : base.u64
+    var divisor : base.u64
+    var t       : base.u32
+
+    entry = this.decode_scalar!(src: args.src, book: args.book)
+    if this.eop or this.bad {
+        return nothing
+    }
+    dims = this.book_dims[args.book]
+    divisor = 1
+    while d < dims {
+        value = this.vq_value(book: args.book, entry: entry, d: d, divisor: divisor) ~mod+ last
+        if this.book_seq[args.book] <> 0 {
+            last = value
+        }
+        if this.book_lookup[args.book] == 1 {
+            divisor ~mod*= (this.book_lookup_values[args.book] as base.u64)
+        }
+        t = args.offset ~mod+ (d ~mod* args.step)
+        if t < args.limit {
+            this.add_residue!(j: args.j, t: t, value: value)
+        }
+        d ~mod+= 1
+    }
+}
+
+// Residue decode (8.6.2 to 8.6.5) for count channels listed in sub_channels.
+pri func decoder.decode_residue!(src: roslice base.u8, r: base.u32[..= 63], count: base.u32[..= 255], n2: base.u32[..= 4096]) base.status {
+    var rtype   : base.u32
+    var actual  : base.u32
+    var begin   : base.u32
+    var end     : base.u32
+    var psize   : base.u32
+    var nparts  : base.u32
+    var cb      : base.u32[..= 255]
+    var cpc     : base.u32
+    var cls     : base.u32
+    var vectors : base.u32
+    var pass    : base.u32
+    var part    : base.u32
+    var j       : base.u32
+    var i       : base.u32
+    var temp    : base.u32
+    var book    : base.u32
+    var offset  : base.u32
+    var k       : base.u32
+    var step    : base.u32
+    var dims    : base.u32
+    var any     : base.bool
+
+    rtype = this.r_type[args.r] as base.u32
+    actual = args.n2
+    vectors = args.count
+    this.res_interleaved = false
+    this.res_count = args.count
+    if rtype == 2 {
+        j = 0
+        while j < args.count {
+            if this.do_not_decode[j & 255] == 0 {
+                any = true
+            }
+            j ~mod+= 1
+        }
+        if not any {
+            return ok
+        }
+        actual = args.n2 * args.count
+        vectors = 1
+        this.res_interleaved = true
+        this.do_not_decode[0] = 0
+    }
+    begin = this.r_begin[args.r].min(no_more_than: actual)
+    end = this.r_end[args.r].min(no_more_than: actual)
+    psize = this.r_psize[args.r]
+    if (end <= begin) or (psize == 0) {
+        return ok
+    }
+    nparts = (end ~mod- begin) / psize.max(no_less_than: 1)
+    if nparts == 0 {
+        return ok
+    }
+    cb = (this.r_classbook[args.r] as base.u32) & 255
+    cpc = this.book_dims[cb]
+    cls = this.r_classifications[args.r] as base.u32
+    cls = cls.max(no_less_than: 1)
+    if cpc == 0 {
+        return "#invalid Vorbis audio packet"
+    }
+    while pass < 8 {
+        part = 0
+        while part < nparts {
+            if pass == 0 {
+                j = 0
+                while j < vectors {
+                    if this.do_not_decode[j & 255] == 0 {
+                        temp = this.decode_scalar!(src: args.src, book: cb)
+                        if this.bad {
+                            return "#invalid Vorbis audio packet"
+                        } else if this.eop {
+                            return ok
+                        }
+                        i = cpc
+                        while i > 0 {
+                            i ~mod-= 1
+                            if (part ~sat+ i) < nparts {
+                                this.classes[((j ~mod* 4096) ~mod+ (part ~mod+ i)) & 0xF_FFFF] = ((temp % cls.max(no_less_than: 1)) & 0xFF) as base.u8
+                            }
+                            temp /= cls.max(no_less_than: 1)
+                        }
+                    }
+                    j ~mod+= 1
+                }
+            }
+            i = 0
+            while (i < cpc) and (part < nparts) {
+                j = 0
+                while j < vectors {
+                    if this.do_not_decode[j & 255] == 0 {
+                        k = (this.classes[((j ~mod* 4096) ~mod+ part) & 0xF_FFFF] as base.u32) & 63
+                        book = this.r_books[(((args.r ~mod* 512) ~mod+ (k ~mod* 8)) ~mod+ pass) & 32767] as base.u32
+                        if book > 0 {
+                            book = (book ~mod- 1) & 255
+                            offset = begin ~mod+ (part ~mod* psize)
+                            dims = this.book_dims[book]
+                            if rtype == 0 {
+                                step = psize / dims.max(no_less_than: 1)
+                                k = 0
+                                while k < step {
+                                    this.add_vector!(src: args.src, book: book & 255, j: j,
+                                            offset: offset ~mod+ k, step: step, limit: actual)
+                                    if this.bad {
+                                        return "#invalid Vorbis audio packet"
+                                    } else if this.eop {
+                                        return ok
+                                    }
+                                    k ~mod+= 1
+                                }
+                            } else {
+                                k = 0
+                                while k < psize {
+                                    this.add_vector!(src: args.src, book: book & 255, j: j,
+                                            offset: offset ~mod+ k, step: 1, limit: actual)
+                                    if this.bad {
+                                        return "#invalid Vorbis audio packet"
+                                    } else if this.eop {
+                                        return ok
+                                    }
+                                    k ~sat+= dims
+                                }
+                            }
+                        }
+                    }
+                    j ~mod+= 1
+                }
+                i ~mod+= 1
+                part ~mod+= 1
+            }
+        }
+        pass ~mod+= 1
+    }
+    return ok
+}

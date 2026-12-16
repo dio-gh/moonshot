@@ -1,0 +1,344 @@
+// CELT loss-concealment pitch search, based on libopus 1.6.1 celt/pitch.c.
+// Copyright (c) 2007-2009 CSIRO and 2007-2008 Xiph.Org Foundation.
+// See LICENSE-libopus for attribution and terms.
+
+pub struct celt_plc_pitch?(
+        math        : base.utility,
+        best_first  : base.u32[..= 309],
+        best_second : base.u32[..= 309],
+        pitch_lag   : base.u32[..= 720],
+        max_corr    : base.u32,
+) + (
+        lpc      : celt_plc_lpc,
+        filtered : array[1024] base.u16,
+        coarse   : array[1024] base.u16,
+        corr     : array[310] base.u32,
+)
+
+// history holds two consecutive 2048-sample circular planes of signed
+// CELT signal words. cursor is the oldest sample and next write position.
+// Mono reads the left plane only.
+pub func celt_plc_pitch.find!(history: nptr array[4096] base.u32,
+        cursor: base.u32, channels: base.u32) base.status {
+    var status : base.status
+    var scale  : base.u32[..= 15]
+    if (args.history == nullptr) or (args.cursor >= 2048) or
+            ((args.channels <> 1) and (args.channels <> 2)) {
+        return base."#bad argument"
+    }
+    status = this.downsample!(history: args.history, cursor: args.cursor, stereo: args.channels == 2)
+    if not status.is_ok() {
+        return status
+    }
+    scale = this.prepare_coarse!()
+    this.correlate_coarse!()
+    this.find_best!(y: this.coarse[..] as ptr array[1024] base.u16, length: 332, count: 155, energy_shift: 0)
+    this.correlate_fine!(product_shift: 2 * scale)
+    this.find_best!(y: this.filtered[..] as ptr array[1024] base.u16, length: 664,
+            count: 310, energy_shift: (2 * scale) + 1)
+    this.pitch_lag = this.refine()
+    return ok
+}
+
+// Pitch lag in 48 kHz samples, zero before the first successful search.
+pub func celt_plc_pitch.lag() base.u32 {
+    return this.pitch_lag
+}
+
+pri func celt_plc_pitch.downsample!(history: nptr array[4096] base.u32, cursor: base.u32,
+        stereo: base.bool) base.status {
+    var i         : base.u32
+    var magnitude : base.u32
+    var maximum   : base.u32
+    var hops      : base.u32[..= 2]
+    var shift     : base.u32[..= 23]
+    var word      : base.u32
+    var index     : base.u32[..= 2047]
+    var status    : base.status
+
+    hops = 1
+    if args.stereo {
+        hops = 2
+    }
+    while (i < (hops << 11)) and (i < 4096) {
+        if args.history == nullptr {
+            return base."#bad argument"
+        }
+        magnitude = this.lpc.abs_bits(value: args.history[i])
+        maximum = maximum.max(no_less_than: magnitude)
+        i += 1
+    }
+    shift = this.lpc.log2_floor(value: maximum) ~sat- 10
+    if args.stereo {
+        shift += 1
+    }
+    i = 0
+    while i < 1024 {
+        if args.history == nullptr {
+            return base."#bad argument"
+        }
+        index = (args.cursor ~mod+ (2 * i)) & 2047
+        word = this.downsample_word(history: args.history, center: index, first: i == 0, shift: shift)
+        if args.stereo {
+            word ~mod+= this.downsample_word(history: args.history, center: 2048 + index,
+                    first: i == 0, shift: shift)
+        }
+        this.filtered[i] = (word & 65535) as base.u16
+        i += 1
+    }
+    status = this.lpc.analyse!(signal: this.filtered[..] as ptr array[1024] base.u16,
+            length: 1024, window: false, order: 4)
+    if not status.is_ok() {
+        return status
+    }
+    this.filter_downsampled!()
+    return ok
+}
+
+pri func celt_plc_pitch.downsample_word(history: nptr array[4096] base.u32,
+        center: base.u32[..= 4095], first: base.bool, shift: base.u32[..= 23]) base.u32 {
+    var word     : base.u32
+    var plane    : base.u32[..= 2048]
+    var previous : base.u32
+    var next     : base.u32
+    if args.history == nullptr {
+        return 0
+    }
+    plane = args.center & 2048
+    previous = plane | ((args.center ~mod- 1) & 2047)
+    next = plane | ((args.center + 1) & 2047)
+    word = this.math.sign_extend_rshift_u32(a: args.history[args.center], n: args.shift + 1) ~mod+
+            this.math.sign_extend_rshift_u32(a: args.history[next], n: args.shift + 2)
+    if not args.first {
+        word ~mod+= this.math.sign_extend_rshift_u32(a: args.history[previous], n: args.shift + 2)
+    }
+    return word
+}
+
+pri func celt_plc_pitch.filter_downsampled!() {
+    var i        : base.u32
+    var j        : base.u32
+    var tap      : array[5] base.u32
+    var memory   : array[5] base.u32
+    var scale    : base.u32[..= 32767]
+    var previous : base.u32
+    var lpc      : base.u32
+    var sample   : base.u32
+    var sum      : base.u32
+
+    scale = 32767
+    while i < 4 {
+        scale = (scale * 29491) >> 15
+        lpc = this.lpc.signed16(bits: this.lpc.coefficient(index: i) as base.u32)
+        lpc = this.lpc.mul_shift(a: lpc, b: scale, shift: 15)
+        if i == 0 {
+            tap[0] = this.lpc.signed16(bits: lpc ~mod+ 3277)
+        } else {
+            tap[i] = this.lpc.signed16(bits: lpc ~mod+ this.lpc.mul_shift(a: previous, b: 26214, shift: 15))
+        }
+        previous = lpc
+        i += 1
+    }
+    tap[4] = this.lpc.mul_shift(a: previous, b: 26214, shift: 15)
+    i = 0
+    while i < 1024 {
+        sample = this.lpc.signed16(bits: this.filtered[i] as base.u32)
+        sum = sample ~mod<< 12
+        j = 0
+        while j < 5,
+                inv i < 1024, {
+            sum ~mod+= tap[j] ~mod* memory[j]
+            j += 1
+        }
+        memory[4] = memory[3]
+        memory[3] = memory[2]
+        memory[2] = memory[1]
+        memory[1] = memory[0]
+        memory[0] = sample
+        this.filtered[i] = (this.lpc.round_shift(value: sum, shift: 12) & 65535) as base.u16
+        i += 1
+    }
+}
+
+pri func celt_plc_pitch.prepare_coarse!() base.u32[..= 15] {
+    var i       : base.u32
+    var maximum : base.u32
+    var word    : base.u32
+    var scale   : base.u32[..= 15]
+    // The 12 kHz search uses the 332-sample target at 12 kHz index
+    // 180 and the 487-sample reference search window at index zero.
+    while i < 512 {
+        word = this.lpc.signed16(bits: this.filtered[2 * i] as base.u32)
+        maximum = maximum.max(no_less_than: this.lpc.abs_bits(value: word))
+        i += 1
+    }
+    // floor(log2(1328)) / 2 == 5 for the fixed 2048-sample PLC history.
+    word = this.lpc.log2_floor(value: maximum) ~sat- 9
+    scale = word.min(no_more_than: 15)
+    i = 0
+    while i < 512 {
+        word = this.lpc.signed16(bits: this.filtered[2 * i] as base.u32)
+        word = this.math.sign_extend_rshift_u32(a: word, n: scale)
+        this.coarse[i] = (word & 65535) as base.u16
+        i += 1
+    }
+    return scale
+}
+
+pri func celt_plc_pitch.correlate_coarse!() {
+    var i   : base.u32[..= 155]
+    var j   : base.u32
+    var a   : base.u32
+    var b   : base.u32
+    var sum : base.u32
+    this.max_corr = 1
+    while i < 155 {
+        j = 0
+        sum = 0
+        while j < 332,
+                inv i < 155, {
+            a = this.lpc.signed16(bits: this.coarse[180 + j] as base.u32)
+            b = this.lpc.signed16(bits: this.coarse[i + j] as base.u32)
+            sum ~mod+= a ~mod* b
+            j += 1
+        }
+        this.corr[i] = sum
+        if (sum < 0x8000_0000) and (sum > this.max_corr) {
+            this.max_corr = sum
+        }
+        i += 1
+    }
+}
+
+pri func celt_plc_pitch.correlate_fine!(product_shift: base.u32[..= 30]) {
+    var i   : base.u32[..= 310]
+    var j   : base.u32
+    var a   : base.u32
+    var b   : base.u32
+    var sum : base.u32
+    var one : base.u32[..= 618]
+    var two : base.u32[..= 618]
+
+    this.max_corr = 1
+    one = 2 * this.best_first
+    two = 2 * this.best_second
+    while i < 310 {
+        this.corr[i] = 0
+        if (((i ~sat- one) + (one ~sat- i)) <= 2) or (((i ~sat- two) + (two ~sat- i)) <= 2) {
+            j = 0
+            sum = 0
+            while j < 664,
+                    inv i < 310, {
+                a = this.lpc.signed16(bits: this.filtered[360 + j] as base.u32)
+                b = this.lpc.signed16(bits: this.filtered[i + j] as base.u32)
+                sum ~mod+= this.math.sign_extend_rshift_u32(a: a ~mod* b, n: args.product_shift)
+                j += 1
+            }
+            this.corr[i] = sum
+            if (sum < 0x8000_0000) and (sum > this.max_corr) {
+                this.max_corr = sum
+            }
+            if sum >= 0x8000_0000 {
+                this.corr[i] = 0xFFFF_FFFF
+            }
+        }
+        i += 1
+    }
+}
+
+pri func celt_plc_pitch.find_best!(y: ptr array[1024] base.u16,
+        length: base.u32[..= 664], count: base.u32[..= 310], energy_shift: base.u32[..= 31]) {
+    var i       : base.u32
+    var energy  : base.u32
+    var word    : base.u32
+    var shifted : base.u32
+    var log     : base.u32[..= 31]
+    var num     : base.u32
+    var num0    : base.u32
+    var num1    : base.u32
+    var den0    : base.u32
+    var den1    : base.u32
+    var score   : base.u32
+    var best    : base.u32
+
+    energy = 1
+    this.best_first = 0
+    this.best_second = 1
+    num0 = 0xFFFF_FFFF
+    num1 = 0xFFFF_FFFF
+    while (i < args.length) and (i < 664) {
+        word = this.lpc.signed16(bits: args.y[i] as base.u32)
+        energy ~mod+= (word ~mod* word) >> args.energy_shift
+        i += 1
+    }
+    i = 0
+    log = this.lpc.log2_floor(value: this.max_corr)
+    while (i < args.count) and (i < 310) {
+        word = this.corr[i]
+        if (word <> 0) and (word < 0x8000_0000) {
+            if log <= 14 {
+                shifted = word ~mod<< (14 - log)
+            } else {
+                shifted = word >> (log - 14)
+            }
+            shifted = this.lpc.signed16(bits: shifted)
+            num = (shifted ~mod* shifted) >> 15
+            score = this.lpc.mul_shift(a: num, b: den1, shift: 15)
+            best = this.lpc.mul_shift(a: num1, b: energy, shift: 15)
+            if (score ^ 0x8000_0000) > (best ^ 0x8000_0000) {
+                score = this.lpc.mul_shift(a: num, b: den0, shift: 15)
+                best = this.lpc.mul_shift(a: num0, b: energy, shift: 15)
+                if (score ^ 0x8000_0000) > (best ^ 0x8000_0000) {
+                    this.best_second = this.best_first
+                    num1 = num0
+                    den1 = den0
+                    this.best_first = i
+                    num0 = num
+                    den0 = energy
+                } else {
+                    this.best_second = i
+                    num1 = num
+                    den1 = energy
+                }
+            }
+        }
+        word = this.lpc.signed16(bits: args.y[i + args.length] as base.u32)
+        energy ~mod+= (word ~mod* word) >> args.energy_shift
+        word = this.lpc.signed16(bits: args.y[i] as base.u32)
+        energy ~mod-= (word ~mod* word) >> args.energy_shift
+        if (energy == 0) or (energy >= 0x8000_0000) {
+            energy = 1
+        }
+        i += 1
+    }
+}
+
+pri func celt_plc_pitch.refine() base.u32[..= 720] {
+    var index  : base.u32[..= 309]
+    var lag    : base.u32[..= 720]
+    var below  : base.u32
+    var peak   : base.u32
+    var above  : base.u32
+    var delta  : base.u32
+    var scaled : base.u32
+    var raised : base.u32
+    index = this.best_first
+    lag = 720 - (2 * index)
+    if (index > 0) and (index < 309) {
+        below = this.corr[index - 1]
+        peak = this.corr[index]
+        above = this.corr[index + 1]
+        delta = above ~mod- below
+        scaled = this.lpc.mul_shift(a: 22938, b: peak ~mod- below, shift: 15)
+        if (delta ^ 0x8000_0000) > (scaled ^ 0x8000_0000) {
+            raised = lag + 1
+            return raised.min(no_more_than: 720)
+        }
+        delta = below ~mod- above
+        scaled = this.lpc.mul_shift(a: 22938, b: peak ~mod- above, shift: 15)
+        if (delta ^ 0x8000_0000) > (scaled ^ 0x8000_0000) {
+            return lag - 1
+        }
+    }
+    return lag
+}

@@ -1,0 +1,382 @@
+// OpusHead channel mapping and Appendix B multistream packet assembly.
+// RFC 7845 section 5.1.1, RFC 8486 section 3, and RFC 6716 Appendix B.
+
+pub status "#inconsistent Opus subpacket durations"
+
+pub struct multistream?(
+        num_channels : base.u32[..= 255],
+        num_streams  : base.u32[..= 255],
+        coupled      : base.u32[..= 255],
+        family       : base.u32[..= 255],
+        samples      : base.u32[..= 5760],
+        input_len    : base.u64,
+) + (
+        head       : array[19] base.u8,
+        mapping    : array[255] base.u8,
+        projection : demixing_matrix,
+        packet     : packet,
+        starts     : array[255] base.u64,
+        sizes      : array[255] base.u64,
+        split_at   : array[255] base.u64,
+        extra      : array[255] base.u64,
+)
+
+pub func multistream.configure!(src: roslice base.u8) base.status {
+    var version  : base.u32[..= 255]
+    var channels : base.u32[..= 255]
+    var streams  : base.u32[..= 255]
+    var coupled  : base.u32[..= 255]
+    var family   : base.u32[..= 255]
+    var length   : base.u64
+    var channel  : base.u64
+    var entry    : base.u8
+    var labels   : roslice base.u8
+    var status   : base.status
+    if this.num_channels <> 0 {
+        return base."#bad call sequence"
+    }
+    if args.src.length() < 19 {
+        return "#invalid OpusHead"
+    }
+    if args.src.peek_u64be() <> 0x4F70_7573_4865_6164 {
+        return "#invalid OpusHead"
+    }
+    version = args.src[8] as base.u32
+    if version >= 16 {
+        return "#unsupported OpusHead version"
+    }
+    channels = args.src[9] as base.u32
+    if channels == 0 {
+        return "#invalid OpusHead"
+    }
+    family = args.src[18] as base.u32
+    this.head[..].copy_from_slice!(s: args.src[.. 19])
+    this.head[18] = 0
+    if family == 0 {
+        if (channels > 2) or ((version <= 1) and (args.src.length() <> 19)) {
+            return "#invalid OpusHead"
+        }
+        streams = 1
+        coupled = channels - 1
+        this.mapping[1] = 1
+    } else {
+        if (family <> 1) and (family <> 2) and (family <> 3) and (family <> 255) {
+            return "#unsupported OpusHead mapping family"
+        }
+        if (family == 1) and (channels > 8) {
+            return "#invalid OpusHead"
+        }
+        if ((family == 2) or (family == 3)) and (not this.ambisonic_channels(channels: channels)) {
+            return "#invalid OpusHead"
+        }
+        if args.src.length() < 21 {
+            return "#invalid OpusHead"
+        }
+        streams = args.src[19] as base.u32
+        coupled = args.src[20] as base.u32
+        if (streams == 0) or (coupled > streams) or ((streams + coupled) > 255) {
+            return "#invalid OpusHead"
+        }
+        labels = args.src[21 ..]
+        if family == 3 {
+            length = (2 * channels * (streams + coupled)) as base.u64
+            if (length > 65004) or (length > labels.length()) or
+                    ((version <= 1) and (length <> labels.length())) {
+                return "#invalid OpusHead"
+            }
+            status = this.projection.configure!(rows: channels, gain_bits: args.src[16 .. 18].peek_u16le(), src: labels[.. length])
+            if not status.is_ok() {
+                return status
+            }
+        } else {
+            length = channels as base.u64
+            if (length > labels.length()) or ((version <= 1) and (length <> labels.length())) {
+                return "#invalid OpusHead"
+            }
+            while (channel < length) and (channel < 255) and (channel < labels.length()) {
+                entry = labels[channel]
+                if (entry <> 255) and ((entry as base.u32) >= (streams + coupled)) {
+                    return "#invalid OpusHead"
+                }
+                this.mapping[channel] = entry
+                channel ~sat+= 1
+            }
+            if channel <> length {
+                return "#invalid OpusHead"
+            }
+        }
+    }
+    this.family = family
+    this.num_channels = channels
+    this.num_streams = streams
+    this.coupled = coupled
+    return ok
+}
+
+pri func multistream.ambisonic_channels(channels: base.u32) base.bool {
+    var order : base.u32[..= 16]
+    var count : base.u32
+    order = 1
+    while order <= 15 {
+        count = order * order
+        if (args.channels == count) or (args.channels == (count + 2)) {
+            return true
+        }
+        order += 1
+    }
+    return false
+}
+
+pub func multistream.mapping_family() base.u32 {
+    return this.family
+}
+
+pub func multistream.channels() base.u32 {
+    return this.num_channels
+}
+
+pub func multistream.streams() base.u32 {
+    return this.num_streams
+}
+
+pub func multistream.coupled_streams() base.u32 {
+    return this.coupled
+}
+
+pub func multistream.pre_skip() base.u32 {
+    return (this.head[10] as base.u32) | ((this.head[11] as base.u32) << 8)
+}
+
+// Make a single-stream identification header. Family 3 applies header
+// gain to the completed demix, so its independent decoders use unity gain.
+pub func multistream.stream_head!(stream: base.u32, dst: slice base.u8) base.status {
+    if (args.stream >= this.num_streams) or (args.dst.length() < 19) {
+        return base."#bad argument"
+    }
+    args.dst[.. 19].copy_from_slice!(s: this.head[..])
+    args.dst[9] = 1
+    if args.stream < this.coupled {
+        args.dst[9] = 2
+    }
+    if this.family == 3 {
+        args.dst[16 .. 18].poke_u16le!(a: 0)
+    }
+    return ok
+}
+
+// Validate the full concatenation and a common duration before any child
+// decoder is advanced. Offsets refer to these same input bytes until the
+// next scan. The last stream uses ordinary, non-self-delimiting framing.
+pub func multistream.scan_packet!(src: roslice base.u8) base.status {
+    var remain  : roslice base.u8
+    var cursor  : base.u64
+    var size    : base.u64
+    var samples : base.u32
+    var stream  : base.u32
+    var status  : base.status
+    if this.num_streams == 0 {
+        return base."#bad call sequence"
+    }
+    this.samples = 0
+    while (stream < this.num_streams) and (stream < 255) {
+        if cursor >= args.src.length() {
+            return "#invalid Opus packet"
+        }
+        remain = args.src[cursor ..]
+        if (stream + 1) < this.num_streams {
+            status = this.packet.decode_self_delimited!(src: remain)
+        } else {
+            status = this.packet.decode!(src: remain)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        size = this.packet.packet_end()
+        if (size == 0) or (size > remain.length()) {
+            return "#invalid Opus packet"
+        }
+        samples = this.packet.samples_per_packet()
+        if (samples == 0) or (samples > 5760) {
+            return "#invalid Opus packet"
+        }
+        if (stream <> 0) and (samples <> this.samples) {
+            return "#inconsistent Opus subpacket durations"
+        }
+        this.samples = samples
+        this.starts[stream] = cursor
+        this.sizes[stream] = size
+        this.split_at[stream] = this.packet.self_delimiter_start()
+        this.extra[stream] = this.packet.self_delimiter_size()
+        cursor ~sat+= size
+        stream ~sat+= 1
+    }
+    if cursor <> args.src.length() {
+        return "#invalid Opus packet"
+    }
+    this.input_len = cursor
+    return ok
+}
+
+pub func multistream.samples_per_packet() base.u32 {
+    return this.samples
+}
+
+pub func multistream.stream_packet_len(stream: base.u32) base.u64 {
+    if (this.samples == 0) or (args.stream >= this.num_streams) or (args.stream >= 255) {
+        return 0
+    }
+    return this.sizes[args.stream] ~sat- this.extra[args.stream]
+}
+
+// Remove only the Appendix B size field. All framing bytes around that
+// field, payload bytes and padding are preserved for the ordinary decoder.
+// Source and destination must be distinct. Supply exactly the same bytes
+// passed to scan_packet and at least stream_packet_len destination bytes.
+pub func multistream.write_stream_packet!(stream: base.u32, src: roslice base.u8, dst: slice base.u8) base.status {
+    var segment : roslice base.u8
+    var remain  : roslice base.u8
+    var out     : slice base.u8
+    var start   : base.u64
+    var size    : base.u64
+    var split   : base.u64
+    var suffix  : base.u64
+    if (this.samples == 0) or (args.stream >= this.num_streams) or (args.stream >= 255) or
+            (args.src.length() <> this.input_len) {
+        return base."#bad argument"
+    }
+    start = this.starts[args.stream]
+    size = this.sizes[args.stream]
+    if start > args.src.length() {
+        return base."#bad argument"
+    }
+    remain = args.src[start ..]
+    if size > remain.length() {
+        return base."#bad argument"
+    }
+    segment = remain[.. size]
+    split = this.split_at[args.stream]
+    suffix = split ~sat+ this.extra[args.stream]
+    if (split > segment.length()) or (suffix > segment.length()) or (split > args.dst.length()) {
+        return base."#bad argument"
+    }
+    out = args.dst[split ..]
+    remain = segment[suffix ..]
+    if remain.length() > out.length() {
+        return base."#bad argument"
+    }
+    args.dst[.. split].copy_from_slice!(s: segment[.. split])
+    out.copy_from_slice!(s: remain)
+    return ok
+}
+
+pub func multistream.clear_pcm!(dst: slice base.u8) base.status {
+    var bytes : base.u64
+    if this.samples == 0 {
+        return base."#bad call sequence"
+    }
+    bytes = (2 * this.samples * this.num_channels) as base.u64
+    if bytes > args.dst.length() {
+        return base."#bad argument"
+    }
+    args.dst[.. bytes].bulk_memset!(byte_value: 0)
+    return ok
+}
+
+// Route decoded mono or interleaved stereo S16LE from one stream into
+// its logical output channels. One decoded channel can be repeated or
+// unused. The caller first calls clear_pcm for each packet, preserving
+// zero for output channels mapped to 255.
+pub func multistream.route_pcm!(stream: base.u32, src: roslice base.u8, dst: slice base.u8) base.status {
+    var channel : base.u32
+    var index   : base.u32
+    var first   : base.u32[..= 509]
+    var count   : base.u32[..= 2]
+    var sample  : base.u32
+    var input   : base.u64
+    var output  : base.u64
+    var length  : base.u64
+    var raw     : base.u16
+    var in      : roslice base.u8
+    var out     : slice base.u8
+    if (this.family == 3) or (this.samples == 0) or (args.stream >= this.num_streams) or (args.stream >= 255) {
+        return base."#bad argument"
+    }
+    count = 1
+    first = args.stream + this.coupled
+    if args.stream < this.coupled {
+        count = 2
+        first = 2 * args.stream
+    }
+    length = (2 * this.samples * this.num_channels) as base.u64
+    if (length > args.dst.length()) or (((2 * this.samples * count) as base.u64) > args.src.length()) {
+        return base."#bad argument"
+    }
+    while (channel < this.num_channels) and (channel < 255) {
+        index = this.mapping[channel] as base.u32
+        if (index >= first) and (index < (first + count)) {
+            sample = 0
+            input = (2 * (index ~sat- first)) as base.u64
+            output = (2 * channel) as base.u64
+            while sample < this.samples {
+                if (input > args.src.length()) or (output > args.dst.length()) {
+                    return base."#bad argument"
+                }
+                in = args.src[input ..]
+                out = args.dst[output ..]
+                if (in.length() < 2) or (out.length() < 2) {
+                    return base."#bad argument"
+                }
+                raw = in.peek_u16le()
+                out.poke_u16le!(a: raw)
+                input ~sat+= (2 * count) as base.u64
+                output ~sat+= (2 * this.num_channels) as base.u64
+                sample ~sat+= 1
+            }
+        }
+        channel ~sat+= 1
+    }
+    return ok
+}
+
+// Each output sample has one little-endian 64-bit accumulator. Clear once
+// per packet, route each decoded stream once, and finish once to emit PCM.
+pub func multistream.clear_projection!(dst: slice base.u8) base.status {
+    var bytes : base.u64
+    bytes = (8 * this.samples * this.num_channels) as base.u64
+    if (this.family <> 3) or (bytes == 0) or (bytes > args.dst.length()) {
+        return base."#bad argument"
+    }
+    args.dst[.. bytes].bulk_memset!(byte_value: 0)
+    return ok
+}
+
+pub func multistream.route_projection!(stream: base.u32, src: roslice base.u8, dst: slice base.u8) base.status {
+    var first  : base.u32[..= 509]
+    var count  : base.u32[..= 2]
+    var status : base.status
+    if (this.family <> 3) or (this.samples == 0) or (args.stream >= this.num_streams) or (args.stream >= 255) {
+        return base."#bad argument"
+    }
+    first = args.stream + this.coupled
+    count = 1
+    if args.stream < this.coupled {
+        first = 2 * args.stream
+        count = 2
+    }
+    if (((8 * this.samples * this.num_channels) as base.u64) > args.dst.length()) or
+            (((2 * this.samples * count) as base.u64) > args.src.length()) {
+        return base."#bad argument"
+    }
+    status = this.projection.add_pcm!(first: first, count: count, samples: this.samples, src: args.src, dst: args.dst)
+    return status
+}
+
+pub func multistream.finish_projection!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var bytes : base.u64
+    bytes = (2 * this.samples * this.num_channels) as base.u64
+    if (this.family <> 3) or (bytes == 0) or ((4 * bytes) > args.src.length()) or (bytes > args.dst.length()) {
+        return base."#bad argument"
+    }
+    this.projection.finish_pcm!(src: args.src[.. (4 * bytes)], dst: args.dst[.. bytes])
+    return ok
+}

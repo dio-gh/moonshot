@@ -1,0 +1,147 @@
+#ifndef MOONSHOT_VIEWER_AUDIO_OUTPUT_H
+#define MOONSHOT_VIEWER_AUDIO_OUTPUT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <wchar.h>
+
+struct audio_output;
+
+struct audio_route;
+enum audio_route_state { AUDIO_ROUTE_PENDING, AUDIO_ROUTE_OPEN, AUDIO_ROUTE_MUTED, AUDIO_ROUTE_ABSENT };
+
+// Observe the viewer's default multimedia render route away from the window
+// and the real-time render worker.
+struct audio_route* audio_route_watch(void);
+enum audio_route_state audio_route_state(struct audio_route* route);
+void audio_route_destroy(struct audio_route* route);
+
+enum audio_state { AUDIO_WAITING, AUDIO_CLOCK, AUDIO_DRAINED, AUDIO_SILENT };
+
+struct audio_clock {
+  enum audio_state state;
+  int64_t timestamp_ns;
+  bool have_timestamp;
+  const char* message;
+  uint64_t sample_qpc_100ns;
+  int64_t sample_media_ns;
+};
+struct audio_metrics {
+  unsigned buffer_frames;
+  unsigned min_period_frames;
+  uint64_t stream_latency_100ns;
+  unsigned underruns;
+  unsigned device_starts;
+  uint64_t completed_cycles;
+};
+
+// A native decoder supplies interleaved 48 kHz signed 16-bit PCM in Windows
+// speaker-mask order, with up to eight conventional speaker channels.
+// The channels argument names the layout: the count in its low byte and,
+// above it, the Windows speaker mask (WAVEFORMATEXTENSIBLE dwChannelMask,
+// whose first 18 bits FFmpeg's AVChannel masks share). A zero mask means the
+// default for the count, RFC 7845 family 1's speakers in Windows order
+// (opus/opus_speaker_layout.h).
+#define AUDIO_PCM_LAYOUT(count, mask) ((unsigned)(count) | ((unsigned)(mask) << 8))
+static inline unsigned audio_pcm_channels(unsigned layout) { return layout & 0xFF; }
+static inline uint32_t audio_pcm_mask(unsigned layout) { return layout >> 8; }
+// The PCM is borrowed for the callback and its PTS names the first sample.
+// An error diagnostic, when present, must outlive the audio output.
+typedef bool (*audio_emit_pcm)(void*, const int16_t*, size_t, unsigned, int64_t);
+typedef bool (*audio_continue)(void*);
+enum audio_decode_result {
+  AUDIO_DECODE_COMPLETE, AUDIO_DECODE_NO_TRACK, AUDIO_DECODE_STOPPED,
+  AUDIO_DECODE_ERROR,
+};
+typedef enum audio_decode_result (*audio_decode_pcm)(
+    FILE*, audio_emit_pcm, audio_continue, void*, const char**);
+
+struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode);
+struct audio_output* audio_output_start_at(const wchar_t* path, audio_decode_pcm decode,
+                                          int64_t min_pts_ns);
+enum { AUDIO_OUTPUT_FRACTIONAL_RATE = 48048 };
+// The forward stream accepts 48000 or AUDIO_OUTPUT_FRACTIONAL_RATE. The
+// latter plays native 48 kHz samples faster using Windows shared-mode SRC.
+// The source timestamps and loop lengths retain their native 48 kHz grid.
+struct audio_output* audio_output_start_at_rate(const wchar_t* path, audio_decode_pcm decode,
+                                                int64_t min_pts_ns, unsigned stream_rate);
+// Zero until negotiation succeeds. The fractional request can fall back to 48000.
+unsigned audio_output_stream_rate(struct audio_output* audio);
+enum audio_decode_result vp9_play_native_audio(
+    FILE*, audio_emit_pcm, audio_continue, void*, const char**);
+// As above, for a consumer that only needs PCM from start_ns onward. The
+// first chunk still carries the track origin. A format with cheap access
+// points may then omit PCM ending before start_ns; others decode it all.
+// Outputs and previews opened with vp9_play_native_audio use this for the
+// first pass after a seek and for preview restores.
+typedef enum audio_decode_result (*audio_decode_pcm_from)(
+    FILE*, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+enum audio_decode_result vp9_play_native_audio_from(
+    FILE*, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+// Scan native audio packet presentation intervals without synthesizing PCM.
+bool vp9_scan_native_audio(FILE*, audio_continue, void*, int64_t* first, int64_t* end);
+void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns);
+// Publish full file extents, including the final video frame's hold. Use
+// video_done for audio-only files or when full video timing is unavailable.
+void audio_output_video_timing(struct audio_output* audio, int64_t first_pts_ns, int64_t end_pts_ns);
+void audio_output_video_done(struct audio_output* audio);
+void audio_output_set_loop(struct audio_output* audio, bool enabled);
+// The common repetition period in 48 kHz frames. Zero until the first audio
+// pass and the video timing are complete. The playback clock remains absolute.
+uint64_t audio_output_loop_frames(struct audio_output* audio);
+// One-based last cycle committed to playback when looping is disabled.
+// Zero means the session is looping.
+uint64_t audio_output_stop_cycle(struct audio_output* audio);
+void audio_output_pause(struct audio_output* audio, bool paused);
+// Whether a paused stream that never started holds enough PCM, on an open
+// endpoint, to start at once when unpaused.
+bool audio_output_primed(struct audio_output* audio);
+// Called by the viewer's window thread.
+struct audio_clock audio_output_clock(struct audio_output* audio);
+bool audio_output_metrics(struct audio_output* audio, struct audio_metrics* metrics);
+// Refresh matching. With speed operations registered (audio-speed.h), the
+// fractional rate resamples in the viewer onto a 48 kHz endpoint instead of
+// using Windows SRC, and accepts a fine trim in ppm of speed, clamped to
+// +/- AUDIO_SPEED_MAX_TRIM_PPM. The trim is zero and ignored otherwise.
+struct audio_speed_ops;
+void audio_output_set_speed_ops(const struct audio_speed_ops* ops);
+bool audio_output_speed_stage(struct audio_output* audio);
+void audio_output_set_trim(struct audio_output* audio, int ppm);
+int audio_output_trim(struct audio_output* audio);
+// Diagnostics: stream frames the shared engine has accepted, and the QPC of that reading.
+uint64_t audio_output_consumed(struct audio_output* audio, uint64_t* qpc);
+void audio_output_stop(struct audio_output* audio);
+void audio_output_release(struct audio_output* audio);
+void audio_output_destroy(struct audio_output* audio);
+
+struct audio_preview;
+struct audio_preview_clock {
+  enum audio_state state;
+  uint64_t elapsed_ns;
+  int64_t timestamp_ns;
+  const char* message;
+  unsigned stream_rate;
+};
+
+// All positions are file-local native presentation timestamps. A slice is
+// [lo, hi). A negative run starts immediately before its exclusive cursor.
+// Commands return immediately; a newer command supersedes any pending one.
+struct audio_preview* audio_preview_open(const wchar_t* path, audio_decode_pcm decode);
+struct audio_preview* audio_preview_open_at_rate(const wchar_t* path, audio_decode_pcm decode,
+                                                unsigned stream_rate);
+void audio_preview_slice(struct audio_preview* preview, int64_t lo, int64_t hi, int direction);
+// Warm the same directional PCM window as run, leaving the transport at
+// rest. A subsequent run can use the completed pages and ongoing restore.
+void audio_preview_prime(struct audio_preview* preview, int64_t cursor, int direction,
+                         int64_t first, int64_t end, bool loop);
+void audio_preview_run(struct audio_preview* preview, int64_t cursor, int direction,
+                       int64_t first, int64_t end, bool loop);
+void audio_preview_stop(struct audio_preview* preview);
+struct audio_preview_clock audio_preview_clock(struct audio_preview* preview);
+void audio_preview_release(struct audio_preview* preview);
+// Whether the preview plays through the Wuffs speed stage (the fractional rate).
+bool audio_preview_speed_stage(struct audio_preview* preview);
+
+#endif

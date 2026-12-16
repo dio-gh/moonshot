@@ -1,0 +1,436 @@
+// AV1 v1.0.0 Errata 1 §9, the tile symbol decoder.
+
+// Number of shifts to put the leading one of a nonzero byte in bit 7.
+pri const SYMBOL_NORMALIZE : roarray[256] base.u8[..= 7] = [
+    0, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pri struct symbol_reader?(
+    range : base.u32[..= 65535],
+    // High 16 bits hold the arithmetic value, then up to 48 inverted
+    // input bits, then zeros. refill_at is the shift count at which
+    // another four bytes will fit below the remaining lookahead.
+    window : base.u64,
+    renorm_bits : base.u64,
+    refill_at : base.u64,
+    invalid : base.bool,
+) + (
+    bits : bit_reader,
+)
+
+pri func symbol_reader.start!(src: roslice base.u8) {
+    // The initial value uses 15 bits. Leave bit 63 clear.
+    this.window = this.word(src: args.src, offset: 0) << 31
+    this.range = 32768
+    this.renorm_bits = 0
+    this.refill_at = 1
+    this.invalid = args.src.length() == 0
+}
+
+// Invert input after padding with implicit zero bits at the tile end.
+pri func symbol_reader.word(src: roslice base.u8, offset: base.u64) base.u64[..= 0xFFFF_FFFF] {
+    var rest : roslice base.u8
+    var word : base.u32
+    var i : base.u64[..= 3]
+
+    if args.offset < args.src.length() {
+        rest = args.src[args.offset ..]
+        if rest.length() >= 4 {
+            word = rest.peek_u32be()
+        } else {
+            while (i < 3) and (i < rest.length()) {
+                word |= (rest[i] as base.u32) << (24 - (8 * (i as base.u32)))
+                i += 1
+            }
+        }
+    }
+    return (word ^ 0xFFFF_FFFF) as base.u64
+}
+
+pri func symbol_reader.refill!(src: roslice base.u8) {
+    var offset : base.u64
+    var shift : base.u32[..= 15]
+
+    // After 1 + 32*k shifts the bottom 32 bits are empty. Append
+    // input bytes 4 + 4*k through 7 + 4*k. A symbol consumes at most
+    // 15 bits, so crossing that threshold leaves at least two bits of
+    // lookahead and the overshoot is at most 14.
+    offset = (this.refill_at >> 3) + 4
+    shift = ((this.renorm_bits ~mod- this.refill_at) & 15) as base.u32
+    this.window |= this.word(src: args.src, offset: offset) << shift
+    this.refill_at ~sat+= 32
+}
+
+// Each model has n cumulative endpoints followed by its adaptation count.
+// The final endpoint is always 32768.
+pri func symbol_reader.read_symbol!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        n: base.u32[..= 14], adapt: base.bool) base.u32 {
+    var symbol : base.u32
+    var count : base.u32
+
+    if args.n == 2 {
+        symbol = this.read_binary!(src: args.src, cdf: args.cdf, adapt: args.adapt)
+        return symbol
+    }
+    if args.n == 3 {
+        symbol = this.read_three!(src: args.src, cdf: args.cdf, adapt: args.adapt)
+        return symbol
+    }
+    if args.n == 4 {
+        symbol = this.read_four!(src: args.src, cdf: args.cdf, adapt: args.adapt)
+        return symbol
+    }
+    count = args.cdf[args.n] as base.u32
+    symbol = this.read_wide_symbol!(src: args.src, cdf: args.cdf, n: args.n,
+            count: count, adapt: args.adapt)
+    if args.adapt and (not this.invalid) and (count < 32) and (args.n >= 2) {
+        args.cdf[args.n] = (count + 1) as base.u16
+    }
+    return symbol
+}
+
+// start establishes value < range, and refill leaves the top 16 bits
+// unchanged. Every scan starts at prev = range and changes prev only
+// after finding value < cur. Thus cur <= value < prev at the first
+// matching split (or at the implicit final 0), even for nonmonotone
+// imported endpoints. Subtracting cur and appending shift bits keeps
+// value below (prev - cur) << shift. A threshold is at most 65340.
+pri func symbol_reader.normalize!(width: base.u32[..= 65535], cut: base.u32) {
+    var shift : base.u32[..= 15]
+
+    if args.width >= 256 {
+        shift = SYMBOL_NORMALIZE[args.width >> 8] as base.u32
+    } else {
+        shift = 8 + (SYMBOL_NORMALIZE[args.width & 255] as base.u32)
+    }
+    this.range = (args.width << shift) & 65535
+    this.window = (this.window ~mod- ((args.cut as base.u64) ~mod<< 48)) ~mod<< shift
+    this.renorm_bits ~sat+= shift as base.u64
+}
+
+// For binary models there is only one non-terminal endpoint. Compute the
+// split just once and update that endpoint without a scan or update loop.
+pri func symbol_reader.read_binary!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        adapt: base.bool) base.u32 {
+    var value : base.u32
+    var range : base.u32[..= 65535]
+    var p : base.u32[..= 65535]
+    var split : base.u32[..= 65535]
+    var width : base.u32[..= 65535]
+    var cut : base.u32
+    var symbol : base.u32
+    var count : base.u32
+    var rate : base.u32[..= 6]
+
+    if this.renorm_bits >= this.refill_at {
+        this.refill!(src: args.src)
+    }
+    value = (this.window >> 48) as base.u32
+    range = this.range
+    if this.invalid {
+        return 0
+    }
+    p = args.cdf[0] as base.u32
+    split = (((range >> 8) * ((32768 ~sat- p) >> 6)) >> 1) + 4
+    if value < split {
+        symbol = 1
+        width = split
+    } else {
+        cut = split
+        width = (range ~mod- split) & 65535
+    }
+    this.normalize!(width: width, cut: cut)
+    if args.adapt {
+        count = args.cdf[2] as base.u32
+        rate = 4 + (count.min(no_more_than: 32) >> 4)
+        args.cdf[0] = this.adjust(p: p, rate: rate, decrease: symbol <> 0)
+        if count < 32 {
+            args.cdf[2] = (count + 1) as base.u16
+        }
+    }
+    return symbol
+}
+
+// Keep the arithmetic kernel independent of the tile source. After
+// refilling, one symbol always fits in the buffered lookahead.
+pri func symbol_reader.read_four!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        adapt: base.bool) base.u32 {
+    var symbol : base.u32
+
+    if this.renorm_bits >= this.refill_at {
+        this.refill!(src: args.src)
+    }
+    if this.invalid {
+        return 0
+    }
+    symbol = this.read_four_buffered!(cdf: args.cdf, adapt: args.adapt)
+    return symbol
+}
+
+// Compute the three thresholds for coefficient base and base-range
+// models independently. All operands fit 16 bits, so bit 31 of each
+// wrapping difference is the strict less-than result. Masking each
+// test by the previous one counts only the initial run of failed
+// comparisons. Even unordered imported endpoints obey first-match
+// semantics. These same bits select which CDF entries decrease.
+pri func symbol_reader.read_four_buffered!(cdf: ptr array[15] base.u16,
+        adapt: base.bool) base.u32 {
+    var value : base.u32
+    var range : base.u32[..= 65535]
+    var p : base.u32[..= 65535]
+    var q : base.u32[..= 65535]
+    var r : base.u32[..= 65535]
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var c : base.u32[..= 65535]
+    var x : base.u32[..= 1]
+    var y : base.u32[..= 1]
+    var z : base.u32[..= 1]
+    var prev : base.u32
+    var cur : base.u32
+    var symbol : base.u32
+    var count : base.u32
+    var rate : base.u32[..= 7]
+
+    value = (this.window >> 48) as base.u32
+    range = this.range
+    p = args.cdf[0] as base.u32
+    q = args.cdf[1] as base.u32
+    r = args.cdf[2] as base.u32
+    a = (((range >> 8) * ((32768 ~sat- p) >> 6)) >> 1) + 12
+    b = (((range >> 8) * ((32768 ~sat- q) >> 6)) >> 1) + 8
+    c = (((range >> 8) * ((32768 ~sat- r) >> 6)) >> 1) + 4
+    x = (value ~mod- a) >> 31
+    y = ((value ~mod- b) >> 31) & x
+    z = ((value ~mod- c) >> 31) & y
+    symbol = x + y + z
+    prev = range
+    cur = a
+    if x <> 0 {
+        prev = a
+        cur = b
+    }
+    if y <> 0 {
+        prev = b
+        cur = c
+    }
+    if z <> 0 {
+        prev = c
+        cur = 0
+    }
+    if args.adapt {
+        count = args.cdf[4] as base.u32
+        if count >= 32 {
+            args.cdf[0] = this.adjust(p: p, rate: 7, decrease: x <> 0)
+            args.cdf[1] = this.adjust(p: q, rate: 7, decrease: y <> 0)
+            args.cdf[2] = this.adjust(p: r, rate: 7, decrease: z <> 0)
+        } else {
+            rate = 5 + (count >> 4)
+            args.cdf[0] = this.adjust(p: p, rate: rate, decrease: x <> 0)
+            args.cdf[1] = this.adjust(p: q, rate: rate, decrease: y <> 0)
+            args.cdf[2] = this.adjust(p: r, rate: rate, decrease: z <> 0)
+            args.cdf[4] = (count + 1) as base.u16
+        }
+    }
+    this.normalize!(width: (prev ~mod- cur) & 65535, cut: cur)
+    return symbol
+}
+
+pri func symbol_reader.adjust(p: base.u32[..= 65535], rate: base.u32[..= 7], decrease: base.bool) base.u16 {
+    if args.decrease {
+        return ((args.p ~mod- (args.p >> args.rate)) & 65535) as base.u16
+    }
+    return ((args.p + ((32768 ~sat- args.p) >> args.rate)) & 65535) as base.u16
+}
+
+// For up to 16 symbols, all nonterminal endpoints fit in this array. The
+// terminal endpoint is implicit, and the caller owns the adaptation count.
+pri func symbol_reader.read_wide_symbol!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        n: base.u32[..= 16], count: base.u32, adapt: base.bool) base.u32 {
+    var symbol : base.u32[..= 15]
+    var limit : base.u32[..= 15]
+    var prev : base.u32
+    var cur : base.u32
+    var inv_cdf : base.u32[..= 32768]
+    var width : base.u32[..= 65535]
+    var value : base.u32[..= 65535]
+
+    if this.invalid or (args.n < 2) {
+        return 0
+    }
+    if this.renorm_bits >= this.refill_at {
+        this.refill!(src: args.src)
+    }
+    value = (this.window >> 48) as base.u32
+    prev = this.range
+    limit = args.n ~sat- 1
+    while (symbol < 15) and (symbol < limit) {
+        inv_cdf = 32768 ~sat- (args.cdf[symbol] as base.u32)
+        cur = (((this.range >> 8) * (inv_cdf >> 6)) >> 1) +
+                (4 * (limit ~sat- symbol))
+        if value >= cur {
+            break
+        }
+        prev = cur
+        cur = 0
+        symbol += 1
+    }
+    width = (prev ~mod- cur) & 65535
+    this.normalize!(width: width, cut: cur)
+    if args.adapt {
+        this.update_cdf!(cdf: args.cdf, n: args.n, symbol: symbol, count: args.count)
+    }
+    return symbol
+}
+
+pri func symbol_reader.update_cdf!(cdf: ptr array[15] base.u16, n: base.u32[..= 16],
+        symbol: base.u32[..= 15], count: base.u32) {
+    var rate : base.u32[..= 7]
+    var size_rate : base.u32[..= 5]
+    var i : base.u32[..= 15]
+
+    size_rate = 4
+    if args.n >= 4 {
+        size_rate = 5
+    }
+    rate = size_rate + (args.count.min(no_more_than: 32) >> 4)
+    while (i < 15) and (i < args.symbol) {
+        args.cdf[i] = this.adjust(p: args.cdf[i] as base.u32, rate: rate, decrease: true)
+        i += 1
+    }
+    // A mature model decoding zero raises every nonterminal endpoint
+    // with shift 7. Group eight independent 16-bit updates for vector
+    // code generation. Clipping the subtrahend matches saturating
+    // subtraction, so oversized endpoints remain unchanged.
+    if (args.n >= 9) and (i == 0) and (args.count >= 32) {
+        args.cdf[0] ~mod+= (32768 ~mod- args.cdf[0].min(no_more_than: 32768)) >> 7
+        args.cdf[1] ~mod+= (32768 ~mod- args.cdf[1].min(no_more_than: 32768)) >> 7
+        args.cdf[2] ~mod+= (32768 ~mod- args.cdf[2].min(no_more_than: 32768)) >> 7
+        args.cdf[3] ~mod+= (32768 ~mod- args.cdf[3].min(no_more_than: 32768)) >> 7
+        args.cdf[4] ~mod+= (32768 ~mod- args.cdf[4].min(no_more_than: 32768)) >> 7
+        args.cdf[5] ~mod+= (32768 ~mod- args.cdf[5].min(no_more_than: 32768)) >> 7
+        args.cdf[6] ~mod+= (32768 ~mod- args.cdf[6].min(no_more_than: 32768)) >> 7
+        args.cdf[7] ~mod+= (32768 ~mod- args.cdf[7].min(no_more_than: 32768)) >> 7
+        i = 8
+    }
+    while (i < 15) and (i < (args.n ~sat- 1)) {
+        args.cdf[i] = this.adjust(p: args.cdf[i] as base.u32, rate: rate, decrease: false)
+        i += 1
+    }
+}
+
+pri func symbol_reader.finish!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    // The total renormalization shift counts the bits preceding the
+    // trailing-one bit. The other lookahead bits may be implicit zeros.
+    if this.invalid {
+        return "#bad AV1 bitstream"
+    }
+    this.bits.position = this.renorm_bits
+    this.bits.exhausted = false
+    status = this.bits.trailing_bits!(src: args.src)
+    return status
+}
+
+// AC signs, literals and Golomb bits use a fixed binary model. For
+// range = 256*h + l the widths are 128*h + 4 and 128*h + l - 4.
+// Both need exactly one shift unless h = 128 and l < 4, or h = 255
+// and l >= 132. The unsigned test selects [32772, 65412) in one
+// comparison. Delegate the exceptions to the general binary reader.
+pri func symbol_reader.read_fixed_bit!(src: roslice base.u8, cdf: ptr array[15] base.u16) base.u32 {
+    var width : base.u32[..= 65535]
+    var cut : base.u32
+    var split : base.u32[..= 65535]
+    var symbol : base.u32
+
+    if (this.renorm_bits >= this.refill_at) or this.invalid or (args.cdf[0] <> 16384) or
+            ((this.range ~mod- 32772) >= 32640) {
+        symbol = this.read_binary!(src: args.src, cdf: args.cdf, adapt: false)
+        return symbol
+    }
+    split = ((this.range >> 8) << 7) + 4
+    if (this.window >> 48) < (split as base.u64) {
+        symbol = 1
+        width = split
+    } else {
+        width = (this.range ~mod- split) & 65535
+        cut = split
+    }
+    this.range = (width << 1) & 65535
+    this.window = (this.window ~mod- ((cut as base.u64) ~mod<< 48)) ~mod<< 1
+    this.renorm_bits ~sat+= 1
+    return symbol
+}
+
+// Use the same first-match bits for the three-symbol EOB model.
+// Its adaptation rate starts at 4 instead of 5.
+pri func symbol_reader.read_three!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        adapt: base.bool) base.u32 {
+    var value : base.u32
+    var range : base.u32[..= 65535]
+    var p : base.u32[..= 65535]
+    var q : base.u32[..= 65535]
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var x : base.u32[..= 1]
+    var y : base.u32[..= 1]
+    var prev : base.u32
+    var cur : base.u32
+    var symbol : base.u32
+    var count : base.u32
+    var rate : base.u32[..= 7]
+
+    if this.renorm_bits >= this.refill_at {
+        this.refill!(src: args.src)
+    }
+    value = (this.window >> 48) as base.u32
+    range = this.range
+    if this.invalid {
+        return 0
+    }
+    p = args.cdf[0] as base.u32
+    q = args.cdf[1] as base.u32
+    a = (((range >> 8) * ((32768 ~sat- p) >> 6)) >> 1) + 8
+    b = (((range >> 8) * ((32768 ~sat- q) >> 6)) >> 1) + 4
+    x = (value ~mod- a) >> 31
+    y = ((value ~mod- b) >> 31) & x
+    symbol = x + y
+    prev = range
+    cur = a
+    if x <> 0 {
+        prev = a
+        cur = b
+    }
+    if y <> 0 {
+        prev = b
+        cur = 0
+    }
+    if args.adapt {
+        count = args.cdf[3] as base.u32
+        rate = 4 + (count.min(no_more_than: 32) >> 4)
+        args.cdf[0] = this.adjust(p: p, rate: rate, decrease: x <> 0)
+        args.cdf[1] = this.adjust(p: q, rate: rate, decrease: y <> 0)
+        if count < 32 {
+            args.cdf[3] = (count + 1) as base.u16
+        }
+    }
+    this.normalize!(width: (prev ~mod- cur) & 65535, cut: cur)
+    return symbol
+}
+

@@ -1,0 +1,186 @@
+// AV1 v1.0.0 Errata 1, warp sample discovery and selection. Points are
+// interleaved (column, row) in Q3 luma units relative to the current
+// block's top left. The reference point is displaced by the neighbor MV.
+
+pri func motion_vector_candidates.warp_samples!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 32], height: base.u32[..= 32], ref: base.u32[..= 7],
+        top_right: base.bool, points: ptr array[16] base.i32,
+        projected: ptr array[16] base.i32) base.u32[..= 8] {
+    var count   : base.u32[..= 8]
+    var corners : base.u32[..= 3]
+    var cell    : base.u64
+
+    if args.y > 0 {
+        count = this.warp_edge_points!(x: args.x, y: args.y, length: args.width, ref: args.ref,
+                left: false, count: count, points: args.points, projected: args.projected)
+    }
+    if (count < 8) and (args.x > 0) {
+        count = this.warp_edge_points!(x: args.x, y: args.y, length: args.height, ref: args.ref,
+                left: true, count: count, points: args.points, projected: args.projected)
+    }
+    if count == 8 {
+        return 8
+    }
+    corners = this.warp_corner_mask(x: args.x, y: args.y, width: args.width,
+            height: args.height, top_right: args.top_right)
+    if (corners & 1) <> 0 {
+        cell = this.cell(x: args.x ~sat- 1, y: args.y ~sat- 1)
+        if this.is_warp_neighbor(cell: cell, ref: args.ref) {
+            this.write_warp_point!(index: count, cell: cell, offset_x: 0, offset_y: 0,
+                    right: false, down: false, points: args.points, projected: args.projected)
+            count += 1
+        }
+    }
+    if (count < 8) and ((corners & 2) <> 0) {
+        cell = this.cell(x: args.x + args.width, y: args.y ~sat- 1)
+        if this.is_warp_neighbor(cell: cell, ref: args.ref) {
+            this.write_warp_point!(index: count, cell: cell, offset_x: args.width as base.i32, offset_y: 0,
+                    right: true, down: false, points: args.points, projected: args.projected)
+            count += 1
+        }
+    }
+    return count
+}
+
+pri func motion_vector_candidates.warp_edge_points!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        length: base.u32[..= 32], ref: base.u32[..= 7], left: base.bool, count: base.u32[..= 8],
+        points: ptr array[16] base.i32, projected: ptr array[16] base.i32) base.u32[..= 8] {
+    var origin       : base.u32[..= 4095]
+    var other        : base.u32[..= 4095]
+    var bound        : base.u32[..= 4096]
+    var frame_origin : base.u32[..= 20478]
+    var pos          : base.u32[..= 4128]
+    var end          : base.u32[..= 4127]
+    var extent       : base.u32[..= 32]
+    var count        : base.u32[..= 8]
+    var offset       : base.i32[-31 ..= 31]
+    var cell         : base.u64
+
+    count = args.count
+    if args.left {
+        origin = args.y
+        other = args.x ~sat- 1
+        bound = this.tile_rows
+        frame_origin = this.frame_y + args.y
+    } else {
+        origin = args.x
+        other = args.y ~sat- 1
+        bound = this.tile_cols
+        frame_origin = this.frame_x + args.x
+    }
+    end = origin + args.length
+    end = end.min(no_more_than: bound)
+    pos = origin
+    while (pos < 4096) and (pos < end) and (count < 8) {
+        cell = this.motion_edge_cell(along: pos, across: other, left: args.left)
+        extent = this.cell_size(cell: cell, left: args.left)
+        if this.is_warp_neighbor(cell: cell, ref: args.ref) {
+            offset = ((pos ~sat- origin) & 31) as base.i32
+            if (pos == origin) and (args.length <= extent) {
+                offset = -((frame_origin & (extent ~sat- 1) & 31) as base.i32)
+            }
+            if args.left {
+                this.write_warp_point!(index: count, cell: cell, offset_x: 0, offset_y: offset,
+                        right: false, down: true, points: args.points, projected: args.projected)
+            } else {
+                this.write_warp_point!(index: count, cell: cell, offset_x: offset, offset_y: 0,
+                        right: true, down: false, points: args.points, projected: args.projected)
+            }
+            count += 1
+        }
+        pos += extent
+    }
+    return count
+}
+
+pri func motion_vector_candidates.write_warp_point!(index: base.u32[..= 7], cell: base.u64,
+        offset_x: base.i32[-32 ..= 32], offset_y: base.i32[-32 ..= 32], right: base.bool, down: base.bool,
+        points: ptr array[16] base.i32, projected: ptr array[16] base.i32) {
+    var center_x : base.i32[-64 ..= 64]
+    var center_y : base.i32[-64 ..= 64]
+    var x        : base.i32[-1544 ..= 1528]
+    var y        : base.i32[-1544 ..= 1528]
+    var point    : base.u32[..= 14]
+
+    center_x = (this.cell_size(cell: args.cell, left: false) * 2) as base.i32
+    center_y = (this.cell_size(cell: args.cell, left: true) * 2) as base.i32
+    if not args.right {
+        center_x = -center_x
+    }
+    if not args.down {
+        center_y = -center_y
+    }
+    x = (8 as base.i32) * (((args.offset_x * (4 as base.i32)) + center_x) - (1 as base.i32))
+    y = (8 as base.i32) * (((args.offset_y * (4 as base.i32)) + center_y) - (1 as base.i32))
+    point = args.index * 2
+    args.points[point] = x
+    args.points[point + 1] = y
+    args.projected[point] = x + this.cell_col(cell: args.cell)
+    args.projected[point + 1] = y + this.cell_row(cell: args.cell)
+}
+
+// Keep only points within the block-size-dependent Manhattan distance
+// of the chosen MV. If none pass, leave the first original point as the
+// sole sample. Width and height are in luma MI units.
+pri func motion_vector_candidates.select_warp_samples!(row: base.i32, col: base.i32,
+        width: base.u32[..= 32], height: base.u32[..= 32], count: base.u32[..= 8],
+        points: ptr array[16] base.i32, projected: ptr array[16] base.i32) base.u32[..= 8] {
+    var threshold : base.u32[..= 112]
+    var delta_x   : base.i64[-0x1_8000_0000 ..= 0x1_8000_0000]
+    var delta_y   : base.i64[-0x1_8000_0000 ..= 0x1_8000_0000]
+    var input     : base.u32[..= 8]
+    var kept      : base.u32[..= 8]
+    var from      : base.u32[..= 14]
+    var to        : base.u32[..= 14]
+    var span      : base.u32[..= 128]
+
+    if args.count == 0 {
+        return 0
+    }
+    span = args.width.max(no_less_than: args.height) * 4
+    threshold = span.max(no_less_than: 16).min(no_more_than: 112)
+    while (input < 8) and (input < args.count) {
+        from = (input & 7) * 2
+        delta_x = ((args.projected[from] as base.i64) - (args.points[from] as base.i64)) - (args.col as base.i64)
+        delta_y = ((args.projected[from + 1] as base.i64) - (args.points[from + 1] as base.i64)) - (args.row as base.i64)
+        if delta_x <= -1 {
+            delta_x = -delta_x
+        }
+        if delta_y <= -1 {
+            delta_y = -delta_y
+        }
+        if (kept < 8) and ((delta_x + delta_y) <= (threshold as base.i64)) {
+            to = (kept & 7) * 2
+            args.points[to] = args.points[from]
+            args.points[to + 1] = args.points[from + 1]
+            args.projected[to] = args.projected[from]
+            args.projected[to + 1] = args.projected[from + 1]
+            kept += 1
+        }
+        input += 1
+    }
+    return kept.max(no_less_than: 1)
+}
+
+// Call after recording the decoded inter-intra block. It is an OBMC
+// neighbor but cannot supply a causal-warp point.
+pri func motion_vector_candidates.mark_interintra!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5]) {
+    var y      : base.u32[..= 4096]
+    var x      : base.u32[..= 1024]
+    var right  : base.u32[..= 1055]
+    var bottom : base.u32[..= 4127]
+
+    right = args.x + ((1 as base.u32) << args.w)
+    bottom = args.y + ((1 as base.u32) << args.h)
+    y = args.y
+    while (y < 4096) and (y < this.tile_rows) and (y < bottom) {
+        x = args.x
+        while (x < 1024) and (x < this.tile_cols) and (x < right),
+                inv y < 4096, {
+            this.map[y % 40][x & 1023] |= (1 as base.u64) << 61
+            x += 1
+        }
+        y += 1
+    }
+}

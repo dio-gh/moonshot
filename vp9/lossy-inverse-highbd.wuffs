@@ -1,0 +1,272 @@
+// VP9 10-bit and 12-bit inverse transforms and reconstruction, following
+// libvpx v1.15.2 vp9/common/vp9_idct.c (vp9_highbd_*_add) and
+// vpx_dsp/inv_txfm.c (vpx_highbd_*_add_c).
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// Distributed under the terms in LICENSE-libvpx and PATENTS-libvpx.
+
+// Select the sample depth for later reconstruction: 8, 10 or 12.
+pri func lossy_inverse.set_depth!(depth: base.u32[..= 12]) {
+    this.high = 0
+    this.max_value = 255
+    if args.depth == 10 {
+        this.high = 1
+        this.max_value = 1023
+    } else if args.depth == 12 {
+        this.high = 1
+        this.max_value = 4095
+    }
+}
+
+// As lossy_inverse.add, for 16-bit little-endian samples. origin and stride
+// count samples. Coefficients are int32 (tran_low_t) bit patterns.
+//
+// libvpx selects reduced transforms by EOB. Those give the full transform's
+// result when the omitted coefficients are zero, except EOB 1 of DCT_DCT,
+// which skips the invalid-input test of the full transform; that path is
+// separate here as well.
+pri func lossy_inverse.add_high!(
+        plane: slice base.u8,
+        origin: base.u64,
+        stride: base.u32,
+        coeffs: ptr array[1025] base.u32,
+        tx_size: base.u32,
+        tx_type: base.u32) base.status {
+    var side     : base.u32[..= 32]
+    var size     : base.u32[..= 3]
+    var shift    : base.u32[..= 6]
+    var half     : base.u32[..= 32]
+    var row      : base.u32
+    var col      : base.u32
+    var required : base.u64
+    var value    : base.u32
+    var row_adst : base.u32[..= 1]
+    var col_adst : base.u32[..= 1]
+    var dst      : slice base.u8
+
+    if (args.tx_size > 3) or (args.tx_type > 3) {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    size = args.tx_size
+    side = (4 as base.u32) << size
+    if (args.stride < side) or (args.origin > 0xFFFF_FFFF) {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    if (args.origin * 2) > args.plane.length() {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    dst = args.plane[args.origin * 2 ..]
+    required = ((((side ~sat- 1) as base.u64) * (args.stride as base.u64)) + (side as base.u64)) * 2
+    if required > dst.length() {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    if args.coeffs[0] == 0 {
+        return ok
+    }
+    if this.lossless <> 0 {
+        if size <> 0 {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        this.add_wht_high!(dst: dst, stride: args.stride, coeffs: args.coeffs)
+        return ok
+    }
+
+    if size < 3 {
+        row_adst = (args.tx_type >> 1) & 1
+        col_adst = args.tx_type & 1
+    }
+    shift = 6
+    if size < 2 {
+        shift = 4 + size
+    }
+    half = (1 as base.u32) << (shift ~sat- 1)
+
+    // vpx_highbd_idctNxN_1_add_c
+    if (args.coeffs[0] == 1) and ((row_adst | col_adst) == 0) {
+        value = this.round_high(a: this.util.sign_extend_convert_u32_u64(a: args.coeffs[1]) ~mod*
+                (VP9_COSPI_16_64 as base.u64))
+        value = this.round_high(a: this.util.sign_extend_convert_u32_u64(a: value) ~mod*
+                (VP9_COSPI_16_64 as base.u64))
+        value = this.util.sign_extend_rshift_u32(a: value ~mod+ half, n: shift)
+        while (row < side) and (row < 32) {
+            col = 0
+            while (col < side) and (col < 32),
+                    inv row < 32, {
+                this.add_sample!(dst: dst, index: ((row as base.u64) * (args.stride as base.u64)) + (col as base.u64), residual: value)
+                col += 1
+            }
+            row += 1
+        }
+        return ok
+    }
+
+    while (row < side) and (row < 32) {
+        col = 0
+        while (col < side) and (col < 32),
+                inv row < 32, {
+            this.hin[col] = args.coeffs[1 + (row * side) + col]
+            col += 1
+        }
+        this.transform_high!(size: size, adst: row_adst)
+        col = 0
+        while (col < side) and (col < 32),
+                inv row < 32, {
+            this.rows[row][col] = this.hout[col]
+            col += 1
+        }
+        row += 1
+    }
+    col = 0
+    while (col < side) and (col < 32) {
+        row = 0
+        while (row < side) and (row < 32),
+                inv col < 32, {
+            this.hin[row] = this.rows[row][col]
+            row += 1
+        }
+        this.transform_high!(size: size, adst: col_adst)
+        row = 0
+        while (row < side) and (row < 32),
+                inv col < 32, {
+            // ROUND_POWER_OF_TWO on an int, then highbd_clip_pixel_add.
+            value = this.util.sign_extend_rshift_u32(a: this.hout[row] ~mod+ half, n: shift)
+            this.add_sample!(dst: dst, index: ((row as base.u64) * (args.stride as base.u64)) + (col as base.u64), residual: value)
+            row += 1
+        }
+        col += 1
+    }
+    return ok
+}
+
+// HIGHBD_WRAPLOW(dct_const_round_shift(a))
+pri func lossy_inverse.round_high(a: base.u64) base.u32 {
+    return (this.util.sign_extend_rshift_u64(a: args.a ~mod+ 8192, n: 14) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func lossy_inverse.transform_high!(size: base.u32[..= 3], adst: base.u32[..= 1]) {
+    if args.size == 0 {
+        if args.adst == 0 {
+            this.hbd_idct4!()
+        } else {
+            this.hbd_iadst4!()
+        }
+    } else if args.size == 1 {
+        if args.adst == 0 {
+            this.hbd_idct8!()
+        } else {
+            this.hbd_iadst8!()
+        }
+    } else if args.size == 2 {
+        if args.adst == 0 {
+            this.hbd_idct16!()
+        } else {
+            this.hbd_iadst16!()
+        }
+    } else {
+        this.hbd_idct32!()
+    }
+}
+
+// detect_invalid_highbd_input: any |input| >= 1 << 25.
+pri func lossy_inverse.hbd_invalid(n: base.u32[..= 32]) base.bool {
+    var i : base.u32
+    var v : base.u32
+
+    while (i < args.n) and (i < 32) {
+        v = this.hin[i]
+        if (v >= 0x0200_0000) and (v <= 0xFE00_0000) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pri func lossy_inverse.hbd_zero_output!(n: base.u32[..= 32]) {
+    var i : base.u32
+
+    while (i < args.n) and (i < 32) {
+        this.hout[i] = 0
+        i += 1
+    }
+}
+
+// dst[index] = clip_pixel_highbd(dst[index] + (int)residual, bd)
+pri func lossy_inverse.add_sample!(dst: slice base.u8, index: base.u64, residual: base.u32) {
+    var line  : slice base.u8
+    var value : base.u32
+
+    if args.index > 0xFFFF_FFFF {
+        return nothing
+    }
+    if (args.index * 2) > args.dst.length() {
+        return nothing
+    }
+    line = args.dst[args.index * 2 ..]
+    if line.length() < 2 {
+        return nothing
+    }
+    value = (line[.. 2].peek_u16le() as base.u32) ~mod+ args.residual
+    if value >= 0x8000_0000 {
+        value = 0
+    } else if value > this.max_value {
+        value = this.max_value
+    }
+    line[.. 2].poke_u16le!(a: (value & 0xFFFF) as base.u16)
+}
+
+// vpx_highbd_iwht4x4_16_add_c. As in the 8-bit path, EOB 1 gives the same
+// result as vpx_highbd_iwht4x4_1_add_c.
+pri func lossy_inverse.add_wht_high!(dst: slice base.u8, stride: base.u32, coeffs: ptr array[1025] base.u32) {
+    var i : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var e : base.u32
+
+    while i < 16 {
+        this.rows[i >> 2][i & 3] = 0
+        if (i == 0) or (args.coeffs[0] > 1) {
+            this.rows[i >> 2][i & 3] = this.util.sign_extend_rshift_u32(a: args.coeffs[1 + i], n: 2)
+        }
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        a = this.rows[i][0]
+        c = this.rows[i][1]
+        d = this.rows[i][2]
+        b = this.rows[i][3]
+        a ~mod+= c
+        d ~mod-= b
+        e = this.util.sign_extend_rshift_u32(a: a ~mod- d, n: 1)
+        b = e ~mod- b
+        c = e ~mod- c
+        a ~mod-= b
+        d ~mod+= c
+        this.rows[i][0] = a
+        this.rows[i][1] = b
+        this.rows[i][2] = c
+        this.rows[i][3] = d
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        a = this.rows[0][i]
+        c = this.rows[1][i]
+        d = this.rows[2][i]
+        b = this.rows[3][i]
+        a ~mod+= c
+        d ~mod-= b
+        e = this.util.sign_extend_rshift_u32(a: a ~mod- d, n: 1)
+        b = e ~mod- b
+        c = e ~mod- c
+        a ~mod-= b
+        d ~mod+= c
+        this.add_sample!(dst: args.dst, index: i as base.u64, residual: a)
+        this.add_sample!(dst: args.dst, index: (args.stride as base.u64) + (i as base.u64), residual: b)
+        this.add_sample!(dst: args.dst, index: ((args.stride as base.u64) * 2) + (i as base.u64), residual: c)
+        this.add_sample!(dst: args.dst, index: ((args.stride as base.u64) * 3) + (i as base.u64), residual: d)
+        i += 1
+    }
+}

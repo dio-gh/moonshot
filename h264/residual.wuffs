@@ -1,0 +1,918 @@
+// Residual data (clause 7.3.5.3) with CABAC, inverse scanning and scaling
+// with flat scaling matrices (clause 8.5).
+
+pri const SIG_OFF : roarray[5] base.u32[..= 47] = [0, 15, 29, 44, 47]
+pri const ABS_OFF : roarray[5] base.u32[..= 39] = [0, 10, 20, 30, 39]
+pri const NUM_COEFF : roarray[5] base.u32[..= 16] = [16, 15, 16, 4, 15]
+
+// ctxIdxOffset of significant_coeff_flag, last_significant_coeff_flag and
+// coeff_abs_level_minus1 (frame coded) for the residual blocks of plane 0
+// (luma, ctxBlockCat 0 ..= 4), 1 (Cb, 6 ..= 8) and 2 (Cr, 10 ..= 12) in
+// 4:4:4, and coded_block_flag for the Intra16x16 DC, AC and 4×4 blocks of
+// each plane (Table 9-34 with ctxBlockCatOffset).
+pri const SIG_BASE : roarray[3] base.u32[..= 528] = [105, 484, 528]
+pri const LAST_BASE : roarray[3] base.u32[..= 616] = [166, 572, 616]
+pri const ABS_BASE : roarray[3] base.u32[..= 982] = [227, 952, 982]
+pri const CBF_BASE : roarray[9] base.u32[..= 480] = [85, 89, 93, 460, 464, 468, 472, 476, 480]
+
+// Arithmetic shift right of a two's complement value.
+// The ls4 row for the 4x4 block at coef[at ..] of the current macroblock
+// and qP % 6 qm: lists 0 ..= 2 are Intra Y, Cb, Cr and 3 ..= 5 Inter.
+pri func decoder.ls4_row(at: base.u32[..= 752], qm: base.u32[..= 5]) base.u32[..= 1136] {
+    var l : base.u32[..= 2]
+    var inter : base.u32[..= 3]
+
+    if this.chroma_fmt >= 2 {
+        // 4:2:2 and 4:4:4 plane p is at coef[256 * p ..].
+        l = args.at >> 8
+    } else if args.at >= 320 {
+        l = 2
+    } else if args.at >= 256 {
+        l = 1
+    }
+    if (this.m_flags & F_INTRA) == 0 {
+        inter = 3
+    }
+    return ((l + inter) * 96) + (args.qm * 16) + this.ls_off4
+}
+
+// The ls8 row for the 8×8 block at coef[at ..] of the current macroblock
+// and qP % 6 qm. Luma 8×8 blocks are below 256; 4:4:4 Cb and Cr ones at 256
+// and 512 onwards.
+pri func decoder.ls8_row(at: base.u32[..= 704], qm: base.u32[..= 5]) base.u32[..= 4544] {
+    var inter : base.u32[..= 1]
+
+    if (this.m_flags & F_INTRA) == 0 {
+        inter = 1
+    }
+    return (((2 * (args.at >> 8)) + inter) * 384) + (args.qm * 64) + this.ls_off8
+}
+
+// Selects the frame or field inverse scans, LevelScale order and CABAC
+// significance contexts.
+pri func decoder.set_scan!(field: base.bool) {
+    var i : base.u32[..= 64]
+
+    this.scan_field = args.field
+    if args.field {
+        this.cb_sig = 277
+        this.cb_last = 338
+        this.cb_sig8 = 436
+        this.cb_last8 = 451
+        this.ls_off4 = 576
+        this.ls_off8 = 2304
+        while i < 16 {
+            this.scan4[i] = FIELD_4X4[i]
+            i += 1
+        }
+        i = 0
+        while i < 64 {
+            this.scan8[i] = FIELD_8X8[i]
+            this.sig8[i] = SIG8_CTX_FIELD[i]
+            i += 1
+        }
+    } else {
+        this.cb_sig = 105
+        this.cb_last = 166
+        this.cb_sig8 = 402
+        this.cb_last8 = 417
+        this.ls_off4 = 0
+        this.ls_off8 = 0
+        while i < 16 {
+            this.scan4[i] = FRAME_4X4[i]
+            i += 1
+        }
+        i = 0
+        while i < 64 {
+            this.scan8[i] = FRAME_8X8[i]
+            this.sig8[i] = SIG8_CTX_FRAME[i]
+            i += 1
+        }
+    }
+}
+
+pri func decoder.asr(x: base.u32, s: base.u32[..= 31]) base.u32 {
+    return ((args.x ~mod+ 0x8000_0000) >> args.s) ~mod- ((0x8000_0000 as base.u32) >> args.s)
+}
+
+// The condition term of coded_block_flag for a neighbouring macroblock.
+pri func decoder.cbf_term(avail: base.bool, idx: base.u32[..= 1024], bit: base.u32[..= 31]) base.u32[..= 1] {
+    if args.avail {
+        if this.cur_plane <> 0 {
+            return (this.mi_cbf3[(args.idx * 2) + (this.cur_plane >> 1)] >> args.bit) & 1
+        }
+        return (this.mi_cbf[args.idx] >> args.bit) & 1
+    }
+    if (this.m_flags & F_INTRA) <> 0 {
+        return 1
+    }
+    return 0
+}
+
+// The condition term of coded_block_flag for 4:2:2 chroma AC block "bit"
+// of plane (0 Cb, 1 Cr) in a neighbouring macroblock.
+pri func decoder.cbf_term_c(avail: base.bool, idx: base.u32[..= 1024], plane: base.u32[..= 1], bit: base.u32[..= 7]) base.u32[..= 1] {
+    if args.avail {
+        return (this.mi_cbf3[(args.idx * 2) + args.plane] >> args.bit) & 1
+    }
+    if (this.m_flags & F_INTRA) <> 0 {
+        return 1
+    }
+    return 0
+}
+
+// QP'C for QP'Y q and chroma_qp_index_offset co - 12 (clause 8.5.8):
+// qPI = Clip3(-QpBdOffsetC, 51, QPY + offset), mapped by Table 8-15.
+pri func decoder.chroma_qp_of(q: base.u32[..= 87], co: base.u32[..= 24]) base.u32[..= 87] {
+    var t : base.u32[..= 111]
+    var u : base.u32
+
+    t = args.q + args.co
+    if t < 12 {
+        return 0
+    }
+    u = t ~mod- 12
+    u = u.min(no_more_than: 51 + this.bd_off)
+    if u < this.bd_off {
+        return u
+    }
+    u = u ~mod- this.bd_off
+    return CHROMA_QP[u.min(no_more_than: 51)] + this.bd_off
+}
+
+pri func decoder.chroma_qp(plane: base.u32[..= 1]) base.u32[..= 87] {
+    if args.plane <> 0 {
+        return this.chroma_qp_of(q: this.qp, co: this.chroma_offset_cr)
+    }
+    return this.chroma_qp_of(q: this.qp, co: this.chroma_offset_cb)
+}
+
+// Parses the significance map and levels of one block. kind 0 stores the
+// levels in dc_y in raster order, kind 1 stores them in dc_c at "at", and
+// kind 2 scales them into coef at "at". Returns bit 1 when a coefficient
+// other than the first is nonzero. cat is the luma ctxBlockCat (0 ..= 4)
+// and pl the plane: 1 and 2 select the Cb and Cr contexts of 4:4:4. In
+// 4:2:2 the chroma DC block (cat 3) has 8 coefficients and its significance
+// contexts advance every second coefficient (NumC8x8 2).
+pri func decoder.decode_coeffs!(src: roslice base.u8, cat: base.u32[..= 4], pl: base.u32[..= 2], kind: base.u32[..= 2],
+        at: base.u32[..= 752], qp: base.u32[..= 87]) base.u32[..= 3] {
+    var num : base.u32[..= 16]
+    var first : base.u32[..= 1]
+    var sig_base : base.u32[..= 575]
+    var last_base : base.u32[..= 663]
+    var abs_base : base.u32[..= 1014]
+    var i : base.u32[..= 15]
+    var n : base.u32[..= 16]
+    var inc : base.u32[..= 14]
+    var b : base.u32[..= 1]
+    var done : base.u32[..= 1]
+    var eq1 : base.u32[..= 15]
+    var gt1 : base.u32[..= 15]
+    var t : base.u32[..= 16]
+    var pos : base.u32[..= 15]
+    var zz : base.u32[..= 15]
+    var absv : base.u32
+    var j : base.u32[..= 31]
+    var ctx : base.u32[..= 1023]
+    var level : base.u32
+    var qm : base.u32[..= 5]
+    var q6 : base.u32[..= 14]
+    var ret : base.u32[..= 3]
+    var row : base.u32[..= 1136]
+    var dcs : base.u32[..= 1]
+    var hi : base.u32[..= 15]
+    // The arithmetic decoder's state, in locals in the loops below (as in
+    // bin! and bypass!).
+    var value : base.u64
+    var range : base.u32
+    var bits : base.u32
+    var s : base.u32[..= 255]
+    var lps : base.u32[..= 240]
+    var r : base.u32
+    var scaled : base.u64
+    var l : base.u32[..= 1]
+    var m : base.u64
+    var nn : base.u32[..= 8]
+    var lastp : base.bool
+    var ctx2 : base.u32[..= 1023]
+
+    num = NUM_COEFF[args.cat]
+    if (args.cat == 1) or (args.cat == 4) {
+        first = 1
+    } else if (args.cat == 3) and (this.chroma_fmt == 2) {
+        num = 8
+        dcs = 1
+    }
+    if args.pl == 0 {
+        // Frame or field contexts (set_scan!); 4:4:4 is frame coded only.
+        sig_base = this.cb_sig + SIG_OFF[args.cat]
+        last_base = this.cb_last + SIG_OFF[args.cat]
+    } else {
+        sig_base = SIG_BASE[args.pl] + SIG_OFF[args.cat]
+        last_base = LAST_BASE[args.pl] + SIG_OFF[args.cat]
+    }
+    // At most 982 + 20: Cb and Cr have no chroma DC or AC blocks.
+    level = ABS_BASE[args.pl] + ABS_OFF[args.cat]
+    abs_base = level.min(no_more_than: 1014)
+    value = this.cabac_value
+    range = this.cabac_range
+    bits = this.cabac_bits
+    // significant_coeff_flag and, after a 1, last_significant_coeff_flag.
+    while i < 15 {
+        if (i + 1) >= num {
+            break
+        }
+        inc = i
+        if args.cat == 3 {
+            hi = i >> dcs
+            inc = hi.min(no_more_than: 2)
+        }
+        if lastp {
+            ctx = last_base + inc
+        } else {
+            ctx = sig_base + inc
+        }
+        s = this.ctx_state[ctx] as base.u32
+        lps = CABAC_RANGE_LPS[((s >> 1) << 2) | ((range >> 6) & 3)]
+        r = range ~mod- lps
+        scaled = (r as base.u64) ~mod<< (bits & 63)
+        l = 0
+        if value >= scaled {
+            l = 1
+        }
+        m = 0 ~mod- (l as base.u64)
+        value ~mod-= scaled & m
+        r = r ^ ((r ^ lps) & ((m & 0xFFFF_FFFF) as base.u32))
+        this.ctx_state[ctx] = CABAC_NEXT[(l << 8) | s]
+        nn = CABAC_RENORM[r & 511]
+        range = (r & 511) << nn
+        bits ~sat-= nn
+        if bits < 8 {
+            this.cabac_value = value
+            this.cabac_range = range
+            this.cabac_bits = bits
+            this.refill!(src: args.src)
+            value = this.cabac_value
+            range = this.cabac_range
+            bits = this.cabac_bits
+        }
+        b = (s & 1) ^ l
+        if not lastp {
+            if b <> 0 {
+                if n < 16 {
+                    this.sig_pos[n] = i as base.u8
+                    n += 1
+                }
+                lastp = true
+            } else {
+                i += 1
+            }
+        } else {
+            if b <> 0 {
+                done = 1
+                break
+            }
+            lastp = false
+            i += 1
+        }
+    }
+    if (done == 0) and (n < 16) and (num > 0) {
+        this.sig_pos[n] = ((num - 1) & 15) as base.u8
+        n += 1
+    }
+
+    qm = QP_MOD6[args.qp]
+    q6 = QP_DIV6[args.qp]
+    if args.kind == 2 {
+        row = this.ls4_row(at: args.at, qm: qm)
+    }
+    while n > 0 {
+        n -= 1
+        pos = (this.sig_pos[n] as base.u32) & 15
+        if gt1 <> 0 {
+            ctx = abs_base
+        } else {
+            t = eq1 + 1
+            ctx = abs_base + t.min(no_more_than: 4)
+        }
+        if args.cat == 3 {
+            ctx2 = abs_base + 5 + gt1.min(no_more_than: 3)
+        } else {
+            ctx2 = abs_base + 5 + gt1.min(no_more_than: 4)
+        }
+        // coeff_abs_level_minus1: a first bin, then up to 13 more with ctx2.
+        absv = 1
+        while true {
+            s = this.ctx_state[ctx] as base.u32
+            lps = CABAC_RANGE_LPS[((s >> 1) << 2) | ((range >> 6) & 3)]
+            r = range ~mod- lps
+            scaled = (r as base.u64) ~mod<< (bits & 63)
+            l = 0
+            if value >= scaled {
+                l = 1
+            }
+            m = 0 ~mod- (l as base.u64)
+            value ~mod-= scaled & m
+            r = r ^ ((r ^ lps) & ((m & 0xFFFF_FFFF) as base.u32))
+            this.ctx_state[ctx] = CABAC_NEXT[(l << 8) | s]
+            nn = CABAC_RENORM[r & 511]
+            range = (r & 511) << nn
+            bits ~sat-= nn
+            if bits < 8 {
+                this.cabac_value = value
+                this.cabac_range = range
+                this.cabac_bits = bits
+                this.refill!(src: args.src)
+                value = this.cabac_value
+                range = this.cabac_range
+                bits = this.cabac_bits
+            }
+            b = (s & 1) ^ l
+            if b == 0 {
+                break
+            }
+            if absv >= 14 {
+                absv = 15
+                break
+            }
+            absv += 1
+            ctx = ctx2
+        }
+        if absv == 1 {
+            if eq1 < 15 {
+                eq1 += 1
+            }
+        } else {
+            if absv >= 15 {
+                this.cabac_value = value
+                this.cabac_range = range
+                this.cabac_bits = bits
+                j = 0
+                while true {
+                    b = this.bypass!(src: args.src)
+                    if b == 0 {
+                        break
+                    }
+                    if j >= 30 {
+                        this.cabac_overrun = true
+                        break
+                    }
+                    j += 1
+                }
+                absv = 1
+                while j > 0 {
+                    j -= 1
+                    b = this.bypass!(src: args.src)
+                    absv = (absv ~mod* 2) | b
+                }
+                absv ~mod+= 14
+                value = this.cabac_value
+                range = this.cabac_range
+                bits = this.cabac_bits
+            }
+            if gt1 < 15 {
+                gt1 += 1
+            }
+        }
+        // The sign, a bypass bin.
+        bits ~sat-= 1
+        scaled = (range as base.u64) ~mod<< (bits & 63)
+        b = 0
+        if value >= scaled {
+            value ~mod-= scaled
+            b = 1
+        }
+        if bits < 8 {
+            this.cabac_value = value
+            this.cabac_range = range
+            this.cabac_bits = bits
+            this.refill!(src: args.src)
+            value = this.cabac_value
+            range = this.cabac_range
+            bits = this.cabac_bits
+        }
+        level = absv
+        if b <> 0 {
+            level = 0 ~mod- absv
+        }
+        zz = (pos + first) & 15
+        if args.kind == 0 {
+            this.dc_y[(this.scan4[zz] as base.u32) & 15] = level
+        } else if args.kind == 1 {
+            this.dc_c[(args.at + pos) & 15] = level
+        } else if this.m_lossless {
+            this.coef[args.at + ((this.scan4[zz] as base.u32) & 15)] = level
+        } else {
+            // ((c * LevelScale4x4) << (qP / 6) + 8) >> 4 is clause 8.5.12.1
+            // for every qP.
+            this.coef[args.at + ((this.scan4[zz] as base.u32) & 15)] = this.asr(
+                    x: ((level ~mod* this.ls4[row + zz]) ~mod<< q6) ~mod+ 8, s: 4)
+        }
+        ret |= 1
+        if zz > 0 {
+            ret = 3
+        }
+    }
+    this.cabac_value = value
+    this.cabac_range = range
+    this.cabac_bits = bits
+    return ret
+}
+
+// Inverse Intra16x16 DC transform and scaling (clause 8.5.10) of plane
+// cur_plane with QP' q: luma, or in 4:4:4 Cb or Cr with QP'C and the Intra
+// Cb or Cr list.
+pri func decoder.luma_dc_transform!(q: base.u32[..= 87]) {
+    var i : base.u32[..= 4]
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var v0 : base.u32
+    var q6 : base.u32[..= 14]
+    var x : base.u32
+    var k : base.u32[..= 16]
+    var cb : base.u32[..= 512]
+
+    cb = 256 * this.cur_plane
+    if this.m_lossless {
+        // Clause 8.5.10: dcY = c.
+        while k < 16 {
+            x = this.dc_y[k]
+            this.coef[cb + (k * 16)] = x
+            if x <> 0 {
+                this.m_coded |= (1 as base.u32) << k
+            }
+            this.dc_y[k] = 0
+            k += 1
+        }
+        return nothing
+    }
+    while i < 4 {
+        a = this.dc_y[(i * 4) + 0]
+        b = this.dc_y[(i * 4) + 1]
+        c = this.dc_y[(i * 4) + 2]
+        d = this.dc_y[(i * 4) + 3]
+        this.dc_y[(i * 4) + 0] = ((a ~mod+ b) ~mod+ c) ~mod+ d
+        this.dc_y[(i * 4) + 1] = ((a ~mod+ b) ~mod- c) ~mod- d
+        this.dc_y[(i * 4) + 2] = ((a ~mod- b) ~mod- c) ~mod+ d
+        this.dc_y[(i * 4) + 3] = ((a ~mod- b) ~mod+ c) ~mod- d
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        a = this.dc_y[0 + i]
+        b = this.dc_y[4 + i]
+        c = this.dc_y[8 + i]
+        d = this.dc_y[12 + i]
+        this.dc_y[0 + i] = ((a ~mod+ b) ~mod+ c) ~mod+ d
+        this.dc_y[4 + i] = ((a ~mod+ b) ~mod- c) ~mod- d
+        this.dc_y[8 + i] = ((a ~mod- b) ~mod- c) ~mod+ d
+        this.dc_y[12 + i] = ((a ~mod- b) ~mod+ c) ~mod- d
+        i += 1
+    }
+    // Clause 8.5.10 with the Intra Y list: (f * LevelScale4x4(qP % 6, 0, 0))
+    // << (qP / 6) + 32) >> 6 for every qP.
+    v0 = this.ls4[(this.cur_plane * 96) + (QP_MOD6[args.q] * 16)]
+    q6 = QP_DIV6[args.q]
+    while k < 16 {
+        x = ((this.dc_y[k] ~mod* v0) ~mod<< q6) ~mod+ 32
+        x = this.asr(x: x, s: 6)
+        this.coef[cb + (k * 16)] = x
+        if x <> 0 {
+            this.m_coded |= (1 as base.u32) << k
+        }
+        this.dc_y[k] = 0
+        k += 1
+    }
+}
+
+// Inverse chroma DC transform and scaling for 4:2:0 (clause 8.5.11).
+pri func decoder.chroma_dc_transform!(plane: base.u32[..= 1]) {
+    var o : base.u32[..= 4]
+    var c0 : base.u32
+    var c1 : base.u32
+    var c2 : base.u32
+    var c3 : base.u32
+    var f : array[4] base.u32
+    var qpc : base.u32[..= 87]
+    var v0 : base.u32
+    var q6 : base.u32[..= 14]
+    var k : base.u32[..= 4]
+    var x : base.u32
+    var l : base.u32[..= 5]
+
+    o = args.plane * 4
+    c0 = this.dc_c[o + 0]
+    c1 = this.dc_c[o + 1]
+    c2 = this.dc_c[o + 2]
+    c3 = this.dc_c[o + 3]
+    this.dc_c[o + 0] = 0
+    this.dc_c[o + 1] = 0
+    this.dc_c[o + 2] = 0
+    this.dc_c[o + 3] = 0
+    if this.m_lossless {
+        // Clause 8.5.11.1: dcC = c.
+        f[0] = c0
+        f[1] = c1
+        f[2] = c2
+        f[3] = c3
+        while k < 4 {
+            this.coef[256 + (args.plane * 64) + (k * 16)] = f[k]
+            if f[k] <> 0 {
+                this.m_coded |= (1 as base.u32) << (16 + (args.plane * 4) + k)
+            }
+            k += 1
+        }
+        return nothing
+    }
+    f[0] = ((c0 ~mod+ c1) ~mod+ c2) ~mod+ c3
+    f[1] = ((c0 ~mod- c1) ~mod+ c2) ~mod- c3
+    f[2] = ((c0 ~mod+ c1) ~mod- c2) ~mod- c3
+    f[3] = ((c0 ~mod- c1) ~mod- c2) ~mod+ c3
+    qpc = this.chroma_qp(plane: args.plane)
+    // Clause 8.5.11.2: ((f * LevelScale4x4(qP % 6, 0, 0)) << (qP / 6)) >> 5.
+    l = 1 + args.plane
+    if (this.m_flags & F_INTRA) == 0 {
+        l = 4 + args.plane
+    }
+    v0 = this.ls4[(l * 96) + (QP_MOD6[qpc] * 16)]
+    q6 = QP_DIV6[qpc]
+    while k < 4 {
+        x = this.asr(x: (f[k] ~mod* v0) ~mod<< q6, s: 5)
+        this.coef[256 + (args.plane * 64) + (k * 16)] = x
+        if x <> 0 {
+            this.m_coded |= (1 as base.u32) << (16 + (args.plane * 4) + k)
+        }
+        k += 1
+    }
+}
+
+// All residual blocks of the current macroblock.
+pri func decoder.decode_residual!(src: roslice base.u8) {
+    var ca : base.u32[..= 1]
+    var cb : base.u32[..= 1]
+    var b : base.u32[..= 1]
+    var res : base.u32[..= 3]
+    var plane : base.u32[..= 2]
+    var pp : base.u32[..= 3]
+    var k : base.u32[..= 4]
+    var bit : base.u32[..= 31]
+    var qpc : base.u32[..= 87]
+
+    this.decode_residual_luma!(src: args.src, pl: 0)
+    if this.chroma_fmt == 3 {
+        // residual_luma() for Cb and then Cr (clause 7.3.5.3), each with its
+        // own coded_block_flag, coefficient and reconstruction bits.
+        this.m_pcbf[0] = this.m_cbf
+        this.m_pcoded[0] = this.m_coded
+        this.m_pac[0] = this.m_ac
+        pp = 1
+        while pp < 3 {
+            this.cur_plane = pp
+            this.m_cbf = 0
+            this.m_coded = 0
+            this.m_ac = 0
+            this.decode_residual_luma!(src: args.src, pl: pp)
+            this.m_pcbf[pp] = this.m_cbf
+            this.m_pcoded[pp] = this.m_coded
+            this.m_pac[pp] = this.m_ac
+            pp += 1
+        }
+        this.cur_plane = 0
+        this.m_cbf = this.m_pcbf[0]
+        this.m_coded = this.m_pcoded[0]
+        this.m_ac = this.m_pac[0]
+        return nothing
+    }
+
+    if (this.m_cbp >> 4) == 0 {
+        return nothing
+    }
+    if this.chroma_fmt == 2 {
+        this.decode_residual_chroma422!(src: args.src)
+        return nothing
+    }
+    plane = 0
+    while plane < 2 {
+        ca = this.cbf_term(avail: this.avail_a, idx: this.idx_a, bit: 24 + plane)
+        cb = this.cbf_term(avail: this.avail_b, idx: this.idx_b, bit: 24 + plane)
+        b = this.bin!(src: args.src, ctx: 97 + ca + (2 * cb))
+        if b <> 0 {
+            this.m_cbf |= (1 as base.u32) << (24 + plane)
+            res = this.decode_coeffs!(src: args.src, cat: 3, pl: 0, kind: 1, at: plane * 4, qp: 0)
+            this.m_dc_coded |= (1 as base.u32) << plane
+        }
+        plane += 1
+    }
+    if (this.m_cbp >> 4) == 2 {
+        plane = 0
+        while plane < 2 {
+            qpc = this.chroma_qp(plane: plane)
+            k = 0
+            while k < 4,
+                    inv plane < 2,
+            {
+                bit = 16 + (plane * 4) + k
+                if (k & 1) <> 0 {
+                    ca = (this.m_cbf >> (bit ^ 1)) & 1
+                } else {
+                    ca = this.cbf_term(avail: this.avail_a, idx: this.idx_a, bit: bit + 1)
+                }
+                if (k & 2) <> 0 {
+                    cb = (this.m_cbf >> (bit ^ 2)) & 1
+                } else {
+                    cb = this.cbf_term(avail: this.avail_b, idx: this.idx_b, bit: bit + 2)
+                }
+                b = this.bin!(src: args.src, ctx: 101 + ca + (2 * cb))
+                if b <> 0 {
+                    this.m_cbf |= (1 as base.u32) << bit
+                    res = this.decode_coeffs!(src: args.src, cat: 4, pl: 0, kind: 2,
+                            at: 256 + (plane * 64) + (k * 16), qp: qpc)
+                    this.m_coded |= (1 as base.u32) << bit
+                    this.m_ac |= (1 as base.u32) << bit
+                }
+                k += 1
+            }
+            plane += 1
+        }
+    }
+    if (this.m_dc_coded & 1) <> 0 {
+        this.chroma_dc_transform!(plane: 0)
+    }
+    if (this.m_dc_coded & 2) <> 0 {
+        this.chroma_dc_transform!(plane: 1)
+    }
+}
+
+// The chroma DC and AC blocks of a 4:2:2 macroblock with CABAC: per plane a
+// 2×4 DC block (ctxBlockCat 3, 8 coefficients), then eight AC blocks
+// (ctxBlockCat 4) per plane in chroma4x4BlkIdx order, whose coded_block_flag
+// neighbours follow the 8×16 block geometry (clause 6.4.11.4.1).
+pri func decoder.decode_residual_chroma422!(src: roslice base.u8) {
+    var ca : base.u32[..= 1]
+    var cb : base.u32[..= 1]
+    var b : base.u32[..= 1]
+    var res : base.u32[..= 3]
+    var plane : base.u32[..= 2]
+    var k : base.u32[..= 8]
+    var qpc : base.u32[..= 87]
+
+    while plane < 2 {
+        ca = this.cbf_term(avail: this.avail_a, idx: this.idx_a, bit: 24 + plane)
+        cb = this.cbf_term(avail: this.avail_b, idx: this.idx_b, bit: 24 + plane)
+        b = this.bin!(src: args.src, ctx: 97 + ca + (2 * cb))
+        if b <> 0 {
+            this.m_cbf |= (1 as base.u32) << (24 + plane)
+            res = this.decode_coeffs!(src: args.src, cat: 3, pl: 0, kind: 1, at: plane * 8, qp: 0)
+            this.m_dc_coded |= (1 as base.u32) << plane
+        }
+        plane += 1
+    }
+    if (this.m_cbp >> 4) == 2 {
+        plane = 0
+        while plane < 2 {
+            qpc = this.chroma_qp(plane: plane)
+            k = 0
+            while k < 8,
+                    inv plane < 2,
+            {
+                if (k & 1) <> 0 {
+                    ca = (this.m_pcbf[1 + plane] >> ((k ~mod- 1) & 7)) & 1
+                } else {
+                    ca = this.cbf_term_c(avail: this.avail_a, idx: this.idx_a, plane: plane, bit: (k + 1) & 7)
+                }
+                if k >= 2 {
+                    cb = (this.m_pcbf[1 + plane] >> (k - 2)) & 1
+                } else {
+                    cb = this.cbf_term_c(avail: this.avail_b, idx: this.idx_b, plane: plane, bit: (k + 6) & 7)
+                }
+                b = this.bin!(src: args.src, ctx: 101 + ca + (2 * cb))
+                if b <> 0 {
+                    this.m_pcbf[1 + plane] |= (1 as base.u32) << k
+                    res = this.decode_coeffs!(src: args.src, cat: 4, pl: 0, kind: 2,
+                            at: 256 + (plane * 256) + (k * 16), qp: qpc)
+                    this.m_pcoded[1 + plane] |= (1 as base.u32) << k
+                    this.m_pac[1 + plane] |= (1 as base.u32) << k
+                }
+                k += 1
+            }
+            plane += 1
+        }
+    }
+    if (this.m_dc_coded & 1) <> 0 {
+        this.chroma_dc_transform422!(plane: 0)
+    }
+    if (this.m_dc_coded & 2) <> 0 {
+        this.chroma_dc_transform422!(plane: 1)
+    }
+}
+
+// Inverse 4:2:2 chroma DC transform and scaling (clauses 8.5.11.1 and
+// 8.5.11.2): the 8 levels of dc_c, in the 4:2:2 chroma DC scan, form the
+// 4×2 matrix c, f = A * c * B with the 4×4 and 2×2 Hadamard matrices, and
+// dcC = ((f * LevelScale4x4(qP,DC % 6, 0, 0)) << (qP,DC / 6) + 32) >> 6
+// with qP,DC = QP'C + 3, which equals both cases of equation 8-330 for
+// every qP,DC. Element (i, j) is the DC of chroma4x4BlkIdx 2 * i + j.
+pri func decoder.chroma_dc_transform422!(plane: base.u32[..= 1]) {
+    var o : base.u32[..= 8]
+    var c : array[8] base.u32
+    var f : array[8] base.u32
+    var r : base.u32[..= 4]
+    var j : base.u32[..= 2]
+    var k : base.u32[..= 8]
+    var a0 : base.u32
+    var a1 : base.u32
+    var a2 : base.u32
+    var a3 : base.u32
+    var qd : base.u32[..= 90]
+    var l : base.u32[..= 5]
+    var v0 : base.u32
+    var q6 : base.u32[..= 15]
+    var x : base.u32
+
+    o = args.plane * 8
+    c[0] = this.dc_c[o + 0]
+    c[2] = this.dc_c[o + 1]
+    c[1] = this.dc_c[o + 2]
+    c[4] = this.dc_c[o + 3]
+    c[6] = this.dc_c[o + 4]
+    c[3] = this.dc_c[o + 5]
+    c[5] = this.dc_c[o + 6]
+    c[7] = this.dc_c[o + 7]
+    k = 0
+    while k < 8 {
+        this.dc_c[o + k] = 0
+        k += 1
+    }
+    if this.m_lossless {
+        // Clause 8.5.11.1: dcC = c.
+        k = 0
+        while k < 8 {
+            this.coef[256 + (args.plane * 256) + (k * 16)] = c[k]
+            if c[k] <> 0 {
+                this.m_pcoded[1 + args.plane] |= (1 as base.u32) << k
+            }
+            k += 1
+        }
+        return nothing
+    }
+    // c * B, then A * (c * B).
+    while r < 4 {
+        a0 = c[2 * r]
+        a1 = c[(2 * r) + 1]
+        c[2 * r] = a0 ~mod+ a1
+        c[(2 * r) + 1] = a0 ~mod- a1
+        r += 1
+    }
+    while j < 2 {
+        a0 = c[0 + j]
+        a1 = c[2 + j]
+        a2 = c[4 + j]
+        a3 = c[6 + j]
+        f[0 + j] = ((a0 ~mod+ a1) ~mod+ a2) ~mod+ a3
+        f[2 + j] = ((a0 ~mod+ a1) ~mod- a2) ~mod- a3
+        f[4 + j] = ((a0 ~mod- a1) ~mod- a2) ~mod+ a3
+        f[6 + j] = ((a0 ~mod- a1) ~mod+ a2) ~mod- a3
+        j += 1
+    }
+    qd = this.chroma_qp(plane: args.plane) + 3
+    l = 1 + args.plane
+    if (this.m_flags & F_INTRA) == 0 {
+        l = 4 + args.plane
+    }
+    v0 = this.ls4[(l * 96) + ((qd % 6) * 16)]
+    q6 = qd / 6
+    k = 0
+    while k < 8 {
+        x = this.asr(x: ((f[k] ~mod* v0) ~mod<< q6) ~mod+ 32, s: 6)
+        this.coef[256 + (args.plane * 256) + (k * 16)] = x
+        if x <> 0 {
+            this.m_pcoded[1 + args.plane] |= (1 as base.u32) << k
+        }
+        k += 1
+    }
+}
+
+// The condition term of coded_block_flag for an 8×8 block of 4:4:4
+// (ctxBlockCat 5, 9 or 13) in a neighbouring macroblock: only an 8×8
+// transformed neighbour (or I_PCM) supplies its flag. Its 4×4 blocks carry
+// the flag of their 8×8 block.
+//
+// x264 before build 151 instead took 1 in an intra macroblock and 0 in an
+// inter macroblock for every available neighbour without the 8×8
+// transform, I_PCM included. FFmpeg follows it for such streams
+// (h264_cabac.c), and so does this decoder after set_x264_build.
+pri func decoder.cbf_term8(avail: base.bool, idx: base.u32[..= 1024], bit: base.u32[..= 31]) base.u32[..= 1] {
+    if this.x264_old and args.avail and (((this.mi_flags[args.idx] as base.u32) & F_T8) == 0) {
+        if (this.m_flags & F_INTRA) <> 0 {
+            return 1
+        }
+        return 0
+    }
+    if args.avail and (((this.mi_flags[args.idx] as base.u32) & (F_T8 | F_PCM)) == 0) {
+        return 0
+    }
+    return this.cbf_term(avail: args.avail, idx: args.idx, bit: args.bit)
+}
+
+// residual_luma() (clause 7.3.5.3) with CABAC for plane pl: luma, or in
+// 4:4:4 Cb or Cr, whose blocks use ctxBlockCat 6 ..= 9 and 10 ..= 13. The
+// coefficients go to coef[256 * pl ..]; cur_plane must equal pl.
+pri func decoder.decode_residual_luma!(src: roslice base.u8, pl: base.u32[..= 2]) {
+    var ca : base.u32[..= 1]
+    var cb : base.u32[..= 1]
+    var b : base.u32[..= 1]
+    var z : base.u32[..= 16]
+    var r : base.u32[..= 15]
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var res : base.u32[..= 3]
+    var cat : base.u32[..= 4]
+    var cbase : base.u32[..= 482]
+    var k : base.u32[..= 4]
+    var q : base.u32[..= 87]
+    var co : base.u32[..= 512]
+
+    q = this.qp
+    if args.pl <> 0 {
+        q = this.chroma_qp(plane: args.pl >> 1)
+    }
+    co = 256 * args.pl
+    if this.m_kind == K_I16 {
+        ca = this.cbf_term(avail: this.avail_a, idx: this.idx_a, bit: 26)
+        cb = this.cbf_term(avail: this.avail_b, idx: this.idx_b, bit: 26)
+        b = this.bin!(src: args.src, ctx: CBF_BASE[3 * args.pl] + ca + (2 * cb))
+        if b <> 0 {
+            this.m_cbf |= (1 as base.u32) << 26
+            res = this.decode_coeffs!(src: args.src, cat: 0, pl: args.pl, kind: 0, at: 0, qp: q)
+            this.luma_dc_transform!(q: q)
+        }
+        cat = 1
+        cbase = CBF_BASE[(3 * args.pl) + 1]
+    } else {
+        cat = 2
+        cbase = CBF_BASE[(3 * args.pl) + 2]
+    }
+    if this.m_t8 {
+        // 8×8 blocks have no coded_block_flag in 4:2:0: it is inferred to
+        // be 1, and neighbours see it on each of the block's 4×4 blocks.
+        // 4:4:4 codes it (clause 7.3.5.3.3).
+        z = 16
+        while k < 4 {
+            if ((this.m_cbp >> k) & 1) <> 0 {
+                r = (8 * (k >> 1)) + (2 * (k & 1))
+                b = 1
+                if this.chroma_fmt == 3 {
+                    if (k & 1) <> 0 {
+                        ca = (this.m_cbf >> ((r ~mod- 1) & 15)) & 1
+                    } else {
+                        ca = this.cbf_term8(avail: this.avail_a, idx: this.idx_a, bit: r + 3)
+                    }
+                    if (k & 2) <> 0 {
+                        cb = (this.m_cbf >> ((r ~mod- 4) & 15)) & 1
+                    } else {
+                        cb = this.cbf_term8(avail: this.avail_b, idx: this.idx_b, bit: 12 + r)
+                    }
+                    b = this.bin!(src: args.src, ctx: 1012 + (4 * args.pl) + ca + (2 * cb))
+                }
+                if b <> 0 {
+                    res = this.decode_coeffs8!(src: args.src, pl: args.pl, at: co + (k * 64), qp: q)
+                    this.m_cbf |= (0x33 as base.u32) << r
+                    this.m_coded |= (0x33 as base.u32) << r
+                    if (res & 2) <> 0 {
+                        this.m_ac |= (1 as base.u32) << r
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    while z < 16 {
+        if ((this.m_cbp >> (z >> 2)) & 1) <> 0 {
+            r = BLK_Z_TO_RASTER[z]
+            bx = r & 3
+            by = r >> 2
+            if bx > 0 {
+                ca = (this.m_cbf >> ((r ~mod- 1) & 15)) & 1
+            } else {
+                ca = this.cbf_term(avail: this.avail_a, idx: this.idx_a, bit: (by * 4) + 3)
+            }
+            if by > 0 {
+                cb = (this.m_cbf >> ((r ~mod- 4) & 15)) & 1
+            } else {
+                cb = this.cbf_term(avail: this.avail_b, idx: this.idx_b, bit: 12 + bx)
+            }
+            b = this.bin!(src: args.src, ctx: cbase + ca + (2 * cb))
+            if b <> 0 {
+                this.m_cbf |= (1 as base.u32) << r
+                res = this.decode_coeffs!(src: args.src, cat: cat, pl: args.pl, kind: 2, at: co + (r * 16), qp: q)
+                this.m_coded |= (1 as base.u32) << r
+                if (res & 2) <> 0 {
+                    this.m_ac |= (1 as base.u32) << r
+                }
+            }
+        }
+        z += 1
+    }
+}

@@ -1,0 +1,986 @@
+#ifndef _WIN32
+#error The viewer audio renderer requires Windows Core Audio.
+#endif
+
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <avrt.h>
+#include <endpointvolume.h>
+#include <process.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "audio-output.h"
+#include "audio-speed.h"
+#include "../../opus/opus_speaker_layout.h"
+
+enum { SAMPLE_RATE = 48000, MAX_PACKET = 5760, RING_FRAMES = 8192 };
+
+// These interface identifiers are declared but not defined by the C SDK headers.
+static const GUID device_enumerator =
+    {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
+static const GUID device_enumerator_iid =
+    {0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
+static const GUID client_iid =
+    {0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+static const GUID client3_iid =
+    {0x7ed4ee07, 0x8e67, 0x4cd4, {0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42}};
+static const GUID render_iid =
+    {0xf294acfc, 0x3146, 0x4483, {0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}};
+static const GUID clock_iid =
+    {0xcd63314f, 0x3fba, 0x4a1b, {0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7}};
+static const GUID pcm_subformat =
+    {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static const GUID endpoint_volume_iid =
+    {0x5cdf2c82, 0x841e, 0x4546, {0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}};
+
+struct audio_route {
+  HANDLE stop, worker;
+  volatile LONG state;
+};
+
+struct route_controls {
+  wchar_t* identity;
+  IAudioEndpointVolume* endpoint;
+};
+
+static void release_route_controls(struct route_controls* route) {
+  if (route->endpoint) IAudioEndpointVolume_Release(route->endpoint);
+  CoTaskMemFree(route->identity);
+  *route = (struct route_controls){0};
+}
+
+static enum audio_route_state read_route(IMMDeviceEnumerator* devices, struct route_controls* route) {
+  IMMDevice* device = NULL;
+  HRESULT result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eMultimedia, &device);
+  if (FAILED(result)) {
+    release_route_controls(route);
+    return result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ? AUDIO_ROUTE_ABSENT : AUDIO_ROUTE_OPEN;
+  }
+  wchar_t* identity = NULL;
+  if (FAILED(IMMDevice_GetId(device, &identity))) {
+    IMMDevice_Release(device);
+    release_route_controls(route);
+    return AUDIO_ROUTE_OPEN;
+  }
+  if (!route->identity || wcscmp(route->identity, identity)) {
+    release_route_controls(route);
+    route->identity = identity;
+    identity = NULL;
+    IMMDevice_Activate(device, &endpoint_volume_iid, CLSCTX_ALL, NULL, (void**)&route->endpoint);
+  }
+  IMMDevice_Release(device);
+  CoTaskMemFree(identity);
+  BOOL muted = FALSE;
+  if (route->endpoint && SUCCEEDED(IAudioEndpointVolume_GetMute(route->endpoint, &muted)) && muted)
+    return AUDIO_ROUTE_MUTED;
+  return AUDIO_ROUTE_OPEN;
+}
+
+static unsigned __stdcall watch_route(void* context) {
+  struct audio_route* route = context;
+  HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  IMMDeviceEnumerator* devices = NULL;
+  struct route_controls controls = {0};
+  do {
+    if (SUCCEEDED(initialized) && !devices)
+      CoCreateInstance(&device_enumerator, NULL, CLSCTX_ALL, &device_enumerator_iid, (void**)&devices);
+    enum audio_route_state state = devices ? read_route(devices, &controls) : AUDIO_ROUTE_OPEN;
+    InterlockedExchange(&route->state, state);
+  } while (WaitForSingleObject(route->stop, 250) == WAIT_TIMEOUT);
+  if (devices) IMMDeviceEnumerator_Release(devices);
+  release_route_controls(&controls);
+  if (SUCCEEDED(initialized)) CoUninitialize();
+  return 0;
+}
+
+struct audio_route* audio_route_watch(void) {
+  struct audio_route* route = calloc(1, sizeof *route);
+  if (!route) return NULL;
+  route->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (route->stop) route->worker = (HANDLE)_beginthreadex(NULL, 0, watch_route, route, 0, NULL);
+  if (route->worker) return route;
+  if (route->stop) CloseHandle(route->stop);
+  free(route);
+  return NULL;
+}
+
+enum audio_route_state audio_route_state(struct audio_route* route) {
+  return route ? (enum audio_route_state)InterlockedCompareExchange(&route->state, 0, 0) : AUDIO_ROUTE_OPEN;
+}
+
+void audio_route_destroy(struct audio_route* route) {
+  if (!route) return;
+  SetEvent(route->stop);
+  WaitForSingleObject(route->worker, INFINITE);
+  CloseHandle(route->worker);
+  CloseHandle(route->stop);
+  free(route);
+}
+
+struct audio_output {
+  wchar_t* path;
+  audio_decode_pcm decode;
+  audio_decode_pcm_from decode_from;  // Optional, for a first pass after a seek.
+  HANDLE producer, renderer;
+  HANDLE stop, control, room, video, timing, repeat;
+  void* volatile failure;
+  volatile LONG source_done, paused, video_known;
+  volatile LONG write_pos, read_pos;
+  volatile LONG state, clock_seq;
+  volatile LONG64 played, clock_qpc, submitted;
+  volatile LONG buffer_frames, min_period_frames, underruns, device_starts, stream_rate;
+  volatile LONG64 stream_latency_100ns;
+  unsigned requested_rate;
+  int64_t minimum_pts, video_pts, origin_pts;
+  int64_t first_audio_pts, end_audio_pts, first_video_pts, end_video_pts;
+  int64_t last_audio_pts;
+  size_t last_audio_frames;
+  bool have_video_extent;
+  int64_t cycle_origin_pts;
+  uint64_t pass_start;  // Absolute queued frame for the current full repeat.
+  bool repeating;
+  SRWLOCK schedule;
+  uint64_t period, first_boundary, committed, stop_cycle;
+  unsigned channels;
+  uint32_t mask;  // The Windows speaker mask, or 0 for the default for channels.
+  uint64_t queued;
+  uint64_t render_played;  // Confirmed by the endpoint. Owned by the render thread.
+  int16_t pcm[OPUS_SPEAKER_CHANNELS * RING_FRAMES];
+  struct audio_clock last_clock;
+  volatile LONG64 consumed, consumed_qpc;  // Diagnostics: stream frames the engine accepted.
+  void* speed;  // The 1001/1000 speed stage, when the forward stream plays matched.
+  volatile LONG trim_ppm, applied_trim_ppm;
+};
+
+// Registered by the viewer. Without it, the fractional rate uses Windows SRC.
+static const struct audio_speed_ops* speed_ops;
+
+void audio_output_set_speed_ops(const struct audio_speed_ops* ops) {
+  speed_ops = ops;
+}
+
+static LONG load(volatile LONG* value) {
+  return InterlockedCompareExchange(value, 0, 0);
+}
+
+static uint64_t load64(volatile LONG64* value) {
+  return (uint64_t)InterlockedCompareExchange64(value, 0, 0);
+}
+
+static bool active(void* context) {
+  struct audio_output* audio = context;
+  return WaitForSingleObject(audio->stop, 0) == WAIT_TIMEOUT;
+}
+
+static void fail(struct audio_output* audio, const char* message) {
+  InterlockedCompareExchangePointer(&audio->failure, (void*)message, NULL);
+  SetEvent(audio->stop);
+}
+
+// Convert a nonnegative difference without overflowing at signed PTS limits.
+// Playback uses the nearest sample, while seeking keeps only samples at/after PTS.
+static uint64_t frames_between(int64_t start, int64_t end, uint64_t bias) {
+  uint64_t ns = (uint64_t)end - (uint64_t)start;
+  return (ns / UINT64_C(1000000000)) * SAMPLE_RATE +
+      ((ns % UINT64_C(1000000000)) * SAMPLE_RATE + bias) / UINT64_C(1000000000);
+}
+
+static int64_t frames_at(int64_t origin, uint64_t frames) {
+  uint64_t whole = frames / SAMPLE_RATE;
+  uint64_t fraction = ((frames % SAMPLE_RATE) * UINT64_C(1000000000)) / SAMPLE_RATE;
+  uint64_t limit = (uint64_t)INT64_MAX - (uint64_t)origin;
+  if (whole > limit / UINT64_C(1000000000) ||
+      fraction > limit - whole * UINT64_C(1000000000)) return INT64_MAX;
+  return (int64_t)((uint64_t)origin + whole * UINT64_C(1000000000) + fraction);
+}
+
+static int64_t sample_position(int64_t origin, int64_t pts) {
+  return pts < origin ? -(int64_t)frames_between(pts, origin, UINT64_C(500000000)) :
+                         (int64_t)frames_between(origin, pts, UINT64_C(500000000));
+}
+
+// Called with the schedule lock held. The first cycle can begin at a seek.
+static uint64_t stop_frame(const struct audio_output* audio) {
+  if (!audio->period || !audio->stop_cycle) return UINT64_MAX;
+  uint64_t extra = audio->stop_cycle - 1;
+  if (extra > (UINT64_MAX - audio->first_boundary) / audio->period) return UINT64_MAX;
+  return audio->first_boundary + extra * audio->period;
+}
+
+static bool put_pcm(struct audio_output* audio, const int16_t* samples, uint64_t frames) {
+  HANDLE waits[] = {audio->stop, audio->room};
+  while (frames && active(audio)) {
+    uint32_t write = (uint32_t)load(&audio->write_pos);
+    uint32_t read = (uint32_t)load(&audio->read_pos);
+    uint32_t space = RING_FRAMES - (write - read);
+    if (!space) {
+      if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+        return false;
+      continue;
+    }
+    uint32_t index = write % RING_FRAMES;
+    uint32_t count = RING_FRAMES - index;
+    if (count > space) count = space;
+    if (count > frames) count = (uint32_t)frames;
+    size_t values = (size_t)count * audio->channels;
+    int16_t* dest = audio->pcm + (size_t)index * audio->channels;
+    if (samples) {
+      memcpy(dest, samples, values * sizeof *dest);
+      samples += values;
+    } else {
+      memset(dest, 0, values * sizeof *dest);
+    }
+    InterlockedExchange(&audio->write_pos, (LONG)(write + count));
+    audio->queued += count;
+    frames -= count;
+    SetEvent(audio->control);
+  }
+  return !frames && active(audio);
+}
+
+// Whether an audio_emit_pcm layout names 1 to 8 channels and, if any, a mask
+// of as many speakers.
+static bool layout_valid(unsigned channels, uint32_t mask) {
+  unsigned speakers = 0;
+  for (uint32_t m = mask; m; m &= m - 1) ++speakers;
+  return channels >= 1 && channels <= OPUS_SPEAKER_CHANNELS && (!mask || speakers == channels);
+}
+
+static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
+                      unsigned layout, int64_t timestamp) {
+  struct audio_output* audio = context;
+  unsigned channels = audio_pcm_channels(layout);
+  uint32_t mask = audio_pcm_mask(layout);
+  if (!layout_valid(channels, mask) || frames > MAX_PACKET ||
+      (audio->channels && (audio->channels != channels || audio->mask != mask))) {
+    fail(audio, "Unsupported PCM layout or packet size.");
+    return false;
+  }
+  if (!frames) return active(audio);
+  if (!audio->channels) {
+    HANDLE waits[] = {audio->stop, audio->video};
+    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+      return false;
+    audio->first_audio_pts = timestamp;
+    audio->end_audio_pts = timestamp;
+    audio->origin_pts = timestamp;
+    if (load(&audio->video_known) && audio->video_pts < timestamp)
+      audio->origin_pts = audio->video_pts;
+    if (audio->origin_pts < audio->minimum_pts) audio->origin_pts = audio->minimum_pts;
+    audio->channels = channels;
+    audio->mask = mask;
+  }
+  if (!audio->repeating) {
+    int64_t end = frames_at(timestamp, frames);
+    if (end >= audio->end_audio_pts) {
+      audio->end_audio_pts = end;
+      audio->last_audio_pts = timestamp;
+      audio->last_audio_frames = frames;
+    }
+  }
+  if (!audio->repeating && timestamp < audio->minimum_pts) {
+    // The exported integer nanoseconds can differ from the rational sample
+    // instant by half a nanosecond. Account for that when comparing boundaries.
+    uint64_t skip = frames_between(timestamp, audio->minimum_pts,
+                                   UINT64_C(999976000));
+    if (skip >= frames) return active(audio);
+    samples += (size_t)skip * channels;
+    frames -= (size_t)skip;
+    timestamp = frames_at(timestamp, skip);
+  }
+  int64_t local = sample_position(audio->repeating ? audio->cycle_origin_pts : audio->origin_pts,
+                                  timestamp);
+  if (audio->pass_start > (uint64_t)INT64_MAX - (uint64_t)(local > 0 ? local : 0)) {
+    fail(audio, "Audio loop timestamp overflow.");
+    return false;
+  }
+  int64_t position = local + (int64_t)audio->pass_start;
+  if (position > (int64_t)audio->queued &&
+      !put_pcm(audio, NULL, (uint64_t)position - audio->queued)) return false;
+  if (position < (int64_t)audio->queued) {
+    uint64_t skip = audio->queued - (uint64_t)position;
+    if (skip >= frames) return active(audio);
+    samples += (size_t)skip * channels;
+    frames -= (size_t)skip;
+  }
+  return put_pcm(audio, samples, frames);
+}
+
+static uint64_t file_frames(const struct audio_output* audio, int64_t origin) {
+  int64_t end = sample_position(origin, audio->last_audio_pts) + (int64_t)audio->last_audio_frames;
+  if (audio->have_video_extent) {
+    int64_t video = sample_position(origin, audio->end_video_pts);
+    if (video > end) end = video;
+  }
+  return end > 0 ? (uint64_t)end : 0;
+}
+
+static bool finish_first_pass(struct audio_output* audio) {
+  HANDLE waits[] = {audio->stop, audio->timing};
+  if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return false;
+  audio->cycle_origin_pts = audio->first_audio_pts;
+  if (audio->have_video_extent && audio->first_video_pts < audio->cycle_origin_pts)
+    audio->cycle_origin_pts = audio->first_video_pts;
+  uint64_t period = file_frames(audio, audio->cycle_origin_pts);
+  uint64_t boundary = file_frames(audio, audio->origin_pts);
+  // Retain every frame already queued, including a rounded seek start.
+  if (boundary < audio->queued) boundary = audio->queued;
+  if (period < boundary) period = boundary;
+  AcquireSRWLockExclusive(&audio->schedule);
+  audio->period = period;
+  audio->first_boundary = boundary;
+  ReleaseSRWLockExclusive(&audio->schedule);
+  SetEvent(audio->control);
+  return period != 0;
+}
+
+static bool may_repeat(struct audio_output* audio, uint64_t completed) {
+  HANDLE waits[] = {audio->stop, audio->repeat};
+  while (active(audio)) {
+    uint64_t last = audio_output_stop_cycle(audio);
+    if (!last || completed < last) return true;
+    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+  }
+  return false;
+}
+
+static unsigned __stdcall decode_audio(void* context) {
+  struct audio_output* audio = context;
+  // Video decoding can saturate every core. Audio decoding is cheap and its
+  // ring holds only 170 ms, so it must win the CPU: video never starves it.
+  // MMCSS "Audio" (the task WASAPI itself uses for periods of 10 ms or more)
+  // schedules it above normal threads, within the SystemResponsiveness share
+  // that MMCSS keeps for everything else, so the window stays responsive.
+  DWORD task_index = 0;
+  HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &task_index);
+  if (!mmcss) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  FILE* source = NULL;
+  const char* detail = "Opening audio input failed.";
+  enum audio_decode_result result = AUDIO_DECODE_ERROR;
+  _wfopen_s(&source, audio->path, L"rb");
+  int16_t* short_cycle = NULL;
+  uint64_t boundary = 0, cycle = 0;
+  while (source && active(audio)) {
+    if (short_cycle) {
+      if (!put_pcm(audio, short_cycle, audio->period)) break;
+    } else {
+      result = audio->decode_from && !cycle
+          ? audio->decode_from(source, audio->minimum_pts, queue_pcm, active, audio, &detail)
+          : audio->decode(source, queue_pcm, active, audio, &detail);
+      if (result != AUDIO_DECODE_COMPLETE || !audio->channels) break;
+      if (!cycle) {
+        if (!finish_first_pass(audio)) break;
+        boundary = audio->first_boundary;
+      }
+      if (audio->queued < boundary && !put_pcm(audio, NULL, boundary - audio->queued)) break;
+    }
+    ++cycle;
+    if (!may_repeat(audio, cycle)) break;
+    if (UINT64_MAX - boundary < audio->period) {
+      result = AUDIO_DECODE_ERROR;
+      detail = "Audio loop duration overflow.";
+      break;
+    }
+    if (!short_cycle && (audio->repeating || audio->origin_pts == audio->cycle_origin_pts) &&
+        audio->period <= RING_FRAMES &&
+        boundary - audio->pass_start == audio->period) {
+      // The completed short cycle fits entirely in the ring. Preserve one
+      // immutable copy so even a one-sample clip can repeat at device speed.
+      size_t align = audio->channels * sizeof *short_cycle;
+      short_cycle = malloc((size_t)audio->period * align);
+      if (short_cycle) {
+        size_t index = (size_t)(audio->pass_start % RING_FRAMES);
+        size_t first = RING_FRAMES - index;
+        if (first > audio->period) first = (size_t)audio->period;
+        memcpy(short_cycle, audio->pcm + index * audio->channels, first * align);
+        memcpy(short_cycle + first * audio->channels, audio->pcm, ((size_t)audio->period - first) * align);
+      }
+    }
+    if (!short_cycle && _fseeki64(source, 0, SEEK_SET)) {
+      result = AUDIO_DECODE_ERROR;
+      detail = "Rewinding the audio input failed.";
+      break;
+    }
+    audio->repeating = true;
+    audio->pass_start = boundary;
+    boundary += audio->period;
+  }
+  free(short_cycle);
+  if (source) fclose(source);
+  if (result == AUDIO_DECODE_ERROR && active(audio))
+    fail(audio, detail ? detail : "Decoding audio failed.");
+  InterlockedExchange(&audio->source_done, 1);
+  SetEvent(audio->control);
+  if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+  return 0;
+}
+
+// The stream format for channels S16 samples at stream_rate: extensible,
+// with the speaker mask, or the RFC 7845 family 1 speakers when mask is 0,
+// for more than two channels or an explicit mask.
+static void speaker_format(WAVEFORMATEXTENSIBLE* spec, unsigned channels, uint32_t mask,
+                           unsigned stream_rate) {
+  WAVEFORMATEX* format = &spec->Format;
+  *spec = (WAVEFORMATEXTENSIBLE){0};
+  *format = (WAVEFORMATEX){WAVE_FORMAT_PCM, (WORD)channels, stream_rate,
+                          stream_rate * channels * 2, (WORD)(channels * 2), 16, 0};
+  if (channels > 2 || mask) {
+    format->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    format->cbSize = sizeof *spec - sizeof *format;
+    spec->Samples.wValidBitsPerSample = format->wBitsPerSample;
+    spec->dwChannelMask = mask ? mask : opus_speaker_layouts[channels].mask;
+    spec->SubFormat = pcm_subformat;
+  }
+}
+
+static HRESULT init_client(IMMDevice* device, IAudioClient** client, unsigned channels,
+                           uint32_t mask, unsigned stream_rate, unsigned* period) {
+  WAVEFORMATEXTENSIBLE spec;
+  WAVEFORMATEX* format = &spec.Format;
+  speaker_format(&spec, channels, mask, stream_rate);
+  DWORD event_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+  *period = 0;
+  HRESULT result;
+  // The fractional rate uses the shared engine's automatic format conversion.
+  if (stream_rate == SAMPLE_RATE) {
+    IAudioClient3* low_latency = NULL;
+    result = IMMDevice_Activate(device, &client3_iid, CLSCTX_ALL, NULL, (void**)&low_latency);
+    if (SUCCEEDED(result)) {
+      UINT32 standard, fundamental, minimum, maximum;
+      result = IAudioClient3_GetSharedModeEnginePeriod(low_latency, format, &standard,
+                                                       &fundamental, &minimum, &maximum);
+      if (SUCCEEDED(result)) {
+        result = IAudioClient3_InitializeSharedAudioStream(low_latency, event_flag,
+                                                           minimum, format, NULL);
+        if (SUCCEEDED(result)) {
+          *client = (IAudioClient*)low_latency;
+          *period = minimum;
+          return result;
+        }
+      }
+      IAudioClient3_Release(low_latency);
+    }
+  }
+  result = IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void**)client);
+  if (FAILED(result)) return result;
+  REFERENCE_TIME engine_period = 0;
+  if (SUCCEEDED(IAudioClient_GetDevicePeriod(*client, &engine_period, NULL)) && engine_period > 0) {
+    *period = (unsigned)(((uint64_t)engine_period * stream_rate + 5000000) / 10000000);
+  }
+  return IAudioClient_Initialize(*client, AUDCLNT_SHAREMODE_SHARED,
+      event_flag | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+      0, 0, format, NULL);
+}
+
+static HRESULT submit(IAudioRenderClient* render, struct audio_output* audio,
+                      uint32_t read, uint32_t count) {
+  BYTE* dest;
+  HRESULT result = IAudioRenderClient_GetBuffer(render, count, &dest);
+  if (FAILED(result)) return result;
+  uint32_t index = read % RING_FRAMES;
+  uint32_t first = RING_FRAMES - index;
+  if (first > count) first = count;
+  size_t align = audio->channels * sizeof *audio->pcm;
+  memcpy(dest, (const BYTE*)audio->pcm + index * align, first * align);
+  if (first < count) memcpy(dest + first * align, audio->pcm, (count - first) * align);
+  return IAudioRenderClient_ReleaseBuffer(render, count, 0);
+}
+
+static void publish(struct audio_output* audio, uint64_t played,
+                    uint64_t qpc, uint64_t submitted, enum audio_state state) {
+  InterlockedIncrement(&audio->clock_seq);
+  InterlockedExchange64(&audio->played, (LONG64)played);
+  InterlockedExchange64(&audio->clock_qpc, (LONG64)qpc);
+  InterlockedExchange64(&audio->submitted, (LONG64)submitted);
+  InterlockedExchange(&audio->state, state);
+  InterlockedIncrement(&audio->clock_seq);
+}
+
+static void note_consumed(struct audio_output* audio, uint64_t consumed) {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  InterlockedExchange64(&audio->consumed, (LONG64)consumed);
+  InterlockedExchange64(&audio->consumed_qpc, now.QuadPart);
+}
+
+void audio_output_set_trim(struct audio_output* audio, int ppm) {
+  if (ppm > AUDIO_SPEED_MAX_TRIM_PPM) ppm = AUDIO_SPEED_MAX_TRIM_PPM;
+  if (ppm < -AUDIO_SPEED_MAX_TRIM_PPM) ppm = -AUDIO_SPEED_MAX_TRIM_PPM;
+  if (audio->speed && InterlockedExchange(&audio->trim_ppm, ppm) != ppm) SetEvent(audio->control);
+}
+
+int audio_output_trim(struct audio_output* audio) {
+  return audio->speed ? (int)load(&audio->applied_trim_ppm) : 0;
+}
+
+bool audio_output_speed_stage(struct audio_output* audio) {
+  return audio->speed != NULL;
+}
+
+uint64_t audio_output_consumed(struct audio_output* audio, uint64_t* qpc) {
+  *qpc = load64(&audio->consumed_qpc);
+  return load64(&audio->consumed);
+}
+
+static HRESULT service(struct audio_output* audio, IAudioClient* client,
+                       IAudioRenderClient* render, IAudioClock* clock,
+                       HANDLE event, UINT32 capacity) {
+  const unsigned stream_rate = audio_output_stream_rate(audio);
+  UINT64 frequency;
+  HRESULT result = IAudioClock_GetFrequency(clock, &frequency);
+  if (FAILED(result)) return result;
+  if (!frequency) return E_FAIL;
+  DWORD task_index = 0;
+  HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+  HANDLE waits[] = {audio->stop, audio->control, event};
+  const uint64_t device_origin = audio->render_played;
+  uint64_t written = device_origin, played = device_origin, rebuffer_offset = 0;
+  uint64_t trailing_silence = 0;
+  UINT64 position = 0, qpc = 0;
+  bool running = false;
+  uint32_t prefill = capacity < RING_FRAMES ? capacity : RING_FRAMES;
+  while (active(audio)) {
+    UINT32 padding;
+    result = IAudioClient_GetCurrentPadding(client, &padding);
+    if (FAILED(result)) break;
+    note_consumed(audio, written - padding);
+    bool ended = load(&audio->source_done) != 0;
+    bool paused = load(&audio->paused) != 0;
+    uint32_t read = (uint32_t)written;
+    uint32_t available = (uint32_t)load(&audio->write_pos) - read;
+    AcquireSRWLockShared(&audio->schedule);
+    uint64_t limit = stop_frame(audio);
+    ReleaseSRWLockShared(&audio->schedule);
+    uint64_t remaining = limit > written ? limit - written : 0;
+    if (available >= remaining) {
+      available = (uint32_t)remaining;
+      ended = true;
+    }
+    if (ended && !available && !padding && played == written &&
+        (!running || trailing_silence >= stream_rate)) {
+      if (running) {
+        result = IAudioClient_Stop(client);
+        if (FAILED(result)) break;
+        running = false;
+      }
+      publish(audio, written, 0, written, AUDIO_DRAINED);
+      if (load(&audio->source_done) ||
+          WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+      continue;
+    }
+
+    bool underrun = running && !ended && !paused && !available && !padding;
+    if (running && (paused || underrun)) {
+      result = IAudioClient_Stop(client);
+      if (FAILED(result)) break;
+      running = false;
+      if (underrun) InterlockedIncrement(&audio->underruns);
+    }
+    result = IAudioClock_GetPosition(clock, &position, &qpc);
+    if (FAILED(result)) break;
+    if (result == S_OK) {
+      // Convert elapsed device time into samples from the unchanged PCM ring.
+      uint64_t frames = device_origin + (uint64_t)((double)position * stream_rate / (double)frequency);
+      if (underrun && frames > written) rebuffer_offset = frames - written;
+      uint64_t adjusted = frames > rebuffer_offset ? frames - rebuffer_offset : 0;
+      if (adjusted > written) adjusted = written;
+      if (adjusted > played) {
+        // Keep submitted samples available until the endpoint confirms them.
+        // The next endpoint can resume from this exact PCM ring position.
+        audio->render_played = played = adjusted;
+        InterlockedExchange(&audio->read_pos, (LONG)(uint32_t)played);
+        SetEvent(audio->room);
+      }
+    } else {
+      qpc = 0;
+    }
+    // On an explicit restart after EOF, silence already handed to WASAPI
+    // has no source timestamp. Let the previous media reach its end, then
+    // subtract the silent interval from subsequent device-clock readings.
+    bool can_resume = !trailing_silence || ended || played == written;
+    if (!ended && trailing_silence && can_resume) {
+      rebuffer_offset += trailing_silence;
+      trailing_silence = 0;
+    }
+    if (!paused && can_resume && (running || available >= prefill || (ended && available) || padding)) {
+      uint32_t count = capacity - padding;
+      if (count > available) count = available;
+      if (count) {
+        // The last endpoint-committed cycle owns a late Loop-off. Check and
+        // commit under one lock so the UI can report that exact boundary.
+        AcquireSRWLockExclusive(&audio->schedule);
+        limit = stop_frame(audio);
+        remaining = limit > written ? limit - written : 0;
+        if (count > remaining) count = (uint32_t)remaining;
+        if (count) result = submit(render, audio, read, count);
+        if (SUCCEEDED(result)) {
+          written += count;
+          if (written > audio->committed) audio->committed = written;
+        }
+        ReleaseSRWLockExclusive(&audio->schedule);
+        if (FAILED(result)) break;
+      }
+      if (ended && count == available && trailing_silence < stream_rate) {
+        // A short final buffer can leave the Windows mixer's tail queued
+        // beyond the reported media drain. Feed silence on the same client
+        // before idle shutdown. This adds no frames to the media clock.
+        UINT32 silence = capacity - padding - count;
+        if (silence > stream_rate - trailing_silence) silence = (UINT32)(stream_rate - trailing_silence);
+        if (silence) {
+          BYTE* empty;
+          result = IAudioRenderClient_GetBuffer(render, silence, &empty);
+          if (SUCCEEDED(result))
+            result = IAudioRenderClient_ReleaseBuffer(render, silence, AUDCLNT_BUFFERFLAGS_SILENT);
+          if (FAILED(result)) break;
+          trailing_silence += silence;
+        }
+      }
+      if (!running && (count || padding)) {
+        result = IAudioClient_Start(client);
+        if (FAILED(result)) break;
+        running = true;
+        InterlockedIncrement(&audio->device_starts);
+        qpc = 0;
+      }
+    }
+    enum audio_state state = ended && !available && played == written ? AUDIO_DRAINED :
+                             (written > device_origin ? AUDIO_CLOCK : AUDIO_WAITING);
+    publish(audio, played, running ? qpc : 0, written, state);
+#ifdef MOONSHOT_AUDIO_TEST_LOSS
+    if (running && MOONSHOT_AUDIO_TEST_LOSS(audio)) {
+      result = AUDCLNT_E_DEVICE_INVALIDATED;
+      break;
+    }
+#endif
+    DWORD wait = WaitForMultipleObjects(3, waits, FALSE, running ? 2000 : INFINITE);
+    if (wait == WAIT_FAILED || wait == WAIT_TIMEOUT) {
+      result = wait == WAIT_TIMEOUT ? IAudioClient_GetCurrentPadding(client, &padding) : E_FAIL;
+      if (SUCCEEDED(result)) result = E_FAIL;
+      break;
+    }
+  }
+  if (running) IAudioClient_Stop(client);
+  if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+  return result;
+}
+
+#include "audio-speed-service.inc"
+
+typedef HRESULT (*render_service)(struct audio_output*, IAudioClient*, IAudioRenderClient*,
+                                  IAudioClock*, HANDLE, UINT32);
+typedef void (*render_rebind)(struct audio_output*);
+
+static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_service serve) {
+  HRESULT result = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  if (FAILED(result)) return result;
+  IMMDeviceEnumerator* devices = NULL;
+  IMMDevice* device = NULL;
+  IAudioClient* client = NULL;
+  IAudioRenderClient* render = NULL;
+  IAudioClock* clock = NULL;
+  HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+  UINT32 capacity = 0;
+  unsigned min_period_frames = 0;
+  unsigned stream_rate = audio->requested_rate ? audio->requested_rate : SAMPLE_RATE;
+  // The speed stage, forward or preview, resamples to the endpoint's 48 kHz.
+  // Its media rate stays the clock rate.
+  unsigned device_rate = audio->speed ? SAMPLE_RATE : stream_rate;
+  result = event ? CoCreateInstance(&device_enumerator, NULL, CLSCTX_ALL,
+      &device_enumerator_iid, (void**)&devices) : E_FAIL;
+  if (SUCCEEDED(result))
+    result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eMultimedia, &device);
+  if (SUCCEEDED(result)) {
+    // The speed stage resamples any 1 to 8 channels alike, so a passthrough
+    // layout keeps its mask and still plays matched.
+    result = init_client(device, &client, audio->channels, audio->mask, device_rate,
+                         &min_period_frames);
+    if (FAILED(result) && device_rate != SAMPLE_RATE) {
+      if (client) IAudioClient_Release(client);
+      client = NULL;
+      stream_rate = SAMPLE_RATE;
+      result = init_client(device, &client, audio->channels, audio->mask, stream_rate, &min_period_frames);
+    }
+  }
+  if (SUCCEEDED(result)) result = IAudioClient_GetBufferSize(client, &capacity);
+  if (SUCCEEDED(result) && !capacity) result = E_FAIL;
+  if (SUCCEEDED(result)) result = IAudioClient_SetEventHandle(client, event);
+  if (SUCCEEDED(result))
+    result = IAudioClient_GetService(client, &render_iid, (void**)&render);
+  if (SUCCEEDED(result))
+    result = IAudioClient_GetService(client, &clock_iid, (void**)&clock);
+  if (SUCCEEDED(result)) {
+    REFERENCE_TIME latency = 0;
+    if (FAILED(IAudioClient_GetStreamLatency(client, &latency)) || latency < 0) latency = 0;
+    InterlockedExchange64(&audio->stream_latency_100ns, latency);
+    InterlockedExchange(&audio->min_period_frames, (LONG)min_period_frames);
+    InterlockedExchange(&audio->stream_rate, (LONG)stream_rate);
+    InterlockedExchange(&audio->buffer_frames, (LONG)capacity);
+    result = serve(audio, client, render, clock, event, capacity);
+  }
+  if (clock) IAudioClock_Release(clock);
+  if (render) IAudioRenderClient_Release(render);
+  if (client) IAudioClient_Release(client);
+  if (device) IMMDevice_Release(device);
+  if (devices) IMMDeviceEnumerator_Release(devices);
+  if (event) CloseHandle(event);
+  CoUninitialize();
+  return result;
+}
+
+static bool endpoint_invalidated(HRESULT result) {
+  return result == AUDCLNT_E_DEVICE_INVALIDATED || result == AUDCLNT_E_RESOURCES_INVALIDATED ||
+         result == AUDCLNT_E_SERVICE_NOT_RUNNING;
+}
+
+static unsigned run_endpoint(struct audio_output* audio, render_service serve, render_rebind rebind) {
+  unsigned attempts = 0;
+  bool rebinding = false;
+  while (active(audio)) {
+    ULONGLONG started = GetTickCount64();
+    HRESULT result = open_and_serve_endpoint(audio, serve);
+    if (SUCCEEDED(result) || !active(audio)) break;
+    if (GetTickCount64() - started >= 1000) {
+      attempts = 0;
+      rebinding = false;
+    }
+    if (endpoint_invalidated(result)) rebinding = true;
+    if (!rebinding || attempts == 3) {
+      fail(audio, rebinding ? "Windows could not reopen the audio endpoint." :
+                             "Windows Core Audio could not render this stream.");
+      break;
+    }
+    ++attempts;
+    rebind(audio);
+    // Let Windows publish its replacement endpoint. Cancellation still wakes
+    // the render thread immediately when the viewer closes or opens a file.
+    if (WaitForSingleObject(audio->stop, 100 * attempts) != WAIT_TIMEOUT) break;
+  }
+  return 0;
+}
+
+static void rebind_forward(struct audio_output* audio) {
+  publish(audio, audio->render_played, 0, audio->render_played, AUDIO_WAITING);
+}
+
+static unsigned __stdcall render_audio(void* context) {
+  struct audio_output* audio = context;
+  HANDLE wake[] = {audio->stop, audio->control};
+  for (;;) {
+    bool ended = load(&audio->source_done) != 0;
+    if (load(&audio->write_pos))
+      return run_endpoint(audio, audio->speed ? service_speed : service, rebind_forward);
+    AcquireSRWLockShared(&audio->schedule);
+    bool empty_seek = stop_frame(audio) == 0;
+    ReleaseSRWLockShared(&audio->schedule);
+    if (empty_seek) publish(audio, 0, 0, 0, AUDIO_DRAINED);
+    if (ended ||
+        WaitForMultipleObjects(2, wake, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return 0;
+  }
+}
+struct audio_output* audio_output_start_at_rate(const wchar_t* path, audio_decode_pcm decode,
+                                                int64_t min_pts_ns, unsigned stream_rate) {
+  if (stream_rate != SAMPLE_RATE && stream_rate != AUDIO_OUTPUT_FRACTIONAL_RATE) return NULL;
+  struct audio_output* audio = calloc(1, sizeof *audio);
+  if (!audio) return NULL;
+  audio->path = _wcsdup(path);
+  audio->decode = decode;
+  if (decode == vp9_play_native_audio) audio->decode_from = vp9_play_native_audio_from;
+  audio->minimum_pts = min_pts_ns;
+  audio->requested_rate = stream_rate;
+  if (stream_rate == AUDIO_OUTPUT_FRACTIONAL_RATE && speed_ops) {
+    audio->speed = speed_ops->create();
+    if (!audio->speed) {
+      audio_output_destroy(audio);
+      return NULL;
+    }
+  }
+  audio->stop_cycle = 1;
+  audio->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+  audio->control = CreateEventW(NULL, FALSE, FALSE, NULL);
+  audio->room = CreateEventW(NULL, FALSE, FALSE, NULL);
+  audio->video = CreateEventW(NULL, TRUE, FALSE, NULL);
+  audio->timing = CreateEventW(NULL, TRUE, FALSE, NULL);
+  audio->repeat = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (audio->path && audio->decode && audio->stop && audio->control &&
+      audio->room && audio->video && audio->timing && audio->repeat) {
+    audio->producer = (HANDLE)_beginthreadex(NULL, 0, decode_audio, audio, 0, NULL);
+    if (audio->producer)
+      audio->renderer = (HANDLE)_beginthreadex(NULL, 0, render_audio, audio, 0, NULL);
+    if (audio->renderer) return audio;
+  }
+  audio_output_destroy(audio);
+  return NULL;
+}
+
+struct audio_output* audio_output_start_at(const wchar_t* path, audio_decode_pcm decode,
+                                          int64_t min_pts_ns) {
+  return audio_output_start_at_rate(path, decode, min_pts_ns, SAMPLE_RATE);
+}
+
+struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode) {
+  return audio_output_start_at(path, decode, INT64_MIN);
+}
+
+unsigned audio_output_stream_rate(struct audio_output* audio) {
+  return (unsigned)load(&audio->stream_rate);
+}
+
+void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns) {
+  audio->video_pts = timestamp_ns;
+  InterlockedExchange(&audio->video_known, 1);
+  SetEvent(audio->video);
+}
+
+void audio_output_video_done(struct audio_output* audio) {
+  SetEvent(audio->video);
+  SetEvent(audio->timing);
+}
+
+void audio_output_video_timing(struct audio_output* audio, int64_t first_pts_ns, int64_t end_pts_ns) {
+  if (WaitForSingleObject(audio->timing, 0) == WAIT_OBJECT_0) return;
+  if (end_pts_ns > first_pts_ns) {
+    audio->first_video_pts = first_pts_ns;
+    audio->end_video_pts = end_pts_ns;
+    audio->have_video_extent = true;
+  }
+  SetEvent(audio->timing);
+}
+
+uint64_t audio_output_loop_frames(struct audio_output* audio) {
+  AcquireSRWLockShared(&audio->schedule);
+  uint64_t frames = audio->period;
+  ReleaseSRWLockShared(&audio->schedule);
+  return frames;
+}
+
+uint64_t audio_output_stop_cycle(struct audio_output* audio) {
+  AcquireSRWLockShared(&audio->schedule);
+  uint64_t last = audio->stop_cycle;
+  ReleaseSRWLockShared(&audio->schedule);
+  return last;
+}
+
+void audio_output_set_loop(struct audio_output* audio, bool enabled) {
+  AcquireSRWLockExclusive(&audio->schedule);
+  if (enabled) {
+    audio->stop_cycle = 0;
+  } else if (!audio->stop_cycle) {
+    audio->stop_cycle = 1;
+    if (audio->period && audio->committed > audio->first_boundary) {
+      audio->stop_cycle += 1 + (audio->committed - audio->first_boundary - 1) / audio->period;
+    }
+  }
+  ReleaseSRWLockExclusive(&audio->schedule);
+  SetEvent(audio->repeat);
+  SetEvent(audio->control);
+}
+
+void audio_output_pause(struct audio_output* audio, bool paused) {
+  InterlockedExchange(&audio->paused, paused);
+  SetEvent(audio->control);
+}
+
+bool audio_output_primed(struct audio_output* audio) {
+  if (!active(audio) || InterlockedCompareExchangePointer(&audio->failure, NULL, NULL)) return false;
+  uint32_t capacity = (uint32_t)load(&audio->buffer_frames);
+  if (!capacity) return false;
+  uint32_t prefill = capacity < RING_FRAMES ? capacity : RING_FRAMES;
+  uint32_t available = (uint32_t)load(&audio->write_pos) - (uint32_t)load(&audio->read_pos);
+  return available >= prefill || (load(&audio->source_done) && available);
+}
+
+struct audio_clock audio_output_clock(struct audio_output* audio) {
+  struct audio_clock current = {.state = AUDIO_WAITING};
+  LONG sequence = load(&audio->clock_seq);
+  uint64_t played = load64(&audio->played);
+  uint64_t qpc = load64(&audio->clock_qpc);
+  uint64_t submitted = load64(&audio->submitted);
+  current.state = (enum audio_state)load(&audio->state);
+  if ((sequence & 1) || sequence != load(&audio->clock_seq)) {
+    current = audio->last_clock;
+    goto check_status;
+  }
+  if (current.state == AUDIO_CLOCK || current.state == AUDIO_DRAINED) {
+    if (qpc && current.state == AUDIO_CLOCK && !load(&audio->paused)) {
+      current.sample_qpc_100ns = qpc;
+      current.sample_media_ns = frames_at(audio->origin_pts, played);
+    }
+    if (played && qpc && !load(&audio->paused)) {
+      LARGE_INTEGER ticks, rate;
+      QueryPerformanceCounter(&ticks);
+      QueryPerformanceFrequency(&rate);
+      uint64_t now = (uint64_t)((double)ticks.QuadPart * 10000000 / (double)rate.QuadPart);
+      if (now > qpc && now - qpc < 200000) {
+        played += (now - qpc) * audio_output_stream_rate(audio) / 10000000;
+      }
+      if (played > submitted) played = submitted;
+    }
+    current.have_timestamp = true;
+    current.timestamp_ns = frames_at(audio->origin_pts, played);
+    if (audio->last_clock.have_timestamp && current.timestamp_ns < audio->last_clock.timestamp_ns)
+      current.timestamp_ns = audio->last_clock.timestamp_ns;
+  }
+check_status:
+  if (!active(audio) || (current.state == AUDIO_WAITING && load(&audio->source_done) &&
+                         !load(&audio->write_pos))) {
+    current.state = AUDIO_SILENT;
+    current.message = InterlockedCompareExchangePointer(&audio->failure, NULL, NULL);
+  }
+  audio->last_clock = current;
+  return current;
+}
+
+void audio_output_stop(struct audio_output* audio) {
+  if (audio->stop) SetEvent(audio->stop);
+}
+
+bool audio_output_metrics(struct audio_output* audio, struct audio_metrics* metrics) {
+  unsigned capacity = (unsigned)load(&audio->buffer_frames);
+  if (!capacity) return false;
+  uint64_t played = load64(&audio->played);
+  AcquireSRWLockShared(&audio->schedule);
+  uint64_t cycles = !audio->period || played < audio->first_boundary ? 0 :
+                    1 + (played - audio->first_boundary) / audio->period;
+  ReleaseSRWLockShared(&audio->schedule);
+  *metrics = (struct audio_metrics){capacity, (unsigned)load(&audio->min_period_frames),
+      load64(&audio->stream_latency_100ns),
+      (unsigned)load(&audio->underruns), (unsigned)load(&audio->device_starts), cycles};
+  return true;
+}
+
+void audio_output_destroy(struct audio_output* audio) {
+  audio_output_stop(audio);
+  if (audio->producer) {
+    WaitForSingleObject(audio->producer, INFINITE);
+    CloseHandle(audio->producer);
+  }
+  if (audio->renderer) {
+    WaitForSingleObject(audio->renderer, INFINITE);
+    CloseHandle(audio->renderer);
+  }
+  if (audio->stop) CloseHandle(audio->stop);
+  if (audio->control) CloseHandle(audio->control);
+  if (audio->room) CloseHandle(audio->room);
+  if (audio->video) CloseHandle(audio->video);
+  if (audio->timing) CloseHandle(audio->timing);
+  if (audio->repeat) CloseHandle(audio->repeat);
+  if (audio->speed) speed_ops->destroy(audio->speed);
+  free(audio->path);
+  free(audio);
+}
+
+static DWORD WINAPI finish_audio(void* context) {
+  audio_output_destroy(context);
+  return 0;
+}
+
+void audio_output_release(struct audio_output* audio) {
+  audio_output_stop(audio);
+  if (!QueueUserWorkItem(finish_audio, audio, WT_EXECUTELONGFUNCTION)) audio_output_destroy(audio);
+}
+
+#include "audio-preview.inc"

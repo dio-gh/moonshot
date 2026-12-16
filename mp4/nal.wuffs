@@ -1,0 +1,217 @@
+// H.264 NAL unit framing in MP4 (ISO/IEC 14496-15): the parameter-set arrays
+// of an AVCDecoderConfigurationRecord (5.3.3.1) and the length-prefixed NAL
+// units of a sample (5.3.2), including Annex B start codes inside a length
+// field. Each call reads one payload held in memory, given as src, and yields
+// the next NAL unit as an offset and length into it; the host (avc_nal.c via
+// mp4_index.c) hands those bytes to its visitor.
+
+pub status "#invalid AVC decoder configuration"
+pub status "#invalid AVC configuration parameter-set array"
+pub status "#missing AVC configuration PPS count"
+pub status "#invalid AVC video sample"
+pub status "#invalid AVC sample NAL length"
+
+pub status "@end of NAL units"
+
+pub struct nal_framer?(
+        pos         : base.u64,
+        count       : base.u32,
+        nal_type    : base.u32,
+        v_width     : base.u32,
+        unit_start  : base.u64,
+        unit_end    : base.u64,
+        v_nal_start : base.u64,
+        v_nal_size  : base.u64,
+) + (
+        fields : field_reader,
+)
+
+// The NAL unit that the latest next call yielded.
+pub func nal_framer.nal_start() base.u64 {
+    return this.v_nal_start
+}
+
+pub func nal_framer.nal_size() base.u64 {
+    return this.v_nal_size
+}
+
+// The length field width of the samples a configuration describes.
+pub func nal_framer.width() base.u32 {
+    return this.v_width
+}
+
+pri func nal_framer.byte_at(src: roslice base.u8, at: base.u64) base.u32 {
+    var s : roslice base.u8
+
+    if args.at < args.src.length() {
+        s = args.src[args.at ..]
+        if s.length() >= 1 {
+            return s.peek_u8() as base.u32
+        }
+    }
+    return 0
+}
+
+// Take the length field of width bytes at pos and the NAL unit it frames:
+// a nonzero length within src.
+pri func nal_framer.take!(src: roslice base.u8, width: base.u32) base.bool {
+    var length : base.u64
+    var size : base.u64
+    var p : base.u64
+    var i : base.u32
+
+    length = args.src.length()
+    p = this.pos
+    if p > length {
+        return false
+    } else if (length ~sat- p) < (args.width as base.u64) {
+        return false
+    }
+    while i < args.width {
+        size = (size ~mod<< 8) | (this.byte_at(src: args.src, at: p) as base.u64)
+        p ~mod+= 1
+        i ~sat+= 1
+    }
+    if p > length {
+        return false
+    }
+    if size == 0 {
+        return false
+    } else if size > (length ~sat- p) {
+        return false
+    }
+    this.v_nal_start = p
+    this.v_nal_size = size
+    this.pos = p ~mod+ size
+    return true
+}
+
+// Begin an AVCDecoderConfigurationRecord payload at its version byte. Empty
+// arrays are allowed for avc3's in-band parameter sets. Like FFmpeg, the
+// reserved bits, which some muxers write as zeros, and any bytes after the
+// PPS array are ignored: the optional high-profile suffix repeats SPS fields
+// and its SPS extensions only serve auxiliary pictures.
+pub func nal_framer.config_start!(src: roslice base.u8) base.status {
+    var flags : base.u32
+
+    this.pos = 0
+    this.count = 0
+    this.nal_type = 0
+    this.v_width = 0
+    flags = this.byte_at(src: args.src, at: 4)
+    if (args.src.length() < 7) or (this.byte_at(src: args.src, at: 0) <> 1) or ((flags & 3) == 2) {
+        return "#invalid AVC decoder configuration"
+    }
+    this.v_width = (flags & 3) + 1
+    this.pos = 6
+    this.count = this.byte_at(src: args.src, at: 5) & 31
+    this.nal_type = 7
+    return ok
+}
+
+// The next SPS, then PPS, of the record, each with a two-byte length and of
+// its array's NAL unit type, or "@end of NAL units".
+pub func nal_framer.config_next!(src: roslice base.u8) base.status {
+    var taken : base.bool
+
+    while true {
+        if this.count > 0 {
+            this.count -= 1
+            taken = this.take!(src: args.src, width: 2)
+            if not taken {
+                return "#invalid AVC configuration parameter-set array"
+            }
+            if (this.byte_at(src: args.src, at: this.v_nal_start) & 31) <> this.nal_type {
+                return "#invalid AVC configuration parameter-set array"
+            }
+            return ok
+        }
+        if this.nal_type <> 7 {
+            return "@end of NAL units"
+        }
+        if this.pos >= args.src.length() {
+            return "#missing AVC configuration PPS count"
+        }
+        this.count = this.byte_at(src: args.src, at: this.pos)
+        this.pos ~mod+= 1
+        this.nal_type = 8
+    }
+    return "@end of NAL units"
+}
+
+// Begin a sample of NAL units with length fields of width bytes.
+pub func nal_framer.sample_start!(src: roslice base.u8, width: base.u32) base.status {
+    this.pos = 0
+    this.v_width = 0
+    this.unit_start = 0
+    this.unit_end = 0
+    if (args.src.length() == 0) or ((args.width <> 1) and (args.width <> 2) and (args.width <> 4)) {
+        return "#invalid AVC video sample"
+    }
+    this.v_width = args.width
+    return ok
+}
+
+// The next length-prefixed unit of the sample, or "@end of NAL units". A
+// malformed length field ends the sample with an error.
+pub func nal_framer.sample_next!(src: roslice base.u8) base.status {
+    var taken : base.bool
+
+    if this.pos >= args.src.length() {
+        return "@end of NAL units"
+    }
+    taken = this.take!(src: args.src, width: this.v_width)
+    if not taken {
+        return "#invalid AVC sample NAL length"
+    }
+    this.unit_start = this.v_nal_start
+    this.unit_end = this.v_nal_start ~mod+ this.v_nal_size
+    return ok
+}
+
+// The next NAL unit of the latest sample_next unit, or "@end of NAL units". A
+// NAL unit never holds the bytes 00 00 01 (emulation prevention, H.264
+// 7.4.1), but some muxers write Annex B NAL units, start codes included,
+// inside one length field. Like FFmpeg's ff_h2645_packet_split, a start code
+// ends the NAL unit (its trailing zero bytes dropped) and each start code up
+// to the length field's end begins another. Valid NAL units are yielded
+// unchanged.
+pub func nal_framer.split_next!(src: roslice base.u8) base.status {
+    var s : roslice base.u8
+    var start : base.u64
+    var end : base.u64
+    var last : base.u64
+
+    while true {
+        start = this.unit_start
+        if (start >= this.unit_end) or (this.unit_end > args.src.length()) {
+            return "@end of NAL units"
+        }
+        s = args.src[start .. this.unit_end]
+        end = start
+        while s.length() >= 3 {
+            if s.peek_u24be_as_u32() == 1 {
+                break
+            }
+            s = s[1 ..]
+            end ~mod+= 1
+        }
+        if s.length() < 3 {
+            this.unit_start = this.unit_end
+            this.v_nal_start = start
+            this.v_nal_size = this.unit_end ~mod- start
+            return ok
+        }
+        last = end
+        while (last > start) and (this.byte_at(src: args.src, at: last ~mod- 1) == 0) {
+            last ~mod-= 1
+        }
+        this.unit_start = end ~mod+ 3
+        if last > start {
+            this.v_nal_start = start
+            this.v_nal_size = last ~mod- start
+            return ok
+        }
+    }
+    return "@end of NAL units"
+}

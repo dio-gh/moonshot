@@ -1,0 +1,264 @@
+// SP slices: the SP decoding process for non-switching and switching
+// pictures (clause 8.6.1 and 8.6.2 with sp_for_switch_flag), for the inter
+// macroblocks of SP slices. Intra macroblocks of SP slices decode as in P
+// slices. 8-bit 4:2:0 with flat scaling only, as in the Extended profile.
+
+// LevelScale(m, i, j) without the weight factor (Table 8-14 normAdjust4x4):
+// by class * 6 + m, class 0 for (i, j) both even, 1 both odd, 2 otherwise.
+pri const SP_DQ : roarray[18] base.u32[..= 29] = [
+    10, 11, 13, 14, 16, 18,
+    16, 18, 20, 23, 25, 29,
+    13, 14, 16, 18, 20, 23,
+]
+
+// LevelScale2(m, i, j) (clause 8.6.1, the forward quantisation scale).
+pri const SP_Q : roarray[18] base.u32[..= 13107] = [
+    13107, 11916, 10082, 9362, 8192, 7282,
+    5243, 4660, 4194, 3647, 3355, 2893,
+    8066, 7490, 6554, 5825, 5243, 4559,
+]
+
+// A(i, j) by class.
+pri const SP_A : roarray[3] base.u32[..= 25] = [16, 25, 20]
+
+// The class of each raster coefficient position.
+pri const SP_CLASS : roarray[16] base.u32[..= 2] = [
+    0, 2, 0, 2,
+    2, 1, 2, 1,
+    0, 2, 0, 2,
+    2, 1, 2, 1,
+]
+
+// The forward core transform T * p * T^T (clause 8.6.1) of the 4x4
+// prediction block at lw[o] (c 0, stride 32) or cw[o] (c 1, stride 16)
+// into sp_t in raster order; the prediction samples are then zeroed so that
+// adding the residual gives Clip1(r).
+pri func decoder.sp_fwd!(c: base.u32[..= 1], o: base.u32[..= 436]) {
+    var y : base.u32[..= 4]
+    var x : base.u32[..= 4]
+    var p0 : base.u32
+    var p1 : base.u32
+    var p2 : base.u32
+    var p3 : base.u32
+    var t0 : base.u32
+    var t1 : base.u32
+    var t2 : base.u32
+    var t3 : base.u32
+    var s : base.u32[..= 32]
+
+    s = 32
+    if args.c <> 0 {
+        s = 16
+    }
+    while y < 4 {
+        x = 0
+        while x < 4,
+                inv y < 4,
+        {
+            if args.c == 0 {
+                this.sp_p[(y * 4) + x] = this.lw[args.o + (y * 32) + x] as base.u32
+                this.lw[args.o + (y * 32) + x] = 0
+            } else {
+                this.sp_p[(y * 4) + x] = this.cw[args.o + (y * 16) + x] as base.u32
+                this.cw[args.o + (y * 16) + x] = 0
+            }
+            x += 1
+        }
+        y += 1
+    }
+    // Rows (horizontal frequencies), then columns.
+    y = 0
+    while y < 4 {
+        p0 = this.sp_p[(y * 4) + 0]
+        p1 = this.sp_p[(y * 4) + 1]
+        p2 = this.sp_p[(y * 4) + 2]
+        p3 = this.sp_p[(y * 4) + 3]
+        t0 = p0 ~mod+ p3
+        t1 = p1 ~mod+ p2
+        t2 = p1 ~mod- p2
+        t3 = p0 ~mod- p3
+        this.sp_t[(y * 4) + 0] = t0 ~mod+ t1
+        this.sp_t[(y * 4) + 1] = (t3 ~mod* 2) ~mod+ t2
+        this.sp_t[(y * 4) + 2] = t0 ~mod- t1
+        this.sp_t[(y * 4) + 3] = t3 ~mod- (t2 ~mod* 2)
+        y += 1
+    }
+    x = 0
+    while x < 4 {
+        p0 = this.sp_t[0 + x]
+        p1 = this.sp_t[4 + x]
+        p2 = this.sp_t[8 + x]
+        p3 = this.sp_t[12 + x]
+        t0 = p0 ~mod+ p3
+        t1 = p1 ~mod+ p2
+        t2 = p1 ~mod- p2
+        t3 = p0 ~mod- p3
+        this.sp_t[0 + x] = t0 ~mod+ t1
+        this.sp_t[4 + x] = (t3 ~mod* 2) ~mod+ t2
+        this.sp_t[8 + x] = t0 ~mod- t1
+        this.sp_t[12 + x] = t3 ~mod- (t2 ~mod* 2)
+        x += 1
+    }
+}
+
+// Sign(v) * ((Abs(v) * q + (1 << (sh - 1))) >> sh), with v two's complement.
+pri func decoder.sp_quant(v: base.u32, q: base.u32[..= 13107], sh: base.u32[1 ..= 31]) base.u32 {
+    var a : base.u64[..= 0xFFFF_FFFF]
+    var r : base.u64
+    var neg : base.bool
+
+    neg = args.v >= 0x8000_0000
+    if neg {
+        a = ((0 as base.u32) ~mod- args.v) as base.u64
+    } else {
+        a = args.v as base.u64
+    }
+    r = ((a * (args.q as base.u64)) + ((1 as base.u64) << (args.sh - 1))) >> args.sh
+    if neg {
+        return (0 as base.u32) ~mod- ((r & 0xFFFF_FFFF) as base.u32)
+    }
+    return (r & 0xFFFF_FFFF) as base.u32
+}
+
+// v / d for a two's complement v that is a multiple of d > 0.
+pri func decoder.sp_div(v: base.u32, d: base.u32) base.u32 {
+    if args.d == 0 {
+        return 0
+    }
+    if args.v >= 0x8000_0000 {
+        return (0 as base.u32) ~mod- (((0 as base.u32) ~mod- args.v) / args.d)
+    }
+    return args.v / args.d
+}
+
+// Replaces the prediction (in lw and cw) and the residual (in coef and
+// dc_c) of the current SP inter macroblock by the requantised coefficients
+// with QSY and QSC, so that add_luma_block! and add_chroma_blocks! write
+// the decoded samples.
+pri func decoder.sp_recon!() {
+    var r : base.u32[..= 16]
+    var k : base.u32[..= 16]
+    var p : base.u32[..= 2]
+    var o : base.u32[..= 436]
+    var at : base.u32[..= 752]
+    var cl : base.u32[..= 2]
+    var qp : base.u32[..= 87]
+    var m : base.u32[..= 5]
+    var q6 : base.u32[..= 14]
+    var ms : base.u32[..= 5]
+    var qs6 : base.u32[..= 14]
+    var d : base.u32
+    var c : base.u32
+    var b : array[4] base.u32
+    var e : array[4] base.u32
+    var f : array[4] base.u32
+    var co : base.u32[..= 24]
+
+    // Luma.
+    qp = this.qp
+    m = QP_MOD6[qp]
+    q6 = QP_DIV6[qp]
+    ms = QP_MOD6[this.sh_qs]
+    qs6 = QP_DIV6[this.sh_qs]
+    while r < 16 {
+        o = ((((r >> 2) * 4) + 1) * 32) + 8 + ((r & 3) * 4)
+        this.sp_fwd!(c: 0, o: o)
+        at = r * 16
+        k = 0
+        while k < 16,
+                inv r < 16,
+        {
+            cl = SP_CLASS[k]
+            d = this.coef[at + k]
+            if this.sh_sp_switch {
+                c = this.sp_quant(v: this.sp_t[k], q: SP_Q[(cl * 6) + ms], sh: 15 + qs6) ~mod+
+                        this.sp_div(v: d, d: SP_DQ[(cl * 6) + m] << q6)
+            } else {
+                c = this.sp_t[k] ~mod+ this.asr(x: d ~mod* SP_A[cl], s: 6)
+                c = this.sp_quant(v: c, q: SP_Q[(cl * 6) + ms], sh: 15 + qs6)
+            }
+            this.coef[at + k] = (c ~mod* SP_DQ[(cl * 6) + ms]) ~mod<< qs6
+            k += 1
+        }
+        r += 1
+    }
+    this.m_coded |= 0xFFFF
+    this.m_ac |= 0xFFFF
+
+    // Chroma.
+    while p < 2 {
+        qp = this.chroma_qp(plane: p)
+        m = QP_MOD6[qp]
+        q6 = QP_DIV6[qp]
+        co = this.chroma_offset_cb
+        if p <> 0 {
+            co = this.chroma_offset_cr
+        }
+        qp = this.chroma_qp_of(q: this.sh_qs, co: co)
+        ms = QP_MOD6[qp]
+        qs6 = QP_DIV6[qp]
+        r = 0
+        while r < 4,
+                inv p < 2,
+        {
+            o = (p * 272) + (((4 * (r >> 1)) + 1) * 16) + 8 + (4 * (r & 1))
+            this.sp_fwd!(c: 1, o: o)
+            b[r] = this.sp_t[0]
+            at = 256 + (p * 64) + (r * 16)
+            k = 1
+            while k < 16,
+                    inv p < 2,
+                    inv r < 4,
+            {
+                cl = SP_CLASS[k]
+                d = this.coef[at + k]
+                if this.sh_sp_switch {
+                    c = this.sp_quant(v: this.sp_t[k], q: SP_Q[(cl * 6) + ms], sh: 15 + qs6) ~mod+
+                            this.sp_div(v: d, d: SP_DQ[(cl * 6) + m] << q6)
+                } else {
+                    c = this.sp_t[k] ~mod+ this.asr(x: d ~mod* SP_A[cl], s: 6)
+                    c = this.sp_quant(v: c, q: SP_Q[(cl * 6) + ms], sh: 15 + qs6)
+                }
+                this.coef[at + k] = (c ~mod* SP_DQ[(cl * 6) + ms]) ~mod<< qs6
+                k += 1
+            }
+            r += 1
+        }
+        // The 2x2 DC transform of the prediction, with the DC levels
+        // dc_c[4 * p ..] (c[0][0], c[0][1], c[1][0], c[1][1]).
+        e[0] = ((b[0] ~mod+ b[1]) ~mod+ b[2]) ~mod+ b[3]
+        e[1] = ((b[0] ~mod- b[1]) ~mod+ b[2]) ~mod- b[3]
+        e[2] = ((b[0] ~mod+ b[1]) ~mod- b[2]) ~mod- b[3]
+        e[3] = ((b[0] ~mod- b[1]) ~mod- b[2]) ~mod+ b[3]
+        r = 0
+        while r < 4,
+                inv p < 2,
+        {
+            d = this.dc_c[(p * 4) + r]
+            this.dc_c[(p * 4) + r] = 0
+            if this.sh_sp_switch {
+                c = this.sp_quant(v: e[r], q: SP_Q[ms], sh: 16 + qs6) ~mod+ d
+            } else {
+                c = e[r] ~mod+ this.asr(x: ((d ~mod* SP_DQ[m]) ~mod* 16) ~mod<< q6, s: 5)
+                c = this.sp_quant(v: c, q: SP_Q[ms], sh: 16 + qs6)
+            }
+            e[r] = c
+            r += 1
+        }
+        // The chroma DC transform and scaling with QSC (clause 8.5.11).
+        f[0] = ((e[0] ~mod+ e[1]) ~mod+ e[2]) ~mod+ e[3]
+        f[1] = ((e[0] ~mod- e[1]) ~mod+ e[2]) ~mod- e[3]
+        f[2] = ((e[0] ~mod+ e[1]) ~mod- e[2]) ~mod- e[3]
+        f[3] = ((e[0] ~mod- e[1]) ~mod- e[2]) ~mod+ e[3]
+        r = 0
+        while r < 4,
+                inv p < 2,
+        {
+            this.coef[256 + (p * 64) + (r * 16)] = this.asr(x: ((f[r] ~mod* SP_DQ[ms]) ~mod* 16) ~mod<< qs6, s: 5)
+            r += 1
+        }
+        p += 1
+    }
+    this.m_coded |= 0xFF_0000
+    this.m_ac |= 0xFF_0000
+}

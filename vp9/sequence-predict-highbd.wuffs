@@ -1,0 +1,196 @@
+// VP9 10-bit and 12-bit inter prediction for a same-size reference, after
+// libvpx v1.15.2 vp9/decoder/vp9_decodeframe.c dec_build_inter_predictors
+// and vpx_dsp/vpx_convolve.c (vpx_highbd_convolve*). The horizontal pass
+// clips to the sample depth before the vertical pass, and each pass with
+// phase zero is a copy, so the copy, horizontal, vertical and 2-D cases of
+// libvpx are one computation here.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+// As lossy_decoder.predict_inter_plane on 16-bit little-endian samples.
+pri func lossy_decoder.predict_inter_plane_high!(reference: roslice base.u8, dst: slice base.u8,
+        ss_x: base.u32[..= 1], ss_y: base.u32[..= 1], mv_row: base.i32, mv_col: base.i32,
+        filter: base.u32[..= 3], subblock: base.u32[..= 4], average: base.bool) base.status {
+    var stride       : base.u32[..= 8192]
+    var width        : base.u32[..= 8192]
+    var height       : base.u32[..= 8192]
+    var last_col     : base.u32[..= 8191]
+    var last_row     : base.u32[..= 8191]
+    var block_width  : base.u32[..= 64]
+    var block_height : base.u32[..= 64]
+    var x            : base.u32[..= 8188]
+    var y            : base.u32[..= 8188]
+    var row          : base.u32
+    var col          : base.u32
+    var tap          : base.u32
+    var rows         : base.u32[..= 71]
+    var top          : base.u32[..= 3]
+    var read_row     : base.u32[..= 8191]
+    var read_col     : base.u32[..= 8191]
+    var read_base    : base.u64[..= 67_108864]
+    var write_pos    : base.u64
+    var row_q4       : base.u64[..= 8589_934592]
+    var col_q4       : base.u64[..= 8589_934592]
+    var row_shift    : base.i64[-268_435456 ..= 268_435456]
+    var col_shift    : base.i64[-268_435456 ..= 268_435456]
+    var row_phase    : base.u32[..= 15]
+    var col_phase    : base.u32[..= 15]
+    var sum          : base.u32
+    var value        : base.u32[..= 65535]
+    var max_value    : base.u32[..= 4095]
+
+    stride = this.row_stride >> args.ss_x
+    width = this.coded_width
+    height = this.coded_height
+    if args.ss_x <> 0 {
+        width = (width + 1) >> 1
+    }
+    if args.ss_y <> 0 {
+        height = (height + 1) >> 1
+    }
+    x = (this.mi_col * 8) >> args.ss_x
+    y = (this.mi_row * 8) >> args.ss_y
+    block_width = VP9_BLOCK_WIDTH4[this.block_size] * 4
+    block_height = VP9_BLOCK_HEIGHT4[this.block_size] * 4
+    if block_width < 8 {
+        block_width = 8
+    }
+    if block_height < 8 {
+        block_height = 8
+    }
+    block_width >>= args.ss_x
+    block_height >>= args.ss_y
+    if args.subblock < 4 {
+        if block_width >= 8 {
+            x += (args.subblock & 1) * 4
+            y += ((args.subblock >> 1) & 1) * 4
+        } else {
+            y += (args.subblock & 1) * 4
+        }
+        block_width = 4
+        block_height = 4
+    }
+    if (width == 0) or (height == 0) or ((x + block_width) > stride) or
+            ((y + block_height) > (this.padded_height >> args.ss_y)) {
+        return base."#bad argument"
+    }
+    max_value = this.inverse.max_value
+    last_col = width - 1
+    last_row = height - 1
+    row_q4 = this.biased_motion_q4(mv: args.mv_row, subsampling: args.ss_y)
+    col_q4 = this.biased_motion_q4(mv: args.mv_col, subsampling: args.ss_x)
+    row_shift = ((row_q4 >> 4) as base.i64) - (0x1000_0000 as base.i64)
+    col_shift = ((col_q4 >> 4) as base.i64) - (0x1000_0000 as base.i64)
+    row_phase = (row_q4 & 15) as base.u32
+    col_phase = (col_q4 & 15) as base.u32
+
+    rows = block_height
+    if row_phase <> 0 {
+        rows += 7
+        top = 3
+    }
+    while (row < rows) and (row < 71) {
+        read_row = this.motion_edge(position: ((((y + row) as base.i64) - (top as base.i64)) + row_shift),
+                last: last_row)
+        read_base = (read_row as base.u64) * (stride as base.u64)
+        col = 0
+        while (col < block_width) and (col < 64),
+                inv row < 71, {
+            if col_phase == 0 {
+                read_col = this.motion_edge(position: ((x + col) as base.i64) + col_shift, last: last_col)
+                value = this.peek_high(src: args.reference, index: read_base + (read_col as base.u64))
+            } else {
+                sum = 0
+                tap = 0
+                while tap < 8,
+                        inv row < 71,
+                        inv col < 64, {
+                    read_col = this.motion_edge(
+                            position: ((((x + col + tap) as base.i64) - 3) + col_shift), last: last_col)
+                    sum ~mod+= this.peek_high(src: args.reference, index: read_base + (read_col as base.u64)) ~mod*
+                            this.motion_weight(filter: args.filter, phase: col_phase, tap: tap)
+                    tap += 1
+                }
+                value = this.motion_clip_high(sum: sum, max_value: max_value)
+            }
+            this.hmotion[row][col] = (value & 0xFFFF) as base.u16
+            col += 1
+        }
+        row += 1
+    }
+
+    row = 0
+    while (row < block_height) and (row < 64) {
+        col = 0
+        while (col < block_width) and (col < 64),
+                inv row < 64, {
+            if row_phase == 0 {
+                value = this.hmotion[row][col] as base.u32
+            } else {
+                sum = 0
+                tap = 0
+                while tap < 8,
+                        inv row < 64,
+                        inv col < 64, {
+                    sum ~mod+= (this.hmotion[row + tap][col] as base.u32) ~mod*
+                            this.motion_weight(filter: args.filter, phase: row_phase, tap: tap)
+                    tap += 1
+                }
+                value = this.motion_clip_high(sum: sum, max_value: max_value)
+            }
+            write_pos = (((y + row) as base.u64) * (stride as base.u64)) + ((x + col) as base.u64)
+            if args.average {
+                // vpx_highbd_convolve_avg: ROUND_POWER_OF_TWO(dst + res, 1)
+                value = (this.peek_high(src: args.dst, index: write_pos) + value + 1) >> 1
+            }
+            this.poke_high!(dst: args.dst, index: write_pos, value: value)
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+// clip_pixel_highbd(ROUND_POWER_OF_TWO(sum, FILTER_BITS), bd) for a signed
+// 32-bit sum.
+pri func lossy_decoder.motion_clip_high(sum: base.u32, max_value: base.u32[..= 4095]) base.u32[..= 4095] {
+    var rounded : base.u32
+    rounded = args.sum ~mod+ 64
+    if (rounded >> 31) <> 0 {
+        return 0
+    }
+    rounded >>= 7
+    return rounded.min(no_more_than: args.max_value)
+}
+
+pri func lossy_decoder.peek_high(src: roslice base.u8, index: base.u64) base.u32[..= 65535] {
+    var line : roslice base.u8
+
+    if args.index > 0xFFFF_FFFF {
+        return 0
+    }
+    if (args.index * 2) > args.src.length() {
+        return 0
+    }
+    line = args.src[args.index * 2 ..]
+    if line.length() < 2 {
+        return 0
+    }
+    return line[.. 2].peek_u16le() as base.u32
+}
+
+pri func lossy_decoder.poke_high!(dst: slice base.u8, index: base.u64, value: base.u32) {
+    var line : slice base.u8
+
+    if args.index > 0xFFFF_FFFF {
+        return nothing
+    }
+    if (args.index * 2) > args.dst.length() {
+        return nothing
+    }
+    line = args.dst[args.index * 2 ..]
+    if line.length() < 2 {
+        return nothing
+    }
+    line[.. 2].poke_u16le!(a: (args.value & 0xFFFF) as base.u16)
+}

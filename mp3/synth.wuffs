@@ -1,0 +1,567 @@
+// The hybrid IMDCT (compute_imdct, imdct36, imdct12) and the polyphase
+// synthesis filter (dct32 and apply_window), in FFmpeg's fixed point.
+
+pri func decoder.win(w: base.u32, i: base.u32) base.u32 {
+    return MP3_MDCT_WIN[(((args.w & 7) ~mod* 40) ~mod+ (args.i & 63)) & 511]
+}
+
+pri func decoder.put_out!(ch: base.u32, slot: base.u32, sb: base.u32, v: base.u32) {
+    this.sb_samples[(((args.ch & 1) ~mod* 2048) ~mod+ ((((args.slot & 63) ~mod* 32) ~mod+ (args.sb & 31)) & 2047)) & 4095] = args.v
+}
+
+pri func decoder.buf_at(ch: base.u32, sb: base.u32, i: base.u32) base.u32 {
+    return this.mdct_buf[(((args.ch & 1) ~mod* 1024) ~mod+ ((((args.sb & 31) ~mod* 18) ~mod+ (args.i & 31)) & 1023)) & 2047]
+}
+
+pri func decoder.set_buf!(ch: base.u32, sb: base.u32, i: base.u32, v: base.u32) {
+    this.mdct_buf[(((args.ch & 1) ~mod* 1024) ~mod+ ((((args.sb & 31) ~mod* 18) ~mod+ (args.i & 31)) & 1023)) & 2047] = args.v
+}
+
+pri func decoder.compute_imdct!(ch: base.u32, gr: base.u32) {
+    var h : base.u32
+    var cur : base.u32
+    var sblimit : base.u32
+    var long_end : base.u32
+    var gi : base.u32
+    var j : base.u32
+    var i : base.u32
+    var w : base.u32
+    var base_slot : base.u32
+    var any : base.u32
+
+    h = (args.ch & 1) ~mod* 1024
+    gi = ((args.ch ~mod* 2) ~mod+ args.gr) & 3
+    base_slot = (args.gr & 1) ~mod* 18
+    cur = 576
+    while cur >= 36 {
+        cur ~mod-= 6
+        any = this.hybrid[(h ~mod+ (cur & 1023)) & 2047] | this.hybrid[(h ~mod+ ((cur ~mod+ 1) & 1023)) & 2047] |
+                this.hybrid[(h ~mod+ ((cur ~mod+ 2) & 1023)) & 2047] | this.hybrid[(h ~mod+ ((cur ~mod+ 3) & 1023)) & 2047] |
+                this.hybrid[(h ~mod+ ((cur ~mod+ 4) & 1023)) & 2047] | this.hybrid[(h ~mod+ ((cur ~mod+ 5) & 1023)) & 2047]
+        if any <> 0 {
+            break
+        }
+    }
+    sblimit = (cur / 18) ~mod+ 1
+    if this.block_type[gi & 3] == 2 {
+        long_end = 0
+        if this.switch_point[gi & 3] <> 0 {
+            long_end = 2
+        }
+    } else {
+        long_end = sblimit
+    }
+
+    j = 0
+    while (j < long_end) and (j < 32) {
+        w = this.block_type[gi & 3]
+        if (this.switch_point[gi & 3] <> 0) and (j < 2) {
+            w = 0
+        }
+        if (j & 1) <> 0 {
+            w ~mod+= 4
+        }
+        this.imdct36!(ch: args.ch, sb: j, slot: base_slot, w: w)
+        j ~mod+= 1
+    }
+    while (j < sblimit) and (j < 32) {
+        w = 2
+        if (j & 1) <> 0 {
+            w = 6
+        }
+        i = 0
+        while i < 6 {
+            this.put_out!(ch: args.ch, slot: base_slot ~mod+ i, sb: j, v: this.buf_at(ch: args.ch, sb: j, i: i))
+            i ~mod+= 1
+        }
+        this.imdct12!(at: h ~mod+ ((j ~mod* 18) & 1023))
+        i = 0
+        while i < 6 {
+            this.put_out!(ch: args.ch, slot: (base_slot ~mod+ 6) ~mod+ i, sb: j,
+                    v: this.mulh3(x: this.out12[i & 31], y: this.win(w: w, i: i), s: 1) ~mod+
+                    this.buf_at(ch: args.ch, sb: j, i: i ~mod+ 6))
+            this.set_buf!(ch: args.ch, sb: j, i: i ~mod+ 12,
+                    v: this.mulh3(x: this.out12[(i ~mod+ 6) & 15], y: this.win(w: w, i: i ~mod+ 6), s: 1))
+            i ~mod+= 1
+        }
+        this.imdct12!(at: h ~mod+ (((j ~mod* 18) ~mod+ 1) & 1023))
+        i = 0
+        while i < 6 {
+            this.put_out!(ch: args.ch, slot: (base_slot ~mod+ 12) ~mod+ i, sb: j,
+                    v: this.mulh3(x: this.out12[i & 31], y: this.win(w: w, i: i), s: 1) ~mod+
+                    this.buf_at(ch: args.ch, sb: j, i: i ~mod+ 12))
+            this.set_buf!(ch: args.ch, sb: j, i: i,
+                    v: this.mulh3(x: this.out12[(i ~mod+ 6) & 15], y: this.win(w: w, i: i ~mod+ 6), s: 1))
+            i ~mod+= 1
+        }
+        this.imdct12!(at: h ~mod+ (((j ~mod* 18) ~mod+ 2) & 1023))
+        i = 0
+        while i < 6 {
+            this.set_buf!(ch: args.ch, sb: j, i: i,
+                    v: this.mulh3(x: this.out12[i & 31], y: this.win(w: w, i: i), s: 1) ~mod+
+                    this.buf_at(ch: args.ch, sb: j, i: i))
+            this.set_buf!(ch: args.ch, sb: j, i: i ~mod+ 6,
+                    v: this.mulh3(x: this.out12[(i ~mod+ 6) & 15], y: this.win(w: w, i: i ~mod+ 6), s: 1))
+            this.set_buf!(ch: args.ch, sb: j, i: i ~mod+ 12, v: 0)
+            i ~mod+= 1
+        }
+        j ~mod+= 1
+    }
+    while j < 32 {
+        i = 0
+        while i < 18 {
+            this.put_out!(ch: args.ch, slot: base_slot ~mod+ i, sb: j, v: this.buf_at(ch: args.ch, sb: j, i: i))
+            this.set_buf!(ch: args.ch, sb: j, i: i, v: 0)
+            i ~mod+= 1
+        }
+        j ~mod+= 1
+    }
+}
+
+// imdct12 of the lines at, at + 3, ..., at + 15 of hybrid into out12.
+pri func decoder.imdct12!(at: base.u32) {
+    var in0 : base.u32
+    var in1 : base.u32
+    var in2 : base.u32
+    var in3 : base.u32
+    var in4 : base.u32
+    var in5 : base.u32
+    var t1 : base.u32
+    var t2 : base.u32
+    var x : base.u32
+
+    in0 = this.hybrid[args.at & 2047]
+    x = this.hybrid[(args.at ~mod+ 3) & 2047]
+    in1 = x ~mod+ in0
+    in2 = this.hybrid[(args.at ~mod+ 6) & 2047] ~mod+ x
+    x = this.hybrid[(args.at ~mod+ 6) & 2047]
+    in3 = this.hybrid[(args.at ~mod+ 9) & 2047] ~mod+ x
+    x = this.hybrid[(args.at ~mod+ 9) & 2047]
+    in4 = this.hybrid[(args.at ~mod+ 12) & 2047] ~mod+ x
+    x = this.hybrid[(args.at ~mod+ 12) & 2047]
+    in5 = this.hybrid[(args.at ~mod+ 15) & 2047] ~mod+ x
+    in5 ~mod+= in3
+    in3 ~mod+= in1
+
+    in2 = this.mulh3(x: in2, y: MP3_IMDCT12_C[0], s: 2)
+    in3 = this.mulh3(x: in3, y: MP3_IMDCT12_C[0], s: 4)
+
+    t1 = in0 ~mod- in4
+    t2 = this.mulh3(x: in1 ~mod- in5, y: MP3_IMDCT12_C[1], s: 2)
+
+    this.out12[7] = t1 ~mod+ t2
+    this.out12[10] = t1 ~mod+ t2
+    this.out12[1] = t1 ~mod- t2
+    this.out12[4] = t1 ~mod- t2
+
+    in0 ~mod+= this.sar(a: in4, n: 1)
+    in4 = in0 ~mod+ in2
+    in5 ~mod+= in1 ~mod* 2
+    in1 = this.mulh3(x: in5 ~mod+ in3, y: MP3_IMDCT12_C[2], s: 1)
+    this.out12[8] = in4 ~mod+ in1
+    this.out12[9] = in4 ~mod+ in1
+    this.out12[2] = in4 ~mod- in1
+    this.out12[3] = in4 ~mod- in1
+
+    in0 ~mod-= in2
+    in5 = this.mulh3(x: in5 ~mod- in3, y: MP3_IMDCT12_C[3], s: 2)
+    this.out12[0] = in0 ~mod- in5
+    this.out12[5] = in0 ~mod- in5
+    this.out12[6] = in0 ~mod+ in5
+    this.out12[11] = in0 ~mod+ in5
+}
+
+pri func decoder.imdct36!(ch: base.u32, sb: base.u32, slot: base.u32, w: base.u32) {
+    var h : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var t0 : base.u32
+    var t1 : base.u32
+    var t2 : base.u32
+    var t3 : base.u32
+    var s0 : base.u32
+    var s1 : base.u32
+    var s2 : base.u32
+    var s3 : base.u32
+    var c1 : base.u32
+    var c2 : base.u32
+    var c3 : base.u32
+    var c4 : base.u32
+    var c5 : base.u32
+    var c7 : base.u32
+    var c8 : base.u32
+
+    c1 = MP3_IMDCT_C[0]
+    c2 = MP3_IMDCT_C[1]
+    c3 = MP3_IMDCT_C[2]
+    c4 = MP3_IMDCT_C[3]
+    c5 = MP3_IMDCT_C[4]
+    c7 = MP3_IMDCT_C[6]
+    c8 = MP3_IMDCT_C[7]
+    h = ((args.ch & 1) ~mod* 1024) ~mod+ (((args.sb & 31) ~mod* 18) & 1023)
+    i = 0
+    while i < 18 {
+        this.in36[i & 31] = this.hybrid[(h ~mod+ i) & 2047]
+        i ~mod+= 1
+    }
+    i = 17
+    while i >= 1 {
+        this.in36[i & 31] ~mod+= this.in36[(i ~mod- 1) & 31]
+        i ~mod-= 1
+    }
+    i = 17
+    while i >= 3 {
+        this.in36[i & 31] ~mod+= this.in36[(i ~mod- 2) & 31]
+        i ~mod-= 2
+    }
+
+    j = 0
+    while j < 2 {
+        t2 = (this.in36[(j ~mod+ 8) & 31] ~mod+ this.in36[(j ~mod+ 16) & 31]) ~mod- this.in36[(j ~mod+ 4) & 31]
+        t3 = this.in36[j & 31] ~mod+ this.sar(a: this.in36[(j ~mod+ 12) & 31], n: 1)
+        t1 = this.in36[j & 31] ~mod- this.in36[(j ~mod+ 12) & 31]
+        this.t36[(j ~mod+ 6) & 31] = t1 ~mod- this.sar(a: t2, n: 1)
+        this.t36[(j ~mod+ 16) & 31] = t1 ~mod+ t2
+
+        t0 = this.mulh3(x: this.in36[(j ~mod+ 4) & 31] ~mod+ this.in36[(j ~mod+ 8) & 31], y: c2, s: 2)
+        t1 = this.mulh3(x: this.in36[(j ~mod+ 8) & 31] ~mod- this.in36[(j ~mod+ 16) & 31], y: (0 as base.u32) ~mod- (c8 ~mod* 2), s: 1)
+        t2 = this.mulh3(x: this.in36[(j ~mod+ 4) & 31] ~mod+ this.in36[(j ~mod+ 16) & 31], y: this.neg(a: c4), s: 2)
+
+        this.t36[(j ~mod+ 10) & 31] = (t3 ~mod- t0) ~mod- t2
+        this.t36[(j ~mod+ 2) & 31] = (t3 ~mod+ t0) ~mod+ t1
+        this.t36[(j ~mod+ 14) & 31] = (t3 ~mod+ t2) ~mod- t1
+
+        this.t36[(j ~mod+ 4) & 31] = this.mulh3(x: (this.in36[(j ~mod+ 10) & 31] ~mod+ this.in36[(j ~mod+ 14) & 31]) ~mod- this.in36[(j ~mod+ 2) & 31],
+                y: this.neg(a: c3), s: 2)
+        t2 = this.mulh3(x: this.in36[(j ~mod+ 2) & 31] ~mod+ this.in36[(j ~mod+ 10) & 31], y: c1, s: 2)
+        t3 = this.mulh3(x: this.in36[(j ~mod+ 10) & 31] ~mod- this.in36[(j ~mod+ 14) & 31], y: (0 as base.u32) ~mod- (c7 ~mod* 2), s: 1)
+        t0 = this.mulh3(x: this.in36[(j ~mod+ 6) & 31], y: c3, s: 2)
+
+        t1 = this.mulh3(x: this.in36[(j ~mod+ 2) & 31] ~mod+ this.in36[(j ~mod+ 14) & 31], y: this.neg(a: c5), s: 2)
+
+        this.t36[j & 31] = (t2 ~mod+ t3) ~mod+ t0
+        this.t36[(j ~mod+ 12) & 31] = (t2 ~mod+ t1) ~mod- t0
+        this.t36[(j ~mod+ 8) & 31] = (t3 ~mod- t1) ~mod- t0
+        j ~mod+= 1
+    }
+
+    i = 0
+    k = 0
+    while k < 4 {
+        t0 = this.t36[i & 31]
+        t1 = this.t36[(i ~mod+ 2) & 31]
+        s0 = t1 ~mod+ t0
+        s2 = t1 ~mod- t0
+
+        t2 = this.t36[(i ~mod+ 1) & 31]
+        t3 = this.t36[(i ~mod+ 3) & 31]
+        s1 = this.mulh3(x: t3 ~mod+ t2, y: MP3_ICOS36H[k], s: 2)
+        s3 = this.mull23(a: t3 ~mod- t2, b: MP3_ICOS36[(8 ~mod- k) & 15])
+
+        t0 = s0 ~mod+ s1
+        t1 = s0 ~mod- s1
+        this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: 9 ~mod+ k)
+        this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: 8 ~mod- k)
+
+        t0 = s2 ~mod+ s3
+        t1 = s2 ~mod- s3
+        this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: 17 ~mod- k)
+        this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: k)
+        i ~mod+= 4
+        k ~mod+= 1
+    }
+
+    s0 = this.t36[16]
+    s1 = this.mulh3(x: this.t36[17], y: MP3_ICOS36H[4], s: 2)
+    t0 = s0 ~mod+ s1
+    t1 = s0 ~mod- s1
+    this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: 13)
+    this.window_out!(ch: args.ch, sb: args.sb, slot: args.slot, w: args.w, t0: t0, t1: t1, n: 4)
+}
+
+// out[n] = t1 * win[n] + buf[n]; buf[n] = t0 * win[20 + n].
+pri func decoder.window_out!(ch: base.u32, sb: base.u32, slot: base.u32, w: base.u32, t0: base.u32, t1: base.u32, n: base.u32) {
+    this.put_out!(ch: args.ch, slot: args.slot ~mod+ args.n, sb: args.sb,
+            v: this.mulh3(x: args.t1, y: this.win(w: args.w, i: args.n), s: 1) ~mod+
+            this.buf_at(ch: args.ch, sb: args.sb, i: args.n))
+    this.set_buf!(ch: args.ch, sb: args.sb, i: args.n,
+            v: this.mulh3(x: args.t0, y: this.win(w: args.w, i: 20 ~mod+ args.n), s: 1))
+}
+
+// ---------------------------------------------------------------- Synthesis
+
+pri func decoder.bf!(a: base.u32, b: base.u32, c: base.u32, s: base.u32) {
+    var t0 : base.u32
+    var t1 : base.u32
+
+    t0 = this.dct[args.a & 31] ~mod+ this.dct[args.b & 31]
+    t1 = this.dct[args.a & 31] ~mod- this.dct[args.b & 31]
+    this.dct[args.a & 31] = t0
+    this.dct[args.b & 31] = this.mulh3(x: t1, y: args.c, s: (1 as base.u32) << (args.s & 7))
+}
+
+pri func decoder.bfn!(a: base.u32, b: base.u32, c: base.u32, s: base.u32) {
+    this.bf!(a: args.a, b: args.b, c: this.neg(a: args.c), s: args.s)
+}
+
+pri func decoder.add!(a: base.u32, b: base.u32) {
+    this.dct[args.a & 31] ~mod+= this.dct[args.b & 31]
+}
+
+pri func decoder.bf1!(a: base.u32, b: base.u32, c: base.u32, d: base.u32) {
+    this.bf!(a: args.a, b: args.b, c: MP3_DCT_COS[30], s: 1)
+    this.bfn!(a: args.c, b: args.d, c: MP3_DCT_COS[30], s: 1)
+    this.add!(a: args.c, b: args.d)
+}
+
+pri func decoder.bf2!(a: base.u32, b: base.u32, c: base.u32, d: base.u32) {
+    this.bf1!(a: args.a, b: args.b, c: args.c, d: args.d)
+    this.add!(a: args.a, b: args.c)
+    this.add!(a: args.c, b: args.b)
+    this.add!(a: args.b, b: args.d)
+}
+
+// dct32 of the subband samples at src into synth_buf at dst.
+pri func decoder.dct32!(src: base.u32, dst: base.u32) {
+    var i : base.u32
+    var c : base.u32
+
+    i = 0
+    while i < 32 {
+        this.dct[i & 31] = this.sb_samples[(args.src ~mod+ i) & 4095]
+        i ~mod+= 1
+    }
+    // Pass 1 to 4, first half (BF0 then BF on the same values).
+    this.bf!(a: 0, b: 31, c: MP3_DCT_COS[0], s: 1)
+    this.bf!(a: 15, b: 16, c: MP3_DCT_COS[15], s: 5)
+    this.bf!(a: 0, b: 15, c: MP3_DCT_COS[16], s: 1)
+    this.bfn!(a: 16, b: 31, c: MP3_DCT_COS[16], s: 1)
+    this.bf!(a: 7, b: 24, c: MP3_DCT_COS[7], s: 1)
+    this.bf!(a: 8, b: 23, c: MP3_DCT_COS[8], s: 1)
+    this.bf!(a: 7, b: 8, c: MP3_DCT_COS[23], s: 4)
+    this.bfn!(a: 23, b: 24, c: MP3_DCT_COS[23], s: 4)
+    c = MP3_DCT_COS[24]
+    this.bf!(a: 0, b: 7, c: c, s: 1)
+    this.bfn!(a: 8, b: 15, c: c, s: 1)
+    this.bf!(a: 16, b: 23, c: c, s: 1)
+    this.bfn!(a: 24, b: 31, c: c, s: 1)
+    this.bf!(a: 3, b: 28, c: MP3_DCT_COS[3], s: 1)
+    this.bf!(a: 12, b: 19, c: MP3_DCT_COS[12], s: 2)
+    this.bf!(a: 3, b: 12, c: MP3_DCT_COS[19], s: 1)
+    this.bfn!(a: 19, b: 28, c: MP3_DCT_COS[19], s: 1)
+    this.bf!(a: 4, b: 27, c: MP3_DCT_COS[4], s: 1)
+    this.bf!(a: 11, b: 20, c: MP3_DCT_COS[11], s: 2)
+    this.bf!(a: 4, b: 11, c: MP3_DCT_COS[20], s: 1)
+    this.bfn!(a: 20, b: 27, c: MP3_DCT_COS[20], s: 1)
+    c = MP3_DCT_COS[27]
+    this.bf!(a: 3, b: 4, c: c, s: 3)
+    this.bfn!(a: 11, b: 12, c: c, s: 3)
+    this.bf!(a: 19, b: 20, c: c, s: 3)
+    this.bfn!(a: 27, b: 28, c: c, s: 3)
+    c = MP3_DCT_COS[28]
+    this.bf!(a: 0, b: 3, c: c, s: 1)
+    this.bfn!(a: 4, b: 7, c: c, s: 1)
+    this.bf!(a: 8, b: 11, c: c, s: 1)
+    this.bfn!(a: 12, b: 15, c: c, s: 1)
+    this.bf!(a: 16, b: 19, c: c, s: 1)
+    this.bfn!(a: 20, b: 23, c: c, s: 1)
+    this.bf!(a: 24, b: 27, c: c, s: 1)
+    this.bfn!(a: 28, b: 31, c: c, s: 1)
+    // Second half.
+    this.bf!(a: 1, b: 30, c: MP3_DCT_COS[1], s: 1)
+    this.bf!(a: 14, b: 17, c: MP3_DCT_COS[14], s: 3)
+    this.bf!(a: 1, b: 14, c: MP3_DCT_COS[17], s: 1)
+    this.bfn!(a: 17, b: 30, c: MP3_DCT_COS[17], s: 1)
+    this.bf!(a: 6, b: 25, c: MP3_DCT_COS[6], s: 1)
+    this.bf!(a: 9, b: 22, c: MP3_DCT_COS[9], s: 1)
+    this.bf!(a: 6, b: 9, c: MP3_DCT_COS[22], s: 2)
+    this.bfn!(a: 22, b: 25, c: MP3_DCT_COS[22], s: 2)
+    c = MP3_DCT_COS[25]
+    this.bf!(a: 1, b: 6, c: c, s: 1)
+    this.bfn!(a: 9, b: 14, c: c, s: 1)
+    this.bf!(a: 17, b: 22, c: c, s: 1)
+    this.bfn!(a: 25, b: 30, c: c, s: 1)
+    this.bf!(a: 2, b: 29, c: MP3_DCT_COS[2], s: 1)
+    this.bf!(a: 13, b: 18, c: MP3_DCT_COS[13], s: 3)
+    this.bf!(a: 2, b: 13, c: MP3_DCT_COS[18], s: 1)
+    this.bfn!(a: 18, b: 29, c: MP3_DCT_COS[18], s: 1)
+    this.bf!(a: 5, b: 26, c: MP3_DCT_COS[5], s: 1)
+    this.bf!(a: 10, b: 21, c: MP3_DCT_COS[10], s: 1)
+    this.bf!(a: 5, b: 10, c: MP3_DCT_COS[21], s: 2)
+    this.bfn!(a: 21, b: 26, c: MP3_DCT_COS[21], s: 2)
+    c = MP3_DCT_COS[26]
+    this.bf!(a: 2, b: 5, c: c, s: 1)
+    this.bfn!(a: 10, b: 13, c: c, s: 1)
+    this.bf!(a: 18, b: 21, c: c, s: 1)
+    this.bfn!(a: 26, b: 29, c: c, s: 1)
+    c = MP3_DCT_COS[29]
+    this.bf!(a: 1, b: 2, c: c, s: 2)
+    this.bfn!(a: 5, b: 6, c: c, s: 2)
+    this.bf!(a: 9, b: 10, c: c, s: 2)
+    this.bfn!(a: 13, b: 14, c: c, s: 2)
+    this.bf!(a: 17, b: 18, c: c, s: 2)
+    this.bfn!(a: 21, b: 22, c: c, s: 2)
+    this.bf!(a: 25, b: 26, c: c, s: 2)
+    this.bfn!(a: 29, b: 30, c: c, s: 2)
+    // Pass 5.
+    this.bf1!(a: 0, b: 1, c: 2, d: 3)
+    this.bf2!(a: 4, b: 5, c: 6, d: 7)
+    this.bf1!(a: 8, b: 9, c: 10, d: 11)
+    this.bf2!(a: 12, b: 13, c: 14, d: 15)
+    this.bf1!(a: 16, b: 17, c: 18, d: 19)
+    this.bf2!(a: 20, b: 21, c: 22, d: 23)
+    this.bf1!(a: 24, b: 25, c: 26, d: 27)
+    this.bf2!(a: 28, b: 29, c: 30, d: 31)
+    // Pass 6.
+    this.add!(a: 8, b: 12)
+    this.add!(a: 12, b: 10)
+    this.add!(a: 10, b: 14)
+    this.add!(a: 14, b: 9)
+    this.add!(a: 9, b: 13)
+    this.add!(a: 13, b: 11)
+    this.add!(a: 11, b: 15)
+    this.synth_buf[(args.dst ~mod+ 0) & 2047] = this.dct[0]
+    this.synth_buf[(args.dst ~mod+ 16) & 2047] = this.dct[1]
+    this.synth_buf[(args.dst ~mod+ 8) & 2047] = this.dct[2]
+    this.synth_buf[(args.dst ~mod+ 24) & 2047] = this.dct[3]
+    this.synth_buf[(args.dst ~mod+ 4) & 2047] = this.dct[4]
+    this.synth_buf[(args.dst ~mod+ 20) & 2047] = this.dct[5]
+    this.synth_buf[(args.dst ~mod+ 12) & 2047] = this.dct[6]
+    this.synth_buf[(args.dst ~mod+ 28) & 2047] = this.dct[7]
+    this.synth_buf[(args.dst ~mod+ 2) & 2047] = this.dct[8]
+    this.synth_buf[(args.dst ~mod+ 18) & 2047] = this.dct[9]
+    this.synth_buf[(args.dst ~mod+ 10) & 2047] = this.dct[10]
+    this.synth_buf[(args.dst ~mod+ 26) & 2047] = this.dct[11]
+    this.synth_buf[(args.dst ~mod+ 6) & 2047] = this.dct[12]
+    this.synth_buf[(args.dst ~mod+ 22) & 2047] = this.dct[13]
+    this.synth_buf[(args.dst ~mod+ 14) & 2047] = this.dct[14]
+    this.synth_buf[(args.dst ~mod+ 30) & 2047] = this.dct[15]
+    this.add!(a: 24, b: 28)
+    this.add!(a: 28, b: 26)
+    this.add!(a: 26, b: 30)
+    this.add!(a: 30, b: 25)
+    this.add!(a: 25, b: 29)
+    this.add!(a: 29, b: 27)
+    this.add!(a: 27, b: 31)
+    this.synth_buf[(args.dst ~mod+ 1) & 2047] = this.dct[16] ~mod+ this.dct[24]
+    this.synth_buf[(args.dst ~mod+ 17) & 2047] = this.dct[17] ~mod+ this.dct[25]
+    this.synth_buf[(args.dst ~mod+ 9) & 2047] = this.dct[18] ~mod+ this.dct[26]
+    this.synth_buf[(args.dst ~mod+ 25) & 2047] = this.dct[19] ~mod+ this.dct[27]
+    this.synth_buf[(args.dst ~mod+ 5) & 2047] = this.dct[20] ~mod+ this.dct[28]
+    this.synth_buf[(args.dst ~mod+ 21) & 2047] = this.dct[21] ~mod+ this.dct[29]
+    this.synth_buf[(args.dst ~mod+ 13) & 2047] = this.dct[22] ~mod+ this.dct[30]
+    this.synth_buf[(args.dst ~mod+ 29) & 2047] = this.dct[23] ~mod+ this.dct[31]
+    this.synth_buf[(args.dst ~mod+ 3) & 2047] = this.dct[24] ~mod+ this.dct[20]
+    this.synth_buf[(args.dst ~mod+ 19) & 2047] = this.dct[25] ~mod+ this.dct[21]
+    this.synth_buf[(args.dst ~mod+ 11) & 2047] = this.dct[26] ~mod+ this.dct[22]
+    this.synth_buf[(args.dst ~mod+ 27) & 2047] = this.dct[27] ~mod+ this.dct[23]
+    this.synth_buf[(args.dst ~mod+ 7) & 2047] = this.dct[28] ~mod+ this.dct[18]
+    this.synth_buf[(args.dst ~mod+ 23) & 2047] = this.dct[29] ~mod+ this.dct[19]
+    this.synth_buf[(args.dst ~mod+ 15) & 2047] = this.dct[30] ~mod+ this.dct[17]
+    this.synth_buf[(args.dst ~mod+ 31) & 2047] = this.dct[31]
+}
+
+// w[k * 64] * p[k * 64] summed for k from 0 to 7, as a signed 64-bit word.
+pri func decoder.sum8(w: base.u32, p: base.u32) base.u64 {
+    var k : base.u32
+    var sum : base.u64
+
+    while k < 8 {
+        sum ~mod+= this.sx(a: MP3_SYNTH_WINDOW[(args.w ~mod+ (k ~mod* 64)) & 1023]) ~mod*
+                this.sx(a: this.synth_buf[(args.p ~mod+ (k ~mod* 64)) & 2047])
+        k ~mod+= 1
+    }
+    return sum
+}
+
+// Round the accumulator to an S16 sample and write it to dst at index,
+// leaving the carried residual (FFmpeg) or zero (nearest) in this.dither.
+pri func decoder.round_sample!(dst: slice base.u8, sum: base.u64, index: base.u32) {
+    var v : base.u32
+    var offset : base.u64
+
+    if this.ffmpeg_rounding {
+        v = ((args.sum >> 24) & 0xFFFF_FFFF) as base.u32
+        this.dither = args.sum & 0xFF_FFFF
+    } else {
+        v = (((args.sum ~mod+ 0x80_0000) >> 24) & 0xFFFF_FFFF) as base.u32
+        this.dither = 0
+    }
+    // Clip as a signed value, biased to unsigned.
+    v ~mod+= 0x8000_0000
+    if v < 0x7FFF_8000 {
+        v = 0x7FFF_8000
+    } else if v > 0x8000_7FFF {
+        v = 0x8000_7FFF
+    }
+    v ~mod-= 0x8000_0000
+    offset = ((args.index & 0xFFFF) as base.u64) * 2
+    if offset < args.dst.length() {
+        args.dst[offset] = (v & 0xFF) as base.u8
+        offset += 1
+        if offset < args.dst.length() {
+            args.dst[offset] = ((v >> 8) & 0xFF) as base.u8
+        }
+    }
+}
+
+pri func decoder.synth_filter!(dst: slice base.u8, ch: base.u32, t: base.u32) {
+    var offset : base.u32
+    var b : base.u32
+    var i : base.u32
+    var j : base.u32
+    var sum : base.u64
+    var sum2 : base.u64
+    var tmp : base.u64
+    var k : base.u32
+    var nch : base.u32
+    var at : base.u32
+    var at2 : base.u32
+
+    nch = this.v_channels
+    offset = this.synth_offset[args.ch & 1] & 511
+    b = ((args.ch & 1) ~mod* 1024) ~mod+ offset
+    this.dct32!(src: ((args.ch & 1) ~mod* 2048) ~mod+ ((args.t & 63) ~mod* 32), dst: b)
+    i = 0
+    while i < 32 {
+        this.synth_buf[((b ~mod+ 512) ~mod+ i) & 2047] = this.synth_buf[(b ~mod+ i) & 2047]
+        i ~mod+= 1
+    }
+
+    at = (((args.t & 63) ~mod* 32) ~mod* nch) ~mod+ (args.ch & 1)
+    at2 = at ~mod+ (31 ~mod* nch)
+    sum = this.dither ~mod+ this.sum8(w: 0, p: b ~mod+ 16)
+    sum ~mod-= this.sum8(w: 32, p: b ~mod+ 48)
+    this.round_sample!(dst: args.dst, sum: sum, index: at)
+    sum = this.dither
+    at ~mod+= nch
+    j = 1
+    while j < 16 {
+        sum2 = 0
+        k = 0
+        while k < 8 {
+            tmp = this.sx(a: this.synth_buf[(((b ~mod+ 16) ~mod+ j) ~mod+ (k ~mod* 64)) & 2047])
+            sum ~mod+= this.sx(a: MP3_SYNTH_WINDOW[(j ~mod+ (k ~mod* 64)) & 1023]) ~mod* tmp
+            sum2 ~mod-= this.sx(a: MP3_SYNTH_WINDOW[((32 ~mod- j) ~mod+ (k ~mod* 64)) & 1023]) ~mod* tmp
+            k ~mod+= 1
+        }
+        k = 0
+        while k < 8 {
+            tmp = this.sx(a: this.synth_buf[((b ~mod+ (48 ~mod- j)) ~mod+ (k ~mod* 64)) & 2047])
+            sum ~mod-= this.sx(a: MP3_SYNTH_WINDOW[((32 ~mod+ j) ~mod+ (k ~mod* 64)) & 1023]) ~mod* tmp
+            sum2 ~mod-= this.sx(a: MP3_SYNTH_WINDOW[((64 ~mod- j) ~mod+ (k ~mod* 64)) & 1023]) ~mod* tmp
+            k ~mod+= 1
+        }
+        this.round_sample!(dst: args.dst, sum: sum, index: at)
+        sum = this.dither ~mod+ sum2
+        at ~mod+= nch
+        this.round_sample!(dst: args.dst, sum: sum, index: at2)
+        sum = this.dither
+        at2 ~mod-= nch
+        j ~mod+= 1
+    }
+    sum ~mod-= this.sum8(w: 48, p: b ~mod+ 32)
+    this.round_sample!(dst: args.dst, sum: sum, index: at)
+    this.synth_offset[args.ch & 1] = (offset ~mod- 32) & 511
+}

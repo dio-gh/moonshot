@@ -1,0 +1,488 @@
+// Optional AV1 metadata inspection, §§5.8, 6.2 and 6.7. No picture
+// decoder state is required or modified. Fields apply only when next
+// succeeded, found() is nonzero and the metadata type matches.
+pub const METADATA_HDR_CLL : base.u32 = 1
+pub const METADATA_HDR_MDCV : base.u32 = 2
+pub const METADATA_SCALABILITY : base.u32 = 3
+pub const METADATA_ITUT_T35 : base.u32 = 4
+pub const METADATA_TIMECODE : base.u32 = 5
+
+pub struct metadata_reader?(
+    present : base.bool,
+    recognized : base.bool,
+    kind : base.u32,
+    start : base.u64,
+    body : base.u64,
+    provider_start : base.u64,
+    provider_end : base.u64,
+    country : base.u32,
+    cll : base.u32,
+    fall : base.u32,
+    max_luminance : base.u32,
+    min_luminance : base.u32,
+    mode : base.u32,
+    ss_flags : base.u32,
+    layers : base.u32[..= 4],
+    group_size : base.u32[..= 255],
+    counting : base.u32,
+    flags : base.u32,
+    frames : base.u32,
+    clock_fields : base.u32,
+    ss : base.u32,
+    mm : base.u32,
+    hh : base.u32,
+    offset_bits : base.u32,
+    offset_value : base.u32,
+) + (
+    obu : obu_reader,
+    bits : bit_reader,
+    xy : array[4] base.u32,
+    dimensions : array[4] base.u32,
+    ref_ids : array[4] base.u32,
+    group : array[255] base.u64,
+)
+
+// Pass the original byte slice each time. Start at offset 0, then resume
+// at next_offset(). A successful scan with found() == 0 reached the end.
+// Set packet_bounded only when a final unsized OBU owns the entire tail.
+// Annex B callers must first unpack the temporal unit. The caller applies
+// operating-point and layer selection using the OBU scope below.
+pub func metadata_reader.next!(src: roslice base.u8, offset: base.u64, packet_bounded: base.bool) base.status {
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+
+    this.present = false
+    this.recognized = false
+    if args.offset > args.src.length() {
+        return base."#bad argument"
+    }
+    this.obu.packet_bounded = args.packet_bounded
+    this.obu.end = args.offset
+    while this.obu.end < args.src.length() {
+        this.start = this.obu.end
+        status = this.obu.next!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.obu.kind == 5 {
+            start = this.obu.start
+            end = this.obu.end
+            if (start > end) or (end > args.src.length()) {
+                return "#bad AV1 bitstream"
+            }
+            status = this.read_metadata!(src: args.src[start .. end])
+            if not status.is_ok() {
+                return status
+            }
+            this.present = true
+            return ok
+        }
+    }
+    return ok
+}
+
+pub func metadata_reader.found() base.u32 {
+    if this.present {
+        return 1
+    }
+    return 0
+}
+
+// Unknown/private types and reserved scalability or counting modes have
+// supported() == 0. T.35 support describes only the AV1 envelope.
+pub func metadata_reader.supported() base.u32 {
+    if this.present and this.recognized {
+        return 1
+    }
+    return 0
+}
+
+pub func metadata_reader.metadata_type() base.u32 {
+    return this.kind
+}
+
+pub func metadata_reader.obu_offset() base.u64 {
+    return this.start
+}
+
+pub func metadata_reader.next_offset() base.u64 {
+    return this.obu.end
+}
+
+// The raw body spans [body_offset, next_offset), including trailing bits.
+pub func metadata_reader.body_offset() base.u64 {
+    return this.body
+}
+
+// Zero for all operating points. Otherwise bit 8 marks the extension,
+// bits 7..5 are temporal_id and bits 4..3 are spatial_id.
+pub func metadata_reader.layer_scope() base.u32 {
+    if this.obu.has_extension {
+        return 256 | this.obu.extension
+    }
+    return 0
+}
+
+pri func metadata_reader.read_metadata!(src: roslice base.u8) base.status {
+    var b : base.u32
+    var value : base.u64
+    var shift : base.u32[..= 49]
+    var cursor : base.u64
+    var end : base.u64
+    var payload : roslice base.u8
+    var i : base.u32[..= 4]
+    var status : base.status
+
+    // metadata_type is a u32 LEB128, possibly padded to eight bytes.
+    while true {
+        if cursor >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        b = args.src[cursor] as base.u32
+        cursor ~sat+= 1
+        value |= ((b & 127) as base.u64) << shift
+        if b < 128 {
+            break
+        }
+        if shift > 42 {
+            return "#bad AV1 bitstream"
+        }
+        shift += 7
+    }
+    if value > 0xFFFF_FFFF {
+        return "#bad AV1 bitstream"
+    }
+    if cursor >= args.src.length() {
+        return "#truncated AV1 bitstream"
+    }
+    this.kind = value as base.u32
+    this.body = this.obu.start ~sat+ cursor
+    payload = args.src[cursor ..]
+    this.recognized = (this.kind >= 1) and (this.kind <= 5)
+    if not this.recognized {
+        // No syntax is assigned to these payloads. Do not assume that
+        // their stop bit is byte-aligned or interpret their layer scope.
+        end = this.last_nonzero_end(src: payload)
+        if end == 0 {
+            return "#bad AV1 bitstream"
+        }
+        return ok
+    }
+    if this.kind == METADATA_ITUT_T35 {
+        status = this.read_t35!(src: payload)
+        return status
+    }
+    if this.obu.has_extension {
+        return "#bad AV1 bitstream"
+    }
+    this.bits.start!()
+    if this.kind == METADATA_HDR_CLL {
+        this.cll = this.bits.read!(src: payload, n: 16)
+        this.fall = this.bits.read!(src: payload, n: 16)
+    } else if this.kind == METADATA_HDR_MDCV {
+        while i < 4 {
+            b = this.bits.wide!(src: payload, n: 32)
+            this.xy[i] = b
+            i += 1
+        }
+        this.max_luminance = this.bits.wide!(src: payload, n: 32)
+        this.min_luminance = this.bits.wide!(src: payload, n: 32)
+    } else if this.kind == METADATA_SCALABILITY {
+        status = this.read_scalability!(src: payload)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        status = this.read_timecode!(src: payload)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    status = this.bits.trailing_bits!(src: payload)
+    return status
+}
+
+pri func metadata_reader.last_nonzero_end(src: roslice base.u8) base.u64 {
+    var end : base.u64
+    end = args.src.length()
+    while (end > 0) and (end <= args.src.length()) {
+        end -= 1
+        if end < args.src.length() {
+            if args.src[end] <> 0 {
+                return end ~sat+ 1
+            }
+        }
+    }
+    return 0
+}
+
+// Provider syntax and country registration belong to ITU-T T.35.
+// Provider bytes are byte-aligned. Keep any zeros before the stop byte.
+pri func metadata_reader.read_t35!(src: roslice base.u8) base.status {
+    var end : base.u64
+    var prefix : base.u64
+
+    end = this.last_nonzero_end(src: args.src)
+    if (end < 3) or (end > args.src.length()) or (args.src.length() < 3) {
+        return "#truncated AV1 bitstream"
+    }
+    end -= 1
+    if end >= args.src.length() {
+        return "#bad AV1 bitstream"
+    }
+    if args.src[end] <> 128 {
+        return "#bad AV1 bitstream"
+    }
+    prefix = 1
+    this.country = args.src[0] as base.u32
+    if this.country == 255 {
+        if end < 3 {
+            return "#truncated AV1 bitstream"
+        }
+        this.country = 0xFF00 | (args.src[1] as base.u32)
+        prefix = 2
+    }
+    this.provider_start = this.body ~sat+ prefix
+    this.provider_end = this.body ~sat+ end
+    return ok
+}
+
+// Country code, or 0xFF00 plus the extension byte. The original slice's
+// [t35_start, t35_end) contains only provider bytes.
+pub func metadata_reader.t35_country() base.u32 {
+    return this.country
+}
+
+pub func metadata_reader.t35_start() base.u64 {
+    return this.provider_start
+}
+
+pub func metadata_reader.t35_end() base.u64 {
+    return this.provider_end
+}
+
+pub func metadata_reader.max_cll() base.u32 {
+    return this.cll
+}
+
+pub func metadata_reader.max_fall() base.u32 {
+    return this.fall
+}
+
+// Red, green, blue and white point, respectively. X occupies the high
+// half-word and Y the low half-word, both unsigned 0.16 fixed-point.
+pub func metadata_reader.chromaticity(index: base.u32) base.u32 {
+    if (args.index < 4) and this.present and (this.kind == METADATA_HDR_MDCV) {
+        return this.xy[args.index]
+    }
+    return 0
+}
+
+// Candelas per square meter in unsigned 24.8 and 18.14, respectively.
+pub func metadata_reader.luminance_max() base.u32 {
+    return this.max_luminance
+}
+
+pub func metadata_reader.luminance_min() base.u32 {
+    return this.min_luminance
+}
+
+pri func metadata_reader.read_scalability!(src: roslice base.u8) base.status {
+    var value : base.u32
+    var i : base.u32[..= 255]
+    var j : base.u32[..= 7]
+    var count : base.u32[..= 7]
+    var packed : base.u64
+
+    this.mode = this.bits.read!(src: args.src, n: 8)
+    this.layers = 0
+    this.group_size = 0
+    this.ss_flags = 0
+    if this.mode <> 14 {
+        this.recognized = this.mode <= 28
+        return ok
+    }
+    value = this.bits.read!(src: args.src, n: 8)
+    this.layers = 1 + ((value >> 6) & 3)
+    this.ss_flags = (value >> 3) & 7  // Ignore reserved low three bits.
+    if (this.ss_flags & 4) <> 0 {
+        while (i < 4) and (i < this.layers) {
+            value = this.bits.wide!(src: args.src, n: 32)
+            this.dimensions[i] = value
+            i += 1
+        }
+    }
+    if (this.ss_flags & 2) <> 0 {
+        i = 0
+        while (i < 4) and (i < this.layers) {
+            value = this.bits.read!(src: args.src, n: 8)
+            this.ref_ids[i] = value
+            i += 1
+        }
+    }
+    if (this.ss_flags & 1) <> 0 {
+        value = this.bits.read!(src: args.src, n: 8)
+        this.group_size = value & 255
+        i = 0
+        while (i < 255) and (i < this.group_size) {
+            value = this.bits.read!(src: args.src, n: 8)
+            if this.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            if (i == 0) and (value >= 32) {  // First temporal_id must be zero.
+                return "#bad AV1 bitstream"
+            }
+            count = value & 7
+            packed = value as base.u64
+            j = 0
+            while (j < 7) and (j < count),
+                    inv i < 255, {
+                value = this.bits.read!(src: args.src, n: 8)
+                packed |= ((value & 255) as base.u64) << (8 + (8 * j))
+                j += 1
+            }
+            this.group[i] = packed
+            i += 1
+        }
+    }
+    return ok
+}
+
+pub func metadata_reader.scalability_mode() base.u32 {
+    return this.mode
+}
+
+// Only mode 14 carries a custom structure. Flags bits 2, 1, 0 indicate
+// dimensions, reference IDs and temporal groups, respectively. The caller
+// checks dimensions and dependencies against the actual coded sequence.
+pub func metadata_reader.scalability_flags() base.u32 {
+    return this.ss_flags
+}
+
+pub func metadata_reader.spatial_layers() base.u32 {
+    return this.layers
+}
+
+pub func metadata_reader.spatial_dimensions(index: base.u32) base.u32 {
+    if this.present and (this.kind == METADATA_SCALABILITY) and
+            ((this.ss_flags & 4) <> 0) and (args.index < this.layers) and (args.index < 4) {
+        return this.dimensions[args.index]  // Width high, height low.
+    }
+    return 0
+}
+
+pub func metadata_reader.spatial_ref_id(index: base.u32) base.u32 {
+    if this.present and (this.kind == METADATA_SCALABILITY) and
+            ((this.ss_flags & 2) <> 0) and (args.index < this.layers) and (args.index < 4) {
+        return this.ref_ids[args.index]
+    }
+    return 255
+}
+
+pub func metadata_reader.temporal_group_size() base.u32 {
+    return this.group_size
+}
+
+// The low byte contains temporal_id (bits 7..5), temporal and spatial
+// switching flags (4 and 3) and ref_cnt (2..0). The next ref_cnt bytes
+// hold temporal_group_ref_pic_diff in order, least significant first.
+pub func metadata_reader.temporal_group(index: base.u32) base.u64 {
+    if this.present and (this.kind == METADATA_SCALABILITY) and
+            (args.index < this.group_size) and (args.index < 255) {
+        return this.group[args.index]
+    }
+    return 0
+}
+
+// This reader reports only the timestamp fields actually present. AV1
+// clock reconstruction requires preceding timecodes and sequence timing.
+// The caller also checks n_frames against maxFps when timing info exists.
+pri func metadata_reader.read_timecode!(src: roslice base.u8) base.status {
+    var value : base.u32
+    var full : base.bool
+
+    value = this.bits.read!(src: args.src, n: 8)
+    this.counting = value >> 3
+    this.flags = value & 7
+    this.recognized = this.counting <= 6
+    full = (this.flags & 4) <> 0
+    this.frames = this.bits.read!(src: args.src, n: 9)
+    this.clock_fields = 0
+    this.ss = 0
+    this.mm = 0
+    this.hh = 0
+    value = 1
+    if not full {
+        value = this.bits.read!(src: args.src, n: 1)
+    }
+    if value <> 0 {
+        this.ss = this.bits.read!(src: args.src, n: 6)
+        this.clock_fields = 1
+        if not full {
+            value = this.bits.read!(src: args.src, n: 1)
+        }
+        if value <> 0 {
+            this.mm = this.bits.read!(src: args.src, n: 6)
+            this.clock_fields = 3
+            if not full {
+                value = this.bits.read!(src: args.src, n: 1)
+            }
+            if value <> 0 {
+                this.hh = this.bits.read!(src: args.src, n: 5)
+                this.clock_fields = 7
+            }
+        }
+    }
+    this.offset_bits = this.bits.read!(src: args.src, n: 5)
+    this.offset_value = this.bits.wide!(src: args.src, n: this.offset_bits & 31)
+    if this.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if (this.ss > 59) or (this.mm > 59) or (this.hh > 23) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pub func metadata_reader.counting_type() base.u32 {
+    return this.counting
+}
+
+// Bits 2, 1, 0 indicate full timestamp, discontinuity and dropped count.
+pub func metadata_reader.timecode_flags() base.u32 {
+    return this.flags
+}
+
+pub func metadata_reader.n_frames() base.u32 {
+    return this.frames
+}
+
+// Bits 2, 1, 0 indicate hours, minutes, seconds explicitly transmitted.
+pub func metadata_reader.timecode_fields() base.u32 {
+    return this.clock_fields
+}
+
+pub func metadata_reader.hours() base.u32 {
+    return this.hh
+}
+
+pub func metadata_reader.minutes() base.u32 {
+    return this.mm
+}
+
+pub func metadata_reader.seconds() base.u32 {
+    return this.ss
+}
+
+pub func metadata_reader.time_offset_length() base.u32 {
+    return this.offset_bits
+}
+
+// Raw f(time_offset_length), with zero inferred when absent.
+pub func metadata_reader.time_offset_value() base.u32 {
+    return this.offset_value
+}

@@ -1,0 +1,181 @@
+// AV1 v1.0.0 Errata 1, film_grain_params and load_grain_params.
+// A slot stores a complete, opaque snapshot. Only the seed is retained
+// from this frame when parameters are inherited from a reference.
+// Byte layout (little endian)
+//   0 apply, 1..2 seed, 3 from_luma, 4 scaling_minus_8, 5 lag,
+//   6 ar_shift_minus_6, 7 grain_shift, 8 overlap, 9 restricted,
+//   10..12 point counts, 13..20 U and V (mult, luma_mult, offset16), 21 matrix identity,
+//   24..107 (x,y) point pairs, 108..182 AR coefficient bytes.
+
+pub const GRAIN_PARAMS_BYTES : base.u64 = 192
+
+pri func frame_header.grain_points!(src: roslice base.u8, plane: base.u32[..= 2]) base.status {
+    var count : base.u32
+    var i : base.u32[..= 14]
+    var off : base.u32[..= 106]
+    var x : base.u32
+    var previous : base.u32
+    var value : base.u32
+
+    count = this.bits.read!(src: args.src, n: 4)
+    if (count > 14) or ((args.plane <> 0) and (count > 10)) {
+        return "#bad AV1 bitstream"
+    }
+    this.grain[10 + args.plane] = count as base.u8
+    while (i < 14) and (i < count) {
+        off = 24 + (args.plane * 28) + (i * 2)
+        x = this.bits.read!(src: args.src, n: 8)
+        this.grain[off] = (x & 255) as base.u8
+        value = this.bits.read!(src: args.src, n: 8)
+        this.grain[off + 1] = (value & 255) as base.u8
+        if this.bits.exhausted {
+            return "#truncated AV1 bitstream"
+        }
+        if (i <> 0) and (x <= previous) {
+            return "#bad AV1 bitstream"
+        }
+        previous = x
+        i += 1
+    }
+    return ok
+}
+
+pri func frame_header.parse_grain!(src: roslice base.u8, inter: base.bool, monochrome: base.bool,
+        present: base.bool) base.status {
+    var status : base.status
+    var value : base.u32
+    var lag : base.u32[..= 3]
+    var count : base.u32[..= 25]
+    var plane : base.u32[..= 3]
+    var i : base.u32[..= 25]
+    var off : base.u32[..= 17]
+    var params : slice base.u8
+
+    this.grain_ref = 8
+    params = this.grain[..]
+    if params.length() < GRAIN_PARAMS_BYTES {
+        return "#bad AV1 bitstream"
+    }
+    params[.. GRAIN_PARAMS_BYTES].bulk_memset!(byte_value: 0)
+    if not args.present {
+        return ok
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    if this.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if value == 0 {
+        return ok
+    }
+    this.grain[0] = 1
+    if this.matrix_identity {
+        this.grain[21] = 1
+    }
+    value = this.bits.read!(src: args.src, n: 16)
+    this.grain[1] = (value & 255) as base.u8
+    this.grain[2] = ((value >> 8) & 255) as base.u8
+    if args.inter {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value == 0 {
+            value = this.bits.read!(src: args.src, n: 3)
+            this.grain_ref = value & 7
+            if this.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            return ok
+        }
+    }
+    status = this.grain_points!(src: args.src, plane: 0)
+    if not status.is_ok() {
+        return status
+    }
+    if not args.monochrome {
+        value = this.bits.read!(src: args.src, n: 1)
+        this.grain[3] = (value & 255) as base.u8
+        // Only 4:2:0 requires a luma curve and matching chroma presence.
+        if (this.grain[3] == 0) and ((this.grain[10] <> 0) or (this.sub_y == 0)) {
+            status = this.grain_points!(src: args.src, plane: 1)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.grain_points!(src: args.src, plane: 2)
+            if not status.is_ok() {
+                return status
+            }
+            if (this.sub_y <> 0) and (((this.grain[11] == 0) and (this.grain[12] <> 0)) or
+                    ((this.grain[12] == 0) and (this.grain[11] <> 0))) {
+                return "#bad AV1 bitstream"
+            }
+        }
+    }
+    value = this.bits.read!(src: args.src, n: 2)
+    this.grain[4] = (value & 255) as base.u8
+    value = this.bits.read!(src: args.src, n: 2)
+    lag = value & 3
+    this.grain[5] = lag as base.u8
+    while plane < 3 {
+        if (this.grain[10 + plane] <> 0) or ((plane <> 0) and (this.grain[3] <> 0)) {
+            count = 2 * lag * (lag + 1)
+            if (plane <> 0) and (this.grain[10] <> 0) {
+                count += 1
+            }
+            i = 0
+            while (i < 25) and (i < count),
+                    inv plane < 3, {
+                value = this.bits.read!(src: args.src, n: 8)
+                this.grain[108 + (plane * 25) + i] = (value & 255) as base.u8
+                i += 1
+            }
+        }
+        plane += 1
+    }
+    value = this.bits.read!(src: args.src, n: 2)
+    this.grain[6] = (value & 255) as base.u8
+    value = this.bits.read!(src: args.src, n: 2)
+    this.grain[7] = (value & 255) as base.u8
+    plane = 1
+    while plane < 3 {
+        if this.grain[10 + plane] <> 0 {
+            off = 9 + (plane * 4)
+            value = this.bits.read!(src: args.src, n: 8)
+            this.grain[off] = (value & 255) as base.u8
+            value = this.bits.read!(src: args.src, n: 8)
+            this.grain[off + 1] = (value & 255) as base.u8
+            value = this.bits.read!(src: args.src, n: 9)
+            this.grain[off + 2] = (value & 255) as base.u8
+            this.grain[off + 3] = ((value >> 8) & 255) as base.u8
+        }
+        plane += 1
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    this.grain[8] = (value & 255) as base.u8
+    value = this.bits.read!(src: args.src, n: 1)
+    this.grain[9] = (value & 255) as base.u8
+    if this.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    return ok
+}
+
+pri func frame_prefix.restore_grain!() base.status {
+    var i : base.u32[..= 7]
+    var slot : base.u32[..= 7]
+
+    slot = this.frame.grain_ref & 7
+    while i < 7 {
+        if this.refs.reference_slot(reference: i) == slot {
+            this.frame.grain[0] = this.grain_banks[slot][0]
+            this.frame.grain[3 ..].copy_from_slice!(s: this.grain_banks[slot][3 ..])
+            return ok
+        }
+        i += 1
+    }
+    return "#bad AV1 bitstream"
+}
+
+// Capture at header commit, before later frame workers can recycle this reader.
+pub func frame_prefix.export_grain!(dst: slice base.u8) {
+    if this.parsed_header and (args.dst.length() >= GRAIN_PARAMS_BYTES) {
+        args.dst.copy_from_slice!(s: this.frame.grain[..])
+    }
+}

@@ -1,0 +1,175 @@
+// RFC 9639 §§6 to 9: the native FLAC stream around the frames. A caller reads
+// the file and hands each structure to the parser as a bounded slice: an
+// optional leading ID3v2 tag (which FFmpeg and other players skip), the fLaC
+// marker, every metadata block header, the SEEKTABLE's seek points, and
+// windows of frame data in which to look for a frame sync code. The frames
+// themselves go to decoder.decode!, which checks their headers and CRCs.
+
+pub struct stream_parser?(
+    blocks   : base.u64,
+    f_last   : base.bool,
+    f_type   : base.u32,
+    f_length : base.u32,
+    f_sample : base.u64,
+    f_offset : base.u64,
+    f_frames : base.u32,
+) + (
+    bits : bit_reader,
+)
+
+// The size of the ID3v2 tag (ID3v2.2 to 2.4) at the front of src, including
+// its header and any footer, or 0 when src does not start with one. src
+// should hold at least the tag's 10-byte header.
+pub func stream_parser.id3v2_size(src: roslice base.u8) base.u64 {
+    var p : roslice base.u8
+    var size : base.u64
+    if args.src.length() < 10 {
+        return 0
+    }
+    p = args.src[.. 10]
+    if (p[0] <> 'I') or (p[1] <> 'D') or (p[2] <> '3') or (p[3] < 2) or (p[3] > 4) or
+            (p[4] == 0xFF) or (((p[6] | p[7] | p[8] | p[9]) & 0x80) <> 0) {
+        return 0
+    }
+    size = ((p[6] as base.u64) << 21) | ((p[7] as base.u64) << 14) |
+            ((p[8] as base.u64) << 7) | (p[9] as base.u64)
+    size += 10
+    if (p[3] == 4) and ((p[5] & 0x10) <> 0) {
+        size += 10
+    }
+    return size
+}
+
+// Check the four-byte fLaC marker at the front of src and restart the
+// metadata block sequence.
+pub func stream_parser.marker!(src: roslice base.u8) base.status {
+    var p : roslice base.u8
+    this.blocks = 0
+    this.f_last = false
+    if args.src.length() < 4 {
+        return "#truncated FLAC data"
+    }
+    p = args.src[.. 4]
+    if (p[0] <> 'f') or (p[1] <> 'L') or (p[2] <> 'a') or (p[3] <> 'C') {
+        return "#invalid FLAC data"
+    }
+    return ok
+}
+
+// Parse the four-byte metadata block header at the front of src. The first
+// block must be STREAMINFO with its 34-byte payload, and no other block may
+// be STREAMINFO or use the forbidden type 127. No block may follow the last.
+pub func stream_parser.metadata_block_header!(src: roslice base.u8) base.status {
+    var raw : base.u64
+    var kind : base.u32
+    var length : base.u32
+    var last : base.bool
+    if this.f_last {
+        return "#invalid FLAC data"
+    }
+    if args.src.length() < 4 {
+        return "#truncated FLAC data"
+    }
+    this.bits.offset = 0
+    this.bits.short = 0
+    raw = this.bits.read!(src: args.src, width: 1)
+    last = raw <> 0
+    raw = this.bits.read!(src: args.src, width: 7)
+    kind = (raw & 127) as base.u32
+    raw = this.bits.read!(src: args.src, width: 24)
+    length = (raw & 0xFF_FFFF) as base.u32
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if (kind == 127) or ((this.blocks == 0) and ((kind <> 0) or (length <> 34))) or
+            ((this.blocks > 0) and (kind == 0)) {
+        return "#invalid FLAC data"
+    }
+    this.blocks ~sat+= 1
+    this.f_last = last
+    this.f_type = kind
+    this.f_length = length
+    return ok
+}
+
+// 1 when the block header just parsed has the last-metadata-block flag.
+pub func stream_parser.is_last_block() base.u32 {
+    if this.f_last {
+        return 1
+    }
+    return 0
+}
+
+// 0 STREAMINFO, 1 PADDING, 2 APPLICATION, 3 SEEKTABLE, 4 VORBIS_COMMENT,
+// 5 CUESHEET, 6 PICTURE, others reserved.
+pub func stream_parser.block_type() base.u32 {
+    return this.f_type
+}
+
+pub func stream_parser.block_length() base.u32 {
+    return this.f_length
+}
+
+// Parse the 18-byte seek point at the front of src: the target frame's first
+// sample number, its byte offset from the first frame header, and its
+// sample count. A placeholder point has the sample number 2^64 - 1.
+pub func stream_parser.seek_point!(src: roslice base.u8) base.status {
+    var high : base.u64
+    var low : base.u64
+    if args.src.length() < 18 {
+        return "#truncated FLAC data"
+    }
+    this.bits.offset = 0
+    this.bits.short = 0
+    high = this.bits.read!(src: args.src, width: 32)
+    low = this.bits.read!(src: args.src, width: 32)
+    this.f_sample = ((high & 0xFFFF_FFFF) << 32) | (low & 0xFFFF_FFFF)
+    high = this.bits.read!(src: args.src, width: 32)
+    low = this.bits.read!(src: args.src, width: 32)
+    this.f_offset = ((high & 0xFFFF_FFFF) << 32) | (low & 0xFFFF_FFFF)
+    low = this.bits.read!(src: args.src, width: 16)
+    this.f_frames = (low & 0xFFFF) as base.u32
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    return ok
+}
+
+pub func stream_parser.point_sample() base.u64 {
+    return this.f_sample
+}
+
+pub func stream_parser.point_offset() base.u64 {
+    return this.f_offset
+}
+
+pub func stream_parser.point_frames() base.u32 {
+    return this.f_frames
+}
+
+// 1 for a placeholder seek point.
+pub func stream_parser.point_is_placeholder() base.u32 {
+    if this.f_sample == 0xFFFF_FFFF_FFFF_FFFF {
+        return 1
+    }
+    return 0
+}
+
+// The offset in src of the first frame sync code, the 15 bits 0xFFF8 >> 1
+// followed by the blocking strategy bit, or src.length() when there is none.
+// A sync code can occur inside frame data too, so the decoder must confirm a
+// candidate.
+pub func stream_parser.find_sync(src: roslice base.u8) base.u64 {
+    var i : base.u64
+    var previous : base.u32
+    var c : base.u32
+    while i < args.src.length() {
+        c = args.src[i] as base.u32
+        if (previous == 0xFF) and ((c & 0xFE) == 0xF8) and (i > 0) {
+            return i - 1
+        }
+        previous = c
+        i ~sat+= 1
+    }
+    return args.src.length()
+}

@@ -1,0 +1,160 @@
+// Frame-level energy refinement, RFC 6716 section 4.3.2. These methods
+// advance the same range reader as allocation and shape decoding.
+
+pub status "#invalid CELT energy refinement"
+
+// For the 48 kHz CELT path, begin energy reconstruction after
+// allocation and consume the first set of raw fine bits before the PVQ.
+pub func celt_prefix.decode_fine_energy!(src: roslice base.u8, channels: base.u32) base.status {
+    var status   : base.status
+    var band     : base.u32
+    var channel  : base.u32
+    var channels : base.u32[..= 2]
+    var fine     : base.u32[..= 8]
+    var value    : base.u32
+    if (not this.alloc_done) or (this.energy_phase <> 0) {
+        return base."#bad call sequence"
+    }
+    if (args.src.length() > 1275) or (args.channels < 1) or (args.channels > 2) {
+        return "#invalid CELT energy refinement"
+    }
+    if ((8 * args.src.length()) <> (this.frame_bits as base.u64)) or
+            ((this.is_silence == 0) and (args.channels <> this.coarse_channels)) {
+        return "#invalid CELT energy refinement"
+    }
+    channels = args.channels
+    status = this.energy.reconstruct_coarse!(deltas: this.coarse_deltas[..] as ptr array[42] base.i32,
+            start_band: this.start_band, end_band: this.active_band_count(), channels: channels, lm: this.duration_index,
+            intra: this.uses_intra <> 0, silence: this.is_silence <> 0)
+    if not status.is_ok() {
+        return status
+    }
+    if this.is_silence == 0 {
+        band = this.start_band
+        while (band < 21) and (band < this.active_band_count()) {
+            fine = this.alloc_fine[band]
+            if (fine > 0) and ((this.entropy.tell() ~sat+ (channels * fine)) <= this.frame_bits) {
+                channel = 0
+                while (channel < channels) and (channel < 2),
+                        inv band < 21, {
+                    value = this.entropy.raw!(src: args.src, count: fine)
+                    status = this.energy.apply_fine!(band: band, channel: channel,
+                            bits: fine, value: value)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    channel += 1
+                }
+            }
+            band ~sat+= 1
+        }
+        if (this.entropy.failed() <> 0) or (this.entropy.tell() > this.frame_bits) {
+            return "#invalid CELT energy refinement"
+        }
+    }
+    this.energy_channels = channels
+    this.energy_phase = 1
+    return ok
+}
+
+// Consume final refinement only after the shape stage. CELT places the
+// reserved anti-collapse flag first, then one priority bit per channel in
+// eligible bands, priority 0 before 1, while one whole band fits the budget.
+pub func celt_prefix.decode_final_energy!(src: roslice base.u8) base.status {
+    var status   : base.status
+    var band     : base.u32
+    var channel  : base.u32
+    var channels : base.u32[..= 2]
+    var priority : base.u32
+    var fine     : base.u32[..= 8]
+    var value    : base.u32
+    var left     : base.u32
+    if this.energy_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    if args.src.length() > 1275 {
+        return "#invalid CELT energy refinement"
+    }
+    if (8 * args.src.length()) <> (this.frame_bits as base.u64) {
+        return "#invalid CELT energy refinement"
+    }
+    if this.is_silence == 0 {
+        if this.alloc_anti <> 0 {
+            value = this.entropy.raw!(src: args.src, count: 1)
+            this.energy_anti = value & 1
+        }
+        left = this.frame_bits ~sat- this.entropy.tell()
+        channels = this.energy_channels
+        while priority < 2 {
+            band = this.start_band
+            while (band < 21) and (band < this.active_band_count()) and (left >= channels) {
+                fine = this.alloc_fine[band]
+                if (fine < 8) and (this.alloc_prio[band] == priority) {
+                    channel = 0
+                    while (channel < channels) and (channel < 2),
+                            inv band < 21, {
+                        value = this.entropy.raw!(src: args.src, count: 1)
+                        status = this.energy.apply_priority!(band: band, channel: channel,
+                                fine_bits: fine, value: value)
+                        if not status.is_ok() {
+                            return status
+                        }
+                        channel += 1
+                    }
+                    left ~sat-= channels
+                }
+                band ~sat+= 1
+            }
+            priority ~sat+= 1
+        }
+        if (this.entropy.failed() <> 0) or (this.entropy.tell() > this.frame_bits) {
+            return "#invalid CELT energy refinement"
+        }
+    }
+    this.energy_phase = 3
+    return ok
+}
+
+pub func celt_prefix.anticollapse_on() base.u32 {
+    return this.energy_anti
+}
+
+pub func celt_prefix.band_energy_q24(band: base.u32, channel: base.u32) base.i32 {
+    return this.energy.energy_q24(band: args.band, channel: args.channel)
+}
+
+// Write one finalized channel's coefficients as i32 words for the IMDCT.
+// The shape stage owns the normalized source arrays.
+pub func celt_prefix.denormalize!(dst: slice base.u8, channel: base.u32) base.status {
+    var status : base.status
+    if this.energy_phase <> 3 {
+        return base."#bad call sequence"
+    }
+    if args.channel >= this.energy_channels {
+        return base."#bad argument"
+    }
+    if args.channel == 0 {
+        status = this.energy.denormalize!(normalized: this.shape_left[..] as ptr array[960] base.u32,
+                dst: args.dst, channel: 0, lm: this.duration_index)
+    } else {
+        status = this.energy.denormalize!(normalized: this.shape_right[..] as ptr array[960] base.u32,
+                dst: args.dst, channel: 1, lm: this.duration_index)
+    }
+    return status
+}
+
+// Call only once all steps using this frame's prediction have succeeded.
+pub func celt_prefix.commit_energy!() base.status {
+    var status : base.status
+    if this.energy_phase <> 3 {
+        return base."#bad call sequence"
+    }
+    status = this.energy.commit!()
+    if not status.is_ok() {
+        return status
+    }
+    this.shape_previous_range = this.entropy.final_range()
+    this.commit_anti_history!()
+    this.energy_phase = 4
+    return ok
+}

@@ -1,0 +1,781 @@
+// CAVLC slice data (clause 9.2): the bit reader for slice data, the
+// residual_block_cavlc syntax and the macroblock residual with CAVLC.
+//
+// The reader keeps up to 64 bits of the RBSP, left-aligned, in cv_buf, and
+// reads zeros past the end of the data. cv_bit counts the bits consumed from
+// the start of the RBSP; cv_end is the position of the rbsp_stop_one_bit.
+// Reading past it sets cabac_overrun, as CABAC does for its errors.
+
+// Starts reading the slice data at bit sh_data_bit.
+pri func decoder.cv_start!(src: roslice base.u8) {
+    var i : base.u64
+    var last : base.u32
+    var k : base.u32[..= 7]
+
+    this.cabac_overrun = false
+    this.cv_buf = 0
+    this.cv_n = 0
+    this.cv_next = this.sh_data_bit >> 3
+    this.cv_bit = this.sh_data_bit & 0xFFFF_FFFF_FFFF_FFF8
+    this.cv_fill!(src: args.src)
+    k = (this.sh_data_bit & 7) as base.u32
+    this.cv_skip!(n: k)
+    this.cv_need_run = true
+    this.cv_skip_left = 0
+
+    // The stop bit is the last 1 bit of the RBSP.
+    this.cv_end = 0
+    i = args.src.length()
+    while i > 0 {
+        i -= 1
+        if i < args.src.length() {
+            last = args.src[i] as base.u32
+            if last <> 0 {
+                this.cv_end = i ~mod* 8
+                k = 7
+                while (k > 0) and (((last >> (7 - k)) & 1) == 0) {
+                    k -= 1
+                }
+                this.cv_end ~mod+= k as base.u64
+                break
+            }
+        }
+    }
+}
+
+// Loads bytes until cv_buf holds at least 57 bits.
+pri func decoder.cv_fill!(src: roslice base.u8) {
+    var n : base.u32[..= 64]
+    var b : base.u64[..= 255]
+
+    n = this.cv_n
+    while n <= 56 {
+        b = 0
+        if this.cv_next < args.src.length() {
+            b = args.src[this.cv_next] as base.u64
+        }
+        this.cv_buf |= b << (56 - n)
+        n += 8
+        this.cv_next ~mod+= 1
+    }
+    this.cv_n = n
+}
+
+pri func decoder.cv_skip!(n: base.u32[..= 32]) {
+    var m : base.u32[..= 64]
+
+    m = this.cv_n
+    if m >= args.n {
+        this.cv_buf ~mod<<= args.n
+        this.cv_n = m - args.n
+        this.cv_bit ~mod+= args.n as base.u64
+    } else {
+        this.cabac_overrun = true
+    }
+}
+
+// u(n) for n in 0 ..= 25.
+pri func decoder.cv_bits!(src: roslice base.u8, n: base.u32[..= 25]) base.u32 {
+    var v : base.u32
+
+    if this.cv_n < 32 {
+        this.cv_fill!(src: args.src)
+    }
+    v = ((this.cv_buf >> 1) >> (63 - args.n)) as base.u32
+    this.cv_skip!(n: args.n)
+    return v
+}
+
+// The number of leading zero bits, at most 32, without consuming them. The
+// buffer must hold at least 32 bits.
+pri func decoder.cv_clz() base.u32[..= 32] {
+    var t : base.u32[..= 255]
+
+    t = ((this.cv_buf >> 56) & 0xFF) as base.u32
+    if t <> 0 {
+        return CLZ8[t]
+    }
+    t = ((this.cv_buf >> 48) & 0xFF) as base.u32
+    if t <> 0 {
+        return 8 + CLZ8[t]
+    }
+    t = ((this.cv_buf >> 40) & 0xFF) as base.u32
+    if t <> 0 {
+        return 16 + CLZ8[t]
+    }
+    t = ((this.cv_buf >> 32) & 0xFF) as base.u32
+    return 24 + CLZ8[t]
+}
+
+// ue(v) (clause 9.1). Values above 2**28 - 2 are invalid in slice data.
+pri func decoder.cv_ue!(src: roslice base.u8) base.u32 {
+    var lz : base.u32[..= 32]
+    var v : base.u32
+
+    if this.cv_n < 57 {
+        this.cv_fill!(src: args.src)
+    }
+    lz = this.cv_clz()
+    if lz > 28 {
+        this.cabac_overrun = true
+        return 0
+    }
+    this.cv_skip!(n: lz + 1)
+    v = ((this.cv_buf >> 1) >> (63 - lz)) as base.u32
+    this.cv_skip!(n: lz)
+    return (((1 as base.u32) << lz) - 1) + v
+}
+
+// se(v), as a two's complement value.
+pri func decoder.cv_se!(src: roslice base.u8) base.u32 {
+    var k : base.u32
+
+    k = this.cv_ue!(src: args.src)
+    if (k & 1) <> 0 {
+        return (k >> 1) + 1
+    }
+    return 0 ~mod- (k >> 1)
+}
+
+// Whether slice data remains before the rbsp_stop_one_bit.
+pri func decoder.cv_more() base.bool {
+    return this.cv_bit < this.cv_end
+}
+
+// Decodes one code of table t (see cavlc-tables.wuffs).
+pri func decoder.cv_vlc!(src: roslice base.u8, t: base.u32[..= 36]) base.u32[..= 255] {
+    var w : base.u32[..= 8]
+    var k : base.u32[..= 8]
+    var e : base.u32
+    var i : base.u32
+    var len : base.u32[..= 31]
+
+    if this.cv_n < 32 {
+        this.cv_fill!(src: args.src)
+    }
+    w = CAVLC_WIDTH[args.t]
+    i = CAVLC_BASE[args.t] + (((this.cv_buf >> 1) >> (63 - w)) as base.u32)
+    e = CAVLC_VLC[i.min(no_more_than: CAVLC_VLC_LAST)]
+    if (e >> 31) <> 0 {
+        this.cv_skip!(n: w)
+        k = ((e >> 16) & 7) + 1
+        i = (e & 0xFFFF) + (((this.cv_buf >> 1) >> (63 - k)) as base.u32)
+        e = CAVLC_VLC[i.min(no_more_than: CAVLC_VLC_LAST)]
+    }
+    len = (e >> 8) & 31
+    if (len == 0) or (len > 16) {
+        this.cabac_overrun = true
+        return 0
+    }
+    this.cv_skip!(n: len)
+    return e & 0xFF
+}
+
+// residual_block_cavlc (clause 7.3.5.3.2) without placing the levels: nc is
+// nC in 0 ..= 16, 17 for 4:2:0 chroma DC (nC = -1) or 18 for 4:2:2 chroma
+// DC (nC = -2), and maxc is maxNumCoeff. It leaves the levels in cv_lvl and
+// their positions, counted from startIdx, in cv_pos, and returns
+// TotalCoeff( coeff_token ).
+pri func decoder.cv_coeffs!(src: roslice base.u8, nc: base.u32[..= 18], maxc: base.u32[..= 16]) base.u32[..= 16] {
+    var sym : base.u32[..= 255]
+    var v : base.u32
+    var tc : base.u32[..= 16]
+    var t1 : base.u32[..= 3]
+    var suffix_len : base.u32[..= 6]
+    var i : base.u32[..= 16]
+    var prefix : base.u32[..= 32]
+    var size : base.u32[..= 29]
+    var code : base.u32
+    var absv : base.u32
+    var tz : base.u32[..= 255]
+    var zl : base.u32[..= 255]
+    var run : base.u32[..= 255]
+    var pos : base.u32
+    var zt : base.u32[..= 7]
+
+    if args.nc == 17 {
+        sym = this.cv_vlc!(src: args.src, t: 3)
+    } else if args.nc == 18 {
+        sym = this.cv_vlc!(src: args.src, t: 29)
+    } else if args.nc >= 8 {
+        v = this.cv_bits!(src: args.src, n: 6)
+        if v == 3 {
+            sym = 0
+        } else {
+            sym = ((((v >> 2) & 15) + 1) << 2) | (v & 3)
+        }
+    } else if args.nc >= 4 {
+        sym = this.cv_vlc!(src: args.src, t: 2)
+    } else if args.nc >= 2 {
+        sym = this.cv_vlc!(src: args.src, t: 1)
+    } else {
+        sym = this.cv_vlc!(src: args.src, t: 0)
+    }
+    v = sym >> 2
+    tc = v.min(no_more_than: 16)
+    t1 = sym & 3
+    if tc == 0 {
+        return 0
+    }
+    if tc > args.maxc {
+        this.cabac_overrun = true
+        return 0
+    }
+    if t1 > tc {
+        this.cabac_overrun = true
+        return 0
+    }
+
+    // Levels (clause 9.2.2), highest frequency first.
+    if (tc > 10) and (t1 < 3) {
+        suffix_len = 1
+    }
+    while (i < tc) and (i < 16) {
+        if i < t1 {
+            v = this.cv_bits!(src: args.src, n: 1)
+            this.cv_lvl[i] = 1 ~mod- ((v & 1) * 2)
+        } else {
+            if this.cv_n < 57 {
+                this.cv_fill!(src: args.src)
+            }
+            prefix = this.cv_clz()
+            if prefix > 28 {
+                this.cabac_overrun = true
+                return 0
+            }
+            this.cv_skip!(n: prefix + 1)
+            code = prefix.min(no_more_than: 15) << suffix_len
+            size = suffix_len
+            if (prefix == 14) and (suffix_len == 0) {
+                size = 4
+            } else if prefix >= 15 {
+                size = prefix - 3
+            }
+            if size > 0 {
+                code ~mod+= this.cv_bits!(src: args.src, n: size.min(no_more_than: 25))
+            }
+            if (prefix >= 15) and (suffix_len == 0) {
+                code ~mod+= 15
+            }
+            if prefix >= 16 {
+                code ~mod+= ((1 as base.u32) << (prefix - 3)) ~mod- 4096
+            }
+            if (i == t1) and (t1 < 3) {
+                code ~mod+= 2
+            }
+            absv = (code ~mod+ 2) >> 1
+            if (code & 1) == 0 {
+                this.cv_lvl[i] = absv
+            } else {
+                this.cv_lvl[i] = 0 ~mod- absv
+            }
+            if suffix_len == 0 {
+                suffix_len = 1
+            }
+            if suffix_len < 6 {
+                v = suffix_len ~mod- 1
+                if absv > ((3 as base.u32) << v.min(no_more_than: 5)) {
+                    suffix_len += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // total_zeros and run_before (clauses 9.2.3 and 9.2.4).
+    if tc < args.maxc {
+        if args.nc == 17 {
+            v = tc ~mod- 1
+            zt = v.min(no_more_than: 2)
+            tz = this.cv_vlc!(src: args.src, t: 19 + zt)
+        } else if args.nc == 18 {
+            v = tc ~mod- 1
+            zt = v.min(no_more_than: 6)
+            tz = this.cv_vlc!(src: args.src, t: 30 + zt)
+        } else {
+            tz = this.cv_vlc!(src: args.src, t: 3 + tc.min(no_more_than: 15))
+        }
+        if tz > (args.maxc ~mod- tc) {
+            this.cabac_overrun = true
+            return 0
+        }
+    }
+    zl = tz
+    pos = (tc + tz) ~mod- 1
+    i = 0
+    while (i < tc) and (i < 16) {
+        this.cv_pos[i] = (pos & 15) as base.u8
+        run = 0
+        if ((i + 1) < tc) and (zl > 0) {
+            v = zl ~mod- 1
+            zt = v.min(no_more_than: 6)
+            run = this.cv_vlc!(src: args.src, t: 22 + zt)
+            if run <= zl {
+                zl = (zl ~mod- run) & 0xFF
+            } else {
+                this.cabac_overrun = true
+                return 0
+            }
+        }
+        pos = pos ~mod- (run + 1)
+        i += 1
+    }
+    return tc
+}
+
+// nC (clause 9.2.1) for the luma 4x4 block at raster index r, or in 4:4:4
+// for the Cb or Cr block of plane cur_plane, from the same plane's blocks.
+pri func decoder.nc_luma(r: base.u32[..= 15]) base.u32[..= 16] {
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var na : base.u32[..= 16]
+    var nb : base.u32[..= 16]
+    var a : base.bool
+    var b : base.bool
+    var v : base.u32[..= 255]
+    var o : base.u32[..= 32]
+
+    o = 16 * this.cur_plane
+    bx = args.r & 3
+    by = args.r >> 2
+    if bx > 0 {
+        v = this.m_tc[o + ((args.r ~mod- 1) & 15)] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    } else if this.avail_a {
+        v = this.mi_tc[(this.idx_a * 48) + o + (by * 4) + 3] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    }
+    if by > 0 {
+        v = this.m_tc[o + ((args.r ~mod- 4) & 15)] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    } else if this.avail_b {
+        v = this.mi_tc[(this.idx_b * 48) + o + 12 + bx] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    }
+    if a and b {
+        return (na + nb + 1) >> 1
+    } else if a {
+        return na
+    }
+    return nb
+}
+
+// nC for chroma AC block k (raster in 2x2) of plane 0 (Cb) or 1 (Cr).
+pri func decoder.nc_chroma(plane: base.u32[..= 1], k: base.u32[..= 3]) base.u32[..= 16] {
+    var o : base.u32[..= 20]
+    var na : base.u32[..= 16]
+    var nb : base.u32[..= 16]
+    var a : base.bool
+    var b : base.bool
+    var v : base.u32[..= 255]
+
+    o = 16 + (args.plane * 4)
+    if (args.k & 1) <> 0 {
+        v = this.m_tc[o + ((args.k ~mod- 1) & 3)] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    } else if this.avail_a {
+        v = this.mi_tc[(this.idx_a * 48) + o + (args.k & 2) + 1] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    }
+    if (args.k & 2) <> 0 {
+        v = this.m_tc[o + ((args.k ~mod- 2) & 3)] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    } else if this.avail_b {
+        v = this.mi_tc[(this.idx_b * 48) + o + (args.k & 1) + 2] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    }
+    if a and b {
+        return (na + nb + 1) >> 1
+    } else if a {
+        return na
+    }
+    return nb
+}
+
+// nC for 4:2:2 chroma AC block k (chroma4x4BlkIdx, raster in 2×4) of plane
+// 0 (Cb) or 1 (Cr): the blocks to the left and above in the 8×16 plane.
+pri func decoder.nc_chroma422(plane: base.u32[..= 1], k: base.u32[..= 7]) base.u32[..= 16] {
+    var o : base.u32[..= 24]
+    var na : base.u32[..= 16]
+    var nb : base.u32[..= 16]
+    var a : base.bool
+    var b : base.bool
+    var v : base.u32[..= 255]
+
+    o = 16 + (args.plane * 8)
+    if (args.k & 1) <> 0 {
+        v = this.m_tc[o + ((args.k ~mod- 1) & 7)] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    } else if this.avail_a {
+        v = this.mi_tc[(this.idx_a * 48) + o + (args.k | 1)] as base.u32
+        na = v.min(no_more_than: 16)
+        a = true
+    }
+    if args.k >= 2 {
+        v = this.m_tc[o + (args.k - 2)] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    } else if this.avail_b {
+        v = this.mi_tc[(this.idx_b * 48) + o + 6 + (args.k & 1)] as base.u32
+        nb = v.min(no_more_than: 16)
+        b = true
+    }
+    if a and b {
+        return (na + nb + 1) >> 1
+    } else if a {
+        return na
+    }
+    return nb
+}
+
+// Scales the tc levels of the last cv_coeffs! call into coef at "at", as a
+// 4x4 block whose positions start at scan index "first". Returns bit 1 when
+// a coefficient other than the first in scan order is nonzero.
+pri func decoder.cv_put4!(tc: base.u32[..= 16], first: base.u32[..= 1], at: base.u32[..= 752], qp: base.u32[..= 87]) base.u32[..= 3] {
+    var i : base.u32[..= 16]
+    var zz : base.u32[..= 15]
+    var qm : base.u32[..= 5]
+    var q6 : base.u32[..= 14]
+    var ret : base.u32[..= 3]
+    var row : base.u32[..= 1136]
+
+    qm = QP_MOD6[args.qp]
+    q6 = QP_DIV6[args.qp]
+    row = this.ls4_row(at: args.at, qm: qm)
+    while (i < args.tc) and (i < 16) {
+        zz = ((this.cv_pos[i] as base.u32) + args.first) & 15
+        if this.m_lossless {
+            this.coef[args.at + ((this.scan4[zz] as base.u32) & 15)] = this.cv_lvl[i]
+        } else {
+            this.coef[args.at + ((this.scan4[zz] as base.u32) & 15)] = this.asr(
+                    x: ((this.cv_lvl[i] ~mod* this.ls4[row + zz]) ~mod<< q6) ~mod+ 8, s: 4)
+        }
+        ret |= 1
+        if zz > 0 {
+            ret = 3
+        }
+        i += 1
+    }
+    return ret
+}
+
+// Places the levels of 4x4 block i4 of an 8x8 block at coef[at ..]: level k
+// of the 4x4 block is at 8x8 scan position 4 * k + i4 (clause 7.3.5.3).
+pri func decoder.cv_put8!(tc: base.u32[..= 16], i4: base.u32[..= 3], at: base.u32[..= 704], qp: base.u32[..= 87]) base.u32[..= 3] {
+    var i : base.u32[..= 16]
+    var pos : base.u32[..= 63]
+    var qm : base.u32[..= 5]
+    var q6 : base.u32[..= 14]
+    var ret : base.u32[..= 3]
+    var row : base.u32[..= 4544]
+
+    qm = QP_MOD6[args.qp]
+    q6 = QP_DIV6[args.qp]
+    row = this.ls8_row(at: args.at, qm: qm)
+    while (i < args.tc) and (i < 16) {
+        pos = (((this.cv_pos[i] as base.u32) & 15) * 4) + args.i4
+        if this.m_lossless {
+            this.coef[args.at + ((this.scan8[pos] as base.u32) & 63)] = this.cv_lvl[i]
+        } else {
+            this.coef[args.at + ((this.scan8[pos] as base.u32) & 63)] = this.asr(
+                    x: ((this.cv_lvl[i] ~mod* this.ls8[row + pos]) ~mod<< q6) ~mod+ 32, s: 6)
+        }
+        ret |= 1
+        if pos > 0 {
+            ret = 3
+        }
+        i += 1
+    }
+    return ret
+}
+
+// residual( 0, 15 ) with CAVLC (clause 7.3.5.3) for 4:2:0, monochrome and
+// 4:4:4.
+pri func decoder.decode_residual_cavlc!(src: roslice base.u8) {
+    var tc : base.u32[..= 16]
+    var nc : base.u32[..= 16]
+    var z : base.u32[..= 16]
+    var k : base.u32[..= 4]
+    var res : base.u32[..= 3]
+    var plane : base.u32[..= 2]
+    var pp : base.u32[..= 3]
+    var bit : base.u32[..= 31]
+    var qpc : base.u32[..= 87]
+
+    this.decode_residual_cavlc_luma!(src: args.src, pl: 0)
+    if this.chroma_fmt == 3 {
+        // residual_luma() for Cb and then Cr, as in decode_residual!.
+        this.m_pcbf[0] = this.m_cbf
+        this.m_pcoded[0] = this.m_coded
+        this.m_pac[0] = this.m_ac
+        pp = 1
+        while pp < 3 {
+            this.cur_plane = pp
+            this.m_cbf = 0
+            this.m_coded = 0
+            this.m_ac = 0
+            this.decode_residual_cavlc_luma!(src: args.src, pl: pp)
+            this.m_pcbf[pp] = this.m_cbf
+            this.m_pcoded[pp] = this.m_coded
+            this.m_pac[pp] = this.m_ac
+            pp += 1
+        }
+        this.cur_plane = 0
+        this.m_cbf = this.m_pcbf[0]
+        this.m_coded = this.m_pcoded[0]
+        this.m_ac = this.m_pac[0]
+        return nothing
+    }
+
+    if (this.m_cbp >> 4) == 0 {
+        return nothing
+    }
+    if this.chroma_fmt == 2 {
+        this.decode_residual_cavlc_chroma422!(src: args.src)
+        return nothing
+    }
+    plane = 0
+    while plane < 2 {
+        tc = this.cv_coeffs!(src: args.src, nc: 17, maxc: 4)
+        if tc > 0 {
+            this.m_cbf |= (1 as base.u32) << (24 + plane)
+            z = 0
+            while (z < tc) and (z < 16),
+                    inv plane < 2,
+            {
+                this.dc_c[((plane * 4) + ((this.cv_pos[z] as base.u32) & 3)) & 7] = this.cv_lvl[z]
+                z += 1
+            }
+            this.m_dc_coded |= (1 as base.u32) << plane
+        }
+        plane += 1
+    }
+    if (this.m_cbp >> 4) == 2 {
+        plane = 0
+        while plane < 2 {
+            qpc = this.chroma_qp(plane: plane)
+            k = 0
+            while k < 4,
+                    inv plane < 2,
+            {
+                bit = 16 + (plane * 4) + k
+                nc = this.nc_chroma(plane: plane, k: k)
+                tc = this.cv_coeffs!(src: args.src, nc: nc, maxc: 15)
+                this.m_tc[bit] = tc as base.u8
+                if tc > 0 {
+                    res = this.cv_put4!(tc: tc, first: 1, at: 256 + (plane * 64) + (k * 16), qp: qpc)
+                    this.m_cbf |= (1 as base.u32) << bit
+                    this.m_coded |= (1 as base.u32) << bit
+                    this.m_ac |= (1 as base.u32) << bit
+                }
+                k += 1
+            }
+            plane += 1
+        }
+    }
+    if this.sh_sp and ((this.m_flags & F_INTRA) == 0) {
+        // SP inter macroblocks keep the chroma DC levels for sp_recon!.
+        return nothing
+    }
+    if (this.m_dc_coded & 1) <> 0 {
+        this.chroma_dc_transform!(plane: 0)
+    }
+    if (this.m_dc_coded & 2) <> 0 {
+        this.chroma_dc_transform!(plane: 1)
+    }
+}
+
+// The chroma DC and AC blocks of a 4:2:2 macroblock with CAVLC: per plane a
+// 2×4 DC block (nC = -2, maxNumCoeff 8, levels in the 4:2:2 chroma DC scan),
+// then eight AC blocks per plane in chroma4x4BlkIdx order.
+pri func decoder.decode_residual_cavlc_chroma422!(src: roslice base.u8) {
+    var tc : base.u32[..= 16]
+    var nc : base.u32[..= 16]
+    var z : base.u32[..= 16]
+    var k : base.u32[..= 8]
+    var res : base.u32[..= 3]
+    var plane : base.u32[..= 2]
+    var qpc : base.u32[..= 87]
+
+    while plane < 2 {
+        tc = this.cv_coeffs!(src: args.src, nc: 18, maxc: 8)
+        if tc > 0 {
+            this.m_cbf |= (1 as base.u32) << (24 + plane)
+            z = 0
+            while (z < tc) and (z < 16),
+                    inv plane < 2,
+            {
+                this.dc_c[((plane * 8) + ((this.cv_pos[z] as base.u32) & 7)) & 15] = this.cv_lvl[z]
+                z += 1
+            }
+            this.m_dc_coded |= (1 as base.u32) << plane
+        }
+        plane += 1
+    }
+    if (this.m_cbp >> 4) == 2 {
+        plane = 0
+        while plane < 2 {
+            qpc = this.chroma_qp(plane: plane)
+            k = 0
+            while k < 8,
+                    inv plane < 2,
+            {
+                nc = this.nc_chroma422(plane: plane, k: k)
+                tc = this.cv_coeffs!(src: args.src, nc: nc, maxc: 15)
+                this.m_tc[16 + (plane * 8) + k] = tc as base.u8
+                if tc > 0 {
+                    res = this.cv_put4!(tc: tc, first: 1, at: 256 + (plane * 256) + (k * 16), qp: qpc)
+                    this.m_pcbf[1 + plane] |= (1 as base.u32) << k
+                    this.m_pcoded[1 + plane] |= (1 as base.u32) << k
+                    this.m_pac[1 + plane] |= (1 as base.u32) << k
+                }
+                k += 1
+            }
+            plane += 1
+        }
+    }
+    if (this.m_dc_coded & 1) <> 0 {
+        this.chroma_dc_transform422!(plane: 0)
+    }
+    if (this.m_dc_coded & 2) <> 0 {
+        this.chroma_dc_transform422!(plane: 1)
+    }
+}
+
+// residual_luma() with CAVLC for plane pl: luma, or in 4:4:4 Cb or Cr. The
+// coefficients go to coef[256 * pl ..] and the TotalCoeff values to
+// m_tc[16 * pl ..]; cur_plane must equal pl.
+pri func decoder.decode_residual_cavlc_luma!(src: roslice base.u8, pl: base.u32[..= 2]) {
+    var tc : base.u32[..= 16]
+    var nc : base.u32[..= 16]
+    var maxc : base.u32[..= 16]
+    var first : base.u32[..= 1]
+    var z : base.u32[..= 16]
+    var r : base.u32[..= 15]
+    var i4 : base.u32[..= 4]
+    var b8 : base.u32[..= 3]
+    var sum : base.u32[..= 1]
+    var res : base.u32[..= 3]
+    var ac : base.u32[..= 3]
+    var q : base.u32[..= 87]
+    var co : base.u32[..= 512]
+    var to : base.u32[..= 32]
+
+    q = this.qp
+    if args.pl <> 0 {
+        q = this.chroma_qp(plane: args.pl >> 1)
+    }
+    co = 256 * args.pl
+    to = 16 * args.pl
+    maxc = 16
+    if this.m_kind == K_I16 {
+        nc = this.nc_luma(r: 0)
+        tc = this.cv_coeffs!(src: args.src, nc: nc, maxc: 16)
+        if tc > 0 {
+            this.m_cbf |= (1 as base.u32) << 26
+            z = 0
+            while (z < tc) and (z < 16) {
+                this.dc_y[(this.scan4[(this.cv_pos[z] as base.u32) & 15] as base.u32) & 15] = this.cv_lvl[z]
+                z += 1
+            }
+            this.luma_dc_transform!(q: q)
+        }
+        maxc = 15
+        first = 1
+    }
+    z = 0
+    if this.m_t8 {
+        while z < 4 {
+            if ((this.m_cbp >> z) & 1) <> 0 {
+                b8 = z & 3
+                sum = 0
+                ac = 0
+                i4 = 0
+                while i4 < 4,
+                        inv z < 4,
+                {
+                    r = BLK_Z_TO_RASTER[(b8 * 4) + i4]
+                    nc = this.nc_luma(r: r)
+                    tc = this.cv_coeffs!(src: args.src, nc: nc, maxc: 16)
+                    this.m_tc[to + r] = tc as base.u8
+                    if tc > 0 {
+                        res = this.cv_put8!(tc: tc, i4: i4 & 3, at: co + (b8 * 64), qp: q)
+                        ac |= res
+                        sum = 1
+                    }
+                    i4 += 1
+                }
+                if sum > 0 {
+                    r = (8 * (b8 >> 1)) + (2 * (b8 & 1))
+                    this.m_cbf |= (0x33 as base.u32) << r
+                    this.m_coded |= (0x33 as base.u32) << r
+                    if (ac & 2) <> 0 {
+                        this.m_ac |= (1 as base.u32) << r
+                    }
+                }
+            }
+            z += 1
+        }
+        z = 16
+    }
+    while z < 16 {
+        if ((this.m_cbp >> (z >> 2)) & 1) <> 0 {
+            r = BLK_Z_TO_RASTER[z]
+            nc = this.nc_luma(r: r)
+            tc = this.cv_coeffs!(src: args.src, nc: nc, maxc: maxc)
+            this.m_tc[to + r] = tc as base.u8
+            if tc > 0 {
+                res = this.cv_put4!(tc: tc, first: first, at: co + (r * 16), qp: q)
+                this.m_cbf |= (1 as base.u32) << r
+                this.m_coded |= (1 as base.u32) << r
+                if (res & 2) <> 0 {
+                    this.m_ac |= (1 as base.u32) << r
+                }
+            }
+        }
+        z += 1
+    }
+}
+
+// Ends a coded macroblock: sets m_end from more_rbsp_data() with CAVLC or
+// end_of_slice_flag with CABAC.
+pri func decoder.end_mb!(src: roslice base.u8) {
+    var b : base.u32[..= 1]
+
+    if this.cavlc {
+        this.cv_need_run = true
+        if this.cv_bit > this.cv_end {
+            this.cabac_overrun = true
+        }
+        this.m_end = not this.cv_more()
+        return nothing
+    }
+    if this.sh_mbaff and (this.m_bot == 0) {
+        this.m_end = false
+        return nothing
+    }
+    b = this.terminate!(src: args.src)
+    this.m_end = b <> 0
+}
+
+// I_PCM samples with CAVLC: pcm_alignment_zero_bits, then 384 bytes.
+pri func decoder.cv_pcm_start() base.u64 {
+    return (this.cv_bit ~mod+ 7) >> 3
+}
+
+pri func decoder.cv_restart!(src: roslice base.u8, pos: base.u64) {
+    this.cv_buf = 0
+    this.cv_n = 0
+    this.cv_next = args.pos
+    this.cv_bit = args.pos ~mod* 8
+    this.cv_fill!(src: args.src)
+}

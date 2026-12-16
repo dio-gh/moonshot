@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Follows FFmpeg's MPEG audio decoder (libavcodec/mpegaudiodec_template.c).
+// FFmpeg is copyright the FFmpeg developers and licensed under the GNU
+// LGPL 2.1 or later; see THIRD_PARTY_NOTICES.txt.
+// An MPEG-1, MPEG-2 and MPEG-2.5 Audio Layer III decoder (ISO/IEC 11172-3
+// and 13818-3) computing exactly what FFmpeg 9.0.1's fixed-point `mp3`
+// decoder computes (mpegaudiodec_template.c, mpegaudiodsp_template.c and
+// dct32_template.c), as mp3_reference.py models it. Samples are 32-bit
+// two's-complement values held in base.u32, and products are exact.
+//
+// That fixed-point pipeline runs with set_ffmpeg_rounding: samples are
+// truncated and the residual carries into the next sample, as FFmpeg's
+// fixed decoder does; that mode exists to verify the bitstream stages
+// against FFmpeg bit for bit. By default the arithmetic stages run in
+// precise.wuffs instead, and each output sample is the nearest S16 value
+// to the standard's exact result (mp3_ideal.py checks it per sample).
+
+pub status "#invalid MP3 frame header"
+pub status "#unsupported MPEG audio layer"
+pub status "#invalid MP3 side information"
+
+// The largest decode output: 1,152 samples of two channels, S16LE.
+pub const DECODER_DST_BYTES_MAX : base.u32 = 4608
+
+pub struct decoder?(
+    ffmpeg_rounding : base.bool,
+    // The default path's synthesis window: Table 3-B.3 as printed (nine
+    // decimals), or enwindow / 2^16 (set_window_dyadic, for comparisons).
+    window_dyadic : base.bool,
+    // The default path's signed 192-bit accumulator and 128-bit result.
+    acc0 : base.u64,
+    acc1 : base.u64,
+    acc2 : base.u64,
+    rh : base.u64,
+    rl : base.u64,
+    ratio_l : base.u64,
+    ratio_r : base.u64,
+    v_offset : array[2] base.u32,
+
+    // The frame header.
+    lsf : base.u32[..= 1],
+    sri : base.u32[..= 15],
+    mode : base.u32[..= 3],
+    mode_ext : base.u32[..= 3],
+    v_channels : base.u32[..= 2],
+    v_sample_rate : base.u32,
+    v_frame_size : base.u32,
+    granule_count : base.u32[..= 2],
+    error_protection : base.u32[..= 1],
+
+    reservoir_length : base.u32,
+    data_length : base.u32,
+    pos : base.u32,
+    dither : base.u64,
+    synth_offset : array[2] base.u32,
+
+    // The first frame's tags (stream.wuffs).
+    f_skip_frame : base.bool,
+    f_start_skip : base.u32,
+    f_frames : base.u32,
+    f_end_pad : base.u32,
+    f_samples : base.u32,
+) + (
+    reservoir : array[1024] base.u8,
+    // The bit reservoir, then this frame's main data.
+    data : array[4096] base.u8,
+
+    // Side information per granule, at [channel * 2 + granule].
+    part2_3_length : array[4] base.u32,
+    big_values : array[4] base.u32,
+    global_gain : array[4] base.u32,
+    scalefac_compress : array[4] base.u32,
+    block_type : array[4] base.u32,
+    switch_point : array[4] base.u32,
+    table_select : array[16] base.u32,
+    subblock_gain : array[16] base.u32,
+    region_size : array[16] base.u32,
+    preflag : array[4] base.u32,
+    scalefac_scale : array[4] base.u32,
+    count1table_select : array[4] base.u32,
+    scfsi : array[4] base.u32,
+    short_start : array[4] base.u32,
+    long_end : array[4] base.u32,
+    scale_factors : array[256] base.u32,
+
+    // Exponents plus 16, per spectral line.
+    exponents : array[1024] base.u32,
+    // The granule's spectrum per channel, at [channel * 1024 + line].
+    hybrid : array[2048] base.u32,
+    // Subband samples, at [channel * 2048 + time * 32 + subband].
+    sb_samples : array[4096] base.u32,
+    // IMDCT overlap, at [channel * 1024 + subband * 18 + i].
+    mdct_buf : array[2048] base.u32,
+    synth_buf : array[2048] base.u32,
+    tmp : array[64] base.u32,
+    scratch : array[256] base.u32,
+    in36 : array[32] base.u32,
+    t36 : array[32] base.u32,
+    dct : array[32] base.u32,
+    out12 : array[16] base.u32,
+
+    // The default path (precise.wuffs): signed 128-bit values, as high and
+    // low words, holding the value times 2^40 in S16 steps.
+    wide : wide_math,
+    // The granule's spectrum per channel, at [channel * 1024 + line].
+    xr_hi : array[2048] base.u64,
+    xr_lo : array[2048] base.u64,
+    scratch_hi : array[256] base.u64,
+    scratch_lo : array[256] base.u64,
+    // IMDCT overlap, at [channel * 1024 + subband * 18 + i].
+    overlap_hi : array[2048] base.u64,
+    overlap_lo : array[2048] base.u64,
+    // Subband samples, at [channel * 2048 + slot * 32 + subband].
+    sbs_hi : array[4096] base.u64,
+    sbs_lo : array[4096] base.u64,
+    // The synthesis vector V, 16 slots of 64 per channel, from v_offset.
+    vbuf_hi : array[2048] base.u64,
+    vbuf_lo : array[2048] base.u64,
+    xsum_hi : array[32] base.u64,
+    xsum_lo : array[32] base.u64,
+    zz_hi : array[64] base.u64,
+    zz_lo : array[64] base.u64,
+)
+
+pub func decoder.set_ffmpeg_rounding!(enable: base.bool) {
+    this.ffmpeg_rounding = args.enable
+}
+
+pub func decoder.set_window_dyadic!(enable: base.bool) {
+    this.window_dyadic = args.enable
+}
+
+// Forget the reservoir and filter state, as FFmpeg's flush does.
+pub func decoder.flush!() {
+    var i : base.u32
+
+    this.reservoir_length = 0
+    this.dither = 0
+    this.synth_offset[0] = 0
+    this.synth_offset[1] = 0
+    i = 0
+    while i < 2048 {
+        this.mdct_buf[i] = 0
+        this.synth_buf[i] = 0
+        this.overlap_hi[i] = 0
+        this.overlap_lo[i] = 0
+        this.vbuf_hi[i] = 0
+        this.vbuf_lo[i] = 0
+        i += 1
+    }
+    this.v_offset[0] = 0
+    this.v_offset[1] = 0
+}
+
+// After decode: the channel count (1 or 2), the sampling frequency, the
+// samples per channel and the frame length in bytes.
+pub func decoder.channels() base.u32 {
+    return this.v_channels
+}
+
+pub func decoder.sample_rate() base.u32 {
+    return this.v_sample_rate
+}
+
+pub func decoder.samples() base.u32 {
+    return this.granule_count * 576
+}
+
+pub func decoder.frame_size() base.u32 {
+    return this.v_frame_size
+}
+
+// The length in bytes of the frame a 32-bit header starts, or 0 when the
+// header is invalid or free-format (ff_mpa_check_header and
+// avpriv_mpegaudio_decode_header). Layers I and II are measured too.
+pub func decoder.header_frame_size(header: base.u32) base.u32 {
+    var lsf : base.u32[..= 1]
+    var mpeg25 : base.u32[..= 1]
+    var layer : base.u32[..= 3]
+    var rate : base.u64[..= 48000]
+    var bitrate : base.u64[..= 0xFFFF]
+    var padding : base.u64[..= 1]
+    var size : base.u64
+
+    if ((args.header & 0xFFE0_0000) <> 0xFFE0_0000) or
+            ((args.header & 0x18_0000) == 0x8_0000) or
+            ((args.header & 0x6_0000) == 0) or
+            ((args.header & 0xF000) == 0xF000) or
+            ((args.header & 0xC00) == 0xC00) or
+            ((args.header & 0xF000) == 0) {
+        return 0
+    }
+    if (args.header & 0x10_0000) <> 0 {
+        lsf = 1
+        if (args.header & 0x8_0000) <> 0 {
+            lsf = 0
+        }
+    } else {
+        lsf = 1
+        mpeg25 = 1
+    }
+    // Layer I is 3, II is 2 and III is 1 in the header's two bits.
+    layer = 3
+    if ((args.header >> 17) & 3) == 3 {
+        layer = 1
+    } else if ((args.header >> 17) & 3) == 2 {
+        layer = 2
+    }
+    rate = 44100
+    if ((args.header >> 10) & 3) == 1 {
+        rate = 48000
+    } else if ((args.header >> 10) & 3) == 2 {
+        rate = 32000
+    }
+    rate = rate >> (lsf + mpeg25)
+    padding = ((args.header >> 9) & 1) as base.u64
+    bitrate = MP3_BITRATE_TAB[(((lsf * 45) ~mod+ ((layer ~mod- 1) ~mod* 15)) ~mod+ ((args.header >> 12) & 15)) & 127] as base.u64
+    if rate < 8000 {
+        return 0
+    }
+    if layer == 1 {
+        size = (((bitrate * 12000) / rate) + padding) * 4
+    } else if layer == 2 {
+        size = ((bitrate * 144000) / rate) + padding
+    } else {
+        size = ((bitrate * 144000) / (rate << lsf)) + padding
+    }
+    return (size & 0xFFFF) as base.u32
+}
+
+// The sampling frequency of the frame a header starts, or 0.
+pub func decoder.header_sample_rate(header: base.u32) base.u32 {
+    var rate : base.u32
+
+    if this.header_frame_size(header: args.header) == 0 {
+        return 0
+    }
+    rate = 44100
+    if ((args.header >> 10) & 3) == 1 {
+        rate = 48000
+    } else if ((args.header >> 10) & 3) == 2 {
+        rate = 32000
+    }
+    if (args.header & 0x10_0000) == 0 {
+        return rate >> 2
+    } else if (args.header & 0x8_0000) == 0 {
+        return rate >> 1
+    }
+    return rate
+}
+
+// The samples per channel of the frame a header starts (1,152 or 576 for
+// Layer III, 1,152 for Layer II, 384 for Layer I), or 0.
+pub func decoder.header_samples(header: base.u32) base.u32 {
+    var layer : base.u32
+
+    if this.header_frame_size(header: args.header) == 0 {
+        return 0
+    }
+    layer = 4 - ((args.header >> 17) & 3)
+    if layer == 1 {
+        return 384
+    } else if (layer == 3) and ((args.header & 0x18_0000) <> 0x18_0000) {
+        return 576
+    }
+    return 1152
+}
+
+// ---------------------------------------------------------------- Bits
+
+pri func decoder.get_bits!(n: base.u32[..= 32]) base.u32 {
+    var v : base.u32
+    var i : base.u32
+    var byte : base.u32
+    var bit : base.u32
+
+    while i < args.n {
+        byte = this.pos >> 3
+        bit = 0
+        if byte < this.data_length {
+            bit = ((this.data[byte & 4095] as base.u32) >> (7 - (this.pos & 7))) & 1
+        }
+        v = (v ~mod<< 1) | bit
+        this.pos ~mod+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+// A Huffman symbol from the tree at root; an invalid code reads as 0.
+pri func decoder.get_vlc!(root: base.u32) base.u32 {
+    var n : base.u32
+    var e : base.u32
+    var depth : base.u32
+    var bit : base.u32
+
+    n = args.root
+    while depth < 24 {
+        bit = this.get_bits!(n: 1)
+        e = MP3_HUFF_NODES[(n ~mod+ bit) & 4095] as base.u32
+        if (e & 0x8000) <> 0 {
+            if e == 0xFFFF {
+                return 0
+            }
+            return e & 0x7FFF
+        }
+        n = e
+        depth += 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- Arithmetic
+
+pri func decoder.sx(a: base.u32) base.u64 {
+    if (args.a >> 31) <> 0 {
+        return (args.a as base.u64) | 0xFFFF_FFFF_0000_0000
+    }
+    return args.a as base.u64
+}
+
+// FFmpeg's MULH: the high 32 bits of the signed 64-bit product.
+pri func decoder.mulh(a: base.u32, b: base.u32) base.u32 {
+    return (((this.sx(a: args.a) ~mod* this.sx(a: args.b)) >> 32) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func decoder.mulh3(x: base.u32, y: base.u32, s: base.u32) base.u32 {
+    return this.mulh(a: args.x ~mod* args.s, b: args.y)
+}
+
+// FFmpeg's MULL with a shift of FRAC_BITS (23).
+pri func decoder.mull23(a: base.u32, b: base.u32) base.u32 {
+    return (((this.sx(a: args.a) ~mod* this.sx(a: args.b)) >> 23) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func decoder.sar(a: base.u32, n: base.u32[..= 31]) base.u32 {
+    var util : base.utility
+    return util.sign_extend_rshift_u32(a: args.a, n: args.n)
+}
+
+pri func decoder.neg(a: base.u32) base.u32 {
+    return (0 as base.u32) ~mod- args.a
+}

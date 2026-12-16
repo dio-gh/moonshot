@@ -1,0 +1,373 @@
+// CDEF direction selection and bounded block filtering, AV1 §§7.15.1–3.
+
+pub status "#short AV1 CDEF input"
+pub status "#short AV1 CDEF output"
+
+// A line of length n has weight 840 / n. Only the diagonal,
+// half-slope and axial shapes differ. Zero weights pad to 15 lines.
+pri const CDEF_LINE_WEIGHTS : roarray[4] roarray[15] base.u32[..= 840] = [
+    [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840],
+    [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0],
+    [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0],
+    [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0],
+]
+
+pri func cdef_filter.choose_kernels!() {
+    choose direction_costs = [direction_costs_x86_sse42]
+    choose filter_wide = [filter_square_x86_sse42]
+    choose filter_inner8 = [filter_inner8_x86_avx2]
+    choose filter_inner12 = [filter_inner12_x86_sse42]
+    this.kernels_chosen = true
+}
+
+pub func cdef_filter.direction() base.u32 {
+    return this.best_direction
+}
+
+pub func cdef_filter.variance() base.u32 {
+    return this.directional_variance
+}
+
+// Analyse a complete 8x8 luma block in the pre-CDEF plane. The region may
+// include physically padded rows and columns beyond the visible dimensions.
+pub func cdef_filter.find_direction!(src: roslice base.u8, width: base.u32, height: base.u32,
+        stride: base.u32, x: base.u32, y: base.u32, bit_depth: base.u32) base.status {
+    var byte_shift : base.u32[..= 1]
+    var start : base.u64
+
+    if (args.width > 65536) or (args.height > 65536) or (args.stride < args.width) or
+            ((args.width ~sat- args.x) < 8) or ((args.height ~sat- args.y) < 8) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    if args.bit_depth > 8 {
+        byte_shift = 1
+    }
+    if this.region_size(width: args.width, height: args.height, stride: args.stride,
+            byte_shift: byte_shift) > args.src.length() {
+        return "#short AV1 CDEF input"
+    }
+    start = ((((args.y & 65535) as base.u64) * (args.stride as base.u64)) +
+            (args.x as base.u64)) << byte_shift
+    if start > args.src.length() {
+        return "#short AV1 CDEF input"
+    }
+    if not this.kernels_chosen {
+        this.choose_kernels!()
+    }
+    this.select_direction!(src: args.src[start ..], stride: args.stride, byte_shift: byte_shift, twelve: args.bit_depth == 12)
+    return ok
+}
+
+// True if all 64 stored samples are identical. In ten-bit planes
+// reject dirty upper bits so a skipped store cannot preserve them.
+pri func cdef_filter.uniform_square(src: roslice base.u8, stride: base.u32,
+        byte_shift: base.u32[..= 1]) base.bool {
+    var at : base.u64
+    var first : base.u64
+    var end : base.u64
+    var diff : base.u64
+    var row : base.u32[..= 8]
+
+    if args.src.length() < 8 {
+        return false
+    }
+    first = args.src.peek_u64le()
+    if args.byte_shift == 0 {
+        if first <> ((first & 255) * 0x0101_0101_0101_0101) {
+            return false
+        }
+        // Each read covers exactly one 8-sample row. Accumulate all
+        // changes after the first row without a branch on each one.
+        row = 1
+        while row < 8 {
+            at = (row as base.u64) * (args.stride as base.u64)
+            end = at + 8
+            if (at > end) or (end > args.src.length()) {
+                return false
+            }
+            if args.src[at .. end].length() < 8 {
+                return false
+            }
+            diff |= args.src[at .. end].peek_u64le() ^ first
+            row += 1
+        }
+        return diff == 0
+    } else {
+        if first <> ((first & 1023) * 0x0001_0001_0001_0001) {
+            return false
+        }
+        while row < 8 {
+            at = (2 * (row as base.u64)) * (args.stride as base.u64)
+            if at > args.src.length() {
+                return false
+            }
+            if args.src[at ..].length() < 16 {
+                return false
+            }
+            if (args.src[at ..].peek_u64le() <> first) or (args.src[at ..][8 .. 16].peek_u64le() <> first) {
+                return false
+            }
+            row += 1
+        }
+    }
+    return true
+}
+
+// After the plane and 8x8 extent checks the scheduler can reuse the same
+// selection without rechecking the complete source length per block.
+pri func cdef_filter.select_direction!(src: roslice base.u8, stride: base.u32,
+        byte_shift: base.u32[..= 1], twelve: base.bool) {
+    var costs : array[8] base.u32
+    var dir : base.u32[..= 8]
+    var best_dir : base.u32[..= 7]
+    var best_cost : base.u32
+
+    // A flat luma block ties all eight costs and has zero variance.
+    if this.uniform_square(src: args.src, stride: args.stride, byte_shift: args.byte_shift) {
+        this.best_direction = 0
+        this.directional_variance = 0
+        return nothing
+    }
+    this.direction_costs!(costs: costs[..] as ptr array[8] base.u32, src: args.src,
+            stride: args.stride, byte_shift: args.byte_shift, twelve: args.twelve)
+    while dir < 8 {
+        if costs[dir] > best_cost {
+            best_dir = dir
+            best_cost = costs[dir]
+        }
+        dir += 1
+    }
+    this.best_direction = best_dir
+    this.directional_variance = (best_cost ~sat- costs[(best_dir + 4) & 7]) >> 10
+}
+
+// Centre at 128 and accumulate all projections in one pass. Each line
+// sum is in [-1024, 1016]. Modular addition and squaring give the exact
+// unsigned square, and each cost is at most 64 * 128 * 128 * 840.
+pri func cdef_filter.direction_costs!(costs: ptr array[8] base.u32, src: roslice base.u8,
+        stride: base.u32, byte_shift: base.u32[..= 1], twelve: base.bool),
+        choosy,
+{
+    var sums : array[8] array[15] base.u32
+    var x : base.u32[..= 8]
+    var y : base.u32[..= 8]
+    var value : base.u32
+    var dir : base.u32[..= 8]
+    var line : base.u32[..= 15]
+    var cost : base.u32
+    var coeff_shift : base.u32[..= 4]
+
+    coeff_shift = args.byte_shift << 1
+    if args.twelve {
+        coeff_shift = 4
+    }
+    while y < 8 {
+        x = 0
+        while x < 8, inv y < 8, {
+            value = this.sample_at(src: args.src, stride: args.stride, x: x, y: y, byte_shift: args.byte_shift, twelve: args.twelve)
+            value = (value >> coeff_shift) ~mod- 128
+            sums[0][y + x] ~mod+= value
+            sums[1][y + (x >> 1)] ~mod+= value
+            sums[2][y] ~mod+= value
+            sums[3][(3 + y) - (x >> 1)] ~mod+= value
+            sums[4][(7 + y) - x] ~mod+= value
+            sums[5][(3 + x) - (y >> 1)] ~mod+= value
+            sums[6][x] ~mod+= value
+            sums[7][(y >> 1) + x] ~mod+= value
+            x += 1
+        }
+        y += 1
+    }
+    while dir < 8 {
+        cost = 0
+        line = 0
+        while line < 15, inv dir < 8, {
+            value = sums[dir][line]
+            cost ~mod+= (value ~mod* value) ~mod* CDEF_LINE_WEIGHTS[dir & 3][line]
+            line += 1
+        }
+        args.costs[dir] = cost
+        dir += 1
+    }
+}
+
+// Effective luma primary strength before filtering. The direction is
+// selected from the signalled strength before this variance adjustment.
+pub func cdef_filter.adjusted_luma_primary(primary: base.u32, variance: base.u32,
+        bit_depth: base.u32) base.u32 {
+    var scaled : base.u32[..= 240]
+    var variance_bits : base.u32
+    var strength_log : base.u32[..= 12]
+
+    if (args.primary > 15) or (args.variance == 0) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return 0
+    }
+    scaled = args.primary & 15
+    if args.bit_depth > 8 {
+        if args.bit_depth == 12 {
+            scaled <<= 4
+        } else {
+            scaled <<= 2
+        }
+    }
+    variance_bits = args.variance >> 6
+    if variance_bits < 64 {
+        strength_log = CDEF_LOG2[variance_bits]
+    } else if variance_bits < 4096 {
+        strength_log = 6 + CDEF_LOG2[(variance_bits >> 6) & 63]
+    } else {
+        strength_log = 12
+    }
+    return ((scaled * (4 + strength_log)) + 8) >> 4
+}
+
+// Filter a cropped block of at most 8x8 samples from the pre-CDEF region.
+// The region, including permitted halos, is read-only for a full plane pass.
+// The caller passes luma- or chroma-adjusted strengths and direction. The
+// block is staged before writing tightly packed output bytes to dst.
+pub func cdef_filter.filter_block!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        block_width: base.u32, block_height: base.u32, bit_depth: base.u32,
+        direction: base.u32, primary: base.u32, secondary: base.u32, damping: base.u32) base.status {
+    var byte_shift : base.u32[..= 1]
+    var coeff_shift : base.u32[..= 4]
+    var count : base.u32[..= 64]
+    var size : base.u64[..= 128]
+    var w : base.u32[..= 8]
+    var h : base.u32[..= 8]
+    var row : base.u32[..= 8]
+    var col : base.u32[..= 8]
+    var primary : base.u32[..= 240]
+    var secondary : base.u32[..= 240]
+    var primary_shift : base.u32[..= 10]
+    var secondary_shift : base.u32[..= 10]
+    var parity : base.u32[..= 1]
+    var at : base.u32
+    var pixel : base.u32
+    var block : array[128] base.u8
+    var filtered : base.bool
+
+    if (args.width > 65536) or (args.height > 65536) or (args.stride < args.width) or
+            (args.block_width == 0) or (args.block_height == 0) or (args.block_width > 8) or
+            (args.block_height > 8) or ((args.width ~sat- args.x) < args.block_width) or
+            ((args.height ~sat- args.y) < args.block_height) or (args.direction > 7) or
+            ((args.damping > 8) and ((args.bit_depth <> 12) or (args.damping > 10))) or ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    if args.bit_depth > 8 {
+        byte_shift = 1
+        coeff_shift = 2
+        if args.bit_depth == 12 {
+            coeff_shift = 4
+        }
+    }
+    if (args.primary > ((15 as base.u32) << coeff_shift)) or
+            (args.secondary > ((4 as base.u32) << coeff_shift)) {
+        return base."#bad argument"
+    }
+    if this.region_size(width: args.width, height: args.height, stride: args.stride,
+            byte_shift: byte_shift) > args.src.length() {
+        return "#short AV1 CDEF input"
+    }
+    w = args.block_width.min(no_more_than: 8)
+    h = args.block_height.min(no_more_than: 8)
+    count = w * h
+    size = (count as base.u64) << byte_shift
+    if size > args.dst.length() {
+        return "#short AV1 CDEF output"
+    }
+    primary = args.primary.min(no_more_than: 240)
+    secondary = args.secondary & 127
+    parity = (primary >> coeff_shift) & 1
+    primary_shift = this.constraint_shift(strength: primary, damping: args.damping)
+    secondary_shift = this.constraint_shift(strength: secondary, damping: args.damping)
+    if (w == h) and ((w == 8) or (w == 4)) {
+        if not this.kernels_chosen {
+            this.choose_kernels!()
+        }
+        if args.bit_depth == 12 {
+            filtered = this.filter_inner12!(dst: block[..], src: args.src,
+                    width: args.width, height: args.height, stride: args.stride, x: args.x, y: args.y,
+                    pitch_out: w << 1, wide: w == 8, direction: args.direction & 7, primary: primary,
+                    secondary: secondary.min(no_more_than: 64), primary_shift: primary_shift, secondary_shift: secondary_shift)
+        } else {
+            filtered = this.filter_square!(dst: block[..], src: args.src,
+                    width: args.width, height: args.height, stride: args.stride, x: args.x, y: args.y,
+                    pitch_out: w << byte_shift, wide: w == 8, byte_shift: byte_shift, direction: args.direction & 7,
+                    parity: parity, primary: primary.min(no_more_than: 60), secondary: secondary.min(no_more_than: 60),
+                    primary_shift: primary_shift.min(no_more_than: 8), secondary_shift: secondary_shift.min(no_more_than: 8))
+        }
+        if filtered {
+            args.dst[.. size].copy_from_slice!(s: block[.. size])
+            return ok
+        }
+    }
+    while (row < 8) and (row < h), inv size <= args.dst.length(), {
+        col = 0
+        while (col < 8) and (col < w),
+                inv row < 8, inv size <= args.dst.length(), {
+            pixel = this.filter_sample(src: args.src, width: args.width, height: args.height,
+                    stride: args.stride, x: args.x ~sat+ col, y: args.y ~sat+ row,
+                    byte_shift: byte_shift, twelve: args.bit_depth == 12, direction: args.direction & 7, parity: parity,
+                    primary: primary, secondary: secondary, primary_shift: primary_shift,
+                    secondary_shift: secondary_shift)
+            at = ((w * row) + col) << byte_shift
+            block[at & 127] = (pixel & 255) as base.u8
+            if byte_shift <> 0 {
+                block[(at + 1) & 127] = ((pixel >> 8) & 255) as base.u8
+            }
+            col += 1
+        }
+        row += 1
+    }
+    args.dst[.. size].copy_from_slice!(s: block[.. size])
+    return ok
+}
+
+// A false result selects the general cropped-block path above.
+pri func cdef_filter.filter_square!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        pitch_out: base.u32[..= 65536], wide: base.bool, byte_shift: base.u32[..= 1], direction: base.u32[..= 7],
+        parity: base.u32[..= 1], primary: base.u32[..= 60], secondary: base.u32[..= 60],
+        primary_shift: base.u32[..= 8], secondary_shift: base.u32[..= 8]) base.bool {
+    var side : base.u32[..= 10]
+    var pos : base.u64
+    var result : base.bool
+
+    side = 6
+    if args.wide {
+        side = 10
+    }
+    if (args.byte_shift == 0) and (args.x >= 2) and (args.y >= 2) and
+            ((args.width ~sat- args.x) >= side) and ((args.height ~sat- args.y) >= side) {
+        pos = ((((args.y ~sat- 2) & 65535) as base.u64) * (args.stride as base.u64)) +
+                ((args.x ~sat- 2) as base.u64)
+        if pos > args.src.length() {
+            return false
+        }
+        result = this.filter_inner8!(dst: args.dst, src: args.src[pos ..], stride: args.stride,
+                pitch_out: args.pitch_out, wide: args.wide, direction: args.direction, parity: args.parity,
+                primary: args.primary, secondary: args.secondary, primary_shift: args.primary_shift,
+                secondary_shift: args.secondary_shift)
+        if result {
+            return true
+        }
+    }
+    result = this.filter_wide!(dst: args.dst, src: args.src, width: args.width, height: args.height,
+            stride: args.stride, x: args.x, y: args.y, pitch_out: args.pitch_out, wide: args.wide,
+            byte_shift: args.byte_shift, direction: args.direction, parity: args.parity, primary: args.primary,
+            secondary: args.secondary, primary_shift: args.primary_shift, secondary_shift: args.secondary_shift)
+    return result
+}
+
+pri func cdef_filter.filter_wide!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        pitch_out: base.u32[..= 65536], wide: base.bool, byte_shift: base.u32[..= 1], direction: base.u32[..= 7],
+        parity: base.u32[..= 1], primary: base.u32[..= 60], secondary: base.u32[..= 60],
+        primary_shift: base.u32[..= 8], secondary_shift: base.u32[..= 8]) base.bool,
+        choosy,
+{
+    return false
+}

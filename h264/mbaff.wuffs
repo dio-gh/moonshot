@@ -1,0 +1,1617 @@
+// Macroblock-adaptive frame/field (MBAFF) frames: macroblock pairs,
+// mb_field_decoding_flag, the neighbour derivation of clause 6.4.12.2
+// (Table 6-4), and pair-row reconstruction and deblocking.
+//
+// Neighbour information is kept for four macroblock rows, indexed by
+// ((mb_y & 3) << 8) | mb_x (frames at most 256 macroblocks wide). Entry
+// MI_VA is a virtual left neighbour whose column 3 holds, for each 4x4
+// row of the current macroblock, the left block that Table 6-4 selects.
+//
+// The row buffers rb_y and rb_c hold a pair row with a smaller pitch:
+// luma rows 0 ..= 7 are the last eight lines of the previous pair row and
+// rows 8 ..= 39 the 32 lines of the current one (pitch RBM_Y); chroma has
+// 4 + 16 rows per plane (pitch RBM_C). line_y and line_c keep the last two
+// unfiltered lines of the previous pair row.
+
+pri const MI_VA : base.u32 = 1024
+pri const RBM_Y : base.u32 = 4104
+pri const RBM_C : base.u32 = 2056
+
+// Whether neighbour macroblock m may be used for Intra prediction.
+pri func decoder.intra_usable(m: base.u32[..= 1024]) base.bool {
+    return (not this.constrained_intra) or (((this.mi_flags[args.m] as base.u32) & F_INTRA) <> 0)
+}
+
+// The inferred mb_field_decoding_flag of the current pair (clause 7.4.4):
+// the left pair's, else the above pair's, else frame.
+pri func decoder.infer_field() base.bool {
+    var x : base.u32[..= 255]
+    var pr : base.u32[..= 511]
+    var rc : base.u32[..= 512]
+    var ra : base.u32[..= 512]
+    var sn : base.u16
+
+    x = this.mb_x.min(no_more_than: 255)
+    pr = this.mb_y & 0x1FE
+    rc = (pr & 2) << 8
+    ra = ((pr + 2) & 2) << 8
+    sn = (this.slice_num & 0xFFFF) as base.u16
+    if x > 0 {
+        if this.mi_slice[(rc + x) - 1] == sn {
+            return ((this.mi_flags[(rc + x) - 1] as base.u32) & F_FIELD) <> 0
+        }
+    }
+    if (pr > 0) and (this.mi_slice[ra + x] == sn) {
+        return ((this.mi_flags[ra + x] as base.u32) & F_FIELD) <> 0
+    }
+    return false
+}
+
+// mb_field_decoding_flag with CABAC (ctxIdx 70 ..= 72) or CAVLC.
+pri func decoder.decode_field_flag!(src: roslice base.u8) base.bool {
+    var cvv : base.u32
+    var x : base.u32[..= 255]
+    var pr : base.u32[..= 511]
+    var rc : base.u32[..= 512]
+    var ra : base.u32[..= 512]
+    var sn : base.u16
+    var ca : base.u32[..= 1]
+    var cb : base.u32[..= 1]
+    var b : base.u32[..= 1]
+
+    if this.cavlc {
+        cvv = this.cv_bits!(src: args.src, n: 1)
+        return (cvv & 1) <> 0
+    }
+    x = this.mb_x.min(no_more_than: 255)
+    pr = this.mb_y & 0x1FE
+    rc = (pr & 2) << 8
+    ra = ((pr + 2) & 2) << 8
+    sn = (this.slice_num & 0xFFFF) as base.u16
+    if x > 0 {
+        if (this.mi_slice[(rc + x) - 1] == sn) and (((this.mi_flags[(rc + x) - 1] as base.u32) & F_FIELD) <> 0) {
+            ca = 1
+        }
+    }
+    if (pr > 0) and (this.mi_slice[ra + x] == sn) and (((this.mi_flags[ra + x] as base.u32) & F_FIELD) <> 0) {
+        cb = 1
+    }
+    b = this.bin!(src: args.src, ctx: 70 + ca + cb)
+    return b <> 0
+}
+
+// The neighbours of the current macroblock (mb_x, mb_y, m_field, m_bot)
+// by Table 6-4, the virtual left neighbour MI_VA and the per-macroblock
+// field geometry.
+pri func decoder.setup_mbaff!() {
+    var x : base.u32[..= 255]
+    var pr : base.u32[..= 511]
+    var rc : base.u32[..= 512]
+    var ra : base.u32[..= 512]
+    var sn : base.u16
+    var f : base.bool
+    var bot : base.u32[..= 1]
+    var lp : base.bool
+    var ap : base.bool
+    var alp : base.bool
+    var arp : base.bool
+    var lf : base.bool
+    var af : base.bool
+    var alf : base.bool
+    var arf : base.bool
+    var at : base.u32[..= 1023]
+    var ab : base.u32[..= 1023]
+    var a1 : base.u32[..= 1023]
+    var a2 : base.u32[..= 1023]
+    var lr0 : base.u32[..= 3]
+    var lr1 : base.u32[..= 3]
+    var lr2 : base.u32[..= 3]
+    var lr3 : base.u32[..= 3]
+    var cr0 : base.u32[..= 1]
+    var cr1 : base.u32[..= 1]
+    var r : base.u32[..= 4]
+    var src : base.u32[..= 1023]
+    var s : base.u32[..= 3]
+    var c1 : base.u32
+    var c2 : base.u32
+    var cbf : base.u32
+    var cb0 : base.u32
+    var cb1 : base.u32
+    var p : base.u32[..= 2]
+    var b : base.u32[..= 1]
+    var v : base.u32
+
+    x = this.mb_x.min(no_more_than: 255)
+    pr = this.mb_y & 0x1FE
+    rc = (pr & 2) << 8
+    ra = ((pr + 2) & 2) << 8
+    sn = (this.slice_num & 0xFFFF) as base.u16
+    f = this.m_field
+    bot = this.m_bot
+    this.idx_cur = rc + (bot << 8) + x
+
+    if x > 0 {
+        lp = this.mi_slice[(rc + x) - 1] == sn
+        lf = lp and (((this.mi_flags[(rc + x) - 1] as base.u32) & F_FIELD) <> 0)
+    }
+    if pr > 0 {
+        ap = this.mi_slice[ra + x] == sn
+        af = ap and (((this.mi_flags[ra + x] as base.u32) & F_FIELD) <> 0)
+        if x > 0 {
+            alp = this.mi_slice[(ra + x) - 1] == sn
+            alf = alp and (((this.mi_flags[(ra + x) - 1] as base.u32) & F_FIELD) <> 0)
+        }
+        if ((x + 1) < this.pic_wmbs) and (x < 255) {
+            arp = this.mi_slice[ra + x + 1] == sn
+            arf = arp and (((this.mi_flags[ra + x + 1] as base.u32) & F_FIELD) <> 0)
+        }
+    }
+
+    // A: the left pair. a1 serves 4x4 rows 0 and 1, a2 rows 2 and 3.
+    this.avail_a = lp
+    this.ia_a = false
+    this.ia_a2 = false
+    this.nf_a1 = lf
+    this.nf_a2 = lf
+    lr0 = 0
+    lr1 = 1
+    lr2 = 2
+    lr3 = 3
+    cr0 = 0
+    cr1 = 1
+    if lp and (x > 0) {
+        at = (rc + x) - 1
+        ab = at + 256
+        if not f {
+            if not lf {
+                a1 = at
+                if bot <> 0 {
+                    a1 = ab
+                }
+                a2 = a1
+                this.ia_a = this.intra_usable(m: a1)
+                this.ia_a2 = this.ia_a
+            } else {
+                // Frame macroblock, field pair: the left samples alternate
+                // between both fields; 4x4 blocks take the top field's.
+                a1 = at
+                a2 = at
+                lr0 = 2 * bot
+                lr1 = 2 * bot
+                lr2 = (2 * bot) + 1
+                lr3 = (2 * bot) + 1
+                cr0 = bot
+                cr1 = bot
+                this.ia_a = this.intra_usable(m: at) and this.intra_usable(m: ab)
+                this.ia_a2 = this.ia_a
+            }
+        } else {
+            if not lf {
+                a1 = at
+                a2 = ab
+                lr1 = 2
+                lr2 = 0
+                lr3 = 2
+                cr1 = 0
+                this.ia_a = this.intra_usable(m: at)
+                this.ia_a2 = this.intra_usable(m: ab)
+            } else {
+                a1 = at
+                if bot <> 0 {
+                    a1 = ab
+                }
+                a2 = a1
+                this.ia_a = this.intra_usable(m: a1)
+                this.ia_a2 = this.ia_a
+            }
+        }
+        this.idx_a1 = a1
+        this.idx_a2 = a2
+        this.m_at = at
+        this.m_ab = ab
+
+        // The virtual left neighbour.
+        this.mi_slice[MI_VA] = sn
+        this.mi_flags[MI_VA] = this.mi_flags[a1]
+        this.mi_chroma_mode[MI_VA] = this.mi_chroma_mode[a1]
+        c1 = this.mi_cbp[a1] as base.u32
+        c2 = this.mi_cbp[a2] as base.u32
+        v = (c1 & 0xF0) | (((c1 >> (1 + (2 * (lr0 >> 1)))) & 1) << 1) | (((c2 >> (1 + (2 * (lr2 >> 1)))) & 1) << 3)
+        this.mi_cbp[MI_VA] = (v & 0xFF) as base.u8
+        cbf = this.mi_cbf[a1] & 0x0700_0000
+        r = 0
+        while r < 4 {
+            src = a1
+            if r >= 2 {
+                src = a2
+            }
+            s = lr0
+            if r == 1 {
+                s = lr1
+            } else if r == 2 {
+                s = lr2
+            } else if r == 3 {
+                s = lr3
+            }
+            b = (this.mi_cbf[src] >> ((4 * s) + 3)) & 1
+            cbf |= b << ((4 * r) + 3)
+            this.mi_tc[(MI_VA * 48) + (4 * r) + 3] = this.mi_tc[(src * 48) + (4 * s) + 3]
+            if this.intra_usable(m: src) {
+                this.mi_i4[(MI_VA * 16) + (4 * r) + 3] = this.mi_i4[(src * 16) + (4 * s) + 3]
+            } else {
+                this.mi_i4[(MI_VA * 16) + (4 * r) + 3] = 0xFF
+            }
+            if this.chroma_fmt == 2 {
+                // 4:2:2 chroma 4x4 block rows have the luma rows' geometry
+                // (maxH 16): column 1 of row s of each plane.
+                p = 0
+                while p < 2,
+                        inv r < 4,
+                {
+                    b = (this.mi_cbf3[(src * 2) + p] >> ((2 * s) + 1)) & 1
+                    if p == 0 {
+                        cb0 |= b << ((2 * r) + 1)
+                    } else {
+                        cb1 |= b << ((2 * r) + 1)
+                    }
+                    this.mi_tc[(MI_VA * 48) + 16 + (8 * p) + (2 * r) + 1] = this.mi_tc[(src * 48) + 16 + (8 * p) + (2 * s) + 1]
+                    p += 1
+                }
+            }
+            r += 1
+        }
+        if this.chroma_fmt == 2 {
+            this.mi_cbf3[(MI_VA * 2) + 0] = cb0
+            this.mi_cbf3[(MI_VA * 2) + 1] = cb1
+            r = 2
+        } else {
+            r = 0
+        }
+        while r < 2 {
+            src = a1
+            if r == 1 {
+                src = a2
+            }
+            s = cr0
+            if r == 1 {
+                s = cr1
+            }
+            p = 0
+            while p < 2,
+                    inv r < 2,
+            {
+                b = (this.mi_cbf[src] >> (16 + (4 * p) + (2 * s) + 1)) & 1
+                cbf |= b << (16 + (4 * p) + (2 * r) + 1)
+                this.mi_tc[(MI_VA * 48) + 16 + (4 * p) + (2 * r) + 1] = this.mi_tc[(src * 48) + 16 + (4 * p) + (2 * s) + 1]
+                p += 1
+            }
+            r += 1
+        }
+        this.mi_cbf[MI_VA] = cbf
+        this.idx_a = MI_VA
+        this.m_lrow0 = lr0
+        this.m_lrow1 = lr1
+        this.m_lrow2 = lr2
+        this.m_lrow3 = lr3
+    }
+
+    // B.
+    this.avail_b = false
+    this.nf_b = false
+    if not f {
+        if bot == 0 {
+            this.avail_b = ap
+            this.idx_b = ra + 256 + x
+            this.nf_b = af
+        } else {
+            this.avail_b = true
+            this.idx_b = rc + x
+        }
+    } else {
+        this.avail_b = ap
+        this.nf_b = af
+        this.idx_b = ra + 256 + x
+        if (bot == 0) and af {
+            this.idx_b = ra + x
+        }
+    }
+
+    // C.
+    this.avail_c = false
+    this.nf_c = arf
+    if f or (bot == 0) {
+        if arp and (x < 255) {
+            this.avail_c = true
+            this.idx_c = ra + 256 + x + 1
+            if f and (bot == 0) and arf {
+                this.idx_c = ra + x + 1
+            }
+        }
+    }
+
+    // D.
+    this.avail_d = false
+    this.d_row = 3
+    if (not f) and (bot == 1) {
+        this.nf_d = lf
+        if lp and (x > 0) {
+            // The left pair's top frame macroblock (row 3) or bottom field
+            // macroblock (row 1: Table 6-4 with yM = (yN + 16) >> 1).
+            this.avail_d = true
+            this.idx_d = (rc + x) - 1
+            if lf {
+                this.idx_d = (rc + 256 + x) - 1
+                this.d_row = 1
+            }
+        }
+    } else {
+        this.nf_d = alf
+        if alp and (x > 0) {
+            this.avail_d = true
+            this.idx_d = (ra + 256 + x) - 1
+            if f and (bot == 0) and alf {
+                this.idx_d = (ra + x) - 1
+            }
+        }
+    }
+
+    this.ia_b = this.avail_b
+    this.ia_c = this.avail_c
+    this.ia_d = this.avail_d
+    if this.constrained_intra {
+        if this.ia_b and (not this.intra_usable(m: this.idx_b)) {
+            this.ia_b = false
+        }
+        if this.ia_c and (not this.intra_usable(m: this.idx_c)) {
+            this.ia_c = false
+        }
+        if this.ia_d and (not this.intra_usable(m: this.idx_d)) {
+            this.ia_d = false
+        }
+    }
+
+    // Prediction geometry: field macroblocks predict in the field of
+    // their parity, with field scans and doubled reference lists.
+    if f {
+        this.mc_field = true
+        this.mc_bottom = bot
+        this.mc_mby = this.mb_y >> 1
+        this.mc_hmbs = this.frame_hmbs >> 1
+        this.mc_stride_y = this.y_stride * 2
+        this.mc_stride_c = this.c_stride * 2
+        this.m_nref0 = this.sh_num_ref0 * 2
+        this.m_nref1 = this.sh_num_ref1 * 2
+    } else {
+        this.mc_field = false
+        this.mc_bottom = 0
+        this.mc_mby = this.mb_y
+        this.mc_hmbs = this.frame_hmbs
+        this.mc_stride_y = this.y_stride
+        this.mc_stride_c = this.c_stride
+        this.m_nref0 = this.sh_num_ref0
+        this.m_nref1 = this.sh_num_ref1
+    }
+    if (f and (not this.scan_field)) or ((not f) and this.scan_field) {
+        this.set_scan!(field: f)
+    }
+}
+
+// Converts the neighbour motion at cache entry i between frame and field
+// units (clause 8.4.1.3.1): nf is the neighbour's field-ness.
+pri func decoder.map_nb!(i: base.u32[..= 79], nf: base.bool) {
+    var r : base.u32
+    var y : base.u32
+    var d : base.u32
+
+    r = this.c_ref[args.i] as base.u32
+    if (r >= 64) or (this.m_field and args.nf) or ((not this.m_field) and (not args.nf)) {
+        return nothing
+    }
+    y = this.c_mv[args.i] >> 16
+    d = ((this.c_mvd[args.i] as base.u32) >> 8) & 0xFF
+    if this.m_field {
+        this.c_ref[args.i] = ((r ~mod* 2) & 0xFF) as base.u8
+        if y >= 0x8000 {
+            y = 0x8000 + ((y - 0x8000) >> 1)
+        } else {
+            y = 0x8000 - ((0x8000 - y) >> 1)
+        }
+        d = d >> 1
+    } else {
+        this.c_ref[args.i] = ((r >> 1) & 0xFF) as base.u8
+        y = ((y ~mod* 2) ~mod- 0x8000) & 0xFFFF
+        d = (d ~mod* 2) & 0x1FF
+        d = d.min(no_more_than: 255)
+    }
+    this.c_mv[args.i] = (this.c_mv[args.i] & 0xFFFF) | ((y & 0xFFFF) << 16)
+    this.c_mvd[args.i] = ((((this.c_mvd[args.i] as base.u32) & 0xFF) | ((d & 0xFF) << 8)) & 0xFFFF) as base.u16
+}
+
+// The neighbour D of a partition in column 0 and 4x4 row k (1 ..= 3) when
+// the left pair has the other field-ness (Table 6-4 with yN = 4 * k - 1),
+// as FFmpeg's fetch_diagonal_mv: used in place of the left block of row
+// k - 1 when C is not available.
+pri func decoder.load_mixed_d!(l: base.u32[..= 1]) {
+    var k : base.u32[..= 4]
+    var n : base.u32[..= 1024]
+    var s : base.u32[..= 3]
+    var r : base.u32
+    var y : base.u32
+    var mv : base.u32
+
+    while k < 3 {
+        if not this.m_field {
+            // A frame macroblock beside a field pair: the bottom field
+            // macroblock, rows 2 * bot + (k == 2).
+            n = this.m_ab
+            s = 2 * this.m_bot
+            if k == 2 {
+                s += 1
+            }
+        } else {
+            // A field macroblock beside a frame pair: rows 1, 3 of the top
+            // macroblock, then row 1 of the bottom one.
+            n = this.m_at
+            s = 1
+            if k == 1 {
+                s = 3
+            } else if k == 2 {
+                n = this.m_ab
+            }
+        }
+        r = this.mi_ref[(n * 8) + (args.l * 4) + 1 + (2 * (s >> 1))] as base.u32
+        mv = this.mi_mv[(n * 32) + (args.l * 16) + (s * 4) + 3]
+        if r < 64 {
+            y = mv >> 16
+            if this.m_field {
+                r = r * 2
+                if y >= 0x8000 {
+                    y = 0x8000 + ((y - 0x8000) >> 1)
+                } else {
+                    y = 0x8000 - ((0x8000 - y) >> 1)
+                }
+            } else {
+                r = r >> 1
+                y = ((y ~mod* 2) ~mod- 0x8000) & 0xFFFF
+            }
+            mv = (mv & 0xFFFF) | ((y & 0xFFFF) << 16)
+        } else {
+            mv = MVZ
+        }
+        this.c_dref[(args.l * 4) + k] = (r & 0xFF) as base.u8
+        this.c_dmv[(args.l * 4) + k] = mv
+        k += 1
+    }
+}
+
+// load_motion_cache! for MBAFF frames.
+pri func decoder.load_motion_cache_mbaff!(lists: base.u32[..= 2]) {
+    var l : base.u32[..= 2]
+    var o : base.u32[..= 40]
+    var n : base.u32[..= 1024]
+    var k : base.u32[..= 4]
+    var s : base.u32[..= 3]
+    var d : base.u32
+    var i : base.u32[..= 80]
+    var nf : base.bool
+
+    if args.lists < 2 {
+        i = 40
+        while i < 80 {
+            this.c_ref[i] = NU
+            this.c_mv[i] = MVZ
+            i += 1
+        }
+    }
+    this.m_dmix = this.avail_a and ((this.m_field and (not this.nf_a1)) or ((not this.m_field) and this.nf_a1))
+    while (l < args.lists) and (l < 2) {
+        o = l * 40
+        if this.avail_d {
+            n = this.idx_d
+            s = this.d_row
+            this.c_ref[o + 0] = this.mi_ref[(n * 8) + (l * 4) + 1 + (2 * (s >> 1))]
+            this.c_mv[o + 0] = this.mi_mv[(n * 32) + (l * 16) + (s * 4) + 3]
+            this.c_mvd[o + 0] = this.mi_mvd[(n * 32) + (l * 16) + (s * 4) + 3]
+            this.map_nb!(i: o + 0, nf: this.nf_d)
+        } else {
+            this.c_ref[o + 0] = NA
+            this.c_mv[o + 0] = MVZ
+            this.c_mvd[o + 0] = 0
+        }
+        k = 0
+        while k < 4,
+                inv l < 2,
+        {
+            if this.avail_b {
+                n = this.idx_b
+                this.c_ref[o + 1 + k] = this.mi_ref[(n * 8) + (l * 4) + 2 + (k >> 1)]
+                this.c_mv[o + 1 + k] = this.mi_mv[(n * 32) + (l * 16) + 12 + k]
+                this.c_mvd[o + 1 + k] = this.mi_mvd[(n * 32) + (l * 16) + 12 + k]
+                this.map_nb!(i: o + 1 + k, nf: this.nf_b)
+            } else {
+                this.c_ref[o + 1 + k] = NA
+                this.c_mv[o + 1 + k] = MVZ
+                this.c_mvd[o + 1 + k] = 0
+            }
+            if this.avail_a {
+                n = this.idx_a1
+                nf = this.nf_a1
+                s = this.m_lrow0
+                if k == 1 {
+                    s = this.m_lrow1
+                } else if k == 2 {
+                    n = this.idx_a2
+                    nf = this.nf_a2
+                    s = this.m_lrow2
+                } else if k == 3 {
+                    n = this.idx_a2
+                    nf = this.nf_a2
+                    s = this.m_lrow3
+                }
+                this.c_ref[o + 8 + (8 * k)] = this.mi_ref[(n * 8) + (l * 4) + 1 + (2 * (s >> 1))]
+                this.c_mv[o + 8 + (8 * k)] = this.mi_mv[(n * 32) + (l * 16) + (s * 4) + 3]
+                this.c_mvd[o + 8 + (8 * k)] = this.mi_mvd[(n * 32) + (l * 16) + (s * 4) + 3]
+                this.map_nb!(i: o + 8 + (8 * k), nf: nf)
+            } else {
+                this.c_ref[o + 8 + (8 * k)] = NA
+                this.c_mv[o + 8 + (8 * k)] = MVZ
+                this.c_mvd[o + 8 + (8 * k)] = 0
+            }
+            this.c_ref[o + 13 + (8 * k)] = NA
+            this.c_mv[o + 13 + (8 * k)] = MVZ
+            k += 1
+        }
+        if this.avail_c {
+            n = this.idx_c
+            this.c_ref[o + 5] = this.mi_ref[(n * 8) + (l * 4) + 2]
+            this.c_mv[o + 5] = this.mi_mv[(n * 32) + (l * 16) + 12]
+            this.c_mvd[o + 5] = this.mi_mvd[(n * 32) + (l * 16) + 12]
+            this.map_nb!(i: o + 5, nf: this.nf_c)
+        } else {
+            this.c_ref[o + 5] = NA
+            this.c_mv[o + 5] = MVZ
+        }
+        this.c_ref[o + 11] = NA
+        this.c_mv[o + 11] = MVZ
+        this.c_ref[o + 27] = NA
+        this.c_mv[o + 27] = MVZ
+        if this.m_dmix {
+            this.load_mixed_d!(l: l & 1)
+        }
+        l += 1
+    }
+    k = 0
+    while k < 4 {
+        this.c_direct[9 + (8 * k)] = 0
+        this.c_direct[10 + (8 * k)] = 0
+        this.c_direct[11 + (8 * k)] = 0
+        this.c_direct[12 + (8 * k)] = 0
+        if this.avail_b {
+            d = this.mi_direct[this.idx_b] as base.u32
+            this.c_direct[1 + k] = ((d >> (2 + (k >> 1))) & 1) as base.u8
+        } else {
+            this.c_direct[1 + k] = 0
+        }
+        if this.avail_a {
+            n = this.idx_a1
+            s = this.m_lrow0
+            if k == 1 {
+                s = this.m_lrow1
+            } else if k == 2 {
+                n = this.idx_a2
+                s = this.m_lrow2
+            } else if k == 3 {
+                n = this.idx_a2
+                s = this.m_lrow3
+            }
+            d = this.mi_direct[n] as base.u32
+            this.c_direct[8 + (8 * k)] = ((d >> (1 + (2 * (s >> 1)))) & 1) as base.u8
+        } else {
+            this.c_direct[8 + (8 * k)] = 0
+        }
+        k += 1
+    }
+}
+
+// A luma sample of the pair-row buffer (index i) or of the saved lines
+// (line_y, when saved), at any bit depth.
+pri func decoder.rbm_y(i: base.u32[..= 164159], saved: base.bool) base.u16 {
+    if args.saved {
+        if this.hbd {
+            return this.line_y16[args.i.min(no_more_than: 16415)]
+        }
+        return this.line_y[args.i.min(no_more_than: 16415)] as base.u16
+    }
+    if this.hbd {
+        return this.rb_y16[args.i]
+    }
+    return this.rb_y[args.i] as base.u16
+}
+
+pri func decoder.rbm_c(i: base.u32[..= 148031], saved: base.bool) base.u16 {
+    if args.saved {
+        if this.hbd {
+            return this.line_c16[args.i.min(no_more_than: 16447)]
+        }
+        return this.line_c[args.i.min(no_more_than: 16447)] as base.u16
+    }
+    if this.hbd {
+        return this.rb_c16[args.i]
+    }
+    return this.rb_c[args.i] as base.u16
+}
+
+// load_intra_edges! for MBAFF frames. A macroblock's left samples are on
+// the same frame lines and the samples above are the line above (frame
+// macroblocks) or two lines above (field macroblocks), as Table 6-4 maps
+// them.
+pri func decoder.load_intra_edges_mbaff!() {
+    var x0 : base.u32[..= 4080]
+    var cx0 : base.u32[..= 2040]
+    var f : base.bool
+    var bot : base.u32[..= 1]
+    var saved : base.bool
+    var tb : base.u32[..= 164159]
+    var ctb : base.u32
+    var db : base.u32[..= 164159]
+    var cdb : base.u32
+    var i : base.u32[..= 32]
+    var row : base.u32[..= 39]
+    var crow : base.u32[..= 71]
+    var ch : base.u32[..= 16]
+    var cpl : base.u32[..= 36]
+    var p : base.u32[..= 2]
+    var cp : base.u32
+    var u : base.u32
+
+    x0 = 16 * this.mb_x.min(no_more_than: 255)
+    cx0 = 8 * this.mb_x.min(no_more_than: 255)
+    f = this.m_field
+    bot = this.m_bot
+    // Chroma macroblock height and rb_c rows per plane (4:2:0 or 4:2:2).
+    ch = 8
+    cpl = 20
+    if this.chroma_fmt == 2 {
+        ch = 16
+        cpl = 36
+    }
+
+    // Where the row above starts (sample x0 - 8): the saved lines hold
+    // pair-row lines -2 (slot 0) and -1 (slot 1) with pitch 8208 and
+    // chroma pitch 8224 per slot.
+    if (not f) and (bot == 1) {
+        saved = false
+        tb = (23 * RBM_Y) + x0
+        ctb = (3 + ch) * RBM_C
+        db = tb
+        cdb = ctb
+    } else {
+        saved = true
+        if f and (bot == 0) {
+            tb = x0
+            ctb = 0
+        } else {
+            tb = 8208 + x0
+            ctb = 8224
+        }
+        db = tb
+        cdb = ctb
+    }
+    if this.ia_b {
+        i = 0
+        while i < 16 {
+            u = tb + 8 + i
+            this.lw[8 + i] = this.rbm_y(i: u.min(no_more_than: 164159), saved: saved)
+            i += 1
+        }
+    }
+    if this.ia_d {
+        u = db + 7
+        this.lw[7] = this.rbm_y(i: u.min(no_more_than: 164159), saved: saved)
+    }
+    if this.ia_c {
+        i = 0
+        while i < 8 {
+            u = tb + 24 + i
+            this.lw[24 + i] = this.rbm_y(i: u.min(no_more_than: 164159), saved: saved)
+            i += 1
+        }
+    }
+    if (this.chroma_fmt == 1) or (this.chroma_fmt == 2) {
+        p = 0
+        while p < 2 {
+            if saved {
+                cp = p * 4112
+            } else {
+                cp = p * cpl * RBM_C
+            }
+            if this.ia_b {
+                i = 0
+                while i < 8,
+                        inv p < 2,
+                {
+                    u = (((ctb ~mod+ cp) ~mod+ 8) ~mod+ cx0) ~mod+ i
+                    this.cw[(p * 272) + 8 + i] = this.rbm_c(i: u.min(no_more_than: 148031), saved: saved)
+                    i += 1
+                }
+            }
+            if this.ia_d {
+                u = ((cdb ~mod+ cp) ~mod+ 7) ~mod+ cx0
+                this.cw[(p * 272) + 7] = this.rbm_c(i: u.min(no_more_than: 148031), saved: saved)
+            }
+            p += 1
+        }
+    }
+    if this.avail_a {
+        i = 0
+        while i < 16 {
+            if f {
+                row = 8 + (2 * i) + bot
+            } else {
+                row = 8 + (16 * bot) + i
+            }
+            this.lw[((i + 1) * 32) + 7] = this.rbm_y(i: (row * RBM_Y) + 7 + x0, saved: false)
+            i += 1
+        }
+        if (this.chroma_fmt == 1) or (this.chroma_fmt == 2) {
+            p = 0
+            while p < 2 {
+                i = 0
+                while (i < ch) and (i < 16),
+                        inv p < 2,
+                {
+                    if f {
+                        crow = (p * cpl) + 4 + (2 * i) + bot
+                    } else {
+                        crow = (p * cpl) + 4 + (ch * bot) + i
+                    }
+                    this.cw[(p * 272) + ((i + 1) * 16) + 7] = this.rbm_c(i: (crow * RBM_C) + 7 + cx0, saved: false)
+                    i += 1
+                }
+                p += 1
+            }
+        }
+    }
+}
+
+// write_back! for MBAFF frames: into the pair-row buffers.
+pri func decoder.write_back_mbaff!() {
+    var x0 : base.u32[..= 4080]
+    var cx0 : base.u32[..= 2040]
+    var f : base.bool
+    var bot : base.u32[..= 1]
+    var y : base.u32[..= 16]
+    var x : base.u32[..= 16]
+    var p : base.u32[..= 2]
+    var row : base.u32[..= 39]
+    var crow : base.u32[..= 71]
+    var ch : base.u32[..= 16]
+    var cpl : base.u32[..= 36]
+    var o : base.u32[..= 164159]
+    var v : base.u16
+
+    x0 = 16 * this.mb_x.min(no_more_than: 255)
+    cx0 = 8 * this.mb_x.min(no_more_than: 255)
+    f = this.m_field
+    bot = this.m_bot
+    while y < 16 {
+        if f {
+            row = 8 + (2 * y) + bot
+        } else {
+            row = 8 + (16 * bot) + y
+        }
+        x = 0
+        while x < 16,
+                inv y < 16,
+        {
+            o = (row * RBM_Y) + 8 + x0 + x
+            v = this.lw[((y + 1) * 32) + 8 + x]
+            if this.hbd {
+                this.rb_y16[o] = v
+            } else {
+                this.rb_y[o] = (v & 0xFF) as base.u8
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if this.chroma_fmt == 1 {
+        ch = 8
+        cpl = 20
+    } else if this.chroma_fmt == 2 {
+        ch = 16
+        cpl = 36
+    } else {
+        return nothing
+    }
+    while p < 2 {
+        y = 0
+        while (y < ch) and (y < 16),
+                inv p < 2,
+        {
+            if f {
+                crow = (p * cpl) + 4 + (2 * y) + bot
+            } else {
+                crow = (p * cpl) + 4 + (ch * bot) + y
+            }
+            x = 0
+            while x < 8,
+                    inv p < 2,
+                    inv y < 16,
+            {
+                o = (crow * RBM_C) + 8 + cx0 + x
+                v = this.cw[(p * 272) + ((y + 1) * 16) + 8 + x]
+                if this.hbd {
+                    this.rb_c16[o] = v
+                } else {
+                    this.rb_c[o] = (v & 0xFF) as base.u8
+                }
+                x += 1
+            }
+            y += 1
+        }
+        p += 1
+    }
+}
+
+// Filters one luma (or chroma) line across an edge at index o of the
+// pair-row buffer with bS bs, given the averaged QP' and the current
+// macroblock's filter offsets.
+pri func decoder.dbm_luma!(o: base.u32[..= 164159], step: base.u32[..= 8208], bs: base.u32[..= 4],
+        qpav: base.u32[..= 87], aoff: base.u32[..= 255], boff: base.u32[..= 255]) {
+    var ia : base.u32[..= 51]
+    var ib : base.u32[..= 51]
+    var alpha : base.u32[..= 255]
+    var beta : base.u32[..= 18]
+
+    if args.bs == 0 {
+        return nothing
+    }
+    ia = this.index_ab(qpav: args.qpav, off: args.aoff)
+    ib = this.index_ab(qpav: args.qpav, off: args.boff)
+    alpha = DEBLOCK_ALPHA[ia]
+    beta = DEBLOCK_BETA[ib]
+    if (alpha == 0) or (beta == 0) {
+        return nothing
+    }
+    if this.hbd {
+        this.filt_luma16!(o: args.o, step: args.step, bs: args.bs, alpha: alpha << this.bd_shift,
+                beta: beta << this.bd_shift, tc0: DEBLOCK_TC0[(ia * 4) + (args.bs & 3)] << this.bd_shift)
+    } else {
+        this.filt_luma!(o: args.o, step: args.step, bs: args.bs, alpha: alpha, beta: beta,
+                tc0: DEBLOCK_TC0[(ia * 4) + (args.bs & 3)])
+    }
+}
+
+pri func decoder.dbm_chroma!(o: base.u32[..= 148031], step: base.u32[..= 4112], bs: base.u32[..= 4],
+        qpav: base.u32[..= 87], aoff: base.u32[..= 255], boff: base.u32[..= 255]) {
+    var ia : base.u32[..= 51]
+    var ib : base.u32[..= 51]
+    var alpha : base.u32[..= 255]
+    var beta : base.u32[..= 18]
+
+    if args.bs == 0 {
+        return nothing
+    }
+    ia = this.index_ab(qpav: args.qpav, off: args.aoff)
+    ib = this.index_ab(qpav: args.qpav, off: args.boff)
+    alpha = DEBLOCK_ALPHA[ia]
+    beta = DEBLOCK_BETA[ib]
+    if (alpha == 0) or (beta == 0) {
+        return nothing
+    }
+    if this.hbd {
+        this.filt_chroma16!(o: args.o, step: args.step, bs: args.bs, alpha: alpha << this.bd_shift,
+                beta: beta << this.bd_shift, tc0: DEBLOCK_TC0[(ia * 4) + (args.bs & 3)] << this.bd_shift)
+    } else {
+        this.filt_chroma!(o: args.o, step: args.step, bs: args.bs, alpha: alpha, beta: beta,
+                tc0: DEBLOCK_TC0[(ia * 4) + (args.bs & 3)])
+    }
+}
+
+pri func decoder.qp_avg(a: base.u32[..= 1024], b: base.u32[..= 1024], plane: base.u32[..= 2]) base.u32[..= 87] {
+    var u : base.u32
+    var p : base.u32[..= 87]
+    var q : base.u32[..= 87]
+
+    if args.plane == 0 {
+        u = this.mi_qp[args.a] as base.u32
+        p = u.min(no_more_than: 87)
+        u = this.mi_qp[args.b] as base.u32
+        q = u.min(no_more_than: 87)
+    } else {
+        u = this.mi_qpc[(args.a * 2) + ((args.plane ~mod- 1) & 1)] as base.u32
+        p = u.min(no_more_than: 87)
+        u = this.mi_qpc[(args.b * 2) + ((args.plane ~mod- 1) & 1)] as base.u32
+        q = u.min(no_more_than: 87)
+    }
+    return (p + q + 1) >> 1
+}
+
+// Filters an edge whose strengths are in ebs: 16 luma lines from q0 index
+// lo, la apart, with lx between samples across the edge (unless not
+// luma), and when chroma the Cb and Cr lines from co (ca, cx): 8, or 16
+// for the vertical edges (cx 1) of 4:2:2, which take the bS of luma line k.
+pri func decoder.dbm_edge!(cur: base.u32[..= 1024], pm: base.u32[..= 1024], lo: base.u32, la: base.u32[..= 8208],
+        lx: base.u32[..= 8208], co: base.u32, ca: base.u32[..= 4112], cx: base.u32[..= 4112], luma: base.bool, chroma: base.bool) {
+    var aoff : base.u32[..= 255]
+    var boff : base.u32[..= 255]
+    var qp : base.u32[..= 87]
+    var k : base.u32[..= 16]
+    var u : base.u32
+    var bs : base.u32[..= 4]
+    var p : base.u32[..= 2]
+    var n : base.u32[..= 16]
+    var cpl : base.u32[..= 36]
+
+    aoff = this.mi_alpha[args.cur] as base.u32
+    boff = this.mi_beta[args.cur] as base.u32
+    if args.luma {
+        qp = this.qp_avg(a: args.cur, b: args.pm, plane: 0)
+        while k < 16 {
+            u = (this.ebs[k >> 2] as base.u32) & 7
+            bs = u.min(no_more_than: 4)
+            u = args.lo ~mod+ (k * args.la)
+            this.dbm_luma!(o: u.min(no_more_than: 164159), step: args.lx, bs: bs, qpav: qp, aoff: aoff, boff: boff)
+            k += 1
+        }
+    }
+    if not args.chroma {
+        return nothing
+    }
+    n = 8
+    cpl = 20
+    if this.chroma_fmt == 2 {
+        cpl = 36
+        if args.cx == 1 {
+            n = 16
+        }
+    } else if this.chroma_fmt <> 1 {
+        return nothing
+    }
+    p = 0
+    while p < 2 {
+        qp = this.qp_avg(a: args.cur, b: args.pm, plane: p + 1)
+        k = 0
+        while (k < n) and (k < 16),
+                inv p < 2,
+        {
+            if n == 16 {
+                u = (this.ebs[k >> 2] as base.u32) & 7
+            } else {
+                u = (this.ebs[(k >> 1) & 3] as base.u32) & 7
+            }
+            bs = u.min(no_more_than: 4)
+            u = (args.co ~mod+ (p * cpl * RBM_C)) ~mod+ (k * args.ca)
+            this.dbm_chroma!(o: u.min(no_more_than: 148031), step: args.cx, bs: bs, qpav: qp, aoff: aoff, boff: boff)
+            k += 1
+        }
+        p += 1
+    }
+}
+
+// bS of a horizontal edge between a field and a frame macroblock (or of
+// a frame macroblock's top edge against each field of the pair above):
+// 3 with an intra macroblock, else 2 with coefficients, else 1.
+pri func decoder.mixed_bs!(cur: base.u32[..= 1024], pm: base.u32[..= 1024]) {
+    var k : base.u32[..= 4]
+    var c : base.u32
+
+    if (((this.mi_flags[args.cur] | this.mi_flags[args.pm]) as base.u32) & F_INTRA) <> 0 {
+        this.ebs[0] = 3
+        this.ebs[1] = 3
+        this.ebs[2] = 3
+        this.ebs[3] = 3
+        return nothing
+    }
+    while k < 4 {
+        c = ((this.mi_cbf[args.cur] >> k) | (this.mi_cbf[args.pm] >> (12 + k))) & 1
+        this.ebs[k] = (1 + c) as base.u8
+        k += 1
+    }
+}
+
+// The left edge of a macroblock whose left pair has the other field-ness:
+// each line has its own neighbour macroblock, bS and QP.
+pri func decoder.mixed_left!(cur: base.u32[..= 1024], at: base.u32[..= 1024], ab: base.u32[..= 1024],
+        f: base.bool, bot: base.u32[..= 1], x: base.u32[..= 255]) {
+    var aoff : base.u32[..= 255]
+    var boff : base.u32[..= 255]
+    var k : base.u32[..= 16]
+    var lk : base.u32[..= 15]
+    var l : base.u32[..= 31]
+    var nb : base.u32[..= 1024]
+    var nrow : base.u32[..= 3]
+    var bs : base.u32[..= 4]
+    var c : base.u32
+    var qp : base.u32[..= 87]
+    var p : base.u32[..= 3]
+    var lc : base.u32[..= 31]
+    var o : base.u32
+    var intra : base.bool
+    var c422 : base.bool
+
+    aoff = this.mi_alpha[args.cur] as base.u32
+    boff = this.mi_beta[args.cur] as base.u32
+    c422 = this.chroma_fmt == 2
+    // Luma lines k, then chroma lines (k < 8, or 16 in 4:2:2) of both
+    // planes, each with the bS and neighbour of luma line lk. 4:2:2 chroma
+    // line k has the geometry of luma line k (maxH 16).
+    p = 0
+    while p < 3 {
+        k = 0
+        while k < 16,
+                inv p < 3,
+        {
+            if (p > 0) and (k >= 8) and (not c422) {
+                break
+            }
+            lk = k
+            if (p > 0) and (not c422) {
+                if args.f {
+                    lk = (2 * k) & 15
+                } else {
+                    lk = ((((k >> 1) * 4) + (k & 1)) & 15)
+                }
+            }
+            if args.f {
+                l = (2 * lk) + args.bot
+                nb = args.at
+                if l >= 16 {
+                    nb = args.ab
+                }
+                nrow = (l & 15) >> 2
+            } else {
+                l = (16 * args.bot) + lk
+                nb = args.at
+                if (l & 1) <> 0 {
+                    nb = args.ab
+                }
+                nrow = l >> 3
+            }
+            intra = (((this.mi_flags[args.cur] | this.mi_flags[nb]) as base.u32) & F_INTRA) <> 0
+            if intra {
+                bs = 4
+            } else {
+                c = ((this.mi_cbf[args.cur] >> (4 * (lk >> 2))) | (this.mi_cbf[nb] >> ((4 * nrow) + 3))) & 1
+                bs = 1
+                if c <> 0 {
+                    bs = 2
+                }
+            }
+            qp = this.qp_avg(a: args.cur, b: nb, plane: p)
+            if p == 0 {
+                if args.f {
+                    o = ((8 + (2 * k) + args.bot) * RBM_Y) + 8 + (16 * args.x)
+                } else {
+                    o = ((8 + (16 * args.bot) + k) * RBM_Y) + 8 + (16 * args.x)
+                }
+                this.dbm_luma!(o: o.min(no_more_than: 164159), step: 1, bs: bs, qpav: qp, aoff: aoff, boff: boff)
+            } else if this.chroma_fmt == 1 {
+                if args.f {
+                    lc = ((2 * k) + args.bot) & 15
+                } else {
+                    lc = ((8 * args.bot) + k) & 15
+                }
+                o = ((((p & 2) * 10) + 4 + lc) * RBM_C) + 8 + (8 * args.x)
+                this.dbm_chroma!(o: o.min(no_more_than: 148031), step: 1, bs: bs, qpav: qp, aoff: aoff, boff: boff)
+            } else if c422 {
+                if args.f {
+                    lc = ((2 * k) + args.bot) & 31
+                } else {
+                    lc = ((16 * args.bot) + k) & 31
+                }
+                o = ((((p & 2) * 18) + 4 + lc) * RBM_C) + 8 + (8 * args.x)
+                this.dbm_chroma!(o: o.min(no_more_than: 148031), step: 1, bs: bs, qpav: qp, aoff: aoff, boff: boff)
+            }
+            k += 1
+        }
+        p += 1
+    }
+}
+
+// Deblocks macroblock x of the current pair row, the top (bot 0) or bottom
+// macroblock of its pair.
+pri func decoder.deblock_mb_mbaff!(x: base.u32[..= 255], bot: base.u32[..= 1]) {
+    var pr : base.u32[..= 511]
+    var rc : base.u32[..= 512]
+    var ra : base.u32[..= 512]
+    var cur : base.u32[..= 1023]
+    var pm : base.u32[..= 1024]
+    var at : base.u32[..= 1023]
+    var dbk : base.u32
+    var two : base.u32[..= 1]
+    var f : base.bool
+    var lf : base.bool
+    var af : base.bool
+    var t8 : base.bool
+    var lo0 : base.u32[..= 164159]
+    var co0 : base.u32[..= 82239]
+    var ls : base.u32[..= 8208]
+    var cs : base.u32[..= 4112]
+    var dir : base.u32[..= 2]
+    var e : base.u32[..= 4]
+    var m : base.u32[..= 4]
+    var j : base.u32[..= 2]
+    var c422 : base.bool
+    var ch : base.u32[..= 16]
+    var luma : base.bool
+
+    pr = this.mb_y & 0x1FE
+    rc = (pr & 2) << 8
+    ra = ((pr + 2) & 2) << 8
+    cur = rc + (args.bot << 8) + args.x
+    dbk = this.mi_dbk[cur] as base.u32
+    if (dbk & 3) == 1 {
+        return nothing
+    }
+    two = (dbk >> 2) & 1
+    f = ((this.mi_flags[cur] as base.u32) & F_FIELD) <> 0
+    t8 = ((this.mi_flags[cur] as base.u32) & F_T8) <> 0
+    // 4:2:2 chroma: 16 rows per macroblock, horizontal edges at chroma rows
+    // 4 * e (also 4 and 12 with 8x8 transforms, as in deblock_mb!).
+    c422 = this.chroma_fmt == 2
+    ch = 8
+    if c422 {
+        ch = 16
+    }
+    if f {
+        this.mvy_add = 1
+        this.mvy_cmp = 3
+        this.intra_hbs = 3
+        lo0 = ((8 + args.bot) * RBM_Y) + 8 + (16 * args.x)
+        co0 = ((4 + args.bot) * RBM_C) + 8 + (8 * args.x)
+        ls = 2 * RBM_Y
+        cs = 2 * RBM_C
+    } else {
+        this.mvy_add = 3
+        this.mvy_cmp = 7
+        this.intra_hbs = 4
+        lo0 = ((8 + (16 * args.bot)) * RBM_Y) + 8 + (16 * args.x)
+        co0 = ((4 + (ch * args.bot)) * RBM_C) + 8 + (8 * args.x)
+        ls = RBM_Y
+        cs = RBM_C
+    }
+
+    while dir < 2 {
+        e = 0
+        while e < 4,
+                inv dir < 2,
+        {
+            luma = true
+            if e == 0 {
+                if dir == 0 {
+                    if args.x == 0 {
+                        e += 1
+                        continue
+                    }
+                    at = (rc + args.x) - 1
+                    if ((dbk & 3) == 2) and (this.mi_slice[at] <> this.mi_slice[cur]) {
+                        e += 1
+                        continue
+                    }
+                    lf = ((this.mi_flags[at] as base.u32) & F_FIELD) <> 0
+                    if (lf and (not f)) or (f and (not lf)) {
+                        this.mixed_left!(cur: cur, at: at, ab: at + 256, f: f, bot: args.bot, x: args.x)
+                        e += 1
+                        continue
+                    }
+                    pm = at + (args.bot << 8)
+                } else if (not f) and (args.bot == 1) {
+                    pm = rc + args.x
+                } else {
+                    if pr == 0 {
+                        e += 1
+                        continue
+                    }
+                    if ((dbk & 3) == 2) and (this.mi_slice[ra + args.x] <> this.mi_slice[cur]) {
+                        e += 1
+                        continue
+                    }
+                    af = ((this.mi_flags[ra + args.x] as base.u32) & F_FIELD) <> 0
+                    if not f {
+                        if af {
+                            // A frame macroblock below a field pair: its top
+                            // edge is filtered once per field.
+                            j = 0
+                            while j < 2,
+                                    inv dir < 2,
+                                    inv e < 4,
+                            {
+                                pm = ra + (j << 8) + args.x
+                                this.mixed_bs!(cur: cur, pm: pm)
+                                this.dbm_edge!(cur: cur, pm: pm, lo: lo0 + (j * RBM_Y), la: 1, lx: 2 * RBM_Y,
+                                        co: co0 + (j * RBM_C), ca: 1, cx: 2 * RBM_C, luma: true, chroma: true)
+                                j += 1
+                            }
+                            e += 1
+                            continue
+                        }
+                        pm = ra + 256 + args.x
+                    } else {
+                        pm = ra + 256 + args.x
+                        if (args.bot == 0) and af {
+                            pm = ra + args.x
+                        }
+                        if not af {
+                            this.mixed_bs!(cur: cur, pm: pm)
+                            this.dbm_edge!(cur: cur, pm: pm, lo: lo0, la: 1, lx: ls, co: co0, ca: 1, cx: cs, luma: true, chroma: true)
+                            e += 1
+                            continue
+                        }
+                    }
+                }
+            } else {
+                pm = cur
+                if ((e & 1) <> 0) and t8 {
+                    if (dir == 0) or (not c422) {
+                        e += 1
+                        continue
+                    }
+                    luma = false
+                }
+            }
+            m = this.edge_bs!(cur: cur, pm: pm, dir: dir & 1, e: e & 3, two: two)
+            if m <> 0 {
+                if dir == 0 {
+                    this.dbm_edge!(cur: cur, pm: pm, lo: lo0 + (4 * e), la: ls, lx: 1,
+                            co: co0 + (2 * e), ca: cs, cx: 1, luma: true, chroma: (e & 1) == 0)
+                } else if c422 {
+                    this.dbm_edge!(cur: cur, pm: pm, lo: lo0 + (4 * e * ls), la: 1, lx: ls,
+                            co: co0 + (4 * e * cs), ca: 1, cx: cs, luma: luma, chroma: true)
+                } else {
+                    this.dbm_edge!(cur: cur, pm: pm, lo: lo0 + (4 * e * ls), la: 1, lx: ls,
+                            co: co0 + (2 * e * cs), ca: 1, cx: cs, luma: true, chroma: (e & 1) == 0)
+                }
+            }
+            e += 1
+        }
+        dir += 1
+    }
+}
+
+// mc_rect! for MBAFF field macroblocks: ref_idx r is the field of frame
+// r / 2 with the current parity for even r.
+pri func decoder.mc_rect_field!(arena: roslice base.u8, bx: base.u32[..= 3], by: base.u32[..= 3],
+        w: base.u32[..= 4], h: base.u32[..= 4], r0: base.u32[..= 255], r1: base.u32[..= 255]) base.bool {
+    var p : base.u32[..= 36]
+    var l : base.u32[..= 2]
+    var r : base.u32[..= 255]
+    var s : base.u32[..= 63]
+    var par : base.u32[..= 1]
+    var mv : base.u32
+    var good : base.bool
+
+    p = 9 + (8 * args.by) + args.bx
+    while l < 2 {
+        r = args.r0
+        if l == 1 {
+            r = args.r1
+        }
+        if r < 64 {
+            s = (this.ref_slot[(l * 32) + (r >> 1)] as base.u32) & 63
+            par = (r & 1) ^ this.m_bot
+            mv = this.c_mv[(l * 40) + p]
+            good = this.ref_ready!(slot: s, par: par, mv: mv, by: args.by, h: args.h)
+            if not good {
+                return false
+            }
+            good = this.mc_luma!(arena: args.arena, dst: l, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+            if this.chroma_fmt == 1 {
+                good = this.mc_chroma!(arena: args.arena, dst: l, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+            } else if this.chroma_fmt == 2 {
+                good = this.mc_chroma422!(arena: args.arena, dst: l, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+            }
+        }
+        l += 1
+    }
+    this.combine!(bx: args.bx, by: args.by, w: args.w, h: args.h, r0: args.r0, r1: args.r1)
+    return true
+}
+
+// The skip flag (or skip run) and mb_field_decoding_flag of the current
+// macroblock of an MBAFF frame, with its neighbours set up. A skipped top
+// macroblock takes the flag that its bottom macroblock carries: with
+// CABAC the bottom's mb_skip_flag is decoded first (clause 7.3.4).
+pri func decoder.mbaff_pre!(src: roslice base.u8) base.u32[..= 1] {
+    var skip : base.u32[..= 1]
+    var f : base.bool
+    var top : base.u32[..= 1024]
+
+    this.m_bot = this.mb_y & 1
+    if this.m_bot == 0 {
+        this.m_field = this.infer_field()
+        this.top_skipped = false
+        this.setup_mbaff!()
+        if this.cavlc {
+            if this.sh_type <> 2 {
+                if this.cv_need_run {
+                    this.cv_skip_left = this.cv_ue!(src: args.src)
+                    this.cv_need_run = false
+                }
+                if this.cv_skip_left > 0 {
+                    this.cv_skip_left -= 1
+                    skip = 1
+                }
+            }
+            if (skip == 0) or ((this.cv_skip_left == 0) and this.cv_more()) {
+                f = this.decode_field_flag!(src: args.src)
+                if (f and (not this.m_field)) or ((not f) and this.m_field) {
+                    this.m_field = f
+                    this.setup_mbaff!()
+                }
+            }
+        } else {
+            if this.sh_type <> 2 {
+                skip = this.decode_skip_flag!(src: args.src)
+            }
+            if (skip <> 0) and (this.mb_y < 511) {
+                top = this.idx_cur
+                this.mi_flags[top] = F_SKIP as base.u8
+                this.mb_y |= 1
+                this.m_bot = 1
+                this.setup_mbaff!()
+                this.next_skip = this.decode_skip_flag!(src: args.src)
+                this.mb_y &= 0x1FE
+                this.m_bot = 0
+                if this.next_skip == 0 {
+                    this.m_field = this.decode_field_flag!(src: args.src)
+                }
+                this.setup_mbaff!()
+            } else if skip == 0 {
+                f = this.decode_field_flag!(src: args.src)
+                if (f and (not this.m_field)) or ((not f) and this.m_field) {
+                    this.m_field = f
+                    this.setup_mbaff!()
+                }
+            }
+        }
+        this.top_skipped = skip <> 0
+        return skip
+    }
+
+    this.setup_mbaff!()
+    if this.cavlc {
+        if this.sh_type <> 2 {
+            if this.cv_need_run {
+                this.cv_skip_left = this.cv_ue!(src: args.src)
+                this.cv_need_run = false
+            }
+            if this.cv_skip_left > 0 {
+                this.cv_skip_left -= 1
+                skip = 1
+            }
+        }
+    } else if this.sh_type <> 2 {
+        if this.top_skipped {
+            skip = this.next_skip
+        } else {
+            skip = this.decode_skip_flag!(src: args.src)
+        }
+    }
+    return skip
+}
+
+// Copies n samples of the pair-row buffers from index s to index d (within
+// rb_y when luma, else rb_c), or into the saved lines (line_y or line_c)
+// when save.
+pri func decoder.copy_rbm!(luma: base.bool, save: base.bool, s: base.u32, d: base.u32, n: base.u32[..= 4096]) {
+    var i : base.u32[..= 4096]
+    var a : base.u32
+    var b : base.u32
+
+    while (i < args.n) and (i < 4096) {
+        a = args.s ~mod+ i
+        b = args.d ~mod+ i
+        if args.luma {
+            if this.hbd {
+                if args.save {
+                    this.line_y16[b.min(no_more_than: 16415)] = this.rb_y16[a.min(no_more_than: 164159)]
+                } else {
+                    this.rb_y16[b.min(no_more_than: 164159)] = this.rb_y16[a.min(no_more_than: 164159)]
+                }
+            } else if args.save {
+                this.line_y[b.min(no_more_than: 16415)] = this.rb_y[a.min(no_more_than: 164159)]
+            } else {
+                this.rb_y[b.min(no_more_than: 164159)] = this.rb_y[a.min(no_more_than: 164159)]
+            }
+        } else {
+            if this.hbd {
+                if args.save {
+                    this.line_c16[b.min(no_more_than: 16447)] = this.rb_c16[a.min(no_more_than: 148031)]
+                } else {
+                    this.rb_c16[b.min(no_more_than: 148031)] = this.rb_c16[a.min(no_more_than: 148031)]
+                }
+            } else if args.save {
+                this.line_c[b.min(no_more_than: 16447)] = this.rb_c[a.min(no_more_than: 148031)]
+            } else {
+                this.rb_c[b.min(no_more_than: 148031)] = this.rb_c[a.min(no_more_than: 148031)]
+            }
+        }
+        i += 1
+    }
+}
+
+// Writes n samples from index s of rb_y (luma) or rb_c to the arena at
+// sample offset off.
+pri func decoder.put_rbm!(arena: slice base.u8, off: base.u64, luma: base.bool, s: base.u32[..= 164159], n: base.u32[..= 4096]) {
+    var dst : slice base.u8
+    var wl : base.u64
+    var se : base.u32
+
+    if this.hbd {
+        this.put_row16!(arena: args.arena, off: args.off, luma: args.luma, s: args.s, n: args.n)
+        return nothing
+    }
+    if args.off > args.arena.length() {
+        return nothing
+    }
+    dst = args.arena[args.off ..]
+    wl = args.n as base.u64
+    if wl > dst.length() {
+        return nothing
+    }
+    dst = dst[.. wl]
+    se = args.s + args.n
+    if args.luma {
+        if (se <= 164160) and (args.s <= se) {
+            dst.copy_from_slice!(s: this.rb_y[args.s .. se])
+        }
+    } else if se <= 148032 {
+        if args.s <= se {
+            dst.copy_from_slice!(s: this.rb_c[args.s .. se])
+        }
+    }
+}
+
+// Keeps the unfiltered last lines of the current pair row for intra
+// prediction: lines 30 and 31 (chroma 14 and 15, or 30 and 31 in 4:2:2).
+// All that ends a pair row of a picture split with set_deblock_split!.
+pri func decoder.save_pair_lines!() {
+    var w : base.u32[..= 4096]
+    var cw : base.u32[..= 2048]
+    var k : base.u32[..= 2]
+    var p : base.u32[..= 2]
+    var cpl : base.u32[..= 36]
+    var cm : base.u32[..= 32]
+
+    w = 16 * this.pic_wmbs.min(no_more_than: 256)
+    cw = 8 * this.pic_wmbs.min(no_more_than: 256)
+    cpl = 20
+    cm = 16
+    if this.chroma_fmt == 2 {
+        cpl = 36
+        cm = 32
+    }
+    while k < 2 {
+        this.copy_rbm!(luma: true, save: true, s: ((38 + k) * RBM_Y) + 8, d: (k * 8208) + 8, n: w)
+        if (this.chroma_fmt == 1) or (this.chroma_fmt == 2) {
+            p = 0
+            while p < 2,
+                    inv k < 2,
+            {
+                this.copy_rbm!(luma: false, save: true, s: (((p * cpl) + cm + 2 + k) * RBM_C) + 8, d: (k * 8224) + (p * 4112) + 8, n: cw)
+                p += 1
+            }
+        }
+        k += 1
+    }
+}
+
+// Ends a pair row of an MBAFF frame: keeps the unfiltered last lines for
+// intra prediction, deblocks the pair row's macroblocks in decoding order
+// and writes the lines that later pair rows no longer change: field
+// macroblocks filter up to six luma lines (two chroma lines) above their
+// pair. rb_y row r holds frame line 32 * P + r - 8 and rb_c row r of a
+// plane (cpl rows: 4 + 16 in 4:2:0, 4 + 32 in 4:2:2) chroma line
+// (cpl - 4) * P + r - 4.
+pri func decoder.finish_pair_row!(arena: slice base.u8) {
+    var x : base.u32[..= 256]
+    var pr : base.u32[..= 255]
+    var last : base.bool
+    var w : base.u32[..= 4096]
+    var cw : base.u32[..= 2048]
+    var k : base.u32[..= 40]
+    var k0 : base.u32[..= 8]
+    var k1 : base.u32[..= 40]
+    var p : base.u32[..= 2]
+    var line : base.u32
+    var off : base.u64
+    var j : base.u32
+    var cpl : base.u32[..= 36]
+    var cm : base.u32[..= 32]
+
+    j = this.mb_y >> 1
+    pr = j.min(no_more_than: 255)
+    w = 16 * this.pic_wmbs.min(no_more_than: 256)
+    cw = 8 * this.pic_wmbs.min(no_more_than: 256)
+    last = ((2 * pr) + 2) >= this.pic_hmbs
+    cpl = 20
+    cm = 16
+    if this.chroma_fmt == 2 {
+        cpl = 36
+        cm = 32
+    }
+
+    this.save_pair_lines!()
+
+    while (x < this.pic_wmbs) and (x < 256) {
+        this.deblock_mb_mbaff!(x: x, bot: 0)
+        this.deblock_mb_mbaff!(x: x, bot: 1)
+        x += 1
+    }
+
+    k0 = 2
+    if pr == 0 {
+        k0 = 8
+    }
+    k1 = 34
+    if last {
+        k1 = 40
+    }
+    k = k0
+    while (k < k1) and (k < 40) {
+        line = ((32 * pr) + k) ~mod- 8
+        off = ((this.cur_slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.out_off_y
+        off = off ~mod+ ((line as base.u64) ~mod* this.out_stride_y)
+        this.put_rbm!(arena: args.arena, off: off, luma: true, s: (k * RBM_Y) + 8, n: w)
+        k += 1
+    }
+
+    if (this.chroma_fmt == 0) and (pr == 0) {
+        j = 0
+        if this.hbd {
+            while j < 82240 {
+                this.rb_c16[j] = ((1 as base.u32) << (7 + this.bd_shift)) as base.u16
+                j += 1
+            }
+        } else {
+            while j < 82240 {
+                this.rb_c[j] = 128
+                j += 1
+            }
+        }
+    }
+    p = 0
+    while p < 2 {
+        k0 = 2
+        if pr == 0 {
+            k0 = 4
+        }
+        k1 = cm + 2
+        if last {
+            k1 = cpl
+        }
+        k = k0
+        while (k < k1) and (k < 36),
+                inv p < 2,
+        {
+            line = ((cm * pr) + k) ~mod- 4
+            off = ((this.cur_slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.out_off_c
+            off = off ~mod+ this.y_size
+            off = off ~mod+ ((p as base.u64) ~mod* this.c_size)
+            off = off ~mod+ ((line as base.u64) ~mod* this.out_stride_c)
+            this.put_rbm!(arena: args.arena, off: off, luma: false, s: (((p * cpl) + k) * RBM_C) + 8, n: cw)
+            k += 1
+        }
+        p += 1
+    }
+
+    // The last eight luma and four chroma lines stay for the next pair row.
+    k = 0
+    while k < 8 {
+        this.copy_rbm!(luma: true, save: false, s: ((32 + k) * RBM_Y) + 8, d: (k * RBM_Y) + 8, n: w)
+        k += 1
+    }
+    p = 0
+    while p < 2 {
+        k = 0
+        while k < 4,
+                inv p < 2,
+        {
+            this.copy_rbm!(luma: false, save: false, s: (((p * cpl) + cm + k) * RBM_C) + 8, d: (((p * cpl) + k) * RBM_C) + 8, n: cw)
+            k += 1
+        }
+        p += 1
+    }
+}

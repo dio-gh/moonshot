@@ -1,0 +1,78 @@
+// The Vorbis synthesis's 128-bit rescaling, added to the wide_math struct of
+// aac/wide.wuffs, which the build passes with this package's sources.
+
+// Rescales the signed 128-bit (hi, lo): divides by 2^right when right > 0,
+// rounding to nearest with ties toward positive infinity, or else multiplies
+// by 2^left, saturating to +/-2^125 when the product would reach 2^125.
+pri func wide_math.rescale!(right: base.u32, left: base.u32) {
+    var hi    : base.u64
+    var lo    : base.u64
+    var sum   : base.u64
+    var count : base.u32
+    var sign  : base.u64
+
+    hi = this.hi
+    lo = this.lo
+    if args.right > 0 {
+        if args.right >= 128 {
+            // |value| / 2^right < 1/2 unless right is 128 and |value| >= 2^127,
+            // which cannot occur: callers keep |value| below 2^126.
+            this.hi = 0
+            this.lo = 0
+            return nothing
+        }
+        count = args.right
+        if count < 64 {
+            sum = lo ~mod+ ((1 as base.u64) ~mod<< ((count ~mod- 1) & 63))
+            if sum < lo {
+                hi ~mod+= 1
+            }
+            this.lo = (sum >> (count & 63)) | (hi ~mod<< ((64 ~mod- count) & 63))
+            this.hi = this.util.sign_extend_rshift_u64(a: hi, n: count & 63)
+        } else if count == 64 {
+            if (lo >> 63) <> 0 {
+                hi ~mod+= 1
+            }
+            this.lo = hi
+            this.hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        } else {
+            hi ~mod+= (1 as base.u64) ~mod<< ((count ~mod- 65) & 63)
+            this.lo = this.util.sign_extend_rshift_u64(a: hi, n: (count ~mod- 64) & 63)
+            this.hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        }
+        return nothing
+    }
+    if args.left == 0 {
+        return nothing
+    }
+    // The shifted value fits below 2^125 only if the magnitude's bit length
+    // plus the shift is at most 125. Negative values are measured by their
+    // one's complement, which has the same bit length as -value - 1.
+    sign = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+    if (hi ^ sign) <> 0 {
+        count = 64 ~mod+ this.bit_length(v: hi ^ sign)
+    } else {
+        count = this.bit_length(v: lo ^ sign)
+    }
+    if (count ~mod+ args.left) > 125 {
+        this.saturate!(negative: sign <> 0)
+        return nothing
+    }
+    count = args.left
+    if count >= 64 {
+        this.hi = lo ~mod<< ((count ~mod- 64) & 63)
+        this.lo = 0
+    } else {
+        this.hi = (hi ~mod<< (count & 63)) | (lo >> ((64 ~mod- count) & 63))
+        this.lo = lo ~mod<< (count & 63)
+    }
+}
+
+pri func wide_math.saturate!(negative: base.bool) {
+    if args.negative {
+        this.hi = 0xE000_0000_0000_0000
+    } else {
+        this.hi = 0x2000_0000_0000_0000
+    }
+    this.lo = 0
+}

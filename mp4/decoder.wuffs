@@ -1,0 +1,861 @@
+// ISO BMFF box framing. The caller supplies the enclosing extent and handles
+// payloads. Box size includes its complete header, including the UUID.
+pub status "#invalid box size"
+pub status "#parent overrun"
+pub status "#truncated box header"
+
+pub struct decoder?(
+        last_type   : base.u32,
+        last_offset : base.u64,
+        last_start  : base.u64,
+        last_end    : base.u64,
+)
+
+pub func decoder.box_type() base.u32 {
+    return this.last_type
+}
+pub func decoder.box_offset() base.u64 {
+    return this.last_offset
+}
+pub func decoder.payload_offset() base.u64 {
+    return this.last_start
+}
+pub func decoder.box_end() base.u64 {
+    return this.last_end
+}
+
+// limit is the known exclusive end of the parent (file length at the top
+// level). allow_to_end permits a size-zero top-level box.
+pub func decoder.read_header?(src: base.io_reader, limit: base.u64, allow_to_end: base.bool) {
+    var start : base.u64
+    var pos : base.u64
+    var saved_limit : base.u64
+    var saved_to_end : base.bool
+    var size : base.u64
+    var box_type : base.u32
+    var i : base.u32
+    var width : base.u32
+    var octet : base.u8
+    var extended : base.bool
+
+    start = args.src.position()
+    pos = start
+    saved_limit = args.limit
+    saved_to_end = args.allow_to_end
+    width = 8
+    if start == saved_limit {
+        return base."@end of data"
+    }
+
+    while i < width {
+        if (args.limit <> saved_limit) or ((args.allow_to_end and (not saved_to_end)) or (saved_to_end and (not args.allow_to_end))) {
+            return base."#bad argument"
+        }
+        if args.src.position() <> pos {
+            return base."#bad I/O position"
+        }
+        if pos >= saved_limit {
+            return "#parent overrun"
+        }
+        if args.src.length() < 1 {
+            if args.src.is_closed() {
+                return "#truncated box header"
+            }
+            yield? base."$short read"
+            continue
+        }
+
+        octet = args.src.peek_u8()
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        pos ~sat+= 1
+        if i < 4 {
+            size = (size ~mod<< 8) | (octet as base.u64)
+        } else if i < 8 {
+            box_type = (box_type ~mod<< 8) | (octet as base.u32)
+        } else if extended {
+            if i < 16 {
+                size = (size ~mod<< 8) | (octet as base.u64)
+            }
+        }
+        i ~sat+= 1
+
+        if i == 8 {
+            if size == 1 {
+                extended = true
+                size = 0
+                width = 16
+            } else if size == 0 {
+                if not saved_to_end {
+                    return "#invalid box size"
+                }
+                size = saved_limit ~sat- start
+            }
+            if box_type == 0x75756964 {
+                width ~sat+= 16
+            }
+        }
+    }
+
+    if size < (width as base.u64) {
+        return "#invalid box size"
+    }
+    if size > (saved_limit ~sat- start) {
+        return "#parent overrun"
+    }
+    this.last_type = box_type
+    this.last_offset = start
+    this.last_start = pos
+    this.last_end = start ~sat+ size
+}
+
+
+
+// ---- Box payload parsers ----
+//
+// The functions below read the payload of one box, held in memory, given as
+// src. They decide every field's meaning, and the host only assembles the
+// index from the results. References are to ISO/IEC 14496-12, and to
+// libavformat/mov.c of FFmpeg 9.0.1 where it decides how a field is read.
+
+pub status "#invalid edit list"
+pub status "#invalid fragment box"
+pub status "#invalid header box"
+pub status "#invalid sample group"
+pub status "#invalid sample size table"
+pub status "#invalid track run"
+pub status "#too many track extends"
+pub status "#unknown fragment track"
+
+// Classy (?), so that the generated C initializes it inside the other
+// structs.
+pri struct field_reader?(
+        unused : base.u32,
+)
+
+// A big-endian field of a payload. Callers check the payload length first,
+// so the 0 returned outside the payload never decides a result.
+pri func field_reader.u32_at(src: roslice base.u8, at: base.u64) base.u32 {
+    var s : roslice base.u8
+
+    if args.at <= args.src.length() {
+        s = args.src[args.at ..]
+        if s.length() >= 4 {
+            return s.peek_u32be()
+        }
+    }
+    return 0
+}
+
+pri func field_reader.u64_at(src: roslice base.u8, at: base.u64) base.u64 {
+    var s : roslice base.u8
+
+    if args.at <= args.src.length() {
+        s = args.src[args.at ..]
+        if s.length() >= 8 {
+            return s.peek_u64be()
+        }
+    }
+    return 0
+}
+
+// Two's complement, as FFmpeg reads every composition offset and a version 0
+// edit's media time, and as QuickTime defines its composition offsets.
+pri func field_reader.signed(value: base.u32) base.i64 {
+    if args.value >= 0x8000_0000 {
+        return ((args.value & 0x7FFF_FFFF) as base.i64) - 0x8000_0000
+    }
+    return args.value as base.i64
+}
+
+// Movie fragments (8.8). The track extends defaults (trex, 8.8.3) of every
+// track, then for each track fragment its header (tfhd, 8.8.7) resolved
+// against them and its base media decode time (tfdt, 8.8.12).
+pub struct fragment_header?(
+        trex_count       : base.u32[..= 256],
+        trex_track       : array[256] base.u32,
+        trex_description : array[256] base.u32,
+        trex_duration    : array[256] base.u32,
+        trex_size        : array[256] base.u32,
+        trex_flags       : array[256] base.u32,
+        last_track       : base.u32,
+        last_tf_flags    : base.u32,
+        last_base        : base.u64,
+        last_description : base.u32,
+        last_duration    : base.u32,
+        last_size        : base.u32,
+        last_flags       : base.u32,
+        last_decode_time : base.u64,
+) + (
+        fields : field_reader,
+)
+
+// The track of the latest tfhd, also after "#unknown fragment track".
+pub func fragment_header.track_id() base.u32 {
+    return this.last_track
+}
+
+// The tfhd flags. 0x010000 marks a fragment of empty duration.
+pub func fragment_header.tf_flags() base.u32 {
+    return this.last_tf_flags
+}
+
+// The file offset that the track runs' data offsets are relative to.
+pub func fragment_header.base_data_offset() base.u64 {
+    return this.last_base
+}
+
+// The one-based sample description index of the fragment's samples.
+pub func fragment_header.description_index() base.u32 {
+    return this.last_description
+}
+
+pub func fragment_header.default_duration() base.u32 {
+    return this.last_duration
+}
+
+pub func fragment_header.default_size() base.u32 {
+    return this.last_size
+}
+
+pub func fragment_header.default_flags() base.u32 {
+    return this.last_flags
+}
+
+pub func fragment_header.decode_time() base.u64 {
+    return this.last_decode_time
+}
+
+// Read a trex payload. FFmpeg ignores its version and flags, and a later trex
+// of the same track never replaces the first.
+pub func fragment_header.add_trex!(src: roslice base.u8) base.status {
+    var n : base.u32[..= 256]
+
+    if args.src.length() < 24 {
+        return "#invalid fragment box"
+    }
+    n = this.trex_count
+    if n < 256 {
+        this.trex_track[n] = this.fields.u32_at(src: args.src, at: 4)
+        this.trex_description[n] = this.fields.u32_at(src: args.src, at: 8)
+        this.trex_duration[n] = this.fields.u32_at(src: args.src, at: 12)
+        this.trex_size[n] = this.fields.u32_at(src: args.src, at: 16)
+        this.trex_flags[n] = this.fields.u32_at(src: args.src, at: 20)
+        this.trex_count = n + 1
+        return ok
+    }
+    return "#too many track extends"
+}
+
+// Read a tfhd payload. The base data offset is the explicit one, else the
+// moof's start with default-base-is-moof, else implicit_offset: the moof's
+// start for the first track fragment, then the end of the data of the
+// previous track run, as FFmpeg tracks it. Absent fields take the trex
+// defaults. A track without a trex is "#unknown fragment track", whose track
+// ID track_id still reports.
+pub func fragment_header.tfhd!(src: roslice base.u8, moof_offset: base.u64, implicit_offset: base.u64) base.status {
+    var flags : base.u32
+    var track : base.u32
+    var need : base.u64
+    var at : base.u64
+    var i : base.u32
+    var found : base.u32[..= 255]
+    var known : base.bool
+
+    if args.src.length() < 8 {
+        return "#invalid fragment box"
+    }
+    flags = this.fields.u32_at(src: args.src, at: 0) & 0xFF_FFFF
+    track = this.fields.u32_at(src: args.src, at: 4)
+    if track == 0 {
+        return "#invalid fragment box"
+    }
+    need = 8
+    if (flags & 0x01) <> 0 {
+        need ~mod+= 8
+    }
+    if (flags & 0x02) <> 0 {
+        need ~mod+= 4
+    }
+    if (flags & 0x08) <> 0 {
+        need ~mod+= 4
+    }
+    if (flags & 0x10) <> 0 {
+        need ~mod+= 4
+    }
+    if (flags & 0x20) <> 0 {
+        need ~mod+= 4
+    }
+    if args.src.length() < need {
+        return "#invalid fragment box"
+    }
+    this.last_track = track
+    this.last_tf_flags = flags
+    while i < 256 {
+        if i >= this.trex_count {
+            break
+        }
+        if this.trex_track[i] == track {
+            found = i
+            known = true
+            break
+        }
+        i += 1
+    }
+    if not known {
+        return "#unknown fragment track"
+    }
+
+    at = 8
+    if (flags & 0x01) <> 0 {
+        this.last_base = this.fields.u64_at(src: args.src, at: at)
+        at ~mod+= 8
+    } else if (flags & 0x02_0000) <> 0 {
+        this.last_base = args.moof_offset
+    } else {
+        this.last_base = args.implicit_offset
+    }
+    this.last_description = this.trex_description[found]
+    if (flags & 0x02) <> 0 {
+        this.last_description = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    this.last_duration = this.trex_duration[found]
+    if (flags & 0x08) <> 0 {
+        this.last_duration = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    this.last_size = this.trex_size[found]
+    if (flags & 0x10) <> 0 {
+        this.last_size = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    this.last_flags = this.trex_flags[found]
+    if (flags & 0x20) <> 0 {
+        this.last_flags = this.fields.u32_at(src: args.src, at: at)
+    }
+    return ok
+}
+
+// Read a tfdt payload: a 32-bit time in version 0, a 64-bit one in version 1.
+pub func fragment_header.tfdt!(src: roslice base.u8) base.status {
+    var version : base.u32
+
+    if args.src.length() < 8 {
+        return "#invalid fragment box"
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    if version == 0 {
+        this.last_decode_time = this.fields.u32_at(src: args.src, at: 4) as base.u64
+        return ok
+    }
+    if (version == 1) and (args.src.length() >= 12) {
+        this.last_decode_time = this.fields.u64_at(src: args.src, at: 4)
+        return ok
+    }
+    return "#invalid fragment box"
+}
+
+// A track run (trun, 8.8.8), read one sample at a time. Absent fields take
+// the defaults of the track fragment header, and the first sample's flags
+// may be given apart. Each entry must lie inside the payload, as FFmpeg
+// requires. The composition offset is signed in either version, as FFmpeg
+// reads it.
+pub struct run_reader?(
+        run_flags      : base.u32,
+        run_count      : base.u32,
+        run_left       : base.u32,
+        run_offset     : base.u32,
+        run_first      : base.u32,
+        pos            : base.u64,
+        dflt_duration  : base.u32,
+        dflt_size      : base.u32,
+        dflt_flags     : base.u32,
+        last_duration  : base.u32,
+        last_size      : base.u32,
+        last_flags     : base.u32,
+        last_offset    : base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func run_reader.sample_count() base.u32 {
+    return this.run_count
+}
+
+pub func run_reader.has_data_offset() base.u32 {
+    return this.run_flags & 0x01
+}
+
+// The data offset, relative to the base data offset.
+pub func run_reader.data_offset() base.i64 {
+    return this.fields.signed(value: this.run_offset)
+}
+
+pub func run_reader.duration() base.u32 {
+    return this.last_duration
+}
+
+pub func run_reader.size() base.u32 {
+    return this.last_size
+}
+
+pub func run_reader.flags() base.u32 {
+    return this.last_flags
+}
+
+// 1 for FFmpeg's keyframe: neither sample_is_non_sync_sample nor
+// sample_depends_on equal to 1. Else 0.
+pub func run_reader.sync() base.u32 {
+    if (this.last_flags & 0x0101_0000) == 0 {
+        return 1
+    }
+    return 0
+}
+
+pub func run_reader.has_composition_offset() base.u32 {
+    return (this.run_flags >> 11) & 1
+}
+
+pub func run_reader.composition_offset() base.i64 {
+    return this.fields.signed(value: this.last_offset)
+}
+
+pub func run_reader.start!(src: roslice base.u8, default_duration: base.u32, default_size: base.u32, default_flags: base.u32) base.status {
+    var flags : base.u32
+    var at : base.u64
+    var entry : base.u64
+
+    if args.src.length() < 8 {
+        return "#invalid track run"
+    }
+    flags = this.fields.u32_at(src: args.src, at: 0) & 0xFF_FFFF
+    this.run_flags = flags
+    this.run_count = this.fields.u32_at(src: args.src, at: 4)
+    this.run_offset = 0
+    this.run_first = args.default_flags
+    this.dflt_duration = args.default_duration
+    this.dflt_size = args.default_size
+    this.dflt_flags = args.default_flags
+    at = 8
+    if (flags & 0x01) <> 0 {
+        this.run_offset = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    if (flags & 0x04) <> 0 {
+        this.run_first = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    if args.src.length() < at {
+        return "#invalid track run"
+    }
+    entry = 0
+    if (flags & 0x100) <> 0 {
+        entry ~mod+= 4
+    }
+    if (flags & 0x200) <> 0 {
+        entry ~mod+= 4
+    }
+    if (flags & 0x400) <> 0 {
+        entry ~mod+= 4
+    }
+    if (flags & 0x800) <> 0 {
+        entry ~mod+= 4
+    }
+    if entry > 0 {
+        if (this.run_count as base.u64) > ((args.src.length() ~sat- at) / entry) {
+            return "#invalid track run"
+        }
+    }
+    this.pos = at
+    this.run_left = this.run_count
+    return ok
+}
+
+// Read the next sample of the run started by start.
+pub func run_reader.next!(src: roslice base.u8) base.status {
+    var at : base.u64
+
+    if this.run_left == 0 {
+        return "#invalid track run"
+    }
+    at = this.pos
+    this.last_duration = this.dflt_duration
+    this.last_size = this.dflt_size
+    this.last_flags = this.dflt_flags
+    if this.run_left == this.run_count {
+        this.last_flags = this.run_first
+    }
+    this.last_offset = 0
+    if (this.run_flags & 0x100) <> 0 {
+        this.last_duration = this.fields.u32_at(src: args.src, at: at)
+        at ~sat+= 4
+    }
+    if (this.run_flags & 0x200) <> 0 {
+        this.last_size = this.fields.u32_at(src: args.src, at: at)
+        at ~sat+= 4
+    }
+    if (this.run_flags & 0x400) <> 0 {
+        this.last_flags = this.fields.u32_at(src: args.src, at: at)
+        at ~sat+= 4
+    }
+    if (this.run_flags & 0x800) <> 0 {
+        this.last_offset = this.fields.u32_at(src: args.src, at: at)
+        at ~sat+= 4
+    }
+    if at > args.src.length() {
+        return "#invalid track run"
+    }
+    this.pos = at
+    this.run_left ~sat-= 1
+    return ok
+}
+
+// An edit list (elst, 8.6.6). As in FFmpeg, a version 0 media time is a
+// signed 32-bit value, and an entry count that disagrees with the payload
+// gives way to the number of entries the payload holds. FFmpeg rejects a
+// version 1 duration beyond the signed 64-bit range. The media rate is the
+// 16.16 fixed-point field.
+pub struct edit_reader?(
+        version    : base.u32,
+        entries    : base.u32,
+        left       : base.u32,
+        pos        : base.u64,
+        last_duration : base.u64,
+        last_time  : base.i64,
+        last_rate  : base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func edit_reader.count() base.u32 {
+    return this.entries
+}
+
+// In movie timescale ticks.
+pub func edit_reader.segment_duration() base.u64 {
+    return this.last_duration
+}
+
+// -1 for an empty edit, else the media time in media timescale ticks.
+pub func edit_reader.media_time() base.i64 {
+    return this.last_time
+}
+
+pub func edit_reader.media_rate() base.u32 {
+    return this.last_rate
+}
+
+pub func edit_reader.start!(src: roslice base.u8) base.status {
+    var count : base.u64
+
+    if args.src.length() < 8 {
+        return "#invalid edit list"
+    }
+    this.version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    if this.version > 1 {
+        return "#invalid edit list"
+    }
+    count = (args.src.length() ~sat- 8) / 12
+    if this.version == 1 {
+        count = (args.src.length() ~sat- 8) / 20
+    }
+    if count > 0xFFFF_FFFF {
+        return "#invalid edit list"
+    }
+    this.entries = count as base.u32
+    this.left = this.entries
+    this.pos = 8
+    return ok
+}
+
+pub func edit_reader.next!(src: roslice base.u8) base.status {
+    var at : base.u64
+    var time : base.u64
+
+    if this.left == 0 {
+        return "#invalid edit list"
+    }
+    at = this.pos
+    if this.version == 1 {
+        this.last_duration = this.fields.u64_at(src: args.src, at: at)
+        time = this.fields.u64_at(src: args.src, at: at ~sat+ 8)
+        if this.last_duration > 0x7FFF_FFFF_FFFF_FFFF {
+            return "#invalid edit list"
+        }
+        if time == 0xFFFF_FFFF_FFFF_FFFF {
+            this.last_time = -1
+        } else if time > 0x7FFF_FFFF_FFFF_FFFF {
+            return "#invalid edit list"
+        } else {
+            this.last_time = time as base.i64
+        }
+        this.last_rate = this.fields.u32_at(src: args.src, at: at ~sat+ 16)
+        at ~sat+= 20
+    } else {
+        this.last_duration = this.fields.u32_at(src: args.src, at: at) as base.u64
+        this.last_time = this.fields.signed(value: this.fields.u32_at(src: args.src, at: at ~sat+ 4))
+        this.last_rate = this.fields.u32_at(src: args.src, at: at ~sat+ 8)
+        at ~sat+= 12
+    }
+    if at > args.src.length() {
+        return "#invalid edit list"
+    }
+    this.pos = at
+    this.left ~sat-= 1
+    return ok
+}
+
+// Sample sizes: an stsz (8.7.3.2) with a fixed size or 32-bit entries, or a
+// compact stz2 (8.7.3.3) with 4-, 8- or 16-bit entries, the first of two
+// 4-bit entries in the high bits. FFmpeg also takes 32-bit stz2 entries.
+pub struct sample_sizes?(
+        fixed_size : base.u32,
+        entries    : base.u32,
+        bits       : base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func sample_sizes.count() base.u32 {
+    return this.entries
+}
+
+// The size shared by every sample, or 0 when each has its own.
+pub func sample_sizes.fixed() base.u32 {
+    return this.fixed_size
+}
+
+pub func sample_sizes.start!(src: roslice base.u8, compact: base.bool) base.status {
+    var need : base.u64
+
+    if args.src.length() < 12 {
+        return "#invalid sample size table"
+    }
+    this.entries = this.fields.u32_at(src: args.src, at: 8)
+    this.fixed_size = 0
+    this.bits = 32
+    if not args.compact {
+        this.fixed_size = this.fields.u32_at(src: args.src, at: 4)
+        if this.fixed_size <> 0 {
+            this.bits = 0
+            return ok
+        }
+    } else {
+        this.bits = this.fields.u32_at(src: args.src, at: 4) & 0xFF
+        if (this.bits <> 4) and (this.bits <> 8) and (this.bits <> 16) and (this.bits <> 32) {
+            return "#invalid sample size table"
+        }
+    }
+    need = (((this.entries as base.u64) * (this.bits as base.u64)) + 4) >> 3
+    if (args.src.length() ~sat- 12) < need {
+        return "#invalid sample size table"
+    }
+    return ok
+}
+
+// The size of sample index, which the caller keeps below count.
+pub func sample_sizes.size(src: roslice base.u8, index: base.u32) base.u32 {
+    var at : base.u64
+    var s : roslice base.u8
+
+    if this.bits == 0 {
+        return this.fixed_size
+    } else if this.bits == 32 {
+        return this.fields.u32_at(src: args.src, at: 12 + ((args.index as base.u64) * 4))
+    }
+    if this.bits == 16 {
+        at = 12 + ((args.index as base.u64) * 2)
+    } else if this.bits == 8 {
+        at = 12 + (args.index as base.u64)
+    } else {
+        at = 12 + ((args.index as base.u64) >> 1)
+    }
+    if at < args.src.length() {
+        s = args.src[at ..]
+        if this.bits == 16 {
+            if s.length() >= 2 {
+                return s.peek_u16be() as base.u32
+            }
+        } else if s.length() >= 1 {
+            if this.bits == 8 {
+                return s[0] as base.u32
+            } else if (args.index & 1) == 0 {
+                return (s[0] >> 4) as base.u32
+            }
+            return (s[0] & 15) as base.u32
+        }
+    }
+    return 0
+}
+
+// The transformation matrix of a movie header (mvhd, 8.2.2) or a track
+// header (tkhd, 8.3.2), {a, b, u, c, d, v, x, y, w}: a point (p, q) of the
+// picture is presented at (a p + c q + x, b p + d q + y). Every value is
+// 16.16 fixed point except u, v and w, which are 2.30. value returns the
+// two's complement bits.
+pub struct display_matrix?(
+        values : array[9] base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func display_matrix.value(i: base.u32) base.u32 {
+    if args.i < 9 {
+        return this.values[args.i]
+    }
+    return 0
+}
+
+// src is the payload of a tkhd box (is_track) or of an mvhd box, with its
+// FullBox header. Versions 0 and 1 differ in the width of their times.
+pub func display_matrix.read!(src: roslice base.u8, is_track: base.bool) base.status {
+    var version : base.u32
+    var at      : base.u64
+    var i       : base.u32
+
+    if args.src.length() < 4 {
+        return "#invalid header box"
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    if version > 1 {
+        return "#invalid header box"
+    }
+    at = 36
+    if args.is_track {
+        at = 40
+    }
+    if version == 1 {
+        at ~mod+= 12
+    }
+    if args.src.length() < (at ~mod+ 36) {
+        return "#invalid header box"
+    }
+    while i < 9 {
+        this.values[i] = this.fields.u32_at(src: args.src, at: at ~mod+ ((i as base.u64) * 4))
+        i += 1
+    }
+    return ok
+}
+
+// The roll recovery group (roll, 10.1) of a sample table: the description
+// group (sgpd) and its sample mapping (sbgp). FFmpeg reads neither. The
+// group says how many earlier samples, as a negative roll distance, an
+// audio decoder must decode before a sample's output is correct.
+pub struct roll_group?(
+        found_descriptions : base.u32,
+        first_distance     : base.u32,
+        found_mapping      : base.bool,
+        mapping_uniform    : base.bool,
+        mapped_samples     : base.u64,
+) + (
+        fields : field_reader,
+)
+
+// The number of roll group descriptions read.
+pub func roll_group.descriptions() base.u32 {
+    return this.found_descriptions
+}
+
+// The roll distance of the first description.
+pub func roll_group.distance() base.i64 {
+    if this.first_distance >= 0x8000 {
+        return ((this.first_distance & 0x7FFF) as base.i64) - 0x8000
+    }
+    return this.first_distance as base.i64
+}
+
+// Whether a roll sbgp was read, whether all its runs use the first
+// description, and how many samples it maps.
+pub func roll_group.has_mapping() base.u32 {
+    if this.found_mapping {
+        return 1
+    }
+    return 0
+}
+
+pub func roll_group.uniform() base.u32 {
+    if this.mapping_uniform {
+        return 1
+    }
+    return 0
+}
+
+pub func roll_group.mapped() base.u64 {
+    return this.mapped_samples
+}
+
+// Read an sgpd payload. Another grouping type is skipped.
+pub func roll_group.sgpd!(src: roslice base.u8) base.status {
+    var version : base.u32
+    var at : base.u64
+    var length : base.u32
+    var count : base.u32
+
+    if args.src.length() < 8 {
+        return "#invalid sample group"
+    }
+    if this.fields.u32_at(src: args.src, at: 4) <> 0x726F_6C6C {
+        return ok
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    at = 8
+    length = 2
+    if version >= 1 {
+        length = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    if version >= 2 {
+        at ~mod+= 4
+    }
+    count = this.fields.u32_at(src: args.src, at: at)
+    at ~mod+= 4
+    if (version >= 1) and (length == 0) {
+        length = this.fields.u32_at(src: args.src, at: at)
+        at ~mod+= 4
+    }
+    if (count == 0) or (length < 2) or ((at ~sat+ 2) > args.src.length()) {
+        return "#invalid sample group"
+    }
+    this.found_descriptions = count
+    this.first_distance = this.fields.u32_at(src: args.src, at: at ~sat- 2) & 0xFFFF
+    return ok
+}
+
+// Read an sbgp payload. Another grouping type is skipped.
+pub func roll_group.sbgp!(src: roslice base.u8) base.status {
+    var version : base.u32
+    var at : base.u64
+    var count : base.u32
+    var i : base.u32
+    var index : base.u32
+
+    if args.src.length() < 12 {
+        return "#invalid sample group"
+    }
+    if this.fields.u32_at(src: args.src, at: 4) <> 0x726F_6C6C {
+        return ok
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    at = 8
+    if version == 1 {
+        at = 12
+    }
+    count = this.fields.u32_at(src: args.src, at: at)
+    at ~mod+= 4
+    if ((count as base.u64) * 8) > (args.src.length() ~sat- at) {
+        return "#invalid sample group"
+    }
+    this.found_mapping = true
+    this.mapping_uniform = true
+    this.mapped_samples = 0
+    while i < count {
+        index = this.fields.u32_at(src: args.src, at: at ~sat+ 4)
+        if index <> 1 {
+            this.mapping_uniform = false
+        }
+        this.mapped_samples ~sat+= this.fields.u32_at(src: args.src, at: at) as base.u64
+        at ~sat+= 8
+        i ~mod+= 1
+    }
+    return ok
+}

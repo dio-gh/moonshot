@@ -1,0 +1,207 @@
+// Fixed-point CELT pulse-vector normalization, RFC 6716 section 4.3.4.3.
+// Based on libopus 1.6.1 celt/vq.c and celt/mathops.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pri func pvq.multiply_floor(a: base.u32, b: base.u32, shift: base.u32[..= 31]) base.u32 {
+    var left  : base.u64
+    var right : base.u64
+
+    // Keep the low 32 bits of the shifted signed product.
+    left = this.math.sign_extend_rshift_u64(a: (args.a as base.u64) << 32, n: 32)
+    right = this.math.sign_extend_rshift_u64(a: (args.b as base.u64) << 32, n: 32)
+    return (((left ~mod* right) >> args.shift) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func pvq.floor_log2(value: base.u32) base.u32[..= 31] {
+    var value : base.u32
+    var bits  : base.u32[..= 31]
+
+    value = args.value
+    if value >= 0x1_0000 {
+        value >>= 16
+        bits |= 16
+    }
+    if value >= 0x100 {
+        value >>= 8
+        bits |= 8
+    }
+    if value >= 0x10 {
+        value >>= 4
+        bits |= 4
+    }
+    if value >= 4 {
+        value >>= 2
+        bits |= 2
+    }
+    if value >= 2 {
+        bits |= 1
+    }
+    return bits
+}
+
+// Reciprocal square root for a Q16 input in [1/4, 1). The quadratic seed
+// and its Householder correction use Q15 products and return Q14.
+pri func pvq.reciprocal_sqrt_q14(value: base.u32) base.u32 {
+    var n    : base.u32
+    var r    : base.u32
+    var r2   : base.u32
+    var y    : base.u32
+    var term : base.u32
+
+    n = args.value ~mod- 32768
+    term = this.multiply_floor(a: n, b: 6713, shift: 15) ~mod- 13490
+    r = 23557 ~mod+ this.multiply_floor(a: n, b: term, shift: 15)
+    r2 = this.multiply_floor(a: r, b: r, shift: 15)
+    y = ((this.multiply_floor(a: r2, b: n, shift: 15) ~mod+ r2) ~mod- 16384) ~mod<< 1
+    term = this.multiply_floor(a: y, b: 12288, shift: 15) ~mod- 16384
+    term = this.multiply_floor(a: y, b: term, shift: 15)
+    return r ~mod+ this.multiply_floor(a: r, b: term, shift: 15)
+}
+
+pri func pvq.reciprocal_sqrt(value: base.u32) base.u32 {
+    var r    : base.u32
+    var term : base.u32
+
+    r = this.reciprocal_sqrt_q14(value: args.value >> 15) ~mod<< 15
+    term = this.multiply_floor(a: r, b: r, shift: 31) >> 1
+    term = this.multiply_floor(a: args.value, b: term, shift: 31)
+    return this.multiply_floor(a: r, b: 201_326592 ~mod- term, shift: 31) ~mod<< 4
+}
+
+// Normalize a decoded leaf and undo the CELT spreading rotation. Caller
+// gain is nonnegative Q31. The resulting signed Q24 coefficients are returned
+// as bit patterns. Collapse masks reflect the pulses before rotation.
+pub func pvq.reconstruct!(gain_q31: base.u32, blocks: base.u32, spread: base.u32) base.status {
+    var exponent : base.u32[..= 7]
+    var block    : base.u32[..= 15]
+    var width    : base.u32[..= 176]
+    var index    : base.u32
+    var in_block : base.u32
+    var pulse    : base.i32
+    var bits     : base.u32
+    var word     : base.u32
+    var scaled   : base.u32
+    var gain     : base.u32
+    var mask     : base.u32
+
+    if (args.gain_q31 > 0x7FFF_FFFF) or (args.spread > 3) or
+            ((args.blocks <> 1) and (args.blocks <> 2) and (args.blocks <> 4) and (args.blocks <> 8) and
+            (args.blocks <> 16)) or
+            (this.dimensions == 0) {
+        return base."#bad argument"
+    }
+    if args.blocks == 0 {
+        return base."#bad argument"
+    }
+    if (this.dimensions % args.blocks) <> 0 {
+        return base."#bad argument"
+    }
+    width = this.dimensions / args.blocks
+    if this.square_sum <> 0 {
+        exponent = (this.floor_log2(value: this.square_sum) >> 1) & 7
+        scaled = (this.square_sum as base.u32) ~mod<< (29 - (2 * exponent))
+        gain = this.multiply_floor(a: this.reciprocal_sqrt(value: scaled), b: args.gain_q31, shift: 31)
+    }
+    while index < 176 {
+        if index >= this.dimensions {
+            break
+        }
+        pulse = this.vector[index]
+        word = 0
+        if pulse <> 0 {
+            mask |= (1 as base.u32) << block
+            bits = ((((pulse as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 0xFFFF_FFFF) as base.u32
+            word = this.multiply_floor(a: bits, b: gain, shift: 15) ~mod<< (9 - exponent)
+        }
+        this.normalized[index] = word
+        index += 1
+        in_block ~sat+= 1
+        if in_block >= width {
+            in_block = 0
+            block = (block + 1) & 15
+        }
+    }
+    this.mask = mask
+    this.unspread!(width: width, spread: args.spread.min(no_more_than: 3))
+    return ok
+}
+
+pub func pvq.coefficient_bits(index: base.u32) base.u32 {
+    if (args.index >= this.dimensions) or (args.index >= 176) {
+        return 0
+    }
+    return this.normalized[args.index]
+}
+
+pub func pvq.collapse_mask() base.u32 {
+    return this.mask
+}
+
+// Restore the Q24 norm after spectral folding or anti-collapse fills a band.
+// The intermediate rounding to Q14 is part of the fixed-point CELT decoder.
+pub func pvq.renormalize!(coefficients: nptr array[960] base.u32, start: base.u32,
+        length: base.u32, gain_q31: base.u32) base.status {
+    var index    : base.u32
+    var end      : base.u32
+    var mantissa : base.u32
+    var exponent : base.u32[..= 15]
+    var shift    : base.u32[..= 16]
+    var word     : base.u32
+    var abs_word : base.u32
+    var gain     : base.u32
+    var energy   : base.u64
+
+    if (args.coefficients == nullptr) or (args.start >= 960) or (args.length == 0) or
+            (args.length > 176) or (args.gain_q31 > 0x7FFF_FFFF) {
+        return base."#bad argument"
+    }
+    end = args.start + args.length
+    if end > 960 {
+        return base."#bad argument"
+    }
+    energy = 1
+    index = args.start
+    while index < 960,
+            inv args.coefficients <> nullptr, {
+        if index >= end {
+            break
+        }
+        word = this.math.sign_extend_rshift_u32(a: args.coefficients[index] ~mod+ 512, n: 10)
+        abs_word = word
+        if (word & 0x8000_0000) <> 0 {
+            abs_word = (0 as base.u32) ~mod- word
+        }
+        if (abs_word > 32768) or (energy > 0x7FFF_FFFF) {
+            return base."#bad argument"
+        }
+        energy += (abs_word as base.u64) * (abs_word as base.u64)
+        index += 1
+    }
+    if energy > 0x7FFF_FFFF {
+        return base."#bad argument"
+    }
+    mantissa = energy as base.u32
+    exponent = (this.floor_log2(value: mantissa) >> 1) & 15
+    if exponent <= 7 {
+        mantissa ~mod<<= (14 - (2 * exponent))
+    } else {
+        mantissa >>= ((2 * exponent) ~sat- 14)
+    }
+    gain = this.multiply_floor(a: this.reciprocal_sqrt_q14(value: mantissa), b: args.gain_q31, shift: 31)
+    shift = exponent + 1
+    index = args.start
+    while index < 960,
+            inv args.coefficients <> nullptr, {
+        if index >= end {
+            break
+        }
+        word = this.math.sign_extend_rshift_u32(a: args.coefficients[index] ~mod+ 512, n: 10)
+        word = this.math.sign_extend_rshift_u32(a: (gain ~mod* word) ~mod+ ((1 as base.u32) << exponent), n: shift)
+        // The reference stores the rounded Q14 coefficient as signed i16.
+        word = ((word & 0xFFFF) ^ 0x8000) ~mod- 0x8000
+        args.coefficients[index] = word ~mod<< 10
+        index += 1
+    }
+    return ok
+}

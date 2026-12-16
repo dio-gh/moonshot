@@ -1,0 +1,573 @@
+// IMA ADPCM as QuickTime ("ima4") and WAVE (format tag 0x11, 4 bits a
+// sample) store it, and Microsoft ADPCM (format tag 2), as FFmpeg 9.0.1's
+// adpcm_decode_frame decodes one frame of a packet. Signed values are held
+// as two's-complement base.u64 words.
+//
+// Each decode function decodes one frame from the start of src, the rest of
+// a packet, and returns its sample frames (0 when FFmpeg's decoder fails on
+// it, which drops the rest of the packet). consumed() is then the bytes the
+// frame took, as adpcm_decode_frame returns them; FFmpeg decodes what is left
+// of the packet as further frames. Bytes past src read as zero, as FFmpeg's
+// unchecked reads take the packet's zero padding.
+
+pri func decoder.byte_at(src: roslice base.u8, i: base.u64) base.u64 {
+    if args.i < args.src.length() {
+        return args.src[args.i] as base.u64
+    }
+    return 0
+}
+
+// sign_extend(v, 16) of the 16-bit word at i, little-endian or big-endian.
+pri func decoder.s16_at(src: roslice base.u8, i: base.u64, big: base.bool) base.u64 {
+    var v : base.u64
+
+    if args.big {
+        v = (this.byte_at(src: args.src, i: args.i) ~mod<< 8) | this.byte_at(src: args.src, i: args.i ~mod+ 1)
+    } else {
+        v = this.byte_at(src: args.src, i: args.i) | (this.byte_at(src: args.src, i: args.i ~mod+ 1) ~mod<< 8)
+    }
+    if (v & 0x8000) <> 0 {
+        return v | 0xFFFF_FFFF_FFFF_0000
+    }
+    return v
+}
+
+// av_clip_int16.
+pri func decoder.clip16(v: base.u64) base.u64 {
+    if (args.v >> 63) <> 0 {
+        if args.v < 0xFFFF_FFFF_FFFF_8000 {
+            return 0xFFFF_FFFF_FFFF_8000
+        }
+        return args.v
+    }
+    if args.v > 0x7FFF {
+        return 0x7FFF
+    }
+    return args.v
+}
+
+// Writes the low 16 bits of v at byte offset at, if dst holds them.
+pri func decoder.put!(dst: slice base.u8, at: base.u64, v: base.u64) {
+    var d : slice base.u8
+
+    if args.at <= args.dst.length() {
+        d = args.dst[args.at ..]
+        if d.length() >= 2 {
+            d.poke_u16le!(a: (args.v & 0xFFFF) as base.u16)
+        }
+    }
+}
+
+// ff_adpcm_ima_qt_expand_nibble for channel c.
+pri func decoder.ima_nibble!(c: base.u32, n: base.u64) base.u64 {
+    var step : base.u64
+    var index : base.u32
+    var k : base.u64
+    var diff : base.u64
+    var p : base.u64
+
+    step = IMA_STEP[this.step_index[args.c & 7] & 127] as base.u64
+    index = this.step_index[args.c & 7] & 127
+    k = args.n & 7
+    if k < 4 {
+        if index > 0 {
+            index ~mod-= 1
+        }
+    } else {
+        index = index ~mod+ ((((k ~mod- 3) & 7) as base.u32) ~mod* 2)
+        if index > 88 {
+            index = 88
+        }
+    }
+    diff = step >> 3
+    if (args.n & 4) <> 0 {
+        diff ~mod+= step
+    }
+    if (args.n & 2) <> 0 {
+        diff ~mod+= step >> 1
+    }
+    if (args.n & 1) <> 0 {
+        diff ~mod+= step >> 2
+    }
+    p = this.predictor[args.c & 7]
+    if (args.n & 8) <> 0 {
+        p ~mod-= diff
+    } else {
+        p ~mod+= diff
+    }
+    p = this.clip16(v: p)
+    this.predictor[args.c & 7] = p
+    this.step_index[args.c & 7] = index
+    return p
+}
+
+// adpcm_ima_wav_expand_nibble for channel c and code v of bits 2, 3 or 5.
+pri func decoder.ima_bits!(c: base.u32, v: base.u64, bits: base.u32) base.u64 {
+    var shift : base.u32
+    var step : base.u64
+    var index : base.u32
+    var diff : base.u64
+    var i : base.u32
+    var p : base.u64
+
+    shift = (args.bits ~mod- 1) & 7
+    step = IMA_STEP[this.step_index[args.c & 7] & 127] as base.u64
+    index = (this.step_index[args.c & 7] & 127) ~mod+
+            IMA_INDEX_BITS[((((args.bits ~mod- 2) & 3) ~mod* 32) ~mod+ ((args.v & 31) as base.u32)) & 127]
+    // The table holds the index step plus one.
+    if index > 0 {
+        index ~mod-= 1
+    }
+    if index > 88 {
+        index = 88
+    }
+    diff = step >> (shift & 7)
+    i = 0
+    while i < shift {
+        if (args.v & ((1 as base.u64) ~mod<< (i & 7))) <> 0 {
+            diff ~mod+= step >> (((shift ~mod- 1) ~mod- i) & 7)
+        }
+        i ~mod+= 1
+    }
+    p = this.predictor[args.c & 7]
+    if (args.v & ((1 as base.u64) ~mod<< (shift & 7))) <> 0 {
+        p ~mod-= diff
+    } else {
+        p ~mod+= diff
+    }
+    p = this.clip16(v: p)
+    this.predictor[args.c & 7] = p
+    this.step_index[args.c & 7] = index
+    return p
+}
+
+// adpcm_ms_expand_nibble for channel c.
+pri func decoder.ms_nibble!(c: base.u32, n: base.u64) base.u64 {
+    var x : base.u64
+    var p : base.u64
+    var d : base.u64
+
+    x = (this.ms_sample1[args.c & 7] ~mod* this.ms_coeff1[args.c & 7]) ~mod+
+            (this.ms_sample2[args.c & 7] ~mod* this.ms_coeff2[args.c & 7])
+    // C division truncates toward zero.
+    if (x >> 63) <> 0 {
+        p = 0 ~mod- ((0 ~mod- x) / 64)
+    } else {
+        p = x / 64
+    }
+    x = args.n & 15
+    if (x & 8) <> 0 {
+        x ~mod-= 16
+    }
+    p ~mod+= x ~mod* this.ms_idelta[args.c & 7]
+    this.ms_sample2[args.c & 7] = this.ms_sample1[args.c & 7]
+    this.ms_sample1[args.c & 7] = this.clip16(v: p)
+    // (AdaptationTable[n] * idelta) >> 8, at least 16 and at most
+    // INT_MAX / 768. A negative idelta (from a block header) gives 16.
+    d = this.ms_idelta[args.c & 7]
+    if (d >> 63) <> 0 {
+        d = 16
+    } else {
+        d = ((MS_ADAPT[args.n & 15] as base.u64) ~mod* d) >> 8
+        if d < 16 {
+            d = 16
+        } else if d > 2796202 {
+            d = 2796202
+        }
+    }
+    this.ms_idelta[args.c & 7] = d
+    return this.ms_sample1[args.c & 7]
+}
+
+// Bytes the last frame took.
+pub func decoder.consumed() base.u64 {
+    return this.v_consumed
+}
+
+// adpcm_zork_expand_nibble for channel c and code byte v.
+pri func decoder.zork_byte!(c: base.u32, v: base.u64) base.u64 {
+    var step : base.u64
+    var s : base.u64
+    var index : base.u32
+
+    step = IMA_STEP[this.step_index[args.c & 7] & 127] as base.u64
+    s = 0
+    if (args.v & 0x40) <> 0 {
+        s ~mod+= step
+    }
+    if (args.v & 0x20) <> 0 {
+        s ~mod+= step >> 1
+    }
+    if (args.v & 0x10) <> 0 {
+        s ~mod+= step >> 2
+    }
+    if (args.v & 0x08) <> 0 {
+        s ~mod+= step >> 3
+    }
+    if (args.v & 0x04) <> 0 {
+        s ~mod+= step >> 4
+    }
+    if (args.v & 0x02) <> 0 {
+        s ~mod+= step >> 5
+    }
+    if (args.v & 0x01) <> 0 {
+        s ~mod+= step >> 6
+    }
+    if (args.v & 0x80) <> 0 {
+        s = 0 ~mod- s
+    }
+    s = this.clip16(v: s ~mod+ this.predictor[args.c & 7])
+    // zork_index_table plus one.
+    index = (this.step_index[args.c & 7] & 127) ~mod+ ZORK_INDEX[(args.v >> 4) & 7]
+    if index > 0 {
+        index ~mod-= 1
+    }
+    if index > 88 {
+        index = 88
+    }
+    this.predictor[args.c & 7] = s
+    this.step_index[args.c & 7] = index
+    return s
+}
+
+// ADPCM_ZORK (IMA ADPCM's WAVE tag with 8-bit samples): a byte a sample,
+// channels interleaved, 1 or 2 of them, whose predictors run on from packet
+// to packet (and restart from zero after flush). Decodes the whole sample
+// frames of src; its last partial frame is left (consumed says), and an src
+// shorter than a frame returns 0.
+pub func decoder.decode_zork!(src: roslice base.u8, dst: slice base.u8, channels: base.u32) base.u64 {
+    var nb : base.u64
+    var i : base.u64
+    var c : base.u32
+    var x : base.u64
+
+    this.v_consumed = args.src.length()
+    if (args.channels < 1) or (args.channels > 2) {
+        return 0
+    }
+    nb = args.src.length()
+    if args.channels == 2 {
+        nb = nb >> 1
+    }
+    if nb == 0 {
+        return 0
+    }
+    while i < (nb ~mod* (args.channels as base.u64)) {
+        c = 0
+        if args.channels == 2 {
+            c = (i & 1) as base.u32
+        }
+        x = this.zork_byte!(c: c, v: this.byte_at(src: args.src, i: i))
+        this.put!(dst: args.dst, at: i ~mod* 2, v: x)
+        i ~mod+= 1
+    }
+    this.v_consumed = nb ~mod* (args.channels as base.u64)
+    return nb
+}
+
+// Forgets the QuickTime IMA and Zork predictors, as adpcm_flush does on a
+// seek.
+pub func decoder.flush!() {
+    var c : base.u32
+
+    while c < 8 {
+        this.predictor[c & 7] = 0
+        this.step_index[c & 7] = 0
+        c ~mod+= 1
+    }
+}
+
+// One "ima4" frame: 34 bytes a channel give 64 sample frames. 1 or 2
+// channels.
+pub func decoder.decode_ima_qt!(src: roslice base.u8, dst: slice base.u8, channels: base.u32) base.u64 {
+    var c : base.u32
+    var at : base.u64
+    var h : base.u64
+    var index : base.u32
+    var d : base.u64
+    var m : base.u64
+    var b : base.u64
+    var x : base.u64
+
+    this.v_consumed = args.src.length()
+    if (args.channels < 1) or (args.channels > 2) or (args.src.length() < ((args.channels as base.u64) ~mod* 34)) {
+        return 0
+    }
+    while c < args.channels {
+        at = (c as base.u64) ~mod* 34
+        h = this.s16_at(src: args.src, i: at, big: true)
+        index = (h & 0x7F) as base.u32
+        h = h & 0xFFFF_FFFF_FFFF_FF80
+        d = 0x80
+        if this.step_index[c & 7] == index {
+            d = h ~mod- this.predictor[c & 7]
+            if (d >> 63) <> 0 {
+                d = 0 ~mod- d
+            }
+        }
+        if d > 0x7F {
+            this.step_index[c & 7] = index
+            this.predictor[c & 7] = h
+        }
+        if this.step_index[c & 7] > 88 {
+            return 0
+        }
+        m = 0
+        while m < 32 {
+            b = this.byte_at(src: args.src, i: (at ~mod+ 2) ~mod+ m)
+            x = this.ima_nibble!(c: c, n: b & 15)
+            this.put!(dst: args.dst, at: (((m ~mod* 2) ~mod* (args.channels as base.u64)) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+            x = this.ima_nibble!(c: c, n: b >> 4)
+            this.put!(dst: args.dst, at: ((((m ~mod* 2) ~mod+ 1) ~mod* (args.channels as base.u64)) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+            m ~mod+= 1
+        }
+        c ~mod+= 1
+    }
+    this.v_consumed = (args.channels as base.u64) ~mod* 34
+    return 64
+}
+
+// One WAVE IMA ADPCM frame of 4-bit samples, from the first block_align
+// bytes of src (or all of it when block_align is 0). 1 or 2 channels.
+pub func decoder.decode_ima_wav!(src: roslice base.u8, dst: slice base.u8, channels: base.u32, block_align: base.u64, bits: base.u32) base.u64 {
+    var ch : base.u64
+    var size : base.u64
+    var nb : base.u64
+    var c : base.u32
+    var n : base.u64
+    var m : base.u64
+    var at : base.u64
+    var b : base.u64
+    var f : base.u64
+    var x : base.u64
+    var blk : base.u64
+    var bsize : base.u64
+    var bsamples : base.u64
+    var code : base.u64
+    var k : base.u64
+    var pos : base.u64
+    var j : base.u64
+    var blocks : base.u64
+
+    this.v_consumed = args.src.length()
+    if (args.channels < 1) or (args.channels > 2) or (args.bits < 2) or (args.bits > 5) {
+        return 0
+    }
+    ch = args.channels as base.u64
+    blk = 4 * ch
+    // ff_adpcm_ima_block_sizes and ff_adpcm_ima_block_samples: bytes and
+    // samples of a channel's block.
+    bsize = 4
+    bsamples = 8
+    if args.bits == 2 {
+        bsamples = 16
+    } else if args.bits == 3 {
+        bsize = 12
+        bsamples = 32
+    } else if args.bits == 5 {
+        bsize = 20
+        bsamples = 32
+    }
+    size = args.src.length()
+    if (args.block_align > 0) and (size > args.block_align) {
+        size = args.block_align
+    }
+    if size < blk {
+        return 0
+    }
+    j = bsize ~mod* ch
+    if (j == 0) or (bsamples == 0) {
+        return 0
+    }
+    nb = 1 ~mod+ (((size ~mod- blk) / j) ~mod* bsamples)
+    blocks = (nb ~mod- 1) / bsamples
+    while c < args.channels {
+        this.predictor[c & 7] = this.s16_at(src: args.src, i: (c as base.u64) ~mod* 4, big: false)
+        this.step_index[c & 7] = (this.byte_at(src: args.src, i: ((c as base.u64) ~mod* 4) ~mod+ 2) & 0xFF) as base.u32
+        if this.step_index[c & 7] > 88 {
+            return 0
+        }
+        this.put!(dst: args.dst, at: (c as base.u64) ~mod* 2, v: this.predictor[c & 7])
+        c ~mod+= 1
+    }
+    if args.bits <> 4 {
+        // Each channel's block gathers its bytes 4 at a time from the
+        // interleaved groups, then reads little-endian codes of bits bits.
+        n = 0
+        while n < blocks {
+            c = 0
+            while c < args.channels {
+                f = 1 ~mod+ (n ~mod* bsamples)
+                m = 0
+                while m < bsamples {
+                    code = 0
+                    k = 0
+                    while k < (args.bits as base.u64) {
+                        pos = (m ~mod* (args.bits as base.u64)) ~mod+ k
+                        j = pos >> 3
+                        at = (((blk ~mod+ ((bsize ~mod* n) ~mod* ch)) ~mod+ (j & 3)) ~mod+
+                                ((j >> 2) ~mod* (ch ~mod* 4))) ~mod+ ((c as base.u64) ~mod* 4)
+                        b = this.byte_at(src: args.src, i: at)
+                        code |= ((b >> (pos & 7)) & 1) ~mod<< (k & 7)
+                        k ~mod+= 1
+                    }
+                    x = this.ima_bits!(c: c, v: code, bits: args.bits)
+                    this.put!(dst: args.dst, at: (((f ~mod+ m) ~mod* ch) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+                    m ~mod+= 1
+                }
+                c ~mod+= 1
+            }
+            n ~mod+= 1
+        }
+        // The frame skips to block_align bytes (to the end without one).
+        this.v_consumed = args.src.length()
+        if (args.block_align > 0) and (args.block_align < args.src.length()) {
+            this.v_consumed = args.block_align
+        }
+        return nb
+    }
+    n = 0
+    while n < ((nb ~mod- 1) / 8) {
+        c = 0
+        while c < args.channels {
+            at = blk ~mod+ (((n ~mod* ch) ~mod+ (c as base.u64)) ~mod* 4)
+            f = 1 ~mod+ (n ~mod* 8)
+            m = 0
+            while m < 4 {
+                b = this.byte_at(src: args.src, i: at ~mod+ m)
+                x = this.ima_nibble!(c: c, n: b & 15)
+                this.put!(dst: args.dst, at: (((f ~mod+ (m ~mod* 2)) ~mod* ch) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+                x = this.ima_nibble!(c: c, n: b >> 4)
+                this.put!(dst: args.dst, at: ((((f ~mod+ (m ~mod* 2)) ~mod+ 1) ~mod* ch) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+                m ~mod+= 1
+            }
+            c ~mod+= 1
+        }
+        n ~mod+= 1
+    }
+    this.v_consumed = blk ~mod+ ((((nb ~mod- 1) / 8) ~mod* 4) ~mod* ch)
+    return nb
+}
+
+// One Microsoft ADPCM frame, from the first block_align bytes of src (or
+// all of it when block_align is 0). 1 to 6 channels; more than 2 are
+// stored one after another.
+pub func decoder.decode_ms!(src: roslice base.u8, dst: slice base.u8, channels: base.u32, block_align: base.u64) base.u64 {
+    var ch : base.u64
+    var size : base.u64
+    var nb : base.u64
+    var pos : base.u64
+    var c : base.u32
+    var st : base.u32
+    var bp : base.u64
+    var k : base.u64
+    var f : base.u64
+    var b : base.u64
+    var x : base.u64
+
+    this.v_consumed = args.src.length()
+    if (args.channels < 1) or (args.channels > 6) {
+        return 0
+    }
+    ch = args.channels as base.u64
+    size = args.src.length()
+    if (args.block_align > 0) and (size > args.block_align) {
+        size = args.block_align
+    }
+    if size <= (6 * ch) {
+        return 0
+    }
+    nb = ((size ~mod- (6 * ch)) ~mod* 2) / ch
+    if nb == 0 {
+        return 0
+    }
+    if args.channels > 2 {
+        while c < args.channels {
+            bp = this.byte_at(src: args.src, i: pos)
+            if bp > 6 {
+                return 0
+            }
+            this.ms_coeff1[c & 7] = MS_COEFF1[bp & 7]
+            this.ms_coeff2[c & 7] = MS_COEFF2[bp & 7]
+            this.ms_idelta[c & 7] = this.s16_at(src: args.src, i: pos ~mod+ 1, big: false)
+            this.ms_sample1[c & 7] = this.s16_at(src: args.src, i: pos ~mod+ 3, big: false)
+            this.ms_sample2[c & 7] = this.s16_at(src: args.src, i: pos ~mod+ 5, big: false)
+            pos ~mod+= 7
+            this.put!(dst: args.dst, at: (c as base.u64) ~mod* 2, v: this.ms_sample2[c & 7])
+            if nb > 1 {
+                this.put!(dst: args.dst, at: (ch ~mod+ (c as base.u64)) ~mod* 2, v: this.ms_sample1[c & 7])
+            }
+            f = 2
+            k = 0
+            if nb >= 2 {
+                k = (nb ~mod- 2) >> 1
+            }
+            while k > 0 {
+                b = this.byte_at(src: args.src, i: pos)
+                pos ~mod+= 1
+                x = this.ms_nibble!(c: c, n: b >> 4)
+                this.put!(dst: args.dst, at: ((f ~mod* ch) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+                x = this.ms_nibble!(c: c, n: b & 15)
+                this.put!(dst: args.dst, at: (((f ~mod+ 1) ~mod* ch) ~mod+ (c as base.u64)) ~mod* 2, v: x)
+                f ~mod+= 2
+                k ~mod-= 1
+            }
+            c ~mod+= 1
+        }
+    } else {
+        st = args.channels ~mod- 1
+        while c <= st {
+            bp = this.byte_at(src: args.src, i: pos)
+            pos ~mod+= 1
+            if bp > 6 {
+                return 0
+            }
+            this.ms_coeff1[c & 7] = MS_COEFF1[bp & 7]
+            this.ms_coeff2[c & 7] = MS_COEFF2[bp & 7]
+            c ~mod+= 1
+        }
+        c = 0
+        while c <= st {
+            this.ms_idelta[c & 7] = this.s16_at(src: args.src, i: pos, big: false)
+            pos ~mod+= 2
+            c ~mod+= 1
+        }
+        c = 0
+        while c <= st {
+            this.ms_sample1[c & 7] = this.s16_at(src: args.src, i: pos, big: false)
+            pos ~mod+= 2
+            c ~mod+= 1
+        }
+        c = 0
+        while c <= st {
+            this.ms_sample2[c & 7] = this.s16_at(src: args.src, i: pos, big: false)
+            pos ~mod+= 2
+            this.put!(dst: args.dst, at: (c as base.u64) ~mod* 2, v: this.ms_sample2[c & 7])
+            if nb > 1 {
+                this.put!(dst: args.dst, at: (ch ~mod+ (c as base.u64)) ~mod* 2, v: this.ms_sample1[c & 7])
+            }
+            c ~mod+= 1
+        }
+        // Mono: two samples a byte. Stereo: one sample frame a byte.
+        k = 0
+        if nb >= 2 {
+            k = (nb ~mod- 2) >> ((1 ~mod- st) & 1)
+        }
+        f = 2 ~mod* ch
+        while k > 0 {
+            b = this.byte_at(src: args.src, i: pos)
+            pos ~mod+= 1
+            x = this.ms_nibble!(c: 0, n: b >> 4)
+            this.put!(dst: args.dst, at: f ~mod* 2, v: x)
+            x = this.ms_nibble!(c: st, n: b & 15)
+            this.put!(dst: args.dst, at: (f ~mod+ 1) ~mod* 2, v: x)
+            f ~mod+= 2
+            k ~mod-= 1
+        }
+    }
+    this.v_consumed = pos
+    if pos > args.src.length() {
+        this.v_consumed = args.src.length()
+    }
+    return nb
+}

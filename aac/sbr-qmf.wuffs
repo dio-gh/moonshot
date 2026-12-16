@@ -1,0 +1,439 @@
+// SBR QMF banks (ISO/IEC 14496-3 subpart 4, 4.6.18.4): 32-band complex
+// analysis and 64-band complex synthesis (32-band when the SBR output is
+// downsampled), as aac_sbr_reference.Banks computes them. Samples and
+// subband values are two's complement Q40 in 16-bit LSB units (so a full
+// scale sample is 2^55); constants are Q62 (sbr-constants.wuffs); every
+// sum of products is exact in 128 bits and rounded once to Q40.
+//
+// State is kept per DSP channel (0 ..= 7): the analysis history, the last
+// eight analysis slots and the synthesis history.
+
+pri struct sbr_qmf?(
+    // The 128-bit accumulator of mac!.
+    acc_hi : base.u64,
+    acc_lo : base.u64,
+    too_big : base.bool,
+) + (
+    wide : wide_math,
+
+    ana_hist : array[2304] base.u64,
+    // Per channel: the last eight analysis slots (24 to 31), 32 bands.
+    w_prev_re : array[2048] base.u64,
+    w_prev_im : array[2048] base.u64,
+    // Per channel: the last nine rows of the synthesis buffer (128 values).
+    syn_hist : array[9216] base.u64,
+
+    // The core input of one channel (Q40), then scratch.
+    input : array[1024] base.u64,
+    xx : array[2048] base.u64,
+    u : array[64] base.u64,
+    // Analysis output: 32 slots of 32 bands.
+    w_re : array[1024] base.u64,
+    w_im : array[1024] base.u64,
+    // Synthesis input: 32 slots of 64 bands.
+    x_re : array[2048] base.u64,
+    x_im : array[2048] base.u64,
+    // Synthesis buffer: 41 rows of 128 values.
+    v : array[8192] base.u64,
+    // Output: 2048 (or 1024) samples, Q40.
+    output : array[2048] base.u64,
+)
+
+pri func sbr_qmf.clear!() {
+    var i : base.u32
+
+    i = 0
+    while i < 2304 {
+        this.ana_hist[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 2048 {
+        this.w_prev_re[i] = 0
+        this.w_prev_im[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 9216 {
+        this.syn_hist[i] = 0
+        i += 1
+    }
+}
+
+pri func sbr_qmf.mac!(a: base.u64, b: base.u64) {
+    var lo : base.u64
+
+    this.wide.mul!(a: args.a, b: args.b)
+    lo = this.acc_lo ~mod+ this.wide.lo
+    this.acc_hi = (this.acc_hi ~mod+ this.wide.hi)
+    if lo < this.acc_lo {
+        this.acc_hi ~mod+= 1
+    }
+    this.acc_lo = lo
+}
+
+// The accumulator divided by 2^shift (64 ..= 127), rounded to nearest.
+pri func sbr_qmf.take!(shift: base.u32[..= 127]) base.u64 {
+    var v : base.u64
+
+    this.wide.hi = this.acc_hi
+    this.wide.lo = this.acc_lo
+    v = this.wide.round_shift!(shift: args.shift + 64)
+    if this.wide.too_big {
+        this.too_big = true
+    }
+    this.acc_hi = 0
+    this.acc_lo = 0
+    return v
+}
+
+// Analysis of this.input (1024 samples) for channel ch: w_re and w_im get
+// 32 slots of 32 subbands.
+pri func sbr_qmf.analysis!(ch: base.u32[..= 7]) {
+    var i : base.u32
+    var s : base.u32
+    var n : base.u32
+    var p : base.u32
+    var k : base.u32
+    var j : base.u32
+    var t : base.u32
+    var w : base.u32
+    var m : base.u32
+    var h : base.u32[..= 2016]
+
+    h = 288 * args.ch
+    i = 0
+    while i < 288 {
+        this.xx[i] = this.ana_hist[h + i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 1024 {
+        this.xx[288 + i] = this.input[i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 288 {
+        this.ana_hist[h + i] = this.xx[1024 + i]
+        i ~mod+= 1
+    }
+    s = 0
+    while s < 32 {
+        // u[n] = sum over p < 5 of xx[32 s + 319 - (64 p + n)] c(2 (64 p + n)).
+        n = 0
+        while n < 64 {
+            p = 0
+            while p < 5 {
+                j = (64 ~mod* p) ~mod+ (n & 63)
+                t = ((32 ~mod* s) ~mod+ 319) ~mod- j
+                w = (2 ~mod* j) & 1023
+                this.mac!(a: this.xx[t & 2047], b: SBR_QMF_WINDOW_Q62[w.min(no_more_than: 639)])
+                p ~mod+= 1
+            }
+            this.u[n & 63] = this.take!(shift: 62)
+            n ~mod+= 1
+        }
+        // W(k) = sum over n of u[n] 2 exp(i pi (k + 1/2)(2n - 1/2) / 64).
+        k = 0
+        while k < 32 {
+            n = 0
+            while n < 64 {
+                m = (((2 ~mod* k) ~mod+ 1) ~mod* ((4 ~mod* n) ~mod- 1)) & 511
+                this.mac!(a: this.u[n & 63], b: SBR_COS_Q62[m])
+                n ~mod+= 1
+            }
+            this.w_re[((32 ~mod* s) ~mod+ k) & 1023] = this.take!(shift: 61)
+            n = 0
+            while n < 64 {
+                m = ((((2 ~mod* k) ~mod+ 1) ~mod* ((4 ~mod* n) ~mod- 1)) ~mod- 128) & 511
+                this.mac!(a: this.u[n & 63], b: SBR_COS_Q62[m])
+                n ~mod+= 1
+            }
+            this.w_im[((32 ~mod* s) ~mod+ k) & 1023] = this.take!(shift: 61)
+            k ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+}
+
+// Saves analysis slots 24 to 31 of channel ch as the previous frame's.
+pri func sbr_qmf.save_slots!(ch: base.u32[..= 7]) {
+    var i : base.u32
+
+    i = 0
+    while i < 256 {
+        this.w_prev_re[(256 * args.ch) + i] = this.w_re[768 + i]
+        this.w_prev_im[(256 * args.ch) + i] = this.w_im[768 + i]
+        i ~mod+= 1
+    }
+}
+
+// Synthesis of x_re and x_im (32 slots, subbands below kmax) for channel
+// ch into output: 2048 samples, or 1024 when downsampled.
+pri func sbr_qmf.synthesis!(ch: base.u32[..= 7], kmax: base.u32, downsampled: base.bool) {
+    var width : base.u32[..= 128]
+    var half : base.u32[..= 64]
+    var s : base.u32
+    var n : base.u32
+    var k : base.u32
+    var p : base.u32
+    var i : base.u32
+    var j : base.u32
+    var m : base.u32
+    var row : base.u32
+    var h : base.u32[..= 8064]
+    var kend : base.u32[..= 64]
+    var w : base.u32
+
+    width = 128
+    if args.downsampled {
+        width = 64
+    }
+    half = width >> 1
+    kend = args.kmax.min(no_more_than: 64)
+    if args.downsampled {
+        kend = kend.min(no_more_than: 32)
+    }
+    h = 1152 * args.ch
+    i = 0
+    while i < 1152 {
+        if i < (9 * width) {
+            this.v[i] = this.syn_hist[h + i]
+        }
+        i ~mod+= 1
+    }
+    s = 0
+    while s < 32 {
+        n = 0
+        while n < width {
+            k = 0
+            while k < kend {
+                if args.downsampled {
+                    m = (((2 ~mod* k) ~mod+ 1) ~mod* ((4 ~mod* n) ~mod- 255)) & 511
+                } else {
+                    m = (((2 ~mod* k) ~mod+ 1) ~mod* ((2 ~mod* n) ~mod- 255)) & 511
+                }
+                this.mac!(a: this.x_re[((64 ~mod* s) ~mod+ k) & 2047], b: SBR_COS_Q62[m])
+                // -sin = -cos(angle - pi/2).
+                this.mac!(a: (0 as base.u64) ~mod- this.x_im[((64 ~mod* s) ~mod+ k) & 2047],
+                    b: SBR_COS_Q62[(m ~mod- 128) & 511])
+                k ~mod+= 1
+            }
+            this.v[(((9 ~mod+ s) ~mod* width) ~mod+ n) & 8191] = this.take!(shift: 68)
+            n ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+    i = 0
+    while i < 1152 {
+        if i < (9 * width) {
+            this.syn_hist[h + i] = this.v[((32 * width) + i) & 8191]
+        }
+        i ~mod+= 1
+    }
+    s = 0
+    while s < 32 {
+        j = 0
+        while j < half {
+            p = 0
+            while p < 5 {
+                row = ((9 ~mod- (2 ~mod* p)) ~mod+ s) ~mod* width
+                if args.downsampled {
+                    w = ((128 ~mod* p) ~mod+ (2 ~mod* j)) & 1023
+                    this.mac!(a: this.v[(row ~mod+ j) & 8191],
+                        b: SBR_QMF_WINDOW_Q62[w.min(no_more_than: 639)])
+                    w = (((128 ~mod* p) ~mod+ 64) ~mod+ (2 ~mod* j)) & 1023
+                    this.mac!(a: this.v[((row ~mod- width) ~mod+ (half ~mod+ j)) & 8191],
+                        b: SBR_QMF_WINDOW_Q62[w.min(no_more_than: 639)])
+                } else {
+                    w = ((128 ~mod* p) ~mod+ j) & 1023
+                    this.mac!(a: this.v[(row ~mod+ j) & 8191],
+                        b: SBR_QMF_WINDOW_Q62[w.min(no_more_than: 639)])
+                    w = (((128 ~mod* p) ~mod+ 64) ~mod+ j) & 1023
+                    this.mac!(a: this.v[((row ~mod- width) ~mod+ (half ~mod+ j)) & 8191],
+                        b: SBR_QMF_WINDOW_Q62[w.min(no_more_than: 639)])
+                }
+                p ~mod+= 1
+            }
+            this.output[((half ~mod* s) ~mod+ j) & 2047] = this.take!(shift: 62)
+            j ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+}
+
+// The SBR output of a frame (after its core channels are in sbr_core): per
+// element of the frame, the state that FFmpeg's ff_aac_sbr_apply starts
+// with, QMF analysis, the high band (sbr-hf.wuffs), the synthesis input and
+// QMF synthesis, written to pcm as Q24 rounded to odd (like the core) with
+// sbr_info field 202 channels.
+pri func decoder.sbr_synthesize!(pcm: slice base.u8) base.status {
+    var out_channels : base.u32[..= 64]
+    var samples : base.u32[..= 2048]
+    var downsampled : base.bool
+    var n : base.u32
+    var e : base.u32[..= 63]
+    var start : base.bool
+    var kx0 : base.u32
+    var kx1 : base.u32
+    var m0 : base.u32
+    var m1 : base.u32
+    var kmax : base.u32
+    var split : base.u32
+    var sides : base.u32
+    var side : base.u32
+    var c : base.u32[..= 7]
+    var i : base.u32
+    var dup : base.bool
+    var ps_on : base.bool
+    var passes : base.u32
+    var pass : base.u32
+    var oc : base.u32[..= 7]
+    var hi : base.u32[..= 9215]
+    var t : base.u32
+    var lo : base.u32[..= 9215]
+    var v : base.u64
+    var q24 : base.u64
+    var pos : base.u64
+    var word : slice base.u8
+
+    out_channels = this.channel_count.max(no_less_than: 2)
+    downsampled = this.sbr_output_rate < (this.configured_rate ~mod* 2)
+    samples = 2048
+    if downsampled {
+        samples = 1024
+    }
+    this.sbr_frame_samples = samples
+    i = 0
+    while i < (samples * out_channels) {
+        pos = (i as base.u64) * 4
+        if pos <= args.pcm.length() {
+            word = args.pcm[pos ..]
+            if word.length() >= 4 {
+                word.poke_u32le!(a: 0)
+            }
+        }
+        i ~mod+= 1
+    }
+    n = 0
+    while (n < this.sbr.frame_count) and (n < 64) {
+        e = (this.sbr.frame_channel[n] as base.u32) & 63
+        // ff_aac_sbr_apply's state update (committed by end_frame! at the
+        // next decode): an element without SBR data is turned off, and kx
+        // is pushed unless a payload pushed it.
+        start = (this.sbr.el_start[e] <> 0) and (this.sbr.el_ready[e] <> 0)
+        kx1 = this.sbr.el_kx[(2 * e) + 1] as base.u32
+        m1 = this.sbr.el_m[(2 * e) + 1] as base.u32
+        if (this.sbr.el_start[e] <> 0) and (this.sbr.el_ready[e] == 0) {
+            kx1 = 32
+            m1 = 0
+        }
+        kx0 = kx1
+        m0 = m1
+        if this.sbr.el_pushed[e] <> 0 {
+            kx0 = this.sbr.el_kx[2 * e] as base.u32
+            m0 = this.sbr.el_m[2 * e] as base.u32
+        }
+        kmax = kx0.max(no_less_than: kx1).max(no_less_than: kx0 ~mod+ m0).max(no_less_than: kx1 ~mod+ m1)
+        sides = 1
+        if this.sbr.el_kind[e] == 1 {
+            sides = 2
+        }
+        dup = (this.channel_count == 1) and (this.sbr.el_kind[e] == 0)
+        side = 0
+        while side < sides {
+            if (e ~mod+ side) >= 8 {
+                return "#unsupported AAC decoder configuration"
+            }
+            c = (e ~mod+ side) & 7
+            i = 0
+            while i < 1024 {
+                this.qmf.input[i] = this.sbr_core[(c * 1024) + i]
+                i += 1
+            }
+            this.qmf.analysis!(ch: c)
+            this.sbr_low_band!(c: c, kx0: kx0, kx1: kx1)
+            this.qmf.save_slots!(ch: c)
+            this.hf.ypos[c] ^= 1
+            split = 0
+            if start {
+                this.sbr_high_band!(e: e, c: c)
+                split = 2 * (this.sbr.ch_t_env[8 * (c as base.u32)] as base.u32)
+            }
+            this.sbr_x_gen!(c: c, split: split, kx0: kx0, m0: m0, kx1: kx1, m1: m1)
+            // A mono SCE gives two output channels: with parametric stereo
+            // the left and right of ps_apply!, otherwise the same X with
+            // each channel's own synthesis history.
+            ps_on = dup and (this.sbr.ps_start <> 0) and (c < 7)
+            passes = 1
+            if ps_on {
+                this.ps_apply!(kx1: kx1, top: kx1 ~mod+ m1)
+                passes = 2
+            } else if dup and this.psd.split and (c < 7) {
+                passes = 2
+            }
+            pass = 0
+            while pass < passes {
+                if ps_on and (pass == 1) {
+                    i = 0
+                    while i < 2048 {
+                        this.qmf.x_re[i] = this.psd.r_re[i]
+                        this.qmf.x_im[i] = this.psd.r_im[i]
+                        i ~mod+= 1
+                    }
+                }
+                oc = (c ~mod+ pass) & 7
+                this.qmf.synthesis!(ch: oc, kmax: kmax, downsampled: downsampled)
+                i = 0
+                while i < samples {
+                    // Q40 LSB units to Q24 full scale: round down, then set the
+                    // low bit if inexact.
+                    v = this.qmf.output[i & 2047]
+                    q24 = this.util.sign_extend_rshift_u64(a: v, n: 31)
+                    if (v & 0x7FFF_FFFF) <> 0 {
+                        q24 |= 1
+                    }
+                    pos = (((i as base.u64) * (out_channels as base.u64)) + (oc as base.u64)) * 4
+                    if pos <= args.pcm.length() {
+                        word = args.pcm[pos ..]
+                        if word.length() >= 4 {
+                            word.poke_u32le!(a: this.synthesis.saturate(value: q24))
+                        }
+                    }
+                    if dup and (passes == 1) {
+                        pos ~sat+= 4
+                        if pos <= args.pcm.length() {
+                            word = args.pcm[pos ..]
+                            if word.length() >= 4 {
+                                word.poke_u32le!(a: this.synthesis.saturate(value: q24))
+                            }
+                        }
+                    }
+                    i ~mod+= 1
+                }
+                pass ~mod+= 1
+            }
+            if dup and (c < 7) {
+                if ps_on {
+                    this.psd.split = true
+                } else if passes == 2 {
+                    this.psd.split = false
+                } else {
+                    // Keep the second channel's history equal to the first's.
+                    i = 0
+                    while i < 1152 {
+                        t = (1152 ~mod* ((c as base.u32) ~mod+ 1)) ~mod+ i
+                        hi = t.min(no_more_than: 9215)
+                        t = (1152 ~mod* (c as base.u32)) ~mod+ i
+                        lo = t.min(no_more_than: 9215)
+                        this.qmf.syn_hist[hi] = this.qmf.syn_hist[lo]
+                        i ~mod+= 1
+                    }
+                }
+            }
+            side ~mod+= 1
+        }
+        n ~mod+= 1
+    }
+    return ok
+}

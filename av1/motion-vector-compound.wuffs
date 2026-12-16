@@ -1,0 +1,480 @@
+// Compound reference-MV candidates share the single-reference stack's
+// first component, weights, mode context and DRL context. The paired
+// samples and the temporary extension lists use the additional arrays.
+pri func motion_vector_candidates.find_compound!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7], ref2: base.u32[..= 7],
+        global_row: base.i32, global_col: base.i32, global_row2: base.i32, global_col2: base.i32,
+        has_top_right: base.bool, workspace: roslice base.u8, field: roslice base.u8,
+        target_distance: base.i32, target_distance2: base.i32, force_integer: base.bool,
+        allow_high_precision: base.bool) base.status {
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var far_x : base.u32[..= 6]
+    var far_y : base.u32[..= 6]
+    var processed_x : base.u32
+    var processed_y : base.u32
+    var distance : base.u32[..= 7]
+    var close_matches : base.u32[..= 2]
+    var total_matches : base.u32[..= 2]
+    var near_count : base.u32[..= 8]
+    var new_mv : base.bool
+    var extra_limit : base.u32[..= 16]
+    var temporal_weight : base.u32
+    var i : base.u32[..= 8]
+
+    this.count = 0
+    this.mode_context = 0
+    if (args.x >= this.tile_cols) or (args.y >= this.tile_rows) or
+            (args.ref == 0) or (args.ref2 <= args.ref) or (args.w == 0) or (args.h == 0) or
+            (this.have_pairs and (args.workspace.length() < this.pair_workbuf_len())) {
+        return "#bad AV1 bitstream"
+    }
+    this.matches = 0
+    this.found_new = false
+    this.target_global_row = args.global_row
+    this.target_global_col = args.global_col
+    this.target_global_row2 = args.global_row2
+    this.target_global_col2 = args.global_col2
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    far_x = args.x.min(no_more_than: 6)
+    far_y = args.y.min(no_more_than: 6)
+
+    if far_y > 0 {
+        processed_y = this.compound_scan_edge!(along: args.x, across: args.y, length: width,
+                distance: 1, max_distance: far_y, left: false, ref: args.ref, ref2: args.ref2,
+                workspace: args.workspace)
+    }
+    if far_x > 0 {
+        processed_x = this.compound_scan_edge!(along: args.y, across: args.x, length: height,
+                distance: 1, max_distance: far_x, left: true, ref: args.ref, ref2: args.ref2,
+                workspace: args.workspace)
+    }
+    if args.has_top_right and (width <= 16) and (height <= 16) and (args.y > 0) {
+        this.compound_match!(x: args.x + width, y: args.y ~sat- 1, weight: 4, left: false,
+                ref: args.ref, ref2: args.ref2, workspace: args.workspace)
+    }
+    close_matches = (this.matches & 1) + (this.matches >> 1)
+    near_count = this.count
+    new_mv = this.found_new
+    while (i < 8) and (i < near_count) {
+        this.weights[i & 7] ~sat+= MV_NEAR_WEIGHT
+        i += 1
+    }
+
+    if args.field.length() > 0 {
+        this.compound_temporal!(field: args.field, x: args.x, y: args.y, width: width,
+                height: height, distance: args.target_distance, distance2: args.target_distance2,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    } else if this.temporal_zero {
+        temporal_weight = this.zero_temporal_weight(x: args.x, y: args.y, width: width, height: height)
+        if temporal_weight > 0 {
+            this.compound_add!(row: 0, col: 0, row2: 0, col2: 0, weight: temporal_weight)
+        }
+    }
+
+    if (args.x > 0) and (args.y > 0) {
+        this.compound_match!(x: args.x ~sat- 1, y: args.y ~sat- 1, weight: 4, left: false,
+                ref: args.ref, ref2: args.ref2, workspace: args.workspace)
+    }
+    distance = 3
+    while distance <= 5 {
+        if (distance <= far_y) and (distance > processed_y) {
+            processed_y = this.compound_scan_edge!(along: args.x, across: args.y, length: width,
+                    distance: distance, max_distance: far_y, left: false, ref: args.ref, ref2: args.ref2,
+                    workspace: args.workspace)
+        }
+        if (distance <= far_x) and (distance > processed_x) {
+            processed_x = this.compound_scan_edge!(along: args.y, across: args.x, length: height,
+                    distance: distance, max_distance: far_x, left: true, ref: args.ref, ref2: args.ref2,
+                    workspace: args.workspace)
+        }
+        distance += 2
+    }
+    total_matches = (this.matches & 1) + (this.matches >> 1)
+    this.set_mode_context!(close_matches: close_matches, total_matches: total_matches, new_mv: new_mv)
+    this.compound_sort!(start: 0, end: near_count)
+    this.compound_sort!(start: near_count, end: this.count)
+
+    if this.count < 2 {
+        extra_limit = width.min(no_more_than: 16).min(no_more_than: height)
+        extra_limit = extra_limit.min(no_more_than: this.tile_cols ~sat- args.x)
+        extra_limit = extra_limit.min(no_more_than: this.tile_rows ~sat- args.y)
+        this.compound_extend!(x: args.x, y: args.y, limit: extra_limit, ref: args.ref, ref2: args.ref2,
+                global_row: args.global_row, global_col: args.global_col,
+                global_row2: args.global_row2, global_col2: args.global_col2, workspace: args.workspace)
+    }
+    i = 0
+    while (i < 8) and (i < this.count) {
+        this.rows[i & 7] = this.clamp(value: this.rows[i & 7], position: this.frame_y + args.y,
+                size: height, dimension: this.frame_rows)
+        this.cols[i & 7] = this.clamp(value: this.cols[i & 7], position: this.frame_x + args.x,
+                size: width, dimension: this.frame_cols)
+        this.rows2[i & 7] = this.clamp(value: this.rows2[i & 7], position: this.frame_y + args.y,
+                size: height, dimension: this.frame_rows)
+        this.cols2[i & 7] = this.clamp(value: this.cols2[i & 7], position: this.frame_x + args.x,
+                size: width, dimension: this.frame_cols)
+        i += 1
+    }
+    return ok
+}
+
+pri func motion_vector_candidates.compound_scan_edge!(along: base.u32[..= 4095],
+        across: base.u32[..= 4095], length: base.u32[..= 32], distance: base.u32[..= 6],
+        max_distance: base.u32[..= 6], left: base.bool, ref: base.u32[..= 7], ref2: base.u32[..= 7],
+        workspace: roslice base.u8) base.u32 {
+    var available : base.u32[..= 4096]
+    var end : base.u32[..= 16]
+    var start : base.u32[..= 1]
+    var offset : base.u32[..= 48]
+    var sample_along : base.u32[..= 4112]
+    var sample_across : base.u32[..= 4095]
+    var x : base.u32[..= 4112]
+    var y : base.u32[..= 4112]
+    var cell : base.u64
+    var size : base.u32[..= 32]
+    var step : base.u32[..= 32]
+    var minimum_step : base.u32[..= 4]
+    var covered : base.u32[..= 7]
+    var processed : base.u32
+    var weight : base.u32[..= 7]
+
+    available = this.tile_cols
+    if args.left {
+        available = this.tile_rows
+    }
+    end = args.length.min(no_more_than: 16).min(no_more_than: available ~sat- args.along)
+    minimum_step = 1
+    if args.distance > 1 {
+        start = 1
+        minimum_step = 2
+    }
+    if args.length >= 16 {
+        minimum_step = 4
+    }
+    sample_across = args.across ~sat- args.distance
+    while (offset < 16) and (offset < end) {
+        sample_along = args.along + start + offset
+        if sample_along >= available {
+            break
+        }
+        x = sample_along
+        y = sample_across
+        if args.left {
+            x = sample_across
+            y = sample_along
+        }
+        cell = this.cell(x: x, y: y)
+        size = this.cell_size(cell: cell, left: args.left)
+        step = args.length.min(no_more_than: size).max(no_less_than: minimum_step)
+        weight = 2
+        if args.length <= size {
+            covered = (args.max_distance ~sat- args.distance) + 1
+            covered = covered.min(no_more_than: this.cell_size(cell: cell, left: not args.left))
+            weight = weight.max(no_less_than: covered)
+            processed = (covered + args.distance) ~sat- 1
+        }
+        this.compound_match!(x: x, y: y, weight: step * weight, left: args.left,
+                ref: args.ref, ref2: args.ref2, workspace: args.workspace)
+        offset += step
+    }
+    return processed
+}
+
+pri func motion_vector_candidates.compound_match!(x: base.u32, y: base.u32, weight: base.u32,
+        left: base.bool, ref: base.u32[..= 7], ref2: base.u32[..= 7], workspace: roslice base.u8) {
+    var cell : base.u64
+    var pair : base.u32
+    var row : base.i32
+    var col : base.i32
+    var row2 : base.i32
+    var col2 : base.i32
+    cell = this.cell(x: args.x, y: args.y)
+    if (this.cell_ref0(cell: cell) <> args.ref) or (this.cell_ref1(cell: cell) <> args.ref2) {
+        return nothing
+    }
+    pair = this.pair_cell(workspace: args.workspace, x: args.x, y: args.y)
+    if pair == 0 {
+        return nothing
+    }
+    if args.left {
+        this.matches |= 2
+    } else {
+        this.matches |= 1
+    }
+    if this.cell_new(cell: cell) {
+        this.found_new = true
+    }
+    row = this.cell_row(cell: cell)
+    col = this.cell_col(cell: cell)
+    row2 = this.pair_row(cell: pair)
+    col2 = this.pair_col(cell: pair)
+    if this.use_current_global(cell: cell, ref: args.ref) {
+        row = this.target_global_row
+        col = this.target_global_col
+    }
+    if this.use_current_global(cell: cell, ref: args.ref2) {
+        row2 = this.target_global_row2
+        col2 = this.target_global_col2
+    }
+    this.compound_add!(row: row, col: col, row2: row2, col2: col2, weight: args.weight)
+}
+
+pri func motion_vector_candidates.compound_add!(row: base.i32, col: base.i32, row2: base.i32,
+        col2: base.i32, weight: base.u32) {
+    var i : base.u32[..= 8]
+    while (i < 8) and (i < this.count) {
+        if (this.rows[i & 7] == args.row) and (this.cols[i & 7] == args.col) and
+                (this.rows2[i & 7] == args.row2) and (this.cols2[i & 7] == args.col2) {
+            this.weights[i & 7] ~sat+= args.weight
+            return nothing
+        }
+        i += 1
+    }
+    this.compound_append!(row: args.row, col: args.col, row2: args.row2, col2: args.col2,
+            weight: args.weight)
+}
+
+pri func motion_vector_candidates.compound_append!(row: base.i32, col: base.i32, row2: base.i32,
+        col2: base.i32, weight: base.u32) {
+    if this.count < 8 {
+        this.rows[this.count] = args.row
+        this.cols[this.count] = args.col
+        this.rows2[this.count] = args.row2
+        this.cols2[this.count] = args.col2
+        this.weights[this.count] = args.weight
+        this.count += 1
+    }
+}
+
+pri func motion_vector_candidates.compound_sort!(start: base.u32[..= 8], end: base.u32[..= 8]) {
+    var i : base.u32[..= 9]
+    var p : base.u32[..= 7]
+    var q : base.u32[..= 7]
+    var limit : base.u32[..= 8]
+    var next_limit : base.u32[..= 8]
+    var value : base.i32
+    var weight : base.u32
+    limit = args.end
+    while limit > args.start {
+        next_limit = args.start
+        i = args.start + 1
+        while (i < 8) and (i < limit) {
+            p = (i ~sat- 1) & 7
+            q = i & 7
+            if this.weights[p] < this.weights[q] {
+                weight = this.weights[p]
+                this.weights[p] = this.weights[q]
+                this.weights[q] = weight
+                value = this.rows[p]
+                this.rows[p] = this.rows[q]
+                this.rows[q] = value
+                value = this.cols[p]
+                this.cols[p] = this.cols[q]
+                this.cols[q] = value
+                value = this.rows2[p]
+                this.rows2[p] = this.rows2[q]
+                this.rows2[q] = value
+                value = this.cols2[p]
+                this.cols2[p] = this.cols2[q]
+                this.cols2[q] = value
+                next_limit = q
+            }
+            i += 1
+        }
+        limit = next_limit
+    }
+}
+
+pri func motion_vector_candidates.compound_temporal!(field: roslice base.u8, x: base.u32[..= 1023],
+        y: base.u32[..= 4095], width: base.u32[..= 32], height: base.u32[..= 32],
+        distance: base.i32, distance2: base.i32, force_integer: base.bool, allow_high_precision: base.bool) {
+    var dx : base.u32[..= 20]
+    var dy : base.u32[..= 20]
+    var step_x : base.u32[..= 4]
+    var step_y : base.u32[..= 4]
+    var word : base.u32
+    step_x = 2
+    step_y = 2
+    if args.width >= 16 {
+        step_x = 4
+    }
+    if args.height >= 16 {
+        step_y = 4
+    }
+    while (dy < 16) and (dy < args.height) {
+        dx = 0
+        while (dx < 16) and (dx < args.width),
+                inv dy < 16, {
+            word = this.temporal_word(field: args.field, x: args.x, y: args.y,
+                    dx: dx as base.i32, dy: dy as base.i32, extension: false)
+            this.compound_temporal_add!(word: word, distance: args.distance, distance2: args.distance2,
+                    force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+            dx += step_x
+        }
+        dy += step_y
+    }
+    if (args.width >= 2) and (args.width < 16) and (args.height >= 2) and (args.height < 16) {
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: -2,
+                dy: args.height as base.i32, extension: true)
+        this.compound_temporal_add!(word: word, distance: args.distance, distance2: args.distance2,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: args.height as base.i32, extension: true)
+        this.compound_temporal_add!(word: word, distance: args.distance, distance2: args.distance2,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: (args.height ~sat- 2) as base.i32, extension: true)
+        this.compound_temporal_add!(word: word, distance: args.distance, distance2: args.distance2,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    }
+}
+
+pri func motion_vector_candidates.compound_temporal_add!(word: base.u32, distance: base.i32,
+        distance2: base.i32, force_integer: base.bool, allow_high_precision: base.bool) {
+    var row : base.i32
+    var col : base.i32
+    var row2 : base.i32
+    var col2 : base.i32
+    if args.word == 0 {
+        return nothing
+    }
+    row = this.motion_field.component(word: args.word, column: false, distance: args.distance,
+            force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    col = this.motion_field.component(word: args.word, column: true, distance: args.distance,
+            force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    row2 = this.motion_field.component(word: args.word, column: false, distance: args.distance2,
+            force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    col2 = this.motion_field.component(word: args.word, column: true, distance: args.distance2,
+            force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    this.compound_add!(row: row, col: col, row2: row2, col2: col2, weight: 2)
+}
+
+pri func motion_vector_candidates.compound_extend!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        limit: base.u32[..= 16], ref: base.u32[..= 7], ref2: base.u32[..= 7],
+        global_row: base.i32, global_col: base.i32, global_row2: base.i32, global_col2: base.i32,
+        workspace: roslice base.u8) {
+    var i : base.u32[..= 2]
+    var row : base.i32
+    var col : base.i32
+    var row2 : base.i32
+    var col2 : base.i32
+    var mv : base.u32
+
+    this.fallback_count[0][0] = 0
+    this.fallback_count[0][1] = 0
+    this.fallback_count[1][0] = 0
+    this.fallback_count[1][1] = 0
+    if args.y > 0 {
+        this.compound_gather!(along: args.x, across: args.y ~sat- 1, length: args.limit,
+                left: false, ref: args.ref, ref2: args.ref2, workspace: args.workspace)
+    }
+    if args.x > 0 {
+        this.compound_gather!(along: args.y, across: args.x ~sat- 1, length: args.limit,
+                left: true, ref: args.ref, ref2: args.ref2, workspace: args.workspace)
+    }
+    while (i < 2) and (this.count < 2) {
+        row = args.global_row
+        col = args.global_col
+        row2 = args.global_row2
+        col2 = args.global_col2
+        mv = this.compound_fallback(list: 0, index: i & 1)
+        if mv <> 0 {
+            row = this.pair_row(cell: mv)
+            col = this.pair_col(cell: mv)
+        }
+        mv = this.compound_fallback(list: 1, index: i & 1)
+        if mv <> 0 {
+            row2 = this.pair_row(cell: mv)
+            col2 = this.pair_col(cell: mv)
+        }
+        // If a discovered candidate already supplies pair zero, use the
+        // second extension pair. Two explicit extension entries are
+        // retained even if the global-motion defaults duplicate each other.
+        if (i <> 0) or (this.count == 0) or (this.rows[0] <> row) or (this.cols[0] <> col) or
+                (this.rows2[0] <> row2) or (this.cols2[0] <> col2) {
+            this.compound_append!(row: row, col: col, row2: row2, col2: col2, weight: 2)
+        }
+        i += 1
+    }
+}
+
+pri func motion_vector_candidates.compound_gather!(along: base.u32[..= 4095],
+        across: base.u32[..= 4095], length: base.u32[..= 16], left: base.bool, ref: base.u32[..= 7],
+        ref2: base.u32[..= 7], workspace: roslice base.u8) {
+    var offset : base.u32[..= 48]
+    var x : base.u32[..= 4111]
+    var y : base.u32[..= 4111]
+    var cell : base.u64
+    var ref : base.u32[..= 7]
+    var pair : base.u32
+    while (offset < 16) and (offset < args.length) {
+        x = args.along + offset
+        y = args.across
+        if args.left {
+            x = args.across
+            y = args.along + offset
+        }
+        cell = this.cell(x: x, y: y)
+        ref = this.cell_ref0(cell: cell)
+        if ref > 0 {
+            pair = (cell & 0xFFFF_FFFF) as base.u32
+            this.compound_collect!(candidate_ref: ref, mv: pair, chosen: args.ref, list: 0)
+            this.compound_collect!(candidate_ref: ref, mv: pair, chosen: args.ref2, list: 1)
+        }
+        ref = this.cell_ref1(cell: cell)
+        if ref > 0 {
+            pair = this.pair_cell(workspace: args.workspace, x: x, y: y)
+            if pair <> 0 {
+                this.compound_collect!(candidate_ref: ref, mv: pair, chosen: args.ref, list: 0)
+                this.compound_collect!(candidate_ref: ref, mv: pair, chosen: args.ref2, list: 1)
+            }
+        }
+        offset += this.cell_size(cell: cell, left: args.left)
+    }
+}
+
+pri func motion_vector_candidates.compound_collect!(candidate_ref: base.u32[..= 7], mv: base.u32,
+        chosen: base.u32[..= 7], list: base.u32[..= 1]) {
+    var kind : base.u32[..= 1]
+    var count : base.u32
+    var mv : base.u32
+    var row : base.i64
+    var col : base.i64
+    mv = args.mv
+    if args.candidate_ref <> args.chosen {
+        kind = 1
+    }
+    count = this.fallback_count[args.list][kind]
+    if count >= 2 {
+        // Filled matching lists can still supply an alternative slot.
+        if kind <> 0 {
+            return nothing
+        }
+        kind = 1
+        count = this.fallback_count[args.list][kind]
+        if count >= 2 {
+            return nothing
+        }
+    }
+    if (((this.sign_bias >> args.candidate_ref) ^ (this.sign_bias >> args.chosen)) & 1) <> 0 {
+        row = 32768 - (this.pair_row(cell: mv) as base.i64)
+        col = 32768 - (this.pair_col(cell: mv) as base.i64)
+        mv = ((((col as base.u64) & 65535) as base.u32) << 16) | (((row as base.u64) & 65535) as base.u32)
+    }
+    this.fallback_mv[args.list][kind][count] = mv
+    this.fallback_count[args.list][kind] = count + 1
+}
+
+pri func motion_vector_candidates.compound_fallback(list: base.u32[..= 1],
+        index: base.u32[..= 1]) base.u32 {
+    var index : base.u32[..= 1]
+    if args.index < this.fallback_count[args.list][0] {
+        return this.fallback_mv[args.list][0][args.index]
+    }
+    index = args.index ~sat- this.fallback_count[args.list][0]
+    if index < this.fallback_count[args.list][1] {
+        return this.fallback_mv[args.list][1][index]
+    }
+    return 0
+}

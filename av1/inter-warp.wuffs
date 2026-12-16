@@ -1,0 +1,638 @@
+// AV1 setup global MV, setup shear, and eight-tap block warp.
+// The six signed model entries are Q16 in tx, ty, a, b, c, d order.
+
+pri struct inter_warper?(
+    warp_configured : base.bool,
+    mv_row : base.i32,
+    mv_col : base.i32,
+    alpha : base.i64[-32768 ..= 32768],
+    beta : base.i64[-32768 ..= 32768],
+    gamma : base.i64[-32768 ..= 32768],
+    delta : base.i64[-32768 ..= 32768],
+) + (
+    samples : inter_predictor,
+    intermediate : array[15] array[8] base.i32,
+)
+
+// Derive the Q3 global MV at a block's luma center. Translation models
+// intentionally assign the first parameter to row and the second to column.
+pri func inter_warper.derive_mv!(matrix: ptr array[6] base.i32, kind: base.u32,
+        x: base.u32, y: base.u32, width: base.u32, height: base.u32,
+        high_precision: base.bool, force_integer: base.bool) base.status {
+    var x : base.i64[0 ..= 65599]
+    var y : base.i64[0 ..= 65599]
+    var col : base.i64
+    var row : base.i64
+
+    if (args.kind > 3) or (args.x > 65536) or (args.y > 65536) or
+            (args.width < 4) or (args.width > 128) or (args.height < 4) or (args.height > 128) {
+        return base."#bad argument"
+    }
+    if args.kind == 1 {
+        row = this.floor_div(value: args.matrix[0] as base.i64, divisor: 8192)
+        col = this.floor_div(value: args.matrix[1] as base.i64, divisor: 8192)
+    } else if args.kind >= 2 {
+        x = ((args.x.min(no_more_than: 65536) + (args.width.min(no_more_than: 128) >> 1)) ~sat- 1) as base.i64
+        y = ((args.y.min(no_more_than: 65536) + (args.height.min(no_more_than: 128) >> 1)) ~sat- 1) as base.i64
+        col = ((((args.matrix[2] as base.i64) - 65536) * x) + ((args.matrix[3] as base.i64) * y)) +
+                (args.matrix[0] as base.i64)
+        row = ((((args.matrix[5] as base.i64) - 65536) * y) + ((args.matrix[4] as base.i64) * x)) +
+                (args.matrix[1] as base.i64)
+        col = this.mv_round(value: col, high_precision: args.high_precision)
+        row = this.mv_round(value: row, high_precision: args.high_precision)
+    }
+    if (col < -32768) or (col > 32767) or (row < -32768) or (row > 32767) {
+        return base."#bad argument"
+    }
+    if args.force_integer {
+        col = 8 * this.round_to_integer_mv(value: col)
+        row = 8 * this.round_to_integer_mv(value: row)
+    }
+    if (col < -32768) or (col > 32767) or (row < -32768) or (row > 32767) {
+        return base."#bad argument"
+    }
+    this.mv_col = col as base.i32
+    this.mv_row = row as base.i32
+    return ok
+}
+
+pri func inter_warper.mv_round(value: base.i64[-0x2_0000_0000_0000 ..= 0x2_0000_0000_0000],
+        high_precision: base.bool) base.i64 {
+    if args.high_precision {
+        return this.round_signed(value: args.value, divisor: 8192)
+    }
+    return 2 * this.round_signed(value: args.value, divisor: 16384)
+}
+
+// Nearest integer motion uses a tie toward zero, unlike Round2Signed.
+pri func inter_warper.round_to_integer_mv(value: base.i64[-0x20_0000_0000 ..= 0x20_0000_0000]) base.i64[-0x4_0000_0000 ..= 0x4_0000_0000] {
+    if args.value < 0 {
+        return 0 - (((0 - args.value) + 3) / 8)
+    }
+    return (args.value + 3) / 8
+}
+
+pri func inter_warper.prepare!(matrix: ptr array[6] base.i32) base.bool {
+    var model_a : base.i64
+    var model_b : base.i64
+    var model_c : base.i64
+    var model_d : base.i64
+    var a : base.u32[0 ..= 98304]
+    var b : base.i64[-32768 ..= 32768]
+    var c : base.i64[-32768 ..= 32768]
+    var reciprocal : base.i64[0 ..= 16384]
+    var reciprocal_u32 : base.u32
+    var denominator : base.u32[0 ..= 512]
+    var divisor : base.u64[0 ..= 0x4000_0000]
+    var gamma : base.i64
+    var delta : base.i64
+
+    // The alpha shear constraint requires a to be close to one. The
+    // remaining bounds include every global model and every valid shear.
+    model_a = args.matrix[2] as base.i64
+    model_b = args.matrix[3] as base.i64
+    model_c = args.matrix[4] as base.i64
+    model_d = args.matrix[5] as base.i64
+    if (model_a < 32768) or (model_a > 98304) or (model_b < -32768) or (model_b > 32768) or
+            (model_c < -32768) or (model_c > 32768) or (model_d < 0) or (model_d > 131072) {
+        return false
+    }
+    a = model_a as base.u32
+    b = model_b
+    c = model_c
+    if a >= 65536 {
+        denominator = 256 + (((a ~sat- 65536) + 128) >> 8)
+        divisor = 0x4000_0000
+    } else {
+        denominator = 256 + ((((a.min(no_more_than: 65535) ~sat- 32768) + 64) >> 7))
+        divisor = 0x2000_0000
+    }
+    // Entry f of the reciprocal table is Round(2^22 / (256 + f)).
+    reciprocal_u32 = (4194304 + (denominator >> 1)) / denominator.max(no_less_than: 256)
+    reciprocal = reciprocal_u32.min(no_more_than: 16384) as base.i64
+    gamma = this.round_signed(value: (c * 65536) * reciprocal, divisor: divisor.max(no_less_than: 1))
+    delta = (model_d - 65536) -
+            this.round_signed(value: (b * c) * reciprocal, divisor: divisor.max(no_less_than: 1))
+    this.alpha = this.reduce_shear(value: (a as base.i64) - 65536)
+    this.beta = this.reduce_shear(value: b)
+    this.gamma = this.reduce_shear(value: gamma)
+    this.delta = this.reduce_shear(value: delta)
+    return (((4 * this.abs_shear(value: this.alpha)) + (7 * this.abs_shear(value: this.beta))) < 65536) and
+            (((4 * this.abs_shear(value: this.gamma)) + (4 * this.abs_shear(value: this.delta))) < 65536)
+}
+
+pri func inter_warper.reduce_shear(value: base.i64) base.i64[-32768 ..= 32768] {
+    if args.value <= -32768 {
+        return -32768
+    }
+    if args.value >= 32767 {
+        return 32768
+    }
+    if args.value < 0 {
+        return 0 - ((((0 - args.value) + 32) / 64) * 64)
+    }
+    return (((args.value + 32) / 64) * 64)
+}
+
+pri func inter_warper.abs_shear(value: base.i64[-32768 ..= 32768]) base.i64[0 ..= 32768] {
+    if args.value < 0 {
+        return 0 - args.value
+    }
+    return args.value
+}
+
+pri func inter_warper.floor_div(value: base.i64[-0x4000_0000_0000_0000 ..= 0x3FFF_FFFF_FFFF_FFFF],
+        divisor: base.u64[1 ..= 0x4000_0000]) base.i64[-0x4000_0000_0000_0000 ..= 0x3FFF_FFFF_FFFF_FFFF] {
+    if args.value < 0 {
+        return (0 - ((0 - (args.value + 1)) / (args.divisor as base.i64))) - 1
+    }
+    return args.value / (args.divisor as base.i64)
+}
+
+pri func inter_warper.round_signed(value: base.i64[-0x40_0000_0000_0000 ..= 0x40_0000_0000_0000],
+        divisor: base.u64[1 ..= 0x4000_0000]) base.i64[-0x80_0000_0000_0000 ..= 0x80_0000_0000_0000] {
+    var half : base.i64
+    half = (args.divisor >> 1) as base.i64
+    if args.value < 0 {
+        return 0 - (((0 - args.value) + half) / (args.divisor as base.i64))
+    }
+    return (args.value + half) / (args.divisor as base.i64)
+}
+
+pri func inter_warper.phase(value: base.i64[-0x40_0000 ..= 0x40_0000]) base.u32[..= 192] {
+    // Fold the 64-phase origin and half-step into the numerator.
+    // Clamp before the unsigned shift to preserve negative floor rounding.
+    var biased : base.i64
+    var phase : base.u32
+    biased = args.value + 66048
+    if biased < 0 {
+        return 0
+    }
+    phase = (biased as base.u32) >> 10
+    return phase.min(no_more_than: 192)
+}
+
+// Origin is in plane samples. Strides are in bytes. Compound results are
+// biased Q4 or Q2 little-endian words, as for separable inter prediction.
+pri func inter_warper.predict!(matrix: ptr array[6] base.i32, src: roslice base.u8,
+        src_width: base.u32, src_height: base.u32, src_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32, x: base.u32, y: base.u32,
+        width: base.u32, height: base.u32, subsampling_x: base.u32[..= 1],
+        subsampling_y: base.u32[..= 1], bit_depth: base.u32, compound: base.bool) base.status {
+    var sample_shift : base.u32[..= 1]
+    var dst_shift : base.u32[..= 1]
+    var src_row_length : base.u32[..= 131072]
+    var dst_row_length : base.u32[..= 256]
+    var required_src : base.u64
+    var required_dst : base.u64
+    var max_x : base.u32[..= 65535]
+    var max_y : base.u32[..= 65535]
+    var destination : base.u64
+    var cx : base.i64[0 ..= 131336]
+    var cy : base.i64[0 ..= 131336]
+    var projected_x : base.i64
+    var projected_y : base.i64
+    var sample_x : base.i64
+    var sample_y : base.i64
+    var size_x : base.u32[..= 8]
+    var size_y : base.u32[..= 8]
+    var remaining : base.u32
+    var col : base.u32[..= 135]
+    var row : base.u32[..= 135]
+    var status : base.status
+    var ready : base.bool
+
+    if (args.src_width == 0) or (args.src_width > 65536) or
+            (args.src_height == 0) or (args.src_height > 65536) or
+            (args.width == 0) or (args.width > 128) or (args.height == 0) or (args.height > 128) or
+            (args.x > 65536) or (args.y > 65536) or ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    if args.bit_depth > 8 {
+        sample_shift = 1
+    }
+    dst_shift = sample_shift
+    if args.compound {
+        dst_shift = 1
+    }
+    src_row_length = args.src_width << sample_shift
+    dst_row_length = args.width << dst_shift
+    required_src = (((args.src_height ~sat- 1) as base.u64) * (args.src_stride as base.u64)) +
+            (src_row_length as base.u64)
+    required_dst = (((args.height ~sat- 1) as base.u64) * (args.dst_stride as base.u64)) +
+            (dst_row_length as base.u64)
+    if (args.src_stride < src_row_length) or (args.dst_stride < dst_row_length) or
+            (required_src > args.src.length()) or (required_dst > args.dst.length()) {
+        return base."#bad argument"
+    }
+    ready = this.prepare!(matrix: args.matrix)
+    if not ready {
+        return base."#bad argument"
+    }
+    if not this.warp_configured {
+        choose warp_eight = [warp_eight_x86_avx2, warp_eight]
+        this.warp_configured = true
+    }
+    max_x = args.src_width ~sat- 1
+    max_y = args.src_height ~sat- 1
+    while (row < 128) and (row < args.height) {
+        remaining = args.height ~sat- row
+        size_y = remaining.min(no_more_than: 8)
+        col = 0
+        while (col < 128) and (col < args.width),
+                inv row < 128, {
+            remaining = args.width ~sat- col
+            size_x = remaining.min(no_more_than: 8)
+            cx = ((args.x.min(no_more_than: 65536) + col + 4) << args.subsampling_x) as base.i64
+            cy = ((args.y.min(no_more_than: 65536) + row + 4) << args.subsampling_y) as base.i64
+            projected_x = (((args.matrix[2] as base.i64) * cx) + ((args.matrix[3] as base.i64) * cy)) +
+                    (args.matrix[0] as base.i64)
+            projected_y = (((args.matrix[4] as base.i64) * cx) + ((args.matrix[5] as base.i64) * cy)) +
+                    (args.matrix[1] as base.i64)
+            sample_x = this.floor_div(value: projected_x, divisor: (1 as base.u64) << args.subsampling_x)
+            sample_y = this.floor_div(value: projected_y, divisor: (1 as base.u64) << args.subsampling_y)
+            destination = ((row as base.u64) * (args.dst_stride as base.u64)) + ((col << dst_shift) as base.u64)
+            if destination > args.dst.length() {
+                return base."#bad argument"
+            }
+            status = this.warp_tile!(src: args.src, src_stride: args.src_stride,
+                    max_x: max_x, max_y: max_y, sample_x: sample_x, sample_y: sample_y,
+                    dst: args.dst[destination ..], dst_stride: args.dst_stride,
+                    width: size_x, height: size_y, sample_shift: sample_shift,
+                    dst_shift: dst_shift, compound: args.compound, twelve: args.bit_depth == 12)
+            if not status.is_ok() {
+                return status
+            }
+            col ~sat+= 8
+        }
+        row ~sat+= 8
+    }
+    return ok
+}
+
+pri func inter_warper.warp_tile!(src: roslice base.u8, src_stride: base.u32,
+        max_x: base.u32[..= 65535], max_y: base.u32[..= 65535],
+        sample_x: base.i64[-0x4000_0000_0000_0000 ..= 0x3FFF_FFFF_FFFF_FFFF],
+        sample_y: base.i64[-0x4000_0000_0000_0000 ..= 0x3FFF_FFFF_FFFF_FFFF],
+        dst: slice base.u8, dst_stride: base.u32, width: base.u32[..= 8], height: base.u32[..= 8],
+        sample_shift: base.u32[..= 1], dst_shift: base.u32[..= 1], compound: base.bool,
+        twelve: base.bool) base.status {
+    var ix : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var iy : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var sx : base.i64
+    var sy : base.i64
+    var frac_x : base.i64[0 ..= 65472]
+    var frac_y : base.i64[0 ..= 65472]
+    var row : base.u32[..= 15]
+    var col : base.u32[..= 8]
+    var tap : base.u32[..= 8]
+    var source_x : base.u32[..= 65535]
+    var index : base.u32[..= 15]
+    var stripe : array[15] base.u32[..= 4095]
+    var source_y : base.u32[..= 65535]
+    var source_row : base.u64[..= 0xFFFF_FFFF_FFFF]
+    var dst_offset : base.u64[..= 0xFF_FFFF_FFFF]
+    var phase : base.u32[..= 192]
+    var sum : base.u32
+    var product : base.i64
+    var sample : base.u32[..= 65535]
+    var value : base.i64
+    var status : base.status
+    var maximum : base.u32[..= 4095]
+    var done : base.bool
+
+    value = this.floor_div(value: args.sample_x, divisor: 65536)
+    if (value < -0x4000_0000) or (value > 0x4000_0000) {
+        return base."#bad argument"
+    }
+    ix = value
+    value = this.floor_div(value: args.sample_y, divisor: 65536)
+    if (value < -0x4000_0000) or (value > 0x4000_0000) {
+        return base."#bad argument"
+    }
+    iy = value
+    frac_x = this.warp_fraction(value: args.sample_x)
+    frac_y = this.warp_fraction(value: args.sample_y)
+    // Every eight-column stripe consumes exactly 15 horizontal samples.
+    // Vertical replication stays inside the SIMD routine. Leave partial
+    // widths and replicated horizontal boundaries to the scalar implementation.
+    if (args.width == 8) and (ix >= 7) and ((ix + 7) <= (args.max_x as base.i64)) {
+        done = this.warp_eight!(src: args.src, src_stride: args.src_stride,
+                first_x: (ix - 7) as base.u32, iy: iy, max_y: args.max_y,
+                frac_x: frac_x, frac_y: frac_y, dst: args.dst, dst_stride: args.dst_stride,
+                height: args.height, sample_shift: args.sample_shift, compound: args.compound,
+                twelve: args.twelve)
+        if done {
+            return ok
+        }
+    }
+    maximum = ((256 as base.u32) << (2 * args.sample_shift)) - 1
+    if args.twelve {
+        maximum = 4095
+    }
+    while (row < 15) and (row < (args.height + 7)) {
+        source_y = this.samples.clamp_coordinate(coordinate: (iy + (row as base.i64)) - 7,
+                maximum: args.max_y)
+        source_row = (source_y as base.u64) * (args.src_stride as base.u64)
+        // The shifted eight-tap windows overlap. Gather each distinct
+        // sample only once, including clamping at the picture edges.
+        index = 0
+        while (index < 15) and (index < (args.width + 7)),
+                inv row < 15, {
+            source_x = this.samples.clamp_coordinate(
+                    coordinate: (ix + (index as base.i64)) - 7, maximum: args.max_x)
+            stripe[index] = this.samples.load_depth_sample(src: args.src, row: source_row, x: source_x,
+                    sample_shift: args.sample_shift, sample_max: maximum)
+            index += 1
+        }
+        col = 0
+        while (col < 8) and (col < args.width),
+                inv row < 15, {
+            sx = (frac_x + (this.alpha * ((col as base.i64) - 4))) +
+                    (this.beta * ((row as base.i64) - 7))
+            phase = this.phase(value: sx)
+            sum = 0
+            tap = 0
+            while tap < 8,
+                    inv row < 15,
+                    inv col < 8, {
+                product = (stripe[col + tap] as base.i64) * (INTER_WARP_FILTER[phase][tap] as base.i64)
+                sum ~mod+= this.samples.signed_bits(value: product)
+                tap += 1
+            }
+            // Bias removal preserves rounding for negative dot products.
+            if args.twelve {
+                value = this.samples.round_sum(sum: sum, shift: 5) as base.i64
+            } else {
+                value = this.samples.round_sum(sum: sum, shift: 3) as base.i64
+            }
+            if (value < -131072) or (value > 131071) {
+                return base."#bad argument"
+            }
+            this.intermediate[row][col] = value as base.i32
+            col += 1
+        }
+        row += 1
+    }
+    row = 0
+    while (row < 8) and (row < args.height) {
+        col = 0
+        while (col < 8) and (col < args.width),
+                inv row < 8, {
+            sy = (frac_y + (this.gamma * ((col as base.i64) - 4))) +
+                    (this.delta * ((row as base.i64) - 4))
+            phase = this.phase(value: sy)
+            sum = 0
+            tap = 0
+            while tap < 8,
+                    inv row < 8,
+                    inv col < 8, {
+                product = (this.intermediate[row + tap][col] as base.i64) *
+                        (INTER_WARP_FILTER[phase][tap] as base.i64)
+                sum ~mod+= this.samples.signed_bits(value: product)
+                tap += 1
+            }
+            if args.compound {
+                value = (this.samples.round_sum(sum: sum, shift: 7) as base.i64) +
+                        (this.samples.compound_bias(sample_shift: args.sample_shift) as base.i64)
+                if (value < 0) or (value > 65535) {
+                    return base."#bad argument"
+                }
+                sample = value as base.u32
+            } else if args.twelve {
+                sample = this.samples.clip_sample(value: this.samples.round_sum(sum: sum, shift: 9),
+                        maximum: maximum)
+            } else {
+                sample = this.samples.clip_sample(value: this.samples.round_sum(sum: sum, shift: 11),
+                        maximum: maximum)
+            }
+            dst_offset = ((row as base.u64) * (args.dst_stride as base.u64)) + ((col << args.dst_shift) as base.u64)
+            status = this.samples.store_sample!(dst: args.dst, offset: dst_offset,
+                    sample_shift: args.dst_shift, sample: sample)
+            if not status.is_ok() {
+                return status
+            }
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func inter_warper.warp_eight!(src: roslice base.u8, src_stride: base.u32,
+        first_x: base.u32, iy: base.i64[-0x4000_0000 ..= 0x4000_0000], max_y: base.u32[..= 65535],
+        frac_x: base.i64[0 ..= 65472], frac_y: base.i64[0 ..= 65472],
+        dst: slice base.u8, dst_stride: base.u32, height: base.u32[..= 8],
+        sample_shift: base.u32[..= 1], compound: base.bool, twelve: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func inter_warper.warp_fraction(value: base.i64) base.i64[0 ..= 65472] {
+    if args.value < 0 {
+        return ((65535 - (((0 - (args.value + 1)) as base.u64) & 65535)) & 65472) as base.i64
+    }
+    return ((args.value as base.u64) & 65472) as base.i64
+}
+
+// AV1 warped filter phases from [-1, 2], with an endpoint entry.
+// Numeric table verified against pinned libaom ec0dedc1a2.
+pri const INTER_WARP_FILTER : roarray[193] roarray[8] base.i32[-22 ..= 127] = [
+    // [-1, 0)
+    [  0,   0, 127,   1,   0,   0,   0,   0],
+    [  0,  -1, 127,   2,   0,   0,   0,   0],
+    [  1,  -3, 127,   4,  -1,   0,   0,   0],
+    [  1,  -4, 126,   6,  -2,   1,   0,   0],
+    [  1,  -5, 126,   8,  -3,   1,   0,   0],
+    [  1,  -6, 125,  11,  -4,   1,   0,   0],
+    [  1,  -7, 124,  13,  -4,   1,   0,   0],
+    [  2,  -8, 123,  15,  -5,   1,   0,   0],
+    [  2,  -9, 122,  18,  -6,   1,   0,   0],
+    [  2, -10, 121,  20,  -6,   1,   0,   0],
+    [  2, -11, 120,  22,  -7,   2,   0,   0],
+    [  2, -12, 119,  25,  -8,   2,   0,   0],
+    [  3, -13, 117,  27,  -8,   2,   0,   0],
+    [  3, -13, 116,  29,  -9,   2,   0,   0],
+    [  3, -14, 114,  32, -10,   3,   0,   0],
+    [  3, -15, 113,  35, -10,   2,   0,   0],
+    [  3, -15, 111,  37, -11,   3,   0,   0],
+    [  3, -16, 109,  40, -11,   3,   0,   0],
+    [  3, -16, 108,  42, -12,   3,   0,   0],
+    [  4, -17, 106,  45, -13,   3,   0,   0],
+    [  4, -17, 104,  47, -13,   3,   0,   0],
+    [  4, -17, 102,  50, -14,   3,   0,   0],
+    [  4, -17, 100,  52, -14,   3,   0,   0],
+    [  4, -18,  98,  55, -15,   4,   0,   0],
+    [  4, -18,  96,  58, -15,   3,   0,   0],
+    [  4, -18,  94,  60, -16,   4,   0,   0],
+    [  4, -18,  91,  63, -16,   4,   0,   0],
+    [  4, -18,  89,  65, -16,   4,   0,   0],
+    [  4, -18,  87,  68, -17,   4,   0,   0],
+    [  4, -18,  85,  70, -17,   4,   0,   0],
+    [  4, -18,  82,  73, -17,   4,   0,   0],
+    [  4, -18,  80,  75, -17,   4,   0,   0],
+    [  4, -18,  78,  78, -18,   4,   0,   0],
+    [  4, -17,  75,  80, -18,   4,   0,   0],
+    [  4, -17,  73,  82, -18,   4,   0,   0],
+    [  4, -17,  70,  85, -18,   4,   0,   0],
+    [  4, -17,  68,  87, -18,   4,   0,   0],
+    [  4, -16,  65,  89, -18,   4,   0,   0],
+    [  4, -16,  63,  91, -18,   4,   0,   0],
+    [  4, -16,  60,  94, -18,   4,   0,   0],
+    [  3, -15,  58,  96, -18,   4,   0,   0],
+    [  4, -15,  55,  98, -18,   4,   0,   0],
+    [  3, -14,  52, 100, -17,   4,   0,   0],
+    [  3, -14,  50, 102, -17,   4,   0,   0],
+    [  3, -13,  47, 104, -17,   4,   0,   0],
+    [  3, -13,  45, 106, -17,   4,   0,   0],
+    [  3, -12,  42, 108, -16,   3,   0,   0],
+    [  3, -11,  40, 109, -16,   3,   0,   0],
+    [  3, -11,  37, 111, -15,   3,   0,   0],
+    [  2, -10,  35, 113, -15,   3,   0,   0],
+    [  3, -10,  32, 114, -14,   3,   0,   0],
+    [  2,  -9,  29, 116, -13,   3,   0,   0],
+    [  2,  -8,  27, 117, -13,   3,   0,   0],
+    [  2,  -8,  25, 119, -12,   2,   0,   0],
+    [  2,  -7,  22, 120, -11,   2,   0,   0],
+    [  1,  -6,  20, 121, -10,   2,   0,   0],
+    [  1,  -6,  18, 122,  -9,   2,   0,   0],
+    [  1,  -5,  15, 123,  -8,   2,   0,   0],
+    [  1,  -4,  13, 124,  -7,   1,   0,   0],
+    [  1,  -4,  11, 125,  -6,   1,   0,   0],
+    [  1,  -3,   8, 126,  -5,   1,   0,   0],
+    [  1,  -2,   6, 126,  -4,   1,   0,   0],
+    [  0,  -1,   4, 127,  -3,   1,   0,   0],
+    [  0,   0,   2, 127,  -1,   0,   0,   0],
+    // [0, 1)
+    [  0,   0,   0, 127,   1,   0,   0,   0],
+    [  0,   0,  -1, 127,   2,   0,   0,   0],
+    [  0,   1,  -3, 127,   4,  -2,   1,   0],
+    [  0,   1,  -5, 127,   6,  -2,   1,   0],
+    [  0,   2,  -6, 126,   8,  -3,   1,   0],
+    [ -1,   2,  -7, 126,  11,  -4,   2,  -1],
+    [ -1,   3,  -8, 125,  13,  -5,   2,  -1],
+    [ -1,   3, -10, 124,  16,  -6,   3,  -1],
+    [ -1,   4, -11, 123,  18,  -7,   3,  -1],
+    [ -1,   4, -12, 122,  20,  -7,   3,  -1],
+    [ -1,   4, -13, 121,  23,  -8,   3,  -1],
+    [ -2,   5, -14, 120,  25,  -9,   4,  -1],
+    [ -1,   5, -15, 119,  27, -10,   4,  -1],
+    [ -1,   5, -16, 118,  30, -11,   4,  -1],
+    [ -2,   6, -17, 116,  33, -12,   5,  -1],
+    [ -2,   6, -17, 114,  35, -12,   5,  -1],
+    [ -2,   6, -18, 113,  38, -13,   5,  -1],
+    [ -2,   7, -19, 111,  41, -14,   6,  -2],
+    [ -2,   7, -19, 110,  43, -15,   6,  -2],
+    [ -2,   7, -20, 108,  46, -15,   6,  -2],
+    [ -2,   7, -20, 106,  49, -16,   6,  -2],
+    [ -2,   7, -21, 104,  51, -16,   7,  -2],
+    [ -2,   7, -21, 102,  54, -17,   7,  -2],
+    [ -2,   8, -21, 100,  56, -18,   7,  -2],
+    [ -2,   8, -22,  98,  59, -18,   7,  -2],
+    [ -2,   8, -22,  96,  62, -19,   7,  -2],
+    [ -2,   8, -22,  94,  64, -19,   7,  -2],
+    [ -2,   8, -22,  91,  67, -20,   8,  -2],
+    [ -2,   8, -22,  89,  69, -20,   8,  -2],
+    [ -2,   8, -22,  87,  72, -21,   8,  -2],
+    [ -2,   8, -21,  84,  74, -21,   8,  -2],
+    [ -2,   8, -22,  82,  77, -21,   8,  -2],
+    [ -2,   8, -21,  79,  79, -21,   8,  -2],
+    [ -2,   8, -21,  77,  82, -22,   8,  -2],
+    [ -2,   8, -21,  74,  84, -21,   8,  -2],
+    [ -2,   8, -21,  72,  87, -22,   8,  -2],
+    [ -2,   8, -20,  69,  89, -22,   8,  -2],
+    [ -2,   8, -20,  67,  91, -22,   8,  -2],
+    [ -2,   7, -19,  64,  94, -22,   8,  -2],
+    [ -2,   7, -19,  62,  96, -22,   8,  -2],
+    [ -2,   7, -18,  59,  98, -22,   8,  -2],
+    [ -2,   7, -18,  56, 100, -21,   8,  -2],
+    [ -2,   7, -17,  54, 102, -21,   7,  -2],
+    [ -2,   7, -16,  51, 104, -21,   7,  -2],
+    [ -2,   6, -16,  49, 106, -20,   7,  -2],
+    [ -2,   6, -15,  46, 108, -20,   7,  -2],
+    [ -2,   6, -15,  43, 110, -19,   7,  -2],
+    [ -2,   6, -14,  41, 111, -19,   7,  -2],
+    [ -1,   5, -13,  38, 113, -18,   6,  -2],
+    [ -1,   5, -12,  35, 114, -17,   6,  -2],
+    [ -1,   5, -12,  33, 116, -17,   6,  -2],
+    [ -1,   4, -11,  30, 118, -16,   5,  -1],
+    [ -1,   4, -10,  27, 119, -15,   5,  -1],
+    [ -1,   4,  -9,  25, 120, -14,   5,  -2],
+    [ -1,   3,  -8,  23, 121, -13,   4,  -1],
+    [ -1,   3,  -7,  20, 122, -12,   4,  -1],
+    [ -1,   3,  -7,  18, 123, -11,   4,  -1],
+    [ -1,   3,  -6,  16, 124, -10,   3,  -1],
+    [ -1,   2,  -5,  13, 125,  -8,   3,  -1],
+    [ -1,   2,  -4,  11, 126,  -7,   2,  -1],
+    [  0,   1,  -3,   8, 126,  -6,   2,   0],
+    [  0,   1,  -2,   6, 127,  -5,   1,   0],
+    [  0,   1,  -2,   4, 127,  -3,   1,   0],
+    [  0,   0,   0,   2, 127,  -1,   0,   0],
+    // [1, 2)
+    [  0,   0,   0,   1, 127,   0,   0,   0],
+    [  0,   0,   0,  -1, 127,   2,   0,   0],
+    [  0,   0,   1,  -3, 127,   4,  -1,   0],
+    [  0,   0,   1,  -4, 126,   6,  -2,   1],
+    [  0,   0,   1,  -5, 126,   8,  -3,   1],
+    [  0,   0,   1,  -6, 125,  11,  -4,   1],
+    [  0,   0,   1,  -7, 124,  13,  -4,   1],
+    [  0,   0,   2,  -8, 123,  15,  -5,   1],
+    [  0,   0,   2,  -9, 122,  18,  -6,   1],
+    [  0,   0,   2, -10, 121,  20,  -6,   1],
+    [  0,   0,   2, -11, 120,  22,  -7,   2],
+    [  0,   0,   2, -12, 119,  25,  -8,   2],
+    [  0,   0,   3, -13, 117,  27,  -8,   2],
+    [  0,   0,   3, -13, 116,  29,  -9,   2],
+    [  0,   0,   3, -14, 114,  32, -10,   3],
+    [  0,   0,   3, -15, 113,  35, -10,   2],
+    [  0,   0,   3, -15, 111,  37, -11,   3],
+    [  0,   0,   3, -16, 109,  40, -11,   3],
+    [  0,   0,   3, -16, 108,  42, -12,   3],
+    [  0,   0,   4, -17, 106,  45, -13,   3],
+    [  0,   0,   4, -17, 104,  47, -13,   3],
+    [  0,   0,   4, -17, 102,  50, -14,   3],
+    [  0,   0,   4, -17, 100,  52, -14,   3],
+    [  0,   0,   4, -18,  98,  55, -15,   4],
+    [  0,   0,   4, -18,  96,  58, -15,   3],
+    [  0,   0,   4, -18,  94,  60, -16,   4],
+    [  0,   0,   4, -18,  91,  63, -16,   4],
+    [  0,   0,   4, -18,  89,  65, -16,   4],
+    [  0,   0,   4, -18,  87,  68, -17,   4],
+    [  0,   0,   4, -18,  85,  70, -17,   4],
+    [  0,   0,   4, -18,  82,  73, -17,   4],
+    [  0,   0,   4, -18,  80,  75, -17,   4],
+    [  0,   0,   4, -18,  78,  78, -18,   4],
+    [  0,   0,   4, -17,  75,  80, -18,   4],
+    [  0,   0,   4, -17,  73,  82, -18,   4],
+    [  0,   0,   4, -17,  70,  85, -18,   4],
+    [  0,   0,   4, -17,  68,  87, -18,   4],
+    [  0,   0,   4, -16,  65,  89, -18,   4],
+    [  0,   0,   4, -16,  63,  91, -18,   4],
+    [  0,   0,   4, -16,  60,  94, -18,   4],
+    [  0,   0,   3, -15,  58,  96, -18,   4],
+    [  0,   0,   4, -15,  55,  98, -18,   4],
+    [  0,   0,   3, -14,  52, 100, -17,   4],
+    [  0,   0,   3, -14,  50, 102, -17,   4],
+    [  0,   0,   3, -13,  47, 104, -17,   4],
+    [  0,   0,   3, -13,  45, 106, -17,   4],
+    [  0,   0,   3, -12,  42, 108, -16,   3],
+    [  0,   0,   3, -11,  40, 109, -16,   3],
+    [  0,   0,   3, -11,  37, 111, -15,   3],
+    [  0,   0,   2, -10,  35, 113, -15,   3],
+    [  0,   0,   3, -10,  32, 114, -14,   3],
+    [  0,   0,   2,  -9,  29, 116, -13,   3],
+    [  0,   0,   2,  -8,  27, 117, -13,   3],
+    [  0,   0,   2,  -8,  25, 119, -12,   2],
+    [  0,   0,   2,  -7,  22, 120, -11,   2],
+    [  0,   0,   1,  -6,  20, 121, -10,   2],
+    [  0,   0,   1,  -6,  18, 122,  -9,   2],
+    [  0,   0,   1,  -5,  15, 123,  -8,   2],
+    [  0,   0,   1,  -4,  13, 124,  -7,   1],
+    [  0,   0,   1,  -4,  11, 125,  -6,   1],
+    [  0,   0,   1,  -3,   8, 126,  -5,   1],
+    [  0,   0,   1,  -2,   6, 126,  -4,   1],
+    [  0,   0,   0,  -1,   4, 127,  -3,   1],
+    [  0,   0,   0,   0,   2, 127,  -1,   0],
+    [  0,   0,   0,   0,   2, 127,  -1,   0],
+]

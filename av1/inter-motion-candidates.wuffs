@@ -1,0 +1,106 @@
+// Sample AV1's projected 8x8 field for the single-reference MV stack.
+
+pri func motion_vector_candidates.temporal_word(field: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], dx: base.i32[-2 ..= 16],
+        dy: base.i32[-2 ..= 16], extension: base.bool) base.u32 {
+    var row : base.i64
+    var col : base.i64
+    var x8  : base.u32[..= 8191]
+    var y8  : base.u32[..= 8191]
+
+    if not this.has_temporal_sample(x: args.x, y: args.y, dx: args.dx, dy: args.dy,
+            extension: args.extension) {
+        return 0
+    }
+    row = (((this.frame_y + args.y) | 1) as base.i64) + (args.dy as base.i64)
+    col = (((this.frame_x + args.x) | 1) as base.i64) + (args.dx as base.i64)
+    if (row < 0) or (row >= 16384) or (col < 0) or (col >= 16384) {
+        return 0
+    }
+    x8 = (col as base.u32) >> 1
+    y8 = (row as base.u32) >> 1
+    return this.motion_field.sample(field: args.field, stride: (this.frame_cols + 1) >> 1, x: x8, y: y8)
+}
+
+pri func motion_vector_candidates.scan_temporal!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 32], height: base.u32[..= 32], field: roslice base.u8,
+        target_distance: base.i32, force_integer: base.bool, allow_high_precision: base.bool,
+        global_row: base.i32, global_col: base.i32) {
+    var dx        : base.u32[..= 20]
+    var dy        : base.u32[..= 20]
+    var step_x    : base.u32[..= 4]
+    var step_y    : base.u32[..= 4]
+    var word      : base.u32
+    var row       : base.i32
+    var col       : base.i32
+    var delta_row : base.i64
+    var delta_col : base.i64
+
+    // The top-left temporal candidate sets the GLOBALMV context.
+    word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: 0, dy: 0, extension: false)
+    if word == 0 {
+        this.mode_context |= 8
+    } else {
+        row = this.motion_field.component(word: word, column: false, distance: args.target_distance,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        col = this.motion_field.component(word: word, column: true, distance: args.target_distance,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        delta_row = (row as base.i64) - (args.global_row as base.i64)
+        delta_col = (col as base.i64) - (args.global_col as base.i64)
+        if (delta_row < -15) or (delta_row > 15) or (delta_col < -15) or (delta_col > 15) {
+            this.mode_context |= 8
+        }
+        this.add!(row: row, col: col, weight: 2, extend: false)
+    }
+
+    step_x = 2
+    step_y = 2
+    if args.width >= 16 {
+        step_x = 4
+    }
+    if args.height >= 16 {
+        step_y = 4
+    }
+    // The primary sample was just added, so start at the next column.
+    dx = step_x
+    while (dy < 16) and (dy < args.height) {
+        while (dx < 16) and (dx < args.width),
+                inv dy < 16, {
+            word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: dx as base.i32,
+                    dy: dy as base.i32, extension: false)
+            this.add_temporal_word!(word: word, target_distance: args.target_distance,
+                    force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+            dx += step_x
+        }
+        dx = 0
+        dy += step_y
+    }
+    if (args.width >= 2) and (args.width < 16) and (args.height >= 2) and (args.height < 16) {
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: -2,
+                dy: args.height as base.i32, extension: true)
+        this.add_temporal_word!(word: word, target_distance: args.target_distance,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: args.height as base.i32, extension: true)
+        this.add_temporal_word!(word: word, target_distance: args.target_distance,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        word = this.temporal_word(field: args.field, x: args.x, y: args.y, dx: args.width as base.i32,
+                dy: (args.height ~sat- 2) as base.i32, extension: true)
+        this.add_temporal_word!(word: word, target_distance: args.target_distance,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+    }
+}
+
+pri func motion_vector_candidates.add_temporal_word!(word: base.u32, target_distance: base.i32,
+        force_integer: base.bool, allow_high_precision: base.bool) {
+    if args.word == 0 {
+        return nothing
+    }
+    this.add!(row: this.motion_field.component(word: args.word, column: false,
+            distance: args.target_distance, force_integer: args.force_integer,
+            allow_high_precision: args.allow_high_precision),
+            col: this.motion_field.component(word: args.word, column: true,
+            distance: args.target_distance, force_integer: args.force_integer,
+            allow_high_precision: args.allow_high_precision),
+            weight: 2, extend: false)
+}

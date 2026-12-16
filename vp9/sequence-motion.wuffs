@@ -1,0 +1,86 @@
+// VP9 motion-vector difference syntax, draft v0.7 §§6.4 and 9.3.
+
+pri const VP9_MV_CLASS_TREE : roarray[20] base.u8 = [
+        0x80, 2, 0x81, 4, 6, 8, 0x82, 0x83, 10, 12,
+        0x84, 0x85, 0x86, 14, 16, 18, 0x87, 0x88, 0x89, 0x8A,
+]
+
+// The joint component and fractional-part trees share this shape. A returned
+// joint of one carries the column only, two carries the row only, and three
+// carries both. A joint of zero carries neither.
+pri func lossy_decoder.read_motion_four_way!(src: roslice base.u8, start: base.u32[..= 62]) base.u32[..= 3] {
+    var bit : base.u32[..= 1]
+    bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: args.start))
+    if bit == 0 {
+        return 0
+    }
+    bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: args.start + 1))
+    if bit == 0 {
+        return 1
+    }
+    bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: args.start + 2))
+    return 2 + bit
+}
+
+pri func lossy_decoder.read_motion_class!(src: roslice base.u8, start: base.u32[..= 26]) base.u32[..= 10] {
+    var node   : base.u32[..= 18]
+    var bit    : base.u32[..= 1]
+    var branch : base.u32
+    while true {
+        bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: args.start + (node >> 1)))
+        branch = VP9_MV_CLASS_TREE[node + bit] as base.u32
+        if (branch >= 0x80) and (branch <= 0x8A) {
+            return branch - 0x80
+        }
+        if branch > 18 {
+            return 0
+        }
+        node = branch
+    }
+}
+
+// Decode a signed difference in 1/8-luma-sample units.
+pri func lossy_decoder.read_motion_component!(src: roslice base.u8, component: base.u32[..= 1],
+        high_precision: base.bool) base.i32[-16384 ..= 16384] {
+    var index            : base.u32[..= 25]
+    var sign             : base.u32[..= 1]
+    var mv_class         : base.u32[..= 10]
+    var integer          : base.u32[..= 1023]
+    var fractional       : base.u32[..= 3]
+    var hp               : base.u32[..= 1]
+    var fractional_index : base.u32[..= 62]
+    var hp_index         : base.u32[..= 68]
+    var bit              : base.u32[..= 1]
+    var i                : base.u32
+    var class_base       : base.u32[..= 8192]
+    var magnitude        : base.u32[..= 16384]
+
+    index = 3 + (22 * args.component)
+    sign = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: index))
+    mv_class = this.read_motion_class!(src: args.src, start: index + 1)
+    hp_index = 65 + (2 * args.component)
+    if mv_class == 0 {
+        bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: index + 11))
+        integer = bit
+        fractional_index = 47 + (9 * args.component) + (3 * bit)
+    } else {
+        class_base = (8 as base.u32) << mv_class
+        while (i < mv_class) and (i < 10) {
+            bit = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: index + 12 + i))
+            integer |= bit << i
+            i += 1
+        }
+        fractional_index = 53 + (9 * args.component)
+        hp_index = 66 + (2 * args.component)
+    }
+    fractional = this.read_motion_four_way!(src: args.src, start: fractional_index)
+    hp = 1
+    if args.high_precision {
+        hp = this.tile.read!(src: args.src, probability: this.header.mv_probability(index: hp_index))
+    }
+    magnitude = class_base + (8 * integer) + (2 * fractional) + hp + 1
+    if sign <> 0 {
+        return (0 as base.i32) - (magnitude as base.i32)
+    }
+    return magnitude as base.i32
+}

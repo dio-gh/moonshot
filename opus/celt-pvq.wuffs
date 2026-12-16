@@ -1,0 +1,205 @@
+// CELT algebraic pulse vectors, RFC 6716 section 4.3.4.3.
+// Codebook ordering follows the scalar libopus CWRS decoder.
+// See LICENSE-libopus for attribution and terms.
+
+pub status "#invalid CELT pulse codeword"
+
+pub struct pvq?(
+        math       : base.utility,
+        dimensions : base.u32[..= 176],
+        pulses     : base.u32[..= 128],
+        square_sum : base.u32[..= 16384],
+        vector     : array[176] base.i32,
+        normalized : array[176] base.u32,
+        mask       : base.u32,
+)
+
+pri const CELT_PVQ_OVERFLOW : base.u64 = 0x1_0000_0000
+
+// Number of signed pulse vectors for an Opus uniform integer. Zero means
+// the dimensions or pulse count are unsupported, or the count exceeds u32.
+pub func pvq.count(dimensions: base.u32, pulses: base.u32) base.u32 {
+    var count : base.u64
+    var n     : base.u32[..= 176]
+    var k     : base.u32[..= 128]
+
+    if (args.dimensions == 0) or (args.dimensions > 176) or (args.pulses > 128) {
+        return 0
+    }
+    n = args.dimensions
+    k = args.pulses
+    count = this.u_count(dimensions: n, pulses: k) + this.u_count(dimensions: n, pulses: k + 1)
+    if count >= CELT_PVQ_OVERFLOW {
+        return 0
+    }
+    return count as base.u32
+}
+
+// U counts the prefixes used in the CELT codebook order. It is symmetric
+// and monotone for positive arguments. Missing entries exceed u32.
+pri func pvq.u_count(dimensions: base.u32[..= 176], pulses: base.u32[..= 129]) base.u64[..= 0x1_0000_0000] {
+    var row   : base.u32
+    var col   : base.u32
+    var index : base.u32
+
+    row = args.dimensions.min(no_more_than: args.pulses)
+    col = args.dimensions.max(no_less_than: args.pulses)
+    if row == 0 {
+        if col == 0 {
+            return 1
+        }
+        return 0
+    }
+    if row == 1 {
+        return 1
+    }
+    if row == 2 {
+        return ((2 * col) ~sat- 1) as base.u64
+    }
+    if row >= 15 {
+        return CELT_PVQ_OVERFLOW
+    }
+    if col > CELT_PVQ_LIMITS[row] {
+        return CELT_PVQ_OVERFLOW
+    }
+    index = CELT_PVQ_OFFSETS[row] ~sat+ (col ~sat- row)
+    if index >= CELT_PVQ_U_COUNT {
+        return CELT_PVQ_OVERFLOW
+    }
+    return CELT_PVQ_U[index] as base.u64
+}
+
+// Recover one vector from the codebook index read by the range decoder.
+// The L1 norm is pulses. square_sum reports the integer L2 norm squared.
+pub func pvq.decode!(dimensions: base.u32, pulses: base.u32, index: base.u32) base.status {
+    var n         : base.u32[..= 176]
+    var k         : base.u32[..= 128]
+    var remaining : base.u32[..= 128]
+    var count     : base.u32
+    var j         : base.u32[..= 175]
+    var magnitude : base.u32[..= 128]
+    var squares   : base.u32
+    var code      : base.u64
+    var prefix    : base.u64[..= 0x1_0000_0000]
+    var negative  : base.bool
+
+    if (args.dimensions == 0) or (args.dimensions > 176) or (args.pulses > 128) {
+        return "#invalid CELT pulse codeword"
+    }
+    count = this.count(dimensions: args.dimensions, pulses: args.pulses)
+    if args.index >= count {
+        return "#invalid CELT pulse codeword"
+    }
+    n = args.dimensions
+    k = args.pulses
+    code = args.index as base.u64
+    while (j < 175) and (k > 1) {
+        if n <= 2 {
+            break
+        }
+        // Codes at or above the threshold have a negative coordinate.
+        prefix = this.u_count(dimensions: n, pulses: k + 1)
+        negative = code >= prefix
+        if negative {
+            code ~sat-= prefix
+        }
+        remaining = k
+        prefix = this.u_count(dimensions: n, pulses: remaining)
+        while (remaining > 0) and (prefix > code) {
+            remaining -= 1
+            prefix = this.u_count(dimensions: n, pulses: remaining)
+        }
+        // Lower entries in this row leave fewer pulses for later coordinates.
+        code ~sat-= prefix
+        magnitude = k ~sat- remaining
+        this.vector[j] = magnitude as base.i32
+        if negative {
+            this.vector[j] = (0 as base.i32) - (magnitude as base.i32)
+        }
+        squares ~sat+= magnitude * magnitude
+        k = remaining
+        n ~sat-= 1
+        j = j.min(no_more_than: 174) + 1
+    }
+    if k <= 1 {
+        this.one_or_zero_pulses!(start: j, dimensions: n, pulses: k, code: code)
+    } else if (n == 2) and (j < 175) {
+        // U(2,k) = 2*k-1 for k > 0. Remove the first sign's
+        // offset, then recover the second magnitude directly.
+        prefix = ((2 * k) + 1) as base.u64
+        negative = code >= prefix
+        if negative {
+            code ~sat-= prefix
+        }
+        code = code.min(no_more_than: 256)
+        remaining = (((code + 1) >> 1) as base.u32)
+        magnitude = k ~sat- remaining
+        this.vector[j] = magnitude as base.i32
+        if negative {
+            this.vector[j] = (0 as base.i32) - (magnitude as base.i32)
+        }
+        squares ~sat+= magnitude * magnitude
+        j += 1
+        k = remaining
+        this.vector[j] = k as base.i32
+        if (code <> 0) and ((code & 1) == 0) {
+            this.vector[j] = (0 as base.i32) - (k as base.i32)
+        }
+    } else {
+        this.vector[j] = k as base.i32
+        if code <> 0 {
+            this.vector[j] = (0 as base.i32) - (k as base.i32)
+        }
+    }
+    squares ~sat+= k * k
+    if squares > 16384 {
+        return "#invalid CELT pulse codeword"
+    }
+    this.dimensions = args.dimensions.min(no_more_than: 176)
+    this.pulses = args.pulses.min(no_more_than: 128)
+    this.square_sum = squares
+    return ok
+}
+
+// A one-pulse codebook lists positive coordinates in ascending order,
+// followed by negative coordinates in descending order.
+pri func pvq.one_or_zero_pulses!(start: base.u32[..= 175], dimensions: base.u32[..= 176],
+        pulses: base.u32[..= 128], code: base.u64) {
+    var code   : base.u32
+    var end    : base.u32
+    var index  : base.u32
+    var offset : base.u32
+    var sign   : base.i32[-1 ..= 1]
+
+    end = args.start + args.dimensions
+    index = args.start
+    while (index < end) and (index < 176) {
+        this.vector[index] = 0
+        index += 1
+    }
+    if args.pulses == 1 {
+        code = (args.code & 0xFFFF_FFFF) as base.u32
+        if code < args.dimensions {
+            offset = code
+            sign = 1
+        } else {
+            offset = (2 * args.dimensions) ~sat- (code ~sat+ 1)
+            sign = -1
+        }
+        index = args.start ~sat+ offset
+        if index < 176 {
+            this.vector[index] = sign
+        }
+    }
+}
+
+pub func pvq.pulse_at(index: base.u32) base.i32 {
+    if (args.index >= this.dimensions) or (args.index >= 176) {
+        return 0
+    }
+    return this.vector[args.index]
+}
+
+pub func pvq.energy() base.u32 {
+    return this.square_sum
+}

@@ -1,0 +1,64 @@
+// Handoff between the coded-order header parser and a private decoder job.
+// The host keeps the primary context and reference offsets bound to picture
+// identities resolved before that header's refreshes.
+
+pub func frame_prefix.decode_entropy_context_len() base.u32 {
+    return ENTROPY_CONTEXT_BYTES
+}
+
+// Supply the current inter frame's primary probabilities before decoding.
+// A frame with PRIMARY_REF_NONE takes an empty input and uses frame defaults.
+pub func frame_prefix.load_decode_entropy!(src: roslice base.u8) base.status {
+    if (not this.parsed_header) or (not this.coded_inter()) {
+        return base."#bad argument"
+    }
+    if this.resolved_primary >= 8 {
+        if args.src.length() <> 0 {
+            return base."#bad argument"
+        }
+        this.entropy_primary_ready = false
+    } else {
+        if args.src.length() <> (ENTROPY_CONTEXT_BYTES as base.u64) {
+            return base."#bad argument"
+        }
+        this.frame_entropy[ENTROPY_PRIMARY][..].copy_from_slice!(s: args.src)
+        this.entropy_primary_ready = true
+    }
+    return ok
+}
+
+// Read the context published by successful coded picture reconstruction.
+// A frame with no refreshed slots produces no context.
+pub func frame_prefix.save_decode_entropy!(dst: slice base.u8) base.status {
+    var slot : base.u32[..= 8]
+
+    if (not this.parsed_header) or (this.frame_type_code > 3) {
+        return base."#bad argument"
+    }
+    if this.effective_refresh_mask == 0 {
+        if args.dst.length() == 0 {
+            return ok
+        }
+        return base."#bad argument"
+    }
+    if args.dst.length() <> (ENTROPY_CONTEXT_BYTES as base.u64) {
+        return base."#bad argument"
+    }
+    while slot < 8 {
+        if (this.entropy_valid_slots & this.effective_refresh_mask & ((1 as base.u32) << slot)) <> 0 {
+            args.dst.copy_from_slice!(s: this.frame_entropy[slot][..])
+            return ok
+        }
+        slot += 1
+    }
+    return "#bad AV1 bitstream"
+}
+
+// Bind one immutable reference picture and the ALTREF hint from its own
+// header. The latter is used to classify saved motion-field projections.
+pub func frame_prefix.bind_inter_reference_picture!(slot: base.u32[..= 7],
+        pixel_offset: base.u64, motion_offset: base.u64, saved_altref_hint: base.u32) {
+    this.bind_inter_reference!(slot: args.slot, pixel_offset: args.pixel_offset,
+            motion_offset: args.motion_offset)
+    this.inter_altref_hints[args.slot] = args.saved_altref_hint
+}

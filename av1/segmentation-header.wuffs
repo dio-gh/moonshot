@@ -1,0 +1,173 @@
+// Segmentation parameters and inherited feature tables. AV1 §§5.9, 6.8 and 7.12.
+// Each segment stores ALT_Q in bits 0..8, four ALT_LF values in 9..36,
+// REF_FRAME in 37..39, and an enable mask in 40..47. Signed values are
+// clipped two's-complement fields. Disabled fields are always zero.
+
+pri const SEGMENT_REF : base.u32 = 32
+pri const SEGMENT_SKIP : base.u32 = 64
+pri const SEGMENT_GLOBAL : base.u32 = 128
+
+pri struct segmentation_header?(
+    enabled : base.bool,
+    grid_size : base.u32,
+    have_previous : base.bool,
+    update_map : base.bool,
+    temporal : base.bool,
+    pre_skip : base.bool,
+    last_id : base.u32[..= 7],
+    filter_active : base.bool,
+    zero_mask : base.u32,
+    lossless_mask : base.u32,
+) + (
+    features : array[8] base.u64,
+)
+
+pri func frame_prefix.load_segment_features!(slot: base.u32[..= 7]) {
+    var i : base.u32[..= 8]
+
+    this.frame.segments.enabled = this.saved_segments[args.slot].enabled
+    this.frame.segments.have_previous = this.saved_segments[args.slot].enabled and
+            (this.frame.segment_grid_size() == this.saved_segments[args.slot].grid_size)
+    if this.frame.segments.enabled {
+        while i < 8 {
+            this.frame.segments.features[i] = this.saved_segments[args.slot].features[i]
+            i += 1
+        }
+    }
+}
+
+// Match the coded MI dimensions, even when the displayed picture
+// has been upscaled. Each half-word holds a count of 8-sample units.
+pri func frame_header.segment_grid_size() base.u32 {
+    return (((this.width + 7) >> 3) << 16) | ((this.height + 7) >> 3)
+}
+
+pri func frame_prefix.save_segment_features!(slot: base.u32[..= 7]) {
+    var i : base.u32[..= 8]
+
+    this.saved_segments[args.slot].enabled = this.frame.segments.enabled
+    if this.frame.segments.enabled {
+        this.saved_segments[args.slot].grid_size = this.frame.segment_grid_size()
+        while i < 8 {
+            this.saved_segments[args.slot].features[i] = this.frame.segments.features[i]
+            i += 1
+        }
+    }
+}
+
+pri func frame_header.parse_segmentation!(src: roslice base.u8, primary: base.bool, no_deltas: base.bool) {
+    var i : base.u32[..= 8]
+    var j : base.u32[..= 8]
+    var value : base.u32
+    var word : base.u64
+    var update : base.bool
+    var inherit : base.bool
+    var mask : base.u32
+    var bit : base.u32
+
+    inherit = args.primary and this.segments.enabled
+    this.segments.have_previous = args.primary and this.segments.have_previous
+    this.segments.update_map = true
+    this.segments.temporal = false
+    this.segments.pre_skip = false
+    this.segments.last_id = 0
+    this.segments.filter_active = false
+    this.segments.zero_mask = 0
+    this.segments.lossless_mask = 0
+    value = this.bits.read!(src: args.src, n: 1)
+    this.segments.enabled = value <> 0
+    if not this.segments.enabled {
+        return nothing
+    }
+    update = true
+    if args.primary {
+        value = this.bits.read!(src: args.src, n: 1)
+        this.segments.update_map = value <> 0
+        if this.segments.update_map {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.segments.temporal = value <> 0
+        }
+        value = this.bits.read!(src: args.src, n: 1)
+        update = value <> 0
+    }
+    while i < 8 {
+        word = 0
+        if update {
+            j = 0
+            while j < 8,
+                    inv i < 8, {
+                value = this.bits.read!(src: args.src, n: 1)
+                if value <> 0 {
+                    word |= (1 as base.u64) << (40 + j)
+                    if j == 0 {
+                        value = this.bits.read!(src: args.src, n: 9)
+                        if value == 256 {
+                            value = 257  // Clip -256 to -255.
+                        }
+                        word |= (value & 511) as base.u64
+                    } else if j <= 4 {
+                        value = this.bits.read!(src: args.src, n: 7)
+                        if value == 64 {
+                            value = 65  // Clip -64 to -63.
+                        }
+                        word |= ((value & 127) as base.u64) << (2 + (7 * j))
+                    } else if j == 5 {
+                        value = this.bits.read!(src: args.src, n: 3)
+                        word |= ((value & 7) as base.u64) << 37
+                    }
+                }
+                j += 1
+            }
+        } else if inherit {
+            word = this.segments.features[i]
+        }
+        this.segments.features[i] = word
+        mask = ((word >> 40) & 255) as base.u32
+        if mask <> 0 {
+            this.segments.last_id = i
+            if (mask & 224) <> 0 {
+                this.segments.pre_skip = true
+            }
+            if (mask & 30) <> 0 {
+                this.segments.filter_active = true
+            }
+        }
+        if this.segments.qindex(base: this.base_q, id: i) == 0 {
+            bit = (1 as base.u32) << i
+            this.segments.zero_mask |= bit
+            if args.no_deltas {
+                this.segments.lossless_mask |= bit
+            }
+        }
+        i += 1
+    }
+    this.lossless = this.segments.lossless_mask == 255
+}
+
+pri func segmentation_header.qindex(base: base.u32[..= 255], id: base.u32[..= 7]) base.u32[..= 255] {
+    var data : base.u32[..= 511]
+    var q : base.u32
+    data = (this.features[args.id] & 511) as base.u32
+    if data < 256 {
+        q = args.base + data
+        return q.min(no_more_than: 255)
+    }
+    return args.base ~sat- (512 - data)
+}
+
+pri func frame_header.segment_filter_active() base.bool {
+    return this.segments.enabled and this.segments.filter_active
+}
+
+pri func tile_decoder.segment_filter_delta(axis: base.u32[..= 3]) base.i32 {
+    var data : base.u32[..= 127]
+    if not this.lossy.segments.enabled {
+        return 0
+    }
+    data = ((this.lossy.segments.features[this.lossy.segment_id] >> (9 + (7 * args.axis))) & 127) as base.u32
+    if data < 64 {
+        return data as base.i32
+    }
+    return ((data as base.i64) - 128) as base.i32
+}
+

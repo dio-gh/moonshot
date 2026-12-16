@@ -1,0 +1,339 @@
+// Opus entropy decoder, RFC 6716 section 4.1.
+// The inverse CDF path and range-cost thresholds follow libopus entdec.c
+// and entcode.c. Copyright (c) 2001-2011 Timothy B. Terriberry and
+// (c) 2008-2009 Xiph.Org Foundation. See LICENSE-libopus for terms.
+
+pub status "#invalid Opus entropy frame size"
+
+// Exact transitions of the 1/8-bit range cost, indexed by the high
+// nibble of a normalized 16-bit range. See libopus celt/entcode.c.
+pri const RANGE_COST_THRESHOLDS : roarray[8] base.u32 = [
+        35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535,
+]
+
+pub struct range_reader?(
+        rng          : base.u32[..= 0x8000_0000],
+        val          : base.u32[..= 0x7FFF_FFFF],
+        remainder    : base.u32[..= 1],
+        front        : base.u64,
+        back         : base.u64,
+        raw_window   : base.u32,
+        raw_bits     : base.u32[..= 7],
+        frame_size   : base.u64[..= 1275],
+        bits_total   : base.u32,
+        pending_ft   : base.u32[..= 65535],
+        pending_unit : base.u32,
+        pending_fs   : base.u32[..= 65535],
+        bad          : base.bool,
+)
+
+// Every operation that takes src uses the same complete encoded frame slice.
+// The front reader zero-extends past its end. Raw bit requests beyond the
+// physical frame set failed, and overlap with front lookahead is permitted.
+pub func range_reader.start!(src: roslice base.u8) base.status {
+    var first : base.u32[..= 255]
+
+    if args.src.length() > 1275 {
+        return "#invalid Opus entropy frame size"
+    }
+    this.frame_size = args.src.length()
+    this.front = 0
+    this.back = 0
+    this.raw_window = 0
+    this.raw_bits = 0
+    this.pending_ft = 0
+    this.bad = false
+    this.rng = 128
+    this.bits_total = 9
+    if args.src.length() <> 0 {
+        first = args.src[0] as base.u32
+        this.front = 1
+    }
+    this.val = 127 - (first >> 1)
+    this.remainder = first & 1
+    this.normalize!(src: args.src)
+    return ok
+}
+
+pri func range_reader.normalize!(src: roslice base.u8) {
+    var next   : base.u32[..= 255]
+    var symbol : base.u32[..= 255]
+    var cursor : base.u64
+
+    if this.rng == 0 {
+        this.bad = true
+        return nothing
+    }
+    while this.rng <= 0x0080_0000 {
+        next = 0
+        cursor = this.front
+        if cursor < args.src.length() {
+            next = args.src[cursor] as base.u32
+            this.front ~sat+= 1
+        }
+        symbol = (this.remainder << 7) | (next >> 1)
+        this.remainder = next & 1
+        this.bits_total ~sat+= 8
+        this.val = ((this.val ~mod<< 8) ~mod+ (255 - symbol)) & 0x7FFF_FFFF
+        this.rng = this.rng << 8
+    }
+}
+
+// Decode an arbitrary static PDF in two steps. The caller maps symbol's
+// returned cumulative position to its [low, high) interval, then updates.
+pub func range_reader.symbol!(total: base.u32) base.u32[..= 65535] {
+    var unit  : base.u32
+    var point : base.u32
+
+    if this.bad or (this.pending_ft <> 0) or (args.total == 0) or (args.total > 65535) {
+        this.bad = true
+        return 0
+    }
+    unit = this.rng / args.total
+    if unit == 0 {
+        this.bad = true
+        return 0
+    }
+    point = args.total ~sat- ((this.val / unit) + 1)
+    if point > 65535 {
+        this.bad = true
+        return 0
+    }
+    this.pending_unit = unit
+    this.pending_ft = args.total
+    this.pending_fs = point
+    return this.pending_fs
+}
+
+pub func range_reader.update!(src: roslice base.u8, low: base.u32, high: base.u32) {
+    var delta : base.u64
+    var range : base.u64
+
+    if this.bad or (args.src.length() <> this.frame_size) or (this.pending_ft == 0) or
+            (args.low > this.pending_fs) or (args.high <= this.pending_fs) or (args.high > this.pending_ft) {
+        this.bad = true
+        return nothing
+    }
+    delta = (this.pending_unit as base.u64) * ((this.pending_ft ~sat- args.high) as base.u64)
+    if (delta > 0x7FFF_FFFF) or (delta > (this.val as base.u64)) {
+        this.bad = true
+        return nothing
+    }
+    range = (this.rng as base.u64) ~sat- delta
+    if args.low <> 0 {
+        range = (this.pending_unit as base.u64) * ((args.high ~sat- args.low) as base.u64)
+    }
+    if (range == 0) or (range > 0x8000_0000) {
+        this.bad = true
+        return nothing
+    }
+    this.val ~sat-= delta as base.u32
+    this.rng = range as base.u32
+    this.pending_ft = 0
+    this.normalize!(src: args.src)
+}
+
+pub func range_reader.bit_logp!(src: roslice base.u8, logp: base.u32) base.u32[..= 1] {
+    var split : base.u32[..= 0x8000_0000]
+    var bit   : base.u32[..= 1]
+
+    if this.bad or (this.pending_ft <> 0) or (args.src.length() <> this.frame_size) or
+            (args.logp == 0) or (args.logp > 15) {
+        this.bad = true
+        return 0
+    }
+    split = this.rng >> args.logp
+    if this.val < split {
+        this.rng = split
+        bit = 1
+    } else {
+        this.val ~sat-= split
+        this.rng ~sat-= split
+    }
+    this.normalize!(src: args.src)
+    return bit
+}
+
+pub func range_reader.icdf!(src: roslice base.u8, cdf: roslice base.u8, precision: base.u32) base.u32 {
+    var upper    : base.u32[..= 256]
+    var tail     : base.u32[..= 255]
+    var unit     : base.u32
+    var previous : base.u32[..= 0x8000_0000]
+    var boundary : base.u32
+    var index    : base.u64
+
+    if this.bad or (this.pending_ft <> 0) or (args.src.length() <> this.frame_size) or
+            (args.precision == 0) or (args.precision > 8) or
+            (args.cdf.length() == 0) or (args.cdf.length() > 256) {
+        this.bad = true
+        return 0
+    }
+    index = args.cdf.length() - 1
+    if index >= args.cdf.length() {
+        this.bad = true
+        return 0
+    }
+    if args.cdf[index] <> 0 {
+        this.bad = true
+        return 0
+    }
+    upper = (1 as base.u32) << args.precision
+    unit = this.rng >> args.precision
+    if unit == 0 {
+        this.bad = true
+        return 0
+    }
+    // The first nonempty interval includes any remaining range above
+    // unit * total. Empty intervals leave its upper endpoint unchanged.
+    previous = this.rng
+    index = 0
+    while index < args.cdf.length() {
+        tail = args.cdf[index] as base.u32
+        if tail > upper {
+            break
+        }
+        if tail < upper {
+            boundary = unit ~mod* tail
+            if this.val >= boundary {
+                this.val ~sat-= boundary
+                this.rng = previous ~sat- boundary
+                this.normalize!(src: args.src)
+                if index < 256 {
+                    return index as base.u32
+                }
+            }
+            upper = tail
+            previous = boundary.min(no_more_than: 0x8000_0000)
+        }
+        index ~sat+= 1
+    }
+    this.bad = true
+    return 0
+}
+
+pub func range_reader.raw!(src: roslice base.u8, count: base.u32) base.u32 {
+    var offset : base.u64
+    var index  : base.u64
+    var window : base.u32
+    var bits   : base.u32[..= 32]
+    var count  : base.u32[..= 25]
+    var result : base.u32
+
+    if this.bad or (this.pending_ft <> 0) or (args.src.length() <> this.frame_size) or (args.count > 25) {
+        this.bad = true
+        return 0
+    }
+    window = this.raw_window
+    bits = this.raw_bits
+    count = args.count
+    while (bits < count) and (bits < 25) {
+        offset = this.back
+        if offset >= args.src.length() {
+            this.bad = true
+            return 0
+        }
+        index = (args.src.length() ~sat- offset) ~sat- 1
+        if index >= args.src.length() {
+            this.bad = true
+            return 0
+        }
+        window |= (args.src[index] as base.u32) << (bits & 31)
+        bits += 8
+        this.back ~sat+= 1
+    }
+    result = window & (((1 as base.u32) << count) - 1)
+    this.raw_window = window >> count
+    this.raw_bits = (bits ~sat- count) & 7
+    this.bits_total ~sat+= count
+    return result
+}
+
+pub func range_reader.uint!(src: roslice base.u8, total: base.u32) base.u32 {
+    var top      : base.u32[..= 256]
+    var point    : base.u32[..= 65535]
+    var trailing : base.u32[..= 24]
+    var tail     : base.u32
+    var result   : base.u32
+
+    if args.total == 0 {
+        this.bad = true
+        return 0
+    }
+    trailing = this.bit_length(x: args.total - 1) ~sat- 8
+    top = (((args.total - 1) >> trailing) & 255) + 1
+    point = this.symbol!(total: top)
+    this.update!(src: args.src, low: point, high: point + 1)
+    tail = this.raw!(src: args.src, count: trailing)
+    result = ((point as base.u32) ~mod<< trailing) | tail
+    if result >= args.total {
+        this.bad = true
+        return args.total - 1
+    }
+    return result
+}
+
+pub func range_reader.failed() base.u32[..= 1] {
+    if this.bad {
+        return 1
+    }
+    return 0
+}
+
+pub func range_reader.final_range() base.u32 {
+    return this.rng
+}
+
+pub func range_reader.tell() base.u32 {
+    return this.bits_total ~sat- this.bit_length(x: this.rng)
+}
+
+pub func range_reader.tell_frac() base.u32 {
+    var n           : base.u32[..= 32]
+    var r           : base.u32[..= 65535]
+    var b           : base.u32[..= 7]
+    var correction  : base.u32[..= 1]
+    var bit_eighths : base.u32
+
+    n = this.bit_length(x: this.rng)
+    if n < 16 {
+        return 0
+    }
+    if this.bits_total > 0x1FFF_FFFF {
+        return 0xFFFF_FFFF
+    }
+    bit_eighths = this.bits_total << 3
+    r = (this.rng >> (n - 16)) & 65535
+    b = ((r >> 12) ~sat- 8) & 7
+    if r > RANGE_COST_THRESHOLDS[b] {
+        correction = 1
+    }
+    return bit_eighths ~sat- ((n << 3) + (b + correction))
+}
+
+pri func range_reader.bit_length(x: base.u32) base.u32[..= 32] {
+    var n : base.u32[..= 31]
+    var v : base.u32
+
+    v = args.x
+    if v >= 0x1_0000 {
+        n = 16
+        v >>= 16
+    }
+    if v >= 0x100 {
+        n |= 8
+        v >>= 8
+    }
+    if v >= 0x10 {
+        n |= 4
+        v >>= 4
+    }
+    if v >= 4 {
+        n |= 2
+        v >>= 2
+    }
+    if v >= 2 {
+        n |= 1
+        v >>= 1
+    }
+    return n + (v & 1)
+}

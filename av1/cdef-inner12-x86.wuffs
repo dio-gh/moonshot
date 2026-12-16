@@ -1,0 +1,199 @@
+// AV1 §7.15.3. Twelve-bit strengths can exceed a signed byte even
+// before adding opposite taps. Keep samples, limits, and sums in words.
+// The two-sample halo is immutable. Cropped blocks take the scalar path.
+pri func cdef_filter.filter_inner12!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        pitch_out: base.u32[..= 65536], wide: base.bool, direction: base.u32[..= 7],
+        primary: base.u32[..= 240], secondary: base.u32[..= 64],
+        primary_shift: base.u32[..= 10], secondary_shift: base.u32[..= 10]) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func cdef_filter.filter_inner12_x86_sse42!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        pitch_out: base.u32[..= 65536], wide: base.bool, direction: base.u32[..= 7],
+        primary: base.u32[..= 240], secondary: base.u32[..= 64],
+        primary_shift: base.u32[..= 10], secondary_shift: base.u32[..= 10]) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var mask : base.x86_m128i
+    var center : base.x86_m128i
+    var minimum : base.x86_m128i
+    var maximum : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var da : base.x86_m128i
+    var db : base.x86_m128i
+    var strength : base.x86_m128i
+    var near : base.x86_m128i
+    var far : base.x86_m128i
+    var sum : base.x86_m128i
+    var n : base.u32[..= 8]
+    var row : base.u32[..= 8]
+    var group : base.u32[..= 3]
+    var dist : base.u32[..= 2]
+    var dir : base.u32[..= 7]
+    var shift : base.u32[..= 10]
+    var pitch : base.u64[..= 8589934590]
+    var origin : base.u64
+    var mirror : base.u64
+    var offsets : array[6] base.u64
+    var step : base.u64
+    var off : base.u64
+    var p : base.u64
+    var q : base.u64
+    var plus : roslice base.u8
+    var minus : roslice base.u8
+    var out : slice base.u8
+    var clip : base.bool
+
+    n = 4
+    if args.wide {
+        n = 8
+    }
+    if (args.x < 2) or (args.y < 2) or ((args.width ~sat- args.x) < (n + 2)) or
+            ((args.height ~sat- args.y) < (n + 2)) {
+        return false
+    }
+    pitch = 2 * (args.stride as base.u64)
+    // All tap coordinates are nonnegative offsets from the halo corner.
+    origin = ((((args.y ~sat- 2) & 65535) as base.u64) * pitch) + (2 * ((args.x ~sat- 2) as base.u64))
+    mirror = (4 * pitch) + 8
+    while group < 3 {
+        dir = args.direction
+        if group == 1 {
+            dir = (dir + 2) & 7
+        } else if group == 2 {
+            dir = (dir + 6) & 7
+        }
+        dist = 0
+        while dist < 2, inv group < 3, {
+            offsets[(2 * group) + dist] = (pitch * (CDEF_DISPLACEMENT[dir][dist][1] as base.u64)) +
+                    (2 * (CDEF_DISPLACEMENT[dir][dist][0] as base.u64))
+            dist += 1
+        }
+        group += 1
+    }
+    zero = util.make_m128i_zeroes()
+    mask = util.make_m128i_repeat_u16(a: 4095)
+    clip = (args.primary <> 0) and (args.secondary <> 0)
+    while (row < 8) and (row < n) {
+        step = origin ~mod+ ((row as base.u64) * pitch)
+        p = step ~mod+ (mirror >> 1)
+        if p > args.src.length() {
+            return false
+        }
+        plus = args.src[p ..]
+        if args.wide {
+            if plus.length() < 16 {
+                return false
+            }
+            center = util.make_m128i_slice128(a: plus)._mm_and_si128(b: mask)
+        } else {
+            if plus.length() < 8 {
+                return false
+            }
+            center = util.make_m128i_single_u64(a: plus.peek_u64le())._mm_and_si128(b: mask)
+        }
+        minimum = center
+        maximum = center
+        sum = zero
+        group = 0
+        if args.primary == 0 {
+            group = 1
+        }
+        while group < 3, inv row < 8, {
+            if group == 0 {
+                shift = args.primary_shift
+                strength = util.make_m128i_repeat_u16(a: args.primary as base.u16)
+            } else {
+                if args.secondary == 0 {
+                    break
+                }
+                shift = args.secondary_shift
+                strength = util.make_m128i_repeat_u16(a: args.secondary as base.u16)
+            }
+            dist = 0
+            while dist < 2, inv row < 8, inv group < 3, {
+                off = offsets[(2 * group) + dist]
+                p = step ~mod+ off
+                q = step ~mod+ (mirror ~mod- off)
+                if (p > args.src.length()) or (q > args.src.length()) {
+                    return false
+                }
+                plus = args.src[p ..]
+                minus = args.src[q ..]
+                if args.wide {
+                    if (plus.length() < 16) or (minus.length() < 16) {
+                        return false
+                    }
+                    a = util.make_m128i_slice128(a: plus)._mm_and_si128(b: mask)
+                    b = util.make_m128i_slice128(a: minus)._mm_and_si128(b: mask)
+                } else {
+                    if (plus.length() < 8) or (minus.length() < 8) {
+                        return false
+                    }
+                    a = util.make_m128i_single_u64(a: plus.peek_u64le())._mm_and_si128(b: mask)
+                    b = util.make_m128i_single_u64(a: minus.peek_u64le())._mm_and_si128(b: mask)
+                }
+                if clip {
+                    minimum = minimum._mm_min_epi16(b: a._mm_min_epi16(b: b))
+                    maximum = maximum._mm_max_epi16(b: a._mm_max_epi16(b: b))
+                }
+                da = a._mm_sub_epi16(b: center)
+                db = b._mm_sub_epi16(b: center)
+                a = strength._mm_sub_epi16(b: da._mm_abs_epi16()._mm_srli_epi16(imm8: shift))._mm_max_epi16(b: zero)
+                b = strength._mm_sub_epi16(b: db._mm_abs_epi16()._mm_srli_epi16(imm8: shift))._mm_max_epi16(b: zero)
+                da = da._mm_min_epi16(b: a)._mm_max_epi16(b: zero._mm_sub_epi16(b: a))
+                db = db._mm_min_epi16(b: b)._mm_max_epi16(b: zero._mm_sub_epi16(b: b))
+                if dist == 0 {
+                    near = da._mm_add_epi16(b: db)
+                } else {
+                    far = da._mm_add_epi16(b: db)
+                }
+                dist += 1
+            }
+            // Primary weights (3,3) or (4,2). Secondary weights (2,1).
+            if (group == 0) and ((args.primary & 16) <> 0) {
+                a = near._mm_add_epi16(b: far)
+                a = a._mm_add_epi16(b: a._mm_slli_epi16(imm8: 1))
+            } else {
+                a = near._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: far)
+                if group == 0 {
+                    a = a._mm_slli_epi16(imm8: 1)
+                }
+            }
+            sum = sum._mm_add_epi16(b: a)
+            group += 1
+        }
+        // |sum| <= 12 * (240 + 64) = 3648. Add a multiple of 16
+        // before shifting, rounding negative half ties away from zero.
+        a = sum._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 4104))._mm_sub_epi16(b: sum._mm_srli_epi16(imm8: 15))
+        a = center._mm_add_epi16(b: a._mm_srli_epi16(imm8: 4))._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 256))
+        if clip {
+            a = a._mm_max_epi16(b: minimum)._mm_min_epi16(b: maximum)
+        }
+        p = (row * args.pitch_out) as base.u64
+        if p > args.dst.length() {
+            return false
+        }
+        out = args.dst[p ..]
+        if args.wide {
+            if out.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: out)
+        } else {
+            if out.length() < 8 {
+                return false
+            }
+            a.store_slice64!(a: out)
+        }
+        row += 1
+    }
+    return true
+}

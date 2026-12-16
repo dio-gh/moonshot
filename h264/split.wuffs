@@ -1,0 +1,1156 @@
+// Deblocking on a second decoder, so that one picture's deblocking runs
+// beside the decoding of its next macroblock rows (clause 8.7 is unchanged:
+// the second decoder runs finish_row! on the same samples and macroblock
+// information, one row at a time and in order).
+//
+// The decoding decoder, after set_deblock_split!(v: 1), leaves each
+// finished macroblock row unfiltered in its row buffers and returns
+// "@h264 row complete" as usual. The caller then copies the row out with
+// export_row! into SPLIT_BYTES_PER_MB * width bytes and gives them, in row
+// order, to deblock_row! of a second decoder that began the same picture
+// (with the same parameter sets and first slice header). That decoder
+// filters the row, writes its final lines to the arena and keeps the lines
+// that the next row may still change, exactly as finish_row! does when
+// decoding alone. Its decoded_rows() then counts the rows that are final as
+// far as the last deblocked row goes.
+//
+// Only 8-bit 4:2:0 and monochrome pictures without slice groups, arbitrary
+// slice order or separate colour planes split (deblock_split_ok).
+//
+// MBAFF frames go by pair rows, and side holds every pair row of the
+// picture, 2 * SPLIT_BYTES_PER_MB * width bytes each: the 32 luma lines of
+// the pair row, then 16 lines of Cb and 16 of Cr, then the 160 bytes of each
+// macroblock, top then bottom of each pair. decoded_rows() moves by two,
+// export_row! writes the pair row just completed into its place, and
+// deblock_row! takes the pair row number as y. Slice groups
+// (begin_slice_group!) let several decoders decode the slices of one MBAFF
+// picture at once: each exports the pair columns it decoded, export_tail!
+// the last ones, and pair row y may be deblocked once all its columns are
+// in side.
+//
+// The bytes of a row: 16 luma lines of 16 * width samples, then (4:2:0)
+// 8 lines of 8 * width Cb and 8 of Cr samples, then 160 bytes per
+// macroblock: mi_flags, mi_dbk, mi_alpha, mi_beta, mi_qp, mi_qpc (2), a
+// zero byte, mi_slice (u16le), two zero bytes, mi_cbf (u32le), mi_refslot
+// (8) and mi_mv (32 u32le), then 8 zero bytes.
+
+pub const SPLIT_BYTES_PER_MB : base.u32 = 544
+
+// Whether the current picture (begun, with set_whole_picture! applied) may
+// be deblocked by a second decoder.
+pub func decoder.deblock_split_ok() base.u32 {
+    if (not this.pic_started) or this.whole or this.hbd or (this.chroma_fmt > 1) or this.scp {
+        return 0
+    }
+    return 1
+}
+
+// The macroblock rows that one export_row! carries: 2 for MBAFF frames.
+pub func decoder.split_rows() base.u32 {
+    if this.sh_mbaff {
+        return 2
+    }
+    return 1
+}
+
+pub func decoder.set_deblock_split!(v: base.u32) {
+    this.dsplit = (args.v <> 0) and (this.deblock_split_ok() <> 0)
+}
+
+pub func decoder.deblock_split() base.u32 {
+    if this.dsplit {
+        return 1
+    }
+    return 0
+}
+
+// Copies the last decoded macroblock row (decoded_rows() - 1) of a split
+// picture to side.
+pub func decoder.export_row!(side: slice base.u8) base.status {
+    var status : base.status
+    var w : base.u32[..= 512]
+    var y : base.u32[..= 511]
+    var k : base.u32[..= 16]
+    var p : base.u32[..= 2]
+    var x : base.u32[..= 512]
+    var s : base.u32[..= 492479]
+    var se : base.u32[..= 492480]
+    var sc : base.u32[..= 148031]
+    var sce : base.u32[..= 148032]
+    var off : base.u64
+    var dst : slice base.u8
+    var cur : base.u32[..= 1023]
+    var j : base.u32[..= 32]
+    var v : base.u32
+
+    if (not this.dsplit) or (this.rows_done == 0) or (this.rows_done > this.pic_hmbs) {
+        return "#bad h264 argument"
+    }
+    if this.sh_mbaff {
+        status = this.export_pair_row!(side: args.side)
+        return status
+    }
+    w = this.pic_wmbs
+    if args.side.length() < ((SPLIT_BYTES_PER_MB * w) as base.u64) {
+        return "#short h264 buffer"
+    }
+    v = this.rows_done - 1
+    y = v.min(no_more_than: 511)
+    while k < 16 {
+        s = ((k + 4) * 8208) + 8
+        se = s + (16 * w)
+        off = ((k * 16 * w) as base.u64)
+        if (s <= se) and (off <= args.side.length()) {
+            dst = args.side[off ..]
+            dst.copy_from_slice!(s: this.rb_y[s .. se])
+        }
+        k += 1
+    }
+    if this.chroma_fmt == 1 {
+        while p < 2 {
+            k = 0
+            while k < 8,
+                    inv p < 2,
+            {
+                sc = (((p * 18) + 2 + k) * 4112) + 8
+                sce = sc + (8 * w)
+                off = (((256 * w) + (p * 64 * w) + (k * 8 * w)) as base.u64)
+                if (sc <= sce) and (off <= args.side.length()) {
+                    dst = args.side[off ..]
+                    dst.copy_from_slice!(s: this.rb_c[sc .. sce])
+                }
+                k += 1
+            }
+            p += 1
+        }
+    }
+    while (x < w) and (x < 512) {
+        cur = ((y & 1) << 9) | x
+        off = (((384 * w) + (160 * x)) as base.u64)
+        if off > args.side.length() {
+            return "#short h264 buffer"
+        }
+        dst = args.side[off ..]
+        if dst.length() < 160 {
+            return "#short h264 buffer"
+        }
+        dst[0] = this.mi_flags[cur]
+        dst[1] = this.mi_dbk[cur]
+        dst[2] = this.mi_alpha[cur]
+        dst[3] = this.mi_beta[cur]
+        dst[4] = this.mi_qp[cur]
+        dst[5] = this.mi_qpc[(cur * 2) + 0]
+        dst[6] = this.mi_qpc[(cur * 2) + 1]
+        dst[7] = 0
+        v = this.mi_slice[cur] as base.u32
+        dst[8] = (v & 0xFF) as base.u8
+        dst[9] = ((v >> 8) & 0xFF) as base.u8
+        dst[10] = 0
+        dst[11] = 0
+        v = this.mi_cbf[cur]
+        dst[12] = (v & 0xFF) as base.u8
+        dst[13] = ((v >> 8) & 0xFF) as base.u8
+        dst[14] = ((v >> 16) & 0xFF) as base.u8
+        dst[15] = (v >> 24) as base.u8
+        j = 0
+        while j < 8,
+                inv x < 512,
+                inv dst.length() >= 160,
+        {
+            dst[16 + j] = this.mi_refslot[(cur * 8) + j]
+            j += 1
+        }
+        j = 0
+        while j < 32,
+                inv x < 512,
+                inv dst.length() >= 160,
+        {
+            v = this.mi_mv[(cur * 32) + j]
+            dst[24 + (4 * j)] = (v & 0xFF) as base.u8
+            dst[25 + (4 * j)] = ((v >> 8) & 0xFF) as base.u8
+            dst[26 + (4 * j)] = ((v >> 16) & 0xFF) as base.u8
+            dst[27 + (4 * j)] = (v >> 24) as base.u8
+            j += 1
+        }
+        x += 1
+    }
+    return ok
+}
+
+// Deblocks macroblock row y of the current picture from side (written by
+// export_row! of the decoding decoder) and writes its final lines to the
+// arena. Rows must come in order from 0.
+pub func decoder.deblock_row!(arena: slice base.u8, side: roslice base.u8, y: base.u32) base.status {
+    var status : base.status
+    var w : base.u32[..= 512]
+    var k : base.u32[..= 16]
+    var p : base.u32[..= 2]
+    var x : base.u32[..= 512]
+    var s : base.u32[..= 492479]
+    var sc : base.u32[..= 148031]
+    var off : base.u64
+    var offe : base.u64
+    var src : roslice base.u8
+    var cur : base.u32[..= 1023]
+    var j : base.u32[..= 32]
+
+    if (not this.pic_started) or (this.deblock_split_ok() == 0) or (args.y >= this.pic_hmbs) or (args.y > 511) {
+        return "#bad h264 argument"
+    }
+    if this.sh_mbaff {
+        status = this.deblock_pair_row!(arena: args.arena, side: args.side, y: args.y.min(no_more_than: 511))
+        return status
+    }
+    w = this.pic_wmbs
+    if args.side.length() < ((SPLIT_BYTES_PER_MB * w) as base.u64) {
+        return "#short h264 buffer"
+    }
+    while k < 16 {
+        s = ((k + 4) * 8208) + 8
+        off = ((k * 16 * w) as base.u64)
+        offe = off + ((16 * w) as base.u64)
+        if (off <= offe) and (offe <= args.side.length()) {
+            this.rb_y[s ..].copy_from_slice!(s: args.side[off .. offe])
+        }
+        k += 1
+    }
+    if this.chroma_fmt == 1 {
+        while p < 2 {
+            k = 0
+            while k < 8,
+                    inv p < 2,
+            {
+                sc = (((p * 18) + 2 + k) * 4112) + 8
+                off = (((256 * w) + (p * 64 * w) + (k * 8 * w)) as base.u64)
+                offe = off + ((8 * w) as base.u64)
+                if (off <= offe) and (offe <= args.side.length()) {
+                    this.rb_c[sc ..].copy_from_slice!(s: args.side[off .. offe])
+                }
+                k += 1
+            }
+            p += 1
+        }
+    }
+    while (x < w) and (x < 512) {
+        cur = ((args.y & 1) << 9) | x
+        off = (((384 * w) + (160 * x)) as base.u64)
+        if off > args.side.length() {
+            return "#short h264 buffer"
+        }
+        src = args.side[off ..]
+        if src.length() < 160 {
+            return "#short h264 buffer"
+        }
+        this.mi_flags[cur] = src[0]
+        this.mi_dbk[cur] = src[1]
+        this.mi_alpha[cur] = src[2]
+        this.mi_beta[cur] = src[3]
+        this.mi_qp[cur] = src[4]
+        this.mi_qpc[(cur * 2) + 0] = src[5]
+        this.mi_qpc[(cur * 2) + 1] = src[6]
+        this.mi_slice[cur] = (src[8] as base.u16) | ((src[9] as base.u16) << 8)
+        this.mi_cbf[cur] = (src[12] as base.u32) | ((src[13] as base.u32) << 8) |
+                ((src[14] as base.u32) << 16) | ((src[15] as base.u32) << 24)
+        j = 0
+        while j < 8,
+                inv x < 512,
+                inv src.length() >= 160,
+        {
+            this.mi_refslot[(cur * 8) + j] = src[16 + j]
+            j += 1
+        }
+        j = 0
+        while j < 32,
+                inv x < 512,
+                inv src.length() >= 160,
+        {
+            this.mi_mv[(cur * 32) + j] = (src[24 + (4 * j)] as base.u32) | ((src[25 + (4 * j)] as base.u32) << 8) |
+                    ((src[26 + (4 * j)] as base.u32) << 16) | ((src[27 + (4 * j)] as base.u32) << 24)
+            j += 1
+        }
+        x += 1
+    }
+    this.mb_y = args.y.min(no_more_than: 511)
+    this.finish_row!(arena: args.arena)
+    this.rows_done = this.mb_y + 1
+    return ok
+}
+
+// Writes the 160 bytes of macroblock information of entry cur to d, as
+// export_row! does.
+pri func decoder.put_mi!(d: slice base.u8, cur: base.u32[..= 1023]) {
+    var dst : slice base.u8
+    var j : base.u32[..= 32]
+    var v : base.u32
+
+    dst = args.d
+    if dst.length() < 160 {
+        return nothing
+    }
+    dst[0] = this.mi_flags[args.cur]
+    dst[1] = this.mi_dbk[args.cur]
+    dst[2] = this.mi_alpha[args.cur]
+    dst[3] = this.mi_beta[args.cur]
+    dst[4] = this.mi_qp[args.cur]
+    dst[5] = this.mi_qpc[(args.cur * 2) + 0]
+    dst[6] = this.mi_qpc[(args.cur * 2) + 1]
+    dst[7] = 0
+    v = this.mi_slice[args.cur] as base.u32
+    dst[8] = (v & 0xFF) as base.u8
+    dst[9] = ((v >> 8) & 0xFF) as base.u8
+    dst[10] = 0
+    dst[11] = 0
+    v = this.mi_cbf[args.cur]
+    dst[12] = (v & 0xFF) as base.u8
+    dst[13] = ((v >> 8) & 0xFF) as base.u8
+    dst[14] = ((v >> 16) & 0xFF) as base.u8
+    dst[15] = (v >> 24) as base.u8
+    while j < 8,
+            inv dst.length() >= 160,
+    {
+        dst[16 + j] = this.mi_refslot[(args.cur * 8) + j]
+        j += 1
+    }
+    j = 0
+    while j < 32,
+            inv dst.length() >= 160,
+    {
+        v = this.mi_mv[(args.cur * 32) + j]
+        dst[24 + (4 * j)] = (v & 0xFF) as base.u8
+        dst[25 + (4 * j)] = ((v >> 8) & 0xFF) as base.u8
+        dst[26 + (4 * j)] = ((v >> 16) & 0xFF) as base.u8
+        dst[27 + (4 * j)] = (v >> 24) as base.u8
+        j += 1
+    }
+}
+
+// Reads the 160 bytes of macroblock information of entry cur from s.
+pri func decoder.get_mi!(s: roslice base.u8, cur: base.u32[..= 1023]) {
+    var src : roslice base.u8
+    var j : base.u32[..= 32]
+
+    src = args.s
+    if src.length() < 160 {
+        return nothing
+    }
+    this.mi_flags[args.cur] = src[0]
+    this.mi_dbk[args.cur] = src[1]
+    this.mi_alpha[args.cur] = src[2]
+    this.mi_beta[args.cur] = src[3]
+    this.mi_qp[args.cur] = src[4]
+    this.mi_qpc[(args.cur * 2) + 0] = src[5]
+    this.mi_qpc[(args.cur * 2) + 1] = src[6]
+    this.mi_slice[args.cur] = (src[8] as base.u16) | ((src[9] as base.u16) << 8)
+    this.mi_cbf[args.cur] = (src[12] as base.u32) | ((src[13] as base.u32) << 8) |
+            ((src[14] as base.u32) << 16) | ((src[15] as base.u32) << 24)
+    while j < 8,
+            inv src.length() >= 160,
+    {
+        this.mi_refslot[(args.cur * 8) + j] = src[16 + j]
+        j += 1
+    }
+    j = 0
+    while j < 32,
+            inv src.length() >= 160,
+    {
+        this.mi_mv[(args.cur * 32) + j] = (src[24 + (4 * j)] as base.u32) | ((src[25 + (4 * j)] as base.u32) << 8) |
+                ((src[26 + (4 * j)] as base.u32) << 16) | ((src[27 + (4 * j)] as base.u32) << 24)
+        j += 1
+    }
+}
+
+// Pair columns x0 .. x1 of the pair-row buffers, as pair row pr of an MBAFF
+// split picture, to side: the bytes of every pair row of the picture,
+// 2 * SPLIT_BYTES_PER_MB * width each.
+pri func decoder.export_pair_cols!(side: slice base.u8, pr: base.u32[..= 255], x0: base.u32[..= 256], x1: base.u32[..= 256]) base.status {
+    var w : base.u32[..= 256]
+    var n : base.u32[..= 256]
+    var k : base.u32[..= 32]
+    var p : base.u32[..= 2]
+    var x : base.u32[..= 256]
+    var bot : base.u32[..= 2]
+    var s : base.u32[..= 168255]
+    var se : base.u32[..= 172351]
+    var sc : base.u32[..= 84287]
+    var sce : base.u32[..= 86335]
+    var base_off : base.u64[..= 0x1000_0000]
+    var off : base.u64
+    var dst : slice base.u8
+
+    w = this.pic_wmbs.min(no_more_than: 256)
+    this.ex_cols = 0
+    if (args.x1 > w) or (args.x0 >= args.x1) {
+        return ok
+    }
+    n = args.x1 ~sat- args.x0
+    base_off = (args.pr as base.u64) * ((2 * SPLIT_BYTES_PER_MB * w) as base.u64)
+    if (base_off + ((2 * SPLIT_BYTES_PER_MB * w) as base.u64)) > args.side.length() {
+        return "#short h264 buffer"
+    }
+    while k < 32 {
+        s = ((k + 8) * RBM_Y) + 8 + (16 * args.x0)
+        se = s + (16 * n)
+        off = base_off + (((k * 16 * w) + (16 * args.x0)) as base.u64)
+        if (s <= se) and (se <= 164160) and (off <= args.side.length()) {
+            dst = args.side[off ..]
+            dst.copy_from_slice!(s: this.rb_y[s .. se])
+        }
+        k += 1
+    }
+    if this.chroma_fmt == 1 {
+        while p < 2 {
+            k = 0
+            while k < 16,
+                    inv p < 2,
+            {
+                sc = (((p * 20) + 4 + k) * RBM_C) + 8 + (8 * args.x0)
+                sce = sc + (8 * n)
+                off = base_off + (((512 * w) + (p * 128 * w) + (k * 8 * w) + (8 * args.x0)) as base.u64)
+                if (sc <= sce) and (sce <= 82240) and (off <= args.side.length()) {
+                    dst = args.side[off ..]
+                    dst.copy_from_slice!(s: this.rb_c[sc .. sce])
+                }
+                k += 1
+            }
+            p += 1
+        }
+    }
+    x = args.x0
+    while (x < args.x1) and (x < 256) {
+        bot = 0
+        while bot < 2,
+                inv x < 256,
+        {
+            off = base_off + (((768 * w) + (160 * ((2 * x) + bot))) as base.u64)
+            if off > args.side.length() {
+                return "#short h264 buffer"
+            }
+            this.put_mi!(d: args.side[off ..], cur: ((args.pr & 1) << 9) | (bot << 8) | x.min(no_more_than: 255))
+            bot += 1
+        }
+        x += 1
+    }
+    this.ex_pr = args.pr
+    this.ex_cols = n
+    return ok
+}
+
+// export_row! for MBAFF frames: the pair row that decoded_rows() just
+// completed, from the first pair column this decoder decoded in it.
+pri func decoder.export_pair_row!(side: slice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var x0 : base.u32[..= 256]
+
+    if this.rows_done == 0 {
+        return "#bad h264 argument"
+    }
+    x0 = this.px0
+    this.px0 = 0
+    v = (this.rows_done - 1) >> 1
+    status = this.export_pair_cols!(side: args.side, pr: v.min(no_more_than: 255), x0: x0,
+            x1: this.pic_wmbs.min(no_more_than: 256))
+    return status
+}
+
+// After the last slice of a slice group (begin_slice_group!) of an MBAFF
+// split picture: exports the pair columns of the unfinished pair row that
+// this decoder decoded, if any. last_export_cols() tells how many.
+pub func decoder.export_tail!(side: slice base.u8) base.status {
+    var status : base.status
+    var x0 : base.u32[..= 256]
+    var x1 : base.u32[..= 256]
+
+    if (not this.dsplit) or (not this.sh_mbaff) {
+        return "#bad h264 argument"
+    }
+    this.ex_cols = 0
+    x0 = this.px0
+    x1 = this.mb_x.min(no_more_than: 256)
+    if ((this.mb_y >> 1) >= (this.pic_hmbs >> 1)) or (x1 <= x0) {
+        return ok
+    }
+    this.px0 = x1
+    status = this.export_pair_cols!(side: args.side, pr: this.mb_y >> 1, x0: x0, x1: x1)
+    return status
+}
+
+// The pair row and the number of pair columns of the last MBAFF export.
+pub func decoder.last_export_pair() base.u32 {
+    return this.ex_pr
+}
+
+pub func decoder.last_export_cols() base.u32 {
+    return this.ex_cols
+}
+
+// After begin_picture! and the header of slice n (counted from 1 in the
+// picture) of an MBAFF split picture: decode from that slice on, as if the
+// slices before it had been decoded by another decoder. Its macroblocks
+// count from the slice's first, and its slice numbers from n, as one
+// decoder decoding every slice would number them.
+pub func decoder.begin_slice_group!(n: base.u32) base.status {
+    var v : base.u32
+
+    if (not this.pic_started) or (not this.dsplit) or (not this.sh_mbaff) or (args.n < 1) or (args.n > 65535) or
+            (this.pic_wmbs == 0) {
+        return "#bad h264 argument"
+    }
+    this.slice_num = args.n - 1
+    this.mbs_done = this.sh_first_mb ~mod* 2
+    v = this.sh_first_mb % this.pic_wmbs
+    this.px0 = v.min(no_more_than: 256)
+    return ok
+}
+
+// Adds the macroblocks that other decoders decoded in their slice groups,
+// so that finish_picture! checks the whole picture.
+pub func decoder.add_decoded_mbs!(n: base.u32) {
+    this.mbs_done ~mod+= args.n
+}
+
+// deblock_row! for MBAFF frames: pair row y, from side as export_pair_cols!
+// wrote it.
+pri func decoder.deblock_pair_row!(arena: slice base.u8, side: roslice base.u8, y: base.u32[..= 511]) base.status {
+    var w : base.u32[..= 256]
+    var k : base.u32[..= 32]
+    var p : base.u32[..= 2]
+    var x : base.u32[..= 256]
+    var bot : base.u32[..= 2]
+    var s : base.u32[..= 164159]
+    var sc : base.u32[..= 82239]
+    var base_off : base.u64[..= 0x1000_0000]
+    var off : base.u64
+    var offe : base.u64
+    var v : base.u32
+
+    w = this.pic_wmbs.min(no_more_than: 256)
+    if ((2 * args.y) + 1) > this.pic_hmbs {
+        return "#bad h264 argument"
+    }
+    base_off = (args.y as base.u64) * ((2 * SPLIT_BYTES_PER_MB * w) as base.u64)
+    if (base_off + ((2 * SPLIT_BYTES_PER_MB * w) as base.u64)) > args.side.length() {
+        return "#short h264 buffer"
+    }
+    while k < 32 {
+        s = ((k + 8) * RBM_Y) + 8
+        off = base_off + ((k * 16 * w) as base.u64)
+        offe = off + ((16 * w) as base.u64)
+        if (off <= offe) and (offe <= args.side.length()) {
+            this.rb_y[s ..].copy_from_slice!(s: args.side[off .. offe])
+        }
+        k += 1
+    }
+    if this.chroma_fmt == 1 {
+        while p < 2 {
+            k = 0
+            while k < 16,
+                    inv p < 2,
+            {
+                sc = (((p * 20) + 4 + k) * RBM_C) + 8
+                off = base_off + (((512 * w) + (p * 128 * w) + (k * 8 * w)) as base.u64)
+                offe = off + ((8 * w) as base.u64)
+                if (off <= offe) and (offe <= args.side.length()) {
+                    this.rb_c[sc ..].copy_from_slice!(s: args.side[off .. offe])
+                }
+                k += 1
+            }
+            p += 1
+        }
+    }
+    while (x < w) and (x < 256) {
+        bot = 0
+        while bot < 2,
+                inv x < 256,
+        {
+            off = base_off + (((768 * w) + (160 * ((2 * x) + bot))) as base.u64)
+            if off > args.side.length() {
+                return "#short h264 buffer"
+            }
+            this.get_mi!(s: args.side[off ..], cur: ((args.y & 1) << 9) | (bot << 8) | x.min(no_more_than: 255))
+            bot += 1
+        }
+        x += 1
+    }
+    v = (2 * args.y) + 1
+    this.mb_y = v.min(no_more_than: 511)
+    this.finish_pair_row!(arena: args.arena)
+    this.rows_done = this.mb_y
+    if (this.mb_y + 1) >= this.pic_hmbs {
+        this.rows_done = this.pic_hmbs
+    }
+    return ok
+}
+
+// ---------------- Reconstruction on a second decoder
+//
+// After set_record_split!(v: 1), decode_slice_records! only parses: every
+// macroblock goes to a record of RECORD_BYTES bytes, and a third decoder
+// may deblock (the records carry the deblocking information). A second
+// decoder that began the same picture (recon_begin!) reconstructs the
+// records row by row with recon_row!, in order: intra prediction, motion
+// compensation, residuals and the row buffers, exactly as the decoding
+// decoder would have done after parsing each macroblock. Its rows then go
+// to a deblocking decoder through export_row! and deblock_row!.
+//
+// A record: m_kind, m_flags, m_part, m_direct_mask, m_sub (4), m_t8,
+// m_i16_mode, m_chroma_mode, m_lossless, the intra availability bits (a, a2,
+// b, c, d), a zero byte, slice_num (u16le), m_coded (u32le), m_ac (u32le),
+// m_i4 (16), c_ref of the 16 blocks of list 0 then list 1 (32), c_mv of the
+// same (32 u32le), the 160 bytes of the macroblock's deblocking information
+// as in export_row!, then from byte 360 the coefficients that the
+// reconstruction reads (coef[i] at 360 + 4 * i as u32le), or for I_PCM the
+// 256 luma and 2 * 64 chroma samples.
+
+pub const RECORD_BYTES : base.u32 = 1920
+
+// Whether the current picture may be split into parsing and reconstruction:
+// as deblock_split_ok, and no SP slices.
+pub func decoder.record_split_ok() base.u32 {
+    if (this.deblock_split_ok() == 0) or this.sh_sp or this.sh_mbaff {
+        return 0
+    }
+    return 1
+}
+
+pub func decoder.set_record_split!(v: base.u32) {
+    this.psplit = (args.v <> 0) and (this.record_split_ok() <> 0)
+    this.dsplit = this.psplit or this.dsplit
+}
+
+pub func decoder.record_split() base.u32 {
+    if this.psplit {
+        return 1
+    }
+    return 0
+}
+
+// Writes v as u32le at d[at ..], when it fits.
+pri func decoder.put_u32!(d: slice base.u8, at: base.u64, v: base.u32) {
+    var e : slice base.u8
+
+    if args.at > args.d.length() {
+        return nothing
+    }
+    e = args.d[args.at ..]
+    if e.length() >= 4 {
+        e[0] = (args.v & 0xFF) as base.u8
+        e[1] = ((args.v >> 8) & 0xFF) as base.u8
+        e[2] = ((args.v >> 16) & 0xFF) as base.u8
+        e[3] = (args.v >> 24) as base.u8
+    }
+}
+
+// The u32le at s[at ..], or 0.
+pri func decoder.get_u32(s: roslice base.u8, at: base.u64) base.u32 {
+    var e : roslice base.u8
+
+    if args.at > args.s.length() {
+        return 0
+    }
+    e = args.s[args.at ..]
+    if e.length() >= 4 {
+        return (e[0] as base.u32) | ((e[1] as base.u32) << 8) |
+                ((e[2] as base.u32) << 16) | ((e[3] as base.u32) << 24)
+    }
+    return 0
+}
+
+// Copies coefficients coef[at ..= at + n - 1] to the record payload p (or,
+// back, from it) and clears them in coef when exporting.
+pri func decoder.rec_coefs!(p: slice base.u8, at: base.u32[..= 384], n: base.u32[..= 64], export: base.bool) {
+    var i : base.u32[..= 64]
+    var c : base.u32
+    var o : base.u64
+
+    while (i < args.n) and (i < 64) {
+        c = args.at + i
+        if c >= 384 {
+            return nothing
+        }
+        o = (4 * c) as base.u64
+        if args.export {
+            this.put_u32!(d: args.p, at: o, v: this.coef[c])
+            this.coef[c] = 0
+        } else {
+            this.coef[c] = this.get_u32(s: args.p, at: o)
+        }
+        i += 1
+    }
+}
+
+// Moves the coefficients of the current macroblock that the reconstruction
+// reads between coef and the payload p of its record (export: from coef,
+// which is then clear as after the reconstruction; else into coef).
+pri func decoder.rec_payload!(p: slice base.u8, export: base.bool) {
+    var b : base.u32[..= 24]
+    var b8 : base.u32[..= 4]
+    var r : base.u32[..= 10]
+    var n : base.u32[..= 24]
+
+    if this.m_lossless {
+        this.rec_coefs!(p: args.p, at: 0, n: 64, export: args.export)
+        this.rec_coefs!(p: args.p, at: 64, n: 64, export: args.export)
+        this.rec_coefs!(p: args.p, at: 128, n: 64, export: args.export)
+        this.rec_coefs!(p: args.p, at: 192, n: 64, export: args.export)
+        this.rec_coefs!(p: args.p, at: 256, n: 64, export: args.export)
+        this.rec_coefs!(p: args.p, at: 320, n: 64, export: args.export)
+        return nothing
+    }
+    if this.m_t8 {
+        while b8 < 4 {
+            r = (8 * (b8 >> 1)) + (2 * (b8 & 1))
+            if ((this.m_coded >> r) & 1) <> 0 {
+                if ((this.m_ac >> r) & 1) <> 0 {
+                    this.rec_coefs!(p: args.p, at: 64 * b8, n: 64, export: args.export)
+                } else {
+                    this.rec_coefs!(p: args.p, at: 64 * b8, n: 1, export: args.export)
+                }
+            }
+            b8 += 1
+        }
+        b = 16
+    }
+    n = 16
+    if this.chroma_fmt == 1 {
+        n = 24
+    }
+    while (b < n) and (b < 24) {
+        if ((this.m_coded >> b) & 1) <> 0 {
+            if ((this.m_ac >> b) & 1) <> 0 {
+                this.rec_coefs!(p: args.p, at: 16 * b, n: 16, export: args.export)
+            } else {
+                this.rec_coefs!(p: args.p, at: 16 * b, n: 1, export: args.export)
+            }
+        }
+        b += 1
+    }
+}
+
+// Writes the current (parsed, stored) macroblock's record. Returns false
+// when rec is too short.
+pri func decoder.export_mb!(rec: slice base.u8) base.bool {
+    var off : base.u64
+    var d : slice base.u8
+    var cur : base.u32[..= 1024]
+    var j : base.u32[..= 32]
+    var q : base.u32[..= 72]
+    var v : base.u32
+    var y : base.u32[..= 16]
+    var x : base.u32[..= 16]
+    var p : base.u32[..= 2]
+
+    off = (RECORD_BYTES * this.mb_x) as base.u64
+    if off > args.rec.length() {
+        return false
+    }
+    d = args.rec[off ..]
+    if d.length() < 1920 {
+        return false
+    }
+    v = 0
+    if this.ia_a {
+        v |= 1
+    }
+    if this.ia_a2 {
+        v |= 2
+    }
+    if this.ia_b {
+        v |= 4
+    }
+    if this.ia_c {
+        v |= 8
+    }
+    if this.ia_d {
+        v |= 16
+    }
+    d[0] = (this.m_kind & 0xFF) as base.u8
+    d[1] = (this.m_flags & 0xFF) as base.u8
+    d[2] = (this.m_part & 0xFF) as base.u8
+    d[3] = (this.m_direct_mask & 0xFF) as base.u8
+    d[4] = this.m_sub[0]
+    d[5] = this.m_sub[1]
+    d[6] = this.m_sub[2]
+    d[7] = this.m_sub[3]
+    d[8] = 0
+    if this.m_t8 {
+        d[8] = 1
+    }
+    d[9] = (this.m_i16_mode & 0xFF) as base.u8
+    d[10] = (this.m_chroma_mode & 0xFF) as base.u8
+    d[11] = 0
+    if this.m_lossless {
+        d[11] = 1
+    }
+    d[12] = (v & 0xFF) as base.u8
+    d[13] = 0
+    d[14] = (this.slice_num & 0xFF) as base.u8
+    d[15] = ((this.slice_num >> 8) & 0xFF) as base.u8
+    cur = this.idx_cur
+    d[200] = this.mi_flags[cur]
+    d[201] = this.mi_dbk[cur]
+    d[202] = this.mi_alpha[cur]
+    d[203] = this.mi_beta[cur]
+    d[204] = this.mi_qp[cur]
+    d[205] = this.mi_qpc[(cur * 2) + 0]
+    d[206] = this.mi_qpc[(cur * 2) + 1]
+    d[207] = 0
+    v = this.mi_slice[cur] as base.u32
+    d[208] = (v & 0xFF) as base.u8
+    d[209] = ((v >> 8) & 0xFF) as base.u8
+    while j < 16,
+            inv d.length() >= 1920,
+    {
+        d[24 + j] = this.m_i4[j]
+        q = 9 + (8 * (j >> 2)) + (j & 3)
+        d[40 + j] = this.c_ref[q]
+        d[56 + j] = this.c_ref[40 + q]
+        j += 1
+    }
+    j = 0
+    while j < 8,
+            inv d.length() >= 1920,
+    {
+        d[216 + j] = this.mi_refslot[(cur * 8) + j]
+        j += 1
+    }
+    if this.m_kind == K_PCM {
+        while y < 16,
+                inv d.length() >= 1920,
+        {
+            x = 0
+            while x < 16,
+                    inv d.length() >= 1920,
+                    inv y < 16,
+            {
+                d[360 + (16 * y) + x] = (this.lw[((y + 1) * 32) + 8 + x] & 0xFF) as base.u8
+                x += 1
+            }
+            y += 1
+        }
+        if this.chroma_fmt == 1 {
+            while p < 2,
+                    inv d.length() >= 1920,
+            {
+                y = 0
+                while y < 8,
+                        inv d.length() >= 1920,
+                        inv p < 2,
+                {
+                    x = 0
+                    while x < 8,
+                            inv d.length() >= 1920,
+                            inv p < 2,
+                            inv y < 8,
+                    {
+                        d[616 + (64 * p) + (8 * y) + x] = (this.cw[(p * 272) + ((y + 1) * 16) + 8 + x] & 0xFF) as base.u8
+                        x += 1
+                    }
+                    y += 1
+                }
+                p += 1
+            }
+        }
+    }
+    // The u32 fields last: the calls end what is known about d.
+    this.put_u32!(d: d, at: 16, v: this.m_coded)
+    this.put_u32!(d: d, at: 20, v: this.m_ac)
+    this.put_u32!(d: d, at: 212, v: this.mi_cbf[cur])
+    j = 0
+    while j < 16 {
+        q = 9 + (8 * (j >> 2)) + (j & 3)
+        this.put_u32!(d: d, at: (72 + (4 * j)) as base.u64, v: this.c_mv[q])
+        this.put_u32!(d: d, at: (136 + (4 * j)) as base.u64, v: this.c_mv[40 + q])
+        j += 1
+    }
+    j = 0
+    while j < 32 {
+        this.put_u32!(d: d, at: (224 + (4 * j)) as base.u64, v: this.mi_mv[(cur * 32) + j])
+        j += 1
+    }
+    if (this.m_kind <> K_PCM) and (d.length() >= 360) {
+        this.rec_payload!(p: d[360 ..], export: true)
+    }
+    return true
+}
+
+// Starts reconstructing records into the current picture, which this
+// decoder began (begin_picture!) and split for deblocking
+// (set_deblock_split!).
+pub func decoder.recon_begin!() {
+    this.mb_x = 0
+    this.mb_y = 0
+    this.mc_mby = 0
+    this.rows_done = 0
+    this.rs_slice = 0
+    this.rs_need = 0
+    this.rs_loaded = false
+}
+
+// The slice_num of the slice whose header recon_row! needs next.
+pub func decoder.recon_needed_slice() base.u32 {
+    return this.rs_need
+}
+
+// After parsing the header of the slice with slice_num n (and setting its
+// references and weights): reconstruct its macroblocks.
+pub func decoder.recon_slice_begin!(n: base.u32) {
+    var v : base.u32
+
+    this.rs_slice = args.n
+    // The slice state of decode_slice!'s slice start that the
+    // reconstruction may read.
+    this.set_scan!(field: this.pic_field)
+    this.m_nref0 = this.sh_num_ref0
+    this.m_nref1 = this.sh_num_ref1
+    this.transform_8x8 = this.tpps_transform_8x8[this.sh_pps] <> 0
+    this.weight_mode = 0
+    if this.sh_type == 0 {
+        if this.tpps_weighted_pred[this.sh_pps] <> 0 {
+            this.weight_mode = 1
+        }
+    } else if this.sh_type == 1 {
+        v = this.tpps_weighted_bipred[this.sh_pps] as base.u32
+        this.weight_mode = v.min(no_more_than: 2)
+    }
+}
+
+// Loads the record d of the current macroblock.
+pri func decoder.load_mb!(d: roslice base.u8) {
+    var j : base.u32[..= 32]
+    var q : base.u32[..= 72]
+    var v : base.u32
+    var y : base.u32[..= 16]
+    var x : base.u32[..= 16]
+    var p : base.u32[..= 2]
+
+    if args.d.length() < 1920 {
+        return nothing
+    }
+    this.m_kind = (args.d[0] as base.u32) & 7
+    this.m_flags = args.d[1] as base.u32
+    this.m_part = (args.d[2] as base.u32) & 3
+    this.m_direct_mask = (args.d[3] as base.u32) & 15
+    this.m_sub[0] = args.d[4]
+    this.m_sub[1] = args.d[5]
+    this.m_sub[2] = args.d[6]
+    this.m_sub[3] = args.d[7]
+    this.m_t8 = args.d[8] <> 0
+    this.m_i16_mode = (args.d[9] as base.u32) & 3
+    this.m_chroma_mode = (args.d[10] as base.u32) & 3
+    this.m_lossless = args.d[11] <> 0
+    v = args.d[12] as base.u32
+    this.ia_a = (v & 1) <> 0
+    this.ia_a2 = (v & 2) <> 0
+    this.ia_b = (v & 4) <> 0
+    this.ia_c = (v & 8) <> 0
+    this.ia_d = (v & 16) <> 0
+    this.m_coded = this.get_u32(s: args.d, at: 16)
+    this.m_ac = this.get_u32(s: args.d, at: 20)
+    while j < 16,
+            inv args.d.length() >= 1920,
+    {
+        this.m_i4[j] = args.d[24 + j]
+        q = 9 + (8 * (j >> 2)) + (j & 3)
+        this.c_ref[q] = args.d[40 + j]
+        this.c_ref[40 + q] = args.d[56 + j]
+        this.c_mv[q] = this.get_u32(s: args.d, at: (72 + (4 * j)) as base.u64)
+        this.c_mv[40 + q] = this.get_u32(s: args.d, at: (136 + (4 * j)) as base.u64)
+        j += 1
+    }
+    if this.m_kind == K_PCM {
+        while y < 16,
+                inv args.d.length() >= 1920,
+        {
+            x = 0
+            while x < 16,
+                    inv args.d.length() >= 1920,
+                    inv y < 16,
+            {
+                this.lw[((y + 1) * 32) + 8 + x] = args.d[360 + (16 * y) + x] as base.u16
+                x += 1
+            }
+            y += 1
+        }
+        if this.chroma_fmt == 1 {
+            while p < 2,
+                    inv args.d.length() >= 1920,
+            {
+                y = 0
+                while y < 8,
+                        inv args.d.length() >= 1920,
+                        inv p < 2,
+                {
+                    x = 0
+                    while x < 8,
+                            inv args.d.length() >= 1920,
+                            inv p < 2,
+                            inv y < 8,
+                    {
+                        this.cw[(p * 272) + ((y + 1) * 16) + 8 + x] = args.d[616 + (64 * p) + (8 * y) + x] as base.u16
+                        x += 1
+                    }
+                    y += 1
+                }
+                p += 1
+            }
+        }
+        return nothing
+    }
+    if args.d.length() >= 360 {
+        this.load_payload!(d: args.d[360 ..])
+    }
+}
+
+// rec_payload! into coef, for a read-only record.
+pri func decoder.load_payload!(d: roslice base.u8) {
+    var b : base.u32[..= 24]
+    var b8 : base.u32[..= 4]
+    var r : base.u32[..= 10]
+    var n : base.u32[..= 24]
+
+    if this.m_lossless {
+        this.load_coefs!(d: args.d, at: 0, n: 384)
+        return nothing
+    }
+    if this.m_t8 {
+        while b8 < 4 {
+            r = (8 * (b8 >> 1)) + (2 * (b8 & 1))
+            if ((this.m_coded >> r) & 1) <> 0 {
+                if ((this.m_ac >> r) & 1) <> 0 {
+                    this.load_coefs!(d: args.d, at: 64 * b8, n: 64)
+                } else {
+                    this.load_coefs!(d: args.d, at: 64 * b8, n: 1)
+                }
+            }
+            b8 += 1
+        }
+        b = 16
+    }
+    n = 16
+    if this.chroma_fmt == 1 {
+        n = 24
+    }
+    while (b < n) and (b < 24) {
+        if ((this.m_coded >> b) & 1) <> 0 {
+            if ((this.m_ac >> b) & 1) <> 0 {
+                this.load_coefs!(d: args.d, at: 16 * b, n: 16)
+            } else {
+                this.load_coefs!(d: args.d, at: 16 * b, n: 1)
+            }
+        }
+        b += 1
+    }
+}
+
+pri func decoder.load_coefs!(d: roslice base.u8, at: base.u32[..= 384], n: base.u32[..= 384]) {
+    var i : base.u32[..= 384]
+    var c : base.u32
+    var o : base.u64
+
+    while (i < args.n) and (i < 384) {
+        c = args.at + i
+        if c >= 384 {
+            return nothing
+        }
+        o = (4 * c) as base.u64
+        if o <= args.d.length() {
+            this.coef[c] = this.get_u32(s: args.d, at: o)
+        }
+        i += 1
+    }
+}
+
+// Stores the deblocking information of record d for the current
+// macroblock, as store_mb_info! did on the parsing decoder.
+pri func decoder.store_rec_mi!(d: roslice base.u8) {
+    var cur : base.u32[..= 1023]
+    var j : base.u32[..= 32]
+
+    if args.d.length() < 1920 {
+        return nothing
+    }
+    cur = ((this.mb_y & 1) << 9) | this.mb_x
+    this.mi_flags[cur] = args.d[200]
+    this.mi_dbk[cur] = args.d[201]
+    this.mi_alpha[cur] = args.d[202]
+    this.mi_beta[cur] = args.d[203]
+    this.mi_qp[cur] = args.d[204]
+    this.mi_qpc[(cur * 2) + 0] = args.d[205]
+    this.mi_qpc[(cur * 2) + 1] = args.d[206]
+    this.mi_slice[cur] = (args.d[208] as base.u16) | ((args.d[209] as base.u16) << 8)
+    this.mi_cbf[cur] = this.get_u32(s: args.d, at: 212)
+    while j < 8,
+            inv args.d.length() >= 1920,
+    {
+        this.mi_refslot[(cur * 8) + j] = args.d[216 + j]
+        j += 1
+    }
+    j = 0
+    while j < 32 {
+        this.mi_mv[(cur * 32) + j] = this.get_u32(s: args.d, at: (224 + (4 * j)) as base.u64)
+        j += 1
+    }
+}
+
+// Reconstructs the rest of the current macroblock row from its records in
+// rec (record x at RECORD_BYTES * x). Returns ok when the row is complete
+// (it is then decoded_rows() - 1, for export_row!), "@h264 reference wait"
+// as decode_slice! does, or "@h264 slice change" when the next macroblock
+// belongs to the slice recon_needed_slice(): set that slice up
+// (recon_slice_begin!) and call again.
+pub func decoder.recon_row!(arena: slice base.u8, rec: roslice base.u8) base.status {
+    var off : base.u64
+    var d : roslice base.u8
+    var sn : base.u32
+    var good : base.bool
+
+    if (not this.pic_started) or (not this.dsplit) or (this.mb_y >= this.pic_hmbs) {
+        return "#bad h264 argument"
+    }
+    this.mc_mby = this.mb_y
+    while true {
+        off = (RECORD_BYTES * this.mb_x) as base.u64
+        if off > args.rec.length() {
+            return "#short h264 buffer"
+        }
+        d = args.rec[off ..]
+        if d.length() < 1920 {
+            return "#short h264 buffer"
+        }
+        sn = (d[14] as base.u32) | ((d[15] as base.u32) << 8)
+        if sn <> this.rs_slice {
+            this.rs_need = sn
+            return "@h264 slice change"
+        }
+        if not this.rs_loaded {
+            this.load_mb!(d: d)
+            this.rs_loaded = true
+        }
+        if (this.m_flags & F_INTRA) <> 0 {
+            if this.m_kind <> K_PCM {
+                this.recon_intra!()
+            }
+        } else {
+            good = this.recon_inter!(arena: args.arena)
+            if not good {
+                return "@h264 reference wait"
+            }
+        }
+        this.write_back!()
+        this.store_rec_mi!(d: d)
+        this.rs_loaded = false
+        if (this.mb_x + 1) >= this.pic_wmbs {
+            this.rows_done = this.mb_y + 1
+            this.mb_x = 0
+            if this.mb_y < 511 {
+                this.mb_y += 1
+            }
+            return ok
+        }
+        if this.mb_x < 511 {
+            this.mb_x += 1
+        }
+    }
+    return ok
+}

@@ -1,0 +1,451 @@
+// Spectrum, inverse MDCT, windowing and overlap-add (4.3.6 to 4.3.8).
+//
+// The spectrum of each channel is the floor value times the residue
+// (4.3.6). Floor values are the decimal constants of 10.1 rounded to 63-bit
+// mantissas; a block's spectrum is rounded to 64-bit block floating point
+// with its peak just below 2^62. The inverse MDCT
+//
+//     y[i] = sum[k < n/2] X[k] cos(pi/n (2i + 1 + n/2)(k + 1/2)), i < n,
+//
+// (no scaling; the sign and scale that libvorbis and FFmpeg use) runs as a
+// quarter-length complex FFT between two rotations, generalised from the AAC
+// synthesis: Q62 constants, exact 128-bit products rounded once, values
+// halved whenever a magnitude reaches 2^61. Window slopes are the Vorbis
+// power-complementary curve sin(pi/2 sin^2((i + 1/2)/L pi/2)) in Q62, chosen
+// from the sizes of adjacent blocks (1.3.2). Windowed samples are rounded to
+// signed 128-bit values with 80 fraction bits of a 16-bit step and summed
+// exactly, then rounded once to S16: nearest, ties to even, saturated.
+
+// The largest supported spectrum magnitude is 2^SPECTRUM_LIMIT_LOG2 (output
+// above 4096 times full scale), so the 64-bit transform error stays below
+// 2^-18 of a 16-bit step.
+pri const SPECTRUM_LIMIT_LOG2 : base.u32 = 12
+
+// cos(phase pi / 32768) in Q62 for any phase.
+pri func decoder.cos_q62(phase: base.u32) base.u64 {
+    var q : base.u32
+    var r : base.u32[..= 16383]
+
+    q = (args.phase >> 14) & 3
+    r = args.phase & 16383
+    if q == 0 {
+        return VORBIS_COS_Q62[r]
+    } else if q == 1 {
+        return (0 as base.u64) ~mod- VORBIS_COS_Q62[16384 - r]
+    } else if q == 2 {
+        return (0 as base.u64) ~mod- VORBIS_COS_Q62[r]
+    }
+    return VORBIS_COS_Q62[16384 - r]
+}
+
+// The bit length of the magnitude of the signed 128-bit (hi, lo).
+pri func decoder.wide_bit_length(hi: base.u64, lo: base.u64) base.u32 {
+    var h : base.u64
+    var l : base.u64
+
+    h = args.hi
+    l = args.lo
+    if (h >> 63) <> 0 {
+        h = 0xFFFF_FFFF_FFFF_FFFF ^ h
+        l = (0 as base.u64) ~mod- l
+        if l == 0 {
+            h ~mod+= 1
+        }
+    }
+    if h <> 0 {
+        return 64 ~mod+ this.wide.bit_length(v: h)
+    }
+    return this.wide.bit_length(v: l)
+}
+
+// For each channel, the spectrum exponent u = max(bitlen(R F) - shift) over
+// the bins, where the floor value is F 2^-(62 + shift), or 0 when silent.
+// Rejects a spectrum of magnitude 2^SPECTRUM_LIMIT_LOG2 or more.
+pri func decoder.measure_spectra!(n2: base.u32[..= 4096]) base.status {
+    var c   : base.u32
+    var k   : base.u32
+    var r   : base.u64
+    var idx : base.u32
+    var u   : base.u32
+    var top : base.u32
+    var len : base.u32
+    var mant : base.u64
+    var shc : base.u32
+
+    while c < this.channel_count {
+        top = 0
+        this.chan_silent[c & 255] = 1
+        if this.floor_unused[c & 255] == 0 {
+            k = 0
+            while (k < args.n2) and (k < 4096) {
+                r = this.resid[((c ~mod* 4096) ~mod+ k) & 0xF_FFFF]
+                if r <> 0 {
+                    if this.chan_f0[c & 255] <> 0 {
+                        mant = this.f0_mant[((c ~mod* 4096) ~mod+ k) & 0xF_FFFF]
+                        shc = this.f0_shc[((c ~mod* 4096) ~mod+ k) & 0xF_FFFF] as base.u32
+                        if mant == 0 {
+                            return "#unsupported Vorbis spectrum range"
+                        }
+                    } else {
+                        idx = this.floor_idx[((c ~mod* 4096) ~mod+ k) & 0xF_FFFF] as base.u32
+                        mant = VORBIS_FLOOR1_MANT[idx & 255]
+                        shc = (VORBIS_FLOOR1_SHIFT[idx & 255] as base.u32) + 32768
+                    }
+                    this.wide.mul!(a: r, b: mant)
+                    len = this.wide_bit_length(hi: this.wide.hi, lo: this.wide.lo)
+                    // The floor value is mant 2^-(62 + shc - 32768); u is
+                    // offset by 64 to stay unsigned.
+                    u = (len ~mod+ 32832) ~mod- shc
+                    if (this.chan_silent[c & 255] <> 0) or (u > top) {
+                        top = u
+                    }
+                    this.chan_silent[c & 255] = 0
+                }
+                k ~mod+= 1
+            }
+        }
+        // |X| < 2^(u - 62 - scale_e), and |X| >= 2^(u - 63 - scale_e) at its
+        // peak, so this rejects exactly the spectra reaching 2^LIMIT.
+        if (this.chan_silent[c & 255] == 0) and (top > ((this.scale_e + 126) + SPECTRUM_LIMIT_LOG2)) {
+            return "#unsupported Vorbis spectrum range"
+        }
+        this.chan_u[c & 255] = top
+        c ~mod+= 1
+    }
+    return ok
+}
+
+// Fill spec with channel c's spectrum in block floating point and return its
+// fraction bits: X = spec * 2^-fraction.
+pri func decoder.fill_spectrum!(c: base.u32[..= 255], n2: base.u32[..= 4096]) base.u32 {
+    var k     : base.u32
+    var r     : base.u64
+    var idx   : base.u32
+    var shift : base.u32
+    var mant  : base.u64
+    var shc   : base.u32
+
+    // chan_u is u + 64; X = R F 2^-(62 + s) 2^-E, with s = shc - 32768, is
+    // rounded to R F 2^(62 - u - s), so its fraction bits are 124 + E - u.
+    while (k < args.n2) and (k < 4096) {
+        r = this.resid[((args.c ~mod* 4096) ~mod+ k) & 0xF_FFFF]
+        this.spec[k & 4095] = 0
+        if r <> 0 {
+            if this.chan_f0[args.c] <> 0 {
+                mant = this.f0_mant[((args.c ~mod* 4096) ~mod+ k) & 0xF_FFFF]
+                shc = this.f0_shc[((args.c ~mod* 4096) ~mod+ k) & 0xF_FFFF] as base.u32
+            } else {
+                idx = this.floor_idx[((args.c ~mod* 4096) ~mod+ k) & 0xF_FFFF] as base.u32
+                mant = VORBIS_FLOOR1_MANT[idx & 255]
+                shc = (VORBIS_FLOOR1_SHIFT[idx & 255] as base.u32) + 32768
+            }
+            this.wide.mul!(a: r, b: mant)
+            // Divide by 2^(u + s - 62) (u + s >= bitlen >= 1).
+            shift = (this.chan_u[args.c] ~mod+ shc) ~mod- 32768
+            if shift > 126 {
+                this.wide.rescale!(right: (shift - 126) & 0xFFFF, left: 0)
+            } else {
+                this.wide.rescale!(right: 0, left: (126 - shift) & 0xFF)
+            }
+            this.spec[k & 4095] = this.wide.lo
+        }
+        k ~mod+= 1
+    }
+    return ((188 ~mod+ this.scale_e) ~mod- this.chan_u[args.c])
+}
+
+// Halve every FFT value, with rounding, until all magnitudes are below 2^61.
+pri func decoder.normalize!(n4: base.u32[..= 2048]) {
+    var peak   : base.u64
+    var k      : base.u32
+    var length : base.u32
+    var count  : base.u32
+    var half   : base.u64
+
+    while (k < args.n4) and (k < 2048) {
+        peak |= this.wide.magnitude(v: this.re[k & 2047]) | this.wide.magnitude(v: this.im[k & 2047])
+        k ~mod+= 1
+    }
+    length = this.wide.bit_length(v: peak)
+    if length > 61 {
+        count = (length ~mod- 61) & 3
+        half = (1 as base.u64) ~mod<< ((count ~mod- 1) & 3)
+        this.fraction_bits ~mod-= count
+        k = 0
+        while (k < args.n4) and (k < 2048) {
+            this.re[k & 2047] = this.util.sign_extend_rshift_u64(a: this.re[k & 2047] ~mod+ half, n: count & 3)
+            this.im[k & 2047] = this.util.sign_extend_rshift_u64(a: this.im[k & 2047] ~mod+ half, n: count & 3)
+            k ~mod+= 1
+        }
+    }
+}
+
+// The inverse MDCT of spec[0 .. m) into samples[0 .. 2m), m = 2^log_m.
+pri func decoder.transform!(log_m: base.u32[..= 12], fraction: base.u32) {
+    var m      : base.u32[..= 4096]
+    var n4     : base.u32[..= 2048]
+    var n8     : base.u32[..= 1024]
+    var rot    : base.u32
+    var k      : base.u32
+    var j      : base.u32
+    var e      : base.u32
+    var o      : base.u32
+    var size   : base.u32
+    var half   : base.u32
+    var stride : base.u32
+    var phase  : base.u32
+    var first_shift : base.u32[..= 64]
+    var peak   : base.u64
+    var a      : base.u64
+    var b      : base.u64
+    var c      : base.u64
+    var s      : base.u64
+    var tr     : base.u64
+    var ti     : base.u64
+    var er     : base.u64
+    var ei     : base.u64
+
+    m = (1 as base.u32) << args.log_m
+    n4 = m >> 1
+    n8 = m >> 2
+    rot = (4096 as base.u32) >> args.log_m
+    while (k < m) and (k < 4096) {
+        peak |= this.wide.magnitude(v: this.spec[k & 4095])
+        k ~mod+= 1
+    }
+    first_shift = this.wide.bit_length(v: peak).min(no_more_than: 62) + 2
+    this.fraction_bits = (args.fraction ~mod+ 62) ~mod- first_shift
+
+    // Pre-rotation into bit-reversed order: z[k] = (X[m-1-2k] + iX[2k]) w[k],
+    // w[k] = exp(i pi (8k + 1)/(8m)).
+    k = 0
+    while (k < n4) and (k < 2048) {
+        a = this.spec[((m ~mod- 1) ~mod- (2 * k)) & 4095]
+        b = this.spec[(2 * k) & 4095]
+        phase = ((8 * k) + 1) ~mod* rot
+        c = VORBIS_COS_Q62[phase & 16383]
+        s = VORBIS_COS_Q62[(16384 - (phase & 16383)) & 16383]
+        j = ((VORBIS_BIT_REVERSE[k & 2047] as base.u32) >> ((12 - args.log_m) & 15)) & 2047
+        this.re[j] = this.wide.mul_shift(a: a, b: c, shift: first_shift) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: first_shift)
+        this.im[j] = this.wide.mul_shift(a: a, b: s, shift: first_shift) ~mod+
+                this.wide.mul_shift(a: b, b: c, shift: first_shift)
+        k ~mod+= 1
+    }
+
+    // Radix-2 inverse FFT; exp(2 pi i j/size) has phase j * 65536/size.
+    size = 2
+    stride = 32768
+    while (size <= n4) and (stride > 0) {
+        this.normalize!(n4: n4)
+        half = size >> 1
+        j = 0
+        while (j < half) and (j < 1024) {
+            phase = j ~mod* stride
+            c = this.cos_q62(phase: phase)
+            s = this.cos_q62(phase: phase ~mod+ 49152)
+            e = j
+            while (e < n4) and (e < 2048) {
+                o = (e ~mod+ half) & 2047
+                a = this.re[o]
+                b = this.im[o]
+                tr = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                        this.wide.mul_shift(a: b, b: s, shift: 62)
+                ti = this.wide.mul_shift(a: a, b: s, shift: 62) ~mod+
+                        this.wide.mul_shift(a: b, b: c, shift: 62)
+                er = this.re[e & 2047]
+                ei = this.im[e & 2047]
+                this.re[e & 2047] = er ~mod+ tr
+                this.im[e & 2047] = ei ~mod+ ti
+                this.re[o] = er ~mod- tr
+                this.im[o] = ei ~mod- ti
+                e ~mod+= size
+            }
+            j ~mod+= 1
+        }
+        size ~mod<<= 1
+        stride >>= 1
+    }
+    this.normalize!(n4: n4)
+
+    // Post-rotation writes the middle half; the IMDCT symmetries give the
+    // outer quarters.
+    k = 0
+    while (k < n8) and (k < 1024) {
+        j = ((n8 ~mod- 1) ~mod- k) & 2047
+        phase = ((8 * j) + 1) ~mod* rot
+        c = VORBIS_COS_Q62[phase & 16383]
+        s = VORBIS_COS_Q62[(16384 - (phase & 16383)) & 16383]
+        a = this.re[j]
+        b = this.im[j]
+        this.samples[(n4 + (2 * j)) & 8191] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        tr = ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+
+        o = (n8 + k) & 2047
+        phase = ((8 * o) + 1) ~mod* rot
+        c = VORBIS_COS_Q62[phase & 16383]
+        s = VORBIS_COS_Q62[(16384 - (phase & 16383)) & 16383]
+        a = this.re[o]
+        b = this.im[o]
+        this.samples[(n4 + (2 * o)) & 8191] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        this.samples[(n4 + ((2 * j) + 1)) & 8191] =
+                ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+        this.samples[(n4 + ((2 * o) + 1)) & 8191] = tr
+        k ~mod+= 1
+    }
+    k = 0
+    while (k < n4) and (k < 2048) {
+        this.samples[k & 8191] = (0 as base.u64) ~mod- this.samples[((m ~mod- 1) ~mod- k) & 8191]
+        this.samples[(((2 * m) ~mod- 1) ~mod- k) & 8191] = this.samples[(m + k) & 8191]
+        k ~mod+= 1
+    }
+}
+
+// Add sample * 2^-fraction * weight * 2^-62 to (acc_hi, acc_lo) as a Q95
+// value (80 fraction bits of a 16-bit step).
+pri func decoder.accumulate!(sample: base.u64, fraction: base.u32, weight: base.u64) {
+    var lo : base.u64
+
+    if (args.sample == 0) or (args.weight == 0) {
+        return nothing
+    }
+    this.wide.mul!(a: args.sample, b: args.weight)
+    if args.fraction > 33 {
+        this.wide.rescale!(right: args.fraction - 33, left: 0)
+    } else {
+        this.wide.rescale!(right: 0, left: 33 - args.fraction)
+    }
+    lo = this.acc_lo ~mod+ this.wide.lo
+    this.acc_hi = this.acc_hi ~mod+ this.wide.hi
+    if lo < this.acc_lo {
+        this.acc_hi ~mod+= 1
+    }
+    this.acc_lo = lo
+}
+
+// The S16 value of the Q95 accumulator: nearest, ties to even, saturated.
+pri func decoder.round_s16() base.u16 {
+    var i    : base.u64
+    var frac : base.u64
+
+    i = this.util.sign_extend_rshift_u64(a: this.acc_hi, n: 16)
+    frac = this.acc_hi & 0xFFFF
+    if (frac > 0x8000) or ((frac == 0x8000) and ((this.acc_lo <> 0) or ((i & 1) <> 0))) {
+        i ~mod+= 1
+    }
+    if (i ~mod+ 0x8000) <= 0xFFFF {
+        return (i & 0xFFFF) as base.u16
+    } else if (i >> 63) <> 0 {
+        return 0x8000
+    }
+    return 0x7FFF
+}
+
+// Synthesise the decoded packet: per channel, the transform, the output
+// between the previous and current block centres, and the stored right half.
+pri func decoder.synthesize!(dst: slice base.u8) {
+    var c        : base.u32
+    var n2       : base.u32[..= 4096]
+    var pn2      : base.u32[..= 4096]
+    var fraction : base.u32
+    var length   : base.u32
+    var lead     : base.u32
+    var slope    : base.u32
+    var j        : base.u32
+    var t        : base.u32
+    var ci       : base.u32
+    var pos      : base.u32
+    var at       : base.u64
+    var value    : base.u16
+    var silent   : base.bool
+    var psilent  : base.bool
+
+    n2 = ((1 as base.u32) << (this.block_log & 15)) >> 1
+    if n2 > 4096 {
+        return nothing
+    }
+    pn2 = ((1 as base.u32) << (this.prev_log & 15)) >> 1
+    if pn2 > 4096 {
+        return nothing
+    }
+    // Overlap length (half the smaller block) and the samples before it.
+    slope = pn2.min(no_more_than: n2)
+    lead = (pn2 >> 1) ~mod- (slope >> 1)
+    length = (pn2 >> 1) + (n2 >> 1)
+    this.frame_count = 0
+    if this.has_prev {
+        this.frame_count = length
+    }
+
+    while c < this.channel_count {
+        silent = (this.chan_silent[c & 255] <> 0) or (this.floor_unused[c & 255] <> 0)
+        fraction = 0
+        if not silent {
+            fraction = this.fill_spectrum!(c: c & 255, n2: n2)
+            this.transform!(log_m: this.block_log.max(no_less_than: 1) - 1, fraction: fraction)
+            fraction = this.fraction_bits
+        }
+        if this.has_prev {
+            psilent = this.prev_silent[c & 255] <> 0
+            pos = c
+            if this.channel_count <= 8 {
+                pos = CHANNEL_OFFSETS[(((this.channel_count ~mod- 1) & 7) * 8) + (c & 7)] as base.u32
+            }
+            j = 0
+            while (j < length) and (j < 4096) {
+                this.acc_hi = 0
+                this.acc_lo = 0
+                ci = (j ~mod+ (n2 >> 1)) ~mod- (pn2 >> 1)
+                if j < lead {
+                    if not psilent {
+                        this.accumulate!(sample: this.prev_right[((c ~mod* 4096) ~mod+ j) & 0xF_FFFF],
+                                fraction: this.prev_frac[c & 255], weight: 0x4000_0000_0000_0000)
+                    }
+                } else if (j ~mod- lead) < slope {
+                    t = j ~mod- lead
+                    if not psilent {
+                        this.accumulate!(sample: this.prev_right[((c ~mod* 4096) ~mod+ j) & 0xF_FFFF],
+                                fraction: this.prev_frac[c & 255],
+                                weight: VORBIS_SLOPE_Q62[((slope ~mod- 32) ~mod+ ((slope ~mod- 1) ~mod- t)) & 8191])
+                    }
+                    if not silent {
+                        this.accumulate!(sample: this.samples[ci & 8191], fraction: fraction,
+                                weight: VORBIS_SLOPE_Q62[((slope ~mod- 32) ~mod+ t) & 8191])
+                    }
+                } else if not silent {
+                    this.accumulate!(sample: this.samples[ci & 8191], fraction: fraction,
+                            weight: 0x4000_0000_0000_0000)
+                }
+                value = this.round_s16()
+                at = ((((j as base.u64) * (this.channel_count as base.u64)) + (pos as base.u64)) * 2)
+                if (at < args.dst.length()) and ((at + 1) < args.dst.length()) {
+                    args.dst[at] = (value & 0xFF) as base.u8
+                    args.dst[at + 1] = (value >> 8) as base.u8
+                }
+                j ~mod+= 1
+            }
+        }
+        // Keep the right half for the next packet.
+        j = 0
+        while (j < n2) and (j < 4096) {
+            if silent {
+                this.prev_right[((c ~mod* 4096) ~mod+ j) & 0xF_FFFF] = 0
+            } else {
+                this.prev_right[((c ~mod* 4096) ~mod+ j) & 0xF_FFFF] = this.samples[(n2 + j) & 8191]
+            }
+            j ~mod+= 1
+        }
+        this.prev_frac[c & 255] = fraction
+        this.prev_silent[c & 255] = 0
+        if silent {
+            this.prev_silent[c & 255] = 1
+        }
+        c ~mod+= 1
+    }
+    this.prev_log = this.block_log
+    this.has_prev = true
+}

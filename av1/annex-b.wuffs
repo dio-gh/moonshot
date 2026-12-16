@@ -1,0 +1,388 @@
+// AV1 v1.0.0 Errata 1, Annex B. This adapter accepts one length-delimited
+// temporal unit at a time. It produces the same bounded packet format as
+// the WebM input, with explicit sizes on every OBU.
+pub struct annex_b_reader?(
+    expected : base.u64,
+    cursor : base.u64,
+    value : base.u64,
+    written : base.u64,
+    header_kind : base.u32,
+    header_layer : base.u32,
+    last_layer : base.u32,
+    layers : base.u32,
+    shown_layers : base.u32,
+    have_sequence : base.bool,
+    have_frame : base.bool,
+    unit_sequence : base.bool,
+    units_only : base.bool,
+    need_tiles : base.bool,
+) + (
+    obu : obu_reader,
+    sequence : sequence_header,
+)
+
+// Each read is confined to the enclosing element. Padded encodings are
+// legal, with at most eight bytes and a decoded value no larger than u32.
+pri func annex_b_reader.read_size!(src: roslice base.u8) base.status {
+    var shift : base.u32[..= 49]
+    var cursor : base.u64
+    var value : base.u64
+    var b : base.u32
+
+    cursor = this.cursor
+    while true {
+        if cursor >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        b = args.src[cursor] as base.u32
+        cursor ~sat+= 1
+        value |= ((b & 127) as base.u64) << shift
+        if b < 128 {
+            break
+        }
+        if shift > 42 {
+            return "#bad AV1 bitstream"
+        }
+        shift += 7
+    }
+    if value > 0xFFFF_FFFF {
+        return "#bad AV1 bitstream"
+    }
+    this.cursor = cursor
+    this.value = value
+    return ok
+}
+
+// Pass exactly the outer LEB128 prefix. This allows a streaming caller to
+// enforce its own memory ceiling before buffering the temporal unit.
+pub func annex_b_reader.begin_temporal_unit!(prefix: roslice base.u8) base.status {
+    var status : base.status
+    if this.expected <> 0 {
+        return base."#bad call sequence"
+    }
+    this.written = 0
+    this.cursor = 0
+    status = this.read_size!(src: args.prefix)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.cursor <> args.prefix.length()) or (this.value == 0) {
+        return "#bad AV1 bitstream"
+    }
+    this.expected = this.value
+    return ok
+}
+
+pub func annex_b_reader.temporal_unit_size() base.u64 {
+    return this.expected
+}
+
+pub func annex_b_reader.packet_size() base.u64 {
+    return this.written
+}
+
+// src excludes the temporal_unit_size prefix, and must be disjoint from
+// dst. A destination as large as src is always sufficient. For an unsized
+// OBU the new internal payload length cannot take more LEB128 bytes than
+// the removed outer length, which also included the header. Check every
+// enclosing size and OBU boundary before writing the first output byte.
+pub func annex_b_reader.unpack!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    this.units_only = false
+    status = this.unpack_common!(src: args.src, dst: args.dst)
+    return status
+}
+
+// For an individual length-delimited unit, validate the envelope without
+// assuming it starts a conforming coded video sequence. The caller must
+// establish dependencies and presentation order. Never continue a strict
+// ordering check with header state inherited from a fragment.
+pub func annex_b_reader.unpack_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    this.units_only = true
+    this.have_sequence = false
+    this.have_frame = false
+    status = this.unpack_common!(src: args.src, dst: args.dst)
+    return status
+}
+
+pri func annex_b_reader.unpack_common!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    if this.expected == 0 {
+        return base."#bad call sequence"
+    }
+    if args.src.length() < this.expected {
+        return "#truncated AV1 bitstream"
+    }
+    if args.src.length() > this.expected {
+        return "#bad AV1 bitstream"
+    }
+    this.expected = 0
+    status = this.unpack_frames!(src: args.src, dst: args.dst, emit: false)
+    if not status.is_ok() {
+        return status
+    }
+    if this.written > args.dst.length() {
+        return "#short AV1 output buffer"
+    }
+    status = this.unpack_frames!(src: args.src, dst: args.dst, emit: true)
+    return status
+}
+
+pri func annex_b_reader.unpack_frames!(src: roslice base.u8, dst: slice base.u8, emit: base.bool) base.status {
+    var status : base.status
+    var frame_end : base.u64
+    var start : base.u64
+    var end : base.u64
+    this.cursor = 0
+    this.written = 0
+    this.last_layer = 0
+    this.layers = 0
+    this.shown_layers = 0
+    this.unit_sequence = false
+    while this.cursor < args.src.length() {
+        status = this.read_size!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        // The first FU must contain a delimiter. A subsequent empty FU
+        // has no iterations of Annex B's frame_unit(sz) loop.
+        if (this.value == 0) and (this.written == 0) {
+            return "#bad AV1 bitstream"
+        }
+        frame_end = this.cursor ~sat+ this.value
+        if frame_end > args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        this.header_kind = 0
+        this.need_tiles = false
+        while this.cursor < frame_end {
+            if frame_end > args.src.length() {
+                return "#truncated AV1 bitstream"
+            }
+            status = this.read_size!(src: args.src[.. frame_end])
+            if not status.is_ok() {
+                return status
+            }
+            start = this.cursor
+            end = start ~sat+ this.value
+            if (start >= end) or (end > frame_end) or (end > args.src.length()) {
+                return "#truncated AV1 bitstream"
+            }
+            status = this.unpack_obu!(src: args.src[start .. end], dst: args.dst, emit: args.emit)
+            if not status.is_ok() {
+                return status
+            }
+            this.cursor = end
+        }
+        if this.need_tiles {
+            return "#bad AV1 bitstream"
+        }
+    }
+    if (not args.emit) and (not this.units_only) and ((this.layers == 0) or (this.layers <> this.shown_layers)) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+// Annex B frame boundaries and the related §7.5 ordering rules. Leave
+// actual frame and tile payload validation to the picture decoder.
+pri func annex_b_reader.check_order!(src: roslice base.u8) base.status {
+    var status : base.status
+    var kind : base.u32
+    var layer : base.u32
+    var bit : base.u32
+    var first : base.u8
+
+    if args.src.length() == 0 {
+        return "#bad AV1 bitstream"
+    }
+    kind = this.obu.kind
+    if ((kind == 2) and (this.written <> 0)) or ((kind <> 2) and (this.written == 0)) {
+        return "#bad AV1 bitstream"
+    }
+    if (args.src[0] & 4) <> 0 {
+        // Encode the extension-presence flag separately. An absent
+        // extension and an explicit base-layer extension are distinct.
+        layer = 256 | this.obu.extension
+        // Errata 1 §6.4.1 forbids extensions after an unlayered
+        // sequence header until the next sequence header. A delimiter
+        // in a scalable sequence still participates in §7.5 ordering.
+        if (kind == 8) or
+                ((kind <> 1) and this.have_sequence and (this.sequence.selected == 0)) or
+                ((layer & 24) < (this.last_layer & 24)) or
+                ((this.last_layer <> 0) and ((layer & 24) == (this.last_layer & 24)) and
+                (layer <> this.last_layer)) {
+            return "#bad AV1 bitstream"
+        }
+        this.last_layer = layer
+    }
+    if kind == 1 {
+        // It is the first sequence header in this TU that must precede
+        // its first frame. Repeated headers can occur later in that TU.
+        if (this.layers <> 0) and (not this.unit_sequence) {
+            return "#bad AV1 bitstream"
+        }
+        if this.obu.start >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        // The envelope sees every layer. Parse the first signaled point
+        // only to distinguish unlayered sequences from those requiring
+        // extension headers. A base-only point need not be advertised.
+        // The packet reader selects the caller's actual operating point.
+        this.sequence.requested = 1
+        status = this.sequence.parse!(src: args.src[this.obu.start ..])
+        if not status.is_ok() {
+            return status
+        }
+        // An extended preamble with nonzero IDs is an enhancement
+        // layer under §7.5. Its frames would need extensions, which
+        // §6.4.1 forbids for the following unlayered stream.
+        if (this.sequence.selected == 0) and ((this.last_layer & 0xF8) <> 0) {
+            return "#bad AV1 bitstream"
+        }
+        this.unit_sequence = true
+        this.have_sequence = true
+    } else if kind == 2 {
+        if this.obu.start <> this.obu.end {
+            return "#bad AV1 bitstream"
+        }
+    } else if (kind == 3) or (kind == 6) {
+        if (not this.have_sequence) or (this.header_kind <> 0) or
+                ((this.sequence.selected <> 0) and (layer == 0)) {
+            return "#bad AV1 bitstream"
+        }
+        if this.obu.start >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        first = args.src[this.obu.start]
+        if (not this.have_frame) and (this.sequence.reduced == 0) and
+                (((first & 0xF0) <> 0x10) or ((layer & 0xE0) <> 0)) {
+            return "#bad AV1 bitstream"
+        }
+        this.have_frame = true
+        this.header_kind = kind
+        this.header_layer = layer
+        // §7.5. One shown frame per coded spatial layer. At the start
+        // of a regular header bit 7 is show_existing_frame. Otherwise
+        // bit 4 is show_frame. Reduced still pictures are always shown.
+        bit = (1 as base.u32) << ((layer >> 3) & 3)
+        this.layers |= bit
+        if ((this.shown_layers & bit) <> 0) and
+                ((layer <> 0) or (this.sequence.reduced <> 0) or ((first & 0x90) <> 0)) {
+            return "#bad AV1 bitstream"
+        }
+        if (this.sequence.reduced <> 0) or ((first & 0x90) <> 0) {
+            this.shown_layers |= bit
+        }
+        if (this.sequence.reduced == 0) and ((first & 0x80) <> 0) {
+            if kind == 6 {
+                return "#bad AV1 bitstream"
+            }
+            this.header_kind = 4  // show_existing_frame cannot be followed by tiles.
+        } else {
+            this.need_tiles = kind == 3
+        }
+    } else if (kind == 4) or (kind == 7) {
+        // A tile group or redundant header belongs to the standalone
+        // frame header in this frame unit. Never join across boundaries.
+        if (this.header_kind <> 3) or (layer <> this.header_layer) {
+            return "#bad AV1 bitstream"
+        }
+        if kind == 4 {
+            this.need_tiles = false
+        }
+    }
+    return ok
+}
+
+pri func annex_b_reader.unpack_obu!(src: roslice base.u8, dst: slice base.u8, emit: base.bool) base.status {
+    var status : base.status
+    var header : base.u8
+    var cursor : base.u64
+    var payload : base.u64
+    var size : base.u64
+    var remaining : base.u64
+    var encoded : base.u8
+
+    this.obu.packet_bounded = true
+    this.obu.end = 0
+    status = this.obu.next!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    // When both sizes are present they must agree exactly.
+    if (this.obu.end <> args.src.length()) or (args.src.length() == 0) {
+        return "#bad AV1 bitstream"
+    }
+    header = args.src[0]
+    if (not args.emit) and this.units_only {
+        // Do not join tiles to a header from a different frame unit.
+        if (this.obu.kind == 3) or (this.obu.kind == 6) {
+            if this.header_kind <> 0 {
+                return "#bad AV1 bitstream"
+            }
+            this.header_kind = this.obu.kind
+        } else if (this.obu.kind == 4) or (this.obu.kind == 7) {
+            if this.header_kind <> 3 {
+                return "#bad AV1 bitstream"
+            }
+        }
+    } else if not args.emit {
+        status = this.check_order!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    cursor = this.written
+    if (header & 2) <> 0 {
+        // Preserve existing explicit LEB128s, including padded ones.
+        payload = 0
+    } else {
+        payload = this.obu.start
+        if (payload < 1) or (payload > 2) or (payload > args.src.length()) {
+            return "#bad AV1 bitstream"
+        }
+        size = args.src.length() ~sat- payload
+        if args.emit {
+            if cursor >= args.dst.length() {
+                return "#short AV1 output buffer"
+            }
+            args.dst[cursor] = header | 2
+            if payload == 2 {
+                if ((cursor ~sat+ 1) >= args.dst.length()) or (args.src.length() < 2) {
+                    return "#short AV1 output buffer"
+                }
+                args.dst[cursor ~sat+ 1] = args.src[1]
+            }
+        }
+        cursor ~sat+= payload
+        while true {
+            encoded = (size & 127) as base.u8
+            size >>= 7
+            if size <> 0 {
+                encoded |= 128
+            }
+            if args.emit {
+                if cursor >= args.dst.length() {
+                    return "#short AV1 output buffer"
+                }
+                args.dst[cursor] = encoded
+            }
+            cursor ~sat+= 1
+            if size == 0 {
+                break
+            }
+        }
+    }
+    remaining = args.src.length() ~sat- payload
+    if args.emit {
+        if (payload > args.src.length()) or (cursor > args.dst.length()) or
+                (remaining > (args.dst.length() ~sat- cursor)) {
+            return "#short AV1 output buffer"
+        }
+        args.dst[cursor ..].copy_from_slice!(s: args.src[payload ..])
+    }
+    this.written = cursor ~sat+ remaining
+    return ok
+}

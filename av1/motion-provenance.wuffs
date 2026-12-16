@@ -1,0 +1,145 @@
+// AV1 v1.0.0 Errata 1 §§7.9 and 7.19. Track the coverage of the
+// zero-valued motion fields reconstructed by the bounded inter-copy path.
+
+pri const MOTION_UNKNOWN       : base.u32 = 0
+pri const MOTION_EMPTY         : base.u32 = 1
+pri const MOTION_COMPLETE_ZERO : base.u32 = 2
+pri const MOTION_PARTIAL_ZERO  : base.u32 = 3
+
+// LAST, BWDREF, ALTREF2, ALTREF and LAST2, with zero-based reference names.
+pri const MOTION_PROJECTION_REFS : roarray[5] base.u32[..= 6] = [0, 4, 5, 6, 1]
+
+pri struct motion_provenance?(
+        projected : base.u32[..= 3],
+        current   : base.u32[..= 3],
+) + (
+        coverage          : array[8] base.u32,
+        saved_altref_hint : array[8] base.u32,
+)
+
+pri func motion_provenance.invalidate!(mask: base.u32) {
+    var slot : base.u32[..= 8]
+
+    while slot < 8 {
+        if (args.mask & ((1 as base.u32) << slot)) <> 0 {
+            this.coverage[slot] = MOTION_UNKNOWN
+        }
+        slot += 1
+    }
+}
+
+pri func motion_provenance.publish!(mask: base.u32, altref_hint: base.u32) {
+    var slot : base.u32[..= 8]
+
+    while slot < 8 {
+        if (args.mask & ((1 as base.u32) << slot)) <> 0 {
+            this.coverage[slot] = this.current
+            this.saved_altref_hint[slot] = args.altref_hint
+        }
+        slot += 1
+    }
+}
+
+// Stage against the pre-refresh reference map, after reference and frame
+// geometry syntax have been validated. Zero vectors never move samples
+// between positions. A complete zero source overwrites all positions.
+pri func frame_prefix.prove_temporal_motion!() {
+    var pass          : base.u32[..= 5]
+    var source        : base.u32[..= 6]
+    var slot          : base.u32[..= 7]
+    var resolved_slot : base.u32
+    var remaining     : base.u32[..= 2]
+    var width         : base.u32[..= 65536]
+    var height        : base.u32[..= 65536]
+    var distance      : base.i32
+    var coverage      : base.u32[..= 3]
+
+    this.motion_proof.projected = MOTION_EMPTY
+    if this.ref_frame_mvs == 0 {
+        return nothing
+    }
+    // The limit counts only valid inter sources after LAST. BWDREF and
+    // ALTREF2 are both tried before checking the remaining budget.
+    remaining = 2
+    while pass < 5 {
+        source = MOTION_PROJECTION_REFS[pass]
+        pass += 1
+        if (pass >= 4) and (remaining == 0) {
+            break
+        }
+        if (this.intra_refs & ((1 as base.u32) << source)) <> 0 {
+            continue
+        }
+        distance = this.refs.relative_distance(a: this.reference_hints[source], b: this.hint)
+        if (pass >= 2) and (pass <= 4) and (distance <= (0 as base.i32)) {
+            continue
+        }
+        resolved_slot = this.refs.reference_slot(reference: source)
+        if resolved_slot >= 8 {
+            this.motion_proof.projected = MOTION_UNKNOWN
+            return nothing
+        }
+        slot = resolved_slot & 7
+        width = this.slot_coded_widths[slot].min(no_more_than: 65536)
+        height = this.refs.slot_height(slot: slot).min(no_more_than: 65536)
+        if (((width + 7) >> 3) <> ((this.frame.width + 7) >> 3)) or
+                (((height + 7) >> 3) <> ((this.frame.height + 7) >> 3)) {
+            continue
+        }
+        coverage = this.motion_proof.coverage[slot] & 3
+        if pass == 1 {
+            if (coverage <> MOTION_UNKNOWN) and
+                    (this.motion_proof.saved_altref_hint[slot] == this.reference_hints[3]) {
+                continue
+            }
+        } else {
+            remaining ~sat-= 1
+        }
+        if (distance < -31) or (distance > (31 as base.i32)) {
+            continue
+        }
+        if (coverage == MOTION_COMPLETE_ZERO) or (coverage == MOTION_UNKNOWN) {
+            this.motion_proof.projected = coverage
+        } else if (coverage == MOTION_PARTIAL_ZERO) and (this.motion_proof.projected == MOTION_EMPTY) {
+            this.motion_proof.projected = MOTION_PARTIAL_ZERO
+        }
+    }
+}
+
+// All blocks in a successful tile copy cover the 8x8 field, have zero
+// MVs, and use the same reference or the signaled skip-mode pair. The
+// later eligible past reference wins when both references are past.
+pri func frame_prefix.record_copy_motion_tile!(ref: base.u32[..= 7]) base.status {
+    var ref_index : base.u32[..= 6]
+    var distance  : base.i32
+    var coverage  : base.u32[..= 2]
+
+    if this.skip_present <> 0 {
+        if (this.skip_first >= 7) or (this.skip_second >= 7) {
+            return "#bad AV1 bitstream"
+        }
+        ref_index = this.skip_second.min(no_more_than: 6)
+        // Test the reference-to-current direction when selecting the
+        // stored MV. At exactly half the hint range, both directions
+        // are negative, so the selected MV can fail projection below.
+        if this.refs.relative_distance(a: this.reference_hints[ref_index], b: this.hint) >= (0 as base.i32) {
+            ref_index = this.skip_first.min(no_more_than: 6)
+        }
+    } else {
+        if args.ref == 0 {
+            return "#bad AV1 bitstream"
+        }
+        ref_index = args.ref ~sat- 1
+    }
+    distance = this.refs.relative_distance(a: this.hint, b: this.reference_hints[ref_index])
+    coverage = MOTION_EMPTY
+    if (distance > (0 as base.i32)) and (distance <= (31 as base.i32)) {
+        coverage = MOTION_COMPLETE_ZERO
+    }
+    if this.motion_proof.current == MOTION_UNKNOWN {
+        this.motion_proof.current = coverage
+    } else if this.motion_proof.current <> coverage {
+        this.motion_proof.current = MOTION_PARTIAL_ZERO
+    }
+    return ok
+}

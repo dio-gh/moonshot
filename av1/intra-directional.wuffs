@@ -1,0 +1,386 @@
+// AV1 v1.0.0 Errata 1, Â§Â§7.11.2.4 and 7.11.2.7â€“12. The caller collects
+// available tile boundaries and places the shared corner before the samples.
+
+pri struct directional_intra?() + (
+    samples : color_samples,
+)
+
+pri const DIRECTIONAL_DERIVATIVE : roarray[90] base.u16 = [
+    0, 0, 0, 1023, 0, 0, 547, 0, 0, 372, 0, 0, 0, 0, 273, 0, 0, 215,
+    0, 0, 178, 0, 0, 151, 0, 0, 132, 0, 0, 116, 0, 0, 102, 0, 0, 0,
+    90, 0, 0, 80, 0, 0, 71, 0, 0, 64, 0, 0, 57, 0, 0, 51, 0, 0, 45,
+    0, 0, 0, 40, 0, 0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19,
+    0, 0, 15, 0, 0, 0, 0, 11, 0, 0, 7, 0, 0, 3, 0, 0,
+]
+
+// Delta is the absolute distance from the angle parallel to this edge.
+pri func directional_intra.edge_strength(width: base.u32, height: base.u32,
+        smooth: base.bool, delta: base.u32) base.u32[..= 3] {
+    var extent : base.u32
+
+    extent = args.width ~sat+ args.height
+    if args.smooth {
+        if extent <= 8 {
+            if args.delta >= 64 {
+                return 2
+            }
+            if args.delta >= 40 {
+                return 1
+            }
+            return 0
+        } else if extent <= 16 {
+            if args.delta >= 48 {
+                return 2
+            }
+            if args.delta >= 20 {
+                return 1
+            }
+            return 0
+        } else if (extent > 24) or (args.delta >= 4) {
+            return 3
+        }
+        return 0
+    }
+    if extent > 32 {
+        return 3
+    } else if extent > 16 {
+        if args.delta >= 32 {
+            return 3
+        }
+        if extent > 24 {
+            if args.delta >= 4 {
+                return 2
+            }
+            return 1
+        }
+        if args.delta >= 16 {
+            return 2
+        }
+        if args.delta >= 8 {
+            return 1
+        }
+    } else if (args.delta >= 56) or ((extent > 8) and (args.delta >= 40)) {
+        return 1
+    }
+    return 0
+}
+
+pri func directional_intra.edge_upsample(width: base.u32, height: base.u32,
+        smooth: base.bool, delta: base.u32) base.bool {
+    var extent : base.u32
+
+    extent = args.width ~sat+ args.height
+    return (args.delta > 0) and (args.delta < 40) and
+            ((extent <= 8) or ((extent <= 16) and (not args.smooth)))
+}
+
+pri func directional_intra.filter_corner(corner: base.u8, above: base.u8, left: base.u8) base.u8 {
+    return (this.filter_corner_depth(corner: args.corner as base.u16, above: args.above as base.u16,
+            left: args.left as base.u16) & 255) as base.u8
+}
+
+pri func directional_intra.filter_corner_depth(corner: base.u16, above: base.u16,
+        left: base.u16) base.u16 {
+    var sum : base.u32
+
+    sum = ((5 * (args.above as base.u32)) + (6 * (args.corner as base.u32))) +
+            (5 * (args.left as base.u32))
+    sum = (sum + 8) >> 4
+    return sum.min(no_more_than: this.samples.high_mask() as base.u32) as base.u16
+}
+
+// src contains a corner and 1â€¦128 samples, including any repeated samples
+// at a clipped boundary. filter_length counts the corner and the samples
+// eligible for filtering. dst may alias src. On failure dst is unchanged.
+pri func directional_intra.prepare_edge!(dst: slice base.u8, src: roslice base.u8,
+        filter_length: base.u32, strength: base.u32, upsample: base.bool) base.status {
+    var status : base.status
+    status = this.prepare_edge_depth!(dst: args.dst, src: args.src, filter_length: args.filter_length,
+            strength: args.strength, upsample: args.upsample, byte_shift: 0)
+    return status
+}
+
+pri func directional_intra.prepare_edge_depth!(dst: slice base.u8, src: roslice base.u8,
+        filter_length: base.u32, strength: base.u32, upsample: base.bool, byte_shift: base.u32[..= 1]) base.status {
+    var edge : array[129] base.u16
+    var prepared : array[257] base.u16
+    var source_count : base.u64
+    var count : base.u64[..= 129]
+    var length : base.u64[..= 257]
+    var i : base.u32[..= 257]
+
+    source_count = args.src.length() >> args.byte_shift
+    if (source_count < 2) or (source_count > 129) or (args.strength > 3) or
+            (args.filter_length == 0) or ((args.filter_length as base.u64) > source_count) {
+        return base."#bad argument"
+    }
+    count = source_count
+    length = count
+    if args.upsample {
+        length = 1 + (2 * (count ~sat- 1))
+    }
+    if length > (args.dst.length() >> args.byte_shift) {
+        return base."#bad argument"
+    }
+    while (i < 129) and ((i as base.u64) < count) {
+        edge[i] = this.samples.read(src: args.src, position: i as base.u64, byte_shift: args.byte_shift)
+        i += 1
+    }
+    this.prepare_samples!(dst: prepared[..] as ptr array[257] base.u16, src: edge[..] as ptr array[129] base.u16,
+            last: (count ~sat- 1) as base.u32, filter_end: args.filter_length.min(no_more_than: 129) ~sat- 1,
+            strength: args.strength & 3, upsample: args.upsample, byte_shift: args.byte_shift)
+    i = 0
+    while (i < 257) and ((i as base.u64) < length) {
+        this.samples.write!(dst: args.dst, position: i as base.u64, byte_shift: args.byte_shift, pixel: prepared[i])
+        i += 1
+    }
+    return ok
+}
+
+// Keep prepared edges in samples at every bit depth. The caller supplies
+// separate arrays. Filter the original samples before inserting half steps.
+pri func directional_intra.prepare_samples!(dst: ptr array[257] base.u16, src: ptr array[129] base.u16,
+        last: base.u32[..= 128], filter_end: base.u32[..= 128], strength: base.u32[..= 3],
+        upsample: base.bool, byte_shift: base.u32[..= 1]) {
+    var i : base.u32[..= 129]
+    var j : base.u32[..= 256]
+    var next : base.u32
+    var prev : base.u32
+    var center : base.u32[..= 65535]
+    var sides : base.u32[..= 131070]
+    var sum : base.u32
+    var scale : base.u32[..= 2]
+    var limit : base.u32[..= 4095]
+
+    scale = 1
+    if args.upsample {
+        scale = 2
+    }
+    args.dst[0] = args.src[0]
+    i = 1
+    if args.strength > 0 {
+        while (i <= 128) and (i <= args.filter_end),
+                inv i >= 1, {
+            center = args.src[i] as base.u32
+            next = i + 1
+            sides = (args.src[i - 1] as base.u32) + (args.src[next.min(no_more_than: args.filter_end)] as base.u32)
+            if args.strength == 1 {
+                sum = (4 * sides) + (8 * center)
+            } else if args.strength == 2 {
+                sum = (5 * sides) + (6 * center)
+            } else {
+                next = i + 2
+                sum = (4 * (sides + center)) + (2 * ((args.src[i ~sat- 2] as base.u32) +
+                        (args.src[next.min(no_more_than: args.filter_end)] as base.u32)))
+            }
+            args.dst[i * scale] = (((sum + 8) >> 4) & 4095) as base.u16
+            i += 1
+        }
+    }
+    while (i <= 128) and (i <= args.last) {
+        args.dst[i * scale] = args.src[i]
+        i += 1
+    }
+    if args.upsample {
+        limit = this.samples.max_sample(byte_shift: args.byte_shift) as base.u32
+        i = 1
+        while (i <= 128) and (i <= args.last),
+                inv i >= 1, {
+            j = i << 1
+            next = i + 1
+            prev = args.dst[(i ~sat- 2) << 1] as base.u32
+            next = args.dst[next.min(no_more_than: args.last) << 1] as base.u32
+            sum = (9 * ((args.dst[j - 2] as base.u32) + (args.dst[j] as base.u32))) + 8
+            sum ~sat-= prev + next
+            sum >>= 4
+            args.dst[j - 1] = sum.min(no_more_than: limit) as base.u16
+            i += 1
+        }
+    }
+}
+
+// Projections to the left form a row prefix. The remaining columns project
+// onto the top edge with one common fraction. Positions include the corner
+// and six fractional bits. In zone 2 the signed projection is biased by
+// 65536 (larger than 64 times any derivative), preserving every low bit.
+pri func directional_intra.predict_row!(dst: ptr array[64] base.u16, row: base.u32[..= 63],
+        width: base.u32[..= 64], angle: base.u32[..= 212], above: ptr array[257] base.u16,
+        left: ptr array[257] base.u16, last_above: base.u32[..= 256], last_left: base.u32[..= 256],
+        upsample_above: base.bool, upsample_left: base.bool) {
+    var i : base.u32[..= 64]
+    var end_left : base.u32
+    var dx : base.u32[..= 1023]
+    var dy : base.u32[..= 1023]
+    var sx : base.u32[..= 2]
+    var sy : base.u32[..= 2]
+    var projection : base.u32[..= 65472]
+    var pos : base.u32
+    var index : base.u32
+    var next : base.u32
+    var fraction : base.u32[..= 31]
+    var sum : base.u32
+
+    // At 45 and 135 degrees every projection lands exactly on a
+    // prepared sample. The 135-degree row crosses the shared corner.
+    // Keep the general clamped path for short or upsampled edges.
+    if (args.angle == 45) and (not args.upsample_above) and
+            ((args.row + args.width + 1) <= args.last_above) {
+        while (i < 64) and (i < args.width) {
+            args.dst[i] = args.above[args.row + i + 2] & 4095
+            i += 1
+        }
+    } else if (args.angle == 135) and (not args.upsample_above) and (not args.upsample_left) and
+            (args.row <= args.last_left) and (args.width <= args.last_above) {
+        while (i < 64) and (i < args.width) and (i < args.row) {
+            args.dst[i] = args.left[args.row ~sat- i] & 4095
+            i += 1
+        }
+        while (i < 64) and (i < args.width) {
+            args.dst[i] = args.above[i ~sat- args.row] & 4095
+            i += 1
+        }
+    } else {
+        sx = 1
+        sy = 1
+        if args.upsample_above {
+            sx = 2
+        }
+        if args.upsample_left {
+            sy = 2
+        }
+        if args.angle <= 90 {
+            if args.angle < 90 {
+                dx = (DIRECTIONAL_DERIVATIVE[args.angle] as base.u32) & 1023
+            }
+            pos = (64 + ((args.row + 1) * dx)) * sx
+        } else {
+            if args.angle >= 180 {
+                end_left = args.width
+                if args.angle > 180 {
+                    dy = (DIRECTIONAL_DERIVATIVE[270 - args.angle] as base.u32) & 1023
+                }
+            } else {
+                dx = (DIRECTIONAL_DERIVATIVE[180 - args.angle] as base.u32) & 1023
+                dy = (DIRECTIONAL_DERIVATIVE[args.angle - 90] as base.u32) & 1023
+                projection = (args.row + 1) * dx
+                end_left = (projection ~sat- 1) >> 6
+            }
+            while (i < 64) and (i < args.width) and (i < end_left) {
+                if args.angle >= 180 {
+                    pos = (((args.row + 1) << 6) + ((i + 1) * dy)) * sy
+                    index = pos >> 6
+                } else {
+                    pos = ((65536 + ((args.row + 1) << 6)) - ((i + 1) * dy)) * sy
+                    index = (pos >> 6) ~sat- (1024 * sy)
+                }
+                fraction = (pos >> 1) & 31
+                index = index.min(no_more_than: args.last_left)
+                next = index + 1
+                sum = ((args.left[index] as base.u32) * (32 - fraction)) +
+                        ((args.left[next.min(no_more_than: args.last_left)] as base.u32) * fraction)
+                args.dst[i] = (((sum + 16) >> 5) & 4095) as base.u16
+                i += 1
+            }
+            pos = (((i + 1) << 6) ~sat- projection) * sx
+        }
+        fraction = (pos >> 1) & 31
+        index = pos >> 6
+        while (i < 64) and (i < args.width) {
+            next = index ~mod+ 1
+            sum = ((args.above[index.min(no_more_than: args.last_above)] as base.u32) * (32 - fraction)) +
+                    ((args.above[next.min(no_more_than: args.last_above)] as base.u32) * fraction)
+            args.dst[i] = (((sum + 16) >> 5) & 4095) as base.u16
+            index ~mod+= sx
+            i += 1
+        }
+    }
+}
+
+// The prepared edges have their logical -1 (or -2) coordinate at index 0.
+// The samples for all three directional zones use the same five-bit blend.
+pri func directional_intra.sample(above: roslice base.u8, left: roslice base.u8,
+        row: base.u32, column: base.u32, angle: base.u32, upsample_above: base.bool,
+        upsample_left: base.bool) base.u8 {
+    return (this.sample_depth(above: args.above, left: args.left, row: args.row,
+            column: args.column, angle: args.angle, upsample_above: args.upsample_above,
+            upsample_left: args.upsample_left, byte_shift: 0) & 255) as base.u8
+}
+
+pri func directional_intra.sample_depth(above: roslice base.u8, left: roslice base.u8,
+        row: base.u32, column: base.u32, angle: base.u32, upsample_above: base.bool,
+        upsample_left: base.bool, byte_shift: base.u32[..= 1]) base.u16 {
+    var dx : base.u32[..= 1023]
+    var dy : base.u32[..= 1023]
+    var scale_above : base.u32[..= 2]
+    var scale_left : base.u32[..= 2]
+    var position : base.u32
+    var base_index : base.u32
+    var origin : base.u32
+
+    if (args.angle == 0) or (args.angle >= 270) or (args.row >= 64) or (args.column >= 64) {
+        return (this.samples.max_sample(byte_shift: args.byte_shift) >> 1) + 1
+    }
+    scale_above = 1
+    scale_left = 1
+    if args.upsample_above {
+        scale_above = 2
+    }
+    if args.upsample_left {
+        scale_left = 2
+    }
+    if args.angle <= 90 {
+        if args.angle < 90 {
+            dx = (DIRECTIONAL_DERIVATIVE[args.angle] as base.u32) & 1023
+        }
+        position = ((args.column << 6) + ((args.row + 1) * dx)) * scale_above
+        return this.blend(edge: args.above, index: (position >> 6) + scale_above,
+                fraction: (position >> 1) & 31, byte_shift: args.byte_shift)
+    }
+    if args.angle >= 180 {
+        if args.angle > 180 {
+            dy = (DIRECTIONAL_DERIVATIVE[270 - args.angle] as base.u32) & 1023
+        }
+        position = ((args.row << 6) + ((args.column + 1) * dy)) * scale_left
+        return this.blend(edge: args.left, index: (position >> 6) + scale_left,
+                fraction: (position >> 1) & 31, byte_shift: args.byte_shift)
+    }
+    dx = (DIRECTIONAL_DERIVATIVE[180 - args.angle] as base.u32) & 1023
+    dy = (DIRECTIONAL_DERIVATIVE[args.angle - 90] as base.u32) & 1023
+    // The bias accommodates the most negative possible projection. It is
+    // divisible by 64 so it does not change the fractional position.
+    position = ((65536 + (args.column << 6)) ~sat- ((args.row + 1) * dx)) * scale_above
+    origin = 1023 * scale_above
+    base_index = position >> 6
+    if base_index >= origin {
+        return this.blend(edge: args.above, index: base_index - origin, fraction: (position >> 1) & 31, byte_shift: args.byte_shift)
+    }
+    position = ((65536 + (args.row << 6)) ~sat- ((args.column + 1) * dy)) * scale_left
+    return this.blend(edge: args.left, index: (position >> 6) ~sat- (1023 * scale_left),
+            fraction: (position >> 1) & 31, byte_shift: args.byte_shift)
+}
+
+pri func directional_intra.blend(edge: roslice base.u8, index: base.u32,
+        fraction: base.u32[..= 31], byte_shift: base.u32[..= 1]) base.u16 {
+    var count : base.u64
+    var last : base.u64
+    var position : base.u64
+    var sum : base.u32
+
+    count = args.edge.length() >> args.byte_shift
+    if count == 0 {
+        return (this.samples.max_sample(byte_shift: args.byte_shift) >> 1) + 1
+    }
+    last = count - 1
+    position = args.index as base.u64
+    position = position.min(no_more_than: last)
+    if position >= count {
+        return (this.samples.max_sample(byte_shift: args.byte_shift) >> 1) + 1
+    }
+    if (position + 1) >= count {
+        return this.samples.read(src: args.edge, position: position, byte_shift: args.byte_shift)
+    }
+    sum = ((this.samples.read(src: args.edge, position: position, byte_shift: args.byte_shift) as base.u32) * (32 - args.fraction)) +
+            ((this.samples.read(src: args.edge, position: position + 1, byte_shift: args.byte_shift) as base.u32) * args.fraction)
+    sum = (sum + 16) >> 5
+    return sum.min(no_more_than: this.samples.high_mask() as base.u32) as base.u16
+}

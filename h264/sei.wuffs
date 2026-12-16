@@ -1,0 +1,222 @@
+// The x264 build named by a user_data_unregistered SEI message (H.264
+// D.1.7, payload type 5) whose payload, after its 16-byte UUID, starts with
+// "x264 - core N", as FFmpeg reads it (libavcodec/h2645_sei.c). The decoder
+// matches x264's deviations by that build (set_x264_build). The host
+// (h264_host.c) gives each SEI NAL unit to unescape and its RBSP to
+// x264_build.
+
+pub struct sei_reader?(
+        unused : base.u32,
+)
+
+// Copy the RBSP of a NAL unit, after its header byte, into dst without the
+// emulation prevention bytes (7.4.1), and return the bytes written. dst as
+// long as src holds every byte.
+pub func sei_reader.unescape!(dst: slice base.u8, src: roslice base.u8) base.u64 {
+    var s : roslice base.u8
+    var zeros : base.u32
+    var c : base.u8
+    var n : base.u64
+
+    if args.src.length() < 1 {
+        return 0
+    }
+    s = args.src[1 ..]
+    while s.length() >= 1 {
+        c = s.peek_u8()
+        s = s[1 ..]
+        if (zeros >= 2) and (c == 3) {
+            zeros = 0
+            continue
+        }
+        if c == 0 {
+            zeros ~sat+= 1
+        } else {
+            zeros = 0
+        }
+        if n < args.dst.length() {
+            args.dst[n] = c
+            n ~mod+= 1
+        } else {
+            return n
+        }
+    }
+    return n
+}
+
+// The build of the last x264 version string among the SEI messages of an
+// RBSP, or 0. Messages end at the rbsp_trailing_bits byte 0x80 or at the
+// first malformed size.
+pub func sei_reader.x264_build(rbsp: roslice base.u8) base.u32 {
+    var s : roslice base.u8
+    var t : roslice base.u8
+    var c : base.u32
+    var payload_type : base.u64
+    var size : base.u64
+    var build : base.u32
+    var result : base.u32
+
+    s = args.rbsp
+    while s.length() >= 1 {
+        if s.peek_u8() == 0x80 {
+            break
+        }
+        payload_type = 0
+        while s.length() >= 1 {
+            c = s.peek_u8() as base.u32
+            s = s[1 ..]
+            payload_type ~sat+= c as base.u64
+            if c <> 0xFF {
+                break
+            }
+        }
+        if (s.length() < 1) or (c == 0xFF) {
+            break
+        }
+        size = 0
+        while s.length() >= 1 {
+            c = s.peek_u8() as base.u32
+            s = s[1 ..]
+            size ~sat+= c as base.u64
+            if c <> 0xFF {
+                break
+            }
+        }
+        if c == 0xFF {
+            break
+        }
+        if size > s.length() {
+            break
+        }
+        t = s[.. size]
+        s = s[size ..]
+        if (payload_type <> 5) or (t.length() <= 28) {
+            continue
+        }
+        t = t[16 ..]
+        if t.length() < 12 {
+            continue
+        }
+        // "x264 - c" and "ore ".
+        if t.peek_u64be() <> 0x7832_3634_202D_2063 {
+            continue
+        }
+        t = t[8 ..]
+        if t.length() < 4 {
+            continue
+        } else if t.peek_u32be() <> 0x6F72_6520 {
+            continue
+        }
+        t = t[4 ..]
+        build = 0
+        while (t.length() >= 1) and (build < 100000) {
+            c = t.peek_u8() as base.u32
+            if (c < 0x30) or (c > 0x39) {
+                break
+            }
+            build = (build ~mod* 10) ~mod+ (c - 0x30)
+            t = t[1 ..]
+        }
+        if build > 0 {
+            result = build
+        }
+    }
+    return result
+}
+
+// The recovery point SEI message (H.264 D.1.8, payload type 6) among the SEI
+// messages of an RBSP, the last one if several: 0 when absent, otherwise
+// 0x8000_0000 | broken_link_flag << 25 | exact_match_flag << 24 |
+// min(recovery_frame_cnt, 0xFF_FFFF). A recovery_frame_cnt of 16 or more
+// leading zero bits reads as 0xFF_FFFF with both flags clear.
+pub func sei_reader.recovery_point(rbsp: roslice base.u8) base.u32 {
+    var s       : roslice base.u8
+    var t       : roslice base.u8
+    var c       : base.u32
+    var payload_type : base.u64
+    var size    : base.u64
+    var v       : base.u64
+    var i       : base.u32
+    var lz      : base.u64
+    var count   : base.u64
+    var pos     : base.u64
+    var exact   : base.u64
+    var broken  : base.u64
+    var result  : base.u32
+
+    s = args.rbsp
+    while s.length() >= 1 {
+        if s.peek_u8() == 0x80 {
+            break
+        }
+        payload_type = 0
+        while s.length() >= 1 {
+            c = s.peek_u8() as base.u32
+            s = s[1 ..]
+            payload_type ~sat+= c as base.u64
+            if c <> 0xFF {
+                break
+            }
+        }
+        if (s.length() < 1) or (c == 0xFF) {
+            break
+        }
+        size = 0
+        while s.length() >= 1 {
+            c = s.peek_u8() as base.u32
+            s = s[1 ..]
+            size ~sat+= c as base.u64
+            if c <> 0xFF {
+                break
+            }
+        }
+        if c == 0xFF {
+            break
+        }
+        if size > s.length() {
+            break
+        }
+        t = s[.. size]
+        s = s[size ..]
+        if payload_type <> 6 {
+            continue
+        }
+        // The first 64 bits of the payload, zero-padded.
+        v = 0
+        i = 0
+        while i < 8 {
+            v = v ~mod<< 8
+            if t.length() >= 1 {
+                v |= t.peek_u8() as base.u64
+                t = t[1 ..]
+            }
+            i += 1
+        }
+        // recovery_frame_cnt ue(v), exact_match_flag u(1), broken_link_flag u(1).
+        lz = 0
+        while lz < 16 {
+            if ((v ~mod<< (lz & 63)) >> 63) <> 0 {
+                break
+            }
+            lz += 1
+        }
+        if lz >= 16 {
+            result = 0x80FF_FFFF
+            continue
+        }
+        count = 0
+        if lz > 0 {
+            count = ((v ~mod<< ((lz ~mod+ 1) & 63)) >> ((64 ~mod- lz) & 63)) ~mod+
+                    (((1 as base.u64) ~mod<< (lz & 63)) ~mod- 1)
+        }
+        pos = (lz ~mod* 2) ~mod+ 1
+        exact = (v ~mod<< (pos & 63)) >> 63
+        broken = (v ~mod<< ((pos ~mod+ 1) & 63)) >> 63
+        if count > 0xFF_FFFF {
+            count = 0xFF_FFFF
+        }
+        v = ((broken ~mod<< 25) | (exact ~mod<< 24) | count) & 0x03FF_FFFF
+        result = 0x8000_0000 | (v as base.u32)
+    }
+    return result
+}

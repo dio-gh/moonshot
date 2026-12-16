@@ -1,0 +1,183 @@
+// Tile syntax for units in Wiener-only planes, AV1 §§6.10 and 9.
+
+pri const WIENER_TAP_OFFSET : roarray[3] base.u32[..= 23] = [5, 23, 17]
+
+// Begin a tile with the default Wiener use CDF and per-plane reference taps.
+pri func symbol_reader.start_wiener!(use_cdf: ptr array[15] base.u16,
+        references: ptr array[3] array[6] base.u32) {
+    args.use_cdf[0] = 11570
+    args.use_cdf[1] = 32768
+    args.use_cdf[2] = 0
+    this.reset_wiener_references!(references: args.references)
+}
+
+pri func symbol_reader.reset_wiener_references!(references: ptr array[3] array[6] base.u32) {
+    var plane : base.u32[..= 3]
+
+    while plane < 3 {
+        args.references[plane][0] = 8  // 3 + 5.
+        args.references[plane][1] = 16  // -7 + 23.
+        args.references[plane][2] = 32  // 15 + 17.
+        args.references[plane][3] = 8
+        args.references[plane][4] = 16
+        args.references[plane][5] = 32
+        plane += 1
+    }
+}
+
+// Read the unit's type followed by vertical then horizontal taps. Return
+// the use_wiener symbol and update this plane's six reference taps. The
+// caller invokes this at the unit's coded superblock and verifies the tile
+// symbol reader's trailing bits before using the decoded frame.
+pri func symbol_reader.read_wiener_unit!(src: roslice base.u8, use_cdf: ptr array[15] base.u16,
+        references: ptr array[6] base.u32, chroma: base.bool, adapt: base.bool) base.u32 {
+    var code : base.u32
+
+    code = this.read_symbol!(src: args.src, cdf: args.use_cdf, n: 2, adapt: args.adapt)
+    if code == 0 {
+        return 0
+    }
+    this.read_wiener_coefficients!(src: args.src, references: args.references, chroma: args.chroma)
+    return 1
+}
+
+pri func symbol_reader.read_wiener_coefficients!(src: roslice base.u8,
+        references: ptr array[6] base.u32, chroma: base.bool) {
+    var bit_cdf : array[15] base.u16
+    var tap : base.u32[..= 6]
+    var index : base.u32[..= 2]
+    var reference : base.u32[..= 63]
+    var recentered : base.u32
+
+    bit_cdf[0] = 16384
+    bit_cdf[1] = 32768
+    while tap < 6 {
+        if tap >= 3 {
+            index = tap - 3
+        } else {
+            index = tap
+        }
+        if args.chroma and (index == 0) {
+            args.references[tap] = 5
+        } else {
+            reference = args.references[tap].min(no_more_than: 63)
+            recentered = this.read_wiener_tap!(src: args.src,
+                    bit_cdf: bit_cdf[..] as ptr array[15] base.u16, tap: index, reference: reference)
+            args.references[tap] = recentered
+        }
+        tap += 1
+    }
+}
+
+// Fetch the current unit's signed taps in bitstream order after a Wiener unit.
+pri func symbol_reader.wiener_tap(references: ptr array[6] base.u32, axis: base.u32[..= 1],
+        index: base.u32[..= 2]) base.i32 {
+    return ((args.references[(3 * args.axis) + args.index] & 63) as base.i32) -
+            (WIENER_TAP_OFFSET[args.index] as base.i32)
+}
+
+pri func symbol_reader.read_wiener_tap!(src: roslice base.u8, bit_cdf: ptr array[15] base.u16,
+        tap: base.u32[..= 2], reference: base.u32[..= 63]) base.u32 {
+    var result : base.u32
+
+    result = this.read_restoration_coefficient!(src: args.src, bit_cdf: args.bit_cdf,
+            k: args.tap + 1, reference: args.reference)
+    return result
+}
+
+pri func symbol_reader.read_restoration_coefficient!(src: roslice base.u8,
+        bit_cdf: ptr array[15] base.u16, k: base.u32[..= 4],
+        reference: base.u32[..= 127]) base.u32 {
+    var bucket : base.u32[..= 16]
+    var count : base.u32[..= 128]
+    var encoded : base.u32
+    var offset : base.u32
+    var bit : base.u32
+    var reflected : base.bool
+    var reference : base.u32[..= 127]
+    var coefficient : base.u32
+
+    // The restoration domains satisfy count = 8 * (1 << k). The first two
+    // subexponential buckets have size 1 << k. The last uses uniform 6 << k.
+    bucket = (1 as base.u32) << args.k
+    count = bucket << 3
+    bit = this.read_symbol!(src: args.src, cdf: args.bit_cdf, n: 2, adapt: false)
+    if bit == 0 {
+        encoded = this.restoration_literal!(src: args.src, bit_cdf: args.bit_cdf, bits: args.k)
+    } else {
+        bit = this.read_symbol!(src: args.src, cdf: args.bit_cdf, n: 2, adapt: false)
+        if bit == 0 {
+            encoded = this.restoration_literal!(src: args.src, bit_cdf: args.bit_cdf, bits: args.k)
+            encoded ~sat+= bucket
+        } else {
+            offset = 2 * bucket
+            encoded = this.restoration_literal!(src: args.src, bit_cdf: args.bit_cdf, bits: args.k + 2)
+            if encoded < offset {
+                encoded ~sat+= offset
+            } else {
+                bit = this.read_symbol!(src: args.src, cdf: args.bit_cdf, n: 2, adapt: false)
+                encoded = (encoded ~sat+ encoded) ~sat+ bit
+            }
+        }
+    }
+
+    reference = args.reference
+    reflected = (2 * reference) > count
+    if reflected {
+        reference = (count ~sat- 1) ~sat- reference
+    }
+    coefficient = encoded
+    if encoded <= (2 * reference) {
+        if (encoded & 1) == 0 {
+            coefficient = reference + (encoded >> 1)
+        } else {
+            coefficient = reference ~sat- ((encoded ~sat+ 1) >> 1)
+        }
+    }
+    if reflected {
+        coefficient = (count ~sat- 1) ~sat- coefficient
+    }
+    return coefficient
+}
+
+pri func symbol_reader.restoration_literal!(src: roslice base.u8, bit_cdf: ptr array[15] base.u16,
+        bits: base.u32[..= 6]) base.u32 {
+    var i : base.u32[..= 6]
+    var value : base.u32
+    var bit : base.u32
+
+    while (i < 6) and (i < args.bits) {
+        bit = this.read_symbol!(src: args.src, cdf: args.bit_cdf, n: 2, adapt: false)
+        value = (value ~mod<< 1) | (bit & 1)
+        i += 1
+    }
+    return value
+}
+
+// SGR parameter presets 10–13 omit the first projection coefficient.
+// Presets 14–15 omit the second, whose derived value clips to 95.
+pri func symbol_reader.read_sgr_coefficients!(src: roslice base.u8,
+        references: ptr array[2] base.u32) base.u32 {
+    var bit_cdf : array[15] base.u16
+    var preset : base.u32
+
+    bit_cdf[0] = 16384
+    bit_cdf[1] = 32768
+    preset = this.restoration_literal!(src: args.src,
+            bit_cdf: bit_cdf[..] as ptr array[15] base.u16, bits: 4)
+    if (preset < 10) or (preset >= 14) {
+        args.references[0] = this.read_restoration_coefficient!(src: args.src,
+                bit_cdf: bit_cdf[..] as ptr array[15] base.u16, k: 4,
+                reference: args.references[0].min(no_more_than: 127))
+    } else {
+        args.references[0] = 96
+    }
+    if preset < 14 {
+        args.references[1] = this.read_restoration_coefficient!(src: args.src,
+                bit_cdf: bit_cdf[..] as ptr array[15] base.u16, k: 4,
+                reference: args.references[1].min(no_more_than: 127))
+    } else {
+        args.references[1] = 127
+    }
+    return preset
+}

@@ -1,0 +1,499 @@
+// Temporal frame prefixes in packet-bounded AV1 OBUs, AV1 §§6.8–6.9.
+// By default select the earliest point with the base spatial layer alone.
+
+pub struct frame_prefix?(
+    have_sequence : base.bool,
+    frame_type_code : base.u32,
+    is_shown : base.bool,
+    is_showable : base.bool,
+    slot_index : base.u32,
+    id : base.u32,
+    resilient : base.bool,
+    size_override : base.bool,
+    hint : base.u32,
+    primary_ref_idx : base.u32,
+    refresh_mask : base.u32,
+    sequence_bytes : base.u32[..= 512],
+    parsed_header : base.bool,
+    recovery_candidates : base.u32,
+    header_end : base.u64,
+    tile_group_start : base.u64,
+    render_w : base.u32[..= 65536],
+    render_h : base.u32[..= 65536],
+    size_ref : base.u32,
+    resolved_type : base.u32,
+    resolved_hint : base.u32,
+    resolved_primary : base.u32,
+    effective_refresh_mask : base.u32,
+    force_integer_mv : base.bool,
+    high_precision_mv : base.u32,
+    interpolation : base.u32,
+    motion_mode_switchable : base.u32,
+    ref_frame_mvs : base.u32,
+    intra_refs : base.u32,
+    compound_refs : base.u32,
+    skip_present : base.u32,
+    skip_first : base.u32,
+    skip_second : base.u32,
+    warped_motion : base.u32,
+    frame_end_update_cdf_disabled : base.u32,
+    copy_cdf_valid : base.u32,
+    copy_cdf_inherit : base.bool,
+    inter_buffers_bound : base.u32,
+    entropy_valid_slots : base.u32,
+    entropy_primary_ready : base.bool,
+    entropy_selected_ready : base.bool,
+    key_entropy_prepared : base.bool,
+    hdr_cll_seen : base.u32,
+    hdr_mdcv_seen : base.u32,
+) + (
+    hdr_cll : array[4] base.u8,
+    hdr_mdcv : array[24] base.u8,
+    camera : tile_list,
+    obu : obu_reader,
+    sequence : sequence_header,
+    bits : bit_reader,
+    frame : frame_header,
+    refs : reference_slots,
+    saved_segments : array[8] segmentation_header,
+    copy_decoder : decoder,
+    motion_proof : motion_provenance,
+    copy_partition_cdfs : array[10] array[23] array[15] base.u16,
+    copy_inter_cdfs : array[10] array[107] array[15] base.u16,
+    frame_entropy : array[10] array[ENTROPY_CONTEXT_BYTES] base.u8,
+    sequence_payload : array[512] base.u8,
+    reference_hints : array[7] base.u32,
+    reference_widths : array[7] base.u32,
+    reference_coded_widths : array[7] base.u32,
+    slot_coded_widths : array[8] base.u32,
+    reference_heights : array[7] base.u32,
+    reference_types : array[7] base.u32,
+    inter_reference_offsets : array[8] base.u64,
+    inter_motion_offsets : array[8] base.u64,
+    loop_filter_ref_banks : array[8] array[8] base.i32,
+    loop_filter_mode_banks : array[8] array[2] base.i32,
+    global_models : array[7] array[6] base.i32,
+    global_types : array[7] base.u32,
+    global_banks : array[8] array[7] array[6] base.i32,
+    grain_banks : array[8] array[GRAIN_PARAMS_BYTES] base.u8,
+    inter_layout : inter_frame_layout,
+    tile_jobs : frame_tile_jobs,
+    inter_motion : inter_motion_field,
+    inter_altref_hints : array[8] base.u32,
+)
+
+// Fix the operating-point index before installing any sequence. Changing
+// the set of references after decoding starts requires a fresh reader.
+// An absent index is rejected when the sequence header is parsed.
+pub func frame_prefix.set_operating_point!(index: base.u32) base.status {
+    if this.have_sequence or (args.index >= 32) {
+        return base."#bad argument"
+    }
+    this.sequence.requested = args.index + 1
+    this.sequence.isolated_units = false
+    return ok
+}
+
+// Select a layer set in independently supplied units. Sequence headers
+// and temporal delimiters always affect every layer, irrespective of an
+// extraneous extension. Keep frame and tile association checks intact.
+pub func frame_prefix.set_unit_operating_point!(index: base.u32) base.status {
+    if this.have_sequence or (args.index >= 32) {
+        return base."#bad argument"
+    }
+    this.sequence.requested = args.index + 1
+    this.sequence.isolated_units = true
+    return ok
+}
+
+pub func frame_prefix.operating_point_count() base.u32 {
+    if not this.have_sequence {
+        return 0
+    }
+    return this.sequence.op_count.max(no_less_than: 1)
+}
+
+// The invalid index sentinel differs from the valid unlayered mask zero.
+pub func frame_prefix.operating_point_idc(index: base.u32) base.u32 {
+    if this.have_sequence and (args.index < 32) {
+        if (this.sequence.reduced <> 0) and (args.index == 0) {
+            return 0
+        }
+        if args.index < this.sequence.op_count {
+            return this.sequence.op_ids[args.index]
+        }
+    }
+    return 0xFFFF_FFFF
+}
+
+pub func frame_prefix.operating_point() base.u32 {
+    if not this.have_sequence {
+        return 0xFFFF_FFFF
+    }
+    return this.sequence.selected_index
+}
+
+// These IDs belong to the current frame OBU, including show-existing.
+pub func frame_prefix.spatial_id() base.u32 {
+    return (this.obu.extension >> 3) & 3
+}
+
+pub func frame_prefix.temporal_id() base.u32 {
+    return (this.obu.extension >> 5) & 7
+}
+
+// Call before accepts_layer when a demuxer bypasses next for excluded OBUs.
+pub func frame_prefix.valid_extension(kind: base.u32, present: base.bool) base.u32 {
+    if this.sequence.valid_extension(kind: args.kind, present: args.present, configured: this.have_sequence) {
+        return 1
+    }
+    return 0
+}
+
+// For packet demuxers that also inspect the OBU framing. Pass the original
+// extension byte. Reserved low bits do not affect layer selection.
+pub func frame_prefix.accepts_layer(extension: base.u32) base.u32 {
+    if (not this.have_sequence) or (this.sequence.selected == 0) or
+            this.sequence.contains_layer(extension: args.extension) {
+        return 1
+    }
+    return 0
+}
+
+// Find the next frame prefix in a packet from the given OBU offset.
+// After success, use next_offset() to continue the same packet or offset
+// zero for a fresh packet. Sequence configuration persists across packets.
+// A configuration-only packet installs its sequence and returns @end of data.
+// Success means the prefix is complete. Reference slots and remaining
+// frame syntax require separate validation.
+pub func frame_prefix.next!(src: roslice base.u8, offset: base.u64) base.status {
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+    var payload : roslice base.u8
+
+    this.camera.count = 0
+    this.parsed_header = false
+    this.recovery_candidates = 0
+    this.tile_jobs.prepared = false
+    this.inter_buffers_bound = 0
+    this.key_entropy_prepared = false
+    if args.offset > args.src.length() {
+        return base."#bad argument"
+    }
+    this.obu.packet_bounded = true
+    this.obu.end = args.offset
+    while this.obu.end < args.src.length() {
+        status = this.obu.next!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        start = this.obu.start
+        end = this.obu.end
+        if (start > end) or (end > args.src.length()) {
+            return "#bad AV1 bitstream"
+        }
+        if this.valid_extension(kind: this.obu.kind, present: this.obu.has_extension) == 0 {
+            return "#bad AV1 bitstream"
+        }
+        payload = args.src[start .. end]
+        if this.obu.kind == 5 {
+            this.read_metadata!(src: payload)
+        } else if this.obu.kind == 1 {
+            status = this.read_sequence!(src: payload)
+            if not status.is_ok() {
+                return status
+            }
+        } else if (this.obu.kind == 3) or (this.obu.kind == 6) {
+            if not this.have_sequence {
+                return "#unsupported AV1 feature"
+            }
+            if not this.sequence.contains_layer(extension: this.obu.extension) {
+                if this.sequence.selected == 0 {
+                    return "#bad AV1 bitstream"
+                }
+                continue
+            }
+            status = this.read_prefix!(src: payload)
+            return status
+        }
+    }
+    return base."@end of data"
+}
+
+// A metadata OBU (AV1 5.8): metadata_type, then for HDR_CLL (1) max_cll and
+// max_fall, for HDR_MDCV (2) the primaries, white point and luminances, all
+// big-endian. The payloads are kept as coded, each with a count of the OBUs
+// seen, for the hdr package to read (hdr/metadata.wuffs). Other types and
+// short payloads are ignored, as FFmpeg's CBS-based readers skip them.
+pri func frame_prefix.read_metadata!(src: roslice base.u8) {
+    var s : roslice base.u8
+    var kind : base.u64
+    var shift : base.u32
+    var byte : base.u8
+
+    s = args.src
+    while (s.length() > 0) and (shift < 50),
+            inv shift <= 56,
+    {
+        byte = s[0]
+        s = s[1 ..]
+        kind |= ((byte & 0x7F) as base.u64) ~mod<< shift
+        shift += 7
+        if (byte & 0x80) == 0 {
+            break
+        }
+    }
+    if (kind == 1) and (s.length() >= 4) {
+        this.hdr_cll[..].copy_from_slice!(s: s)
+        this.hdr_cll_seen ~mod+= 1
+    } else if (kind == 2) and (s.length() >= 24) {
+        this.hdr_mdcv[..].copy_from_slice!(s: s)
+        this.hdr_mdcv_seen ~mod+= 1
+    }
+}
+
+// One whole metadata OBU (header, optional extension, optional leb128 size,
+// payload), as a host that walks the OBUs of a packet itself finds it.
+pub func frame_prefix.metadata_obu!(src: roslice base.u8) {
+    var s : roslice base.u8
+    var header : base.u8
+    var byte : base.u8
+    var count : base.u32
+
+    s = args.src
+    if s.length() > 0 {
+        header = s[0]
+        s = s[1 ..]
+    }
+    if ((header & 4) <> 0) and (s.length() > 0) {
+        s = s[1 ..]
+    }
+    if (header & 2) <> 0 {
+        while (s.length() > 0) and (count < 8) {
+            byte = s[0]
+            s = s[1 ..]
+            count += 1
+            if (byte & 0x80) == 0 {
+                break
+            }
+        }
+    }
+    if ((header >> 3) & 15) == 5 {
+        this.read_metadata!(src: s)
+    }
+}
+
+// The number of HDR_CLL and HDR_MDCV metadata OBUs seen so far (wrapping),
+// and the bytes of the latest one after its metadata_type.
+pub func frame_prefix.hdr_cll_count() base.u32 {
+    return this.hdr_cll_seen
+}
+
+pub func frame_prefix.hdr_cll_byte(index: base.u32) base.u8 {
+    if args.index >= 4 {
+        return 0
+    }
+    return this.hdr_cll[args.index]
+}
+
+pub func frame_prefix.hdr_mdcv_count() base.u32 {
+    return this.hdr_mdcv_seen
+}
+
+pub func frame_prefix.hdr_mdcv_byte(index: base.u32) base.u8 {
+    if args.index >= 24 {
+        return 0
+    }
+    return this.hdr_mdcv[args.index]
+}
+
+pri func frame_prefix.read_prefix!(src: roslice base.u8) base.status {
+    var n_removal : base.u32[..= 32]
+    var value : base.u32
+    var allow_screen : base.u32
+
+    this.bits.start!()
+    this.frame.disable_cdf_update = false
+    this.frame.screen_content_tools = false
+    this.force_integer_mv = false
+    this.frame_type_code = 0
+    this.is_shown = true
+    this.is_showable = false
+    this.slot_index = 0
+    this.id = 0
+    this.resilient = true
+    this.size_override = false
+    this.hint = 0
+    this.primary_ref_idx = 7
+    this.refresh_mask = 0
+
+    if this.sequence.reduced == 0 {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            this.frame_type_code = 4
+            this.resilient = false
+            this.slot_index = this.bits.read!(src: args.src, n: 3)
+            value = this.bits.wide!(src: args.src, n: this.sequence.presentation_bits)
+            this.id = this.bits.read!(src: args.src, n: this.sequence.frame_id_bits)
+            if this.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            return ok
+        }
+        this.frame_type_code = this.bits.read!(src: args.src, n: 2)
+        value = this.bits.read!(src: args.src, n: 1)
+        this.is_shown = value <> 0
+        if this.is_shown {
+            value = this.bits.wide!(src: args.src, n: this.sequence.presentation_bits)
+            this.is_showable = this.frame_type_code <> 0
+        } else {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.is_showable = value <> 0
+        }
+        if (this.frame_type_code <> 3) and ((this.frame_type_code <> 0) or (not this.is_shown)) {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.resilient = value <> 0
+        }
+    }
+
+    value = this.bits.read!(src: args.src, n: 1)  // disable_cdf_update.
+    this.frame.disable_cdf_update = value <> 0
+    allow_screen = this.sequence.screen_content_tools
+    if allow_screen == 2 {
+        allow_screen = this.bits.read!(src: args.src, n: 1)
+    }
+    this.frame.screen_content_tools = allow_screen <> 0
+    if this.frame.screen_content_tools {
+        this.force_integer_mv = this.sequence.force_integer_mv
+        if this.sequence.choose_integer_mv {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.force_integer_mv = value <> 0
+        }
+    }
+    this.id = this.bits.read!(src: args.src, n: this.sequence.frame_id_bits)
+    if this.frame_type_code == 3 {
+        this.size_override = true
+    } else if this.sequence.reduced == 0 {
+        value = this.bits.read!(src: args.src, n: 1)
+        this.size_override = value <> 0
+    }
+    this.hint = this.bits.read!(src: args.src, n: this.sequence.order_hint_bits)
+    if (this.frame_type_code == 1) and (not this.resilient) {
+        this.primary_ref_idx = this.bits.read!(src: args.src, n: 3)
+    }
+    if this.sequence.removal_bits <> 0 {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            n_removal = this.sequence.removal_count(extension: this.obu.extension)
+            while n_removal > 0 {
+                value = this.bits.wide!(src: args.src, n: this.sequence.removal_bits)
+                n_removal -= 1
+            }
+        }
+    }
+    if (this.frame_type_code == 3) or ((this.frame_type_code == 0) and this.is_shown) {
+        this.refresh_mask = 255
+    } else {
+        this.refresh_mask = this.bits.read!(src: args.src, n: 8)
+    }
+    if this.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if (this.frame_type_code == 2) and (this.refresh_mask == 255) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+// After next_header fails on an absent reference for a shown frame,
+// return slots that survive that frame. Do not decode its residuals using
+// substituted references. The caller must verify both temporal units of
+// the delayed random access point and its immediate recovery (AV1 7.6.3).
+// All other failures leave zero candidates and must propagate.
+pub func frame_prefix.delayed_recovery_candidates() base.u32 {
+    return this.recovery_candidates
+}
+
+pub func frame_prefix.next_offset() base.u64 {
+    return this.obu.end
+}
+
+pub func frame_prefix.header_offset() base.u64 {
+    return this.obu.start
+}
+
+pub func frame_prefix.header_bits() base.u64 {
+    return this.bits.position
+}
+
+// FrameIsIntra controls reconstruction, independently of random access.
+// A show-existing event (4) has no coded blocks, even when it exposes a key.
+pri func frame_prefix.coded_intra() base.bool {
+    return (this.frame_type_code == 0) or (this.frame_type_code == 2)
+}
+
+pri func frame_prefix.coded_inter() base.bool {
+    return (this.frame_type_code == 1) or (this.frame_type_code == 3)
+}
+
+// AV1 frame type, or 4 for a show-existing header whose type is in the slot.
+pub func frame_prefix.frame_type() base.u32 {
+    return this.frame_type_code
+}
+
+// Whether the header emits a display picture, including show-existing.
+pub func frame_prefix.shown() base.u32 {
+    if this.is_shown {
+        return 1
+    }
+    return 0
+}
+
+// Whether a newly coded frame may be shown by a later show-existing header.
+pub func frame_prefix.showable() base.u32 {
+    if this.is_showable {
+        return 1
+    }
+    return 0
+}
+
+pub func frame_prefix.existing_slot() base.u32 {
+    return this.slot_index
+}
+
+// current_frame_id, or display_frame_id for a show-existing header.
+// A sequence without frame IDs returns zero.
+pub func frame_prefix.frame_id() base.u32 {
+    return this.id
+}
+
+pub func frame_prefix.error_resilient() base.u32 {
+    if this.resilient {
+        return 1
+    }
+    return 0
+}
+
+pub func frame_prefix.override_size() base.u32 {
+    if this.size_override {
+        return 1
+    }
+    return 0
+}
+
+pub func frame_prefix.order_hint() base.u32 {
+    return this.hint
+}
+
+// Three-bit index in the frame's reference list, or 7 for PRIMARY_REF_NONE.
+pub func frame_prefix.primary_ref() base.u32 {
+    return this.primary_ref_idx
+}
+
+// Refresh slots for a newly coded frame, including implied all-slot updates.
+// Show-existing headers return zero here. Showing a stored key can refresh
+// slots implicitly after resolving the stored frame type.
+pub func frame_prefix.refresh_flags() base.u32 {
+    return this.refresh_mask
+}

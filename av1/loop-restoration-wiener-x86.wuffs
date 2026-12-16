@@ -1,0 +1,144 @@
+// AVX2 Wiener restoration. Compute sixteen adjacent outputs at a time.
+// The signed intermediate is centered on zero, so a pair of intermediate
+// samples fits in one signed 16-bit lane even at 10 bits. Interleave the
+// four symmetric terms in pairs for two multiply-adds per 32-bit result.
+pri func wiener_filter.filter_x86_avx2!(dst: slice base.u8, stride: base.u32,
+        width: base.u32[..= 64], height: base.u32[..= 64], byte_shift: base.u32[..= 1],
+        h0: base.u32, h1: base.u32, h2: base.u32, h3: base.u32,
+        v0: base.u32, v1: base.u32, v2: base.u32, v3: base.u32),
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var intermediate : array[70] base.x86_m256i
+    var h01 : base.x86_m256i
+    var h23 : base.x86_m256i
+    var v01 : base.x86_m256i
+    var v23 : base.x86_m256i
+    var hbias : base.x86_m256i
+    var vbias : base.x86_m256i
+    var output_bias : base.x86_m256i
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var c : base.x86_m256i
+    var d : base.x86_m256i
+    var lo : base.x86_m256i
+    var hi : base.x86_m256i
+    var packed : base.x86_m256i
+    var row : base.u32[..= 70]
+    var col : base.u32[..= 64]
+    var dst : slice base.u8
+    var index : base.u64[..= 0xFFFF_FFFF_FFFF]
+
+    if args.width < 16 {
+        this.filter_scalar!(dst: args.dst, stride: args.stride, width: args.width,
+                height: args.height, byte_shift: args.byte_shift,
+                h0: args.h0, h1: args.h1, h2: args.h2, h3: args.h3,
+                v0: args.v0, v1: args.v1, v2: args.v2, v3: args.v3)
+        return nothing
+    }
+    h01 = util.make_m256i_repeat_u32(a: (args.h0 & 65535) | (args.h1 ~mod<< 16))
+    h23 = util.make_m256i_repeat_u32(a: (args.h2 & 65535) | (args.h3 ~mod<< 16))
+    v01 = util.make_m256i_repeat_u32(a: (args.v0 & 65535) | (args.v1 ~mod<< 16))
+    v23 = util.make_m256i_repeat_u32(a: (args.v2 & 65535) | (args.v3 ~mod<< 16))
+    hbias = util.make_m256i_repeat_u32(a: this.signed_bits(value: -16384 + 4))
+    vbias = util.make_m256i_repeat_u32(a: 1024)
+    output_bias = util.make_m256i_repeat_u8(a: 128)
+    if args.byte_shift <> 0 {
+        hbias = util.make_m256i_repeat_u32(a: this.signed_bits(value: -65536 + 4))
+        output_bias = util.make_m256i_repeat_u16(a: 512)
+        if this.source.twelve {
+            hbias = util.make_m256i_repeat_u32(a: this.signed_bits(value: -262144 + 16))
+            vbias = util.make_m256i_repeat_u32(a: 256)
+            output_bias = util.make_m256i_repeat_u16(a: 2048)
+        }
+    }
+
+    // Overlap the last vector for widths that are not a multiple of 16.
+    // The full source was gathered before writing any destination samples.
+    while col <= 48 {
+        row = 0
+        while (row < 70) and (row < (args.height + 6)), inv col <= 48, {
+            assert col <= (col + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 1) <= ((col + 1) + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 2) <= ((col + 2) + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 3) <= ((col + 3) + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 4) <= ((col + 4) + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 5) <= ((col + 5) + 16) via "a <= (a + b): 0 <= b"()
+            assert (col + 6) <= ((col + 6) + 16) via "a <= (a + b): 0 <= b"()
+            // Zero outer taps reduce either direction to five taps.
+            // Avoid loading the corresponding pair independently.
+            a = util.make_m256i_zeroes()
+            if args.h0 <> 0 {
+                a = util.make_m256i_slice_u16lex16(a: this.source.pixels[row][col .. col + 16])
+                a = a._mm256_add_epi16(b: util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 6) .. (col + 6) + 16]))
+            }
+            b = util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 1) .. (col + 1) + 16])
+            b = b._mm256_add_epi16(b: util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 5) .. (col + 5) + 16]))
+            c = util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 2) .. (col + 2) + 16])
+            c = c._mm256_add_epi16(b: util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 4) .. (col + 4) + 16]))
+            d = util.make_m256i_slice_u16lex16(a: this.source.pixels[row][(col + 3) .. (col + 3) + 16])
+            lo = a._mm256_unpacklo_epi16(b: b)._mm256_madd_epi16(b: h01)._mm256_add_epi32(b: hbias)
+            lo = lo._mm256_add_epi32(b: c._mm256_unpacklo_epi16(b: d)._mm256_madd_epi16(b: h23))
+            hi = a._mm256_unpackhi_epi16(b: b)._mm256_madd_epi16(b: h01)._mm256_add_epi32(b: hbias)
+            hi = hi._mm256_add_epi32(b: c._mm256_unpackhi_epi16(b: d)._mm256_madd_epi16(b: h23))
+            // Total shift is 3 or 5. Place saturation before its last
+            // 3 bits for [-4096,4095] or its last bit for [-16384,16383].
+            if args.byte_shift == 0 {
+                intermediate[row] = lo._mm256_packs_epi32(b: hi)._mm256_srai_epi16(imm8: 3)
+            } else {
+                if this.source.twelve {
+                    packed = lo._mm256_srai_epi32(imm8: 4)._mm256_packs_epi32(b: hi._mm256_srai_epi32(imm8: 4))
+                } else {
+                    packed = lo._mm256_srai_epi32(imm8: 2)._mm256_packs_epi32(b: hi._mm256_srai_epi32(imm8: 2))
+                }
+                intermediate[row] = packed._mm256_srai_epi16(imm8: 1)
+            }
+            row += 1
+        }
+        row = 0
+        while (row < 64) and (row < args.height), inv col <= 48, {
+            a = util.make_m256i_zeroes()
+            if args.v0 <> 0 {
+                a = intermediate[row]._mm256_add_epi16(b: intermediate[row + 6])
+            }
+            b = intermediate[row + 1]._mm256_add_epi16(b: intermediate[row + 5])
+            c = intermediate[row + 2]._mm256_add_epi16(b: intermediate[row + 4])
+            d = intermediate[row + 3]
+            lo = a._mm256_unpacklo_epi16(b: b)._mm256_madd_epi16(b: v01)._mm256_add_epi32(b: vbias)
+            lo = lo._mm256_add_epi32(b: c._mm256_unpacklo_epi16(b: d)._mm256_madd_epi16(b: v23))
+            hi = a._mm256_unpackhi_epi16(b: b)._mm256_madd_epi16(b: v01)._mm256_add_epi32(b: vbias)
+            hi = hi._mm256_add_epi32(b: c._mm256_unpackhi_epi16(b: d)._mm256_madd_epi16(b: v23))
+            // Vertical taps sum to 128, so the intermediate centering
+            // becomes -128 or -512 after shifting by 11, or -2048 after 9.
+            index = ((row as base.u64) * (args.stride as base.u64)) + ((col as base.u64) << args.byte_shift)
+            if index > args.dst.length() {
+                return nothing
+            }
+            dst = args.dst[index ..]
+            if args.byte_shift == 0 {
+                packed = lo._mm256_srai_epi32(imm8: 11)._mm256_packs_epi32(b: hi._mm256_srai_epi32(imm8: 11))
+                packed = packed._mm256_packs_epi16(b: packed)._mm256_permute4x64_epi64(imm8: 0xD8)
+                packed = packed._mm256_xor_si256(b: output_bias)
+                if dst.length() >= 16 {
+                    packed.store_slice128!(a: dst)
+                }
+            } else {
+                packed = lo._mm256_srai_epi32(imm8: 5)._mm256_packs_epi32(b: hi._mm256_srai_epi32(imm8: 5))
+                if this.source.twelve {
+                    packed = packed._mm256_srai_epi16(imm8: 4)._mm256_add_epi16(b: output_bias)
+                } else {
+                    packed = packed._mm256_srai_epi16(imm8: 6)._mm256_add_epi16(b: output_bias)
+                }
+                if dst.length() >= 32 {
+                    packed.store_slice256!(a: dst)
+                }
+            }
+            row += 1
+        }
+        if (col + 16) >= args.width {
+            break
+        }
+        col += 16
+        col = col.min(no_more_than: args.width ~sat- 16)
+    }
+}

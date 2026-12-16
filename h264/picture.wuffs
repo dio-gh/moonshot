@@ -1,0 +1,960 @@
+// Picture and slice data decoding (clause 7.3.4): the macroblock loop,
+// macroblock layer parsing and the caller-facing picture API.
+
+// Starts decoding a picture into arena slot "slot". The first slice header
+// of the picture must have been parsed.
+pub func decoder.begin_picture!(slot: base.u32) base.status {
+    var sps : base.u32[..= 31]
+    var pps : base.u32[..= 255]
+    var w : base.u32
+    var h : base.u32
+    var i : base.u32[..= 1024]
+    var v : base.u32
+
+    if (not this.sh_valid) or (args.slot > 63) {
+        return "#bad h264 argument"
+    }
+    pps = this.sh_pps
+    sps = this.sh_sps
+    w = this.tsps_wmbs[sps] as base.u32
+    h = this.tsps_hmbs[sps] as base.u32
+    if (w == 0) or (h == 0) {
+        return "#bad h264 parameter set"
+    }
+    if (w > 512) or (h > 512) {
+        return "#unsupported h264 feature"
+    }
+    // 4:4:4, with or without separate colour planes, is frame coded only
+    // (no field pictures or MBAFF frames).
+    if ((this.chroma_fmt == 3) or this.scp) and (this.sh_field_pic or this.sh_mbaff) {
+        return "#unsupported h264 feature"
+    }
+    this.pic_wmbs = w
+    this.frame_hmbs = h
+    this.frame_mbs = w * h
+    this.y_stride = (16 * w) as base.u64
+    this.c_stride = (8 * w) as base.u64
+    this.y_size = (256 * w * h) as base.u64
+    this.c_size = (64 * w * h) as base.u64
+    this.frame_bytes = (384 * w * h) as base.u64
+    if (this.chroma_fmt == 3) or this.scp {
+        // 4:4:4: Cb and Cr planes of the luma size. With separate colour
+        // planes each plane is decoded like a monochrome picture into the
+        // luma plane of an arena slice that starts at that plane.
+        this.c_stride = (16 * w) as base.u64
+        this.c_size = (256 * w * h) as base.u64
+        this.frame_bytes = (768 * w * h) as base.u64
+    } else if this.chroma_fmt == 2 {
+        // 4:2:2: Cb and Cr planes of half the luma width and its height.
+        this.c_size = (128 * w * h) as base.u64
+        this.frame_bytes = (512 * w * h) as base.u64
+    }
+    this.cur_plane = 0
+    this.pic_field = this.sh_field_pic
+    this.pic_bottom = 0
+    this.out_stride_y = this.y_stride
+    this.out_stride_c = this.c_stride
+    this.out_off_y = 0
+    this.out_off_c = 0
+    this.motion_base = 0
+    this.mvy_add = 3
+    this.mvy_cmp = 7
+    this.intra_hbs = 4
+    if this.pic_field {
+        h = h / 2
+        this.pic_bottom = this.sh_bottom
+        this.out_stride_y = this.y_stride * 2
+        this.out_stride_c = this.c_stride * 2
+        if this.pic_bottom <> 0 {
+            this.out_off_y = this.y_stride
+            this.out_off_c = this.c_stride
+            this.motion_base = w * h
+        }
+        this.mvy_add = 1
+        this.mvy_cmp = 3
+        this.intra_hbs = 3
+    }
+    this.pic_hmbs = h.min(no_more_than: 512)
+    this.pic_mbs = w * this.pic_hmbs
+    this.mc_hmbs = this.pic_hmbs
+    this.mc_stride_y = this.out_stride_y
+    this.mc_stride_c = this.out_stride_c
+    this.mc_bottom = this.pic_bottom
+    this.mc_field = this.pic_field
+    this.m_field = false
+    this.m_bot = 0
+    this.m_dmix = false
+    this.cur_slot = args.slot
+    this.write_motion = this.sh_nal_ref_idc <> 0
+    this.constrained_intra = this.tpps_constrained_intra[pps] <> 0
+    v = this.tpps_chroma_offset[(pps * 2) + 0] as base.u32
+    this.chroma_offset_cb = v.min(no_more_than: 24)
+    v = this.tpps_chroma_offset[(pps * 2) + 1] as base.u32
+    this.chroma_offset_cr = v.min(no_more_than: 24)
+    this.direct_8x8_inference = this.tsps_direct_8x8[sps] <> 0
+    while i < 1024 {
+        this.mi_slice[i] = 0
+        i += 1
+    }
+    this.slice_num = 0
+    this.whole = this.tpps_sg_num[pps] > 1
+    this.sg_ready = false
+    this.slice_state = 0
+    this.rows_done = 0
+    this.mbs_done = 0
+    this.refs_complete = false
+    this.dsplit = false
+    this.psplit = false
+    this.px0 = 0
+    this.ex_cols = 0
+    this.pic_started = true
+    return ok
+}
+
+// Maps ref_idx i of list "list" (0 or 1) of the current slice to an arena
+// slot. In a field picture, add 64 for the slot's bottom field.
+pub func decoder.set_ref_slot!(list: base.u32, i: base.u32, slot: base.u32) {
+    if (args.list < 2) and (args.i < 32) {
+        this.ref_slot[(args.list * 32) + args.i] = (args.slot & 127) as base.u8
+    }
+}
+
+// Sets the implicit bi-prediction weight w0 (biased by 64, so in 0 ..= 192)
+// for list 0 ref_idx i0 and list 1 ref_idx i1.
+pub func decoder.set_implicit_weight!(i0: base.u32, i1: base.u32, w0: base.u32) {
+    if (args.i0 < 32) and (args.i1 < 32) {
+        this.implicit_w0[(args.i0 * 32) + args.i1] = (args.w0 & 0xFF) as base.u8
+    }
+}
+
+// MBAFF field macroblocks of parity par: the implicit weight w0 + 64 for
+// field ref_idx i0 and i1 (0 ..= 63), with the field picture order counts.
+pub func decoder.set_implicit_weight_field!(par: base.u32, i0: base.u32, i1: base.u32, w0: base.u32) {
+    if (args.par < 2) and (args.i0 < 64) and (args.i1 < 64) {
+        this.implicit_fld[(args.par * 4096) + (args.i0 * 64) + args.i1] = (args.w0 & 0xFF) as base.u8
+    }
+}
+
+// MBAFF field macroblocks of parity par: DistScaleFactor + 1024 for list 0
+// field ref_idx i (0 ..= 63).
+pub func decoder.set_direct_scale_field!(par: base.u32, i: base.u32, v: base.u32) {
+    if (args.par < 2) and (args.i < 64) {
+        this.dist_fld[(args.par * 64) + args.i] = args.v
+    }
+}
+
+// Sets DistScaleFactor + 1024 (0 ..= 2047) for list 0 ref_idx i, for
+// temporal direct prediction. Long-term references and equal picture order
+// counts take 256 + 1024.
+pub func decoder.set_direct_scale!(i: base.u32, v: base.u32) {
+    if args.i < 32 {
+        this.dist_scale[args.i] = args.v
+    }
+}
+
+// Sets the slot of RefPicList1[0] and whether it is a short-term reference.
+// fields is 1 when that slot was decoded as two field pictures, and parity
+// the colocated field: RefPicList1[0]'s parity in a field picture, else
+// the field with the smaller picture order count distance (clause
+// 8.4.1.2.1).
+pub func decoder.set_colocated!(slot: base.u32, short_term: base.u32, fields: base.u32, parity: base.u32) {
+    this.col_slot = args.slot & 63
+    this.col_short_term = args.short_term <> 0
+    this.col_fields = args.fields <> 0
+    this.col_par = args.parity & 1
+}
+
+// Sets the x264 build that wrote the stream, from its SEI version string,
+// or 0 when unknown. Builds before 151 need the compatibility rule of
+// cbf_term8.
+pub func decoder.set_x264_build!(build: base.u32) {
+    this.x264_old = (args.build > 0) and (args.build < 151)
+}
+
+// Sets the number of finished lines of each field (every second frame line
+// from line 0 or 1) of the picture in a slot. A frame with n finished
+// lines has (n + 1) / 2 top and n / 2 bottom field lines.
+pub func decoder.set_progress!(slot: base.u32, top: base.u32, bottom: base.u32) {
+    if args.slot < 64 {
+        this.progress[(args.slot * 2) + 0] = args.top
+        this.progress[(args.slot * 2) + 1] = args.bottom
+    }
+}
+
+// Declares that every reference picture is completely decoded.
+pub func decoder.set_refs_complete!(v: base.u32) {
+    this.refs_complete = args.v <> 0
+}
+
+pub func decoder.decoded_rows() base.u32 {
+    return this.rows_done
+}
+
+pub func decoder.decoded_mbs() base.u32 {
+    return this.mbs_done
+}
+
+pub func decoder.waiting_slot() base.u32 {
+    return this.wait_slot
+}
+
+// The field parity and the number of its lines that the waiting slot must
+// reach.
+pub func decoder.waiting_parity() base.u32 {
+    return this.wait_par
+}
+
+pub func decoder.waiting_lines() base.u32 {
+    return this.wait_lines
+}
+
+// Whether the colocated macroblocks' motion is stored. Records the wait
+// otherwise. A frame with k finished rows has 8 * k - 1 top field lines and
+// a field 16 * k - 3 lines (clause 8.4.1.2.1 picks the macroblocks).
+pri func decoder.col_ready!() base.bool {
+    var par : base.u32[..= 1]
+    var need : base.u32
+
+    if this.sh_mbaff {
+        // The colocated pair row (conservatively for MBAFF colocated
+        // frames, whose progress lags by a pair row).
+        par = this.col_par
+        need = (16 * (this.mb_y >> 1)) + 15
+        if this.col_fields {
+            need = (16 * (this.mb_y >> 1)) + 13
+        }
+        need = need.min(no_more_than: 8 * this.frame_hmbs)
+        if (this.progress[(this.col_slot * 2) + 0] >= need) and (this.progress[(this.col_slot * 2) + 1] >= need) {
+            return true
+        }
+        this.wait_slot = this.col_slot
+        this.wait_par = 0
+        if this.progress[(this.col_slot * 2) + 0] >= need {
+            this.wait_par = 1
+        }
+        this.wait_lines = need
+        return false
+    }
+    if this.col_fields {
+        par = this.col_par
+        if this.pic_field {
+            need = (16 * this.mb_y) + 13
+        } else {
+            need = (16 * (this.mb_y >> 1)) + 13
+        }
+    } else if this.pic_field {
+        need = (16 * this.mb_y) + 15
+    } else {
+        need = (8 * this.mb_y) + 7
+    }
+    need = need.min(no_more_than: 8 * this.frame_hmbs)
+    if this.progress[(this.col_slot * 2) + par] >= need {
+        return true
+    }
+    this.wait_slot = this.col_slot
+    this.wait_par = par
+    this.wait_lines = need
+    return false
+}
+
+pri func decoder.setup_neighbours!() {
+    var up : base.u32[..= 512]
+    var x : base.u32[..= 511]
+    var sn : base.u16
+
+    x = this.mb_x
+    sn = (this.slice_num & 0xFFFF) as base.u16
+    this.idx_cur = ((this.mb_y & 1) << 9) | x
+    up = ((this.mb_y + 1) & 1) << 9
+    this.avail_a = false
+    this.avail_b = false
+    this.avail_c = false
+    this.avail_d = false
+    if x > 0 {
+        this.idx_a = ((this.mb_y & 1) << 9) | (x - 1)
+        this.avail_a = this.mi_slice[this.idx_a] == sn
+    }
+    if this.mb_y > 0 {
+        this.idx_b = up | x
+        this.avail_b = this.mi_slice[this.idx_b] == sn
+        if (x + 1) < this.pic_wmbs {
+            this.idx_c = up | ((x + 1) & 511)
+            this.avail_c = this.mi_slice[this.idx_c] == sn
+        }
+        if x > 0 {
+            this.idx_d = up | (x - 1)
+            this.avail_d = this.mi_slice[this.idx_d] == sn
+        }
+    }
+    this.ia_a = this.avail_a
+    this.ia_b = this.avail_b
+    this.ia_a2 = this.avail_a
+    this.ia_c = this.avail_c
+    this.ia_d = this.avail_d
+    if this.constrained_intra {
+        if this.ia_a and ((this.mi_flags[this.idx_a] & 1) == 0) {
+            this.ia_a = false
+            this.ia_a2 = false
+        }
+        if this.ia_b and ((this.mi_flags[this.idx_b] & 1) == 0) {
+            this.ia_b = false
+        }
+        if this.ia_c and ((this.mi_flags[this.idx_c] & 1) == 0) {
+            this.ia_c = false
+        }
+        if this.ia_d and ((this.mi_flags[this.idx_d] & 1) == 0) {
+            this.ia_d = false
+        }
+    }
+}
+
+// Loads the neighbouring Intra 4x4 prediction modes: 0xFF where the
+// neighbour cannot be used and 2 (DC) for macroblocks that are not I_NxN.
+pri func decoder.load_i4_cache!() {
+    var k : base.u32[..= 4]
+
+    while k < 4 {
+        if this.ia_b {
+            this.c_i4[1 + k] = this.mi_i4[(this.idx_b * 16) + 12 + k]
+        } else {
+            this.c_i4[1 + k] = 0xFF
+        }
+        if this.ia_a or (this.sh_mbaff and this.avail_a) {
+            this.c_i4[8 + (8 * k)] = this.mi_i4[(this.idx_a * 16) + (4 * k) + 3]
+        } else {
+            this.c_i4[8 + (8 * k)] = 0xFF
+        }
+        k += 1
+    }
+}
+
+// Parses one macroblock (macroblock_layer or a skipped macroblock) and the
+// end_of_slice_flag that follows it.
+pri func decoder.parse_mb!(src: roslice base.u8, motion: roslice base.u8) {
+    var skip : base.u32[..= 1]
+    var t : base.u32[..= 48]
+    var ti : base.u32[..= 25]
+    var intra : base.bool
+    var lists : base.u32[..= 2]
+    var mv : base.u32
+    var i : base.u32[..= 4]
+    var sub : base.u32[..= 12]
+    var pair : base.u32[..= 8]
+    var u : base.u32[..= 23]
+    var b : base.u32[..= 1]
+    var v : base.u32
+
+    if this.whole {
+        this.whole_neighbours!()
+        this.setup_intra_avail!()
+    } else if not this.sh_mbaff {
+        this.setup_neighbours!()
+    }
+    this.m_flags = 0
+    this.m_cbp = 0
+    this.m_cbf = 0
+    this.m_coded = 0
+    this.m_ac = 0
+    this.m_dc_coded = 0
+    this.m_t8 = false
+    this.m_direct_mask = 0
+    this.m_chroma_mode = 0
+    this.m_i16_mode = 0
+    this.m_part = 0
+    this.m_pred0 = 1
+    this.m_pred1 = 1
+    this.m_ref0 = false
+    lists = 1
+    if this.sh_type == 1 {
+        lists = 2
+    }
+
+    if this.chroma_fmt >= 2 {
+        this.m_pcbf[0] = 0
+        this.m_pcbf[1] = 0
+        this.m_pcbf[2] = 0
+        this.m_pcoded[0] = 0
+        this.m_pcoded[1] = 0
+        this.m_pcoded[2] = 0
+        this.m_pac[0] = 0
+        this.m_pac[1] = 0
+        this.m_pac[2] = 0
+    }
+    if this.cavlc {
+        v = 0
+        while v < 48 {
+            this.m_tc[v] = 0
+            v += 1
+        }
+    }
+    if this.sh_mbaff {
+        skip = this.mbaff_pre!(src: args.src)
+    } else if this.cavlc {
+        // mb_skip_run, then that many skipped macroblocks, then a coded one
+        // when more_rbsp_data().
+        if this.sh_type <> 2 {
+            if this.cv_need_run {
+                this.cv_skip_left = this.cv_ue!(src: args.src)
+                this.cv_need_run = false
+            }
+            if this.cv_skip_left > 0 {
+                this.cv_skip_left -= 1
+                skip = 1
+            }
+        }
+    } else if this.sh_type <> 2 {
+        skip = this.decode_skip_flag!(src: args.src)
+    }
+    if skip <> 0 {
+        if this.sh_type == 0 {
+            this.m_kind = K_PSKIP
+            this.m_flags = F_SKIP
+            this.load_motion_cache!(lists: 1)
+            mv = this.pskip_mv()
+            this.fill_ref!(list: 0, bx: 0, by: 0, w: 4, h: 4, v: 0)
+            this.fill_mv!(list: 0, bx: 0, by: 0, w: 4, h: 4, mv: mv, mvd: 0)
+        } else {
+            this.m_kind = K_BSKIP
+            this.m_flags = F_SKIP | F_DIRECT16
+            this.m_part = 3
+            this.m_direct_mask = 15
+            this.load_motion_cache!(lists: 2)
+            this.load_col!(motion: args.motion)
+            this.direct_setup!()
+            this.direct_quadrant!(b8: 0)
+            this.direct_quadrant!(b8: 1)
+            this.direct_quadrant!(b8: 2)
+            this.direct_quadrant!(b8: 3)
+        }
+        this.last_dqp = 0
+        if this.cavlc {
+            this.m_end = (this.cv_skip_left == 0) and (not this.cv_more())
+        } else if this.sh_mbaff and (this.m_bot == 0) {
+            // MBAFF: no end_of_slice_flag after top macroblocks.
+            this.m_end = false
+        } else {
+            b = this.terminate!(src: args.src)
+            this.m_end = b <> 0
+        }
+        return nothing
+    }
+
+    intra = true
+    if this.sh_type == 2 {
+        ti = this.decode_mb_type_i!(src: args.src, kind: 0)
+    } else if this.sh_type == 0 {
+        t = this.decode_mb_type_p!(src: args.src)
+        if t >= 5 {
+            v = t - 5
+            ti = v.min(no_more_than: 25)
+        } else {
+            intra = false
+        }
+    } else {
+        t = this.decode_mb_type_b!(src: args.src)
+        if t >= 23 {
+            v = t - 23
+            ti = v.min(no_more_than: 25)
+        } else {
+            intra = false
+        }
+    }
+
+    if intra {
+        if ti == 0 {
+            this.m_kind = K_I4
+            this.m_flags = F_INTRA | F_I4
+            if this.transform_8x8 {
+                b = this.decode_t8_flag!(src: args.src)
+                if b <> 0 {
+                    this.m_t8 = true
+                    this.m_flags = F_INTRA | F_I4 | F_T8
+                }
+            }
+        } else if ti == 25 {
+            this.m_kind = K_PCM
+            this.m_flags = F_INTRA | F_PCM
+            this.m_cbp = 0x2F
+            this.m_cbf = 0x7FF_FFFF
+            this.m_pcbf[0] = 0x7FF_FFFF
+            this.m_pcbf[1] = 0x7FF_FFFF
+            this.m_pcbf[2] = 0x7FF_FFFF
+            this.decode_pcm!(src: args.src)
+            this.last_dqp = 0
+            this.end_mb!(src: args.src)
+            return nothing
+        } else {
+            this.m_kind = K_I16
+            this.m_flags = F_INTRA | F_I16
+            u = ti - 1
+            this.m_i16_mode = u & 3
+            this.m_cbp = (((u >> 2) % 3) << 4)
+            if (this.chroma_fmt == 0) or (this.chroma_fmt == 3) {
+                this.m_cbp = 0
+            }
+            if u >= 12 {
+                this.m_cbp |= 15
+            }
+        }
+        if this.m_kind == K_I4 {
+            this.load_i4_cache!()
+            if this.m_t8 {
+                this.decode_i8_modes!(src: args.src)
+            } else {
+                this.decode_i4_modes!(src: args.src)
+            }
+        }
+        this.m_chroma_mode = 0
+        if (this.chroma_fmt == 1) or (this.chroma_fmt == 2) {
+            this.m_chroma_mode = this.decode_chroma_mode!(src: args.src)
+        }
+    } else if this.sh_type == 0 {
+        this.m_kind = K_P
+        this.load_motion_cache!(lists: 1)
+        if t < 3 {
+            this.m_part = t & 3
+            this.parse_partitions!(src: args.src)
+        } else {
+            // P_8x8, or P_8x8ref0 (CAVLC only) with every ref_idx_l0 0.
+            this.m_part = 3
+            this.m_ref0 = t == 4
+            while i < 4 {
+                sub = this.decode_sub_type_p!(src: args.src)
+                this.m_sub[i] = sub as base.u8
+                i += 1
+            }
+            this.parse_sub_partitions!(src: args.src)
+        }
+    } else {
+        this.load_motion_cache!(lists: 2)
+        if t == 0 {
+            this.m_kind = K_BDIRECT
+            this.m_flags = F_DIRECT16
+            this.m_part = 3
+            this.m_direct_mask = 15
+            this.load_col!(motion: args.motion)
+            this.direct_setup!()
+            this.direct_quadrant!(b8: 0)
+            this.direct_quadrant!(b8: 1)
+            this.direct_quadrant!(b8: 2)
+            this.direct_quadrant!(b8: 3)
+        } else if t <= 3 {
+            this.m_kind = K_B
+            this.m_part = 0
+            this.m_pred0 = t
+            this.parse_partitions!(src: args.src)
+        } else if t <= 21 {
+            this.m_kind = K_B
+            if (t & 1) == 0 {
+                this.m_part = 1
+            } else {
+                this.m_part = 2
+            }
+            v = (t - 4) >> 1
+            pair = v.min(no_more_than: 8)
+            this.m_pred0 = B_PART0[pair]
+            this.m_pred1 = B_PART1[pair]
+            this.parse_partitions!(src: args.src)
+        } else {
+            this.m_kind = K_B
+            this.m_part = 3
+            while i < 4 {
+                sub = this.decode_sub_type_b!(src: args.src)
+                this.m_sub[i] = sub as base.u8
+                if sub == 0 {
+                    this.m_direct_mask |= (1 as base.u32) << i
+                }
+                i += 1
+            }
+            if this.m_direct_mask <> 0 {
+                this.load_col!(motion: args.motion)
+                this.direct_setup!()
+                i = 0
+                while i < 4 {
+                    if ((this.m_direct_mask >> i) & 1) <> 0 {
+                        this.direct_quadrant!(b8: i & 3)
+                    }
+                    i += 1
+                }
+                // As in FFmpeg, blocks (2, 0) and (2, 2) stay unavailable as
+                // neighbour C while the remaining sub-macroblocks are parsed.
+                this.c_ref[11] = NA
+                this.c_ref[27] = NA
+                this.c_ref[51] = NA
+                this.c_ref[67] = NA
+            }
+            this.parse_sub_partitions!(src: args.src)
+        }
+    }
+
+    if this.m_kind <> K_I16 {
+        this.m_cbp = this.decode_cbp!(src: args.src)
+        if this.transform_8x8 and ((this.m_cbp & 15) <> 0) and ((this.m_flags & F_INTRA) == 0) and
+                this.inter_t8_allowed() {
+            b = this.decode_t8_flag!(src: args.src)
+            if b <> 0 {
+                this.m_t8 = true
+                this.m_flags |= F_T8
+            }
+        }
+    }
+    if (this.m_cbp <> 0) or (this.m_kind == K_I16) {
+        this.qp = this.decode_qp_delta!(src: args.src)
+        this.m_lossless = this.sh_lossless and (this.qp == 0)
+        if this.cavlc {
+            this.decode_residual_cavlc!(src: args.src)
+        } else {
+            this.decode_residual!(src: args.src)
+        }
+    } else {
+        this.last_dqp = 0
+        this.m_lossless = false
+    }
+    this.end_mb!(src: args.src)
+}
+
+// Saves the information about the current macroblock that later
+// macroblocks and the deblocking filter use.
+pri func decoder.store_mb_info!(motion: slice base.u8) {
+    var cur : base.u32[..= 1024]
+    var q : base.u32[..= 87]
+    var v : base.u32
+    var r : base.u32[..= 48]
+    var dbk : base.u32[..= 15]
+    var ntc : base.u32[..= 48]
+
+    cur = this.idx_cur
+    this.mi_slice[cur] = (this.slice_num & 0xFFFF) as base.u16
+    this.mi_flags[cur] = (this.m_flags & 0xFF) as base.u8
+    if this.m_field {
+        this.mi_flags[cur] = ((this.m_flags | F_FIELD) & 0xFF) as base.u8
+    }
+    this.mi_cbp[cur] = this.m_cbp as base.u8
+    this.mi_cbf[cur] = this.m_cbf
+    ntc = 24
+    if this.chroma_fmt >= 2 {
+        this.mi_cbf3[(cur * 2) + 0] = this.m_pcbf[1]
+        this.mi_cbf3[(cur * 2) + 1] = this.m_pcbf[2]
+        ntc = 32
+        if this.chroma_fmt == 3 {
+            ntc = 48
+        }
+    }
+    if this.cavlc {
+        while (r < ntc) and (r < 48) {
+            this.mi_tc[(cur * 48) + r] = this.m_tc[r]
+            r += 1
+        }
+        r = 0
+    }
+    this.mi_chroma_mode[cur] = this.m_chroma_mode as base.u8
+    // QP'Y and QP'C, with QPY = 0 for I_PCM (clause 8.7.2.2).
+    q = this.qp
+    if this.m_kind == K_PCM {
+        q = this.bd_off
+    }
+    this.mi_qp[cur] = q as base.u8
+    this.mi_qpc[(cur * 2) + 0] = this.chroma_qp_of(q: q, co: this.chroma_offset_cb) as base.u8
+    this.mi_qpc[(cur * 2) + 1] = this.chroma_qp_of(q: q, co: this.chroma_offset_cr) as base.u8
+    dbk = this.sh_disable_deblock
+    if this.sh_type == 1 {
+        dbk |= 4
+    }
+    if this.sh_sp {
+        // Deblocking treats SP slice macroblocks like intra ones (8.7.2.1).
+        dbk |= 8
+    }
+    this.mi_dbk[cur] = dbk as base.u8
+    this.mi_alpha[cur] = this.sh_alpha_off as base.u8
+    this.mi_beta[cur] = this.sh_beta_off as base.u8
+    this.mi_direct[cur] = this.m_direct_mask as base.u8
+    if this.m_kind == K_I4 {
+        while r < 16 {
+            this.mi_i4[(cur * 16) + r] = this.m_i4[r]
+            r += 1
+        }
+    } else {
+        while r < 16 {
+            this.mi_i4[(cur * 16) + r] = 2
+            r += 1
+        }
+    }
+    this.store_motion!(motion: args.motion)
+}
+
+// Decodes the slice data of the slice whose header was parsed last. It
+// returns "@h264 row complete" after each finished macroblock row,
+// "@h264 reference wait" when a reference picture row is not decoded yet
+// (see wait_slot and wait_rows) and ok at the end of the slice. Call it
+// again with the same arguments after either note.
+pub func decoder.decode_slice!(arena: slice base.u8, motion: slice base.u8, src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.slice_body!(arena: args.arena, motion: args.motion, rec: args.arena[.. 0], src: args.src)
+    return status
+}
+
+// decode_slice! for a picture split with set_record_split!: each parsed
+// macroblock goes to rec, the records of the current macroblock row
+// (decoded_rows()), at RECORD_BYTES * mb_x.
+pub func decoder.decode_slice_records!(arena: slice base.u8, motion: slice base.u8, rec: slice base.u8, src: roslice base.u8) base.status {
+    var status : base.status
+
+    if not this.psplit {
+        return "#bad h264 argument"
+    }
+    status = this.slice_body!(arena: args.arena, motion: args.motion, rec: args.rec, src: args.src)
+    return status
+}
+
+pri func decoder.slice_body!(arena: slice base.u8, motion: slice base.u8, rec: slice base.u8, src: roslice base.u8) base.status {
+    var good : base.bool
+    var row_end : base.bool
+    var v : base.u32
+    var k : base.u32
+
+    if not this.pic_started {
+        return "#bad h264 argument"
+    }
+    if this.slice_state == 3 {
+        this.slice_state = 0
+        return ok
+    }
+    if this.slice_state == 0 {
+        if not this.sh_valid {
+            return "#bad h264 argument"
+        }
+        if this.sh_type > 2 {
+            return "#unsupported h264 feature"
+        }
+        if this.sh_sp and ((this.tpps_cabac[this.sh_pps] <> 0) or (this.chroma_fmt <> 1) or this.hbd or
+                this.sh_mbaff or (this.tpps_transform_8x8[this.sh_pps] <> 0) or this.sh_lossless) {
+            // SP slices only as in the Extended profile.
+            return "#unsupported h264 feature"
+        }
+        // MBAFF frames keep four macroblock rows of neighbour information
+        // in 1024 entries.
+        if this.sh_mbaff and (this.pic_wmbs > 256) {
+            return "#unsupported h264 feature"
+        }
+        if (this.sh_type == 1) and (not this.sh_direct_spatial) {
+            // Temporal direct: map arena slots (with their parity in field
+            // pictures) to their lowest list 0 ref_idx.
+            v = 0
+            while v < 128 {
+                this.col_map[v] = 0xFF
+                v += 1
+            }
+            v = this.sh_num_ref0.min(no_more_than: 32)
+            while v > 0 {
+                v -= 1
+                k = this.ref_slot[v & 31] as base.u32
+                this.col_map[((k & 63) << 1) | ((k >> 6) & 1)] = (v & 31) as base.u8
+            }
+        }
+        if (this.sh_field_pic and (not this.pic_field)) or (this.pic_field and (not this.sh_field_pic)) or
+                (this.sh_bottom <> this.pic_bottom) {
+            return "#bad h264 slice header"
+        }
+        this.set_scan!(field: this.pic_field)
+        if this.sh_first_mb >= this.pic_mbs {
+            return "#bad h264 slice header"
+        }
+        if this.sh_mbaff and (this.sh_first_mb >= (this.pic_mbs >> 1)) {
+            return "#bad h264 slice header"
+        }
+        if this.slice_num >= 65535 {
+            return "#unsupported h264 feature"
+        }
+        this.slice_num += 1
+        if this.whole {
+            v = this.whole_slice_start!()
+            if v == 2 {
+                return "#unsupported h264 feature"
+            } else if v <> 0 {
+                return "#bad h264 slice header"
+            }
+        }
+        this.qp = this.sh_qp
+        this.last_dqp = 0
+        this.m_nref0 = this.sh_num_ref0
+        this.m_nref1 = this.sh_num_ref1
+        this.transform_8x8 = this.tpps_transform_8x8[this.sh_pps] <> 0
+        this.weight_mode = 0
+        if this.sh_type == 0 {
+            if this.tpps_weighted_pred[this.sh_pps] <> 0 {
+                this.weight_mode = 1
+            }
+        } else if this.sh_type == 1 {
+            v = this.tpps_weighted_bipred[this.sh_pps] as base.u32
+            this.weight_mode = v.min(no_more_than: 2)
+        }
+        this.cavlc = this.tpps_cabac[this.sh_pps] == 0
+        if this.cavlc {
+            this.cv_start!(src: args.src)
+        } else {
+            this.init_contexts!()
+            this.cabac_start!(src: args.src, pos: this.sh_data_byte)
+        }
+        if this.pic_wmbs == 0 {
+            return "#bad h264 argument"
+        }
+        this.mb_addr = this.sh_first_mb
+        v = this.mb_addr % this.pic_wmbs
+        this.mb_x = v.min(no_more_than: 511)
+        v = this.mb_addr / this.pic_wmbs
+        this.mb_y = v.min(no_more_than: 511)
+        if this.sh_mbaff {
+            // first_mb_in_slice counts macroblock pairs.
+            this.mb_addr = this.sh_first_mb ~mod* 2
+            v = this.sh_first_mb / this.pic_wmbs
+            this.mb_y = v.min(no_more_than: 255) * 2
+        }
+        this.mc_mby = this.mb_y
+        if this.dsplit and (this.mb_addr <> this.mbs_done) {
+            // Split pictures need their slices in order without gaps:
+            // decode this one again without set_deblock_split!.
+            return "@h264 split gap"
+        }
+        this.slice_state = 2
+    }
+
+    while true {
+        if this.slice_state == 2 {
+            if this.mb_addr >= this.pic_mbs {
+                return "#bad h264 slice data"
+            }
+            // Direct prediction reads the colocated macroblock's motion.
+            if (this.sh_type == 1) and (not this.refs_complete) {
+                good = this.col_ready!()
+                if not good {
+                    return "@h264 reference wait"
+                }
+            }
+            this.parse_mb!(src: args.src, motion: args.motion)
+            if this.cabac_overrun {
+                return "#bad h264 slice data"
+            }
+            this.slice_state = 1
+        }
+
+        if this.psplit {
+            // The macroblock information first: recon_row! takes the
+            // deblocking part of it from the record.
+            this.store_mb_info!(motion: args.motion)
+            good = this.export_mb!(rec: args.rec)
+            if not good {
+                return "#short h264 buffer"
+            }
+        } else {
+            if this.whole and ((this.m_flags & F_INTRA) <> 0) {
+                this.whole_load_edges!(arena: args.arena)
+            }
+            if this.chroma_fmt == 3 {
+                good = this.recon444!(arena: args.arena)
+                if not good {
+                    return "@h264 reference wait"
+                }
+            } else {
+                if (this.m_flags & F_INTRA) <> 0 {
+                    if this.m_kind <> K_PCM {
+                        this.recon_intra!()
+                    }
+                } else {
+                    good = this.recon_inter!(arena: args.arena)
+                    if not good {
+                        return "@h264 reference wait"
+                    }
+                }
+                this.write_back!()
+            }
+            if this.whole {
+                this.whole_store_mb!(arena: args.arena)
+            }
+            this.store_mb_info!(motion: args.motion)
+        }
+        this.mbs_done ~mod+= 1
+
+        this.slice_state = 2
+        if this.m_end {
+            this.slice_state = 3
+        }
+        if this.whole {
+            if this.slice_state == 3 {
+                this.slice_state = 0
+                return ok
+            }
+            this.whole_next_mb!()
+            continue
+        }
+        if this.sh_mbaff {
+            this.mb_addr ~mod+= 1
+            if (this.mb_y & 1) == 0 {
+                // On to the bottom macroblock of the pair.
+                this.mb_y |= 1
+                continue
+            }
+            if (this.mb_x + 1) >= this.pic_wmbs {
+                if this.dsplit {
+                    this.save_pair_lines!()
+                } else {
+                    this.finish_pair_row!(arena: args.arena)
+                }
+                this.mb_x = 0
+                // Pair row P leaves frame rows up to 2 * P + 1 final (in
+                // the 16 * rows - 3 lines sense): see finish_pair_row.
+                this.rows_done = this.mb_y
+                v = this.mb_y + 1
+                this.mb_y = v.min(no_more_than: 511)
+                if this.mb_y >= this.pic_hmbs {
+                    this.rows_done = this.pic_hmbs
+                }
+                return "@h264 row complete"
+            }
+            if this.mb_x < 511 {
+                this.mb_x += 1
+            }
+            this.mb_y &= 0x1FE
+            if this.slice_state == 3 {
+                this.slice_state = 0
+                return ok
+            }
+            continue
+        }
+        row_end = (this.mb_x + 1) >= this.pic_wmbs
+        if row_end {
+            if not this.dsplit {
+                this.finish_row!(arena: args.arena)
+            }
+            this.rows_done = this.mb_y + 1
+        }
+        this.mb_addr ~mod+= 1
+        if row_end {
+            this.mb_x = 0
+            if this.mb_y < 511 {
+                this.mb_y += 1
+            }
+            this.mc_mby = this.mb_y
+            return "@h264 row complete"
+        }
+        if this.mb_x < 511 {
+            this.mb_x += 1
+        }
+        if this.slice_state == 3 {
+            this.slice_state = 0
+            return ok
+        }
+    }
+    return ok
+}
+
+// Ends the current picture. It returns an error when some macroblocks were
+// not decoded.
+pub func decoder.finish_picture!() base.status {
+    this.pic_started = false
+    this.sh_valid = false
+    if this.mbs_done <> this.pic_mbs {
+        return "#bad h264 slice data"
+    }
+    return ok
+}

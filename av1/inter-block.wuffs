@@ -1,0 +1,354 @@
+// AV1 inter block syntax and the intra mode used in inter frames.
+// The caller supplies block neighbors and decides which optional symbols are present.
+
+pri const INTER_NEAREST_MV : base.u32 = 13
+pri const INTER_NEAR_MV : base.u32 = 14
+pri const INTER_GLOBAL_MV : base.u32 = 15
+pri const INTER_NEW_MV : base.u32 = 16
+pri const INTER_NEIGHBOR_UNAVAILABLE : base.u32 = 8
+pri const INTER_SWITCHABLE_FILTER : base.u32 = 4
+
+// Indices are width and height in log2 units of four samples. The sentinel
+// 22 marks dimensions that cannot occur in an AV1 partition.
+pri const INTER_BLOCK_SIZE : roarray[6] roarray[6] base.u32[..= 22] = [
+    [0, 1, 16, 22, 22, 22],
+    [2, 3, 4, 18, 22, 22],
+    [17, 5, 6, 7, 20, 22],
+    [22, 19, 8, 9, 10, 22],
+    [22, 22, 21, 11, 12, 13],
+    [22, 22, 22, 22, 14, 15],
+]
+
+pri struct inter_block_reader?(
+    above_ref : base.u32[..= 8],
+    left_ref : base.u32[..= 8],
+    above_ref2 : base.u32[..= 7],
+    left_ref2 : base.u32[..= 7],
+    filter_x : base.u32[..= 3],
+    filter_y : base.u32[..= 3],
+    ref0 : base.u32[..= 7],
+    ref1 : base.u32[..= 7],
+    compound_type : base.u32[..= 3],
+    wedge_index : base.u32[..= 15],
+    mask_sign : base.bool,
+) + (
+    cdf : array[107] array[15] base.u16,
+    compound_cdf : array[101] array[15] base.u16,
+    compound_wedge_count : array[22] base.u16,
+    inter_intra_cdf : array[11] array[15] base.u16,
+)
+
+pri func inter_block_reader.begin!() {
+    var i : base.u32[..= 107]
+    var j : base.u32[..= 15]
+    while i < 107 {
+        j = 0
+        while j < 15,
+                inv i < 107, {
+            this.cdf[i][j] = INTER_BLOCK_CDFS[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    this.set_neighbors!(above_ref: INTER_NEIGHBOR_UNAVAILABLE, left_ref: INTER_NEIGHBOR_UNAVAILABLE,
+            above_ref2: 0, left_ref2: 0)
+    this.filter_x = 0
+    this.filter_y = 0
+    this.begin_compound!()
+    this.begin_inter_intra!()
+}
+
+// Reference codes are 0 for intra, 1 through 7 for LAST through ALTREF,
+// and 8 for an unavailable edge. A secondary ref of 0 means no second
+// inter reference. It also covers the intra reference of an inter-intra block.
+pri func inter_block_reader.set_neighbors!(above_ref: base.u32[..= 8], left_ref: base.u32[..= 8],
+        above_ref2: base.u32[..= 7], left_ref2: base.u32[..= 7]) {
+    this.above_ref = args.above_ref
+    this.left_ref = args.left_ref
+    this.above_ref2 = 0
+    this.left_ref2 = 0
+    if (args.above_ref > 0) and (args.above_ref < INTER_NEIGHBOR_UNAVAILABLE) {
+        this.above_ref2 = args.above_ref2
+    }
+    if (args.left_ref > 0) and (args.left_ref < INTER_NEIGHBOR_UNAVAILABLE) {
+        this.left_ref2 = args.left_ref2
+    }
+}
+
+pri func tile_decoder.read_inter_symbol!(src: roslice base.u8, model: base.u32[..= 106], n: base.u32[..= 14]) base.u32 {
+    var symbol : base.u32
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.inter_block.cdf[args.model][..] as ptr array[15] base.u16, n: args.n, adapt: this.adapt)
+    return symbol
+}
+
+// Only present if skip mode is enabled, the block is at least 8x8, and
+// applicable segmentation features did not imply single-reference prediction.
+pri func tile_decoder.read_inter_skip_mode!(src: roslice base.u8, above_skip: base.bool, left_skip: base.bool) base.bool {
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 1]
+    var symbol : base.u32
+    if args.above_skip {
+        above = 1
+    }
+    if args.left_skip {
+        left = 1
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_SKIP_MODE + above + left, n: 2)
+    return symbol <> 0
+}
+
+pri func inter_block_reader.intra_inter_context() base.u32[..= 3] {
+    if (this.above_ref == 0) and (this.left_ref == 0) {
+        return 3
+    }
+    if (this.above_ref == 0) or (this.left_ref == 0) {
+        if (this.above_ref == INTER_NEIGHBOR_UNAVAILABLE) or
+                (this.left_ref == INTER_NEIGHBOR_UNAVAILABLE) {
+            return 2
+        }
+        return 1
+    }
+    return 0
+}
+
+pri func tile_decoder.read_is_inter!(src: roslice base.u8) base.bool {
+    var symbol : base.u32
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_IS_INTER + this.inter_block.intra_inter_context(), n: 2)
+    return symbol <> 0
+}
+
+pri func inter_block_reader.compound_context() base.u32[..= 4] {
+    var above_backward : base.bool
+    var left_backward : base.bool
+
+    above_backward = (this.above_ref >= 5) and (this.above_ref <= 7)
+    left_backward = (this.left_ref >= 5) and (this.left_ref <= 7)
+    if (this.above_ref2 > 0) and (this.left_ref2 > 0) {
+        return 4
+    }
+    if this.above_ref2 > 0 {
+        if left_backward or (this.left_ref == 0) or (this.left_ref == INTER_NEIGHBOR_UNAVAILABLE) {
+            return 3
+        }
+        return 2
+    }
+    if this.left_ref2 > 0 {
+        if above_backward or (this.above_ref == 0) or (this.above_ref == INTER_NEIGHBOR_UNAVAILABLE) {
+            return 3
+        }
+        return 2
+    }
+    if (above_backward and (not left_backward)) or (left_backward and (not above_backward)) or
+            ((this.above_ref == INTER_NEIGHBOR_UNAVAILABLE) and
+             (this.left_ref == INTER_NEIGHBOR_UNAVAILABLE)) {
+        return 1
+    }
+    return 0
+}
+
+// Only present for blocks at least 8x8 in frames that select the reference
+// mode per block, when segmentation has not fixed the reference.
+pri func tile_decoder.read_compound_flag!(src: roslice base.u8) base.bool {
+    var symbol : base.u32
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_COMPOUND + this.inter_block.compound_context(), n: 2)
+    return symbol <> 0
+}
+
+pri func inter_block_reader.ref_count(lo: base.u32, hi: base.u32) base.u32 {
+    var count : base.u32
+    if (this.above_ref >= args.lo) and (this.above_ref <= args.hi) {
+        count ~sat+= 1
+    }
+    if (this.left_ref >= args.lo) and (this.left_ref <= args.hi) {
+        count ~sat+= 1
+    }
+    if (this.above_ref2 >= args.lo) and (this.above_ref2 <= args.hi) {
+        count ~sat+= 1
+    }
+    if (this.left_ref2 >= args.lo) and (this.left_ref2 <= args.hi) {
+        count ~sat+= 1
+    }
+    return count
+}
+
+pri func tile_decoder.read_inter_ref_bit!(src: roslice base.u8, node: base.u32[..= 5], first: base.u32, second: base.u32) base.bool {
+    var context : base.u32[..= 2]
+    var symbol : base.u32
+    if args.first > args.second {
+        context = 2
+    } else if args.first == args.second {
+        context = 1
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_REF + (6 * context) + args.node, n: 2)
+    return symbol <> 0
+}
+
+pri func tile_decoder.read_single_reference!(src: roslice base.u8) base.u32[1 ..= 7] {
+    var select_second : base.bool
+    select_second = this.read_inter_ref_bit!(src: args.src, node: 0,
+            first: this.inter_block.ref_count(lo: 1, hi: 4), second: this.inter_block.ref_count(lo: 5, hi: 7))
+    if select_second {
+        select_second = this.read_inter_ref_bit!(src: args.src, node: 1,
+                first: this.inter_block.ref_count(lo: 5, hi: 6), second: this.inter_block.ref_count(lo: 7, hi: 7))
+        if select_second {
+            return 7
+        }
+        select_second = this.read_inter_ref_bit!(src: args.src, node: 5,
+                first: this.inter_block.ref_count(lo: 5, hi: 5), second: this.inter_block.ref_count(lo: 6, hi: 6))
+        if select_second {
+            return 6
+        }
+        return 5
+    }
+    select_second = this.read_inter_ref_bit!(src: args.src, node: 2,
+            first: this.inter_block.ref_count(lo: 1, hi: 2), second: this.inter_block.ref_count(lo: 3, hi: 4))
+    if select_second {
+        select_second = this.read_inter_ref_bit!(src: args.src, node: 4,
+                first: this.inter_block.ref_count(lo: 3, hi: 3), second: this.inter_block.ref_count(lo: 4, hi: 4))
+        if select_second {
+            return 4
+        }
+        return 3
+    }
+    select_second = this.read_inter_ref_bit!(src: args.src, node: 3,
+            first: this.inter_block.ref_count(lo: 1, hi: 1), second: this.inter_block.ref_count(lo: 2, hi: 2))
+    if select_second {
+        return 2
+    }
+    return 1
+}
+
+// The packed context comes from the motion vector candidate stack. Zero
+// is returned only when the caller supplied an invalid context.
+pri func tile_decoder.read_single_mode!(src: roslice base.u8, context: base.u32) base.u32 {
+    var new_context : base.u32[..= 7]
+    var ref_context : base.u32[..= 15]
+    var symbol : base.u32
+    new_context = args.context & 7
+    ref_context = (args.context >> 4) & 15
+    if (new_context >= 6) or (ref_context >= 6) {
+        return 0
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_NEW + new_context, n: 2)
+    if symbol == 0 {
+        return INTER_NEW_MV
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_GLOBAL + ((args.context >> 3) & 1), n: 2)
+    if symbol == 0 {
+        return INTER_GLOBAL_MV
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_REFMV + ref_context, n: 2)
+    if symbol == 0 {
+        return INTER_NEAREST_MV
+    }
+    return INTER_NEAR_MV
+}
+
+// One reference-list step, coded only when another candidate is available.
+pri func tile_decoder.read_drl!(src: roslice base.u8, context: base.u32[..= 2]) base.bool {
+    var symbol : base.u32
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_DRL + args.context, n: 2)
+    return symbol <> 0
+}
+
+pri func tile_decoder.read_inter_intra_y_mode!(src: roslice base.u8, w: base.u32[..= 5], h: base.u32[..= 5]) base.u32 {
+    var group : base.u32[..= 3]
+    var symbol : base.u32
+    group = args.w.min(no_more_than: args.h).min(no_more_than: 3)
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_INTRA_Y + group, n: 13)
+    return symbol
+}
+
+pri func tile_decoder.read_interintra_flag!(src: roslice base.u8, w: base.u32[..= 5], h: base.u32[..= 5]) base.bool {
+    var size : base.u32[..= 22]
+    var symbol : base.u32
+    var group : base.u32[..= 3]
+    size = INTER_BLOCK_SIZE[args.w][args.h]
+    if (size < 3) or (size > 9) {
+        return false
+    }
+    group = args.w.min(no_more_than: args.h).min(no_more_than: 3)
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_INTERINTRA + group, n: 2)
+    return symbol <> 0
+}
+
+// The caller determines whether no variation, OBMC, or both OBMC and warped
+// motion are available from the frame flags, block mode and its neighbors.
+pri func tile_decoder.read_motion_mode!(src: roslice base.u8, w: base.u32[..= 5], h: base.u32[..= 5],
+        last_allowed: base.u32[..= 2]) base.u32 {
+    var size : base.u32[..= 22]
+    var symbol : base.u32
+    if (args.last_allowed == 0) or (args.w == 0) or (args.h == 0) {
+        return 0
+    }
+    size = INTER_BLOCK_SIZE[args.w][args.h]
+    if size >= 22 {
+        return 0
+    }
+    if args.last_allowed == 1 {
+        symbol = this.read_inter_symbol!(src: args.src,
+                model: INTER_BLOCK_OBMC + size, n: 2)
+        return symbol
+    }
+    symbol = this.read_inter_symbol!(src: args.src,
+            model: INTER_BLOCK_MOTION + size, n: 3)
+    return symbol
+}
+
+pri func inter_block_reader.filter_context(reference: base.u32[1 ..= 7],
+        above: base.u32[..= 3], left: base.u32[..= 3]) base.u32[..= 3] {
+    var above_type : base.u32[..= 3]
+    var left_type : base.u32[..= 3]
+    above_type = 3
+    left_type = 3
+    if (this.above_ref == args.reference) or (this.above_ref2 == args.reference) {
+        above_type = args.above
+    }
+    if (this.left_ref == args.reference) or (this.left_ref2 == args.reference) {
+        left_type = args.left
+    }
+    if (above_type == left_type) or (left_type == 3) {
+        return above_type
+    }
+    if above_type == 3 {
+        return left_type
+    }
+    return 3
+}
+
+// A switchable frame filter codes vertical before horizontal. For skip
+// mode, warped motion, and non-translational global motion, the caller
+// passes the unswitched fixed filter (regular if the frame is switchable).
+pri func tile_decoder.read_inter_filters!(src: roslice base.u8, reference: base.u32[1 ..= 7], frame_filter: base.u32[..= 4],
+        dual: base.bool, above_x: base.u32[..= 3], above_y: base.u32[..= 3],
+        left_x: base.u32[..= 3], left_y: base.u32[..= 3]) {
+    var context : base.u32[..= 3]
+    var filter : base.u32
+    if args.frame_filter < INTER_SWITCHABLE_FILTER {
+        this.inter_block.filter_y = args.frame_filter
+        this.inter_block.filter_x = args.frame_filter
+    } else {
+        context = this.inter_block.filter_context(reference: args.reference, above: args.above_y, left: args.left_y)
+        filter = this.read_inter_symbol!(src: args.src,
+                model: INTER_BLOCK_FILTER + context, n: 3)
+        this.inter_block.filter_y = filter.min(no_more_than: 2)
+        this.inter_block.filter_x = this.inter_block.filter_y
+        if args.dual {
+            context = this.inter_block.filter_context(reference: args.reference, above: args.above_x, left: args.left_x)
+            filter = this.read_inter_symbol!(src: args.src,
+                    model: INTER_BLOCK_FILTER + 4 + context, n: 3)
+            this.inter_block.filter_x = filter.min(no_more_than: 2)
+        }
+    }
+}

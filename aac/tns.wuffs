@@ -1,0 +1,418 @@
+// AAC temporal noise shaping with 1024-sample framing, at any sampling
+// frequency index.
+// ISO/IEC 14496-3, subpart 4, TNS syntax and all-pole decoder filter.
+pub status "#truncated AAC TNS data"
+pub status "#invalid AAC TNS data"
+pub status "#AAC TNS spectrum outside synthesis range"
+pub status "#unsupported AAC TNS sample rate"
+
+pri struct tns_state?(
+    util : base.utility,
+    saved_windows : base.u32[..= 8],
+    saved_bit_offset : base.u64,
+    // The latest lattice product, a signed 128-bit Q88 value.
+    t_hi : base.u64,
+    t_lo : base.u64,
+    // Filter in the encoder direction (FIR), for long-term prediction.
+    analysis : base.bool,
+) + (
+    bits : bit_reader,
+    wide : wide_math,
+    bands : band_table,
+    filters : array[8] base.u8,
+    band_lengths : array[24] base.u8,
+    orders : array[24] base.u8,
+    directions : array[24] base.u8,
+    // Q63 reflection coefficients, twelve per filter slot.
+    reflection : array[288] base.u64,
+    // The Q36 spectrum being filtered.
+    x : array[1024] base.u64,
+    // Lattice backward states g_0 .. g_11, signed 128-bit Q88 values.
+    g_hi : array[16] base.u64,
+    g_lo : array[16] base.u64,
+)
+
+pri func tns_state.present() base.bool {
+    return this.saved_windows <> 0
+}
+
+pri func tns_state.clear!() {
+    this.saved_windows = 0
+    this.saved_bit_offset = 0
+}
+
+pri func tns_state.end_bit_offset() base.u64 {
+    return this.saved_bit_offset
+}
+
+pri func tns_state.parse!(src: roslice base.u8, bit_offset: base.u64, short: base.bool) base.status {
+    var window : base.u32
+    var windows : base.u32[..= 8]
+    var count : base.u32
+    var filter : base.u32
+    var slot : base.u32
+    var length : base.u32
+    var order : base.u32
+    var direction : base.u32
+    var compression : base.u32
+    var resolution : base.u32
+    var coefficient_width : base.u32[..= 4]
+    var filter_width : base.u32[..= 2]
+    var length_width : base.u32[..= 6]
+    var order_width : base.u32[..= 5]
+    var max_order : base.u32[..= 12]
+    var code_table : base.u32
+    var i : base.u32
+    var raw : base.u32
+
+    this.clear!()
+    this.bits.exhausted = 0
+    this.bits.bit_offset = args.bit_offset
+    windows = 1
+    filter_width = 2
+    length_width = 6
+    order_width = 5
+    max_order = 12
+    if args.short {
+        windows = 8
+        filter_width = 1
+        length_width = 4
+        order_width = 3
+        max_order = 7
+    }
+
+    while (window < windows) and (window < 8) {
+        count = this.bits.read_bits!(src: args.src, n: filter_width)
+        this.filters[window] = (count & 3) as base.u8
+        if count <> 0 {
+            resolution = this.bits.read_bits!(src: args.src, n: 1)
+            filter = 0
+            while (filter < count) and (filter < 3) {
+                slot = ((window & 7) * 3) + filter
+                length = this.bits.read_bits!(src: args.src, n: length_width)
+                order = this.bits.read_bits!(src: args.src, n: order_width)
+                if this.bits.exhausted <> 0 {
+                    return "#truncated AAC TNS data"
+                }
+                if order > max_order {
+                    return "#invalid AAC TNS data"
+                }
+                if slot >= 24 {
+                    return "#invalid AAC TNS data"
+                }
+                this.band_lengths[slot] = (length & 63) as base.u8
+                this.orders[slot] = (order & 15) as base.u8
+                if order <> 0 {
+                    direction = this.bits.read_bits!(src: args.src, n: 1)
+                    compression = this.bits.read_bits!(src: args.src, n: 1)
+                    this.directions[slot] = (direction & 1) as base.u8
+                    code_table = (2 * (compression & 1)) + (resolution & 1)
+                    coefficient_width = (3 + (resolution & 1)) - (compression & 1)
+                    i = 0
+                    while (i < order) and (i < 12),
+                            inv slot < 24, {
+                        raw = this.bits.read_bits!(src: args.src, n: coefficient_width)
+                        if this.bits.exhausted <> 0 {
+                            return "#truncated AAC TNS data"
+                        }
+                        this.reflection[(slot * 12) + i] = AAC_TNS_REFLECTION_Q63[code_table & 3][raw & 15]
+                        i += 1
+                    }
+                }
+                filter ~sat+= 1
+            }
+        }
+        window ~sat+= 1
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC TNS data"
+    }
+    this.saved_windows = windows
+    this.saved_bit_offset = this.bits.bit_offset
+    return ok
+}
+
+// Sets (t_hi, t_lo) to k * (hi, lo) / 2^63, rounded to nearest, for a Q63
+// reflection coefficient k and a signed 128-bit value (hi, lo).
+pri func tns_state.mul_k!(k: base.u64, hi: base.u64, lo: base.u64) {
+    var a_hi : base.u64
+    var a_lo : base.u64
+    var b_hi : base.u64
+    var b_lo : base.u64
+    var t1   : base.u64
+    var t2   : base.u64
+    var sum  : base.u64
+
+    this.wide.mul!(a: args.k, b: args.hi)
+    a_hi = this.wide.hi
+    a_lo = this.wide.lo
+    this.wide.mul!(a: args.k, b: args.lo)
+    b_hi = this.wide.hi
+    b_lo = this.wide.lo
+    // The low word is unsigned.
+    if (args.lo >> 63) <> 0 {
+        b_hi ~mod+= args.k
+    }
+    // The 192-bit product is (a_hi, a_lo, 0) + sign-extended (b_hi, b_lo).
+    t1 = a_lo ~mod+ b_hi
+    t2 = a_hi
+    if t1 < a_lo {
+        t2 ~mod+= 1
+    }
+    if (b_hi >> 63) <> 0 {
+        t2 ~mod-= 1
+    }
+    sum = b_lo ~mod+ 0x4000_0000_0000_0000
+    if sum < b_lo {
+        t1 ~mod+= 1
+        if t1 == 0 {
+            t2 ~mod+= 1
+        }
+    }
+    this.t_lo = (sum >> 63) | (t1 ~mod<< 1)
+    this.t_hi = (t1 >> 63) | (t2 ~mod<< 1)
+}
+
+// The all-pole lattice equivalent to the standard's direct-form filter
+// y[n] = x[n] - sum a_i y[n-i], whose coefficients a_i come from the same
+// reflection coefficients by the step-up recursion. The states keep 52 more
+// fractional bits than the spectrum, so only the output is rounded.
+pri func tns_state.filter!(start: base.u32, end: base.u32, slot: base.u32[..= 23],
+        order: base.u32[..= 12], reverse: base.u8) base.status {
+    var pos   : base.u32
+    var i     : base.u32
+    var m     : base.u32
+    var width : base.u32
+    var k     : base.u64
+    var f_hi  : base.u64
+    var f_lo  : base.u64
+    var lo    : base.u64
+    var value : base.u64
+
+    if (args.start >= args.end) or (args.end > 1024) {
+        return "#invalid AAC TNS data"
+    }
+    while m < 12 {
+        this.g_hi[m & 15] = 0
+        this.g_lo[m & 15] = 0
+        m += 1
+    }
+    width = args.end ~sat- args.start
+    while (i < width) and (i < 1024) {
+        pos = args.start ~sat+ i
+        if args.reverse <> 0 {
+            pos = (args.end ~sat- 1) ~sat- i
+        }
+        if pos >= 1024 {
+            return "#invalid AAC TNS data"
+        }
+        value = this.x[pos]
+        f_hi = this.util.sign_extend_rshift_u64(a: value, n: 12)
+        f_lo = value ~mod<< 52
+        if this.analysis {
+            this.analysis_step!(slot: args.slot, order: args.order, f_hi: f_hi, f_lo: f_lo)
+            f_hi = this.t_hi
+            f_lo = this.t_lo
+            this.wide.hi = f_hi
+            this.wide.lo = f_lo
+            value = this.wide.round_shift!(shift: 116)
+            if this.wide.too_big {
+                return "#AAC TNS spectrum outside synthesis range"
+            }
+            this.x[pos & 1023] = value
+            i ~mod+= 1
+            continue
+        }
+        m = args.order
+        while (m > 0) and (m <= 12) {
+            k = this.reflection[(args.slot * 12) + (m - 1)]
+            // f_{m-1} = f_m - k_m g_{m-1}[n-1].
+            this.mul_k!(k: k, hi: this.g_hi[(m - 1) & 15], lo: this.g_lo[(m - 1) & 15])
+            lo = f_lo ~mod- this.t_lo
+            f_hi = f_hi ~mod- this.t_hi
+            if lo > f_lo {
+                f_hi ~mod-= 1
+            }
+            f_lo = lo
+            // g_m[n] = g_{m-1}[n-1] + k_m f_{m-1}[n], needed below the top order.
+            if m < args.order {
+                this.mul_k!(k: k, hi: f_hi, lo: f_lo)
+                lo = this.g_lo[(m - 1) & 15] ~mod+ this.t_lo
+                this.g_hi[m & 15] = this.g_hi[(m - 1) & 15] ~mod+ this.t_hi
+                if lo < this.t_lo {
+                    this.g_hi[m & 15] ~mod+= 1
+                }
+                this.g_lo[m & 15] = lo
+            }
+            m -= 1
+        }
+        this.g_hi[0] = f_hi
+        this.g_lo[0] = f_lo
+        this.wide.hi = f_hi
+        this.wide.lo = f_lo
+        value = this.wide.round_shift!(shift: 116)
+        if this.wide.too_big {
+            return "#AAC TNS spectrum outside synthesis range"
+        }
+        this.x[pos & 1023] = value
+        i ~mod+= 1
+    }
+    return ok
+}
+
+// Filters the Q36 spectrum x in place.
+pri func tns_state.filter_spectrum!(rate_index: base.u32, max_sfb: base.u32) base.status {
+    var window : base.u32
+    var filter : base.u32
+    var slot : base.u32
+    var bands : base.u32
+    var band_limit : base.u32
+    var top : base.u32
+    var bottom : base.u32
+    var lower : base.u32
+    var upper : base.u32
+    var start : base.u32[..= 2048]
+    var end : base.u32[..= 2048]
+    var order : base.u32
+    var status : base.status
+    var short : base.bool
+
+    if this.saved_windows == 0 {
+        return ok
+    }
+    short = this.saved_windows == 8
+    bands = this.bands.count(rate_index: args.rate_index, short: short)
+    band_limit = this.bands.tns_limit(rate_index: args.rate_index, short: short)
+    band_limit = band_limit.min(no_more_than: args.max_sfb)
+
+    while (window < this.saved_windows) and (window < 8) {
+        bottom = bands
+        filter = 0
+        while (filter < (this.filters[window] as base.u32)) and (filter < 3) {
+            slot = ((window & 7) * 3) + filter
+            if slot >= 24 {
+                return "#invalid AAC TNS data"
+            }
+            top = bottom
+            bottom ~sat-= this.band_lengths[slot] as base.u32
+            order = this.orders[slot] as base.u32
+            lower = bottom.min(no_more_than: band_limit)
+            upper = top.min(no_more_than: band_limit)
+            if (order <> 0) and (order <= 12) and (lower < upper) {
+                start = this.bands.start(rate_index: args.rate_index, short: short, band: lower)
+                end = this.bands.start(rate_index: args.rate_index, short: short, band: upper)
+                if short {
+                    start += (window & 7) * this.bands.window_length(short: true).min(no_more_than: 128)
+                    end += (window & 7) * this.bands.window_length(short: true).min(no_more_than: 128)
+                }
+                status = this.filter!(start: start, end: end, slot: slot, order: order,
+                        reverse: this.directions[slot])
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            filter ~sat+= 1
+        }
+        window ~sat+= 1
+    }
+    return ok
+}
+
+// Filters a staged spectrum of signed legacy Q18 bins (four times the
+// standard's spectral values) in place at Q36, rounding results to nearest. If filtering exceeds synthesis range, the words are untouched.
+pri func tns_state.apply!(coefficients: slice base.u8, sample_rate: base.u32, max_sfb: base.u32) base.status {
+    var status : base.status
+    var i      : base.u32
+    var words  : slice base.u8
+    var word   : slice base.u8
+    var value  : base.u64
+
+    if args.coefficients.length() < 4096 {
+        return "#invalid AAC TNS data"
+    }
+    words = args.coefficients
+    while (i < 1024) and (words.length() >= 4) {
+        value = this.util.sign_extend_rshift_u64(a: (words.peek_u32le() as base.u64) << 32, n: 32)
+        this.x[i] = value ~mod<< 34
+        words = words[4 ..]
+        i ~mod+= 1
+    }
+    status = this.filter_spectrum!(rate_index: this.bands.rate_index(rate: args.sample_rate), max_sfb: args.max_sfb)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while i < 1024 {
+        value = this.util.sign_extend_rshift_u64(a: this.x[i] ~mod+ 0x2_0000_0000, n: 34)
+        if (value > 0x1000_0000) and (value < 0xFFFF_FFFF_F000_0000) {
+            return "#AAC TNS spectrum outside synthesis range"
+        }
+        this.x[i] = value
+        i ~mod+= 1
+    }
+    words = args.coefficients
+    i = 0
+    while (i < 1024) and (words.length() >= 4) {
+        word = words[.. 4]
+        word.poke_u32le!(a: (this.x[i] & 0xFFFF_FFFF) as base.u32)
+        words = words[4 ..]
+        i ~mod+= 1
+    }
+    return ok
+}
+
+// One sample of the FIR lattice inverse to filter!: f_0 = g_0 = x[n],
+// f_m = f_{m-1} + k_m g_{m-1}[n-1] and g_m[n] = g_{m-1}[n-1] + k_m f_{m-1}[n].
+// It equals the direct form y[n] = x[n] + sum a_i x[n-i] with zero history,
+// as FFmpeg's apply_tns(decode = 0) filters. Returns f_order in t_hi, t_lo.
+pri func tns_state.analysis_step!(slot: base.u32[..= 23], order: base.u32[..= 12], f_hi: base.u64, f_lo: base.u64) {
+    var m : base.u32
+    var k : base.u64
+    var f_hi : base.u64
+    var f_lo : base.u64
+    var old_hi : base.u64
+    var old_lo : base.u64
+    var next_hi : base.u64
+    var next_lo : base.u64
+    var g_hi : base.u64
+    var g_lo : base.u64
+    var lo : base.u64
+
+    f_hi = args.f_hi
+    f_lo = args.f_lo
+    // old is g_{m-1}[n-1]; g_0[n] = x[n].
+    old_hi = this.g_hi[0]
+    old_lo = this.g_lo[0]
+    this.g_hi[0] = f_hi
+    this.g_lo[0] = f_lo
+    m = 1
+    while (m >= 1) and (m <= args.order) and (m <= 12) {
+        k = this.reflection[(args.slot * 12) + (m - 1)]
+        // g_m[n] = g_{m-1}[n-1] + k_m f_{m-1}[n].
+        this.mul_k!(k: k, hi: f_hi, lo: f_lo)
+        g_lo = old_lo ~mod+ this.t_lo
+        g_hi = old_hi ~mod+ this.t_hi
+        if g_lo < this.t_lo {
+            g_hi ~mod+= 1
+        }
+        // f_m = f_{m-1} + k_m g_{m-1}[n-1].
+        this.mul_k!(k: k, hi: old_hi, lo: old_lo)
+        lo = f_lo ~mod+ this.t_lo
+        f_hi = f_hi ~mod+ this.t_hi
+        if lo < this.t_lo {
+            f_hi ~mod+= 1
+        }
+        f_lo = lo
+        if m < args.order {
+            next_hi = this.g_hi[m & 15]
+            next_lo = this.g_lo[m & 15]
+            this.g_hi[m & 15] = g_hi
+            this.g_lo[m & 15] = g_lo
+            old_hi = next_hi
+            old_lo = next_lo
+        }
+        m += 1
+    }
+    this.t_hi = f_hi
+    this.t_lo = f_lo
+}

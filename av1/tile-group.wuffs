@@ -1,0 +1,173 @@
+// Frame and tile-group OBU tile boundaries, AV1 v1.0.0 Errata 1.
+
+pri func decoder.parse_tile_group!(src: roslice base.u8, position: base.u64,
+        combined: base.bool) base.status {
+    var status : base.status
+    var count : base.u32
+    var first : base.u32
+    var last : base.u32
+    var indexes_present : base.u32
+    var tile_bits : base.u32[..= 12]
+    var cursor : base.u64
+    var tile_size : base.u64
+    var length : base.u64
+    var byte_index : base.u32[..= 4]
+    var value : base.u64
+
+    count = this.frame.tile_cols * this.frame.tile_rows
+    if count > MAX_TILE_COUNT {
+        return "#unsupported AV1 feature"
+    }
+    last = count ~sat- 1
+    this.frame.bits.start!()
+    if count > 1 {
+        indexes_present = this.frame.bits.read!(src: args.src, n: 1)
+        if indexes_present <> 0 {
+            if args.combined {
+                return "#bad AV1 bitstream"
+            }
+            tile_bits = this.frame.tile_cols_log2 + this.frame.tile_rows_log2
+            first = this.frame.bits.read!(src: args.src, n: tile_bits)
+            last = this.frame.bits.read!(src: args.src, n: tile_bits)
+        }
+    }
+    status = this.frame.bits.align_zero!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (first <> this.tiles_parsed) or (first > last) or (last >= count) {
+        return "#bad AV1 bitstream"
+    }
+    cursor = this.frame.bits.position >> 3
+    length = args.src.length()
+    while this.tiles_parsed <= last {
+        if this.tiles_parsed >= MAX_TILE_COUNT {
+            return "#bad AV1 bitstream"
+        }
+        tile_size = length ~sat- cursor
+        if this.tiles_parsed < last {
+            tile_size = 0
+            byte_index = 0
+            while (byte_index < 4) and (byte_index < this.frame.tile_size_bytes),
+                    inv this.tiles_parsed < MAX_TILE_COUNT, {
+                if cursor >= args.src.length() {
+                    return "#bad AV1 bitstream"
+                }
+                value = args.src[cursor] as base.u64
+                tile_size |= value << (byte_index * 8)
+                cursor ~sat+= 1
+                byte_index += 1
+            }
+            tile_size ~sat+= 1
+        }
+        if (tile_size == 0) or (tile_size > (length ~sat- cursor)) {
+            return "#bad AV1 bitstream"
+        }
+        // The enclosing packet was bounded to 32-bit offsets by parse.
+        this.tile_offsets[this.tiles_parsed] = ((args.position ~sat+ cursor) & 0xFFFF_FFFF) as base.u32
+        this.tile_sizes[this.tiles_parsed] = (tile_size & 0xFFFF_FFFF) as base.u32
+        cursor ~sat+= tile_size
+        this.tiles_parsed += 1
+    }
+    return ok
+}
+
+// A redundant header copies the original syntax while the frame is open.
+// The already validated trailing_one_bit fixes the syntax endpoint. Extra
+// trailing zero bytes are padding and need not be duplicated.
+pri func decoder.check_header_copy(header: roslice base.u8, copy: roslice base.u8,
+        bytes: base.u64) base.status {
+    var i : base.u64
+
+    if (args.bytes == 0) or (args.bytes > args.header.length()) or (args.bytes > args.copy.length()) or
+            (this.tiles_parsed >= (this.frame.tile_cols * this.frame.tile_rows)) {
+        return "#bad AV1 bitstream"
+    }
+    while (i < args.bytes) and (i < args.header.length()) and (i < args.copy.length()) {
+        if args.header[i] <> args.copy[i] {
+            return "#bad AV1 bitstream"
+        }
+        i ~sat+= 1
+    }
+    while i < args.copy.length() {
+        if args.copy[i] <> 0 {
+            return "#bad AV1 bitstream"
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+// In an OBU_FRAME the tile payload immediately follows the aligned header.
+// An OBU_FRAME_HEADER is followed by separate OBU_TILE_GROUPs instead. Offsets
+// in both cases are relative to the slice starting at tile_group_start. Keep
+// next_offset() pointing past the header, as required by the packet iterator.
+pri func frame_prefix.parse_inter_tile_groups!(src: roslice base.u8, header: roslice base.u8) base.status {
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+    var kind : base.u32
+
+    if args.src.length() > 0xFFFF_FFFF {
+        return "#unsupported AV1 feature"
+    }
+    this.copy_decoder.frame.tile_cols = this.frame.tile_cols
+    this.copy_decoder.frame.tile_rows = this.frame.tile_rows
+    this.copy_decoder.frame.tile_cols_log2 = this.frame.tile_cols_log2
+    this.copy_decoder.frame.tile_rows_log2 = this.frame.tile_rows_log2
+    this.copy_decoder.frame.tile_size_bytes = this.frame.tile_size_bytes
+    this.copy_decoder.tiles_parsed = 0
+    if this.obu.kind == 6 {
+        status = this.copy_decoder.parse_tile_group!(src: args.src, position: 0, combined: true)
+        return status
+    }
+    this.copy_decoder.obu.packet_bounded = true
+    this.copy_decoder.obu.end = 0
+    while this.copy_decoder.obu.end < args.src.length() {
+        status = this.copy_decoder.obu.next!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        kind = this.copy_decoder.obu.kind
+        if ((kind >= 1) and (kind <= 3)) or (kind == 6) {
+            break
+        }
+        if this.valid_extension(kind: kind, present: this.copy_decoder.obu.has_extension) == 0 {
+            return "#bad AV1 bitstream"
+        }
+        if (this.sequence.requested <> 0) and ((kind == 4) or (kind == 7)) and
+                (this.copy_decoder.obu.extension <> this.obu.extension) {
+            return "#bad AV1 bitstream"
+        }
+        if not this.sequence.contains_layer(extension: this.copy_decoder.obu.extension) {
+            continue
+        }
+        start = this.copy_decoder.obu.start
+        end = this.copy_decoder.obu.end
+        if kind == 4 {
+            if (start >= end) or (end > args.src.length()) {
+                return "#bad AV1 bitstream"
+            }
+            status = this.copy_decoder.parse_tile_group!(src: args.src[start .. end],
+                    position: start, combined: false)
+            if not status.is_ok() {
+                return status
+            }
+        } else if kind == 7 {
+            if (start >= end) or (end > args.src.length()) {
+                return "#bad AV1 bitstream"
+            }
+            status = this.copy_decoder.check_header_copy(header: args.header, copy: args.src[start .. end],
+                    bytes: this.frame.bits.position >> 3)
+            if not status.is_ok() {
+                return status
+            }
+        } else if kind == 8 {  // Tile list.
+            return "#unsupported AV1 feature"
+        }
+    }
+    if this.copy_decoder.tiles_parsed <> (this.frame.tile_cols * this.frame.tile_rows) {
+        return "#truncated AV1 bitstream"
+    }
+    return ok
+}

@@ -1,0 +1,571 @@
+// Frame entropy contexts contain only probability models, with counters reset.
+// Each row stores 15 little-endian u16 entries. Boundaries between banks
+// follow the adaptive arrays owned by the tile decoder.
+
+pri const ENTROPY_CDF_ROW_BYTES : base.u32 = 30
+pri const ENTROPY_PRIMARY : base.u32 = 8
+pri const ENTROPY_SELECTED : base.u32 = 9
+
+pri const ENTROPY_CDF_PARTITION : base.u32 = 0
+pri const ENTROPY_CDF_COLOR : base.u32 = 57
+pri const ENTROPY_CDF_MODE : base.u32 = 164
+pri const ENTROPY_CDF_COEFF : base.u32 = 289
+pri const ENTROPY_CDF_INTER : base.u32 = 1035
+pri const ENTROPY_CDF_COMPOUND : base.u32 = 1142
+pri const ENTROPY_CDF_MV : base.u32 = 1243
+pri const ENTROPY_CDF_CFL_SIGN : base.u32 = 1280
+pri const ENTROPY_CDF_CFL_ALPHA : base.u32 = 1281
+pri const ENTROPY_CDF_PALETTE : base.u32 = 1287
+pri const ENTROPY_CDF_INTER_TX : base.u32 = 1395
+pri const ENTROPY_CDF_INTER_INTRA : base.u32 = 1428
+pri const ENTROPY_CDF_RESTORATION : base.u32 = 1439
+pri const ENTROPY_CONTEXT_BYTES : base.u32 = 43260
+
+pri func tile_decoder.prepare_entropy_cdfs!() {
+    this.reset_cdfs!()
+    this.lossy.begin!()
+    this.lossy.begin_coeff_cdfs!()
+    this.inter_block.begin!()
+    this.inter_tx.begin!()
+    this.mv_difference.begin!()
+    this.reset_restoration_models!()
+    this.entropy_cdfs_prepared = true
+}
+
+// Ordinary CDF rows end in 32768, followed by their counter. For 16
+// symbols the terminal endpoint is implicit and the counter is separate.
+pri func tile_decoder.export_entropy_row!(dst: slice base.u8, cdf: ptr array[15] base.u16,
+        implicit_terminal: base.bool) {
+    var i : base.u32[..= 15]
+    var offset : base.u64[..= 28]
+    var value : base.u16
+    var past_terminal : base.bool
+
+    if args.dst.length() >= 30 {
+        while i < 15,
+                inv args.dst.length() >= 30, {
+            offset = (2 * i) as base.u64
+            value = 0
+            if not past_terminal {
+                value = args.cdf[i]
+                past_terminal = (not args.implicit_terminal) and (value == 32768)
+            }
+            args.dst[offset] = (value & 255) as base.u8
+            args.dst[offset + 1] = (value >> 8) as base.u8
+            i += 1
+        }
+    }
+}
+
+pri func tile_decoder.import_entropy_row!(src: roslice base.u8, cdf: ptr array[15] base.u16) {
+    var i : base.u32[..= 15]
+    var offset : base.u64[..= 28]
+
+    if args.src.length() >= 30 {
+        while i < 15,
+                inv args.src.length() >= 30, {
+            offset = (2 * i) as base.u64
+            args.cdf[i] = (args.src[offset] as base.u16) | ((args.src[offset + 1] as base.u16) << 8)
+            i += 1
+        }
+    }
+}
+
+pri func tile_decoder.export_entropy_cdfs!(dst: slice base.u8) base.status {
+    var i : base.u32[..= 746]
+    var offset : base.u64[..= 43230]
+
+    if args.dst.length() < 43260 {
+        return "#short AV1 work buffer"
+    }
+    i = 0
+    while i < 57,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_PARTITION + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 107,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COLOR + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.lossy.cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 125,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_MODE + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.lossy.mode_cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 746,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COEFF + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.lossy.coeff_cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 107,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.inter_block.cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 101,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COMPOUND + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.inter_block.compound_cdf[i][..] as ptr array[15] base.u16,
+                implicit_terminal: (i >= INTER_COMP_WEDGE) and (i < INTER_COMP_FILTER))
+        i += 1
+    }
+    i = 0
+    while i < 37,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_MV + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.mv_difference.cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    offset = (ENTROPY_CDF_ROW_BYTES * ENTROPY_CDF_CFL_SIGN) as base.u64
+    if offset > args.dst.length() {
+        return "#short AV1 work buffer"
+    }
+    this.export_entropy_row!(dst: args.dst[offset ..],
+            cdf: this.lossy.cfl_cdfs.joint[..] as ptr array[15] base.u16, implicit_terminal: false)
+    i = 0
+    while i < 6,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_CFL_ALPHA + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.lossy.cfl_cdfs.magnitude[i][..] as ptr array[15] base.u16, implicit_terminal: true)
+        i += 1
+    }
+    i = 0
+    while i < 108,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_PALETTE + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.lossy.palette_state.cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 33,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER_TX + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.inter_tx.cdf[i][..] as ptr array[15] base.u16,
+                implicit_terminal: (i >= INTER_TX_FULL) and (i < INTER_TX_MEDIUM))
+        i += 1
+    }
+    i = 0
+    while i < 11,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER_INTRA + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.inter_block.inter_intra_cdf[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    i = 0
+    while i < 3,
+            inv args.dst.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_RESTORATION + i)) as base.u64
+        if offset > args.dst.length() {
+            return "#short AV1 work buffer"
+        }
+        this.export_entropy_row!(dst: args.dst[offset ..],
+                cdf: this.restoration.models[i][..] as ptr array[15] base.u16, implicit_terminal: false)
+        i += 1
+    }
+    return ok
+}
+
+pri func tile_decoder.import_entropy_cdfs!(src: roslice base.u8) base.status {
+    var i : base.u32[..= 746]
+    var offset : base.u64[..= 43230]
+
+    if args.src.length() < 43260 {
+        return "#short AV1 work buffer"
+    }
+    i = 0
+    while i < 57,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_PARTITION + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 107,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COLOR + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.lossy.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 125,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_MODE + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.lossy.mode_cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 746,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COEFF + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.lossy.coeff_cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 107,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.inter_block.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 101,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_COMPOUND + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.inter_block.compound_cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 37,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_MV + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.mv_difference.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    offset = (ENTROPY_CDF_ROW_BYTES * ENTROPY_CDF_CFL_SIGN) as base.u64
+    if offset > args.src.length() {
+        return "#short AV1 work buffer"
+    }
+    this.import_entropy_row!(src: args.src[offset ..],
+            cdf: this.lossy.cfl_cdfs.joint[..] as ptr array[15] base.u16)
+    i = 0
+    while i < 6,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_CFL_ALPHA + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.lossy.cfl_cdfs.magnitude[i][..] as ptr array[15] base.u16)
+        this.lossy.cfl_cdfs.count[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 108,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_PALETTE + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.lossy.palette_state.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 33,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER_TX + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.inter_tx.cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 11,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_INTER_INTRA + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.inter_block.inter_intra_cdf[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 3,
+            inv args.src.length() >= 43260, {
+        offset = (ENTROPY_CDF_ROW_BYTES * (ENTROPY_CDF_RESTORATION + i)) as base.u64
+        if offset > args.src.length() {
+            return "#short AV1 work buffer"
+        }
+        this.import_entropy_row!(src: args.src[offset ..],
+                cdf: this.restoration.models[i][..] as ptr array[15] base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 22 {
+        this.inter_block.compound_wedge_count[i] = 0
+        i += 1
+    }
+    this.inter_tx.wide_count[0] = 0
+    this.inter_tx.wide_count[1] = 0
+    this.inter_tx.wide_count[2] = 0
+    this.inter_tx.wide_count[3] = 0
+    this.lossy.coeff_cdfs_ready = true
+    this.entropy_cdfs_prepared = true
+    return ok
+}
+
+// Resolve the incoming context before invalidating refreshed destinations.
+// The header parser advances reference metadata even if reconstruction is skipped.
+pri func frame_prefix.stage_frame_entropy!() {
+    var primary : base.u32[..= 7]
+    var inherited : base.u32
+    var existing_key : base.bool
+
+    this.entropy_primary_ready = false
+    this.entropy_selected_ready = false
+    inherited = this.resolved_primary
+    existing_key = (this.frame_type_code == 4) and (this.resolved_type == 0)
+    if existing_key {
+        inherited = this.slot_index
+    }
+    if inherited < 8 {
+        primary = inherited & 7
+        if (this.entropy_valid_slots & ((1 as base.u32) << primary)) <> 0 {
+            this.frame_entropy[ENTROPY_PRIMARY][..].copy_from_slice!(s: this.frame_entropy[primary][..])
+            this.entropy_primary_ready = true
+        }
+    }
+    this.entropy_valid_slots &= this.refs.valid_mask() & (255 ^ (this.effective_refresh_mask & 255))
+    if existing_key and this.entropy_primary_ready {
+        this.publish_frame_entropy!(src: this.frame_entropy[ENTROPY_PRIMARY][..])
+    }
+}
+
+pri func frame_prefix.publish_frame_entropy!(src: roslice base.u8) {
+    var slot : base.u32[..= 8]
+    var bit : base.u32
+
+    if args.src.length() >= 43260 {
+        while slot < 8,
+                inv args.src.length() >= 43260, {
+            bit = (1 as base.u32) << slot
+            if (this.effective_refresh_mask & bit) <> 0 {
+                this.frame_entropy[slot][..].copy_from_slice!(s: args.src[.. 43260])
+                this.entropy_valid_slots |= bit
+            }
+            slot += 1
+        }
+    }
+}
+
+// Call after installing the tile's frame flags and base quantizer. Every
+// tile starts with the same primary probabilities or the frame defaults.
+pri func frame_prefix.begin_inter_entropy_tile!(index: base.u32) base.status {
+    var status : base.status
+
+    if (this.primary_ref_idx <> 7) and (not this.entropy_primary_ready) {
+        return "#unsupported AV1 feature"
+    }
+    this.copy_decoder.tile.prepare_entropy_cdfs!()
+    if this.entropy_primary_ready {
+        status = this.copy_decoder.tile.import_entropy_cdfs!(src: this.frame_entropy[ENTROPY_PRIMARY][..])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if (args.index == 0) and (this.effective_refresh_mask <> 0) and (this.frame_end_update_cdf_disabled <> 0) {
+        status = this.capture_inter_entropy!()
+        return status
+    }
+    return ok
+}
+
+// Call only after validating the complete tile, including the trailing bits.
+pri func frame_prefix.end_inter_entropy_tile!(index: base.u32) base.status {
+    var status : base.status
+
+    if (this.effective_refresh_mask <> 0) and (this.frame_end_update_cdf_disabled == 0) and
+            (args.index == this.frame.context_update_tile_id) {
+        status = this.capture_inter_entropy!()
+        return status
+    }
+    return ok
+}
+
+pri func frame_prefix.capture_inter_entropy!() base.status {
+    var status : base.status
+
+    status = this.copy_decoder.tile.export_entropy_cdfs!(dst: this.frame_entropy[ENTROPY_SELECTED][..])
+    this.entropy_selected_ready = status.is_ok()
+    return status
+}
+
+// Publish only after every tile and all required frame processing succeeded.
+pri func frame_prefix.commit_inter_entropy!() base.status {
+    if this.effective_refresh_mask <> 0 {
+        if not this.entropy_selected_ready {
+            return "#bad AV1 bitstream"
+        }
+        this.publish_frame_entropy!(src: this.frame_entropy[ENTROPY_SELECTED][..])
+    }
+    return ok
+}
+
+// Prepare a KEY or INTRA_ONLY picture for the most recent validated temporal
+// header. Supply an isolated stream with its sequence header and intra picture OBUs.
+pub func frame_prefix.prepare_key!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    this.key_entropy_prepared = false
+    if (not this.parsed_header) or (not this.coded_intra()) {
+        return "#unsupported AV1 feature"
+    }
+    this.copy_decoder.sequence.requested = this.sequence.requested
+    this.copy_decoder.sequence.isolated_units = this.sequence.isolated_units
+    this.copy_decoder.packet_bounded = true
+    status = this.copy_decoder.parse!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.copy_decoder.intra_only and (this.frame_type_code <> 2)) or
+            ((not this.copy_decoder.intra_only) and (this.frame_type_code <> 0)) or
+            (this.copy_decoder.frame.width <> this.frame.width) or
+            (this.copy_decoder.frame.output_width() <> this.frame.output_width()) or
+            (this.copy_decoder.frame.superres_denom <> this.frame.superres_denom) or
+            (this.copy_decoder.frame.height <> this.frame.height) or
+            (this.copy_decoder.frame.is_shown and (not this.is_shown)) or
+            (this.is_shown and (not this.copy_decoder.frame.is_shown)) or
+            (this.copy_decoder.frame.base_q <> this.frame.base_q) or
+            (this.copy_decoder.frame.tile_cols <> this.frame.tile_cols) or
+            (this.copy_decoder.frame.tile_rows <> this.frame.tile_rows) or
+            (this.copy_decoder.frame.context_update_tile_id <> this.frame.context_update_tile_id) or
+            (this.copy_decoder.sequence.sub_x <> this.sequence.sub_x) or
+            (this.copy_decoder.sequence.sub_y <> this.sequence.sub_y) or
+            (this.copy_decoder.sequence.bit_depth <> this.sequence.bit_depth) or
+            (this.copy_decoder.sequence.monochrome <> this.sequence.monochrome) {
+        return "#bad AV1 bitstream"
+    }
+    this.key_entropy_prepared = true
+    return ok
+}
+
+pub func frame_prefix.key_workbuf_len() base.u32 {
+    if not this.key_entropy_prepared {
+        return 0
+    }
+    return this.copy_decoder.yuv_workbuf_len()
+}
+
+// Use the original key source supplied to prepare_key. Only a successful
+// reconstruction supplies a context for later primary references.
+pub func frame_prefix.decode_key_with_workbuf!(src: roslice base.u8, dst: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_key_impl!(src: args.src, dst: args.dst, workbuf: args.workbuf, private_cell: false)
+    return status
+}
+
+// After prepare_key, only a private key cell may substitute for workspace.
+pub func frame_prefix.key_cell_workbuf_len() base.u32 {
+    if this.key_entropy_prepared and this.copy_decoder.key_fits_cell() {
+        return 0
+    }
+    return this.key_workbuf_len()
+}
+
+// The host must discard this cell on any error, including a bad tile.
+pub func frame_prefix.decode_key_to_cell!(src: roslice base.u8, dst: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+    status = this.decode_key_impl!(src: args.src, dst: args.dst, workbuf: args.workbuf, private_cell: true)
+    return status
+}
+
+pri func frame_prefix.decode_key_impl!(src: roslice base.u8, dst: slice base.u8,
+        workbuf: slice base.u8, private_cell: base.bool) base.status {
+    var status : base.status
+
+    status = this.prepare_key!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.copy_decoder.tile.inter_copy.enabled = false
+    this.copy_decoder.tile.general_inter.enabled = false
+    this.copy_decoder.retain_entropy = true
+    status = this.copy_decoder.decode_color!(dst: args.dst, workbuf: args.workbuf, src: args.src,
+            spatial: true, private_cell: args.private_cell, only_420: false)
+    this.copy_decoder.retain_entropy = false
+    if not status.is_ok() {
+        return status
+    }
+    this.publish_frame_entropy!(src: this.copy_decoder.saved_entropy[..])
+    return ok
+}

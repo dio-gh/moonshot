@@ -1,0 +1,720 @@
+// AV1 variable luma transforms and inter (including intraBC) residuals.
+// The predictor is already in work. This path adds only the coded residual.
+
+pri const INTER_TX_INV16 : roarray[16] base.u32[..= 15] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+pri const INTER_TX_INV12 : roarray[12] base.u32[..= 15] = [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+
+pri struct inter_tx_state?(
+    active : base.bool,
+    add_configured : base.bool,
+    count : base.u32[..= 1024],
+    // Values 0..15 are transform types. 16 marks a new chunk.
+    first_luma_type : base.u32[..= 16],
+) + (
+    cdf : array[33] array[15] base.u16,
+    wide_count : array[4] base.u16,
+    // A block plan holds leaves in coefficient order. Width and height
+    // use three bits each, and both MI offsets use five bits.
+    leaves : array[1024] base.u32,
+)
+
+pri func inter_tx_state.begin!() {
+    var i : base.u32[..= 33]
+    var j : base.u32[..= 15]
+    while i < 33 {
+        j = 0
+        while j < 15,
+                inv i < 33, {
+            this.cdf[i][j] = INTER_TX_CDFS[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    this.wide_count[0] = 0
+    this.wide_count[1] = 0
+    this.wide_count[2] = 0
+    this.wide_count[3] = 0
+    this.active = false
+    this.count = 0
+    this.first_luma_type = 16
+}
+
+pri func tile_decoder.read_inter_tx_type!(src: roslice base.u8,
+        w: base.u32[..= 4], h: base.u32[..= 4], plane: base.u32[..= 2]) base.u32 {
+    var square : base.u32[..= 4]
+    var square_up : base.u32[..= 4]
+    var tx_type : base.u32
+    var model : base.u32
+    var count : base.u16
+    var symbol : base.u32
+
+    square = args.w.min(no_more_than: args.h)
+    square_up = args.w.max(no_less_than: args.h)
+    if (square_up >= 4) or this.lossy.zero_tx_q {
+        return 0
+    }
+    if args.plane <> 0 {
+        tx_type = this.inter_tx.first_luma_type & 15
+        if (square_up == 3) or this.lossy.reduced_tx_set {
+            if (tx_type <> 9) and (tx_type <> 0) {
+                return 0
+            }
+        } else if (square == 2) and (tx_type >= 12) {
+            return 0
+        }
+        return tx_type & 15
+    }
+    if (square_up == 3) or this.lossy.reduced_tx_set {
+        model = INTER_TX_REDUCED + square.min(no_more_than: 3)
+        symbol = this.entropy.read_symbol!(src: args.src,
+                cdf: this.inter_tx.cdf[model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+        if symbol == 0 {
+            return 9
+        }
+        return 0
+    }
+    if square == 2 {
+        model = INTER_TX_MEDIUM + square
+        symbol = this.entropy.read_symbol!(src: args.src,
+                cdf: this.inter_tx.cdf[model][..] as ptr array[15] base.u16, n: 12, adapt: this.adapt)
+        return INTER_TX_INV12[symbol.min(no_more_than: 11)]
+    }
+    square = square.min(no_more_than: 3)
+    model = INTER_TX_FULL + square
+    count = this.inter_tx.wide_count[square]
+    symbol = this.entropy.read_wide_symbol!(src: args.src,
+            cdf: this.inter_tx.cdf[model][..] as ptr array[15] base.u16, n: 16,
+            count: count as base.u32, adapt: this.adapt)
+    if this.adapt and (not this.entropy.invalid) and (count < 32) {
+        this.inter_tx.wide_count[square] = count + 1
+    }
+    return INTER_TX_INV16[symbol & 15]
+}
+
+pri func inter_tx_state.remember_luma_tx_type!(tx_type: base.u32) {
+    if this.first_luma_type == 16 {
+        this.first_luma_type = args.tx_type & 15
+    }
+}
+
+pri func tile_decoder.inter_tx_partition!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 4], h: base.u32[..= 4],
+        max_dim : base.u32[..= 4]) base.bool {
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 1]
+    var subcategory : base.u32[..= 1]
+    var category : base.u32[..= 6]
+    var raw_category : base.u32
+    var model : base.u32[..= 20]
+    var symbol : base.u32
+
+    if (args.y > 0) and (this.lossy.above_tx[args.x] < args.w) {
+        above = 1
+    }
+    if (args.x > 0) and (this.lossy.left_tx[args.y] < args.h) {
+        left = 1
+    }
+    if (args.max_dim > 1) and (args.w.max(no_less_than: args.h) <> args.max_dim) {
+        subcategory = 1
+    }
+    raw_category = (2 * (4 ~sat- args.max_dim)) + subcategory
+    category = raw_category.min(no_more_than: 6)
+    model = (3 * category) + above + left
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.inter_tx.cdf[model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+    return symbol <> 0
+}
+
+pri func tile_decoder.remember_inter_tx_edges!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 4], h: base.u32[..= 4]) {
+    var end : base.u32
+    var i : base.u32
+
+    end = args.x + ((1 as base.u32) << args.w)
+    i = args.x
+    while (i < end) and (i < 1024) and (i < this.cols) {
+        this.lossy.above_tx[i] = args.w
+        i += 1
+    }
+    end = args.y + ((1 as base.u32) << args.h)
+    i = args.y
+    while (i < end) and (i < 4096) and (i < this.rows) {
+        this.lossy.left_tx[i] = args.h
+        i += 1
+    }
+}
+
+// Each selected transform may split twice. Push reverse raster order so
+// the bounded stack reads the transform tree in bitstream order.
+pri func tile_decoder.plan_inter_tx_root!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        root_x: base.u32[..= 31], root_y: base.u32[..= 31],
+        w: base.u32[..= 4], h: base.u32[..= 4],
+        block_w: base.u32[..= 5], block_h: base.u32[..= 5]) base.status {
+    var nodes : array[8] base.u32
+    var length : base.u32[..= 8]
+    var entry : base.u32
+    var dimension : base.u32[..= 7]
+    var depth : base.u32[..= 3]
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var child_w : base.u32[..= 4]
+    var child_h : base.u32[..= 4]
+    var offset_x : base.u32[..= 31]
+    var offset_y : base.u32[..= 31]
+    var x : base.u32
+    var y : base.u32
+    var dx : base.u32[..= 16]
+    var dy : base.u32[..= 16]
+    var max_dim : base.u32[..= 4]
+    var split : base.bool
+
+    max_dim = args.block_w.max(no_less_than: args.block_h).min(no_more_than: 4)
+    nodes[0] = args.root_x | (args.root_y << 5) | (args.w << 10) | (args.h << 13)
+    length = 1
+    while length > 0 {
+        length -= 1
+        entry = nodes[length & 7]
+        offset_x = entry & 31
+        offset_y = (entry >> 5) & 31
+        dimension = (entry >> 10) & 7
+        tx_w = dimension.min(no_more_than: 4)
+        dimension = (entry >> 13) & 7
+        tx_h = dimension.min(no_more_than: 4)
+        depth = (entry >> 16) & 3
+        x = args.x + offset_x
+        y = args.y + offset_y
+        if (x >= this.cols) or (y >= this.rows) {
+            continue
+        }
+
+        split = false
+        if this.lossy.select_tx_size and (depth < 2) and ((tx_w | tx_h) <> 0) {
+            split = this.inter_tx_partition!(src: args.src, x: x & 1023, y: y.min(no_more_than: 4095),
+                    w: tx_w, h: tx_h, max_dim: max_dim)
+        }
+        if split {
+            child_w = tx_w
+            child_h = tx_h
+            if tx_w >= tx_h {
+                child_w ~sat-= 1
+            }
+            if tx_h >= tx_w {
+                child_h ~sat-= 1
+            }
+            dy = (1 as base.u32) << tx_h
+            while dy > 0 {
+                dy ~sat-= (1 as base.u32) << child_h
+                dx = (1 as base.u32) << tx_w
+                while dx > 0 {
+                    dx ~sat-= (1 as base.u32) << child_w
+                    if length >= 8 {
+                        return "#bad AV1 bitstream"
+                    }
+                    nodes[length] = (offset_x + dx) | ((offset_y + dy) << 5) |
+                            (child_w << 10) | (child_h << 13) | ((depth + 1) << 16)
+                    length += 1
+                }
+            }
+        } else {
+            if this.inter_tx.count >= 1024 {
+                return "#bad AV1 bitstream"
+            }
+            this.inter_tx.leaves[this.inter_tx.count] = entry
+            this.inter_tx.count += 1
+            this.remember_inter_tx_edges!(x: x & 1023, y: y.min(no_more_than: 4095),
+                    w: tx_w, h: tx_h)
+        }
+    }
+    return ok
+}
+
+// A skipped block has no transform split, coefficient or sign symbols.
+// The txfm_split context of its neighbors uses the coding block size.
+// The residual and transform_block syntax still specify 4x4 transforms
+// in the deblocking grid for every plane of a lossless segment.
+// Adjacent entries agree, so fill each grid without a leaf plan.
+pri func tile_decoder.skip_inter_transforms!(metadata: slice base.u8, has_work: base.bool,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5]) base.status {
+    var end : base.u32
+    var i : base.u32
+    var uv_w : base.u32[..= 5]
+    var uv_h : base.u32[..= 5]
+    var status : base.status
+
+    if this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    if (args.x >= this.cols) or (args.y >= this.rows) {
+        return ok
+    }
+    this.inter_tx.first_luma_type = 0
+    i = args.x
+    end = args.x + ((1 as base.u32) << args.w)
+    end = end.min(no_more_than: this.cols)
+    while (i < 1024) and (i < end) {
+        this.lossy.above_tx[i] = args.w
+        this.lossy.above_coeff[0][i] = 0
+        i += 1
+    }
+    i = args.y
+    end = args.y + ((1 as base.u32) << args.h)
+    end = end.min(no_more_than: this.rows)
+    while (i < 4096) and (i < end) {
+        this.lossy.left_tx[i] = args.h
+        this.lossy.left_coeff[0][i] = 0
+        i += 1
+    }
+
+    uv_w = args.w ~sat- this.lossy.sub_x
+    uv_h = args.h ~sat- this.lossy.sub_y
+    if args.has_work and this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) and
+            ((args.x >> this.lossy.sub_x) < (this.cols >> this.lossy.sub_x)) and ((args.y >> this.lossy.sub_y) < (this.rows >> this.lossy.sub_y)) {
+        i = args.x >> this.lossy.sub_x
+        end = (args.x >> this.lossy.sub_x) + ((1 as base.u32) << uv_w)
+        end = end.min(no_more_than: this.cols >> this.lossy.sub_x)
+        while (i < 1024) and (i < end) {
+            this.lossy.above_coeff[1][i] = 0
+            this.lossy.above_coeff[2][i] = 0
+            i += 1
+        }
+        i = args.y >> this.lossy.sub_y
+        end = (args.y >> this.lossy.sub_y) + ((1 as base.u32) << uv_h)
+        end = end.min(no_more_than: this.rows >> this.lossy.sub_y)
+        while (i < 4096) and (i < end) {
+            this.lossy.left_coeff[1][i] = 0
+            this.lossy.left_coeff[2][i] = 0
+            i += 1
+        }
+    }
+    if this.lossy.write_filter_grid {
+        if this.lossy.lossless {
+            status = this.write_color_filter_grid!(work: args.metadata, x: args.x, y: args.y,
+                    block_w: args.w, block_h: args.h, tx_w: 0, tx_h: 0, uv_tx_w: 0, uv_tx_h: 0, skip: 1)
+            return status
+        }
+        status = this.write_color_filter_grid!(work: args.metadata, x: args.x, y: args.y,
+                block_w: args.w, block_h: args.h, tx_w: args.w.min(no_more_than: 4),
+                tx_h: args.h.min(no_more_than: 4), uv_tx_w: uv_w.min(no_more_than: 3),
+                uv_tx_h: uv_h.min(no_more_than: 3), skip: 1)
+        return status
+    }
+    return ok
+}
+
+pri func tile_decoder.decode_inter_transforms!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.bool) base.status {
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var ox : base.u32[..= 32]
+    var oy : base.u32[..= 32]
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var next : base.u32
+    var status : base.status
+
+    this.inter_tx.count = 0
+    if args.skip {
+        status = this.skip_inter_transforms!(metadata: args.metadata, has_work: args.work.length() <> 0,
+                x: args.x, y: args.y, w: args.w, h: args.h)
+        return status
+    }
+    if this.lossy.lossless {
+        // Lossless inter and IntraBC use the same chunk/plane raster
+        // order as intra. The predictor is already in the picture.
+        next = args.x
+        while (next < 1024) and (next < this.cols) and (next < (args.x + ((1 as base.u32) << args.w))) {
+            this.lossy.above_tx[next] = 0
+            next += 1
+        }
+        next = args.y
+        while (next < 4096) and (next < this.rows) and (next < (args.y + ((1 as base.u32) << args.h))) {
+            this.lossy.left_tx[next] = 0
+            next += 1
+        }
+        if this.lossy.write_filter_grid {
+            status = this.write_color_filter_grid!(work: args.metadata, x: args.x, y: args.y,
+                    block_w: args.w, block_h: args.h, tx_w: 0, tx_h: 0, uv_tx_w: 0, uv_tx_h: 0, skip: 0)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        this.inter_tx.active = true
+        status = this.decode_color_transforms!(src: args.src, work: args.work, x: args.x, y: args.y,
+                w: args.w, h: args.h, tx_w: 0, tx_h: 0, uv_tx_w: 0, uv_tx_h: 0,
+                skip: false, plan: args.work[.. 0])
+        this.inter_tx.active = false
+        return status
+    }
+    tx_w = args.w.min(no_more_than: 4)
+    tx_h = args.h.min(no_more_than: 4)
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    while oy < height {
+        ox = 0
+        while ox < width {
+            status = this.plan_inter_tx_root!(src: args.src, x: args.x, y: args.y,
+                    root_x: ox & 31, root_y: oy & 31, w: tx_w, h: tx_h,
+                    block_w: args.w, block_h: args.h)
+            if not status.is_ok() {
+                return status
+            }
+            next = ox + ((1 as base.u32) << tx_w)
+            ox = next.min(no_more_than: 32)
+        }
+        next = oy + ((1 as base.u32) << tx_h)
+        oy = next.min(no_more_than: 32)
+    }
+    if this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    this.inter_tx.active = true
+    status = this.reconstruct_inter_transforms!(src: args.src, work: args.work, metadata: args.metadata,
+            x: args.x, y: args.y, w: args.w, h: args.h)
+    this.inter_tx.active = false
+    return status
+}
+
+pri func tile_decoder.reconstruct_inter_transforms!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5]) base.status {
+    var status : base.status
+    var index : base.u32[..= 1024]
+    var entry : base.u32
+    var dimension : base.u32[..= 7]
+    var end : base.u32
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var limit_x : base.u32[..= 32]
+    var limit_y : base.u32[..= 32]
+    var cx : base.u32[..= 32]
+    var cy : base.u32[..= 32]
+    var chunk_w : base.u32[..= 16]
+    var chunk_h : base.u32[..= 16]
+    var dx : base.u32[..= 31]
+    var dy : base.u32[..= 31]
+    var x : base.u32
+    var y : base.u32
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var uv_block_w : base.u32[..= 5]
+    var uv_block_h : base.u32[..= 5]
+    var uv_tx_w : base.u32[..= 3]
+    var uv_tx_h : base.u32[..= 3]
+    var plane : base.u32[..= 3]
+    var multi : base.bool
+    var uv_last_x : base.u32[..= 8]
+    var uv_last_y : base.u32[..= 8]
+    var ux : base.u32[..= 16]
+    var uy : base.u32[..= 16]
+    var luma_types : base.u32
+
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    chunk_w = width.min(no_more_than: 16)
+    chunk_h = height.min(no_more_than: 16)
+    uv_block_w = args.w ~sat- this.lossy.sub_x
+    uv_block_h = args.h ~sat- this.lossy.sub_y
+    uv_tx_w = uv_block_w.min(no_more_than: 3)
+    uv_tx_h = uv_block_h.min(no_more_than: 3)
+
+    // A 64-pixel chunk spans two 32-pixel chroma transforms on
+    // each full-resolution axis. Offsets here are in groups of four
+    // samples. Each subsampled axis has only one chroma transform.
+    if (chunk_w == 16) and (this.lossy.sub_x == 0) {
+        uv_last_x = 8
+    }
+    if (chunk_h == 16) and (this.lossy.sub_y == 0) {
+        uv_last_y = 8
+    }
+    multi = (uv_last_x | uv_last_y) <> 0
+
+    while cy < height {
+        cx = 0
+        end = cy + chunk_h
+        limit_y = end.min(no_more_than: 32)
+        while cx < width {
+            end = cx + chunk_w
+            limit_x = end.min(no_more_than: 32)
+            // For a single chroma transform, the first luma leaf
+            // always covers its origin. Preserve that fast path.
+            this.inter_tx.first_luma_type = 16
+            luma_types = 0
+            while (index < 1024) and (index < this.inter_tx.count) {
+                entry = this.inter_tx.leaves[index]
+                dx = entry & 31
+                dy = (entry >> 5) & 31
+                if (dx >= limit_x) or (dy >= limit_y) {
+                    break
+                }
+                x = args.x + dx
+                y = args.y + dy
+                dimension = (entry >> 10) & 7
+                tx_w = dimension.min(no_more_than: 4)
+                dimension = (entry >> 13) & 7
+                tx_h = dimension.min(no_more_than: 4)
+                if multi {
+                    this.inter_tx.first_luma_type = 16
+                }
+                status = this.decode_color_coefficient!(src: args.src, work: args.work,
+                        x: x & 1023, y: y.min(no_more_than: 4095), w: args.w, h: args.h, tx_w: tx_w, tx_h: tx_h,
+                        plane: 0, skip: false, plan: args.work[.. 0])
+                if not status.is_ok() {
+                    return status
+                }
+                // Store one nibble per 32x32 quadrant. A luma leaf
+                // crossing such a boundary has a 64-pixel axis, so
+                // its type must be DCT_DCT (zero) on both sides.
+                if multi and (((dx | dy) & 7) == 0) {
+                    luma_types |= (this.inter_tx.first_luma_type & 15) << (((dx & 8) >> 1) | (dy & 8))
+                }
+                if this.lossy.write_filter_grid {
+                    status = this.write_color_filter_grid!(work: args.metadata, x: x & 1023, y: y.min(no_more_than: 4095),
+                            block_w: tx_w, block_h: tx_h, tx_w: tx_w, tx_h: tx_h,
+                            uv_tx_w: uv_tx_w, uv_tx_h: uv_tx_h, skip: 0)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                index += 1
+            }
+
+            if this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) {
+                plane = 1
+                while plane < 3 {
+                    uy = 0
+                    while (uy <= 8) and (uy <= uv_last_y),
+                            inv plane < 3, {
+                        ux = 0
+                        while (ux <= 8) and (ux <= uv_last_x),
+                                inv plane < 3, inv uy <= 8, {
+                            x = ((args.x + cx) >> this.lossy.sub_x) + ux
+                            y = ((args.y + cy) >> this.lossy.sub_y) + uy
+                            if (x < (this.cols >> this.lossy.sub_x)) and (y < (this.rows >> this.lossy.sub_y)) {
+                                if multi {
+                                    this.inter_tx.first_luma_type = (luma_types >> ((ux >> 1) | (uy & 8))) & 15
+                                }
+                                status = this.decode_color_coefficient!(src: args.src, work: args.work,
+                                        x: x & 1023, y: y.min(no_more_than: 4095), w: uv_block_w, h: uv_block_h,
+                                        tx_w: uv_tx_w, tx_h: uv_tx_h, plane: plane, skip: false, plan: args.work[.. 0])
+                                if not status.is_ok() {
+                                    return status
+                                }
+                            }
+                            ux += 8
+                        }
+                        uy += 8
+                    }
+                    plane += 1
+                }
+            }
+            cx = limit_x
+        }
+        cy = limit_y
+    }
+    if this.entropy.invalid or (index <> this.inter_tx.count) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func tile_decoder.add_inter_tx_residual!(work: slice base.u8, x: base.u32[..= 1023],
+        y: base.u32[..= 4095], w: base.u32[..= 16], h: base.u32[..= 16],
+        cols: base.u32[..= 1024], rows: base.u32[..= 4096], plane: base.u32[..= 2],
+        residual: base.i32, varied_residual: base.bool) base.status {
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var stride : base.u64
+    var row : base.u64
+    var column : base.u64
+    var plane_end : base.u64
+    var origin : base.u64
+    var offset : base.u64
+    var span : base.u64[..= 128]
+    var byte_shift : base.u32[..= 1]
+    var status : base.status
+
+    if args.plane <> 0 {
+        sub_x = this.lossy.sub_x
+        sub_y = this.lossy.sub_y
+        origin = this.lossy.luma_work_size
+        if args.plane == 2 {
+            origin ~sat+= this.lossy.luma_work_size >> (sub_x + sub_y)
+        }
+    }
+    plane_end = origin ~sat+ (this.lossy.luma_work_size >> (sub_x + sub_y))
+    stride = (this.lossy.work_stride >> sub_x) as base.u64
+    row = ((this.lossy.tile_row as base.u64) << (2 ~sat- sub_y)) ~sat+ ((args.y as base.u64) << 2)
+    column = ((this.lossy.tile_col as base.u64) << (2 ~sat- sub_x)) ~sat+ ((args.x as base.u64) << 2)
+    offset = origin ~sat+ ((row ~mod* stride) ~sat+ column)
+    width = args.w.min(no_more_than: args.cols ~sat- args.x) << 2
+    height = args.h.min(no_more_than: args.rows ~sat- args.y) << 2
+    if width == 0 {
+        return ok
+    }
+    // Clip to the visible plane, keeping the original transform pitch
+    // for the residuals. Validate each whole row before accessing it.
+    byte_shift = this.lossy.byte_shift
+    span = (width as base.u64) << byte_shift
+    plane_end = plane_end.min(no_more_than: args.work.length() >> byte_shift)
+    if not this.inter_tx.add_configured {
+        choose add_inter_rows = [add_inter_rows_x86_sse42, add_inter_rows]
+        this.inter_tx.add_configured = true
+    }
+    status = this.add_inter_rows!(work: args.work, offset: offset, plane_end: plane_end,
+            stride: stride, span: span, height: height, pitch: args.w << 2,
+            residual: args.residual, varied: args.varied_residual)
+    return status
+}
+
+pri func tile_decoder.add_inter_rows!(work: slice base.u8, offset: base.u64, plane_end: base.u64,
+        stride: base.u64, span: base.u64[..= 128], height: base.u32[..= 64], pitch: base.u32[..= 64],
+        residual: base.i32, varied: base.bool) base.status,
+        choosy,
+{
+    var dy : base.u32[..= 64]
+    var offset : base.u64
+    var line : slice base.u8
+    var position : base.u64
+    var sample : slice base.u8
+    var byte_shift : base.u32[..= 1]
+    var residual : base.i32
+    var prediction : base.u16
+    var pixel : base.u16
+    var index : base.u32
+
+    offset = args.offset
+    byte_shift = this.lossy.byte_shift
+    while (dy < 64) and (dy < args.height) {
+        if (offset >= args.plane_end) or ((args.plane_end ~sat- offset) < (args.span >> byte_shift)) {
+            return "#short AV1 work buffer"
+        }
+        position = offset ~mod<< byte_shift
+        if position > args.work.length() {
+            return "#short AV1 work buffer"
+        }
+        line = args.work[position ..]
+        if args.span > line.length() {
+            return "#short AV1 work buffer"
+        }
+        // Width is in groups of four samples even at the frame edge.
+        index = dy * args.pitch
+        dy += 1
+        if byte_shift == 0 {
+            iterate (sample = line[.. args.span])(length: 1, advance: 1, unroll: 4) {
+                residual = args.residual
+                if args.varied {
+                    residual = this.lossy.residual[index & 4095]
+                }
+                prediction = sample[0] as base.u16
+                pixel = this.lossy.samples.add_residual(prediction: prediction, residual: residual, byte_shift: 0)
+                sample[0] = (pixel & 255) as base.u8
+                index ~mod+= 1
+            }
+        } else {
+            iterate (sample = line[.. args.span])(length: 2, advance: 2, unroll: 4) {
+                residual = args.residual
+                if args.varied {
+                    residual = this.lossy.residual[index & 4095]
+                }
+                prediction = sample.peek_u16le() & this.lossy.samples.high_mask()
+                pixel = this.lossy.samples.add_residual(prediction: prediction, residual: residual, byte_shift: 1)
+                sample.poke_u16le!(a: pixel)
+                index ~mod+= 1
+            }
+        }
+        offset ~sat+= args.stride
+    }
+    return ok
+}
+
+pri func tile_decoder.add_inter_rows_x86_sse42!(work: slice base.u8, offset: base.u64, plane_end: base.u64,
+        stride: base.u64, span: base.u64[..= 128], height: base.u32[..= 64], pitch: base.u32[..= 64],
+        residual: base.i32, varied: base.bool) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var dy : base.u32[..= 64]
+    var offset : base.u64
+    var line : slice base.u8
+    var position : base.u64
+    var sample : slice base.u8
+    var byte_shift : base.u32[..= 1]
+    var index : base.u32
+    var i : base.u32[..= 4092]
+    var util : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var limit : base.x86_m128i
+    var mask : base.x86_m128i
+    var pack : base.x86_m128i
+    var dc : base.x86_m128i
+    var delta : base.x86_m128i
+    var pixels : base.x86_m128i
+
+    // A residual above the sample maximum always saturates. Clip before adding
+    // to avoid signed overflow even for the full i32 range. After
+    // flooring at zero, each sum fits in a 16-bit lane.
+    zero = util.make_m128i_zeroes()
+    limit = util.make_m128i_repeat_u32(a: this.lossy.samples.high_mask() as base.u32)
+    mask = util.make_m128i_repeat_u16(a: this.lossy.samples.high_mask())
+    pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+    dc = util.make_m128i_repeat_u32(a: this.lossy.inverse.as_unsigned(value: args.residual))
+    offset = args.offset
+    byte_shift = this.lossy.byte_shift
+    while (dy < 64) and (dy < args.height) {
+        if (offset >= args.plane_end) or ((args.plane_end ~sat- offset) < (args.span >> byte_shift)) {
+            return "#short AV1 work buffer"
+        }
+        position = offset ~mod<< byte_shift
+        if position > args.work.length() {
+            return "#short AV1 work buffer"
+        }
+        line = args.work[position ..]
+        if args.span > line.length() {
+            return "#short AV1 work buffer"
+        }
+        // Width is in groups of four samples even at the frame edge.
+        index = dy * args.pitch
+        dy += 1
+        if byte_shift == 0 {
+            iterate (sample = line[.. args.span])(length: 4, advance: 4, unroll: 1) {
+                delta = dc
+                if args.varied {
+                    i = index & 4092
+                    delta = util.make_m128i_multiple_u32(
+                            a00: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i]),
+                            a01: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 1]),
+                            a02: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 2]),
+                            a03: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 3]))
+                }
+                pixels = util.make_m128i_single_u32(a: sample.peek_u32le())
+                pixels = pixels._mm_unpacklo_epi8(b: zero)._mm_unpacklo_epi16(b: zero)
+                pixels = pixels._mm_add_epi32(b: delta._mm_min_epi32(b: limit))
+                pixels = pixels._mm_max_epi32(b: zero)._mm_shuffle_epi8(b: pack)
+                sample.poke_u32le!(a: pixels._mm_packus_epi16(b: pixels).truncate_u32())
+                index ~mod+= 4
+            }
+        } else {
+            iterate (sample = line[.. args.span])(length: 8, advance: 8, unroll: 1) {
+                delta = dc
+                if args.varied {
+                    i = index & 4092
+                    delta = util.make_m128i_multiple_u32(
+                            a00: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i]),
+                            a01: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 1]),
+                            a02: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 2]),
+                            a03: this.lossy.inverse.as_unsigned(value: this.lossy.residual[i + 3]))
+                }
+                pixels = util.make_m128i_single_u64(a: sample.peek_u64le())._mm_and_si128(b: mask)
+                pixels = pixels._mm_unpacklo_epi16(b: zero)
+                pixels = pixels._mm_add_epi32(b: delta._mm_min_epi32(b: limit))
+                pixels = pixels._mm_max_epi32(b: zero)._mm_min_epi32(b: limit)
+                pixels._mm_shuffle_epi8(b: pack).store_slice64!(a: sample)
+                index ~mod+= 4
+            }
+        }
+        offset ~sat+= args.stride
+    }
+    return ok
+}

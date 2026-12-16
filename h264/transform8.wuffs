@@ -1,0 +1,725 @@
+// The High profile 8×8 luma transform: transform_size_8x8_flag (clause
+// 7.3.5), Intra 8×8 prediction modes and samples (clause 8.3.2), CABAC
+// residual blocks of ctxBlockCat 5 (clause 9.3.3.1.3) scaled with the flat
+// matrix (clause 8.5.13.1) and the inverse 8×8 transform (clause 8.5.13.2).
+
+// transform_size_8x8_flag, ctxIdx 399 ..= 401 (clause 9.3.3.1.1.10).
+pri func decoder.decode_t8_flag!(src: roslice base.u8) base.u32[..= 1] {
+    var cvv : base.u32
+    var ca : base.u32[..= 1]
+    var cb : base.u32[..= 1]
+    var b : base.u32[..= 1]
+
+    if this.cavlc {
+        cvv = this.cv_bits!(src: args.src, n: 1)
+        return cvv & 1
+    }
+    if this.avail_a and (((this.mi_flags[this.idx_a] as base.u32) & F_T8) <> 0) {
+        ca = 1
+    }
+    if this.avail_b and (((this.mi_flags[this.idx_b] as base.u32) & F_T8) <> 0) {
+        cb = 1
+    }
+    b = this.bin!(src: args.src, ctx: 399 + ca + cb)
+    return b
+}
+
+// Whether an inter macroblock with luma coefficients carries
+// transform_size_8x8_flag: no sub-macroblock partition smaller than 8×8,
+// and direct prediction only with direct_8x8_inference_flag.
+pri func decoder.inter_t8_allowed() base.bool {
+    var i : base.u32[..= 4]
+    var sub : base.u32
+
+    if this.m_kind == K_BDIRECT {
+        return this.direct_8x8_inference
+    }
+    if this.m_part <> 3 {
+        return true
+    }
+    while i < 4 {
+        sub = this.m_sub[i] as base.u32
+        if this.sh_type == 1 {
+            if sub == 0 {
+                if not this.direct_8x8_inference {
+                    return false
+                }
+            } else if sub > 3 {
+                return false
+            }
+        } else if sub <> 0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Intra 8×8 prediction modes of the four 8×8 blocks (clause 8.3.2.1). Each
+// mode is stored for the block's four 4×4 blocks in m_i4 and c_i4, so that
+// neighbours read it as they read Intra 4×4 modes.
+pri func decoder.decode_i8_modes!(src: roslice base.u8) {
+    var cvv : base.u32
+    var b8 : base.u32[..= 4]
+    var r : base.u32[..= 10]
+    var p : base.u32[..= 18]
+    var a : base.u32
+    var b : base.u32
+    var pred : base.u32
+    var flag : base.u32[..= 1]
+    var rem : base.u32[..= 7]
+    var bit : base.u32[..= 1]
+    var mode : base.u32[..= 8]
+    var m : base.u8
+
+    while b8 < 4 {
+        // The block's top-left 4×4 block is at raster index r and at cache
+        // index 9 + p.
+        r = (8 * (b8 >> 1)) + (2 * (b8 & 1))
+        p = (16 * (b8 >> 1)) + (2 * (b8 & 1))
+        a = this.c_i4[8 + p] as base.u32
+        b = this.c_i4[1 + p] as base.u32
+        if (a == 0xFF) or (b == 0xFF) {
+            pred = 2
+        } else {
+            pred = a.min(no_more_than: b)
+        }
+        if this.cavlc {
+            cvv = this.cv_bits!(src: args.src, n: 1)
+            flag = cvv & 1
+        } else {
+            flag = this.bin!(src: args.src, ctx: 68)
+        }
+        if flag <> 0 {
+            mode = pred.min(no_more_than: 8)
+        } else {
+            if this.cavlc {
+                cvv = this.cv_bits!(src: args.src, n: 3)
+                rem = cvv & 7
+            } else {
+                rem = this.bin!(src: args.src, ctx: 69)
+                bit = this.bin!(src: args.src, ctx: 69)
+                rem |= bit << 1
+                bit = this.bin!(src: args.src, ctx: 69)
+                rem |= bit << 2
+            }
+            if rem < pred {
+                mode = rem
+            } else {
+                mode = rem + 1
+            }
+        }
+        m = mode as base.u8
+        this.c_i4[9 + p] = m
+        this.c_i4[10 + p] = m
+        this.c_i4[17 + p] = m
+        this.c_i4[18 + p] = m
+        this.m_i4[r] = m
+        this.m_i4[r + 1] = m
+        this.m_i4[r + 4] = m
+        this.m_i4[r + 5] = m
+        b8 += 1
+    }
+}
+
+// Parses the significance map and levels of an 8×8 block of plane pl
+// (ctxBlockCat 5, or 9 and 13 for 4:4:4 Cb and Cr, frame coded) and scales
+// them into coef at "at", in raster order. Returns bit 0 when a
+// coefficient is nonzero and bit 1 when one other than the first in scan
+// order is.
+pri func decoder.decode_coeffs8!(src: roslice base.u8, pl: base.u32[..= 2], at: base.u32[..= 704], qp: base.u32[..= 87]) base.u32[..= 3] {
+    var i : base.u32[..= 63]
+    var n : base.u32[..= 64]
+    var b : base.u32[..= 1]
+    var done : base.u32[..= 1]
+    var eq1 : base.u32[..= 15]
+    var gt1 : base.u32[..= 15]
+    var t : base.u32[..= 16]
+    var pos : base.u32[..= 63]
+    var absv : base.u32
+    var j : base.u32[..= 31]
+    var ctx : base.u32[..= 1023]
+    var level : base.u32
+    var qm : base.u32[..= 5]
+    var q6 : base.u32[..= 14]
+    var ret : base.u32[..= 3]
+    var sig_base : base.u32[..= 718]
+    var last_base : base.u32[..= 748]
+    var abs_base : base.u32[..= 766]
+    var row : base.u32[..= 4544]
+    // The arithmetic decoder's state, in locals in the loops below (as in
+    // bin! and bypass!).
+    var value : base.u64
+    var range : base.u32
+    var bits : base.u32
+    var s : base.u32[..= 255]
+    var lps : base.u32[..= 240]
+    var r : base.u32
+    var scaled : base.u64
+    var l : base.u32[..= 1]
+    var m : base.u64
+    var nn : base.u32[..= 8]
+    var lastp : base.bool
+    var ctx2 : base.u32[..= 1023]
+
+    // Plane 0 follows set_scan! (frame or field contexts); 4:4:4 Cb and Cr
+    // are frame coded only (interlaced 4:4:4 is rejected).
+    sig_base = this.cb_sig8
+    last_base = this.cb_last8
+    abs_base = 426
+    if args.pl == 1 {
+        sig_base = 660
+        last_base = 690
+        abs_base = 708
+    } else if args.pl == 2 {
+        sig_base = 718
+        last_base = 748
+        abs_base = 766
+    }
+    value = this.cabac_value
+    range = this.cabac_range
+    bits = this.cabac_bits
+    // significant_coeff_flag and, after a 1, last_significant_coeff_flag.
+    while i < 63 {
+        if lastp {
+            ctx = last_base + LAST8_CTX[i]
+        } else {
+            ctx = sig_base + ((this.sig8[i] as base.u32) & 15)
+        }
+        s = this.ctx_state[ctx] as base.u32
+        lps = CABAC_RANGE_LPS[((s >> 1) << 2) | ((range >> 6) & 3)]
+        r = range ~mod- lps
+        scaled = (r as base.u64) ~mod<< (bits & 63)
+        l = 0
+        if value >= scaled {
+            l = 1
+        }
+        m = 0 ~mod- (l as base.u64)
+        value ~mod-= scaled & m
+        r = r ^ ((r ^ lps) & ((m & 0xFFFF_FFFF) as base.u32))
+        this.ctx_state[ctx] = CABAC_NEXT[(l << 8) | s]
+        nn = CABAC_RENORM[r & 511]
+        range = (r & 511) << nn
+        bits ~sat-= nn
+        if bits < 8 {
+            this.cabac_value = value
+            this.cabac_range = range
+            this.cabac_bits = bits
+            this.refill!(src: args.src)
+            value = this.cabac_value
+            range = this.cabac_range
+            bits = this.cabac_bits
+        }
+        b = (s & 1) ^ l
+        if not lastp {
+            if b <> 0 {
+                if n < 64 {
+                    this.sig_pos8[n] = i as base.u8
+                    n += 1
+                }
+                lastp = true
+            } else {
+                i += 1
+            }
+        } else {
+            if b <> 0 {
+                done = 1
+                break
+            }
+            lastp = false
+            i += 1
+        }
+    }
+    if (done == 0) and (n < 64) {
+        this.sig_pos8[n] = 63
+        n += 1
+    }
+
+    qm = QP_MOD6[args.qp]
+    q6 = QP_DIV6[args.qp]
+    row = this.ls8_row(at: args.at, qm: qm)
+    while n > 0 {
+        n -= 1
+        pos = (this.sig_pos8[n] as base.u32) & 63
+        if gt1 <> 0 {
+            ctx = abs_base
+        } else {
+            t = eq1 + 1
+            ctx = abs_base + t.min(no_more_than: 4)
+        }
+        ctx2 = abs_base + 5 + gt1.min(no_more_than: 4)
+        // coeff_abs_level_minus1: a first bin, then up to 13 more with ctx2.
+        absv = 1
+        while true {
+            s = this.ctx_state[ctx] as base.u32
+            lps = CABAC_RANGE_LPS[((s >> 1) << 2) | ((range >> 6) & 3)]
+            r = range ~mod- lps
+            scaled = (r as base.u64) ~mod<< (bits & 63)
+            l = 0
+            if value >= scaled {
+                l = 1
+            }
+            m = 0 ~mod- (l as base.u64)
+            value ~mod-= scaled & m
+            r = r ^ ((r ^ lps) & ((m & 0xFFFF_FFFF) as base.u32))
+            this.ctx_state[ctx] = CABAC_NEXT[(l << 8) | s]
+            nn = CABAC_RENORM[r & 511]
+            range = (r & 511) << nn
+            bits ~sat-= nn
+            if bits < 8 {
+                this.cabac_value = value
+                this.cabac_range = range
+                this.cabac_bits = bits
+                this.refill!(src: args.src)
+                value = this.cabac_value
+                range = this.cabac_range
+                bits = this.cabac_bits
+            }
+            b = (s & 1) ^ l
+            if b == 0 {
+                break
+            }
+            if absv >= 14 {
+                absv = 15
+                break
+            }
+            absv += 1
+            ctx = ctx2
+        }
+        if absv == 1 {
+            if eq1 < 15 {
+                eq1 += 1
+            }
+        } else {
+            if absv >= 15 {
+                this.cabac_value = value
+                this.cabac_range = range
+                this.cabac_bits = bits
+                j = 0
+                while true {
+                    b = this.bypass!(src: args.src)
+                    if b == 0 {
+                        break
+                    }
+                    if j >= 30 {
+                        this.cabac_overrun = true
+                        break
+                    }
+                    j += 1
+                }
+                absv = 1
+                while j > 0 {
+                    j -= 1
+                    b = this.bypass!(src: args.src)
+                    absv = (absv ~mod* 2) | b
+                }
+                absv ~mod+= 14
+                value = this.cabac_value
+                range = this.cabac_range
+                bits = this.cabac_bits
+            }
+            if gt1 < 15 {
+                gt1 += 1
+            }
+        }
+        // The sign, a bypass bin.
+        bits ~sat-= 1
+        scaled = (range as base.u64) ~mod<< (bits & 63)
+        b = 0
+        if value >= scaled {
+            value ~mod-= scaled
+            b = 1
+        }
+        if bits < 8 {
+            this.cabac_value = value
+            this.cabac_range = range
+            this.cabac_bits = bits
+            this.refill!(src: args.src)
+            value = this.cabac_value
+            range = this.cabac_range
+            bits = this.cabac_bits
+        }
+        level = absv
+        if b <> 0 {
+            level = 0 ~mod- absv
+        }
+        // ((c * LevelScale8x8) << (qP / 6) + 32) >> 6 equals clause
+        // 8.5.13.1 for every qP, with or without its rounding term.
+        if this.m_lossless {
+            this.coef[args.at + ((this.scan8[pos] as base.u32) & 63)] = level
+        } else {
+            this.coef[args.at + ((this.scan8[pos] as base.u32) & 63)] = this.asr(
+                    x: ((level ~mod* this.ls8[row + pos]) ~mod<< q6) ~mod+ 32, s: 6)
+        }
+        ret |= 1
+        if pos > 0 {
+            ret = 3
+        }
+    }
+    this.cabac_value = value
+    this.cabac_range = range
+    this.cabac_bits = bits
+    return ret
+}
+
+// Inverse 8×8 transform of the coefficients at coef[at ..] into rt8, which
+// then holds the residual samples: rows first, then columns. The
+// coefficients are cleared.
+pri func decoder.idct8!(at: base.u32[..= 704]) {
+    var i : base.u32[..= 8]
+    var k : base.u32[..= 760]
+    var d0 : base.u32
+    var d1 : base.u32
+    var d2 : base.u32
+    var d3 : base.u32
+    var d4 : base.u32
+    var d5 : base.u32
+    var d6 : base.u32
+    var d7 : base.u32
+    var e0 : base.u32
+    var e1 : base.u32
+    var e2 : base.u32
+    var e3 : base.u32
+    var e4 : base.u32
+    var e5 : base.u32
+    var e6 : base.u32
+    var e7 : base.u32
+    var f0 : base.u32
+    var f1 : base.u32
+    var f2 : base.u32
+    var f3 : base.u32
+    var f4 : base.u32
+    var f5 : base.u32
+    var f6 : base.u32
+    var f7 : base.u32
+
+    while i < 8 {
+        k = args.at + (i * 8)
+        d0 = this.coef[k + 0]
+        d1 = this.coef[k + 1]
+        d2 = this.coef[k + 2]
+        d3 = this.coef[k + 3]
+        d4 = this.coef[k + 4]
+        d5 = this.coef[k + 5]
+        d6 = this.coef[k + 6]
+        d7 = this.coef[k + 7]
+        this.coef[k + 0] = 0
+        this.coef[k + 1] = 0
+        this.coef[k + 2] = 0
+        this.coef[k + 3] = 0
+        this.coef[k + 4] = 0
+        this.coef[k + 5] = 0
+        this.coef[k + 6] = 0
+        this.coef[k + 7] = 0
+        e0 = d0 ~mod+ d4
+        e1 = ((d5 ~mod- d3) ~mod- d7) ~mod- this.asr(x: d7, s: 1)
+        e2 = d0 ~mod- d4
+        e3 = ((d1 ~mod+ d7) ~mod- d3) ~mod- this.asr(x: d3, s: 1)
+        e4 = this.asr(x: d2, s: 1) ~mod- d6
+        e5 = ((d7 ~mod- d1) ~mod+ d5) ~mod+ this.asr(x: d5, s: 1)
+        e6 = d2 ~mod+ this.asr(x: d6, s: 1)
+        e7 = ((d3 ~mod+ d5) ~mod+ d1) ~mod+ this.asr(x: d1, s: 1)
+        f0 = e0 ~mod+ e6
+        f1 = e1 ~mod+ this.asr(x: e7, s: 2)
+        f2 = e2 ~mod+ e4
+        f3 = e3 ~mod+ this.asr(x: e5, s: 2)
+        f4 = e2 ~mod- e4
+        f5 = this.asr(x: e3, s: 2) ~mod- e5
+        f6 = e0 ~mod- e6
+        f7 = e7 ~mod- this.asr(x: e1, s: 2)
+        this.rt8[(i * 8) + 0] = f0 ~mod+ f7
+        this.rt8[(i * 8) + 1] = f2 ~mod+ f5
+        this.rt8[(i * 8) + 2] = f4 ~mod+ f3
+        this.rt8[(i * 8) + 3] = f6 ~mod+ f1
+        this.rt8[(i * 8) + 4] = f6 ~mod- f1
+        this.rt8[(i * 8) + 5] = f4 ~mod- f3
+        this.rt8[(i * 8) + 6] = f2 ~mod- f5
+        this.rt8[(i * 8) + 7] = f0 ~mod- f7
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        d0 = this.rt8[i + 0]
+        d1 = this.rt8[i + 8]
+        d2 = this.rt8[i + 16]
+        d3 = this.rt8[i + 24]
+        d4 = this.rt8[i + 32]
+        d5 = this.rt8[i + 40]
+        d6 = this.rt8[i + 48]
+        d7 = this.rt8[i + 56]
+        e0 = d0 ~mod+ d4
+        e1 = ((d5 ~mod- d3) ~mod- d7) ~mod- this.asr(x: d7, s: 1)
+        e2 = d0 ~mod- d4
+        e3 = ((d1 ~mod+ d7) ~mod- d3) ~mod- this.asr(x: d3, s: 1)
+        e4 = this.asr(x: d2, s: 1) ~mod- d6
+        e5 = ((d7 ~mod- d1) ~mod+ d5) ~mod+ this.asr(x: d5, s: 1)
+        e6 = d2 ~mod+ this.asr(x: d6, s: 1)
+        e7 = ((d3 ~mod+ d5) ~mod+ d1) ~mod+ this.asr(x: d1, s: 1)
+        f0 = e0 ~mod+ e6
+        f1 = e1 ~mod+ this.asr(x: e7, s: 2)
+        f2 = e2 ~mod+ e4
+        f3 = e3 ~mod+ this.asr(x: e5, s: 2)
+        f4 = e2 ~mod- e4
+        f5 = this.asr(x: e3, s: 2) ~mod- e5
+        f6 = e0 ~mod- e6
+        f7 = e7 ~mod- this.asr(x: e1, s: 2)
+        this.rt8[i + 0] = this.asr(x: (f0 ~mod+ f7) ~mod+ 32, s: 6)
+        this.rt8[i + 8] = this.asr(x: (f2 ~mod+ f5) ~mod+ 32, s: 6)
+        this.rt8[i + 16] = this.asr(x: (f4 ~mod+ f3) ~mod+ 32, s: 6)
+        this.rt8[i + 24] = this.asr(x: (f6 ~mod+ f1) ~mod+ 32, s: 6)
+        this.rt8[i + 32] = this.asr(x: (f6 ~mod- f1) ~mod+ 32, s: 6)
+        this.rt8[i + 40] = this.asr(x: (f4 ~mod- f3) ~mod+ 32, s: 6)
+        this.rt8[i + 48] = this.asr(x: (f2 ~mod- f5) ~mod+ 32, s: 6)
+        this.rt8[i + 56] = this.asr(x: (f0 ~mod- f7) ~mod+ 32, s: 6)
+        i += 1
+    }
+}
+
+// Adds the residual of 8×8 luma block b8 to lw.
+pri func decoder.add_luma8!(b8: base.u32[..= 3]) {
+    var k : base.u32[..= 64]
+    var r : base.u32[..= 10]
+    var o : base.u32[..= 304]
+    var at : base.u32[..= 704]
+    var x : base.u32[..= 8]
+    var y : base.u32[..= 8]
+    var d : base.u32
+
+    r = (8 * (args.b8 >> 1)) + (2 * (args.b8 & 1))
+    if ((this.m_coded >> r) & 1) == 0 {
+        return nothing
+    }
+    o = ((((8 * (args.b8 >> 1)) + 1) * 32) + 8) + (8 * (args.b8 & 1))
+    at = (256 * this.cur_plane) + (args.b8 * 64)
+    if this.m_lossless {
+        // Clause 8.5.13 with TransformBypassModeFlag: r = c, then the DPCM of
+        // clause 8.5.15 after vertical and horizontal Intra 8×8 prediction.
+        k = 0
+        while k < 64 {
+            this.rt16[k] = this.coef[at + k]
+            this.coef[at + k] = 0
+            k += 1
+        }
+        if ((this.m_flags & F_INTRA) <> 0) and (this.m_i4[r] <= 1) {
+            this.dpcm!(n: 8, hor: this.m_i4[r] == 1)
+        }
+        y = 0
+        while y < 8 {
+            x = 0
+            while x < 8,
+                    inv y < 8,
+            {
+                this.lw[o + (y * 32) + x] = this.clip_add(p: this.lw[o + (y * 32) + x] as base.u32, r: this.rt16[(y * 8) + x])
+                x += 1
+            }
+            y += 1
+        }
+        return nothing
+    }
+    if ((this.m_ac >> r) & 1) == 0 {
+        d = this.asr(x: this.coef[at] ~mod+ 32, s: 6)
+        this.coef[at] = 0
+        y = 0
+        while y < 8 {
+            x = 0
+            while x < 8,
+                    inv y < 8,
+            {
+                this.lw[o + (y * 32) + x] = this.clip_add(p: this.lw[o + (y * 32) + x] as base.u32, r: d)
+                x += 1
+            }
+            y += 1
+        }
+        return nothing
+    }
+    this.idct8!(at: at)
+    y = 0
+    while y < 8 {
+        x = 0
+        while x < 8,
+                inv y < 8,
+        {
+            this.lw[o + (y * 32) + x] = this.clip_add(p: this.lw[o + (y * 32) + x] as base.u32, r: this.rt8[(y * 8) + x])
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Intra 8×8 prediction of block b8 into lw (clause 8.3.2.2), after the
+// reference sample filtering of clause 8.3.2.2.1.
+pri func decoder.pred_i8!(b8: base.u32[..= 3]) {
+    var q : base.u32[..= 264]
+    var la : base.bool
+    var ta : base.bool
+    var da : base.bool
+    var ra : base.bool
+    var t : array[16] base.u32[..= 65535]
+    var l : array[8] base.u32[..= 65535]
+    var c : base.u32[..= 65535]
+    var e : array[32] base.u32[..= 65535]
+    var i : base.u32[..= 16]
+    var v : base.u32
+    var s : base.u32
+    var mode : base.u32[..= 255]
+    var x : base.u32[..= 8]
+    var y : base.u32[..= 8]
+    var tap : base.u32[..= 131071]
+    var kind : base.u32[..= 3]
+    var w : base.u16
+
+    // The block's top-left sample is lw[q + 40], its top row starts at
+    // lw[q + 8] and its left column at lw[q + 39].
+    q = (256 * (args.b8 >> 1)) + (8 * (args.b8 & 1))
+
+    // Availability of the left, top, top-left and top-right samples. The
+    // top-right samples of block 2 lie in block 1; block 3 has none.
+    la = this.ia_a
+    if args.b8 == 2 {
+        la = this.ia_a2
+    } else if (args.b8 & 1) <> 0 {
+        la = true
+    }
+    ta = this.ia_b
+    if (args.b8 & 2) <> 0 {
+        ta = true
+    }
+    if args.b8 == 0 {
+        da = this.ia_d
+        ra = this.ia_b
+    } else if args.b8 == 1 {
+        da = this.ia_b
+        ra = this.ia_c
+    } else if args.b8 == 2 {
+        da = this.ia_a
+        ra = true
+    } else {
+        da = true
+        ra = false
+    }
+
+    while i < 8 {
+        t[i] = this.lw[q + 8 + i] as base.u32
+        l[i] = this.lw[q + 39 + (i * 32)] as base.u32
+        i += 1
+    }
+    while i < 16 {
+        if ra {
+            t[i] = this.lw[q + 8 + i] as base.u32
+        } else {
+            t[i] = t[7]
+        }
+        i += 1
+    }
+    c = this.lw[q + 7] as base.u32
+
+    // The filtered samples: e[0 ..= 7] = p'[-1, 7 ..= 0], e[8] = p'[-1, -1]
+    // and e[9 ..= 24] = p'[0 ..= 15, -1].
+    if ta {
+        if da {
+            v = (c + (2 * t[0]) + t[1] + 2) >> 2
+        } else {
+            v = ((3 * t[0]) + t[1] + 2) >> 2
+        }
+        e[9] = v.min(no_more_than: 65535)
+        i = 0
+        while i < 14 {
+            v = (t[i] + (2 * t[i + 1]) + t[i + 2] + 2) >> 2
+            e[10 + i] = v.min(no_more_than: 65535)
+            i += 1
+        }
+        v = (t[14] + (3 * t[15]) + 2) >> 2
+        e[24] = v.min(no_more_than: 65535)
+    }
+    if da {
+        if ta and la {
+            v = (t[0] + (2 * c) + l[0] + 2) >> 2
+        } else if ta {
+            v = ((3 * c) + t[0] + 2) >> 2
+        } else if la {
+            v = ((3 * c) + l[0] + 2) >> 2
+        } else {
+            v = c
+        }
+        e[8] = v.min(no_more_than: 65535)
+    }
+    if la {
+        if da {
+            v = (c + (2 * l[0]) + l[1] + 2) >> 2
+        } else {
+            v = ((3 * l[0]) + l[1] + 2) >> 2
+        }
+        e[7] = v.min(no_more_than: 65535)
+        i = 0
+        while i < 6 {
+            v = (l[i] + (2 * l[i + 1]) + l[i + 2] + 2) >> 2
+            e[6 - i] = v.min(no_more_than: 65535)
+            i += 1
+        }
+        v = (l[6] + (3 * l[7]) + 2) >> 2
+        e[0] = v.min(no_more_than: 65535)
+    }
+
+    mode = this.m_i4[(8 * (args.b8 >> 1)) + (2 * (args.b8 & 1))] as base.u32
+    if mode == 2 {
+        s = 0
+        i = 0
+        while i < 8 {
+            if ta {
+                s ~mod+= e[9 + i]
+            }
+            if la {
+                s ~mod+= e[i]
+            }
+            i += 1
+        }
+        if ta and la {
+            s = (s ~mod+ 8) >> 4
+        } else if ta or la {
+            s = (s ~mod+ 4) >> 3
+        } else {
+            s = (this.pix_max >> 1) + 1
+        }
+        w = s.min(no_more_than: this.pix_max) as base.u16
+        y = 0
+        while y < 8 {
+            x = 0
+            while x < 8,
+                    inv y < 8,
+            {
+                this.lw[q + 40 + (y * 32) + x] = w
+                x += 1
+            }
+            y += 1
+        }
+        return nothing
+    }
+    if mode > 8 {
+        return nothing
+    }
+    y = 0
+    while y < 8,
+            inv mode <= 8,
+    {
+        x = 0
+        while x < 8,
+                inv mode <= 8,
+                inv y < 8,
+        {
+            tap = INTRA8X8_TAPS[(mode * 64) + (y * 8) + x]
+            kind = tap & 3
+            if kind == 0 {
+                v = e[(tap >> 2) & 31]
+            } else if kind == 1 {
+                v = (e[(tap >> 2) & 31] + e[(tap >> 7) & 31] + 1) >> 1
+            } else if kind == 2 {
+                v = (e[(tap >> 2) & 31] + (2 * e[(tap >> 7) & 31]) + e[(tap >> 12) & 31] + 2) >> 2
+            } else {
+                v = (e[(tap >> 2) & 31] + (3 * e[(tap >> 7) & 31]) + 2) >> 2
+            }
+            this.lw[q + 40 + (y * 32) + x] = v.min(no_more_than: this.pix_max) as base.u16
+            x += 1
+        }
+        y += 1
+    }
+}

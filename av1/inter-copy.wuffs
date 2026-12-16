@@ -1,0 +1,430 @@
+// Validate a bounded zero-motion inter picture before reusing its reference.
+// The caller binds the codec's reference slots to the retained picture data.
+
+pri struct inter_copy_state?(
+    enabled : base.bool,
+    skip_mode : base.bool,
+    interintra : base.bool,
+    switchable_motion : base.bool,
+    warped_motion : base.bool,
+    temporal_empty : base.bool,
+    temporal_zero : base.bool,
+    reference_names : base.u32,
+    tile_ref : base.u32[..= 7],
+)
+
+pri const INTER_COPY_CDF_INPUT : base.u32 = 8
+pri const INTER_COPY_CDF_OUTPUT : base.u32 = 9
+
+// Keep the incoming context before removing the refreshed slots from the
+// set of usable contexts. A primary slot can also be a refresh destination.
+pri func frame_prefix.stage_inter_copy_cdfs!() {
+    var primary : base.u32[..= 7]
+
+    this.copy_cdf_inherit = false
+    if this.resolved_primary < 8 {
+        primary = this.resolved_primary & 7
+        if (this.copy_cdf_valid & ((1 as base.u32) << primary)) <> 0 {
+            this.copy_inter_cdf_bank!(src: primary, dst: INTER_COPY_CDF_INPUT)
+            this.copy_cdf_inherit = true
+        }
+    }
+    this.copy_cdf_valid &= this.refs.valid_mask() & (255 ^ (this.effective_refresh_mask & 255))
+}
+
+pri func frame_prefix.copy_inter_cdf_bank!(src: base.u32[..= 9], dst: base.u32[..= 9]) {
+    var i : base.u32[..= 107]
+    var j : base.u32[..= 15]
+
+    while i < 23 {
+        j = 0
+        while j < 15,
+                inv i < 23, {
+            this.copy_partition_cdfs[args.dst][i][j] = this.copy_partition_cdfs[args.src][i][j]
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 107 {
+        j = 0
+        while j < 15,
+                inv i < 107, {
+            this.copy_inter_cdfs[args.dst][i][j] = this.copy_inter_cdfs[args.src][i][j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func frame_prefix.restore_inter_copy_cdfs!() {
+    var i : base.u32[..= 107]
+    var j : base.u32[..= 15]
+
+    while i < 23 {
+        j = 0
+        while j < 15,
+                inv i < 23, {
+            this.copy_decoder.tile.cdf[i][j] = this.copy_partition_cdfs[INTER_COPY_CDF_INPUT][i][j]
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 107 {
+        j = 0
+        while j < 15,
+                inv i < 107, {
+            this.copy_decoder.tile.inter_block.cdf[i][j] = this.copy_inter_cdfs[INTER_COPY_CDF_INPUT][i][j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+// Preserve the trained probabilities and reset the symbol counters. Every
+// later tile inherits the same starting context from its primary reference.
+pri func frame_prefix.capture_inter_copy_cdfs!() {
+    var i : base.u32[..= 107]
+    var j : base.u32[..= 15]
+    var count_index : base.u32[..= 13]
+
+    while i < 23 {
+        count_index = 2
+        if i < 20 {
+            count_index = PARTITION_ALPHABET[(i >> 2) + 1]
+        }
+        j = 0
+        while j < 15,
+                inv i < 23, {
+            this.copy_partition_cdfs[INTER_COPY_CDF_OUTPUT][i][j] = this.copy_decoder.tile.cdf[i][j]
+            j += 1
+        }
+        this.copy_partition_cdfs[INTER_COPY_CDF_OUTPUT][i][count_index] = 0
+        i += 1
+    }
+    i = 0
+    while i < 107 {
+        count_index = 2
+        if (i >= INTER_BLOCK_INTRA_Y) and (i < INTER_BLOCK_INTERINTRA) {
+            count_index = 13
+        } else if i >= INTER_BLOCK_MOTION {
+            count_index = 3
+        }
+        j = 0
+        while j < 15,
+                inv i < 107, {
+            this.copy_inter_cdfs[INTER_COPY_CDF_OUTPUT][i][j] = this.copy_decoder.tile.inter_block.cdf[i][j]
+            j += 1
+        }
+        this.copy_inter_cdfs[INTER_COPY_CDF_OUTPUT][i][count_index] = 0
+        i += 1
+    }
+}
+
+pri func frame_prefix.publish_inter_copy_cdfs!() {
+    var slot : base.u32[..= 8]
+    var bit : base.u32
+
+    while slot < 8 {
+        bit = (1 as base.u32) << slot
+        if (this.effective_refresh_mask & bit) <> 0 {
+            this.copy_inter_cdf_bank!(src: INTER_COPY_CDF_OUTPUT, dst: slot)
+            this.copy_cdf_valid |= bit
+        }
+        slot += 1
+    }
+}
+
+// Use the original packet from the successful next_header call.
+// same_picture_slots identifies slots that held exactly reference before
+// that header's refresh. zero_motion_slots identifies slots whose cached
+// motion fields are absent (intra) or consist entirely of zero vectors.
+// The reference is tight I420 with the current picture's dimensions.
+// Writes to dst commit only when every block and tile has validated.
+pub func frame_prefix.decode_inter_copy!(src: roslice base.u8, dst: slice base.u8,
+        reference: roslice base.u8, same_picture_slots: base.u32,
+        zero_motion_slots: base.u32) base.status {
+    var status : base.status
+    var i : base.u32[..= 7]
+    var slot : base.u32
+    var bit : base.u32
+    var name_bit : base.u32
+    var names : base.u32
+    var sign_bias : base.u32
+    var sb_log2 : base.u32[..= 5]
+    var start : base.u64
+    var end : base.u64
+    var area : base.u64
+    var chroma : base.u64
+    var pixels : base.u64
+    var columns : base.u32
+    var rows : base.u32
+
+    start = this.tile_group_start
+    end = this.obu.end
+    if this.obu.kind == 3 {
+        end = args.src.length()
+    }
+    if (not this.parsed_header) or (this.frame_type_code <> 1) or
+            (not this.frame.is_420()) or (this.sequence.bit_depth <> 8) or (this.sequence.monochrome <> 0) or
+            ((this.primary_ref_idx <> 7) and (not this.copy_cdf_inherit)) or
+            (this.frame.output_width() <> this.frame.width) or
+            this.size_override or this.frame.lossless or this.frame.segments.enabled or
+            (not this.frame.no_filter) or this.frame.delta_q_present or
+            (this.interpolation >= 4) or (start == 0) or (start >= end) or (end > args.src.length()) {
+        return "#unsupported AV1 feature"
+    }
+    if (this.compound_refs <> 0) and (this.skip_present == 0) {
+        return "#unsupported AV1 feature"
+    }
+    if (this.motion_proof.projected == MOTION_UNKNOWN) or
+            ((this.skip_present == 0) and (this.motion_proof.projected == MOTION_PARTIAL_ZERO)) {
+        return "#unsupported AV1 feature"
+    }
+    columns = ((this.frame.width + 7) >> 3) << 1
+    rows = ((this.frame.height + 7) >> 3) << 1
+    if (columns > 1024) or (rows > 1024) {
+        return "#unsupported AV1 feature"
+    }
+    area = (this.frame.width as base.u64) * (this.frame.height as base.u64)
+    chroma = (((this.frame.width + 1) >> 1) as base.u64) * (((this.frame.height + 1) >> 1) as base.u64)
+    pixels = area + (2 * chroma)
+    if (pixels > args.dst.length()) or (pixels > args.reference.length()) {
+        return "#short AV1 output buffer"
+    }
+
+    while i < 7 {
+        slot = this.refs.reference_slot(reference: i)
+        if slot >= 8 {
+            return "#bad AV1 bitstream"
+        }
+        bit = (1 as base.u32) << slot
+        name_bit = (1 as base.u32) << (i + 1)
+        if (args.same_picture_slots & bit) <> 0 {
+            if (this.reference_widths[i] <> this.frame.width) or (this.reference_heights[i] <> this.frame.height) {
+                return "#unsupported AV1 feature"
+            }
+            names |= name_bit
+        }
+        if (this.skip_present <> 0) and (this.ref_frame_mvs <> 0) and
+                ((args.zero_motion_slots & bit) == 0) {
+            return "#unsupported AV1 feature"
+        }
+        if this.refs.relative_distance(a: this.reference_hints[i], b: this.hint) > (0 as base.i32) {
+            sign_bias |= name_bit
+        }
+        i += 1
+    }
+    if names == 0 {
+        return "#unsupported AV1 feature"
+    }
+    if this.skip_present <> 0 {
+        if (this.skip_first >= 7) or (this.skip_second >= 7) {
+            return "#bad AV1 bitstream"
+        }
+        bit = ((1 as base.u32) << (this.skip_first + 1)) |
+                ((1 as base.u32) << (this.skip_second + 1))
+        if (names & bit) <> bit {
+            return "#unsupported AV1 feature"
+        }
+    }
+
+    sb_log2 = 4
+    if this.sequence.use_128_superblock {
+        sb_log2 = 5
+    }
+    this.copy_decoder.tile.color = false
+    this.copy_decoder.tile.inter_copy.enabled = true
+    this.copy_decoder.tile.general_inter.enabled = false
+    this.copy_decoder.tile.restoration.types = 0
+    this.copy_decoder.tile.inter_copy.skip_mode = this.skip_present <> 0
+    this.copy_decoder.tile.inter_copy.reference_names = names
+    this.copy_decoder.tile.inter_copy.interintra = this.sequence.enable_interintra_compound
+    this.copy_decoder.tile.inter_copy.switchable_motion = this.motion_mode_switchable <> 0
+    this.copy_decoder.tile.inter_copy.warped_motion = this.warped_motion <> 0
+    this.copy_decoder.tile.inter_copy.temporal_empty = (this.ref_frame_mvs <> 0) and
+            (this.motion_proof.projected == MOTION_EMPTY)
+    this.copy_decoder.tile.inter_copy.temporal_zero = this.motion_proof.projected == MOTION_COMPLETE_ZERO
+    this.copy_decoder.tile.adapt = not this.frame.disable_cdf_update
+    if (this.obu.start > start) or (start >= end) or (start > args.src.length()) or
+            (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.validate_inter_copy_tiles!(src: args.src[start .. end], header: args.src[this.obu.start .. start],
+            columns: columns.min(no_more_than: 1024), rows: rows.min(no_more_than: 1024),
+            sb_log2: sb_log2, sign_bias: sign_bias)
+    if not status.is_ok() {
+        return status
+    }
+    if (pixels > args.dst.length()) or (pixels > args.reference.length()) {
+        return "#short AV1 output buffer"
+    }
+    this.publish_inter_copy_cdfs!()
+    this.motion_proof.publish!(mask: this.effective_refresh_mask, altref_hint: this.reference_hints[6])
+    args.dst[.. pixels].copy_from_slice!(s: args.reference[.. pixels])
+    return ok
+}
+
+pri func frame_prefix.validate_inter_copy_tiles!(src: roslice base.u8, header: roslice base.u8,
+        columns: base.u32[..= 1024], rows: base.u32[..= 1024],
+        sb_log2: base.u32[..= 5], sign_bias: base.u32) base.status {
+    var status : base.status
+    var x : base.u32
+    var y : base.u32
+    var i : base.u32[..= MAX_TILE_COUNT]
+    var start : base.u64
+    var end : base.u64
+    var columns : base.u32
+    var rows : base.u32
+    var save_context : base.bool
+    var refresh_context : base.bool
+    var empty_work : slice base.u8
+
+    save_context = this.effective_refresh_mask <> 0
+    refresh_context = this.frame_end_update_cdf_disabled == 0
+    this.motion_proof.current = MOTION_UNKNOWN
+    status = this.parse_inter_tile_groups!(src: args.src, header: args.header)
+    if not status.is_ok() {
+        return status
+    }
+    if refresh_context and (this.frame.context_update_tile_id >= this.copy_decoder.tiles_parsed) {
+        return "#bad AV1 bitstream"
+    }
+    while (i < MAX_TILE_COUNT) and (i < this.copy_decoder.tiles_parsed) {
+        x = this.frame.tile_x(index: i, edge: 0, sb_log2: args.sb_log2)
+        y = this.frame.tile_y(index: i, edge: 0, sb_log2: args.sb_log2)
+        columns = this.frame.tile_x(index: i, edge: 1, sb_log2: args.sb_log2)
+        rows = this.frame.tile_y(index: i, edge: 1, sb_log2: args.sb_log2)
+        columns = columns.min(no_more_than: args.columns) ~sat- x
+        rows = rows.min(no_more_than: args.rows) ~sat- y
+        if (columns == 0) or (rows == 0) {
+            return "#bad AV1 bitstream"
+        }
+        start = this.copy_decoder.tile_offsets[i] as base.u64
+        end = start + (this.copy_decoder.tile_sizes[i] as base.u64)
+        if (start >= end) or (end > args.src.length()) {
+            return "#bad AV1 bitstream"
+        }
+        this.copy_decoder.tile.cols = columns.min(no_more_than: 1024)
+        this.copy_decoder.tile.rows = rows.min(no_more_than: 1024)
+        this.copy_decoder.tile.reset_cdfs!()
+        this.copy_decoder.tile.inter_block.begin!()
+        if this.copy_cdf_inherit {
+            this.restore_inter_copy_cdfs!()
+        }
+        if save_context and (not refresh_context) and (i == 0) {
+            this.capture_inter_copy_cdfs!()
+        }
+        this.copy_decoder.tile.inter_copy.tile_ref = 0
+        if not this.copy_decoder.tile.inter_copy.skip_mode {
+            status = this.copy_decoder.tile.mv_candidates.begin!(
+                    cols: this.copy_decoder.tile.cols, rows: this.copy_decoder.tile.rows,
+                    frame_x: x & 1023, frame_y: y & 1023, frame_cols: args.columns,
+                    frame_rows: args.rows, sign_bias: args.sign_bias)
+            if not status.is_ok() {
+                return status
+            }
+            this.copy_decoder.tile.mv_candidates.temporal_empty = this.copy_decoder.tile.inter_copy.temporal_empty
+            this.copy_decoder.tile.mv_candidates.temporal_zero = this.copy_decoder.tile.inter_copy.temporal_zero
+        }
+        status = this.copy_decoder.tile.decode!(src: args.src[start .. end], work: empty_work, metadata: empty_work,
+                sb_log2: args.sb_log2, references: args.src[.. 0], projected: args.src[.. 0],
+                motion: empty_work, scratch: empty_work)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.record_copy_motion_tile!(ref: this.copy_decoder.tile.inter_copy.tile_ref)
+        if not status.is_ok() {
+            return status
+        }
+        if save_context and refresh_context and (i == this.frame.context_update_tile_id) {
+            this.capture_inter_copy_cdfs!()
+        }
+        i += 1
+    }
+    if (i == 0) or (i <> (this.frame.tile_cols * this.frame.tile_rows)) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func tile_decoder.decode_inter_copy_skip!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 1023], w: base.u32[..= 5],
+        h: base.u32[..= 5], above: base.bool, left: base.bool) base.status {
+    var skip : base.bool
+
+    if (args.w == 0) or (args.h == 0) {
+        return "#unsupported AV1 feature"
+    }
+    skip = this.read_inter_skip_mode!(src: args.src, above_skip: args.above, left_skip: args.left)
+    if not skip {
+        return "#unsupported AV1 feature"
+    }
+    this.remember_leaf!(x: args.x, y: args.y, w: args.w, h: args.h, skip: 1)
+    return ok
+}
+
+pri func tile_decoder.decode_inter_copy_block!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 1023], w: base.u32[..= 5],
+        h: base.u32[..= 5], skip: base.u32[..= 1]) base.status {
+    var status : base.status
+    var is_inter : base.bool
+    var interintra : base.bool
+    var ref : base.u32[..= 7]
+    var above : base.u32[..= 8]
+    var left : base.u32[..= 8]
+    var mode : base.u32
+    var last_motion : base.u32[..= 2]
+
+    if (args.skip == 0) or (args.w == 0) or (args.h == 0) {
+        return "#unsupported AV1 feature"
+    }
+    above = 8
+    left = 8
+    if args.y > 0 {
+        above = this.inter_copy.tile_ref
+    }
+    if args.x > 0 {
+        left = this.inter_copy.tile_ref
+    }
+    this.inter_block.set_neighbors!(above_ref: above, left_ref: left, above_ref2: 0, left_ref2: 0)
+    is_inter = this.read_is_inter!(src: args.src)
+    if not is_inter {
+        return "#unsupported AV1 feature"
+    }
+    ref = this.read_single_reference!(src: args.src)
+    if ((this.inter_copy.reference_names & ((1 as base.u32) << ref)) == 0) or
+            ((this.inter_copy.tile_ref <> 0) and (this.inter_copy.tile_ref <> ref)) {
+        return "#unsupported AV1 feature"
+    }
+    this.inter_copy.tile_ref = ref
+    status = this.mv_candidates.find!(x: args.x, y: args.y, w: args.w, h: args.h, ref: ref,
+            global_row: 0, global_col: 0, has_top_right: true)
+    if not status.is_ok() {
+        return status
+    }
+    mode = this.read_single_mode!(src: args.src, context: this.mv_candidates.mode_context)
+    if (mode <> 13) or (this.mv_candidates.rows[0] <> 0) or (this.mv_candidates.cols[0] <> 0) {
+        return "#unsupported AV1 feature"
+    }
+    if this.inter_copy.interintra {
+        interintra = this.read_interintra_flag!(src: args.src, w: args.w, h: args.h)
+        if interintra {
+            return "#unsupported AV1 feature"
+        }
+    }
+    if this.inter_copy.switchable_motion and ((above <> 8) or (left <> 8)) {
+        last_motion = 1
+        if this.inter_copy.warped_motion {
+            last_motion = 2
+        }
+    }
+    mode = this.read_motion_mode!(src: args.src, w: args.w, h: args.h, last_allowed: last_motion)
+    if mode <> 0 {
+        return "#unsupported AV1 feature"
+    }
+    status = this.mv_candidates.record!(x: args.x, y: args.y, w: args.w, h: args.h, ref: ref,
+            new_mv: false, row: 0, col: 0)
+    return status
+}

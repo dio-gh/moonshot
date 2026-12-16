@@ -1,0 +1,216 @@
+// Fixed-point CELT log-band energy reconstruction (RFC 6716 section 4.3.2).
+// Based on libopus 1.6.1 celt/quant_bands.c and celt/celt_decoder.c.
+// Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation,
+// and 2008 Gregory Maxwell. Written by Jean-Marc Valin and Gregory Maxwell.
+// See LICENSE-libopus for the BSD terms.
+
+pri const CELT_ENERGY_PRED  : roarray[4] base.u32 = [29440, 26112, 21248, 16384]
+pri const CELT_ENERGY_BETA  : roarray[4] base.u32 = [30147, 22282, 12124, 6554]
+pri const CELT_ENERGY_SIGN  : base.u32 = 0x8000_0000
+pri const CELT_ENERGY_NEG9  : base.u32 = 0xF700_0000
+pri const CELT_ENERGY_NEG28 : base.u32 = 0xE400_0000
+pri const CELT_ENERGY_POS28 : base.u32 = 0x1C00_0000
+pri const CELT_ENERGY_HALF  : base.u32 = 0x0080_0000
+
+pub struct celt_log_energy?(
+        arithmetic : base.utility,
+        start_band : base.u32[..= 21],
+        end_band   : base.u32[..= 21],
+        channels   : base.u32[..= 2],
+        pending    : base.bool,
+        silent     : base.bool,
+        history    : array[42] base.u32,
+        frame      : array[42] base.u32,
+)
+
+// Start an ordinary decoded CELT frame from committed history. The caller
+// supplies the coded band range and LM (0..3 for 120..960 samples). Residuals
+// are indexed as 2*band + channel. A signaled silence frame needs no deltas.
+// Calling this again discards any pending reconstruction without committing it.
+pub func celt_log_energy.reconstruct_coarse!(
+        deltas: nptr array[42] base.i32,
+        start_band: base.u32,
+        end_band: base.u32,
+        channels: base.u32,
+        lm: base.u32,
+        intra: base.bool,
+        silence: base.bool) base.status {
+    var band     : base.u32
+    var channel  : base.u32
+    var slot     : base.u32[..= 41]
+    var first    : base.u32[..= 40]
+    var coef     : base.u32
+    var beta     : base.u32
+    var prev     : array[2] base.u32
+    var old      : base.u32
+    var q        : base.u32
+    var value    : base.u32
+    var positive : base.i64
+    var encoded  : base.u64
+
+    if (args.start_band > 21) or (args.end_band > 21) or (args.start_band >= args.end_band) or
+            (args.channels < 1) or (args.channels > 2) or (args.lm > 3) or
+            ((args.deltas == nullptr) and (not args.silence)) {
+        return base."#bad argument"
+    }
+    this.start_band = args.start_band
+    this.end_band = args.end_band
+    this.channels = args.channels
+    this.silent = args.silence
+    beta = 4915
+    if not args.intra {
+        coef = CELT_ENERGY_PRED[args.lm]
+        beta = CELT_ENERGY_BETA[args.lm]
+    }
+    band = this.start_band
+    while (band < 21) and (band < this.end_band) {
+        first = 2 * band
+        channel = 0
+        while (channel < 2) and (channel < this.channels),
+                inv first <= 40, {
+            slot = first + channel
+            value = CELT_ENERGY_NEG28
+            if (not args.silence) and (args.deltas <> nullptr) {
+                old = this.history[slot]
+                if this.channels == 1 {
+                    if (old ^ CELT_ENERGY_SIGN) < (this.history[first + 1] ^ CELT_ENERGY_SIGN) {
+                        old = this.history[first + 1]
+                    }
+                }
+                if (old ^ CELT_ENERGY_SIGN) < (CELT_ENERGY_NEG9 ^ CELT_ENERGY_SIGN) {
+                    old = CELT_ENERGY_NEG9
+                }
+                // Match SHL32(qi, 24), including the unsigned low bits of a
+                // negative quantized residual.
+                positive = (args.deltas[slot] as base.i64) + (0x1_0000_0000 as base.i64)
+                encoded = positive as base.u64
+                q = ((encoded & 255) as base.u32) << 24
+                // libopus keeps its predictor in 64 bits and narrows the
+                // result before clipping. Low 32 bits suffice here.
+                value = (this.mul_q15(a: coef, b: old) ~mod+ prev[channel]) ~mod+ q
+                if (value ^ CELT_ENERGY_SIGN) < (CELT_ENERGY_NEG28 ^ CELT_ENERGY_SIGN) {
+                    value = CELT_ENERGY_NEG28
+                } else if (value ^ CELT_ENERGY_SIGN) > (CELT_ENERGY_POS28 ^ CELT_ENERGY_SIGN) {
+                    value = CELT_ENERGY_POS28
+                }
+                prev[channel] = (prev[channel] ~mod+ q) ~mod- this.mul_q15(a: beta, b: q)
+            }
+            this.frame[slot] = value
+            channel += 1
+        }
+        band ~sat+= 1
+    }
+    this.pending = true
+    return ok
+}
+
+// The caller applies each raw fine energy value that the allocation and
+// packet budget allowed it to consume. A band with zero fine bits is skipped.
+pub func celt_log_energy.apply_fine!(
+        band: base.u32, channel: base.u32, bits: base.u32, value: base.u32) base.status {
+    var width : base.u32[..= 8]
+    var slot  : base.u32[..= 41]
+    var q24   : base.u32
+    if (not this.pending) or this.silent {
+        return base."#bad call sequence"
+    }
+    if (args.band >= 21) or (args.channel >= 2) or
+            (args.band < this.start_band) or (args.band >= this.end_band) or
+            (args.channel >= this.channels) or (args.bits < 1) or (args.bits > 8) or
+            (args.value > 255) {
+        return base."#bad argument"
+    }
+    width = args.bits
+    if args.value >= ((1 as base.u32) << width) {
+        return base."#bad argument"
+    }
+    slot = (2 * args.band) + args.channel
+    q24 = ((2 * args.value) + 1) << (23 - width)
+    this.frame[slot] ~mod+= q24 ~mod- CELT_ENERGY_HALF
+    return ok
+}
+
+// The caller walks priority 0 then 1, consuming one bit per channel only
+// for eligible bands while the packet budget allows one whole band.
+pub func celt_log_energy.apply_priority!(
+        band: base.u32, channel: base.u32, fine_bits: base.u32, value: base.u32) base.status {
+    var shift : base.u32[..= 8]
+    var slot  : base.u32[..= 41]
+    var q24   : base.u32
+    if (not this.pending) or this.silent {
+        return base."#bad call sequence"
+    }
+    if (args.band >= 21) or (args.channel >= 2) or
+            (args.band < this.start_band) or (args.band >= this.end_band) or
+            (args.channel >= this.channels) or (args.fine_bits >= 8) or (args.value > 1) {
+        return base."#bad argument"
+    }
+    shift = args.fine_bits + 1
+    slot = (2 * args.band) + args.channel
+    q24 = this.arithmetic.sign_extend_rshift_u32(
+            a: (args.value << 24) ~mod- CELT_ENERGY_HALF, n: shift)
+    this.frame[slot] ~mod+= q24
+    return ok
+}
+
+// A successful frame becomes the next predictor. The inactive bands reset
+// to zero and a mono frame supplies the same history to both channel slots.
+pub func celt_log_energy.commit!() base.status {
+    var band  : base.u32
+    var slot  : base.u32[..= 40]
+    var left  : base.u32
+    var right : base.u32
+    if not this.pending {
+        return base."#bad call sequence"
+    }
+    while band < 21 {
+        slot = 2 * band
+        left = 0
+        right = 0
+        if (band >= this.start_band) and (band < this.end_band) {
+            left = this.frame[slot]
+            right = left
+            if this.channels == 2 {
+                right = this.frame[slot + 1]
+            }
+        }
+        this.history[slot] = left
+        this.history[slot + 1] = right
+        band += 1
+    }
+    this.pending = false
+    return ok
+}
+
+// Pending active-band energy or the committed prediction history, in signed
+// log2 units relative to the per-band means, with 24 fractional bits.
+// Inactive pending bands read as zero.
+pub func celt_log_energy.energy_q24(band: base.u32, channel: base.u32) base.i32 {
+    var slot : base.u32[..= 41]
+    var bits : base.u32
+    var low  : base.i32[..= 2147_483647]
+    if (args.band >= 21) or (args.channel >= 2) {
+        return 0
+    }
+    slot = (2 * args.band) + args.channel
+    if this.pending {
+        if (args.band < this.start_band) or (args.band >= this.end_band) or
+                (args.channel >= this.channels) {
+            return 0
+        }
+        bits = this.frame[slot]
+    } else {
+        bits = this.history[slot]
+    }
+    low = (bits & 0x7FFF_FFFF) as base.i32
+    if (bits & CELT_ENERGY_SIGN) <> 0 {
+        return (-2147_483648 as base.i32) + low
+    }
+    return low
+}
+
+pri func celt_log_energy.mul_q15(a: base.u32, b: base.u32) base.u32 {
+    var product : base.u64
+    product = (args.a as base.u64) ~mod* this.arithmetic.sign_extend_convert_u32_u64(a: args.b)
+    return (this.arithmetic.sign_extend_rshift_u64(a: product, n: 15) & 0xFFFF_FFFF) as base.u32
+}

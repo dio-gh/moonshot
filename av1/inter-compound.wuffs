@@ -1,0 +1,301 @@
+// Compound convolution retains four fractional bits at 8 or 10 bits,
+// and two at 12 bits. Each little-endian word includes a bias of 6144
+// at 8 bits or 24576 at either higher depth. Strides count bytes.
+// Input and output planes must be separate.
+pri func inter_predictor.predict_compound!(src: roslice base.u8, src_width: base.u32,
+        src_height: base.u32, src_stride: base.u32, src_x_q4: base.i32,
+        src_y_q4: base.i32, dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32, height: base.u32, filter_x: base.u32,
+        filter_y: base.u32, bit_depth: base.u32) base.status {
+    var status : base.status
+
+    status = this.convolve!(src: args.src, src_width: args.src_width, src_height: args.src_height,
+            src_stride: args.src_stride, src_x_q4: args.src_x_q4, src_y_q4: args.src_y_q4,
+            dst: args.dst, dst_stride: args.dst_stride,
+            width: args.width, height: args.height, filter_x: args.filter_x,
+            filter_y: args.filter_y, bit_depth: args.bit_depth, compound: true,
+            kernel_width: args.width, kernel_height: args.height)
+    return status
+}
+
+// The inputs are the absolute wrapped order-hint distances of reference 0
+// and reference 1 from the current frame. The first result weight is in
+// sixty-fourths; the second is its complement. Average uses weight 32.
+pri func inter_predictor.compound_distance_weight(dist0: base.u32,
+        dist1: base.u32) base.u32[..= 64] {
+    var near : base.u32[..= 31]
+    var far : base.u32[..= 31]
+    var near_weight : base.u32[..= 13]
+
+    near = args.dist0.min(no_more_than: args.dist1).min(no_more_than: 31)
+    far = args.dist0.max(no_less_than: args.dist1).min(no_more_than: 31)
+    // The thresholds use strict comparisons and the order uses the
+    // distances after clamping. For ties, reference 1 is the nearer one.
+    near_weight = 13
+    if near <> 0 {
+        if (near * 3) > (far * 2) {
+            near_weight = 9
+        } else if (near * 5) > (far * 2) {
+            near_weight = 11
+        } else if (near * 7) > (far * 2) {
+            near_weight = 12
+        }
+    }
+    if args.dist0.min(no_more_than: 31) < args.dist1.min(no_more_than: 31) {
+        return near_weight * 4
+    }
+    return (16 - near_weight) * 4
+}
+
+// Generate the difference-weighted luma mask before blending either luma
+// or chroma. Invert reverses the weight assigned to the first prediction.
+pri func inter_predictor.compound_difference_mask!(src0: roslice base.u8,
+        stride0: base.u32, src1: roslice base.u8, stride1: base.u32,
+        mask: slice base.u8, mask_stride: base.u32, width: base.u32,
+        height: base.u32, bit_depth: base.u32, invert: base.bool) base.status {
+    var rows : base.u32[..= 128]
+    var columns : base.u32[..= 128]
+    var y : base.u32[..= 128]
+    var x : base.u32[..= 128]
+    var i0 : base.u64[..= 0xFF_FFFF_FFFF]
+    var i1 : base.u64[..= 0xFF_FFFF_FFFF]
+    var im : base.u64[..= 0xFF_FFFF_FFFF]
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var difference : base.u32[..= 65535]
+    var round_bits : base.u32[..= 6]
+    var rounding : base.u32[..= 32]
+    var unclipped : base.u32
+    var weight : base.u32[..= 64]
+
+    if (args.width == 0) or (args.width > 128) or (args.height == 0) or
+            (args.height > 128) or ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    if not this.compound_plane_fits(width: args.width * 2, height: args.height,
+            stride: args.stride0, length: args.src0.length()) or
+            not this.compound_plane_fits(width: args.width * 2, height: args.height,
+            stride: args.stride1, length: args.src1.length()) or
+            not this.compound_plane_fits(width: args.width, height: args.height,
+            stride: args.mask_stride, length: args.mask.length()) {
+        return base."#bad argument"
+    }
+    rows = args.height
+    columns = args.width
+    round_bits = 4
+    if args.bit_depth > 8 {
+        // Both Q4 at 10 bits and Q2 at 12 bits have six extra bits.
+        round_bits = 6
+    }
+    rounding = (1 as base.u32) << (round_bits ~sat- 1)
+
+    while y < rows {
+        assert y < 128 via "a < b: a < c; c <= b"(c: rows)
+        x = 0
+        while x < columns,
+                inv y < 128, {
+            assert x < 128 via "a < b: a < c; c <= b"(c: columns)
+            i0 = ((y as base.u64) * (args.stride0 as base.u64)) + ((x * 2) as base.u64)
+            i1 = ((y as base.u64) * (args.stride1 as base.u64)) + ((x * 2) as base.u64)
+            im = ((y as base.u64) * (args.mask_stride as base.u64)) + (x as base.u64)
+            if im >= args.mask.length() {
+                return base."#bad argument"
+            }
+            a = this.load_compound_sample(src: args.src0, offset: i0)
+            b = this.load_compound_sample(src: args.src1, offset: i1)
+            difference = a.max(no_less_than: b) ~sat- a.min(no_more_than: b)
+            unclipped = 38 + (((difference + rounding) >> round_bits) >> 4)
+            weight = unclipped.min(no_more_than: 64)
+            if args.invert {
+                weight = 64 ~sat- weight
+            }
+            args.mask[im] = weight as base.u8
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}
+
+// Blend with either a constant first-reference weight (average or distance)
+// or a luma mask (difference or wedge). An empty mask selects the constant
+// weight. A mask uses one byte per luma sample in the range [0, 64]. For
+// chroma, sub_x and sub_y select the luma axes that need to be averaged.
+pri func inter_predictor.blend_compound!(src0: roslice base.u8,
+        stride0: base.u32, src1: roslice base.u8, stride1: base.u32,
+        dst: slice base.u8, dst_stride: base.u32, width: base.u32,
+        height: base.u32, bit_depth: base.u32, weight0: base.u32,
+        mask: roslice base.u8, mask_stride: base.u32, sub_x: base.u32,
+        sub_y: base.u32) base.status {
+    var rows : base.u32[..= 128]
+    var columns : base.u32[..= 128]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var sample_shift : base.u32[..= 1]
+    var sample_max : base.u32[..= 4095]
+    var bias : base.u32[..= 24576]
+    var masked : base.bool
+    var done : base.bool
+    var y : base.u32[..= 128]
+    var x : base.u32[..= 128]
+    var i0 : base.u64[..= 0xFF_FFFF_FFFF]
+    var i1 : base.u64[..= 0xFF_FFFF_FFFF]
+    var id : base.u64[..= 0xFF_FFFF_FFFF]
+    var constant_weight : base.u32[..= 64]
+    var weight : base.u32[..= 64]
+    var sum : base.u32
+    var rounded : base.i32
+    var sample : base.u32[..= 4095]
+    var status : base.status
+
+    if (args.width == 0) or (args.width > 128) or (args.height == 0) or
+            (args.height > 128) or ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) or
+            (args.weight0 > 64) or (args.sub_x > 1) or (args.sub_y > 1) {
+        return base."#bad argument"
+    }
+    rows = args.height
+    columns = args.width
+    constant_weight = args.weight0
+    sub_x = args.sub_x
+    sub_y = args.sub_y
+    sample_max = 255
+    if args.bit_depth == 10 {
+        sample_shift = 1
+        sample_max = 1023
+    } else if args.bit_depth == 12 {
+        sample_shift = 1
+        sample_max = 4095
+    }
+    bias = this.compound_bias(sample_shift: sample_shift)
+    masked = args.mask.length() <> 0
+    if masked and not this.compound_plane_fits(width: columns << sub_x,
+            height: rows << sub_y, stride: args.mask_stride, length: args.mask.length()) {
+        return base."#bad argument"
+    }
+    if not this.compound_plane_fits(width: columns * 2, height: rows,
+            stride: args.stride0, length: args.src0.length()) or
+            not this.compound_plane_fits(width: columns * 2, height: rows,
+            stride: args.stride1, length: args.src1.length()) or
+            not this.compound_plane_fits(width: columns << sample_shift, height: rows,
+            stride: args.dst_stride, length: args.dst.length()) {
+        return base."#bad argument"
+    }
+
+    if (not masked) and ((columns & 7) == 0) {
+        if not this.blend_configured {
+            choose blend_constant = [blend_constant_x86_sse42, blend_constant]
+            this.blend_configured = true
+        }
+        done = this.blend_constant!(src0: args.src0, stride0: args.stride0,
+                src1: args.src1, stride1: args.stride1, dst: args.dst, dst_stride: args.dst_stride,
+                width: columns, height: rows, weight: constant_weight, sample_shift: sample_shift,
+                twelve: args.bit_depth == 12)
+        if done {
+            return ok
+        }
+    }
+
+    while y < rows {
+        assert y < 128 via "a < b: a < c; c <= b"(c: rows)
+        x = 0
+        while x < columns,
+                inv y < 128, {
+            assert x < 128 via "a < b: a < c; c <= b"(c: columns)
+            i0 = ((y as base.u64) * (args.stride0 as base.u64)) + ((x * 2) as base.u64)
+            i1 = ((y as base.u64) * (args.stride1 as base.u64)) + ((x * 2) as base.u64)
+            id = ((y as base.u64) * (args.dst_stride as base.u64)) + ((x << sample_shift) as base.u64)
+            weight = constant_weight
+            if masked {
+                weight = this.compound_mask_weight(mask: args.mask, stride: args.mask_stride,
+                        x: x, y: y, sub_x: sub_x, sub_y: sub_y)
+            }
+            sum = (this.load_compound_sample(src: args.src0, offset: i0) * weight) +
+                    (this.load_compound_sample(src: args.src1, offset: i1) * (64 ~sat- weight))
+            // Round2(sum, 6 + InterPostRound) combines the mask shift
+            // and the final Q4 or Q2 rounding without a second rounding step.
+            if args.bit_depth == 12 {
+                rounded = (((sum + 128) >> 8) as base.i32) - ((bias >> 2) as base.i32)
+            } else {
+                rounded = (((sum + 512) >> 10) as base.i32) - ((bias >> 4) as base.i32)
+            }
+            sample = this.clip_sample(value: rounded, maximum: sample_max)
+            status = this.store_sample!(dst: args.dst, offset: id,
+                    sample_shift: sample_shift, sample: sample)
+            if not status.is_ok() {
+                return status
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}
+
+// Return false to fall through to the general blend loop on other CPUs.
+pri func inter_predictor.blend_constant!(src0: roslice base.u8, stride0: base.u32,
+        src1: roslice base.u8, stride1: base.u32, dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32[..= 128], height: base.u32[..= 128], weight: base.u32[..= 64],
+        sample_shift: base.u32[..= 1], twelve: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func inter_predictor.compound_plane_fits(width: base.u32, height: base.u32,
+        stride: base.u32, length: base.u64) base.bool {
+    var required : base.u64
+
+    required = (((args.height ~sat- 1) as base.u64) * (args.stride as base.u64)) +
+            (args.width as base.u64)
+    return (args.width <= args.stride) and (required <= args.length)
+}
+
+pri func inter_predictor.load_compound_sample(src: roslice base.u8,
+        offset: base.u64[..= 0xFF_FFFF_FFFF]) base.u32[..= 65535] {
+    if (args.offset >= args.src.length()) or ((args.offset + 1) >= args.src.length()) {
+        return 0
+    }
+    return (args.src[args.offset] as base.u32) | ((args.src[args.offset + 1] as base.u32) << 8)
+}
+
+pri func inter_predictor.compound_mask_weight(mask: roslice base.u8, stride: base.u32,
+        x: base.u32[..= 128], y: base.u32[..= 128], sub_x: base.u32[..= 1],
+        sub_y: base.u32[..= 1]) base.u32[..= 64] {
+    var i : base.u64
+    var next_row : base.u64
+    var a : base.u32[..= 64]
+    var b : base.u32[..= 64]
+    var c : base.u32[..= 64]
+    var d : base.u32[..= 64]
+
+    i = (((args.y << args.sub_y) as base.u64) * (args.stride as base.u64)) +
+            ((args.x << args.sub_x) as base.u64)
+    a = this.compound_mask_sample(mask: args.mask, offset: i)
+    if args.sub_x <> 0 {
+        b = this.compound_mask_sample(mask: args.mask, offset: i + 1)
+    }
+    if args.sub_y <> 0 {
+        next_row = i + (args.stride as base.u64)
+        c = this.compound_mask_sample(mask: args.mask, offset: next_row)
+        if args.sub_x <> 0 {
+            d = this.compound_mask_sample(mask: args.mask, offset: next_row + 1)
+            return (a + b + c + d + 2) >> 2
+        }
+        return (a + c + 1) >> 1
+    }
+    if args.sub_x <> 0 {
+        return (a + b + 1) >> 1
+    }
+    return a
+}
+
+pri func inter_predictor.compound_mask_sample(mask: roslice base.u8,
+        offset: base.u64) base.u32[..= 64] {
+    var weight : base.u32[..= 255]
+
+    if args.offset >= args.mask.length() {
+        return 0
+    }
+    weight = args.mask[args.offset] as base.u32
+    return weight.min(no_more_than: 64)
+}

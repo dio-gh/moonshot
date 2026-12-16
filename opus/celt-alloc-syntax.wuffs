@@ -1,0 +1,168 @@
+// CELT frame allocation syntax, RFC 6716 sections 4.3.3 and 4.3.4.5.
+// Based on libopus 1.6.1 celt/celt_decoder.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid CELT band allocation"
+
+// Consume the post-coarse syntax of the same complete, immutable frame.
+// After success, entropy is positioned at the first fine-energy symbol.
+pub func celt_prefix.decode_allocation!(src: roslice base.u8) base.status {
+    var status : base.status
+    var total  : base.u32[..= 81600]
+    var budget : base.u32
+
+    if this.coarse_pending or this.alloc_done or (args.src.length() > 1275) {
+        return "#invalid CELT band allocation"
+    }
+    if (args.src.length() * 8) <> (this.frame_bits as base.u64) {
+        return "#invalid CELT band allocation"
+    }
+    this.alloc_spread = 2
+    this.alloc_trim = 5
+    this.alloc_anti = 0
+    this.alloc_intensity = 0
+    this.alloc_dual = 0
+    this.alloc_balance = 0
+    this.alloc_done = true
+    if this.is_silence <> 0 {
+        return ok
+    }
+    if this.coarse_channels == 0 {
+        return "#invalid CELT band allocation"
+    }
+    this.decode_tf_changes!(src: args.src)
+    if (this.entropy.tell() ~sat+ 4) <= this.frame_bits {
+        budget = this.entropy.icdf!(src: args.src, cdf: CELT_SPREAD_CDF[..], precision: 5)
+        if budget > 3 {
+            return "#invalid CELT band allocation"
+        }
+        this.alloc_spread = budget
+    }
+    budget = this.decode_band_boosts!(src: args.src)
+    if (this.entropy.tell_frac() ~sat+ 48) <= budget {
+        budget = this.entropy.icdf!(src: args.src, cdf: CELT_TRIM_CDF[..], precision: 7)
+        if budget > 10 {
+            return "#invalid CELT band allocation"
+        }
+        this.alloc_trim = budget
+    }
+    total = this.frame_bits << 3
+    budget = (total ~sat- this.entropy.tell_frac()) ~sat- 1
+    this.alloc_anti = 0
+    if (this.is_transient <> 0) and (this.duration_index >= 2) and
+            (budget >= ((this.duration_index + 2) << 3)) {
+        this.alloc_anti = 1
+        budget ~sat-= 8
+    }
+    if budget > 81600 {
+        return "#invalid CELT band allocation"
+    }
+    status = this.allocate_bands!(src: args.src, budget: budget)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.entropy.failed() <> 0) or (this.entropy.tell_frac() > total) {
+        return "#invalid CELT band allocation"
+    }
+    return ok
+}
+
+pri func celt_prefix.decode_tf_changes!(src: roslice base.u8) {
+    var remaining : base.u32
+    var band      : base.u32
+    var logp      : base.u32[..= 5]
+    var curr      : base.u32[..= 1]
+    var changed   : base.u32[..= 1]
+    var choice    : base.u32[..= 1]
+    var flags     : array[21] base.u32[..= 1]
+    var reserved  : base.bool
+    var index     : base.u32[..= 7]
+    var base_col  : base.u32[..= 4]
+    var alt_col   : base.u32[..= 7]
+    var lm        : base.u32[..= 3]
+
+    logp = 4
+    if this.is_transient <> 0 {
+        logp = 2
+    }
+    remaining = this.frame_bits
+    reserved = (this.duration_index > 0) and ((this.entropy.tell() ~sat+ (logp + 1)) <= remaining)
+    if reserved {
+        remaining ~sat-= 1
+    }
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        if (this.entropy.tell() ~sat+ logp) <= remaining {
+            choice = this.entropy.bit_logp!(src: args.src, logp: logp)
+            curr ^= choice
+            changed |= curr
+        }
+        flags[band] = curr
+        logp = 5 - this.is_transient
+        band ~sat+= 1
+    }
+    choice = 0
+    base_col = this.is_transient * 4
+    index = base_col + changed
+    alt_col = index + 2
+    lm = this.duration_index
+    if reserved and (CELT_TF_SELECT[lm][index] <> CELT_TF_SELECT[lm][alt_col]) {
+        choice = this.entropy.bit_logp!(src: args.src, logp: 1)
+    }
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        index = base_col + (2 * choice) + flags[band]
+        this.alloc_tf[band] = CELT_TF_SELECT[lm][index] as base.i32
+        band ~sat+= 1
+    }
+}
+
+pri func celt_prefix.decode_band_boosts!(src: roslice base.u8) base.u32 {
+    var band      : base.u32
+    var slot      : base.u32[..= 20]
+    var table_row : base.u32[..= 7]
+    var budget    : base.u32
+    var tell      : base.u32
+    var width     : base.u32[..= 352]
+    var quanta    : base.u32
+    var cap       : base.u32
+    var boost     : base.u32
+    var logp      : base.u32[..= 6]
+    var future    : base.u32[..= 6]
+    var flag      : base.u32[..= 1]
+
+    table_row = ((2 * this.duration_index) + this.coarse_channels) ~sat- 1
+    future = 6
+    budget = this.frame_bits << 3
+    tell = this.entropy.tell_frac()
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        slot = band
+        width = ((CELT_BAND_WIDTHS[band] as base.u32) * this.coarse_channels) << this.duration_index
+        cap = (((CELT_BAND_CAPS[table_row][band] as base.u32) + 64) * width) >> 2
+        // Boosts are normally six bits, limited by band dimension.
+        quanta = width << 3
+        quanta = quanta.min(no_more_than: width.max(no_less_than: 48))
+        boost = 0
+        logp = future
+        while ((tell ~sat+ (logp << 3)) < budget) and (boost < cap) {
+            flag = this.entropy.bit_logp!(src: args.src, logp: logp)
+            tell = this.entropy.tell_frac()
+            if flag == 0 {
+                break
+            }
+            boost ~sat+= quanta
+            budget ~sat-= quanta
+            logp = 1
+        }
+        this.alloc_cap[slot] = cap
+        this.alloc_boost[slot] = boost
+        if boost <> 0 {
+            future ~sat-= 1
+            future = future.max(no_less_than: 2)
+        }
+        band ~sat+= 1
+    }
+    return budget
+}

@@ -1,0 +1,679 @@
+// SBR frequency band tables (ISO/IEC 14496-3 subpart 4, 4.6.18.3.2 and the
+// patch construction of figure 4.48) in integer arithmetic, equal to
+// make_tables, _patches and make_limiter_table of aac_sbr_reference.py in
+// standard (ISO) mode for every header. make_sbr_tables_check.py checks the
+// integer method against the model on all 3,145,728 inputs (every rate of the
+// model, start_freq, stop_freq, xover, freq_scale, alter_scale, noise_bands
+// and limiter_bands) and test_sbr_tables.c checks this code against the
+// model's output hash.
+//
+// API:
+//   build!(sample_rate, start_freq, stop_freq, xover, freq_scale,
+//          alter_scale, noise_bands, limiter_bands) computes every table for
+//          one SBR header. sample_rate is the SBR (output) rate, one of 16000,
+//          22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 128000,
+//          176400 or 192000. It returns "#invalid SBR frequency tables"
+//          exactly when the model raises SbrError (or for a rate it does not
+//          know, or a header field out of range). After an error the tables
+//          are unspecified and valid is false.
+//   build_limiter!(limiter_bands) rebuilds only f_lim and n_lim from the
+//          current tables (the header changed only bs_limiter_bands). It
+//          fails if no tables are valid or limiter_bands > 3.
+//   value(which, index) reads any output, for tests: which 0 is the scalars
+//          (index 0 k0, 1 k2, 2 kx, 3 m, 4 n_master, 5 n_low, 6 n_high, 7 n_q,
+//          8 num_patches, 9 n_lim, 10 valid), then 1 f_master, 2 f_high,
+//          3 f_low, 4 f_noise, 5 patch_num, 6 patch_start, 7 f_lim.
+//
+// The float steps of the model (FFmpeg's powf product in make_bands, the
+// lrintf of log2f band and noise band counts, the ISO limiter's log test) are
+// replaced by exact rounding, decided by comparisons in log2 space with
+// SBR_LOG2[k] = round(log2(k) * 2^48). No exact value lies on a rounding
+// boundary and the nearest is 8.7e-5 away (in units of the compared
+// quantity), against a table error below 1.1e-12, and the model's float
+// evaluation equals exact rounding for every input.
+
+pub status "#invalid SBR frequency tables"
+
+// round(log2(k) * 2^48) for k in 0 ..= 129 (0 for k = 0), printed by
+// make_sbr_tables_check.py --wuffs-table.
+pri const SBR_LOG2 : roarray[130] base.u64 = [
+    0x00000000000000, 0x00000000000000, 0x01000000000000, 0x0195C01A39FBD7,
+    0x02000000000000, 0x025269E12F346E, 0x0295C01A39FBD7, 0x02CEAECFEA8086,
+    0x03000000000000, 0x032B803473F7AD, 0x035269E12F346E, 0x03759D4F80CBA8,
+    0x0395C01A39FBD7, 0x03B35004723C46, 0x03CEAECFEA8086, 0x03E829FB693045,
+    0x04000000000000, 0x041663F6FAC913, 0x042B803473F7AD, 0x043F782D7204D0,
+    0x045269E12F346E, 0x04646EEA247C5C, 0x04759D4F80CBA8, 0x0486082806B1D5,
+    0x0495C01A39FBD7, 0x04A4D3C25E68DC, 0x04B35004723C46, 0x04C1404EADF384,
+    0x04CEAECFEA8086, 0x04DBA4A47AA997, 0x04E829FB693045, 0x04F446359B1354,
+    0x05000000000000, 0x050B5D69BAC77F, 0x051663F6FAC913, 0x052118B119B4F4,
+    0x052B803473F7AD, 0x05359EBC5B69D9, 0x053F782D7204D0, 0x0549101EAC381D,
+    0x055269E12F346E, 0x055B8887367433, 0x05646EEA247C5C, 0x056D1FAFDCE20B,
+    0x05759D4F80CBA8, 0x057DEA15A32C1B, 0x0586082806B1D5, 0x058DF988F4AE80,
+    0x0595C01A39FBD7, 0x059D5D9FD5010B, 0x05A4D3C25E68DC, 0x05AC241134C4EA,
+    0x05B35004723C46, 0x05BA58FEB2703B, 0x05C1404EADF384, 0x05C80730B00016,
+    0x05CEAECFEA8086, 0x05D53847AC00A7, 0x05DBA4A47AA997, 0x05E1F4E5170D03,
+    0x05E829FB693045, 0x05EE44CD59FFAB, 0x05F446359B1354, 0x05FA2F045E7833,
+    0x06000000000000, 0x0605B9E5A170B5, 0x060B5D69BAC77F, 0x0610EB389FA2A0,
+    0x061663F6FAC913, 0x061BC84240ADAC, 0x062118B119B4F4, 0x062655D3C4F15C,
+    0x062B803473F7AD, 0x06309857A05E07, 0x06359EBC5B69D9, 0x063A93DC9864B3,
+    0x063F782D7204D0, 0x06444C1F6B4C2E, 0x0649101EAC381D, 0x064DC4933A9338,
+    0x065269E12F346E, 0x06570068E7EF5A, 0x065B8887367433, 0x066002958C5871,
+    0x06646EEA247C5C, 0x0668CDD829FD81, 0x066D1FAFDCE20B, 0x067164BEB4A56D,
+    0x06759D4F80CBA8, 0x0679C9AA879D53, 0x067DEA15A32C1B, 0x0681FED45CBCCC,
+    0x0686082806B1D5, 0x068A064FD50F2A, 0x068DF988F4AE80, 0x0691E20EA1393E,
+    0x0695C01A39FBD7, 0x069993E355A4E5, 0x069D5D9FD5010B, 0x06A11D83F4C355,
+    0x06A4D3C25E68DC, 0x06A8808C384548, 0x06AC241134C4EA, 0x06AFBE7FA0F04D,
+    0x06B35004723C46, 0x06B6D8CB53B0CA, 0x06BA58FEB2703B, 0x06BDD0C7C9A817,
+    0x06C1404EADF384, 0x06C4A7BA58377C, 0x06C80730B00016, 0x06CB5ED69565B0,
+    0x06CEAECFEA8086, 0x06D1F73F9C70C1, 0x06D53847AC00A7, 0x06D8720935E643,
+    0x06DBA4A47AA997, 0x06DED038E633F3, 0x06E1F4E5170D03, 0x06E512C6E54999,
+    0x06E829FB693045, 0x06EB3A9F019750, 0x06EE44CD59FFAB, 0x06F148A170700A,
+    0x06F446359B1354, 0x06F73DA38D9D4B, 0x06FA2F045E7833, 0x06FD1A708BBE12,
+    0x07000000000000, 0x0702DFCA16DDE1,
+]
+
+// SBR_OFFSET (table 4.82's start frequency offsets) plus 8, by rate class.
+pri const SBR_OFFSET_PLUS_8 : roarray[6] roarray[16] base.u8 = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21],
+    [3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 24],
+    [2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 24],
+    [4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 24, 28],
+    [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 21, 24, 28, 32],
+]
+
+// The limiter's log2(a / b) * (1.2, 2, 3) >= 0.49 as
+// (120, 200, 300) * log2(a / b) >= 49, indexed by limiter_bands.
+pri const SBR_LIMITER_OCTAVES : roarray[4] base.u64 = [0, 120, 200, 300]
+
+pub struct sbr_tables?(
+    // The tables below hold for the last successful build.
+    valid : base.bool,
+    // k0 and k2: the first and last QMF subband of the master table.
+    k0 : base.u32[..= 64],
+    k2 : base.u32[..= 64],
+    // kx: the first SBR subband (f_high[0]); m: the SBR subband count.
+    kx : base.u32[..= 32],
+    m : base.u32[..= 64],
+    // Band counts: f_master has n_master + 1 borders, f_high n_high + 1,
+    // f_low n_low + 1, f_noise n_q + 1 and f_lim n_lim + 1.
+    n_master : base.u32[..= 63],
+    n_high : base.u32[..= 63],
+    n_low : base.u32[..= 32],
+    n_q : base.u32[..= 5],
+    n_lim : base.u32[..= 63],
+    // The number of HF generator patches (1 ..= 6).
+    num_patches : base.u32[..= 6],
+    limiter_bands : base.u32[..= 3],
+) + (
+    // Band borders, as QMF subband indexes in 0 ..= 64, increasing.
+    f_master : array[64] base.u8,
+    f_high : array[64] base.u8,
+    f_low : array[64] base.u8,
+    f_noise : array[8] base.u8,
+    f_lim : array[64] base.u8,
+    // Per patch: its subband count and its first source subband.
+    patch_num : array[8] base.u8,
+    patch_start : array[8] base.u8,
+    // Scratch: band widths of make_bands and patch borders of the limiter.
+    bands : array[64] base.u8,
+    borders : array[8] base.u8,
+)
+
+pub func sbr_tables.build!(sample_rate: base.u32, start_freq: base.u32, stop_freq: base.u32,
+        xover: base.u32, freq_scale: base.u32, alter_scale: base.u32, noise_bands: base.u32,
+        limiter_bands: base.u32) base.status {
+    var rate      : base.u32[..= 192000]
+    var rate_kind : base.u32[..= 5]
+    var temp      : base.u32[..= 5000]
+    var start_min : base.u32
+    var stop_min  : base.u32
+    var k0        : base.u32
+    var k1        : base.u32
+    var k2        : base.u32
+    var limit     : base.u32
+    var dk        : base.u32[..= 2]
+    var n_master  : base.u32
+    var top       : base.u32
+    var total     : base.u32
+    var step      : base.u32
+    var k         : base.u32
+    var i         : base.u32
+    var half      : base.u64[..= 7]
+    var n         : base.u32
+    var max0      : base.u32
+    var change    : base.u32
+    var kx        : base.u32
+    var m         : base.u32
+    var n_high    : base.u32
+    var n_low     : base.u32
+    var odd       : base.u32
+    var n_q       : base.u32
+    var two       : base.bool
+    var patched   : base.bool
+
+    this.valid = false
+    if (args.start_freq > 15) or (args.stop_freq > 15) or (args.xover > 7) or
+            (args.freq_scale > 3) or (args.alter_scale > 1) or (args.noise_bands > 3) or
+            (args.limiter_bands > 3) {
+        return "#invalid SBR frequency tables"
+    }
+    if args.sample_rate == 16000 {
+        rate = 16000
+        rate_kind = 0
+    } else if args.sample_rate == 22050 {
+        rate = 22050
+        rate_kind = 1
+    } else if args.sample_rate == 24000 {
+        rate = 24000
+        rate_kind = 2
+    } else if args.sample_rate == 32000 {
+        rate = 32000
+        rate_kind = 3
+    } else if args.sample_rate == 44100 {
+        rate = 44100
+        rate_kind = 4
+    } else if args.sample_rate == 48000 {
+        rate = 48000
+        rate_kind = 4
+    } else if args.sample_rate == 64000 {
+        rate = 64000
+        rate_kind = 4
+    } else if args.sample_rate == 88200 {
+        rate = 88200
+        rate_kind = 5
+    } else if args.sample_rate == 96000 {
+        rate = 96000
+        rate_kind = 5
+    } else if args.sample_rate == 128000 {
+        rate = 128000
+        rate_kind = 5
+    } else if args.sample_rate == 176400 {
+        rate = 176400
+        rate_kind = 5
+    } else if args.sample_rate == 192000 {
+        rate = 192000
+        rate_kind = 5
+    } else {
+        return "#invalid SBR frequency tables"
+    }
+
+    // The start and stop frequencies, k0 and k2 (4.6.18.3.2.1).
+    temp = 5000
+    if rate < 32000 {
+        temp = 3000
+    } else if rate < 64000 {
+        temp = 4000
+    }
+    start_min = ((temp << 7) + (rate >> 1)) / rate.max(no_less_than: 1)
+    stop_min = ((temp << 8) + (rate >> 1)) / rate.max(no_less_than: 1)
+    k0 = (start_min ~mod+ (SBR_OFFSET_PLUS_8[rate_kind][args.start_freq & 15] as base.u32)) ~mod- 8
+    if args.stop_freq < 14 {
+        this.make_bands!(start: stop_min, stop: 64, n: 13)
+        k2 = stop_min
+        i = 0
+        while (i < args.stop_freq) and (i < 64) {
+            k2 ~mod+= this.bands[i] as base.u32
+            i += 1
+        }
+    } else if args.stop_freq == 14 {
+        k2 = k0 ~mod* 2
+    } else {
+        k2 = k0 ~mod* 3
+    }
+    k2 = k2.min(no_more_than: 64)
+    limit = 32
+    if rate <= 32000 {
+        limit = 48
+    } else if rate == 44100 {
+        limit = 35
+    }
+    if (k2 <= k0) or ((k2 ~mod- k0) > limit) {
+        return "#invalid SBR frequency tables"
+    }
+
+    // The master table (4.6.18.3.2.1).
+    this.f_master[0] = (k0 & 0xFF) as base.u8
+    if args.freq_scale == 0 {
+        dk = 1
+        if args.alter_scale <> 0 {
+            dk = 2
+        }
+        n_master = (((k2 ~mod- k0) ~mod+ (dk & 2)) >> dk) ~mod<< 1
+        if (n_master == 0) or (args.xover >= n_master) {
+            return "#invalid SBR frequency tables"
+        }
+        // Steps of dk, the first one or two one less if they overshoot k2
+        // (k2diff < 0), the last one more if they fall short (k2diff > 0).
+        top = k0 ~mod+ (n_master ~mod* dk)
+        total = k0
+        k = 1
+        while (k <= n_master) and (k < 64) {
+            step = dk
+            if k2 < top {
+                if (k == 1) or ((k == 2) and ((k2 ~mod+ 1) < top)) {
+                    step ~mod-= 1
+                }
+            } else if (k2 > top) and (k == n_master) {
+                step ~mod+= 1
+            }
+            total ~mod+= step
+            this.f_master[k] = (total & 0xFF) as base.u8
+            k += 1
+        }
+    } else {
+        half = 7 - ((args.freq_scale & 3) as base.u64)
+        two = (k2 ~mod* 49) > (k0 ~mod* 110)
+        k1 = k2
+        if two {
+            k1 = k0 ~mod* 2
+        }
+        n = this.round_log(num: half * 2, a: k1, b: k0, bias: 1, den: 2) ~mod* 2
+        if (n == 0) or (n > (k1 ~mod- k0)) {
+            return "#invalid SBR frequency tables"
+        }
+        this.make_bands!(start: k0, stop: k1, n: n)
+        if this.bands[0] == 0 {
+            return "#invalid SBR frequency tables"
+        }
+        max0 = this.bands[(n ~mod- 1) & 63] as base.u32
+        total = k0
+        k = 0
+        while (k < n) and (k < 63) {
+            total ~mod+= this.bands[k] as base.u32
+            this.f_master[k + 1] = (total & 0xFF) as base.u8
+            k += 1
+        }
+        n_master = n
+        if two {
+            if args.alter_scale <> 0 {
+                n = this.round_log(num: half * 20, a: k2, b: k1, bias: 13, den: 26) ~mod* 2
+            } else {
+                n = this.round_log(num: half * 2, a: k2, b: k1, bias: 1, den: 2) ~mod* 2
+            }
+            if (n == 0) or (n > (k2 ~mod- k1)) {
+                return "#invalid SBR frequency tables"
+            }
+            this.make_bands!(start: k1, stop: k2, n: n)
+            if (this.bands[0] as base.u32) < max0 {
+                change = max0 ~mod- (this.bands[0] as base.u32)
+                step = ((this.bands[(n ~mod- 1) & 63] as base.u32) ~mod- (this.bands[0] as base.u32)) >> 1
+                change = change.min(no_more_than: step)
+                this.bands[0] = (((this.bands[0] as base.u32) ~mod+ change) & 0xFF) as base.u8
+                this.bands[(n ~mod- 1) & 63] = (((this.bands[(n ~mod- 1) & 63] as base.u32) ~mod- change) & 0xFF) as base.u8
+                this.sort_bands!(n: n)
+            }
+            if this.bands[0] == 0 {
+                return "#invalid SBR frequency tables"
+            }
+            k = 0
+            while (k < n) and (k < 64) {
+                total ~mod+= this.bands[k] as base.u32
+                this.f_master[((n_master ~mod+ k) ~mod+ 1) & 63] = (total & 0xFF) as base.u8
+                k += 1
+            }
+            n_master ~mod+= n
+        }
+        if args.xover >= n_master {
+            return "#invalid SBR frequency tables"
+        }
+    }
+    if n_master > 63 {
+        return "#invalid SBR frequency tables"
+    }
+
+    // The derived tables (4.6.18.3.2.2).
+    n_high = n_master ~mod- args.xover
+    n_low = (n_high ~mod+ 1) >> 1
+    i = 0
+    while (i <= n_high) and (i < 64) {
+        this.f_high[i] = this.f_master[(args.xover ~mod+ i) & 63]
+        i ~mod+= 1
+    }
+    kx = this.f_high[0] as base.u32
+    m = (this.f_high[n_high & 63] as base.u32) ~mod- kx
+    if ((kx ~mod+ m) > 64) or (kx > 32) {
+        return "#invalid SBR frequency tables"
+    }
+    odd = n_high & 1
+    this.f_low[0] = this.f_high[0]
+    k = 1
+    while (k <= n_low) and (k < 64) {
+        this.f_low[k] = this.f_high[((k ~mod* 2) ~mod- odd) & 63]
+        k += 1
+    }
+    n_q = this.round_log(num: ((args.noise_bands & 3) as base.u64) * 2, a: k2, b: kx, bias: 1, den: 2)
+    if n_q == 0 {
+        n_q = 1
+    } else if n_q > 5 {
+        return "#invalid SBR frequency tables"
+    }
+    this.f_noise[0] = this.f_low[0]
+    total = 0
+    k = 1
+    while (k <= n_q) and (k < 8) {
+        step = (n_q ~mod+ 1) ~mod- k
+        total ~mod+= (n_low ~mod- total) / step.max(no_less_than: 1)
+        this.f_noise[k] = this.f_low[total & 63]
+        k += 1
+    }
+
+    this.k0 = k0.min(no_more_than: 64)
+    this.k2 = k2.min(no_more_than: 64)
+    this.kx = kx.min(no_more_than: 32)
+    this.m = m.min(no_more_than: 64)
+    this.n_master = n_master.min(no_more_than: 63)
+    this.n_high = n_high.min(no_more_than: 63)
+    this.n_low = n_low.min(no_more_than: 32)
+    this.n_q = n_q.min(no_more_than: 5)
+    patched = this.make_patches!(rate: rate)
+    if not patched {
+        return "#invalid SBR frequency tables"
+    }
+    this.make_limiter!(limiter_bands: args.limiter_bands & 3)
+    this.valid = true
+    return ok
+}
+
+pub func sbr_tables.build_limiter!(limiter_bands: base.u32) base.status {
+    if (not this.valid) or (args.limiter_bands > 3) {
+        return "#invalid SBR frequency tables"
+    }
+    this.make_limiter!(limiter_bands: args.limiter_bands & 3)
+    return ok
+}
+
+pub func sbr_tables.value(which: base.u32, index: base.u32) base.u32 {
+    if args.which == 0 {
+        if args.index == 0 {
+            return this.k0
+        } else if args.index == 1 {
+            return this.k2
+        } else if args.index == 2 {
+            return this.kx
+        } else if args.index == 3 {
+            return this.m
+        } else if args.index == 4 {
+            return this.n_master
+        } else if args.index == 5 {
+            return this.n_low
+        } else if args.index == 6 {
+            return this.n_high
+        } else if args.index == 7 {
+            return this.n_q
+        } else if args.index == 8 {
+            return this.num_patches
+        } else if args.index == 9 {
+            return this.n_lim
+        } else if (args.index == 10) and this.valid {
+            return 1
+        }
+        return 0
+    } else if args.which == 1 {
+        return this.f_master[args.index & 63] as base.u32
+    } else if args.which == 2 {
+        return this.f_high[args.index & 63] as base.u32
+    } else if args.which == 3 {
+        return this.f_low[args.index & 63] as base.u32
+    } else if args.which == 4 {
+        return this.f_noise[args.index & 7] as base.u32
+    } else if args.which == 5 {
+        return this.patch_num[args.index & 7] as base.u32
+    } else if args.which == 6 {
+        return this.patch_start[args.index & 7] as base.u32
+    } else if args.which == 7 {
+        return this.f_lim[args.index & 63] as base.u32
+    }
+    return 0
+}
+
+// floor((num * log2(a / b) + bias) / den), for b <= a <= 129, in Q48.
+pri func sbr_tables.round_log(num: base.u64[..= 140], a: base.u32, b: base.u32, bias: base.u64[..= 13],
+        den: base.u64[1 ..= 26]) base.u32 {
+    var x : base.u64
+
+    x = SBR_LOG2[args.a.min(no_more_than: 129)] ~mod- SBR_LOG2[args.b.min(no_more_than: 129)]
+    x = (args.num ~mod* x) ~mod+ (args.bias ~mod<< 48)
+    return (((x >> 48) / args.den) & 0xFFFF) as base.u32
+}
+
+// The n band widths between QMF subbands start and stop, sorted: border i is
+// round(start * (stop / start)^(i / n)), the smallest p with
+// n * log2(2p + 1) > (n - i) * log2(start) + i * log2(stop) + n. The model's
+// float32 powf product (as FFmpeg's make_bands) rounds to the same borders.
+// Requires 1 <= n <= stop - start and stop <= 64.
+pri func sbr_tables.make_bands!(start: base.u32, stop: base.u32, n: base.u32) {
+    var start_log : base.u64
+    var stop_log  : base.u64
+    var n64       : base.u64
+    var i         : base.u32
+    var p         : base.u32
+    var previous  : base.u32
+    var t         : base.u64
+
+    start_log = SBR_LOG2[args.start.min(no_more_than: 129)]
+    stop_log = SBR_LOG2[args.stop.min(no_more_than: 129)]
+    n64 = args.n as base.u64
+    p = args.start
+    previous = args.start
+    i = 1
+    while (i < args.n) and (i < 64) {
+        t = (((args.n ~mod- i) as base.u64) ~mod* start_log) ~mod+ ((i as base.u64) ~mod* stop_log)
+        t ~mod+= n64 ~mod<< 48
+        while p < 64 {
+            if (n64 ~mod* SBR_LOG2[((p << 1) | 1) & 127]) > t {
+                break
+            }
+            p += 1
+        }
+        this.bands[(i ~mod- 1) & 63] = ((p ~mod- previous) & 0xFF) as base.u8
+        previous = p
+        i ~mod+= 1
+    }
+    this.bands[(args.n ~mod- 1) & 63] = ((args.stop ~mod- previous) & 0xFF) as base.u8
+    this.sort_bands!(n: args.n)
+}
+
+// Insertion sort of bands[0 .. n].
+pri func sbr_tables.sort_bands!(n: base.u32) {
+    var i : base.u32
+    var j : base.u32
+    var v : base.u8
+
+    i = 1
+    while (i < args.n) and (i < 64) {
+        v = this.bands[i]
+        j = i
+        while (j > 0) and (j < 64) {
+            if this.bands[j - 1] <= v {
+                break
+            }
+            this.bands[j] = this.bands[j - 1]
+            j -= 1
+        }
+        this.bands[j & 63] = v
+        i ~mod+= 1
+    }
+}
+
+// The HF generator patches (figure 4.48, as FFmpeg's sbr_hf_calc_npatches).
+// Returns false when the construction fails (more than 6 patches, or no
+// progress).
+pri func sbr_tables.make_patches!(rate: base.u32[..= 192000]) base.bool {
+    var k0       : base.u32
+    var kx       : base.u32
+    var top      : base.u32
+    var msb      : base.u32
+    var usb      : base.u32
+    var goal     : base.u32
+    var k        : base.u32
+    var i        : base.u32
+    var sb       : base.u32
+    var odd      : base.u32
+    var n        : base.u32
+    var count    : base.u32
+    var last_k   : base.u32
+    var last_msb : base.u32
+    var iter     : base.u32
+
+    k0 = this.k0
+    kx = this.kx
+    top = this.kx + this.m
+    msb = k0
+    usb = kx
+    goal = (2048000 + (args.rate >> 1)) / args.rate.max(no_less_than: 1)
+    k = this.n_master
+    if goal < top {
+        k = 0
+        while (k < 63) and ((this.f_master[k] as base.u32) < goal) {
+            k += 1
+        }
+    }
+    last_k = 0xFFFF
+    last_msb = 0xFFFF
+    while iter < 64 {
+        if (k == last_k) and (msb == last_msb) {
+            return false
+        }
+        last_k = k
+        last_msb = msb
+        i = k
+        while true {
+            sb = this.f_master[i & 63] as base.u32
+            odd = (sb ~mod+ k0) & 1
+            if (sb ~mod+ odd) < (k0 ~mod+ msb) {
+                break
+            }
+            if i == 0 {
+                break
+            }
+            i -= 1
+        }
+        if count > 5 {
+            return false
+        }
+        if sb > usb {
+            n = sb - usb
+            this.patch_num[count] = (n & 0xFF) as base.u8
+            this.patch_start[count] = (((k0 ~mod- odd) ~mod- n) & 0xFF) as base.u8
+            count += 1
+            usb = sb
+            msb = sb
+        } else {
+            msb = kx
+        }
+        if (this.f_master[k & 63] as base.u32) < (sb ~mod+ 3) {
+            k = this.n_master
+        }
+        if sb == top {
+            break
+        }
+        iter ~mod+= 1
+    }
+    if iter >= 64 {
+        return false
+    }
+    if (count > 1) and (this.patch_num[(count ~mod- 1) & 7] < 3) {
+        count -= 1
+    }
+    this.num_patches = count.min(no_more_than: 6)
+    return true
+}
+
+// The limiter band table (4.6.18.3.2.3), the ISO rule: f_low and the inner
+// patch borders, sorted, then borders closer than 1 / (1.2, 2, 3) octave
+// merged (keeping patch borders), as FFmpeg's in-place loop.
+pri func sbr_tables.make_limiter!(limiter_bands: base.u32[..= 3]) {
+    var count  : base.u32
+    var j      : base.u32
+    var i      : base.u32
+    var out    : base.u32
+    var n_lim  : base.u32
+    var a      : base.u32
+    var b      : base.u32
+    var far    : base.bool
+    var a_in   : base.bool
+    var b_in   : base.bool
+    var v      : base.u8
+    var x      : base.u64
+
+    this.limiter_bands = args.limiter_bands
+    if args.limiter_bands == 0 {
+        this.f_lim[0] = this.f_low[0]
+        this.f_lim[1] = this.f_low[this.n_low]
+        this.n_lim = 1
+        return nothing
+    }
+    // Patch borders: kx, then each patch's end, the last replaced by kx + m.
+    this.borders[0] = (this.kx & 0xFF) as base.u8
+    j = 0
+    while (j < this.num_patches) and (j < 6) {
+        this.borders[j + 1] = (((this.borders[j] as base.u32) ~mod+ (this.patch_num[j] as base.u32)) & 0xFF) as base.u8
+        j += 1
+    }
+    this.borders[this.num_patches] = ((this.kx + this.m) & 0xFF) as base.u8
+    // f_low and borders[1 .. num_patches], insertion sorted.
+    while (count <= this.n_low) and (count < 64) {
+        this.f_lim[count] = this.f_low[count]
+        count += 1
+    }
+    j = 1
+    while (j < this.num_patches) and (j < 8) and (count < 64) {
+        this.f_lim[count] = this.borders[j]
+        count += 1
+        j += 1
+    }
+    i = 1
+    while (i < count) and (i < 64) {
+        v = this.f_lim[i]
+        j = i
+        while (j > 0) and (j < 64) {
+            if this.f_lim[j - 1] <= v {
+                break
+            }
+            this.f_lim[j] = this.f_lim[j - 1]
+            j -= 1
+        }
+        this.f_lim[j & 63] = v
+        i ~mod+= 1
+    }
+    // Merge.
+    out = 0
+    i = 1
+    n_lim = count ~mod- 1
+    while (out < n_lim) and (i < 64) {
+        a = this.f_lim[i] as base.u32
+        b = this.f_lim[out & 63] as base.u32
+        far = false
+        if a > b {
+            x = SBR_LOG2[a.min(no_more_than: 129)] ~mod- SBR_LOG2[b.min(no_more_than: 129)]
+            far = (SBR_LIMITER_OCTAVES[args.limiter_bands] ~mod* x) >= 0x0031_0000_0000_0000
+        }
+        a_in = false
+        b_in = false
+        j = 0
+        while (j <= this.num_patches) and (j < 8) {
+            if (this.borders[j] as base.u32) == a {
+                a_in = true
+            }
+            if (this.borders[j] as base.u32) == b {
+                b_in = true
+            }
+            j += 1
+        }
+        if far {
+            out ~mod+= 1
+            this.f_lim[out & 63] = (a & 0xFF) as base.u8
+        } else if (a == b) or (not a_in) {
+            n_lim ~mod-= 1
+        } else if not b_in {
+            this.f_lim[out & 63] = (a & 0xFF) as base.u8
+            n_lim ~mod-= 1
+        } else {
+            out ~mod+= 1
+            this.f_lim[out & 63] = (a & 0xFF) as base.u8
+        }
+        i ~mod+= 1
+    }
+    this.n_lim = n_lim.min(no_more_than: 63)
+}

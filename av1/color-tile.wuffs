@@ -1,0 +1,1022 @@
+// Intra tiles and the shared transform coefficient path.
+// Y, U and V have separate coefficient contexts.
+
+pri const COLOR_VERTICAL : base.u32 = 1
+pri const COLOR_HORIZONTAL : base.u32 = 2
+pri const COLOR_SMOOTH : base.u32 = 9
+pri const COLOR_SMOOTH_V : base.u32 = 10
+pri const COLOR_SMOOTH_H : base.u32 = 11
+pri const COLOR_PAETH : base.u32 = 12
+
+pri struct color_tile_state?(
+    base_q : base.u32[..= 255],
+    current_q : base.u32[..= 255],
+    segment_map_offset : base.u64,
+    segment_id : base.u32[..= 7],
+    segment_flags : base.u32[..= 255],
+    segment_ref : base.u32[..= 7],
+    running_q : base.u32[..= 255],
+    // Both flags use the segment quantizer ignoring DeltaQ. Nonzero
+    // plane deltas can make a zero-index segment lossy.
+    lossless : base.bool,
+    zero_tx_q : base.bool,
+    select_tx_size : base.bool,
+    delta_q_present : base.bool,
+    delta_q_resolution : base.u32[..= 3],
+    read_delta_q : base.bool,
+    delta_lf_count : base.u32[..= 4],
+    delta_lf_resolution : base.u32[..= 3],
+    block_filter : base.bool,
+    filter_deltas_enabled : base.bool,
+    sb_log2 : base.u32[..= 5],
+    y_sample : base.u8,
+    byte_shift : base.u32[..= 1],
+    twelve : base.bool,
+    dc_sign : base.u32[..= 2],
+    dc_coefficient : base.i32,
+    cul_level : base.u32[..= 63],
+    eob : base.u32[..= 1024],
+    coeff_cdfs_ready : base.bool,
+    write_filter_grid : base.bool,
+    cdef_bits : base.u32[..= 3],
+    reduced_tx_set : base.bool,
+    edge_filter : base.bool,
+    monochrome : base.bool,
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    matrix_y : base.u32[..= 15],
+    matrix_u : base.u32[..= 15],
+    matrix_v : base.u32[..= 15],
+    delta_q_y_dc : base.i32,
+    delta_q_u_dc : base.i32,
+    delta_q_u_ac : base.i32,
+    delta_q_v_dc : base.i32,
+    delta_q_v_ac : base.i32,
+    work_stride : base.u32[..= 65536],
+    luma_work_size : base.u64,
+    tile_col : base.u32,
+    tile_row : base.u32,
+    y_mode : base.u32,
+    uv_mode : base.u32,
+    y_edge_smooth : base.bool,
+    uv_edge_smooth : base.bool,
+    cfl_crop : base.bool,
+    cfl_crop_width : base.u32[..= 32],
+    cfl_crop_height : base.u32[..= 32],
+    y_angle : base.u32[..= 212],
+    uv_angle : base.u32[..= 212],
+    directional_top_last : base.u32[..= 256],
+    directional_left_last : base.u32[..= 256],
+    directional_top_upsampled : base.bool,
+    directional_left_upsampled : base.bool,
+    filter_mode : base.u32[..= 5],
+    block_x : base.u32[..= 1023],
+    block_y : base.u32[..= 4095],
+    block_w : base.u32[..= 5],
+    block_h : base.u32[..= 5],
+    block_partition : base.u32[..= 9],
+) + (
+    segments : segmentation_header,
+    dequant : dequantizer,
+    inverse_dc : dc_transform,
+    inverse : inverse_dct,
+    wht : inverse_wht,
+    cdf : array[107] array[15] base.u16,
+    delta_lf : array[4] base.i32,
+    filter_ref_deltas : array[8] base.i32,
+    filter_mode_deltas : array[2] base.i32,
+    mode_cdf : array[125] array[15] base.u16,
+    coeff_cdf : array[746] array[15] base.u16,
+    coeff_levels : array[1296] base.u8,
+    dequantized : array[1024] base.i32,
+    residual : array[4096] base.i32,
+    filter_predictor : filter_intra_block,
+    palette_state : palette_intra,
+    cfl : chroma_from_luma,
+    cfl_crop_luma : array[2048] base.u8,
+    cfl_cdfs : cfl_alpha_cdfs,
+    samples : color_samples,
+    directional : directional_intra,
+    directional_top_source : array[129] base.u16,
+    directional_left_source : array[129] base.u16,
+    directional_top : array[257] base.u16,
+    directional_left : array[257] base.u16,
+    above_mode : array[1024] base.u32,
+    left_mode : array[4096] base.u32,
+    above_uv_mode : array[1024] base.u32,
+    left_uv_mode : array[4096] base.u32,
+    above_inter : array[1024] base.u8,
+    left_inter : array[4096] base.u8,
+    above_tx : array[1024] base.u32,
+    left_tx : array[4096] base.u32,
+    // Each entry contains the level (low six bits) and DC sign category.
+    above_coeff : array[3] array[1024] base.u32,
+    left_coeff : array[3] array[4096] base.u32,
+)
+
+pri func color_tile_state.bit_depth() base.u32[8 ..= 12] {
+    if this.twelve {
+        return 12
+    }
+    return 8 + (2 * this.byte_shift)
+}
+
+pri func color_tile_state.begin!() {
+    var i : base.u32[..= 42]
+    var j : base.u32[..= 15]
+    var crop : base.u32[..= 2048]
+    var model : base.u32[..= 106]
+    var mode : base.u32[..= 125]
+
+    while i < 42 {
+        model = i
+        if i >= COLOR_ZERO_TX_MODEL {
+            model = i + 65
+        }
+        j = 0
+        while j < 15,
+                inv i < 42, {
+            this.cdf[model][j] = COLOR_INITIAL_CDF[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    this.begin_q_context!()
+    this.cfl_cdfs.begin!()
+    this.palette_state.begin!()
+    while mode < 125 {
+        j = 0
+        while j < 15,
+                inv mode < 125, {
+            this.mode_cdf[mode][j] = COLOR_MODE_CDF[mode][j]
+            j += 1
+        }
+        mode += 1
+    }
+    this.y_sample = 128
+    this.current_q = this.base_q
+    this.running_q = this.base_q
+    this.delta_lf[0] = 0
+    this.delta_lf[1] = 0
+    this.delta_lf[2] = 0
+    this.delta_lf[3] = 0
+    this.coeff_cdfs_ready = false
+    this.cfl_crop = false
+    this.cfl_crop_width = 0
+    this.cfl_crop_height = 0
+    while crop < 2048 {
+        this.cfl_crop_luma[crop] = 0
+        crop += 1
+    }
+}
+
+pri const COLOR_INTRA_MODE_CONTEXT : roarray[13] base.u32[..= 4] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+pri const COLOR_INTRA_MODE_ANGLE : roarray[9] base.u32[..= 203] = [0, 90, 180, 45, 135, 113, 157, 203, 67]
+
+pri func tile_decoder.decode_color_modes!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], spatial: base.bool, keyframe: base.bool) base.status {
+    var model : base.u32[..= 50]
+    var above : base.u32[..= 12]
+    var left : base.u32[..= 12]
+    var symbols : base.u32[..= 14]
+    var mode : base.u32
+    var status : base.status
+    var angle_delta : base.bool
+    var uv_x : base.u32[..= 1023]
+    var uv_y : base.u32[..= 4095]
+
+    if args.y > 0 {
+        above = this.lossy.above_mode[args.x].min(no_more_than: 12)
+    }
+    if args.x > 0 {
+        left = this.lossy.left_mode[args.y].min(no_more_than: 12)
+    }
+    if args.keyframe {
+        model = COLOR_MODE_MODEL_Y + (5 * COLOR_INTRA_MODE_CONTEXT[above]) + COLOR_INTRA_MODE_CONTEXT[left]
+        mode = this.entropy.read_symbol!(src: args.src,
+                cdf: this.lossy.mode_cdf[model][..] as ptr array[15] base.u16, n: 13, adapt: this.adapt)
+    } else {
+        mode = this.read_inter_intra_y_mode!(src: args.src, w: args.w, h: args.h)
+    }
+    if mode >= 13 {
+        return "#bad AV1 bitstream"
+    }
+    if (mode <> 0) and (not args.spatial) {
+        return "#unsupported AV1 feature"
+    }
+    this.lossy.y_mode = mode
+    // The 4x4, 4x8 and 8x4 coding blocks use the undeltaed angle.
+    angle_delta = (args.w + args.h) >= 2
+    this.lossy.y_angle = this.read_color_angle!(src: args.src, mode: mode, angle_delta: angle_delta)
+    this.lossy.y_edge_smooth = this.color_mode_smooth(mode: above) or this.color_mode_smooth(mode: left)
+
+    this.lossy.uv_mode = 0
+    this.lossy.uv_angle = 0
+    this.lossy.uv_edge_smooth = false
+    if not this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) {
+        return ok
+    }
+    model = COLOR_MODE_MODEL_UV + mode.min(no_more_than: 12)
+    symbols = 13
+    // CfL is allowed in a lossless segment only when the residual
+    // size of its chroma block is exactly 4x4.
+    if ((args.w <= 3) and (args.h <= 3)) and
+            ((not this.lossy.lossless) or ((args.w <= this.lossy.sub_x) and (args.h <= this.lossy.sub_y))) {
+        model += 13
+        symbols = 14
+    }
+    mode = this.entropy.read_symbol!(src: args.src,
+            cdf: this.lossy.mode_cdf[model][..] as ptr array[15] base.u16, n: symbols, adapt: this.adapt)
+    if mode >= symbols {
+        return "#bad AV1 bitstream"
+    }
+    if (mode <> 0) and (not args.spatial) {
+        return "#unsupported AV1 feature"
+    }
+    this.lossy.uv_mode = mode
+    if mode == COLOR_CFL {
+        this.lossy.uv_angle = 0
+        status = this.read_cfl_alphas!(src: args.src)
+        return status
+    }
+    this.lossy.uv_angle = this.read_color_angle!(src: args.src, mode: mode, angle_delta: angle_delta)
+    uv_x = args.x >> this.lossy.sub_x
+    uv_y = args.y >> this.lossy.sub_y
+    this.lossy.uv_edge_smooth =
+            ((uv_y > 0) and this.color_mode_smooth(mode: this.lossy.above_uv_mode[uv_x])) or
+            ((uv_x > 0) and this.color_mode_smooth(mode: this.lossy.left_uv_mode[uv_y]))
+    return ok
+}
+
+pri func tile_decoder.color_mode_smooth(mode: base.u32) base.bool {
+    return (args.mode >= COLOR_SMOOTH) and (args.mode <= COLOR_SMOOTH_H)
+}
+
+pri func tile_decoder.read_color_angle!(src: roslice base.u8, mode: base.u32, angle_delta: base.bool) base.u32[..= 212] {
+    var model : base.u32[..= 58]
+    var symbol : base.u32
+    var angle : base.u32[..= 212]
+
+    if (args.mode == 0) or (args.mode >= 9) {
+        return 0
+    }
+    symbol = 3
+    if args.angle_delta {
+        model = COLOR_MODE_MODEL_ANGLE + (args.mode - 1)
+        symbol = this.entropy.read_symbol!(src: args.src,
+                cdf: this.lossy.mode_cdf[model][..] as ptr array[15] base.u16, n: 7, adapt: this.adapt)
+    }
+    angle = (COLOR_INTRA_MODE_ANGLE[args.mode] ~sat- 9) + (3 * symbol.min(no_more_than: 6))
+    if (angle == 90) or (angle == 180) {
+        return 0
+    }
+    return angle
+}
+
+pri func tile_decoder.read_color_palette_header!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5]) base.status {
+    var context : base.u32
+    var neighbors : base.u32
+    var depth : base.u32[..= 12]
+    var size : base.u32[..= 8]
+    var cache_size : base.u32[..= 16]
+    var status : base.status
+
+    this.lossy.palette_state.clear_current!()
+    if (args.w > 4) or (args.h > 4) or ((args.w + args.h) < 2) {
+        return ok
+    }
+    context = (args.w + args.h) ~sat- 2
+    depth = this.lossy.bit_depth()
+    if this.lossy.y_mode == 0 {
+        if (args.y > 0) and (this.lossy.palette_state.above_size[0][args.x] > 0) {
+            neighbors = 1
+        }
+        if (args.x > 0) and (this.lossy.palette_state.left_size[0][args.y & 31] > 0) {
+            neighbors ~sat+= 1
+        }
+        size = this.entropy.read_palette_size!(src: args.src,
+                cdfs: this.lossy.palette_state.cdf[..] as ptr array[108] array[15] base.u16,
+                adapt: this.adapt, plane: 0, block_context: context.min(no_more_than: 6), neighbors: neighbors.min(no_more_than: 2))
+        this.lossy.palette_state.size[0] = size
+        if size > 0 {
+            cache_size = this.lossy.palette_state.merge_cache!(x: args.x, y: args.y, plane: 0)
+            status = this.entropy.read_palette_base_colors!(src: args.src,
+                    cdf: this.lossy.palette_state.cdf[107][..] as ptr array[15] base.u16,
+                    cache: this.lossy.palette_state.cache[..] as ptr array[16] base.u16, cache_size: cache_size,
+                    colors: this.lossy.palette_state.color[0][..] as ptr array[8] base.u16,
+                    count: size, luma: true, bit_depth: depth)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    if (this.lossy.uv_mode == 0) and this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) {
+        neighbors = 0
+        if this.lossy.palette_state.size[0] > 0 {
+            neighbors = 1
+        }
+        size = this.entropy.read_palette_size!(src: args.src,
+                cdfs: this.lossy.palette_state.cdf[..] as ptr array[108] array[15] base.u16,
+                adapt: this.adapt, plane: 1, block_context: context.min(no_more_than: 6), neighbors: neighbors.min(no_more_than: 2))
+        this.lossy.palette_state.size[1] = size
+        if size > 0 {
+            cache_size = this.lossy.palette_state.merge_cache!(x: args.x, y: args.y, plane: 1)
+            status = this.entropy.read_palette_base_colors!(src: args.src,
+                    cdf: this.lossy.palette_state.cdf[107][..] as ptr array[15] base.u16,
+                    cache: this.lossy.palette_state.cache[..] as ptr array[16] base.u16, cache_size: cache_size,
+                    colors: this.lossy.palette_state.color[1][..] as ptr array[8] base.u16,
+                    count: size, luma: false, bit_depth: depth)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.entropy.read_palette_v_colors!(src: args.src,
+                    cdf: this.lossy.palette_state.cdf[107][..] as ptr array[15] base.u16,
+                    colors: this.lossy.palette_state.color[2][..] as ptr array[8] base.u16,
+                    count: size, bit_depth: depth)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    return ok
+}
+
+pri func tile_decoder.read_color_palette_maps!(src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5]) base.status {
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var plane : base.u32[..= 2]
+    var status : base.status
+
+    width = (4 as base.u32) << args.w.min(no_more_than: 4)
+    height = (4 as base.u32) << args.h.min(no_more_than: 4)
+    width = width.min(no_more_than: (this.cols ~sat- args.x) << 2)
+    height = height.min(no_more_than: (this.rows ~sat- args.y) << 2)
+    while plane < 2 {
+        if plane == 1 {
+            width >>= this.lossy.sub_x
+            height >>= this.lossy.sub_y
+            if args.w < this.lossy.sub_x {
+                width = 4
+            }
+            if args.h < this.lossy.sub_y {
+                height = 4
+            }
+        }
+        if this.lossy.palette_state.size[plane] > 0 {
+            this.lossy.palette_state.visible_width[plane] = width
+            this.lossy.palette_state.visible_height[plane] = height
+            status = this.entropy.read_palette_map!(src: args.src,
+                    cdfs: this.lossy.palette_state.cdf[..] as ptr array[108] array[15] base.u16,
+                    map: this.lossy.palette_state.index_map[plane][..] as ptr array[4096] base.u8,
+                    colors: this.lossy.palette_state.size[plane].min(no_more_than: 8), plane: plane, adapt: this.adapt,
+                    visible_width: width, visible_height: height)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        plane += 1
+    }
+    return ok
+}
+
+pri func tile_decoder.remember_color_palettes!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5]) {
+    var end_x : base.u32
+    var end_y : base.u32
+
+    end_x = args.x + ((1 as base.u32) << args.w)
+    end_y = args.y + ((1 as base.u32) << args.h)
+    this.lossy.palette_state.remember!(x: args.x, y: args.y,
+            end_x: end_x.min(no_more_than: this.cols), end_y: end_y.min(no_more_than: this.rows))
+}
+
+// KEY_FRAME and inter-frame intra leaves differ in the luma mode model.
+// Angle deltas, UV modes, palette, filter-intra and residuals share the same syntax.
+pri func tile_decoder.decode_color_intra_leaf!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.u32[..= 1], keyframe: base.bool, plan: slice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_color_modes!(src: args.src, x: args.x, y: args.y, w: args.w, h: args.h,
+            spatial: args.work.length() > 0, keyframe: args.keyframe)
+    if not status.is_ok() {
+        return status
+    }
+    if this.palette {
+        status = this.read_color_palette_header!(src: args.src, x: args.x, y: args.y, w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.read_color_filter_intra!(src: args.src, w: args.w, h: args.h, spatial: args.work.length() > 0)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.decode_color_block!(src: args.src, work: args.work, metadata: args.metadata, x: args.x, y: args.y,
+            w: args.w, h: args.h, skip: args.skip, plan: args.plan)
+    if status.is_ok() and this.palette {
+        this.remember_color_palettes!(x: args.x, y: args.y, w: args.w, h: args.h)
+    }
+    return status
+}
+
+pri func tile_decoder.decode_inter_intra_leaf!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.u32[..= 1]) base.status {
+    var status : base.status
+
+    status = this.decode_color_intra_leaf!(src: args.src, work: args.work, metadata: args.metadata, x: args.x, y: args.y,
+            w: args.w, h: args.h, skip: args.skip, keyframe: false, plan: args.work[.. 0])
+    return status
+}
+
+pri func tile_decoder.read_color_filter_intra!(src: roslice base.u8,
+        w: base.u32[..= 5], h: base.u32[..= 5], spatial: base.bool) base.status {
+    var model : base.u32[..= 51]
+    var symbol : base.u32
+
+    this.lossy.filter_mode = 0
+    if this.filter_intra and (args.w < 4) and (args.h < 4) and
+            (this.lossy.y_mode == 0) and (this.lossy.palette_state.size[0] == 0) {
+        model = FILTER_MODEL + FILTER_BLOCK_SIZE[args.w][args.h]
+        symbol = this.entropy.read_symbol!(src: args.src,
+                cdf: this.cdf[model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+        if symbol <> 0 {
+            if not args.spatial {
+                return "#unsupported AV1 feature"
+            }
+            symbol = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.lossy.mode_cdf[COLOR_MODE_MODEL_FILTER][..] as ptr array[15] base.u16,
+                    n: 5, adapt: this.adapt)
+            if symbol >= 5 {
+                return "#bad AV1 bitstream"
+            }
+            this.lossy.filter_mode = symbol.min(no_more_than: 4) + 1
+        }
+    }
+    return ok
+}
+
+// A true inter or intra-block-copy neighbor contributes no intra smooth mode
+// and no palette colors to the next leaf.
+pri func tile_decoder.clear_color_intra_neighbors!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5]) {
+    var end : base.u32
+    var i : base.u32
+
+    end = args.x + ((1 as base.u32) << args.w)
+    i = args.x
+    while (i < 1024) and (i < end) and (i < this.cols) {
+        this.lossy.above_inter[i] = 1
+        this.lossy.above_mode[i] = 0
+        i += 1
+    }
+    end = args.y + ((1 as base.u32) << args.h)
+    i = args.y
+    while (i < 4096) and (i < end) and (i < this.rows) {
+        this.lossy.left_inter[i] = 1
+        this.lossy.left_mode[i] = 0
+        i += 1
+    }
+    this.remember_color_uv_mode!(x: args.x, y: args.y, w: args.w, h: args.h, mode: 0)
+    this.lossy.palette_state.clear_current!()
+    if this.palette {
+        this.remember_color_palettes!(x: args.x, y: args.y, w: args.w, h: args.h)
+    }
+}
+
+pri func tile_decoder.decode_color_block!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023],
+        y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.u32[..= 1], plan: slice base.u8) base.status {
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var uv_tx_w : base.u32[..= 3]
+    var uv_tx_h : base.u32[..= 3]
+    var uv_w : base.u32[..= 5]
+    var uv_h : base.u32[..= 5]
+    var tx_max : base.u32[..= 4]
+    var context : base.u32[..= 2]
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 1]
+    var above_width : base.u32
+    var left_height : base.u32
+    var model : base.u32[..= 13]
+    var symbols : base.u32[..= 3]
+    var depth : base.u32
+    var i : base.u32
+    var w : base.u32[..= 32]
+    var h : base.u32[..= 32]
+    var end_x : base.u32
+    var end_y : base.u32
+    var status : base.status
+
+    if this.palette {
+        status = this.read_color_palette_maps!(src: args.src, x: args.x, y: args.y, w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.lossy.block_x = args.x
+    this.lossy.block_y = args.y
+    this.lossy.block_w = args.w
+    this.lossy.block_h = args.h
+    this.begin_color_cfl_crop!()
+    tx_w = args.w.min(no_more_than: 4)
+    tx_h = args.h.min(no_more_than: 4)
+    if (args.w == 5) or (args.h == 5) {
+        tx_w = 4
+        tx_h = 4
+    }
+    if this.lossy.lossless {
+        tx_w = 0
+        tx_h = 0
+    }
+    tx_max = tx_w.max(no_less_than: tx_h)
+    if this.lossy.select_tx_size and (tx_max > 0) {
+        // The intra depth model uses the coding block dimensions for inter
+        // neighbors and the selected transform dimensions for intra neighbors.
+        if args.y > 0 {
+            above_width = this.lossy.above_tx[args.x]
+            if this.lossy.above_inter[args.x] <> 0 {
+                above_width = this.above_width[args.x]
+            }
+            if above_width >= tx_w {
+                above = 1
+            }
+        }
+        if args.x > 0 {
+            left_height = this.lossy.left_tx[args.y]
+            if this.lossy.left_inter[args.y] <> 0 {
+                left_height = this.left_height[args.y]
+            }
+            if left_height >= tx_h {
+                left = 1
+            }
+        }
+        context = above + left
+        model = COLOR_TX_DEPTH_MODEL + (3 * (tx_max ~sat- 1)) + context
+        symbols = 3
+        if tx_max <= 1 {
+            symbols = 2
+        }
+        depth = this.entropy.read_symbol!(src: args.src,
+                cdf: this.lossy.cdf[model][..] as ptr array[15] base.u16,
+                n: symbols, adapt: this.adapt)
+        // Every supported block is square or has dimensions in a ratio of
+        // two or four. Splitting halves each axis equal to the largest one.
+        while depth > 0 {
+            if tx_w >= tx_h {
+                tx_w ~sat-= 1
+            }
+            if tx_h > tx_w {
+                tx_h ~sat-= 1
+            }
+            depth ~sat-= 1
+        }
+    }
+    w = (1 as base.u32) << args.w
+    h = (1 as base.u32) << args.h
+    // Chroma axes are halved, then bounded to 4 through 32 samples.
+    uv_w = args.w ~sat- this.lossy.sub_x
+    uv_h = args.h ~sat- this.lossy.sub_y
+    uv_tx_w = uv_w.min(no_more_than: 3)
+    uv_tx_h = uv_h.min(no_more_than: 3)
+    if this.lossy.lossless {
+        uv_tx_w = 0
+        uv_tx_h = 0
+    }
+    if (COLOR_COEFF_SCAN_OFFSET[(5 * tx_w) + tx_h] >= 3344) or
+            (COLOR_COEFF_SCAN_OFFSET[(5 * uv_tx_w) + uv_tx_h] >= 3344) {
+        return "#unsupported AV1 feature"
+    }
+    if this.lossy.write_filter_grid {
+        status = this.write_color_filter_grid!(work: args.metadata, x: args.x, y: args.y,
+                block_w: args.w, block_h: args.h, tx_w: tx_w, tx_h: tx_h,
+                uv_tx_w: uv_tx_w, uv_tx_h: uv_tx_h, skip: args.skip)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    end_x = args.x + w
+    end_y = args.y + h
+    i = args.x
+    while (i < 1024) and (i < end_x) and (i < this.cols) {
+        this.lossy.above_inter[i] = 0
+        this.lossy.above_tx[i] = tx_w
+        this.lossy.above_mode[i] = this.lossy.y_mode
+        if args.skip <> 0 {
+            this.lossy.above_coeff[0][i] = 0
+        }
+        i ~sat+= 1
+    }
+    i = args.y
+    while (i < 4096) and (i < end_y) and (i < this.rows) {
+        this.lossy.left_inter[i] = 0
+        this.lossy.left_tx[i] = tx_h
+        this.lossy.left_mode[i] = this.lossy.y_mode
+        if args.skip <> 0 {
+            this.lossy.left_coeff[0][i] = 0
+        }
+        i ~sat+= 1
+    }
+    this.remember_color_uv_mode!(x: args.x, y: args.y, w: args.w, h: args.h, mode: this.lossy.uv_mode)
+    if (args.skip <> 0) and (args.work.length() == 0) {
+        return ok
+    }
+    status = this.decode_color_transforms!(src: args.src, work: args.work, x: args.x, y: args.y,
+            w: args.w, h: args.h, tx_w: tx_w, tx_h: tx_h, uv_tx_w: uv_tx_w, uv_tx_h: uv_tx_h,
+            skip: args.skip <> 0, plan: args.plan)
+    this.lossy.cfl_crop = false
+    return status
+}
+
+pri func tile_decoder.decode_color_transforms!(src: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023],
+        y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        tx_w: base.u32[..= 4], tx_h: base.u32[..= 4],
+        uv_tx_w: base.u32[..= 3], uv_tx_h: base.u32[..= 3], skip: base.bool, plan: slice base.u8) base.status {
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var chunk_w : base.u32[..= 16]
+    var chunk_h : base.u32[..= 16]
+    var chunk_x : base.u32
+    var chunk_y : base.u32
+    var dx : base.u32
+    var dy : base.u32
+    var x : base.u32
+    var y : base.u32
+    var plane : base.u32
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var step_x : base.u32[..= 16]
+    var step_y : base.u32[..= 16]
+    var planes : base.u32[..= 3]
+    var status : base.status
+
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    chunk_w = width.min(no_more_than: 16)
+    chunk_h = height.min(no_more_than: 16)
+    planes = 1
+    if this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) {
+        planes = 3
+    }
+    while chunk_y < height {
+        chunk_x = 0
+        while chunk_x < width {
+            plane = 0
+            while plane < planes {
+                sub_x = 0
+                sub_y = 0
+                tx_w = args.tx_w
+                tx_h = args.tx_h
+                if plane <> 0 {
+                    sub_x = this.lossy.sub_x
+                    sub_y = this.lossy.sub_y
+                    tx_w = args.uv_tx_w
+                    tx_h = args.uv_tx_h
+                }
+                step_x = (1 as base.u32) << tx_w
+                step_y = (1 as base.u32) << tx_h
+                dy = 0
+                while dy < ((chunk_h + sub_y) >> sub_y) {
+                    dx = 0
+                    while dx < ((chunk_w + sub_x) >> sub_x) {
+                        x = (args.x ~sat+ chunk_x) ~sat+ (dx ~mod<< sub_x)
+                        y = (args.y ~sat+ chunk_y) ~sat+ (dy ~mod<< sub_y)
+                        if (x < this.cols) and (y < this.rows) {
+                            status = this.decode_color_coefficient!(src: args.src, work: args.work, x: (x >> sub_x) & 1023,
+                                    y: y.min(no_more_than: 4095) >> sub_y, w: args.w ~sat- sub_x, h: args.h ~sat- sub_y,
+                                    tx_w: tx_w, tx_h: tx_h, plane: plane.min(no_more_than: 2), skip: args.skip, plan: args.plan)
+                            if not status.is_ok() {
+                                return status
+                            }
+                        }
+                        dx ~sat+= step_x
+                    }
+                    dy ~sat+= step_y
+                }
+                plane ~sat+= 1
+            }
+            chunk_x ~sat+= chunk_w
+        }
+        chunk_y ~sat+= chunk_h
+    }
+    return ok
+}
+
+pri func tile_decoder.decode_color_coefficient!(src: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023],
+        y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        tx_w: base.u32[..= 4], tx_h: base.u32[..= 4], plane: base.u32[..= 2], skip: base.bool, plan: slice base.u8) base.status {
+    var context : base.u32[..= 12]
+    var size_context : base.u32[..= 4]
+    var model : base.u32[..= 78]
+    var symbol : base.u32
+    var w : base.u32[..= 16]
+    var h : base.u32[..= 16]
+    var cols : base.u32[..= 1024]
+    var rows : base.u32[..= 4096]
+    var start : base.u32
+    var end_x : base.u32
+    var end_y : base.u32
+    var neighbor_mask : base.u32[..= 255]
+    var left : base.u32
+    var above : base.u32
+    var coeff : base.u32
+    var positive : base.u32
+    var negative : base.u32
+    var sign_context : base.u32[..= 2]
+    var horizontal_adst : base.bool
+    var varied_residual : base.bool
+    var varied_transform : base.bool
+    var residual : base.i32
+    var log2_width : base.u32[..= 6]
+    var log2_height : base.u32[..= 6]
+    var tx_type : base.u32
+    var status : base.status
+
+    w = (1 as base.u32) << args.tx_w
+    h = (1 as base.u32) << args.tx_h
+    cols = this.cols
+    rows = this.rows
+    // AV1 all_zero uses only the low six level bits for luma.
+    // Chroma also tests the DC category. A nonzero DC can wrap
+    // to zero under the 20-bit Quant mask after setting its sign.
+    neighbor_mask = 63
+    if args.plane <> 0 {
+        neighbor_mask = 255
+        cols >>= this.lossy.sub_x
+        rows >>= this.lossy.sub_y
+    }
+    end_x = args.x + w
+    end_y = args.y + h
+    size_context = ((args.tx_w + args.tx_h + 1) >> 1)
+    if not args.skip {
+        if args.y > 0 {
+            start = args.x
+            while (start < 1024) and (start < cols) and (start < end_x) {
+                coeff = this.lossy.above_coeff[args.plane][start]
+                above = above.max(no_less_than: coeff & neighbor_mask)
+                negative ~mod+= (coeff >> 6) & 1
+                positive ~mod+= (coeff >> 7) & 1
+                start += 1
+            }
+        }
+        if args.x > 0 {
+            start = args.y
+            while (start < 4096) and (start < rows) and (start < end_y) {
+                coeff = this.lossy.left_coeff[args.plane][start]
+                left = left.max(no_less_than: coeff & neighbor_mask)
+                negative ~mod+= (coeff >> 6) & 1
+                positive ~mod+= (coeff >> 7) & 1
+                start += 1
+            }
+        }
+        context = this.color_tx_context(chroma: args.plane <> 0,
+                same_size: (args.w == args.tx_w) and (args.h == args.tx_h),
+                smaller_area: (args.w + args.h) > (args.tx_w + args.tx_h), above: above, left: left)
+    }
+    symbol = 1
+    if not args.skip {
+        model = COLOR_ZERO_TX_MODEL + (13 * size_context) + context
+        symbol = this.entropy.read_binary!(src: args.src,
+                cdf: this.lossy.cdf[model][..] as ptr array[15] base.u16, adapt: this.adapt)
+    }
+    coeff = 0
+    if symbol == 0 {
+        log2_width = args.tx_w + 2
+        log2_height = args.tx_h + 2
+        if (args.work.length() == 0) and
+                ((log2_width <> 5) or (log2_height <> 5) or (args.plane <> 0) or (args.x <> 0) or (args.y <> 0)) {
+            return "#unsupported AV1 feature"
+        }
+        if this.lossy.lossless {
+            // WHT uses the DCT_DCT coefficient scan without a tx_type
+            // symbol, including on intra chroma.
+            tx_type = 0
+        } else if this.inter_tx.active {
+            tx_type = this.read_inter_tx_type!(src: args.src,
+                    w: args.tx_w, h: args.tx_h, plane: args.plane)
+        } else {
+            tx_type = this.read_color_tx_type!(src: args.src, log2_width: log2_width,
+                    log2_height: log2_height, plane: args.plane)
+            horizontal_adst = (this.lossy.byte_shift == 0) and
+                    (log2_width == 4) and (log2_height == 4) and (tx_type == 2)
+        }
+        if negative > positive {
+            sign_context = 1
+        } else if positive > negative {
+            sign_context = 2
+        }
+        status = this.read_color_coefficients!(src: args.src, plane: args.plane, log2_width: log2_width, log2_height: log2_height,
+                tx_type: tx_type & 15, sign_context: sign_context,
+                fill_block: this.lossy.twelve or this.lossy.lossless or ((tx_type <> 0) and (not horizontal_adst)),
+                use_matrix: (not this.lossy.lossless) and (tx_type < 9))
+        if not status.is_ok() {
+            return status
+        }
+        coeff = this.lossy.cul_level | (this.lossy.dc_sign << 6)
+        // The DC-only DCT shortcut assumes signed 16-bit column input.
+        // At 12 bits the input is wider, so use the general transform.
+        // Even a DC-only WHT can reconstruct a nonconstant residual.
+        varied_transform = this.lossy.twelve or this.lossy.lossless or
+                (this.lossy.eob > 1) or ((tx_type <> 0) and (not horizontal_adst))
+        if args.plan.length() == 0 {
+            if this.lossy.lossless {
+                status = this.lossy.transform_lossless!(tx_w: args.tx_w, tx_h: args.tx_h)
+                if not status.is_ok() {
+                    return status
+                }
+                varied_residual = true
+            } else if varied_transform {
+                if args.work.length() == 0 {
+                    return "#unsupported AV1 feature"
+                }
+                status = this.lossy.inverse.transform_depth!(bit_depth: this.lossy.bit_depth(), tx_type: tx_type, log2_width: log2_width,
+                        log2_height: log2_height, coeffs: this.lossy.dequantized[..] as ptr array[1024] base.i32,
+                        residual: this.lossy.residual[..] as ptr array[4096] base.i32)
+                if not status.is_ok() {
+                    return status
+                }
+                varied_residual = true
+            } else {
+                this.lossy.dc_coefficient = this.lossy.dequantized[0]
+                residual = this.lossy.inverse_dc.residual(coefficient: this.lossy.dc_coefficient,
+                        log2_width: log2_width, log2_height: log2_height)
+                if (args.plane == 0) and (this.lossy.byte_shift == 0) {
+                    this.lossy.y_sample = this.add_color_residual(prediction: 128, residual: residual)
+                }
+            }
+        }
+    }
+    if (args.plane == 0) and this.inter_tx.active {
+        this.inter_tx.remember_luma_tx_type!(tx_type: tx_type)
+    }
+    if (args.plane == 0) or (args.work.length() <> 0) {
+        start = args.x
+        while (start < 1024) and (start < cols) and (start < end_x) {
+            this.lossy.above_coeff[args.plane][start] = coeff
+            start ~sat+= 1
+        }
+        start = args.y
+        while (start < 4096) and (start < rows) and (start < end_y) {
+            this.lossy.left_coeff[args.plane][start] = coeff
+            start ~sat+= 1
+        }
+        if args.work.length() <> 0 {
+            if args.plan.length() <> 0 {
+                status = this.record_key_transform!(dst: args.plan, x: args.x, y: args.y,
+                        tx_w: args.tx_w, tx_h: args.tx_h, plane: args.plane, tx_type: tx_type,
+                        nonzero: symbol == 0, varied: varied_transform, horizontal_adst: horizontal_adst)
+                return status
+            }
+            if this.inter_tx.active {
+                if symbol <> 0 {
+                    return ok
+                }
+                status = this.add_inter_tx_residual!(work: args.work, x: args.x, y: args.y,
+                        w: w, h: h, cols: cols, rows: rows, plane: args.plane,
+                        residual: residual, varied_residual: varied_residual)
+                return status
+            }
+            status = this.reconstruct_color_dc!(work: args.work, x: args.x, y: args.y,
+                    w: w, h: h, cols: cols, rows: rows, plane: args.plane,
+                    residual: residual, horizontal_adst: horizontal_adst, varied_residual: varied_residual)
+            return status
+        }
+    }
+    return ok
+}
+
+pri func tile_decoder.read_color_tx_type!(src: roslice base.u8,
+        log2_width: base.u32[..= 6], log2_height: base.u32[..= 6], plane: base.u32[..= 2]) base.u32 {
+    var log2_size : base.u32[..= 6]
+    var mode_index : base.u32[..= 12]
+    var size_index : base.u32[..= 1]
+    var model : base.u32[..= 123]
+    var symbols : base.u32[..= 7]
+    var symbol : base.u32
+
+    if (args.log2_width >= 5) or (args.log2_height >= 5) {
+        return 0
+    }
+    if args.plane <> 0 {
+        if this.lossy.uv_mode >= 13 {
+            return 0
+        }
+        return COLOR_UV_TX_TYPE[this.lossy.uv_mode] as base.u32
+    }
+    if this.lossy.zero_tx_q {
+        return 0
+    }
+    mode_index = this.lossy.y_mode.min(no_more_than: 12)
+    if this.lossy.filter_mode > 0 {
+        mode_index = COLOR_FILTER_TX_MODE[this.lossy.filter_mode - 1]
+    }
+    log2_size = args.log2_width.min(no_more_than: args.log2_height)
+    if log2_size == 4 {
+        model = COLOR_MODE_MODEL_TX16 + mode_index
+        symbols = 5
+    } else {
+        size_index = log2_size.min(no_more_than: 3) ~sat- 2
+        if this.lossy.reduced_tx_set {
+            model = COLOR_MODE_MODEL_TX_SMALL_REDUCED + (13 * size_index) + mode_index
+            symbols = 5
+        } else {
+            model = COLOR_MODE_MODEL_TX_SMALL + (13 * size_index) + mode_index
+            symbols = 7
+        }
+    }
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.lossy.mode_cdf[model][..] as ptr array[15] base.u16, n: symbols, adapt: this.adapt)
+    if symbol < symbols {
+        if (symbols == 5) and (symbol < 5) {
+            return COLOR_TX_SET_5[symbol] as base.u32
+        } else if symbol < 7 {
+            return COLOR_TX_SET_7[symbol] as base.u32
+        }
+    }
+    this.entropy.invalid = true
+    return 0
+}
+
+pri const COLOR_UV_TX_TYPE : roarray[13] base.u8 = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3]
+pri const COLOR_FILTER_TX_MODE : roarray[5] base.u32[..= 6] = [0, 1, 2, 6, 0]
+pri const COLOR_TX_SET_5 : roarray[5] base.u8 = [9, 0, 3, 1, 2]
+pri const COLOR_TX_SET_7 : roarray[7] base.u8 = [9, 0, 10, 11, 3, 1, 2]
+
+pri func tile_decoder.color_tx_context(chroma: base.bool, same_size: base.bool,
+        smaller_area: base.bool, above: base.u32, left: base.u32) base.u32[..= 12] {
+    var context : base.u32[..= 10]
+    var has_above : base.u32[..= 1]
+    var has_left : base.u32[..= 1]
+
+    if args.chroma {
+        context = 7
+        if args.smaller_area {
+            context = 10
+        }
+        if args.above <> 0 {
+            has_above = 1
+        }
+        if args.left <> 0 {
+            has_left = 1
+        }
+        return context + has_above + has_left
+    }
+    if args.same_size {
+        return 0
+    }
+    if (args.above == 0) and (args.left == 0) {
+        return 1
+    }
+    if (args.above == 0) or (args.left == 0) {
+        if (args.above > 3) or (args.left > 3) {
+            return 3
+        }
+        return 2
+    }
+    if (args.above <= 3) and (args.left <= 3) {
+        return 4
+    }
+    if (args.above <= 3) or (args.left <= 3) {
+        return 5
+    }
+    return 6
+}
+
+pri func tile_decoder.read_color_golomb!(src: roslice base.u8) base.u32 {
+    var bits : base.u32[..= 20]
+    var value : base.u32
+    var symbol : base.u32
+
+    while true {
+        symbol = this.entropy.read_fixed_bit!(src: args.src,
+                cdf: this.lossy.cdf[COLOR_LITERAL_MODEL][..] as ptr array[15] base.u16)
+        if symbol <> 0 {
+            break
+        }
+        if bits >= 19 {
+            this.entropy.invalid = true
+            return 0
+        }
+        bits += 1
+    }
+    value = 1
+    while bits > 0 {
+        symbol = this.entropy.read_fixed_bit!(src: args.src,
+                cdf: this.lossy.cdf[COLOR_LITERAL_MODEL][..] as ptr array[15] base.u16)
+        value = (value ~mod<< 1) | (symbol & 1)
+        bits ~sat-= 1
+    }
+    return value
+}

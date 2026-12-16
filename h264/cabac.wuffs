@@ -1,0 +1,176 @@
+// CABAC arithmetic decoding engine (clause 9.3.1.2 and 9.3.3.2).
+//
+// The decoder keeps codIOffset in the top bits of cabac_value, followed by
+// cabac_bits lookahead bits that have been loaded but not yet consumed.
+// codIRange is cabac_range. A renormalization consumes lookahead bits by
+// decrementing cabac_bits. cabac_bits is at least 8 between calls.
+
+pri func decoder.init_contexts!() {
+    var i : base.u32[..= 1024]
+    var m : base.i32[-128 ..= 127]
+    var n : base.i32[-128 ..= 127]
+    var qp : base.i32[0 ..= 51]
+    var t : base.u32
+    var pc : base.u32
+    var idc : base.u32[..= 2]
+    var count : base.u32[..= 1024]
+
+    // Clip3(0, 51, SliceQPY).
+    if this.sh_qp >= this.bd_off {
+        t = this.sh_qp ~mod- this.bd_off
+        qp = t.min(no_more_than: 51) as base.i32
+    }
+    idc = this.sh_cabac_init_idc
+    // ctxIdx 460 ..= 1023 code the Cb and Cr residuals of 4:4:4.
+    count = 460
+    if this.chroma_fmt == 3 {
+        count = 1024
+    }
+    while (i < count) and (i < 1024) {
+        if this.sh_type == 2 {
+            m = CABAC_INTRA_INIT[i][0]
+            n = CABAC_INTRA_INIT[i][1]
+        } else {
+            m = CABAC_INTER_INIT[idc][i][0]
+            n = CABAC_INTER_INIT[idc][i][1]
+        }
+        // preCtxState = Clip3(1, 126, ((m * SliceQPY) >> 4) + n), with biases
+        // keeping every intermediate value non-negative.
+        t = (((m * qp) + 8192) as base.u32) >> 4
+        pc = t + ((n + 128) as base.u32)
+        pc = pc.max(no_less_than: 641).min(no_more_than: 766) - 640
+        if pc <= 63 {
+            this.ctx_state[i] = ((63 - pc) << 1) as base.u8
+        } else {
+            this.ctx_state[i] = (((pc - 64) << 1) | 1) as base.u8
+        }
+        i += 1
+    }
+}
+
+// Load 32 more lookahead bits. The bitstream is padded with zero bytes.
+pri func decoder.refill!(src: roslice base.u8) {
+    var rest : roslice base.u8
+    var v : base.u64
+    var i : base.u64
+
+    if this.cabac_bits >= 8 {
+        return nothing
+    }
+    if this.cabac_pos <= args.src.length() {
+        rest = args.src[this.cabac_pos ..]
+        if rest.length() >= 4 {
+            v = rest.peek_u32be() as base.u64
+        } else {
+            while i < 4 {
+                v = v ~mod<< 8
+                if i < rest.length() {
+                    v |= rest[i] as base.u64
+                }
+                i += 1
+            }
+        }
+    }
+    if this.cabac_pos > this.cabac_end {
+        this.cabac_overrun = true
+    }
+    this.cabac_value = (this.cabac_value ~mod<< 32) | v
+    this.cabac_bits = (this.cabac_bits & 7) + 32
+    this.cabac_pos ~mod+= 4
+}
+
+pri func decoder.cabac_start!(src: roslice base.u8, pos: base.u64) {
+    var rest : roslice base.u8
+
+    this.cabac_pos = args.pos
+    this.cabac_end = args.src.length()
+    this.cabac_overrun = false
+    this.cabac_value = 0
+    this.cabac_bits = 0
+    this.refill!(src: args.src)
+    // 32 bits are loaded. Load 16 more for 48 bits: 9 for codIOffset and
+    // 39 lookahead bits.
+    this.cabac_value = this.cabac_value ~mod<< 16
+    if this.cabac_pos <= args.src.length() {
+        rest = args.src[this.cabac_pos ..]
+        if rest.length() >= 2 {
+            this.cabac_value |= rest.peek_u16be() as base.u64
+        } else if rest.length() == 1 {
+            this.cabac_value |= (rest[0] as base.u64) << 8
+        }
+    }
+    this.cabac_pos ~mod+= 2
+    this.cabac_bits = 39
+    this.cabac_range = 510
+}
+
+// Decodes a bin with context ctx (clause 9.3.3.2.1) without branching on
+// MPS or LPS: the comparison selects the LPS path's values by mask.
+pri func decoder.bin!(src: roslice base.u8, ctx: base.u32[..= 1023]) base.u32[..= 1] {
+    var s : base.u32[..= 255]
+    var lps : base.u32[..= 240]
+    var r : base.u32
+    var scaled : base.u64
+    var l : base.u32[..= 1]
+    var m : base.u64
+    var n : base.u32[..= 8]
+
+    s = this.ctx_state[args.ctx] as base.u32
+    lps = CABAC_RANGE_LPS[((s >> 1) << 2) | ((this.cabac_range >> 6) & 3)]
+    r = this.cabac_range ~mod- lps
+    scaled = (r as base.u64) ~mod<< (this.cabac_bits & 63)
+    if this.cabac_value >= scaled {
+        l = 1
+    }
+    m = 0 ~mod- (l as base.u64)
+    this.cabac_value ~mod-= scaled & m
+    r = r ^ ((r ^ lps) & ((m & 0xFFFF_FFFF) as base.u32))
+    this.ctx_state[args.ctx] = CABAC_NEXT[(l << 8) | s]
+    n = CABAC_RENORM[r & 511]
+    this.cabac_range = (r & 511) << n
+    this.cabac_bits ~sat-= n
+    if this.cabac_bits < 8 {
+        this.refill!(src: args.src)
+    }
+    return (s & 1) ^ l
+}
+
+pri func decoder.bypass!(src: roslice base.u8) base.u32[..= 1] {
+    var scaled : base.u64
+    var bit : base.u32[..= 1]
+
+    this.cabac_bits ~sat-= 1
+    scaled = (this.cabac_range as base.u64) ~mod<< (this.cabac_bits & 63)
+    if this.cabac_value >= scaled {
+        this.cabac_value ~mod-= scaled
+        bit = 1
+    }
+    if this.cabac_bits < 8 {
+        this.refill!(src: args.src)
+    }
+    return bit
+}
+
+pri func decoder.terminate!(src: roslice base.u8) base.u32[..= 1] {
+    var scaled : base.u64
+
+    this.cabac_range ~mod-= 2
+    scaled = (this.cabac_range as base.u64) ~mod<< (this.cabac_bits & 63)
+    if this.cabac_value >= scaled {
+        return 1
+    }
+    if this.cabac_range < 256 {
+        this.cabac_range = this.cabac_range << 1
+        this.cabac_bits ~sat-= 1
+        if this.cabac_bits < 8 {
+            this.refill!(src: args.src)
+        }
+    }
+    return 0
+}
+
+// The byte position of the first byte after the arithmetic codeword that
+// ends with a terminate bin equal to 1, used for I_PCM samples.
+pri func decoder.cabac_byte_position() base.u64 {
+    return this.cabac_pos ~mod- ((this.cabac_bits >> 3) as base.u64)
+}

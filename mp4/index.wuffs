@@ -1,0 +1,1138 @@
+// Box payloads of the movie metadata that the MP4 index reads: the sample
+// tables, the header boxes, the handler and data reference, the sample
+// description's entries and codec boxes, and Apple's gapless tag. Each
+// function reads one payload held in memory, given as src, and decides every
+// field's meaning; the host (mp4_index.c) walks the box tree with the box
+// header reader and assembles the index from the results. References are to
+// ISO/IEC 14496-12 and to libavformat/mov.c of FFmpeg 9.0.1.
+
+pub status "#invalid box payload"
+pub status "#invalid table"
+
+// ---- Sample tables
+
+// A FullBox table of fixed-width entries after its version, flags and entry
+// count: stts and ctts (8 bytes), stsc (12), stco (4), co64 (8), stss and
+// stps (4). The count must describe the payload exactly. The flags, defined
+// as 0, are ignored, as in FFmpeg: some muxers write a ctts with flags 1.
+pub struct box_table?(
+        v_count   : base.u32,
+        v_version : base.u32,
+        width     : base.u64,
+        v_total   : base.u64,
+) + (
+        fields : field_reader,
+)
+
+pub func box_table.count() base.u32 {
+    return this.v_count
+}
+
+pub func box_table.version() base.u32 {
+    return this.v_version
+}
+
+// The sum set by total or decode_end.
+pub func box_table.total() base.u64 {
+    return this.v_total
+}
+
+pub func box_table.start!(src: roslice base.u8, width: base.u32, allow_v1: base.bool) base.status {
+    var length : base.u64
+    var w : base.u64
+    var count : base.u32
+    var version : base.u32
+
+    this.v_count = 0
+    this.v_version = 0
+    this.width = 0
+    length = args.src.length()
+    w = (args.width & 0xFF) as base.u64
+    if (w == 0) or (length < 8) {
+        return "#invalid table"
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    count = this.fields.u32_at(src: args.src, at: 4)
+    if (version <> 0) and ((not args.allow_v1) or (version <> 1)) {
+        return "#invalid table"
+    }
+    if (8 ~mod+ ((count as base.u64) ~mod* w)) <> length {
+        return "#invalid table"
+    }
+    this.v_count = count
+    this.v_version = version
+    this.width = w
+    return ok
+}
+
+// Field field (a 32-bit word) of entry index, which the caller keeps below
+// count.
+pub func box_table.u32_at(src: roslice base.u8, index: base.u32, field: base.u32) base.u32 {
+    return this.fields.u32_at(src: args.src,
+            at: 8 ~mod+ (((args.index as base.u64) ~mod* this.width) ~mod+ ((args.field as base.u64) ~mod* 4)))
+}
+
+// The 64-bit entry index of a co64 table.
+pub func box_table.u64_at(src: roslice base.u8, index: base.u32) base.u64 {
+    return this.fields.u64_at(src: args.src, at: 8 ~mod+ ((args.index as base.u64) ~mod* this.width))
+}
+
+// The samples a time-to-sample table describes: the sum of its entries'
+// first fields.
+pub func box_table.sum_counts!(src: roslice base.u8) {
+    var i : base.u32
+    var sum : base.u64
+
+    while i < this.v_count {
+        sum ~mod+= this.u32_at(src: args.src, index: i, field: 0) as base.u64
+        i ~sat+= 1
+    }
+    this.v_total = sum
+}
+
+// The decode time after a time-to-sample table: the sum of count times
+// delta, which must stay below 2^63.
+pub func box_table.decode_end!(src: roslice base.u8) base.status {
+    var i : base.u32
+    var sum : base.u64
+    var count : base.u64
+    var delta : base.u64
+
+    this.v_total = 0
+    while i < this.v_count {
+        count = this.u32_at(src: args.src, index: i, field: 0) as base.u64
+        delta = this.u32_at(src: args.src, index: i, field: 1) as base.u64
+        if delta > 0 {
+            if count > ((0x7FFF_FFFF_FFFF_FFFF ~sat- sum) / delta) {
+                return "#invalid table"
+            }
+        }
+        sum ~mod+= count ~mod* delta
+        i ~sat+= 1
+    }
+    this.v_total = sum
+    return ok
+}
+
+// The sample description of the first chunk: the third field of the first
+// stsc entry, or 0 when the table has none. Read before the table is checked,
+// as FFmpeg picks the primary description.
+pub func box_table.first_description(src: roslice base.u8) base.u32 {
+    if (args.src.length() >= 20) and (this.fields.u32_at(src: args.src, at: 4) <> 0) {
+        return this.fields.u32_at(src: args.src, at: 16)
+    }
+    return 0
+}
+
+// ---- Header, handler, data reference and sample description boxes
+
+pub struct header_box?(
+        v_value    : base.u32,
+        v_duration : base.u64,
+) + (
+        fields : field_reader,
+)
+
+// The value read by clock, handler or descriptions.
+pub func header_box.value() base.u32 {
+    return this.v_value
+}
+
+pub func header_box.duration() base.u64 {
+    return this.v_duration
+}
+
+// The timescale of a movie or media header (mvhd 8.2.2, mdhd 8.4.2), or the
+// track ID of a track header (tkhd 8.3.2): the 32-bit field after the
+// creation and modification times, which version 1 makes 64-bit. It must
+// not be 0. A media header also gives its duration in media ticks, 0 when it
+// is absent or all ones.
+pub func header_box.clock!(src: roslice base.u8) base.status {
+    var version : base.u32
+    var duration : base.u64
+
+    this.v_value = 0
+    this.v_duration = 0
+    if args.src.length() < 16 {
+        return "#invalid header box"
+    }
+    version = this.fields.u32_at(src: args.src, at: 0) >> 24
+    if version == 0 {
+        this.v_value = this.fields.u32_at(src: args.src, at: 12)
+        if args.src.length() >= 20 {
+            duration = this.fields.u32_at(src: args.src, at: 16) as base.u64
+            if duration <> 0xFFFF_FFFF {
+                this.v_duration = duration
+            }
+        }
+    } else if (version == 1) and (args.src.length() >= 24) {
+        this.v_value = this.fields.u32_at(src: args.src, at: 20)
+        if args.src.length() >= 32 {
+            duration = this.fields.u64_at(src: args.src, at: 24)
+            if duration <> 0xFFFF_FFFF_FFFF_FFFF {
+                this.v_duration = duration
+            }
+        }
+    } else {
+        return "#invalid header box"
+    }
+    if this.v_value == 0 {
+        return "#invalid header box"
+    }
+    return ok
+}
+
+// The handler type of an hdlr (8.4.3) of version 0.
+pub func header_box.handler!(src: roslice base.u8) base.status {
+    this.v_value = 0
+    if (args.src.length() < 12) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
+        return "#invalid box payload"
+    }
+    this.v_value = this.fields.u32_at(src: args.src, at: 8)
+    return ok
+}
+
+// The entry count of an stsd (8.5.2) of version 0: from 1 to 1024, each
+// entry at least a box header.
+pub func header_box.descriptions!(src: roslice base.u8) base.status {
+    var count : base.u32
+
+    this.v_value = 0
+    if (args.src.length() < 8) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
+        return "#invalid box payload"
+    }
+    count = this.fields.u32_at(src: args.src, at: 4)
+    if (count == 0) or (count > 1024) or ((count as base.u64) > (args.src.length() / 8)) {
+        return "#invalid box payload"
+    }
+    this.v_value = count
+    return ok
+}
+
+// Whether a dref (8.7.2) marks the media as being in this file: a version 0
+// table of one entry, the whole rest of the payload but for fewer than 8
+// bytes, which is an ISO url entry with no location or a QuickTime alias,
+// whose record is then unused, with the self-reference flag. The entry's
+// header is read as the box header reader reads one inside a parent.
+pri func header_box.self_contained_bool(src: roslice base.u8) base.bool {
+    var length : base.u64
+    var size : base.u64
+    var header : base.u64
+    var kind : base.u32
+
+    length = args.src.length()
+    if (length < 16) or (this.fields.u32_at(src: args.src, at: 0) <> 0) or
+            (this.fields.u32_at(src: args.src, at: 4) <> 1) {
+        return false
+    }
+    size = this.fields.u32_at(src: args.src, at: 8) as base.u64
+    kind = this.fields.u32_at(src: args.src, at: 12)
+    header = 8
+    if size == 1 {
+        if length < 24 {
+            return false
+        }
+        size = this.fields.u64_at(src: args.src, at: 16)
+        header = 16
+    } else if size == 0 {
+        return false
+    }
+    if kind == 0x7575_6964 {  // uuid
+        header ~sat+= 16
+        if (length ~sat- 8) < header {
+            return false
+        }
+    }
+    if (size < header) or (size > (length ~sat- 8)) {
+        return false
+    }
+    // No further box: fewer than 8 bytes follow.
+    if ((length ~sat- 8) ~sat- size) >= 8 {
+        return false
+    }
+    if ((size ~sat- header) < 4) or (this.fields.u32_at(src: args.src, at: 8 ~sat+ header) <> 1) {
+        return false
+    }
+    return ((kind == 0x7572_6C20) and ((size ~sat- header) == 4)) or (kind == 0x616C_6973)  // "url ", alis
+}
+
+pub func header_box.self_contained(src: roslice base.u8) base.u32 {
+    if this.self_contained_bool(src: args.src) {
+        return 1
+    }
+    return 0
+}
+
+// ---- Sample entries (8.5.2) and their codec boxes
+
+pub struct entry_fields?(
+        v_start      : base.u64,
+        v_length     : base.u64,
+        v_primaries  : base.u32,
+        v_transfer   : base.u32,
+        v_matrix     : base.u32,
+        v_full_range : base.bool,
+) + (
+        fields : field_reader,
+)
+
+// The span read by esds_config, as offsets into its src.
+pub func entry_fields.start() base.u64 {
+    return this.v_start
+}
+
+pub func entry_fields.length() base.u64 {
+    return this.v_length
+}
+
+pub func entry_fields.primaries() base.u32 {
+    return this.v_primaries
+}
+
+pub func entry_fields.transfer() base.u32 {
+    return this.v_transfer
+}
+
+pub func entry_fields.matrix() base.u32 {
+    return this.v_matrix
+}
+
+pub func entry_fields.full_range() base.u32 {
+    if this.v_full_range {
+        return 1
+    }
+    return 0
+}
+
+pri func entry_fields.byte_at(src: roslice base.u8, at: base.u64) base.u32 {
+    if args.at < args.src.length() {
+        return args.src[args.at] as base.u32
+    }
+    return 0
+}
+
+// A SampleEntry: six reserved bytes and a data reference index of 1.
+pri func entry_fields.entry_ok_bool(src: roslice base.u8) base.bool {
+    return (args.src.length() >= 8) and (this.byte_at(src: args.src, at: 6) == 0) and
+            (this.byte_at(src: args.src, at: 7) == 1)
+}
+
+pub func entry_fields.entry_ok(src: roslice base.u8) base.u32 {
+    if this.entry_ok_bool(src: args.src) {
+        return 1
+    }
+    return 0
+}
+
+// An avcC or hvcC of configuration version 1 and at least 7 or 23 bytes.
+pri func entry_fields.avc_config_ok_bool(src: roslice base.u8, hevc: base.bool) base.bool {
+    var least : base.u64
+
+    least = 7
+    if args.hevc {
+        least = 23
+    }
+    return (args.src.length() >= least) and (this.byte_at(src: args.src, at: 0) == 1)
+}
+
+pub func entry_fields.avc_config_ok(src: roslice base.u8, hevc: base.bool) base.u32 {
+    if this.avc_config_ok_bool(src: args.src, hevc: args.hevc) {
+        return 1
+    }
+    return 0
+}
+
+// An av1C: marker 1, version 1, and a known seq_profile.
+pri func entry_fields.av1c_ok_bool(src: roslice base.u8) base.bool {
+    return (args.src.length() >= 4) and (this.byte_at(src: args.src, at: 0) == 0x81) and
+            ((this.byte_at(src: args.src, at: 1) >> 5) <= 2)
+}
+
+pub func entry_fields.av1c_ok(src: roslice base.u8) base.u32 {
+    if this.av1c_ok_bool(src: args.src) {
+        return 1
+    }
+    return 0
+}
+
+// A version 1 vpcC: profile, level, bit depth, chroma subsampling, range,
+// three colour code points, and no codec initialization data for VP9.
+pri func entry_fields.vpcc_ok_bool(src: roslice base.u8) base.bool {
+    var depth : base.u32
+    var chroma : base.u32
+
+    if (args.src.length() <> 12) or (this.fields.u32_at(src: args.src, at: 0) <> 0x0100_0000) or
+            (this.byte_at(src: args.src, at: 4) > 3) {
+        return false
+    }
+    depth = this.byte_at(src: args.src, at: 6) >> 4
+    chroma = (this.byte_at(src: args.src, at: 6) >> 1) & 7
+    return ((depth == 8) or (depth == 10) or (depth == 12)) and (chroma <= 3) and
+            (this.byte_at(src: args.src, at: 10) == 0) and (this.byte_at(src: args.src, at: 11) == 0)
+}
+
+pub func entry_fields.vpcc_ok(src: roslice base.u8) base.u32 {
+    if this.vpcc_ok_bool(src: args.src) {
+        return 1
+    }
+    return 0
+}
+
+// The colour description of a valid vpcC record (VP Codec ISO Media File
+// Format Binding 2.2.2): colour primaries, transfer characteristics and
+// matrix coefficients (bytes 7 to 9) and the full-range flag (bit 0 of byte
+// 6), read by the same accessors as colour.
+pub func entry_fields.vpcc_colour!(src: roslice base.u8) base.status {
+    if not this.vpcc_ok_bool(src: args.src) {
+        return "#invalid box payload"
+    }
+    this.v_primaries = this.byte_at(src: args.src, at: 7)
+    this.v_transfer = this.byte_at(src: args.src, at: 8)
+    this.v_matrix = this.byte_at(src: args.src, at: 9)
+    this.v_full_range = (this.byte_at(src: args.src, at: 6) & 1) <> 0
+    return ok
+}
+
+// An ISO nclx colr (12.1.5) with its reserved bits clear, or QuickTime's
+// nclc, which carries no range flag. ICC profiles are not read.
+pub func entry_fields.colour!(src: roslice base.u8) base.status {
+    var length : base.u64
+    var kind : base.u32
+
+    length = args.src.length()
+    kind = this.fields.u32_at(src: args.src, at: 0)
+    if not (((length == 11) and (kind == 0x6E63_6C78) and ((this.byte_at(src: args.src, at: 10) & 0x7F) == 0)) or
+            ((length == 10) and (kind == 0x6E63_6C63))) {
+        return "#invalid box payload"
+    }
+    this.v_primaries = this.fields.u32_at(src: args.src, at: 4) >> 16
+    this.v_transfer = this.fields.u32_at(src: args.src, at: 6) >> 16
+    this.v_matrix = (this.fields.u32_at(src: args.src, at: 6) & 0xFFFF)
+    this.v_full_range = (length == 11) and ((this.byte_at(src: args.src, at: 10) & 0x80) <> 0)
+    return ok
+}
+
+// The offset of the child boxes of a sound entry: after the 28 bytes of a
+// version 0 description, or the 44 and 64 of QuickTime's versions 1 and 2.
+// 0 for another version or a short entry.
+pub func entry_fields.sound_children(src: roslice base.u8) base.u64 {
+    var version : base.u32
+    var fields : base.u64
+
+    if args.src.length() < 28 {
+        return 0
+    }
+    version = this.fields.u32_at(src: args.src, at: 8) >> 16
+    if version == 0 {
+        fields = 28
+    } else if version == 1 {
+        fields = 44
+    } else if version == 2 {
+        fields = 64
+    } else {
+        return 0
+    }
+    if args.src.length() < fields {
+        return 0
+    }
+    return fields
+}
+
+// An MPEG-4 descriptor (ISO/IEC 14496-1 8.3.3) of tag at pos, before end:
+// its payload as [start, start + length). The size takes at most four bytes.
+// Returns the payload offset, or 0.
+pri func entry_fields.descriptor!(src: roslice base.u8, pos: base.u64, end: base.u64, tag: base.u32) base.u64 {
+    var at : base.u64
+    var size : base.u64
+    var n : base.u32
+    var byte : base.u32
+
+    at = args.pos
+    if ((args.end ~sat- at) < 2) or (this.byte_at(src: args.src, at: at) <> args.tag) {
+        return 0
+    }
+    at ~sat+= 1
+    while n < 4 {
+        if at >= args.end {
+            return 0
+        }
+        byte = this.byte_at(src: args.src, at: at)
+        at ~sat+= 1
+        size = ((size & 0x1FF_FFFF) << 7) | ((byte & 0x7F) as base.u64)
+        n ~sat+= 1
+        if (byte & 0x80) == 0 {
+            if size > (args.end ~sat- at) {
+                return 0
+            }
+            this.v_length = size
+            return at
+        }
+    }
+    return 0
+}
+
+// The AudioSpecificConfig of an esds (ISO/IEC 14496-14 5.6) of version 0:
+// an ES descriptor whose flags set only streamPriority, holding a decoder
+// configuration descriptor for MPEG-4 audio (object type 0x40) in an audio
+// stream, holding a decoder specific descriptor of at least 2 bytes. Its
+// span is start and length.
+pub func entry_fields.esds_config!(src: roslice base.u8) base.status {
+    var end : base.u64
+    var at : base.u64
+    var es_end : base.u64
+    var decoder_end : base.u64
+
+    this.v_start = 0
+    this.v_length = 0
+    end = args.src.length()
+    if (end < 4) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
+        return "#invalid box payload"
+    }
+    at = this.descriptor!(src: args.src, pos: 4, end: end, tag: 3)
+    if (at == 0) or (this.v_length < 3) {
+        return "#invalid box payload"
+    }
+    es_end = at ~sat+ this.v_length
+    // Dependencies, URLs and OCR need semantics outside a self-contained AAC
+    // track.
+    if (this.byte_at(src: args.src, at: at ~sat+ 2) & 0xE0) <> 0 {
+        return "#invalid box payload"
+    }
+    at = this.descriptor!(src: args.src, pos: at ~sat+ 3, end: es_end, tag: 4)
+    if (at == 0) or (this.v_length < 13) or (this.byte_at(src: args.src, at: at) <> 0x40) or
+            ((this.byte_at(src: args.src, at: at ~sat+ 1) >> 2) <> 5) {
+        return "#invalid box payload"
+    }
+    decoder_end = at ~sat+ this.v_length
+    at = this.descriptor!(src: args.src, pos: at ~sat+ 13, end: decoder_end, tag: 5)
+    if (at == 0) or (this.v_length < 2) {
+        this.v_length = 0
+        return "#invalid box payload"
+    }
+    this.v_start = at
+    return ok
+}
+
+// ---- Apple's gapless tag
+
+// The iTunSMPB item of an iTunes metadata list, in a udta or meta box, as
+// FFmpeg's mov_read_meta, mov_read_ilst and mov_read_custom read it. Its
+// text holds hexadecimal fields, read as sscanf's "%*X %X %X %X": the
+// priming when it lies in (0, 16384), and the remainder when it is positive,
+// with the sample count after it. Each item found sets what it holds.
+pub struct gapless?(
+        v_has_priming   : base.bool,
+        v_priming       : base.u32,
+        v_has_remainder : base.bool,
+        v_remainder     : base.u32,
+        v_samples       : base.u32,
+        hex_pos         : base.u64,
+        hex_value       : base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func gapless.has_priming() base.u32 {
+    if this.v_has_priming {
+        return 1
+    }
+    return 0
+}
+
+pub func gapless.priming() base.u32 {
+    return this.v_priming
+}
+
+pub func gapless.has_remainder() base.u32 {
+    if this.v_has_remainder {
+        return 1
+    }
+    return 0
+}
+
+pub func gapless.remainder() base.u32 {
+    return this.v_remainder
+}
+
+// Two's complement bits of the sample count.
+pub func gapless.samples() base.u32 {
+    return this.v_samples
+}
+
+pri func gapless.byte_at(src: roslice base.u8, at: base.u64) base.u32 {
+    if args.at < args.src.length() {
+        return args.src[args.at] as base.u32
+    }
+    return 0
+}
+
+// The box at pos, before end, read quietly as FFmpeg's mov_read_default
+// does: size 0 runs to the end and size 1 is 64-bit. Returns its end, or 0
+// when it is malformed or fewer than 8 bytes remain. Its payload starts at
+// hex_pos, and hex_value is its type.
+pri func gapless.next_box!(src: roslice base.u8, pos: base.u64, end: base.u64) base.u64 {
+    var left : base.u64
+    var size : base.u64
+    var header : base.u64
+
+    left = args.end ~sat- args.pos
+    if left < 8 {
+        return 0
+    }
+    size = this.fields.u32_at(src: args.src, at: args.pos) as base.u64
+    header = 8
+    if size == 1 {
+        if left < 16 {
+            return 0
+        }
+        size = this.fields.u64_at(src: args.src, at: args.pos ~sat+ 8)
+        header = 16
+    } else if size == 0 {
+        size = left
+    }
+    if (size < header) or (size > left) {
+        return 0
+    }
+    this.hex_value = this.fields.u32_at(src: args.src, at: args.pos ~sat+ 4)
+    this.hex_pos = args.pos ~sat+ header
+    return args.pos ~sat+ size
+}
+
+// A udta box's meta boxes.
+pub func gapless.udta!(src: roslice base.u8) {
+    var pos : base.u64
+    var next : base.u64
+    var end : base.u64
+
+    end = args.src.length()
+    while true {
+        next = this.next_box!(src: args.src, pos: pos, end: end)
+        if next == 0 {
+            break
+        }
+        if this.hex_value == 0x6D65_7461 {  // meta
+            this.meta_at!(src: args.src, start: this.hex_pos, end: next)
+        }
+        pos = next
+    }
+}
+
+// A meta box. FFmpeg's mov_read_meta reads 32-bit words until one says
+// "hdlr", then reads boxes from the one it names, so an ISO FullBox header
+// is skipped.
+pub func gapless.meta!(src: roslice base.u8) {
+    this.meta_at!(src: args.src, start: 0, end: args.src.length())
+}
+
+pri func gapless.meta_at!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var at : base.u64
+    var pos : base.u64
+    var next : base.u64
+    var items : base.u64
+    var items_end : base.u64
+    var item_end : base.u64
+
+    at = args.start
+    while (args.end ~sat- at) > 8 {
+        at ~sat+= 4
+        if (this.fields.u32_at(src: args.src, at: at ~sat- 4) == 0x6864_6C72) and ((at ~sat- args.start) >= 8) {
+            pos = at ~sat- 8
+            while true {
+                next = this.next_box!(src: args.src, pos: pos, end: args.end)
+                if next == 0 {
+                    break
+                }
+                if this.hex_value == 0x696C_7374 {  // ilst
+                    items = this.hex_pos
+                    items_end = next
+                    while true {
+                        item_end = this.next_box!(src: args.src, pos: items, end: items_end)
+                        if item_end == 0 {
+                            break
+                        }
+                        if this.hex_value == 0x2D2D_2D2D {  // ----
+                            this.item!(src: args.src, start: this.hex_pos, end: item_end)
+                        }
+                        items = item_end
+                    }
+                }
+                pos = next
+            }
+            return nothing
+        }
+    }
+}
+
+// A "----" item: up to three children, a mean, a name and a data box, in any
+// order, stopping at any other or a repeat. Names and text end at their
+// first NUL.
+pri func gapless.item!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var p : base.u64
+    var left : base.u64
+    var i : base.u32
+    var size : base.u64
+    var kind : base.u32
+    var mean : base.bool
+    var has_name : base.bool
+    var name : base.u64
+    var name_size : base.u64
+    var has_text : base.bool
+    var text : base.u64
+    var text_end : base.u64
+    var k : base.u64
+    var found : base.u32
+    var samples : base.u32
+    var priming : base.u32
+    var remainder : base.u32
+
+    p = args.start
+    left = args.end ~sat- args.start
+    while (i < 3) and (left > 12) {
+        size = this.fields.u32_at(src: args.src, at: p) as base.u64
+        kind = this.fields.u32_at(src: args.src, at: p ~sat+ 4)
+        if (size < 12) or ((size ~sat- 12) > (left ~sat- 12)) {
+            break
+        }
+        if (kind == 0x6D65_616E) and (not mean) {  // mean
+            mean = true
+        } else if (kind == 0x6E61_6D65) and (not has_name) {  // name
+            has_name = true
+            name = p ~sat+ 12
+            name_size = size ~sat- 12
+        } else if (kind == 0x6461_7461) and ((size ~sat- 12) > 4) and (not has_text) {  // data
+            has_text = true
+            text = p ~sat+ 16
+            text_end = p ~sat+ size
+        } else {
+            break
+        }
+        p ~sat+= size
+        left ~sat-= size
+        i ~sat+= 1
+    }
+    if (not mean) or (not has_name) or (not has_text) or (name_size < 8) {
+        return nothing
+    }
+    // "iTunSMPB", then a NUL if the name is longer.
+    if (this.fields.u32_at(src: args.src, at: name) <> 0x6954_756E) or
+            (this.fields.u32_at(src: args.src, at: name ~sat+ 4) <> 0x534D_5042) {
+        return nothing
+    }
+    if (name_size > 8) and (this.byte_at(src: args.src, at: name ~sat+ 8) <> 0) {
+        return nothing
+    }
+    k = text
+    while k < text_end {
+        if this.byte_at(src: args.src, at: k) == 0 {
+            text_end = k
+            break
+        }
+        k ~sat+= 1
+    }
+    this.hex_pos = text
+    found = this.scan_hex!(src: args.src, end: text_end)
+    if found == 0 {
+        return nothing
+    }
+    found = this.scan_hex!(src: args.src, end: text_end)
+    if found == 0 {
+        return nothing
+    }
+    priming = this.hex_value
+    found = this.scan_hex!(src: args.src, end: text_end)
+    if found == 0 {
+        return nothing
+    }
+    remainder = this.hex_value
+    found = this.scan_hex!(src: args.src, end: text_end)
+    if found == 0 {
+        return nothing
+    }
+    samples = this.hex_value
+    // As signed 32-bit values.
+    if (priming > 0) and (priming < 16384) {
+        this.v_has_priming = true
+        this.v_priming = priming
+    }
+    if (remainder > 0) and (remainder < 0x8000_0000) {
+        this.v_has_remainder = true
+        this.v_remainder = remainder
+        this.v_samples = samples
+    }
+}
+
+pri func gapless.hex_digit(c: base.u32) base.u32 {
+    if (args.c >= 0x30) and (args.c <= 0x39) {
+        return args.c - 0x30
+    } else if (args.c >= 0x61) and (args.c <= 0x66) {
+        return args.c - 0x57
+    } else if (args.c >= 0x41) and (args.c <= 0x46) {
+        return args.c - 0x37
+    }
+    return 16
+}
+
+// One "%X" of sscanf from hex_pos: white space, an optional sign and 0x
+// prefix, then at least one hexadecimal digit. A value beyond 32 bits is
+// refused. Sets hex_value and advances hex_pos.
+pri func gapless.scan_hex!(src: roslice base.u8, end: base.u64) base.u32 {
+    var p : base.u64
+    var c : base.u32
+    var negative : base.bool
+    var v : base.u64
+    var digits : base.u64
+    var d : base.u32
+
+    p = this.hex_pos
+    while p < args.end {
+        c = this.byte_at(src: args.src, at: p)
+        if (c <> 0x20) and ((c < 0x09) or (c > 0x0D)) {
+            break
+        }
+        p ~sat+= 1
+    }
+    if p < args.end {
+        c = this.byte_at(src: args.src, at: p)
+        if (c == 0x2B) or (c == 0x2D) {
+            negative = c == 0x2D
+            p ~sat+= 1
+        }
+    }
+    if ((args.end ~sat- p) >= 3) and (this.byte_at(src: args.src, at: p) == 0x30) {
+        c = this.byte_at(src: args.src, at: p ~sat+ 1)
+        if ((c == 0x78) or (c == 0x58)) and (this.hex_digit(c: this.byte_at(src: args.src, at: p ~sat+ 2)) < 16) {
+            p ~sat+= 2
+        }
+    }
+    digits = p
+    while p < args.end {
+        d = this.hex_digit(c: this.byte_at(src: args.src, at: p))
+        if d >= 16 {
+            break
+        }
+        v = ((v & 0xFFFF_FFFF) << 4) | (d as base.u64)
+        if v > 0xFFFF_FFFF {
+            return 0
+        }
+        p ~sat+= 1
+    }
+    if p == digits {
+        return 0
+    }
+    this.hex_value = (v & 0xFFFF_FFFF) as base.u32
+    if negative {
+        this.hex_value = 0 ~mod- this.hex_value
+    }
+    this.hex_pos = p
+    return 1
+}
+
+// ---- HEIF items (ISO/IEC 23008-12 9, ISO/IEC 14496-12 8.11), read as
+// mov.c reads the pitm, iinf, iloc and ipma of a still image. The host finds
+// the primary item, its type, its single extent and its properties.
+
+pub struct item_reader?(
+        v_type   : base.u32,
+        v_offset : base.u64,
+        v_length : base.u64,
+        v_idat   : base.bool,
+        bad      : base.bool,
+        v_width  : base.u32,
+        v_height : base.u32,
+) + (
+        fields : field_reader,
+)
+
+pub func item_reader.item_type() base.u32 {
+    return this.v_type
+}
+
+// The item's extent, from the file start or, with idat, from the start of
+// the idat payload.
+pub func item_reader.offset() base.u64 {
+    return this.v_offset
+}
+
+pub func item_reader.length() base.u64 {
+    return this.v_length
+}
+
+pub func item_reader.idat() base.u32 {
+    if this.v_idat {
+        return 1
+    }
+    return 0
+}
+
+// ispe (23008-12 6.5.3.2): the image width and height after the FullBox
+// header, which mov_read_ispe reads whatever its version. Returns 1 and sets
+// width and height, or returns 0 and keeps them for a payload under 12 bytes.
+pub func item_reader.ispe!(src: roslice base.u8) base.u32 {
+    if args.src.length() < 12 {
+        return 0
+    }
+    this.v_width = this.fields.u32_at(src: args.src, at: 4)
+    this.v_height = this.fields.u32_at(src: args.src, at: 8)
+    return 1
+}
+
+pub func item_reader.width() base.u32 {
+    return this.v_width
+}
+
+pub func item_reader.height() base.u32 {
+    return this.v_height
+}
+
+// irot (23008-12 6.5.10): the anticlockwise angle in quarter turns, 0 to 3
+// (the low two bits of its byte, as FFmpeg reads it), or 4 for an empty
+// payload, which leaves the angle unchanged.
+pub func item_reader.irot(src: roslice base.u8) base.u32 {
+    if args.src.length() < 1 {
+        return 4
+    }
+    return (args.src[0] & 3) as base.u32
+}
+
+// imir (23008-12 6.5.12): the mirror axis, 0 vertical or 1 horizontal (the
+// low bit of its byte), or 2 for an empty payload, which mirrors nothing.
+pub func item_reader.imir(src: roslice base.u8) base.u32 {
+    if args.src.length() < 1 {
+        return 2
+    }
+    return (args.src[0] & 1) as base.u32
+}
+
+// A big-endian field of 0 to 8 bytes at pos. A field beyond the payload
+// sets bad and reads as 0.
+pri func item_reader.field!(src: roslice base.u8, pos: base.u64, width: base.u32) base.u64 {
+    var s : roslice base.u8
+    var value : base.u64
+    var i : base.u32
+
+    if (args.pos > args.src.length()) or (args.width > 8) {
+        this.bad = true
+        return 0
+    }
+    s = args.src[args.pos ..]
+    if (args.width as base.u64) > s.length() {
+        this.bad = true
+        return 0
+    }
+    while i < args.width {
+        if s.length() < 1 {
+            this.bad = true
+            return 0
+        }
+        value = (value ~mod<< 8) | (s[0] as base.u64)
+        s = s[1 ..]
+        i ~mod+= 1
+    }
+    return value
+}
+
+// pitm (23008-12 9.3.1): FFmpeg reads a 16-bit item ID whatever the version.
+// Returns 0 for a short payload.
+pub func item_reader.primary!(src: roslice base.u8) base.u32 {
+    var value : base.u64
+
+    this.bad = false
+    value = this.field!(src: args.src, pos: 4, width: 2)
+    return (value & 0xFFFF) as base.u32
+}
+
+// iinf (14496-12 8.11.6): sets item_type for the item, from its infe entry
+// of version 2 or 3 (mov_read_infe skips older entries). Other entries are
+// skipped by their box size.
+pub func item_reader.find_type!(src: roslice base.u8, id: base.u32) base.status {
+    var version : base.u64
+    var count : base.u64
+    var pos : base.u64
+    var size : base.u64
+    var entry : base.u64
+    var value : base.u64
+
+    this.bad = false
+    this.v_type = 0
+    version = this.field!(src: args.src, pos: 0, width: 1)
+    if version == 0 {
+        count = this.field!(src: args.src, pos: 4, width: 2)
+        pos = 6
+    } else {
+        count = this.field!(src: args.src, pos: 4, width: 4)
+        pos = 8
+    }
+    while count > 0 {
+        count -= 1
+        size = this.field!(src: args.src, pos: pos, width: 4)
+        if this.bad or (size < 12) or (size > args.src.length()) {
+            return "#invalid box payload"
+        }
+        entry = pos ~sat+ 8
+        version = this.field!(src: args.src, pos: entry, width: 1)
+        if version >= 2 {
+            if version > 2 {
+                value = this.field!(src: args.src, pos: entry ~sat+ 4, width: 4)
+                if value == (args.id as base.u64) {
+                    value = this.field!(src: args.src, pos: entry ~sat+ 10, width: 4)
+                    this.v_type = (value & 0xFFFF_FFFF) as base.u32
+                }
+            } else {
+                value = this.field!(src: args.src, pos: entry ~sat+ 4, width: 2)
+                if value == (args.id as base.u64) {
+                    value = this.field!(src: args.src, pos: entry ~sat+ 8, width: 4)
+                    this.v_type = (value & 0xFFFF_FFFF) as base.u32
+                }
+            }
+        }
+        if this.bad {
+            return "#invalid box payload"
+        }
+        pos ~sat+= size
+    }
+    return ok
+}
+
+// iloc (14496-12 8.11.3) as mov_read_iloc reads it: no index fields, a
+// construction method of 0 (file offset) or 1 (idat), and at most one
+// extent per item. Sets the item's extent; an item without an entry fails.
+pub func item_reader.locate!(src: roslice base.u8, id: base.u32) base.status {
+    var version : base.u64
+    var sizes : base.u64
+    var offset_size : base.u32
+    var length_size : base.u32
+    var base_size : base.u32
+    var count : base.u64
+    var pos : base.u64
+    var item : base.u64
+    var method : base.u64
+    var base_offset : base.u64
+    var extents : base.u64
+    var offset : base.u64
+    var length : base.u64
+    var found : base.bool
+
+    this.bad = false
+    this.v_offset = 0
+    this.v_length = 0
+    this.v_idat = false
+    version = this.field!(src: args.src, pos: 0, width: 1)
+    sizes = this.field!(src: args.src, pos: 4, width: 2)
+    offset_size = ((sizes >> 12) & 15) as base.u32
+    length_size = ((sizes >> 8) & 15) as base.u32
+    base_size = ((sizes >> 4) & 15) as base.u32
+    if (version > 2) or ((version <> 0) and ((sizes & 15) <> 0)) or
+            ((offset_size <> 0) and (offset_size <> 4) and (offset_size <> 8)) or
+            ((length_size <> 0) and (length_size <> 4) and (length_size <> 8)) or
+            ((base_size <> 0) and (base_size <> 4) and (base_size <> 8)) {
+        return "#invalid box payload"
+    }
+    if version < 2 {
+        count = this.field!(src: args.src, pos: 6, width: 2)
+        pos = 8
+    } else {
+        count = this.field!(src: args.src, pos: 6, width: 4)
+        pos = 10
+    }
+    while count > 0 {
+        count -= 1
+        if version < 2 {
+            item = this.field!(src: args.src, pos: pos, width: 2)
+            pos ~sat+= 2
+        } else {
+            item = this.field!(src: args.src, pos: pos, width: 4)
+            pos ~sat+= 4
+        }
+        method = 0
+        if version > 0 {
+            method = this.field!(src: args.src, pos: pos, width: 2)
+            method &= 15
+            pos ~sat+= 2
+        }
+        if method > 1 {
+            return "#invalid box payload"
+        }
+        pos ~sat+= 2
+        base_offset = this.field!(src: args.src, pos: pos, width: base_size)
+        pos ~sat+= base_size as base.u64
+        extents = this.field!(src: args.src, pos: pos, width: 2)
+        pos ~sat+= 2
+        if extents > 1 {
+            return "#invalid box payload"
+        }
+        offset = this.field!(src: args.src, pos: pos, width: offset_size)
+        pos ~sat+= offset_size as base.u64
+        length = this.field!(src: args.src, pos: pos, width: length_size)
+        pos ~sat+= length_size as base.u64
+        if this.bad or (base_offset > 0x7FFF_FFFF_FFFF_FFFF) {
+            return "#invalid box payload"
+        } else if offset > (0x7FFF_FFFF_FFFF_FFFF - base_offset) {
+            return "#invalid box payload"
+        }
+        if item == (args.id as base.u64) {
+            this.v_offset = base_offset ~sat+ offset
+            this.v_length = length
+            this.v_idat = method == 1
+            found = true
+        }
+    }
+    if not found {
+        return "#invalid box payload"
+    }
+    return ok
+}
+
+// ipma (23008-12 9.3.3): the property index (from 1) of the item's
+// association number n (from 0), or 0 when it has fewer. Every index must
+// name one of the count properties of ipco, as mov_read_iprp requires.
+pub func item_reader.association!(src: roslice base.u8, id: base.u32, n: base.u32, properties: base.u32) base.u32 {
+    var version : base.u64
+    var wide : base.bool
+    var count : base.u64
+    var pos : base.u64
+    var item : base.u64
+    var associations : base.u64
+    var index : base.u64
+    var k : base.u64
+    var result : base.u32
+    var value : base.u64
+
+    this.bad = false
+    version = this.field!(src: args.src, pos: 0, width: 1)
+    value = this.field!(src: args.src, pos: 3, width: 1)
+    wide = (value & 1) <> 0
+    count = this.field!(src: args.src, pos: 4, width: 4)
+    pos = 8
+    while count > 0 {
+        count -= 1
+        if version <> 0 {
+            item = this.field!(src: args.src, pos: pos, width: 4)
+            pos ~sat+= 4
+        } else {
+            item = this.field!(src: args.src, pos: pos, width: 2)
+            pos ~sat+= 2
+        }
+        associations = this.field!(src: args.src, pos: pos, width: 1)
+        pos ~sat+= 1
+        k = 0
+        while k < associations {
+            if wide {
+                index = this.field!(src: args.src, pos: pos, width: 2)
+                index &= 0x7FFF
+                pos ~sat+= 2
+            } else {
+                index = this.field!(src: args.src, pos: pos, width: 1)
+                index &= 0x7F
+                pos ~sat+= 1
+            }
+            if this.bad or (index == 0) or (index > (args.properties as base.u64)) {
+                return 0
+            }
+            if (item == (args.id as base.u64)) and (k == (args.n as base.u64)) and (result == 0) {
+                result = (index & 0x7FFF) as base.u32
+            }
+            k ~mod+= 1
+        }
+    }
+    return result
+}

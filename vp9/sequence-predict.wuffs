@@ -1,0 +1,677 @@
+// VP9 draft v0.7 §8.5.2 inter prediction for a same-size reference.
+pub status "#unsupported sequence motion vector"
+
+// reference and dst hold distinct caller-owned frames in the same padded
+// I420 layout. A motion vector is in units of 1/8 luma sample. The same
+// vector covers half that displacement for 4:2:0 chroma.
+pri func lossy_decoder.predict_inter_block!(reference: roslice base.u8, dst: slice base.u8,
+        mv_row: base.i32, mv_col: base.i32, filter: base.u32, average: base.bool) base.status {
+    var status : base.status
+    status = this.predict_inter!(reference: args.reference, dst: args.dst,
+            mv_row: args.mv_row, mv_col: args.mv_col, filter: args.filter,
+            mv_rows: nullptr, mv_cols: nullptr, average: args.average)
+    return status
+}
+
+// The four row-major entries describe the 4×4 luma blocks of one MI.
+// The 4×4 chroma blocks use the signed rounded average of all four.
+pri func lossy_decoder.predict_inter_split!(reference: roslice base.u8, dst: slice base.u8,
+        mv_rows: ptr array[4] base.i32, mv_cols: ptr array[4] base.i32, filter: base.u32, average: base.bool) base.status {
+    var status : base.status
+    status = this.predict_inter!(reference: args.reference, dst: args.dst,
+            mv_row: 0, mv_col: 0, filter: args.filter,
+            mv_rows: args.mv_rows, mv_cols: args.mv_cols, average: args.average)
+    return status
+}
+
+pri func lossy_decoder.predict_inter!(reference: roslice base.u8, dst: slice base.u8,
+        mv_row: base.i32, mv_col: base.i32, filter: base.u32,
+        mv_rows: nptr array[4] base.i32, mv_cols: nptr array[4] base.i32, average: base.bool) base.status {
+    var luma   : base.u64
+    var cb_end : base.u64
+    var cr_end : base.u64
+    var y_ref  : roslice base.u8
+    var cb_ref : roslice base.u8
+    var cr_ref : roslice base.u8
+    var y_dst  : slice base.u8
+    var cb_dst : slice base.u8
+    var cr_dst : slice base.u8
+    var filter : base.u32[..= 3]
+    var sub    : base.u32
+    var mv_row : base.i32
+    var mv_col : base.i32
+    var status : base.status
+    var r_luma : base.u64
+    var r_cb   : base.u64
+    var r_cr   : base.u64
+
+    if args.filter > 3 {
+        return "#unsupported sequence motion vector"
+    }
+    filter = args.filter
+
+    luma = this.luma_len()
+    cb_end = luma + this.chroma_len()
+    cr_end = cb_end + this.chroma_len()
+    // libvpx: "Reference frame has invalid dimensions".
+    if ((this.active_ref == 1) and (this.ref_scaled[0] == 2)) or
+            ((this.active_ref == 2) and (this.ref_scaled[1] == 2)) or
+            ((this.active_ref == 3) and (this.ref_scaled[2] == 2)) {
+        return "#unsupported inter picture layout"
+    }
+    r_luma = luma
+    r_cb = cb_end
+    r_cr = cr_end
+    if this.scaled_reference_active() {
+        r_luma = this.scaled_reference_luma_len()
+        r_cb = r_luma ~sat+ this.scaled_reference_chroma_len()
+        r_cr = r_cb ~sat+ this.scaled_reference_chroma_len()
+    }
+    if (luma > cb_end) or (cb_end > cr_end) or (r_luma > r_cb) or (r_cb > r_cr) or
+            (r_luma > args.reference.length()) or (r_cb > args.reference.length()) or
+            (r_cr > args.reference.length()) or (luma > args.dst.length()) or
+            (cb_end > args.dst.length()) or (cr_end > args.dst.length()) {
+        return base."#bad argument"
+    }
+    y_ref = args.reference[.. r_luma]
+    cb_ref = args.reference[r_luma .. r_cb]
+    cr_ref = args.reference[r_cb .. r_cr]
+    y_dst = args.dst[.. luma]
+    cb_dst = args.dst[luma .. cb_end]
+    cr_dst = args.dst[cb_end .. cr_end]
+    mv_row = args.mv_row
+    mv_col = args.mv_col
+    if (args.mv_rows <> nullptr) and (args.mv_cols <> nullptr) {
+        if this.block_size >= 3 {
+            return base."#bad argument"
+        }
+        while sub < 4,
+                inv args.mv_rows <> nullptr,
+                inv args.mv_cols <> nullptr, {
+            status = this.predict_inter_plane!(reference: y_ref, dst: y_dst,
+                    ss_x: 0, ss_y: 0, mv_row: args.mv_rows[sub], mv_col: args.mv_cols[sub],
+                    filter: filter, subblock: sub, average: args.average)
+            if not status.is_ok() {
+                return status
+            }
+            sub += 1
+        }
+        // libvpx average_split_mvs: each 4x4 chroma block of the 8x8 area
+        // averages the luma vectors it covers. For 4:2:2 the second block
+        // uses luma blocks 1 and 2, as libvpx does.
+        sub = 0
+        while sub < 4,
+                inv args.mv_rows <> nullptr,
+                inv args.mv_cols <> nullptr, {
+            if this.sub_x <> 0 {
+                if this.sub_y <> 0 {
+                    if sub > 0 {
+                        break
+                    }
+                    mv_row = this.average_split_motion(vectors: args.mv_rows)
+                    mv_col = this.average_split_motion(vectors: args.mv_cols)
+                } else {
+                    if sub > 1 {
+                        break
+                    }
+                    mv_row = this.average_two(a: args.mv_rows[sub], b: args.mv_rows[sub + 1])
+                    mv_col = this.average_two(a: args.mv_cols[sub], b: args.mv_cols[sub + 1])
+                }
+            } else if this.sub_y <> 0 {
+                if sub > 1 {
+                    break
+                }
+                mv_row = this.average_two(a: args.mv_rows[sub], b: args.mv_rows[sub + 2])
+                mv_col = this.average_two(a: args.mv_cols[sub], b: args.mv_cols[sub + 2])
+            } else {
+                mv_row = args.mv_rows[sub]
+                mv_col = args.mv_cols[sub]
+            }
+            status = this.predict_inter_plane!(reference: cb_ref, dst: cb_dst,
+                    ss_x: this.sub_x, ss_y: this.sub_y, mv_row: mv_row, mv_col: mv_col, filter: filter,
+                    subblock: sub, average: args.average)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.predict_inter_plane!(reference: cr_ref, dst: cr_dst,
+                    ss_x: this.sub_x, ss_y: this.sub_y, mv_row: mv_row, mv_col: mv_col, filter: filter,
+                    subblock: sub, average: args.average)
+            if not status.is_ok() {
+                return status
+            }
+            sub += 1
+        }
+        return ok
+    }
+    status = this.predict_inter_plane!(reference: y_ref, dst: y_dst,
+            ss_x: 0, ss_y: 0, mv_row: mv_row, mv_col: mv_col, filter: filter, subblock: 4, average: args.average)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.predict_inter_plane!(reference: cb_ref, dst: cb_dst,
+            ss_x: this.sub_x, ss_y: this.sub_y, mv_row: mv_row, mv_col: mv_col, filter: filter,
+            subblock: 4, average: args.average)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.predict_inter_plane!(reference: cr_ref, dst: cr_dst,
+            ss_x: this.sub_x, ss_y: this.sub_y, mv_row: mv_row, mv_col: mv_col, filter: filter,
+            subblock: 4, average: args.average)
+    return status
+}
+
+// libvpx round_mv_comp_q2: the signed sum of two vectors halved, rounding
+// half away from zero.
+pri func lossy_decoder.average_two(a: base.i32, b: base.i32) base.i32 {
+    var sum : base.i64
+    sum = (args.a as base.i64) + (args.b as base.i64)
+    if sum <= -1 {
+        return (0 - (((((0 - sum) as base.u64) + 1) >> 1) as base.i64)) as base.i32
+    }
+    return ((((sum as base.u64) + 1) >> 1) as base.i32)
+}
+
+pri func lossy_decoder.average_split_motion(vectors: nptr array[4] base.i32) base.i32 {
+    var sum : base.i64
+    if args.vectors == nullptr {
+        return 0
+    }
+    sum = (args.vectors[0] as base.i64) + (args.vectors[1] as base.i64) +
+            (args.vectors[2] as base.i64) + (args.vectors[3] as base.i64)
+    if sum <= -1 {
+        return (0 - (((((0 - sum) as base.u64) + 2) >> 2) as base.i64)) as base.i32
+    }
+    return ((((sum as base.u64) + 2) >> 2) as base.i32)
+}
+
+pri func lossy_decoder.predict_inter_plane!(reference: roslice base.u8, dst: slice base.u8,
+        ss_x: base.u32[..= 1], ss_y: base.u32[..= 1], mv_row: base.i32, mv_col: base.i32,
+        filter: base.u32[..= 3], subblock: base.u32[..= 4], average: base.bool) base.status {
+    var stride       : base.u32[..= 8192]
+    var width        : base.u32[..= 8192]
+    var height       : base.u32[..= 8192]
+    var last_col     : base.u32[..= 8191]
+    var last_row     : base.u32[..= 8191]
+    var block_width  : base.u32[..= 64]
+    var block_height : base.u32[..= 64]
+    var x            : base.u32[..= 8188]
+    var y            : base.u32[..= 8188]
+    var row          : base.u32[..= 64]
+    var col          : base.u32[..= 64]
+    var read_row     : base.u32[..= 8192]
+    var read_col     : base.u32[..= 8192]
+    var read_base    : base.u64[..= 134_217728]
+    var write_base   : base.u64[..= 134_217728]
+    var read_pos     : base.u64
+    var write_pos    : base.u64
+    var row_q4       : base.u64[..= 8589_934592]
+    var col_q4       : base.u64[..= 8589_934592]
+    var row_shift    : base.i64[-268_435456 ..= 268_435456]
+    var col_shift    : base.i64[-268_435456 ..= 268_435456]
+    var row_phase    : base.u32[..= 15]
+    var col_phase    : base.u32[..= 15]
+    var source_x     : base.i64[-268_500000 ..= 268_500000]
+    var source_y     : base.i64[-268_500000 ..= 268_500000]
+    var status       : base.status
+    var value        : base.u8
+
+    if this.scaled_reference_active() {
+        block_width = VP9_BLOCK_WIDTH4[this.block_size] * 4
+        block_height = VP9_BLOCK_HEIGHT4[this.block_size] * 4
+        if block_width < 8 {
+            block_width = 8
+        }
+        if block_height < 8 {
+            block_height = 8
+        }
+        block_width >>= args.ss_x
+        block_height >>= args.ss_y
+        if args.subblock < 4 {
+            // As below: sub-8x8 4x4 blocks in raster order of the plane's grid.
+            if block_width >= 8 {
+                status = this.predict_scaled_plane!(reference: args.reference, dst: args.dst,
+                        ss_x: args.ss_x, ss_y: args.ss_y, mv_row: args.mv_row, mv_col: args.mv_col,
+                        filter: args.filter, x_off: (args.subblock & 1) * 4, y_off: ((args.subblock >> 1) & 1) * 4,
+                        w: 4, h: 4, plane_w: block_width, plane_h: block_height, average: args.average)
+            } else {
+                status = this.predict_scaled_plane!(reference: args.reference, dst: args.dst,
+                        ss_x: args.ss_x, ss_y: args.ss_y, mv_row: args.mv_row, mv_col: args.mv_col,
+                        filter: args.filter, x_off: 0, y_off: (args.subblock & 1) * 4,
+                        w: 4, h: 4, plane_w: block_width, plane_h: block_height, average: args.average)
+            }
+            return status
+        }
+        status = this.predict_scaled_plane!(reference: args.reference, dst: args.dst,
+                ss_x: args.ss_x, ss_y: args.ss_y, mv_row: args.mv_row, mv_col: args.mv_col,
+                filter: args.filter, x_off: 0, y_off: 0,
+                w: block_width, h: block_height, plane_w: block_width, plane_h: block_height, average: args.average)
+        return status
+    }
+    if this.sample_shift <> 0 {
+        status = this.predict_inter_plane_high!(reference: args.reference, dst: args.dst,
+                ss_x: args.ss_x, ss_y: args.ss_y, mv_row: args.mv_row, mv_col: args.mv_col,
+                filter: args.filter, subblock: args.subblock, average: args.average)
+        return status
+    }
+    stride = this.row_stride >> args.ss_x
+    width = this.coded_width
+    height = this.coded_height
+    if args.ss_x <> 0 {
+        width = (width + 1) >> 1
+    }
+    if args.ss_y <> 0 {
+        height = (height + 1) >> 1
+    }
+    x = (this.mi_col * 8) >> args.ss_x
+    y = (this.mi_row * 8) >> args.ss_y
+    block_width = VP9_BLOCK_WIDTH4[this.block_size] * 4
+    block_height = VP9_BLOCK_HEIGHT4[this.block_size] * 4
+    if block_width < 8 {
+        block_width = 8
+    }
+    if block_height < 8 {
+        block_height = 8
+    }
+    block_width >>= args.ss_x
+    block_height >>= args.ss_y
+    if args.subblock < 4 {
+        // Sub-8x8 4x4 blocks in raster order of the plane's 4x4 grid.
+        if block_width >= 8 {
+            x += (args.subblock & 1) * 4
+            y += ((args.subblock >> 1) & 1) * 4
+        } else {
+            y += (args.subblock & 1) * 4
+        }
+        block_width = 4
+        block_height = 4
+    }
+    if (width == 0) or (height == 0) or ((x + block_width) > stride) or
+            ((y + block_height) > (this.padded_height >> args.ss_y)) {
+        return base."#bad argument"
+    }
+    last_col = width - 1
+    last_row = height - 1
+    row_q4 = this.biased_motion_q4(mv: args.mv_row, subsampling: args.ss_y)
+    col_q4 = this.biased_motion_q4(mv: args.mv_col, subsampling: args.ss_x)
+    row_shift = ((row_q4 >> 4) as base.i64) - (0x1000_0000 as base.i64)
+    col_shift = ((col_q4 >> 4) as base.i64) - (0x1000_0000 as base.i64)
+    row_phase = (row_q4 & 15) as base.u32
+    col_phase = (col_q4 & 15) as base.u32
+    if (row_phase | col_phase) <> 0 {
+        status = this.predict_fractional_plane!(reference: args.reference, dst: args.dst,
+                stride: stride, x: x, y: y, last_col: last_col, last_row: last_row,
+                width: block_width, height: block_height, row_shift: row_shift,
+                col_shift: col_shift, row_phase: row_phase, col_phase: col_phase,
+                filter: args.filter, average: args.average)
+        return status
+    }
+
+    source_x = (x as base.i64) + col_shift
+    source_y = (y as base.i64) + row_shift
+    if (source_x >= 0) and (source_y >= 0) and
+            ((source_x + (block_width as base.i64)) <= (width as base.i64)) and
+            ((source_y + (block_height as base.i64)) <= (height as base.i64)) {
+        status = this.copy_prediction_rows!(reference: args.reference, dst: args.dst,
+                reference_x: this.motion_edge(position: source_x, last: last_col),
+                reference_y: this.motion_edge(position: source_y, last: last_row),
+                stride: stride, x: x, y: y, width: block_width, height: block_height,
+                average: args.average)
+        return status
+    }
+
+    while (row < block_height) and (row < 64) {
+        read_row = this.motion_edge(position: ((y + row) as base.i64) + row_shift,
+                last: last_row)
+        read_base = (read_row as base.u64) * (stride as base.u64)
+        write_base = (((y + row) as base.u64) * (stride as base.u64)) + (x as base.u64)
+        col = 0
+        while (col < block_width) and (col < 64),
+                inv row < 64, {
+            read_col = this.motion_edge(position: ((x + col) as base.i64) + col_shift,
+                    last: last_col)
+            read_pos = read_base + (read_col as base.u64)
+            write_pos = write_base + (col as base.u64)
+            if (read_pos >= args.reference.length()) or (write_pos >= args.dst.length()) {
+                return base."#bad argument"
+            }
+            value = args.reference[read_pos]
+            if args.average {
+                value = this.average_prediction(first: args.dst[write_pos], second: value)
+            }
+            args.dst[write_pos] = value
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.copy_prediction_rows!(reference: roslice base.u8, dst: slice base.u8,
+        reference_x: base.u32[..= 8191], reference_y: base.u32[..= 8191], stride: base.u32[..= 8192],
+        x: base.u32[..= 8188], y: base.u32[..= 8188], width: base.u32[..= 64],
+        height: base.u32[..= 64], average: base.bool) base.status {
+    var row       : base.u32
+    var read_pos  : base.u64
+    var write_pos : base.u64
+    var status    : base.status
+
+    while (row < args.height) and (row < 64) {
+        read_pos = (((args.reference_y + row) as base.u64) * (args.stride as base.u64)) +
+                (args.reference_x as base.u64)
+        write_pos = (((args.y + row) as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)
+        if (read_pos > args.reference.length()) or (write_pos > args.dst.length()) {
+            return base."#bad argument"
+        }
+        status = this.copy_prediction_row!(dst: args.dst[write_pos ..], src: args.reference[read_pos ..],
+                width: args.width, average: args.average)
+        if not status.is_ok() {
+            return status
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.copy_prediction_row!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32[..= 64], average: base.bool) base.status {
+    var n   : base.u64[..= 64]
+    var i   : base.u64[..= 64]
+    var end : base.u64[..= 64]
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var a   : base.u64
+    var b   : base.u64
+
+    n = args.width as base.u64
+    if (n > args.dst.length()) or (n > args.src.length()) {
+        return base."#bad argument"
+    }
+    if not args.average {
+        args.dst.copy_from_slice!(s: args.src[.. n])
+        return ok
+    }
+    end = (n >> 3) << 3
+    while (i < end) and (i < 57) {
+        if (i > args.src.length()) or (i > args.dst.length()) {
+            return base."#bad argument"
+        }
+        src = args.src[i ..]
+        dst = args.dst[i ..]
+        if (src.length() < 8) or (dst.length() < 8) {
+            return base."#bad argument"
+        }
+        a = src.peek_u64le()
+        b = dst.peek_u64le()
+        // Per-byte ceil((a + b) / 2), with no borrow between byte lanes.
+        dst.poke_u64le!(a: (a | b) ~mod- (((a ^ b) >> 1) & 0x7F7F_7F7F_7F7F_7F7F))
+        i += 8
+    }
+    while (i < n) and (i < 64) {
+        if (i >= args.src.length()) or (i >= args.dst.length()) {
+            return base."#bad argument"
+        }
+        args.dst[i] = this.average_prediction(first: args.dst[i], second: args.src[i])
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.motion_edge(position: base.i64, last: base.u32[..= 8191]) base.u32[..= 8191] {
+    var position : base.u64
+    if args.position <= -1 {
+        return 0
+    }
+    position = args.position as base.u64
+    return position.min(no_more_than: args.last as base.u64) as base.u32
+}
+
+// Bias by a multiple of 16 so an unsigned shift computes floor division
+// even for a negative motion vector. The low four bits are the phase.
+pri func lossy_decoder.biased_motion_q4(mv: base.i32, subsampling: base.u32[..= 1]) base.u64[..= 8589_934592] {
+    var scale : base.i64
+    scale = ((2 as base.u32) >> args.subsampling) as base.i64
+    return (((args.mv as base.i64) * scale) + (4294_967296 as base.i64)) as base.u64
+}
+
+// The horizontal pass clips to 8 bits before the vertical pass. Extend
+// each reference edge by repeating the nearest visible sample.
+pri func lossy_decoder.predict_fractional_plane!(
+        reference: roslice base.u8, dst: slice base.u8, stride: base.u32[..= 8192],
+        x: base.u32[..= 8188], y: base.u32[..= 8188],
+        last_col: base.u32[..= 8191], last_row: base.u32[..= 8191],
+        width: base.u32[..= 64], height: base.u32[..= 64],
+        row_shift: base.i64[-268_435456 ..= 268_435456],
+        col_shift: base.i64[-268_435456 ..= 268_435456],
+        row_phase: base.u32[..= 15], col_phase: base.u32[..= 15],
+        filter: base.u32[..= 3], average: base.bool) base.status {
+    var horizontal : array[71] array[64] base.u8
+    var edge_row   : array[71] base.u8
+    var weights_x  : array[8] base.u32
+    var weights_y  : array[8] base.u32
+    var row        : base.u32
+    var col        : base.u32
+    var tap        : base.u32
+    var top        : base.u32[..= 3]
+    var rows       : base.u32[..= 71]
+    var span       : base.u32[..= 71]
+    var source_x   : base.i64[-268_500000 ..= 268_500000]
+    var interior_x : base.bool
+    var read_row   : base.u32[..= 8191]
+    var read_col   : base.u32[..= 8191]
+    var read_base  : base.u64[..= 67_108864]
+    var write_base : base.u64[..= 134_217728]
+    var offset     : base.u64
+    var input      : roslice base.u8
+    var output     : slice base.u8
+    var average    : base.bool
+    var status     : base.status
+
+    rows = args.height
+    if args.row_phase <> 0 {
+        rows += 7
+        top = 3
+    }
+    span = args.width
+    source_x = (args.x as base.i64) + args.col_shift
+    if args.col_phase <> 0 {
+        span += 7
+        source_x -= 3
+    }
+    while tap < 8 {
+        weights_x[tap] = this.motion_weight(filter: args.filter, phase: args.col_phase, tap: tap)
+        weights_y[tap] = this.motion_weight(filter: args.filter, phase: args.row_phase, tap: tap)
+        tap += 1
+    }
+    interior_x = (source_x >= 0) and ((source_x + (span as base.i64)) <= ((args.last_col as base.i64) + 1))
+
+    while (row < rows) and (row < 71) {
+        read_row = this.motion_edge(
+                position: (((args.y + row) as base.i64) + args.row_shift) - (top as base.i64),
+                last: args.last_row)
+        read_base = (read_row as base.u64) * (args.stride as base.u64)
+        if interior_x {
+            read_col = this.motion_edge(position: source_x, last: args.last_col)
+            offset = read_base + (read_col as base.u64)
+            if offset > args.reference.length() {
+                return base."#bad argument"
+            }
+            input = args.reference[offset ..]
+        } else {
+            // Build this row's border extension only once, including all
+            // samples the horizontal tap windows will share.
+            col = 0
+            while (col < span) and (col < 71),
+                    inv row < 71, {
+                read_col = this.motion_edge(position: source_x + (col as base.i64), last: args.last_col)
+                offset = read_base + (read_col as base.u64)
+                if offset >= args.reference.length() {
+                    return base."#bad argument"
+                }
+                edge_row[col] = args.reference[offset]
+                col += 1
+            }
+            input = edge_row[..]
+        }
+        output = horizontal[row][..]
+        if args.row_phase == 0 {
+            write_base = (((args.y + row) as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)
+            if write_base > args.dst.length() {
+                return base."#bad argument"
+            }
+            output = args.dst[write_base ..]
+            average = args.average
+        }
+        if args.col_phase == 0 {
+            status = this.copy_prediction_row!(dst: output, src: input, width: args.width, average: average)
+        } else {
+            status = this.filter_prediction_row!(dst: output, src: input, width: args.width, average: average,
+                    weights: weights_x[..] as ptr array[8] base.u32)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        row += 1
+    }
+    if args.row_phase == 0 {
+        return ok
+    }
+
+    write_base = ((args.y as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)
+    if write_base > args.dst.length() {
+        return base."#bad argument"
+    }
+    status = this.filter_prediction_columns!(dst: args.dst[write_base ..], stride: args.stride,
+            horizontal: horizontal[..] as ptr array[71] array[64] base.u8,
+            width: args.width, height: args.height, average: args.average,
+            weights: weights_y[..] as ptr array[8] base.u32)
+    return status
+}
+
+pri func lossy_decoder.filter_prediction_columns!(dst: slice base.u8, stride: base.u32[..= 8192],
+        horizontal: ptr array[71] array[64] base.u8, width: base.u32[..= 64], height: base.u32[..= 64],
+        average: base.bool, weights: ptr array[8] base.u32) base.status,
+        choosy,
+{
+    var status : base.status
+    status = this.filter_prediction_columns_portable!(dst: args.dst, stride: args.stride,
+            horizontal: args.horizontal, width: args.width, height: args.height, average: args.average,
+            weights: args.weights)
+    return status
+}
+
+pri func lossy_decoder.filter_prediction_columns_portable!(dst: slice base.u8, stride: base.u32[..= 8192],
+        horizontal: ptr array[71] array[64] base.u8, width: base.u32[..= 64], height: base.u32[..= 64],
+        average: base.bool, weights: ptr array[8] base.u32) base.status {
+    var row        : base.u32
+    var col        : base.u32
+    var write_base : base.u64[..= 524288]
+    var offset     : base.u64
+    var pixels     : base.u64
+    var value      : base.u8
+
+    while (row < args.height) and (row < 64) {
+        write_base = (row as base.u64) * (args.stride as base.u64)
+        col = 0
+        while (col < args.width) and (col < 64),
+                inv row < 64, {
+            pixels = (args.horizontal[row][col] as base.u64) |
+                    ((args.horizontal[row + 1][col] as base.u64) << 8) |
+                    ((args.horizontal[row + 2][col] as base.u64) << 16) |
+                    ((args.horizontal[row + 3][col] as base.u64) << 24) |
+                    ((args.horizontal[row + 4][col] as base.u64) << 32) |
+                    ((args.horizontal[row + 5][col] as base.u64) << 40) |
+                    ((args.horizontal[row + 6][col] as base.u64) << 48) |
+                    ((args.horizontal[row + 7][col] as base.u64) << 56)
+            value = this.filter_motion_samples(pixels: pixels, weights: args.weights)
+            offset = write_base + (col as base.u64)
+            if offset >= args.dst.length() {
+                return base."#bad argument"
+            }
+            if args.average {
+                value = this.average_prediction(first: args.dst[offset], second: value)
+            }
+            args.dst[offset] = value
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.filter_prediction_row!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32[..= 64], average: base.bool, weights: ptr array[8] base.u32) base.status,
+        choosy,
+{
+    var status : base.status
+    status = this.filter_prediction_row_portable!(dst: args.dst, src: args.src, width: args.width,
+            average: args.average, weights: args.weights)
+    return status
+}
+
+pri func lossy_decoder.configure_motion_prediction!() {
+    choose filter_prediction_row = [filter_prediction_row_x86_sse42]
+    choose filter_prediction_columns = [filter_prediction_columns_x86_sse42]
+}
+
+pri func lossy_decoder.filter_prediction_row_portable!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32[..= 64], average: base.bool, weights: ptr array[8] base.u32) base.status {
+    var n      : base.u64[..= 64]
+    var col    : base.u64
+    var window : roslice base.u8
+    var value  : base.u8
+
+    n = args.width as base.u64
+    if (n > args.dst.length()) or ((n + 7) > args.src.length()) {
+        return base."#bad argument"
+    }
+    while col < n {
+        if (col >= args.dst.length()) or (col > args.src.length()) {
+            return base."#bad argument"
+        }
+        window = args.src[col ..]
+        if window.length() < 8 {
+            return base."#bad argument"
+        }
+        value = this.filter_motion_samples(pixels: window.peek_u64le(), weights: args.weights)
+        if args.average {
+            value = this.average_prediction(first: args.dst[col], second: value)
+        }
+        args.dst[col] = value
+        col ~sat+= 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.filter_motion_samples(pixels: base.u64, weights: ptr array[8] base.u32) base.u8 {
+    var sum : base.u32
+
+    sum = ((args.pixels & 255) as base.u32) ~mod* args.weights[0]
+    sum ~mod+= (((args.pixels >> 8) & 255) as base.u32) ~mod* args.weights[1]
+    sum ~mod+= (((args.pixels >> 16) & 255) as base.u32) ~mod* args.weights[2]
+    sum ~mod+= (((args.pixels >> 24) & 255) as base.u32) ~mod* args.weights[3]
+    sum ~mod+= (((args.pixels >> 32) & 255) as base.u32) ~mod* args.weights[4]
+    sum ~mod+= (((args.pixels >> 40) & 255) as base.u32) ~mod* args.weights[5]
+    sum ~mod+= (((args.pixels >> 48) & 255) as base.u32) ~mod* args.weights[6]
+    sum ~mod+= ((args.pixels >> 56) as base.u32) ~mod* args.weights[7]
+    return this.motion_clip(sum: sum)
+}
+
+pri func lossy_decoder.average_prediction(first: base.u8, second: base.u8) base.u8 {
+    return (((args.first as base.u32) + (args.second as base.u32) + 1) >> 1) as base.u8
+}
+
+pri func lossy_decoder.motion_weight(filter: base.u32[..= 3], phase: base.u32[..= 15], tap: base.u32[..= 7]) base.u32 {
+    var biased : base.u32
+    biased = (((VP9_SUBPEL_TAPS[args.filter][args.phase][args.tap] as base.i32) + 32) as base.u32)
+    return biased ~mod- 32
+}
+
+pri func lossy_decoder.motion_clip(sum: base.u32) base.u8 {
+    var rounded : base.u32
+    rounded = args.sum ~mod+ 64
+    if (rounded >> 31) <> 0 {
+        return 0
+    }
+    rounded >>= 7
+    return rounded.min(no_more_than: 255) as base.u8
+}

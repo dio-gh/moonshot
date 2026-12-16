@@ -1,0 +1,411 @@
+// RFC 9639 §§8.2 and 9. A call decodes one bounded, complete FLAC frame.
+// The storage API is planar, right-justified two's complement in little-endian 64-bit cells.
+
+pri const FRAME_RATE : roarray[16] base.u32 = [
+    0, 88200, 176400, 192000, 8000, 16000, 22050, 24000,
+    32000, 44100, 48000, 96000, 0, 0, 0, 0,
+]
+pri const FRAME_DEPTH : roarray[8] base.u32 = [0, 8, 12, 0, 16, 20, 24, 32]
+
+pub struct decoder?(
+    config_rate     : base.u32,
+    config_channels : base.u32,
+    config_depth    : base.u32,
+    config_max_block: base.u32,
+    config_min_block: base.u32,
+    config_samples  : base.u64,
+    frame_bytes     : base.u64,
+    frame_samples   : base.u32,
+    frame_rate      : base.u32,
+    frame_channels  : base.u32,
+    frame_depth     : base.u32,
+    frame_number    : base.u64,
+    variable_block  : base.u32,
+    lenient_crc     : base.u32,
+    follow_format   : base.u32,
+    crc_matched     : base.u32,
+) + (
+    bits   : bit_reader,
+    coeffs : array[32] base.u64,
+    // The 32 samples before the one being predicted, index i at i & 31 and
+    // again at (i & 31) + 32, so that they lie in order from (i & 31).
+    history : array[64] base.u64,
+    // coeffs reversed: the coefficient of sample i - 1 - k at 31 - k.
+    reversed : array[32] base.u64,
+)
+
+pub func decoder.config_sample_rate() base.u32 {
+    return this.config_rate
+}
+pub func decoder.config_channel_count() base.u32 {
+    return this.config_channels
+}
+pub func decoder.config_bit_depth() base.u32 {
+    return this.config_depth
+}
+pub func decoder.config_max_block_size() base.u32 {
+    return this.config_max_block
+}
+pub func decoder.config_min_block_size() base.u32 {
+    return this.config_min_block
+}
+pub func decoder.config_total_samples() base.u64 {
+    return this.config_samples
+}
+pub func decoder.frame_size() base.u64 {
+    return this.frame_bytes
+}
+pub func decoder.samples_per_channel() base.u32 {
+    return this.frame_samples
+}
+pub func decoder.sample_rate() base.u32 {
+    return this.frame_rate
+}
+pub func decoder.channel_count() base.u32 {
+    return this.frame_channels
+}
+pub func decoder.bit_depth() base.u32 {
+    return this.frame_depth
+}
+pub func decoder.coded_number() base.u64 {
+    return this.frame_number
+}
+pub func decoder.variable_blocking() base.u32 {
+    return this.variable_block
+}
+
+// 1 when the last decoded frame's CRC-16 footer matched. Only a lenient
+// decoder (set_options!) returns frames whose footer does not match.
+pub func decoder.frame_checksum_matched() base.u32 {
+    return this.crc_matched
+}
+
+// lenient_checksum <> 0: a frame whose only fault is its CRC-16 footer still
+// decodes, as FFmpeg's decoder ignores the footer. Every other check holds.
+// format_changes <> 0: frames may change the sample rate and channel count
+// from STREAMINFO's (RFC 9639 section 9), as FFmpeg's decoder follows them.
+// The bit depth and the maximum block size still bind, as in FFmpeg.
+pub func decoder.set_options!(lenient_checksum: base.u32, format_changes: base.u32) {
+    this.lenient_crc = args.lenient_checksum
+    this.follow_format = args.format_changes
+}
+
+// Configure from exactly the 34-byte STREAMINFO payload. Native fLaC and
+// Matroska CodecPrivate both put it immediately after an eight-byte prefix.
+pub func decoder.configure!(src: roslice base.u8) base.status {
+    var raw : base.u64
+    var low : base.u32
+    var high : base.u32
+    var low_bytes : base.u32
+    var high_bytes : base.u32
+    var rate : base.u32
+    var channels : base.u32
+    var depth : base.u32
+    var samples : base.u64
+    if args.src.length() <> 34 {
+        return "#invalid FLAC data"
+    }
+    this.bits.offset = 0
+    this.bits.short = 0
+    raw = this.bits.read!(src: args.src, width: 16)
+    low = (raw & 65535) as base.u32
+    raw = this.bits.read!(src: args.src, width: 16)
+    high = (raw & 65535) as base.u32
+    raw = this.bits.read!(src: args.src, width: 24)
+    low_bytes = (raw & 0xFF_FFFF) as base.u32
+    raw = this.bits.read!(src: args.src, width: 24)
+    high_bytes = (raw & 0xFF_FFFF) as base.u32
+    raw = this.bits.read!(src: args.src, width: 20)
+    rate = (raw & 0xF_FFFF) as base.u32
+    raw = this.bits.read!(src: args.src, width: 3)
+    channels = ((raw & 7) as base.u32) + 1
+    raw = this.bits.read!(src: args.src, width: 5)
+    depth = ((raw & 31) as base.u32) + 1
+    samples = this.bits.read!(src: args.src, width: 36)
+    if (this.bits.short <> 0) or (low < 16) or (high < low) or
+            ((low_bytes <> 0) and (high_bytes <> 0) and (high_bytes < low_bytes)) or
+            (depth < 4) or (rate == 0) {
+        return "#invalid FLAC data"
+    }
+    this.config_rate = rate
+    this.config_channels = channels
+    this.config_depth = depth
+    this.config_max_block = high
+    this.config_min_block = low
+    this.config_samples = samples
+    return ok
+}
+
+// Configure from the start of a Matroska A_FLAC CodecPrivate or a native
+// stream: the fLaC signature, then a STREAMINFO metadata block header with
+// its 34-byte length, then the STREAMINFO payload (RFC 9639 sections 8.1,
+// 8.2 and 10.2). Later metadata blocks are not read. src may be longer.
+pub func decoder.configure_codec_private!(src: roslice base.u8) base.status {
+    var prefix : roslice base.u8
+    var result : base.status
+    if args.src.length() < 42 {
+        return "#invalid FLAC data"
+    }
+    prefix = args.src[.. 42]
+    if (prefix[0] <> 'f') or (prefix[1] <> 'L') or (prefix[2] <> 'a') or (prefix[3] <> 'C') or
+            ((prefix[4] & 0x7F) <> 0) or (prefix[5] <> 0) or (prefix[6] <> 0) or (prefix[7] <> 34) {
+        return "#invalid FLAC data"
+    }
+    result = this.configure!(src: prefix[8 ..])
+    return result
+}
+
+pri func decoder.sample_fits(value: base.u64, width: base.u32[1 ..= 33]) base.bool {
+    var util : base.utility
+    var shift : base.u32[..= 63]
+    shift = (64 - args.width) & 63
+    return args.value == util.sign_extend_rshift_u64(
+            a: args.value ~mod* ((1 as base.u64) << shift), n: shift)
+}
+
+pri func decoder.get_sample(src: roslice base.u8, index: base.u64) base.u64 {
+    var offset : base.u64
+    var tail : roslice base.u8
+    if args.index >= (args.src.length() >> 3) {
+        return 0
+    }
+    offset = args.index ~mod* 8
+    if offset > args.src.length() {
+        return 0
+    }
+    tail = args.src[offset ..]
+    if tail.length() < 8 {
+        return 0
+    }
+    return tail.peek_u64le()
+}
+
+pri func decoder.put_sample!(dst: slice base.u8, index: base.u64, value: base.u64) {
+    var offset : base.u64
+    var tail : slice base.u8
+    if args.index < (args.dst.length() >> 3) {
+        offset = args.index ~mod* 8
+        if offset <= args.dst.length() {
+            tail = args.dst[offset ..]
+            if tail.length() >= 8 {
+                tail.poke_u64le!(a: args.value)
+            }
+        }
+    }
+}
+
+// The frame may be followed by more bytes. Check frame_size() after success
+// to require exactly one packet. Workspace contents are valid on success.
+// A caller can use configuration when header fields defer to STREAMINFO.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var raw : base.u64
+    var flags : base.u64
+    var block_code : base.u32[..= 15]
+    var rate_code : base.u32[..= 15]
+    var depth_code : base.u32[..= 7]
+    var layout : base.u32[..= 15]
+    var channels : base.u32[..= 8]
+    var depth : base.u32[..= 32]
+    var width : base.u32[..= 33]
+    var value : base.u32
+    var block : base.u32[..= 65535]
+    var rate : base.u32
+    var number : base.u64
+    var bytes : base.u64
+    var n : base.u64
+    var planar_length : base.u64
+    var ch : base.u32
+    var remaining : slice base.u8
+    var result : base.status
+    this.frame_bytes = 0
+    this.bits.offset = 0
+    this.bits.short = 0
+    if args.src.length() < 6 {
+        return "#truncated FLAC data"
+    }
+    flags = this.bits.read!(src: args.src, width: 16)
+    if (flags & 0xFFFE) <> 0xFFF8 {
+        return "#invalid FLAC data"
+    }
+    raw = this.bits.read!(src: args.src, width: 4)
+    block_code = (raw & 15) as base.u32
+    raw = this.bits.read!(src: args.src, width: 4)
+    rate_code = (raw & 15) as base.u32
+    raw = this.bits.read!(src: args.src, width: 4)
+    layout = (raw & 15) as base.u32
+    raw = this.bits.read!(src: args.src, width: 3)
+    depth_code = (raw & 7) as base.u32
+    raw = this.bits.read!(src: args.src, width: 1)
+    if raw <> 0 {
+        return "#invalid FLAC data"
+    }
+    number = this.bits.number!(src: args.src)
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if (number >= 0x10_0000_0000) or (((flags & 1) == 0) and (number >= 0x8000_0000)) or
+            (block_code == 0) or (rate_code == 15) or (layout > 10) or (depth_code == 3) {
+        return "#invalid FLAC data"
+    }
+    if layout <= 7 {
+        channels = (layout & 7) + 1
+    } else {
+        channels = 2
+    }
+    value = FRAME_DEPTH[depth_code]
+    if depth_code == 0 {
+        value = this.config_depth
+    }
+    if (value < 4) or (value > 32) {
+        return "#invalid FLAC data"
+    }
+    depth = value
+    if block_code == 1 {
+        value = 192
+    } else if block_code <= 5 {
+        value = (576 as base.u32) << ((block_code ~mod- 2) & 3)
+    } else if block_code == 6 {
+        raw = this.bits.read!(src: args.src, width: 8)
+        value = ((raw & 255) as base.u32) + 1
+    } else if block_code == 7 {
+        raw = this.bits.read!(src: args.src, width: 16)
+        value = ((raw & 65535) as base.u32) + 1
+    } else {
+        value = (256 as base.u32) << (block_code & 7)
+    }
+    if value > 65535 {
+        return "#invalid FLAC data"
+    }
+    block = value
+    rate = FRAME_RATE[rate_code]
+    if rate_code == 0 {
+        rate = this.config_rate
+    } else if rate_code == 12 {
+        raw = this.bits.read!(src: args.src, width: 8)
+        rate = ((raw & 255) as base.u32) * 1000
+    } else if rate_code == 13 {
+        raw = this.bits.read!(src: args.src, width: 16)
+        rate = (raw & 65535) as base.u32
+    } else if rate_code == 14 {
+        raw = this.bits.read!(src: args.src, width: 16)
+        rate = ((raw & 65535) as base.u32) * 10
+    }
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if (rate == 0) or ((this.config_rate <> 0) and
+            ((depth <> this.config_depth) or (block > this.config_max_block) or
+             ((this.follow_format == 0) and
+              ((rate <> this.config_rate) or (channels <> this.config_channels))))) {
+        return "#invalid FLAC data"
+    }
+    n = this.bits.read!(src: args.src, width: 8)
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    bytes = this.bits.offset >> 3
+    if bytes > args.src.length() {
+        return "#truncated FLAC data"
+    }
+    if this.crc8(src: args.src[.. bytes]) <> 0 {
+        return "#invalid FLAC checksum"
+    }
+    n = ((block as base.u64) * (channels as base.u64)) * 8
+    if n > args.dst.length() {
+        return "#insufficient FLAC workspace"
+    }
+    remaining = args.dst[.. n]
+    planar_length = (block as base.u64) * 8
+    while (ch < channels) and (planar_length <= remaining.length()) {
+        width = depth
+        if ((layout == 8) and (ch == 1)) or ((layout == 9) and (ch == 0)) or
+                ((layout == 10) and (ch == 1)) {
+            width = depth + 1
+        }
+        if width == 0 {
+            return "#invalid FLAC data"
+        }
+        result = this.subframe!(src: args.src, dst: remaining[.. planar_length], width: width)
+        if not result.is_ok() {
+            return result
+        }
+        remaining = remaining[planar_length ..]
+        ch ~sat+= 1
+    }
+    if (ch <> channels) or (remaining.length() <> 0) {
+        return "#invalid FLAC data"
+    }
+    n = this.bits.read!(src: args.src, width: ((8 - (this.bits.offset & 7)) & 7) as base.u32)
+    if n <> 0 {
+        return "#invalid FLAC data"
+    }
+    n = this.bits.read!(src: args.src, width: 16)
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    bytes = this.bits.offset >> 3
+    if bytes > args.src.length() {
+        return "#truncated FLAC data"
+    }
+    this.crc_matched = 1
+    if this.crc16(src: args.src[.. bytes]) <> 0 {
+        if this.lenient_crc == 0 {
+            return "#invalid FLAC checksum"
+        }
+        this.crc_matched = 0
+    }
+    if layout >= 8 {
+        if depth == 0 {
+            return "#invalid FLAC data"
+        }
+        result = this.decorrelate!(dst: args.dst, block: block, layout: layout, depth: depth)
+        if not result.is_ok() {
+            return result
+        }
+    }
+    this.frame_bytes = bytes
+    this.frame_samples = block
+    this.frame_rate = rate
+    this.frame_depth = depth
+    this.frame_channels = channels
+    this.frame_number = number
+    this.variable_block = (flags & 1) as base.u32
+    return ok
+}
+
+pri func decoder.decorrelate!(dst: slice base.u8, block: base.u32[..= 65535],
+                              layout: base.u32, depth: base.u32[1 ..= 32]) base.status {
+    var i : base.u64
+    var j : base.u64
+    var a : base.u64
+    var b : base.u64
+    var left : base.u64
+    var right : base.u64
+    var util : base.utility
+    while i < (args.block as base.u64) {
+        j = i ~mod+ (args.block as base.u64)
+        if (i >= (args.dst.length() >> 3)) or (j >= (args.dst.length() >> 3)) {
+            return "#insufficient FLAC workspace"
+        }
+        a = this.get_sample(src: args.dst, index: i)
+        b = this.get_sample(src: args.dst, index: j)
+        if args.layout == 8 {
+            left = a
+            right = a ~mod- b
+        } else if args.layout == 9 {
+            left = a ~mod+ b
+            right = b
+        } else {
+            left = a ~mod+ util.sign_extend_rshift_u64(a: b ~mod+ 1, n: 1)
+            right = a ~mod- util.sign_extend_rshift_u64(a: b, n: 1)
+        }
+        if not this.sample_fits(value: left, width: args.depth) or
+                not this.sample_fits(value: right, width: args.depth) {
+            return "#invalid FLAC data"
+        }
+        this.put_sample!(dst: args.dst, index: i, value: left)
+        this.put_sample!(dst: args.dst, index: j, value: right)
+        i ~sat+= 1
+    }
+    return ok
+}

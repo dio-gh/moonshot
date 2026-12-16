@@ -1,0 +1,146 @@
+#ifndef MOONSHOT_VIDEO_PLAY_H
+#define MOONSHOT_VIDEO_PLAY_H
+
+#include "vp9play.h"
+#if defined(WUFFS_VIEWER_AV1) || defined(WUFFS_AV1_EXTRACT)
+#include "av1-play.h"
+#define VIEWER_HAS_AV1 1
+#endif
+#ifdef WUFFS_VIEWER_AVC
+#include "avc-play.h"
+#endif
+
+#ifdef WUFFS_VIEWER_AV1
+// The index owns a typed decoder index. The reverse cache is local to
+// one decoder worker and is discarded on any change of media generation.
+struct video_index;
+typedef struct {
+  struct vp9_reverse_cache* vp9;
+  struct av1_reverse_cache* av1;
+#ifdef WUFFS_VIEWER_AVC
+  struct avc_reverse_cache* avc;
+#endif
+} video_reverse_cache;
+
+bool video_reverse_cache_active(const video_reverse_cache* cache);
+void video_reverse_cache_clear(video_reverse_cache* cache);
+bool video_index_is_av1(const struct video_index* index);
+// A short ASCII description of the indexed track, such as its codec.
+bool video_index_describe(const struct video_index* index, char* text, size_t capacity);
+enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
+    vp9_play_continue live, void* context, const char** detail);
+enum vp9_video_result video_scan_video(FILE* source, struct vp9_video_timing* timing,
+    vp9_play_continue live, void* context, const char** detail);
+enum vp9_video_result video_count_video(FILE* source, uint64_t* count,
+    vp9_play_continue live, void* context, const char** detail);
+void video_index_retain(struct video_index* index);
+void video_index_release(struct video_index* index);
+bool video_index_timing(const struct video_index* index, struct vp9_video_timing* timing);
+bool video_index_frame_interval(const struct video_index* index, uint64_t frame,
+    int64_t* pts, int64_t* end);
+// Find an actual shown keyframe strictly on the requested side of current_frame.
+bool video_index_adjacent_keyframe(const struct video_index* index,
+    uint64_t current_frame, bool next, uint64_t* frame);
+bool video_index_frame_at_time(const struct video_index* index, int64_t pts, uint64_t* frame);
+// Seeking by time before the index exists (avc_play_seek_time). NULL when
+// the file has no exact time seek; the index then serves every seek.
+struct video_seek_table;
+struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live, void* context);
+void video_seek_retain(struct video_seek_table* table);
+void video_seek_release(struct video_seek_table* table);
+// The first picture's time, and the end time (INT64_MIN when unknown).
+void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, int64_t* end_pts);
+// Before the index, the Cues are the keyframe table: the time of the nearest
+// Cue point strictly after (next) or before pts, for a seek by time there.
+bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts, bool next,
+                             int64_t* time_ns);
+// Shows the pictures an indexed run shows from the picture at time_ns, numbered
+// from number_base.
+enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
+    const struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
+    void* context, const char** detail);
+// Where the index restarts for the picture at time_ns (viewer_seek_info).
+bool video_index_restart_offset(const struct video_index* index, int64_t time_ns,
+                                uint64_t* offset);
+// H.264: whether a long-term frame may be held at the index's restart for
+// the picture at time_ns, so that a strict check from there does not count
+// and the index restarts further back. Scans slice headers (the file
+// session keeps what it scanned). False when not answered.
+bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
+                              bool* held);
+enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
+    const struct video_index* index, uint64_t first, video_reverse_cache* cache,
+    vp9_play_display display, vp9_play_continue live, void* context, const char** detail);
+enum vp9_video_result video_webm_seek_for_reverse(FILE* source, unsigned threads,
+    struct video_index* index, uint64_t first, video_reverse_cache* cache,
+    vp9_play_display display, vp9_play_continue live, void* context, const char** detail);
+enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
+    const struct video_index* index, uint64_t first, bool loop, video_reverse_cache* cache,
+    vp9_play_display display, vp9_play_continue live, void* context, const char** detail);
+#else
+// The standalone decoder checks also exercise this exact UI and renderer.
+#ifdef WUFFS_AV1_EXTRACT
+#define VIDEO_BACKEND(name) av1_##name
+#else
+#define VIDEO_BACKEND(name) vp9_##name
+#endif
+#define video_index VIDEO_BACKEND(play_index)
+typedef struct VIDEO_BACKEND(reverse_cache)* video_reverse_cache;
+#define video_reverse_cache_clear VIDEO_BACKEND(reverse_cache_clear)
+#define video_build_index VIDEO_BACKEND(play_build_index)
+#define video_scan_video VIDEO_BACKEND(play_scan_video)
+#define video_count_video VIDEO_BACKEND(play_count_video)
+#define video_index_retain VIDEO_BACKEND(play_index_retain)
+#define video_index_release VIDEO_BACKEND(play_index_release)
+#define video_index_timing VIDEO_BACKEND(play_index_timing)
+#define video_index_frame_interval VIDEO_BACKEND(play_index_frame_interval)
+#define video_index_adjacent_keyframe VIDEO_BACKEND(play_index_adjacent_keyframe)
+#define video_index_frame_at_time VIDEO_BACKEND(play_index_frame_at_time)
+#define video_webm_remember VIDEO_BACKEND(play_webm_remember)
+#define video_webm_seek_for_reverse VIDEO_BACKEND(play_webm_seek_for_reverse)
+#define video_webm_reverse_cached VIDEO_BACKEND(play_webm_reverse_cached)
+static inline bool video_reverse_cache_active(const video_reverse_cache* cache) {
+  return *cache != NULL;
+}
+struct video_seek_table;
+static inline struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live,
+                                                          void* context) {
+  (void)source, (void)live, (void)context;
+  return NULL;
+}
+static inline void video_seek_retain(struct video_seek_table* table) { (void)table; }
+static inline void video_seek_release(struct video_seek_table* table) { (void)table; }
+static inline bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts,
+                                           bool next, int64_t* time_ns) {
+  (void)table, (void)pts, (void)next, (void)time_ns;
+  return false;
+}
+static inline void video_seek_span(const struct video_seek_table* table, int64_t* first_pts,
+                                   int64_t* end_pts) {
+  (void)table;
+  *first_pts = 0;
+  *end_pts = INT64_MIN;
+}
+struct viewer_seek_info;
+static inline enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
+    const struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
+    void* context, const char** detail) {
+  (void)info;
+  (void)source, (void)threads, (void)table, (void)time_ns, (void)number_base, (void)display;
+  (void)live, (void)context;
+  *detail = "This build has no seek table.";
+  return VP9_VIDEO_ERROR;
+}
+static inline bool video_index_is_av1(const struct video_index* index) {
+  (void)index;
+#ifdef WUFFS_AV1_EXTRACT
+  return true;
+#else
+  return false;
+#endif
+}
+#endif
+
+#endif

@@ -1,0 +1,86 @@
+// Each 4x2 group uses the same seven inputs. Arrange the taps in pairs
+// so four multiply-adds evaluate all eight dependent outputs in parallel.
+pri func filter_intra_block.tap_pair(mode: base.u32[..= 4], output: base.u32[..= 7],
+        pair: base.u32[..= 3]) base.u32 {
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+
+    a = (((FILTER_INTRA_TAPS[args.mode][args.output][args.pair * 2] as base.i64) + 65536) & 65535) as base.u32
+    if args.pair < 3 {
+        b = (((FILTER_INTRA_TAPS[args.mode][args.output][(args.pair * 2) + 1] as base.i64) + 65536) & 65535) as base.u32
+    }
+    return a | (b << 16)
+}
+
+pri func filter_intra_block.run_x86_avx2!(width: base.u32[..= 32], height: base.u32[..= 32],
+        mode: base.u32[..= 4], byte_shift: base.u32[..= 1]) base.status,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var u : base.x86_sse42_utility
+    var taps : array[4] base.x86_m256i
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var c : base.x86_m256i
+    var d : base.x86_m256i
+    var sum : base.x86_m256i
+    var pixels : base.x86_m128i
+    var limit : base.x86_m128i
+    var i : base.u32[..= 4]
+    var x : base.u32
+    var y : base.u32
+    var source : base.u64[..= 1018]
+
+    while i < 4 {
+        taps[i] = util.make_m256i_multiple_u32(
+                a00: this.tap_pair(mode: args.mode, output: 0, pair: i),
+                a01: this.tap_pair(mode: args.mode, output: 1, pair: i),
+                a02: this.tap_pair(mode: args.mode, output: 2, pair: i),
+                a03: this.tap_pair(mode: args.mode, output: 3, pair: i),
+                a04: this.tap_pair(mode: args.mode, output: 4, pair: i),
+                a05: this.tap_pair(mode: args.mode, output: 5, pair: i),
+                a06: this.tap_pair(mode: args.mode, output: 6, pair: i),
+                a07: this.tap_pair(mode: args.mode, output: 7, pair: i))
+        i += 1
+    }
+    limit = u.make_m128i_repeat_u16(a: ((256 as base.u16) << (2 * args.byte_shift)) - 1)
+    if this.twelve {
+        limit = u.make_m128i_repeat_u16(a: 4095)
+    }
+    while y < args.height {
+        x = 0
+        while x < args.width {
+            // The final 4x2 group starts at (28, 30) or earlier.
+            // Its bottom right sample is at most 33*30 + 28 + 70 = 1088.
+            source = ((33 * (y & 30)) + (x & 28)) as base.u64
+            a = util.make_m256i_repeat_u32(a: (this.samples[source] as base.u32) |
+                    ((this.samples[source + 1] as base.u32) << 16))
+            b = util.make_m256i_repeat_u32(a: (this.samples[source + 2] as base.u32) |
+                    ((this.samples[source + 3] as base.u32) << 16))
+            c = util.make_m256i_repeat_u32(a: (this.samples[source + 4] as base.u32) |
+                    ((this.samples[source + 33] as base.u32) << 16))
+            d = util.make_m256i_repeat_u32(a: this.samples[source + 66] as base.u32)
+            // Every input is an edge or previously clipped prediction,
+            // so its signed 16-bit representation is exact through 12 bits.
+            a = a._mm256_madd_epi16(b: taps[0])
+            b = b._mm256_madd_epi16(b: taps[1])
+            c = c._mm256_madd_epi16(b: taps[2])
+            d = d._mm256_madd_epi16(b: taps[3])
+            sum = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+            sum = sum._mm256_add_epi32(b: util.make_m256i_repeat_u32(a: 8))._mm256_srai_epi32(imm8: 4)
+            sum = sum._mm256_packs_epi32(b: sum)._mm256_permute4x64_epi64(imm8: 0xD8)
+            pixels = sum._mm256_castsi256_si128()._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit)
+            this.samples[source + 34] = pixels._mm_extract_epi16(imm8: 0)
+            this.samples[source + 35] = pixels._mm_extract_epi16(imm8: 1)
+            this.samples[source + 36] = pixels._mm_extract_epi16(imm8: 2)
+            this.samples[source + 37] = pixels._mm_extract_epi16(imm8: 3)
+            this.samples[source + 67] = pixels._mm_extract_epi16(imm8: 4)
+            this.samples[source + 68] = pixels._mm_extract_epi16(imm8: 5)
+            this.samples[source + 69] = pixels._mm_extract_epi16(imm8: 6)
+            this.samples[source + 70] = pixels._mm_extract_epi16(imm8: 7)
+            x ~sat+= 4
+        }
+        y ~sat+= 2
+    }
+    return ok
+}

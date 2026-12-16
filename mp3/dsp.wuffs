@@ -1,0 +1,296 @@
+// Layer III stereo processing, reordering, antialiasing, the hybrid IMDCT
+// and the synthesis filter, in FFmpeg's fixed-point arithmetic
+// (compute_stereo, reorder_block, compute_antialias, compute_imdct,
+// imdct36, imdct12, dct32 and apply_window).
+
+// FFmpeg's FIXR(0.70710678118654752440) and FIXHR constants.
+pri const MP3_ISQRT2 : base.u32 = 5931642
+// COS0_0 .. COS0_15, COS1_0 .. COS1_7, COS2_0 .. COS2_3, COS3_0, COS3_1, COS4_0.
+pri const MP3_DCT_COS : roarray[32] base.u32 = [
+    0x4013C251, 0x40B345BD, 0x41FA2D6D, 0x43F93421, 0x46CC1BC4, 0x4A9D9CF0, 0x4FAE3711, 0x56601EA7,
+    0x5F4CF6EB, 0x6B6FCF26, 0x7C7D1DB3, 0x4AD81A97, 0x5EFC8D96, 0x41D95790, 0x6D0B20CF, 0x518522FB,
+    0x404F4672, 0x42E13C10, 0x48919F44, 0x52CB0E63, 0x64E2402E, 0x43E224A9, 0x6E3C92C1, 0x519E4E04,
+    0x4140FB46, 0x4CF8DE88, 0x73326BBF, 0x52036742, 0x4545E9EF, 0x539EBA45, 0x5A82799A, 0x00000000,
+]
+
+// imdct36's C1 .. C8 (cos(i pi / 18) / 2 in Q32).
+pri const MP3_IMDCT_C : roarray[8] base.u32 = [
+    0x7E0E2E32, 0x7847D909, 0x6ED9EBA1, 0x620DBE8B, 0x5246DD49, 0x40000000, 0x2BC750E9, 0x163A1A7E,
+]
+
+pri const MP3_ICOS36 : roarray[16] base.u32 = [
+    0x00403E96, 0x004241F7, 0x00469DBE, 0x004E212C, 0x005A827A, 0x006F94A2, 0x00976FD9, 0x00F746EA,
+    0x02DE5151, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+]
+
+pri const MP3_ICOS36H : roarray[8] base.u32 = [
+    0x403E958F, 0x4241F706, 0x469DBE6B, 0x4E212BBE, 0x5A82799A, 0x6F94A1DE, 0x4BB7EC62, 0x7BA3751D,
+]
+
+// imdct12's C3 .. C6.
+pri const MP3_IMDCT12_C : roarray[4] base.u32 = [
+    0x6ED9EBA1, 0x5A82799A, 0x4241F706, 0x7BA3751D,
+]
+
+// --------------------------------------------------------------- Stereo
+
+pri func decoder.ms_line!(a: base.u32, b: base.u32) {
+    var t0 : base.u32
+    var t1 : base.u32
+
+    t0 = this.hybrid[args.a & 2047]
+    t1 = this.hybrid[args.b & 2047]
+    this.hybrid[args.a & 2047] = this.mull23(a: t0 ~mod+ t1, b: MP3_ISQRT2)
+    this.hybrid[args.b & 2047] = this.mull23(a: t0 ~mod- t1, b: MP3_ISQRT2)
+}
+
+pri func decoder.is_line!(a: base.u32, b: base.u32, v1: base.u32, v2: base.u32) {
+    var t0 : base.u32
+
+    t0 = this.hybrid[args.a & 2047]
+    this.hybrid[args.a & 2047] = this.mull23(a: t0, b: args.v1)
+    this.hybrid[args.b & 2047] = this.mull23(a: t0, b: args.v2)
+}
+
+// Whether channel 1's lines [at, at + len) are all zero.
+pri func decoder.zero_band(at: base.u32, len: base.u32) base.bool {
+    var j : base.u32
+
+    while j < args.len {
+        if this.hybrid[(1024 ~mod+ ((args.at ~mod+ j) & 1023)) & 2047] <> 0 {
+            return false
+        }
+        j ~mod+= 1
+    }
+    return true
+}
+
+// The intensity ratio for sf into tmp[8] and tmp[9]; false when sf has none.
+pri func decoder.is_ratio!(sf: base.u32) base.bool {
+    var lsf_table : base.u32
+
+    if this.lsf == 0 {
+        if args.sf >= 7 {
+            return false
+        }
+        this.tmp[8] = MP3_IS_TABLE[args.sf & 15]
+        this.tmp[9] = MP3_IS_TABLE[(16 ~mod+ (args.sf & 15)) & 31]
+        return true
+    }
+    if args.sf >= 16 {
+        return false
+    }
+    // LSF frames have one granule, so channel 1's side info is at 2.
+    lsf_table = (this.scalefac_compress[2] & 1) * 32
+    this.tmp[8] = MP3_IS_TABLE_LSF[(lsf_table ~mod+ (args.sf & 15)) & 63]
+    this.tmp[9] = MP3_IS_TABLE_LSF[((lsf_table ~mod+ 16) ~mod+ (args.sf & 15)) & 63]
+    return true
+}
+
+pri func decoder.compute_stereo!(gr: base.u32) {
+    var g1 : base.u32
+    var tab : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var l : base.u32
+    var len : base.u32
+    var sf : base.u32
+    var do_ms : base.bool
+    var found0 : base.bool
+    var found1 : base.bool
+    var found2 : base.bool
+    var found : base.bool
+    var non_zero_found : base.bool
+    var ratio : base.bool
+
+    g1 = (2 ~mod+ args.gr) & 3
+    if (this.mode_ext & 1) <> 0 {
+        tab = 576
+        k = ((((13 ~mod- this.short_start[g1 & 3]) ~mod* 3) ~mod+ this.long_end[g1 & 3]) ~mod- 3)
+        i = 12
+        while (i >= this.short_start[g1 & 3]) and (i < 13) {
+            if i <> 11 {
+                k ~mod-= 3
+            }
+            len = MP3_BAND_SIZE_SHORT[((this.sri ~mod* 13) ~mod+ i) & 127] as base.u32
+            l = 3
+            while l > 0 {
+                l ~mod-= 1
+                tab ~mod-= len
+                do_ms = true
+                found = found0
+                if l == 1 {
+                    found = found1
+                } else if l == 2 {
+                    found = found2
+                }
+                if not found {
+                    if not this.zero_band(at: tab, len: len) {
+                        if l == 0 {
+                            found0 = true
+                        } else if l == 1 {
+                            found1 = true
+                        } else {
+                            found2 = true
+                        }
+                    } else {
+                        sf = this.scale_factors[((g1 ~mod* 64) ~mod+ ((k ~mod+ l) & 63)) & 255]
+                        ratio = this.is_ratio!(sf: sf)
+                        if ratio {
+                            j = 0
+                            while j < len {
+                                this.is_line!(a: (tab ~mod+ j) & 1023, b: 1024 ~mod+ ((tab ~mod+ j) & 1023),
+                                        v1: this.tmp[8], v2: this.tmp[9])
+                                j ~mod+= 1
+                            }
+                            do_ms = false
+                        }
+                    }
+                }
+                if do_ms and ((this.mode_ext & 2) <> 0) {
+                    j = 0
+                    while j < len {
+                        this.ms_line!(a: (tab ~mod+ j) & 1023, b: 1024 ~mod+ ((tab ~mod+ j) & 1023))
+                        j ~mod+= 1
+                    }
+                }
+            }
+            if i == 0 {
+                break
+            }
+            i ~mod-= 1
+        }
+        non_zero_found = found0 or found1 or found2
+        i = this.long_end[g1 & 3]
+        while (i > 0) and (i <= 22) {
+            i ~mod-= 1
+            len = MP3_BAND_SIZE_LONG[((this.sri ~mod* 22) ~mod+ i) & 255] as base.u32
+            tab ~mod-= len
+            do_ms = true
+            if not non_zero_found {
+                if not this.zero_band(at: tab, len: len) {
+                    non_zero_found = true
+                } else {
+                    k = i
+                    if i == 21 {
+                        k = 20
+                    }
+                    sf = this.scale_factors[((g1 ~mod* 64) ~mod+ k) & 255]
+                    ratio = this.is_ratio!(sf: sf)
+                    if ratio {
+                        j = 0
+                        while j < len {
+                            this.is_line!(a: (tab ~mod+ j) & 1023, b: 1024 ~mod+ ((tab ~mod+ j) & 1023),
+                                    v1: this.tmp[8], v2: this.tmp[9])
+                            j ~mod+= 1
+                        }
+                        do_ms = false
+                    }
+                }
+            }
+            if do_ms and ((this.mode_ext & 2) <> 0) {
+                j = 0
+                while j < len {
+                    this.ms_line!(a: (tab ~mod+ j) & 1023, b: 1024 ~mod+ ((tab ~mod+ j) & 1023))
+                    j ~mod+= 1
+                }
+            }
+        }
+    } else if (this.mode_ext & 2) <> 0 {
+        i = 0
+        while i < 576 {
+            j = this.hybrid[i]
+            k = this.hybrid[(1024 ~mod+ i) & 2047]
+            this.hybrid[i] = j ~mod+ k
+            this.hybrid[(1024 ~mod+ i) & 2047] = j ~mod- k
+            i ~mod+= 1
+        }
+    }
+}
+
+// --------------------------------------------------------------- Reorder
+
+pri func decoder.reorder_block!(ch: base.u32, gi: base.u32) {
+    var h : base.u32
+    var cur : base.u32
+    var i : base.u32
+    var j : base.u32
+    var len : base.u32
+    var at : base.u32
+
+    if this.block_type[args.gi & 3] <> 2 {
+        return nothing
+    }
+    h = (args.ch & 1) ~mod* 1024
+    cur = 0
+    if this.switch_point[args.gi & 3] <> 0 {
+        cur = 36
+        if this.sri == 8 {
+            cur = 72
+        }
+    }
+    i = this.short_start[args.gi & 3]
+    while i < 13 {
+        len = MP3_BAND_SIZE_SHORT[((this.sri ~mod* 13) ~mod+ i) & 127] as base.u32
+        at = 0
+        j = 0
+        while j < len {
+            this.scratch[at & 255] = this.hybrid[(h ~mod+ ((cur ~mod+ j) & 1023)) & 2047]
+            this.scratch[(at ~mod+ 1) & 255] =
+                    this.hybrid[(h ~mod+ (((cur ~mod+ len) ~mod+ j) & 1023)) & 2047]
+            this.scratch[(at ~mod+ 2) & 255] =
+                    this.hybrid[(h ~mod+ (((cur ~mod+ (2 ~mod* len)) ~mod+ j) & 1023)) & 2047]
+            at ~mod+= 3
+            j ~mod+= 1
+        }
+        j = 0
+        while j < (3 ~mod* len) {
+            this.hybrid[(h ~mod+ ((cur ~mod+ j) & 1023)) & 2047] = this.scratch[j & 255]
+            j ~mod+= 1
+        }
+        cur ~mod+= 3 ~mod* len
+        i ~mod+= 1
+    }
+}
+
+// --------------------------------------------------------------- Antialias
+
+pri func decoder.compute_antialias!(ch: base.u32, gi: base.u32) {
+    var h : base.u32
+    var n : base.u32
+    var cur : base.u32
+    var j : base.u32
+    var t0 : base.u32
+    var t1 : base.u32
+    var t2 : base.u32
+    var c0 : base.u32
+    var c2 : base.u32
+    var c3 : base.u32
+
+    h = (args.ch & 1) ~mod* 1024
+    n = 31
+    if this.block_type[args.gi & 3] == 2 {
+        if this.switch_point[args.gi & 3] == 0 {
+            return nothing
+        }
+        n = 1
+    }
+    cur = 18
+    while n > 0 {
+        n ~mod-= 1
+        j = 0
+        while j < 8 {
+            c0 = MP3_CSA_TABLE[(j ~mod* 4) & 31]
+            c2 = MP3_CSA_TABLE[((j ~mod* 4) ~mod+ 2) & 31]
+            c3 = MP3_CSA_TABLE[((j ~mod* 4) ~mod+ 3) & 31]
+            t0 = this.hybrid[(h ~mod+ ((cur ~mod- (1 ~mod+ j)) & 1023)) & 2047]
+            t1 = this.hybrid[(h ~mod+ ((cur ~mod+ j) & 1023)) & 2047]
+            t2 = this.mulh(a: t0 ~mod+ t1, b: c0)
+            this.hybrid[(h ~mod+ ((cur ~mod- (1 ~mod+ j)) & 1023)) & 2047] = (t2 ~mod- this.mulh(a: t1, b: c2)) ~mod* 4
+            this.hybrid[(h ~mod+ ((cur ~mod+ j) & 1023)) & 2047] = (t2 ~mod+ this.mulh(a: t0, b: c3)) ~mod* 4
+            j ~mod+= 1
+        }
+        cur ~mod+= 18
+    }
+}

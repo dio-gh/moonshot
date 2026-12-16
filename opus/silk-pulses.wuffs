@@ -1,0 +1,216 @@
+// SILK quantized excitation pulses, RFC 6716 section 4.2.7.8. Based on
+// libopus 1.6.1 silk/decode_pulses.c, silk/shell_coder.c, and silk/code_signs.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK pulses"
+
+// Heap order stores the intermediate binary sums. The bitstream uses
+// depth-first preorder for the internal nodes, followed by raw LSB coding
+// and signs in separate passes.
+pri const SILK_SHELL_PREORDER : roarray[15] base.u8[..= 14] = [
+        0, 1, 3, 7, 8, 4, 9, 10, 2, 5, 11, 12, 6, 13, 14,
+]
+
+// Consume pulses after decode_first_indices on the same mono primary frame.
+// The final shell block of a 10 ms mediumband frame includes eight padded
+// pulses for entropy decoding. The getter exposes only the coded samples.
+pub func silk_prefix.decode_first_pulses!(src: roslice base.u8) base.status {
+    var status : base.status
+    var counts : array[20] base.u32[..= 16]
+    var extras : array[20] base.u32[..= 10]
+    var length : base.u32[..= 320]
+    var blocks : base.u32[..= 20]
+    var block  : base.u32
+    var start  : base.u32[..= 304]
+    var level  : base.u32[..= 8]
+    var row    : base.u64[..= 163]
+    var symbol : base.u32
+    var shifts : base.u32[..= 10]
+    if not this.pulses_pending {
+        return base."#bad call sequence"
+    }
+    if args.src.length() <> this.frame_bytes {
+        return "#invalid SILK pulses"
+    }
+    this.pulses_pending = false
+    length = (5 * this.fs_khz) * this.subframes
+    blocks = (length + 15) >> 4
+    row = ((this.signal >> 1) * 9) as base.u64
+    symbol = this.entropy.icdf!(src: args.src, cdf: SILK_PULSE_RATE[row ..], precision: 8)
+    if symbol >= 9 {
+        return "#invalid SILK pulses"
+    }
+    level = symbol
+    while (block < 20) and (block < blocks) {
+        row = (18 * level) as base.u64
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_PULSE_SUM[row ..], precision: 8)
+        shifts = 0
+        while (symbol == 17) and (shifts < 10),
+                inv block < 20,
+                inv level < 9, {
+            shifts += 1
+            row = 162
+            if shifts == 10 {
+                row = 163
+            }
+            symbol = this.entropy.icdf!(src: args.src, cdf: SILK_PULSE_SUM[row ..], precision: 8)
+        }
+        if symbol > 16 {
+            return "#invalid SILK pulses"
+        }
+        counts[block] = symbol
+        extras[block] = shifts
+        block ~sat+= 1
+    }
+    block = 0
+    while (block < 20) and (block < blocks) {
+        start = 16 * block
+        status = this.decode_shell!(src: args.src, start: start, sum: counts[block])
+        if not status.is_ok() {
+            return status
+        }
+        block ~sat+= 1
+    }
+    block = 0
+    while (block < 20) and (block < blocks) {
+        start = 16 * block
+        status = this.decode_pulse_lsbs!(src: args.src, start: start, shifts: extras[block])
+        if not status.is_ok() {
+            return status
+        }
+        block ~sat+= 1
+    }
+    block = 0
+    while (block < 20) and (block < blocks) {
+        if (counts[block] > 0) or (extras[block] > 0) {
+            start = 16 * block
+            status = this.decode_pulse_signs!(src: args.src, start: start, sum: counts[block])
+            if not status.is_ok() {
+                return status
+            }
+        }
+        block ~sat+= 1
+    }
+    // SILK range coding zero-extends the bounded input. The rounded
+    // whole-bit tell at the end of a valid frame can exceed its byte size.
+    if this.entropy.failed() <> 0 {
+        return "#invalid SILK pulses"
+    }
+    this.pulse_length = length
+    return ok
+}
+
+pri func silk_prefix.decode_shell!(
+        src: roslice base.u8, start: base.u32[..= 304], sum: base.u32[..= 16]) base.status {
+    var nodes  : array[31] base.u32[..= 16]
+    var cdf    : roslice base.u8
+    var i      : base.u32
+    var node   : base.u32[..= 14]
+    var parent : base.u32[..= 16]
+    var row    : base.u64
+    var left   : base.u32[..= 16]
+    var code   : base.u32
+    nodes[0] = args.sum
+    while i < 15 {
+        node = SILK_SHELL_PREORDER[i] as base.u32
+        parent = nodes[node]
+        if parent > 0 {
+            cdf = SILK_SHELL_SPLIT_0[..]
+            if node == 0 {
+                cdf = SILK_SHELL_SPLIT_3[..]
+            } else if node < 3 {
+                cdf = SILK_SHELL_SPLIT_2[..]
+            } else if node < 7 {
+                cdf = SILK_SHELL_SPLIT_1[..]
+            }
+            row = SILK_SHELL_OFFSETS[parent] as base.u64
+            if row >= cdf.length() {
+                return "#invalid SILK pulses"
+            }
+            code = this.entropy.icdf!(src: args.src, cdf: cdf[row ..], precision: 8)
+            if (code > 16) or (code > parent) {
+                return "#invalid SILK pulses"
+            }
+            left = code
+            nodes[(2 * node) + 1] = left
+            nodes[(2 * node) + 2] = parent ~sat- left
+        }
+        i ~sat+= 1
+    }
+    i = 0
+    while i < 16 {
+        this.pulses[args.start + i] = nodes[15 + i] as base.i32
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_prefix.decode_pulse_lsbs!(
+        src: roslice base.u8, start: base.u32[..= 304], shifts: base.u32[..= 10]) base.status {
+    var i         : base.u32
+    var j         : base.u32
+    var index     : base.u32[..= 319]
+    var amplitude : base.i32[-17407 ..= 17407]
+    var value     : base.u32[..= 17407]
+    var bit       : base.u32
+    if args.shifts == 0 {
+        return ok
+    }
+    while i < 16 {
+        index = args.start + i
+        amplitude = this.pulses[index]
+        if amplitude <= -1 {
+            return "#invalid SILK pulses"
+        }
+        value = amplitude as base.u32
+        j = 0
+        while j < args.shifts,
+                inv index < 320, {
+            if value > 8703 {
+                return "#invalid SILK pulses"
+            }
+            bit = this.entropy.icdf!(src: args.src, cdf: SILK_PULSE_LSB[..], precision: 8)
+            if bit > 1 {
+                return "#invalid SILK pulses"
+            }
+            value = (value << 1) | bit
+            j ~sat+= 1
+        }
+        this.pulses[index] = value as base.i32
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func silk_prefix.decode_pulse_signs!(
+        src: roslice base.u8, start: base.u32[..= 304], sum: base.u32[..= 16]) base.status {
+    var cdf   : array[2] base.u8
+    var row   : base.u32[..= 41]
+    var i     : base.u32
+    var index : base.u32[..= 319]
+    var bit   : base.u32
+    row = (7 * ((this.signal * 2) + this.offset)) + args.sum.min(no_more_than: 6)
+    cdf[0] = SILK_PULSE_SIGN[row]
+    while i < 16 {
+        index = args.start + i
+        if this.pulses[index] > (0 as base.i32) {
+            bit = this.entropy.icdf!(src: args.src, cdf: cdf[..], precision: 8)
+            if bit == 0 {
+                this.pulses[index] = -this.pulses[index]
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+pub func silk_prefix.pulse_count() base.u32 {
+    return this.pulse_length
+}
+
+pub func silk_prefix.pulse(index: base.u32) base.i32 {
+    if (args.index >= 320) or (args.index >= this.pulse_length) {
+        return 0
+    }
+    return this.pulses[args.index]
+}

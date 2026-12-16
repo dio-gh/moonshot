@@ -1,0 +1,576 @@
+// H.264 (ITU-T H.264 / ISO/IEC 14496-10) progressive decoding of 4:2:0,
+// 4:2:2, monochrome and 4:4:4 pictures at 8 to 14 bits.
+// Parameter sets and slice headers are parsed here. Slice data decoding
+// writes reconstructed pictures into a caller-owned arena of frame slots.
+// The caller owns the decoded picture buffer, reference list construction,
+// picture order counts and threading.
+
+pub status "#bad h264 argument"
+pub status "#bad h264 parameter set"
+pub status "#bad h264 slice header"
+pub status "#bad h264 slice data"
+pub status "#short h264 buffer"
+pub status "#unsupported h264 feature"
+
+pub status "@h264 row complete"
+pub status "@h264 reference wait"
+pub status "@h264 slice change"
+pub status "@h264 split gap"
+
+pri const MAX_WMBS : base.u32 = 512
+pri const MAX_HMBS : base.u32 = 512
+
+// Per-macroblock motion field bytes in the caller's motion arena:
+// [0] flags (bit 0 intra), [1 .. 5] list 0 ref_idx per 8x8, [5 .. 9] list 1,
+// [9] the reference parities of those 8 entries (bit k) and [10] 2 when
+// they are fields (field pictures and MBAFF field macroblocks), else 0,
+// [16 .. 80] list 0 motion vectors per 4x4 block in raster order and
+// [80 .. 144] list 1, each a biased (x | y << 16) pair.
+pub const MOTION_BYTES_PER_MB : base.u32 = 144
+
+// Reference index cache values.
+pri const NA : base.u8 = 0xFE  // not available
+pri const NU : base.u8 = 0xFF  // available but not used
+
+// Macroblock type flags kept for neighbouring macroblocks.
+pri const F_INTRA : base.u32 = 0x01
+pri const F_SKIP : base.u32 = 0x02
+pri const F_PCM : base.u32 = 0x04
+pri const F_I16 : base.u32 = 0x08
+pri const F_I4 : base.u32 = 0x10
+pri const F_DIRECT16 : base.u32 = 0x20
+// transform_size_8x8_flag.
+pri const F_T8 : base.u32 = 0x40
+// A field macroblock of an MBAFF frame.
+pri const F_FIELD : base.u32 = 0x80
+
+// Current macroblock kinds.
+pri const K_I4 : base.u32 = 0
+pri const K_I16 : base.u32 = 1
+pri const K_PCM : base.u32 = 2
+pri const K_PSKIP : base.u32 = 3
+pri const K_P : base.u32 = 4
+pri const K_BSKIP : base.u32 = 5
+pri const K_BDIRECT : base.u32 = 6
+pri const K_B : base.u32 = 7
+
+pub struct decoder?(
+    // Exp-Golomb header reader state.
+    bitpos : base.u64,
+    bit_overrun : base.bool,
+
+    // The current slice header.
+    sh_nal_type : base.u32[..= 31],
+    sh_nal_ref_idc : base.u32[..= 3],
+    sh_first_mb : base.u32,
+    sh_type : base.u32[..= 4],
+    sh_raw_type : base.u32[..= 9],
+    sh_pps : base.u32[..= 255],
+    sh_sps : base.u32[..= 31],
+    sh_frame_num : base.u32,
+    // field_pic_flag, bottom_field_flag and MbaffFrameFlag.
+    sh_field_pic : base.bool,
+    sh_bottom : base.u32[..= 1],
+    sh_mbaff : base.bool,
+    sh_idr_pic_id : base.u32,
+    sh_poc_lsb : base.u32,
+    sh_delta_poc_bottom : base.u32,
+    sh_delta_poc0 : base.u32,
+    sh_delta_poc1 : base.u32,
+    sh_redundant_pic_cnt : base.u32,
+    sh_direct_spatial : base.bool,
+    sh_num_ref0 : base.u32[..= 32],
+    sh_num_ref1 : base.u32[..= 32],
+    sh_luma_log2_wd : base.u32[..= 7],
+    sh_chroma_log2_wd : base.u32[..= 7],
+    sh_explicit_weights : base.bool,
+    sh_no_output_prior : base.bool,
+    sh_long_term_ref : base.bool,
+    sh_adaptive_marking : base.bool,
+    sh_mmco_count : base.u32[..= 72],
+    sh_cabac_init_idc : base.u32[..= 2],
+    // SliceQP'Y = SliceQPY + QpBdOffsetY.
+    sh_qp : base.u32[..= 87],
+    // Sample bit depth of the current slice's SPS: BitDepth - 8, QpBdOffset
+    // (clause 7.4.2.1.1), the largest sample value and whether samples
+    // take two bytes in the arena.
+    bd_shift : base.u32[..= 6],
+    bd_off : base.u32[..= 36],
+    pix_max : base.u32[..= 16383],
+    hbd : base.bool,
+    // chroma_format_idc of the active SPS: 0 monochrome, 1 4:2:0, 2 4:2:2,
+    // 3 4:4:4 (separate_colour_plane_flag 0).
+    chroma_fmt : base.u32[..= 3],
+    // The colour plane (0 Y, 1 Cb, 2 Cr) whose residual is being parsed or
+    // which is being reconstructed. Always 0 except in 4:4:4, which codes
+    // and reconstructs Cb and Cr like luma (clause 7.3.5.3), one plane at a
+    // time in the luma work areas.
+    cur_plane : base.u32[..= 2],
+    // separate_colour_plane_flag 1 (4:4:4 coded as three colour planes):
+    // the current slice's colour_plane_id. Such slices decode like
+    // monochrome ones (chroma_fmt 0), each colour plane into the luma plane
+    // of the arena slice the caller passes for it, of a 4:4:4 layout.
+    scp : base.bool,
+    sh_plane : base.u32[..= 2],
+    // The SPS allows lossless macroblocks, and the current macroblock (with
+    // QP′Y 0) is one: TransformBypassModeFlag of clause 8.5.
+    sh_lossless : base.bool,
+    m_lossless : base.bool,
+    sh_disable_deblock : base.u32[..= 2],
+    sh_alpha_off : base.u32[..= 24],
+    sh_beta_off : base.u32[..= 24],
+    sh_data_byte : base.u64,
+    sh_data_bit : base.u64,
+    sl_key : base.u32,
+
+    // CAVLC slice data (cavlc.wuffs).
+    cavlc : base.bool,
+    cv_buf : base.u64,
+    cv_n : base.u32[..= 64],
+    cv_next : base.u64,
+    cv_bit : base.u64,
+    cv_end : base.u64,
+    cv_need_run : base.bool,
+    cv_skip_left : base.u32,
+    m_ref0 : base.bool,
+    sh_valid : base.bool,
+
+    // The active picture geometry and per-picture decoding state. A field
+    // picture has half the frame's macroblock rows: its lines are every
+    // second line of the frame slot, from line pic_bottom.
+    pic_wmbs : base.u32[..= 512],
+    pic_hmbs : base.u32[..= 512],
+    pic_mbs : base.u32[..= 262144],
+    frame_hmbs : base.u32[..= 512],
+    frame_mbs : base.u32[..= 262144],
+    pic_field : base.bool,
+    pic_bottom : base.u32[..= 1],
+    // Arena line pitch and first line offset of the picture being written,
+    // in samples.
+    out_stride_y : base.u64[..= 16384],
+    out_stride_c : base.u64[..= 16384],
+    out_off_y : base.u64[..= 8192],
+    out_off_c : base.u64[..= 8192],
+    // Motion arena record of macroblock 0 of the current picture: the
+    // bottom field's records follow the top field's.
+    motion_base : base.u32[..= 262144],
+    // Deblocking: vertical motion vector difference limit (4 in frames, 2
+    // in fields) as mv_far's bias and bound, and bS for intra horizontal
+    // macroblock edges (4 in frames, 3 in fields).
+    mvy_add : base.u32[..= 3],
+    mvy_cmp : base.u32[..= 7],
+    intra_hbs : base.u32[..= 4],
+    // Inverse scans and CABAC context offsets of the current macroblock:
+    // frame or field (clause 8.5.6 and Table 9-34).
+    scan_field : base.bool,
+    cb_sig : base.u32[..= 277],
+    cb_last : base.u32[..= 338],
+    cb_sig8 : base.u32[..= 436],
+    cb_last8 : base.u32[..= 451],
+    ls_off4 : base.u32[..= 576],
+    ls_off8 : base.u32[..= 2304],
+    frame_bytes : base.u64,
+    y_stride : base.u64[..= 8192],
+    c_stride : base.u64[..= 8192],
+    y_size : base.u64,
+    c_size : base.u64,
+    cur_slot : base.u32[..= 63],
+    write_motion : base.bool,
+    constrained_intra : base.bool,
+    chroma_offset_cb : base.u32[..= 24],
+    chroma_offset_cr : base.u32[..= 24],
+    weight_mode : base.u32[..= 2],
+    direct_8x8_inference : base.bool,
+    // transform_8x8_mode_flag of the current slice's picture parameter set.
+    transform_8x8 : base.bool,
+    col_slot : base.u32[..= 63],
+    col_short_term : base.bool,
+    // How the colocated picture was coded: col_fields when as two fields;
+    // col_par is the parity of the colocated field (of RefPicList1[0] in a
+    // field picture, chosen by POC distance in a frame picture).
+    col_fields : base.bool,
+    col_par : base.u32[..= 1],
+    // The stream comes from x264 before build 151: see cbf_term8.
+    x264_old : base.bool,
+    // Vertical motion vector scaling of the colocated block: 0 none, 1
+    // halve (frame to field), 2 double (field to frame).
+    col_vscale : base.u32[..= 2],
+    slice_num : base.u32[..= 65535],
+    // Whole-picture mode (fmo.wuffs), for pictures with slice groups or
+    // slices out of raster order: neighbour information is indexed by
+    // macroblock address, unfiltered samples go to the arena and the
+    // picture is deblocked at its end (finish_whole). sh_sg_cycle is
+    // slice_group_change_cycle and sg_map mbToSliceGroupMap.
+    whole : base.bool,
+    sg_ready : base.bool,
+    sh_sg_cycle : base.u32,
+    sg_map : array[1024] base.u8,
+    // SP slices (sp.wuffs): sp_for_switch_flag and QSY.
+    sh_sp : base.bool,
+    sh_sp_switch : base.bool,
+    sh_qs : base.u32[..= 51],
+    sp_p : array[16] base.u32,
+    sp_t : array[16] base.u32,
+    slice_state : base.u32[..= 3],
+    pic_started : base.bool,
+    mb_x : base.u32[..= 511],
+    mb_y : base.u32[..= 511],
+    mb_addr : base.u32,
+    mbs_done : base.u32,
+    rows_done : base.u32[..= 512],
+    wait_slot : base.u32[..= 63],
+    wait_par : base.u32[..= 1],
+    wait_lines : base.u32[..= 4096],
+    // QP'Y = QPY + QpBdOffsetY.
+    qp : base.u32[..= 87],
+    last_dqp : base.u32,
+    prev_skip : base.bool,
+
+    // Neighbour availability for the current macroblock.
+    avail_a : base.bool,
+    avail_b : base.bool,
+    avail_c : base.bool,
+    avail_d : base.bool,
+    idx_a : base.u32[..= 1024],
+    idx_b : base.u32[..= 1024],
+    idx_c : base.u32[..= 1024],
+    idx_d : base.u32[..= 1024],
+    idx_cur : base.u32[..= 1024],
+    // MBAFF: the left neighbour macroblock of the lower half (4x4 rows 2
+    // and 3) and Intra availability of the lower left samples. idx_a is
+    // then the virtual macroblock MI_VA, whose column 3 holds the left
+    // blocks of each row.
+    idx_a2 : base.u32[..= 1024],
+    ia_a2 : base.bool,
+    // The current macroblock of an MBAFF frame: field decoded, bottom of
+    // its pair, and the skip flag of the bottom macroblock decoded early.
+    m_field : base.bool,
+    m_bot : base.u32[..= 1],
+    next_skip : base.u32[..= 1],
+    top_skipped : base.bool,
+    // Field-ness of the neighbours A (upper and lower half), B, C and D.
+    nf_a1 : base.bool,
+    nf_a2 : base.bool,
+    nf_b : base.bool,
+    nf_c : base.bool,
+    nf_d : base.bool,
+    idx_a1 : base.u32[..= 1024],
+    d_row : base.u32[..= 3],
+    // The left pair's macroblocks, and the D neighbours of 4x4 rows 1 to
+    // 3 of column 0 (by list * 4 + row - 1) when it has the other
+    // field-ness (m_dmix).
+    m_at : base.u32[..= 1024],
+    m_ab : base.u32[..= 1024],
+    m_dmix : base.bool,
+    c_dref : array[8] base.u8,
+    c_dmv : array[8] base.u32,
+    // The 4x4 row of the left neighbour of each 4x4 row.
+    m_lrow0 : base.u32[..= 3],
+    m_lrow1 : base.u32[..= 3],
+    m_lrow2 : base.u32[..= 3],
+    m_lrow3 : base.u32[..= 3],
+    // num_ref_idx_active of the current macroblock (doubled in MBAFF field
+    // macroblocks).
+    m_nref0 : base.u32[..= 64],
+    m_nref1 : base.u32[..= 64],
+    // Inter prediction geometry of the current macroblock: its macroblock
+    // row and the height in macroblocks of the frame or field it predicts
+    // in, the reference line pitches, its parity and whether it is a field
+    // macroblock (or in a field picture).
+    mc_mby : base.u32[..= 511],
+    mc_hmbs : base.u32[..= 512],
+    mc_stride_y : base.u64[..= 16384],
+    mc_stride_c : base.u64[..= 16384],
+    mc_bottom : base.u32[..= 1],
+    mc_field : base.bool,
+
+    // The current macroblock.
+    m_kind : base.u32[..= 7],
+    m_flags : base.u32[..= 255],
+    m_part : base.u32[..= 3],
+    m_pred0 : base.u32[..= 3],
+    m_pred1 : base.u32[..= 3],
+    m_cbp : base.u32[..= 47],
+    m_cbf : base.u32,
+    m_coded : base.u32,
+    m_ac : base.u32,
+    m_i16_mode : base.u32[..= 3],
+    m_chroma_mode : base.u32[..= 3],
+    m_direct_mask : base.u32[..= 15],
+    m_dc_coded : base.u32[..= 7],
+    // transform_size_8x8_flag of the current macroblock.
+    m_t8 : base.bool,
+
+    // CABAC arithmetic decoder.
+    cabac_range : base.u32,
+    cabac_value : base.u64,
+    cabac_bits : base.u32,
+    cabac_pos : base.u64,
+    cabac_end : base.u64,
+    cabac_overrun : base.bool,
+
+    // Direct mode values for the current macroblock.
+    d_ref0 : base.u8,
+    d_ref1 : base.u8,
+    d_mv0 : base.u32,
+    d_mv1 : base.u32,
+    d_zero : base.bool,
+    d_ready : base.bool,
+
+    mvd_abs : base.u32[..= 127],
+    ia_a : base.bool,
+    ia_b : base.bool,
+    ia_c : base.bool,
+    ia_d : base.bool,
+    m_end : base.bool,
+    refs_complete : base.bool,
+    col_flags : base.u32,
+    // set_deblock_split!: rows are left to another decoder's deblock_row!.
+    dsplit : base.bool,
+    // MBAFF split pictures (split.wuffs): the first pair column of the
+    // current pair row that this decoder decoded, and the pair row and
+    // pair columns of its last export.
+    px0 : base.u32[..= 256],
+    ex_pr : base.u32,
+    ex_cols : base.u32,
+    // set_record_split!: macroblocks are parsed only and exported as
+    // records for another decoder's recon_row! (split.wuffs).
+    psplit : base.bool,
+    rs_slice : base.u32,
+    rs_need : base.u32,
+    rs_loaded : base.bool,
+) + (
+    // Parameter set tables, indexed by seq_parameter_set_id (32) and
+    // pic_parameter_set_id (256).
+    tsps_valid : array[32] base.u8,
+    tsps_profile : array[32] base.u8,
+    tsps_level : array[32] base.u8,
+    tsps_log2_max_frame_num : array[32] base.u8,
+    tsps_poc_type : array[32] base.u8,
+    tsps_log2_max_poc_lsb : array[32] base.u8,
+    tsps_delta_poc_zero : array[32] base.u8,
+    tsps_offset_non_ref : array[32] base.u32,
+    tsps_offset_top_bottom : array[32] base.u32,
+    tsps_poc_cycle_len : array[32] base.u8,
+    tsps_poc_cycle : array[8192] base.u32,
+    tsps_max_refs : array[32] base.u8,
+    tsps_gaps : array[32] base.u8,
+    tsps_wmbs : array[32] base.u16,
+    tsps_hmbs : array[32] base.u16,
+    tsps_direct_8x8 : array[32] base.u8,
+    tsps_frame_mbs_only : array[32] base.u8,
+    tsps_mbaff : array[32] base.u8,
+    tsps_crop : array[128] base.u16,
+    tsps_max_reorder : array[32] base.u8,
+    tsps_max_dec_buffering : array[32] base.u8,
+    tsps_full_range : array[32] base.u8,
+    tsps_matrix : array[32] base.u8,
+    tsps_primaries : array[32] base.u8,
+    tsps_transfer : array[32] base.u8,
+    tsps_sar_w : array[32] base.u16,
+    tsps_sar_h : array[32] base.u16,
+    // 1 for an SPS with seq_scaling_matrix_present_flag. Its 4×4 lists are
+    // all flat: other matrices are rejected.
+    tsps_scaling : array[32] base.u8,
+    tsps_bit_depth : array[32] base.u8,
+    tsps_chroma_format : array[32] base.u8,
+    // separate_colour_plane_flag (with tsps_chroma_format 3).
+    tsps_scp : array[32] base.u8,
+    // qpprime_y_zero_transform_bypass_flag.
+    tsps_lossless : array[32] base.u8,
+    // Two bits per list i (of 12) at bit 2 * i: 0 absent, 1 explicit, 2
+    // useDefaultScalingMatrixFlag.
+    tsps_sl_state : array[32] base.u32,
+
+    tpps_valid : array[256] base.u8,
+    tpps_sps : array[256] base.u8,
+    tpps_bottom_poc : array[256] base.u8,
+    tpps_num_ref : array[512] base.u8,
+    tpps_weighted_pred : array[256] base.u8,
+    tpps_weighted_bipred : array[256] base.u8,
+    tpps_init_qp : array[256] base.u8,
+    tpps_chroma_offset : array[512] base.u8,
+    tpps_deblock_control : array[256] base.u8,
+    tpps_constrained_intra : array[256] base.u8,
+    tpps_redundant : array[256] base.u8,
+    // Slice groups (clause 7.4.2.2, fmo.wuffs): num_slice_groups (0 or 1
+    // without), slice_group_map_type, slice_group_change_direction_flag,
+    // SliceGroupChangeRate, run_length_minus1 + 1 or top_left (by pps * 8 +
+    // iGroup), bottom_right, and the map type 6 slice_group_id of up to
+    // 1024 map units (by pps * 1024 + unit) with their count.
+    tpps_sg_num : array[256] base.u8,
+    tpps_sg_type : array[256] base.u8,
+    tpps_sg_dir : array[256] base.u8,
+    tpps_sg_rate : array[256] base.u32,
+    tpps_sg_a : array[2048] base.u32,
+    tpps_sg_b : array[2048] base.u32,
+    tpps_sg_units : array[256] base.u32,
+    tpps_sg_ids : array[262144] base.u8,
+    // pic_init_qs_minus26 + 52.
+    tpps_init_qs : array[256] base.u8,
+    // 1 for a PPS scaling matrix without list 0 or 3. Fall-back rule B then
+    // takes the flat lists of an SPS matrix, while rule A, for an SPS without
+    // a matrix, takes the non-flat default lists (Table 7-2).
+    tpps_transform_8x8 : array[256] base.u8,
+    tpps_cabac : array[256] base.u8,
+    // 1 for a PPS with pic_scaling_matrix_present_flag.
+    tpps_matrix : array[256] base.u8,
+    // Two bits per list i of a PPS matrix, as in tsps_sl_state.
+    tpps_sl_state : array[256] base.u32,
+
+    // Slice header lists.
+    sh_mod_count : array[2] base.u32,
+    sh_mod_idc : array[66] base.u8,
+    sh_mod_val : array[66] base.u32,
+    sh_weight_flags : array[64] base.u8,
+    sh_luma_w : array[64] base.u32,
+    sh_luma_o : array[64] base.u32,
+    sh_chroma_w : array[128] base.u32,
+    sh_chroma_o : array[128] base.u32,
+    sh_mmco_op : array[72] base.u8,
+    sh_mmco_v1 : array[72] base.u32,
+    sh_mmco_v2 : array[72] base.u32,
+
+    // Reference mapping for the current slice, by list * 32 + ref_idx.
+    // An entry is the arena slot, plus 64 for a bottom field reference in
+    // a field picture.
+    ref_slot : array[64] base.u8,
+    implicit_w0 : array[1024] base.u8,
+    // MBAFF field macroblocks: implicit weights by parity * 4096 + list 0
+    // field ref_idx * 64 + list 1 field ref_idx, and DistScaleFactor + 1024
+    // by parity * 64 + list 0 field ref_idx.
+    implicit_fld : array[8192] base.u8,
+    dist_fld : array[128] base.u32,
+    // Decoded lines of each field parity per slot, by slot * 2 + parity.
+    progress : array[128] base.u32,
+
+    // CABAC context states, (pStateIdx << 1) | valMPS.
+    ctx_state : array[1024] base.u8,
+
+    // Two macroblock rows of neighbour and deblocking information,
+    // indexed by ((mb_y & 1) << 9) | mb_x, or in MBAFF frames four rows by
+    // ((mb_y & 3) << 8) | mb_x. Entry 1024 is MBAFF's virtual left
+    // neighbour.
+    mi_slice : array[1025] base.u16,
+    mi_flags : array[1025] base.u8,
+    mi_cbp : array[1025] base.u8,
+    mi_cbf : array[1025] base.u32,
+
+    // Scaling lists (clause 7.4.2.1.1.1), in scan order: 6 4×4 lists then
+    // 6 8×8 lists, 480 bytes per parameter set, and the LevelScale tables
+    // of the current slice (params.wuffs resolve_scaling!).
+    sl_tmp : array[64] base.u8,
+    tsps_sl : array[15360] base.u8,
+    tpps_sl : array[122880] base.u8,
+    sl_seq : array[512] base.u8,
+    sl_cur : array[512] base.u8,
+    // LevelScale tables in frame scan order, then (at 576 and 2304) in
+    // field scan order.
+    ls4 : array[1152] base.u32,
+    // Six 8×8 lists of 384: Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr,
+    // Inter Cr.
+    ls8 : array[4608] base.u32,
+    scan4 : array[16] base.u8,
+    scan8 : array[64] base.u8,
+    sig8 : array[64] base.u8,
+    // CAVLC TotalCoeff of each 4x4 block, 48 per macroblock: luma in raster
+    // order, then for 4:2:0 Cb and Cr 2×2 in raster order, for 4:2:2 Cb and
+    // Cr 2×4 in raster order (16 + 8 * plane + blkIdx), or for 4:4:4 Cb and
+    // Cr 4×4 in raster order. Entry 1024 is MBAFF's virtual left neighbour.
+    mi_tc : array[49200] base.u8,
+    m_tc : array[48] base.u8,
+    // 4:4:4: the coded_block_flag bits (as m_cbf for luma) of Cb and Cr, by
+    // macroblock index * 2 + plane - 1, and the residual bits of the current
+    // macroblock by plane. 4:2:2 keeps the bits of its Cb and Cr AC blocks
+    // there, bit blkIdx (0 ..= 7) of planes 1 and 2; its DC bits stay in
+    // m_cbf as in 4:2:0.
+    mi_cbf3 : array[2050] base.u32,
+    m_pcbf : array[3] base.u32,
+    m_pcoded : array[3] base.u32,
+    m_pac : array[3] base.u32,
+    cv_lvl : array[16] base.u32,
+    cv_pos : array[16] base.u8,
+    mi_chroma_mode : array[1025] base.u8,
+    mi_qp : array[1025] base.u8,
+    mi_qpc : array[2050] base.u8,
+    mi_dbk : array[1025] base.u8,
+    mi_alpha : array[1025] base.u8,
+    mi_beta : array[1025] base.u8,
+    mi_direct : array[1025] base.u8,
+    mi_i4 : array[16400] base.u8,
+    mi_ref : array[8200] base.u8,
+    mi_refslot : array[8200] base.u8,
+    mi_mv : array[32800] base.u32,
+    mi_mvd : array[32800] base.u16,
+
+    // Prediction caches, 8 entries per row: index 8 * (by + 1) + bx + 1
+    // for 4x4 block coordinates bx in -1 ..= 4 and by in -1 ..= 3.
+    c_ref : array[80] base.u8,
+    c_mv : array[80] base.u32,
+    c_mvd : array[80] base.u16,
+    c_direct : array[40] base.u8,
+    c_i4 : array[40] base.u8,
+    m_sub : array[4] base.u8,
+    m_i4 : array[16] base.u8,
+
+    // Dequantized coefficients: luma blocks by raster index * 16, then Cb
+    // and Cr blocks, each in raster coefficient order. A macroblock with
+    // 8×8 transforms keeps luma block b8 at b8 * 64 instead. In 4:2:2 and
+    // 4:4:4 plane p starts at 256 * p, and 4:4:4 I_PCM keeps its Cb and Cr
+    // samples there. dc_c holds the chroma DC levels by plane in scan order,
+    // 4 (4:2:0) or 8 (4:2:2) per plane.
+    coef : array[768] base.u32,
+    dc_y : array[16] base.u32,
+    dc_c : array[16] base.u32,
+
+    // Reconstruction work areas. lw has stride 32 and holds the row above
+    // (row 0) and the column to the left (column 7) of the 16x16 block at
+    // rows 1 ..= 16 and columns 8 ..= 23. cw holds Cb then Cr at 272 * p,
+    // laid out the same way with stride 16: 8 (4:2:0) or 16 (4:2:2) rows of
+    // 8 samples. Samples are u16 at every bit depth.
+    lw : array[544] base.u16,
+    cw : array[544] base.u16,
+    // Inter prediction samples per list: pl holds 16x16 luma per list and pc
+    // holds Cb and Cr per list, at 256 * list + 128 * plane with stride 8.
+    pl : array[512] base.u16,
+    pc : array[512] base.u16,
+    mc_src : array[768] base.u16,
+    mc_tmp : array[768] base.u32,
+    line_y : array[49248] base.u8,
+    line_c : array[16448] base.u8,
+    left_y : array[16] base.u8,
+    left_c : array[16] base.u8,
+
+    sig_pos : array[16] base.u8,
+    rt : array[16] base.u32,
+    sig_pos8 : array[64] base.u8,
+    rt8 : array[64] base.u32,
+    // Lossless residuals, row-major with the block's width as stride.
+    rt16 : array[256] base.u32,
+    col_ref : array[8] base.u8,
+    col_mv : array[32] base.u32,
+    // Per colocated 8x8 block and list: 2 | parity when its reference was
+    // a field.
+    col_rpar : array[8] base.u8,
+
+    // Temporal direct: the lowest list 0 ref_idx of each arena slot (by
+    // slot * 2 + parity in field pictures), and DistScaleFactor + 1024 by
+    // list 0 ref_idx.
+    col_map : array[128] base.u8,
+    dist_scale : array[32] base.u32,
+    ebs : array[4] base.u8,
+
+    // Deblocking row buffers. rb_y rows 0 ..= 3 hold the last four lines of
+    // the previous macroblock row and rows 4 ..= 19 the current row, with
+    // stride 8208 and a left margin of 8. rb_c holds Cb then Cr at 18 rows
+    // per plane of stride 4112: 2 lines of the previous row, then 8 (4:2:0)
+    // or 16 (4:2:2) lines of the current one. In 4:4:4, rb_y and line_y
+    // hold Y, Cb and Cr at 164160 * p and 16416 * p.
+    rb_y : array[492480] base.u8,
+    rb_c : array[148032] base.u8,
+    // The same buffers for samples above 8 bits.
+    line_y16 : array[49248] base.u16,
+    line_c16 : array[16448] base.u16,
+    rb_y16 : array[492480] base.u16,
+    rb_c16 : array[148032] base.u16,
+)

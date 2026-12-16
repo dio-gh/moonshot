@@ -1,0 +1,269 @@
+// VP9 10-bit and 12-bit loop-filter kernels, after libvpx v1.15.2
+// vpx_dsp/loopfilter.c (vpx_highbd_lpf_*). The masks shift each threshold
+// left by bd - 8 and the narrow filter clamps to ±(128 << (bd - 8)); the
+// flat filters are the 8-bit sums.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+// Select the sample depth for later filtering: 8, 10 or 12.
+pri func lossy_filter.set_depth!(depth: base.u32[..= 12]) {
+    this.high = 0
+    this.depth_shift = 0
+    this.max_value = 255
+    if args.depth == 10 {
+        this.high = 1
+        this.depth_shift = 2
+        this.max_value = 1023
+    } else if args.depth == 12 {
+        this.high = 1
+        this.depth_shift = 4
+        this.max_value = 4095
+    }
+}
+
+// As lossy_filter.filter_run on 16-bit little-endian samples. offset, step
+// and run_step count samples.
+pri func lossy_filter.filter_run_high!(dst: slice base.u8, offset: base.u64, step: base.u32[..= 8192], run_step: base.u32[..= 8192], count: base.u32[..= 16]) base.status {
+    var status : base.status
+    var window : base.u32[..= 16]
+    var before : base.u64
+    var start  : base.u64
+    var end    : base.u64
+    var i      : base.u32
+
+    if ((args.count <> 4) and (args.count <> 8) and (args.count <> 16)) or (args.step == 0) or (args.run_step == 0) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    window = 8
+    if args.count == 16 {
+        window = 16
+    }
+    before = ((window >> 1) * args.step) as base.u64
+    if args.offset < before {
+        return "#invalid vp9 loop filter bounds"
+    }
+    start = args.offset - before
+    end = (start ~sat+ (((window ~sat- 1) * args.step) as base.u64)) ~sat+ ((7 * args.run_step) as base.u64)
+    if end >= (args.dst.length() / 2) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    while i < 8 {
+        status = this.filter_one_high!(dst: args.dst, start: start, step: args.step, count: args.count)
+        if not status.is_ok() {
+            return status
+        }
+        start ~sat+= args.run_step as base.u64
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_filter.peek_high(dst: roslice base.u8, index: base.u64) base.u32[..= 4095] {
+    var line  : roslice base.u8
+    var value : base.u32
+
+    if args.index > 0xFFFF_FFFF {
+        return 0
+    }
+    if (args.index * 2) > args.dst.length() {
+        return 0
+    }
+    line = args.dst[args.index * 2 ..]
+    if line.length() < 2 {
+        return 0
+    }
+    value = line[.. 2].peek_u16le() as base.u32
+    return value.min(no_more_than: 4095)
+}
+
+pri func lossy_filter.poke_high!(dst: slice base.u8, index: base.u64, value: base.u32) {
+    var line : slice base.u8
+
+    if args.index > 0xFFFF_FFFF {
+        return nothing
+    }
+    if (args.index * 2) > args.dst.length() {
+        return nothing
+    }
+    line = args.dst[args.index * 2 ..]
+    if line.length() < 2 {
+        return nothing
+    }
+    line[.. 2].poke_u16le!(a: (args.value & 0xFFFF) as base.u16)
+}
+
+pri func lossy_filter.filter_one_high!(dst: slice base.u8, start: base.u64, step: base.u32[..= 8192], count: base.u32[..= 16]) base.status {
+    var read_start : base.u32[..= 4]
+    var first      : base.u32[..= 16]
+    var end        : base.u32[..= 16]
+    var i          : base.u32
+    var index      : base.u32
+    var offset     : base.u64
+    var far_offset : base.u64
+    var radius     : base.u32[..= 7]
+    var shift      : base.u32[..= 4]
+    var lower      : base.u32[..= 4]
+    var upper      : base.u32[..= 15]
+    var k          : base.u32
+    var sum        : base.u32
+    var remove     : base.u32
+    var append     : base.u32
+    var values     : array[16] base.u32[..= 4095]
+    var p1         : base.u32[..= 4095]
+    var p0         : base.u32[..= 4095]
+    var q0         : base.u32[..= 4095]
+    var q1         : base.u32[..= 4095]
+    var hev        : base.bool
+    var outer_flat : base.bool
+    var flat       : base.u32[..= 16]
+    var bias       : base.u32[..= 2048]
+    var change     : base.u32[..= 4095]
+    var a          : base.u32[..= 511]
+    var b          : base.u32[..= 511]
+    var c          : base.u32[..= 256]
+
+    read_start = 4
+    offset = args.start
+    if args.count == 16 {
+        read_start = 0
+        offset ~sat+= (4 * args.step) as base.u64
+    }
+    i = 4
+    while i < 12 {
+        this.htaps[i] = this.peek_high(dst: args.dst, index: offset)
+        offset ~sat+= args.step as base.u64
+        i += 1
+    }
+    if not this.should_filter_high() {
+        return ok
+    }
+    flat = (1 as base.u32) << this.depth_shift
+
+    if (args.count >= 8) and this.is_flat_high(first: 4, end: 12, flat: flat) {
+        lower = 4
+        upper = 11
+        radius = 3
+        shift = 3
+        if args.count == 16 {
+            outer_flat = true
+            i = 0
+            offset = args.start
+            far_offset = args.start ~sat+ ((12 * args.step) as base.u64)
+            while outer_flat and (i < 4) {
+                this.htaps[i] = this.peek_high(dst: args.dst, index: offset)
+                this.htaps[i + 12] = this.peek_high(dst: args.dst, index: far_offset)
+                outer_flat = (this.hdifference(a: this.htaps[i], b: this.htaps[7]) <= flat) and
+                        (this.hdifference(a: this.htaps[i + 12], b: this.htaps[8]) <= flat)
+                offset ~sat+= args.step as base.u64
+                far_offset ~sat+= args.step as base.u64
+                i += 1
+            }
+            if outer_flat {
+                lower = 0
+                upper = 15
+                radius = 7
+                shift = 4
+            }
+        }
+        first = lower + 1
+        end = upper
+        i = first
+        while k <= (2 * radius) {
+            index = (first ~sat+ k) ~sat- radius
+            index = index.max(no_less_than: lower)
+            index = index.min(no_more_than: upper)
+            sum ~sat+= this.htaps[index & 15]
+            k ~sat+= 1
+        }
+        while (i < end) and (i < 16) {
+            values[i] = ((((sum ~sat+ this.htaps[i]) ~sat+ ((1 as base.u32) << (shift ~sat- 1))) >> shift) & 0xFFF)
+            remove = i ~sat- radius
+            remove = remove.max(no_less_than: lower)
+            append = i + radius + 1
+            append = append.min(no_more_than: upper)
+            sum = (sum ~sat- this.htaps[remove]) ~sat+ this.htaps[append]
+            i = (i & 15) + 1
+        }
+    } else {
+        p1 = this.htaps[6]
+        p0 = this.htaps[7]
+        q0 = this.htaps[8]
+        q1 = this.htaps[9]
+        hev = (this.hdifference(a: this.htaps[6], b: this.htaps[7]) > (this.hev_limit << this.depth_shift)) or
+                (this.hdifference(a: this.htaps[9], b: this.htaps[8]) > (this.hev_limit << this.depth_shift))
+        // As in filter_one, values are biased by 128 << (bd - 8): a and b
+        // by a sixteenth of that, c by a thirty-second.
+        bias = (128 as base.u32) << this.depth_shift
+        change = bias
+        if hev {
+            change = this.clip_high(value: (bias + p1) ~sat- q1)
+        }
+        change = this.clip_high(value: (change + (3 * q0)) ~sat- (3 * p0))
+        if change == bias {
+            return ok
+        }
+        a = (this.clip_high(value: change + 4) >> 3) & 511
+        b = (this.clip_high(value: change + 3) >> 3) & 511
+        c = bias >> 4
+        if not hev {
+            c = (a + 1) >> 1
+        }
+        values[6] = this.clip_high(value: (p1 + c) ~sat- (bias >> 4))
+        values[7] = this.clip_high(value: (p0 + b) ~sat- (bias >> 3))
+        values[8] = this.clip_high(value: (q0 + (bias >> 3)) ~sat- a)
+        values[9] = this.clip_high(value: (q1 + (bias >> 4)) ~sat- c)
+        first = 6
+        end = 10
+    }
+    i = first
+    while (i < end) and (i < 16) {
+        offset = args.start ~sat+ (((i ~sat- read_start) * args.step) as base.u64)
+        this.poke_high!(dst: args.dst, index: offset, value: values[i])
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_filter.hdifference(a: base.u32[..= 4095], b: base.u32[..= 4095]) base.u32[..= 4095] {
+    if args.a > args.b {
+        return args.a - args.b
+    }
+    return args.b ~sat- args.a
+}
+
+pri func lossy_filter.should_filter_high() base.bool {
+    var limit       : base.u32
+    var block_limit : base.u32
+
+    limit = this.limit << this.depth_shift
+    block_limit = this.block_limit << this.depth_shift
+    return (((2 * this.hdifference(a: this.htaps[7], b: this.htaps[8])) + (this.hdifference(a: this.htaps[6], b: this.htaps[9]) >> 1)) <= block_limit) and
+            (this.hdifference(a: this.htaps[4], b: this.htaps[5]) <= limit) and
+            (this.hdifference(a: this.htaps[5], b: this.htaps[6]) <= limit) and
+            (this.hdifference(a: this.htaps[6], b: this.htaps[7]) <= limit) and
+            (this.hdifference(a: this.htaps[8], b: this.htaps[9]) <= limit) and
+            (this.hdifference(a: this.htaps[9], b: this.htaps[10]) <= limit) and
+            (this.hdifference(a: this.htaps[10], b: this.htaps[11]) <= limit)
+}
+
+pri func lossy_filter.is_flat_high(first: base.u32, end: base.u32, flat: base.u32) base.bool {
+    var i      : base.u32
+    var center : base.u32[..= 4095]
+
+    i = args.first
+    while (i < args.end) and (i < 16) {
+        center = this.htaps[7]
+        if i >= 8 {
+            center = this.htaps[8]
+        }
+        if this.hdifference(a: this.htaps[i], b: center) > args.flat {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pri func lossy_filter.clip_high(value: base.u32) base.u32[..= 4095] {
+    return args.value.min(no_more_than: this.max_value)
+}

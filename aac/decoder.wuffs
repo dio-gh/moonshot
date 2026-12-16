@@ -1,0 +1,966 @@
+// A general AAC-LC decoder for 1,024- and 960-sample frames (frameLengthFlag
+// 0 and 1) at any standard sampling
+// frequency: channel configurations 1 to 7, 11, 12 and 14 or a program
+// config element, with single channel, channel pair, low frequency effects
+// and coupling channel elements (ISO/IEC 14496-3 4.6.8.3). Output channels
+// follow FFmpeg's order (sniff_channel_order in libavcodec/aac/aacdec.c).
+
+pub status "#unsupported AAC decoder configuration"
+pub status "#AAC decoder requires configuration"
+pub status "#unsupported AAC channel element"
+pub status "#invalid AAC coupling channel element"
+pub status "#invalid AAC unframed bit range"
+
+// FFmpeg's ff_aac_channel_map: per layer (normal, top, bottom), position
+// (front, side, back, LFE) and slot, an AVChannel number, 0xFE for
+// AV_CHAN_UNUSED or 0xFF for AV_CHAN_NONE.
+pri const AAC_CHANNEL_MAP : roarray[128] base.u8 = [
+    0x02, 0x06, 0x07, 0x00, 0x01, 0xFF,
+    0xFE, 0x09, 0x0A, 0xFF, 0xFF, 0xFF,
+    0xFE, 0x09, 0x0A, 0x04, 0x05, 0x08,
+    0x03, 0x23, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x0D, 0xFF, 0xFF, 0x0C, 0x0E, 0xFF,
+    0xFE, 0x24, 0x25, 0xFF, 0xFF, 0x0B,
+    0xFE, 0xFF, 0xFF, 0x0F, 0x11, 0x10,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x26, 0xFF, 0xFF, 0x27, 0x28, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    // Padding to 128 entries.
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+]
+
+// 2^(j/8) in Q62 for j from 0 to 7, rounded to nearest.
+pri const AAC_EIGHTH_POWERS_Q62 : roarray[8] base.u64 = [
+    0x4000_0000_0000_0000, 0x45CA_E0F1_F545_EB73, 0x4C1B_F828_C6DC_54B8, 0x52FF_6B54_D8A8_9C75,
+    0x5A82_7999_FCEF_3242, 0x62B3_9508_AA83_6D6F, 0x6BA2_7E65_6B4E_B57A, 0x7560_6373_EE92_1C97,
+]
+
+pub struct decoder?(
+    util : base.utility,
+    configured_rate : base.u32,
+    rate_index : base.u32[..= 15],
+    configuration : base.u32,
+    channel_count : base.u32[..= 64],
+    entry_count : base.u32[..= 64],
+    mask : base.u64,
+    noise_state : base.u32,
+    libfaac : base.u32,
+    current : base.u32[..= 64],
+    sniff_layout : base.u64,
+    cce_slots : base.u32[..= 4],
+
+    // SBR (HE-AAC v1) parsing, enabled by set_sbr_parsing. sbr_mode is 0
+    // without SBR, 1 with SBR and 2 while implicit SBR is undecided (until
+    // the first access unit has been decoded). The owner of an SBR fill
+    // element is the last SCE, CPE or LFE (its first output channel), 65
+    // for a CCE and 64 for none.
+    sbr_enabled : base.bool,
+    sbr_mode : base.u32[..= 2],
+    sbr_pending : base.bool,
+    sbr_seen : base.bool,
+    sbr_owner : base.u32,
+    sbr_owner_kind : base.u32,
+    sbr_output_rate : base.u32,
+    // SBR output (set_sbr_output): the frame's samples per channel and
+    // whether synthesize_channel stores the core for the QMF analysis.
+    sbr_output : base.bool,
+    sbr_core_mode : base.bool,
+    sbr_frame_samples : base.u32,
+    // AAC LTP (object type 4): long-term prediction for up to 8 channels.
+    ltp_mode : base.bool,
+    // The core frame: 1024 samples, or 960 with frameLengthFlag 1 (which
+    // this decoder supports without SBR or PS only).
+    frame_960 : base.bool,
+    frame_length : base.u32[..= 1024],
+) + (
+    config : audio_specific_config,
+    bands : band_table,
+    pair : lc_pair,
+    tns : tns_state,
+    synthesis : long_synthesis,
+    wide : wide_math,
+    sbr : sbr_state,
+    qmf : sbr_qmf,
+    hf : sbr_hf,
+    psd : ps_dsp,
+    sf : sbr_float,
+    // The core output of up to 8 channels for SBR, Q40 in 16-bit LSB units.
+    sbr_core : array[8192] base.u64,
+
+    // Layout entries in output order: element type (0 SCE, 1 CPE, 2 CCE,
+    // 3 LFE), instance tag, position, and the first output channel (or the
+    // coupling slot of a CCE).
+    entry_type : array[64] base.u8,
+    entry_tag : array[64] base.u8,
+    entry_position : array[64] base.u8,
+    entry_channel : array[64] base.u8,
+    // FFmpeg's elem_to_channel vector while sniffing the order.
+    e2c_position : array[64] base.u64,
+    e2c_type : array[64] base.u8,
+    e2c_tag : array[64] base.u8,
+    e2c_aac_position : array[64] base.u8,
+
+    // Bits the last successful decode read, from its first element ID
+    // through its END element (before any byte alignment).
+    consumed : base.u64,
+
+    // Per output channel: this frame's element type, tag and side (0 left
+    // or single, 1 right), window and TNS data, and its overlap history.
+    channel_present : array[64] base.u8,
+    channel_element : array[64] base.u8,
+    channel_tag : array[64] base.u8,
+    channel_side : array[64] base.u8,
+    channel_sequence : array[64] base.u8,
+    channel_shape : array[64] base.u8,
+    channel_previous_shape : array[64] base.u8,
+    channel_max_sfb : array[64] base.u8,
+    channel_tns : array[64] base.u64,
+    channel_ltp_present : array[64] base.u8,
+    channel_ltp_lag : array[64] base.u16,
+    channel_ltp_coef : array[64] base.u8,
+    channel_ltp_used : array[64] base.u64,
+    // Per LTP channel, the outputs of the two previous frames, Q36 PCM.
+    ltp_history : array[16384] base.u64,
+    ltp_pred : array[1024] base.u64,
+    x : array[65536] base.u64,
+    overlap_hi : array[65536] base.u64,
+    overlap_lo : array[65536] base.u64,
+
+    // Per coupling slot: presence, coupling point (0 before TNS, 1 between
+    // TNS and IMDCT, 3 after IMDCT), targets, gain lists and ICS data.
+    cce_tag : array[4] base.u8,
+    cce_present : array[4] base.u8,
+    cce_point : array[4] base.u8,
+    cce_targets : array[4] base.u8,
+    cce_sequence : array[4] base.u8,
+    cce_shape : array[4] base.u8,
+    cce_previous_shape : array[4] base.u8,
+    cce_max_sfb : array[4] base.u8,
+    cce_group_count : array[4] base.u8,
+    cce_tns : array[4] base.u64,
+    cce_group_length : array[32] base.u8,
+    cce_target_cpe : array[32] base.u8,
+    cce_target_tag : array[32] base.u8,
+    cce_target_select : array[32] base.u8,
+    cce_codebook : array[512] base.u8,
+    // Gains as 2^(exponent / 8), negated when gain_negative is set, per slot,
+    // list (up to 16) and flat band.
+    gain_exponent : array[8192] base.u32,
+    gain_negative : array[8192] base.u8,
+    cce_x : array[4096] base.u64,
+    cce_overlap_hi : array[4096] base.u64,
+    cce_overlap_lo : array[4096] base.u64,
+    cce_out_hi : array[4096] base.u64,
+    cce_out_lo : array[4096] base.u64,
+)
+
+// Supply a complete AudioSpecificConfig. A successful configuration resets
+// all history. A rejected configuration leaves the decoder unconfigured.
+pub func decoder.configure!(src: roslice base.u8) base.status {
+    var status : base.status
+    var rate : base.u32
+    var count : base.u32
+    var i : base.u32
+    var t : base.u32
+    var channels : base.u32
+    var slots : base.u32
+
+    this.configured_rate = 0
+    status = this.config.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    rate = this.config.core_sample_rate()
+    if (rate < 7350) or (rate > 96000) or
+            ((this.config.core_frame_length() <> 1024) and (this.config.core_frame_length() <> 960)) or
+            ((this.config.sbr_present() <> 0) and not this.sbr_enabled) or
+            ((this.config.ps_present() <> 0) and not this.sbr_enabled) {
+        return "#unsupported AAC decoder configuration"
+    }
+    // SBR and PS with 960-sample frames are not supported. Implicit SBR is
+    // rejected by decode when the first access unit carries it.
+    this.frame_960 = this.config.core_frame_length() == 960
+    if this.frame_960 and ((this.config.sbr_present() <> 0) or (this.config.ps_present() <> 0)) {
+        return "#unsupported AAC decoder configuration"
+    }
+    this.frame_length = 1024
+    if this.frame_960 {
+        this.frame_length = 960
+    }
+    this.bands.set_frame_960!(enable: this.frame_960)
+    this.tns.bands.set_frame_960!(enable: this.frame_960)
+    this.pair.left.bands.set_frame_960!(enable: this.frame_960)
+    this.pair.left.tns.bands.set_frame_960!(enable: this.frame_960)
+    this.pair.right.bands.set_frame_960!(enable: this.frame_960)
+    this.pair.right.tns.bands.set_frame_960!(enable: this.frame_960)
+    this.synthesis.set_frame_960!(enable: this.frame_960)
+    this.sbr_pending = false
+    this.sbr_output_rate = rate ~mod* 2
+    if not this.sbr_enabled {
+        this.sbr_mode = 0
+    } else if this.config.sbr_present() <> 0 {
+        this.sbr_mode = 1
+        this.sbr_output_rate = this.config.output_sample_rate()
+    } else if this.config.sbr_absent() <> 0 {
+        this.sbr_mode = 0
+    } else {
+        this.sbr_mode = 2
+    }
+    this.sbr.restart!(rate: rate ~mod* 2)
+    this.qmf.clear!()
+    this.hf.clear!()
+    this.psd.clear!()
+    this.sbr_frame_samples = this.frame_length
+    count = this.config.element_count()
+    if (count == 0) or (count > 64) {
+        return "#unsupported AAC decoder configuration"
+    }
+    // Reject duplicate (type, tag) pairs, which FFmpeg maps ambiguously.
+    i = 0
+    while (i < count) and (i < 64) {
+        t = i + 1
+        while (t < count) and (t < 64) {
+            if (this.config.element_type(i: i) == this.config.element_type(i: t)) and
+                    (this.config.element_tag(i: i) == this.config.element_tag(i: t)) {
+                return "#unsupported AAC decoder configuration"
+            }
+            t += 1
+        }
+        i ~mod+= 1
+    }
+
+    this.entry_count = count.min(no_more_than: 64)
+    i = 0
+    while (i < count) and (i < 64) {
+        this.entry_type[i] = (this.config.element_type(i: i) & 3) as base.u8
+        this.entry_tag[i] = (this.config.element_tag(i: i) & 15) as base.u8
+        this.entry_position[i] = (this.config.element_position(i: i) & 7) as base.u8
+        i += 1
+    }
+    this.mask = this.sniff!()
+
+    // Output channels follow the (possibly reordered) entries. Coupling
+    // channel elements take slots instead.
+    i = 0
+    while (i < count) and (i < 64) {
+        t = this.entry_type[i] as base.u32
+        if t == 2 {
+            if slots >= 4 {
+                return "#unsupported AAC decoder configuration"
+            }
+            this.entry_channel[i] = slots as base.u8
+            this.cce_tag[slots] = this.entry_tag[i]
+            slots += 1
+        } else {
+            if channels >= 64 {
+                return "#unsupported AAC decoder configuration"
+            }
+            this.entry_channel[i] = channels as base.u8
+            channels += 1
+            if t == 1 {
+                if channels >= 64 {
+                    return "#unsupported AAC decoder configuration"
+                }
+                channels += 1
+            }
+        }
+        i += 1
+    }
+    if channels == 0 {
+        return "#unsupported AAC decoder configuration"
+    }
+    if this.popcount(v: this.mask) <> channels {
+        this.mask = 0
+    }
+
+    if this.sbr_output and (this.sbr_mode <> 0) and (channels > 8) {
+        return "#unsupported AAC decoder configuration"
+    }
+    // LTP keeps history for up to 8 channels. Coupling channels are not
+    // supported with LTP.
+    this.ltp_mode = this.config.object_type() == 4
+    // LTP with 960-sample frames is not supported.
+    if this.ltp_mode and ((channels > 8) or (slots > 0) or this.frame_960) {
+        return "#unsupported AAC decoder configuration"
+    }
+    this.pair.left.prefix.ltp_allowed = this.ltp_mode
+    this.pair.right.prefix.ltp_allowed = this.ltp_mode
+    this.channel_count = channels.min(no_more_than: 64)
+    this.cce_slots = slots.min(no_more_than: 4)
+    this.configuration = this.config.channel_configuration()
+    this.rate_index = this.config.core_rate_index()
+    this.pair.left.rate_index = this.rate_index
+    this.pair.right.rate_index = this.rate_index
+    this.noise_state = 0x1F2E3D4C
+    i = 0
+    while i < 64 {
+        this.channel_previous_shape[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 65536 {
+        this.overlap_hi[i] = 0
+        this.overlap_lo[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 16384 {
+        this.ltp_history[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 64 {
+        this.channel_ltp_present[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 4096 {
+        this.cce_overlap_hi[i] = 0
+        this.cce_overlap_lo[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        this.cce_previous_shape[i] = 0
+        i += 1
+    }
+    this.configured_rate = rate
+    return ok
+}
+
+// Enable SBR (HE-AAC v1) parsing before configure: explicitly signaled SBR
+// is then accepted, and implicit SBR is detected in the first access unit.
+// SBR is parsed but not synthesized: decode still outputs the AAC core.
+pub func decoder.set_sbr_parsing!(enable: base.bool) {
+    this.sbr_enabled = args.enable
+    if not args.enable {
+        this.sbr_output = false
+    }
+}
+
+// Enable SBR output before configure (this also enables SBR parsing). With
+// SBR, each access unit gives frame_samples() (2048, or 1024 when the SBR
+// output is downsampled) samples per channel at sbr_info field 201's rate,
+// and a mono program is output as two identical channels; without SBR (no
+// SBR in the first access unit, or none signaled), the core frame (1024
+// samples, or 960 with frameLengthFlag 1) at the core rate. The PCM buffer must hold exactly 8192 bytes per SBR output channel
+// (at least two). Programs of more than eight channels with SBR signaled or
+// undecided are rejected by configure.
+pub func decoder.set_sbr_output!(enable: base.bool) {
+    this.sbr_output = args.enable
+    if args.enable {
+        this.sbr_enabled = true
+    }
+}
+
+// The number of samples per channel written by the last decode, or after
+// configure the core frame length (1024, or 960 with frameLengthFlag 1).
+pub func decoder.frame_samples() base.u32 {
+    return this.sbr_frame_samples
+}
+
+// SBR state for tests: fields 0 to 50 are described by sbr_state.info;
+// field 200 is the SBR mode (0 none, 1 SBR, 2 undecided), 201 the SBR
+// output rate, 202 the SBR output channel count (mono as stereo) and 203
+// whether SBR is downsampled.
+pub func decoder.sbr_info(channel: base.u32, field: base.u32, index: base.u32) base.u64 {
+    if args.field == 200 {
+        return this.sbr_mode as base.u64
+    } else if args.field == 201 {
+        return this.sbr_output_rate as base.u64
+    } else if args.field == 202 {
+        if this.channel_count == 1 {
+            return 2
+        }
+        return this.channel_count as base.u64
+    } else if args.field == 203 {
+        if this.sbr_output_rate < (this.configured_rate ~mod* 2) {
+            return 1
+        }
+        return 0
+    }
+    return this.sbr.info(channel: args.channel, field: args.field, index: args.index)
+}
+
+// The number of interleaved output channels.
+pub func decoder.channels() base.u32 {
+    return this.channel_count
+}
+
+// FFmpeg's channel layout mask (bit n for AVChannel n) of the output
+// channels in order, or 0 when FFmpeg leaves the order unspecified and
+// outputs channels in the order the program config element declares them.
+pub func decoder.channel_mask() base.u64 {
+    return this.mask
+}
+
+// The core sampling frequency, or 0 when unconfigured.
+pub func decoder.sample_rate() base.u32 {
+    return this.configured_rate
+}
+
+// 1 when the last decoded access unit had a fill element naming libfaac, as
+// FFmpeg's decoder reads it. FFmpeg then skips 1,024 samples of delay.
+pub func decoder.libfaac_signature() base.u32 {
+    return this.libfaac
+}
+
+pri func decoder.popcount(v: base.u64) base.u32 {
+    var x : base.u64
+    var n : base.u32
+    x = args.v
+    while x <> 0 {
+        x &= x ~mod- 1
+        n ~mod+= 1
+    }
+    return n
+}
+
+// FFmpeg's sniff_channel_order: assign AVChannel positions per layer and
+// position, then stable-sort the assigned entries by position mask. Returns
+// the layout mask, or 0 (keeping the configuration order) on failure.
+pri func decoder.sniff!() base.u64 {
+    var layer : base.u32
+    var position : base.u32
+    var total : base.u32
+    var i : base.u32
+    var n : base.u32
+    var next : base.u32
+    var p : base.u64
+    var t : base.u8
+    var g : base.u8
+    var a : base.u8
+    var assigned : base.bool
+
+    this.current = 0
+    this.sniff_layout = 0
+    while (layer < 3) and (this.current < this.entry_count) {
+        position = 1
+        while position <= 4 {
+            assigned = this.assign!(layer: layer.min(no_more_than: 2), position: position.min(no_more_than: 4))
+            if not assigned {
+                return 0
+            }
+            position += 1
+        }
+        layer ~mod+= 1
+    }
+    total = this.current
+
+    n = total
+    while n > 0 {
+        next = 0
+        i = 0
+        while (i < 63) and ((i + 1) < n) {
+            if this.e2c_position[i] > this.e2c_position[i + 1] {
+                p = this.e2c_position[i]
+                this.e2c_position[i] = this.e2c_position[i + 1]
+                this.e2c_position[i + 1] = p
+                t = this.e2c_type[i]
+                this.e2c_type[i] = this.e2c_type[i + 1]
+                this.e2c_type[i + 1] = t
+                g = this.e2c_tag[i]
+                this.e2c_tag[i] = this.e2c_tag[i + 1]
+                this.e2c_tag[i + 1] = g
+                a = this.e2c_aac_position[i]
+                this.e2c_aac_position[i] = this.e2c_aac_position[i + 1]
+                this.e2c_aac_position[i + 1] = a
+                next = i + 1
+            }
+            i += 1
+        }
+        n = next
+    }
+    i = 0
+    while (i < total) and (i < 64) {
+        this.entry_type[i] = this.e2c_type[i]
+        this.entry_tag[i] = this.e2c_tag[i]
+        this.entry_position[i] = this.e2c_aac_position[i]
+        i += 1
+    }
+    return this.sniff_layout
+}
+
+// FFmpeg's assign_channels for one layer and position, from this.current.
+// Returns false where FFmpeg's returns -1.
+pri func decoder.assign!(layer: base.u32[..= 2], position: base.u32[..= 4]) base.bool {
+    var count : base.u32
+    var first_cpe : base.u32
+    var parity : base.u32
+    var k : base.u32
+    var i : base.u32
+    var j : base.u32
+    var row : base.u32[..= 66]
+    var v : base.u32
+    var w : base.u32
+
+    // count_paired_channels.
+    k = this.current
+    while (k < this.entry_count) and (k < 64) {
+        if (this.entry_position[k] as base.u32) <> args.position {
+            break
+        }
+        if this.entry_type[k] == 1 {
+            if parity <> 0 {
+                if (args.position == 1) and (first_cpe == 0) {
+                    parity = 0
+                } else {
+                    return true
+                }
+            }
+            count ~mod+= 2
+            first_cpe = 1
+        } else {
+            count ~mod+= 1
+            if args.position <> 4 {
+                parity ^= 1
+            }
+        }
+        k += 1
+    }
+    if (parity <> 0) and (args.position == 1) and (first_cpe <> 0) {
+        return true
+    }
+    if count > 5 {
+        return true
+    }
+
+    row = (args.layer * 24) + (((args.position ~mod- 1) & 3) * 6)
+    i = this.current
+    if args.position == 4 {
+        while count > 0 {
+            v = AAC_CHANNEL_MAP[(row + (j & 7)) & 127] as base.u32
+            if v >= 0xFE {
+                return false
+            }
+            this.set_e2c!(i: i, positions: (1 as base.u64) << (v & 63), entry: i)
+            i ~mod+= 1
+            j ~mod+= 1
+            count ~mod-= 1
+        }
+        this.current = i.min(no_more_than: 64)
+        return true
+    }
+    if (count & 1) <> 0 {
+        v = AAC_CHANNEL_MAP[row & 127] as base.u32
+        if v == 0xFF {
+            return false
+        }
+        if v <> 0xFE {
+            this.set_e2c!(i: i, positions: (1 as base.u64) << (v & 63), entry: i)
+            i ~mod+= 1
+            count ~mod-= 1
+        }
+    }
+    j = 1
+    if (args.position <> 2) and (count <= 3) {
+        j = 3
+    }
+    while count >= 2 {
+        v = AAC_CHANNEL_MAP[(row + (j & 7)) & 127] as base.u32
+        w = AAC_CHANNEL_MAP[(row + ((j & 7) + 1)) & 127] as base.u32
+        if (v >= 0xFE) or (w >= 0xFE) {
+            return false
+        }
+        if this.entry_type[i & 63] == 1 {
+            this.set_e2c!(i: i, positions: ((1 as base.u64) << (v & 63)) | ((1 as base.u64) << (w & 63)), entry: i)
+            i ~mod+= 1
+        } else {
+            this.set_e2c!(i: i, positions: (1 as base.u64) << (v & 63), entry: i)
+            this.set_e2c!(i: i ~mod+ 1, positions: (1 as base.u64) << (w & 63), entry: i ~mod+ 1)
+            i ~mod+= 2
+        }
+        j = (j ~mod+ 2) & 7
+        count ~mod-= 2
+    }
+    if (count & 1) <> 0 {
+        v = AAC_CHANNEL_MAP[(row + 5) & 127] as base.u32
+        if v >= 0xFE {
+            return false
+        }
+        this.set_e2c!(i: i, positions: (1 as base.u64) << (v & 63), entry: i)
+        i ~mod+= 1
+    }
+    this.current = i.min(no_more_than: 64)
+    return true
+}
+
+pri func decoder.set_e2c!(i: base.u32, positions: base.u64, entry: base.u32) {
+    this.e2c_position[args.i & 63] = args.positions
+    this.e2c_type[args.i & 63] = this.entry_type[args.entry & 63]
+    this.e2c_tag[args.i & 63] = this.entry_tag[args.entry & 63]
+    this.e2c_aac_position[args.i & 63] = this.entry_position[args.entry & 63]
+    this.sniff_layout |= args.positions
+}
+
+// The layout entry of an element type and tag, or 64 when absent.
+pri func decoder.find_entry(element: base.u32, tag: base.u32) base.u32 {
+    var i : base.u32
+    while (i < this.entry_count) and (i < 64) {
+        if ((this.entry_type[i] as base.u32) == args.element) and
+                ((this.entry_tag[i] as base.u32) == args.tag) {
+            return i
+        }
+        i += 1
+    }
+    return 64
+}
+
+// The first output channel of the ordinal-th SCE, CPE or LFE element of a
+// frame, with the given type and tag, or 64 when it has none. Program
+// config elements map elements by type and tag. Indexed channel
+// configurations map them by position, as FFmpeg's ff_aac_get_che does,
+// including its accommodation of an SCE in place of a final LFE (or vice
+// versa) and of two SCEs in place of a stereo CPE.
+pri func decoder.element_channel(element: base.u32, tag: base.u32, ordinal: base.u32) base.u32 {
+    var entry : base.u32
+    var expected : base.u32
+    var count : base.u32
+
+    if this.configuration == 0 {
+        entry = this.find_entry(element: args.element, tag: args.tag)
+        if entry >= 64 {
+            return 64
+        }
+        return this.entry_channel[entry] as base.u32
+    }
+    count = this.config.element_count()
+    if args.ordinal >= count {
+        return 64
+    }
+    expected = this.config.element_type(i: args.ordinal)
+    if (expected == args.element) or
+            (((args.ordinal ~mod+ 1) == count) and (this.configuration >= 4) and
+            ((expected == 0) or (expected == 3)) and ((args.element == 0) or (args.element == 3))) {
+        entry = this.find_entry(element: expected, tag: this.config.element_tag(i: args.ordinal))
+        if entry >= 64 {
+            return 64
+        }
+        return this.entry_channel[entry] as base.u32
+    }
+    if (this.configuration == 2) and (args.element == 0) and (args.ordinal < 2) {
+        return args.ordinal
+    }
+    return 64
+}
+
+// Decode one raw access unit (a raw_data_block). The destination is exactly
+// 4096 bytes (3840 with 960-sample frames: 4 bytes per frame_samples())
+// per output channel of interleaved signed PCM Q24 words in
+// little-endian order (1.0 equals 16777216), which saturate at the signed
+// 32-bit limits. Channels whose elements are absent from the access unit
+// are silent. The access unit must fill src exactly (up to the final byte
+// alignment).
+pub func decoder.decode!(src: roslice base.u8, pcm: slice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_block!(src: args.src, pcm: args.pcm, start_bit: 0,
+        end_bit: 0, framed: true)
+    return status
+}
+
+// Decode one raw_data_block that is not framed by its container (ADIF,
+// LATM): it starts at bit start_bit of src (bit 0 is the most significant
+// bit of src[0]) and must end, after its END element, at or before end_bit
+// (exclusive; 0 means the end of src). The data_stream_element byte
+// alignment is relative to src[0], so src should start where the container
+// defines that alignment. consumed_bits() then gives the block's length in
+// bits, so the next block of an ADIF stream starts at start_bit plus that.
+// The PCM destination is as for decode!.
+pub func decoder.decode_unframed!(src: roslice base.u8, start_bit: base.u64, end_bit: base.u64,
+    pcm: slice base.u8) base.status {
+    var status : base.status
+    var limit : base.u64
+
+    if (args.start_bit >> 3) >= args.src.length() {
+        return "#invalid AAC unframed bit range"
+    }
+    limit = args.end_bit
+    if limit == 0 {
+        limit = 0xFFFF_FFFF_FFFF_FFFF
+    } else if (limit <= args.start_bit) or (((limit ~sat+ 7) >> 3) > args.src.length()) {
+        return "#invalid AAC unframed bit range"
+    }
+    status = this.decode_block!(src: args.src, pcm: args.pcm, start_bit: args.start_bit,
+        end_bit: limit, framed: false)
+    return status
+}
+
+// The bits that the last successful decode! or decode_unframed! read: from
+// the block's first bit through its END element, before byte alignment.
+pub func decoder.consumed_bits() base.u64 {
+    return this.consumed
+}
+
+pri func decoder.decode_block!(src: roslice base.u8, pcm: slice base.u8, start_bit: base.u64,
+    end_bit: base.u64, framed: base.bool) base.status {
+    var status : base.status
+    var element : base.u32
+    var tag : base.u32
+    var ordinal : base.u32
+    var channel : base.u32
+    var offset : base.u64
+    var end : base.u64
+    var i : base.u32
+    var c : base.u32
+
+    if this.configured_rate == 0 {
+        return "#AAC decoder requires configuration"
+    }
+    if this.sbr_output {
+        if args.pcm.length() <> ((this.channel_count.max(no_less_than: 2) as base.u64) * 8192) {
+            return "#invalid AAC long synthesis buffer length"
+        }
+    } else if args.pcm.length() <> ((this.channel_count as base.u64) * ((this.frame_length as base.u64) * 4)) {
+        return "#invalid AAC long synthesis buffer length"
+    }
+    i = 0
+    while i < 64 {
+        this.channel_present[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        this.cce_present[i] = 0
+        i += 1
+    }
+
+    if this.sbr_pending {
+        this.sbr.end_frame!()
+        this.sbr_pending = false
+    }
+    this.sbr.begin_frame!()
+    this.sbr_owner = 64
+    this.sbr_seen = false
+
+    this.libfaac = 0
+    this.pair.left.libfaac_signature = 0
+    this.consumed = 0
+    this.pair.left.prefix.bits.bit_offset = args.start_bit
+    this.pair.left.prefix.bits.exhausted = 0
+    while true {
+        element = this.pair.left.read_element_id!(src: args.src)
+        if this.pair.left.libfaac_signature <> 0 {
+            this.libfaac = 1
+        }
+        if this.pair.left.prefix.bits.exhausted <> 0 {
+            return "#truncated AAC spectral frame"
+        }
+        if element == 7 {
+            break
+        }
+        offset = this.pair.left.prefix.bits.bit_offset
+        if element == 4 {
+            status = this.skip_data_element!(src: args.src)
+        } else if element == 5 {
+            status = this.skip_program_config!(src: args.src)
+        } else if element == 2 {
+            status = this.decode_coupling!(src: args.src)
+            this.sbr_owner = 65
+        } else if element == 6 {
+            // An SBR fill element, for the last channel element.
+            if this.sbr_mode <> 0 {
+                if this.frame_960 {
+                    return "#unsupported AAC spectral frame"
+                }
+                if this.sbr_owner == 65 {
+                    return "#unsupported AAC spectral frame"
+                } else if this.sbr_owner < 64 {
+                    this.sbr_seen = true
+                    this.sbr.decode_extension!(src: args.src,
+                        start: this.pair.left.sbr_fill_start,
+                        count: this.pair.left.sbr_fill_count,
+                        channel: this.sbr_owner, kind: this.sbr_owner_kind,
+                        mono_output: this.channel_count == 1)
+                }
+            }
+        } else if (element == 0) or (element == 3) {
+            status = this.pair.left.prefix.decode_element!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            tag = this.pair.left.prefix.saved_tag
+            channel = this.element_channel(element: element, tag: tag, ordinal: ordinal)
+            ordinal ~mod+= 1
+            if channel >= this.channel_count {
+                return "#unsupported AAC channel element"
+            }
+            this.pair.left.allow_intensity = 0
+            status = this.pair.left.decode_channel!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            this.pair.left.noise_state = this.noise_state
+            status = this.pair.left.dequantize!()
+            if not status.is_ok() {
+                return status
+            }
+            this.noise_state = this.pair.left.noise_state
+            this.store_channel!(channel: channel, element: element, tag: tag, side: 0, right: false)
+            this.sbr.note_element!(channel: channel, kind: element, tag: tag)
+            this.sbr_owner = channel
+            this.sbr_owner_kind = element
+        } else if element == 1 {
+            this.pair.noise_state = this.noise_state
+            status = this.pair.decode_spectra!(src: args.src, bit_offset: offset)
+            if not status.is_ok() {
+                return status
+            }
+            this.noise_state = this.pair.noise_state
+            tag = this.pair.left.prefix.saved_tag
+            channel = this.element_channel(element: element, tag: tag, ordinal: ordinal)
+            ordinal ~mod+= 1
+            if (channel ~mod+ 1) >= this.channel_count {
+                return "#unsupported AAC channel element"
+            }
+            this.store_channel!(channel: channel, element: element, tag: tag, side: 0, right: false)
+            this.store_channel!(channel: channel ~mod+ 1, element: element, tag: tag, side: 1, right: true)
+            this.sbr.note_element!(channel: channel, kind: element, tag: tag)
+            this.sbr_owner = channel
+            this.sbr_owner_kind = element
+            // Continue after the pair, from the right channel's reader.
+            this.pair.left.prefix.bits.bit_offset = this.pair.right.prefix.bits.bit_offset
+            if this.pair.right.libfaac_signature <> 0 {
+                this.libfaac = 1
+            }
+        } else {
+            return "#unsupported AAC spectral frame"
+        }
+        if not status.is_ok() {
+            return status
+        }
+    }
+    end = this.pair.left.prefix.bits.bit_offset
+    if args.framed {
+        if ((end ~sat+ 7) >> 3) <> args.src.length() {
+            return "#invalid AAC spectral frame"
+        }
+    } else if (end > args.end_bit) or (((end ~sat+ 7) >> 3) > args.src.length()) {
+        return "#truncated AAC spectral frame"
+    }
+    this.consumed = end ~sat- args.start_bit
+    if this.sbr_mode == 2 {
+        this.sbr_mode = 0
+        if this.sbr_seen {
+            this.sbr_mode = 1
+        }
+    }
+    if this.sbr_mode == 1 {
+        this.sbr_pending = true
+    }
+    this.sbr_core_mode = this.sbr_output and (this.sbr_mode == 1)
+    this.sbr_frame_samples = this.frame_length
+
+    // Coupling channels: TNS, then synthesis of independently switched ones.
+    i = 0
+    while i < 4 {
+        if this.cce_present[i] <> 0 {
+            status = this.finish_coupling!(src: args.src, slot: i)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        i += 1
+    }
+    c = 0
+    while c < this.channel_count {
+        status = this.synthesize_channel!(src: args.src, channel: c, pcm: args.pcm)
+        if not status.is_ok() {
+            return status
+        }
+        c ~mod+= 1
+    }
+    if this.sbr_core_mode {
+        status = this.sbr_synthesize!(pcm: args.pcm)
+        return status
+    }
+    return ok
+}
+
+// Copy the left (or right) spectrum of the pair and its window data into
+// an output channel slot.
+pri func decoder.store_channel!(channel: base.u32, element: base.u32, tag: base.u32, side: base.u32, right: base.bool) {
+    var c : base.u32[..= 63]
+    var base_line : base.u32[..= 64512]
+    var i : base.u32
+
+    c = args.channel & 63
+    base_line = c * 1024
+    this.channel_present[c] = 1
+    this.channel_element[c] = (args.element & 3) as base.u8
+    this.channel_tag[c] = (args.tag & 15) as base.u8
+    this.channel_side[c] = (args.side & 1) as base.u8
+    if args.right {
+        this.channel_sequence[c] = (this.pair.right.prefix.saved_window_sequence & 3) as base.u8
+        this.channel_shape[c] = (this.pair.right.prefix.saved_window_shape & 1) as base.u8
+        this.channel_max_sfb[c] = (this.pair.right.prefix.saved_max_sfb & 63) as base.u8
+        this.channel_tns[c] = this.pair.right.tns_offset
+        this.channel_ltp_present[c] = (this.pair.right.prefix.saved_ltp_present & 1) as base.u8
+        this.channel_ltp_lag[c] = (this.pair.right.prefix.saved_ltp_lag & 2047) as base.u16
+        this.channel_ltp_coef[c] = (this.pair.right.prefix.saved_ltp_coef & 7) as base.u8
+        this.channel_ltp_used[c] = this.pair.right.prefix.saved_ltp_used
+        while i < 1024 {
+            this.x[base_line + i] = this.pair.right.x[i]
+            i += 1
+        }
+    } else {
+        this.channel_sequence[c] = (this.pair.left.prefix.saved_window_sequence & 3) as base.u8
+        this.channel_shape[c] = (this.pair.left.prefix.saved_window_shape & 1) as base.u8
+        this.channel_max_sfb[c] = (this.pair.left.prefix.saved_max_sfb & 63) as base.u8
+        this.channel_tns[c] = this.pair.left.tns_offset
+        this.channel_ltp_present[c] = (this.pair.left.prefix.saved_ltp_present & 1) as base.u8
+        this.channel_ltp_lag[c] = (this.pair.left.prefix.saved_ltp_lag & 2047) as base.u16
+        this.channel_ltp_coef[c] = (this.pair.left.prefix.saved_ltp_coef & 7) as base.u8
+        this.channel_ltp_used[c] = this.pair.left.prefix.saved_ltp_used
+        while i < 1024 {
+            this.x[base_line + i] = this.pair.left.x[i]
+            i += 1
+        }
+    }
+}
+
+// data_stream_element (4.4.2.7), from its element ID: skipped, aligning
+// relative to the start of the access unit.
+pri func decoder.skip_data_element!(src: roslice base.u8) base.status {
+    var align : base.u32
+    var count : base.u32
+    var ignored : base.u32
+
+    ignored = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 7)
+    align = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+    count = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 8)
+    if count == 255 {
+        ignored = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 8)
+        count = 255 + (ignored & 255)
+    }
+    if align <> 0 {
+        this.pair.left.prefix.bits.bit_offset = (this.pair.left.prefix.bits.bit_offset ~sat+ 7) & 0xFFFF_FFFF_FFFF_FFF8
+    }
+    this.pair.left.prefix.bits.bit_offset ~sat+= (count as base.u64) * 8
+    if (this.pair.left.prefix.bits.bit_offset >> 3) > args.src.length() {
+        return "#truncated AAC spectral frame"
+    }
+    return ok
+}
+
+// An in-band program_config_element, from its element ID, is skipped.
+pri func decoder.skip_program_config!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    this.config.bits.bit_offset = this.pair.left.prefix.bits.bit_offset ~sat+ 3
+    this.config.bits.exhausted = 0
+    status = this.config.read_pce!(src: args.src)
+    if not status.is_ok() {
+        return "#truncated AAC spectral frame"
+    }
+    this.pair.left.prefix.bits.bit_offset = this.config.bits.bit_offset
+    return ok
+}

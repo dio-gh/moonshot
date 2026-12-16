@@ -1,0 +1,130 @@
+// SILK long-term prediction and re-whitening based on libopus 1.6.1
+// silk/decode_core.c and silk/LPC_analysis_filter.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pri func silk_core.prepare_ltp!(gain: base.u32[..= 0x7FFF_FFFF], adj: base.i32,
+        first: base.bool, rewhiten: base.bool, scale_q14: base.u32[..= 32767]) base.status {
+    var end       : base.u32[..= 640]
+    var start     : base.u32[..= 640]
+    var needed    : base.u32[..= 290]
+    var i         : base.u32
+    var synthesis : base.i32
+    var inverse   : base.i32
+    var scaled    : base.i32
+
+    end = this.pcm_position
+    needed = this.lag + 2
+    if end < (needed + this.order) {
+        return "#invalid SILK synthesis input"
+    }
+    start = end ~sat- needed
+    if args.rewhiten {
+        this.ltp_start = start
+        inverse = this.inverse_gain_q31(gain: args.gain)
+        if args.first {
+            scaled = this.math.wrap_i32(value: this.math.floor_shift(
+                    value: (inverse as base.i64) * (args.scale_q14 as base.i64), shift: 16))
+            inverse = this.math.wrap_i32(value: (scaled as base.i64) * (4 as base.i64))
+        }
+        i = start
+        while (i < end) and (i < 640) {
+            synthesis = this.rewhiten_sample(position: i, order: this.order)
+            this.ltp_history[i] = this.math.wrap_i32(value: this.math.floor_shift(
+                    value: (synthesis as base.i64) * (inverse as base.i64), shift: 16))
+            i += 1
+        }
+    } else {
+        // A producer can only reference initialized history from the most
+        // recent re-whitening step or the intervening prediction output.
+        if start < this.ltp_start {
+            return "#invalid SILK synthesis input"
+        }
+        if args.adj <> 65536 {
+            i = start
+            while (i < end) and (i < 640) {
+                this.ltp_history[i] = this.math.wrap_i32(value: this.math.floor_shift(
+                        value: (this.ltp_history[i] as base.i64) * (args.adj as base.i64), shift: 16))
+                i += 1
+            }
+        }
+    }
+    return ok
+}
+
+pri func silk_core.rewhiten_sample(position: base.u32[..= 639], order: base.u32[..= 16]) base.i32 {
+    var i            : base.u32
+    var sample_index : base.u32
+    var prediction   : base.i32
+    var residual     : base.i32
+    var rounded      : base.i64
+
+    while (i < args.order) and (i < 16) {
+        sample_index = (args.position ~sat- i) ~sat- 1
+        if sample_index >= 640 {
+            return 0
+        }
+        prediction = this.math.wrap_i32(value: (prediction as base.i64) +
+                ((this.pcm_history[sample_index] as base.i64) * (this.coefficients[i] as base.i64)))
+        i += 1
+    }
+    residual = this.math.wrap_i32(value: ((this.pcm_history[args.position] as base.i64) *
+            (4096 as base.i64)) - (prediction as base.i64))
+    rounded = this.math.round_shift(value: residual as base.i64, shift: 12)
+    if rounded < -32768 {
+        return -32768
+    } else if rounded > 32767 {
+        return 32767
+    }
+    return rounded as base.i32
+}
+
+pri func silk_core.predict_ltp(src: base.i32, position: base.u32) base.i32 {
+    var base_index : base.u32
+    var i          : base.u32
+    var index      : base.u32
+    var predicted  : base.i32
+
+    base_index = (args.position ~sat- this.lag) ~sat+ 2
+    predicted = 2
+    while i < 5 {
+        index = base_index ~sat- i
+        if index >= 640 {
+            return args.src
+        }
+        predicted = this.math.wrap_i32(value: (predicted as base.i64) + this.math.floor_shift(
+                value: (this.ltp_history[index] as base.i64) * (this.taps[i] as base.i64), shift: 16))
+        i += 1
+    }
+    return this.math.wrap_i32(value: (args.src as base.i64) + ((predicted as base.i64) * (2 as base.i64)))
+}
+
+// INVERSE32_varQ with positive denominator and Q47 result. The normalized
+// reciprocal (Q61 minus gain headroom) is also used by the LPC test.
+pri func silk_core.inverse_gain_q31(gain: base.u32[..= 0x7FFF_FFFF]) base.i32 {
+    var gain       : base.u32[..= 0x7FFF_FFFF]
+    var headroom   : base.u32[..= 30]
+    var shift      : base.i32
+    var distance   : base.u32
+    var reciprocal : base.i32
+
+    if args.gain == 0 {
+        return 0
+    }
+    gain = args.gain
+    while (gain < 0x4000_0000) and (headroom < 30) {
+        gain <<= 1
+        headroom += 1
+    }
+    reciprocal = this.math.normalized_reciprocal(normalized: gain)
+    shift = (14 as base.i32) - (headroom as base.i32)
+    if shift <= -1 {
+        distance = (-(shift as base.i64)) as base.u32
+        return this.math.left_shift_saturate_i32(value: reciprocal,
+                shift: distance.max(no_less_than: 1).min(no_more_than: 31))
+    } else if shift == 0 {
+        return reciprocal
+    }
+    distance = shift as base.u32
+    return this.math.wrap_i32(value: this.math.floor_shift(value: reciprocal as base.i64,
+            shift: distance.max(no_less_than: 1).min(no_more_than: 32)))
+}

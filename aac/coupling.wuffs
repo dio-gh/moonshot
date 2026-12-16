@@ -1,0 +1,683 @@
+// Coupling channel elements (ISO/IEC 14496-3 4.4.2.1 and 4.6.8.3), and the
+// general decoder's per-channel synthesis.
+//
+// A coupling channel is an individual_channel_stream whose spectrum, after
+// its own TNS, is added to target channels: scaled per band before TNS or
+// between TNS and the IMDCT (dependently switched), or after its own IMDCT,
+// windowing and overlap-add with one common gain per target (independently
+// switched). Gains are cc_scale^(-gain) with cc_scale = 2^(2^(scale - 3)),
+// that is 2^(e / 8) with e = -(gain << scale), negated for odd gains when
+// gain_element_sign is set (as FFmpeg's decode_cce and the ISO reference
+// software read them). The first gain list is 1. Targets match by element
+// type and instance tag (FFmpeg compares the tag to its internal element
+// index instead, which differs when a program config element's tags are
+// not consecutive from zero).
+
+// Parse a coupling_channel_element whose element ID starts at the bit
+// reader's position, and its ICS up to inverse quantization and noise.
+pri func decoder.decode_coupling!(src: roslice base.u8) base.status {
+    var status : base.status
+    var ignored : base.u32
+    var tag : base.u32
+    var slot : base.u32[..= 3]
+    var found : base.bool
+    var i : base.u32
+    var independent : base.u32
+    var targets : base.u32
+    var lists : base.u32
+    var cpe : base.u32
+    var select : base.u32
+    var domain : base.u32
+    var sign : base.u32
+    var scale : base.u32[..= 3]
+    var list : base.u32
+    var common : base.u32
+    var symbol : base.u32
+    var gain : base.u32
+    var t : base.u32
+    var negative : base.u32
+    var exponent : base.u32
+    var bands : base.u32[..= 128]
+    var flat : base.u32
+    var index : base.u32
+    var line : base.u32
+
+    ignored = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 3)
+    tag = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 4)
+    while (i < this.cce_slots) and (i < 4) {
+        if (this.cce_tag[i & 3] as base.u32) == tag {
+            slot = i & 3
+            found = true
+            break
+        }
+        i += 1
+    }
+    if not found {
+        return "#unsupported AAC channel element"
+    }
+    if this.cce_present[slot] <> 0 {
+        return "#invalid AAC coupling channel element"
+    }
+
+    independent = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+    targets = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 3)
+    targets = (targets & 7) + 1
+    i = 0
+    while (i < targets) and (i < 8) {
+        lists ~mod+= 1
+        cpe = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+        t = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 4)
+        select = 2
+        if cpe <> 0 {
+            select = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 2)
+            if select == 3 {
+                lists ~mod+= 1
+            }
+        }
+        index = (slot * 8) + i
+        this.cce_target_cpe[index] = (cpe & 1) as base.u8
+        this.cce_target_tag[index] = (t & 15) as base.u8
+        this.cce_target_select[index] = (select & 3) as base.u8
+        i += 1
+    }
+    domain = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+    sign = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+    t = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 2)
+    scale = t & 3
+    this.cce_targets[slot] = (targets & 15) as base.u8
+    this.cce_point[slot] = (domain & 1) as base.u8
+    if independent <> 0 {
+        this.cce_point[slot] = 3
+    }
+
+    this.pair.left.prefix.saved_global_gain = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 8)
+    status = this.pair.left.prefix.read_ics_info!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.pair.left.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+    this.pair.left.allow_intensity = 0
+    status = this.pair.left.decode_channel!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.pair.left.noise_state = this.noise_state
+    status = this.pair.left.dequantize!()
+    if not status.is_ok() {
+        return status
+    }
+    this.noise_state = this.pair.left.noise_state
+
+    // Gain lists. The first list is 1 everywhere.
+    t = (this.pair.left.group_count as base.u32) * (this.pair.left.prefix.saved_max_sfb & 63)
+    bands = t.min(no_more_than: 128)
+    flat = 0
+    while flat < 128 {
+        this.gain_exponent[((slot as base.u32) * 2048) + flat] = 0
+        this.gain_negative[((slot as base.u32) * 2048) + flat] = 0
+        flat += 1
+    }
+    list = 1
+    while (list < lists) and (list < 16) {
+        common = 1
+        if independent == 0 {
+            common = this.pair.left.prefix.bits.read_bits!(src: args.src, n: 1)
+        }
+        if common <> 0 {
+            symbol = this.pair.left.prefix.bits.read_scalefactor_delta!(src: args.src)
+            if symbol > 120 {
+                return "#invalid AAC coupling channel element"
+            }
+            gain = symbol ~mod- 60
+            exponent = (0 as base.u32) ~mod- (gain ~mod<< scale)
+            flat = 0
+            while flat < 128 {
+                this.gain_exponent[((slot as base.u32) * 2048) + ((list & 15) * 128) + (flat & 127)] = exponent
+                this.gain_negative[((slot as base.u32) * 2048) + ((list & 15) * 128) + (flat & 127)] = 0
+                flat += 1
+            }
+        } else {
+            gain = 0
+            flat = 0
+            while (flat < bands) and (flat < 128) {
+                if this.pair.left.band_codebook[flat & 127] <> 0 {
+                    symbol = this.pair.left.prefix.bits.read_scalefactor_delta!(src: args.src)
+                    if symbol > 120 {
+                        return "#invalid AAC coupling channel element"
+                    }
+                    gain = gain ~mod+ (symbol ~mod- 60)
+                    t = gain
+                    negative = 0
+                    if sign <> 0 {
+                        negative = t & 1
+                        t = this.arithmetic_half(v: t)
+                    }
+                    this.gain_exponent[((slot as base.u32) * 2048) + ((list & 15) * 128) + (flat & 127)] =
+                            (0 as base.u32) ~mod- (t ~mod<< scale)
+                    this.gain_negative[((slot as base.u32) * 2048) + ((list & 15) * 128) + (flat & 127)] =
+                            (negative & 1) as base.u8
+                }
+                flat += 1
+            }
+        }
+        list ~mod+= 1
+    }
+    if this.pair.left.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+
+    this.cce_present[slot] = 1
+    this.cce_sequence[slot] = (this.pair.left.prefix.saved_window_sequence & 3) as base.u8
+    this.cce_shape[slot] = (this.pair.left.prefix.saved_window_shape & 1) as base.u8
+    this.cce_max_sfb[slot] = (this.pair.left.prefix.saved_max_sfb & 63) as base.u8
+    this.cce_group_count[slot] = this.pair.left.group_count as base.u8
+    this.cce_tns[slot] = this.pair.left.tns_offset
+    i = 0
+    while i < 8 {
+        this.cce_group_length[((slot as base.u32) * 8) + i] = this.pair.left.window_group_length[i]
+        i += 1
+    }
+    flat = 0
+    while flat < 128 {
+        this.cce_codebook[((slot as base.u32) * 128) + flat] = this.pair.left.band_codebook[flat]
+        flat += 1
+    }
+    line = 0
+    while line < 1024 {
+        this.cce_x[((slot as base.u32) * 1024) + line] = this.pair.left.x[line]
+        line += 1
+    }
+    return ok
+}
+
+// v / 2 rounded toward negative infinity, for a two's-complement word.
+pri func decoder.arithmetic_half(v: base.u32) base.u32 {
+    if (args.v >> 31) <> 0 {
+        return 0xFFFF_FFFF ^ ((0xFFFF_FFFF ^ args.v) >> 1)
+    }
+    return args.v >> 1
+}
+
+// Apply TNS at the given bit offset to the 1,024-line spectrum at x or
+// cce_x (from line base_line).
+pri func decoder.apply_tns!(src: roslice base.u8, bit_offset: base.u64, short: base.bool,
+        max_sfb: base.u32, coupling: base.bool, base_line: base.u32[..= 64512]) base.status {
+    var status : base.status
+    var i : base.u32
+
+    if args.bit_offset == 0 {
+        return ok
+    }
+    status = this.tns.parse!(src: args.src, bit_offset: args.bit_offset, short: args.short)
+    if not status.is_ok() {
+        return status
+    }
+    if args.coupling {
+        while i < 1024 {
+            this.tns.x[i] = this.cce_x[(args.base_line + i) & 4095]
+            i += 1
+        }
+    } else {
+        while i < 1024 {
+            this.tns.x[i] = this.x[args.base_line + i]
+            i += 1
+        }
+    }
+    status = this.tns.filter_spectrum!(rate_index: this.rate_index, max_sfb: args.max_sfb)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    if args.coupling {
+        while i < 1024 {
+            this.cce_x[(args.base_line + i) & 4095] = this.tns.x[i]
+            i += 1
+        }
+    } else {
+        while i < 1024 {
+            this.x[args.base_line + i] = this.tns.x[i]
+            i += 1
+        }
+    }
+    return ok
+}
+
+// A coupling channel's TNS, then, when independently switched, its IMDCT,
+// windowing and overlap-add into cce_out.
+pri func decoder.finish_coupling!(src: roslice base.u8, slot: base.u32) base.status {
+    var status : base.status
+    var s : base.u32[..= 3]
+    var i : base.u32
+    var k : base.u32[..= 4095]
+    var hi : base.u64
+    var lo : base.u64
+    var sum : base.u64
+
+    s = args.slot & 3
+    status = this.apply_tns!(src: args.src, bit_offset: this.cce_tns[s],
+            short: this.cce_sequence[s] == 2, max_sfb: this.cce_max_sfb[s] as base.u32,
+            coupling: true, base_line: s * 1024)
+    if not status.is_ok() {
+        return status
+    }
+    if this.cce_point[s] <> 3 {
+        return ok
+    }
+    while i < 1024 {
+        this.synthesis.spectrum[i] = this.cce_x[(s * 1024) + i]
+        i += 1
+    }
+    status = this.synthesis.window_block!(sequence: this.cce_sequence[s] as base.u32,
+            shape: this.cce_shape[s] as base.u32, previous_shape: this.cce_previous_shape[s] as base.u32)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while (i < this.frame_length) and (i < 1024) {
+        k = (s * 1024) + i
+        hi = this.synthesis.block_hi[i]
+        lo = this.synthesis.block_lo[i]
+        sum = lo ~mod+ this.cce_overlap_lo[k]
+        hi ~mod+= this.cce_overlap_hi[k]
+        if sum < lo {
+            hi ~mod+= 1
+        }
+        this.cce_out_hi[k] = hi
+        this.cce_out_lo[k] = sum
+        this.cce_overlap_hi[k] = this.synthesis.block_hi[this.frame_length + i]
+        this.cce_overlap_lo[k] = this.synthesis.block_lo[this.frame_length + i]
+        i += 1
+    }
+    this.cce_previous_shape[s] = this.cce_shape[s]
+    return ok
+}
+
+// Apply the coupling channels at one coupling point (0 or 1) that target
+// an output channel's element.
+pri func decoder.couple_spectrum!(channel: base.u32[..= 63], point: base.u32) base.status {
+    var status : base.status
+    var slot : base.u32
+    var t : base.u32
+    var k : base.u32
+    var index : base.u32
+    var select : base.u32
+    var element : base.u32
+    var tag : base.u32
+    var side : base.u32
+
+    element = this.channel_element[args.channel] as base.u32
+    tag = this.channel_tag[args.channel] as base.u32
+    side = this.channel_side[args.channel] as base.u32
+    while slot < 4 {
+        if (this.cce_present[slot & 3] <> 0) and ((this.cce_point[slot & 3] as base.u32) == args.point) {
+            index = 0
+            t = 0
+            while (t < (this.cce_targets[slot & 3] as base.u32)) and (t < 8) {
+                k = ((slot & 3) * 8) + t
+                select = this.cce_target_select[k] as base.u32
+                if ((this.cce_target_cpe[k] as base.u32) == element) and
+                        ((this.cce_target_tag[k] as base.u32) == tag) {
+                    if (side == 0) and (select <> 1) {
+                        status = this.couple_lines!(channel: args.channel, slot: slot, list: index)
+                    } else if (side == 1) and (select <> 2) {
+                        if select == 3 {
+                            status = this.couple_lines!(channel: args.channel, slot: slot, list: index ~mod+ 1)
+                        } else {
+                            status = this.couple_lines!(channel: args.channel, slot: slot, list: index)
+                        }
+                    }
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                index ~mod+= 1
+                if select == 3 {
+                    index ~mod+= 1
+                }
+                t += 1
+            }
+        }
+        slot ~mod+= 1
+    }
+    return ok
+}
+
+// The gain mantissa (2^(j / 8) in Q62) and the shift that rounds a product
+// with it to the multiplicand's scale, for round_shift!. Shifts above 191
+// mean a zero contribution; zero means the gain is too large.
+pri func decoder.gain_shift(exponent: base.u32) base.u32 {
+    var whole : base.u32
+    // floor(exponent / 8) in two's complement, then 126 - whole.
+    whole = this.arithmetic_half(v: this.arithmetic_half(v: this.arithmetic_half(v: args.exponent)))
+    if (whole >> 31) <> 0 {
+        // Negative: 126 + |whole|.
+        if ((0 as base.u32) ~mod- whole) > 1000 {
+            return 1000
+        }
+        return 126 + ((0 as base.u32) ~mod- whole)
+    }
+    if whole > 126 {
+        return 0
+    }
+    return 126 - whole
+}
+
+// Add one gain list of a dependently switched coupling channel to an output
+// channel's spectrum, in the coupling channel's nonzero bands.
+pri func decoder.couple_lines!(channel: base.u32[..= 63], slot: base.u32, list: base.u32) base.status {
+    var s : base.u32[..= 3]
+    var l : base.u32[..= 15]
+    var short : base.bool
+    var group : base.u32
+    var group_length : base.u32
+    var band : base.u32
+    var flat : base.u32
+    var window_start : base.u32
+    var w : base.u32
+    var begin : base.u32
+    var end : base.u32
+    var line : base.u32
+    var gi : base.u32[..= 8191]
+    var shift : base.u32
+    var mantissa : base.u64
+    var value : base.u64
+    var before : base.u64
+    var after : base.u64
+    var negative : base.bool
+    var short_length : base.u32[..= 128]
+
+    s = args.slot & 3
+    l = args.list & 15
+    short = this.cce_sequence[s] == 2
+    short_length = this.bands.window_length(short: true).min(no_more_than: 128)
+    while (group < (this.cce_group_count[s] as base.u32)) and (group < 8) {
+        group_length = this.cce_group_length[(s * 8) + group] as base.u32
+        band = 0
+        while band < (this.cce_max_sfb[s] as base.u32) {
+            if this.cce_codebook[(s * 128) + (flat & 127)] <> 0 {
+                gi = (s * 2048) + (l * 128) + (flat & 127)
+                shift = this.gain_shift(exponent: this.gain_exponent[gi])
+                if shift == 0 {
+                    return "#AAC spectrum outside long synthesis range"
+                }
+                negative = this.gain_negative[gi] <> 0
+                mantissa = AAC_EIGHTH_POWERS_Q62[this.gain_exponent[gi] & 7]
+                begin = this.bands.start(rate_index: this.rate_index, short: short, band: band)
+                end = this.bands.start(rate_index: this.rate_index, short: short, band: band ~sat+ 1)
+                if shift <= 191 {
+                    w = 0
+                    while w < group_length {
+                        line = (window_start ~sat+ ((w & 7) * short_length)) ~sat+ begin
+                        while (line < ((window_start ~sat+ ((w & 7) * short_length)) ~sat+ end)) and (line < 1024) {
+                            this.wide.mul!(a: this.cce_x[(s * 1024) + line], b: mantissa)
+                            value = this.wide.round_shift!(shift: shift.min(no_more_than: 191))
+                            if this.wide.too_big {
+                                return "#AAC spectrum outside long synthesis range"
+                            }
+                            if negative {
+                                value = (0 as base.u64) ~mod- value
+                            }
+                            before = this.x[((args.channel as base.u32) * 1024) + line]
+                            after = before ~mod+ value
+                            // Signed overflow: equal input signs, different result sign.
+                            if (((before ^ value) >> 63) == 0) and (((before ^ after) >> 63) <> 0) {
+                                return "#AAC spectrum outside long synthesis range"
+                            }
+                            this.x[((args.channel as base.u32) * 1024) + line] = after
+                            line += 1
+                        }
+                        w ~sat+= 1
+                        if w >= 8 {
+                            break
+                        }
+                    }
+                }
+            }
+            flat ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (group_length & 15) * short_length
+        group ~mod+= 1
+    }
+    return ok
+}
+
+// Add independently switched coupling channels' time outputs, scaled by
+// their common gains, into the first half of the synthesis block.
+pri func decoder.couple_time!(channel: base.u32[..= 63]) base.status {
+    var slot : base.u32
+    var t : base.u32
+    var k : base.u32
+    var index : base.u32
+    var select : base.u32
+    var element : base.u32
+    var tag : base.u32
+    var side : base.u32
+    var list : base.u32
+    var status : base.status
+
+    element = this.channel_element[args.channel] as base.u32
+    tag = this.channel_tag[args.channel] as base.u32
+    side = this.channel_side[args.channel] as base.u32
+    while slot < 4 {
+        if (this.cce_present[slot & 3] <> 0) and (this.cce_point[slot & 3] == 3) {
+            index = 0
+            t = 0
+            while (t < (this.cce_targets[slot & 3] as base.u32)) and (t < 8) {
+                k = ((slot & 3) * 8) + t
+                select = this.cce_target_select[k] as base.u32
+                if ((this.cce_target_cpe[k] as base.u32) == element) and
+                        ((this.cce_target_tag[k] as base.u32) == tag) {
+                    list = 16
+                    if (side == 0) and (select <> 1) {
+                        list = index
+                    } else if (side == 1) and (select <> 2) {
+                        list = index
+                        if select == 3 {
+                            list = index ~mod+ 1
+                        }
+                    }
+                    if list < 16 {
+                        status = this.couple_samples!(slot: slot, list: list)
+                        if not status.is_ok() {
+                            return status
+                        }
+                    }
+                }
+                index ~mod+= 1
+                if select == 3 {
+                    index ~mod+= 1
+                }
+                t += 1
+            }
+        }
+        slot ~mod+= 1
+    }
+    return ok
+}
+
+pri func decoder.couple_samples!(slot: base.u32, list: base.u32) base.status {
+    var s : base.u32[..= 3]
+    var gi : base.u32[..= 8191]
+    var shift : base.u32
+    var mantissa : base.u64
+    var negative : base.bool
+    var i : base.u32
+    var hi : base.u64
+    var lo : base.u64
+    var q40 : base.u64
+    var value : base.u64
+    var add_hi : base.u64
+    var add_lo : base.u64
+    var sum : base.u64
+
+    s = args.slot & 3
+    gi = (s * 2048) + ((args.list & 15) * 128)
+    shift = this.gain_shift(exponent: this.gain_exponent[gi])
+    if shift == 0 {
+        return "#AAC spectrum outside long synthesis range"
+    }
+    if shift > 191 {
+        return ok
+    }
+    negative = this.gain_negative[gi] <> 0
+    mantissa = AAC_EIGHTH_POWERS_Q62[this.gain_exponent[gi] & 7]
+    while (i < this.frame_length) and (i < 1024) {
+        hi = this.cce_out_hi[(s * 1024) + i]
+        lo = this.cce_out_lo[(s * 1024) + i]
+        // Q96 to Q40 (rounded down), which needs |PCM| below 2^23.
+        if (this.util.sign_extend_rshift_u64(a: hi, n: 55) <> 0) and
+                (this.util.sign_extend_rshift_u64(a: hi, n: 55) <> 0xFFFF_FFFF_FFFF_FFFF) {
+            return "#AAC spectrum outside long synthesis range"
+        }
+        q40 = (hi ~mod<< 8) | (lo >> 56)
+        this.wide.mul!(a: q40, b: mantissa)
+        value = this.wide.round_shift!(shift: shift.min(no_more_than: 191))
+        if this.wide.too_big {
+            return "#AAC spectrum outside long synthesis range"
+        }
+        if negative {
+            value = (0 as base.u64) ~mod- value
+        }
+        // Q40 to Q96.
+        add_hi = this.util.sign_extend_rshift_u64(a: value, n: 8)
+        add_lo = value ~mod<< 56
+        sum = this.synthesis.block_lo[i] ~mod+ add_lo
+        this.synthesis.block_hi[i] = this.synthesis.block_hi[i] ~mod+ add_hi
+        if sum < add_lo {
+            this.synthesis.block_hi[i] ~mod+= 1
+        }
+        this.synthesis.block_lo[i] = sum
+        i += 1
+    }
+    return ok
+}
+
+// Couple, filter, transform and window one output channel, then write its
+// Q24 words, rounded to odd and saturated, interleaved into pcm.
+pri func decoder.synthesize_channel!(src: roslice base.u8, channel: base.u32, pcm: slice base.u8) base.status {
+    var status : base.status
+    var c : base.u32[..= 63]
+    var i : base.u32[..= 1024]
+    var k : base.u32[..= 65535]
+    var pos : base.u64[..= 0x4_0000]
+    var hi : base.u64
+    var lo : base.u64
+    var sum : base.u64
+    var q24 : base.u64
+    var word : slice base.u8
+
+    c = args.channel & 63
+    if this.channel_present[c] == 0 {
+        if this.sbr_core_mode {
+            while i < 1024 {
+                this.sbr_core[((c & 7) * 1024) + i] = 0
+                i += 1
+            }
+            return ok
+        }
+        while (i < this.frame_length) and (i < 1024) {
+            pos = (((i as base.u64) * (this.channel_count as base.u64)) + (c as base.u64)) * 4
+            if pos <= args.pcm.length() {
+                word = args.pcm[pos ..]
+                if word.length() >= 4 {
+                    word.poke_u32le!(a: 0)
+                }
+            }
+            i += 1
+        }
+        return ok
+    }
+
+    status = this.couple_spectrum!(channel: c, point: 0)
+    if not status.is_ok() {
+        return status
+    }
+    if this.ltp_mode and (c < 8) and (this.channel_ltp_present[c] <> 0) {
+        status = this.apply_ltp!(src: args.src, c: c & 7)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.apply_tns!(src: args.src, bit_offset: this.channel_tns[c],
+            short: this.channel_sequence[c] == 2, max_sfb: this.channel_max_sfb[c] as base.u32,
+            coupling: false, base_line: c * 1024)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.couple_spectrum!(channel: c, point: 1)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while i < 1024 {
+        this.synthesis.spectrum[i] = this.x[(c * 1024) + i]
+        i += 1
+    }
+    status = this.synthesis.window_block!(sequence: this.channel_sequence[c] as base.u32,
+            shape: this.channel_shape[c] as base.u32,
+            previous_shape: this.channel_previous_shape[c] as base.u32)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.couple_time!(channel: c)
+    if not status.is_ok() {
+        return status
+    }
+
+    if this.ltp_mode and (c < 8) {
+        i = 0
+        while i < 1024 {
+            this.ltp_history[((c & 7) * 2048) + i] = this.ltp_history[((c & 7) * 2048) + 1024 + i]
+            i += 1
+        }
+    }
+    i = 0
+    while (i < this.frame_length) and (i < 1024) {
+        k = (c * 1024) + i
+        hi = this.synthesis.block_hi[i]
+        lo = this.synthesis.block_lo[i]
+        sum = lo ~mod+ this.overlap_lo[k]
+        hi ~mod+= this.overlap_hi[k]
+        if sum < lo {
+            hi ~mod+= 1
+        }
+        lo = sum
+        this.overlap_hi[k] = this.synthesis.block_hi[this.frame_length + i]
+        this.overlap_lo[k] = this.synthesis.block_lo[this.frame_length + i]
+        if this.ltp_mode and (c < 8) {
+            this.ltp_history[((c & 7) * 2048) + 1024 + i] = this.q96_to_q36(hi: hi, lo: lo)
+        }
+        // Q96 PCM units to Q24 full-scale units: round down, then set the
+        // low bit if inexact.
+        if this.sbr_core_mode {
+            // The SBR input: Q40 in 16-bit LSB units (hi is Q32), saturated.
+            q24 = this.util.sign_extend_rshift_u64(a: hi, n: 53)
+            if (q24 == 0) or (q24 == 0xFFFF_FFFF_FFFF_FFFF) {
+                this.sbr_core[((c & 7) * 1024) + i] = (hi ~mod<< 8) | (lo >> 56)
+            } else if (hi >> 63) <> 0 {
+                this.sbr_core[((c & 7) * 1024) + i] = 0xE000_0000_0000_0000
+            } else {
+                this.sbr_core[((c & 7) * 1024) + i] = 0x1FFF_FFFF_FFFF_FFFF
+            }
+            i += 1
+            continue
+        }
+        q24 = this.util.sign_extend_rshift_u64(a: hi, n: 23)
+        if ((hi & 0x7F_FFFF) | lo) <> 0 {
+            q24 |= 1
+        }
+        pos = (((i as base.u64) * (this.channel_count as base.u64)) + (c as base.u64)) * 4
+        if pos <= args.pcm.length() {
+            word = args.pcm[pos ..]
+            if word.length() >= 4 {
+                word.poke_u32le!(a: this.synthesis.saturate(value: q24))
+            }
+        }
+        i += 1
+    }
+    this.channel_previous_shape[c] = this.channel_shape[c]
+    return ok
+}

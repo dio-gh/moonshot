@@ -1,0 +1,212 @@
+// Global motion model syntax and signed subexponential values, AV1 §§6.8.17–19.
+
+pri func frame_prefix.read_global_motion!(src: roslice base.u8, inter: base.bool) {
+    var ref : base.u32[..= 7]
+    var kind : base.u32[..= 3]
+    var value : base.u32
+    var shear : base.i32
+
+    while ref < 7 {
+        this.global_models[ref][0] = 0
+        this.global_models[ref][1] = 0
+        this.global_models[ref][2] = 65536
+        this.global_models[ref][3] = 0
+        this.global_models[ref][4] = 0
+        this.global_models[ref][5] = 65536
+        kind = 0
+        if args.inter {
+            value = this.frame.bits.read!(src: args.src, n: 1)  // is_global.
+            if value <> 0 {
+                value = this.frame.bits.read!(src: args.src, n: 1)  // is_rot_zoom.
+                kind = 2
+                if value == 0 {
+                    value = this.frame.bits.read!(src: args.src, n: 1)  // is_translation.
+                    kind = 3
+                    if value <> 0 {
+                        kind = 1
+                    }
+                }
+                if kind >= 2 {
+                    this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 2)
+                    this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 3)
+                    if kind == 3 {
+                        this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 4)
+                        this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 5)
+                    } else {
+                        shear = this.global_models[ref][3]
+                        if shear >= -8192 {
+                            this.global_models[ref][4] = (0 as base.i32) - shear
+                        }
+                        this.global_models[ref][5] = this.global_models[ref][2]
+                    }
+                }
+                this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 0)
+                this.read_global_parameter!(src: args.src, kind: kind, ref: ref, index: 1)
+            }
+        }
+        this.global_types[ref] = kind
+        ref += 1
+    }
+}
+
+pri func frame_prefix.read_global_parameter!(src: roslice base.u8, kind: base.u32[..= 3],
+        ref: base.u32[..= 6], index: base.u32[..= 5]) {
+    var maximum : base.u32[..= 4096]
+    var shift : base.u32[..= 14]
+    var primary : base.u32[..= 7]
+    var identity : base.u32[..= 65536]
+    var previous : base.i32
+    var center : base.i64
+    var recenter : base.u32[..= 8192]
+    var symbol_count : base.u32[..= 8193]
+    var decoded : base.u32[..= 8192]
+    var signed_value : base.i32
+    var scale : base.i32[..= 16384]
+
+    maximum = 4096
+    shift = 1
+    if args.index < 2 {
+        shift = 10
+        if args.kind == 1 {
+            maximum = 512
+            shift = 13
+            if this.high_precision_mv == 0 {
+                maximum = 256
+                shift = 14
+            }
+        }
+    }
+    if (args.index == 2) or (args.index == 5) {
+        identity = 65536
+    }
+    previous = identity as base.i32
+    if this.resolved_primary < 8 {
+        primary = this.resolved_primary & 7
+        previous = this.global_banks[primary][args.ref][args.index]
+    }
+    // The previous model and the identity use the same fixed-point units
+    // even when the previous model selected a different bit precision.
+    scale = ((1 as base.u32) << shift) as base.i32
+    center = this.floor_global_parameter(value: previous, scale: scale) -
+            ((identity >> shift) as base.i64)
+    center += maximum as base.i64
+    // Stored models were decoded within the specification's parameter bounds.
+    recenter = maximum
+    if (center >= 0) and (center <= 8192) {
+        recenter = center as base.u32
+    }
+    symbol_count = (2 * maximum) + 1
+    decoded = this.frame.bits.read_subexp!(src: args.src, count: symbol_count)
+    decoded = this.decode_global_centered(center: recenter, value: decoded, limit: symbol_count ~sat- 1)
+    signed_value = (decoded as base.i32) - (maximum as base.i32)
+    this.global_models[args.ref][args.index] = (signed_value * scale) + (identity as base.i32)
+}
+
+pri func frame_prefix.floor_global_parameter(value: base.i32, scale: base.i32[1 ..= 16384]) base.i64[
+        -2147483648 ..= 2147483647] {
+    var value : base.i64
+
+    value = args.value as base.i64
+    if value < 0 {
+        value = (0 as base.i64) - value
+        return ((0 as base.i64) - ((value - 1) / (args.scale as base.i64))) - 1
+    }
+    return value / (args.scale as base.i64)
+}
+
+pri func frame_prefix.decode_global_centered(center: base.u32[..= 8192],
+        value: base.u32[..= 8192], limit: base.u32[..= 8192]) base.u32[..= 8192] {
+    var center : base.u32[..= 8192]
+    var decoded : base.u32
+    var reversed : base.bool
+
+    // limit is even (2 * maximum); the midpoint is an exact integer.
+    reversed = args.center > (args.limit >> 1)
+    center = args.center
+    if reversed {
+        center = args.limit ~sat- center
+    }
+    decoded = args.value
+    if args.value <= (2 * center) {
+        if (args.value & 1) <> 0 {
+            decoded = center ~sat- ((args.value + 1) >> 1)
+        } else {
+            decoded = center + (args.value >> 1)
+        }
+    }
+    if reversed {
+        decoded = args.limit ~sat- decoded
+    }
+    return decoded.min(no_more_than: 8192)
+}
+
+pri func bit_reader.read_subexp!(src: roslice base.u8, count: base.u32[..= 8193]) base.u32[..= 8192] {
+    var i : base.u32[..= 12]
+    var prefix : base.u32
+    var width : base.u32[..= 14]
+    var bucket : base.u32[..= 16384]
+    var value : base.u32
+
+    while i < 12 {
+        width = i + 2
+        width = width.max(no_less_than: 3)
+        bucket = (1 as base.u32) << width
+        if args.count <= (prefix ~sat+ (3 * bucket)) {
+            value = this.read_ns!(src: args.src, count: args.count ~sat- prefix)
+            value ~sat+= prefix
+            return value.min(no_more_than: 8192)
+        }
+        value = this.read!(src: args.src, n: 1)
+        if value == 0 {
+            value = this.read!(src: args.src, n: width)
+            value ~sat+= prefix
+            return value.min(no_more_than: 8192)
+        }
+        prefix ~sat+= bucket
+        i += 1
+    }
+    return 0
+}
+
+pri func bit_reader.read_ns!(src: roslice base.u8, count: base.u32[..= 8193]) base.u32 {
+    var width : base.u32[..= 14]
+    var short_codes : base.u32
+    var value : base.u32
+    var tail : base.u32
+
+    if args.count <= 1 {
+        return 0
+    }
+    while (width < 14) and (((1 as base.u32) << width) < args.count) {
+        width += 1
+    }
+    short_codes = ((1 as base.u32) << width) ~sat- args.count
+    value = this.read!(src: args.src, n: width ~sat- 1)
+    if value < short_codes {
+        return value
+    }
+    tail = this.read!(src: args.src, n: 1)
+    return (((value & 16383) * 2) ~sat- short_codes) ~sat+ tail
+}
+
+// Model type for LAST through ALTREF (reference indices 0 through 6).
+// Identity is 0, translation 1, rotation/zoom 2, and affine 3.
+pub func frame_prefix.global_motion_type(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or (args.reference >= 7) {
+        return 0
+    }
+    return this.global_types[args.reference]
+}
+
+// Fixed-point 16-bit fractional model coefficients in AV1 syntax order:
+// translation x, translation y, a, b, c, d.
+pub func frame_prefix.global_motion_param(reference: base.u32, index: base.u32) base.i32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or
+            (args.reference >= 7) or (args.index >= 6) {
+        if (args.index == 2) or (args.index == 5) {
+            return 65536
+        }
+        return 0
+    }
+    return this.global_models[args.reference][args.index]
+}

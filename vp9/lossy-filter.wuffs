@@ -1,0 +1,426 @@
+// 8-bit loop filtering, VP9 draft v0.7 §8.8. The scheduling follows
+// libvpx v1.15.2 vp9/common/vp9_loopfilter.c.
+// Copyright (c) 2010 The WebM project authors. All Rights Reserved.
+// Distributed under the terms in LICENSE-libvpx and PATENTS-libvpx.
+
+pub status "#invalid vp9 loop filter bounds"
+
+pub struct lossy_filter?(
+        util          : base.utility,
+        limit         : base.u32[..= 63],
+        block_limit   : base.u32[..= 193],
+        hev_limit     : base.u32[..= 3],
+        taps          : array[16] base.u32[..= 255],
+        levels        : array[64] base.u32[..= 63],
+        seg_levels    : array[8] base.u32[..= 63],
+        active        : base.u32[..= 63],
+        sharpness     : base.u32[..= 7],
+        inter         : base.bool,
+        kernel_chosen : base.bool,
+        sub_x         : base.u32[..= 1],
+        sub_y         : base.u32[..= 1],
+        // Above 8 bits, planes hold 16-bit little-endian samples and edges
+        // go through filter_run_high.
+        high          : base.u32[..= 1],
+        depth_shift   : base.u32[..= 4],
+        max_value     : base.u32[..= 4095],
+        htaps         : array[16] base.u32[..= 4095],
+)
+
+// Each 8×8 luma cell stores the luma TX size in bits 0–1 and the chroma TX
+// size in bits 2–3. All blocks are intra with the same effective level.
+pri func lossy_filter.apply!(
+        dst: slice base.u8,
+        map: roslice base.u8,
+        segments: roslice base.u8,
+        stride: base.u32,
+        storage_height: base.u32,
+        mi_cols: base.u32,
+        mi_rows: base.u32,
+        level: base.u32,
+        sharpness: base.u32,
+        intra_delta: base.i32,
+        planes: base.u32[..= 7],
+        top_begin: base.u32[..= 1024],
+        top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024],
+        left_end: base.u32[..= 1024]) base.status {
+    var status : base.status
+    status = this.apply_levels!(dst: args.dst, map: args.map, modes: args.map[.. 0], segments: args.segments, stride: args.stride,
+            storage_height: args.storage_height, mi_cols: args.mi_cols, mi_rows: args.mi_rows,
+            level: args.level, sharpness: args.sharpness, intra_delta: args.intra_delta,
+            last_delta: 0, golden_delta: 0, altref_delta: 0,
+            mode_delta0: 0, mode_delta1: 0, inter: false, planes: args.planes,
+            top_begin: args.top_begin, top_end: args.top_end,
+            left_begin: args.left_begin, left_end: args.left_end)
+    return status
+}
+
+// Inter maps add a skip flag, left/top prediction-edge flags, and a flag
+// selecting mode delta 1 to the two transform sizes in each cell. The modes
+// map identifies intra cells and the primary reference of inter cells.
+pri func lossy_filter.apply_inter!(
+        dst: slice base.u8,
+        map: roslice base.u8,
+        modes: roslice base.u8,
+        segments: roslice base.u8,
+        stride: base.u32,
+        storage_height: base.u32,
+        mi_cols: base.u32,
+        mi_rows: base.u32,
+        level: base.u32,
+        sharpness: base.u32,
+        intra_delta: base.i32,
+        last_delta: base.i32,
+        golden_delta: base.i32,
+        altref_delta: base.i32,
+        mode_delta0: base.i32,
+        mode_delta1: base.i32,
+        planes: base.u32[..= 7],
+        top_begin: base.u32[..= 1024],
+        top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024],
+        left_end: base.u32[..= 1024]) base.status {
+    var status : base.status
+    status = this.apply_levels!(dst: args.dst, map: args.map, modes: args.modes, segments: args.segments, stride: args.stride,
+            storage_height: args.storage_height, mi_cols: args.mi_cols, mi_rows: args.mi_rows,
+            level: args.level, sharpness: args.sharpness, intra_delta: args.intra_delta,
+            last_delta: args.last_delta, golden_delta: args.golden_delta, altref_delta: args.altref_delta,
+            mode_delta0: args.mode_delta0, mode_delta1: args.mode_delta1, inter: true, planes: args.planes,
+            top_begin: args.top_begin, top_end: args.top_end,
+            left_begin: args.left_begin, left_end: args.left_end)
+    return status
+}
+
+pri func lossy_filter.apply_levels!(
+        dst: slice base.u8,
+        map: roslice base.u8,
+        modes: roslice base.u8,
+        segments: roslice base.u8,
+        stride: base.u32,
+        storage_height: base.u32,
+        mi_cols: base.u32,
+        mi_rows: base.u32,
+        level: base.u32,
+        sharpness: base.u32,
+        intra_delta: base.i32,
+        last_delta: base.i32,
+        golden_delta: base.i32,
+        altref_delta: base.i32,
+        mode_delta0: base.i32,
+        mode_delta1: base.i32,
+        inter: base.bool,
+        planes: base.u32[..= 7],
+        top_begin: base.u32[..= 1024],
+        top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024],
+        left_end: base.u32[..= 1024]) base.status {
+    var status     : base.status
+    var luma_len   : base.u64
+    var chroma_len : base.u64
+    var cb_end     : base.u64
+    var cr_end     : base.u64
+    var tx_shift   : base.u32[..= 2]
+
+    if args.level == 0 {
+        return ok
+    }
+    if (args.level > 63) or (args.sharpness > 7) or
+            (args.mi_cols == 0) or (args.mi_cols > 1024) or
+            (args.mi_rows == 0) or (args.mi_rows > 1024) or
+            (args.stride > 8192) or (args.storage_height > 8192) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    if (((args.mi_cols * 8) > args.stride) or ((args.mi_rows * 8) > args.storage_height) or
+            (((args.stride | args.storage_height) & 63) <> 0) or
+            (((args.mi_cols as base.u64) * (args.mi_rows as base.u64)) > args.map.length())) {
+        return "#invalid vp9 loop filter bounds"
+    }
+    luma_len = ((args.stride as base.u64) * (args.storage_height as base.u64)) << this.high
+    chroma_len = (((args.stride >> this.sub_x) as base.u64) * ((args.storage_height >> this.sub_y) as base.u64)) << this.high
+    cb_end = luma_len + chroma_len
+    cr_end = cb_end + chroma_len
+    if (cr_end > args.dst.length()) or (cb_end > args.dst.length()) or
+            (luma_len > args.dst.length()) or (cb_end > cr_end) or (luma_len > cb_end) {
+        return "#invalid vp9 loop filter bounds"
+    }
+
+    this.inter = args.inter
+    this.compute_levels!(level: args.level & 63, segmented: args.segments.length() <> 0,
+            intra_delta: args.intra_delta, last_delta: args.last_delta, golden_delta: args.golden_delta,
+            altref_delta: args.altref_delta, mode_delta0: args.mode_delta0, mode_delta1: args.mode_delta1)
+    this.sharpness = args.sharpness
+    this.active = 0
+    if (args.planes & 1) <> 0 {
+        status = this.filter_plane!(
+                dst: args.dst[.. luma_len], map: args.map, modes: args.modes, segments: args.segments, stride: args.stride,
+                mi_cols: args.mi_cols, mi_rows: args.mi_rows, ss_x: 0, ss_y: 0, tx_shift: 0,
+                top_begin: args.top_begin, top_end: args.top_end,
+                left_begin: args.left_begin, left_end: args.left_end)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    // As libvpx LF_PATH_444, 4:4:4 chroma uses the luma edges and sizes.
+    // Other layouts use the chroma sizes; 4:2:2 and 4:4:0 follow libvpx
+    // vp9_filter_block_plane_non420, whose masks equal these per-cell rules.
+    tx_shift = 0
+    if (this.sub_x | this.sub_y) <> 0 {
+        tx_shift = 2
+    }
+    if (args.planes & 2) <> 0 {
+        status = this.filter_plane!(
+                dst: args.dst[luma_len .. cb_end], map: args.map, modes: args.modes, segments: args.segments, stride: args.stride >> this.sub_x,
+                mi_cols: args.mi_cols, mi_rows: args.mi_rows, ss_x: this.sub_x, ss_y: this.sub_y, tx_shift: tx_shift,
+                top_begin: args.top_begin, top_end: args.top_end,
+                left_begin: args.left_begin, left_end: args.left_end)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if (args.planes & 4) <> 0 {
+        status = this.filter_plane!(
+                dst: args.dst[cb_end .. cr_end], map: args.map, modes: args.modes, segments: args.segments, stride: args.stride >> this.sub_x,
+                mi_cols: args.mi_cols, mi_rows: args.mi_rows, ss_x: this.sub_x, ss_y: this.sub_y, tx_shift: tx_shift,
+                top_begin: args.top_begin, top_end: args.top_end,
+                left_begin: args.left_begin, left_end: args.left_end)
+        return status
+    }
+    return ok
+}
+
+// Without segmentation only segment 0 is used, at the frame level.
+// Otherwise the caller set seg_levels as libvpx vp9_loop_filter_frame_init.
+pri func lossy_filter.compute_levels!(level: base.u32[..= 63], segmented: base.bool,
+        intra_delta: base.i32, last_delta: base.i32, golden_delta: base.i32,
+        altref_delta: base.i32, mode_delta0: base.i32, mode_delta1: base.i32) {
+    var segment    : base.u32
+    var level      : base.u32[..= 63]
+    var base_index : base.u32[..= 56]
+
+    while segment < 8 {
+        level = args.level
+        if args.segmented {
+            level = this.seg_levels[segment]
+        }
+        base_index = segment * 8
+        this.levels[base_index + 0] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.intra_delta, mode_delta: 0)
+        this.levels[base_index + 2] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.last_delta, mode_delta: args.mode_delta0)
+        this.levels[base_index + 3] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.last_delta, mode_delta: args.mode_delta1)
+        this.levels[base_index + 4] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.golden_delta, mode_delta: args.mode_delta0)
+        this.levels[base_index + 5] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.golden_delta, mode_delta: args.mode_delta1)
+        this.levels[base_index + 6] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.altref_delta, mode_delta: args.mode_delta0)
+        this.levels[base_index + 7] = this.effective_level(level: level, frame_level: args.level, ref_delta: args.altref_delta, mode_delta: args.mode_delta1)
+        if not args.segmented {
+            break
+        }
+        segment += 1
+    }
+}
+
+pri func lossy_filter.effective_level(
+        level: base.u32[..= 63],
+        frame_level: base.u32[..= 63],
+        ref_delta: base.i32,
+        mode_delta: base.i32) base.u32[..= 63] {
+    var effective : base.i64
+    var positive  : base.u64
+    var scale     : base.i64
+    var delta     : base.i64
+    // libvpx scales the deltas by the frame level, not the segment level.
+    scale = ((1 as base.u32) << (args.frame_level >> 5)) as base.i64
+    delta = (args.ref_delta as base.i64) + (args.mode_delta as base.i64)
+    effective = (args.level as base.i64) + (delta * scale)
+    if effective <= -1 {
+        return 0
+    }
+    positive = effective as base.u64
+    return positive.min(no_more_than: 63) as base.u32
+}
+
+pri func lossy_filter.set_limits!(level: base.u32[..= 63]) {
+    var limit : base.u32[..= 63]
+    this.active = args.level
+    limit = args.level
+    if this.sharpness <> 0 {
+        limit = args.level >> 1
+        if this.sharpness > 4 {
+            limit = args.level >> 2
+        }
+        limit = limit.min(no_more_than: 9 - this.sharpness)
+    }
+    this.limit = limit.max(no_less_than: 1)
+    this.block_limit = (2 * (args.level + 2)) + this.limit
+    this.hev_limit = args.level >> 4
+}
+
+pri func lossy_filter.filter_plane!(
+        dst: slice base.u8,
+        map: roslice base.u8,
+        modes: roslice base.u8,
+        segments: roslice base.u8,
+        stride: base.u32[..= 8192],
+        mi_cols: base.u32[..= 1024],
+        mi_rows: base.u32[..= 1024],
+        ss_x: base.u32[..= 1],
+        ss_y: base.u32[..= 1],
+        tx_shift: base.u32[..= 2],
+        top_begin: base.u32[..= 1024],
+        top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024],
+        left_end: base.u32[..= 1024]) base.status {
+    var status : base.status
+    var top    : base.u32
+    var left   : base.u32
+
+    // A caller may filter a rectangle of whole superblocks. Begin values are
+    // multiples of 8 MI units, so each superblock keeps its raster order.
+    top = args.top_begin
+    while (top < 1024) and (top < args.mi_rows) and (top < args.top_end) {
+        left = args.left_begin
+        while (left < 1024) and (left < args.mi_cols) and (left < args.left_end),
+                inv top < 1024, {
+            status = this.filter_superblock!(dst: args.dst, map: args.map, modes: args.modes, segments: args.segments,
+                    stride: args.stride, mi_cols: args.mi_cols, mi_rows: args.mi_rows,
+                    ss_x: args.ss_x, ss_y: args.ss_y, tx_shift: args.tx_shift, top: top, left: left, horizontal: false)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.filter_superblock!(dst: args.dst, map: args.map, modes: args.modes, segments: args.segments,
+                    stride: args.stride, mi_cols: args.mi_cols, mi_rows: args.mi_rows,
+                    ss_x: args.ss_x, ss_y: args.ss_y, tx_shift: args.tx_shift, top: top, left: left, horizontal: true)
+            if not status.is_ok() {
+                return status
+            }
+            left += 8
+        }
+        top += 8
+    }
+    return ok
+}
+
+pri func lossy_filter.filter_superblock!(
+        dst: slice base.u8,
+        map: roslice base.u8,
+        modes: roslice base.u8,
+        segments: roslice base.u8,
+        stride: base.u32[..= 8192],
+        mi_cols: base.u32[..= 1024],
+        mi_rows: base.u32[..= 1024],
+        ss_x: base.u32[..= 1],
+        ss_y: base.u32[..= 1],
+        tx_shift: base.u32[..= 2],
+        top: base.u32[..= 1023],
+        left: base.u32[..= 1023],
+        horizontal: base.bool) base.status {
+    var status       : base.status
+    var row          : base.u32
+    var col          : base.u32
+    var row_end      : base.u32[..= 1024]
+    var col_end      : base.u32[..= 1024]
+    var step_x       : base.u32[..= 2]
+    var step_y       : base.u32[..= 2]
+    var transform    : base.u32[..= 3]
+    var offset       : base.u64
+    var map_index    : base.u64
+    var edge         : base.u32
+    var edge_mask    : base.u32
+    var count        : base.u32[..= 16]
+    var step         : base.u32[..= 8192]
+    var run_step     : base.u32[..= 8192]
+    var short_chroma : base.bool
+    var internal     : base.bool
+    var intra        : base.bool
+    var reference    : base.u32[..= 3]
+    var cell         : base.u32[..= 255]
+    var level        : base.u32[..= 63]
+    var skip         : base.bool
+    var prediction   : base.bool
+    var seg_base     : base.u32[..= 56]
+
+    row_end = args.mi_rows.min(no_more_than: args.top + 8)
+    col_end = args.mi_cols.min(no_more_than: args.left + 8)
+    step_x = (1 as base.u32) << args.ss_x
+    step_y = (1 as base.u32) << args.ss_y
+    step = 1
+    run_step = args.stride
+    if args.horizontal {
+        step = args.stride
+        run_step = 1
+    }
+    row = args.top
+    while (row < 1024) and (row < row_end) {
+        col = args.left
+        while (col < 1024) and (col < col_end),
+                inv row < 1024, {
+            map_index = ((row as base.u64) * (args.mi_cols as base.u64)) + (col as base.u64)
+            if map_index >= args.map.length() {
+                return "#invalid vp9 loop filter bounds"
+            }
+            cell = args.map[map_index] as base.u32
+            if map_index < args.segments.length() {
+                seg_base = ((args.segments[map_index] >> 4) & 7) as base.u32
+                seg_base *= 8
+            }
+            level = this.levels[seg_base]
+            intra = not this.inter
+            if this.inter {
+                if map_index >= args.modes.length() {
+                    return "#invalid vp9 loop filter bounds"
+                }
+                intra = (args.modes[map_index] & 16) <> 0
+                if not intra {
+                    reference = (args.modes[map_index] as base.u32) >> 6
+                    level = this.levels[seg_base + (reference * 2) + ((cell >> 7) & 1)]
+                }
+            }
+            if level == 0 {
+                col += step_x
+                continue
+            }
+            if level <> this.active {
+                this.set_limits!(level: level)
+            }
+            skip = (not intra) and ((cell & 16) <> 0)
+            prediction = this.inter and ((cell & 32) <> 0)
+            transform = (cell >> args.tx_shift) & 3
+            offset = (((row << (3 - args.ss_y)) as base.u64) * (args.stride as base.u64)) +
+                    ((col << (3 - args.ss_x)) as base.u64)
+            edge = col >> args.ss_x
+            short_chroma = (args.ss_x <> 0) and ((col + 1) == args.mi_cols)
+            internal = (transform == 0) and (not short_chroma) and (not skip)
+            if args.horizontal {
+                edge = row >> args.ss_y
+                prediction = this.inter and ((cell & 64) <> 0)
+                short_chroma = (args.ss_y <> 0) and ((row + 1) == args.mi_rows)
+                internal = internal and not short_chroma
+            }
+            // Larger transforms only have edges on their own grid. The
+            // 4-tap outer edges widen to 8 taps at each 32-pixel boundary.
+            edge_mask = ((1 as base.u32) << (transform ~sat- 1)) - 1
+            if (edge <> 0) and (prediction or ((not skip) and ((edge & edge_mask) == 0))) {
+                count = 4
+                if (transform >= 2) and not short_chroma {
+                    count = 16
+                } else if (transform <> 0) or ((edge & 3) == 0) {
+                    count = 8
+                }
+                status = this.filter_run!(dst: args.dst, offset: offset,
+                        step: step, run_step: run_step, count: count)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            if internal {
+                status = this.filter_run!(dst: args.dst, offset: offset + (4 * (step as base.u64)),
+                        step: step, run_step: run_step, count: 4)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            col += step_x
+        }
+        row += step_y
+    }
+    return ok
+}

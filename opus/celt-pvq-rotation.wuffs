@@ -1,0 +1,145 @@
+// Inverse CELT spreading rotation, RFC 6716 section 4.3.4.3.
+// Based on libopus 1.6.1 celt/vq.c and celt/mathops.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pri const CELT_SPREAD_FACTOR : roarray[4] base.u32[..= 15] = [0, 15, 10, 5]
+
+pri func pvq.reciprocal(value: base.u32[1 ..= 2096]) base.u32 {
+    var exponent : base.u32[..= 15]
+    var n        : base.u32
+    var r        : base.u32
+    var term     : base.u32
+
+    exponent = this.floor_log2(value: args.value).min(no_more_than: 15)
+    n = ((args.value as base.u32) ~mod<< (15 - exponent)) ~mod- 32768
+    r = 30840 ~mod+ this.multiply_floor(a: 0xFFFF_C3C4, b: n, shift: 15)
+    term = (this.multiply_floor(a: r, b: n, shift: 15) ~mod+ r) ~mod- 32768
+    r ~mod-= this.multiply_floor(a: r, b: term, shift: 15)
+    term = (this.multiply_floor(a: r, b: n, shift: 15) ~mod+ r) ~mod- 32768
+    r ~mod-= (1 ~mod+ this.multiply_floor(a: r, b: term, shift: 15))
+    return r ~mod<< (16 - exponent)
+}
+
+pri func pvq.multiply_round_q15(a: base.u32, b: base.u32) base.u32 {
+    // Both factors are signed 16-bit. Preserve the reference rounded product.
+    return this.math.sign_extend_rshift_u32(a: (args.a ~mod* args.b) ~mod+ 16384, n: 15)
+}
+
+pri func pvq.cos_quarter(value: base.u32[..= 32767]) base.u32[..= 32767] {
+    var square : base.u32
+    var term   : base.u32
+
+    square = this.multiply_round_q15(a: args.value, b: args.value)
+    term = 8277 ~mod+ this.multiply_round_q15(a: 0xFFFF_FD8E, b: square)
+    term = this.multiply_round_q15(a: square, b: term) ~mod- 7651
+    term = (32767 ~mod- square) ~mod+ this.multiply_round_q15(a: square, b: term)
+    return 1 + term.min(no_more_than: 32766)
+}
+
+pri func pvq.unspread!(width: base.u32[..= 176], spread: base.u32[..= 3]) {
+    var denominator : base.u32
+    var gain        : base.u32
+    var angle       : base.u32[..= 32767]
+    var cosine      : base.u32[..= 32767]
+    var sine        : base.u32[..= 32767]
+    var stride      : base.u32[..= 16]
+    var band_start  : base.u32
+    var index       : base.u32
+
+    if (args.spread == 0) or ((2 * this.pulses) >= this.dimensions) {
+        return nothing
+    }
+    denominator = this.dimensions + (CELT_SPREAD_FACTOR[args.spread] * this.pulses)
+    if (denominator == 0) or (denominator > 2096) {
+        return nothing
+    }
+    gain = this.multiply_floor(a: 32767 * this.dimensions,
+            b: this.reciprocal(value: denominator), shift: 31)
+    gain = this.multiply_floor(a: gain, b: gain, shift: 15) >> 1
+    angle = gain.min(no_more_than: 32767)
+    cosine = this.cos_quarter(value: angle)
+    sine = this.cos_quarter(value: 32767 - angle)
+
+    // Both rotation passes use the same signed Q14 coefficients. Keep
+    // the intermediate vector in Q14 until all rotation is complete.
+    while (index < this.dimensions) and (index < 176) {
+        this.normalized[index] = this.math.sign_extend_rshift_u32(a: this.normalized[index] ~mod+ 512, n: 10)
+        index += 1
+    }
+    if args.width >= 8 {
+        stride = 2
+        while stride < 16 {
+            if ((stride * stride) + stride) >= args.width {
+                break
+            }
+            stride += 1
+        }
+    }
+    while band_start < this.dimensions {
+        if stride <> 0 {
+            this.rotation_pass!(start: band_start.min(no_more_than: 175), len: args.width,
+                    stride: stride, cosine: sine, sine: cosine)
+        }
+        this.rotation_pass!(start: band_start.min(no_more_than: 175), len: args.width,
+                stride: 1, cosine: cosine, sine: sine)
+        band_start ~sat+= args.width
+    }
+    index = 0
+    while (index < this.dimensions) and (index < 176) {
+        this.normalized[index] ~mod<<= 10
+        index += 1
+    }
+}
+
+pri func pvq.rotation_pass!(start: base.u32[..= 175], len: base.u32[..= 176], stride: base.u32[1 ..= 16],
+        cosine: base.u32[..= 32767], sine: base.u32[..= 32767]) {
+    var end    : base.u32
+    var lower  : base.u32
+    var index  : base.u32[..= 175]
+    var second : base.u32
+    var pair   : base.u32[..= 175]
+
+    end = args.start + args.len
+    lower = args.start + args.stride
+    if (end > 176) or (end <= lower) {
+        return nothing
+    }
+    second = lower
+    while second < end,
+            inv end <= 176, {
+        pair = second.min(no_more_than: 175)
+        index = pair ~sat- args.stride
+        this.rotate_pair!(first: index, second: pair, cosine: args.cosine, sine: args.sine)
+        second = pair + 1
+    }
+    second = end ~sat- args.stride
+    while (second > lower) and (second > 0),
+            inv second <= 176, {
+        second -= 1
+        pair = second.min(no_more_than: 175)
+        index = pair ~sat- args.stride
+        this.rotate_pair!(first: index, second: pair, cosine: args.cosine, sine: args.sine)
+    }
+}
+
+pri func pvq.rotate_pair!(first: base.u32[..= 175], second: base.u32[..= 175],
+        cosine: base.u32[..= 32767], sine: base.u32[..= 32767]) {
+    var left  : base.u32
+    var right : base.u32
+    var sum   : base.u32
+
+    left = this.normalized[args.first]
+    right = this.normalized[args.second]
+    sum = (args.cosine ~mod* right) ~mod+ (args.sine ~mod* left)
+    this.normalized[args.second] = this.rotation_round(value: sum)
+    sum = (args.cosine ~mod* left) ~mod- (args.sine ~mod* right)
+    this.normalized[args.first] = this.rotation_round(value: sum)
+}
+
+pri func pvq.rotation_round(value: base.u32) base.u32 {
+    var narrow : base.u32
+
+    narrow = ((args.value ~mod+ 16384) >> 15) & 0xFFFF
+    return (narrow ^ 0x8000) ~mod- 0x8000
+}

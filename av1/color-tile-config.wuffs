@@ -1,0 +1,104 @@
+// Common tile setup for still and temporal color reconstruction.
+//
+// Frame-header and tile objects cannot be passed as arguments in Wuffs.
+// Pack the small frame-header fields and unpack them at the tile boundary.
+
+pri func frame_header.color_quant_config() base.u64 {
+    return (this.base_q as base.u64) |
+            ((this.qm_y as base.u64) << 8) | ((this.qm_u as base.u64) << 12) | ((this.qm_v as base.u64) << 16) |
+            (this.pack_tile_delta_q(delta: this.delta_q_y_dc) << 20) |
+            (this.pack_tile_delta_q(delta: this.delta_q_u_dc) << 27) |
+            (this.pack_tile_delta_q(delta: this.delta_q_u_ac) << 34) |
+            (this.pack_tile_delta_q(delta: this.delta_q_v_dc) << 41) |
+            (this.pack_tile_delta_q(delta: this.delta_q_v_ac) << 48)
+}
+
+pri func frame_header.pack_tile_delta_q(delta: base.i32) base.u64[..= 127] {
+    if args.delta < -64 {
+        return 0
+    }
+    if args.delta > (63 as base.i32) {
+        return 127
+    }
+    return (((args.delta as base.i64) + 64) as base.u64) & 127
+}
+
+pri func frame_header.color_coding_config() base.u32 {
+    var flags : base.u32
+
+    flags = (this.delta_q_resolution << 4) | (this.cdef_bits << 8)
+    // Bits denote full chroma resolution so standalone 4:2:0 callers
+    // passing the original flags keep their existing plane layout.
+    flags |= ((1 - this.sub_x) << 16) | ((1 - this.sub_y) << 17)
+    if this.twelve {
+        flags |= 1 << 18
+    }
+    if not this.disable_cdf_update {
+        flags |= 1
+    }
+    if this.screen_content_tools {
+        flags |= 2
+    }
+    if this.select_tx_size {
+        flags |= 4
+    }
+    if this.delta_q_present {
+        flags |= 8
+    }
+    if not this.no_filter {
+        flags |= 64
+    }
+    if this.reduced_tx_set {
+        flags |= 128
+    }
+    if this.allow_intrabc {
+        flags |= 1024
+    }
+    if this.lossless {
+        flags |= 2048
+    }
+    return flags
+}
+
+pri func tile_decoder.unpack_tile_delta_q(config: base.u64, shift: base.u32[..= 48]) base.i32 {
+    return ((((args.config >> args.shift) & 127) as base.i64) - 64) as base.i32
+}
+
+pri func tile_decoder.configure_color!(quant: base.u64, coding: base.u32, byte_shift: base.u32[..= 1],
+        sb_log2: base.u32[..= 5], stride: base.u32[..= 65536], luma_samples: base.u64,
+        filter_intra: base.bool, filter_edges: base.bool) {
+    this.adapt = (args.coding & 1) <> 0
+    this.intrabc = (args.coding & 1024) <> 0
+    this.palette = (args.coding & 2) <> 0
+    this.filter_intra = args.filter_intra
+    this.color = true
+    this.lossy.base_q = (args.quant & 255) as base.u32
+    this.lossy.sub_x = 1 - ((args.coding >> 16) & 1)
+    this.lossy.sub_y = 1 - ((args.coding >> 17) & 1)
+    this.lossy.lossless = (args.coding & 2048) <> 0
+    this.lossy.zero_tx_q = this.lossy.base_q == 0
+    this.lossy.select_tx_size = (args.coding & 4) <> 0
+    this.lossy.delta_q_present = (args.coding & 8) <> 0
+    this.lossy.delta_q_resolution = (args.coding >> 4) & 3
+    this.lossy.sb_log2 = args.sb_log2
+    this.lossy.byte_shift = args.byte_shift
+    this.lossy.twelve = (args.coding & (1 << 18)) <> 0
+    this.lossy.samples.twelve = this.lossy.twelve
+    this.lossy.cfl.samples.twelve = this.lossy.twelve
+    this.lossy.directional.samples.twelve = this.lossy.twelve
+    this.intra_copy.samples.twelve = this.lossy.twelve
+    this.lossy.work_stride = args.stride
+    this.lossy.luma_work_size = args.luma_samples
+    this.lossy.write_filter_grid = (args.coding & 64) <> 0
+    this.lossy.cdef_bits = (args.coding >> 8) & 3
+    this.lossy.edge_filter = args.filter_edges
+    this.lossy.reduced_tx_set = (args.coding & 128) <> 0
+    this.lossy.matrix_y = ((args.quant >> 8) & 15) as base.u32
+    this.lossy.matrix_u = ((args.quant >> 12) & 15) as base.u32
+    this.lossy.matrix_v = ((args.quant >> 16) & 15) as base.u32
+    this.lossy.delta_q_y_dc = this.unpack_tile_delta_q(config: args.quant, shift: 20)
+    this.lossy.delta_q_u_dc = this.unpack_tile_delta_q(config: args.quant, shift: 27)
+    this.lossy.delta_q_u_ac = this.unpack_tile_delta_q(config: args.quant, shift: 34)
+    this.lossy.delta_q_v_dc = this.unpack_tile_delta_q(config: args.quant, shift: 41)
+    this.lossy.delta_q_v_ac = this.unpack_tile_delta_q(config: args.quant, shift: 48)
+}

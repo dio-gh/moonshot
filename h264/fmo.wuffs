@@ -1,0 +1,812 @@
+// Slice groups (FMO, clause 8.2.2) and arbitrary slice order (ASO).
+//
+// Pictures with more than one slice group, or whose slices come out of
+// raster order, decode in whole-picture mode: the macroblock neighbour
+// information is indexed by macroblock address (so such pictures have at
+// most 1024 macroblocks), each reconstructed macroblock is copied,
+// unfiltered, to its place in the arena, the intra prediction edges of each
+// macroblock are loaded from there, and finish_whole! deblocks the picture
+// row by row at its end, with each macroblock's slice parameters. Other
+// pictures keep the row pipeline of picture.wuffs and deblock.wuffs.
+
+// Parses the slice group syntax of PPS id with n slice groups (clause
+// 7.3.2.2). It returns 0, 1 for a bad parameter set or 2 when unsupported.
+pri func decoder.parse_slice_groups!(src: roslice base.u8, id: base.u32[..= 255], n: base.u32[..= 8]) base.u32[..= 2] {
+    var t : base.u32
+    var v : base.u32
+    var g : base.u32[..= 8]
+    var units : base.u32
+    var bits : base.u32[..= 3]
+    var i : base.u32[..= 1024]
+
+    t = this.read_ue!(src: args.src)
+    if t > 6 {
+        return 1
+    }
+    this.tpps_sg_type[args.id] = t as base.u8
+    this.tpps_sg_dir[args.id] = 0
+    this.tpps_sg_rate[args.id] = 1
+    this.tpps_sg_units[args.id] = 0
+    if t == 0 {
+        while (g < args.n) and (g < 8) {
+            v = this.read_ue!(src: args.src)
+            this.tpps_sg_a[(args.id * 8) + g] = v.min(no_more_than: 0xF_FFFF) + 1
+            g += 1
+        }
+    } else if t == 2 {
+        while ((g + 1) < args.n) and (g < 8) {
+            v = this.read_ue!(src: args.src)
+            this.tpps_sg_a[(args.id * 8) + g] = v
+            v = this.read_ue!(src: args.src)
+            this.tpps_sg_b[(args.id * 8) + g] = v
+            if this.tpps_sg_a[(args.id * 8) + g] > v {
+                return 1
+            }
+            g += 1
+        }
+    } else if (t >= 3) and (t <= 5) {
+        v = this.read_bit!(src: args.src)
+        this.tpps_sg_dir[args.id] = v as base.u8
+        v = this.read_ue!(src: args.src)
+        this.tpps_sg_rate[args.id] = v.min(no_more_than: 0xF_FFFF) + 1
+    } else if t == 6 {
+        v = this.read_ue!(src: args.src)
+        if v >= 1024 {
+            return 2
+        }
+        units = v + 1
+        this.tpps_sg_units[args.id] = units
+        // Ceil(Log2(num_slice_groups_minus1 + 1)) bits.
+        bits = 3
+        if args.n <= 2 {
+            bits = 1
+        } else if args.n <= 4 {
+            bits = 2
+        }
+        while (i < units) and (i < 1024) {
+            v = this.read_bits!(src: args.src, n: bits)
+            if v >= args.n {
+                return 1
+            }
+            this.tpps_sg_ids[(args.id * 1024) + i] = (v & 7) as base.u8
+            i += 1
+        }
+    }
+    if this.bit_overrun {
+        return 1
+    }
+    return 0
+}
+
+// The length of slice_group_change_cycle in the slice header of PPS pps and
+// SPS sps: Ceil(Log2(PicSizeInMapUnits ÷ SliceGroupChangeRate + 1)), the
+// least v with SliceGroupChangeRate * (2^v - 1) >= PicSizeInMapUnits.
+pri func decoder.sg_cycle_bits(pps: base.u32[..= 255], sps: base.u32[..= 31]) base.u32[..= 32] {
+    var units : base.u64
+    var rate : base.u64[..= 0xFFFF_FFFF]
+    var v : base.u32[..= 32]
+
+    units = ((this.tsps_wmbs[args.sps] as base.u64) * (this.tsps_hmbs[args.sps] as base.u64))
+    if this.tsps_frame_mbs_only[args.sps] == 0 {
+        units = units / 2
+    }
+    rate = this.tpps_sg_rate[args.pps] as base.u64
+    while v < 32 {
+        if (rate * ((((1 as base.u64) << v) - 1) & 0xFFFF_FFFF)) >= units {
+            return v
+        }
+        v += 1
+    }
+    return 32
+}
+
+// Derives mbToSliceGroupMap (clauses 8.2.2.1 to 8.2.2.8) for the current
+// frame picture of pic_mbs <= 1024 macroblocks. It returns false for a bad
+// map.
+pri func decoder.build_sg_map!() base.bool {
+    var pps : base.u32[..= 255]
+    var n : base.u32[..= 8]
+    var t : base.u32
+    var w : base.u32[..= 512]
+    var h : base.u32[..= 512]
+    var p : base.u32[..= 1024]
+    var i : base.u32
+    var j : base.u32
+    var r : base.u32
+    var g : base.u32[..= 8]
+    var a : base.u32
+    var b : base.u32
+    var x : base.u32
+    var y : base.u32
+    var x1 : base.u32
+    var y1 : base.u32
+    var dir : base.u32[..= 1]
+    var units0 : base.u64
+    var size : base.u32
+    var units : base.u32
+    var k : base.u32
+    var it : base.u32
+    var lb : base.u32[..= 512]
+    var tb : base.u32[..= 512]
+    var rb : base.u32[..= 512]
+    var bb : base.u32[..= 512]
+    var xd : base.u32[..= 2]
+    var yd : base.u32[..= 2]
+    var vacant : base.bool
+
+    pps = this.sh_pps
+    i = this.tpps_sg_num[pps] as base.u32
+    n = i.min(no_more_than: 8)
+    t = this.tpps_sg_type[pps] as base.u32
+    w = this.pic_wmbs
+    h = this.pic_hmbs
+    p = this.pic_mbs.min(no_more_than: 1024)
+    if (w == 0) or (h == 0) or (n < 2) or ((w * h) <> p) {
+        return false
+    }
+    dir = (this.tpps_sg_dir[pps] & 1) as base.u32
+    units0 = (this.sh_sg_cycle as base.u64) * (this.tpps_sg_rate[pps] as base.u64)
+    size = units0.min(no_more_than: 1024) as base.u32
+    size = size.min(no_more_than: p)
+    // MapUnitsInSliceGroup0 for box-out, sizeOfUpperLeftGroup otherwise.
+    units = size
+    if dir <> 0 {
+        size = p ~mod- size
+    }
+
+    if t == 0 {
+        // Interleaved (8.2.2.1).
+        i = 0
+        while i < p {
+            g = 0
+            while (g < n) and (g < 8) and (i < p) {
+                r = this.tpps_sg_a[(pps * 8) + (g & 7)]
+                j = 0
+                while (j < r) and ((i ~mod+ j) < p),
+                        inv g < 8,
+                {
+                    this.sg_map[(i ~mod+ j) & 1023] = (g & 7) as base.u8
+                    j ~mod+= 1
+                }
+                i = i ~sat+ r
+                g += 1
+            }
+        }
+    } else if t == 1 {
+        // Dispersed (8.2.2.2).
+        i = 0
+        while i < p {
+            r = this.divu(a: i, b: w) ~mod* n
+            r = this.modu(a: i, b: w) ~mod+ (r >> 1)
+            this.sg_map[i & 1023] = (this.modu(a: r, b: n) & 7) as base.u8
+            i ~mod+= 1
+        }
+    } else if t == 2 {
+        // Foreground with left-over (8.2.2.3).
+        i = 0
+        while i < p {
+            this.sg_map[i & 1023] = ((n ~mod- 1) & 7) as base.u8
+            i ~mod+= 1
+        }
+        g = (n ~mod- 1) & 7
+        while g > 0 {
+            g -= 1
+            a = this.tpps_sg_a[(pps * 8) + (g & 7)]
+            b = this.tpps_sg_b[(pps * 8) + (g & 7)]
+            if (a >= p) or (b >= p) {
+                return false
+            }
+            y1 = this.divu(a: b, b: w)
+            x1 = this.modu(a: b, b: w)
+            y = this.divu(a: a, b: w)
+            while (y <= y1) and (y < h),
+                    inv g < 8,
+            {
+                x = this.modu(a: a, b: w)
+                while (x <= x1) and (x < w),
+                        inv g < 8,
+                {
+                    this.sg_map[((y ~mod* w) ~mod+ x) & 1023] = (g & 7) as base.u8
+                    x ~mod+= 1
+                }
+                y ~mod+= 1
+            }
+        }
+    } else if t == 3 {
+        // Box-out (8.2.2.4). Directions are kept plus one: 0 is -1.
+        i = 0
+        while i < p {
+            this.sg_map[i & 1023] = 1
+            i ~mod+= 1
+        }
+        x = (w ~mod- dir) >> 1
+        y = (h ~mod- dir) >> 1
+        lb = x.min(no_more_than: 512)
+        tb = y.min(no_more_than: 512)
+        rb = lb
+        bb = tb
+        xd = dir
+        yd = dir + 1
+        k = 0
+        while (k < units) and (it < 0x40_0000) {
+            it ~mod+= 1
+            if (x >= w) or (y >= h) {
+                return false
+            }
+            vacant = this.sg_map[((y ~mod* w) ~mod+ x) & 1023] == 1
+            if vacant {
+                this.sg_map[((y ~mod* w) ~mod+ x) & 1023] = 0
+            }
+            if (xd == 0) and (x == lb) {
+                if lb > 0 {
+                    lb -= 1
+                }
+                x = lb
+                xd = 1
+                yd = 2 * dir
+            } else if (xd == 2) and (x == rb) {
+                a = rb + 1
+                if a < w {
+                    rb = a.min(no_more_than: 512)
+                }
+                x = rb
+                xd = 1
+                yd = 2 - (2 * dir)
+            } else if (yd == 0) and (y == tb) {
+                if tb > 0 {
+                    tb -= 1
+                }
+                y = tb
+                xd = 2 - (2 * dir)
+                yd = 1
+            } else if (yd == 2) and (y == bb) {
+                a = bb + 1
+                if a < h {
+                    bb = a.min(no_more_than: 512)
+                }
+                y = bb
+                xd = 2 * dir
+                yd = 1
+            } else {
+                x = (x ~mod+ xd) ~mod- 1
+                y = (y ~mod+ yd) ~mod- 1
+            }
+            if vacant {
+                k ~mod+= 1
+            }
+        }
+    } else if t == 4 {
+        // Raster scan (8.2.2.5).
+        i = 0
+        while i < p {
+            if i < size {
+                this.sg_map[i & 1023] = dir as base.u8
+            } else {
+                this.sg_map[i & 1023] = (1 - dir) as base.u8
+            }
+            i ~mod+= 1
+        }
+    } else if t == 5 {
+        // Wipe (8.2.2.6).
+        k = 0
+        x = 0
+        while x < w {
+            y = 0
+            while y < h {
+                if k < size {
+                    this.sg_map[((y ~mod* w) ~mod+ x) & 1023] = dir as base.u8
+                } else {
+                    this.sg_map[((y ~mod* w) ~mod+ x) & 1023] = (1 - dir) as base.u8
+                }
+                k ~mod+= 1
+                y ~mod+= 1
+            }
+            x ~mod+= 1
+        }
+    } else {
+        // Explicit (8.2.2.7).
+        if this.tpps_sg_units[pps] <> p {
+            return false
+        }
+        i = 0
+        while i < p {
+            this.sg_map[i & 1023] = this.tpps_sg_ids[(pps * 1024) + (i & 1023)]
+            i ~mod+= 1
+        }
+    }
+    return true
+}
+
+pri func decoder.divu(a: base.u32, b: base.u32) base.u32 {
+    if args.b == 0 {
+        return 0
+    }
+    return args.a / args.b
+}
+
+pri func decoder.modu(a: base.u32, b: base.u32) base.u32 {
+    if args.b == 0 {
+        return 0
+    }
+    return args.a % args.b
+}
+
+// Starts whole-picture mode for the rest of the current picture (for
+// slices out of raster order), when v is not 0. Call it after
+// begin_picture and before the first decode_slice.
+pub func decoder.set_whole_picture!(v: base.u32) {
+    if args.v <> 0 {
+        this.whole = true
+    }
+}
+
+pub func decoder.whole_picture() base.u32 {
+    if this.whole {
+        return 1
+    }
+    return 0
+}
+
+// Checks and prepares a slice of a whole-picture mode picture.
+pri func decoder.whole_slice_start!() base.u32[..= 2] {
+    var sps : base.u32[..= 31]
+    var good : base.bool
+
+    sps = this.sh_sps
+    if this.sh_mbaff or (this.pic_mbs > 1024) {
+        return 2
+    }
+    if this.tpps_sg_num[this.sh_pps] > 1 {
+        if (this.tsps_frame_mbs_only[sps] == 0) or this.pic_field {
+            return 2
+        }
+        if not this.sg_ready {
+            good = this.build_sg_map!()
+            if not good {
+                return 1
+            }
+            this.sg_ready = true
+        }
+    }
+    return 0
+}
+
+// The next macroblock of the current slice group (clause 8.2.2.8), or
+// pic_mbs when there is none.
+pri func decoder.whole_next_mb!() {
+    var a : base.u32
+    var g : base.u8
+    var v : base.u32
+
+    a = this.mb_addr ~mod+ 1
+    if this.tpps_sg_num[this.sh_pps] > 1 {
+        g = this.sg_map[this.mb_addr & 1023]
+        while (a < this.pic_mbs) and (a < 1024) {
+            if this.sg_map[a] == g {
+                break
+            }
+            a += 1
+        }
+    }
+    this.mb_addr = a
+    if (a < this.pic_mbs) and (this.pic_wmbs > 0) {
+        v = a % this.pic_wmbs
+        this.mb_x = v.min(no_more_than: 511)
+        v = a / this.pic_wmbs
+        this.mb_y = v.min(no_more_than: 511)
+        this.mc_mby = this.mb_y
+    }
+}
+
+// setup_neighbours! in whole-picture mode: neighbour information is indexed
+// by macroblock address.
+pri func decoder.whole_neighbours!() {
+    var a : base.u32[..= 1023]
+    var w : base.u32[..= 512]
+    var sn : base.u16
+
+    a = this.mb_addr.min(no_more_than: 1023)
+    w = this.pic_wmbs
+    sn = (this.slice_num & 0xFFFF) as base.u16
+    this.idx_cur = a
+    this.avail_a = false
+    this.avail_b = false
+    this.avail_c = false
+    this.avail_d = false
+    if this.mb_x > 0 {
+        this.idx_a = (a ~mod- 1) & 1023
+        this.avail_a = this.mi_slice[this.idx_a] == sn
+    }
+    if this.mb_y > 0 {
+        this.idx_b = (a ~mod- w) & 1023
+        this.avail_b = this.mi_slice[this.idx_b] == sn
+        if (this.mb_x + 1) < w {
+            this.idx_c = ((a ~mod- w) ~mod+ 1) & 1023
+            this.avail_c = this.mi_slice[this.idx_c] == sn
+        }
+        if this.mb_x > 0 {
+            this.idx_d = ((a ~mod- w) ~mod- 1) & 1023
+            this.avail_d = this.mi_slice[this.idx_d] == sn
+        }
+    }
+}
+
+// Arena sample offsets (in samples) of luma or 4:4:4 plane lp and of
+// chroma plane p, as finish_row! writes them.
+pri func decoder.whole_off_y(lp: base.u32[..= 2], line: base.u32, col: base.u32) base.u64 {
+    var off : base.u64
+
+    off = ((this.cur_slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.out_off_y
+    off = off ~mod+ ((args.lp as base.u64) ~mod* this.y_size)
+    off = off ~mod+ ((args.line as base.u64) ~mod* this.out_stride_y)
+    return off ~mod+ (args.col as base.u64)
+}
+
+pri func decoder.whole_off_c(p: base.u32[..= 1], line: base.u32, col: base.u32) base.u64 {
+    var off : base.u64
+
+    off = ((this.cur_slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.out_off_c
+    off = off ~mod+ this.y_size
+    off = off ~mod+ ((args.p as base.u64) ~mod* this.c_size)
+    off = off ~mod+ ((args.line as base.u64) ~mod* this.out_stride_c)
+    return off ~mod+ (args.col as base.u64)
+}
+
+pri func decoder.arena_get(arena: roslice base.u8, off: base.u64) base.u32[..= 65535] {
+    var s : roslice base.u8
+    var b : base.u64
+
+    if this.hbd {
+        b = args.off ~mod* 2
+        if b > args.arena.length() {
+            return 0
+        }
+        s = args.arena[b ..]
+        if s.length() < 2 {
+            return 0
+        }
+        return (s[0] as base.u32) | ((s[1] as base.u32) << 8)
+    }
+    if args.off < args.arena.length() {
+        return args.arena[args.off] as base.u32
+    }
+    return 0
+}
+
+pri func decoder.arena_put!(arena: slice base.u8, off: base.u64, v: base.u32) {
+    var s : slice base.u8
+    var b : base.u64
+
+    if this.hbd {
+        b = args.off ~mod* 2
+        if b > args.arena.length() {
+            return nothing
+        }
+        s = args.arena[b ..]
+        if s.length() < 2 {
+            return nothing
+        }
+        s[0] = (args.v & 0xFF) as base.u8
+        s[1] = ((args.v >> 8) & 0xFF) as base.u8
+        return nothing
+    }
+    if args.off < args.arena.length() {
+        args.arena[args.off] = (args.v & 0xFF) as base.u8
+    }
+}
+
+// The number of luma-sized planes in rb_y and the chroma lines per
+// macroblock (0 without chroma planes of rb_c).
+pri func decoder.whole_nlp() base.u32[..= 3] {
+    if this.chroma_fmt == 3 {
+        return 3
+    }
+    return 1
+}
+
+pri func decoder.whole_crows() base.u32[..= 16] {
+    if (this.chroma_fmt == 0) or (this.chroma_fmt == 3) or this.scp {
+        return 0
+    }
+    if this.chroma_fmt == 2 {
+        return 16
+    }
+    return 8
+}
+
+// Copies the reconstructed (unfiltered) current macroblock from the row
+// buffers to its place in the arena.
+pri func decoder.whole_store_mb!(arena: slice base.u8) {
+    var nlp : base.u32[..= 3]
+    var crows : base.u32[..= 16]
+    var lp : base.u32[..= 3]
+    var p : base.u32[..= 2]
+    var y : base.u32[..= 16]
+    var x : base.u32[..= 16]
+    var x0 : base.u32[..= 8176]
+    var cx0 : base.u32[..= 4088]
+    var po : base.u32[..= 328320]
+    var i : base.u32
+    var v : base.u32
+    var off : base.u64
+
+    nlp = this.whole_nlp()
+    crows = this.whole_crows()
+    x0 = 16 * this.mb_x
+    cx0 = 8 * this.mb_x
+    while (lp < nlp) and (lp < 3) {
+        po = 164160 * lp
+        y = 0
+        while y < 16,
+                inv lp < 3,
+        {
+            off = this.whole_off_y(lp: lp, line: (16 * this.mb_y) + y, col: x0)
+            x = 0
+            while x < 16,
+                    inv lp < 3,
+                    inv y < 16,
+            {
+                i = po + ((y + 4) * 8208) + 8 + x0 + x
+                if this.hbd {
+                    v = this.rb_y16[i.min(no_more_than: 492479)] as base.u32
+                } else {
+                    v = this.rb_y[i.min(no_more_than: 492479)] as base.u32
+                }
+                this.arena_put!(arena: args.arena, off: off ~mod+ (x as base.u64), v: v)
+                x += 1
+            }
+            y += 1
+        }
+        lp += 1
+    }
+    while (crows > 0) and (p < 2) {
+        y = 0
+        while (y < crows) and (y < 16),
+                inv p < 2,
+        {
+            off = this.whole_off_c(p: p, line: (crows * this.mb_y) + y, col: cx0)
+            x = 0
+            while x < 8,
+                    inv p < 2,
+                    inv y < 16,
+            {
+                i = (((p * 18) + 2 + y) * 4112) + 8 + cx0 + x
+                if this.hbd {
+                    v = this.rb_c16[i.min(no_more_than: 148031)] as base.u32
+                } else {
+                    v = this.rb_c[i.min(no_more_than: 148031)] as base.u32
+                }
+                this.arena_put!(arena: args.arena, off: off ~mod+ (x as base.u64), v: v)
+                x += 1
+            }
+            y += 1
+        }
+        p += 1
+    }
+}
+
+// Loads the intra prediction edges of the current macroblock (the line
+// above, from one sample left to 8 samples right, and the column to the
+// left) from the arena into line_y, line_c, rb_y and rb_c, where
+// load_intra_edges! reads them.
+pri func decoder.whole_load_edges!(arena: slice base.u8) {
+    var nlp : base.u32[..= 3]
+    var crows : base.u32[..= 16]
+    var lp : base.u32[..= 3]
+    var p : base.u32[..= 2]
+    var c : base.u32
+    var c1 : base.u32
+    var y : base.u32[..= 16]
+    var x0 : base.u32[..= 8176]
+    var cx0 : base.u32[..= 4088]
+    var po : base.u32[..= 328320]
+    var par : base.u32[..= 41040]
+    var cpar : base.u32[..= 8224]
+    var i : base.u32
+    var v : base.u32[..= 65535]
+    var off : base.u64
+
+    nlp = this.whole_nlp()
+    crows = this.whole_crows()
+    x0 = 16 * this.mb_x
+    cx0 = 8 * this.mb_x
+    while (lp < nlp) and (lp < 3) {
+        po = 164160 * lp
+        if this.mb_y > 0 {
+            par = (16416 * lp) + (8208 * ((this.mb_y + 1) & 1))
+            off = this.whole_off_y(lp: lp, line: (16 * this.mb_y) ~mod- 1, col: 0)
+            c = x0
+            if c > 0 {
+                c -= 1
+            }
+            c1 = x0 + 24
+            c1 = c1.min(no_more_than: 16 * this.pic_wmbs)
+            while (c < c1) and (c < 8192),
+                    inv lp < 3,
+            {
+                v = this.arena_get(arena: args.arena, off: off ~mod+ (c as base.u64))
+                i = par + 8 + c
+                if this.hbd {
+                    this.line_y16[i.min(no_more_than: 49247)] = v as base.u16
+                } else {
+                    this.line_y[i.min(no_more_than: 49247)] = (v & 0xFF) as base.u8
+                }
+                c += 1
+            }
+        }
+        if this.mb_x > 0 {
+            y = 0
+            while y < 16,
+                    inv lp < 3,
+            {
+                off = this.whole_off_y(lp: lp, line: (16 * this.mb_y) + y, col: x0 ~mod- 1)
+                v = this.arena_get(arena: args.arena, off: off)
+                i = po + ((y + 4) * 8208) + 7 + x0
+                if this.hbd {
+                    this.rb_y16[i.min(no_more_than: 492479)] = v as base.u16
+                } else {
+                    this.rb_y[i.min(no_more_than: 492479)] = (v & 0xFF) as base.u8
+                }
+                y += 1
+            }
+        }
+        lp += 1
+    }
+    while (crows > 0) and (p < 2) {
+        if this.mb_y > 0 {
+            cpar = 8224 * ((this.mb_y + 1) & 1)
+            off = this.whole_off_c(p: p, line: (crows * this.mb_y) ~mod- 1, col: 0)
+            c = cx0
+            if c > 0 {
+                c -= 1
+            }
+            c1 = cx0 + 8
+            while (c < c1) and (c < 4096),
+                    inv p < 2,
+            {
+                v = this.arena_get(arena: args.arena, off: off ~mod+ (c as base.u64))
+                i = cpar + (p * 4112) + 8 + c
+                if this.hbd {
+                    this.line_c16[i.min(no_more_than: 16447)] = v as base.u16
+                } else {
+                    this.line_c[i.min(no_more_than: 16447)] = (v & 0xFF) as base.u8
+                }
+                c += 1
+            }
+        }
+        if this.mb_x > 0 {
+            y = 0
+            while (y < crows) and (y < 16),
+                    inv p < 2,
+            {
+                off = this.whole_off_c(p: p, line: (crows * this.mb_y) + y, col: cx0 ~mod- 1)
+                v = this.arena_get(arena: args.arena, off: off)
+                i = (((p * 18) + 2 + y) * 4112) + 7 + cx0
+                if this.hbd {
+                    this.rb_c16[i.min(no_more_than: 148031)] = v as base.u16
+                } else {
+                    this.rb_c[i.min(no_more_than: 148031)] = (v & 0xFF) as base.u8
+                }
+                y += 1
+            }
+        }
+        p += 1
+    }
+}
+
+// Loads macroblock row mb_y (unfiltered) from the arena into the current
+// row of rb_y and rb_c.
+pri func decoder.whole_load_row!(arena: slice base.u8) {
+    var nlp : base.u32[..= 3]
+    var crows : base.u32[..= 16]
+    var lp : base.u32[..= 3]
+    var p : base.u32[..= 2]
+    var k : base.u32[..= 20]
+    var c : base.u32
+    var n : base.u32
+    var po : base.u32[..= 328320]
+    var i : base.u32
+    var v : base.u32[..= 65535]
+    var off : base.u64
+
+    nlp = this.whole_nlp()
+    crows = this.whole_crows()
+    n = 16 * this.pic_wmbs
+    while (lp < nlp) and (lp < 3) {
+        po = 164160 * lp
+        k = 4
+        while k < 20,
+                inv lp < 3,
+        {
+            off = this.whole_off_y(lp: lp, line: ((16 * this.mb_y) + k) ~mod- 4, col: 0)
+            c = 0
+            while (c < n) and (c < 8192),
+                    inv lp < 3,
+                    inv k < 20,
+            {
+                v = this.arena_get(arena: args.arena, off: off ~mod+ (c as base.u64))
+                i = po + (k * 8208) + 8 + c
+                if this.hbd {
+                    this.rb_y16[i.min(no_more_than: 492479)] = v as base.u16
+                } else {
+                    this.rb_y[i.min(no_more_than: 492479)] = (v & 0xFF) as base.u8
+                }
+                c += 1
+            }
+            k += 1
+        }
+        lp += 1
+    }
+    n = 8 * this.pic_wmbs
+    while (crows > 0) and (p < 2) {
+        k = 2
+        while (k < (crows + 2)) and (k < 18),
+                inv p < 2,
+        {
+            off = this.whole_off_c(p: p, line: ((crows * this.mb_y) + k) ~mod- 2, col: 0)
+            c = 0
+            while (c < n) and (c < 4096),
+                    inv p < 2,
+                    inv k < 18,
+            {
+                v = this.arena_get(arena: args.arena, off: off ~mod+ (c as base.u64))
+                i = (((p * 18) + k) * 4112) + 8 + c
+                if this.hbd {
+                    this.rb_c16[i.min(no_more_than: 148031)] = v as base.u16
+                } else {
+                    this.rb_c[i.min(no_more_than: 148031)] = (v & 0xFF) as base.u8
+                }
+                c += 1
+            }
+            k += 1
+        }
+        p += 1
+    }
+}
+
+// Ends a whole-picture mode picture: deblocks it row by row (each
+// macroblock with its own slice's filter parameters) and writes it out.
+// Call it after the last decode_slice of the picture (or plane), before
+// finish_picture. Other pictures are left alone.
+pub func decoder.finish_whole!(arena: slice base.u8) base.status {
+    var y : base.u32[..= 512]
+
+    if (not this.whole) or (not this.pic_started) {
+        return ok
+    }
+    if this.mbs_done <> this.pic_mbs {
+        return "#bad h264 slice data"
+    }
+    while (y < this.pic_hmbs) and (y < 512) {
+        this.mb_y = y.min(no_more_than: 511)
+        this.whole_load_row!(arena: args.arena)
+        this.finish_row!(arena: args.arena)
+        y += 1
+    }
+    this.rows_done = this.pic_hmbs
+    return ok
+}
+
+// The Intra availability part of setup_neighbours! (constrained_intra_pred).
+pri func decoder.setup_intra_avail!() {
+    this.ia_a = this.avail_a
+    this.ia_b = this.avail_b
+    this.ia_a2 = this.avail_a
+    this.ia_c = this.avail_c
+    this.ia_d = this.avail_d
+    if this.constrained_intra {
+        if this.ia_a and ((this.mi_flags[this.idx_a] & 1) == 0) {
+            this.ia_a = false
+            this.ia_a2 = false
+        }
+        if this.ia_b and ((this.mi_flags[this.idx_b] & 1) == 0) {
+            this.ia_b = false
+        }
+        if this.ia_c and ((this.mi_flags[this.idx_c] & 1) == 0) {
+            this.ia_c = false
+        }
+        if this.ia_d and ((this.mi_flags[this.idx_d] & 1) == 0) {
+            this.ia_d = false
+        }
+    }
+}

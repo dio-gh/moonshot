@@ -1,0 +1,1383 @@
+// Inter prediction (clause 8.4.2): fractional sample interpolation and
+// weighted sample prediction.
+//
+// Sample coordinates passed between these functions are biased by 16384 so
+// that positions left of or above the picture stay non-negative.
+
+// The six-tap filter of clause 8.4.2.2.1, clipped to the sample range. The
+// biases keep intermediate values non-negative for 16-bit inputs: 655360 is
+// 20480 * 32 and 55050240 is 53760 * 1024.
+pri func decoder.tap6(a: base.u32[..= 65535], b: base.u32[..= 65535], c: base.u32[..= 65535],
+        d: base.u32[..= 65535], e: base.u32[..= 65535], f: base.u32[..= 65535]) base.u32[..= 65535] {
+    var t : base.u32
+
+    t = ((args.a + args.f) + (20 * (args.c + args.d)) + 655376) - (5 * (args.b + args.e))
+    t = t >> 5
+    return t.max(no_less_than: 20480).min(no_more_than: 20480 + this.pix_max) - 20480
+}
+
+// The unrounded six-tap sum plus 655376.
+pri func decoder.tap6_raw(a: base.u32[..= 65535], b: base.u32[..= 65535], c: base.u32[..= 65535],
+        d: base.u32[..= 65535], e: base.u32[..= 65535], f: base.u32[..= 65535]) base.u32[..= 3407846] {
+    return ((args.a + args.f) + (20 * (args.c + args.d)) + 655376) - (5 * (args.b + args.e))
+}
+
+pri func decoder.clip_raw(t: base.u32) base.u32[..= 65535] {
+    var v : base.u32
+
+    v = args.t >> 5
+    return v.max(no_less_than: 20480).min(no_more_than: 20480 + this.pix_max) - 20480
+}
+
+// The centre half sample position j from six unrounded sums.
+pri func decoder.tapj(a: base.u32[..= 3407846], b: base.u32[..= 3407846], c: base.u32[..= 3407846],
+        d: base.u32[..= 3407846], e: base.u32[..= 3407846], f: base.u32[..= 3407846]) base.u32[..= 65535] {
+    var t : base.u32
+
+    t = ((args.a + args.f) + (20 * (args.c + args.d)) + 34078720) - (5 * (args.b + args.e))
+    t = t >> 10
+    return t.max(no_less_than: 53760).min(no_more_than: 53760 + this.pix_max) - 53760
+}
+
+// Copies the ww x wh window whose top-left sample is at the biased
+// position (x, y) of a w x h plane into mc_src (stride 32) from index doff
+// on, replicating the edge samples outside the plane. A window that lies
+// inside the plane is copied row by row without clamping.
+pri func decoder.fetch!(arena: roslice base.u8, plane: base.u64, stride: base.u64[..= 16384],
+        w: base.u32[..= 8192], h: base.u32[..= 8192], x: base.u32, y: base.u32,
+        ww: base.u32[..= 21], wh: base.u32[..= 21], doff: base.u32[..= 78]) base.bool {
+    var r : base.u32[..= 21]
+    var c : base.u32[..= 21]
+    var d : base.u32[..= 718]
+    var off : base.u64
+    var o2 : base.u64
+    var o1 : base.u64
+    var row : roslice base.u8
+    var cx : base.u32
+    var cy : base.u32
+    var fast : base.bool
+
+    if (args.w == 0) or (args.h == 0) {
+        return false
+    }
+    if (args.x >= 16384) and (args.y >= 16384) {
+        if (((args.x as base.u64) + (args.ww as base.u64)) <= ((args.w as base.u64) + 16384)) and
+                (((args.y as base.u64) + (args.wh as base.u64)) <= ((args.h as base.u64) + 16384)) {
+            fast = true
+        }
+    }
+    if fast {
+        off = (args.plane ~mod+ (((args.y ~mod- 16384) as base.u64) ~mod* args.stride)) ~mod+ ((args.x ~mod- 16384) as base.u64)
+        if this.hbd {
+            while (r < args.wh) and (r < 21) {
+                // Two little-endian bytes per sample.
+                o2 = off ~mod* 2
+                if o2 > args.arena.length() {
+                    fast = false
+                    break
+                }
+                row = args.arena[o2 ..]
+                if row.length() < 42 {
+                    fast = false
+                    break
+                }
+                d = (r * 32) + args.doff
+                c = 0
+                while (c < args.ww) and (c < 21),
+                        inv r < 21,
+                        inv row.length() >= 42,
+                {
+                    this.mc_src[d + c] = (row[2 * c] as base.u16) | ((row[(2 * c) + 1] as base.u16) << 8)
+                    c += 1
+                }
+                off = off ~mod+ args.stride
+                r += 1
+            }
+        } else {
+            while (r < args.wh) and (r < 21) {
+                if off > args.arena.length() {
+                    fast = false
+                    break
+                }
+                row = args.arena[off ..]
+                if row.length() < 21 {
+                    fast = false
+                    break
+                }
+                d = (r * 32) + args.doff
+                c = 0
+                while (c < args.ww) and (c < 21),
+                        inv r < 21,
+                        inv row.length() >= 21,
+                {
+                    this.mc_src[d + c] = row[c] as base.u16
+                    c += 1
+                }
+                off = off ~mod+ args.stride
+                r += 1
+            }
+        }
+        if fast {
+            return true
+        }
+    }
+    r = 0
+    while (r < args.wh) and (r < 21) {
+        cy = args.y ~mod+ r
+        cy = cy.min(no_more_than: 16383 + args.h).max(no_less_than: 16384) - 16384
+        d = (r * 32) + args.doff
+        c = 0
+        while (c < args.ww) and (c < 21),
+                inv r < 21,
+        {
+            cx = args.x ~mod+ c
+            cx = cx.min(no_more_than: 16383 + args.w).max(no_less_than: 16384) - 16384
+            off = (args.plane ~mod+ ((cy as base.u64) ~mod* args.stride)) ~mod+ (cx as base.u64)
+            if this.hbd {
+                off = off ~mod* 2
+                if off >= args.arena.length() {
+                    return false
+                }
+                o1 = off ~mod+ 1
+                if o1 >= args.arena.length() {
+                    return false
+                }
+                this.mc_src[d + c] = (args.arena[off] as base.u16) | ((args.arena[o1] as base.u16) << 8)
+            } else {
+                if off >= args.arena.length() {
+                    return false
+                }
+                this.mc_src[d + c] = args.arena[off] as base.u16
+            }
+            c += 1
+        }
+        r += 1
+    }
+    return true
+}
+
+// tap6 for 8-bit samples in 16-bit arithmetic: the sum biased by 2560 + 16
+// stays within 10 ..= 13286, and 2560 >> 5 is 80.
+pri func decoder.tap8(a: base.u16, b: base.u16, c: base.u16, d: base.u16, e: base.u16, f: base.u16) base.u16[..= 255] {
+    var t : base.u16
+
+    t = ((((args.a ~mod+ args.f) ~mod+ (20 ~mod* (args.c ~mod+ args.d))) ~mod+ 2576) ~mod- (5 ~mod* (args.b ~mod+ args.e))) >> 5
+    return t.max(no_less_than: 80).min(no_more_than: 335) - 80
+}
+
+// The horizontal, vertical and diagonal quarter sample positions of
+// mc_luma! for 8-bit samples (pix_max 255), with tap8.
+pri func decoder.luma8!(dst: base.u32[..= 1], px: base.u32[..= 12], py: base.u32[..= 12], xe: base.u32[..= 28],
+        ph: base.u32[..= 16], fx: base.u32[..= 3], fy: base.u32[..= 3]) {
+    var x : base.u32[..= 16]
+    var y : base.u32[..= 16]
+    var s : base.u32[..= 767]
+    var q : base.u32[..= 96]
+    var o : base.u32[..= 496]
+    var b : base.u16
+    var hh : base.u16
+    var m : base.u16
+
+    if args.fy == 0 {
+        // b, or a / c: b averaged with G or with the sample right of G.
+        q = 2 + (args.fx >> 1)
+        while (y < args.ph) and (y < 16) {
+            o = (args.dst * 256) + (((args.py + y) & 15) * 16)
+            x = args.px
+            while (x < args.xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = ((y + 2) * 32) + x
+                b = this.tap8(a: this.mc_src[s], b: this.mc_src[s + 1], c: this.mc_src[s + 2],
+                        d: this.mc_src[s + 3], e: this.mc_src[s + 4], f: this.mc_src[s + 5])
+                m = this.mc_src[s + q]
+                if args.fx == 2 {
+                    m = b
+                }
+                this.pl[o + x] = ((b ~mod+ m) ~mod+ 1) >> 1
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.fx == 0 {
+        // h, or d / n: h averaged with G or with the sample below G.
+        q = 64 + (32 * (args.fy >> 1))
+        while (y < args.ph) and (y < 16) {
+            o = (args.dst * 256) + (((args.py + y) & 15) * 16)
+            x = args.px
+            while (x < args.xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = (y * 32) + x + 2
+                hh = this.tap8(a: this.mc_src[s], b: this.mc_src[s + 32], c: this.mc_src[s + 64],
+                        d: this.mc_src[s + 96], e: this.mc_src[s + 128], f: this.mc_src[s + 160])
+                m = this.mc_src[s + q]
+                if args.fy == 2 {
+                    m = hh
+                }
+                this.pl[o + x] = ((hh ~mod+ m) ~mod+ 1) >> 1
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        // e, g, p, r: the average of a horizontal and a vertical half sample.
+        while (y < args.ph) and (y < 16) {
+            o = (args.dst * 256) + (((args.py + y) & 15) * 16)
+            x = args.px
+            while (x < args.xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = ((y + 2 + (args.fy >> 1)) * 32) + x
+                b = this.tap8(a: this.mc_src[s], b: this.mc_src[s + 1], c: this.mc_src[s + 2],
+                        d: this.mc_src[s + 3], e: this.mc_src[s + 4], f: this.mc_src[s + 5])
+                s = (y * 32) + x + 2 + (args.fx >> 1)
+                hh = this.tap8(a: this.mc_src[s], b: this.mc_src[s + 32], c: this.mc_src[s + 64],
+                        d: this.mc_src[s + 96], e: this.mc_src[s + 128], f: this.mc_src[s + 160])
+                this.pl[o + x] = ((b ~mod+ hh) ~mod+ 1) >> 1
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// Luma prediction of the rectangle (bx, by, w, h), in 4x4 blocks, into pl
+// for list dst. In 4:4:4 it predicts plane cur_plane (Cb and Cr use the luma
+// interpolation, clause 8.4.2.2).
+pri func decoder.mc_luma!(arena: roslice base.u8, dst: base.u32[..= 1], slot: base.u32[..= 63], par: base.u32[..= 1],
+        mv: base.u32, bx: base.u32[..= 3], by: base.u32[..= 3], w: base.u32[..= 4], h: base.u32[..= 4]) base.bool {
+    var bmx : base.u32[..= 0xFFFF]
+    var bmy : base.u32[..= 0xFFFF]
+    var fx : base.u32[..= 3]
+    var fy : base.u32[..= 3]
+    var px : base.u32[..= 12]
+    var py : base.u32[..= 12]
+    var pw : base.u32[..= 16]
+    var ph : base.u32[..= 16]
+    var good : base.bool
+    var x : base.u32[..= 16]
+    var y : base.u32[..= 16]
+    var o : base.u32[..= 511]
+    var s : base.u32[..= 767]
+    var v : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var hh : base.u32[..= 65535]
+    var j : base.u32[..= 65535]
+    var r : base.u32[..= 21]
+    var ox : base.u32[..= 2]
+    var oy : base.u32[..= 2]
+    var ww : base.u32[..= 21]
+    var wh : base.u32[..= 21]
+    var xe : base.u32[..= 28]
+    var q : base.u32[..= 96]
+
+    bmx = args.mv & 0xFFFF
+    bmy = args.mv >> 16
+    fx = bmx & 3
+    fy = bmy & 3
+    px = 4 * args.bx
+    py = 4 * args.by
+    pw = 4 * args.w
+    ph = 4 * args.h
+    xe = px + pw
+    // The six-tap margins are fetched only along a fractional axis. Sample
+    // (px, 0) of the block is at mc_src[66 + px] either way, so that the
+    // loops run over the macroblock columns px ..= px + pw - 1.
+    ww = pw + 5
+    wh = ph + 5
+    if fx == 0 {
+        ox = 2
+        ww = pw
+    }
+    if fy == 0 {
+        oy = 2
+        wh = ph
+    }
+    good = this.fetch!(arena: args.arena,
+            plane: (((args.slot as base.u64) ~mod* this.frame_bytes) ~mod+ ((this.cur_plane as base.u64) ~mod* this.y_size)) ~mod+
+                    ((args.par as base.u64) * this.y_stride),
+            stride: this.mc_stride_y,
+            w: 16 * this.pic_wmbs,
+            h: 16 * this.mc_hmbs,
+            x: (16 * this.mb_x) + px + (bmx >> 2) + 8190 + ox,
+            y: (16 * this.mc_mby) + py + (bmy >> 2) + 8190 + oy,
+            ww: ww,
+            wh: wh,
+            doff: (oy * 32) + ox + px)
+    if not good {
+        return false
+    }
+
+    if (fx == 0) and (fy == 0) {
+        while (y < ph) and (y < 16) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                this.pl[(args.dst * 256) + (((py + y) & 15) * 16) + x] = this.mc_src[((y + 2) * 32) + x + 2]
+                x += 1
+            }
+            y += 1
+        }
+    } else if (this.pix_max == 255) and ((fx == 0) or (fy == 0) or (((fx & 1) == 1) and ((fy & 1) == 1))) {
+        this.luma8!(dst: args.dst, px: px, py: py, xe: xe, ph: ph, fx: fx, fy: fy)
+    } else if fy == 0 {
+        // Horizontal: b, or a / c averaged with G or with the sample right
+        // of G (column q).
+        q = 2 + (fx >> 1)
+        while (y < ph) and (y < 16) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = ((y + 2) * 32) + x
+                b = this.tap6(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 1] as base.u32,
+                        c: this.mc_src[s + 2] as base.u32, d: this.mc_src[s + 3] as base.u32,
+                        e: this.mc_src[s + 4] as base.u32, f: this.mc_src[s + 5] as base.u32)
+                if fx <> 2 {
+                    b = (b + (this.mc_src[s + q] as base.u32) + 1) >> 1
+                }
+                this.pl[(args.dst * 256) + (((py + y) & 15) * 16) + x] = b as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else if fx == 0 {
+        // Vertical: h, or d / n averaged with G or with the sample below G
+        // (row offset q).
+        q = 64 + (32 * (fy >> 1))
+        while (y < ph) and (y < 16) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = (y * 32) + x + 2
+                hh = this.tap6(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 32] as base.u32,
+                        c: this.mc_src[s + 64] as base.u32, d: this.mc_src[s + 96] as base.u32,
+                        e: this.mc_src[s + 128] as base.u32, f: this.mc_src[s + 160] as base.u32)
+                if fy <> 2 {
+                    hh = (hh + (this.mc_src[s + q] as base.u32) + 1) >> 1
+                }
+                this.pl[(args.dst * 256) + (((py + y) & 15) * 16) + x] = hh as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else if (fx == 2) or (fy == 2) {
+        // Unrounded horizontal sums for rows -2 ..= ph + 2.
+        while (r < (ph + 5)) and (r < 21) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv r < 21,
+            {
+                s = (r * 32) + x
+                this.mc_tmp[(r * 16) + x] = this.tap6_raw(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 1] as base.u32,
+                        c: this.mc_src[s + 2] as base.u32, d: this.mc_src[s + 3] as base.u32,
+                        e: this.mc_src[s + 4] as base.u32, f: this.mc_src[s + 5] as base.u32)
+                x += 1
+            }
+            r += 1
+        }
+        while (y < ph) and (y < 16) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                j = this.tapj(a: this.mc_tmp[(y * 16) + x].min(no_more_than: 3407846),
+                        b: this.mc_tmp[((y + 1) * 16) + x].min(no_more_than: 3407846),
+                        c: this.mc_tmp[((y + 2) * 16) + x].min(no_more_than: 3407846),
+                        d: this.mc_tmp[((y + 3) * 16) + x].min(no_more_than: 3407846),
+                        e: this.mc_tmp[((y + 4) * 16) + x].min(no_more_than: 3407846),
+                        f: this.mc_tmp[((y + 5) * 16) + x].min(no_more_than: 3407846))
+                if (fx == 2) and (fy == 2) {
+                    v = j
+                } else if fx == 2 {
+                    b = this.clip_raw(t: this.mc_tmp[((y + 2 + (fy >> 1)) * 16) + x])
+                    v = (j + b + 1) >> 1
+                } else {
+                    s = (y * 32) + x + 2 + (fx >> 1)
+                    hh = this.tap6(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 32] as base.u32,
+                            c: this.mc_src[s + 64] as base.u32, d: this.mc_src[s + 96] as base.u32,
+                            e: this.mc_src[s + 128] as base.u32, f: this.mc_src[s + 160] as base.u32)
+                    v = (j + hh + 1) >> 1
+                }
+                this.pl[(args.dst * 256) + (((py + y) & 15) * 16) + x] = v as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        while (y < ph) and (y < 16) {
+            x = px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                s = ((y + 2 + (fy >> 1)) * 32) + x
+                b = this.tap6(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 1] as base.u32,
+                        c: this.mc_src[s + 2] as base.u32, d: this.mc_src[s + 3] as base.u32,
+                        e: this.mc_src[s + 4] as base.u32, f: this.mc_src[s + 5] as base.u32)
+                s = (y * 32) + x + 2 + (fx >> 1)
+                hh = this.tap6(a: this.mc_src[s] as base.u32, b: this.mc_src[s + 32] as base.u32,
+                        c: this.mc_src[s + 64] as base.u32, d: this.mc_src[s + 96] as base.u32,
+                        e: this.mc_src[s + 128] as base.u32, f: this.mc_src[s + 160] as base.u32)
+                v = (b + hh + 1) >> 1
+                this.pl[(args.dst * 256) + (((py + y) & 15) * 16) + x] = v as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    }
+    return true
+}
+
+// Bilinear chroma interpolation (clause 8.4.2.2.2) of a cw x ch block
+// from mc_src, where it starts at column px, into pc at q, columns px and
+// rows py on. The weights are fixed per block; the integer and
+// one-dimensional positions skip the terms whose weight is zero.
+pri func decoder.bilin!(q: base.u32[..= 384], px: base.u32[..= 6], py: base.u32[..= 12],
+        cw: base.u32[..= 8], ch: base.u32[..= 16], fx: base.u32[..= 7], fy: base.u32[..= 7]) {
+    var x : base.u32[..= 8]
+    var y : base.u32[..= 16]
+    var s : base.u32[..= 480]
+    var d : base.u32[..= 504]
+    var xe : base.u32[..= 14]
+    var wa : base.u32[..= 64]
+    var wb : base.u32[..= 64]
+    var wc : base.u32[..= 64]
+    var wd : base.u32[..= 64]
+    var v : base.u32
+
+    wa = (8 - args.fx) * (8 - args.fy)
+    wb = args.fx * (8 - args.fy)
+    wc = (8 - args.fx) * args.fy
+    wd = args.fx * args.fy
+    xe = args.px + args.cw
+    if (args.fx == 0) and (args.fy == 0) {
+        while (y < args.ch) and (y < 16) {
+            s = y * 32
+            d = args.q + (((args.py + y) & 15) * 8)
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                this.pc[d + x] = this.mc_src[s + x]
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.fy == 0 {
+        while (y < args.ch) and (y < 16) {
+            s = y * 32
+            d = args.q + (((args.py + y) & 15) * 8)
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                v = ((wa * (this.mc_src[s + x] as base.u32)) + (wb * (this.mc_src[s + x + 1] as base.u32)) + 32) >> 6
+                this.pc[d + x] = v.min(no_more_than: 65535) as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.fx == 0 {
+        while (y < args.ch) and (y < 16) {
+            s = y * 32
+            d = args.q + (((args.py + y) & 15) * 8)
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                v = ((wa * (this.mc_src[s + x] as base.u32)) + (wc * (this.mc_src[s + x + 32] as base.u32)) + 32) >> 6
+                this.pc[d + x] = v.min(no_more_than: 65535) as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        while (y < args.ch) and (y < 16) {
+            s = y * 32
+            d = args.q + (((args.py + y) & 15) * 8)
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                v = ((wa * (this.mc_src[s + x] as base.u32)) + (wb * (this.mc_src[s + x + 1] as base.u32)) +
+                        (wc * (this.mc_src[s + x + 32] as base.u32)) + (wd * (this.mc_src[s + x + 33] as base.u32)) + 32) >> 6
+                this.pc[d + x] = v.min(no_more_than: 65535) as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// Chroma prediction of the rectangle (bx, by, w, h) into pc for list dst.
+pri func decoder.mc_chroma!(arena: roslice base.u8, dst: base.u32[..= 1], slot: base.u32[..= 63], par: base.u32[..= 1],
+        mv: base.u32, bx: base.u32[..= 3], by: base.u32[..= 3], w: base.u32[..= 4], h: base.u32[..= 4]) base.bool {
+    var bmx : base.u32[..= 0xFFFF]
+    var bmy : base.u32[..= 0xFFFF]
+    var fx : base.u32[..= 7]
+    var fy : base.u32[..= 7]
+    var px : base.u32[..= 6]
+    var py : base.u32[..= 6]
+    var cw : base.u32[..= 8]
+    var ch : base.u32[..= 8]
+    var ww : base.u32[..= 9]
+    var wh : base.u32[..= 9]
+    var p : base.u32[..= 2]
+    var good : base.bool
+
+    bmx = args.mv & 0xFFFF
+    // Table 8-9: a field referring to the opposite parity offsets the
+    // chroma vector by a quarter chroma sample.
+    bmy = (((args.mv >> 16) + (2 * this.mc_bottom) + 0x10000) - (2 * args.par)) & 0xFFFF
+    fx = bmx & 7
+    fy = bmy & 7
+    px = 2 * args.bx
+    py = 2 * args.by
+    cw = 2 * args.w
+    ch = 2 * args.h
+    ww = cw
+    wh = ch
+    if fx <> 0 {
+        ww = cw + 1
+    }
+    if fy <> 0 {
+        wh = ch + 1
+    }
+    while p < 2 {
+        good = this.fetch!(arena: args.arena,
+                plane: ((((args.slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.y_size) ~mod+ ((p as base.u64) ~mod* this.c_size)) ~mod+
+                        ((args.par as base.u64) * this.c_stride),
+                stride: this.mc_stride_c,
+                w: 8 * this.pic_wmbs,
+                h: 8 * this.mc_hmbs,
+                x: (8 * this.mb_x) + px + (bmx >> 3) + 12288,
+                y: (8 * this.mc_mby) + py + (bmy >> 3) + 12288,
+                ww: ww,
+                wh: wh,
+                doff: px)
+        if not good {
+            return false
+        }
+        this.bilin!(q: (args.dst * 256) + (p * 128), px: px, py: py, cw: cw, ch: ch, fx: fx, fy: fy)
+        p += 1
+    }
+    return true
+}
+
+// mc_chroma! for 4:2:2 (clause 8.4.2.2.2 with ChromaArrayType 2): the
+// chroma rows have the luma height, so the vertical position is in eighths
+// of a sample from (mvLX[1] & 3) << 1, with integer part mvLX[1] >> 2. In
+// field pictures it reads field par of the slot, with no Table 8-9 offset
+// (that is for ChromaArrayType 1 only).
+pri func decoder.mc_chroma422!(arena: roslice base.u8, dst: base.u32[..= 1], slot: base.u32[..= 63], par: base.u32[..= 1],
+        mv: base.u32, bx: base.u32[..= 3], by: base.u32[..= 3], w: base.u32[..= 4], h: base.u32[..= 4]) base.bool {
+    var bmx : base.u32[..= 0xFFFF]
+    var bmy : base.u32[..= 0xFFFF]
+    var fx : base.u32[..= 7]
+    var fy : base.u32[..= 7]
+    var px : base.u32[..= 6]
+    var py : base.u32[..= 12]
+    var cw : base.u32[..= 8]
+    var ch : base.u32[..= 16]
+    var ww : base.u32[..= 9]
+    var wh : base.u32[..= 17]
+    var p : base.u32[..= 2]
+    var good : base.bool
+
+    bmx = args.mv & 0xFFFF
+    bmy = args.mv >> 16
+    fx = bmx & 7
+    fy = (bmy & 3) << 1
+    px = 2 * args.bx
+    py = 4 * args.by
+    cw = 2 * args.w
+    ch = 4 * args.h
+    ww = cw
+    wh = ch
+    if fx <> 0 {
+        ww = cw + 1
+    }
+    if fy <> 0 {
+        wh = ch + 1
+    }
+    while p < 2 {
+        good = this.fetch!(arena: args.arena,
+                plane: ((((args.slot as base.u64) ~mod* this.frame_bytes) ~mod+ this.y_size) ~mod+ ((p as base.u64) ~mod* this.c_size)) ~mod+
+                        ((args.par as base.u64) * this.c_stride),
+                stride: this.mc_stride_c,
+                w: 8 * this.pic_wmbs,
+                h: 16 * this.mc_hmbs,
+                x: (8 * this.mb_x) + px + (bmx >> 3) + 12288,
+                y: (16 * this.mc_mby) + py + (bmy >> 2) + 8192,
+                ww: ww,
+                wh: wh,
+                doff: px)
+        if not good {
+            return false
+        }
+        this.bilin!(q: (args.dst * 256) + (p * 128), px: px, py: py, cw: cw, ch: ch, fx: fx, fy: fy)
+        p += 1
+    }
+    return true
+}
+
+pri func decoder.clip_signed(v: base.u32) base.u16 {
+    if args.v >= 0x8000_0000 {
+        return 0
+    }
+    return args.v.min(no_more_than: this.pix_max) as base.u16
+}
+
+// Writes the combined luma prediction of a rectangle into lw. em is 0 for
+// the average of both lists, 1 for weighted prediction from both lists
+// (clause 8.4.2.3.2, o being (o0 + o1 + 1) >> 1), 2 for weighted prediction
+// from the list at pl[sb ..], 3 for a copy of that list, and 4 and 5 for 1
+// and 2 in 16-bit arithmetic (see mode_em). The biases 1 << 24 and 1 << 23
+// exceed |p * w| for 16-bit samples.
+pri func decoder.comb_l!(em: base.u32[..= 5], sb: base.u32[..= 256], px: base.u32[..= 12], py: base.u32[..= 12],
+        pw: base.u32[..= 16], ph: base.u32[..= 16], w0: base.u32, w1: base.u32, o: base.u32, wd: base.u32[..= 7]) {
+    var x : base.u32[..= 16]
+    var y : base.u32[..= 16]
+    var c : base.u32[..= 15]
+    var i : base.u32[..= 240]
+    var d : base.u32[..= 520]
+    var rnd : base.u32
+    var sh : base.u32[..= 8]
+    var sub : base.u32
+    var v : base.u32
+    var xe : base.u32[..= 28]
+    var ye : base.u32[..= 28]
+    var w0s : base.u16[..= 128]
+    var w1s : base.u16[..= 128]
+    var r16 : base.u16[..= 128]
+    var sh16 : base.u16[..= 8]
+    var ob : base.u16[..= 511]
+    var v16 : base.u16
+
+    // Valid rectangles end inside the macroblock.
+    xe = args.px + args.pw
+    ye = args.py + args.ph
+    if args.em == 0 {
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                this.lw[d + c] = (((this.pl[i + c] as base.u32) + (this.pl[256 + i + c] as base.u32) + 1) >> 1) as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 1 {
+        rnd = ((1 as base.u32) << args.wd) ~mod+ 0x100_0000
+        sh = args.wd + 1
+        sub = args.o ~mod- ((0x100_0000 as base.u32) >> sh)
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                v = ((((this.pl[i + c] as base.u32) ~mod* args.w0) ~mod+ ((this.pl[256 + i + c] as base.u32) ~mod* args.w1)) ~mod+ rnd) >> sh
+                this.lw[d + c] = this.clip_signed(v: v ~mod+ sub)
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 2 {
+        rnd = 0x80_0000
+        if args.wd > 0 {
+            rnd = ((1 as base.u32) << (args.wd - 1)) ~mod+ 0x80_0000
+        }
+        sh = args.wd
+        sub = args.o ~mod- ((0x80_0000 as base.u32) >> sh)
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                v = (((this.pl[args.sb + i + c] as base.u32) ~mod* args.w0) ~mod+ rnd) >> sh
+                this.lw[d + c] = this.clip_signed(v: v ~mod+ sub)
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 4 {
+        // 8-bit samples, weights 0 ..= 128 and an offset of -256 ..= 255:
+        // the sums fit 16 bits (at most 255 * 256 + 128 + 511).
+        w0s = args.w0.min(no_more_than: 128) as base.u16
+        w1s = args.w1.min(no_more_than: 128) as base.u16
+        r16 = ((1 as base.u32) << args.wd) as base.u16
+        sh16 = (args.wd + 1) as base.u16
+        ob = ((args.o ~mod+ 256) & 511) as base.u16
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                v16 = (((((this.pl[i + c] ~mod* w0s) ~mod+ (this.pl[256 + i + c] ~mod* w1s)) ~mod+ r16) >> sh16) ~mod+ ob)
+                this.lw[d + c] = v16.max(no_less_than: 256).min(no_more_than: 511) - 256
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 5 {
+        // The single-list counterpart of em 4.
+        w0s = args.w0.min(no_more_than: 128) as base.u16
+        r16 = 0
+        if args.wd > 0 {
+            r16 = ((1 as base.u32) << (args.wd - 1)) as base.u16
+        }
+        sh16 = args.wd as base.u16
+        ob = ((args.o ~mod+ 256) & 511) as base.u16
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                v16 = ((((this.pl[args.sb + i + c] ~mod* w0s) ~mod+ r16) >> sh16) ~mod+ ob)
+                this.lw[d + c] = v16.max(no_less_than: 256).min(no_more_than: 511) - 256
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = y * 16
+            d = ((y + 1) * 32) + 8
+            x = args.px
+            while (x < xe) and (x < 16),
+                    inv y < 16,
+            {
+                c = x
+                this.lw[d + c] = this.pl[args.sb + i + c]
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// comb_l! for chroma plane p: pc into cw, 8 samples wide.
+pri func decoder.comb_c!(p: base.u32[..= 1], em: base.u32[..= 5], sb: base.u32[..= 256], px: base.u32[..= 6], py: base.u32[..= 12],
+        pw: base.u32[..= 8], ph: base.u32[..= 16], w0: base.u32, w1: base.u32, o: base.u32, wd: base.u32[..= 7]) {
+    var x : base.u32[..= 8]
+    var y : base.u32[..= 16]
+    var c : base.u32[..= 7]
+    var i : base.u32[..= 248]
+    var d : base.u32[..= 536]
+    var rnd : base.u32
+    var sh : base.u32[..= 8]
+    var sub : base.u32
+    var v : base.u32
+    var xe : base.u32[..= 28]
+    var ye : base.u32[..= 28]
+    var w0s : base.u16[..= 128]
+    var w1s : base.u16[..= 128]
+    var r16 : base.u16[..= 128]
+    var sh16 : base.u16[..= 8]
+    var ob : base.u16[..= 511]
+    var v16 : base.u16
+
+    // Valid rectangles end inside the macroblock.
+    xe = args.px + args.pw
+    ye = args.py + args.ph
+    if args.em == 0 {
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                this.cw[d + c] = (((this.pc[i + c] as base.u32) + (this.pc[256 + i + c] as base.u32) + 1) >> 1) as base.u16
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 1 {
+        rnd = ((1 as base.u32) << args.wd) ~mod+ 0x100_0000
+        sh = args.wd + 1
+        sub = args.o ~mod- ((0x100_0000 as base.u32) >> sh)
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                v = ((((this.pc[i + c] as base.u32) ~mod* args.w0) ~mod+ ((this.pc[256 + i + c] as base.u32) ~mod* args.w1)) ~mod+ rnd) >> sh
+                this.cw[d + c] = this.clip_signed(v: v ~mod+ sub)
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 2 {
+        rnd = 0x80_0000
+        if args.wd > 0 {
+            rnd = ((1 as base.u32) << (args.wd - 1)) ~mod+ 0x80_0000
+        }
+        sh = args.wd
+        sub = args.o ~mod- ((0x80_0000 as base.u32) >> sh)
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                v = (((this.pc[args.sb + i + c] as base.u32) ~mod* args.w0) ~mod+ rnd) >> sh
+                this.cw[d + c] = this.clip_signed(v: v ~mod+ sub)
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 4 {
+        // 8-bit samples, weights 0 ..= 128 and an offset of -256 ..= 255:
+        // the sums fit 16 bits (at most 255 * 256 + 128 + 511).
+        w0s = args.w0.min(no_more_than: 128) as base.u16
+        w1s = args.w1.min(no_more_than: 128) as base.u16
+        r16 = ((1 as base.u32) << args.wd) as base.u16
+        sh16 = (args.wd + 1) as base.u16
+        ob = ((args.o ~mod+ 256) & 511) as base.u16
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                v16 = (((((this.pc[i + c] ~mod* w0s) ~mod+ (this.pc[256 + i + c] ~mod* w1s)) ~mod+ r16) >> sh16) ~mod+ ob)
+                this.cw[d + c] = v16.max(no_less_than: 256).min(no_more_than: 511) - 256
+                x += 1
+            }
+            y += 1
+        }
+    } else if args.em == 5 {
+        // The single-list counterpart of em 4.
+        w0s = args.w0.min(no_more_than: 128) as base.u16
+        r16 = 0
+        if args.wd > 0 {
+            r16 = ((1 as base.u32) << (args.wd - 1)) as base.u16
+        }
+        sh16 = args.wd as base.u16
+        ob = ((args.o ~mod+ 256) & 511) as base.u16
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                v16 = ((((this.pc[args.sb + i + c] ~mod* w0s) ~mod+ r16) >> sh16) ~mod+ ob)
+                this.cw[d + c] = v16.max(no_less_than: 256).min(no_more_than: 511) - 256
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        y = args.py
+        while (y < ye) and (y < 16) {
+            i = (args.p * 128) + (y * 8)
+            d = (args.p * 272) + ((y + 1) * 16) + 8
+            x = args.px
+            while (x < xe) and (x < 8),
+                    inv y < 16,
+            {
+                c = x
+                this.cw[d + c] = this.pc[args.sb + i + c]
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+// The comb_l! mode for weighting mode (0 default, 1 both lists, 2 or 3 one
+// list) and the weights of one component: weights of 1 << logWD with no
+// offset give exactly the average or the copy, and 8-bit samples with
+// weights of 0 ..= 128 and small offsets take the 16-bit paths.
+pri func decoder.mode_em(mode: base.u32[..= 3], both: base.bool, w0: base.u32, w1: base.u32,
+        o: base.u32, wd: base.u32[..= 7]) base.u32[..= 5] {
+    var one : base.u32
+    var narrow : base.bool
+
+    one = (1 as base.u32) << args.wd
+    narrow = (this.pix_max == 255) and (args.w0 <= 128) and ((args.o ~mod+ 256) <= 511)
+    if args.mode == 0 {
+        if args.both {
+            return 0
+        }
+        return 3
+    } else if args.mode == 1 {
+        if (args.w0 == one) and (args.w1 == one) and (args.o == 0) {
+            return 0
+        } else if narrow and (args.w1 <= 128) {
+            return 4
+        }
+        return 1
+    }
+    if (args.w0 == one) and (args.o == 0) {
+        return 3
+    } else if narrow {
+        return 5
+    }
+    return 2
+}
+
+// Combines the list predictions of a rectangle into lw and cw.
+pri func decoder.combine!(bx: base.u32[..= 3], by: base.u32[..= 3], w: base.u32[..= 4], h: base.u32[..= 4],
+        r0: base.u32[..= 255], r1: base.u32[..= 255]) {
+    var px : base.u32[..= 12]
+    var py : base.u32[..= 12]
+    var pw : base.u32[..= 16]
+    var ph : base.u32[..= 16]
+    var mode : base.u32[..= 3]
+    var lw0 : base.u32
+    var lw1 : base.u32
+    var lo : base.u32
+    var lwd : base.u32[..= 7]
+    var cw0 : array[2] base.u32
+    var cw1 : array[2] base.u32
+    var co : array[2] base.u32
+    var cwd : base.u32[..= 7]
+    var iw : base.u32
+    var f0 : base.u32
+    var f1 : base.u32
+    var p : base.u32[..= 2]
+    var em : base.u32[..= 5]
+    var sb : base.u32[..= 256]
+    var q0 : base.u32[..= 31]
+    var q1 : base.u32[..= 31]
+    var ok0 : base.bool
+    var ok1 : base.bool
+    var e0 : base.u32[..= 31]
+    var e1 : base.u32[..= 31]
+
+    px = 4 * args.bx
+    py = 4 * args.by
+    pw = 4 * args.w
+    ph = 4 * args.h
+
+    // MBAFF field macroblocks index the explicit weights by ref_idx / 2.
+    if this.m_field {
+        ok0 = args.r0 < 64
+        ok1 = args.r1 < 64
+        e0 = (args.r0 >> 1) & 31
+        e1 = (args.r1 >> 1) & 31
+    } else {
+        ok0 = args.r0 < 32
+        ok1 = args.r1 < 32
+        e0 = args.r0 & 31
+        e1 = args.r1 & 31
+    }
+
+    // mode 0: average or copy, 1: weighted from both lists, 2: weighted
+    // from list 0 only, 3: weighted from list 1 only. Luma and chroma are
+    // decided separately: luma first.
+    if ok0 and ok1 {
+        if this.weight_mode == 2 {
+            if this.m_field {
+                iw = this.implicit_fld[(this.m_bot * 4096) + ((args.r0 & 63) * 64) + (args.r1 & 63)] as base.u32
+            } else {
+                iw = this.implicit_w0[(e0 * 32) + e1] as base.u32
+            }
+            lw0 = iw ~mod- 64
+            lw1 = 128 ~mod- iw
+            lo = 0
+            lwd = 5
+            cw0[0] = lw0
+            cw0[1] = lw0
+            cw1[0] = lw1
+            cw1[1] = lw1
+            co[0] = 0
+            co[1] = 0
+            cwd = 5
+            mode = 1
+        } else if this.weight_mode == 1 {
+            f0 = this.sh_weight_flags[e0] as base.u32
+            f1 = this.sh_weight_flags[32 + e1] as base.u32
+            if ((f0 | f1) & 3) <> 0 {
+                mode = 1
+                lw0 = this.sh_luma_w[e0]
+                lw1 = this.sh_luma_w[32 + e1]
+                // Offsets scale by 1 << (BitDepth - 8) (clause 8.4.2.3.2).
+                lo = this.asr(x: ((this.sh_luma_o[e0] ~mod+ this.sh_luma_o[32 + e1]) ~mod<< this.bd_shift) ~mod+ 1, s: 1)
+                lwd = this.sh_luma_log2_wd
+                q0 = e0
+                q1 = e1
+                p = 0
+                while p < 2 {
+                    cw0[p] = this.sh_chroma_w[(q0 * 2) + p]
+                    cw1[p] = this.sh_chroma_w[64 + (q1 * 2) + p]
+                    co[p] = this.asr(x: ((this.sh_chroma_o[(q0 * 2) + p] ~mod+ this.sh_chroma_o[64 + (q1 * 2) + p]) ~mod<< this.bd_shift) ~mod+ 1, s: 1)
+                    p += 1
+                }
+                cwd = this.sh_chroma_log2_wd
+            }
+        }
+    } else if this.weight_mode == 1 {
+        if ok0 {
+            f0 = this.sh_weight_flags[e0] as base.u32
+            if (f0 & 3) <> 0 {
+                mode = 2
+                lw0 = this.sh_luma_w[e0]
+                lo = this.sh_luma_o[e0] ~mod<< this.bd_shift
+                lwd = this.sh_luma_log2_wd
+                cw0[0] = this.sh_chroma_w[(e0 * 2) + 0]
+                cw0[1] = this.sh_chroma_w[(e0 * 2) + 1]
+                co[0] = this.sh_chroma_o[(e0 * 2) + 0] ~mod<< this.bd_shift
+                co[1] = this.sh_chroma_o[(e0 * 2) + 1] ~mod<< this.bd_shift
+                cwd = this.sh_chroma_log2_wd
+            }
+        } else if ok1 {
+            f1 = this.sh_weight_flags[32 + e1] as base.u32
+            if (f1 & 3) <> 0 {
+                mode = 3
+                lw0 = this.sh_luma_w[32 + e1]
+                lo = this.sh_luma_o[32 + e1] ~mod<< this.bd_shift
+                lwd = this.sh_luma_log2_wd
+                cw0[0] = this.sh_chroma_w[64 + (e1 * 2) + 0]
+                cw0[1] = this.sh_chroma_w[64 + (e1 * 2) + 1]
+                co[0] = this.sh_chroma_o[64 + (e1 * 2) + 0] ~mod<< this.bd_shift
+                co[1] = this.sh_chroma_o[64 + (e1 * 2) + 1] ~mod<< this.bd_shift
+                cwd = this.sh_chroma_log2_wd
+            }
+        }
+    }
+
+    // 4:4:4 Cb and Cr samples are predicted in lw with the chroma weights.
+    if this.cur_plane <> 0 {
+        p = this.cur_plane >> 1
+        lw0 = cw0[p]
+        lw1 = cw1[p]
+        lo = co[p]
+        lwd = cwd
+    }
+
+    // sb: the list a single-list prediction reads (pl and pc hold list 1
+    // at 256). Weights equal to 1 << logWD with no offset give exactly the
+    // average or the copy.
+    if (not ok0) and ok1 {
+        sb = 256
+    }
+    em = this.mode_em(mode: mode, both: ok0 and ok1, w0: lw0, w1: lw1, o: lo, wd: lwd)
+    this.comb_l!(em: em, sb: sb, px: px, py: py, pw: pw, ph: ph, w0: lw0, w1: lw1, o: lo, wd: lwd)
+
+    if this.chroma_fmt == 3 {
+        return nothing
+    }
+    p = 0
+    while p < 2 {
+        em = this.mode_em(mode: mode, both: ok0 and ok1, w0: cw0[p], w1: cw1[p], o: co[p], wd: cwd)
+        if this.chroma_fmt == 2 {
+            // 4:2:2: half the width, the full height.
+            this.comb_c!(p: p, em: em, sb: sb, px: px >> 1, py: py, pw: pw >> 1, ph: ph,
+                    w0: cw0[p], w1: cw1[p], o: co[p], wd: cwd)
+        } else {
+            this.comb_c!(p: p, em: em, sb: sb, px: px >> 1, py: py >> 1, pw: pw >> 1, ph: ph >> 1,
+                    w0: cw0[p], w1: cw1[p], o: co[p], wd: cwd)
+        }
+        p += 1
+    }
+}
+
+// Whether the rows a prediction needs from reference slot are decoded.
+// Records the wait otherwise.
+pri func decoder.ref_ready!(slot: base.u32[..= 63], par: base.u32[..= 1], mv: base.u32, by: base.u32[..= 3], h: base.u32[..= 4]) base.bool {
+    var bmy : base.u32[..= 0xFFFF]
+    var hgt : base.u32[..= 8192]
+    var lmax : base.u32
+    var cmax : base.u32
+    var top : base.u32
+    var bot : base.u32
+    var half : base.u32[..= 4096]
+
+    if this.refs_complete {
+        return true
+    }
+    bmy = args.mv >> 16
+    hgt = 16 * this.mc_hmbs
+    if hgt == 0 {
+        return true
+    }
+    // The last luma and chroma lines that the prediction reads, in the
+    // reference picture (a field in field pictures). The chroma vector of
+    // a field may move by a quarter sample more.
+    lmax = (16 * this.mc_mby) + (4 * args.by) + (bmy >> 2) + 8192 + (4 * args.h) + 2
+    lmax = lmax.min(no_more_than: 16383 + hgt).max(no_less_than: 16384) - 16384
+    cmax = (8 * this.mc_mby) + (2 * args.by) + (bmy >> 3) + 12288 + (2 * args.h) + 1
+    cmax = cmax.min(no_more_than: 16383 + (hgt >> 1)).max(no_less_than: 16384) - 16384
+    // Chroma line c of a field is final once 2 * c + 1 of its luma lines
+    // are.
+    half = 8 * this.frame_hmbs
+    if this.mc_field {
+        top = lmax ~mod+ 1
+        bot = (2 * cmax) ~mod+ 1
+        top = top.max(no_less_than: bot).min(no_more_than: half)
+        if this.progress[(args.slot * 2) + args.par] >= top {
+            return true
+        }
+        this.wait_slot = args.slot
+        this.wait_par = args.par
+        this.wait_lines = top.min(no_more_than: 4096)
+        return false
+    }
+    top = (lmax >> 1) ~mod+ 1
+    bot = (2 * (cmax >> 1)) ~mod+ 1
+    top = top.max(no_less_than: bot).min(no_more_than: half)
+    bot = (lmax ~mod+ 1) >> 1
+    lmax = 2 * ((cmax ~mod+ 1) >> 1)
+    bot = bot.max(no_less_than: lmax).min(no_more_than: half)
+    if this.progress[(args.slot * 2) + 0] < top {
+        this.wait_slot = args.slot
+        this.wait_par = 0
+        this.wait_lines = top.min(no_more_than: 4096)
+        return false
+    }
+    if this.progress[(args.slot * 2) + 1] < bot {
+        this.wait_slot = args.slot
+        this.wait_par = 1
+        this.wait_lines = bot.min(no_more_than: 4096)
+        return false
+    }
+    return true
+}
+
+// Predicts the rectangle (bx, by, w, h) from the motion of its top-left
+// block. Returns false when a reference row is not ready yet.
+pri func decoder.mc_rect!(arena: roslice base.u8, bx: base.u32[..= 3], by: base.u32[..= 3],
+        w: base.u32[..= 4], h: base.u32[..= 4]) base.bool {
+    var p : base.u32[..= 36]
+    var r0 : base.u32[..= 255]
+    var r1 : base.u32[..= 255]
+    var s : base.u32[..= 63]
+    var par : base.u32[..= 1]
+    var e : base.u32
+    var mv : base.u32
+    var good : base.bool
+
+    p = 9 + (8 * args.by) + args.bx
+    r0 = this.c_ref[p] as base.u32
+    r1 = this.c_ref[40 + p] as base.u32
+    if this.m_field {
+        good = this.mc_rect_field!(arena: args.arena, bx: args.bx, by: args.by, w: args.w, h: args.h, r0: r0, r1: r1)
+        return good
+    }
+    if r0 < 32 {
+        e = this.ref_slot[r0] as base.u32
+        s = e & 63
+        par = (e >> 6) & 1
+        mv = this.c_mv[p]
+        good = this.ref_ready!(slot: s, par: par, mv: mv, by: args.by, h: args.h)
+        if not good {
+            return false
+        }
+        good = this.mc_luma!(arena: args.arena, dst: 0, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        if this.chroma_fmt == 1 {
+            good = this.mc_chroma!(arena: args.arena, dst: 0, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        } else if this.chroma_fmt == 2 {
+            good = this.mc_chroma422!(arena: args.arena, dst: 0, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        }
+    }
+    if r1 < 32 {
+        e = this.ref_slot[32 + r1] as base.u32
+        s = e & 63
+        par = (e >> 6) & 1
+        mv = this.c_mv[40 + p]
+        good = this.ref_ready!(slot: s, par: par, mv: mv, by: args.by, h: args.h)
+        if not good {
+            return false
+        }
+        good = this.mc_luma!(arena: args.arena, dst: 1, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        if this.chroma_fmt == 1 {
+            good = this.mc_chroma!(arena: args.arena, dst: 1, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        } else if this.chroma_fmt == 2 {
+            good = this.mc_chroma422!(arena: args.arena, dst: 1, slot: s, par: par, mv: mv, bx: args.bx, by: args.by, w: args.w, h: args.h)
+        }
+    }
+    this.combine!(bx: args.bx, by: args.by, w: args.w, h: args.h, r0: r0, r1: r1)
+    return true
+}
+
+// Whether all 4x4 blocks of a rectangle share the motion of its top-left.
+pri func decoder.uniform(bx: base.u32[..= 3], by: base.u32[..= 3], w: base.u32[..= 4], h: base.u32[..= 4]) base.bool {
+    var p : base.u32[..= 36]
+    var q : base.u32[..= 36]
+    var x : base.u32[..= 4]
+    var y : base.u32[..= 4]
+
+    p = 9 + (8 * args.by) + args.bx
+    while (y < args.h) and (y < 4) {
+        x = 0
+        while (x < args.w) and (x < 4),
+                inv y < 4,
+        {
+            q = 9 + (8 * ((args.by + y) & 3)) + ((args.bx + x) & 3)
+            if (this.c_ref[q] <> this.c_ref[p]) or (this.c_ref[40 + q] <> this.c_ref[40 + p]) or
+                    (this.c_mv[q] <> this.c_mv[p]) or (this.c_mv[40 + q] <> this.c_mv[40 + p]) {
+                return false
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return true
+}
+
+// Inter prediction of the whole macroblock into lw and cw, followed by the
+// residual. Returns false when a reference row is not ready yet.
+pri func decoder.recon_inter!(arena: roslice base.u8) base.bool {
+    var good : base.bool
+    var i : base.u32[..= 4]
+    var ox : base.u32[..= 2]
+    var oy : base.u32[..= 2]
+    var sub : base.u32[..= 255]
+    var sb : base.u32[..= 12]
+    var shape : base.u32[..= 3]
+    var direct : base.bool
+    var r : base.u32[..= 16]
+
+    if this.m_part == 0 {
+        good = this.mc_rect!(arena: args.arena, bx: 0, by: 0, w: 4, h: 4)
+        if not good {
+            return false
+        }
+    } else if this.m_part == 1 {
+        good = this.mc_rect!(arena: args.arena, bx: 0, by: 0, w: 4, h: 2)
+        if not good {
+            return false
+        }
+        good = this.mc_rect!(arena: args.arena, bx: 0, by: 2, w: 4, h: 2)
+        if not good {
+            return false
+        }
+    } else if this.m_part == 2 {
+        good = this.mc_rect!(arena: args.arena, bx: 0, by: 0, w: 2, h: 4)
+        if not good {
+            return false
+        }
+        good = this.mc_rect!(arena: args.arena, bx: 2, by: 0, w: 2, h: 4)
+        if not good {
+            return false
+        }
+    } else if (this.m_direct_mask == 15) and this.uniform(bx: 0, by: 0, w: 4, h: 4) {
+        good = this.mc_rect!(arena: args.arena, bx: 0, by: 0, w: 4, h: 4)
+        if not good {
+            return false
+        }
+    } else {
+        while i < 4 {
+            ox = 2 * (i & 1)
+            oy = 2 * (i >> 1)
+            sub = this.m_sub[i] as base.u32
+            direct = ((this.m_direct_mask >> i) & 1) <> 0
+            if this.sh_type == 1 {
+                sb = sub.min(no_more_than: 12)
+                shape = SUB_B_SHAPE[sb]
+            } else {
+                shape = sub & 3
+            }
+            if direct {
+                if this.uniform(bx: ox, by: oy, w: 2, h: 2) {
+                    shape = 0
+                } else {
+                    shape = 3
+                }
+            }
+            if shape == 0 {
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy, w: 2, h: 2)
+                if not good {
+                    return false
+                }
+            } else if shape == 1 {
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy, w: 2, h: 1)
+                if not good {
+                    return false
+                }
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy + 1, w: 2, h: 1)
+                if not good {
+                    return false
+                }
+            } else if shape == 2 {
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy, w: 1, h: 2)
+                if not good {
+                    return false
+                }
+                good = this.mc_rect!(arena: args.arena, bx: ox + 1, by: oy, w: 1, h: 2)
+                if not good {
+                    return false
+                }
+            } else {
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy, w: 1, h: 1)
+                if not good {
+                    return false
+                }
+                good = this.mc_rect!(arena: args.arena, bx: ox + 1, by: oy, w: 1, h: 1)
+                if not good {
+                    return false
+                }
+                good = this.mc_rect!(arena: args.arena, bx: ox, by: oy + 1, w: 1, h: 1)
+                if not good {
+                    return false
+                }
+                good = this.mc_rect!(arena: args.arena, bx: ox + 1, by: oy + 1, w: 1, h: 1)
+                if not good {
+                    return false
+                }
+            }
+            i += 1
+        }
+    }
+    if this.sh_sp {
+        this.sp_recon!()
+    }
+    if this.m_t8 {
+        while r < 4 {
+            this.add_luma8!(b8: r & 3)
+            r += 1
+        }
+    } else {
+        while r < 16 {
+            this.add_luma_block!(r: r & 15)
+            r += 1
+        }
+    }
+    if (this.chroma_fmt == 1) or (this.chroma_fmt == 2) {
+        this.add_chroma_blocks!()
+    }
+    return true
+}

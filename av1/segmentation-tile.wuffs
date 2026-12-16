@@ -1,0 +1,242 @@
+// AV1 segmentation syntax, §5.11. The general decoder has a dedicated
+// palette state. Rows 25..30 are used by PALETTE_MODEL only in the distinct
+// constant-luma decoder, so here they carry the six segmentation models.
+// Keeping them in the existing bank also preserves entropy context sizes.
+pri const SEGMENT_ID_MODEL : base.u32 = 25
+pri const SEGMENT_PRED_MODEL : base.u32 = 28
+pri const SEGMENT_DEFAULT_CDF : roarray[3] roarray[8] base.u16 = [
+    [5622, 7893, 16093, 18233, 27809, 28373, 32533, 32768],
+    [14274, 18230, 22557, 24935, 29980, 30851, 32344, 32768],
+    [27527, 28487, 28723, 28890, 32397, 32647, 32679, 32768],
+]
+
+pri func tile_decoder.reset_segment_models!() {
+    var i : base.u32[..= 3]
+    var j : base.u32[..= 8]
+
+    while i < 3 {
+        j = 0
+        while j < 8,
+                inv i < 3, {
+            this.cdf[SEGMENT_ID_MODEL + i][j] = SEGMENT_DEFAULT_CDF[i][j]
+            j += 1
+        }
+        this.cdf[SEGMENT_ID_MODEL + i][8] = 0
+        this.cdf[SEGMENT_PRED_MODEL + i][0] = 16384
+        this.cdf[SEGMENT_PRED_MODEL + i][1] = 32768
+        this.cdf[SEGMENT_PRED_MODEL + i][2] = 0
+        i += 1
+    }
+}
+
+pri func segmentation_header.tile_flags() base.u32 {
+    var flags : base.u32
+
+    if this.enabled {
+        flags = 1 | (this.last_id << 4) | ((this.zero_mask & 255) << 8) | ((this.lossless_mask & 255) << 16)
+        if this.update_map {
+            flags |= 2
+        }
+        if this.temporal {
+            flags |= 4
+        }
+        if this.pre_skip {
+            flags |= 8
+        }
+    }
+    return flags
+}
+
+pri func segmentation_header.configure!(flags: base.u32, features: ptr array[8] base.u64) {
+    var i : base.u32[..= 8]
+
+    this.enabled = (args.flags & 1) <> 0
+    if this.enabled {
+        this.update_map = (args.flags & 2) <> 0
+        this.temporal = (args.flags & 4) <> 0
+        this.pre_skip = (args.flags & 8) <> 0
+        this.last_id = (args.flags >> 4) & 7
+        this.zero_mask = (args.flags >> 8) & 255
+        this.lossless_mask = (args.flags >> 16) & 255
+        while i < 8 {
+            this.features[i] = args.features[i]
+            i += 1
+        }
+    }
+}
+
+// Neg_deinterleave has alternating positive and negative offsets around
+// the predictor up to the nearest boundary, then visits the remaining tail.
+// Return the sentinel 8 for out-of-range coded symbols.
+pri func segmentation_header.deinterleave(diff: base.u32[..= 7], pred: base.u32[..= 7]) base.u32[..= 8] {
+    var last : base.u32[..= 7]
+    var radius : base.u32[..= 7]
+    var value : base.u32
+
+    last = this.last_id
+    if args.diff > last {
+        return 8
+    }
+    if args.pred >= last {
+        return last ~sat- args.diff
+    }
+    radius = args.pred.min(no_more_than: last ~sat- args.pred)
+    if args.diff > (2 * radius) {
+        if args.pred == radius {
+            return args.diff
+        }
+        return last ~sat- args.diff
+    }
+    if (args.diff & 1) == 0 {
+        return args.pred ~sat- (args.diff >> 1)
+    }
+    value = args.pred + ((args.diff + 1) >> 1)
+    return value.min(no_more_than: 8)
+}
+
+// The metadata map stores the previous ID in the high nibble and the
+// current ID and temporal-prediction flag in the low nibble. A tile never
+// reads a spatial neighbor across its own top or left boundary.
+pri func tile_decoder.read_segment!(src: roslice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.bool) base.status {
+    var stride : base.u64[..= 16384]
+    var row : base.u64
+    var offset : base.u64
+    var end : base.u64
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var dy : base.u32[..= 32]
+    var above : base.u32[..= 15]
+    var left : base.u32[..= 15]
+    var diagonal : base.u32[..= 7]
+    var pred : base.u32[..= 7]
+    var context : base.u32[..= 2]
+    var symbol : base.u32
+    var id : base.u32[..= 7]
+    var use_previous : base.bool
+    var packed : base.u8
+    var word : base.u64
+    var bit : base.u32
+
+    width = (1 as base.u32) << args.w
+    width = width.min(no_more_than: this.cols ~sat- args.x)
+    height = (1 as base.u32) << args.h
+    height = height.min(no_more_than: this.rows ~sat- args.y)
+    stride = (this.lossy.work_stride >> 2) as base.u64
+    row = ((this.lossy.tile_row as base.u64) + (args.y as base.u64)) * stride
+    offset = this.lossy.segment_map_offset ~sat+ row
+    offset ~sat+= (this.lossy.tile_col as base.u64) + (args.x as base.u64)
+    if (width == 0) or (height == 0) or (offset >= args.metadata.length()) {
+        return "#short AV1 work buffer"
+    }
+    use_previous = not this.lossy.segments.update_map
+    if not use_previous {
+        if args.x > 0 {
+            row = offset ~sat- 1
+            if row >= args.metadata.length() {
+                return "#short AV1 work buffer"
+            }
+            left = (args.metadata[row] & 15) as base.u32
+        }
+        if args.y > 0 {
+            row = offset ~sat- stride
+            if row >= args.metadata.length() {
+                return "#short AV1 work buffer"
+            }
+            above = (args.metadata[row] & 15) as base.u32
+        }
+        if this.lossy.segments.temporal and (not args.skip) {
+            context = (above >> 3) + (left >> 3)
+            symbol = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.cdf[SEGMENT_PRED_MODEL + context][..] as ptr array[15] base.u16,
+                    n: 2, adapt: this.adapt)
+            use_previous = symbol <> 0
+        }
+    }
+    if use_previous {
+        // The temporal predictor is the minimum over the whole on-screen
+        // footprint, including partial right and bottom blocks.
+        id = 7
+        row = offset
+        while (dy < 32) and (dy < height) and (id <> 0) {
+            end = row ~sat+ (width as base.u64)
+            if (row > end) or (end > args.metadata.length()) {
+                return "#short AV1 work buffer"
+            }
+            while (row < end) and (row < args.metadata.length()) and (id <> 0),
+                    inv dy < 32, {
+                id = id.min(no_more_than: ((args.metadata[row] >> 4) & 7) as base.u32)
+                row ~mod+= 1
+            }
+            dy += 1
+            row = offset ~sat+ ((dy as base.u64) * stride)
+        }
+    } else {
+        context = 0
+        above &= 7
+        left &= 7
+        pred = (left & 7)
+        if args.x == 0 {
+            pred = above & 7
+        } else if args.y > 0 {
+            row = (offset ~sat- stride) ~sat- 1
+            if row >= args.metadata.length() {
+                return "#short AV1 work buffer"
+            }
+            diagonal = (args.metadata[row] & 7) as base.u32
+            if diagonal == above {
+                pred = above & 7
+                context = 1
+                if above == left {
+                    context = 2
+                }
+            } else if (diagonal == left) or (above == left) {
+                context = 1
+            }
+        }
+        id = pred
+        if not args.skip {
+            symbol = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.cdf[SEGMENT_ID_MODEL + context][..] as ptr array[15] base.u16,
+                    n: 8, adapt: this.adapt)
+            symbol = this.lossy.segments.deinterleave(diff: symbol & 7, pred: pred)
+            if symbol > this.lossy.segments.last_id {
+                return "#bad AV1 bitstream"
+            }
+            id = symbol & 7
+        }
+    }
+
+    if this.lossy.segments.update_map {
+        packed = id as base.u8
+        if use_previous {
+            packed |= 8
+        }
+        dy = 0
+        while (dy < 32) and (dy < height) {
+            row = offset ~sat+ ((dy as base.u64) * stride)
+            end = row ~sat+ (width as base.u64)
+            if (row > end) or (end > args.metadata.length()) {
+                return "#short AV1 work buffer"
+            }
+            args.metadata[row .. end].bulk_memset!(byte_value: packed)
+            dy += 1
+        }
+    }
+    this.lossy.segment_id = id
+    word = this.lossy.segments.features[id]
+    this.lossy.segment_flags = ((word >> 40) & 255) as base.u32
+    this.lossy.segment_ref = ((word >> 37) & 7) as base.u32
+    bit = (1 as base.u32) << id
+    this.lossy.lossless = (this.lossy.segments.lossless_mask & bit) <> 0
+    this.lossy.zero_tx_q = (this.lossy.segments.zero_mask & bit) <> 0
+    this.lossy.current_q = this.lossy.running_q
+    return ok
+}
+
+// Do not feed a segment offset back into the next superblock's DeltaQ.
+pri func tile_decoder.resolve_segment_q!() {
+    this.lossy.running_q = this.lossy.current_q
+    this.lossy.current_q = this.lossy.segments.qindex(base: this.lossy.current_q, id: this.lossy.segment_id)
+}

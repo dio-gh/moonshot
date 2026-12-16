@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Wuffs code generator needs Go 1.25 or later.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: false
+
+      # LLVM is preinstalled on the runner. Make sure its bin directory
+      # (clang, clang++, llvm-rc) comes first on PATH.
+      - name: Put LLVM on PATH
+        shell: powershell
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path $llvm) { Add-Content -Path $env:GITHUB_PATH -Value $llvm }
+
+      - name: Build
+        shell: powershell
+        run: |
+          clang --version
+          go version
+          ./build.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Moonshot
+          path: build/Moonshot.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Moonshot
+          path: dist
+
+      - name: Package
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.txt -Destination dist
+          Compress-Archive -Path dist/* -DestinationPath "moonshot-$env:TAG-windows-x64.zip"
+
+      - name: Create prerelease
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create $env:TAG "moonshot-$env:TAG-windows-x64.zip" --repo $env:GITHUB_REPOSITORY --prerelease --title "Moonshot $env:TAG" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

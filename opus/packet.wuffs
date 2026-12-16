@@ -1,0 +1,278 @@
+// RFC 6716 section 3 packet framing and Appendix B self-delimiting framing,
+// with RFC 8251 section 4 padding bounds.
+
+pub status "#invalid Opus packet"
+
+pub const MODE_SILK   : base.u32 = 0
+pub const MODE_HYBRID : base.u32 = 1
+pub const MODE_CELT   : base.u32 = 2
+
+pub struct packet?(
+        parsed_toc         : base.u32[..= 255],
+        parsed_frame_count : base.u32[..= 48],
+        frame_samples      : base.u32[..= 2880],
+        frame_bytes        : array[48] base.u32[..= 1275],
+        frame_starts       : array[48] base.u64,
+        parsed_payload_end : base.u64,
+        parsed_packet_end  : base.u64,
+        delimiter_start    : base.u64,
+        delimiter_size     : base.u64,
+)
+
+pub func packet.decode!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.parse!(src: args.src, self_delimited: false)
+    return status
+}
+
+// Read the first Appendix B subpacket of a possibly longer transport packet.
+// packet_end reports the remainder's starting offset, including any padding
+// owned by this subpacket. The caller selects the framing from its context.
+pub func packet.decode_self_delimited!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.parse!(src: args.src, self_delimited: true)
+    return status
+}
+
+pri func packet.parse!(src: roslice base.u8, self_delimited: base.bool) base.status {
+    var config  : base.u32[..= 31]
+    var code    : base.u32[..= 3]
+    var count   : base.u32[..= 48]
+    var control : base.u32[..= 255]
+    var index   : base.u32[..= 48]
+    var byte0   : base.u32[..= 255]
+    var length  : base.u32[..= 1275]
+    var cursor  : base.u64
+    var end     : base.u64
+    var assumed : base.u64
+    var payload : base.u64
+    var padding : base.u64
+    var size    : base.u64
+    var vbr     : base.bool
+
+    end = args.src.length()
+    this.delimiter_start = 0
+    this.delimiter_size = 0
+    if args.src.length() == 0 {
+        return "#invalid Opus packet"
+    }
+    this.parsed_toc = args.src[0] as base.u32
+    config = this.parsed_toc >> 3
+    code = this.parsed_toc & 3
+    if config >= 16 {
+        this.frame_samples = (120 as base.u32) << (config & 3)
+    } else if config >= 12 {
+        this.frame_samples = (480 as base.u32) << (config & 1)
+    } else if (config & 3) == 3 {
+        this.frame_samples = 2880
+    } else {
+        this.frame_samples = (480 as base.u32) << (config & 3)
+    }
+
+    cursor = 1
+    count = 1
+    if code == 3 {
+        if args.src.length() < 2 {
+            return "#invalid Opus packet"
+        }
+        control = args.src[1] as base.u32
+        if ((control & 63) == 0) or ((control & 63) > 48) {
+            return "#invalid Opus packet"
+        }
+        count = control & 63
+        if (count * this.frame_samples) > 5760 {
+            return "#invalid Opus packet"
+        }
+        cursor = 2
+        vbr = (control & 128) <> 0
+        if (control & 64) <> 0 {
+            while true {
+                if (cursor >= end) or (cursor >= args.src.length()) {
+                    return "#invalid Opus packet"
+                }
+                byte0 = args.src[cursor] as base.u32
+                cursor ~sat+= 1
+                size = byte0 as base.u64
+                if byte0 == 255 {
+                    size = 254
+                }
+                if (cursor > end) or (size > (end ~sat- cursor)) {
+                    return "#invalid Opus packet"
+                }
+                end ~sat-= size
+                if byte0 <> 255 {
+                    break
+                }
+            }
+        }
+    } else if code <> 0 {
+        count = 2
+        vbr = (code == 2)
+    }
+
+    if vbr {
+        while (index < (count ~sat- 1)) and (index < 47) {
+            if (cursor >= end) or (cursor >= args.src.length()) {
+                return "#invalid Opus packet"
+            }
+            byte0 = args.src[cursor] as base.u32
+            cursor ~sat+= 1
+            length = byte0
+            if byte0 >= 252 {
+                if (cursor >= end) or (cursor >= args.src.length()) {
+                    return "#invalid Opus packet"
+                }
+                length = byte0 + (4 * (args.src[cursor] as base.u32))
+                cursor ~sat+= 1
+            }
+            this.frame_bytes[index] = length
+            assumed ~sat+= length as base.u64
+            index += 1
+        }
+    }
+    padding = args.src.length() ~sat- end
+    if args.self_delimited {
+        // The extra field supplies the final VBR frame's size, or the
+        // common CBR size. Its frame payload immediately follows this field.
+        if (cursor >= end) or (cursor >= args.src.length()) {
+            return "#invalid Opus packet"
+        }
+        this.delimiter_start = cursor
+        byte0 = args.src[cursor] as base.u32
+        cursor ~sat+= 1
+        length = byte0
+        if byte0 >= 252 {
+            if (cursor >= end) or (cursor >= args.src.length()) {
+                return "#invalid Opus packet"
+            }
+            length = byte0 + (4 * (args.src[cursor] as base.u32))
+            cursor ~sat+= 1
+        }
+        this.delimiter_size = cursor ~sat- this.delimiter_start
+        if vbr {
+            size = assumed ~sat+ (length as base.u64)
+        } else {
+            size = (length * count) as base.u64
+        }
+        if size > (end ~sat- cursor) {
+            return "#invalid Opus packet"
+        }
+        end = cursor ~sat+ size
+    }
+    if cursor > end {
+        return "#invalid Opus packet"
+    }
+    payload = end ~sat- cursor
+    if vbr {
+        if assumed > payload {
+            return "#invalid Opus packet"
+        }
+        size = payload ~sat- assumed
+        if (size > 1275) or (index >= 48) {
+            return "#invalid Opus packet"
+        }
+        this.frame_bytes[index] = size as base.u32
+    } else {
+        if (count as base.u64) == 0 {
+            return "#invalid Opus packet"
+        }
+        if (payload % (count as base.u64)) <> 0 {
+            return "#invalid Opus packet"
+        }
+        size = payload / (count as base.u64)
+        if size > 1275 {
+            return "#invalid Opus packet"
+        }
+        length = size as base.u32
+        index = 0
+        while (index < count) and (index < 48) {
+            this.frame_bytes[index] = length
+            index += 1
+        }
+    }
+    index = 0
+    while (index < count) and (index < 48) {
+        this.frame_starts[index] = cursor
+        cursor ~sat+= this.frame_bytes[index] as base.u64
+        index += 1
+    }
+    this.parsed_payload_end = end
+    this.parsed_packet_end = end ~sat+ padding
+    this.parsed_frame_count = count
+    return ok
+}
+
+pub func packet.toc() base.u32 {
+    return this.parsed_toc
+}
+pub func packet.channels() base.u32 {
+    return 1 + ((this.parsed_toc >> 2) & 1)
+}
+pub func packet.samples_per_frame() base.u32 {
+    return this.frame_samples
+}
+pub func packet.samples_per_packet() base.u32 {
+    return this.parsed_frame_count * this.frame_samples
+}
+pub func packet.frame_count() base.u32 {
+    return this.parsed_frame_count
+}
+pub func packet.payload_end() base.u64 {
+    return this.parsed_payload_end
+}
+pub func packet.packet_end() base.u64 {
+    return this.parsed_packet_end
+}
+
+pri func packet.self_delimiter_start() base.u64 {
+    return this.delimiter_start
+}
+
+pri func packet.self_delimiter_size() base.u64 {
+    return this.delimiter_size
+}
+
+pub func packet.mode() base.u32 {
+    if this.parsed_toc >= 128 {
+        return MODE_CELT
+    }
+    if this.parsed_toc >= 96 {
+        return MODE_HYBRID
+    }
+    return MODE_SILK
+}
+
+// Bandwidth in Hz, independent of the decoder output sample rate.
+pub func packet.bandwidth() base.u32 {
+    var config : base.u32[..= 31]
+    config = this.parsed_toc >> 3
+    if (config < 4) or ((16 <= config) and (config < 20)) {
+        return 4000
+    }
+    if config < 8 {
+        return 6000
+    }
+    if (config < 12) or ((20 <= config) and (config < 24)) {
+        return 8000
+    }
+    if (config < 14) or ((24 <= config) and (config < 28)) {
+        return 12000
+    }
+    return 20000
+}
+
+// Frame ranges refer to the unchanged source supplied to decode. A zero-byte
+// frame is legal and indicates DTX or loss. Index must be below frame_count.
+pub func packet.frame_offset(index: base.u32) base.u64 {
+    if (args.index >= this.parsed_frame_count) or (args.index >= 48) {
+        return 0
+    }
+    return this.frame_starts[args.index]
+}
+
+pub func packet.frame_length(index: base.u32) base.u32 {
+    if (args.index >= this.parsed_frame_count) or (args.index >= 48) {
+        return 0
+    }
+    return this.frame_bytes[args.index]
+}

@@ -1,0 +1,252 @@
+// AAC transport framing (ISO/IEC 14496-3 1.A.2, 13818-7 6.2): the ADTS
+// header, read as FFmpeg 9.0.1 reads it (libavcodec/adts_header.c). The
+// player (vp9/viewer/aac-audio.c) frames raw ADTS files with it, and the
+// MP4 and Matroska adapters strip ADTS headers that a muxer left in a
+// track's packets, as FFmpeg's decoder does (aac_decode_frame_int).
+
+pri const SAMPLE_RATES : roarray[16] base.u32 = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+    16000, 12000, 11025, 8000, 7350, 0, 0, 0,
+]
+
+pub struct adts_header?(
+        saved_object_type : base.u32,
+        saved_rate_index : base.u32,
+        saved_channel_configuration : base.u32,
+        saved_protection_absent : base.u32,
+        saved_frame_length : base.u32,
+        saved_blocks : base.u32,
+)
+
+// Parse the fixed and variable ADTS header at the start of src: the 12-bit
+// syncword 0xFFF, a sampling frequency index of a listed rate and an
+// aac_frame_length of at least 7 bytes. The ID, layer and buffer fullness
+// are not checked, as in FFmpeg. Return the frame length in bytes, or 0
+// when src does not start with such a header (the fields are then 0).
+pub func adts_header.parse!(src: roslice base.u8) base.u32 {
+    var s : roslice base.u8
+    var b1 : base.u32
+    var b2 : base.u32
+    var b3 : base.u32
+    var b4 : base.u32
+    var b5 : base.u32
+    var b6 : base.u32
+    var rate : base.u32[..= 15]
+    var length : base.u32
+
+    this.saved_object_type = 0
+    this.saved_rate_index = 0
+    this.saved_channel_configuration = 0
+    this.saved_protection_absent = 0
+    this.saved_frame_length = 0
+    this.saved_blocks = 0
+    s = args.src
+    if s.length() < 7 {
+        return 0
+    }
+    // Bytes 0 to 3, then 3 to 6.
+    b1 = s.peek_u32be()
+    s = s[3 ..]
+    if s.length() < 4 {
+        return 0
+    }
+    b4 = s.peek_u32be()
+    if (b1 >> 20) <> 0xFFF {
+        return 0
+    }
+    b2 = (b1 >> 8) & 0xFF
+    b3 = b1 & 0xFF
+    b6 = b4 & 0xFF
+    b5 = (b4 >> 8) & 0xFF
+    b4 = (b4 >> 16) & 0xFF
+    b1 = (b1 >> 16) & 0xFF
+    rate = (b2 >> 2) & 15
+    if SAMPLE_RATES[rate] == 0 {
+        return 0
+    }
+    length = ((b3 & 3) << 11) | (b4 << 3) | (b5 >> 5)
+    if length < 7 {
+        return 0
+    }
+    this.saved_protection_absent = b1 & 1
+    this.saved_object_type = ((b2 >> 6) & 3) + 1
+    this.saved_rate_index = rate
+    this.saved_channel_configuration = ((b2 & 1) << 2) | ((b3 >> 6) & 3)
+    this.saved_frame_length = length
+    this.saved_blocks = (b6 & 3) + 1
+    return length
+}
+
+// The header's length: 7 bytes, and 9 with its CRC (protection_absent 0),
+// after which FFmpeg reads the raw data block. FFmpeg reads only the first
+// raw data block of a frame, and treats a frame of several blocks with a
+// CRC the same way, without their raw_data_block_position fields.
+pub func adts_header.header_length() base.u32 {
+    if this.saved_protection_absent == 0 {
+        return 9
+    }
+    return 7
+}
+
+pub func adts_header.object_type() base.u32 {
+    return this.saved_object_type
+}
+
+pub func adts_header.rate_index() base.u32 {
+    return this.saved_rate_index
+}
+
+pub func adts_header.channel_configuration() base.u32 {
+    return this.saved_channel_configuration
+}
+
+pub func adts_header.frame_length() base.u32 {
+    return this.saved_frame_length
+}
+
+// The raw data blocks of the frame: number_of_raw_data_blocks_in_frame + 1.
+pub func adts_header.blocks() base.u32 {
+    return this.saved_blocks
+}
+
+// The two-byte AudioSpecificConfig that the header describes (object type,
+// sampling frequency index, channel configuration), as FFmpeg configures
+// its decoder from it. Return the bytes written: 2, or 0 when dst is short
+// or no header was parsed.
+pub func adts_header.config!(dst: slice base.u8) base.u64 {
+    var d : slice base.u8
+    var word : base.u32
+
+    if this.saved_frame_length == 0 {
+        return 0
+    }
+    d = args.dst
+    if d.length() < 2 {
+        return 0
+    }
+    word = ((this.saved_object_type & 31) << 11) | ((this.saved_rate_index & 15) << 7) |
+            ((this.saved_channel_configuration & 15) << 3)
+    d[0] = ((word >> 8) & 0xFF) as base.u8
+    d = d[1 ..]
+    if d.length() < 1 {
+        return 0
+    }
+    d[0] = (word & 0xFF) as base.u8
+    return 2
+}
+
+// FFmpeg's adts_aac_probe (libavformat/aacdec.c) over a probe buffer: runs
+// of frames chained by their aac_frame_length, each starting with 0xFFF and
+// layer 0. Returns its score: 51 for three or more frames from the start,
+// 50 for a run of more than 100 frames elsewhere, 25 for three or more, 1
+// for one frame at the start, else 0.
+pub func adts_header.probe_score(src: roslice base.u8) base.u32 {
+    var end : base.u64
+    var buf : base.u64
+    var buf2 : base.u64
+    var frames : base.u32
+    var first_frames : base.u32
+    var max_frames : base.u32
+    var size : base.u64
+    var s : roslice base.u8
+    var word : base.u32
+
+    if args.src.length() < 8 {
+        return 0
+    }
+    end = args.src.length() - 7
+    while buf < end {
+        buf2 = buf
+        frames = 0
+        while buf2 < end {
+            if buf2 > args.src.length() {
+                break
+            }
+            s = args.src[buf2 ..]
+            if s.length() < 7 {
+                break
+            }
+            word = s.peek_u32be()
+            if ((word >> 16) & 0xFFF6) <> 0xFFF0 {
+                if buf <> 0 {
+                    frames = 0
+                }
+                break
+            }
+            s = s[3 ..]
+            if s.length() < 4 {
+                break
+            }
+            size = ((s.peek_u32be() >> 13) & 0x1FFF) as base.u64
+            if size < 7 {
+                break
+            }
+            size = size.min(no_more_than: end ~sat- buf2)
+            buf2 ~sat+= size
+            frames ~sat+= 1
+        }
+        max_frames = max_frames.max(no_less_than: frames)
+        if buf == 0 {
+            first_frames = frames
+        }
+        if buf2 >= 0xFFFF_FFFF_FFFF {
+            break
+        }
+        buf = buf2 + 1
+    }
+    if first_frames >= 3 {
+        return 51
+    } else if max_frames > 100 {
+        return 50
+    } else if max_frames >= 3 {
+        return 25
+    } else if first_frames >= 1 {
+        return 1
+    }
+    return 0
+}
+
+// The length of the ID3v2 tag at the start of src as FFmpeg's
+// ff_id3v2_match and ff_id3v2_tag_len read it: "ID3", version bytes other
+// than 0xFF, a syncsafe size, plus the 10-byte header and any footer.
+// Returns 0 when src does not start with one.
+pub func adts_header.id3v2_length(src: roslice base.u8) base.u64 {
+    var s : roslice base.u8
+    var head : base.u32
+    var flags : base.u32
+    var size : base.u32
+
+    s = args.src
+    if s.length() < 10 {
+        return 0
+    }
+    head = s.peek_u32be()
+    if (head >> 8) <> 0x49_4433 {
+        return 0
+    }
+    if (head & 0xFF) == 0xFF {
+        return 0
+    }
+    s = s[4 ..]
+    if s.length() < 6 {
+        return 0
+    }
+    flags = s.peek_u16be() as base.u32
+    if (flags >> 8) == 0xFF {
+        return 0
+    }
+    s = s[2 ..]
+    if s.length() < 4 {
+        return 0
+    }
+    size = s.peek_u32be()
+    if (size & 0x8080_8080) <> 0 {
+        return 0
+    }
+    size = ((size >> 3) & 0x0FE0_0000) | ((size >> 2) & 0x001F_C000) |
+            ((size >> 1) & 0x0000_3F80) | (size & 0x7F)
+    if (flags & 0x10) <> 0 {
+        return (size as base.u64) + 20
+    }
+    return (size as base.u64) + 10
+}

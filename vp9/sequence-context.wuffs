@@ -1,0 +1,182 @@
+// Saved entropy state and loop-filter deltas for a VP9 sequence.
+
+pub status "#unavailable vp9 entropy context"
+
+pri func lossy_header.prepare_entropy_model!() base.status {
+    var slot : base.u32[..= 3]
+    var load : base.bool
+
+    slot = this.context_slot
+    if this.intra_only <> 0 {
+        // Context 0 after this picture's resets; see decode_intra_only.
+        load = (this.saved_model_state[0] == 1) and (this.intra_resets_slot(slot: 0) == 0)
+    } else if this.context_reset == 0 {
+        if this.history_ready == 0 {
+            return "#unavailable vp9 entropy context"
+        }
+        load = this.saved_model_state[slot] == 1
+    }
+    if load {
+        this.coefficient_updated = (this.saved_model_updated[slot] as base.u32) & 15
+        this.skip_probs[..].copy_from_slice!(s: this.saved_skip[slot][..])
+        this.tx_probs[..].copy_from_slice!(s: this.saved_tx[slot][..])
+        this.coefficient_probs[..].copy_from_slice!(s: this.saved_intra_coef[slot][..])
+        this.inter_coef_probs[..].copy_from_slice!(s: this.saved_inter_coef[slot][..])
+        this.inter_probs[..].copy_from_slice!(s: this.saved_inter[slot][..])
+        this.uv_probs[..].copy_from_slice!(s: this.saved_uv[slot][..])
+        this.mv_probs[..].copy_from_slice!(s: this.saved_mv[slot][..])
+        return ok
+    }
+
+    this.coefficient_updated = 0
+    this.skip_probs[..].copy_from_slice!(s: KEYFRAME_SKIP_PROBS[..])
+    this.tx_probs[..].copy_from_slice!(s: LOSSY_DEFAULT_TX_PROBS[..])
+    this.set_intra_coefficient_model!(from_saved: false, max_factor: 0)
+    this.inter_coef_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_COEFFS[..])
+    this.inter_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_PROBS[..])
+    this.uv_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_UV_MODE[..])
+    this.mv_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_MV[..])
+    return ok
+}
+
+// Whether an intra-only picture's context reset clears a saved context.
+pri func lossy_header.intra_resets_slot(slot: base.u32[..= 3]) base.u32[..= 1] {
+    if (this.sequence.resilient <> 0) or (this.sequence.reset_context == 3) {
+        return 1
+    }
+    if (this.sequence.reset_context == 2) and (this.sequence.context_index == args.slot) {
+        return 1
+    }
+    return 0
+}
+
+pri func lossy_header.set_intra_coefficient_model!(from_saved: base.bool, max_factor: base.u64[..= 128]) {
+    var tx_size : base.u32
+    var plane   : base.u32
+    var band    : base.u32
+    var context : base.u32
+    var node    : base.u32
+    var index   : base.u32
+    var slot    : base.u32[..= 3]
+    var default : base.u8
+    var prior   : base.u8
+    var updated : base.u8
+
+    slot = this.context_slot
+    this.coefficient_updated = 0
+    while tx_size < 4 {
+        plane = 0
+        while plane < 2,
+                inv tx_size < 4,
+        {
+            band = 0
+            while band < 6,
+                    inv tx_size < 4,
+                    inv plane < 2,
+            {
+                context = 0
+                while context < 6,
+                        inv tx_size < 4,
+                        inv plane < 2,
+                        inv band < 6,
+                {
+                    node = 0
+                    while node < 3,
+                            inv tx_size < 4,
+                            inv plane < 2,
+                            inv band < 6,
+                            inv context < 6,
+                    {
+                        index = (((tx_size * 2) + plane) * 108) + (band * 18) + (context * 3) + node
+                        default = LOSSY_INTRA_PROBS[tx_size][plane][band][context][node]
+                        prior = default
+                        if args.from_saved {
+                            prior = this.saved_intra_coef[slot][index]
+                        }
+                        updated = prior
+                        if args.max_factor <> 0 {
+                            updated = this.merge_probability(prior: prior,
+                                    zero: this.intra_coef_counts[2 * index],
+                                    one: this.intra_coef_counts[(2 * index) + 1],
+                                    count_limit: 24, max_factor: args.max_factor)
+                        }
+                        if updated <> default {
+                            this.coefficient_updated |= (1 as base.u32) << tx_size
+                        }
+                        this.coefficient_probs[index] = updated
+                        node += 1
+                    }
+                    context += 1
+                }
+                band += 1
+            }
+            plane += 1
+        }
+        tx_size += 1
+    }
+}
+
+// Commit only after tile decoding and filtering have both succeeded. A new
+// header can be read multiple times without mutating these saved slots.
+pri func lossy_header.commit_context!() {
+    var i    : base.u32
+    var slot : base.u32[..= 3]
+
+    if this.context_reset <> 0 {
+        while i < 4 {
+            if (this.intra_only == 0) or (this.intra_resets_slot(slot: (i & 3) as base.u32) <> 0) {
+                this.saved_model_state[i] = 0
+            }
+            i += 1
+        }
+    }
+    slot = this.context_slot
+    if this.sequence.refresh_context <> 0 {
+        if this.count_coef_branches <> 0 {
+            if this.is_inter <> 0 {
+                this.adapt_inter_model!(slot: slot)
+            } else if this.intra_only <> 0 {
+                // libvpx adapts every coefficient model with the key factor
+                // from context 0. No inter coefficients were observed, so
+                // they keep context 0's values; modes are not adapted.
+                if this.saved_model_state[0] == 1 {
+                    this.set_intra_coefficient_model!(from_saved: true, max_factor: 112)
+                    this.inter_coef_probs[..].copy_from_slice!(s: this.saved_inter_coef[0][..])
+                } else {
+                    this.set_intra_coefficient_model!(from_saved: false, max_factor: 112)
+                    this.inter_coef_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_COEFFS[..])
+                }
+            } else {
+                this.set_intra_coefficient_model!(from_saved: false, max_factor: 112)
+                // There were no inter coefficient observations in this key.
+                this.inter_coef_probs[..].copy_from_slice!(s: SEQUENCE_DEFAULT_COEFFS[..])
+            }
+        }
+        this.saved_model_updated[slot] = this.coefficient_updated as base.u8
+        this.saved_skip[slot][..].copy_from_slice!(s: this.skip_probs[..])
+        this.saved_tx[slot][..].copy_from_slice!(s: this.tx_probs[..])
+        this.saved_intra_coef[slot][..].copy_from_slice!(s: this.coefficient_probs[..])
+        this.saved_inter_coef[slot][..].copy_from_slice!(s: this.inter_coef_probs[..])
+        this.saved_inter[slot][..].copy_from_slice!(s: this.inter_probs[..])
+        this.saved_uv[slot][..].copy_from_slice!(s: this.uv_probs[..])
+        this.saved_mv[slot][..].copy_from_slice!(s: this.mv_probs[..])
+        this.saved_model_state[slot] = 1
+    }
+    i = 0
+    while i < 6 {
+        this.saved_loop_deltas[i] = this.loop_deltas[i]
+        i += 1
+    }
+    this.saved_seg_features[..].copy_from_slice!(s: this.seg_features[..])
+    this.saved_seg_data[..].copy_from_slice!(s: this.seg_data[..])
+    this.saved_seg_abs_delta = this.seg_abs_delta
+    this.history_ready = 1
+    // libvpx's last_frame_type: an intra-only picture is not a keyframe.
+    this.previous_inter = this.is_inter | this.intra_only
+    this.previous_shown_inter = 0
+    if this.is_inter <> 0 {
+        this.previous_shown_inter = this.sequence.visible
+    }
+    this.previous_width = this.coded_width
+    this.previous_height = this.coded_height
+}

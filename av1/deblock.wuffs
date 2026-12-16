@@ -1,0 +1,354 @@
+// Bounded 8-bit deblocking of one edge segment, AV1 §§7.14.4 and 7.14.6.
+
+pub status "#short AV1 deblock plane"
+
+pub struct deblock_filter?(
+    kernel_chosen : base.bool,
+    twelve : base.bool,
+)
+
+// Pack the edge limit, combined edge limit, and HEV threshold in the three
+// low bytes. Level zero disables the edge.
+pub func deblock_filter.thresholds(level: base.u32, sharpness: base.u32) base.u32 {
+    var shift : base.u32[..= 2]
+    var limit : base.u32[..= 63]
+    var blimit : base.u32
+    var thresh : base.u32
+
+    if (args.level == 0) or (args.level > 63) or (args.sharpness > 7) {
+        return 0
+    }
+    if args.sharpness > 4 {
+        shift = 2
+    } else if args.sharpness > 0 {
+        shift = 1
+    }
+    limit = (args.level & 63) >> shift
+    limit = limit.max(no_less_than: 1)
+    if args.sharpness > 0 {
+        limit = limit.min(no_more_than: 9 ~sat- args.sharpness)
+    }
+    blimit = (2 * ((args.level & 63) + 2)) + limit
+    thresh = args.level >> 4
+    return limit | ((blimit & 255) << 8) | ((thresh & 255) << 16)
+}
+
+// Filter up to four adjacent samples along an edge in a padded plane. The
+// edge coordinate denotes q0 of its first sample. A vertical edge advances
+// down the plane. The caller supplies the effective edge level and one of
+// the four filter lengths (4, 6, 8, 16) from the transform and plane geometry.
+// The region must include the complete per-side read halo for that length.
+pub func deblock_filter.edge!(plane: slice base.u8, width: base.u32, height: base.u32,
+        stride: base.u32, x: base.u32, y: base.u32, length: base.u32, vertical: base.bool,
+        filter_len: base.u32, level: base.u32, sharpness: base.u32) base.status {
+    var before_last_row : base.u32[..= 65535]
+    var earlier_rows : base.u32
+    var size : base.u64
+    var across : base.u64[..= 8589934590]
+    var along : base.u64[..= 8589934590]
+    var center : base.u64
+    var thresholds : base.u32
+    var radius : base.u32[..= 7]
+    var status : base.status
+
+    if (args.width > 65536) or (args.height > 65536) or (args.stride < args.width) or
+            (args.x >= args.width) or (args.y >= args.height) or (args.length == 0) or
+            (args.length > 4) or (args.level > 63) or (args.sharpness > 7) {
+        return base."#bad argument"
+    }
+    if args.filter_len == 4 {
+        radius = 2
+    } else if args.filter_len == 6 {
+        radius = 3
+    } else if args.filter_len == 8 {
+        radius = 4
+    } else if args.filter_len == 16 {
+        radius = 7
+    } else {
+        return base."#bad argument"
+    }
+    across = args.stride as base.u64
+    along = 1
+    if args.vertical {
+        if (args.x < radius) or ((args.width ~sat- args.x) < radius) or
+                ((args.height ~sat- args.y) < args.length) {
+            return base."#bad argument"
+        }
+        across = 1
+        along = args.stride as base.u64
+    } else if (args.y < radius) or ((args.height ~sat- args.y) < radius) or
+            ((args.width ~sat- args.x) < args.length) {
+        return base."#bad argument"
+    }
+    earlier_rows = args.height ~sat- 1
+    before_last_row = earlier_rows.min(no_more_than: 65535)
+    size = ((before_last_row as base.u64) * (args.stride as base.u64)) + (args.width as base.u64)
+    if size > args.plane.length() {
+        return "#short AV1 deblock plane"
+    }
+    if args.level == 0 {
+        return ok
+    }
+
+    thresholds = this.thresholds(level: args.level, sharpness: args.sharpness)
+
+    center = (((args.y & 65535) as base.u64) * (args.stride as base.u64)) +
+            ((args.x & 65535) as base.u64)
+    this.select_kernel!()
+    status = this.filter_segment!(plane: args.plane, center: center, across: across,
+            along: along, length: args.length, radius: radius, thresholds: thresholds,
+            vertical: args.vertical, highbd: false)
+    return status
+}
+
+pri func deblock_filter.select_kernel!() {
+    if not this.kernel_chosen {
+        choose filter_segment = [filter_segment_x86_sse42]
+        choose filter_row = [filter_row_x86_sse42]
+        this.kernel_chosen = true
+    }
+}
+
+pri func deblock_filter.filter_segment!(plane: slice base.u8, center: base.u64,
+        across: base.u64[..= 8589934590], along: base.u64[..= 8589934590], length: base.u32,
+        radius: base.u32[..= 7], thresholds: base.u32, vertical: base.bool, highbd: base.bool) base.status,
+        choosy,
+{
+    var status : base.status
+
+    status = this.filter_segment_scalar!(plane: args.plane, center: args.center, across: args.across,
+            along: args.along, length: args.length, radius: args.radius,
+            thresholds: args.thresholds, highbd: args.highbd)
+    return status
+}
+
+pri func deblock_filter.filter_segment_scalar!(plane: slice base.u8, center: base.u64,
+        across: base.u64[..= 8589934590], along: base.u64[..= 8589934590], length: base.u32,
+        radius: base.u32[..= 7], thresholds: base.u32, highbd: base.bool) base.status {
+    var center : base.u64
+    var status : base.status
+    var p : base.u64
+    var q : base.u64
+    var line : base.u32[..= 4]
+    var k : base.u32[..= 7]
+    var before : array[4] array[7] base.u64
+    var after : array[4] array[7] base.u64
+    var patch : array[4] array[14] base.u8
+
+    if args.highbd {
+        status = this.filter_segment_scalar_highbd!(plane: args.plane, center: args.center, across: args.across,
+                along: args.along, length: args.length, radius: args.radius, thresholds: args.thresholds)
+        return status
+    }
+    center = args.center
+    while (line < 4) and (line < args.length) {
+        k = 0
+        while (k < 7) and (k < args.radius),
+                inv line < 4, {
+            p = center ~sat- (args.across ~mod* ((k + 1) as base.u64))
+            q = center ~sat+ (args.across ~mod* (k as base.u64))
+            if (p >= args.plane.length()) or (q >= args.plane.length()) {
+                return "#short AV1 deblock plane"
+            }
+            before[line][k] = p
+            after[line][k] = q
+            patch[line][6 - k] = args.plane[p]
+            patch[line][7 + k] = args.plane[q]
+            k += 1
+        }
+        this.filter_line!(samples: patch[line][..] as ptr array[14] base.u8,
+                radius: args.radius, limit: args.thresholds & 255, blimit: (args.thresholds >> 8) & 255,
+                thresh: args.thresholds >> 16)
+        center ~sat+= args.along
+        line += 1
+    }
+    // Commit only after the entire segment and its halo have been read.
+    line = 0
+    while (line < 4) and (line < args.length) {
+        k = 0
+        while (k < 7) and (k < args.radius),
+                inv line < 4, {
+            p = before[line][k]
+            q = after[line][k]
+            if (p < args.plane.length()) and (q < args.plane.length()) {
+                args.plane[p] = patch[line][6 - k]
+                args.plane[q] = patch[line][7 + k]
+            }
+            k += 1
+        }
+        line += 1
+    }
+    return ok
+}
+
+pri func deblock_filter.filter_line!(samples: ptr array[14] base.u8, radius: base.u32[..= 7],
+        limit: base.u32, blimit: base.u32, thresh: base.u32) base.status {
+    var p0 : base.u8
+    var q0 : base.u8
+    var p_diff : base.u32[..= 255]
+    var q_diff : base.u32[..= 255]
+    var difference : base.u32[..= 255]
+    var k : base.u32[..= 7]
+    var near_radius : base.u32[..= 4]
+    var flat : base.bool
+    var flat_outer : base.bool
+    var hev : base.bool
+
+    p0 = args.samples[6]
+    q0 = args.samples[7]
+    p_diff = this.distance(x: p0, y: args.samples[5])
+    q_diff = this.distance(x: q0, y: args.samples[8])
+    difference = this.distance(x: p0, y: q0)
+    if (p_diff > args.limit) or (q_diff > args.limit) or
+            (((2 * difference) + (this.distance(x: args.samples[5], y: args.samples[8]) >> 1)) > args.blimit) {
+        return ok
+    }
+    hev = (p_diff > args.thresh) or (q_diff > args.thresh)
+    flat = (p_diff <= 1) and (q_diff <= 1)
+    near_radius = args.radius.min(no_more_than: 4)
+    k = 2
+    while (k < 4) and (k < near_radius) {
+        if (this.distance(x: args.samples[6 - k], y: args.samples[7 - k]) > args.limit) or
+                (this.distance(x: args.samples[7 + k], y: args.samples[6 + k]) > args.limit) {
+            return ok
+        }
+        if (this.distance(x: args.samples[6 - k], y: p0) > 1) or
+                (this.distance(x: args.samples[7 + k], y: q0) > 1) {
+            flat = false
+        }
+        k += 1
+    }
+    if (args.radius <= 2) or (not flat) {
+        this.narrow!(samples: args.samples, hev: hev)
+        return ok
+    }
+    if args.radius == 3 {
+        this.wide!(samples: args.samples, n: 2)
+        return ok
+    }
+    if args.radius == 7 {
+        flat_outer = true
+        k = 4
+        while k < 7 {
+            if (this.distance(x: args.samples[6 - k], y: p0) > 1) or
+                    (this.distance(x: args.samples[7 + k], y: q0) > 1) {
+                flat_outer = false
+            }
+            k += 1
+        }
+        if flat_outer {
+            this.wide!(samples: args.samples, n: 6)
+            return ok
+        }
+    }
+    this.wide!(samples: args.samples, n: 3)
+    return ok
+}
+
+pri func deblock_filter.distance(x: base.u8, y: base.u8) base.u32[..= 255] {
+    var a : base.u32
+    var b : base.u32
+
+    a = args.x as base.u32
+    b = args.y as base.u32
+    return ((a ~sat- b) | (b ~sat- a)) & 255
+}
+
+pri func deblock_filter.signed_clip(value: base.i64) base.i64[-128 ..= 127] {
+    if args.value < -128 {
+        return -128
+    } else if args.value > 127 {
+        return 127
+    }
+    return args.value
+}
+
+// Arithmetic shift of a signed 8-bit value. The bias is a multiple of 8.
+pri func deblock_filter.shift_three(value: base.i64[-128 ..= 127]) base.i64[-16 ..= 15] {
+    return ((((args.value + 128) as base.u64) >> 3) as base.i64) - 16
+}
+
+pri func deblock_filter.narrow!(samples: ptr array[14] base.u8, hev: base.bool) {
+    var p1 : base.i64
+    var p0 : base.i64
+    var q0 : base.i64
+    var q1 : base.i64
+    var filter : base.i64[-128 ..= 127]
+    var a : base.i64[-16 ..= 15]
+    var b : base.i64[-16 ..= 15]
+    var outer : base.i64
+
+    p1 = (args.samples[5] as base.i64) - 128
+    p0 = (args.samples[6] as base.i64) - 128
+    q0 = (args.samples[7] as base.i64) - 128
+    q1 = (args.samples[8] as base.i64) - 128
+    if args.hev {
+        filter = this.signed_clip(value: p1 - q1)
+    }
+    filter = this.signed_clip(value: filter + (3 * (q0 - p0)))
+    a = this.shift_three(value: this.signed_clip(value: filter + 4))
+    b = this.shift_three(value: this.signed_clip(value: filter + 3))
+    args.samples[6] = (this.signed_clip(value: p0 + b) + 128) as base.u8
+    args.samples[7] = (this.signed_clip(value: q0 - a) + 128) as base.u8
+    if not args.hev {
+        outer = ((((a + 17) as base.u64) >> 1) as base.i64) - 8
+        args.samples[5] = (this.signed_clip(value: p1 + outer) + 128) as base.u8
+        args.samples[8] = (this.signed_clip(value: q1 - outer) + 128) as base.u8
+    }
+}
+
+pri func deblock_filter.wide!(samples: ptr array[14] base.u8, n: base.u32[2 ..= 6]) {
+    var lo : base.u32[..= 4]
+    var hi : base.u32[..= 13]
+    var shift : base.u32[..= 4]
+    var rounding : base.u32[..= 8]
+    var i : base.u32[..= 14]
+    var j : base.u32[..= 13]
+    var at : base.u32[..= 13]
+    var unclipped : base.u32
+    var sum : base.u32
+    var center : base.u32
+    var outgoing : base.u32[..= 13]
+    var incoming : base.u32[..= 13]
+    var filtered : array[14] base.u8
+
+    lo = 6 - args.n
+    hi = 7 + args.n
+    shift = 3
+    if args.n == 6 {
+        shift = 4
+    }
+    rounding = (1 as base.u32) << (shift ~sat- 1)
+
+    // Sum the first clamped window with every tap weighted by one.
+    // The total including the extra center taps fits in a u32 even
+    // for sixteen-bit samples. Each outgoing sample is in the sum.
+    i = lo + 1
+    while (j < 13) and (j <= (2 * args.n)), inv i >= 1, inv i <= 5, {
+        unclipped = (i + j) ~sat- args.n
+        at = unclipped.min(no_more_than: hi)
+        at = at.max(no_less_than: lo)
+        sum ~mod+= args.samples[at] as base.u32
+        j += 1
+    }
+
+    while (i < 13) and (i < hi), inv i >= 1, {
+        center = args.samples[i] as base.u32
+        if args.n <> 3 {
+            center += (args.samples[i - 1] as base.u32) + (args.samples[i + 1] as base.u32)
+        }
+        filtered[i] = ((((sum ~mod+ center) ~mod+ rounding) >> shift) & 255) as base.u8
+
+        unclipped = i ~sat- args.n
+        outgoing = unclipped.max(no_less_than: lo)
+        unclipped = (i + args.n) + 1
+        incoming = unclipped.min(no_more_than: hi)
+        sum = (sum ~mod- (args.samples[outgoing] as base.u32)) ~mod+ (args.samples[incoming] as base.u32)
+        i += 1
+    }
+    i = lo + 1
+    while (i < 14) and (i < hi) {
+        args.samples[i] = filtered[i]
+        i += 1
+    }
+}

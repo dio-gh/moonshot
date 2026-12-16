@@ -1,0 +1,1112 @@
+// Motion vector and reference index derivation for inter macroblocks
+// (clause 8.4.1) and the inter parts of the macroblock layer syntax.
+//
+// Motion vectors are stored biased: each component holds mv + 0x8000 in 16
+// bits, packed as x | (y << 16).
+
+pri const MVZ : base.u32 = 0x8000_8000
+
+// Set in a co-located reference byte when its ref_idx is 0.
+pri const COL_IDX0 : base.u32 = 0x40
+
+// B_8x8 sub-macroblock types: prediction (1 L0, 2 L1, 3 Bi, 0 direct) and
+// shape (0 8x8, 1 8x4, 2 4x8, 3 4x4).
+pri const SUB_B_PRED : roarray[13] base.u32[..= 3] = [0, 1, 2, 3, 1, 1, 2, 2, 3, 3, 1, 2, 3]
+pri const SUB_B_SHAPE : roarray[13] base.u32[..= 3] = [0, 0, 0, 0, 1, 2, 1, 2, 1, 2, 3, 3, 3]
+
+// B macroblock types 4 ..= 21 come in 16x8 / 8x16 pairs.
+pri const B_PART0 : roarray[9] base.u32[..= 3] = [1, 2, 1, 2, 1, 2, 3, 3, 3]
+pri const B_PART1 : roarray[9] base.u32[..= 3] = [1, 2, 2, 1, 3, 3, 1, 2, 3]
+
+pri func decoder.median3(a: base.u32[..= 0xFFFF], b: base.u32[..= 0xFFFF], c: base.u32[..= 0xFFFF]) base.u32[..= 0xFFFF] {
+    var lo : base.u32[..= 0xFFFF]
+    var hi : base.u32[..= 0xFFFF]
+
+    lo = args.a.min(no_more_than: args.b)
+    hi = args.a.max(no_less_than: args.b)
+    return lo.max(no_less_than: hi.min(no_more_than: args.c))
+}
+
+// Loads the reference indices, motion vectors and motion vector differences
+// of the neighbouring macroblocks into the caches.
+pri func decoder.load_motion_cache!(lists: base.u32[..= 2]) {
+    var l : base.u32[..= 2]
+    var o : base.u32[..= 40]
+    var n : base.u32[..= 1024]
+    var k : base.u32[..= 4]
+    var d : base.u32
+    var i : base.u32[..= 80]
+
+    if this.sh_mbaff {
+        this.load_motion_cache_mbaff!(lists: args.lists)
+        return nothing
+    }
+    if args.lists < 2 {
+        // P macroblocks predict from list 0 only.
+        i = 40
+        while i < 80 {
+            this.c_ref[i] = NU
+            this.c_mv[i] = MVZ
+            i += 1
+        }
+    }
+    while (l < args.lists) and (l < 2) {
+        o = l * 40
+        if this.avail_d {
+            n = this.idx_d
+            this.c_ref[o + 0] = this.mi_ref[(n * 8) + (l * 4) + 3]
+            this.c_mv[o + 0] = this.mi_mv[(n * 32) + (l * 16) + 15]
+            this.c_mvd[o + 0] = this.mi_mvd[(n * 32) + (l * 16) + 15]
+        } else {
+            this.c_ref[o + 0] = NA
+            this.c_mv[o + 0] = MVZ
+            this.c_mvd[o + 0] = 0
+        }
+        k = 0
+        while k < 4,
+                inv l < 2,
+        {
+            if this.avail_b {
+                n = this.idx_b
+                this.c_ref[o + 1 + k] = this.mi_ref[(n * 8) + (l * 4) + 2 + (k >> 1)]
+                this.c_mv[o + 1 + k] = this.mi_mv[(n * 32) + (l * 16) + 12 + k]
+                this.c_mvd[o + 1 + k] = this.mi_mvd[(n * 32) + (l * 16) + 12 + k]
+            } else {
+                this.c_ref[o + 1 + k] = NA
+                this.c_mv[o + 1 + k] = MVZ
+                this.c_mvd[o + 1 + k] = 0
+            }
+            if this.avail_a {
+                n = this.idx_a
+                this.c_ref[o + 8 + (8 * k)] = this.mi_ref[(n * 8) + (l * 4) + 1 + (2 * (k >> 1))]
+                this.c_mv[o + 8 + (8 * k)] = this.mi_mv[(n * 32) + (l * 16) + (k * 4) + 3]
+                this.c_mvd[o + 8 + (8 * k)] = this.mi_mvd[(n * 32) + (l * 16) + (k * 4) + 3]
+            } else {
+                this.c_ref[o + 8 + (8 * k)] = NA
+                this.c_mv[o + 8 + (8 * k)] = MVZ
+                this.c_mvd[o + 8 + (8 * k)] = 0
+            }
+            // Column 5 is never available.
+            this.c_ref[o + 13 + (8 * k)] = NA
+            this.c_mv[o + 13 + (8 * k)] = MVZ
+            k += 1
+        }
+        if this.avail_c {
+            n = this.idx_c
+            this.c_ref[o + 5] = this.mi_ref[(n * 8) + (l * 4) + 2]
+            this.c_mv[o + 5] = this.mi_mv[(n * 32) + (l * 16) + 12]
+        } else {
+            this.c_ref[o + 5] = NA
+            this.c_mv[o + 5] = MVZ
+        }
+        // Blocks (2, 0) and (2, 2) are decoded after the blocks that would
+        // use them as neighbour C.
+        this.c_ref[o + 11] = NA
+        this.c_mv[o + 11] = MVZ
+        this.c_ref[o + 27] = NA
+        this.c_mv[o + 27] = MVZ
+        l += 1
+    }
+    k = 0
+    while k < 4 {
+        this.c_direct[9 + (8 * k)] = 0
+        this.c_direct[10 + (8 * k)] = 0
+        this.c_direct[11 + (8 * k)] = 0
+        this.c_direct[12 + (8 * k)] = 0
+        if this.avail_b {
+            d = this.mi_direct[this.idx_b] as base.u32
+            this.c_direct[1 + k] = ((d >> (2 + (k >> 1))) & 1) as base.u8
+        } else {
+            this.c_direct[1 + k] = 0
+        }
+        if this.avail_a {
+            d = this.mi_direct[this.idx_a] as base.u32
+            this.c_direct[8 + (8 * k)] = ((d >> (1 + (2 * (k >> 1)))) & 1) as base.u8
+        } else {
+            this.c_direct[8 + (8 * k)] = 0
+        }
+        k += 1
+    }
+}
+
+// Motion vector prediction (clause 8.4.1.3) for the partition of width w
+// (in 4x4 blocks) whose top-left block is at cache position pos. shape is
+// 0 for the median, 1 and 2 for the upper and lower 16x8 partitions and 3
+// and 4 for the left and right 8x16 partitions.
+pri func decoder.mvpred(list: base.u32[..= 1], pos: base.u32[9 ..= 36], w: base.u32[..= 4],
+        ref: base.u32[..= 255], shape: base.u32[..= 4]) base.u32 {
+    var o : base.u32[..= 40]
+    var ia : base.u32[..= 79]
+    var ib : base.u32[..= 79]
+    var ic : base.u32[..= 79]
+    var ra : base.u32
+    var rb : base.u32
+    var rc : base.u32
+    var ma : base.u32
+    var mb : base.u32
+    var mc : base.u32
+    var x : base.u32[..= 0xFFFF]
+    var y : base.u32[..= 0xFFFF]
+
+    o = args.list * 40
+    ia = o + (args.pos - 1)
+    ib = o + (args.pos - 8)
+    ic = o + ((args.pos - 8) + args.w)
+    if this.c_ref[ic] == NA {
+        ic = o + (args.pos - 9)
+    }
+    ra = this.c_ref[ia] as base.u32
+    rb = this.c_ref[ib] as base.u32
+    rc = this.c_ref[ic] as base.u32
+    ma = this.c_mv[ia]
+    mb = this.c_mv[ib]
+    mc = this.c_mv[ic]
+    if this.m_dmix and ((args.pos & 7) == 1) and (args.pos >= 17) and (this.c_ref[o + ((args.pos - 8) + args.w)] == NA) {
+        // MBAFF: D of a partition in column 0 beside a pair of the other
+        // field-ness.
+        rc = this.c_dref[(args.list * 4) + (((args.pos >> 3) - 2) & 3)] as base.u32
+        mc = this.c_dmv[(args.list * 4) + (((args.pos >> 3) - 2) & 3)]
+    }
+    if args.shape == 1 {
+        if rb == args.ref {
+            return mb
+        }
+    } else if args.shape == 2 {
+        if ra == args.ref {
+            return ma
+        }
+    } else if args.shape == 3 {
+        if ra == args.ref {
+            return ma
+        }
+    } else if args.shape == 4 {
+        if rc == args.ref {
+            return mc
+        }
+    }
+    if (rb == 0xFE) and (rc == 0xFE) and (ra <> 0xFE) {
+        return ma
+    }
+    if ra == args.ref {
+        if (rb <> args.ref) and (rc <> args.ref) {
+            return ma
+        }
+    } else if rb == args.ref {
+        if rc <> args.ref {
+            return mb
+        }
+    } else if rc == args.ref {
+        return mc
+    }
+    x = this.median3(a: ma & 0xFFFF, b: mb & 0xFFFF, c: mc & 0xFFFF)
+    y = this.median3(a: ma >> 16, b: mb >> 16, c: mc >> 16)
+    return x | (y << 16)
+}
+
+pri func decoder.fill_ref!(list: base.u32[..= 1], bx: base.u32[..= 3], by: base.u32[..= 3],
+        w: base.u32[..= 4], h: base.u32[..= 4], v: base.u8) {
+    var o : base.u32[..= 40]
+    var x : base.u32[..= 4]
+    var y : base.u32[..= 4]
+
+    o = args.list * 40
+    while (y < args.h) and (y < 4) {
+        x = 0
+        while (x < args.w) and (x < 4),
+                inv y < 4,
+        {
+            this.c_ref[o + 9 + (8 * ((args.by + y) & 3)) + ((args.bx + x) & 3)] = args.v
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pri func decoder.fill_mv!(list: base.u32[..= 1], bx: base.u32[..= 3], by: base.u32[..= 3],
+        w: base.u32[..= 4], h: base.u32[..= 4], mv: base.u32, mvd: base.u16) {
+    var o : base.u32[..= 40]
+    var x : base.u32[..= 4]
+    var y : base.u32[..= 4]
+    var i : base.u32[..= 76]
+
+    o = args.list * 40
+    while (y < args.h) and (y < 4) {
+        x = 0
+        while (x < args.w) and (x < 4),
+                inv y < 4,
+        {
+            i = o + 9 + (8 * ((args.by + y) & 3)) + ((args.bx + x) & 3)
+            this.c_mv[i] = args.mv
+            this.c_mvd[i] = args.mvd
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pri func decoder.pskip_mv() base.u32 {
+    if (not this.avail_a) or (not this.avail_b) {
+        return MVZ
+    }
+    if (this.c_ref[8] == 0) and (this.c_mv[8] == MVZ) {
+        return MVZ
+    }
+    if (this.c_ref[1] == 0) and (this.c_mv[1] == MVZ) {
+        return MVZ
+    }
+    return this.mvpred(list: 0, pos: 9, w: 4, ref: 0, shape: 0)
+}
+
+// Loads the co-located macroblock's motion for direct prediction.
+pri func decoder.load_col!(motion: roslice base.u8) {
+    var base_off : base.u64
+    var m : roslice base.u8
+    var k : base.u32[..= 32]
+
+    this.col_vscale = 0
+    if this.pic_field or this.col_fields or this.m_field {
+        this.load_col_mixed!(motion: args.motion)
+        return nothing
+    }
+    this.col_flags = 1
+    base_off = ((this.col_slot as base.u64) * (this.frame_mbs as base.u64) * 144) +
+            ((((this.mb_y * this.pic_wmbs) + this.mb_x) as base.u64) * 144)
+    if base_off > args.motion.length() {
+        return nothing
+    }
+    m = args.motion[base_off ..]
+    if m.length() < 144 {
+        return nothing
+    }
+    if (m[0] & 2) <> 0 {
+        // An MBAFF field macroblock pair.
+        this.load_col_mixed!(motion: args.motion)
+        return nothing
+    }
+    this.col_flags = m[0] as base.u32
+    while k < 8,
+            inv m.length() >= 144,
+    {
+        this.col_ref[k] = m[1 + k]
+        this.col_rpar[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < 32,
+            inv m.length() >= 144,
+    {
+        this.col_mv[k] = (m[16 + (4 * k)] as base.u32) |
+                ((m[17 + (4 * k)] as base.u32) << 8) |
+                ((m[18 + (4 * k)] as base.u32) << 16) |
+                ((m[19 + (4 * k)] as base.u32) << 24)
+        k += 1
+    }
+}
+
+// The colocated block when the current or the colocated picture is a
+// field (clause 8.4.1.2.1, with direct_8x8_inference_flag, which frame_mbs_only_flag 0
+// requires). Only 4x4 rows 0 and 3 and columns 0 and 3 are read: the
+// virtual colocated macroblock built here holds, in 4x4 row 0 and 8x8 row
+// 0, what the top half of the current macroblock uses and in row 3 and 8x8
+// row 1 what the bottom half uses. Intra macroblocks read as unused lists.
+pri func decoder.load_col_mixed!(motion: roslice base.u8) {
+    var w : base.u32[..= 512]
+    var half : base.u32[..= 262144]
+    var a : base.u32
+    var b : base.u32
+    var h : base.u32[..= 2]
+    var src_row : base.u32[..= 3]
+    var src_b8 : base.u32[..= 1]
+    var addr : base.u32
+    var base_off : base.u64
+    var m : roslice base.u8
+    var k : base.u32[..= 8]
+    var c : base.u32[..= 4]
+    var j : base.u32[..= 124]
+    var intra : base.bool
+    var r : base.u8
+    var shape : base.u32[..= 2]
+    var fl : base.u32[..= 255]
+
+    this.col_flags = 0
+    w = this.pic_wmbs
+    half = this.frame_mbs / 2
+    // shape 0: field to field (one to one), 1: frame to field, 2: field to
+    // frame. The current macroblock is a field in field pictures and for
+    // MBAFF field macroblocks (parity mc_bottom, field row mc_mby).
+    if this.mc_field {
+        if this.col_fields {
+            // MBAFF field macroblocks use the field of their own parity.
+            if this.sh_mbaff {
+                a = ((this.m_bot * half) + (w * this.mc_mby)) ~mod+ this.mb_x
+            } else {
+                a = ((this.col_par * half) + (w * this.mc_mby)) ~mod+ this.mb_x
+            }
+            b = a
+            shape = 0
+        } else {
+            // Frame macroblocks 2 * y and 2 * y + 1, unless they are a
+            // field pair of an MBAFF frame.
+            a = (2 * w * this.mc_mby) + this.mb_x
+            b = a ~mod+ w
+            shape = 1
+            fl = this.col_mb_flags(motion: args.motion, addr: a)
+            if (fl & 2) <> 0 {
+                a = a ~mod+ (w * this.mc_bottom)
+                b = a
+                shape = 0
+            }
+        }
+    } else {
+        // A frame macroblock: field macroblock row mb_y / 2 of a field
+        // picture or of an MBAFF field pair.
+        if this.col_fields {
+            a = ((this.col_par * half) + (w * (this.mb_y >> 1))) ~mod+ this.mb_x
+        } else {
+            a = ((w * (this.mb_y & 0x1FE)) + (w * this.col_par)) ~mod+ this.mb_x
+        }
+        b = a
+        shape = 2
+    }
+    this.col_vscale = shape
+    while h < 2 {
+        addr = a
+        if h == 1 {
+            addr = b
+        }
+        if shape == 0 {
+            src_row = 3 * h
+            src_b8 = h
+        } else if shape == 1 {
+            src_row = 2 * h
+            src_b8 = h
+        } else {
+            src_row = (2 * (this.mb_y & 1)) + h
+            src_b8 = this.mb_y & 1
+        }
+        base_off = ((this.col_slot as base.u64) * (this.frame_mbs as base.u64) * 144) +
+                ((addr as base.u64) * 144)
+        intra = true
+        if base_off <= args.motion.length() {
+            m = args.motion[base_off ..]
+            if m.length() >= 144 {
+                intra = (m[0] & 1) <> 0
+                k = 0
+                while k < 2,
+                        inv h < 2,
+                        inv m.length() >= 144,
+                {
+                    // Lists 0 and 1: 8x8 blocks (h, 0) and (h, 1).
+                    c = 0
+                    while c < 2,
+                            inv h < 2,
+                            inv k < 2,
+                            inv m.length() >= 144,
+                    {
+                        r = m[1 + (4 * k) + (2 * src_b8) + c]
+                        if intra {
+                            r = 0xFF
+                        }
+                        this.col_ref[(4 * k) + (2 * h) + c] = r
+                        this.col_rpar[(4 * k) + (2 * h) + c] = m[10] | ((m[9] >> ((4 * k) + (2 * src_b8) + c)) & 1)
+                        c += 1
+                    }
+                    c = 0
+                    while c < 4,
+                            inv h < 2,
+                            inv k < 2,
+                            inv m.length() >= 144,
+                    {
+                        j = (64 * k) + (16 * src_row) + (4 * c)
+                        this.col_mv[(16 * k) + (8 * h) + c] = (m[16 + j] as base.u32) |
+                                ((m[17 + j] as base.u32) << 8) |
+                                ((m[18 + j] as base.u32) << 16) |
+                                ((m[19 + j] as base.u32) << 24)
+                        // Rows 1 and 2 copy rows 0 and 3.
+                        this.col_mv[(16 * k) + (8 * h) + 4 + c] = this.col_mv[(16 * k) + (8 * h) + c]
+                        c += 1
+                    }
+                    k += 1
+                }
+                h += 1
+                continue
+            }
+        }
+        k = 0
+        while k < 8,
+                inv h < 2,
+        {
+            if ((k >> 1) & 1) == h {
+                this.col_ref[k] = 0xFF
+                this.col_rpar[k] = 0
+            }
+            k += 1
+        }
+        h += 1
+    }
+}
+
+// The flags byte of the colocated picture's motion record addr.
+pri func decoder.col_mb_flags(motion: roslice base.u8, addr: base.u32) base.u32[..= 255] {
+    var base_off : base.u64
+    var m : roslice base.u8
+
+    base_off = ((this.col_slot as base.u64) * (this.frame_mbs as base.u64) * 144) +
+            ((args.addr as base.u64) * 144)
+    if base_off >= args.motion.length() {
+        return 0
+    }
+    m = args.motion[base_off ..]
+    if m.length() < 1 {
+        return 0
+    }
+    return m[0] as base.u32
+}
+
+pri func decoder.col_zero(bx: base.u32[..= 3], by: base.u32[..= 3]) base.bool {
+    var cx : base.u32[..= 3]
+    var cy : base.u32[..= 3]
+    var b8 : base.u32[..= 3]
+    var r : base.u32
+    var mv : base.u32
+    var x : base.u32
+    var y : base.u32
+
+    if (not this.col_short_term) or ((this.col_flags & 1) <> 0) {
+        return false
+    }
+    cx = args.bx
+    cy = args.by
+    if this.direct_8x8_inference {
+        cx = 3 * (args.bx >> 1)
+        cy = 3 * (args.by >> 1)
+    }
+    b8 = ((cy >> 1) * 2) + (cx >> 1)
+    r = this.col_ref[b8] as base.u32
+    mv = this.col_mv[(cy * 4) + cx]
+    if r == 0xFF {
+        r = this.col_ref[4 + b8] as base.u32
+        mv = this.col_mv[16 + (cy * 4) + cx]
+    }
+    if (r & 0xC0) <> COL_IDX0 {
+        return false
+    }
+    x = mv & 0xFFFF
+    y = mv >> 16
+    return (x >= 0x7FFF) and (x <= 0x8001) and (y >= 0x7FFF) and (y <= 0x8001)
+}
+
+// Spatial direct prediction (clause 8.4.1.2.2): the reference indices and
+// motion vector predictions shared by the whole macroblock.
+pri func decoder.direct_setup!() {
+    var ra : base.u32[..= 255]
+    var rb : base.u32[..= 255]
+    var rc : base.u32[..= 255]
+    var r0 : base.u32[..= 255]
+    var r1 : base.u32[..= 255]
+
+    if not this.sh_direct_spatial {
+        return nothing
+    }
+    ra = this.c_ref[8] as base.u32
+    rb = this.c_ref[1] as base.u32
+    rc = this.c_ref[5] as base.u32
+    if rc == 0xFE {
+        rc = this.c_ref[0] as base.u32
+    }
+    r0 = ra.min(no_more_than: rb.min(no_more_than: rc))
+    ra = this.c_ref[48] as base.u32
+    rb = this.c_ref[41] as base.u32
+    rc = this.c_ref[45] as base.u32
+    if rc == 0xFE {
+        rc = this.c_ref[40] as base.u32
+    }
+    r1 = ra.min(no_more_than: rb.min(no_more_than: rc))
+    this.d_mv0 = MVZ
+    this.d_mv1 = MVZ
+    if (r0 >= 64) and (r1 >= 64) {
+        this.d_ref0 = 0
+        this.d_ref1 = 0
+        this.d_zero = true
+        return nothing
+    }
+    this.d_zero = false
+    this.d_ref0 = NU
+    this.d_ref1 = NU
+    if r0 < 64 {
+        this.d_ref0 = r0 as base.u8
+        this.d_mv0 = this.mvpred(list: 0, pos: 9, w: 4, ref: r0, shape: 0)
+    }
+    if r1 < 64 {
+        this.d_ref1 = r1 as base.u8
+        this.d_mv1 = this.mvpred(list: 1, pos: 9, w: 4, ref: r1, shape: 0)
+    }
+}
+
+// Fills the four 4x4 blocks of 8x8 quadrant b8 with direct prediction.
+pri func decoder.direct_quadrant!(b8: base.u32[..= 3]) {
+    var k : base.u32[..= 4]
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var p : base.u32[..= 36]
+    var cz : base.bool
+    var mv0 : base.u32
+    var mv1 : base.u32
+
+    if not this.sh_direct_spatial {
+        this.temporal_quadrant!(b8: args.b8)
+        return nothing
+    }
+    while k < 4 {
+        bx = (2 * (args.b8 & 1)) + (k & 1)
+        by = (2 * (args.b8 >> 1)) + (k >> 1)
+        p = 9 + (8 * by) + bx
+        mv0 = this.d_mv0
+        mv1 = this.d_mv1
+        if not this.d_zero {
+            cz = this.col_zero(bx: bx, by: by)
+            if cz {
+                if this.d_ref0 == 0 {
+                    mv0 = MVZ
+                }
+                if this.d_ref1 == 0 {
+                    mv1 = MVZ
+                }
+            }
+        }
+        this.c_ref[p] = this.d_ref0
+        this.c_mv[p] = mv0
+        this.c_mvd[p] = 0
+        this.c_ref[40 + p] = this.d_ref1
+        this.c_mv[40 + p] = mv1
+        this.c_mvd[40 + p] = 0
+        this.c_direct[p] = 1
+        k += 1
+    }
+}
+
+// Temporal direct prediction (clause 8.4.1.2.3) of 8x8 quadrant b8. The
+// co-located block's reference picture is found by its arena slot. A slot
+// missing from list 0 maps to ref_idx 0, as in FFmpeg.
+pri func decoder.temporal_quadrant!(b8: base.u32[..= 3]) {
+    var k : base.u32[..= 4]
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var cx : base.u32[..= 3]
+    var cy : base.u32[..= 3]
+    var c8 : base.u32[..= 3]
+    var p : base.u32[..= 36]
+    var rc : base.u32[..= 255]
+    var v : base.u32[..= 255]
+    var r0 : base.u32[..= 63]
+    var mvc : base.u32
+    var mv0 : base.u32
+    var mv1 : base.u32
+    var dsf : base.u32[..= 2047]
+    var rp : base.u32
+    var key : base.u32[..= 127]
+
+    while k < 4 {
+        bx = (2 * (args.b8 & 1)) + (k & 1)
+        by = (2 * (args.b8 >> 1)) + (k >> 1)
+        p = 9 + (8 * by) + bx
+        cx = bx
+        cy = by
+        if this.direct_8x8_inference {
+            cx = 3 * (bx >> 1)
+            cy = 3 * (by >> 1)
+        }
+        c8 = ((cy >> 1) * 2) + (cx >> 1)
+        r0 = 0
+        mv0 = MVZ
+        mv1 = MVZ
+        if (this.col_flags & 1) == 0 {
+            rc = this.col_ref[c8] as base.u32
+            mvc = this.col_mv[(cy * 4) + cx]
+            rp = this.col_rpar[c8] as base.u32
+            if rc == 0xFF {
+                rc = this.col_ref[4 + c8] as base.u32
+                mvc = this.col_mv[16 + (cy * 4) + cx]
+                rp = this.col_rpar[4 + c8] as base.u32
+            }
+            if rc <> 0xFF {
+                // The current picture's list 0 entry for the colocated
+                // block's reference: the field itself, the field of a frame
+                // with the current parity, or the frame of a field.
+                key = (rc & 63) << 1
+                if this.pic_field {
+                    if (rp & 2) <> 0 {
+                        key |= rp & 1
+                    } else {
+                        key |= this.pic_bottom
+                    }
+                }
+                if this.col_vscale <> 0 {
+                    mvc = this.vscale_mv(mv: mvc)
+                }
+                // References missing from list 0 map to ref_idx 0, as
+                // FFmpeg's fill_colmap.
+                v = this.col_map[key] as base.u32
+                if v == 0xFF {
+                    v = 0
+                } else if this.m_field {
+                    // MBAFF field macroblocks: the field of that frame
+                    // with the parity of the colocated block's reference
+                    // (the current parity for frame references).
+                    v = v.min(no_more_than: 31) * 2
+                    if (rp & 2) <> 0 {
+                        v |= (rp & 1) ^ this.m_bot
+                    }
+                }
+                if this.m_field {
+                    r0 = v.min(no_more_than: 63)
+                    dsf = this.dist_fld[(this.m_bot * 64) + r0].min(no_more_than: 2047)
+                } else {
+                    r0 = v.min(no_more_than: 31)
+                    dsf = this.dist_scale[r0].min(no_more_than: 2047)
+                }
+                mv0 = this.scale_mv(mv: mvc, dsf: dsf)
+                mv1 = this.sub_mv(a: mv0, b: mvc)
+            }
+        }
+        this.c_ref[p] = r0 as base.u8
+        this.c_mv[p] = mv0
+        this.c_mvd[p] = 0
+        this.c_ref[40 + p] = 0
+        this.c_mv[40 + p] = mv1
+        this.c_mvd[40 + p] = 0
+        this.c_direct[p] = 1
+        k += 1
+    }
+}
+
+// The colocated motion vector's vertical component halved (frame to field,
+// rounding toward zero as C division) or doubled (field to frame).
+pri func decoder.vscale_mv(mv: base.u32) base.u32 {
+    var y : base.u32
+
+    y = args.mv >> 16
+    if this.col_vscale == 1 {
+        if y >= 0x8000 {
+            y = 0x8000 + ((y - 0x8000) >> 1)
+        } else {
+            y = 0x8000 - ((0x8000 - y) >> 1)
+        }
+    } else {
+        y = ((y ~mod* 2) ~mod- 0x8000) & 0xFFFF
+    }
+    return (args.mv & 0xFFFF) | ((y & 0xFFFF) << 16)
+}
+
+// (DistScaleFactor * c + 128) >> 8 for each component c of a biased motion
+// vector, in two's complement and kept to 16 bits as in FFmpeg's int16_t.
+pri func decoder.scale_mv(mv: base.u32, dsf: base.u32[..= 2047]) base.u32 {
+    var x : base.u32
+    var y : base.u32
+
+    x = ((args.mv & 0xFFFF) ~mod- 0x8000) ~mod* (args.dsf ~mod- 1024)
+    x = (((x ~mod+ 0x8000_0080) >> 8) ~mod- 0x0080_0000) ~mod+ 0x8000
+    y = ((args.mv >> 16) ~mod- 0x8000) ~mod* (args.dsf ~mod- 1024)
+    y = (((y ~mod+ 0x8000_0080) >> 8) ~mod- 0x0080_0000) ~mod+ 0x8000
+    return (x & 0xFFFF) | ((y & 0xFFFF) << 16)
+}
+
+// a - b for each component of two biased motion vectors, modulo 2**16.
+pri func decoder.sub_mv(a: base.u32, b: base.u32) base.u32 {
+    var x : base.u32
+    var y : base.u32
+
+    x = ((args.a & 0xFFFF) ~mod- (args.b & 0xFFFF)) ~mod+ 0x8000
+    y = ((args.a >> 16) ~mod- (args.b >> 16)) ~mod+ 0x8000
+    return (x & 0xFFFF) | ((y & 0xFFFF) << 16)
+}
+
+pri func decoder.add_mvd(mvp: base.u32, dx: base.u32, dy: base.u32) base.u32 {
+    return ((args.mvp ~mod+ args.dx) & 0xFFFF) | ((((args.mvp >> 16) ~mod+ args.dy) & 0xFFFF) << 16)
+}
+
+// Parses the motion of a 16x16, 16x8 or 8x16 partitioned macroblock.
+pri func decoder.parse_partitions!(src: roslice base.u8) {
+    var lists : base.u32[..= 2]
+    var np : base.u32[..= 2]
+    var l : base.u32[..= 2]
+    var p : base.u32[..= 2]
+    var pred : base.u32[..= 3]
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var w : base.u32[..= 4]
+    var h : base.u32[..= 4]
+    var q : base.u32[..= 27]
+    var nref : base.u32[..= 64]
+    var r : base.u32[..= 64]
+    var shape : base.u32[..= 4]
+    var mvp : base.u32
+    var dx : base.u32
+    var dy : base.u32
+    var ax : base.u32[..= 127]
+    var ay : base.u32[..= 127]
+    var mv : base.u32
+
+    lists = 1
+    if this.sh_type == 1 {
+        lists = 2
+    }
+    np = 1
+    if this.m_part <> 0 {
+        np = 2
+    }
+    while (l < lists) and (l < 2) {
+        nref = this.m_nref0
+        if l == 1 {
+            nref = this.m_nref1
+        }
+        p = 0
+        while (p < np) and (p < 2),
+                inv l < 2,
+        {
+            pred = this.m_pred0
+            if p == 1 {
+                pred = this.m_pred1
+            }
+            bx = 0
+            by = 0
+            w = 4
+            h = 4
+            if this.m_part == 1 {
+                by = 2 * (p & 1)
+                h = 2
+            } else if this.m_part == 2 {
+                bx = 2 * (p & 1)
+                w = 2
+            }
+            q = (8 * by) + bx
+            if ((pred >> l) & 1) <> 0 {
+                r = 0
+                if nref > 1 {
+                    r = this.decode_ref_idx!(src: args.src, list: l, pos: 9 + q)
+                    if r >= nref {
+                        this.cabac_overrun = true
+                        r = 0
+                    }
+                }
+                this.fill_ref!(list: l, bx: bx, by: by, w: w, h: h, v: (r & 63) as base.u8)
+            } else {
+                this.fill_ref!(list: l, bx: bx, by: by, w: w, h: h, v: NU)
+            }
+            p += 1
+        }
+        l += 1
+    }
+    l = 0
+    while (l < lists) and (l < 2) {
+        p = 0
+        while (p < np) and (p < 2),
+                inv l < 2,
+        {
+            pred = this.m_pred0
+            if p == 1 {
+                pred = this.m_pred1
+            }
+            bx = 0
+            by = 0
+            w = 4
+            h = 4
+            shape = 0
+            if this.m_part == 1 {
+                by = 2 * (p & 1)
+                h = 2
+                shape = 1 + (p & 1)
+            } else if this.m_part == 2 {
+                bx = 2 * (p & 1)
+                w = 2
+                shape = 3 + (p & 1)
+            }
+            q = (8 * by) + bx
+            if ((pred >> l) & 1) <> 0 {
+                mvp = this.mvpred(list: l, pos: 9 + q, w: w, ref: this.c_ref[(l * 40) + 9 + q] as base.u32, shape: shape)
+                dx = this.decode_mvd!(src: args.src, list: l, pos: 9 + q, comp: 0)
+                ax = this.mvd_abs
+                dy = this.decode_mvd!(src: args.src, list: l, pos: 9 + q, comp: 1)
+                ay = this.mvd_abs
+                mv = this.add_mvd(mvp: mvp, dx: dx, dy: dy)
+                this.fill_mv!(list: l, bx: bx, by: by, w: w, h: h, mv: mv, mvd: (ax | (ay << 8)) as base.u16)
+            } else {
+                this.fill_mv!(list: l, bx: bx, by: by, w: w, h: h, mv: MVZ, mvd: 0)
+            }
+            p += 1
+        }
+        l += 1
+    }
+}
+
+// Parses the motion of a P_8x8 or B_8x8 macroblock whose sub-macroblock
+// types are in m_sub. Direct sub-macroblocks must already be filled.
+pri func decoder.parse_sub_partitions!(src: roslice base.u8) {
+    var lists : base.u32[..= 2]
+    var l : base.u32[..= 2]
+    var i : base.u32[..= 4]
+    var j : base.u32[..= 4]
+    var sub : base.u32[..= 255]
+    var sb : base.u32[..= 12]
+    var pred : base.u32[..= 3]
+    var shape : base.u32[..= 3]
+    var ox : base.u32[..= 2]
+    var oy : base.u32[..= 2]
+    var bx : base.u32[..= 3]
+    var by : base.u32[..= 3]
+    var w : base.u32[..= 4]
+    var h : base.u32[..= 4]
+    var np : base.u32[..= 4]
+    var q : base.u32[..= 27]
+    var nref : base.u32[..= 64]
+    var r : base.u32[..= 255]
+    var mvp : base.u32
+    var dx : base.u32
+    var dy : base.u32
+    var ax : base.u32[..= 127]
+    var ay : base.u32[..= 127]
+    var mv : base.u32
+    var o : base.u32[..= 40]
+
+    lists = 1
+    if this.sh_type == 1 {
+        lists = 2
+    }
+    while (l < lists) and (l < 2) {
+        o = l * 40
+        nref = this.m_nref0
+        if l == 1 {
+            nref = this.m_nref1
+        }
+        i = 0
+        while i < 4,
+                inv l < 2,
+        {
+            sub = this.m_sub[i] as base.u32
+            ox = 2 * (i & 1)
+            oy = 2 * (i >> 1)
+            q = (8 * oy) + ox
+            if this.sh_type == 1 {
+                sb = sub.min(no_more_than: 12)
+                pred = SUB_B_PRED[sb]
+            } else {
+                pred = 1
+            }
+            if pred <> 0 {
+                r = NU as base.u32
+                if ((pred >> l) & 1) <> 0 {
+                    r = 0
+                    if (nref > 1) and (not this.m_ref0) {
+                        r = this.decode_ref_idx!(src: args.src, list: l, pos: 9 + q)
+                        if r >= nref {
+                            this.cabac_overrun = true
+                            r = 0
+                        }
+                    }
+                }
+                this.c_ref[o + 10 + q] = r as base.u8
+                this.c_ref[o + 17 + q] = r as base.u8
+                this.c_ref[o + 18 + q] = r as base.u8
+            }
+            i += 1
+        }
+        l += 1
+    }
+    l = 0
+    while (l < lists) and (l < 2) {
+        o = l * 40
+        i = 0
+        while i < 4,
+                inv l < 2,
+        {
+            sub = this.m_sub[i] as base.u32
+            ox = 2 * (i & 1)
+            oy = 2 * (i >> 1)
+            q = (8 * oy) + ox
+            this.c_ref[o + 9 + q] = this.c_ref[o + 10 + q]
+            if this.sh_type == 1 {
+                sb = sub.min(no_more_than: 12)
+                pred = SUB_B_PRED[sb]
+                shape = SUB_B_SHAPE[sb]
+            } else {
+                pred = 1
+                shape = sub & 3
+            }
+            if pred == 0 {
+                i += 1
+                continue
+            }
+            if ((pred >> l) & 1) == 0 {
+                this.fill_mv!(list: l, bx: ox, by: oy, w: 2, h: 2, mv: MVZ, mvd: 0)
+                i += 1
+                continue
+            }
+            r = this.c_ref[o + 9 + q] as base.u32
+            np = 1
+            if (shape == 1) or (shape == 2) {
+                np = 2
+            } else if shape == 3 {
+                np = 4
+            }
+            j = 0
+            while (j < np) and (j < 4),
+                    inv l < 2,
+                    inv i < 4,
+            {
+                bx = ox
+                by = oy
+                w = 2
+                h = 2
+                if shape == 1 {
+                    by = oy + (j & 1)
+                    h = 1
+                } else if shape == 2 {
+                    bx = ox + (j & 1)
+                    w = 1
+                } else if shape == 3 {
+                    bx = ox + (j & 1)
+                    by = oy + ((j >> 1) & 1)
+                    w = 1
+                    h = 1
+                }
+                q = (8 * by) + bx
+                mvp = this.mvpred(list: l, pos: 9 + q, w: w, ref: r, shape: 0)
+                dx = this.decode_mvd!(src: args.src, list: l, pos: 9 + q, comp: 0)
+                ax = this.mvd_abs
+                dy = this.decode_mvd!(src: args.src, list: l, pos: 9 + q, comp: 1)
+                ay = this.mvd_abs
+                mv = this.add_mvd(mvp: mvp, dx: dx, dy: dy)
+                this.fill_mv!(list: l, bx: bx, by: by, w: w, h: h, mv: mv, mvd: (ax | (ay << 8)) as base.u16)
+                j += 1
+            }
+            i += 1
+        }
+        l += 1
+    }
+}
+
+// Saves the current macroblock's motion for neighbours, deblocking and,
+// when the picture is a reference, for later co-located use.
+pri func decoder.store_motion!(motion: slice base.u8) {
+    var cur : base.u32[..= 1024]
+    var l : base.u32[..= 2]
+    var k : base.u32[..= 16]
+    var p : base.u32[..= 36]
+    var b8 : base.u32[..= 4]
+    var r : base.u32[..= 255]
+    var intra : base.bool
+    var base_off : base.u64
+    var m : slice base.u8
+    var v : base.u32
+
+    cur = this.idx_cur
+    intra = (this.m_flags & F_INTRA) <> 0
+    while l < 2 {
+        if (l == 1) and (this.sh_type <> 1) {
+            intra = true
+        }
+        b8 = 0
+        while b8 < 4,
+                inv l < 2,
+        {
+            r = 0xFF
+            if not intra {
+                p = 9 + (16 * (b8 >> 1)) + (2 * (b8 & 1))
+                r = this.c_ref[(l * 40) + p] as base.u32
+            }
+            this.mi_ref[(cur * 8) + (l * 4) + b8] = r as base.u8
+            if this.m_field and (r < 64) {
+                // MBAFF field macroblocks: the field of frame r / 2 with
+                // the current parity for even r.
+                this.mi_refslot[(cur * 8) + (l * 4) + b8] = (this.ref_slot[(l * 32) + (r >> 1)] & 63) |
+                        ((((r & 1) ^ this.m_bot) << 6) as base.u8)
+            } else if r < 32 {
+                this.mi_refslot[(cur * 8) + (l * 4) + b8] = this.ref_slot[(l * 32) + r]
+            } else {
+                this.mi_refslot[(cur * 8) + (l * 4) + b8] = 0xFF
+            }
+            b8 += 1
+        }
+        k = 0
+        while k < 16,
+                inv l < 2,
+        {
+            if intra {
+                this.mi_mv[(cur * 32) + (l * 16) + k] = MVZ
+                this.mi_mvd[(cur * 32) + (l * 16) + k] = 0
+            } else {
+                p = 9 + (8 * (k >> 2)) + (k & 3)
+                this.mi_mv[(cur * 32) + (l * 16) + k] = this.c_mv[(l * 40) + p]
+                this.mi_mvd[(cur * 32) + (l * 16) + k] = this.c_mvd[(l * 40) + p]
+            }
+            k += 1
+        }
+        l += 1
+    }
+    if not this.write_motion {
+        return nothing
+    }
+    v = this.mb_addr
+    if this.sh_mbaff {
+        v = (this.mb_y * this.pic_wmbs) + this.mb_x
+    }
+    base_off = ((this.cur_slot as base.u64) * (this.frame_mbs as base.u64) * 144) +
+            (((this.motion_base as base.u64) + (v as base.u64)) * 144)
+    if base_off > args.motion.length() {
+        return nothing
+    }
+    m = args.motion[base_off ..]
+    if m.length() < 144 {
+        return nothing
+    }
+    // Bit 0: Intra. Bit 1: an MBAFF field macroblock.
+    m[0] = (this.m_flags & 1) as base.u8
+    if this.m_field {
+        m[0] = ((this.m_flags & 1) | 2) as base.u8
+    }
+    // References of field pictures and MBAFF field macroblocks are fields:
+    // m[10] is 2 and bit k of m[9] the parity of entry k.
+    m[9] = 0
+    m[10] = 0
+    if this.pic_field or this.m_field {
+        m[10] = 2
+    }
+    k = 0
+    while k < 8,
+            inv m.length() >= 144,
+    {
+        // 0xFF when the list is unused, else the arena slot of the
+        // reference, with COL_IDX0 when its ref_idx is 0.
+        r = this.mi_ref[(cur * 8) + k] as base.u32
+        if r < 64 {
+            v = this.mi_refslot[(cur * 8) + k] as base.u32
+            if this.pic_field or this.m_field {
+                m[9] |= (((v >> 6) & 1) << k) as base.u8
+            }
+            v &= 63
+            if r == 0 {
+                v |= COL_IDX0
+            }
+            m[1 + k] = (v & 0x7F) as base.u8
+        } else {
+            m[1 + k] = 0xFF
+        }
+        k += 1
+    }
+    k = 0
+    while k < 16,
+            inv m.length() >= 144,
+    {
+        v = this.mi_mv[(cur * 32) + k]
+        m[16 + (4 * k)] = (v & 0xFF) as base.u8
+        m[17 + (4 * k)] = ((v >> 8) & 0xFF) as base.u8
+        m[18 + (4 * k)] = ((v >> 16) & 0xFF) as base.u8
+        m[19 + (4 * k)] = (v >> 24) as base.u8
+        v = this.mi_mv[(cur * 32) + 16 + k]
+        m[80 + (4 * k)] = (v & 0xFF) as base.u8
+        m[81 + (4 * k)] = ((v >> 8) & 0xFF) as base.u8
+        m[82 + (4 * k)] = ((v >> 16) & 0xFF) as base.u8
+        m[83 + (4 * k)] = (v >> 24) as base.u8
+        k += 1
+    }
+}

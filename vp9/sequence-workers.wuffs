@@ -1,0 +1,389 @@
+// Experimental one-row tile workers. The caller owns buffer lifetimes and
+// synchronizes between prepare, tile reconstruction and finish.
+
+pub func lossy_decoder.tile_count() base.u32 {
+    var columns : base.u32
+    columns = this.header.tile_cols_log2()
+    if (this.tile_frame_phase == 0) or (columns > 6) {
+        return 0
+    }
+    return (1 as base.u32) << columns
+}
+
+pri func lossy_decoder.expected_tile_mask() base.u64 {
+    var count : base.u32
+    count = this.tile_count()
+    if count >= 64 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return (((1 as base.u64) << count) ~mod- 1)
+}
+
+pri func lossy_decoder.check_tile_buffers(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var pixels : base.u64
+
+    pixels = this.pixelbuf_len()
+    if (args.src.length() <> this.tile_input_len) or (pixels > args.dst.length()) or
+            (this.workbuf_len() > args.workbuf.length()) {
+        return base."#bad argument"
+    }
+    if (this.header.inter_frame() <> 0) and ((this.reference_pixelbuf_len(index: 0) > args.reference.length()) or
+            (this.reference_pixelbuf_len(index: 1) > args.golden.length()) or
+            (this.reference_pixelbuf_len(index: 2) > args.altref.length())) {
+        return base."#bad argument"
+    }
+    return ok
+}
+
+// After successful config, prepare the same packet and all buffers that
+// will be passed to each worker. The references may alias each other. Src,
+// dst and workbuf must each be disjoint from one another and the references.
+// Keyframes ignore the reference slices. Preparation clears the current modes
+// and above contexts while preserving the previous motion-vector bank.
+pub func lossy_decoder.prepare_frame_tiles!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var modes  : slice base.u8
+    var cells  : base.u64
+    var i      : base.u64
+
+    if (this.tile_frame_phase <> 1) or (this.tile_count() == 0) {
+        return base."#bad call sequence"
+    }
+    status = this.check_tile_buffers(src: args.src, reference: args.reference, golden: args.golden,
+            altref: args.altref, dst: args.dst, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    if this.header.inter_frame() <> 0 {
+        cells = this.motion_map_base()
+        if cells > args.workbuf.length() {
+            return base."#bad argument"
+        }
+        modes = args.workbuf[.. cells]
+        while i < modes.length() {
+            modes[i] = 0
+            i ~sat+= 1
+        }
+    }
+    this.reset_above!()
+    this.row_parse_active = false
+    this.tile_complete_mask = 0
+    this.tile_frame_phase = 2
+    return ok
+}
+
+// A prepared receiver may be copied before any tile runs. Each copy owns
+// its Boolean decoder, contexts and branch counts. Assign every tile index
+// exactly once across all copies and the owner. Pass the original buffers
+// without moving them. Each tile writes its columns and reads only its own
+// reconstructed pixels and current map cells. All previous-map cells and
+// reference pixels remain read-only until finish.
+pub func lossy_decoder.decode_frame_tile!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8,
+        index: base.u32) base.status {
+    var status : base.status
+    var bit    : base.u64
+    var length : base.u64
+
+    if this.tile_frame_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    if (args.index >= 64) or (args.index >= this.tile_count()) {
+        return base."#bad argument"
+    }
+    bit = (1 as base.u64) << args.index
+    if (this.tile_complete_mask & bit) <> 0 {
+        return base."#bad call sequence"
+    }
+    status = this.check_tile_buffers(src: args.src, reference: args.reference, golden: args.golden,
+            altref: args.altref, dst: args.dst, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    length = this.workbuf_len()
+    if length > args.workbuf.length() {
+        return base."#bad argument"
+    }
+    status = this.decode_tile_index!(src: args.src, reference: args.reference, golden: args.golden,
+            altref: args.altref, dst: args.dst, map: args.workbuf[.. length], index: args.index)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_complete_mask |= bit
+    return ok
+}
+
+// The result is opaque and belongs to this prepared frame. It contains the
+// worker's completed-tile mask and, when needed, its cumulative counts.
+pub func lossy_decoder.tile_result_len() base.u64 {
+    return 8 + this.worker_counts_len()
+}
+
+pub func lossy_decoder.export_frame_tiles!(dst: slice base.u8) base.status {
+    var status : base.status
+    if this.tile_frame_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    if (args.dst.length() < 8) or (args.dst.length() <> this.tile_result_len()) {
+        return base."#bad argument"
+    }
+    args.dst[.. 8].poke_u64le!(a: this.tile_complete_mask)
+    if args.dst.length() < 8 {
+        return base."#bad argument"
+    }
+    status = this.export_worker_counts!(dst: args.dst[8 ..])
+    return status
+}
+
+// Join the workers before merging their results. Merge each worker once,
+// into the original prepared receiver. A result cannot repeat tiles that
+// the receiver already decoded or merged.
+pub func lossy_decoder.merge_frame_tiles!(src: roslice base.u8) base.status {
+    var mask   : base.u64
+    var status : base.status
+    if this.tile_frame_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    if (args.src.length() < 8) or (args.src.length() <> this.tile_result_len()) {
+        return base."#bad argument"
+    }
+    mask = args.src.peek_u64le()
+    if (mask == 0) or ((mask & this.expected_tile_mask()) <> mask) or ((mask & this.tile_complete_mask) <> 0) {
+        return base."#bad call sequence"
+    }
+    status = this.merge_worker_counts!(src: args.src[8 ..])
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_complete_mask |= mask
+    return ok
+}
+
+// Only the owner applies the ordered loop filter and commits the entropy
+// and motion state. Call once after every tile succeeds and all workers join.
+pub func lossy_decoder.finish_frame_tiles!(dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    if (this.tile_frame_phase <> 2) or (this.tile_complete_mask <> this.expected_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    status = this.filter_frame_planes!(dst: args.dst, workbuf: args.workbuf, planes: 7,
+            top_begin: 0, top_end: 1024, left_begin: 0, left_end: 1024)
+    if not status.is_ok() {
+        return status
+    }
+    this.commit_tiled_frame!()
+    return ok
+}
+
+// After all tile workers join, the three plane filters can use independent
+// copies of the owner. Each receives the same original picture and maps.
+pub func lossy_decoder.prepare_frame_filter!(dst: slice base.u8, workbuf: roslice base.u8) base.status {
+    if (this.tile_frame_phase <> 2) or (this.tile_complete_mask <> this.expected_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    if (this.pixelbuf_len() > args.dst.length()) or (this.workbuf_len() > args.workbuf.length()) {
+        return base."#bad argument"
+    }
+    this.tile_filter_mask = 0
+    this.tile_frame_phase = 3
+    return ok
+}
+
+pub func lossy_decoder.filter_frame_plane!(dst: slice base.u8, workbuf: roslice base.u8, index: base.u32) base.status {
+    var bit    : base.u32[..= 4]
+    var status : base.status
+
+    if this.tile_frame_phase <> 3 {
+        return base."#bad call sequence"
+    }
+    if args.index > 2 {
+        return base."#bad argument"
+    }
+    bit = (1 as base.u32) << args.index
+    if (this.tile_filter_mask & bit) <> 0 {
+        return base."#bad call sequence"
+    }
+    status = this.filter_frame_planes!(dst: args.dst, workbuf: args.workbuf, planes: bit,
+            top_begin: 0, top_end: 1024, left_begin: 0, left_end: 1024)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_filter_mask |= bit
+    return ok
+}
+
+// Filter whole superblocks [sb_col_begin, sb_col_end) of one superblock row
+// in the selected planes, as libvpx's row-based loop filter does. Callers
+// that split a frame must keep libvpx's lf_sync order: superblock (r, c)
+// after (r, c - 1) and after (r - 1, c + 1), or after all of row r - 1 at
+// its end. Reconstruction must have finished rows r - 1, r and r + 1, since
+// row r + 1 predicts from unfiltered pixels of row r. Any phase after tile
+// preparation works; finish_frame_filter then accepts all three planes.
+pub func lossy_decoder.filter_frame_superblocks!(dst: slice base.u8, workbuf: roslice base.u8,
+        sb_row: base.u32, sb_col_begin: base.u32, sb_col_end: base.u32, planes: base.u32) base.status {
+    var row    : base.u32[..= 127]
+    var begin  : base.u32[..= 127]
+    var end    : base.u32[..= 128]
+    var planes : base.u32[..= 7]
+    var status : base.status
+
+    if (this.tile_frame_phase <> 2) and (this.tile_frame_phase <> 3) {
+        return base."#bad call sequence"
+    }
+    if (args.sb_row >= 128) or (args.sb_col_begin >= args.sb_col_end) or (args.sb_col_end > 128) or
+            (args.planes == 0) or (args.planes > 7) {
+        return base."#bad argument"
+    }
+    row = args.sb_row & 127
+    begin = args.sb_col_begin & 127
+    end = args.sb_col_end.min(no_more_than: 128)
+    planes = args.planes & 7
+    status = this.filter_frame_planes!(dst: args.dst, workbuf: args.workbuf, planes: planes,
+            top_begin: row * 8, top_end: (row * 8) + 8, left_begin: begin * 8, left_end: end * 8)
+    return status
+}
+
+pub func lossy_decoder.filtered_plane_mask() base.u32 {
+    if this.tile_frame_phase <> 3 {
+        return 0
+    }
+    return this.tile_filter_mask
+}
+
+// Merge the joined workers' disjoint plane bits into the owner exactly once.
+pub func lossy_decoder.finish_frame_filter!(other_plane_mask: base.u32) base.status {
+    if this.tile_frame_phase <> 3 {
+        return base."#bad call sequence"
+    }
+    if ((args.other_plane_mask & this.tile_filter_mask) <> 0) or
+            ((args.other_plane_mask | this.tile_filter_mask) <> 7) {
+        return base."#bad call sequence"
+    }
+    this.commit_tiled_frame!()
+    return ok
+}
+
+pri func lossy_decoder.commit_tiled_frame!() {
+    if this.header.inter_frame() <> 0 {
+        this.commit_motion_map!()
+    }
+    this.commit_segmentation!()
+    this.header.commit_context!()
+    this.tile_frame_phase = 0
+}
+
+pri func lossy_decoder.filter_frame_planes!(dst: slice base.u8, workbuf: roslice base.u8,
+        planes: base.u32[..= 7], top_begin: base.u32[..= 1024], top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024], left_end: base.u32[..= 1024]) base.status {
+    var status      : base.status
+    var length      : base.u64
+    var map         : roslice base.u8
+    var segments    : roslice base.u8
+    var intra_delta : base.i32
+    var offset      : base.u64
+    var i           : base.u32
+
+    length = this.workbuf_len()
+    if (this.pixelbuf_len() > args.dst.length()) or (length > args.workbuf.length()) {
+        return base."#bad argument"
+    }
+    map = args.workbuf[.. length]
+    segments = map[.. 0]
+    if this.header.seg_enabled <> 0 {
+        offset = this.segment_map_offset(bank: this.seg_last_bank ^ 1)
+        if (offset > map.length()) or ((offset ~sat+ this.motion_map_base()) > map.length()) {
+            return base."#bad argument"
+        }
+        segments = map[offset ..]
+        while i < 8 {
+            this.filter.seg_levels[i] = this.header.segment_filter_level(segment: i)
+            i += 1
+        }
+    }
+    if this.header.filter_level() <> 0 {
+        if this.header.inter_frame() <> 0 {
+            status = this.filter_inter_tiles!(dst: args.dst, map: map, segments: segments, planes: args.planes,
+                    top_begin: args.top_begin, top_end: args.top_end,
+                    left_begin: args.left_begin, left_end: args.left_end)
+        } else {
+            if this.header.filter_delta_enabled() <> 0 {
+                intra_delta = this.header.filter_ref_delta(index: 0)
+            }
+            status = this.filter.apply!(dst: args.dst, map: map, segments: segments,
+                    stride: this.row_stride, storage_height: this.padded_height, mi_cols: this.mi_cols, mi_rows: this.mi_rows,
+                    level: this.header.filter_level(), sharpness: this.header.filter_sharpness(),
+                    intra_delta: intra_delta, planes: args.planes,
+                    top_begin: args.top_begin, top_end: args.top_end,
+                    left_begin: args.left_begin, left_end: args.left_end)
+        }
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func lossy_decoder.filter_inter_tiles!(dst: slice base.u8, map: roslice base.u8, segments: roslice base.u8, planes: base.u32[..= 7],
+        top_begin: base.u32[..= 1024], top_end: base.u32[..= 1024],
+        left_begin: base.u32[..= 1024], left_end: base.u32[..= 1024]) base.status {
+    var filter_base  : base.u64
+    var cells        : base.u64
+    var last_delta   : base.i32
+    var golden_delta : base.i32
+    var altref_delta : base.i32
+    var intra_delta  : base.i32
+    var mode_delta0  : base.i32
+    var mode_delta1  : base.i32
+    var status       : base.status
+
+    filter_base = this.motion_filter_offset()
+    cells = this.motion_map_base()
+    if (cells > args.map.length()) or (filter_base > args.map.length()) {
+        return base."#bad argument"
+    }
+    if this.header.filter_delta_enabled() <> 0 {
+        intra_delta = this.header.filter_ref_delta(index: 0)
+        last_delta = this.header.filter_ref_delta(index: 1)
+        golden_delta = this.header.filter_ref_delta(index: 2)
+        altref_delta = this.header.filter_ref_delta(index: 3)
+        mode_delta0 = this.header.filter_mode_delta(index: 0)
+        mode_delta1 = this.header.filter_mode_delta(index: 1)
+    }
+    status = this.filter.apply_inter!(dst: args.dst, map: args.map[filter_base ..], modes: args.map[.. cells], segments: args.segments,
+            stride: this.row_stride, storage_height: this.padded_height, mi_cols: this.mi_cols, mi_rows: this.mi_rows,
+            level: this.header.filter_level(), sharpness: this.header.filter_sharpness(),
+            intra_delta: intra_delta, last_delta: last_delta, golden_delta: golden_delta, altref_delta: altref_delta,
+            mode_delta0: mode_delta0, mode_delta1: mode_delta1, planes: args.planes,
+            top_begin: args.top_begin, top_end: args.top_end,
+            left_begin: args.left_begin, left_end: args.left_end)
+    return status
+}
+
+// Reconstruct one successfully configured picture without parsing its header
+// again. Supply the same complete coded frame used during configuration.
+pub func lossy_decoder.decode_prepared_frame!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var i      : base.u32
+    var count  : base.u32
+    var status : base.status
+
+    status = this.prepare_frame_tiles!(src: args.src, reference: args.reference, golden: args.golden,
+            altref: args.altref, dst: args.dst, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    count = this.tile_count()
+    while (i < count) and (i < 64) {
+        status = this.decode_frame_tile!(src: args.src, reference: args.reference, golden: args.golden,
+                altref: args.altref, dst: args.dst, workbuf: args.workbuf, index: i)
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    status = this.finish_frame_tiles!(dst: args.dst, workbuf: args.workbuf)
+    return status
+}

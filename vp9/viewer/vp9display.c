@@ -1,0 +1,130 @@
+#define WIN32_LEAN_AND_MEAN
+#include "vp9display.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <wchar.h>
+
+static struct vp9_display_rate query_monitor(const wchar_t* name) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    UINT32 path_count = 0, mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) ||
+        !path_count || !mode_count) break;
+    DISPLAYCONFIG_PATH_INFO* paths = calloc(path_count, sizeof *paths);
+    DISPLAYCONFIG_MODE_INFO* modes = calloc(mode_count, sizeof *modes);
+    LONG status = paths && modes ?
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL) :
+        ERROR_NOT_ENOUGH_MEMORY;
+    struct vp9_display_rate result = {0};
+    for (UINT32 i = 0; status == ERROR_SUCCESS && i < path_count; ++i) {
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {0};
+      source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      source.header.size = sizeof source;
+      source.header.adapterId = paths[i].sourceInfo.adapterId;
+      source.header.id = paths[i].sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&source.header) || wcscmp(name, source.viewGdiDeviceName))
+        continue;
+      DISPLAYCONFIG_RATIONAL rate = paths[i].targetInfo.refreshRate;
+      if (!rate.Numerator || !rate.Denominator) continue;
+      if (result.numerator && (uint64_t)result.numerator * rate.Denominator !=
+                                  (uint64_t)rate.Numerator * result.denominator) {
+        // A cloned desktop can drive displays at different rates.
+        result = (struct vp9_display_rate){0};
+        status = ERROR_NOT_SUPPORTED;
+        break;
+      }
+      result = (struct vp9_display_rate){rate.Numerator, rate.Denominator, true};
+    }
+    free(paths);
+    free(modes);
+    if (status != ERROR_INSUFFICIENT_BUFFER) return result;
+  }
+  return (struct vp9_display_rate){0};
+}
+
+struct vp9_display_rate vp9_monitor_rate(HMONITOR monitor) {
+  MONITORINFOEXW info = {.cbSize = sizeof info};
+  if (!monitor || !GetMonitorInfoW(monitor, (MONITORINFO*)&info))
+    return (struct vp9_display_rate){0};
+  struct vp9_display_rate rate = query_monitor(info.szDevice);
+  if (rate.numerator) return rate;
+  DEVMODEW mode = {.dmSize = sizeof mode};
+  if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+      mode.dmDisplayFrequency > 1)
+    return (struct vp9_display_rate){mode.dmDisplayFrequency, 1, false};
+  return rate;
+}
+
+double vp9_next_refresh_within(struct vp9_display_rate rate, double now, double last_sync,
+                               double max_age) {
+  if (!rate.rational || !rate.numerator || !rate.denominator || last_sync <= 0 || last_sync > now) {
+    return now;
+  }
+  double period = (double)rate.denominator / rate.numerator;
+  double elapsed = now - last_sync;
+  if (elapsed >= max_age) return now;
+  return last_sync + (floor(elapsed / period) + 1) * period;
+}
+
+double vp9_next_refresh(struct vp9_display_rate rate, double now, double last_sync) {
+  // Use recent DXGI phase. A stopped or occluded output can report an old anchor.
+  double period = rate.numerator ? (double)rate.denominator / rate.numerator : 0;
+  return vp9_next_refresh_within(rate, now, last_sync, 3 * period);
+}
+
+unsigned vp9_fractional_cadence(const struct video_index* index,
+                                 const struct vp9_video_timing* timing) {
+  if (!index || timing->count < 2) return 0;
+  static const unsigned candidates[] = {24, 30, 48, 60, 120};
+  int64_t last, end;
+  if (!video_index_frame_interval(index, timing->count - 1, &last, &end) ||
+      last <= timing->first_pts_ns) return 0;
+  uint64_t span = (uint64_t)last - (uint64_t)timing->first_pts_ns;
+  unsigned nominal = 0;
+  for (unsigned i = 0; i < sizeof candidates / sizeof *candidates; ++i) {
+    unsigned rate = candidates[i];
+    double regular = (double)(timing->count - 1) * 1e9 / rate;
+    // Allow millisecond timestamp rounding. Leave ambiguous short clips at
+    // source speed, including any clip that also fits the integer rate.
+    if (fabs((double)span - regular * 1.001) <= 1100000 &&
+        fabs((double)span - regular) > 1100000) {
+      nominal = rate;
+      break;
+    }
+  }
+  if (!nominal) return 0;
+  for (uint64_t frame = 1; frame < timing->count - 1; ++frame) {
+    int64_t pts, next;
+    if (!video_index_frame_interval(index, frame, &pts, &next) ||
+        pts <= timing->first_pts_ns || next <= pts ||
+        fabs((double)((uint64_t)pts - (uint64_t)timing->first_pts_ns) -
+             (double)frame * (1001000000.0 / nominal)) > 1100000) return 0;
+  }
+  return nominal;
+}
+
+bool vp9_display_matches_integer(struct vp9_display_rate rate, unsigned frames_per_second) {
+  if (!rate.rational || !rate.numerator || !rate.denominator || !frames_per_second) return false;
+  uint64_t unit = (uint64_t)rate.denominator * frames_per_second;
+  const uint64_t display = rate.numerator;
+  // Allow whole repeats and 3:2 presentation of 24 at 60. Fractional display
+  // modes keep their native rate. Do not infer this option from integer DEVMODE.
+  return display % unit == 0 || (frames_per_second == 24 && display * 2 == unit * 5);
+}
+
+bool vp9_above_display_rate(const struct video_index* index, uint64_t count,
+                            uint64_t frame, struct vp9_display_rate rate, unsigned audio_rate) {
+  if (!index || count < 2 || frame >= count || !rate.numerator || !rate.denominator)
+    return false;
+  uint64_t left = frame >= 4 ? frame - 4 : 0;
+  uint64_t right = count - 1 - left > 8 ? left + 8 : count - 1;
+  int64_t first, last, ignored;
+  if (!video_index_frame_interval(index, left, &first, &ignored) ||
+      !video_index_frame_interval(index, right, &last, &ignored) || last <= first)
+    return false;
+  double display = (double)rate.numerator / rate.denominator;
+  double expected = (double)(right - left) * 1e9 * audio_rate / 48000 / display;
+  // A millisecond of endpoint rounding can dominate a short PTS span on
+  // high-refresh displays. Keep near-native cadence on its media clock.
+  return expected - (double)((uint64_t)last - (uint64_t)first) > fmax(1100000, expected * 0.01);
+}

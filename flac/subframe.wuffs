@@ -1,0 +1,258 @@
+// RFC 9639 §§9.2.3–9.2.7. Widen to 64 bits before prediction. Even a
+// 33-bit stereo side signal and 32 signed 15-bit LPC coefficients can
+// produce a dot product of at most 2^51 magnitude.
+pri func decoder.subframe!(src: roslice base.u8, dst: slice base.u8,
+                           width: base.u32[1 ..= 33]) base.status {
+    var raw : base.u64
+    var code : base.u32
+    var wasted : base.u64
+    var bits : base.u32[..= 33]
+    var order : base.u32[..= 32]
+    var precision : base.u32[..= 15]
+    var shift : base.u32[..= 15]
+    var kind : base.u32
+    var sample : base.u64
+    var i : base.u64
+    var result : base.status
+    raw = this.bits.read!(src: args.src, width: 8)
+    code = (raw & 255) as base.u32
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if code >= 128 {
+        return "#invalid FLAC data"
+    }
+    kind = (code >> 1) & 63
+    if (code & 1) <> 0 {
+        raw = this.bits.unary!(src: args.src)
+        wasted = raw ~sat+ 1
+        if this.bits.short <> 0 {
+            return "#truncated FLAC data"
+        }
+        if wasted >= (args.width as base.u64) {
+            return "#invalid FLAC data"
+        }
+    }
+    bits = args.width
+    if wasted <> 0 {
+        // The narrow mask below expresses the bound independently of the
+        // bit offset. Reject a zero width before any signed sample read.
+        code = (args.width ~mod- ((wasted & 63) as base.u32)) & 63
+        if (code < 1) or (code > 33) {
+            return "#invalid FLAC data"
+        }
+        bits = code
+    }
+    if bits == 0 {
+        return "#invalid FLAC data"
+    }
+    if kind == 0 {
+        sample = this.bits.signed!(src: args.src, width: bits)
+        while i < (args.dst.length() >> 3) {
+            this.put_sample!(dst: args.dst, index: i, value: sample)
+            i ~sat+= 1
+        }
+    } else if kind == 1 {
+        while (i < (args.dst.length() >> 3)) and (this.bits.short == 0) {
+            sample = this.bits.signed!(src: args.src, width: bits)
+            this.put_sample!(dst: args.dst, index: i, value: sample)
+            i ~sat+= 1
+        }
+    } else {
+        if (kind >= 8) and (kind <= 12) {
+            order = ((kind ~mod- 8) & 7)
+            result = this.fixed!(order: order)
+            if not result.is_ok() {
+                return result
+            }
+        } else if kind >= 32 {
+            code = (kind ~mod- 31) & 63
+            if code > 32 {
+                return "#invalid FLAC data"
+            }
+            order = code
+        } else {
+            return "#invalid FLAC data"
+        }
+        if (args.dst.length() >> 3) <= (order as base.u64) {
+            return "#invalid FLAC data"
+        }
+        while (i < (order as base.u64)) and (i < (args.dst.length() >> 3)) {
+            sample = this.bits.signed!(src: args.src, width: bits)
+            this.put_sample!(dst: args.dst, index: i, value: sample)
+            i ~sat+= 1
+        }
+        if kind >= 32 {
+            raw = this.bits.read!(src: args.src, width: 4)
+            code = ((raw & 15) as base.u32) + 1
+            if code > 15 {
+                return "#invalid FLAC data"
+            }
+            precision = code
+            raw = this.bits.read!(src: args.src, width: 5)
+            code = (raw & 31) as base.u32
+            if code > 15 {
+                return "#invalid FLAC data"
+            }
+            shift = code
+            i = 0
+            while (i < (order as base.u64)) and (i < 32) {
+                this.coeffs[i] = this.bits.signed!(src: args.src, width: precision)
+                i ~sat+= 1
+            }
+        }
+        if this.bits.short <> 0 {
+            return "#truncated FLAC data"
+        }
+        if bits == 0 {
+            return "#invalid FLAC data"
+        }
+        result = this.residual!(src: args.src, dst: args.dst, order: order, shift: shift, width: bits)
+        if not result.is_ok() {
+            return result
+        }
+    }
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if wasted <> 0 {
+        sample = (1 as base.u64) << ((wasted & 63) as base.u32)
+        i = 0
+        while i < (args.dst.length() >> 3) {
+            this.put_sample!(dst: args.dst, index: i,
+                    value: this.get_sample(src: args.dst, index: i) ~mod* sample)
+            i ~sat+= 1
+        }
+    }
+    return ok
+}
+
+pri func decoder.fixed!(order: base.u32[..= 32]) base.status {
+    if args.order == 0 {
+        return ok
+    }
+    if args.order == 1 {
+        this.coeffs[0] = 1
+    } else if args.order == 2 {
+        this.coeffs[0] = 2
+        this.coeffs[1] = 0xFFFF_FFFF_FFFF_FFFF
+    } else if args.order == 3 {
+        this.coeffs[0] = 3
+        this.coeffs[1] = 0xFFFF_FFFF_FFFF_FFFD
+        this.coeffs[2] = 1
+    } else if args.order == 4 {
+        this.coeffs[0] = 4
+        this.coeffs[1] = 0xFFFF_FFFF_FFFF_FFFA
+        this.coeffs[2] = 4
+        this.coeffs[3] = 0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        return "#invalid FLAC data"
+    }
+    return ok
+}
+
+pri func decoder.residual!(src: roslice base.u8, dst: slice base.u8, order: base.u32[..= 32],
+                           shift: base.u32[..= 15], width: base.u32[1 ..= 33]) base.status {
+    var raw : base.u64
+    var method : base.u64
+    var partition_order : base.u32[..= 15]
+    var partition_size : base.u64
+    var parameter_width : base.u32[..= 5]
+    var escape : base.u64
+    var parameter : base.u32[..= 31]
+    var raw_width : base.u32[..= 31]
+    var i : base.u64
+    var end : base.u64
+    var first : base.u64
+    var at : base.u64[..= 31]
+    var k : base.u64
+    var prediction : base.u64
+    var value : base.u64
+    var folded : base.u64
+    var util : base.utility
+
+    method = this.bits.read!(src: args.src, width: 2)
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    if method > 1 {
+        return "#invalid FLAC data"
+    }
+    parameter_width = 4 + ((method & 1) as base.u32)
+    escape = ((1 as base.u64) << parameter_width) - 1
+    raw = this.bits.read!(src: args.src, width: 4)
+    partition_order = (raw & 15) as base.u32
+    partition_size = (args.dst.length() >> 3) >> partition_order
+    // RFC 9639 section 9.2.7 requires each partition to be longer than the
+    // predictor order. FFmpeg's encoder writes an empty first partition
+    // when they are equal (forced order 32 with 1,024-sample blocks), and
+    // FFmpeg's decoder, like libFLAC's, takes it.
+    if (partition_size < (args.order as base.u64)) or
+            ((partition_size ~mod* ((1 as base.u64) << partition_order)) <> (args.dst.length() >> 3)) {
+        return "#invalid FLAC data"
+    }
+    i = 0
+    while (i < (args.order as base.u64)) and (i < (args.dst.length() >> 3)) {
+        value = this.get_sample(src: args.dst, index: i)
+        this.history[i & 31] = value
+        this.history[(i & 31) + 32] = value
+        this.reversed[31 - (i & 31)] = this.coeffs[i & 31]
+        i ~mod+= 1
+    }
+    first = 32 - (args.order as base.u64)
+    i = args.order as base.u64
+    end = partition_size
+    while (i < (args.dst.length() >> 3)) and (this.bits.short == 0) {
+        raw = this.bits.read!(src: args.src, width: parameter_width)
+        parameter = (raw & 31) as base.u32
+        if (parameter as base.u64) == escape {
+            raw = this.bits.read!(src: args.src, width: 5)
+            raw_width = (raw & 31) as base.u32
+        }
+        while (i < end) and (i < (args.dst.length() >> 3)) and (this.bits.short == 0) {
+            if (parameter as base.u64) == escape {
+                value = this.bits.signed!(src: args.src, width: raw_width)
+            } else {
+                folded = this.bits.rice!(src: args.src, parameter: parameter)
+                if this.bits.short <> 0 {
+                    return "#truncated FLAC data"
+                }
+                if folded > 0xFFFF_FFFE {
+                    return "#invalid FLAC data"
+                }
+                value = folded >> 1
+                if (folded & 1) <> 0 {
+                    value ^= 0xFFFF_FFFF_FFFF_FFFF
+                }
+            }
+            if this.bits.short <> 0 {
+                return "#truncated FLAC data"
+            }
+            // The samples before i are in history: the order warm-up
+            // samples first, then each predicted one.
+            prediction = 0
+            at = i & 31
+            k = first
+            while k < 32 {
+                prediction ~mod+= this.history[at + k] ~mod* this.reversed[k]
+                k += 1
+            }
+            value ~mod+= util.sign_extend_rshift_u64(a: prediction, n: args.shift)
+            if not this.sample_fits(value: value, width: args.width) {
+                return "#invalid FLAC data"
+            }
+            if i >= (args.dst.length() >> 3) {
+                return "#invalid FLAC data"
+            }
+            this.put_sample!(dst: args.dst, index: i, value: value)
+            this.history[i & 31] = value
+            this.history[(i & 31) + 32] = value
+            i ~sat+= 1
+        }
+        end ~sat+= partition_size
+    }
+    if this.bits.short <> 0 {
+        return "#truncated FLAC data"
+    }
+    return ok
+}

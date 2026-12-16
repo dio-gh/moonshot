@@ -1,0 +1,306 @@
+// VP9 v0.7 section 8.8.3, based on libvpx v1.15.2 vpx_dsp/loopfilter.c.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+// Eight-lane VP9 deblocking for x86 SSE4.2. The tap order is
+// p7 .. p0, q0 .. q7; short windows use just indices 4 .. 11.
+
+pri func lossy_filter.filter_window_x86_sse42!(dst: slice base.u8, step: base.u32[..= 8192],
+        run_step: base.u32[..= 8192], count: base.u32[..= 16]) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var status    : base.status
+    var window    : base.u32[..= 16]
+    var vertical  : base.bool
+    var first     : base.u32[..= 4]
+    var limit     : base.u32[..= 16]
+    var i         : base.u32
+    var j         : base.u32
+    var index     : base.u32
+    var packed    : array[16] base.u64
+    var samples   : array[16] base.x86_m128i
+    var output    : array[16] base.x86_m128i
+    var util      : base.x86_sse42_utility
+    var zero      : base.x86_m128i
+    var one       : base.x86_m128i
+    var four      : base.x86_m128i
+    var bias      : base.x86_m128i
+    var cap       : base.x86_m128i
+    var p1        : base.x86_m128i
+    var p0        : base.x86_m128i
+    var q0        : base.x86_m128i
+    var q1        : base.x86_m128i
+    var inner     : base.x86_m128i
+    var gradients : base.x86_m128i
+    var edge      : base.x86_m128i
+    var delta     : base.x86_m128i
+    var threshold : base.x86_m128i
+    var mask      : base.x86_m128i
+    var nonhev    : base.x86_m128i
+    var flat8     : base.x86_m128i
+    var flat16    : base.x86_m128i
+    var a         : base.x86_m128i
+    var b         : base.x86_m128i
+    var c         : base.x86_m128i
+    var sum       : base.x86_m128i
+    var value     : base.x86_m128i
+    var round     : base.x86_m128i
+
+    window = 8
+    first = 4
+    limit = 12
+    if args.count == 16 {
+        window = 16
+        first = 0
+        limit = 16
+    }
+    vertical = (args.step == 1) and (args.run_step >= window)
+    if (not vertical) and ((args.run_step <> 1) or (args.step < 8)) {
+        // The general scalar entry also supports overlapping strides.
+        status = this.filter_window_scalar!(dst: args.dst, step: args.step,
+                run_step: args.run_step, count: args.count)
+        return status
+    }
+    status = this.copy_filter_words!(dst: args.dst, packed: packed[..] as ptr array[16] base.u64,
+            pitch: args.step, vertical_pitch: args.run_step, wide: args.count == 16, vertical: vertical, write: false)
+    if not status.is_ok() {
+        return status
+    }
+    if vertical {
+        this.transpose_filter_words!(words: packed[..] as ptr array[16] base.u64, first: first)
+        if args.count == 16 {
+            this.transpose_filter_words!(words: packed[..] as ptr array[16] base.u64, first: 8)
+        }
+    }
+    zero = util.make_m128i_zeroes()
+    i = first
+    while (i < limit) and (i < 16) {
+        samples[i] = util.make_m128i_single_u64(a: packed[i])._mm_unpacklo_epi8(b: zero)
+        output[i] = samples[i]
+        i += 1
+    }
+    p1 = samples[6]
+    p0 = samples[7]
+    q0 = samples[8]
+    q1 = samples[9]
+
+    // Both mask terms are widened: even the largest primary metric fits in
+    // 16-bit lanes. Compare with min/eq, which Wuffs exposes for these lanes.
+    inner = p1._mm_sub_epi16(b: p0)._mm_abs_epi16()._mm_max_epu16(b: q1._mm_sub_epi16(b: q0)._mm_abs_epi16())
+    gradients = inner._mm_max_epu16(b: samples[4]._mm_sub_epi16(b: samples[5])._mm_abs_epi16())
+    gradients = gradients._mm_max_epu16(b: samples[5]._mm_sub_epi16(b: p1)._mm_abs_epi16())
+    gradients = gradients._mm_max_epu16(b: q1._mm_sub_epi16(b: samples[10])._mm_abs_epi16())
+    gradients = gradients._mm_max_epu16(b: samples[10]._mm_sub_epi16(b: samples[11])._mm_abs_epi16())
+    threshold = util.make_m128i_repeat_u16(a: this.limit as base.u16)
+    mask = gradients._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: gradients)
+    delta = q0._mm_sub_epi16(b: p0)
+    edge = delta._mm_abs_epi16()._mm_slli_epi16(imm8: 1)
+    edge = edge._mm_add_epi16(b: p1._mm_sub_epi16(b: q1)._mm_abs_epi16()._mm_srli_epi16(imm8: 1))
+    threshold = util.make_m128i_repeat_u16(a: this.block_limit as base.u16)
+    mask = mask._mm_and_si128(b: edge._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: edge))
+    if mask._mm_packs_epi16(b: zero).truncate_u64() == 0 {
+        return ok
+    }
+
+    one = util.make_m128i_repeat_u16(a: 1)
+    if args.count >= 8 {
+        flat8 = inner._mm_max_epu16(b: samples[5]._mm_sub_epi16(b: p0)._mm_abs_epi16())
+        flat8 = flat8._mm_max_epu16(b: samples[4]._mm_sub_epi16(b: p0)._mm_abs_epi16())
+        flat8 = flat8._mm_max_epu16(b: samples[10]._mm_sub_epi16(b: q0)._mm_abs_epi16())
+        flat8 = flat8._mm_max_epu16(b: samples[11]._mm_sub_epi16(b: q0)._mm_abs_epi16())
+        flat8 = mask._mm_and_si128(b: flat8._mm_min_epu16(b: one)._mm_cmpeq_epi16(b: flat8))
+        if (args.count == 16) and (flat8._mm_packs_epi16(b: zero).truncate_u64() <> 0) {
+            i = 0
+            while i < 4 {
+                flat16 = flat16._mm_max_epu16(b: samples[i]._mm_sub_epi16(b: p0)._mm_abs_epi16())
+                flat16 = flat16._mm_max_epu16(b: samples[i + 12]._mm_sub_epi16(b: q0)._mm_abs_epi16())
+                i += 1
+            }
+            flat16 = flat8._mm_and_si128(b: flat16._mm_min_epu16(b: one)._mm_cmpeq_epi16(b: flat16))
+        }
+    }
+
+    // The four-tap signed clamps are biased by 128, then rounded to a
+    // bias of 16. The outer adjustment is biased by 8. This avoids
+    // signed shifts and preserves VP9's negative rounding.
+    threshold = util.make_m128i_repeat_u16(a: this.hev_limit as base.u16)
+    nonhev = inner._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: inner)
+    bias = util.make_m128i_repeat_u16(a: 128)
+    cap = util.make_m128i_repeat_u16(a: 255)
+    delta = delta._mm_add_epi16(b: delta._mm_slli_epi16(imm8: 1))
+    value = bias._mm_add_epi16(b: p1._mm_sub_epi16(b: q1))._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+    value = value._mm_blendv_epi8(b: bias, mask: nonhev)._mm_add_epi16(b: delta)
+    value = value._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+    value = bias._mm_blendv_epi8(b: value, mask: mask)
+    four = util.make_m128i_repeat_u16(a: 4)
+    a = value._mm_add_epi16(b: four)._mm_min_epu16(b: cap)._mm_srli_epi16(imm8: 3)
+    b = value._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 3))._mm_min_epu16(b: cap)._mm_srli_epi16(imm8: 3)
+    bias = util.make_m128i_repeat_u16(a: 8)
+    c = bias._mm_blendv_epi8(b: a._mm_add_epi16(b: one)._mm_srli_epi16(imm8: 1), mask: nonhev)
+    output[6] = p1._mm_add_epi16(b: c)._mm_sub_epi16(b: bias)
+    output[9] = q1._mm_add_epi16(b: bias)._mm_sub_epi16(b: c)
+    bias = util.make_m128i_repeat_u16(a: 16)
+    output[7] = p0._mm_add_epi16(b: b)._mm_sub_epi16(b: bias)
+    output[8] = q0._mm_add_epi16(b: bias)._mm_sub_epi16(b: a)
+
+    // At the first filtered sample the leftmost tap occurs three or seven
+    // times. Slide each fixed-width sum by dropping and adding one tap.
+    // The sample at the center gets double weight. The masks are disjoint.
+    flat8 = flat8._mm_xor_si128(b: flat16)
+    if flat8._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+        sum = samples[4]._mm_slli_epi16(imm8: 2)._mm_sub_epi16(b: samples[4])
+        j = 5
+        while j <= 8 {
+            sum = sum._mm_add_epi16(b: samples[j])
+            j += 1
+        }
+        i = 5
+        while (i >= 5) and (i < 11) {
+            value = sum._mm_add_epi16(b: samples[i])._mm_add_epi16(b: four)._mm_srli_epi16(imm8: 3)
+            output[i] = output[i]._mm_blendv_epi8(b: value, mask: flat8)
+            index = i - 3
+            sum = sum._mm_sub_epi16(b: samples[index.max(no_less_than: 4)])
+            index = i + 4
+            sum = sum._mm_add_epi16(b: samples[index.min(no_more_than: 11)])
+            i += 1
+        }
+    }
+    if flat16._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+        sum = samples[0]._mm_slli_epi16(imm8: 3)._mm_sub_epi16(b: samples[0])
+        j = 1
+        while j <= 8 {
+            sum = sum._mm_add_epi16(b: samples[j])
+            j += 1
+        }
+        round = util.make_m128i_repeat_u16(a: 8)
+        i = 1
+        while i < 15 {
+            value = sum._mm_add_epi16(b: samples[i])._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 4)
+            output[i] = output[i]._mm_blendv_epi8(b: value, mask: flat16)
+            sum = sum._mm_sub_epi16(b: samples[i ~sat- 7])
+            index = i + 8
+            sum = sum._mm_add_epi16(b: samples[index.min(no_more_than: 15)])
+            i += 1
+        }
+    }
+    i = first
+    while (i < limit) and (i < 16) {
+        packed[i] = output[i]._mm_packus_epi16(b: zero).truncate_u64()
+        i += 1
+    }
+    if vertical {
+        this.transpose_filter_words!(words: packed[..] as ptr array[16] base.u64, first: first)
+        if args.count == 16 {
+            this.transpose_filter_words!(words: packed[..] as ptr array[16] base.u64, first: 8)
+        }
+    }
+    status = this.copy_filter_words!(dst: args.dst, packed: packed[..] as ptr array[16] base.u64,
+            pitch: args.step, vertical_pitch: args.run_step, wide: args.count == 16, vertical: vertical, write: true)
+    return status
+}
+
+pri func lossy_filter.copy_filter_words!(dst: slice base.u8, packed: ptr array[16] base.u64,
+        pitch: base.u32[..= 8192], vertical_pitch: base.u32[..= 8192], wide: base.bool,
+        vertical: base.bool, write: base.bool) base.status {
+    var first  : base.u32[..= 4]
+    var pitch  : base.u32[..= 8192]
+    var second : base.u64
+    var status : base.status
+
+    first = 4
+    if args.wide {
+        first = 0
+    }
+    pitch = args.pitch
+    second = (8 * pitch) as base.u64
+    if args.vertical {
+        pitch = args.vertical_pitch
+        second = 8
+    }
+    status = this.copy_filter_square!(dst: args.dst, packed: args.packed, first: first,
+            pitch: pitch, write: args.write)
+    if status.is_ok() and args.wide {
+        if second > args.dst.length() {
+            return "#invalid vp9 loop filter bounds"
+        }
+        status = this.copy_filter_square!(dst: args.dst[second ..], packed: args.packed, first: 8,
+                pitch: pitch, write: args.write)
+    }
+    return status
+}
+
+// Every filter window consists of one or two eight-byte by eight-row squares.
+pri func lossy_filter.copy_filter_square!(dst: slice base.u8, packed: ptr array[16] base.u64,
+        first: base.u32[..= 8], pitch: base.u32[..= 8192], write: base.bool) base.status {
+    var i      : base.u32
+    var offset : base.u64
+    var rest   : slice base.u8
+    while i < 8 {
+        offset = (i * args.pitch) as base.u64
+        if offset > args.dst.length() {
+            return "#invalid vp9 loop filter bounds"
+        }
+        rest = args.dst[offset ..]
+        if rest.length() < 8 {
+            return "#invalid vp9 loop filter bounds"
+        }
+        if args.write {
+            rest.poke_u64le!(a: args.packed[args.first + i])
+        } else {
+            args.packed[args.first + i] = rest.peek_u64le()
+        }
+        i += 1
+    }
+    return ok
+}
+
+// Only the selected vector kernel asks for a transpose. The scalar kernel
+// does its own strided gathers.
+pri func lossy_filter.transpose_filter_words!(words: ptr array[16] base.u64,
+        first: base.u32[..= 8]),
+        choosy,
+{
+}
+
+// Transpose eight rows of eight bytes in place. The same transform converts
+// eight tap vectors back into aligned rows for the vertical pass.
+pri func lossy_filter.transpose_filter_words_x86_sse42!(words: ptr array[16] base.u64,
+        first: base.u32[..= 8]),
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var r01  : base.x86_m128i
+    var r23  : base.x86_m128i
+    var r45  : base.x86_m128i
+    var r67  : base.x86_m128i
+    var a    : base.x86_m128i
+    var b    : base.x86_m128i
+    var c    : base.x86_m128i
+    var d    : base.x86_m128i
+    var x    : base.x86_m128i
+
+    r01 = util.make_m128i_single_u64(a: args.words[args.first])._mm_unpacklo_epi8(
+            b: util.make_m128i_single_u64(a: args.words[args.first + 1]))
+    r23 = util.make_m128i_single_u64(a: args.words[args.first + 2])._mm_unpacklo_epi8(
+            b: util.make_m128i_single_u64(a: args.words[args.first + 3]))
+    r45 = util.make_m128i_single_u64(a: args.words[args.first + 4])._mm_unpacklo_epi8(
+            b: util.make_m128i_single_u64(a: args.words[args.first + 5]))
+    r67 = util.make_m128i_single_u64(a: args.words[args.first + 6])._mm_unpacklo_epi8(
+            b: util.make_m128i_single_u64(a: args.words[args.first + 7]))
+    a = r01._mm_unpacklo_epi16(b: r23)
+    b = r45._mm_unpacklo_epi16(b: r67)
+    c = r01._mm_unpackhi_epi16(b: r23)
+    d = r45._mm_unpackhi_epi16(b: r67)
+    x = a._mm_unpacklo_epi32(b: b)
+    args.words[args.first] = x.truncate_u64()
+    args.words[args.first + 1] = x._mm_srli_si128(imm8: 8).truncate_u64()
+    x = a._mm_unpackhi_epi32(b: b)
+    args.words[args.first + 2] = x.truncate_u64()
+    args.words[args.first + 3] = x._mm_srli_si128(imm8: 8).truncate_u64()
+    x = c._mm_unpacklo_epi32(b: d)
+    args.words[args.first + 4] = x.truncate_u64()
+    args.words[args.first + 5] = x._mm_srli_si128(imm8: 8).truncate_u64()
+    x = c._mm_unpackhi_epi32(b: d)
+    args.words[args.first + 6] = x.truncate_u64()
+    args.words[args.first + 7] = x._mm_srli_si128(imm8: 8).truncate_u64()
+}

@@ -1,0 +1,176 @@
+// Bounded VP9 Boolean decoder, WebM Project VP9 draft v0.7 section 9.2.
+
+pub status "#invalid boolean marker"
+pub status "#truncated boolean stream"
+pub status "#nonzero boolean padding"
+
+// Shifts needed to bring each nonzero range into [128, 255].
+pri const BOOLEAN_NORMALIZE : roarray[256] base.u8[..= 7] = [
+        0, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pub struct bool_reader?(
+        // The high byte is the arithmetic code and the lower bits are
+        // raw lookahead. Bits beyond the lookahead are zero.
+        value         : base.u64,
+        range         : base.u32[..= 255],
+        bits_left     : base.u32[..= 63],
+        next_byte     : base.u64,
+        stream_length : base.u64,
+        bad           : base.u32[..= 1],
+        // Coefficient sample depth for lossy blocks: 0 or 8, 10 or 12.
+        coef_depth    : base.u32[..= 12],
+)
+
+pub func bool_reader.start!(src: roslice base.u8) base.status {
+    this.bad = 0
+    this.stream_length = args.src.length()
+    this.next_byte = 1
+    this.bits_left = 0
+    this.range = 128
+    if args.src.length() < 1 {
+        this.bad = 1
+        return "#truncated boolean stream"
+    }
+    this.value = (args.src[0] as base.u64) << 56
+    // At range 255, the first symbol at probability 128 splits at 128.
+    // A valid zero marker leaves the initial value unchanged and range 128.
+    if this.value >= 0x8000_0000_0000_0000 {
+        this.bad = 1
+        return "#invalid boolean marker"
+    }
+    return ok
+}
+
+// Every call takes the same complete partition slice used by start. Check
+// failed after reading syntax. All subsequent reads return zero after failure.
+pub func bool_reader.read!(src: roslice base.u8, probability: base.u32) base.u32[..= 1] {
+    var bit : base.u32[..= 1]
+    if (args.probability > 255) or (args.src.length() <> this.stream_length) or (this.range < 128) {
+        this.bad = 1
+        return 0
+    }
+    bit = this.read_partition!(src: args.src, probability: args.probability)
+    return bit
+}
+
+// Each VP9 decision consumes at most seven lookahead bits. The refilling
+// branch runs before any split arithmetic, leaving the usual path a leaf.
+pri func bool_reader.read_partition!(src: roslice base.u8, probability: base.u32[..= 255]) base.u32[..= 1] {
+    var bit : base.u32[..= 1]
+    if (this.bits_left < 7) or (this.bad <> 0) {
+        bit = this.read_with_refill!(src: args.src, probability: args.probability)
+        return bit
+    }
+    bit = this.read_buffered!(probability: args.probability)
+    return bit
+}
+
+pri func bool_reader.read_with_refill!(src: roslice base.u8, probability: base.u32[..= 255]) base.u32[..= 1] {
+    var old_value : base.u64
+    var old_range : base.u32[..= 255]
+    var cached    : base.u32[..= 7]
+    var rest      : roslice base.u8
+    var bit       : base.u32[..= 1]
+    if this.bad <> 0 {
+        return 0
+    }
+    cached = this.bits_left & 7
+    if this.next_byte < args.src.length() {
+        rest = args.src[this.next_byte ..]
+        if rest.length() >= 4 {
+            // The high byte holds the arithmetic code. Append four whole
+            // bytes immediately below the existing zero to six raw bits.
+            this.value |= (rest.peek_u32be() as base.u64) << (24 - cached)
+            this.next_byte ~sat+= 4
+            this.bits_left = cached + 32
+        } else {
+            this.value |= (args.src[this.next_byte] as base.u64) << (48 - cached)
+            this.next_byte ~sat+= 1
+            this.bits_left = cached + 8
+        }
+    } else {
+        // The last decision can need zero to seven shifts. With at most
+        // six bits available, subtracting too many wraps the six-bit count
+        // into [57,63]. Restore the arithmetic state on that failure.
+        old_value = this.value
+        old_range = this.range
+        bit = this.read_buffered!(probability: args.probability)
+        if this.bits_left > cached {
+            this.value = old_value
+            this.range = old_range
+            this.bits_left = cached
+            this.bad = 1
+            return 0
+        }
+        return bit
+    }
+    bit = this.read_buffered!(probability: args.probability)
+    return bit
+}
+
+pri func bool_reader.read_buffered!(probability: base.u32[..= 255]) base.u32[..= 1] {
+    var range : base.u32[..= 255]
+    var split : base.u32[..= 255]
+    var code  : base.u64
+    var cut   : base.u64
+    var shift : base.u32[..= 7]
+    var bit   : base.u32[..= 1]
+    range = this.range
+    split = 1 + ((((range ~mod- 1) & 255) * args.probability) >> 8)
+    code = this.value
+    cut = (split as base.u64) << 56
+    if code >= cut {
+        range = (range ~mod- split) & 255
+        code ~mod-= cut
+        bit = 1
+    } else {
+        range = split
+    }
+    shift = BOOLEAN_NORMALIZE[range] as base.u32
+    this.range = (range << shift) & 255
+    this.value = code ~mod<< shift
+    this.bits_left = (this.bits_left ~mod- shift) & 63
+    return bit
+}
+
+pub func bool_reader.failed() base.u32 {
+    return this.bad
+}
+
+pub func bool_reader.finish!(src: roslice base.u8) base.status {
+    var offset : base.u64
+
+    if (this.bad <> 0) or (this.stream_length == 0) or (args.src.length() <> this.stream_length) {
+        this.bad = 1
+        return "#truncated boolean stream"
+    }
+    if (this.value & 0x00FF_FFFF_FFFF_FFFF) <> 0 {
+        this.bad = 1
+        return "#nonzero boolean padding"
+    }
+    offset = this.next_byte
+    while offset < args.src.length() {
+        if args.src[offset] <> 0 {
+            this.bad = 1
+            return "#nonzero boolean padding"
+        }
+        offset ~sat+= 1
+    }
+    return ok
+}

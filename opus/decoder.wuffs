@@ -1,0 +1,623 @@
+// Single-stream CELT, SILK and Hybrid Opus packet decoding. The PCM
+// boundary uses scalar fixed-point libopus 1.6.1 arithmetic.
+
+pub status "#unsupported Opus packet mode or bandwidth"
+pub status "#unsupported Opus mode transition"
+pub status "#unsupported SILK output profile"
+pub status "#unsupported Opus loss or DTX frame"
+pub status "#invalid native Opus packet layout"
+
+pri const CELT_TRANSITION_SILENCE : roarray[2] base.u8 = [255, 255]
+
+pub struct decoder?(
+        math                : base.utility,
+        output_channels     : base.u32[..= 2],
+        output_rate         : base.u32[..= 48000],
+        downsample          : base.u32[..= 6],
+        output_skip         : base.u32,
+        output_gain         : base.i32,
+        disable_phase       : base.bool,
+        decoded             : base.u32[..= 5760],
+        range               : base.u32,
+        stream_mode         : base.u32[..= 3],  // Opus mode plus one, or zero before audio.
+        received_mode       : base.u32[..= 3],  // Mode of the latest packet, independent of concealment.
+        frame_duration      : base.u32[..= 2880],  // Latest elementary frame, in 48 kHz samples.
+        previous_redundancy : base.bool,
+        redundant_bytes     : base.u32[..= 1275],
+        celt_to_silk        : base.bool,
+) + (
+        head           : head,
+        packet         : packet,
+        celt           : celt_prefix,
+        silk           : silk_stereo_packets,
+        pcm            : celt_pcm,
+        gain           : celt_gain,
+        left           : array[3840] base.u8,
+        right          : array[3840] base.u8,
+        redundant_pcm  : array[960] base.u8,
+        short_silk_pcm : array[1920] base.u8,
+)
+
+// Configure one stream from its original OpusHead, mapping family 0.
+// Initialize a new receiver to begin a new stream.
+pub func decoder.configure!(codec_private: roslice base.u8) base.status {
+    var status : base.status
+    status = this.configure_at_rate!(codec_private: args.codec_private, sample_rate: 48000)
+    return status
+}
+
+// The output rate is fixed for the stream and separate from the OpusHead
+// informational input rate. Pre-skip remains in 48 kHz sample units.
+pub func decoder.configure_at_rate!(codec_private: roslice base.u8, sample_rate: base.u32) base.status {
+    var status   : base.status
+    var channels : base.u32
+    var rate     : base.u32[..= 48000]
+    var factor   : base.u32[..= 6]
+    if this.output_channels <> 0 {
+        return base."#bad call sequence"
+    }
+    if args.sample_rate == 48000 {
+        rate = 48000
+        factor = 1
+    } else if args.sample_rate == 24000 {
+        rate = 24000
+        factor = 2
+    } else if args.sample_rate == 16000 {
+        rate = 16000
+        factor = 3
+    } else if args.sample_rate == 12000 {
+        rate = 12000
+        factor = 4
+    } else if args.sample_rate == 8000 {
+        rate = 8000
+        factor = 6
+    } else {
+        return base."#bad argument"
+    }
+    status = this.head.decode!(src: args.codec_private)
+    if not status.is_ok() {
+        return status
+    }
+    channels = this.head.channels()
+    if (channels == 0) or (channels > 2) {
+        return "#invalid OpusHead"
+    }
+    this.output_channels = channels
+    this.output_rate = rate
+    this.downsample = factor
+    this.disable_phase = channels == 1
+    this.output_skip = this.head.pre_skip()
+    this.output_gain = this.head.gain_q8()
+    return ok
+}
+
+pub func decoder.channels() base.u32 {
+    return this.output_channels
+}
+
+pub func decoder.sample_rate() base.u32 {
+    return this.output_rate
+}
+
+// Select the CELT intensity-stereo phase policy for subsequent packets.
+// By default this follows libopus, which disables inversion for mono output.
+pub func decoder.set_phase_inversion!(enabled: base.u32) base.status {
+    if this.output_channels == 0 {
+        return base."#bad call sequence"
+    }
+    if args.enabled > 1 {
+        return base."#bad argument"
+    }
+    this.disable_phase = args.enabled == 0
+    return ok
+}
+
+// The container caller applies pre-skip and packet-level discard padding
+// after decoding. Discarding samples must not discard decoder history.
+pub func decoder.pre_skip() base.u32 {
+    return this.output_skip
+}
+
+pub func decoder.decoded_samples() base.u32 {
+    return this.decoded
+}
+
+pub func decoder.final_range() base.u32 {
+    return this.range
+}
+
+// Drop predictive history while preserving the configured output format,
+// phase policy and stream gain. The caller manages seek/preroll and trims.
+pub func decoder.reset_stream!() base.status {
+    if this.output_channels == 0 {
+        return base."#bad call sequence"
+    }
+    this.celt.reset_opus!()
+    this.pcm.reset_opus!()
+    this.silk.reset_opus!()
+    this.decoded = 0
+    this.range = 0
+    this.stream_mode = 0
+    this.received_mode = 0
+    this.frame_duration = 0
+    this.previous_redundancy = false
+    return ok
+}
+
+// Decode one complete packet after container lacing. The output buffer
+// must have room for samples * channels * 2 bytes. Only that prefix is
+// written, in interleaved signed little-endian PCM. Decoded samples
+// are counted per channel at the configured output rate. Discard partial
+// output on any error.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status          : base.status
+    var size            : base.u32
+    var count           : base.u32
+    var samples         : base.u32
+    var bytes_per_frame : base.u64
+    var needed          : base.u64
+    var decoded         : base.u32[..= 5760]
+    var channels        : base.u32
+    var bandwidth       : base.u32
+    var mode            : base.u32
+    var index           : base.u32
+    var start           : base.u64
+    var length          : base.u64
+    var remaining       : roslice base.u8
+    var frame           : roslice base.u8
+    var dst             : slice base.u8
+    var output          : slice base.u8
+    var output_frame    : slice base.u8
+    this.decoded = 0
+    this.range = 0
+    if (this.output_channels == 0) or (this.downsample == 0) {
+        return base."#bad call sequence"
+    }
+    status = this.packet.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    mode = this.packet.mode()
+    if mode > MODE_CELT {
+        return "#unsupported Opus packet mode or bandwidth"
+    }
+    size = this.packet.samples_per_frame()
+    count = this.packet.frame_count()
+    samples = this.packet.samples_per_packet()
+    if (count == 0) or (count > 48) or (samples == 0) or (samples > 5760) {
+        return "#invalid native Opus packet layout"
+    }
+    if (size == 0) or (size > 2880) or ((mode <> MODE_SILK) and (size > 960)) {
+        return "#invalid native Opus packet layout"
+    }
+    decoded = samples / this.downsample
+    needed = (2 * decoded * this.output_channels) as base.u64
+    if needed > args.dst.length() {
+        return base."#bad argument"
+    }
+    output = args.dst[.. needed]
+    this.frame_duration = size.min(no_more_than: 2880)
+    bytes_per_frame = (2 * (size / this.downsample) * this.output_channels) as base.u64
+    channels = this.packet.channels()
+    bandwidth = this.packet.bandwidth()
+    dst = output
+    index = 0
+    while index < count {
+        start = this.packet.frame_offset(index: index)
+        length = this.packet.frame_length(index: index) as base.u64
+        if start > args.src.length() {
+            return "#invalid native Opus packet layout"
+        }
+        remaining = args.src[start ..]
+        if length > remaining.length() {
+            return "#invalid native Opus packet layout"
+        }
+        frame = remaining[.. length]
+        if bytes_per_frame > dst.length() {
+            return "#invalid native Opus packet layout"
+        }
+        output_frame = dst[.. bytes_per_frame]
+        dst = dst[bytes_per_frame ..]
+        if length < 2 {
+            status = this.conceal_audio!(samples: size, dst: output_frame)
+            this.range = 0
+        } else {
+            status = this.decode_opus_frame!(src: frame, dst: output_frame, samples: size,
+                    coded_channels: channels, bandwidth: bandwidth, mode: mode.min(no_more_than: 2))
+        }
+        if not status.is_ok() {
+            return status
+        }
+        index ~mod+= 1
+    }
+    status = this.gain.apply!(pcm: output, gain_q8: this.output_gain)
+    if not status.is_ok() {
+        return status
+    }
+    this.decoded = decoded
+    this.received_mode = mode.min(no_more_than: 2) + 1
+    return ok
+}
+
+pri func decoder.decode_opus_frame!(src: roslice base.u8, dst: slice base.u8, samples: base.u32,
+        coded_channels: base.u32, bandwidth: base.u32, mode: base.u32[..= 2]) base.status {
+    var status           : base.status
+    var bandwidth        : base.u32
+    var silk_bandwidth   : base.u32
+    var main_end         : base.u64
+    var main             : roslice base.u8
+    var redundancy       : roslice base.u8
+    var redundant_range  : base.u32
+    var overlap_bytes    : base.u64[..= 480]
+    var fade_bytes       : base.u64[..= 960]
+    var transition_start : base.u64
+    var previous         : base.u32[..= 3]
+    var factor           : base.u64[..= 6]
+    var transition       : base.bool
+    var head_bytes       : base.u64[..= 960]
+
+    factor = this.downsample as base.u64
+    if (args.src.length() < 2) or (args.src.length() > 1275) or
+            (args.coded_channels < 1) or (args.coded_channels > 2) or (factor < 1) {
+        return "#invalid native Opus packet layout"
+    }
+    previous = this.stream_mode
+    overlap_bytes = (240 / factor) * (this.output_channels as base.u64)
+    fade_bytes = 2 * overlap_bytes
+    head_bytes = fade_bytes
+    if (args.mode == MODE_CELT) and (previous <> 0) and (previous <> (MODE_CELT + 1)) and
+            (not this.previous_redundancy) {
+        transition = true
+        if args.samples < 240 {
+            head_bytes = overlap_bytes
+        }
+        status = this.conceal_audio!(samples: args.samples.min(no_more_than: 240), dst: this.redundant_pcm[.. head_bytes])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.redundant_bytes = 0
+    this.celt_to_silk = false
+    main_end = args.src.length()
+    bandwidth = args.bandwidth
+    if bandwidth == 6000 {
+        bandwidth = 8000
+    }
+    if args.mode <> MODE_CELT {
+        if previous == (MODE_CELT + 1) {
+            this.silk.reset_opus!()
+        }
+        silk_bandwidth = args.bandwidth
+        if args.mode == MODE_HYBRID {
+            silk_bandwidth = 8000
+        }
+        this.silk.output_channels = this.output_channels
+        this.silk.output_rate = this.output_rate
+        status = this.silk.decode_element!(src: args.src, dst: args.dst, samples: args.samples,
+                bandwidth: silk_bandwidth, coded_channels: args.coded_channels.min(no_more_than: 2))
+        if not status.is_ok() {
+            return status
+        }
+        status = this.read_redundancy!(src: args.src, hybrid: args.mode == MODE_HYBRID)
+        if not status.is_ok() {
+            return status
+        }
+        if (previous == (MODE_CELT + 1)) and (this.redundant_bytes == 0) {
+            transition = true
+            status = this.conceal_celt!(samples: 240, dst: this.redundant_pcm[.. fade_bytes], accumulate: false)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        main_end ~sat-= this.redundant_bytes as base.u64
+    }
+    if (main_end < 2) or (main_end > args.src.length()) {
+        return "#invalid native Opus packet layout"
+    }
+    main = args.src[.. main_end]
+    redundancy = args.src[main_end ..]
+    if (this.redundant_bytes <> 0) and this.celt_to_silk {
+        status = this.decode_celt!(src: redundancy, dst: this.redundant_pcm[.. fade_bytes], samples: 240,
+                coded_channels: args.coded_channels, bandwidth: bandwidth, shared: false, accumulate: false)
+        if not status.is_ok() {
+            return status
+        }
+        redundant_range = this.celt.final_range()
+    }
+    if args.mode <> MODE_SILK {
+        if (previous <> 0) and (previous <> (args.mode + 1)) and (not this.previous_redundancy) {
+            this.celt.reset_opus!()
+            this.pcm.reset_opus!()
+        }
+        if args.mode == MODE_HYBRID {
+            this.celt.entropy = this.silk.prefix.entropy
+            if main_end > 1275 {
+                return "#invalid native Opus packet layout"
+            }
+            this.celt.entropy.frame_size = main_end
+        }
+        status = this.decode_celt!(src: main, dst: args.dst, samples: args.samples,
+                coded_channels: args.coded_channels, bandwidth: bandwidth,
+                shared: args.mode == MODE_HYBRID, accumulate: args.mode == MODE_HYBRID)
+        if not status.is_ok() {
+            return status
+        }
+        this.range = this.celt.final_range()
+    } else {
+        if (previous == (MODE_HYBRID + 1)) and (not (this.celt_to_silk and this.previous_redundancy)) {
+            // Synthesize the remaining CELT overlap with an empty spectrum.
+            if overlap_bytes > args.dst.length() {
+                return "#invalid native Opus packet layout"
+            }
+            status = this.decode_celt!(src: CELT_TRANSITION_SILENCE[..], dst: args.dst[.. overlap_bytes], samples: 120,
+                    coded_channels: args.coded_channels, bandwidth: bandwidth, shared: false, accumulate: true)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        this.range = this.silk.final_range()
+    }
+
+    if this.redundant_bytes <> 0 {
+        if not this.celt_to_silk {
+            this.celt.reset_opus!()
+            this.pcm.reset_opus!()
+            status = this.decode_celt!(src: redundancy, dst: this.redundant_pcm[.. fade_bytes], samples: 240,
+                    coded_channels: args.coded_channels, bandwidth: bandwidth, shared: false, accumulate: false)
+            if not status.is_ok() {
+                return status
+            }
+            redundant_range = this.celt.final_range()
+            transition_start = args.dst.length() ~sat- overlap_bytes
+            if (transition_start > args.dst.length()) or (overlap_bytes > fade_bytes) {
+                return "#invalid native Opus packet layout"
+            }
+            status = this.fade!(into: args.dst[transition_start ..],
+                    other: this.redundant_pcm[overlap_bytes .. fade_bytes], other_first: false)
+            if not status.is_ok() {
+                return status
+            }
+        } else if (previous <> (MODE_SILK + 1)) or this.previous_redundancy {
+            status = this.fade_from_history!(dst: args.dst, overlap: overlap_bytes, length: fade_bytes)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    } else if transition {
+        status = this.fade_from_history!(dst: args.dst, overlap: overlap_bytes, length: head_bytes)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.range ^= redundant_range
+    this.previous_redundancy = (this.redundant_bytes <> 0) and (not this.celt_to_silk)
+    this.stream_mode = args.mode + 1
+    return ok
+}
+
+pri func decoder.fade_from_history!(dst: slice base.u8, overlap: base.u64[..= 480],
+        length: base.u64[..= 960]) base.status {
+    var status : base.status
+    var prefix : slice base.u8
+    if (args.length > args.dst.length()) or (args.overlap > args.dst.length()) or (args.overlap > args.length) {
+        return "#invalid native Opus packet layout"
+    }
+    if args.length == args.overlap {
+        status = this.fade!(into: args.dst[.. args.overlap],
+                other: this.redundant_pcm[.. args.overlap], other_first: true)
+    } else {
+        prefix = args.dst[.. args.overlap]
+        prefix.copy_from_slice!(s: this.redundant_pcm[.. args.overlap])
+        status = this.fade!(into: args.dst[args.overlap .. args.length],
+                other: this.redundant_pcm[args.overlap .. args.length], other_first: true)
+    }
+    return status
+}
+
+pri func decoder.read_redundancy!(src: roslice base.u8, hybrid: base.bool) base.status {
+    var len        : base.u32[..= 1275]
+    var lookahead  : base.u32
+    var bit        : base.u32
+    var main_bytes : base.u32
+    var redundancy : base.u32
+
+    if args.src.length() > 1275 {
+        return "#invalid native Opus packet layout"
+    }
+    len = args.src.length() as base.u32
+    lookahead = 17
+    if args.hybrid {
+        lookahead = 37
+    }
+    if (this.silk.prefix.entropy.tell() ~sat+ lookahead) > (len * 8) {
+        return ok
+    }
+
+    if args.hybrid {
+        bit = this.silk.prefix.entropy.bit_logp!(src: args.src, logp: 12)
+        if bit == 0 {
+            return ok
+        }
+    }
+    bit = this.silk.prefix.entropy.bit_logp!(src: args.src, logp: 1)
+    this.celt_to_silk = bit <> 0
+    if args.hybrid {
+        redundancy = this.silk.prefix.entropy.uint!(src: args.src, total: 256)
+        redundancy ~sat+= 2
+    } else {
+        main_bytes = (this.silk.prefix.entropy.tell() ~sat+ 7) >> 3
+        redundancy = len ~sat- main_bytes
+    }
+    main_bytes = len ~sat- redundancy
+    if (main_bytes < 2) or (redundancy < 2) or (redundancy > 1275) or
+            (this.silk.prefix.entropy.failed() <> 0) or (this.silk.prefix.entropy.tell() > (main_bytes * 8)) {
+        return "#invalid native Opus packet layout"
+    }
+    this.redundant_bytes = redundancy
+    return ok
+}
+
+pri func decoder.fade!(into: slice base.u8, other: roslice base.u8, other_first: base.bool) base.status {
+    var into         : slice base.u8
+    var other        : roslice base.u8
+    var out          : slice base.u8
+    var i            : base.u32
+    var ch           : base.u32
+    var weight       : base.u32
+    var a            : base.u32
+    var b            : base.u32
+    var mixed        : base.u32
+    var window_index : base.u32
+    var samples      : base.u32[..= 120]
+    var factor       : base.u32[..= 6]
+    into = args.into
+    other = args.other
+    factor = this.downsample
+    if factor == 0 {
+        return base."#bad call sequence"
+    }
+    samples = 120 / factor
+    while (i < samples) and (i < 120) {
+        window_index = i * factor
+        if window_index >= 120 {
+            return "#invalid native Opus packet layout"
+        }
+        weight = this.pcm.inverse.multiply_q15(a: CELT_MDCT_WINDOW[window_index] as base.u32,
+                b: CELT_MDCT_WINDOW[window_index])
+        if args.other_first {
+            weight = 32767 ~sat- weight
+        }
+        ch = 0
+        while (ch < this.output_channels) and (ch < 2) {
+            if (into.length() < 2) or (other.length() < 2) {
+                return "#invalid native Opus packet layout"
+            }
+            a = this.math.sign_extend_convert_u16_u32(a: into.peek_u16le())
+            b = this.math.sign_extend_convert_u16_u32(a: other.peek_u16le())
+            mixed = (a ~mod* (32767 ~sat- weight)) ~mod+ (b ~mod* weight)
+            mixed = this.math.sign_extend_rshift_u32(a: mixed, n: 15)
+            out = into[.. 2]
+            out.poke_u16le!(a: (mixed & 65535) as base.u16)
+            into = into[2 ..]
+            other = other[2 ..]
+            ch += 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.decode_celt!(src: roslice base.u8, dst: slice base.u8, samples: base.u32,
+        coded_channels: base.u32, bandwidth: base.u32, shared: base.bool, accumulate: base.bool) base.status {
+    var status         : base.status
+    var spectral_bytes : base.u64[..= 3840]
+    var cutoff_bytes   : base.u64[..= 3840]
+    var blocks         : base.u32
+    var right          : roslice base.u8
+    if (args.samples > 960) or (this.downsample == 0) {
+        return "#invalid native Opus packet layout"
+    }
+    spectral_bytes = (4 * args.samples) as base.u64
+    cutoff_bytes = (4 * (args.samples / this.downsample)) as base.u64
+    if args.shared {
+        status = this.celt.decode_band_range!(src: args.src, samples: args.samples,
+                bandwidth: args.bandwidth, start_band: 17)
+    } else {
+        status = this.celt.decode_bandwidth!(src: args.src, samples: args.samples, bandwidth: args.bandwidth)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    this.celt.repair_prediction!(channels: args.coded_channels)
+    status = this.celt.decode_coarse_energy!(src: args.src, channels: args.coded_channels)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.decode_allocation!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.decode_fine_energy!(src: args.src, channels: args.coded_channels)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.decode_shapes_with_phase!(src: args.src, disable_inversion: this.disable_phase)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.decode_final_energy!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.apply_anticollapse!()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.celt.denormalize!(dst: this.left[.. spectral_bytes], channel: 0)
+    if not status.is_ok() {
+        return status
+    }
+    if cutoff_bytes < spectral_bytes {
+        this.clear_spectrum!(tail: this.left[cutoff_bytes .. spectral_bytes])
+    }
+    if args.coded_channels == 2 {
+        status = this.celt.denormalize!(dst: this.right[.. spectral_bytes], channel: 1)
+        if not status.is_ok() {
+            return status
+        }
+        if cutoff_bytes < spectral_bytes {
+            this.clear_spectrum!(tail: this.right[cutoff_bytes .. spectral_bytes])
+        }
+        if this.output_channels == 1 {
+            this.downmix!(left: this.left[.. spectral_bytes], right: this.right[.. spectral_bytes])
+        } else {
+            right = this.right[.. spectral_bytes]
+        }
+    } else if this.output_channels == 2 {
+        right = this.left[.. spectral_bytes]
+    }
+    blocks = 1
+    if this.celt.transient() <> 0 {
+        blocks = args.samples / 120
+    }
+    status = this.pcm.render_opus!(frame_size: args.samples, blocks: blocks, channels: this.output_channels,
+            period: this.celt.postfilter_period(), gain_index: this.celt.postfilter_gain_index(),
+            tapset: this.celt.postfilter_tapset(), downsample: this.downsample,
+            left: this.left[.. spectral_bytes], right: right, output: args.dst, accumulate: args.accumulate)
+    if not status.is_ok() {
+        return status
+    }
+    this.celt.remember_background!()
+    status = this.celt.commit_energy!()
+    return status
+}
+
+pri func decoder.clear_spectrum!(tail: slice base.u8) {
+    var tail : slice base.u8
+    var word : slice base.u8
+    tail = args.tail
+    while tail.length() >= 4 {
+        word = tail[.. 4]
+        word.poke_u32le!(a: 0)
+        tail = tail[4 ..]
+    }
+}
+
+pri func decoder.downmix!(left: slice base.u8, right: roslice base.u8) {
+    var left  : slice base.u8
+    var right : roslice base.u8
+    var word  : slice base.u8
+    var mid   : base.u32
+    left = args.left
+    right = args.right
+    while (left.length() >= 4) and (right.length() >= 4) {
+        // Each channel rounds down separately before adding in the
+        // fixed-point reference's frequency-domain downmix.
+        mid = this.math.sign_extend_rshift_u32(a: left.peek_u32le(), n: 1) ~mod+
+                this.math.sign_extend_rshift_u32(a: right.peek_u32le(), n: 1)
+        word = left[.. 4]
+        left = left[4 ..]
+        right = right[4 ..]
+        word.poke_u32le!(a: mid)
+    }
+}

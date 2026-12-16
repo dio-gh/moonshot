@@ -1,0 +1,414 @@
+// AC-3 inverse transform, windowing and overlap (ATSC A/52 section 7.9), in
+// exact-product fixed point, after aac/synthesis.wuffs.
+//
+// The spectrum holds Q54 coefficients X in FFmpeg's float units (1.0 is full
+// scale). A 256-bin block gives t = IMDCT(X), 256 values, as FFmpeg's
+// half-length av_tx inverse MDCT (scale 1) defines it:
+//   t[i]       =  sum_k X[k] cos(pi/1024 (2k+1)(511 - 2i))   i < 128
+//   t[128 + i] = -sum_k X[k] cos(pi/1024 (2k+1)(769 + 2i))   i < 128
+// A block of two 128-bin transforms (block switching) gives t from the even
+// bins and the next delay from the odd bins. Output sample n of the block is
+//   out[i]       = d[i] w[255 - i] - t[127 - i] w[i]
+//   out[255 - i] = d[i] w[i]       + t[127 - i] w[255 - i]
+// with d the delay (the previous t[128 ..], or the previous odd transform)
+// and w the window as A/52 Table 7.33 prints it (5 decimals). Products use
+// Q62 constants and are formed exactly; sums are signed 128-bit Q88 PCM
+// values (S16 units), and the Q24 output is rounded to odd from them, so
+// rounding it once more to S16 is correctly rounded.
+//
+// The transform runs as aac/synthesis.wuffs's: a quarter-length complex FFT
+// between two rotations, in 64-bit block floating point. For N bins its
+// samples[0 .. 2N) hold N times the ISO IMDCT x[n] = (1/N) sum_k X[k]
+// cos(pi/N (n + N/2 + 1/2)(k + 1/2)), and t[i] = N x[N/2 - 1 - i],
+// t[N/2 + i] = -N x[N + i].
+
+pri struct block_transform?(
+        util          : base.utility,
+        // The transform outputs, in X units, times 2^fraction_bits.
+        fraction_bits : base.u32,
+        silent        : base.bool,
+) + (
+        wide          : wide_math,
+        // The Q54 input spectrum.
+        spectrum      : array[256] base.u64,
+        re            : array[128] base.u64,
+        im            : array[128] base.u64,
+        samples       : array[512] base.u64,
+        // 16 slots of 128 delay values, each slot with its fraction bits.
+        delay         : array[2048] base.u64,
+        delay_bits    : array[16] base.u32,
+        // Q24 output words: slot * 2048 + block * 256 + sample.
+        pcm           : array[32768] base.u32,
+)
+
+pri func block_transform.clear_delay!() {
+    var i : base.u32
+
+    while i < 2048 {
+        this.delay[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 16 {
+        this.delay_bits[i] = 64
+        i ~mod+= 1
+    }
+}
+
+// The cosine of phase * pi/4096 in Q62.
+pri func block_transform.cos_q62(phase: base.u32) base.u64 {
+    var p : base.u32[0 ..= 2048]
+    var v : base.u64
+    p = args.phase & 2047
+    if (args.phase & 2048) <> 0 {
+        p = 2048 - (args.phase & 2047)
+    }
+    v = AC3_COS_Q62[p]
+    if (((args.phase >> 12) ^ (args.phase >> 11)) & 1) <> 0 {
+        return (0 as base.u64) ~mod- v
+    }
+    return v
+}
+
+// Clamp a signed modular value to the signed 32-bit range.
+pri func block_transform.saturate(value: base.u64) base.u32 {
+    if (args.value ~mod+ 0x8000_0000) <= 0xFFFF_FFFF {
+        return (args.value & 0xFFFF_FFFF) as base.u32
+    } else if (args.value >> 63) <> 0 {
+        return 0x8000_0000
+    }
+    return 0x7FFF_FFFF
+}
+
+// Halve every FFT value, with rounding, until all magnitudes are below 2^61.
+pri func block_transform.normalize!(n4: base.u32) {
+    var peak   : base.u64
+    var k      : base.u32
+    var length : base.u32
+    var count  : base.u32
+    var half   : base.u64
+
+    while (k < args.n4) and (k < 128) {
+        peak |= this.wide.magnitude(v: this.re[k]) | this.wide.magnitude(v: this.im[k])
+        k ~mod+= 1
+    }
+    length = this.wide.bit_length(v: peak)
+    if length > 61 {
+        count = (length ~mod- 61) & 3
+        half = (1 as base.u64) ~mod<< ((count ~mod- 1) & 3)
+        this.fraction_bits ~mod-= count
+        k = 0
+        while (k < args.n4) and (k < 128) {
+            this.re[k] = this.util.sign_extend_rshift_u64(a: this.re[k] ~mod+ half, n: count & 3)
+            this.im[k] = this.util.sign_extend_rshift_u64(a: this.im[k] ~mod+ half, n: count & 3)
+            k ~mod+= 1
+        }
+    }
+}
+
+// The spectrum bin of transform input m: m itself for a 256-bin transform,
+// 2m + parity for the even (parity 0) or odd (parity 1) bins of a block.
+pri func block_transform.bin(short: base.bool, parity: base.u32, m: base.u32) base.u64 {
+    if args.short {
+        return this.spectrum[((2 * (args.m & 127)) + (args.parity & 1)) & 255]
+    }
+    return this.spectrum[args.m & 255]
+}
+
+// Transform 256 bins, or the 128 even or odd bins, into samples[0 .. 2N).
+// A silent input gives zero samples.
+pri func block_transform.transform!(short: base.bool, parity: base.u32) {
+    var n2   : base.u32
+    var k    : base.u32
+    var peak : base.u64
+
+    n2 = 256
+    if args.short {
+        n2 = 128
+    }
+    while (k < n2) and (k < 256) {
+        peak |= this.wide.magnitude(v: this.bin(short: args.short, parity: args.parity, m: k))
+        k ~mod+= 1
+    }
+    this.silent = peak == 0
+    if this.silent {
+        k = 0
+        while k < 512 {
+            this.samples[k] = 0
+            k ~mod+= 1
+        }
+        this.fraction_bits = 64
+        return nothing
+    }
+    this.transform_core!(short: args.short, parity: args.parity, peak: peak)
+}
+
+pri func block_transform.transform_core!(short: base.bool, parity: base.u32, peak: base.u64) {
+    var n2     : base.u32[..= 256]
+    var n4     : base.u32[..= 128]
+    var n8     : base.u32[..= 64]
+    var unit   : base.u32
+    var offset : base.u32
+    var shift  : base.u32[..= 1]
+    var k      : base.u32
+    var j      : base.u32
+    var e      : base.u32
+    var o      : base.u32
+    var size   : base.u32
+    var half   : base.u32
+    var stride : base.u32
+    var phase  : base.u32
+    var first_shift : base.u32[..= 64]
+    var length : base.u32
+    var a      : base.u64
+    var b      : base.u64
+    var c      : base.u64
+    var s      : base.u64
+    var tr     : base.u64
+    var ti     : base.u64
+    var er     : base.u64
+    var ei     : base.u64
+
+    // Rotation w[k] = exp(i pi (k + 1/8)/N): phase (4096 k + 512)/N.
+    n2 = 256
+    n4 = 128
+    n8 = 64
+    unit = 16
+    offset = 2
+    shift = 0
+    if args.short {
+        n2 = 128
+        n4 = 64
+        n8 = 32
+        unit = 32
+        offset = 4
+        shift = 1
+    }
+
+    // Scale the pre-rotation so that its peak magnitude is below 2^61.
+    length = this.wide.bit_length(v: args.peak)
+    first_shift = length.min(no_more_than: 62) + 2
+    this.fraction_bits = 116 ~mod- first_shift
+
+    // Pre-rotation into bit-reversed order: z[k] = (X[N-1-2k] + iX[2k]) w[k].
+    k = 0
+    while (k < n4) and (k < 128) {
+        a = this.bin(short: args.short, parity: args.parity, m: (n2 ~mod- 1) ~mod- (2 * k))
+        b = this.bin(short: args.short, parity: args.parity, m: 2 * k)
+        phase = (unit ~mod* k) ~mod+ offset
+        c = this.cos_q62(phase: phase)
+        s = this.cos_q62(phase: phase ~mod+ 6144)
+        j = (AC3_BIT_REVERSE_128[k] as base.u32) >> shift
+        this.re[j & 127] = this.wide.mul_shift(a: a, b: c, shift: first_shift) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: first_shift)
+        this.im[j & 127] = this.wide.mul_shift(a: a, b: s, shift: first_shift) ~mod+
+                this.wide.mul_shift(a: b, b: c, shift: first_shift)
+        k ~mod+= 1
+    }
+
+    // Radix-2 inverse FFT. Twiddle phases are in units of pi/4096:
+    // exp(2 pi i j/size) has phase j * 8192/size.
+    size = 2
+    stride = 4096
+    while (size <= n4) and (stride > 0) {
+        this.normalize!(n4: n4)
+        half = size >> 1
+        j = 0
+        while (j < half) and (j < 64) {
+            phase = j ~mod* stride
+            c = this.cos_q62(phase: phase)
+            s = this.cos_q62(phase: phase ~mod+ 6144)
+            e = j
+            while (e < n4) and (e < 128) {
+                o = (e ~mod+ half) & 127
+                a = this.re[o]
+                b = this.im[o]
+                tr = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                        this.wide.mul_shift(a: b, b: s, shift: 62)
+                ti = this.wide.mul_shift(a: a, b: s, shift: 62) ~mod+
+                        this.wide.mul_shift(a: b, b: c, shift: 62)
+                er = this.re[e]
+                ei = this.im[e]
+                this.re[e] = er ~mod+ tr
+                this.im[e] = ei ~mod+ ti
+                this.re[o] = er ~mod- tr
+                this.im[o] = ei ~mod- ti
+                e ~mod+= size
+            }
+            j ~mod+= 1
+        }
+        size ~mod<<= 1
+        stride >>= 1
+    }
+    this.normalize!(n4: n4)
+
+    // Post-rotation by the negated twiddles writes the middle half, then the
+    // IMDCT symmetries supply the outer quarters.
+    k = 0
+    while (k < n8) and (k < 64) {
+        j = ((n8 ~mod- 1) ~mod- k) & 127
+        phase = (unit ~mod* j) ~mod+ offset
+        c = this.cos_q62(phase: phase)
+        s = this.cos_q62(phase: phase ~mod+ 6144)
+        a = this.re[j]
+        b = this.im[j]
+        this.samples[(n4 ~mod+ (2 * j)) & 511] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        tr = ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+
+        o = (n8 ~mod+ k) & 127
+        phase = (unit ~mod* o) ~mod+ offset
+        c = this.cos_q62(phase: phase)
+        s = this.cos_q62(phase: phase ~mod+ 6144)
+        a = this.re[o]
+        b = this.im[o]
+        this.samples[(n4 ~mod+ (2 * o)) & 511] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * j) + 1)) & 511] =
+                ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * o) + 1)) & 511] = tr
+        k ~mod+= 1
+    }
+    k = 0
+    while (k < n4) and (k < 128) {
+        this.samples[k] = (0 as base.u64) ~mod- this.samples[((n2 ~mod- 1) ~mod- k) & 511]
+        this.samples[(((2 * n2) ~mod- 1) ~mod- k) & 511] = this.samples[(n2 ~mod+ k) & 511]
+        k ~mod+= 1
+    }
+}
+
+// Sets (wide.hi, wide.lo) to sample * weight as a signed 128-bit Q88 PCM
+// value, for a sample with fraction_bits fractional bits in X units and a
+// Q62 weight: the exact product has fraction_bits + 62 fractional bits in X
+// units, so fraction_bits + 47 in PCM units (X = 1 is 2^15), and 88 are kept.
+pri func block_transform.product!(sample: base.u64, weight: base.u64, fraction_bits: base.u32) {
+    var hi    : base.u64
+    var lo    : base.u64
+    var sum   : base.u64
+    var count : base.u32
+
+    this.wide.mul!(a: args.sample, b: args.weight)
+    hi = this.wide.hi
+    lo = this.wide.lo
+    if args.fraction_bits > 41 {
+        count = (args.fraction_bits ~mod- 41) & 127
+        if count < 64 {
+            sum = lo ~mod+ ((1 as base.u64) ~mod<< ((count ~mod- 1) & 63))
+            if sum < lo {
+                hi ~mod+= 1
+            }
+            lo = (sum >> (count & 63)) | (hi ~mod<< ((64 ~mod- count) & 63))
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: count & 63)
+        } else if count == 64 {
+            if (lo >> 63) <> 0 {
+                hi ~mod+= 1
+            }
+            lo = hi
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        } else {
+            hi ~mod+= (1 as base.u64) ~mod<< ((count ~mod- 65) & 63)
+            lo = this.util.sign_extend_rshift_u64(a: hi, n: (count ~mod- 64) & 63)
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        }
+    } else if args.fraction_bits < 41 {
+        count = (41 ~mod- args.fraction_bits) & 63
+        hi = (hi ~mod<< count) | (lo >> ((64 ~mod- count) & 63))
+        lo ~mod<<= count
+    }
+    this.wide.hi = hi
+    this.wide.lo = lo
+}
+
+// The Q24 word, rounded to odd and saturated, of the Q88 sum a + b.
+pri func block_transform.q24(a_hi: base.u64, a_lo: base.u64, b_hi: base.u64, b_lo: base.u64) base.u32 {
+    var hi  : base.u64
+    var lo  : base.u64
+    var q   : base.u64
+
+    lo = args.a_lo ~mod+ args.b_lo
+    hi = args.a_hi ~mod+ args.b_hi
+    if lo < args.a_lo {
+        hi ~mod+= 1
+    }
+    // Q88 PCM to Q24 full-scale units (PCM times 2^9): round down, then set
+    // the low bit if inexact.
+    q = this.util.sign_extend_rshift_u64(a: hi, n: 15)
+    if ((hi & 0x7FFF) | lo) <> 0 {
+        q |= 1
+    }
+    return this.saturate(value: q)
+}
+
+// Transforms the spectrum and writes one block of 256 Q24 words for the
+// channel in delay slot slot, at pcm[base ..], updating the slot's delay.
+pri func block_transform.synthesize!(slot: base.u32, short: base.bool, base: base.u32) {
+    var dbase   : base.u32[..= 1920]
+    var i       : base.u32
+    var d       : base.u64
+    var t       : base.u64
+    var d_bits  : base.u32
+    var t_bits  : base.u32
+    var a_hi    : base.u64
+    var a_lo    : base.u64
+    var b_hi    : base.u64
+    var b_lo    : base.u64
+    var w_lo    : base.u64
+    var w_hi    : base.u64
+    var out     : base.u32
+
+    dbase = (args.slot & 15) * 128
+    d_bits = this.delay_bits[args.slot & 15]
+    this.transform!(short: args.short, parity: 0)
+    t_bits = this.fraction_bits
+    while i < 128 {
+        d = this.delay[(dbase + i) & 2047]
+        if not args.short {
+            t = this.samples[i]
+        } else if i >= 64 {
+            t = this.samples[(i - 64) & 511]
+        } else {
+            t = (0 as base.u64) ~mod- this.samples[(191 - i) & 511]
+        }
+        w_lo = AC3_WINDOW_Q62[i]
+        w_hi = AC3_WINDOW_Q62[255 - i]
+        // out[i] = d w[255 - i] - t w[i]
+        this.product!(sample: d, weight: w_hi, fraction_bits: d_bits)
+        a_hi = this.wide.hi
+        a_lo = this.wide.lo
+        this.product!(sample: (0 as base.u64) ~mod- t, weight: w_lo, fraction_bits: t_bits)
+        b_hi = this.wide.hi
+        b_lo = this.wide.lo
+        out = this.q24(a_hi: a_hi, a_lo: a_lo, b_hi: b_hi, b_lo: b_lo)
+        this.pcm[(args.base ~mod+ i) & 32767] = out
+        // out[255 - i] = d w[i] + t w[255 - i]
+        this.product!(sample: d, weight: w_lo, fraction_bits: d_bits)
+        a_hi = this.wide.hi
+        a_lo = this.wide.lo
+        this.product!(sample: t, weight: w_hi, fraction_bits: t_bits)
+        b_hi = this.wide.hi
+        b_lo = this.wide.lo
+        out = this.q24(a_hi: a_hi, a_lo: a_lo, b_hi: b_hi, b_lo: b_lo)
+        this.pcm[(args.base ~mod+ (255 - i)) & 32767] = out
+        i ~mod+= 1
+    }
+
+    // The new delay: t[128 ..] of a 256-bin block, or the odd transform.
+    if args.short {
+        this.transform!(short: true, parity: 1)
+    }
+    i = 0
+    while i < 128 {
+        if not args.short {
+            d = (0 as base.u64) ~mod- this.samples[(256 + i) & 511]
+        } else if i < 64 {
+            d = this.samples[(63 - i) & 511]
+        } else {
+            d = (0 as base.u64) ~mod- this.samples[(64 + i) & 511]
+        }
+        this.delay[(dbase + i) & 2047] = d
+        i ~mod+= 1
+    }
+    this.delay_bits[args.slot & 15] = this.fraction_bits
+}

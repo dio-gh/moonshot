@@ -1,0 +1,168 @@
+// The interpolation positions and phases are invariant across rows. Form
+// four independent 8-tap dot products from two adjacent pairs of gathers.
+// Reuse those masks and coefficient vectors for a strip of up to 32 rows.
+pri func inter_predictor.upscale_pair(phase: base.u32[..= 63], tap: base.u32[..= 6]) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    a = this.signed_bits(value: UPSCALE_FILTER[args.phase][args.tap])
+    b = this.signed_bits(value: UPSCALE_FILTER[args.phase][args.tap + 1])
+    return (a & 65535) | ((b & 65535) << 16)
+}
+
+pri func inter_predictor.upscale_middle!(src: roslice base.u8, dst: slice base.u8,
+        src_stride: base.u32[..= 32768], dst_stride: base.u32[..= 32768],
+        full: base.u32[..= 32768], rows: base.u32[..= 16384], byte_shift: base.u32[..= 1],
+        initial: base.u32[..= 16383], step: base.u32, maximum: base.u32[..= 4095]) base.u32,
+        choosy,
+{
+    return 0
+}
+
+pri func inter_predictor.upscale_middle_x86_sse42!(src: roslice base.u8, dst: slice base.u8,
+        src_stride: base.u32[..= 32768], dst_stride: base.u32[..= 32768],
+        full: base.u32[..= 32768], rows: base.u32[..= 16384], byte_shift: base.u32[..= 1],
+        initial: base.u32[..= 16383], step: base.u32, maximum: base.u32[..= 4095]) base.u32,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var first : base.u32
+    var last : base.u32
+    var x : base.u32
+    var sx : base.u32
+    var y : base.u32
+    var top : base.u32
+    var bottom : base.u32
+    var pos : base.u32
+    var base_col : base.u32
+    var p0 : base.u32[..= 63]
+    var p1 : base.u32[..= 63]
+    var p2 : base.u32[..= 63]
+    var p3 : base.u32[..= 63]
+    var d1 : base.u32[..= 3]
+    var d2 : base.u32[..= 3]
+    var d3 : base.u32[..= 3]
+    var offset : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var m0 : base.x86_m128i
+    var m1 : base.x86_m128i
+    var v0 : base.x86_m128i
+    var v1 : base.x86_m128i
+    var w0 : base.x86_m128i
+    var w1 : base.x86_m128i
+    var w2 : base.x86_m128i
+    var w3 : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var result : base.x86_m128i
+    var pack : base.x86_m128i
+    var mask : base.x86_m128i
+
+    if (args.src_stride < 24) or (args.step == 0) or (args.step > 16384) {
+        return 0
+    }
+    // A group starts at floor(pos / 16384) - 4. Require the complete
+    // 16-byte (8-bit) or 12-sample (10/12-bit) source inside the same row.
+    first = (((65536 - args.initial) + args.step) - 1) / args.step
+    last = (((((args.src_stride ~sat- 11) << 14) ~sat- args.initial) + args.step) ~sat- 1) / args.step
+    last = last.min(no_more_than: args.full)
+    last = first ~sat+ ((last ~sat- first) & 0xFFFC)
+    if (first >= last) or (last > args.full) or (last > 32768) {
+        return 0
+    }
+    pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0x8080_8080_8080_8080)
+    mask = util.make_m128i_repeat_u16(a: args.maximum as base.u16)
+    while top < args.rows {
+        bottom = args.rows.min(no_more_than: top ~sat+ 32)
+        x = first
+        pos = args.initial ~mod+ (x ~mod* args.step)
+        while x < last {
+            base_col = pos >> 14
+            sx = base_col ~sat- 4
+            p0 = (pos >> 8) & 63
+            pos ~mod+= args.step
+            p1 = (pos >> 8) & 63
+            d1 = ((pos >> 14) ~sat- base_col) & 3
+            pos ~mod+= args.step
+            p2 = (pos >> 8) & 63
+            d2 = ((pos >> 14) ~sat- base_col) & 3
+            pos ~mod+= args.step
+            p3 = (pos >> 8) & 63
+            d3 = ((pos >> 14) ~sat- base_col) & 3
+            pos ~mod+= args.step
+            // step <= 16384 proves that the fourth source starts at
+            // most three samples after the first. Gather two taps per lane.
+            if args.byte_shift == 0 {
+                m0 = util.make_m128i_multiple_u32(a00: 0x8001_8000, a01: 0x8001_8000 + (d1 * 0x1_0001),
+                        a02: 0x8001_8000 + (d2 * 0x1_0001), a03: 0x8001_8000 + (d3 * 0x1_0001))
+                m1 = m0._mm_add_epi8(b: util.make_m128i_repeat_u32(a: 0x0002_0002))
+            } else {
+                m0 = util.make_m128i_multiple_u32(a00: 0x0302_0100, a01: 0x0302_0100 + (d1 * 0x0202_0202),
+                        a02: 0x0302_0100 + (d2 * 0x0202_0202), a03: 0x0302_0100 + (d3 * 0x0202_0202))
+                m1 = m0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+            }
+            w0 = util.make_m128i_multiple_u32(
+                    a00: this.upscale_pair(phase: p0, tap: 0), a01: this.upscale_pair(phase: p1, tap: 0),
+                    a02: this.upscale_pair(phase: p2, tap: 0), a03: this.upscale_pair(phase: p3, tap: 0))
+            w1 = util.make_m128i_multiple_u32(
+                    a00: this.upscale_pair(phase: p0, tap: 2), a01: this.upscale_pair(phase: p1, tap: 2),
+                    a02: this.upscale_pair(phase: p2, tap: 2), a03: this.upscale_pair(phase: p3, tap: 2))
+            w2 = util.make_m128i_multiple_u32(
+                    a00: this.upscale_pair(phase: p0, tap: 4), a01: this.upscale_pair(phase: p1, tap: 4),
+                    a02: this.upscale_pair(phase: p2, tap: 4), a03: this.upscale_pair(phase: p3, tap: 4))
+            w3 = util.make_m128i_multiple_u32(
+                    a00: this.upscale_pair(phase: p0, tap: 6), a01: this.upscale_pair(phase: p1, tap: 6),
+                    a02: this.upscale_pair(phase: p2, tap: 6), a03: this.upscale_pair(phase: p3, tap: 6))
+            y = top
+            while y < bottom {
+                offset = ((((y ~mod* args.src_stride) ~mod+ sx) ~mod<< args.byte_shift) as base.u64)
+                if offset > args.src.length() {
+                    return 0
+                }
+                src = args.src[offset ..]
+                offset = ((((y ~mod* args.dst_stride) ~mod+ x) ~mod<< args.byte_shift) as base.u64)
+                if offset > args.dst.length() {
+                    return 0
+                }
+                dst = args.dst[offset ..]
+                if (src.length() < 16) or (dst.length() < 4) {
+                    return 0
+                }
+                v0 = util.make_m128i_slice128(a: src[.. 16])
+                if args.byte_shift == 0 {
+                    v1 = v0._mm_srli_si128(imm8: 4)
+                } else {
+                    if src.length() < 24 {
+                        return 0
+                    }
+                    v0 = v0._mm_and_si128(b: mask)
+                    v1 = util.make_m128i_slice128(a: src[8 .. 24])._mm_and_si128(b: mask)
+                }
+                a = v0._mm_shuffle_epi8(b: m0)._mm_madd_epi16(b: w0)
+                b = v0._mm_shuffle_epi8(b: m1)._mm_madd_epi16(b: w1)
+                c = v1._mm_shuffle_epi8(b: m0)._mm_madd_epi16(b: w2)
+                d = v1._mm_shuffle_epi8(b: m1)._mm_madd_epi16(b: w3)
+                result = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))
+                // Logical and arithmetic shifts have identical low 16 bits.
+                // Even 8 * 4095 * 128 / 128 fits a signed 16-bit result.
+                result = result._mm_add_epi32(b: util.make_m128i_repeat_u32(a: 64)).
+                        _mm_srli_epi32(imm8: 7)._mm_shuffle_epi8(b: pack)
+                if args.byte_shift == 0 {
+                    dst.poke_u32le!(a: result._mm_packus_epi16(b: result).truncate_u32())
+                } else {
+                    if dst.length() < 8 {
+                        return 0
+                    }
+                    result = result._mm_max_epi16(b: util.make_m128i_repeat_u16(a: 0))._mm_min_epi16(b: mask)
+                    result.store_slice64!(a: dst[.. 8])
+                }
+                y ~sat+= 1
+            }
+            x ~sat+= 4
+        }
+        top = bottom
+    }
+    return first | (last ~mod<< 16)
+}

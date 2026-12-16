@@ -1,0 +1,510 @@
+// Planar Y, U, V reconstruction. The workspace-free entry point accepts
+// constant luma and midpoint chroma in 4:2:0 only.
+
+// Limit the wider reconstruction surface to the same padded luma area
+// as 16384x16384. Width counts the upscaled output. The coded picture
+// is never wider. Super-resolution and restoration can require both.
+pri func frame_header.supported_surface() base.bool {
+    var w : base.u32[..= 8192]
+    var h : base.u32[..= 8192]
+
+    w = (this.output_width() + 7) >> 3
+    h = (this.height + 7) >> 3
+    return (w <= 4096) and (h <= 2048) and ((w * h) <= 4194304)
+}
+
+pri func frame_header.is_420() base.bool {
+    return (this.sub_x == 1) and (this.sub_y == 1)
+}
+
+// The padded reconstruction has luma dimensions divisible by eight.
+// Tight output and imported references instead round each axis up.
+pri func frame_header.color_chroma_samples() base.u64 {
+    return this.color_luma_samples() >> (this.sub_x + this.sub_y)
+}
+
+pri func frame_header.chroma_samples(width: base.u32[..= 65536], height: base.u32[..= 65536]) base.u64 {
+    return (((args.width + this.sub_x) >> this.sub_x) as base.u64) *
+            (((args.height + this.sub_y) >> this.sub_y) as base.u64)
+}
+
+pub func decoder.decode_yuv420!(dst: slice base.u8, src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_color!(dst: args.dst, workbuf: args.dst[.. 0], src: args.src, spatial: false, private_cell: false, only_420: true)
+    if status.is_ok() and (this.frame.grain[0] <> 0) {
+        status = this.apply_grain!(dst: args.dst)
+    }
+    return status
+}
+
+pub status "#short AV1 work buffer"
+
+pub func decoder.yuv420_workbuf_len() base.u32 {
+    if (not this.frame.is_420()) or this.frame.twelve {
+        return 0
+    }
+    return this.yuv_workbuf_len()
+}
+
+// Required workspace after a successful parse. Plane dimensions are
+// derived from the padded luma grid. Return zero if the key workspace
+// would exceed this API's 32-bit limit.
+pub func decoder.yuv_workbuf_len() base.u32 {
+    var size : base.u64
+
+    if not this.frame.supported_surface() {
+        return 0
+    }
+    size = this.frame.color_filter_workbuf_len(bit_depth: this.sequence.bit_depth, inter: false)
+    size ~sat+= this.frame.segment_map_bytes()
+    if this.frame.restoration_active {
+        size ~sat+= this.restoration_table_len() as base.u64
+        size ~sat+= this.frame.restoration_picture_bytes(bit_depth: this.sequence.bit_depth)
+    }
+    if size > 0xFFFF_FFFF {
+        return 0
+    }
+    return size as base.u32
+}
+
+pri func decoder.cdef_index_count(width: base.u32, height: base.u32) base.u32 {
+    var w : base.u32[..= 32768]
+    var h : base.u32[..= 16384]
+    w = args.width.min(no_more_than: 32768)
+    h = args.height.min(no_more_than: 16384)
+    return ((w + 63) >> 6) * ((h + 63) >> 6)
+}
+
+// Decode tight Y, U, V into dst using one byte per 8-bit sample and two
+// little-endian bytes per 10-bit sample. Monochrome inputs produce native Y
+// and midpoint U and V in the same 4:2:0 layout. Input, output and workspace
+// must be disjoint. Workspace is mutable on any result.
+pub func decoder.decode_yuv420_with_workbuf!(dst: slice base.u8, workbuf: slice base.u8,
+        src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_color!(dst: args.dst, workbuf: args.workbuf, src: args.src,
+            spatial: true, private_cell: false, only_420: true)
+    if status.is_ok() and (this.frame.grain[0] <> 0) {
+        status = this.apply_grain!(dst: args.dst)
+    }
+    return status
+}
+
+// Store the three planes in sequence order. Samples use one byte at 8 bits
+// or two little-endian bytes at 10 and 12 bits. Plane dimensions follow
+// subsampling_x and subsampling_y from the parsed sequence.
+pub func decoder.decode_yuv_with_workbuf!(dst: slice base.u8, workbuf: slice base.u8,
+        src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_color!(dst: args.dst, workbuf: args.workbuf, src: args.src,
+            spatial: true, private_cell: false, only_420: false)
+    if status.is_ok() and (this.frame.grain[0] <> 0) {
+        status = this.apply_grain!(dst: args.dst)
+    }
+    return status
+}
+
+// Only the luma plane is coded for monochrome. Materialize neutral chroma
+// once before filtering or publishing a reference. The caller supplies the
+// padded reconstruction picture and no metadata. Width and height are both
+// multiples of eight, so high-depth chroma occupies complete 64-bit words.
+pri func decoder.set_neutral_chroma!(picture: slice base.u8, luma_samples: base.u64,
+        byte_shift: base.u32[..= 1], twelve: base.bool) base.status {
+    var start : base.u64
+    var end : base.u64
+    var word : slice base.u8
+    var packed : base.u64
+
+    start = args.luma_samples ~mod<< args.byte_shift
+    end = args.picture.length()
+    if (start > end) or (end > args.picture.length()) or (((end ~sat- start) & 7) <> 0) {
+        return "#short AV1 work buffer"
+    }
+    if args.byte_shift == 0 {
+        args.picture[start .. end].bulk_memset!(byte_value: 128)
+    } else {
+        packed = 0x0200_0200_0200_0200
+        if args.twelve {
+            packed = 0x0800_0800_0800_0800
+        }
+        iterate (word = args.picture[start .. end])(length: 8, advance: 8, unroll: 4) {
+            word.poke_u64le!(a: packed)
+        }
+    }
+    return ok
+}
+
+pri struct color_frame_layout?(
+    width_mi : base.u32[..= 16384],
+    height_mi : base.u32[..= 16384],
+    sb_log2 : base.u32[..= 5],
+    byte_shift : base.u32[..= 1],
+    y_size : base.u64,
+    uv_size : base.u64,
+    total : base.u64,
+    work_size : base.u64,
+    luma_work_size : base.u64,
+    picture_size : base.u64,
+    grid_end : base.u64,
+    metadata_end : base.u64,
+    restoration_start : base.u64,
+)
+
+// An aligned, unfiltered key has no metadata or padding in its workspace.
+// Its private output can serve as the entire reconstruction buffer.
+pri func decoder.key_fits_cell() base.bool {
+    return this.frame.is_420() and (not this.frame.twelve) and (this.frame.width == this.frame.output_width()) and this.frame.no_filter and (((this.frame.width | this.frame.height) & 7) == 0) and
+            ((this.yuv420_workbuf_len() as base.u64) == this.frame.color_picture_bytes(bit_depth: this.sequence.bit_depth))
+}
+
+pri func decoder.decode_color!(dst: slice base.u8, workbuf: slice base.u8,
+        src: roslice base.u8, spatial: base.bool, private_cell: base.bool, only_420: base.bool) base.status {
+    var status : base.status
+    var i : base.u32[..= MAX_TILE_COUNT]
+    var sample : base.u8
+    var work : slice base.u8
+    var direct : base.bool
+
+    status = this.parse!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if args.only_420 and ((not this.frame.is_420()) or this.frame.twelve) {
+        return "#unsupported AV1 feature"
+    }
+    work = args.workbuf
+    direct = args.private_cell and args.spatial and this.key_fits_cell()
+    if direct {
+        work = args.dst
+    }
+    status = this.prepare_color_frame!(workbuf: work, output_len: args.dst.length(), spatial: args.spatial)
+    if not status.is_ok() {
+        return status
+    }
+    while (i < MAX_TILE_COUNT) and (i < this.tiles_parsed) {
+        status = this.decode_color_tile!(src: args.src, workbuf: work, index: i)
+        if not status.is_ok() {
+            return status
+        }
+        if not args.spatial {
+            if i == 0 {
+                sample = this.tile.lossy.y_sample
+            } else if sample <> this.tile.lossy.y_sample {
+                return "#unsupported AV1 feature"
+            }
+        }
+        i += 1
+    }
+    if direct {
+        return ok
+    }
+    if args.spatial {
+        status = this.finish_color_frame!(dst: args.dst, workbuf: args.workbuf, filtered: false, restored: false)
+        return status
+    }
+    if (this.color_layout.y_size > this.color_layout.total) or (this.color_layout.total > args.dst.length()) or
+            (this.color_layout.y_size > args.dst.length()) {
+        return "#short AV1 output buffer"
+    }
+    args.dst[.. this.color_layout.y_size].bulk_memset!(byte_value: sample)
+    args.dst[this.color_layout.y_size .. this.color_layout.total].bulk_memset!(byte_value: 128)
+    return ok
+}
+
+pri func decoder.prepare_color_frame!(workbuf: slice base.u8, output_len: base.u64,
+        spatial: base.bool) base.status {
+    var width : base.u32[..= 65536]
+    var height : base.u32[..= 65536]
+    var active_filters : base.bool
+    var width_mi : base.u32[..= 16384]
+    var height_mi : base.u32[..= 16384]
+    var sb_log2 : base.u32[..= 5]
+    var byte_shift : base.u32[..= 1]
+    var tile_width_mi : base.u32
+    var tile_height_mi : base.u32
+    var y_size : base.u64
+    var uv_size : base.u64
+    var total : base.u64
+    var work_size : base.u64
+    var luma_work_size : base.u64
+    var picture_size : base.u64
+    var grid_end : base.u64
+    var metadata_end : base.u64
+    var restoration_start : base.u64
+    var status : base.status
+
+    active_filters = not this.frame.no_filter
+    if ((this.sequence.bit_depth <> 8) and
+            (((this.sequence.bit_depth <> 10) and (this.sequence.bit_depth <> 12)) or (not args.spatial))) or
+            ((not args.spatial) and (this.sequence.monochrome <> 0)) or
+            ((not args.spatial) and ((not this.frame.plain_quant) or (this.frame.base_q == 0))) or
+            ((this.frame.allow_intrabc or this.frame.delta_lf_present) and (not args.spatial)) or
+            (this.frame.screen_content_tools and (not args.spatial)) or
+            ((active_filters or this.frame.segments.enabled) and (not args.spatial)) {
+        return "#unsupported AV1 feature"
+    }
+    width = this.frame.width
+    height = this.frame.height
+    if (not args.spatial) and (width <> this.frame.output_width()) {
+        return "#unsupported AV1 feature"
+    }
+    if args.spatial and (not this.frame.supported_surface()) {
+        return "#unsupported AV1 feature"
+    }
+    if this.sequence.bit_depth > 8 {
+        byte_shift = 1
+    }
+    y_size = (this.frame.output_width() as base.u64) * (height as base.u64)
+    uv_size = this.frame.chroma_samples(width: this.frame.output_width(), height: height)
+    y_size ~mod<<= byte_shift
+    uv_size ~mod<<= byte_shift
+    total = y_size ~sat+ (uv_size ~sat+ uv_size)
+    if (total > args.output_len) or (y_size > args.output_len) or (y_size > total) {
+        return "#short AV1 output buffer"
+    }
+
+    width_mi = ((width + 7) >> 3) << 1
+    height_mi = ((height + 7) >> 3) << 1
+    if args.spatial {
+        luma_work_size = this.frame.color_luma_samples()
+        picture_size = this.frame.color_picture_bytes(bit_depth: this.sequence.bit_depth)
+        grid_end = picture_size ~sat+ this.frame.color_tx_grid_bytes()
+        restoration_start = grid_end ~sat+ this.frame.color_block_filter_grid_bytes(inter: false)
+        restoration_start ~sat+= this.frame.color_cdef_indices_bytes()
+        metadata_end = restoration_start
+        metadata_end ~sat+= this.restoration_table_len() as base.u64
+        metadata_end ~sat+= this.frame.segment_map_bytes()
+        work_size = this.yuv_workbuf_len() as base.u64
+        if work_size == 0 {
+            return "#unsupported AV1 feature"
+        }
+        if (picture_size > grid_end) or (grid_end > metadata_end) or (metadata_end > work_size) or
+                (work_size > args.workbuf.length()) or (grid_end > args.workbuf.length()) or
+                (metadata_end > args.workbuf.length()) {
+            return "#short AV1 work buffer"
+        }
+        if (picture_size > metadata_end) or (picture_size > args.workbuf.length()) {
+            return "#short AV1 work buffer"
+        }
+        if this.sequence.monochrome <> 0 {
+            status = this.set_neutral_chroma!(picture: args.workbuf[.. picture_size],
+                    luma_samples: luma_work_size, byte_shift: byte_shift, twelve: this.frame.twelve)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        args.workbuf[picture_size .. metadata_end].bulk_memset!(byte_value: 0)
+        if (grid_end > restoration_start) or (restoration_start > args.workbuf.length()) {
+            return "#short AV1 work buffer"
+        }
+    }
+    this.prepare_restoration!(offset: restoration_start)
+    sb_log2 = 4
+    if this.sequence.use_128_superblock {
+        sb_log2 = 5
+    }
+    tile_width_mi = this.frame.tile_width_sb << sb_log2
+    tile_height_mi = this.frame.tile_height_sb << sb_log2
+    if (tile_width_mi == 0) or (tile_height_mi == 0) or
+            (tile_width_mi > 1024) or (tile_height_mi > 4096) {
+        return "#unsupported AV1 feature"
+    }
+    this.tile.configure_color!(quant: this.frame.color_quant_config(), coding: this.frame.color_coding_config(),
+            byte_shift: byte_shift, sb_log2: sb_log2, stride: width_mi << 2, luma_samples: luma_work_size,
+            filter_intra: this.sequence.enable_filter_intra, filter_edges: this.sequence.enable_intra_edge_filter)
+    this.tile.lossy.segments.configure!(flags: this.frame.segments.tile_flags(),
+            features: this.frame.segments.features[..] as ptr array[8] base.u64)
+    this.tile.lossy.segment_map_offset = metadata_end ~sat- this.frame.segment_map_bytes()
+    this.tile.lossy.delta_lf_count = this.frame.delta_lf_count(monochrome: this.sequence.monochrome <> 0)
+    this.tile.lossy.delta_lf_resolution = this.frame.delta_lf_resolution
+    this.tile.lossy.block_filter = this.frame.block_filter_active()
+    if this.tile.lossy.block_filter {
+        this.tile.lossy.filter_deltas_enabled = this.frame.loop_filter_delta_enabled
+        this.tile.lossy.filter_ref_deltas[0] = this.frame.loop_filter_intra_delta
+        this.tile.general_inter.levels = this.frame.loop_filter_levels
+        this.tile.general_inter.filter_offset = grid_end
+    }
+    this.tile.lossy.monochrome = this.sequence.monochrome <> 0
+    this.color_layout.width_mi = width_mi
+    this.color_layout.height_mi = height_mi
+    this.color_layout.sb_log2 = sb_log2
+    this.color_layout.byte_shift = byte_shift
+    this.color_layout.y_size = y_size
+    this.color_layout.uv_size = uv_size
+    this.color_layout.total = total
+    this.color_layout.work_size = work_size
+    this.color_layout.luma_work_size = luma_work_size
+    this.color_layout.picture_size = picture_size
+    this.color_layout.grid_end = grid_end
+    this.color_layout.metadata_end = metadata_end
+    this.color_layout.restoration_start = restoration_start
+    return ok
+}
+
+pri func decoder.decode_color_tile!(src: roslice base.u8, workbuf: slice base.u8,
+        index: base.u32[..= MAX_TILE_INDEX]) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+    var work : slice base.u8
+
+    if args.index >= this.tiles_parsed {
+        return base."#bad argument"
+    }
+    if this.color_layout.metadata_end > args.workbuf.length() {
+        return "#short AV1 work buffer"
+    }
+    work = args.workbuf[.. this.color_layout.metadata_end]
+    offset = this.tile_offsets[args.index] as base.u64
+    end = offset + (this.tile_sizes[args.index] as base.u64)
+    if (offset >= end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.prepare_color_tile!(index: args.index)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.tile.decode!(src: args.src[offset .. end], work: work, metadata: work, sb_log2: this.color_layout.sb_log2,
+            references: args.src[.. 0], projected: args.src[.. 0], motion: args.workbuf[.. 0], scratch: args.workbuf[.. 0])
+    if not status.is_ok() {
+        return status
+    }
+    status = this.finish_color_tile_entropy!(index: args.index)
+    return status
+}
+
+pri func decoder.prepare_color_tile!(index: base.u32[..= MAX_TILE_INDEX]) base.status {
+    var status : base.status
+    var tile_x : base.u32
+    var tile_y : base.u32
+    var tile_w : base.u32
+    var tile_h : base.u32
+    var sb_log2 : base.u32[..= 5]
+
+    if args.index >= this.tiles_parsed {
+        return base."#bad argument"
+    }
+    sb_log2 = this.color_layout.sb_log2
+    tile_x = this.frame.tile_x(index: args.index, edge: 0, sb_log2: sb_log2)
+    tile_y = this.frame.tile_y(index: args.index, edge: 0, sb_log2: sb_log2)
+    tile_w = this.frame.tile_x(index: args.index, edge: 1, sb_log2: sb_log2)
+    tile_h = this.frame.tile_y(index: args.index, edge: 1, sb_log2: sb_log2)
+    tile_w = tile_w.min(no_more_than: this.color_layout.width_mi) ~sat- tile_x
+    tile_h = tile_h.min(no_more_than: this.color_layout.height_mi) ~sat- tile_y
+    if (tile_w == 0) or (tile_h == 0) {
+        return "#bad AV1 bitstream"
+    }
+    this.tile.cols = tile_w.min(no_more_than: 1024)
+    this.tile.rows = tile_h.min(no_more_than: 4096)
+    this.tile.lossy.tile_col = tile_x
+    this.tile.lossy.tile_row = tile_y
+    if this.retain_entropy {
+        this.tile.prepare_entropy_cdfs!()
+        if this.frame.disable_frame_end_update_cdf and (args.index == 0) {
+            status = this.tile.export_entropy_cdfs!(dst: this.saved_entropy[..])
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    this.tile.general_inter.enabled = false
+    this.tile.inter_copy.enabled = false
+    return ok
+}
+
+pri func decoder.finish_color_tile_entropy!(index: base.u32[..= MAX_TILE_INDEX]) base.status {
+    var status : base.status
+
+    if this.retain_entropy and (not this.frame.disable_frame_end_update_cdf) and
+            (args.index == this.frame.context_update_tile_id) {
+        status = this.tile.export_entropy_cdfs!(dst: this.saved_entropy[..])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func decoder.finish_color_frame!(dst: slice base.u8, workbuf: slice base.u8,
+        filtered: base.bool, restored: base.bool) base.status {
+    var status : base.status
+    var pixels : base.u64
+    var tx_end : base.u64
+    var block_end : base.u64
+    var indices_end : base.u64
+    var metadata_end : base.u64
+    var cdef_end : base.u64
+    var work_size : base.u64
+    var total : base.u64
+    var picture : roslice base.u8
+    var cdef_picture : slice base.u8
+    var deblocked : slice base.u8
+    var restored : slice base.u8
+
+    pixels = this.color_layout.picture_size
+    tx_end = this.color_layout.grid_end
+    block_end = tx_end ~sat+ this.frame.color_block_filter_grid_bytes(inter: false)
+    indices_end = this.color_layout.restoration_start
+    metadata_end = this.color_layout.metadata_end
+    work_size = this.color_layout.work_size
+    total = this.color_layout.total
+    if total > args.dst.length() {
+        return "#short AV1 output buffer"
+    }
+    cdef_end = metadata_end ~sat+ this.frame.color_cdef_bytes(bit_depth: this.sequence.bit_depth)
+    if (pixels > tx_end) or (tx_end > block_end) or (block_end > indices_end) or
+            (block_end > args.workbuf.length()) or (indices_end > metadata_end) or
+            (metadata_end > cdef_end) or (cdef_end > work_size) or (work_size > args.workbuf.length()) or
+            (pixels > args.workbuf.length()) or (tx_end > args.workbuf.length()) or
+            (indices_end > args.workbuf.length()) or (metadata_end > args.workbuf.length()) or
+            (cdef_end > args.workbuf.length()) {
+        return "#short AV1 work buffer"
+    }
+    deblocked = args.workbuf[.. pixels]
+    cdef_picture = args.workbuf[metadata_end .. cdef_end]
+    picture = deblocked
+    if (not this.frame.no_filter) and (not args.filtered) {
+        status = this.apply_color_filters!(picture: deblocked, tx_grid: args.workbuf[pixels .. tx_end],
+                block_filter_grid: args.workbuf[tx_end .. block_end], cdef_indices: args.workbuf[block_end .. indices_end],
+                cdef_picture: cdef_picture, width: this.frame.width, height: this.frame.height,
+                sub_x: this.frame.sub_x, sub_y: this.frame.sub_y, bit_depth: this.sequence.bit_depth,
+                inter: block_end > tx_end, levels: this.frame.loop_filter_levels,
+                sharpness: this.frame.loop_filter_sharpness, intra_delta: this.frame.loop_filter_intra_delta,
+                y_strengths: this.frame.cdef_y_strengths, uv_strengths: this.frame.cdef_uv_strengths,
+                bits: this.frame.cdef_bits, damping: this.frame.cdef_damping)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if cdef_end > metadata_end {
+        picture = cdef_picture
+    }
+    if this.frame.width <> this.frame.output_width() {
+        status = this.finish_superres!(dst: args.dst[.. total], deblocked: deblocked, cdef: picture,
+                metadata: args.workbuf[.. metadata_end], scratch: args.workbuf[cdef_end .. work_size],
+                width: this.frame.width, height: this.frame.height, full: this.frame.output_width(),
+                byte_shift: this.color_layout.byte_shift, has_cdef: cdef_end > metadata_end,
+                sub_x: this.frame.sub_x, sub_y: this.frame.sub_y, bit_depth: this.sequence.bit_depth)
+        return status
+    }
+    if this.frame.restoration_active {
+        restored = args.workbuf[cdef_end .. work_size]
+        if not args.restored {
+            status = this.tile.restoration.restore_color!(dst: restored, deblocked: deblocked,
+                    cdef: picture, metadata: args.workbuf[.. metadata_end])
+            if not status.is_ok() {
+                return status
+            }
+        }
+        picture = restored
+    }
+    status = this.copy_color_planes!(dst: args.dst[.. total], work: picture,
+            width: this.frame.width, height: this.frame.height, stride: this.color_layout.width_mi << 2,
+            y_size: this.color_layout.y_size, uv_size: this.color_layout.uv_size,
+            luma_work_size: this.color_layout.luma_work_size ~mod<< this.color_layout.byte_shift,
+            byte_shift: this.color_layout.byte_shift, sub_x: this.frame.sub_x, sub_y: this.frame.sub_y)
+    return status
+}

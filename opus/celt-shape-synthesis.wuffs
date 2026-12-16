@@ -1,0 +1,397 @@
+// Fixed CELT shape reconstruction helpers, RFC 6716 section 4.3.4.
+// Based on libopus 1.6.1 celt/bands.c and celt/vq.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for the BSD terms.
+
+pri const CELT_SHAPE_UNITY   : base.u32 = 0x7FFF_FFFF
+pri const CELT_SHAPE_POS_ONE : base.u32 = 0x0100_0000
+pri const CELT_SHAPE_NEG_ONE : base.u32 = 0xFF00_0000
+
+pri func celt_prefix.shape_copy!(dst: nptr array[960] base.u32, out_start: base.u32,
+        src: nptr array[960] base.u32, in_start: base.u32, count: base.u32) base.status {
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    if args.count > 960 {
+        return "#invalid CELT shape"
+    }
+    while i < args.count {
+        j = args.out_start ~sat+ i
+        k = args.in_start ~sat+ i
+        if (j >= 960) or (args.dst == nullptr) {
+            return "#invalid CELT shape"
+        }
+        if args.src == nullptr {
+            args.dst[j] = 0
+        } else {
+            if k >= 960 {
+                return "#invalid CELT shape"
+            }
+            args.dst[j] = args.src[k]
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_haar!(dst: nptr array[960] base.u32, start: base.u32,
+        span: base.u32[..= 176], stride: base.u32[..= 16]) base.status {
+    var i : base.u32
+    var j : base.u32
+    var a : base.u32
+    var b : base.u32
+    var u : base.u32
+    var v : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    while i < args.stride {
+        j = 0
+        while j < (args.span >> 1) {
+            a = (args.start ~sat+ ((2 * args.stride) ~mod* j)) ~sat+ i
+            b = a ~sat+ args.stride
+            if (a >= 960) or (b >= 960) or (args.dst == nullptr) {
+                return "#invalid CELT shape"
+            }
+            u = this.shape_pvq.multiply_floor(a: args.dst[a], b: 1518_500224, shift: 31)
+            v = this.shape_pvq.multiply_floor(a: args.dst[b], b: 1518_500224, shift: 31)
+            args.dst[a] = u ~mod+ v
+            args.dst[b] = u ~mod- v
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_reorder!(dst: nptr array[960] base.u32, start: base.u32,
+        span: base.u32[..= 176], stride: base.u32[..= 16],
+        hadamard: base.bool, inverse: base.bool) base.status {
+    var tmp : array[176] base.u32
+    var i   : base.u32
+    var j   : base.u32
+    var k   : base.u32
+    var a   : base.u32
+    var b   : base.u32
+    var cnt : base.u32[..= 2816]
+    var ord : base.u32[..= 15]
+    var idx : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    cnt = args.span * args.stride
+    if (cnt > 176) or (args.stride < 2) {
+        return "#invalid CELT shape"
+    }
+    while (i < args.stride) and (i < 16) {
+        ord = i
+        if args.hadamard {
+            idx = (args.stride ~sat- 2) ~sat+ i
+            if idx >= 30 {
+                return "#invalid CELT shape"
+            }
+            ord = CELT_SHAPE_TF_ORDER[idx] as base.u32
+        }
+        j = 0
+        while (j < args.span) and (j < 176) {
+            a = (j * args.stride) ~sat+ i
+            b = (ord * args.span) ~sat+ j
+            if args.inverse {
+                k = a
+                a = b
+                b = k
+            }
+            k = args.start ~sat+ a
+            if (b >= 176) or (k >= 960) or (args.dst == nullptr) {
+                return "#invalid CELT shape"
+            }
+            tmp[b] = args.dst[k]
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    i = 0
+    while (i < cnt) and (i < 176) {
+        k = args.start ~sat+ i
+        if (k >= 960) or (args.dst == nullptr) {
+            return "#invalid CELT shape"
+        }
+        args.dst[k] = tmp[i]
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_angle_gain(theta: base.u32[..= 16384]) base.u32 {
+    if args.theta == 0 {
+        return 0x7FFF_0000
+    }
+    if args.theta == 16384 {
+        return 0
+    }
+    if args.theta >= 16384 {
+        return 0
+    }
+    return this.shape_cos(angle: args.theta) << 16
+}
+
+pri func celt_prefix.shape_save_fold!(dst: nptr array[960] base.u32, src: nptr array[960] base.u32,
+        start: base.u32, count: base.u32[..= 176], factor: base.u32) base.status {
+    var i : base.u32
+    var j : base.u32
+
+    if (args.dst == nullptr) or (args.src == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    while i < args.count {
+        j = args.start ~sat+ i
+        if (j >= 960) or (args.dst == nullptr) or (args.src == nullptr) {
+            return "#invalid CELT shape"
+        }
+        args.dst[j] = this.shape_pvq.multiply_floor(a: args.src[j], b: args.factor, shift: 15)
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_fold_leaf!(dst: nptr array[960] base.u32, start: base.u32,
+        lowband: nptr array[960] base.u32, low_start: base.u32, count: base.u32[..= 176],
+        gain: base.u32, blocks: base.u32[..= 16], fill: base.u32) base.status {
+    var all    : base.u32
+    var fill   : base.u32
+    var i      : base.u32
+    var j      : base.u32
+    var k      : base.u32
+    var noise  : base.u32
+    var status : base.status
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    all = ((1 as base.u32) << args.blocks) - 1
+    fill = args.fill & all
+    this.shape_mask = 0
+    if fill == 0 {
+        status = this.shape_copy!(dst: args.dst, out_start: args.start, src: nullptr, in_start: 0, count: args.count)
+        return status
+    }
+    this.shape_mask = all
+    if args.lowband <> nullptr {
+        this.shape_mask = fill
+    }
+    while i < args.count {
+        j = args.start ~sat+ i
+        if (j >= 960) or (args.dst == nullptr) {
+            return "#invalid CELT shape"
+        }
+        this.shape_seed = (1_664525 ~mod* this.shape_seed) ~mod+ 1013_904223
+        if args.lowband == nullptr {
+            // Only the low 12 bits of the signed high part affect its Q24
+            // bit pattern after the shift. Preserve the sign explicitly.
+            noise = this.shape_seed >> 20
+            if (this.shape_seed & 0x8000_0000) <> 0 {
+                noise |= 0xFFFF_F000
+            }
+            args.dst[j] = noise ~mod<< 10
+        } else {
+            k = args.low_start ~sat+ i
+            if k >= 960 {
+                return "#invalid CELT shape"
+            }
+            noise = 4096
+            if (this.shape_seed & 0x8000) == 0 {
+                noise = 0xFFFF_F000
+            }
+            args.dst[j] = args.lowband[k] ~mod+ noise
+        }
+        i ~sat+= 1
+    }
+    status = this.shape_pvq.renormalize!(coefficients: args.dst, start: args.start,
+            length: args.count, gain_q31: args.gain)
+    return status
+}
+
+pri func celt_prefix.shape_stereo_merge!(left: ptr array[960] base.u32, right: ptr array[960] base.u32,
+        start: base.u32, count: base.u32[..= 176], mid: base.u32) base.status {
+    var i         : base.u32
+    var j         : base.u32
+    var x         : base.u32
+    var y         : base.u32
+    var sx        : base.u64
+    var sy        : base.u64
+    var cross     : base.u64
+    var side      : base.u64
+    var mid_cross : base.u32
+    var base_sum  : base.u32
+    var el        : base.u32
+    var er        : base.u32
+    var kl        : base.u32[..= 15]
+    var kr        : base.u32[..= 15]
+    var lgain     : base.u32
+    var rgain     : base.u32
+    var status    : base.status
+
+    while i < args.count {
+        j = args.start ~sat+ i
+        if j >= 960 {
+            return "#invalid CELT shape"
+        }
+        x = args.left[j]
+        y = args.right[j]
+        sx = ((x ^ 0x8000_0000) as base.u64) ~mod- 0x8000_0000
+        sy = ((y ^ 0x8000_0000) as base.u64) ~mod- 0x8000_0000
+        cross ~mod+= sx ~mod* sy
+        side ~mod+= sy ~mod* sy
+        i ~sat+= 1
+    }
+    mid_cross = this.shape_pvq.multiply_floor(a: args.mid, b: ((cross >> 20) & 0xFFFF_FFFF) as base.u32, shift: 31)
+    base_sum = (this.shape_pvq.multiply_floor(a: args.mid, b: args.mid, shift: 31) >> 3) ~mod+ (((side >> 20) & 0xFFFF_FFFF) as base.u32)
+    el = base_sum ~mod- (mid_cross ~mod<< 1)
+    er = base_sum ~mod+ (mid_cross ~mod<< 1)
+    if (el < 161061) or (er < 161061) or (((el | er) & 0x8000_0000) <> 0) {
+        status = this.shape_copy!(dst: args.right, out_start: args.start, src: args.left,
+                in_start: args.start, count: args.count)
+        return status
+    }
+    kl = this.shape_pvq.floor_log2(value: el) >> 1
+    kr = this.shape_pvq.floor_log2(value: er) >> 1
+    lgain = this.shape_stereo_rsqrt(value: el, factor: kl)
+    rgain = this.shape_stereo_rsqrt(value: er, factor: kr)
+    kl = kl.max(no_less_than: 7)
+    kr = kr.max(no_less_than: 7)
+    i = 0
+    while i < args.count {
+        j = args.start ~sat+ i
+        if j >= 960 {
+            return "#invalid CELT shape"
+        }
+        x = this.shape_pvq.multiply_floor(a: args.mid, b: args.left[j], shift: 31)
+        y = args.right[j]
+        args.left[j] = this.shape_pvq.multiply_floor(a: lgain, b: x ~mod- y, shift: 31) ~mod<< (15 ~sat- kl)
+        args.right[j] = this.shape_pvq.multiply_floor(a: rgain, b: x ~mod+ y, shift: 31) ~mod<< (15 ~sat- kr)
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_stereo_rsqrt(value: base.u32, factor: base.u32[..= 15]) base.u32 {
+    var shift : base.u32[..= 31]
+    var value : base.u32
+
+    if args.factor >= 15 {
+        value = args.value >> 1
+    } else {
+        shift = 29 ~sat- (2 * args.factor)
+        value = args.value ~mod<< shift
+    }
+    return this.shape_pvq.reciprocal_sqrt(value: value)
+}
+
+pri func celt_prefix.shape_negate!(dst: nptr array[960] base.u32, start: base.u32,
+        count: base.u32[..= 176]) base.status {
+    var i : base.u32
+    var j : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    while i < args.count {
+        j = args.start ~sat+ i
+        if (j >= 960) or (args.dst == nullptr) {
+            return "#invalid CELT shape"
+        }
+        args.dst[j] = 0 ~mod- args.dst[j]
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_stereo_n2!(selected: nptr array[960] base.u32, derived: nptr array[960] base.u32,
+        left: ptr array[960] base.u32, right: ptr array[960] base.u32,
+        start: base.u32, mid: base.u32, side: base.u32, sign: base.u32) base.status {
+    var i : base.u32
+    var j : base.u32
+    var a : base.u32
+    var b : base.u32
+    var x : base.u32
+    var y : base.u32
+
+    if (args.selected == nullptr) or (args.derived == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    if args.start >= 959 {
+        return "#invalid CELT shape"
+    }
+    a = args.selected[args.start]
+    b = args.selected[args.start + 1]
+    if args.sign == 0 {
+        args.derived[args.start] = 0 ~mod- b
+        args.derived[args.start + 1] = a
+    } else {
+        args.derived[args.start] = b
+        args.derived[args.start + 1] = 0 ~mod- a
+    }
+    while i < 2 {
+        j = args.start ~sat+ i
+        if j >= 960 {
+            return "#invalid CELT shape"
+        }
+        x = this.shape_pvq.multiply_floor(a: args.mid, b: args.left[j], shift: 31)
+        y = this.shape_pvq.multiply_floor(a: args.side, b: args.right[j], shift: 31)
+        args.left[j] = x ~mod- y
+        args.right[j] = x ~mod+ y
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_write_sign!(dst: nptr array[960] base.u32, norm: nptr array[960] base.u32,
+        start: base.u32, sign: base.u32) base.status {
+    var value : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    if args.start >= 960 {
+        return "#invalid CELT shape"
+    }
+    value = CELT_SHAPE_POS_ONE
+    if args.sign <> 0 {
+        value = CELT_SHAPE_NEG_ONE
+    }
+    args.dst[args.start] = value
+    if args.norm <> nullptr {
+        args.norm[args.start] = (value >> 4) | (value & 0xF000_0000)
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_mix_folds!(left: ptr array[960] base.u32, right: ptr array[960] base.u32,
+        count: base.u32) base.status {
+    var i   : base.u32
+    var sum : base.u32
+
+    if args.count > 960 {
+        return "#invalid CELT shape"
+    }
+    while (i < args.count) and (i < 960) {
+        sum = args.left[i] ~mod+ args.right[i]
+        args.left[i] = (sum >> 1) | (sum & 0x8000_0000)
+        i ~sat+= 1
+    }
+    return ok
+}

@@ -1,0 +1,1373 @@
+// HE-AAC v1 spectral band replication (SBR): bitstream parsing, ISO/IEC
+// 14496-3 subpart 4, sbr_extension_data() (tables 4.62 to 4.74), with
+// FFmpeg's control flow (header resets, turnoff on errors, frames without SBR
+// data) as aac_sbr_reference.py (SbrElement) models it: the frequency tables
+// (sbr-tables.wuffs), time/frequency grids, envelope and noise floor Huffman
+// decoding with delta coding, and the exact dequantized values as integer
+// pairs (a, b) meaning 2^(a/2) / (1 + 2^(b/2)), without the denominator when
+// the channel is not coupled.
+//
+// State is kept per SBR element and per channel, indexed by the element's
+// first output channel (0 ..= 63) and the output channel. Signed values
+// (scalefactors, l_A) are stored as two's complement u32.
+
+pri struct sbr_state?(
+    // The SBR sampling frequency (twice the core rate).
+    rate : base.u32,
+    // The bit reader of the current extension payload: position, end, and
+    // whether an SbrError happened (overread or an invalid Huffman code or
+    // grid).
+    pos : base.u64,
+    end : base.u64,
+    failed : base.bool,
+    // Parametric stereo parameters (ps.wuffs) of a mono program's SCE.
+    ps_start : base.u32,
+    ps_enable_iid : base.u32,
+    ps_enable_icc : base.u32,
+    ps_enable_ext : base.u32,
+    ps_iid_quant : base.u32,
+    ps_icc_mode : base.u32,
+    ps_nr_iid : base.u32,
+    ps_nr_icc : base.u32,
+    ps_nr_ipdopd : base.u32,
+    ps_frame_class : base.u32,
+    ps_num_env : base.u32,
+    ps_num_env_old : base.u32,
+    ps_enable_ipdopd : base.u32,
+    ps_is34 : base.u32,
+    ps_is34_old : base.u32,
+    ps_frames : base.u32,
+    ps_errors : base.u32,
+    // Per frame: the elements decoded (first output channels), in order.
+    frame_count : base.u32[..= 64],
+) + (
+    tables : sbr_tables,
+
+    frame_channel : array[64] base.u8,
+    frame_tag : array[64] base.u8,
+
+    // Per element.
+    el_kind : array[64] base.u8,
+    el_id_aac : array[64] base.u8,
+    el_start : array[64] base.u8,
+    el_reset : array[64] base.u8,
+    el_ready : array[64] base.u8,
+    el_pushed : array[64] base.u8,
+    el_coupling : array[64] base.u8,
+    el_headers : array[64] base.u32,
+    el_kx : array[128] base.u8,
+    el_m : array[128] base.u8,
+    // The header: amp_res, then the spectrum (start_freq, stop_freq, xover,
+    // freq_scale, alter_scale, noise_bands) when el_spectrum_set, then
+    // limiter_bands, limiter_gains, interpol_freq and smoothing_mode.
+    el_amp_res : array[64] base.u8,
+    el_spectrum_set : array[64] base.u8,
+    el_spectrum : array[512] base.u8,
+    el_limiter_bands : array[64] base.u8,
+    el_limiter_gains : array[64] base.u8,
+    el_interpol_freq : array[64] base.u8,
+    el_smoothing_mode : array[64] base.u8,
+    // The frequency tables of the element's header (when el_has_tables).
+    el_has_tables : array[64] base.u8,
+    el_k0 : array[64] base.u8,
+    el_k2 : array[64] base.u8,
+    el_n_master : array[64] base.u8,
+    el_n_high : array[64] base.u8,
+    el_n_low : array[64] base.u8,
+    el_n_q : array[64] base.u8,
+    el_n_lim : array[64] base.u8,
+    el_patches : array[64] base.u8,
+    el_f_master : array[4096] base.u8,
+    el_f_high : array[4096] base.u8,
+    el_f_low : array[4096] base.u8,
+    el_f_lim : array[4096] base.u8,
+    el_f_noise : array[512] base.u8,
+    el_patch_num : array[512] base.u8,
+    el_patch_start : array[512] base.u8,
+
+    // Per channel.
+    ch_num_env : array[64] base.u8,
+    ch_t_env : array[512] base.u8,
+    ch_t_q : array[256] base.u8,
+    ch_freq_res : array[512] base.u8,
+    ch_amp_res : array[64] base.u8,
+    ch_frame_class : array[64] base.u8,
+    ch_pointer : array[64] base.u8,
+    ch_num_noise : array[64] base.u8,
+    ch_e_a : array[128] base.u32,
+    ch_t_env_old : array[64] base.u8,
+    // Envelope scalefactors: rows 0 (the previous frame's last) to 5, 64
+    // bands each; noise floor scalefactors: rows 0 to 2, 8 bands each.
+    ch_env_q : array[32768] base.u32,
+    ch_noise_q : array[2048] base.u32,
+    ch_df_env : array[512] base.u8,
+    ch_df_noise : array[256] base.u8,
+    ch_invf : array[512] base.u8,
+    ch_invf_prev : array[512] base.u8,
+    ch_add_harmonic_flag : array[64] base.u8,
+    ch_add_harmonic : array[4096] base.u8,
+    // The noise and sinusoid indexes of the HF adjustment.
+    ch_index_noise : array[64] base.u32,
+    ch_index_sine : array[64] base.u32,
+
+    // Parametric stereo: borders 0 to 5, and IID, ICC, IPD and OPD for six
+    // envelopes of 34 bands.
+    ps_border : array[6] base.u32,
+    ps_iid : array[204] base.u32,
+    ps_icc : array[204] base.u32,
+    ps_ipd : array[204] base.u32,
+    ps_opd : array[204] base.u32,
+)
+
+// Reset every element to FFmpeg's initial state (a new SbrElement).
+pri func sbr_state.restart!(rate: base.u32) {
+    var i : base.u32
+
+    this.rate = args.rate
+    this.frame_count = 0
+    this.ps_start = 0
+    this.ps_enable_iid = 0
+    this.ps_enable_icc = 0
+    this.ps_enable_ext = 0
+    this.ps_iid_quant = 0
+    this.ps_icc_mode = 0
+    this.ps_nr_iid = 0
+    this.ps_nr_icc = 0
+    this.ps_nr_ipdopd = 0
+    this.ps_frame_class = 0
+    this.ps_num_env = 0
+    this.ps_num_env_old = 0
+    this.ps_enable_ipdopd = 0
+    this.ps_is34 = 0
+    this.ps_is34_old = 0
+    this.ps_frames = 0
+    this.ps_errors = 0
+    this.ps_clear!(kind: 0)
+    this.ps_clear!(kind: 1)
+    this.ps_clear!(kind: 2)
+    this.ps_clear!(kind: 3)
+    i = 0
+    while i < 6 {
+        this.ps_border[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 128 {
+        this.el_kx[i] = 0
+        this.el_m[i] = 0
+        this.ch_e_a[i] = 0xFFFF_FFFF
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 64 {
+        this.el_kind[i] = 0
+        this.el_id_aac[i] = 0
+        this.el_reset[i] = 0
+        this.el_pushed[i] = 0
+        this.el_coupling[i] = 0
+        this.el_headers[i] = 0
+        this.el_amp_res[i] = 0
+        this.el_limiter_bands[i] = 0
+        this.el_limiter_gains[i] = 0
+        this.el_interpol_freq[i] = 0
+        this.el_smoothing_mode[i] = 0
+        this.el_has_tables[i] = 0
+        this.ch_num_env[i] = 0
+        this.ch_amp_res[i] = 0
+        this.ch_frame_class[i] = 0
+        this.ch_pointer[i] = 0
+        this.ch_num_noise[i] = 0
+        this.ch_t_env_old[i] = 0
+        this.ch_add_harmonic_flag[i] = 0
+        this.ch_index_noise[i] = 0
+        this.ch_index_sine[i] = 0
+        this.turnoff!(e: i)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 512 {
+        this.ch_t_env[i] = 0
+        this.ch_freq_res[i] = 0
+        this.ch_df_env[i] = 0
+        this.ch_invf[i] = 0
+        this.ch_invf_prev[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 256 {
+        this.ch_t_q[i] = 0
+        this.ch_df_noise[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 32768 {
+        this.ch_env_q[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 2048 {
+        this.ch_noise_q[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 4096 {
+        this.ch_add_harmonic[i] = 0
+        i ~mod+= 1
+    }
+}
+
+// SBR is switched off until the next header (FFmpeg's sbr_turnoff).
+pri func sbr_state.turnoff!(e: base.u32) {
+    var e : base.u32[..= 63]
+
+    e = args.e & 63
+    this.el_start[e] = 0
+    this.el_ready[e] = 0
+    this.el_kx[(2 * e) + 1] = 32
+    this.el_m[(2 * e) + 1] = 0
+    this.ch_e_a[(2 * e) + 1] = 0xFFFF_FFFF
+    if (e < 63) and (this.el_kind[e] == 1) {
+        this.ch_e_a[(2 * (e + 1)) + 1] = 0xFFFF_FFFF
+    }
+    this.el_spectrum_set[e] = 0
+}
+
+// Start a frame: no elements yet.
+pri func sbr_state.begin_frame!() {
+    this.frame_count = 0
+}
+
+// Record an SCE, CPE or LFE of this frame at its first output channel.
+pri func sbr_state.note_element!(channel: base.u32, kind: base.u32, tag: base.u32) {
+    if this.frame_count < 64 {
+        this.frame_channel[this.frame_count] = (args.channel & 63) as base.u8
+        this.frame_tag[this.frame_count] = (args.tag & 15) as base.u8
+        this.frame_count += 1
+    }
+    this.el_kind[args.channel & 63] = (args.kind & 3) as base.u8
+}
+
+// The state update at the start of FFmpeg's ff_aac_sbr_apply for every
+// element of the frame, after its extension payloads: an element without
+// SBR data in a frame is turned off, and kx and M are pushed when no payload
+// pushed them.
+pri func sbr_state.end_frame!() {
+    var i : base.u32
+    var e : base.u32[..= 63]
+
+    i = 0
+    while (i < this.frame_count) and (i < 64) {
+        e = (this.frame_channel[i] as base.u32) & 63
+        if (this.el_start[e] <> 0) and (this.el_ready[e] == 0) {
+            this.turnoff!(e: e)
+        }
+        if this.el_pushed[e] == 0 {
+            this.el_kx[2 * e] = this.el_kx[(2 * e) + 1]
+            this.el_m[2 * e] = this.el_m[(2 * e) + 1]
+        } else {
+            this.el_pushed[e] = 0
+        }
+        if this.el_start[e] <> 0 {
+            this.el_ready[e] = 0
+        }
+        i ~mod+= 1
+    }
+}
+
+pri func sbr_state.read!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var i : base.u32
+    var value : base.u32
+    var offset : base.u64
+    var shift : base.u32[..= 7]
+
+    if this.failed {
+        return 0
+    }
+    if (this.pos ~sat+ (args.n as base.u64)) > this.end {
+        this.failed = true
+        return 0
+    }
+    while i < args.n {
+        offset = this.pos >> 3
+        if offset >= args.src.length() {
+            this.failed = true
+            return 0
+        }
+        shift = ((this.pos & 7) as base.u32) ^ 7
+        value = ((value & 0x7F_FFFF) << 1) | (((args.src[offset] as base.u32) >> shift) & 1)
+        this.pos ~sat+= 1
+        i ~mod+= 1
+    }
+    return value
+}
+
+pri func sbr_state.skip!(n: base.u32) {
+    if this.failed {
+        return nothing
+    }
+    if (this.pos ~sat+ (args.n as base.u64)) > this.end {
+        this.failed = true
+        return nothing
+    }
+    this.pos ~sat+= args.n as base.u64
+}
+
+// One value of an SBR Huffman book, as two's complement.
+pri func sbr_state.huffman!(src: roslice base.u8, book: base.u32[..= 9]) base.u32 {
+    var depth : base.u32[..= 21]
+    var residual : base.u32
+    var ordinal : base.u32
+    var count : base.u32
+    var bit : base.u32
+
+    ordinal = SBR_HUFFMAN_START[args.book] as base.u32
+    depth = 1
+    while depth <= 20 {
+        bit = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return 0
+        }
+        residual = ((residual & 0x7_FFFF) << 1) | (bit & 1)
+        count = SBR_HUFFMAN_COUNTS[args.book][depth] as base.u32
+        if residual < count {
+            ordinal ~sat+= residual
+            if ordinal < 604 {
+                return (SBR_HUFFMAN_SYMBOLS[ordinal] as base.u32) ~mod- SBR_HUFFMAN_BIAS[args.book]
+            }
+            this.failed = true
+            return 0
+        }
+        residual -= count
+        ordinal ~sat+= count
+        depth += 1
+    }
+    this.failed = true
+    return 0
+}
+
+// sbr_extension_data() of a fill element whose payload (count bytes,
+// starting with the 4-bit extension type) starts at bit offset `start` of
+// src, for the element at output channel `channel` of type `kind` (0 SCE,
+// 1 CPE, 3 LFE).
+pri func sbr_state.decode_extension!(src: roslice base.u8, start: base.u64, count: base.u32,
+        channel: base.u32, kind: base.u32, mono_output: base.bool) {
+    var e : base.u32[..= 63]
+    var crc : base.u32
+    var flag : base.u32
+    var status : base.status
+
+    e = args.channel & 63
+    this.pos = args.start
+    this.end = args.start ~sat+ ((args.count as base.u64) * 8)
+    this.failed = false
+    crc = this.read!(src: args.src, n: 4)
+    this.el_reset[e] = 0
+    this.el_kx[2 * e] = this.el_kx[(2 * e) + 1]
+    this.el_m[2 * e] = this.el_m[(2 * e) + 1]
+    this.el_pushed[e] = 1
+    if crc == 14 {
+        crc = this.read!(src: args.src, n: 10)
+    }
+    flag = this.read!(src: args.src, n: 1)
+    if this.failed {
+        this.turnoff!(e: e)
+        return nothing
+    }
+    if flag <> 0 {
+        this.read_header!(src: args.src, e: e)
+        if this.failed {
+            this.turnoff!(e: e)
+            return nothing
+        }
+    }
+    if this.el_reset[e] <> 0 {
+        status = this.tables.build!(sample_rate: this.rate,
+            start_freq: this.el_spectrum[(8 * e) + 0] as base.u32,
+            stop_freq: this.el_spectrum[(8 * e) + 1] as base.u32,
+            xover: this.el_spectrum[(8 * e) + 2] as base.u32,
+            freq_scale: this.el_spectrum[(8 * e) + 3] as base.u32,
+            alter_scale: this.el_spectrum[(8 * e) + 4] as base.u32,
+            noise_bands: this.el_spectrum[(8 * e) + 5] as base.u32,
+            limiter_bands: this.el_limiter_bands[e] as base.u32)
+        if status.is_ok() {
+            this.store_tables!(e: e)
+            this.el_kx[(2 * e) + 1] = (this.tables.kx & 0xFF) as base.u8
+            this.el_m[(2 * e) + 1] = (this.tables.m & 0xFF) as base.u8
+            this.ch_index_noise[e] = 0
+            if (e < 63) and (this.el_kind[e] == 1) {
+                this.ch_index_noise[e + 1] = 0
+            }
+        } else {
+            this.turnoff!(e: e)
+        }
+    }
+    if this.el_start[e] <> 0 {
+        this.read_data!(src: args.src, e: e, kind: args.kind, mono_output: args.mono_output)
+        if this.failed {
+            this.turnoff!(e: e)
+        }
+    }
+}
+
+pri func sbr_state.store_tables!(e: base.u32[..= 63]) {
+    var i : base.u32
+
+    this.el_has_tables[args.e] = 1
+    this.el_k0[args.e] = (this.tables.k0 & 0xFF) as base.u8
+    this.el_k2[args.e] = (this.tables.k2 & 0xFF) as base.u8
+    this.el_n_master[args.e] = (this.tables.n_master & 0xFF) as base.u8
+    this.el_n_high[args.e] = (this.tables.n_high & 0xFF) as base.u8
+    this.el_n_low[args.e] = (this.tables.n_low & 0xFF) as base.u8
+    this.el_n_q[args.e] = (this.tables.n_q & 0xFF) as base.u8
+    this.el_n_lim[args.e] = (this.tables.n_lim & 0xFF) as base.u8
+    this.el_patches[args.e] = (this.tables.num_patches & 0xFF) as base.u8
+    i = 0
+    while i < 64 {
+        this.el_f_master[(64 * args.e) + i] = this.tables.f_master[i]
+        this.el_f_high[(64 * args.e) + i] = this.tables.f_high[i]
+        this.el_f_low[(64 * args.e) + i] = this.tables.f_low[i]
+        this.el_f_lim[(64 * args.e) + i] = this.tables.f_lim[i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 8 {
+        this.el_f_noise[(8 * args.e) + i] = this.tables.f_noise[i]
+        this.el_patch_num[(8 * args.e) + i] = this.tables.patch_num[i]
+        this.el_patch_start[(8 * args.e) + i] = this.tables.patch_start[i]
+        i ~mod+= 1
+    }
+}
+
+pri func sbr_state.read_header!(src: roslice base.u8, e: base.u32[..= 63]) {
+    var old_limiter_bands : base.u32
+    var had_spectrum : base.u32
+    var v : array[6] base.u32
+    var extra_1 : base.u32
+    var extra_2 : base.u32
+    var i : base.u32
+    var x : base.u32
+    var changed : base.bool
+    var status : base.status
+
+    this.el_headers[args.e] ~mod+= 1
+    this.el_start[args.e] = 1
+    this.el_ready[args.e] = 0
+    old_limiter_bands = this.el_limiter_bands[args.e] as base.u32
+    had_spectrum = this.el_spectrum_set[args.e] as base.u32
+    x = this.read!(src: args.src, n: 1)
+    if this.failed {
+        return nothing
+    }
+    this.el_amp_res[args.e] = (x & 1) as base.u8
+    v[0] = this.read!(src: args.src, n: 4)
+    v[1] = this.read!(src: args.src, n: 4)
+    v[2] = this.read!(src: args.src, n: 3)
+    x = this.read!(src: args.src, n: 2)
+    extra_1 = this.read!(src: args.src, n: 1)
+    extra_2 = this.read!(src: args.src, n: 1)
+    if extra_1 <> 0 {
+        v[3] = this.read!(src: args.src, n: 2)
+        v[4] = this.read!(src: args.src, n: 1)
+        v[5] = this.read!(src: args.src, n: 2)
+    } else {
+        v[3] = 2
+        v[4] = 1
+        v[5] = 2
+    }
+    if this.failed {
+        return nothing
+    }
+    changed = had_spectrum == 0
+    i = 0
+    while i < 6 {
+        if (this.el_spectrum[(8 * args.e) + i] as base.u32) <> v[i] {
+            changed = true
+        }
+        this.el_spectrum[(8 * args.e) + i] = (v[i] & 0xFF) as base.u8
+        i ~mod+= 1
+    }
+    this.el_spectrum_set[args.e] = 1
+    if changed {
+        this.el_reset[args.e] = 1
+    }
+    if extra_2 <> 0 {
+        x = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        this.el_limiter_bands[args.e] = (x & 3) as base.u8
+        x = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        this.el_limiter_gains[args.e] = (x & 3) as base.u8
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.el_interpol_freq[args.e] = (x & 1) as base.u8
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.el_smoothing_mode[args.e] = (x & 1) as base.u8
+    } else {
+        this.el_limiter_bands[args.e] = 2
+        this.el_limiter_gains[args.e] = 2
+        this.el_interpol_freq[args.e] = 1
+        this.el_smoothing_mode[args.e] = 1
+    }
+    if ((this.el_limiter_bands[args.e] as base.u32) <> old_limiter_bands) and
+            (this.el_reset[args.e] == 0) and (this.el_has_tables[args.e] <> 0) {
+        // The spectrum is unchanged, so its tables build again; only the
+        // limiter table differs.
+        status = this.tables.build!(sample_rate: this.rate,
+            start_freq: this.el_spectrum[(8 * args.e) + 0] as base.u32,
+            stop_freq: this.el_spectrum[(8 * args.e) + 1] as base.u32,
+            xover: this.el_spectrum[(8 * args.e) + 2] as base.u32,
+            freq_scale: this.el_spectrum[(8 * args.e) + 3] as base.u32,
+            alter_scale: this.el_spectrum[(8 * args.e) + 4] as base.u32,
+            noise_bands: this.el_spectrum[(8 * args.e) + 5] as base.u32,
+            limiter_bands: this.el_limiter_bands[args.e] as base.u32)
+        if status.is_ok() {
+            this.store_tables!(e: args.e)
+        }
+    }
+}
+
+pri func sbr_state.read_data!(src: roslice base.u8, e: base.u32[..= 63], kind: base.u32, mono_output: base.bool) {
+    var x : base.u32
+    var c : base.u32[..= 63]
+    var left : base.u32
+    var used : base.u32
+
+    this.el_id_aac[args.e] = (args.kind & 3) as base.u8
+    this.el_ready[args.e] = 1
+    if args.kind == 0 {
+        x = this.read!(src: args.src, n: 1)
+        if x <> 0 {
+            x = this.read!(src: args.src, n: 4)
+        }
+        this.read_grid!(src: args.src, e: args.e, c: args.e)
+        this.read_dtdf!(src: args.src, c: args.e)
+        this.read_invf!(src: args.src, e: args.e, c: args.e)
+        this.read_envelope!(src: args.src, e: args.e, c: args.e, side: 0)
+        this.read_noise!(src: args.src, e: args.e, c: args.e, side: 0)
+        this.read_harmonic!(src: args.src, e: args.e, c: args.e)
+    } else if (args.kind == 1) and (args.e < 63) {
+        c = args.e + 1
+        x = this.read!(src: args.src, n: 1)
+        if x <> 0 {
+            x = this.read!(src: args.src, n: 8)
+        }
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.el_coupling[args.e] = (x & 1) as base.u8
+        if x <> 0 {
+            this.read_grid!(src: args.src, e: args.e, c: args.e)
+            this.copy_grid!(dst: c, src: args.e)
+            this.read_dtdf!(src: args.src, c: args.e)
+            this.read_dtdf!(src: args.src, c: c)
+            this.read_invf!(src: args.src, e: args.e, c: args.e)
+            if this.failed {
+                return nothing
+            }
+            x = 0
+            while x < 8 {
+                this.ch_invf_prev[(8 * c) + x] = this.ch_invf[(8 * c) + x]
+                this.ch_invf[(8 * c) + x] = this.ch_invf[(8 * args.e) + x]
+                x ~mod+= 1
+            }
+            this.read_envelope!(src: args.src, e: args.e, c: args.e, side: 0)
+            this.read_noise!(src: args.src, e: args.e, c: args.e, side: 0)
+            this.read_envelope!(src: args.src, e: args.e, c: c, side: 1)
+            this.read_noise!(src: args.src, e: args.e, c: c, side: 1)
+        } else {
+            this.read_grid!(src: args.src, e: args.e, c: args.e)
+            this.read_grid!(src: args.src, e: args.e, c: c)
+            this.read_dtdf!(src: args.src, c: args.e)
+            this.read_dtdf!(src: args.src, c: c)
+            this.read_invf!(src: args.src, e: args.e, c: args.e)
+            this.read_invf!(src: args.src, e: args.e, c: c)
+            this.read_envelope!(src: args.src, e: args.e, c: args.e, side: 0)
+            this.read_envelope!(src: args.src, e: args.e, c: c, side: 1)
+            this.read_noise!(src: args.src, e: args.e, c: args.e, side: 0)
+            this.read_noise!(src: args.src, e: args.e, c: c, side: 1)
+        }
+        this.read_harmonic!(src: args.src, e: args.e, c: args.e)
+        this.read_harmonic!(src: args.src, e: args.e, c: c)
+    } else {
+        this.failed = true
+        return nothing
+    }
+    if this.failed {
+        return nothing
+    }
+    // bs_extended_data: skipped, except that parametric stereo in an SCE of
+    // a mono program (which FFmpeg would decode) is reported.
+    x = this.read!(src: args.src, n: 1)
+    if x <> 0 {
+        left = this.read!(src: args.src, n: 4)
+        if left == 15 {
+            x = this.read!(src: args.src, n: 8)
+            left = 15 + (x & 255)
+        }
+        left = (left & 0xFFFF) * 8
+        while left > 7 {
+            left -= 2
+            x = this.read!(src: args.src, n: 2)
+            if (x == 2) and (args.kind == 0) and args.mono_output and (not this.failed) {
+                used = this.ps_read!(src: args.src, left: left)
+                if used > left {
+                    this.failed = true
+                    return nothing
+                }
+                left ~mod-= used
+            } else {
+                this.skip!(n: left)
+                left = 0
+            }
+        }
+        this.skip!(n: left)
+    }
+}
+
+pri func sbr_state.read_harmonic!(src: roslice base.u8, e: base.u32[..= 63], c: base.u32[..= 63]) {
+    var x : base.u32
+    var j : base.u32
+    var n : base.u32
+
+    if this.failed {
+        return nothing
+    }
+
+    x = this.read!(src: args.src, n: 1)
+    if this.failed {
+        return nothing
+    }
+    this.ch_add_harmonic_flag[args.c] = (x & 1) as base.u8
+    if x <> 0 {
+        n = this.el_n_high[args.e] as base.u32
+        j = 0
+        while (j < n) and (j < 64) {
+            x = this.read!(src: args.src, n: 1)
+            if this.failed {
+                return nothing
+            }
+            this.ch_add_harmonic[(64 * args.c) + j] = (x & 1) as base.u8
+            j ~mod+= 1
+        }
+    }
+}
+
+pri func sbr_state.read_grid!(src: roslice base.u8, e: base.u32[..= 63], c: base.u32[..= 63]) {
+    var num_env_old : base.u32[..= 7]
+    var num_env : base.u32
+    var frame_class : base.u32
+    var pointer : base.u32
+    var trail : base.u32
+    var x : base.u32
+    var i : base.u32
+    var step : base.u32
+    var num_rel : base.u32
+    var num_lead : base.u32
+    var num_trail : base.u32
+    var t : base.u32
+    var idx : base.u32
+    var c8 : base.u32[..= 504]
+    var ne : base.u32[..= 7]
+
+    if this.failed {
+        return nothing
+    }
+
+    c8 = 8 * args.c
+    num_env_old = (this.ch_num_env[args.c] as base.u32) & 7
+    this.ch_freq_res[c8] = this.ch_freq_res[c8 + num_env_old]
+    this.ch_amp_res[args.c] = this.el_amp_res[args.e]
+    this.ch_t_env_old[args.c] = this.ch_t_env[c8 + num_env_old]
+    frame_class = this.read!(src: args.src, n: 2)
+    if this.failed {
+        return nothing
+    }
+    trail = 16
+    if frame_class == 0 {
+        x = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        num_env = (1 as base.u32) << (x & 3)
+        if num_env > 5 {
+            this.failed = true
+            return nothing
+        }
+        this.ch_num_env[args.c] = (num_env & 7) as base.u8
+        if num_env == 1 {
+            this.ch_amp_res[args.c] = 0
+        }
+        this.ch_t_env[c8] = 0
+        this.ch_t_env[c8 + (num_env & 7)] = 16
+        step = (16 + (num_env >> 1)) / num_env
+        i = 1
+        while (i < num_env) and (i < 8) {
+            this.ch_t_env[c8 + i] = (((this.ch_t_env[c8 + ((i ~mod- 1) & 7)] as base.u32) ~mod+ step) & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.ch_freq_res[c8 + 1] = (x & 1) as base.u8
+        i = 1
+        while i < num_env {
+            this.ch_freq_res[c8 + ((i ~mod+ 1) & 7)] = (x & 1) as base.u8
+            i ~mod+= 1
+        }
+    } else if frame_class == 1 {
+        x = this.read!(src: args.src, n: 2)
+        trail = 16 + (x & 3)
+        num_rel = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        num_env = (num_rel & 3) + 1
+        this.ch_num_env[args.c] = (num_env & 7) as base.u8
+        this.ch_t_env[c8] = 0
+        this.ch_t_env[c8 + (num_env & 7)] = (trail & 0xFF) as base.u8
+        i = 0
+        while i < num_rel {
+            x = this.read!(src: args.src, n: 2)
+            if this.failed {
+                return nothing
+            }
+            t = this.ch_t_env[c8 + ((num_env ~mod- i) & 7)] as base.u32
+            this.ch_t_env[c8 + (((num_env ~mod- 1) ~mod- i) & 7)] = (((t ~mod- (2 * (x & 3))) ~mod- 2) & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        pointer = this.read!(src: args.src, n: SBR_POINTER_BITS[num_env & 7])
+        i = 0
+        while i < num_env {
+            x = this.read!(src: args.src, n: 1)
+            if this.failed {
+                return nothing
+            }
+            this.ch_freq_res[c8 + ((num_env ~mod- i) & 7)] = (x & 1) as base.u8
+            i ~mod+= 1
+        }
+    } else if frame_class == 2 {
+        x = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        this.ch_t_env[c8] = (x & 3) as base.u8
+        num_rel = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        num_env = (num_rel & 3) + 1
+        this.ch_num_env[args.c] = (num_env & 7) as base.u8
+        this.ch_t_env[c8 + (num_env & 7)] = (trail & 0xFF) as base.u8
+        i = 0
+        while i < num_rel {
+            x = this.read!(src: args.src, n: 2)
+            if this.failed {
+                return nothing
+            }
+            t = this.ch_t_env[c8 + (i & 7)] as base.u32
+            this.ch_t_env[c8 + ((i ~mod+ 1) & 7)] = (((t ~mod+ (2 * (x & 3))) ~mod+ 2) & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        pointer = this.read!(src: args.src, n: SBR_POINTER_BITS[num_env & 7])
+        i = 0
+        while i < num_env {
+            x = this.read!(src: args.src, n: 1)
+            if this.failed {
+                return nothing
+            }
+            this.ch_freq_res[c8 + ((i ~mod+ 1) & 7)] = (x & 1) as base.u8
+            i ~mod+= 1
+        }
+    } else {
+        x = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        this.ch_t_env[c8] = (x & 3) as base.u8
+        x = this.read!(src: args.src, n: 2)
+        trail = 16 + (x & 3)
+        num_lead = this.read!(src: args.src, n: 2)
+        num_trail = this.read!(src: args.src, n: 2)
+        if this.failed {
+            return nothing
+        }
+        num_env = (num_lead & 3) + (num_trail & 3) + 1
+        if num_env > 5 {
+            this.failed = true
+            return nothing
+        }
+        this.ch_num_env[args.c] = (num_env & 7) as base.u8
+        this.ch_t_env[c8 + (num_env & 7)] = (trail & 0xFF) as base.u8
+        i = 0
+        while i < num_lead {
+            x = this.read!(src: args.src, n: 2)
+            if this.failed {
+                return nothing
+            }
+            t = this.ch_t_env[c8 + (i & 7)] as base.u32
+            this.ch_t_env[c8 + ((i ~mod+ 1) & 7)] = (((t ~mod+ (2 * (x & 3))) ~mod+ 2) & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        i = 0
+        while i < num_trail {
+            x = this.read!(src: args.src, n: 2)
+            if this.failed {
+                return nothing
+            }
+            t = this.ch_t_env[c8 + ((num_env ~mod- i) & 7)] as base.u32
+            this.ch_t_env[c8 + (((num_env ~mod- 1) ~mod- i) & 7)] = (((t ~mod- (2 * (x & 3))) ~mod- 2) & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        pointer = this.read!(src: args.src, n: SBR_POINTER_BITS[num_env & 7])
+        i = 0
+        while i < num_env {
+            x = this.read!(src: args.src, n: 1)
+            if this.failed {
+                return nothing
+            }
+            this.ch_freq_res[c8 + ((i ~mod+ 1) & 7)] = (x & 1) as base.u8
+            i ~mod+= 1
+        }
+    }
+    if this.failed {
+        return nothing
+    }
+    ne = num_env & 7
+    this.ch_frame_class[args.c] = (frame_class & 3) as base.u8
+    this.ch_pointer[args.c] = (pointer & 0xFF) as base.u8
+    if pointer > (ne + 1) {
+        this.failed = true
+        return nothing
+    }
+    i = 1
+    while i <= ne {
+        if this.ch_t_env[c8 + ((i ~mod- 1) & 7)] >= this.ch_t_env[c8 + (i & 7)] {
+            this.failed = true
+            return nothing
+        }
+        i ~mod+= 1
+    }
+    if ne > 1 {
+        this.ch_num_noise[args.c] = 2
+    } else {
+        this.ch_num_noise[args.c] = 1
+    }
+    this.ch_t_q[4 * args.c] = this.ch_t_env[c8]
+    this.ch_t_q[(4 * args.c) + ((this.ch_num_noise[args.c] as base.u32) & 3)] = this.ch_t_env[c8 + ne]
+    if ne > 1 {
+        if frame_class == 0 {
+            idx = ne >> 1
+        } else if (frame_class & 1) <> 0 {
+            if pointer > 1 {
+                idx = ne ~mod- (pointer ~mod- 1)
+            } else {
+                idx = ne ~mod- 1
+            }
+        } else if pointer == 0 {
+            idx = 1
+        } else if pointer == 1 {
+            idx = ne ~mod- 1
+        } else {
+            idx = pointer ~mod- 1
+        }
+        this.ch_t_q[(4 * args.c) + 1] = this.ch_t_env[c8 + (idx & 7)]
+    }
+    if this.ch_e_a[(2 * args.c) + 1] <> num_env_old {
+        this.ch_e_a[2 * args.c] = 0xFFFF_FFFF
+    } else {
+        this.ch_e_a[2 * args.c] = 0
+    }
+    this.ch_e_a[(2 * args.c) + 1] = 0xFFFF_FFFF
+    if ((frame_class & 1) <> 0) and (pointer <> 0) {
+        this.ch_e_a[(2 * args.c) + 1] = (ne + 1) ~mod- pointer
+    } else if (frame_class == 2) and (pointer > 1) {
+        this.ch_e_a[(2 * args.c) + 1] = pointer ~mod- 1
+    }
+}
+
+pri func sbr_state.copy_grid!(dst: base.u32[..= 63], src: base.u32[..= 63]) {
+    var i : base.u32
+    var d8 : base.u32[..= 504]
+    var s8 : base.u32[..= 504]
+    var n : base.u32[..= 7]
+
+    if this.failed {
+        return nothing
+    }
+
+    d8 = 8 * args.dst
+    s8 = 8 * args.src
+    n = (this.ch_num_env[args.dst] as base.u32) & 7
+    this.ch_freq_res[d8] = this.ch_freq_res[d8 + n]
+    this.ch_t_env_old[args.dst] = this.ch_t_env[d8 + n]
+    if this.ch_e_a[(2 * args.dst) + 1] <> n {
+        this.ch_e_a[2 * args.dst] = 0xFFFF_FFFF
+    } else {
+        this.ch_e_a[2 * args.dst] = 0
+    }
+    i = 1
+    while i < 8 {
+        this.ch_freq_res[d8 + i] = this.ch_freq_res[s8 + i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 8 {
+        this.ch_t_env[d8 + i] = this.ch_t_env[s8 + i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 4 {
+        this.ch_t_q[(4 * args.dst) + i] = this.ch_t_q[(4 * args.src) + i]
+        i ~mod+= 1
+    }
+    this.ch_num_env[args.dst] = this.ch_num_env[args.src]
+    this.ch_amp_res[args.dst] = this.ch_amp_res[args.src]
+    this.ch_num_noise[args.dst] = this.ch_num_noise[args.src]
+    this.ch_frame_class[args.dst] = this.ch_frame_class[args.src]
+    this.ch_pointer[args.dst] = this.ch_pointer[args.src]
+    this.ch_e_a[(2 * args.dst) + 1] = this.ch_e_a[(2 * args.src) + 1]
+}
+
+pri func sbr_state.read_dtdf!(src: roslice base.u8, c: base.u32[..= 63]) {
+    var i : base.u32
+    var x : base.u32
+    var n : base.u32
+
+    if this.failed {
+        return nothing
+    }
+
+    n = this.ch_num_env[args.c] as base.u32
+    i = 0
+    while (i < n) and (i < 8) {
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.ch_df_env[(8 * args.c) + i] = (x & 1) as base.u8
+        i ~mod+= 1
+    }
+    n = this.ch_num_noise[args.c] as base.u32
+    i = 0
+    while (i < n) and (i < 4) {
+        x = this.read!(src: args.src, n: 1)
+        if this.failed {
+            return nothing
+        }
+        this.ch_df_noise[(4 * args.c) + i] = (x & 1) as base.u8
+        i ~mod+= 1
+    }
+}
+
+pri func sbr_state.read_invf!(src: roslice base.u8, e: base.u32[..= 63], c: base.u32[..= 63]) {
+    var i : base.u32
+    var n : base.u32
+    var x : base.u32
+    var v : array[8] base.u8
+
+    if this.failed {
+        return nothing
+    }
+
+    n = this.el_n_q[args.e] as base.u32
+    i = 0
+    while i < 8 {
+        this.ch_invf_prev[(8 * args.c) + i] = this.ch_invf[(8 * args.c) + i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 8 {
+        if i < n {
+            x = this.read!(src: args.src, n: 2)
+            v[i] = (x & 3) as base.u8
+        }
+        i ~mod+= 1
+    }
+    if this.failed {
+        return nothing
+    }
+    i = 0
+    while i < 8 {
+        this.ch_invf[(8 * args.c) + i] = v[i]
+        i ~mod+= 1
+    }
+}
+
+pri func sbr_state.read_envelope!(src: roslice base.u8, e: base.u32[..= 63], c: base.u32[..= 63], side: base.u32) {
+    var delta : base.u32
+    var odd : base.u32[..= 1]
+    var balance : base.bool
+    var width : base.u32[..= 7]
+    var tb : base.u32[..= 9]
+    var fb : base.u32[..= 9]
+    var i : base.u32
+    var ii : base.u32[..= 5]
+    var j : base.u32
+    var k : base.u32
+    var n : base.u32
+    var res : base.u32
+    var num_env : base.u32[..= 7]
+    var row : base.u32[..= 32704]
+    var prev : base.u32[..= 32704]
+    var x : base.u32
+
+    if this.failed {
+        return nothing
+    }
+
+    balance = (args.side == 1) and (this.el_id_aac[args.e] == 1) and (this.el_coupling[args.e] <> 0)
+    delta = 1
+    if balance {
+        delta = 2
+    }
+    odd = (this.el_n_high[args.e] as base.u32) & 1
+    if balance {
+        if this.ch_amp_res[args.c] <> 0 {
+            width = 5
+            tb = 6
+            fb = 7
+        } else {
+            width = 6
+            tb = 2
+            fb = 3
+        }
+    } else {
+        if this.ch_amp_res[args.c] <> 0 {
+            width = 6
+            tb = 4
+            fb = 5
+        } else {
+            width = 7
+            tb = 0
+            fb = 1
+        }
+    }
+    num_env = (this.ch_num_env[args.c] as base.u32) & 7
+    i = 0
+    while (i < num_env) and (i < 6) {
+        ii = i.min(no_more_than: 5)
+        res = (this.ch_freq_res[(8 * args.c) + ii + 1] as base.u32) & 1
+        if res <> 0 {
+            n = this.el_n_high[args.e] as base.u32
+        } else {
+            n = this.el_n_low[args.e] as base.u32
+        }
+        row = 64 * ((8 * args.c) + ii + 1)
+        prev = 64 * ((8 * args.c) + ii)
+        if this.ch_df_env[(8 * args.c) + ii] <> 0 {
+            j = 0
+            while (j < n) and (j < 64) {
+                if res == (this.ch_freq_res[(8 * args.c) + ii] as base.u32) {
+                    k = j
+                } else if res <> 0 {
+                    k = (j + odd) >> 1
+                } else if j > 0 {
+                    k = (2 * j) ~mod- odd
+                } else {
+                    k = 0
+                }
+                x = this.huffman!(src: args.src, book: tb)
+                if this.failed {
+                    return nothing
+                }
+                this.ch_env_q[row + j] = this.ch_env_q[prev + (k & 63)] ~mod+ (delta ~mod* x)
+                j ~mod+= 1
+            }
+        } else {
+            x = this.read!(src: args.src, n: width)
+            if this.failed {
+                return nothing
+            }
+            this.ch_env_q[row] = delta ~mod* x
+            j = 1
+            while (j < n) and (j < 64) {
+                x = this.huffman!(src: args.src, book: fb)
+                if this.failed {
+                    return nothing
+                }
+                this.ch_env_q[row + j] = this.ch_env_q[row + ((j ~mod- 1) & 63)] ~mod+ (delta ~mod* x)
+                j ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    row = 64 * ((8 * args.c) + (num_env.min(no_more_than: 6)))
+    prev = 64 * 8 * args.c
+    j = 0
+    while j < 64 {
+        this.ch_env_q[prev + j] = this.ch_env_q[row + j]
+        j ~mod+= 1
+    }
+}
+
+pri func sbr_state.read_noise!(src: roslice base.u8, e: base.u32[..= 63], c: base.u32[..= 63], side: base.u32) {
+    var delta : base.u32
+    var balance : base.bool
+    var tb : base.u32[..= 9]
+    var fb : base.u32[..= 9]
+    var i : base.u32
+    var ii : base.u32[..= 1]
+    var j : base.u32
+    var n : base.u32
+    var num_noise : base.u32[..= 3]
+    var row : base.u32[..= 2040]
+    var prev : base.u32[..= 2040]
+    var x : base.u32
+
+    if this.failed {
+        return nothing
+    }
+
+    balance = (args.side == 1) and (this.el_id_aac[args.e] == 1) and (this.el_coupling[args.e] <> 0)
+    delta = 1
+    tb = 8
+    fb = 5
+    if balance {
+        delta = 2
+        tb = 9
+        fb = 7
+    }
+    n = this.el_n_q[args.e] as base.u32
+    num_noise = (this.ch_num_noise[args.c] as base.u32) & 3
+    i = 0
+    while (i < num_noise) and (i < 2) {
+        ii = i.min(no_more_than: 1)
+        row = 8 * ((4 * args.c) + ii + 1)
+        prev = 8 * ((4 * args.c) + ii)
+        if this.ch_df_noise[(4 * args.c) + ii] <> 0 {
+            j = 0
+            while (j < n) and (j < 8) {
+                x = this.huffman!(src: args.src, book: tb)
+                if this.failed {
+                    return nothing
+                }
+                this.ch_noise_q[row + j] = this.ch_noise_q[prev + j] ~mod+ (delta ~mod* x)
+                j ~mod+= 1
+            }
+        } else {
+            x = this.read!(src: args.src, n: 5)
+            if this.failed {
+                return nothing
+            }
+            this.ch_noise_q[row] = delta ~mod* x
+            j = 1
+            while (j < n) and (j < 8) {
+                x = this.huffman!(src: args.src, book: fb)
+                if this.failed {
+                    return nothing
+                }
+                this.ch_noise_q[row + j] = this.ch_noise_q[row + ((j ~mod- 1) & 7)] ~mod+ (delta ~mod* x)
+                j ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    row = 8 * ((4 * args.c) + (num_noise.min(no_more_than: 2)))
+    prev = 8 * 4 * args.c
+    j = 0
+    while j < 8 {
+        this.ch_noise_q[prev + j] = this.ch_noise_q[row + j]
+        j ~mod+= 1
+    }
+}
+
+// Dequantization (4.6.18.3.5) of envelope (kind 0) or noise floor (kind 1)
+// value k of row r (1-based) of channel c of element e, as 2^(a/2) /
+// (1 + 2^(b/2)): returns a in the low 32 bits and b in the high 32 bits, both
+// two's complement, with b = 0x8000_0000 meaning no denominator.
+pri func sbr_state.dequantized(e: base.u32[..= 63], c: base.u32[..= 63], kind: base.u32, r: base.u32, k: base.u32) base.u64 {
+    var coupled : base.bool
+    var left : base.u32[..= 63]
+    var right : base.u32[..= 63]
+    var q0 : base.u32
+    var q1 : base.u32
+    var a : base.u32
+    var b : base.u32
+    var pan : base.u32
+
+    coupled = (this.el_id_aac[args.e] == 1) and (this.el_coupling[args.e] <> 0)
+    left = args.e
+    right = args.e
+    if args.e < 63 {
+        right = args.e + 1
+    }
+    if args.kind == 0 {
+        if not coupled {
+            q0 = this.ch_env_q[(64 * ((8 * args.c) + (args.r & 7))) + (args.k & 63)]
+            if this.ch_amp_res[args.c] <> 0 {
+                a = 2 ~mod* (q0 ~mod+ 6)
+            } else {
+                a = q0 ~mod+ 12
+            }
+            return (a as base.u64) | 0x8000_0000_0000_0000
+        }
+        q0 = this.ch_env_q[(64 * ((8 * left) + (args.r & 7))) + (args.k & 63)]
+        q1 = this.ch_env_q[(64 * ((8 * right) + (args.r & 7))) + (args.k & 63)]
+        if this.ch_amp_res[left] <> 0 {
+            a = 2 ~mod* (q0 ~mod+ 7)
+            b = 2 ~mod* (12 ~mod- q1)
+        } else {
+            a = q0 ~mod+ 14
+            b = 24 ~mod- q1
+        }
+    } else {
+        if not coupled {
+            q0 = this.ch_noise_q[(8 * ((4 * args.c) + (args.r & 3))) + (args.k & 7)]
+            a = 2 ~mod* (6 ~mod- q0)
+            return (a as base.u64) | 0x8000_0000_0000_0000
+        }
+        q0 = this.ch_noise_q[(8 * ((4 * left) + (args.r & 3))) + (args.k & 7)]
+        q1 = this.ch_noise_q[(8 * ((4 * right) + (args.r & 3))) + (args.k & 7)]
+        a = 2 ~mod* (7 ~mod- q0)
+        b = 2 ~mod* (12 ~mod- q1)
+    }
+    if args.c <> left {
+        a ~mod+= b
+    }
+    return (a as base.u64) | ((b as base.u64) << 32)
+}
+
+pri const SBR_POINTER_BITS : roarray[8] base.u32[..= 3] = [0, 1, 2, 2, 3, 3, 3, 3]
+
+// Parsed values for tests (see decoder.sbr_info).
+pri func sbr_state.info(channel: base.u32, field: base.u32, index: base.u32) base.u64 {
+    var c : base.u32[..= 63]
+    var e : base.u32[..= 63]
+    var i : base.u32
+    var f : base.u32
+
+    c = args.channel & 63
+    i = args.index
+    f = args.field
+    if f == 0 {
+        return this.frame_count as base.u64
+    } else if f == 1 {
+        return this.frame_channel[i & 63] as base.u64
+    } else if f == 2 {
+        return this.frame_tag[i & 63] as base.u64
+    } else if f == 3 {
+        return this.el_kind[c] as base.u64
+    } else if f == 4 {
+        return this.el_start[c] as base.u64
+    } else if f == 5 {
+        return this.el_reset[c] as base.u64
+    } else if f == 6 {
+        return this.el_kx[(2 * c) + (i & 1)] as base.u64
+    } else if f == 7 {
+        return this.el_m[(2 * c) + (i & 1)] as base.u64
+    } else if f == 8 {
+        return this.el_headers[c] as base.u64
+    } else if f == 9 {
+        return this.el_has_tables[c] as base.u64
+    } else if f == 10 {
+        return this.el_amp_res[c] as base.u64
+    } else if f == 11 {
+        return this.el_spectrum[(8 * c) + (i & 7)] as base.u64
+    } else if f == 12 {
+        if i == 0 {
+            return this.el_limiter_bands[c] as base.u64
+        } else if i == 1 {
+            return this.el_limiter_gains[c] as base.u64
+        } else if i == 2 {
+            return this.el_interpol_freq[c] as base.u64
+        }
+        return this.el_smoothing_mode[c] as base.u64
+    } else if f == 13 {
+        // Scalars: k0, k2, n_master, n_high, n_low, n_q, n_lim, patches.
+        if i == 0 {
+            return this.el_k0[c] as base.u64
+        } else if i == 1 {
+            return this.el_k2[c] as base.u64
+        } else if i == 2 {
+            return this.el_n_master[c] as base.u64
+        } else if i == 3 {
+            return this.el_n_high[c] as base.u64
+        } else if i == 4 {
+            return this.el_n_low[c] as base.u64
+        } else if i == 5 {
+            return this.el_n_q[c] as base.u64
+        } else if i == 6 {
+            return this.el_n_lim[c] as base.u64
+        }
+        return this.el_patches[c] as base.u64
+    } else if f == 14 {
+        return this.el_f_master[(64 * c) + (i & 63)] as base.u64
+    } else if f == 15 {
+        return this.el_f_high[(64 * c) + (i & 63)] as base.u64
+    } else if f == 16 {
+        return this.el_f_low[(64 * c) + (i & 63)] as base.u64
+    } else if f == 17 {
+        return this.el_f_noise[(8 * c) + (i & 7)] as base.u64
+    } else if f == 18 {
+        return this.el_f_lim[(64 * c) + (i & 63)] as base.u64
+    } else if f == 19 {
+        return this.el_patch_num[(8 * c) + (i & 7)] as base.u64
+    } else if f == 20 {
+        return this.el_patch_start[(8 * c) + (i & 7)] as base.u64
+    } else if f == 21 {
+        return this.el_ready[c] as base.u64
+    } else if f == 22 {
+        return this.el_coupling[c] as base.u64
+    } else if f == 23 {
+        return this.el_id_aac[c] as base.u64
+    }
+    // Per channel fields.
+    if f == 32 {
+        return this.ch_frame_class[c] as base.u64
+    } else if f == 33 {
+        return this.ch_num_env[c] as base.u64
+    } else if f == 34 {
+        return this.ch_t_env[(8 * c) + (i & 7)] as base.u64
+    } else if f == 35 {
+        return this.ch_num_noise[c] as base.u64
+    } else if f == 36 {
+        return this.ch_t_q[(4 * c) + (i & 3)] as base.u64
+    } else if f == 37 {
+        return this.ch_freq_res[(8 * c) + (i & 7)] as base.u64
+    } else if f == 38 {
+        return this.ch_amp_res[c] as base.u64
+    } else if f == 39 {
+        return this.ch_pointer[c] as base.u64
+    } else if f == 40 {
+        return this.ch_e_a[(2 * c) + (i & 1)] as base.u64
+    } else if f == 41 {
+        return this.ch_df_env[(8 * c) + (i & 7)] as base.u64
+    } else if f == 42 {
+        return this.ch_df_noise[(4 * c) + (i & 3)] as base.u64
+    } else if f == 43 {
+        return this.ch_invf[(8 * c) + (i & 7)] as base.u64
+    } else if f == 44 {
+        return this.ch_invf_prev[(8 * c) + (i & 7)] as base.u64
+    } else if f == 45 {
+        // index = row * 64 + band
+        return this.ch_env_q[(512 * c) + (i & 511)] as base.u64
+    } else if f == 46 {
+        // index = row * 8 + band
+        return this.ch_noise_q[(32 * c) + (i & 31)] as base.u64
+    } else if f == 47 {
+        return this.ch_add_harmonic_flag[c] as base.u64
+    } else if f == 48 {
+        return this.ch_add_harmonic[(64 * c) + (i & 63)] as base.u64
+    } else if f == 49 {
+        // Envelope pair of element (index >> 16), row ((index >> 8) & 7), band (index & 63).
+        e = (i >> 16) & 63
+        return this.dequantized(e: e, c: c, kind: 0, r: (i >> 8) & 7, k: i & 63)
+    } else if f == 50 {
+        e = (i >> 16) & 63
+        return this.dequantized(e: e, c: c, kind: 1, r: (i >> 8) & 3, k: i & 7)
+    } else if (f >= 60) and (f <= 75) {
+        return this.ps_info(field: f, index: i)
+    }
+    return 0
+}

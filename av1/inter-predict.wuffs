@@ -1,0 +1,594 @@
+// AV1 interpolation for translational motion.
+// The reference and destination are separate planes.
+// A 10-bit or 12-bit plane stores each sample in the low bits of a little-endian word.
+// Source coordinates are in sixteenths of a sample and may leave the frame.
+pri struct inter_predictor?(
+    horizontal_scale : base.u32,
+    vertical_scale : base.u32,
+    convolve_configured : base.bool,
+    blend_configured : base.bool,
+) + (
+    horizontal : array[8] array[128] base.i32,
+)
+
+// Filter enums are regular (0), smooth (1), sharp (2), and bilinear (3).
+// Block dimensions select the normative kernels for each axis.
+pri func inter_predictor.predict!(src: roslice base.u8, src_width: base.u32,
+        src_height: base.u32, src_stride: base.u32, src_x_q4: base.i32,
+        src_y_q4: base.i32, dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32, height: base.u32, filter_x: base.u32,
+        filter_y: base.u32, bit_depth: base.u32) base.status {
+    var status : base.status
+
+    status = this.convolve!(src: args.src, src_width: args.src_width, src_height: args.src_height,
+            src_stride: args.src_stride, src_x_q4: args.src_x_q4, src_y_q4: args.src_y_q4,
+            dst: args.dst, dst_stride: args.dst_stride,
+            width: args.width, height: args.height, filter_x: args.filter_x,
+            filter_y: args.filter_y, bit_depth: args.bit_depth, compound: false,
+            kernel_width: args.width, kernel_height: args.height)
+    return status
+}
+
+pri func inter_predictor.convolve!(src: roslice base.u8, src_width: base.u32,
+        src_height: base.u32, src_stride: base.u32, src_x_q4: base.i32,
+        src_y_q4: base.i32, dst: slice base.u8,
+        dst_stride: base.u32, width: base.u32, height: base.u32, filter_x: base.u32,
+        filter_y: base.u32, bit_depth: base.u32, compound: base.bool,
+        kernel_width: base.u32, kernel_height: base.u32) base.status {
+    var sample_shift : base.u32[..= 1]
+    var dst_shift : base.u32[..= 1]
+    var sample_max : base.u32[..= 4095]
+    var src_row_bytes : base.u32[..= 131072]
+    var dst_row_length : base.u32[..= 256]
+    var required_src : base.u64
+    var required_dst : base.u64
+    var max_x : base.u32[..= 65535]
+    var max_y : base.u32[..= 65535]
+    var phase_x : base.u32[..= 15]
+    var phase_y : base.u32[..= 15]
+    var kernel_x : base.u32[..= 5]
+    var kernel_y : base.u32[..= 5]
+    var start_x : base.i64[-0x0800_0000 ..= 0x07FF_FFFF]
+    var start_y : base.i64[-0x0800_0003 ..= 0x07FF_FFFF]
+    var halo : base.u32[..= 7]
+    var row : base.u32[..= 135]
+    var column : base.u32[..= 128]
+    var rows : base.u32[..= 135]
+    var columns : base.u32[..= 128]
+    var source_y : base.u32[..= 65535]
+    var source_row : base.u64[..= 0xFFFF_FFFF_FFFF]
+    var destination_row : base.u64[..= 0x87_FFFF_FFFF]
+    var destination_offset : base.u64[..= 0xFF_FFFF_FFFF]
+    var prediction : base.i32
+    var compound_bias : base.u32[..= 24576]
+    var sample : base.u32[..= 65535]
+    var status : base.status
+    var done : base.bool
+    var first_x : base.i64[-0x0800_0003 ..= 0x07FF_FFFF]
+    var extra : base.u32[..= 7]
+    var copy_src : base.u64
+    var copy_dst : base.u64
+    var copy_src_end : base.u64
+    var copy_dst_end : base.u64
+    var read : roslice base.u8
+    var write : slice base.u8
+    var lanes : base.u64
+
+    if (args.src_width == 0) or (args.src_width > 65536) or
+            (args.src_height == 0) or (args.src_height > 65536) or
+            (args.width == 0) or (args.width > 128) or
+            (args.height == 0) or (args.height > 128) or
+            (args.kernel_width < args.width) or (args.kernel_width > 128) or
+            (args.kernel_height < args.height) or (args.kernel_height > 128) or
+            (args.filter_x > 3) or (args.filter_y > 3) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    sample_max = 255
+    if args.bit_depth == 10 {
+        sample_shift = 1
+        sample_max = 1023
+    } else if args.bit_depth == 12 {
+        sample_shift = 1
+        sample_max = 4095
+    }
+    src_row_bytes = args.src_width << sample_shift
+    dst_shift = sample_shift
+    if args.compound {
+        dst_shift = 1
+        compound_bias = this.compound_bias(sample_shift: sample_shift)
+    }
+    dst_row_length = args.width << dst_shift
+    required_src = (((args.src_height ~sat- 1) as base.u64) * (args.src_stride as base.u64)) +
+            (src_row_bytes as base.u64)
+    required_dst = (((args.height ~sat- 1) as base.u64) * (args.dst_stride as base.u64)) +
+            (dst_row_length as base.u64)
+    if (args.src_stride < src_row_bytes) or (args.dst_stride < dst_row_length) or
+            (required_src > args.src.length()) or (required_dst > args.dst.length()) {
+        return base."#bad argument"
+    }
+    max_x = args.src_width ~sat- 1
+    max_y = args.src_height ~sat- 1
+    if this.horizontal_scale <> 0 {
+        kernel_x = this.kernel(filter: args.filter_x, size: args.kernel_width)
+        kernel_y = this.kernel(filter: args.filter_y, size: args.kernel_height)
+        status = this.convolve_scaled!(src: args.src, src_stride: args.src_stride,
+                src_x_q4: args.src_x_q4, src_y_q4: args.src_y_q4, max_x: max_x, max_y: max_y,
+                dst: args.dst, dst_stride: args.dst_stride, width: args.width, height: args.height,
+                kernel_x: kernel_x, kernel_y: kernel_y, sample_shift: sample_shift, dst_shift: dst_shift,
+                compound: args.compound, compound_bias: compound_bias, sample_max: sample_max)
+        return status
+    }
+    phase_x = (((args.src_x_q4 as base.i64) + 0x8000_0000) as base.u32) & 15
+    phase_y = (((args.src_y_q4 as base.i64) + 0x8000_0000) as base.u32) & 15
+    start_x = this.floor_q4(coordinate: args.src_x_q4)
+    start_y = this.floor_q4(coordinate: args.src_y_q4)
+    if (phase_x == 0) and (phase_y == 0) and
+            ((dst_shift == 0) or ((sample_shift <> 0) and ((args.width & 3) == 0))) and
+            (start_x >= 0) and (start_y >= 0) and
+            ((start_x + (args.width as base.i64)) <= (args.src_width as base.i64)) and
+            ((start_y + (args.height as base.i64)) <= (args.src_height as base.i64)) {
+        // Integer positions copy bytes directly or mask off unused high
+        // bits of each word. Both planes were validated above.
+        copy_src = ((start_y as base.u64) * (args.src_stride as base.u64)) +
+                ((start_x as base.u64) << sample_shift)
+        while (row < 128) and (row < args.height) {
+            row += 1
+            copy_src_end = copy_src ~sat+ (dst_row_length as base.u64)
+            copy_dst_end = copy_dst ~sat+ (dst_row_length as base.u64)
+            if (copy_src > copy_src_end) or (copy_src_end > args.src.length()) or
+                    (copy_dst > copy_dst_end) or (copy_dst_end > args.dst.length()) {
+                return base."#bad argument"
+            }
+            if sample_shift == 0 {
+                args.dst[copy_dst .. copy_dst_end].copy_from_slice!(s: args.src[copy_src .. copy_src_end])
+            } else if args.bit_depth == 12 {
+                iterate (read = args.src[copy_src .. copy_src_end],
+                        write = args.dst[copy_dst .. copy_dst_end])(length: 8, advance: 8, unroll: 1) {
+                    lanes = read.peek_u64le() & 0x0FFF_0FFF_0FFF_0FFF
+                    if args.compound {
+                        // 24576 + (4095 << 2) cannot carry into the next lane.
+                        lanes = (lanes ~mod<< 2) ~mod+ 0x6000_6000_6000_6000
+                    }
+                    write.poke_u64le!(a: lanes)
+                }
+            } else if (dst_row_length & 31) == 0 {
+                // Unroll four groups on whole 16-sample runs. A separate
+                // loop below keeps the short-row setup cost unchanged.
+                iterate (read = args.src[copy_src .. copy_src_end],
+                        write = args.dst[copy_dst .. copy_dst_end])(length: 8, advance: 8, unroll: 4) {
+                    lanes = read.peek_u64le() & 0x03FF_03FF_03FF_03FF
+                    if args.compound {
+                        // Each result is at most 24576 + (1023 << 4),
+                        // so there is no carry across a word boundary.
+                        lanes = (lanes ~mod<< 4) ~mod+ 0x6000_6000_6000_6000
+                    }
+                    write.poke_u64le!(a: lanes)
+                }
+            } else {
+                iterate (read = args.src[copy_src .. copy_src_end],
+                        write = args.dst[copy_dst .. copy_dst_end])(length: 8, advance: 8, unroll: 1) {
+                    lanes = read.peek_u64le() & 0x03FF_03FF_03FF_03FF
+                    if args.compound {
+                        // Each result is at most 24576 + (1023 << 4),
+                        // so there is no carry across a word boundary.
+                        lanes = (lanes ~mod<< 4) ~mod+ 0x6000_6000_6000_6000
+                    }
+                    write.poke_u64le!(a: lanes)
+                }
+            }
+            copy_src ~sat+= args.src_stride as base.u64
+            copy_dst ~sat+= args.dst_stride as base.u64
+        }
+        return ok
+    }
+    kernel_x = this.kernel(filter: args.filter_x, size: args.kernel_width)
+    kernel_y = this.kernel(filter: args.filter_y, size: args.kernel_height)
+    if phase_y <> 0 {
+        start_y -= 3
+        halo = 7
+    }
+    rows = args.height + halo
+    columns = args.width
+
+    // Select once per predictor, including a default for portable builds.
+    // SSE handles a two-pixel block, or eight pixels with an optional four-pixel tail.
+    if ((columns & 3) == 0) or (columns == 2) {
+        if not this.convolve_configured {
+            choose convolve_wide = [convolve_wide_x86_avx2, convolve_wide]
+            choose convolve_stripes = [convolve_stripes_x86_sse42, convolve_stripes]
+            this.convolve_configured = true
+        }
+        // The wide path requires all of its taps in the visible frame.
+        // Leave the border and partial-vector cases to the narrower path.
+        if (args.bit_depth <> 12) and ((columns & 15) == 0) {
+            first_x = start_x
+            if phase_x <> 0 {
+                first_x -= 3
+                extra = 7
+            }
+            if (first_x >= 0) and (start_y >= 0) and
+                    ((first_x + ((columns + extra) as base.i64)) <= (args.src_width as base.i64)) and
+                    ((start_y + (rows as base.i64)) <= (args.src_height as base.i64)) {
+                copy_src = ((start_y as base.u64) * (args.src_stride as base.u64)) +
+                        ((first_x as base.u64) << sample_shift)
+                if copy_src > args.src.length() {
+                    return base."#bad argument"
+                }
+                done = this.convolve_wide!(src: args.src[copy_src ..], src_stride: args.src_stride,
+                        dst: args.dst, dst_stride: args.dst_stride, columns: columns, rows: rows,
+                        kernel_x: kernel_x, kernel_y: kernel_y, phase_x: phase_x, phase_y: phase_y,
+                        sample_shift: sample_shift, compound_bias: compound_bias)
+                if done {
+                    return ok
+                }
+            }
+        }
+        done = this.convolve_stripes!(src: args.src, src_stride: args.src_stride,
+                max_x: max_x, max_y: max_y, start_x: start_x, start_y: start_y,
+                dst: args.dst, dst_stride: args.dst_stride, columns: columns, rows: rows,
+                kernel_x: kernel_x, kernel_y: kernel_y, phase_x: phase_x, phase_y: phase_y,
+                sample_shift: sample_shift, compound_bias: compound_bias, twelve: args.bit_depth == 12)
+        if done {
+            return ok
+        }
+    }
+
+    // For 8/10-bit samples the first filter rounds by 3 and the second
+    // rounds by 11 (single) or 7 (compound). At 12 bits the first rounds
+    // by 5 and the second by 9 or 7, leaving a Q2 compound predictor.
+    // 12-bit Q2 and 10-bit Q4 therefore share the same 24576 bias.
+    // The filter phase sums are 128, so moving either offset after rounding
+    // changes only an integer bias. The shared filter works without offsets.
+    while row < rows {
+        assert row < 135 via "a < b: a < c; c <= b"(c: rows)
+        source_y = this.clamp_coordinate(coordinate: start_y + (row as base.i64),
+                maximum: max_y)
+        source_row = (source_y as base.u64) * (args.src_stride as base.u64)
+        column = 0
+        while column < columns,
+                inv row < 135, {
+            assert column < 128 via "a < b: a < c; c <= b"(c: columns)
+            this.horizontal[row & 7][column] = this.filter_horizontal(src: args.src,
+                    row: source_row, x: start_x + (column as base.i64), max_x: max_x,
+                    sample_shift: sample_shift, kernel: kernel_x, phase: phase_x, sample_max: sample_max)
+            column += 1
+        }
+        if row >= halo {
+            destination_row = ((row ~sat- halo) as base.u64) * (args.dst_stride as base.u64)
+            column = 0
+            while column < columns,
+                    inv row < 135, {
+                assert column < 128 via "a < b: a < c; c <= b"(c: columns)
+                prediction = this.filter_vertical(column: column, first: (row ~sat- halo) & 7,
+                        kernel: kernel_y, phase: phase_y, compound: args.compound, twelve: args.bit_depth == 12)
+                if args.compound {
+                    // The largest positive and negative phase sums are 184
+                    // and -56. Even after two passes on a 12-bit plane,
+                    // adding the compound bias places the result in u16.
+                    sample = (this.signed_bits(value: prediction as base.i64) ~mod+ compound_bias) & 0xFFFF
+                } else {
+                    sample = this.clip_sample(value: prediction, maximum: sample_max)
+                }
+                destination_offset = destination_row + ((column << dst_shift) as base.u64)
+                status = this.store_sample!(dst: args.dst, offset: destination_offset,
+                        sample_shift: dst_shift, sample: sample)
+                if not status.is_ok() {
+                    return status
+                }
+                column += 1
+            }
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func inter_predictor.convolve_wide!(src: roslice base.u8, src_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32, columns: base.u32[..= 128],
+        rows: base.u32[..= 135], kernel_x: base.u32[..= 5], kernel_y: base.u32[..= 5],
+        phase_x: base.u32[..= 15], phase_y: base.u32[..= 15],
+        sample_shift: base.u32[..= 1], compound_bias: base.u32[..= 24576]) base.bool,
+        choosy,
+{
+    return false
+}
+
+// False leaves the block to the portable filter above.
+pri func inter_predictor.convolve_stripes!(src: roslice base.u8, src_stride: base.u32,
+        max_x: base.u32[..= 65535], max_y: base.u32[..= 65535],
+        start_x: base.i64[-0x0800_0000 ..= 0x07FF_FFFF],
+        start_y: base.i64[-0x0800_0003 ..= 0x07FF_FFFF],
+        dst: slice base.u8, dst_stride: base.u32, columns: base.u32[..= 128],
+        rows: base.u32[..= 135], kernel_x: base.u32[..= 5], kernel_y: base.u32[..= 5],
+        phase_x: base.u32[..= 15], phase_y: base.u32[..= 15],
+        sample_shift: base.u32[..= 1], compound_bias: base.u32[..= 24576], twelve: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func inter_predictor.compound_bias(sample_shift: base.u32[..= 1]) base.u32[..= 24576] {
+    return (6144 as base.u32) << (args.sample_shift * 2)
+}
+
+pri func inter_predictor.filter_horizontal(src: roslice base.u8, row: base.u64[..= 0xFFFF_FFFF_FFFF],
+        x: base.i64[-0x0800_0000 ..= 0x0800_007F], max_x: base.u32[..= 65535],
+        sample_shift: base.u32[..= 1], kernel: base.u32[..= 5],
+        phase: base.u32[..= 15], sample_max: base.u32[..= 4095]) base.i32[-131072 ..= 131071] {
+    var tap : base.u32[..= 8]
+    var pos : base.u32[..= 65535]
+    var sample : base.i64[0 ..= 4095]
+    var weight : base.i64[-24 ..= 128]
+    var sum : base.u32
+
+    if args.phase == 0 {
+        pos = this.clamp_coordinate(coordinate: args.x, maximum: args.max_x)
+        sample = this.load_depth_sample(src: args.src, row: args.row, x: pos,
+                sample_shift: args.sample_shift, sample_max: args.sample_max) as base.i64
+        if args.sample_max == 4095 {
+            return (sample as base.i32) * (4 as base.i32)
+        }
+        return (sample as base.i32) * (16 as base.i32)
+    }
+    while tap < 8 {
+        pos = this.clamp_coordinate(coordinate: (args.x + (tap as base.i64)) - 3,
+                maximum: args.max_x)
+        sample = this.load_depth_sample(src: args.src, row: args.row, x: pos,
+                sample_shift: args.sample_shift, sample_max: args.sample_max) as base.i64
+        weight = INTER_FILTER[args.kernel][args.phase][tap]
+        sum ~mod+= this.signed_bits(value: sample * weight)
+        tap += 1
+    }
+    if args.sample_max == 4095 {
+        // Eight products of a 12-bit sample and a weight of at most 128
+        // fit a signed 23-bit sum including the rounding increment.
+        return (((((sum ~mod+ 0x40_0010) & 0x7F_FFFF) >> 5) as base.i32) - (131072 as base.i32))
+    }
+    // Eight products of a 10-bit sample and a weight of at most 128
+    // fit a signed 21-bit sum including the rounding increment.
+    return (((((sum ~mod+ 0x10_0004) & 0x1F_FFFF) >> 3) as base.i32) - (131072 as base.i32))
+}
+
+pri func inter_predictor.filter_vertical(column: base.u32[..= 127], first: base.u32[..= 7],
+        kernel: base.u32[..= 5], phase: base.u32[..= 15], compound: base.bool, twelve: base.bool) base.i32 {
+    var tap : base.u32[..= 8]
+    var sample : base.i64
+    var weight : base.i64[-24 ..= 128]
+    var sum : base.u32
+
+    if args.phase == 0 {
+        if args.compound {
+            return this.horizontal[args.first][args.column]
+        }
+        sample = this.horizontal[args.first][args.column] as base.i64
+        if args.twelve {
+            return this.round_sum(sum: this.signed_bits(value: sample), shift: 2)
+        }
+        return this.round_sum(sum: this.signed_bits(value: sample), shift: 4)
+    }
+    while tap < 8 {
+        sample = this.horizontal[(args.first + tap) & 7][args.column] as base.i64
+        weight = INTER_FILTER[args.kernel][args.phase][tap]
+        sum ~mod+= this.signed_bits(value: sample * weight)
+        tap += 1
+    }
+    if args.compound {
+        return this.round_sum(sum: sum, shift: 7)
+    }
+    if args.twelve {
+        return this.round_sum(sum: sum, shift: 9)
+    }
+    return this.round_sum(sum: sum, shift: 11)
+}
+
+pri func inter_predictor.kernel(filter: base.u32[..= 3], size: base.u32) base.u32[..= 5] {
+    if (args.size <= 4) and (args.filter <> 3) {
+        return 4 + (args.filter & 1)
+    }
+    return args.filter
+}
+
+pri func inter_predictor.floor_q4(coordinate: base.i32) base.i64[-0x0800_0000 ..= 0x07FF_FFFF] {
+    return (((((args.coordinate as base.i64) + 0x8000_0000) as base.u32) >> 4) as base.i64) -
+            0x0800_0000
+}
+
+pri func inter_predictor.clamp_coordinate(coordinate: base.i64,
+        maximum: base.u32[..= 65535]) base.u32[..= 65535] {
+    var upper : base.i64[0 ..= 65535]
+
+    upper = args.maximum as base.i64
+    if args.coordinate <= 0 {
+        return 0
+    } else if args.coordinate >= upper {
+        return args.maximum
+    }
+    assert args.coordinate < 65536 via "a < b: a < c; c <= b"(c: upper)
+    return args.coordinate as base.u32
+}
+
+pri func inter_predictor.load_depth_sample(src: roslice base.u8, row: base.u64[..= 0xFFFF_FFFF_FFFF],
+        x: base.u32[..= 65535], sample_shift: base.u32[..= 1],
+        sample_max: base.u32[..= 4095]) base.u32[..= 4095] {
+    var offset : base.u64
+    var low : base.u32[..= 255]
+    var high : base.u32[..= 15]
+
+    offset = args.row + ((args.x << args.sample_shift) as base.u64)
+    if offset >= args.src.length() {
+        return 0
+    }
+    low = args.src[offset] as base.u32
+    if args.sample_shift == 0 {
+        return low
+    }
+    if (offset + 1) >= args.src.length() {
+        return 0
+    }
+    high = (args.src[offset + 1] & 15) as base.u32
+    return ((high << 8) | low) & args.sample_max
+}
+
+pri func inter_predictor.store_sample!(dst: slice base.u8, offset: base.u64[..= 0xFF_FFFF_FFFF],
+        sample_shift: base.u32[..= 1], sample: base.u32[..= 65535]) base.status {
+    if args.offset >= args.dst.length() {
+        return base."#bad argument"
+    }
+    args.dst[args.offset] = (args.sample & 255) as base.u8
+    if args.sample_shift <> 0 {
+        if (args.offset + 1) >= args.dst.length() {
+            return base."#bad argument"
+        }
+        args.dst[args.offset + 1] = (args.sample >> 8) as base.u8
+    }
+    return ok
+}
+
+pri func inter_predictor.clip_sample(value: base.i32, maximum: base.u32[..= 4095]) base.u32[..= 4095] {
+    var value : base.i64
+    var nonnegative : base.u32
+
+    value = args.value as base.i64
+    if value <= 0 {
+        return 0
+    }
+    nonnegative = value as base.u32
+    return nonnegative.min(no_more_than: args.maximum)
+}
+
+// Accumulate potentially negative products in an unsigned 32-bit word.
+// The worst-case vertical dot product has magnitude at most 8 * 2^17 * 128.
+pri func inter_predictor.signed_bits(value: base.i64[-0x40_0000_0000 ..= 0x40_0000_0000]) base.u32 {
+    return (((args.value + (0x40_0000_0000 as base.i64)) as base.u64) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func inter_predictor.round_sum(sum: base.u32, shift: base.u32[2 ..= 11]) base.i32 {
+    var midpoint : base.u64
+    var value : base.u64
+
+    midpoint = (1 as base.u64) << (args.shift ~sat- 1)
+    value = ((args.sum ^ 0x8000_0000) as base.u64) + midpoint
+    return ((value >> args.shift) as base.i32) -
+            (((0x8000_0000 as base.u32) >> args.shift) as base.i32)
+}
+
+// The phase kernels below are from libaom av1/common/filter.h at ec0dedc1a2.
+// Copyright (c) 2016, Alliance for Open Media. All rights reserved.
+// See LICENSE-libaom and PATENTS-libaom for the governing license terms.
+pri const INTER_FILTER : roarray[6] roarray[16] roarray[8] base.i64[-24 ..= 128] = [
+    // Regular.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [0, 2, -6, 126, 8, -2, 0, 0],
+        [0, 2, -10, 122, 18, -4, 0, 0],
+        [0, 2, -12, 116, 28, -8, 2, 0],
+        [0, 2, -14, 110, 38, -10, 2, 0],
+        [0, 2, -14, 102, 48, -12, 2, 0],
+        [0, 2, -16, 94, 58, -12, 2, 0],
+        [0, 2, -14, 84, 66, -12, 2, 0],
+        [0, 2, -14, 76, 76, -14, 2, 0],
+        [0, 2, -12, 66, 84, -14, 2, 0],
+        [0, 2, -12, 58, 94, -16, 2, 0],
+        [0, 2, -12, 48, 102, -14, 2, 0],
+        [0, 2, -10, 38, 110, -14, 2, 0],
+        [0, 2, -8, 28, 116, -12, 2, 0],
+        [0, 0, -4, 18, 122, -10, 2, 0],
+        [0, 0, -2, 8, 126, -6, 2, 0],
+    ],
+    // Smooth.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [0, 2, 28, 62, 34, 2, 0, 0],
+        [0, 0, 26, 62, 36, 4, 0, 0],
+        [0, 0, 22, 62, 40, 4, 0, 0],
+        [0, 0, 20, 60, 42, 6, 0, 0],
+        [0, 0, 18, 58, 44, 8, 0, 0],
+        [0, 0, 16, 56, 46, 10, 0, 0],
+        [0, -2, 16, 54, 48, 12, 0, 0],
+        [0, -2, 14, 52, 52, 14, -2, 0],
+        [0, 0, 12, 48, 54, 16, -2, 0],
+        [0, 0, 10, 46, 56, 16, 0, 0],
+        [0, 0, 8, 44, 58, 18, 0, 0],
+        [0, 0, 6, 42, 60, 20, 0, 0],
+        [0, 0, 4, 40, 62, 22, 0, 0],
+        [0, 0, 4, 36, 62, 26, 0, 0],
+        [0, 0, 2, 34, 62, 28, 2, 0],
+    ],
+    // Sharp.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [-2, 2, -6, 126, 8, -2, 2, 0],
+        [-2, 6, -12, 124, 16, -6, 4, -2],
+        [-2, 8, -18, 120, 26, -10, 6, -2],
+        [-4, 10, -22, 116, 38, -14, 6, -2],
+        [-4, 10, -22, 108, 48, -18, 8, -2],
+        [-4, 10, -24, 100, 60, -20, 8, -2],
+        [-4, 10, -24, 90, 70, -22, 10, -2],
+        [-4, 12, -24, 80, 80, -24, 12, -4],
+        [-2, 10, -22, 70, 90, -24, 10, -4],
+        [-2, 8, -20, 60, 100, -24, 10, -4],
+        [-2, 8, -18, 48, 108, -22, 10, -4],
+        [-2, 6, -14, 38, 116, -22, 10, -4],
+        [-2, 6, -10, 26, 120, -18, 8, -2],
+        [-2, 4, -6, 16, 124, -12, 6, -2],
+        [0, 2, -2, 8, 126, -6, 2, -2],
+    ],
+    // Bilinear.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [0, 0, 0, 120, 8, 0, 0, 0],
+        [0, 0, 0, 112, 16, 0, 0, 0],
+        [0, 0, 0, 104, 24, 0, 0, 0],
+        [0, 0, 0, 96, 32, 0, 0, 0],
+        [0, 0, 0, 88, 40, 0, 0, 0],
+        [0, 0, 0, 80, 48, 0, 0, 0],
+        [0, 0, 0, 72, 56, 0, 0, 0],
+        [0, 0, 0, 64, 64, 0, 0, 0],
+        [0, 0, 0, 56, 72, 0, 0, 0],
+        [0, 0, 0, 48, 80, 0, 0, 0],
+        [0, 0, 0, 40, 88, 0, 0, 0],
+        [0, 0, 0, 32, 96, 0, 0, 0],
+        [0, 0, 0, 24, 104, 0, 0, 0],
+        [0, 0, 0, 16, 112, 0, 0, 0],
+        [0, 0, 0, 8, 120, 0, 0, 0],
+    ],
+    // Regular for axes up to four samples.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [0, 0, -4, 126, 8, -2, 0, 0],
+        [0, 0, -8, 122, 18, -4, 0, 0],
+        [0, 0, -10, 116, 28, -6, 0, 0],
+        [0, 0, -12, 110, 38, -8, 0, 0],
+        [0, 0, -12, 102, 48, -10, 0, 0],
+        [0, 0, -14, 94, 58, -10, 0, 0],
+        [0, 0, -12, 84, 66, -10, 0, 0],
+        [0, 0, -12, 76, 76, -12, 0, 0],
+        [0, 0, -10, 66, 84, -12, 0, 0],
+        [0, 0, -10, 58, 94, -14, 0, 0],
+        [0, 0, -10, 48, 102, -12, 0, 0],
+        [0, 0, -8, 38, 110, -12, 0, 0],
+        [0, 0, -6, 28, 116, -10, 0, 0],
+        [0, 0, -4, 18, 122, -8, 0, 0],
+        [0, 0, -2, 8, 126, -4, 0, 0],
+    ],
+    // Smooth for axes up to four samples.
+    [
+        [0, 0, 0, 128, 0, 0, 0, 0],
+        [0, 0, 30, 62, 34, 2, 0, 0],
+        [0, 0, 26, 62, 36, 4, 0, 0],
+        [0, 0, 22, 62, 40, 4, 0, 0],
+        [0, 0, 20, 60, 42, 6, 0, 0],
+        [0, 0, 18, 58, 44, 8, 0, 0],
+        [0, 0, 16, 56, 46, 10, 0, 0],
+        [0, 0, 14, 54, 48, 12, 0, 0],
+        [0, 0, 12, 52, 52, 12, 0, 0],
+        [0, 0, 12, 48, 54, 14, 0, 0],
+        [0, 0, 10, 46, 56, 16, 0, 0],
+        [0, 0, 8, 44, 58, 18, 0, 0],
+        [0, 0, 6, 42, 60, 20, 0, 0],
+        [0, 0, 4, 40, 62, 22, 0, 0],
+        [0, 0, 4, 36, 62, 26, 0, 0],
+        [0, 0, 2, 34, 62, 30, 0, 0],
+    ],
+]

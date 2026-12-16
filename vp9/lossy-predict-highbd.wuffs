@@ -1,0 +1,240 @@
+// VP9 10-bit and 12-bit intra prediction, VP9 draft v0.7 section 8.5.1.
+// libvpx v1.15.2 vp9/common/vp9_reconintra.c build_intra_predictors_high
+// builds the same edges as the 8-bit path with 127, 128 and 129 replaced by
+// (1 << (bd - 1)) - 1, 1 << (bd - 1) and (1 << (bd - 1)) + 1, and
+// vpx_dsp/intrapred.c applies the same predictors to 16-bit samples.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+// Planes hold 16-bit little-endian samples; x, y, stride, width and height
+// count samples. Otherwise as lossy_predictor.predict.
+pri func lossy_predictor.predict_high!(plane: slice base.u8, x: base.u32, y: base.u32, stride: base.u32, width: base.u32, height: base.u32, size: base.u32, mode: base.u32, have_left: base.u32, have_right: base.u32) base.status {
+    var side         : base.u32[..= 32]
+    var stride       : base.u32[..= 0x3FFF]
+    var x            : base.u32[..= 8191]
+    var y            : base.u32[..= 8191]
+    var width_m1     : base.u32[..= 8191]
+    var height_m1    : base.u32[..= 8191]
+    var amount_above : base.u32[..= 32]
+    var dst_end      : base.u64
+    var i            : base.u32
+    var row          : base.u32[..= 32]
+    var col          : base.u32[..= 32]
+    var coordinate   : base.u32[..= 0x3FFF]
+    var offset       : base.u64
+    var sum          : base.u32
+    var count        : base.u32
+    var dc           : base.u32
+    var sample       : base.u32
+    var value        : base.u32
+
+    if (args.size < 4) or (args.size > 32) or ((args.size & (args.size ~sat- 1)) <> 0) {
+        return base."#bad argument"
+    }
+    if (args.x >= args.width) or (args.y >= args.height) or (args.width > args.stride) or
+            (args.stride > 8192) or (args.height > 8192) or (args.mode > 9) or
+            ((args.have_left <> 0) and (args.x == 0)) {
+        return base."#bad argument"
+    }
+    side = args.size
+    stride = args.stride & 0x3FFF
+    x = args.x & 8191
+    y = args.y & 8191
+    width_m1 = (args.width ~sat- 1) & 8191
+    height_m1 = (args.height ~sat- 1) & 8191
+    if (x + side) > stride {
+        return base."#bad argument"
+    }
+    dst_end = ((((y + side) ~sat- 1) * stride) + x + side) as base.u64
+    if (dst_end * 2) > args.plane.length() {
+        return base."#bad argument"
+    }
+
+    this.hedge[64] = ((this.mid_value ~sat- 1) & 0xFFFF) as base.u16
+    if y <> 0 {
+        this.hedge[64] = ((this.mid_value + 1) & 0xFFFF) as base.u16
+        if args.have_left <> 0 {
+            offset = (((y ~sat- 1) * stride) + (x ~sat- 1)) as base.u64
+            this.hedge[64] = (this.peek_high(plane: args.plane, index: offset) & 0xFFFF) as base.u16
+        }
+    }
+    amount_above = side
+    if (side == 4) and (args.have_right <> 0) {
+        amount_above = 8
+    }
+    this.rightmost = 64 + amount_above
+    this.leftmost = 64 - side
+    while (i < amount_above) and (i < 32) and (args.mode <> 2) and (args.mode <> 7) {
+        sample = this.mid_value ~sat- 1
+        if y <> 0 {
+            coordinate = (x + i) & 0x3FFF
+            if coordinate > width_m1 {
+                coordinate = width_m1
+            }
+            offset = (((y ~sat- 1) * stride) + coordinate) as base.u64
+            sample = this.peek_high(plane: args.plane, index: offset)
+            if (args.mode == 0) and (i < side) {
+                sum ~sat+= sample
+                count ~sat+= 1
+            }
+        }
+        this.hedge[65 + i] = (sample & 0xFFFF) as base.u16
+        i += 1
+    }
+    i = 0
+    while (i < side) and (i < 32) and (args.mode <> 1) and (args.mode <> 3) and (args.mode <> 8) {
+        sample = this.mid_value + 1
+        if args.have_left <> 0 {
+            coordinate = (y + i) & 0x3FFF
+            if coordinate > height_m1 {
+                coordinate = height_m1
+            }
+            offset = ((coordinate * stride) + (x ~sat- 1)) as base.u64
+            sample = this.peek_high(plane: args.plane, index: offset)
+            if args.mode == 0 {
+                sum ~sat+= sample
+                count ~sat+= 1
+            }
+        }
+        this.hedge[63 - i] = (sample & 0xFFFF) as base.u16
+        i += 1
+    }
+
+    dc = this.mid_value
+    if count > 0 {
+        dc = (sum ~sat+ (count >> 1)) / count
+    }
+    while (row < side) and (row < 32) {
+        col = 0
+        while (col < side) and (col < 32),
+                inv row < 32, {
+            if args.mode == 0 {
+                value = dc
+            } else if args.mode == 1 {
+                value = this.hedge[65 + col] as base.u32
+            } else if args.mode == 2 {
+                value = this.hedge[63 - row] as base.u32
+            } else if args.mode == 9 {
+                // clip_pixel_highbd(left + above - top_left, bd)
+                value = (this.hedge[63 - row] as base.u32) + (this.hedge[65 + col] as base.u32)
+                value ~sat-= this.hedge[64] as base.u32
+                value = value.min(no_more_than: this.max_value)
+            } else {
+                value = this.hdirectional_sample(x: col, y: row, mode: args.mode, size: side)
+            }
+            offset = (((y + row) * stride) + x + col) as base.u64
+            this.poke_high!(plane: args.plane, index: offset, value: value)
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func lossy_predictor.peek_high(plane: roslice base.u8, index: base.u64) base.u32 {
+    var line : roslice base.u8
+
+    if args.index > 0xFFFF_FFFF {
+        return 0
+    }
+    if (args.index * 2) > args.plane.length() {
+        return 0
+    }
+    line = args.plane[args.index * 2 ..]
+    if line.length() < 2 {
+        return 0
+    }
+    return line[.. 2].peek_u16le() as base.u32
+}
+
+pri func lossy_predictor.poke_high!(plane: slice base.u8, index: base.u64, value: base.u32) {
+    var line : slice base.u8
+
+    if args.index > 0xFFFF_FFFF {
+        return nothing
+    }
+    if (args.index * 2) > args.plane.length() {
+        return nothing
+    }
+    line = args.plane[args.index * 2 ..]
+    if line.length() < 2 {
+        return nothing
+    }
+    line[.. 2].poke_u16le!(a: (args.value & 0xFFFF) as base.u16)
+}
+
+pri func lossy_predictor.hget(index: base.u32) base.u32[..= 65535] {
+    var i : base.u32
+    i = args.index
+    if i < this.leftmost {
+        i = this.leftmost
+    } else if i > this.rightmost {
+        i = this.rightmost
+    }
+    if i >= 129 {
+        return 0
+    }
+    return this.hedge[i] as base.u32
+}
+
+pri func lossy_predictor.havg2(lower: base.u32) base.u32[..= 65535] {
+    return (this.hget(index: args.lower) + this.hget(index: args.lower ~sat+ 1) + 1) >> 1
+}
+
+pri func lossy_predictor.havg3(center: base.u32) base.u32[..= 65535] {
+    return (this.hget(index: args.center ~sat- 1) + (2 * this.hget(index: args.center)) +
+            this.hget(index: args.center ~sat+ 1) + 2) >> 2
+}
+
+// As lossy_predictor.directional_sample, on the 16-bit edge.
+pri func lossy_predictor.hdirectional_sample(x: base.u32[..= 31], y: base.u32[..= 31], mode: base.u32, size: base.u32) base.u32[..= 65535] {
+    var k           : base.u32
+    var col         : base.u32[..= 31]
+    var row         : base.u32[..= 31]
+    var average_two : base.u32
+
+    if args.mode == 3 {  // D45
+        k = args.x + args.y
+        if (args.size == 4) and (k == 6) {
+            return this.hget(index: 72)
+        }
+        return this.havg3(center: 66 ~sat+ k)
+    } else if args.mode == 4 {  // D135
+        return this.havg3(center: (64 + args.x) - args.y)
+    } else if args.mode == 7 {  // D207
+        k = args.y + (args.x >> 1)
+        if (args.x & 1) == 0 {
+            return this.havg2(lower: 62 ~sat- k)
+        }
+        return this.havg3(center: 62 ~sat- k)
+    } else if args.mode == 8 {  // D63
+        k = args.x + (args.y >> 1)
+        if (args.y & 1) == 0 {
+            return this.havg2(lower: 65 ~sat+ k)
+        }
+        return this.havg3(center: 66 ~sat+ k)
+    }
+
+    col = args.x
+    row = args.y
+    if args.mode == 6 {
+        col = args.y
+        row = args.x
+    }
+    if row <= ((2 * col) + 1) {
+        k = (64 + col) - (row >> 1)
+        average_two = 1 ^ (row & 1)
+    } else {
+        k = 65 ~sat- (row ~sat- (2 * col))
+    }
+    if average_two <> 0 {
+        if args.mode == 6 {
+            k = 127 ~sat- k
+        }
+        return this.havg2(lower: k)
+    }
+    if args.mode == 6 {
+        k = 128 ~sat- k
+    }
+    return this.havg3(center: k)
+}

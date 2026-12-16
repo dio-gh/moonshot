@@ -1,0 +1,262 @@
+// Record decoder-derived metadata for frame-level loop filters.
+
+pri func tile_decoder.color_grid_offset() base.u64 {
+    var uv_samples : base.u64
+    uv_samples = this.lossy.luma_work_size >> (this.lossy.sub_x + this.lossy.sub_y)
+    return ((this.lossy.luma_work_size ~sat+ uv_samples) ~sat+ uv_samples) ~mod<< this.lossy.byte_shift
+}
+
+pri func tile_decoder.read_color_cdef!(work: slice base.u8, src: roslice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        block_w: base.u32[..= 5], block_h: base.u32[..= 5], skip: base.u32[..= 1]) base.status {
+    var base_offset : base.u64
+    var status : base.status
+
+    if args.skip <> 0 {
+        return ok
+    }
+    base_offset = this.color_grid_offset()
+    base_offset ~sat+= this.lossy.luma_work_size >> 3
+    if this.lossy.block_filter {
+        base_offset ~sat+= this.lossy.luma_work_size >> 2
+    }
+    if base_offset > args.work.length() {
+        return "#short AV1 work buffer"
+    }
+    status = this.read_frame_cdef!(indices: args.work[base_offset ..], src: args.src, x: args.x, y: args.y,
+            block_w: args.block_w, block_h: args.block_h, skip: args.skip)
+    return status
+}
+
+pri func tile_decoder.read_frame_cdef!(indices: slice base.u8, src: roslice base.u8,
+        x: base.u32, y: base.u32, block_w: base.u32[..= 5], block_h: base.u32[..= 5],
+        skip: base.u32[..= 1]) base.status {
+    var columns : base.u32
+    var first_col : base.u32
+    var first_row : base.u32
+    var end_col : base.u32
+    var end_row : base.u32
+    var edge : base.u32
+    var start : base.u64
+    var end : base.u64
+    var row : base.u64
+    var entry : base.u8
+    var slot : base.u32
+
+    if args.skip <> 0 {
+        return ok
+    }
+    columns = (this.lossy.work_stride ~sat+ 63) >> 6
+    first_col = (this.lossy.tile_col ~sat+ args.x) >> 4
+    first_row = (this.lossy.tile_row ~sat+ args.y) >> 4
+    row = (first_row as base.u64) ~mod* (columns as base.u64)
+    start = row ~sat+ (first_col as base.u64)
+    if start >= args.indices.length() {
+        return "#short AV1 work buffer"
+    }
+    if args.indices[start] <> 0 {
+        return ok
+    }
+    slot = this.read_color_literal!(src: args.src, n: this.lossy.cdef_bits)
+    entry = ((slot & 7) + 1) as base.u8
+
+    // Blocks larger than 64 on either axis supply one index to every
+    // covered 64x64 region.
+    edge = args.x ~sat+ ((1 as base.u32) << args.block_w)
+    edge = edge.min(no_more_than: this.cols)
+    end_col = ((this.lossy.tile_col ~sat+ edge) ~sat+ 15) >> 4
+    edge = args.y ~sat+ ((1 as base.u32) << args.block_h)
+    edge = edge.min(no_more_than: this.rows)
+    end_row = ((this.lossy.tile_row ~sat+ edge) ~sat+ 15) >> 4
+    while first_row < end_row {
+        row = (first_row as base.u64) ~mod* (columns as base.u64)
+        start = row ~sat+ (first_col as base.u64)
+        end = row ~sat+ (end_col as base.u64)
+        if (start > end) or (end > args.indices.length()) {
+            return "#short AV1 work buffer"
+        }
+        args.indices[start .. end].bulk_memset!(byte_value: entry)
+        first_row ~sat+= 1
+    }
+    return ok
+}
+
+pri func tile_decoder.write_color_filter_grid!(work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        block_w: base.u32[..= 5], block_h: base.u32[..= 5],
+        tx_w: base.u32[..= 4], tx_h: base.u32[..= 4],
+        uv_tx_w: base.u32[..= 3], uv_tx_h: base.u32[..= 3], skip: base.u32[..= 1]) base.status {
+    var base_offset : base.u64
+    var status : base.status
+
+    base_offset = this.color_grid_offset()
+    if this.general_inter.enabled {
+        base_offset = this.general_inter.grid_offset
+    }
+    if base_offset > args.work.length() {
+        return "#short AV1 work buffer"
+    }
+    status = this.write_frame_tx_grid!(grid: args.work[base_offset ..], x: args.x, y: args.y,
+            w: args.block_w, h: args.block_h, tx_w: args.tx_w, tx_h: args.tx_h,
+            uv_tx_w: args.uv_tx_w, uv_tx_h: args.uv_tx_h, skip: args.skip)
+    return status
+}
+
+// Record the transform size on each MI in the region. Use one call per
+// transform for inter luma with variable transform sizes.
+pri func tile_decoder.write_frame_tx_grid!(grid: slice base.u8, x: base.u32, y: base.u32,
+        w: base.u32[..= 5], h: base.u32[..= 5], tx_w: base.u32[..= 4], tx_h: base.u32[..= 4],
+        uv_tx_w: base.u32[..= 3], uv_tx_h: base.u32[..= 3], skip: base.u32[..= 1]) base.status {
+    var entry : base.u32
+    var status : base.status
+
+    entry = 128 | (args.skip << 6) | (args.tx_h << 3) | args.tx_w |
+            (args.uv_tx_w << 8) | (args.uv_tx_h << 11)
+    status = this.fill_frame_filter_grid!(grid: args.grid, x: args.x, y: args.y,
+            w: args.w, h: args.h, entry: entry, byte_shift: 1)
+    return status
+}
+
+// Record coding block geometry and its four resolved loop filter levels.
+pri func tile_decoder.write_inter_filter_grid!(grid: slice base.u8, x: base.u32, y: base.u32,
+        w: base.u32[..= 5], h: base.u32[..= 5], levels: base.u32, inter: base.bool) base.status {
+    var entry : base.u32
+    var status : base.status
+
+    if args.levels > 0xFF_FFFF {
+        return base."#bad argument"
+    }
+    entry = 0x8000_0000 | args.levels | (args.w << 25) | (args.h << 28)
+    if args.inter {
+        entry |= 0x0100_0000
+    }
+    status = this.fill_frame_filter_grid!(grid: args.grid, x: args.x, y: args.y,
+            w: args.w, h: args.h, entry: entry, byte_shift: 2)
+    return status
+}
+
+pri func tile_decoder.fill_frame_filter_grid!(grid: slice base.u8, x: base.u32, y: base.u32,
+        w: base.u32[..= 5], h: base.u32[..= 5], entry: base.u32, byte_shift: base.u32[1 ..= 2]) base.status {
+    var columns : base.u32
+    var x : base.u32
+    var y : base.u32
+    var last_x : base.u32
+    var last_y : base.u32
+    var row : base.u64
+    var start : base.u64
+    var end : base.u64
+    var cell : slice base.u8
+    var region : slice base.u8
+    var stride : base.u64
+    var pattern : base.u64
+    var first_row : roslice base.u8
+
+    columns = this.lossy.work_stride >> 2
+    last_x = args.x ~sat+ ((1 as base.u32) << args.w)
+    last_x = last_x.min(no_more_than: this.cols)
+    last_y = args.y ~sat+ ((1 as base.u32) << args.h)
+    last_y = last_y.min(no_more_than: this.rows)
+    x = this.lossy.tile_col ~sat+ args.x
+    last_x ~sat+= this.lossy.tile_col
+    y = this.lossy.tile_row ~sat+ args.y
+    last_y ~sat+= this.lossy.tile_row
+    if (x > last_x) or (last_x > columns) or (y > last_y) {
+        return "#bad AV1 filter grid"
+    }
+    // Narrow transform rows are frequent. Select the store width
+    // once per rectangle and validate each row before writing any byte,
+    // preserving the exact completed prefix on a short buffer.
+    if args.byte_shift == 1 {
+        stride = (columns as base.u64) << 1
+        start = ((y as base.u64) ~mod* stride) ~mod+ ((x as base.u64) << 1)
+        pattern = ((args.entry & 65535) as base.u64) * 0x0001_0001_0001_0001
+        if (last_x ~mod- x) == 1 {
+            while y < last_y {
+                if start > args.grid.length() {
+                    return "#short AV1 work buffer"
+                }
+                region = args.grid[start ..]
+                if region.length() < 2 {
+                    return "#short AV1 work buffer"
+                }
+                region.poke_u16le!(a: (args.entry & 65535) as base.u16)
+                start ~mod+= stride
+                y ~mod+= 1
+            }
+            return ok
+        }
+        if (last_x ~mod- x) == 2 {
+            while y < last_y {
+                if start > args.grid.length() {
+                    return "#short AV1 work buffer"
+                }
+                region = args.grid[start ..]
+                if region.length() < 4 {
+                    return "#short AV1 work buffer"
+                }
+                region.poke_u32le!(a: (args.entry & 65535) * 65537)
+                start ~mod+= stride
+                y ~mod+= 1
+            }
+            return ok
+        }
+        if (last_x ~mod- x) == 4 {
+            while y < last_y {
+                if start > args.grid.length() {
+                    return "#short AV1 work buffer"
+                }
+                region = args.grid[start ..]
+                if region.length() < 8 {
+                    return "#short AV1 work buffer"
+                }
+                region.poke_u64le!(a: pattern)
+                start ~mod+= stride
+                y ~mod+= 1
+            }
+            return ok
+        }
+        if (last_x ~mod- x) == 8 {
+            while y < last_y {
+                if start > args.grid.length() {
+                    return "#short AV1 work buffer"
+                }
+                region = args.grid[start ..]
+                if region.length() < 16 {
+                    return "#short AV1 work buffer"
+                }
+                iterate (cell = region[.. 16])(length: 8, advance: 8, unroll: 2) {
+                    cell.poke_u64le!(a: pattern)
+                }
+                start ~mod+= stride
+                y ~mod+= 1
+            }
+            return ok
+        }
+    }
+    while y < last_y {
+        row = (y as base.u64) ~mod* (columns as base.u64)
+        start = (row ~sat+ (x as base.u64)) ~mod<< args.byte_shift
+        end = (row ~sat+ (last_x as base.u64)) ~mod<< args.byte_shift
+        if (start > end) or (end > args.grid.length()) {
+            return "#short AV1 work buffer"
+        }
+        // A row consists of complete two-byte transform entries or
+        // four-byte coding block entries. Check its bounds once.
+        if args.byte_shift == 1 {
+            iterate (cell = args.grid[start .. end])(length: 2, advance: 2, unroll: 1) {
+                cell.poke_u16le!(a: (args.entry & 65535) as base.u16)
+            }
+        } else if first_row.length() >= 16 {
+            args.grid[start .. end].copy_from_slice!(s: first_row)
+        } else {
+            // Coding block rows are identical. Save the first row for
+            // wider blocks, avoiding repeated little-endian writes.
+            first_row = args.grid[start .. end]
+            iterate (cell = args.grid[start .. end])(length: 4, advance: 4, unroll: 1) {
+                cell.poke_u32le!(a: args.entry)
+            }
+        }
+        y ~mod+= 1
+    }
+    return ok
+}

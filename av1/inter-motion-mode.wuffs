@@ -1,0 +1,199 @@
+// AV1 v1.0.0 Errata 1, motion-mode syntax and warp sample detection.
+
+// The caller handles skip-mode, compound and inter-intra blocks. This
+// returns the highest available mode: SIMPLE (0), OBMC (1) or WARPED (2).
+pri func tile_decoder.inter_motion_mode_limit(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7],
+        mode: base.u32) base.u32[..= 2] {
+    var width     : base.u32[..= 32]
+    var height    : base.u32[..= 32]
+    var top_right : base.bool
+
+    if (not this.general_inter.switchable_motion) or (args.w == 0) or (args.h == 0) or
+            (args.ref == 0) or (args.mode < INTER_NEAREST_MV) or (args.mode > INTER_NEW_MV) {
+        return 0
+    }
+    if (not this.general_inter.force_integer) and (args.mode == INTER_GLOBAL_MV) and
+            ((this.general_inter.nontrans_global & ((1 as base.u32) << args.ref)) <> 0) {
+        return 0
+    }
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    if (not this.mv_candidates.has_overlappable_neighbor(x: args.x, y: args.y, length: width, left: false)) and
+            (not this.mv_candidates.has_overlappable_neighbor(x: args.x, y: args.y, length: height, left: true)) {
+        return 0
+    }
+    if this.general_inter.allow_warp and (not this.general_inter.force_integer) and
+            ((this.general_inter.scaled_refs & ((1 as base.u32) << args.ref)) == 0) {
+        // The helper uses only superblock-local bits of the coordinates.
+        top_right = this.inter_has_top_right(x: args.x, y: args.y & 1023, w: args.w, h: args.h)
+        if this.mv_candidates.warp_sample_count(x: args.x, y: args.y, width: width,
+                height: height, ref: args.ref, top_right: top_right) <> 0 {
+            return 2
+        }
+    }
+    return 1
+}
+
+// The overlappable-neighbor test uses the odd MI of each pair even
+// when both 4x4 blocks carry their own chroma data (§7.10.3).
+pri func motion_vector_candidates.has_overlappable_neighbor(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        length: base.u32[..= 32], left: base.bool) base.bool {
+    var origin : base.u32[..= 4095]
+    var other  : base.u32[..= 4095]
+    var bound  : base.u32[..= 4096]
+    var pos    : base.u32[..= 4127]
+    var end    : base.u32[..= 4127]
+    var step   : base.u32[..= 16]
+    var cell   : base.u64
+
+    if args.left {
+        if args.x == 0 {
+            return false
+        }
+        origin = args.y
+        other = args.x ~sat- 1
+        bound = this.tile_rows
+    } else {
+        if args.y == 0 {
+            return false
+        }
+        origin = args.x
+        other = args.y ~sat- 1
+        bound = this.tile_cols
+    }
+    end = origin + args.length
+    end = end.min(no_more_than: bound)
+    pos = origin
+    while (pos < 4096) and (pos < end) {
+        cell = this.motion_edge_cell(along: pos, across: other, left: args.left)
+        step = this.cell_size(cell: cell, left: args.left).min(no_more_than: 16)
+        if step == 1 {
+            cell = this.motion_edge_cell(along: pos | 1, across: other, left: args.left)
+            pos = (pos.min(no_more_than: 4095) >> 1) << 1
+            step = 2
+        }
+        if this.cell_ref0(cell: cell) <> 0 {
+            return true
+        }
+        pos = pos.min(no_more_than: 4095) + step
+    }
+    return false
+}
+
+pri func motion_vector_candidates.motion_edge_cell(along: base.u32, across: base.u32,
+        left: base.bool) base.u64 {
+    if args.left {
+        return this.cell(x: args.across, y: args.along)
+    }
+    return this.cell(x: args.along, y: args.across)
+}
+
+pri func motion_vector_candidates.warp_sample_count(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 32], height: base.u32[..= 32], ref: base.u32[..= 7],
+        top_right: base.bool) base.u32[..= 8] {
+    var count   : base.u32[..= 8]
+    var sum     : base.u32[..= 16]
+    var corners : base.u32[..= 3]
+
+    if args.y > 0 {
+        count = this.warp_edge_samples(x: args.x, y: args.y ~sat- 1, length: args.width,
+                ref: args.ref, left: false)
+    }
+    if (count < 8) and (args.x > 0) {
+        sum = count + this.warp_edge_samples(x: args.x ~sat- 1, y: args.y, length: args.height,
+                ref: args.ref, left: true)
+        count = sum.min(no_more_than: 8)
+    }
+    if count == 8 {
+        return 8
+    }
+    corners = this.warp_corner_mask(x: args.x, y: args.y, width: args.width,
+            height: args.height, top_right: args.top_right)
+    if ((corners & 1) <> 0) and this.is_warp_neighbor(cell: this.cell(x: args.x ~sat- 1, y: args.y ~sat- 1),
+            ref: args.ref) {
+        count += 1
+    }
+    if (count < 8) and ((corners & 2) <> 0) and
+            this.is_warp_neighbor(cell: this.cell(x: args.x + args.width, y: args.y ~sat- 1), ref: args.ref) {
+        count += 1
+    }
+    return count
+}
+
+// A wide or tall edge block can already cover the diagonal location.
+// Return the top-left (1) and top-right (2) samples still to consider.
+pri func motion_vector_candidates.warp_corner_mask(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 32], height: base.u32[..= 32], top_right: base.bool) base.u32[..= 3] {
+    var extent    : base.u32[..= 32]
+    var offset    : base.u32[..= 31]
+    var top_left  : base.bool
+    var top_right : base.bool
+    var cell      : base.u64
+    var mask      : base.u32[..= 3]
+
+    top_left = (args.x > 0) and (args.y > 0)
+    top_right = args.top_right and (args.y > 0)
+    if args.y > 0 {
+        cell = this.cell(x: args.x, y: args.y ~sat- 1)
+        extent = this.cell_size(cell: cell, left: false)
+        if args.width <= extent {
+            offset = ((this.frame_x + args.x) & (extent ~sat- 1)) & 31
+            top_left = top_left and (offset == 0)
+            top_right = top_right and ((extent ~sat- offset) <= args.width)
+        }
+    }
+    if args.x > 0 {
+        cell = this.cell(x: args.x ~sat- 1, y: args.y)
+        extent = this.cell_size(cell: cell, left: true)
+        if args.height <= extent {
+            top_left = top_left and (((this.frame_y + args.y) & (extent ~sat- 1)) == 0)
+        }
+    }
+    if top_left {
+        mask = 1
+    }
+    if top_right {
+        mask |= 2
+    }
+    return mask
+}
+
+pri func motion_vector_candidates.warp_edge_samples(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        length: base.u32[..= 32], ref: base.u32[..= 7], left: base.bool) base.u32[..= 8] {
+    var origin : base.u32[..= 4095]
+    var other  : base.u32[..= 4095]
+    var bound  : base.u32[..= 4096]
+    var pos    : base.u32[..= 4128]
+    var end    : base.u32[..= 4127]
+    var count  : base.u32[..= 8]
+    var cell   : base.u64
+
+    if args.left {
+        origin = args.y
+        other = args.x
+        bound = this.tile_rows
+    } else {
+        origin = args.x
+        other = args.y
+        bound = this.tile_cols
+    }
+    end = origin + args.length
+    end = end.min(no_more_than: bound)
+    pos = origin
+    while (pos < 4096) and (pos < end) and (count < 8) {
+        cell = this.motion_edge_cell(along: pos, across: other, left: args.left)
+        if this.is_warp_neighbor(cell: cell, ref: args.ref) {
+            count += 1
+        }
+        pos += this.cell_size(cell: cell, left: args.left)
+    }
+    return count
+}
+
+pri func motion_vector_candidates.is_warp_neighbor(cell: base.u64, ref: base.u32[..= 7]) base.bool {
+    // An inter-intra neighbor has no second inter reference but still
+    // does not supply a warp sample. Bit 61 marks such spatial cells.
+    return (args.ref <> 0) and (this.cell_ref0(cell: args.cell) == args.ref) and
+            (this.cell_ref1(cell: args.cell) == 0) and (((args.cell >> 61) & 1) == 0)
+}

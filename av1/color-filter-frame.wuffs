@@ -1,0 +1,148 @@
+// Frame workspace geometry and shared deblock/CDEF entry point.
+
+pri func frame_header.color_luma_samples() base.u64 {
+    var columns : base.u32[..= 8192]
+    var rows : base.u32[..= 8192]
+
+    columns = (this.width + 7) >> 3
+    rows = (this.height + 7) >> 3
+    return ((columns as base.u64) * (rows as base.u64)) << 6
+}
+
+pri func frame_header.color_picture_bytes(bit_depth: base.u32) base.u64 {
+    var luma : base.u64
+    var picture : base.u64
+
+    luma = this.color_luma_samples()
+    picture = luma ~sat+ (this.color_chroma_samples() ~mod<< 1)
+    if args.bit_depth > 8 {
+        picture ~mod<<= 1
+    }
+    return picture
+}
+
+pri func frame_header.color_tx_grid_bytes() base.u64 {
+    if not this.no_filter {
+        return this.color_luma_samples() >> 3
+    }
+    return 0
+}
+
+pri func frame_header.color_block_filter_grid_bytes(inter: base.bool) base.u64 {
+    if (args.inter or this.block_filter_active()) and ((this.loop_filter_levels & 4095) <> 0) {
+        return this.color_luma_samples() >> 2
+    }
+    return 0
+}
+
+pri func frame_header.color_filter_region_count() base.u64 {
+    var columns : base.u32[..= 1024]
+    var rows : base.u32[..= 1024]
+
+    columns = (this.width + 63) >> 6
+    rows = (this.height + 63) >> 6
+    return (columns as base.u64) * (rows as base.u64)
+}
+
+pri func frame_header.color_cdef_indices_bytes() base.u64 {
+    if this.cdef_bits <> 0 {
+        return this.color_filter_region_count()
+    }
+    return 0
+}
+
+pri func frame_header.color_cdef_bytes(bit_depth: base.u32) base.u64 {
+    if (this.cdef_y_strengths | this.cdef_uv_strengths) <> 0 {
+        return this.color_picture_bytes(bit_depth: args.bit_depth)
+    }
+    return 0
+}
+
+// Place block-specific filter metadata between the transform grid and CDEF
+// indices. Restoration, when needed, adds its own table and final picture.
+pri func frame_header.color_filter_workbuf_len(bit_depth: base.u32, inter: base.bool) base.u64 {
+    var total : base.u64
+
+    total = this.color_picture_bytes(bit_depth: args.bit_depth)
+    total ~sat+= this.color_tx_grid_bytes()
+    total ~sat+= this.color_block_filter_grid_bytes(inter: args.inter)
+    total ~sat+= this.color_cdef_indices_bytes()
+    return total ~sat+ this.color_cdef_bytes(bit_depth: args.bit_depth)
+}
+
+// The picture buffers round up both visible luma dimensions to multiples of
+// eight for filter halos.
+pri func decoder.apply_color_deblock!(picture: slice base.u8, tx_grid: roslice base.u8,
+        block_filter_grid: roslice base.u8,
+        width: base.u32, height: base.u32, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        bit_depth: base.u32, inter: base.bool,
+        levels: base.u32, sharpness: base.u32, intra_delta: base.i32) base.status {
+    var status : base.status
+    var padded_width : base.u32
+    var padded_height : base.u32
+
+    if (args.width == 0) or (args.height == 0) or (args.width > 32768) or (args.height > 16384) {
+        return base."#bad argument"
+    }
+    padded_width = ((args.width.min(no_more_than: 32768) + 7) >> 3) << 3
+    padded_height = ((args.height.min(no_more_than: 16384) + 7) >> 3) << 3
+
+    if (args.levels & 4095) <> 0 {
+        status = this.filters.deblock_slice!(picture: args.picture, grid: args.tx_grid,
+                block_filter_grid: args.block_filter_grid, width: padded_width, height: padded_height,
+                visible_width: args.width, visible_height: args.height, levels: args.levels,
+                sharpness: args.sharpness, intra_delta: args.intra_delta,
+                bit_depth: args.bit_depth, inter: args.inter, sub_x: args.sub_x, sub_y: args.sub_y,
+                axis: 0, first: 0, limit: 32768, enabled: 0)
+        return status
+    }
+    return ok
+}
+
+pri func decoder.apply_color_cdef_rows!(dst: slice base.u8, src: roslice base.u8, grid: roslice base.u8,
+        indices: roslice base.u8, width: base.u32, height: base.u32, y_strengths: base.u64,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        uv_strengths: base.u64, bits: base.u32, damping: base.u32, bit_depth: base.u32,
+        first_band: base.u32, band_count: base.u32) base.status {
+    var status : base.status
+    var padded_width : base.u32
+    var padded_height : base.u32
+
+    if (args.width == 0) or (args.height == 0) or (args.width > 32768) or (args.height > 16384) {
+        return base."#bad argument"
+    }
+    padded_width = ((args.width.min(no_more_than: 32768) + 7) >> 3) << 3
+    padded_height = ((args.height.min(no_more_than: 16384) + 7) >> 3) << 3
+    status = this.filters.cdef_rows!(dst: args.dst, src: args.src, grid: args.grid, indices: args.indices,
+            width: padded_width, height: padded_height, y_strengths: args.y_strengths, uv_strengths: args.uv_strengths,
+            bits: args.bits, damping: args.damping, bit_depth: args.bit_depth, first_band: args.first_band,
+            band_count: args.band_count, sub_x: args.sub_x, sub_y: args.sub_y)
+    return status
+}
+
+// If CDEF is active, the output occupies cdef_picture, separate from the
+// deblocked picture and the grids.
+pri func decoder.apply_color_filters!(picture: slice base.u8, tx_grid: roslice base.u8,
+        block_filter_grid: roslice base.u8, cdef_indices: roslice base.u8, cdef_picture: slice base.u8,
+        width: base.u32, height: base.u32, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        bit_depth: base.u32, inter: base.bool,
+        levels: base.u32, sharpness: base.u32, intra_delta: base.i32,
+        y_strengths: base.u64, uv_strengths: base.u64, bits: base.u32, damping: base.u32) base.status {
+    var status : base.status
+
+    status = this.apply_color_deblock!(picture: args.picture, tx_grid: args.tx_grid,
+            block_filter_grid: args.block_filter_grid, width: args.width, height: args.height,
+            sub_x: args.sub_x, sub_y: args.sub_y, bit_depth: args.bit_depth, inter: args.inter,
+            levels: args.levels, sharpness: args.sharpness, intra_delta: args.intra_delta)
+    if not status.is_ok() {
+        return status
+    }
+    if (args.y_strengths | args.uv_strengths) <> 0 {
+        status = this.apply_color_cdef_rows!(dst: args.cdef_picture, src: args.picture, grid: args.tx_grid,
+                indices: args.cdef_indices, width: args.width, height: args.height, y_strengths: args.y_strengths,
+                sub_x: args.sub_x, sub_y: args.sub_y, uv_strengths: args.uv_strengths,
+                bits: args.bits, damping: args.damping, bit_depth: args.bit_depth, first_band: 0, band_count: (args.height.min(no_more_than: 16384) + 63) >> 6)
+        return status
+    }
+    return ok
+}

@@ -1,0 +1,192 @@
+// Perceptual noise substitution. ISO/IEC 14496-3 leaves the random vectors
+// open, so the decoder reproduces FFmpeg's: one linear congruential step
+// (1664525, 1013904223) per line, from the seed 0x1F2E3D4C, in channel,
+// group, band, window and line order, with each signed 32-bit draw rounded
+// to the nearest float32 as FFmpeg stores it. Each band is then scaled
+// exactly by 2^(energy / 4) / sqrt(sum of squares), rounded once to Q36.
+
+pri func lc_mono_spectrum.apply_noise!() base.status {
+    var status        : base.status
+    var group         : base.u32
+    var band          : base.u32
+    var flat_band     : base.u32
+    var window_length : base.u32
+    var windows       : base.u32
+    var window        : base.u32
+    var window_start  : base.u32
+    var begin         : base.u32
+    var end           : base.u32
+
+    window_length = this.bands.window_length(short: this.prefix.saved_window_sequence == 2)
+    while (window_start < this.bands.window_length(short: false)) and (group < 8) {
+        windows = this.window_group_length[group & 7] as base.u32
+        band = 0
+        while band < this.prefix.saved_max_sfb {
+            if this.band_codebook[flat_band & 127] == 13 {
+                begin = this.band_start(window_length: window_length, band: band)
+                end = this.band_start(window_length: window_length, band: band ~sat+ 1)
+                window = 0
+                while window < windows {
+                    this.draw_noise!(begin: window_start ~sat+ begin, end: window_start ~sat+ end)
+                    status = this.normalize_noise_band!(begin: window_start ~sat+ begin,
+                            end: window_start ~sat+ end,
+                            energy: this.band_scale[flat_band & 127] as base.u32)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    window_start ~sat+= window_length
+                    window ~sat+= 1
+                }
+                window_start ~sat-= (windows & 15) * (window_length & 2047)
+            }
+            flat_band ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (windows & 15) * (window_length & 2047)
+        group ~sat+= 1
+    }
+    return ok
+}
+
+// Draw FFmpeg's noise for lines [begin, end) into noise_raw as signed words.
+pri func lc_mono_spectrum.draw_noise!(begin: base.u32, end: base.u32) {
+    var line      : base.u32
+    var random    : base.u32
+    var magnitude : base.u64
+    var shift     : base.u32
+    var kept      : base.u64
+    var rest      : base.u64
+    var half      : base.u64
+
+    line = args.begin
+    while (line < args.end) and (line < 1024) {
+        this.noise_state = (this.noise_state ~mod* 1664525) ~mod+ 1013904223
+        random = this.noise_state
+        magnitude = random as base.u64
+        if random >= 0x8000_0000 {
+            magnitude = 0x1_0000_0000 ~mod- magnitude
+        }
+        // Round to a 24-bit significand, ties to even, as (float)int32 does.
+        shift = 0
+        while ((magnitude >> 24) >> (shift & 63)) <> 0 {
+            shift ~mod+= 1
+            if shift >= 8 {
+                break
+            }
+        }
+        if shift > 0 {
+            kept = magnitude >> (shift & 7)
+            rest = magnitude & (((1 as base.u64) ~mod<< (shift & 7)) ~mod- 1)
+            half = (1 as base.u64) ~mod<< ((shift ~mod- 1) & 7)
+            if (rest > half) or ((rest == half) and ((kept & 1) <> 0)) {
+                kept ~mod+= 1
+            }
+            magnitude = kept ~mod<< (shift & 7)
+        }
+        if random >= 0x8000_0000 {
+            this.noise_raw[line & 1023] = (0 as base.u64) ~mod- magnitude
+        } else {
+            this.noise_raw[line & 1023] = magnitude
+        }
+        line ~mod+= 1
+    }
+}
+
+// Scale noise_raw lines [begin, end) into x. The energy argument is the
+// band's noise energy plus 100, from 0 to 255.
+pri func lc_mono_spectrum.normalize_noise_band!(begin: base.u32, end: base.u32, energy: base.u32) base.status {
+    var line      : base.u32
+    var magnitude : base.u64
+    var square    : base.u64
+    var e_hi      : base.u64
+    var e_lo      : base.u64
+    var length    : base.u32
+    var u         : base.u32
+    var twice_u   : base.u32
+    var hi        : base.u64
+    var lo        : base.u64
+    var root      : base.u64
+    var trial     : base.u64
+    var bit       : base.u32
+    var remainder : base.u64
+    var quotient  : base.u64
+    var gain      : base.u64
+    var shift     : base.u32
+    var value     : base.u64
+
+    // The exact energy, below 128 * 2^62.
+    line = args.begin
+    while (line < args.end) and (line < 1024) {
+        magnitude = this.wide.magnitude(v: this.noise_raw[line]) & 0xFFFF_FFFF_FFFF
+        square = magnitude ~mod* magnitude
+        e_lo ~mod+= square
+        if e_lo < square {
+            e_hi ~mod+= 1
+        }
+        line += 1
+    }
+    if (e_hi | e_lo) == 0 {
+        line = args.begin
+        while (line < args.end) and (line < 1024) {
+            this.x[line] = 0
+            line += 1
+        }
+        return ok
+    }
+    if e_hi <> 0 {
+        length = 64 ~mod+ this.wide.bit_length(v: e_hi)
+    } else {
+        length = this.wide.bit_length(v: e_lo)
+    }
+    // Normalize to E' = E * 4^u in [2^124, 2^126).
+    u = (126 ~mod- length) >> 1
+    twice_u = u ~mod* 2
+    if twice_u >= 64 {
+        hi = e_lo ~mod<< ((twice_u ~mod- 64) & 63)
+        lo = 0
+    } else {
+        hi = (e_hi ~mod<< (twice_u & 63)) | (e_lo >> ((64 ~mod- twice_u) & 63))
+        lo = e_lo ~mod<< (twice_u & 63)
+    }
+    // root = floor(sqrt(E')) in [2^62, 2^63).
+    bit = 63
+    while bit > 0 {
+        bit -= 1
+        trial = root | ((1 as base.u64) ~mod<< (bit & 63))
+        this.wide.mul!(a: trial, b: trial)
+        if (this.wide.hi < hi) or ((this.wide.hi == hi) and (this.wide.lo <= lo)) {
+            root = trial
+        }
+    }
+    // quotient = floor(2^125 / root), at most 2^63.
+    remainder = 0x8000_0000_0000_0000 ~mod- root
+    quotient = 0x4000_0000_0000_0000
+    if remainder >= root {
+        remainder ~mod-= root
+        quotient = 0x8000_0000_0000_0000
+    }
+    bit = 62
+    while bit > 0 {
+        bit -= 1
+        remainder ~mod<<= 1
+        if remainder >= root {
+            remainder ~mod-= root
+            quotient |= (1 as base.u64) ~mod<< (bit & 63)
+        }
+    }
+    // gain = floor(2^(j/4) * 2^62 * quotient / 2^64), below 2^62.
+    gain = this.wide.unsigned_mul_hi(a: AAC_QUARTER_POWERS_Q62[args.energy & 3], b: quotient)
+    // x = raw * gain * 2^(u + energy/4 - 112) in Q36.
+    shift = (176 ~mod- u) ~mod- ((args.energy & 255) >> 2)
+    line = args.begin
+    while (line < args.end) and (line < 1024) {
+        this.wide.mul!(a: this.noise_raw[line], b: gain)
+        value = this.wide.round_shift!(shift: shift.min(no_more_than: 191))
+        if this.wide.too_big {
+            return "#AAC spectrum outside long synthesis range"
+        }
+        this.x[line & 1023] = value
+        line ~mod+= 1
+    }
+    return ok
+}

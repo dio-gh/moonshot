@@ -1,0 +1,589 @@
+// SILK packet decoding using one range state and independent
+// mid and side synthesis states. libopus 1.6.1 silk/dec_API.c defines the
+// channel ordering and side-history reset rules. See LICENSE-libopus.
+
+pub status "#unsupported SILK stereo packet"
+
+pub struct silk_stereo_packets?(
+        samples          : base.u32[..= 5760],
+        output_channels  : base.u32[..= 2],
+        output_rate      : base.u32[..= 48000],
+        coded_channels   : base.u32[..= 2],
+        resampler_rate   : base.u32[..= 16000],
+        previous_only    : base.bool,
+        mid_only_count   : base.u32[..= 12],
+        side_reset_count : base.u32[..= 12],
+        excitation       : array[1280] base.u8,
+        mid              : array[642] base.u8,
+        side             : array[640] base.u8,
+        left             : array[640] base.u8,
+        right            : array[640] base.u8,
+        left_48k         : array[1920] base.u8,
+        right_48k        : array[1920] base.u8,
+) + (
+        packet          : packet,
+        prefix          : silk_prefix,
+        mid_channel     : silk_channel,
+        side_channel    : silk_channel,
+        spatial         : silk_stereo,
+        left_resampler  : silk_resampler,
+        right_resampler : silk_resampler,
+)
+
+// Render one complete SILK-only Opus packet to stereo S16LE at 48 kHz.
+pub func silk_stereo_packets.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    status = this.decode_at_channels!(src: args.src, dst: args.dst, output_channels: 2)
+    return status
+}
+
+// Choose a fixed PCM output width for the stream. Coded width may change at
+// packet boundaries. Discard the destination if decoding fails.
+pub func silk_stereo_packets.decode_at_channels!(src: roslice base.u8, dst: slice base.u8,
+        output_channels: base.u32) base.status {
+    var status : base.status
+    status = this.decode_at_rate!(src: args.src, dst: args.dst, output_channels: args.output_channels,
+            sample_rate: 48000)
+    return status
+}
+
+// Render one complete SILK packet at a fixed Opus output rate and width.
+pub func silk_stereo_packets.decode_at_rate!(src: roslice base.u8, dst: slice base.u8,
+        output_channels: base.u32, sample_rate: base.u32) base.status {
+    var status      : base.status
+    var total       : base.u32
+    var count       : base.u32
+    var bandwidth   : base.u32
+    var per_element : base.u32
+    var coded       : base.u32
+    var bytes       : base.u64
+    var i           : base.u32
+    var start       : base.u64
+    var end         : base.u64
+    var dst         : slice base.u8
+
+    this.samples = 0
+    this.mid_only_count = 0
+    this.side_reset_count = 0
+    if (args.output_channels == 0) or (args.output_channels > 2) or
+            ((this.output_channels <> 0) and (this.output_channels <> args.output_channels)) or
+            ((args.sample_rate <> 8000) and (args.sample_rate <> 12000) and (args.sample_rate <> 16000) and
+            (args.sample_rate <> 24000) and (args.sample_rate <> 48000)) or
+            ((this.output_rate <> 0) and (this.output_rate <> args.sample_rate)) {
+        return base."#bad argument"
+    }
+    this.output_channels = args.output_channels.min(no_more_than: 2)
+    this.output_rate = args.sample_rate.min(no_more_than: 48000)
+    status = this.packet.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    coded = this.packet.channels()
+    if (this.packet.mode() <> MODE_SILK) or (coded == 0) or (coded > 2) {
+        return "#unsupported SILK stereo packet"
+    }
+    total = this.packet.samples_per_packet()
+    if (total == 0) or (total > 5760) {
+        return "#unsupported SILK stereo packet"
+    }
+    if ((2 * (((total as base.u64) * (this.output_rate as base.u64)) / 48000)) *
+            (this.output_channels as base.u64)) > args.dst.length() {
+        return "#short SILK packet PCM buffer"
+    }
+    count = this.packet.frame_count()
+    bandwidth = this.packet.bandwidth()
+    per_element = this.packet.samples_per_frame()
+    bytes = (2 * (((per_element as base.u64) * (this.output_rate as base.u64)) / 48000)) *
+            (this.output_channels as base.u64)
+    dst = args.dst
+    while (i < count) and (i < 48) {
+        start = this.packet.frame_offset(index: i)
+        end = start ~sat+ (this.packet.frame_length(index: i) as base.u64)
+        if (start >= end) or (end > args.src.length()) or (this.packet.frame_length(index: i) < 2) {
+            return "#unsupported SILK stereo packet"
+        }
+        if bytes > dst.length() {
+            return "#short SILK packet PCM buffer"
+        }
+        status = this.decode_element!(src: args.src[start .. end], dst: dst[.. bytes],
+                samples: per_element, bandwidth: bandwidth, coded_channels: coded.min(no_more_than: 2))
+        if not status.is_ok() {
+            return status
+        }
+        if ((this.prefix.tell() as base.u64) + 17) <= (8 * this.prefix.frame_bytes) {
+            return "#unsupported SILK CELT transition redundancy"
+        }
+        dst = dst[bytes ..]
+        i ~sat+= 1
+    }
+    this.samples = total.min(no_more_than: 5760)
+    return ok
+}
+
+pub func silk_stereo_packets.pcm_samples_48k() base.u32 {
+    return this.samples
+}
+
+pub func silk_stereo_packets.pcm_samples_output() base.u32 {
+    return (((this.samples as base.u64) * (this.pcm_rate() as base.u64)) / 48000) as base.u32
+}
+
+pri func silk_stereo_packets.pcm_rate() base.u32[..= 48000] {
+    if this.output_rate == 0 {
+        return 48000
+    }
+    return this.output_rate
+}
+
+pub func silk_stereo_packets.final_range() base.u32 {
+    return this.prefix.final_range()
+}
+
+pub func silk_stereo_packets.mid_only_frames() base.u32 {
+    return this.mid_only_count
+}
+
+pub func silk_stereo_packets.side_history_resets() base.u32 {
+    return this.side_reset_count
+}
+
+pri func silk_stereo_packets.decode_element!(src: roslice base.u8, dst: slice base.u8,
+        samples: base.u32, bandwidth: base.u32, coded_channels: base.u32[..= 2]) base.status {
+    var status : base.status
+    status = this.decode_payload!(src: args.src, dst: args.dst, samples: args.samples,
+            bandwidth: args.bandwidth, coded_channels: args.coded_channels, fec: false)
+    return status
+}
+
+// Decode LBRR for one elementary packet range. A missing LBRR channel
+// uses SILK loss prediction while preserving this payload's entropy state.
+// The caller can later decode the same packet normally on this receiver.
+pub func silk_stereo_packets.decode_fec_element!(src: roslice base.u8, dst: slice base.u8,
+        samples: base.u32, bandwidth: base.u32, coded_channels: base.u32) base.status {
+    var status : base.status
+    if (args.coded_channels < 1) or (args.coded_channels > 2) {
+        return base."#bad argument"
+    }
+    status = this.decode_payload!(src: args.src, dst: args.dst, samples: args.samples,
+            bandwidth: args.bandwidth, coded_channels: args.coded_channels, fec: true)
+    return status
+}
+
+pri func silk_stereo_packets.decode_payload!(src: roslice base.u8, dst: slice base.u8,
+        samples: base.u32, bandwidth: base.u32, coded_channels: base.u32[..= 2], fec: base.bool) base.status {
+    var status       : base.status
+    var frame        : base.u32
+    var rate         : base.u32[..= 16000]
+    var output_rate  : base.u32[..= 48000]
+    var output_bytes : base.u64[..= 3840]
+    var dst          : slice base.u8
+    var retain_right : base.bool
+
+    status = this.prefix.decode!(src: args.src, samples: args.samples, bandwidth: args.bandwidth,
+            channels: args.coded_channels)
+    if not status.is_ok() {
+        return status
+    }
+    if not args.fec {
+        status = this.prefix.skip_channel_lbrr!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    rate = this.prefix.fs_khz * 1000
+    output_rate = this.pcm_rate()
+    retain_right = (args.coded_channels == 1) and (this.coded_channels == 2) and (this.resampler_rate == rate)
+    if this.resampler_rate <> rate {
+        status = this.left_resampler.configure_at_rate!(input_rate: rate, output_rate: output_rate)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.right_resampler.configure_at_rate!(input_rate: rate, output_rate: output_rate)
+        if not status.is_ok() {
+            return status
+        }
+        this.resampler_rate = rate
+    }
+    if (args.coded_channels == 2) and (this.coded_channels <> 2) {
+        this.side_channel.reset_prediction!()
+        this.side_channel.core.previous_gain = 0
+        if this.output_channels == 2 {
+            this.spatial.previous = 0
+            this.spatial.last_side = 0
+            this.clone_left_resampler!()
+        }
+    }
+    this.coded_channels = args.coded_channels
+    this.mid_channel.set_rate!(rate_khz: this.prefix.fs_khz, subframes: this.prefix.subframes)
+    if this.coded_channels == 2 {
+        this.side_channel.set_rate!(rate_khz: this.prefix.fs_khz, subframes: this.prefix.subframes)
+    }
+    output_bytes = ((((10 * (output_rate as base.u64)) * (this.prefix.subframes as base.u64)) / 1000) *
+            (this.output_channels as base.u64))
+    dst = args.dst
+    while (frame < this.prefix.frames) and (frame < 3) {
+        if output_bytes > dst.length() {
+            return "#short SILK packet PCM buffer"
+        }
+        status = this.decode_primary!(src: args.src, dst: dst[.. output_bytes], frame: frame, rate: rate,
+                retain_right: retain_right and (frame == 0), fec: args.fec)
+        if not status.is_ok() {
+            return status
+        }
+        dst = dst[output_bytes ..]
+        frame ~sat+= 1
+    }
+    return ok
+}
+
+pri func silk_stereo_packets.reset_opus!() {
+    this.mid_channel.reset_prediction!()
+    this.mid_channel.core.previous_gain = 0
+    this.side_channel.reset_prediction!()
+    this.side_channel.core.previous_gain = 0
+    this.coded_channels = 0
+    this.resampler_rate = 0
+    this.previous_only = false
+    this.spatial.older_mid = 0
+    this.spatial.last_mid = 0
+    this.spatial.last_side = 0
+    this.spatial.previous = 0
+}
+
+pri func silk_prefix.skip_channel_lbrr!(src: roslice base.u8) base.status {
+    var status  : base.status
+    var frame   : base.u32[..= 3]
+    var channel : base.u32
+    var coding  : base.u32[..= 2]
+    var ignored : base.u32
+    while (frame < this.frames) and (frame < 3) {
+        channel = 0
+        while (channel < this.channels) and (channel < 2) {
+            if ((this.lbrr[channel] >> frame) & 1) <> 0 {
+                if (this.channels == 2) and (channel == 0) {
+                    ignored = this.entropy.silk_stereo_predictors!(src: args.src)
+                    if ((this.lbrr[1] >> frame) & 1) == 0 {
+                        ignored = this.entropy.silk_stereo_mid_only!(src: args.src)
+                    }
+                }
+                coding = SILK_INDEPENDENT
+                if (frame > 0) and (((this.lbrr[channel] >> (frame ~sat- 1)) & 1) <> 0) {
+                    coding = SILK_CONDITIONAL
+                }
+                status = this.decode_indices!(src: args.src, channel: channel, coding: coding, active: true)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.decode_first_pulses!(src: args.src)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            channel ~sat+= 1
+        }
+        if frame >= 3 {
+            return "#invalid SILK indices"
+        }
+        frame += 1
+    }
+    return ok
+}
+
+pri func silk_stereo_packets.decode_primary!(src: roslice base.u8, dst: slice base.u8,
+        frame: base.u32[..= 2], rate: base.u32[..= 16000], retain_right: base.bool, fec: base.bool) base.status {
+    var status          : base.status
+    var coding          : base.u32[..= 2]
+    var predictors      : base.u32
+    var bit             : base.u32
+    var only_mid        : base.bool
+    var mid_active      : base.bool
+    var side_active     : base.bool
+    var mid_present     : base.bool
+    var side_present    : base.bool
+    var has_side        : base.bool
+    var preceding       : base.u32[..= 1]
+    var raw_bytes       : base.u64[..= 640]
+    var end             : base.u64[..= 642]
+    var resampled_bytes : base.u64[..= 1920]
+    var side_pcm        : roslice base.u8
+
+    raw_bytes = (10 * (this.prefix.fs_khz as base.u64)) * (this.prefix.subframes as base.u64)
+    end = raw_bytes + 2
+    if end < 2 {
+        return "#invalid SILK synthesis input"
+    }
+    resampled_bytes = ((10 * (this.pcm_rate() as base.u64)) * (this.prefix.subframes as base.u64)) / 1000
+    mid_active = ((this.prefix.vad[0] >> args.frame) & 1) <> 0
+    side_active = ((this.prefix.vad[1] >> args.frame) & 1) <> 0
+    mid_present = true
+    side_present = true
+    if args.fec {
+        mid_present = ((this.prefix.lbrr[0] >> args.frame) & 1) <> 0
+        side_present = ((this.prefix.lbrr[1] >> args.frame) & 1) <> 0
+        mid_active = true
+        side_active = side_present
+    }
+    if this.coded_channels == 2 {
+        predictors = this.spatial.previous
+        if mid_present {
+            predictors = this.prefix.entropy.silk_stereo_predictors!(src: args.src)
+        }
+        if mid_present and (not side_active) {
+            bit = this.prefix.entropy.silk_stereo_mid_only!(src: args.src)
+            only_mid = bit <> 0
+        }
+        if args.fec {
+            has_side = (not this.previous_only) or side_present
+        } else {
+            has_side = not only_mid
+        }
+    }
+    coding = SILK_INDEPENDENT
+    preceding = args.frame ~sat- 1
+    if (args.frame <> 0) and ((not args.fec) or (((this.prefix.lbrr[0] >> preceding) & 1) <> 0)) {
+        coding = SILK_CONDITIONAL
+    }
+    if mid_present {
+        status = this.decode_channel!(src: args.src, dst: this.mid[2 .. end], channel: 0,
+                coding: coding, active: mid_active)
+    } else {
+        status = this.mid_channel.conceal!(dst: this.mid[2 .. end], subframes: this.prefix.subframes)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if only_mid {
+        if this.mid_only_count < 12 {
+            this.mid_only_count += 1
+        }
+    }
+    if (this.coded_channels == 2) and (not only_mid) and this.previous_only {
+        this.side_channel.reset_side_prediction!()
+        if this.side_reset_count < 12 {
+            this.side_reset_count += 1
+        }
+    }
+    if has_side {
+        coding = SILK_INDEPENDENT
+        if args.frame <> 0 {
+            if args.fec {
+                if ((this.prefix.lbrr[1] >> preceding) & 1) <> 0 {
+                    coding = SILK_CONDITIONAL
+                }
+            } else if this.previous_only {
+                coding = SILK_INDEPENDENT_WITHOUT_LTP_SCALE
+            } else {
+                coding = SILK_CONDITIONAL
+            }
+        }
+        if side_present {
+            status = this.decode_channel!(src: args.src, dst: this.side[.. raw_bytes], channel: 1,
+                    coding: coding, active: side_active)
+        } else {
+            status = this.side_channel.conceal!(dst: this.side[.. raw_bytes], subframes: this.prefix.subframes)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        side_pcm = this.side[.. raw_bytes]
+    }
+    this.previous_only = only_mid
+    status = this.render_element_pcm!(dst: args.dst, raw_bytes: raw_bytes, resampled_bytes: resampled_bytes,
+            side_pcm: side_pcm, sample_rate: args.rate, predictors: predictors, retain_right: args.retain_right)
+    return status
+}
+
+// Conceal one lost SILK 10 or 20 ms element with the most recently
+// configured channel layout and sample rate. The duration is in 48 kHz
+// units. Loss before the first received element is handled by the caller.
+pub func silk_stereo_packets.conceal_element!(dst: slice base.u8, samples: base.u32) base.status {
+    var status          : base.status
+    var subframes       : base.u32[..= 4]
+    var samples         : base.u64[..= 960]
+    var raw_bytes       : base.u64[..= 640]
+    var resampled_bytes : base.u64[..= 1920]
+    var end             : base.u64[..= 642]
+    var side_pcm        : roslice base.u8
+
+    if (this.resampler_rate == 0) or (this.coded_channels == 0) or (this.output_channels == 0) {
+        return base."#bad call sequence"
+    }
+    if args.samples == 480 {
+        subframes = 2
+    } else if args.samples == 960 {
+        subframes = 4
+    } else {
+        return base."#bad argument"
+    }
+    samples = 240 * (subframes as base.u64)
+    raw_bytes = (samples * (this.resampler_rate as base.u64)) / 24000
+    resampled_bytes = (samples * (this.pcm_rate() as base.u64)) / 24000
+    end = raw_bytes + 2
+    if args.dst.length() < (resampled_bytes * (this.output_channels as base.u64)) {
+        return "#short SILK packet PCM buffer"
+    }
+    status = this.mid_channel.conceal!(dst: this.mid[2 .. end], subframes: subframes)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.coded_channels == 2) and (not this.previous_only) {
+        status = this.side_channel.conceal!(dst: this.side[.. raw_bytes], subframes: subframes)
+        if not status.is_ok() {
+            return status
+        }
+        side_pcm = this.side[.. raw_bytes]
+    }
+    status = this.render_element_pcm!(dst: args.dst, raw_bytes: raw_bytes, resampled_bytes: resampled_bytes,
+            side_pcm: side_pcm, sample_rate: this.resampler_rate, predictors: this.spatial.previous, retain_right: false)
+    if not status.is_ok() {
+        return status
+    }
+    // Drop the pre-loss gain clamp at the packet API boundary.
+    this.mid_channel.previous_gain = 10
+    if this.coded_channels == 2 {
+        this.side_channel.previous_gain = 10
+    }
+    return status
+}
+
+pri func silk_stereo_packets.render_element_pcm!(dst: slice base.u8, raw_bytes: base.u64[..= 640],
+        resampled_bytes: base.u64[..= 1920], side_pcm: roslice base.u8, sample_rate: base.u32,
+        predictors: base.u32, retain_right: base.bool) base.status {
+    var status   : base.status
+    var end      : base.u64[..= 642]
+    var left_pcm : roslice base.u8
+    end = args.raw_bytes + 2
+    if (this.coded_channels == 2) and (this.output_channels == 2) {
+        status = this.spatial.render!(mid: this.mid[2 .. end], side: args.side_pcm,
+                left: this.left[.. args.raw_bytes], right: this.right[.. args.raw_bytes], sample_rate: args.sample_rate,
+                predictors: args.predictors)
+        if not status.is_ok() {
+            return status
+        }
+        left_pcm = this.left[.. args.raw_bytes]
+    } else {
+        status = this.buffer_mid!(bytes: args.raw_bytes)
+        if not status.is_ok() {
+            return status
+        }
+        left_pcm = this.mid[.. args.raw_bytes]
+    }
+    if this.output_channels == 1 {
+        status = this.left_resampler.process!(src: left_pcm, dst: args.dst)
+        return status
+    }
+    status = this.left_resampler.process!(src: left_pcm, dst: this.left_48k[.. args.resampled_bytes])
+    if not status.is_ok() {
+        return status
+    }
+    if (this.coded_channels == 1) and (not args.retain_right) {
+        status = this.interleave!(left: this.left_48k[.. args.resampled_bytes],
+                right: this.left_48k[.. args.resampled_bytes], dst: args.dst)
+        return status
+    }
+    if this.coded_channels == 2 {
+        status = this.right_resampler.process!(src: this.right[.. args.raw_bytes], dst: this.right_48k[.. args.resampled_bytes])
+    } else {
+        status = this.right_resampler.process!(src: left_pcm, dst: this.right_48k[.. args.resampled_bytes])
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.interleave!(left: this.left_48k[.. args.resampled_bytes],
+            right: this.right_48k[.. args.resampled_bytes], dst: args.dst)
+    return status
+}
+
+// Non-spatial output uses the same one-sample mid delay as stereo mixing.
+pri func silk_stereo_packets.buffer_mid!(bytes: base.u64[..= 640]) base.status {
+    var tail    : roslice base.u8
+    var first   : slice base.u8
+    var samples : base.u32
+    if args.bytes < 4 {
+        return "#invalid SILK synthesis input"
+    }
+    first = this.mid[.. 2]
+    first.poke_u16le!(a: this.spatial.word_bits(value: this.spatial.last_mid))
+    tail = this.mid[(args.bytes ~sat- 2) ..]
+    if tail.length() < 4 {
+        return "#invalid SILK synthesis input"
+    }
+    samples = tail.peek_u32le()
+    this.spatial.older_mid = this.spatial.signed_word(bits: samples)
+    this.spatial.last_mid = this.spatial.signed_word(bits: samples >> 16)
+    return ok
+}
+
+// At mono→stereo the two output filters begin with identical histories.
+pri func silk_stereo_packets.clone_left_resampler!() {
+    this.right_resampler = this.left_resampler
+}
+
+pri func silk_stereo_packets.decode_channel!(src: roslice base.u8, dst: slice base.u8,
+        channel: base.u32[..= 1], coding: base.u32[..= 2], active: base.bool) base.status {
+    var status       : base.status
+    var indices      : array[17] base.i32
+    var gain_indices : array[4] base.u8
+    var lags         : array[4] base.u32
+    var taps         : array[20] base.i32
+    var bytes        : base.u64[..= 1280]
+
+    status = this.prefix.decode_indices!(src: args.src, channel: args.channel, coding: args.coding, active: args.active)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.prefix.decode_first_pulses!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.prefix.channel_parameters!(indices: indices[..] as ptr array[17] base.i32,
+            gain_indices: gain_indices[..] as ptr array[4] base.u8,
+            lags: lags[..] as ptr array[4] base.u32, taps: taps[..] as ptr array[20] base.i32)
+    bytes = 4 * (this.prefix.pulse_length as base.u64)
+    status = this.prefix.excitation_q14!(dst: this.excitation[.. bytes])
+    if not status.is_ok() {
+        return status
+    }
+    if args.channel == 0 {
+        status = this.mid_channel.synthesize!(dst: args.dst, excitation: this.excitation[.. bytes],
+                rate_khz: this.prefix.fs_khz, subframes: this.prefix.subframes, order: this.prefix.lpc_order,
+                interpolation_q2: this.prefix.nlsf_interp, indices: indices[..] as ptr array[17] base.i32,
+                gain_indices: gain_indices[.. this.prefix.subframes],
+                lags: lags[..] as ptr array[4] base.u32, taps: taps[..] as ptr array[20] base.i32,
+                scale_q14: this.prefix.ltp_scale_q14(), signal_type: this.prefix.signal,
+                conditional: args.coding == SILK_CONDITIONAL)
+    } else {
+        status = this.side_channel.synthesize!(dst: args.dst, excitation: this.excitation[.. bytes],
+                rate_khz: this.prefix.fs_khz, subframes: this.prefix.subframes, order: this.prefix.lpc_order,
+                interpolation_q2: this.prefix.nlsf_interp, indices: indices[..] as ptr array[17] base.i32,
+                gain_indices: gain_indices[.. this.prefix.subframes],
+                lags: lags[..] as ptr array[4] base.u32, taps: taps[..] as ptr array[20] base.i32,
+                scale_q14: this.prefix.ltp_scale_q14(), signal_type: this.prefix.signal,
+                conditional: args.coding == SILK_CONDITIONAL)
+    }
+    return status
+}
+
+pri func silk_stereo_packets.interleave!(left: roslice base.u8, right: roslice base.u8,
+        dst: slice base.u8) base.status {
+    var left  : roslice base.u8
+    var right : roslice base.u8
+    var dst   : slice base.u8
+    var pair  : slice base.u8
+    var word  : base.u32
+    left = args.left
+    right = args.right
+    dst = args.dst
+    while left.length() >= 2 {
+        if (right.length() < 2) or (dst.length() < 4) {
+            return "#short SILK packet PCM buffer"
+        }
+        word = (left.peek_u16le() as base.u32) | ((right.peek_u16le() as base.u32) << 16)
+        pair = dst[.. 4]
+        pair.poke_u32le!(a: word)
+        left = left[2 ..]
+        right = right[2 ..]
+        dst = dst[4 ..]
+    }
+    return ok
+}

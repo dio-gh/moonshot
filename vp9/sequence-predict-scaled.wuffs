@@ -1,0 +1,380 @@
+// VP9 inter prediction from a reference of a different size, as libvpx
+// v1.15.2 decodes it: vp9_setup_scale_factors_for_frame and vp9_scale_mv
+// (vp9/common/vp9_scale.c), dec_build_inter_predictors with
+// clamp_mv_to_umv_border_sb (vp9/decoder/vp9_decodeframe.c), and the scaled
+// 8-tap convolution of vpx_dsp/vpx_convolve.c (convolve and its highbd form).
+//
+// libvpx predicts each block in one call of at most 64x64 samples. The
+// horizontal pass covers (((h - 1) * y_step + y_phase) >> 4) + 8 rows, at most
+// 135 at the 2:1 limit, rounding each sample to the bit depth. The vertical
+// pass then filters those rows. Phase 0 of every VP9 kernel is the identity,
+// so libvpx's one-direction and copy variants equal this two-pass form.
+// Reads outside the reference replicate its edge samples, which is what the
+// border extension in dec_build_inter_predictors produces.
+
+// Called after the inter header, with the slot sizes set by the caller.
+// The state is 0 for the same size, 1 for a valid scale and 2 for a size
+// outside libvpx's limits: at most 2:1 down and 1:16 up on each axis.
+pri func lossy_decoder.configure_reference_scaling!() base.status {
+    var i      : base.u32
+    var width  : base.u32[..= 65536]
+    var height : base.u32[..= 65536]
+    var any    : base.bool
+    var cw     : base.u32[..= 8192]
+    var ch     : base.u32[..= 8192]
+
+    cw = this.coded_width.min(no_more_than: 8192)
+    ch = this.coded_height.min(no_more_than: 8192)
+    if (cw == 0) or (ch == 0) {
+        return "#unsupported inter picture layout"
+    }
+    while i < 3 {
+        width = this.header.reference_width(index: i)
+        height = this.header.reference_height(index: i)
+        // A caller that gives no slot sizes uses same-size references.
+        if (width == 0) or (height == 0) {
+            width = cw
+            height = ch
+        }
+        this.ref_width[i] = 0
+        this.ref_height[i] = 0
+        this.ref_x_scale[i] = 0x4000
+        this.ref_y_scale[i] = 0x4000
+        this.ref_scaled[i] = 2
+        if (width > 0) and (width <= 8192) and (height > 0) and (height <= 8192) and
+                ((2 * this.coded_width) >= width) and ((2 * this.coded_height) >= height) and
+                (this.coded_width <= (16 * width)) and (this.coded_height <= (16 * height)) {
+            this.ref_width[i] = width.min(no_more_than: 8192)
+            this.ref_height[i] = height.min(no_more_than: 8192)
+            this.ref_x_scale[i] = (width << 14) / cw.max(no_less_than: 1)
+            this.ref_y_scale[i] = (height << 14) / ch.max(no_less_than: 1)
+            this.ref_scaled[i] = 0
+            if (width <> this.coded_width) or (height <> this.coded_height) {
+                this.ref_scaled[i] = 1
+            }
+            any = true
+        }
+        i += 1
+    }
+    if not any {
+        return "#unsupported inter picture layout"
+    }
+    return ok
+}
+
+pub func lossy_decoder.reference_scaled(index: base.u32) base.u32 {
+    if args.index >= 3 {
+        return 0
+    }
+    return this.ref_scaled[args.index]
+}
+
+pri func lossy_decoder.scaled_reference_active() base.bool {
+    if this.active_ref == 1 {
+        return this.ref_scaled[0] == 1
+    } else if this.active_ref == 2 {
+        return this.ref_scaled[1] == 1
+    } else if this.active_ref == 3 {
+        return this.ref_scaled[2] == 1
+    }
+    return false
+}
+
+pri func lossy_decoder.scaled_reference_luma_len() base.u64 {
+    var k : base.u32[..= 2]
+    k = 0
+    if this.active_ref == 2 {
+        k = 1
+    } else if this.active_ref == 3 {
+        k = 2
+    }
+    return (((((this.ref_width[k] + 63) >> 6) << 6) as base.u64) *
+            ((((this.ref_height[k] + 63) >> 6) << 6) as base.u64)) << this.sample_shift
+}
+
+pri func lossy_decoder.scaled_reference_chroma_len() base.u64 {
+    var k : base.u32[..= 2]
+    k = 0
+    if this.active_ref == 2 {
+        k = 1
+    } else if this.active_ref == 3 {
+        k = 2
+    }
+    return ((((((this.ref_width[k] + 63) >> 6) << 6) >> this.sub_x) as base.u64) *
+            (((((this.ref_height[k] + 63) >> 6) << 6) >> this.sub_y) as base.u64)) << this.sample_shift
+}
+
+// Bytes of one reference picture in the decoder's padded planar layout.
+pub func lossy_decoder.reference_pixelbuf_len(index: base.u32) base.u64 {
+    var stride : base.u64
+    var rows   : base.u64
+
+    if args.index >= 3 {
+        return 0
+    }
+    if this.ref_scaled[args.index] == 0 {
+        return this.pixelbuf_len()
+    }
+    stride = (((this.ref_width[args.index] + 63) >> 6) << 6) as base.u64
+    rows = (((this.ref_height[args.index] + 63) >> 6) << 6) as base.u64
+    return ((stride * rows) + (2 * ((stride >> this.sub_x) * (rows >> this.sub_y)))) << this.sample_shift
+}
+
+// Signed positions and vectors are held as u64 values biased by BIAS, so
+// libvpx's int arithmetic, arithmetic shifts and floor rounding stay exact
+// in modular u64 operations. Every value here is within 2^36 of zero.
+pri const BIAS : base.u64 = 0x100_0000_0000
+
+// libvpx scaled_x and scaled_y, (int64_t)val * scale >> 14, on biased values.
+pri func lossy_decoder.scale_biased(value: base.u64, scale: base.u32[..= 0x8000]) base.u64 {
+    var product : base.u64
+    product = (args.value ~mod* (args.scale as base.u64)) >> 14
+    return (product ~mod- ((BIAS >> 14) ~mod* (args.scale as base.u64))) ~mod+ BIAS
+}
+
+// An arithmetic shift right by 4 of a biased value.
+pri func lossy_decoder.floor16_biased(value: base.u64) base.u64 {
+    return ((args.value >> 4) ~mod- (BIAS >> 4)) ~mod+ BIAS
+}
+
+// A biased position clamped to the edge samples 0 to last.
+pri func lossy_decoder.clamp_biased(value: base.u64, last: base.u64) base.u64 {
+    if args.value < BIAS {
+        return 0
+    }
+    if (args.value ~mod- BIAS) > args.last {
+        return args.last
+    }
+    return args.value ~mod- BIAS
+}
+
+// One block of one plane predicted from the active scaled reference. The
+// plane slices are the reference's and destination's planes. x_off and y_off
+// are the sub-8x8 offsets within the plane block, w and h its predicted size,
+// and plane_w and plane_h the whole plane block, as libvpx passes them.
+pri func lossy_decoder.predict_scaled_plane!(reference: roslice base.u8, dst: slice base.u8,
+        ss_x: base.u32[..= 1], ss_y: base.u32[..= 1], mv_row: base.i32, mv_col: base.i32,
+        filter: base.u32[..= 3], x_off: base.u32[..= 4], y_off: base.u32[..= 4],
+        w: base.u32[..= 64], h: base.u32[..= 64], plane_w: base.u32[..= 64], plane_h: base.u32[..= 64],
+        average: base.bool) base.status {
+    var k          : base.u32[..= 2]
+    var x_scale    : base.u32[..= 0x8000]
+    var y_scale    : base.u32[..= 0x8000]
+    var ref_stride : base.u64
+    var last_x     : base.u64
+    var last_y     : base.u64
+    var dst_stride : base.u64
+    var mi_w       : base.u64
+    var mi_h       : base.u64
+    var mv_x       : base.u64
+    var mv_y       : base.u64
+    var low        : base.u64
+    var high       : base.u64
+    var luma_x     : base.u64
+    var luma_y     : base.u64
+    var start_x    : base.u64
+    var start_y    : base.u64
+    var scaled_x   : base.u64
+    var scaled_y   : base.u64
+    var x0         : base.u64
+    var y0         : base.u64
+    var step_x     : base.u32[..= 255]
+    var step_y     : base.u32[..= 255]
+    var phase_x    : base.u32[..= 15]
+    var phase_y    : base.u32[..= 15]
+    var rows       : base.u32
+    var r          : base.u32
+    var c          : base.u32
+    var t          : base.u32
+    var q          : base.u32
+    var sx         : base.u64
+    var sy         : base.u64
+    var sum        : base.u32
+    var sample     : base.u32
+    var value      : base.u32
+    var max_value  : base.u32[..= 4095]
+    var pos        : base.u64
+    var dst_y      : base.u64
+    var high_depth : base.bool
+    var row        : base.u32[..= 134]
+    var magnitude  : base.u64
+
+    k = 0
+    if this.active_ref == 2 {
+        k = 1
+    } else if this.active_ref == 3 {
+        k = 2
+    }
+    if (this.active_ref == 0) or (this.ref_scaled[k] <> 1) {
+        return "#unsupported inter picture layout"
+    }
+    x_scale = this.ref_x_scale[k].min(no_more_than: 0x8000)
+    y_scale = this.ref_y_scale[k].min(no_more_than: 0x8000)
+    high_depth = this.sample_shift <> 0
+    max_value = 255
+    if high_depth {
+        max_value = 1023
+        if this.header.bit_depth() == 12 {
+            max_value = 4095
+        }
+    }
+    ref_stride = ((((this.ref_width[k] + 63) >> 6) << 6) >> args.ss_x) as base.u64
+    last_x = (((this.ref_width[k] + args.ss_x) >> args.ss_x) ~sat- 1) as base.u64
+    last_y = (((this.ref_height[k] + args.ss_y) >> args.ss_y) ~sat- 1) as base.u64
+    dst_stride = (this.row_stride >> args.ss_x) as base.u64
+
+    // clamp_mv_to_umv_border_sb with libvpx's mb_to_*_edge in 1/8 samples:
+    // the vector, doubled where the plane is not subsampled, is limited to
+    // (4 + block) samples beyond the frame's MI edges.
+    mi_w = (VP9_BLOCK_WIDTH4[this.block_size] >> 1) as base.u64
+    if mi_w < 1 {
+        mi_w = 1
+    }
+    mi_h = (VP9_BLOCK_HEIGHT4[this.block_size] >> 1) as base.u64
+    if mi_h < 1 {
+        mi_h = 1
+    }
+    // Work on magnitudes: wuffs-c compares and adds a non-negative literal
+    // to a signed value as unsigned (google/wuffs#222).
+    if args.mv_col <= -1 {
+        if args.mv_col < -0x1_0000 {
+            return "#invalid inter motion vector"
+        }
+        magnitude = ((0 - (args.mv_col as base.i64)) as base.u64)
+        mv_x = BIAS ~mod- (magnitude ~mod<< (1 - args.ss_x))
+    } else {
+        magnitude = args.mv_col as base.u64
+        if magnitude > 0x1_0000 {
+            return "#invalid inter motion vector"
+        }
+        mv_x = BIAS ~mod+ (magnitude ~mod<< (1 - args.ss_x))
+    }
+    if args.mv_row <= -1 {
+        if args.mv_row < -0x1_0000 {
+            return "#invalid inter motion vector"
+        }
+        magnitude = ((0 - (args.mv_row as base.i64)) as base.u64)
+        mv_y = BIAS ~mod- (magnitude ~mod<< (1 - args.ss_y))
+    } else {
+        magnitude = args.mv_row as base.u64
+        if magnitude > 0x1_0000 {
+            return "#invalid inter motion vector"
+        }
+        mv_y = BIAS ~mod+ (magnitude ~mod<< (1 - args.ss_y))
+    }
+    low = (BIAS ~mod- (((this.mi_col as base.u64) * 64) ~mod<< (1 - args.ss_x))) ~mod- (((4 + args.plane_w) as base.u64) << 4)
+    high = (((this.mi_cols as base.u64) ~mod- mi_w) ~mod- (this.mi_col as base.u64)) ~mod* 64
+    high = (((high ~mod<< (1 - args.ss_x)) ~mod+ BIAS) ~mod+ (((4 + args.plane_w) as base.u64) << 4)) ~mod- 16
+    if mv_x < low {
+        mv_x = low
+    } else if mv_x > high {
+        mv_x = high
+    }
+    low = (BIAS ~mod- (((this.mi_row as base.u64) * 64) ~mod<< (1 - args.ss_y))) ~mod- (((4 + args.plane_h) as base.u64) << 4)
+    high = (((this.mi_rows as base.u64) ~mod- mi_h) ~mod- (this.mi_row as base.u64)) ~mod* 64
+    high = (((high ~mod<< (1 - args.ss_y)) ~mod+ BIAS) ~mod+ (((4 + args.plane_h) as base.u64) << 4)) ~mod- 16
+    if mv_y < low {
+        mv_y = low
+    } else if mv_y > high {
+        mv_y = high
+    }
+
+    // vp9_scale_mv offsets the vector's phase by the luma position mi_x plus
+    // the plane offset, as libvpx does for every plane.
+    luma_x = ((((this.mi_col * 8) + args.x_off) as base.u64) << 4) ~mod+ BIAS
+    luma_y = ((((this.mi_row * 8) + args.y_off) as base.u64) << 4) ~mod+ BIAS
+    start_x = ((((this.mi_col * 8) >> args.ss_x) + args.x_off) as base.u64) ~mod+ BIAS
+    start_y = ((((this.mi_row * 8) >> args.ss_y) + args.y_off) as base.u64) ~mod+ BIAS
+    scaled_x = this.scale_biased(value: mv_x, scale: x_scale) ~mod+ (this.scale_biased(value: luma_x, scale: x_scale) & 15)
+    scaled_y = this.scale_biased(value: mv_y, scale: y_scale) ~mod+ (this.scale_biased(value: luma_y, scale: y_scale) & 15)
+    step_x = (((16 as base.u32) * x_scale) >> 14) & 0xFF
+    step_y = (((16 as base.u32) * y_scale) >> 14) & 0xFF
+    phase_x = (scaled_x & 15) as base.u32
+    phase_y = (scaled_y & 15) as base.u32
+    x0 = (this.scale_biased(value: start_x, scale: x_scale) ~mod+ this.floor16_biased(value: scaled_x)) ~mod- BIAS
+    y0 = (this.scale_biased(value: start_y, scale: y_scale) ~mod+ this.floor16_biased(value: scaled_y)) ~mod- BIAS
+    if (step_x < 1) or (step_x > 32) or (step_y < 1) or (step_y > 32) {
+        return "#unsupported inter picture layout"
+    }
+
+    // Horizontal pass into scaled_temp, starting 3 rows above.
+    rows = ((((args.h ~sat- 1) * step_y) + phase_y) >> 4) + 8
+    if rows > 135 {
+        return "#unsupported inter picture layout"
+    }
+    while (r < rows) and (r < 135) {
+        sy = this.clamp_biased(value: (y0 ~mod- 3) ~mod+ (r as base.u64), last: last_y)
+        c = 0
+        while (c < args.w) and (c < 64),
+                inv r < 135,
+        {
+            q = phase_x + (c * step_x)
+            sum = 0
+            t = 0
+            while t < 8,
+                    inv r < 135,
+                    inv c < 64,
+            {
+                sx = this.clamp_biased(value: ((x0 ~mod+ ((q >> 4) as base.u64)) ~mod- 3) ~mod+ (t as base.u64), last: last_x)
+                pos = (sy ~mod* ref_stride) ~mod+ sx
+                if high_depth {
+                    sample = this.peek_high(src: args.reference, index: pos)
+                } else if pos < args.reference.length() {
+                    sample = args.reference[pos] as base.u32
+                } else {
+                    return base."#bad argument"
+                }
+                sum ~mod+= sample ~mod* this.motion_weight(filter: args.filter, phase: q & 15, tap: t)
+                t += 1
+            }
+            this.scaled_temp[r][c] = this.motion_clip_high(sum: sum, max_value: max_value) as base.u16
+            c += 1
+        }
+        r += 1
+    }
+
+    // Vertical pass and store, averaging with the first prediction if needed.
+    r = 0
+    while (r < args.h) and (r < 64) {
+        q = phase_y + (r * step_y)
+        dst_y = ((((this.mi_row * 8) >> args.ss_y) + args.y_off + r) as base.u64) ~mod* dst_stride
+        c = 0
+        while (c < args.w) and (c < 64),
+                inv r < 64,
+        {
+            sum = 0
+            t = 0
+            while t < 8,
+                    inv r < 64,
+                    inv c < 64,
+            {
+                row = 134
+                if ((q >> 4) + t) < 134 {
+                    row = (q >> 4) + t
+                }
+                sample = this.scaled_temp[row][c] as base.u32
+                sum ~mod+= sample ~mod* this.motion_weight(filter: args.filter, phase: q & 15, tap: t)
+                t += 1
+            }
+            value = this.motion_clip_high(sum: sum, max_value: max_value)
+            pos = dst_y ~mod+ ((((this.mi_col * 8) >> args.ss_x) + args.x_off + c) as base.u64)
+            if high_depth {
+                if args.average {
+                    value = (this.peek_high(src: args.dst, index: pos) + value + 1) >> 1
+                }
+                this.poke_high!(dst: args.dst, index: pos, value: value)
+            } else {
+                if pos >= args.dst.length() {
+                    return base."#bad argument"
+                }
+                if args.average {
+                    value = ((args.dst[pos] as base.u32) + value + 1) >> 1
+                }
+                args.dst[pos] = (value & 255) as base.u8
+            }
+            c += 1
+        }
+        r += 1
+    }
+    return ok
+}

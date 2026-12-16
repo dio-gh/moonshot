@@ -1,0 +1,602 @@
+// AAC-LC spectral syntax, ISO/IEC 14496-3 subpart 4.
+// One channel's individual_channel_stream with 1024- or 960-sample framing
+// (bands.set_frame_960), at any sampling frequency index. With 960-sample
+// frames, lines 960 to 1023 stay zero.
+
+pub status "#invalid AAC spectral frame"
+pub status "#truncated AAC spectral frame"
+pub status "#unsupported AAC spectral frame"
+
+// "libfaac", which FFmpeg's decoder looks for in raw fill.
+pri const LIBFAAC : roarray[8] base.u8 = [0x6C, 0x69, 0x62, 0x66, 0x61, 0x61, 0x63, 0x00]
+
+pub struct lc_mono_spectrum?(
+    noise_state : base.u32,
+    allow_intensity : base.u32,
+    // Whether this frame's fill elements name libfaac, as FFmpeg reads them.
+    libfaac_signature : base.u32,
+    // The sampling frequency index, which selects the band tables.
+    rate_index : base.u32[..= 15],
+    // The last channel's window group count, and the bit offset of its
+    // tns_data (zero when absent).
+    group_count : base.u32[..= 8],
+    tns_offset : base.u64,
+    // The last SBR fill element (EXT_SBR_DATA or EXT_SBR_DATA_CRC): the bit
+    // offset of its extension type and its payload length in bytes.
+    sbr_fill_start : base.u64,
+    sbr_fill_count : base.u32,
+) + (
+    bands : band_table,
+    prefix : lc_channel_prefix,
+    quantizer : inverse_quantizer,
+    wide : wide_math,
+    tns : tns_state,
+    window_group_length : array[8] base.u8,
+    band_codebook : array[128] base.u8,
+    band_scale : array[128] base.u8,
+    tuple : array[16] base.u8,
+    // The Q36 spectrum, and the float32-rounded noise draws per line.
+    x : array[1024] base.u64,
+    noise_raw : array[1024] base.u64,
+    pulse_line : array[4] base.u16,
+    pulse_amplitude : array[4] base.u8,
+    coefficient : array[4096] base.u8,
+    scale_factor : array[1024] base.u8,
+)
+
+pub func lc_mono_spectrum.window_sequence() base.u32 {
+    return this.prefix.saved_window_sequence
+}
+
+pub func lc_mono_spectrum.window_shape() base.u32 {
+    return this.prefix.saved_window_shape
+}
+
+// Each output has 1024 lines, in consecutive windows and frequency order.
+// The coefficient slice is 4096 bytes of signed i32 little-endian words. A successful decode writes the entire coefficient and
+// scalefactor outputs. Rejected frames leave both slices untouched.
+pub func lc_mono_spectrum.decode!(src: roslice base.u8,
+        sample_rate: base.u32,
+        coefficient: slice base.u8,
+        scale_factor: slice base.u8) base.status {
+    var status : base.status
+    var rate   : base.u32
+
+    rate = args.sample_rate
+    if (rate <> 96000) and (rate <> 88200) and (rate <> 64000) and (rate <> 48000) and
+            (rate <> 44100) and (rate <> 32000) and (rate <> 24000) and (rate <> 22050) and
+            (rate <> 16000) and (rate <> 12000) and (rate <> 11025) and (rate <> 8000) and
+            (rate <> 7350) {
+        return "#unsupported AAC spectral frame"
+    }
+    this.rate_index = this.bands.rate_index(rate: rate)
+    status = this.decode_single!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (args.coefficient.length() <> 4096) or (args.scale_factor.length() <> 1024) {
+        return "#invalid AAC spectral frame"
+    }
+    args.coefficient.copy_from_slice!(s: this.coefficient[..])
+    args.scale_factor.copy_from_slice!(s: this.scale_factor[..])
+    return ok
+}
+
+pri func lc_mono_spectrum.decode_single!(src: roslice base.u8) base.status {
+    var status : base.status
+    var element : base.u32
+    this.prefix.bits.bit_offset = 0
+    this.prefix.bits.exhausted = 0
+    this.libfaac_signature = 0
+    element = this.read_element_id!(src: args.src)
+    if this.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+    if element <> 0 {
+        return "#unsupported AAC spectral frame"
+    }
+    status = this.prefix.decode_element!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+
+    status = this.decode_channel!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.read_end!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    return ok
+}
+
+// Inverse quantization into the Q36 spectrum x, then noise substitution.
+pri func lc_mono_spectrum.dequantize!() base.status {
+    var status      : base.status
+    var line        : base.u32
+    var offset      : base.u32
+    var coefficient : base.u32
+    var magnitude   : base.u32
+    var value       : base.u64
+
+    while line < 1024 {
+        offset = line << 2
+        coefficient = (this.coefficient[offset] as base.u32) |
+                      ((this.coefficient[offset | 1] as base.u32) << 8) |
+                      ((this.coefficient[offset | 2] as base.u32) << 16) |
+                      ((this.coefficient[offset | 3] as base.u32) << 24)
+        value = 0
+        if coefficient <> 0 {
+            magnitude = coefficient
+            if coefficient >= 0x8000_0000 {
+                magnitude = (0 as base.u32) ~mod- coefficient
+            }
+            // Escapes reach 8191, and a pulse adds at most 15.
+            if magnitude > 8206 {
+                return "#AAC spectrum outside long synthesis range"
+            }
+            value = this.quantizer.magnitude_q36(magnitude: magnitude.min(no_more_than: 8206),
+                    quarter: (this.scale_factor[line] as base.u32) + 100)
+            if value == AAC_INVALID_Q36 {
+                return "#AAC spectrum outside long synthesis range"
+            }
+            if coefficient >= 0x8000_0000 {
+                value = (0 as base.u64) ~mod- value
+            }
+        }
+        this.x[line] = value
+        line += 1
+    }
+    status = this.apply_noise!()
+    return status
+}
+
+// Temporal noise shaping of the Q36 spectrum x in place.
+pri func lc_mono_spectrum.apply_tns!() base.status {
+    var status : base.status
+    var line   : base.u32
+
+    if not this.tns.present() {
+        return ok
+    }
+    while line < 1024 {
+        this.tns.x[line] = this.x[line]
+        line += 1
+    }
+    status = this.tns.filter_spectrum!(rate_index: this.rate_index, max_sfb: this.prefix.saved_max_sfb)
+    if not status.is_ok() {
+        return status
+    }
+    line = 0
+    while line < 1024 {
+        this.x[line] = this.tns.x[line]
+        line += 1
+    }
+    return ok
+}
+
+pri func lc_mono_spectrum.decode_channel!(src: roslice base.u8) base.status {
+    var status : base.status
+    var max_sfb : base.u32
+    var group_count : base.u32
+    var grouping : base.u32
+    var length_bits : base.u32[..= 5]
+    var escape_length : base.u32
+    var i : base.u32
+    var flag : base.u32
+    var pulse_count : base.u32
+
+    max_sfb = this.prefix.saved_max_sfb
+    length_bits = 5
+    escape_length = 31
+    group_count = 1
+    this.window_group_length[0] = 1
+    if this.prefix.saved_window_sequence == 2 {
+        if max_sfb > this.bands.count(rate_index: this.rate_index, short: true) {
+            return "#invalid AAC spectral frame"
+        }
+        length_bits = 3
+        escape_length = 7
+        grouping = this.prefix.saved_scale_factor_grouping
+        i = 7
+        while i > 0 {
+            if (grouping & 64) <> 0 {
+                this.window_group_length[(group_count ~sat- 1) & 7] ~sat+= 1
+            } else {
+                this.window_group_length[group_count & 7] = 1
+                group_count ~sat+= 1
+            }
+            grouping ~mod<<= 1
+            i ~sat-= 1
+        }
+    } else if max_sfb > this.bands.count(rate_index: this.rate_index, short: false) {
+        return "#invalid AAC spectral frame"
+    }
+    this.group_count = group_count.min(no_more_than: 8)
+
+    status = this.read_sections!(src: args.src, group_count: group_count,
+            max_sfb: max_sfb, length_bits: length_bits, escape_length: escape_length)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.read_scales!(src: args.src, count: (group_count & 15) * (max_sfb & 63))
+    if not status.is_ok() {
+        return status
+    }
+    flag = this.prefix.bits.read_bits!(src: args.src, n: 1)  // pulse_data_present.
+    if flag <> 0 {
+        if this.prefix.saved_window_sequence == 2 {
+            return "#invalid AAC spectral frame"
+        }
+        pulse_count = this.prefix.bits.read_bits!(src: args.src, n: 2)
+        pulse_count = (pulse_count & 3) + 1
+        status = this.read_pulse!(src: args.src, count: pulse_count)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.tns.clear!()
+    this.tns_offset = 0
+    flag = this.prefix.bits.read_bits!(src: args.src, n: 1)  // tns_data_present.
+    if flag <> 0 {
+        this.tns_offset = this.prefix.bits.bit_offset
+        status = this.tns.parse!(src: args.src, bit_offset: this.prefix.bits.bit_offset,
+                short: this.prefix.saved_window_sequence == 2)
+        if not status.is_ok() {
+            return status
+        }
+        this.prefix.bits.bit_offset = this.tns.end_bit_offset()
+    }
+    flag = this.prefix.bits.read_bits!(src: args.src, n: 1)  // gain_control_data_present.
+    if flag <> 0 {
+        return "#unsupported AAC spectral frame"
+    }
+    if this.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+
+    i = 0
+    while i < 4096 {
+        this.coefficient[i & 4095] = 0
+        this.scale_factor[i & 1023] = 0
+        i ~sat+= 1
+    }
+    status = this.read_spectrum!(src: args.src, group_count: group_count, max_sfb: max_sfb)
+    if not status.is_ok() {
+        return status
+    }
+
+    this.apply_pulse!(count: pulse_count)
+    return ok
+}
+
+pri func lc_mono_spectrum.read_end!(src: roslice base.u8) base.status {
+    var element : base.u32
+    element = this.read_element_id!(src: args.src)
+    if this.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+    if element <> 7 {  // ID_END.
+        return "#unsupported AAC spectral frame"
+    }
+    if ((this.prefix.bits.bit_offset ~sat+ 7) >> 3) <> args.src.length() {
+        return "#invalid AAC spectral frame"
+    }
+    return ok
+}
+
+// Read an element ID, skipping bounded ancillary fill elements. Raw fill is
+// checked for libfaac's name as FFmpeg's decoder reads it (decode_fill in
+// libavcodec/aac/aacdec.c): with at least 69 bits after the extension type,
+// it skips 13 bits and matches up to 255 bytes with "libfaac %d.%d".
+pri func lc_mono_spectrum.read_element_id!(src: roslice base.u8) base.u32 {
+    var element : base.u32
+    var offset : base.u64
+    var count : base.u32
+    var extra : base.u32
+    var bits : base.u32
+    var text : base.u32
+    var state : base.u32
+    var ignored : base.u32
+
+    while this.prefix.bits.exhausted == 0 {
+        offset = this.prefix.bits.bit_offset
+        element = this.prefix.bits.read_bits!(src: args.src, n: 3)
+        if element <> 6 {  // ID_FIL.
+            if element <> 7 {
+                this.prefix.bits.bit_offset = offset
+            }
+            return element
+        }
+        count = this.prefix.bits.read_bits!(src: args.src, n: 4)
+        if count == 15 {
+            extra = this.prefix.bits.read_bits!(src: args.src, n: 8)
+            count = 14 + (extra & 255)
+        }
+        if count > 0 {
+            // SBR extensions are returned as element 6, positioned after
+            // the fill element. Other extension payloads (fill, fill data,
+            // data elements and dynamic range control, which FFmpeg parses
+            // but does not apply) are skipped.
+            offset = this.prefix.bits.bit_offset
+            extra = this.prefix.bits.read_bits!(src: args.src, n: 4)
+            if (extra == 13) or (extra == 14) {
+                this.sbr_fill_start = offset
+                this.sbr_fill_count = count
+                this.prefix.bits.bit_offset = offset ~sat+ ((count as base.u64) * 8)
+                return 6
+            }
+            // The payload bits after the extension type. count is at most 269.
+            bits = (count ~mod* 8) ~mod- 4
+            if (extra == 0) and (bits >= 69) {
+                ignored = this.prefix.bits.read_bits!(src: args.src, n: 13)
+                bits ~sat-= 13
+                state = 0
+                text = 0
+                while (bits >= 8) and (text < 255) {
+                    extra = this.prefix.bits.read_bits!(src: args.src, n: 8)
+                    state = this.match_libfaac(state: state, c: extra)
+                    bits ~sat-= 8
+                    text ~sat+= 1
+                }
+                if state == 12 {
+                    this.libfaac_signature = 1
+                }
+            }
+            while bits >= 8 {
+                ignored = this.prefix.bits.read_bits!(src: args.src, n: 8)
+                bits ~sat-= 8
+            }
+            ignored = this.prefix.bits.read_bits!(src: args.src, n: bits & 7)
+        }
+    }
+    return 7
+}
+
+// One byte of sscanf(text, "libfaac %d.%d") == 2, from state 0. States 0 to
+// 6 match the name, 7 to 9 the first number with its leading white space and
+// sign, 10 and 11 the second number's, 12 is a match and 13 a mismatch. A NUL
+// byte ends the text.
+pri func lc_mono_spectrum.match_libfaac(state: base.u32, c: base.u32) base.u32 {
+    if args.state >= 12 {
+        return args.state
+    }
+    if args.c == 0 {
+        return 13
+    }
+    if args.state < 7 {
+        if args.c == (LIBFAAC[args.state & 7] as base.u32) {
+            return args.state ~mod+ 1
+        }
+        return 13
+    }
+    if (args.state == 8) or (args.state == 11) {
+        if (args.c >= 0x30) and (args.c <= 0x39) {
+            return args.state ~mod+ 1
+        }
+        return 13
+    }
+    if args.state == 9 {
+        if (args.c >= 0x30) and (args.c <= 0x39) {
+            return 9
+        }
+        if args.c == 0x2E {
+            return 10
+        }
+        return 13
+    }
+    // States 7 and 10: white space, then a sign or a digit.
+    if (args.c == 0x20) or ((args.c >= 0x09) and (args.c <= 0x0D)) {
+        return args.state
+    }
+    if (args.c == 0x2B) or (args.c == 0x2D) {
+        return args.state ~mod+ 1
+    }
+    if (args.c >= 0x30) and (args.c <= 0x39) {
+        return args.state ~mod+ 2
+    }
+    return 13
+}
+
+pri func lc_mono_spectrum.read_sections!(src: roslice base.u8,
+        group_count: base.u32, max_sfb: base.u32,
+        length_bits: base.u32[..= 5], escape_length: base.u32) base.status {
+    var group : base.u32
+    var band : base.u32
+    var flat_band : base.u32
+    var codebook : base.u32
+    var section_length : base.u32
+    var increment : base.u32
+
+    while group < args.group_count {
+        band = 0
+        while band < args.max_sfb {
+            codebook = this.prefix.bits.read_bits!(src: args.src, n: 4)
+            if codebook == 12 {
+                return "#invalid AAC spectral frame"
+            }
+            if (codebook > 13) and (this.allow_intensity == 0) {
+                return "#unsupported AAC spectral frame"
+            }
+
+            section_length = 0
+            while true {
+                increment = this.prefix.bits.read_bits!(src: args.src, n: args.length_bits)
+                if this.prefix.bits.exhausted <> 0 {
+                    return "#truncated AAC spectral frame"
+                }
+                section_length ~sat+= increment
+                if section_length > (args.max_sfb ~sat- band) {
+                    return "#invalid AAC spectral frame"
+                }
+                if increment <> args.escape_length {
+                    break
+                }
+            }
+            if section_length == 0 {
+                return "#invalid AAC spectral frame"
+            }
+            band ~sat+= section_length
+            while section_length > 0 {
+                this.band_codebook[flat_band & 127] = (codebook & 15) as base.u8
+                flat_band ~sat+= 1
+                section_length ~sat-= 1
+            }
+        }
+        group ~sat+= 1
+    }
+    return ok
+}
+
+pri func lc_mono_spectrum.read_scales!(src: roslice base.u8, count: base.u32) base.status {
+    var i : base.u32
+    var scale : base.u32
+    var symbol : base.u32
+    var intensity_scale : base.u32
+    var noise_scale : base.u32
+    var noise_seen : base.u32
+    var codebook : base.u32
+
+    // Carry noise energies with a bias of 100 to represent negative values.
+    noise_scale = this.prefix.saved_global_gain ~sat+ 10
+    intensity_scale = 155
+    scale = this.prefix.saved_global_gain
+    while i < args.count {
+        this.band_scale[i & 127] = 0
+        codebook = this.band_codebook[i & 127] as base.u32
+        if codebook == 13 {
+            if noise_seen == 0 {
+                symbol = this.prefix.bits.read_bits!(src: args.src, n: 9)
+                noise_scale ~mod+= symbol
+                noise_scale ~mod-= 256
+                noise_seen = 1
+            } else {
+                symbol = this.prefix.bits.read_scalefactor_delta!(src: args.src)
+                if symbol > 120 {
+                    if this.prefix.bits.exhausted <> 0 {
+                        return "#truncated AAC spectral frame"
+                    }
+                    return "#invalid AAC spectral frame"
+                }
+                noise_scale ~mod+= symbol
+                noise_scale ~mod-= 60
+            }
+            if this.prefix.bits.exhausted <> 0 {
+                return "#truncated AAC spectral frame"
+            }
+            if noise_scale >= 0x8000_0000 {
+                this.band_scale[i & 127] = 0
+            } else {
+                this.band_scale[i & 127] = noise_scale.min(no_more_than: 255) as base.u8
+            }
+        } else if codebook > 13 {
+            symbol = this.prefix.bits.read_scalefactor_delta!(src: args.src)
+            if this.prefix.bits.exhausted <> 0 {
+                return "#truncated AAC spectral frame"
+            }
+            if symbol > 120 {
+                return "#invalid AAC spectral frame"
+            }
+            intensity_scale ~mod+= symbol
+            intensity_scale ~mod-= 60
+            if intensity_scale >= 0x8000_0000 {
+                this.band_scale[i & 127] = 0
+            } else {
+                this.band_scale[i & 127] = intensity_scale.min(no_more_than: 255) as base.u8
+            }
+        } else if codebook <> 0 {
+            symbol = this.prefix.bits.read_scalefactor_delta!(src: args.src)
+            if this.prefix.bits.exhausted <> 0 {
+                return "#truncated AAC spectral frame"
+            }
+            if symbol > 120 {
+                return "#invalid AAC spectral frame"
+            }
+            scale ~mod+= symbol
+            scale ~mod-= 60
+            if scale > 255 {
+                return "#invalid AAC spectral frame"
+            }
+            this.band_scale[i & 127] = (scale & 255) as base.u8
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func lc_mono_spectrum.read_spectrum!(src: roslice base.u8,
+        group_count: base.u32, max_sfb: base.u32) base.status {
+    var status : base.status
+    var group : base.u32
+    var band : base.u32
+    var flat_band : base.u32
+    var window : base.u32
+    var windows : base.u32
+    var window_start : base.u32
+    var window_length : base.u32
+    var begin : base.u32
+    var end : base.u32
+    var position : base.u32
+    var codebook : base.u32
+    var tuple_length : base.u32
+    var i : base.u32
+    var scale : base.u8
+    var offset : base.u32
+    var tuple_offset : base.u32
+
+    window_length = this.bands.window_length(short: this.prefix.saved_window_sequence == 2)
+    while group < args.group_count {
+        windows = this.window_group_length[group & 7] as base.u32
+        band = 0
+        while band < args.max_sfb {
+            codebook = this.band_codebook[flat_band & 127] as base.u32
+            scale = this.band_scale[flat_band & 127]
+            if (codebook <> 0) and (codebook < 13) {
+                tuple_length = 2
+                if codebook < 5 {
+                    tuple_length = 4
+                }
+                begin = this.band_start(window_length: window_length, band: band)
+                end = this.band_start(window_length: window_length, band: band ~sat+ 1)
+                window = 0
+                while window < windows {
+                    position = begin
+                    while position < end {
+                        status = this.prefix.bits.read_spectral_tuple!(
+                                src: args.src, codebook: codebook, dst: this.tuple[..])
+                        if not status.is_ok() {
+                            return status
+                        }
+                        i = 0
+                        while i < tuple_length {
+                            // The largest legal window and band end at line 1024.
+                            offset = ((window_start ~sat+ position) & 1023) << 2
+                            tuple_offset = (i & 3) << 2
+                            this.coefficient[offset] = this.tuple[tuple_offset]
+                            this.coefficient[offset | 1] = this.tuple[tuple_offset | 1]
+                            this.coefficient[offset | 2] = this.tuple[tuple_offset | 2]
+                            this.coefficient[offset | 3] = this.tuple[tuple_offset | 3]
+                            this.scale_factor[(window_start ~sat+ position) & 1023] = scale
+                            position ~sat+= 1
+                            i ~sat+= 1
+                        }
+                    }
+                    window_start ~sat+= window_length
+                    window ~sat+= 1
+                }
+                window_start ~sat-= (windows & 15) * (window_length & 2047)
+            }
+            flat_band ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (windows & 15) * (window_length & 2047)
+        group ~sat+= 1
+    }
+    return ok
+}
+
+
+pri func lc_mono_spectrum.band_start(window_length: base.u32, band: base.u32) base.u32 {
+    return this.bands.start(rate_index: this.rate_index, short: args.window_length <= 128, band: args.band)
+}

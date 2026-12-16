@@ -1,0 +1,601 @@
+// LOAS and LATM (ISO/IEC 14496-3 1.7): an AudioSyncStream of frames that
+// start with the 11-bit sync word 0x2B7 and a 13-bit length, each holding
+// an AudioMuxElement(1), whose StreamMuxConfig carries the
+// AudioSpecificConfig and whose PayloadLengthInfo precedes the
+// raw_data_block. This parser reads each frame as FFmpeg 9.0.1's aac_latm
+// decoder does (libavcodec/aac/aacdec_latm.h): one program and one layer,
+// the first subframe's payload, and its checks, so that the frames it
+// accepts and drops are FFmpeg's. The AAC decoder then decodes the payload
+// with decode_unframed!, from a copy moved to a byte boundary (a
+// data_stream_element aligns relative to the payload's start, where FFmpeg
+// aligns relative to the frame). vp9/viewer/aac-audio.c cuts the frames as
+// FFmpeg's LATM parser does.
+
+pub status "#bad argument"
+
+// What latm_mux.parse! found in a frame.
+pub const RESULT_PAYLOAD : base.u32 = 0
+// A frame that reuses the stream mux configuration before any was seen:
+// FFmpeg consumes it without output.
+pub const RESULT_NO_CONFIG : base.u32 = 1
+// A frame that FFmpeg's decoder rejects with an error: no output.
+pub const RESULT_INVALID : base.u32 = 2
+
+pub struct latm_mux?(
+        bit_offset : base.u64,
+        limit : base.u64,
+        version_a : base.u32,
+        frame_length_type : base.u32,
+        frame_length : base.u32,
+        has_config : base.u32,
+        initialized : base.u32,
+        fresh : base.u32,
+        saved_rate_index : base.u32,
+        saved_channel_config : base.u32,
+        saved_object_type : base.u32,
+        // The ASC parse's values for the configuration being read.
+        p_rate_index : base.u32,
+        p_channel_config : base.u32,
+        p_object_type : base.u32,
+        payload : base.u64,
+        config_length : base.u32,
+        asc : array[1024] base.u8,
+)
+
+// Parse one LOAS frame: src holds it from its sync word to its end, as
+// FFmpeg's LATM parser cuts it (any bytes before the sync word make it
+// invalid). Return one of the RESULT_ constants. After RESULT_PAYLOAD, the
+// raw_data_block starts at payload_bit() and may run to the end of src.
+pub func latm_mux.parse!(src: roslice base.u8) base.u32 {
+    var v : base.u32
+    var length : base.u64
+    var left : base.u64
+
+    this.bit_offset = 0
+    this.limit = args.src.length().min(no_more_than: 0xFFFF_FFFF) * 8
+    v = this.read!(src: args.src, n: 11)
+    if v <> 0x2B7 {
+        return RESULT_INVALID
+    }
+    v = this.read!(src: args.src, n: 13)
+    if ((v as base.u64) + 3) > args.src.length() {
+        return RESULT_INVALID
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v == 0 {
+        v = this.stream_mux_config!(src: args.src)
+        if v == 0 {
+            return RESULT_INVALID
+        }
+    } else if this.has_config == 0 {
+        return RESULT_NO_CONFIG
+    }
+    if this.version_a == 0 {
+        length = this.payload_length!(src: args.src)
+        if length == 0xFFFF_FFFF_FFFF_FFFF {
+            return RESULT_INVALID
+        }
+        if this.bit_offset > this.limit {
+            return RESULT_INVALID
+        }
+        left = this.limit ~sat- this.bit_offset
+        if (length.min(no_more_than: 0xFFFF_FFFF) * 8) > left {
+            return RESULT_INVALID
+        } else if ((length.min(no_more_than: 0xFFFF_FFFF) * 8) ~sat+ 256) < left {
+            return RESULT_INVALID
+        }
+    }
+    if this.initialized == 0 {
+        this.initialized = 1
+        this.fresh = 1
+    }
+    this.payload = this.bit_offset
+    v = this.read!(src: args.src, n: 12)
+    if v == 0xFFF {
+        return RESULT_INVALID
+    }
+    return RESULT_PAYLOAD
+}
+
+// Start as FFmpeg's decoder starts after avformat_find_stream_info: its
+// probing decode leaves the first configuration it took as the stream's
+// extradata, with which the decoder is configured before the first frame.
+// src holds that configuration. Return 0 when it does not parse.
+pub func latm_mux.preset!(src: roslice base.u8) base.u32 {
+    var v : base.u32
+    var n : base.u64
+
+    this.bit_offset = 0
+    this.limit = args.src.length().min(no_more_than: 0xFFFF_FFFF) * 8
+    v = this.parse_config!(src: args.src, start: 0)
+    if v == 0 {
+        return 0
+    }
+    n = args.src.length().min(no_more_than: 1024)
+    n = this.asc[.. n].copy_from_slice!(s: args.src)
+    this.config_length = (n & 1023) as base.u32
+    if n == 1024 {
+        this.config_length = 1024
+    }
+    this.has_config = 1
+    this.initialized = 1
+    this.fresh = 1
+    this.saved_rate_index = this.p_rate_index
+    this.saved_channel_config = this.p_channel_config
+    this.saved_object_type = this.p_object_type
+    return 1
+}
+
+// The raw_data_block's first bit, counted from the most significant bit of
+// the frame's first byte (the sync word's).
+pub func latm_mux.payload_bit() base.u64 {
+    return this.payload
+}
+
+// Whether the configuration, from config!, is new since the last
+// RESULT_PAYLOAD: FFmpeg's decoder then configures itself from it. It
+// takes a new configuration only when it is not yet configured or when the
+// sampling frequency or channel configuration changes.
+pub func latm_mux.config_is_new!() base.u32 {
+    var fresh : base.u32
+
+    fresh = this.fresh
+    this.fresh = 0
+    return fresh
+}
+
+// The AudioSpecificConfig as FFmpeg's decoder takes it: the configuration's
+// bits from its first, in whole bytes.
+pub func latm_mux.config!(dst: slice base.u8) base.u64 {
+    var n : base.u64
+
+    n = this.config_length as base.u64
+    n = n.min(no_more_than: 1024)
+    n = args.dst.copy_from_slice!(s: this.asc[.. n])
+    return n
+}
+
+// The configuration's audio object type, after any SBR or PS signalling.
+pub func latm_mux.object_type() base.u32 {
+    return this.saved_object_type
+}
+
+pub func latm_mux.rate_index() base.u32 {
+    return this.saved_rate_index
+}
+
+pub func latm_mux.channel_configuration() base.u32 {
+    return this.saved_channel_config
+}
+
+// StreamMuxConfig as FFmpeg's read_stream_mux_config reads it.
+pri func latm_mux.stream_mux_config!(src: roslice base.u8) base.u32 {
+    var version : base.u32
+    var v : base.u32
+    var length : base.u64
+    var esc : base.u32
+
+    version = this.read!(src: args.src, n: 1)
+    this.version_a = 0
+    if version <> 0 {
+        this.version_a = this.read!(src: args.src, n: 1)
+    }
+    if this.version_a <> 0 {
+        return 1
+    }
+    if version <> 0 {
+        length = this.latm_value!(src: args.src)  // taraBufferFullness
+    }
+    v = this.read!(src: args.src, n: 7)  // allStreamsSameTimeFraming, numSubFrames
+    v = this.read!(src: args.src, n: 4)
+    if v <> 0 {
+        return 0  // More than one program.
+    }
+    v = this.read!(src: args.src, n: 3)
+    if v <> 0 {
+        return 0  // More than one layer.
+    }
+    if version == 0 {
+        v = this.audio_specific_config!(src: args.src, length: 0)
+        if v == 0 {
+            return 0
+        }
+    } else {
+        length = this.latm_value!(src: args.src)
+        v = this.audio_specific_config!(src: args.src, length: length)
+        if v == 0 {
+            return 0
+        }
+    }
+    this.frame_length_type = this.read!(src: args.src, n: 3)
+    if this.frame_length_type == 0 {
+        v = this.read!(src: args.src, n: 8)
+    } else if this.frame_length_type == 1 {
+        this.frame_length = this.read!(src: args.src, n: 9)
+    } else if (this.frame_length_type >= 3) and (this.frame_length_type <= 5) {
+        v = this.read!(src: args.src, n: 6)
+    } else if this.frame_length_type >= 6 {
+        v = this.read!(src: args.src, n: 1)
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {  // otherDataPresent
+        if version <> 0 {
+            length = this.latm_value!(src: args.src)
+        } else {
+            while true {
+                if (this.bit_offset ~sat+ 9) > this.limit {
+                    return 0
+                }
+                esc = this.read!(src: args.src, n: 1)
+                v = this.read!(src: args.src, n: 8)
+                if esc == 0 {
+                    break
+                }
+            }
+        }
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {
+        v = this.read!(src: args.src, n: 8)  // crcCheckSum
+    }
+    return 1
+}
+
+// FFmpeg's latm_decode_audio_specific_config: parse the configuration that
+// starts here, which is length bits long (0: as long as it parses), and
+// take it when the decoder is not configured or the sampling frequency or
+// channel configuration changes.
+pri func latm_mux.audio_specific_config!(src: roslice base.u8, length: base.u64) base.u32 {
+    var start : base.u64
+    var outer : base.u64
+    var length : base.u64
+    var bytes : base.u64
+    var n : base.u32
+    var i : base.u32
+    var v : base.u32
+
+    start = this.bit_offset
+    outer = this.limit
+    length = args.length
+    if length > 0 {
+        if this.bit_offset < this.limit {
+            if length > (this.limit ~sat- this.bit_offset) {
+                length = this.limit ~sat- this.bit_offset
+            }
+        } else {
+            length = 0
+        }
+        this.limit = start ~sat+ length
+    }
+    if this.bit_offset >= outer {
+        return 0
+    }
+    v = this.parse_config!(src: args.src, start: start)
+    this.limit = outer
+    if v == 0 {
+        return 0
+    }
+    if length == 0 {
+        length = this.bit_offset ~sat- start
+    }
+    if (this.initialized == 0) or (this.saved_rate_index <> this.p_rate_index) or
+            (this.saved_channel_config <> this.p_channel_config) {
+        this.initialized = 0
+        this.has_config = 1
+        this.saved_rate_index = this.p_rate_index
+        this.saved_channel_config = this.p_channel_config
+        this.saved_object_type = this.p_object_type
+        // The configuration's bytes, from its first bit.
+        this.bit_offset = start
+        bytes = (length ~sat+ 7) >> 3
+        bytes = bytes.min(no_more_than: 1024)
+        n = bytes as base.u32
+        this.config_length = n
+        i = 0
+        while i < n {
+            v = this.read!(src: args.src, n: 8)
+            this.asc[i & 1023] = (v & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+    }
+    this.bit_offset = start ~sat+ length
+    return 1
+}
+
+// FFmpeg's decode_audio_specific_config_gb on a configuration from start:
+// the object types that its decoder reads as general audio. 0 on failure.
+pri func latm_mux.parse_config!(src: roslice base.u8, start: base.u64) base.u32 {
+    var aot : base.u32
+    var rate_index : base.u32
+    var channel_config : base.u32
+    var v : base.u32
+    var w : base.u32
+    var extension : base.u32
+    var ext_rate : base.u32
+
+    aot = this.read_object_type!(src: args.src)
+    rate_index = this.read!(src: args.src, n: 4)
+    if rate_index == 15 {
+        v = this.read!(src: args.src, n: 24)
+    }
+    channel_config = this.read!(src: args.src, n: 4)
+    if channel_config >= 15 {
+        return 0
+    }
+    extension = 0
+    if aot == 29 {
+        // FFmpeg's check for the W6132 draft MP3 on MP4 signalling.
+        v = this.peek!(src: args.src, n: 9)
+        if (((v >> 6) & 3) <> 0) and ((v & 0x3F) == 0) {
+            extension = 0
+        } else {
+            extension = 1
+        }
+    } else if aot == 5 {
+        extension = 1
+    }
+    if extension <> 0 {
+        ext_rate = this.read!(src: args.src, n: 4)
+        if ext_rate == 15 {
+            v = this.read!(src: args.src, n: 24)
+        }
+        aot = this.read_object_type!(src: args.src)
+        if aot == 22 {
+            v = this.read!(src: args.src, n: 4)
+        }
+    }
+    if rate_index > 12 {
+        return 0
+    }
+    if (aot == 23) and ((rate_index < 3) or (rate_index > 7)) {
+        return 0
+    }
+    if not ((aot >= 1) and (aot <= 4)) and (aot <> 17) and (aot <> 23) {
+        // Not read as general audio here (FFmpeg's decoder supports ELD
+        // and USAC, which the viewer does not decode).
+        return 0
+    }
+    // GASpecificConfig.
+    v = this.read!(src: args.src, n: 1)  // frameLengthFlag
+    v = this.read!(src: args.src, n: 1)  // dependsOnCoreCoder
+    if v <> 0 {
+        v = this.read!(src: args.src, n: 14)
+    }
+    w = this.read!(src: args.src, n: 1)  // extensionFlag
+    if channel_config == 0 {
+        v = this.read!(src: args.src, n: 4)  // element_instance_tag
+        v = this.pce!(src: args.src, start: args.start)
+        if v == 0 {
+            return 0
+        }
+    } else if (channel_config >= 8) and (channel_config <= 10) {
+        return 0
+    }
+    if w <> 0 {
+        if (aot == 17) or (aot == 23) {
+            v = this.read!(src: args.src, n: 3)
+            if v <> 0 {
+                return 0
+            }
+        }
+        v = this.read!(src: args.src, n: 1)  // extensionFlag3
+    }
+    if (aot == 17) or (aot == 23) {
+        v = this.read!(src: args.src, n: 2)  // epConfig
+        if v <> 0 {
+            return 0
+        }
+    }
+    // A sync extension, which FFmpeg reads within a configuration of stated
+    // length, does not change the values here.
+    this.p_rate_index = rate_index
+    this.p_channel_config = channel_config
+    this.p_object_type = aot
+    return 1
+}
+
+// FFmpeg's decode_pce after the element_instance_tag, with its byte
+// alignment relative to the configuration's start.
+pri func latm_mux.pce!(src: roslice base.u8, start: base.u64) base.u32 {
+    var v : base.u32
+    var front : base.u32[..= 15]
+    var side : base.u32[..= 15]
+    var back : base.u32[..= 15]
+    var lfe : base.u32[..= 3]
+    var assoc : base.u32[..= 7]
+    var cc : base.u32[..= 15]
+    var need : base.u64
+    var comment : base.u64
+
+    v = this.read!(src: args.src, n: 6)  // object_type, sampling_frequency_index
+    v = this.read!(src: args.src, n: 4)
+    front = v & 15
+    v = this.read!(src: args.src, n: 4)
+    side = v & 15
+    v = this.read!(src: args.src, n: 4)
+    back = v & 15
+    v = this.read!(src: args.src, n: 2)
+    lfe = v & 3
+    v = this.read!(src: args.src, n: 3)
+    assoc = v & 7
+    v = this.read!(src: args.src, n: 4)
+    cc = v & 15
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {
+        v = this.read!(src: args.src, n: 4)
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {
+        v = this.read!(src: args.src, n: 4)
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {
+        v = this.read!(src: args.src, n: 3)
+    }
+    need = (((front + side + back + cc) as base.u64) * 5) + (((lfe + assoc + cc) as base.u64) * 4)
+    if (this.bit_offset ~sat+ need) > this.limit {
+        return 0
+    }
+    this.bit_offset ~sat+= (((front + side + back + cc) as base.u64) * 5) +
+            (((lfe + assoc) as base.u64) * 4)
+    // relative_align_get_bits.
+    while ((this.bit_offset ~mod- args.start) & 7) <> 0 {
+        this.bit_offset ~sat+= 1
+    }
+    v = this.read!(src: args.src, n: 8)
+    comment = (v as base.u64) * 8
+    if (this.bit_offset ~sat+ comment) > this.limit {
+        return 0
+    }
+    this.bit_offset ~sat+= comment
+    return 1
+}
+
+pri func latm_mux.read_object_type!(src: roslice base.u8) base.u32 {
+    var aot : base.u32
+    var v : base.u32
+
+    aot = this.read!(src: args.src, n: 5)
+    if aot == 31 {
+        v = this.read!(src: args.src, n: 6)
+        aot = 32 + (v & 63)
+    }
+    return aot
+}
+
+// LatmGetValue: 1 to 4 bytes.
+pri func latm_mux.latm_value!(src: roslice base.u8) base.u64 {
+    var bytes : base.u32
+    var value : base.u64
+    var v : base.u32
+
+    bytes = this.read!(src: args.src, n: 2)
+    while bytes < 4 {
+        v = this.read!(src: args.src, n: 8)
+        value = ((value & 0xFF_FFFF) << 8) | ((v & 0xFF) as base.u64)
+        if bytes == 0 {
+            break
+        }
+        bytes -= 1
+    }
+    return value
+}
+
+// PayloadLengthInfo as FFmpeg's read_payload_length_info reads it, in
+// bytes, or all ones when the frame ends first.
+pri func latm_mux.payload_length!(src: roslice base.u8) base.u64 {
+    var length : base.u64
+    var v : base.u32
+
+    if this.frame_length_type == 0 {
+        while true {
+            if (this.bit_offset ~sat+ 8) > this.limit {
+                return 0xFFFF_FFFF_FFFF_FFFF
+            }
+            v = this.read!(src: args.src, n: 8)
+            length ~sat+= (v & 0xFF) as base.u64
+            if v <> 255 {
+                break
+            }
+        }
+        return length
+    } else if this.frame_length_type == 1 {
+        return this.frame_length as base.u64
+    } else if (this.frame_length_type == 3) or (this.frame_length_type == 5) or
+            (this.frame_length_type == 7) {
+        v = this.read!(src: args.src, n: 2)
+    }
+    return 0
+}
+
+// The next n bits without consuming them.
+pri func latm_mux.peek!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var offset : base.u64
+    var v : base.u32
+
+    offset = this.bit_offset
+    v = this.read!(src: args.src, n: args.n)
+    this.bit_offset = offset
+    return v
+}
+
+// The next n bits; zeros past the limit, as FFmpeg's padded reader gives.
+pri func latm_mux.read!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var i : base.u32
+    var value : base.u32
+    var offset : base.u64
+    var shift : base.u32[..= 7]
+    var bit : base.u32
+
+    while i < args.n {
+        offset = this.bit_offset >> 3
+        bit = 0
+        if (this.bit_offset < this.limit) and (offset < args.src.length()) {
+            shift = ((this.bit_offset & 7) as base.u32) ^ 7
+            bit = ((args.src[offset] as base.u32) >> shift) & 1
+        }
+        value = ((value & 0x7F_FFFF) << 1) | bit
+        this.bit_offset ~sat+= 1
+        i ~sat+= 1
+    }
+    return value
+}
+
+// FFmpeg's loas_probe score for a probe buffer: 51 when it starts with
+// three chained LOAS frames, 50 for more than 100 elsewhere, 25 for three.
+pub func latm_mux.probe_score(src: roslice base.u8) base.u32 {
+    var end : base.u64
+    var buf : base.u64
+    var buf2 : base.u64
+    var frames : base.u32
+    var first_frames : base.u32
+    var max_frames : base.u32
+    var size : base.u64
+    var s : roslice base.u8
+    var header : base.u32
+
+    if args.src.length() < 4 {
+        return 0
+    }
+    end = args.src.length() - 3
+    while buf < end {
+        buf2 = buf
+        frames = 0
+        while buf2 < end {
+            if buf2 > args.src.length() {
+                break
+            }
+            s = args.src[buf2 ..]
+            if s.length() < 3 {
+                break
+            }
+            header = s.peek_u24be_as_u32()
+            if (header >> 13) <> 0x2B7 {
+                break
+            }
+            size = ((header & 0x1FFF) as base.u64) + 3
+            if size < 7 {
+                break
+            }
+            size = size.min(no_more_than: end ~sat- buf2)
+            buf2 ~sat+= size
+            frames ~sat+= 1
+        }
+        max_frames = max_frames.max(no_less_than: frames)
+        if buf == 0 {
+            first_frames = frames
+        }
+        if buf2 >= 0xFFFF_FFFF_FFFF {
+            break
+        }
+        buf = buf2 + 1
+    }
+    if first_frames >= 3 {
+        return 51
+    } else if max_frames > 100 {
+        return 50
+    } else if max_frames >= 3 {
+        return 25
+    }
+    return 0
+}

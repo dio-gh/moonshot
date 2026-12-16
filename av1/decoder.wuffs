@@ -1,0 +1,234 @@
+// One complete, independently coded AV1 frame in a low-overhead OBU stream.
+
+pub status "#short AV1 output buffer"
+
+// AV1 tile_info() permits up to 64 rows and 64 columns. Ordinary
+// levels impose narrower budgets, but level 31 can use the full grid.
+// The worker mask is smaller. Larger grids use serial reconstruction.
+pri const MAX_TILE_COUNT : base.u32 = 4096
+pri const MAX_TILE_INDEX : base.u32 = MAX_TILE_COUNT - 1
+
+pub struct decoder?(
+    tiles_parsed : base.u32[..= MAX_TILE_COUNT],
+    retain_entropy : base.bool,
+    packet_bounded : base.bool,
+    intra_only : base.bool,
+) + (
+    obu : obu_reader,
+    sequence : sequence_header,
+    frame : frame_header,
+    tile : tile_decoder,
+    filters : intra_filters,
+    color_layout : color_frame_layout,
+    tile_offsets : array[MAX_TILE_COUNT] base.u32,
+    tile_sizes : array[MAX_TILE_COUNT] base.u32,
+    saved_entropy : array[ENTROPY_CONTEXT_BYTES] base.u8,
+)
+
+pub func decoder.width() base.u32 {
+    return this.frame.output_width()
+}
+
+pub func decoder.height() base.u32 {
+    return this.frame.height
+}
+
+// Whether the decoded intra picture is displayed at its coded position.
+pub func decoder.shown() base.u32 {
+    if this.frame.is_shown {
+        return 1
+    }
+    return 0
+}
+
+// Whether the intra picture may later be displayed from a reference slot.
+pub func decoder.showable() base.u32 {
+    if this.frame.is_showable {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.bit_depth() base.u32 {
+    return this.sequence.bit_depth
+}
+
+pub func decoder.subsampling_x() base.u32 {
+    return this.sequence.sub_x
+}
+
+pub func decoder.subsampling_y() base.u32 {
+    return this.sequence.sub_y
+}
+
+pub func decoder.monochrome() base.u32 {
+    return this.sequence.monochrome
+}
+
+pub func decoder.reduced_still_picture() base.u32 {
+    return this.sequence.reduced
+}
+
+pub func decoder.base_q() base.u32 {
+    return this.frame.base_q
+}
+
+pub func decoder.delta_q_present() base.u32 {
+    if this.frame.delta_q_present {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.delta_q_resolution() base.u32 {
+    return this.frame.delta_q_resolution
+}
+
+pub func decoder.tile_offset() base.u32 {
+    return this.tile_offset_at(index: 0)
+}
+
+pub func decoder.tile_size() base.u32 {
+    return this.tile_size_at(index: 0)
+}
+
+pub func decoder.tile_cols() base.u32 {
+    return this.frame.tile_cols
+}
+
+pub func decoder.tile_rows() base.u32 {
+    return this.frame.tile_rows
+}
+
+pub func decoder.tile_offset_at(index: base.u32) base.u32 {
+    if (args.index >= this.tiles_parsed) or (args.index >= MAX_TILE_COUNT) {
+        return 0
+    }
+    return this.tile_offsets[args.index]
+}
+
+pub func decoder.tile_size_at(index: base.u32) base.u32 {
+    if (args.index >= this.tiles_parsed) or (args.index >= MAX_TILE_COUNT) {
+        return 0
+    }
+    return this.tile_sizes[args.index]
+}
+
+// Inspect the sequence and frame headers and locate each coded tile in
+// raster order. The getters apply after success.
+pub func decoder.parse!(src: roslice base.u8) base.status {
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+    var tile_start : base.u64
+    var header_bytes : base.u64
+    var payload : roslice base.u8
+    var header : roslice base.u8
+    var header_layer : base.u32
+    var have_sequence : base.bool
+    var have_header : base.bool
+    var have_delimiter : base.bool
+
+    this.tiles_parsed = 0
+    this.obu.packet_bounded = this.packet_bounded
+    this.obu.end = 0
+    if args.src.length() > 0xFFFF_FFFF {
+        return "#unsupported AV1 feature"
+    }
+
+    while this.obu.end < args.src.length() {
+        status = this.obu.next!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        start = this.obu.start
+        end = this.obu.end
+        if (start > end) or (end > args.src.length()) {
+            return "#bad AV1 bitstream"
+        }
+        payload = args.src[start .. end]
+
+        if not this.sequence.valid_extension(kind: this.obu.kind, present: this.obu.has_extension,
+                configured: have_sequence) {
+            return "#bad AV1 bitstream"
+        }
+        if (this.sequence.requested <> 0) and have_header and
+                ((this.obu.kind == 4) or (this.obu.kind == 7)) and (this.obu.extension <> header_layer) {
+            return "#bad AV1 bitstream"
+        }
+        if have_sequence and (this.obu.kind > 2) and
+                (not this.sequence.contains_layer(extension: this.obu.extension)) {
+            if this.sequence.selected == 0 {
+                return "#bad AV1 bitstream"
+            }
+            continue
+        }
+        if this.obu.kind == 1 {  // OBU_SEQUENCE_HEADER
+            if have_sequence or have_header {
+                return "#unsupported AV1 feature"
+            }
+            status = this.sequence.parse!(src: payload)
+            if not status.is_ok() {
+                return status
+            }
+            have_sequence = true
+        } else if this.obu.kind == 2 {  // OBU_TEMPORAL_DELIMITER
+            if start <> end {
+                return "#bad AV1 bitstream"
+            }
+            if have_delimiter or have_sequence {
+                return "#unsupported AV1 feature"
+            }
+            have_delimiter = true
+        } else if (this.obu.kind == 3) or (this.obu.kind == 6) {  // OBU_FRAME_HEADER or OBU_FRAME
+            if not have_sequence {
+                return "#bad AV1 bitstream"
+            }
+            if have_header {
+                return "#unsupported AV1 feature"
+            }
+            status = this.parse_frame!(src: payload, combined: this.obu.kind == 6)
+            if not status.is_ok() {
+                return status
+            }
+            have_header = true
+            header_layer = this.obu.extension
+            header = payload
+            header_bytes = this.frame.bits.position >> 3
+            if this.obu.kind == 6 {
+                tile_start = start ~sat+ header_bytes
+                if tile_start >= end {
+                    return "#bad AV1 bitstream"
+                }
+                status = this.parse_tile_group!(src: args.src[tile_start .. end],
+                        position: tile_start, combined: true)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+        } else if this.obu.kind == 4 {  // OBU_TILE_GROUP
+            if not have_header or (start == end) {
+                return "#bad AV1 bitstream"
+            }
+            status = this.parse_tile_group!(src: payload, position: start, combined: false)
+            if not status.is_ok() {
+                return status
+            }
+        } else if this.obu.kind == 7 {  // OBU_REDUNDANT_FRAME_HEADER
+            if not have_header {
+                return "#bad AV1 bitstream"
+            }
+            status = this.check_header_copy(header: header, copy: payload, bytes: header_bytes)
+            if not status.is_ok() {
+                return status
+            }
+        } else if this.obu.kind == 8 {  // Tile list.
+            return "#unsupported AV1 feature"
+        }
+        // Metadata, padding and reserved OBUs can be skipped via their sizes.
+    }
+    if (this.tiles_parsed == 0) or (this.tiles_parsed <> (this.frame.tile_cols * this.frame.tile_rows)) {
+        return "#truncated AV1 bitstream"
+    }
+    return ok
+}

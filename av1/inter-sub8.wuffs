@@ -1,0 +1,275 @@
+// AV1 inter prediction for blocks with a four-pixel luma axis.
+// The chroma owner combines independent predictors only when its whole
+// footprint is inter. Otherwise the owner's predictor covers the footprint.
+
+pri func tile_decoder.predict_inter_sub8!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        ref: base.u32[1 ..= 7], row: base.i32, col: base.i32,
+        filter_x: base.u32[..= 3], filter_y: base.u32[..= 3]) base.status {
+    var status        : base.status
+    var chroma_x      : base.u32[..= 1023]
+    var chroma_y      : base.u32[..= 4095]
+    var width         : base.u32[..= 16]
+    var height        : base.u32[..= 16]
+    var columns       : base.u32[..= 2]
+    var rows          : base.u32[..= 2]
+    var ix            : base.u32[..= 2]
+    var iy            : base.u32[..= 2]
+    var x             : base.u32[..= 1024]
+    var y             : base.u32[..= 4096]
+    var cell          : base.u64
+    var split_chroma  : base.bool
+    var neighbor_ref  : base.u32[..= 7]
+    var next_ref      : base.u32[..= 7]
+    var next_row      : base.i32
+    var next_col      : base.i32
+    var next_filter_x : base.u32[..= 3]
+    var next_filter_y : base.u32[..= 3]
+    var chroma_width  : base.u32[..= 16]
+    var chroma_height : base.u32[..= 16]
+    var merged_width  : base.u32[..= 16]
+    var merged_height : base.u32[..= 16]
+
+    if ((args.w <> 0) and (args.h <> 0)) or (args.w > 2) or (args.h > 2) or
+            (args.x >= this.cols) or (args.y >= this.rows) {
+        return "#bad AV1 bitstream"
+    }
+    width = (4 as base.u32) << args.w
+    height = (4 as base.u32) << args.h
+    status = this.predict_inter_sub8_region!(references: args.references, work: args.work,
+            x: args.x, y: args.y, width: width, height: height, chroma: false,
+            ref: args.ref, row: args.row, col: args.col, filter_x: args.filter_x, filter_y: args.filter_y)
+    if not status.is_ok() {
+        return status
+    }
+    if not this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h) {
+        return ok
+    }
+
+    chroma_x = args.x
+    chroma_y = args.y
+    columns = 1
+    rows = 1
+    if (args.w == 0) and (this.lossy.sub_x <> 0) {
+        chroma_x ~sat-= 1
+        columns = 2
+    }
+    if (args.h == 0) and (this.lossy.sub_y <> 0) {
+        chroma_y ~sat-= 1
+        rows = 2
+    }
+    chroma_width = width >> this.lossy.sub_x
+    chroma_height = height >> this.lossy.sub_y
+    split_chroma = true
+    // Chroma ownership puts the current leaf at the last position.
+    // Its motion is not yet in the spatial neighbor map.
+    while (iy < 2) and (iy < rows) {
+        ix = 0
+        while (ix < 2) and (ix < columns),
+                inv iy < 2, {
+            x = chroma_x + ix
+            y = chroma_y + iy
+            if (x <> args.x) or (y <> args.y) {
+                cell = this.mv_candidates.cell(x: x, y: y)
+                if cell == 0 {
+                    return "#bad AV1 bitstream"
+                }
+                if this.mv_candidates.cell_ref0(cell: cell) == 0 {
+                    split_chroma = false
+                }
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+
+    if not split_chroma {
+        merged_width = chroma_width.max(no_less_than: 4)
+        merged_height = chroma_height.max(no_less_than: 4)
+        status = this.predict_inter_sub8_region!(references: args.references, work: args.work,
+                x: chroma_x, y: chroma_y, width: merged_width, height: merged_height, chroma: true,
+                ref: args.ref, row: args.row, col: args.col, filter_x: args.filter_x, filter_y: args.filter_y)
+        return status
+    }
+    iy = 0
+    while (iy < 2) and (iy < rows) {
+        ix = 0
+        while (ix < 2) and (ix < columns),
+                inv iy < 2, {
+            x = chroma_x + ix
+            y = chroma_y + iy
+            next_ref = args.ref
+            next_row = args.row
+            next_col = args.col
+            next_filter_x = args.filter_x
+            next_filter_y = args.filter_y
+            if (x <> args.x) or (y <> args.y) {
+                cell = this.mv_candidates.cell(x: x, y: y)
+                neighbor_ref = this.mv_candidates.cell_ref0(cell: cell)
+                if neighbor_ref == 0 {
+                    return "#bad AV1 bitstream"
+                }
+                next_ref = neighbor_ref
+                next_row = this.mv_candidates.cell_row(cell: cell)
+                next_col = this.mv_candidates.cell_col(cell: cell)
+                next_filter_x = this.mv_candidates.cell_filter_x(cell: cell)
+                next_filter_y = this.mv_candidates.cell_filter_y(cell: cell)
+            }
+            status = this.predict_inter_sub8_region!(references: args.references, work: args.work,
+                    x: x, y: y, width: chroma_width, height: chroma_height, chroma: true, ref: next_ref.max(no_less_than: 1),
+                    row: next_row, col: next_col, filter_x: next_filter_x, filter_y: next_filter_y)
+            if not status.is_ok() {
+                return status
+            }
+            ix += 1
+        }
+        iy += 1
+    }
+    return ok
+}
+
+// Coordinates x/y are tile-local luma MI. Width/height are samples in
+// the destination plane. A chroma call writes both U and V.
+pri func tile_decoder.predict_inter_sub8_region!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1024], y: base.u32[..= 4096], width: base.u32[..= 16],
+        height: base.u32[..= 16], chroma: base.bool, ref: base.u32[1 ..= 7],
+        row: base.i32, col: base.i32, filter_x: base.u32[..= 3], filter_y: base.u32[..= 3]) base.status {
+    var status         : base.status
+    var plane          : base.u32[..= 3]
+    var last_plane     : base.u32[..= 3]
+    var shift          : base.u32[..= 1]
+    var x              : base.u32
+    var y              : base.u32
+    var sub_x          : base.u32[..= 1]
+    var sub_y          : base.u32[..= 1]
+    var src_x          : base.i64
+    var src_y          : base.i64
+    var src_x_q4       : base.i32
+    var src_y_q4       : base.i32
+    var src_width      : base.u32
+    var src_height     : base.u32
+    var source         : base.u64
+    var source_end     : base.u64
+    var source_size    : base.u64
+    var plane_origin   : base.u64
+    var target         : base.u64
+    var stride         : base.u32
+    var visible_width  : base.u32[..= 16]
+    var visible_height : base.u32[..= 16]
+
+    var reference_w : base.u32[..= 65536]
+    var reference_h : base.u32[..= 65536]
+
+    source = this.general_inter.refs[args.ref - 1]
+    reference_w = this.general_inter.frame_width
+    reference_h = this.general_inter.frame_height
+    if this.general_inter.scaled_refs <> 0 {
+        this.general_inter.select_scale!(ref: args.ref)
+        if this.general_inter.predictor.horizontal_scale <> 0 {
+            reference_w = this.general_inter.scaled_widths[args.ref - 1].min(no_more_than: 32768)
+            reference_h = this.general_inter.scaled_heights[args.ref - 1].min(no_more_than: 16384)
+        }
+    }
+    shift = this.lossy.byte_shift
+    if args.chroma {
+        sub_x = this.lossy.sub_x
+        sub_y = this.lossy.sub_y
+    }
+    src_width = (reference_w + sub_x) >> sub_x
+    src_height = (reference_h + sub_y) >> sub_y
+    source_size = ((src_width as base.u64) * (src_height as base.u64)) ~mod<< shift
+    stride = this.lossy.work_stride >> sub_x
+    x = ((this.lossy.tile_col ~sat+ args.x) ~mod<< 2) >> sub_x
+    y = ((this.lossy.tile_row ~sat+ args.y) ~mod<< 2) >> sub_y
+    src_x = ((x as base.i64) * 16) + ((args.col as base.i64) * (((2 as base.u32) >> sub_x) as base.i64))
+    src_y = ((y as base.i64) * 16) + ((args.row as base.i64) * (((2 as base.u32) >> sub_y) as base.i64))
+    if (src_x < -0x20_0000) or (src_x > 0x20_0000) or (src_y < -0x20_0000) or (src_y > 0x20_0000) {
+        return "#bad AV1 bitstream"
+    }
+    src_x_q4 = src_x as base.i32
+    src_y_q4 = src_y as base.i32
+    visible_width = args.width.min(no_more_than: (this.cols ~sat- args.x) << (2 ~sat- sub_x))
+    visible_height = args.height.min(no_more_than: (this.rows ~sat- args.y) << (2 ~sat- sub_y))
+    if (visible_width == 0) or (visible_height == 0) {
+        return "#bad AV1 bitstream"
+    }
+    last_plane = 1
+    if args.chroma {
+        plane = 1
+        last_plane = 3
+        source ~sat+= (((reference_w as base.u64) *
+                (reference_h as base.u64)) ~mod<< shift)
+        plane_origin = this.lossy.luma_work_size
+    }
+    while (plane < 3) and (plane < last_plane) {
+        source_end = source ~sat+ source_size
+        target = (plane_origin ~sat+ (((y as base.u64) * (stride as base.u64)) ~sat+ (x as base.u64))) ~mod<< shift
+        if (source > source_end) or (source_end > args.references.length()) or (target > args.work.length()) {
+            return base."#bad argument"
+        }
+        status = this.predict_inter_sub8_pixels!(src: args.references[source .. source_end],
+                src_width: src_width, src_height: src_height, src_stride: src_width ~mod<< shift,
+                src_x_q4: src_x_q4, src_y_q4: src_y_q4, dst: args.work[target ..],
+                dst_stride: stride ~mod<< shift, width: args.width, height: args.height,
+                visible_width: visible_width, visible_height: visible_height,
+                filter_x: args.filter_x, filter_y: args.filter_y)
+        if not status.is_ok() {
+            return status
+        }
+        plane_origin ~sat+= this.lossy.luma_work_size >> (this.lossy.sub_x + this.lossy.sub_y)
+        source = source_end
+        plane += 1
+    }
+    return ok
+}
+
+// At the frame edge a clipped footprint can be smaller than the block
+// that selects the interpolation kernels. Predict that block at nominal
+// size and copy its visible portion.
+pri func tile_decoder.predict_inter_sub8_pixels!(src: roslice base.u8,
+        src_width: base.u32, src_height: base.u32, src_stride: base.u32, src_x_q4: base.i32,
+        src_y_q4: base.i32, dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32[..= 16], height: base.u32[..= 16], visible_width: base.u32[..= 16],
+        visible_height: base.u32[..= 16], filter_x: base.u32[..= 3],
+        filter_y: base.u32[..= 3]) base.status {
+    var status     : base.status
+    var clipped    : array[128] base.u8
+    var pitch      : base.u32[..= 32]
+    var row        : base.u32[..= 16]
+    var row_bytes  : base.u32[..= 32]
+    var source     : base.u32[..= 512]
+    var source_end : base.u32[..= 544]
+    var target     : base.u64
+    var target_end : base.u64
+
+    if (args.visible_width == args.width) and (args.visible_height == args.height) {
+        status = this.general_inter.predictor.predict!(src: args.src, src_width: args.src_width,
+                src_height: args.src_height, src_stride: args.src_stride, src_x_q4: args.src_x_q4,
+                src_y_q4: args.src_y_q4, dst: args.dst, dst_stride: args.dst_stride,
+                width: args.width, height: args.height, filter_x: args.filter_x,
+                filter_y: args.filter_y, bit_depth: this.lossy.bit_depth())
+        return status
+    }
+    pitch = args.width << this.lossy.byte_shift
+    row_bytes = args.visible_width << this.lossy.byte_shift
+    status = this.general_inter.predictor.predict!(src: args.src, src_width: args.src_width,
+            src_height: args.src_height, src_stride: args.src_stride, src_x_q4: args.src_x_q4,
+            src_y_q4: args.src_y_q4, dst: clipped[..], dst_stride: pitch,
+            width: args.width, height: args.height, filter_x: args.filter_x,
+            filter_y: args.filter_y, bit_depth: this.lossy.bit_depth())
+    if not status.is_ok() {
+        return status
+    }
+    while (row < 16) and (row < args.visible_height) {
+        source = row * pitch
+        source_end = source + row_bytes
+        target = (row as base.u64) * (args.dst_stride as base.u64)
+        target_end = target + (row_bytes as base.u64)
+        if (source > source_end) or (source_end > 128) or (target > target_end) or (target_end > args.dst.length()) {
+            return base."#bad argument"
+        }
+        args.dst[target .. target_end].copy_from_slice!(s: clipped[source .. source_end])
+        row += 1
+    }
+    return ok
+}

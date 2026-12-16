@@ -1,0 +1,324 @@
+// Fixed-point CELT autocorrelation and LPC analysis for loss concealment.
+// Based on libopus 1.6.1 celt/celt_lpc.c and celt/mathops.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pub struct celt_plc_lpc?(
+        math : base.utility,
+) + (
+        samples : array[1024] base.u32,
+        corr    : array[25] base.u32,
+        coeff   : array[24] base.u32,
+)
+
+pri func celt_plc_lpc.signed16(bits: base.u32) base.u32 {
+    return this.math.sign_extend_rshift_u32(a: args.bits ~mod<< 16, n: 16)
+}
+
+pri func celt_plc_lpc.signed64(bits: base.u32) base.u64 {
+    return this.math.sign_extend_rshift_u64(a: (args.bits as base.u64) << 32, n: 32)
+}
+
+pri func celt_plc_lpc.mul_shift(a: base.u32, b: base.u32, shift: base.u32[..= 31]) base.u32 {
+    var product : base.u64
+    product = this.signed64(bits: args.a) ~mod* this.signed64(bits: args.b)
+    return ((product >> args.shift) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func celt_plc_lpc.round_shift(value: base.u32, shift: base.u32[..= 31]) base.u32 {
+    var bias : base.u32
+    bias = ((1 as base.u32) << args.shift) >> 1
+    return this.math.sign_extend_rshift_u32(a: args.value ~mod+ bias, n: args.shift)
+}
+
+pri func celt_plc_lpc.abs_bits(value: base.u32) base.u32 {
+    if (args.value >> 31) <> 0 {
+        return (0 as base.u32) ~mod- args.value
+    }
+    return args.value
+}
+
+pri func celt_plc_lpc.log2_floor(value: base.u32) base.u32[..= 31] {
+    var value : base.u32
+    var bits  : base.u32[..= 31]
+    value = args.value
+    if value >= 0x1_0000 {
+        bits |= 16
+        value >>= 16
+    }
+    if value >= 0x100 {
+        bits |= 8
+        value >>= 8
+    }
+    if value >= 16 {
+        bits |= 4
+        value >>= 4
+    }
+    if value >= 4 {
+        bits |= 2
+        value >>= 2
+    }
+    if value >= 2 {
+        bits |= 1
+    }
+    return bits
+}
+
+pri func celt_plc_lpc.reciprocal(value: base.u32) base.u32 {
+    var scale : base.u32[..= 31]
+    var n     : base.u32
+    var r     : base.u32
+    var term  : base.u32
+    scale = this.log2_floor(value: args.value)
+    if scale <= 15 {
+        n = args.value ~mod<< (15 - scale)
+    } else {
+        n = args.value >> (scale - 15)
+    }
+    n ~mod-= 32768
+    r = 30840 ~mod+ this.mul_shift(a: 0xFFFF_C3C4, b: n, shift: 15)
+    term = (this.mul_shift(a: r, b: n, shift: 15) ~mod+ r) ~mod- 32768
+    r ~mod-= this.mul_shift(a: r, b: term, shift: 15)
+    term = (this.mul_shift(a: r, b: n, shift: 15) ~mod+ r) ~mod- 32768
+    r ~mod-= (1 ~mod+ this.mul_shift(a: r, b: term, shift: 15))
+    if scale <= 16 {
+        return r ~mod<< (16 - scale)
+    }
+    return this.math.sign_extend_rshift_u32(a: r, n: scale - 16)
+}
+
+pri func celt_plc_lpc.fraction(numerator: base.u32, denominator: base.u32) base.u32 {
+    var a      : base.u32
+    var b      : base.u32
+    var scale  : base.u32[..= 31]
+    var shift  : base.u32[..= 29]
+    var rcp    : base.u32
+    var result : base.u32
+    var remain : base.u32
+    if (args.denominator == 0) or (args.denominator >= 0x8000_0000) {
+        return 0
+    }
+    scale = this.log2_floor(value: args.denominator)
+    a = args.numerator
+    b = args.denominator
+    if scale < 29 {
+        shift = 29 - scale
+        a ~mod<<= shift
+        b ~mod<<= shift
+    } else if scale > 29 {
+        a = this.math.sign_extend_rshift_u32(a: a, n: scale - 29)
+        b >>= (scale - 29)
+    }
+    rcp = this.round_shift(value: b, shift: 16)
+    rcp = this.signed16(bits: this.round_shift(value: this.reciprocal(value: rcp), shift: 3))
+    result = this.mul_shift(a: rcp, b: a, shift: 15)
+    remain = this.round_shift(value: a, shift: 2) ~mod- this.mul_shift(a: result, b: b, shift: 31)
+    result ~mod+= (this.mul_shift(a: rcp, b: remain, shift: 15) ~mod<< 2)
+    if (result ^ 0x8000_0000) >= 0xA000_0000 {
+        return 0x7FFF_FFFF
+    }
+    if (result ^ 0x8000_0000) <= 0x6000_0000 {
+        return 0x8000_0001
+    }
+    return result ~mod<< 2
+}
+
+// Analyse signed 16-bit samples. The optional CELT overlap window applies
+// at both ends. The coefficients returned by coefficient() are signed Q12.
+pub func celt_plc_lpc.analyse!(signal: nptr array[1024] base.u16, length: base.u32,
+        window: base.bool, order: base.u32) base.status {
+    if (args.signal == nullptr) or (args.order == 0) or (args.order > 24) or
+            (args.length <= args.order) or (args.length > 1024) or (args.window and (args.length < 240)) {
+        return base."#bad argument"
+    }
+    this.autocorrelate!(signal: args.signal, length: args.length, window: args.window, order: args.order)
+    this.solve!(order: args.order)
+    return ok
+}
+
+pri func celt_plc_lpc.autocorrelate!(signal: nptr array[1024] base.u16, length: base.u32[..= 1024],
+        window: base.bool, order: base.u32[..= 24]) {
+    var i        : base.u32
+    var k        : base.u32
+    var w        : base.u32
+    var x        : base.u32
+    var j        : base.u32
+    var sum      : base.u32
+    var log_size : base.u32[..= 31]
+    var shift    : base.u32[..= 31]
+    var lag      : base.u32
+    var adjust   : base.u32[..= 28]
+    if args.signal == nullptr {
+        return nothing
+    }
+    log_size = this.log2_floor(value: args.length + (args.length >> 4))
+    sum = 1 + (args.length << 7)
+    while (i < args.length) and (i < 1024),
+            inv args.signal <> nullptr, {
+        x = this.signed16(bits: args.signal[i] as base.u32)
+        j = i.min(no_more_than: (args.length ~sat- 1) ~sat- i)
+        if args.window and (j < 120) {
+            w = CELT_MDCT_WINDOW[j] as base.u32
+            x = this.math.sign_extend_rshift_u32(a: x ~mod* w, n: 15)
+        }
+        this.samples[i] = x
+        sum ~mod+= ((x ~mod* x) >> log_size)
+        i += 1
+    }
+    sum ~mod+= (sum >> 7)
+    shift = ((this.log2_floor(value: sum) + log_size) ~sat- 29) >> 1
+    if shift <> 0 {
+        i = 0
+        while (i < args.length) and (i < 1024),
+                inv shift <= 31, {
+            this.samples[i] = this.round_shift(value: this.samples[i], shift: shift)
+            i += 1
+        }
+    }
+    while (lag <= args.order) and (lag < 25) {
+        i = lag
+        sum = 0
+        while (i < args.length) and (i < 1024),
+                inv lag < 25, {
+            k = i ~sat- lag
+            k = k.min(no_more_than: 1023)
+            sum ~mod+= (this.samples[i] ~mod* this.samples[k])
+            i += 1
+        }
+        this.corr[lag] = sum
+        lag = lag.min(no_more_than: 24) + 1
+    }
+    if shift == 0 {
+        this.corr[0] ~mod+= 1
+    }
+    lag = 0
+    if this.corr[0] < 0x1000_0000 {
+        adjust = 28 ~sat- this.log2_floor(value: this.corr[0])
+        while (lag <= args.order) and (lag < 25) {
+            this.corr[lag] ~mod<<= adjust
+            lag += 1
+        }
+    } else if this.corr[0] >= 0x2000_0000 {
+        adjust = 1
+        if this.corr[0] >= 0x4000_0000 {
+            adjust = 2
+        }
+        while (lag <= args.order) and (lag < 25) {
+            this.corr[lag] = this.math.sign_extend_rshift_u32(a: this.corr[lag], n: adjust)
+            lag += 1
+        }
+    }
+}
+
+pri func celt_plc_lpc.solve!(order: base.u32[..= 24]) {
+    var i          : base.u32
+    var j          : base.u32
+    var k          : base.u32
+    var error      : base.u32
+    var threshold  : base.u32
+    var rr         : base.u32
+    var reflection : base.u32
+    var a          : base.u32
+    var b          : base.u32
+    var corr       : base.u64
+
+    while i < 24 {
+        this.coeff[i] = 0
+        i += 1
+    }
+    error = this.corr[0] ~mod+ (this.corr[0] >> 13)
+    threshold = error >> 10
+    i = 1
+    while (i <= args.order) and (i < 25) {
+        k = 2 * (i * i)
+        this.corr[i] ~mod-= this.mul_shift(a: k, b: this.corr[i], shift: 15)
+        i += 1
+    }
+    i = 0
+    while (i < args.order) and (i < 24) {
+        j = 0
+        corr = 0
+        while (j < i) and (j < 24),
+                inv i < 24, {
+            k = i ~sat- j
+            k = k.min(no_more_than: 24)
+            corr ~mod+= (this.signed64(bits: this.coeff[j]) ~mod* this.signed64(bits: this.corr[k]))
+            j += 1
+        }
+        rr = ((corr >> 31) & 0xFFFF_FFFF) as base.u32
+        rr ~mod+= this.math.sign_extend_rshift_u32(a: this.corr[i + 1], n: 6)
+        reflection = (0 as base.u32) ~mod- this.fraction(numerator: rr ~mod<< 6, denominator: error)
+        this.coeff[i] = this.math.sign_extend_rshift_u32(a: reflection, n: 6)
+        j = 0
+        while (j < ((i + 1) >> 1)) and (j < 24),
+                inv i < 24, {
+            k = (i ~sat- 1) ~sat- j
+            k = k.min(no_more_than: 23)
+            a = this.coeff[j]
+            b = this.coeff[k]
+            this.coeff[j] = a ~mod+ this.mul_shift(a: reflection, b: b, shift: 31)
+            this.coeff[k] = b ~mod+ this.mul_shift(a: reflection, b: a, shift: 31)
+            j += 1
+        }
+        error ~mod-= this.mul_shift(a: this.mul_shift(a: reflection, b: reflection, shift: 31), b: error, shift: 31)
+        if (error <= threshold) or (error >= 0x8000_0000) {
+            break
+        }
+        i += 1
+    }
+    this.fit!(order: args.order)
+}
+
+pri func celt_plc_lpc.fit!(order: base.u32[..= 24]) {
+    var iteration : base.u32
+    var i         : base.u32
+    var largest   : base.u32
+    var peak      : base.u32
+    var magnitude : base.u32
+    var divisor   : base.u32
+    var chirp     : base.u32
+    var step      : base.u32
+    while iteration < 10 {
+        largest = 0
+        i = 0
+        while (i < args.order) and (i < 24) {
+            magnitude = this.abs_bits(value: this.coeff[i])
+            if magnitude > largest {
+                peak = i
+                largest = magnitude
+            }
+            i += 1
+        }
+        largest = (largest ~mod+ 4096) >> 13
+        if largest <= 32767 {
+            return nothing
+        }
+        largest = largest.min(no_more_than: 163838)
+        divisor = (largest ~mod* (peak ~sat+ 1)) >> 2
+        if divisor == 0 {
+            break
+        }
+        chirp = 65470 ~mod- (((largest ~sat- 32767) << 14) / divisor)
+        step = chirp ~mod- 65536
+        i = 0
+        while (i < args.order) and (i < 24) {
+            this.coeff[i] = this.mul_shift(a: chirp, b: this.coeff[i], shift: 16)
+            chirp ~mod+= this.round_shift(value: chirp ~mod* step, shift: 16)
+            i += 1
+        }
+        iteration = iteration.min(no_more_than: 9) + 1
+    }
+    i = 0
+    while i < 24 {
+        this.coeff[i] = 0
+        i += 1
+    }
+    this.coeff[0] = 4096 << 13
+}
+
+pub func celt_plc_lpc.coefficient(index: base.u32) base.u16 {
+    if args.index >= 24 {
+        return 0
+    }
+    return (this.round_shift(value: this.coeff[args.index], shift: 13) & 0xFFFF) as base.u16
+}

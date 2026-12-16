@@ -1,0 +1,623 @@
+// Converts 44.1 kHz PCM to 48 kHz as FFmpeg's libswresample does with its
+// default filter and an integer internal format, which is what
+// `aresample=48000:internal_sample_fmt=s16p` computes from the same signed
+// 16-bit input (see make_resampler_taps.py). Input and output frames hold one
+// or two interleaved signed 16-bit little-endian samples.
+//
+// Frames are counted on two grids that share an origin: input frame n sits at
+// n / 44100 seconds and output frame k at k / 48000 seconds. Output frame k
+// weights input frames floor(147k/160) - 15 through floor(147k/160) + 16 by
+// the 32 taps of phase 147k mod 160, adds 2^14, shifts right by 15 bits
+// (rounding toward negative infinity), and saturates to 16 bits. FFmpeg sums
+// in a signed 32-bit integer, which wraps for some full-scale inputs and can
+// turn a positive peak into -32768. This resampler sums exactly, so it
+// differs from FFmpeg only where FFmpeg's sum wraps.
+//
+// Like FFmpeg, a run that starts at input frame s mirrors its input about its
+// first frame: frame s - m repeats frame s + m. Finishing a run of n frames
+// appends its last r frames in reverse order, where r = (min(n, 31) + 1) / 2,
+// which is 16 for any run of 31 or more frames. An output frame is written
+// once the input covers all of its taps, but no output is written until the
+// run has 33 input frames or finishes. A run that finishes with fewer than 22
+// frames writes no output, also as FFmpeg does. A run of n >= 31 frames thus
+// writes the output frames from ceil(160s/147) up to, but not including,
+// ceil(160(s + n)/147).
+
+pub status "#AAC resampler requires a started run"
+pub status "#invalid AAC resampler input length"
+pub status "#AAC resampler buffer is full"
+pub status "#AAC resampler run is finished"
+
+pub struct resampler_44100_to_48000?(
+        util       : base.utility,
+        channels   : base.u32[..= 2],
+        finished   : base.bool,
+        // Whether output frames may be written: once the run has 33 input
+        // frames, or once it finishes with 22 or more.
+        writable   : base.bool,
+        // The phase, in 160ths of an input frame, and the input frame at or
+        // before the position of the next output frame.
+        phase      : base.u32[..= 159],
+        next_left  : base.u64,
+        next_frame : base.u64,
+        // The run's first input frame, and one past the last input frame
+        // received, including the reflected tail once the run finishes.
+        run_start  : base.u64,
+        end        : base.u64,
+) + (
+        // Input samples, interleaved for two channels, in a ring indexed by
+        // input frame modulo 2048. It also holds the 15 mirrored frames before
+        // the run's start.
+        history : array[4096] base.u16,
+)
+
+// Start a run of one or two channels whose first input frame is at the given
+// position, which must be below 2^56.
+pub func resampler_44100_to_48000.start!(channels: base.u32, position: base.u64) base.status {
+    var position : base.u64[..= 0x00FF_FFFF_FFFF_FFFF]
+    var first    : base.u64
+    var offset   : base.u64
+
+    if (args.channels < 1) or (args.channels > 2) or (args.position > 0x00FF_FFFF_FFFF_FFFF) {
+        return base."#bad argument"
+    }
+    position = args.position & 0x00FF_FFFF_FFFF_FFFF
+    this.history[.. 4096].bulk_memset!(byte_value: 0)
+    first = ((position * 160) + 146) / 147
+    offset = first * 147
+    this.channels = 1
+    if args.channels == 2 {
+        this.channels = 2
+    }
+    this.finished = false
+    this.writable = false
+    this.phase = (offset % 160) as base.u32
+    this.next_left = offset / 160
+    this.next_frame = first
+    this.run_start = position
+    this.end = position
+    return ok
+}
+
+// The output frame, on the 48 kHz grid, that pull writes next.
+pub func resampler_44100_to_48000.next_output_frame() base.u64 {
+    return this.next_frame
+}
+
+// Append whole input frames. At most 2033 input frames may be pending, counted
+// from the position of the next output frame, so pull after each push of up
+// to 1024 frames. On error nothing is appended.
+pub func resampler_44100_to_48000.push!(src: roslice base.u8) base.status {
+    var frame_shift : base.u32[..= 2]
+    var input       : roslice base.u8
+    var position    : base.u64
+    var distance    : base.u64
+    var c           : base.u32
+    var sample      : base.u16
+
+    if (this.channels == 0) or this.finished {
+        return "#AAC resampler requires a started run"
+    }
+    frame_shift = 1
+    if this.channels == 2 {
+        frame_shift = 2
+    }
+    if (args.src.length() & (((1 as base.u64) << frame_shift) - 1)) <> 0 {
+        return "#invalid AAC resampler input length"
+    }
+    if ((this.end ~mod- this.next_left) ~sat+ (args.src.length() >> frame_shift)) > 2033 {
+        return "#AAC resampler buffer is full"
+    }
+    input = args.src
+    position = this.end
+    while input.length() >= 2 {
+        distance = position ~mod- this.run_start
+        c = 0
+        while (c < 2) and (c < this.channels) and (input.length() >= 2) {
+            sample = input.peek_u16le()
+            this.history[((position & 2047) * 2) + (c as base.u64)] = sample
+            if (distance >= 1) and (distance <= 15) {
+                this.history[(((this.run_start ~mod- distance) & 2047) * 2) + (c as base.u64)] = sample
+            }
+            input = input[2 ..]
+            c += 1
+        }
+        position ~mod+= 1
+    }
+    this.end = position
+    if (this.end ~mod- this.run_start) >= 33 {
+        this.writable = true
+    }
+    return ok
+}
+
+// End the run by reflecting its tail, which lets pull write its remaining
+// output frames. Start a new run before the next push.
+pub func resampler_44100_to_48000.finish!() base.status {
+    var count   : base.u64
+    var reflect : base.u64[..= 16]
+    var i       : base.u64[..= 16]
+    var from    : base.u64
+    var to      : base.u64
+
+    if (this.channels == 0) or this.finished {
+        return "#AAC resampler requires a started run"
+    }
+    if (this.end ~mod- this.next_left) > 2017 {
+        return "#AAC resampler buffer is full"
+    }
+    count = this.end ~mod- this.run_start
+    reflect = 16
+    if count < 31 {
+        reflect = (count + 1) / 2
+    }
+    if count >= 22 {
+        this.writable = true
+    }
+    while (i < 16) and (i < reflect) {
+        from = ((this.end ~mod- 1) ~mod- i) & 2047
+        to = (this.end ~mod+ i) & 2047
+        this.history[to * 2] = this.history[from * 2]
+        this.history[(to * 2) + 1] = this.history[(from * 2) + 1]
+        i += 1
+    }
+    this.end ~mod+= reflect
+    this.finished = true
+    return ok
+}
+
+// Write as many whole output frames as dst holds and the input determines.
+// Returns the number of frames written.
+pub func resampler_44100_to_48000.pull!(dst: slice base.u8) base.u64 {
+    var output : slice base.u8
+    var word   : slice base.u8
+    var frames : base.u64
+    var left   : base.u64
+    var phase  : base.u32[..= 159]
+    var row    : base.u32[..= 5088]
+    var c      : base.u32
+    var i      : base.u32
+    var at     : base.u64
+    var sum    : base.u64
+    var value  : base.u64
+
+    output = args.dst
+    left = this.next_left
+    phase = this.phase
+    while this.writable and ((this.end ~mod- left) > 16) and (this.channels > 0) {
+        if output.length() < ((this.channels as base.u64) * 2) {
+            break
+        }
+        row = phase * 32
+        c = 0
+        while (c < 2) and (c < this.channels) and (output.length() >= 2) {
+            sum = 0x4000
+            i = 0
+            while i < 32,
+                    inv c < 2,
+                    inv output.length() >= 2,
+            {
+                at = ((left ~mod- 15) ~mod+ (i as base.u64)) & 2047
+                sum ~mod+= this.util.sign_extend_convert_u16_u64(a: this.history[(at * 2) + (c as base.u64)]) ~mod*
+                        this.util.sign_extend_convert_u16_u64(a: AAC_RESAMPLE_TAPS[row + i])
+                i += 1
+            }
+            value = this.util.sign_extend_rshift_u64(a: sum, n: 15)
+            if (value ~mod+ 0x8000) > 0xFFFF {
+                value = 0x7FFF
+                if (sum >> 63) <> 0 {
+                    value = 0x8000
+                }
+            }
+            word = output[.. 2]
+            word.poke_u16le!(a: (value & 0xFFFF) as base.u16)
+            output = output[2 ..]
+            c += 1
+        }
+        frames ~mod+= 1
+        this.next_frame ~mod+= 1
+        if phase >= 13 {
+            phase -= 13
+            left ~mod+= 1
+        } else {
+            phase += 147
+        }
+    }
+    this.next_left = left
+    this.phase = phase
+    return frames
+}
+
+// Converts PCM at any AAC sampling frequency (the 13 of ISO/IEC 14496-3
+// table 1.18, 7.35 to 96 kHz), or at 176.4, 192, 352.8 or 384 kHz, to 48
+// kHz, as FFmpeg's libswresample does with its default filter and an integer
+// internal format, `aresample=48000:internal_sample_fmt=s16p`, from signed
+// 16-bit input. The method is that of resampler_44100_to_48000 above,
+// generalized: a rate with g = gcd(rate, 48000) has P = 48000 / g filter
+// phases and steps S = rate / g phases per output frame. Output frame k
+// weights the L input frames from floor(kS / P) - (L - 1) / 2 by the L taps
+// of phase kS mod P. L is 32 up to 48 kHz, and 44, 62, 66, 122, 132, 244 and
+// 264 for 64, 88.2, 96, 176.4, 192, 352.8 and 384 kHz, where FFmpeg's filter
+// also lowers its cutoff (make_resampler_taps.py). A run mirrors its first
+// (L - 1) / 2 frames before its start and writes no output until it has L + 1
+// input frames or finishes. Finishing appends the run's last r = (min(b, L) +
+// 1) / 2 frames in reverse order, where b is the run length n before the
+// first output and otherwise the number of frames from the first tap of the
+// first output frame that the input does not yet determine: L - 1, or less
+// when downsampling skips frames there. A run that finishes with n + r < L +
+// 1 writes no output. As in FFmpeg, 48 kHz input passes through unchanged.
+// Sums are exact (FFmpeg's wrap at 32 bits for some full-scale inputs). Up to
+// eight channels are interleaved. test_resampler_ffmpeg.py checks every tap
+// of every rate, run lengths around L, and 1 to 8 channels against FFmpeg.
+//
+// The rate 48,048 Hz (P = 1,000, S = 1,001, L = 34) takes 48 kHz PCM and
+// plays it 1001/1000 faster on a 48 kHz device, exactly as FFmpeg's
+// `asetrate=48048,aresample=48000:internal_sample_fmt=s16p` does. The viewer
+// uses it to match 23.976, 29.97 and 59.94 fps video to integer refresh
+// rates.
+
+pub struct resampler?(
+        util        : base.utility,
+        channels    : base.u32[..= 8],
+        finished    : base.bool,
+        writable    : base.bool,
+        passthrough : base.bool,
+        phases      : base.u32[..= 1000],
+        step        : base.u32[..= 1001],
+        length      : base.u32[..= 264],
+        offset      : base.u32[..= 131071],
+        stride      : base.u32[..= 640],
+        phase       : base.u32[..= 999],
+        // The most input frames that may be pending: 1,983, or 2,049 - L
+        // when that is less, so that the ring holds the frames from the
+        // next output frame's first tap to the end of the reflected tail.
+        capacity    : base.u32[..= 1983],
+        next_left   : base.u64,
+        next_frame  : base.u64,
+        run_start   : base.u64,
+        end         : base.u64,
+        // A fine speed trim (set_trim): after every adjust_denominator
+        // output frames, adjust_numerator of them step one phase further,
+        // or one phase less when adjust_slower is set.
+        adjust_numerator   : base.u32[..= 0x10_0000],
+        adjust_denominator : base.u32[..= 0x10_0000],
+        adjust_accumulator : base.u32[..= 0x10_0000],
+        adjust_slower      : base.bool,
+) + (
+        // Input samples, eight slots per frame, in a ring indexed by input
+        // frame modulo 2048, including the mirrored frames before the run.
+        history : array[16384] base.u16,
+)
+
+// Start a run at one of the input sampling frequencies above, of 1 to 8
+// channels, whose first input frame is at the given position, below 2^52.
+// Output frames count on the 48 kHz grid with the same origin.
+pub func resampler.start!(rate: base.u32, channels: base.u32, position: base.u64) base.status {
+    var index    : base.u32
+    var value    : base.u32
+    var found    : base.bool
+    var position : base.u64[..= 0x000F_FFFF_FFFF_FFFF]
+    var phases   : base.u64[..= 1000]
+    var step     : base.u64[..= 1001]
+    var first    : base.u64
+    var offset   : base.u64
+
+    if (args.rate == 0) or (args.channels < 1) or (args.channels > 8) or (args.position > 0x000F_FFFF_FFFF_FFFF) {
+        return base."#bad argument"
+    }
+    while index < 32 {
+        if AAC_RESAMPLE_RATES[index] == args.rate {
+            found = true
+            break
+        }
+        index += 1
+    }
+    if not found {
+        return base."#bad argument"
+    }
+    value = AAC_RESAMPLE_PHASES[index & 31]
+    this.phases = value.min(no_more_than: 1000)
+    value = AAC_RESAMPLE_STEPS[index & 31]
+    this.step = value.min(no_more_than: 1001)
+    value = AAC_RESAMPLE_LENGTHS[index & 31]
+    this.length = value.min(no_more_than: 264)
+    value = AAC_RESAMPLE_OFFSETS[index & 31]
+    this.offset = value.min(no_more_than: 131071)
+    value = AAC_RESAMPLE_STRIDES[index & 31]
+    this.stride = value.min(no_more_than: 640)
+    this.passthrough = this.length == 0
+    value = 2049 - this.length
+    this.capacity = value.min(no_more_than: 1983)
+    if (this.phases == 0) or (this.step == 0) {
+        return base."#bad argument"
+    }
+    position = args.position & 0x000F_FFFF_FFFF_FFFF
+    this.history[.. 16384].bulk_memset!(byte_value: 0)
+    phases = this.phases as base.u64
+    step = this.step as base.u64
+    if step == 0 {
+        return base."#bad argument"
+    }
+    // ceil(position * phases / step); the product is below 2^62.
+    first = (position * phases) / step
+    offset = first ~mod* step
+    if offset < (position * phases) {
+        first ~mod+= 1
+        offset ~mod+= step
+    }
+    this.channels = args.channels.min(no_more_than: 8)
+    this.finished = false
+    this.writable = this.passthrough
+    value = (offset % phases) as base.u32
+    this.phase = value.min(no_more_than: 999)
+    this.next_left = offset / phases
+    this.next_frame = first
+    this.run_start = position
+    this.end = position
+    this.adjust_numerator = 0
+    this.adjust_denominator = 0
+    this.adjust_accumulator = 0
+    this.adjust_slower = false
+    return ok
+}
+
+// Trim the conversion ratio of a started run. Of every denominator output
+// frames, numerator step one phase (1 / P input frame) further than S, or
+// one phase less when slower is set, spread evenly. This changes the speed
+// by a factor of 1 +/- numerator / (denominator * S): with P = 1,000 and
+// S = 1,001, numerator 1 and denominator 1,000 give about 1 ppm. A zero
+// numerator, as start sets, restores the exact conversion above. The
+// numerator may not exceed the denominator, which is at most 2^20. The
+// trim does not apply to passthrough. A finished run keeps its trim: finish
+// sizes the reflected tail from the trimmed output positions, so the trim
+// cannot change after it. resampler_trim_model.py defines the output exactly.
+pub func resampler.set_trim!(numerator: base.u32, denominator: base.u32, slower: base.bool) base.status {
+    if this.finished {
+        return "#AAC resampler run is finished"
+    }
+    if (args.numerator > args.denominator) or (args.denominator > 0x10_0000) or
+            ((args.numerator > 0) and (args.denominator == 0)) {
+        return base."#bad argument"
+    }
+    this.adjust_numerator = args.numerator.min(no_more_than: 0x10_0000)
+    this.adjust_denominator = args.denominator.min(no_more_than: 0x10_0000)
+    if this.adjust_accumulator >= this.adjust_denominator {
+        this.adjust_accumulator = 0
+    }
+    this.adjust_slower = args.slower
+    return ok
+}
+
+// The output frame, on the 48 kHz grid, that pull writes next.
+pub func resampler.next_output_frame() base.u64 {
+    return this.next_frame
+}
+
+// The input position of the output frame that pull writes next, in units of
+// 1 / P input frame (P phases per input frame), including any trim.
+pub func resampler.next_output_phase() base.u64 {
+    return (this.next_left ~mod* (this.phases as base.u64)) ~mod+ (this.phase as base.u64)
+}
+
+// Append whole input frames of interleaved signed 16-bit little-endian
+// samples. At most 1,983 input frames may be pending, counted from the
+// position of the next output frame, or 2,049 - L when that is less (1,927
+// at 176.4 kHz, 1,917 at 192 kHz, 1,805 at 352.8 kHz and 1,785 at 384 kHz),
+// so pull after each push of up to 1,024 frames. On error nothing is
+// appended.
+pub func resampler.push!(src: roslice base.u8) base.status {
+    var input    : roslice base.u8
+    var position : base.u64
+    var distance : base.u64
+    var mirror   : base.u64
+    var c        : base.u32
+    var sample   : base.u16
+    var size     : base.u64
+
+    if (this.channels == 0) or this.finished {
+        return "#AAC resampler requires a started run"
+    }
+    size = (this.channels as base.u64) * 2
+    if (args.src.length() % size) <> 0 {
+        return "#invalid AAC resampler input length"
+    }
+    // When downsampling, a run's first output frame may lie past its
+    // start, so nothing is pending until the input reaches it.
+    if ((this.end ~sat- this.next_left) ~sat+ (args.src.length() / size)) > (this.capacity as base.u64) {
+        return "#AAC resampler buffer is full"
+    }
+    mirror = ((this.length as base.u64) ~mod- 1) / 2
+    if this.passthrough {
+        mirror = 0
+    }
+    input = args.src
+    position = this.end
+    while input.length() >= size {
+        distance = position ~mod- this.run_start
+        c = 0
+        while (c < 8) and (c < this.channels) and (input.length() >= 2) {
+            sample = input.peek_u16le()
+            this.history[((position & 2047) * 8) + (c as base.u64)] = sample
+            if (distance >= 1) and (distance <= mirror) {
+                this.history[(((this.run_start ~mod- distance) & 2047) * 8) + (c as base.u64)] = sample
+            }
+            input = input[2 ..]
+            c += 1
+        }
+        position ~mod+= 1
+    }
+    this.end = position
+    if (this.end ~mod- this.run_start) >= ((this.length as base.u64) + 1) {
+        this.writable = true
+    }
+    return ok
+}
+
+// End the run by reflecting its tail, which lets pull write its remaining
+// output frames. Start a new run before the next push.
+pub func resampler.finish!() base.status {
+    var count   : base.u64
+    var reflect : base.u64
+    var i       : base.u64
+    var c       : base.u64
+    var from    : base.u64
+    var to      : base.u64
+    var left    : base.u64
+    var phase   : base.u32
+    var half    : base.u64
+    var mirror  : base.u64
+    var accumulator : base.u64
+
+    if (this.channels == 0) or this.finished {
+        return "#AAC resampler requires a started run"
+    }
+    if this.passthrough {
+        this.finished = true
+        return ok
+    }
+    if (this.end ~sat- this.next_left) > (this.capacity as base.u64) {
+        return "#AAC resampler buffer is full"
+    }
+    // FFmpeg reflects (min(b, L) + 1) / 2 frames, where b counts the frames
+    // it still holds: the whole run before its first output, and otherwise
+    // the frames from the first tap of the first output frame that the
+    // input cannot yet determine. When downsampling, that output frame may
+    // skip input frames, which shortens the reflection. The search steps
+    // exactly as pull does, trim included.
+    count = this.end ~mod- this.run_start
+    half = (this.length as base.u64) / 2
+    mirror = ((this.length as base.u64) ~mod- 1) / 2
+    if this.writable {
+        left = this.next_left
+        phase = this.phase as base.u32
+        accumulator = this.adjust_accumulator as base.u64
+        while ((this.end ~mod- left) > half) and (this.phases > 0) and (i < 8192) {
+            phase ~mod+= this.step as base.u32
+            if this.adjust_numerator > 0 {
+                accumulator = accumulator.min(no_more_than: 0x10_0000) + (this.adjust_numerator as base.u64)
+                if accumulator >= (this.adjust_denominator as base.u64) {
+                    accumulator ~mod-= this.adjust_denominator as base.u64
+                    if not this.adjust_slower {
+                        phase ~mod+= 1
+                    } else if phase > 0 {
+                        phase -= 1
+                    }
+                }
+            }
+            while (phase >= (this.phases as base.u32)) and (this.phases > 0) {
+                phase -= this.phases as base.u32
+                left ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+        count = (this.end ~mod- left) ~mod+ mirror
+    }
+    reflect = (count.min(no_more_than: this.length as base.u64) ~mod+ 1) / 2
+    if ((this.end ~mod- this.run_start) ~sat+ reflect) >= ((this.length as base.u64) + 1) {
+        this.writable = true
+    }
+    i = 0
+    while (i < reflect) and (i < 132) {
+        from = ((this.end ~mod- 1) ~mod- i) & 2047
+        to = (this.end ~mod+ i) & 2047
+        c = 0
+        while c < 8 {
+            this.history[((to & 2047) * 8) + c] = this.history[((from & 2047) * 8) + c]
+            c ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    this.end ~mod+= reflect
+    this.finished = true
+    return ok
+}
+
+// Write as many whole output frames as dst holds and the input determines.
+// Returns the number of frames written.
+pub func resampler.pull!(dst: slice base.u8) base.u64 {
+    var output : slice base.u8
+    var word   : slice base.u8
+    var frames : base.u64
+    var left   : base.u64
+    var phase  : base.u32
+    var row    : base.u32
+    var c      : base.u32
+    var i      : base.u32
+    var at     : base.u64
+    var sum    : base.u64
+    var value  : base.u64
+    var half   : base.u64
+    var mirror : base.u64
+    var size   : base.u64
+    var next   : base.u32
+    var accumulator : base.u64
+
+    output = args.dst
+    left = this.next_left
+    phase = this.phase as base.u32
+    size = (this.channels as base.u64) * 2
+    half = (this.length as base.u64) / 2
+    mirror = ((this.length as base.u64) ~mod- 1) / 2
+    if this.passthrough {
+        half = 0
+        mirror = 0
+    }
+    while this.writable and ((this.end ~mod- left) > half) and (this.channels > 0) and (this.phases > 0) {
+        if output.length() < size {
+            break
+        }
+        row = (this.offset as base.u32) ~mod+ ((phase ~mod* (this.stride as base.u32)) ~mod* (this.length as base.u32))
+        c = 0
+        while (c < 8) and (c < this.channels) and (output.length() >= 2) {
+            if this.passthrough {
+                value = this.history[((left & 2047) * 8) + (c as base.u64)] as base.u64
+            } else {
+                sum = 0x4000
+                i = 0
+                while (i < 264) and (i < (this.length as base.u32)),
+                        inv c < 8,
+                        inv output.length() >= 2,
+                {
+                    at = ((left ~mod- mirror) ~mod+ (i as base.u64)) & 2047
+                    sum ~mod+= this.util.sign_extend_convert_u16_u64(a: this.history[(at * 8) + (c as base.u64)]) ~mod*
+                            this.util.sign_extend_convert_u16_u64(a: AAC_RESAMPLE_BANK[(row ~mod+ i) & 131071])
+                    i += 1
+                }
+                value = this.util.sign_extend_rshift_u64(a: sum, n: 15)
+                if (value ~mod+ 0x8000) > 0xFFFF {
+                    value = 0x7FFF
+                    if (sum >> 63) <> 0 {
+                        value = 0x8000
+                    }
+                }
+            }
+            word = output[.. 2]
+            word.poke_u16le!(a: (value & 0xFFFF) as base.u16)
+            output = output[2 ..]
+            c += 1
+        }
+        frames ~mod+= 1
+        this.next_frame ~mod+= 1
+        next = phase ~mod+ (this.step as base.u32)
+        if (this.adjust_numerator > 0) and (not this.passthrough) {
+            accumulator = (this.adjust_accumulator as base.u64) + (this.adjust_numerator as base.u64)
+            if accumulator >= (this.adjust_denominator as base.u64) {
+                accumulator ~mod-= this.adjust_denominator as base.u64
+                if not this.adjust_slower {
+                    next ~mod+= 1
+                } else if next > 0 {
+                    next -= 1
+                }
+            }
+            this.adjust_accumulator = (accumulator.min(no_more_than: 0x10_0000)) as base.u32
+        }
+        while (next >= (this.phases as base.u32)) and (this.phases > 0) {
+            next -= this.phases as base.u32
+            left ~mod+= 1
+        }
+        phase = next
+    }
+    this.next_left = left
+    this.phase = phase.min(no_more_than: 999)
+    return frames
+}

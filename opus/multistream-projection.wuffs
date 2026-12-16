@@ -1,0 +1,98 @@
+// RFC 8486 section 3.2 defines Y = D * X, with a column-major signed
+// Q15 matrix D. Keep the whole row sum until applying the file's output
+// gain (RFC 7845 section 5.1) and rounding to signed 16-bit PCM.
+
+pri struct demixing_matrix?(
+        math                : base.utility,
+        rows                : base.u32[..= 255],
+        size                : base.u32[..= 32502],
+) + (
+        gain         : celt_gain,
+        coefficients : array[32502] base.u16,
+)
+
+pri func demixing_matrix.configure!(rows: base.u32[..= 255], gain_bits: base.u16, src: roslice base.u8) base.status {
+    var remain : roslice base.u8
+    var index  : base.u32
+    if (args.src.length() > 65004) or ((args.src.length() & 1) <> 0) {
+        return "#invalid OpusHead"
+    }
+    remain = args.src
+    this.rows = args.rows
+    this.size = (args.src.length() >> 1) as base.u32
+    while (index < this.size) and (index < 32502) and (remain.length() >= 2) {
+        this.coefficients[index] = remain.peek_u16le()
+        remain = remain[2 ..]
+        index ~sat+= 1
+    }
+    this.gain.set_gain!(bits: args.gain_bits)
+    return ok
+}
+
+pri func demixing_matrix.add_pcm!(first: base.u32[..= 509], count: base.u32[..= 2],
+        samples: base.u32[..= 5760], src: roslice base.u8, dst: slice base.u8) base.status {
+    var channel     : base.u32
+    var row         : base.u32
+    var sample      : base.u32
+    var coefficient : base.u64
+    var product     : base.u64
+    var value       : base.u64
+    var input       : base.u64
+    var output      : base.u64
+    var index       : base.u32
+    var in          : roslice base.u8
+    var out         : slice base.u8
+    while (channel < args.count) and (channel < 2) {
+        row = 0
+        while (row < this.rows) and (row < 255) {
+            index = ((args.first + (channel & 1)) * this.rows) + row
+            if (index >= this.size) or (index >= 32502) {
+                return base."#bad argument"
+            }
+            coefficient = this.math.sign_extend_convert_u16_u64(a: this.coefficients[index])
+            if coefficient <> 0 {
+                sample = 0
+                input = (2 * (channel & 1)) as base.u64
+                output = (8 * row) as base.u64
+                while sample < args.samples {
+                    if (input > args.src.length()) or (output > args.dst.length()) {
+                        return base."#bad argument"
+                    }
+                    in = args.src[input ..]
+                    out = args.dst[output ..]
+                    if (in.length() < 2) or (out.length() < 8) {
+                        return base."#bad argument"
+                    }
+                    value = this.math.sign_extend_convert_u16_u64(a: in.peek_u16le())
+                    // Modulo operations encode signed two's-complement
+                    // arithmetic. At most 255 products of two int16 values
+                    // fit well within a signed 64-bit accumulator.
+                    product = value ~mod* coefficient
+                    out.poke_u64le!(a: out.peek_u64le() ~mod+ product)
+                    input ~sat+= (2 * args.count) as base.u64
+                    output ~sat+= (8 * this.rows) as base.u64
+                    sample ~sat+= 1
+                }
+            }
+            row ~sat+= 1
+        }
+        channel ~sat+= 1
+    }
+    return ok
+}
+
+pri func demixing_matrix.finish_pcm!(src: roslice base.u8, dst: slice base.u8) {
+    var sums : roslice base.u8
+    var pcm  : slice base.u8
+    var word : slice base.u8
+    var bits : base.u64
+    sums = args.src
+    pcm = args.dst
+    while (sums.length() >= 8) and (pcm.length() >= 2) {
+        bits = sums.peek_u64le()
+        sums = sums[8 ..]
+        word = pcm[.. 2]
+        pcm = pcm[2 ..]
+        word.poke_u16le!(a: this.gain.scale_to_pcm(bits: bits))
+    }
+}

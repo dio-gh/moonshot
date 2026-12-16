@@ -1,0 +1,615 @@
+// ISO/IEC 14496-3, subpart 1 AudioSpecificConfig and subpart 4 GASpecificConfig.
+
+pub status "#truncated AAC configuration"
+pub status "#invalid AAC configuration"
+pub status "#unsupported AAC configuration"
+
+pri const SAMPLE_RATES : roarray[16] base.u32 = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+    16000, 12000, 11025, 8000, 7350, 0, 0, 0,
+]
+
+pri struct bit_reader?(
+    bit_offset : base.u64,
+    exhausted : base.u32,
+)
+
+pub struct audio_specific_config?(
+    saved_core_rate : base.u32,
+    saved_output_rate : base.u32,
+    saved_core_channels : base.u32,
+    saved_output_channels : base.u32,
+    saved_frame_length : base.u32,
+    saved_channel_configuration : base.u32,
+    saved_sbr : base.u32,
+    // A sync extension signaled sbrPresentFlag = 0.
+    saved_sbr_absent : base.u32,
+    saved_ps : base.u32,
+    // The core's audio object type: 2 (AAC-LC) or 4 (AAC LTP).
+    saved_object_type : base.u32,
+    saved_rate_index : base.u32[..= 15],
+    new_count : base.u32[..= 64],
+    // The channel elements of the layout, from the program config element
+    // or the channel configuration, and the output channel count.
+    saved_elements : base.u32[..= 64],
+) + (
+    bits : bit_reader,
+    bands : band_table,
+    // Per layout entry: the element type (0 SCE, 1 CPE, 2 CCE, 3 LFE), its
+    // instance tag and its position (1 front, 2 side, 3 back, 4 LFE, 5
+    // coupling), in the order of the PCE or of ISO/IEC 14496-3 table 1.19.
+    layout_type : array[64] base.u8,
+    layout_tag : array[64] base.u8,
+    layout_position : array[64] base.u8,
+    new_type : array[64] base.u8,
+    new_tag : array[64] base.u8,
+    new_position : array[64] base.u8,
+    // The PCE height extension's layer (0 normal, 1 top, 2 bottom) of each
+    // front, side and back entry, and a copy of the entries to reorder.
+    new_height : array[64] base.u8,
+    copy_type : array[64] base.u8,
+    copy_tag : array[64] base.u8,
+    copy_position : array[64] base.u8,
+)
+
+// Element layouts of channel configurations 1 to 7, 11, 12 and 14 as
+// (type, tag, position) triples, as FFmpeg's ff_aac_channel_layout_map lists
+// them. Configuration 7's second front pair has position back, as in
+// FFmpeg's default (non-strict) decoding, which assumes 7.1 rather than the
+// standard's 7.1 wide layout.
+pri const DEFAULT_LAYOUTS : roarray[16] roarray[15] base.u8 = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 0, 1, 3, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 3, 0, 4, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 1, 2, 3, 3, 0, 4],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 0, 1, 3, 3, 0, 4],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 1, 2, 3, 3, 0, 4],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 0, 1, 1, 1, 3, 3, 0, 4, 1, 2, 1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+]
+pri const DEFAULT_LAYOUT_COUNTS : roarray[16] base.u32[..= 5] = [
+    0, 1, 1, 2, 3, 3, 4, 5, 0, 0, 0, 5, 5, 0, 5, 0,
+]
+
+// The sampling frequency index that selects the band tables.
+pub func audio_specific_config.core_rate_index() base.u32[..= 15] {
+    return this.saved_rate_index
+}
+
+// The number of layout entries (channel elements, including coupling
+// channel elements), and each entry's type, instance tag and position.
+pub func audio_specific_config.element_count() base.u32 {
+    return this.saved_elements
+}
+pub func audio_specific_config.element_type(i: base.u32) base.u32 {
+    return this.layout_type[args.i & 63] as base.u32
+}
+pub func audio_specific_config.element_tag(i: base.u32) base.u32 {
+    return this.layout_tag[args.i & 63] as base.u32
+}
+pub func audio_specific_config.element_position(i: base.u32) base.u32 {
+    return this.layout_position[args.i & 63] as base.u32
+}
+
+pub func audio_specific_config.core_sample_rate() base.u32 {
+    return this.saved_core_rate
+}
+pub func audio_specific_config.output_sample_rate() base.u32 {
+    return this.saved_output_rate
+}
+pub func audio_specific_config.core_channels() base.u32 {
+    return this.saved_core_channels
+}
+pub func audio_specific_config.output_channels() base.u32 {
+    return this.saved_output_channels
+}
+pub func audio_specific_config.core_frame_length() base.u32 {
+    return this.saved_frame_length
+}
+pub func audio_specific_config.channel_configuration() base.u32 {
+    return this.saved_channel_configuration
+}
+pub func audio_specific_config.sbr_present() base.u32 {
+    return this.saved_sbr
+}
+// 1 when a backward-compatible sync extension signals that SBR is absent
+// (sbrPresentFlag 0), which rules out implicit SBR.
+pub func audio_specific_config.sbr_absent() base.u32 {
+    return this.saved_sbr_absent
+}
+pub func audio_specific_config.ps_present() base.u32 {
+    return this.saved_ps
+}
+pub func audio_specific_config.object_type() base.u32 {
+    return this.saved_object_type
+}
+
+// Read the complete DecoderSpecificInfo or Matroska CodecPrivate payload.
+// Getters describe the most recent successful parse. Only AAC-LC cores are
+// supported. SBR and PS flags describe explicit signaling in this payload.
+pub func audio_specific_config.decode!(src: roslice base.u8) base.status {
+    var object_type : base.u32
+    var core_object_type : base.u32
+    var core_rate : base.u32
+    var output_rate : base.u32
+    var configuration : base.u32
+    var channels : base.u32
+    var frame_length : base.u32
+    var dependency : base.u32
+    var extension : base.u32
+    var explicit_extension : base.u32
+    var sbr : base.u32
+    var sbr_absent : base.u32
+    var ps : base.u32
+    var value : base.u32
+    var byte_offset : base.u64
+    var bytes_left : base.u64
+    var status : base.status
+    var count : base.u32[..= 5]
+    var i : base.u32
+
+    this.bits.bit_offset = 0
+    this.bits.exhausted = 0
+    object_type = this.read_object_type!(src: args.src)
+    core_rate = this.read_frequency!(src: args.src)
+    configuration = this.bits.read_bits!(src: args.src, n: 4)
+    output_rate = core_rate
+    if (object_type == 5) or (object_type == 29) {
+        explicit_extension = 1
+        sbr = 1
+        if object_type == 29 {
+            ps = 1
+        }
+        output_rate = this.read_frequency!(src: args.src)
+        object_type = this.read_object_type!(src: args.src)
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC configuration"
+    }
+    if (core_rate == 0) or (output_rate == 0) or (object_type == 0) {
+        return "#invalid AAC configuration"
+    }
+    if (object_type <> 2) and (object_type <> 4) {
+        return "#unsupported AAC configuration"
+    }
+    core_object_type = object_type
+
+    frame_length = 1024
+    value = this.bits.read_bits!(src: args.src, n: 1)
+    if value <> 0 {
+        frame_length = 960
+    }
+    dependency = this.bits.read_bits!(src: args.src, n: 1)
+    if dependency <> 0 {
+        value = this.bits.read_bits!(src: args.src, n: 14)
+    }
+    extension = this.bits.read_bits!(src: args.src, n: 1)
+
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC configuration"
+    }
+    if (dependency <> 0) or ((configuration > 7) and (configuration <> 11) and
+            (configuration <> 12) and (configuration <> 14)) {
+        return "#unsupported AAC configuration"
+    }
+    if configuration == 0 {
+        status = this.read_pce!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        count = DEFAULT_LAYOUT_COUNTS[configuration & 15]
+        i = 0
+        while (i < count) and (i < 5) {
+            this.new_type[i] = DEFAULT_LAYOUTS[configuration & 15][3 * i]
+            this.new_tag[i] = DEFAULT_LAYOUTS[configuration & 15][(3 * i) + 1]
+            this.new_position[i] = DEFAULT_LAYOUTS[configuration & 15][(3 * i) + 2]
+            i += 1
+        }
+        this.new_count = count
+    }
+    channels = 0
+    i = 0
+    while (i < this.new_count) and (i < 64) {
+        if this.new_type[i] == 1 {
+            channels ~sat+= 2
+        } else if this.new_type[i] <> 2 {
+            channels ~sat+= 1
+        }
+        i += 1
+    }
+    if (channels == 0) or (channels > 64) {
+        return "#unsupported AAC configuration"
+    }
+    if extension <> 0 {
+        value = this.bits.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            return "#unsupported AAC configuration"
+        }
+    }
+
+    if explicit_extension == 0 {
+        // A sync extension starts at the current bit position. The
+        // backward-compatible extension requires at least 16 available bits.
+        byte_offset = this.bits.bit_offset >> 3
+        bytes_left = args.src.length() ~sat- byte_offset
+        if (bytes_left >= 3) or ((bytes_left == 2) and ((this.bits.bit_offset & 7) == 0)) {
+            value = this.bits.read_bits!(src: args.src, n: 11)
+            if value == 0x2B7 {
+                object_type = this.read_object_type!(src: args.src)
+                if this.bits.exhausted <> 0 {
+                    return "#truncated AAC configuration"
+                }
+                if object_type <> 5 {
+                    return "#unsupported AAC configuration"
+                }
+                value = this.bits.read_bits!(src: args.src, n: 1)
+                sbr = value
+                if sbr == 0 {
+                    sbr_absent = 1
+                } else {
+                    output_rate = this.read_frequency!(src: args.src)
+                    byte_offset = this.bits.bit_offset >> 3
+                    bytes_left = args.src.length() ~sat- byte_offset
+                    if (bytes_left >= 3) or ((bytes_left == 2) and ((this.bits.bit_offset & 7) <= 5)) {
+                        value = this.bits.read_bits!(src: args.src, n: 11)
+                        if value == 0x548 {
+                            value = this.bits.read_bits!(src: args.src, n: 1)
+                            ps = value
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC configuration"
+    }
+    if (output_rate == 0) or ((ps <> 0) and (channels <> 1)) {
+        return "#invalid AAC configuration"
+    }
+
+    this.saved_core_rate = core_rate
+    this.saved_output_rate = output_rate
+    this.saved_core_channels = channels
+    this.saved_output_channels = channels
+    if ps <> 0 {
+        this.saved_output_channels = 2
+    }
+    this.saved_frame_length = frame_length
+    this.saved_channel_configuration = configuration
+    this.saved_sbr = sbr
+    this.saved_sbr_absent = sbr_absent
+    this.saved_ps = ps
+    this.saved_object_type = core_object_type
+    this.saved_rate_index = this.bands.rate_index(rate: core_rate)
+    this.saved_elements = this.new_count
+    i = 0
+    while (i < this.new_count) and (i < 64) {
+        this.layout_type[i] = this.new_type[i]
+        this.layout_tag[i] = this.new_tag[i]
+        this.layout_position[i] = this.new_position[i]
+        i += 1
+    }
+    return ok
+}
+
+// Read a program_config_element (ISO/IEC 14496-3 4.4.1.1) into the new_*
+// layout arrays. Its comment is aligned relative to the start of src. A
+// height extension in the comment (sync byte 0xAC, then two bits per front,
+// side and back element, as in ISO/IEC 14496-3:2009/Amd.4) moves top and
+// bottom layer elements after the normal layer's elements, LFEs and coupling
+// channels, as FFmpeg's decode_pce does.
+pri func audio_specific_config.read_pce!(src: roslice base.u8) base.status {
+    var front : base.u32
+    var side : base.u32
+    var back : base.u32
+    var lfe : base.u32
+    var assoc : base.u32
+    var cc : base.u32
+    var flag : base.u32
+    var comment : base.u32
+    var ignored : base.u32
+    var named : base.u32[..= 45]
+    var heights : base.u32
+    var height : base.u32
+    var remaining : base.u32
+    var i : base.u32
+
+    this.new_count = 0
+    ignored = this.bits.read_bits!(src: args.src, n: 10)  // Tag, profile, rate index.
+    front = this.bits.read_bits!(src: args.src, n: 4)
+    side = this.bits.read_bits!(src: args.src, n: 4)
+    back = this.bits.read_bits!(src: args.src, n: 4)
+    lfe = this.bits.read_bits!(src: args.src, n: 2)
+    assoc = this.bits.read_bits!(src: args.src, n: 3)
+    cc = this.bits.read_bits!(src: args.src, n: 4)
+    flag = this.bits.read_bits!(src: args.src, n: 1)
+    if flag <> 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 4)
+    }
+    flag = this.bits.read_bits!(src: args.src, n: 1)
+    if flag <> 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 4)
+    }
+    flag = this.bits.read_bits!(src: args.src, n: 1)
+    if flag <> 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 3)
+    }
+    this.read_pce_entries!(src: args.src, count: front & 15, position: 1)
+    this.read_pce_entries!(src: args.src, count: side & 15, position: 2)
+    this.read_pce_entries!(src: args.src, count: back & 15, position: 3)
+    this.read_pce_entries!(src: args.src, count: lfe & 3, position: 4)
+    while assoc > 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 4)
+        assoc -= 1
+    }
+    this.read_pce_entries!(src: args.src, count: cc & 15, position: 5)
+    if (this.bits.bit_offset & 7) <> 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 8 - ((this.bits.bit_offset & 7) as base.u32))
+    }
+    comment = this.bits.read_bits!(src: args.src, n: 8)
+    named = (front & 15) + (side & 15) + (back & 15)
+    heights = 0
+    if (comment ~mod* 8) >= (16 + (named * 2)) {
+        flag = this.bits.read_bits!(src: args.src, n: 8)
+        comment ~sat-= 1
+        if flag == 0xAC {
+            heights = 1
+            i = 0
+            while (i < named) and (i < 64) {
+                height = this.bits.read_bits!(src: args.src, n: 2)
+                if height > 2 {
+                    heights = 0
+                }
+                this.new_height[i] = (height & 3) as base.u8
+                i += 1
+            }
+            // The rest of the comment, after the heights.
+            remaining = (comment ~mod* 8) ~sat- (named * 2)
+            while remaining >= 8 {
+                ignored = this.bits.read_bits!(src: args.src, n: 8)
+                remaining -= 8
+            }
+            ignored = this.bits.read_bits!(src: args.src, n: remaining & 7)
+            comment = 0
+        }
+    }
+    while comment > 0 {
+        ignored = this.bits.read_bits!(src: args.src, n: 8)
+        comment -= 1
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC configuration"
+    }
+    if heights <> 0 {
+        this.order_layers!()
+    }
+    return ok
+}
+
+// Reorder the new_* entries by height layer, as FFmpeg's decode_pce does:
+// for each layer, its front, side and back entries; after the normal layer,
+// the LFE and coupling entries.
+pri func audio_specific_config.order_layers!() {
+    var count : base.u32[..= 64]
+    var i : base.u32
+    var n : base.u32
+    var layer : base.u32
+    var position : base.u32
+
+    count = this.new_count
+    i = 0
+    while i < 64 {
+        this.copy_type[i] = this.new_type[i]
+        this.copy_tag[i] = this.new_tag[i]
+        this.copy_position[i] = this.new_position[i]
+        i += 1
+    }
+    n = 0
+    layer = 0
+    while layer < 3 {
+        position = 1
+        while position <= 5 {
+            if (position >= 4) and (layer > 0) {
+                break
+            }
+            i = 0
+            while (i < count) and (i < 64) {
+                if ((this.copy_position[i] as base.u32) == position) and
+                        ((position >= 4) or ((this.new_height[i] as base.u32) == layer)) {
+                    this.new_type[n & 63] = this.copy_type[i]
+                    this.new_tag[n & 63] = this.copy_tag[i]
+                    this.new_position[n & 63] = this.copy_position[i]
+                    n ~mod+= 1
+                }
+                i += 1
+            }
+            position ~mod+= 1
+        }
+        layer ~mod+= 1
+    }
+}
+
+// Append count PCE entries at a position (1 front, 2 side, 3 back, 4 LFE, 5
+// coupling). Front, side and back entries start with an is_cpe bit, and
+// coupling entries with an is_ind_sw bit.
+pri func audio_specific_config.read_pce_entries!(src: roslice base.u8, count: base.u32[..= 15], position: base.u32[..= 5]) {
+    var i : base.u32
+    var flag : base.u32
+    var tag : base.u32
+    var n : base.u32[..= 64]
+
+    n = this.new_count
+    while i < args.count {
+        flag = 0
+        if args.position <> 4 {
+            flag = this.bits.read_bits!(src: args.src, n: 1)
+        }
+        tag = this.bits.read_bits!(src: args.src, n: 4)
+        if n < 64 {
+            if args.position == 4 {
+                this.new_type[n] = 3
+            } else if args.position == 5 {
+                this.new_type[n] = 2
+            } else {
+                this.new_type[n] = (flag & 1) as base.u8
+            }
+            this.new_tag[n] = (tag & 15) as base.u8
+            this.new_position[n] = args.position as base.u8
+            n += 1
+        }
+        i ~mod+= 1
+    }
+    this.new_count = n
+}
+
+// Write the AudioSpecificConfig that FFmpeg 9.0.1's Matroska demuxer builds
+// for an A_AAC track without CodecPrivate (mkv_parse_audio_codec in
+// libavformat/matroskadec.c). The legacy codec IDs, such as A_AAC/MPEG4/LC,
+// carry no initialization data (Matroska codec mappings, section 3.4). The
+// object type follows the first of MAIN, LC and SSR that the ID contains,
+// and is LTP otherwise. The frequency index is that of sampling_frequency
+// in the 16-entry table, whose last three entries are zero, or 16 when
+// absent, which the two packed bits truncate. The channel count fills the
+// configuration field, also truncated. An ID containing SBR adds an explicit
+// SBR sync extension with output_sampling_frequency's index. The
+// frequencies are the track's Audio values truncated to integers, as
+// FFmpeg converts them. Returns the 2 or 5 bytes written, or 0 when the ID
+// does not start with A_AAC or dst is shorter than 5 bytes. Pass the result
+// to decode, which applies the supported-profile checks.
+pub func audio_specific_config.synthesize_matroska!(dst: slice base.u8, codec_id: roslice base.u8,
+        sampling_frequency: base.u32, output_sampling_frequency: base.u32, channels: base.u32) base.u64 {
+    var id : roslice base.u8
+    var profile : base.u32[..= 4]
+    var index : base.u32[..= 16]
+    var output_index : base.u32[..= 16]
+
+    id = args.codec_id
+    if args.dst.length() < 5 {
+        return 0
+    }
+    if id.length() < 5 {
+        return 0
+    }
+    if (id[0] <> 'A') or (id[1] <> '_') or (id[2] <> 'A') or (id[3] <> 'A') or (id[4] <> 'C') {
+        return 0
+    }
+    profile = 4
+    if this.contains_4(s: id, a: 'M', b: 'A', c: 'I', d: 'N') {
+        profile = 1
+    } else if this.contains_2(s: id, a: 'L', b: 'C') {
+        profile = 2
+    } else if this.contains_3(s: id, a: 'S', b: 'S', c: 'R') {
+        profile = 3
+    }
+    index = this.frequency_index(frequency: args.sampling_frequency)
+    args.dst[0] = (((profile << 3) | ((index & 0x0E) >> 1)) & 0xFF) as base.u8
+    args.dst[1] = ((((index & 1) << 7) | ((args.channels & 0x1F) << 3)) & 0xFF) as base.u8
+    if not this.contains_3(s: id, a: 'S', b: 'B', c: 'R') {
+        return 2
+    }
+    output_index = this.frequency_index(frequency: args.output_sampling_frequency)
+    args.dst[2] = 0x56
+    args.dst[3] = 0xE5
+    args.dst[4] = ((0x80 | (output_index << 3)) & 0xFF) as base.u8
+    return 5
+}
+
+pri func audio_specific_config.frequency_index(frequency: base.u32) base.u32[..= 16] {
+    var i : base.u32[..= 16]
+    while i < 16 {
+        if SAMPLE_RATES[i] == args.frequency {
+            return i
+        }
+        i += 1
+    }
+    return 16
+}
+
+pri func audio_specific_config.contains_2(s: roslice base.u8, a: base.u8, b: base.u8) base.bool {
+    var rest : roslice base.u8
+    rest = args.s
+    while rest.length() >= 2 {
+        if (rest[0] == args.a) and (rest[1] == args.b) {
+            return true
+        }
+        rest = rest[1 ..]
+    }
+    return false
+}
+
+pri func audio_specific_config.contains_3(s: roslice base.u8, a: base.u8, b: base.u8, c: base.u8) base.bool {
+    var rest : roslice base.u8
+    rest = args.s
+    while rest.length() >= 3 {
+        if (rest[0] == args.a) and (rest[1] == args.b) and (rest[2] == args.c) {
+            return true
+        }
+        rest = rest[1 ..]
+    }
+    return false
+}
+
+pri func audio_specific_config.contains_4(s: roslice base.u8, a: base.u8, b: base.u8, c: base.u8, d: base.u8) base.bool {
+    var rest : roslice base.u8
+    rest = args.s
+    while rest.length() >= 4 {
+        if (rest[0] == args.a) and (rest[1] == args.b) and (rest[2] == args.c) and (rest[3] == args.d) {
+            return true
+        }
+        rest = rest[1 ..]
+    }
+    return false
+}
+
+pri func audio_specific_config.read_frequency!(src: roslice base.u8) base.u32 {
+    var i : base.u32
+    i = this.bits.read_bits!(src: args.src, n: 4)
+    if i == 15 {
+        i = this.bits.read_bits!(src: args.src, n: 24)
+        return i
+    }
+    return SAMPLE_RATES[i & 15]
+}
+
+pri func audio_specific_config.read_object_type!(src: roslice base.u8) base.u32 {
+    var value : base.u32
+    value = this.bits.read_bits!(src: args.src, n: 5)
+    if value == 31 {
+        value = this.bits.read_bits!(src: args.src, n: 6)
+        return 32 + (value & 63)
+    }
+    return value
+}
+
+pri func bit_reader.read_bits!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var i : base.u32
+    var value : base.u32
+    var offset : base.u64
+    var shift : base.u32[..= 7]
+
+    if this.exhausted <> 0 {
+        return 0
+    }
+    while i < args.n {
+        offset = this.bit_offset >> 3
+        if offset >= args.src.length() {
+            this.exhausted = 1
+            return 0
+        }
+        shift = ((this.bit_offset & 7) as base.u32) ^ 7
+        value = ((value & 0x7F_FFFF) << 1) | (((args.src[offset] as base.u32) >> shift) & 1)
+        this.bit_offset ~sat+= 1
+        i ~sat+= 1
+    }
+    return value
+}

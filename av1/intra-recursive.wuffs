@@ -1,0 +1,143 @@
+// AV1 v1.0.0 Errata 1 Â§7.11.2.3. The next 4x2 group uses previously
+// generated prediction samples, before the transform residual is added.
+
+pri struct filter_intra_block?(
+    kernel_chosen : base.bool,
+    twelve : base.bool,
+) + (
+    samples : array[1089] base.u16,
+)
+
+pri func filter_intra_block.predict!(width: base.u32[..= 32], height: base.u32[..= 32],
+        mode: base.u32[..= 4], byte_shift: base.u32[..= 1]) base.status {
+    var status : base.status
+
+    if not this.kernel_chosen {
+        choose run = [run_x86_avx2, run]
+        this.kernel_chosen = true
+    }
+    status = this.run!(width: args.width, height: args.height, mode: args.mode, byte_shift: args.byte_shift)
+    return status
+}
+
+pri func filter_intra_block.run!(width: base.u32[..= 32], height: base.u32[..= 32],
+        mode: base.u32[..= 4], byte_shift: base.u32[..= 1]) base.status,
+        choosy,
+{
+    var limit : base.u64[..= 4095]
+    var y : base.u32
+    var x : base.u32
+    var output : base.u32
+    var source : base.u32
+    var sample : array[7] base.u16
+    var k : base.u32[..= 8]
+    var sum : base.i32
+    var biased : base.u64
+    var signed_sum : base.i64
+    var pixel : base.u16
+
+    limit = ((256 as base.u64) << (2 * args.byte_shift)) - 1
+    if this.twelve {
+        limit = 4095
+    }
+    while y < args.height {
+        x = 0
+        while x < args.width {
+            source = (33 * (y & 31)) + (x & 31)
+            if source >= 1023 {
+                return "#bad AV1 bitstream"
+            }
+            sample[0] = this.samples[source]
+            sample[1] = this.samples[source + 1]
+            sample[2] = this.samples[source + 2]
+            sample[3] = this.samples[source + 3]
+            sample[4] = this.samples[source + 4]
+            sample[5] = this.samples[source + 33]
+            sample[6] = this.samples[source + 66]
+            k = 0
+            while k < 8 {
+                // Seven signed taps of magnitude at most 16 times a u16
+                // fit comfortably in i32, including the rounding bias.
+                sum = (FILTER_INTRA_TAPS[args.mode][k][0] * (sample[0] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][1] * (sample[1] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][2] * (sample[2] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][3] * (sample[3] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][4] * (sample[4] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][5] * (sample[5] as base.i32)) +
+                        (FILTER_INTRA_TAPS[args.mode][k][6] * (sample[6] as base.i32))
+                // The signed rounding variants differ only below zero,
+                // where both results clip to zero.
+                signed_sum = sum as base.i64
+                if signed_sum < 0 {
+                    pixel = 0
+                } else {
+                    biased = signed_sum as base.u64
+                    biased = (biased + 8) >> 4
+                    pixel = biased.min(no_more_than: limit) as base.u16
+                }
+                output = source ~sat+ (34 + ((k >> 2) * 33) + (k & 3))
+                if output >= 1089 {
+                    return "#bad AV1 bitstream"
+                }
+                this.samples[output] = pixel
+                k += 1
+            }
+            x ~sat+= 4
+        }
+        y ~sat+= 2
+    }
+    return ok
+}
+
+pri const FILTER_INTRA_TAPS : roarray[5] roarray[8] roarray[7] base.i32[-16 ..= 16] = [
+    [
+        [-6, 10, 0, 0, 0, 12, 0],
+        [-5, 2, 10, 0, 0, 9, 0],
+        [-3, 1, 1, 10, 0, 7, 0],
+        [-3, 1, 1, 2, 10, 5, 0],
+        [-4, 6, 0, 0, 0, 2, 12],
+        [-3, 2, 6, 0, 0, 2, 9],
+        [-3, 2, 2, 6, 0, 2, 7],
+        [-3, 1, 2, 2, 6, 3, 5],
+    ],
+    [
+        [-10, 16, 0, 0, 0, 10, 0],
+        [-6, 0, 16, 0, 0, 6, 0],
+        [-4, 0, 0, 16, 0, 4, 0],
+        [-2, 0, 0, 0, 16, 2, 0],
+        [-10, 16, 0, 0, 0, 0, 10],
+        [-6, 0, 16, 0, 0, 0, 6],
+        [-4, 0, 0, 16, 0, 0, 4],
+        [-2, 0, 0, 0, 16, 0, 2],
+    ],
+    [
+        [-8, 8, 0, 0, 0, 16, 0],
+        [-8, 0, 8, 0, 0, 16, 0],
+        [-8, 0, 0, 8, 0, 16, 0],
+        [-8, 0, 0, 0, 8, 16, 0],
+        [-4, 4, 0, 0, 0, 0, 16],
+        [-4, 0, 4, 0, 0, 0, 16],
+        [-4, 0, 0, 4, 0, 0, 16],
+        [-4, 0, 0, 0, 4, 0, 16],
+    ],
+    [
+        [-2, 8, 0, 0, 0, 10, 0],
+        [-1, 3, 8, 0, 0, 6, 0],
+        [-1, 2, 3, 8, 0, 4, 0],
+        [0, 1, 2, 3, 8, 2, 0],
+        [-1, 4, 0, 0, 0, 3, 10],
+        [-1, 3, 4, 0, 0, 4, 6],
+        [-1, 2, 3, 4, 0, 4, 4],
+        [-1, 2, 2, 3, 4, 3, 3],
+    ],
+    [
+        [-12, 14, 0, 0, 0, 14, 0],
+        [-10, 0, 14, 0, 0, 12, 0],
+        [-9, 0, 0, 14, 0, 11, 0],
+        [-8, 0, 0, 0, 14, 10, 0],
+        [-10, 12, 0, 0, 0, 0, 14],
+        [-9, 1, 12, 0, 0, 0, 12],
+        [-8, 0, 0, 12, 0, 1, 11],
+        [-7, 0, 0, 1, 12, 1, 9],
+    ],
+]

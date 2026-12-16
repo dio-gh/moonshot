@@ -1,0 +1,113 @@
+// Convert normalized Q24 CELT spectra into fixed-point inverse MDCT input.
+// Based on libopus 1.6.1 celt/bands.c and celt/mathops.h (no QEXT).
+// Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
+// Written by Jean-Marc Valin. See LICENSE-libopus for the BSD terms.
+
+pri const CELT_ENERGY_MEANS_Q4 : roarray[21] base.u8 = [
+        103, 100, 92, 85, 81, 77, 72, 70, 78, 75, 73,
+        71, 78, 74, 69, 72, 70, 74, 76, 71, 60,
+]
+
+// Scale one 48 kHz channel from signed Q24 coefficient bit patterns into
+// packed, little-endian i32 MDCT input. The caller supplies distinct input
+// and output storage. The first 120<<lm output words are written; bins
+// outside the active band range and signaled silence are zero.
+pub func celt_log_energy.denormalize!(
+        normalized: nptr array[960] base.u32,
+        dst: slice base.u8,
+        channel: base.u32,
+        lm: base.u32) base.status {
+    var band   : base.u32
+    var bin    : base.u32
+    var end    : base.u32[..= 800]
+    var mul    : base.u32[..= 8]
+    var n      : base.u32[..= 960]
+    var slot   : base.u32[..= 41]
+    var log    : base.u32
+    var shift  : base.u32
+    var gain   : base.u32
+    var round  : base.u32
+    var scaled : base.u32
+    var out    : slice base.u8
+    var word   : slice base.u8
+    if not this.pending {
+        return base."#bad call sequence"
+    }
+    if (args.normalized == nullptr) or (args.lm > 3) or (args.channel >= 2) or
+            (args.channel >= this.channels) {
+        return base."#bad argument"
+    }
+    mul = (1 as base.u32) << args.lm
+    n = 120 * mul
+    if args.dst.length() < ((4 * n) as base.u64) {
+        return base."#bad argument"
+    }
+    out = args.dst
+    while band < 21,
+            inv args.normalized <> nullptr, {
+        end = (CELT_BAND_EDGES[band + 1] as base.u32) * mul
+        gain = 0
+        shift = 0
+        round = 0
+        if (not this.silent) and (band >= this.start_band) and (band < this.end_band) and (args.channel < 2) {
+            slot = (2 * band) + args.channel
+            log = this.frame[slot] ~mod+ ((CELT_ENERGY_MEANS_Q4[band] as base.u32) << 20)
+            shift = (17 as base.u32) ~mod- this.arithmetic.sign_extend_rshift_u32(a: log, n: 24)
+            if (shift & CELT_ENERGY_SIGN) <> 0 {
+                // Match the fixed-point cap for extreme encoded gains.
+                gain = 0x7FFF_FFFF
+                shift = 0
+            } else if shift >= 31 {
+                shift = 0
+            } else {
+                gain = this.exp2_gain(frac_q24: log & 0xFF_FFFF)
+                round = ((1 as base.u32) << shift) >> 1
+            }
+        }
+        while (bin < end) and (bin < 960) and (out.length() >= 4),
+                inv args.normalized <> nullptr, {
+            scaled = 0
+            if (gain <> 0) and (shift <= 30) {
+                scaled = this.mul_q31(a: args.normalized[bin] ~mod<< 6, b: gain)
+                scaled = this.arithmetic.sign_extend_rshift_u32(a: scaled ~mod+ round, n: shift)
+            }
+            word = out[.. 4]
+            word.poke_u32le!(a: scaled)
+            out = out[4 ..]
+            bin ~sat+= 1
+        }
+        band ~sat+= 1
+    }
+    while (bin < n) and (out.length() >= 4) {
+        word = out[.. 4]
+        word.poke_u32le!(a: 0)
+        out = out[4 ..]
+        bin ~sat+= 1
+    }
+    if bin <> n {
+        return base."#bad argument"
+    }
+    return ok
+}
+
+pri func celt_log_energy.exp2_gain(frac_q24: base.u32[..= 0xFF_FFFF]) base.u32 {
+    var x    : base.u32[..= 16384]
+    var term : base.u32
+    // The base fixed-point path rounds to Q10, then evaluates the
+    // cubic in Q15 steps. Keep the rounding point even at 1024.
+    x = ((args.frac_q24 + 8192) >> 14) << 4
+    term = 14819 + ((10204 * x) >> 15)
+    term = 22804 + ((term * x) >> 15)
+    term = 16383 + ((term * x) >> 15)
+    return term << 16
+}
+
+pri func celt_log_energy.mul_q31(a: base.u32, b: base.u32) base.u32 {
+    var left    : base.u64
+    var right   : base.u64
+    var product : base.u64
+    left = this.arithmetic.sign_extend_convert_u32_u64(a: args.a)
+    right = this.arithmetic.sign_extend_convert_u32_u64(a: args.b)
+    product = left ~mod* right
+    return (this.arithmetic.sign_extend_rshift_u64(a: product, n: 31) & 0xFFFF_FFFF) as base.u32
+}

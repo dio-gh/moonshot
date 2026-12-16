@@ -1,0 +1,246 @@
+// Complete 8-bit halos. A vector represents two luma rows or all
+// four chroma rows. A horizontal shuffle picks two sets of eight bytes
+// from the preloaded neighborhood for each directional displacement.
+// The AVX2 tier permits three-operand byte operations on 128-bit lanes.
+// Keep all shifts at word width and clear leaked bits per byte.
+pri func cdef_filter.filter_inner8!(dst: slice base.u8, src: roslice base.u8,
+        stride: base.u32, pitch_out: base.u32[..= 65536], wide: base.bool, direction: base.u32[..= 7],
+        parity: base.u32[..= 1], primary: base.u32[..= 60], secondary: base.u32[..= 60],
+        primary_shift: base.u32[..= 8], secondary_shift: base.u32[..= 8]) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func cdef_filter.filter_inner8_x86_avx2!(dst: slice base.u8, src: roslice base.u8,
+        stride: base.u32, pitch_out: base.u32[..= 65536], wide: base.bool, direction: base.u32[..= 7],
+        parity: base.u32[..= 1], primary: base.u32[..= 60], secondary: base.u32[..= 60],
+        primary_shift: base.u32[..= 8], secondary_shift: base.u32[..= 8]) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_sse42_utility
+    var rows : array[13] base.x86_m128i
+    var shuffle : array[5] base.x86_m128i
+    var zero : base.x86_m128i
+    var shape : base.x86_m128i
+    var center : base.x86_m128i
+    var minimum : base.x86_m128i
+    var maximum : base.x86_m128i
+    var near : base.x86_m128i
+    var far : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var strength : base.x86_m128i
+    var taps : base.x86_m128i
+    var sum_lo : base.x86_m128i
+    var sum_hi : base.x86_m128i
+    var clear : base.x86_m128i
+    var primary : base.x86_m128i
+    var secondary : base.x86_m128i
+    var pmask : base.x86_m128i
+    var smask : base.x86_m128i
+    var ordered : array[3] base.u32[..= 7]
+    var pos : base.u64
+    var previous : base.x86_m128i
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var row : base.u32[..= 12]
+    var n : base.u32[..= 12]
+    var step : base.u32[..= 2]
+    var i : base.u32[..= 8]
+    var dx : base.u32[..= 4]
+    var dy : base.u32[..= 4]
+    var group : base.u32[..= 3]
+    var dist : base.u32[..= 2]
+    var dir : base.u32[..= 7]
+    var shift : base.u32[..= 8]
+    var clip : base.bool
+
+    zero = util.make_m128i_zeroes()
+    shape = util.make_m128i_single_u64(a: 0x0B0A_0908_0302_0100)
+    n = 8
+    step = 2
+    if args.wide {
+        shape = util.make_m128i_single_u64(a: 0x0706_0504_0302_0100)
+        n = 12
+        step = 1
+    }
+    while (row < n) and (row < 12) {
+        pos = (row as base.u64) * (args.stride as base.u64)
+        if pos > args.src.length() {
+            return false
+        }
+        src = args.src[pos ..]
+        if args.wide {
+            if src.length() < 12 {
+                return false
+            }
+            rows[row] = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[4 .. 12].peek_u64le() >> 32)
+        } else {
+            if src.length() < 8 {
+                return false
+            }
+            a = util.make_m128i_single_u64(a: src.peek_u64le())
+            if row > 0 {
+                rows[row - 1] = previous._mm_unpacklo_epi64(b: a)
+            }
+            previous = a
+        }
+        row += 1
+    }
+    while i < 5 {
+        shuffle[i] = shape._mm_add_epi8(b: util.make_m128i_repeat_u8(a: i as base.u8))
+        i += 1
+    }
+    primary = util.make_m128i_repeat_u8(a: args.primary as base.u8)
+    secondary = util.make_m128i_repeat_u8(a: args.secondary as base.u8)
+    pmask = util.make_m128i_repeat_u8(a: ((255 as base.u32) >> args.primary_shift) as base.u8)
+    smask = util.make_m128i_repeat_u8(a: ((255 as base.u32) >> args.secondary_shift) as base.u8)
+    ordered[0] = args.direction
+    ordered[1] = (args.direction + 2) & 7
+    ordered[2] = (args.direction + 6) & 7
+    clip = (args.primary <> 0) and (args.secondary <> 0)
+    i = 0
+    while i <= 6 {
+        center = rows[i + 2]._mm_shuffle_epi8(b: shuffle[2])
+        center = center._mm_unpacklo_epi64(b: rows[i + 2 + step]._mm_shuffle_epi8(b: shuffle[2]))
+        minimum = center
+        maximum = center
+        sum_lo = zero
+        sum_hi = zero
+        group = 0
+        if args.primary == 0 {
+            group = 1
+        }
+        while group < 3, inv i <= 6, {
+            dir = ordered[group]
+            if group == 0 {
+                strength = primary
+                shift = args.primary_shift
+                clear = pmask
+                taps = util.make_m128i_repeat_u16(a: 0x0204)
+                if args.parity <> 0 {
+                    taps = util.make_m128i_repeat_u16(a: 0x0303)
+                }
+            } else {
+                if args.secondary == 0 {
+                    break
+                }
+                strength = secondary
+                shift = args.secondary_shift
+                clear = smask
+                taps = util.make_m128i_repeat_u16(a: 0x0102)
+            }
+            dist = 0
+            while dist < 2, inv i <= 6, inv group < 3, {
+                dx = CDEF_DISPLACEMENT[dir][dist][0]
+                dy = CDEF_DISPLACEMENT[dir][dist][1]
+                a = rows[i + dy]._mm_shuffle_epi8(b: shuffle[dx])
+                a = a._mm_unpacklo_epi64(b: rows[i + dy + step]._mm_shuffle_epi8(b: shuffle[dx]))
+                dx = 4 - dx
+                dy = 4 - dy
+                b = rows[i + dy]._mm_shuffle_epi8(b: shuffle[dx])
+                b = b._mm_unpacklo_epi64(b: rows[i + dy + step]._mm_shuffle_epi8(b: shuffle[dx]))
+                if clip {
+                    minimum = minimum._mm_min_epu8(b: a._mm_min_epu8(b: b))
+                    maximum = maximum._mm_max_epu8(b: a._mm_max_epu8(b: b))
+                }
+                // Unsigned max minus min is the exact byte magnitude,
+                // even for 0 against 255. Mask away the adjacent byte's
+                // bits after shifting each word, then restore the sign.
+                lo = a._mm_min_epu8(b: center)
+                hi = a._mm_max_epu8(b: center)
+                a = a._mm_cmpeq_epi8(b: lo)
+                hi = hi._mm_sub_epi8(b: lo)
+                lo = hi._mm_srli_epi16(imm8: shift)._mm_and_si128(b: clear)
+                lo = strength._mm_sub_epi8(b: lo._mm_min_epu8(b: strength))
+                a = lo._mm_min_epu8(b: hi)._mm_xor_si128(b: a)._mm_sub_epi8(b: a)
+                lo = b._mm_min_epu8(b: center)
+                hi = b._mm_max_epu8(b: center)
+                b = b._mm_cmpeq_epi8(b: lo)
+                hi = hi._mm_sub_epi8(b: lo)
+                lo = hi._mm_srli_epi16(imm8: shift)._mm_and_si128(b: clear)
+                lo = strength._mm_sub_epi8(b: lo._mm_min_epu8(b: strength))
+                b = lo._mm_min_epu8(b: hi)._mm_xor_si128(b: b)._mm_sub_epi8(b: b)
+                if dist == 0 {
+                    near = a._mm_add_epi8(b: b)
+                } else {
+                    far = a._mm_add_epi8(b: b)
+                }
+                dist += 1
+            }
+            sum_lo = sum_lo._mm_add_epi16(b: taps._mm_maddubs_epi16(b: near._mm_unpacklo_epi8(b: far)))
+            sum_hi = sum_hi._mm_add_epi16(b: taps._mm_maddubs_epi16(b: near._mm_unpackhi_epi8(b: far)))
+            group += 1
+        }
+        // Both strengths are 8-bit, so the absolute weighted sum is
+        // at most 12 * (15 + 4). Round ties away from zero.
+        a = util.make_m128i_repeat_u16(a: 264)
+        lo = sum_lo._mm_add_epi16(b: a)._mm_sub_epi16(b: sum_lo._mm_srli_epi16(imm8: 15))
+        hi = sum_hi._mm_add_epi16(b: a)._mm_sub_epi16(b: sum_hi._mm_srli_epi16(imm8: 15))
+        a = util.make_m128i_repeat_u16(a: 16)
+        lo = center._mm_unpacklo_epi8(b: zero)._mm_add_epi16(b: lo._mm_srli_epi16(imm8: 4))._mm_sub_epi16(b: a)
+        hi = center._mm_unpackhi_epi8(b: zero)._mm_add_epi16(b: hi._mm_srli_epi16(imm8: 4))._mm_sub_epi16(b: a)
+        a = lo._mm_packus_epi16(b: hi)
+        if clip {
+            a = a._mm_max_epu8(b: minimum)._mm_min_epu8(b: maximum)
+        }
+        if not args.wide {
+            dst = args.dst
+            if dst.length() < 4 {
+                return false
+            }
+            dst[.. 4].poke_u32le!(a: a._mm_extract_epi32(imm8: 0))
+            pos = args.pitch_out as base.u64
+            if pos > args.dst.length() {
+                return false
+            }
+            dst = args.dst[pos ..]
+            if dst.length() < 4 {
+                return false
+            }
+            dst[.. 4].poke_u32le!(a: a._mm_extract_epi32(imm8: 1))
+            pos = 2 * (args.pitch_out as base.u64)
+            if pos > args.dst.length() {
+                return false
+            }
+            dst = args.dst[pos ..]
+            if dst.length() < 4 {
+                return false
+            }
+            dst[.. 4].poke_u32le!(a: a._mm_extract_epi32(imm8: 2))
+            pos = 3 * (args.pitch_out as base.u64)
+            if pos > args.dst.length() {
+                return false
+            }
+            dst = args.dst[pos ..]
+            if dst.length() < 4 {
+                return false
+            }
+            dst[.. 4].poke_u32le!(a: a._mm_extract_epi32(imm8: 3))
+            return true
+        }
+        pos = (i as base.u64) * (args.pitch_out as base.u64)
+        if pos > args.dst.length() {
+            return false
+        }
+        dst = args.dst[pos ..]
+        if dst.length() < 8 {
+            return false
+        }
+        a.store_slice64!(a: dst)
+        pos ~sat+= args.pitch_out as base.u64
+        if pos > args.dst.length() {
+            return false
+        }
+        dst = args.dst[pos ..]
+        if dst.length() < 8 {
+            return false
+        }
+        a._mm_srli_si128(imm8: 8).store_slice64!(a: dst)
+        i += 2
+    }
+    return true
+}

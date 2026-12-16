@@ -1,0 +1,442 @@
+// AV1 v1.0.0 Errata 1 §§7.9 and 7.19. Saved and projected motion
+// fields share a caller-owned grid with one little-endian word per 8x8
+// luma region. Zero means unavailable. Each other word stores two
+// biased signed 13-bit Q3 components and a positive five-bit distance.
+
+// Floor(16384 / distance). AV1 rounds after applying this approximation.
+pri const INTER_MOTION_DIVISOR : roarray[32] base.u32[..= 16384] = [
+        0, 16384, 8192, 5461, 4096, 3276, 2730, 2340,
+        2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
+        1024, 963, 910, 862, 819, 780, 744, 712,
+        682, 655, 630, 606, 585, 564, 546, 528,
+]
+
+// LAST, BWDREF, ALTREF2, ALTREF and LAST2.
+pri const INTER_MOTION_PROJECTION_ORDER : roarray[5] base.u32[..= 7] = [1, 5, 6, 7, 2]
+
+pub struct inter_motion_field?(
+        source_mask : base.u32,
+) + (
+        source_offsets   : array[8] base.u64,
+        source_widths    : array[8] base.u32,
+        source_heights   : array[8] base.u32,
+        source_types     : array[8] base.u32,
+        source_hints     : array[8] base.u32,
+        last_altref_hint : base.u32,
+)
+
+// Stage the validated pre-refresh source metadata. Names are AV1's
+// LAST_FRAME (1) through ALTREF_FRAME (7). Only LAST uses saved_altref_hint.
+pub func inter_motion_field.set_source!(name: base.u32, offset: base.u64, width: base.u32,
+        height: base.u32, frame_type: base.u32, order_hint: base.u32, saved_altref_hint: base.u32) base.status {
+    if (args.name == 0) or (args.name > 7) or (args.width == 0) or (args.width > 65536) or
+            (args.height == 0) or (args.height > 65536) or (args.frame_type > 3) or
+            (args.order_hint > 255) or (args.saved_altref_hint > 255) {
+        return base."#bad argument"
+    }
+    this.source_offsets[args.name & 7] = args.offset
+    this.source_widths[args.name & 7] = args.width
+    this.source_heights[args.name & 7] = args.height
+    this.source_types[args.name & 7] = args.frame_type
+    this.source_hints[args.name & 7] = args.order_hint
+    if args.name == 1 {
+        this.last_altref_hint = args.saved_altref_hint
+    }
+    this.source_mask |= (1 as base.u32) << (args.name & 7)
+    return ok
+}
+
+// Apply AV1's reference selection order to a bank of saved fields.
+// The destination must be separate from the bank. All seven source
+// descriptors must be staged, and are consumed even on error.
+pub func inter_motion_field.estimate!(dst: slice base.u8, bank: roslice base.u8,
+        width: base.u32, height: base.u32, order_hint: base.u32, order_hint_bits: base.u32) base.status {
+    var status       : base.status
+    var mask         : base.u32
+    var midpoint     : base.u32[..= 128]
+    var modulus      : base.u32[..= 256]
+    var role         : base.u32[..= 7]
+    var pass         : base.u32[..= 5]
+    var remaining    : base.u32[..= 2]
+    var cell_count_x : base.u32[..= 8192]
+    var cell_count_y : base.u32[..= 8192]
+    var length       : base.u64
+    var offset       : base.u64
+    var end          : base.u64
+    var distance     : base.i32
+
+    mask = this.source_mask
+    this.source_mask = 0
+    if (mask <> 254) or (args.order_hint_bits == 0) or (args.order_hint_bits > 8) {
+        return base."#bad argument"
+    }
+    midpoint = (1 as base.u32) << ((args.order_hint_bits ~sat- 1) & 7)
+    modulus = 2 * midpoint
+    if args.order_hint >= modulus {
+        return base."#bad argument"
+    }
+    status = this.start!(dst: args.dst, width: args.width, height: args.height)
+    if not status.is_ok() {
+        return status
+    }
+    length = this.workbuf_len(width: args.width, height: args.height)
+    cell_count_x = (args.width.min(no_more_than: 65536) + 7) >> 3
+    cell_count_y = (args.height.min(no_more_than: 65536) + 7) >> 3
+    remaining = 2
+    while pass < 5 {
+        role = INTER_MOTION_PROJECTION_ORDER[pass]
+        pass += 1
+        if (pass >= 4) and (remaining == 0) {
+            break
+        }
+        if (this.source_types[role] & 1) == 0 {
+            continue
+        }
+        if (((this.source_widths[role].min(no_more_than: 65536) + 7) >> 3) <> cell_count_x) or
+                (((this.source_heights[role].min(no_more_than: 65536) + 7) >> 3) <> cell_count_y) {
+            continue
+        }
+        if this.source_hints[role] >= modulus {
+            return base."#bad argument"
+        }
+        distance = this.relative_distance(a: this.source_hints[role], b: args.order_hint, midpoint: midpoint)
+        if (pass >= 2) and (pass <= 4) and (distance <= (0 as base.i32)) {
+            continue
+        }
+        if role == 1 {
+            if this.last_altref_hint == this.source_hints[4] {
+                continue
+            }
+        } else {
+            remaining ~sat-= 1
+        }
+        if (distance < -31) or (distance > (31 as base.i32)) {
+            continue
+        }
+        offset = this.source_offsets[role]
+        end = offset ~sat+ length
+        if (offset > end) or (end > args.bank.length()) {
+            return "#short AV1 work buffer"
+        }
+        status = this.project!(dst: args.dst, src: args.bank[offset .. end], width: args.width,
+                height: args.height, distance: distance, reverse: (role == 1) or (role == 2))
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func inter_motion_field.relative_distance(a: base.u32, b: base.u32,
+        midpoint: base.u32[..= 128]) base.i32 {
+    var difference : base.u32
+    var low        : base.u32[..= 127]
+    var high       : base.u32[..= 128]
+
+    difference = args.a ~mod- args.b
+    low = difference & (args.midpoint ~sat- 1) & 127
+    high = difference & args.midpoint & 255
+    return (low as base.i32) - (high as base.i32)
+}
+
+// Dimensions are coded luma samples. A return value of zero means that
+// the dimensions are outside the AV1 frame size limits.
+pub func inter_motion_field.workbuf_len(width: base.u32, height: base.u32) base.u64 {
+    if (args.width == 0) or (args.width > 65536) or (args.height == 0) or (args.height > 65536) {
+        return 0
+    }
+    return (4 * (((args.width.min(no_more_than: 65536) + 7) >> 3) as base.u64)) *
+            (((args.height.min(no_more_than: 65536) + 7) >> 3) as base.u64)
+}
+
+pub func inter_motion_field.start!(dst: slice base.u8, width: base.u32, height: base.u32) base.status {
+    var required : base.u64
+
+    required = this.workbuf_len(width: args.width, height: args.height)
+    if required == 0 {
+        return base."#bad argument"
+    }
+    if required > args.dst.length() {
+        return "#short AV1 work buffer"
+    }
+    args.dst[.. required].bulk_memset!(byte_value: 0)
+    return ok
+}
+
+// Store motion for a coded block. x, y and the plane edge are measured
+// in 4x4 luma units, and w/h are log2 of the block's size in those units.
+// Intra or a missing second reference passes zero for its distances.
+// The signed hint distances are computed separately in each direction
+// because opposite directions share the same sign at the wrap midpoint.
+pub func inter_motion_field.store!(dst: slice base.u8, width: base.u32, height: base.u32,
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32,
+        ref_to_current1: base.i32, current_to_ref1: base.i32, row1: base.i32, col1: base.i32,
+        ref_to_current2: base.i32, current_to_ref2: base.i32, row2: base.i32, col2: base.i32) base.status {
+    var required  : base.u64
+    var grid_cols : base.u32[..= 8192]
+    var grid_rows : base.u32[..= 8192]
+    var left      : base.u32[..= 8191]
+    var top       : base.u32[..= 8191]
+    var right     : base.u32[..= 8192]
+    var bottom    : base.u32[..= 8192]
+    var grid_end  : base.u32[..= 8207]
+    var word      : base.u32
+    var cell      : slice base.u8
+    var grid_y    : base.u32[..= 8192]
+    var offset    : base.u64
+    var end       : base.u64
+
+    if (args.x > 16383) or (args.y > 16383) or (args.w > 5) or (args.h > 5) {
+        return base."#bad argument"
+    }
+    required = this.workbuf_len(width: args.width, height: args.height)
+    grid_cols = (args.width.min(no_more_than: 65536) + 7) >> 3
+    grid_rows = (args.height.min(no_more_than: 65536) + 7) >> 3
+    left = args.x >> 1
+    top = args.y >> 1
+    if (required == 0) or (left >= grid_cols) or (top >= grid_rows) {
+        return base."#bad argument"
+    }
+    if required > args.dst.length() {
+        return "#short AV1 work buffer"
+    }
+    if this.can_store(ref_to_current: args.ref_to_current2, row: args.row2, col: args.col2) {
+        word = this.pack(row: args.row2, col: args.col2, distance: args.current_to_ref2)
+    } else if this.can_store(ref_to_current: args.ref_to_current1, row: args.row1, col: args.col1) {
+        word = this.pack(row: args.row1, col: args.col1, distance: args.current_to_ref1)
+    }
+    grid_end = left + ((((1 as base.u32) << args.w) + 1) >> 1)
+    right = grid_end.min(no_more_than: grid_cols)
+    grid_end = top + ((((1 as base.u32) << args.h) + 1) >> 1)
+    bottom = grid_end.min(no_more_than: grid_rows)
+    grid_y = top
+    while (grid_y < 8192) and (grid_y < bottom) {
+        // A block covers a contiguous run of complete motion words per
+        // row. Validate that run once, including the clipped final block.
+        offset = 4 * ((((grid_y as base.u64) * (grid_cols as base.u64))) + (left as base.u64))
+        end = 4 * ((((grid_y as base.u64) * (grid_cols as base.u64))) + (right as base.u64))
+        grid_y += 1
+        if (offset > end) or (end > args.dst.length()) {
+            return "#short AV1 work buffer"
+        }
+        iterate (cell = args.dst[offset .. end])(length: 4, advance: 4, unroll: 1) {
+            cell.poke_u32le!(a: word)
+        }
+    }
+    return ok
+}
+
+// Apply a source already selected by the motion-field estimation process.
+// The source and destination must be separate buffers of the same coded
+// geometry. Existing destination entries survive holes in this source.
+// distance is source order minus current order, with AV1 hint wraparound.
+pub func inter_motion_field.project!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, distance: base.i32, reverse: base.bool) base.status {
+    var required  : base.u64
+    var grid_cols : base.u32[..= 8192]
+    var grid_rows : base.u32[..= 8192]
+    var grid_x    : base.u32[..= 8192]
+    var grid_y    : base.u32[..= 8192]
+    var numerator : base.i32[-31 ..= 31]
+    var scale     : base.i64[-507904 ..= 507904]
+    var distance  : base.i64
+    var word      : base.u32
+    var same_cell : base.u32
+    var read      : roslice base.u8
+    var write     : slice base.u8
+    var y         : base.u32[..= 8191]
+    var row       : base.i64[-256 ..= 8447]
+    var col       : base.i64[-256 ..= 8447]
+    var base_row  : base.i64
+    var base_col  : base.i64
+    var shift_row : base.i32[-255 ..= 255]
+    var shift_col : base.i32[-255 ..= 255]
+    var offset    : base.u64
+    var end       : base.u64
+
+    required = this.workbuf_len(width: args.width, height: args.height)
+    if required == 0 {
+        return base."#bad argument"
+    }
+    if (required > args.dst.length()) or (required > args.src.length()) {
+        return "#short AV1 work buffer"
+    }
+    distance = args.distance as base.i64
+    if (distance < -31) or (distance > 31) {
+        return ok
+    }
+    numerator = distance as base.i32
+    grid_cols = (args.width.min(no_more_than: 65536) + 7) >> 3
+    grid_rows = (args.height.min(no_more_than: 65536) + 7) >> 3
+    // For reverse references, projection negates distance and the
+    // final offset. Both roundings and clipping are odd functions, so
+    // these two sign changes cancel exactly, even at a rounding tie.
+    while (grid_y < 8192) and (grid_y < grid_rows) {
+        y = grid_y
+        grid_y += 1
+        offset = 4 * (y as base.u64) * (grid_cols as base.u64)
+        end = 4 * (grid_y as base.u64) * (grid_cols as base.u64)
+        if (offset > end) or (end > args.src.length()) or (end > args.dst.length()) {
+            return "#short AV1 work buffer"
+        }
+        grid_x = 0
+        iterate (read = args.src[offset .. end], write = args.dst[offset .. end])(length: 4, advance: 4, unroll: 1) {
+            word = read.peek_u32le()
+            // A saved vector whose two projected shifts truncate to zero
+            // maps each occurrence to its own 8x8 cell. Keep raster order
+            // so that later samples still win collisions. Zero is a hole.
+            if (word <> 0) and (word == same_cell) {
+                write.poke_u32le!(a: word)
+            } else if this.valid_word(word: word) {
+                scale = (numerator as base.i64) * (INTER_MOTION_DIVISOR[(word >> 26) & 31] as base.i64)
+                shift_row = this.grid_shift(biased: word & 8191, scale: scale)
+                shift_col = this.grid_shift(biased: (word >> 13) & 8191, scale: scale)
+                if (shift_row == 0) and (shift_col == 0) {
+                    same_cell = word
+                    write.poke_u32le!(a: word)
+                } else {
+                    row = (y as base.i64) + (shift_row as base.i64)
+                    col = (grid_x as base.i64) + (shift_col as base.i64)
+                    base_row = (y & 0x1FF8) as base.i64
+                    base_col = (grid_x & 0x1FF8) as base.i64
+                    if (row >= 0) and (row >= base_row) and (row < (base_row + 8)) and (row < (grid_rows as base.i64)) and
+                            (col >= 0) and (col >= (base_col - 8)) and
+                            (col < (base_col + 16)) and (col < (grid_cols as base.i64)) {
+                        offset = 4 * (((row as base.u64) * (grid_cols as base.u64)) + (col as base.u64))
+                        end = offset + 4
+                        if (offset > end) or (end > args.dst.length()) {
+                            return "#short AV1 work buffer"
+                        }
+                        if args.dst[offset .. end].length() < 4 {
+                            return "#short AV1 work buffer"
+                        }
+                        args.dst[offset .. end].poke_u32le!(a: word)
+                    }
+                }
+            }
+            // At most 8192 columns. Wrapping can only follow the last cell.
+            grid_x = (grid_x + 1) & 8191
+        }
+    }
+    return ok
+}
+
+pri func inter_motion_field.can_store(ref_to_current: base.i32, row: base.i32, col: base.i32) base.bool {
+    return (args.ref_to_current < (0 as base.i32)) and
+            (args.row >= -4095) and (args.row <= (4095 as base.i32)) and
+            (args.col >= -4095) and (args.col <= (4095 as base.i32))
+}
+
+pri func inter_motion_field.pack(row: base.i32, col: base.i32, distance: base.i32) base.u32 {
+    var row      : base.i64
+    var col      : base.i64
+    var distance : base.i64
+
+    row = args.row as base.i64
+    col = args.col as base.i64
+    distance = args.distance as base.i64
+    if (row < -4095) or (row > 4095) or (col < -4095) or (col > 4095) or (distance <= 0) or (distance > 31) {
+        return 0
+    }
+    return (((row + 4096) as base.u32) & 8191) |
+            ((((col + 4096) as base.u32) & 8191) << 13) |
+            (((distance as base.u32) & 31) << 26)
+}
+
+// Sample coordinates and stride are in 8x8 luma units.
+pri func inter_motion_field.sample(field: roslice base.u8, stride: base.u32[..= 8192],
+        x: base.u32[..= 8192], y: base.u32[..= 8192]) base.u32 {
+    var offset : base.u64
+    var end    : base.u64
+    var word   : base.u32
+
+    if args.x >= args.stride {
+        return 0
+    }
+    offset = 4 * (((args.y as base.u64) * (args.stride as base.u64)) + (args.x as base.u64))
+    end = offset + 4
+    if (offset > end) or (end > args.field.length()) {
+        return 0
+    }
+    if args.field[offset .. end].length() < 4 {
+        return 0
+    }
+    word = args.field[offset .. end].peek_u32le()
+    if not this.valid_word(word: word) {
+        return 0
+    }
+    return word
+}
+
+// Reject malformed words. Only valid saved vectors act as candidates.
+pri func inter_motion_field.valid_word(word: base.u32) base.bool {
+    return ((args.word >> 26) <> 0) and ((args.word >> 31) == 0) and
+            ((args.word & 8191) <> 0) and (((args.word >> 13) & 8191) <> 0)
+}
+
+// Project one component to the chosen reference, after flooring the
+// reciprocal and rounding the signed product to the nearest eighth.
+pri func inter_motion_field.component(word: base.u32, column: base.bool, distance: base.i32,
+        force_integer: base.bool, allow_high_precision: base.bool) base.i32[-16384 ..= 16384] {
+    var component : base.i64[-4096 ..= 4095]
+    var numerator : base.i64[-31 ..= 31]
+    var distance  : base.i64
+    var product   : base.i64[-0x7C00_0000 ..= 0x7C00_0000]
+    var magnitude : base.u64
+    var clipped   : base.u64[..= 16383]
+    var rounded   : base.u64[..= 16384]
+
+    component = ((args.word & 8191) as base.i64) - 4096
+    if args.column {
+        component = (((args.word >> 13) & 8191) as base.i64) - 4096
+    }
+    distance = args.distance as base.i64
+    if distance < -31 {
+        numerator = -31
+    } else if distance > 31 {
+        numerator = 31
+    } else {
+        numerator = distance
+    }
+    product = (component * numerator) * (INTER_MOTION_DIVISOR[(args.word >> 26) & 31] as base.i64)
+    if product <= -1 {
+        magnitude = (-product) as base.u64
+    } else {
+        magnitude = product as base.u64
+    }
+    magnitude = (magnitude + 8192) >> 14
+    clipped = magnitude.min(no_more_than: 16383)
+    rounded = clipped
+    if args.force_integer {
+        rounded = ((clipped + 3) >> 3) << 3
+    } else if not args.allow_high_precision {
+        rounded = (clipped >> 1) << 1
+    }
+    if product <= -1 {
+        return -(rounded as base.i32)
+    }
+    return rounded as base.i32
+}
+
+// Grid displacement needs the rounded Q3 projection divided by 64
+// toward zero. Work on the magnitude, combine the two shifts and
+// clip at 16383 >> 6. The maximum absolute product is 0x7C000000.
+pri func inter_motion_field.grid_shift(biased: base.u32[..= 8191],
+        scale: base.i64[-507904 ..= 507904]) base.i32[-255 ..= 255] {
+    var product : base.i64[-0x7C00_0000 ..= 0x7C00_0000]
+    var magnitude : base.u32[..= 0x7C00_0000]
+    var shift : base.u32[..= 255]
+
+    product = ((args.biased as base.i64) - 4096) * args.scale
+    if product <= -1 {
+        magnitude = (-product) as base.u32
+    } else {
+        magnitude = product as base.u32
+    }
+    magnitude = (magnitude + 8192) >> 20
+    shift = magnitude.min(no_more_than: 255)
+    if product <= -1 {
+        return -(shift as base.i32)
+    }
+    return shift as base.i32
+}

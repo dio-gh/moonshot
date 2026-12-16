@@ -1,0 +1,281 @@
+#include "audio-output.h"
+#include "../../opus/native_opus.h"
+#include "../../opus/opus_pcm_timeline.h"
+#include "../../opus/opus_speaker_layout.h"
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+#include "mp4-audio.h"
+#endif
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+#include "mkv-audio.h"
+#endif
+#ifdef WUFFS_VIEWER_FLAC_AUDIO
+#include "flac-audio.h"
+#endif
+#ifdef WUFFS_VIEWER_MP3_AUDIO
+#include "mp3-audio.h"
+#endif
+#ifdef WUFFS_VIEWER_AAC_AUDIO
+#include "aac-audio.h"
+#endif
+#ifdef WUFFS_VIEWER_OGG_AUDIO
+#include "ogg-audio.h"
+#endif
+
+#include <stdlib.h>
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+// Declarations only: mp4-audio.c holds the Wuffs AAC implementation, whose
+// downmixer presents surround Opus on stereo and mono endpoints.
+#define WUFFS_NONMONOLITHIC
+#include "wuffs-aac.c"
+#include "aac-pcm.h"
+#endif
+
+struct native_audio {
+  audio_emit_pcm emit;
+  audio_continue keep_going;
+  void* context;
+  unsigned family;
+  int16_t* ordered;
+  const char* error;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  // Surround Opus: FFmpeg's stereo downmix, or passthrough to speakers the
+  // endpoint has (aac-pcm.h). Windows never downmixes.
+  struct aac_pcm_output out;
+  unsigned out_channels;
+#endif
+};
+
+static bool supported_speakers(unsigned family, unsigned channels) {
+  return channels && ((family == 0 && channels <= 2) ||
+                     (family == 1 && channels <= OPUS_SPEAKER_CHANNELS));
+}
+
+static bool emit_pcm(void* context, const int16_t* samples, size_t frames,
+                     unsigned channels, int64_t timestamp_ns) {
+  struct native_audio* audio = context;
+  if (!supported_speakers(audio->family, channels) || frames > OPUS_PLAY_MAX_PACKET_FRAMES) {
+    audio->error = "Windows playback requires conventional mono, stereo or surround Opus.";
+    return false;
+  }
+  if (channels > 2) {
+    if (!audio->ordered) {
+      audio->ordered = malloc(OPUS_PLAY_MAX_PACKET_FRAMES * OPUS_SPEAKER_CHANNELS * sizeof *samples);
+      if (!audio->ordered) {
+        audio->error = "Allocating the Opus speaker-order buffer failed.";
+        return false;
+      }
+    }
+    const uint8_t* order = opus_speaker_layouts[channels].wave_to_vorbis;
+    for (size_t i = 0; i < frames * channels; i += channels) {
+      for (unsigned ch = 0; ch < channels; ++ch) audio->ordered[i + ch] = samples[i + order[ch]];
+    }
+    samples = audio->ordered;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    if (audio->out_channels != channels) {
+      struct aac_downmix_matrix matrix;
+      const char* error = aac_downmix_stereo_matrix(channels, opus_speaker_layouts[channels].mask,
+                                                    &matrix)
+          ? aac_pcm_output_open(&audio->out, OPUS_PLAY_SAMPLE_RATE, channels, &matrix)
+          : "Opus surround channels that FFmpeg cannot downmix are unsupported.";
+      if (error) {
+        audio->error = error;
+        return false;
+      }
+      audio->out_channels = channels;
+    }
+    // The output's buffers hold AAC_PCM_CHUNK frames at a time.
+    for (size_t done = 0; done < frames;) {
+      size_t n = frames - done < AAC_PCM_CHUNK ? frames - done : AAC_PCM_CHUNK;
+      const char* detail = NULL;
+      int64_t at = timestamp_ns + (int64_t)(done * 1000000000u / OPUS_PLAY_SAMPLE_RATE);
+      enum audio_decode_result step = aac_pcm_emit(&audio->out, samples + done * channels, n, at,
+                                                   audio->emit, audio->context, &detail);
+      if (detail) audio->error = detail;
+      if (step != AUDIO_DECODE_COMPLETE) return false;
+      done += n;
+    }
+    return true;
+#endif
+  }
+  return audio->emit(audio->context, samples, frames, channels, timestamp_ns);
+}
+
+static bool keep_reading(void* context) {
+  struct native_audio* audio = context;
+  return audio->keep_going(audio->context);
+}
+
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+// Matroska AAC, FLAC, PCM, MP3, AC-3 and Vorbis take the Matroska adapter.
+// Matroska Opus, and any file without such a track, take the WebM Opus reader,
+// on *opus_track when the language rule chose it (mkv-audio.h), else on the
+// reader's own choice (0).
+static bool matroska_adapter(FILE* source, uint64_t* opus_track) {
+  enum mkv_audio_codec codec = mkv_audio_detect_track(source, opus_track);
+  return codec == MKV_AUDIO_AAC || codec == MKV_AUDIO_FLAC || codec == MKV_AUDIO_PCM ||
+         codec == MKV_AUDIO_MP3 || codec == MKV_AUDIO_AC3 || codec == MKV_AUDIO_TRUEHD ||
+         codec == MKV_AUDIO_VORBIS ||
+         codec == MKV_AUDIO_UNSUPPORTED;
+}
+#endif
+
+enum audio_decode_result vp9_play_native_audio(
+    FILE* source, audio_emit_pcm emit, audio_continue keep_going, void* context,
+    const char** detail) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (mp4_audio_detect(source)) {
+    return mp4_play_native_audio(source, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_FLAC_AUDIO
+  if (flac_audio_detect(source)) return flac_play_native_audio(source, emit, keep_going, context, detail);
+#endif
+#ifdef WUFFS_VIEWER_MP3_AUDIO
+  if (mp3_audio_detect(source)) return mp3_play_native_audio(source, emit, keep_going, context, detail);
+#endif
+#ifdef WUFFS_VIEWER_OGG_AUDIO
+  if (ogg_audio_detect(source)) return ogg_play_native_audio(source, emit, keep_going, context, detail);
+#endif
+#ifdef WUFFS_VIEWER_AAC_AUDIO
+  if (aac_audio_detect(source)) return aac_play_native_audio(source, emit, keep_going, context, detail);
+#endif
+  uint64_t opus_track = 0;
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+  if (matroska_adapter(source, &opus_track)) {
+    return mkv_play_native_audio(source, emit, keep_going, context, detail);
+  }
+#endif
+  struct native_audio audio = {.emit = emit, .keep_going = keep_going, .context = context};
+  enum opus_play_result result = native_opus_decode_webm_track(
+      source, opus_track, emit_pcm, keep_reading, &audio, &audio.family, detail);
+  free(audio.ordered);
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_pcm_output_close(&audio.out);
+#endif
+  if (audio.error) {
+    *detail = audio.error;
+    return AUDIO_DECODE_ERROR;
+  }
+  switch (result) {
+    case OPUS_PLAY_COMPLETE: return AUDIO_DECODE_COMPLETE;
+    case OPUS_PLAY_NO_TRACK: return AUDIO_DECODE_NO_TRACK;
+    case OPUS_PLAY_STOPPED: return AUDIO_DECODE_STOPPED;
+    case OPUS_PLAY_ERROR: return AUDIO_DECODE_ERROR;
+  }
+  return AUDIO_DECODE_ERROR;
+}
+
+enum audio_decode_result vp9_play_native_audio_from(
+    FILE* source, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
+    void* context, const char** detail) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (mp4_audio_detect(source)) {
+    return mp4_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_FLAC_AUDIO
+  if (flac_audio_detect(source)) {
+    return flac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_MP3_AUDIO
+  if (mp3_audio_detect(source)) {
+    return mp3_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_OGG_AUDIO
+  if (ogg_audio_detect(source)) {
+    return ogg_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_AAC_AUDIO
+  if (aac_audio_detect(source)) {
+    return aac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+  if (matroska_adapter(source, NULL)) {
+    return mkv_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
+  }
+#endif
+#if !defined(WUFFS_VIEWER_MP4_AUDIO) && !defined(WUFFS_VIEWER_MKV_AUDIO)
+  (void)start_ns;
+#endif
+  // Opus restores from the file start to preserve prediction and PLC state.
+  return vp9_play_native_audio(source, emit, keep_going, context, detail);
+}
+
+struct audio_extent {
+  struct opus_pcm_timeline timeline;
+  audio_continue keep_going;
+  void* context;
+  bool have_samples;
+  int64_t first;
+  int64_t end;
+};
+
+static const char* extent_track(void* context, const struct opus_webm_track* track) {
+  struct audio_extent* scan = context;
+  // The OpusHead fields, read by opus/head.wuffs.
+  unsigned channels, family;
+  uint32_t pre_skip;
+  if (!native_opus_head_prefix(track->codec_private, track->codec_private_len, &channels, &family,
+                               &pre_skip) ||
+      !supported_speakers(family, channels)) {
+    return "Windows playback requires conventional mono, stereo or surround Opus.";
+  }
+  return opus_pcm_set_track(&scan->timeline, track, channels, pre_skip);
+}
+
+static const char* extent_packet(void* context, const struct opus_webm_packet* packet) {
+  struct audio_extent* scan = context;
+  struct opus_pcm_slice slice = {0};
+  const char* error = opus_pcm_select(&scan->timeline, packet, &slice);
+  if (error || !slice.frames) return error;
+  int64_t duration = opus_pcm_to_nanoseconds(slice.frames);
+  if (slice.timestamp_ns > INT64_MAX - duration) return "Opus audio extent overflows.";
+  int64_t end = slice.timestamp_ns + duration;
+  if (!scan->have_samples) scan->first = slice.timestamp_ns;
+  if (!scan->have_samples || end > scan->end) scan->end = end;
+  scan->have_samples = true;
+  return NULL;
+}
+
+static bool extent_continue(void* context) {
+  struct audio_extent* scan = context;
+  return !scan->keep_going || scan->keep_going(scan->context);
+}
+
+bool vp9_scan_native_audio(FILE* source, audio_continue keep_going, void* context,
+                           int64_t* first, int64_t* end) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (mp4_audio_detect(source)) {
+    return mp4_scan_native_audio(source, keep_going, context, first, end);
+  }
+#endif
+#ifdef WUFFS_VIEWER_FLAC_AUDIO
+  if (flac_audio_detect(source)) return flac_scan_native_audio(source, keep_going, context, first, end);
+#endif
+#ifdef WUFFS_VIEWER_MP3_AUDIO
+  if (mp3_audio_detect(source)) return mp3_scan_native_audio(source, keep_going, context, first, end);
+#endif
+#ifdef WUFFS_VIEWER_OGG_AUDIO
+  if (ogg_audio_detect(source)) return ogg_scan_native_audio(source, keep_going, context, first, end);
+#endif
+#ifdef WUFFS_VIEWER_AAC_AUDIO
+  if (aac_audio_detect(source)) return aac_scan_native_audio(source, keep_going, context, first, end);
+#endif
+  uint64_t opus_track = 0;
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+  if (matroska_adapter(source, &opus_track)) {
+    return mkv_scan_native_audio(source, keep_going, context, first, end);
+  }
+#endif
+  struct audio_extent scan = {.keep_going = keep_going, .context = context};
+  if (opus_webm_read_track(source, 0, opus_track, &scan, extent_track, extent_packet,
+                           extent_continue) ||
+      !scan.have_samples) return false;
+  *first = scan.first;
+  *end = scan.end;
+  return true;
+}

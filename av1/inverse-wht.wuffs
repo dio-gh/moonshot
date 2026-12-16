@@ -1,0 +1,91 @@
+// AV1 lossless 4x4 inverse Walsh-Hadamard transform. Both buffers are
+// row-major. The coefficient values include the lossless quantizer's
+// scale of four. The output is the signed residual before prediction.
+pri struct inverse_wht?()
+
+// AV1 §7.12 requires signed (BitDepth + 1)-bit residuals for lossless
+// blocks. Check them before pixel clipping can conceal a corrupt value.
+pri func color_tile_state.transform_lossless!(tx_w: base.u32, tx_h: base.u32) base.status {
+    var i : base.u32[..= 16]
+    var limit : base.i32[0 ..= 4096]
+
+    if (args.tx_w | args.tx_h) <> 0 {
+        return "#bad AV1 bitstream"
+    }
+    this.wht.transform!(coeffs: this.dequantized[..] as ptr array[16] base.i32,
+            residual: this.residual[..] as ptr array[16] base.i32)
+    limit = ((1 as base.u32) << this.bit_depth()) as base.i32
+    while i < 16 {
+        if (this.residual[i] < ((0 as base.i32) - limit)) or (this.residual[i] >= limit) {
+            return "#bad AV1 bitstream"
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func inverse_wht.transform!(coeffs: ptr array[16] base.i32,
+        residual: ptr array[16] base.i32) {
+    var row_pass : array[16] base.i64[-0x4000_0000 ..= 0x3FFF_FFFF]
+    var i : base.u32[..= 4]
+    var offset : base.u32[..= 12]
+    var a : base.i64
+    var b : base.i64
+    var c : base.i64
+    var d : base.i64
+    var even_sum : base.i64
+    var odd_sum : base.i64
+    var even_diff : base.i64
+    var odd_diff : base.i64
+
+    // AV1's lifting step rounds the first output up and the others down.
+    // These signed half-sums are the expanded form of that lifting step.
+    while i < 4 {
+        offset = 4 * i
+        a = this.unscale(value: args.coeffs[offset + 0])
+        b = this.unscale(value: args.coeffs[offset + 1])
+        c = this.unscale(value: args.coeffs[offset + 2])
+        d = this.unscale(value: args.coeffs[offset + 3])
+        even_sum = a + b
+        odd_sum = c + d
+        even_diff = a - b
+        odd_diff = c - d
+        row_pass[offset + 0] = this.row_half(value: (even_sum + odd_sum) + 1)
+        row_pass[offset + 1] = this.row_half(value: even_sum - odd_sum)
+        row_pass[offset + 2] = this.row_half(value: even_diff - odd_diff)
+        row_pass[offset + 3] = this.row_half(value: even_diff + odd_diff)
+        i += 1
+    }
+
+    i = 0
+    while i < 4 {
+        a = row_pass[i + 0]
+        b = row_pass[i + 4]
+        c = row_pass[i + 8]
+        d = row_pass[i + 12]
+        even_sum = a + b
+        odd_sum = c + d
+        even_diff = a - b
+        odd_diff = c - d
+        args.residual[i + 0] = this.column_half(value: (even_sum + odd_sum) + 1)
+        args.residual[i + 4] = this.column_half(value: even_sum - odd_sum)
+        args.residual[i + 8] = this.column_half(value: even_diff - odd_diff)
+        args.residual[i + 12] = this.column_half(value: even_diff + odd_diff)
+        i += 1
+    }
+}
+
+// Use an unsigned shift of the biased integer to floor toward minus infinity.
+pri func inverse_wht.unscale(value: base.i32) base.i64[-0x2000_0000 ..= 0x1FFF_FFFF] {
+    return (((((args.value as base.i64) + 0x8000_0000) as base.u64) >> 2) as base.i64) -
+            0x2000_0000
+}
+
+pri func inverse_wht.row_half(value: base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]) base.i64[-0x4000_0000 ..= 0x3FFF_FFFF] {
+    return ((((args.value + 0x8000_0000) as base.u64) >> 1) as base.i64) - 0x4000_0000
+}
+
+pri func inverse_wht.column_half(value: base.i64[-0x1_0000_0000 ..= 0xFFFF_FFFF]) base.i32 {
+    return (((((args.value + (0x1_0000_0000 as base.i64)) as base.u64) >> 1) as base.i64) -
+            0x8000_0000) as base.i32
+}

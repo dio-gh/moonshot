@@ -1,0 +1,235 @@
+// SILK stereo weights and mid/side reconstruction, RFC 6716 sections
+// 4.2.7.1, 4.2.7.2 and 4.2.8. Derived from libopus 1.6.1
+// silk/stereo_decode_pred.c, silk/stereo_MS_to_LR.c and silk/tables_other.c.
+// Copyright (c) 2006-2011, Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pri const SILK_STEREO_WEIGHT_JOINT : roarray[25] base.u8 = [
+        249, 247, 246, 245, 244, 234, 210, 202, 201, 200,
+        197, 174, 82, 59, 56, 55, 54, 46, 22, 12, 11, 10, 9, 7, 0,
+]
+pri const SILK_STEREO_WEIGHT_LOW : roarray[3] base.u8 = [171, 85, 0]
+pri const SILK_STEREO_WEIGHT_SUB : roarray[5] base.u8 = [205, 154, 102, 51, 0]
+pri const SILK_STEREO_ONLY_MID   : roarray[2] base.u8 = [64, 0]
+
+// Q13 endpoints biased by 32768 to interpolate their positive differences.
+pri const SILK_STEREO_WEIGHT : roarray[16] base.u16 = [
+        32768 - 13732, 32768 - 10050, 32768 - 8266, 32768 - 7526,
+        32768 - 6500, 32768 - 5000, 32768 - 2950, 32768 - 820,
+        32768 + 820, 32768 + 2950, 32768 + 5000, 32768 + 6500,
+        32768 + 7526, 32768 + 8266, 32768 + 10050, 32768 + 13732,
+]
+
+// Called before the mid-channel SILK indices on a stereo-coded frame,
+// after its global flags and any preceding redundancy. Returns two signed
+// Q13 weights packed as i16 bit patterns. The low word holds w0 minus w1
+// and the high word holds w1. As with other entropy symbols, the caller
+// checks failed() and the coded-bit budget before accepting the result.
+pub func range_reader.silk_stereo_predictors!(src: roslice base.u8) base.u32 {
+    var joint  : base.u32
+    var index0 : base.u32
+    var index1 : base.u32
+    var sub0   : base.u32
+    var sub1   : base.u32
+    var w0     : base.u32
+    var w1     : base.u32
+
+    joint = this.icdf!(src: args.src, cdf: SILK_STEREO_WEIGHT_JOINT[..], precision: 8)
+    index0 = this.icdf!(src: args.src, cdf: SILK_STEREO_WEIGHT_LOW[..], precision: 8)
+    sub0 = this.icdf!(src: args.src, cdf: SILK_STEREO_WEIGHT_SUB[..], precision: 8)
+    index1 = this.icdf!(src: args.src, cdf: SILK_STEREO_WEIGHT_LOW[..], precision: 8)
+    sub1 = this.icdf!(src: args.src, cdf: SILK_STEREO_WEIGHT_SUB[..], precision: 8)
+    if (joint >= 25) or (index0 >= 3) or (index1 >= 3) or (sub0 >= 5) or (sub1 >= 5) {
+        return 0
+    }
+    index0 += 3 * (joint / 5)
+    index1 += 3 * (joint % 5)
+    if (index0 >= 15) or (index1 >= 15) {
+        return 0
+    }
+    w0 = this.silk_stereo_weight(index: index0, fraction: sub0)
+    w1 = this.silk_stereo_weight(index: index1, fraction: sub1)
+    return ((w0 ~mod- w1) & 65535) | (((w1 & 65535) ^ 32768) << 16)
+}
+
+pri func range_reader.silk_stereo_weight(index: base.u32[..= 14], fraction: base.u32[..= 4]) base.u32 {
+    var low  : base.u32[..= 65535]
+    var high : base.u32[..= 65535]
+    var step : base.u32
+    low = SILK_STEREO_WEIGHT[args.index] as base.u32
+    high = SILK_STEREO_WEIGHT[args.index + 1] as base.u32
+    step = (((high ~sat- low) * 6554) >> 16)
+    return low + (step * ((2 * args.fraction) + 1))
+}
+
+// Present only if the corresponding regular side-channel VAD bit is clear
+// or the corresponding side-channel LBRR frame is absent for LBRR decoding.
+pub func range_reader.silk_stereo_mid_only!(src: roslice base.u8) base.u32 {
+    var bit : base.u32
+    bit = this.icdf!(src: args.src, cdf: SILK_STEREO_ONLY_MID[..], precision: 8)
+    return bit
+}
+
+pub struct silk_stereo?(
+        older_mid : base.i32,
+        last_mid  : base.i32,
+        last_side : base.i32,
+        previous  : base.u32,
+) + (
+        math : silk_fixed_math,
+)
+
+// Reconstruct one coded 10 ms or 20 ms SILK stereo frame into separate
+// left/right planes at its internal 8, 12 or 16 kHz rate. All planes use
+// signed LE16 PCM and must have separate storage. An empty side plane
+// supplies zeros for a mid-only frame. The first output uses the previous
+// frame's last mid and side samples, retaining the one-sample SILK delay.
+// Initialize a new receiver to begin stereo after a reset.
+pub func silk_stereo.render!(mid: roslice base.u8, side: roslice base.u8,
+        left: slice base.u8, right: slice base.u8, sample_rate: base.u32, predictors: base.u32) base.status {
+    var bytes_per_ms : base.u32[..= 32]
+    var ramp         : base.u32[..= 128]
+    var reciprocal   : base.u32[..= 1024]
+    var pred0        : base.i32
+    var pred1        : base.i32
+    var target0      : base.i32
+    var target1      : base.i32
+    var delta0       : base.i32
+    var delta1       : base.i32
+    var prev         : base.i32
+    var center       : base.i32
+    var next         : base.i32
+    var side_center  : base.i32
+    var predicted    : base.i32
+    var sample       : base.i32
+    var left         : slice base.u8
+    var right        : slice base.u8
+    var word         : slice base.u8
+    var mid          : roslice base.u8
+    var side         : roslice base.u8
+
+    if args.sample_rate == 8000 {
+        bytes_per_ms = 16
+        ramp = 64
+        reciprocal = 1024
+    } else if args.sample_rate == 12000 {
+        bytes_per_ms = 24
+        ramp = 96
+        reciprocal = 682
+    } else if args.sample_rate == 16000 {
+        bytes_per_ms = 32
+        ramp = 128
+        reciprocal = 512
+    } else {
+        return base."#bad argument"
+    }
+    if ((args.mid.length() <> ((10 * bytes_per_ms) as base.u64)) and
+            (args.mid.length() <> ((20 * bytes_per_ms) as base.u64))) or
+            ((args.side.length() <> 0) and (args.side.length() <> args.mid.length())) or
+            (args.left.length() < args.mid.length()) or (args.right.length() < args.mid.length()) {
+        return base."#bad argument"
+    }
+
+    target0 = this.signed_word(bits: args.predictors)
+    target1 = this.signed_word(bits: args.predictors >> 16)
+    pred0 = this.signed_word(bits: this.previous)
+    pred1 = this.signed_word(bits: this.previous >> 16)
+    delta0 = this.ramp_delta(target: target0, previous: pred0, reciprocal: reciprocal)
+    delta1 = this.ramp_delta(target: target1, previous: pred1, reciprocal: reciprocal)
+    prev = this.older_mid
+    center = this.last_mid
+    side_center = this.last_side
+    mid = args.mid
+    side = args.side
+    left = args.left
+    right = args.right
+    while (mid.length() >= 2) and (left.length() >= 2) and (right.length() >= 2) {
+        if ramp > 0 {
+            pred0 = this.math.wrap_i32(value: (pred0 as base.i64) + (delta0 as base.i64))
+            pred1 = this.math.wrap_i32(value: (pred1 as base.i64) + (delta1 as base.i64))
+            ramp -= 1
+        } else {
+            pred0 = target0
+            pred1 = target1
+        }
+        next = this.signed_word(bits: mid.peek_u16le() as base.u32)
+        predicted = this.predict(prior: prev, center: center, next: next, side: side_center,
+                pred0: pred0, pred1: pred1)
+        sample = this.clip_s16(value: (center as base.i64) + (predicted as base.i64))
+        word = left[.. 2]
+        word.poke_u16le!(a: this.word_bits(value: sample))
+        sample = this.clip_s16(value: (center as base.i64) - (predicted as base.i64))
+        word = right[.. 2]
+        word.poke_u16le!(a: this.word_bits(value: sample))
+        prev = center
+        center = next
+        side_center = 0
+        if side.length() >= 2 {
+            side_center = this.signed_word(bits: side.peek_u16le() as base.u32)
+            side = side[2 ..]
+        }
+        mid = mid[2 ..]
+        left = left[2 ..]
+        right = right[2 ..]
+    }
+    this.older_mid = prev
+    this.last_mid = center
+    this.last_side = side_center
+    this.previous = args.predictors
+    return ok
+}
+
+pri func silk_stereo.signed_word(bits: base.u32) base.i32 {
+    var word : base.u32[..= 65535]
+    word = args.bits & 65535
+    if word >= 32768 {
+        return (word as base.i32) - (65536 as base.i32)
+    }
+    return word as base.i32
+}
+
+pri func silk_stereo.word_bits(value: base.i32) base.u16 {
+    return ((((args.value as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 65535) as base.u16
+}
+
+pri func silk_stereo.clip_s16(value: base.i64) base.i32 {
+    if args.value < -32768 {
+        return -32768
+    }
+    if args.value > 32767 {
+        return 32767
+    }
+    return args.value as base.i32
+}
+
+pri func silk_stereo.ramp_delta(target: base.i32, previous: base.i32, reciprocal: base.u32[..= 1024]) base.i32 {
+    var difference : base.i32
+    // SMULBB uses the low signed 16 bits, including large legal jumps.
+    difference = this.math.wrap_i32(value: (args.target as base.i64) - (args.previous as base.i64))
+    difference = this.signed_word(bits: this.word_bits(value: difference) as base.u32)
+    return this.math.wrap_i32(value: this.math.round_shift(
+            value: (difference as base.i64) * (args.reciprocal as base.i64), shift: 16))
+}
+
+pri func silk_stereo.predict(prior: base.i32, center: base.i32, next: base.i32, side: base.i32,
+        pred0: base.i32, pred1: base.i32) base.i32 {
+    var low_pass  : base.i64
+    var middle    : base.i64
+    var weight0   : base.i32
+    var weight1   : base.i32
+    var unrounded : base.i64
+    var term0     : base.i32
+    var term1     : base.i32
+    low_pass = ((args.prior as base.i64) + (2 * (args.center as base.i64)) + (args.next as base.i64)) * 512
+    middle = (args.center as base.i64) * 2048
+    // Both predictor multiplications narrow the weight to signed 16 bits.
+    weight0 = this.signed_word(bits: this.word_bits(value: args.pred0) as base.u32)
+    weight1 = this.signed_word(bits: this.word_bits(value: args.pred1) as base.u32)
+    // Both prediction terms multiply signed 32-bit signal values by
+    // signed 16-bit weights before shifting the products by 16 bits.
+    low_pass = this.math.wrap_i32(value: low_pass) as base.i64
+    middle = this.math.wrap_i32(value: middle) as base.i64
+    term0 = this.math.wrap_i32(value: this.math.floor_shift(value: low_pass * (weight0 as base.i64), shift: 16))
+    term1 = this.math.wrap_i32(value: this.math.floor_shift(value: middle * (weight1 as base.i64), shift: 16))
+    unrounded = ((args.side as base.i64) * 256) + (term0 as base.i64) + (term1 as base.i64)
+    return this.clip_s16(value: this.math.round_shift(value: unrounded, shift: 8))
+}

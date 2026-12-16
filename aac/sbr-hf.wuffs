@@ -1,0 +1,1055 @@
+// SBR high band (ISO/IEC 14496-3 subpart 4, 4.6.18.6 and 4.6.18.7) as
+// aac_sbr_reference.SbrModel computes it in its standard mode: covariance
+// LPC of the low band, chirp factors, HF generation, envelope and noise
+// floor gains with the limiter and its boost, gain smoothing, the noise
+// floor and sinusoids, and the synthesis input (FFmpeg's sbr_x_gen).
+//
+// Subband samples are two's complement Q40 in 16-bit LSB units (as in
+// sbr-qmf.wuffs); correlations and energies are exact 128-bit sums;
+// everything derived from them is software floating point (sbr-float.wuffs)
+// with 62-bit mantissas. Chirp factors are Q56.
+
+pri struct sbr_hf?(
+    // Per DSP channel (0 ..= 7).
+    ypos : array[8] base.u8,
+    hist_valid : array[8] base.u8,
+    hist_pos : array[8] base.u32,
+) + (
+    bw : array[64] base.u64,
+    hfp : array[512] base.u8,
+    // Gain smoothing history: four slots of (gain, noise level) per band.
+    hist_g_m : array[2048] base.u64,
+    hist_g_e : array[2048] base.u32,
+    hist_q_m : array[2048] base.u64,
+    hist_q_e : array[2048] base.u32,
+    // The HF output Y, per channel, two frames (ypos), 64 rows (38 used),
+    // 64 subbands.
+    y_re : array[65536] base.u64,
+    y_im : array[65536] base.u64,
+
+    // Scratch: X_low (40 slots of 32 subbands, stride 32) and X_high (40
+    // slots of 64 subbands, stride 64).
+    xl_re : array[2048] base.u64,
+    xl_im : array[2048] base.u64,
+    xh_re : array[4096] base.u64,
+    xh_im : array[4096] base.u64,
+    // LPC coefficients per low subband.
+    a0r_m : array[64] base.u64,
+    a0r_e : array[64] base.u32,
+    a0i_m : array[64] base.u64,
+    a0i_e : array[64] base.u32,
+    a1r_m : array[64] base.u64,
+    a1r_e : array[64] base.u32,
+    a1i_m : array[64] base.u64,
+    a1i_e : array[64] base.u32,
+    // Per envelope (8) and SBR subband (64): gain, noise level, sinusoid
+    // level and sinusoid flag, and per envelope whether noise is allowed.
+    g_m : array[512] base.u64,
+    g_e : array[512] base.u32,
+    q_m : array[512] base.u64,
+    q_e : array[512] base.u32,
+    s_m : array[512] base.u64,
+    s_e : array[512] base.u32,
+    s_index : array[512] base.u8,
+    noise_ok : array[8] base.u8,
+    // Per SBR subband scratch.
+    eo_m : array[64] base.u64,
+    eo_e : array[64] base.u32,
+    qq_m : array[64] base.u64,
+    qq_e : array[64] base.u32,
+    ec_m : array[64] base.u64,
+    ec_e : array[64] base.u32,
+    mapped : array[64] base.u8,
+    harmonic : array[64] base.u8,
+)
+
+pri func sbr_hf.clear!() {
+    var i : base.u32
+
+    i = 0
+    while i < 8 {
+        this.ypos[i] = 0
+        this.hist_valid[i] = 0
+        this.hist_pos[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 64 {
+        this.bw[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 512 {
+        this.hfp[i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 65536 {
+        this.y_re[i] = 0
+        this.y_im[i] = 0
+        i ~mod+= 1
+    }
+}
+
+// X_low of channel c: slots 0 to 7 from the previous frame's analysis slots
+// 24 to 31 (subbands below kx0), slots 8 to 39 from this frame's (subbands
+// below kx1). Call after analysis! and before save_slots!.
+pri func decoder.sbr_low_band!(c: base.u32[..= 7], kx0: base.u32, kx1: base.u32) {
+    var s : base.u32
+    var k : base.u32
+    var i : base.u32
+
+    s = 0
+    while s < 40 {
+        k = 0
+        while k < 32 {
+            i = ((32 ~mod* s) ~mod+ k) & 2047
+            this.hf.xl_re[i] = 0
+            this.hf.xl_im[i] = 0
+            if s < 8 {
+                if k < args.kx0 {
+                    this.hf.xl_re[i] = this.qmf.w_prev_re[((256 * args.c) ~mod+ ((32 ~mod* s) ~mod+ k)) & 2047]
+                    this.hf.xl_im[i] = this.qmf.w_prev_im[((256 * args.c) ~mod+ ((32 ~mod* s) ~mod+ k)) & 2047]
+                }
+            } else if k < args.kx1 {
+                this.hf.xl_re[i] = this.qmf.w_re[((32 ~mod* (s - 8)) ~mod+ k) & 1023]
+                this.hf.xl_im[i] = this.qmf.w_im[((32 ~mod* (s - 8)) ~mod+ k) & 1023]
+            }
+            k ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+}
+
+// sum over 38 slots of a conj(b), a = X_low[sa + i][k & 63], b = X_low[sb + i][k & 63]:
+// the real part (imag false) or the imaginary part, as a software float.
+pri func decoder.sbr_corr!(k: base.u32, sa: base.u32, sb: base.u32, imag: base.bool) base.u64 {
+    var i : base.u32
+    var a : base.u32
+    var b : base.u32
+    var r : base.u64
+
+    this.qmf.acc_hi = 0
+    this.qmf.acc_lo = 0
+    i = 0
+    while i < 38 {
+        a = ((32 ~mod* (args.sa ~mod+ i)) ~mod+ args.k) & 2047
+        b = ((32 ~mod* (args.sb ~mod+ i)) ~mod+ args.k) & 2047
+        if args.imag {
+            this.qmf.mac!(a: this.hf.xl_im[a], b: this.hf.xl_re[b])
+            this.qmf.mac!(a: (0 as base.u64) ~mod- this.hf.xl_re[a], b: this.hf.xl_im[b])
+        } else {
+            this.qmf.mac!(a: this.hf.xl_re[a], b: this.hf.xl_re[b])
+            this.qmf.mac!(a: this.hf.xl_im[a], b: this.hf.xl_im[b])
+        }
+        i ~mod+= 1
+    }
+    r = this.sf.from_wide!(hi: this.qmf.acc_hi, lo: this.qmf.acc_lo, frac: 80)
+    this.qmf.acc_hi = 0
+    this.qmf.acc_lo = 0
+    return r
+}
+
+// Covariance method LPC (4.6.18.6.2) for subbands below k0.
+pri func decoder.sbr_inverse_filter!(k0: base.u32) {
+    var over : base.bool
+    var k : base.u32
+    var p01r_m : base.u64
+    var p01r_e : base.u32
+    var p01i_m : base.u64
+    var p01i_e : base.u32
+    var p02r_m : base.u64
+    var p02r_e : base.u32
+    var p02i_m : base.u64
+    var p02i_e : base.u32
+    var p12r_m : base.u64
+    var p12r_e : base.u32
+    var p12i_m : base.u64
+    var p12i_e : base.u32
+    var p11_m : base.u64
+    var p11_e : base.u32
+    var p22_m : base.u64
+    var p22_e : base.u32
+    var det_m : base.u64
+    var det_e : base.u32
+    var t_m : base.u64
+    var t_e : base.u32
+    var u_m : base.u64
+    var u_e : base.u32
+    var a1r_m : base.u64
+    var a1r_e : base.u32
+    var a1i_m : base.u64
+    var a1i_e : base.u32
+    var a0r_m : base.u64
+    var a0r_e : base.u32
+    var a0i_m : base.u64
+    var a0i_e : base.u32
+    var big : base.bool
+
+    k = 0
+    while (k < args.k0) and (k < 32) {
+        p01r_m = this.sbr_corr!(k: k, sa: 2, sb: 1, imag: false)
+        p01r_e = this.sf.e
+        p01i_m = this.sbr_corr!(k: k, sa: 2, sb: 1, imag: true)
+        p01i_e = this.sf.e
+        p02r_m = this.sbr_corr!(k: k, sa: 2, sb: 0, imag: false)
+        p02r_e = this.sf.e
+        p02i_m = this.sbr_corr!(k: k, sa: 2, sb: 0, imag: true)
+        p02i_e = this.sf.e
+        p12r_m = this.sbr_corr!(k: k, sa: 1, sb: 0, imag: false)
+        p12r_e = this.sf.e
+        p12i_m = this.sbr_corr!(k: k, sa: 1, sb: 0, imag: true)
+        p12i_e = this.sf.e
+        p11_m = this.sbr_corr!(k: k, sa: 1, sb: 1, imag: false)
+        p11_e = this.sf.e
+        p22_m = this.sbr_corr!(k: k, sa: 0, sb: 0, imag: false)
+        p22_e = this.sf.e
+
+        // det = p22 p11 - (p12r^2 + p12i^2) / (1 + 1e-6).
+        t_m = this.sf.mul!(am: p12r_m, ae: p12r_e, bm: p12r_m, be: p12r_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: p12i_m, ae: p12i_e, bm: p12i_m, be: p12i_e)
+        u_e = this.sf.e
+        t_m = this.sf.add!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        t_m = this.sf.mul!(am: t_m, ae: t_e, bm: SBR_FLOAT_M[2], be: SBR_FLOAT_E[2])
+        t_e = this.sf.e
+        det_m = this.sf.mul!(am: p22_m, ae: p22_e, bm: p11_m, be: p11_e)
+        det_e = this.sf.e
+        det_m = this.sf.sub!(am: det_m, ae: det_e, bm: t_m, be: t_e)
+        det_e = this.sf.e
+
+        // a1r = (p01r p12r - p01i p12i - p02r p11) / det.
+        t_m = this.sf.mul!(am: p01r_m, ae: p01r_e, bm: p12r_m, be: p12r_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: p01i_m, ae: p01i_e, bm: p12i_m, be: p12i_e)
+        u_e = this.sf.e
+        t_m = this.sf.sub!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: p02r_m, ae: p02r_e, bm: p11_m, be: p11_e)
+        u_e = this.sf.e
+        t_m = this.sf.sub!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        a1r_m = this.sf.div!(am: t_m, ae: t_e, bm: det_m, be: det_e)
+        a1r_e = this.sf.e
+        // a1i = (p01r p12i + p01i p12r - p02i p11) / det.
+        t_m = this.sf.mul!(am: p01r_m, ae: p01r_e, bm: p12i_m, be: p12i_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: p01i_m, ae: p01i_e, bm: p12r_m, be: p12r_e)
+        u_e = this.sf.e
+        t_m = this.sf.add!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: p02i_m, ae: p02i_e, bm: p11_m, be: p11_e)
+        u_e = this.sf.e
+        t_m = this.sf.sub!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        a1i_m = this.sf.div!(am: t_m, ae: t_e, bm: det_m, be: det_e)
+        a1i_e = this.sf.e
+        // a0r = -(p01r + a1r p12r + a1i p12i) / p11.
+        t_m = this.sf.mul!(am: a1r_m, ae: a1r_e, bm: p12r_m, be: p12r_e)
+        t_e = this.sf.e
+        t_m = this.sf.add!(am: p01r_m, ae: p01r_e, bm: t_m, be: t_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: a1i_m, ae: a1i_e, bm: p12i_m, be: p12i_e)
+        u_e = this.sf.e
+        t_m = this.sf.add!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        a0r_m = this.sf.div!(am: t_m, ae: t_e, bm: p11_m, be: p11_e)
+        a0r_e = this.sf.e
+        a0r_m = (0 as base.u64) ~mod- a0r_m
+        // a0i = -(p01i + a1i p12r - a1r p12i) / p11.
+        t_m = this.sf.mul!(am: a1i_m, ae: a1i_e, bm: p12r_m, be: p12r_e)
+        t_e = this.sf.e
+        t_m = this.sf.add!(am: p01i_m, ae: p01i_e, bm: t_m, be: t_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: a1r_m, ae: a1r_e, bm: p12i_m, be: p12i_e)
+        u_e = this.sf.e
+        t_m = this.sf.sub!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        a0i_m = this.sf.div!(am: t_m, ae: t_e, bm: p11_m, be: p11_e)
+        a0i_e = this.sf.e
+        a0i_m = (0 as base.u64) ~mod- a0i_m
+
+        // Shoot-over: |a1|^2 >= 16 or |a0|^2 >= 16 gives zeros.
+        t_m = this.sf.mul!(am: a1r_m, ae: a1r_e, bm: a1r_m, be: a1r_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: a1i_m, ae: a1i_e, bm: a1i_m, be: a1i_e)
+        u_e = this.sf.e
+        t_m = this.sf.add!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        big = this.sf.ge!(am: t_m, ae: t_e, bm: SBR_FLOAT_M[3], be: SBR_FLOAT_E[3])
+        t_m = this.sf.mul!(am: a0r_m, ae: a0r_e, bm: a0r_m, be: a0r_e)
+        t_e = this.sf.e
+        u_m = this.sf.mul!(am: a0i_m, ae: a0i_e, bm: a0i_m, be: a0i_e)
+        u_e = this.sf.e
+        t_m = this.sf.add!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        t_e = this.sf.e
+        over = this.sf.ge!(am: t_m, ae: t_e, bm: SBR_FLOAT_M[3], be: SBR_FLOAT_E[3])
+        if over {
+            big = true
+        }
+        if big {
+            a0r_m = 0
+            a0i_m = 0
+            a1r_m = 0
+            a1i_m = 0
+        }
+        this.hf.a0r_m[k & 63] = a0r_m
+        this.hf.a0r_e[k & 63] = a0r_e
+        this.hf.a0i_m[k & 63] = a0i_m
+        this.hf.a0i_e[k & 63] = a0i_e
+        this.hf.a1r_m[k & 63] = a1r_m
+        this.hf.a1r_e[k & 63] = a1r_e
+        this.hf.a1i_m[k & 63] = a1i_m
+        this.hf.a1i_e[k & 63] = a1i_e
+        k ~mod+= 1
+    }
+}
+
+// Chirp factors (4.6.18.6.2) of channel c, Q56.
+pri func decoder.sbr_chirp!(e: base.u32[..= 63], c: base.u32[..= 7]) {
+    var i : base.u32
+    var n : base.u32
+    var cur : base.u32
+    var prev : base.u32
+    var v : base.u64
+    var old : base.u64
+
+    n = this.sbr.el_n_q[args.e] as base.u32
+    i = 0
+    while (i < n) and (i < 8) {
+        cur = (this.sbr.ch_invf[(8 * args.c) + i] as base.u32) & 3
+        prev = (this.sbr.ch_invf_prev[(8 * args.c) + i] as base.u32) & 3
+        if (cur + prev) == 1 {
+            v = SBR_BW_Q56[4]
+        } else {
+            v = SBR_BW_Q56[cur]
+        }
+        old = this.hf.bw[(8 * args.c) + i]
+        if v < old {
+            v = ((3 ~mod* v) ~mod+ old) >> 2
+        } else {
+            v = ((29 ~mod* v) ~mod+ (3 ~mod* old)) >> 5
+        }
+        if v < 0x4_0000_0000_0000 {
+            v = 0
+        }
+        this.hf.bw[(8 * args.c) + i] = v
+        i ~mod+= 1
+    }
+}
+
+// 0, 3/4, 9/10, 49/50 and 3/5 in Q56, rounded to nearest.
+pri const SBR_BW_Q56 : roarray[5] base.u64[..= 0x100_0000_0000_0000] = [
+    0, 0xC0_0000_0000_0000, 0xE6_6666_6666_6666, 0xFA_E147_AE14_7AE1, 0x99_9999_9999_999A,
+]
+
+// HF generation (4.6.18.6.3) of channel c into X_high.
+pri func decoder.sbr_generate!(e: base.u32[..= 63], c: base.u32[..= 7]) {
+    var i : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var k : base.u32
+    var g : base.u32
+    var patch : base.u32
+    var x : base.u32
+    var p : base.u32[..= 31]
+    var n_q : base.u32
+    var bw_m : base.u64
+    var bw_e : base.u32
+    var bw2_m : base.u64
+    var bw2_e : base.u32
+    var c0r_m : base.u64
+    var c0r_e : base.u32
+    var c0i_m : base.u64
+    var c0i_e : base.u32
+    var c1r_m : base.u64
+    var c1r_e : base.u32
+    var c1i_m : base.u64
+    var c1i_e : base.u32
+    var s : base.u32
+    var x0 : base.u32
+    var x1 : base.u32
+    var x2 : base.u32
+    var re : base.u64
+    var im : base.u64
+    var count : base.u32
+
+    i = 0
+    while i < 4096 {
+        this.hf.xh_re[i] = 0
+        this.hf.xh_im[i] = 0
+        i ~mod+= 1
+    }
+    lo = (2 * (this.sbr.ch_t_env[8 * args.c] as base.u32)) + 2
+    lo = lo.min(no_more_than: 40)
+    hi = (2 * (this.sbr.ch_t_env[(8 * args.c) + ((this.sbr.ch_num_env[args.c] as base.u32) & 7)] as base.u32)) + 2
+    hi = hi.min(no_more_than: 40)
+    n_q = this.sbr.el_n_q[args.e] as base.u32
+    k = this.sbr.el_kx[(2 * args.e) + 1] as base.u32
+    g = 0
+    patch = 0
+    while (patch < (this.sbr.el_patches[args.e] as base.u32)) and (patch < 8) {
+        count = this.sbr.el_patch_num[(8 * args.e) + (patch & 7)] as base.u32
+        x = 0
+        while x < count {
+            p = ((this.sbr.el_patch_start[(8 * args.e) + (patch & 7)] as base.u32) ~mod+ x) & 31
+            while (g <= n_q) and (g < 8) and (k >= (this.sbr.el_f_noise[(8 * args.e) + (g & 7)] as base.u32)) {
+                g ~mod+= 1
+            }
+            g ~mod-= 1
+            if k >= 64 {
+                break
+            }
+            // bw and bw^2 of the noise band, as software floats.
+            bw_m = this.sf.from_wide!(hi: 0, lo: this.hf.bw[(8 * args.c) + (g & 7)], frac: 56)
+            bw_e = this.sf.e
+            bw2_m = this.sf.mul!(am: bw_m, ae: bw_e, bm: bw_m, be: bw_e)
+            bw2_e = this.sf.e
+            c0r_m = this.sf.mul!(am: this.hf.a0r_m[p], ae: this.hf.a0r_e[p], bm: bw_m, be: bw_e)
+            c0r_e = this.sf.e
+            c0i_m = this.sf.mul!(am: this.hf.a0i_m[p], ae: this.hf.a0i_e[p], bm: bw_m, be: bw_e)
+            c0i_e = this.sf.e
+            c1r_m = this.sf.mul!(am: this.hf.a1r_m[p], ae: this.hf.a1r_e[p], bm: bw2_m, be: bw2_e)
+            c1r_e = this.sf.e
+            c1i_m = this.sf.mul!(am: this.hf.a1i_m[p], ae: this.hf.a1i_e[p], bm: bw2_m, be: bw2_e)
+            c1i_e = this.sf.e
+            s = lo
+            while s < hi {
+                x0 = ((32 ~mod* s) ~mod+ p) & 2047
+                x1 = ((32 ~mod* (s ~mod- 1)) ~mod+ p) & 2047
+                x2 = ((32 ~mod* (s ~mod- 2)) ~mod+ p) & 2047
+                re = this.hf.xl_re[x0]
+                re ~mod+= this.sf.scale_q40!(x: this.hf.xl_re[x1], m: c0r_m, e: c0r_e)
+                re ~mod-= this.sf.scale_q40!(x: this.hf.xl_im[x1], m: c0i_m, e: c0i_e)
+                re ~mod+= this.sf.scale_q40!(x: this.hf.xl_re[x2], m: c1r_m, e: c1r_e)
+                re ~mod-= this.sf.scale_q40!(x: this.hf.xl_im[x2], m: c1i_m, e: c1i_e)
+                im = this.hf.xl_im[x0]
+                im ~mod+= this.sf.scale_q40!(x: this.hf.xl_im[x1], m: c0r_m, e: c0r_e)
+                im ~mod+= this.sf.scale_q40!(x: this.hf.xl_re[x1], m: c0i_m, e: c0i_e)
+                im ~mod+= this.sf.scale_q40!(x: this.hf.xl_im[x2], m: c1r_m, e: c1r_e)
+                im ~mod+= this.sf.scale_q40!(x: this.hf.xl_re[x2], m: c1i_m, e: c1i_e)
+                this.hf.xh_re[((64 ~mod* s) ~mod+ k) & 4095] = re
+                this.hf.xh_im[((64 ~mod* s) ~mod+ k) & 4095] = im
+                s ~mod+= 1
+            }
+            k ~mod+= 1
+            x ~mod+= 1
+        }
+        patch ~mod+= 1
+    }
+}
+
+// 2^(a/2) / (1 + 2^(b/2)) (no denominator when the pair's b is 0x8000_0000)
+// as a software float.
+pri func decoder.sbr_pair_value!(pair: base.u64) base.u64 {
+    var a : base.u32
+    var b : base.u32
+    var m : base.u64
+    var e : base.u32
+    var dm : base.u64
+    var de : base.u32
+
+    a = (args.pair & 0xFFFF_FFFF) as base.u32
+    b = (args.pair >> 32) as base.u32
+    m = SBR_FLOAT_M[(a & 1)]
+    e = SBR_FLOAT_BIAS ~mod+ this.util.sign_extend_rshift_u32(a: a, n: 1)
+    if b == 0x8000_0000 {
+        this.sf.e = e
+        return m
+    }
+    dm = SBR_FLOAT_M[(b & 1)]
+    de = SBR_FLOAT_BIAS ~mod+ this.util.sign_extend_rshift_u32(a: b, n: 1)
+    dm = this.sf.add!(am: dm, ae: de, bm: SBR_FLOAT_M[0], be: SBR_FLOAT_E[0])
+    de = this.sf.e
+    m = this.sf.div!(am: m, ae: e, bm: dm, be: de)
+    return m
+}
+
+// Gains of envelope env (4.6.18.7) of channel c of element e.
+pri func decoder.sbr_gains!(e: base.u32[..= 63], c: base.u32[..= 7], env: base.u32[..= 7]) {
+    var over : base.bool
+    var kx : base.u32[..= 255]
+    var m : base.u32[..= 64]
+    var res : base.u32
+    var nb : base.u32
+    var i : base.u32
+    var k : base.u32
+    var j : base.u32
+    var a : base.u32
+    var b : base.u32
+    var nk : base.u32[..= 1]
+    var n_q : base.u32
+    var vm : base.u64
+    var ve : base.u32
+    var l_a : base.u32
+    var l_a_prev : base.u32
+    var mid : base.u32
+    var flag : base.u32
+    var present : base.bool
+    var ilb : base.u32
+    var iub : base.u32
+    var s : base.u32
+    var x : base.u32
+    var width : base.u32
+    var noise_ok : base.bool
+    var o : base.u32
+    var t_m : base.u64
+    var t_e : base.u32
+    var u_m : base.u64
+    var u_e : base.u32
+    var w_m : base.u64
+    var w_e : base.u32
+    var lim_m : base.u64
+    var lim_e : base.u32
+    var ref_m : base.u64
+    var ref_e : base.u32
+    var est_m : base.u64
+    var est_e : base.u32
+    var gmax_m : base.u64
+    var gmax_e : base.u32
+    var boost_m : base.u64
+    var boost_e : base.u32
+    var lim : base.u32
+    var n_lim : base.u32
+    var limiter : base.u32[..= 3]
+
+    kx = this.sbr.el_kx[(2 * args.e) + 1] as base.u32
+    m = this.sbr.el_m[(2 * args.e) + 1].min(no_more_than: 64) as base.u32
+    o = 64 * args.env
+    res = (this.sbr.ch_freq_res[(8 * args.c) + ((args.env + 1) & 7)] as base.u32) & 1
+    if res <> 0 {
+        nb = this.sbr.el_n_high[args.e] as base.u32
+    } else {
+        nb = this.sbr.el_n_low[args.e] as base.u32
+    }
+    l_a = this.sbr.ch_e_a[(2 * args.c) + 1]
+    l_a_prev = this.sbr.ch_e_a[2 * args.c]
+
+    // E_orig per subband.
+    i = 0
+    while (i < nb) and (i < 63) {
+        vm = this.sbr_pair_value!(pair: this.sbr.dequantized(e: args.e, c: args.c, kind: 0, r: args.env + 1, k: i))
+        ve = this.sf.e
+        a = this.sbr_band_border(e: args.e, res: res, i: i)
+        b = this.sbr_band_border(e: args.e, res: res, i: i + 1)
+        k = a
+        while (k < b) and (k < 64) {
+            if (k >= kx) and ((k ~mod- kx) < 64) {
+                this.hf.eo_m[(k ~mod- kx) & 63] = vm
+                this.hf.eo_e[(k ~mod- kx) & 63] = ve
+            }
+            k ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    // Noise floor per subband.
+    nk = 0
+    if ((this.sbr.ch_num_noise[args.c] as base.u32) > 1) and
+            ((this.sbr.ch_t_env[(8 * args.c) + (args.env & 7)] as base.u32) >= (this.sbr.ch_t_q[(4 * args.c) + 1] as base.u32)) {
+        nk = 1
+    }
+    n_q = this.sbr.el_n_q[args.e] as base.u32
+    i = 0
+    while (i < n_q) and (i < 7) {
+        vm = this.sbr_pair_value!(pair: this.sbr.dequantized(e: args.e, c: args.c, kind: 1, r: nk + 1, k: i))
+        ve = this.sf.e
+        a = this.sbr.el_f_noise[(8 * args.e) + i] as base.u32
+        b = this.sbr.el_f_noise[(8 * args.e) + i + 1] as base.u32
+        k = a
+        while (k < b) and (k < 64) {
+            if k >= kx {
+                this.hf.qq_m[(k ~mod- kx) & 63] = vm
+                this.hf.qq_e[(k ~mod- kx) & 63] = ve
+            }
+            k ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    // Sinusoids (4.6.18.7.3).
+    k = 0
+    while k < 64 {
+        this.hf.s_index[(o ~mod+ k) & 511] = 0
+        k ~mod+= 1
+    }
+    if this.sbr.ch_add_harmonic_flag[args.c] <> 0 {
+        i = 0
+        while (i < (this.sbr.el_n_high[args.e] as base.u32)) and (i < 63) {
+            mid = ((this.sbr.el_f_high[(64 * args.e) + i] as base.u32) +
+                (this.sbr.el_f_high[(64 * args.e) + i + 1] as base.u32)) >> 1
+            flag = this.sbr.ch_add_harmonic[(64 * args.c) + i] as base.u32
+            if (mid >= kx) and (flag <> 0) {
+                // e >= l_A (signed), or the previous frame's flag.
+                if ((l_a >> 31) <> 0) or (args.env >= l_a) or
+                        (this.hf.hfp[(64 * args.c) + (mid & 63)] == 1) {
+                    this.hf.s_index[(o ~mod+ (mid ~mod- kx)) & 511] = 1
+                }
+            }
+            i ~mod+= 1
+        }
+    }
+    i = 0
+    while (i < nb) and (i < 63) {
+        a = this.sbr_band_border(e: args.e, res: res, i: i)
+        b = this.sbr_band_border(e: args.e, res: res, i: i + 1)
+        present = false
+        k = a
+        while (k < b) and (k < 64) {
+            if (k >= kx) and (this.hf.s_index[(o ~mod+ (k ~mod- kx)) & 511] <> 0) {
+                present = true
+            }
+            k ~mod+= 1
+        }
+        k = a
+        while (k < b) and (k < 64) {
+            if k >= kx {
+                this.hf.mapped[(k ~mod- kx) & 63] = 0
+                if present {
+                    this.hf.mapped[(k ~mod- kx) & 63] = 1
+                }
+            }
+            k ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    // Energies of X_high (4.6.18.7.2).
+    ilb = (2 * (this.sbr.ch_t_env[(8 * args.c) + (args.env & 7)] as base.u32)) + 2
+    iub = (2 * (this.sbr.ch_t_env[(8 * args.c) + ((args.env + 1) & 7)] as base.u32)) + 2
+    width = iub ~mod- ilb
+    if this.sbr.el_interpol_freq[args.e] <> 0 {
+        k = 0
+        while k < m {
+            vm = this.sbr_energy!(k0: kx ~mod+ k, k1: (kx ~mod+ k) ~mod+ 1, ilb: ilb, iub: iub)
+            ve = this.sf.e
+            t_m = this.sf.norm!(m: width as base.u64, e: SBR_FLOAT_BIAS + 61)
+            t_e = this.sf.e
+            this.hf.ec_m[k & 63] = this.sf.div!(am: vm, ae: ve, bm: t_m, be: t_e)
+            this.hf.ec_e[k & 63] = this.sf.e
+            k ~mod+= 1
+        }
+    } else {
+        i = 0
+        while (i < nb) and (i < 63) {
+            a = this.sbr_band_border(e: args.e, res: res, i: i)
+            b = this.sbr_band_border(e: args.e, res: res, i: i + 1)
+            vm = this.sbr_energy!(k0: a, k1: b, ilb: ilb, iub: iub)
+            ve = this.sf.e
+            t_m = this.sf.norm!(m: ((width ~mod* (b ~mod- a)) & 0xFFFF) as base.u64, e: SBR_FLOAT_BIAS + 61)
+            t_e = this.sf.e
+            vm = this.sf.div!(am: vm, ae: ve, bm: t_m, be: t_e)
+            ve = this.sf.e
+            k = a
+            while (k < b) and (k < 64) {
+                if k >= kx {
+                    this.hf.ec_m[(k ~mod- kx) & 63] = vm
+                    this.hf.ec_e[(k ~mod- kx) & 63] = ve
+                }
+                k ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+    }
+    // Gains (4.6.18.7.4).
+    noise_ok = (args.env <> l_a) and (args.env <> l_a_prev)
+    this.hf.noise_ok[args.env] = 0
+    if noise_ok {
+        this.hf.noise_ok[args.env] = 1
+    }
+    k = 0
+    while k < m {
+        // one_q = 1 + Q, one_e = 1 + E_curr, e_q = E_orig Q.
+        u_m = this.sf.add!(am: SBR_FLOAT_M[0], ae: SBR_FLOAT_E[0], bm: this.hf.qq_m[k & 63], be: this.hf.qq_e[k & 63])
+        u_e = this.sf.e
+        t_m = this.sf.mul!(am: this.hf.eo_m[k & 63], ae: this.hf.eo_e[k & 63], bm: this.hf.qq_m[k & 63], be: this.hf.qq_e[k & 63])
+        t_e = this.sf.e
+        // q_m = sqrt(e_q / one_q).
+        vm = this.sf.div!(am: t_m, ae: t_e, bm: u_m, be: u_e)
+        ve = this.sf.e
+        this.hf.q_m[(o ~mod+ k) & 511] = this.sf.sqrt!(am: vm, ae: ve)
+        this.hf.q_e[(o ~mod+ k) & 511] = this.sf.e
+        // s_m = sqrt(E_orig / one_q) where s_index.
+        this.hf.s_m[(o ~mod+ k) & 511] = 0
+        this.hf.s_e[(o ~mod+ k) & 511] = 0
+        if this.hf.s_index[(o ~mod+ k) & 511] <> 0 {
+            vm = this.sf.div!(am: this.hf.eo_m[k & 63], ae: this.hf.eo_e[k & 63], bm: u_m, be: u_e)
+            ve = this.sf.e
+            this.hf.s_m[(o ~mod+ k) & 511] = this.sf.sqrt!(am: vm, ae: ve)
+            this.hf.s_e[(o ~mod+ k) & 511] = this.sf.e
+        }
+        w_m = this.sf.add!(am: SBR_FLOAT_M[0], ae: SBR_FLOAT_E[0], bm: this.hf.ec_m[k & 63], be: this.hf.ec_e[k & 63])
+        w_e = this.sf.e
+        if this.hf.mapped[k & 63] <> 0 {
+            // g = sqrt(e_q / (one_e one_q)).
+            w_m = this.sf.mul!(am: w_m, ae: w_e, bm: u_m, be: u_e)
+            w_e = this.sf.e
+            vm = this.sf.div!(am: t_m, ae: t_e, bm: w_m, be: w_e)
+            ve = this.sf.e
+        } else {
+            // g = sqrt(E_orig / (one_e (one_q if noise is allowed))).
+            if noise_ok {
+                w_m = this.sf.mul!(am: w_m, ae: w_e, bm: u_m, be: u_e)
+                w_e = this.sf.e
+            }
+            vm = this.sf.div!(am: this.hf.eo_m[k & 63], ae: this.hf.eo_e[k & 63], bm: w_m, be: w_e)
+            ve = this.sf.e
+        }
+        this.hf.g_m[(o ~mod+ k) & 511] = this.sf.sqrt!(am: vm, ae: ve)
+        this.hf.g_e[(o ~mod+ k) & 511] = this.sf.e
+        k ~mod+= 1
+    }
+    // Limiter (4.6.18.7.5).
+    limiter = (this.sbr.el_limiter_gains[args.e] as base.u32) & 3
+    lim_m = SBR_FLOAT_M[7 + limiter]
+    lim_e = SBR_FLOAT_E[7 + limiter]
+    n_lim = this.sbr.el_n_lim[args.e] as base.u32
+    lim = 0
+    while (lim < n_lim) and (lim < 63) {
+        a = (this.sbr.el_f_lim[(64 * args.e) + lim] as base.u32) ~mod- kx
+        b = (this.sbr.el_f_lim[(64 * args.e) + lim + 1] as base.u32) ~mod- kx
+        if ((b >> 31) <> 0) or (b <= a) or ((a >> 31) <> 0) {
+            lim ~mod+= 1
+            continue
+        }
+        a = a.min(no_more_than: 64)
+        b = b.min(no_more_than: 64)
+        ref_m = SBR_FLOAT_M[4]
+        ref_e = SBR_FLOAT_E[4]
+        est_m = SBR_FLOAT_M[4]
+        est_e = SBR_FLOAT_E[4]
+        k = a
+        while (k < b) and (k < 64) {
+            ref_m = this.sf.add!(am: ref_m, ae: ref_e, bm: this.hf.eo_m[k & 63], be: this.hf.eo_e[k & 63])
+            ref_e = this.sf.e
+            est_m = this.sf.add!(am: est_m, ae: est_e, bm: this.hf.ec_m[k & 63], be: this.hf.ec_e[k & 63])
+            est_e = this.sf.e
+            k ~mod+= 1
+        }
+        vm = this.sf.div!(am: ref_m, ae: ref_e, bm: est_m, be: est_e)
+        ve = this.sf.e
+        vm = this.sf.sqrt!(am: vm, ae: ve)
+        ve = this.sf.e
+        gmax_m = this.sf.mul!(am: lim_m, ae: lim_e, bm: vm, be: ve)
+        gmax_e = this.sf.e
+        over = this.sf.ge!(am: gmax_m, ae: gmax_e, bm: SBR_FLOAT_M[5], be: SBR_FLOAT_E[5])
+        if over {
+            gmax_m = SBR_FLOAT_M[5]
+            gmax_e = SBR_FLOAT_E[5]
+        }
+        k = a
+        while (k < b) and (k < 64) {
+            over = this.sf.ge!(am: this.hf.g_m[(o ~mod+ k) & 511], ae: this.hf.g_e[(o ~mod+ k) & 511], bm: gmax_m, be: gmax_e)
+            if over {
+                vm = this.sf.div!(am: gmax_m, ae: gmax_e, bm: this.hf.g_m[(o ~mod+ k) & 511], be: this.hf.g_e[(o ~mod+ k) & 511])
+                ve = this.sf.e
+                this.hf.q_m[(o ~mod+ k) & 511] = this.sf.mul!(am: this.hf.q_m[(o ~mod+ k) & 511], ae: this.hf.q_e[(o ~mod+ k) & 511], bm: vm, be: ve)
+                this.hf.q_e[(o ~mod+ k) & 511] = this.sf.e
+                this.hf.g_m[(o ~mod+ k) & 511] = gmax_m
+                this.hf.g_e[(o ~mod+ k) & 511] = gmax_e
+            }
+            k ~mod+= 1
+        }
+        // The boost: sqrt(ref / (sum of adjusted energies + EPS)), capped.
+        t_m = SBR_FLOAT_M[4]
+        t_e = SBR_FLOAT_E[4]
+        k = a
+        while (k < b) and (k < 64) {
+            vm = this.sf.mul!(am: this.hf.g_m[(o ~mod+ k) & 511], ae: this.hf.g_e[(o ~mod+ k) & 511], bm: this.hf.g_m[(o ~mod+ k) & 511], be: this.hf.g_e[(o ~mod+ k) & 511])
+            ve = this.sf.e
+            vm = this.sf.mul!(am: vm, ae: ve, bm: this.hf.ec_m[k & 63], be: this.hf.ec_e[k & 63])
+            ve = this.sf.e
+            u_m = this.sf.mul!(am: this.hf.s_m[(o ~mod+ k) & 511], ae: this.hf.s_e[(o ~mod+ k) & 511], bm: this.hf.s_m[(o ~mod+ k) & 511], be: this.hf.s_e[(o ~mod+ k) & 511])
+            u_e = this.sf.e
+            vm = this.sf.add!(am: vm, ae: ve, bm: u_m, be: u_e)
+            ve = this.sf.e
+            if noise_ok and (this.hf.s_index[(o ~mod+ k) & 511] == 0) {
+                u_m = this.sf.mul!(am: this.hf.q_m[(o ~mod+ k) & 511], ae: this.hf.q_e[(o ~mod+ k) & 511], bm: this.hf.q_m[(o ~mod+ k) & 511], be: this.hf.q_e[(o ~mod+ k) & 511])
+                u_e = this.sf.e
+                vm = this.sf.add!(am: vm, ae: ve, bm: u_m, be: u_e)
+                ve = this.sf.e
+            }
+            t_m = this.sf.add!(am: t_m, ae: t_e, bm: vm, be: ve)
+            t_e = this.sf.e
+            k ~mod+= 1
+        }
+        vm = this.sf.div!(am: ref_m, ae: ref_e, bm: t_m, be: t_e)
+        ve = this.sf.e
+        boost_m = this.sf.sqrt!(am: vm, ae: ve)
+        boost_e = this.sf.e
+        over = this.sf.ge!(am: boost_m, ae: boost_e, bm: SBR_FLOAT_M[6], be: SBR_FLOAT_E[6])
+        if over {
+            boost_m = SBR_FLOAT_M[6]
+            boost_e = SBR_FLOAT_E[6]
+        }
+        k = a
+        while (k < b) and (k < 64) {
+            this.hf.g_m[(o ~mod+ k) & 511] = this.sf.mul!(am: this.hf.g_m[(o ~mod+ k) & 511], ae: this.hf.g_e[(o ~mod+ k) & 511], bm: boost_m, be: boost_e)
+            this.hf.g_e[(o ~mod+ k) & 511] = this.sf.e
+            this.hf.q_m[(o ~mod+ k) & 511] = this.sf.mul!(am: this.hf.q_m[(o ~mod+ k) & 511], ae: this.hf.q_e[(o ~mod+ k) & 511], bm: boost_m, be: boost_e)
+            this.hf.q_e[(o ~mod+ k) & 511] = this.sf.e
+            this.hf.s_m[(o ~mod+ k) & 511] = this.sf.mul!(am: this.hf.s_m[(o ~mod+ k) & 511], ae: this.hf.s_e[(o ~mod+ k) & 511], bm: boost_m, be: boost_e)
+            this.hf.s_e[(o ~mod+ k) & 511] = this.sf.e
+            k ~mod+= 1
+        }
+        lim ~mod+= 1
+    }
+}
+
+// Border i of the high (res 1) or low (res 0) frequency band table.
+pri func decoder.sbr_band_border(e: base.u32[..= 63], res: base.u32, i: base.u32) base.u32 {
+    if args.res <> 0 {
+        return this.sbr.el_f_high[(64 * args.e) + (args.i & 63)] as base.u32
+    }
+    return this.sbr.el_f_low[(64 * args.e) + (args.i & 63)] as base.u32
+}
+
+// sum of |X_high|^2 over slots ilb ..< iub and subbands k0 ..< k1.
+pri func decoder.sbr_energy!(k0: base.u32, k1: base.u32, ilb: base.u32, iub: base.u32) base.u64 {
+    var s : base.u32
+    var k : base.u32
+    var i : base.u32
+    var r : base.u64
+
+    this.qmf.acc_hi = 0
+    this.qmf.acc_lo = 0
+    s = args.ilb
+    while (s < args.iub) and (s < 64) {
+        k = args.k0
+        while (k < args.k1) and (k < 64) {
+            i = ((64 ~mod* s) ~mod+ k) & 4095
+            this.qmf.mac!(a: this.hf.xh_re[i], b: this.hf.xh_re[i])
+            this.qmf.mac!(a: this.hf.xh_im[i], b: this.hf.xh_im[i])
+            k ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+    r = this.sf.from_wide!(hi: this.qmf.acc_hi, lo: this.qmf.acc_lo, frac: 80)
+    this.qmf.acc_hi = 0
+    this.qmf.acc_lo = 0
+    return r
+}
+
+// Smoothing, noise floor and sinusoids (4.6.18.7.5 and 4.6.18.7.6) into
+// this frame's Y of channel c.
+pri func decoder.sbr_assemble!(e: base.u32[..= 63], c: base.u32[..= 7]) {
+    var kx : base.u32[..= 255]
+    var m : base.u32[..= 64]
+    var num_env : base.u32[..= 5]
+    var env : base.u32
+    var smoothing : base.bool
+    var l_a : base.u32
+    var l_a_prev : base.u32
+    var index_noise : base.u32
+    var index_sine : base.u32
+    var i : base.u32
+    var k : base.u32
+    var j : base.u32
+    var o : base.u32
+    var h : base.u32
+    var hp : base.u32
+    var slot : base.u32
+    var gm : base.u64
+    var ge : base.u32
+    var qm : base.u64
+    var qe : base.u32
+    var t_m : base.u64
+    var t_e : base.u32
+    var re : base.u64
+    var im : base.u64
+    var sv : base.u64
+    var idx : base.u32
+    var y : base.u32
+    var start : base.u32
+    var stop : base.u32
+
+    kx = this.sbr.el_kx[(2 * args.e) + 1] as base.u32
+    m = this.sbr.el_m[(2 * args.e) + 1].min(no_more_than: 64) as base.u32
+    num_env = this.sbr.ch_num_env[args.c].min(no_more_than: 5) as base.u32
+    l_a = this.sbr.ch_e_a[(2 * args.c) + 1]
+    l_a_prev = this.sbr.ch_e_a[2 * args.c]
+    index_noise = this.sbr.ch_index_noise[args.c]
+    index_sine = this.sbr.ch_index_sine[args.c]
+    h = 256 * args.c
+    if (this.sbr.el_reset[args.e] <> 0) or (this.hf.hist_valid[args.c] == 0) {
+        this.hf.hist_valid[args.c] = 1
+        j = 0
+        while j < 4 {
+            k = 0
+            while k < 64 {
+                this.hf.hist_g_m[((h ~mod+ (64 ~mod* j)) ~mod+ k) & 2047] = this.hf.g_m[k & 63]
+                this.hf.hist_g_e[((h ~mod+ (64 ~mod* j)) ~mod+ k) & 2047] = this.hf.g_e[k & 63]
+                this.hf.hist_q_m[((h ~mod+ (64 ~mod* j)) ~mod+ k) & 2047] = this.hf.q_m[k & 63]
+                this.hf.hist_q_e[((h ~mod+ (64 ~mod* j)) ~mod+ k) & 2047] = this.hf.q_e[k & 63]
+                k ~mod+= 1
+            }
+            j ~mod+= 1
+        }
+    }
+    y = 4096 * ((2 * args.c) + ((this.hf.ypos[args.c] as base.u32) & 1))
+    env = 0
+    while env < num_env {
+        o = 64 * (env & 7)
+        smoothing = (this.sbr.el_smoothing_mode[args.e] == 0) and (env <> l_a_prev) and (env <> l_a)
+        start = 2 * (this.sbr.ch_t_env[(8 * args.c) + (env & 7)] as base.u32)
+        stop = 2 * (this.sbr.ch_t_env[(8 * args.c) + ((env ~mod+ 1) & 7)] as base.u32)
+        i = start
+        while (i < stop) and (i < 38) {
+            // hist_pos is the oldest of the four history slots.
+            hp = this.hf.hist_pos[args.c] & 3
+            k = 0
+            while k < m {
+                if smoothing {
+                    gm = this.sf.mul!(am: this.hf.g_m[(o ~mod+ k) & 511], ae: this.hf.g_e[(o ~mod+ k) & 511],
+                        bm: SBR_FLOAT_M[11], be: SBR_FLOAT_E[11])
+                    ge = this.sf.e
+                    qm = this.sf.mul!(am: this.hf.q_m[(o ~mod+ k) & 511], ae: this.hf.q_e[(o ~mod+ k) & 511],
+                        bm: SBR_FLOAT_M[11], be: SBR_FLOAT_E[11])
+                    qe = this.sf.e
+                    j = 1
+                    while j < 5 {
+                        // hist[-j]: the j-th most recent slot.
+                        slot = ((h ~mod+ (64 ~mod* (((hp ~mod+ 4) ~mod- j) & 3))) ~mod+ k) & 2047
+                        t_m = this.sf.mul!(am: this.hf.hist_g_m[slot], ae: this.hf.hist_g_e[slot],
+                            bm: SBR_FLOAT_M[(11 + j) & 15], be: SBR_FLOAT_E[(11 + j) & 15])
+                        t_e = this.sf.e
+                        gm = this.sf.add!(am: gm, ae: ge, bm: t_m, be: t_e)
+                        ge = this.sf.e
+                        t_m = this.sf.mul!(am: this.hf.hist_q_m[slot], ae: this.hf.hist_q_e[slot],
+                            bm: SBR_FLOAT_M[(11 + j) & 15], be: SBR_FLOAT_E[(11 + j) & 15])
+                        t_e = this.sf.e
+                        qm = this.sf.add!(am: qm, ae: qe, bm: t_m, be: t_e)
+                        qe = this.sf.e
+                        j ~mod+= 1
+                    }
+                } else {
+                    gm = this.hf.g_m[(o ~mod+ k) & 511]
+                    ge = this.hf.g_e[(o ~mod+ k) & 511]
+                    qm = this.hf.q_m[(o ~mod+ k) & 511]
+                    qe = this.hf.q_e[(o ~mod+ k) & 511]
+                }
+                re = this.sf.scale_q40!(x: this.hf.xh_re[(((64 ~mod* (i ~mod+ 2)) ~mod+ kx) ~mod+ k) & 4095], m: gm, e: ge)
+                im = this.sf.scale_q40!(x: this.hf.xh_im[(((64 ~mod* (i ~mod+ 2)) ~mod+ kx) ~mod+ k) & 4095], m: gm, e: ge)
+                idx = ((index_noise ~mod+ 1) ~mod+ k) & 511
+                if (this.hf.noise_ok[env & 7] <> 0) and (this.hf.s_index[(o ~mod+ k) & 511] == 0) {
+                    t_m = this.sf.mul!(am: qm, ae: qe, bm: SBR_NOISE_RE_M[idx], be: SBR_NOISE_RE_E[idx])
+                    re ~mod+= this.sf.to_q40(m: t_m, e: this.sf.e)
+                    t_m = this.sf.mul!(am: qm, ae: qe, bm: SBR_NOISE_IM_M[idx], be: SBR_NOISE_IM_E[idx])
+                    im ~mod+= this.sf.to_q40(m: t_m, e: this.sf.e)
+                }
+                sv = this.sf.to_q40(m: this.hf.s_m[(o ~mod+ k) & 511], e: this.hf.s_e[(o ~mod+ k) & 511])
+                if index_sine == 0 {
+                    re ~mod+= sv
+                } else if index_sine == 2 {
+                    re ~mod-= sv
+                } else if ((index_sine == 1) and (((kx ~mod+ k) & 1) == 0)) or ((index_sine == 3) and (((kx ~mod+ k) & 1) <> 0)) {
+                    im ~mod+= sv
+                } else {
+                    im ~mod-= sv
+                }
+                this.hf.y_re[(((y ~mod+ (64 ~mod* i)) ~mod+ kx) ~mod+ k) & 65535] = re
+                this.hf.y_im[(((y ~mod+ (64 ~mod* i)) ~mod+ kx) ~mod+ k) & 65535] = im
+                k ~mod+= 1
+            }
+            // The history gets this slot's unsmoothed gains.
+            k = 0
+            while k < 64 {
+                this.hf.hist_g_m[((h ~mod+ (64 ~mod* hp)) ~mod+ k) & 2047] = this.hf.g_m[(o ~mod+ k) & 511]
+                this.hf.hist_g_e[((h ~mod+ (64 ~mod* hp)) ~mod+ k) & 2047] = this.hf.g_e[(o ~mod+ k) & 511]
+                this.hf.hist_q_m[((h ~mod+ (64 ~mod* hp)) ~mod+ k) & 2047] = this.hf.q_m[(o ~mod+ k) & 511]
+                this.hf.hist_q_e[((h ~mod+ (64 ~mod* hp)) ~mod+ k) & 2047] = this.hf.q_e[(o ~mod+ k) & 511]
+                k ~mod+= 1
+            }
+            this.hf.hist_pos[args.c] = (hp ~mod+ 1) & 3
+            index_noise = (index_noise ~mod+ m) & 511
+            index_sine = (index_sine ~mod+ 1) & 3
+            i ~mod+= 1
+        }
+        env ~mod+= 1
+    }
+    this.sbr.ch_index_noise[args.c] = index_noise
+    this.sbr.ch_index_sine[args.c] = index_sine
+}
+
+// The high band of channel c of element e: LPC, chirp, HF generation,
+// gains per envelope, the harmonic flags for the next frame, and Y.
+pri func decoder.sbr_high_band!(e: base.u32[..= 63], c: base.u32[..= 7]) {
+    var env : base.u32
+    var num_env : base.u32[..= 5]
+    var i : base.u32
+    var kx : base.u32[..= 255]
+    var mid : base.u32
+
+    this.sbr_inverse_filter!(k0: this.sbr.el_k0[args.e] as base.u32)
+    this.sbr_chirp!(e: args.e, c: args.c)
+    this.sbr_generate!(e: args.e, c: args.c)
+    num_env = this.sbr.ch_num_env[args.c].min(no_more_than: 5) as base.u32
+    env = 0
+    while env < num_env {
+        this.sbr_gains!(e: args.e, c: args.c, env: env & 7)
+        env ~mod+= 1
+    }
+    // ISO harmonic flags by subband for the next frame.
+    kx = this.sbr.el_kx[(2 * args.e) + 1] as base.u32
+    i = 0
+    while i < 64 {
+        this.hf.harmonic[i] = 0
+        i ~mod+= 1
+    }
+    if this.sbr.ch_add_harmonic_flag[args.c] <> 0 {
+        i = 0
+        while (i < (this.sbr.el_n_high[args.e] as base.u32)) and (i < 63) {
+            mid = ((this.sbr.el_f_high[(64 * args.e) + i] as base.u32) +
+                (this.sbr.el_f_high[(64 * args.e) + i + 1] as base.u32)) >> 1
+            this.hf.harmonic[(mid ~mod- kx) & 63] = this.sbr.ch_add_harmonic[(64 * args.c) + i]
+            i ~mod+= 1
+        }
+    }
+    i = 0
+    while (kx + i) < 64 {
+        this.hf.hfp[(64 * args.c) + ((kx + i) & 63)] = this.hf.harmonic[i & 63]
+        i ~mod+= 1
+    }
+    this.sbr_assemble!(e: args.e, c: args.c)
+}
+
+// The synthesis input (FFmpeg's sbr_x_gen) of channel c: slots before
+// split from the previous frame's X_low and Y, the others from this frame's.
+pri func decoder.sbr_x_gen!(c: base.u32[..= 7], split: base.u32, kx0: base.u32, m0: base.u32, kx1: base.u32, m1: base.u32) {
+    var s : base.u32
+    var k : base.u32
+    var i : base.u32
+    var cur : base.u32
+    var prev : base.u32
+
+    cur = 4096 * ((2 * args.c) + ((this.hf.ypos[args.c] as base.u32) & 1))
+    prev = 4096 * ((2 * args.c) + (((this.hf.ypos[args.c] as base.u32) ^ 1) & 1))
+    s = 0
+    while s < 32 {
+        k = 0
+        while k < 64 {
+            i = ((64 ~mod* s) ~mod+ k) & 2047
+            this.qmf.x_re[i] = 0
+            this.qmf.x_im[i] = 0
+            if s < args.split {
+                if k < args.kx0 {
+                    if k < 32 {
+                        this.qmf.x_re[i] = this.hf.xl_re[((32 ~mod* (s ~mod+ 2)) ~mod+ k) & 2047]
+                        this.qmf.x_im[i] = this.hf.xl_im[((32 ~mod* (s ~mod+ 2)) ~mod+ k) & 2047]
+                    }
+                } else if k < (args.kx0 ~mod+ args.m0) {
+                    this.qmf.x_re[i] = this.hf.y_re[((prev ~mod+ (64 ~mod* (32 ~mod+ s))) ~mod+ k) & 65535]
+                    this.qmf.x_im[i] = this.hf.y_im[((prev ~mod+ (64 ~mod* (32 ~mod+ s))) ~mod+ k) & 65535]
+                }
+            } else if k < args.kx1 {
+                if k < 32 {
+                    this.qmf.x_re[i] = this.hf.xl_re[((32 ~mod* (s ~mod+ 2)) ~mod+ k) & 2047]
+                    this.qmf.x_im[i] = this.hf.xl_im[((32 ~mod* (s ~mod+ 2)) ~mod+ k) & 2047]
+                }
+            } else if k < (args.kx1 ~mod+ args.m1) {
+                this.qmf.x_re[i] = this.hf.y_re[((cur ~mod+ (64 ~mod* s)) ~mod+ k) & 65535]
+                this.qmf.x_im[i] = this.hf.y_im[((cur ~mod+ (64 ~mod* s)) ~mod+ k) & 65535]
+            }
+            k ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+}

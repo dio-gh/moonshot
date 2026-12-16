@@ -1,0 +1,377 @@
+// Primary SILK side information, RFC 6716 section 4.2.7. Based on
+// libopus 1.6.1 silk/decode_indices.c and silk/NLSF_unpack.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK indices"
+pub status "#unsupported SILK stereo primary frames"
+
+pri const SILK_INDEPENDENT                   : base.u32 = 0
+pri const SILK_INDEPENDENT_WITHOUT_LTP_SCALE : base.u32 = 1
+pri const SILK_CONDITIONAL                   : base.u32 = 2
+
+// Decode the independent indices of the first mono primary frame. A packet
+// with LBRR must consume those extra frames before reaching primary indices.
+pub func silk_prefix.decode_first_indices!(src: roslice base.u8) base.status {
+    var status : base.status
+    if (not this.ready) or (this.next_frame <> 0) {
+        return base."#bad call sequence"
+    }
+    if args.src.length() <> this.frame_bytes {
+        return "#invalid SILK indices"
+    }
+    if (this.channels <> 1) or (this.lbrr[0] <> 0) {
+        return "#unsupported SILK primary indices with stereo or LBRR"
+    }
+    this.ready = false
+    status = this.decode_indices!(src: args.src, channel: 0, coding: SILK_INDEPENDENT, active: (this.vad[0] & 1) <> 0)
+    return status
+}
+
+// After decode!, consume one mono primary frame's indices and pulses in
+// coding order. The first call discards any preceding LBRR frames through
+// the same entropy reader. Read getters and excitation before the next call.
+pub func silk_prefix.decode_primary_frame!(src: roslice base.u8) base.status {
+    var status : base.status
+    var i      : base.u32
+    var coding : base.u32[..= 2]
+    if (not this.ready) or (this.next_frame >= this.frames) or this.pulses_pending {
+        return base."#bad call sequence"
+    }
+    if args.src.length() <> this.frame_bytes {
+        return "#invalid SILK indices"
+    }
+    if this.channels <> 1 {
+        return "#unsupported SILK stereo primary frames"
+    }
+    if (this.next_frame == 0) and (this.lbrr[0] <> 0) {
+        while (i < this.frames) and (i < 3) {
+            if ((this.lbrr[0] >> i) & 1) <> 0 {
+                coding = SILK_INDEPENDENT
+                if (i > 0) and (((this.lbrr[0] >> (i ~sat- 1)) & 1) <> 0) {
+                    coding = SILK_CONDITIONAL
+                }
+                status = this.decode_indices!(src: args.src, channel: 0, coding: coding, active: true)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.decode_first_pulses!(src: args.src)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            i ~sat+= 1
+        }
+    }
+    coding = SILK_INDEPENDENT
+    if this.next_frame <> 0 {
+        coding = SILK_CONDITIONAL
+    }
+    status = this.decode_indices!(src: args.src, channel: 0, coding: coding,
+            active: ((this.vad[0] >> this.next_frame) & 1) <> 0)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.decode_first_pulses!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.next_frame < 3 {
+        this.next_frame += 1
+    }
+    return ok
+}
+
+pri func silk_prefix.decode_indices!(src: roslice base.u8, channel: base.u32[..= 1],
+        coding: base.u32[..= 2], active: base.bool) base.status {
+    var status          : base.status
+    var symbol          : base.u32
+    var row             : base.u64[..= 16]
+    var i               : base.u32
+    var hi              : base.u32
+    var previous_signal : base.u32[..= 2]
+    previous_signal = this.previous_signal[args.channel]
+    this.lag = this.previous_lag[args.channel]
+    this.pulse_length = 0
+    if args.active {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_TYPE_VAD[..], precision: 8)
+        if symbol > 3 {
+            return "#invalid SILK indices"
+        }
+        symbol += 2
+    } else {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_TYPE_NO_VAD[..], precision: 8)
+    }
+    if symbol > 5 {
+        return "#invalid SILK indices"
+    }
+    this.signal = symbol >> 1
+    this.offset = symbol & 1
+    if args.coding <> SILK_CONDITIONAL {
+        row = (this.signal * 8) as base.u64
+        hi = this.entropy.icdf!(src: args.src, cdf: SILK_GAIN_HI[row ..], precision: 8)
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_UNIFORM8[..], precision: 8)
+        if (hi > 7) or (symbol > 7) {
+            return "#invalid SILK indices"
+        }
+        this.gain[0] = (hi << 3) | symbol
+        i = 1
+    }
+    while (i < 4) and (i < this.subframes) {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_GAIN_DELTA[..], precision: 8)
+        if symbol > 40 {
+            return "#invalid SILK indices"
+        }
+        this.gain[i] = symbol
+        i += 1
+    }
+    status = this.decode_nlsf!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.contour = 0
+    this.periodicity = 0
+    this.ltp_scale = 0
+    this.ltp[0] = 0
+    this.ltp[1] = 0
+    this.ltp[2] = 0
+    this.ltp[3] = 0
+    if this.signal == 2 {
+        status = this.decode_voiced!(src: args.src, ltp_scale: args.coding == SILK_INDEPENDENT,
+                delta_allowed: (args.coding == SILK_CONDITIONAL) and (previous_signal == 2))
+        if not status.is_ok() {
+            return status
+        }
+        this.previous_lag[args.channel] = this.lag
+    } else {
+        this.lag = 0
+    }
+    symbol = this.entropy.icdf!(src: args.src, cdf: SILK_UNIFORM4[..], precision: 8)
+    if (symbol > 3) or (this.entropy.failed() <> 0) or
+            ((this.entropy.tell() as base.u64) > (8 * this.frame_bytes)) {
+        return "#invalid SILK indices"
+    }
+    this.noise_seed = symbol
+    this.previous_signal[args.channel] = this.signal
+    this.pulses_pending = true
+    return ok
+}
+
+pri func silk_prefix.decode_nlsf!(src: roslice base.u8) base.status {
+    var cdf1     : roslice base.u8
+    var cdf2     : roslice base.u8
+    var selector : roslice base.u8
+    var row      : base.u64
+    var slot     : base.u64
+    var packed   : base.u32
+    var symbol   : base.u32
+    var ext      : base.u32
+    var delta    : base.i32
+    var i        : base.u32
+    this.lpc_order = 10
+    cdf1 = SILK_NLSF_STAGE1_NB_MB[..]
+    cdf2 = SILK_NLSF_STAGE2_NB_MB[..]
+    selector = SILK_NLSF_SELECT_NB_MB[..]
+    if this.fs_khz == 16 {
+        this.lpc_order = 16
+        cdf1 = SILK_NLSF_STAGE1_WB[..]
+        cdf2 = SILK_NLSF_STAGE2_WB[..]
+        selector = SILK_NLSF_SELECT_WB[..]
+    }
+    row = (((this.signal >> 1) * 32) as base.u64)
+    if row >= cdf1.length() {
+        return "#invalid SILK indices"
+    }
+    // Every flattened iCDF row ends with zero.
+    symbol = this.entropy.icdf!(src: args.src, cdf: cdf1[row ..], precision: 8)
+    if symbol > 31 {
+        return "#invalid SILK indices"
+    }
+    this.nlsf_vector = symbol
+    while (i < this.lpc_order) and (i < 16) {
+        slot = (((this.nlsf_vector * (this.lpc_order >> 1)) + (i >> 1)) as base.u64)
+        if slot >= selector.length() {
+            return "#invalid SILK indices"
+        }
+        packed = selector[slot] as base.u32
+        row = (((packed >> 1) & 7) as base.u64) * 9
+        if (i & 1) <> 0 {
+            row = (((packed >> 5) & 7) as base.u64) * 9
+        }
+        if row >= cdf2.length() {
+            return "#invalid SILK indices"
+        }
+        symbol = this.entropy.icdf!(src: args.src, cdf: cdf2[row ..], precision: 8)
+        if symbol > 8 {
+            return "#invalid SILK indices"
+        }
+        delta = (symbol as base.i32) - (4 as base.i32)
+        if (symbol == 0) or (symbol == 8) {
+            ext = this.entropy.icdf!(src: args.src, cdf: SILK_NLSF_EXT[..], precision: 8)
+            if ext > 6 {
+                return "#invalid SILK indices"
+            }
+            if symbol == 0 {
+                delta -= ext as base.i32
+            } else {
+                delta += ext as base.i32
+            }
+        }
+        this.nlsf[i] = delta
+        i += 1
+    }
+    this.nlsf_interp = 4
+    if this.subframes == 4 {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_NLSF_INTERP[..], precision: 8)
+        if symbol > 4 {
+            return "#invalid SILK indices"
+        }
+        this.nlsf_interp = symbol
+    }
+    return ok
+}
+
+pri func silk_prefix.decode_voiced!(src: roslice base.u8, ltp_scale: base.bool, delta_allowed: base.bool) base.status {
+    var low_cdf     : roslice base.u8
+    var contour     : roslice base.u8
+    var ltp_cdf     : roslice base.u8
+    var high        : base.u32
+    var symbol      : base.u32
+    var i           : base.u32
+    var next_lag    : base.i32
+    var checked_lag : base.i64
+    var absolute    : base.bool
+    low_cdf = SILK_UNIFORM4[..]
+    if this.fs_khz == 12 {
+        low_cdf = SILK_UNIFORM6[..]
+    } else if this.fs_khz == 16 {
+        low_cdf = SILK_UNIFORM8[..]
+    }
+    absolute = true
+    if args.delta_allowed {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_PITCH_DELTA[..], precision: 8)
+        if symbol > 20 {
+            return "#invalid SILK indices"
+        }
+        if symbol <> 0 {
+            next_lag = (this.lag + (symbol as base.i32)) - (9 as base.i32)
+            absolute = false
+        }
+    }
+    if absolute {
+        high = this.entropy.icdf!(src: args.src, cdf: SILK_PITCH_LAG[..], precision: 8)
+        symbol = this.entropy.icdf!(src: args.src, cdf: low_cdf, precision: 8)
+        if (high > 31) or (symbol > 7) {
+            return "#invalid SILK indices"
+        }
+        next_lag = ((high * (this.fs_khz >> 1)) + symbol) as base.i32
+    }
+    checked_lag = next_lag as base.i64
+    if (checked_lag < -32) or (checked_lag > 288) {
+        return "#invalid SILK indices"
+    }
+    this.lag = checked_lag as base.i32
+    contour = SILK_PITCH_CONTOUR[..]
+    if this.subframes == 2 {
+        contour = SILK_PITCH_CONTOUR_10[..]
+    }
+    if this.fs_khz == 8 {
+        contour = SILK_PITCH_CONTOUR_NB[..]
+        if this.subframes == 2 {
+            contour = SILK_PITCH_CONTOUR_10_NB[..]
+        }
+    }
+    symbol = this.entropy.icdf!(src: args.src, cdf: contour, precision: 8)
+    if symbol > 33 {
+        return "#invalid SILK indices"
+    }
+    this.contour = symbol
+    symbol = this.entropy.icdf!(src: args.src, cdf: SILK_LTP_PERIODICITY[..], precision: 8)
+    if symbol > 2 {
+        return "#invalid SILK indices"
+    }
+    this.periodicity = symbol
+    ltp_cdf = SILK_LTP_GAIN_0[..]
+    if symbol == 1 {
+        ltp_cdf = SILK_LTP_GAIN_1[..]
+    } else if symbol == 2 {
+        ltp_cdf = SILK_LTP_GAIN_2[..]
+    }
+    while (i < 4) and (i < this.subframes) {
+        symbol = this.entropy.icdf!(src: args.src, cdf: ltp_cdf, precision: 8)
+        if symbol > 31 {
+            return "#invalid SILK indices"
+        }
+        this.ltp[i] = symbol
+        i += 1
+    }
+    if args.ltp_scale {
+        symbol = this.entropy.icdf!(src: args.src, cdf: SILK_LTP_SCALE[..], precision: 8)
+        if symbol > 2 {
+            return "#invalid SILK indices"
+        }
+        this.ltp_scale = symbol
+    }
+    return ok
+}
+
+pub func silk_prefix.signal_type() base.u32 {
+    return this.signal
+}
+
+pub func silk_prefix.quantization_offset() base.u32 {
+    return this.offset
+}
+
+pub func silk_prefix.gain_index(subframe: base.u32) base.u32 {
+    if (args.subframe >= 4) or (args.subframe >= this.subframes) {
+        return 0
+    }
+    return this.gain[args.subframe]
+}
+
+pub func silk_prefix.nlsf_order() base.u32 {
+    return this.lpc_order
+}
+
+// Index zero is the first-stage vector. Indices 1..nlsf_order are the
+// signed second-stage residual indices in frequency order.
+pub func silk_prefix.nlsf_index(index: base.u32) base.i32 {
+    if args.index == 0 {
+        return this.nlsf_vector as base.i32
+    }
+    if (args.index > 16) or (args.index > this.lpc_order) {
+        return 0
+    }
+    return this.nlsf[args.index - 1]
+}
+
+pub func silk_prefix.nlsf_interpolation_q2() base.u32 {
+    return this.nlsf_interp
+}
+
+pub func silk_prefix.pitch_lag_index() base.u32 {
+    return ((((this.lag as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 0xFFFF_FFFF) as base.u32
+}
+
+pub func silk_prefix.pitch_contour_index() base.u32 {
+    return this.contour
+}
+
+pub func silk_prefix.ltp_periodicity_index() base.u32 {
+    return this.periodicity
+}
+
+pub func silk_prefix.ltp_index(subframe: base.u32) base.u32 {
+    if (args.subframe >= 4) or (args.subframe >= this.subframes) {
+        return 0
+    }
+    return this.ltp[args.subframe]
+}
+
+pub func silk_prefix.ltp_scale_index() base.u32 {
+    return this.ltp_scale
+}
+
+pub func silk_prefix.seed() base.u32 {
+    return this.noise_seed
+}

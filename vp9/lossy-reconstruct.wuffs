@@ -1,0 +1,290 @@
+// VP9 draft v0.7 §§8.4 and 8.7. Reconstruct the transforms of one intra block
+// in plane and raster order, carrying the coefficient contexts across blocks.
+
+pri func lossy_decoder.quant_index(q: base.u32, delta: base.i32) base.u32[..= 255] {
+    var index       : base.i64
+    var nonnegative : base.u64
+    index = (args.q as base.i64) + (args.delta as base.i64)
+    if index <= -1 {
+        return 0
+    }
+    nonnegative = index as base.u64
+    return nonnegative.min(no_more_than: 255) as base.u32
+}
+
+// A null command buffer is the fused decoder. Row parsing writes a
+// prediction record and the transform data without touching destination pixels.
+pri func lossy_decoder.decode_block_pixels!(src: roslice base.u8, dst: slice base.u8,
+        commands: nptr array[8192] base.u32, filter: base.u32[..= 3]) base.status {
+    var status : base.status
+
+    if args.commands <> nullptr {
+        status = this.write_row_block!(commands: args.commands, filter: args.filter)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.reconstruct_block!(src: args.src, dst: args.dst, commands: args.commands, replay: nullptr)
+    return status
+}
+
+pri func lossy_decoder.reconstruct_block!(src: roslice base.u8, dst: slice base.u8,
+        commands: nptr array[8192] base.u32, replay: nptr roarray[8192] base.u32) base.status {
+    var luma   : base.u64
+    var cb_end : base.u64
+    var cr_end : base.u64
+    var y      : slice base.u8
+    var u      : slice base.u8
+    var v      : slice base.u8
+    var status : base.status
+
+    if args.commands == nullptr {
+        luma = this.luma_len()
+        cb_end = luma + this.chroma_len()
+        cr_end = cb_end + this.chroma_len()
+        if (luma > cb_end) or (cb_end > cr_end) or (luma > args.dst.length()) or
+                (cb_end > args.dst.length()) or (cr_end > args.dst.length()) {
+            return base."#bad argument"
+        }
+        y = args.dst[.. luma]
+        u = args.dst[luma .. cb_end]
+        v = args.dst[cb_end .. cr_end]
+    }
+    status = this.reconstruct_plane!(src: args.src, dst: y, plane: 0,
+            commands: args.commands, replay: args.replay)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.reconstruct_plane!(src: args.src, dst: u, plane: 1,
+            commands: args.commands, replay: args.replay)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.reconstruct_plane!(src: args.src, dst: v, plane: 2,
+            commands: args.commands, replay: args.replay)
+    return status
+}
+
+pri func lossy_decoder.reconstruct_plane!(src: roslice base.u8, dst: slice base.u8,
+        plane: base.u32[..= 2], commands: nptr array[8192] base.u32,
+        replay: nptr roarray[8192] base.u32) base.status {
+    var ss_x        : base.u32[..= 1]
+    var ss_y        : base.u32[..= 1]
+    var unit_x      : base.u32[..= 2]
+    var unit_y      : base.u32[..= 2]
+    var w           : base.u32[..= 16]
+    var h           : base.u32[..= 16]
+    var tx_size     : base.u32[..= 3]
+    var step        : base.u32[..= 8]
+    var stride      : base.u32
+    var width4      : base.u32[..= 2048]
+    var height4     : base.u32[..= 2048]
+    var start_col   : base.u32[..= 2046]
+    var start_row   : base.u32[..= 2046]
+    var x           : base.u32
+    var y           : base.u32
+    var row         : base.u32
+    var col         : base.u32
+    var have_left   : base.u32[..= 1]
+    var have_right  : base.u32[..= 1]
+    var mode        : base.u32[..= 9]
+    var status      : base.status
+
+    if args.plane <> 0 {
+        ss_x = this.sub_x
+        ss_y = this.sub_y
+    }
+    unit_x = (2 as base.u32) >> ss_x
+    unit_y = (2 as base.u32) >> ss_y
+    stride = this.row_stride >> ss_x
+    width4 = this.mi_cols * unit_x
+    height4 = this.mi_rows * unit_y
+    start_col = this.mi_col * unit_x
+    start_row = this.mi_row * unit_y
+    w = VP9_BLOCK_WIDTH4[this.block_size]
+    h = VP9_BLOCK_HEIGHT4[this.block_size]
+    if w < 2 {
+        w = 2
+    }
+    if h < 2 {
+        h = 2
+    }
+    w >>= ss_x
+    h >>= ss_y
+
+    tx_size = this.tx_size
+    if args.plane <> 0 {
+        tx_size = this.chroma_tx_size()
+    }
+    step = (1 as base.u32) << tx_size
+    y = start_row
+    while (row < h) and (y < height4) and (y < 2048) {
+        col = 0
+        x = start_col
+        while (col < w) and (x < width4) and (x < 2048),
+                inv y < 2048, {
+            have_left = 0
+            have_right = 0
+            if x > (this.tile_left * unit_x) {
+                have_left = 1
+            }
+            if (col ~sat+ step) < w {
+                have_right = 1
+            }
+            mode = this.uv_mode
+            if args.plane == 0 {
+                mode = this.y_mode
+                if (this.block_size < 3) and (row < 2) and (col < 2) {
+                    mode = this.sub_modes[(row * 2) + col] as base.u32
+                }
+            }
+            if (this.inter_block == 0) and (args.commands == nullptr) {
+                status = this.predictor.predict!(plane: args.dst, x: x * 4, y: y * 4,
+                        stride: stride, width: width4 * 4, height: height4 * 4, size: step * 4,
+                        mode: mode, have_left: have_left, have_right: have_right)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            status = this.reconstruct_transform!(src: args.src, dst: args.dst, plane: args.plane,
+                    x4: x, y4: y, stride: stride, tx_size: tx_size, mode: mode,
+                    commands: args.commands, replay: args.replay)
+            if not status.is_ok() {
+                return status
+            }
+            col ~sat+= step
+            x ~sat+= step
+        }
+        row ~sat+= step
+        y ~sat+= step
+    }
+    return ok
+}
+
+pri func lossy_decoder.reconstruct_transform!(src: roslice base.u8, dst: slice base.u8,
+        plane: base.u32[..= 2], x4: base.u32[..= 2047], y4: base.u32[..= 2047],
+        stride: base.u32, tx_size: base.u32[..= 3], mode: base.u32[..= 9],
+        commands: nptr array[8192] base.u32, replay: nptr roarray[8192] base.u32) base.status {
+    var step       : base.u32[..= 8]
+    var i          : base.u32
+    var above      : base.u32[..= 1]
+    var left       : base.u32[..= 1]
+    var nonzero    : base.u8[..= 1]
+    var plane_type : base.u32[..= 1]
+    var tx_type    : base.u32[..= 3]
+    var dc         : base.u32[..= 255]
+    var ac         : base.u32[..= 255]
+    var probs      : nptr array[864] base.u8
+    var counts     : nptr array[1728] base.u32
+    var status     : base.status
+    var width4     : base.u32[..= 2048]
+    var height4    : base.u32[..= 2048]
+    var col        : base.u32
+    var row        : base.u32
+    var eob        : base.u32
+
+    if (args.plane == 0) and (args.tx_size < 3) and (this.inter_block == 0) and (this.inverse.lossless == 0) {
+        tx_type = VP9_MODE_TX_TYPE[args.mode]
+    }
+    if args.replay <> nullptr {
+        status = this.read_row_transform!(replay: args.replay, tx_size: args.tx_size, tx_type: tx_type)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.apply_residual!(dst: args.dst, x4: args.x4, y4: args.y4, stride: args.stride,
+                tx_size: args.tx_size, tx_type: tx_type)
+        return status
+    }
+    step = (1 as base.u32) << args.tx_size
+    width4 = this.mi_cols * 2
+    height4 = this.mi_rows * 2
+    if args.plane <> 0 {
+        width4 >>= this.sub_x
+        height4 >>= this.sub_y
+    }
+    if this.skip == 0 {
+        while (i < step) and (i < 8) {
+            above |= (this.above_nonzero[args.plane][(args.x4 + i) & 2047] as base.u32) & 1
+            left |= (this.left_nonzero[args.plane][(args.y4 + i) & 15] as base.u32) & 1
+            i += 1
+        }
+        if args.plane == 0 {
+            dc = this.y_dc_q
+            ac = this.y_ac_q
+        } else {
+            plane_type = 1
+            dc = this.uv_dc_q
+            ac = this.uv_ac_q
+        }
+        if this.inter_block <> 0 {
+            probs = this.header.inter_coef_probs[..] as ptr array[864] base.u8
+        } else {
+            // Header preparation also populates the working intra model
+            // when this frame uses the default probabilities.
+            probs = this.header.coefficient_probs[..] as ptr array[864] base.u8
+        }
+        if this.header.count_coef_branches <> 0 {
+            if this.inter_block <> 0 {
+                counts = this.header.inter_coef_counts[..] as ptr array[1728] base.u32
+            } else {
+                counts = this.header.intra_coef_counts[..] as ptr array[1728] base.u32
+            }
+        }
+        status = this.tile.read_transform_coefficients!(src: args.src,
+                dst: this.coefficients[..] as ptr array[1025] base.u32,
+                tx_size: args.tx_size, tx_type: tx_type, plane_type: plane_type,
+                context: above + left, dc_q_index: dc, ac_q_index: ac, probs: probs, counts: counts, full_output: false)
+        if not status.is_ok() {
+            return status
+        }
+        eob = this.coefficients[0]
+        if eob <> 0 {
+            nonzero = 1
+            this.residual_nonzero = 1
+            if args.commands == nullptr {
+                status = this.apply_residual!(dst: args.dst, x4: args.x4, y4: args.y4, stride: args.stride,
+                        tx_size: args.tx_size, tx_type: tx_type)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+        }
+    }
+    if args.commands <> nullptr {
+        status = this.write_row_transform!(commands: args.commands, tx_size: args.tx_size,
+                tx_type: tx_type, eob: eob)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    i = 0
+    // Transforms can straddle the last coded MI. The padded samples are
+    // reconstructed, but positions outside the MI grid contribute no entropy
+    // context to a later transform.
+    while (i < step) and (i < 8) {
+        col = args.x4 + i
+        row = args.y4 + i
+        if col < width4 {
+            this.above_nonzero[args.plane][col & 2047] = nonzero
+        }
+        if row < height4 {
+            this.left_nonzero[args.plane][row & 15] = nonzero
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.apply_residual!(dst: slice base.u8, x4: base.u32[..= 2047], y4: base.u32[..= 2047],
+        stride: base.u32, tx_size: base.u32[..= 3], tx_type: base.u32[..= 3]) base.status {
+    var origin : base.u64
+    var status : base.status
+
+    if this.coefficients[0] == 0 {
+        return ok
+    }
+    origin = (((args.y4 * 4) as base.u64) * (args.stride as base.u64)) + ((args.x4 * 4) as base.u64)
+    status = this.inverse.add!(plane: args.dst, origin: origin, stride: args.stride,
+            coeffs: this.coefficients[..] as ptr array[1025] base.u32, tx_size: args.tx_size, tx_type: args.tx_type)
+    return status
+}

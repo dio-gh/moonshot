@@ -1,0 +1,558 @@
+// Fixed SILK decoder-side conversion from 8/12/16 kHz. The 48 kHz fast
+// path uses each input rate's fixed sequence of polyphase positions.
+// Derived from libopus 1.6.1 silk/resampler{,_private_up2_HQ,_private_IIR_FIR,_rom}.c
+// and silk/resampler_rom.h. Copyright (c) 2006-2011, Skype Limited.
+// See LICENSE-libopus for the BSD terms.
+
+pri const SILK_RESAMPLE_ALLPASS_Q16 : roarray[6] base.u16 = [
+        1746, 14986, 39083, 6854, 25769, 55542,
+]
+
+// Eight-tap FIR kernels for phases 0, 4, 6, and 8 of the 12-phase table.
+pri const SILK_RESAMPLE_FIR_Q15 : roarray[32] base.i16 = [
+        189, -600, 617, 30567, 2996, -1375, 425, -46,
+        - 48, 758, -3956, 23973, 15143, -3957, 967, -107,
+        - 99, 972, -4222, 18278, 21254, -4235, 905, -80,
+        - 103, 896, -3487, 11950, 26341, -3350, 529, -4,
+]
+
+// Decoder delay matrix, input rows 8/12/16 kHz, output columns 8/12/16/24 kHz.
+pri const SILK_RESAMPLE_DELAY : roarray[12] base.u8[..= 12] = [
+        4, 0, 2, 0, 0, 9, 4, 7, 0, 3, 12, 7,
+]
+// AR2 and polyphase downsampling kernels from silk/resampler_rom.c, in
+// the order 2:3, 3:4, and 1:2. The FIR table stores the half-kernels.
+pri const SILK_RESAMPLE_AR : roarray[6] base.i16 = [
+        - 14457, -14019, -20694, -13867, 616, -14323,
+]
+pri const SILK_RESAMPLE_DOWN_FIR : roarray[57] base.i16 = [
+        64, 128, -122, 36, 310, -768, 584, 9267, 17733,
+        12, 128, 18, -142, 288, -117, -865, 4123, 14459,
+        - 49, 64, 17, -157, 353, -496, 163, 11047, 22205,
+        - 39, 6, 91, -170, 186, 23, -896, 6336, 19928,
+        - 19, -36, 102, -89, -24, 328, -951, 2568, 15909,
+        - 10, 39, 58, -46, -84, 120, 184, -315, -541, 1284, 5380, 9024,
+]
+
+pub struct silk_resampler?(
+        input_khz   : base.u32[..= 16],
+        ratio       : base.u32[..= 6],
+        input_delay : base.u32[..= 7],
+        fir_head    : base.u32[..= 7],
+        iir         : array[6] base.i32,
+        fir         : array[8] base.i32,
+        delay       : array[7] base.i32,
+        lower_rate  : base.u32[..= 24],
+        lower_mode  : base.u32[..= 4],
+        lower_delay : base.u32[..= 12],
+        lower_step  : base.u32[..= 131072],
+        lower_phase : base.u32,
+        down_kind   : base.u32[..= 2],
+        down_order  : base.u32[..= 24],
+        down_head   : base.u32[..= 23],
+) + (
+        math         : silk_fixed_math,
+        output       : array[6] base.u16,
+        lower_buffer : array[12] base.i32,
+        down_history : array[24] base.i32,
+)
+
+// Start a new mono stream or change the SILK coded rate and reset its state.
+pub func silk_resampler.configure!(input_rate: base.u32) base.status {
+    var i : base.u32
+
+    if args.input_rate == 8000 {
+        this.input_khz = 8
+        this.ratio = 6
+        this.input_delay = 0
+    } else if args.input_rate == 12000 {
+        this.input_khz = 12
+        this.ratio = 4
+        this.input_delay = 4
+    } else if args.input_rate == 16000 {
+        this.input_khz = 16
+        this.ratio = 3
+        this.input_delay = 7
+    } else {
+        return base."#bad argument"
+    }
+    while i < 8 {
+        if i < 6 {
+            this.iir[i] = 0
+        }
+        if i < 7 {
+            this.delay[i] = 0
+        }
+        this.fir[i] = 0
+        i += 1
+    }
+    this.fir_head = 0
+    this.lower_rate = 0
+    return ok
+}
+
+// Convert a whole number of milliseconds, from 1 through 60. Input and output
+// are separate mono, signed little-endian 16-bit spans. The output holds
+// output_rate / 1000 samples per input millisecond. Any excess output
+// capacity is left untouched.
+pub func silk_resampler.process!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var byte_length : base.u32[..= 1920]
+    var count       : base.u32[..= 960]
+    var stride      : base.u32[..= 12]
+    var i           : base.u32[..= 960]
+    var sample      : base.i32
+    var input       : roslice base.u8
+    var j           : base.u32[..= 6]
+    var output      : slice base.u8
+    var out_word    : slice base.u8
+    var status      : base.status
+
+    if this.lower_rate <> 0 {
+        status = this.process_lower!(src: args.src, dst: args.dst)
+        return status
+    }
+
+    if this.input_khz < 8 {
+        return base."#bad call sequence"
+    }
+    if args.src.length() > 1920 {
+        return base."#bad argument"
+    }
+    byte_length = args.src.length() as base.u32
+    if (byte_length & 1) <> 0 {
+        return base."#bad argument"
+    }
+    count = byte_length >> 1
+    if (count < this.input_khz) or ((count % this.input_khz) <> 0) or (count > (60 * this.input_khz)) {
+        return base."#bad argument"
+    }
+    stride = 2 * this.ratio
+    if args.dst.length() < ((count * stride) as base.u64) {
+        return base."#bad argument"
+    }
+
+    input = args.src
+    output = args.dst
+    while (i < count) and (i < 960) {
+        if (i < this.input_delay) and (i < 7) {
+            sample = this.delay[i]
+        } else {
+            if input.length() < 2 {
+                return base."#bad argument"
+            }
+            sample = this.unpack_s16(word: input.peek_u16le())
+            input = input[2 ..]
+        }
+        this.resample_one!(sample: sample)
+        i += 1
+        j = 0
+        while (j < this.ratio) and (j < 6) {
+            if output.length() < 2 {
+                return base."#bad argument"
+            }
+            out_word = output[.. 2]
+            out_word.poke_u16le!(a: this.output[j])
+            output = output[2 ..]
+            j += 1
+        }
+    }
+
+    i = 0
+    while (i < this.input_delay) and (i < 7) {
+        if input.length() < 2 {
+            return base."#bad argument"
+        }
+        this.delay[i] = this.unpack_s16(word: input.peek_u16le())
+        input = input[2 ..]
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_resampler.unpack_s16(word: base.u16) base.i32 {
+    if args.word >= 32768 {
+        return (args.word as base.i32) - (65536 as base.i32)
+    }
+    return args.word as base.i32
+}
+
+pri func silk_resampler.allpass!(value: base.i32, section: base.u32[..= 5]) base.i32 {
+    var x        : base.i64
+    var y        : base.i64
+    var previous : base.i32
+
+    previous = this.iir[args.section]
+    y = (args.value as base.i64) - (previous as base.i64)
+    // The last section's Y + (Y * (C - 65536) >> 16) equals Y * C >> 16.
+    x = this.math.floor_shift(value: y * (SILK_RESAMPLE_ALLPASS_Q16[args.section] as base.i64), shift: 16)
+    this.iir[args.section] = this.math.wrap_i32(value: (args.value as base.i64) + x)
+    return this.math.wrap_i32(value: (previous as base.i64) + x)
+}
+
+pri func silk_resampler.saturate_sample(value: base.i64) base.i32 {
+    if args.value < -32768 {
+        return -32768
+    }
+    if args.value > 32767 {
+        return 32767
+    }
+    return args.value as base.i32
+}
+
+pri func silk_resampler.push!(sample: base.i32) {
+    this.fir[this.fir_head] = args.sample
+    this.fir_head = (this.fir_head + 1) & 7
+}
+
+pri func silk_resampler.interpolate(kernel: base.u32[..= 3]) base.u16 {
+    var i      : base.u32[..= 8]
+    var sum    : base.u32
+    var term   : base.i64
+    var sample : base.i32
+
+    while i < 8 {
+        term = (this.fir[(this.fir_head + i) & 7] as base.i64) *
+                (SILK_RESAMPLE_FIR_Q15[(8 * args.kernel) + i] as base.i64)
+        sum ~mod+= (((term + (0x1_0000_0000_0000 as base.i64)) as base.u64) & 0xFFFF_FFFF) as base.u32
+        i += 1
+    }
+    sample = this.saturate_sample(value: this.math.round_shift(
+            value: this.math.signed_i32(bits: sum) as base.i64, shift: 15))
+    return ((((sample as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 65535) as base.u16
+}
+
+pri func silk_resampler.up2_path!(sample_q10: base.i32, first: base.u32[..= 3]) base.i32 {
+    var sample : base.i32
+    sample = this.allpass!(value: args.sample_q10, section: args.first)
+    sample = this.allpass!(value: sample, section: args.first + 1)
+    sample = this.allpass!(value: sample, section: args.first + 2)
+    return this.saturate_sample(value: this.math.round_shift(value: sample as base.i64, shift: 10))
+}
+
+pri func silk_resampler.resample_one!(sample: base.i32) {
+    var input_q10 : base.i32
+    var even      : base.i32
+    var odd       : base.i32
+
+    input_q10 = this.math.wrap_i32(value: (args.sample as base.i64) * 1024)
+    even = this.up2_path!(sample_q10: input_q10, first: 0)
+    odd = this.up2_path!(sample_q10: input_q10, first: 3)
+
+    // For these rates, each input sample advances two FIR windows and the
+    // reference's rounded-up Q16 stride always selects the same phases. The
+    // drift within a 10 ms reference batch is less than one 12th-window phase.
+    this.output[0] = this.interpolate(kernel: 0)
+    if this.ratio == 6 {
+        this.output[1] = this.interpolate(kernel: 1)
+        this.output[2] = this.interpolate(kernel: 3)
+        this.push!(sample: even)
+        this.output[3] = this.interpolate(kernel: 0)
+        this.output[4] = this.interpolate(kernel: 1)
+        this.output[5] = this.interpolate(kernel: 3)
+    } else if this.ratio == 4 {
+        this.output[1] = this.interpolate(kernel: 2)
+        this.push!(sample: even)
+        this.output[2] = this.interpolate(kernel: 0)
+        this.output[3] = this.interpolate(kernel: 2)
+    } else {
+        this.output[1] = this.interpolate(kernel: 3)
+        this.push!(sample: even)
+        this.output[2] = this.interpolate(kernel: 1)
+    }
+    this.push!(sample: odd)
+}
+
+// Configure a fresh mono stream for a fixed coded rate and output rate.
+// The legal SILK decoder output rates are 8, 12, 16, 24 and 48 kHz.
+pub func silk_resampler.configure_at_rate!(input_rate: base.u32, output_rate: base.u32) base.status {
+    var status  : base.status
+    var row     : base.u32[..= 2]
+    var col     : base.u32[..= 3]
+    var output  : base.u32[..= 24]
+    var stride  : base.u32[..= 2_097152]
+    var rounded : base.u32
+    var i       : base.u32
+
+    if args.output_rate == 48000 {
+        status = this.configure!(input_rate: args.input_rate)
+        return status
+    }
+    if args.output_rate == 8000 {
+        col = 0
+        output = 8
+    } else if args.output_rate == 12000 {
+        col = 1
+        output = 12
+    } else if args.output_rate == 16000 {
+        col = 2
+        output = 16
+    } else if args.output_rate == 24000 {
+        col = 3
+        output = 24
+    } else {
+        return base."#bad argument"
+    }
+    status = this.configure!(input_rate: args.input_rate)
+    if not status.is_ok() {
+        return status
+    }
+    if args.input_rate == 12000 {
+        row = 1
+    } else if args.input_rate == 16000 {
+        row = 2
+    }
+    this.lower_rate = output
+    this.lower_delay = SILK_RESAMPLE_DELAY[(4 * row) + col] as base.u32
+    this.lower_phase = 0
+    this.down_head = 0
+    while i < 24 {
+        if i < 12 {
+            this.lower_buffer[i] = 0
+        }
+        this.down_history[i] = 0
+        i += 1
+    }
+    if output == this.input_khz {
+        this.lower_mode = 1
+    } else if output == (2 * this.input_khz) {
+        this.lower_mode = 2
+    } else {
+        stride = this.input_khz << 16
+        if output > this.input_khz {
+            this.lower_mode = 3
+            stride = (2 * this.input_khz) << 16
+        } else {
+            this.lower_mode = 4
+            this.down_kind = 0
+            this.down_order = 18
+            if this.input_khz == 16 {
+                this.down_kind = 1
+                if output == 8 {
+                    this.down_kind = 2
+                    this.down_order = 24
+                }
+            }
+        }
+        if output == 0 {
+            return base."#bad argument"
+        }
+        rounded = (stride + (output - 1)) / output
+        this.lower_step = rounded.min(no_more_than: 131072)
+    }
+    return ok
+}
+
+pri func silk_resampler.process_lower!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var bytes    : base.u32[..= 1920]
+    var count    : base.u32[..= 960]
+    var pos      : base.u32[..= 960]
+    var delay    : base.u32[..= 12]
+    var in_ms    : base.u32[..= 16]
+    var n        : base.u32[..= 6]
+    var i        : base.u32[..= 6]
+    var sample   : base.i32
+    var input    : roslice base.u8
+    var output   : slice base.u8
+    var out_word : slice base.u8
+
+    if (this.input_khz == 0) or (args.src.length() > 1920) or ((args.src.length() & 1) <> 0) {
+        return base."#bad argument"
+    }
+    bytes = args.src.length() as base.u32
+    count = bytes >> 1
+    if (count < this.input_khz) or ((count % this.input_khz) <> 0) or (count > (60 * this.input_khz)) {
+        return base."#bad argument"
+    }
+    if args.dst.length() < ((2 * (count / this.input_khz) * this.lower_rate) as base.u64) {
+        return base."#bad argument"
+    }
+    input = args.src
+    output = args.dst
+    this.lower_phase = 0
+    while (pos < count) and (pos < 960) {
+        if (pos < this.lower_delay) and (pos < 12) {
+            sample = this.lower_buffer[pos]
+        } else {
+            if input.length() < 2 {
+                return base."#bad argument"
+            }
+            sample = this.unpack_s16(word: input.peek_u16le())
+            input = input[2 ..]
+        }
+        n = this.lower_sample!(sample: sample)
+        pos += 1
+        if in_ms < 16 {
+            in_ms += 1
+        }
+        // The supported integer-kHz ratios repeat at a 1 ms boundary.
+        // Rounded-up Q16 increments differ from integral phases by less
+        // than one polyphase bucket across a full 10 ms libopus batch.
+        if in_ms == this.input_khz {
+            in_ms = 0
+            this.lower_phase = 0
+        }
+        i = 0
+        while (i < n) and (i < 6) {
+            if output.length() < 2 {
+                return base."#bad argument"
+            }
+            out_word = output[.. 2]
+            out_word.poke_u16le!(a: this.output[i])
+            output = output[2 ..]
+            i += 1
+        }
+    }
+    while (delay < this.lower_delay) and (delay < 12) {
+        if input.length() < 2 {
+            return base."#bad argument"
+        }
+        this.lower_buffer[delay] = this.unpack_s16(word: input.peek_u16le())
+        input = input[2 ..]
+        delay += 1
+    }
+    return ok
+}
+
+pri func silk_resampler.pack_s16(value: base.i32) base.u16 {
+    return ((((args.value as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 65535) as base.u16
+}
+
+pri func silk_resampler.lower_sample!(sample: base.i32) base.u32[..= 6] {
+    var input_q10 : base.i32
+    var even      : base.i32
+    var odd       : base.i32
+    var count     : base.u32[..= 6]
+    if this.lower_mode == 1 {
+        this.output[0] = this.pack_s16(value: args.sample)
+        return 1
+    } else if this.lower_mode == 4 {
+        if this.lower_phase < 65536 {
+            this.output[0] = this.interpolate_down()
+            this.lower_phase ~mod+= this.lower_step
+            count = 1
+        }
+        this.lower_phase ~sat-= 65536
+        this.push_down!(sample: args.sample)
+        return count
+    }
+    input_q10 = this.math.wrap_i32(value: (args.sample as base.i64) * 1024)
+    even = this.up2_path!(sample_q10: input_q10, first: 0)
+    odd = this.up2_path!(sample_q10: input_q10, first: 3)
+    if this.lower_mode == 2 {
+        this.output[0] = this.pack_s16(value: even)
+        this.output[1] = this.pack_s16(value: odd)
+        return 2
+    }
+    count = this.lower_half!(sample: even, count: 0)
+    count = this.lower_half!(sample: odd, count: count)
+    return count
+}
+
+pri func silk_resampler.lower_half!(sample: base.i32, count: base.u32[..= 6]) base.u32[..= 6] {
+    var count  : base.u32[..= 6]
+    var phase  : base.u32
+    var kernel : base.u32[..= 3]
+    count = args.count
+    while (this.lower_phase < 65536) and (count < 6) {
+        // The admitted ratios visit phases 0, 4, 6 and 8 only.
+        phase = ((this.lower_phase & 65535) * 12) >> 16
+        kernel = 0
+        if phase == 4 {
+            kernel = 1
+        } else if phase == 6 {
+            kernel = 2
+        } else if phase == 8 {
+            kernel = 3
+        }
+        this.output[count] = this.interpolate(kernel: kernel)
+        this.lower_phase ~mod+= this.lower_step
+        count += 1
+    }
+    this.lower_phase ~sat-= 65536
+    this.push!(sample: args.sample)
+    return count
+}
+
+pri func silk_resampler.down_coefficient_product(value: base.i32, coefficient: base.i16) base.i32 {
+    return this.math.wrap_i32(value: this.math.floor_shift(
+            value: (args.value as base.i64) * (args.coefficient as base.i64), shift: 16))
+}
+
+pri func silk_resampler.push_down!(sample: base.i32) {
+    var raw_q8  : base.i32
+    var raw_q10 : base.i32
+    var kind    : base.u32[..= 4]
+    var next    : base.u32[..= 24]
+    raw_q8 = this.math.wrap_i32(value: (this.iir[0] as base.i64) + ((args.sample as base.i64) * 256))
+    raw_q10 = this.math.wrap_i32(value: (raw_q8 as base.i64) * 4)
+    kind = 2 * this.down_kind
+    this.iir[0] = this.math.wrap_i32(value: (this.iir[1] as base.i64) +
+            (this.down_coefficient_product(value: raw_q10, coefficient: SILK_RESAMPLE_AR[kind]) as base.i64))
+    this.iir[1] = this.down_coefficient_product(value: raw_q10, coefficient: SILK_RESAMPLE_AR[kind + 1])
+    this.down_history[this.down_head] = raw_q8
+    next = this.down_head + 1
+    if (next >= this.down_order) or (next >= 24) {
+        next = 0
+    }
+    this.down_head = next.min(no_more_than: 23)
+}
+
+pri func silk_resampler.down_signal(offset: base.u32[..= 23]) base.i32 {
+    var index : base.u32[..= 46]
+    index = this.down_head + args.offset
+    if index >= this.down_order {
+        index ~sat-= this.down_order
+    }
+    if index >= 24 {
+        return 0
+    }
+    return this.down_history[index]
+}
+
+pri func silk_resampler.interpolate_down() base.u16 {
+    var tap        : base.u32[..= 12]
+    var phase      : base.u32[..= 2]
+    var fractions  : base.u32[..= 3]
+    var base_coeff : base.u32[..= 18]
+    var first      : base.u32[..= 36]
+    var second     : base.u32[..= 36]
+    var a          : base.i32
+    var b          : base.i32
+    var sum        : base.i32
+    var pair       : base.i64
+    var value      : base.i64
+    var fraction   : base.u32
+    if this.down_kind == 2 {
+        // In the symmetric half-rate kernel, add the pair before
+        // rounding its contribution, as in silk_resampler_private_down_FIR.
+        while tap < 12 {
+            a = this.down_signal(offset: tap)
+            b = this.down_signal(offset: 23 - tap)
+            a = this.math.wrap_i32(value: (a as base.i64) + (b as base.i64))
+            a = this.down_coefficient_product(value: a, coefficient: SILK_RESAMPLE_DOWN_FIR[45 + tap])
+            sum = this.math.wrap_i32(value: (sum as base.i64) + (a as base.i64))
+            tap += 1
+        }
+    } else {
+        fractions = 2
+        if this.down_kind == 1 {
+            base_coeff = 18
+            fractions = 3
+        }
+        fraction = ((this.lower_phase & 65535) * fractions) >> 16
+        phase = fraction.min(no_more_than: 2)
+        first = base_coeff + (9 * phase)
+        second = base_coeff + (9 * ((fractions ~sat- 1) ~sat- phase))
+        while tap < 9 {
+            a = this.down_signal(offset: tap)
+            b = this.down_signal(offset: 17 - tap)
+            a = this.down_coefficient_product(value: a, coefficient: SILK_RESAMPLE_DOWN_FIR[first + tap])
+            b = this.down_coefficient_product(value: b, coefficient: SILK_RESAMPLE_DOWN_FIR[second + tap])
+            pair = (a as base.i64) + (b as base.i64)
+            sum = this.math.wrap_i32(value: (sum as base.i64) + pair)
+            tap += 1
+        }
+    }
+    value = this.math.round_shift(value: sum as base.i64, shift: 6)
+    return this.pack_s16(value: this.saturate_sample(value: value))
+}

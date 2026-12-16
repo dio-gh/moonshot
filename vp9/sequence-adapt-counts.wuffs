@@ -1,0 +1,219 @@
+// Branch observations for VP9 nonparallel inter probability adaptation.
+// The mode and motion trees follow libvpx's vp9_entropymode and vp9_entropymv.
+// Copyright (c) 2010 The WebM project authors. All Rights Reserved.
+// Distributed under LICENSE-libvpx. See also PATENTS-libvpx.
+
+pri const ADAPT_UV_START   : base.u32 = 137
+pri const ADAPT_TX_START   : base.u32 = 227
+pri const ADAPT_SKIP_START : base.u32 = 251
+pri const ADAPT_MV_START   : base.u32 = 254
+pri const ADAPT_MODE_END   : base.u32 = 323
+
+// Two bits per tree node for each leaf. Zero skips the node and one and two
+// indicate the left and right branches respectively.
+pri const ADAPT_INTRA_PATHS : roarray[10] base.u32 = [
+        0x1, 0x1A, 0x16A, 0x10AA, 0x66A, 0xA6A, 0x1_A0AA, 0x2_A0AA, 0x60AA, 0x6,
+]
+pri const ADAPT_MV_CLASS_PATHS : roarray[11] base.u32 = [
+        0x1, 0x6, 0x5A, 0x9A, 0x52A, 0x92A, 0x122A, 0x1_622A, 0x2_622A, 0x4_A22A, 0x8_A22A,
+]
+
+pri func lossy_header.prepare_adaptation_counts!() {
+    var i : base.u32
+
+    this.count_coef_branches = 0
+    if (this.sequence.refresh_context <> 0) and (this.sequence.frame_parallel == 0) {
+        this.count_coef_branches = 1
+        while i < 1728 {
+            this.intra_coef_counts[i] = 0
+            i += 1
+        }
+        if this.is_inter <> 0 {
+            i = 0
+            while i < 1728 {
+                this.inter_coef_counts[i] = 0
+                i += 1
+            }
+            i = 0
+            while i < 646 {
+                this.mode_branch_counts[i] = 0
+                i += 1
+            }
+        }
+    }
+}
+
+pri func lossy_header.count_mode_branch!(index: base.u32, bit: base.u32) {
+    if (this.is_inter <> 0) and (this.count_coef_branches <> 0) and (args.index < ADAPT_MODE_END) {
+        this.mode_branch_counts[(2 * args.index) + (args.bit & 1)] ~sat+= 1
+    }
+}
+
+// These branch counts must reflect the complete decoded symbol, including
+// when frame edges omit some or all of its usual partition tree decisions.
+pri func lossy_header.count_partition!(context: base.u32, partition: base.u32) {
+    if (args.context < 16) and (args.partition < 4) {
+        this.count_linear_tree!(index: INTER_PART_START + (args.context * 3), result: args.partition, nodes: 3)
+    }
+}
+
+pri func lossy_header.count_inter_mode!(context: base.u32, mode: base.u32) {
+    if (args.context < 7) and (args.mode < 4) {
+        this.count_linear_tree!(index: INTER_MODE_START + (args.context * 3), result: args.mode, nodes: 3)
+    }
+}
+
+pri func lossy_header.count_switchable_filter!(context: base.u32, filter: base.u32) {
+    if (args.context < 4) and (args.filter < 3) {
+        this.count_linear_tree!(index: INTER_FILTER_START + (args.context * 2), result: args.filter, nodes: 2)
+    }
+}
+
+pri func lossy_header.count_y_mode!(group: base.u32, mode: base.u32) {
+    if (args.group < 4) and (args.mode < 10) {
+        this.count_tree_path!(index: INTER_Y_MODE_START + (args.group * 9), path: ADAPT_INTRA_PATHS[args.mode])
+    }
+}
+
+pri func lossy_header.count_uv_mode!(mode: base.u32, uv: base.u32) {
+    if (args.mode < 10) and (args.uv < 10) {
+        this.count_tree_path!(index: ADAPT_UV_START + (args.mode * 9), path: ADAPT_INTRA_PATHS[args.uv])
+    }
+}
+
+pri func lossy_header.count_is_inter!(context: base.u32, bit: base.u32) {
+    if args.context < 4 {
+        this.count_mode_branch!(index: INTER_INTRA_START + args.context, bit: args.bit)
+    }
+}
+
+pri func lossy_header.count_single_ref!(context: base.u32, node: base.u32, bit: base.u32) {
+    if (args.context < 5) and (args.node < 2) {
+        this.count_mode_branch!(index: SINGLE_REF_START + (args.context * 2) + args.node, bit: args.bit)
+    }
+}
+
+pri func lossy_header.count_compound_mode!(context: base.u32, bit: base.u32) {
+    if args.context < 5 {
+        this.count_mode_branch!(index: COMP_MODE_START + args.context, bit: args.bit)
+    }
+}
+
+pri func lossy_header.count_compound_ref!(context: base.u32, bit: base.u32) {
+    if args.context < 5 {
+        this.count_mode_branch!(index: COMP_REF_START + args.context, bit: args.bit)
+    }
+}
+
+pri func lossy_header.count_tx!(max_tx: base.u32, context: base.u32, tx: base.u32) {
+    if (args.max_tx < 4) and (args.context < 2) and (args.tx <= args.max_tx) {
+        this.count_linear_tree!(index: ADAPT_TX_START + (args.max_tx * 6) + (args.context * 3),
+                result: args.tx, nodes: args.max_tx)
+    }
+}
+
+pri func lossy_header.count_skip!(context: base.u32, bit: base.u32) {
+    if args.context < 3 {
+        this.count_mode_branch!(index: ADAPT_SKIP_START + args.context, bit: args.bit)
+    }
+}
+
+pri func lossy_header.count_linear_tree!(index: base.u32, result: base.u32, nodes: base.u32) {
+    var node : base.u32
+    if (this.is_inter <> 0) and (this.count_coef_branches <> 0) {
+        while (node < args.nodes) and (node < 3) {
+            if node == args.result {
+                this.count_mode_branch!(index: args.index ~sat+ node, bit: 0)
+                break
+            }
+            this.count_mode_branch!(index: args.index ~sat+ node, bit: 1)
+            node += 1
+        }
+    }
+}
+
+pri func lossy_header.count_tree_path!(index: base.u32, path: base.u32) {
+    var node : base.u32
+    var path : base.u32
+    var code : base.u32
+    if (this.is_inter <> 0) and (this.count_coef_branches <> 0) {
+        path = args.path
+        while (path <> 0) and (node < 10) {
+            code = path & 3
+            if code <> 0 {
+                this.count_mode_branch!(index: args.index ~sat+ node, bit: code ~sat- 1)
+            }
+            path >>= 2
+            node += 1
+        }
+    }
+}
+
+pri func lossy_header.count_motion_vector!(row: base.i32, col: base.i32) {
+    var joint : base.u32
+    if (this.is_inter <> 0) and (this.count_coef_branches <> 0) {
+        if args.row <> 0 {
+            joint |= 2
+            this.count_motion_component!(value: args.row, component: 0)
+        }
+        if args.col <> 0 {
+            joint |= 1
+            this.count_motion_component!(value: args.col, component: 1)
+        }
+        this.count_linear_tree!(index: ADAPT_MV_START, result: joint, nodes: 3)
+    }
+}
+
+pri func lossy_header.count_motion_component!(value: base.i32, component: base.u32[..= 1]) {
+    var value      : base.i64
+    var magnitude  : base.u32[..= 16383]
+    var sign       : base.u32
+    var mv_class   : base.u32[..= 10]
+    var offset     : base.u32
+    var whole      : base.u32
+    var fraction   : base.u32
+    var bit        : base.u32
+    var integer_at : base.u32[..= 279]
+    var frac_at    : base.u32[..= 310]
+    var hp_at      : base.u32[..= 321]
+    var i          : base.u32
+
+    value = args.value as base.i64
+    if value < 0 {
+        sign = 1
+        value = (0 as base.i64) - value
+    }
+    if (value > 0) and (value <= 16384) {
+        magnitude = ((value as base.u32) ~sat- 1) & 16383
+        while mv_class < 10 {
+            if magnitude < ((16 as base.u32) << mv_class) {
+                break
+            }
+            mv_class += 1
+        }
+        offset = magnitude
+        if mv_class > 0 {
+            offset ~sat-= (8 as base.u32) << mv_class
+        }
+        whole = offset >> 3
+        fraction = (offset >> 1) & 3
+        bit = offset & 1
+        integer_at = ADAPT_MV_START + 3 + (22 * args.component)
+        frac_at = ADAPT_MV_START + 47 + (9 * args.component)
+        hp_at = ADAPT_MV_START + 65 + (2 * args.component)
+        this.count_mode_branch!(index: integer_at, bit: sign)
+        this.count_tree_path!(index: integer_at + 1, path: ADAPT_MV_CLASS_PATHS[mv_class])
+        if mv_class == 0 {
+            this.count_mode_branch!(index: integer_at + 11, bit: whole & 1)
+            this.count_linear_tree!(index: frac_at + (3 * (whole & 1)), result: fraction, nodes: 3)
+            this.count_mode_branch!(index: hp_at, bit: bit)
+        } else {
+            while (i < mv_class) and (i < 10) {
+                this.count_mode_branch!(index: integer_at + 12 + i, bit: (whole >> i) & 1)
+                i += 1
+            }
+            this.count_linear_tree!(index: frac_at + 6, result: fraction, nodes: 3)
+            this.count_mode_branch!(index: hp_at + 1, bit: bit)
+        }
+    }
+}

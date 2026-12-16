@@ -1,0 +1,347 @@
+// AC-3 and E-AC-3 syncframe headers (ATSC A/52 section 5.3 syncinfo and
+// bsi, Annex E section E.1.2 bsi) as far as a player needs them before
+// decoding: frame size, sampling frequency, blocks, channel mode, LFE,
+// stream type, substream and the dependent substream's channel map. The
+// access unit probe groups an independent frame with the dependent frames
+// that follow it and reports FFmpeg 9.0.1's channel mask and order for the
+// whole unit (ac3_decode_frame), so 7.1 from a 5.1 core plus a dependent
+// substream reports eight channels.
+
+pub status "#AC-3 frame sync error"
+pub status "#invalid AC-3 bitstream id"
+pub status "#invalid AC-3 sample rate"
+pub status "#invalid AC-3 frame size"
+pub status "#reserved E-AC-3 frame type"
+pub status "#truncated AC-3 frame header"
+pub status "#E-AC-3 dependent frame without independent frame"
+pub status "#too many E-AC-3 channels"
+
+// FFmpeg's ff_ac3_frame_size_tab: 16-bit words per frame, [frmsizecod][fscod].
+pri const AC3_FRAME_WORDS : roarray[38 * 3] base.u32[..= 1920] = [
+    64, 69, 96, 64, 70, 96, 80, 87, 120, 80, 88, 120, 96, 104, 144,
+    96, 105, 144, 112, 121, 168, 112, 122, 168, 128, 139, 192, 128, 140, 192,
+    160, 174, 240, 160, 175, 240, 192, 208, 288, 192, 209, 288, 224, 243, 336,
+    224, 244, 336, 256, 278, 384, 256, 279, 384, 320, 348, 480, 320, 349, 480,
+    384, 417, 576, 384, 418, 576, 448, 487, 672, 448, 488, 672, 512, 557, 768,
+    512, 558, 768, 640, 696, 960, 640, 697, 960, 768, 835, 1152, 768, 836, 1152,
+    896, 975, 1344, 896, 976, 1344, 1024, 1114, 1536, 1024, 1115, 1536,
+    1152, 1253, 1728, 1152, 1254, 1728, 1280, 1393, 1920, 1280, 1394, 1920,
+]
+
+pri const AC3_SAMPLE_RATES : roarray[4] base.u32 = [48000, 44100, 32000, 0]
+pri const AC3_FBW_CHANNELS : roarray[8] base.u32[..= 5] = [2, 1, 2, 3, 3, 4, 4, 5]
+pri const EAC3_BLOCKS : roarray[4] base.u32[..= 6] = [1, 2, 3, 6]
+
+// FFmpeg's ff_ac3_channel_layout_tab per acmod, as AV_CH_* masks.
+pri const AC3_LAYOUTS : roarray[8] base.u64 = [
+    0x003, 0x004, 0x003, 0x007, 0x103, 0x107, 0x603, 0x607,
+]
+
+// FFmpeg's ff_eac3_custom_channel_map_locations: the AV_CH_* channels of each
+// chanmap bit, most significant bit first.
+pri const EAC3_CHANMAP_LOCATIONS : roarray[16] base.u64 = [
+    0x1, 0x4, 0x2, 0x200, 0x400, 0xC0, 0x30, 0x100, 0x800,
+    0x6_0000_0000, 0x1_8000_0000, 0x5000, 0x2000, 0x2_8000, 0x8_0000_0000, 0x8,
+]
+
+pub struct frame_header?(
+    pos          : base.u64,
+    short        : base.bool,
+    bsid         : base.u32,
+    fsize   : base.u32,
+    rate_hz  : base.u32,
+    nblocks       : base.u32,
+    acmod        : base.u32,
+    lfeon          : base.u32,
+    strmtyp  : base.u32,
+    substream : base.u32,
+    cmap      : base.u32,
+    usize    : base.u32,
+    umask    : base.u64,
+    uframes  : base.u32,
+)
+
+pri func frame_header.read!(src: roslice base.u8, n: base.u32[..= 16]) base.u32 {
+    var v : base.u32
+    var i : base.u32
+    var byte_index : base.u64
+    var b : base.u32
+
+    while i < args.n {
+        byte_index = this.pos >> 3
+        b = 0
+        if byte_index < args.src.length() {
+            b = ((args.src[byte_index] as base.u32) >> (7 - (this.pos & 7))) & 1
+        } else {
+            this.short = true
+        }
+        v = (v ~mod<< 1) | b
+        this.pos ~mod+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+// Parses the syncframe header at the start of src. The accessors then
+// describe that frame. AC-3 (bsid up to 10) reports stream type 2, FFmpeg's
+// "AC-3 convert" frame type.
+pub func frame_header.parse!(src: roslice base.u8) base.status {
+    var fscod      : base.u32
+    var frmsizecod : base.u32
+    var shift      : base.u32
+    var i          : base.u32
+    var n          : base.u32
+    var v          : base.u32
+
+    this.pos = 0
+    this.short = false
+    this.cmap = 0
+    this.substream = 0
+    if args.src.length() < 6 {
+        return "#truncated AC-3 frame header"
+    }
+    this.bsid = ((args.src[5] as base.u32) >> 3) & 31
+    v = this.read!(src: args.src, n: 16)
+    if v <> 0x0B77 {
+        return "#AC-3 frame sync error"
+    }
+    if this.bsid > 16 {
+        return "#invalid AC-3 bitstream id"
+    }
+    if this.bsid <= 10 {
+        v = this.read!(src: args.src, n: 16)  // crc1
+        fscod = this.read!(src: args.src, n: 2)
+        if fscod == 3 {
+            return "#invalid AC-3 sample rate"
+        }
+        frmsizecod = this.read!(src: args.src, n: 6)
+        if frmsizecod > 37 {
+            return "#invalid AC-3 frame size"
+        }
+        v = this.read!(src: args.src, n: 8)  // bsid, bsmod
+        v = this.read!(src: args.src, n: 3)
+        this.acmod = v & 7
+        if this.acmod == 2 {
+            v = this.read!(src: args.src, n: 2)
+        } else {
+            if ((this.acmod & 1) <> 0) and (this.acmod <> 1) {
+                v = this.read!(src: args.src, n: 2)
+            }
+            if (this.acmod & 4) <> 0 {
+                v = this.read!(src: args.src, n: 2)
+            }
+        }
+        this.lfeon = this.read!(src: args.src, n: 1)
+        shift = 0
+        if this.bsid > 8 {
+            shift = this.bsid - 8
+        }
+        this.rate_hz = AC3_SAMPLE_RATES[fscod & 3] >> (shift & 3)
+        this.fsize = AC3_FRAME_WORDS[((frmsizecod.min(no_more_than: 37)) * 3) + fscod.min(no_more_than: 2)] * 2
+        this.nblocks = 6
+        this.strmtyp = 2
+    } else {
+        this.strmtyp = this.read!(src: args.src, n: 2)
+        if this.strmtyp == 3 {
+            return "#reserved E-AC-3 frame type"
+        }
+        this.substream = this.read!(src: args.src, n: 3)
+        v = this.read!(src: args.src, n: 11)
+        this.fsize = (v ~mod+ 1) ~mod* 2
+        if this.fsize < 7 {
+            return "#invalid AC-3 frame size"
+        }
+        fscod = this.read!(src: args.src, n: 2)
+        if fscod == 3 {
+            fscod = this.read!(src: args.src, n: 2)
+            if fscod == 3 {
+                return "#invalid AC-3 sample rate"
+            }
+            this.rate_hz = AC3_SAMPLE_RATES[fscod & 3] / 2
+            this.nblocks = 6
+        } else {
+            this.rate_hz = AC3_SAMPLE_RATES[fscod & 3]
+            v = this.read!(src: args.src, n: 2)
+            this.nblocks = EAC3_BLOCKS[v & 3]
+        }
+        v = this.read!(src: args.src, n: 3)
+        this.acmod = v & 7
+        this.lfeon = this.read!(src: args.src, n: 1)
+        v = this.read!(src: args.src, n: 5)  // bsid
+        n = 1
+        if this.acmod == 0 {
+            n = 2
+        }
+        i = 0
+        while i < n {
+            v = this.read!(src: args.src, n: 5)  // dialnorm
+            v = this.read!(src: args.src, n: 1)
+            if v <> 0 {
+                v = this.read!(src: args.src, n: 8)  // compr
+            }
+            i ~mod+= 1
+        }
+        if this.strmtyp == 1 {
+            v = this.read!(src: args.src, n: 1)
+            if v <> 0 {
+                this.cmap = this.read!(src: args.src, n: 16)
+            }
+        }
+    }
+    if this.short {
+        return "#truncated AC-3 frame header"
+    }
+    return ok
+}
+
+pub func frame_header.bitstream_id() base.u32 {
+    return this.bsid
+}
+
+pub func frame_header.frame_size() base.u32 {
+    return this.fsize
+}
+
+pub func frame_header.sample_rate() base.u32 {
+    return this.rate_hz
+}
+
+pub func frame_header.blocks() base.u32 {
+    return this.nblocks
+}
+
+pub func frame_header.channel_mode() base.u32 {
+    return this.acmod
+}
+
+pub func frame_header.lfe() base.u32 {
+    return this.lfeon
+}
+
+pub func frame_header.stream_type() base.u32 {
+    return this.strmtyp
+}
+
+pub func frame_header.substream_id() base.u32 {
+    return this.substream
+}
+
+pub func frame_header.chanmap() base.u32 {
+    return this.cmap
+}
+
+// The frame's own channel mask (AV_CH_* bits), as FFmpeg reports it for a
+// frame decoded alone.
+pub func frame_header.channel_mask() base.u64 {
+    var mask : base.u64
+
+    mask = AC3_LAYOUTS[this.acmod & 7]
+    if this.lfeon <> 0 {
+        mask |= 0x8
+    }
+    return mask
+}
+
+// Groups the access unit at the start of src as FFmpeg's ac3_decode_frame
+// does: an AC-3 frame or an independent E-AC-3 frame, then each following
+// dependent frame with the same blocks and sampling frequency (FFmpeg skips a
+// tail of 16 bytes or less). Leaves the header of the first frame in the
+// accessors and the unit in unit_size, unit_mask and unit_frames. A dependent
+// frame's chanmap adds its channels to the previous frame's layout.
+pub func frame_header.probe_unit!(src: roslice base.u8) base.status {
+    var status      : base.status
+    var size        : base.u64
+    var first       : base.u64
+    var mask        : base.u64
+    var rest        : roslice base.u8
+    var rate        : base.u32
+    var blocks      : base.u32
+    var frames      : base.u32
+    var i           : base.u32
+    var keep        : array[11] base.u32
+    var count       : base.u32
+
+    status = this.parse!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.strmtyp == 1 {
+        return "#E-AC-3 dependent frame without independent frame"
+    }
+    keep[0] = this.bsid
+    keep[1] = this.fsize
+    keep[2] = this.rate_hz
+    keep[3] = this.nblocks
+    keep[4] = this.acmod
+    keep[5] = this.lfeon
+    keep[6] = this.strmtyp
+    keep[7] = this.substream
+    keep[8] = this.cmap
+    rate = this.rate_hz
+    blocks = this.nblocks
+    mask = this.channel_mask()
+    first = this.fsize as base.u64
+    size = first
+    frames = 1
+    while frames < 8 {
+        if size > args.src.length() {
+            break
+        }
+        rest = args.src[size ..]
+        if rest.length() <= 16 {
+            break
+        }
+        status = this.parse!(src: rest)
+        if not status.is_ok() {
+            break
+        }
+        if (this.strmtyp <> 1) or (this.nblocks <> blocks) or (this.rate_hz <> rate) {
+            break
+        }
+        i = 0
+        while i < 16 {
+            if ((this.cmap >> (15 - i)) & 1) <> 0 {
+                mask |= EAC3_CHANMAP_LOCATIONS[i]
+            }
+            i ~mod+= 1
+        }
+        size ~mod+= this.fsize as base.u64
+        frames ~mod+= 1
+    }
+    count = 0
+    i = 0
+    while i < 64 {
+        count ~mod+= ((mask >> i) & 1) as base.u32
+        i ~mod+= 1
+    }
+    this.bsid = keep[0]
+    this.fsize = keep[1]
+    this.rate_hz = keep[2]
+    this.nblocks = keep[3]
+    this.acmod = keep[4]
+    this.lfeon = keep[5]
+    this.strmtyp = keep[6]
+    this.substream = keep[7]
+    this.cmap = keep[8]
+    if count > 16 {
+        return "#too many E-AC-3 channels"
+    }
+    this.usize = (size.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+    this.umask = mask
+    this.uframes = frames
+    return ok
+}
+
+// Bytes in the access unit that probe_unit grouped.
+pub func frame_header.unit_size() base.u32 {
+    return this.usize
+}
+
+// The unit's FFmpeg channel mask; FFmpeg outputs its channels in mask order.
+pub func frame_header.unit_mask() base.u64 {
+    return this.umask
+}
+
+pub func frame_header.unit_frames() base.u32 {
+    return this.uframes
+}

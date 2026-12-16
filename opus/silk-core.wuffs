@@ -1,0 +1,357 @@
+// SILK synthesis based on libopus 1.6.1 silk/decode_core.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK synthesis input"
+
+pub struct silk_core?(
+        rate_khz      : base.u32[..= 16],
+        order         : base.u32[..= 16],
+        previous_gain : base.u32[..= 0x7FFF_FFFF],
+        coefficients  : array[16] base.i32[-32768 ..= 32767],
+        // Keep 16 previous samples followed by one subframe of Q14 state.
+        history      : array[96] base.i32,
+        pcm_history  : array[640] base.i32[-32768 ..= 32767],
+        ltp_history  : array[640] base.i32,
+        pcm_position : base.u32[..= 640],
+        ltp_start    : base.u32[..= 640],
+        lag          : base.u32[..= 288],
+        taps         : array[5] base.i32[-32768 ..= 32767],
+) + (
+        math : silk_fixed_math,
+)
+
+// Synthesize one nonvoiced SILK frame in coding order. src contains packed
+// signed Q14 excitation, dst receives packed signed 16-bit PCM, both little
+// endian at the coded sample rate. Supply early/late Q12 LPC and Q16 gains.
+// Maintain one receiver per coded channel to preserve the filter history.
+// The excitation and PCM slices must not overlap.
+pub func silk_core.decode_unvoiced!(src: roslice base.u8, dst: slice base.u8,
+        lpc_early: nptr array[16] base.i32, lpc_late: nptr array[16] base.i32,
+        gains: nptr array[4] base.u32, rate_khz: base.u32, subframes: base.u32) base.status {
+    var status : base.status
+    status = this.decode_frame!(src: args.src, dst: args.dst, lpc_early: args.lpc_early,
+            lpc_late: args.lpc_late, gains: args.gains, rate_khz: args.rate_khz,
+            subframes: args.subframes, lags: nullptr, taps: nullptr, scale_q14: 0, interpolated: false, recovery_lag: 0)
+    return status
+}
+
+// Same PCM and LPC contract as decode_unvoiced. Supply one pitch lag and
+// five Q14 taps per subframe, plus the first-subframe LTP scale. Set
+// interpolated when a 20 ms frame actually uses interpolated early LPC.
+pub func silk_core.decode_voiced!(src: roslice base.u8, dst: slice base.u8,
+        lpc_early: nptr array[16] base.i32, lpc_late: nptr array[16] base.i32,
+        gains: nptr array[4] base.u32, rate_khz: base.u32, subframes: base.u32,
+        lags: nptr array[4] base.u32, taps: nptr array[20] base.i32, scale_q14: base.u32,
+        interpolated: base.bool) base.status {
+    var status : base.status
+    if (args.lags == nullptr) or (args.taps == nullptr) or (args.scale_q14 > 32767) {
+        return "#invalid SILK synthesis input"
+    }
+    status = this.decode_frame!(src: args.src, dst: args.dst, lpc_early: args.lpc_early,
+            lpc_late: args.lpc_late, gains: args.gains, rate_khz: args.rate_khz,
+            subframes: args.subframes, lags: args.lags, taps: args.taps,
+            scale_q14: args.scale_q14.min(no_more_than: 32767), interpolated: args.interpolated, recovery_lag: 0)
+    return status
+}
+
+pri func silk_core.decode_frame!(src: roslice base.u8, dst: slice base.u8,
+        lpc_early: nptr array[16] base.i32, lpc_late: nptr array[16] base.i32,
+        gains: nptr array[4] base.u32, rate_khz: base.u32, subframes: base.u32,
+        lags: nptr array[4] base.u32, taps: nptr array[20] base.i32, scale_q14: base.u32[..= 32767],
+        interpolated: base.bool, recovery_lag: base.u32[..= 288]) base.status {
+    var rate           : base.u32[..= 16]
+    var subframe_count : base.u32[..= 4]
+    var length         : base.u32[..= 80]
+    var i              : base.u32
+    var subframe       : base.u32
+    var current        : base.u32[..= 3]
+    var mem_length     : base.u32[..= 320]
+    var frame_length   : base.u32[..= 320]
+    var lag            : base.u32
+    var tap_start      : base.u32[..= 15]
+    var value          : base.i64
+    var gain           : base.u32
+    var src_bytes      : base.u64
+    var dst_bytes      : base.u64
+    var src            : roslice base.u8
+    var dst            : slice base.u8
+    var status         : base.status
+
+    if (args.lpc_early == nullptr) or (args.lpc_late == nullptr) or (args.gains == nullptr) or
+            ((args.rate_khz <> 8) and (args.rate_khz <> 12) and (args.rate_khz <> 16)) or
+            ((args.subframes <> 2) and (args.subframes <> 4)) {
+        return "#invalid SILK synthesis input"
+    }
+    rate = args.rate_khz.min(no_more_than: 16)
+    subframe_count = args.subframes.min(no_more_than: 4)
+    length = 5 * rate
+    mem_length = 20 * rate
+    frame_length = length * subframe_count
+    src_bytes = 4 * (length as base.u64)
+    dst_bytes = 2 * (length as base.u64)
+    if (args.src.length() <> (src_bytes * (subframe_count as base.u64))) or
+            (args.dst.length() < (dst_bytes * (subframe_count as base.u64))) {
+        return "#invalid SILK synthesis input"
+    }
+    this.set_rate!(rate: rate)
+    if this.previous_gain == 0 {
+        this.previous_gain = 65536
+    }
+
+    src = args.src
+    dst = args.dst
+    this.pcm_position = mem_length
+    this.ltp_start = mem_length
+    while (subframe < subframe_count) and (subframe < 4) {
+        current = subframe
+        if (args.lpc_early == nullptr) or (args.lpc_late == nullptr) or (args.gains == nullptr) {
+            return "#invalid SILK synthesis input"
+        }
+        gain = args.gains[current]
+        if (gain == 0) or (gain > 0x7FFF_FFFF) {
+            return "#invalid SILK synthesis input"
+        }
+        i = 0
+        while (i < this.order) and (i < 16) {
+            if (args.lpc_early == nullptr) or (args.lpc_late == nullptr) {
+                return "#invalid SILK synthesis input"
+            }
+            value = args.lpc_late[i] as base.i64
+            if current < 2 {
+                value = args.lpc_early[i] as base.i64
+            }
+            if (value < -32768) or (value > 32767) {
+                return "#invalid SILK synthesis input"
+            }
+            this.coefficients[i] = value as base.i32
+            i += 1
+        }
+        this.lag = 0
+        if (args.lags <> nullptr) and (args.taps <> nullptr) {
+            lag = args.lags[current]
+            if (lag < (2 * rate)) or (lag > (18 * rate)) or (lag > 288) {
+                return "#invalid SILK synthesis input"
+            }
+            this.lag = lag
+            tap_start = 5 * current
+            i = 0
+            while i < 5 {
+                if args.taps == nullptr {
+                    return "#invalid SILK synthesis input"
+                }
+                value = args.taps[tap_start + i] as base.i64
+                if (value < -32768) or (value > 32767) {
+                    return "#invalid SILK synthesis input"
+                }
+                this.taps[i] = value as base.i32
+                i += 1
+            }
+        } else if (args.recovery_lag <> 0) and (current < 2) {
+            this.lag = args.recovery_lag
+            i = 0
+            while i < 5 {
+                this.taps[i] = 0
+                i += 1
+            }
+            this.taps[2] = 4096
+        }
+        if (src_bytes > src.length()) or (dst_bytes > dst.length()) {
+            return "#invalid SILK synthesis input"
+        }
+        status = this.synthesize_subframe!(src: src[.. src_bytes], dst: dst[.. dst_bytes],
+                length: length, gain: gain.min(no_more_than: 0x7FFF_FFFF),
+                first: current == 0, rewhiten: (current == 0) or ((current == 2) and args.interpolated),
+                scale: args.scale_q14)
+        if not status.is_ok() {
+            return status
+        }
+        src = src[src_bytes ..]
+        dst = dst[dst_bytes ..]
+        subframe ~sat+= 1
+    }
+    i = 0
+    while (i < mem_length) and (i < 320) {
+        this.pcm_history[i] = this.pcm_history[frame_length + i]
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_core.set_rate!(rate: base.u32[..= 16]) {
+    var i          : base.u32
+    var mem_length : base.u32[..= 320]
+    if args.rate == this.rate_khz {
+        return nothing
+    }
+    while i < 16 {
+        this.history[i] = 0
+        i += 1
+    }
+    i = 0
+    mem_length = 20 * args.rate
+    while (i < mem_length) and (i < 320) {
+        this.pcm_history[i] = 0
+        i += 1
+    }
+    this.rate_khz = args.rate
+    this.order = 10
+    if args.rate == 16 {
+        this.order = 16
+    }
+}
+
+pri func silk_core.synthesize_subframe!(src: roslice base.u8, dst: slice base.u8,
+        length: base.u32[..= 80], gain: base.u32[..= 0x7FFF_FFFF], first: base.bool,
+        rewhiten: base.bool, scale: base.u32[..= 32767]) base.status {
+    var src        : roslice base.u8
+    var dst        : slice base.u8
+    var word       : slice base.u8
+    var i          : base.u32
+    var order      : base.u32[..= 16]
+    var position   : base.u32
+    var pcm_index  : base.u32[..= 640]
+    var sample     : base.i32
+    var gain_q10   : base.i64[0 ..= 0x01FF_FFFF]
+    var gain_adj   : base.i32
+    var prediction : base.i32
+    var restored   : base.i32
+    var scaled     : base.i32
+    var pcm        : base.i64
+    var pcm_s16    : base.i32[-32768 ..= 32767]
+    var status     : base.status
+
+    gain_q10 = (args.gain >> 6) as base.i64
+    gain_adj = 65536
+    if args.gain <> this.previous_gain {
+        gain_adj = this.gain_ratio_q16(numerator: this.previous_gain, denominator: args.gain)
+        while i < 16 {
+            this.history[i] = this.math.wrap_i32(value: this.math.floor_shift(
+                    value: (gain_adj as base.i64) * (this.history[i] as base.i64), shift: 16))
+            i += 1
+        }
+    }
+    this.previous_gain = args.gain
+    if this.lag <> 0 {
+        status = this.prepare_ltp!(gain: args.gain, adj: gain_adj, first: args.first,
+                rewhiten: args.rewhiten, scale_q14: args.scale)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    src = args.src
+    dst = args.dst
+    order = this.order
+    i = 0
+    while (i < args.length) and (i < 80) {
+        pcm_index = this.pcm_position
+        if (src.length() < 4) or (dst.length() < 2) or (pcm_index >= 640) {
+            return "#invalid SILK synthesis input"
+        }
+        sample = this.math.signed_i32(bits: src.peek_u32le())
+        if this.lag <> 0 {
+            sample = this.predict_ltp(src: sample, position: pcm_index)
+            this.ltp_history[pcm_index] = this.math.wrap_i32(value: (sample as base.i64) * (2 as base.i64))
+        }
+        position = 16 + i
+        prediction = this.predict_sample(position: position, order: order)
+        restored = this.math.left_shift_saturate_i32(value: prediction, shift: 4)
+        restored = this.math.saturate_i32(value: (sample as base.i64) + (restored as base.i64))
+        this.history[position] = restored
+        scaled = this.math.wrap_i32(value: this.math.floor_shift(value: (restored as base.i64) * gain_q10, shift: 16))
+        pcm = this.math.round_shift(value: scaled as base.i64, shift: 8)
+        if pcm <= -32768 {
+            pcm_s16 = -32768
+        } else if pcm >= 32767 {
+            pcm_s16 = 32767
+        } else {
+            pcm_s16 = pcm as base.i32
+        }
+        word = dst[.. 2]
+        word.poke_u16le!(a: ((((pcm_s16 as base.i64) + (65536 as base.i64)) as base.u64) & 65535) as base.u16)
+        this.pcm_history[pcm_index] = pcm_s16
+        this.pcm_position = pcm_index + 1
+        src = src[4 ..]
+        dst = dst[2 ..]
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        this.history[i] = this.history[args.length + i]
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_core.predict_sample(position: base.u32, order: base.u32[..= 16]) base.i32 {
+    var j          : base.u32
+    var index      : base.u32
+    var prediction : base.i32
+    prediction = (args.order >> 1) as base.i32
+    while (j < args.order) and (j < 16) {
+        index = (args.position ~sat- j) ~sat- 1
+        if index >= 96 {
+            return 0
+        }
+        prediction = this.math.wrap_i32(value: (prediction as base.i64) + this.math.floor_shift(
+                value: (this.history[index] as base.i64) * (this.coefficients[j] as base.i64), shift: 16))
+        j += 1
+    }
+    return prediction
+}
+
+// Gain history uses libopus's normalized approximate division, specialized
+// to positive gains and a Q16 result.
+pri func silk_core.gain_ratio_q16(numerator: base.u32[..= 0x7FFF_FFFF],
+        denominator: base.u32[..= 0x7FFF_FFFF]) base.i32 {
+    var a          : base.u32[..= 0x7FFF_FFFF]
+    var b          : base.u32[..= 0x7FFF_FFFF]
+    var a_headroom : base.u32[..= 30]
+    var b_headroom : base.u32[..= 30]
+    var upper      : base.u32
+    var inverse    : base.u32
+    var approx     : base.u64
+    var projected  : base.u64
+    var error      : base.i64
+    var refined    : base.i32
+    var shift      : base.i32
+    var shift_abs  : base.u32
+
+    if (args.numerator == 0) or (args.denominator == 0) {
+        return 0
+    }
+    a = args.numerator
+    b = args.denominator
+    while (a < 0x4000_0000) and (a_headroom < 30) {
+        a <<= 1
+        a_headroom += 1
+    }
+    while (b < 0x4000_0000) and (b_headroom < 30) {
+        b <<= 1
+        b_headroom += 1
+    }
+    upper = b >> 16
+    if upper < 16384 {
+        return 0
+    }
+    inverse = 0x1FFF_FFFF / upper
+    approx = ((a as base.u64) * (inverse as base.u64)) >> 16
+    projected = ((((b as base.u64) * approx) >> 32) << 3)
+    error = (a as base.i64) - (projected as base.i64)
+    refined = this.math.wrap_i32(value: (approx as base.i64) +
+            this.math.floor_shift(value: error * (inverse as base.i64), shift: 16))
+
+    shift = ((13 as base.i32) + (a_headroom as base.i32)) - (b_headroom as base.i32)
+    if shift <= -1 {
+        shift_abs = (-(shift as base.i64)) as base.u32
+        return this.math.left_shift_saturate_i32(value: refined,
+                shift: shift_abs.max(no_less_than: 1).min(no_more_than: 31))
+    } else if shift == 0 {
+        return refined
+    }
+    shift_abs = shift as base.u32
+    if shift_abs >= 32 {
+        return 0
+    }
+    return this.math.wrap_i32(value: this.math.floor_shift(value: refined as base.i64,
+            shift: shift_abs.max(no_less_than: 1)))
+}

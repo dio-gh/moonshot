@@ -1,0 +1,292 @@
+// Extension samples depend on both transform offsets and the order in which
+// the surrounding coding blocks are visited within the superblock.
+
+pri func tile_decoder.color_above_right(x: base.u32[..= 4092], y: base.u32[..= 16380],
+        width: base.u32[..= 64], cols: base.u32[..= 4096], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.bool {
+    var block_x : base.u32
+    var block_y : base.u32
+    var block_w : base.u32[..= 5]
+    var block_h : base.u32[..= 5]
+    var offset_x : base.u32
+    var offset_y : base.u32
+    var right : base.u32
+    var width : base.u32
+    var sb_mask : base.u32
+    var x : base.u32
+    var y : base.u32
+    var order : base.u32
+    var above_right : base.u32
+
+    if (args.y == 0) or ((args.x + args.width) >= args.cols) {
+        return false
+    }
+    block_w = this.lossy.block_w.max(no_less_than: args.sub_x)
+    block_h = this.lossy.block_h.max(no_less_than: args.sub_y)
+    block_x = (this.lossy.block_x >> block_w) << block_w
+    block_y = (this.lossy.block_y >> block_h) << block_h
+    offset_x = args.x ~sat- ((block_x << 2) >> args.sub_x)
+    offset_y = args.y ~sat- ((block_y << 2) >> args.sub_y)
+    right = offset_x ~sat+ args.width
+    width = (4 as base.u32) << (block_w ~sat- args.sub_x)
+    if offset_y > 0 {
+        if this.lossy.block_w == 5 {
+            width = (64 as base.u32) >> args.sub_x
+            if (offset_y == ((64 as base.u32) >> args.sub_y)) and (right == width) {
+                return true
+            }
+            right = (offset_x & (width ~sat- 1)) ~sat+ args.width
+        }
+        return right < width
+    }
+    if right < width {
+        return true
+    }
+    sb_mask = ((1 as base.u32) << this.lossy.sb_log2) ~sat- 1
+    x = block_x & sb_mask
+    y = block_y & sb_mask
+    if y == 0 {
+        return true
+    }
+    x ~sat+= (1 as base.u32) << block_w
+    if x > sb_mask {
+        return false
+    }
+    above_right = this.color_intra_order(x: x, y: y ~sat- 1)
+    order = this.color_intra_order(x: block_x & sb_mask, y: y)
+    return above_right < order
+}
+
+pri func tile_decoder.color_below_left(x: base.u32[..= 4092], y: base.u32[..= 16380],
+        height: base.u32[..= 64], rows: base.u32[..= 16384], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.bool {
+    var block_x : base.u32
+    var block_y : base.u32
+    var block_w : base.u32[..= 5]
+    var block_h : base.u32[..= 5]
+    var subchunk : base.u32
+    var offset_x : base.u32
+    var offset_y : base.u32
+    var bottom : base.u32
+    var height : base.u32
+    var sb_mask : base.u32
+    var x : base.u32
+    var y : base.u32
+    var order : base.u32
+    var below_left : base.u32
+
+    if (args.x == 0) or ((args.y + args.height) >= args.rows) {
+        return false
+    }
+    block_w = this.lossy.block_w.max(no_less_than: args.sub_x)
+    block_h = this.lossy.block_h.max(no_less_than: args.sub_y)
+    block_x = (this.lossy.block_x >> block_w) << block_w
+    block_y = (this.lossy.block_y >> block_h) << block_h
+    offset_x = args.x ~sat- ((block_x << 2) >> args.sub_x)
+    offset_y = args.y ~sat- ((block_y << 2) >> args.sub_y)
+    bottom = offset_y ~sat+ args.height
+    height = (4 as base.u32) << (block_h ~sat- args.sub_y)
+    if offset_x > 0 {
+        if this.lossy.block_w == 5 {
+            subchunk = (64 as base.u32) >> args.sub_x
+            if (offset_x & (subchunk ~sat- 1)) == 0 {
+                subchunk = (64 as base.u32) >> args.sub_y
+                height = height.min(no_more_than: subchunk)
+                bottom = (offset_y & (subchunk ~sat- 1)) ~sat+ args.height
+                return bottom < height
+            }
+        }
+        return false
+    }
+    if bottom < height {
+        return true
+    }
+    sb_mask = ((1 as base.u32) << this.lossy.sb_log2) ~sat- 1
+    x = block_x & sb_mask
+    y = block_y & sb_mask
+    if x == 0 {
+        bottom ~sat+= (y << 2) >> args.sub_y
+        return bottom < (((sb_mask + 1) << 2) >> args.sub_y)
+    }
+    y ~sat+= (1 as base.u32) << block_h
+    if y > sb_mask {
+        return false
+    }
+    below_left = this.color_intra_order(x: x ~sat- 1, y: y)
+    order = this.color_intra_order(x: x, y: block_y & sb_mask)
+    return below_left < order
+}
+
+// Square partition recursion visits the four quadrants in Morton order.
+// A mixed vertical partition visits the final level of square children
+// top-left, bottom-left, top-right, bottom-right.
+pri func tile_decoder.color_intra_order(x: base.u32, y: base.u32) base.u32 {
+    var order : base.u32
+    var bit : base.u32[..= 5]
+    var xy : base.u32[..= 3]
+    var mixed_vertical : base.bool
+
+    mixed_vertical = ((this.lossy.block_partition == PARTITION_VERT_A) or
+            (this.lossy.block_partition == PARTITION_VERT_B)) and
+            (this.lossy.block_w == this.lossy.block_h)
+    while bit < 5 {
+        if mixed_vertical and (bit == this.lossy.block_w) {
+            xy = (((args.x >> bit) & 1) << 1) | ((args.y >> bit) & 1)
+        } else {
+            xy = (((args.y >> bit) & 1) << 1) | ((args.x >> bit) & 1)
+        }
+        order |= xy << (2 * bit)
+        bit += 1
+    }
+    return order
+}
+
+pri func tile_decoder.prepare_color_direction!(work: roslice base.u8, origin: base.u64, stride: base.u64,
+        x: base.u32[..= 4092], y: base.u32[..= 16380], cols: base.u32[..= 4096], rows: base.u32[..= 16384],
+        width: base.u32[..= 64], height: base.u32[..= 64], angle: base.u32[..= 212], corner: base.u16,
+        top_fallback: base.u16, left_fallback: base.u16,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1], smooth: base.bool) base.status {
+    var sample_count : base.u64
+    var byte_shift : base.u32[..= 1]
+    var i : base.u32[..= 128]
+    var valid_top : base.u32[..= 128]
+    var valid_left : base.u32[..= 128]
+    var top_count : base.u32[..= 128]
+    var left_count : base.u32[..= 128]
+    var top_filter_length : base.u32[..= 129]
+    var left_filter_length : base.u32[..= 129]
+    var top_strength : base.u32[..= 3]
+    var left_strength : base.u32[..= 3]
+    var top_delta : base.u32
+    var left_delta : base.u32
+    var pos : base.u64
+    var edge : base.u64
+    var pixel : base.u16
+    var corner : base.u16
+    var need_top : base.bool
+    var need_left : base.bool
+    var available_top : base.u32[..= 64]
+    var available_left : base.u32[..= 64]
+    var top_extension : base.u32[..= 64]
+    var left_extension : base.u32[..= 64]
+
+    if (args.width == 0) or (args.height == 0) or (args.angle == 0) or (args.angle == 90) or (args.angle == 180) {
+        return "#bad AV1 bitstream"
+    }
+    byte_shift = this.lossy.byte_shift
+    sample_count = args.work.length() >> byte_shift
+    need_top = args.angle < 180
+    need_left = args.angle > 90
+    top_count = args.width
+    left_count = args.height
+    if args.angle < 90 {
+        top_extension = args.height
+        left_count = 1
+    } else if args.angle > 180 {
+        left_extension = args.width
+        top_count = 1
+    }
+    if need_top and (args.y > 0) {
+        available_top = args.width.min(no_more_than: args.cols ~sat- args.x)
+        valid_top = available_top
+    }
+    if need_left and (args.x > 0) {
+        available_left = args.height.min(no_more_than: args.rows ~sat- args.y)
+        valid_left = available_left
+    }
+    if (top_extension > 0) and this.color_above_right(x: args.x, y: args.y,
+            width: args.width, cols: args.cols, sub_x: args.sub_x, sub_y: args.sub_y) {
+        valid_top = available_top + args.width.min(no_more_than: args.cols ~sat- (args.x + args.width))
+    }
+    if (left_extension > 0) and this.color_below_left(x: args.x, y: args.y,
+            height: args.height, rows: args.rows, sub_x: args.sub_x, sub_y: args.sub_y) {
+        valid_left = available_left + args.height.min(no_more_than: args.rows ~sat- (args.y + args.height))
+    }
+    top_count = top_count.min(no_more_than: 64) + top_extension
+    left_count = left_count.min(no_more_than: 64) + left_extension
+    pixel = args.top_fallback
+    edge = args.origin ~sat+ (((args.y ~sat- 1) as base.u64) ~mod* args.stride)
+    while (i < 128) and (i < top_count) {
+        if i < valid_top {
+            pos = edge ~sat+ ((args.x + i) as base.u64)
+            if pos >= sample_count {
+                return "#bad AV1 bitstream"
+            }
+            pixel = this.read_color_sample(work: args.work, position: pos)
+        }
+        this.lossy.directional_top_source[i + 1] = pixel
+        i += 1
+    }
+    pixel = args.left_fallback
+    edge = args.origin ~sat+ ((args.x ~sat- 1) as base.u64)
+    i = 0
+    while (i < 128) and (i < left_count) {
+        if i < valid_left {
+            pos = edge ~sat+ (((args.y + i) as base.u64) ~mod* args.stride)
+            if pos >= sample_count {
+                return "#bad AV1 bitstream"
+            }
+            pixel = this.read_color_sample(work: args.work, position: pos)
+        }
+        this.lossy.directional_left_source[i + 1] = pixel
+        i += 1
+    }
+    corner = args.corner
+    if (args.angle < 90) and (available_top == 0) {
+        corner = args.top_fallback
+    } else if (args.angle > 180) and (available_left == 0) {
+        corner = args.left_fallback
+    }
+    top_filter_length = available_top + top_extension + 1
+    left_filter_length = available_left + left_extension + 1
+    this.lossy.directional_top_upsampled = false
+    this.lossy.directional_left_upsampled = false
+    if this.lossy.edge_filter {
+        if need_top and need_left and ((args.width + args.height) >= 24) {
+            corner = this.lossy.directional.filter_corner_depth(corner: corner,
+                    above: this.lossy.directional_top_source[1],
+                    left: this.lossy.directional_left_source[1])
+        }
+        if need_top {
+            top_delta = (args.angle ~sat- 90) | (90 ~sat- args.angle)
+            if available_top > 0 {
+                top_strength = this.lossy.directional.edge_strength(
+                        width: args.width, height: args.height, smooth: args.smooth, delta: top_delta)
+            }
+            this.lossy.directional_top_upsampled = this.lossy.directional.edge_upsample(
+                    width: args.width, height: args.height, smooth: args.smooth, delta: top_delta)
+        }
+        if need_left {
+            left_delta = (args.angle ~sat- 180) | (180 ~sat- args.angle)
+            if available_left > 0 {
+                left_strength = this.lossy.directional.edge_strength(
+                        width: args.height, height: args.width, smooth: args.smooth, delta: left_delta)
+            }
+            this.lossy.directional_left_upsampled = this.lossy.directional.edge_upsample(
+                    width: args.height, height: args.width, smooth: args.smooth, delta: left_delta)
+        }
+    }
+    if need_top {
+        this.lossy.directional_top_source[0] = corner
+        this.lossy.directional.prepare_samples!(
+                dst: this.lossy.directional_top[..] as ptr array[257] base.u16,
+                src: this.lossy.directional_top_source[..] as ptr array[129] base.u16,
+                last: top_count, filter_end: top_filter_length ~sat- 1, strength: top_strength,
+                upsample: this.lossy.directional_top_upsampled, byte_shift: byte_shift)
+        this.lossy.directional_top_last = top_count
+        if this.lossy.directional_top_upsampled {
+            this.lossy.directional_top_last = top_count << 1
+        }
+    }
+    if need_left {
+        this.lossy.directional_left_source[0] = corner
+        this.lossy.directional.prepare_samples!(
+                dst: this.lossy.directional_left[..] as ptr array[257] base.u16,
+                src: this.lossy.directional_left_source[..] as ptr array[129] base.u16,
+                last: left_count, filter_end: left_filter_length ~sat- 1, strength: left_strength,
+                upsample: this.lossy.directional_left_upsampled, byte_shift: byte_shift)
+        this.lossy.directional_left_last = left_count
+        if this.lossy.directional_left_upsampled {
+            this.lossy.directional_left_last = left_count << 1
+        }
+    }
+    return ok
+}

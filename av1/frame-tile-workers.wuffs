@@ -1,0 +1,307 @@
+// Parallel frame reconstruction with one receiver per worker. The caller
+// owns the buffers and joins workers before merging results and filtering.
+
+pri struct frame_tile_jobs?(
+    prepared : base.bool,
+    private_cell : base.bool,
+    deblocked : base.bool,
+    deblock_axis : base.u32,
+    deblock_active : base.u32,
+    filtered : base.bool,
+    restored : base.bool,
+    complete : base.u64,
+    key_wavefront : base.bool,
+    key_sealed : base.bool,
+    key_sb_index : base.u32,
+    src_len : base.u64,
+    work_len : base.u64,
+    reference_len : base.u64,
+)
+
+// Both tile layouts are superblock-aligned. The job mask holds 64 tiles.
+// Return zero when the current frame should use the serial path.
+pub func frame_prefix.frame_tile_count() base.u32 {
+    var count : base.u32
+    if (not this.parsed_header) or (this.frame_type_code > 3) or
+            ((this.sequence.bit_depth <> 8) and (this.sequence.bit_depth <> 10) and (this.sequence.bit_depth <> 12)) or
+            (this.frame.width == 0) or (this.frame.height == 0) or (not this.frame.supported_surface()) {
+        return 0
+    }
+    count = this.frame.tile_cols * this.frame.tile_rows
+    if count > 64 {
+        return 0
+    }
+    return count
+}
+
+pri func frame_prefix.expected_frame_tile_mask() base.u64 {
+    var count : base.u32
+    count = this.frame_tile_count()
+    if count >= 64 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return (((1 as base.u64) << count) ~mod- 1)
+}
+
+pri func frame_prefix.frame_tile_entropy_mask() base.u64 {
+    if this.effective_refresh_mask == 0 {
+        return 0
+    }
+    if this.frame_end_update_cdf_disabled <> 0 {
+        return 1
+    }
+    return (1 as base.u64) << (this.frame.context_update_tile_id & 63)
+}
+
+pub func frame_prefix.frame_tile_scratch_len() base.u64 {
+    if this.coded_inter() {
+        return this.inter_pair_workbuf_len()
+    }
+    return 0
+}
+
+// Monochrome initializes neutral chroma for the entire padded picture
+// before any tile runs. Keep it on the buffered layout in this scheduler.
+pub func frame_prefix.inter_tile_workbuf_len() base.u64 {
+    if this.sequence.monochrome <> 0 {
+        return this.inter_workbuf_len()
+    }
+    return this.inter_cell_workbuf_len()
+}
+
+pub func frame_prefix.frame_tile_result_len() base.u64 {
+    if this.frame_tile_entropy_mask() <> 0 {
+        return 8 + (ENTROPY_CONTEXT_BYTES as base.u64)
+    }
+    return 8
+}
+
+// Prepare the same buffers later passed to every job. For KEY and INTRA_ONLY, supply the
+// original isolated stream already passed to prepare_key. For INTER and SWITCH, bind
+// the reference slots first and supply the original packet from next_header.
+// As for decode_inter, the source, workspace and two banks are disjoint.
+// References may share a picture. Outputs passed to finish_frame_tiles may
+// occupy unused cells in the banks after all readers have joined.
+pub func frame_prefix.prepare_frame_tiles!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, motion_bank: roslice base.u8) base.status {
+    var status : base.status
+    status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
+            reference_bank: args.reference_bank, motion_bank: args.motion_bank,
+            dst_len: 0, motion: args.workbuf[.. 0], private_cell: false)
+    return status
+}
+
+// As for decode_inter_to_cell, both output cells must stay private until
+// finish_frame_tiles succeeds. Keep them disjoint from all bound references.
+// Inter frames can use inter_tile_workbuf_len even with multiple workers.
+// Each worker must receive the same cells throughout. A failure may leave
+// either cell partially written. Keys retain their staged layout.
+pub func frame_prefix.prepare_frame_tiles_to_cell!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, motion_bank: roslice base.u8,
+        dst_len: base.u64, motion: slice base.u8) base.status {
+    var status : base.status
+    status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
+            reference_bank: args.reference_bank, motion_bank: args.motion_bank,
+            dst_len: args.dst_len, motion: args.motion, private_cell: true)
+    return status
+}
+
+pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, motion_bank: roslice base.u8,
+        dst_len: base.u64, motion: slice base.u8, private_cell: base.bool) base.status {
+    var status : base.status
+    var count : base.u32
+    var direct : base.bool
+    var output_len : base.u64
+    var motion_len : base.u64
+    count = this.frame_tile_count()
+    if (count == 0) or this.tile_jobs.prepared {
+        return base."#bad call sequence"
+    }
+    if this.coded_intra() {
+        if (not this.key_entropy_prepared) or (count <> this.copy_decoder.tiles_parsed) {
+            return base."#bad call sequence"
+        }
+        status = this.copy_decoder.prepare_color_frame!(workbuf: args.workbuf,
+                output_len: 0xFFFF_FFFF_FFFF_FFFF, spatial: true)
+    } else {
+        output_len = 0xFFFF_FFFF_FFFF_FFFF
+        motion_len = 0xFFFF_FFFF_FFFF_FFFF
+        if args.private_cell {
+            direct = (this.sequence.monochrome == 0) and this.can_decode_into_cell()
+            output_len = args.dst_len
+            motion_len = args.motion.length()
+        }
+        status = this.prepare_inter_frame!(src: args.src, workbuf: args.workbuf,
+                reference_bank: args.reference_bank, motion_bank: args.motion_bank,
+                output_len: output_len, motion_len: motion_len, direct: direct, camera: false)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if this.coded_intra() {
+        this.copy_decoder.retain_entropy = this.effective_refresh_mask <> 0
+    } else if direct {
+        // All reads from the motion bank have completed. Every tile writes
+        // only its own aligned rectangle of the retained motion field.
+        if this.inter_layout.motion_size > args.motion.length() {
+            return "#short AV1 work buffer"
+        }
+        args.motion[.. this.inter_layout.motion_size].bulk_memset!(byte_value: 0)
+    }
+    this.tile_jobs.private_cell = direct
+    this.tile_jobs.prepared = true
+    this.tile_jobs.complete = 0
+    this.tile_jobs.key_wavefront = false
+    this.tile_jobs.deblocked = false
+    this.tile_jobs.deblock_axis = 0
+    this.tile_jobs.filtered = false
+    this.tile_jobs.restored = false
+    this.tile_jobs.src_len = args.src.length()
+    this.tile_jobs.work_len = args.workbuf.length()
+    this.tile_jobs.reference_len = args.reference_bank.length()
+    return ok
+}
+
+// Clone the prepared receiver before any job runs. Each clone owns its
+// entropy state, raster-neighbor predictors and private scratch slice. Run
+// each tile index once across all receivers, including the owner if desired.
+// Picture, CDEF, transform, restoration and motion updates are restricted to
+// the current tile's superblocks. Projected and reference motion are readonly.
+pub func frame_prefix.decode_frame_tile!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, scratch: slice base.u8, index: base.u32) base.status {
+    var status : base.status
+    status = this.decode_frame_tile_to_cell!(src: args.src, workbuf: args.workbuf,
+            reference_bank: args.reference_bank, scratch: args.scratch,
+            cell: args.workbuf[.. 0], motion: args.workbuf[.. 0], index: args.index)
+    return status
+}
+
+pub func frame_prefix.decode_frame_tile_to_cell!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, scratch: slice base.u8,
+        cell: slice base.u8, motion: slice base.u8, index: base.u32) base.status {
+    var status : base.status
+    var bit : base.u64
+    if (not this.tile_jobs.prepared) or this.tile_jobs.deblocked or this.tile_jobs.key_wavefront {
+        return base."#bad call sequence"
+    }
+    if (args.index >= this.frame_tile_count()) or (args.index >= 64) or
+            (args.src.length() <> this.tile_jobs.src_len) or (args.workbuf.length() <> this.tile_jobs.work_len) or
+            (args.reference_bank.length() <> this.tile_jobs.reference_len) or
+            (args.scratch.length() < this.frame_tile_scratch_len()) {
+        return base."#bad argument"
+    }
+    bit = (1 as base.u64) << args.index
+    if (this.tile_jobs.complete & bit) <> 0 {
+        return base."#bad call sequence"
+    }
+    if this.coded_intra() {
+        status = this.copy_decoder.decode_color_tile!(src: args.src, workbuf: args.workbuf, index: args.index)
+    } else {
+        if this.tile_jobs.private_cell {
+            if this.inter_layout.picture_bytes > args.cell.length() {
+                return "#short AV1 output buffer"
+            }
+            if this.inter_layout.motion_size > args.motion.length() {
+                return "#short AV1 work buffer"
+            }
+        }
+        status = this.decode_inter_tile!(src: args.src, workbuf: args.workbuf, references: args.reference_bank,
+                scratch: args.scratch, cell: args.cell, saved: args.motion,
+                index: args.index)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.complete |= bit
+    return ok
+}
+
+// An opaque result holds the completed-tile mask and, where required, the
+// entropy snapshot belonging to the tile designated by the frame header.
+pub func frame_prefix.export_frame_tiles!(dst: slice base.u8) base.status {
+    var len : base.u64
+    if (not this.tile_jobs.prepared) or (this.tile_jobs.complete == 0) {
+        return base."#bad call sequence"
+    }
+    if (args.dst.length() < 8) or (args.dst.length() <> this.frame_tile_result_len()) {
+        return base."#bad argument"
+    }
+    args.dst[.. 8].poke_u64le!(a: this.tile_jobs.complete)
+    if (this.tile_jobs.complete & this.frame_tile_entropy_mask()) <> 0 {
+        if args.dst.length() <> (8 + (ENTROPY_CONTEXT_BYTES as base.u64)) {
+            return base."#bad argument"
+        }
+        if this.coded_intra() {
+            args.dst[8 ..].copy_from_slice!(s: this.copy_decoder.saved_entropy[..])
+        } else {
+            if not this.entropy_selected_ready {
+                return base."#bad call sequence"
+            }
+            args.dst[8 ..].copy_from_slice!(s: this.frame_entropy[ENTROPY_SELECTED][..])
+        }
+    } else {
+        len = 8 + (ENTROPY_CONTEXT_BYTES as base.u64)
+        if (len >= 8) and (len <= args.dst.length()) {
+            args.dst[8 .. len].bulk_memset!(byte_value: 0)
+        }
+    }
+    return ok
+}
+
+// Call only on the owner and only after all workers join. A result cannot
+// repeat tiles already decoded locally or merged by the owner.
+pub func frame_prefix.merge_frame_tiles!(src: roslice base.u8) base.status {
+    var mask : base.u64
+    if (not this.tile_jobs.prepared) or this.tile_jobs.deblocked {
+        return base."#bad call sequence"
+    }
+    if (args.src.length() < 8) or (args.src.length() <> this.frame_tile_result_len()) {
+        return base."#bad argument"
+    }
+    mask = args.src.peek_u64le()
+    if (mask == 0) or ((mask & this.expected_frame_tile_mask()) <> mask) or
+            ((mask & this.tile_jobs.complete) <> 0) {
+        return base."#bad call sequence"
+    }
+    if (mask & this.frame_tile_entropy_mask()) <> 0 {
+        if args.src.length() <> (8 + (ENTROPY_CONTEXT_BYTES as base.u64)) {
+            return base."#bad argument"
+        }
+        if this.coded_intra() {
+            this.copy_decoder.saved_entropy[..].copy_from_slice!(s: args.src[8 ..])
+        } else {
+            this.frame_entropy[ENTROPY_SELECTED][..].copy_from_slice!(s: args.src[8 ..])
+            this.entropy_selected_ready = true
+        }
+    }
+    this.tile_jobs.complete |= mask
+    return ok
+}
+
+// Finish once all tiles succeed. Only the owner publishes the final picture,
+// motion field and designated context. Private cells are already populated.
+pub func frame_prefix.finish_frame_tiles!(dst: slice base.u8, workbuf: slice base.u8,
+        motion: slice base.u8) base.status {
+    var status : base.status
+    if (not this.tile_jobs.prepared) or (this.tile_jobs.complete <> this.expected_frame_tile_mask()) or
+            (this.tile_jobs.deblocked and (not this.tile_jobs.filtered)) or
+            (this.tile_jobs.private_cell and (not this.tile_jobs.restored)) or
+            (args.workbuf.length() <> this.tile_jobs.work_len) {
+        return base."#bad call sequence"
+    }
+    if this.coded_intra() {
+        status = this.copy_decoder.finish_color_frame!(dst: args.dst, workbuf: args.workbuf,
+                filtered: this.tile_jobs.filtered, restored: this.tile_jobs.restored)
+        this.copy_decoder.retain_entropy = false
+        if status.is_ok() {
+            this.publish_frame_entropy!(src: this.copy_decoder.saved_entropy[..])
+        }
+    } else {
+        status = this.finish_inter_frame!(dst: args.dst, workbuf: args.workbuf,
+                motion: args.motion, filtered: this.tile_jobs.filtered, restored: this.tile_jobs.restored,
+                private_cell: this.tile_jobs.private_cell)
+    }
+    this.tile_jobs.prepared = false
+    return status
+}

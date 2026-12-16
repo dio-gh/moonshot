@@ -1,0 +1,372 @@
+pri const INTER_NEAREST_NEAREST_MV : base.u32 = 17
+pri const INTER_NEAR_NEAR_MV : base.u32 = 18
+pri const INTER_NEAREST_NEW_MV : base.u32 = 19
+pri const INTER_NEW_NEAREST_MV : base.u32 = 20
+pri const INTER_NEAR_NEW_MV : base.u32 = 21
+pri const INTER_NEW_NEAR_MV : base.u32 = 22
+pri const INTER_GLOBAL_GLOBAL_MV : base.u32 = 23
+pri const INTER_NEW_NEW_MV : base.u32 = 24
+
+pri const INTER_COMPOUND_AVERAGE : base.u32 = 0
+pri const INTER_COMPOUND_DISTANCE : base.u32 = 1
+pri const INTER_COMPOUND_WEDGE : base.u32 = 2
+pri const INTER_COMPOUND_DIFFERENCE : base.u32 = 3
+
+pri const INTER_COMPOUND_COMPONENT : roarray[8] roarray[2] base.u32[13 ..= 16] = [
+    [13, 13], [14, 14], [13, 16], [16, 13],
+    [14, 16], [16, 14], [15, 15], [16, 16],
+]
+
+pri const INTER_COMPOUND_MODE_CONTEXT : roarray[3] roarray[5] base.u32[..= 7] = [
+    [0, 1, 1, 1, 1],
+    [1, 2, 3, 4, 4],
+    [4, 4, 5, 6, 7],
+]
+
+pri func inter_block_reader.begin_compound!() {
+    var i : base.u32[..= 101]
+    var j : base.u32[..= 15]
+    while i < 101 {
+        j = 0
+        while j < 15,
+                inv i < 101, {
+            this.compound_cdf[i][j] = INTER_COMPOUND_CDFS[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 22 {
+        this.compound_wedge_count[i] = 0
+        i += 1
+    }
+    this.ref0 = 0
+    this.ref1 = 0
+    this.compound_type = INTER_COMPOUND_AVERAGE
+    this.wedge_index = 0
+    this.mask_sign = false
+}
+
+pri func tile_decoder.read_compound_symbol!(src: roslice base.u8, model: base.u32[..= 100],
+        n: base.u32[..= 14]) base.u32 {
+    var symbol : base.u32
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.inter_block.compound_cdf[args.model][..] as ptr array[15] base.u16,
+            n: args.n, adapt: this.adapt)
+    return symbol
+}
+
+pri func inter_block_reader.compound_reference_context() base.u32[..= 4] {
+    var above_compound : base.bool
+    var left_compound : base.bool
+    var above_direction : base.u32[..= 1]
+    var left_direction : base.u32[..= 1]
+    var above_uni : base.bool
+    var left_uni : base.bool
+
+    above_compound = this.above_ref2 <> 0
+    left_compound = this.left_ref2 <> 0
+    // Reference codes 5 through 7 are backward references.
+    above_direction = (this.above_ref + 3) >> 3
+    left_direction = (this.left_ref + 3) >> 3
+    above_uni = above_compound and (above_direction == ((this.above_ref2 + 3) >> 3))
+    left_uni = left_compound and (left_direction == ((this.left_ref2 + 3) >> 3))
+
+    if this.above_ref == INTER_NEIGHBOR_UNAVAILABLE {
+        if left_compound {
+            if left_uni {
+                return 4
+            }
+            return 0
+        }
+        return 2
+    }
+    if this.left_ref == INTER_NEIGHBOR_UNAVAILABLE {
+        if above_compound {
+            if above_uni {
+                return 4
+            }
+            return 0
+        }
+        return 2
+    }
+    if (this.above_ref == 0) or (this.left_ref == 0) {
+        if above_uni or left_uni {
+            return 3
+        }
+        if above_compound or left_compound {
+            return 1
+        }
+        return 2
+    }
+    if above_compound and left_compound {
+        if above_uni and left_uni {
+            if ((this.above_ref == 5) and (this.left_ref == 5)) or
+                    ((this.above_ref <> 5) and (this.left_ref <> 5)) {
+                return 4
+            }
+            return 3
+        }
+        if above_uni or left_uni {
+            return 2
+        }
+        return 0
+    }
+    if above_compound or left_compound {
+        if not (above_uni or left_uni) {
+            return 1
+        }
+        if above_direction == left_direction {
+            return 4
+        }
+        return 3
+    }
+    if above_direction == left_direction {
+        return 3
+    }
+    return 1
+}
+
+pri func tile_decoder.read_compound_ref_bit!(src: roslice base.u8, node: base.u32[..= 24],
+        stride: base.u32[..= 3], first_lo: base.u32, first_hi: base.u32,
+        second_lo: base.u32, second_hi: base.u32) base.bool {
+    var first : base.u32
+    var second : base.u32
+    var context : base.u32[..= 2]
+    var symbol : base.u32
+
+    first = this.inter_block.ref_count(lo: args.first_lo, hi: args.first_hi)
+    second = this.inter_block.ref_count(lo: args.second_lo, hi: args.second_hi)
+    if first > second {
+        context = 2
+    } else if first == second {
+        context = 1
+    }
+    symbol = this.read_compound_symbol!(src: args.src, model: args.node + (context * args.stride),
+            n: 2)
+    return symbol <> 0
+}
+
+// Skip-mode blocks use the frame header's pair directly and bypass this tree.
+pri func tile_decoder.read_compound_references!(src: roslice base.u8) {
+    var bidirectional : base.u32
+    var bit : base.bool
+    var forward_ref : base.u32[..= 3]
+
+    bidirectional = this.read_compound_symbol!(src: args.src,
+            model: INTER_COMP_REF_TYPE + this.inter_block.compound_reference_context(), n: 2)
+    if bidirectional == 0 {
+        bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_UNI, stride: 3,
+                first_lo: 1, first_hi: 4, second_lo: 5, second_hi: 7)
+        if bit {
+            this.inter_block.ref0 = 5
+            this.inter_block.ref1 = 7
+            return nothing
+        }
+        this.inter_block.ref0 = 1
+        this.inter_block.ref1 = 2
+        bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_UNI + 1, stride: 3,
+                first_lo: 2, first_hi: 2, second_lo: 3, second_hi: 4)
+        if bit {
+            this.inter_block.ref1 = 3
+            bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_UNI + 2, stride: 3,
+                    first_lo: 3, first_hi: 3, second_lo: 4, second_hi: 4)
+            if bit {
+                this.inter_block.ref1 = 4
+            }
+        }
+        return nothing
+    }
+    bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_FWD, stride: 3,
+            first_lo: 1, first_hi: 2, second_lo: 3, second_hi: 4)
+    if bit {
+        forward_ref = 3
+        bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_FWD + 2, stride: 3,
+                first_lo: 3, first_hi: 3, second_lo: 4, second_hi: 4)
+    } else {
+        forward_ref = 1
+        bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_FWD + 1, stride: 3,
+                first_lo: 1, first_hi: 1, second_lo: 2, second_hi: 2)
+    }
+    this.inter_block.ref0 = forward_ref
+    if bit {
+        this.inter_block.ref0 = forward_ref + 1
+    }
+    bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_BWD, stride: 2,
+            first_lo: 5, first_hi: 6, second_lo: 7, second_hi: 7)
+    this.inter_block.ref1 = 7
+    if not bit {
+        this.inter_block.ref1 = 5
+        bit = this.read_compound_ref_bit!(src: args.src, node: INTER_COMP_REF_BWD + 1, stride: 2,
+                first_lo: 5, first_hi: 5, second_lo: 6, second_hi: 6)
+        if bit {
+            this.inter_block.ref1 = 6
+        }
+    }
+}
+
+// The motion-vector stack provides the same packed contexts used by
+// read_single_mode. Skip-mode blocks imply NEAREST_NEAREST_MV.
+pri func tile_decoder.read_compound_mode!(src: roslice base.u8, context: base.u32) base.u32 {
+    var new_context : base.u32[..= 4]
+    var new_bits : base.u32[..= 7]
+    var ref_context : base.u32[..= 7]
+    var model : base.u32[..= 7]
+    var symbol : base.u32
+
+    new_bits = args.context & 7
+    new_context = new_bits.min(no_more_than: 4)
+    ref_context = (args.context >> 5) & 7
+    if ref_context >= 3 {
+        this.entropy.invalid = true
+        return 0
+    }
+    model = INTER_COMPOUND_MODE_CONTEXT[ref_context][new_context]
+    symbol = this.read_compound_symbol!(src: args.src, model: INTER_COMP_MODE + model, n: 8)
+    return INTER_NEAREST_NEAREST_MV + symbol.min(no_more_than: 7)
+}
+
+pri func inter_block_reader.compound_component_mode(mode: base.u32,
+        list: base.u32[..= 1]) base.u32 {
+    if (args.mode < INTER_NEAREST_NEAREST_MV) or (args.mode > INTER_NEW_NEW_MV) {
+        return 0
+    }
+    return INTER_COMPOUND_COMPONENT[args.mode ~sat- INTER_NEAREST_NEAREST_MV][args.list]
+}
+
+pri func inter_block_reader.compound_wedge_allowed(size: base.u32[..= 22]) base.bool {
+    return ((args.size >= 3) and (args.size <= 9)) or
+            (args.size == 18) or (args.size == 19)
+}
+
+pri func tile_decoder.read_compound_literal_bit!(src: roslice base.u8) base.bool {
+    var cdf : array[15] base.u16
+    var bit : base.u32
+
+    cdf[0] = 16384
+    bit = this.entropy.read_wide_symbol!(src: args.src, cdf: cdf[..] as ptr array[15] base.u16,
+            n: 2, count: 0, adapt: false)
+    return bit <> 0
+}
+
+pri func tile_decoder.read_wedge_index!(src: roslice base.u8,
+        size: base.u32[..= 21]) base.u32[..= 15] {
+    var count : base.u32[..= 65535]
+    var index : base.u32
+
+    count = this.inter_block.compound_wedge_count[args.size] as base.u32
+    index = this.entropy.read_wide_symbol!(src: args.src,
+            cdf: this.inter_block.compound_cdf[INTER_COMP_WEDGE + args.size][..] as ptr array[15] base.u16,
+            n: 16, count: count, adapt: this.adapt)
+    if this.adapt and (not this.entropy.invalid) and (count < 32) {
+        this.inter_block.compound_wedge_count[args.size] = (count + 1) as base.u16
+    }
+    return index.min(no_more_than: 15)
+}
+
+pri func inter_block_reader.compound_group_neighbor(ref: base.u32[..= 8],
+        secondary: base.u32[..= 7], blend: base.u32[..= 3]) base.u32[..= 3] {
+    if args.secondary <> 0 {
+        return args.blend >> 1
+    }
+    if args.ref == 7 {
+        return 3
+    }
+    return 0
+}
+
+pri func inter_block_reader.compound_index_neighbor(ref: base.u32[..= 8],
+        secondary: base.u32[..= 7], blend: base.u32[..= 3]) base.u32[..= 1] {
+    if args.secondary <> 0 {
+        if args.blend == INTER_COMPOUND_DISTANCE {
+            return 0
+        }
+        return 1
+    }
+    if args.ref == 7 {
+        return 1
+    }
+    return 0
+}
+
+// The distances are absolute wrapped order-hint differences before the
+// distance prediction's cap of 31. Mode neighbors need their resolved
+// compound type, including skip mode's implied average.
+pri func tile_decoder.read_compound_blend!(src: roslice base.u8, w: base.u32[..= 5],
+        h: base.u32[..= 5], masked: base.bool, distance: base.bool,
+        dist0: base.u32, dist1: base.u32, above_type: base.u32[..= 3],
+        left_type: base.u32[..= 3], skip: base.bool) {
+    var size : base.u32[..= 22]
+    var context : base.u32[..= 6]
+    var group : base.u32
+    var index : base.u32
+    var wedge : base.bool
+
+    this.inter_block.compound_type = INTER_COMPOUND_AVERAGE
+    this.inter_block.wedge_index = 0
+    this.inter_block.mask_sign = false
+    if args.skip {
+        return nothing
+    }
+    size = INTER_BLOCK_SIZE[args.w][args.h]
+    if (args.w == 0) or (args.h == 0) or (size >= 22) {
+        this.entropy.invalid = true
+        return nothing
+    }
+    if args.masked {
+        context = this.inter_block.compound_group_neighbor(ref: this.inter_block.above_ref,
+                secondary: this.inter_block.above_ref2, blend: args.above_type) +
+                this.inter_block.compound_group_neighbor(ref: this.inter_block.left_ref,
+                secondary: this.inter_block.left_ref2, blend: args.left_type)
+        group = this.read_compound_symbol!(src: args.src, model: INTER_COMP_GROUP + context.min(no_more_than: 5),
+                n: 2)
+    }
+    if group == 0 {
+        if args.distance {
+            context = this.inter_block.compound_index_neighbor(ref: this.inter_block.above_ref,
+                    secondary: this.inter_block.above_ref2, blend: args.above_type) +
+                    this.inter_block.compound_index_neighbor(ref: this.inter_block.left_ref,
+                    secondary: this.inter_block.left_ref2, blend: args.left_type)
+            if args.dist0 == args.dist1 {
+                context += 3
+            }
+            index = this.read_compound_symbol!(src: args.src, model: INTER_COMP_INDEX + context, n: 2)
+            if index == 0 {
+                this.inter_block.compound_type = INTER_COMPOUND_DISTANCE
+            }
+        }
+        return nothing
+    }
+    if this.inter_block.compound_wedge_allowed(size: size) {
+        index = this.read_compound_symbol!(src: args.src, model: INTER_COMP_MASK + size, n: 2)
+        wedge = index == 0
+    }
+    this.inter_block.compound_type = INTER_COMPOUND_DIFFERENCE
+    if wedge {
+        this.inter_block.compound_type = INTER_COMPOUND_WEDGE
+        this.inter_block.wedge_index = this.read_wedge_index!(src: args.src, size: size)
+    }
+    this.inter_block.mask_sign = this.read_compound_literal_bit!(src: args.src)
+}
+
+pri func tile_decoder.read_compound_filters!(src: roslice base.u8, reference: base.u32[1 ..= 7],
+        frame_filter: base.u32[..= 4], dual: base.bool, above_x: base.u32[..= 3],
+        above_y: base.u32[..= 3], left_x: base.u32[..= 3], left_y: base.u32[..= 3]) {
+    var context : base.u32[..= 3]
+    var filter : base.u32
+
+    if args.frame_filter < INTER_SWITCHABLE_FILTER {
+        this.inter_block.filter_y = args.frame_filter
+        this.inter_block.filter_x = args.frame_filter
+        return nothing
+    }
+    context = this.inter_block.filter_context(reference: args.reference, above: args.above_y, left: args.left_y)
+    filter = this.read_compound_symbol!(src: args.src, model: INTER_COMP_FILTER + context, n: 3)
+    this.inter_block.filter_y = filter.min(no_more_than: 2)
+    this.inter_block.filter_x = this.inter_block.filter_y
+    if args.dual {
+        context = this.inter_block.filter_context(reference: args.reference, above: args.above_x, left: args.left_x)
+        filter = this.read_compound_symbol!(src: args.src, model: INTER_COMP_FILTER + 4 + context, n: 3)
+        this.inter_block.filter_x = filter.min(no_more_than: 2)
+    }
+}

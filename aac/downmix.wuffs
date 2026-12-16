@@ -1,0 +1,118 @@
+// Mixes interleaved signed 16-bit PCM of 1 to 64 channels into one or two
+// output channels by a matrix of signed Q15 coefficients, with the integer
+// arithmetic of FFmpeg's libswresample when it rematrixes with an integer
+// internal format, as `aresample=48000:internal_sample_fmt=s16p` with `-ac 2`
+// does (rematrix.c and rematrix_template.c in FFmpeg 9.0.1). Each output
+// sample is the sum of the input samples times their coefficients, plus 2^14,
+// shifted right by 15 bits (rounding toward negative infinity), and saturated
+// to 16 bits.
+//
+// FFmpeg chooses the coefficients in floating point from the channel layout
+// and quantizes them to Q15, which downmix_matrix.h reproduces. This package
+// has no floating point, so the caller supplies them. The sum here is exact.
+// FFmpeg also sums exactly in a 32-bit integer, but most of its paths store
+// the shifted sum to 16 bits without saturating, which wraps when the
+// quantized coefficients of an output add up to more than 1.0 and the inputs
+// are near full scale. Its SIMD paths and its clipping variants saturate, as
+// this downmixer always does.
+
+pub struct downmixer?(
+        util    : base.utility,
+        inputs  : base.u32[..= 64],
+        outputs : base.u32[..= 2],
+) + (
+        // Sign-extended coefficients, 64 per output channel.
+        coefficients : array[128] base.u64,
+)
+
+// Set the number of input channels, 1 to 64, and output channels, 1 or 2,
+// and clear every coefficient.
+pub func downmixer.configure!(inputs: base.u32, outputs: base.u32) base.status {
+    if (args.inputs < 1) or (args.inputs > 64) or (args.outputs < 1) or (args.outputs > 2) {
+        this.inputs = 0
+        this.outputs = 0
+        return base."#bad argument"
+    }
+    this.inputs = args.inputs.min(no_more_than: 64)
+    this.outputs = args.outputs.min(no_more_than: 2)
+    this.coefficients[.. 128].bulk_memset!(byte_value: 0)
+    return ok
+}
+
+// Set the weight of one input channel in one output channel: a signed Q15
+// value, given in two's complement, from -65536 (-2.0) to 65536 (2.0).
+pub func downmixer.set_coefficient!(output: base.u32, input: base.u32, value: base.u32) base.status {
+    var value : base.u64
+
+    if (args.output >= this.outputs) or (args.input >= this.inputs) {
+        return base."#bad argument"
+    }
+    value = this.util.sign_extend_convert_u32_u64(a: args.value)
+    if (value ~mod+ 0x1_0000) > 0x2_0000 {
+        return base."#bad argument"
+    }
+    this.coefficients[((args.output & 1) * 64) + (args.input & 63)] = value
+    return ok
+}
+
+// Mix as many whole frames as src holds and dst has room for. Input frames
+// hold the configured number of input channels, and output frames the
+// configured number of output channels, of interleaved signed 16-bit
+// little-endian samples. Returns the number of frames mixed.
+pub func downmixer.mix!(dst: slice base.u8, src: roslice base.u8) base.u64 {
+    var input    : roslice base.u8
+    var output   : slice base.u8
+    var frame    : roslice base.u8
+    var sample   : roslice base.u8
+    var word     : slice base.u8
+    var cell     : slice base.u8
+    var in_size  : base.u64
+    var out_size : base.u64
+    var frames   : base.u64
+    var o        : base.u32
+    var i        : base.u32
+    var sum      : base.u64
+    var value    : base.u64
+
+    in_size = (this.inputs as base.u64) * 2
+    out_size = (this.outputs as base.u64) * 2
+    if (in_size == 0) or (out_size == 0) {
+        return 0
+    }
+    input = args.src
+    output = args.dst
+    while (in_size <= input.length()) and (out_size <= output.length()) {
+        frame = input[.. in_size]
+        input = input[in_size ..]
+        word = output[.. out_size]
+        output = output[out_size ..]
+        o = 0
+        while (o < 2) and (o < this.outputs) and (word.length() >= 2) {
+            sum = 0x4000
+            sample = frame
+            i = 0
+            while (i < 64) and (sample.length() >= 2),
+                    inv o < 2,
+                    inv word.length() >= 2,
+            {
+                sum ~mod+= this.util.sign_extend_convert_u16_u64(a: sample.peek_u16le()) ~mod*
+                        this.coefficients[(o * 64) + i]
+                sample = sample[2 ..]
+                i += 1
+            }
+            value = this.util.sign_extend_rshift_u64(a: sum, n: 15)
+            if (value ~mod+ 0x8000) > 0xFFFF {
+                value = 0x7FFF
+                if (sum >> 63) <> 0 {
+                    value = 0x8000
+                }
+            }
+            cell = word[.. 2]
+            word = word[2 ..]
+            cell.poke_u16le!(a: (value & 0xFFFF) as base.u16)
+            o += 1
+        }
+        frames ~mod+= 1
+    }
+    return frames
+}

@@ -1,0 +1,496 @@
+// AV1 v1.0.0 Errata 1, overlapped block motion compensation. The
+// current predictor is modified first above, then along its left edge.
+
+pri const OBMC_NEIGHBORS : roarray[6] base.u32[..= 4] = [0, 1, 2, 3, 4, 4]
+pri const OBMC_MASKS : roarray[63] base.u8[..= 64] = [
+    64,
+    45, 64,
+    39, 50, 59, 64,
+    36, 42, 48, 53, 57, 61, 64, 64,
+    34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64,
+    33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55,
+    56, 57, 58, 59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64,
+]
+
+pri struct inter_obmc?(
+    configured : base.bool,
+) + (
+    pixels : array[4096] base.u8,
+    samples : color_samples,
+)
+
+pri func inter_obmc.blend!(dst: slice base.u8, dst_stride: base.u32[..= 65536],
+        width: base.u32[..= 64], height: base.u32[..= 64], overlap: base.u32[..= 32],
+        left: base.bool, byte_shift: base.u32[..= 1]) base.status {
+    var across : base.u32[..= 64]
+    var row : base.u32[..= 64]
+    var col : base.u32[..= 64]
+    var index : base.u32
+    var dst_pos : base.u64
+    var src_pos : base.u64
+    var weight : base.u32[..= 64]
+    var dst_pixel : base.u32[..= 4095]
+    var src_pixel : base.u32[..= 4095]
+    var pixel : base.u16
+    var needed : base.u64
+    var done : base.bool
+    var dst : slice base.u8
+    var src : roslice base.u8
+
+    across = args.height
+    if args.left {
+        across = args.width
+    }
+    if (args.width == 0) or (args.height == 0) or (args.dst_stride < args.width) or
+            (args.overlap == 0) or (((args.overlap ~sat- 1) & args.overlap) <> 0) or
+            (across > args.overlap) {
+        return base."#bad argument"
+    }
+    needed = (((args.height ~sat- 1) as base.u64) * (args.dst_stride as base.u64)) + (args.width as base.u64)
+    if (needed << args.byte_shift) > args.dst.length() {
+        return base."#bad argument"
+    }
+    if (((args.width * args.height) << args.byte_shift) as base.u64) > this.pixels[..].length() {
+        return base."#bad argument"
+    }
+    // A two-pixel left overlap uses weights [45, 64]. Only the
+    // first sample changes. Still clear unused high bits in words.
+    if args.left and (args.overlap == 2) and (args.width == 2) and (not this.samples.twelve) {
+        while (row < 64) and (row < args.height) {
+            dst_pos = ((row as base.u64) * (args.dst_stride as base.u64)) << args.byte_shift
+            src_pos = ((row as base.u64) * 2) << args.byte_shift
+            if (dst_pos > args.dst.length()) or (src_pos > 4096) {
+                return base."#bad argument"
+            }
+            dst = args.dst[dst_pos ..]
+            src = this.pixels[src_pos ..]
+            if args.byte_shift == 0 {
+                if (dst.length() < 1) or (src.length() < 1) {
+                    return base."#bad argument"
+                }
+                dst[0] = (((45 * (dst[0] as base.u32)) + (19 * (src[0] as base.u32)) + 32) >> 6) as base.u8
+            } else if (dst.length() >= 4) and (src.length() >= 2) {
+                dst_pixel = dst.peek_u32le() & 1023
+                src_pixel = (src.peek_u16le() as base.u32) & 1023
+                dst.poke_u32le!(a: (dst.peek_u32le() & 0x03FF_0000) |
+                        (((45 * dst_pixel) + (19 * src_pixel) + 32) >> 6))
+            } else {
+                return base."#bad argument"
+            }
+            row += 1
+        }
+        return ok
+    }
+    // High-word SIMD uses 16-bit products. With twelve bits the
+    // weighted sum needs 18 bits, so retain the scalar 32-bit blend.
+    if ((args.width & 3) == 0) and (not this.samples.twelve) {
+        if not this.configured {
+            choose blend_stripes = [blend_stripes_x86_sse42, blend_stripes]
+            this.configured = true
+        }
+        done = this.blend_stripes!(dst: args.dst, dst_stride: args.dst_stride,
+                width: args.width, height: args.height, overlap: args.overlap,
+                left: args.left, byte_shift: args.byte_shift)
+        if done {
+            return ok
+        }
+    }
+    while (row < 64) and (row < args.height) {
+        col = 0
+        dst_pos = (row as base.u64) * (args.dst_stride as base.u64)
+        while (col < 64) and (col < args.width),
+                inv row < 64, {
+            across = row
+            if args.left {
+                across = col
+            }
+            index = (args.overlap ~sat- 1) + across
+            if index >= 63 {
+                return base."#bad argument"
+            }
+            weight = OBMC_MASKS[index] as base.u32
+            if (weight == 64) and (args.byte_shift == 0) {
+                if not args.left {
+                    return ok
+                }
+                src_pos ~sat+= (args.width ~sat- col) as base.u64
+                break
+            }
+            dst_pixel = this.samples.read(src: args.dst, position: dst_pos, byte_shift: args.byte_shift) as base.u32
+            src_pixel = this.samples.read(src: this.pixels[..], position: src_pos, byte_shift: args.byte_shift) as base.u32
+            pixel = (((weight * dst_pixel) + ((64 - weight) * src_pixel) + 32) >> 6) as base.u16
+            this.samples.write!(dst: args.dst, position: dst_pos, byte_shift: args.byte_shift, pixel: pixel)
+            dst_pos ~sat+= 1
+            src_pos ~sat+= 1
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pri func inter_obmc.blend_stripes!(dst: slice base.u8, dst_stride: base.u32[..= 65536],
+        width: base.u32[..= 64], height: base.u32[..= 64], overlap: base.u32[..= 32],
+        left: base.bool, byte_shift: base.u32[..= 1]) base.bool,
+        choosy,
+{
+    return false
+}
+
+// Four or eight samples per vector. Interleave each current/neighbor
+// pair and multiply by the corresponding two complementary weights.
+// The 8-bit weighted sum is at most 16320, so PMADDUBSW is exact.
+// For 10-bit, clear the high bits and accumulate in dwords.
+pri func inter_obmc.blend_stripes_x86_sse42!(dst: slice base.u8, dst_stride: base.u32[..= 65536],
+        width: base.u32[..= 64], height: base.u32[..= 64], overlap: base.u32[..= 32],
+        left: base.bool, byte_shift: base.u32[..= 1]) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var round16 : base.x86_m128i
+    var round32 : base.x86_m128i
+    var limit : base.x86_m128i
+    var pack : base.x86_m128i
+    var full : base.x86_m128i
+    var zero : base.x86_m128i
+    var current : base.x86_m128i
+    var neighbor : base.x86_m128i
+    var weights : base.x86_m128i
+    var w : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var result : base.x86_m128i
+    var col : base.u32[..= 68]
+    var row : base.u32[..= 64]
+    var offset : base.u32[..= 95]
+    var n : base.u32[..= 8]
+    var dst : slice base.u8
+    var src : roslice base.u8
+    var i : base.u64
+    var j : base.u64
+    var mask : roslice base.u8
+
+    round16 = util.make_m128i_repeat_u16(a: 32)
+    round32 = util.make_m128i_repeat_u32(a: 32)
+    full = util.make_m128i_repeat_u8(a: 64)
+    pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+    limit = util.make_m128i_repeat_u16(a: 1023)
+    zero = util.make_m128i_zeroes()
+    while (col < args.width) and (col <= 60) {
+        n = 4
+        if (col + 8) <= args.width {
+            n = 8
+        }
+        if args.left {
+            offset = (args.overlap ~sat- 1) + col
+            if offset > 63 {
+                return false
+            }
+            mask = OBMC_MASKS[offset ..]
+            if n == 8 {
+                if mask.length() < 8 {
+                    return false
+                }
+                w = util.make_m128i_single_u64(a: mask.peek_u64le())
+            } else {
+                if mask.length() < 4 {
+                    return false
+                }
+                w = util.make_m128i_single_u32(a: mask.peek_u32le())
+            }
+            weights = w._mm_unpacklo_epi8(b: full._mm_sub_epi8(b: w))
+        }
+        row = 0
+        while (row < args.height) and (row < 64),
+                inv col <= 60, {
+            if not args.left {
+                offset = (args.overlap ~sat- 1) + row
+                if offset >= 63 {
+                    return false
+                }
+                if (args.byte_shift == 0) and (OBMC_MASKS[offset] == 64) {
+                    break
+                }
+                w = util.make_m128i_repeat_u8(a: OBMC_MASKS[offset])
+                weights = w._mm_unpacklo_epi8(b: full._mm_sub_epi8(b: w))
+            }
+            i = (((row as base.u64) * (args.dst_stride as base.u64)) + (col as base.u64)) << args.byte_shift
+            j = (((row as base.u64) * (args.width as base.u64)) + (col as base.u64)) << args.byte_shift
+            if (i > args.dst.length()) or (j > 4096) {
+                return false
+            }
+            dst = args.dst[i ..]
+            src = this.pixels[j ..]
+            if args.byte_shift == 0 {
+                if n == 8 {
+                    if (dst.length() < 8) or (src.length() < 8) {
+                        return false
+                    }
+                    current = util.make_m128i_single_u64(a: dst.peek_u64le())
+                    neighbor = util.make_m128i_single_u64(a: src.peek_u64le())
+                    result = current._mm_unpacklo_epi8(b: neighbor)._mm_maddubs_epi16(b: weights)
+                    result = result._mm_add_epi16(b: round16)._mm_srli_epi16(imm8: 6)
+                    result._mm_packus_epi16(b: result).store_slice64!(a: dst)
+                } else {
+                    if (dst.length() < 4) or (src.length() < 4) {
+                        return false
+                    }
+                    current = util.make_m128i_single_u32(a: dst.peek_u32le())
+                    neighbor = util.make_m128i_single_u32(a: src.peek_u32le())
+                    result = current._mm_unpacklo_epi8(b: neighbor)._mm_maddubs_epi16(b: weights)
+                    result = result._mm_add_epi16(b: round16)._mm_srli_epi16(imm8: 6)
+                    dst.poke_u32le!(a: result._mm_packus_epi16(b: result).truncate_u32())
+                }
+            } else if n == 8 {
+                if (dst.length() < 16) or (src.length() < 16) {
+                    return false
+                }
+                current = util.make_m128i_slice128(a: dst)._mm_and_si128(b: limit)
+                neighbor = util.make_m128i_slice128(a: src)._mm_and_si128(b: limit)
+                lo = current._mm_unpacklo_epi16(b: neighbor)._mm_madd_epi16(b: weights._mm_unpacklo_epi8(b: zero))
+                hi = current._mm_unpackhi_epi16(b: neighbor)._mm_madd_epi16(b: weights._mm_unpackhi_epi8(b: zero))
+                lo = lo._mm_add_epi32(b: round32)._mm_srli_epi32(imm8: 6)
+                hi = hi._mm_add_epi32(b: round32)._mm_srli_epi32(imm8: 6)
+                lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack)).store_slice128!(a: dst)
+            } else {
+                if (dst.length() < 8) or (src.length() < 8) {
+                    return false
+                }
+                current = util.make_m128i_single_u64(a: dst.peek_u64le())._mm_and_si128(b: limit)
+                neighbor = util.make_m128i_single_u64(a: src.peek_u64le())._mm_and_si128(b: limit)
+                lo = current._mm_unpacklo_epi16(b: neighbor)._mm_madd_epi16(b: weights._mm_unpacklo_epi8(b: zero))
+                lo = lo._mm_add_epi32(b: round32)._mm_srli_epi32(imm8: 6)
+                lo._mm_shuffle_epi8(b: pack).store_slice64!(a: dst)
+            }
+            row += 1
+        }
+        col += n
+    }
+    return true
+}
+
+pri func tile_decoder.blend_inter_obmc!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5]) base.status {
+    var status : base.status
+    var skip_above_uv : base.bool
+
+    if (args.w == 0) or (args.h == 0) {
+        return "#bad AV1 bitstream"
+    }
+    // §7.11.3.9 skips the above pass on plane residual sizes
+    // BLOCK_4X4, BLOCK_4X8 and BLOCK_8X4. Test each axis separately.
+    skip_above_uv = ((args.w == this.lossy.sub_x) and (args.h <= (1 + this.lossy.sub_y))) or
+            ((args.h == this.lossy.sub_y) and (args.w <= (1 + this.lossy.sub_x)))
+    if args.y > 0 {
+        status = this.blend_inter_obmc_edge!(references: args.references, work: args.work,
+                x: args.x, y: args.y, length_log2: args.w, overlap_log2: args.h,
+                left: false, skip_uv: skip_above_uv)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if args.x > 0 {
+        status = this.blend_inter_obmc_edge!(references: args.references, work: args.work,
+                x: args.x, y: args.y, length_log2: args.h, overlap_log2: args.w,
+                left: true, skip_uv: false)
+        return status
+    }
+    return ok
+}
+
+pri func tile_decoder.blend_inter_obmc_edge!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], length_log2: base.u32[..= 5],
+        overlap_log2: base.u32[..= 5], left: base.bool, skip_uv: base.bool) base.status {
+    var limit : base.u32[..= 4]
+    var count : base.u32[..= 4]
+    var pos : base.u32[..= 4127]
+    var across : base.u32[..= 4095]
+    var edge : base.u32[..= 4127]
+    var maximum : base.u32[..= 4096]
+    var cell : base.u64
+    var ref : base.u32[..= 7]
+    var length : base.u32[..= 32]
+    var step : base.u32[..= 16]
+    var x : base.u32[..= 1023]
+    var y : base.u32[..= 4095]
+    var side : base.u32[..= 64]
+    var overlap : base.u32[..= 32]
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var status : base.status
+
+    limit = OBMC_NEIGHBORS[args.length_log2]
+    length = (1 as base.u32) << args.length_log2
+    overlap = (2 as base.u32) << args.overlap_log2.min(no_more_than: 4)
+    if args.left {
+        pos = args.y
+        across = args.x ~sat- 1
+        maximum = this.rows
+    } else {
+        pos = args.x
+        across = args.y ~sat- 1
+        maximum = this.cols
+    }
+    edge = pos.min(no_more_than: 4095) + length
+    edge = edge.min(no_more_than: maximum)
+    while (pos < 4096) and (pos < edge) and (count < 4) and (count < limit) {
+        cell = this.mv_candidates.motion_edge_cell(along: pos, across: across, left: args.left)
+        step = this.mv_candidates.cell_size(cell: cell, left: args.left).min(no_more_than: 16)
+        if step == 1 {
+            pos = (pos.min(no_more_than: 4095) >> 1) << 1
+            cell = this.mv_candidates.motion_edge_cell(along: pos + 1, across: across, left: args.left)
+            step = 2
+        }
+        ref = this.mv_candidates.cell_ref0(cell: cell)
+        if ref > 0 {
+            side = step.min(no_more_than: length) << 2
+            x = args.x
+            y = args.y
+            width = side
+            height = overlap
+            if args.left {
+                y = pos.min(no_more_than: 4095)
+                width = overlap
+                height = side
+            } else {
+                x = pos & 1023
+            }
+            status = this.predict_inter_obmc_strip!(references: args.references, work: args.work,
+                    x: x, y: y, width: width, height: height, ref: ref, cell: cell, left: args.left,
+                    overlap: overlap, skip_uv: args.skip_uv)
+            if not status.is_ok() {
+                return status
+            }
+            count += 1
+        }
+        pos = pos.min(no_more_than: 4095) + step
+    }
+    return ok
+}
+
+pri func tile_decoder.predict_inter_obmc_strip!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], width: base.u32[..= 64], height: base.u32[..= 64],
+        ref: base.u32[1 ..= 7], cell: base.u64, left: base.bool, overlap: base.u32[..= 32],
+        skip_uv: base.bool) base.status {
+    var status : base.status
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var shift : base.u32[..= 1]
+    var plane : base.u32[..= 3]
+    var planes : base.u32[..= 3]
+    var plane_origin : base.u64
+    var source : base.u64
+    var source_end : base.u64
+    var source_size : base.u64
+    var ref_width : base.u32
+    var ref_height : base.u32
+    var src_x : base.i64
+    var src_y : base.i64
+    var stride : base.u32[..= 65536]
+    var current_x : base.u32[..= 65535]
+    var current_y : base.u32[..= 65535]
+    var target : base.u64
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var kernel_width : base.u32[..= 64]
+    var kernel_height : base.u32[..= 64]
+    var global_x : base.u32
+    var global_y : base.u32
+    var overlap : base.u32[..= 32]
+    var predict_height : base.u32[..= 64]
+    var visible_width : base.u32[..= 64]
+    var visible_height : base.u32[..= 64]
+    var mv_col : base.i32[-32768 ..= 32767]
+    var mv_row : base.i32[-32768 ..= 32767]
+    var filter_x : base.u32[..= 3]
+    var filter_y : base.u32[..= 3]
+
+    var reference_w : base.u32[..= 65536]
+    var reference_h : base.u32[..= 65536]
+
+    source = this.general_inter.refs[args.ref - 1]
+    reference_w = this.general_inter.frame_width
+    reference_h = this.general_inter.frame_height
+    if this.general_inter.scaled_refs <> 0 {
+        this.general_inter.select_scale!(ref: args.ref)
+        if this.general_inter.predictor.horizontal_scale <> 0 {
+            reference_w = this.general_inter.scaled_widths[args.ref - 1].min(no_more_than: 32768)
+            reference_h = this.general_inter.scaled_heights[args.ref - 1].min(no_more_than: 16384)
+        }
+    }
+    shift = this.lossy.byte_shift
+    global_x = this.lossy.tile_col ~sat+ args.x
+    global_y = this.lossy.tile_row ~sat+ args.y
+    if (global_x >= 16384) or (global_y >= 16384) {
+        return "#bad AV1 bitstream"
+    }
+    global_x = global_x.min(no_more_than: 16383) << 2
+    global_y = global_y.min(no_more_than: 16383) << 2
+    visible_width = args.width.min(no_more_than: (this.cols ~sat- args.x) << 2)
+    visible_height = args.height.min(no_more_than: (this.rows ~sat- args.y) << 2)
+    mv_col = this.mv_candidates.cell_col(cell: args.cell)
+    mv_row = this.mv_candidates.cell_row(cell: args.cell)
+    filter_x = this.mv_candidates.cell_filter_x(cell: args.cell)
+    filter_y = this.mv_candidates.cell_filter_y(cell: args.cell)
+    planes = this.color_plane_count()
+    while (plane < 3) and (plane < planes) {
+        ref_width = (reference_w + sub_x) >> sub_x
+        ref_height = (reference_h + sub_y) >> sub_y
+        current_x = global_x.min(no_more_than: 65535) >> sub_x
+        current_y = global_y.min(no_more_than: 65535) >> sub_y
+        width = visible_width >> sub_x
+        height = visible_height >> sub_y
+        kernel_width = (args.width >> sub_x)
+        kernel_height = (args.height >> sub_y)
+        kernel_width = kernel_width.max(no_less_than: 4)
+        kernel_height = kernel_height.max(no_less_than: 4)
+        stride = this.lossy.work_stride >> sub_x
+        src_x = ((current_x as base.i64) * 16) + ((mv_col as base.i64) * (((2 as base.u32) >> sub_x) as base.i64))
+        src_y = ((current_y as base.i64) * 16) + ((mv_row as base.i64) * (((2 as base.u32) >> sub_y) as base.i64))
+        source_size = ((ref_width as base.u64) * (ref_height as base.u64)) ~mod<< shift
+        source_end = source ~sat+ source_size
+        target = (plane_origin ~sat+ (((current_y as base.u64) * (stride as base.u64)) ~sat+ (current_x as base.u64))) ~mod<< shift
+        if (source > source_end) or (source_end > args.references.length()) or (target > args.work.length()) {
+            return base."#bad argument"
+        }
+        // For an above overlap >= 2, the neighbor's contribution is
+        // zero on every row beginning at floor(3 * overlap / 4).
+        // Keep the original kernel and full blend destination checks.
+        overlap = args.overlap >> sub_y
+        if args.left {
+            overlap = args.overlap >> sub_x
+        }
+        predict_height = height
+        if (not args.left) and (shift == 0) and (overlap >= 2) {
+            predict_height = height.min(no_more_than: (overlap * 3) >> 2)
+        }
+        status = this.general_inter.predictor.convolve!(src: args.references[source .. source_end],
+                src_width: ref_width, src_height: ref_height, src_stride: ref_width ~mod<< shift,
+                src_x_q4: src_x as base.i32, src_y_q4: src_y as base.i32,
+                dst: this.general_inter.obmc.pixels[..], dst_stride: width << shift, width: width, height: predict_height,
+                filter_x: filter_x, filter_y: filter_y, bit_depth: this.lossy.bit_depth(), compound: false,
+                kernel_width: kernel_width, kernel_height: kernel_height)
+        if not status.is_ok() {
+            return status
+        }
+        this.general_inter.obmc.samples.twelve = this.lossy.twelve
+        status = this.general_inter.obmc.blend!(dst: args.work[target ..], dst_stride: stride,
+                width: width, height: height, overlap: overlap, left: args.left, byte_shift: shift)
+        if not status.is_ok() {
+            return status
+        }
+        if plane == 0 {
+            if args.skip_uv {
+                return ok
+            }
+            plane_origin = this.lossy.luma_work_size
+        } else {
+            plane_origin ~sat+= this.lossy.luma_work_size >> (this.lossy.sub_x + this.lossy.sub_y)
+        }
+        source = source_end
+        sub_x = this.lossy.sub_x
+        sub_y = this.lossy.sub_y
+        plane += 1
+    }
+    return ok
+}

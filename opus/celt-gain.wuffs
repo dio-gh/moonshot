@@ -1,0 +1,176 @@
+// RFC 7845 section 5.1 output gain for signed PCM and RFC 8486 matrix sums.
+
+pub struct celt_gain?(
+        math                : base.utility,
+        gain_high           : base.u64[..= 0xFF_FFFF_FFFF],
+        gain_low            : base.u64[..= 0xFF_FFFF],
+        max_unclipped_input : base.u64,
+        exact_divisor       : base.u64,
+)
+
+pri const GAIN_POW10 : roarray[7] base.u32[..= 1_000_000] = [1, 10, 100, 1000, 10000, 100000, 1000000]
+
+// Apply one gain after decoding. Zero gain preserves every input word.
+pub func celt_gain.apply!(pcm: slice base.u8, gain_q8: base.i32) base.status {
+    var cursor : slice base.u8
+    var word   : slice base.u8
+    var sample : base.u64
+    var biased : base.i64
+    if ((args.pcm.length() & 1) <> 0) or (args.gain_q8 < (-32768 as base.i32)) or
+            (args.gain_q8 > (32767 as base.i32)) {
+        return base."#bad argument"
+    }
+    if args.gain_q8 == (0 as base.i32) {
+        return ok
+    }
+    biased = (args.gain_q8 as base.i64) + (0x1_0000_0000 as base.i64)
+    this.set_gain!(bits: ((biased as base.u64) & 65535) as base.u16)
+    cursor = args.pcm
+    while cursor.length() >= 2 {
+        word = cursor[.. 2]
+        sample = this.math.sign_extend_convert_u16_u64(a: word.peek_u16le())
+        word.poke_u16le!(a: this.scale_to_pcm(bits: sample ~mod<< 15))
+        cursor = cursor[2 ..]
+    }
+    return ok
+}
+
+pri func celt_gain.set_gain!(bits: base.u16) {
+    var magnitude : base.u32[..= 32768]
+    var power     : base.u64
+    var gain      : base.u64
+    if args.bits >= 32768 {
+        magnitude = 65536 - (args.bits as base.u32)
+    } else {
+        magnitude = args.bits as base.u32
+    }
+    this.exact_divisor = 0
+    if (magnitude % 5120) == 0 {
+        power = GAIN_POW10[magnitude / 5120] as base.u64
+        if args.bits >= 32768 {
+            this.exact_divisor = power << 15
+            return nothing
+        }
+        gain = power << 42
+    } else {
+        gain = this.gain_q42(bits: args.bits)
+    }
+    this.gain_high = gain >> 24
+    this.gain_low = gain & 0xFF_FFFF
+    this.max_unclipped_input = 255 * (1 << 30)
+    if this.gain_high <> 0 {
+        this.max_unclipped_input = (1 << 48) / this.gain_high
+    }
+}
+
+pri func celt_gain.scale_to_pcm(bits: base.u64) base.u16 {
+    var negative  : base.bool
+    var magnitude : base.u64
+    var high      : base.u64
+    var low       : base.u64
+    var rounded   : base.u64
+    negative = (args.bits >> 63) <> 0
+    magnitude = args.bits
+    if negative {
+        magnitude = 0 ~mod- magnitude
+    }
+    if this.exact_divisor <> 0 {
+        // Negative multiples of 20 dB are exact decimal divisions.
+        // Resolve half-sample ties without quantizing the reciprocal.
+        if negative {
+            rounded = (magnitude ~sat+ ((this.exact_divisor - 1) / 2)) / this.exact_divisor
+            return 0 ~mod- (rounded.min(no_more_than: 32768) as base.u16)
+        }
+        rounded = (magnitude ~sat+ (this.exact_divisor / 2)) / this.exact_divisor
+        return rounded.min(no_more_than: 32767) as base.u16
+    }
+    // Clip without overflowing a Q57 product at large positive gains.
+    // Split the Q42 gain at bit 24. The 38-bit magnitude times its low
+    // limb fits in 62 bits. Bound the high-limb product before adding
+    // the carry and rounding bias.
+    magnitude = magnitude.min(no_more_than: 255 * (1 << 30))
+    if magnitude > this.max_unclipped_input {
+        if negative {
+            return 32768
+        }
+        return 32767
+    }
+    high = magnitude ~mod* this.gain_high
+    low = magnitude * this.gain_low
+    // Round half toward positive infinity, then saturate to S16.
+    if negative {
+        rounded = (high ~mod+ ((low + ((1 << 56) - 1)) >> 24)) >> 33
+        rounded = rounded.min(no_more_than: 32768)
+        return 0 ~mod- (rounded as base.u16)
+    }
+    rounded = (high ~mod+ ((low + (1 << 56)) >> 24)) >> 33
+    rounded = rounded.min(no_more_than: 32767)
+    return rounded as base.u16
+}
+
+// round(2^(2^-i) * 2^46), i = 1..44.
+pri const GAIN_EXP2_FACTORS : roarray[44] base.u64[..= 0x7FFF_FFFF_FFFF] = [
+        99_516432_383215, 83_683011_249884, 76_737659_663686, 73_484234_647076,
+        71_909619_029526, 71_135009_562114, 70_750839_499981, 70_559533_198067,
+        70_464074_115184, 70_416393_014179, 70_392564_564225, 70_380653_363191,
+        70_374698_518510, 70_371721_285111, 70_370232_715644, 70_369488_442718,
+        70_369116_309207, 70_368930_243189, 70_368837_210365, 70_368790_693999,
+        70_368767_435828, 70_368755_806745, 70_368749_992204, 70_368747_084934,
+        70_368745_631299, 70_368744_904482, 70_368744_541073, 70_368744_359368,
+        70_368744_268516, 70_368744_223090, 70_368744_200377, 70_368744_189021,
+        70_368744_183342, 70_368744_180503, 70_368744_179084, 70_368744_178374,
+        70_368744_178019, 70_368744_177841, 70_368744_177753, 70_368744_177708,
+        70_368744_177686, 70_368744_177675, 70_368744_177670, 70_368744_177667,
+]
+
+pri func celt_gain.gain_q42(bits: base.u16) base.u64 {
+    var magnitude : base.u32[..= 32768]
+    var log_gain  : base.u64
+    var exponent  : base.u64
+    var fraction  : base.u64
+    var mantissa  : base.u64[..= 0x7FFF_FFFF_FFFF]
+    var i         : base.u32[..= 44]
+    var shift     : base.u64
+    if args.bits >= 32768 {
+        magnitude = 65536 - (args.bits as base.u32)
+    } else {
+        magnitude = args.bits as base.u32
+    }
+    // log2(10) / (20 * 256), rounded in Q57. Keep the Q44 fraction.
+    log_gain = (((magnitude as base.u64) * 93_503963_314289) + (1 << 12)) >> 13
+    if args.bits >= 32768 {
+        log_gain = 0 ~mod- log_gain
+    }
+    exponent = (log_gain ~mod+ (32 << 44)) >> 44
+    fraction = log_gain & ((1 << 44) - 1)
+    mantissa = 1 << 46
+    while i < 44 {
+        if (fraction & ((1 as base.u64) << (43 - i))) <> 0 {
+            mantissa = this.multiply_q46(x: mantissa, y: GAIN_EXP2_FACTORS[i])
+        }
+        i += 1
+    }
+    if exponent >= 36 {
+        return mantissa ~mod<< ((exponent - 36) & 63)
+    }
+    shift = 36 - exponent
+    return (mantissa + ((1 as base.u64) << (shift - 1))) >> shift
+}
+
+pri func celt_gain.multiply_q46(x: base.u64[..= 0x7FFF_FFFF_FFFF],
+        y: base.u64[..= 0x7FFF_FFFF_FFFF]) base.u64[..= 0x7FFF_FFFF_FFFF] {
+    var x_high : base.u64
+    var x_low  : base.u64
+    var y_high : base.u64
+    var y_low  : base.u64
+    var middle : base.u64
+    var result : base.u64
+    // Split each Q46 mantissa in half to round its product in 64 bits.
+    x_high = args.x >> 23
+    x_low = args.x & 0x7F_FFFF
+    y_high = args.y >> 23
+    y_low = args.y & 0x7F_FFFF
+    middle = (x_high * y_low) + (x_low * y_high) + (((x_low * y_low) + (1 << 45)) >> 23)
+    result = (x_high * y_high) + (middle >> 23)
+    return result.min(no_more_than: 0x7FFF_FFFF_FFFF)
+}

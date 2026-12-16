@@ -1,0 +1,114 @@
+// Integer motion maps p to (16 * p + bias) or (4 * p + bias) at
+// 12 bits. Removing the identical offsets before blending reduces
+// the final prediction to
+// (p0 * weight + p1 * (64 - weight) + 32) >> 6. The average case is
+// exactly the rounded average instruction. No clipping is necessary.
+pri func inter_pair_reconstruction.blend_integer_x86_sse42!(src0: roslice base.u8, src1: roslice base.u8,
+        src_stride: base.u32[..= 131072], dst: slice base.u8, dst_stride: base.u32,
+        row_bytes: base.u32[..= 256], height: base.u32[..= 128],
+        shift: base.u32[..= 1], weight: base.u32[..= 64], twelve: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var mask : base.x86_m128i
+    var weights : base.x86_m128i
+    var round : base.x86_m128i
+    var pack : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var pixels : base.x86_m128i
+    var y : base.u32[..= 128]
+    var start : base.u64
+    var end : base.u64
+    var output : base.u64
+    var stop : base.u64
+    var left : roslice base.u8
+    var right : roslice base.u8
+    var dst : slice base.u8
+
+    mask = util.make_m128i_repeat_u16(a: 1023)
+    round = util.make_m128i_repeat_u16(a: 32)
+    pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+    weights = util.make_m128i_repeat_u32(a: args.weight | ((64 - args.weight) << 16))
+    if args.twelve {
+        // AV1 average and distance weights are divisible by four.
+        // Cancel this factor before each dot product: 16*4095+8=65528,
+        // so the narrow unsigned rounding below is still exact.
+        if (args.weight & 3) <> 0 {
+            return false
+        }
+        mask = util.make_m128i_repeat_u16(a: 4095)
+        weights = weights._mm_srli_epi16(imm8: 2)
+        round = util.make_m128i_repeat_u16(a: 8)
+    } else if args.shift == 0 {
+        weights = util.make_m128i_repeat_u16(a: (args.weight | ((64 - args.weight) << 8)) as base.u16)
+    }
+    while (y < 128) and (y < args.height) {
+        start = (y as base.u64) * (args.src_stride as base.u64)
+        end = start + (args.row_bytes as base.u64)
+        output = (y as base.u64) * (args.dst_stride as base.u64)
+        stop = output + (args.row_bytes as base.u64)
+        y += 1
+        if (start > end) or (end > args.src0.length()) or (end > args.src1.length()) or
+                (output > stop) or (stop > args.dst.length()) {
+            return false
+        }
+        // Long, equally weighted rows are common at all depths. Process
+        // four adjacent vectors per iteration and keep the weighted
+        // multiply and pack out of the average loop.
+        if (args.weight == 32) and ((args.row_bytes & 63) == 0) {
+            iterate (left = args.src0[start .. end], right = args.src1[start .. end],
+                    dst = args.dst[output .. stop])(length: 16, advance: 16, unroll: 4) {
+                a = util.make_m128i_slice128(a: left)
+                b = util.make_m128i_slice128(a: right)
+                if args.shift == 0 {
+                    pixels = a._mm_avg_epu8(b: b)
+                } else {
+                    a = a._mm_and_si128(b: mask)
+                    b = b._mm_and_si128(b: mask)
+                    pixels = a._mm_avg_epu16(b: b)
+                }
+                pixels.store_slice128!(a: dst)
+            }
+            continue
+        }
+        iterate (left = args.src0[start .. end], right = args.src1[start .. end],
+                dst = args.dst[output .. stop])(length: 16, advance: 16, unroll: 1) {
+            a = util.make_m128i_slice128(a: left)
+            b = util.make_m128i_slice128(a: right)
+            if args.shift == 0 {
+                if args.weight == 32 {
+                    pixels = a._mm_avg_epu8(b: b)
+                } else {
+                    // The weights sum to 64, so each product pair fits i16.
+                    lo = a._mm_unpacklo_epi8(b: b)._mm_maddubs_epi16(b: weights)
+                    hi = a._mm_unpackhi_epi8(b: b)._mm_maddubs_epi16(b: weights)
+                    lo = lo._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 6)
+                    hi = hi._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 6)
+                    pixels = lo._mm_packus_epi16(b: hi)
+                }
+            } else {
+                a = a._mm_and_si128(b: mask)
+                b = b._mm_and_si128(b: mask)
+                if args.weight == 32 {
+                    pixels = a._mm_avg_epu16(b: b)
+                } else {
+                    // At ten bits 64 * 1023 + 32 = 65504. Gather the low 16 bits of
+                    // each sum and then round and shift as unsigned words.
+                    lo = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: weights)
+                    hi = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: weights)
+                    pixels = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+                    if args.twelve {
+                        pixels = pixels._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 4)
+                    } else {
+                        pixels = pixels._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 6)
+                    }
+                }
+            }
+            pixels.store_slice128!(a: dst)
+        }
+    }
+    return true
+}

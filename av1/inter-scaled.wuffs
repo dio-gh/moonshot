@@ -1,0 +1,121 @@
+// AV1 7.11.3. A zero horizontal_scale selects the fast unscaled predictor.
+// Otherwise both Q14 scale factors come from luma dimensions, including
+// for chroma planes and the second predictor of a compound pair.
+pri func inter_decode_state.select_scale!(ref: base.u32[1 ..= 7]) {
+    if (this.scaled_refs & ((1 as base.u32) << args.ref)) <> 0 {
+        this.predictor.horizontal_scale = this.x_scales[args.ref - 1]
+        this.predictor.vertical_scale = this.y_scales[args.ref - 1]
+    } else {
+        this.predictor.horizontal_scale = 0
+    }
+}
+
+// Q10 positions are biased by 2^29 to preserve floor division and the
+// fractional phase on negative coordinates. Each output row advances by
+// at most two source rows. Retain the previous horizontal results in the
+// same eight-row ring used for ordinary translational predictions.
+pri func inter_predictor.convolve_scaled!(src: roslice base.u8, src_stride: base.u32,
+        src_x_q4: base.i32, src_y_q4: base.i32, max_x: base.u32[..= 65535], max_y: base.u32[..= 65535],
+        dst: slice base.u8, dst_stride: base.u32, width: base.u32[..= 128], height: base.u32[..= 128],
+        kernel_x: base.u32[..= 5], kernel_y: base.u32[..= 5], sample_shift: base.u32[..= 1],
+        dst_shift: base.u32[..= 1], compound: base.bool, compound_bias: base.u32[..= 24576],
+        sample_max: base.u32[..= 4095]) base.status {
+    var x : base.i64
+    var y : base.i64
+    var start_x : base.u32
+    var x_step : base.u32
+    var y_step : base.u32
+    var px : base.u32
+    var py : base.u32
+    var halo : base.u32[..= 7]
+    var first : base.u32
+    var next : base.u32
+    var last : base.u32
+    var row : base.u32[..= 128]
+    var col : base.u32[..= 128]
+    var src_y : base.u32[..= 65535]
+    var src_row : base.u64[..= 0xFFFF_FFFF_FFFF]
+    var prediction : base.i32
+    var sample : base.u32[..= 65535]
+    var status : base.status
+
+    x = args.src_x_q4 as base.i64
+    y = args.src_y_q4 as base.i64
+    if (this.horizontal_scale > 32768) or (this.vertical_scale > 32768) or
+            (x < -0x20_0000) or (x > 0x20_0000) or (y < -0x20_0000) or (y > 0x20_0000) {
+        return "#bad AV1 bitstream"
+    }
+    start_x = this.scaled_origin(x: x as base.i32, scale: this.horizontal_scale)
+    py = this.scaled_origin(x: y as base.i32, scale: this.vertical_scale)
+    x_step = (this.horizontal_scale + 8) >> 4
+    y_step = (this.vertical_scale + 8) >> 4
+    if (y_step <> 1024) or (((py >> 6) & 15) <> 0) {
+        halo = 7
+    }
+    while (row < 128) and (row < args.height) {
+        first = py >> 10
+        if halo <> 0 {
+            first ~sat-= 3
+        }
+        next = next.max(no_less_than: first)
+        last = first ~sat+ halo
+        while (next <= last) and (next < 0xFFFF_FFFF),
+                inv row < 128, {
+            src_y = this.clamp_coordinate(coordinate: (next as base.i64) - 0x8_0000, maximum: args.max_y)
+            src_row = (src_y as base.u64) * (args.src_stride as base.u64)
+            col = 0
+            px = start_x
+            while (col < 128) and (col < args.width),
+                    inv row < 128, {
+                this.horizontal[next & 7][col] = this.filter_horizontal(src: args.src, row: src_row,
+                        x: ((px >> 10) as base.i64) - 0x8_0000, max_x: args.max_x,
+                        sample_shift: args.sample_shift, kernel: args.kernel_x, phase: (px >> 6) & 15,
+                        sample_max: args.sample_max)
+                px ~mod+= x_step
+                col += 1
+            }
+            next ~sat+= 1
+        }
+        if (halo <> 0) and (((py >> 6) & 15) == 0) {
+            first ~sat+= 3
+        }
+        col = 0
+        while (col < 128) and (col < args.width),
+                inv row < 128, {
+            prediction = this.filter_vertical(column: col, first: first & 7,
+                    kernel: args.kernel_y, phase: (py >> 6) & 15, compound: args.compound,
+                    twelve: args.sample_max == 4095)
+            if args.compound {
+                sample = (this.signed_bits(value: prediction as base.i64) ~mod+ args.compound_bias) & 0xFFFF
+            } else {
+                sample = this.clip_sample(value: prediction, maximum: args.sample_max)
+            }
+            status = this.store_sample!(dst: args.dst,
+                    offset: ((row as base.u64) * (args.dst_stride as base.u64)) + ((col << args.dst_shift) as base.u64),
+                    sample_shift: args.dst_shift, sample: sample)
+            if not status.is_ok() {
+                return status
+            }
+            col += 1
+        }
+        py ~mod+= y_step
+        row += 1
+    }
+    return ok
+}
+
+// AV1 7.11.3. Round2Signed(baseX, 8) + 32, biased by 2^29
+// to retain the floor and fractional phase for negative coordinates.
+// At a negative half tie the rounding increment is 127 instead of 128.
+pri func inter_predictor.scaled_origin(x: base.i32[-0x20_0000 ..= 0x20_0000],
+        scale: base.u32[..= 32768]) base.u32 {
+    var origin : base.i64[-0x20_0000_0000 ..= 0x20_0000_0000]
+    var add : base.i64[0 ..= 128]
+
+    origin = (((args.x as base.i64) + 8) * (args.scale as base.i64)) - (8 << 14)
+    add = 128
+    if origin < 0 {
+        add = 127
+    }
+    return (((((origin + (0x20_0000_0000 as base.i64)) + add) as base.u64) >> 8) as base.u32) + 32
+}

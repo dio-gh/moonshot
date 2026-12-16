@@ -1,0 +1,508 @@
+// Stateful mono SILK packet decoding to raw coded-rate PCM. In-band LBRR
+// frames are consumed but only the current primary stream is synthesized.
+
+pub status "#unsupported SILK mono packet"
+pub status "#unsupported SILK CELT transition redundancy"
+pub status "#short SILK packet PCM buffer"
+
+pub struct silk_mono?(
+        rate           : base.u32[..= 16000],
+        samples        : base.u32[..= 1920],
+        excitation     : array[1280] base.u8,
+        native_pcm     : array[3842] base.u8,
+        resampler_rate : base.u32[..= 16000],
+        api_rate       : base.u32[..= 48000],
+        api_previous   : base.u16,
+) + (
+        packet    : packet,
+        prefix    : silk_prefix,
+        channel   : silk_channel,
+        resampler : silk_resampler,
+)
+
+// Decode one Opus SILK-only mono packet. Output is packed signed 16-bit
+// little-endian PCM at coded_sample_rate(). Continue on the same receiver
+// for consecutive packets in one stream. A transition with CELT redundancy
+// or a zero-byte concealment frame requires the combined Opus decoder.
+pub func silk_mono.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status    : base.status
+    var band      : base.u32
+    var rate      : base.u32[..= 16000]
+    var raw_total : base.u32
+    var total     : base.u32[..= 5760]
+    var per_frame : base.u32
+    var i         : base.u32
+    var count     : base.u32
+    var pcm_bytes : base.u64
+    var start     : base.u64
+    var end       : base.u64
+    var dst       : slice base.u8
+
+    this.samples = 0
+    status = this.packet.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.packet.mode() <> MODE_SILK) or (this.packet.channels() <> 1) {
+        return "#unsupported SILK mono packet"
+    }
+    band = this.packet.bandwidth()
+    if band == 4000 {
+        rate = 8000
+    } else if band == 6000 {
+        rate = 12000
+    } else if band == 8000 {
+        rate = 16000
+    } else {
+        return "#unsupported SILK mono packet"
+    }
+    per_frame = this.packet.samples_per_frame()
+    raw_total = this.packet.samples_per_packet()
+    if raw_total > 5760 {
+        return "#unsupported SILK mono packet"
+    }
+    total = raw_total
+    pcm_bytes = ((2 * (total as base.u64)) * (rate as base.u64)) / 48000
+    if pcm_bytes > args.dst.length() {
+        return "#short SILK packet PCM buffer"
+    }
+    this.rate = rate
+
+    count = this.packet.frame_count()
+    dst = args.dst
+    while (i < count) and (i < 48) {
+        start = this.packet.frame_offset(index: i)
+        end = start ~sat+ (this.packet.frame_length(index: i) as base.u64)
+        if (start >= end) or (end > args.src.length()) {
+            return "#unsupported SILK mono packet"
+        }
+        status = this.prefix.decode!(src: args.src[start .. end], samples: per_frame, bandwidth: band, channels: 1)
+        if not status.is_ok() {
+            return status
+        }
+        pcm_bytes = ((2 * (per_frame as base.u64)) * (rate as base.u64)) / 48000
+        if pcm_bytes > dst.length() {
+            return "#short SILK packet PCM buffer"
+        }
+        status = this.decode_element!(src: args.src[start .. end], dst: dst[.. pcm_bytes])
+        if not status.is_ok() {
+            return status
+        }
+        dst = dst[pcm_bytes ..]
+        i ~sat+= 1
+    }
+    this.samples = ((total * rate) / 48000)
+    return ok
+}
+
+pub func silk_mono.coded_sample_rate() base.u32 {
+    return this.rate
+}
+
+// Render consecutive mono SILK-only packets as packed S16LE at 48 kHz.
+// Use this entry point for every packet of a stream rendered at 48 kHz so
+// the resampler also receives all of the preceding samples.
+pub func silk_mono.decode_48k!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    status = this.decode_at_rate!(src: args.src, dst: args.dst, sample_rate: 48000)
+    return status
+}
+
+// Render consecutive mono SILK-only packets as packed S16LE at a fixed
+// Opus output rate. Keep a separate receiver for raw coded-rate decoding.
+pub func silk_mono.decode_at_rate!(src: roslice base.u8, dst: slice base.u8, sample_rate: base.u32) base.status {
+    var status      : base.status
+    var ms          : base.u32[..= 20]
+    var coded_bytes : base.u64[..= 3840]
+    var in_bytes    : base.u64[..= 640]
+    var out_bytes   : base.u64[..= 1920]
+    var position    : base.u64
+    var end         : base.u64
+    var dst         : slice base.u8
+    var first       : slice base.u8
+    var last        : roslice base.u8
+
+    if ((args.sample_rate <> 8000) and (args.sample_rate <> 12000) and (args.sample_rate <> 16000) and
+            (args.sample_rate <> 24000) and (args.sample_rate <> 48000)) or
+            ((this.api_rate <> 0) and (this.api_rate <> args.sample_rate)) {
+        return base."#bad argument"
+    }
+    this.api_rate = args.sample_rate.min(no_more_than: 48000)
+    status = this.decode!(src: args.src, dst: this.native_pcm[2 ..])
+    if not status.is_ok() {
+        return status
+    }
+    if this.resampler_rate <> this.rate {
+        status = this.resampler.configure_at_rate!(input_rate: this.rate, output_rate: this.api_rate)
+        if not status.is_ok() {
+            return status
+        }
+        this.resampler_rate = this.rate
+    }
+    if args.dst.length() < (2 * (this.pcm_samples_output() as base.u64)) {
+        return "#short SILK packet PCM buffer"
+    }
+
+    coded_bytes = 2 * (this.samples as base.u64)
+    // The mono SILK decoder API buffers one coded sample before resampling.
+    first = this.native_pcm[.. 2]
+    first.poke_u16le!(a: this.api_previous)
+    last = this.native_pcm[coded_bytes ..]
+    if last.length() < 2 {
+        return "#unsupported SILK mono packet"
+    }
+    this.api_previous = last.peek_u16le()
+    ms = 20
+    if this.packet.samples_per_frame() == 480 {
+        ms = 10
+    }
+    in_bytes = ((2 * (ms as base.u64)) * (this.rate as base.u64)) / 1000
+    out_bytes = ((2 * (ms as base.u64)) * (this.api_rate as base.u64)) / 1000
+    if in_bytes == 0 {
+        return "#unsupported SILK mono packet"
+    }
+    dst = args.dst
+    while (position < coded_bytes) and (position < 3840) {
+        end = position + in_bytes
+        if (position >= end) or (end > 3840) or (end > coded_bytes) {
+            return "#unsupported SILK mono packet"
+        }
+        if out_bytes > dst.length() {
+            return "#short SILK packet PCM buffer"
+        }
+        status = this.resampler.process!(src: this.native_pcm[position .. end], dst: dst[.. out_bytes])
+        if not status.is_ok() {
+            return status
+        }
+        position = end
+        dst = dst[out_bytes ..]
+    }
+    return ok
+}
+
+pub func silk_mono.pcm_samples() base.u32 {
+    return this.samples
+}
+
+pub func silk_mono.pcm_samples_48k() base.u32 {
+    return this.packet.samples_per_packet()
+}
+
+pub func silk_mono.pcm_samples_output() base.u32 {
+    return (((this.pcm_samples_48k() as base.u64) * (this.api_rate as base.u64)) / 48000) as base.u32
+}
+
+pub func silk_mono.final_range() base.u32 {
+    return this.prefix.final_range()
+}
+
+pri func silk_mono.decode_element!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status    : base.status
+    var dst       : slice base.u8
+    var frame     : base.u32
+    var count     : base.u32[..= 3]
+    var pcm_bytes : base.u64
+
+    dst = args.dst
+    count = this.prefix.frames
+    pcm_bytes = (((this.prefix.fs_khz * this.prefix.subframes) as base.u64) * 10)
+    while (frame < count) and (frame < 3) {
+        status = this.prefix.decode_primary_frame!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if pcm_bytes > dst.length() {
+            return "#short SILK packet PCM buffer"
+        }
+        status = this.synthesize!(dst: dst[.. pcm_bytes], conditional: frame <> 0)
+        if not status.is_ok() {
+            return status
+        }
+        dst = dst[pcm_bytes ..]
+        frame ~sat+= 1
+    }
+    // The SILK-only Opus frame uses its remaining entropy budget to signal
+    // trailing CELT transition data. This stage decodes only steady SILK.
+    if ((this.prefix.tell() as base.u64) + 17) <= (8 * this.prefix.frame_bytes) {
+        return "#unsupported SILK CELT transition redundancy"
+    }
+    return ok
+}
+
+pri func silk_mono.synthesize!(dst: slice base.u8, conditional: base.bool) base.status {
+    var status       : base.status
+    var indices      : array[17] base.i32
+    var gain_indices : array[4] base.u8
+    var lags         : array[4] base.u32
+    var taps         : array[20] base.i32
+    var bytes        : base.u64[..= 1280]
+
+    this.prefix.channel_parameters!(indices: indices[..] as ptr array[17] base.i32,
+            gain_indices: gain_indices[..] as ptr array[4] base.u8,
+            lags: lags[..] as ptr array[4] base.u32, taps: taps[..] as ptr array[20] base.i32)
+    bytes = 4 * (this.prefix.pulse_length as base.u64)
+    status = this.prefix.excitation_q14!(dst: this.excitation[.. bytes])
+    if not status.is_ok() {
+        return status
+    }
+    status = this.channel.synthesize!(dst: args.dst, excitation: this.excitation[.. bytes],
+            rate_khz: this.prefix.fs_khz, subframes: this.prefix.subframes, order: this.prefix.lpc_order,
+            interpolation_q2: this.prefix.nlsf_interp, indices: indices[..] as ptr array[17] base.i32,
+            gain_indices: gain_indices[.. this.prefix.subframes],
+            lags: lags[..] as ptr array[4] base.u32, taps: taps[..] as ptr array[20] base.i32,
+            scale_q14: this.prefix.ltp_scale_q14(), signal_type: this.prefix.signal, conditional: args.conditional)
+    return status
+}
+
+pri func silk_prefix.channel_parameters!(indices: ptr array[17] base.i32,
+        gain_indices: ptr array[4] base.u8, lags: ptr array[4] base.u32, taps: ptr array[20] base.i32) {
+    var i     : base.u32
+    var j     : base.u32
+    var start : base.u32[..= 15]
+    var lag   : base.i32
+    while (i <= this.lpc_order) and (i < 17) {
+        args.indices[i] = this.nlsf_index(index: i)
+        i += 1
+    }
+    i = 0
+    while (i < this.subframes) and (i < 4) {
+        args.gain_indices[i] = this.gain[i] as base.u8
+        if this.signal == 2 {
+            lag = this.pitch_lag_samples(subframe: i)
+            if lag > -1 {
+                args.lags[i] = lag as base.u32
+            }
+            start = 5 * i
+            j = 0
+            while j < 5 {
+                args.taps[start + j] = this.ltp_tap_q14(subframe: i, tap: j)
+                j += 1
+            }
+        }
+        i ~sat+= 1
+    }
+}
+
+// Per-channel gain, NLSF and prediction history shared by mono and stereo.
+
+pub struct silk_channel?(
+        rate_khz      : base.u32[..= 16],
+        previous_gain : base.u32[..= 63],
+        previous_nlsf : array[16] base.u32[..= 32767],
+        first_frame   : base.bool,
+) + (
+        nlsf : silk_nlsf,
+        lpc  : silk_lpc,
+        gain : silk_gain,
+        core : silk_core,
+        plc  : silk_plc,
+        cng  : silk_cng,
+)
+
+// Concealment and stereo side resets retain the previous synthesis gain.
+pri func silk_channel.reset_prediction!() {
+    this.first_frame = true
+    this.rate_khz = 0
+    this.previous_gain = 10
+    this.core.rate_khz = 0
+    this.plc.rate = 0
+    this.plc.losses = 0
+    this.plc.pitch_gain = 0
+    this.plc.seed = 0
+    this.plc.random_q14 = 0
+    this.plc.glued_loss = false
+    this.cng.rate_khz = 0
+}
+
+// A skipped side channel retains its PLC loss count and comfort-noise
+// model. The first newly coded side frame starts with cleared predictors.
+pri func silk_channel.reset_side_prediction!() {
+    this.first_frame = true
+    this.previous_gain = 10
+    this.core.rate_khz = 0
+    this.plc.voiced = false
+}
+
+// The coded sampling frequency is established before checking which
+// channels have LBRR, so missing channels inherit the new rate as well.
+pri func silk_channel.set_rate!(rate_khz: base.u32[..= 16], subframes: base.u32[..= 4]) {
+    if this.rate_khz == args.rate_khz {
+        return nothing
+    }
+    this.rate_khz = args.rate_khz
+    this.first_frame = true
+    this.previous_gain = 10
+    this.core.set_rate!(rate: args.rate_khz)
+    this.plc.set_rate!(rate: args.rate_khz, length: 5 * args.rate_khz * args.subframes)
+}
+
+pri func silk_channel.synthesize!(dst: slice base.u8, excitation: roslice base.u8,
+        rate_khz: base.u32[..= 16], subframes: base.u32[..= 4], order: base.u32[..= 16],
+        interpolation_q2: base.u32[..= 4], indices: ptr array[17] base.i32,
+        gain_indices: roslice base.u8, lags: ptr array[4] base.u32,
+        taps: ptr array[20] base.i32, scale_q14: base.u32, signal_type: base.u32[..= 2],
+        conditional: base.bool) base.status {
+    var status       : base.status
+    var nlsf_q15     : array[16] base.i32
+    var lpc_early    : array[16] base.i32
+    var lpc_late     : array[16] base.i32
+    var gains        : array[4] base.u32
+    var interpolate  : base.bool
+    var i            : base.u32
+    var interpolated : base.u32
+    var recovery_lag : base.u32[..= 288]
+    var bytes        : base.u64[..= 640]
+
+    this.set_rate!(rate_khz: args.rate_khz, subframes: args.subframes)
+    status = this.nlsf.decode!(indices: args.indices, order: args.order)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while (i < args.order) and (i < 16) {
+        nlsf_q15[i] = this.nlsf.values[i] as base.i32
+        i += 1
+    }
+    status = this.lpc.decode!(src: nlsf_q15[..] as ptr array[16] base.i32, order: args.order)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    interpolate = (not this.first_frame) and (args.interpolation_q2 < 4)
+    while (i < args.order) and (i < 16) {
+        lpc_late[i] = this.lpc.q12(index: i)
+        lpc_early[i] = lpc_late[i]
+        if interpolate {
+            interpolated = this.nlsf.interpolated_q15(index: i,
+                    previous: this.previous_nlsf[i], weight_q2: args.interpolation_q2)
+            nlsf_q15[i] = interpolated.min(no_more_than: 32767) as base.i32
+        }
+        i += 1
+    }
+    if interpolate {
+        status = this.lpc.decode!(src: nlsf_q15[..] as ptr array[16] base.i32, order: args.order)
+        if not status.is_ok() {
+            return status
+        }
+        i = 0
+        while (i < args.order) and (i < 16) {
+            lpc_early[i] = this.lpc.q12(index: i)
+            i += 1
+        }
+    }
+    if this.plc.loss_count() <> 0 {
+        this.plc.bandwidth_expand!(coefficients: lpc_early[..] as ptr array[16] base.i32, order: args.order, initial: 63570)
+        this.plc.bandwidth_expand!(coefficients: lpc_late[..] as ptr array[16] base.i32, order: args.order, initial: 63570)
+        if this.plc.voiced {
+            recovery_lag = (this.plc.pitch_q8 + 128) >> 8
+        }
+    }
+    status = this.gain.decode!(indices: args.gain_indices,
+            previous_index: this.previous_gain, conditional: args.conditional)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while (i < args.subframes) and (i < 4) {
+        gains[i] = this.gain.gain_q16(subframe: i)
+        i += 1
+    }
+    if args.signal_type == 2 {
+        status = this.core.decode_voiced!(src: args.excitation, dst: args.dst,
+                lpc_early: lpc_early[..] as ptr array[16] base.i32, lpc_late: lpc_late[..] as ptr array[16] base.i32,
+                gains: gains[..] as ptr array[4] base.u32, rate_khz: args.rate_khz, subframes: args.subframes,
+                lags: args.lags, taps: args.taps,
+                scale_q14: args.scale_q14, interpolated: interpolate)
+    } else {
+        status = this.core.decode_frame!(src: args.excitation, dst: args.dst,
+                lpc_early: lpc_early[..] as ptr array[16] base.i32, lpc_late: lpc_late[..] as ptr array[16] base.i32,
+                gains: gains[..] as ptr array[4] base.u32, rate_khz: args.rate_khz, subframes: args.subframes,
+                lags: nullptr, taps: nullptr, scale_q14: 0, interpolated: interpolate, recovery_lag: recovery_lag)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.plc.accept_good!(excitation: args.excitation, lpc: lpc_late[..] as ptr array[16] base.i32,
+            gains: gains[..] as ptr array[4] base.u32, lags: args.lags, taps: args.taps, rate_khz: args.rate_khz,
+            subframes: args.subframes, scale_q14: args.scale_q14, voiced: args.signal_type == 2)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while (i < args.order) and (i < 16) {
+        nlsf_q15[i] = this.nlsf.values[i] as base.i32
+        i += 1
+    }
+    status = this.cng.accept_good!(excitation: args.excitation, nlsf: nlsf_q15[..] as ptr array[16] base.i32,
+            gains: gains[..] as ptr array[4] base.u32, rate_khz: args.rate_khz, subframes: args.subframes,
+            inactive: args.signal_type == 0)
+    if not status.is_ok() {
+        return status
+    }
+    bytes = (10 * (args.rate_khz as base.u64)) * (args.subframes as base.u64)
+    if bytes > args.dst.length() {
+        return "#short SILK packet PCM buffer"
+    }
+    status = this.plc.glue!(pcm: args.dst[.. bytes], concealed: false)
+    if not status.is_ok() {
+        return status
+    }
+    this.first_frame = false
+    this.previous_gain = this.gain.parsed_last
+    i = 0
+    while (i < args.order) and (i < 16) {
+        this.previous_nlsf[i] = this.nlsf.values[i]
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_channel.conceal!(dst: slice base.u8, subframes: base.u32[..= 4]) base.status {
+    var status : base.status
+    var bytes  : base.u64[..= 640]
+    var count  : base.u32[..= 320]
+    var memory : base.u32[..= 320]
+    var retain : base.u32[..= 320]
+    var i      : base.u32
+    var index  : base.u32
+    var input  : roslice base.u8
+    var output : slice base.u8
+    var sample : base.i32
+    count = 5 * this.rate_khz * args.subframes
+    memory = 20 * this.rate_khz
+    bytes = 2 * (count as base.u64)
+    if (count == 0) or (bytes > args.dst.length()) or (count > memory) {
+        return "#invalid SILK loss predictor input"
+    }
+    output = args.dst[.. bytes]
+    this.core.set_rate!(rate: this.rate_khz)
+    if this.first_frame {
+        this.plc.clear_lpc!()
+    }
+    status = this.plc.conceal!(dst: output, pcm_history: this.core.pcm_history[..] as ptr array[640] base.i32[-32768 ..= 32767],
+            lpc_history: this.core.history[..] as ptr array[96] base.i32, subframes: args.subframes)
+    if not status.is_ok() {
+        return status
+    }
+    retain = memory ~sat- count
+    while (i < retain) and (i < 320) {
+        this.core.pcm_history[i] = this.core.pcm_history[i + count]
+        i += 1
+    }
+    input = output
+    i = 0
+    while (i < count) and (i < 320) and (input.length() >= 2) {
+        index = retain + i
+        sample = this.plc.signed16(value: input.peek_u16le() as base.i32)
+        this.core.pcm_history[index] = this.plc.saturate16(value: sample as base.i64)
+        input = input[2 ..]
+        i += 1
+    }
+    status = this.cng.mix_loss!(pcm: output, rate_khz: this.rate_khz,
+            plc_random_scale_q14: this.plc.random_scale_q14(), plc_previous_gain_q16: this.plc.previous_gain_q16())
+    if not status.is_ok() {
+        return status
+    }
+    status = this.plc.glue!(pcm: output, concealed: true)
+    return status
+}

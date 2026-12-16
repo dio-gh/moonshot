@@ -1,0 +1,591 @@
+// Self-guided loop restoration, AV1 §§7.17.2–3 and 7.17.6.
+
+// The box filter's variance multiplier for each of the 16 presets,
+// rounded from 2^20 / (sample_count^2 * epsilon). Zero disables a pass.
+pri const SGR_VARIANCE_MULTIPLIER : roarray[16] roarray[2] base.u32[..= 3236] = [
+    [140, 3236], [112, 2158], [93, 1618], [80, 1438],
+    [70, 1295], [58, 1177], [47, 1079], [37, 996],
+    [30, 925], [25, 863], [0, 2589], [0, 1618],
+    [0, 1177], [0, 925], [56, 0], [22, 0],
+]
+
+// round(256*z/(z+1)) with the specified z=0 and z=255 endpoints.
+pri const SGR_A : roarray[256] base.u32[1 ..= 256] = [
+    1, 128, 171, 192, 205, 213, 219, 224, 228, 230, 233, 235, 236, 238, 239, 240,
+    241, 242, 243, 243, 244, 244, 245, 245, 246, 246, 247, 247, 247, 247, 248, 248,
+    248, 248, 249, 249, 249, 249, 249, 250, 250, 250, 250, 250, 250, 250, 251, 251,
+    251, 251, 251, 251, 251, 251, 251, 251, 252, 252, 252, 252, 252, 252, 252, 252,
+    252, 252, 252, 252, 252, 252, 252, 252, 252, 253, 253, 253, 253, 253, 253, 253,
+    253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253,
+    253, 253, 253, 253, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
+    254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 256,
+]
+
+pub struct sgr_filter?(
+    kernels_chosen : base.bool,
+) + (
+    source : restoration_source,
+    // Horizontal sums use four rows for the 3-wide box followed by
+    // eight rows for the 5-wide box. For each of A and B, slots
+    // 0 and 1 hold radius-two rows, 2 and 3 hold radius-one middle rows,
+    // and 4 through 7 hold radius-one top and bottom rows.
+    // The stride rounds up to full groups of eight 32-bit lanes.
+    sums : array[12] array[72] base.u32,
+    squares : array[12] array[72] base.u32,
+    coefficients : array[2] array[8] array[72] base.u32,
+)
+
+// Restore a rectangle within one processing stripe. The source planes
+// describe the same samples before and after CDEF. Keep both sources
+// unchanged and disjoint from dst. Strides are in bytes and dimensions
+// are in samples. Ten- and twelve-bit samples are little endian.
+pub func sgr_filter.rectangle!(deblocked: roslice base.u8, cdef: roslice base.u8,
+        dst: slice base.u8, width: base.u32, height: base.u32, src_stride: base.u32,
+        dst_stride: base.u32, x: base.u32, y: base.u32, rect_width: base.u32,
+        rect_height: base.u32, subsampling_y: base.u32, bit_depth: base.u32,
+        preset: base.u32, xqd0: base.i32, xqd1: base.i32) base.status {
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var byte_shift : base.u32[..= 1]
+    var coeff_shift : base.u32[..= 4]
+    var stripe_log : base.u32[..= 6]
+    var stripe_offset : base.u32[..= 8]
+    var stripe_origin : base.u32
+    var stripe_top : base.u32
+    var stripe_end : base.u32
+    var phase : base.u32[..= 1]
+    var max_x : base.u32[..= 65535]
+    var max_y : base.u32[..= 65535]
+    var row_bytes : base.u32[..= 131072]
+    var size : base.u64
+    var s0 : base.u32[..= 3236]
+    var s1 : base.u32[..= 3236]
+    var row : base.u32[..= 64]
+    var qd0 : base.u32
+    var qd1 : base.u32
+    var xq0 : base.i32[-96 ..= 31]
+    var xq1 : base.i32[0 ..= 256]
+    var xqc : base.i32[-2544 ..= 3584]
+    var maximum : base.u32[..= 4095]
+    var index : base.u64
+    var i : base.u32[..= 70]
+    var k : base.u32[..= 65]
+    var buffer : array[128] base.u8
+
+    // Validate the signed syntax values relative to their respective minima.
+    qd0 = (((args.xqd0 as base.i64) + 0x8000_0000) as base.u32) ~mod- 0x7FFF_FFA0
+    qd1 = (((args.xqd1 as base.i64) + 0x8000_0000) as base.u32) ~mod- 0x7FFF_FFE0
+    if (args.width == 0) or (args.width > 65536) or (args.height == 0) or
+            (args.height > 65536) or (args.rect_width == 0) or (args.rect_width > 64) or
+            (args.rect_height == 0) or (args.rect_height > 64) or
+            (args.rect_width > (args.width ~sat- args.x)) or
+            (args.rect_height > (args.height ~sat- args.y)) or (args.subsampling_y > 1) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) or (args.preset > 15) or
+            (qd0 > 127) or (qd1 > 127) {
+        return base."#bad argument"
+    }
+    width = args.rect_width.min(no_more_than: 64)
+    height = args.rect_height.min(no_more_than: 64)
+    if args.bit_depth > 8 {
+        byte_shift = 1
+        coeff_shift = 2
+        if args.bit_depth == 12 {
+            coeff_shift = 4
+        }
+    }
+    stripe_log = 6 ~sat- args.subsampling_y
+    stripe_offset = (8 as base.u32) >> (args.subsampling_y & 1)
+    stripe_origin = (((args.y.min(no_more_than: 65535) + stripe_offset) >> stripe_log) << stripe_log)
+    stripe_top = stripe_origin ~sat- stripe_offset
+    stripe_end = (stripe_origin ~sat+ ((1 as base.u32) << stripe_log)) ~sat- stripe_offset
+    if height > (stripe_end ~sat- args.y) {
+        return base."#bad argument"
+    }
+    phase = (args.y ~sat- stripe_top) & 1
+    max_x = args.width.min(no_more_than: 65536) ~sat- 1
+    max_y = args.height.min(no_more_than: 65536) ~sat- 1
+    row_bytes = (max_x + 1) << byte_shift
+    if (args.src_stride < row_bytes) or (args.dst_stride < row_bytes) {
+        return base."#bad argument"
+    }
+    size = ((max_y as base.u64) * (args.src_stride as base.u64)) + (row_bytes as base.u64)
+    if (this.source.deblocked_length(max_y: max_y, stride: args.src_stride, full: size) > args.deblocked.length()) or
+            (size > args.cdef.length()) {
+        return "#short AV1 restoration input"
+    }
+    size = ((max_y as base.u64) * (args.dst_stride as base.u64)) + (row_bytes as base.u64)
+    if size > args.dst.length() {
+        return "#short AV1 restoration output"
+    }
+
+    this.source.twelve = args.bit_depth == 12
+    this.source.gather!(deblocked: args.deblocked, cdef: args.cdef, stride: args.src_stride,
+            x: args.x, y: args.y, width: width, height: height, max_x: max_x, max_y: max_y,
+            stripe_top: stripe_top, stripe_end: stripe_end, byte_shift: byte_shift)
+    if not this.kernels_chosen {
+        choose horizontal = [horizontal_x86_avx2]
+        choose box_row = [box_row_x86_avx2]
+        choose project_row = [project_row_x86_avx2]
+        this.kernels_chosen = true
+    }
+    s0 = SGR_VARIANCE_MULTIPLIER[args.preset & 15][0]
+    s1 = SGR_VARIANCE_MULTIPLIER[args.preset & 15][1]
+    if s0 <> 0 {
+        xq0 = ((qd0 & 127) as base.i32) - (96 as base.i32)
+    }
+    if s1 <> 0 {
+        xq1 = ((160 as base.i32) - xq0) - ((qd1 & 127) as base.i32)
+    }
+    // Factor the center term out of both projections. A disabled pass
+    // has a zero projection weight and needs no coefficients.
+    xqc = (((128 as base.i32) - xq0) - xq1) * (16 as base.i32)
+    maximum = ((256 as base.u32) << coeff_shift) - 1
+    // The horizontal sums for input row i complete the boxes
+    // for coefficient row i-4. The three coefficient rows ending there
+    // suffice for output row i-6. Radius two uses only every other row.
+    while (i < 70) and (i < (height + 6)) {
+        this.horizontal!(width: width, row: i, first: xq0 <> 0)
+        if i >= 4 {
+            k = i - 4
+            if (xq0 <> 0) and (((k + phase) & 1) == 0) {
+                this.box_row!(width: width, row: k, slot: (k >> 1) & 1, radius: 2, multiplier: s0,
+                        coeff_shift: coeff_shift)
+            }
+            if xq1 <> 0 {
+                this.box_row!(width: width, row: k, slot: (k & 3) + 4, radius: 1, multiplier: s1,
+                        coeff_shift: coeff_shift)
+            }
+        }
+        if i >= 6 {
+            row = i - 6
+            this.project_row!(dst: buffer[..] as ptr array[128] base.u8, width: width, row: row,
+                    byte_shift: byte_shift, maximum: maximum, odd: ((row + phase) & 1) <> 0,
+                    xq0: xq0, xq1: xq1, xqc: xqc)
+            index = (((args.y.min(no_more_than: 65535) + row) as base.u64) * (args.dst_stride as base.u64)) +
+                    ((args.x.min(no_more_than: 65535) as base.u64) << byte_shift)
+            if index <= args.dst.length() {
+                args.dst[index ..].copy_from_slice!(s: buffer[.. width << byte_shift])
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+// The latest coefficient row is row+2. The radius-two pass needs
+// either rows row and row+2, or only row+1. As only one parity is
+// computed, two slots suffice. For radius one, the middle stencil of
+// row+1 is used only now. Its slot can be overwritten next time.
+pri func sgr_filter.weighted_coeff(row: base.u32[..= 63], col: base.u32[..= 63],
+        first: base.bool, odd: base.bool, plane: base.u32[..= 1]) base.u32 {
+    var top : base.u32[..= 7]
+    var middle : base.u32[..= 7]
+    var bottom : base.u32[..= 7]
+
+    if args.first {
+        if args.odd {
+            return this.coefficients[args.plane][((args.row + 1) >> 1) & 1][args.col]
+        }
+        top = (args.row >> 1) & 1
+        bottom = ((args.row + 2) >> 1) & 1
+        return this.coefficients[args.plane][top][args.col] ~mod+ this.coefficients[args.plane][bottom][args.col]
+    }
+    top = 4 + (args.row & 3)
+    bottom = 4 + ((args.row + 2) & 3)
+    middle = 2 + ((args.row + 1) & 1)
+    return (this.coefficients[args.plane][top][args.col] ~mod+ this.coefficients[args.plane][bottom][args.col]) ~mod+
+            this.coefficients[args.plane][middle][args.col]
+}
+
+pri func sgr_filter.filtered_sample(row: base.u32[..= 63], col: base.u32[..= 63],
+        first: base.bool, odd: base.bool) base.u32[..= 131071] {
+    var center : base.u32
+    var a : base.u32
+    var b : base.u32
+    var value : base.u32
+    var shift : base.u32[..= 9]
+
+    shift = 9
+    if args.first and args.odd {
+        shift = 8
+    }
+    center = this.source.pixels[args.row + 3][args.col + 3] as base.u32
+    a = this.weighted_coeff(row: args.row, col: args.col, first: args.first, odd: args.odd, plane: 0)
+    b = this.weighted_coeff(row: args.row, col: args.col, first: args.first, odd: args.odd, plane: 1)
+    // The rounded 5x5 reciprocal can raise a 4095 input towards
+    // 4099. A*center+B <= 256*4099, but after applying weights
+    // of 16 or 32 the rounded Q4 result can need a 17th bit.
+    value = (a ~mod* center) ~mod+ b
+    value = (value ~mod+ ((1 as base.u32) << (shift ~sat- 1))) >> shift
+    return value & 131071
+}
+
+pri func sgr_filter.horizontal!(width: base.u32[..= 64], row: base.u32[..= 69], first: base.bool),
+        choosy,
+{
+    this.horizontal_row!(width: args.width, row: args.row, first: args.first)
+}
+
+pri func sgr_filter.horizontal_x86_avx2!(width: base.u32[..= 64], row: base.u32[..= 69], first: base.bool),
+        choose cpu_arch >= x86_avx2,
+{
+    this.horizontal_row!(width: args.width, row: args.row, first: args.first)
+}
+
+// Each column computes its sums independently. Extending the 3-wide
+// sums in a second loop lets both loops vectorize on AVX2.
+pri func sgr_filter.horizontal_row!(width: base.u32[..= 64], row: base.u32[..= 69], first: base.bool) {
+    var j : base.u32[..= 66]
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var c : base.u32[..= 65535]
+    var d : base.u32[..= 65535]
+    var e : base.u32[..= 65535]
+    var row_sum : base.u32
+    var energy : base.u32
+
+    while (j < 66) and (j < (args.width + 2)) {
+        b = this.source.pixels[args.row][j + 1] as base.u32
+        c = this.source.pixels[args.row][j + 2] as base.u32
+        d = this.source.pixels[args.row][j + 3] as base.u32
+        row_sum = b + c + d
+        energy = ((b * b) ~mod+ (c * c)) ~mod+ (d * d)
+        this.sums[args.row & 3][j] = row_sum
+        this.squares[args.row & 3][j] = energy
+        j += 1
+    }
+    if args.first {
+        j = 0
+        while (j < 66) and (j < (args.width + 2)) {
+            row_sum = this.sums[args.row & 3][j]
+            energy = this.squares[args.row & 3][j]
+            a = this.source.pixels[args.row][j] as base.u32
+            e = this.source.pixels[args.row][j + 4] as base.u32
+            this.sums[4 + (args.row & 7)][j] = row_sum ~mod+ (a + e)
+            this.squares[4 + (args.row & 7)][j] = ((a * a) ~mod+ (e * e)) ~mod+ energy
+            j += 1
+        }
+    }
+}
+
+// Keep the radius-specific loops in each dispatch target. Factoring
+// them out can prevent vectorization in the AVX2 variant. The first
+// coefficient row doubles as scratch until its lookup values are ready.
+pri func sgr_filter.box_row!(width: base.u32[..= 64], row: base.u32[..= 65], slot: base.u32[..= 7],
+        radius: base.u32[..= 2], multiplier: base.u32[..= 3236], coeff_shift: base.u32[..= 4]),
+        choosy,
+{
+    var col : base.u32[..= 66]
+
+    if args.radius == 2 {
+        while (col < 66) and (col < (args.width + 2)) {
+            this.coefficients[0][args.slot][col] = this.box_stats(row: args.row, col: col, radius: 2,
+                    count: 25, multiplier: args.multiplier, coeff_shift: args.coeff_shift)
+            col += 1
+        }
+    } else {
+        while (col < 66) and (col < (args.width + 2)) {
+            this.coefficients[0][args.slot][col] = this.box_stats(row: args.row, col: col, radius: 1,
+                    count: 9, multiplier: args.multiplier, coeff_shift: args.coeff_shift)
+            col += 1
+        }
+    }
+    this.box_coefficients!(width: args.width, slot: args.slot)
+    this.stencil!(width: args.width, plane: 0, slot: args.slot, radius: args.radius)
+    this.stencil!(width: args.width, plane: 1, slot: args.slot, radius: args.radius)
+}
+
+// Separate the table lookup from the arithmetic so Clang can vectorize
+// the first loop when the CPU supports AVX2.
+pri func sgr_filter.box_row_x86_avx2!(width: base.u32[..= 64], row: base.u32[..= 65], slot: base.u32[..= 7],
+        radius: base.u32[..= 2], multiplier: base.u32[..= 3236], coeff_shift: base.u32[..= 4]),
+        choose cpu_arch >= x86_avx2,
+{
+    var col : base.u32[..= 66]
+
+    if args.radius == 2 {
+        while (col < 66) and (col < (args.width + 2)) {
+            this.coefficients[0][args.slot][col] = this.box_stats(row: args.row, col: col, radius: 2,
+                    count: 25, multiplier: args.multiplier, coeff_shift: args.coeff_shift)
+            col += 1
+        }
+    } else {
+        while (col < 66) and (col < (args.width + 2)) {
+            this.coefficients[0][args.slot][col] = this.box_stats(row: args.row, col: col, radius: 1,
+                    count: 9, multiplier: args.multiplier, coeff_shift: args.coeff_shift)
+            col += 1
+        }
+    }
+    this.box_coefficients!(width: args.width, slot: args.slot)
+    this.stencil!(width: args.width, plane: 0, slot: args.slot, radius: args.radius)
+    this.stencil!(width: args.width, plane: 1, slot: args.slot, radius: args.radius)
+}
+
+pri func sgr_filter.box_coefficients!(width: base.u32[..= 64], slot: base.u32[..= 7]) {
+    var col : base.u32[..= 66]
+    var stats : base.u32
+    var a : base.u32[..= 256]
+    var reciprocal : base.u32[..= 455]
+
+    // Slots 0 and 1 belong to the radius-two pass. With A >= 1,
+    // 255*4095*max(25*164,9*455) + 2048 fits in an unsigned word.
+    reciprocal = 455
+    if args.slot < 2 {
+        reciprocal = 164
+    }
+    while (col < 66) and (col < (args.width + 2)) {
+        stats = this.coefficients[0][args.slot][col]
+        a = SGR_A[stats & 255]
+        this.coefficients[0][args.slot][col] = a
+        this.coefficients[1][args.slot][col] = ((((256 - a) * (stats >> 8)) ~mod* reciprocal) ~mod+ 2048) >> 12
+        col += 1
+    }
+}
+
+// Apply the horizontal part of the output stencil once to each
+// coefficient row. For radius two the weights are (5,6,5). For radius
+// one use (3,4,3) on the top and bottom rows and (4,4,4) in the middle.
+// Each iteration reads col through col+2 before overwriting col. The
+// extra middle-row destination is disjoint from the outer-row ring.
+pri func sgr_filter.stencil!(width: base.u32[..= 64], plane: base.u32[..= 1],
+        slot: base.u32[..= 7], radius: base.u32[..= 2]) {
+    var col : base.u32[..= 64]
+    var center : base.u32
+    var total : base.u32
+    var outer : base.u32[..= 7]
+    var inner : base.u32[..= 3]
+
+    outer = 4 + (args.slot & 3)
+    inner = 2 + (args.slot & 1)
+    if args.radius == 2 {
+        while (col < 64) and (col < args.width) {
+            center = this.coefficients[args.plane][args.slot][col + 1]
+            total = (this.coefficients[args.plane][args.slot][col] ~mod+ center) ~mod+
+                    this.coefficients[args.plane][args.slot][col + 2]
+            this.coefficients[args.plane][args.slot][col] = (total ~mod* 5) ~mod+ center
+            col += 1
+        }
+    } else {
+        while (col < 64) and (col < args.width) {
+            center = this.coefficients[args.plane][outer][col + 1]
+            total = (this.coefficients[args.plane][outer][col] ~mod+ center) ~mod+
+                    this.coefficients[args.plane][outer][col + 2]
+            this.coefficients[args.plane][outer][col] = (total ~mod* 3) ~mod+ center
+            this.coefficients[args.plane][inner][col] = total ~mod* 4
+            col += 1
+        }
+    }
+}
+
+pri func sgr_filter.box_stats(row: base.u32[..= 65], col: base.u32[..= 65],
+        radius: base.u32[..= 2], count: base.u32[..= 25],
+        multiplier: base.u32[..= 3236], coeff_shift: base.u32[..= 4]) base.u32 {
+    var energy : base.u32
+    var y1 : base.u32[..= 11]
+    var y2 : base.u32[..= 11]
+    var y3 : base.u32[..= 11]
+    var offset : base.u32[..= 4]
+    var mask : base.u32[..= 7]
+    var total : base.u32
+    var normalized_sum : base.u32[..= 8191]
+    var normalized_square : base.u32[..= 0x1F_FFFF]
+    var variance : base.u32
+    var scaled : base.u32
+
+    mask = 3
+    if args.radius == 2 {
+        mask = 7
+        offset = 4
+    }
+    y1 = offset + ((args.row + 1) & mask)
+    y2 = offset + ((args.row + 2) & mask)
+    y3 = offset + ((args.row + 3) & mask)
+    total = (this.sums[y1][args.col] ~mod+ this.sums[y2][args.col]) ~mod+ this.sums[y3][args.col]
+    energy = (this.squares[y1][args.col] ~mod+ this.squares[y2][args.col]) ~mod+ this.squares[y3][args.col]
+    if args.radius == 2 {
+        total ~mod+= this.sums[4 + (args.row & 7)][args.col] ~mod+ this.sums[4 + ((args.row + 4) & 7)][args.col]
+        energy ~mod+= this.squares[4 + (args.row & 7)][args.col] ~mod+
+                this.squares[4 + ((args.row + 4) & 7)][args.col]
+    }
+    // At 12 bits total <= 25*4095, energy <= 25*4095^2. The
+    // rounding offsets vanish at 8 bits. Normalized moments fit
+    // in 13 and 21 bits since each pixel contributes at most 256
+    // or 256^2. Both shifts are uniform across a box row.
+    normalized_sum = ((total ~mod+ (((1 as base.u32) << args.coeff_shift) >> 1)) >> args.coeff_shift) & 8191
+    normalized_square = ((energy ~mod+ (((1 as base.u32) << (2 * args.coeff_shift)) >> 1)) >>
+            (2 * args.coeff_shift)) & 0x1F_FFFF
+    variance = (normalized_square * args.count) ~sat- (normalized_sum * normalized_sum)
+    // For n samples in [0,256], n*sum(x*x)-sum(x)^2 reaches
+    // its maximum at the endpoints, with floor(n*n/4) pairs
+    // differing by 256. The two normalization roundings add
+    // at most 257*n. With (n,m) = (9,3236) or (25,140),
+    // (floor(n*n/4)*65536 + 257*n)*m + 524288 fits in u32.
+    scaled = (variance ~mod* args.multiplier) ~mod+ 524288
+    scaled >>= 20
+    // Pack the raw sum. Multiplication by the 5x5 reciprocal
+    // before packing would overflow (25*4095*164 > 2^24-1).
+    return (total ~mod<< 8) | scaled.min(no_more_than: 255)
+}
+
+pri func sgr_filter.filter_row!(dst: ptr array[64] base.u32, width: base.u32[..= 64],
+        row: base.u32[..= 63], first: base.bool, odd: base.bool) {
+    var col : base.u32[..= 64]
+
+    if args.first and args.odd {
+        while (col < 64) and (col < args.width) {
+            args.dst[col] = this.filtered_sample(row: args.row, col: col, first: true, odd: true)
+            col += 1
+        }
+    } else if args.first {
+        while (col < 64) and (col < args.width) {
+            args.dst[col] = this.filtered_sample(row: args.row, col: col, first: true, odd: false)
+            col += 1
+        }
+    } else {
+        while (col < 64) and (col < args.width) {
+            args.dst[col] = this.filtered_sample(row: args.row, col: col, first: false, odd: false)
+            col += 1
+        }
+    }
+}
+
+// Widen to i64 before testing the sign so the C comparison with an
+// unsigned zero cannot promote a negative i32 to u32.
+pri func sgr_filter.project_sample(row: base.u32[..= 63], col: base.u32[..= 63],
+        p0: base.u32, p1: base.u32, xq0: base.i32[-96 ..= 31], xq1: base.i32[0 ..= 256],
+        xqc: base.i32[-2544 ..= 3584], maximum: base.u32[..= 4095]) base.u16 {
+    var center : base.i32[0 ..= 65535]
+    var weighted : base.i64[-0x2000_0000 ..= 0x2000_0000]
+    var term0 : base.i32[-0x200_0000 ..= 0x200_0000]
+    var term1 : base.i32[-0x200_0000 ..= 0x200_0000]
+    var rounded : base.u32
+
+    center = this.source.pixels[args.row + 3][args.col + 3] as base.i32
+    term0 = args.xq0 * ((args.p0 & 131071) as base.i32)
+    term1 = args.xq1 * ((args.p1 & 131071) as base.i32)
+    weighted = (((args.xqc * center) + (1024 as base.i32)) + (term0 + term1)) as base.i64
+    if weighted > 0 {
+        rounded = (weighted as base.u32) >> 11
+    }
+    return rounded.min(no_more_than: args.maximum) as base.u16
+}
+
+pri func sgr_filter.project_row!(dst: ptr array[128] base.u8, width: base.u32[..= 64],
+        row: base.u32[..= 63], byte_shift: base.u32[..= 1], maximum: base.u32[..= 4095],
+        odd: base.bool, xq0: base.i32[-96 ..= 31], xq1: base.i32[0 ..= 256],
+        xqc: base.i32[-2544 ..= 3584]),
+        choosy,
+{
+    var col : base.u32[..= 64]
+    var output : array[64] base.u16
+    var first_pass : array[64] base.u32
+    var second_pass : array[64] base.u32
+
+    if args.xq0 <> 0 {
+        this.filter_row!(dst: first_pass[..] as ptr array[64] base.u32,
+                width: args.width, row: args.row, first: true, odd: args.odd)
+    }
+    if args.xq1 <> 0 {
+        this.filter_row!(dst: second_pass[..] as ptr array[64] base.u32,
+                width: args.width, row: args.row, first: false, odd: false)
+    }
+
+    while (col < 64) and (col < args.width) {
+        output[col] = this.project_sample(row: args.row, col: col, p0: first_pass[col], p1: second_pass[col],
+                xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+        col += 1
+    }
+    col = 0
+    if args.byte_shift == 0 {
+        while (col < 64) and (col < args.width) {
+            args.dst[col] = (output[col] & 255) as base.u8
+            col += 1
+        }
+    } else {
+        while (col < 64) and (col < args.width) {
+            args.dst[2 * col] = (output[col] & 255) as base.u8
+            args.dst[(2 * col) + 1] = (output[col] >> 8) as base.u8
+            col += 1
+        }
+    }
+}
+
+// Combine the stencil and projection before storing each result. Keep
+// pass selection and row parity outside the loop to let Clang vectorize
+// the active stencil and avoid accessing unused coefficient rows.
+pri func sgr_filter.project_row_x86_avx2!(dst: ptr array[128] base.u8, width: base.u32[..= 64],
+        row: base.u32[..= 63], byte_shift: base.u32[..= 1], maximum: base.u32[..= 4095],
+        odd: base.bool, xq0: base.i32[-96 ..= 31], xq1: base.i32[0 ..= 256],
+        xqc: base.i32[-2544 ..= 3584]),
+        choose cpu_arch >= x86_avx2,
+{
+    var col : base.u32[..= 64]
+    var output : array[64] base.u16
+    var p0 : base.u32
+    var p1 : base.u32
+
+    if (args.xq0 == 0) and (args.xq1 == 0) {
+        while (col < 64) and (col < args.width) {
+            output[col] = this.source.pixels[args.row + 3][col + 3]
+            col += 1
+        }
+    } else if (args.xq1 == 0) and args.odd {
+        while (col < 64) and (col < args.width) {
+            p0 = this.filtered_sample(row: args.row, col: col, first: true, odd: true)
+            output[col] = this.project_sample(row: args.row, col: col, p0: p0, p1: p1,
+                    xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+            col += 1
+        }
+    } else if args.xq1 == 0 {
+        while (col < 64) and (col < args.width) {
+            p0 = this.filtered_sample(row: args.row, col: col, first: true, odd: false)
+            output[col] = this.project_sample(row: args.row, col: col, p0: p0, p1: p1,
+                    xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+            col += 1
+        }
+    } else if args.xq0 == 0 {
+        while (col < 64) and (col < args.width) {
+            p1 = this.filtered_sample(row: args.row, col: col, first: false, odd: false)
+            output[col] = this.project_sample(row: args.row, col: col, p0: p0, p1: p1,
+                    xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+            col += 1
+        }
+    } else if args.odd {
+        while (col < 64) and (col < args.width) {
+            p0 = this.filtered_sample(row: args.row, col: col, first: true, odd: true)
+            p1 = this.filtered_sample(row: args.row, col: col, first: false, odd: false)
+            output[col] = this.project_sample(row: args.row, col: col, p0: p0, p1: p1,
+                    xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+            col += 1
+        }
+    } else {
+        while (col < 64) and (col < args.width) {
+            p0 = this.filtered_sample(row: args.row, col: col, first: true, odd: false)
+            p1 = this.filtered_sample(row: args.row, col: col, first: false, odd: false)
+            output[col] = this.project_sample(row: args.row, col: col, p0: p0, p1: p1,
+                    xq0: args.xq0, xq1: args.xq1, xqc: args.xqc, maximum: args.maximum)
+            col += 1
+        }
+    }
+    col = 0
+    if args.byte_shift == 0 {
+        while (col < 64) and (col < args.width) {
+            args.dst[col] = (output[col] & 255) as base.u8
+            col += 1
+        }
+    } else {
+        while (col < 64) and (col < args.width) {
+            args.dst[2 * col] = (output[col] & 255) as base.u8
+            args.dst[(2 * col) + 1] = (output[col] >> 8) as base.u8
+            col += 1
+        }
+    }
+}

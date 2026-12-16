@@ -1,0 +1,396 @@
+// Restricted lossless VP9 picture decoder. VP9 draft v0.7 §§6.4 and 8.5–8.7.
+// This package handles one square frame, one tile and one DC-predicted block.
+
+pub status "#unsupported square dimensions"
+pub status "#unsupported transform mode"
+pub status "#unsupported tile partition"
+pub status "#unsupported luma prediction"
+pub status "#unsupported chroma prediction"
+pub status "#unsupported residual block size"
+pub status "#unsupported AC coefficients"
+pub status "#coefficient out of range"
+pub status "#truncated tile"
+
+// The first node of the key-frame partition tree for unsplit above and left
+// contexts at sizes 8, 16, 32 and 64 (draft §10.4). A zero selects NONE.
+pri const WHOLE_BLOCK_PROB : roarray[4] base.u8 = [158, 149, 150, 174]
+
+// Default intra 4×4 coefficient probabilities for band 0 (EOB, ZERO, ONE).
+// The first three rows are luma contexts 0–2. Chroma has one block with ctx 0.
+pri const DC_PROBS : roarray[4] roarray[3] base.u8 = [
+        [195, 29, 183],
+        [84, 49, 136],
+        [8, 42, 71],
+        [214, 49, 220],
+]
+
+// §9.3.2 and §10.3 expand the DC ONE-node probabilities (183, 136, 71, 220)
+// using the Pareto table. For 136 and 220 this averages the adjacent rows.
+pri const DC_PARETO : roarray[4] roarray[8] base.u8 = [
+        [242, 179, 195, 250, 202, 255, 246, 254],
+        [218, 149, 173, 241, 178, 255, 239, 253],
+        [152, 115, 150, 201, 138, 252, 211, 248],
+        [251, 206, 215, 254, 218, 255, 250, 254],
+]
+
+// Tree nodes after the ZERO and ONE branches. Internal values are indices in
+// this array. Leaves have the high bit set and the token in the low bits.
+pri const COEF_TREE : roarray[16] base.u8 = [
+        2, 6, 0x82, 4, 0x83, 0x84, 8, 10,
+        0x85, 0x86, 12, 14, 0x87, 0x88, 0x89, 0x8A,
+]
+pri const COEF_BASE        : roarray[11] base.u32[..= 67] = [0, 1, 2, 3, 4, 5, 7, 11, 19, 35, 67]
+pri const COEF_ENERGY      : roarray[11] base.u32[..= 5] = [0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5]
+pri const COEF_EXTRA_BITS  : roarray[6] base.u32[..= 14] = [1, 2, 3, 4, 5, 14]
+pri const COEF_EXTRA_PROBS : roarray[6] roarray[14] base.u8 = [
+        [159, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [165, 145, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+]
+
+// The coefficient after DC is in band 1 and both of its scan neighbors are
+// DC. Its context is therefore the DC token's energy class (draft §9.3.2).
+pri const AC_EOB_PROBS : roarray[2] roarray[6] base.u8 = [
+        [31, 35, 17, 8, 2, 1],
+        [85, 104, 49, 21, 2, 1],
+]
+
+pub struct decoder?(
+        util       : base.utility,
+        dc         : base.u32,
+        dc_present : base.u32[..= 1],
+) + (
+        header : frame_header,
+        tile   : bool_reader,
+)
+
+pub func decoder.width() base.u32 {
+    return this.header.width()
+}
+
+pub func decoder.height() base.u32 {
+    return this.header.height()
+}
+
+pub func decoder.color_range() base.u32 {
+    return this.header.color_range()
+}
+
+pub func decoder.color_space() base.u32 {
+    return this.header.color_space()
+}
+
+// Decode one bounded coded frame into tight Y, Cb, Cr planes. The caller must
+// provide non-overlapping input and output buffers and can provision 6144
+// output bytes for every supported dimension. Output is valid on success.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status      : base.status
+    var width       : base.u32
+    var log2_size   : base.u32[..= 3]
+    var pixels      : base.u64
+    var tile_offset : base.u64
+
+    status = this.header.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    width = this.header.width()
+    if width <> this.header.height() {
+        return "#unsupported square dimensions"
+    }
+    if width == 8 {
+        log2_size = 0
+    } else if width == 16 {
+        log2_size = 1
+    } else if width == 32 {
+        log2_size = 2
+    } else if width == 64 {
+        log2_size = 3
+    } else {
+        return "#unsupported square dimensions"
+    }
+    if (this.header.lossless() <> 1) or (this.header.tx_mode() <> 0) {
+        return "#unsupported transform mode"
+    }
+
+    pixels = (96 as base.u64) << (2 * log2_size)
+    if pixels > args.dst.length() {
+        return base."#bad argument"
+    }
+    tile_offset = this.header.tile_offset()
+    if tile_offset >= args.src.length() {
+        return "#truncated tile"
+    }
+    status = this.decode_tile!(src: args.src[tile_offset ..], dst: args.dst[.. pixels], log2_size: log2_size)
+    return status
+}
+
+pri func decoder.decode_tile!(src: roslice base.u8, dst: slice base.u8, log2_size: base.u32[..= 3]) base.status {
+    var status : base.status
+    var bit    : base.u32[..= 1]
+    var skip   : base.u32[..= 1]
+    var sample : slice base.u8
+
+    status = this.tile.start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    // At larger block sizes both midpoint halves are outside the picture,
+    // forcing SPLIT with no Boolean symbol. Only our top-left child exists.
+    // At the picture size itself, read the first branch of the partition tree.
+    bit = this.tile.read!(src: args.src, probability: WHOLE_BLOCK_PROB[args.log2_size] as base.u32)
+    if bit <> 0 {
+        return "#unsupported tile partition"
+    }
+
+    skip = this.tile.read!(src: args.src, probability: 192)
+    // Lossless fixes TX_4X4. Decode the first branch of the key-frame
+    // luma (above=left=DC) and chroma (luma=DC) trees, each choosing DC.
+    bit = this.tile.read!(src: args.src, probability: 137)
+    if bit <> 0 {
+        return "#unsupported luma prediction"
+    }
+    bit = this.tile.read!(src: args.src, probability: 144)
+    if bit <> 0 {
+        return "#unsupported chroma prediction"
+    }
+    if this.tile.failed() <> 0 {
+        return "#truncated tile"
+    }
+
+    if skip <> 0 {
+        // The first DC predictor has no neighbors and gives 128 at 8 bits.
+        // Every following DC predictor averages only those same reconstructed
+        // samples. With no residual the entire picture remains at that value.
+        iterate (sample = args.dst)(length: 1, advance: 1, unroll: 4) {
+            sample[0] = 128
+        }
+    } else if args.log2_size <> 0 {
+        return "#unsupported residual block size"
+    } else {
+        status = this.decode_dc8!(src: args.src, dst: args.dst)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.tile.finish!(src: args.src)
+    return status
+}
+
+pri func decoder.decode_dc8!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var i       : base.u32[..= 4]
+    var x       : base.u32[..= 4]
+    var y       : base.u32[..= 4]
+    var left    : base.u32[..= 1]
+    var above   : base.u32[..= 1]
+    var context : base.u32[..= 2]
+    var nonzero : array[4] base.u32[..= 1]
+    var status  : base.status
+    var luma    : slice base.u8
+    var cb      : slice base.u8
+    var cr      : slice base.u8
+
+    if args.dst.length() < 96 {
+        return base."#bad argument"
+    }
+    luma = args.dst[.. 64]
+    cb = args.dst[64 .. 80]
+    cr = args.dst[80 .. 96]
+    while i < 4 {
+        x = (i & 1) * 4
+        y = (i >> 1) * 4
+        left = 0
+        above = 0
+        if x <> 0 {
+            left = nonzero[i & 2]
+        }
+        if y <> 0 {
+            above = nonzero[i & 1]
+        }
+        context = left + above
+        status = this.read_dc!(src: args.src, context: context)
+        if not status.is_ok() {
+            return status
+        }
+        nonzero[i] = this.dc_present
+        status = this.reconstruct_dc4!(dst: luma, stride: 8, x: x, y: y)
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    status = this.read_dc!(src: args.src, context: 3)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.reconstruct_dc4!(dst: cb, stride: 4, x: 0, y: 0)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.read_dc!(src: args.src, context: 3)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.reconstruct_dc4!(dst: cr, stride: 4, x: 0, y: 0)
+    return status
+}
+
+pri func decoder.read_dc!(src: roslice base.u8, context: base.u32[..= 3]) base.status {
+    var token      : base.u32[..= 10]
+    var node       : base.u32[..= 14]
+    var branch     : base.u32[..= 0xFF]
+    var bit        : base.u32[..= 1]
+    var sign       : base.u32[..= 1]
+    var plane_type : base.u32[..= 1]
+    var category   : base.u32[..= 5]
+    var extra      : base.u32
+    var magnitude  : base.u32
+    var i          : base.u32[..= 14]
+
+    this.dc = 0
+    this.dc_present = 0
+    bit = this.tile.read!(src: args.src, probability: DC_PROBS[args.context][0] as base.u32)
+    if bit == 0 {
+        if this.tile.failed() <> 0 {
+            return "#truncated tile"
+        }
+        return ok
+    }
+    bit = this.tile.read!(src: args.src, probability: DC_PROBS[args.context][1] as base.u32)
+    if bit == 0 {
+        if this.tile.failed() <> 0 {
+            return "#truncated tile"
+        }
+        // A zero token here requires continuing at the next scan position.
+        // This path accepts immediate EOB or nonzero DC followed by EOB.
+        return "#unsupported AC coefficients"
+    }
+    token = 1
+    bit = this.tile.read!(src: args.src, probability: DC_PROBS[args.context][2] as base.u32)
+    if bit <> 0 {
+        while true {
+            bit = this.tile.read!(src: args.src, probability: DC_PARETO[args.context][node >> 1] as base.u32)
+            branch = COEF_TREE[node + bit] as base.u32
+            if branch >= 0x80 {
+                if branch > 0x8A {
+                    return "#coefficient out of range"
+                }
+                token = branch - 0x80
+                break
+            }
+            node = branch & 14
+        }
+    }
+    magnitude = COEF_BASE[token]
+    if token >= 5 {
+        category = token - 5
+        while (i < 14) and (i < COEF_EXTRA_BITS[category]) {
+            bit = this.tile.read!(src: args.src, probability: COEF_EXTRA_PROBS[category][i] as base.u32)
+            extra = (extra ~mod<< 1) | bit
+            i += 1
+        }
+        magnitude ~mod+= extra
+    }
+    sign = this.tile.read!(src: args.src, probability: 128)
+    if args.context == 3 {
+        plane_type = 1
+    }
+    bit = this.tile.read!(src: args.src, probability: AC_EOB_PROBS[plane_type][COEF_ENERGY[token]] as base.u32)
+    if bit <> 0 {
+        return "#unsupported AC coefficients"
+    }
+    if this.tile.failed() <> 0 {
+        return "#truncated tile"
+    }
+
+    // At Q=0 the DC dequantizer is 4. The row WHT applies >>2 before any
+    // operation, so pass the original coefficient to the reduced transform.
+    // The full dequantized signed 8+BitDepth value must fit in 16 bits.
+    if (magnitude > 8192) or ((magnitude == 8192) and (sign == 0)) {
+        return "#coefficient out of range"
+    }
+    this.dc = magnitude
+    if sign <> 0 {
+        this.dc = 0 ~mod- magnitude
+    }
+    this.dc_present = 1
+    return ok
+}
+
+pri func decoder.reconstruct_dc4!(dst: slice base.u8, stride: base.u32[4 ..= 8], x: base.u32[..= 4], y: base.u32[..= 4]) base.status {
+    var i          : base.u32[..= 4]
+    var j          : base.u32[..= 4]
+    var index      : base.u64
+    var sum        : base.u32
+    var prediction : base.u32
+    var low        : base.u32
+    var high       : base.u32
+    var column     : base.u32
+    var delta      : base.u32
+    var sample     : base.u32
+
+    // Sum the available edge samples of already reconstructed 4×4 blocks.
+    while i < 4 {
+        if args.y > 0 {
+            index = (((args.y - 1) * args.stride) + args.x + i) as base.u64
+            if index >= args.dst.length() {
+                return base."#bad argument"
+            }
+            sum ~mod+= args.dst[index] as base.u32
+        }
+        if args.x > 0 {
+            index = (((args.y + i) * args.stride) + (args.x - 1)) as base.u64
+            if index >= args.dst.length() {
+                return base."#bad argument"
+            }
+            sum ~mod+= args.dst[index] as base.u32
+        }
+        i += 1
+    }
+    if (args.x == 0) and (args.y == 0) {
+        prediction = 128
+    } else if (args.x == 0) or (args.y == 0) {
+        prediction = (sum ~mod+ 2) >> 2
+    } else {
+        prediction = (sum ~mod+ 4) >> 3
+    }
+
+    // A one-dimensional inverse WHT whose only input is a DC value d
+    // reduces to [d-floor(d/2), floor(d/2), floor(d/2), floor(d/2)].
+    // Apply that to the only nonzero row and then to each column.
+    low = this.util.sign_extend_rshift_u32(a: this.dc, n: 1)
+    high = this.dc ~mod- low
+    i = 0
+    while i < 4 {
+        j = 0
+        while j < 4,
+                inv i < 4,
+        {
+            column = low
+            if j == 0 {
+                column = high
+            }
+            delta = this.util.sign_extend_rshift_u32(a: column, n: 1)
+            if i == 0 {
+                delta = column ~mod- delta
+            }
+            sample = prediction ~mod+ delta
+            if sample >= 0x8000_0000 {
+                sample = 0
+            } else if sample > 255 {
+                sample = 255
+            }
+            index = (((args.y + i) * args.stride) + args.x + j) as base.u64
+            if index >= args.dst.length() {
+                return base."#bad argument"
+            }
+            args.dst[index] = (sample & 0xFF) as base.u8
+            j += 1
+        }
+        i += 1
+    }
+    return ok
+}

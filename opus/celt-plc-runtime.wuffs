@@ -1,0 +1,161 @@
+// Connect CELT periodic loss synthesis to the PCM and overlap history.
+// The inverse comb filter and overlap fold follow libopus celt/celt_decoder.c.
+// Copyright (c) 2005-2011 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pri func celt_pcm.render_periodic!(frame_size: base.u32, output: slice base.u8) base.status {
+    var status  : base.status
+    var length  : base.u64
+    var first   : base.bool
+    var samples : base.u32[..= 960]
+    if (this.channels == 0) or (this.downsample == 0) or
+            ((args.frame_size <> 120) and (args.frame_size <> 240) and
+            (args.frame_size <> 480) and (args.frame_size <> 960)) {
+        return "#invalid CELT PCM synthesis arguments"
+    }
+    samples = args.frame_size.min(no_more_than: 960)
+    length = (2 * this.channels * (samples / this.downsample)) as base.u64
+    if (length <> args.output.length()) or (args.output.length() < 2) {
+        return "#invalid CELT PCM synthesis arguments"
+    }
+    first = not this.plc_overlap
+    if first {
+        status = this.pitch.find!(history: this.history[..] as ptr array[4096] base.u32,
+                cursor: this.cursor, channels: this.channels)
+        if not status.is_ok() {
+            return status
+        }
+        this.plc_pitch_lag = this.pitch.lag()
+    }
+    if this.channels == 2 {
+        status = this.periodic_channel!(channel: 1, frame_size: samples, stride: 4,
+                first: first, output: args.output[2 ..])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.periodic_channel!(channel: 0, frame_size: samples, stride: 2 * this.channels,
+            first: first, output: args.output)
+    if not status.is_ok() {
+        return status
+    }
+    this.cursor = (this.cursor ~mod+ args.frame_size) & 2047
+    this.plc_overlap = true
+    return ok
+}
+
+pri func celt_pcm.periodic_channel!(channel: base.u32[..= 1], frame_size: base.u32[..= 960],
+        stride: base.u32[..= 4], first: base.bool, output: slice base.u8) base.status {
+    var status : base.status
+    var i      : base.u32
+    var sample : base.u32
+    var mem    : base.u32
+    var pos    : base.u32
+    var phase  : base.u32[..= 6]
+    var dst    : slice base.u8
+    var word   : slice base.u8
+    status = this.periodic.synthesize!(history: this.history[..] as ptr array[4096] base.u32,
+            cursor: this.cursor, channel: args.channel, pitch: this.plc_pitch_lag, first: args.first,
+            frame_size: args.frame_size, output: this.plc_frame[..] as ptr array[1080] base.u32)
+    if not status.is_ok() {
+        return status
+    }
+    dst = args.output
+    mem = this.deemphasis[args.channel]
+    while (i < args.frame_size) and (i < 960) {
+        pos = ((args.channel << 11) | ((this.cursor ~mod+ i) & 2047)) & 4095
+        sample = this.plc_frame[i]
+        this.history[pos] = sample
+        sample = this.clip_signal(value: sample ~mod+ mem)
+        mem = this.inverse.multiply_q15(a: sample, b: 27853)
+        if (phase == 0) and (dst.length() >= 2) {
+            word = dst[.. 2]
+            word.poke_u16le!(a: this.s16(value: sample))
+            if (args.stride == 4) and (dst.length() >= 4) {
+                dst = dst[4 ..]
+            } else {
+                dst = dst[2 ..]
+            }
+            phase = this.downsample
+        }
+        phase ~sat-= 1
+        i += 1
+    }
+    this.deemphasis[args.channel] = mem
+    i = 0
+    while i < 120 {
+        this.plc_tail[(args.channel << 7) + i] = this.plc_frame[args.frame_size + i]
+        i += 1
+    }
+    return ok
+}
+
+pri func celt_pcm.concealed_word(channel: base.u32[..= 1], index: base.u32) base.u32 {
+    if args.index < 120 {
+        return this.plc_tail[(args.channel << 7) + args.index]
+    }
+    return this.history[(args.channel << 11) | ((this.cursor ~mod+ args.index) & 2047)]
+}
+
+pri func celt_pcm.prefilter_overlap!() {
+    var ch       : base.u32
+    var i        : base.u32
+    var index    : base.u32
+    var lag      : base.u32
+    var taps     : base.u64
+    var t0       : base.u16
+    var t1       : base.u16
+    var t2       : base.u16
+    var a        : base.u32
+    var b        : base.u32
+    var c        : base.u32
+    var sample   : base.u32
+    var mirrored : base.u32
+    var offset   : base.u32
+    var dst      : slice base.u8
+    if not this.plc_overlap {
+        return nothing
+    }
+    this.plc_overlap = false
+    lag = this.filter_period(config: this.current_filter)
+    taps = this.filter_taps(config: this.current_filter, negative: true)
+    t0 = (taps & 65535) as base.u16
+    t1 = ((taps >> 16) & 65535) as base.u16
+    t2 = ((taps >> 32) & 65535) as base.u16
+    while (ch < this.channels) and (ch < 2) {
+        i = 0
+        while i < 120,
+                inv ch < 2, {
+            sample = this.concealed_word(channel: ch, index: i)
+            if taps <> 0 {
+                index = i ~mod- lag
+                a = this.concealed_word(channel: ch, index: index)
+                b = this.concealed_word(channel: ch, index: index ~mod- 1) ~mod+
+                        this.concealed_word(channel: ch, index: index ~mod+ 1)
+                c = this.concealed_word(channel: ch, index: index ~mod- 2) ~mod+
+                        this.concealed_word(channel: ch, index: index ~mod+ 2)
+                sample ~mod+= this.inverse.multiply_q15(a: a, b: t0)
+                sample ~mod+= this.inverse.multiply_q15(a: b, b: t1)
+                sample ~mod+= this.inverse.multiply_q15(a: c, b: t2)
+                sample = this.clip_signal(value: sample ~mod- 1)
+            }
+            this.plc_frame[i] = sample
+            i += 1
+        }
+        i = 0
+        while i < 60,
+                inv ch < 2, {
+            mirrored = 119 - i
+            sample = this.inverse.multiply_q15(a: this.plc_frame[mirrored], b: CELT_MDCT_WINDOW[i]) ~mod+
+                    this.inverse.multiply_q15(a: this.plc_frame[i], b: CELT_MDCT_WINDOW[mirrored])
+            offset = (ch << 12) + (4 * i)
+            dst = this.transform[offset ..]
+            if dst.length() >= 4 {
+                dst = dst[.. 4]
+                dst.poke_u32le!(a: sample)
+            }
+            i += 1
+        }
+        ch += 1
+    }
+}

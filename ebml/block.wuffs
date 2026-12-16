@@ -1,0 +1,362 @@
+// Block and SimpleBlock prefixes, RFC 9559 sections 10, 10.1 and 10.2.
+
+pub status "#invalid block track number"
+pub status "#invalid lacing"
+
+// 2 ** (7 * width - 1) - 1 for a VINT of width bytes: the bias of a signed
+// EBML lace size difference (RFC 9559 section 10.3.3).
+pri const LACE_BIASES : roarray[9] base.u64 = [
+        0, 0x3F, 0x1FFF, 0xF_FFFF, 0x7FF_FFFF, 0x3_FFFF_FFFF, 0x1FF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF, 0x7F_FFFF_FFFF_FFFF,
+]
+
+pub struct block_decoder?(
+        last_track_number    : base.u64,
+        last_timestamp_delta : base.i32,
+        last_flags           : base.u32,
+        frames               : base.u32[..= 256],
+        frame_sizes          : array[256] base.u64,
+)
+
+// These fields describe the last successful read_header call.
+pub func block_decoder.track_number() base.u64 {
+    return this.last_track_number
+}
+
+pub func block_decoder.timestamp_delta() base.i32 {
+    return this.last_timestamp_delta
+}
+
+pub func block_decoder.flags() base.u32 {
+    return this.last_flags
+}
+
+// Read the TrackNumber VINT, signed Track Ticks and raw flags. The caller
+// supplies the Block or SimpleBlock payload's absolute exclusive byte end as
+// limit. The reader stops at the lace data or first frame on success.
+// Resume with the same absolute reader cursor and limit after a short read.
+pub func block_decoder.read_header?(src: base.io_reader, limit: base.u64) {
+    var block_end       : base.u64
+    var position        : base.u64
+    var block_remaining : base.u64
+    var track_number    : base.u64
+    var raw_timestamp   : base.u32[..= 0xFFFF]
+    var octet           : base.u8
+    var marker          : base.u8
+    var width           : base.u32[..= 8]
+    var track_remaining : base.u32[..= 7]
+    var fixed_remaining : base.u32[..= 3]
+
+    block_end = args.limit
+    position = args.src.position()
+    fixed_remaining = 3
+    if (block_end ~sat- position) < 4 {
+        return "#parent overrun"
+    }
+
+    while true {
+        if args.limit <> block_end {
+            return base."#bad argument"
+        } else if args.src.position() <> position {
+            return base."#bad I/O position"
+        }
+        if position >= block_end {
+            return "#parent overrun"
+        }
+        if args.src.length() < 1 {
+            if args.src.is_closed() {
+                return "#truncated input"
+            }
+            yield? base."$short read"
+            continue
+        }
+
+        // The position check above guarantees one representable byte.
+        block_remaining = (block_end ~sat- position) ~sat- 1
+        octet = args.src.peek_u8()
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        position ~sat+= 1
+
+        if width == 0 {
+            if octet == 0 {
+                return "#invalid block track number"
+            }
+            marker = 0x80
+            width = 1
+            while (octet & marker) == 0 {
+                if width >= 8 {
+                    return "#invalid block track number"
+                }
+                marker >>= 1
+                width += 1
+            }
+            track_remaining = width ~sat- 1
+            if ((track_remaining as base.u64) + 3) > block_remaining {
+                return "#parent overrun"
+            }
+            // TrackNumber uses ordinary VINT data. All ones is a number, and
+            // wider-than-shortest encodings are accepted per section 10.
+            track_number = (octet ^ marker) as base.u64
+        } else if track_remaining <> 0 {
+            if track_number > 0xFFFF_FFFF_FFFF {
+                return "#invalid block track number"
+            }
+            track_number = (track_number << 8) | (octet as base.u64)
+            track_remaining -= 1
+        } else if fixed_remaining > 1 {
+            raw_timestamp = ((raw_timestamp & 0xFF) << 8) | (octet as base.u32)
+            fixed_remaining -= 1
+            continue
+        } else {
+            this.last_track_number = track_number
+            this.last_timestamp_delta = raw_timestamp as base.i32
+            if raw_timestamp >= 0x8000 {
+                this.last_timestamp_delta = (raw_timestamp as base.i32) - 0x1_0000
+            }
+            this.last_flags = octet as base.u32
+            return ok
+        }
+
+        if (track_remaining == 0) and (track_number == 0) {
+            return "#invalid block track number"
+        }
+    }
+}
+
+// The frames of the last successful read_frames call: 1 to 256 of them.
+pub func block_decoder.frame_count() base.u32 {
+    return this.frames
+}
+
+// The size of frame index, 0 for an index beyond the count.
+pub func block_decoder.frame_size(index: base.u32) base.u64 {
+    if args.index >= this.frames {
+        return 0
+    } else if args.index >= 256 {
+        return 0
+    }
+    return this.frame_sizes[args.index]
+}
+
+// Read the lace header after read_header, with the same limit, as FFmpeg's
+// matroska_parse_laces reads it (RFC 9559 section 10.3). lacing is the
+// flags' bits 1 and 2: 0 none, 1 Xiph, 2 fixed-size, 3 EBML. The reader
+// stops at the first frame; the frames follow it back to back, and any
+// bytes after the last are not a frame. As in FFmpeg:
+//  - a lacing flag with no lace count byte, a size that runs past limit, a
+//    fixed-size lace that does not divide evenly, and an EBML lace size
+//    beyond 0x7FFF_FFFF or below zero are "#invalid lacing";
+//  - a lace may hold one frame, and frames may be empty;
+//  - an EBML lace reads its first size even for a single frame, which then
+//    takes what follows the sizes, less that first size.
+// Resume with the same absolute reader cursor and limit after a short read.
+// A closed reader that ends before limit fails with "#truncated input".
+pub func block_decoder.read_frames?(src: base.io_reader, limit: base.u64, lacing: base.u32) {
+    var remaining : base.u64
+    var count     : base.u32[..= 256]
+    var n         : base.u32
+    var octet     : base.u8
+    var total     : base.u64
+    var size      : base.u64
+    var value     : base.u64
+    var bias      : base.u64
+    var marker    : base.u8
+    var width     : base.u32[..= 8]
+
+    this.frames = 0
+    if args.lacing > 3 {
+        return base."#bad argument"
+    }
+    remaining = args.limit ~sat- args.src.position()
+    if args.lacing == 0 {
+        this.frame_sizes[0] = remaining
+        this.frames = 1
+        return ok
+    }
+    if remaining < 1 {
+        return "#invalid lacing"
+    }
+    while args.src.length() < 1,
+            post args.src.length() > 0,
+    {
+        if args.src.is_closed() {
+            return "#truncated input"
+        }
+        yield? base."$short read"
+    }
+    octet = args.src.peek_u8()
+    args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+    remaining ~sat-= 1
+    count = (octet as base.u32) + 1
+
+    if args.lacing == 2 {
+        // Fixed-size lacing.
+        size = remaining / ((octet as base.u64) + 1)
+        if (size ~mod* ((octet as base.u64) + 1)) <> remaining {
+            return "#invalid lacing"
+        }
+        n = 0
+        while n < count {
+            if n >= 256 {
+                return "#invalid lacing"
+            }
+            this.frame_sizes[n] = size
+            n += 1
+        }
+        this.frames = count
+        return ok
+    }
+
+    n = 0
+    while (n ~sat+ 1) < count {
+        if args.lacing == 1 {
+            // Xiph lacing: each size is a run of 0xFF bytes and one other.
+            size = 0
+            while true {
+                if remaining <= total {
+                    return "#invalid lacing"
+                }
+                while args.src.length() < 1,
+                        post args.src.length() > 0,
+                {
+                    if args.src.is_closed() {
+                        return "#truncated input"
+                    }
+                    yield? base."$short read"
+                }
+                octet = args.src.peek_u8()
+                args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+                remaining ~sat-= 1
+                total ~sat+= octet as base.u64
+                size ~sat+= octet as base.u64
+                if octet <> 0xFF {
+                    break
+                }
+            }
+        } else {
+            // EBML lacing: an unsigned VINT, then signed VINT differences.
+            if remaining < 1 {
+                return "#invalid lacing"
+            }
+            while args.src.length() < 1,
+                    post args.src.length() > 0,
+            {
+                if args.src.is_closed() {
+                    return "#truncated input"
+                }
+                yield? base."$short read"
+            }
+            octet = args.src.peek_u8()
+            args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+            remaining ~sat-= 1
+            if octet == 0 {
+                return "#invalid lacing"
+            }
+            marker = 0x80
+            width = 1
+            while (octet & marker) == 0 {
+                if width >= 8 {
+                    return "#invalid lacing"
+                }
+                marker >>= 1
+                width += 1
+            }
+            bias = LACE_BIASES[width]
+            value = (octet ^ marker) as base.u64
+            while width > 1 {
+                if remaining < 1 {
+                    return "#invalid lacing"
+                }
+                while args.src.length() < 1,
+                        post args.src.length() > 0,
+                {
+                    if args.src.is_closed() {
+                        return "#truncated input"
+                    }
+                    yield? base."$short read"
+                }
+                octet = args.src.peek_u8()
+                args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+                remaining ~sat-= 1
+                value = (value ~mod<< 8) | (octet as base.u64)
+                width ~sat-= 1
+            }
+            if n == 0 {
+                size = value
+            } else if (size ~sat+ value) < bias {
+                return "#invalid lacing"
+            } else {
+                size = (size ~sat+ value) ~sat- bias
+            }
+            if size > 0x7FFF_FFFF {
+                return "#invalid lacing"
+            }
+            total ~sat+= size
+        }
+        if n >= 256 {
+            return "#invalid lacing"
+        }
+        this.frame_sizes[n] = size
+        n += 1
+    }
+    if (args.lacing == 3) and (n == 0) {
+        // A single frame: FFmpeg reads one size and subtracts it.
+        if remaining < 1 {
+            return "#invalid lacing"
+        }
+        while args.src.length() < 1,
+                post args.src.length() > 0,
+        {
+            if args.src.is_closed() {
+                return "#truncated input"
+            }
+            yield? base."$short read"
+        }
+        octet = args.src.peek_u8()
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        remaining ~sat-= 1
+        if octet == 0 {
+            return "#invalid lacing"
+        }
+        marker = 0x80
+        width = 1
+        while (octet & marker) == 0 {
+            if width >= 8 {
+                return "#invalid lacing"
+            }
+            marker >>= 1
+            width += 1
+        }
+        value = (octet ^ marker) as base.u64
+        while width > 1 {
+            if remaining < 1 {
+                return "#invalid lacing"
+            }
+            while args.src.length() < 1,
+                    post args.src.length() > 0,
+            {
+                if args.src.is_closed() {
+                    return "#truncated input"
+                }
+                yield? base."$short read"
+            }
+            octet = args.src.peek_u8()
+            args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+            remaining ~sat-= 1
+            value = (value ~mod<< 8) | (octet as base.u64)
+            width ~sat-= 1
+        }
+        if value > 0x7FFF_FFFF {
+            return "#invalid lacing"
+        }
+        total = value
+    }
+    if remaining < total {
+        return "#invalid lacing"
+    }
+    if n >= 256 {
+        return "#invalid lacing"
+    }
+    this.frame_sizes[n] = remaining - total
+    this.frames = count
+}

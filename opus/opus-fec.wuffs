@@ -1,0 +1,149 @@
+// Recover the preceding audio from a packet's SILK low-bitrate redundancy.
+
+// samples is the requested lost duration at the configured output rate.
+// The next normal decode should supply the same packet again.
+pub func decoder.decode_fec!(src: roslice base.u8, samples: base.u32, dst: slice base.u8) base.status {
+    var status     : base.status
+    var mode       : base.u32
+    var frame_size : base.u32
+    var samples    : base.u32[..= 5760]
+    var missing    : base.u32
+    var quantum    : base.u32
+    var offset     : base.u64
+    var length     : base.u64
+    var count      : base.u64
+    var prefix     : base.u64
+    var output     : slice base.u8
+    var payload    : roslice base.u8
+    var fec        : slice base.u8
+    this.decoded = 0
+    this.range = 0
+    if (this.output_channels == 0) or (this.downsample == 0) {
+        return base."#bad call sequence"
+    }
+    if (args.samples == 0) or (args.samples > (5760 / this.downsample)) {
+        return base."#bad argument"
+    }
+    samples = args.samples.min(no_more_than: 5760)
+    quantum = 120 / this.downsample
+    if (quantum == 0) or ((samples % quantum) <> 0) {
+        return base."#bad argument"
+    }
+    count = (2 * samples * this.output_channels) as base.u64
+    if count > args.dst.length() {
+        return base."#bad argument"
+    }
+    output = args.dst[.. count]
+    if args.src.length() == 0 {
+        status = this.conceal!(samples: samples, dst: output)
+        return status
+    }
+    status = this.packet.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    mode = this.packet.mode()
+    frame_size = this.packet.samples_per_frame()
+    missing = samples * this.downsample
+    length = this.packet.frame_length(index: 0) as base.u64
+    if (mode == MODE_CELT) or (this.received_mode == (MODE_CELT + 1)) or
+            (frame_size > missing) {
+        status = this.conceal!(samples: samples, dst: output)
+        return status
+    }
+    offset = this.packet.frame_offset(index: 0)
+    if offset > args.src.length() {
+        return "#invalid native Opus packet layout"
+    }
+    payload = args.src[offset ..]
+    if length > payload.length() {
+        return "#invalid native Opus packet layout"
+    }
+    prefix = (2 * ((missing ~sat- frame_size) / this.downsample) * this.output_channels) as base.u64
+    if prefix > output.length() {
+        return "#invalid native Opus packet layout"
+    }
+    if prefix <> 0 {
+        status = this.conceal_audio!(samples: missing ~sat- frame_size, dst: output[.. prefix])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    fec = output[prefix ..]
+    // The PLC prefix uses the preceding packet's frame size. The FEC
+    // frame, including a DTX frame with no LBRR, establishes a new one.
+    this.frame_duration = frame_size.min(no_more_than: 2880)
+    if length < 2 {
+        status = this.conceal_audio!(samples: frame_size, dst: fec)
+    } else {
+        status = this.decode_fec_frame!(src: payload[.. length], dst: fec, samples: frame_size,
+                bandwidth: this.packet.bandwidth(), mode: mode.min(no_more_than: 2),
+                channels: this.packet.channels().min(no_more_than: 2))
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.gain.apply!(pcm: output, gain_q8: this.output_gain)
+    if not status.is_ok() {
+        return status
+    }
+    this.decoded = samples
+    this.received_mode = mode.min(no_more_than: 2) + 1
+    return ok
+}
+
+pri func decoder.decode_fec_frame!(src: roslice base.u8, dst: slice base.u8, samples: base.u32,
+        bandwidth: base.u32, mode: base.u32[..= 2], channels: base.u32[..= 2]) base.status {
+    var status    : base.status
+    var bandwidth : base.u32
+    var overlap   : base.u64
+    bandwidth = args.bandwidth
+    if args.mode == MODE_HYBRID {
+        bandwidth = 8000
+    }
+    this.silk.output_channels = this.output_channels
+    this.silk.output_rate = this.output_rate
+    status = this.silk.decode_fec_element!(src: args.src, dst: args.dst, samples: args.samples,
+            bandwidth: bandwidth, coded_channels: args.channels)
+    if not status.is_ok() {
+        return status
+    }
+    if args.mode == MODE_HYBRID {
+        if (this.stream_mode <> 0) and (this.stream_mode <> (MODE_HYBRID + 1)) and (not this.previous_redundancy) {
+            this.celt.reset_opus!()
+            this.pcm.reset_opus!()
+        }
+        this.celt.start_band = 17
+        this.celt.uncoded_bands = 0
+        if args.bandwidth == 12000 {
+            this.celt.uncoded_bands = 2
+        }
+        status = this.conceal_celt!(samples: args.samples, dst: args.dst, accumulate: true)
+        if not status.is_ok() {
+            return status
+        }
+        this.range = this.celt.shape_previous_range
+    } else {
+        if this.stream_mode == (MODE_HYBRID + 1) {
+            if this.downsample == 0 {
+                return base."#bad call sequence"
+            }
+            overlap = (2 * this.output_channels * (120 / this.downsample)) as base.u64
+            if overlap > args.dst.length() {
+                return "#invalid native Opus packet layout"
+            }
+            if bandwidth == 6000 {
+                bandwidth = 8000
+            }
+            status = this.decode_celt!(src: CELT_TRANSITION_SILENCE[..], dst: args.dst[.. overlap], samples: 120,
+                    coded_channels: args.channels, bandwidth: bandwidth, shared: false, accumulate: true)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        this.range = this.silk.final_range()
+    }
+    this.stream_mode = args.mode + 1
+    this.previous_redundancy = false
+    return ok
+}

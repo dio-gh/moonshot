@@ -1,0 +1,166 @@
+// Direction costs for one 8x8 luma block, AV1 §7.15.2.
+pri func cdef_filter.direction_costs_x86_sse42!(costs: ptr array[8] base.u32, src: roslice base.u8,
+        stride: base.u32, byte_shift: base.u32[..= 1], twelve: base.bool),
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var rows : array[8] base.x86_m128i
+    var pairs : array[4] base.x86_m128i
+    var lo : array[8] base.x86_m128i
+    var hi : array[8] base.x86_m128i
+    var mid : base.x86_m128i
+    var ones : base.x86_m128i
+    var shuffle : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var t : base.x86_m128i
+    var u : base.x86_m128i
+    var weight : base.x86_m128i
+    var cost : base.x86_m128i
+    var at : base.u64
+    var row : base.u32[..= 8]
+    var dir : base.u32[..= 8]
+
+    // The validated plane always contains these eight complete rows.
+    mid = util.make_m128i_repeat_u16(a: 128)
+    while row < 8 {
+        at = ((row as base.u64) * (args.stride as base.u64)) << args.byte_shift
+        if at > args.src.length() {
+            return nothing
+        }
+        if args.byte_shift == 0 {
+            if args.src[at ..].length() < 8 {
+                return nothing
+            }
+            t = util.make_m128i_single_u64(a: args.src[at ..].peek_u64le())
+            rows[row] = t._mm_unpacklo_epi8(b: util.make_m128i_zeroes())
+        } else {
+            if args.src[at ..].length() < 16 {
+                return nothing
+            }
+            t = util.make_m128i_slice128(a: args.src[at ..])._mm_srli_epi16(imm8: 2)
+            if args.twelve {
+                t = t._mm_srli_epi16(imm8: 2)
+            }
+            rows[row] = t._mm_and_si128(b: util.make_m128i_repeat_u16(a: 255))
+        }
+        row += 1
+    }
+
+    // Sum adjacent columns in pairs of rows. Transpose the four
+    // column-pair sums into a, b, c and d. Each holds eight rows.
+    ones = util.make_m128i_repeat_u8(a: 1)
+    row = 0
+    while row < 4 {
+        t = rows[2 * row]._mm_packus_epi16(b: rows[(2 * row) + 1])
+        pairs[row] = t._mm_maddubs_epi16(b: ones)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 256))
+        row += 1
+    }
+    t = pairs[0]._mm_unpacklo_epi16(b: pairs[1])
+    u = pairs[0]._mm_unpackhi_epi16(b: pairs[1])
+    a = t._mm_unpacklo_epi16(b: u)
+    b = t._mm_unpackhi_epi16(b: u)
+    t = pairs[2]._mm_unpacklo_epi16(b: pairs[3])
+    u = pairs[2]._mm_unpackhi_epi16(b: pairs[3])
+    c = t._mm_unpacklo_epi16(b: u)
+    d = t._mm_unpackhi_epi16(b: u)
+    t = a
+    u = b
+    a = t._mm_unpacklo_epi64(b: c)
+    b = t._mm_unpackhi_epi64(b: c)
+    c = u._mm_unpacklo_epi64(b: d)
+    d = u._mm_unpackhi_epi64(b: d)
+    lo[2] = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+    lo[1] = a._mm_add_epi16(b: b._mm_slli_si128(imm8: 2))
+    lo[1] = lo[1]._mm_add_epi16(b: c._mm_slli_si128(imm8: 4))
+    lo[1] = lo[1]._mm_add_epi16(b: d._mm_slli_si128(imm8: 6))
+    hi[1] = b._mm_srli_si128(imm8: 14)._mm_add_epi16(b: c._mm_srli_si128(imm8: 12))
+    hi[1] = hi[1]._mm_add_epi16(b: d._mm_srli_si128(imm8: 10))
+    lo[3] = d._mm_add_epi16(b: c._mm_slli_si128(imm8: 2))
+    lo[3] = lo[3]._mm_add_epi16(b: b._mm_slli_si128(imm8: 4))
+    lo[3] = lo[3]._mm_add_epi16(b: a._mm_slli_si128(imm8: 6))
+    hi[3] = c._mm_srli_si128(imm8: 14)._mm_add_epi16(b: b._mm_srli_si128(imm8: 12))
+    hi[3] = hi[3]._mm_add_epi16(b: a._mm_srli_si128(imm8: 10))
+
+    // The same projections on adjacent rows give the orthogonal axes.
+    row = 0
+    while row < 8 {
+        rows[row] = rows[row]._mm_sub_epi16(b: mid)
+        row += 1
+    }
+    a = rows[0]._mm_add_epi16(b: rows[1])
+    b = rows[2]._mm_add_epi16(b: rows[3])
+    c = rows[4]._mm_add_epi16(b: rows[5])
+    d = rows[6]._mm_add_epi16(b: rows[7])
+    lo[6] = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+    lo[7] = a._mm_add_epi16(b: b._mm_slli_si128(imm8: 2))
+    lo[7] = lo[7]._mm_add_epi16(b: c._mm_slli_si128(imm8: 4))
+    lo[7] = lo[7]._mm_add_epi16(b: d._mm_slli_si128(imm8: 6))
+    hi[7] = b._mm_srli_si128(imm8: 14)._mm_add_epi16(b: c._mm_srli_si128(imm8: 12))
+    hi[7] = hi[7]._mm_add_epi16(b: d._mm_srli_si128(imm8: 10))
+    lo[5] = d._mm_add_epi16(b: c._mm_slli_si128(imm8: 2))
+    lo[5] = lo[5]._mm_add_epi16(b: b._mm_slli_si128(imm8: 4))
+    lo[5] = lo[5]._mm_add_epi16(b: a._mm_slli_si128(imm8: 6))
+    hi[5] = c._mm_srli_si128(imm8: 14)._mm_add_epi16(b: b._mm_srli_si128(imm8: 12))
+    hi[5] = hi[5]._mm_add_epi16(b: a._mm_srli_si128(imm8: 10))
+
+    // Shift a row by its index for direction 0. Reverse the order of
+    // the rows for direction 4 (line order does not affect its cost).
+    lo[0] = rows[0]._mm_add_epi16(b: rows[1]._mm_slli_si128(imm8: 2))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[2]._mm_slli_si128(imm8: 4))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[3]._mm_slli_si128(imm8: 6))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[4]._mm_slli_si128(imm8: 8))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[5]._mm_slli_si128(imm8: 10))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[6]._mm_slli_si128(imm8: 12))
+    lo[0] = lo[0]._mm_add_epi16(b: rows[7]._mm_slli_si128(imm8: 14))
+    hi[0] = rows[1]._mm_srli_si128(imm8: 14)._mm_add_epi16(b: rows[2]._mm_srli_si128(imm8: 12))
+    hi[0] = hi[0]._mm_add_epi16(b: rows[3]._mm_srli_si128(imm8: 10))
+    hi[0] = hi[0]._mm_add_epi16(b: rows[4]._mm_srli_si128(imm8: 8))
+    hi[0] = hi[0]._mm_add_epi16(b: rows[5]._mm_srli_si128(imm8: 6))
+    hi[0] = hi[0]._mm_add_epi16(b: rows[6]._mm_srli_si128(imm8: 4))
+    hi[0] = hi[0]._mm_add_epi16(b: rows[7]._mm_srli_si128(imm8: 2))
+    lo[4] = rows[7]._mm_add_epi16(b: rows[6]._mm_slli_si128(imm8: 2))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[5]._mm_slli_si128(imm8: 4))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[4]._mm_slli_si128(imm8: 6))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[3]._mm_slli_si128(imm8: 8))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[2]._mm_slli_si128(imm8: 10))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[1]._mm_slli_si128(imm8: 12))
+    lo[4] = lo[4]._mm_add_epi16(b: rows[0]._mm_slli_si128(imm8: 14))
+    hi[4] = rows[6]._mm_srli_si128(imm8: 14)._mm_add_epi16(b: rows[5]._mm_srli_si128(imm8: 12))
+    hi[4] = hi[4]._mm_add_epi16(b: rows[4]._mm_srli_si128(imm8: 10))
+    hi[4] = hi[4]._mm_add_epi16(b: rows[3]._mm_srli_si128(imm8: 8))
+    hi[4] = hi[4]._mm_add_epi16(b: rows[2]._mm_srli_si128(imm8: 6))
+    hi[4] = hi[4]._mm_add_epi16(b: rows[1]._mm_srli_si128(imm8: 4))
+    hi[4] = hi[4]._mm_add_epi16(b: rows[0]._mm_srli_si128(imm8: 2))
+
+    // Pair lines of the same length across the two halves. Reverse
+    // the high 7 or 3 sums and interleave with the low 8, padding
+    // unpaired lines with zero. Multiply each pair by its line weight.
+    while dir < 8 {
+        if (dir & 3) == 2 {
+            cost = lo[dir]._mm_madd_epi16(b: lo[dir])._mm_mullo_epi32(b: util.make_m128i_repeat_u32(a: 105))
+        } else {
+            if (dir & 3) == 0 {
+                shuffle = util.make_m128i_multiple_u64(a00: 0x0706_0908_0B0A_0D0C, a01: 0xFFFF_0100_0302_0504)
+                weight = util.make_m128i_multiple_u32(a00: 840, a01: 420, a02: 280, a03: 210)
+            } else {
+                shuffle = util.make_m128i_multiple_u64(a00: 0xFFFF_0100_0302_0504, a01: 0xFFFF_FFFF_FFFF_FFFF)
+                weight = util.make_m128i_multiple_u32(a00: 420, a01: 210, a02: 140, a03: 105)
+            }
+            t = hi[dir]._mm_shuffle_epi8(b: shuffle)
+            a = lo[dir]._mm_unpacklo_epi16(b: t)
+            b = lo[dir]._mm_unpackhi_epi16(b: t)
+            cost = a._mm_madd_epi16(b: a)._mm_mullo_epi32(b: weight)
+            weight = util.make_m128i_repeat_u32(a: 105)
+            if (dir & 3) == 0 {
+                weight = util.make_m128i_multiple_u32(a00: 168, a01: 140, a02: 120, a03: 105)
+            }
+            cost = cost._mm_add_epi32(b: b._mm_madd_epi16(b: b)._mm_mullo_epi32(b: weight))
+        }
+        cost = cost._mm_add_epi32(b: cost._mm_srli_si128(imm8: 8))
+        args.costs[dir] = cost._mm_add_epi32(b: cost._mm_srli_si128(imm8: 4)).truncate_u32()
+        dir += 1
+    }
+}

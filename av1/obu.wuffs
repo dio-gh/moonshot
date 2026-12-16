@@ -1,0 +1,160 @@
+// Low-overhead OBU framing and raw, most-significant-bit-first syntax.
+// AV1 Bitstream & Decoding Process Specification v1.0.0 Errata 1, §§5–6.
+
+pub status "#bad AV1 bitstream"
+pub status "#truncated AV1 bitstream"
+pub status "#unsupported AV1 feature"
+
+pri struct bit_reader?(
+    position : base.u64,
+    exhausted : base.bool,
+)
+
+pri func bit_reader.start!() {
+    this.position = 0
+    this.exhausted = false
+}
+
+pri func bit_reader.read!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var value : base.u32
+    var i : base.u32
+    var offset : base.u64
+    var shift : base.u32[..= 7]
+
+    while i < args.n {
+        offset = this.position >> 3
+        if offset >= args.src.length() {
+            this.exhausted = true
+            return 0
+        }
+        shift = ((this.position & 7) as base.u32) ^ 7
+        value = (value ~mod<< 1) | (((args.src[offset] as base.u32) >> shift) & 1)
+        this.position ~sat+= 1
+        i ~sat+= 1
+    }
+    return value
+}
+
+// Literal fields in the decoder model can occupy a full 32 bits.
+pri func bit_reader.wide!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var high : base.u32
+    var low : base.u32
+
+    if args.n <= 16 {
+        low = this.read!(src: args.src, n: args.n)
+        return low
+    }
+    high = this.read!(src: args.src, n: args.n - 16)
+    low = this.read!(src: args.src, n: 16)
+    return (high ~mod<< 16) | low
+}
+
+pri func bit_reader.align_zero!(src: roslice base.u8) base.status {
+    var n : base.u32[..= 7]
+    var value : base.u32
+
+    n = ((8 ~mod- this.position) & 7) as base.u32
+    value = this.read!(src: args.src, n: n)
+    if this.exhausted or (value <> 0) {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func bit_reader.trailing_bits!(src: roslice base.u8) base.status {
+    var value : base.u32
+    var status : base.status
+    var offset : base.u64
+
+    value = this.read!(src: args.src, n: 1)
+    if value <> 1 {
+        return "#bad AV1 bitstream"
+    }
+    status = this.align_zero!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    offset = this.position >> 3
+    while offset < args.src.length() {
+        if args.src[offset] <> 0 {
+            return "#bad AV1 bitstream"
+        }
+        offset ~sat+= 1
+    }
+    return ok
+}
+
+pri struct obu_reader?(
+    packet_bounded : base.bool,
+    has_extension : base.bool,
+    extension : base.u32,
+    kind : base.u32,
+    start : base.u64,
+    end : base.u64,
+)
+
+// Low-overhead streams carry explicit sizes. In a bounded Matroska packet
+// or CodecPrivate, only the final OBU may take the remaining bytes instead.
+// Padded LEB128 is legal, with at most eight coded bytes.
+pri func obu_reader.next!(src: roslice base.u8) base.status {
+    var cursor : base.u64
+    var shift : base.u32[..= 49]
+    var value : base.u32
+    var size : base.u64
+    var length : base.u64
+    var has_size : base.bool
+
+    length = args.src.length()
+    cursor = this.end
+    if cursor >= args.src.length() {
+        return "#truncated AV1 bitstream"
+    }
+    value = args.src[cursor] as base.u32
+    cursor ~sat+= 1
+    if (value & 0x80) <> 0 {
+        return "#bad AV1 bitstream"
+    }
+    has_size = (value & 2) <> 0
+    this.kind = (value >> 3) & 15
+    this.extension = 0
+    this.has_extension = (value & 4) <> 0
+    if this.has_extension {
+        if cursor >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        value = args.src[cursor] as base.u32
+        cursor ~sat+= 1
+        // §6.2. The reserved bits in both headers are ignored by decoders.
+        this.extension = value & 0xF8
+    }
+    if not has_size {
+        if not this.packet_bounded {
+            return "#unsupported AV1 feature"
+        }
+        size = length ~sat- cursor
+    }
+    while has_size {
+        if cursor >= args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        value = args.src[cursor] as base.u32
+        cursor ~sat+= 1
+        size |= ((value & 127) as base.u64) << shift
+        if value < 128 {
+            break
+        }
+        if shift > 42 {
+            return "#bad AV1 bitstream"
+        }
+        shift += 7
+    }
+    if size > 0xFFFF_FFFF {
+        return "#bad AV1 bitstream"
+    }
+    if size > (length ~sat- cursor) {
+        return "#truncated AV1 bitstream"
+    }
+    this.start = cursor
+    this.end = cursor ~sat+ size
+    return ok
+}

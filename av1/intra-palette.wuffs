@@ -1,0 +1,320 @@
+// AV1 v1.0.0 Errata 1, palette mode syntax and palette prediction.
+
+pri struct palette_intra?() + (
+    index_map : array[2] array[4096] base.u8,
+    cdf : array[108] array[15] base.u16,
+    size : array[2] base.u32,
+    visible_width : array[2] base.u32,
+    visible_height : array[2] base.u32,
+    color : array[3] array[8] base.u16,
+    cache : array[16] base.u16,
+    above_size : array[2] array[1024] base.u32,
+    // Left neighbors are always on the current superblock row.
+    // The first column ignores the left cache. Later columns have
+    // already written that row, so 32 luma MI positions suffice
+    // across both superblock sizes. Y and UV use luma coordinates.
+    left_size : array[2] array[32] base.u32,
+    above_color : array[2] array[1024] array[8] base.u16,
+    left_color : array[2] array[32] array[8] base.u16,
+)
+
+pri const PALETTE_CONTEXT : roarray[9] base.u32[..= 4] = [0, 0, 0, 0, 0, 4, 3, 2, 1]
+
+pri func palette_intra.begin!() {
+    var i : base.u32[..= 108]
+    var j : base.u32[..= 15]
+
+    this.clear_current!()
+    while i < 108 {
+        j = 0
+        while j < 15,
+                inv i < 108, {
+            this.cdf[i][j] = PALETTE_INITIAL_CDFS[i][j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func palette_intra.clear_current!() {
+    this.size[0] = 0
+    this.size[1] = 0
+}
+
+// The palette cache contains Y or U values in sorted order. AV1 counts
+// above palettes for mode syntax at 64-pixel boundaries but omits their colors.
+pri func palette_intra.merge_cache!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        plane: base.u32[..= 1]) base.u32[..= 16] {
+    var above : base.u32[..= 8]
+    var left : base.u32[..= 8]
+    var above_end : base.u32[..= 8]
+    var left_end : base.u32[..= 8]
+    var count : base.u32[..= 16]
+    var next_above : base.u32[..= 65536]
+    var next_left : base.u32[..= 65536]
+    var next : base.u32[..= 65535]
+    var last : base.u32[..= 65536]
+
+    if (args.y & 15) <> 0 {
+        above_end = this.above_size[args.plane][args.x].min(no_more_than: 8)
+    }
+    if args.x > 0 {
+        left_end = this.left_size[args.plane][args.y & 31].min(no_more_than: 8)
+    }
+    last = 65536
+    while (count < 16) and ((above < above_end) or (left < left_end)) {
+        next_above = 65536
+        next_left = 65536
+        if (above < 8) and (above < above_end) {
+            next_above = this.above_color[args.plane][args.x][above] as base.u32
+        }
+        if (left < 8) and (left < left_end) {
+            next_left = this.left_color[args.plane][args.y & 31][left] as base.u32
+        }
+        if (next_above <= next_left) and (above < 8) {
+            above += 1
+        }
+        if (next_left <= next_above) and (left < 8) {
+            left += 1
+        }
+        next_above = next_above.min(no_more_than: next_left)
+        next = next_above.min(no_more_than: 65535)
+        if next <> last {
+            this.cache[count] = next as base.u16
+            count += 1
+            last = next
+        }
+    }
+    return count
+}
+
+pri func palette_intra.remember!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        end_x: base.u32[..= 1024], end_y: base.u32[..= 4096]) {
+    var plane : base.u32[..= 2]
+    var cell : base.u32[..= 4096]
+    var i : base.u32[..= 8]
+    var count : base.u32[..= 8]
+
+    while plane < 2 {
+        count = this.size[plane].min(no_more_than: 8)
+        cell = args.x
+        while (cell < 1024) and (cell < args.end_x),
+                inv plane < 2, {
+            this.above_size[plane][cell] = count
+            i = 0
+            while (i < 8) and (i < count),
+                    inv plane < 2,
+                    inv cell < 1024, {
+                this.above_color[plane][cell][i] = this.color[plane][i]
+                i += 1
+            }
+            cell += 1
+        }
+        cell = args.y
+        while (cell < 4096) and (cell < args.end_y),
+                inv plane < 2, {
+            this.left_size[plane][cell & 31] = count
+            i = 0
+            while (i < 8) and (i < count),
+                    inv plane < 2,
+                    inv cell < 4096, {
+                this.left_color[plane][cell & 31][i] = this.color[plane][i]
+                i += 1
+            }
+            cell += 1
+        }
+        plane += 1
+    }
+}
+
+// Each color is ranked by its weighted neighbor count, then by ascending index.
+// The low 24 bits pack eight 3-bit indices. Bits 24..26 hold the CDF context.
+// A neighbor value of 8 means that position lies outside the coding block.
+pri func symbol_reader.palette_index_context(n: base.u32[..= 8], left: base.u32[..= 8],
+        above_left: base.u32[..= 8], above: base.u32[..= 8]) base.u32 {
+    var rank : base.u32[..= 8]
+    var color : base.u32[..= 8]
+    var selected : base.u32[..= 7]
+    var used : base.u32
+    var score : base.u32[..= 5]
+    var key : base.u32[..= 48]
+    var best_key : base.u32[..= 48]
+    var hash : base.u32
+    var result : base.u32
+
+    while rank < 8 {
+        color = 0
+        best_key = 0
+        selected = rank
+        while (color < 8) and (color < args.n),
+                inv rank < 8, {
+            if ((used >> color) & 1) == 0 {
+                score = 0
+                if color == args.left {
+                    score = 2
+                }
+                if color == args.above_left {
+                    score = (score & 2) + 1
+                }
+                if color == args.above {
+                    score = (score & 3) + 2
+                }
+                key = (8 * score) + (8 - color)
+                if key > best_key {
+                    best_key = key
+                    selected = color
+                }
+            }
+            color += 1
+        }
+        used |= (1 as base.u32) << selected
+        result |= selected << (rank * 3)
+        if rank == 0 {
+            hash = (best_key ~sat- 1) >> 3
+        } else if rank < 3 {
+            hash ~sat+= 2 * ((best_key ~sat- 1) >> 3)
+        }
+        rank += 1
+    }
+    return result | (PALETTE_CONTEXT[hash.min(no_more_than: 8)] << 24)
+}
+
+pri func symbol_reader.read_palette_literal!(src: roslice base.u8,
+        cdf: ptr array[15] base.u16, n: base.u32[..= 12]) base.u32 {
+    var i : base.u32[..= 12]
+    var value : base.u32
+    var bit : base.u32
+
+    while (i < 12) and (i < args.n) {
+        bit = this.read_symbol!(src: args.src, cdf: args.cdf, n: 2, adapt: false)
+        value = (value ~mod<< 1) | (bit & 1)
+        i += 1
+    }
+    return value
+}
+
+pri func symbol_reader.read_palette_uniform!(src: roslice base.u8, cdf: ptr array[15] base.u16,
+        n: base.u32[..= 8]) base.u32[..= 7] {
+    var bits : base.u32[..= 3]
+    var threshold : base.u32
+    var value : base.u32
+    var bit : base.u32
+
+    bits = 1
+    while (bits < 3) and (((1 as base.u32) << bits) < args.n) {
+        bits += 1
+    }
+    threshold = ((1 as base.u32) << bits) ~sat- args.n
+    value = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: bits ~sat- 1)
+    if value >= threshold {
+        bit = this.read_palette_literal!(src: args.src, cdf: args.cdf, n: 1)
+        value = ((2 ~mod* value) ~sat- threshold) ~sat+ bit
+    }
+    return value & 7
+}
+
+// Decode the visible portion in diagonal order, from the highest column in
+// each diagonal to the lowest. Prediction extends the last visible column and row.
+pri func symbol_reader.read_palette_map!(src: roslice base.u8,
+        cdfs: ptr array[108] array[15] base.u16, map: ptr array[4096] base.u8,
+        colors: base.u32[..= 8], plane: base.u32[..= 1], adapt: base.bool,
+        visible_width: base.u32[..= 64], visible_height: base.u32[..= 64]) base.status {
+    var base_model : base.u32[..= 65]
+    var model : base.u32[..= 69]
+    var diagonal : base.u32[..= 127]
+    var cursor : base.u32[..= 64]
+    var limit : base.u32
+    var extent : base.u32[..= 128]
+    var x : base.u32[..= 63]
+    var y : base.u32[..= 63]
+    var index : base.u32[..= 4095]
+    var left : base.u32[..= 8]
+    var above_left : base.u32[..= 8]
+    var above : base.u32[..= 8]
+    var ranked : base.u32
+    var symbol : base.u32
+    var first : base.u32[..= 7]
+
+    if (args.colors < 2) or (args.visible_width == 0) or (args.visible_height == 0) {
+        return "#bad AV1 bitstream"
+    }
+    base_model = (5 * (args.colors - 2)) + (35 * args.plane)
+    first = this.read_palette_uniform!(src: args.src, cdf: args.cdfs[107][..] as ptr array[15] base.u16,
+            n: args.colors)
+    args.map[0] = first as base.u8
+    diagonal = 1
+    while (diagonal < 127) and (diagonal < ((args.visible_width + args.visible_height) - 1)) {
+        extent = diagonal + 1
+        cursor = extent.min(no_more_than: args.visible_width)
+        limit = (diagonal + 1) ~sat- args.visible_height
+        while cursor > limit,
+                inv diagonal < 127, {
+            if cursor == 0 {
+                break
+            }
+            x = cursor - 1
+            y = (diagonal ~sat- x) & 63
+            index = (y << 6) | x
+            left = 8
+            above_left = 8
+            above = 8
+            if x > 0 {
+                left = (args.map[index ~sat- 1] & 7) as base.u32
+            }
+            if y > 0 {
+                above = (args.map[index ~sat- 64] & 7) as base.u32
+                if x > 0 {
+                    above_left = (args.map[index ~sat- 65] & 7) as base.u32
+                }
+            }
+            ranked = this.palette_index_context(n: args.colors, left: left, above_left: above_left, above: above)
+            model = (ranked >> 24) & 7
+            model = base_model + model.min(no_more_than: 4)
+            symbol = this.read_symbol!(src: args.src,
+                    cdf: args.cdfs[model][..] as ptr array[15] base.u16, n: args.colors, adapt: args.adapt)
+            if this.invalid or (symbol >= args.colors) {
+                return "#bad AV1 bitstream"
+            }
+            args.map[index] = ((ranked >> (3 * (symbol & 7))) & 7) as base.u8
+            cursor -= 1
+        }
+        diagonal += 1
+    }
+    if this.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func palette_intra.index(plane: base.u32[..= 1], x: base.u32[..= 63], y: base.u32[..= 63],
+        visible_width: base.u32[..= 64], visible_height: base.u32[..= 64]) base.u32[..= 7] {
+    var x : base.u32[..= 63]
+    var y : base.u32[..= 63]
+
+    x = args.x.min(no_more_than: args.visible_width ~sat- 1)
+    y = args.y.min(no_more_than: args.visible_height ~sat- 1)
+    return (this.index_map[args.plane][(y << 6) | x] & 7) as base.u32
+}
+
+// Color values are kept in u16 so the same index plane predicts 8-bit and
+// high-bit-depth samples. One chroma index map selects both U and V colors.
+pri func palette_intra.prediction(plane: base.u32[..= 1], x: base.u32[..= 63],
+        y: base.u32[..= 63], visible_width: base.u32[..= 64], visible_height: base.u32[..= 64],
+        colors: ptr array[8] base.u16) base.u16 {
+    var index : base.u32[..= 7]
+
+    index = this.index(plane: args.plane, x: args.x, y: args.y,
+            visible_width: args.visible_width, visible_height: args.visible_height)
+    return args.colors[index]
+}
+
+pri func palette_intra.sample(plane: base.u32[..= 2], x: base.u32[..= 63], y: base.u32[..= 63]) base.u16 {
+    var map_plane : base.u32[..= 1]
+    var index : base.u32[..= 7]
+
+    map_plane = args.plane.min(no_more_than: 1)
+    index = this.index(plane: map_plane, x: args.x, y: args.y,
+            visible_width: this.visible_width[map_plane].min(no_more_than: 64),
+            visible_height: this.visible_height[map_plane].min(no_more_than: 64))
+    return this.color[args.plane][index]
+}

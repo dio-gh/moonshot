@@ -1,0 +1,786 @@
+// Uncompressed temporal headers, AV1 §§6.8–6.10 and 7.20.
+
+pri func frame_prefix.read_sequence!(src: roslice base.u8) base.status {
+    var status : base.status
+    var count : base.u64
+    var i : base.u32[..= 512]
+    var changed : base.bool
+    var updated : base.bool
+    var diff : base.u8
+
+    status = this.sequence.parse!(src: args.src)
+    if not status.is_ok() {
+        // A bad replacement sequence must not change the active configuration.
+        if this.have_sequence {
+            this.sequence.parse!(src: this.sequence_payload[.. this.sequence_bytes])
+        }
+        return status
+    }
+    // Trailing zero bytes beyond the syntax are padding. For the supported
+    // 32 operating points, even 32-bit delays and timing fit in 512 bytes.
+    count = this.sequence.bits.position >> 3
+    if (count > 512) or (count > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    changed = (not this.have_sequence) or (count <> (this.sequence_bytes as base.u64))
+    while (not changed) and (i < 512) and ((i as base.u64) < count) and
+            ((i as base.u64) < args.src.length()) {
+        diff = args.src[i as base.u64] ^ this.sequence_payload[i]
+        if diff <> 0 {
+            updated = true
+            changed = (diff & (255 ^ this.sequence.operating_update_mask(
+                    byte_start: (i * 8) as base.u64))) <> 0
+        }
+        i += 1
+    }
+    if changed {
+        status = this.refs.configure!(order_hint_bits: this.sequence.order_hint_bits,
+                frame_id_bits: this.sequence.frame_id_bits,
+                delta_frame_id_bits: this.sequence.delta_frame_id_bits)
+        if not status.is_ok() {
+            return status
+        }
+        this.copy_cdf_valid = 0
+        this.entropy_valid_slots = 0
+        this.motion_proof.invalidate!(mask: 255)
+    }
+    if changed or updated {
+        // Keep rollback bytes current even for timing-only updates.
+        i = 0
+        while (i < 512) and ((i as base.u64) < count) and ((i as base.u64) < args.src.length()) {
+            this.sequence_payload[i] = args.src[i as base.u64]
+            i += 1
+        }
+        this.sequence_bytes = i
+    }
+    this.have_sequence = true
+    return ok
+}
+
+// Inspect the next uncompressed header and advance the metadata reference map
+// after its syntax and alignment have been validated. The offsets and getters
+// apply after success. Feed all headers in coded order when using this method.
+pub func frame_prefix.next_header!(src: roslice base.u8, offset: base.u64) base.status {
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+    var payload : roslice base.u8
+
+    status = this.next!(src: args.src, offset: args.offset)
+    if not status.is_ok() {
+        return status
+    }
+    start = this.obu.start
+    end = this.obu.end
+    if (start > end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    payload = args.src[start .. end]
+    this.reset_header!()
+    if this.frame_type_code == 4 {
+        status = this.read_existing_header!(src: payload)
+    } else {
+        status = this.read_coded_header!(src: payload)
+    }
+    this.parsed_header = status.is_ok()
+    if this.parsed_header {
+        this.stage_inter_copy_cdfs!()
+        this.stage_frame_entropy!()
+        this.motion_proof.invalidate!(mask: this.effective_refresh_mask)
+    }
+    return status
+}
+
+pri func frame_prefix.reset_header!() {
+    this.frame.sub_x = this.sequence.sub_x
+    this.frame.sub_y = this.sequence.sub_y
+    this.frame.matrix_identity = this.sequence.matrix_identity
+    this.frame.twelve = this.sequence.bit_depth == 12
+    this.frame.bits.start!()
+    this.frame.bits.position = this.bits.position
+    this.frame.allow_intrabc = false
+    this.frame.upscaled_width = 0
+    this.frame.superres_denom = 8
+    this.header_end = this.bits.position
+    this.tile_group_start = this.obu.end
+    this.size_ref = 7
+    this.resolved_type = this.frame_type_code
+    this.resolved_hint = this.hint
+    this.resolved_primary = 8
+    this.effective_refresh_mask = this.refresh_mask
+    this.high_precision_mv = 0
+    this.interpolation = 0
+    this.motion_mode_switchable = 0
+    this.ref_frame_mvs = 0
+    this.intra_refs = 0
+    this.compound_refs = 0
+    this.skip_present = 0
+    this.skip_first = 7
+    this.skip_second = 7
+    this.warped_motion = 0
+    this.frame_end_update_cdf_disabled = 1
+    this.frame.tile_cols = 0
+    this.frame.tile_rows = 0
+    this.frame.tile_size_bytes = 0
+    this.frame.base_q = 0
+}
+
+pri func frame_prefix.read_existing_header!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    if this.obu.kind == 6 {
+        return "#bad AV1 bitstream"
+    }
+    status = this.frame.bits.trailing_bits!(src: args.src)
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.refs.show_existing!(slot: this.slot_index, display_frame_id: this.id)
+    if not status.is_ok() {
+        // A missing pre-seek slot differs from a mismatched display ID,
+        // a non-showable picture or a repeated show of an existing key.
+        if (this.refs.valid_mask() & ((1 as base.u32) << (this.slot_index & 7))) == 0 {
+            this.recovery_candidates = this.refs.valid_mask()
+        }
+        return status
+    }
+    this.frame.grain[..].copy_from_slice!(s: this.grain_banks[this.slot_index & 7][..])
+    this.resolved_type = this.refs.slot_frame_type(slot: this.slot_index)
+    this.resolved_hint = this.refs.slot_order_hint(slot: this.slot_index)
+    this.frame.upscaled_width = this.refs.slot_width(slot: this.slot_index).min(no_more_than: 65536)
+    this.frame.width = this.slot_coded_widths[this.slot_index & 7].min(no_more_than: 65536)
+    this.frame.height = this.refs.slot_height(slot: this.slot_index).min(no_more_than: 65536)
+    this.render_w = this.refs.slot_render_width(slot: this.slot_index).min(no_more_than: 65536)
+    this.render_h = this.refs.slot_render_height(slot: this.slot_index).min(no_more_than: 65536)
+    if this.resolved_type == 0 {
+        this.effective_refresh_mask = 255
+        this.load_segment_features!(slot: this.slot_index & 7)
+        this.restore_loop_filter_deltas!(slot: this.slot_index & 7)
+        this.read_global_motion!(src: args.src, inter: false)
+        this.save_reference_header_state!()
+    }
+    return ok
+}
+
+pri func frame_prefix.read_coded_header!(src: roslice base.u8) base.status {
+    var status : base.status
+    var inter : base.bool
+    var monochrome : base.bool
+    var i : base.u32[..= 8]
+    var value : base.u32
+
+    inter = (this.frame_type_code & 1) <> 0
+    monochrome = this.sequence.monochrome <> 0
+    status = this.refs.begin_frame!(frame_type: this.frame_type_code, shown: this.shown(),
+            showable: this.showable(), frame_id: this.id, order_hint: this.hint,
+            refresh_flags: this.refresh_mask)
+    if not status.is_ok() {
+        return status
+    }
+    if (inter or (this.refresh_mask <> 255)) and this.resilient and
+            (this.sequence.order_hint_bits <> 0) {
+        while i < 8 {
+            value = this.frame.bits.read!(src: args.src, n: this.sequence.order_hint_bits)
+            if this.frame.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            status = this.refs.check_order_hint!(slot: i, order_hint: value)
+            if not status.is_ok() {
+                return status
+            }
+            i += 1
+        }
+    }
+    if inter {
+        status = this.read_reference_indices!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        this.force_integer_mv = true
+    }
+    status = this.read_frame_size!(src: args.src, inter: inter)
+    if not status.is_ok() {
+        return status
+    }
+    if inter {
+        this.read_motion_header!(src: args.src)
+    } else if this.frame.screen_content_tools and (this.frame.width == this.frame.output_width()) {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        this.frame.allow_intrabc = value <> 0
+    }
+    if (this.sequence.reduced == 0) and (not this.frame.disable_cdf_update) {
+        this.frame_end_update_cdf_disabled = this.frame.bits.read!(src: args.src, n: 1)
+    }
+    status = this.frame.parse_tile_info!(src: args.src,
+            use_128_superblock: this.sequence.use_128_superblock)
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if this.resolved_primary < 8 {
+        this.load_segment_features!(slot: this.resolved_primary & 7)
+    }
+    status = this.frame.parse_quantization!(src: args.src, monochrome: monochrome,
+            separate_uv_delta_q: this.sequence.separate_uv_delta_q, primary: this.resolved_primary < 8)
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if not status.is_ok() {
+        return status
+    }
+    this.frame.reset_filters!()
+    this.frame.select_tx_size = false
+    if not this.frame.lossless {
+        if not this.frame.allow_intrabc {
+            if this.resolved_primary < 8 {
+                this.restore_loop_filter_deltas!(slot: this.resolved_primary & 7)
+            }
+            this.frame.parse_filters!(src: args.src, monochrome: monochrome,
+                    enable_cdef: this.sequence.enable_cdef,
+                    enable_restoration: this.sequence.enable_restoration,
+                    use_128_superblock: this.sequence.use_128_superblock)
+        }
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        this.frame.select_tx_size = value <> 0
+    } else if (this.frame.output_width() <> this.frame.width) and this.sequence.enable_restoration {
+        // CodedLossless suppresses deblock, CDEF and tx_mode_select.
+        // Only AllLossless also suppresses restoration after upscaling.
+        this.frame.parse_restoration!(src: args.src, monochrome: monochrome,
+                use_128_superblock: this.sequence.use_128_superblock)
+    }
+    if inter {
+        this.compound_refs = this.frame.bits.read!(src: args.src, n: 1)
+        if (this.compound_refs <> 0) and (this.sequence.order_hint_bits <> 0) {
+            this.read_skip_mode!(src: args.src)
+        }
+        if (not this.resilient) and this.sequence.enable_warped_motion {
+            this.warped_motion = this.frame.bits.read!(src: args.src, n: 1)
+        }
+    }
+    value = this.frame.bits.read!(src: args.src, n: 1)
+    this.frame.reduced_tx_set = value <> 0
+    this.read_global_motion!(src: args.src, inter: inter)
+    status = this.frame.parse_grain!(src: args.src, inter: this.frame_type_code == 1, monochrome: monochrome,
+            present: this.sequence.film_grain and (this.is_shown or this.is_showable))
+    if not status.is_ok() {
+        return status
+    }
+    if this.frame.grain_ref < 8 {
+        status = this.restore_grain!()
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    this.header_end = this.frame.bits.position
+    if this.obu.kind == 6 {
+        status = this.frame.bits.align_zero!(src: args.src)
+        this.tile_group_start = this.obu.start ~sat+ (this.frame.bits.position >> 3)
+        if this.tile_group_start >= this.obu.end {
+            return "#truncated AV1 bitstream"
+        }
+    } else {
+        status = this.frame.bits.trailing_bits!(src: args.src)
+    }
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    if not status.is_ok() {
+        return status
+    }
+    this.prove_temporal_motion!()
+    status = this.refs.commit_frame!(width: this.frame.output_width(), height: this.frame.height,
+            render_width: this.render_w, render_height: this.render_h)
+    if status.is_ok() {
+        this.save_reference_header_state!()
+    }
+    return status
+}
+
+pri func frame_prefix.restore_loop_filter_deltas!(slot: base.u32[..= 7]) {
+    var i : base.u32[..= 8]
+
+    while i < 8 {
+        this.frame.loop_filter_ref_deltas[i] = this.loop_filter_ref_banks[args.slot][i]
+        i += 1
+    }
+    this.frame.loop_filter_mode_deltas[0] = this.loop_filter_mode_banks[args.slot][0]
+    this.frame.loop_filter_mode_deltas[1] = this.loop_filter_mode_banks[args.slot][1]
+}
+
+// Committed header state used by load_previous() in later inter frames.
+pri func frame_prefix.save_reference_header_state!() {
+    var slot : base.u32[..= 8]
+    var i : base.u32[..= 8]
+    var j : base.u32[..= 6]
+
+    while slot < 8 {
+        if (this.effective_refresh_mask & ((1 as base.u32) << slot)) <> 0 {
+            this.save_segment_features!(slot: slot)
+            this.grain_banks[slot][..].copy_from_slice!(s: this.frame.grain[..])
+            this.slot_coded_widths[slot] = this.frame.width
+            i = 0
+            while i < 8,
+                    inv slot < 8, {
+                this.loop_filter_ref_banks[slot][i] = this.frame.loop_filter_ref_deltas[i]
+                i += 1
+            }
+            this.loop_filter_mode_banks[slot][0] = this.frame.loop_filter_mode_deltas[0]
+            this.loop_filter_mode_banks[slot][1] = this.frame.loop_filter_mode_deltas[1]
+            i = 0
+            while i < 7,
+                    inv slot < 8, {
+                j = 0
+                while j < 6,
+                        inv slot < 8,
+                        inv i < 7, {
+                    this.global_banks[slot][i][j] = this.global_models[i][j]
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        slot += 1
+    }
+}
+
+pri func frame_prefix.read_reference_indices!(src: roslice base.u8) base.status {
+    var status : base.status
+    var i : base.u32[..= 7]
+    var slot : base.u32
+    var delta : base.u32
+    var value : base.u32
+    var short_signaling : base.bool
+    var absent : base.bool
+    var needed : base.u64
+    var last : base.u32
+    var gold : base.u32
+
+    if this.sequence.order_hint_bits <> 0 {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        short_signaling = value <> 0
+        if short_signaling {
+            last = this.frame.bits.read!(src: args.src, n: 3)
+            gold = this.frame.bits.read!(src: args.src, n: 3)
+            if this.frame.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            status = this.refs.set_frame_refs!(last: last & 7, gold: gold & 7)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    while i < 7 {
+        if short_signaling {
+            slot = this.refs.indices[i]
+        } else {
+            slot = this.frame.bits.read!(src: args.src, n: 3)
+        }
+        if this.sequence.frame_id_bits <> 0 {
+            delta = this.frame.bits.read!(src: args.src, n: this.sequence.delta_frame_id_bits)
+            delta ~sat+= 1
+        }
+        if this.frame.bits.exhausted {
+            return "#truncated AV1 bitstream"
+        }
+        // Check the entire reference list before classifying a missing
+        // pre-seek slot. A stale ID on a present slot is still an error.
+        if (this.refs.valid_mask() & ((1 as base.u32) << (slot & 7))) == 0 {
+            absent = true
+            i += 1
+            continue
+        }
+        status = this.refs.use_reference!(reference: i, slot: slot, delta_frame_id: delta)
+        if not status.is_ok() {
+            return status
+        }
+        this.reference_hints[i] = this.refs.slot_order_hint(slot: slot)
+        this.reference_widths[i] = this.refs.slot_width(slot: slot)
+        this.reference_coded_widths[i] = this.slot_coded_widths[slot & 7]
+        this.reference_heights[i] = this.refs.slot_height(slot: slot)
+        this.reference_types[i] = this.refs.slot_frame_type(slot: slot)
+        if (this.reference_types[i] & 1) == 0 {
+            this.intra_refs |= (1 as base.u32) << i
+        }
+        i += 1
+    }
+    if absent {
+        // The size and entropy state can depend on the absent slots. It
+        // is not possible to validate or reconstruct the remaining frame.
+        // A lower bound in bits is 1 for size or render, 2 for filter
+        // and motion switches, 1 for tile spacing, 10 for quantization,
+        // 1 for segmentation, 2 for reference and transform selection,
+        // and 7 global-motion flags. Require trailing bits for a split
+        // header or at least one tile byte for a combined frame.
+        needed = (this.frame.bits.position ~sat+ 32) >> 3
+        if this.obu.kind == 6 {
+            needed = ((this.frame.bits.position ~sat+ 31) >> 3) + 1
+        }
+        if this.is_shown and (needed <= args.src.length()) {
+            this.recovery_candidates = this.refs.staged_valid_mask() & (255 ^ this.refresh_mask)
+        }
+        this.refs.active = false
+        return "#bad AV1 bitstream"
+    }
+    this.resolved_primary = this.refs.primary_slot(primary_ref: this.primary_ref_idx)
+    return ok
+}
+
+pri func frame_prefix.read_frame_size!(src: roslice base.u8, inter: base.bool) base.status {
+    var i : base.u32[..= 7]
+    var value : base.u32
+    var slot : base.u32
+    var status : base.status
+
+    if args.inter and this.size_override and (not this.resilient) {
+        while i < 7 {
+            value = this.frame.bits.read!(src: args.src, n: 1)
+            if value <> 0 {
+                this.size_ref = i
+                slot = this.refs.reference_slot(reference: i)
+                this.frame.width = this.refs.slot_width(slot: slot).min(no_more_than: 65536)
+                this.frame.height = this.refs.slot_height(slot: slot).min(no_more_than: 65536)
+                this.render_w = this.refs.slot_render_width(slot: slot).min(no_more_than: 65536)
+                this.render_h = this.refs.slot_render_height(slot: slot).min(no_more_than: 65536)
+                break
+            }
+            i += 1
+        }
+    }
+    if this.size_ref == 7 {
+        this.frame.width = this.sequence.max_width
+        this.frame.height = this.sequence.max_height
+        if this.size_override {
+            value = this.frame.bits.read!(src: args.src, n: this.sequence.width_bits)
+            this.frame.width = (value & 65535) + 1
+            value = this.frame.bits.read!(src: args.src, n: this.sequence.height_bits)
+            this.frame.height = (value & 65535) + 1
+        }
+        if (this.frame.width > this.sequence.max_width) or
+                (this.frame.height > this.sequence.max_height) {
+            return "#bad AV1 bitstream"
+        }
+    }
+    status = this.frame.read_superres!(src: args.src, enabled: this.sequence.enable_superres,
+            monochrome: this.sequence.monochrome <> 0)
+    if not status.is_ok() {
+        return status
+    }
+    // The size ratio applies to every named reference, including unused
+    // names and frames whose blocks all happen to be intra coded.
+    if args.inter {
+        i = 0
+        while i < 7 {
+            if (this.reference_widths[i] > (this.frame.width * 2)) or
+                    (this.reference_heights[i] > (this.frame.height * 2)) or
+                    (this.frame.width > (this.reference_widths[i] ~mod* 16)) or
+                    (this.frame.height > (this.reference_heights[i] ~mod* 16)) {
+                return "#bad AV1 bitstream"
+            }
+            i += 1
+        }
+    }
+    if this.size_ref == 7 {
+        this.render_w = this.frame.output_width()
+        this.render_h = this.frame.height
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            value = this.frame.bits.read!(src: args.src, n: 16)
+            this.render_w = (value & 65535) + 1
+            value = this.frame.bits.read!(src: args.src, n: 16)
+            this.render_h = (value & 65535) + 1
+        }
+    }
+    if this.frame.bits.exhausted {
+        return "#truncated AV1 bitstream"
+    }
+    return ok
+}
+
+pri func frame_prefix.read_motion_header!(src: roslice base.u8) {
+    var value : base.u32
+
+    if not this.force_integer_mv {
+        this.high_precision_mv = this.frame.bits.read!(src: args.src, n: 1)
+    }
+    value = this.frame.bits.read!(src: args.src, n: 1)
+    this.interpolation = 4  // SWITCHABLE.
+    if value == 0 {
+        this.interpolation = this.frame.bits.read!(src: args.src, n: 2)
+    }
+    this.motion_mode_switchable = this.frame.bits.read!(src: args.src, n: 1)
+    if (not this.resilient) and this.sequence.enable_ref_frame_mvs {
+        this.ref_frame_mvs = this.frame.bits.read!(src: args.src, n: 1)
+    }
+}
+
+pri func frame_prefix.read_skip_mode!(src: roslice base.u8) {
+    var i : base.u32[..= 7]
+    var candidate : base.u32
+    var forward : base.u32
+    var backward : base.u32
+    var forward_hint : base.u32
+    var backward_hint : base.u32
+    var candidate_hint : base.u32
+    var hint : base.u32
+    var distance : base.i32
+
+    forward = 7
+    backward = 7
+    while i < 7 {
+        hint = this.reference_hints[i]
+        distance = this.refs.relative_distance(a: hint, b: this.hint)
+        if distance < (0 as base.i32) {
+            if (forward == 7) or (this.refs.relative_distance(a: hint, b: forward_hint) > (0 as base.i32)) {
+                forward = i
+                forward_hint = hint
+            }
+        } else if distance > (0 as base.i32) {
+            if (backward == 7) or (this.refs.relative_distance(a: hint, b: backward_hint) < (0 as base.i32)) {
+                backward = i
+                backward_hint = hint
+            }
+        }
+        i += 1
+    }
+    if forward == 7 {
+        return nothing
+    }
+    candidate = backward
+    if candidate == 7 {
+        i = 0
+        while i < 7 {
+            hint = this.reference_hints[i]
+            if this.refs.relative_distance(a: hint, b: forward_hint) < (0 as base.i32) {
+                if (candidate == 7) or
+                        (this.refs.relative_distance(a: hint, b: candidate_hint) > (0 as base.i32)) {
+                    candidate = i
+                    candidate_hint = hint
+                }
+            }
+            i += 1
+        }
+    }
+    if candidate < 7 {
+        this.skip_first = forward.min(no_more_than: candidate)
+        this.skip_second = forward.max(no_less_than: candidate)
+        this.skip_present = this.frame.bits.read!(src: args.src, n: 1)
+    }
+}
+
+// Syntax length in bits from the OBU payload start, before byte alignment.
+pub func frame_prefix.uncompressed_header_bits() base.u64 {
+    return this.header_end
+}
+
+// Absolute byte offset of the tile group in a combined frame OBU, or the end
+// of the OBU for a standalone header. A multi-tile group carries its own
+// header before the first coded tile.
+pub func frame_prefix.tile_group_offset() base.u64 {
+    return this.tile_group_start
+}
+
+pub func frame_prefix.width() base.u32 {
+    return this.frame.output_width()
+}
+
+pub func frame_prefix.height() base.u32 {
+    return this.frame.height
+}
+
+pub func frame_prefix.render_width() base.u32 {
+    return this.render_w
+}
+
+pub func frame_prefix.render_height() base.u32 {
+    return this.render_h
+}
+
+// LAST through ALTREF are numbered 0 through 6. Returns 7 when the
+// dimensions came from the sequence or the current header.
+pub func frame_prefix.size_reference() base.u32 {
+    return this.size_ref
+}
+
+pub func frame_prefix.resolved_frame_type() base.u32 {
+    return this.resolved_type
+}
+
+pub func frame_prefix.resolved_order_hint() base.u32 {
+    return this.resolved_hint
+}
+
+pub func frame_prefix.effective_refresh_flags() base.u32 {
+    return this.effective_refresh_mask
+}
+
+// The committed reference slots after the current header.
+pub func frame_prefix.valid_mask() base.u32 {
+    return this.refs.valid_mask()
+}
+
+pub func frame_prefix.primary_slot() base.u32 {
+    return this.resolved_primary
+}
+
+// LAST through ALTREF are numbered 0 through 6. Returns 8 for an absent slot.
+pub func frame_prefix.reference_slot(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or (this.frame_type_code == 4) {
+        return 8
+    }
+    return this.refs.reference_slot(reference: args.reference)
+}
+
+// Order hint at the time the reference was used, before slot refresh.
+pub func frame_prefix.reference_order_hint(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or (args.reference >= 7) {
+        return 0
+    }
+    return this.reference_hints[args.reference]
+}
+
+// Geometry of the bound picture before applying this header's refresh mask.
+pub func frame_prefix.reference_width(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or (args.reference >= 7) {
+        return 0
+    }
+    return this.reference_widths[args.reference]
+}
+
+pub func frame_prefix.reference_height(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or (args.reference >= 7) {
+        return 0
+    }
+    return this.reference_heights[args.reference]
+}
+
+// Coded frame type of the bound picture, or 4 for an absent reference.
+pub func frame_prefix.reference_frame_type(reference: base.u32) base.u32 {
+    if (not this.parsed_header) or ((this.frame_type_code & 1) == 0) or (args.reference >= 7) {
+        return 4
+    }
+    return this.reference_types[args.reference]
+}
+
+pub func frame_prefix.reference_sign_bias(reference: base.u32) base.u32 {
+    if this.refs.relative_distance(a: this.reference_order_hint(reference: args.reference),
+            b: this.hint) > (0 as base.i32) {
+        if this.reference_slot(reference: args.reference) < 8 {
+            return 1
+        }
+    }
+    return 0
+}
+
+// Bit i is set when reference i was decoded as key or intra-only.
+pub func frame_prefix.reference_intra_mask() base.u32 {
+    return this.intra_refs
+}
+
+pub func frame_prefix.bit_depth() base.u32 {
+    return this.sequence.bit_depth
+}
+
+pub func frame_prefix.subsampling_x() base.u32 {
+    return this.sequence.sub_x
+}
+
+pub func frame_prefix.subsampling_y() base.u32 {
+    return this.sequence.sub_y
+}
+
+pub func frame_prefix.monochrome() base.u32 {
+    return this.sequence.monochrome
+}
+
+pub func frame_prefix.tile_cols() base.u32 {
+    return this.frame.tile_cols
+}
+
+pub func frame_prefix.tile_rows() base.u32 {
+    return this.frame.tile_rows
+}
+
+pub func frame_prefix.tile_size_bytes() base.u32 {
+    return this.frame.tile_size_bytes
+}
+
+pub func frame_prefix.base_q() base.u32 {
+    return this.frame.base_q
+}
+
+// Loop filter reference deltas after primary-reference inheritance and
+// current-frame updates. Index 0 is INTRA, then LAST through ALTREF.
+pub func frame_prefix.loop_filter_ref_delta(reference: base.u32) base.i32 {
+    if (not this.parsed_header) or (this.frame_type_code == 4) or (args.reference >= 8) {
+        return 0
+    }
+    return this.frame.loop_filter_ref_deltas[args.reference]
+}
+
+pub func frame_prefix.loop_filter_mode_delta(mode: base.u32) base.i32 {
+    if (not this.parsed_header) or (this.frame_type_code == 4) or (args.mode >= 2) {
+        return 0
+    }
+    return this.frame.loop_filter_mode_deltas[args.mode]
+}
+
+pub func frame_prefix.integer_mv_only() base.u32 {
+    if this.force_integer_mv {
+        return 1
+    }
+    return 0
+}
+
+pub func frame_prefix.allow_high_precision_mv() base.u32 {
+    return this.high_precision_mv
+}
+
+// Fixed AV1 interpolation filters are 0 through 3. Switchable is 4.
+pub func frame_prefix.interpolation_filter() base.u32 {
+    return this.interpolation
+}
+
+pub func frame_prefix.is_motion_mode_switchable() base.u32 {
+    return this.motion_mode_switchable
+}
+
+pub func frame_prefix.use_ref_frame_mvs() base.u32 {
+    return this.ref_frame_mvs
+}
+
+pub func frame_prefix.reference_select() base.u32 {
+    return this.compound_refs
+}
+
+pub func frame_prefix.skip_mode_present() base.u32 {
+    return this.skip_present
+}
+
+// Skip-mode candidates use the same zero-based ordering as reference_slot.
+// Returns 7 when skip mode is unavailable or index is outside 0 through 1.
+pub func frame_prefix.skip_mode_reference(index: base.u32) base.u32 {
+    if args.index == 0 {
+        return this.skip_first
+    } else if args.index == 1 {
+        return this.skip_second
+    }
+    return 7
+}
+
+pub func frame_prefix.allow_warped_motion() base.u32 {
+    return this.warped_motion
+}
+
+pub func frame_prefix.disable_frame_end_update_cdf() base.u32 {
+    return this.frame_end_update_cdf_disabled
+}

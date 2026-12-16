@@ -1,0 +1,1282 @@
+// Vorbis I decoder (the Xiph.Org Vorbis I specification, 2020-07-04).
+//
+// configure! takes the identification and setup headers; decode! takes one
+// audio packet at a time and writes the finished samples between the
+// previous and the current block centre as signed 16-bit little-endian PCM,
+// interleaved in FFmpeg's channel order. Every sample is the correctly
+// rounded (nearest, ties to even, saturated) value of the specification's
+// real-number result, computed with exact integer residues and wide fixed
+// point synthesis (synthesis.wuffs). The container layer applies granule
+// positions, priming and end trimming.
+
+pub status "#invalid Vorbis header"
+pub status "#invalid Vorbis setup"
+pub status "#invalid Vorbis audio packet"
+pub status "#unsupported Vorbis setup size"
+pub status "#unsupported Vorbis codebook value range"
+pub status "#unsupported Vorbis spectrum range"
+pub status "#Vorbis decoder requires configuration"
+pub status "#insufficient Vorbis PCM buffer"
+
+pri status "#Vorbis end of packet"
+
+// Arena sizes: Huffman tree nodes (two words each) and VQ multiplicands.
+pub const ARENA_NODE_WORDS : base.u32 = 0x200_0000
+pub const ARENA_MULTIPLICANDS : base.u32 = 0x100_0000
+
+// The output position of Vorbis channel i (4.3.9) for 1 to 8 channels (row
+// = channels - 1), in FFmpeg's order: the inverse of FFmpeg's
+// ff_vorbis_channel_layout_offsets, whose entry i names the Vorbis channel
+// that output i takes.
+pri const CHANNEL_OFFSETS : roarray[64] base.u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 0,
+    0, 2, 1, 0, 0, 0, 0, 0,
+    0, 1, 2, 3, 0, 0, 0, 0,
+    0, 2, 1, 3, 4, 0, 0, 0,
+    0, 2, 1, 4, 5, 3, 0, 0,
+    0, 2, 1, 5, 6, 4, 3, 0,
+    0, 2, 1, 6, 7, 4, 5, 3,
+]
+
+// FFmpeg's channel masks (AV_CH_*) for 1 to 8 channels.
+pri const CHANNEL_MASKS : roarray[8] base.u32 = [
+    0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F,
+]
+
+pri const FLOOR1_RANGE : roarray[4] base.u32 = [256, 128, 86, 64]
+
+pub struct decoder?(
+    util : base.utility,
+    configured : base.bool,
+    channel_count : base.u32[..= 255],
+    rate : base.u32,
+    log_bs0 : base.u32[..= 13],
+    log_bs1 : base.u32[..= 13],
+    // Residue integers are in units of 2^-scale_e.
+    scale_e : base.u32[..= 255],
+
+    book_count : base.u32[..= 256],
+    floor_count : base.u32[..= 64],
+    residue_count : base.u32[..= 64],
+    mapping_count : base.u32[..= 64],
+    mode_count : base.u32[..= 64],
+    node_used : base.u32,
+    mult_used : base.u32,
+
+    // The bit reader over the current packet.
+    bit_pos : base.u64,
+    bit_end : base.u64,
+    eop : base.bool,
+    bad : base.bool,
+
+    // Huffman codeword assignment (libvorbis _make_words, specification 3.2.1).
+    marker : array[64] base.u32,
+
+    // The previous block (log2 of its size) and whether one is pending.
+    last_length : base.u32,
+    has_prev : base.bool,
+    prev_log : base.u32[..= 13],
+    frame_count : base.u32,
+    // Values just read.
+    rv0 : base.u32,
+    rv1 : base.u32,
+
+    // The current packet.
+    audio : base.bool,
+    block_log : base.u32[..= 13],
+    res_interleaved : base.bool,
+    res_count : base.u32,
+    fraction_bits : base.u32,
+    acc_hi : base.u64,
+    acc_lo : base.u64,
+) + (
+    wide : wide_math,
+
+    // Codebooks. root is the arena index of the tree's root node; single is
+    // entry + 1 for a single-entry book (one bit, either value); used is the
+    // number of used entries.
+    book_dims : array[256] base.u32,
+    book_entries : array[256] base.u32,
+    book_used : array[256] base.u32,
+    book_lookup : array[256] base.u8,
+    book_root : array[256] base.u32,
+    book_single : array[256] base.u32,
+    book_lookup_values : array[256] base.u32,
+    book_mult_start : array[256] base.u32,
+    book_max_mult : array[256] base.u32,
+    book_seq : array[256] base.u8,
+    book_in_residue : array[256] base.u8,
+    // float32_unpack of minimum and delta: odd mantissa (or zero) and exponent
+    // + 1024, then the scaled integers a (delta) and b (minimum).
+    book_dmant : array[256] base.u64,
+    book_dexp : array[256] base.u32,
+    book_mmant : array[256] base.u64,
+    book_mexp : array[256] base.u32,
+    book_a : array[256] base.u64,
+    book_b : array[256] base.u64,
+    nodes : array[0x200_0000] base.u32,
+    mults : array[0x100_0000] base.u16,
+
+    // Floor 1 configurations.
+    f_partitions : array[64] base.u8,
+    f_pclass : array[2048] base.u8,
+    f_cdim : array[1024] base.u8,
+    f_csub : array[1024] base.u8,
+    f_cmaster : array[1024] base.u8,
+    // Subclass book + 1, or 0 for none.
+    f_subbook : array[8192] base.u16,
+    f_multiplier : array[64] base.u8,
+    f_values : array[64] base.u8,
+    f_x : array[8192] base.u16,
+    f_sorted : array[8192] base.u8,
+    f_low : array[8192] base.u8,
+    f_high : array[8192] base.u8,
+
+    // Residue configurations; books hold book + 1, or 0 for unused.
+    r_type : array[64] base.u8,
+    r_begin : array[64] base.u32,
+    r_end : array[64] base.u32,
+    r_psize : array[64] base.u32,
+    r_classifications : array[64] base.u8,
+    r_classbook : array[64] base.u8,
+    r_books : array[32768] base.u16,
+
+    // Mappings.
+    m_submaps : array[64] base.u8,
+    m_coupling : array[64] base.u32,
+    m_magnitude : array[16384] base.u8,
+    m_angle : array[16384] base.u8,
+    m_mux : array[16384] base.u8,
+    m_floor : array[1024] base.u8,
+    m_residue : array[1024] base.u8,
+
+    // Modes.
+    mode_blockflag : array[64] base.u8,
+    mode_mapping : array[64] base.u8,
+
+    // Per packet: floor curve indices, unused floors and residue integers.
+    floor_unused : array[256] base.u8,
+    no_residue : array[256] base.u8,
+    do_not_decode : array[256] base.u8,
+    sub_channels : array[256] base.u8,
+    floor_idx : array[0x10_0000] base.u8,
+    // Floor 0 (floor0.wuffs): setup per floor, the bark maps per floor and
+    // block size, the current channel's LSP cosines and each channel's
+    // curve as mantissas and shift codes.
+    f_type : array[64] base.u8,
+    f0_order : array[64] base.u8,
+    f0_amp_bits : array[64] base.u8,
+    f0_amp_off : array[64] base.u8,
+    f0_nbooks : array[64] base.u8,
+    f0_rate : array[64] base.u32,
+    f0_size : array[64] base.u32,
+    f0_books : array[1024] base.u8,
+    f0_fb : array[1024] base.u8,
+    f0_c1 : array[64] base.u64,
+    f0_rh : array[64] base.u64,
+    f0_rl : array[64] base.u64,
+    f0_map : array[0x8_0000] base.u16,
+    f0_cos : array[256] base.u64,
+    f0_mant : array[0x10_0000] base.u64,
+    f0_shc : array[0x10_0000] base.u16,
+    chan_f0 : array[256] base.u8,
+    f0_am : base.u64,
+    f0_ae : base.u32,
+    f0_vm : base.u64,
+    f0_vs : base.u32,
+    sf_m : base.u64,
+    sf_e : base.u32,
+    resid : array[0x10_0000] base.u64,
+    classes : array[0x10_0000] base.u8,
+    fy : array[128] base.u64,
+    ffinal : array[128] base.u64,
+    fstep2 : array[128] base.u8,
+
+    // Synthesis (synthesis.wuffs).
+    chan_silent : array[256] base.u8,
+    chan_u : array[256] base.u32,
+    spec : array[4096] base.u64,
+    re : array[2048] base.u64,
+    im : array[2048] base.u64,
+    samples : array[8192] base.u64,
+    prev_right : array[0x10_0000] base.u64,
+    prev_frac : array[256] base.u32,
+    prev_silent : array[256] base.u8,
+)
+
+pub func decoder.channels() base.u32 {
+    return this.channel_count
+}
+
+pub func decoder.sample_rate() base.u32 {
+    return this.rate
+}
+
+pub func decoder.channel_mask() base.u64 {
+    if (this.channel_count > 0) and (this.channel_count <= 8) {
+        return CHANNEL_MASKS[(this.channel_count ~mod- 1) & 7] as base.u64
+    }
+    return 0
+}
+
+pub func decoder.blocksize(long: base.bool) base.u32 {
+    if args.long {
+        return (1 as base.u32) << this.log_bs1
+    }
+    return (1 as base.u32) << this.log_bs0
+}
+
+// The frames written by the last decode! call.
+pub func decoder.frames() base.u32 {
+    return this.frame_count
+}
+
+// Forget the overlap: the next audio packet primes the decoder (a seek).
+pub func decoder.restart!() {
+    this.has_prev = false
+}
+
+// ---------------------------------------------------------------------------
+// Bit reader (2.1: least significant bit first; reads past the end set eop).
+
+pri func decoder.start_bits!(src: roslice base.u8) {
+    this.bit_pos = 0
+    this.bit_end = args.src.length().min(no_more_than: 0x1FFF_FFFF_FFFF_FFFF) * 8
+    this.eop = false
+    this.bad = false
+}
+
+pri func decoder.read_bits!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var value : base.u64
+    var got   : base.u32
+    var at    : base.u64
+    var shift : base.u32
+    var take  : base.u32
+    var byte  : base.u64
+
+    if this.eop or (args.n == 0) {
+        return 0
+    }
+    if (this.bit_pos > this.bit_end) or ((args.n as base.u64) > (this.bit_end ~mod- this.bit_pos)) {
+        this.eop = true
+        this.bit_pos = this.bit_end
+        return 0
+    }
+    while got < args.n {
+        at = this.bit_pos >> 3
+        if at >= args.src.length() {
+            this.eop = true
+            return 0
+        }
+        shift = (this.bit_pos & 7) as base.u32
+        byte = (args.src[at] as base.u64) >> (shift & 7)
+        take = 8 ~mod- shift
+        if take > (args.n ~mod- got) {
+            take = args.n ~mod- got
+        }
+        byte &= ((1 as base.u64) << (take & 15)) ~mod- 1
+        value |= byte ~mod<< (got & 63)
+        got ~mod+= take
+        this.bit_pos ~mod+= (take as base.u64)
+    }
+    return (value & 0xFFFF_FFFF) as base.u32
+}
+
+pri func decoder.read_bit!(src: roslice base.u8) base.u32 {
+    var at : base.u64
+
+    if this.eop or (this.bit_pos >= this.bit_end) {
+        this.eop = true
+        return 0
+    }
+    at = this.bit_pos >> 3
+    if at >= args.src.length() {
+        this.eop = true
+        return 0
+    }
+    this.bit_pos ~mod+= 1
+    return ((args.src[at] as base.u32) >> ((this.bit_pos ~mod- 1) & 7)) & 1
+}
+
+pri func decoder.ilog(v: base.u32) base.u32 {
+    var n : base.u32
+    var x : base.u32
+    x = args.v
+    while (x > 0) and (n < 32) {
+        n ~mod+= 1
+        x >>= 1
+    }
+    return n
+}
+
+// Read one codeword with codebook book in scalar context. Returns the entry
+// number; at the end of the packet sets eop, on an invalid codeword sets bad.
+pri func decoder.decode_scalar!(src: roslice base.u8, book: base.u32[..= 255]) base.u32 {
+    var node  : base.u32
+    var child : base.u32
+    var bit   : base.u32
+    var steps : base.u32
+
+    if this.eop {
+        return 0
+    }
+    if this.book_single[args.book] <> 0 {
+        bit = this.read_bit!(src: args.src)
+        return this.book_single[args.book] ~mod- 1
+    }
+    if this.book_used[args.book] == 0 {
+        this.bad = true
+        return 0
+    }
+    node = this.book_root[args.book]
+    while steps < 33 {
+        bit = this.read_bit!(src: args.src)
+        if this.eop {
+            return 0
+        }
+        child = this.nodes[((node & 0x1FF_FFFE) | bit) & 0x1FF_FFFF]
+        if (child >> 31) <> 0 {
+            return child & 0xFF_FFFF
+        } else if child == 0 {
+            this.bad = true
+            return 0
+        }
+        node = child
+        steps ~mod+= 1
+    }
+    this.bad = true
+    return 0
+}
+
+// Decode one packet into dst as S16LE, interleaved in FFmpeg's channel
+// order; frames() then gives the frames written: none for the first audio
+// packet after configure! or reset! and for non-audio packets. dst must hold
+// blocksize(long: true) / 2 frames. An undecodable packet returns an error
+// and leaves the decoder as it was.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    var n2     : base.u32
+
+    this.frame_count = 0
+    if not this.configured {
+        return "#Vorbis decoder requires configuration"
+    }
+    if args.dst.length() < (((((1 as base.u64) << this.log_bs1) >> 1) * (this.channel_count as base.u64)) * 2) {
+        return "#insufficient Vorbis PCM buffer"
+    }
+    status = this.decode_packet!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if not this.audio {
+        return ok
+    }
+    n2 = ((1 as base.u32) << (this.block_log & 15)) >> 1
+    status = this.measure_spectra!(n2: n2.min(no_more_than: 4096))
+    if not status.is_ok() {
+        return status
+    }
+    this.synthesize!(dst: args.dst)
+    return ok
+}
+
+// The block size of an audio packet from its first bits (4.3.1), or 0 for
+// a non-audio packet or one whose mode cannot be read. Decoding state is
+// unchanged; decode! may still reject the packet's remaining contents.
+pub func decoder.packet_block_size!(src: roslice base.u8) base.u32 {
+    var mode : base.u32
+
+    if not this.configured {
+        return 0
+    }
+    this.start_bits!(src: args.src)
+    this.rv0 = this.read_bit!(src: args.src)
+    if this.eop or (this.rv0 <> 0) {
+        return 0
+    }
+    mode = this.read_bits!(src: args.src, n: this.ilog(v: this.mode_count ~mod- 1) & 31)
+    if this.eop or (mode >= this.mode_count) {
+        return 0
+    }
+    if this.mode_blockflag[mode & 63] == 0 {
+        return (1 as base.u32) << this.log_bs0
+    }
+    this.rv0 = this.read_bits!(src: args.src, n: 2)
+    if this.eop {
+        return 0
+    }
+    return (1 as base.u32) << this.log_bs1
+}
+
+// ---------------------------------------------------------------------------
+// Headers (4.2).
+
+pub func decoder.configure!(id: roslice base.u8, setup: roslice base.u8) base.status {
+    var status : base.status
+    var v      : base.u32
+    var i      : base.u32
+
+    this.configured = false
+    this.has_prev = false
+    this.start_bits!(src: args.id)
+    this.rv0 = this.read_bits!(src: args.id, n: 8)
+    if this.rv0 <> 1 {
+        return "#invalid Vorbis header"
+    }
+    this.rv0 = this.read_bits!(src: args.id, n: 24)
+    this.rv1 = this.read_bits!(src: args.id, n: 24)
+    if (this.rv0 <> 0x726F76) or (this.rv1 <> 0x736962) {
+        return "#invalid Vorbis header"
+    }
+    v = this.read_bits!(src: args.id, n: 32)
+    if v <> 0 {
+        return "#invalid Vorbis header"
+    }
+    v = this.read_bits!(src: args.id, n: 8)
+    if v == 0 {
+        return "#invalid Vorbis header"
+    }
+    this.channel_count = v & 0xFF
+    this.rate = this.read_bits!(src: args.id, n: 32)
+    i = 0
+    while i < 3 {
+        v = this.read_bits!(src: args.id, n: 32)
+        i ~mod+= 1
+    }
+    v = this.read_bits!(src: args.id, n: 4)
+    i = this.read_bits!(src: args.id, n: 4)
+    if (this.rate == 0) or (v < 6) or (v > 13) or (i < 6) or (i > 13) or (v > i) {
+        return "#invalid Vorbis header"
+    }
+    this.log_bs0 = v
+    this.log_bs1 = i
+    this.rv0 = this.read_bits!(src: args.id, n: 1)
+    if (this.rv0 <> 1) or this.eop {
+        return "#invalid Vorbis header"
+    }
+
+    this.start_bits!(src: args.setup)
+    this.rv0 = this.read_bits!(src: args.setup, n: 8)
+    if this.rv0 <> 5 {
+        return "#invalid Vorbis header"
+    }
+    this.rv0 = this.read_bits!(src: args.setup, n: 24)
+    this.rv1 = this.read_bits!(src: args.setup, n: 24)
+    if (this.rv0 <> 0x726F76) or (this.rv1 <> 0x736962) {
+        return "#invalid Vorbis header"
+    }
+    status = this.parse_codebooks!(src: args.setup)
+    if not status.is_ok() {
+        return status
+    }
+    // Time domain transforms: placeholders that must be zero.
+    this.rv0 = this.read_bits!(src: args.setup, n: 6)
+    v = (this.rv0 & 0x3F) + 1
+    i = 0
+    while i < v {
+        this.rv0 = this.read_bits!(src: args.setup, n: 16)
+        if this.rv0 <> 0 {
+            return "#invalid Vorbis setup"
+        }
+        i ~mod+= 1
+    }
+    status = this.parse_floors!(src: args.setup)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.parse_residues!(src: args.setup)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.parse_mappings!(src: args.setup)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.parse_modes!(src: args.setup)
+    if not status.is_ok() {
+        return status
+    }
+    this.rv0 = this.read_bits!(src: args.setup, n: 1)
+    if (this.rv0 <> 1) or this.eop {
+        return "#invalid Vorbis setup"
+    }
+    status = this.scale_codebooks!()
+    if not status.is_ok() {
+        return status
+    }
+    this.configured = true
+    return ok
+}
+
+// Codebooks (3.2.1).
+pri func decoder.parse_codebooks!(src: roslice base.u8) base.status {
+    var status : base.status
+    var count  : base.u32
+    var b      : base.u32
+
+    this.node_used = 0
+    this.mult_used = 0
+    this.rv0 = this.read_bits!(src: args.src, n: 8)
+    count = (this.rv0 & 0xFF) + 1
+    this.book_count = count
+    while b < count {
+        status = this.parse_codebook!(src: args.src, book: b & 255)
+        if not status.is_ok() {
+            return status
+        }
+        if this.eop {
+            return "#invalid Vorbis setup"
+        }
+        b ~mod+= 1
+    }
+    return ok
+}
+
+pri func decoder.parse_codebook!(src: roslice base.u8, book: base.u32[..= 255]) base.status {
+    var status  : base.status
+    var dims    : base.u32
+    var entries : base.u32
+    var e       : base.u32
+    var length  : base.u32
+    var number  : base.u32
+    var j       : base.u32
+    var lv      : base.u32
+    var bits    : base.u32
+    var m       : base.u32
+    var raw     : base.u32
+    var single_entry : base.u32
+
+    this.rv0 = this.read_bits!(src: args.src, n: 24)
+    if this.rv0 <> 0x564342 {
+        return "#invalid Vorbis setup"
+    }
+    dims = this.read_bits!(src: args.src, n: 16)
+    entries = this.read_bits!(src: args.src, n: 24)
+    this.book_dims[args.book] = dims
+    this.book_entries[args.book] = entries
+    this.book_used[args.book] = 0
+    this.book_single[args.book] = 0
+    // A new tree: the root node.
+    if this.node_used > (ARENA_NODE_WORDS - 2) {
+        return "#unsupported Vorbis setup size"
+    }
+    this.book_root[args.book] = this.node_used
+    this.nodes[this.node_used & 0x1FF_FFFF] = 0
+    this.nodes[(this.node_used ~mod+ 1) & 0x1FF_FFFF] = 0
+    this.node_used += 2
+    j = 0
+    while j < 64 {
+        this.marker[j & 63] = 0
+        j ~mod+= 1
+    }
+
+    this.rv0 = this.read_bits!(src: args.src, n: 1)
+    if this.rv0 == 0 {
+        // Not ordered: sparse or not.
+        this.rv0 = this.read_bits!(src: args.src, n: 1)
+        if this.rv0 <> 0 {
+            e = 0
+            while e < entries {
+                this.rv0 = this.read_bits!(src: args.src, n: 1)
+                if this.rv0 <> 0 {
+                    this.rv0 = this.read_bits!(src: args.src, n: 5)
+                    length = (this.rv0 & 0x1F) + 1
+                    status = this.add_codeword!(book: args.book, entry: e, length: length)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    single_entry = e
+                }
+                if this.eop {
+                    return "#invalid Vorbis setup"
+                }
+                e ~mod+= 1
+            }
+        } else {
+            e = 0
+            while e < entries {
+                this.rv0 = this.read_bits!(src: args.src, n: 5)
+                length = (this.rv0 & 0x1F) + 1
+                status = this.add_codeword!(book: args.book, entry: e, length: length)
+                if not status.is_ok() {
+                    return status
+                }
+                single_entry = e
+                if this.eop {
+                    return "#invalid Vorbis setup"
+                }
+                e ~mod+= 1
+            }
+        }
+    } else {
+        this.rv0 = this.read_bits!(src: args.src, n: 5)
+        length = (this.rv0 & 0x1F) + 1
+        e = 0
+        while e < entries {
+            if length > 32 {
+                return "#invalid Vorbis setup"
+            }
+            number = this.read_bits!(src: args.src, n: this.ilog(v: entries ~mod- e) & 31)
+            if this.eop or (number > (entries ~mod- e)) {
+                return "#invalid Vorbis setup"
+            }
+            j = 0
+            while j < number {
+                status = this.add_codeword!(book: args.book, entry: e, length: length)
+                if not status.is_ok() {
+                    return status
+                }
+                single_entry = e
+                e ~sat+= 1
+                j ~mod+= 1
+            }
+            length ~mod+= 1
+        }
+    }
+    status = this.finish_tree!(book: args.book, single_entry: single_entry)
+    if not status.is_ok() {
+        return status
+    }
+
+    this.rv0 = this.read_bits!(src: args.src, n: 4)
+    this.book_lookup[args.book] = (this.rv0 & 0xFF) as base.u8
+    if this.book_lookup[args.book] > 2 {
+        return "#invalid Vorbis setup"
+    } else if this.book_lookup[args.book] > 0 {
+        raw = this.read_bits!(src: args.src, n: 32)
+        this.unpack_float!(raw: raw, book: args.book, delta: false)
+        raw = this.read_bits!(src: args.src, n: 32)
+        this.unpack_float!(raw: raw, book: args.book, delta: true)
+        this.rv0 = this.read_bits!(src: args.src, n: 4)
+        bits = (this.rv0 & 0xF) + 1
+        this.rv0 = this.read_bits!(src: args.src, n: 1)
+        this.book_seq[args.book] = (this.rv0 & 0xFF) as base.u8
+        if this.book_lookup[args.book] == 1 {
+            // lookup1_values (9.2.3) has no value for zero dimensions.
+            if dims == 0 {
+                return "#invalid Vorbis setup"
+            }
+            lv = this.lookup1_values(entries: entries, dims: dims)
+        } else {
+            if dims > 0 {
+                if entries > (0xFFFF_FFFF / dims) {
+                    return "#unsupported Vorbis setup size"
+                }
+            }
+            lv = entries ~mod* dims
+        }
+        if lv > (ARENA_MULTIPLICANDS ~mod- this.mult_used) {
+            return "#unsupported Vorbis setup size"
+        }
+        this.book_lookup_values[args.book] = lv
+        this.book_mult_start[args.book] = this.mult_used
+        this.book_max_mult[args.book] = 0
+        j = 0
+        while j < lv {
+            m = this.read_bits!(src: args.src, n: bits & 31)
+            if this.eop {
+                return "#invalid Vorbis setup"
+            }
+            if m > this.book_max_mult[args.book] {
+                this.book_max_mult[args.book] = m
+            }
+            this.mults[(this.mult_used ~mod+ j) & 0xFF_FFFF] = (m & 0xFFFF) as base.u16
+            j ~mod+= 1
+        }
+        this.mult_used ~mod+= lv
+    }
+    return ok
+}
+
+// Assign the next codeword of the given length to entry (3.2.1) and insert
+// it into the book's decision tree.
+pri func decoder.add_codeword!(book: base.u32[..= 255], entry: base.u32, length: base.u32) base.status {
+    var assigned : base.u32
+    var code     : base.u32
+    var length   : base.u32
+    var j        : base.u32
+    var node     : base.u32
+    var child    : base.u32
+    var bit      : base.u32
+
+    if (args.length < 1) or (args.length > 32) {
+        return "#invalid Vorbis setup"
+    }
+    length = args.length & 63
+    assigned = this.marker[length & 63]
+    if (length < 32) and ((assigned >> (length & 31)) <> 0) {
+        return "#invalid Vorbis setup"
+    }
+    code = assigned
+    // Update the markers as libvorbis _make_words does.
+    j = length
+    while j > 0 {
+        if (this.marker[j & 63] & 1) <> 0 {
+            if j == 1 {
+                this.marker[1] ~mod+= 1
+            } else {
+                this.marker[j & 63] = this.marker[(j ~mod- 1) & 63] ~mod<< 1
+            }
+            break
+        }
+        this.marker[j & 63] ~mod+= 1
+        j ~mod-= 1
+    }
+    j = length ~mod+ 1
+    while j <= 32 {
+        if (this.marker[j & 63] >> 1) == code {
+            code = this.marker[j & 63]
+            this.marker[j & 63] = this.marker[(j ~mod- 1) & 63] ~mod<< 1
+        } else {
+            break
+        }
+        j ~mod+= 1
+    }
+    this.last_length = length
+    // Insert the codeword, most significant bit first.
+    code = assigned
+    node = this.book_root[args.book]
+    j = length
+    while j > 1 {
+        j ~mod-= 1
+        bit = (code >> (j & 31)) & 1
+        child = this.nodes[((node & 0x1FF_FFFE) | bit) & 0x1FF_FFFF]
+        if child == 0 {
+            if this.node_used > (ARENA_NODE_WORDS - 2) {
+                return "#unsupported Vorbis setup size"
+            }
+            child = this.node_used
+            this.nodes[child & 0x1FF_FFFF] = 0
+            this.nodes[(child ~mod+ 1) & 0x1FF_FFFF] = 0
+            this.node_used += 2
+            this.nodes[((node & 0x1FF_FFFE) | bit) & 0x1FF_FFFF] = child
+        } else if (child >> 31) <> 0 {
+            return "#invalid Vorbis setup"
+        }
+        node = child
+    }
+    bit = code & 1
+    if this.nodes[((node & 0x1FF_FFFE) | bit) & 0x1FF_FFFF] <> 0 {
+        return "#invalid Vorbis setup"
+    }
+    this.nodes[((node & 0x1FF_FFFE) | bit) & 0x1FF_FFFF] = 0x8000_0000 | (args.entry & 0xFF_FFFF)
+    this.book_used[args.book] ~mod+= 1
+    return ok
+}
+
+// Complete a codebook's tree: a single used entry must have length 1 and
+// then decodes from either bit value (errata 20150226); otherwise the tree
+// must be neither over- nor underspecified (3.2.1).
+pri func decoder.finish_tree!(book: base.u32[..= 255], single_entry: base.u32) base.status {
+    var root : base.u32
+    var j    : base.u32
+
+    root = this.book_root[args.book]
+    if this.book_used[args.book] == 1 {
+        if this.last_length <> 1 {
+            return "#invalid Vorbis setup"
+        }
+        this.nodes[(root | 1) & 0x1FF_FFFF] = this.nodes[root & 0x1FF_FFFE]
+        return ok
+    } else if this.book_used[args.book] == 0 {
+        return ok
+    }
+    j = 1
+    while j <= 32 {
+        if (this.marker[j & 63] & ((0xFFFF_FFFF as base.u32) >> ((32 ~mod- j) & 31))) <> 0 {
+            return "#invalid Vorbis setup"
+        }
+        j ~mod+= 1
+    }
+    return ok
+}
+
+// float32_unpack (9.2.2) kept exact: an odd mantissa (or zero) and its
+// exponent plus 788 (the biased exponent field, raised by stripped zeros).
+pri func decoder.unpack_float!(raw: base.u32, book: base.u32[..= 255], delta: base.bool) {
+    var mant : base.u64
+    var e    : base.u32
+    var n    : base.u32
+
+    mant = (args.raw & 0x1F_FFFF) as base.u64
+    e = (args.raw >> 21) & 0x3FF
+    if mant == 0 {
+        e = 1024
+    } else {
+        while ((mant & 1) == 0) and (n < 21) {
+            mant >>= 1
+            e ~mod+= 1
+            n ~mod+= 1
+        }
+    }
+    if (args.raw >> 31) <> 0 {
+        mant = (0 as base.u64) ~mod- mant
+    }
+    if args.delta {
+        this.book_dmant[args.book] = mant
+        this.book_dexp[args.book] = e
+    } else {
+        this.book_mmant[args.book] = mant
+        this.book_mexp[args.book] = e
+    }
+}
+
+// lookup1_values (9.2.3): the greatest r with r^dims <= entries.
+pri func decoder.lookup1_values(entries: base.u32, dims: base.u32) base.u32 {
+    var r : base.u32
+    var p : base.u64
+    var k : base.u32
+
+    if args.dims == 1 {
+        return args.entries
+    }
+    while r < 0x100_0000 {
+        p = 1
+        k = 0
+        while k < args.dims {
+            p ~mod*= ((r as base.u64) + 1)
+            if p > (args.entries as base.u64) {
+                return r
+            }
+            k ~mod+= 1
+        }
+        r ~mod+= 1
+    }
+    return r
+}
+
+// Choose the residue unit 2^-scale_e so that every VQ value of every book
+// used by a residue is an integer, and check that residues stay far inside
+// 64 bits: each scalar below 2^50 (with sequence_p, the running sum).
+pri func decoder.scale_codebooks!() base.status {
+    var b      : base.u32
+    var e      : base.u32
+    var shift  : base.u32
+    var bound  : base.u64
+    var a      : base.u64
+    var m      : base.u64
+
+    while b < this.book_count {
+        if (this.book_lookup[b & 255] <> 0) and (this.book_in_residue[b & 255] <> 0) {
+            if (this.book_dmant[b & 255] <> 0) and (this.book_dexp[b & 255] < 788) {
+                if ((788 as base.u32) ~mod- this.book_dexp[b & 255]) > e {
+                    e = (788 as base.u32) ~mod- this.book_dexp[b & 255]
+                }
+            }
+            if (this.book_mmant[b & 255] <> 0) and (this.book_mexp[b & 255] < 788) {
+                if ((788 as base.u32) ~mod- this.book_mexp[b & 255]) > e {
+                    e = (788 as base.u32) ~mod- this.book_mexp[b & 255]
+                }
+            }
+        }
+        b ~mod+= 1
+    }
+    if e > 200 {
+        return "#unsupported Vorbis codebook value range"
+    }
+    this.scale_e = e
+    b = 0
+    while b < this.book_count {
+        this.book_a[b & 255] = 0
+        this.book_b[b & 255] = 0
+        if (this.book_lookup[b & 255] <> 0) and (this.book_in_residue[b & 255] <> 0) {
+            bound = 0
+            if this.book_dmant[b & 255] <> 0 {
+                shift = (this.book_dexp[b & 255] ~mod+ e) ~mod- 788
+                if shift > 40 {
+                    return "#unsupported Vorbis codebook value range"
+                }
+                a = this.book_dmant[b & 255] ~mod<< (shift & 63)
+                this.book_a[b & 255] = a
+                m = this.wide.magnitude(v: a)
+                if (this.wide.bit_length(v: m) ~mod+ this.wide.bit_length(v: this.book_max_mult[b & 255] as base.u64)) > 50 {
+                    return "#unsupported Vorbis codebook value range"
+                }
+                bound = m ~mod* (this.book_max_mult[b & 255] as base.u64)
+            }
+            if this.book_mmant[b & 255] <> 0 {
+                shift = (this.book_mexp[b & 255] ~mod+ e) ~mod- 788
+                if shift > 40 {
+                    return "#unsupported Vorbis codebook value range"
+                }
+                a = this.book_mmant[b & 255] ~mod<< (shift & 63)
+                this.book_b[b & 255] = a
+                if this.wide.magnitude(v: a) >= 0x4_0000_0000_0000 {
+                    return "#unsupported Vorbis codebook value range"
+                }
+                bound ~mod+= this.wide.magnitude(v: a)
+            }
+            if (this.book_seq[b & 255] <> 0) and (this.book_dims[b & 255] > 1) {
+                if bound >= (0x4_0000_0000_0000 / (this.book_dims[b & 255] as base.u64)) {
+                    return "#unsupported Vorbis codebook value range"
+                }
+                bound ~mod*= (this.book_dims[b & 255] as base.u64)
+            }
+            if bound >= 0x4_0000_0000_0000 {
+                return "#unsupported Vorbis codebook value range"
+            }
+        }
+        b ~mod+= 1
+    }
+    return ok
+}
+
+// Floors (4.2.4, 6.2.1 and 7.2.2).
+pri func decoder.parse_floors!(src: roslice base.u8) base.status {
+    var status : base.status
+    var count  : base.u32
+    var f      : base.u32
+    var t      : base.u32
+
+    this.rv0 = this.read_bits!(src: args.src, n: 6)
+    count = (this.rv0 & 0x3F) + 1
+    this.floor_count = count
+    while f < count {
+        t = this.read_bits!(src: args.src, n: 16)
+        if t == 0 {
+            this.f_type[f & 63] = 0
+            status = this.parse_floor0!(src: args.src, f: f & 63)
+        } else if t == 1 {
+            this.f_type[f & 63] = 1
+            status = this.parse_floor1!(src: args.src, f: f & 63)
+        } else {
+            return "#invalid Vorbis setup"
+        }
+        if not status.is_ok() {
+            return status
+        }
+        if this.eop {
+            return "#invalid Vorbis setup"
+        }
+        f ~mod+= 1
+    }
+    return ok
+}
+
+pri func decoder.parse_floor1!(src: roslice base.u8, f: base.u32[..= 63]) base.status {
+    var partitions : base.u32
+    var maxclass   : base.u32
+    var i          : base.u32
+    var j          : base.u32
+    var c          : base.u32
+    var k          : base.u32
+    var v          : base.u32
+    var rangebits  : base.u32
+    var values     : base.u32
+    var base_index : base.u32
+    var xi         : base.u32
+    var xj         : base.u32
+    var best       : base.u32
+
+    partitions = this.read_bits!(src: args.src, n: 5)
+    this.f_partitions[args.f] = (partitions & 0xFF) as base.u8
+    while i < partitions {
+        c = this.read_bits!(src: args.src, n: 4)
+        this.f_pclass[((args.f ~mod* 32) ~mod+ i) & 2047] = (c & 0xFF) as base.u8
+        if (c ~mod+ 1) > maxclass {
+            maxclass = c ~mod+ 1
+        }
+        i ~mod+= 1
+    }
+    // maxclass is now the class count.
+    c = 0
+    while c < maxclass {
+        this.rv0 = this.read_bits!(src: args.src, n: 3)
+        this.f_cdim[((args.f ~mod* 16) ~mod+ c) & 1023] = ((this.rv0 & 0x7) + 1) as base.u8
+        k = this.read_bits!(src: args.src, n: 2)
+        this.f_csub[((args.f ~mod* 16) ~mod+ c) & 1023] = (k & 0xFF) as base.u8
+        if k <> 0 {
+            v = this.read_bits!(src: args.src, n: 8)
+            if v >= this.book_count {
+                return "#invalid Vorbis setup"
+            }
+            this.f_cmaster[((args.f ~mod* 16) ~mod+ c) & 1023] = (v & 0xFF) as base.u8
+        }
+        j = 0
+        while j < ((1 as base.u32) << (k & 3)) {
+            v = this.read_bits!(src: args.src, n: 8)
+            if v > this.book_count {
+                return "#invalid Vorbis setup"
+            }
+            this.f_subbook[(((args.f ~mod* 128) ~mod+ (c ~mod* 8)) ~mod+ j) & 8191] = (v & 0xFFFF) as base.u16
+            j ~mod+= 1
+        }
+        c ~mod+= 1
+    }
+    this.rv0 = this.read_bits!(src: args.src, n: 2)
+    this.f_multiplier[args.f] = ((this.rv0 & 0x3) + 1) as base.u8
+    rangebits = this.read_bits!(src: args.src, n: 4)
+    base_index = args.f * 128
+    this.f_x[base_index & 8191] = 0
+    this.f_x[(base_index ~mod+ 1) & 8191] = ((1 as base.u32) << (rangebits & 15)) as base.u16
+    values = 2
+    i = 0
+    while i < partitions {
+        c = this.f_pclass[((args.f ~mod* 32) ~mod+ i) & 2047] as base.u32
+        k = this.f_cdim[((args.f ~mod* 16) ~mod+ c) & 1023] as base.u32
+        j = 0
+        while j < k {
+            if values >= 65 {
+                return "#invalid Vorbis setup"
+            }
+            this.rv0 = this.read_bits!(src: args.src, n: rangebits & 15)
+            this.f_x[(base_index ~mod+ values) & 8191] = (this.rv0 & 0xFFFF) as base.u16
+            values ~mod+= 1
+            j ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    if this.eop {
+        return "#invalid Vorbis setup"
+    }
+    this.f_values[args.f] = (values & 0xFF) as base.u8
+    // Unique X values, neighbours (9.2.4, 9.2.5) and the sort order.
+    i = 0
+    while i < values {
+        xi = this.f_x[(base_index ~mod+ i) & 8191] as base.u32
+        j = 0
+        while j < i {
+            if (this.f_x[(base_index ~mod+ j) & 8191] as base.u32) == xi {
+                return "#invalid Vorbis setup"
+            }
+            j ~mod+= 1
+        }
+        if i >= 2 {
+            best = 0
+            j = 1
+            while j < i {
+                xj = this.f_x[(base_index ~mod+ j) & 8191] as base.u32
+                if (xj < xi) and (xj > (this.f_x[(base_index ~mod+ best) & 8191] as base.u32)) {
+                    best = j
+                }
+                j ~mod+= 1
+            }
+            this.f_low[(base_index ~mod+ i) & 8191] = (best & 0xFF) as base.u8
+            best = 1
+            j = 0
+            while j < i {
+                xj = this.f_x[(base_index ~mod+ j) & 8191] as base.u32
+                if (xj > xi) and (xj < (this.f_x[(base_index ~mod+ best) & 8191] as base.u32)) {
+                    best = j
+                }
+                j ~mod+= 1
+            }
+            this.f_high[(base_index ~mod+ i) & 8191] = (best & 0xFF) as base.u8
+        }
+        // Insertion into the sorted order.
+        j = i
+        while j > 0 {
+            if (this.f_x[(base_index ~mod+ (this.f_sorted[((base_index ~mod+ j) ~mod- 1) & 8191] as base.u32)) & 8191] as base.u32) < xi {
+                break
+            }
+            this.f_sorted[(base_index ~mod+ j) & 8191] = this.f_sorted[((base_index ~mod+ j) ~mod- 1) & 8191]
+            j ~mod-= 1
+        }
+        this.f_sorted[(base_index ~mod+ j) & 8191] = (i & 0xFF) as base.u8
+        i ~mod+= 1
+    }
+    return ok
+}
+
+// Residues (8.6.1).
+pri func decoder.parse_residues!(src: roslice base.u8) base.status {
+    var count : base.u32
+    var r     : base.u32
+    var i     : base.u32
+    var j     : base.u32
+    var low   : base.u32
+    var high  : base.u32
+    var cls   : base.u32
+    var v     : base.u32
+    var p     : base.u64
+    var cb    : base.u32
+
+    this.rv0 = this.read_bits!(src: args.src, n: 6)
+    count = (this.rv0 & 0x3F) + 1
+    this.residue_count = count
+    while r < count {
+        v = this.read_bits!(src: args.src, n: 16)
+        if v > 2 {
+            return "#invalid Vorbis setup"
+        }
+        this.r_type[r & 63] = (v & 0xFF) as base.u8
+        this.r_begin[r & 63] = this.read_bits!(src: args.src, n: 24)
+        this.r_end[r & 63] = this.read_bits!(src: args.src, n: 24)
+        this.rv0 = this.read_bits!(src: args.src, n: 24)
+        this.r_psize[r & 63] = (this.rv0 & 0xFFFFFF) + 1
+        this.rv0 = this.read_bits!(src: args.src, n: 6)
+        cls = (this.rv0 & 0x3F) + 1
+        this.r_classifications[r & 63] = (cls & 0xFF) as base.u8
+        cb = this.read_bits!(src: args.src, n: 8)
+        // A zero-dimension book would never advance the partition loops.
+        if (cb >= this.book_count) or (this.book_dims[cb & 255] == 0) {
+            return "#invalid Vorbis setup"
+        }
+        this.r_classbook[r & 63] = (cb & 0xFF) as base.u8
+        i = 0
+        while i < cls {
+            low = this.read_bits!(src: args.src, n: 3)
+            high = 0
+            this.rv0 = this.read_bits!(src: args.src, n: 1)
+            if this.rv0 <> 0 {
+                high = this.read_bits!(src: args.src, n: 5)
+            }
+            // Keep the cascade bitmap in the book slots for now.
+            this.r_books[(((r & 63) ~mod* 512) ~mod+ (i ~mod* 8)) & 32767] = (((high ~mod* 8) ~mod+ low) & 0xFFFF) as base.u16
+            i ~mod+= 1
+        }
+        i = 0
+        while i < cls {
+            low = this.r_books[(((r & 63) ~mod* 512) ~mod+ (i ~mod* 8)) & 32767] as base.u32
+            j = 0
+            while j < 8 {
+                v = 0
+                if ((low >> j) & 1) <> 0 {
+                    v = this.read_bits!(src: args.src, n: 8)
+                    if v >= this.book_count {
+                        return "#invalid Vorbis setup"
+                    }
+                    if (this.book_lookup[v & 255] == 0) or (this.book_dims[v & 255] == 0) {
+                        return "#invalid Vorbis setup"
+                    }
+                    this.book_in_residue[v & 255] = 1
+                    v ~mod+= 1
+                }
+                this.r_books[((((r & 63) ~mod* 512) ~mod+ (i ~mod* 8)) ~mod+ j) & 32767] = (v & 0xFFFF) as base.u16
+                j ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+        // classifications ^ dimensions must not exceed the classbook's entries.
+        p = 1
+        i = 0
+        while i < this.book_dims[cb & 255] {
+            p ~mod*= (cls as base.u64)
+            if p > (this.book_entries[cb & 255] as base.u64) {
+                return "#invalid Vorbis setup"
+            }
+            i ~mod+= 1
+        }
+        if this.eop {
+            return "#invalid Vorbis setup"
+        }
+        r ~mod+= 1
+    }
+    return ok
+}
+
+// Mappings (4.2.4).
+pri func decoder.parse_mappings!(src: roslice base.u8) base.status {
+    var count   : base.u32
+    var m       : base.u32
+    var submaps : base.u32
+    var steps   : base.u32
+    var i       : base.u32
+    var bits    : base.u32
+    var mag     : base.u32
+    var ang     : base.u32
+    var v       : base.u32
+
+    this.rv0 = this.read_bits!(src: args.src, n: 6)
+    count = (this.rv0 & 0x3F) + 1
+    this.mapping_count = count
+    bits = this.ilog(v: this.channel_count ~mod- 1) & 31
+    while m < count {
+        this.rv0 = this.read_bits!(src: args.src, n: 16)
+        if this.rv0 <> 0 {
+            return "#invalid Vorbis setup"
+        }
+        submaps = 1
+        this.rv0 = this.read_bits!(src: args.src, n: 1)
+        if this.rv0 <> 0 {
+            this.rv0 = this.read_bits!(src: args.src, n: 4)
+            submaps = (this.rv0 & 0xF) + 1
+        }
+        this.m_submaps[m & 63] = (submaps & 0xFF) as base.u8
+        steps = 0
+        this.rv0 = this.read_bits!(src: args.src, n: 1)
+        if this.rv0 <> 0 {
+            this.rv0 = this.read_bits!(src: args.src, n: 8)
+            steps = (this.rv0 & 0xFF) + 1
+            i = 0
+            while i < steps {
+                mag = this.read_bits!(src: args.src, n: bits & 31)
+                ang = this.read_bits!(src: args.src, n: bits & 31)
+                if (mag == ang) or (mag >= this.channel_count) or (ang >= this.channel_count) {
+                    return "#invalid Vorbis setup"
+                }
+                this.m_magnitude[(((m & 63) ~mod* 256) ~mod+ i) & 16383] = (mag & 0xFF) as base.u8
+                this.m_angle[(((m & 63) ~mod* 256) ~mod+ i) & 16383] = (ang & 0xFF) as base.u8
+                i ~mod+= 1
+            }
+        }
+        this.m_coupling[m & 63] = steps
+        this.rv0 = this.read_bits!(src: args.src, n: 2)
+        if this.rv0 <> 0 {
+            return "#invalid Vorbis setup"
+        }
+        i = 0
+        while i < this.channel_count {
+            v = 0
+            if submaps > 1 {
+                v = this.read_bits!(src: args.src, n: 4)
+                if v >= submaps {
+                    return "#invalid Vorbis setup"
+                }
+            }
+            this.m_mux[(((m & 63) ~mod* 256) ~mod+ i) & 16383] = (v & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        i = 0
+        while i < submaps {
+            v = this.read_bits!(src: args.src, n: 8)
+            v = this.read_bits!(src: args.src, n: 8)
+            if v >= this.floor_count {
+                return "#invalid Vorbis setup"
+            }
+            this.m_floor[(((m & 63) ~mod* 16) ~mod+ i) & 1023] = (v & 0xFF) as base.u8
+            v = this.read_bits!(src: args.src, n: 8)
+            if v >= this.residue_count {
+                return "#invalid Vorbis setup"
+            }
+            this.m_residue[(((m & 63) ~mod* 16) ~mod+ i) & 1023] = (v & 0xFF) as base.u8
+            i ~mod+= 1
+        }
+        if this.eop {
+            return "#invalid Vorbis setup"
+        }
+        m ~mod+= 1
+    }
+    return ok
+}
+
+// Modes (4.2.4).
+pri func decoder.parse_modes!(src: roslice base.u8) base.status {
+    var count : base.u32
+    var i     : base.u32
+    var v     : base.u32
+
+    this.rv0 = this.read_bits!(src: args.src, n: 6)
+    count = (this.rv0 & 0x3F) + 1
+    this.mode_count = count
+    while i < count {
+        this.rv0 = this.read_bits!(src: args.src, n: 1)
+        this.mode_blockflag[i & 63] = (this.rv0 & 0xFF) as base.u8
+        this.rv0 = this.read_bits!(src: args.src, n: 16)
+        this.rv1 = this.read_bits!(src: args.src, n: 16)
+        if (this.rv0 <> 0) or (this.rv1 <> 0) {
+            return "#invalid Vorbis setup"
+        }
+        v = this.read_bits!(src: args.src, n: 8)
+        if v >= this.mapping_count {
+            return "#invalid Vorbis setup"
+        }
+        this.mode_mapping[i & 63] = (v & 0xFF) as base.u8
+        i ~mod+= 1
+    }
+    if this.eop {
+        return "#invalid Vorbis setup"
+    }
+    return ok
+}

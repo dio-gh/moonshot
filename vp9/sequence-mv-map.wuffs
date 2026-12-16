@@ -1,0 +1,479 @@
+// Spatial and temporal VP9 reference motion candidates. VP9 draft v0.7 §8.4.
+// The neighbor table follows libvpx vp9/common/vp9_mvref_common.h.
+// Copyright (c) 2010 The WebM project authors. All Rights Reserved.
+// Distributed under LICENSE-libvpx. See also PATENTS-libvpx.
+
+pri const VP9_MV_NEIGHBORS : roarray[13] roarray[8] roarray[2] base.i32[-3 ..= 6] = [
+        [[-1, 0],[0, -1],[-1, -1],[-2, 0],[0, -2],[-2, -1],[-1, -2],[-2, -2]],
+        [[-1, 0],[0, -1],[-1, -1],[-2, 0],[0, -2],[-2, -1],[-1, -2],[-2, -2]],
+        [[-1, 0],[0, -1],[-1, -1],[-2, 0],[0, -2],[-2, -1],[-1, -2],[-2, -2]],
+        [[-1, 0],[0, -1],[-1, -1],[-2, 0],[0, -2],[-2, -1],[-1, -2],[-2, -2]],
+        [[0, -1],[-1, 0],[1, -1],[-1, -1],[0, -2],[-2, 0],[-2, -1],[-1, -2]],
+        [[-1, 0],[0, -1],[-1, 1],[-1, -1],[-2, 0],[0, -2],[-1, -2],[-2, -1]],
+        [[-1, 0],[0, -1],[-1, 1],[1, -1],[-1, -1],[-3, 0],[0, -3],[-3, -3]],
+        [[0, -1],[-1, 0],[2, -1],[-1, -1],[-1, 1],[0, -3],[-3, 0],[-3, -3]],
+        [[-1, 0],[0, -1],[-1, 2],[-1, -1],[1, -1],[-3, 0],[0, -3],[-3, -3]],
+        [[-1, 1],[1, -1],[-1, 2],[2, -1],[-1, -1],[-3, 0],[0, -3],[-3, -3]],
+        [[0, -1],[-1, 0],[4, -1],[-1, 2],[-1, -1],[0, -3],[-3, 0],[2, -1]],
+        [[-1, 0],[0, -1],[-1, 4],[2, -1],[-1, -1],[-3, 0],[0, -3],[-1, 2]],
+        [[-1, 3],[3, -1],[-1, 4],[4, -1],[-1, -1],[-1, 0],[0, -1],[-1, 6]],
+]
+pri const VP9_MV_SUBBLOCK : roarray[4] roarray[2] base.u32[..= 3] = [[1, 2],[1, 3],[3, 2],[3, 3]]
+
+// Two signed-magnitude 16-bit components form one packed vector. The zero
+// vector has an all-zero representation in the caller's byte workspace.
+pri func lossy_decoder.pack_mv_component(value: base.i32) base.u32[..= 65535] {
+    var magnitude : base.u64
+    if args.value <= -1 {
+        magnitude = ((0 as base.i64) - (args.value as base.i64)) as base.u64
+        return (magnitude.min(no_more_than: 32767) as base.u32) | 0x8000
+    }
+    magnitude = args.value as base.u64
+    return magnitude.min(no_more_than: 32767) as base.u32
+}
+
+pri func lossy_decoder.unpack_mv_component(value: base.u32[..= 65535]) base.i32[-32767 ..= 32767] {
+    var magnitude : base.i32[..= 32767]
+    magnitude = (args.value & 32767) as base.i32
+    if (args.value & 0x8000) <> 0 {
+        return (0 as base.i32) - magnitude
+    }
+    return magnitude
+}
+
+pri func lossy_decoder.pack_mv(row: base.i32, col: base.i32) base.u32 {
+    return (this.pack_mv_component(value: args.row) << 16) | this.pack_mv_component(value: args.col)
+}
+
+pri func lossy_decoder.motion_map_base() base.u64[..= 1_048576] {
+    return (this.mi_cols as base.u64) * (this.mi_rows as base.u64)
+}
+
+// For N MI cells the inter workspace holds N mode bytes, N reference label
+// bytes, 32N spatial vector bytes, two 9N temporal banks, and N filter bytes.
+// A label encodes the two named references in bits 0..1 and 2..3. Zero
+// denotes intra or an absent reference. Temporal cells use only the last
+// subblock's vectors, the same vectors as a whole-cell spatial lookup.
+pri func lossy_decoder.motion_filter_offset() base.u64 {
+    return this.motion_map_base() * 52
+}
+
+pri func lossy_decoder.motion_workbuf_len() base.u64 {
+    return this.motion_map_base() * 53
+}
+
+pri func lossy_decoder.motion_ref_labels(map: roslice base.u8, cell: base.u64) base.u32[..= 15] {
+    var labels : base.u64
+    var cells  : base.u64[..= 1_048576]
+    cells = this.motion_map_base()
+    if (args.cell >= cells) or (args.cell >= args.map.length()) {
+        return 0
+    }
+    // The modes plane is cleared before each inter picture. Labels in an
+    // untouched cell can still belong to a prior picture.
+    if (args.map[args.cell] & 32) == 0 {
+        return 0
+    }
+    labels = cells ~sat+ args.cell
+    if labels >= args.map.length() {
+        return 0
+    }
+    return (args.map[labels] as base.u32) & 15
+}
+
+pri func lossy_decoder.spatial_motion_vector(map: roslice base.u8, cell: base.u64[..= 1_048575],
+        sub: base.u32[..= 3], position: base.u32[..= 1]) base.u32 {
+    var offset : base.u64
+    var vector : roslice base.u8
+    offset = (this.motion_map_base() * 2) + (args.cell * 32) + (((args.position * 16) + (args.sub * 4)) as base.u64)
+    if offset > args.map.length() {
+        return 0
+    }
+    vector = args.map[offset ..]
+    if vector.length() < 4 {
+        return 0
+    }
+    return vector.peek_u32le()
+}
+
+pri func lossy_decoder.temporal_motion_offset(cell: base.u64[..= 1_048575], bank: base.u32[..= 1]) base.u64 {
+    return (this.motion_map_base() * ((34 + (9 * args.bank)) as base.u64)) + (args.cell * 9)
+}
+
+pri func lossy_decoder.commit_motion_map!() {
+    this.motion_previous_slot ^= 1
+}
+
+// Collect distinct vectors in reference priority order. A zero vector is a
+// real candidate if found. Duplicates are removed before border clamping.
+pri func lossy_decoder.find_motion_candidates!(map: roslice base.u8, sub: base.u32[..= 3],
+        split: base.bool, ref: base.u32[..= 3], limit: base.u32[..= 2]) {
+    this.first_mv = 0
+    this.second_mv = 0
+    this.motion_candidate_count = 0
+
+    this.search_spatial_motion!(map: args.map, sub: args.sub, split: args.split,
+            ref: args.ref, limit: args.limit, fallback: false)
+    if this.motion_candidate_count < args.limit {
+        this.search_temporal_motion!(map: args.map, ref: args.ref, limit: args.limit, fallback: false)
+    }
+    if this.motion_candidate_count < args.limit {
+        this.search_spatial_motion!(map: args.map, sub: args.sub, split: false,
+                ref: args.ref, limit: args.limit, fallback: true)
+    }
+    if this.motion_candidate_count < args.limit {
+        this.search_temporal_motion!(map: args.map, ref: args.ref, limit: args.limit, fallback: true)
+    }
+
+    this.first_mv = this.clip_reference_mv(mv: this.first_mv)
+    this.second_mv = this.clip_reference_mv(mv: this.second_mv)
+}
+
+pri func lossy_decoder.search_spatial_motion!(map: roslice base.u8, sub: base.u32[..= 3],
+        split: base.bool, ref: base.u32[..= 3], limit: base.u32[..= 2], fallback: base.bool) {
+    var i         : base.u32
+    var row_delta : base.i32[-3 ..= 6]
+    var col_delta : base.i32[-3 ..= 6]
+    var row       : base.i32
+    var col       : base.i32
+    var row_index : base.u32
+    var col_index : base.u32
+    var cell      : base.u64
+    var index     : base.u32[..= 3]
+    var labels    : base.u32[..= 15]
+    var first     : base.u32
+    var second    : base.u32
+
+    while (i < 8) and (this.motion_candidate_count < args.limit) {
+        row_delta = VP9_MV_NEIGHBORS[this.block_size][i][0]
+        col_delta = VP9_MV_NEIGHBORS[this.block_size][i][1]
+        row = (this.mi_row as base.i32) + row_delta
+        col = (this.mi_col as base.i32) + col_delta
+        index = 3
+        if args.split and (i < 2) {
+            if col_delta == 0 {
+                index = VP9_MV_SUBBLOCK[args.sub][1]
+            } else {
+                index = VP9_MV_SUBBLOCK[args.sub][0]
+            }
+        }
+        i += 1
+        if (row <= -1) or (col <= -1) {
+            continue
+        }
+        row_index = row as base.u32
+        col_index = col as base.u32
+        if (row_index >= this.mi_rows) or (col_index < this.tile_left) or (col_index >= this.tile_right) {
+            continue
+        }
+        cell = ((row_index as base.u64) * (this.mi_cols as base.u64)) + (col_index as base.u64)
+        if cell >= 1_048576 {
+            continue
+        }
+        labels = this.motion_ref_labels(map: args.map, cell: cell)
+        if labels == 0 {
+            continue
+        }
+        first = this.spatial_motion_vector(map: args.map, cell: cell, sub: index, position: 0)
+        second = 0
+        if (labels >> 2) <> 0 {
+            second = this.spatial_motion_vector(map: args.map, cell: cell, sub: index, position: 1)
+        }
+        this.add_reference_motion!(ref: args.ref, labels: labels, first: first,
+                second: second, limit: args.limit, fallback: args.fallback)
+    }
+}
+
+pri func lossy_decoder.search_temporal_motion!(map: roslice base.u8, ref: base.u32[..= 3],
+        limit: base.u32[..= 2], fallback: base.bool) {
+    var cell   : base.u64
+    var offset : base.u64
+    var entry  : roslice base.u8
+    var labels : base.u32[..= 15]
+    var first  : base.u32
+    var second : base.u32
+
+    if this.header.use_previous_motion_vectors() == 0 {
+        return nothing
+    }
+    cell = ((this.mi_row as base.u64) * (this.mi_cols as base.u64)) + (this.mi_col as base.u64)
+    if cell >= 1_048576 {
+        return nothing
+    }
+    offset = this.temporal_motion_offset(cell: cell, bank: this.motion_previous_slot)
+    if offset > args.map.length() {
+        return nothing
+    }
+    entry = args.map[offset ..]
+    if entry.length() < 9 {
+        return nothing
+    }
+    labels = (entry[0] as base.u32) & 15
+    if labels == 0 {
+        return nothing
+    }
+    first = entry[1 .. 5].peek_u32le()
+    second = entry[5 .. 9].peek_u32le()
+    this.add_reference_motion!(ref: args.ref, labels: labels, first: first,
+            second: second, limit: args.limit, fallback: args.fallback)
+}
+
+pri func lossy_decoder.add_reference_motion!(ref: base.u32[..= 3], labels: base.u32[..= 15],
+        first: base.u32, second: base.u32, limit: base.u32[..= 2], fallback: base.bool) {
+    var ref0 : base.u32[..= 3]
+    var ref1 : base.u32[..= 3]
+    var mv   : base.u32
+    ref0 = args.labels & 3
+    ref1 = args.labels >> 2
+    if not args.fallback {
+        if ref0 == args.ref {
+            this.add_motion_candidate!(mv: args.first)
+        } else if ref1 == args.ref {
+            this.add_motion_candidate!(mv: args.second)
+        }
+        return nothing
+    }
+    if (ref0 <> 0) and (ref0 <> args.ref) {
+        mv = this.sign_adjust_motion(mv: args.first, from: ref0, to: args.ref)
+        this.add_motion_candidate!(mv: mv)
+    }
+    if (this.motion_candidate_count < args.limit) and (ref1 <> 0) and (ref1 <> args.ref) and (args.second <> args.first) {
+        mv = this.sign_adjust_motion(mv: args.second, from: ref1, to: args.ref)
+        this.add_motion_candidate!(mv: mv)
+    }
+}
+
+pri func lossy_decoder.add_motion_candidate!(mv: base.u32) {
+    if this.motion_candidate_count == 0 {
+        this.first_mv = args.mv
+        this.motion_candidate_count = 1
+    } else if args.mv <> this.first_mv {
+        this.second_mv = args.mv
+        this.motion_candidate_count = 2
+    }
+}
+
+pri func lossy_decoder.sign_adjust_motion(mv: base.u32, from: base.u32[..= 3], to: base.u32[..= 3]) base.u32 {
+    var bias : base.u32
+    var sign : base.u32
+    // Intra has no sign bias, so insert a zero below the inter flag bits.
+    bias = (this.header.reference_sign_biases() & 7) << 1
+    if ((bias >> args.from) & 1) == ((bias >> args.to) & 1) {
+        return args.mv
+    }
+    if (args.mv & 0x7FFF) <> 0 {
+        sign = 0x8000
+    }
+    if (args.mv & 0x7FFF_0000) <> 0 {
+        sign |= 0x8000_0000
+    }
+    return args.mv ^ sign
+}
+
+pri func lossy_decoder.clip_reference_mv(mv: base.u32) base.u32 {
+    var row    : base.i32
+    var col    : base.i32
+    var width  : base.u32[..= 8]
+    var height : base.u32[..= 8]
+    width = (VP9_BLOCK_WIDTH4[this.block_size] + 1) >> 1
+    height = (VP9_BLOCK_HEIGHT4[this.block_size] + 1) >> 1
+    row = this.clip_reference_component(value: this.unpack_mv_component(value: args.mv >> 16),
+            origin: this.mi_row, extent: height, limit: this.mi_rows)
+    col = this.clip_reference_component(value: this.unpack_mv_component(value: args.mv & 65535),
+            origin: this.mi_col, extent: width, limit: this.mi_cols)
+    return this.pack_mv(row: row, col: col)
+}
+
+pri func lossy_decoder.clip_reference_component(value: base.i32[-32767 ..= 32767], origin: base.u32[..= 1023],
+        extent: base.u32[..= 8], limit: base.u32[..= 1024]) base.i32 {
+    var low  : base.i32
+    var high : base.i32
+    low = (0 as base.i32) - (((args.origin * 64) + 128) as base.i32)
+    high = (((args.limit as base.i32) - ((args.origin + args.extent) as base.i32)) * (64 as base.i32)) + (128 as base.i32)
+    if args.value < low {
+        return low
+    }
+    if args.value > high {
+        return high
+    }
+    return args.value
+}
+
+pri func lossy_decoder.record_motion_vectors!(map: slice base.u8, cell: base.u64) base.status {
+    var labels        : base.u8
+    var label_offset  : base.u64
+    var spatial       : base.u64
+    var temporal      : base.u64
+    var spatial_data  : slice base.u8
+    var temporal_data : slice base.u8
+    var cells         : base.u64[..= 1_048576]
+
+    cells = this.motion_map_base()
+    if (args.cell >= 1_048576) or (args.cell >= cells) {
+        return base."#bad argument"
+    }
+    label_offset = cells + args.cell
+    spatial = (cells * 2) + (args.cell * 32)
+    temporal = this.temporal_motion_offset(cell: args.cell, bank: this.motion_previous_slot ^ 1)
+    if (label_offset >= args.map.length()) or (spatial > args.map.length()) or (temporal > args.map.length()) {
+        return base."#bad argument"
+    }
+    spatial_data = args.map[spatial ..]
+    temporal_data = args.map[temporal ..]
+    if (spatial_data.length() < 32) or (temporal_data.length() < 9) {
+        return base."#bad argument"
+    }
+    labels = (this.primary_ref | (this.secondary_ref << 2)) as base.u8
+    args.map[label_offset] = labels
+    temporal_data[0] = labels
+    if labels == 0 {
+        return ok
+    }
+    temporal_data[1 .. 5].poke_u32le!(a: this.block_mvs[3])
+    spatial_data[.. 4].poke_u32le!(a: this.block_mvs[0])
+    spatial_data[4 .. 8].poke_u32le!(a: this.block_mvs[1])
+    spatial_data[8 .. 12].poke_u32le!(a: this.block_mvs[2])
+    spatial_data[12 .. 16].poke_u32le!(a: this.block_mvs[3])
+    if this.secondary_ref <> 0 {
+        temporal_data[5 .. 9].poke_u32le!(a: this.block_mvs2[3])
+        spatial_data[16 .. 20].poke_u32le!(a: this.block_mvs2[0])
+        spatial_data[20 .. 24].poke_u32le!(a: this.block_mvs2[1])
+        spatial_data[24 .. 28].poke_u32le!(a: this.block_mvs2[2])
+        spatial_data[28 .. 32].poke_u32le!(a: this.block_mvs2[3])
+    }
+    return ok
+}
+
+pri func lossy_decoder.mv_high_precision(mv: base.u32) base.bool {
+    return (this.header.allow_high_precision_mv() <> 0) and
+            (((args.mv >> 16) & 32767) < 64) and ((args.mv & 32767) < 64)
+}
+
+pri func lossy_decoder.lower_mv_precision(mv: base.u32) base.u32 {
+    var row : base.u32[..= 65535]
+    var col : base.u32[..= 65535]
+    if this.mv_high_precision(mv: args.mv) {
+        return args.mv
+    }
+    row = (args.mv >> 16) & 0xFFFE
+    col = args.mv & 0xFFFE
+    if row == 0x8000 {
+        row = 0
+    }
+    if col == 0x8000 {
+        col = 0
+    }
+    return (row << 16) | col
+}
+
+pri func lossy_decoder.local_subblock_vector(sub: base.u32[..= 3], ref_position: base.u32[..= 1]) base.u32 {
+    if args.ref_position == 0 {
+        return this.block_mvs[args.sub]
+    }
+    return this.block_mvs2[args.sub]
+}
+
+pri func lossy_decoder.subblock_motion_candidate!(map: roslice base.u8, sub: base.u32[..= 3],
+        mode: base.u32[..= 3], ref: base.u32[..= 3], ref_position: base.u32[..= 1]) base.u32 {
+    var previous : base.u32
+    var other    : base.u32
+    var limit    : base.u32[..= 2]
+    if args.sub == 0 {
+        limit = 2
+        if args.mode == 1 {
+            limit = 1
+        }
+        this.find_motion_candidates!(map: args.map, sub: args.sub, split: true, ref: args.ref, limit: limit)
+        if args.mode == 1 {
+            return this.first_mv
+        }
+        return this.second_mv
+    }
+    previous = this.local_subblock_vector(sub: 0, ref_position: args.ref_position)
+    if args.sub == 3 {
+        previous = this.local_subblock_vector(sub: 2, ref_position: args.ref_position)
+    }
+    if args.mode == 1 {
+        return previous
+    }
+    if args.sub == 3 {
+        other = this.local_subblock_vector(sub: 1, ref_position: args.ref_position)
+        if other <> previous {
+            return other
+        }
+        other = this.local_subblock_vector(sub: 0, ref_position: args.ref_position)
+        if other <> previous {
+            return other
+        }
+    }
+    this.find_motion_candidates!(map: args.map, sub: args.sub, split: true, ref: args.ref, limit: 2)
+    if this.first_mv <> previous {
+        return this.first_mv
+    }
+    if this.second_mv <> previous {
+        return this.second_mv
+    }
+    return 0
+}
+
+pri func lossy_decoder.read_block_motion!(src: roslice base.u8, map: roslice base.u8,
+        mode: base.u32[..= 3], sub: base.u32[..= 3], split: base.bool,
+        ref: base.u32[..= 3], ref_position: base.u32[..= 1]) base.status {
+    var reference : base.u32
+    var limit     : base.u32[..= 2]
+    var joint     : base.u32[..= 3]
+    var hp        : base.bool
+    var row       : base.i32[-32767 ..= 32767]
+    var col       : base.i32[-32767 ..= 32767]
+    var row_delta : base.i32[-16384 ..= 16384]
+    var col_delta : base.i32[-16384 ..= 16384]
+    var new_row   : base.i32
+    var new_col   : base.i32
+
+    this.selected_mv = 0
+    if args.mode == 0 {
+        return ok
+    }
+    if args.split and (args.mode <> 3) {
+        this.selected_mv = this.subblock_motion_candidate!(map: args.map, sub: args.sub,
+                mode: args.mode, ref: args.ref, ref_position: args.ref_position)
+        return ok
+    }
+    limit = 1
+    if args.mode == 2 {
+        limit = 2
+    }
+    this.find_motion_candidates!(map: args.map, sub: args.sub, split: false, ref: args.ref, limit: limit)
+    reference = this.first_mv
+    if args.mode == 2 {
+        reference = this.second_mv
+    }
+    reference = this.lower_mv_precision(mv: reference)
+    if args.mode <> 3 {
+        this.selected_mv = reference
+        return ok
+    }
+
+    row = this.unpack_mv_component(value: reference >> 16)
+    col = this.unpack_mv_component(value: reference & 65535)
+    hp = this.mv_high_precision(mv: reference)
+    joint = this.read_motion_four_way!(src: args.src, start: 0)
+    if (joint & 2) <> 0 {
+        row_delta = this.read_motion_component!(src: args.src, component: 0, high_precision: hp)
+    }
+    if (joint & 1) <> 0 {
+        col_delta = this.read_motion_component!(src: args.src, component: 1, high_precision: hp)
+    }
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+    this.header.count_motion_vector!(row: row_delta, col: col_delta)
+    new_row = row + row_delta
+    new_col = col + col_delta
+    if (new_row <= -16384) or (new_row >= (16383 as base.i32)) or
+            (new_col <= -16384) or (new_col >= (16383 as base.i32)) {
+        return "#invalid inter motion vector"
+    }
+    this.selected_mv = this.pack_mv(row: new_row, col: new_col)
+    return ok
+}

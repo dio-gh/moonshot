@@ -1,0 +1,133 @@
+// IntraBC shares the regular spatial reference scan and inter residual path.
+// Its displacement CDFs start fresh for each tile and are independent of
+// regular motion CDFs inherited by later pictures.
+
+pri func tile_decoder.begin_intra_copy!() base.status {
+    var width : base.u32[..= 32768]
+    var height : base.u64
+    var status : base.status
+
+    width = this.lossy.work_stride.min(no_more_than: 32768)
+    if width == 0 {
+        return "#bad AV1 bitstream"
+    }
+    height = this.lossy.luma_work_size / (width as base.u64)
+    if (height == 0) or (height > 16384) {
+        return "#bad AV1 bitstream"
+    }
+    this.intra_copy.picture_width = width
+    this.intra_copy.picture_height = height as base.u32
+    this.intra_copy.sub_x = this.lossy.sub_x
+    this.intra_copy.sub_y = this.lossy.sub_y
+    this.mv_difference.begin!()
+    status = this.mv_candidates.begin!(cols: this.cols, rows: this.rows,
+            frame_x: this.lossy.tile_col.min(no_more_than: 16383), frame_y: this.lossy.tile_row.min(no_more_than: 16383),
+            frame_cols: width >> 2, frame_rows: (height as base.u32) >> 2, sign_bias: 0)
+    this.mv_candidates.intra_copy = true
+    return status
+}
+
+pri func tile_decoder.decode_intra_copy_leaf!(src: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        skip: base.u32[..= 1]) base.status {
+    var has_uv : base.bool
+    var top_right : base.bool
+    var status : base.status
+
+    if args.work.length() == 0 {
+        return "#unsupported AV1 feature"
+    }
+    has_uv = this.owns_color_chroma(x: args.x, y: args.y, w: args.w, h: args.h)
+    top_right = this.intra_copy.has_top_right(x: args.x, y: args.y, w: args.w, h: args.h,
+            cols: this.cols, sb_log2: this.lossy.sb_log2, vertical_a: this.lossy.block_partition == PARTITION_VERT_A)
+    status = this.mv_candidates.find!(x: args.x, y: args.y, w: args.w, h: args.h, ref: INTRABC_REFERENCE,
+            global_row: 0, global_col: 0, has_top_right: top_right)
+    if not status.is_ok() {
+        return status
+    }
+    this.intra_copy.select_reference!(nearest_x: this.mv_candidates.cols[0], nearest_y: this.mv_candidates.rows[0],
+            near_x: this.mv_candidates.cols[1], near_y: this.mv_candidates.rows[1],
+            y: args.y, sb_log2: this.lossy.sb_log2)
+    status = this.read_mv_difference!(src: args.src, ref_row: this.intra_copy.reference_y,
+            ref_col: this.intra_copy.reference_x, force_integer: true, allow_high_precision: false)
+    if not status.is_ok() {
+        return status
+    }
+    if not this.intra_copy.valid(x: args.x, y: args.y, w: args.w, h: args.h, cols: this.cols, rows: this.rows,
+            sb_log2: this.lossy.sb_log2, chroma: has_uv, dv_x: this.mv_difference.col, dv_y: this.mv_difference.row) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.predict_intra_copy!(work: args.work, x: args.x, y: args.y,
+            w: args.w, h: args.h, chroma: has_uv)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.decode_inter_transforms!(src: args.src, work: args.work, metadata: args.work, x: args.x, y: args.y,
+            w: args.w, h: args.h, skip: args.skip <> 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.clear_color_intra_neighbors!(x: args.x, y: args.y, w: args.w, h: args.h)
+    this.remember_leaf!(x: args.x, y: args.y, w: args.w, h: args.h, skip: args.skip)
+    status = this.mv_candidates.record!(x: args.x, y: args.y, w: args.w, h: args.h,
+            ref: INTRABC_REFERENCE, new_mv: false, row: this.mv_difference.row, col: this.mv_difference.col)
+    return status
+}
+
+pri func tile_decoder.predict_intra_copy!(work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        chroma: base.bool) base.status {
+    var end : base.u64
+    var start : base.u64
+    var plane_size : base.u64
+    var plane : base.u32[..= 3]
+    var nplanes : base.u32[..= 3]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var stride : base.u32[..= 32768]
+    var height : base.u32[..= 16384]
+    var x : base.u32
+    var y : base.u32
+    var w : base.u32[..= 128]
+    var h : base.u32[..= 128]
+    var status : base.status
+
+    nplanes = 1
+    if args.chroma {
+        nplanes = 3
+    }
+    while (plane < 3) and (plane < nplanes) {
+        if plane <> 0 {
+            sub_x = this.lossy.sub_x
+            sub_y = this.lossy.sub_y
+        }
+        stride = this.intra_copy.picture_width >> sub_x
+        height = this.intra_copy.picture_height >> sub_y
+        plane_size = ((stride as base.u64) * (height as base.u64)) << this.lossy.byte_shift
+        end = start ~sat+ plane_size
+        if (start > end) or (end > args.work.length()) {
+            return "#short AV1 work buffer"
+        }
+        x = (((this.lossy.tile_col ~sat+ args.x) >> sub_x) ~mod<< 2)
+        y = (((this.lossy.tile_row ~sat+ args.y) >> sub_y) ~mod<< 2)
+        w = ((4 as base.u32) << args.w) >> sub_x
+        h = ((4 as base.u32) << args.h) >> sub_y
+        w = w.max(no_less_than: 4)
+        h = h.max(no_less_than: 4)
+        w = w.min(no_more_than: ((this.cols >> sub_x) ~sat- (args.x >> sub_x)) << 2)
+        h = h.min(no_more_than: ((this.rows >> sub_y) ~sat- (args.y >> sub_y)) << 2)
+        if (x >= stride) or (y >= height) {
+            return "#bad AV1 bitstream"
+        }
+        status = this.intra_copy.predict!(plane: args.work[start .. end], stride: stride,
+                width: stride, height: height, x: x.min(no_more_than: 32768), y: y.min(no_more_than: 16384),
+                w: w, h: h, dv_x: this.mv_difference.col, dv_y: this.mv_difference.row,
+                chroma: plane <> 0, byte_shift: this.lossy.byte_shift)
+        if not status.is_ok() {
+            return status
+        }
+        start = end
+        plane += 1
+    }
+    return ok
+}

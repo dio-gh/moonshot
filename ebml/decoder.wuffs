@@ -1,0 +1,327 @@
+// Streaming EBML element headers for Matroska-width streams.
+// Element IDs follow RFC 8794 section 5 and the RFC 9559 section 4.2 update.
+// Element Data Sizes follow RFC 8794 section 6.
+
+pub status "#invalid element id"
+pub status "#invalid element size"
+pub status "#parent overrun"
+pub status "#truncated input"
+
+// Index by encoded ID width. The one-byte minimum includes the RFC 9559
+// exception for 0x80. The other minima enforce the shortest valid encoding.
+pri const ELEMENT_ID_MIN : roarray[5] base.u64 = [0, 0x80, 0x407F, 0x20_3FFF, 0x101F_FFFF]
+pri const ELEMENT_ID_MAX : roarray[5] base.u64[..= 0x1FFF_FFFE] = [0, 0xFE, 0x7FFE, 0x3F_FFFE, 0x1FFF_FFFE]
+
+pub struct decoder?(
+        lenient_ids         : base.bool,
+        last_element_id     : base.u32,
+        last_payload_size   : base.u64,
+        last_unknown_size   : base.u32,
+        last_header_offset  : base.u64,
+        last_payload_offset : base.u64,
+)
+
+// RFC 8794 section 17 lets a reader accept Element IDs that are not encoded
+// at their shortest length or exceed EBMLMaxIDLength. With lenient IDs, any
+// one- to four-byte ID is accepted, as FFmpeg's matroskadec reads them
+// (ebml_read_num with a four-byte maximum), so that the caller can skip it as
+// an unknown element. Wider IDs and a leading zero byte stay invalid.
+pub func decoder.set_lenient_element_ids!(enabled: base.bool) {
+    this.lenient_ids = args.enabled
+}
+
+// These fields describe the last successful read_header or find_level1 call.
+pub func decoder.element_id() base.u32 {
+    return this.last_element_id
+}
+
+// An unknown payload size is returned as zero with unknown_size set to one.
+pub func decoder.payload_size() base.u64 {
+    return this.last_payload_size
+}
+
+pub func decoder.unknown_size() base.u32 {
+    return this.last_unknown_size
+}
+
+pub func decoder.header_offset() base.u64 {
+    return this.last_header_offset
+}
+
+pub func decoder.payload_offset() base.u64 {
+    return this.last_payload_offset
+}
+
+// Consume one ID and one size, leaving the reader at the payload. Pass the
+// parent's absolute exclusive end as limit, or the largest u64 if unbounded.
+// After a suspension, the caller may replace or compact the reader while
+// preserving its current absolute position and the original limit.
+//
+// The caller chooses whether to descend, copy or skip the payload. It also
+// determines where unknown-sized Master Elements are permitted and where they
+// end. This decoder validates byte framing independently of the schema.
+pub func decoder.read_header?(src: base.io_reader, limit: base.u64) {
+    var parent_end       : base.u64
+    var header_start     : base.u64
+    var position         : base.u64
+    var parent_remaining : base.u64
+    var reading_id       : base.bool
+    var encoded_id       : base.u32
+    var value            : base.u64
+    var octet            : base.u8
+    var marker           : base.u8
+    var width            : base.u32[..= 8]
+    var remaining        : base.u32[..= 7]
+    var unknown_value    : base.u64
+
+    parent_end = args.limit
+    header_start = args.src.position()
+    position = header_start
+    reading_id = true
+
+    while true {
+        if args.limit <> parent_end {
+            return base."#bad argument"
+        } else if args.src.position() <> position {
+            return base."#bad I/O position"
+        }
+
+        if position >= parent_end {
+            if (position == parent_end) and (position == header_start) {
+                return base."@end of data"
+            }
+            return "#parent overrun"
+        }
+
+        if args.src.length() < 1 {
+            if args.src.is_closed() {
+                if position == header_start {
+                    return base."@end of data"
+                }
+                return "#truncated input"
+            }
+            yield? base."$short read"
+            continue
+        }
+
+        // The position check above guarantees one representable byte.
+        parent_remaining = (parent_end ~sat- position) ~sat- 1
+        octet = args.src.peek_u8()
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        position ~sat+= 1
+
+        if remaining == 0 {
+            if reading_id and (octet < 0x10) {
+                return "#invalid element id"
+            } else if octet == 0 {
+                return "#invalid element size"
+            }
+
+            // Count leading zeroes to find the marker and total VINT width.
+            marker = 0x80
+            width = 1
+            while (octet & marker) == 0 {
+                if width >= 8 {
+                    return "#invalid element size"
+                }
+                marker >>= 1
+                width += 1
+            }
+            remaining = width ~sat- 1
+            if (remaining as base.u64) > parent_remaining {
+                return "#parent overrun"
+            }
+
+            // The marker is part of the numeric ID, but not the payload size.
+            if reading_id {
+                value = octet as base.u64
+            } else {
+                value = (octet ^ marker) as base.u64
+            }
+        } else {
+            if value > 0x00FF_FFFF_FFFF_FFFF {
+                return "#invalid element size"
+            }
+            value = (value << 8) | (octet as base.u64)
+            remaining -= 1
+        }
+
+        if remaining <> 0 {
+            continue
+        }
+
+        if reading_id {
+            if width > 4 {
+                return "#invalid element id"
+            }
+            if (not this.lenient_ids) and
+                    ((value < ELEMENT_ID_MIN[width]) or (value > ELEMENT_ID_MAX[width])) {
+                return "#invalid element id"
+            }
+            encoded_id = (value & 0xFFFF_FFFF) as base.u32
+            reading_id = false
+            continue
+        }
+
+        unknown_value = ((1 as base.u64) << (width * 7)) - 1
+        if value == unknown_value {
+            this.last_payload_size = 0
+            this.last_unknown_size = 1
+        } else {
+            if value > parent_remaining {
+                return "#parent overrun"
+            }
+            this.last_payload_size = value
+            this.last_unknown_size = 0
+        }
+        this.last_element_id = encoded_id
+        this.last_header_offset = header_start
+        this.last_payload_offset = position
+        return ok
+    }
+}
+
+// Resynchronization after damaged data, as FFmpeg's matroska_resync does it:
+// advance one byte at a time to the next four bytes that spell the ID of a
+// Matroska Top-Level Element (RFC 9559 section 5.1: SeekHead, Info, Tracks,
+// Cues, Tags, Attachments, Chapters or Cluster). On success the reader is at
+// that ID, element_id() names it and header_offset() gives its position; the
+// caller then reads it with read_header as a child of the Segment. Fewer than
+// four bytes before closed input give "@end of data". Resume with the same
+// reader after a short read; skipped bytes are consumed.
+pub func decoder.find_level1?(src: base.io_reader) {
+    var id : base.u32
+
+    while true {
+        if args.src.length() < 4 {
+            if args.src.is_closed() {
+                return base."@end of data"
+            }
+            yield? base."$short read"
+            continue
+        }
+        id = args.src.peek_u32be()
+        if (id == 0x114D_9B74) or (id == 0x1549_A966) or (id == 0x1654_AE6B) or
+                (id == 0x1C53_BB6B) or (id == 0x1254_C367) or (id == 0x1941_A469) or
+                (id == 0x1043_A770) or (id == 0x1F43_B675) {
+            this.last_element_id = id
+            this.last_header_offset = args.src.position()
+            return ok
+        }
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+    }
+}
+
+// ---------------- Integer, signed integer and float payloads
+
+pub status "#invalid integer width"
+pub status "#invalid float width"
+
+// RFC 8794 sections 7.1 to 7.3: big-endian, up to eight bytes, and an empty
+// payload is zero. The C caller reads the payload, of the element's size,
+// from the reader after the element header.
+pub struct payload_decoder?(
+        last_value : base.u64,
+)
+
+// The last successful read's value: an unsigned integer, a signed integer
+// in two's complement, or a float's IEEE 754 binary64 bits.
+pub func payload_decoder.value() base.u64 {
+    return this.last_value
+}
+
+// Read an unsigned integer (RFC 8794 section 7.2).
+pub func payload_decoder.read_uint?(src: base.io_reader, size: base.u64) {
+    if args.size > 8 {
+        return "#invalid integer width"
+    }
+    this.read_bits?(src: args.src, size: args.size)
+}
+
+// Read a signed integer (RFC 8794 section 7.1), sign-extended to 64 bits.
+pub func payload_decoder.read_int?(src: base.io_reader, size: base.u64) {
+    var width : base.u32[..= 8]
+
+    if args.size > 8 {
+        return "#invalid integer width"
+    }
+    width = args.size as base.u32
+    this.read_bits?(src: args.src, size: args.size)
+    if (width > 0) and (width < 8) {
+        if ((this.last_value >> ((width * 8) - 1)) & 1) <> 0 {
+            this.last_value |= (0xFFFF_FFFF_FFFF_FFFF as base.u64) ~mod<< (width * 8)
+        }
+    }
+}
+
+// Read a float (RFC 8794 section 7.3): empty (zero), binary32 or binary64.
+// A binary32 value widens exactly to binary64, as a C float converts to
+// double, a NaN becoming quiet.
+pub func payload_decoder.read_float?(src: base.io_reader, size: base.u64) {
+    var bits     : base.u64
+    var sign     : base.u64
+    var exponent : base.u64
+    var mantissa : base.u64
+
+    if (args.size <> 0) and (args.size <> 4) and (args.size <> 8) {
+        return "#invalid float width"
+    }
+    this.read_bits?(src: args.src, size: args.size)
+    if args.size <> 4 {
+        return ok
+    }
+    bits = this.last_value & 0xFFFF_FFFF
+    sign = (bits >> 31) ~mod<< 63
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7F_FFFF
+    if exponent == 0xFF {
+        // Infinity, or a NaN with the quiet bit set.
+        if mantissa <> 0 {
+            mantissa |= 0x40_0000
+        }
+        this.last_value = sign | 0x7FF0_0000_0000_0000 | (mantissa ~mod<< 29)
+        return ok
+    }
+    if exponent == 0 {
+        if mantissa == 0 {
+            this.last_value = sign
+            return ok
+        }
+        // Subnormal: normalize the mantissa, lowering the exponent.
+        exponent = 897
+        while (mantissa & 0x80_0000) == 0,
+                inv exponent <= 897,
+        {
+            if exponent <= 874 {
+                break
+            }
+            mantissa = (mantissa ~mod<< 1) & 0xFF_FFFF
+            exponent -= 1
+        }
+        mantissa &= 0x7F_FFFF
+    } else {
+        exponent += 896
+    }
+    this.last_value = sign | (exponent ~mod<< 52) | (mantissa ~mod<< 29)
+}
+
+pri func payload_decoder.read_bits?(src: base.io_reader, size: base.u64) {
+    var remaining : base.u64
+    var value     : base.u64
+
+    remaining = args.size
+    while remaining > 0 {
+        while args.src.length() < 1,
+                post args.src.length() > 0,
+        {
+            if args.src.is_closed() {
+                return "#truncated input"
+            }
+            yield? base."$short read"
+        }
+        value = (value ~mod<< 8) | (args.src.peek_u8() as base.u64)
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        remaining ~sat-= 1
+    }
+    this.last_value = value
+}

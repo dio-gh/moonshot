@@ -1,0 +1,311 @@
+// VP9 8-bit intra prediction, VP9 draft v0.7 section 8.5.1.
+// Edge handling and directional interpolation based on libvpx v1.15.2
+// vp9/common/vp9_reconintra.c and vpx_dsp/intrapred.c.
+// Copyright (c) 2015 The WebM project authors. All Rights Reserved.
+// See LICENSE-libvpx and PATENTS-libvpx for the BSD license and patent grant.
+
+pub struct lossy_predictor?(
+        leftmost  : base.u32[..= 64],
+        rightmost : base.u32[..= 128],
+        // Above 8 bits, planes hold 16-bit little-endian samples and
+        // prediction goes through predict_high.
+        high      : base.u32[..= 1],
+        mid_value : base.u32[..= 2048],
+        max_value : base.u32[..= 4095],
+) + (
+        // Walk from bottom-left towards top-right, through top-left at 64.
+        edge  : array[129] base.u8,
+        hedge : array[129] base.u16,
+)
+
+// Select the sample depth for later predictions: 8, 10 or 12.
+pri func lossy_predictor.set_depth!(depth: base.u32[..= 12]) {
+    this.high = 0
+    this.mid_value = 128
+    this.max_value = 255
+    if args.depth == 10 {
+        this.high = 1
+        this.mid_value = 512
+        this.max_value = 1023
+    } else if args.depth == 12 {
+        this.high = 1
+        this.mid_value = 2048
+        this.max_value = 4095
+    }
+}
+
+// Predict one transform block in a padded 8-bit plane. The block starts
+// inside width/height. Stride and plane length cover the whole destination
+// rectangle including padding. For the one-tile-row decoder,
+// y>0 supplies an above neighbor. The caller supplies left and right
+// availability from the tile and enclosing block. Only 4×4 uses above-right.
+pub func lossy_predictor.predict!(plane: slice base.u8, x: base.u32, y: base.u32, stride: base.u32, width: base.u32, height: base.u32, size: base.u32, mode: base.u32, have_left: base.u32, have_right: base.u32) base.status {
+    var side         : base.u32[..= 32]
+    var stride       : base.u32[..= 0x3FFF]
+    var x            : base.u32[..= 8191]
+    var y            : base.u32[..= 8191]
+    var width_m1     : base.u32[..= 8191]
+    var height_m1    : base.u32[..= 8191]
+    var amount_above : base.u32[..= 32]
+    var dst_end      : base.u64
+    var i            : base.u32
+    var row          : base.u32[..= 32]
+    var col          : base.u32[..= 32]
+    var coordinate   : base.u32[..= 0x3FFF]
+    var offset       : base.u64
+    var sum          : base.u32
+    var count        : base.u32
+    var dc           : base.u32[..= 255]
+    var sample       : base.u8
+    var line         : slice base.u8
+    var prior        : slice base.u8
+    var prior2       : slice base.u8
+    var from         : slice base.u8
+    var copy_from    : base.u32[..= 2]
+    var copy_to      : base.u32[..= 2]
+    var scalar_begin : base.u32[..= 32]
+    var scalar_end   : base.u32[..= 32]
+    var delta        : base.u32[..= 510]
+    var value        : base.u32[..= 765]
+    var status       : base.status
+
+    if this.high <> 0 {
+        status = this.predict_high!(plane: args.plane, x: args.x, y: args.y, stride: args.stride,
+                width: args.width, height: args.height, size: args.size, mode: args.mode,
+                have_left: args.have_left, have_right: args.have_right)
+        return status
+    }
+    if (args.size < 4) or (args.size > 32) or ((args.size & (args.size ~sat- 1)) <> 0) {
+        return base."#bad argument"
+    }
+    if (args.x >= args.width) or (args.y >= args.height) or (args.width > args.stride) or
+            (args.stride > 8192) or (args.height > 8192) or (args.mode > 9) or
+            ((args.have_left <> 0) and (args.x == 0)) {
+        return base."#bad argument"
+    }
+    side = args.size
+    stride = args.stride & 0x3FFF
+    x = args.x & 8191
+    y = args.y & 8191
+    width_m1 = (args.width ~sat- 1) & 8191
+    height_m1 = (args.height ~sat- 1) & 8191
+    if (x + side) > stride {
+        return base."#bad argument"
+    }
+    dst_end = ((((y + side) ~sat- 1) * stride) + x + side) as base.u64
+    if dst_end > args.plane.length() {
+        return base."#bad argument"
+    }
+
+    this.edge[64] = 127
+    if y <> 0 {
+        this.edge[64] = 129
+        if args.have_left <> 0 {
+            offset = (((y ~sat- 1) * stride) + (x ~sat- 1)) as base.u64
+            if offset >= args.plane.length() {
+                return base."#bad argument"
+            }
+            this.edge[64] = args.plane[offset]
+        }
+    }
+    amount_above = side
+    if (side == 4) and (args.have_right <> 0) {
+        amount_above = 8
+    }
+    this.rightmost = 64 + amount_above
+    this.leftmost = 64 - side
+    while (i < amount_above) and (i < 32) and (args.mode <> 2) and (args.mode <> 7) {
+        sample = 127
+        if y <> 0 {
+            coordinate = (x + i) & 0x3FFF
+            if coordinate > width_m1 {
+                coordinate = width_m1
+            }
+            offset = (((y ~sat- 1) * stride) + coordinate) as base.u64
+            if offset >= args.plane.length() {
+                return base."#bad argument"
+            }
+            sample = args.plane[offset]
+            if (args.mode == 0) and (i < side) {
+                sum ~sat+= sample as base.u32
+                count ~sat+= 1
+            }
+        }
+        this.edge[65 + i] = sample
+        i += 1
+    }
+    i = 0
+    while (i < side) and (i < 32) and (args.mode <> 1) and (args.mode <> 3) and (args.mode <> 8) {
+        sample = 129
+        if args.have_left <> 0 {
+            coordinate = (y + i) & 0x3FFF
+            if coordinate > height_m1 {
+                coordinate = height_m1
+            }
+            offset = ((coordinate * stride) + (x ~sat- 1)) as base.u64
+            if offset >= args.plane.length() {
+                return base."#bad argument"
+            }
+            sample = args.plane[offset]
+            if args.mode == 0 {
+                sum ~sat+= sample as base.u32
+                count ~sat+= 1
+            }
+        }
+        this.edge[63 - i] = sample
+        i += 1
+    }
+
+    dc = 128
+    if count > 0 {
+        dc = ((sum ~sat+ (count >> 1)) / count) & 255
+    }
+    // Directional pixels on a common ray use the same interpolated edge
+    // samples. Each row inherits its interior from one of the last two rows.
+    // Interpolate only the initial row(s) and the newly exposed border.
+    if (args.mode == 3) or (args.mode == 8) {
+        copy_from = 1
+    } else if args.mode == 7 {
+        copy_from = 2
+    } else if args.mode == 6 {
+        copy_to = 2
+    } else {
+        copy_to = 1
+    }
+    while (row < side) and (row < 32) {
+        offset = (((y + row) * stride) + x) as base.u64
+        if offset > args.plane.length() {
+            return base."#bad argument"
+        }
+        line = args.plane[offset ..]
+        if (side as base.u64) > line.length() {
+            return base."#bad argument"
+        }
+        line = line[.. side as base.u64]
+        if (args.mode == 0) or (args.mode == 2) {
+            sample = dc as base.u8
+            if args.mode == 2 {
+                sample = this.edge[63 - row]
+            }
+            col = 0
+            while (col < side) and ((col as base.u64) < line.length()) and (col < 32) {
+                line[col as base.u64] = sample
+                col += 1
+            }
+        } else if args.mode == 1 {
+            line.copy_from_slice!(s: this.edge[65 .. 65 + side])
+        } else if args.mode == 9 {
+            // Bias the signed difference until each sum has been clipped.
+            delta = (255 + (this.edge[63 - row] as base.u32)) - (this.edge[64] as base.u32)
+            col = 0
+            while (col < side) and ((col as base.u64) < line.length()) and (col < 32) {
+                value = delta + (this.edge[65 + col] as base.u32)
+                value ~sat-= 255
+                line[col as base.u64] = value.min(no_more_than: 255) as base.u8
+                col += 1
+            }
+        } else {
+            from = prior
+            if (args.mode == 5) or (args.mode == 8) {
+                from = prior2
+            }
+            scalar_begin = 0
+            scalar_end = side
+            if (from.length() >= 4) and (side >= 4) and
+                    ((copy_to as base.u64) <= line.length()) and ((copy_from as base.u64) <= from.length()) {
+                line[copy_to as base.u64 ..].copy_from_slice!(s: from[copy_from as base.u64 ..])
+                if copy_from <> 0 {
+                    scalar_begin = side - copy_from
+                } else {
+                    scalar_end = copy_to
+                }
+            }
+            col = scalar_begin
+            while (col < scalar_end) and ((col as base.u64) < line.length()) and (col < 32),
+                    inv row < 32, {
+                line[col as base.u64] = this.directional_sample(x: col, y: row, mode: args.mode, size: side) as base.u8
+                col += 1
+            }
+            prior2 = prior
+            prior = line
+        }
+        row = (row & 31) + 1
+    }
+    return ok
+}
+
+pri func lossy_predictor.get(index: base.u32) base.u32[..= 255] {
+    var i : base.u32
+    i = args.index
+    if i < this.leftmost {
+        i = this.leftmost
+    } else if i > this.rightmost {
+        i = this.rightmost
+    }
+    if i >= 129 {
+        return 0
+    }
+    return this.edge[i] as base.u32
+}
+
+pri func lossy_predictor.avg2(lower: base.u32) base.u32[..= 255] {
+    return (this.get(index: args.lower) + this.get(index: args.lower ~sat+ 1) + 1) >> 1
+}
+
+pri func lossy_predictor.avg3(center: base.u32) base.u32[..= 255] {
+    return (this.get(index: args.center ~sat- 1) + (2 * this.get(index: args.center)) +
+            this.get(index: args.center ~sat+ 1) + 2) >> 2
+}
+
+pri func lossy_predictor.directional_sample(x: base.u32[..= 31], y: base.u32[..= 31], mode: base.u32, size: base.u32) base.u32[..= 255] {
+    var k           : base.u32
+    var col         : base.u32[..= 31]
+    var row         : base.u32[..= 31]
+    var average_two : base.u32
+
+    if args.mode == 3 {  // D45
+        k = args.x + args.y
+        if (args.size == 4) and (k == 6) {
+            return this.get(index: 72)
+        }
+        return this.avg3(center: 66 ~sat+ k)
+    } else if args.mode == 4 {  // D135
+        return this.avg3(center: (64 + args.x) - args.y)
+    } else if args.mode == 7 {  // D207
+        k = args.y + (args.x >> 1)
+        if (args.x & 1) == 0 {
+            return this.avg2(lower: 62 ~sat- k)
+        }
+        return this.avg3(center: 62 ~sat- k)
+    } else if args.mode == 8 {  // D63
+        k = args.x + (args.y >> 1)
+        if (args.y & 1) == 0 {
+            return this.avg2(lower: 65 ~sat+ k)
+        }
+        return this.avg3(center: 66 ~sat+ k)
+    }
+
+    // D153 is the transpose of D117 with the reference edge reversed.
+    col = args.x
+    row = args.y
+    if args.mode == 6 {
+        col = args.y
+        row = args.x
+    }
+    if row <= ((2 * col) + 1) {
+        k = (64 + col) - (row >> 1)
+        average_two = 1 ^ (row & 1)
+    } else {
+        k = 65 ~sat- (row ~sat- (2 * col))
+    }
+    if average_two <> 0 {
+        if args.mode == 6 {
+            k = 127 ~sat- k
+        }
+        return this.avg2(lower: k)
+    }
+    if args.mode == 6 {
+        k = 128 ~sat- k
+    }
+    return this.avg3(center: k)
+}

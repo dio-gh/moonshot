@@ -1,0 +1,112 @@
+// Intensity stereo copies the left spectral shape into coded right bands
+// using their signed quarter-octave positions and phase bits. A right value
+// over a regular left band is inverse quantized from the left coefficient
+// with the combined gain 2^((sf - 100 - position) / 4), rounded once.
+// ISO/IEC 14496-3 4.6.8.2.
+
+pri func lc_pair.apply_intensity!() base.status {
+    var group         : base.u32
+    var band          : base.u32
+    var flat_band     : base.u32
+    var window_length : base.u32
+    var windows       : base.u32
+    var window        : base.u32
+    var window_start  : base.u32
+    var begin         : base.u32
+    var end           : base.u32
+    var line          : base.u32
+    var offset        : base.u32
+    var codebook      : base.u32
+    var left_codebook : base.u32
+    var position      : base.u32
+    var quarter       : base.u32
+    var invert        : base.u32
+    var coefficient   : base.u32
+    var magnitude     : base.u32
+    var value         : base.u64
+    var shift         : base.u32
+
+    window_length = this.right.bands.window_length(short: this.right.prefix.saved_window_sequence == 2)
+    while (window_start < this.right.bands.window_length(short: false)) and (group < 8) {
+        windows = this.right.window_group_length[group & 7] as base.u32
+        band = 0
+        while band < this.right.prefix.saved_max_sfb {
+            codebook = this.right.band_codebook[flat_band & 127] as base.u32
+            if codebook > 13 {
+                // Codebook 14 is out of phase. Per invert_intensity
+                // (4.6.8.2.3), a set ms_used flag inverts the band only when
+                // ms_mask_present is 1. FFmpeg also inverts it when
+                // ms_mask_present is 2; FAAD2 and fdk-aac follow the standard.
+                invert = (codebook & 1) ^ 1
+                if (this.left.prefix.saved_ms_mask_present == 1) and
+                        (this.left.prefix.ms_used[flat_band & 127] <> 0) {
+                    invert ^= 1
+                }
+                // The position plus 155, from 0 to 255.
+                position = this.right.band_scale[flat_band & 127] as base.u32
+                left_codebook = this.left.band_codebook[flat_band & 127] as base.u32
+                quarter = ((this.left.band_scale[flat_band & 127] as base.u32) + 255) ~mod- position
+                begin = this.right.band_start(window_length: window_length, band: band)
+                end = this.right.band_start(window_length: window_length, band: band ~sat+ 1)
+                window = 0
+                while window < windows {
+                    line = window_start ~sat+ begin
+                    while (line < (window_start ~sat+ end)) and (line < 1024) {
+                        value = 0
+                        if (left_codebook > 0) and (left_codebook < 12) {
+                            offset = line << 2
+                            coefficient = (this.left.coefficient[offset] as base.u32) |
+                                          ((this.left.coefficient[offset | 1] as base.u32) << 8) |
+                                          ((this.left.coefficient[offset | 2] as base.u32) << 16) |
+                                          ((this.left.coefficient[offset | 3] as base.u32) << 24)
+                            if coefficient <> 0 {
+                                magnitude = coefficient
+                                if coefficient >= 0x8000_0000 {
+                                    magnitude = (0 as base.u32) ~mod- coefficient
+                                    invert ^= 1
+                                }
+                                if magnitude > 8206 {
+                                    return "#AAC spectrum outside long synthesis range"
+                                }
+                                value = this.left.quantizer.magnitude_q36(
+                                        magnitude: magnitude.min(no_more_than: 8206),
+                                        quarter: quarter.min(no_more_than: 1023))
+                                if value == AAC_INVALID_Q36 {
+                                    return "#AAC spectrum outside long synthesis range"
+                                }
+                                if invert <> 0 {
+                                    value = (0 as base.u64) ~mod- value
+                                }
+                                if coefficient >= 0x8000_0000 {
+                                    invert ^= 1
+                                }
+                            }
+                        } else if left_codebook == 13 {
+                            // Scale the left noise by 2^((155 - position) / 4).
+                            this.wide.mul!(a: this.left.x[line],
+                                    b: AAC_QUARTER_POWERS_Q62[(255 ~mod- position) & 3])
+                            shift = 151 ~mod- ((255 ~mod- position) >> 2)
+                            value = this.wide.round_shift!(shift: shift.min(no_more_than: 191))
+                            if this.wide.too_big {
+                                return "#AAC spectrum outside long synthesis range"
+                            }
+                            if invert <> 0 {
+                                value = (0 as base.u64) ~mod- value
+                            }
+                        }
+                        this.right.x[line] = value
+                        line += 1
+                    }
+                    window_start ~sat+= window_length
+                    window ~sat+= 1
+                }
+                window_start ~sat-= (windows & 15) * (window_length & 2047)
+            }
+            flat_band ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (windows & 15) * (window_length & 2047)
+        group ~sat+= 1
+    }
+    return ok
+}

@@ -1,0 +1,220 @@
+// Transient-band anti-collapse from libopus 1.6.1 celt/bands.c and mathops.h.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pub status "#invalid CELT anti-collapse"
+
+pri func celt_prefix.anti_bits(energy: base.i32) base.u32 {
+    return ((((args.energy as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func celt_prefix.anti_min(a: base.u32, b: base.u32) base.u32 {
+    if (args.a ^ 0x8000_0000) < (args.b ^ 0x8000_0000) {
+        return args.a
+    }
+    return args.b
+}
+
+// Fixed CELT's base-2 exponential for a nonpositive Q10 argument, passed
+// as its magnitude. Returns the same Q16 gain as celt_exp2.
+pri func celt_prefix.anti_exp2(magnitude: base.u32) base.u32 {
+    var ceiling : base.u32[..= 15]
+    var frac    : base.u32[..= 16368]
+    var gain    : base.u32
+
+    if args.magnitude > 15360 {
+        return 0
+    }
+    ceiling = (args.magnitude + 1023) >> 10
+    frac = ((1024 - (args.magnitude & 1023)) & 1023) << 4
+    gain = 14819 ~mod+ this.shape_pvq.multiply_floor(a: 10204, b: frac, shift: 15)
+    gain = 22804 ~mod+ this.shape_pvq.multiply_floor(a: frac, b: gain, shift: 15)
+    gain = 16383 ~mod+ this.shape_pvq.multiply_floor(a: frac, b: gain, shift: 15)
+    if ceiling <= 2 {
+        return gain ~mod<< (2 - ceiling)
+    }
+    return gain >> (ceiling ~sat- 2)
+}
+
+// After the normal final-energy refinement, restore any empty short blocks.
+// The seed is the one left by shape folding in this frame, before the next
+// frame receives the final range. Calling once also covers frames without
+// a signaled anti-collapse bit.
+pub func celt_prefix.apply_anticollapse!() base.status {
+    var band   : base.u32[..= 21]
+    var width  : base.u32[..= 22]
+    var bins   : base.u32[..= 176]
+    var start  : base.u32[..= 800]
+    var blocks : base.u32[..= 8]
+    var depth  : base.u32
+    var gain   : base.u32
+    var thresh : base.u32[..= 16383]
+    var scale  : base.u32[..= 7]
+    var sqrt   : base.u32
+    var seed   : base.u32
+    var status : base.status
+
+    if (this.energy_phase <> 3) or this.anti_applied {
+        return base."#bad call sequence"
+    }
+    this.anti_applied = true
+    if this.energy_anti == 0 {
+        return ok
+    }
+    if (this.is_transient == 0) or (this.duration_index < 2) or (this.energy_channels == 0) {
+        return "#invalid CELT anti-collapse"
+    }
+    blocks = (1 as base.u32) << this.duration_index
+    seed = this.shape_seed
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        width = CELT_BAND_WIDTHS[band] as base.u32
+        if width == 0 {
+            return "#invalid CELT anti-collapse"
+        }
+        bins = width << this.duration_index
+        start = (CELT_BAND_EDGES[band] as base.u32) << this.duration_index
+        depth = ((this.alloc_shape[band] ~sat+ 1) / width) >> this.duration_index
+        if depth > 255 {
+            return "#invalid CELT anti-collapse"
+        }
+        gain = this.anti_exp2(magnitude: depth << 7)
+        thresh = gain.min(no_more_than: 65535) >> 2
+        scale = (this.shape_pvq.floor_log2(value: bins) >> 1) & 7
+        sqrt = this.shape_pvq.reciprocal_sqrt_q14(value: (bins as base.u32) << (14 - (2 * scale)))
+        this.shape_seed = seed
+        status = this.anti_channel!(coefficients: this.shape_left[..] as ptr array[960] base.u32,
+                band: band, channel: 0, start: start, width: width.max(no_less_than: 1), blocks: blocks,
+                mask: this.shape_mask_left[band], thresh: thresh, sqrt: sqrt, scale: scale)
+        if not status.is_ok() {
+            return status
+        }
+        if this.energy_channels == 2 {
+            status = this.anti_channel!(coefficients: this.shape_right[..] as ptr array[960] base.u32,
+                    band: band, channel: 1, start: start, width: width.max(no_less_than: 1), blocks: blocks,
+                    mask: this.shape_mask_right[band], thresh: thresh, sqrt: sqrt, scale: scale)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        seed = this.shape_seed
+        band = band.min(no_more_than: 20) + 1
+    }
+    return ok
+}
+
+pri func celt_prefix.anti_channel!(coefficients: ptr array[960] base.u32,
+        band: base.u32[..= 20], channel: base.u32[..= 1], start: base.u32[..= 800], width: base.u32[1 ..= 22],
+        blocks: base.u32[..= 8], mask: base.u32, thresh: base.u32[..= 16383], sqrt: base.u32,
+        scale: base.u32[..= 7]) base.status {
+    var slot      : base.u32[..= 41]
+    var first     : base.u32[..= 40]
+    var previous  : base.u32
+    var older     : base.u32
+    var current   : base.u32
+    var diff      : base.u32
+    var amplitude : base.u32
+    var block     : base.u32[..= 8]
+    var bin       : base.u32[..= 22]
+    var index     : base.u32
+    var word      : base.u32
+    var seed      : base.u32
+    var changed   : base.bool
+    var status    : base.status
+
+    first = 2 * args.band
+    slot = first + args.channel
+    previous = CELT_ENERGY_NEG28
+    older = CELT_ENERGY_NEG28
+    if this.anti_history_ready {
+        previous = this.anti_previous[slot]
+        older = this.anti_older[slot]
+        if this.energy_channels == 1 {
+            // Select the louder prior channel for mono after stereo.
+            if (previous ^ 0x8000_0000) < (this.anti_previous[first + 1] ^ 0x8000_0000) {
+                previous = this.anti_previous[first + 1]
+            }
+            if (older ^ 0x8000_0000) < (this.anti_older[first + 1] ^ 0x8000_0000) {
+                older = this.anti_older[first + 1]
+            }
+        }
+    }
+    current = this.anti_bits(energy: this.energy.energy_q24(band: args.band, channel: args.channel))
+    diff = current ~mod- this.anti_min(a: previous, b: older)
+    if (diff & 0x8000_0000) <> 0 {
+        diff = 0
+    }
+    if diff < 0x1000_0000 {
+        amplitude = this.anti_exp2(magnitude: (diff + 8191) >> 14) >> 1
+        amplitude = 2 * amplitude.min(no_more_than: 16383)
+    }
+    if this.duration_index == 3 {
+        amplitude = (23170 * amplitude.min(no_more_than: 23169)) >> 14
+    }
+    amplitude = amplitude.min(no_more_than: args.thresh) >> 1
+    amplitude = this.shape_pvq.multiply_floor(a: args.sqrt, b: amplitude, shift: 15) ~mod<< (10 - args.scale)
+
+    seed = this.shape_seed
+    while block < args.blocks {
+        if ((args.mask >> block) & 1) == 0 {
+            changed = true
+            bin = 0
+            while bin < args.width {
+                index = args.start + (bin * args.blocks) + block
+                if index >= 960 {
+                    return "#invalid CELT anti-collapse"
+                }
+                seed = (1_664525 ~mod* seed) ~mod+ 1013_904223
+                word = amplitude
+                if (seed & 0x8000) == 0 {
+                    word = (0 as base.u32) ~mod- amplitude
+                }
+                args.coefficients[index] = word
+                bin = bin.min(no_more_than: 21) + 1
+            }
+        }
+        block = block.min(no_more_than: 7) + 1
+    }
+    this.shape_seed = seed
+    if changed {
+        status = this.shape_pvq.renormalize!(coefficients: args.coefficients, start: args.start,
+                length: args.width * args.blocks, gain_q31: 0x7FFF_FFFF)
+        return status
+    }
+    return ok
+}
+
+pri func celt_prefix.commit_anti_history!() {
+    var band     : base.u32[..= 21]
+    var slot     : base.u32[..= 41]
+    var channel  : base.u32[..= 2]
+    var current  : base.u32
+    var previous : base.u32
+
+    while band < 21 {
+        channel = 0
+        while channel < 2,
+                inv band <= 20, {
+            slot = (2 * band) + channel
+            current = this.anti_bits(energy: this.energy.energy_q24(band: band, channel: channel))
+            previous = CELT_ENERGY_NEG28
+            if this.anti_history_ready {
+                previous = this.anti_previous[slot]
+            } else {
+                this.anti_older[slot] = CELT_ENERGY_NEG28
+            }
+            if (band < this.start_band) or (band >= this.active_band_count()) {
+                this.anti_older[slot] = CELT_ENERGY_NEG28
+                this.anti_previous[slot] = CELT_ENERGY_NEG28
+            } else if this.is_transient == 0 {
+                this.anti_older[slot] = previous
+                this.anti_previous[slot] = current
+            } else {
+                this.anti_previous[slot] = this.anti_min(a: previous, b: current)
+            }
+            channel = channel.min(no_more_than: 1) + 1
+        }
+        band = band.min(no_more_than: 20) + 1
+    }
+    this.anti_history_ready = true
+}

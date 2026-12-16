@@ -1,0 +1,238 @@
+// ISO/IEC 14496-3 subpart 4 raw_data_block, channel_pair_element,
+// single_channel_element, individual_channel_stream and ics_info syntax.
+
+pub status "#truncated AAC channel prefix"
+pub status "#invalid AAC-LC channel prefix"
+pub status "#unsupported AAC channel prefix"
+
+pub struct lc_channel_prefix?(
+    saved_element : base.u32,
+    saved_tag : base.u32,
+    saved_common_window : base.u32,
+    saved_global_gain : base.u32,
+    saved_window_sequence : base.u32,
+    saved_window_shape : base.u32,
+    saved_max_sfb : base.u32,
+    saved_scale_factor_grouping : base.u32,
+    saved_ms_mask_present : base.u32,
+    saved_bit_offset : base.u64,
+    // AAC LTP (object type 4): predictor_data_present carries ltp_data.
+    // saved_ltp_* describe the channel whose ics_info was read last; in a
+    // common-window pair, saved_ltp2_* describe the right channel.
+    ltp_allowed : base.bool,
+    saved_predictor : base.u32,
+    saved_ltp_present : base.u32,
+    saved_ltp_lag : base.u32[..= 2047],
+    saved_ltp_coef : base.u32[..= 7],
+    saved_ltp_used : base.u64,
+    saved_ltp2_present : base.u32,
+    saved_ltp2_lag : base.u32[..= 2047],
+    saved_ltp2_coef : base.u32[..= 7],
+    saved_ltp2_used : base.u64,
+    ltp_lag : base.u32[..= 2047],
+    ltp_coef : base.u32[..= 7],
+    ltp_used : base.u64,
+) + (
+    bits : bit_reader,
+    ms_used : array[128] base.u8,
+)
+
+pub func lc_channel_prefix.element_id() base.u32 {
+    return this.saved_element
+}
+
+pub func lc_channel_prefix.element_tag() base.u32 {
+    return this.saved_tag
+}
+
+pub func lc_channel_prefix.common_window() base.u32 {
+    return this.saved_common_window
+}
+
+pub func lc_channel_prefix.global_gain() base.u32 {
+    return this.saved_global_gain
+}
+
+pub func lc_channel_prefix.window_sequence() base.u32 {
+    return this.saved_window_sequence
+}
+
+pub func lc_channel_prefix.window_shape() base.u32 {
+    return this.saved_window_shape
+}
+
+pub func lc_channel_prefix.max_sfb() base.u32 {
+    return this.saved_max_sfb
+}
+
+pub func lc_channel_prefix.scale_factor_grouping() base.u32 {
+    return this.saved_scale_factor_grouping
+}
+
+pub func lc_channel_prefix.ms_mask_present() base.u32 {
+    return this.saved_ms_mask_present
+}
+
+pub func lc_channel_prefix.section_data_bit_offset() base.u64 {
+    return this.saved_bit_offset
+}
+
+// Parse the first SCE, CPE or LFE at the start of one AAC-LC raw_data_block.
+// The section offset and getters describe the first individual channel.
+// Common-window MS mask bits are skipped to locate its global gain.
+pub func lc_channel_prefix.decode!(src: roslice base.u8) base.status {
+    var status : base.status
+    this.bits.bit_offset = 0
+    this.bits.exhausted = 0
+    status = this.decode_element!(src: args.src)
+    return status
+}
+
+pri func lc_channel_prefix.decode_element!(src: roslice base.u8) base.status {
+    var element : base.u32
+    var tag : base.u32
+    var common_window : base.u32
+    var gain : base.u32
+    var status : base.status
+    var ms_mask : base.u32
+    var groups : base.u32
+    var mask_bits : base.u32
+    var group_flags : base.u32
+    var remaining : base.u32
+    var index : base.u32
+    var value : base.u32
+
+    element = this.bits.read_bits!(src: args.src, n: 3)
+    tag = this.bits.read_bits!(src: args.src, n: 4)
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC channel prefix"
+    }
+    if (element <> 0) and (element <> 1) and (element <> 3) {
+        return "#unsupported AAC channel prefix"
+    }
+    if element == 1 {
+        common_window = this.bits.read_bits!(src: args.src, n: 1)
+    }
+    if common_window == 0 {
+        gain = this.bits.read_bits!(src: args.src, n: 8)
+    }
+    status = this.read_ics_info!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+
+    this.saved_ltp2_present = 0
+    if (common_window <> 0) and (this.saved_predictor <> 0) {
+        this.saved_ltp2_present = this.read_ltp!(src: args.src, max_sfb: this.saved_max_sfb)
+        this.saved_ltp2_lag = this.ltp_lag
+        this.saved_ltp2_coef = this.ltp_coef
+        this.saved_ltp2_used = this.ltp_used
+    }
+    if common_window <> 0 {
+        ms_mask = this.bits.read_bits!(src: args.src, n: 2)
+        if ms_mask == 3 {
+            return "#invalid AAC-LC channel prefix"
+        }
+        if ms_mask == 1 {
+            groups = 1
+            if this.saved_window_sequence == 2 {
+                group_flags = this.saved_scale_factor_grouping
+                remaining = 7
+                while remaining > 0 {
+                    groups ~sat+= (group_flags & 1) ^ 1
+                    group_flags >>= 1
+                    remaining ~sat-= 1
+                }
+            }
+            mask_bits = (groups & 15) * (this.saved_max_sfb & 63)
+            while index < mask_bits {
+                value = this.bits.read_bits!(src: args.src, n: 1)
+                this.ms_used[index & 127] = (value & 1) as base.u8
+                index ~sat+= 1
+            }
+        }
+        gain = this.bits.read_bits!(src: args.src, n: 8)
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC channel prefix"
+    }
+
+    this.saved_element = element
+    this.saved_tag = tag
+    this.saved_common_window = common_window
+    this.saved_global_gain = gain
+    this.saved_ms_mask_present = ms_mask
+    this.saved_bit_offset = this.bits.bit_offset
+    return ok
+}
+
+pri func lc_channel_prefix.read_ics_info!(src: roslice base.u8) base.status {
+    var reserved : base.u32
+    var sequence : base.u32
+    var shape : base.u32
+    var max_sfb : base.u32
+    var grouping : base.u32
+    var predictor : base.u32
+
+    reserved = this.bits.read_bits!(src: args.src, n: 1)
+    sequence = this.bits.read_bits!(src: args.src, n: 2)
+    shape = this.bits.read_bits!(src: args.src, n: 1)
+    if sequence == 2 {
+        max_sfb = this.bits.read_bits!(src: args.src, n: 4)
+        grouping = this.bits.read_bits!(src: args.src, n: 7)
+    } else {
+        max_sfb = this.bits.read_bits!(src: args.src, n: 6)
+        predictor = this.bits.read_bits!(src: args.src, n: 1)
+    }
+    if this.bits.exhausted <> 0 {
+        return "#truncated AAC channel prefix"
+    }
+    if (reserved <> 0) or ((predictor <> 0) and not this.ltp_allowed) {
+        return "#invalid AAC-LC channel prefix"
+    }
+    this.saved_predictor = predictor
+    this.saved_ltp_present = 0
+    if predictor <> 0 {
+        this.saved_ltp_present = this.read_ltp!(src: args.src, max_sfb: max_sfb)
+        this.saved_ltp_lag = this.ltp_lag
+        this.saved_ltp_coef = this.ltp_coef
+        this.saved_ltp_used = this.ltp_used
+    }
+
+    this.saved_window_sequence = sequence
+    this.saved_window_shape = shape
+    this.saved_max_sfb = max_sfb
+    this.saved_scale_factor_grouping = grouping
+    return ok
+}
+
+// ltp_data_present and, when set, ltp_data() of a long window (ISO/IEC
+// 14496-3 table 4.6 and 4.4.2.1): the lag, the coefficient index and the
+// ltp_long_used flags of the first min(max_sfb, 40) bands. Returns
+// ltp_data_present; truncation shows in bits.exhausted.
+pri func lc_channel_prefix.read_ltp!(src: roslice base.u8, max_sfb: base.u32) base.u32 {
+    var present : base.u32
+    var count : base.u32
+    var i : base.u32
+    var used : base.u64
+    var value : base.u32
+
+    present = this.bits.read_bits!(src: args.src, n: 1)
+    if present == 0 {
+        return 0
+    }
+    value = this.bits.read_bits!(src: args.src, n: 11)
+    this.ltp_lag = value & 2047
+    value = this.bits.read_bits!(src: args.src, n: 3)
+    this.ltp_coef = value & 7
+    count = args.max_sfb.min(no_more_than: 40)
+    while (i < count) and (i < 40) {
+        value = this.bits.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            used |= (1 as base.u64) << i
+        }
+        i += 1
+    }
+    this.ltp_used = used
+    return 1
+}

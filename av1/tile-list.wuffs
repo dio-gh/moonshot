@@ -1,0 +1,375 @@
+// AV1 sections 5.12, 6.11 and 7.3. Payload offsets exclude the OBU
+// framing. Parsing this list does not consume any reference-frame slots.
+pub struct tile_list?(
+    count : base.u32[..= 512],
+    cols : base.u32[..= 256],
+    rows : base.u32[..= 256],
+    anchor_count : base.u32[..= 128],
+    anchor_cols : base.u32[..= 64],
+    anchor_rows : base.u32[..= 64],
+) + (
+    start : array[512] base.u32,
+    size : array[512] base.u32,
+    key : array[512] base.u32,
+)
+
+// AnchorFrames is external to the bitstream and may change per list.
+// Validate the whole payload before publishing any entry to a caller.
+pub func tile_list.parse_payload!(src: roslice base.u8, anchor_count: base.u32,
+        tile_cols: base.u32, tile_rows: base.u32) base.status {
+    var count : base.u32[..= 65536]
+    var i : base.u32[..= 512]
+    var cursor : base.u64
+    var entry : roslice base.u8
+    var n : base.u32[..= 65536]
+    var anchor : base.u32[..= 255]
+    var row : base.u32[..= 255]
+    var col : base.u32[..= 255]
+
+    this.count = 0
+    this.cols = 0
+    this.rows = 0
+    if (args.anchor_count == 0) or (args.anchor_count > 128) or
+            (args.tile_cols == 0) or (args.tile_cols > 64) or
+            (args.tile_rows == 0) or (args.tile_rows > 64) {
+        return base."#bad argument"
+    }
+    if args.src.length() < 4 {
+        return "#truncated AV1 bitstream"
+    }
+    this.anchor_count = args.anchor_count
+    this.anchor_cols = args.tile_cols
+    this.anchor_rows = args.tile_rows
+    this.cols = (args.src[0] as base.u32) + 1
+    this.rows = (args.src[1] as base.u32) + 1
+    count = (args.src[2 .. 4].peek_u16be() as base.u32) + 1
+    if (count > 512) or (count > (this.cols * this.rows)) {
+        return "#bad AV1 bitstream"
+    }
+    cursor = 4
+    while (i < 512) and (i < count) {
+        if cursor > args.src.length() {
+            return "#truncated AV1 bitstream"
+        }
+        entry = args.src[cursor ..]
+        if entry.length() < 5 {
+            return "#truncated AV1 bitstream"
+        }
+        anchor = entry[0] as base.u32
+        row = entry[1] as base.u32
+        col = entry[2] as base.u32
+        if (anchor > 127) or (row >= args.tile_rows) or (col >= args.tile_cols) {
+            return "#bad AV1 bitstream"
+        }
+        if anchor >= args.anchor_count {
+            return base."#bad argument"
+        }
+        n = (entry[3 .. 5].peek_u16be() as base.u32) + 1
+        if ((n + 5) as base.u64) > entry.length() {
+            return "#truncated AV1 bitstream"
+        }
+        cursor ~sat+= 5
+        if cursor > 0xFFFF_FFFF {
+            return "#bad AV1 bitstream"
+        }
+        this.start[i] = cursor as base.u32
+        this.size[i] = n
+        this.key[i] = (anchor << 16) | (row << 8) | col
+        cursor ~sat+= n as base.u64
+        i += 1
+    }
+    if cursor <> args.src.length() {
+        return "#bad AV1 bitstream"
+    }
+    this.count = i
+    return ok
+}
+
+pub func tile_list.entries() base.u32 {
+    return this.count
+}
+
+pub func tile_list.output_cols() base.u32 {
+    if this.count == 0 {
+        return 0
+    }
+    return this.cols
+}
+
+pub func tile_list.output_rows() base.u32 {
+    if this.count == 0 {
+        return 0
+    }
+    return this.rows
+}
+
+// Packed anchor index, row, column in descending byte order.
+// 0xFFFF_FFFF indicates an unavailable entry.
+pub func tile_list.anchor_key(index: base.u32) base.u32 {
+    if (args.index < 512) and (args.index < this.count) {
+        return this.key[args.index]
+    }
+    return 0xFFFF_FFFF
+}
+
+pub func tile_list.data_start(index: base.u32) base.u32 {
+    if (args.index < 512) and (args.index < this.count) {
+        return this.start[args.index]
+    }
+    return 0
+}
+
+pub func tile_list.data_size(index: base.u32) base.u32 {
+    if (args.index < 512) and (args.index < this.count) {
+        return this.size[args.index]
+    }
+    return 0
+}
+
+// Validate every camera-specific sequence and frame constraint. The
+// underlying frame parser enforces the general frame and grid limits.
+pub func frame_prefix.camera_tile_width() base.u32 {
+    var sb : base.u32[..= 128]
+    var i : base.u32[..= 64]
+    if (not this.have_sequence) or (not this.parsed_header) or
+            this.sequence.camera_excluded or this.sequence.enable_superres or
+            (this.sequence.order_hint_bits <> 0) or this.sequence.film_grain or
+            this.sequence.enable_restoration or this.sequence.enable_cdef or
+            (this.sequence.monochrome <> 0) or (this.frame_type_code <> 1) or
+            (not this.is_shown) or this.resilient or (not this.frame.disable_cdf_update) or
+            (this.frame_end_update_cdf_disabled == 0) or this.frame.delta_lf_present or
+            this.frame.delta_q_present or this.size_override or (this.refresh_mask <> 0) or
+            (this.ref_frame_mvs <> 0) or this.frame.segments.temporal or
+            (this.compound_refs <> 0) or ((this.frame.loop_filter_levels & 4095) <> 0) {
+        return 0
+    }
+    sb = 64
+    if this.sequence.use_128_superblock {
+        sb = 128
+    }
+    if (this.frame.tile_cols == 0) or (this.frame.tile_rows == 0) or
+            (this.frame.tile_height_sb <> 1) or (this.frame.tile_width_sb == 0) or
+            (this.frame.width <> (this.frame.tile_cols * this.frame.tile_width_sb * sb)) or
+            (this.frame.height <> (this.frame.tile_rows * sb)) {
+        return 0
+    }
+    while (i <= 64) and (i <= this.frame.tile_cols) {
+        if (this.frame.tile_col_starts[i] as base.u32) <> (i * this.frame.tile_width_sb) {
+            return 0
+        }
+        if i == 64 {
+            break
+        }
+        i += 1
+    }
+    i = 0
+    while (i <= 64) and (i <= this.frame.tile_rows) {
+        if (this.frame.tile_row_starts[i] as base.u32) <> i {
+            return 0
+        }
+        if i == 64 {
+            break
+        }
+        i += 1
+    }
+    return this.frame.tile_width_sb * sb
+}
+
+pub func frame_prefix.camera_tile_height() base.u32 {
+    if this.camera_tile_width() == 0 {
+        return 0
+    }
+    if this.sequence.use_128_superblock {
+        return 128
+    }
+    return 64
+}
+
+// Packed, contiguous Y then U then V, exactly as for decoded references.
+pub func frame_prefix.camera_anchor_bytes() base.u64 {
+    if this.camera_tile_width() == 0 {
+        return 0
+    }
+    return this.frame.color_picture_bytes(bit_depth: this.sequence.bit_depth)
+}
+
+// Validate the frame's complete tile grid, the caller's independent
+// bank, and every entry before starting reconstruction.
+pub func frame_prefix.parse_tile_list!(src: roslice base.u8, anchors: roslice base.u8,
+        anchor_count: base.u32) base.status {
+    var status : base.status
+    var required : base.u64
+
+    this.camera.count = 0
+    if this.tile_jobs.prepared {
+        return base."#bad argument"
+    }
+    required = this.camera_anchor_bytes()
+    if required == 0 {
+        return "#bad AV1 bitstream"
+    }
+    if (args.anchor_count == 0) or (args.anchor_count > 128) {
+        return base."#bad argument"
+    }
+    if required > (args.anchors.length() / (args.anchor_count.max(no_less_than: 1) as base.u64)) {
+        return base."#bad argument"
+    }
+    status = this.camera.parse_payload!(src: args.src, anchor_count: args.anchor_count,
+            tile_cols: this.frame.tile_cols, tile_rows: this.frame.tile_rows)
+    return status
+}
+
+pub func frame_prefix.camera_entry_count() base.u32 {
+    return this.camera.entries()
+}
+
+pub func frame_prefix.camera_output_width() base.u32 {
+    return this.camera_tile_width().min(no_more_than: 65536) * this.camera.output_cols().min(no_more_than: 256)
+}
+
+pub func frame_prefix.camera_output_height() base.u32 {
+    return this.camera_tile_height().min(no_more_than: 128) * this.camera.output_rows().min(no_more_than: 256)
+}
+
+pub func frame_prefix.camera_output_bytes() base.u64 {
+    var pixels : base.u64
+    var bytes : base.u64
+    if this.camera.count == 0 {
+        return 0
+    }
+    pixels = (this.camera_output_width() as base.u64) ~mod* (this.camera_output_height() as base.u64)
+    bytes = pixels ~sat+ ((pixels >> (this.frame.sub_x + this.frame.sub_y)) ~mod<< 1)
+    if this.sequence.bit_depth > 8 {
+        bytes ~sat+= bytes
+    }
+    return bytes
+}
+
+// The destination belongs to the caller. Partial lists leave unlisted
+// regions unchanged. Discard the destination on entropy failure, as
+// completed tiles may already have been written.
+pub func frame_prefix.decode_tile_list!(src: roslice base.u8, anchors: roslice base.u8,
+        anchor_count: base.u32, dst: slice base.u8, workbuf: slice base.u8, motion_bank: roslice base.u8) base.status {
+    var status : base.status
+    var i : base.u32[..= 512]
+    var key : base.u32
+    var index : base.u32
+    var size : base.u64
+    var start : base.u64
+    var end : base.u64
+    var first : base.u64
+    var limit : base.u64
+    var retained : base.u64
+    var required : base.u64
+    var empty : slice base.u8
+    var anchor : roslice base.u8
+
+    status = this.parse_tile_list!(src: args.src, anchors: args.anchors, anchor_count: args.anchor_count)
+    if not status.is_ok() {
+        return status
+    }
+    if this.camera_output_bytes() > args.dst.length() {
+        return "#short AV1 output buffer"
+    }
+    if this.inter_workbuf_len() > args.workbuf.length() {
+        return "#short AV1 work buffer"
+    }
+    if (this.frame.tile_cols * this.frame.tile_rows) > MAX_TILE_COUNT {
+        return "#unsupported AV1 feature"
+    }
+    size = this.camera_anchor_bytes()
+    empty = args.workbuf[.. 0]
+    while (i < 512) and (i < this.camera.count) {
+        key = this.camera.key[i]
+        index = (((key >> 8) & 255) * this.frame.tile_cols) + (key & 255)
+        start = this.camera.start[i] as base.u64
+        end = start + (this.camera.size[i] as base.u64)
+        first = size ~mod* ((key >> 16) as base.u64)
+        limit = first ~sat+ size
+        if (index >= MAX_TILE_COUNT) or (start > end) or (end > args.src.length()) or
+                (first > limit) or (limit > args.anchors.length()) {
+            return base."#bad argument"
+        }
+        anchor = args.anchors[first .. limit]
+        status = this.prepare_inter_frame!(src: args.src[start .. end], workbuf: args.workbuf,
+                reference_bank: anchor, motion_bank: args.motion_bank, output_len: size,
+                motion_len: this.inter_motionbuf_len(), direct: false, camera: true)
+        if not status.is_ok() {
+            return status
+        }
+        retained = this.inter_layout.retained_end
+        required = this.inter_layout.work_size
+        if (retained > required) or (required > args.workbuf.length()) {
+            return "#short AV1 work buffer"
+        }
+        this.copy_decoder.tile_offsets[index & MAX_TILE_INDEX] = 0
+        this.copy_decoder.tile_sizes[index & MAX_TILE_INDEX] = this.camera.size[i]
+        status = this.decode_inter_tile!(src: args.src[start .. end], workbuf: args.workbuf,
+                references: anchor, scratch: args.workbuf[retained .. required], cell: empty, saved: empty,
+                index: index & MAX_TILE_INDEX)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.copy_camera_tile!(src: args.workbuf, dst: args.dst, key: key, index: i)
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func frame_prefix.copy_camera_tile!(src: roslice base.u8, dst: slice base.u8,
+        key: base.u32, index: base.u32[..= 511]) base.status {
+    var plane : base.u32[..= 3]
+    var row : base.u32[..= 128]
+    var w : base.u64
+    var h : base.u64
+    var read_pitch : base.u64
+    var write_pitch : base.u64
+    var read_base : base.u64
+    var write_base : base.u64
+    var a : base.u64
+    var b : base.u64
+    var ae : base.u64
+    var be : base.u64
+    var x : base.u64
+    var y : base.u64
+    var cols : base.u32[..= 256]
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+
+    cols = this.camera.cols.max(no_less_than: 1)
+    x = (args.index % cols.max(no_less_than: 1)) as base.u64
+    y = (args.index / cols.max(no_less_than: 1)) as base.u64
+    while plane < 3 {
+        w = ((this.camera_tile_width() >> sx) as base.u64) << this.inter_layout.byte_shift
+        h = (this.camera_tile_height() >> sy) as base.u64
+        read_pitch = w ~mod* (this.frame.tile_cols as base.u64)
+        write_pitch = w ~mod* (cols as base.u64)
+        a = read_base ~sat+ (read_pitch ~mod* (h ~mod* (((args.key >> 8) & 255) as base.u64)))
+        a ~sat+= w ~mod* ((args.key & 255) as base.u64)
+        b = write_base ~sat+ (write_pitch ~mod* (h ~mod* y))
+        b ~sat+= w ~mod* x
+        row = 0
+        while (row < 128) and ((row as base.u64) < h),
+                inv plane < 3, {
+            ae = a ~sat+ w
+            be = b ~sat+ w
+            if (a > ae) or (ae > args.src.length()) or (b > be) or (be > args.dst.length()) {
+                return base."#bad argument"
+            }
+            args.dst[b .. be].copy_from_slice!(s: args.src[a .. ae])
+            row += 1
+            a ~sat+= read_pitch
+            b ~sat+= write_pitch
+        }
+        read_base ~sat+= (read_pitch ~mod* h) ~mod* (this.frame.tile_rows as base.u64)
+        write_base ~sat+= (write_pitch ~mod* h) ~mod* (this.camera.rows as base.u64)
+        plane += 1
+        sx = this.frame.sub_x
+        sy = this.frame.sub_y
+    }
+    return ok
+}
+

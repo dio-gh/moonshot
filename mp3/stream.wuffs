@@ -1,0 +1,269 @@
+// Standalone MPEG audio stream structure, as FFmpeg 9.0.1's mp3 demuxer
+// (libavformat/mp3dec.c) reads it: ID3v2 tags, the Xing, Info and VBRI
+// tags in the first frame, the LAME encoder delay and padding, and the
+// header match used to resynchronize on two consecutive frames.
+
+// The length of the ID3v2 tag that src's first 10 bytes start, footer
+// included, or 0 when src does not start one (ff_id3v2_match and
+// id3v2_parse).
+pub func decoder.id3v2_size(src: roslice base.u8) base.u64 {
+    var size : base.u64
+
+    if args.src.length() < 10 {
+        return 0
+    }
+    if (args.src[0] <> 0x49) or (args.src[1] <> 0x44) or (args.src[2] <> 0x33) or
+            (args.src[3] == 0xFF) or (args.src[4] == 0xFF) or
+            ((args.src[6] & 0x80) <> 0) or ((args.src[7] & 0x80) <> 0) or
+            ((args.src[8] & 0x80) <> 0) or ((args.src[9] & 0x80) <> 0) {
+        return 0
+    }
+    size = ((args.src[6] as base.u64) << 21) | ((args.src[7] as base.u64) << 14) |
+            ((args.src[8] as base.u64) << 7) | (args.src[9] as base.u64)
+    size += 10
+    // FFmpeg skips a footer only after an ID3v2.4 tag.
+    if ((args.src[5] & 0x10) <> 0) and (args.src[3] == 4) {
+        size += 10
+    }
+    return size
+}
+
+// Whether two frame headers belong to one stream: FFmpeg's MP3_MASK keeps
+// the sync, version, layer, sampling frequency, mode and emphasis.
+pub func decoder.same_stream(a: base.u32, b: base.u32) base.u32 {
+    if (args.a & 0xFFFE_0CCF) == (args.b & 0xFFFE_0CCF) {
+        return 1
+    }
+    return 0
+}
+
+pri func decoder.be32(src: roslice base.u8, at: base.u64) base.u32 {
+    var p : roslice base.u8
+
+    if args.at >= args.src.length() {
+        return 0
+    }
+    p = args.src[args.at ..]
+    if p.length() < 4 {
+        return 0
+    }
+    return ((p[0] as base.u32) << 24) | ((p[1] as base.u32) << 16) |
+            ((p[2] as base.u32) << 8) | (p[3] as base.u32)
+}
+
+// The 32-bit header that src[at ..] starts, big-endian, or 0 when fewer
+// than 4 bytes remain.
+pub func decoder.header_at(src: roslice base.u8, at: base.u64) base.u32 {
+    return this.be32(src: args.src, at: args.at)
+}
+
+// The bytes of the frame that src[at ..] starts, clipped to those that
+// remain, or 0 when fewer than 4 bytes remain or the header is invalid. It
+// cuts the frames that one MP4 sample or Matroska Block holds, as FFmpeg's
+// mpegaudio parser splits them.
+pub func decoder.frame_cut(src: roslice base.u8, at: base.u64) base.u32 {
+    var length : base.u32
+    var rest : base.u64
+
+    if args.at >= args.src.length() {
+        return 0
+    }
+    rest = args.src[args.at ..].length()
+    length = this.header_frame_size(header: this.be32(src: args.src, at: args.at))
+    if length == 0 {
+        return 0
+    }
+    if (length as base.u64) > rest {
+        return (rest & 0xFFFF) as base.u32
+    }
+    return length
+}
+
+// The first offset in src at which a valid frame header starts, as
+// mpegaudio_parser.c scans junk: or, when none does, the number of offsets
+// scanned (src's length less 3, or 0). Bit 63 is set when a non-zero byte
+// precedes that offset, since FFmpeg then drops the frame.
+pub func decoder.find_frame(src: roslice base.u8) base.u64 {
+    var i : base.u64
+    var limit : base.u64
+    var header : base.u32
+    var junk : base.u64
+
+    if args.src.length() < 4 {
+        return 0
+    }
+    limit = args.src.length() - 3
+    while i < limit {
+        header = this.be32(src: args.src, at: i)
+        if this.header_frame_size(header: header) <> 0 {
+            return i | junk
+        }
+        if (header >> 24) <> 0 {
+            junk = 0x8000_0000_0000_0000
+        }
+        // i < limit, so this does not wrap.
+        i ~mod+= 1
+    }
+    return limit | junk
+}
+
+// Whether src starts an ID3v1 tag ("TAG"): 1 or 0.
+pub func decoder.starts_id3v1(src: roslice base.u8) base.u32 {
+    if args.src.length() < 3 {
+        return 0
+    } else if (args.src[0] == 0x54) and (args.src[1] == 0x41) and (args.src[2] == 0x47) {
+        return 1
+    }
+    return 0
+}
+
+// The channels, 1 or 2, of the frame a header starts, or 0.
+pub func decoder.header_channels(header: base.u32) base.u32 {
+    if this.header_frame_size(header: args.header) == 0 {
+        return 0
+    } else if ((args.header >> 6) & 3) == 3 {
+        return 1
+    }
+    return 2
+}
+
+// The layer, 1, 2 or 3, of the frame a header starts, or 0.
+pub func decoder.header_layer(header: base.u32) base.u32 {
+    if this.header_frame_size(header: args.header) == 0 {
+        return 0
+    }
+    return 4 - ((args.header >> 17) & 3)
+}
+
+// Parse the tags of the first frame, which src starts (mp3_parse_vbr_tags,
+// mp3_parse_info_tag and mp3_parse_vbri_tag). rest is the file's length
+// after the frame header's 4 bytes, or 0 when unknown. Results are read
+// with the info_ accessors.
+pub func decoder.parse_info!(src: roslice base.u8, rest: base.u64) {
+    var header : base.u32
+    var size : base.u32
+    var at : base.u64
+    var v : base.u32
+    var flags : base.u32
+    var header_filesize : base.u64
+    var frames : base.u32
+    var low : base.u64
+    var high : base.u64
+    var version : base.u32
+    var delays : base.u32
+
+    this.f_skip_frame = false
+    this.f_start_skip = 0
+    this.f_frames = 0
+    this.f_end_pad = 0
+    this.f_samples = 0
+    header = this.be32(src: args.src, at: 0)
+    size = this.header_frame_size(header: header)
+    if (size == 0) or (((header >> 17) & 3) <> 1) {
+        return nothing
+    }
+    this.f_samples = 1152
+    if (header & 0x18_0000) <> 0x18_0000 {
+        this.f_samples = 576
+    }
+
+    // The Xing or Info tag, at an offset FFmpeg takes from the version and
+    // channel count without regard to a CRC.
+    if (header & 0x8_0000) <> 0 {
+        at = 36
+        if ((header >> 6) & 3) == 3 {
+            at = 21
+        }
+    } else {
+        at = 21
+        if ((header >> 6) & 3) == 3 {
+            at = 13
+        }
+    }
+    v = this.be32(src: args.src, at: at)
+    if (v == 0x5869_6E67) or (v == 0x496E_666F) {
+        flags = this.be32(src: args.src, at: at ~mod+ 4)
+        at ~mod+= 8
+        if (flags & 1) <> 0 {
+            frames = this.be32(src: args.src, at: at)
+            at ~mod+= 4
+        }
+        if (flags & 2) <> 0 {
+            header_filesize = this.be32(src: args.src, at: at) as base.u64
+            at ~mod+= 4
+        }
+        if (args.rest > 0) and (header_filesize > 0) {
+            low = args.rest
+            high = header_filesize
+            if low > high {
+                low = header_filesize
+                high = args.rest
+            }
+            if (args.rest > header_filesize) and ((high ~mod- low) > (low >> 4)) {
+                // An invalid concatenated file: the duration comes from the
+                // bitrate.
+                frames = 0
+            }
+        }
+        if (flags & 4) <> 0 {
+            at ~mod+= 100
+        }
+        if (flags & 8) <> 0 {
+            at ~mod+= 4
+        }
+        version = this.be32(src: args.src, at: at)
+        // Version (9), revision (1), lowpass (1), peak (4), two gains (4),
+        // flags (1) and bitrate (1) precede the 24-bit delays.
+        delays = this.be32(src: args.src, at: at ~mod+ 21) >> 8
+        if (at ~mod+ 24) > args.src.length() {
+            delays = 0
+            version = 0
+        }
+        if (version == 0x4C41_4D45) or (version == 0x4C61_7666) or (version == 0x4C61_7663) {
+            this.f_start_skip = (delays >> 12) + 529
+            if frames > 0 {
+                this.f_frames = frames
+                this.f_end_pad = delays & 0xFFF
+            }
+        }
+    }
+    // A VBRI tag 32 bytes after the header.
+    if this.be32(src: args.src, at: 36) == 0x5642_5249 {
+        if (this.be32(src: args.src, at: 40) >> 16) == 1 {
+            header_filesize = this.be32(src: args.src, at: 46) as base.u64
+            frames = this.be32(src: args.src, at: 50)
+        }
+    }
+    this.f_skip_frame = (frames > 0) or (header_filesize > 0)
+}
+
+// Whether the first frame holds only a tag and is not decoded.
+pub func decoder.info_skip_frame() base.u32 {
+    if this.f_skip_frame {
+        return 1
+    }
+    return 0
+}
+
+// Samples to drop from the start of the decoded output: the LAME tag's
+// encoder delay plus FFmpeg's 529-sample decoder delay, or 0.
+pub func decoder.info_start_skip() base.u32 {
+    return this.f_start_skip
+}
+
+// With a LAME tag and a frame count: the count of audio frames after the
+// tag frame. Decoded samples from frames * samples - end_pad + 529 up to
+// frames * samples are discarded.
+pub func decoder.info_frames() base.u32 {
+    return this.f_frames
+}
+
+pub func decoder.info_end_pad() base.u32 {
+    return this.f_end_pad
+}
+
+// Samples per frame of the first frame: 1152, 576, or 0 when it is not a
+// Layer III frame.
+pub func decoder.info_samples() base.u32 {
+    return this.f_samples
+}

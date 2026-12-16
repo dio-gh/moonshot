@@ -1,0 +1,144 @@
+// NAL unit payload unescaping and the Exp-Golomb bit reader.
+
+// Copy one NAL unit's bytes (after the NAL header byte or bytes) into dst,
+// removing each emulation_prevention_three_byte. It returns the number of
+// bytes written, stopping early when dst is full.
+pub func decoder.unescape!(dst: slice base.u8, src: roslice base.u8) base.u64 {
+    var n : base.u64
+    var zeros : base.u32
+    var c : base.u8
+    var src : roslice base.u8
+
+    src = args.src
+    while src.length() > 0 {
+        c = src[0]
+        src = src[1 ..]
+        if (zeros >= 2) and (c == 3) {
+            zeros = 0
+            continue
+        }
+        if c == 0 {
+            if zeros < 2 {
+                zeros += 1
+            }
+        } else {
+            zeros = 0
+        }
+        if n >= args.dst.length() {
+            return n
+        }
+        args.dst[n] = c
+        n ~mod+= 1
+    }
+    return n
+}
+
+pri func decoder.read_bit!(src: roslice base.u8) base.u32[..= 1] {
+    var i : base.u64
+    var b : base.u32
+
+    i = this.bitpos >> 3
+    if i >= args.src.length() {
+        this.bit_overrun = true
+        return 0
+    }
+    b = args.src[i] as base.u32
+    b = (b >> (7 - ((this.bitpos & 7) as base.u32))) & 1
+    this.bitpos ~mod+= 1
+    return b
+}
+
+pri func decoder.read_bits!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var flag : base.u32
+    var v : base.u32
+    var i : base.u32[..= 32]
+
+    while (i < args.n) and (i < 32) {
+        flag = this.read_bit!(src: args.src)
+        v = (v ~mod<< 1) | flag
+        i += 1
+    }
+    return v
+}
+
+pri func decoder.read_ue!(src: roslice base.u8) base.u32 {
+    var flag : base.u32
+    var lz : base.u32[..= 31]
+    var v : base.u32
+
+    while true {
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {
+            break
+        }
+        if lz >= 31 {
+            this.bit_overrun = true
+            return 0
+        }
+        lz += 1
+    }
+    if lz == 0 {
+        return 0
+    }
+    v = this.read_bits!(src: args.src, n: lz)
+    return (((1 as base.u32) << lz) ~mod- 1) ~mod+ v
+}
+
+// Signed Exp-Golomb, returned as a two's complement base.u32.
+pri func decoder.read_se!(src: roslice base.u8) base.u32 {
+    var k : base.u32
+
+    k = this.read_ue!(src: args.src)
+    if (k & 1) <> 0 {
+        return (k >> 1) + 1
+    }
+    return (0 as base.u32) ~mod- (k >> 1)
+}
+
+// Whether a signed two's complement value lies within [lo, hi], where lo and
+// hi are given with the same bias b: value + b in [lo + b, hi + b].
+pri func decoder.se_in(v: base.u32, bias: base.u32, hi: base.u32) base.bool {
+    return (args.v ~mod+ args.bias) <= args.hi
+}
+
+// more_rbsp_data(): whether bits remain before the rbsp_stop_one_bit.
+pri func decoder.more_rbsp_data(src: roslice base.u8) base.bool {
+    var s : roslice base.u8
+    var i : base.u64
+    var index : base.u64
+    var last : base.u32
+    var bit : base.u64
+    var found : base.u32
+
+    s = args.src
+    while s.length() > 0 {
+        if s[0] <> 0 {
+            index = i
+            last = s[0] as base.u32
+            found = 1
+        }
+        s = s[1 ..]
+        i ~mod+= 1
+    }
+    if found == 0 {
+        return false
+    }
+    // The position of the stop bit, counting from the start of the payload.
+    bit = index ~mod* 8
+    if (last & 0x01) <> 0 {
+        bit ~mod+= 7
+    } else if (last & 0x02) <> 0 {
+        bit ~mod+= 6
+    } else if (last & 0x04) <> 0 {
+        bit ~mod+= 5
+    } else if (last & 0x08) <> 0 {
+        bit ~mod+= 4
+    } else if (last & 0x10) <> 0 {
+        bit ~mod+= 3
+    } else if (last & 0x20) <> 0 {
+        bit ~mod+= 2
+    } else if (last & 0x40) <> 0 {
+        bit ~mod+= 1
+    }
+    return this.bitpos < bit
+}

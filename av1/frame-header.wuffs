@@ -1,0 +1,661 @@
+// Independently coded KEY and INTRA_ONLY headers and shared frame-header fields.
+// AV1 v1.0.0 Errata 1, §§6.8–6.10.
+
+pri struct frame_header?(
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    matrix_identity : base.bool,
+    twelve : base.bool,
+    width : base.u32[..= 65536],
+    upscaled_width : base.u32[..= 65536],
+    superres_denom : base.u32[..= 16],
+    height : base.u32[..= 65536],
+    is_shown : base.bool,
+    is_showable : base.bool,
+    base_q : base.u32[..= 255],
+    lossless : base.bool,
+    plain_quant : base.bool,
+    qm_y : base.u32[..= 15],
+    qm_u : base.u32[..= 15],
+    qm_v : base.u32[..= 15],
+    delta_q_y_dc : base.i32,
+    delta_q_u_dc : base.i32,
+    delta_q_u_ac : base.i32,
+    delta_q_v_dc : base.i32,
+    delta_q_v_ac : base.i32,
+    delta_q_present : base.bool,
+    delta_q_resolution : base.u32[..= 3],
+    delta_lf_present : base.bool,
+    delta_lf_resolution : base.u32[..= 3],
+    delta_lf_multi : base.bool,
+    no_filter : base.bool,
+    loop_filter_levels : base.u32,
+    loop_filter_sharpness : base.u32[..= 7],
+    loop_filter_intra_delta : base.i32,
+    loop_filter_delta_enabled : base.bool,
+    cdef_bits : base.u32[..= 3],
+    cdef_y_strengths : base.u64,
+    cdef_uv_strengths : base.u64,
+    cdef_damping : base.u32,
+    restoration_active : base.bool,
+    restoration_types : base.u32[..= 63],
+    restoration_y_log2 : base.u32[..= 8],
+    restoration_uv_log2 : base.u32[..= 8],
+    select_tx_size : base.bool,
+    reduced_tx_set : base.bool,
+    disable_cdf_update : base.bool,
+    disable_frame_end_update_cdf : base.bool,
+    screen_content_tools : base.bool,
+    allow_intrabc : base.bool,
+    tile_cols : base.u32[..= 64],
+    tile_rows : base.u32[..= 64],
+    tile_cols_log2 : base.u32[..= 6],
+    tile_rows_log2 : base.u32[..= 6],
+    context_update_tile_id : base.u32,
+    tile_size_bytes : base.u32[..= 4],
+    // The maximum span bounds scratch space, even with explicit tile sizes.
+    tile_width_sb : base.u32[..= 1024],
+    tile_height_sb : base.u32[..= 1024],
+) + (
+    bits : bit_reader,
+    segments : segmentation_header,
+    // Both layouts use superblock boundaries, including the exclusive end.
+    tile_col_starts : array[65] base.u16,
+    tile_row_starts : array[65] base.u16,
+    grain : array[GRAIN_PARAMS_BYTES] base.u8,
+    grain_ref : base.u32,
+    loop_filter_ref_deltas : array[8] base.i32,
+    loop_filter_mode_deltas : array[2] base.i32,
+)
+
+pri func decoder.parse_frame!(src: roslice base.u8, combined: base.bool) base.status {
+    var status : base.status
+    var n_removal : base.u32[..= 32]
+    var value : base.u32
+    var override_size : base.u32
+    var resilient : base.bool
+    var refresh_mask : base.u32
+    var i : base.u32[..= 8]
+
+    this.frame.sub_x = this.sequence.sub_x
+    this.frame.sub_y = this.sequence.sub_y
+    this.frame.matrix_identity = this.sequence.matrix_identity
+    this.frame.twelve = this.sequence.bit_depth == 12
+    this.frame.bits.start!()
+    this.intra_only = false
+    this.frame.is_shown = true
+    this.frame.is_showable = false
+    refresh_mask = 255
+    if this.sequence.reduced == 0 {
+        value = this.frame.bits.read!(src: args.src, n: 1)  // show_existing_frame.
+        if value <> 0 {
+            return "#unsupported AV1 feature"
+        }
+        value = this.frame.bits.read!(src: args.src, n: 3)  // frame_type and show_frame.
+        if this.frame.bits.exhausted {
+            return "#bad AV1 bitstream"
+        }
+        if (value & 2) <> 0 {  // INTER and SWITCH require reference pictures.
+            return "#unsupported AV1 feature"
+        }
+        this.intra_only = (value & 4) <> 0
+        this.frame.is_shown = (value & 1) <> 0
+        if this.frame.is_shown {
+            value = this.frame.bits.wide!(src: args.src, n: this.sequence.presentation_bits)
+            this.frame.is_showable = this.intra_only
+        } else {
+            value = this.frame.bits.read!(src: args.src, n: 1)  // showable_frame.
+            this.frame.is_showable = value <> 0
+        }
+        if this.intra_only or (not this.frame.is_shown) {
+            value = this.frame.bits.read!(src: args.src, n: 1)  // error_resilient_mode.
+            resilient = value <> 0
+        }
+    }
+
+    value = this.frame.bits.read!(src: args.src, n: 1)
+    this.frame.disable_cdf_update = value <> 0
+    value = this.sequence.screen_content_tools
+    if value == 2 {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+    }
+    this.frame.screen_content_tools = value <> 0
+    if this.frame.screen_content_tools and this.sequence.choose_integer_mv {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+    }
+    value = this.frame.bits.read!(src: args.src, n: this.sequence.frame_id_bits)
+    if this.sequence.reduced == 0 {
+        override_size = this.frame.bits.read!(src: args.src, n: 1)
+    }
+    value = this.frame.bits.read!(src: args.src, n: this.sequence.order_hint_bits)
+    if this.sequence.removal_bits <> 0 {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            n_removal = this.sequence.removal_count(extension: this.obu.extension)
+            while n_removal > 0 {
+                value = this.frame.bits.wide!(src: args.src, n: this.sequence.removal_bits)
+                n_removal -= 1
+            }
+        }
+    }
+    if this.intra_only or (not this.frame.is_shown) {
+        refresh_mask = this.frame.bits.read!(src: args.src, n: 8)
+        if this.intra_only and (refresh_mask == 255) {
+            return "#bad AV1 bitstream"
+        }
+    }
+    if resilient and (refresh_mask <> 255) and (this.sequence.order_hint_bits <> 0) {
+        // An independent intra picture consumes the hints without loading references.
+        while i < 8 {
+            value = this.frame.bits.read!(src: args.src, n: this.sequence.order_hint_bits)
+            i += 1
+        }
+    }
+    this.frame.width = this.sequence.max_width
+    this.frame.height = this.sequence.max_height
+    if override_size <> 0 {
+        value = this.frame.bits.read!(src: args.src, n: this.sequence.width_bits)
+        this.frame.width = (value & 0xFFFF) + 1
+        value = this.frame.bits.read!(src: args.src, n: this.sequence.height_bits)
+        this.frame.height = (value & 0xFFFF) + 1
+        if (this.frame.width > this.sequence.max_width) or
+                (this.frame.height > this.sequence.max_height) {
+            return "#bad AV1 bitstream"
+        }
+    }
+    status = this.frame.read_superres!(src: args.src, enabled: this.sequence.enable_superres,
+            monochrome: this.sequence.monochrome <> 0)
+    if not status.is_ok() {
+        return status
+    }
+    value = this.frame.bits.read!(src: args.src, n: 1)  // Render size differs.
+    if value <> 0 {
+        value = this.frame.bits.read!(src: args.src, n: 16)  // Render width minus one.
+        value = this.frame.bits.read!(src: args.src, n: 16)  // Render height minus one.
+    }
+    this.frame.allow_intrabc = false
+    if this.frame.screen_content_tools and (this.frame.width == this.frame.output_width()) {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        this.frame.allow_intrabc = value <> 0
+    }
+    this.frame.disable_frame_end_update_cdf = true
+    if (this.sequence.reduced == 0) and (not this.frame.disable_cdf_update) {
+        value = this.frame.bits.read!(src: args.src, n: 1)
+        this.frame.disable_frame_end_update_cdf = value <> 0
+    }
+
+    status = this.parse_tile_info!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.parse_quantization!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.frame.reset_filters!()
+    this.frame.select_tx_size = false
+    if not this.frame.lossless {
+        if not this.frame.allow_intrabc {
+            this.parse_filters!(src: args.src)
+        }
+        value = this.frame.bits.read!(src: args.src, n: 1)  // tx_mode_select.
+        this.frame.select_tx_size = value <> 0
+    } else if (this.frame.output_width() <> this.frame.width) and this.sequence.enable_restoration {
+        // CodedLossless suppresses deblock, CDEF and tx_mode_select.
+        // Only AllLossless also suppresses restoration after upscaling.
+        this.frame.parse_restoration!(src: args.src, monochrome: this.sequence.monochrome <> 0,
+                use_128_superblock: this.sequence.use_128_superblock)
+    }
+    value = this.frame.bits.read!(src: args.src, n: 1)  // reduced_tx_set.
+    this.frame.reduced_tx_set = value <> 0
+    status = this.frame.parse_grain!(src: args.src, inter: false, monochrome: this.sequence.monochrome <> 0,
+            present: this.sequence.film_grain and (this.frame.is_shown or this.frame.is_showable))
+    if not status.is_ok() {
+        return status
+    }
+    if args.combined {
+        status = this.frame.bits.align_zero!(src: args.src)
+    } else {
+        status = this.frame.bits.trailing_bits!(src: args.src)
+    }
+    return status
+}
+
+pri func decoder.parse_tile_info!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.frame.parse_tile_info!(src: args.src, use_128_superblock: this.sequence.use_128_superblock)
+    return status
+}
+
+pri func frame_header.parse_tile_info!(src: roslice base.u8, use_128_superblock: base.bool) base.status {
+    var status : base.status
+    var value : base.u32
+    var sb_cols : base.u32[..= 1024]
+    var sb_rows : base.u32[..= 1024]
+    var max_width_sb : base.u32[..= 64]
+    var max_area_sb : base.u32
+    var min_total_log2 : base.u32[..= 12]
+    var cols_log2 : base.u32[..= 6]
+    var rows_log2 : base.u32[..= 6]
+    var max_cols_log2 : base.u32
+    var max_rows_log2 : base.u32
+    var count : base.u32
+    var tile_width : base.u32
+    var tile_height : base.u32
+    var i : base.u32[..= 64]
+    var uniform : base.bool
+
+    // The limit is expressed in whole superblocks.
+    sb_cols = (this.width + 63) >> 6
+    sb_rows = (this.height + 63) >> 6
+    max_width_sb = 64
+    max_area_sb = 2304
+    if args.use_128_superblock {
+        sb_cols = (sb_cols + 1) >> 1
+        sb_rows = (sb_rows + 1) >> 1
+        max_width_sb = 32
+        max_area_sb = 576
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    if this.bits.exhausted {
+        return "#bad AV1 bitstream"
+    }
+    uniform = value <> 0
+    value = this.tile_log2(size: max_width_sb, count: sb_cols)
+    if (value > 6) or (sb_cols == 0) or (sb_rows == 0) {
+        return "#bad AV1 bitstream"
+    }
+    cols_log2 = value
+    min_total_log2 = this.tile_log2(size: max_area_sb, count: sb_cols * sb_rows)
+    min_total_log2 = min_total_log2.max(no_less_than: cols_log2)
+    if uniform {
+        max_cols_log2 = this.tile_log2(size: 1, count: sb_cols.min(no_more_than: 64))
+        max_rows_log2 = this.tile_log2(size: 1, count: sb_rows.min(no_more_than: 64))
+        while (cols_log2 < 6) and (cols_log2 < max_cols_log2) {
+            value = this.bits.read!(src: args.src, n: 1)
+            if value == 0 {
+                break
+            }
+            cols_log2 += 1
+        }
+        value = min_total_log2 ~sat- cols_log2
+        if (value > max_rows_log2) or (value > 6) {
+            return "#bad AV1 bitstream"
+        }
+        rows_log2 = value
+        while (rows_log2 < 6) and (rows_log2 < max_rows_log2) {
+            value = this.bits.read!(src: args.src, n: 1)
+            if value == 0 {
+                break
+            }
+            rows_log2 += 1
+        }
+        count = (1 as base.u32) << cols_log2
+        tile_width = ((sb_cols + count) ~sat- 1) >> cols_log2
+        count = (1 as base.u32) << rows_log2
+        tile_height = ((sb_rows + count) ~sat- 1) >> rows_log2
+        if (tile_width == 0) or (tile_height == 0) {
+            return "#bad AV1 bitstream"
+        }
+        count = ((sb_cols + tile_width) ~sat- 1) / tile_width
+        if count > 64 {
+            return "#bad AV1 bitstream"
+        }
+        this.tile_cols = count
+        count = ((sb_rows + tile_height) ~sat- 1) / tile_height
+        if count > 64 {
+            return "#bad AV1 bitstream"
+        }
+        this.tile_rows = count
+        this.tile_width_sb = tile_width.min(no_more_than: 1024)
+        this.tile_height_sb = tile_height.min(no_more_than: 1024)
+        if (this.tile_width_sb > max_width_sb) or
+                ((this.tile_width_sb * this.tile_height_sb) > max_area_sb) {
+            return "#bad AV1 bitstream"
+        }
+        while (i < 64) and (i < this.tile_cols) {
+            this.tile_col_starts[i] = (i * this.tile_width_sb) as base.u16
+            i += 1
+        }
+        this.tile_col_starts[i] = sb_cols as base.u16
+        i = 0
+        while (i < 64) and (i < this.tile_rows) {
+            this.tile_row_starts[i] = (i * this.tile_height_sb) as base.u16
+            i += 1
+        }
+        this.tile_row_starts[i] = sb_rows as base.u16
+    } else {
+        status = this.parse_tile_sizes!(src: args.src, cols: sb_cols, rows: sb_rows,
+                max_width: max_width_sb, min_total_log2: min_total_log2)
+        if not status.is_ok() {
+            return status
+        }
+        cols_log2 = this.tile_log2(size: 1, count: this.tile_cols).min(no_more_than: 6)
+        rows_log2 = this.tile_log2(size: 1, count: this.tile_rows).min(no_more_than: 6)
+    }
+    this.tile_cols_log2 = cols_log2
+    this.tile_rows_log2 = rows_log2
+    this.tile_size_bytes = 0
+    this.context_update_tile_id = 0
+    if (cols_log2 + rows_log2) <> 0 {
+        value = this.bits.read!(src: args.src, n: cols_log2 + rows_log2)
+        if value >= (this.tile_cols * this.tile_rows) {
+            return "#bad AV1 bitstream"
+        }
+        this.context_update_tile_id = value
+        value = this.bits.read!(src: args.src, n: 2)
+        this.tile_size_bytes = (value & 3) + 1
+    }
+    if this.bits.exhausted {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+// tile_info(), uniform_tile_spacing_flag == 0. The width of each ns()
+// code depends on how many superblocks are left on the current axis.
+pri func frame_header.parse_tile_sizes!(src: roslice base.u8, cols: base.u32[..= 1024],
+        rows: base.u32[..= 1024], max_width: base.u32[..= 64],
+        min_total_log2: base.u32[..= 12]) base.status {
+    var i : base.u32[..= 64]
+    var start : base.u32[..= 1024]
+    var limit : base.u32[..= 1024]
+    var size : base.u32
+    var area : base.u32
+    var max_height : base.u32
+
+    this.tile_width_sb = 0
+    while start < args.cols {
+        if i >= 64 {
+            return "#bad AV1 bitstream"
+        }
+        this.tile_col_starts[i] = start as base.u16
+        limit = args.cols ~sat- start
+        limit = limit.min(no_more_than: args.max_width)
+        size = this.bits.read_ns!(src: args.src, count: limit)
+        if this.bits.exhausted or (size >= limit) {
+            return "#bad AV1 bitstream"
+        }
+        size = (size & 1023) + 1
+        this.tile_width_sb = this.tile_width_sb.max(no_less_than: size)
+        size += start
+        start = size.min(no_more_than: 1024)
+        i += 1
+    }
+    this.tile_col_starts[i] = start as base.u16
+    this.tile_cols = i
+    area = args.rows * args.cols
+    if args.min_total_log2 > 0 {
+        area >>= args.min_total_log2 + 1
+    }
+    max_height = area / this.tile_width_sb.max(no_less_than: 1)
+    max_height = max_height.max(no_less_than: 1)
+    this.tile_height_sb = 0
+    start = 0
+    i = 0
+    while start < args.rows {
+        if i >= 64 {
+            return "#bad AV1 bitstream"
+        }
+        this.tile_row_starts[i] = start as base.u16
+        limit = args.rows ~sat- start
+        limit = limit.min(no_more_than: max_height)
+        size = this.bits.read_ns!(src: args.src, count: limit)
+        if this.bits.exhausted or (size >= limit) {
+            return "#bad AV1 bitstream"
+        }
+        size = (size & 1023) + 1
+        this.tile_height_sb = this.tile_height_sb.max(no_less_than: size)
+        size += start
+        start = size.min(no_more_than: 1024)
+        i += 1
+    }
+    this.tile_row_starts[i] = start as base.u16
+    this.tile_rows = i
+    return ok
+}
+
+// Convert a tile's start (edge = 0) or exclusive end (edge = 1) to mi units.
+// The final superblock is clipped to the coded picture by the caller.
+pri func frame_header.tile_x(index: base.u32[..= MAX_TILE_INDEX], edge: base.u32[..= 1],
+        sb_log2: base.u32[..= 5]) base.u32 {
+    var col : base.u32
+    col = args.index % this.tile_cols.max(no_less_than: 1)
+    return (this.tile_col_starts[(col & 63) + args.edge] as base.u32) << args.sb_log2
+}
+
+pri func frame_header.tile_y(index: base.u32[..= MAX_TILE_INDEX], edge: base.u32[..= 1],
+        sb_log2: base.u32[..= 5]) base.u32 {
+    var row : base.u32
+    row = args.index / this.tile_cols.max(no_less_than: 1)
+    return (this.tile_row_starts[(row & 63) + args.edge] as base.u32) << args.sb_log2
+}
+
+// Smallest k for which size * (1 << k) >= count. The callers derive these
+// limits from at most 1024 superblocks on each frame axis.
+pri func frame_header.tile_log2(size: base.u32, count: base.u32) base.u32[..= 12] {
+    var size : base.u32
+    var k : base.u32[..= 12]
+
+    size = args.size
+    while (k < 12) and (size < args.count) {
+        size = size ~mod<< 1
+        k += 1
+    }
+    return k
+}
+
+pri func frame_header.read_signed_7!(src: roslice base.u8) base.i32 {
+    var value : base.u32
+
+    value = this.bits.read!(src: args.src, n: 7)
+    value &= 127
+    if value >= 64 {
+        return (value as base.i32) - (128 as base.i32)
+    }
+    return value as base.i32
+}
+
+pri func frame_header.read_delta_q!(src: roslice base.u8) base.i32 {
+    var value : base.u32
+    var delta : base.i32
+
+    value = this.bits.read!(src: args.src, n: 1)
+    if value <> 0 {
+        delta = this.read_signed_7!(src: args.src)
+    }
+    return delta
+}
+
+pri func decoder.parse_quantization!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.frame.parse_quantization!(src: args.src, monochrome: this.sequence.monochrome <> 0,
+            separate_uv_delta_q: this.sequence.separate_uv_delta_q, primary: false)
+    return status
+}
+
+pri func frame_header.parse_quantization!(src: roslice base.u8, monochrome: base.bool,
+        separate_uv_delta_q: base.bool, primary: base.bool) base.status {
+    var value : base.u32
+    var diff_uv_delta : base.u32
+    var no_deltas : base.bool
+
+    value = this.bits.read!(src: args.src, n: 8)
+    this.base_q = value & 255
+    this.delta_q_y_dc = this.read_delta_q!(src: args.src)
+    this.delta_q_u_dc = 0
+    this.delta_q_u_ac = 0
+    this.delta_q_v_dc = 0
+    this.delta_q_v_ac = 0
+    if not args.monochrome {
+        if args.separate_uv_delta_q {
+            diff_uv_delta = this.bits.read!(src: args.src, n: 1)
+        }
+        this.delta_q_u_dc = this.read_delta_q!(src: args.src)
+        this.delta_q_u_ac = this.read_delta_q!(src: args.src)
+        this.delta_q_v_dc = this.delta_q_u_dc
+        this.delta_q_v_ac = this.delta_q_u_ac
+        if diff_uv_delta <> 0 {
+            this.delta_q_v_dc = this.read_delta_q!(src: args.src)
+            this.delta_q_v_ac = this.read_delta_q!(src: args.src)
+        }
+    }
+    no_deltas = (this.delta_q_y_dc == 0) and
+            (this.delta_q_u_dc == 0) and (this.delta_q_u_ac == 0) and
+            (this.delta_q_v_dc == 0) and (this.delta_q_v_ac == 0)
+    this.lossless = (this.base_q == 0) and no_deltas
+    this.qm_y = 15
+    this.qm_u = 15
+    this.qm_v = 15
+    value = this.bits.read!(src: args.src, n: 1)  // using_qmatrix.
+    this.plain_quant = no_deltas and (value == 0)
+    if value <> 0 {
+        value = this.bits.read!(src: args.src, n: 8)  // qm_y and qm_u.
+        this.qm_y = (value >> 4) & 15
+        this.qm_u = value & 15
+        this.qm_v = this.qm_u
+        if args.separate_uv_delta_q {
+            value = this.bits.read!(src: args.src, n: 4)  // qm_v.
+            this.qm_v = value & 15
+        }
+    }
+    this.parse_segmentation!(src: args.src, primary: args.primary, no_deltas: no_deltas)
+    this.delta_q_present = false
+    this.delta_q_resolution = 0
+    this.delta_lf_present = false
+    this.delta_lf_resolution = 0
+    this.delta_lf_multi = false
+    if this.base_q <> 0 {
+        value = this.bits.read!(src: args.src, n: 1)  // delta_q_present.
+        if this.lossless and (value <> 0) {
+            // §6.8 forbids delta_q_present with a fully lossless coded frame,
+            // including nonzero base_q reduced to zero by all eight segments.
+            return "#bad AV1 bitstream"
+        }
+        this.delta_q_present = value <> 0
+        if value <> 0 {
+            value = this.bits.read!(src: args.src, n: 2)  // delta_q_res.
+            this.delta_q_resolution = value & 3
+            if not this.allow_intrabc {
+                value = this.bits.read!(src: args.src, n: 1)  // delta_lf_present.
+                this.delta_lf_present = value <> 0
+                if value <> 0 {
+                    value = this.bits.read!(src: args.src, n: 3)  // delta_lf_res and multi.
+                    this.delta_lf_resolution = (value >> 1) & 3
+                    this.delta_lf_multi = (value & 1) <> 0
+                }
+            }
+        }
+    }
+    return ok
+}
+
+pri func frame_header.reset_filters!() {
+    this.no_filter = true
+    this.loop_filter_levels = 0
+    this.loop_filter_sharpness = 0
+    this.loop_filter_intra_delta = 0
+    this.loop_filter_delta_enabled = false
+    this.loop_filter_ref_deltas[0] = 1
+    this.loop_filter_ref_deltas[1] = 0
+    this.loop_filter_ref_deltas[2] = 0
+    this.loop_filter_ref_deltas[3] = 0
+    this.loop_filter_ref_deltas[4] = -1
+    this.loop_filter_ref_deltas[5] = 0
+    this.loop_filter_ref_deltas[6] = -1
+    this.loop_filter_ref_deltas[7] = -1
+    this.loop_filter_mode_deltas[0] = 0
+    this.loop_filter_mode_deltas[1] = 0
+    this.cdef_bits = 0
+    this.cdef_y_strengths = 0
+    this.cdef_uv_strengths = 0
+    this.cdef_damping = 3
+    this.restoration_active = false
+    this.restoration_types = 0
+    this.restoration_y_log2 = 0
+    this.restoration_uv_log2 = 0
+}
+
+pri func decoder.parse_filters!(src: roslice base.u8) {
+    this.frame.parse_filters!(src: args.src, monochrome: this.sequence.monochrome <> 0,
+            enable_cdef: this.sequence.enable_cdef, enable_restoration: this.sequence.enable_restoration,
+            use_128_superblock: this.sequence.use_128_superblock)
+}
+
+pri func frame_header.parse_filters!(src: roslice base.u8, monochrome: base.bool,
+        enable_cdef: base.bool, enable_restoration: base.bool, use_128_superblock: base.bool) {
+    var value : base.u32
+    var delta : base.i32
+    var count : base.u32
+    var i : base.u32[..= 8]
+
+    value = this.bits.read!(src: args.src, n: 12)  // Luma filter levels.
+    this.loop_filter_levels = ((value >> 6) & 63) | ((value & 63) << 6)
+    if value <> 0 {
+        this.no_filter = false
+        if not args.monochrome {
+            value = this.bits.read!(src: args.src, n: 12)  // Chroma levels.
+            this.loop_filter_levels |= (((value >> 6) & 63) << 12) | ((value & 63) << 18)
+        }
+    }
+    value = this.bits.read!(src: args.src, n: 3)  // Sharpness.
+    this.loop_filter_sharpness = value & 7
+    value = this.bits.read!(src: args.src, n: 1)  // loop_filter_delta_enabled.
+    this.loop_filter_delta_enabled = value <> 0
+    if this.loop_filter_delta_enabled {
+        value = this.bits.read!(src: args.src, n: 1)  // loop_filter_delta_update.
+        if value <> 0 {
+            while i < 8 {
+                value = this.bits.read!(src: args.src, n: 1)
+                if value <> 0 {
+                    delta = this.read_signed_7!(src: args.src)
+                    this.loop_filter_ref_deltas[i] = delta
+                }
+                i += 1
+            }
+            i = 0
+            while i < 2 {
+                value = this.bits.read!(src: args.src, n: 1)
+                if value <> 0 {
+                    delta = this.read_signed_7!(src: args.src)
+                    this.loop_filter_mode_deltas[i] = delta
+                }
+                i += 1
+            }
+        }
+        this.loop_filter_intra_delta = this.loop_filter_ref_deltas[0]
+    }
+    if args.enable_cdef {
+        value = this.bits.read!(src: args.src, n: 2)  // Damping.
+        this.cdef_damping = (value & 3) + 3
+        value = this.bits.read!(src: args.src, n: 2)
+        this.cdef_bits = value & 3
+        if value <> 0 {
+            // A nonzero index width adds tile syntax even if every strength is zero.
+            this.no_filter = false
+        }
+        count = (1 as base.u32) << this.cdef_bits
+        i = 0
+        while (i < 8) and (i < count) {
+            value = this.bits.read!(src: args.src, n: 6)  // Luma strengths.
+            this.cdef_y_strengths |= ((value & 63) as base.u64) << (6 * i)
+            if value <> 0 {
+                this.no_filter = false
+            }
+            if not args.monochrome {
+                value = this.bits.read!(src: args.src, n: 6)  // Chroma strengths.
+                this.cdef_uv_strengths |= ((value & 63) as base.u64) << (6 * i)
+                if value <> 0 {
+                    this.no_filter = false
+                }
+            }
+            i += 1
+        }
+    }
+    if args.enable_restoration {
+        this.parse_restoration!(src: args.src, monochrome: args.monochrome,
+                use_128_superblock: args.use_128_superblock)
+    }
+}

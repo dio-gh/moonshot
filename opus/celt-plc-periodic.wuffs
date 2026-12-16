@@ -1,0 +1,279 @@
+// Periodic fixed-point CELT concealment, from libopus 1.6.1
+// celt/celt_decoder.c and celt/mathops.c. Copyright (c) 2005-2011
+// Xiph.Org Foundation and 2007-2008 CSIRO. See LICENSE-libopus.
+
+pri const CELT_PLC_SQRT : roarray[6] base.u32 = [23171, 11574, 0xFFFF_F4AB, 1592, 0xFFFF_FC16, 336]
+
+pub struct celt_plc_periodic?(
+        math : base.utility,
+) + (
+        analysis : celt_plc_lpc,
+        signal   : array[1024] base.u16,
+        exc      : array[1048] base.u32,
+        coeff    : array[48] base.u32,
+        filter   : array[32] base.u32,
+)
+
+pri func celt_plc_periodic.s16(value: base.u32) base.u32 {
+    var bits : base.u32
+    bits = this.analysis.round_shift(value: args.value, shift: 12)
+    if (bits ^ 0x8000_0000) < 0x7FFF_8001 {
+        return 0xFFFF_8001
+    }
+    if (bits ^ 0x8000_0000) > 0x8000_7FFF {
+        return 32767
+    }
+    return bits
+}
+
+pri func celt_plc_periodic.clip(value: base.u32) base.u32 {
+    if (args.value ^ 0x8000_0000) < 0x6000_0001 {
+        return 0xE000_0001
+    }
+    if (args.value ^ 0x8000_0000) > 0x9FFF_FFFF {
+        return 0x1FFF_FFFF
+    }
+    return args.value
+}
+
+pri func celt_plc_periodic.sqrt(value: base.u32) base.u32 {
+    var exponent : base.u32[..= 15]
+    var value    : base.u32
+    var n        : base.u32
+    var term     : base.u32
+    var i        : base.u32
+    if args.value == 0 {
+        return 0
+    }
+    if args.value >= 0x4000_0000 {
+        return 32767
+    }
+    exponent = this.analysis.log2_floor(value: args.value) >> 1
+    value = args.value
+    if exponent < 7 {
+        value ~mod<<= (2 * (7 - exponent))
+    } else {
+        value >>= (2 * (exponent - 7))
+    }
+    n = value ~mod- 32768
+    term = CELT_PLC_SQRT[5]
+    i = 5
+    while (i > 0) and (i < 6) {
+        i -= 1
+        term = CELT_PLC_SQRT[i] ~mod+ this.math.sign_extend_rshift_u32(a: n ~mod* term, n: 15)
+    }
+    return term >> (14 ~sat- exponent)
+}
+
+// Extrapolate one channel of postfiltered 48 kHz history. The caller
+// supplies both 2048-sample rings and the position after the last sample.
+// The final 120 extrapolated words are overlap for the next good frame.
+pub func celt_plc_periodic.synthesize!(history: nptr array[4096] base.u32, cursor: base.u32,
+        channel: base.u32, pitch: base.u32, first: base.bool, frame_size: base.u32,
+        output: nptr array[1080] base.u32) base.status {
+    var status           : base.status
+    var channel          : base.u32[..= 1]
+    var start            : base.u32
+    var base_at          : base.u32
+    var i                : base.u32
+    var j                : base.u32
+    var p                : base.u32
+    var coeff            : base.u32
+    var sample           : base.u32
+    var previous         : base.u32
+    var position         : base.u32
+    var length           : base.u32
+    var gain             : base.u32
+    var decay            : base.u32
+    var reference_energy : base.u32
+    var output_energy    : base.u32
+
+    if (args.history == nullptr) or (args.output == nullptr) or (args.channel > 1) or
+            (args.pitch < 100) or (args.pitch > 720) or (args.frame_size == 0) or (args.frame_size > 960) {
+        return base."#bad argument"
+    }
+    channel = args.channel
+    base_at = channel << 11
+    start = args.cursor ~mod- 1048
+    while i < 1048,
+            inv args.history <> nullptr,
+            inv args.output <> nullptr, {
+        position = (start ~mod+ i) & 2047
+        sample = this.s16(value: args.history[(base_at | position) & 4095])
+        this.exc[i] = sample
+        if (i >= 24) and args.first {
+            this.signal[i - 24] = (sample & 0xFFFF) as base.u16
+        }
+        i += 1
+    }
+    if args.first {
+        status = this.analysis.analyse!(signal: this.signal[..] as ptr array[1024] base.u16,
+                length: 1024, window: true, order: 24)
+        if not status.is_ok() {
+            return status
+        }
+        this.update_coefficients!(channel: channel)
+    }
+
+    decay = this.residual!(channel: channel, pitch: args.pitch.min(no_more_than: 720))
+    gain = decay
+    if not args.first {
+        gain = (26214 ~mod* gain) >> 15
+    } else {
+        gain = (32767 ~mod* gain) >> 15
+    }
+
+    i = 0
+    while i < 24,
+            inv args.history <> nullptr,
+            inv args.output <> nullptr, {
+        position = ((args.cursor ~mod- 24) ~mod+ i) & 2047
+        this.filter[i] = this.s16(value: args.history[(base_at | position) & 4095])
+        i += 1
+    }
+    i = 0
+    length = args.frame_size.min(no_more_than: 960) + 120
+    while (i < length) and (i < 1080),
+            inv args.history <> nullptr,
+            inv args.output <> nullptr, {
+        if p >= args.pitch {
+            p = 0
+            gain = (gain ~mod* decay) >> 15
+        }
+        // The last full period of LPC residual supplies the excitation.
+        position = (1048 ~sat- args.pitch) ~sat+ p
+        sample = this.math.sign_extend_rshift_u32(a: gain ~mod* this.exc[position.min(no_more_than: 1047)], n: 15)
+        sample ~mod<<= 12
+        j = 0
+        while j < 24,
+                inv i < 1080,
+                inv args.history <> nullptr,
+                inv args.output <> nullptr, {
+            coeff = this.coeff[(24 * channel) + j]
+            previous = this.filter[((i ~mod+ 23) ~mod- j) & 31]
+            sample ~mod-= coeff ~mod* previous
+            j += 1
+        }
+        this.filter[(i + 24) & 31] = this.s16(value: sample)
+        sample = this.clip(value: sample)
+        args.output[i] = sample
+        sample = this.s16(value: sample)
+        output_energy ~mod+= ((sample ~mod* sample) >> 11)
+        position = ((args.cursor ~mod- args.pitch) ~mod+ p) & 2047
+        previous = this.s16(value: args.history[(base_at | position) & 4095])
+        reference_energy ~mod+= ((previous ~mod* previous) >> 11)
+        p ~sat+= 1
+        i += 1
+    }
+    this.limit_energy!(output: args.output, length: length.min(no_more_than: 1080),
+            energy: output_energy, reference: reference_energy)
+    return ok
+}
+
+pri func celt_plc_periodic.update_coefficients!(channel: base.u32[..= 1]) {
+    var i    : base.u32
+    var slot : base.u32
+    var sum  : base.u32
+    var gain : base.u32
+    var pass : base.u32
+    while i < 24 {
+        slot = (24 * args.channel) + i
+        this.coeff[slot] = this.analysis.signed16(bits: this.analysis.coefficient(index: i) as base.u32)
+        i += 1
+    }
+    while pass < 256 {
+        i = 0
+        sum = 4096
+        while i < 24 {
+            slot = (24 * args.channel) + i
+            sum ~mod+= this.analysis.abs_bits(value: this.coeff[slot])
+            i += 1
+        }
+        if sum < 65535 {
+            return nothing
+        }
+        i = 0
+        gain = 32767
+        while i < 24 {
+            slot = (24 * args.channel) + i
+            gain = (32440 ~mod* gain) >> 15
+            this.coeff[slot] = this.math.sign_extend_rshift_u32(a: gain ~mod* this.coeff[slot], n: 15)
+            i += 1
+        }
+        pass ~sat+= 1
+    }
+}
+
+pri func celt_plc_periodic.residual!(channel: base.u32[..= 1], pitch: base.u32[..= 720]) base.u32 {
+    var length  : base.u32[..= 1024]
+    var start   : base.u32
+    var i       : base.u32
+    var j       : base.u32
+    var earlier : base.u32
+    var sample  : base.u32
+    var peak    : base.u32
+    var upper   : base.u32
+    var lower   : base.u32
+    var shift   : base.u32[..= 31]
+    length = 2 * args.pitch.min(no_more_than: 512)
+    start = 1048 - length
+    i = 1048
+    // Work backwards so each FIR tap reads the original waveform.
+    while (i > start) and (i > 0) and (i <= 1048) {
+        i -= 1
+        sample = this.exc[i] ~mod<< 12
+        j = 0
+        while j < 24,
+                inv i < 1048, {
+            earlier = (i ~sat- 1) ~sat- j
+            sample ~mod+= this.coeff[(24 * args.channel) + j] ~mod* this.exc[earlier.min(no_more_than: 1047)]
+            j += 1
+        }
+        sample = this.s16(value: sample)
+        this.exc[i] = sample
+        peak = peak.max(no_less_than: this.analysis.abs_bits(value: sample))
+    }
+    shift = (2 * this.analysis.log2_floor(value: peak).min(no_more_than: 15)) ~sat- 20
+    upper = 1
+    lower = 1
+    i = 1048 - (length >> 1)
+    while i < 1048 {
+        sample = this.exc[i]
+        upper ~mod+= ((sample ~mod* sample) >> shift)
+        earlier = i ~sat- (length >> 1)
+        sample = this.exc[earlier.min(no_more_than: 1047)]
+        lower ~mod+= ((sample ~mod* sample) >> shift)
+        i += 1
+    }
+    upper = upper.min(no_more_than: lower)
+    return this.sqrt(value: this.analysis.fraction(numerator: upper >> 1, denominator: lower))
+}
+
+pri func celt_plc_periodic.limit_energy!(output: nptr array[1080] base.u32, length: base.u32[..= 1080],
+        energy: base.u32, reference: base.u32) {
+    var i     : base.u32
+    var ratio : base.u32
+    var gain  : base.u32
+    if args.output == nullptr {
+        return nothing
+    }
+    if args.reference <= (args.energy >> 2) {
+        while (i < args.length) and (i < 1080),
+                inv args.output <> nullptr, {
+            args.output[i] = 0
+            i += 1
+        }
+    } else if args.reference < args.energy {
+        ratio = this.sqrt(value: this.analysis.fraction(numerator: (args.reference >> 1) + 1,
+                denominator: args.energy ~sat+ 1))
+        while (i < args.length) and (i < 1080),
+                inv args.output <> nullptr, {
+            gain = ratio
+            if i < 120 {
+                gain = 32767 ~mod- (((CELT_MDCT_WINDOW[i] as base.u32) ~mod* (32767 ~mod- ratio)) >> 15)
+            }
+            args.output[i] = this.analysis.mul_shift(a: gain, b: args.output[i], shift: 15)
+            i += 1
+        }
+    }
+}

@@ -1,0 +1,277 @@
+// AV1 v1.0.0 Errata 1, intra chroma-from-luma prediction for 4:2:0, 4:2:2 and 4:4:4.
+
+pri const COLOR_CFL : base.u32 = 13
+
+pri const CFL_SIGN_CDF : roarray[15] base.u16 = [1418, 2123, 13340, 18405, 26972, 28343, 32294, 32768, 0, 0, 0, 0, 0, 0, 0]
+pri const CFL_ALPHA_CDF : roarray[6] roarray[15] base.u16 = [
+    [7637, 20719, 31401, 32481, 32657, 32688, 32692, 32696, 32700, 32704, 32708, 32712, 32716, 32720, 32724],
+    [14365, 23603, 28135, 31168, 32167, 32395, 32487, 32573, 32620, 32647, 32668, 32672, 32676, 32680, 32684],
+    [11532, 22380, 28445, 31360, 32349, 32523, 32584, 32649, 32673, 32677, 32681, 32685, 32689, 32693, 32697],
+    [26990, 31402, 32282, 32571, 32692, 32696, 32700, 32704, 32708, 32712, 32716, 32720, 32724, 32728, 32732],
+    [17248, 26058, 28904, 30608, 31305, 31877, 32126, 32321, 32394, 32464, 32516, 32560, 32576, 32593, 32622],
+    [14738, 21678, 25779, 27901, 29024, 30302, 30980, 31843, 32144, 32413, 32520, 32594, 32622, 32656, 32660],
+]
+
+pri struct cfl_alpha_cdfs?(
+    alpha_u : base.i32[-16 ..= 16],
+    alpha_v : base.i32[-16 ..= 16],
+) + (
+    joint : array[15] base.u16,
+    magnitude : array[6] array[15] base.u16,
+    count : array[6] base.u32,
+)
+
+pri func cfl_alpha_cdfs.begin!() {
+    var i : base.u32[..= 6]
+    var j : base.u32[..= 15]
+
+    while j < 15 {
+        this.joint[j] = CFL_SIGN_CDF[j]
+        j += 1
+    }
+    while i < 6 {
+        j = 0
+        this.count[i] = 0
+        while j < 15,
+                inv i < 6, {
+            this.magnitude[i][j] = CFL_ALPHA_CDF[i][j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func tile_decoder.read_cfl_magnitude!(src: roslice base.u8,
+        context: base.u32[..= 5]) base.i32[0 ..= 16] {
+    var symbol : base.u32
+    var count : base.u32
+
+    count = this.lossy.cfl_cdfs.count[args.context]
+    symbol = this.entropy.read_wide_symbol!(src: args.src,
+            cdf: this.lossy.cfl_cdfs.magnitude[args.context][..] as ptr array[15] base.u16,
+            n: 16, count: count, adapt: this.adapt)
+    if this.adapt and (not this.entropy.invalid) and (count < 32) {
+        this.lossy.cfl_cdfs.count[args.context] = count + 1
+    }
+    return (1 + symbol.min(no_more_than: 15)) as base.i32
+}
+
+pri func tile_decoder.read_cfl_alphas!(src: roslice base.u8) base.status {
+    var signs : base.u32[..= 8]
+    var u_sign : base.u32[..= 2]
+    var v_sign : base.u32[..= 2]
+    var remainder : base.u32
+    var context : base.u32[..= 5]
+    var symbol : base.u32
+    var alpha : base.i32[0 ..= 16]
+
+    // Signs are encoded as a base-3 pair excluding zero for both planes.
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.lossy.cfl_cdfs.joint[..] as ptr array[15] base.u16,
+            n: 8, adapt: this.adapt)
+    if this.entropy.invalid or (symbol >= 8) {
+        return "#bad AV1 bitstream"
+    }
+    signs = symbol + 1
+    u_sign = signs / 3
+    remainder = signs ~sat- (3 * u_sign)
+    v_sign = remainder.min(no_more_than: 2)
+    this.lossy.cfl_cdfs.alpha_u = 0
+    this.lossy.cfl_cdfs.alpha_v = 0
+    if u_sign <> 0 {
+        context = signs ~sat- 3
+        alpha = this.read_cfl_magnitude!(src: args.src, context: context)
+        if u_sign == 1 {
+            this.lossy.cfl_cdfs.alpha_u = (0 as base.i32) - alpha
+        } else {
+            this.lossy.cfl_cdfs.alpha_u = alpha
+        }
+    }
+    if v_sign <> 0 {
+        // The magnitude models are shared under swapping the planes.
+        context = ((3 * v_sign) + u_sign) ~sat- 3
+        alpha = this.read_cfl_magnitude!(src: args.src, context: context)
+        if v_sign == 1 {
+            this.lossy.cfl_cdfs.alpha_v = (0 as base.i32) - alpha
+        } else {
+            this.lossy.cfl_cdfs.alpha_v = alpha
+        }
+    }
+    if this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri struct chroma_from_luma?() + (
+    ac_q3 : array[1024] base.i16,
+    samples : color_samples,
+)
+
+// luma_width and luma_height describe the reconstructed extent from origin.
+// Extend the last downsampled row or column if the chroma transform is larger.
+pri func chroma_from_luma.prepare!(luma: roslice base.u8, origin: base.u64,
+        stride: base.u32[..= 65536], width: base.u32[..= 32], height: base.u32[..= 32],
+        luma_width: base.u32[..= 64], luma_height: base.u32[..= 64]) base.status {
+    var status : base.status
+    status = this.prepare_depth!(luma: args.luma, origin: args.origin, stride: args.stride,
+            width: args.width, height: args.height, luma_width: args.luma_width,
+            luma_height: args.luma_height, byte_shift: 0, sub_x: 1, sub_y: 1)
+    return status
+}
+
+pri func chroma_from_luma.prepare_depth!(luma: roslice base.u8, origin: base.u64,
+        stride: base.u32[..= 65536], width: base.u32[..= 32], height: base.u32[..= 32],
+        luma_width: base.u32[..= 64], luma_height: base.u32[..= 64], byte_shift: base.u32[..= 1],
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var x : base.u32[..= 32]
+    var y : base.u32[..= 32]
+    var pairs : base.u32[..= 32]
+    var max_y : base.u32[..= 63]
+    var stride : base.u64[..= 65536]
+    var top : base.u64
+    var bot : base.u64
+    var pos : base.u64
+    var end : base.u64
+    var first : roslice base.u8
+    var second : roslice base.u8
+    var a : base.u32
+    var b : base.u32
+    var sample_count : base.u64
+    // Each 12-bit sample in Q3 is at most 32760. Both it and
+    // its signed deviation from the mean fit in an i16.
+    var sample : base.u32[..= 32760]
+    var mask : base.u32[..= 4095]
+    var saved : base.i64
+    var sum : base.u32
+    var count : base.u32[..= 1024]
+    var rounded : base.u32
+    var avg : base.i32[0 ..= 32760]
+
+    mask = this.samples.high_mask() as base.u32
+    sample_count = args.luma.length() >> args.byte_shift
+    count = args.width * args.height
+    if (count == 0) or (args.sub_y > args.sub_x) or (args.luma_width == 0) or (args.luma_height == 0) or
+            ((args.luma_width & args.sub_x) <> 0) or ((args.luma_height & args.sub_y) <> 0) or
+            (args.luma_width > args.stride) {
+        return "#bad AV1 bitstream"
+    }
+    pairs = args.width.min(no_more_than: args.luma_width >> args.sub_x)
+    max_y = (args.luma_height >> args.sub_y) ~sat- 1
+    stride = args.stride as base.u64
+    while (y < 32) and (y < args.height) {
+        if args.sub_y == 0 {
+            // 4:4:4 uses each luma sample at full resolution. In 4:2:2
+            // average only horizontal pairs. Both values are exact in Q3.
+            pos = args.origin ~sat+ ((y.min(no_more_than: max_y) as base.u64) * stride)
+            end = pos ~sat+ ((pairs << args.sub_x) as base.u64)
+            if end > sample_count {
+                return "#bad AV1 bitstream"
+            }
+            x = 0
+            while (x < 32) and (x < pairs),
+                    inv y < 32, {
+                a = this.samples.read(src: args.luma, position: pos, byte_shift: args.byte_shift) as base.u32
+                pos ~mod+= 1
+                if args.sub_x <> 0 {
+                    b = this.samples.read(src: args.luma, position: pos, byte_shift: args.byte_shift) as base.u32
+                    pos ~mod+= 1
+                    sample = 4 * (a + b)
+                } else {
+                    sample = 8 * a
+                }
+                this.ac_q3[(32 * y) + x] = sample as base.i16
+                sum ~mod+= sample
+                x += 1
+            }
+        } else {
+            // A 2x2 average in Q3 is twice the sum. Validate both source
+            // rows up front, then read one packed pair from each at a time.
+            top = args.origin ~sat+ (((2 * y.min(no_more_than: max_y)) as base.u64) * stride)
+            bot = top ~sat+ stride
+            end = bot ~sat+ ((2 * pairs) as base.u64)
+            if (top > bot) or (bot > end) or (end > sample_count) {
+                return "#bad AV1 bitstream"
+            }
+            top ~mod<<= args.byte_shift
+            bot ~mod<<= args.byte_shift
+            end ~mod<<= args.byte_shift
+            if (top > bot) or (bot > end) or (end > args.luma.length()) or (bot > args.luma.length()) {
+                return "#bad AV1 bitstream"
+            }
+            first = args.luma[top .. bot]
+            second = args.luma[bot .. end]
+            x = 0
+            if args.byte_shift == 0 {
+                while (x < 32) and (first.length() >= 2) and (second.length() >= 2),
+                        inv y < 32, {
+                    a = first.peek_u16le() as base.u32
+                    b = second.peek_u16le() as base.u32
+                    sample = 2 * ((a & 255) + ((a >> 8) & 255) + (b & 255) + ((b >> 8) & 255))
+                    this.ac_q3[(32 * y) + x] = sample as base.i16
+                    sum ~mod+= sample
+                    first = first[2 ..]
+                    second = second[2 ..]
+                    x += 1
+                }
+            } else {
+                while (x < 32) and (first.length() >= 4) and (second.length() >= 4),
+                        inv y < 32, {
+                    a = first.peek_u32le()
+                    b = second.peek_u32le()
+                    sample = 2 * ((a & mask) + ((a >> 16) & mask) + (b & mask) + ((b >> 16) & mask))
+                    this.ac_q3[(32 * y) + x] = sample as base.i16
+                    sum ~mod+= sample
+                    first = first[4 ..]
+                    second = second[4 ..]
+                    x += 1
+                }
+            }
+        }
+        while (x < 32) and (x < args.width),
+                inv y < 32, {
+            this.ac_q3[(32 * y) + x] = sample as base.i16
+            sum ~mod+= sample
+            x += 1
+        }
+        y += 1
+    }
+    rounded = (sum ~sat+ (count >> 1)) / count.max(no_less_than: 1)
+    avg = rounded.min(no_more_than: 32760) as base.i32
+    y = 0
+    while (y < 32) and (y < args.height) {
+        x = 0
+        while (x < 32) and (x < args.width),
+                inv y < 32, {
+            saved = this.ac_q3[(32 * y) + x] as base.i64
+            if saved < 0 {
+                return "#bad AV1 bitstream"
+            }
+            this.ac_q3[(32 * y) + x] = (saved - (avg as base.i64)) as base.i16
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}
+
+pri func chroma_from_luma.sample(x: base.u32[..= 31], y: base.u32[..= 31],
+        dc: base.u8, alpha: base.i32[-16 ..= 16]) base.u8 {
+    return (this.sample_depth(x: args.x, y: args.y, dc: args.dc as base.u16,
+            alpha: args.alpha, byte_shift: 0) & 255) as base.u8
+}
+
+pri func chroma_from_luma.sample_depth(x: base.u32[..= 31], y: base.u32[..= 31],
+        dc: base.u16, alpha: base.i32[-16 ..= 16], byte_shift: base.u32[..= 1]) base.u16 {
+    var scaled : base.i64
+    var adjustment : base.i64[-8192 ..= 8192]
+
+    scaled = (args.alpha as base.i64) * (this.ac_q3[(32 * args.y) + args.x] as base.i64)
+    if scaled < 0 {
+        adjustment = 0 - (((0 - scaled) + 32) / 64)
+    } else {
+        adjustment = (scaled + 32) / 64
+    }
+    return this.samples.add_residual(prediction: args.dc, residual: adjustment as base.i32,
+            byte_shift: args.byte_shift)
+}

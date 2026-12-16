@@ -1,0 +1,406 @@
+// The inverse MDCT, windowing and overlap-add of AAC frames with 960
+// samples (frameLengthFlag 1): N = 960 bins for long windows and 120 for
+// each of the eight short ones (ISO/IEC 14496-3 4.6.11 and 4.6.18, with the
+// 1920- and 240-sample windows).
+//
+// The transform has the structure of the 1024-sample one (synthesis.wuffs):
+// a pre-rotation into N/2 complex values, an N/2-point complex FFT (480 or
+// 60 points) and a post-rotation, in 64-bit block floating point with Q62
+// constants and every product formed exactly in 128 bits and rounded once.
+// The FFT is a decimation in time: N/2 = 15 * 2^t, so the pre-rotation
+// stores value k in block bitreverse_t(k mod 2^t) at position k >> t; each
+// block of 15 gets a 15-point DFT, and t radix-2 stages combine the blocks.
+// The 15-point DFT pairs inputs m and 15 - m and outputs r and 15 - r, and
+// accumulates each output's products exactly in 128 bits before one
+// rounding. Its constants carry a factor 16/15, so the transform output is
+// 1024 (long) or 128 (short) times the IMDCT output, as for 1024-sample
+// frames, and windowing divides by a power of two. Inputs to the 15-point
+// DFT are halved, with rounding, until all magnitudes are below 2^57, so its
+// outputs stay below 15 * (16/15) * 2^57.5 = 2^61.5.
+
+// Halve every FFT value, with rounding, until all magnitudes are below
+// 2^limit.
+pri func long_synthesis.normalize_below!(n4: base.u32, limit: base.u32[..= 62]) {
+    var peak   : base.u64
+    var k      : base.u32
+    var length : base.u32
+    var count  : base.u32
+    var half   : base.u64
+
+    while (k < args.n4) and (k < 512) {
+        peak |= this.wide.magnitude(v: this.re[k]) | this.wide.magnitude(v: this.im[k])
+        k += 1
+    }
+    length = this.wide.bit_length(v: peak)
+    if length > args.limit {
+        count = (length ~mod- args.limit) & 7
+        half = (1 as base.u64) ~mod<< ((count ~mod- 1) & 7)
+        this.fraction_bits ~mod-= count
+        k = 0
+        while (k < args.n4) and (k < 512) {
+            this.re[k] = this.util.sign_extend_rshift_u64(a: this.re[k] ~mod+ half, n: count & 7)
+            this.im[k] = this.util.sign_extend_rshift_u64(a: this.im[k] ~mod+ half, n: count & 7)
+            k += 1
+        }
+    }
+}
+
+// Add the exact product a * b to 128-bit accumulator slot.
+pri func long_synthesis.accumulate!(slot: base.u32[..= 3], a: base.u64, b: base.u64) {
+    var lo : base.u64
+
+    this.wide.mul!(a: args.a, b: args.b)
+    lo = this.acc_lo[args.slot] ~mod+ this.wide.lo
+    this.acc_hi[args.slot] = this.acc_hi[args.slot] ~mod+ this.wide.hi
+    if lo < this.wide.lo {
+        this.acc_hi[args.slot] ~mod+= 1
+    }
+    this.acc_lo[args.slot] = lo
+}
+
+// The signed 128-bit (hi, lo) divided by 2^62 and rounded to nearest, ties
+// toward positive infinity. The caller guarantees that it fits in 64 bits.
+pri func long_synthesis.round_q62(hi: base.u64, lo: base.u64) base.u64 {
+    var sum : base.u64
+    var h   : base.u64
+
+    h = args.hi
+    sum = args.lo ~mod+ 0x2000_0000_0000_0000
+    if sum < args.lo {
+        h ~mod+= 1
+    }
+    return (sum >> 62) | (h ~mod<< 2)
+}
+
+// The sum (negate false) or difference (negate true) of accumulator slots
+// a and b, rounded from Q62 to an integer.
+pri func long_synthesis.combine(a: base.u32[..= 3], b: base.u32[..= 3], negate: base.bool) base.u64 {
+    var hi : base.u64
+    var lo : base.u64
+
+    if args.negate {
+        lo = this.acc_lo[args.a] ~mod- this.acc_lo[args.b]
+        hi = this.acc_hi[args.a] ~mod- this.acc_hi[args.b]
+        if this.acc_lo[args.a] < this.acc_lo[args.b] {
+            hi ~mod-= 1
+        }
+    } else {
+        lo = this.acc_lo[args.a] ~mod+ this.acc_lo[args.b]
+        hi = this.acc_hi[args.a] ~mod+ this.acc_hi[args.b]
+        if lo < this.acc_lo[args.b] {
+            hi ~mod+= 1
+        }
+    }
+    return this.round_q62(hi: hi, lo: lo)
+}
+
+// The 15-point DFT, times 16/15, of the complex values at base to base + 14,
+// in place: Y[r] = (16/15) sum_m y[m] exp(2 pi i m r / 15).
+pri func long_synthesis.dft15!(base: base.u32[..= 465]) {
+    var m      : base.u32
+    var r      : base.u32
+    var index  : base.u32
+    var c      : base.u64
+    var s      : base.u64
+    var sum_re : base.u64
+    var sum_im : base.u64
+
+    while m < 15 {
+        this.t_re[m] = this.re[(args.base ~mod+ m) & 511]
+        this.t_im[m] = this.im[(args.base ~mod+ m) & 511]
+        m += 1
+    }
+    // Sums and differences of inputs m and 15 - m: magnitudes below 2^58.
+    sum_re = this.t_re[0]
+    sum_im = this.t_im[0]
+    m = 1
+    while m < 8 {
+        this.p_re[m] = this.t_re[m] ~mod+ this.t_re[(15 ~mod- m) & 15]
+        this.p_im[m] = this.t_im[m] ~mod+ this.t_im[(15 ~mod- m) & 15]
+        this.d_re[m] = this.t_re[m] ~mod- this.t_re[(15 ~mod- m) & 15]
+        this.d_im[m] = this.t_im[m] ~mod- this.t_im[(15 ~mod- m) & 15]
+        sum_re ~mod+= this.p_re[m]
+        sum_im ~mod+= this.p_im[m]
+        m += 1
+    }
+    this.re[args.base] = this.wide.mul_shift(a: sum_re, b: AAC960_DFT15_COS_Q62[0], shift: 62)
+    this.im[args.base] = this.wide.mul_shift(a: sum_im, b: AAC960_DFT15_COS_Q62[0], shift: 62)
+
+    // Y[r] = A + iB and Y[15 - r] = A - iB, with A = (16/15)(y[0] +
+    // sum_m p[m] cos(2 pi m r / 15)) and B = (16/15) sum_m d[m] sin(...).
+    // Slots: 0 Re A, 1 Im A, 2 Re B, 3 Im B.
+    r = 1
+    while r < 8 {
+        this.acc_hi[0] = 0
+        this.acc_lo[0] = 0
+        this.acc_hi[1] = 0
+        this.acc_lo[1] = 0
+        this.acc_hi[2] = 0
+        this.acc_lo[2] = 0
+        this.acc_hi[3] = 0
+        this.acc_lo[3] = 0
+        this.accumulate!(slot: 0, a: this.t_re[0], b: AAC960_DFT15_COS_Q62[0])
+        this.accumulate!(slot: 1, a: this.t_im[0], b: AAC960_DFT15_COS_Q62[0])
+        index = r
+        m = 1
+        while m < 8 {
+            c = AAC960_DFT15_COS_Q62[index & 15]
+            s = AAC960_DFT15_SIN_Q62[index & 15]
+            this.accumulate!(slot: 0, a: this.p_re[m], b: c)
+            this.accumulate!(slot: 1, a: this.p_im[m], b: c)
+            this.accumulate!(slot: 2, a: this.d_re[m], b: s)
+            this.accumulate!(slot: 3, a: this.d_im[m], b: s)
+            index ~mod+= r
+            if index >= 15 {
+                index ~mod-= 15
+            }
+            m += 1
+        }
+        this.re[(args.base ~mod+ r) & 511] = this.combine(a: 0, b: 3, negate: true)
+        this.im[(args.base ~mod+ r) & 511] = this.combine(a: 1, b: 2, negate: false)
+        this.re[(args.base ~mod+ (15 ~mod- r)) & 511] = this.combine(a: 0, b: 3, negate: false)
+        this.im[(args.base ~mod+ (15 ~mod- r)) & 511] = this.combine(a: 1, b: 2, negate: true)
+        r ~mod+= 1
+    }
+}
+
+// Transform 960 bins (long) or the 120 bins at start (short) into twice as
+// many samples, 1024 or 128 times the standard's IMDCT output.
+pri func long_synthesis.transform_core_960!(long: base.bool, start: base.u32[..= 896], peak: base.u64) {
+    var n2     : base.u32[..= 960]
+    var n4     : base.u32[..= 480]
+    var n8     : base.u32[..= 240]
+    var shift  : base.u32[..= 3]
+    var blocks : base.u32[..= 32]
+    var k      : base.u32
+    var j      : base.u32
+    var e      : base.u32
+    var o      : base.u32
+    var size   : base.u32
+    var half   : base.u32
+    var stride : base.u32
+    var phase  : base.u32
+    var first_shift : base.u32[..= 64]
+    var length : base.u32
+    var a      : base.u64
+    var b      : base.u64
+    var c      : base.u64
+    var s      : base.u64
+    var tr     : base.u64
+    var ti     : base.u64
+    var er     : base.u64
+    var ei     : base.u64
+
+    n2 = 120
+    n4 = 60
+    n8 = 30
+    shift = 3
+    blocks = 4
+    if args.long {
+        n2 = 960
+        n4 = 480
+        n8 = 240
+        shift = 0
+        blocks = 32
+    }
+
+    // Scale the pre-rotation so that its peak magnitude is below 2^60.5.
+    length = this.wide.bit_length(v: args.peak)
+    first_shift = length.min(no_more_than: 62) + 2
+    this.fraction_bits = 98 ~mod- first_shift
+
+    // Pre-rotation, z[k] = (X[N-1-2k] + iX[2k]) w[k], into position k >> t
+    // of block bitreverse_t(k mod 2^t), where blocks = 2^t.
+    k = 0
+    while (k < n4) and (k < 480) {
+        a = this.spectrum[(args.start ~mod+ ((n2 ~mod- 1) ~mod- (2 * k))) & 1023]
+        b = this.spectrum[(args.start ~mod+ (2 * k)) & 1023]
+        if args.long {
+            c = AAC960_IMDCT_LONG_COS_Q62[k]
+            s = AAC960_IMDCT_LONG_SIN_Q62[k]
+        } else {
+            c = AAC960_IMDCT_SHORT_COS_Q62[k & 63]
+            s = AAC960_IMDCT_SHORT_SIN_Q62[k & 63]
+        }
+        j = (15 * ((AAC960_BIT_REVERSE_32[k & ((blocks ~mod- 1) & 31)] as base.u32) >> shift)) ~mod+
+                (k >> (5 - shift))
+        this.re[j & 511] = this.wide.mul_shift(a: a, b: c, shift: first_shift) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: first_shift)
+        this.im[j & 511] = this.wide.mul_shift(a: a, b: s, shift: first_shift) ~mod+
+                this.wide.mul_shift(a: b, b: c, shift: first_shift)
+        k += 1
+    }
+
+    // The 15-point DFTs.
+    this.normalize_below!(n4: n4, limit: 57)
+    k = 0
+    while (k < blocks) and (k < 32) {
+        this.dft15!(base: 15 * k)
+        k += 1
+    }
+
+    // Radix-2 stages from size 30. Twiddle exp(2 pi i j / size) is entry
+    // j * 480 / size of the twiddle table, with the sine 360 entries on.
+    size = 30
+    stride = 16
+    while (size <= n4) and (stride > 0) {
+        this.normalize_below!(n4: n4, limit: 61)
+        half = size >> 1
+        j = 0
+        while (j < half) and (j < 240) {
+            phase = (j ~mod* stride) & 511
+            c = AAC960_TWIDDLE_COS_Q62[phase]
+            phase ~mod+= 360
+            if phase >= 480 {
+                phase ~mod-= 480
+            }
+            s = AAC960_TWIDDLE_COS_Q62[phase & 511]
+            e = j
+            while (e < n4) and (e < 480) {
+                o = (e ~mod+ half) & 511
+                a = this.re[o]
+                b = this.im[o]
+                tr = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                        this.wide.mul_shift(a: b, b: s, shift: 62)
+                ti = this.wide.mul_shift(a: a, b: s, shift: 62) ~mod+
+                        this.wide.mul_shift(a: b, b: c, shift: 62)
+                er = this.re[e]
+                ei = this.im[e]
+                this.re[e] = er ~mod+ tr
+                this.im[e] = ei ~mod+ ti
+                this.re[o] = er ~mod- tr
+                this.im[o] = ei ~mod- ti
+                e ~mod+= size
+            }
+            j ~mod+= 1
+        }
+        size ~mod<<= 1
+        stride >>= 1
+    }
+    this.normalize_below!(n4: n4, limit: 61)
+
+    // Post-rotation by the negated twiddles writes the middle half, then the
+    // IMDCT symmetries supply the outer quarters.
+    k = 0
+    while (k < n8) and (k < 240) {
+        j = ((n8 ~mod- 1) ~mod- k) & 255
+        if args.long {
+            c = AAC960_IMDCT_LONG_COS_Q62[j]
+            s = AAC960_IMDCT_LONG_SIN_Q62[j]
+        } else {
+            c = AAC960_IMDCT_SHORT_COS_Q62[j & 63]
+            s = AAC960_IMDCT_SHORT_SIN_Q62[j & 63]
+        }
+        a = this.re[j]
+        b = this.im[j]
+        this.samples[(n4 ~mod+ (2 * j)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        tr = ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+
+        o = (n8 ~mod+ k) & 511
+        if args.long {
+            c = AAC960_IMDCT_LONG_COS_Q62[o]
+            s = AAC960_IMDCT_LONG_SIN_Q62[o]
+        } else {
+            c = AAC960_IMDCT_SHORT_COS_Q62[o & 63]
+            s = AAC960_IMDCT_SHORT_SIN_Q62[o & 63]
+        }
+        a = this.re[o]
+        b = this.im[o]
+        this.samples[(n4 ~mod+ (2 * o)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * j) + 1)) & 2047] =
+                ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * o) + 1)) & 2047] = tr
+        k += 1
+    }
+    k = 0
+    while (k < n4) and (k < 480) {
+        this.samples[k] = (0 as base.u64) ~mod- this.samples[((n2 ~mod- 1) ~mod- k) & 2047]
+        this.samples[(((2 * n2) ~mod- 1) ~mod- k) & 2047] = this.samples[(n2 ~mod+ k) & 2047]
+        k += 1
+    }
+}
+
+pri func long_synthesis.long_window_960(shape: base.u32, i: base.u32[..= 959]) base.u64 {
+    if args.shape == 1 {
+        return AAC960_LONG_KBD_Q62[args.i]
+    }
+    return AAC960_LONG_SINE_Q62[args.i]
+}
+
+pri func long_synthesis.short_window_960(shape: base.u32, i: base.u32[..= 119]) base.u64 {
+    if args.shape == 1 {
+        return AAC960_SHORT_KBD_Q62[args.i]
+    }
+    return AAC960_SHORT_SINE_Q62[args.i]
+}
+
+// The long, start and stop windows of 1920 samples: block entries 0 to 1919.
+pri func long_synthesis.long_block_960!(sequence: base.u32, shape: base.u32) {
+    var i            : base.u32
+    var left_weight  : base.u64
+    var right_weight : base.u64
+
+    this.transform!(long: true, start: 0)
+    while i < 960 {
+        if args.sequence == 3 {  // LONG_STOP_SEQUENCE
+            left_weight = 0
+            if (i >= 420) and (i < 540) {
+                left_weight = this.short_window_960(shape: this.previous_shape, i: i - 420)
+            } else if i >= 540 {
+                left_weight = 0x4000_0000_0000_0000
+            }
+        } else {
+            left_weight = this.long_window_960(shape: this.previous_shape, i: i)
+        }
+        if args.sequence == 1 {  // LONG_START_SEQUENCE
+            right_weight = 0
+            if i < 420 {
+                right_weight = 0x4000_0000_0000_0000
+            } else if (i >= 420) and (i < 540) {
+                right_weight = this.short_window_960(shape: args.shape, i: 539 - i)
+            }
+        } else {
+            right_weight = this.long_window_960(shape: args.shape, i: 959 - i)
+        }
+        this.window_into!(index: i, sample: this.samples[i], weight: left_weight,
+                log_n: 10, accumulate: false)
+        this.window_into!(index: 960 + i, sample: this.samples[960 + i], weight: right_weight,
+                log_n: 10, accumulate: false)
+        i += 1
+    }
+}
+
+// Eight 240-sample short windows from line 420: block entries 0 to 1919.
+pri func long_synthesis.short_blocks_960!(shape: base.u32) {
+    var i          : base.u32
+    var block      : base.u32
+    var start      : base.u32[..= 840]
+    var index      : base.u32[..= 1379]
+    var left_shape : base.u32
+    while i < 2048 {
+        this.block_hi[i] = 0
+        this.block_lo[i] = 0
+        i += 1
+    }
+
+    left_shape = this.previous_shape
+    while block < 8 {
+        start = 120 * block
+        this.transform!(long: false, start: start)
+        i = 0
+        while i < 120 {
+            index = 420 + start + i
+            this.window_into!(index: index, sample: this.samples[i],
+                    weight: this.short_window_960(shape: left_shape, i: i), log_n: 7, accumulate: true)
+            this.window_into!(index: index + 120, sample: this.samples[120 + i],
+                    weight: this.short_window_960(shape: args.shape, i: 119 - i), log_n: 7, accumulate: true)
+            i += 1
+        }
+        left_shape = args.shape
+        block ~mod+= 1
+    }
+}

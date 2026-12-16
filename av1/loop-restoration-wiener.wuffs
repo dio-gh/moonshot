@@ -1,0 +1,243 @@
+// Eight-, ten- and twelve-bit Wiener loop restoration, AV1 §§7.17.1 and 7.17.4–6.
+
+pub status "#short AV1 restoration input"
+pub status "#short AV1 restoration output"
+
+pub struct wiener_filter?(
+    kernel_chosen : base.bool,
+) + (
+    source : restoration_source,
+)
+
+// Restore a rectangle of one unit in one processing stripe. The six taps
+// are ordered from the outer to the inner coefficient of each symmetric
+// filter. Chroma uses zero outer taps. Strides are in bytes.
+//
+// The two source slices describe the same plane before and after CDEF.
+// Both sources must remain available unmodified for all rectangles.
+pub func wiener_filter.rectangle!(deblocked: roslice base.u8, cdef: roslice base.u8,
+        dst: slice base.u8, width: base.u32, height: base.u32, src_stride: base.u32,
+        dst_stride: base.u32, x: base.u32, y: base.u32, rect_width: base.u32,
+        rect_height: base.u32, subsampling_y: base.u32, h0: base.i32, h1: base.i32,
+        h2: base.i32, v0: base.i32, v1: base.i32, v2: base.i32) base.status {
+    var status : base.status
+
+    status = this.rectangle_bit_depth!(deblocked: args.deblocked, cdef: args.cdef, dst: args.dst,
+            width: args.width, height: args.height, src_stride: args.src_stride, dst_stride: args.dst_stride,
+            x: args.x, y: args.y, rect_width: args.rect_width, rect_height: args.rect_height,
+            subsampling_y: args.subsampling_y, bit_depth: 8,
+            h0: args.h0, h1: args.h1, h2: args.h2, v0: args.v0, v1: args.v1, v2: args.v2)
+    return status
+}
+
+// Ten- and twelve-bit planes store one little-endian 16-bit word per sample.
+pub func wiener_filter.rectangle_bit_depth!(deblocked: roslice base.u8, cdef: roslice base.u8,
+        dst: slice base.u8, width: base.u32, height: base.u32, src_stride: base.u32,
+        dst_stride: base.u32, x: base.u32, y: base.u32, rect_width: base.u32,
+        rect_height: base.u32, subsampling_y: base.u32, bit_depth: base.u32,
+        h0: base.i32, h1: base.i32, h2: base.i32, v0: base.i32, v1: base.i32, v2: base.i32) base.status {
+    var h0 : base.u32
+    var h1 : base.u32
+    var h2 : base.u32
+    var v0 : base.u32
+    var v1 : base.u32
+    var v2 : base.u32
+    var stripe_log : base.u32[..= 6]
+    var stripe_offset : base.u32[..= 8]
+    var stripe_origin : base.u32
+    var stripe_top : base.u32
+    var stripe_end : base.u32
+    var max_x : base.u32[..= 65535]
+    var max_y : base.u32[..= 65535]
+    var row_bytes : base.u32[..= 131072]
+    var byte_shift : base.u32[..= 1]
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var h3 : base.u32
+    var v3 : base.u32
+    var size : base.u64
+    var index : base.u64
+
+    if (args.width == 0) or (args.width > 65536) or (args.height == 0) or
+            (args.height > 65536) or (args.rect_width == 0) or
+            (args.rect_width > 64) or (args.rect_height == 0) or (args.rect_height > 64) or
+            (args.rect_width > (args.width ~sat- args.x)) or
+            (args.rect_height > (args.height ~sat- args.y)) or (args.subsampling_y > 1) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    // Validate the taps in their unsigned syntax ranges to check both ends.
+    h0 = this.signed_bits(value: args.h0 as base.i64) ~mod+ 5
+    h1 = this.signed_bits(value: args.h1 as base.i64) ~mod+ 23
+    h2 = this.signed_bits(value: args.h2 as base.i64) ~mod+ 17
+    v0 = this.signed_bits(value: args.v0 as base.i64) ~mod+ 5
+    v1 = this.signed_bits(value: args.v1 as base.i64) ~mod+ 23
+    v2 = this.signed_bits(value: args.v2 as base.i64) ~mod+ 17
+    if (h0 > 15) or (v0 > 15) or (h1 > 31) or (v1 > 31) or (h2 > 63) or (v2 > 63) {
+        return base."#bad argument"
+    }
+    stripe_log = 6 ~sat- args.subsampling_y
+    stripe_offset = (8 as base.u32) >> (args.subsampling_y & 1)
+    stripe_origin = (((args.y.min(no_more_than: 65535) + stripe_offset) >> stripe_log) << stripe_log)
+    stripe_top = stripe_origin ~sat- stripe_offset
+    stripe_end = (stripe_origin ~sat+ ((1 as base.u32) << stripe_log)) ~sat- stripe_offset
+    if args.rect_height > (stripe_end ~sat- args.y) {
+        return base."#bad argument"
+    }
+    max_x = args.width.min(no_more_than: 65536) ~sat- 1
+    max_y = args.height.min(no_more_than: 65536) ~sat- 1
+    width = args.rect_width.min(no_more_than: 64)
+    height = args.rect_height.min(no_more_than: 64)
+    if args.bit_depth > 8 {
+        byte_shift = 1
+    }
+    row_bytes = (max_x + 1) << byte_shift
+    if (args.src_stride < row_bytes) or (args.dst_stride < row_bytes) {
+        return base."#bad argument"
+    }
+    size = ((max_y as base.u64) * (args.src_stride as base.u64)) + (row_bytes as base.u64)
+    if (this.source.deblocked_length(max_y: max_y, stride: args.src_stride, full: size) > args.deblocked.length()) or
+            (size > args.cdef.length()) {
+        return "#short AV1 restoration input"
+    }
+    size = ((max_y as base.u64) * (args.dst_stride as base.u64)) + (row_bytes as base.u64)
+    if size > args.dst.length() {
+        return "#short AV1 restoration output"
+    }
+
+    this.source.twelve = args.bit_depth == 12
+    this.source.gather!(deblocked: args.deblocked, cdef: args.cdef, stride: args.src_stride,
+            x: args.x, y: args.y, width: width, height: height, max_x: max_x, max_y: max_y,
+            stripe_top: stripe_top, stripe_end: stripe_end, byte_shift: byte_shift)
+
+    h0 ~mod-= 5
+    h1 ~mod-= 23
+    h2 ~mod-= 17
+    v0 ~mod-= 5
+    v1 ~mod-= 23
+    v2 ~mod-= 17
+    h3 = 128 ~mod- (2 ~mod* ((h0 ~mod+ h1) ~mod+ h2))
+    v3 = 128 ~mod- (2 ~mod* ((v0 ~mod+ v1) ~mod+ v2))
+    index = ((args.y.min(no_more_than: 65535) as base.u64) * (args.dst_stride as base.u64)) +
+            ((args.x as base.u64) << byte_shift)
+    if index <= args.dst.length() {
+        if not this.kernel_chosen {
+            choose filter = [filter_x86_avx2]
+            this.kernel_chosen = true
+        }
+        this.filter!(dst: args.dst[index ..], stride: args.dst_stride,
+                width: width, height: height, byte_shift: byte_shift,
+                h0: h0, h1: h1, h2: h2, h3: h3, v0: v0, v1: v1, v2: v2, v3: v3)
+    }
+    return ok
+}
+
+pri func wiener_filter.filter!(dst: slice base.u8, stride: base.u32,
+        width: base.u32[..= 64], height: base.u32[..= 64], byte_shift: base.u32[..= 1],
+        h0: base.u32, h1: base.u32, h2: base.u32, h3: base.u32,
+        v0: base.u32, v1: base.u32, v2: base.u32, v3: base.u32),
+        choosy,
+{
+    this.filter_scalar!(dst: args.dst, stride: args.stride, width: args.width,
+            height: args.height, byte_shift: args.byte_shift,
+            h0: args.h0, h1: args.h1, h2: args.h2, h3: args.h3,
+            v0: args.v0, v1: args.v1, v2: args.v2, v3: args.v3)
+}
+
+// Fold symmetric taps before multiplying. The biased intermediate is
+// clipped after rounding and the vertical pass removes that bias.
+pri func wiener_filter.filter_scalar!(dst: slice base.u8, stride: base.u32,
+        width: base.u32[..= 64], height: base.u32[..= 64], byte_shift: base.u32[..= 1],
+        h0: base.u32, h1: base.u32, h2: base.u32, h3: base.u32,
+        v0: base.u32, v1: base.u32, v2: base.u32, v3: base.u32) {
+    var intermediate : array[70] array[64] base.u16
+    var horizontal_bias : base.u32
+    var vertical_bias : base.u32
+    var intermediate_limit : base.u32[..= 32767]
+    var sample_limit : base.u32[..= 4095]
+    var row : base.u32[..= 70]
+    var col : base.u32[..= 64]
+    var index : base.u64
+    var sum : base.u32
+    var rounded : base.u32
+    var sample : base.u32[..= 4095]
+    var round0 : base.u32[..= 5]
+    var round1 : base.u32[..= 11]
+
+    round0 = 3
+    round1 = 11
+
+    horizontal_bias = 16384 + 4
+    vertical_bias = this.signed_bits(value: -262144 + 1024)
+    intermediate_limit = 8191
+    sample_limit = 255
+    if args.byte_shift <> 0 {
+        horizontal_bias = 65536 + 4
+        vertical_bias = this.signed_bits(value: -1048576 + 1024)
+        intermediate_limit = 32767
+        sample_limit = 1023
+        if this.source.twelve {
+            // The extra two bits shifted out horizontally keep the same
+            // intermediate clip limit and vertical bias at 10 and 12 bits.
+            horizontal_bias = 262144 + 16
+            vertical_bias = this.signed_bits(value: -1048576 + 256)
+            sample_limit = 4095
+            round0 = 5
+            round1 = 9
+        }
+    }
+    while (row < 70) and (row < (args.height + 6)) {
+        col = 0
+        while (col < 64) and (col < args.width), inv row < 70, {
+            sum = horizontal_bias ~mod+ (args.h3 ~mod* (this.source.pixels[row][col + 3] as base.u32))
+            sum ~mod+= args.h0 ~mod* ((this.source.pixels[row][col] as base.u32) +
+                    (this.source.pixels[row][col + 6] as base.u32))
+            sum ~mod+= args.h1 ~mod* ((this.source.pixels[row][col + 1] as base.u32) +
+                    (this.source.pixels[row][col + 5] as base.u32))
+            sum ~mod+= args.h2 ~mod* ((this.source.pixels[row][col + 2] as base.u32) +
+                    (this.source.pixels[row][col + 4] as base.u32))
+            rounded = this.nonnegative(sum: sum) >> round0
+            intermediate[row][col] = rounded.min(no_more_than: intermediate_limit) as base.u16
+            col += 1
+        }
+        row += 1
+    }
+
+    row = 0
+    while (row < 64) and (row < args.height) {
+        col = 0
+        while (col < 64) and (col < args.width), inv row < 64, {
+            sum = vertical_bias ~mod+ (args.v3 ~mod* (intermediate[row + 3][col] as base.u32))
+            sum ~mod+= args.v0 ~mod* ((intermediate[row][col] as base.u32) +
+                    (intermediate[row + 6][col] as base.u32))
+            sum ~mod+= args.v1 ~mod* ((intermediate[row + 1][col] as base.u32) +
+                    (intermediate[row + 5][col] as base.u32))
+            sum ~mod+= args.v2 ~mod* ((intermediate[row + 2][col] as base.u32) +
+                    (intermediate[row + 4][col] as base.u32))
+            rounded = this.nonnegative(sum: sum) >> round1
+            sample = rounded.min(no_more_than: sample_limit)
+            index = ((row as base.u64) * (args.stride as base.u64)) + ((col as base.u64) << args.byte_shift)
+            if index < args.dst.length() {
+                args.dst[index] = (sample & 255) as base.u8
+                if (args.byte_shift <> 0) and ((index + 1) < args.dst.length()) {
+                    args.dst[index + 1] = (sample >> 8) as base.u8
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+// Seven products of a 16-bit intermediate and a tap of at most 256 fit in
+// a signed 32-bit accumulator. Keep its bit pattern in an unsigned word.
+pri func wiener_filter.signed_bits(value: base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]) base.u32 {
+    return ((args.value + 0x8000_0000) as base.u32) ^ 0x8000_0000
+}
+
+pri func wiener_filter.nonnegative(sum: base.u32) base.u32 {
+    if (args.sum & 0x8000_0000) <> 0 {
+        return 0
+    }
+    return args.sum
+}

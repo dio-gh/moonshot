@@ -1,0 +1,145 @@
+// The Wiener and self-guided filters both need a three-sample halo. Gather
+// it once per rectangle. Copy the contiguous run in the middle separately
+// from the replicated edges, preserving the little-endian 10/12-bit masks.
+pri struct restoration_source?(
+    halo_log : base.u32[..= 6],
+    twelve : base.bool,
+) + (
+    pixels : array[70] array[70] base.u16,
+)
+
+// With a compact deblocked plane, each interior stripe boundary owns
+// exactly four slots. The last slot may be absent from the source frame
+// and is never read because source_y is clipped to max_y before mapping.
+pri func restoration_source.deblocked_length(max_y: base.u32[..= 65535], stride: base.u32,
+        full: base.u64) base.u64 {
+    var count : base.u32[..= 65543]
+    if this.halo_log == 0 {
+        return args.full
+    }
+    count = (args.max_y + (((1 as base.u32) << this.halo_log) >> 3)) >> this.halo_log
+    return ((count * 4) as base.u64) * (args.stride as base.u64)
+}
+
+pri func restoration_source.halo_row(y: base.u32[..= 65535]) base.u32[..= 65535] {
+    var pos : base.u32
+    if this.halo_log == 0 {
+        return args.y
+    }
+    pos = args.y + (((1 as base.u32) << this.halo_log) >> 3) + 2
+    pos = (((pos >> this.halo_log) ~sat- 1) ~mod<< 2) | (pos & 3)
+    return pos.min(no_more_than: 65535)
+}
+
+pri func restoration_source.gather!(deblocked: roslice base.u8, cdef: roslice base.u8,
+        stride: base.u32, x: base.u32, y: base.u32, width: base.u32[..= 64],
+        height: base.u32[..= 64], max_x: base.u32[..= 65535], max_y: base.u32[..= 65535],
+        stripe_top: base.u32, stripe_end: base.u32, byte_shift: base.u32[..= 1]) {
+    var row : base.u32[..= 70]
+    var col : base.u32[..= 70]
+    var left : base.u32[..= 3]
+    var count : base.u32[..= 70]
+    var start : base.u32[..= 65535]
+    var source_y : base.u32[..= 65535]
+    var position : base.u32
+    var index : base.u64
+    var line : roslice base.u8
+    var sample : base.u16
+    var mask : base.u16[..= 4095]
+    var upper : base.u16[..= 15]
+
+    mask = 1023
+    if this.twelve {
+        mask = 4095
+    }
+    upper = mask >> 8
+
+    position = args.x ~sat- 3
+    start = position.min(no_more_than: args.max_x)
+    left = 3 ~sat- args.x
+    position = (args.max_x + 1) ~sat- start
+    count = position.min(no_more_than: (args.width + 6) ~sat- left)
+    while (row < 70) and (row < (args.height + 6)) {
+        position = (args.y ~sat+ row) ~sat- 3
+        source_y = position.min(no_more_than: args.max_y)
+        line = args.cdef
+        if source_y < args.stripe_top {
+            position = args.stripe_top ~sat- 2
+            source_y = source_y.max(no_less_than: position.min(no_more_than: 65535))
+            source_y = this.halo_row(y: source_y)
+            line = args.deblocked
+        } else if source_y >= args.stripe_end {
+            source_y = source_y.min(no_more_than: args.stripe_end ~sat+ 1)
+            source_y = this.halo_row(y: source_y)
+            line = args.deblocked
+        }
+        index = ((source_y as base.u64) * (args.stride as base.u64)) +
+                ((start as base.u64) << args.byte_shift)
+        if index <= line.length() {
+            line = line[index ..]
+        }
+        col = 0
+        // Most runs are full 64- or 32-sample rows with both halos.
+        // Fixed lengths let Clang combine unaligned little-endian reads.
+        if (left == 0) and (count == 70) and (args.byte_shift == 0) and (line.length() >= 70) {
+            while col < 70, inv row < 70, inv line.length() >= 70, {
+                this.pixels[row][col] = line[col] as base.u16
+                col += 1
+            }
+        } else if (left == 0) and (count == 70) and (args.byte_shift == 1) and (line.length() >= 140) {
+            while col < 70, inv row < 70, inv line.length() >= 140, {
+                assert (2 * col) <= ((2 * col) + 2) via "a <= (a + b): 0 <= b"()
+                this.pixels[row][col] = line[2 * col .. (2 * col) + 2].peek_u16le() & mask
+                col += 1
+            }
+        } else if (left == 0) and (count == 38) and (args.byte_shift == 0) and (line.length() >= 38) {
+            while col < 38, inv row < 70, inv line.length() >= 38, {
+                this.pixels[row][col] = line[col] as base.u16
+                col += 1
+            }
+        } else if (left == 0) and (count == 38) and (args.byte_shift == 1) and (line.length() >= 76) {
+            while col < 38, inv row < 70, inv line.length() >= 76, {
+                assert (2 * col) <= ((2 * col) + 2) via "a <= (a + b): 0 <= b"()
+                this.pixels[row][col] = line[2 * col .. (2 * col) + 2].peek_u16le() & mask
+                col += 1
+            }
+        } else if (args.byte_shift == 0) and (line.length() >= 70) {
+            while (col < 70) and (col < count) and ((col + left) < 70), inv row < 70, inv line.length() >= 70, {
+                this.pixels[row][col + left] = line[col] as base.u16
+                col += 1
+            }
+        } else if (args.byte_shift == 1) and (line.length() >= 140) {
+            while (col < 70) and (col < count) and ((col + left) < 70), inv row < 70, inv line.length() >= 140, {
+                this.pixels[row][col + left] = (line[2 * col] as base.u16) |
+                        (((line[(2 * col) + 1] as base.u16) & upper) << 8)
+                col += 1
+            }
+        } else {
+            // The final rows may end exactly at the visible plane boundary.
+            while (col < 70) and (col < count) and ((col + left) < 70), inv row < 70, {
+                index = (col as base.u64) << args.byte_shift
+                sample = 0
+                if index < line.length() {
+                    sample = line[index] as base.u16
+                }
+                if (args.byte_shift <> 0) and ((index + 1) < line.length()) {
+                    sample |= ((line[index + 1] as base.u16) & upper) << 8
+                }
+                this.pixels[row][col + left] = sample
+                col += 1
+            }
+        }
+        col = 0
+        while (col < 3) and (col < left), inv row < 70, {
+            this.pixels[row][col] = this.pixels[row][left]
+            col += 1
+        }
+        position = count + left
+        col = position.min(no_more_than: 70)
+        while (col < 70) and (col < (args.width + 6)), inv row < 70, {
+            this.pixels[row][col] = this.pixels[row][col ~sat- 1]
+            col += 1
+        }
+        row += 1
+    }
+}

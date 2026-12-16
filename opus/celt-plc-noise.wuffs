@@ -1,0 +1,167 @@
+// Spectral noise concealment and recovery energy for CELT.
+// Based on libopus 1.6.1 celt/celt_decoder.c and celt/bands.c.
+// Copyright (c) 2005-2011 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for attribution and terms.
+
+pri func celt_prefix.remember_background!() {
+    var band     : base.u32
+    var slot     : base.u32[..= 40]
+    var increase : base.u32
+    var left     : base.u32
+    var right    : base.u32
+    increase = this.loss_slots + ((1 as base.u32) << this.duration_index)
+    increase = 16777 * increase.min(no_more_than: 160)
+    while band < 21 {
+        slot = 2 * band
+        if this.is_silence <> 0 {
+            left = CELT_ENERGY_NEG28
+            right = CELT_ENERGY_NEG28
+        } else if (band >= this.start_band) and (band < this.active_band_count()) {
+            left = this.energy.frame[slot]
+            right = left
+            if this.energy_channels == 2 {
+                right = this.energy.frame[slot + 1]
+            }
+        } else {
+            left = this.energy.history[slot]
+            right = this.energy.history[slot + 1]
+            if this.energy_channels == 1 {
+                left = this.energy_max(a: left, b: right)
+                right = left
+            }
+        }
+        this.background_energy[slot] = this.anti_min(a: left,
+                b: this.background_energy[slot] ~mod+ increase)
+        this.background_energy[slot + 1] = this.anti_min(a: right,
+                b: this.background_energy[slot + 1] ~mod+ increase)
+        band += 1
+    }
+    if this.loss_slots == 0 {
+        this.skip_periodic = false
+    }
+    this.loss_slots = 0
+}
+
+pri func celt_prefix.energy_max(a: base.u32, b: base.u32) base.u32 {
+    if (args.a ^ CELT_ENERGY_SIGN) > (args.b ^ CELT_ENERGY_SIGN) {
+        return args.a
+    }
+    return args.b
+}
+
+pri func celt_prefix.repair_prediction!(channels: base.u32) {
+    var band    : base.u32
+    var slot    : base.u32[..= 40]
+    var safety  : base.u32
+    var missing : base.u32
+    if (this.loss_slots == 0) or (this.uses_intra <> 0) {
+        return nothing
+    }
+    missing = (this.loss_slots >> this.duration_index)
+    missing = missing.min(no_more_than: 10)
+    if this.duration_index == 0 {
+        safety = 0x0180_0000
+    } else if this.duration_index == 1 {
+        safety = 0x0080_0000
+    }
+    band = this.start_band
+    while (band < this.active_band_count()) and (band < 21) {
+        slot = 2 * band
+        if args.channels == 1 {
+            this.energy.history[slot] = this.energy_max(a: this.energy.history[slot],
+                    b: this.energy.history[slot + 1])
+        }
+        this.energy.history[slot] = this.repaired_energy(slot: slot, missing: missing) ~mod- safety
+        if args.channels == 1 {
+            this.energy.history[slot + 1] = this.energy.history[slot]
+        } else {
+            this.energy.history[slot + 1] = this.repaired_energy(slot: slot + 1, missing: missing) ~mod- safety
+        }
+        band ~sat+= 1
+    }
+}
+
+pri func celt_prefix.repaired_energy(slot: base.u32[..= 41], missing: base.u32) base.u32 {
+    var energy : base.u32
+    var prev   : base.u32
+    var older  : base.u32
+    var slope  : base.u32
+    energy = this.energy.history[args.slot]
+    prev = CELT_ENERGY_NEG28
+    older = CELT_ENERGY_NEG28
+    if this.anti_history_ready {
+        prev = this.anti_previous[args.slot]
+        older = this.anti_older[args.slot]
+    }
+    if (energy ^ CELT_ENERGY_SIGN) >= (this.energy_max(a: prev, b: older) ^ CELT_ENERGY_SIGN) {
+        return this.anti_min(a: energy, b: this.anti_min(a: prev, b: older))
+    }
+    slope = this.energy_max(a: prev ~mod- energy,
+            b: this.energy.arithmetic.sign_extend_rshift_u32(a: older ~mod- energy, n: 1))
+    slope = this.anti_min(a: slope, b: 0x0200_0000)
+    slope = this.energy_max(a: slope, b: 0)
+    energy ~mod-= ((1 ~mod+ args.missing) ~mod* slope)
+    return this.energy_max(a: 0xEC00_0000, b: energy)
+}
+
+pri func celt_prefix.noise_spectrum!(lm: base.u32[..= 3], channels: base.u32) base.status {
+    var status : base.status
+    if (args.channels < 1) or (args.channels > 2) or this.energy.pending {
+        return base."#bad call sequence"
+    }
+    this.energy.start_band = this.start_band
+    this.energy.end_band = this.active_band_count()
+    this.energy.channels = args.channels
+    this.energy.silent = false
+    status = this.noise_channel!(channel: 0, lm: args.lm, shape: this.shape_left[..] as ptr array[960] base.u32)
+    if not status.is_ok() {
+        return status
+    }
+    if args.channels == 2 {
+        status = this.noise_channel!(channel: 1, lm: args.lm, shape: this.shape_right[..] as ptr array[960] base.u32)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.energy.pending = true
+    this.skip_periodic = true
+    return ok
+}
+
+pri func celt_prefix.noise_channel!(channel: base.u32[..= 1], lm: base.u32[..= 3],
+        shape: ptr array[960] base.u32) base.status {
+    var status : base.status
+    var band   : base.u32
+    var slot   : base.u32[..= 41]
+    var start  : base.u32
+    var end    : base.u32
+    var i      : base.u32
+    var decay  : base.u32
+    var value  : base.u32
+    decay = 0x0080_0000
+    if this.loss_slots == 0 {
+        decay = 0x0180_0000
+    }
+    band = this.energy.start_band
+    while (band < this.energy.end_band) and (band < 21) {
+        slot = (2 * band) + args.channel
+        value = this.energy_max(a: this.background_energy[slot], b: this.energy.history[slot] ~mod- decay)
+        this.energy.history[slot] = value
+        this.energy.frame[slot] = value
+        start = (CELT_BAND_EDGES[band] as base.u32) << args.lm
+        end = (CELT_BAND_EDGES[band + 1] as base.u32) << args.lm
+        i = start
+        while (i < end) and (i < 960) {
+            this.shape_previous_range = (1_664525 ~mod* this.shape_previous_range) ~mod+ 1013_904223
+            args.shape[i] = this.energy.arithmetic.sign_extend_rshift_u32(a: this.shape_previous_range, n: 20) ~mod<< 10
+            i += 1
+        }
+        status = this.shape_pvq.renormalize!(coefficients: args.shape, start: start, length: end ~sat- start,
+                gain_q31: CELT_SHAPE_UNITY)
+        if not status.is_ok() {
+            return status
+        }
+        band ~sat+= 1
+    }
+    return ok
+}

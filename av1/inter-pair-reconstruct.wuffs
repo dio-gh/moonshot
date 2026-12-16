@@ -1,0 +1,288 @@
+// Scratch planes are reused across Y, U and V. A luma mask persists until
+// both chroma planes have been blended.
+pri struct inter_pair_reconstruction?(
+    integer_configured : base.bool,
+) + (
+    first : array[32768] base.u8,
+    second : array[32768] base.u8,
+    mask : array[16384] base.u8,
+)
+
+pri func inter_pair_reconstruction.absolute_distance(value: base.i32) base.u32 {
+    var value : base.i64
+    value = args.value as base.i64
+    if value < 0 {
+        return (-value) as base.u32
+    }
+    return value as base.u32
+}
+
+pri func tile_decoder.predict_inter_pair!(references: roslice base.u8, work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], w: base.u32[..= 5], h: base.u32[..= 5],
+        ref: base.u32[1 ..= 7], ref2: base.u32[1 ..= 7], row: base.i32, col: base.i32,
+        row2: base.i32, col2: base.i32, filter_x: base.u32[..= 3], filter_y: base.u32[..= 3]) base.status {
+    var status : base.status
+    var plane : base.u32[..= 3]
+    var planes : base.u32[..= 3]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var x : base.u32
+    var y : base.u32
+    var bw : base.u32[..= 128]
+    var bh : base.u32[..= 128]
+    var width : base.u32[..= 128]
+    var height : base.u32[..= 128]
+    var blend_width : base.u32[..= 128]
+    var blend_height : base.u32[..= 128]
+    var ref_width : base.u32
+    var ref_height : base.u32
+    var ref_width2 : base.u32
+    var ref_height2 : base.u32
+    var scaled0 : base.bool
+    var scaled1 : base.bool
+    var src_x : base.i64
+    var src_y : base.i64
+    var src_x2 : base.i64
+    var src_y2 : base.i64
+    var source : base.u64
+    var source2 : base.u64
+    var source_end : base.u64
+    var source_end2 : base.u64
+    var src_size : base.u64
+    var target : base.u64
+    var plane_origin : base.u64
+    var stride : base.u32
+    var shift : base.u32[..= 1]
+    var mv_scale_x : base.u32[..= 2]
+    var mv_scale_y : base.u32[..= 2]
+    var weight : base.u32[..= 64]
+    var mask : roslice base.u8
+    var blend : base.u32[..= 3]
+    var constant : base.bool
+    var fused : base.bool
+
+    source = this.general_inter.refs[args.ref - 1]
+    source2 = this.general_inter.refs[args.ref2 - 1]
+    shift = this.lossy.byte_shift
+    bw = (4 as base.u32) << args.w
+    bh = (4 as base.u32) << args.h
+    blend = this.inter_block.compound_type
+    weight = 32
+    if blend == INTER_COMPOUND_DISTANCE {
+        weight = this.general_inter.predictor.compound_distance_weight(
+                dist0: this.general_inter.pair_reconstruction.absolute_distance(
+                        value: this.general_inter.current_to_ref[args.ref - 1]),
+                dist1: this.general_inter.pair_reconstruction.absolute_distance(
+                        value: this.general_inter.current_to_ref[args.ref2 - 1]))
+    } else if blend == INTER_COMPOUND_WEDGE {
+        status = this.general_inter.predictor.compound_wedge_mask!(
+                mask: this.general_inter.pair_reconstruction.mask[..], mask_stride: bw,
+                w: args.w, h: args.h, index: this.inter_block.wedge_index, sign: this.inter_block.mask_sign)
+        if not status.is_ok() {
+            return status
+        }
+        mask = this.general_inter.pair_reconstruction.mask[..]
+    }
+
+    // Integer translational predictions with constant weights can be
+    // blended directly. Both references must be free of active warps.
+    scaled0 = (this.general_inter.scaled_refs & ((1 as base.u32) << args.ref)) <> 0
+    scaled1 = (this.general_inter.scaled_refs & ((1 as base.u32) << args.ref2)) <> 0
+    constant = (not scaled0) and (not scaled1) and
+            (blend <= INTER_COMPOUND_DISTANCE) and (this.general_inter.force_integer or
+            ((this.general_inter.warp_refs & (((1 as base.u32) << args.ref) |
+                    ((1 as base.u32) << args.ref2))) == 0))
+
+    planes = this.color_plane_count()
+    while (plane < 3) and (plane < planes) {
+        ref_width = (this.general_inter.frame_width + sub_x) >> sub_x
+        ref_height = (this.general_inter.frame_height + sub_y) >> sub_y
+        ref_width2 = ref_width
+        ref_height2 = ref_height
+        if scaled0 {
+            ref_width = (this.general_inter.scaled_widths[args.ref - 1] ~sat+ sub_x) >> sub_x
+            ref_height = (this.general_inter.scaled_heights[args.ref - 1] ~sat+ sub_y) >> sub_y
+        }
+        if scaled1 {
+            ref_width2 = (this.general_inter.scaled_widths[args.ref2 - 1] ~sat+ sub_x) >> sub_x
+            ref_height2 = (this.general_inter.scaled_heights[args.ref2 - 1] ~sat+ sub_y) >> sub_y
+        }
+        x = ((this.lossy.tile_col ~sat+ args.x) ~mod<< 2) >> sub_x
+        y = ((this.lossy.tile_row ~sat+ args.y) ~mod<< 2) >> sub_y
+        width = bw >> sub_x
+        height = bh >> sub_y
+        // Keep the coded dimensions for interpolation kernels and masks.
+        // Clip the final write at the padded frame or tile edge.
+        blend_width = width.min(no_more_than: (this.cols ~sat- args.x) ~mod<< (2 ~sat- sub_x))
+        blend_height = height.min(no_more_than: (this.rows ~sat- args.y) ~mod<< (2 ~sat- sub_y))
+        stride = this.lossy.work_stride >> sub_x
+        mv_scale_x = (2 as base.u32) >> sub_x
+        mv_scale_y = (2 as base.u32) >> sub_y
+        src_x = ((x as base.i64) * 16) + ((args.col as base.i64) * (mv_scale_x as base.i64))
+        src_y = ((y as base.i64) * 16) + ((args.row as base.i64) * (mv_scale_y as base.i64))
+        src_x2 = ((x as base.i64) * 16) + ((args.col2 as base.i64) * (mv_scale_x as base.i64))
+        src_y2 = ((y as base.i64) * 16) + ((args.row2 as base.i64) * (mv_scale_y as base.i64))
+        if (src_x < -0x20_0000) or (src_x > 0x20_0000) or (src_y < -0x20_0000) or (src_y > 0x20_0000) or
+                (src_x2 < -0x20_0000) or (src_x2 > 0x20_0000) or (src_y2 < -0x20_0000) or (src_y2 > 0x20_0000) {
+            return "#bad AV1 bitstream"
+        }
+        src_size = ((ref_width as base.u64) * (ref_height as base.u64)) ~mod<< shift
+        source_end = source ~sat+ src_size
+        source_end2 = source2 ~sat+ (((ref_width2 as base.u64) * (ref_height2 as base.u64)) ~mod<< shift)
+        target = (plane_origin ~sat+ (((y as base.u64) * (stride as base.u64)) ~sat+ (x as base.u64))) ~mod<< shift
+        if (source > source_end) or (source_end > args.references.length()) or
+                (source2 > source_end2) or (source_end2 > args.references.length()) or
+                (target > args.work.length()) {
+            return base."#bad argument"
+        }
+        fused = false
+        if constant and (blend_width >= 8) and (((blend_width << shift) & 15) == 0) and
+                (blend_height <> 0) and (src_x >= 0) and (src_y >= 0) and
+                (src_x2 >= 0) and (src_y2 >= 0) {
+            if ((((src_x as base.u32) | (src_y as base.u32) | (src_x2 as base.u32) |
+                    (src_y2 as base.u32)) & 15) == 0) {
+                fused = this.general_inter.pair_reconstruction.try_integer!(
+                        src0: args.references[source .. source_end], src1: args.references[source2 .. source_end2],
+                        src_width: ref_width, src_height: ref_height,
+                        x0: (src_x as base.u32) >> 4, y0: (src_y as base.u32) >> 4,
+                        x1: (src_x2 as base.u32) >> 4, y1: (src_y2 as base.u32) >> 4,
+                        dst: args.work[target ..], dst_stride: stride ~mod<< shift,
+                        width: blend_width, height: blend_height, shift: shift, weight: weight,
+                        twelve: this.lossy.twelve)
+            }
+        }
+        if not fused {
+            status = this.predict_inter_pair_plane!(src: args.references[source .. source_end],
+                    src_width: ref_width, src_height: ref_height, src_x_q4: src_x as base.i32, src_y_q4: src_y as base.i32,
+                    dst: this.general_inter.pair_reconstruction.first[..], x: x, y: y, width: width, height: height,
+                    filter_x: args.filter_x, filter_y: args.filter_y, ref: args.ref, sub_x: sub_x, sub_y: sub_y)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.predict_inter_pair_plane!(src: args.references[source2 .. source_end2],
+                    src_width: ref_width2, src_height: ref_height2, src_x_q4: src_x2 as base.i32, src_y_q4: src_y2 as base.i32,
+                    dst: this.general_inter.pair_reconstruction.second[..], x: x, y: y, width: width, height: height,
+                    filter_x: args.filter_x, filter_y: args.filter_y, ref: args.ref2, sub_x: sub_x, sub_y: sub_y)
+            if not status.is_ok() {
+                return status
+            }
+            if (plane == 0) and (blend == INTER_COMPOUND_DIFFERENCE) {
+                status = this.general_inter.predictor.compound_difference_mask!(
+                        src0: this.general_inter.pair_reconstruction.first[..], stride0: width * 2,
+                        src1: this.general_inter.pair_reconstruction.second[..], stride1: width * 2,
+                        mask: this.general_inter.pair_reconstruction.mask[..], mask_stride: bw,
+                        width: width, height: height, bit_depth: this.lossy.bit_depth(),
+                        invert: this.inter_block.mask_sign)
+                if not status.is_ok() {
+                    return status
+                }
+                mask = this.general_inter.pair_reconstruction.mask[..]
+            }
+            status = this.general_inter.predictor.blend_compound!(
+                    src0: this.general_inter.pair_reconstruction.first[..], stride0: width * 2,
+                    src1: this.general_inter.pair_reconstruction.second[..], stride1: width * 2,
+                    dst: args.work[target ..], dst_stride: stride ~mod<< shift,
+                    width: blend_width, height: blend_height, bit_depth: this.lossy.bit_depth(),
+                    weight0: weight, mask: mask, mask_stride: bw, sub_x: sub_x, sub_y: sub_y)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if plane == 0 {
+            plane_origin = this.lossy.luma_work_size
+        } else {
+            plane_origin ~sat+= this.lossy.luma_work_size >> (this.lossy.sub_x + this.lossy.sub_y)
+        }
+        source = source_end
+        source2 = source_end2
+        sub_x = this.lossy.sub_x
+        sub_y = this.lossy.sub_y
+        plane += 1
+    }
+    return ok
+}
+
+pri func tile_decoder.predict_inter_pair_plane!(src: roslice base.u8, src_width: base.u32,
+        src_height: base.u32, src_x_q4: base.i32, src_y_q4: base.i32, dst: slice base.u8,
+        x: base.u32, y: base.u32, width: base.u32[..= 128], height: base.u32[..= 128],
+        filter_x: base.u32[..= 3], filter_y: base.u32[..= 3], ref: base.u32[1 ..= 7],
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var status : base.status
+    var warp : base.bool
+    var stride : base.u32
+    stride = args.src_width ~mod<< this.lossy.byte_shift
+
+    if (args.width >= 8) and (args.height >= 8) and (not this.general_inter.force_integer) and
+            ((this.general_inter.warp_refs & ((1 as base.u32) << args.ref)) <> 0) {
+        warp = this.general_inter.warper.prepare!(
+                matrix: this.general_inter.global_matrix[args.ref - 1][..] as ptr array[6] base.i32)
+    }
+    if warp {
+        status = this.general_inter.warper.predict!(
+                matrix: this.general_inter.global_matrix[args.ref - 1][..] as ptr array[6] base.i32,
+                src: args.src, src_width: args.src_width, src_height: args.src_height, src_stride: stride,
+                dst: args.dst, dst_stride: args.width * 2, x: args.x, y: args.y, width: args.width, height: args.height,
+                subsampling_x: args.sub_x, subsampling_y: args.sub_y, bit_depth: this.lossy.bit_depth(), compound: true)
+    } else {
+        if this.general_inter.scaled_refs <> 0 {
+            this.general_inter.select_scale!(ref: args.ref)
+        }
+        status = this.general_inter.predictor.predict_compound!(src: args.src,
+                src_width: args.src_width, src_height: args.src_height, src_stride: stride,
+                src_x_q4: args.src_x_q4, src_y_q4: args.src_y_q4,
+                dst: args.dst, dst_stride: args.width * 2, width: args.width, height: args.height,
+                filter_x: args.filter_x, filter_y: args.filter_y, bit_depth: this.lossy.bit_depth())
+    }
+    return status
+}
+
+// Both inputs are tightly packed planes. Restrict direct reads to the two
+// visible rectangles. Border replication still uses the normal predictor.
+pri func inter_pair_reconstruction.try_integer!(src0: roslice base.u8, src1: roslice base.u8,
+        src_width: base.u32, src_height: base.u32,
+        x0: base.u32[..= 131072], y0: base.u32[..= 131072],
+        x1: base.u32[..= 131072], y1: base.u32[..= 131072],
+        dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32[..= 128], height: base.u32[..= 128],
+        shift: base.u32[..= 1], weight: base.u32[..= 64], twelve: base.bool) base.bool {
+    var stride : base.u32[..= 131072]
+    var row_bytes : base.u32[..= 256]
+    var required : base.u64
+    var offset0 : base.u64
+    var offset1 : base.u64
+    var done : base.bool
+
+    row_bytes = args.width << args.shift
+    required = (((args.height ~sat- 1) as base.u64) * (args.dst_stride as base.u64)) +
+            (row_bytes as base.u64)
+    if (args.src_width > 65536) or (args.src_height > 65536) or
+            ((args.x0 + args.width) > args.src_width) or ((args.x1 + args.width) > args.src_width) or
+            ((args.y0 + args.height) > args.src_height) or ((args.y1 + args.height) > args.src_height) or
+            (row_bytes > args.dst_stride) or (required > args.dst.length()) {
+        return false
+    }
+    stride = args.src_width << args.shift
+    offset0 = ((args.y0 as base.u64) * (stride as base.u64)) + ((args.x0 << args.shift) as base.u64)
+    offset1 = ((args.y1 as base.u64) * (stride as base.u64)) + ((args.x1 << args.shift) as base.u64)
+    if (offset0 > args.src0.length()) or (offset1 > args.src1.length()) {
+        return false
+    }
+    if not this.integer_configured {
+        choose blend_integer = [blend_integer_x86_sse42, blend_integer]
+        this.integer_configured = true
+    }
+    done = this.blend_integer!(src0: args.src0[offset0 ..], src1: args.src1[offset1 ..],
+            src_stride: stride, dst: args.dst, dst_stride: args.dst_stride,
+            row_bytes: row_bytes, height: args.height, shift: args.shift, weight: args.weight,
+            twelve: args.twelve)
+    return done
+}
+
+pri func inter_pair_reconstruction.blend_integer!(src0: roslice base.u8, src1: roslice base.u8,
+        src_stride: base.u32[..= 131072], dst: slice base.u8, dst_stride: base.u32,
+        row_bytes: base.u32[..= 256], height: base.u32[..= 128],
+        shift: base.u32[..= 1], weight: base.u32[..= 64], twelve: base.bool) base.bool,
+        choosy,
+{
+    return false
+}

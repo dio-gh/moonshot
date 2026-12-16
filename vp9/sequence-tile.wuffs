@@ -1,0 +1,490 @@
+// Profile 0 inter tile syntax. VP9 draft v0.7 §§6.4 and 9.3.
+
+pub status "#unsupported inter picture layout"
+pub status "#unsupported inter tile syntax"
+pub status "#unsupported inter motion candidates"
+pub status "#invalid inter motion vector"
+
+pri const VP9_INTER_Y_MODE_GROUP   : roarray[13] base.u32[..= 3] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+pri const VP9_MODE_COUNTER_CONTEXT : roarray[19] base.u32[..= 6] = [2, 3, 4, 1, 3, 2, 0, 2, 2, 5, 5, 2, 5, 2, 2, 2, 2, 2, 6]
+
+// Configure one inter picture with same-size reference pictures. The caller
+// retains the named reference slots across pictures.
+pub func lossy_decoder.decode_inter_config!(src: roslice base.u8, ref_width: base.u32, ref_height: base.u32) base.status {
+    var status : base.status
+    status = this.header.decode_inter!(src: args.src, ref_width: args.ref_width, ref_height: args.ref_height)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.header.intra_only == 0) and (this.header.inter_frame() == 0) {
+        return "#unsupported inter picture layout"
+    }
+    status = this.configure_picture!(input_len: args.src.length())
+    if not status.is_ok() {
+        return status
+    }
+    if this.header.intra_only == 0 {
+        status = this.configure_reference_scaling!()
+    }
+    return status
+}
+
+// Before decode_inter_config, give the size of each of the eight reference
+// slots that holds a picture.
+pub func lossy_decoder.set_slot_size!(slot: base.u32, width: base.u32, height: base.u32) {
+    this.header.set_slot_size!(slot: args.slot, width: args.width, height: args.height)
+}
+
+// After decode_inter_config: a hidden intra-only picture, which uses no
+// reference and refreshes inter_refresh_flags. The caller may pass a zero
+// reference size before the first keyframe.
+pub func lossy_decoder.intra_only_frame() base.u32 {
+    return this.header.intra_only
+}
+
+pub func lossy_decoder.inter_reference_slot(index: base.u32) base.u32 {
+    return this.header.ref_frame_idx(index: args.index)
+}
+
+pub func lossy_decoder.inter_refresh_flags() base.u32 {
+    return this.header.refresh_frame_flags()
+}
+
+// The three references may alias each other. Each must be disjoint from the
+// destination and work buffer. Keep the work buffer across inter pictures.
+pub func lossy_decoder.decode_inter_frame!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    if (this.header.inter_frame() == 0) or (this.coded_width == 0) or (this.coded_height == 0) {
+        return base."#bad argument"
+    }
+    status = this.decode_inter_config!(src: args.src, ref_width: this.coded_width, ref_height: this.coded_height)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.decode_prepared_frame!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+            dst: args.dst, workbuf: args.workbuf)
+    return status
+}
+
+pri func lossy_decoder.decode_inter_block!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, map: slice base.u8,
+        commands: nptr array[8192] base.u32) base.status {
+    var max_tx        : base.u32[..= 3]
+    var mode_context  : base.u32
+    var motion        : base.u32[..= 3]
+    var filter        : base.u32[..= 3]
+    var status        : base.status
+    var above         : base.u32
+    var left          : base.u32
+    var have_above    : base.bool
+    var have_left     : base.bool
+    var above_intra   : base.bool
+    var left_intra    : base.bool
+    var intra_context : base.u32[..= 3]
+    var cell          : base.u64
+    var seg_ref       : base.u32[..= 4]
+
+    have_above = this.mi_row > 0
+    have_left = this.mi_col > this.tile_left
+    above = 16
+    left = 16
+    if have_above {
+        cell = ((((this.mi_row ~sat- 1) as base.u64) * (this.mi_cols as base.u64)) + (this.mi_col as base.u64))
+        above = this.motion_ref_labels(map: args.map, cell: cell) & 15
+        above_intra = (above & 3) == 0
+    }
+    if have_left {
+        cell = (((this.mi_row as base.u64) * (this.mi_cols as base.u64)) + ((this.mi_col ~sat- 1) as base.u64))
+        left = this.motion_ref_labels(map: args.map, cell: cell) & 15
+        left_intra = (left & 3) == 0
+    }
+    if above_intra and left_intra {
+        intra_context = 3
+    } else if above_intra or left_intra {
+        intra_context = 2
+        if have_above and have_left {
+            intra_context = 1
+        }
+    }
+    seg_ref = this.header.segment_reference(segment: this.segment_id)
+    if seg_ref < 4 {
+        this.inter_block = 0
+        if seg_ref <> 0 {
+            this.inter_block = 1
+        }
+    } else {
+        this.inter_block = this.tile.read!(src: args.src, probability: this.header.is_inter_probability(context: intra_context))
+        this.header.count_is_inter!(context: intra_context, bit: this.inter_block)
+    }
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+    max_tx = VP9_BLOCK_MAX_TX[this.block_size]
+    this.tx_size = max_tx
+    if (this.skip == 0) or (this.inter_block == 0) {
+        this.tx_size = this.read_tx_size!(src: args.src, max_tx: max_tx)
+    } else if this.header.tx_mode() < max_tx {
+        this.tx_size = this.header.tx_mode() & 3
+    }
+
+    if this.inter_block == 0 {
+        this.read_inter_intra_modes!(src: args.src)
+        if this.tile.failed() <> 0 {
+            return "#invalid lossy tile"
+        }
+        status = this.decode_block_pixels!(src: args.src, dst: args.dst, commands: args.commands, filter: 0)
+        if not status.is_ok() {
+            return status
+        }
+        this.update_block_contexts!()
+        status = this.record_inter_mode!(map: args.map, mode: 0, filter: 3)
+        return status
+    }
+
+    if seg_ref < 4 {
+        this.primary_ref = seg_ref & 3
+        this.secondary_ref = 0
+    } else {
+        this.read_block_references!(src: args.src, above: above, left: left)
+    }
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+
+    mode_context = this.inter_mode_context(map: args.map)
+    if this.header.segment_skip(segment: this.segment_id) {
+        // libvpx: the skip feature implies ZEROMV and forbids sub-8x8 blocks.
+        if this.block_size < 3 {
+            return "#invalid lossy tile"
+        }
+    } else if this.block_size >= 3 {
+        motion = this.read_inter_motion_mode!(src: args.src, context: mode_context)
+    }
+    filter = this.read_inter_filter!(src: args.src, map: args.map)
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+    status = this.parse_inter_motion!(src: args.src, map: args.map, context: mode_context,
+            full_block_mode: motion)
+    if not status.is_ok() {
+        return status
+    }
+    if args.commands == nullptr {
+        status = this.predict_inter_motion!(reference: args.reference, golden: args.golden, altref: args.altref,
+                dst: args.dst, filter: filter)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.residual_nonzero = 0
+    status = this.decode_block_pixels!(src: args.src, dst: args.dst, commands: args.commands, filter: filter)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.block_size >= 3) and (this.residual_nonzero == 0) {
+        this.skip = 1
+    }
+    this.update_block_contexts!()
+    status = this.record_inter_mode!(map: args.map, mode: this.inter_motion_mode, filter: filter)
+    return status
+}
+
+pri func lossy_decoder.parse_inter_motion!(src: roslice base.u8, map: roslice base.u8,
+        context: base.u32, full_block_mode: base.u32[..= 3]) base.status {
+    var status  : base.status
+    var i       : base.u32
+    var motion  : base.u32[..= 3]
+
+    motion = args.full_block_mode
+    if this.block_size >= 3 {
+        status = this.read_motion_pair!(src: args.src, map: args.map, mode: motion, sub: 3, split: false)
+        if not status.is_ok() {
+            return status
+        }
+        while i < 3 {
+            this.block_mvs[i] = this.block_mvs[3]
+            this.block_mvs2[i] = this.block_mvs2[3]
+            i += 1
+        }
+    } else {
+        while i < 4 {
+            if (this.block_size == 1) and (i >= 2) {
+                this.block_mvs[i] = this.block_mvs[i & 1]
+                this.block_mvs2[i] = this.block_mvs2[i & 1]
+            } else if (this.block_size == 2) and ((i & 1) <> 0) {
+                this.block_mvs[i] = this.block_mvs[i & 2]
+                this.block_mvs2[i] = this.block_mvs2[i & 2]
+            } else {
+                motion = this.read_inter_motion_mode!(src: args.src, context: args.context)
+                if this.tile.failed() <> 0 {
+                    return "#invalid lossy tile"
+                }
+                status = this.read_motion_pair!(src: args.src, map: args.map, mode: motion, sub: i, split: true)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            i += 1
+        }
+    }
+    this.inter_motion_mode = motion
+    return ok
+}
+
+pri func lossy_decoder.predict_inter_motion!(reference: roslice base.u8, golden: roslice base.u8,
+        altref: roslice base.u8, dst: slice base.u8, filter: base.u32[..= 3]) base.status {
+    var status : base.status
+    var picture : roslice base.u8
+
+    this.active_ref = this.primary_ref
+    picture = args.reference
+    if this.primary_ref == 2 {
+        picture = args.golden
+    } else if this.primary_ref == 3 {
+        picture = args.altref
+    }
+    status = this.predict_selected_reference!(reference: picture, dst: args.dst, filter: args.filter, second: false)
+    if not status.is_ok() {
+        return status
+    }
+    if this.secondary_ref <> 0 {
+        this.active_ref = this.secondary_ref
+        picture = args.reference
+        if this.secondary_ref == 2 {
+            picture = args.golden
+        } else if this.secondary_ref == 3 {
+            picture = args.altref
+        }
+        status = this.predict_selected_reference!(reference: picture, dst: args.dst, filter: args.filter, second: true)
+    }
+    return status
+}
+
+pri func lossy_decoder.read_motion_pair!(src: roslice base.u8, map: roslice base.u8,
+        mode: base.u32[..= 3], sub: base.u32[..= 3], split: base.bool) base.status {
+    var status : base.status
+    status = this.read_block_motion!(src: args.src, map: args.map, mode: args.mode, sub: args.sub,
+            split: args.split, ref: this.primary_ref, ref_position: 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.block_mvs[args.sub] = this.selected_mv
+    this.block_mvs2[args.sub] = 0
+    if this.secondary_ref <> 0 {
+        status = this.read_block_motion!(src: args.src, map: args.map, mode: args.mode, sub: args.sub,
+                split: args.split, ref: this.secondary_ref, ref_position: 1)
+        this.block_mvs2[args.sub] = this.selected_mv
+    }
+    return status
+}
+
+pri func lossy_decoder.predict_selected_reference!(reference: roslice base.u8, dst: slice base.u8,
+        filter: base.u32[..= 3], second: base.bool) base.status {
+    var i      : base.u32
+    var mv     : base.u32
+    var status : base.status
+    if this.block_size >= 3 {
+        mv = this.block_mvs[3]
+        if args.second {
+            mv = this.block_mvs2[3]
+        }
+        status = this.predict_inter_block!(reference: args.reference, dst: args.dst,
+                mv_row: this.unpack_mv_component(value: mv >> 16),
+                mv_col: this.unpack_mv_component(value: mv & 65535),
+                filter: args.filter, average: args.second)
+        return status
+    }
+    while i < 4 {
+        mv = this.block_mvs[i]
+        if args.second {
+            mv = this.block_mvs2[i]
+        }
+        this.motion_rows[i] = this.unpack_mv_component(value: mv >> 16)
+        this.motion_cols[i] = this.unpack_mv_component(value: mv & 65535)
+        i += 1
+    }
+    status = this.predict_inter_split!(reference: args.reference, dst: args.dst,
+            mv_rows: this.motion_rows[..] as ptr array[4] base.i32,
+            mv_cols: this.motion_cols[..] as ptr array[4] base.i32, filter: args.filter, average: args.second)
+    return status
+}
+
+// Intra blocks in an inter picture use the luma size-group model from the
+// frame context. Sub-8x8 rectangles still replicate their two coded modes.
+pri func lossy_decoder.read_inter_intra_modes!(src: roslice base.u8) {
+    var i     : base.u32
+    var group : base.u32[..= 3]
+    var mode  : base.u32[..= 9]
+    group = VP9_INTER_Y_MODE_GROUP[this.block_size]
+    while i < 4 {
+        if (this.block_size >= 3) and (i > 0) {
+            this.sub_modes[i] = this.sub_modes[0]
+        } else if (this.block_size == 1) and (i >= 2) {
+            this.sub_modes[i] = this.sub_modes[i & 1]
+        } else if (this.block_size == 2) and ((i & 1) <> 0) {
+            this.sub_modes[i] = this.sub_modes[i & 2]
+        } else {
+            mode = this.read_intra_mode!(src: args.src, context: group, chroma: false)
+            this.header.count_y_mode!(group: group, mode: mode)
+            this.sub_modes[i] = mode as base.u8
+        }
+        i += 1
+    }
+    this.y_mode = this.sub_modes[3] as base.u32
+    this.uv_mode = this.read_intra_mode!(src: args.src, context: this.y_mode, chroma: true)
+    this.header.count_uv_mode!(mode: this.y_mode, uv: this.uv_mode)
+}
+
+// Pack the inter mode count in bits 0..1 and the interpolation filter in bits
+// 2..3. Bit 4 marks an intra block, whose mode count is nine.
+// Where a neighbor is absent, its counter is zero and filter is unspecified.
+pri func lossy_decoder.inter_neighbor(map: roslice base.u8, row: base.u32, col: base.u32) base.u32 {
+    var index : base.u64
+    if (args.row >= this.mi_rows) or (args.col < this.tile_left) or (args.col >= this.tile_right) {
+        return 12
+    }
+    index = ((args.row as base.u64) * (this.mi_cols as base.u64)) + (args.col as base.u64)
+    if index >= args.map.length() {
+        return 12
+    }
+    return args.map[index] as base.u32
+}
+
+pri func lossy_decoder.motion_context_counter(info: base.u32) base.u32[..= 9] {
+    if (args.info & 16) <> 0 {
+        return 9
+    }
+    return args.info & 3
+}
+
+pri func lossy_decoder.inter_mode_context(map: roslice base.u8) base.u32 {
+    var delta : base.u32[..= 3]
+    var above : base.u32[..= 9]
+    var left  : base.u32[..= 9]
+    if this.block_size == 9 {
+        delta = 1
+    } else if this.block_size == 12 {
+        delta = 3
+    }
+    // The nearest two mode candidates may be to one side of the current
+    // origin for a 32x32 or 64x64 partition.
+    if this.mi_row > 0 {
+        above = this.motion_context_counter(info: this.inter_neighbor(map: args.map,
+                row: this.mi_row ~sat- 1, col: this.mi_col + delta))
+    }
+    if this.mi_col > this.tile_left {
+        left = this.motion_context_counter(info: this.inter_neighbor(map: args.map,
+                row: this.mi_row + delta, col: this.mi_col ~sat- 1))
+    }
+    return VP9_MODE_COUNTER_CONTEXT[above + left]
+}
+
+// 0/1/2/3 are ZEROMV, NEARESTMV, NEARMV, and NEWMV in tree order.
+pri func lossy_decoder.read_inter_motion_mode!(src: roslice base.u8, context: base.u32) base.u32[..= 3] {
+    var bit  : base.u32[..= 1]
+    var mode : base.u32[..= 3]
+    bit = this.tile.read!(src: args.src, probability: this.header.inter_mode_probability(context: args.context, node: 0))
+    if bit <> 0 {
+        mode = 1
+        bit = this.tile.read!(src: args.src, probability: this.header.inter_mode_probability(context: args.context, node: 1))
+        if bit <> 0 {
+            bit = this.tile.read!(src: args.src, probability: this.header.inter_mode_probability(context: args.context, node: 2))
+            mode = 2 + bit
+        }
+    }
+    this.header.count_inter_mode!(context: args.context, mode: mode)
+    return mode
+}
+
+pri func lossy_decoder.read_inter_filter!(src: roslice base.u8, map: roslice base.u8) base.u32[..= 3] {
+    var above   : base.u32[..= 3]
+    var left    : base.u32[..= 3]
+    var context : base.u32[..= 3]
+    var bit     : base.u32[..= 1]
+    var filter  : base.u32[..= 3]
+    if this.header.interpolation_filter() <> 4 {
+        return this.header.interpolation_filter() & 3
+    }
+    above = 3
+    left = 3
+    if this.mi_row > 0 {
+        above = (this.inter_neighbor(map: args.map, row: this.mi_row ~sat- 1, col: this.mi_col) >> 2) & 3
+    }
+    if this.mi_col > this.tile_left {
+        left = (this.inter_neighbor(map: args.map, row: this.mi_row, col: this.mi_col ~sat- 1) >> 2) & 3
+    }
+    context = 3
+    if (left == above) or (above == 3) {
+        context = left
+    } else if left == 3 {
+        context = above
+    }
+    bit = this.tile.read!(src: args.src, probability: this.header.switchable_filter_probability(context: context, node: 0))
+    if bit <> 0 {
+        bit = this.tile.read!(src: args.src, probability: this.header.switchable_filter_probability(context: context, node: 1))
+        filter = 1 + bit
+    }
+    this.header.count_switchable_filter!(context: context, filter: filter)
+    return filter
+}
+
+pri func lossy_decoder.record_inter_mode!(map: slice base.u8, mode: base.u32[..= 3], filter: base.u32[..= 3]) base.status {
+    var row          : base.u32
+    var col          : base.u32
+    var bottom       : base.u32
+    var right        : base.u32
+    var index        : base.u64
+    var filter_index : base.u64
+    var filter_base  : base.u64
+    var filter_info  : base.u8
+    var info         : base.u8
+    var status       : base.status
+    info = ((args.filter << 2) | 0x20 | (this.primary_ref << 6)) as base.u8
+    if this.inter_block == 0 {
+        info |= 16
+    } else if args.mode == 0 {
+        info |= 3
+    } else if args.mode == 3 {
+        info |= 1
+    }
+    filter_base = this.motion_filter_offset()
+    bottom = this.mi_row + ((VP9_BLOCK_HEIGHT4[this.block_size] + 1) >> 1)
+    right = this.mi_col + ((VP9_BLOCK_WIDTH4[this.block_size] + 1) >> 1)
+    row = this.mi_row
+    while (row < this.mi_rows) and (row < bottom) {
+        col = this.mi_col
+        while (col < this.tile_right) and (col < right) {
+            index = ((row as base.u64) * (this.mi_cols as base.u64)) + (col as base.u64)
+            if index >= args.map.length() {
+                return base."#bad argument"
+            }
+            args.map[index] = info
+            status = this.record_motion_vectors!(map: args.map, cell: index)
+            if not status.is_ok() {
+                return status
+            }
+            if this.header.filter_level() <> 0 {
+                filter_index = filter_base ~sat+ index
+                if filter_index >= args.map.length() {
+                    return base."#bad argument"
+                }
+                filter_info = (this.tx_size | (this.chroma_tx_size() << 2) | (this.skip << 4)) as base.u8
+                if col == this.mi_col {
+                    filter_info |= 0x20
+                }
+                if row == this.mi_row {
+                    filter_info |= 0x40
+                }
+                if args.mode <> 0 {
+                    filter_info |= 0x80
+                }
+                args.map[filter_index] = filter_info
+            }
+            col ~sat+= 1
+        }
+        row ~sat+= 1
+    }
+    return ok
+}

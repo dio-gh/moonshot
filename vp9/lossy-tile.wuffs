@@ -1,0 +1,814 @@
+// Profile 0 intra tile syntax. VP9 draft v0.7 §§6.4 and 9.3.
+
+pub status "#unsupported lossy picture layout"
+pub status "#invalid lossy tile"
+
+// VP9 BLOCK_SIZE order. Extents are in 4×4 luma units.
+pri const VP9_BLOCK_WIDTH4    : roarray[13] base.u32[1 ..= 16] = [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16]
+pri const VP9_BLOCK_HEIGHT4   : roarray[13] base.u32[1 ..= 16] = [1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16]
+pri const VP9_BLOCK_MAX_TX    : roarray[13] base.u32[..= 3] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+pri const VP9_SUBSIZE         : roarray[4] roarray[4] base.u32[..= 12] = [
+        [3, 2, 1, 0],
+        [6, 5, 4, 3],
+        [9, 8, 7, 6],
+        [12, 11, 10, 9],
+]
+
+// The intra tree uses nonnegative internal offsets. Leaves carry the mode
+// number in their low bits and have bit 7 set.
+pri const VP9_INTRA_TREE : roarray[18] base.u8 = [
+        0x80, 2, 0x89, 4, 0x81, 6, 8, 12, 0x82, 10,
+        0x84, 0x85, 0x83, 14, 0x88, 16, 0x86, 0x87,
+]
+pri const VP9_MODE_TX_TYPE : roarray[10] base.u32[..= 3] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3]
+
+pub struct lossy_decoder?(
+        coded_width            : base.u32[..= 8192],
+        coded_height           : base.u32[..= 8192],
+        row_stride             : base.u32[..= 8192],
+        padded_height          : base.u32[..= 8192],
+        // One for 16-bit little-endian samples above 8 bits.
+        sample_shift           : base.u32[..= 1],
+        mi_cols                : base.u32[..= 1024],
+        mi_rows                : base.u32[..= 1024],
+        tile_left              : base.u32[..= 1024],
+        tile_right             : base.u32[..= 1024],
+        tile_frame_phase       : base.u32[..= 3],
+        tile_input_len         : base.u64,
+        tile_complete_mask     : base.u64,
+        tile_filter_mask       : base.u32[..= 7],
+        row_parse_active       : base.bool,
+        row_parse_tile         : base.u32,
+        row_parse_row          : base.u32,
+        row_parse_column       : base.u32,
+        row_command_pos        : base.u64[..= 8192],
+        row_command_limit      : base.u64[..= 8192],
+        row_block_filter       : base.u32[..= 3],
+        mi_row                 : base.u32[..= 1023],
+        mi_col                 : base.u32[..= 1023],
+        block_size             : base.u32[..= 12],
+        skip                   : base.u32[..= 1],
+        inter_block            : base.u32[..= 1],
+        residual_nonzero       : base.u32[..= 1],
+        inter_motion_mode      : base.u32[..= 3],
+        first_mv               : base.u32,
+        second_mv              : base.u32,
+        selected_mv            : base.u32,
+        motion_candidate_count : base.u32[..= 2],
+        motion_previous_slot   : base.u32[..= 1],
+        primary_ref            : base.u32[..= 3],
+        // The reference being predicted from, 1 to 3, and each reference's
+        // size and libvpx scale factors; see sequence-predict-scaled.wuffs.
+        active_ref             : base.u32[..= 3],
+        ref_width              : array[3] base.u32[..= 8192],
+        ref_height             : array[3] base.u32[..= 8192],
+        ref_x_scale            : array[3] base.u32,
+        ref_y_scale            : array[3] base.u32,
+        ref_scaled             : array[3] base.u32[..= 2],
+        secondary_ref          : base.u32[..= 3],
+        tx_size                : base.u32[..= 3],
+        y_mode                 : base.u32[..= 9],
+        uv_mode                : base.u32[..= 9],
+        y_dc_q                 : base.u32[..= 255],
+        y_ac_q                 : base.u32[..= 255],
+        uv_dc_q                : base.u32[..= 255],
+        uv_ac_q                : base.u32[..= 255],
+        sub_x                  : base.u32[..= 1],
+        sub_y                  : base.u32[..= 1],
+        segment_id             : base.u32[..= 7],
+        seg_last_bank          : base.u32[..= 1],
+        seg_last_valid         : base.bool,
+        seg_last_usable        : base.bool,
+        seg_y_dc_q             : array[8] base.u32[..= 255],
+        seg_y_ac_q             : array[8] base.u32[..= 255],
+        seg_uv_dc_q            : array[8] base.u32[..= 255],
+        seg_uv_ac_q            : array[8] base.u32[..= 255],
+        above_mode             : array[2048] base.u8[..= 9],
+        left_mode              : array[16] base.u8[..= 9],
+        sub_modes              : array[4] base.u8[..= 9],
+) + (
+        header          : lossy_header,
+        tile            : bool_reader,
+        inverse         : lossy_inverse,
+        predictor       : lossy_predictor,
+        filter          : lossy_filter,
+        coefficients    : array[1025] base.u32,
+        // The horizontal pass of high bit depth inter prediction.
+        hmotion         : array[71] array[64] base.u16,
+        // The horizontal pass of scaled inter prediction.
+        scaled_temp     : array[135] array[64] base.u16,
+        block_mvs       : array[4] base.u32,
+        block_mvs2      : array[4] base.u32,
+        motion_rows     : array[4] base.i32,
+        motion_cols     : array[4] base.i32,
+        above_partition : array[1024] base.u8,
+        left_partition  : array[8] base.u8,
+        above_skip      : array[1024] base.u8,
+        left_skip       : array[8] base.u8,
+        above_tx        : array[1024] base.u8,
+        left_tx         : array[8] base.u8,
+        above_nonzero   : array[3] array[2048] base.u8,
+        left_nonzero    : array[3] array[16] base.u8,
+)
+
+pub func lossy_decoder.width() base.u32 {
+    return this.coded_width
+}
+
+pub func lossy_decoder.height() base.u32 {
+    return this.coded_height
+}
+
+pub func lossy_decoder.stride() base.u32 {
+    return this.row_stride
+}
+
+pub func lossy_decoder.storage_height() base.u32 {
+    return this.padded_height
+}
+
+pub func lossy_decoder.color_range() base.u32 {
+    return this.header.color_range()
+}
+
+pub func lossy_decoder.color_space() base.u32 {
+    return this.header.color_space()
+}
+
+pub func lossy_decoder.render_width() base.u32 {
+    return this.header.render_width()
+}
+
+pub func lossy_decoder.render_height() base.u32 {
+    return this.header.render_height()
+}
+
+pub func lossy_decoder.filter_level() base.u32 {
+    return this.header.filter_level()
+}
+
+// Planar Y, Cb, Cr (or G, B, R). Each plane rounds its axes up to a whole
+// superblock; chroma halves an axis for each subsampling flag.
+pub func lossy_decoder.pixelbuf_len() base.u64 {
+    return this.luma_len() + (2 * this.chroma_len())
+}
+
+// Bytes of the luma plane.
+pri func lossy_decoder.luma_len() base.u64[..= 0x800_0000] {
+    return ((this.row_stride as base.u64) * (this.padded_height as base.u64)) << this.sample_shift
+}
+
+pub func lossy_decoder.subsampling_x() base.u32[..= 1] {
+    return this.sub_x
+}
+
+pub func lossy_decoder.subsampling_y() base.u32[..= 1] {
+    return this.sub_y
+}
+
+pub func lossy_decoder.bit_depth() base.u32[..= 12] {
+    return this.header.bit_depth()
+}
+
+// Bytes of one chroma plane.
+pri func lossy_decoder.chroma_len() base.u64[..= 0x800_0000] {
+    return (((this.row_stride >> this.sub_x) as base.u64) * ((this.padded_height >> this.sub_y) as base.u64)) << this.sample_shift
+}
+
+pub func lossy_decoder.workbuf_len() base.u64 {
+    var len : base.u64
+    len = (this.mi_cols as base.u64) * (this.mi_rows as base.u64)
+    if this.segments_in_use() {
+        return this.segment_workbuf_len()
+    }
+    if this.header.inter_frame() <> 0 {
+        return this.motion_workbuf_len()
+    }
+    if this.header.filter_level() <> 0 {
+        return len
+    }
+    return 0
+}
+
+// Parses one complete coded frame. The first implementation accepts one row
+// of independently coded tile columns. I420 storage rounds each axis up to a
+// superblock so edge transforms can be reconstructed before display cropping.
+pub func lossy_decoder.decode_config!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.header.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.configure_picture!(input_len: args.src.length())
+    return status
+}
+
+pri func lossy_decoder.configure_picture!(input_len: base.u64) base.status {
+    var width       : base.u32
+    var height      : base.u32
+    var q           : base.u32
+    var delta_y_dc  : base.i32
+    var delta_uv_dc : base.i32
+    var delta_uv_ac : base.i32
+    var depth       : base.u32[..= 12]
+
+    width = this.header.width()
+    height = this.header.height()
+    if (width == 0) or (width > 8192) or (height == 0) or (height > 8192) {
+        return "#unsupported lossy picture layout"
+    }
+    depth = this.header.bit_depth()
+    if (depth <> 8) and (depth <> 10) and (depth <> 12) {
+        return "#unsupported lossy picture layout"
+    }
+    this.sample_shift = 0
+    if depth > 8 {
+        this.sample_shift = 1
+    }
+    this.tile.coef_depth = depth
+    this.predictor.set_depth!(depth: depth)
+    this.inverse.set_depth!(depth: depth)
+    this.filter.set_depth!(depth: depth)
+    this.sub_x = this.header.subsampling_x()
+    this.sub_y = this.header.subsampling_y()
+    this.filter.sub_x = this.sub_x
+    this.filter.sub_y = this.sub_y
+    if (this.header.tile_rows_log2() > 2) or (this.header.tile_cols_log2() > 6) {
+        return "#unsupported lossy picture layout"
+    }
+    q = this.header.base_q()
+    delta_y_dc = this.header.delta_y_dc()
+    delta_uv_dc = this.header.delta_uv_dc()
+    delta_uv_ac = this.header.delta_uv_ac()
+    this.inverse.lossless = 0
+    if (q == 0) and (delta_y_dc == 0) and (delta_uv_dc == 0) and (delta_uv_ac == 0) {
+        this.inverse.lossless = 1
+    }
+    this.y_ac_q = q & 255
+    this.y_dc_q = this.quant_index(q: q, delta: delta_y_dc)
+    this.uv_dc_q = this.quant_index(q: q, delta: delta_uv_dc)
+    this.uv_ac_q = this.quant_index(q: q, delta: delta_uv_ac)
+    this.coded_width = width
+    this.coded_height = height
+    this.mi_cols = (this.coded_width + 7) >> 3
+    this.mi_rows = (this.coded_height + 7) >> 3
+    this.row_stride = ((this.coded_width + 63) >> 6) << 6
+    this.padded_height = ((this.coded_height + 63) >> 6) << 6
+    this.configure_motion_prediction!()
+    this.configure_segmentation!()
+    this.tile_input_len = args.input_len
+    this.tile_frame_phase = 1
+    return ok
+}
+
+pub func lossy_decoder.decode_frame!(src: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_config!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.decode_prepared_frame!(src: args.src, reference: args.src[.. 0], golden: args.src[.. 0],
+            altref: args.src[.. 0], dst: args.dst, workbuf: args.workbuf)
+    return status
+}
+
+// Diagnostic output before the loop filter. If filter_level() is nonzero,
+// the returned planes differ from the final decoded picture. A diagnostic
+// decode does not advance the stored video sequence context.
+pub func lossy_decoder.decode_frame_unfiltered!(src: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var i      : base.u32
+    var count  : base.u32
+    status = this.decode_config!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.pixelbuf_len() > args.dst.length() {
+        return base."#bad argument"
+    }
+    count = this.tile_count()
+    this.reset_above!()
+    while (i < count) and (i < 64) {
+        status = this.decode_tile_index!(src: args.src, reference: args.src[.. 0], golden: args.src[.. 0],
+                altref: args.src[.. 0], dst: args.dst, map: args.workbuf[.. 0], index: i)
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    this.tile_frame_phase = 0
+    return ok
+}
+
+pri func lossy_decoder.decode_tile_index!(src: roslice base.u8, reference: roslice base.u8, golden: roslice base.u8,
+        altref: roslice base.u8, dst: slice base.u8, map: slice base.u8, index: base.u32[..= 63]) base.status {
+    var header_log2_columns : base.u32
+    var log2_columns        : base.u32[..= 6]
+    var sb_columns          : base.u32[..= 128]
+    var offset              : base.u64
+    var size                : base.u64
+    var end                 : base.u64
+    var status              : base.status
+    var tile_left           : base.u32
+    var tile_right          : base.u32
+    var tile_src            : roslice base.u8
+    var log2_rows           : base.u32[..= 2]
+    var sb_rows             : base.u32
+    var tile_row            : base.u32
+    var row_start           : base.u32
+    var row_end             : base.u32
+    var tile                : base.u32
+
+    header_log2_columns = this.header.tile_cols_log2()
+    if header_log2_columns > 6 {
+        return "#unsupported lossy picture layout"
+    }
+    log2_columns = header_log2_columns
+    sb_columns = this.row_stride >> 6
+    tile_left = ((args.index * sb_columns) >> log2_columns) * 8
+    tile_right = (((args.index + 1) * sb_columns) >> log2_columns) * 8
+    if tile_right > this.mi_cols {
+        tile_right = this.mi_cols
+    }
+    if (tile_left >= tile_right) or (tile_left > 1024) or (tile_right > 1024) {
+        return "#invalid lossy tile"
+    }
+    this.tile_left = tile_left
+    this.tile_right = tile_right
+    // libvpx v1.15.2 decodes a tile column's tile rows in order with one
+    // above context per frame (vp9_tile_set_row and get_tile_offset); tile
+    // rows only split the column into separately coded row ranges.
+    tile = this.header.tile_rows_log2()
+    if tile > 2 {
+        return "#unsupported lossy picture layout"
+    }
+    log2_rows = tile
+    sb_rows = (this.mi_rows + 7) >> 3
+    while tile_row < ((1 as base.u32) << log2_rows) {
+        // At most 4 tile rows of at most 2^13 superblock rows never wrap.
+        row_start = ((tile_row ~mod* sb_rows) >> log2_rows) ~mod* 8
+        row_start = row_start.min(no_more_than: this.mi_rows)
+        row_end = (((tile_row ~sat+ 1) ~mod* sb_rows) >> log2_rows) ~mod* 8
+        row_end = row_end.min(no_more_than: this.mi_rows)
+        tile = (tile_row ~mod<< log2_columns) ~sat+ args.index
+        offset = this.header.tile_start(index: tile)
+        size = this.header.tile_size(index: tile)
+        end = offset ~sat+ size
+        if (offset >= end) or (end > args.src.length()) {
+            return "#invalid lossy tile"
+        }
+        tile_src = args.src[offset .. end]
+        status = this.decode_one_tile!(src: tile_src, reference: args.reference, golden: args.golden, altref: args.altref,
+                dst: args.dst, map: args.map, start_row: row_start, end_row: row_end)
+        if not status.is_ok() {
+            return status
+        }
+        tile_row ~sat+= 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.reset_above!() {
+    var i : base.u32
+    while i < 2048 {
+        this.above_mode[i] = 0
+        this.above_nonzero[0][i] = 0
+        this.above_nonzero[1][i] = 0
+        this.above_nonzero[2][i] = 0
+        if i < 1024 {
+            this.above_skip[i] = 0
+            this.above_tx[i] = 0
+            this.above_partition[i] = 0
+        }
+        i += 1
+    }
+}
+
+pri func lossy_decoder.reset_left!() {
+    var i : base.u32
+    while i < 16 {
+        this.left_mode[i] = 0
+        this.left_nonzero[0][i] = 0
+        this.left_nonzero[1][i] = 0
+        this.left_nonzero[2][i] = 0
+        if i < 8 {
+            this.left_skip[i] = 0
+            this.left_tx[i] = 0
+            this.left_partition[i] = 0
+        }
+        i += 1
+    }
+}
+
+pri func lossy_decoder.decode_one_tile!(src: roslice base.u8, reference: roslice base.u8, golden: roslice base.u8,
+        altref: roslice base.u8, dst: slice base.u8, map: slice base.u8, start_row: base.u32, end_row: base.u32) base.status {
+    var row    : base.u32
+    var col    : base.u32
+    var status : base.status
+    status = this.tile.start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    row = args.start_row
+    while row < args.end_row {
+        this.reset_left!()
+        col = this.tile_left
+        while col < this.tile_right {
+            status = this.walk_superblock!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+                    dst: args.dst, map: args.map,
+                    start_row: row, start_col: col, commands: nullptr)
+            if not status.is_ok() {
+                return status
+            }
+            col ~sat+= 8
+        }
+        row ~sat+= 8
+    }
+    status = this.tile.finish!(src: args.src)
+    return status
+}
+
+// Traversal is depth first. Three expansions below the 64×64 root leave at
+// most 1 + 3*3 pending nodes. Push children in reverse raster order.
+pri func lossy_decoder.walk_superblock!(src: roslice base.u8, reference: roslice base.u8, golden: roslice base.u8,
+        altref: roslice base.u8, dst: slice base.u8, map: slice base.u8,
+        start_row: base.u32, start_col: base.u32, commands: nptr array[8192] base.u32) base.status {
+    var rows     : array[10] base.u32
+    var cols     : array[10] base.u32
+    var levels   : array[10] base.u32[..= 3]
+    var pending  : base.u32[..= 10]
+    var row      : base.u32
+    var col      : base.u32
+    var level    : base.u32[..= 3]
+    var extent   : base.u32[..= 8]
+    var half     : base.u32[..= 4]
+    var row_mid  : base.u32
+    var col_mid  : base.u32
+    var part     : base.u32[..= 3]
+    var context  : base.u32[..= 15]
+    var above    : base.u32[..= 1]
+    var left     : base.u32[..= 1]
+    var bsize    : base.u32[..= 12]
+    var status   : base.status
+    var has_rows : base.bool
+    var has_cols : base.bool
+
+    rows[0] = args.start_row
+    cols[0] = args.start_col
+    levels[0] = 3
+    pending = 1
+    while pending > 0 {
+        pending -= 1
+        row = rows[pending]
+        col = cols[pending]
+        level = levels[pending]
+        if (row >= this.mi_rows) or (col >= this.tile_right) {
+            continue
+        }
+        extent = (1 as base.u32) << level
+        half = extent >> 1
+        row_mid = row ~sat+ half
+        col_mid = col ~sat+ half
+        has_rows = row_mid < this.mi_rows
+        has_cols = col_mid < this.tile_right
+        above = ((this.above_partition[col & 1023] as base.u32) >> level) & 1
+        left = ((this.left_partition[row & 7] as base.u32) >> level) & 1
+        context = (level * 4) + (left * 2) + above
+        part = this.read_partition!(src: args.src, context: context, has_rows: has_rows, has_cols: has_cols)
+        if this.tile.failed() <> 0 {
+            return "#invalid lossy tile"
+        }
+        this.header.count_partition!(context: context, partition: part)
+        bsize = VP9_SUBSIZE[level][part]
+        if (part == 3) and (level > 0) {
+            if pending > 6 {
+                return "#invalid lossy tile"
+            }
+            level -= 1
+            rows[pending + 3] = row
+            cols[pending + 3] = col
+            levels[pending + 3] = level
+            rows[pending + 2] = row
+            cols[pending + 2] = col_mid
+            levels[pending + 2] = level
+            rows[pending + 1] = row_mid
+            cols[pending + 1] = col
+            levels[pending + 1] = level
+            rows[pending] = row_mid
+            cols[pending] = col_mid
+            levels[pending] = level
+            pending += 4
+            continue
+        }
+        status = this.decode_block!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+                dst: args.dst, map: args.map,
+                row: row & 1023, col: col & 1023, bsize: bsize, commands: args.commands)
+        if not status.is_ok() {
+            return status
+        }
+        if level > 0 {
+            if (part == 1) and has_rows {
+                status = this.decode_block!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+                        dst: args.dst, map: args.map,
+                        row: row_mid & 1023, col: col & 1023, bsize: bsize, commands: args.commands)
+            } else if (part == 2) and has_cols {
+                status = this.decode_block!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+                        dst: args.dst, map: args.map,
+                        row: row & 1023, col: col_mid & 1023, bsize: bsize, commands: args.commands)
+            }
+            if not status.is_ok() {
+                return status
+            }
+        }
+        this.update_partition!(row: row & 1023, col: col & 1023, extent: extent, bsize: bsize)
+    }
+    return ok
+}
+
+pri func lossy_decoder.read_partition!(src: roslice base.u8, context: base.u32[..= 15],
+        has_rows: base.bool, has_cols: base.bool) base.u32[..= 3] {
+    var bit : base.u32[..= 1]
+
+    if args.has_rows and args.has_cols {
+        bit = this.tile.read!(src: args.src, probability: this.partition_probability(context: args.context, node: 0))
+        if bit == 0 {
+            return 0
+        }
+    }
+    if args.has_cols {
+        bit = this.tile.read!(src: args.src, probability: this.partition_probability(context: args.context, node: 1))
+        if bit == 0 {
+            return 1
+        }
+    }
+    if args.has_rows {
+        bit = this.tile.read!(src: args.src, probability: this.partition_probability(context: args.context, node: 2))
+        if bit == 0 {
+            return 2
+        }
+    }
+    return 3
+}
+
+pri func lossy_decoder.partition_probability(context: base.u32[..= 15], node: base.u32[..= 2]) base.u32 {
+    if this.header.inter_frame() <> 0 {
+        return this.header.partition_probability(context: args.context, node: args.node)
+    }
+    return VP9_KEY_PARTITION_PROBS[args.context][args.node] as base.u32
+}
+
+pri func lossy_decoder.update_partition!(row: base.u32[..= 1023], col: base.u32[..= 1023], extent: base.u32[1 ..= 8], bsize: base.u32[..= 12]) {
+    var i     : base.u32[..= 8]
+    var above : base.u8
+    var left  : base.u8
+    above = (16 - VP9_BLOCK_WIDTH4[args.bsize]) as base.u8
+    left = (16 - VP9_BLOCK_HEIGHT4[args.bsize]) as base.u8
+    while (i < args.extent) and (i < 8) {
+        this.above_partition[(args.col + i) & 1023] = above
+        this.left_partition[(args.row + i) & 7] = left
+        i += 1
+    }
+}
+
+pri func lossy_decoder.decode_block!(src: roslice base.u8, reference: roslice base.u8, golden: roslice base.u8,
+        altref: roslice base.u8, dst: slice base.u8, map: slice base.u8,
+        row: base.u32[..= 1023], col: base.u32[..= 1023], bsize: base.u32[..= 12],
+        commands: nptr array[8192] base.u32) base.status {
+    var above_context : base.u32
+    var left_context  : base.u32
+    var max_tx        : base.u32[..= 3]
+    var status        : base.status
+    this.mi_row = args.row
+    this.mi_col = args.col
+    this.block_size = args.bsize
+    this.inter_block = 0
+    this.primary_ref = 0
+    this.secondary_ref = 0
+    if this.header.seg_enabled <> 0 {
+        status = this.read_segment_id!(src: args.src, map: args.map)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.header.segment_skip(segment: this.segment_id) {
+        this.skip = 1
+    } else {
+        above_context = (this.above_skip[args.col] as base.u32) & 1
+        left_context = (this.left_skip[args.row & 7] as base.u32) & 1
+        this.skip = this.tile.read!(src: args.src, probability: this.header.skip_probability(context: above_context + left_context))
+        this.header.count_skip!(context: above_context + left_context, bit: this.skip)
+    }
+    if this.header.inter_frame() <> 0 {
+        status = this.decode_inter_block!(src: args.src, reference: args.reference, golden: args.golden, altref: args.altref,
+                dst: args.dst, map: args.map, commands: args.commands)
+        return status
+    }
+    max_tx = VP9_BLOCK_MAX_TX[args.bsize]
+    this.tx_size = this.read_tx_size!(src: args.src, max_tx: max_tx)
+    this.read_block_modes!(src: args.src)
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+    status = this.decode_block_pixels!(src: args.src, dst: args.dst, commands: args.commands, filter: 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.update_block_contexts!()
+    if args.map.length() <> 0 {
+        status = this.record_filter_map!(map: args.map)
+        return status
+    }
+    return ok
+}
+
+// libvpx uv_txsize_lookup: the luma size, limited to the largest square
+// in the chroma block of max(bsize, 8x8).
+pri func lossy_decoder.chroma_tx_size() base.u32[..= 3] {
+    var w      : base.u32[..= 16]
+    var h      : base.u32[..= 16]
+    var max_tx : base.u32[..= 3]
+    w = VP9_BLOCK_WIDTH4[this.block_size].max(no_less_than: 2) >> this.sub_x
+    h = VP9_BLOCK_HEIGHT4[this.block_size].max(no_less_than: 2) >> this.sub_y
+    w = w.min(no_more_than: h)
+    if w >= 8 {
+        max_tx = 3
+    } else if w >= 4 {
+        max_tx = 2
+    } else if w >= 2 {
+        max_tx = 1
+    }
+    if this.tx_size < max_tx {
+        return this.tx_size
+    }
+    return max_tx
+}
+
+pri func lossy_decoder.record_filter_map!(map: slice base.u8) base.status {
+    var row             : base.u32
+    var col             : base.u32
+    var bottom          : base.u32
+    var right           : base.u32
+    var index           : base.u64
+    var transform_sizes : base.u8
+
+    transform_sizes = (this.tx_size | (this.chroma_tx_size() << 2)) as base.u8
+    bottom = this.mi_row + ((VP9_BLOCK_HEIGHT4[this.block_size] + 1) >> 1)
+    right = this.mi_col + ((VP9_BLOCK_WIDTH4[this.block_size] + 1) >> 1)
+    row = this.mi_row
+    while (row < this.mi_rows) and (row < bottom) {
+        col = this.mi_col
+        while (col < this.mi_cols) and (col < right) {
+            index = ((row as base.u64) * (this.mi_cols as base.u64)) + (col as base.u64)
+            if index >= args.map.length() {
+                return base."#bad argument"
+            }
+            args.map[index] = transform_sizes
+            col ~sat+= 1
+        }
+        row ~sat+= 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.read_tx_size!(src: roslice base.u8, max_tx: base.u32[..= 3]) base.u32[..= 3] {
+    var mode       : base.u32
+    var above      : base.u32[..= 3]
+    var left       : base.u32[..= 3]
+    var context    : base.u32[..= 1]
+    var tx         : base.u32[..= 3]
+    var bit        : base.u32[..= 1]
+    var have_above : base.bool
+    var have_left  : base.bool
+
+    mode = this.header.tx_mode()
+    if (mode <> 4) or (args.max_tx == 0) {
+        if mode < args.max_tx {
+            return mode & 3
+        }
+        return args.max_tx
+    }
+    have_above = this.mi_row > 0
+    have_left = this.mi_col > this.tile_left
+    above = args.max_tx
+    left = args.max_tx
+    if have_above and (this.above_skip[this.mi_col] == 0) {
+        above = (this.above_tx[this.mi_col] as base.u32) & 3
+    }
+    if have_left and (this.left_skip[this.mi_row & 7] == 0) {
+        left = (this.left_tx[this.mi_row & 7] as base.u32) & 3
+    }
+    if not have_above {
+        above = left
+    }
+    if not have_left {
+        left = above
+    }
+    if (above + left) > args.max_tx {
+        context = 1
+    }
+    tx = this.tile.read!(src: args.src, probability: this.header.tx_probability(max_tx: args.max_tx, context: context, node: 0))
+    if (tx == 1) and (args.max_tx >= 2) {
+        bit = this.tile.read!(src: args.src, probability: this.header.tx_probability(max_tx: args.max_tx, context: context, node: 1))
+        tx = 1 + bit
+        if (tx == 2) and (args.max_tx == 3) {
+            bit = this.tile.read!(src: args.src, probability: this.header.tx_probability(max_tx: args.max_tx, context: context, node: 2))
+            tx = 2 + bit
+        }
+    }
+    this.header.count_tx!(max_tx: args.max_tx, context: context, tx: tx)
+    return tx
+}
+
+pri func lossy_decoder.read_intra_mode!(src: roslice base.u8, context: base.u32[..= 99], chroma: base.bool) base.u32[..= 9] {
+    var node   : base.u32[..= 16]
+    var id     : base.u32[..= 8]
+    var bit    : base.u32[..= 1]
+    var branch : base.u32
+    var prob   : base.u32
+    while true {
+        id = node >> 1
+        if this.header.inter_frame() <> 0 {
+            if args.chroma {
+                prob = this.header.inter_uv_mode_probability(mode: args.context, node: id)
+            } else {
+                prob = this.header.inter_y_mode_probability(group: args.context, node: id)
+            }
+        } else if args.chroma and (args.context <= 9) {
+            prob = VP9_KEY_UV_PROBS[args.context][id] as base.u32
+        } else {
+            prob = VP9_KEY_Y_PROBS[args.context][id] as base.u32
+        }
+        bit = this.tile.read!(src: args.src, probability: prob)
+        branch = VP9_INTRA_TREE[node + bit] as base.u32
+        if (branch >= 0x80) and (branch <= 0x89) {
+            return branch - 0x80
+        }
+        if branch > 16 {
+            return 0
+        }
+        node = branch
+    }
+}
+
+pri func lossy_decoder.read_block_modes!(src: roslice base.u8) {
+    var i       : base.u32[..= 4]
+    var above   : base.u32
+    var left    : base.u32
+    var context : base.u32
+    var mode    : base.u32[..= 9]
+    while i < 4 {
+        if (this.block_size >= 3) and (i > 0) {
+            this.sub_modes[i] = this.sub_modes[0]
+        } else if (this.block_size == 1) and (i >= 2) {
+            this.sub_modes[i] = this.sub_modes[i & 1]
+        } else if (this.block_size == 2) and ((i & 1) <> 0) {
+            this.sub_modes[i] = this.sub_modes[i & 2]
+        } else {
+            if i >= 2 {
+                above = this.sub_modes[i & 1] as base.u32
+            } else {
+                above = this.above_mode[(this.mi_col * 2) + (i & 1)] as base.u32
+            }
+            if (i & 1) <> 0 {
+                left = this.sub_modes[i & 2] as base.u32
+            } else {
+                left = this.left_mode[((this.mi_row & 7) * 2) + (i >> 1)] as base.u32
+            }
+            context = (above * 10) + left
+            mode = this.read_intra_mode!(src: args.src, context: context, chroma: false)
+            this.sub_modes[i] = mode as base.u8
+        }
+        i += 1
+    }
+    mode = this.sub_modes[3] as base.u32
+    this.y_mode = mode
+    this.uv_mode = this.read_intra_mode!(src: args.src, context: mode, chroma: true)
+}
+
+pri func lossy_decoder.update_block_contexts!() {
+    var w     : base.u32[..= 8]
+    var h     : base.u32[..= 8]
+    var i     : base.u32[..= 8]
+    var index : base.u32
+
+    w = (VP9_BLOCK_WIDTH4[this.block_size] + 1) >> 1
+    h = (VP9_BLOCK_HEIGHT4[this.block_size] + 1) >> 1
+    while (i < w) and (i < 8) {
+        index = (this.mi_col + i) & 1023
+        this.above_skip[index] = this.skip as base.u8
+        this.above_tx[index] = this.tx_size as base.u8
+        this.above_mode[(index * 2) & 2047] = this.sub_modes[2]
+        this.above_mode[((index * 2) + 1) & 2047] = this.sub_modes[3]
+        i += 1
+    }
+    i = 0
+    while (i < h) and (i < 8) {
+        index = (this.mi_row + i) & 7
+        this.left_skip[index] = this.skip as base.u8
+        this.left_tx[index] = this.tx_size as base.u8
+        this.left_mode[(index * 2) & 15] = this.sub_modes[1]
+        this.left_mode[((index * 2) + 1) & 15] = this.sub_modes[3]
+        i += 1
+    }
+}

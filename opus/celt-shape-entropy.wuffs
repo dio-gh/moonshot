@@ -1,0 +1,874 @@
+// Entropy order and budgets of the fixed CELT codebook, RFC 6716 section
+// 4.3.4. Based on libopus 1.6.1 celt/bands.c and celt/vq.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid CELT shape"
+
+// Decode the codewords and signs through the end of the spectral layer.
+// This does not produce normalized coefficients.
+pub func celt_prefix.decode_shape_entropy!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    this.shape_resynth = false
+    status = this.walk_shape_bands!(src: args.src)
+    return status
+}
+
+pub func celt_prefix.decode_shapes!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.decode_shapes_with_phase!(src: args.src, disable_inversion: false)
+    return status
+}
+
+pri func celt_prefix.decode_shapes_with_phase!(src: roslice base.u8, disable_inversion: base.bool) base.status {
+    var status : base.status
+
+    this.shape_resynth = true
+    this.shape_disable_inv = args.disable_inversion
+    status = this.walk_shape_bands!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.energy_phase = 2
+    return ok
+}
+
+pub func celt_prefix.shape_coefficient_bits(channel: base.u32, index: base.u32) base.u32 {
+    if (this.energy_phase < 2) or (args.index >= 960) {
+        return 0
+    }
+    if args.channel == 0 {
+        return this.shape_left[args.index]
+    }
+    if args.channel == 1 {
+        return this.shape_right[args.index]
+    }
+    return 0
+}
+
+pri func celt_prefix.walk_shape_bands!(src: roslice base.u8) base.status {
+    var status      : base.status
+    var band        : base.u32
+    var width       : base.u32[..= 176]
+    var scale       : base.u32[..= 4]
+    var blocks      : base.u32[..= 8]
+    var initial     : base.u32
+    var budget      : base.u32
+    var limit       : base.u32
+    var tell        : base.u32
+    var total       : base.u32
+    var divisor     : base.u32
+    var spent       : base.u32
+    var assigned    : base.u32
+    var bits        : base.u32[..= 16383]
+    var flag        : base.u32
+    var used        : base.u32
+    var start       : base.u32
+    var frame       : base.u32
+    var band_slot   : base.u32[..= 20]
+    var fold_band   : base.u32[..= 20]
+    var fold_src    : base.u32
+    var fold_end    : base.u32
+    var fold_pos    : base.u32
+    var lower_edge  : base.u32[..= 800]
+    var fold_pad    : base.u32
+    var fold_origin : base.u32
+    var fill_left   : base.u32
+    var fill_right  : base.u32
+    var tf          : base.i32
+    var update_fold : base.bool
+    var dual        : base.bool
+    var low_l       : nptr array[960] base.u32
+    var low_r       : nptr array[960] base.u32
+    var store_l     : nptr array[960] base.u32
+    var store_r     : nptr array[960] base.u32
+
+    if this.energy_phase <> 1 {
+        return base."#bad call sequence"
+    }
+    if args.src.length() > 1275 {
+        return "#invalid CELT shape"
+    }
+    if (args.src.length() * 8) <> (this.frame_bits as base.u64) {
+        return "#invalid CELT shape"
+    }
+    this.shape_words = 0
+    this.shape_seed = this.shape_previous_range
+    lower_edge = (CELT_BAND_EDGES[this.start_band] as base.u32) << this.duration_index
+    if this.shape_resynth {
+        frame = (120 as base.u32) << this.duration_index
+        start = (CELT_BAND_EDGES[this.active_band_count()] as base.u32) << this.duration_index
+        if this.is_silence <> 0 {
+            start = 0
+        }
+        status = this.shape_copy!(dst: this.shape_left[..] as ptr array[960] base.u32, out_start: start, src: nullptr, in_start: 0, count: frame ~sat- start)
+        if not status.is_ok() {
+            return status
+        }
+        start = 0
+        if this.coarse_channels == 2 {
+            start = (CELT_BAND_EDGES[this.active_band_count()] as base.u32) << this.duration_index
+        }
+        status = this.shape_copy!(dst: this.shape_right[..] as ptr array[960] base.u32, out_start: start, src: nullptr, in_start: 0, count: frame ~sat- start)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.is_silence <> 0 {
+        while band < 21 {
+            this.shape_mask_left[band] = 0
+            this.shape_mask_right[band] = 0
+            band ~sat+= 1
+        }
+        return ok
+    }
+    if (this.coarse_channels == 0) or (this.alloc_coded == 0) {
+        return "#invalid CELT shape"
+    }
+    scale = this.duration_index + 1
+    initial = this.entropy.tell_frac()
+    total = (this.frame_bits << 3) ~sat- (this.alloc_anti << 3)
+    assigned = this.alloc_balance
+    update_fold = true
+    dual = this.alloc_dual <> 0
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        band_slot = band
+        tell = this.entropy.tell_frac()
+        limit = total ~sat- tell
+        this.shape_remaining = limit ~sat- 1
+        bits = 0
+        if band < this.alloc_coded {
+            divisor = this.alloc_coded ~sat- band
+            divisor = divisor.min(no_more_than: 3)
+            if divisor == 0 {
+                return "#invalid CELT shape"
+            }
+            spent = tell ~sat- initial
+            budget = (this.alloc_shape[band] ~sat+ ((assigned ~sat- spent) / divisor)) ~sat- ((spent ~sat- assigned) / divisor)
+            budget = budget.min(no_more_than: limit)
+            bits = budget.min(no_more_than: 16383)
+        }
+        used = this.alloc_shape[band]
+        width = (CELT_BAND_WIDTHS[band] as base.u32) << this.duration_index
+        start = (CELT_BAND_EDGES[band] as base.u32) << this.duration_index
+        blocks = 1
+        if this.is_transient <> 0 {
+            blocks = (1 as base.u32) << this.duration_index
+        }
+        fill_left = ((1 as base.u32) << blocks) - 1
+        fill_right = fill_left
+        low_l = nullptr
+        low_r = nullptr
+        store_l = nullptr
+        store_r = nullptr
+        fold_pos = 0
+        if this.shape_resynth {
+            if (band + 1) < this.active_band_count() {
+                store_l = this.shape_norm_left[..] as ptr array[960] base.u32
+                store_r = this.shape_norm_right[..] as ptr array[960] base.u32
+            }
+            if ((start >= (width + lower_edge)) or (band == (this.start_band + 1))) and
+                    (update_fold or (fold_band == 0)) {
+                fold_band = band
+            }
+            if (this.start_band == 17) and (band == 18) {
+                // The second Hybrid band is wider than the first. Extend
+                // the first band's folding data by repeating its tail.
+                fold_pad = (4 as base.u32) << this.duration_index
+                fold_origin = start ~sat- fold_pad
+                status = this.shape_copy!(dst: this.shape_norm_left[..] as ptr array[960] base.u32,
+                        out_start: start, src: this.shape_norm_left[..] as ptr array[960] base.u32,
+                        in_start: fold_origin, count: fold_pad)
+                if not status.is_ok() {
+                    return status
+                }
+                if dual {
+                    status = this.shape_copy!(dst: this.shape_norm_right[..] as ptr array[960] base.u32,
+                            out_start: start, src: this.shape_norm_right[..] as ptr array[960] base.u32,
+                            in_start: fold_origin, count: fold_pad)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+            }
+            tf = this.alloc_tf[band]
+            if (fold_band <> 0) and ((this.alloc_spread <> 3) or (blocks > 1) or (tf <= -1)) {
+                fold_pos = ((CELT_BAND_EDGES[fold_band] as base.u32) << this.duration_index) ~sat- width
+                fold_pos = fold_pos.max(no_less_than: lower_edge)
+                fold_src = fold_band - 1
+                while (fold_src > this.start_band) and (fold_src < 21) {
+                    if ((CELT_BAND_EDGES[fold_src] as base.u32) << this.duration_index) <= fold_pos {
+                        break
+                    }
+                    fold_src ~sat-= 1
+                }
+                fold_end = fold_band
+                while (fold_end < band_slot) and (fold_end < 21) {
+                    if ((CELT_BAND_EDGES[fold_end] as base.u32) << this.duration_index) >= (fold_pos ~sat+ width) {
+                        break
+                    }
+                    fold_end ~sat+= 1
+                }
+                fill_left = 0
+                fill_right = 0
+                while (fold_src < fold_end) and (fold_src < 21) {
+                    fill_left |= this.shape_mask_left[fold_src]
+                    fill_right |= this.shape_mask_right[fold_src]
+                    fold_src ~sat+= 1
+                }
+                low_l = this.shape_norm_left[..] as ptr array[960] base.u32
+                low_r = this.shape_norm_right[..] as ptr array[960] base.u32
+            }
+            if dual and (band_slot == this.alloc_intensity) {
+                status = this.shape_mix_folds!(left: this.shape_norm_left[..] as ptr array[960] base.u32, right: this.shape_norm_right[..] as ptr array[960] base.u32, count: start)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+        }
+        if band_slot == this.alloc_intensity {
+            dual = false
+        }
+        if width == 1 {
+            flag = this.shape_single_sign!(src: args.src)
+            if this.shape_resynth {
+                status = this.shape_write_sign!(dst: this.shape_left[..] as ptr array[960] base.u32, norm: store_l, start: start, sign: flag)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            if this.coarse_channels == 2 {
+                flag = this.shape_single_sign!(src: args.src)
+                if this.shape_resynth {
+                    if not dual {
+                        store_r = nullptr
+                    }
+                    status = this.shape_write_sign!(dst: this.shape_right[..] as ptr array[960] base.u32, norm: store_r, start: start, sign: flag)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+            }
+            this.shape_mask_left[band_slot] = 1
+            this.shape_mask_right[band_slot] = 1
+        } else if dual {
+            status = this.shape_mono_band!(src: args.src, band: band_slot, dimensions: width, blocks: blocks, scale: scale, bits: bits >> 1,
+                    dst: this.shape_left[..] as ptr array[960] base.u32, start: start, lowband: low_l, low_start: fold_pos, norm: store_l, gain: CELT_SHAPE_UNITY, fill: fill_left)
+            if not status.is_ok() {
+                return status
+            }
+            this.shape_mask_left[band_slot] = this.shape_mask
+            status = this.shape_mono_band!(src: args.src, band: band_slot, dimensions: width, blocks: blocks, scale: scale, bits: bits >> 1,
+                    dst: this.shape_right[..] as ptr array[960] base.u32, start: start, lowband: low_r, low_start: fold_pos, norm: store_r, gain: CELT_SHAPE_UNITY, fill: fill_right)
+            if not status.is_ok() {
+                return status
+            }
+            this.shape_mask_right[band_slot] = this.shape_mask
+        } else if this.coarse_channels == 2 {
+            if width < 2 {
+                return "#invalid CELT shape"
+            }
+            status = this.shape_stereo_band!(src: args.src, band: band_slot, dimensions: width, blocks: blocks, scale: scale, bits: bits,
+                    left: this.shape_left[..] as ptr array[960] base.u32, right: this.shape_right[..] as ptr array[960] base.u32, start: start, lowband: low_l, low_start: fold_pos,
+                    norm: store_l, fill: fill_left | fill_right)
+            if not status.is_ok() {
+                return status
+            }
+            this.shape_mask_left[band_slot] = this.shape_mask
+            this.shape_mask_right[band_slot] = this.shape_mask
+        } else {
+            status = this.shape_mono_band!(src: args.src, band: band_slot, dimensions: width, blocks: blocks, scale: scale, bits: bits,
+                    dst: this.shape_left[..] as ptr array[960] base.u32, start: start, lowband: low_l, low_start: fold_pos, norm: store_l, gain: CELT_SHAPE_UNITY, fill: fill_left)
+            if not status.is_ok() {
+                return status
+            }
+            this.shape_mask_left[band_slot] = this.shape_mask
+            this.shape_mask_right[band_slot] = this.shape_mask
+        }
+        update_fold = bits > (width << 3)
+        assigned ~sat+= used
+        band ~sat+= 1
+    }
+    if (this.entropy.failed() <> 0) or (this.entropy.tell_frac() > total) {
+        return "#invalid CELT shape"
+    }
+    return ok
+}
+
+pub func celt_prefix.shape_codewords() base.u32 {
+    return this.shape_words
+}
+
+pri func celt_prefix.shape_single_sign!(src: roslice base.u8) base.u32[..= 1] {
+    var sign : base.u32
+
+    if this.shape_remaining >= 8 {
+        sign = this.entropy.raw!(src: args.src, count: 1)
+        this.shape_remaining ~sat-= 8
+    }
+    return sign & 1
+}
+
+pri func celt_prefix.shape_stereo_band!(src: roslice base.u8, band: base.u32[..= 20], dimensions: base.u32[2 ..= 176],
+        blocks: base.u32[..= 8], scale: base.u32[..= 4], bits: base.u32[..= 16383],
+        left: ptr array[960] base.u32, right: ptr array[960] base.u32, start: base.u32,
+        lowband: nptr array[960] base.u32, low_start: base.u32, norm: nptr array[960] base.u32,
+        fill: base.u32) base.status {
+    var status     : base.status
+    var main       : base.u32[..= 16383]
+    var side       : base.u32[..= 16383]
+    var angle      : base.u32[..= 16384]
+    var budget     : base.u32[..= 16383]
+    var prior      : base.u32
+    var extra      : base.u32
+    var sign       : base.u32
+    var st_inv     : base.u32[..= 1]
+    var mid_gain   : base.u32
+    var side_gain  : base.u32
+    var mask       : base.u32
+    var left_fill  : base.u32
+    var side_fill  : base.u32
+    var first_mask : base.u32
+    var selected   : nptr array[960] base.u32
+    var derived    : nptr array[960] base.u32
+
+    if args.blocks == 0 {
+        return "#invalid CELT shape"
+    }
+    status = this.decode_shape_angle!(src: args.src, band: args.band, dimensions: args.dimensions,
+            scale: args.scale, blocks: args.blocks, stereo: true, bits: args.bits, remaining: this.shape_remaining)
+    if not status.is_ok() {
+        return status
+    }
+    angle = this.shape_theta
+    st_inv = this.shape_inversion
+    mid_gain = this.shape_angle_gain(theta: angle)
+    side_gain = this.shape_angle_gain(theta: 16384 ~sat- angle)
+    budget = args.bits ~sat- this.shape_theta_cost
+    this.shape_remaining ~sat-= this.shape_theta_cost
+
+    if args.dimensions == 2 {
+        if (angle <> 0) and (angle <> 16384) {
+            sign = this.entropy.raw!(src: args.src, count: 1)
+            budget ~sat-= 8
+            this.shape_remaining ~sat-= 8
+        }
+        selected = args.left
+        derived = args.right
+        if angle > 8192 {
+            selected = args.right
+            derived = args.left
+        }
+        status = this.shape_mono_band!(src: args.src, band: args.band, dimensions: args.dimensions,
+                blocks: args.blocks, scale: args.scale, bits: budget, dst: selected, start: args.start,
+                lowband: args.lowband, low_start: args.low_start, norm: args.norm,
+                gain: CELT_SHAPE_UNITY, fill: args.fill)
+        if not status.is_ok() {
+            return status
+        }
+        if this.shape_resynth {
+            status = this.shape_stereo_n2!(selected: selected, derived: derived, left: args.left, right: args.right,
+                    start: args.start, mid: mid_gain, side: side_gain, sign: sign)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    } else {
+        main = this.shape_main_bits(bits: budget, delta: this.shape_delta)
+        side = budget ~sat- main
+        prior = this.shape_remaining
+        mask = ((1 as base.u32) << args.blocks) - 1
+        left_fill = args.fill & mask
+        side_fill = (args.fill >> args.blocks) & mask
+        if angle == 0 {
+            side_fill = 0
+        }
+        if angle == 16384 {
+            left_fill = 0
+        }
+        if main >= side {
+            status = this.shape_mono_band!(src: args.src, band: args.band, dimensions: args.dimensions,
+                    blocks: args.blocks, scale: args.scale, bits: main, dst: args.left, start: args.start,
+                    lowband: args.lowband, low_start: args.low_start, norm: args.norm, gain: CELT_SHAPE_UNITY, fill: left_fill)
+            if not status.is_ok() {
+                return status
+            }
+            first_mask = this.shape_mask
+            if angle <> 0 {
+                extra = (main ~sat- (prior ~sat- this.shape_remaining)) ~sat- 24
+                extra ~sat+= side
+                side = extra.min(no_more_than: 16383)
+            }
+            status = this.shape_mono_band!(src: args.src, band: args.band, dimensions: args.dimensions,
+                    blocks: args.blocks, scale: args.scale, bits: side, dst: args.right, start: args.start,
+                    lowband: nullptr, low_start: 0, norm: nullptr, gain: side_gain, fill: side_fill)
+        } else {
+            status = this.shape_mono_band!(src: args.src, band: args.band, dimensions: args.dimensions,
+                    blocks: args.blocks, scale: args.scale, bits: side, dst: args.right, start: args.start,
+                    lowband: nullptr, low_start: 0, norm: nullptr, gain: side_gain, fill: side_fill)
+            if not status.is_ok() {
+                return status
+            }
+            first_mask = this.shape_mask
+            if angle <> 16384 {
+                extra = (side ~sat- (prior ~sat- this.shape_remaining)) ~sat- 24
+                extra ~sat+= main
+                main = extra.min(no_more_than: 16383)
+            }
+            status = this.shape_mono_band!(src: args.src, band: args.band, dimensions: args.dimensions,
+                    blocks: args.blocks, scale: args.scale, bits: main, dst: args.left, start: args.start,
+                    lowband: args.lowband, low_start: args.low_start, norm: args.norm, gain: CELT_SHAPE_UNITY, fill: left_fill)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        this.shape_mask |= first_mask
+        if this.shape_resynth {
+            status = this.shape_stereo_merge!(left: args.left, right: args.right,
+                    start: args.start, count: args.dimensions, mid: mid_gain)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    // The mono-output decoder still consumes the inversion flag, but
+    // ignores it so intensity-stereo channels do not cancel on downmix.
+    if this.shape_resynth and (not this.shape_disable_inv) and (st_inv <> 0) {
+        status = this.shape_negate!(dst: args.right, start: args.start, count: args.dimensions)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_mono_band!(src: roslice base.u8, band: base.u32[..= 20], dimensions: base.u32[..= 176],
+        blocks: base.u32[..= 8], scale: base.u32[..= 4], bits: base.u32[..= 16383], dst: nptr array[960] base.u32,
+        start: base.u32, lowband: nptr array[960] base.u32, low_start: base.u32, norm: nptr array[960] base.u32,
+        gain: base.u32, fill: base.u32) base.status {
+    var status      : base.status
+    var count       : base.u32
+    var blocksize   : base.u32
+    var tf          : base.i32[-3 ..= 3]
+    var recombine   : base.u32[..= 3]
+    var time_divide : base.u32
+    var fill        : base.u32
+    var fold        : nptr array[960] base.u32
+    var temp        : nptr array[960] base.u32
+    var order_span  : base.u32
+    var order_pitch : base.u32
+    var i           : base.u32
+    var factor      : base.u32
+    var stride      : base.u32
+    var span        : base.u32
+
+    if args.blocks == 0 {
+        return "#invalid CELT shape"
+    }
+    tf = this.alloc_tf[args.band]
+    count = args.blocks
+    blocksize = args.dimensions / args.blocks
+    fill = args.fill
+    temp = this.shape_fold_buffer[..] as ptr array[960] base.u32
+    if this.shape_resynth and (args.lowband <> nullptr) {
+        status = this.shape_copy!(dst: temp, out_start: 0, src: args.lowband, in_start: args.low_start, count: args.dimensions)
+        if not status.is_ok() {
+            return status
+        }
+        fold = temp
+    }
+    if tf <= -1 {
+        while ((blocksize & 1) == 0) and (tf <= -1) and (count <= 8) {
+            if fold <> nullptr {
+                span = blocksize
+                if span > 176 {
+                    return "#invalid CELT shape"
+                }
+                status = this.shape_haar!(dst: temp, start: 0, span: span, stride: count)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            fill |= fill ~mod<< count
+            count <<= 1
+            blocksize >>= 1
+            tf += (1 as base.i32)
+            time_divide ~sat+= 1
+        }
+    } else {
+        recombine = tf as base.u32
+        while (i < recombine) and (i < 3) {
+            if fold <> nullptr {
+                status = this.shape_haar!(dst: temp, start: 0, span: args.dimensions >> i, stride: (1 as base.u32) << i)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            fill = (CELT_SHAPE_MASK_INTERLEAVE[fill & 15] as base.u32) |
+                    ((CELT_SHAPE_MASK_INTERLEAVE[(fill >> 4) & 15] as base.u32) << 2)
+            i ~sat+= 1
+        }
+        count >>= recombine
+        blocksize ~mod<<= recombine
+    }
+    if (count == 0) or (count > 16) {
+        return "#invalid CELT shape"
+    }
+    order_span = blocksize >> recombine
+    order_pitch = count << recombine
+    if (order_span > 176) or (order_pitch > 16) {
+        return "#invalid CELT shape"
+    }
+    if (count > 1) and (fold <> nullptr) {
+        status = this.shape_reorder!(dst: temp, start: 0, span: order_span,
+                stride: order_pitch, hadamard: args.blocks == 1, inverse: false)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.shape_partition!(src: args.src, band: args.band, dimensions: args.dimensions,
+            blocks: count, scale: args.scale, bits: args.bits, dst: args.dst, start: args.start,
+            lowband: fold, gain: args.gain, fill: fill)
+    if not status.is_ok() {
+        return status
+    }
+    if not this.shape_resynth {
+        return ok
+    }
+    if count > 1 {
+        status = this.shape_reorder!(dst: args.dst, start: args.start, span: order_span,
+                stride: order_pitch, hadamard: args.blocks == 1, inverse: true)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    while time_divide > 0 {
+        count >>= 1
+        blocksize ~mod<<= 1
+        if (count > 16) or (blocksize > 176) {
+            return "#invalid CELT shape"
+        }
+        this.shape_mask |= this.shape_mask >> count
+        status = this.shape_haar!(dst: args.dst, start: args.start, span: blocksize, stride: count)
+        if not status.is_ok() {
+            return status
+        }
+        time_divide ~sat-= 1
+    }
+    i = 0
+    while (i < recombine) and (i < 3) {
+        if this.shape_mask >= 16 {
+            return "#invalid CELT shape"
+        }
+        this.shape_mask = CELT_SHAPE_MASK_DEINTERLEAVE[this.shape_mask] as base.u32
+        stride = (1 as base.u32) << i
+        span = args.dimensions >> i
+        status = this.shape_haar!(dst: args.dst, start: args.start, span: span, stride: stride)
+        if not status.is_ok() {
+            return status
+        }
+        i ~sat+= 1
+    }
+    this.shape_mask &= ((1 as base.u32) << args.blocks) - 1
+    if args.norm <> nullptr {
+        factor = CELT_SHAPE_FOLD_GAIN[this.duration_index][args.band] as base.u32
+        status = this.shape_save_fold!(dst: args.norm, src: args.dst, start: args.start,
+                count: args.dimensions, factor: factor)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_main_bits(bits: base.u32[..= 16383], delta: base.i32) base.u32[..= 16383] {
+    var numerator : base.u32
+    var magnitude : base.u64
+
+    if args.delta <= -1 {
+        magnitude = ((0 as base.i64) - (args.delta as base.i64)) as base.u64
+        numerator = args.bits ~sat+ (magnitude as base.u32)
+    } else {
+        numerator = args.bits ~sat- (args.delta as base.u32)
+    }
+    numerator >>= 1
+    return numerator.min(no_more_than: args.bits)
+}
+
+// The reference can recurse four times (LM=3 to LM=-1). The explicit DFS
+// preserves its entropy order and transfers unused budget after each first
+// child before visiting the second.
+pri func celt_prefix.shape_partition!(src: roslice base.u8, band: base.u32[..= 20], dimensions: base.u32[..= 176],
+        blocks: base.u32[..= 16], scale: base.u32[..= 4], bits: base.u32[..= 16383], dst: nptr array[960] base.u32,
+        start: base.u32, lowband: nptr array[960] base.u32, gain: base.u32, fill: base.u32) base.status {
+    var phases     : array[5] base.u32[..= 2]
+    var dims       : array[5] base.u32[..= 176]
+    var blocks     : array[5] base.u32[..= 16]
+    var scales     : array[5] base.u32[..= 4]
+    var targets    : array[5] base.u32[..= 16383]
+    var first_size : array[5] base.u32[..= 16383]
+    var second     : array[5] base.u32[..= 16383]
+    var snapshots  : array[5] base.u32
+    var rebalance  : array[5] base.u32[..= 1]
+    var offsets    : array[5] base.u32
+    var gains      : array[5] base.u32
+    var fills      : array[5] base.u32
+    var next_pos   : array[5] base.u32
+    var next_gain  : array[5] base.u32
+    var next_fill  : array[5] base.u32
+    var mask_shift : array[5] base.u32[..= 8]
+    var first_side : array[5] base.bool
+    var prior_mask : array[5] base.u32
+    var depth      : base.u32[..= 4]
+    var parent     : base.u32[..= 3]
+    var child      : base.u32[..= 4]
+    var visits     : base.u32
+    var dimensions : base.u32[..= 176]
+    var bcount     : base.u32[..= 16]
+    var scale      : base.u32[..= 4]
+    var bits       : base.u32[..= 16383]
+    var cache      : base.u32
+    var highest    : base.u32[..= 40]
+    var cost       : base.u32
+    var delta      : base.i32
+    var adjustment : base.i32
+    var main       : base.u32[..= 16383]
+    var side       : base.u32[..= 16383]
+    var extra      : base.u32
+    var status     : base.status
+    var frame_gain : base.u32
+    var main_gain  : base.u32
+    var side_gain  : base.u32
+    var frame_fill : base.u32
+    var main_fill  : base.u32
+    var side_fill  : base.u32
+    var right_pos  : base.u32
+    var blockmask  : base.u32
+    var origin     : base.u32
+
+    dims[0] = args.dimensions
+    blocks[0] = args.blocks
+    scales[0] = args.scale
+    targets[0] = args.bits
+    gains[0] = args.gain
+    fills[0] = args.fill
+    while visits < 64 {
+        visits ~sat+= 1
+        if phases[depth] == 2 {
+            if not first_side[depth] {
+                this.shape_mask ~mod<<= mask_shift[depth]
+            }
+            this.shape_mask |= prior_mask[depth]
+            if depth == 0 {
+                return ok
+            }
+            depth ~sat-= 1
+            continue
+        }
+        if depth < 4 {
+            parent = depth
+            child = depth + 1
+            if phases[parent] == 1 {
+                prior_mask[parent] = this.shape_mask
+                if first_side[parent] {
+                    prior_mask[parent] ~mod<<= mask_shift[parent]
+                }
+                extra = 0
+                if rebalance[parent] <> 0 {
+                    extra = (first_size[parent] ~sat- (snapshots[parent] ~sat- this.shape_remaining)) ~sat- 24
+                }
+                extra ~sat+= second[parent]
+                targets[child] = extra.min(no_more_than: 16383)
+                offsets[child] = next_pos[parent]
+                gains[child] = next_gain[parent]
+                fills[child] = next_fill[parent]
+                phases[parent] = 2
+                phases[child] = 0
+                depth = child
+                continue
+            }
+        }
+        dimensions = dims[depth]
+        bcount = blocks[depth]
+        scale = scales[depth]
+        bits = targets[depth]
+        frame_gain = gains[depth]
+        frame_fill = fills[depth]
+        origin = offsets[depth]
+        cache = this.pulse_cache_offset(band: args.band, scale: scale)
+        if cache >= 392 {
+            return "#invalid CELT shape"
+        }
+        highest = this.pulse_cache_size(offset: cache)
+        cost = this.pulse_cache_cost(offset: cache, pulses: highest)
+        if (scale <> 0) and (dimensions > 2) and (bits > (cost ~sat+ 11)) {
+            if (depth >= 4) or (bcount == 0) {
+                return "#invalid CELT shape"
+            }
+            parent = depth
+            child = depth + 1
+            dimensions >>= 1
+            scale ~sat-= 1
+            if dimensions < 2 {
+                return "#invalid CELT shape"
+            }
+            status = this.decode_shape_angle!(src: args.src, band: args.band, dimensions: dimensions,
+                    scale: scale, blocks: bcount, stereo: false, bits: bits, remaining: this.shape_remaining)
+            if not status.is_ok() {
+                return status
+            }
+            delta = this.shape_delta
+            if (bcount > 1) and (this.shape_theta <> 0) and (this.shape_theta <> 16384) {
+                if this.shape_theta > 8192 {
+                    adjustment = this.shape_floor_shift(value: delta, shift: 5 ~sat- scale)
+                    delta -= adjustment
+                } else {
+                    adjustment = ((dimensions << 3) >> (6 ~sat- scale)) as base.i32
+                    delta += adjustment
+                    if delta > (0 as base.i32) {
+                        delta = 0
+                    }
+                }
+            }
+            bits ~sat-= this.shape_theta_cost
+            this.shape_remaining ~sat-= this.shape_theta_cost
+            main = this.shape_main_bits(bits: bits, delta: delta)
+            side = bits ~sat- main
+            mask_shift[parent] = bcount >> 1
+            if bcount == 1 {
+                frame_fill = (frame_fill & 1) | (frame_fill ~mod<< 1)
+            }
+            bcount = (bcount + 1) >> 1
+            blockmask = ((1 as base.u32) << bcount) - 1
+            main_fill = frame_fill & blockmask
+            side_fill = (frame_fill >> bcount) & blockmask
+            if this.shape_theta == 0 {
+                side_fill = 0
+            }
+            if this.shape_theta == 16384 {
+                main_fill = 0
+            }
+            main_gain = this.shape_pvq.multiply_floor(a: frame_gain,
+                    b: this.shape_angle_gain(theta: this.shape_theta), shift: 31)
+            side_gain = this.shape_pvq.multiply_floor(a: frame_gain,
+                    b: this.shape_angle_gain(theta: 16384 ~sat- this.shape_theta), shift: 31)
+            right_pos = origin ~sat+ dimensions
+            rebalance[parent] = 0
+            if main >= side {
+                first_side[parent] = false
+                first_size[parent] = main
+                second[parent] = side
+                offsets[child] = origin
+                gains[child] = main_gain
+                fills[child] = main_fill
+                next_pos[parent] = right_pos
+                next_gain[parent] = side_gain
+                next_fill[parent] = side_fill
+                if this.shape_theta <> 0 {
+                    rebalance[parent] = 1
+                }
+            } else {
+                first_side[parent] = true
+                first_size[parent] = side
+                second[parent] = main
+                offsets[child] = right_pos
+                gains[child] = side_gain
+                fills[child] = side_fill
+                next_pos[parent] = origin
+                next_gain[parent] = main_gain
+                next_fill[parent] = main_fill
+                if this.shape_theta <> 16384 {
+                    rebalance[parent] = 1
+                }
+            }
+            snapshots[parent] = this.shape_remaining
+            phases[parent] = 1
+            phases[child] = 0
+            dims[child] = dimensions
+            scales[child] = scale
+            blocks[child] = bcount
+            targets[child] = first_size[parent]
+            depth = child
+        } else {
+            status = this.shape_pulse_leaf!(src: args.src, dimensions: dimensions, cache: cache, bits: bits,
+                    dst: args.dst, start: args.start ~sat+ origin, lowband: args.lowband, low_start: origin,
+                    gain: frame_gain, blocks: bcount, fill: frame_fill)
+            if not status.is_ok() {
+                return status
+            }
+            if depth == 0 {
+                return ok
+            }
+            depth ~sat-= 1
+        }
+    }
+    return "#invalid CELT shape"
+}
+
+pri func celt_prefix.shape_pulse_leaf!(src: roslice base.u8, dimensions: base.u32[..= 176],
+        cache: base.u32, bits: base.u32[..= 16383], dst: nptr array[960] base.u32, start: base.u32,
+        lowband: nptr array[960] base.u32, low_start: base.u32, gain: base.u32, blocks: base.u32[..= 16],
+        fill: base.u32) base.status {
+    var pseudo : base.u32[..= 40]
+    var count  : base.u32[..= 128]
+    var cost   : base.u32
+    var total  : base.u32
+    var code   : base.u32
+    var status : base.status
+    var i      : base.u32
+    var index  : base.u32
+
+    if (args.dst == nullptr) {
+        return "#invalid CELT shape"
+    }
+
+    this.shape_mask = 0
+    pseudo = this.shape_pulse_index(offset: args.cache, bits: args.bits)
+    cost = this.pulse_cache_cost(offset: args.cache, pulses: pseudo)
+    while (pseudo > 0) and (cost > this.shape_remaining) {
+        pseudo ~sat-= 1
+        cost = this.pulse_cache_cost(offset: args.cache, pulses: pseudo)
+    }
+    this.shape_remaining ~sat-= cost
+    if pseudo == 0 {
+        if this.shape_resynth {
+            status = this.shape_fold_leaf!(dst: args.dst, start: args.start, lowband: args.lowband,
+                    low_start: args.low_start, count: args.dimensions, gain: args.gain, blocks: args.blocks, fill: args.fill)
+            return status
+        }
+        return ok
+    }
+    count = this.shape_pulse_count(index: pseudo)
+    total = this.shape_pvq.count(dimensions: args.dimensions, pulses: count)
+    if total < 2 {
+        return "#invalid CELT shape"
+    }
+    code = this.entropy.uint!(src: args.src, total: total)
+    if this.entropy.failed() <> 0 {
+        return "#invalid CELT shape"
+    }
+    status = this.shape_pvq.decode!(dimensions: args.dimensions, pulses: count, index: code)
+    if not status.is_ok() {
+        return status
+    }
+    this.shape_words ~sat+= 1
+    if this.shape_resynth {
+        status = this.shape_pvq.reconstruct!(gain_q31: args.gain, blocks: args.blocks, spread: this.alloc_spread)
+        if not status.is_ok() {
+            return status
+        }
+        this.shape_mask = this.shape_pvq.collapse_mask()
+        while i < args.dimensions {
+            index = args.start ~sat+ i
+            if (index >= 960) or (args.dst == nullptr) {
+                return "#invalid CELT shape"
+            }
+            args.dst[index] = this.shape_pvq.coefficient_bits(index: i)
+            i ~sat+= 1
+        }
+    }
+    return ok
+}

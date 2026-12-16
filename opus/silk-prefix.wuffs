@@ -1,0 +1,168 @@
+// SILK-only global header, RFC 6716 section 4.2.3. Based on libopus 1.6.1
+// silk/dec_API.c. Copyright (c) 2006-2011 Skype Limited.
+// See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK header"
+pub status "#unsupported SILK primary indices with stereo or LBRR"
+
+pub struct silk_prefix?(
+        frame_bytes     : base.u64[..= 1275],
+        channels        : base.u32[..= 2],
+        frames          : base.u32[..= 3],
+        subframes       : base.u32[..= 4],
+        fs_khz          : base.u32[..= 16],
+        ready           : base.bool,
+        next_frame      : base.u32[..= 3],
+        pulses_pending  : base.bool,
+        pulse_length    : base.u32[..= 320],
+        vad             : array[2] base.u32[..= 7],
+        lbrr            : array[2] base.u32[..= 7],
+        signal          : base.u32[..= 2],
+        previous_signal : array[2] base.u32[..= 2],
+        previous_lag    : array[2] base.i32[-32 ..= 288],
+        offset          : base.u32[..= 1],
+        gain            : array[4] base.u32[..= 63],
+        lpc_order       : base.u32[..= 16],
+        nlsf_vector     : base.u32[..= 31],
+        nlsf            : array[16] base.i32,
+        nlsf_interp     : base.u32[..= 4],
+        lag             : base.i32[-32 ..= 288],
+        contour         : base.u32[..= 33],
+        periodicity     : base.u32[..= 2],
+        ltp             : array[4] base.u32[..= 31],
+        ltp_scale       : base.u32[..= 2],
+        noise_seed      : base.u32[..= 3],
+        pulses          : array[320] base.i32[-17407 ..= 17407],
+) + (
+        entropy : range_reader,
+)
+
+// Accept the SILK bytes of one Opus frame, excluding the packet framing.
+// samples is the duration at 48 kHz. bandwidth is packet.bandwidth().
+// VAD and LBRR masks have one bit per internal SILK frame, earliest first.
+pub func silk_prefix.decode!(
+        src: roslice base.u8,
+        samples: base.u32,
+        bandwidth: base.u32,
+        channels: base.u32) base.status {
+    var status  : base.status
+    var channel : base.u32
+    var frame   : base.u32
+    var bit     : base.u32[..= 1]
+    var mask    : base.u32[..= 7]
+    var symbol  : base.u32
+    if (args.src.length() == 0) or (args.src.length() > 1275) or
+            (args.channels < 1) or (args.channels > 2) {
+        return "#invalid SILK header"
+    }
+
+    this.frames = 1
+    this.subframes = 4
+    if args.samples == 480 {
+        this.subframes = 2
+    } else if args.samples == 1920 {
+        this.frames = 2
+    } else if args.samples == 2880 {
+        this.frames = 3
+    } else if args.samples <> 960 {
+        return "#invalid SILK header"
+    }
+    if args.bandwidth == 4000 {
+        this.fs_khz = 8
+    } else if args.bandwidth == 6000 {
+        this.fs_khz = 12
+    } else if args.bandwidth == 8000 {
+        this.fs_khz = 16
+    } else {
+        return "#invalid SILK header"
+    }
+
+    this.channels = args.channels
+    this.frame_bytes = args.src.length()
+    status = this.entropy.start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.vad[0] = 0
+    this.vad[1] = 0
+    this.lbrr[0] = 0
+    this.lbrr[1] = 0
+    this.lpc_order = 0
+    this.signal = 0
+    this.lag = 0
+    this.previous_signal[0] = 0
+    this.previous_signal[1] = 0
+    this.previous_lag[0] = 0
+    this.previous_lag[1] = 0
+    this.next_frame = 0
+    this.pulses_pending = false
+    this.pulse_length = 0
+    while (channel < this.channels) and (channel < 2) {
+        frame = 0
+        mask = 0
+        while (frame < this.frames) and (frame < 3),
+                inv channel < 2, {
+            bit = this.entropy.bit_logp!(src: args.src, logp: 1)
+            mask |= bit << frame
+            frame ~sat+= 1
+        }
+        this.vad[channel] = mask
+        this.lbrr[channel] = this.entropy.bit_logp!(src: args.src, logp: 1)
+        channel ~sat+= 1
+    }
+    channel = 0
+    while (channel < this.channels) and (channel < 2) {
+        if this.lbrr[channel] <> 0 {
+            symbol = 0
+            if this.frames == 2 {
+                symbol = this.entropy.icdf!(src: args.src, cdf: SILK_LBRR_2[..], precision: 8)
+            } else if this.frames == 3 {
+                symbol = this.entropy.icdf!(src: args.src, cdf: SILK_LBRR_3[..], precision: 8)
+            }
+            if symbol > 6 {
+                return "#invalid SILK header"
+            }
+            this.lbrr[channel] = symbol + 1
+        }
+        channel ~sat+= 1
+    }
+    if (this.entropy.failed() <> 0) or ((this.entropy.tell() as base.u64) > (8 * this.frame_bytes)) {
+        return "#invalid SILK header"
+    }
+    this.ready = true
+    return ok
+}
+
+pub func silk_prefix.frame_count() base.u32 {
+    return this.frames
+}
+
+pub func silk_prefix.subframe_count() base.u32 {
+    return this.subframes
+}
+
+pub func silk_prefix.coded_sample_rate() base.u32 {
+    return this.fs_khz * 1000
+}
+
+pub func silk_prefix.vad_mask(channel: base.u32) base.u32 {
+    if (args.channel >= 2) or (args.channel >= this.channels) {
+        return 0
+    }
+    return this.vad[args.channel]
+}
+
+pub func silk_prefix.lbrr_mask(channel: base.u32) base.u32 {
+    if (args.channel >= 2) or (args.channel >= this.channels) {
+        return 0
+    }
+    return this.lbrr[args.channel]
+}
+
+pub func silk_prefix.tell() base.u32 {
+    return this.entropy.tell()
+}
+
+pub func silk_prefix.final_range() base.u32 {
+    return this.entropy.final_range()
+}

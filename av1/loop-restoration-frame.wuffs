@@ -1,0 +1,548 @@
+// Restoration unit scheduling and postfilter application, AV1 §§6.10 and 7.17.
+
+pri struct restoration_state?(
+    types : base.u32[..= 63],
+    width : base.u32[..= 32768],
+    superres_denom : base.u32[..= 16],
+    packed_halo : base.bool,
+    // Preserve 4:2:0 for independent restoration callers using zero init.
+    full_x : base.bool,
+    full_y : base.bool,
+    height : base.u32[..= 16384],
+    bit_depth : base.u32[..= 12],
+    luma_log2 : base.u32[..= 8],
+    chroma_log2 : base.u32[..= 8],
+    pitch : base.u32[..= 512],
+    plane_records : base.u32[..= 131072],
+    table_start : base.u64,
+) + (
+    models : array[3] array[15] base.u16,
+    reference : array[3] array[6] base.u32,
+    projection : array[3] array[2] base.u32,
+    wiener : wiener_filter,
+    sgr : sgr_filter,
+)
+
+pri func tile_decoder.reset_restoration_models!() {
+    this.restoration.models[0][0] = 11570
+    this.restoration.models[0][1] = 32768
+    this.restoration.models[0][2] = 0
+    this.restoration.models[1][0] = 16855
+    this.restoration.models[1][1] = 32768
+    this.restoration.models[1][2] = 0
+    this.restoration.models[2][0] = 9413
+    this.restoration.models[2][1] = 22581
+    this.restoration.models[2][2] = 32768
+    this.restoration.models[2][3] = 0
+}
+
+pri func tile_decoder.reset_restoration_references!() {
+    var plane : base.u32[..= 3]
+
+    this.entropy.reset_wiener_references!(references: this.restoration.reference[..] as ptr array[3] array[6] base.u32)
+    while plane < 3 {
+        this.restoration.projection[plane][0] = 64  // -32 + 96.
+        this.restoration.projection[plane][1] = 63  // 31 + 32.
+        plane += 1
+    }
+}
+
+pri func frame_header.parse_restoration!(src: roslice base.u8, monochrome: base.bool,
+        use_128_superblock: base.bool) {
+    var code : base.u32
+    var chroma : base.u32
+    var side_log2 : base.u32[..= 8]
+
+    code = this.bits.read!(src: args.src, n: 2)
+    if not args.monochrome {
+        chroma = this.bits.read!(src: args.src, n: 4)
+    }
+    this.restoration_types = (code & 3) | (((chroma >> 2) & 3) << 2) | ((chroma & 3) << 4)
+    if this.restoration_types == 0 {
+        return nothing
+    }
+    this.no_filter = false
+    this.restoration_active = true
+    side_log2 = 7
+    if not args.use_128_superblock {
+        code = this.bits.read!(src: args.src, n: 1)
+        side_log2 = 6 + (code & 1)
+    }
+    if side_log2 == 7 {
+        code = this.bits.read!(src: args.src, n: 1)
+        side_log2 = 7 + (code & 1)
+    }
+    this.restoration_y_log2 = side_log2
+    this.restoration_uv_log2 = side_log2
+    // lr_uv_shift is absent for 4:2:2 and 4:4:4.
+    if (chroma <> 0) and (this.sub_x <> 0) and (this.sub_y <> 0) {
+        code = this.bits.read!(src: args.src, n: 1)
+        this.restoration_uv_log2 = side_log2 ~sat- (code & 1)
+    }
+}
+
+// Each plane has room for a record per 64x64 luma region, enough for
+// the smallest luma units. Only 4:2:0 allows half-size chroma units.
+// Each record holds
+// a nonzero decoded-unit marker and either Wiener taps or SGR parameters.
+pri func decoder.restoration_table_len() base.u32 {
+    return this.frame.restoration_table_len()
+}
+
+pri func frame_header.restoration_table_len() base.u32 {
+    var columns : base.u32[..= 512]
+    var rows : base.u32[..= 256]
+
+    if not this.restoration_active {
+        return 0
+    }
+    columns = (this.output_width().min(no_more_than: 32768) + 63) >> 6
+    rows = (this.height.min(no_more_than: 16384) + 63) >> 6
+    return 21 * columns * rows
+}
+
+pri func decoder.prepare_restoration!(offset: base.u64) {
+    this.tile.restoration.superres_denom = this.frame.superres_denom
+    this.tile.restoration.full_x = this.frame.sub_x == 0
+    this.tile.restoration.full_y = this.frame.sub_y == 0
+    this.tile.restoration.configure!(types: this.frame.restoration_types,
+            width: this.frame.output_width().min(no_more_than: 32768),
+            height: this.frame.height.min(no_more_than: 16384),
+            bit_depth: this.sequence.bit_depth,
+            luma_log2: this.frame.restoration_y_log2, chroma_log2: this.frame.restoration_uv_log2,
+            table_start: args.offset)
+}
+
+pri func restoration_state.configure!(types: base.u32[..= 63], width: base.u32[..= 32768],
+        height: base.u32[..= 16384], bit_depth: base.u32[..= 12],
+        luma_log2: base.u32[..= 8], chroma_log2: base.u32[..= 8],
+        table_start: base.u64) {
+    this.types = args.types
+    this.width = args.width
+    this.height = args.height
+    this.bit_depth = args.bit_depth
+    this.luma_log2 = args.luma_log2
+    this.chroma_log2 = args.chroma_log2
+    this.pitch = (args.width + 63) >> 6
+    this.plane_records = this.pitch * ((args.height + 63) >> 6)
+    this.table_start = args.table_start
+}
+
+pri func restoration_state.plane_shift_x(plane: base.u32[..= 2]) base.u32[..= 1] {
+    if (args.plane == 0) or this.full_x {
+        return 0
+    }
+    return 1
+}
+
+pri func restoration_state.plane_shift_y(plane: base.u32[..= 2]) base.u32[..= 1] {
+    if (args.plane == 0) or this.full_y {
+        return 0
+    }
+    return 1
+}
+
+pri func restoration_state.unit_log2(plane: base.u32[..= 2]) base.u32[..= 8] {
+    if args.plane == 0 {
+        return this.luma_log2
+    }
+    return this.chroma_log2
+}
+
+pri func restoration_state.plane_extent(luma: base.u32[..= 32768],
+        subsample: base.u32[..= 1]) base.u32[..= 32768] {
+    if args.subsample == 0 {
+        return args.luma
+    }
+    return (args.luma + 1) >> 1
+}
+
+pri func restoration_state.unit_count(extent: base.u32[..= 32768],
+        unit_log2: base.u32[..= 8]) base.u32[..= 32768] {
+    var rounded : base.u32
+    rounded = (args.extent + ((1 as base.u32) << (args.unit_log2 ~sat- 1))) >> args.unit_log2
+    return rounded.max(no_less_than: 1).min(no_more_than: 32768)
+}
+
+pri func restoration_state.record_offset(plane: base.u32[..= 2], col: base.u32,
+        row: base.u32) base.u64 {
+    var index : base.u64
+    index = ((args.plane * this.plane_records) as base.u64) +
+            ((args.row as base.u64) * (this.pitch as base.u64)) + (args.col as base.u64)
+    return this.table_start ~sat+ (7 * index)
+}
+
+// Before the root partition symbol, read all scheduled units whose top-left
+// corners (before the output stripe offset) belong to this coded superblock.
+pri func tile_decoder.read_restoration_sb!(src: roslice base.u8, work: slice base.u8,
+        x: base.u32, y: base.u32, sb_side: base.u32[..= 32]) base.status {
+    var plane : base.u32[..= 3]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var unit_log2 : base.u32[..= 8]
+    var rounding : base.u32
+    var sb_x : base.u32
+    var sb_y : base.u32
+    var side_x : base.u32
+    var side_y : base.u32
+    var first_col : base.u32
+    var row : base.u32
+    var col : base.u32
+    var cols : base.u32
+    var rows : base.u32
+    var frame_type : base.u32[..= 3]
+    var at : base.u64
+    var at_end : base.u64
+    var record : slice base.u8
+    var status : base.status
+
+    while plane < 3 {
+        frame_type = (this.restoration.types >> (plane * 2)) & 3
+        if frame_type <> 0 {
+            sub_x = this.restoration.plane_shift_x(plane: plane)
+            sub_y = this.restoration.plane_shift_y(plane: plane)
+            unit_log2 = this.restoration.unit_log2(plane: plane)
+            rounding = ((1 as base.u32) << unit_log2) ~sat- 1
+            sb_x = ((args.x ~sat+ this.lossy.tile_col) ~mod<< 2) >> sub_x
+            sb_y = ((args.y ~sat+ this.lossy.tile_row) ~mod<< 2) >> sub_y
+            side_x = (args.sb_side << 2) >> sub_x
+            side_y = (args.sb_side << 2) >> sub_y
+            first_col = (sb_x ~sat+ rounding) >> unit_log2
+            if this.restoration.superres_denom > 8 {
+                first_col = ((sb_x ~mod* this.restoration.superres_denom) ~sat+
+                        ((rounding ~mod<< 3) ~sat+ 7)) >> (unit_log2 + 3)
+            }
+            row = (sb_y ~sat+ rounding) >> unit_log2
+            cols = this.restoration.unit_count(extent: this.restoration.plane_extent(
+                    luma: this.restoration.width, subsample: sub_x), unit_log2: unit_log2)
+            rows = this.restoration.unit_count(extent: this.restoration.plane_extent(
+                    luma: this.restoration.height, subsample: sub_y), unit_log2: unit_log2)
+            if this.restoration.superres_denom > 8 {
+                cols = cols.min(no_more_than: (((sb_x ~sat+ side_x) ~mod* this.restoration.superres_denom) ~sat+
+                        ((rounding ~mod<< 3) ~sat+ 7)) >> (unit_log2 + 3))
+            } else {
+                cols = cols.min(no_more_than: ((sb_x ~sat+ side_x) ~sat+ rounding) >> unit_log2)
+            }
+            rows = rows.min(no_more_than: ((sb_y ~sat+ side_y) ~sat+ rounding) >> unit_log2)
+            while row < rows,
+                    inv plane < 3, {
+                col = first_col
+                while col < cols,
+                        inv plane < 3, {
+                    at = this.restoration.record_offset(plane: plane, col: col, row: row)
+                    at_end = at ~sat+ 7
+                    if (at > at_end) or (at_end > args.work.length()) {
+                        return "#short AV1 work buffer"
+                    }
+                    record = args.work[at .. at_end]
+                    status = this.read_restoration_record!(src: args.src, record: record,
+                            plane: plane, frame_type: frame_type)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    col ~sat+= 1
+                }
+                row ~sat+= 1
+            }
+        }
+        plane += 1
+    }
+    if this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func tile_decoder.read_restoration_record!(src: roslice base.u8, record: slice base.u8,
+        plane: base.u32[..= 2], frame_type: base.u32[..= 3]) base.status {
+    var model : base.u32[..= 2]
+    var alphabet : base.u32[..= 3]
+    var unit : base.u32
+    var tap : base.u32[..= 6]
+    var preset : base.u32
+
+    if args.record.length() < 7 {
+        return "#short AV1 work buffer"
+    }
+    alphabet = 2
+    if args.frame_type == 3 {
+        model = 1
+    } else if args.frame_type == 1 {
+        model = 2
+        alphabet = 3
+    }
+    unit = this.entropy.read_symbol!(src: args.src,
+            cdf: this.restoration.models[model][..] as ptr array[15] base.u16,
+            n: alphabet, adapt: this.adapt)
+    if args.frame_type == 3 {
+        unit = (unit & 1) << 1
+    }
+    args.record[0] = ((unit & 3) + 1) as base.u8
+    if unit == 1 {
+        this.entropy.read_wiener_coefficients!(src: args.src,
+                references: this.restoration.reference[args.plane][..] as ptr array[6] base.u32,
+                chroma: args.plane <> 0)
+        while tap < 6,
+                inv args.record.length() >= 7, {
+            args.record[1 + (tap as base.u64)] =
+                    (this.restoration.reference[args.plane][tap] & 63) as base.u8
+            tap += 1
+        }
+    } else if unit == 2 {
+        preset = this.entropy.read_sgr_coefficients!(src: args.src,
+                references: this.restoration.projection[args.plane][..] as ptr array[2] base.u32)
+        args.record[1] = (preset & 15) as base.u8
+        args.record[2] = (this.restoration.projection[args.plane][0] & 127) as base.u8
+        args.record[3] = (this.restoration.projection[args.plane][1] & 127) as base.u8
+    }
+    return ok
+}
+
+pri func restoration_state.restore_color!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, metadata: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.restore_color_stripes!(dst: args.dst, deblocked: args.deblocked, cdef: args.cdef,
+            metadata: args.metadata, first_stripe: 0, stripe_count: this.stripe_count())
+    return status
+}
+
+pri func restoration_state.stripe_count() base.u32[..= 257] {
+    return (this.height + 71) >> 6
+}
+
+// Every worker uses the full immutable inputs and its own restoration state.
+// Stripe 0 covers the first 56 luma rows; subsequent stripes cover 64 each.
+// Chroma uses the same stripe numbers. Only 4:2:0 halves the row coordinates.
+// The final stripe also copies plane padding to the eight-sample luma boundary.
+pri func restoration_state.restore_color_stripes!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, metadata: roslice base.u8, first_stripe: base.u32,
+        stripe_count: base.u32) base.status {
+    var plane : base.u32[..= 3]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var stride : base.u32[..= 65536]
+    var padded_height : base.u32[..= 16384]
+    var byte_shift : base.u32[..= 1]
+    var last_stripe : base.u32[..= 257]
+    var total_stripes : base.u32[..= 257]
+    var stripe_end : base.u32
+    var first_y : base.u32
+    var end_y : base.u32
+    var copy_end_y : base.u32
+    var halo_offset : base.u64
+    var halo_end : base.u64
+    var plane_offset : base.u64
+    var plane_end : base.u64
+    var copy_start : base.u64
+    var copy_end : base.u64
+    var status : base.status
+
+    if (args.dst.length() <> args.cdef.length()) or
+            ((not this.packed_halo) and (args.dst.length() <> args.deblocked.length())) {
+        return "#short AV1 work buffer"
+    }
+    total_stripes = this.stripe_count()
+    stripe_end = args.first_stripe ~sat+ args.stripe_count
+    if stripe_end > total_stripes {
+        return base."#bad argument"
+    }
+    if args.stripe_count == 0 {
+        return ok
+    }
+    last_stripe = stripe_end.min(no_more_than: total_stripes)
+    if this.bit_depth > 8 {
+        byte_shift = 1
+    }
+    while plane < 3 {
+        sub_x = this.plane_shift_x(plane: plane)
+        sub_y = this.plane_shift_y(plane: plane)
+        stride = ((((this.width + 7) >> 3) << 3) >> sub_x) << byte_shift
+        padded_height = (((this.height + 7) >> 3) << 3) >> sub_y
+        plane_end = plane_offset ~sat+ ((stride as base.u64) * (padded_height as base.u64))
+        halo_end = plane_end
+        this.wiener.source.halo_log = 0
+        this.sgr.source.halo_log = 0
+        if this.packed_halo {
+            this.wiener.source.halo_log = 6 ~sat- sub_y
+            this.sgr.source.halo_log = 6 ~sat- sub_y
+            halo_end = halo_offset ~sat+ (((stride * ((this.height + 7) >> 6)) * 4) as base.u64)
+        }
+        if (plane_offset > plane_end) or (plane_end > args.dst.length()) or
+                (halo_offset > halo_end) or (halo_end > args.deblocked.length()) or
+                (plane_end > args.cdef.length()) {
+            return "#short AV1 work buffer"
+        }
+        first_y = (((args.first_stripe.min(no_more_than: 256) << 6) ~sat- 8) >> sub_y)
+        end_y = (((last_stripe << 6) ~sat- 8) >> sub_y)
+        copy_end_y = end_y
+        if last_stripe == total_stripes {
+            copy_end_y = padded_height
+        }
+        copy_start = plane_offset ~sat+ ((first_y as base.u64) ~mod* (stride as base.u64))
+        copy_end = plane_offset ~sat+ ((copy_end_y as base.u64) ~mod* (stride as base.u64))
+        if (copy_start > copy_end) or (copy_end > plane_end) or
+                (copy_end > args.dst.length()) or (copy_end > args.cdef.length()) {
+            return "#short AV1 work buffer"
+        }
+        args.dst[copy_start .. copy_end].copy_from_slice!(s: args.cdef[copy_start .. copy_end])
+        if ((this.types >> (plane * 2)) & 3) <> 0 {
+            status = this.restore_plane!(dst: args.dst[plane_offset .. plane_end],
+                    deblocked: args.deblocked[halo_offset .. halo_end],
+                    cdef: args.cdef[plane_offset .. plane_end], metadata: args.metadata,
+                    width: this.plane_extent(luma: this.width, subsample: sub_x),
+                    height: this.plane_extent(luma: this.height, subsample: sub_y), stride: stride,
+                    plane: plane, subsample: sub_y, first_y: first_y, end_y: end_y)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        halo_offset = halo_end
+        plane_offset = plane_end
+        plane += 1
+    }
+    return ok
+}
+
+pri func restoration_state.restore_plane!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, metadata: roslice base.u8, width: base.u32[..= 32768],
+        height: base.u32[..= 32768], stride: base.u32, plane: base.u32[..= 2],
+        subsample: base.u32[..= 1], first_y: base.u32, end_y: base.u32) base.status {
+    var unit_log2 : base.u32[..= 8]
+    var cols : base.u32
+    var rows : base.u32
+    var row : base.u32
+    var col : base.u32
+    var x0 : base.u32
+    var x1 : base.u32
+    var y0 : base.u32
+    var y1 : base.u32
+    var stripe_offset : base.u32[..= 8]
+    var stripe_height : base.u32[..= 64]
+    var x : base.u32
+    var y : base.u32
+    var w : base.u32
+    var h : base.u32
+    var at : base.u64
+    var at_end : base.u64
+    var record : roslice base.u8
+    var status : base.status
+
+    unit_log2 = this.unit_log2(plane: args.plane)
+    cols = this.unit_count(extent: args.width, unit_log2: unit_log2)
+    rows = this.unit_count(extent: args.height, unit_log2: unit_log2)
+    stripe_offset = (8 as base.u32) >> args.subsample
+    stripe_height = (64 as base.u32) >> args.subsample
+    row = (args.first_y ~sat+ stripe_offset) >> unit_log2
+    row = row.min(no_more_than: rows ~sat- 1)
+    while row < rows {
+        y0 = (row ~mod<< unit_log2) ~sat- stripe_offset
+        y0 = y0.max(no_less_than: args.first_y)
+        y1 = args.height.min(no_more_than: args.end_y)
+        if (row ~sat+ 1) < rows {
+            y1 = y1.min(no_more_than: ((row ~sat+ 1) ~mod<< unit_log2) ~sat- stripe_offset)
+        }
+        if y0 >= y1 {
+            break
+        }
+        col = 0
+        while col < cols {
+            at = this.record_offset(plane: args.plane, col: col, row: row)
+            at_end = at ~sat+ 7
+            if (at > at_end) or (at_end > args.metadata.length()) {
+                return "#short AV1 work buffer"
+            }
+            record = args.metadata[at .. at_end]
+            if record.length() < 7 {
+                return "#short AV1 work buffer"
+            }
+            if record[0] == 0 {
+                return "#bad AV1 bitstream"
+            }
+            // The plane copy above already wrote the exact result for
+            // identity filters. Their syntax still updates references.
+            if (record[0] > 1) and (not this.identity_unit(record: record)) {
+                x0 = col ~mod<< unit_log2
+                x1 = args.width
+                if (col ~sat+ 1) < cols {
+                    x1 = (col ~sat+ 1) ~mod<< unit_log2
+                }
+                y = y0
+                while y < y1 {
+                    h = stripe_height
+                    if y == 0 {
+                        h = stripe_height ~sat- stripe_offset
+                    }
+                    h = h.min(no_more_than: y1 ~sat- y)
+                    x = x0
+                    while x < x1 {
+                        w = (x1 ~sat- x)
+                        status = this.apply_restoration!(dst: args.dst, deblocked: args.deblocked,
+                                cdef: args.cdef, record: record,
+                                width: args.width, height: args.height, stride: args.stride,
+                                x: x, y: y, w: w.min(no_more_than: stripe_height), h: h,
+                                subsample: args.subsample)
+                        if not status.is_ok() {
+                            return status
+                        }
+                        x ~sat+= stripe_height
+                    }
+                    y ~sat+= h
+                }
+            }
+            col ~sat+= 1
+        }
+        row ~sat+= 1
+    }
+    return ok
+}
+
+// With zero Wiener side taps both centers are 128. Horizontal
+// rounding leaves exactly bias + 16 * sample, in range at both
+// depths. The vertical pass removes the bias and returns sample.
+// SGR presets 14 and 15 disable the second pass. A zero first
+// weight (coded with offset 96) leaves the center unchanged.
+pri func restoration_state.identity_unit(record: roslice base.u8) base.bool {
+    if args.record.length() < 7 {
+        return false
+    }
+    if args.record[0] == 2 {
+        return (args.record[1] == 5) and (args.record[2] == 23) and (args.record[3] == 17) and
+                (args.record[4] == 5) and (args.record[5] == 23) and (args.record[6] == 17)
+    }
+    return (args.record[0] == 3) and ((args.record[1] == 14) or (args.record[1] == 15)) and
+            (args.record[2] == 96) and (args.record[3] <= 127)
+}
+
+pri func restoration_state.apply_restoration!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, record: roslice base.u8, width: base.u32, height: base.u32,
+        stride: base.u32, x: base.u32, y: base.u32, w: base.u32, h: base.u32,
+        subsample: base.u32) base.status {
+    var status : base.status
+
+    if args.record.length() < 7 {
+        return "#short AV1 work buffer"
+    }
+    if args.record[0] == 2 {
+        status = this.wiener.rectangle_bit_depth!(deblocked: args.deblocked, cdef: args.cdef, dst: args.dst,
+                width: args.width, height: args.height, src_stride: args.stride, dst_stride: args.stride,
+                x: args.x, y: args.y, rect_width: args.w, rect_height: args.h, subsampling_y: args.subsample,
+                bit_depth: this.bit_depth,
+                h0: (args.record[4] as base.i32) - (5 as base.i32),
+                h1: (args.record[5] as base.i32) - (23 as base.i32),
+                h2: (args.record[6] as base.i32) - (17 as base.i32),
+                v0: (args.record[1] as base.i32) - (5 as base.i32),
+                v1: (args.record[2] as base.i32) - (23 as base.i32),
+                v2: (args.record[3] as base.i32) - (17 as base.i32))
+        return status
+    } else if args.record[0] == 3 {
+        status = this.sgr.rectangle!(deblocked: args.deblocked, cdef: args.cdef, dst: args.dst,
+                width: args.width, height: args.height, src_stride: args.stride, dst_stride: args.stride,
+                x: args.x, y: args.y, rect_width: args.w, rect_height: args.h, subsampling_y: args.subsample,
+                bit_depth: this.bit_depth, preset: args.record[1] as base.u32,
+                xqd0: (args.record[2] as base.i32) - (96 as base.i32),
+                xqd1: (args.record[3] as base.i32) - (32 as base.i32))
+        return status
+    }
+    return "#bad AV1 bitstream"
+}

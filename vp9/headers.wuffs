@@ -1,0 +1,226 @@
+// Profile 0 single-tile keyframe headers, WebM Project VP9 draft v0.7 §6.
+
+pub status "#invalid vp9 frame marker"
+pub status "#invalid vp9 keyframe sync code"
+pub status "#truncated vp9 frame header"
+pub status "#invalid vp9 header padding"
+pub status "#unsupported vp9 frame header"
+pub status "#unsupported vp9 probability updates"
+
+pub struct frame_header?(
+        bit_offset       : base.u64,
+        out_of_bits      : base.u32[..= 1],
+        last_width       : base.u32,
+        last_height      : base.u32,
+        last_color_space : base.u32,
+        last_color_range : base.u32,
+        last_tile_offset : base.u64,
+) + (
+        compressed : bool_reader,
+)
+
+pub func frame_header.width() base.u32 {
+    return this.last_width
+}
+
+pub func frame_header.height() base.u32 {
+    return this.last_height
+}
+
+pub func frame_header.color_space() base.u32 {
+    return this.last_color_space
+}
+
+pub func frame_header.color_range() base.u32 {
+    return this.last_color_range
+}
+
+pub func frame_header.tile_offset() base.u64 {
+    return this.last_tile_offset
+}
+
+// Every accepted frame uses the lossless transform and base quantizer zero.
+pub func frame_header.base_q() base.u32 {
+    return 0
+}
+
+pub func frame_header.lossless() base.u32 {
+    return 1
+}
+
+pub func frame_header.tx_mode() base.u32 {
+    return 0  // ONLY_4X4
+}
+
+// Read the uncompressed and compressed headers of one complete coded frame.
+// The sole tile occupies src[tile_offset() ..]. The returned metadata applies
+// only after success. No packet-tail index is expected at this level.
+pub func frame_header.decode!(src: roslice base.u8) base.status {
+    var status          : base.status
+    var error_resilient : base.u32
+    var color           : base.u32
+    var full_range      : base.u32
+    var width_m1        : base.u32
+    var height_m1       : base.u32
+    var ignored         : base.u32
+    var value           : base.u32
+    var i               : base.u32
+    var offset          : base.u64
+    var compressed_size : base.u64
+    var tile_offset     : base.u64
+    var compressed      : roslice base.u8
+
+    this.bit_offset = 0
+    this.out_of_bits = 0
+    if args.src.length() < 12 {
+        return "#truncated vp9 frame header"
+    }
+    value = this.read_bits!(src: args.src, n: 8)
+    if (value >> 6) <> 2 {
+        return "#invalid vp9 frame marker"
+    }
+    if (value & 0x3E) <> 2 {
+        // Profile 0, coded keyframe, visible output.
+        return "#unsupported vp9 frame header"
+    }
+    error_resilient = value & 1
+    value = this.read_bits!(src: args.src, n: 24)
+    if value <> 0x49_8342 {
+        return "#invalid vp9 keyframe sync code"
+    }
+    color = this.read_bits!(src: args.src, n: 3)
+    if color >= 6 {
+        return "#unsupported vp9 frame header"
+    }
+    full_range = this.read_bits!(src: args.src, n: 1)
+    width_m1 = this.read_bits!(src: args.src, n: 16)
+    height_m1 = this.read_bits!(src: args.src, n: 16)
+    value = this.read_bits!(src: args.src, n: 1)
+    if (width_m1 >= 64) or (height_m1 >= 64) or (value <> 0) {
+        // One superblock in each axis, identical coded and render dimensions.
+        return "#unsupported vp9 frame header"
+    }
+
+    if error_resilient == 0 {
+        ignored = this.read_bits!(src: args.src, n: 2)
+    }
+    ignored = this.read_bits!(src: args.src, n: 2)  // frame_context_idx.
+
+    value = this.read_bits!(src: args.src, n: 6)
+    if value <> 0 {
+        return "#unsupported vp9 frame header"
+    }
+    ignored = this.read_bits!(src: args.src, n: 3)  // loop_filter_sharpness.
+    value = this.read_bits!(src: args.src, n: 1)
+    if value <> 0 {
+        value = this.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            // Four reference and two mode deltas have identical wire syntax.
+            i = 0
+            while i < 6 {
+                value = this.read_bits!(src: args.src, n: 1)
+                if value <> 0 {
+                    ignored = this.read_bits!(src: args.src, n: 7)
+                }
+                i += 1
+            }
+        }
+    }
+
+    value = this.read_bits!(src: args.src, n: 8)
+    if value <> 0 {
+        return "#unsupported vp9 frame header"
+    }
+    i = 0
+    while i < 3 {
+        value = this.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            value = this.read_bits!(src: args.src, n: 5)
+            if (value >> 1) <> 0 {
+                return "#unsupported vp9 frame header"
+            }
+        }
+        i += 1
+    }
+    value = this.read_bits!(src: args.src, n: 1)
+    if value <> 0 {
+        return "#unsupported vp9 frame header"  // Segmentation.
+    }
+    // With one superblock column, there are no tile column increment bits.
+    value = this.read_bits!(src: args.src, n: 1)
+    if value <> 0 {
+        return "#unsupported vp9 frame header"  // Multiple tile rows.
+    }
+    value = this.read_bits!(src: args.src, n: 16)
+    compressed_size = value as base.u64
+    while (this.bit_offset & 7) <> 0 {
+        value = this.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            return "#invalid vp9 header padding"
+        }
+    }
+    offset = this.bit_offset >> 3
+    tile_offset = offset ~sat+ compressed_size
+    if (this.out_of_bits <> 0) or (compressed_size == 0) or (tile_offset >= args.src.length()) {
+        return "#truncated vp9 frame header"
+    }
+    if offset > tile_offset {
+        return "#truncated vp9 frame header"
+    }
+    compressed = args.src[offset .. tile_offset]
+
+    status = this.compressed.start!(src: compressed)
+    if not status.is_ok() {
+        return status
+    }
+    // Lossless implies ONLY_4X4, so one coefficient-update flag follows the
+    // marker. Keyframe mode and partition probabilities are fixed.
+    value = this.compressed.read!(src: compressed, probability: 128)
+    if value <> 0 {
+        return "#unsupported vp9 probability updates"
+    }
+    i = 0
+    while i < 3 {
+        value = this.compressed.read!(src: compressed, probability: 252)
+        if value <> 0 {
+            return "#unsupported vp9 probability updates"
+        }
+        i += 1
+    }
+    status = this.compressed.finish!(src: compressed)
+    if not status.is_ok() {
+        return status
+    }
+
+    // width_m1 and height_m1 are already checked to fit one superblock.
+    this.last_width = (width_m1 & 63) + 1
+    this.last_height = (height_m1 & 63) + 1
+    this.last_color_space = color
+    this.last_color_range = full_range
+    this.last_tile_offset = tile_offset
+    return ok
+}
+
+pri func frame_header.read_bits!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var i      : base.u32
+    var value  : base.u32
+    var offset : base.u64
+    var shift  : base.u32[..= 7]
+
+    if this.out_of_bits <> 0 {
+        return 0
+    }
+    while i < args.n {
+        offset = this.bit_offset >> 3
+        if offset >= args.src.length() {
+            this.out_of_bits = 1
+            return 0
+        }
+        shift = ((this.bit_offset & 7) as base.u32) ^ 7
+        // Only the newest 24 bits can be used by a read.
+        value = ((value & 0x7F_FFFF) << 1) | (((args.src[offset] as base.u32) >> shift) & 1)
+        this.bit_offset ~sat+= 1
+        i ~sat+= 1
+    }
+    return value
+}

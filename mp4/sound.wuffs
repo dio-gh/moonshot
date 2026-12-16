@@ -1,0 +1,576 @@
+// Sound sample entries (ISO/IEC 14496-12 12.2.3 and QuickTime's sound
+// description) of the uncompressed PCM, Opus and MP3 tracks that the viewer
+// plays, read as FFmpeg 9.0.1's mov_parse_stsd_audio and mov_read_stsd read
+// them. The C host passes an entry's payload: everything after its box
+// header, starting with the six reserved bytes of the SampleEntry.
+
+pub status "#unsupported sound entry"
+
+// Formats, as FFmpeg's codec IDs for the entry.
+pub const SOUND_NONE : base.u32 = 0
+pub const SOUND_PCM_U8 : base.u32 = 1
+pub const SOUND_PCM_S8 : base.u32 = 2
+pub const SOUND_PCM_S16LE : base.u32 = 3
+pub const SOUND_PCM_S16BE : base.u32 = 4
+pub const SOUND_PCM_S24LE : base.u32 = 5
+pub const SOUND_PCM_S24BE : base.u32 = 6
+pub const SOUND_PCM_S32LE : base.u32 = 7
+pub const SOUND_PCM_S32BE : base.u32 = 8
+pub const SOUND_OPUS : base.u32 = 9
+pub const SOUND_MP3 : base.u32 = 10
+pub const SOUND_MP2 : base.u32 = 11
+pub const SOUND_FLAC : base.u32 = 12
+pub const SOUND_AMR_NB : base.u32 = 13
+pub const SOUND_TRUEHD : base.u32 = 14
+pub const SOUND_PCM_F32LE : base.u32 = 15
+pub const SOUND_PCM_F32BE : base.u32 = 16
+pub const SOUND_PCM_F64LE : base.u32 = 17
+pub const SOUND_PCM_F64BE : base.u32 = 18
+pub const SOUND_ULAW : base.u32 = 19
+pub const SOUND_ALAW : base.u32 = 20
+pub const SOUND_PCM_U16LE : base.u32 = 21
+pub const SOUND_PCM_U16BE : base.u32 = 22
+pub const SOUND_PCM_U24LE : base.u32 = 23
+pub const SOUND_PCM_U24BE : base.u32 = 24
+pub const SOUND_PCM_U32LE : base.u32 = 25
+pub const SOUND_PCM_U32BE : base.u32 = 26
+pub const SOUND_PCM_S64LE : base.u32 = 27
+pub const SOUND_PCM_S64BE : base.u32 = 28
+pub const SOUND_ADPCM_MS : base.u32 = 29
+pub const SOUND_ADPCM_IMA_WAV : base.u32 = 30
+pub const SOUND_ADPCM_IMA_QT : base.u32 = 31
+// 32 is unused (the viewer's ADPCM_ZORK).
+pub const SOUND_ALAC : base.u32 = 33
+
+pub struct sound_entry?(
+        v_format       : base.u32,
+        version      : base.u32,
+        v_channels     : base.u32,
+        v_bits         : base.u32,
+        v_rate         : base.u32,
+        v_frame_bytes  : base.u32,
+        v_frame_samples : base.u32,
+        v_block_bytes  : base.u32,
+        child_offset : base.u64,
+        v_dops_offset  : base.u64,
+        v_dops_length  : base.u64,
+        little_endian : base.bool,
+) + (
+        fields : field_reader,
+)
+
+// The format, one of the SOUND_ constants.
+pub func sound_entry.format() base.u32 {
+    return this.v_format
+}
+
+pub func sound_entry.channels() base.u32 {
+    return this.v_channels
+}
+
+// Bits per PCM sample of one channel.
+pub func sound_entry.bits() base.u32 {
+    return this.v_bits
+}
+
+// The sampling frequency in Hz: the integer part of the 16.16 field, or of
+// a version 2 description's 64-bit float.
+pub func sound_entry.rate() base.u32 {
+    return this.v_rate
+}
+
+// Bytes of one PCM frame (a sample of every channel), as FFmpeg's
+// sample_size for the codec: bits / 8 times the channels.
+pub func sound_entry.frame_bytes() base.u32 {
+    return this.v_frame_bytes
+}
+
+// The QuickTime version 1 or 2 samples per frame (packet), else 0.
+pub func sound_entry.frame_samples() base.u32 {
+    return this.v_frame_samples
+}
+
+// The QuickTime version 1 or 2 bytes per frame (version 2's bytes per
+// packet), else 0; for IMA ADPCM ('ima4') before version 2, unless its
+// compression ID is -2, 34 a channel, with 64 samples per frame.
+pub func sound_entry.block_bytes() base.u32 {
+    return this.v_block_bytes
+}
+
+// The codec box payload of an Opus, FLAC, AMR-NB, TrueHD or ALAC entry
+// (dOps, dfLa, damr, dmlp or alac, in a wave box for QuickTime's ALAC), as
+// an offset into the entry payload.
+pub func sound_entry.dops_offset() base.u64 {
+    return this.v_dops_offset
+}
+
+pub func sound_entry.dops_length() base.u64 {
+    return this.v_dops_length
+}
+
+pri func sound_entry.u16_at(src: roslice base.u8, at: base.u64) base.u32 {
+    var s : roslice base.u8
+
+    if args.at <= args.src.length() {
+        s = args.src[args.at ..]
+        if s.length() >= 2 {
+            return s.peek_u16be() as base.u32
+        }
+    }
+    return 0
+}
+
+// The integer part, truncated, of a non-negative IEEE 754 double below
+// 2^32, else 0.
+pri func sound_entry.double_to_u32(bits: base.u64) base.u32 {
+    var exponent : base.u64
+    var mantissa : base.u64
+
+    if (args.bits >> 63) <> 0 {
+        return 0
+    }
+    exponent = (args.bits >> 52) & 0x7FF
+    mantissa = (args.bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+    if (exponent < 1023) or (exponent > 1054) {
+        return 0
+    }
+    exponent = 1075 - exponent
+    if exponent >= 64 {
+        return 0
+    }
+    return ((mantissa >> exponent) & 0xFFFF_FFFF) as base.u32
+}
+
+// Find a child box of type within [start, end) of src: its payload offset
+// and length, or offset 0 when there is none. Like FFmpeg, the walk ends
+// when fewer than 8 bytes remain or a box does not fit.
+pri func sound_entry.find_child!(src: roslice base.u8, start: base.u64, end: base.u64, type: base.u32) base.u64 {
+    var pos : base.u64
+    var size : base.u64
+    var limit : base.u64
+
+    limit = args.end
+    if limit > args.src.length() {
+        limit = args.src.length()
+    }
+    pos = args.start
+    while (limit ~sat- pos) >= 8 {
+        size = this.fields.u32_at(src: args.src, at: pos) as base.u64
+        if (size < 8) or (size > (limit ~sat- pos)) {
+            return 0
+        }
+        if this.fields.u32_at(src: args.src, at: pos ~sat+ 4) == args.type {
+            this.v_dops_length = size - 8
+            return pos ~sat+ 8
+        }
+        pos ~sat+= size
+    }
+    return 0
+}
+
+// Read an MPEG-4 descriptor header at pos in src: the tag must be tag, and
+// the result is the payload offset, with the payload length in dops_length,
+// or 0.
+pri func sound_entry.descriptor!(src: roslice base.u8, pos: base.u64, end: base.u64, tag: base.u32) base.u64 {
+    var at : base.u64
+    var length : base.u64
+    var n : base.u32
+    var byte : base.u32
+
+    at = args.pos
+    if (at >= args.end) or (at >= args.src.length()) {
+        return 0
+    }
+    if (args.src[at] as base.u32) <> args.tag {
+        return 0
+    }
+    at ~sat+= 1
+    while n < 4 {
+        if (at >= args.end) or (at >= args.src.length()) {
+            return 0
+        }
+        byte = args.src[at] as base.u32
+        at ~sat+= 1
+        length = ((length & 0xFF_FFFF) << 7) | ((byte & 0x7F) as base.u64)
+        n ~sat+= 1
+        if (byte & 0x80) == 0 {
+            break
+        }
+    }
+    if length > (args.end ~sat- at) {
+        return 0
+    }
+    this.v_dops_length = length
+    return at
+}
+
+// The objectTypeIndication of an esds payload at [pos, pos + length), or 0.
+pri func sound_entry.object_type!(src: roslice base.u8, pos: base.u64, length: base.u64) base.u32 {
+    var end : base.u64
+    var at : base.u64
+    var flags : base.u32
+
+    if (args.length < 4) or (args.pos > args.src.length()) or (args.length > (args.src.length() ~sat- args.pos)) {
+        return 0
+    }
+    // FullBox version and flags.
+    end = args.pos ~sat+ args.length
+    at = this.descriptor!(src: args.src, pos: args.pos ~sat+ 4, end: end, tag: 3)
+    if (at == 0) or ((end ~sat- at) < 3) {
+        return 0
+    }
+    flags = this.u16_at(src: args.src, at: at ~sat+ 1) & 0xFF
+    at ~sat+= 3
+    if (flags & 0x80) <> 0 {
+        at ~sat+= 2
+    }
+    if (flags & 0x40) <> 0 {
+        if at >= args.src.length() {
+            return 0
+        }
+        at ~sat+= 1 + (args.src[at] as base.u64)
+    }
+    if (flags & 0x20) <> 0 {
+        at ~sat+= 2
+    }
+    at = this.descriptor!(src: args.src, pos: at, end: end, tag: 4)
+    if (at == 0) or (at >= args.src.length()) {
+        return 0
+    }
+    return args.src[at] as base.u32
+}
+
+// Read an entry payload of entry type, a big-endian fourcc. An entry whose
+// format this reader does not take leaves format SOUND_NONE.
+pub func sound_entry.parse!(src: roslice base.u8, type: base.u32) base.status {
+    var flags : base.u32
+    var esds : base.u64
+    var wave : base.u64
+    var wave_length : base.u64
+    var enda : base.u64
+    var oti : base.u32
+
+    this.v_format = SOUND_NONE
+    this.v_dops_offset = 0
+    this.v_dops_length = 0
+    this.v_frame_samples = 0
+    this.v_block_bytes = 0
+    this.little_endian = false
+    if args.src.length() < 28 {
+        return "#unsupported sound entry"
+    }
+    this.version = this.u16_at(src: args.src, at: 8)
+    this.v_channels = this.u16_at(src: args.src, at: 16)
+    this.v_bits = this.u16_at(src: args.src, at: 18)
+    this.v_rate = this.fields.u32_at(src: args.src, at: 24) >> 16
+    if args.type == 0x6D6C_7061 {  // mlpa
+        // Dolby's TrueHD entry writes its sampling frequency as a 32-bit
+        // integer in place of the 16.16 rate, as FFmpeg reads it.
+        this.v_rate = this.fields.u32_at(src: args.src, at: 24)
+    }
+    this.child_offset = 28
+    if this.version == 1 {
+        if args.src.length() < 44 {
+            return "#unsupported sound entry"
+        }
+        this.v_frame_samples = this.fields.u32_at(src: args.src, at: 28)
+        this.v_block_bytes = this.fields.u32_at(src: args.src, at: 36)
+        this.child_offset = 44
+    } else if this.version == 2 {
+        if args.src.length() < 64 {
+            return "#unsupported sound entry"
+        }
+        this.v_rate = this.double_to_u32(bits: this.fields.u64_at(src: args.src, at: 32))
+        this.v_channels = this.fields.u32_at(src: args.src, at: 40)
+        this.v_bits = this.fields.u32_at(src: args.src, at: 48)
+        flags = this.fields.u32_at(src: args.src, at: 52)
+        this.v_block_bytes = this.fields.u32_at(src: args.src, at: 56)
+        this.v_frame_samples = this.fields.u32_at(src: args.src, at: 60)
+        this.child_offset = 64
+    } else if this.version <> 0 {
+        return "#unsupported sound entry"
+    }
+
+    // QuickTime nests some children in a wave box.
+    wave = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x7761_7665)  // wave
+    wave_length = this.v_dops_length
+    if (args.type == 0x7261_7720) or (args.type == 0x4E4F_4E45) or
+            ((args.type == 0) and (this.v_bits == 8)) {  // "raw ", NONE
+        this.v_format = SOUND_PCM_U8
+        if this.v_bits == 16 {
+            this.v_format = SOUND_PCM_S16BE
+        }
+    } else if (args.type == 0x7477_6F73) or (args.type == 0x736F_7774) or
+            ((args.type == 0) and (this.v_bits == 16)) {  // twos, sowt
+        this.v_format = SOUND_PCM_S16BE
+        if args.type == 0x736F_7774 {
+            this.v_format = SOUND_PCM_S16LE
+        }
+        if this.v_bits == 8 {
+            this.v_format = SOUND_PCM_S8
+        } else if this.v_bits == 24 {
+            this.v_format = SOUND_PCM_S24BE
+            if args.type == 0x736F_7774 {
+                this.v_format = SOUND_PCM_S24LE
+            }
+        } else if this.v_bits == 32 {
+            this.v_format = SOUND_PCM_S32BE
+            if args.type == 0x736F_7774 {
+                this.v_format = SOUND_PCM_S32LE
+            }
+        }
+    } else if (args.type == 0x696E_3234) or (args.type == 0x696E_3332) or
+            (args.type == 0x666C_3332) or (args.type == 0x666C_3634) {  // in24, in32, fl32, fl64
+        // Big-endian unless an enda box says otherwise (below).
+        if args.type == 0x696E_3234 {
+            this.v_format = SOUND_PCM_S24BE
+        } else if args.type == 0x696E_3332 {
+            this.v_format = SOUND_PCM_S32BE
+        } else if args.type == 0x666C_3332 {
+            this.v_format = SOUND_PCM_F32BE
+        } else {
+            this.v_format = SOUND_PCM_F64BE
+        }
+    } else if args.type == 0x3432_6E69 {  // 42ni
+        this.v_format = SOUND_PCM_S24LE
+    } else if args.type == 0x3233_6E69 {  // 23ni
+        this.v_format = SOUND_PCM_S32LE
+    } else if args.type == 0x696D_6134 {  // ima4
+        this.v_format = SOUND_ADPCM_IMA_QT
+        // mov_parse_stsd_audio sets the frame size, except for version 1
+        // with compression ID -2 and for version 2.
+        if (this.version == 0) or ((this.version == 1) and (this.u16_at(src: args.src, at: 20) <> 0xFFFE)) {
+            this.v_frame_samples = 64
+            this.v_block_bytes = 34 * (this.v_channels & 0xFFFF)
+        }
+    } else if args.type == 0x756C_6177 {  // ulaw
+        this.v_format = SOUND_ULAW
+    } else if args.type == 0x616C_6177 {  // alaw
+        this.v_format = SOUND_ALAW
+    } else if ((args.type >> 16) == 0x6D73) or ((args.type >> 16) == 0x5453) {
+        // "ms" or "TS" and a WAVE format tag (mov_codec_id, ff_codec_wav_tags):
+        // PCM, which the sample size adjusts as for twos, IEEE float, G.711,
+        // and Microsoft and IMA ADPCM.
+        flags = args.type & 0xFFFF
+        if flags == 1 {
+            this.v_format = SOUND_PCM_S16LE
+            if this.v_bits == 8 {
+                this.v_format = SOUND_PCM_S8
+            } else if this.v_bits == 24 {
+                this.v_format = SOUND_PCM_S24LE
+            } else if this.v_bits == 32 {
+                this.v_format = SOUND_PCM_S32LE
+            }
+        } else if flags == 3 {
+            this.v_format = SOUND_PCM_F32LE
+        } else if flags == 6 {
+            this.v_format = SOUND_ALAW
+        } else if (flags == 7) or (flags == 0x6C75) {
+            this.v_format = SOUND_ULAW
+        } else if flags == 2 {
+            this.v_format = SOUND_ADPCM_MS
+        } else if flags == 0x11 {
+            this.v_format = SOUND_ADPCM_IMA_WAV
+        }
+    } else if args.type == 0x6C70_636D {  // lpcm
+        // Before version 2, the tag table's PCM_S16BE, which the sample size
+        // adjusts as for twos. Version 2: ff_mov_get_lpcm_codec_id, where flag
+        // 1 is floating point, 2 big-endian and 4 signed, and integer samples
+        // take whole bytes (ff_get_pcm_codec_id).
+        if this.version <> 2 {
+            this.v_format = SOUND_PCM_S16BE
+            if this.v_bits == 8 {
+                this.v_format = SOUND_PCM_S8
+            } else if this.v_bits == 24 {
+                this.v_format = SOUND_PCM_S24BE
+            } else if this.v_bits == 32 {
+                this.v_format = SOUND_PCM_S32BE
+            }
+        } else if (flags & 1) <> 0 {
+            if this.v_bits == 32 {
+                this.v_format = SOUND_PCM_F32LE
+                if (flags & 2) <> 0 {
+                    this.v_format = SOUND_PCM_F32BE
+                }
+            } else if this.v_bits == 64 {
+                this.v_format = SOUND_PCM_F64LE
+                if (flags & 2) <> 0 {
+                    this.v_format = SOUND_PCM_F64BE
+                }
+            }
+        } else if (this.v_bits >= 1) and (this.v_bits <= 64) {
+            esds = ((this.v_bits ~mod+ 7) >> 3) as base.u64
+            if (flags & 4) <> 0 {
+                if esds == 1 {
+                    this.v_format = SOUND_PCM_S8
+                } else if esds == 2 {
+                    this.v_format = SOUND_PCM_S16LE
+                } else if esds == 3 {
+                    this.v_format = SOUND_PCM_S24LE
+                } else if esds == 4 {
+                    this.v_format = SOUND_PCM_S32LE
+                } else if esds == 8 {
+                    this.v_format = SOUND_PCM_S64LE
+                }
+            } else if esds == 1 {
+                this.v_format = SOUND_PCM_U8
+            } else if esds == 2 {
+                this.v_format = SOUND_PCM_U16LE
+            } else if esds == 3 {
+                this.v_format = SOUND_PCM_U24LE
+            } else if esds == 4 {
+                this.v_format = SOUND_PCM_U32LE
+            }
+            // Big-endian formats follow their little-endian ones, except U8
+            // and S8.
+            if ((flags & 2) <> 0) and (esds >= 2) and (this.v_format <> SOUND_NONE) {
+                this.v_format ~mod+= 1
+            }
+        }
+    } else if (args.type == 0x6970_636D) or (args.type == 0x6670_636D) {
+        // ipcm and fpcm (ISO/IEC 23003-5) with their pcmC box.
+        enda = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x7063_6D43)
+        if (enda == 0) or (this.v_dops_length < 6) or (this.fields.u32_at(src: args.src, at: enda) <> 0) {
+            this.v_dops_length = 0
+            return ok
+        }
+        flags = this.u16_at(src: args.src, at: enda ~sat+ 4)
+        this.little_endian = (flags & 0x100) <> 0
+        flags = flags & 0xFF
+        if args.type == 0x6670_636D {
+            if flags == 32 {
+                this.v_format = SOUND_PCM_F32BE
+                if this.little_endian {
+                    this.v_format = SOUND_PCM_F32LE
+                }
+            } else if flags == 64 {
+                this.v_format = SOUND_PCM_F64BE
+                if this.little_endian {
+                    this.v_format = SOUND_PCM_F64LE
+                }
+            } else {
+                this.v_dops_length = 0
+                return ok
+            }
+        } else if flags == 16 {
+            this.v_format = SOUND_PCM_S16BE
+            if this.little_endian {
+                this.v_format = SOUND_PCM_S16LE
+            }
+        } else if flags == 24 {
+            this.v_format = SOUND_PCM_S24BE
+            if this.little_endian {
+                this.v_format = SOUND_PCM_S24LE
+            }
+        } else if flags == 32 {
+            this.v_format = SOUND_PCM_S32BE
+            if this.little_endian {
+                this.v_format = SOUND_PCM_S32LE
+            }
+        } else {
+            this.v_dops_length = 0
+            return ok
+        }
+    } else if args.type == 0x4F70_7573 {  // Opus
+        this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x644F_7073)
+        if this.v_dops_offset <> 0 {
+            this.v_format = SOUND_OPUS
+        } else {
+            this.v_dops_length = 0
+        }
+        return ok
+    } else if args.type == 0x616C_6163 {  // alac, with its alac magic cookie box
+        this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x616C_6163)
+        if (this.v_dops_offset == 0) and (wave <> 0) {
+            this.v_dops_offset = this.find_child!(src: args.src, start: wave, end: wave ~sat+ wave_length, type: 0x616C_6163)
+        }
+        if this.v_dops_offset <> 0 {
+            this.v_format = SOUND_ALAC
+        } else {
+            this.v_dops_length = 0
+        }
+        return ok
+    } else if (args.type == 0x664C_6143) or (args.type == 0x7361_6D72) or (args.type == 0x6D6C_7061) {
+        // fLaC, samr and mlpa, with their dfLa, damr and dmlp boxes.
+        if args.type == 0x664C_6143 {
+            this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x6466_4C61)
+            this.v_format = SOUND_FLAC
+        } else if args.type == 0x7361_6D72 {
+            this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x6461_6D72)
+            this.v_format = SOUND_AMR_NB
+        } else {
+            this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x646D_6C70)
+            this.v_format = SOUND_TRUEHD
+        }
+        if this.v_dops_offset == 0 {
+            this.v_format = SOUND_NONE
+            this.v_dops_length = 0
+        }
+        return ok
+    } else if args.type == 0x2E6D_7033 {  // .mp3
+        this.v_format = SOUND_MP3
+        return ok
+    } else if args.type == 0x6D70_3461 {  // mp4a: MPEG-1/2 audio by its object type
+        esds = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x6573_6473)
+        if (esds == 0) and (wave <> 0) {
+            esds = this.find_child!(src: args.src, start: wave, end: wave ~sat+ wave_length, type: 0x6573_6473)
+        }
+        if esds <> 0 {
+            oti = this.object_type!(src: args.src, pos: esds, length: this.v_dops_length)
+        }
+        this.v_dops_length = 0
+        if (oti == 0x69) or (oti == 0x6B) {
+            // FFmpeg's mp4_codec_id: both are MP3, whose decoder also
+            // takes layers I and II.
+            this.v_format = SOUND_MP3
+        }
+        return ok
+    } else {
+        return ok
+    }
+    // An enda box whose low byte is 1 makes big-endian PCM little-endian,
+    // whatever the entry type (mov_read_enda).
+    enda = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x656E_6461)
+    if (enda == 0) and (wave <> 0) {
+        enda = this.find_child!(src: args.src, start: wave, end: wave ~sat+ wave_length, type: 0x656E_6461)
+    }
+    if (enda <> 0) and (this.v_dops_length >= 2) and ((this.u16_at(src: args.src, at: enda) & 0xFF) == 1) {
+        if this.v_format == SOUND_PCM_S16BE {
+            this.v_format = SOUND_PCM_S16LE
+        } else if this.v_format == SOUND_PCM_S24BE {
+            this.v_format = SOUND_PCM_S24LE
+        } else if this.v_format == SOUND_PCM_S32BE {
+            this.v_format = SOUND_PCM_S32LE
+        } else if this.v_format == SOUND_PCM_F32BE {
+            this.v_format = SOUND_PCM_F32LE
+        } else if this.v_format == SOUND_PCM_F64BE {
+            this.v_format = SOUND_PCM_F64LE
+        }
+    }
+    this.v_dops_length = 0
+    if (this.v_channels < 1) or (this.v_channels > 64) {
+        this.v_format = SOUND_NONE
+        return ok
+    }
+    if (this.v_format == SOUND_PCM_U8) or (this.v_format == SOUND_PCM_S8) or
+            (this.v_format == SOUND_ULAW) or (this.v_format == SOUND_ALAW) {
+        this.v_bits = 8
+    } else if (this.v_format == SOUND_PCM_S16LE) or (this.v_format == SOUND_PCM_S16BE) or
+            (this.v_format == SOUND_PCM_U16LE) or (this.v_format == SOUND_PCM_U16BE) {
+        this.v_bits = 16
+    } else if (this.v_format == SOUND_PCM_S24LE) or (this.v_format == SOUND_PCM_S24BE) or
+            (this.v_format == SOUND_PCM_U24LE) or (this.v_format == SOUND_PCM_U24BE) {
+        this.v_bits = 24
+    } else if (this.v_format == SOUND_PCM_F64LE) or (this.v_format == SOUND_PCM_F64BE) or
+            (this.v_format == SOUND_PCM_S64LE) or (this.v_format == SOUND_PCM_S64BE) {
+        this.v_bits = 64
+    } else if (this.v_format == SOUND_ADPCM_MS) or (this.v_format == SOUND_ADPCM_IMA_WAV) or
+            (this.v_format == SOUND_ADPCM_IMA_QT) {
+        // av_get_bits_per_sample: 4, and no whole-byte frame size.
+        this.v_bits = 4
+    } else {
+        this.v_bits = 32
+    }
+    this.v_frame_bytes = ((this.v_bits & 0x7F) >> 3) * (this.v_channels & 0x7F)
+    return ok
+}

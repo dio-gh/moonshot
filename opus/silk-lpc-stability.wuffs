@@ -1,0 +1,95 @@
+// SILK inverse prediction gain and stability check, based on libopus 1.6.1
+// silk/LPC_inv_pred_gain.c and silk/Inlines.h.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pri func silk_lpc.check_stability!() base.u32[..= 0x4000_0000] {
+    var k            : base.u32[..= 16]
+    var n            : base.u32
+    var j            : base.u32
+    var dc           : base.i32
+    var inv_gain     : base.u32[..= 0x4000_0000]
+    var coefficient  : base.i32
+    var reflection   : base.i32
+    var multiplier   : base.u32[..= 0x4000_0000]
+    var bits         : base.u32[..= 31]
+    var normalized   : base.u32
+    var reciprocal   : base.i32
+    var left         : base.i32
+    var right        : base.i32
+    var updated      : base.i64
+    var square       : base.i64
+    var square_high  : base.u32
+    var gain_product : base.u64
+    while (k < this.order) and (k < 16) {
+        dc = this.math.saturate_i32(value: (dc as base.i64) + (this.coefficients[k] as base.i64))
+        this.stability[k] = this.coefficients[k] * (4096 as base.i32)
+        k += 1
+    }
+    if dc >= (4096 as base.i32) {
+        return 0
+    }
+
+    inv_gain = 0x4000_0000
+    while (k > 0) and (k <= 16) {
+        k -= 1
+        coefficient = this.stability[k]
+        if (coefficient < -16_773022) or (coefficient > (16_773022 as base.i32)) {
+            return 0
+        }
+        reflection = this.math.saturate_i32(value: (coefficient as base.i64) * (-128 as base.i64))
+        square = (reflection as base.i64) * (reflection as base.i64)
+        if square < 0 {
+            return 0
+        }
+        square_high = ((square as base.u64) >> 32) as base.u32
+        multiplier = 0x4000_0000 ~sat- square_high
+        gain_product = (inv_gain as base.u64) * (multiplier as base.u64)
+        inv_gain = (((gain_product >> 32) as base.u32) << 2)
+        if inv_gain < 107374 {
+            return 0
+        }
+        if k == 0 {
+            break
+        }
+
+        bits = 31
+        normalized = multiplier
+        while (normalized < 0x4000_0000) and (bits > 1) {
+            normalized <<= 1
+            bits -= 1
+        }
+        reciprocal = this.math.normalized_reciprocal(normalized: normalized)
+        n = 0
+        while (n < ((k + 1) >> 1)) and (n < 16) {
+            j = (k ~sat- n) ~sat- 1
+            if j >= 16 {
+                return 0
+            }
+            left = this.stability[n]
+            right = this.stability[j]
+            updated = this.update_ar(value: left, other: right, reflection: reflection,
+                    reciprocal: reciprocal, bits: bits.max(no_less_than: 1))
+            if (updated < -0x8000_0000) or (updated > 0x7FFF_FFFF) {
+                return 0
+            }
+            this.stability[n] = updated as base.i32
+            updated = this.update_ar(value: right, other: left, reflection: reflection,
+                    reciprocal: reciprocal, bits: bits.max(no_less_than: 1))
+            if (updated < -0x8000_0000) or (updated > 0x7FFF_FFFF) {
+                return 0
+            }
+            this.stability[j] = updated as base.i32
+            n += 1
+        }
+    }
+    return inv_gain
+}
+
+pri func silk_lpc.update_ar(value: base.i32, other: base.i32, reflection: base.i32,
+        reciprocal: base.i32, bits: base.u32[1 ..= 32]) base.i64 {
+    var reflected : base.i64
+    var adjusted  : base.i32
+    reflected = this.math.round_shift(value: (args.other as base.i64) * (args.reflection as base.i64), shift: 31)
+    adjusted = this.math.saturate_i32(value: (args.value as base.i64) - reflected)
+    return this.math.round_shift(value: (adjusted as base.i64) * (args.reciprocal as base.i64), shift: args.bits)
+}

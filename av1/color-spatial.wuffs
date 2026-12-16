@@ -1,0 +1,914 @@
+// Reconstruct each transform into padded Y, U and V work planes. Tile
+// boundaries limit intra prediction availability.
+
+pri func tile_decoder.reconstruct_color_dc!(work: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 16], h: base.u32[..= 16], cols: base.u32[..= 1024],
+        rows: base.u32[..= 4096], plane: base.u32[..= 2],
+        residual: base.i32, horizontal_adst: base.bool, varied_residual: base.bool) base.status {
+    var use_palette : base.bool
+    var x : base.u32[..= 4092]
+    var y : base.u32[..= 16380]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var cols : base.u32[..= 4096]
+    var rows : base.u32[..= 16384]
+    var pos : base.u64
+    var shift : base.u32[..= 1]
+    var stored : base.bool
+    var stride : base.u64[..= 65536]
+    var origin : base.u64
+    var col : base.u64
+    var row : base.u64
+    var mode : base.u32
+    var filter_mode : base.u32[..= 5]
+    var status : base.status
+    var angle : base.u32[..= 212]
+    var cfl_store : base.bool
+
+    if (args.x >= args.cols) or (args.y >= args.rows) or (args.w == 0) or (args.h == 0) {
+        return "#bad AV1 bitstream"
+    }
+    x = args.x << 2
+    y = args.y << 2
+    w = args.w << 2
+    h = args.h << 2
+    cols = args.cols << 2
+    rows = args.rows << 2
+    stride = this.lossy.work_stride as base.u64
+    col = (this.lossy.tile_col as base.u64) << 2
+    row = (this.lossy.tile_row as base.u64) << 2
+    mode = this.lossy.y_mode
+    filter_mode = this.lossy.filter_mode
+    angle = this.lossy.y_angle
+    if args.plane <> 0 {
+        stride >>= this.lossy.sub_x
+        col >>= this.lossy.sub_x
+        row >>= this.lossy.sub_y
+        origin = this.lossy.luma_work_size
+        if args.plane == 2 {
+            origin ~sat+= this.lossy.luma_work_size >> (this.lossy.sub_x + this.lossy.sub_y)
+        }
+        mode = this.lossy.uv_mode
+        filter_mode = 0
+        angle = this.lossy.uv_angle
+    }
+    cfl_store = (args.plane == 0) and this.lossy.cfl_crop
+    origin ~sat+= (row ~mod* stride) ~sat+ col
+    use_palette = this.lossy.palette_state.size[args.plane.min(no_more_than: 1)] > 0
+    shift = this.lossy.byte_shift
+    if (angle == 0) and (filter_mode == 0) and (not use_palette) and (not cfl_store) and
+            (not args.horizontal_adst) and ((x + w) <= cols) and ((y + h) <= rows) {
+        if mode == 0 {
+            status = this.reconstruct_intra_dc!(work: args.work, origin: origin, stride: stride, x: x, y: y,
+                    w: w, h: h, residual: args.residual, varied: args.varied_residual, shift: shift)
+            return status
+        } else if (x > 0) and (y > 0) and ((w & 7) == 0) and
+                ((mode == COLOR_PAETH) or (mode == COLOR_VERTICAL) or (mode == COLOR_HORIZONTAL)) {
+            pos = (origin ~sat+ ((y as base.u64) ~mod* stride)) ~sat+ (x as base.u64)
+            this.lossy.samples.select_intra!()
+            stored = this.lossy.samples.try_intra!(work: args.work, pos: pos, stride: stride,
+                    w: w, h: h, shift: shift, mode: mode, varied: args.varied_residual,
+                    residual: args.residual, residuals: this.lossy.residual[..] as ptr array[4096] base.i32)
+            if stored {
+                return ok
+            }
+        }
+    }
+    status = this.reconstruct_intra_general!(work: args.work, x: x, y: y, w: w, h: h,
+            cols: cols, rows: rows, plane: args.plane, residual: args.residual,
+            horizontal_adst: args.horizontal_adst, varied_residual: args.varied_residual,
+            origin: origin, stride: stride, mode: mode, angle: angle, filter_mode: filter_mode)
+    return status
+}
+
+// Only the general path needs predictor rows, edge arrays and crop state.
+pri func tile_decoder.reconstruct_intra_general!(work: slice base.u8,
+        x: base.u32[..= 4092], y: base.u32[..= 16380], w: base.u32[..= 64], h: base.u32[..= 64],
+        cols: base.u32[..= 4096], rows: base.u32[..= 16384], plane: base.u32[..= 2],
+        residual: base.i32, horizontal_adst: base.bool, varied_residual: base.bool,
+        origin: base.u64, stride: base.u64, mode: base.u32, angle: base.u32[..= 212],
+        filter_mode: base.u32[..= 5]) base.status {
+    var use_palette : base.bool
+    var palette_x : base.u32
+    var palette_y : base.u32
+    var palette_sample_x : base.u32
+    var palette_sample_y : base.u32
+    var midpoint : base.u32[..= 2048]
+    var sample_count : base.u64
+    var x : base.u32[..= 4092]
+    var y : base.u32[..= 16380]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var cols : base.u32[..= 4096]
+    var rows : base.u32[..= 16384]
+    var edge : base.u32[..= 64]
+    var count : base.u32
+    var sum : base.u32
+    var border : base.u32
+    var pos : base.u64
+    var offset : base.u64
+    var end : base.u64
+    var prediction : base.u16
+    var pred : array[64] base.u16
+    var upper : array[64] base.u32[..= 4095]
+    var side : array[64] base.u32[..= 4095]
+    var dst : slice base.u8
+    var shift : base.u32[..= 1]
+    var residual_stride : base.u32[..= 64]
+    var flat_dc : base.bool
+    var repeat_row : base.bool
+    var first_row : roslice base.u8
+    var read_width : base.u32[..= 64]
+    var read_height : base.u32[..= 64]
+    var crop_end : base.u64
+    var stride : base.u64
+    var origin : base.u64
+    var col : base.u64
+    var row : base.u64
+    var mode : base.u32
+    var top : base.u32[..= 4095]
+    var top_fallback : base.u32[..= 4095]
+    var left_fallback : base.u32[..= 4095]
+    var left : base.u32[..= 4095]
+    var bottom : base.u32[..= 4095]
+    var right : base.u32[..= 4095]
+    var corner : base.u32[..= 4095]
+    var i : base.u32[..= 64]
+    var weight : base.u32[..= 255]
+    var vertical_weight : base.u32[..= 255]
+    var horizontal : base.u32[..= 2097152]
+    var vertical : base.u32[..= 2097152]
+    var row_start : base.u64
+    var top_start : base.u64
+    var blend_vertical : base.bool
+    var filter_mode : base.u32[..= 5]
+    var status : base.status
+    var angle : base.u32[..= 212]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var edge_smooth : base.bool
+    var stored : base.bool
+    var cfl_alpha : base.i32[-16 ..= 16]
+    var cfl_origin : base.u64
+    var luma_work_end : base.u64
+    var luma_width : base.u32[..= 64]
+    var luma_height : base.u32[..= 64]
+    var write_width : base.u32[..= 64]
+    var visible_row : base.bool
+    var cfl_store : base.bool
+    var cfl_x : base.u32[..= 8184]
+    var cfl_y : base.u32[..= 32760]
+    var crop_extent : base.u32
+    var luma : roslice base.u8
+    var luma_stride : base.u32[..= 65536]
+
+    x = args.x
+    y = args.y
+    w = args.w
+    h = args.h
+    cols = args.cols
+    rows = args.rows
+    mode = args.mode
+    angle = args.angle
+    filter_mode = args.filter_mode
+    origin = args.origin
+    stride = args.stride
+    col = (this.lossy.tile_col as base.u64) << 2
+    row = (this.lossy.tile_row as base.u64) << 2
+    edge_smooth = this.lossy.y_edge_smooth
+    if args.plane <> 0 {
+        sub_x = this.lossy.sub_x
+        sub_y = this.lossy.sub_y
+        edge_smooth = this.lossy.uv_edge_smooth
+        col >>= this.lossy.sub_x
+        row >>= this.lossy.sub_y
+    }
+    use_palette = this.lossy.palette_state.size[args.plane.min(no_more_than: 1)] > 0
+    cfl_store = (args.plane == 0) and this.lossy.cfl_crop
+    write_width = w.min(no_more_than: cols ~sat- x)
+    if cfl_store {
+        cfl_x = x ~sat- ((this.lossy.block_x >> this.lossy.sub_x) << (2 + this.lossy.sub_x))
+        cfl_y = y ~sat- ((this.lossy.block_y >> this.lossy.sub_y) << (2 + this.lossy.sub_y))
+        crop_extent = cfl_x + w
+        if crop_extent > 32 {
+            return "#bad AV1 bitstream"
+        }
+        this.lossy.cfl_crop_width = this.lossy.cfl_crop_width.max(no_less_than: crop_extent.min(no_more_than: 32))
+        crop_extent = cfl_y + h
+        if crop_extent > 32 {
+            return "#bad AV1 bitstream"
+        }
+        this.lossy.cfl_crop_height = this.lossy.cfl_crop_height.max(no_less_than: crop_extent.min(no_more_than: 32))
+        write_width = w
+    }
+    if use_palette {
+        palette_x = x ~sat- ((this.lossy.block_x >> sub_x) << 2)
+        palette_y = y ~sat- ((this.lossy.block_y >> sub_y) << 2)
+    }
+
+    shift = this.lossy.byte_shift
+    flat_dc = (mode == 0) and (filter_mode == 0) and (not use_palette) and (angle == 0)
+    sample_count = args.work.length() >> shift
+    midpoint = ((this.lossy.samples.max_sample(byte_shift: shift) as base.u32) >> 1) + 1
+    top_fallback = midpoint - 1
+    left_fallback = midpoint + 1
+    right = top_fallback
+    bottom = left_fallback
+    // Directional prediction gathers its own extended edges. It only
+    // needs a fallback here if the opposite edge is unavailable.
+    read_width = w
+    read_height = h
+    if angle <> 0 {
+        read_width = 0
+        read_height = 0
+        if x == 0 {
+            read_width = 1
+        }
+        if y == 0 {
+            read_height = 1
+        }
+    }
+    // Even full 12-bit edges sum to at most 128 * 4095.
+    if y > 0 {
+        top_start = origin ~sat+ (((y ~sat- 1) as base.u64) ~mod* stride)
+        while (edge < 64) and (edge < read_width) {
+            border = x + edge
+            border = border.min(no_more_than: cols ~sat- 1)
+            pos = top_start ~sat+ (border as base.u64)
+            if pos >= sample_count {
+                return "#bad AV1 bitstream"
+            }
+            right = this.read_color_sample(work: args.work, position: pos) as base.u32
+            if edge == 0 {
+                left_fallback = right
+            }
+            upper[edge] = right
+            sum ~mod+= right
+            edge += 1
+        }
+        count = read_width
+        bottom = left_fallback
+    }
+    if x > 0 {
+        offset = origin ~sat+ ((x ~sat- 1) as base.u64)
+        edge = 0
+        while (edge < 64) and (edge < read_height) {
+            border = y + edge
+            border = border.min(no_more_than: rows ~sat- 1)
+            pos = offset ~sat+ ((border as base.u64) ~mod* stride)
+            if pos >= sample_count {
+                return "#bad AV1 bitstream"
+            }
+            bottom = this.read_color_sample(work: args.work, position: pos) as base.u32
+            side[edge] = bottom
+            sum ~mod+= bottom
+            if (edge == 0) and (y == 0) {
+                right = bottom
+                top_fallback = bottom
+            }
+            edge += 1
+        }
+        count ~sat+= read_height
+    }
+    if (mode == COLOR_PAETH) or (filter_mode <> 0) or (angle <> 0) {
+        corner = midpoint
+        if (x > 0) and (y > 0) {
+            pos = top_start ~sat+ ((x ~sat- 1) as base.u64)
+            if pos >= sample_count {
+                return "#bad AV1 bitstream"
+            }
+            corner = this.read_color_sample(work: args.work, position: pos) as base.u32
+        } else if x > 0 {
+            corner = top_fallback
+        } else if y > 0 {
+            corner = left_fallback
+        }
+    }
+    blend_vertical = (mode == COLOR_SMOOTH_V) or (mode == COLOR_SMOOTH)
+    if angle <> 0 {
+        status = this.prepare_color_direction!(work: args.work, origin: origin, stride: stride,
+                x: x, y: y, cols: cols, rows: rows, width: w, height: h, angle: angle,
+                corner: corner as base.u16, top_fallback: top_fallback as base.u16, left_fallback: left_fallback as base.u16,
+                sub_x: sub_x, sub_y: sub_y, smooth: edge_smooth)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if filter_mode <> 0 {
+        if (w > 32) or (h > 32) {
+            return "#bad AV1 bitstream"
+        }
+        this.lossy.filter_predictor.samples[0] = corner as base.u16
+        i = 0
+        while (i < 32) and (i < w) {
+            top = top_fallback
+            if y > 0 {
+                top = upper[i]
+            }
+            this.lossy.filter_predictor.samples[i + 1] = top as base.u16
+            i += 1
+        }
+        i = 0
+        while (i < 32) and (i < h) {
+            left = left_fallback
+            if x > 0 {
+                left = side[i]
+            }
+            this.lossy.filter_predictor.samples[33 * (i + 1)] = left as base.u16
+            i += 1
+        }
+        this.lossy.filter_predictor.twelve = this.lossy.twelve
+        status = this.lossy.filter_predictor.predict!(width: w.min(no_more_than: 32), height: h.min(no_more_than: 32),
+                mode: filter_mode ~sat- 1, byte_shift: this.lossy.byte_shift)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    prediction = midpoint as base.u16
+    if count > 0 {
+        sum ~sat+= count >> 1
+        sum /= count
+        prediction = (sum & 4095) as base.u16
+    }
+    if mode == COLOR_CFL {
+        luma_work_end = this.lossy.luma_work_size ~mod<< this.lossy.byte_shift
+        if luma_work_end > args.work.length() {
+            return "#bad AV1 bitstream"
+        }
+        if this.lossy.cfl_crop {
+            luma = this.lossy.cfl_crop_luma[..]
+            luma_stride = 32
+            cfl_x = (x << sub_x) ~sat- ((this.lossy.block_x >> this.lossy.sub_x) << (2 + this.lossy.sub_x))
+            cfl_y = (y << sub_y) ~sat- ((this.lossy.block_y >> this.lossy.sub_y) << (2 + this.lossy.sub_y))
+            luma_width = this.lossy.cfl_crop_width ~sat- cfl_x
+            luma_height = this.lossy.cfl_crop_height ~sat- cfl_y
+            cfl_origin = ((32 * (cfl_y as base.u64)) ~sat+ (cfl_x as base.u64))
+        } else {
+            luma = args.work[.. luma_work_end]
+            luma_stride = this.lossy.work_stride
+            luma_width = w.min(no_more_than: 32) << sub_x
+            luma_width = luma_width.min(no_more_than: (cols ~sat- x) << sub_x)
+            luma_height = h.min(no_more_than: 32) << sub_y
+            luma_height = luma_height.min(no_more_than: (rows ~sat- y) << sub_y)
+            cfl_origin = (((row ~sat+ (y as base.u64)) ~mod<< sub_y) ~mod* (luma_stride as base.u64)) ~sat+
+                    ((col ~sat+ (x as base.u64)) ~mod<< sub_x)
+        }
+        status = this.lossy.cfl.prepare_depth!(luma: luma, origin: cfl_origin,
+                stride: luma_stride, width: w.min(no_more_than: 32), height: h.min(no_more_than: 32),
+                luma_width: luma_width, luma_height: luma_height, byte_shift: this.lossy.byte_shift,
+                sub_x: sub_x, sub_y: sub_y)
+        if not status.is_ok() {
+            return status
+        }
+        cfl_alpha = this.lossy.cfl_cdfs.alpha_u
+        if args.plane == 2 {
+            cfl_alpha = this.lossy.cfl_cdfs.alpha_v
+        }
+    }
+    if args.horizontal_adst and (w <> 16) {
+        return "#bad AV1 bitstream"
+    }
+    i = 0
+    if args.varied_residual {
+        residual_stride = w
+    } else if args.horizontal_adst {
+        // The same sixteen residuals are added to each predicted row.
+        while i < 16 {
+            this.lossy.residual[i] = this.lossy.inverse_dc.residual_dct_adst16(
+                    coefficient: this.lossy.dc_coefficient, column: i)
+            i += 1
+        }
+    } else {
+        while (i < 64) and (i < write_width) {
+            this.lossy.residual[i] = args.residual
+            i += 1
+        }
+    }
+
+    // Reuse the edge samples collected for DC. The top fallback depends on
+    // the first side sample, so fill a missing top after reading both edges.
+    if (y == 0) and ((mode == COLOR_VERTICAL) or (mode == COLOR_PAETH) or blend_vertical) {
+        i = 0
+        while (i < 64) and (i < write_width) {
+            upper[i] = top_fallback
+            i += 1
+        }
+    }
+    repeat_row = (not args.varied_residual) and (flat_dc or ((mode == COLOR_VERTICAL) and
+            (angle == 0) and (not use_palette) and (filter_mode == 0)))
+    if (mode == COLOR_VERTICAL) and (angle == 0) {
+        i = 0
+        while (i < 64) and (i < write_width) {
+            pred[i] = upper[i] as base.u16
+            i += 1
+        }
+    } else if flat_dc {
+        i = 0
+        while (i < 64) and (i < write_width) {
+            pred[i] = prediction
+            i += 1
+        }
+    }
+
+    if (write_width & 7) == 0 {
+        this.lossy.samples.select_intra!()
+    }
+    // Pick a predictor per row. The hot loops read cached edges, and each
+    // output row has a single checked byte range in the destination.
+    edge = 0
+    while (edge < 64) and (edge < h) {
+        border = y + edge
+        visible_row = border < rows
+        if (not visible_row) and (not cfl_store) {
+            break
+        }
+        row_start = origin ~sat+ ((border as base.u64) ~mod* stride)
+        pos = row_start ~sat+ (x as base.u64)
+        border = x + w
+        end = row_start ~sat+ (border.min(no_more_than: cols) as base.u64)
+        if (pos > end) or (visible_row and (end > sample_count)) {
+            return "#bad AV1 bitstream"
+        }
+        pos ~mod<<= shift
+        end ~mod<<= shift
+        if cfl_store {
+            offset = (((32 * (cfl_y + edge)) + cfl_x) << shift) as base.u64
+            crop_end = offset ~sat+ ((w << shift) as base.u64)
+            if (offset > crop_end) or (crop_end > 2048) {
+                return "#bad AV1 bitstream"
+            }
+            dst = this.lossy.cfl_crop_luma[offset .. crop_end]
+        } else {
+            if (pos > end) or (end > args.work.length()) {
+                return "#bad AV1 bitstream"
+            }
+            dst = args.work[pos .. end]
+        }
+        left = left_fallback
+        if x > 0 {
+            left = side[edge]
+        }
+        i = 0
+        if use_palette {
+            palette_sample_y = palette_y ~sat+ edge
+            while (i < 64) and (i < write_width) {
+                palette_sample_x = palette_x ~sat+ i
+                pred[i] = this.lossy.palette_state.sample(plane: args.plane,
+                        x: palette_sample_x.min(no_more_than: 63), y: palette_sample_y.min(no_more_than: 63))
+                i += 1
+            }
+        } else if angle <> 0 {
+            this.lossy.directional.predict_row!(dst: pred[..] as ptr array[64] base.u16,
+                    row: edge & 63, width: write_width, angle: angle,
+                    above: this.lossy.directional_top[..] as ptr array[257] base.u16,
+                    left: this.lossy.directional_left[..] as ptr array[257] base.u16,
+                    last_above: this.lossy.directional_top_last, last_left: this.lossy.directional_left_last,
+                    upsample_above: this.lossy.directional_top_upsampled, upsample_left: this.lossy.directional_left_upsampled)
+        } else if mode == COLOR_CFL {
+            while (i < 64) and (i < write_width) {
+                pred[i] = this.lossy.cfl.sample_depth(x: i.min(no_more_than: 31), y: edge.min(no_more_than: 31),
+                        dc: prediction, alpha: cfl_alpha, byte_shift: shift)
+                i += 1
+            }
+        } else if mode == COLOR_SMOOTH {
+            vertical_weight = SMOOTH_WEIGHTS[(h ~sat- 4) + edge] as base.u32
+            while (i < 64) and (i < write_width) {
+                weight = SMOOTH_WEIGHTS[(w ~sat- 4) + i] as base.u32
+                horizontal = (weight * left) + ((256 - weight) * right)
+                vertical = (vertical_weight * upper[i]) + ((256 - vertical_weight) * bottom)
+                pred[i] = ((horizontal + vertical + 256) >> 9) as base.u16
+                i += 1
+            }
+        } else if mode == COLOR_SMOOTH_H {
+            while (i < 64) and (i < write_width) {
+                weight = SMOOTH_WEIGHTS[(w ~sat- 4) + i] as base.u32
+                horizontal = (weight * left) + ((256 - weight) * right)
+                pred[i] = ((horizontal + 128) >> 8) as base.u16
+                i += 1
+            }
+        } else if mode == COLOR_SMOOTH_V {
+            vertical_weight = SMOOTH_WEIGHTS[(h ~sat- 4) + edge] as base.u32
+            while (i < 64) and (i < write_width) {
+                vertical = (vertical_weight * upper[i]) + ((256 - vertical_weight) * bottom)
+                pred[i] = ((vertical + 128) >> 8) as base.u16
+                i += 1
+            }
+        } else if mode == COLOR_HORIZONTAL {
+            while (i < 64) and (i < write_width) {
+                pred[i] = left as base.u16
+                i += 1
+            }
+        } else if mode == COLOR_PAETH {
+            while (i < 64) and (i < write_width) {
+                pred[i] = this.color_paeth(left: left, top: upper[i], corner: corner)
+                i += 1
+            }
+        } else if filter_mode <> 0 {
+            while (i < 32) and (i < write_width) {
+                pred[i] = this.lossy.filter_predictor.samples[(33 * ((edge & 31) + 1)) + (i + 1)]
+                i += 1
+            }
+        }
+        if repeat_row and (edge > 0) {
+            dst.copy_from_slice!(s: first_row)
+        } else {
+            if (write_width & 7) == 0 {
+                stored = this.lossy.samples.try_store_row!(dst: dst, pred: pred[..] as ptr array[64] base.u16,
+                        residuals: this.lossy.residual[..] as ptr array[4096] base.i32,
+                        offset: residual_stride * (edge & 63), shift: shift)
+            }
+            if not stored {
+                this.store_intra_row!(dst: dst, pred: pred[..] as ptr array[64] base.u16,
+                        offset: residual_stride * (edge & 63), shift: shift)
+            }
+            first_row = dst
+        }
+        if cfl_store and visible_row {
+            if (pos > end) or (end > args.work.length()) {
+                return "#bad AV1 bitstream"
+            }
+            args.work[pos .. end].copy_from_slice!(s: dst)
+        }
+        edge = (edge & 63) + 1
+    }
+    return ok
+}
+
+// A complete DC block has just one predictor. Gather each edge once,
+// then broadcast the predictor directly instead of building a row of it.
+// At most 128 samples of at most 4095 contribute to sum.
+pri func tile_decoder.reconstruct_intra_dc!(work: slice base.u8, origin: base.u64, stride: base.u64[..= 65536],
+        x: base.u32[..= 4092], y: base.u32[..= 16380], w: base.u32[..= 64], h: base.u32[..= 64],
+        residual: base.i32, varied: base.bool, shift: base.u32[..= 1]) base.status {
+    var start : base.u64
+    var pos : base.u64
+    var end : base.u64
+    var i : base.u32[..= 64]
+    var sum : base.u32
+    var count : base.u32
+    var prediction : base.u16[..= 4095]
+    var pixel : base.u16
+    var samples : base.u64
+    var stored : base.bool
+    var dst : slice base.u8
+    var quad : base.u64
+    var j : base.u64[..= 64]
+    var offset : base.u32[..= 4032]
+    var word : base.u64
+    var lanes : base.u64
+    var mask : base.u16[..= 4095]
+    var masks : base.u64
+    var step : base.u64[..= 131072]
+    var side : slice base.u8
+
+    if ((args.w | args.h) & 3) <> 0 {
+        return "#bad AV1 bitstream"
+    }
+    mask = this.lossy.samples.high_mask()
+    samples = args.work.length() >> args.shift
+    start = args.origin ~sat+ ((args.y as base.u64) ~mod* args.stride)
+    if args.y > 0 {
+        pos = (start ~sat- args.stride) ~sat+ (args.x as base.u64)
+        end = pos ~sat+ (args.w as base.u64)
+        if end > samples {
+            return "#bad AV1 bitstream"
+        }
+        pos ~mod<<= args.shift
+        end ~mod<<= args.shift
+        if (pos > end) or (end > args.work.length()) {
+            return "#bad AV1 bitstream"
+        }
+        dst = args.work[pos .. end]
+        // Four independent 16-bit sums. At 12 bits, each lane contains
+        // at most 16 samples, so its sum is at most 65520.
+        if args.shift == 0 {
+            while dst.length() >= 8 {
+                word = dst[.. 8].peek_u64le()
+                lanes ~mod+= (word & 0x00FF_00FF_00FF_00FF) + ((word >> 8) & 0x00FF_00FF_00FF_00FF)
+                dst = dst[8 ..]
+            }
+            if dst.length() >= 4 {
+                word = dst[.. 4].peek_u32le() as base.u64
+                lanes ~mod+= (word & 0x00FF_00FF) + ((word >> 8) & 0x00FF_00FF)
+            }
+        } else {
+            masks = (mask as base.u64) * 0x0001_0001_0001_0001
+            while dst.length() >= 8 {
+                lanes ~mod+= dst[.. 8].peek_u64le() & masks
+                dst = dst[8 ..]
+            }
+        }
+        if this.lossy.twelve {
+            // The whole edge may exceed 16 bits, so combine lane pairs
+            // in 32 bits before the final horizontal sum.
+            word = (lanes & 0x0000_FFFF_0000_FFFF) + ((lanes >> 16) & 0x0000_FFFF_0000_FFFF)
+            sum ~mod+= ((word ~mod* 0x0000_0001_0000_0001) >> 32) as base.u32
+        } else {
+            // 64 * 1023 fits in a single lane.
+            sum ~mod+= ((lanes ~mod* 0x0001_0001_0001_0001) >> 48) as base.u32
+        }
+        count = args.w
+    }
+    if args.x > 0 {
+        pos = start ~sat+ ((args.x - 1) as base.u64)
+        if pos > samples {
+            return "#bad AV1 bitstream"
+        }
+        pos ~mod<<= args.shift
+        step = args.stride << args.shift
+        // Every transform is an integral number of four-row units.
+        while (i <= 60) and (i < args.h) {
+            if pos > args.work.length() {
+                return "#bad AV1 bitstream"
+            }
+            side = args.work[pos ..]
+            if args.shift == 0 {
+                if (side.length() == 0) or (step >= side.length()) or
+                        ((2 * step) >= side.length()) or ((3 * step) >= side.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                sum ~mod+= (side[0] as base.u32) + (side[step] as base.u32) +
+                        (side[2 * step] as base.u32) + (side[3 * step] as base.u32)
+            } else {
+                if (side.length() < 2) or ((step + 2) > side.length()) or
+                        (((2 * step) + 2) > side.length()) or (((3 * step) + 2) > side.length()) or
+                        (step > (step + 2)) or ((2 * step) > ((2 * step) + 2)) or
+                        ((3 * step) > ((3 * step) + 2)) {
+                    return "#bad AV1 bitstream"
+                }
+                sum ~mod+= (side[.. 2].peek_u16le() & mask) as base.u32
+                sum ~mod+= (side[step .. step + 2].peek_u16le() & mask) as base.u32
+                sum ~mod+= (side[2 * step .. (2 * step) + 2].peek_u16le() & mask) as base.u32
+                sum ~mod+= (side[3 * step .. (3 * step) + 2].peek_u16le() & mask) as base.u32
+            }
+            pos ~sat+= 4 * step
+            i += 4
+        }
+        count ~mod+= args.h
+    }
+    prediction = (this.lossy.samples.max_sample(byte_shift: args.shift) >> 1) + 1
+    if count > 0 {
+        prediction = (((sum ~mod+ (count >> 1)) / count) & 4095) as base.u16
+    }
+    pixel = this.lossy.samples.add_residual(prediction: prediction, residual: args.residual, byte_shift: args.shift)
+    pos = start ~sat+ (args.x as base.u64)
+    if (not args.varied) and (args.shift == 0) {
+        if pos > args.work.length() {
+            return "#bad AV1 bitstream"
+        }
+        dst = args.work[pos ..]
+        i = 0
+        // Select the row size outside the loop. Offset and offset +
+        // width fit well inside u64 even at the largest work stride.
+        if args.w == 16 {
+            while (i < 64) and (i < args.h) {
+                pos = (i as base.u64) * args.stride
+                if (pos > (pos + 16)) or ((pos + 16) > dst.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                dst[pos .. pos + 16].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                i += 1
+            }
+        } else if args.w == 32 {
+            while (i < 64) and (i < args.h) {
+                pos = (i as base.u64) * args.stride
+                if (pos > (pos + 32)) or ((pos + 32) > dst.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                dst[pos .. pos + 32].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                i += 1
+            }
+        } else if args.w == 8 {
+            while (i < 64) and (i < args.h) {
+                pos = (i as base.u64) * args.stride
+                if (pos > (pos + 8)) or ((pos + 8) > dst.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                dst[pos .. pos + 8].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                i += 1
+            }
+        } else if args.w == 4 {
+            while (i < 64) and (i < args.h) {
+                pos = (i as base.u64) * args.stride
+                if (pos > (pos + 4)) or ((pos + 4) > dst.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                dst[pos .. pos + 4].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                i += 1
+            }
+        } else {
+            while (i < 64) and (i < args.h) {
+                pos = (i as base.u64) * args.stride
+                end = pos + (args.w as base.u64)
+                if (pos > end) or (end > dst.length()) {
+                    return "#bad AV1 bitstream"
+                }
+                side = dst[pos .. end]
+                if side.length() == 64 {
+                    side[.. 64].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                } else {
+                    dst[pos .. end].bulk_memset!(byte_value: (pixel & 255) as base.u8)
+                }
+                i += 1
+            }
+        }
+        return ok
+    }
+    quad = (pixel as base.u64) * 0x0001_0001_0001_0001
+    if args.varied and ((args.w & 7) == 0) {
+        this.lossy.samples.select_intra!()
+        stored = this.lossy.samples.try_store_dc!(work: args.work, pos: pos, stride: args.stride,
+                w: args.w, h: args.h, shift: args.shift, dc: prediction,
+                residuals: this.lossy.residual[..] as ptr array[4096] base.i32)
+        if stored {
+            return ok
+        }
+    }
+    i = 0
+    while (i < 64) and (i < args.h) {
+        end = pos ~sat+ (args.w as base.u64)
+        if end > samples {
+            return "#bad AV1 bitstream"
+        }
+        start = pos ~mod<< args.shift
+        end ~mod<<= args.shift
+        if (start > end) or (end > args.work.length()) {
+            return "#bad AV1 bitstream"
+        }
+        dst = args.work[start .. end]
+        if args.varied {
+            offset = i * args.w
+            j = 0
+            if args.shift == 0 {
+                while (j < 64) and (dst.length() >= 1) {
+                    pixel = this.lossy.samples.add_residual(prediction: prediction,
+                            residual: this.lossy.residual[(offset as base.u64) + j], byte_shift: 0)
+                    dst[0] = (pixel & 255) as base.u8
+                    dst = dst[1 ..]
+                    j += 1
+                }
+            } else {
+                while (j < 64) and (dst.length() >= 2) {
+                    pixel = this.lossy.samples.add_residual(prediction: prediction,
+                            residual: this.lossy.residual[(offset as base.u64) + j], byte_shift: 1)
+                    dst[.. 2].poke_u16le!(a: pixel)
+                    dst = dst[2 ..]
+                    j += 1
+                }
+            }
+        } else {
+            // Complete transform widths are a multiple of four pixels.
+            while dst.length() >= 16 {
+                dst[.. 8].poke_u64le!(a: quad)
+                dst[8 .. 16].poke_u64le!(a: quad)
+                dst = dst[16 ..]
+            }
+            while dst.length() >= 8 {
+                dst[.. 8].poke_u64le!(a: quad)
+                dst = dst[8 ..]
+            }
+        }
+        pos ~sat+= args.stride
+        i = (i & 63) + 1
+    }
+    return ok
+}
+
+pri func tile_decoder.store_intra_row!(dst: slice base.u8, pred: ptr array[64] base.u16,
+        offset: base.u32[..= 4032], shift: base.u32[..= 1]) {
+    var i : base.u64[..= 64]
+    var pixel : base.u16
+    var residual : base.i32
+    var dst : slice base.u8
+
+    dst = args.dst
+    if args.shift == 0 {
+        while (i < 64) and (dst.length() >= 1) {
+            residual = this.lossy.residual[(args.offset as base.u64) + i]
+            pixel = this.lossy.samples.add_residual(prediction: args.pred[i], residual: residual, byte_shift: 0)
+            dst[0] = (pixel & 255) as base.u8
+            dst = dst[1 ..]
+            i += 1
+        }
+    } else {
+        while (i < 64) and (dst.length() >= 2) {
+            residual = this.lossy.residual[(args.offset as base.u64) + i]
+            pixel = this.lossy.samples.add_residual(prediction: args.pred[i], residual: residual, byte_shift: 1)
+            dst[.. 2].poke_u16le!(a: pixel)
+            dst = dst[2 ..]
+            i += 1
+        }
+    }
+}
+
+pri func tile_decoder.color_paeth(left: base.u32[..= 4095], top: base.u32[..= 4095],
+        corner: base.u32[..= 4095]) base.u16 {
+    var sum : base.u32
+    var twice_corner : base.u32
+    var left_distance : base.u32
+    var top_distance : base.u32
+    var corner_distance : base.u32
+
+    left_distance = (args.top ~sat- args.corner) | (args.corner ~sat- args.top)
+    top_distance = (args.left ~sat- args.corner) | (args.corner ~sat- args.left)
+    sum = args.left + args.top
+    twice_corner = 2 * args.corner
+    corner_distance = (sum ~sat- twice_corner) | (twice_corner ~sat- sum)
+    if (left_distance <= top_distance) and (left_distance <= corner_distance) {
+        return args.left as base.u16
+    } else if top_distance <= corner_distance {
+        return args.top as base.u16
+    }
+    return args.corner as base.u16
+}
+
+pri func tile_decoder.add_color_residual(prediction: base.u8, residual: base.i32) base.u8 {
+    return (this.lossy.samples.add_residual(prediction: args.prediction as base.u16, residual: args.residual,
+            byte_shift: 0) & 255) as base.u8
+}
+
+pri func decoder.copy_color_planes!(dst: slice base.u8, work: roslice base.u8,
+        width: base.u32[..= 65536], height: base.u32[..= 65536],
+        stride: base.u32[..= 65536], y_size: base.u64, uv_size: base.u64, luma_work_size: base.u64,
+        byte_shift: base.u32[..= 1], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var uv_work_size : base.u64
+    var u_end : base.u64
+    var v_end : base.u64
+    var u_work_end : base.u64
+    var v_work_end : base.u64
+    var uv_width : base.u32[..= 65536]
+    var uv_height : base.u32[..= 65536]
+
+    uv_work_size = args.luma_work_size >> (args.sub_x + args.sub_y)
+    u_end = args.y_size ~sat+ args.uv_size
+    v_end = u_end ~sat+ args.uv_size
+    u_work_end = args.luma_work_size ~sat+ uv_work_size
+    v_work_end = u_work_end ~sat+ uv_work_size
+    if (args.y_size > u_end) or (u_end > v_end) or (v_end > args.dst.length()) or
+            (args.y_size > args.dst.length()) or (u_end > args.dst.length()) {
+        return "#short AV1 output buffer"
+    }
+    if (args.luma_work_size > u_work_end) or (u_work_end > v_work_end) or (v_work_end > args.work.length()) or
+            (args.luma_work_size > args.work.length()) or (u_work_end > args.work.length()) {
+        return "#short AV1 work buffer"
+    }
+    uv_width = args.width
+    uv_height = args.height
+    if args.sub_x <> 0 {
+        uv_width = (args.width + 1) >> 1
+    }
+    if args.sub_y <> 0 {
+        uv_height = (args.height + 1) >> 1
+    }
+    this.copy_color_plane!(dst: args.dst[.. args.y_size], work: args.work[.. args.luma_work_size],
+            width: args.width, height: args.height, stride: args.stride, byte_shift: args.byte_shift)
+    this.copy_color_plane!(dst: args.dst[args.y_size .. u_end], work: args.work[args.luma_work_size .. u_work_end],
+            width: uv_width, height: uv_height, stride: args.stride >> args.sub_x, byte_shift: args.byte_shift)
+    this.copy_color_plane!(dst: args.dst[u_end .. v_end], work: args.work[u_work_end .. v_work_end],
+            width: uv_width, height: uv_height, stride: args.stride >> args.sub_x, byte_shift: args.byte_shift)
+    return ok
+}
+
+pri func decoder.copy_color_plane!(dst: slice base.u8, work: roslice base.u8,
+        width: base.u32[..= 65536], height: base.u32[..= 65536],
+        stride: base.u32[..= 65536], byte_shift: base.u32[..= 1]) {
+    var y : base.u32
+    var src_row : base.u64
+    var dst_row : base.u64
+    var src_end : base.u64
+    var dst_end : base.u64
+    var row_bytes : base.u64[..= 131072]
+    var stride_bytes : base.u64[..= 131072]
+
+    row_bytes = (args.width as base.u64) << args.byte_shift
+    stride_bytes = (args.stride as base.u64) << args.byte_shift
+    while y < args.height {
+        src_row = (y as base.u64) * stride_bytes
+        dst_row = (y as base.u64) * row_bytes
+        src_end = src_row ~sat+ row_bytes
+        dst_end = dst_row ~sat+ row_bytes
+        if (src_row <= src_end) and (src_end <= args.work.length()) and
+                (dst_row <= dst_end) and (dst_end <= args.dst.length()) {
+            args.dst[dst_row .. dst_end].copy_from_slice!(s: args.work[src_row .. src_end])
+        }
+        y ~sat+= 1
+    }
+}
+
+// AV1 v1.0.0 Errata 1 smooth intra weights, grouped by block width.
+pri const SMOOTH_WEIGHTS : roarray[124] base.u8 = [
+    255, 149, 85, 64,
+    255, 197, 146, 105, 73, 50, 37, 32,
+    255, 225, 196, 170, 145, 123, 102, 84, 68, 54, 43, 33, 26, 20, 17, 16,
+    255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111, 101, 92, 83, 74,
+    66, 59, 52, 45, 39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8,
+    255, 248, 240, 233, 225, 218, 210, 203, 196, 189, 182, 176, 169, 163, 156, 150,
+    144, 138, 133, 127, 121, 116, 111, 106, 101, 96, 91, 86, 82, 77, 73, 69,
+    65, 61, 57, 54, 50, 47, 44, 41, 38, 35, 32, 29, 27, 25, 22, 20,
+    18, 16, 15, 13, 12, 10, 9, 8, 7, 6, 6, 5, 5, 4, 4, 4,
+]
+
+pri func tile_decoder.read_color_sample(work: roslice base.u8, position: base.u64) base.u16[..= 4095] {
+    return this.lossy.samples.read(src: args.work, position: args.position, byte_shift: this.lossy.byte_shift)
+}

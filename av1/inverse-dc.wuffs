@@ -1,0 +1,85 @@
+// Constant residual left by a DC-only DCT_DCT transform. AV1 v1.0.0
+// Errata 1 §7.13 follows each axis' cos(pi/4) butterfly with a rounding
+// shift. A rectangle with aspect ratio two has one additional scale.
+
+pub struct dc_transform?()
+
+// Rows and columns correspond to log2 sizes 2 through 6. The six entries
+// for aspect ratios greater than four are unreachable for AV1 transforms.
+pri const DC_ROW_SHIFT : roarray[5] roarray[5] base.u32[..= 2] = [
+    [0, 0, 1, 0, 0],
+    [0, 1, 1, 2, 0],
+    [1, 1, 2, 1, 2],
+    [0, 2, 1, 2, 1],
+    [0, 0, 2, 1, 2],
+]
+
+// coefficient is the signed, precision-clipped dequantized value. All
+// remaining coefficients are zero. Valid transform axes range from 4 to 64.
+// The column precision here is the 16-bit range used at 8 and 10 bit depth.
+pub func dc_transform.residual(coefficient: base.i32, log2_width: base.u32,
+        log2_height: base.u32) base.i32 {
+    var w : base.u32[..= 4]
+    var h : base.u32[..= 4]
+    var aspect : base.u32
+    var shift : base.u32[..= 2]
+    var value : base.i64
+
+    if (args.log2_width < 2) or (args.log2_width > 6) or
+            (args.log2_height < 2) or (args.log2_height > 6) {
+        return 0
+    }
+    w = args.log2_width ~sat- 2
+    h = args.log2_height ~sat- 2
+    aspect = (w ~sat- h) | (h ~sat- w)
+    if aspect > 2 {
+        return 0
+    }
+    value = args.coefficient as base.i64
+    if aspect == 1 {
+        value = this.scale(value: value)
+    }
+    value = this.scale(value: value)
+    shift = DC_ROW_SHIFT[w][h]
+    if shift <> 0 {
+        value = this.round2(value: value, shift: shift)
+    }
+    if value < -32768 {
+        value = -32768
+    } else if value > 32767 {
+        value = 32767
+    }
+    value = this.scale(value: value)
+    value = this.round2(value: value, shift: 4)
+    if value < -2_147_483_647 {
+        return -(2_147_483_647 as base.i32) - (1 as base.i32)
+    } else if value > 2_147_483_647 {
+        return 2_147_483_647
+    }
+    return value as base.i32
+}
+
+pri func dc_transform.scale(value: base.i64) base.i64 {
+    // This guard covers the signed 18-bit dequantized domain for 8/10-bit
+    // decoding and all intermediate values of its DC-only inverse.
+    if (args.value < -131072) or (args.value > 131071) {
+        return 0
+    }
+    return this.round2(value: args.value * 2896, shift: 12)
+}
+
+pri func dc_transform.round2(value: base.i64, shift: base.u32[1 ..= 12]) base.i64 {
+    var bias : base.u64
+    var round : base.u64
+    var biased : base.u64
+
+    // Bias before the unsigned shift and remove the shifted bias after.
+    // The DCT applications are products of a signed 20-bit value and 2896.
+    bias = 0x4000_0000
+    round = (1 as base.u64) << (args.shift ~sat- 1)
+    if (args.value < -0x4000_0000) or (args.value > 0x4000_0000) {
+        return 0
+    }
+    biased = (args.value + 0x4000_0000) as base.u64
+    return (((biased + round) >> args.shift) as base.i64) - ((bias >> args.shift) as base.i64)
+}

@@ -1,0 +1,818 @@
+// Floor 0 (6.2): an LSP filter's response on the bark scale.
+//
+// Setup decides each bark map entry (6.2.3) from bark(x) = 13.1 atan(.00074
+// x) + 2.24 atan(.0000000185 x^2) + .0001 x in Q58 fixed point, the decimal
+// constants rounded to 64-bit words. A packet's LSP coefficients are the
+// codebook's dyadic values in fixed point with as many fraction bits as
+// their range allows (at most 64), exact for any realistic codebook; their
+// cosines come from the synthesis's quarter-wave table and a Taylor step,
+// within a few units of 2^-62. The products p and q, sqrt(p + q) and the
+// linear floor value use soft floats with 63-bit mantissas, so each value
+// carries a relative error near 2^-55 at worst; it is stored like a floor 1
+// value, a 63-bit mantissa with a shift.
+
+// Soft float exponents are biased: m 2^(e - F0_BIAS - 62).
+pri const F0_BIAS : base.u32 = 0x1000_0000
+
+// round(2^127 / (2 pi)) as two words.
+pri const F0_TURN_HI : base.u64 = 0x145F_306D_C9C8_82A5
+pri const F0_TURN_LO : base.u64 = 0x3F84_EAFA_3EA6_9BB8
+pri const F0_TWO_PI_Q61 : base.u64 = 0xC90F_DAA2_2168_C235
+// 0.11512925 / ln 2 and ln 2.
+pri const F0_K_LN2_Q64 : base.u64 = 0x2A85_4B25_8C95_BBF2
+pri const F0_LN2_Q64 : base.u64 = 0xB172_17F7_D1CF_79AC
+// The bark scale's decimals: .00074, .0000000185, .0001, 13.1 and 2.24.
+pri const F0_BARK_B_Q74 : base.u64 = 0xC1FC_8F32_378A_B0C9
+pri const F0_BARK_D_Q89 : base.u64 = 0x9EE9_EE23_6740_DF77
+pri const F0_BARK_E_Q74 : base.u64 = 0x1A36_E2EB_1C43_2CA5
+pri const F0_BARK_A_Q59 : base.u64 = 0x68CC_CCCC_CCCC_CCCD
+pri const F0_BARK_C_Q62 : base.u64 = 0x8F5C_28F5_C28F_5C29
+pri const F0_HALF_PI_Q62 : base.u64 = 0x6487_ED51_10B4_611A
+
+// atan(k / 8) in Q62 for k <= 8.
+pri const F0_ATAN_EIGHTHS_Q62 : roarray[16] base.u64 = [
+    0x0000, 0x07F5_6EA6_AB0B_DB72, 0x0FAD_BAFC_9640_6EB1, 0x16F6_1941_E4DE_F08E,
+    0x1DAC_6705_61BB_4F69, 0x23C0_1757_BDFD_67E7, 0x292F_1F46_4D3D_C249, 0x2E01_4F8A_F08C_679D,
+    0x3243_F6A8_885A_308D, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Starting points for Newton's 1 / sqrt(x), Q62, for x in [j / 8, (j + 1) / 8).
+pri const F0_RSQRT_Q62 : roarray[32] base.u64 = [
+    0x3E16_D091_A55E_382B, 0x3ABA_FD52_2972_6BF2, 0x37DD_20AD_F738_71FB, 0x3561_335D_1EA7_34C5,
+    0x3333_3333_3333_3333, 0x3144_68B9_8088_4B17, 0x2F89_BACC_7D77_10E6, 0x2DFA_9CF2_64A8_CE44,
+    0x2C90_5A6F_4B47_A319, 0x2B45_9B18_D3AC_34AC, 0x2A16_0D51_F8D6_E080, 0x28FE_289F_C2FF_3DFA,
+    0x27FB_00EF_CE0A_EDD0, 0x270A_2574_43EA_3C84, 0x2629_87B2_553D_2117, 0x2557_6878_1D61_E828,
+    0x2492_4924_9249_2492, 0x23D8_E024_9D31_F23E, 0x232A_0FD9_EB73_D17F, 0x2284_DF58_0CA9_B570,
+    0x21E8_748B_9BDB_5983, 0x2154_0F7A_F6E9_1124, 0x20C7_0663_FE60_F465, 0x2040_C288_DFF5_32F2,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// round(a b / 2^s) for unsigned words; the caller keeps it below 2^64.
+pri func decoder.umul_shift(a: base.u64, b: base.u64, s: base.u32[1 ..= 63]) base.u64 {
+    var hi : base.u64
+    var lo : base.u64
+
+    hi = this.wide.unsigned_mul_hi(a: args.a, b: args.b)
+    lo = args.a ~mod* args.b
+    return ((hi ~mod<< (64 - args.s)) | (lo >> args.s)) ~mod+ ((lo >> (args.s - 1)) & 1)
+}
+
+// floor((nh 2^64 + nl) / d) for nh < d < 2^63.
+pri func decoder.udiv128(nh: base.u64, nl: base.u64, d: base.u64) base.u64 {
+    var rem : base.u64
+    var low : base.u64
+    var q   : base.u64
+    var i   : base.u32
+
+    rem = args.nh
+    low = args.nl
+    while i < 64 {
+        rem = (rem ~mod<< 1) | (low >> 63)
+        low = low ~mod<< 1
+        q = q ~mod<< 1
+        if rem >= args.d {
+            rem ~mod-= args.d
+            q |= 1
+        }
+        i ~mod+= 1
+    }
+    return q
+}
+
+// Sets (sf_m, sf_e) to v 2^-62 for v <= 2^63.
+pri func decoder.sf_q62!(v: base.u64) {
+    var n : base.u32
+
+    if args.v == 0 {
+        this.sf_m = 0
+        this.sf_e = F0_BIAS
+        return nothing
+    }
+    if args.v >= 0x8000_0000_0000_0000 {
+        this.sf_m = args.v >> 1
+        this.sf_e = F0_BIAS + 1
+        return nothing
+    }
+    n = (63 as base.u32) ~mod- this.wide.bit_length(v: args.v)
+    this.sf_m = args.v ~mod<< (n & 63)
+    this.sf_e = F0_BIAS ~mod- n
+}
+
+// Sets (sf_m, sf_e) to the rounded product of two soft floats.
+pri func decoder.sf_mul!(am: base.u64, ae: base.u32, bm: base.u64, be: base.u32) {
+    var hi : base.u64
+    var lo : base.u64
+    var m  : base.u64
+    var e  : base.u32
+
+    if (args.am == 0) or (args.bm == 0) {
+        this.sf_m = 0
+        this.sf_e = F0_BIAS
+        return nothing
+    }
+    hi = this.wide.unsigned_mul_hi(a: args.am, b: args.bm)
+    lo = args.am ~mod* args.bm
+    e = (args.ae ~mod+ args.be) ~mod- F0_BIAS
+    if hi >= 0x2000_0000_0000_0000 {
+        m = ((hi ~mod<< 1) | (lo >> 63)) ~mod+ ((lo >> 62) & 1)
+        e ~mod+= 1
+    } else {
+        m = ((hi ~mod<< 2) | (lo >> 62)) ~mod+ ((lo >> 61) & 1)
+    }
+    if m >= 0x8000_0000_0000_0000 {
+        m = 0x4000_0000_0000_0000
+        e ~mod+= 1
+    }
+    this.sf_m = m
+    this.sf_e = e
+}
+
+// Sets (sf_m, sf_e) to the rounded sum of two non-negative soft floats.
+pri func decoder.sf_add!(am: base.u64, ae: base.u32, bm: base.u64, be: base.u32) {
+    var xm : base.u64
+    var xe : base.u32
+    var ym : base.u64
+    var d  : base.u32
+    var s  : base.u64
+
+    if args.am == 0 {
+        this.sf_m = args.bm
+        this.sf_e = args.be
+        return nothing
+    } else if args.bm == 0 {
+        this.sf_m = args.am
+        this.sf_e = args.ae
+        return nothing
+    }
+    if args.ae >= args.be {
+        xm = args.am
+        xe = args.ae
+        ym = args.bm
+        d = args.ae ~mod- args.be
+    } else {
+        xm = args.bm
+        xe = args.be
+        ym = args.am
+        d = args.be ~mod- args.ae
+    }
+    if d >= 64 {
+        this.sf_m = xm
+        this.sf_e = xe
+        return nothing
+    } else if d > 0 {
+        ym = ym >> ((d - 1) & 63)
+        ym = (ym >> 1) ~mod+ (ym & 1)
+    }
+    s = xm ~mod+ ym
+    if s >= 0x8000_0000_0000_0000 {
+        s = (s >> 1) ~mod+ (s & 1)
+        xe ~mod+= 1
+    }
+    this.sf_m = s
+    this.sf_e = xe
+}
+
+// cos(2 pi t / 2^64) in Q62, within a few units.
+pri func decoder.f0_cos_turn(t: base.u64) base.u64 {
+    var idx : base.u32
+    var fr  : base.u64
+    var d   : base.u64
+    var d2  : base.u64
+    var d3  : base.u64
+    var d4  : base.u64
+    var sd  : base.u64
+    var cd  : base.u64
+    var c0  : base.u64
+    var s0  : base.u64
+    var r   : base.u64
+
+    idx = ((args.t >> 48) & 0xFFFF) as base.u32
+    fr = args.t & 0xFFFF_FFFF_FFFF
+    c0 = this.cos_q62(phase: idx)
+    // sin(theta) = cos(theta - pi / 2).
+    s0 = this.cos_q62(phase: (idx ~mod+ 49152) & 0xFFFF)
+    // delta = 2 pi fr / 2^64 < 2^-13, as d = delta 2^75.
+    d = this.umul_shift(a: fr, b: F0_TWO_PI_Q61, s: 50)
+    d2 = this.wide.unsigned_mul_hi(a: d, b: d) >> 11
+    d3 = this.wide.unsigned_mul_hi(a: d2, b: d) >> 11
+    d4 = this.wide.unsigned_mul_hi(a: d2, b: d2) >> 11
+    sd = ((d ~mod- (d3 / 6)) ~mod+ 0x1000) >> 13
+    cd = 0x4000_0000_0000_0000 ~mod- (((d2 ~mod- (d4 / 12)) ~mod+ 0x2000) >> 14)
+    r = this.wide.mul_shift(a: c0, b: cd, shift: 62) ~mod- this.wide.mul_shift(a: s0, b: sd, shift: 62)
+    if (r >> 63) <> 0 {
+        if ((0 as base.u64) ~mod- r) > 0x4000_0000_0000_0000 {
+            r = 0xC000_0000_0000_0000
+        }
+    } else if r > 0x4000_0000_0000_0000 {
+        r = 0x4000_0000_0000_0000
+    }
+    return r
+}
+
+// The fraction of a turn, (m 2^-fb) / (2 pi) mod 1, in Q64, for m < 2^62.
+pri func decoder.f0_turn(m: base.u64, fb: base.u32[..= 64]) base.u64 {
+    var h1 : base.u64
+    var l1 : base.u64
+    var h2 : base.u64
+    var l2 : base.u64
+    var w0 : base.u64
+    var w1 : base.u64
+    var w2 : base.u64
+    var t  : base.u32
+
+    h1 = this.wide.unsigned_mul_hi(a: args.m, b: F0_TURN_LO)
+    l1 = args.m ~mod* F0_TURN_LO
+    h2 = this.wide.unsigned_mul_hi(a: args.m, b: F0_TURN_HI)
+    l2 = args.m ~mod* F0_TURN_HI
+    w0 = l1
+    w1 = h1 ~mod+ l2
+    w2 = h2
+    if w1 < l2 {
+        w2 ~mod+= 1
+    }
+    // Bits 63 + fb up of m (TURN_HI 2^64 + TURN_LO), whose unit is 2^-127.
+    if args.fb == 0 {
+        return (w0 >> 63) | (w1 ~mod<< 1)
+    }
+    t = args.fb ~mod- 1
+    if t == 0 {
+        return w1
+    }
+    return (w1 >> (t & 63)) | (w2 ~mod<< ((64 ~mod- t) & 63))
+}
+
+// atan(u) in Q58 for u in Q58 below 2^63.
+pri func decoder.f0_atan(u: base.u64) base.u64 {
+    var w    : base.u64
+    var invert  : base.bool
+    var k    : base.u64
+    var c    : base.u64
+    var num  : base.u64
+    var neg  : base.bool
+    var den  : base.u64
+    var t    : base.u64
+    var t2   : base.u64
+    var term : base.u64
+    var sum  : base.u64
+    var j    : base.u64
+    var r    : base.u64
+
+    if args.u == 0 {
+        return 0
+    }
+    w = args.u
+    if w > 0x0400_0000_0000_0000 {
+        // atan(u) = pi / 2 - atan(1 / u); 1 / u = 2^116 / u in Q58.
+        w = this.udiv128(nh: 0x10_0000_0000_0000, nl: 0, d: w)
+        invert = true
+    }
+    // atan(w) = atan(k / 8) + atan((w - k / 8) / (1 + w k / 8)), |t| <= 1 / 16.
+    k = (w ~mod+ 0x40_0000_0000_0000) >> 55
+    if k > 8 {
+        k = 8
+    }
+    c = k ~mod<< 55
+    if w >= c {
+        num = w ~mod- c
+    } else {
+        num = c ~mod- w
+        neg = true
+    }
+    den = 0x0400_0000_0000_0000 ~mod+ ((w ~mod* k) >> 3)
+    t = this.udiv128(nh: num >> 2, nl: num ~mod<< 62, d: den)
+    t2 = this.umul_shift(a: t, b: t, s: 62)
+    term = t
+    sum = t
+    j = 1
+    while j <= 8 {
+        term = this.umul_shift(a: term, b: t2, s: 62)
+        if (j & 1) <> 0 {
+            sum ~mod-= term / ((2 * j) + 1)
+        } else {
+            sum ~mod+= term / ((2 * j) + 1)
+        }
+        j ~mod+= 1
+    }
+    r = F0_ATAN_EIGHTHS_Q62[k & 15]
+    if neg {
+        r ~mod-= sum
+    } else {
+        r ~mod+= sum
+    }
+    if invert {
+        r = F0_HALF_PI_Q62 ~mod- r
+    }
+    return (r ~mod+ 8) >> 4
+}
+
+// bark(x) in Q58 for x in Q48 below 2^15.
+pri func decoder.f0_bark(x: base.u64) base.u64 {
+    var u1 : base.u64
+    var x2 : base.u64
+    var u2 : base.u64
+    var u3 : base.u64
+    var a1 : base.u64
+    var a2 : base.u64
+
+    u1 = this.wide.unsigned_mul_hi(a: args.x, b: F0_BARK_B_Q74)
+    x2 = this.wide.unsigned_mul_hi(a: args.x, b: args.x)
+    u2 = this.umul_shift(a: x2, b: F0_BARK_D_Q89, s: 63)
+    u3 = this.wide.unsigned_mul_hi(a: args.x, b: F0_BARK_E_Q74)
+    a1 = this.f0_atan(u: u1)
+    a2 = this.f0_atan(u: u2)
+    return (this.umul_shift(a: a1, b: F0_BARK_A_Q59, s: 59) ~mod+
+            this.umul_shift(a: a2, b: F0_BARK_C_Q62, s: 62)) ~mod+ u3
+}
+
+// Floor 0 setup (6.2.1), the bark maps (6.2.3) and, for each listed book,
+// the fraction bits of the LSP coefficients it can produce.
+pri func decoder.parse_floor0!(src: roslice base.u8, f: base.u32[..= 63]) base.status {
+    var order : base.u32
+    var rate  : base.u32
+    var size  : base.u32
+    var nb    : base.u32
+    var i     : base.u32
+    var b     : base.u32
+    var t1    : base.u32
+    var t2    : base.u32
+    var e1    : base.u32
+    var dims  : base.u32
+    var count : base.u32
+    var g     : base.u32
+    var bh    : base.u64
+    var bark  : base.u64
+    var ratio : base.u64
+    var v     : base.u64
+    var lg    : base.u32[..= 13]
+    var flag  : base.u32
+    var n     : base.u32
+    var x     : base.u64
+    var p     : base.u32
+    var lo    : base.u64
+    var sz    : base.u64
+
+    order = this.read_bits!(src: args.src, n: 8)
+    rate = this.read_bits!(src: args.src, n: 16)
+    size = this.read_bits!(src: args.src, n: 16)
+    this.rv0 = this.read_bits!(src: args.src, n: 6)
+    this.f0_amp_bits[args.f] = (this.rv0 & 63) as base.u8
+    this.rv0 = this.read_bits!(src: args.src, n: 8)
+    this.f0_amp_off[args.f] = (this.rv0 & 0xFF) as base.u8
+    this.rv0 = this.read_bits!(src: args.src, n: 4)
+    nb = (this.rv0 & 15) + 1
+    // 6.2.3 divides by bark(rate / 2) and by the map size.
+    if this.eop or (rate == 0) or (size == 0) {
+        return "#invalid Vorbis setup"
+    }
+    this.f0_order[args.f] = (order & 0xFF) as base.u8
+    this.f0_rate[args.f] = rate
+    this.f0_size[args.f] = size
+    this.f0_nbooks[args.f] = (nb & 0xFF) as base.u8
+    // c1 = 0.11512925 offset / ln 2 in Q58, the log2 floor per unit of g - 1.
+    v = this.f0_amp_off[args.f] as base.u64
+    lo = v ~mod* F0_K_LN2_Q64
+    this.f0_c1[args.f] = ((this.wide.unsigned_mul_hi(a: v, b: F0_K_LN2_Q64) ~mod<< 58) | (lo >> 6)) ~mod+
+            ((lo >> 5) & 1)
+    // 2^127 / size, for the turn m / (2 size) of a map value m.
+    sz = size as base.u64
+    this.f0_rh[args.f] = 0x8000_0000_0000_0000 / sz.max(no_less_than: 1)
+    this.f0_rl[args.f] = this.udiv128(nh: 0x8000_0000_0000_0000 % sz.max(no_less_than: 1), nl: 0, d: sz)
+
+    while i < nb {
+        b = this.read_bits!(src: args.src, n: 8)
+        if this.eop or (b >= this.book_count) {
+            return "#invalid Vorbis setup"
+        }
+        this.f0_books[((args.f * 16) ~mod+ i) & 1023] = (b & 0xFF) as base.u8
+        // |c| < 2^(eb) with eb = e1 + bitlen(count), all biased by 1024:
+        // each scalar is below 2^e1, and a coefficient sums at most count.
+        this.f0_fb[((args.f * 16) ~mod+ i) & 1023] = 64
+        if this.book_lookup[b & 255] <> 0 {
+            t1 = 0
+            t2 = 0
+            if (this.book_dmant[b & 255] <> 0) and (this.book_max_mult[b & 255] <> 0) {
+                t1 = ((this.wide.bit_length(v: this.wide.magnitude(v: this.book_dmant[b & 255])) ~mod+
+                        this.wide.bit_length(v: this.book_max_mult[b & 255] as base.u64)) ~mod+
+                        this.book_dexp[b & 255]) ~mod+ 236
+            }
+            if this.book_mmant[b & 255] <> 0 {
+                t2 = (this.wide.bit_length(v: this.wide.magnitude(v: this.book_mmant[b & 255])) ~mod+
+                        this.book_mexp[b & 255]) ~mod+ 236
+            }
+            e1 = t1
+            if t2 > e1 {
+                e1 = t2
+            }
+            if e1 > 0 {
+                dims = this.book_dims[b & 255]
+                count = 1
+                if dims > 0 {
+                    count = (order ~mod+ (dims ~mod- 1)) / dims
+                    if count == 0 {
+                        count = 1
+                    }
+                    if this.book_seq[b & 255] <> 0 {
+                        count ~mod*= dims
+                    }
+                }
+                e1 = (e1 ~mod+ 1) ~mod+ this.wide.bit_length(v: count as base.u64)
+                if e1 > 1086 {
+                    return "#unsupported Vorbis codebook value range"
+                } else if e1 > 1022 {
+                    this.f0_fb[((args.f * 16) ~mod+ i) & 1023] = ((1086 ~mod- e1) & 0xFF) as base.u8
+                }
+            }
+        }
+        i ~mod+= 1
+    }
+
+    // The bark maps, shared with an earlier floor of the same rate and size.
+    g = 0
+    while g < args.f {
+        if (this.f_type[g & 63] == 0) and (this.f0_rate[g & 63] == rate) and (this.f0_size[g & 63] == size) {
+            p = 0
+            while p < 8192 {
+                this.f0_map[((args.f * 8192) ~mod+ p) & 0x7_FFFF] = this.f0_map[((g ~mod* 8192) ~mod+ p) & 0x7_FFFF]
+                p ~mod+= 1
+            }
+            return ok
+        }
+        g ~mod+= 1
+    }
+    bh = this.f0_bark(x: (rate as base.u64) ~mod<< 47)
+    flag = 0
+    while flag < 2 {
+        lg = this.log_bs0
+        if flag == 1 {
+            lg = this.log_bs1
+        }
+        if lg < 6 {
+            return "#invalid Vorbis setup"
+        }
+        n = (1 as base.u32) << ((lg ~mod- 1) & 15)
+        p = 0
+        while (p < n) and (p < 4096) {
+            x = ((rate as base.u64) ~mod* (p as base.u64)) ~mod<< (48 - lg)
+            bark = this.f0_bark(x: x)
+            // bark / bark(rate / 2) in Q63; bark < bark(rate / 2).
+            ratio = this.udiv128(nh: bark >> 1, nl: bark ~mod<< 63, d: bh)
+            v = (this.wide.unsigned_mul_hi(a: ratio, b: size as base.u64) ~mod<< 1) |
+                    ((ratio ~mod* (size as base.u64)) >> 63)
+            if v >= (size as base.u64) {
+                v = (size as base.u64) ~mod- 1
+            }
+            this.f0_map[((((args.f * 2) ~mod+ flag) ~mod* 4096) ~mod+ p) & 0x7_FFFF] = (v & 0xFFFF) as base.u16
+            p ~mod+= 1
+        }
+        flag ~mod+= 1
+    }
+    return ok
+}
+
+// The multiplicand of dimension d of entry (as vq_value finds it), or 0.
+pri func decoder.f0_mult(book: base.u32[..= 255], entry: base.u32, d: base.u32, divisor: base.u64) base.u64 {
+    var lv  : base.u64
+    var idx : base.u64
+
+    lv = this.book_lookup_values[args.book] as base.u64
+    if this.book_lookup[args.book] == 1 {
+        if lv == 0 {
+            return 0
+        } else if args.divisor == 0 {
+            return 0
+        }
+        idx = ((args.entry as base.u64) / args.divisor) % lv
+    } else {
+        idx = ((args.entry as base.u64) * (this.book_dims[args.book] as base.u64)) + (args.d as base.u64)
+    }
+    if idx >= lv {
+        return 0
+    }
+    return this.mults[((this.book_mult_start[args.book] as base.u64) ~mod+ idx) & 0xFF_FFFF] as base.u64
+}
+
+// v 2^(e - 1024) rounded to an integer, for signed v below 2^62 in
+// magnitude and a result that fits.
+pri func decoder.f0_scale(v: base.u64, e: base.u32) base.u64 {
+    var m : base.u64
+    var n : base.u32
+
+    m = this.wide.magnitude(v: args.v)
+    if args.e >= 1024 {
+        m = m ~mod<< ((args.e ~mod- 1024) & 63)
+    } else {
+        n = (1024 as base.u32) ~mod- args.e
+        if n >= 64 {
+            return 0
+        }
+        m = ((m >> ((n ~mod- 1) & 63)) ~mod+ 1) >> 1
+    }
+    if (args.v >> 63) <> 0 {
+        return (0 as base.u64) ~mod- m
+    }
+    return m
+}
+
+// Floor 0 packet decode (6.2.2) for channel c and its curve (6.2.3) into
+// f0_mant and f0_shc. Sets bad for an undecodable packet; leaves eop for
+// the caller.
+pri func decoder.decode_floor0!(src: roslice base.u8, f: base.u32[..= 63], c: base.u32[..= 255], n2: base.u32[..= 4096]) {
+    var bits    : base.u32
+    var amp     : base.u64
+    var hi      : base.u64
+    var nb      : base.u32
+    var bn      : base.u32
+    var book    : base.u32[..= 255]
+    var fb      : base.u32[..= 64]
+    var order   : base.u32
+    var j       : base.u32
+    var dims    : base.u32
+    var d       : base.u32
+    var entry   : base.u32
+    var divisor : base.u64
+    var mult    : base.u64
+    var v       : base.u64
+    var seqv    : base.u64
+    var last    : base.u64
+    var cv      : base.u64
+    var flag    : base.u32
+    var i       : base.u32
+    var m       : base.u32
+    var turn    : base.u64
+    var cw      : base.u64
+    var q       : base.u64
+    var am      : base.u64
+    var ae      : base.u32
+
+    this.chan_f0[args.c] = 1
+    bits = this.f0_amp_bits[args.f] as base.u32
+    if bits > 32 {
+        this.rv0 = this.read_bits!(src: args.src, n: 32)
+        amp = this.rv0 as base.u64
+        this.rv0 = this.read_bits!(src: args.src, n: (bits ~mod- 32) & 31)
+        hi = this.rv0 as base.u64
+        amp |= hi ~mod<< 32
+    } else {
+        this.rv0 = this.read_bits!(src: args.src, n: bits.min(no_more_than: 32))
+        amp = this.rv0 as base.u64
+    }
+    if this.eop {
+        return nothing
+    } else if amp == 0 {
+        this.floor_unused[args.c] = 1
+        return nothing
+    }
+    this.floor_unused[args.c] = 0
+    nb = this.f0_nbooks[args.f] as base.u32
+    bn = this.read_bits!(src: args.src, n: this.ilog(v: nb) & 31)
+    if this.eop {
+        return nothing
+    } else if bn >= nb {
+        this.bad = true
+        return nothing
+    }
+    book = (this.f0_books[((args.f * 16) ~mod+ bn) & 1023] as base.u32) & 255
+    m = this.f0_fb[((args.f * 16) ~mod+ bn) & 1023] as base.u32
+    fb = m.min(no_more_than: 64)
+    dims = this.book_dims[book]
+    if (this.book_lookup[book] == 0) or (dims == 0) {
+        this.bad = true
+        return nothing
+    }
+    order = this.f0_order[args.f] as base.u32
+    while.vectors true {
+        entry = this.decode_scalar!(src: args.src, book: book)
+        if this.eop or this.bad {
+            return nothing
+        }
+        divisor = 1
+        seqv = 0
+        d = 0
+        while d < dims {
+            mult = this.f0_mult(book: book, entry: entry, d: d, divisor: divisor)
+            v = this.f0_scale(v: mult ~mod* this.book_dmant[book], e: (this.book_dexp[book] ~mod+ 236) ~mod+ fb) ~mod+
+                    this.f0_scale(v: this.book_mmant[book], e: (this.book_mexp[book] ~mod+ 236) ~mod+ fb)
+            v ~mod+= seqv
+            if this.book_seq[book] <> 0 {
+                seqv = v
+            }
+            if this.book_lookup[book] == 1 {
+                divisor ~mod*= (this.book_lookup_values[book] as base.u64)
+            }
+            cv = v ~mod+ last
+            if j < order {
+                // cos is even: use |c|.
+                turn = this.f0_turn(m: this.wide.magnitude(v: cv) & 0x3FFF_FFFF_FFFF_FFFF, fb: fb)
+                this.f0_cos[j & 255] = this.f0_cos_turn(t: turn)
+                j ~mod+= 1
+            }
+            if (d ~mod+ 1) == dims {
+                last = cv
+            }
+            d ~mod+= 1
+        }
+        if j >= order {
+            break.vectors
+        }
+    }.vectors
+
+    // a = amplitude / (2^bits - 1) as a soft float.
+    this.sf_q62!(v: amp)
+    am = this.sf_m
+    ae = this.sf_e
+    this.sf_q62!(v: ((1 as base.u64) ~mod<< (bits & 63)) ~mod- 1)
+    q = this.udiv128(nh: am >> 1, nl: am ~mod<< 63, d: this.sf_m)
+    ae = (ae ~mod- this.sf_e) ~mod+ F0_BIAS
+    if q >= 0x8000_0000_0000_0000 {
+        q = (q >> 1) | (q & 1)
+    } else {
+        ae ~mod-= 1
+    }
+    this.f0_am = q
+    this.f0_ae = ae
+
+    flag = 0
+    if this.block_log <> this.log_bs0 {
+        flag = 1
+    }
+    i = 0
+    while (i < args.n2) and (i < 4096) {
+        m = this.f0_map[((((args.f * 2) ~mod+ flag) ~mod* 4096) ~mod+ i) & 0x7_FFFF] as base.u32
+        turn = (m as base.u64) ~mod* this.f0_rh[args.f]
+        turn ~mod+= this.wide.unsigned_mul_hi(a: m as base.u64, b: this.f0_rl[args.f])
+        cw = this.f0_cos_turn(t: turn)
+        this.f0_value!(f: args.f, cw: cw)
+        if this.bad {
+            return nothing
+        }
+        while (i < args.n2) and (i < 4096) {
+            if (this.f0_map[((((args.f * 2) ~mod+ flag) ~mod* 4096) ~mod+ i) & 0x7_FFFF] as base.u32) <> m {
+                break
+            }
+            this.f0_mant[((args.c * 4096) ~mod+ i) & 0xF_FFFF] = this.f0_vm
+            this.f0_shc[((args.c * 4096) ~mod+ i) & 0xF_FFFF] = (this.f0_vs & 0xFFFF) as base.u16
+            i ~mod+= 1
+        }
+    }
+}
+
+// The linear floor value of 6.2.3 steps 3 and 4 for cos(omega) = cw (Q62)
+// into (f0_vm, f0_vs): the value f0_vm 2^-(62 + f0_vs - 32768), or f0_vm
+// zero for a value of 2^32512 or more. Sets bad when p + q is zero.
+pri func decoder.f0_value!(f: base.u32[..= 63], cw: base.u64) {
+    var order : base.u32
+    var j     : base.u32
+    var dv    : base.u64
+    var pm    : base.u64
+    var pe    : base.u32
+    var qm    : base.u64
+    var qe    : base.u32
+    var sm    : base.u64
+    var se    : base.u32
+    var x     : base.u64
+    var hb    : base.u32
+    var y     : base.u64
+    var y2    : base.u64
+    var t     : base.u64
+    var it    : base.u32
+    var gm    : base.u64
+    var ge    : base.u32
+    var c1    : base.u64
+    var bl    : base.u32
+    var thi   : base.u64
+    var tlo   : base.u64
+    var z     : base.u64
+    var acc   : base.u64
+    var n     : base.u64
+
+    order = this.f0_order[args.f] as base.u32
+    pm = 0x4000_0000_0000_0000
+    pe = F0_BIAS
+    qm = pm
+    qe = pe
+    // |2 cos(c_j) - 2 cos(omega)|: odd j into p, even j into q.
+    while j < order {
+        dv = this.f0_cos[j & 255] ~mod- args.cw
+        this.sf_q62!(v: this.wide.magnitude(v: dv))
+        if (j & 1) <> 0 {
+            this.sf_mul!(am: pm, ae: pe, bm: this.sf_m, be: this.sf_e ~mod+ 1)
+            pm = this.sf_m
+            pe = this.sf_e
+        } else {
+            this.sf_mul!(am: qm, ae: qe, bm: this.sf_m, be: this.sf_e ~mod+ 1)
+            qm = this.sf_m
+            qe = this.sf_e
+        }
+        j ~mod+= 1
+    }
+    this.sf_mul!(am: pm, ae: pe, bm: pm, be: pe)
+    pm = this.sf_m
+    pe = this.sf_e
+    this.sf_mul!(am: qm, ae: qe, bm: qm, be: qe)
+    qm = this.sf_m
+    qe = this.sf_e
+    if (order & 1) <> 0 {
+        // p (1 - cos^2 omega), q / 4.
+        this.sf_q62!(v: 0x4000_0000_0000_0000 ~mod- args.cw)
+        this.sf_mul!(am: pm, ae: pe, bm: this.sf_m, be: this.sf_e)
+        pm = this.sf_m
+        pe = this.sf_e
+        this.sf_q62!(v: 0x4000_0000_0000_0000 ~mod+ args.cw)
+        this.sf_mul!(am: pm, ae: pe, bm: this.sf_m, be: this.sf_e)
+        pm = this.sf_m
+        pe = this.sf_e
+        qe ~mod-= 2
+    } else {
+        // p (1 - cos omega) / 2, q (1 + cos omega) / 2.
+        this.sf_q62!(v: 0x4000_0000_0000_0000 ~mod- args.cw)
+        this.sf_mul!(am: pm, ae: pe, bm: this.sf_m, be: this.sf_e ~mod- 1)
+        pm = this.sf_m
+        pe = this.sf_e
+        this.sf_q62!(v: 0x4000_0000_0000_0000 ~mod+ args.cw)
+        this.sf_mul!(am: qm, ae: qe, bm: this.sf_m, be: this.sf_e ~mod- 1)
+        qm = this.sf_m
+        qe = this.sf_e
+    }
+    this.sf_add!(am: pm, ae: pe, bm: qm, be: qe)
+    sm = this.sf_m
+    se = this.sf_e
+    if sm == 0 {
+        // Division by zero in step 4 (FFmpeg rejects the packet too).
+        this.bad = true
+        return nothing
+    }
+
+    // 1 / sqrt(s): s = x 2^(2 h) with x in [1, 4) in Q61, by Newton's method.
+    if (se & 1) == 0 {
+        x = (sm >> 1) ~mod+ (sm & 1)
+    } else {
+        x = sm
+    }
+    hb = ((se ~mod- (se & 1)) ~mod+ F0_BIAS) >> 1
+    y = F0_RSQRT_Q62[((x >> 58) ~mod- 8) & 31]
+    while it < 5 {
+        y2 = this.umul_shift(a: y, b: y, s: 62)
+        t = 0xC000_0000_0000_0000 ~mod- this.umul_shift(a: x, b: y2, s: 61)
+        y = this.umul_shift(a: y, b: t, s: 63)
+        it ~mod+= 1
+    }
+    this.sf_q62!(v: y)
+    // g = a / sqrt(s).
+    this.sf_mul!(am: this.f0_am, ae: this.f0_ae, bm: this.sf_m, be: (this.sf_e ~mod- hb) ~mod+ F0_BIAS)
+    gm = this.sf_m
+    ge = this.sf_e
+
+    // log2 of the floor value: c1 (g - 1), in Q64 as (thi, tlo).
+    c1 = this.f0_c1[args.f]
+    if c1 == 0 {
+        // A zero offset gives exp(0) = 1.
+        this.f0_vm = 0x4000_0000_0000_0000
+        this.f0_vs = 32768
+        return nothing
+    }
+    this.wide.hi = this.wide.unsigned_mul_hi(a: c1, b: gm)
+    this.wide.lo = c1 ~mod* gm
+    // c1 g = (hi, lo) 2^(ge - bias - 120): Q64 after a shift by ge - bias - 56.
+    if ge >= (F0_BIAS + 56) {
+        bl = this.wide_bit_length(hi: this.wide.hi, lo: this.wide.lo)
+        if (ge ~mod- (F0_BIAS + 56)) > 79 {
+            this.f0_vm = 0
+            this.f0_vs = 0
+            return nothing
+        } else if (bl ~mod+ (ge ~mod- (F0_BIAS + 56))) > 79 {
+            this.f0_vm = 0
+            this.f0_vs = 0
+            return nothing
+        }
+        this.wide.rescale!(right: 0, left: (ge ~mod- (F0_BIAS + 56)) & 0xFF)
+    } else if ((F0_BIAS + 56) ~mod- ge) >= 128 {
+        this.wide.hi = 0
+        this.wide.lo = 0
+    } else {
+        this.wide.rescale!(right: ((F0_BIAS + 56) ~mod- ge) & 0xFF, left: 0)
+    }
+    tlo = this.wide.lo ~mod- (c1 ~mod<< 6)
+    thi = this.wide.hi ~mod- (c1 >> 58)
+    if this.wide.lo < (c1 ~mod<< 6) {
+        thi ~mod-= 1
+    }
+    if ((thi >> 63) == 0) and (thi >= 32512) {
+        this.f0_vm = 0
+        this.f0_vs = 0
+        return nothing
+    }
+    // 2^(tlo / 2^64) = exp(z), z = tlo ln 2 in Q62, by Horner's rule.
+    z = this.wide.unsigned_mul_hi(a: tlo, b: F0_LN2_Q64) >> 2
+    acc = 0x4000_0000_0000_0000
+    n = 20
+    while n > 0 {
+        acc = 0x4000_0000_0000_0000 ~mod+ (this.umul_shift(a: acc, b: z, s: 62) / n)
+        n ~mod-= 1
+    }
+    if acc >= 0x8000_0000_0000_0000 {
+        acc = 0x7FFF_FFFF_FFFF_FFFF
+    }
+    this.f0_vm = acc
+    // The value is acc 2^(thi - 62): shift -thi, stored as 32768 - thi.
+    this.f0_vs = (((32768 as base.u64) ~mod- thi) & 0xFFFF) as base.u32
+}

@@ -1,0 +1,494 @@
+// 8-bit, 10-bit and 12-bit sequence header and color configuration, AV1 Â§Â§6.4 and 7.5.
+
+pri struct sequence_header?(
+    presentation_bits : base.u32[..= 32],
+    removal_bits : base.u32[..= 32],
+    delay_bits : base.u32[..= 32],
+    // Zero retains the automatic selection policy. Explicit operating
+    // point indices are stored plus one so that index zero is selectable.
+    requested : base.u32[..= 32],
+    isolated_units : base.bool,
+    selected_index : base.u32[..= 31],
+    selected : base.u32,
+    op_model : base.u32,
+    op_count : base.u32[..= 32],
+    reduced : base.u32[..= 1],
+    camera_excluded : base.bool,
+    width_bits : base.u32[..= 16],
+    height_bits : base.u32[..= 16],
+    max_width : base.u32[..= 65536],
+    max_height : base.u32[..= 65536],
+    frame_id_bits : base.u32[..= 16],
+    delta_frame_id_bits : base.u32[..= 17],
+    use_128_superblock : base.bool,
+    enable_filter_intra : base.bool,
+    enable_intra_edge_filter : base.bool,
+    enable_interintra_compound : base.bool,
+    enable_masked_compound : base.bool,
+    enable_warped_motion : base.bool,
+    enable_dual_filter : base.bool,
+    enable_jnt_comp : base.bool,
+    enable_ref_frame_mvs : base.bool,
+    screen_content_tools : base.u32[..= 2],
+    choose_integer_mv : base.bool,
+    force_integer_mv : base.bool,
+    order_hint_bits : base.u32[..= 8],
+    enable_superres : base.bool,
+    enable_cdef : base.bool,
+    enable_restoration : base.bool,
+    film_grain : base.bool,
+    bit_depth : base.u32[..= 12],
+    monochrome : base.u32[..= 1],
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    matrix_identity : base.bool,
+    profile1 : base.bool,
+    profile2 : base.bool,
+    separate_uv_delta_q : base.bool,
+    color_primaries : base.u8,
+    transfer_characteristics : base.u8,
+    matrix_coefficients : base.u8,
+    color_range : base.u8,
+) + (
+    bits : bit_reader,
+    op_ids : array[32] base.u32,
+    op_info_start : array[32] base.u64,
+)
+
+pri func sequence_header.parse!(src: roslice base.u8) base.status {
+    var status : base.status
+    var value : base.u32
+    var still_picture : base.u32
+    var delay_present : base.u32
+    var delta_id_bits : base.u32
+    var have_order_hint : base.u32
+    var i : base.u32[..= 32]
+    var j : base.u32[..= 32]
+    var selected : base.bool
+
+    this.presentation_bits = 0
+    this.removal_bits = 0
+    this.delay_bits = 0
+    this.op_model = 0
+    this.op_count = 0
+    this.selected = 0
+    this.selected_index = 0
+    this.bits.start!()
+    value = this.bits.read!(src: args.src, n: 3)
+    if value > 2 {
+        return "#bad AV1 bitstream"
+    }
+    this.profile1 = value == 1
+    this.profile2 = value == 2
+    still_picture = this.bits.read!(src: args.src, n: 1)
+    this.camera_excluded = still_picture <> 0
+    value = this.bits.read!(src: args.src, n: 1)
+    this.reduced = value & 1
+    if (this.reduced <> 0) and (still_picture == 0) {
+        return "#bad AV1 bitstream"
+    }
+    if this.reduced <> 0 {
+        if this.requested > 1 {
+            return base."#bad argument"
+        }
+        value = this.bits.read!(src: args.src, n: 5)  // Sequence level.
+    } else {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            this.camera_excluded = true
+            status = this.timing_info!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        delay_present = this.bits.read!(src: args.src, n: 1)
+        if delay_present <> 0 {
+            this.camera_excluded = true
+        }
+        value = this.bits.read!(src: args.src, n: 5)  // Operating point count minus 1.
+        this.op_count = (value & 31) + 1
+        if this.requested > this.op_count {
+            return base."#bad argument"
+        }
+        while (i < 32) and (i < this.op_count) {
+            value = this.bits.read!(src: args.src, n: 12)
+            j = 0
+            while (j < 32) and (j < i) {
+                if this.op_ids[j] == value {
+                    return "#bad AV1 bitstream"
+                }
+                j += 1
+            }
+            if i >= 32 {
+                return "#bad AV1 bitstream"
+            }
+            // Every nonzero mask has to select at least one layer
+            // of each kind. An unlayered point cannot share a coded
+            // video sequence with points requiring OBU extensions.
+            if (this.requested <> 0) and (((value == 0) and (this.op_count > 1)) or
+                    ((value <> 0) and (((value & 0xF00) == 0) or ((value & 0xFF) == 0)))) {
+                return "#bad AV1 bitstream"
+            }
+            this.op_ids[i] = value
+            // Automatic selection keeps the earliest point containing
+            // only the base spatial layer. An explicit index selects
+            // exactly the signaled temporal and spatial dependencies.
+            if (this.requested == (i + 1)) or
+                    ((this.requested == 0) and (not selected) and ((value == 0) or
+                    (((value & 0xF00) == 0x100) and ((value & 1) <> 0)))) {
+                this.selected = value
+                this.selected_index = i
+                selected = true
+            }
+            value = this.bits.read!(src: args.src, n: 5)  // Sequence level.
+            if value > 7 {
+                value = this.bits.read!(src: args.src, n: 1)  // Sequence tier.
+            }
+            if this.delay_bits <> 0 {
+                value = this.bits.read!(src: args.src, n: 1)
+                if value <> 0 {
+                    this.op_model |= (1 as base.u32) << (i & 31)
+                    this.op_info_start[i] = this.bits.position
+                    value = this.bits.wide!(src: args.src, n: this.delay_bits)  // decoder_buffer_delay.
+                    value = this.bits.wide!(src: args.src, n: this.delay_bits)  // encoder_buffer_delay.
+                    value = this.bits.read!(src: args.src, n: 1)  // low_delay_mode_flag.
+                }
+            }
+            if delay_present <> 0 {
+                value = this.bits.read!(src: args.src, n: 1)
+                if value <> 0 {
+                    value = this.bits.read!(src: args.src, n: 4)
+                }
+            }
+            i ~sat+= 1
+        }
+        if not selected {
+            return "#unsupported AV1 feature"
+        }
+    }
+
+    value = this.bits.read!(src: args.src, n: 4)
+    this.width_bits = (value & 15) + 1
+    value = this.bits.read!(src: args.src, n: 4)
+    this.height_bits = (value & 15) + 1
+    value = this.bits.read!(src: args.src, n: this.width_bits)
+    this.max_width = (value & 0xFFFF) + 1
+    value = this.bits.read!(src: args.src, n: this.height_bits)
+    this.max_height = (value & 0xFFFF) + 1
+    this.frame_id_bits = 0
+    this.delta_frame_id_bits = 0
+    if this.reduced == 0 {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            delta_id_bits = this.bits.read!(src: args.src, n: 4)
+            this.delta_frame_id_bits = (delta_id_bits & 15) + 2
+            value = this.bits.read!(src: args.src, n: 3)
+            value = (delta_id_bits & 15) + (value & 7) + 3
+            if value > 16 {
+                return "#bad AV1 bitstream"
+            }
+            this.frame_id_bits = value
+        }
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    this.use_128_superblock = value <> 0
+    value = this.bits.read!(src: args.src, n: 1)
+    this.enable_filter_intra = value <> 0
+    value = this.bits.read!(src: args.src, n: 1)  // Intra edge filter.
+    this.enable_intra_edge_filter = value <> 0
+
+    this.screen_content_tools = 2  // SELECT_SCREEN_CONTENT_TOOLS.
+    this.choose_integer_mv = true
+    this.force_integer_mv = false
+    this.order_hint_bits = 0
+    this.enable_interintra_compound = false
+    this.enable_masked_compound = false
+    this.enable_warped_motion = false
+    this.enable_dual_filter = false
+    this.enable_jnt_comp = false
+    this.enable_ref_frame_mvs = false
+    if this.reduced == 0 {
+        value = this.bits.read!(src: args.src, n: 4)
+        this.enable_interintra_compound = (value & 8) <> 0
+        this.enable_masked_compound = (value & 4) <> 0
+        this.enable_warped_motion = (value & 2) <> 0
+        this.enable_dual_filter = (value & 1) <> 0
+        have_order_hint = this.bits.read!(src: args.src, n: 1)
+        if have_order_hint <> 0 {
+            value = this.bits.read!(src: args.src, n: 2)
+            this.enable_jnt_comp = (value & 2) <> 0
+            this.enable_ref_frame_mvs = (value & 1) <> 0
+        }
+        value = this.bits.read!(src: args.src, n: 1)
+        if value == 0 {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.screen_content_tools = value & 1
+        }
+        if this.screen_content_tools <> 0 {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.choose_integer_mv = value <> 0
+            if not this.choose_integer_mv {
+                value = this.bits.read!(src: args.src, n: 1)  // seq_force_integer_mv.
+                this.force_integer_mv = value <> 0
+            }
+        }
+        if have_order_hint <> 0 {
+            value = this.bits.read!(src: args.src, n: 3)
+            this.order_hint_bits = (value & 7) + 1
+        }
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    this.enable_superres = value <> 0
+    value = this.bits.read!(src: args.src, n: 1)
+    this.enable_cdef = value <> 0
+    value = this.bits.read!(src: args.src, n: 1)
+    this.enable_restoration = value <> 0
+    status = this.color_config!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    this.film_grain = value <> 0
+    status = this.bits.trailing_bits!(src: args.src)
+    return status
+}
+
+// Section 7.5 permits only operating_parameters_info to vary between
+// sequence headers in the same coded video sequence. Its two delays and
+// low_delay_mode_flag need not be byte-aligned. Presence bits, IDs,
+// levels and initial display delays stay outside the mask.
+pri func sequence_header.operating_update_mask(byte_start: base.u64) base.u8 {
+    var op : base.u32[..= 32]
+    var start : base.u64
+    var end : base.u64
+    var before : base.u32[..= 8]
+    var after : base.u32[..= 8]
+
+    while (op < 32) and (op < this.op_count) {
+        if (this.op_model & ((1 as base.u32) << (op & 31))) <> 0 {
+            start = this.op_info_start[op]
+            end = start ~sat+ (((2 * this.delay_bits) + 1) as base.u64)
+            if (start < (args.byte_start ~sat+ 8)) and (end > args.byte_start) {
+                // A 12-bit operating_point_idc alone separates successive
+                // ranges, so at most one range can intersect this byte.
+                start ~sat-= args.byte_start
+                end ~sat-= args.byte_start
+                before = start.min(no_more_than: 8) as base.u32
+                after = end.min(no_more_than: 8) as base.u32
+                return (((255 as base.u32) >> before) ^ ((255 as base.u32) >> after)) as base.u8
+            }
+        }
+        op += 1
+    }
+    return 0
+}
+
+// Explicit operating-point selection checks extension presence before
+// filtering. Keep legacy packet parsing permissive for its existing callers.
+pri func sequence_header.valid_extension(kind: base.u32, present: base.bool, configured: base.bool) base.bool {
+    // Errata 1 §§5.3.1, 6.4.1. A sequence header starts a new
+    // extension policy. An extended delimiter is legal in a scalable
+    // sequence, or before the first sequence header. Neither control
+    // OBU is dropped by the operating point's layer filter.
+    if (this.requested == 0) or (args.kind == 1) or (this.isolated_units and (args.kind == 2)) {
+        return true
+    }
+    if args.kind == 8 {
+        return not args.present
+    }
+    if not args.configured {
+        return true
+    }
+    if this.selected == 0 {
+        return not args.present
+    }
+    if (args.kind == 3) or (args.kind == 4) or (args.kind == 6) or (args.kind == 7) {
+        // An isolated length-delimited frame unit can omit the base
+        // extension. Use the inferred zero IDs from §6.2 in this mode.
+        // Full-stream selection still checks §6.4.1 and §7.5.
+        return args.present or this.isolated_units
+    }
+    return true
+}
+
+pri func sequence_header.layer_mask(extension: base.u32) base.u32 {
+    return ((1 as base.u32) << ((args.extension >> 5) & 7)) | ((0x100 as base.u32) << ((args.extension >> 3) & 3))
+}
+
+pri func sequence_header.contains_layer(extension: base.u32) base.bool {
+    var mask : base.u32
+
+    if this.selected == 0 {
+        return (args.extension & 0xF8) == 0
+    }
+    mask = this.layer_mask(extension: args.extension)
+    return (this.selected & mask) == mask
+}
+
+// A removal time is coded for every applicable decoder model, including
+// models for operating points other than the one chosen for output.
+pri func sequence_header.removal_count(extension: base.u32) base.u32[..= 32] {
+    var mask : base.u32
+    var i : base.u32[..= 32]
+    var count : base.u32[..= 32]
+
+    mask = this.layer_mask(extension: args.extension)
+    while (i < 32) and (i < this.op_count) and (count < 32) {
+        if ((this.op_model & ((1 as base.u32) << (i & 31))) <> 0) and
+                ((this.op_ids[i] == 0) or ((this.op_ids[i] & mask) == mask)) {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+// Â§Â§5.5 and 6.4. The packet clock belongs to the caller. Consume the
+// decoder model so that subsequent header fields stay aligned even when
+// the packet already has a presentation timestamp.
+pri func sequence_header.timing_info!(src: roslice base.u8) base.status {
+    var value : base.u32
+    var equal : base.u32
+    var zeros : base.u32[..= 31]
+
+    value = this.bits.wide!(src: args.src, n: 32)  // num_units_in_display_tick.
+    if value == 0 {
+        return "#bad AV1 bitstream"
+    }
+    value = this.bits.wide!(src: args.src, n: 32)  // time_scale.
+    if value == 0 {
+        return "#bad AV1 bitstream"
+    }
+    equal = this.bits.read!(src: args.src, n: 1)
+    if equal <> 0 {
+        // num_ticks_per_picture_minus_1 uses uvlc. The 32-zero escape
+        // represents 2^32 - 1, outside the permitted range for this field.
+        while true {
+            value = this.bits.read!(src: args.src, n: 1)
+            if value <> 0 {
+                break
+            }
+            if zeros == 31 {
+                return "#bad AV1 bitstream"
+            }
+            zeros += 1
+        }
+        value = this.bits.wide!(src: args.src, n: zeros)
+    }
+    value = this.bits.read!(src: args.src, n: 1)  // decoder_model_info_present_flag.
+    if value <> 0 {
+        value = this.bits.read!(src: args.src, n: 5)
+        this.delay_bits = (value & 31) + 1
+        value = this.bits.wide!(src: args.src, n: 32)  // num_units_in_decoding_tick.
+        if value == 0 {
+            return "#bad AV1 bitstream"
+        }
+        value = this.bits.read!(src: args.src, n: 5)
+        this.removal_bits = (value & 31) + 1
+        value = this.bits.read!(src: args.src, n: 5)
+        if equal == 0 {
+            this.presentation_bits = (value & 31) + 1
+        }
+    }
+    if this.bits.exhausted {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+
+pri func sequence_header.color_config!(src: roslice base.u8) base.status {
+    var value : base.u32
+    var description : base.u32
+
+    value = this.bits.read!(src: args.src, n: 1)
+    this.bit_depth = 8 + ((value & 1) << 1)
+    if this.profile2 and (value <> 0) {
+        value = this.bits.read!(src: args.src, n: 1)  // twelve_bit.
+        if value <> 0 {
+            this.bit_depth = 12
+        }
+    }
+    this.monochrome = 0
+    if not this.profile1 {
+        value = this.bits.read!(src: args.src, n: 1)
+        this.monochrome = value & 1
+    }
+    this.matrix_identity = false
+    this.sub_x = 1
+    this.sub_y = 1
+    this.separate_uv_delta_q = false
+    value = this.bits.read!(src: args.src, n: 1)
+    // When color_description_present_flag is zero all three codes are UNSPECIFIED.
+    description = 0x02_02_02
+    if value <> 0 {
+        description = this.bits.read!(src: args.src, n: 24)
+        this.matrix_identity = (description & 255) == 0
+    }
+    this.color_primaries = ((description >> 16) & 255) as base.u8
+    this.transfer_characteristics = ((description >> 8) & 255) as base.u8
+    this.matrix_coefficients = (description & 255) as base.u8
+    if this.monochrome <> 0 {
+        if this.matrix_identity {
+            return "#bad AV1 bitstream"
+        }
+        value = this.bits.read!(src: args.src, n: 1)  // color_range.
+        this.color_range = (value & 1) as base.u8
+        return ok
+    }
+    if description == 0x01_0D_00 {
+        // BT.709, sRGB and identity matrix imply full-range 4:4:4.
+        if (not this.profile1) and (this.bit_depth <> 12) {
+            return "#bad AV1 bitstream"
+        }
+        this.sub_x = 0
+        this.sub_y = 0
+        this.color_range = 1
+    } else {
+        value = this.bits.read!(src: args.src, n: 1)  // color_range.
+        this.color_range = (value & 1) as base.u8
+        if this.profile1 {
+            this.sub_x = 0
+            this.sub_y = 0
+        } else if this.bit_depth == 12 {
+            value = this.bits.read!(src: args.src, n: 1)
+            this.sub_x = value & 1
+            this.sub_y = 0
+            if this.sub_x <> 0 {
+                value = this.bits.read!(src: args.src, n: 1)
+                this.sub_y = value & 1
+            }
+        } else if this.profile2 {
+            this.sub_y = 0
+        }
+    }
+    if this.matrix_identity and ((this.sub_x | this.sub_y) <> 0) {
+        return "#bad AV1 bitstream"
+    }
+    if (this.sub_x & this.sub_y) <> 0 {
+        value = this.bits.read!(src: args.src, n: 2)  // 4:2:0 chroma sample position.
+        if value == 3 {
+            return "#bad AV1 bitstream"
+        }
+    }
+    value = this.bits.read!(src: args.src, n: 1)
+    this.separate_uv_delta_q = value <> 0
+    return ok
+}
+
+// AV1 color_config syntax for the active sequence. Like bit_depth(), these
+// must be read before advancing the reader to a different sequence.
+pub func frame_prefix.viewer_matrix() base.u32 {
+    return this.sequence.matrix_coefficients as base.u32
+}
+
+pub func frame_prefix.viewer_range() base.u32 {
+    return this.sequence.color_range as base.u32
+}
+
+pub func frame_prefix.viewer_transfer() base.u32 {
+    return this.sequence.transfer_characteristics as base.u32
+}
+
+pub func frame_prefix.viewer_primaries() base.u32 {
+    return this.sequence.color_primaries as base.u32
+}

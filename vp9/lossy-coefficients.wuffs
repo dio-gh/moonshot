@@ -1,0 +1,373 @@
+// VP9 transform coefficients and 8-bit dequantization.
+// See VP9 draft §§6.4.24–6.4.26, 8.6 and 9.3.2.
+
+// Decode one intra transform block from the current Boolean tile position.
+// Use the header's adjusted, clipped DC and AC quantizer indices. plane_type
+// is zero for Y and one for Cb/Cr. context is the sum of the above and left
+// transform contexts. Chroma and 32x32 transforms use DCT_DCT (tx_type zero).
+//
+// On success dst[0] is the scan EOB index and the next N*N entries are the
+// raster-ordered, dequantized signed coefficients in u32 bit representation.
+// A caller supplies the same src partition used by bool_reader.start.
+pri func bool_reader.read_lossy_coefficients!(src: roslice base.u8, dst: ptr array[1025] base.u32, tx_size: base.u32, tx_type: base.u32, plane_type: base.u32, context: base.u32, dc_q_index: base.u32, ac_q_index: base.u32) base.status {
+    var status : base.status
+    status = this.read_lossy_coefficients_with_probs!(src: args.src, dst: args.dst,
+            tx_size: args.tx_size, tx_type: args.tx_type, plane_type: args.plane_type,
+            context: args.context, dc_q_index: args.dc_q_index, ac_q_index: args.ac_q_index,
+            probs: nullptr, counts: nullptr)
+    return status
+}
+
+// A null probability pointer selects the default intra tables. The optional
+// counts contain one zero-branch and one one-branch count per probability.
+pri func bool_reader.read_lossy_coefficients_with_probs!(src: roslice base.u8, dst: ptr array[1025] base.u32, tx_size: base.u32, tx_type: base.u32, plane_type: base.u32, context: base.u32, dc_q_index: base.u32, ac_q_index: base.u32, probs: nptr array[864] base.u8, counts: nptr array[1728] base.u32) base.status {
+    var status : base.status
+    status = this.read_transform_coefficients!(src: args.src, dst: args.dst,
+            tx_size: args.tx_size, tx_type: args.tx_type, plane_type: args.plane_type,
+            context: args.context, dc_q_index: args.dc_q_index, ac_q_index: args.ac_q_index,
+            probs: args.probs, counts: args.counts, full_output: true)
+    return status
+}
+
+// Reconstruction consumes only EOB for an empty block and only DC for a
+// DCT_DCT block with EOB 1. The standalone reader requests the entire raster.
+pri func bool_reader.read_transform_coefficients!(src: roslice base.u8, dst: ptr array[1025] base.u32,
+        tx_size: base.u32, tx_type: base.u32, plane_type: base.u32, context: base.u32,
+        dc_q_index: base.u32, ac_q_index: base.u32, probs: nptr array[864] base.u8,
+        counts: nptr array[1728] base.u32, full_output: base.bool) base.status {
+    var model  : base.u32[..= 861]
+    var bit    : base.u32[..= 1]
+    var prob   : base.u32[..= 255]
+    var i      : base.u32
+    var count  : base.u32[..= 1024]
+    var status : base.status
+
+    if (args.tx_size > 3) or (args.tx_type > 3) or (args.plane_type > 1) or
+            (args.context > 2) or (args.dc_q_index > 255) or (args.ac_q_index > 255) {
+        return base."#bad argument"
+    }
+    if ((args.plane_type <> 0) or (args.tx_size == 3)) and (args.tx_type <> 0) {
+        return base."#bad argument"
+    }
+    if (args.src.length() <> this.stream_length) or (this.range < 128) {
+        this.bad = 1
+    }
+    model = (((args.tx_size * 2) + args.plane_type) * 108) + (args.context * 3)
+    if args.probs <> nullptr {
+        prob = args.probs[model] as base.u32
+    } else {
+        prob = LOSSY_INTRA_PROBS[args.tx_size][args.plane_type][0][args.context][0] as base.u32
+    }
+    bit = this.read_partition!(src: args.src, probability: prob)
+    if args.counts <> nullptr {
+        args.counts[(2 * model) + bit] ~sat+= 1
+    }
+    if bit == 0 {
+        args.dst[0] = 0
+        if args.full_output {
+            count = (16 as base.u32) << (2 * args.tx_size)
+            i = 1
+            while (i <= count) and (i < 1025) {
+                args.dst[i] = 0
+                i += 1
+            }
+        }
+        if this.failed() <> 0 {
+            return "#truncated boolean stream"
+        }
+        return ok
+    }
+    status = this.read_nonempty_coefficients!(src: args.src, dst: args.dst,
+            tx_size: args.tx_size, tx_type: args.tx_type, plane_type: args.plane_type,
+            context: args.context, dc_q_index: args.dc_q_index, ac_q_index: args.ac_q_index,
+            probs: args.probs, counts: args.counts, full_output: args.full_output)
+    return status
+}
+
+pri func bool_reader.read_nonempty_coefficients!(src: roslice base.u8, dst: ptr array[1025] base.u32,
+        tx_size: base.u32[..= 3], tx_type: base.u32[..= 3], plane_type: base.u32[..= 1],
+        context: base.u32[..= 2], dc_q_index: base.u32[..= 255], ac_q_index: base.u32[..= 255],
+        probs: nptr array[864] base.u8, counts: nptr array[1728] base.u32, full_output: base.bool) base.status {
+    var tx_size     : base.u32[..= 3]
+    var plane_type  : base.u32[..= 1]
+    var edge        : base.u32[..= 32]
+    var col_mask    : base.u32[..= 31]
+    var num_coeffs  : base.u32[..= 1024]
+    var i           : base.u32[..= 1025]
+    var scan_pos    : base.u32[..= 1024]
+    var scan_start  : base.u32[..= 1008]
+    var raster_pos  : base.u32[..= 1023]
+    var band        : base.u32[..= 5]
+    var context     : base.u32[..= 5]
+    var dc_context  : base.u32[..= 2]
+    var above       : base.u32[..= 1023]
+    var left        : base.u32[..= 1023]
+    var token_cache : array[1024] base.u8[..= 5]
+    var prob_index  : base.u32[..= 861]
+    var prob_eob    : base.u32[..= 255]
+    var prob_zero   : base.u32[..= 255]
+    var check_eob   : base.bool
+    var bit         : base.u32[..= 1]
+    var token       : base.u32[..= 10]
+    var pivot       : base.u32[..= 255]
+    var magnitude   : base.u32[..= 16450]
+    var sign        : base.u32[..= 1]
+    var quant       : base.u32[..= 1828]
+    var dc_quant    : base.u32[..= 1336]
+    var ac_quant    : base.u32[..= 1828]
+    var dequant     : base.u32
+    var wide        : base.u32[..= 262210]
+    var high_dc     : base.u32[..= 29247]
+    var high_ac     : base.u32[..= 29247]
+    var high_quant  : base.u32[..= 29247]
+    var product     : base.u64
+
+    tx_size = args.tx_size
+    plane_type = args.plane_type
+    edge = (4 as base.u32) << tx_size
+    col_mask = edge ~sat- 1
+    num_coeffs = (16 as base.u32) << (2 * tx_size)
+    scan_start = LOSSY_SCAN_OFFSETS[tx_size][args.tx_type]
+    dc_quant = LOSSY_DC_QUANT[args.dc_q_index] as base.u32
+    ac_quant = LOSSY_AC_QUANT[args.ac_q_index] as base.u32
+    if this.coef_depth == 10 {
+        high_dc = LOSSY_DC_QUANT_10[args.dc_q_index] as base.u32
+        high_ac = LOSSY_AC_QUANT_10[args.ac_q_index] as base.u32
+    } else if this.coef_depth == 12 {
+        high_dc = LOSSY_DC_QUANT_12[args.dc_q_index] as base.u32
+        high_ac = LOSSY_AC_QUANT_12[args.ac_q_index] as base.u32
+    }
+    dc_context = args.context
+    // The caller consumed the first EOB decision.
+    check_eob = false
+
+    if args.full_output or (args.tx_type <> 0) {
+        while (i <= num_coeffs) and (i < 1025) {
+            args.dst[i] = 0
+            i += 1
+        }
+    } else {
+        args.dst[1] = 0
+        i = 2
+    }
+
+    while (scan_pos < num_coeffs) and (scan_pos < 1024) {
+        raster_pos = LOSSY_SCANS[scan_start + scan_pos] as base.u32
+        band = 5
+        if (tx_size == 0) and (scan_pos < 16) {
+            band = LOSSY_COEF_BAND_4X4[scan_pos]
+        } else if scan_pos < 21 {
+            band = LOSSY_COEF_BAND_LARGE_PREFIX[scan_pos]
+        }
+
+        context = dc_context
+        quant = dc_quant
+        high_quant = high_dc
+        if scan_pos <> 0 {
+            // Every referenced neighbor comes earlier in the chosen scan.
+            // ADST_DCT uses the left coefficient twice when available.
+            // DCT_ADST uses the above coefficient twice when available.
+            above = raster_pos ~sat- edge
+            left = raster_pos ~sat- 1
+            if (raster_pos < edge) or (((raster_pos & col_mask) <> 0) and (args.tx_type == 1)) {
+                above = left
+            } else if ((raster_pos & col_mask) == 0) or (args.tx_type == 2) {
+                left = above
+            }
+            context = (1 + (token_cache[above] as base.u32) + (token_cache[left] as base.u32)) >> 1
+            quant = ac_quant
+            high_quant = high_ac
+        }
+
+        prob_index = (((tx_size * 2) + plane_type) * 108) + (band * 18) + (context * 3)
+        if args.probs <> nullptr {
+            prob_eob = args.probs[prob_index] as base.u32
+            prob_zero = args.probs[prob_index + 1] as base.u32
+            pivot = args.probs[prob_index + 2] as base.u32
+        } else {
+            prob_eob = LOSSY_INTRA_PROBS[tx_size][plane_type][band][context][0] as base.u32
+            prob_zero = LOSSY_INTRA_PROBS[tx_size][plane_type][band][context][1] as base.u32
+            pivot = LOSSY_INTRA_PROBS[tx_size][plane_type][band][context][2] as base.u32
+        }
+
+        if check_eob {
+            bit = this.read_partition!(src: args.src, probability: prob_eob)
+            if args.counts <> nullptr {
+                args.counts[(2 * prob_index) + bit] ~sat+= 1
+            }
+            if bit == 0 {
+                break
+            }
+        }
+        // The second scan position is the first AC coefficient. Reaching
+        // its ZERO decision means the inverse can consume the whole raster.
+        if (scan_pos == 1) and (i <= num_coeffs) {
+            while (i <= num_coeffs) and (i < 1025),
+                    inv scan_pos < 1024, {
+                args.dst[i] = 0
+                i += 1
+            }
+        }
+        bit = this.read_partition!(src: args.src, probability: prob_zero)
+        if args.counts <> nullptr {
+            args.counts[(2 * prob_index) + 2 + bit] ~sat+= 1
+        }
+        if bit == 0 {
+            // EOB is omitted after a zero token, including a zero run.
+            token_cache[raster_pos] = 0
+            check_eob = false
+            scan_pos += 1
+            continue
+        }
+
+        if pivot < 1 {
+            return base."#bad argument"
+        }
+        token = this.read_coeff_token!(src: args.src, pivot: pivot)
+        if args.counts <> nullptr {
+            bit = 0
+            if token > 1 {
+                bit = 1
+            }
+            args.counts[(2 * prob_index) + 4 + bit] ~sat+= 1
+        }
+        if high_quant <> 0 {
+            // libvpx v1.15.2 decode_coefs with CONFIG_VP9_HIGHBITDEPTH:
+            // v = (int)(((int64_t)val * dqv) >> dq_shift), then -v or v as
+            // tran_low_t. Large products wrap instead of failing.
+            wide = this.read_coeff_magnitude_high!(src: args.src, token: token)
+            sign = this.read_partition!(src: args.src, probability: 128)
+            if this.failed() <> 0 {
+                return "#truncated boolean stream"
+            }
+            product = (wide as base.u64) * (high_quant as base.u64)
+            if tx_size == 3 {
+                product >>= 1
+            }
+            dequant = (product & 0xFFFF_FFFF) as base.u32
+            if sign <> 0 {
+                dequant = 0 ~mod- dequant
+            }
+            args.dst[1 + raster_pos] = dequant
+            token_cache[raster_pos] = COEF_ENERGY[token] as base.u8
+            check_eob = true
+            scan_pos += 1
+            continue
+        }
+        magnitude = this.read_coeff_magnitude!(src: args.src, token: token)
+        sign = this.read_partition!(src: args.src, probability: 128)
+        if this.failed() <> 0 {
+            return "#truncated boolean stream"
+        }
+
+        // For TX_32X32 the positive product is divided before applying the
+        // sign, equivalent to signed division rounded towards zero.
+        dequant = magnitude * quant
+        if tx_size == 3 {
+            dequant >>= 1
+        }
+        if dequant > (32767 + sign) {
+            return "#coefficient out of range"
+        }
+        if sign <> 0 {
+            dequant = 0 ~mod- dequant
+        }
+        args.dst[1 + raster_pos] = dequant
+        token_cache[raster_pos] = COEF_ENERGY[token] as base.u8
+        check_eob = true
+        scan_pos += 1
+    }
+
+    if this.failed() <> 0 {
+        return "#truncated boolean stream"
+    }
+    args.dst[0] = scan_pos
+    return ok
+}
+
+// The ZERO branch was already consumed. The pivot describes the ONE branch
+// and selects the Pareto model for the rest of the token tree.
+pri func bool_reader.read_coeff_token!(src: roslice base.u8, pivot: base.u32[1 ..= 255]) base.u32[..= 10] {
+    var bit : base.u32[..= 1]
+
+    bit = this.read_partition!(src: args.src, probability: args.pivot)
+    if bit == 0 {
+        return 1
+    }
+    // The remaining VP9 token tree has eight fixed Pareto nodes. Branch
+    // directly to the next probability and read the last decision as a bit.
+    bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][0] as base.u32)
+    if bit == 0 {
+        bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][1] as base.u32)
+        if bit == 0 {
+            return 2
+        }
+        bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][2] as base.u32)
+        return 3 + bit
+    }
+    bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][3] as base.u32)
+    if bit == 0 {
+        bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][4] as base.u32)
+        return 5 + bit
+    }
+    bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][5] as base.u32)
+    if bit == 0 {
+        bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][6] as base.u32)
+        return 7 + bit
+    }
+    bit = this.read_partition!(src: args.src, probability: LOSSY_PARETO[args.pivot - 1][7] as base.u32)
+    return 9 + bit
+}
+
+pri func bool_reader.read_coeff_magnitude!(src: roslice base.u8, token: base.u32[..= 10]) base.u32[..= 16450] {
+    var category : base.u32[..= 5]
+    var i        : base.u32[..= 14]
+    var extra    : base.u32[..= 16383]
+    var bit      : base.u32[..= 1]
+
+    if args.token >= 5 {
+        category = args.token - 5
+        while (i < 14) and (i < COEF_EXTRA_BITS[category]) {
+            bit = this.read_partition!(src: args.src, probability: COEF_EXTRA_PROBS[category][i] as base.u32)
+            extra = ((extra & 0x1FFF) << 1) | bit
+            i += 1
+        }
+    }
+    return COEF_BASE[args.token] + extra
+}
+
+// The cat6 extra bits are 16 at 10 bits and 18 at 12 bits, read with the
+// last 16 or all 18 vp9_cat6_prob_high12 probabilities.
+pri func bool_reader.read_coeff_magnitude_high!(src: roslice base.u8, token: base.u32[..= 10]) base.u32[..= 262210] {
+    var category : base.u32[..= 5]
+    var count    : base.u32[..= 18]
+    var first    : base.u32[..= 18]
+    var i        : base.u32
+    var extra    : base.u32[..= 262143]
+    var bit      : base.u32[..= 1]
+
+    if args.token < 5 {
+        return COEF_BASE[args.token]
+    }
+    category = args.token - 5
+    if category < 5 {
+        while (i < 14) and (i < COEF_EXTRA_BITS[category]) {
+            bit = this.read_partition!(src: args.src, probability: COEF_EXTRA_PROBS[category][i] as base.u32)
+            extra = ((extra & 0x1FFF) << 1) | bit
+            i += 1
+        }
+        return COEF_BASE[args.token] + extra
+    }
+    count = 16
+    first = 2
+    if this.coef_depth == 12 {
+        count = 18
+        first = 0
+    }
+    while (i < count) and (i < 18) and ((first + i) < 18) {
+        bit = this.read_partition!(src: args.src, probability: LOSSY_CAT6_PROBS_HIGH12[first + i] as base.u32)
+        extra = ((extra & 0x1_FFFF) << 1) | bit
+        i += 1
+    }
+    return COEF_BASE[args.token] + extra
+}

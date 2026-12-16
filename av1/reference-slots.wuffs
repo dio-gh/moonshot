@@ -1,0 +1,423 @@
+// Eight reference slots for the single operating point, AV1 §§6.8 and 7.20.
+// The caller retains any pictures and decode context associated with these
+// slots. It commits matching refreshes after successfully decoding a frame.
+
+pub struct reference_slots?(
+    hint_midpoint : base.u32[..= 128],
+    id_modulus : base.u32[..= 65536],
+    delta_limit : base.u32[..= 32768],
+    previous_id : base.u32,
+    have_previous_id : base.bool,
+    valid : base.u32,
+    active : base.bool,
+    pending_valid : base.u32,
+    pending_type : base.u32,
+    pending_showable : base.u32,
+    pending_id : base.u32,
+    pending_hint : base.u32,
+    pending_refresh : base.u32,
+    reference_mask : base.u32,
+) + (
+    types : array[8] base.u32,
+    showable : array[8] base.u32,
+    ids : array[8] base.u32,
+    hints : array[8] base.u32,
+    widths : array[8] base.u32,
+    heights : array[8] base.u32,
+    render_widths : array[8] base.u32,
+    render_heights : array[8] base.u32,
+    indices : array[7] base.u32,
+)
+
+// Start an independent sequence. Zero bit widths disable order hints or IDs.
+pub func reference_slots.configure!(order_hint_bits: base.u32, frame_id_bits: base.u32,
+        delta_frame_id_bits: base.u32) base.status {
+    var slot : base.u32[..= 8]
+
+    if (args.order_hint_bits > 8) or (args.frame_id_bits > 16) {
+        return base."#bad argument"
+    }
+    if args.frame_id_bits == 0 {
+        if args.delta_frame_id_bits <> 0 {
+            return base."#bad argument"
+        }
+    } else if (args.delta_frame_id_bits < 2) or (args.delta_frame_id_bits >= args.frame_id_bits) or
+            ((args.frame_id_bits ~sat- args.delta_frame_id_bits) > 8) {
+        return base."#bad argument"
+    }
+    this.hint_midpoint = 0
+    this.id_modulus = 0
+    this.delta_limit = 0
+    if args.order_hint_bits > 0 {
+        this.hint_midpoint = (1 as base.u32) << ((args.order_hint_bits ~sat- 1) & 7)
+    }
+    if args.frame_id_bits > 0 {
+        this.id_modulus = (1 as base.u32) << args.frame_id_bits.min(no_more_than: 16)
+        this.delta_limit = (1 as base.u32) << (args.delta_frame_id_bits & 15)
+    }
+    // Short signaling compares all eight hints before validating the selected
+    // references. Never inspect uninitialized or previous-sequence state.
+    while slot < 8 {
+        this.hints[slot] = 0
+        slot += 1
+    }
+    this.have_previous_id = false
+    this.valid = 0
+    this.active = false
+    this.reference_mask = 0
+    return ok
+}
+
+// Relative output order with wraparound and the half-range mapped negative.
+pub func reference_slots.relative_distance(a: base.u32, b: base.u32) base.i32 {
+    var diff : base.u32
+    var low : base.u32[..= 255]
+    var high : base.u32[..= 255]
+
+    if this.hint_midpoint == 0 {
+        return 0
+    }
+    diff = args.a ~mod- args.b
+    low = diff & (this.hint_midpoint ~sat- 1)
+    high = diff & this.hint_midpoint
+    return (low as base.i32) - (high as base.i32)
+}
+
+// Stage a newly coded frame. Any prior unfinished frame is discarded. The
+// committed slots remain available while parsing or decoding this frame.
+pub func reference_slots.begin_frame!(frame_type: base.u32, shown: base.u32, showable: base.u32,
+        frame_id: base.u32, order_hint: base.u32, refresh_flags: base.u32) base.status {
+    var slot : base.u32[..= 8]
+    var mask : base.u32
+    var diff : base.u32
+    var id_mask : base.u32
+    var shown_key : base.bool
+
+    this.active = false
+    this.reference_mask = 0
+    if (args.frame_type > 3) or (args.shown > 1) or (args.showable > 1) or (args.refresh_flags > 255) {
+        return base."#bad argument"
+    }
+    if (args.frame_id > (this.id_modulus ~sat- 1)) or
+            (args.order_hint > ((2 * this.hint_midpoint) ~sat- 1)) {
+        return "#bad AV1 bitstream"
+    }
+    shown_key = (args.frame_type == 0) and (args.shown <> 0)
+    if ((shown_key or (args.frame_type == 3)) and (args.refresh_flags <> 255)) or
+            (shown_key and (args.showable <> 0)) or
+            ((args.frame_type == 2) and (args.refresh_flags == 255)) {
+        return "#bad AV1 bitstream"
+    }
+
+    this.pending_valid = this.valid
+    if shown_key {
+        this.pending_valid = 0
+    } else if this.id_modulus <> 0 {
+        id_mask = this.id_modulus ~sat- 1
+        if this.have_previous_id {
+            diff = (args.frame_id ~mod- this.previous_id) & id_mask
+            if (diff == 0) or (diff >= (this.id_modulus >> 1)) {
+                return "#bad AV1 bitstream"
+            }
+        }
+        while slot < 8 {
+            mask = (1 as base.u32) << (slot & 7)
+            if (this.pending_valid & mask) <> 0 {
+                diff = (args.frame_id ~mod- this.ids[slot]) & id_mask
+                if diff > this.delta_limit {
+                    this.pending_valid = this.pending_valid & (255 ^ mask)
+                }
+            }
+            slot += 1
+        }
+    }
+    this.pending_type = args.frame_type
+    this.pending_showable = args.showable
+    this.pending_id = args.frame_id
+    this.pending_hint = args.order_hint
+    this.pending_refresh = args.refresh_flags
+    this.active = true
+    return ok
+}
+
+// Apply an error-resilient header's order hint before resolving references.
+pub func reference_slots.check_order_hint!(slot: base.u32, order_hint: base.u32) base.status {
+    var mask : base.u32
+
+    if (not this.active) or (this.reference_mask <> 0) or (args.slot >= 8) {
+        this.active = false
+        return base."#bad argument"
+    }
+    if args.order_hint > ((2 * this.hint_midpoint) ~sat- 1) {
+        this.active = false
+        return "#bad AV1 bitstream"
+    }
+    mask = (1 as base.u32) << (args.slot & 7)
+    if ((this.pending_valid & mask) <> 0) and (this.hints[args.slot] <> args.order_hint) {
+        this.pending_valid = this.pending_valid & (255 ^ mask)
+    }
+    return ok
+}
+
+// AV1 section 7.8. Relative distances already have the current hint subtracted.
+// In slot order, a latest search takes the last tie, an earliest search the
+// first. A backward reference at exactly the current hint is permitted.
+pri func reference_slots.pick_reference(used: base.u32, backward: base.bool,
+        latest: base.bool) base.u32[..= 8] {
+    var slot : base.u32[..= 8]
+    var best : base.u32[..= 8]
+    var distance : base.i32
+    var best_distance : base.i32
+
+    best = 8
+    while slot < 8 {
+        if (args.used & ((1 as base.u32) << slot)) == 0 {
+            distance = this.relative_distance(a: this.hints[slot], b: this.pending_hint)
+            if ((args.backward and (distance >= (0 as base.i32))) or
+                    ((not args.backward) and (distance < (0 as base.i32)))) and
+                    ((best == 8) or (args.latest and (distance >= best_distance)) or
+                    ((not args.latest) and (distance < best_distance))) {
+                best = slot
+                best_distance = distance
+            }
+        }
+        slot += 1
+    }
+    return best
+}
+
+// Set the candidate indices only. use_reference still checks staged slot
+// validity and any coded delta_frame_id for each of the seven references.
+pri func reference_slots.set_frame_refs!(last: base.u32[..= 7], gold: base.u32[..= 7]) base.status {
+    var i : base.u32[..= 8]
+    var slot : base.u32[..= 8]
+    var used : base.u32
+    var earliest : base.u32[..= 7]
+    var distance : base.i32
+    var earliest_distance : base.i32
+
+    if (this.relative_distance(a: this.hints[args.last], b: this.pending_hint) >= (0 as base.i32)) or
+            (this.relative_distance(a: this.hints[args.gold], b: this.pending_hint) >= (0 as base.i32)) {
+        return "#bad AV1 bitstream"
+    }
+    while i < 8 {
+        distance = this.relative_distance(a: this.hints[i], b: this.pending_hint)
+        if (i == 0) or (distance < earliest_distance) {
+            earliest = i
+            earliest_distance = distance
+        }
+        i += 1
+    }
+    this.indices[0] = args.last
+    this.indices[3] = args.gold
+    this.indices[1] = 8
+    this.indices[2] = 8
+    used = ((1 as base.u32) << args.last) | ((1 as base.u32) << args.gold)
+
+    // ALTREF, then BWDREF and ALTREF2. Slot 8 is the absent sentinel,
+    // so marking bit 8 cannot hide an available reference.
+    slot = this.pick_reference(used: used, backward: true, latest: true)
+    this.indices[6] = slot
+    used |= (1 as base.u32) << slot
+    i = 4
+    while i < 6 {
+        slot = this.pick_reference(used: used, backward: true, latest: false)
+        this.indices[i] = slot
+        used |= (1 as base.u32) << slot
+        i += 1
+    }
+    // Fill LAST2, LAST3 and the missing backward names, in name order.
+    i = 1
+    while i < 7 {
+        if this.indices[i] == 8 {
+            slot = this.pick_reference(used: used, backward: false, latest: true)
+            if slot == 8 {
+                slot = earliest
+            }
+            this.indices[i] = slot
+            used |= (1 as base.u32) << slot
+        }
+        i += 1
+    }
+    return ok
+}
+
+// Resolve LAST through ALTREF (indices 0 through 6) against staged validity.
+// Pass the coded delta plus one when frame IDs are enabled and zero otherwise.
+pub func reference_slots.use_reference!(reference: base.u32, slot: base.u32,
+        delta_frame_id: base.u32) base.status {
+    var mask : base.u32
+    var expected_id : base.u32
+
+    if (not this.active) or ((this.pending_type & 1) == 0) or (args.reference >= 7) or (args.slot >= 8) {
+        this.active = false
+        return base."#bad argument"
+    }
+    mask = (1 as base.u32) << (args.slot & 7)
+    if (this.pending_valid & mask) == 0 {
+        this.active = false
+        return "#bad AV1 bitstream"
+    }
+    if this.id_modulus <> 0 {
+        expected_id = (this.pending_id ~mod- args.delta_frame_id) & (this.id_modulus ~sat- 1)
+        if (args.delta_frame_id == 0) or (args.delta_frame_id > this.delta_limit) or
+                (this.ids[args.slot] <> expected_id) {
+            this.active = false
+            return "#bad AV1 bitstream"
+        }
+    } else if args.delta_frame_id <> 0 {
+        this.active = false
+        return base."#bad argument"
+    }
+    this.indices[args.reference] = args.slot
+    this.reference_mask = this.reference_mask | ((1 as base.u32) << (args.reference & 7))
+    return ok
+}
+
+// Make a fully validated frame's changes visible to subsequent headers.
+pub func reference_slots.commit_frame!(width: base.u32, height: base.u32, render_width: base.u32,
+        render_height: base.u32) base.status {
+    if (not this.active) or (args.width == 0) or (args.height == 0) or
+            (args.render_width == 0) or (args.render_height == 0) or (args.width > 65536) or
+            (args.height > 65536) or (args.render_width > 65536) or (args.render_height > 65536) {
+        this.active = false
+        return base."#bad argument"
+    }
+    this.active = false
+    if ((this.pending_type & 1) <> 0) and (this.reference_mask <> 127) {
+        return "#bad AV1 bitstream"
+    }
+    this.previous_id = this.pending_id
+    this.have_previous_id = true
+    this.valid = this.pending_valid
+    this.refresh!(mask: this.pending_refresh, frame_type: this.pending_type,
+            showable: this.pending_showable, frame_id: this.pending_id, order_hint: this.pending_hint,
+            width: args.width, height: args.height, render_width: args.render_width,
+            render_height: args.render_height)
+    return ok
+}
+
+// Display a previously stored picture. Displaying a hidden key makes it the
+// reference in all slots and consumes its one allowed show-existing use.
+pub func reference_slots.show_existing!(slot: base.u32, display_frame_id: base.u32) base.status {
+    this.active = false
+    this.reference_mask = 0
+    if args.slot >= 8 {
+        return base."#bad argument"
+    }
+    if ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) or (this.showable[args.slot] == 0) or
+            (this.ids[args.slot] <> args.display_frame_id) {
+        return "#bad AV1 bitstream"
+    }
+    if this.types[args.slot] == 0 {
+        this.previous_id = this.ids[args.slot]
+        this.have_previous_id = true
+        this.refresh!(mask: 255, frame_type: 0, showable: 0, frame_id: this.ids[args.slot],
+                order_hint: this.hints[args.slot], width: this.widths[args.slot],
+                height: this.heights[args.slot], render_width: this.render_widths[args.slot],
+                render_height: this.render_heights[args.slot])
+    }
+    return ok
+}
+
+pri func reference_slots.refresh!(mask: base.u32, frame_type: base.u32, showable: base.u32,
+        frame_id: base.u32, order_hint: base.u32, width: base.u32, height: base.u32,
+        render_width: base.u32, render_height: base.u32) {
+    var slot : base.u32[..= 8]
+
+    while slot < 8 {
+        if (args.mask & ((1 as base.u32) << (slot & 7))) <> 0 {
+            this.types[slot] = args.frame_type
+            this.showable[slot] = args.showable
+            this.ids[slot] = args.frame_id
+            this.hints[slot] = args.order_hint
+            this.widths[slot] = args.width
+            this.heights[slot] = args.height
+            this.render_widths[slot] = args.render_width
+            this.render_heights[slot] = args.render_height
+        }
+        slot += 1
+    }
+    this.valid = this.valid | args.mask
+}
+
+pub func reference_slots.valid_mask() base.u32 {
+    return this.valid
+}
+
+pub func reference_slots.staged_valid_mask() base.u32 {
+    if not this.active {
+        return 0
+    }
+    return this.pending_valid
+}
+
+// Return the mapped slot or 8 for an unresolved reference index. The map
+// survives commit for callers recording this frame's metadata.
+pub func reference_slots.reference_slot(reference: base.u32) base.u32 {
+    if (args.reference >= 7) or ((this.reference_mask & ((1 as base.u32) << (args.reference & 7))) == 0) {
+        return 8
+    }
+    return this.indices[args.reference]
+}
+
+// PRIMARY_REF_NONE (7) and unresolved indices return the sentinel slot 8.
+pub func reference_slots.primary_slot(primary_ref: base.u32) base.u32 {
+    return this.reference_slot(reference: args.primary_ref)
+}
+
+pub func reference_slots.slot_frame_type(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 4
+    }
+    return this.types[args.slot]
+}
+
+pub func reference_slots.slot_showable(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.showable[args.slot]
+}
+
+pub func reference_slots.slot_frame_id(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.ids[args.slot]
+}
+
+pub func reference_slots.slot_order_hint(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.hints[args.slot]
+}
+
+pub func reference_slots.slot_width(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.widths[args.slot]
+}
+
+pub func reference_slots.slot_height(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.heights[args.slot]
+}
+
+pub func reference_slots.slot_render_width(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.render_widths[args.slot]
+}
+
+pub func reference_slots.slot_render_height(slot: base.u32) base.u32 {
+    if (args.slot >= 8) or ((this.valid & ((1 as base.u32) << (args.slot & 7))) == 0) {
+        return 0
+    }
+    return this.render_heights[args.slot]
+}

@@ -1,0 +1,1401 @@
+// Frame deblocking and CDEF for 8-, 10- and 12-bit 4:2:0, 4:2:2 and 4:4:4 pictures.
+
+pub status "#bad AV1 filter grid"
+pub status "#short AV1 filter workspace"
+
+pub struct intra_filters?() + (
+    edge : deblock_filter,
+    cdef : cdef_filter,
+)
+
+// Each 4x4 luma MI stores two bytes. For luma (byte 0), bit 7 marks the
+// entry as present and bit 6 records skip_txfm. Both luma and chroma
+// (byte 1) assign bits 0–2 to log2 transform width and bits 3–5 to log2
+// transform height in four-pixel units. Frame dimensions round up to eight.
+pri func intra_filters.luma_size(width: base.u32, height: base.u32) base.u64[..= 268435456] {
+    var samples : base.u32
+    var w : base.u32[..= 32768]
+    var h : base.u32[..= 16384]
+    if (args.width > 32768) or (args.height > 16384) or
+            ((args.width & 7) <> 0) or ((args.height & 7) <> 0) {
+        return 0
+    }
+    w = args.width.min(no_more_than: 32768)
+    h = args.height.min(no_more_than: 16384)
+    samples = w * h
+    if samples > 268435456 {
+        return 0
+    }
+    return samples as base.u64
+}
+
+pri func intra_filters.valid_grid(grid: roslice base.u8, size: base.u64) base.bool {
+    var cells : roslice base.u8
+    var end : base.u64
+    var word : base.u64
+    var invalid : base.u64
+
+    end = args.size ~mod<< 1
+    if (args.size >= ((1 as base.u64) << 63)) or (end > args.grid.length()) {
+        return false
+    }
+    // Four independent 16-bit cells. Luma must be present. The chroma
+    // byte permits only bits 0,1,3,4. A luma extent exceeds four iff its
+    // top bit and either of its two lower bits are set.
+    iterate (cells = args.grid[.. end])(length: 8, advance: 8, unroll: 1) {
+        word = cells.peek_u64le()
+        invalid |= (word & 0xE480_E480_E480_E480) ^ 0x0080_0080_0080_0080
+        invalid |= word & ((word ~mod<< 1) | (word ~mod<< 2)) & 0x0024_0024_0024_0024
+    } else (length: 2, advance: 2, unroll: 1) {
+        word = cells.peek_u16le() as base.u64
+        if ((word & 0xE480) <> 0x0080) or ((word & 7) > 4) or (((word >> 3) & 7) > 4) {
+            return false
+        }
+    }
+    return invalid == 0
+}
+
+// The public grid API permits independent neighboring widths. A faster
+// vertical walk is legal if the current width guarantees there cannot be
+// an intervening edge. Bit 25 records that property, bit 31 is an error.
+pri func intra_filters.deblock_grid_flags!(grid: roslice base.u8, size: base.u64,
+        width: base.u32) base.u32 {
+    var end : base.u64
+    var flags : base.u32
+
+    if (args.width & 31) <> 0 {
+        if this.valid_grid(grid: args.grid, size: args.size) {
+            return 0
+        }
+        return 0x8000_0000
+    }
+    end = args.size ~mod<< 1
+    if (args.size >= ((1 as base.u64) << 63)) or (end > args.grid.length()) or ((end & 15) <> 0) {
+        return 0x8000_0000
+    }
+    choose check_widths = [check_widths_x86_sse42]
+    flags = this.check_widths!(grid: args.grid[.. end])
+    return flags
+}
+
+pri func intra_filters.check_widths!(grid: roslice base.u8) base.u32,
+        choosy,
+{
+    if this.valid_grid(grid: args.grid, size: args.grid.length() >> 1) {
+        return 0
+    }
+    return 0x8000_0000
+}
+
+pri func intra_filters.check_widths_x86_sse42!(grid: roslice base.u8) base.u32,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var cells : roslice base.u8
+    var bytes : base.x86_m128i
+    var invalid : base.x86_m128i
+    var mismatch : base.x86_m128i
+    var current : base.x86_m128i
+    var following : base.x86_m128i
+    var index : base.x86_m128i
+    var limit : base.x86_m128i
+    var tmp : base.x86_m128i
+
+    // Eight luma widths at byte offsets 0, 2, ..., 14 and four
+    // chroma widths at 3, 7, 11, 15. Compare to the next position.
+    // The last lane on each plane and unused lanes compare to self.
+    index = util.make_m128i_multiple_u8(a00: 2, a01: 1, a02: 4, a03: 7, a04: 6, a05: 5, a06: 8, a07: 11,
+            a08: 10, a09: 9, a10: 12, a11: 15, a12: 14, a13: 13, a14: 14, a15: 15)
+    limit = util.make_m128i_multiple_u8(a00: 0, a01: 0, a02: 1, a03: 0, a04: 0, a05: 0, a06: 2, a07: 1,
+            a08: 0, a09: 0, a10: 1, a11: 0, a12: 0, a13: 0, a14: 0, a15: 0)
+    iterate (cells = args.grid)(length: 16, advance: 16, unroll: 1) {
+        bytes = util.make_m128i_slice128(a: cells)
+        // The same presence, chroma and luma restrictions as valid_grid.
+        tmp = bytes._mm_and_si128(b: util.make_m128i_repeat_u16(a: 0xE480))
+        invalid = invalid._mm_or_si128(b: tmp._mm_xor_si128(b: util.make_m128i_repeat_u16(a: 0x0080)))
+        tmp = bytes._mm_slli_epi16(imm8: 1)._mm_or_si128(b: bytes._mm_slli_epi16(imm8: 2))
+        tmp = tmp._mm_and_si128(b: bytes)._mm_and_si128(b: util.make_m128i_repeat_u16(a: 0x0024))
+        invalid = invalid._mm_or_si128(b: tmp)
+
+        // If a transform cannot start at the next position given the
+        // current exponent, that next exponent must be at least as large.
+        // Induction then rules out every edge before the next aligned
+        // boundary, up to the end of this group of eight MIs.
+        current = bytes._mm_and_si128(b: util.make_m128i_repeat_u8(a: 7))
+        following = current._mm_shuffle_epi8(b: index)._mm_max_epu8(b: limit)
+        mismatch = mismatch._mm_or_si128(b: current._mm_min_epu8(b: following)._mm_xor_si128(b: current))
+    }
+    if invalid._mm_packs_epi16(b: invalid).truncate_u64() <> 0 {
+        return 0x8000_0000
+    }
+    if mismatch._mm_packs_epi16(b: mismatch).truncate_u64() <> 0 {
+        return 0
+    }
+    return 0x0200_0000
+}
+
+pri func intra_filters.grid_at(grid: roslice base.u8, cols: base.u32,
+        column: base.u32, row: base.u32) base.u32 {
+    var index : base.u64
+    index = ((args.row as base.u64) ~mod* (args.cols as base.u64)) ~sat+ (args.column as base.u64)
+    if index < args.grid.length() {
+        return args.grid[index] as base.u32
+    }
+    return 0
+}
+
+pri func intra_filters.mi_at(grid: roslice base.u8, cols: base.u32,
+        column: base.u32, row: base.u32) base.u32 {
+    var index : base.u64
+    var last : base.u64
+    index = ((args.row as base.u64) ~mod* (args.cols as base.u64)) ~sat+ (args.column as base.u64)
+    index = index ~mod<< 1
+    last = index ~sat+ 1
+    if (index < args.grid.length()) and (last < args.grid.length()) {
+        return (args.grid[index] as base.u32) | ((args.grid[last] as base.u32) << 8)
+    }
+    return 0
+}
+
+// Clamp after adding DeltaLF, after adding the segment offset, and after
+// scaling the selected reference and mode offsets.
+pri func tile_decoder.resolve_inter_filter_level(base_level: base.u32, block_delta: base.i32,
+        segment_delta: base.i32, ref_delta: base.i32, mode_delta: base.i32) base.u32[..= 63] {
+    var level : base.u32[..= 63]
+    var scale : base.i64[0 ..= 2]
+
+    level = this.clip_filter_level(value: (args.base_level as base.i64) + (args.block_delta as base.i64))
+    level = this.clip_filter_level(value: (level as base.i64) + (args.segment_delta as base.i64))
+    scale = 1
+    if level >= 32 {
+        scale = 2
+    }
+    return this.clip_filter_level(value: (level as base.i64) +
+            (scale * ((args.ref_delta as base.i64) + (args.mode_delta as base.i64))))
+}
+
+pri func tile_decoder.clip_filter_level(value: base.i64) base.u32[..= 63] {
+    if args.value < 0 {
+        return 0
+    }
+    if args.value > 63 {
+        return 63
+    }
+    return args.value as base.u32
+}
+
+pri func intra_filters.edge_level(level: base.u32, intra_delta: base.i32) base.u32 {
+    var scale : base.i64[0 ..= 2]
+    var value : base.i64
+    scale = 1
+    if args.level >= 32 {
+        scale = 2
+    }
+    value = (args.level as base.i64) + (scale * (args.intra_delta as base.i64))
+    if value < 0 {
+        return 0
+    } else if value > 63 {
+        return 63
+    }
+    return value as base.u32
+}
+
+// Apply deblocking in place, in vertical-then-horizontal order.
+// levels packs six-bit base Y-vertical, Y-horizontal, U and V levels.
+pub func intra_filters.deblock420!(picture: slice base.u8, grid: roslice base.u8,
+        width: base.u32, height: base.u32, levels: base.u32, sharpness: base.u32,
+        intra_delta: base.i32) base.status {
+    var status : base.status
+    status = this.deblock420_bit_depth!(picture: args.picture, grid: args.grid,
+            width: args.width, height: args.height, levels: args.levels,
+            sharpness: args.sharpness, intra_delta: args.intra_delta, bit_depth: 8)
+    return status
+}
+
+// Width and height are padded sample counts. Ten-bit pictures store each
+// sample in two little-endian bytes. The grid has the same layout at all depths.
+pub func intra_filters.deblock420_bit_depth!(picture: slice base.u8, grid: roslice base.u8,
+        width: base.u32, height: base.u32, levels: base.u32, sharpness: base.u32,
+        intra_delta: base.i32, bit_depth: base.u32) base.status {
+    var status : base.status
+    status = this.deblock420_planes!(picture: args.picture, grid: args.grid, block_filter_grid: args.grid[.. 0],
+            width: args.width, height: args.height, visible_width: args.width, visible_height: args.height,
+            levels: args.levels, sharpness: args.sharpness,
+            intra_delta: args.intra_delta, bit_depth: args.bit_depth, inter: false)
+    return status
+}
+
+// Each block_filter_grid cell is a little-endian u32 for one raster 4x4 MI.
+// Bits 0–23 hold its resolved Y-vertical, Y-horizontal, U and V levels.
+// Bit 24 marks inter prediction, bits 25–27 and 28–30 give the coding block
+// width/height in log2 MI units, and bit 31 marks the entry as present.
+// The ordinary transform-and-skip grid has the same layout as for CDEF.
+pub func intra_filters.deblock420_inter!(picture: slice base.u8, grid: roslice base.u8,
+        block_filter_grid: roslice base.u8, width: base.u32, height: base.u32,
+        sharpness: base.u32, bit_depth: base.u32) base.status {
+    var status : base.status
+    // This entry point receives resolved levels, so enable all planes.
+    status = this.deblock420_planes!(picture: args.picture, grid: args.grid, block_filter_grid: args.block_filter_grid,
+            width: args.width, height: args.height, visible_width: args.width, visible_height: args.height,
+            levels: 0x04_1041, sharpness: args.sharpness,
+            intra_delta: 0, bit_depth: args.bit_depth, inter: true)
+    return status
+}
+
+pri func intra_filters.deblock420_planes!(picture: slice base.u8, grid: roslice base.u8,
+        block_filter_grid: roslice base.u8, width: base.u32, height: base.u32,
+        visible_width: base.u32, visible_height: base.u32, levels: base.u32,
+        sharpness: base.u32, intra_delta: base.i32, bit_depth: base.u32, inter: base.bool) base.status {
+    var status : base.status
+
+    status = this.deblock_slice!(picture: args.picture, grid: args.grid, block_filter_grid: args.block_filter_grid,
+            width: args.width, height: args.height, visible_width: args.visible_width, visible_height: args.visible_height,
+            levels: args.levels, sharpness: args.sharpness, intra_delta: args.intra_delta, bit_depth: args.bit_depth,
+            inter: args.inter, sub_x: 1, sub_y: 1, axis: 0, first: 0, limit: 32768, enabled: 0)
+    return status
+}
+
+// Axis 0 validates and processes the whole frame. The band scheduler has
+// validated both immutable grids once before starting either axis. Each
+// band owns complete rows for vertical edges, columns for horizontal
+// edges. Keep neighboring edges on each scanline in their original order.
+pri func intra_filters.deblock_slice!(picture: slice base.u8, grid: roslice base.u8,
+        block_filter_grid: roslice base.u8, width: base.u32, height: base.u32,
+        visible_width: base.u32, visible_height: base.u32, levels: base.u32,
+        sharpness: base.u32, intra_delta: base.i32, bit_depth: base.u32, inter: base.bool,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        axis: base.u32, first: base.u32, limit: base.u32, enabled: base.u32) base.status {
+    var luma_samples : base.u64[..= 268435456]
+    var byte_shift : base.u32[..= 1]
+    var y_size : base.u64
+    var uv_size : base.u64
+    var u_end : base.u64
+    var v_end : base.u64
+    var start : base.u64
+    var end : base.u64
+    var width : base.u32
+    var height : base.u32
+    var visible_width : base.u32
+    var visible_height : base.u32
+    var vertical_level : base.u32
+    var horizontal_level : base.u32
+    var level_shift : base.u32[..= 24]
+    var grid_flags : base.u32
+    var active : base.u32
+    var pair_uv : base.bool
+    var cols : base.u32
+    var plane : base.u32[..= 3]
+    var first : base.u32
+    var limit : base.u32
+    var status : base.status
+
+    luma_samples = this.luma_size(width: args.width, height: args.height)
+    if (args.sub_y > args.sub_x) or (luma_samples == 0) or (args.visible_width == 0) or (args.visible_height == 0) or
+            (args.visible_width > args.width) or (args.visible_height > args.height) or
+            (args.levels > 0xFF_FFFF) or (args.sharpness > 7) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) or
+            (args.intra_delta < -64) or (args.intra_delta > (63 as base.i32)) {
+        return base."#bad argument"
+    }
+    if args.bit_depth > 8 {
+        byte_shift = 1
+    }
+    y_size = luma_samples << byte_shift
+    uv_size = y_size >> (args.sub_x + args.sub_y)
+    u_end = y_size ~sat+ uv_size
+    v_end = u_end ~sat+ uv_size
+    if (y_size > u_end) or (u_end > v_end) or (v_end > args.picture.length()) {
+        return "#short AV1 filter workspace"
+    }
+    this.edge.twelve = args.bit_depth == 12
+    active = args.enabled
+    if args.axis == 0 {
+        grid_flags = this.deblock_grid_flags!(grid: args.grid, size: luma_samples >> 4, width: args.width)
+        if (grid_flags & 0x8000_0000) <> 0 {
+            return "#bad AV1 filter grid"
+        }
+        active = 0xFF_FFFF
+        if args.inter {
+            active = this.block_filter_levels(grid: args.block_filter_grid, size: luma_samples >> 4)
+            if (active & 0x8000_0000) <> 0 {
+                return "#bad AV1 filter grid"
+            }
+        } else if (args.levels & 4095) == 0 {
+            return ok
+        }
+        active |= grid_flags
+    }
+    // Fuse U and V when every coding cell has identical chroma levels.
+    // The enabled planes must agree before and after applying deltas.
+    // Eight-bit chroma cannot fail late. Its radius is at most three,
+    // the padding is a multiple of four and all sample bytes are valid.
+    pair_uv = (args.bit_depth == 8) and ((active & 0x0100_0000) == 0) and
+            (((args.levels >> 12) & 63) == (args.levels >> 18)) and ((args.levels >> 18) <> 0)
+    cols = args.width >> 2
+    while plane < 3 {
+        level_shift = 0
+        start = 0
+        end = y_size
+        width = args.width
+        height = args.height
+        visible_width = args.visible_width
+        visible_height = args.visible_height
+        first = args.first
+        limit = args.limit
+        if plane == 0 {
+            vertical_level = this.edge_level(level: args.levels & 63, intra_delta: args.intra_delta)
+            horizontal_level = this.edge_level(level: (args.levels >> 6) & 63, intra_delta: args.intra_delta)
+        } else {
+            level_shift = 12
+            // Vertical jobs partition rows. Horizontal jobs partition columns.
+            if args.axis == 2 {
+                first >>= args.sub_x
+                limit >>= args.sub_x
+            } else {
+                first >>= args.sub_y
+                limit >>= args.sub_y
+            }
+            width >>= args.sub_x
+            height >>= args.sub_y
+            visible_width = (args.visible_width ~sat+ args.sub_x) >> args.sub_x
+            visible_height = (args.visible_height ~sat+ args.sub_y) >> args.sub_y
+            start = y_size
+            end = u_end
+            vertical_level = (args.levels >> 12) & 63
+            if pair_uv {
+                end = v_end
+            } else if plane == 2 {
+                level_shift = 18
+                start = u_end
+                end = v_end
+                vertical_level = (args.levels >> 18) & 63
+            }
+            // A zero frame base disables this chroma plane before applying
+            // block deltas, even when a block's resolved strength is positive.
+            if vertical_level == 0 {
+                plane += 1
+                continue
+            }
+            vertical_level = this.edge_level(level: vertical_level, intra_delta: args.intra_delta)
+            horizontal_level = vertical_level
+        }
+        if (start > end) or (end > args.picture.length()) {
+            return "#short AV1 filter workspace"
+        }
+        if (args.axis <> 2) and (((active >> level_shift) & 63) <> 0) {
+            status = this.deblock_plane!(samples: args.picture[start .. end], grid: args.grid, cols: cols,
+                    width: width, height: height, visible_width: visible_width, visible_height: visible_height,
+                    level: vertical_level, sharpness: args.sharpness,
+                    // Width validation proves jumps for half-width chroma only.
+                    vertical: true, jumps: ((active & 0x0200_0000) <> 0) and ((plane == 0) or (args.sub_x == 1)),
+                    chroma: plane <> 0, bit_depth: args.bit_depth,
+                    sub_x: args.sub_x, sub_y: args.sub_y, checked_plane: args.axis <> 0,
+                    first_pixel: first, limit_pixel: limit,
+                    block_filter_grid: args.block_filter_grid, level_shift: level_shift, inter: args.inter)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if plane == 0 {
+            level_shift = 6
+        }
+        if (args.axis <> 1) and (((active >> level_shift) & 63) <> 0) {
+            status = this.deblock_plane!(samples: args.picture[start .. end], grid: args.grid, cols: cols,
+                    width: width, height: height, visible_width: visible_width, visible_height: visible_height,
+                    level: horizontal_level, sharpness: args.sharpness,
+                    vertical: false, jumps: false, chroma: plane <> 0, bit_depth: args.bit_depth,
+                    sub_x: args.sub_x, sub_y: args.sub_y, checked_plane: args.axis <> 0,
+                    first_pixel: first, limit_pixel: limit,
+                    block_filter_grid: args.block_filter_grid, level_shift: level_shift, inter: args.inter)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if pair_uv and (plane == 1) {
+            break
+        }
+        plane += 1
+    }
+    return ok
+}
+
+// A malformed high-bit-depth plane may fail part way through a column. Preserve
+// the original traversal for those planes. The padded dimensions make
+// the byte count a multiple of eight, including on the chroma planes.
+pri func intra_filters.valid_highbd_plane(samples: roslice base.u8, twelve: base.bool) base.bool {
+    var chunk : roslice base.u8
+    var word : base.u64
+
+    iterate (chunk = args.samples)(length: 8, advance: 8, unroll: 4) {
+        word |= chunk.peek_u64le()
+    }
+    if args.twelve {
+        return (word & 0xF000_F000_F000_F000) == 0
+    }
+    return (word & 0xFC00_FC00_FC00_FC00) == 0
+}
+
+// Largest log2 extent, in four-pixel units, that can start here.
+// Transform and coding block sizes divide 128 pixels. The same test
+// applies to skipped inter blocks, adding one MI scale for chroma.
+pri const FILTER_LOG2_LIMIT : roarray[32] base.u32[..= 5] = [
+    5, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
+    4, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0,
+]
+
+pri func intra_filters.deblock_plane!(samples: slice base.u8, grid: roslice base.u8, cols: base.u32,
+        width: base.u32, height: base.u32, visible_width: base.u32, visible_height: base.u32,
+        level: base.u32, sharpness: base.u32,
+        vertical: base.bool, jumps: base.bool, chroma: base.bool, bit_depth: base.u32,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1], checked_plane: base.bool,
+        first_pixel: base.u32, limit_pixel: base.u32,
+        block_filter_grid: roslice base.u8, level_shift: base.u32[..= 24], inter: base.bool) base.status {
+    var paired_offset : base.u64
+    var jump : base.u32
+    var cap : base.u32
+    var x_size : base.u32
+    var y_size : base.u32
+    var x_bytes : base.u64
+    var y_bytes : base.u64
+    var swap : base.u64
+    var x : base.u32
+    var y : base.u32
+    var row_step : base.u64
+    var col_step : base.u64
+    var padded : base.u32
+    var across : base.u32
+    var step : base.u64
+    var first : base.u64
+    var at : base.u64
+    var before : base.u64
+    var sample_bytes : base.u64[..= 2]
+    var across_bytes : base.u64[..= 8589934590]
+    var along_bytes : base.u64[..= 8589934590]
+    var center : base.u64
+    var shift : base.u32[..= 3]
+    var rest : roslice base.u8
+    var word : base.u64
+    var extent : base.u32
+    var limit : base.u32[..= 5]
+    var previous : base.u32
+    var radius : base.u32[..= 7]
+    var level : base.u32
+    var last_level : base.u32
+    var thresholds : base.u32
+    var status : base.status
+
+    if (args.level == 0) and (not args.inter) {
+        return ok
+    }
+    // Scan visible edge starts with four lanes per edge. A grid entry is two
+    // bytes. Chroma uses byte 1 of MI (row | sub_y, column | sub_x).
+    if (args.bit_depth == 8) and args.chroma and
+            (args.samples.length() > ((args.width as base.u64) * (args.height as base.u64))) {
+        paired_offset = args.samples.length() >> 1
+    }
+    sample_bytes = 1
+    if args.bit_depth > 8 {
+        sample_bytes = 2
+    }
+    cap = 7
+    col_step = 2
+    row_step = 2 * (args.cols as base.u64)
+    if args.chroma {
+        first = (row_step ~mod* (args.sub_y as base.u64)) ~sat+ (1 + (2 * (args.sub_x as base.u64)))
+        cap = 3
+        col_step ~mod<<= args.sub_x
+        row_step ~mod<<= args.sub_y
+    }
+    x_size = args.visible_width
+    y_size = args.visible_height
+    x_bytes = sample_bytes
+    y_bytes = (args.width as base.u64) * sample_bytes
+    if args.vertical {
+        padded = args.width
+        across_bytes = sample_bytes
+        along_bytes = (args.width as base.u64) * sample_bytes
+        step = col_step
+        y = args.first_pixel
+        y_size = y_size.min(no_more_than: args.limit_pixel)
+        first ~mod+= ((y >> 2) as base.u64) ~mod* row_step
+    } else {
+        padded = args.height
+        across_bytes = (args.width as base.u64) * sample_bytes
+        along_bytes = sample_bytes
+        step = row_step
+        shift = 3
+        if (args.bit_depth == 8) or args.checked_plane or this.valid_highbd_plane(samples: args.samples, twelve: args.bit_depth == 12) {
+            status = this.deblock_rows!(samples: args.samples, grid: args.grid, cols: args.cols,
+                    width: args.width, height: args.height, visible_width: args.visible_width,
+                    visible_height: args.visible_height, level: args.level, sharpness: args.sharpness,
+                    chroma: args.chroma, bit_depth: args.bit_depth, sub_x: args.sub_x, sub_y: args.sub_y,
+                    first_pixel: args.first_pixel, limit_pixel: args.limit_pixel,
+                    block_filter_grid: args.block_filter_grid, level_shift: args.level_shift, inter: args.inter)
+            return status
+        }
+        // Only a malformed high-bit-depth plane needs the old column order.
+        x_size = args.visible_height
+        y_size = args.visible_width
+        x_bytes = across_bytes
+        y_bytes = along_bytes
+        swap = col_step
+        col_step = row_step
+        row_step = swap
+    }
+    this.edge.select_kernel!()
+    level = args.level
+    while y < y_size {
+        x = 4
+        before = first
+        while x < x_size {
+            across = x
+            at = before ~mod+ step
+            if (at >= args.grid.length()) or (before >= args.grid.length()) {
+                return "#short AV1 filter workspace"
+            }
+            // The three interior positions in a 16-pixel span can
+            // start transforms of at most 4, 8 and 4 pixels respectively.
+            // Subtract each width exponent from 8 plus its limit. There
+            // is no borrow between fields. Bit 3 survives exactly when
+            // that position can start a transform. Chroma packs the two
+            // outer positions below the middle position in the word.
+            jump = 1
+            if (not args.jumps) and args.vertical and ((x & 15) == 4) {
+                if args.chroma and (args.sub_x == 1) {
+                    rest = args.grid[at ..]
+                    if rest.length() >= 9 {
+                        word = (rest.peek_u64le() & 0x0000_0007_0000_0007) | (((rest[8] & 7) as base.u64) << 16)
+                        if (((0x0000_0009_0008_0008 as base.u64) ~mod- word) & 0x0000_0008_0008_0008) == 0 {
+                            x ~mod+= 12
+                            before ~mod+= 12
+                            continue
+                        }
+                    }
+                } else {
+                    rest = args.grid[before ..]
+                    if rest.length() >= 8 {
+                        word = rest.peek_u64le() & 0x0007_0007_0007_0000
+                        if (((0x0008_0009_0008_0000 as base.u64) ~mod- word) & 0x0008_0008_0008_0000) == 0 {
+                            x ~mod+= 12
+                            before ~mod+= 6
+                            continue
+                        }
+                    }
+                }
+            }
+            extent = ((args.grid[at] as base.u32) >> shift) & 7
+            if args.jumps {
+                // Step to the next aligned boundary, stopping before
+                // crossing the independently validated eight-MI group.
+                jump = (((1 as base.u32) << (extent & 7)) ~mod- 1) & cap
+                jump = (jump ~mod- ((x >> 2) & jump)) ~mod+ 1
+            }
+            limit = FILTER_LOG2_LIMIT[(across >> 2) & 31]
+            if extent <= limit {
+                if args.inter {
+                    level = this.inter_edge_level(grid: args.grid, block_filter_grid: args.block_filter_grid,
+                            at: at, before: before, limit: limit, vertical: args.vertical,
+                            subsampled: args.chroma and (((args.sub_x == 1) and args.vertical) or
+                                    ((args.sub_y == 1) and (not args.vertical))), level_shift: args.level_shift)
+                    if level == 0 {
+                        before ~mod+= col_step ~mod* (jump as base.u64)
+                        x ~mod+= 4 ~mod* jump
+                        continue
+                    }
+                }
+                previous = ((args.grid[before] as base.u32) >> shift) & 7
+                extent = extent.min(no_more_than: previous)
+                if extent == 0 {
+                    radius = 2
+                } else if args.chroma {
+                    radius = 3
+                } else if extent == 1 {
+                    radius = 4
+                } else {
+                    radius = 7
+                }
+                // Width and height have already been checked and padded to
+                // multiples of four, so all four lanes fit. Only a wide
+                // filter can reach beyond the four pixels on either side.
+                if (across < radius) or ((padded ~sat- across) < radius) {
+                    return base."#bad argument"
+                }
+                if level <> last_level {
+                    thresholds = this.edge.thresholds(level: level, sharpness: args.sharpness)
+                    last_level = level
+                }
+                center = ((y as base.u64) ~mod* y_bytes) ~mod+ ((x as base.u64) ~mod* x_bytes)
+                status = this.edge.filter_segment!(plane: args.samples, center: center,
+                        across: across_bytes, along: along_bytes, length: 4, radius: radius,
+                        thresholds: thresholds, vertical: args.vertical, highbd: args.bit_depth > 8)
+                if status.is_ok() and (paired_offset <> 0) {
+                    status = this.edge.filter_segment!(plane: args.samples, center: center ~mod+ paired_offset,
+                            across: across_bytes, along: along_bytes, length: 4, radius: radius,
+                            thresholds: thresholds, vertical: args.vertical, highbd: args.bit_depth > 8)
+                }
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            before ~mod+= col_step ~mod* (jump as base.u64)
+            x ~mod+= 4 ~mod* jump
+        }
+        first ~mod+= row_step
+        y ~mod+= 4
+    }
+    return ok
+}
+
+pri func intra_filters.deblock_rows!(samples: slice base.u8, grid: roslice base.u8, cols: base.u32,
+        width: base.u32, height: base.u32, visible_width: base.u32, visible_height: base.u32,
+        level: base.u32, sharpness: base.u32,
+        chroma: base.bool, bit_depth: base.u32,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        first_pixel: base.u32, limit_pixel: base.u32,
+        block_filter_grid: roslice base.u8, level_shift: base.u32[..= 24], inter: base.bool) base.status {
+    var paired_offset : base.u64
+    var x_size : base.u32
+    var y_size : base.u32
+    var x_bytes : base.u64
+    var y_bytes : base.u64
+    var x : base.u32
+    var y : base.u32
+    var row_step : base.u64
+    var col_step : base.u64
+    var padded : base.u32
+    var across : base.u32
+    var step : base.u64
+    var first : base.u64
+    var at : base.u64
+    var before : base.u64
+    var next_at : base.u64
+    var next_before : base.u64
+    var next_level : base.u32
+    var sample_bytes : base.u64[..= 2]
+    var across_bytes : base.u64[..= 8589934590]
+    var along_bytes : base.u64[..= 8589934590]
+    var center : base.u64
+    var rest : roslice base.u8
+    var word : base.u64
+    var test : base.u64
+    var mask : base.u64
+    var skip : base.u32
+    var extent : base.u32
+    var limit : base.u32[..= 5]
+    var previous : base.u32
+    var radius : base.u32[..= 7]
+    var level : base.u32
+    var last_level : base.u32
+    var thresholds : base.u32
+    var status : base.status
+
+    // Scan visible edge starts with four lanes per edge. A grid entry is two
+    // bytes. Chroma uses byte 1 of MI (row | sub_y, column | sub_x).
+    if (args.bit_depth == 8) and args.chroma and
+            (args.samples.length() > ((args.width as base.u64) * (args.height as base.u64))) {
+        paired_offset = args.samples.length() >> 1
+    }
+    sample_bytes = 1
+    if args.bit_depth > 8 {
+        sample_bytes = 2
+    }
+    col_step = 2
+    row_step = 2 * (args.cols as base.u64)
+    if args.chroma {
+        first = (row_step ~mod* (args.sub_y as base.u64)) ~sat+ (1 + (2 * (args.sub_x as base.u64)))
+        col_step ~mod<<= args.sub_x
+        row_step ~mod<<= args.sub_y
+    }
+    // Visit neighboring horizontal segments in memory order. Each set of
+    // four columns still sees its edges top to bottom.
+    first ~mod+= ((args.first_pixel >> 2) as base.u64) ~mod* col_step
+    x_size = args.visible_width.min(no_more_than: args.limit_pixel)
+    y_size = args.visible_height
+    x_bytes = sample_bytes
+    y_bytes = (args.width as base.u64) * sample_bytes
+    padded = args.height
+    across_bytes = (args.width as base.u64) * sample_bytes
+    along_bytes = sample_bytes
+    step = row_step
+    y = 4
+    mask = 0x0040_0040_0040_0040
+    skip = 16
+    if args.chroma and (args.sub_x == 1) {
+        mask = 0x0000_0040_0000_0040
+        skip = 8
+    }
+    this.edge.select_kernel!()
+    level = args.level
+    while y < y_size {
+        x = args.first_pixel
+        across = y
+        limit = FILTER_LOG2_LIMIT[(across >> 2) & 31]
+        // The row shares one limit. Height exponents occupy bits 3..5
+        // in each byte, so bit 6 flags a potential edge. A word covers
+        // four full-width entries or two half-width chroma entries.
+        test = (8 + (limit as base.u64)) * 0x0008_0008_0008_0008
+        before = first
+        while x < x_size {
+            at = before ~mod+ step
+            if (at >= args.grid.length()) or (before >= args.grid.length()) {
+                return "#short AV1 filter workspace"
+            }
+            // At a cropped edge the word can include extra cells. They
+            // can only inhibit the skip. The scalar path stops at x_size.
+            rest = args.grid[at ..]
+            if rest.length() >= 8 {
+                word = rest.peek_u64le() & 0x0038_0038_0038_0038
+                if ((test ~mod- word) & mask) == 0 {
+                    x ~mod+= skip
+                    before ~mod+= 8
+                    continue
+                }
+            }
+            extent = ((args.grid[at] as base.u32) >> 3) & 7
+            if extent <= limit {
+                if args.inter {
+                    level = this.inter_edge_level(grid: args.grid, block_filter_grid: args.block_filter_grid,
+                            at: at, before: before, limit: limit, vertical: false,
+                            subsampled: args.chroma and (args.sub_y == 1), level_shift: args.level_shift)
+                    if level == 0 {
+                        before ~mod+= col_step
+                        x ~mod+= 4
+                        continue
+                    }
+                }
+                previous = ((args.grid[before] as base.u32) >> 3) & 7
+                extent = extent.min(no_more_than: previous)
+                if extent == 0 {
+                    radius = 2
+                } else if args.chroma {
+                    radius = 3
+                } else if extent == 1 {
+                    radius = 4
+                } else {
+                    radius = 7
+                }
+                // Width and height have already been checked and padded to
+                // multiples of four, so all four lanes fit. Only a wide
+                // filter can reach beyond the four pixels on either side.
+                if (across < radius) or ((padded ~sat- across) < radius) {
+                    return base."#bad argument"
+                }
+                if level <> last_level {
+                    thresholds = this.edge.thresholds(level: level, sharpness: args.sharpness)
+                    last_level = level
+                }
+                center = ((y as base.u64) ~mod* y_bytes) ~mod+ ((x as base.u64) ~mod* x_bytes)
+                // Adjacent horizontal edge groups are independent. If the
+                // two transform heights match and their strengths agree,
+                // read and write eight neighboring pixels per row.
+                next_level = 0
+                if (x ~mod+ 4) < x_size {
+                    next_at = at ~mod+ col_step
+                    next_before = before ~mod+ col_step
+                    if (next_at >= args.grid.length()) or (next_before >= args.grid.length()) {
+                        return "#short AV1 filter workspace"
+                    }
+                    if (((args.grid[at] ^ args.grid[next_at]) & 56) == 0) and
+                            (((args.grid[before] ^ args.grid[next_before]) & 56) == 0) {
+                        next_level = level
+                        if args.inter {
+                            next_level = this.inter_edge_level(grid: args.grid, block_filter_grid: args.block_filter_grid,
+                                    at: next_at, before: next_before, limit: limit, vertical: false,
+                                    subsampled: args.chroma and (args.sub_y == 1), level_shift: args.level_shift)
+                        }
+                    }
+                }
+                if next_level == level {
+                    status = this.edge.filter_row!(plane: args.samples, center: center,
+                            across: across_bytes, radius: radius, thresholds: thresholds, highbd: args.bit_depth > 8)
+                    if status.is_ok() and (paired_offset <> 0) {
+                        status = this.edge.filter_row!(plane: args.samples, center: center ~mod+ paired_offset,
+                                across: across_bytes, radius: radius, thresholds: thresholds, highbd: args.bit_depth > 8)
+                    }
+                    before ~mod+= col_step
+                    x ~mod+= 4
+                } else {
+                    status = this.edge.filter_segment!(plane: args.samples, center: center,
+                            across: across_bytes, along: along_bytes, length: 4, radius: radius,
+                            thresholds: thresholds, vertical: false, highbd: args.bit_depth > 8)
+                    if status.is_ok() and (paired_offset <> 0) {
+                        status = this.edge.filter_segment!(plane: args.samples, center: center ~mod+ paired_offset,
+                                across: across_bytes, along: along_bytes, length: 4, radius: radius,
+                                thresholds: thresholds, vertical: false, highbd: args.bit_depth > 8)
+                    }
+                }
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            before ~mod+= col_step
+            x ~mod+= 4
+        }
+        first ~mod+= row_step
+        y ~mod+= 4
+    }
+    return ok
+}
+
+// Accumulate the OR of all four resolved six-bit levels while validating
+// the block grid. Return bit 31 on invalid input. A zero field means that
+// neither side can supply a positive level anywhere along this axis.
+// Bit 24 reports unequal U and V levels in at least one valid cell.
+pri func intra_filters.block_filter_levels(grid: roslice base.u8, size: base.u64) base.u32 {
+    var cells : roslice base.u8
+    var end : base.u64
+    var word : base.u64
+    var levels : base.u64
+    var invalid : base.u64
+    var unequal : base.u64
+    var packed : base.u32
+
+    end = args.size ~mod<< 2
+    if (args.size >= ((1 as base.u64) << 62)) or (end > args.grid.length()) {
+        return 0x8000_0000
+    }
+    // Both cells must be present. A three-bit block extent exceeds five
+    // iff its two high bits are set.
+    iterate (cells = args.grid[.. end])(length: 8, advance: 8, unroll: 1) {
+        word = cells.peek_u64le()
+        levels |= word
+        unequal |= word ^ (word >> 6)
+        invalid |= (word & 0x8000_0000_8000_0000) ^ 0x8000_0000_8000_0000
+        invalid |= word & (word ~mod<< 1) & 0x4800_0000_4800_0000
+    } else (length: 4, advance: 4, unroll: 1) {
+        word = cells.peek_u32le() as base.u64
+        levels |= word
+        unequal |= word ^ (word >> 6)
+        invalid |= (word & 0x8000_0000) ^ 0x8000_0000
+        invalid |= word & (word ~mod<< 1) & 0x4800_0000
+    }
+    if invalid <> 0 {
+        return 0x8000_0000
+    }
+    packed = ((levels | (levels >> 32)) & 0x00FF_FFFF) as base.u32
+    if (unequal & 0x0003_F000_0003_F000) <> 0 {
+        packed |= 0x0100_0000
+    }
+    return packed
+}
+
+pri func intra_filters.block_filter_at(grid: roslice base.u8, index: base.u64) base.u32 {
+    var rest : roslice base.u8
+
+    if args.index <= args.grid.length() {
+        rest = args.grid[args.index ..]
+        if rest.length() >= 4 {
+            return rest.peek_u32le()
+        }
+    }
+    return 0
+}
+
+pri func intra_filters.inter_edge_level(grid: roslice base.u8, block_filter_grid: roslice base.u8,
+        at: base.u64, before: base.u64, limit: base.u32[..= 5], vertical: base.bool,
+        subsampled: base.bool, level_shift: base.u32[..= 24]) base.u32[..= 63] {
+    var here : base.u64
+    var there : base.u64
+    var block : base.u32
+    var previous : base.u32
+    var extent : base.u32[..= 7]
+    var level : base.u32[..= 63]
+
+    // The skip flag is in the first byte of either plane's transform
+    // entry. Offsets in the four-byte coding block grid are twice as large.
+    here = args.at & 0xFFFF_FFFF_FFFF_FFFE
+    there = args.before & 0xFFFF_FFFF_FFFF_FFFE
+    block = this.block_filter_at(grid: args.block_filter_grid, index: here ~mod<< 1)
+    level = (block >> args.level_shift) & 63
+    if (block & 0x0100_0000) <> 0 {
+        extent = (block >> 25) & 7
+        if not args.vertical {
+            extent = (block >> 28) & 7
+        }
+        if args.subsampled {
+            extent ~sat-= 1
+        }
+        if (extent > args.limit) and (here < args.grid.length()) and (there < args.grid.length()) {
+            if (args.grid[here] & args.grid[there] & 64) <> 0 {
+                // Inside a skipped inter prediction block, its TU edges are inactive.
+                previous = this.block_filter_at(grid: args.block_filter_grid, index: there ~mod<< 1)
+                if (previous & 0x0100_0000) <> 0 {
+                    return 0
+                }
+            }
+        }
+    }
+    if level == 0 {
+        previous = this.block_filter_at(grid: args.block_filter_grid, index: there ~mod<< 1)
+        level = (previous >> args.level_shift) & 63
+    }
+    return level
+}
+
+pri func intra_filters.cdef_active(grid: roslice base.u8, cols: base.u32, x: base.u32, y: base.u32) base.bool {
+    var top : base.u64
+    var bottom : base.u64
+    var end : base.u64
+    // Two adjacent little-endian MI pairs. Both skip flags in both
+    // rows must be set to bypass filtering of this 8x8.
+    top = 2 * ((((args.y >> 2) as base.u64) * (args.cols as base.u64)) + ((args.x >> 2) as base.u64))
+    bottom = top + (2 * (args.cols as base.u64))
+    end = bottom + 4
+    if (top > end) or (bottom > end) or (end > args.grid.length()) {
+        return true
+    }
+    if (args.grid[top .. end].length() < 4) or (args.grid[bottom .. end].length() < 4) {
+        return true
+    }
+    return (args.grid[top .. end].peek_u32le() & args.grid[bottom .. end].peek_u32le() & 0x00400040) <> 0x00400040
+}
+
+pri func intra_filters.valid_cdef_indices(indices: roslice base.u8, grid: roslice base.u8,
+        width: base.u32, height: base.u32, first_y: base.u32, end_y: base.u32,
+        options: base.u32) base.bool {
+    var cols : base.u32
+    var fb_cols : base.u32
+    var fb_rows : base.u32
+    var count : base.u64
+    var end : base.u64
+    var i : base.u64
+    var x : base.u32
+    var y : base.u32
+    fb_cols = (args.width ~sat+ 63) >> 6
+    fb_rows = (args.height ~sat+ 63) >> 6
+    count = (fb_cols as base.u64) ~mod* (fb_rows as base.u64)
+    if count > args.indices.length() {
+        return false
+    }
+    i = (fb_cols as base.u64) ~mod* ((args.first_y >> 6) as base.u64)
+    end = (fb_cols as base.u64) ~mod* (((args.end_y ~sat+ 63) >> 6) as base.u64)
+    while (i < end) and (i < args.indices.length()) {
+        if (args.indices[i] as base.u32) > args.options {
+            return false
+        }
+        i ~sat+= 1
+    }
+    cols = args.width >> 2
+    y = args.first_y
+    while y < args.end_y {
+        x = 0
+        while x < args.width {
+            // Only a missing index requires the MI skip check. The index
+            // covers all eight horizontal blocks in this filter region.
+            if this.grid_at(grid: args.indices, cols: fb_cols, column: x >> 6, row: y >> 6) <> 0 {
+                x ~sat+= 64
+            } else {
+                if this.cdef_active(grid: args.grid, cols: cols, x: x, y: y) {
+                    return false
+                }
+                x ~sat+= 8
+            }
+        }
+        y ~sat+= 8
+    }
+    return true
+}
+
+pri func intra_filters.cdef_secondary(strength: base.u32) base.u32 {
+    if (args.strength & 3) == 3 {
+        return 4
+    }
+    return args.strength & 3
+}
+
+// Filter from the deblocked source into a disjoint destination. Strength
+// pairs are packed six bits per slot, starting at the low bits. When bits
+// is nonzero, indices supplies one byte per raster-ordered 64x64 region.
+// Zero means the region was skipped; the other values encode 1 + slot.
+pub func intra_filters.cdef420!(dst: slice base.u8, src: roslice base.u8, grid: roslice base.u8,
+        indices: roslice base.u8, width: base.u32, height: base.u32, y_strengths: base.u64,
+        uv_strengths: base.u64, bits: base.u32, damping: base.u32) base.status {
+    var status : base.status
+    status = this.cdef420_bit_depth!(dst: args.dst, src: args.src, grid: args.grid, indices: args.indices,
+            width: args.width, height: args.height, y_strengths: args.y_strengths, uv_strengths: args.uv_strengths,
+            bits: args.bits, damping: args.damping, bit_depth: 8)
+    return status
+}
+
+// Width and height are padded sample counts. Strengths and damping use the
+// signaled values. Scale them to the coded bit depth when filtering each block.
+pub func intra_filters.cdef420_bit_depth!(dst: slice base.u8, src: roslice base.u8, grid: roslice base.u8,
+        indices: roslice base.u8, width: base.u32, height: base.u32, y_strengths: base.u64,
+        uv_strengths: base.u64, bits: base.u32, damping: base.u32, bit_depth: base.u32) base.status {
+    var status : base.status
+    status = this.cdef420_rows!(dst: args.dst, src: args.src, grid: args.grid, indices: args.indices,
+            width: args.width, height: args.height, y_strengths: args.y_strengths, uv_strengths: args.uv_strengths,
+            bits: args.bits, damping: args.damping, bit_depth: args.bit_depth, first_band: 0,
+            band_count: (args.height ~sat+ 63) >> 6)
+    return status
+}
+
+// Each band contains up to 64 padded luma rows and the co-located chroma
+// rows. Each call validates, copies and filters its assigned bands, with
+// all halo samples read from the complete deblocked source. Concurrent
+// calls must use distinct initialized filters, share only immutable input
+// and assign non-overlapping bands in the destination.
+pub func intra_filters.cdef420_rows!(dst: slice base.u8, src: roslice base.u8, grid: roslice base.u8,
+        indices: roslice base.u8, width: base.u32, height: base.u32, y_strengths: base.u64,
+        uv_strengths: base.u64, bits: base.u32, damping: base.u32, bit_depth: base.u32,
+        first_band: base.u32, band_count: base.u32) base.status {
+    var status : base.status
+    status = this.cdef_rows!(dst: args.dst, src: args.src, grid: args.grid, indices: args.indices,
+            width: args.width, height: args.height, y_strengths: args.y_strengths, uv_strengths: args.uv_strengths,
+            bits: args.bits, damping: args.damping, bit_depth: args.bit_depth, first_band: args.first_band,
+            band_count: args.band_count, sub_x: 1, sub_y: 1)
+    return status
+}
+
+// AV1 section 7.15.1. Only 4:2:2 remaps the eight directions within the
+// supported color layouts. A zero primary strength always uses direction 0.
+pri const CDEF_UV_DIR_422 : roarray[8] base.u32[..= 7] = [7, 0, 2, 4, 5, 6, 6, 6]
+
+pri func intra_filters.cdef_rows!(dst: slice base.u8, src: roslice base.u8, grid: roslice base.u8,
+        indices: roslice base.u8, width: base.u32, height: base.u32, y_strengths: base.u64,
+        uv_strengths: base.u64, bits: base.u32, damping: base.u32, bit_depth: base.u32,
+        first_band: base.u32, band_count: base.u32, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var uv_block : base.u32[..= 8]
+    var luma_samples : base.u64[..= 268435456]
+    var byte_shift : base.u32[..= 1]
+    var coeff_shift : base.u32[..= 4]
+    var damping : base.u32[..= 10]
+    var y_size : base.u64
+    var uv_size : base.u64
+    var u_end : base.u64
+    var v_end : base.u64
+    var bands : base.u32
+    var first_y : base.u32
+    var end_y : base.u32
+    var first_sample : base.u64
+    var end_sample : base.u64
+    var grid_start : base.u64
+    var grid_end : base.u64
+    var band_start : base.u64
+    var band_end : base.u64
+    var x : base.u32
+    var y : base.u32
+    var cols : base.u32
+    var fb_cols : base.u32
+    var options : base.u32[..= 8]
+    var packed_bits : base.u32[..= 48]
+    var slot : base.u32
+    var shift : base.u32[..= 42]
+    var y_strength : base.u32
+    var uv_strength : base.u32
+    var direction : base.u32
+    var y_direction : base.u32
+    var uv_direction : base.u32
+    var y_primary : base.u32
+    var uv_primary : base.u32
+    var y_secondary : base.u32
+    var uv_secondary : base.u32
+    var y_signaled : base.u32
+    var uv_uses_direction : base.bool
+    var need_u : base.bool
+    var need_v : base.bool
+    var origin : base.u64
+    var y_src : roslice base.u8
+    var u_src : roslice base.u8
+    var v_src : roslice base.u8
+    var y_dst : slice base.u8
+    var u_dst : slice base.u8
+    var v_dst : slice base.u8
+    var status : base.status
+
+    luma_samples = this.luma_size(width: args.width, height: args.height)
+    if (args.sub_y > args.sub_x) or (luma_samples == 0) or (args.bits > 3) or (args.damping < 3) or (args.damping > 6) or
+            ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return base."#bad argument"
+    }
+    bands = (args.height ~sat+ 63) >> 6
+    if (args.first_band >= bands) or (args.band_count == 0) or
+            (args.band_count > (bands ~sat- args.first_band)) {
+        return base."#bad argument"
+    }
+    first_y = args.first_band ~mod<< 6
+    end_y = (args.first_band ~sat+ args.band_count) ~mod<< 6
+    end_y = end_y.min(no_more_than: args.height)
+    if args.bit_depth > 8 {
+        byte_shift = 1
+        coeff_shift = 2
+        if args.bit_depth == 12 {
+            coeff_shift = 4
+        }
+    }
+    damping = args.damping.min(no_more_than: 6) + coeff_shift
+    y_size = luma_samples << byte_shift
+    options = (1 as base.u32) << (args.bits & 3)
+    packed_bits = 6 * options
+    if ((args.y_strengths | args.uv_strengths) >> packed_bits) <> 0 {
+        return base."#bad argument"
+    }
+    uv_size = y_size >> (args.sub_x + args.sub_y)
+    u_end = y_size ~sat+ uv_size
+    v_end = u_end ~sat+ uv_size
+    if (y_size > u_end) or (u_end > v_end) or (v_end > args.dst.length()) or (v_end > args.src.length()) or
+            (y_size > args.dst.length()) or (u_end > args.dst.length()) or
+            (y_size > args.src.length()) or (u_end > args.src.length()) {
+        return "#short AV1 filter workspace"
+    }
+    first_sample = (first_y as base.u64) * (args.width as base.u64)
+    end_sample = (end_y as base.u64) * (args.width as base.u64)
+    grid_start = first_sample >> 3
+    grid_end = end_sample >> 3
+    if (grid_start > grid_end) or (grid_end > args.grid.length()) or
+            ((luma_samples >> 3) > args.grid.length()) {
+        return "#bad AV1 filter grid"
+    }
+    if not this.valid_grid(grid: args.grid[grid_start .. grid_end],
+            size: (end_sample ~sat- first_sample) >> 4) {
+        return "#bad AV1 filter grid"
+    }
+    if (args.bits <> 0) and (not this.valid_cdef_indices(indices: args.indices, grid: args.grid,
+            width: args.width, height: args.height, first_y: first_y, end_y: end_y, options: options)) {
+        return "#bad AV1 filter grid"
+    }
+    y_src = args.src[.. y_size]
+    u_src = args.src[y_size .. u_end]
+    v_src = args.src[u_end .. v_end]
+    y_dst = args.dst[.. y_size]
+    u_dst = args.dst[y_size .. u_end]
+    v_dst = args.dst[u_end .. v_end]
+    if not this.cdef.kernels_chosen {
+        this.cdef.choose_kernels!()
+    }
+    cols = args.width >> 2
+    fb_cols = (args.width ~sat+ 63) >> 6
+    uv_block = (8 as base.u32) >> args.sub_x
+    y = first_y
+    while y < end_y {
+        // Copy the eight luma rows and matching chroma immediately
+        // before filtering. Keep a single copy for inactive bands.
+        band_start = ((y as base.u64) * (args.width as base.u64)) ~mod<< byte_shift
+        band_end = end_sample ~mod<< byte_shift
+        if (args.y_strengths | args.uv_strengths) <> 0 {
+            band_end = band_start ~sat+ ((args.width as base.u64) << (3 + byte_shift))
+        }
+        status = this.cdef_copy_band!(dst: y_dst, src: y_src, begin: band_start, end: band_end)
+        if not status.is_ok() {
+            return status
+        }
+        band_start >>= args.sub_x + args.sub_y
+        band_end >>= args.sub_x + args.sub_y
+        status = this.cdef_copy_band!(dst: u_dst, src: u_src, begin: band_start, end: band_end)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.cdef_copy_band!(dst: v_dst, src: v_src, begin: band_start, end: band_end)
+        if not status.is_ok() {
+            return status
+        }
+        if (args.y_strengths | args.uv_strengths) == 0 {
+            return ok
+        }
+        x = 0
+        while x < args.width {
+            if (x & 63) == 0 {
+                slot = 0
+                if args.bits <> 0 {
+                    slot = this.grid_at(grid: args.indices, cols: fb_cols, column: x >> 6, row: y >> 6)
+                    // valid_cdef_indices has proved that a missing index
+                    // covers only skipped blocks. The band is already copied.
+                    if slot == 0 {
+                        x ~sat+= 64
+                        continue
+                    }
+                    slot ~sat-= 1
+                }
+                shift = 6 * (slot & 7)
+                y_strength = ((args.y_strengths >> shift) & 63) as base.u32
+                uv_strength = ((args.uv_strengths >> shift) & 63) as base.u32
+                if (y_strength | uv_strength) == 0 {
+                    x ~sat+= 64
+                    continue
+                }
+                y_signaled = y_strength >> 2
+                uv_primary = (uv_strength >> 2) << coeff_shift
+                y_secondary = this.cdef_secondary(strength: y_strength) ~mod<< coeff_shift
+                uv_secondary = this.cdef_secondary(strength: uv_strength) ~mod<< coeff_shift
+            }
+            if this.cdef_active(grid: args.grid, cols: cols, x: x, y: y) {
+                // A 4x4 chroma block and both sides of its halo fit
+                // in one 8x8 window. The band copy already gives the
+                // exact output for a constant window. Check both planes
+                // before doing a potentially unnecessary luma search.
+                need_u = uv_strength <> 0
+                need_v = need_u
+                if need_u and (args.sub_y == 1) and (x >= 8) and (y >= 8) and
+                        ((args.width ~sat- x) >= 12) and ((args.height ~sat- y) >= 12) {
+                    origin = ((((((y >> 1) - 2) & 8191) as base.u64) * ((args.width >> 1) as base.u64)) +
+                            (((x >> 1) - 2) as base.u64)) << byte_shift
+                    if (origin > u_src.length()) or (origin > v_src.length()) {
+                        return "#short AV1 filter workspace"
+                    }
+                    need_u = not this.cdef.uniform_square(src: u_src[origin ..],
+                            stride: args.width >> 1, byte_shift: byte_shift)
+                    need_v = not this.cdef.uniform_square(src: v_src[origin ..],
+                            stride: args.width >> 1, byte_shift: byte_shift)
+                    if (y_strength == 0) and (not need_u) and (not need_v) {
+                        x ~sat+= 8
+                        continue
+                    }
+                }
+                y_direction = 0
+                uv_direction = 0
+                y_primary = y_signaled
+                // AV1 §7.15.1 selects direction zero per plane when its
+                // signaled primary strength is zero, before variance scaling.
+                uv_uses_direction = (uv_primary <> 0) and (need_u or need_v)
+                if (y_primary <> 0) or uv_uses_direction {
+                    origin = ((((y & 16383) as base.u64) * (args.width as base.u64)) +
+                            (x as base.u64)) << byte_shift
+                    if origin > y_src.length() {
+                        return "#short AV1 filter workspace"
+                    }
+                    this.cdef.select_direction!(src: y_src[origin ..], stride: args.width, byte_shift: byte_shift, twelve: args.bit_depth == 12)
+                    direction = this.cdef.best_direction
+                }
+                if y_primary > 0 {
+                    y_direction = direction
+                    y_primary = this.cdef.adjusted_luma_primary(primary: y_primary, variance: this.cdef.directional_variance,
+                            bit_depth: args.bit_depth)
+                }
+                if uv_uses_direction {
+                    uv_direction = direction
+                    if args.sub_x <> args.sub_y {
+                        uv_direction = CDEF_UV_DIR_422[direction & 7]
+                    }
+                }
+                if (y_primary | y_secondary) <> 0 {
+                    status = this.cdef_block!(dst: y_dst, src: y_src,
+                            width: args.width, height: args.height, block: 8, x: x, y: y,
+                            direction: y_direction, primary: y_primary, secondary: y_secondary,
+                            damping: damping, bit_depth: args.bit_depth, byte_shift: byte_shift)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                if need_u {
+                    status = this.cdef_chroma_block!(dst: u_dst, src: u_src,
+                            width: args.width >> args.sub_x, height: args.height >> args.sub_y,
+                            block: uv_block, split: args.sub_x <> args.sub_y, x: x >> args.sub_x, y: y >> args.sub_y,
+                            direction: uv_direction, primary: uv_primary, secondary: uv_secondary,
+                            damping: damping ~sat- 1, bit_depth: args.bit_depth, byte_shift: byte_shift)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                if need_v {
+                    status = this.cdef_chroma_block!(dst: v_dst, src: v_src,
+                            width: args.width >> args.sub_x, height: args.height >> args.sub_y,
+                            block: uv_block, split: args.sub_x <> args.sub_y, x: x >> args.sub_x, y: y >> args.sub_y,
+                            direction: uv_direction, primary: uv_primary, secondary: uv_secondary,
+                            damping: damping ~sat- 1, bit_depth: args.bit_depth, byte_shift: byte_shift)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+            }
+            x ~sat+= 8
+        }
+        y ~sat+= 8
+    }
+    return ok
+}
+
+// The two 4x4 halves of a 4x8 chroma rectangle share a direction and
+// strengths. Both read the complete, immutable pre-CDEF plane including the
+// other half's halo, so the existing square kernels can operate independently.
+pri func intra_filters.cdef_chroma_block!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, block: base.u32[..= 8], split: base.bool, x: base.u32, y: base.u32,
+        direction: base.u32, primary: base.u32, secondary: base.u32, damping: base.u32,
+        bit_depth: base.u32, byte_shift: base.u32[..= 1]) base.status {
+    var status : base.status
+    status = this.cdef_block!(dst: args.dst, src: args.src, width: args.width, height: args.height,
+            block: args.block, x: args.x, y: args.y, direction: args.direction, primary: args.primary,
+            secondary: args.secondary, damping: args.damping, bit_depth: args.bit_depth, byte_shift: args.byte_shift)
+    if status.is_ok() and args.split {
+        status = this.cdef_block!(dst: args.dst, src: args.src, width: args.width, height: args.height,
+                block: args.block, x: args.x, y: args.y ~sat+ 4, direction: args.direction, primary: args.primary,
+                secondary: args.secondary, damping: args.damping, bit_depth: args.bit_depth, byte_shift: args.byte_shift)
+    }
+    return status
+}
+
+pri func intra_filters.cdef_copy_band!(dst: slice base.u8, src: roslice base.u8,
+        begin: base.u64, end: base.u64) base.status {
+    if (args.begin > args.end) or (args.end > args.dst.length()) or (args.end > args.src.length()) {
+        return "#short AV1 filter workspace"
+    }
+    args.dst[args.begin .. args.end].copy_from_slice!(s: args.src[args.begin .. args.end])
+    return ok
+}
+
+pri func intra_filters.cdef_block!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, block: base.u32[..= 8], x: base.u32, y: base.u32,
+        direction: base.u32, primary: base.u32, secondary: base.u32, damping: base.u32,
+        bit_depth: base.u32, byte_shift: base.u32[..= 1]) base.status {
+    var output : array[128] base.u8
+    var row_bytes : base.u32[..= 16]
+    var row : base.u32[..= 8]
+    var at : base.u32[..= 128]
+    var end : base.u32[..= 128]
+    var start : base.u64
+    var stop : base.u64
+    var status : base.status
+    var primary : base.u32[..= 60]
+    var secondary : base.u32[..= 60]
+    var filtered : base.bool
+
+    // The parent validated the full planes and the scheduler supplies
+    // complete 8x8 or 4x4 blocks with already scaled strengths.
+    primary = args.primary.min(no_more_than: 60)
+    secondary = args.secondary & 31
+    start = ((((args.y & 16383) as base.u64) * (args.width as base.u64)) +
+            (args.x as base.u64)) << args.byte_shift
+    if start > args.dst.length() {
+        return "#short AV1 filter workspace"
+    }
+    // Packed signed-byte tap arithmetic can only represent strengths
+    // through ten bits. Twelve-bit samples need full-width taps.
+    if args.bit_depth == 12 {
+        filtered = this.cdef.filter_inner12!(dst: args.dst[start ..], src: args.src,
+                width: args.width, height: args.height, stride: args.width, x: args.x, y: args.y,
+                pitch_out: args.width.min(no_more_than: 32768) << 1, wide: args.block == 8,
+                direction: args.direction & 7, primary: args.primary.min(no_more_than: 240),
+                secondary: args.secondary.min(no_more_than: 64),
+                primary_shift: this.cdef.constraint_shift(strength: args.primary.min(no_more_than: 240), damping: args.damping),
+                secondary_shift: this.cdef.constraint_shift(strength: args.secondary.min(no_more_than: 64), damping: args.damping))
+    } else {
+        filtered = this.cdef.filter_square!(dst: args.dst[start ..], src: args.src,
+                width: args.width, height: args.height, stride: args.width, x: args.x, y: args.y,
+                pitch_out: args.width.min(no_more_than: 32768) << args.byte_shift,
+                wide: args.block == 8, byte_shift: args.byte_shift, direction: args.direction & 7,
+                parity: (primary >> (args.byte_shift << 1)) & 1, primary: primary, secondary: secondary,
+                primary_shift: this.cdef.constraint_shift(strength: primary, damping: args.damping).min(no_more_than: 8),
+                secondary_shift: this.cdef.constraint_shift(strength: secondary, damping: args.damping).min(no_more_than: 8))
+    }
+    if filtered {
+        return ok
+    }
+    status = this.cdef.filter_block!(dst: output[..], src: args.src, width: args.width, height: args.height, stride: args.width,
+            x: args.x, y: args.y, block_width: args.block, block_height: args.block, bit_depth: args.bit_depth,
+            direction: args.direction, primary: args.primary, secondary: args.secondary, damping: args.damping)
+    if not status.is_ok() {
+        return status
+    }
+    row_bytes = args.block << args.byte_shift
+    while (row < 8) and (row < args.block) {
+        at = row * row_bytes
+        end = at + row_bytes
+        start = (((args.y ~sat+ row) as base.u64) ~mod* (args.width as base.u64)) ~sat+ (args.x as base.u64)
+        start ~mod<<= args.byte_shift
+        stop = start ~sat+ (row_bytes as base.u64)
+        if (at <= end) and (start <= stop) and (stop <= args.dst.length()) {
+            args.dst[start .. stop].copy_from_slice!(s: output[at .. end])
+        }
+        row += 1
+    }
+    return ok
+}

@@ -1,0 +1,1972 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Follows FFmpeg's MLP/TrueHD decoder (libavcodec/mlpdec.c).
+// FFmpeg is copyright the FFmpeg developers and licensed under the GNU
+// LGPL 2.1 or later; see THIRD_PARTY_NOTICES.txt.
+// MLP and TrueHD decoder, equal sample for sample to FFmpeg 9.0.1's mlpdec
+// (there is no public specification; mlp_reference.py is the executable
+// account of FFmpeg's behaviour that this code follows statement by
+// statement).
+//
+// Signed C integers are held as two's-complement words: int32 values as
+// base.u32, int64 accumulators as base.u64 with modular arithmetic. No
+// accumulator can exceed int64 (products are int32 by 16-bit coefficients,
+// at most ten per sum), so the modular sums equal FFmpeg's.
+//
+// Usage: find_unit! splits a stream into access units the way FFmpeg's
+// parser does; decode_unit! decodes one access unit and writes its samples
+// (the 24-bit value FFmpeg multiplies by 256 for S32 output, or shifts right
+// by 8 for S16) as little-endian int32 words, interleaved in FFmpeg's
+// output channel order. samples() is 0 when FFmpeg outputs no frame.
+
+pub status "#MLP output buffer too short"
+
+pri status "#mlp goto error"
+pri status "#mlp decode error"
+pri status "#mlp next substream"
+
+pub const DECODER_MAX_SAMPLES : base.u32 = 160
+pub const DECODER_MAX_CHANNELS : base.u32 = 8
+
+pub struct decoder?(
+        util : base.utility,
+
+        truehd : base.bool,
+
+        // Bit reader: FFmpeg's safe GetBitContext over src[br_start ..] with
+        // br_size bits; the index stops at br_size + 8.
+        br_start : base.u64,
+        br_size  : base.u64,
+        br_index : base.u64,
+
+        // Parser (find_unit!).
+        in_sync           : base.bool,
+        initial_set       : base.bool,
+        parser_substreams : base.u32,
+        parser_unit_samples : base.u32,
+        f_unit_offset       : base.u64,
+        f_unit_length       : base.u64,
+
+        // Major sync.
+        params_valid           : base.bool,
+        is_major_sync_unit     : base.bool,
+        major_sync_header_size : base.u32,
+        num_substreams         : base.u32[..= 15],
+        substream_info         : base.u32,
+        max_decoded            : base.u32[..= 3],
+        needs_reordering       : base.bool,
+        access_unit_size       : base.u32,
+        access_unit_size_pow2  : base.u32,
+        f_sample_rate            : base.u32,
+        group1_bits            : base.u32,
+        nb_channels            : base.u32,
+        output_mask            : base.u64,
+        output_count           : base.u32,
+        output_channels        : base.u32,
+
+        // Per substream.
+        restart_seen        : array[4] base.bool,
+        end_of_stream       : array[4] base.bool,
+        noise_type          : array[4] base.u32,
+        min_channel         : array[4] base.u32,
+        max_channel         : array[4] base.u32,
+        coded_channels      : array[4] base.u64,
+        max_matrix_channel  : array[4] base.u32,
+        mask                : array[4] base.u64,
+        noise_shift         : array[4] base.u32,
+        noisegen_seed       : array[4] base.u32,
+        data_check_present  : array[4] base.bool,
+        param_presence      : array[4] base.u32,
+        num_matrices        : array[4] base.u32,
+        blocksize           : array[4] base.u32,
+        blockpos            : array[4] base.u32,
+        // The running XOR of output samples, complemented, so that the zeroed
+        // struct holds FFmpeg's initial 0xFFFF_FFFF.
+        lossless_check_inv : array[4] base.u32,
+
+        // Per substream and channel or matrix: index substream * 8 + n.
+        ch_assign          : array[32] base.u32,
+        matrix_out_ch      : array[32] base.u32,
+        lsb_bypass         : array[32] base.u32,
+        matrix_noise_shift : array[32] base.u32,
+        quant_step_size    : array[32] base.u32,
+        output_shift       : array[32] base.u32,
+        fir_order          : array[32] base.u32,
+        iir_order          : array[32] base.u32,
+        fir_shift          : array[32] base.u32,
+        iir_shift          : array[32] base.u32,
+        huff_offset        : array[32] base.u32,
+        sign_huff_offset   : array[32] base.u32,
+        codebook           : array[32] base.u32,
+        huff_lsbs          : array[32] base.u32,
+
+        // Index (substream * 8 + channel) * 8 + i.
+        fir_state : array[256] base.u32,
+        iir_state : array[256] base.u32,
+        fir_coeff : array[256] base.u32,
+        iir_coeff : array[256] base.u32,
+        // Index (substream * 8 + matrix) * 8 + channel.
+        matrix_coeff : array[256] base.u32,
+
+        matrix_changed : base.u32,
+        filter_changed : array[16] base.u32,
+        tb             : base.u32,
+
+        // Diagnostics (FFmpeg logs these and goes on).
+        f_lossless_failures : base.u64,
+        f_checksum_failures : base.u64,
+        f_decode_errors     : base.u64,
+) + (
+        // Index sample * 8 + channel.
+        sample_buffer : array[1280] base.u32,
+        bypassed_lsbs : array[1280] base.u8,
+        noise_buffer  : array[256] base.u8,
+        firbuf        : array[168] base.u32,
+        parity_present : array[4] base.u32,
+        data_len       : array[4] base.u64,
+        iirbuf        : array[168] base.u32,
+)
+
+pub func decoder.set_truehd!(truehd: base.bool) {
+    this.truehd = args.truehd
+}
+
+// The channel count FFmpeg's decoder context starts with (the parser's or
+// the container's), used before the first restart header of the decoded
+// substream.
+pub func decoder.set_initial_channels!(n: base.u32) {
+    this.nb_channels = args.n
+    this.initial_set = true
+}
+
+// mlp_decode_flush (a seek). The parser keeps its place: reset_parser!
+// gives the new parser that FFmpeg starts after a seek.
+pub func decoder.flush!() {
+    var s : base.u32
+    this.params_valid = false
+    while s < 4 {
+        if s > (this.max_decoded as base.u32) {
+            break
+        }
+        this.lossless_check_inv[s] = 0
+        s += 1
+    }
+}
+
+// A new parser, as FFmpeg's after a seek: out of sync, no substreams.
+pub func decoder.reset_parser!() {
+    this.in_sync = false
+    this.parser_substreams = 0
+}
+
+pub func decoder.unit_offset() base.u64 {
+    return this.f_unit_offset
+}
+
+pub func decoder.unit_length() base.u64 {
+    return this.f_unit_length
+}
+
+// Samples per channel in each access unit, by the parser's latest major
+// sync (0 before one), so units can be counted without decoding them.
+pub func decoder.unit_samples() base.u32 {
+    return this.parser_unit_samples
+}
+
+pub func decoder.samples() base.u32 {
+    return this.output_count
+}
+
+pub func decoder.channels() base.u32 {
+    return this.output_channels
+}
+
+pub func decoder.channel_mask() base.u64 {
+    return this.output_mask
+}
+
+pub func decoder.sample_rate() base.u32 {
+    return this.f_sample_rate
+}
+
+// 16 for S16 output (MLP with 16-bit group 1), else 24 (S32 output).
+pub func decoder.bits() base.u32 {
+    if this.group1_bits > 16 {
+        return 24
+    }
+    return 16
+}
+
+pub func decoder.lossless_failures() base.u64 {
+    return this.f_lossless_failures
+}
+
+pub func decoder.checksum_failures() base.u64 {
+    return this.f_checksum_failures
+}
+
+pub func decoder.decode_errors() base.u64 {
+    return this.f_decode_errors
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+pri func decoder.byte_at(src: roslice base.u8, i: base.u64) base.u32 {
+    if args.i < args.src.length() {
+        return args.src[args.i] as base.u32
+    }
+    return 0
+}
+
+pri func decoder.sx(v: base.u32) base.u64 {
+    if (args.v >> 31) <> 0 {
+        return (args.v as base.u64) | 0xFFFF_FFFF_0000_0000
+    }
+    return args.v as base.u64
+}
+
+pri func decoder.sar(v: base.u64, n: base.u32[..= 63]) base.u64 {
+    if args.n == 0 {
+        return args.v
+    }
+    if (args.v >> 63) <> 0 {
+        return (args.v >> args.n) | ((0xFFFF_FFFF_FFFF_FFFF as base.u64) ~mod<< ((64 ~mod- args.n) & 63))
+    }
+    return args.v >> args.n
+}
+
+pri func decoder.sar32(v: base.u32, n: base.u32[..= 31]) base.u32 {
+    if args.n == 0 {
+        return args.v
+    }
+    if (args.v >> 31) <> 0 {
+        return (args.v >> args.n) | ((0xFFFF_FFFF as base.u32) ~mod<< ((32 ~mod- args.n) & 31))
+    }
+    return args.v >> args.n
+}
+
+// ---------------------------------------------------------------- bit reader
+
+pri func decoder.br_init!(start: base.u64, size_bits: base.u64) {
+    this.br_start = args.start
+    this.br_size = args.size_bits
+    this.br_index = 0
+}
+
+pri func decoder.peek(src: roslice base.u8, n: base.u32) base.u32 {
+    var pos   : base.u64
+    var bi    : base.u64
+    var w     : base.u64
+    var k     : base.u32
+    var shift : base.u32[..= 7]
+
+    if (args.n == 0) or (args.n > 32) {
+        return 0
+    }
+    pos = (this.br_start ~mod* 8) ~mod+ this.br_index
+    bi = pos >> 3
+    shift = (pos & 7) as base.u32
+    while k < 5 {
+        w = w ~mod<< 8
+        if bi < args.src.length() {
+            w |= args.src[bi] as base.u64
+        }
+        bi ~mod+= 1
+        k += 1
+    }
+    return ((w >> (((40 ~mod- shift) ~mod- args.n) & 63)) & ((0xFFFF_FFFF as base.u64) >> ((32 ~mod- args.n) & 63))) as base.u32
+}
+
+pri func decoder.skipb!(n: base.u32) {
+    this.br_index ~mod+= args.n as base.u64
+    if this.br_index > (this.br_size ~mod+ 8) {
+        this.br_index = this.br_size ~mod+ 8
+    }
+}
+
+pri func decoder.getb!(src: roslice base.u8, n: base.u32) base.u32 {
+    var v : base.u32
+    v = this.peek(src: args.src, n: args.n)
+    this.skipb!(n: args.n)
+    return v
+}
+
+// A signed field of n bits, sign-extended to 32 bits.
+pri func decoder.sgetb!(src: roslice base.u8, n: base.u32) base.u32 {
+    var v : base.u32
+    if args.n == 0 {
+        return 0
+    }
+    v = this.getb!(src: args.src, n: args.n)
+    if args.n < 32 {
+        if ((v >> ((args.n ~mod- 1) & 31)) & 1) <> 0 {
+            v |= (0xFFFF_FFFF as base.u32) ~mod<< (args.n & 31)
+        }
+    }
+    return v
+}
+
+// ---------------------------------------------------------------- checksums
+
+// ff_mlp_checksum8: the CRC of all bytes but the last, xor the last byte.
+pri func decoder.checksum8(src: roslice base.u8) base.u32 {
+    var crc  : base.u32
+    var i    : base.u64
+    var last : base.u32
+    crc = 0x3C
+    while i < args.src.length() {
+        if (i ~mod+ 1) == args.src.length() {
+            last = args.src[i] as base.u32
+            break
+        }
+        crc = CRC_63[((crc & 0xFF) ^ (args.src[i] as base.u32)) & 0xFF] as base.u32
+        i ~mod+= 1
+    }
+    return crc ^ last
+}
+
+pri func decoder.crc_63(src: roslice base.u8, init: base.u32) base.u32 {
+    var crc : base.u32
+    var i   : base.u64
+    crc = args.init & 0xFF
+    while i < args.src.length() {
+        crc = CRC_63[((crc & 0xFF) ^ (args.src[i] as base.u32)) & 0xFF] as base.u32
+        i ~mod+= 1
+    }
+    return crc
+}
+
+pri func decoder.parity(src: roslice base.u8) base.u32 {
+    var p : base.u32
+    var i : base.u64
+    while i < args.src.length() {
+        p ^= args.src[i] as base.u32
+        i ~mod+= 1
+    }
+    return p
+}
+
+// ff_mlp_restart_checksum over bit_size bits from src[0] (the first two bits
+// excluded).
+pri func decoder.restart_checksum(src: roslice base.u8, bit_size: base.u64) base.u32 {
+    var num_bytes : base.u64
+    var crc       : base.u32
+    var i         : base.u64
+    var k         : base.u32
+    var b         : base.u32
+    var extra     : base.u32
+
+    num_bytes = (args.bit_size ~mod+ 2) / 8
+    if num_bytes < 1 {
+        return 0x100
+    }
+    crc = this.byte_at(src: args.src, i: 0) & 0xC0
+    while (i ~mod+ 1) < num_bytes {
+        crc = CRC_1D[((crc & 0xFF) ^ this.byte_at(src: args.src, i: i)) & 0xFF] as base.u32
+        i ~mod+= 1
+    }
+    crc ^= this.byte_at(src: args.src, i: num_bytes ~mod- 1)
+    b = this.byte_at(src: args.src, i: num_bytes)
+    extra = ((args.bit_size ~mod+ 2) & 7) as base.u32
+    while k < 8 {
+        if k >= extra {
+            break
+        }
+        crc = (crc ~mod<< 1) & 0x1FF
+        if (crc & 0x100) <> 0 {
+            crc ^= 0x11D
+        }
+        crc ^= (b >> ((7 ~mod- k) & 31)) & 1
+        k += 1
+    }
+    return crc & 0xFF
+}
+
+// ---------------------------------------------------------------- parser
+
+// Sets unit_offset and unit_length to the next access unit in src, as
+// FFmpeg's mlp_parser finds them, or unit_length to 0 when src holds no
+// complete one (more data is needed, or src is exhausted when eof).
+pub func decoder.find_unit!(src: roslice base.u8, eof: base.bool) {
+    var pos    : base.u64
+    var length : base.u64
+    var good   : base.bool
+    var n      : base.u64
+
+    this.f_unit_offset = 0
+    this.f_unit_length = 0
+    n = args.src.length()
+    while true {
+        if not this.in_sync {
+            // A major sync whose access unit starts at pos >= 0.
+            while true {
+                if (pos ~mod+ 8) > n {
+                    this.f_unit_offset = pos
+                    return nothing
+                }
+                if this.is_sync(src: args.src, pos: pos) {
+                    break
+                }
+                pos ~mod+= 1
+            }
+            this.in_sync = true
+        }
+        if (pos ~mod+ 4) > n {
+            this.f_unit_offset = pos
+            return nothing
+        }
+        length = ((this.byte_at(src: args.src, i: pos) ~mod<< 8) | this.byte_at(src: args.src, i: pos ~mod+ 1)) as base.u64
+        length = (length & 0xFFF) ~mod* 2
+        if length < 4 {
+            this.in_sync = false
+            pos ~mod+= 1
+            continue
+        }
+        if (pos ~mod+ length) > n {
+            this.f_unit_offset = pos
+            return nothing
+        }
+        if pos <= args.src.length() {
+            good = this.parser_check!(au: args.src[pos ..], length: length)
+        }
+        if good {
+            this.f_unit_offset = pos
+            this.f_unit_length = length
+            return nothing
+        }
+        this.in_sync = false
+        pos ~mod+= 1
+    }
+}
+
+// Whether src[pos + 4 ..] starts with a major sync (0xF8726FBA or ..BB).
+pri func decoder.is_sync(src: roslice base.u8, pos: base.u64) base.bool {
+    return (this.byte_at(src: args.src, i: args.pos ~mod+ 4) == 0xF8) and
+            (this.byte_at(src: args.src, i: args.pos ~mod+ 5) == 0x72) and
+            (this.byte_at(src: args.src, i: args.pos ~mod+ 6) == 0x6F) and
+            ((this.byte_at(src: args.src, i: args.pos ~mod+ 7) & 0xFE) == 0xBA)
+}
+
+// The parser's checks on the length bytes at au: a major sync must read
+// without error (its CRC and stream type), and other units must pass the
+// header parity check.
+pri func decoder.parser_check!(au: roslice base.u8, length: base.u64) base.bool {
+    var p           : base.u64
+    var i           : base.u32
+    var parity_bits : base.u32
+    var status      : base.status
+    var b0          : base.u32
+
+    if (args.length >= 8) and this.is_sync(src: args.au, pos: 0) {
+        this.br_init!(start: 4, size_bits: (args.length ~mod- 4) ~mod* 8)
+        status = this.parse_major_sync!(src: args.au, check_only: true)
+        return status.is_ok()
+    }
+    while i <= this.parser_substreams {
+        b0 = this.byte_at(src: args.au, i: p)
+        parity_bits ^= b0 ^ this.byte_at(src: args.au, i: p ~mod+ 1)
+        if (i == 0) or ((b0 & 0x80) <> 0) {
+            parity_bits ^= this.byte_at(src: args.au, i: p ~mod+ 2) ^ this.byte_at(src: args.au, i: p ~mod+ 3)
+            p ~mod+= 4
+        } else {
+            p ~mod+= 2
+        }
+        if i >= 15 {
+            break
+        }
+        i += 1
+    }
+    return (((parity_bits >> 4) ^ parity_bits) & 0xF) == 0xF
+}
+
+// ---------------------------------------------------------------- major sync
+
+// ff_mlp_read_major_sync plus read_major_sync's checks. With check_only it
+// only validates (the parser), recording the substream count.
+pri func decoder.parse_major_sync!(src: roslice base.u8, check_only: base.bool) base.status {
+    var start       : base.u64
+    var nbytes      : base.u64
+    var hs          : base.u64
+    var crc         : base.u32
+    var i           : base.u64
+    var stream_type : base.u32
+    var g1          : base.u32
+    var g2          : base.u32
+    var r1          : base.u32
+    var r2          : base.u32
+    var rate1       : base.u32
+    var rate2       : base.u32
+    var ratebits    : base.u32
+    var ca          : base.u32
+    var ca2         : base.u32
+    var ch1         : base.u32
+    var ch2         : base.u32
+    var lay1        : base.u64
+    var lay2        : base.u64
+    var mlp_layout  : base.u64
+    var nsub        : base.u32
+    var sinfo       : base.u32
+    var k           : base.u32
+
+    start = this.br_start
+    nbytes = this.br_size >> 3
+    if nbytes < 28 {
+        return "#mlp goto error"
+    }
+    hs = 28
+    if (this.byte_at(src: args.src, i: start) == 0xF8) and (this.byte_at(src: args.src, i: start ~mod+ 1) == 0x72) and
+            (this.byte_at(src: args.src, i: start ~mod+ 2) == 0x6F) and (this.byte_at(src: args.src, i: start ~mod+ 3) == 0xBA) {
+        if (this.byte_at(src: args.src, i: start ~mod+ 25) & 1) <> 0 {
+            hs = 30 ~mod+ (((this.byte_at(src: args.src, i: start ~mod+ 26) >> 4) as base.u64) ~mod* 2)
+        }
+    }
+    if this.br_size < (hs ~mod* 8) {
+        return "#mlp goto error"
+    }
+    // ff_mlp_checksum16(buf, hs - 2): CRC of hs - 4 bytes, xor the LE16 at
+    // hs - 4, against the LE16 at hs - 2.
+    while (i ~mod+ 4) < hs {
+        crc = (CRC_2D[((crc & 0xFF) ^ this.byte_at(src: args.src, i: start ~mod+ i)) & 0xFF] as base.u32) ^ (crc >> 8)
+        i ~mod+= 1
+    }
+    crc ^= this.byte_at(src: args.src, i: (start ~mod+ hs) ~mod- 4) | (this.byte_at(src: args.src, i: (start ~mod+ hs) ~mod- 3) ~mod<< 8)
+    if (crc & 0xFFFF) <> (this.byte_at(src: args.src, i: (start ~mod+ hs) ~mod- 2) | (this.byte_at(src: args.src, i: (start ~mod+ hs) ~mod- 1) ~mod<< 8)) {
+        if not args.check_only {
+            this.f_checksum_failures ~mod+= 1
+        }
+        return "#mlp goto error"
+    }
+    this.tb = this.getb!(src: args.src, n: 24)
+    if this.tb <> 0xF8726F {
+        return "#mlp goto error"
+    }
+    stream_type = this.getb!(src: args.src, n: 8)
+    if stream_type == 0xBB {
+        this.tb = this.getb!(src: args.src, n: 4)
+        g1 = MLP_QUANTS[this.tb & 15] as base.u32
+        this.tb = this.getb!(src: args.src, n: 4)
+        g2 = MLP_QUANTS[this.tb & 15] as base.u32
+        ratebits = this.getb!(src: args.src, n: 4)
+        r2 = this.getb!(src: args.src, n: 4)
+        this.skipb!(n: 11)
+        ca = this.getb!(src: args.src, n: 5)
+        mlp_layout = MLP_LAYOUT[ca & 31]
+    } else if stream_type == 0xBA {
+        g1 = 24
+        g2 = 0
+        ratebits = this.getb!(src: args.src, n: 4)
+        r2 = 0xF
+        this.skipb!(n: 4)
+        this.skipb!(n: 4)
+        ca = this.getb!(src: args.src, n: 5)
+        this.skipb!(n: 2)
+        ca2 = this.getb!(src: args.src, n: 13)
+        k = 0
+        while k < 13 {
+            if ((ca >> k) & 1) <> 0 {
+                ch1 ~mod+= THD_CHANCOUNT[k] as base.u32
+                lay1 |= THD_LAYOUT[k]
+            }
+            if ((ca2 >> k) & 1) <> 0 {
+                ch2 ~mod+= THD_CHANCOUNT[k] as base.u32
+                lay2 |= THD_LAYOUT[k]
+            }
+            k += 1
+        }
+    } else {
+        return "#mlp goto error"
+    }
+    rate1 = this.samplerate(v: ratebits)
+    rate2 = this.samplerate(v: r2)
+    this.skipb!(n: 48)
+    this.skipb!(n: 16)
+    nsub = this.getb!(src: args.src, n: 4)
+    this.skipb!(n: 2)
+    this.skipb!(n: 2)
+    sinfo = this.getb!(src: args.src, n: 8)
+    this.skipb!(n: (((hs ~mod- 18) ~mod* 8) & 0xFFFF_FFFF) as base.u32)
+    if args.check_only {
+        this.parser_substreams = nsub
+        this.parser_unit_samples = (40 as base.u32) ~mod<< (ratebits & 7)
+        if not this.initial_set {
+            // The decoder context's channel count from the parser's first
+            // major sync (the presentation FFmpeg's parser reports).
+            this.initial_set = true
+            if stream_type == 0xBB {
+                this.nb_channels = this.popcount(m: mlp_layout)
+            } else if ch2 <> 0 {
+                this.nb_channels = this.popcount(m: lay2)
+            } else {
+                this.nb_channels = this.popcount(m: lay1)
+            }
+        }
+        return ok
+    }
+
+    // read_major_sync's checks.
+    if g1 == 0 {
+        return "#mlp goto error"
+    }
+    if g2 > g1 {
+        return "#mlp goto error"
+    }
+    if (rate2 <> 0) and (rate2 <> rate1) {
+        return "#mlp goto error"
+    }
+    if (rate1 == 0) or (rate1 > 192000) {
+        return "#mlp goto error"
+    }
+    if ((40 as base.u32) ~mod<< (ratebits & 7)) > 160 {
+        return "#mlp goto error"
+    }
+    if nsub == 0 {
+        return "#mlp goto error"
+    }
+    if (not this.truehd) and (nsub > 2) {
+        return "#mlp goto error"
+    }
+    if nsub > 4 {
+        return "#mlp goto error"
+    }
+    this.major_sync_header_size = (hs & 0xFFFF_FFFF) as base.u32
+    this.access_unit_size = (40 as base.u32) ~mod<< (ratebits & 7)
+    this.access_unit_size_pow2 = (64 as base.u32) ~mod<< (ratebits & 7)
+    this.num_substreams = nsub & 15
+    this.substream_info = sinfo
+    if nsub >= 3 {
+        this.max_decoded = 2
+    } else if nsub == 2 {
+        this.max_decoded = 1
+    } else {
+        this.max_decoded = 0
+    }
+    this.f_sample_rate = rate1
+    this.group1_bits = g1
+    this.params_valid = true
+    this.restart_seen[0] = false
+    this.restart_seen[1] = false
+    this.restart_seen[2] = false
+    this.restart_seen[3] = false
+    if not this.truehd {
+        if stream_type <> 0xBB {
+            return "#mlp goto error"
+        }
+        if nsub > 1 {
+            this.mask[0] = 0x3
+            this.mask[1] = mlp_layout
+        } else {
+            this.mask[0] = mlp_layout
+        }
+    } else {
+        if stream_type <> 0xBA {
+            return "#mlp goto error"
+        }
+        this.mask[1] = lay1
+        if (ch1 == 2) and (ch2 == 2) {
+            this.mask[0] = 0x3
+        }
+        if nsub > 1 {
+            this.mask[0] = 0x3
+        }
+        if (nsub == 1) and (ch1 == 1) and (ch2 == 1) {
+            this.mask[0] = 0x4
+        }
+        if nsub > 2 {
+            if lay2 <> 0 {
+                this.mask[2] = lay2
+            } else {
+                this.mask[2] = lay1
+            }
+        }
+        if nsub == 2 {
+            this.mask[1] = lay2
+        }
+    }
+    this.needs_reordering = (ca >= 18) and (ca <= 20)
+    return ok
+}
+
+pri func decoder.samplerate(v: base.u32) base.u32 {
+    if args.v == 0xF {
+        return 0
+    }
+    if (args.v & 8) <> 0 {
+        return (44100 as base.u32) ~mod<< (args.v & 7)
+    }
+    return (48000 as base.u32) ~mod<< (args.v & 7)
+}
+
+// ---------------------------------------------------------------- restart header
+
+// The index of channel ch (an AVChannel number) in mask's native order, or
+// 0xFFFF_FFFF.
+pri func decoder.native_index(mask: base.u64, ch: base.u32) base.u32 {
+    var i : base.u32
+    var n : base.u32
+    if args.ch >= 64 {
+        return 0xFFFF_FFFF
+    }
+    if ((args.mask >> args.ch) & 1) == 0 {
+        return 0xFFFF_FFFF
+    }
+    while i < 64 {
+        if i >= args.ch {
+            break
+        }
+        if ((args.mask >> i) & 1) <> 0 {
+            n ~mod+= 1
+        }
+        i += 1
+    }
+    return n
+}
+
+pri func decoder.popcount(m: base.u64) base.u32 {
+    var i : base.u32
+    var n : base.u32
+    while i < 64 {
+        n ~mod+= ((args.m >> i) & 1) as base.u32
+        i += 1
+    }
+    return n
+}
+
+// ch_assign for TrueHD: the index-th channel of mask in TrueHD order, then
+// its index in native order (or 0xFFFF_FFFF).
+pri func decoder.thd_assign(mask: base.u64, index: base.u32) base.u32 {
+    var i   : base.u32
+    var idx : base.u32
+    var ch  : base.u32
+    if this.popcount(m: args.mask) <= args.index {
+        return 0xFFFF_FFFF
+    }
+    idx = args.index
+    while i < 20 {
+        ch = THD_CHANNEL_ORDER[i] as base.u32
+        if ((args.mask >> ((ch) & 63)) & 1) <> 0 {
+            if idx == 0 {
+                return this.native_index(mask: args.mask, ch: ch)
+            }
+            idx -= 1
+        }
+        i += 1
+    }
+    return 0xFFFF_FFFF
+}
+
+pri func decoder.read_restart_header!(src: roslice base.u8, buf_start: base.u64, substr: base.u32[..= 3]) base.status {
+    var s           : base.u32[..= 3]
+    var start_count : base.u64
+    var std_max     : base.u32
+    var noise_type  : base.u32
+    var min_ch      : base.u32
+    var max_ch      : base.u32
+    var max_mat     : base.u32
+    var lossless    : base.u32
+    var lc          : base.u32
+    var ch          : base.u32
+    var assign      : base.u32
+    var bits        : base.u64
+    var sum         : base.u32
+    var t           : base.u32
+    var i           : base.u32
+
+    s = args.substr
+    start_count = this.br_index
+    std_max = 5
+    if this.truehd {
+        std_max = 7
+    }
+    this.tb = this.getb!(src: args.src, n: 13)
+    if this.tb <> (0x31EA >> 1) {
+        return "#mlp next substream"
+    }
+    noise_type = this.getb!(src: args.src, n: 1)
+    if (not this.truehd) and (noise_type <> 0) {
+        return "#mlp next substream"
+    }
+    this.skipb!(n: 16)
+    min_ch = this.getb!(src: args.src, n: 4)
+    max_ch = this.getb!(src: args.src, n: 4)
+    max_mat = this.getb!(src: args.src, n: 4)
+    if max_mat > std_max {
+        return "#mlp next substream"
+    }
+    if (max_mat > 5) and (noise_type == 0) {
+        return "#mlp next substream"
+    }
+    if ((max_ch ~mod+ 1) > 8) or ((max_ch ~mod+ 1) < min_ch) {
+        return "#mlp next substream"
+    }
+    this.min_channel[s] = min_ch
+    this.max_channel[s] = max_ch
+    this.coded_channels[s] = (((1 as base.u64) ~mod<< (((max_ch ~mod- min_ch) ~mod+ 1) & 63)) ~mod- 1) ~mod<< (min_ch & 63)
+    this.max_matrix_channel[s] = max_mat
+    this.noise_type[s] = noise_type
+    this.noise_shift[s] = this.getb!(src: args.src, n: 4)
+    this.noisegen_seed[s] = this.getb!(src: args.src, n: 23)
+    this.skipb!(n: 19)
+    this.tb = this.getb!(src: args.src, n: 1)
+    this.data_check_present[s] = this.tb <> 0
+    lossless = this.getb!(src: args.src, n: 8)
+    if ((s as base.u32) == (this.max_decoded as base.u32)) and (this.lossless_check_inv[s] <> 0) {
+        lc = this.lossless_check_inv[s] ^ 0xFFFF_FFFF
+        lc ^= lc >> 16
+        lc ^= lc >> 8
+        if (lc & 0xFF) <> lossless {
+            this.f_lossless_failures ~mod+= 1
+        }
+    }
+    this.skipb!(n: 16)
+    i = 0
+    while i < 8 {
+        this.ch_assign[(((s as base.u32) ~mod* 8) ~mod+ i) & 31] = 0
+        i += 1
+    }
+    ch = 0
+    while ch < 8 {
+        if ch > max_mat {
+            break
+        }
+        assign = this.getb!(src: args.src, n: 6)
+        if this.truehd {
+            assign = this.thd_assign(mask: this.mask[s], index: assign)
+        }
+        if assign > max_mat {
+            return "#mlp next substream"
+        }
+        this.ch_assign[(((s as base.u32) ~mod* 8) ~mod+ assign) & 31] = ch
+        ch += 1
+    }
+    bits = this.br_index ~mod- start_count
+    if args.buf_start <= args.src.length() {
+        sum = this.restart_checksum(src: args.src[args.buf_start ..], bit_size: bits)
+    } else {
+        sum = 0x100
+    }
+    t = this.getb!(src: args.src, n: 8)
+    if sum <> t {
+        this.f_checksum_failures ~mod+= 1
+    }
+    this.param_presence[s] = 0xFF
+    this.num_matrices[s] = 0
+    this.blocksize[s] = 8
+    this.lossless_check_inv[s] = 0xFFFF_FFFF
+    i = 0
+    while i < 8 {
+        this.output_shift[(((s as base.u32) ~mod* 8) ~mod+ i) & 31] = 0
+        this.quant_step_size[(((s as base.u32) ~mod* 8) ~mod+ i) & 31] = 0
+        i += 1
+    }
+    ch = min_ch
+    while ch < 8 {
+        if ch > max_ch {
+            break
+        }
+        i = ((s as base.u32) ~mod* 8) ~mod+ ch
+        this.fir_order[(i) & 31] = 0
+        this.iir_order[(i) & 31] = 0
+        this.fir_shift[(i) & 31] = 0
+        this.iir_shift[(i) & 31] = 0
+        this.huff_offset[(i) & 31] = 0
+        this.sign_huff_offset[(i) & 31] = 0xFF80_0000
+        this.codebook[(i) & 31] = 0
+        this.huff_lsbs[(i) & 31] = 24
+        ch += 1
+    }
+    if (s as base.u32) == (this.max_decoded as base.u32) {
+        this.nb_channels = this.popcount(m: this.mask[s])
+        if (not this.truehd) and this.needs_reordering {
+            i = (s as base.u32) ~mod* 8
+            if (this.mask[s] == 0x3B) or (this.mask[s] == 0x37) {
+                // QUAD|LFE (FL FR LFE BL BR) or 5.0(back) (FL FR FC BL BR).
+                t = this.ch_assign[(i ~mod+ 4) & 31]
+                this.ch_assign[(i ~mod+ 4) & 31] = this.ch_assign[(i ~mod+ 3) & 31]
+                this.ch_assign[(i ~mod+ 3) & 31] = this.ch_assign[(i ~mod+ 2) & 31]
+                this.ch_assign[(i ~mod+ 2) & 31] = t
+            } else if this.mask[s] == 0x3F {
+                t = this.ch_assign[(i ~mod+ 2) & 31]
+                this.ch_assign[(i ~mod+ 2) & 31] = this.ch_assign[(i ~mod+ 4) & 31]
+                this.ch_assign[(i ~mod+ 4) & 31] = t
+                t = this.ch_assign[(i ~mod+ 3) & 31]
+                this.ch_assign[(i ~mod+ 3) & 31] = this.ch_assign[(i ~mod+ 5) & 31]
+                this.ch_assign[(i ~mod+ 5) & 31] = t
+            }
+        }
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------- decoding parameters
+
+pri func decoder.read_filter_params!(src: roslice base.u8, substr: base.u32[..= 3], channel: base.u32[..= 7], filter: base.u32[..= 1]) base.status {
+    var ci          : base.u32[..= 31]
+    var fc          : base.u32[..= 15]
+    var order       : base.u32
+    var max_order   : base.u32
+    var shift       : base.u32
+    var coeff_bits  : base.u32
+    var coeff_shift : base.u32
+    var state_bits  : base.u32
+    var state_shift : base.u32
+    var i           : base.u32
+    var v           : base.u32
+
+    ci = (args.substr * 8) + args.channel
+    fc = (args.channel * 2) + args.filter
+    max_order = 8
+    if args.filter == 1 {
+        max_order = 4
+    }
+    v = this.filter_changed[fc]
+    this.filter_changed[fc] = v ~mod+ 1
+    if v > 1 {
+        return "#mlp next substream"
+    }
+    order = this.getb!(src: args.src, n: 4)
+    if order > max_order {
+        return "#mlp next substream"
+    }
+    if args.filter == 0 {
+        this.fir_order[ci] = order
+    } else {
+        this.iir_order[ci] = order
+    }
+    if order > 0 {
+        shift = this.getb!(src: args.src, n: 4)
+        if args.filter == 0 {
+            this.fir_shift[ci] = shift
+        } else {
+            this.iir_shift[ci] = shift
+        }
+        coeff_bits = this.getb!(src: args.src, n: 5)
+        coeff_shift = this.getb!(src: args.src, n: 3)
+        if (coeff_bits < 1) or (coeff_bits > 16) {
+            return "#mlp next substream"
+        }
+        if (coeff_bits ~mod+ coeff_shift) > 16 {
+            return "#mlp next substream"
+        }
+        i = 0
+        while i < 8 {
+            if i >= order {
+                break
+            }
+            this.tb = this.sgetb!(src: args.src, n: coeff_bits)
+            v = this.tb ~mod<< ((coeff_shift) & 31)
+            if args.filter == 0 {
+                this.fir_coeff[(((ci as base.u32) ~mod* 8) ~mod+ i) & 255] = v
+            } else {
+                this.iir_coeff[(((ci as base.u32) ~mod* 8) ~mod+ i) & 255] = v
+            }
+            i += 1
+        }
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            if args.filter == 0 {
+                return "#mlp next substream"
+            }
+            state_bits = this.getb!(src: args.src, n: 4)
+            state_shift = this.getb!(src: args.src, n: 4)
+            i = 0
+            while i < 8 {
+                if i >= order {
+                    break
+                }
+                v = 0
+                if state_bits <> 0 {
+                    this.tb = this.sgetb!(src: args.src, n: state_bits)
+                    v = this.tb ~mod<< ((state_shift) & 31)
+                }
+                this.iir_state[(((ci as base.u32) ~mod* 8) ~mod+ i) & 255] = v
+                i += 1
+            }
+        }
+    }
+    return ok
+}
+
+pri func decoder.read_matrix_params!(src: roslice base.u8, substr: base.u32[..= 3]) base.status {
+    var s        : base.u32[..= 3]
+    var max_prim : base.u32
+    var n        : base.u32
+    var mat      : base.u32
+    var mi       : base.u32[..= 31]
+    var out_ch   : base.u32
+    var frac     : base.u32
+    var max_chan : base.u32
+    var ch       : base.u32
+    var v        : base.u32
+
+    s = args.substr
+    max_prim = 6
+    if this.truehd {
+        max_prim = 8
+    }
+    v = this.matrix_changed
+    this.matrix_changed = v ~mod+ 1
+    if v > 1 {
+        return "#mlp next substream"
+    }
+    n = this.getb!(src: args.src, n: 4)
+    this.num_matrices[s] = n
+    if n > max_prim {
+        this.matrix_error!(s: s)
+        return "#mlp next substream"
+    }
+    while mat < 8 {
+        if mat >= n {
+            break
+        }
+        mi = ((s as base.u32) * 8) + mat
+        out_ch = this.getb!(src: args.src, n: 4)
+        this.matrix_out_ch[mi] = out_ch
+        frac = this.getb!(src: args.src, n: 4)
+        this.lsb_bypass[mi] = this.getb!(src: args.src, n: 1)
+        if out_ch > this.max_matrix_channel[s] {
+            this.matrix_error!(s: s)
+            return "#mlp next substream"
+        }
+        if frac > 14 {
+            this.matrix_error!(s: s)
+            return "#mlp next substream"
+        }
+        max_chan = this.max_matrix_channel[s]
+        if this.noise_type[s] == 0 {
+            max_chan ~mod+= 2
+        }
+        ch = 0
+        while ch < 10 {
+            if ch > max_chan {
+                break
+            }
+            v = 0
+            this.tb = this.getb!(src: args.src, n: 1)
+            if this.tb <> 0 {
+                v = this.sgetb!(src: args.src, n: frac ~mod+ 2)
+            }
+            if ch < 8 {
+                this.matrix_coeff[(((mi as base.u32) ~mod* 8) ~mod+ ch) & 255] = v ~mod<< ((14 ~mod- frac) & 31)
+            } else {
+                // Noise channels 8 and 9 occupy the next matrix's slots in
+                // FFmpeg's [MAX_MATRICES][MAX_CHANNELS] array only when
+                // max_matrix_channel + 2 >= 8, which noise type 0 forbids.
+                this.matrix_coeff[(((mi as base.u32) ~mod* 8) ~mod+ 7) & 255] = this.matrix_coeff[(((mi as base.u32) ~mod* 8) ~mod+ 7) & 255]
+            }
+            ch += 1
+        }
+        if this.noise_type[s] <> 0 {
+            this.matrix_noise_shift[mi] = this.getb!(src: args.src, n: 4)
+        } else {
+            this.matrix_noise_shift[mi] = 0
+        }
+        mat ~mod+= 1
+    }
+    return ok
+}
+
+pri func decoder.matrix_error!(s: base.u32[..= 3]) {
+    var i : base.u32
+    this.num_matrices[args.s] = 0
+    while i < 8 {
+        this.matrix_out_ch[(((args.s as base.u32) ~mod* 8) ~mod+ i) & 31] = 0
+        i += 1
+    }
+}
+
+pri func decoder.read_channel_params!(src: roslice base.u8, substr: base.u32[..= 3], ch: base.u32[..= 7]) base.status {
+    var ci     : base.u32[..= 31]
+    var status : base.status
+
+    ci = (args.substr * 8) + args.ch
+    if (this.param_presence[args.substr] & 0x08) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            status = this.read_filter_params!(src: args.src, substr: args.substr, channel: args.ch, filter: 0)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    if (this.param_presence[args.substr] & 0x04) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            status = this.read_filter_params!(src: args.src, substr: args.substr, channel: args.ch, filter: 1)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    if (this.fir_order[ci] ~mod+ this.iir_order[ci]) > 8 {
+        return "#mlp next substream"
+    }
+    if (this.fir_order[ci] <> 0) and (this.iir_order[ci] <> 0) and (this.fir_shift[ci] <> this.iir_shift[ci]) {
+        return "#mlp next substream"
+    }
+    if (this.fir_order[ci] == 0) and (this.iir_order[ci] <> 0) {
+        this.fir_shift[ci] = this.iir_shift[ci]
+    }
+    if (this.param_presence[args.substr] & 0x02) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            this.huff_offset[ci] = this.sgetb!(src: args.src, n: 15)
+        }
+    }
+    this.codebook[ci] = this.getb!(src: args.src, n: 2)
+    this.huff_lsbs[ci] = this.getb!(src: args.src, n: 5)
+    if (this.codebook[ci] > 0) and (this.huff_lsbs[ci] > 24) {
+        this.huff_lsbs[ci] = 0
+        return "#mlp next substream"
+    }
+    return ok
+}
+
+pri func decoder.sign_huff(ci: base.u32[..= 31]) base.u32 {
+    var lsb_bits   : base.u32
+    var sign_shift : base.u32
+    var off        : base.u32
+    var cb         : base.u32
+
+    // lsb_bits = huff_lsbs - quant_step_size (as int), sign_shift = lsb_bits
+    // + (codebook ? 2 - codebook : -1), both possibly negative.
+    lsb_bits = this.huff_lsbs[args.ci] ~mod- this.quant_step_size[args.ci]
+    cb = this.codebook[args.ci]
+    if cb <> 0 {
+        sign_shift = lsb_bits ~mod+ (2 ~mod- cb)
+    } else {
+        sign_shift = lsb_bits ~mod- 1
+    }
+    off = this.huff_offset[args.ci]
+    if cb > 0 {
+        if (lsb_bits >> 31) == 0 {
+            off ~mod-= (7 as base.u32) ~mod<< (lsb_bits & 31)
+        }
+    }
+    if (sign_shift >> 31) == 0 {
+        off ~mod-= (1 as base.u32) ~mod<< (sign_shift & 31)
+    }
+    return off
+}
+
+pri func decoder.read_decoding_params!(src: roslice base.u8, substr: base.u32[..= 3]) base.status {
+    var s         : base.u32[..= 3]
+    var recompute : base.u32
+    var ch        : base.u32
+    var ci        : base.u32[..= 31]
+    var status    : base.status
+    var err       : base.status
+    var i         : base.u32
+
+    s = args.substr
+    if (this.param_presence[s] & 0x01) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            this.param_presence[s] = this.getb!(src: args.src, n: 8)
+        }
+    }
+    if (this.param_presence[s] & 0x80) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            this.blocksize[s] = this.getb!(src: args.src, n: 9)
+            if (this.blocksize[s] < 8) or (this.blocksize[s] > this.access_unit_size) {
+                this.blocksize[s] = 0
+                return "#mlp next substream"
+            }
+        }
+    }
+    if (this.param_presence[s] & 0x40) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            status = this.read_matrix_params!(src: args.src, substr: s)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    if (this.param_presence[s] & 0x20) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            ch = 0
+            while ch < 8 {
+                if ch > this.max_matrix_channel[s] {
+                    break
+                }
+                if ch >= 8 {
+                    break
+                }
+                i = this.sgetb!(src: args.src, n: 4)
+                if (i >> 31) <> 0 {
+                    i = 0
+                }
+                this.output_shift[(((s as base.u32) ~mod* 8) ~mod+ ch) & 31] = i
+                ch += 1
+            }
+        }
+    }
+    if (this.param_presence[s] & 0x10) <> 0 {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            ch = 0
+            while ch < 8 {
+                if ch > this.max_channel[s] {
+                    break
+                }
+                if ch >= 8 {
+                    break
+                }
+                this.quant_step_size[(((s as base.u32) ~mod* 8) ~mod+ ch) & 31] = this.getb!(src: args.src, n: 4)
+                recompute |= (1 as base.u32) ~mod<< ch
+                ch += 1
+            }
+        }
+    }
+    ch = this.min_channel[s]
+    while ch < 8 {
+        if ch > this.max_channel[s] {
+            break
+        }
+        if ch >= 8 {
+            break
+        }
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            recompute |= (1 as base.u32) ~mod<< ch
+            status = this.read_channel_params!(src: args.src, substr: s, ch: ch)
+            if not status.is_ok() {
+                err = status
+                break
+            }
+        }
+        ch += 1
+    }
+    ch = 0
+    while ch < 8 {
+        if ch > this.max_channel[s] {
+            break
+        }
+        if ch >= 8 {
+            break
+        }
+        if ((recompute >> ch) & 1) <> 0 {
+            ci = ((s as base.u32) * 8) + ch
+            if (this.codebook[ci] > 0) and (this.huff_lsbs[ci] < this.quant_step_size[ci]) {
+                if err.is_ok() {
+                    err = "#mlp next substream"
+                }
+                this.quant_step_size[ci] = 0
+            }
+            this.sign_huff_offset[ci] = this.sign_huff(ci: ci)
+        }
+        ch += 1
+    }
+    return err
+}
+
+// ---------------------------------------------------------------- block data
+
+pri func decoder.read_block_data!(src: roslice base.u8, substr: base.u32[..= 3]) base.status {
+    var s        : base.u32[..= 3]
+    var expected : base.u64
+    var bs       : base.u32
+    var pos      : base.u32
+    var i        : base.u32
+    var row      : base.u32
+    var mat      : base.u32
+    var ch       : base.u32
+    var ci       : base.u32[..= 31]
+    var cb       : base.u32
+    var lsb_bits : base.u32
+    var result   : base.u32
+    var e        : base.u32
+    var k        : base.u32
+
+    s = args.substr
+    if this.data_check_present[s] {
+        expected = this.br_index
+        this.tb = this.getb!(src: args.src, n: 16)
+        expected ~mod+= this.tb as base.u64
+    }
+    pos = this.blockpos[s]
+    bs = this.blocksize[s]
+    if (pos ~mod+ bs) > this.access_unit_size {
+        return "#mlp decode error"
+    }
+    if (pos ~mod+ bs) > 160 {
+        return "#mlp decode error"
+    }
+    i = 0
+    while i < 160 {
+        if i >= bs {
+            break
+        }
+        row = (pos ~mod+ i) ~mod* 8
+        k = 0
+        while k < 8 {
+            if (row ~mod+ k) < 1280 {
+                this.bypassed_lsbs[(row ~mod+ k) % 1280] = 0
+            }
+            k += 1
+        }
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 160 {
+        if i >= bs {
+            break
+        }
+        row = (pos ~mod+ i) ~mod* 8
+        mat = 0
+        while mat < 15 {
+            if mat >= this.num_matrices[s] {
+                break
+            }
+            if mat >= 8 {
+                break
+            }
+            if this.lsb_bypass[(((s as base.u32) ~mod* 8) ~mod+ mat) & 31] <> 0 {
+                if (row ~mod+ mat) < 1280 {
+                    this.tb = this.getb!(src: args.src, n: 1)
+                    this.bypassed_lsbs[(row ~mod+ mat) % 1280] = (this.tb & 0xFF) as base.u8
+                }
+            }
+            mat += 1
+        }
+        ch = this.min_channel[s]
+        while ch < 8 {
+            if ch > this.max_channel[s] {
+                break
+            }
+            if ch >= 8 {
+                break
+            }
+            ci = ((s as base.u32) * 8) + ch
+            cb = this.codebook[ci]
+            lsb_bits = this.huff_lsbs[ci] ~mod- this.quant_step_size[ci]
+            result = 0
+            if (cb > 0) and (cb <= 3) {
+                e = VLC[(((cb ~mod- 1) ~mod* 512) ~mod+ this.peek(src: args.src, n: 9)) % 1536] as base.u32
+                this.skipb!(n: e & 15)
+                if e == 0 {
+                    return "#mlp decode error"
+                }
+                result = (e >> 4) ~mod- 1
+            }
+            if ((lsb_bits >> 31) == 0) and (lsb_bits > 0) {
+                this.tb = this.getb!(src: args.src, n: lsb_bits & 31)
+                result = (result ~mod<< (lsb_bits & 31)) ~mod+ this.tb
+            }
+            result ~mod+= this.sign_huff_offset[ci]
+            result = result ~mod<< (this.quant_step_size[ci] & 31)
+            if (row ~mod+ ch) < 1280 {
+                this.sample_buffer[(row ~mod+ ch) % 1280] = result
+            }
+            ch += 1
+        }
+        i ~mod+= 1
+    }
+    ch = this.min_channel[s]
+    while ch < 8 {
+        if ch > this.max_channel[s] {
+            break
+        }
+        if ch >= 8 {
+            break
+        }
+        this.filter_channel!(substr: s, channel: ch)
+        ch += 1
+    }
+    this.blockpos[s] = pos ~mod+ bs
+    if this.data_check_present[s] {
+        if this.br_index <> expected {
+            this.f_checksum_failures ~mod+= 1
+        }
+        this.skipb!(n: 8)
+    }
+    return ok
+}
+
+pri func decoder.filter_channel!(substr: base.u32[..= 3], channel: base.u32[..= 7]) {
+    var ci     : base.u32[..= 31]
+    var fo     : base.u32
+    var io     : base.u32
+    var shift  : base.u32[..= 15]
+    var mask   : base.u32
+    var bs     : base.u32
+    var n      : base.u32
+    var pos    : base.u32
+    var i      : base.u32
+    var o      : base.u32
+    var top    : base.u32
+    var accum  : base.u64
+    var result : base.u32
+    var row    : base.u32
+    var base_i : base.u32
+
+    ci = (args.substr * 8) + args.channel
+    fo = this.fir_order[ci]
+    io = this.iir_order[ci]
+    if fo > 8 {
+        fo = 8
+    }
+    if io > 4 {
+        io = 4
+    }
+    shift = (this.fir_shift[ci] & 15) as base.u32
+    mask = (0xFFFF_FFFF as base.u32) ~mod<< (this.quant_step_size[ci] & 31)
+    bs = this.blocksize[args.substr]
+    pos = this.blockpos[args.substr]
+    if bs > 160 {
+        return nothing
+    }
+    // firbuf[top ..] holds the history, newest first; top moves down.
+    top = 160
+    base_i = (ci as base.u32) ~mod* 8
+    i = 0
+    while i < 8 {
+        this.firbuf[(160 ~mod+ i) % 168] = this.fir_state[(base_i ~mod+ i) & 255]
+        this.iirbuf[(160 ~mod+ i) % 168] = this.iir_state[(base_i ~mod+ i) & 255]
+        i += 1
+    }
+    // FFmpeg's x86 filter (mlp_filter_channel_x86, which the reference runs)
+    // is a do-while loop: with blocksize 0, left by an invalid blocksize, it
+    // still filters the sample at blockpos, and its state is then copied
+    // back from firbuf - blocksize, unchanged.
+    n = bs
+    if n == 0 {
+        n = 1
+    }
+    i = 0
+    while i < 160 {
+        if i >= n {
+            break
+        }
+        row = ((pos ~mod+ i) ~mod* 8) ~mod+ args.channel
+        accum = 0
+        o = 0
+        while o < 8 {
+            if o >= fo {
+                break
+            }
+            accum ~mod+= this.sx(v: this.firbuf[(top ~mod+ o) % 168]) ~mod* this.sx(v: this.fir_coeff[(base_i ~mod+ o) & 255])
+            o += 1
+        }
+        o = 0
+        while o < 4 {
+            if o >= io {
+                break
+            }
+            accum ~mod+= this.sx(v: this.iirbuf[(top ~mod+ o) % 168]) ~mod* this.sx(v: this.iir_coeff[(base_i ~mod+ o) & 255])
+            o += 1
+        }
+        accum = this.sar(v: accum, n: shift)
+        result = 0
+        if row < 1280 {
+            result = (((accum ~mod+ this.sx(v: this.sample_buffer[row % 1280])) & 0xFFFF_FFFF) as base.u32) & mask
+        }
+        if top > 0 {
+            top -= 1
+        }
+        this.firbuf[top % 168] = result
+        this.iirbuf[top % 168] = result ~mod- ((accum & 0xFFFF_FFFF) as base.u32)
+        if row < 1280 {
+            this.sample_buffer[row % 1280] = result
+        }
+        i ~mod+= 1
+    }
+    top = 160 ~mod- bs
+    i = 0
+    while i < 8 {
+        this.fir_state[(base_i ~mod+ i) & 255] = this.firbuf[(top ~mod+ i) % 168]
+        if i < 4 {
+            this.iir_state[(base_i ~mod+ i) & 255] = this.iirbuf[(top ~mod+ i) % 168]
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- output
+
+pri func decoder.generate_2_noise_channels!(s: base.u32[..= 3]) {
+    var seed    : base.u32
+    var shr7    : base.u32
+    var mc      : base.u32
+    var i       : base.u32
+    var row     : base.u32
+    var ns      : base.u32
+
+    seed = this.noisegen_seed[args.s]
+    mc = this.max_matrix_channel[args.s]
+    ns = this.noise_shift[args.s] & 15
+    while i < 160 {
+        if i >= this.blockpos[args.s] {
+            break
+        }
+        if i >= 160 {
+            break
+        }
+        shr7 = (seed >> 7) & 0xFFFF
+        row = i ~mod* 8
+        if ((row ~mod+ mc) ~mod+ 2) < 1280 {
+            this.sample_buffer[((row ~mod+ mc) ~mod+ 1) % 1280] = this.sx8(v: (seed >> 15) & 0xFF) ~mod<< ((ns) & 31)
+            this.sample_buffer[((row ~mod+ mc) ~mod+ 2) % 1280] = this.sx8(v: shr7 & 0xFF) ~mod<< ((ns) & 31)
+        }
+        seed = (seed ~mod<< 16) ^ shr7 ^ (shr7 ~mod<< 5)
+        i += 1
+    }
+    this.noisegen_seed[args.s] = seed
+}
+
+pri func decoder.sx8(v: base.u32) base.u32 {
+    if (args.v & 0x80) <> 0 {
+        return args.v | 0xFFFF_FF00
+    }
+    return args.v & 0xFF
+}
+
+pri func decoder.fill_noise_buffer!(s: base.u32[..= 3]) {
+    var seed : base.u32
+    var shr  : base.u32
+    var i    : base.u32
+
+    seed = this.noisegen_seed[args.s]
+    while i < 256 {
+        if i >= this.access_unit_size_pow2 {
+            break
+        }
+        if i >= 256 {
+            break
+        }
+        shr = (seed >> 15) & 0xFF
+        this.noise_buffer[i] = NOISE_TABLE[shr]
+        seed = (seed ~mod<< 8) ^ shr ^ (shr ~mod<< 5)
+        i += 1
+    }
+    this.noisegen_seed[args.s] = seed
+}
+
+pri func decoder.rematrix!(s: base.u32[..= 3], mat: base.u32[..= 7], maxchan: base.u32) {
+    var mi     : base.u32[..= 31]
+    var dest   : base.u32
+    var index  : base.u32
+    var index2 : base.u32
+    var nshift : base.u32
+    var mask   : base.u64
+    var i      : base.u32
+    var src_ch : base.u32
+    var accum  : base.u64
+    var row    : base.u32
+    var nv     : base.u32
+
+    mi = (args.s * 8) + args.mat
+    dest = this.matrix_out_ch[mi] & 7
+    index = this.num_matrices[args.s] ~mod- (args.mat as base.u32)
+    index2 = (2 ~mod* index) ~mod+ 1
+    nshift = this.matrix_noise_shift[mi] & 15
+    mask = this.sx(v: (0xFFFF_FFFF as base.u32) ~mod<< (this.quant_step_size[(((args.s as base.u32) ~mod* 8) ~mod+ dest) & 31] & 31))
+    while i < 160 {
+        if i >= this.blockpos[args.s] {
+            break
+        }
+        if i >= 160 {
+            break
+        }
+        row = i ~mod* 8
+        accum = 0
+        src_ch = 0
+        while src_ch < 10 {
+            if src_ch > args.maxchan {
+                break
+            }
+            if src_ch >= 10 {
+                break
+            }
+            if (row ~mod+ src_ch) < 1280 {
+                accum ~mod+= this.sx(v: this.sample_buffer[(row ~mod+ src_ch) % 1280]) ~mod* this.coeff_at(mi: mi, ch: src_ch)
+            }
+            src_ch += 1
+        }
+        if nshift <> 0 {
+            index &= this.access_unit_size_pow2 ~mod- 1
+            nv = this.sx8(v: this.noise_buffer[index & 255] as base.u32)
+            accum ~mod+= this.sx(v: nv ~mod<< ((nshift ~mod+ 7) & 31))
+            index ~mod+= index2
+        }
+        if (row ~mod+ dest) < 1280 {
+            this.sample_buffer[(row ~mod+ dest) % 1280] = (((this.sar(v: accum, n: 14) & mask) & 0xFFFF_FFFF) as base.u32) ~mod+
+                    (this.bypassed_lsbs[(row ~mod+ (args.mat as base.u32)) % 1280] as base.u32)
+        }
+        i ~mod+= 1
+    }
+}
+
+// FFmpeg's matrix_coeff[mat][ch] for ch up to 9: channels 8 and 9 read the
+// next matrix's first two slots (the [8][8] array is contiguous).
+pri func decoder.coeff_at(mi: base.u32[..= 31], ch: base.u32) base.u64 {
+    var idx : base.u32
+    idx = ((args.mi as base.u32) ~mod* 8) ~mod+ args.ch
+    return this.sx(v: this.matrix_coeff[idx & 255])
+}
+
+pri func decoder.output_data!(dst: slice base.u8) base.status {
+    var s       : base.u32[..= 3]
+    var maxchan : base.u32
+    var mat     : base.u32
+    var n       : base.u32
+    var nch     : base.u32
+    var i       : base.u32
+    var oc      : base.u32
+    var mat_ch  : base.u32
+    var sample  : base.u32
+    var lc      : base.u32
+    var o       : base.u64
+    var d       : slice base.u8
+
+    s = this.max_decoded
+    if this.nb_channels <> (this.max_matrix_channel[s] ~mod+ 1) {
+        return "#mlp decode error"
+    }
+    if this.blockpos[s] == 0 {
+        return "#mlp decode error"
+    }
+    n = this.blockpos[s]
+    nch = this.max_matrix_channel[s] ~mod+ 1
+    if nch > 8 {
+        return "#mlp decode error"
+    }
+    if (((n as base.u64) ~mod* (nch as base.u64)) ~mod* 4) > args.dst.length() {
+        return "#MLP output buffer too short"
+    }
+    maxchan = this.max_matrix_channel[s]
+    if this.noise_type[s] == 0 {
+        this.generate_2_noise_channels!(s: s)
+        maxchan ~mod+= 2
+    } else {
+        this.fill_noise_buffer!(s: s)
+    }
+    while mat < 15 {
+        if mat >= this.num_matrices[s] {
+            break
+        }
+        if mat >= 8 {
+            break
+        }
+        this.rematrix!(s: s, mat: mat, maxchan: maxchan)
+        mat += 1
+    }
+    lc = this.lossless_check_inv[s] ^ 0xFFFF_FFFF
+    while i < 160 {
+        if i >= n {
+            break
+        }
+        if i >= 160 {
+            break
+        }
+        oc = 0
+        while oc < 8 {
+            if oc >= nch {
+                break
+            }
+            mat_ch = this.ch_assign[(((s as base.u32) ~mod* 8) ~mod+ oc) & 31] & 7
+            sample = this.sample_buffer[((i ~mod* 8) ~mod+ mat_ch) % 1280] ~mod<< (this.output_shift[(((s as base.u32) ~mod* 8) ~mod+ mat_ch) & 31] & 31)
+            lc ^= (sample & 0xFF_FFFF) ~mod<< mat_ch
+            if o <= args.dst.length() {
+                d = args.dst[o ..]
+                if d.length() >= 4 {
+                    d.poke_u32le!(a: sample)
+                }
+            }
+            o ~mod+= 4
+            oc += 1
+        }
+        i ~mod+= 1
+    }
+    this.lossless_check_inv[s] = lc ^ 0xFFFF_FFFF
+    this.output_count = n
+    this.output_channels = nch
+    this.output_mask = this.mask[s]
+    return ok
+}
+
+// ---------------------------------------------------------------- access unit
+
+// Decodes one access unit (read_access_unit). Decode errors are not
+// returned: FFmpeg drops the frame and goes on, and so does this (samples()
+// is then 0, decode_errors() counts them).
+pub func decoder.decode_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+
+    this.output_count = 0
+    status = this.read_access_unit!(src: args.src, dst: args.dst)
+    if status == "#MLP output buffer too short" {
+        return status
+    }
+    if status == "#mlp goto error" {
+        this.params_valid = false
+        this.f_decode_errors ~mod+= 1
+        this.output_count = 0
+    } else if not status.is_ok() {
+        this.f_decode_errors ~mod+= 1
+        this.output_count = 0
+    }
+    return ok
+}
+
+pri func decoder.read_access_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var length             : base.u64
+    var header_size        : base.u64
+    var substr_header_size : base.u64
+    var substr             : base.u32
+    var substream_start    : base.u64
+    var extraword          : base.u32
+    var nonrestart         : base.u32
+    var checkdata          : base.u32
+    var end                : base.u64
+    var pb                 : base.u32
+    var pos                : base.u64
+    var status             : base.status
+    var s                  : base.u32[..= 3]
+    var is_major           : base.bool
+    var sub                : roslice base.u8
+
+    if args.src.length() < 4 {
+        return "#mlp decode error"
+    }
+    length = ((((args.src[0] as base.u64) ~mod<< 8) | (args.src[1] as base.u64)) & 0xFFF) ~mod* 2
+    if (length < 4) or (length > args.src.length()) {
+        return "#mlp decode error"
+    }
+    header_size = 4
+    this.br_init!(start: 4, size_bits: (length ~mod- 4) ~mod* 8)
+    is_major = false
+    if this.peek(src: args.src, n: 31) == (0xF872_6FBA >> 1) {
+        status = this.parse_major_sync!(src: args.src, check_only: false)
+        if not status.is_ok() {
+            return "#mlp goto error"
+        }
+        is_major = true
+        header_size ~mod+= this.major_sync_header_size as base.u64
+    }
+    this.is_major_sync_unit = is_major
+    if not this.params_valid {
+        return ok
+    }
+    while substr < 15 {
+        if substr >= this.num_substreams {
+            break
+        }
+        extraword = this.getb!(src: args.src, n: 1)
+        nonrestart = this.getb!(src: args.src, n: 1)
+        checkdata = this.getb!(src: args.src, n: 1)
+        this.skipb!(n: 1)
+        this.tb = this.getb!(src: args.src, n: 12)
+        end = (this.tb as base.u64) ~mod* 2
+        substr_header_size ~mod+= 2
+        if extraword <> 0 {
+            if not this.truehd {
+                return "#mlp goto error"
+            }
+            this.skipb!(n: 16)
+            substr_header_size ~mod+= 2
+        }
+        if length < (header_size ~mod+ substr_header_size) {
+            return "#mlp goto error"
+        }
+        // nonrestart_substr ^ is_major_sync_unit must be 1.
+        if ((nonrestart <> 0) and is_major) or ((nonrestart == 0) and (not is_major)) {
+            return "#mlp goto error"
+        }
+        if ((end ~mod+ header_size) ~mod+ substr_header_size) > length {
+            end = (length ~mod- header_size) ~mod- substr_header_size
+        }
+        if end < substream_start {
+            return "#mlp goto error"
+        }
+        if (substr <= (this.max_decoded as base.u32)) and (substr < 4) {
+            this.parity_present[substr] = checkdata
+            this.data_len[substr] = (end ~mod- substream_start) & 0xFFFF
+            substream_start = end
+        }
+        substr += 1
+    }
+    if (header_size > args.src.length()) or ((args.src.length() ~mod- header_size) < substr_header_size) {
+        return "#mlp goto error"
+    }
+    pb = 0
+    if args.src.length() >= 4 {
+        pb = this.parity(src: args.src[.. 4])
+    }
+    if header_size <= args.src.length() {
+        sub = args.src[header_size ..]
+        if substr_header_size <= sub.length() {
+            pb ^= this.parity(src: sub[.. substr_header_size])
+        }
+    }
+    if (((pb >> 4) ^ pb) & 0xF) <> 0xF {
+        return "#mlp goto error"
+    }
+    pos = header_size ~mod+ substr_header_size
+    substr = 0
+    while substr < 4 {
+        if substr > (this.max_decoded as base.u32) {
+            break
+        }
+        s = substr as base.u32
+        this.br_init!(start: pos, size_bits: this.data_len[s] ~mod* 8)
+        this.matrix_changed = 0
+        this.filter_changed[0] = 0
+        this.filter_changed[1] = 0
+        this.filter_changed[2] = 0
+        this.filter_changed[3] = 0
+        this.filter_changed[4] = 0
+        this.filter_changed[5] = 0
+        this.filter_changed[6] = 0
+        this.filter_changed[7] = 0
+        this.filter_changed[8] = 0
+        this.filter_changed[9] = 0
+        this.filter_changed[10] = 0
+        this.filter_changed[11] = 0
+        this.filter_changed[12] = 0
+        this.filter_changed[13] = 0
+        this.filter_changed[14] = 0
+        this.filter_changed[15] = 0
+        this.blockpos[s] = 0
+        status = this.read_substream!(src: args.src, buf_start: pos, substr: s,
+                data_len: this.data_len[s], parity_present: this.parity_present[s])
+        if (not status.is_ok()) and (status <> "#mlp next substream") {
+            return status
+        }
+        pos ~mod+= this.data_len[s]
+        substr += 1
+    }
+    status = this.output_data!(dst: args.dst)
+    if not status.is_ok() {
+        return status
+    }
+    substr = 0
+    while substr < 4 {
+        if substr > (this.max_decoded as base.u32) {
+            break
+        }
+        if this.end_of_stream[substr] {
+            this.lossless_check_inv[substr] = 0
+            this.end_of_stream[substr] = false
+            this.params_valid = false
+        }
+        substr += 1
+    }
+    return ok
+}
+
+pri func decoder.read_substream!(src: roslice base.u8, buf_start: base.u64, substr: base.u32[..= 3], data_len: base.u64, parity_present: base.u32) base.status {
+    var s          : base.u32[..= 3]
+    var status     : base.status
+    var si         : base.u32
+    var skip       : base.bool
+    var shorten_by : base.u32
+    var p          : base.u32
+    var c          : base.u32
+    var t          : base.u32
+    var sub        : roslice base.u8
+    var n          : base.u64
+
+    s = args.substr
+    while true {
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            this.tb = this.getb!(src: args.src, n: 1)
+            if this.tb <> 0 {
+                status = this.read_restart_header!(src: args.src, buf_start: args.buf_start, substr: s)
+                if not status.is_ok() {
+                    return "#mlp next substream"
+                }
+                this.restart_seen[s] = true
+            }
+            if not this.restart_seen[s] {
+                return "#mlp next substream"
+            }
+            status = this.read_decoding_params!(src: args.src, substr: s)
+            if not status.is_ok() {
+                return "#mlp next substream"
+            }
+        }
+        if not this.restart_seen[s] {
+            return "#mlp next substream"
+        }
+        si = this.substream_info
+        skip = false
+        if ((this.nb_channels == 6) and (((si >> 2) & 3) <> 3)) or
+                ((this.nb_channels == 8) and (((si >> 4) & 7) <> 7) and
+                (((si >> 4) & 7) <> 6) and (((si >> 4) & 7) <> 3)) {
+            if (s > 0) and ((s as base.u32) < (this.max_decoded as base.u32)) {
+                if this.min_channel[s] <= this.max_channel[((s as base.u32) ~mod- 1) & 3] {
+                    skip = true
+                }
+            }
+        }
+        if skip {
+            return "#mlp next substream"
+        }
+        if ((s as base.u32) <> (this.max_decoded as base.u32)) and
+                ((this.coded_channels[s] & this.coded_channels[this.max_decoded]) <> 0) {
+            return "#mlp next substream"
+        }
+        status = this.read_block_data!(src: args.src, substr: s)
+        if not status.is_ok() {
+            return status
+        }
+        if this.br_index >= (args.data_len ~mod* 8) {
+            return "#mlp decode error"
+        }
+        this.tb = this.getb!(src: args.src, n: 1)
+        if this.tb <> 0 {
+            break
+        }
+    }
+    this.skipb!(n: ((0 ~mod- this.br_index) & 15) as base.u32)
+    if ((args.data_len ~mod* 8) >= this.br_index) and (((args.data_len ~mod* 8) ~mod- this.br_index) >= 32) {
+        this.tb = this.getb!(src: args.src, n: 16)
+        if this.tb <> 0xD234 {
+            return "#mlp decode error"
+        }
+        shorten_by = this.getb!(src: args.src, n: 16)
+        if this.truehd and ((shorten_by & 0x2000) <> 0) {
+            t = shorten_by & 0x1FFF
+            if t > this.blockpos[s] {
+                t = this.blockpos[s]
+            }
+            this.blockpos[s] ~mod-= t
+        } else if (not this.truehd) and (shorten_by <> 0xD234) {
+            return "#mlp decode error"
+        }
+        this.end_of_stream[s] = true
+    }
+    if args.parity_present <> 0 {
+        if ((args.data_len ~mod* 8) ~mod- this.br_index) <> 16 {
+            return "#mlp decode error"
+        }
+        p = 0
+        c = 0
+        if args.buf_start <= args.src.length() {
+            sub = args.src[args.buf_start ..]
+            n = args.data_len ~mod- 2
+            if (args.data_len >= 2) and (n <= sub.length()) {
+                sub = sub[.. n]
+                p = this.parity(src: sub)
+                c = this.checksum8(src: sub)
+            }
+        }
+        if true {
+            t = this.getb!(src: args.src, n: 8)
+            if (t ^ p) <> 0xA9 {
+                this.f_checksum_failures ~mod+= 1
+            }
+            t = this.getb!(src: args.src, n: 8)
+            if t <> (c & 0xFF) {
+                this.f_checksum_failures ~mod+= 1
+            }
+        }
+    }
+    if (args.data_len ~mod* 8) <> this.br_index {
+        return "#mlp decode error"
+    }
+    return ok
+}

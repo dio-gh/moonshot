@@ -1,0 +1,543 @@
+// The frame decoder: alac_decode_frame, decode_element, rice_decompress,
+// decode_scalar and lpc_prediction of libavcodec/alac.c, and
+// decorrelate_stereo and append_extra_bits of libavcodec/alacdsp.c. Bits
+// past the packet read as zero, as from FFmpeg's zero padding.
+
+// ff_alac_channel_layout_offsets: the output channel of each element
+// channel, for 1 to 8 channels.
+pri const OFFSETS : roarray[64] base.u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 0, 0, 0, 0, 0,
+        2, 0, 1, 0, 0, 0, 0, 0,
+        2, 0, 1, 3, 0, 0, 0, 0,
+        2, 0, 1, 3, 4, 0, 0, 0,
+        2, 0, 1, 4, 5, 3, 0, 0,
+        2, 0, 1, 4, 5, 6, 3, 0,
+        2, 6, 7, 0, 1, 4, 5, 3,
+]
+
+pri func decoder.byte_at(src: roslice base.u8, i: base.u64) base.u64 {
+    if args.i < args.src.length() {
+        return args.src[args.i] as base.u64
+    }
+    return 0
+}
+
+// show_bits_long: the next n (0 to 32) bits, most significant first.
+pri func decoder.show(src: roslice base.u8, n: base.u32) base.u32 {
+    var at : base.u64
+    var w : base.u64
+
+    if args.n == 0 {
+        return 0
+    }
+    at = this.bit >> 3
+    w = (this.byte_at(src: args.src, i: at) ~mod<< 32) |
+            (this.byte_at(src: args.src, i: at ~mod+ 1) ~mod<< 24) |
+            (this.byte_at(src: args.src, i: at ~mod+ 2) ~mod<< 16) |
+            (this.byte_at(src: args.src, i: at ~mod+ 3) ~mod<< 8) |
+            this.byte_at(src: args.src, i: at ~mod+ 4)
+    w = w ~mod<< ((this.bit & 7) + 24)
+    return ((w >> ((64 ~mod- (args.n & 63)) & 63)) & 0xFFFF_FFFF) as base.u32
+}
+
+pri func decoder.bits!(src: roslice base.u8, n: base.u32) base.u32 {
+    var v : base.u32
+
+    v = this.show(src: args.src, n: args.n)
+    this.bit ~mod+= args.n as base.u64
+    return v
+}
+
+// get_bits_left > 0 and >= n.
+pri func decoder.has(src: roslice base.u8, n: base.u64) base.bool {
+    var total : base.u64
+
+    total = args.src.length() ~mod* 8
+    return (this.bit < total) and ((total ~mod- this.bit) >= args.n)
+}
+
+// v >> s, arithmetic, of the 32-bit two's-complement v.
+pri func decoder.sar32(v: base.u32, s: base.u32) base.u32 {
+    if (args.v >> 31) <> 0 {
+        return 0xFFFF_FFFF ^ ((0xFFFF_FFFF ^ args.v) >> (args.s & 31))
+    }
+    return args.v >> (args.s & 31)
+}
+
+// sign_extend(v, bits), bits 1 to 32.
+pri func decoder.sext(v: base.u32, bits: base.u32) base.u32 {
+    var s : base.u32
+
+    if args.bits >= 32 {
+        return args.v
+    }
+    s = (32 ~mod- args.bits) & 31
+    return this.sar32(v: args.v ~mod<< s, s: s)
+}
+
+// FFDIFFSIGN(v, 0) of the 32-bit v: 0, 1 or -1.
+pri func decoder.sign(v: base.u32) base.u32 {
+    if args.v == 0 {
+        return 0
+    }
+    if (args.v >> 31) <> 0 {
+        return 0xFFFF_FFFF
+    }
+    return 1
+}
+
+// av_log2, 0 for 0.
+pri func decoder.log2(v: base.u32) base.u32 {
+    var n : base.u32
+    var v : base.u32
+
+    v = args.v >> 1
+    while v > 0 {
+        n ~mod+= 1
+        v >>= 1
+    }
+    return n
+}
+
+pri func decoder.get(dst: roslice base.u8, at: base.u64) base.u32 {
+    var d : roslice base.u8
+
+    if args.at <= args.dst.length() {
+        d = args.dst[args.at ..]
+        if d.length() >= 4 {
+            return d.peek_u32le()
+        }
+    }
+    return 0
+}
+
+pri func decoder.put!(dst: slice base.u8, at: base.u64, v: base.u32) {
+    var d : slice base.u8
+
+    if args.at <= args.dst.length() {
+        d = args.dst[args.at ..]
+        if d.length() >= 4 {
+            d.poke_u32le!(a: args.v)
+        }
+    }
+}
+
+// decode_scalar.
+pri func decoder.scalar!(src: roslice base.u8, k: base.u32, bps: base.u32) base.u32 {
+    var x : base.u32
+    var b : base.u32
+    var extrabits : base.u32
+
+    // get_unary_0_9: up to nine 1 bits, and the 0 that ends fewer.
+    while x < 9 {
+        b = this.bits!(src: args.src, n: 1)
+        if b == 0 {
+            break
+        }
+        x ~mod+= 1
+    }
+    if x > 8 {
+        x = this.bits!(src: args.src, n: args.bps)
+        return x
+    }
+    if args.k <> 1 {
+        extrabits = this.show(src: args.src, n: args.k)
+        x = (x ~mod<< (args.k & 31)) ~mod- x
+        if extrabits > 1 {
+            x ~mod+= extrabits ~mod- 1
+            this.bit ~mod+= args.k as base.u64
+        } else {
+            this.bit ~mod+= (args.k ~mod- 1) as base.u64
+        }
+    }
+    return x
+}
+
+// rice_decompress into channel c of dst (stride channels words).
+pri func decoder.rice!(src: roslice base.u8, dst: slice base.u8, c: base.u32, bps: base.u32, mult: base.u32) base.u32 {
+    var history : base.u32
+    var sign_modifier : base.u32
+    var i : base.u32
+    var k : base.u32
+    var x : base.u32
+    var block : base.u32
+    var j : base.u32
+    var stride : base.u64
+
+    stride = (this.channels as base.u64) ~mod* 4
+    history = this.initial_history
+    while i < this.nb {
+        if not this.has(src: args.src, n: 1) {
+            return 0
+        }
+        k = this.log2(v: (history >> 9) ~mod+ 3)
+        if k > this.rice_limit {
+            k = this.rice_limit
+        }
+        x = this.scalar!(src: args.src, k: k, bps: args.bps)
+        x ~mod+= sign_modifier
+        sign_modifier = 0
+        this.put!(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ ((args.c as base.u64) ~mod* 4),
+                v: (x >> 1) ^ (0 ~mod- (x & 1)))
+        if x > 0xFFFF {
+            history = 0xFFFF
+        } else {
+            history = (history ~mod+ (x ~mod* args.mult)) ~mod- ((history ~mod* args.mult) >> 9)
+        }
+        // Runs of zeros.
+        if (history < 128) and ((i ~mod+ 1) < this.nb) {
+            k = (7 ~mod- this.log2(v: history)) ~mod+ ((history ~mod+ 16) >> 6)
+            if k > this.rice_limit {
+                k = this.rice_limit
+            }
+            block = this.scalar!(src: args.src, k: k, bps: 16)
+            // block_size is an int: a value above INT_MAX is negative.
+            if (block > 0) and ((block >> 31) == 0) {
+                if block >= (this.nb ~mod- i) {
+                    block = (this.nb ~mod- i) ~mod- 1
+                }
+                j = 0
+                while j < block {
+                    i ~mod+= 1
+                    this.put!(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ ((args.c as base.u64) ~mod* 4), v: 0)
+                    j ~mod+= 1
+                }
+            }
+            if (block <= 0xFFFF) or ((block >> 31) <> 0) {
+                sign_modifier = 1
+            }
+            history = 0
+        }
+        i ~mod+= 1
+    }
+    return 1
+}
+
+// lpc_prediction in place on channel c of dst: each word holds the
+// prediction error, and becomes the sample. order 31 is first-order
+// prediction, coefficients ignored.
+pri func decoder.lpc!(dst: slice base.u8, c: base.u32, bps: base.u32, order: base.u32, quant: base.u32, coefs: base.u32) {
+    var stride : base.u64
+    var base_at : base.u64
+    var i : base.u32
+    var j : base.u32
+    var d : base.u32
+    var val : base.u32
+    var wide : base.u64
+    var error_val : base.u32
+    var error_sign : base.u32
+    var s : base.u32
+    var coef : base.u32
+    var prev : base.u32
+
+    stride = (this.channels as base.u64) ~mod* 4
+    base_at = (args.c as base.u64) ~mod* 4
+    if (this.nb <= 1) or (args.order == 0) {
+        return nothing
+    }
+    if args.order == 31 {
+        i = 1
+        while i < this.nb {
+            prev = this.get(dst: args.dst, at: (((i ~mod- 1) as base.u64) ~mod* stride) ~mod+ base_at)
+            val = prev ~mod+ this.get(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at)
+            this.put!(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at, v: this.sext(v: val, bits: args.bps))
+            i ~mod+= 1
+        }
+        return nothing
+    }
+    i = 1
+    while (i <= args.order) and (i < this.nb) {
+        prev = this.get(dst: args.dst, at: (((i ~mod- 1) as base.u64) ~mod* stride) ~mod+ base_at)
+        val = prev ~mod+ this.get(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at)
+        this.put!(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at, v: this.sext(v: val, bits: args.bps))
+        i ~mod+= 1
+    }
+    while i < this.nb {
+        d = this.get(dst: args.dst, at: ((((i ~mod- args.order) ~mod- 1) as base.u64) ~mod* stride) ~mod+ base_at)
+        val = 0
+        j = 0
+        while j < args.order {
+            coef = this.lpc_coefs[(args.coefs ~mod+ j) & 63]
+            val ~mod+= (this.get(dst: args.dst, at: ((((i ~mod- args.order) ~mod+ j) as base.u64) ~mod* stride) ~mod+ base_at) ~mod- d) ~mod* coef
+            j ~mod+= 1
+        }
+        // (val + (1LL << (quant - 1))) >> quant, in 64 bits.
+        wide = val as base.u64
+        if (val >> 31) <> 0 {
+            wide |= 0xFFFF_FFFF_0000_0000
+        }
+        wide ~mod+= (1 as base.u64) ~mod<< ((args.quant ~mod- 1) & 63)
+        if (wide >> 63) <> 0 {
+            wide = 0xFFFF_FFFF_FFFF_FFFF ^ ((0xFFFF_FFFF_FFFF_FFFF ^ wide) >> (args.quant & 63))
+        } else {
+            wide = wide >> (args.quant & 63)
+        }
+        val = (wide & 0xFFFF_FFFF) as base.u32
+        error_val = this.get(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at)
+        val = (val ~mod+ d) ~mod+ error_val
+        this.put!(dst: args.dst, at: ((i as base.u64) ~mod* stride) ~mod+ base_at, v: this.sext(v: val, bits: args.bps))
+        // Adapt the coefficients.
+        error_sign = this.sign(v: error_val)
+        if error_sign <> 0 {
+            j = 0
+            while j < args.order {
+                s = error_val ~mod* error_sign
+                if (s == 0) or ((s >> 31) <> 0) {
+                    break
+                }
+                val = d ~mod- this.get(dst: args.dst, at: ((((i ~mod- args.order) ~mod+ j) as base.u64) ~mod* stride) ~mod+ base_at)
+                s = this.sign(v: val) ~mod* error_sign
+                coef = this.lpc_coefs[(args.coefs ~mod+ j) & 63] ~mod- s
+                // An int16_t.
+                coef &= 0xFFFF
+                if (coef >> 15) <> 0 {
+                    coef |= 0xFFFF_0000
+                }
+                this.lpc_coefs[(args.coefs ~mod+ j) & 63] = coef
+                val = val ~mod* s
+                error_val ~mod-= this.sar32(v: val, s: args.quant) ~mod* (j ~mod+ 1)
+                j ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+}
+
+// decode_element for n (1 or 2) channels from output channel off.
+pri func decoder.element!(src: roslice base.u8, dst: slice base.u8, work: slice base.u8, off: base.u32, n: base.u32) base.u32 {
+    var has_size : base.u32
+    var bps : base.u32
+    var compressed : base.u32
+    var out_samples : base.u32
+    var shift : base.u32
+    var weight : base.u32
+    var ch : base.u32
+    var i : base.u32
+    var k : base.u32
+    var v : base.u32
+    var a : base.u32
+    var b : base.u32
+    var stride : base.u64
+    var at : base.u64
+    var good : base.u32
+
+    stride = (this.channels as base.u64) ~mod* 4
+    this.bit ~mod+= 16
+    has_size = this.bits!(src: args.src, n: 1)
+    v = this.bits!(src: args.src, n: 2)
+    this.extra_bits = v ~mod<< 3
+    // bps = sample_size - extra_bits + channels - 1, in 1 to 32.
+    if ((this.sample_size ~mod+ args.n) ~mod- 1) <= this.extra_bits {
+        return 0
+    }
+    bps = ((this.sample_size ~mod+ args.n) ~mod- 1) ~mod- this.extra_bits
+    if bps > 32 {
+        return 0
+    }
+    v = this.bits!(src: args.src, n: 1)
+    compressed = v
+    out_samples = this.max_frame
+    if has_size <> 0 {
+        out_samples = this.bits!(src: args.src, n: 32)
+    }
+    if (out_samples == 0) or (out_samples > this.max_frame) {
+        return 0
+    }
+    if this.nb == 0 {
+        this.nb = out_samples
+    } else if out_samples <> this.nb {
+        return 0
+    }
+    if compressed == 0 {
+        if this.rice_limit == 0 {
+            return 0
+        }
+        shift = this.bits!(src: args.src, n: 8)
+        weight = this.bits!(src: args.src, n: 8)
+        if (args.n == 2) and (weight <> 0) and (shift > 31) {
+            return 0
+        }
+        ch = 0
+        while ch < args.n {
+            this.prediction_type[ch & 1] = this.bits!(src: args.src, n: 4)
+            this.lpc_quant[ch & 1] = this.bits!(src: args.src, n: 4)
+            this.rice_mult[ch & 1] = this.bits!(src: args.src, n: 3)
+            this.lpc_order[ch & 1] = this.bits!(src: args.src, n: 5)
+            if (this.lpc_order[ch & 1] >= this.max_frame) or (this.lpc_quant[ch & 1] == 0) {
+                return 0
+            }
+            k = this.lpc_order[ch & 1]
+            while k > 0 {
+                k -= 1
+                v = this.bits!(src: args.src, n: 16)
+                if (v >> 15) <> 0 {
+                    v |= 0xFFFF_0000
+                }
+                this.lpc_coefs[(((ch & 1) ~mod* 32) ~mod+ k) & 63] = v
+            }
+            ch ~mod+= 1
+        }
+        if this.extra_bits <> 0 {
+            if not this.has(src: args.src, n: ((this.nb as base.u64) ~mod* (args.n as base.u64)) ~mod* (this.extra_bits as base.u64)) {
+                return 0
+            }
+            i = 0
+            while i < this.nb {
+                ch = 0
+                while ch < args.n {
+                    v = this.bits!(src: args.src, n: this.extra_bits)
+                    this.put!(dst: args.work, at: (((i as base.u64) ~mod* 2) ~mod+ (ch as base.u64)) ~mod* 4, v: v)
+                    ch ~mod+= 1
+                }
+                i ~mod+= 1
+            }
+        }
+        ch = 0
+        while ch < args.n {
+            good = this.rice!(src: args.src, dst: args.dst, c: args.off ~mod+ ch, bps: bps,
+                    mult: (this.rice_mult[ch & 1] ~mod* this.history_mult) / 4)
+            if good == 0 {
+                return 0
+            }
+            if this.prediction_type[ch & 1] == 15 {
+                this.lpc!(dst: args.dst, c: args.off ~mod+ ch, bps: bps, order: 31, quant: 0, coefs: 0)
+            }
+            this.lpc!(dst: args.dst, c: args.off ~mod+ ch, bps: bps, order: this.lpc_order[ch & 1],
+                    quant: this.lpc_quant[ch & 1], coefs: (ch & 1) ~mod* 32)
+            ch ~mod+= 1
+        }
+    } else {
+        if not this.has(src: args.src, n: ((this.nb as base.u64) ~mod* (args.n as base.u64)) ~mod* (this.sample_size as base.u64)) {
+            return 0
+        }
+        i = 0
+        while i < this.nb {
+            ch = 0
+            while ch < args.n {
+                at = ((i as base.u64) ~mod* stride) ~mod+ (((args.off ~mod+ ch) as base.u64) ~mod* 4)
+                v = this.bits!(src: args.src, n: this.sample_size)
+                this.put!(dst: args.dst, at: at, v: this.sext(v: v, bits: this.sample_size))
+                ch ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+        this.extra_bits = 0
+        shift = 0
+        weight = 0
+    }
+    i = 0
+    while i < this.nb {
+        at = ((i as base.u64) ~mod* stride) ~mod+ ((args.off as base.u64) ~mod* 4)
+        if (args.n == 2) and (weight <> 0) {
+            // decorrelate_stereo.
+            a = this.get(dst: args.dst, at: at)
+            b = this.get(dst: args.dst, at: at ~mod+ 4)
+            a ~mod-= this.sar32(v: b ~mod* weight, s: shift)
+            b ~mod+= a
+            this.put!(dst: args.dst, at: at, v: b)
+            this.put!(dst: args.dst, at: at ~mod+ 4, v: a)
+        }
+        ch = 0
+        while ch < args.n {
+            v = this.get(dst: args.dst, at: at ~mod+ ((ch as base.u64) ~mod* 4))
+            if this.extra_bits <> 0 {
+                // append_extra_bits.
+                v = (v ~mod<< (this.extra_bits & 31)) |
+                        this.get(dst: args.work, at: (((i as base.u64) ~mod* 2) ~mod+ (ch as base.u64)) ~mod* 4)
+            }
+            if this.sample_size == 16 {
+                v ~mod<<= 16
+            } else if this.sample_size == 20 {
+                v ~mod<<= 12
+            } else if this.sample_size == 24 {
+                v ~mod<<= 8
+            }
+            this.put!(dst: args.dst, at: at ~mod+ ((ch as base.u64) ~mod* 4), v: v)
+            ch ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    return 1
+}
+
+// Decodes one packet into dst (interleaved 32-bit words, see decoder.wuffs)
+// and work (scratch, max_frame_samples() * 8 bytes). Returns the sample
+// frames, 0 when FFmpeg's decoder outputs none for the packet.
+pub func decoder.decode_frame!(src: roslice base.u8, dst: slice base.u8, work: slice base.u8) base.u32 {
+    var ch : base.u32
+    var element : base.u32
+    var n : base.u32
+    var off : base.u32
+    var got_end : base.u32
+    var good : base.u32
+
+    if not this.configured {
+        return 0
+    }
+    if (args.dst.length() / 4) < ((this.channels as base.u64) ~mod* (this.max_frame as base.u64)) {
+        return 0
+    }
+    if (args.work.length() / 8) < (this.max_frame as base.u64) {
+        return 0
+    }
+    this.bit = 0
+    this.nb = 0
+    while this.has(src: args.src, n: 3) {
+        element = this.bits!(src: args.src, n: 3)
+        if element == 7 {
+            got_end = 1
+            break
+        }
+        if (element > 1) and (element <> 3) {
+            return 0
+        }
+        n = 1
+        if element == 1 {
+            n = 2
+        }
+        off = OFFSETS[(((this.channels ~mod- 1) ~mod* 8) ~mod+ (ch & 7)) & 63] as base.u32
+        if ((ch ~mod+ n) > this.channels) or ((off ~mod+ n) > this.channels) {
+            return 0
+        }
+        good = this.element!(src: args.src, dst: args.dst, work: args.work, off: off, n: n)
+        if good == 0 {
+            return 0
+        }
+        ch ~mod+= n
+    }
+    if (got_end == 0) or (ch <> this.channels) {
+        return 0
+    }
+    return this.nb
+}
+
+// The sample frames that a packet's first element header gives, without
+// decoding: its size when it has one, else the configured frame length. 0
+// when the packet does not start with a channel element.
+pub func decoder.frame_samples(src: roslice base.u8) base.u32 {
+    var w : base.u64
+    var i : base.u64
+    var element : base.u64
+    var n : base.u64
+
+    if not this.configured {
+        return 0
+    }
+    while i < 7 {
+        w = (w ~mod<< 8) | this.byte_at(src: args.src, i: i)
+        i += 1
+    }
+    element = (w >> 53) & 7
+    if (element > 1) and (element <> 3) {
+        return 0
+    }
+    if ((w >> 36) & 1) == 0 {
+        return this.max_frame
+    }
+    n = (w >> 1) & 0xFFFF_FFFF
+    if (n == 0) or (n > (this.max_frame as base.u64)) {
+        return 0
+    }
+    return (n & 0xFFFF_FFFF) as base.u32
+}

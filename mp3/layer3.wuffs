@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Follows FFmpeg's MPEG audio decoder (libavcodec/mpegaudiodec_template.c).
+// FFmpeg is copyright the FFmpeg developers and licensed under the GNU
+// LGPL 2.1 or later; see THIRD_PARTY_NOTICES.txt.
+// Layer III frame decoding: side information, the bit reservoir, scale
+// factors, Huffman decoding and requantization, stereo processing,
+// reordering, antialiasing, the hybrid IMDCT and the polyphase synthesis
+// filter. Each step follows mp3_reference.py, which names the FFmpeg
+// function it models.
+
+// Decode one frame from src, which starts with its header, into dst as
+// interleaved S16LE: samples() frames of channels() samples, at most
+// DECODER_DST_BYTES_MAX bytes. A src shorter than the header's frame length
+// decodes as FFmpeg decodes a truncated final frame; bytes beyond it are
+// ignored.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var header : base.u32
+    var size : base.u32
+    var n : base.u32
+    var i : base.u32
+    var ch : base.u32
+    var gr : base.u32
+    var gi : base.u32
+    var main_data_begin : base.u32
+    var bits : base.u32
+    var side_end : base.u32
+    var bits_pos : base.u32
+    var start : base.u32
+    var left : base.u32
+    var keep : base.u32
+    var olen : base.u32
+    var mlen : base.u32
+    var status : base.status
+
+    if args.src.length() < 4 {
+        return "#invalid MP3 frame header"
+    }
+    header = ((args.src[0] as base.u32) << 24) | ((args.src[1] as base.u32) << 16) |
+            ((args.src[2] as base.u32) << 8) | (args.src[3] as base.u32)
+    size = this.header_frame_size(header: header)
+    if size == 0 {
+        return "#invalid MP3 frame header"
+    }
+    if ((header >> 17) & 3) <> 1 {
+        return "#unsupported MPEG audio layer"
+    }
+    this.v_frame_size = size
+    this.lsf = 1
+    i = 3
+    if (header & 0x10_0000) == 0 {
+        i = 6
+    } else if (header & 0x8_0000) <> 0 {
+        this.lsf = 0
+        i = 0
+    }
+    i ~mod+= (header >> 10) & 3
+    if i > 8 {
+        i = 8
+    }
+    this.sri = i & 15
+    this.v_sample_rate = 44100
+    if ((header >> 10) & 3) == 1 {
+        this.v_sample_rate = 48000
+    } else if ((header >> 10) & 3) == 2 {
+        this.v_sample_rate = 32000
+    }
+    if this.sri >= 6 {
+        this.v_sample_rate = this.v_sample_rate >> 2
+    } else if this.sri >= 3 {
+        this.v_sample_rate = this.v_sample_rate >> 1
+    }
+    this.error_protection = ((header >> 16) & 1) ^ 1
+    this.mode = (header >> 6) & 3
+    this.mode_ext = (header >> 4) & 3
+    this.v_channels = 2
+    if this.mode == 3 {
+        this.v_channels = 1
+    }
+    this.granule_count = 2
+    if this.lsf == 1 {
+        this.granule_count = 1
+    }
+
+    // The frame, cut to its length, into data for the side information.
+    n = size
+    if (args.src.length() as base.u64) < (n as base.u64) {
+        n = (args.src.length() & 0xFFF) as base.u32
+    }
+    // A valid frame has at most 1,441 bytes. The reservoir (at most 1,024
+    // bytes) and the frame's main data then fit in data.
+    if n > 3072 {
+        n = 3072
+    }
+    i = 0
+    while i < n {
+        if (i as base.u64) < args.src.length() {
+            this.data[i & 4095] = args.src[i as base.u64]
+        }
+        i ~mod+= 1
+    }
+    this.data_length = n
+    this.pos = 32 ~mod+ (16 ~mod* this.error_protection)
+    status = this.side_info!()
+    if status.is_error() {
+        return status
+    }
+    main_data_begin = this.tmp[0]
+    side_end = (this.pos >> 3) & 4095
+
+    // data becomes the reservoir, then the frame's bytes after side info.
+    i = n
+    while i > side_end {
+        i ~mod-= 1
+        this.data[(i ~mod+ this.reservoir_length) & 4095] = this.data[i & 4095]
+    }
+    i = 0
+    while i < side_end {
+        this.data[(i ~mod+ this.reservoir_length) & 4095] = 0
+        i ~mod+= 1
+    }
+    // Shift the frame part down to directly follow the reservoir.
+    i = 0
+    while i < (n ~sat- side_end) {
+        this.data[(this.reservoir_length ~mod+ i) & 4095] =
+                this.data[((this.reservoir_length ~mod+ side_end) ~mod+ i) & 4095]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < this.reservoir_length {
+        this.data[i & 4095] = this.reservoir[i & 1023]
+        i ~mod+= 1
+    }
+    this.data_length = ((this.reservoir_length ~mod+ (n ~sat- side_end)) & 4095)
+
+    // Granules whose data precede the reservoir decode as silence.
+    bits = this.reservoir_length ~mod* 8
+    gr = 0
+    while (gr < this.granule_count) and ((bits >> 3) < main_data_begin) {
+        ch = 0
+        while ch < this.v_channels {
+            gi = ((ch ~mod* 2) ~mod+ gr) & 3
+            bits ~mod+= this.part2_3_length[gi & 3]
+            i = 0
+            while i < 576 {
+                this.hybrid[((ch ~mod* 1024) ~mod+ i) & 2047] = 0
+                this.xr_hi[((ch ~mod* 1024) ~mod+ i) & 2047] = 0
+                this.xr_lo[((ch ~mod* 1024) ~mod+ i) & 2047] = 0
+                i ~mod+= 1
+            }
+            if this.ffmpeg_rounding {
+                this.compute_imdct!(ch: ch, gr: gr)
+            } else {
+                this.imdct_wide!(ch: ch, gr: gr)
+            }
+            ch ~mod+= 1
+        }
+        gr ~mod+= 1
+    }
+    this.pos = bits ~mod- (main_data_begin ~mod* 8)
+    while gr < this.granule_count {
+        ch = 0
+        while ch < this.v_channels {
+            gi = ((ch ~mod* 2) ~mod+ gr) & 3
+            bits_pos = this.pos
+            this.read_scale_factors!(ch: ch, gr: gr)
+            this.compute_exponents!(gi: gi)
+            this.huffman_decode!(ch: ch, gi: gi, end_pos2: bits_pos ~mod+ this.part2_3_length[gi & 3])
+            if not this.ffmpeg_rounding {
+                this.requant_wide!(ch: ch)
+            }
+            ch ~mod+= 1
+        }
+        if this.mode == 1 {
+            if this.ffmpeg_rounding {
+                this.compute_stereo!(gr: gr)
+            } else {
+                this.compute_stereo_wide!(gr: gr)
+            }
+        }
+        ch = 0
+        while ch < this.v_channels {
+            gi = ((ch ~mod* 2) ~mod+ gr) & 3
+            if this.ffmpeg_rounding {
+                this.reorder_block!(ch: ch, gi: gi)
+                this.compute_antialias!(ch: ch, gi: gi)
+                this.compute_imdct!(ch: ch, gr: gr)
+            } else {
+                this.reorder_wide!(ch: ch, gi: gi)
+                this.antialias_wide!(ch: ch, gi: gi)
+                this.imdct_wide!(ch: ch, gr: gr)
+            }
+            ch ~mod+= 1
+        }
+        gr ~mod+= 1
+    }
+    if (this.pos >> 31) <> 0 {
+        this.pos = 0
+    }
+
+    // The next reservoir, as FFmpeg's last_buf. Once decoding reached this
+    // frame's bytes, it is their unconsumed tail if at most 512 bytes. If
+    // decoding stayed in the old reservoir, it is the old reservoir's
+    // unconsumed tail (dropped if over 512 bytes), then all of this frame's
+    // main data if at most 512 bytes. Otherwise FFmpeg keeps the frame's
+    // last min(512, n - 4) bytes.
+    start = (this.pos ~mod+ 7) >> 3
+    olen = this.reservoir_length & 1023
+    mlen = this.data_length ~sat- olen
+    if this.pos >= (olen ~mod* 8) {
+        if (start <= this.data_length) and ((this.data_length ~mod- start) <= 512) {
+            left = this.data_length ~mod- start
+            i = 0
+            while i < left {
+                this.reservoir[i & 1023] = this.data[(start ~mod+ i) & 4095]
+                i ~mod+= 1
+            }
+            this.reservoir_length = left
+        } else {
+            this.keep_frame_tail!(src: args.src, n: n, at: 0)
+        }
+    } else {
+        keep = 0
+        if (start <= olen) and ((olen ~mod- start) <= 512) {
+            keep = olen ~mod- start
+            i = 0
+            while i < keep {
+                this.reservoir[i & 1023] = this.data[(start ~mod+ i) & 4095]
+                i ~mod+= 1
+            }
+        }
+        if mlen <= 512 {
+            i = 0
+            while i < mlen {
+                this.reservoir[(keep ~mod+ i) & 1023] = this.data[(olen ~mod+ i) & 4095]
+                i ~mod+= 1
+            }
+            this.reservoir_length = keep ~mod+ mlen
+        } else {
+            this.keep_frame_tail!(src: args.src, n: n, at: keep)
+        }
+    }
+
+    // Synthesis.
+    ch = 0
+    while ch < this.v_channels {
+        i = 0
+        while i < (this.granule_count ~mod* 18) {
+            if this.ffmpeg_rounding {
+                this.synth_filter!(dst: args.dst, ch: ch, t: i)
+            } else {
+                this.synth_wide!(dst: args.dst, ch: ch, t: i)
+            }
+            i ~mod+= 1
+        }
+        ch ~mod+= 1
+    }
+    return ok
+}
+
+// The frame's last min(512, n - 4) bytes, at reservoir offset at (at most
+// 512), as FFmpeg keeps them when more than 512 bytes are left.
+pri func decoder.keep_frame_tail!(src: roslice base.u8, n: base.u32, at: base.u32) {
+    var keep : base.u32
+    var i : base.u32
+    var from : base.u64
+
+    keep = args.n ~sat- 4
+    if keep > 512 {
+        keep = 512
+    }
+    while i < keep {
+        from = ((args.n ~mod- keep) ~mod+ i) as base.u64
+        if from < args.src.length() {
+            this.reservoir[(args.at ~mod+ i) & 1023] = args.src[from]
+        }
+        i ~mod+= 1
+    }
+    this.reservoir_length = (args.at & 1023) ~mod+ keep
+}
+
+// Side information into the granule arrays; main_data_begin into tmp[0].
+pri func decoder.side_info!() base.status {
+    var ch : base.u32
+    var gr : base.u32
+    var gi : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var ra1 : base.u32
+    var ra2 : base.u32
+    var x : base.u32
+
+    if this.lsf == 1 {
+        this.tmp[0] = this.get_bits!(n: 8)
+        x = this.get_bits!(n: this.v_channels)
+    } else {
+        this.tmp[0] = this.get_bits!(n: 9)
+        if this.v_channels == 2 {
+            x = this.get_bits!(n: 3)
+        } else {
+            x = this.get_bits!(n: 5)
+        }
+        ch = 0
+        while ch < this.v_channels {
+            this.scfsi[(ch ~mod* 2) & 3] = 0
+            this.scfsi[((ch ~mod* 2) ~mod+ 1) & 3] = this.get_bits!(n: 4)
+            ch ~mod+= 1
+        }
+    }
+    gr = 0
+    while gr < this.granule_count {
+        ch = 0
+        while ch < this.v_channels {
+            gi = ((ch ~mod* 2) ~mod+ gr) & 3
+            this.part2_3_length[gi & 3] = this.get_bits!(n: 12)
+            this.big_values[gi & 3] = this.get_bits!(n: 9)
+            if this.big_values[gi & 3] > 288 {
+                return "#invalid MP3 side information"
+            }
+            this.global_gain[gi & 3] = this.get_bits!(n: 8)
+            if this.lsf == 1 {
+                this.scalefac_compress[gi & 3] = this.get_bits!(n: 9)
+            } else {
+                this.scalefac_compress[gi & 3] = this.get_bits!(n: 4)
+            }
+            x = this.get_bits!(n: 1)
+            if x <> 0 {
+                this.block_type[gi & 3] = this.get_bits!(n: 2)
+                if this.block_type[gi & 3] == 0 {
+                    return "#invalid MP3 side information"
+                }
+                this.switch_point[gi & 3] = this.get_bits!(n: 1)
+                this.table_select[(gi ~mod* 4) & 15] = this.get_bits!(n: 5)
+                this.table_select[((gi ~mod* 4) ~mod+ 1) & 15] = this.get_bits!(n: 5)
+                this.subblock_gain[(gi ~mod* 4) & 15] = this.get_bits!(n: 3)
+                this.subblock_gain[((gi ~mod* 4) ~mod+ 1) & 15] = this.get_bits!(n: 3)
+                this.subblock_gain[((gi ~mod* 4) ~mod+ 2) & 15] = this.get_bits!(n: 3)
+                if this.block_type[gi & 3] == 2 {
+                    x = 18
+                    if this.sri == 8 {
+                        x = 36
+                    }
+                } else if this.sri <= 2 {
+                    x = 18
+                } else if this.sri <> 8 {
+                    x = 27
+                } else {
+                    x = 54
+                }
+                this.region_size[(gi ~mod* 4) & 15] = x
+                this.region_size[((gi ~mod* 4) ~mod+ 1) & 15] = 288
+            } else {
+                this.block_type[gi & 3] = 0
+                this.switch_point[gi & 3] = 0
+                this.table_select[(gi ~mod* 4) & 15] = this.get_bits!(n: 5)
+                this.table_select[((gi ~mod* 4) ~mod+ 1) & 15] = this.get_bits!(n: 5)
+                this.table_select[((gi ~mod* 4) ~mod+ 2) & 15] = this.get_bits!(n: 5)
+                ra1 = this.get_bits!(n: 4)
+                ra2 = this.get_bits!(n: 3)
+                this.region_size[(gi ~mod* 4) & 15] =
+                        MP3_BAND_INDEX_LONG[(((this.sri ~mod* 23) ~mod+ ra1) ~mod+ 1) & 255] as base.u32
+                k = (ra1 ~mod+ ra2) ~mod+ 2
+                if k > 22 {
+                    k = 22
+                }
+                this.region_size[((gi ~mod* 4) ~mod+ 1) & 15] =
+                        MP3_BAND_INDEX_LONG[((this.sri ~mod* 23) ~mod+ k) & 255] as base.u32
+            }
+            this.region_size[((gi ~mod* 4) ~mod+ 2) & 15] = 288
+            j = 0
+            i = 0
+            while i < 3 {
+                k = this.region_size[((gi ~mod* 4) ~mod+ i) & 15]
+                if k > this.big_values[gi & 3] {
+                    k = this.big_values[gi & 3]
+                }
+                this.region_size[((gi ~mod* 4) ~mod+ i) & 15] = k ~mod- j
+                j = k
+                i ~mod+= 1
+            }
+            if this.block_type[gi & 3] == 2 {
+                if this.switch_point[gi & 3] <> 0 {
+                    this.long_end[gi & 3] = 6
+                    if this.sri <= 2 {
+                        this.long_end[gi & 3] = 8
+                    }
+                    this.short_start[gi & 3] = 3
+                } else {
+                    this.long_end[gi & 3] = 0
+                    this.short_start[gi & 3] = 0
+                }
+            } else {
+                this.short_start[gi & 3] = 13
+                this.long_end[gi & 3] = 22
+            }
+            this.preflag[gi & 3] = 0
+            if this.lsf == 0 {
+                this.preflag[gi & 3] = this.get_bits!(n: 1)
+            }
+            this.scalefac_scale[gi & 3] = this.get_bits!(n: 1)
+            this.count1table_select[gi & 3] = this.get_bits!(n: 1)
+            ch ~mod+= 1
+        }
+        gr ~mod+= 1
+    }
+    return ok
+}
+
+// LSF scale factor lengths into tmp[1 ..= 4] (lsf_sf_expand).
+pri func decoder.lsf_expand!(sf: base.u32, n1: base.u32, n2: base.u32, n3: base.u32) {
+    var s : base.u32
+    var m : base.u32
+    var k : base.u32
+    var nk : base.u32
+
+    s = args.sf & 0x3FF
+    k = 3
+    while k >= 1 {
+        nk = args.n3
+        if k == 2 {
+            nk = args.n2
+        } else if k == 1 {
+            nk = args.n1
+        }
+        if nk == 3 {
+            m = (s ~mod* 171) >> 9
+            this.tmp[(k ~mod+ 1) & 63] = s ~mod- (m ~mod* 3)
+            s = m
+        } else if nk == 4 {
+            this.tmp[(k ~mod+ 1) & 63] = s & 3
+            s = s >> 2
+        } else if nk == 5 {
+            m = (s ~mod* 205) >> 10
+            this.tmp[(k ~mod+ 1) & 63] = s ~mod- (m ~mod* 5)
+            s = m
+        } else if nk == 6 {
+            m = (s ~mod* 171) >> 10
+            this.tmp[(k ~mod+ 1) & 63] = s ~mod- (m ~mod* 6)
+            s = m
+        } else {
+            this.tmp[(k ~mod+ 1) & 63] = 0
+        }
+        k ~mod-= 1
+    }
+    this.tmp[1] = s
+}
+
+pri func decoder.read_scale_factors!(ch: base.u32, gr: base.u32) {
+    var gi : base.u32
+    var base_index : base.u32
+    var slen1 : base.u32
+    var slen2 : base.u32
+    var slen : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var n : base.u32
+    var s : base.u32
+    var tindex : base.u32
+    var tindex2 : base.u32
+
+    gi = ((args.ch ~mod* 2) ~mod+ args.gr) & 3
+    base_index = (gi & 3) ~mod* 64
+    if this.lsf == 0 {
+        slen1 = MP3_SLEN_TABLE[this.scalefac_compress[gi & 3] & 15] as base.u32
+        slen2 = MP3_SLEN_TABLE[(16 ~mod+ (this.scalefac_compress[gi & 3] & 15)) & 31] as base.u32
+        if this.block_type[gi & 3] == 2 {
+            n = 18
+            if this.switch_point[gi & 3] <> 0 {
+                n = 17
+            }
+            j = 0
+            i = 0
+            while i < n {
+                this.scale_factors[(base_index ~mod+ j) & 255] = this.get_bits!(n: slen1 & 31)
+                j = (j ~mod+ 1) & 63
+                i ~mod+= 1
+            }
+            i = 0
+            while i < 18 {
+                this.scale_factors[(base_index ~mod+ j) & 255] = this.get_bits!(n: slen2 & 31)
+                j = (j ~mod+ 1) & 63
+                i ~mod+= 1
+            }
+            i = 0
+            while i < 3 {
+                this.scale_factors[(base_index ~mod+ j) & 255] = 0
+                j = (j ~mod+ 1) & 63
+                i ~mod+= 1
+            }
+        } else {
+            j = 0
+            k = 0
+            while k < 4 {
+                n = 5
+                if k == 0 {
+                    n = 6
+                }
+                if (this.scfsi[gi & 3] & ((8 as base.u32) >> k)) == 0 {
+                    slen = slen2
+                    if k < 2 {
+                        slen = slen1
+                    }
+                    i = 0
+                    while i < n {
+                        this.scale_factors[(base_index ~mod+ j) & 255] = this.get_bits!(n: slen & 31)
+                        j = (j ~mod+ 1) & 63
+                        i ~mod+= 1
+                    }
+                } else {
+                    i = 0
+                    while i < n {
+                        this.scale_factors[(base_index ~mod+ j) & 255] =
+                                this.scale_factors[((args.ch ~mod* 128) ~mod+ j) & 255]
+                        j = (j ~mod+ 1) & 63
+                        i ~mod+= 1
+                    }
+                }
+                k ~mod+= 1
+            }
+            this.scale_factors[(base_index ~mod+ j) & 255] = 0
+        }
+        return nothing
+    }
+
+    // LSF scale factors.
+    tindex = 0
+    if this.block_type[gi & 3] == 2 {
+        tindex = 1
+        if this.switch_point[gi & 3] <> 0 {
+            tindex = 2
+        }
+    }
+    s = this.scalefac_compress[gi & 3]
+    if ((this.mode_ext & 1) <> 0) and (args.ch == 1) {
+        s = s >> 1
+        if s < 180 {
+            this.lsf_expand!(sf: s, n1: 6, n2: 6, n3: 0)
+            tindex2 = 3
+        } else if s < 244 {
+            this.lsf_expand!(sf: s ~mod- 180, n1: 4, n2: 4, n3: 0)
+            tindex2 = 4
+        } else {
+            this.lsf_expand!(sf: s ~mod- 244, n1: 3, n2: 0, n3: 0)
+            tindex2 = 5
+        }
+    } else {
+        if s < 400 {
+            this.lsf_expand!(sf: s, n1: 5, n2: 4, n3: 4)
+            tindex2 = 0
+        } else if s < 500 {
+            this.lsf_expand!(sf: s ~mod- 400, n1: 5, n2: 4, n3: 0)
+            tindex2 = 1
+        } else {
+            this.lsf_expand!(sf: s ~mod- 500, n1: 3, n2: 0, n3: 0)
+            tindex2 = 2
+            this.preflag[gi & 3] = 1
+        }
+    }
+    j = 0
+    k = 0
+    while k < 4 {
+        n = MP3_LSF_NSF_TABLE[(((tindex2 ~mod* 12) ~mod+ (tindex ~mod* 4)) ~mod+ k) & 127] as base.u32
+        slen = this.tmp[(k ~mod+ 1) & 63] & 31
+        i = 0
+        while i < n {
+            this.scale_factors[(base_index ~mod+ j) & 255] = this.get_bits!(n: slen & 31)
+            j = (j ~mod+ 1) & 63
+            i ~mod+= 1
+        }
+        k ~mod+= 1
+    }
+    while j < 40 {
+        this.scale_factors[(base_index ~mod+ j) & 255] = 0
+        j ~mod+= 1
+    }
+}
+
+// Exponents plus 16 per line (exponents_from_scale_factors).
+pri func decoder.compute_exponents!(gi: base.u32) {
+    var gain : base.u32
+    var shift : base.u32
+    var v0 : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var l : base.u32
+    var len : base.u32
+    var at : base.u32
+    var base_index : base.u32
+    var g : base.u32
+
+    base_index = (args.gi & 3) ~mod* 64
+    // gain - 210 + 400 + 16, with FFmpeg's -2 for MS-only stereo.
+    gain = this.global_gain[args.gi & 3] ~mod+ 206
+    if (this.mode_ext == 2) and ((this.mode == 1) or this.ffmpeg_rounding) {
+        gain ~mod-= 2
+    }
+    shift = this.scalefac_scale[args.gi & 3] ~mod+ 1
+    i = 0
+    while i < this.long_end[args.gi & 3] {
+        v0 = gain ~mod- ((this.scale_factors[(base_index ~mod+ i) & 255] ~mod+
+                (MP3_PRETAB[(((this.preflag[args.gi & 3] & 1) ~mod* 22) ~mod+ (i & 31)) & 63] as base.u32)) ~mod<< (shift & 3))
+        len = MP3_BAND_SIZE_LONG[((this.sri ~mod* 22) ~mod+ i) & 255] as base.u32
+        j = 0
+        while j < len {
+            this.exponents[at & 1023] = v0
+            at ~mod+= 1
+            j ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    if this.short_start[args.gi & 3] < 13 {
+        k = this.long_end[args.gi & 3]
+        i = this.short_start[args.gi & 3]
+        while i < 13 {
+            len = MP3_BAND_SIZE_SHORT[((this.sri ~mod* 13) ~mod+ i) & 127] as base.u32
+            l = 0
+            while l < 3 {
+                g = gain ~mod- (this.subblock_gain[(((args.gi & 3) ~mod* 4) ~mod+ l) & 15] ~mod<< 3)
+                v0 = g ~mod- (this.scale_factors[(base_index ~mod+ k) & 255] ~mod<< (shift & 3))
+                k ~mod+= 1
+                j = 0
+                while j < len {
+                    this.exponents[at & 1023] = v0
+                    at ~mod+= 1
+                    j ~mod+= 1
+                }
+                l ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+    }
+    while at < 576 {
+        this.exponents[at] = 16
+        at ~mod+= 1
+    }
+}
+
+// value^(4/3) * 2^(exponent / 4) for value at least 15 (l3_unscale).
+pri func decoder.unscale(value: base.u32, exponent16: base.u32) base.u32 {
+    var index : base.u32
+    var e : base.u32
+    var m : base.u32
+
+    index = (args.value ~mod* 4) ~mod+ (args.exponent16 & 3)
+    if index >= 32828 {
+        return 0
+    }
+    e = (MP3_TABLE_4_3_EXP[index] as base.u32) ~mod+ 4
+    m = MP3_TABLE_4_3_VALUE[index]
+    if e < (args.exponent16 >> 2) {
+        return 0
+    }
+    e = e ~mod- (args.exponent16 >> 2)
+    if e > 31 {
+        return 0
+    }
+    return (m ~mod+ (((1 as base.u32) << e) >> 1)) >> e
+}
+
+// A requantized line with its sign bit.
+pri func decoder.line!(x: base.u32, exponent16: base.u32, linbits: base.u32) base.u32 {
+    var v : base.u32
+    var x : base.u32
+    var bit : base.u32
+
+    if args.x < 15 {
+        v = MP3_EXPVAL[((((args.exponent16 ~mod+ 496) & 511) ~mod* 16) ~mod+ args.x) & 8191]
+        if not this.ffmpeg_rounding {
+            // The default path requantizes the integer (requant_wide).
+            v = args.x
+        }
+        bit = this.get_bits!(n: 1)
+        if bit <> 0 {
+            return this.neg(a: v)
+        }
+        return v
+    }
+    bit = this.get_bits!(n: args.linbits & 31)
+    x = args.x ~mod+ bit
+    v = x
+    if this.ffmpeg_rounding {
+        v = this.unscale(value: x, exponent16: args.exponent16)
+    }
+    bit = this.get_bits!(n: 1)
+    if bit <> 0 {
+        return this.neg(a: v)
+    }
+    return v
+}
+
+pri func decoder.huffman_decode!(ch: base.u32, gi: base.u32, end_pos2: base.u32) {
+    var h : base.u32
+    var s_index : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var l : base.u32
+    var linbits : base.u32
+    var root : base.u32
+    var x : base.u32
+    var y : base.u32
+    var exponent : base.u32
+    var last_pos : base.u32
+    var pos : base.u32
+    var code : base.u32
+    var idx : base.u32
+    var p : base.u32
+    var v : base.u32
+
+    h = (args.ch & 1) ~mod* 1024
+    i = 0
+    while i < 3 {
+        j = this.region_size[(((args.gi & 3) ~mod* 4) ~mod+ i) & 15]
+        if j == 0 {
+            i ~mod+= 1
+            continue
+        }
+        k = this.table_select[(((args.gi & 3) ~mod* 4) ~mod+ i) & 15] & 31
+        l = MP3_HUFF_DATA[(k ~mod* 2) & 63] as base.u32
+        linbits = MP3_HUFF_DATA[((k ~mod* 2) ~mod+ 1) & 63] as base.u32
+        if l == 0 {
+            k = 0
+            while k < (2 ~mod* (j & 1023)) {
+                this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = 0
+                s_index ~mod+= 1
+                k ~mod+= 1
+            }
+            i ~mod+= 1
+            continue
+        }
+        root = MP3_HUFF_ROOTS[(l ~mod- 1) & 31] as base.u32
+        while j > 0 {
+            j ~mod-= 1
+            if (this.pos ~mod- args.end_pos2) < 0x8000_0000 {
+                break
+            }
+            y = this.get_vlc!(root: root)
+            if y == 0 {
+                this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = 0
+                this.hybrid[(h ~mod+ ((s_index ~mod+ 1) & 1023)) & 2047] = 0
+                s_index ~mod+= 2
+                continue
+            }
+            exponent = this.exponents[s_index & 1023]
+            x = y >> 5
+            if (y & 16) <> 0 {
+                y = y & 15
+                v = this.line!(x: x, exponent16: exponent, linbits: linbits)
+                this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = v
+                v = this.line!(x: y, exponent16: exponent, linbits: linbits)
+                this.hybrid[(h ~mod+ ((s_index ~mod+ 1) & 1023)) & 2047] = v
+            } else {
+                y = y & 15
+                x ~mod+= y
+                v = this.line!(x: x, exponent16: exponent, linbits: linbits)
+                if y <> 0 {
+                    this.hybrid[(h ~mod+ ((s_index ~mod+ 1) & 1023)) & 2047] = v
+                    this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = 0
+                } else {
+                    this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = v
+                    this.hybrid[(h ~mod+ ((s_index ~mod+ 1) & 1023)) & 2047] = 0
+                }
+            }
+            s_index ~mod+= 2
+        }
+        i ~mod+= 1
+    }
+
+    // Count1 quadruples.
+    root = MP3_HUFF_ROOTS[(15 ~mod+ (this.count1table_select[args.gi & 3] & 1)) & 31] as base.u32
+    while s_index <= 572 {
+        pos = this.pos
+        if (pos ~mod- args.end_pos2) < 0x8000_0000 {
+            if (pos <> args.end_pos2) and (last_pos <> 0) {
+                s_index ~mod-= 4
+                this.pos = last_pos
+            }
+            break
+        }
+        last_pos = pos
+        code = this.get_vlc!(root: root)
+        code = code & 15
+        this.hybrid[(h ~mod+ (s_index & 1023)) & 2047] = 0
+        this.hybrid[(h ~mod+ ((s_index ~mod+ 1) & 1023)) & 2047] = 0
+        this.hybrid[(h ~mod+ ((s_index ~mod+ 2) & 1023)) & 2047] = 0
+        this.hybrid[(h ~mod+ ((s_index ~mod+ 3) & 1023)) & 2047] = 0
+        while code <> 0,
+                inv code <= 15,
+        {
+            idx = 0
+            if code < 2 {
+                idx = 3
+            } else if code < 4 {
+                idx = 2
+            } else if code < 8 {
+                idx = 1
+            }
+            p = s_index ~mod+ idx
+            code = code ^ ((8 as base.u32) >> (idx & 3))
+            v = 1
+            if this.ffmpeg_rounding {
+                v = MP3_EXPVAL[((((this.exponents[p & 1023] ~mod+ 496) & 511) ~mod* 16) ~mod+ 1) & 8191]
+            }
+            x = this.get_bits!(n: 1)
+            if x <> 0 {
+                v = this.neg(a: v)
+            }
+            this.hybrid[(h ~mod+ (p & 1023)) & 2047] = v
+        }
+        s_index ~mod+= 4
+    }
+    while s_index < 576 {
+        this.hybrid[(h ~mod+ s_index) & 2047] = 0
+        s_index ~mod+= 1
+    }
+    this.pos = args.end_pos2
+}

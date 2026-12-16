@@ -1,0 +1,652 @@
+// Regular fixed-point SILK loss prediction. Based on libopus 1.6.1
+// silk/PLC.c, silk/bwexpander.c and silk/sum_sqr_shift.c.
+// Copyright (c) 2006-2011, Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK loss predictor input"
+
+pub struct silk_plc?(
+        rate        : base.u32[..= 16],
+        order       : base.u32[..= 16],
+        subframes   : base.u32[..= 4],
+        sublength   : base.u32[..= 80],
+        losses      : base.u32,
+        voiced      : base.bool,
+        pitch_q8    : base.u32[..= 73728],
+        pitch_gain  : base.i32,
+        ltpscale    : base.u32[..= 32767],
+        random_q14  : base.i32,
+        seed        : base.u32,
+        gains       : array[2] base.u32[..= 0x7FFF_FFFF],
+        lpc         : array[16] base.i32,
+        scaled_exc  : array[160] base.i32[-32768 ..= 32767],
+        glued_loss  : base.bool,
+        glue_energy : base.u32,
+        glue_shift  : base.u32[..= 31],
+) + (
+        math       : silk_fixed_math,
+        stability  : silk_lpc,
+        excitation : array[320] base.i32,
+        signal     : array[640] base.i32,
+)
+
+// Save the parameters of one successfully decoded 10 or 20 ms frame.
+// The excitation is packed little-endian Q14. The gains and LPC are the
+// reconstructed values. Lags and taps may be null for nonvoiced frames.
+pub func silk_plc.accept_good!(excitation: roslice base.u8, lpc: nptr array[16] base.i32,
+        gains: nptr array[4] base.u32, lags: nptr array[4] base.u32, taps: nptr array[20] base.i32,
+        rate_khz: base.u32, subframes: base.u32, scale_q14: base.u32, voiced: base.bool) base.status {
+    var rate      : base.u32[..= 16]
+    var subframes : base.u32[..= 4]
+    var order     : base.u32[..= 16]
+    var length    : base.u32[..= 320]
+    var i         : base.u32
+    var input     : roslice base.u8
+    var value     : base.i32
+    var gain0     : base.u32
+    var gain1     : base.u32
+    var j         : base.u32[..= 4]
+    var lag       : base.u32
+    var candidate : base.u32
+    var last      : base.u32[..= 3]
+    var k         : base.u32
+    var offset    : base.u32[..= 15]
+    var gain      : base.u32[..= 0x7FFF_FFFF]
+    var sum       : base.i32
+    var scale     : base.i32
+
+    if ((args.rate_khz <> 8) and (args.rate_khz <> 12) and (args.rate_khz <> 16)) or
+            ((args.subframes <> 2) and (args.subframes <> 4)) or
+            (args.lpc == nullptr) or (args.gains == nullptr) or (args.scale_q14 > 32767) {
+        return "#invalid SILK loss predictor input"
+    }
+    rate = args.rate_khz.min(no_more_than: 16)
+    subframes = args.subframes.min(no_more_than: 4)
+    length = 5 * rate * subframes
+    if args.excitation.length() <> ((length as base.u64) * 4) {
+        return "#invalid SILK loss predictor input"
+    }
+    last = subframes ~sat- 1
+    gain0 = args.gains[last ~sat- 1]
+    gain1 = args.gains[last]
+    if (gain0 == 0) or (gain0 > 0x7FFF_FFFF) or (gain1 == 0) or (gain1 > 0x7FFF_FFFF) {
+        return "#invalid SILK loss predictor input"
+    }
+    this.set_rate!(rate: rate, length: length)
+    order = this.order
+    this.subframes = subframes
+    this.sublength = 5 * rate
+    this.gains[0] = gain0.min(no_more_than: 0x7FFF_FFFF)
+    this.gains[1] = gain1.min(no_more_than: 0x7FFF_FFFF)
+    this.ltpscale = args.scale_q14.min(no_more_than: 32767)
+    this.losses = 0
+    this.voiced = args.voiced
+    input = args.excitation
+    while (i < length) and (i < 320) and (input.length() >= 4) {
+        this.excitation[i] = this.math.signed_i32(bits: input.peek_u32le())
+        input = input[4 ..]
+        i += 1
+    }
+    i = 0
+    while (i < order) and (i < 16) {
+        if args.lpc == nullptr {
+            return "#invalid SILK loss predictor input"
+        }
+        value = args.lpc[i]
+        if (value < -32768) or (value > (32767 as base.i32)) {
+            return "#invalid SILK loss predictor input"
+        }
+        this.lpc[i] = value
+        i += 1
+    }
+    this.pitch_gain = 0
+    if not this.voiced {
+        this.pitch_q8 = (18 * rate) << 8
+        return ok
+    }
+    if (args.lags == nullptr) or (args.taps == nullptr) {
+        return "#invalid SILK loss predictor input"
+    }
+    lag = args.lags[last]
+    while (j < subframes) and (j < 4) and ((j * 5 * rate) < lag),
+            inv args.lags <> nullptr,
+            inv args.taps <> nullptr, {
+        offset = 5 * (last ~sat- j)
+        candidate = args.lags[last ~sat- j]
+        j += 1
+        k = 0
+        sum = 0
+        while k < 5,
+                inv args.lags <> nullptr,
+                inv args.taps <> nullptr, {
+            value = args.taps[offset + k]
+            sum = this.math.wrap_i32(value: (sum as base.i64) + (value as base.i64))
+            k += 1
+        }
+        // gain is non-negative, so sum > gain implies a positive sum; the
+        // -1 test states that for the checker without a u-suffixed literal.
+        if (sum > -1) and (sum > (gain as base.i32)) {
+            if (candidate < (2 * rate)) or (candidate > (18 * rate)) or (candidate > 288) {
+                return "#invalid SILK loss predictor input"
+            }
+            this.pitch_q8 = candidate << 8
+            gain = sum as base.u32
+        }
+    }
+    if gain < 11469 {
+        sum = gain as base.i32
+        scale = (11_744256 / gain.max(no_less_than: 1)) as base.i32
+        this.pitch_gain = this.multiply(value: this.signed16(value: sum), coeff: this.signed16(value: scale), shift: 10)
+    } else if gain > 15565 {
+        scale = (255_016960 / gain) as base.i32
+        this.pitch_gain = this.multiply(value: this.signed16(value: gain as base.i32), coeff: this.signed16(value: scale), shift: 14)
+    } else {
+        this.pitch_gain = gain as base.i32
+    }
+    return ok
+}
+
+// On a coded-rate change the reference resets the pitch and gains but
+// retains the excitation, loss count and random state. First-frame
+// handling in the caller clears the short-term filter for concealment.
+pri func silk_plc.set_rate!(rate: base.u32[..= 16], length: base.u32[..= 320]) {
+    var i : base.u32
+    if this.rate == args.rate {
+        return nothing
+    }
+    if this.rate == 0 {
+        while i < 320 {
+            this.excitation[i] = 0
+            i += 1
+        }
+    }
+    this.rate = args.rate
+    this.order = 10
+    if this.rate == 16 {
+        this.order = 16
+    }
+    this.pitch_q8 = args.length << 7
+    this.gains[0] = 65536
+    this.gains[1] = 65536
+    this.subframes = 2
+    this.sublength = 20
+    this.voiced = false
+}
+
+pri func silk_plc.clear_lpc!() {
+    var i : base.u32
+    while i < 16 {
+        this.lpc[i] = 0
+        i += 1
+    }
+}
+
+pri func silk_plc.signed16(value: base.i32) base.i32[-32768 ..= 32767] {
+    var bits : base.u32[..= 65535]
+    bits = ((((args.value as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 65535) as base.u32
+    if bits >= 32768 {
+        return (bits as base.i32) - (65536 as base.i32)
+    }
+    return bits as base.i32
+}
+
+pri func silk_plc.multiply(value: base.i32, coeff: base.i32, shift: base.u32[1 ..= 32]) base.i32 {
+    return this.math.wrap_i32(value: this.math.floor_shift(
+            value: (args.value as base.i64) * (args.coeff as base.i64), shift: args.shift))
+}
+
+pri func silk_plc.saturate16(value: base.i64) base.i32[-32768 ..= 32767] {
+    if args.value < -32768 {
+        return -32768
+    }
+    if args.value > 32767 {
+        return 32767
+    }
+    return args.value as base.i32
+}
+
+pri func silk_plc.clz(value: base.u32) base.u32[..= 32] {
+    var word  : base.u32
+    var zeros : base.u32[..= 32]
+    word = args.value
+    while (word < 0x8000_0000) and (zeros < 32) {
+        word ~mod<<= 1
+        zeros += 1
+    }
+    return zeros
+}
+
+pri func silk_plc.energy_at(start: base.u32[..= 80], count: base.u32[..= 80], shift: base.u32[..= 31]) base.u32 {
+    var pos    : base.u32
+    var i      : base.u32
+    var first  : base.i64
+    var second : base.i64
+    var pair   : base.u32
+    var sum    : base.u32
+    while (i < args.count) and (i < 80) {
+        pos = args.start + i
+        if pos >= 159 {
+            break
+        }
+        first = this.scaled_exc[pos] as base.i64
+        second = this.scaled_exc[pos + 1] as base.i64
+        pair = (((((first * first) + (second * second)) + (0x1_0000_0000 as base.i64)) as base.u64) &
+                0xFFFF_FFFF) as base.u32
+        sum ~mod+= pair >> args.shift
+        i += 2
+    }
+    return sum
+}
+
+pri func silk_plc.random_offset!(length: base.u32[..= 80], subframes: base.u32[..= 4]) base.u32[..= 192] {
+    var i        : base.u32
+    var start    : base.u32[..= 320]
+    var length   : base.u32[..= 160]
+    var subframe : base.u32[..= 1]
+    var value    : base.i32
+    var gain_q10 : base.i32
+    var first    : base.u32
+    var second   : base.u32
+    var shift    : base.u32[..= 31]
+    var shift0   : base.u32[..= 31]
+    var shift1   : base.u32[..= 31]
+    var narrowed : base.u32
+    var past     : base.u32[..= 4]
+    length = 2 * args.length
+    start = (args.subframes ~sat- 2) * args.length
+    while (i < length) and (i < 160) {
+        if (start + i) >= 320 {
+            break
+        }
+        subframe = 0
+        if i >= args.length {
+            subframe = 1
+        }
+        gain_q10 = (this.gains[subframe] >> 6) as base.i32
+        value = this.multiply(value: this.excitation[start + i], coeff: gain_q10, shift: 16)
+        this.scaled_exc[i] = this.saturate16(value: this.math.floor_shift(value: value as base.i64, shift: 8))
+        i += 1
+    }
+    shift = 31 ~sat- this.clz(value: args.length)
+    first = this.energy_at(start: 0, count: args.length, shift: shift) ~mod+ args.length
+    second = this.energy_at(start: args.length, count: args.length, shift: shift) ~mod+ args.length
+    narrowed = (shift + 3) ~sat- this.clz(value: first)
+    shift0 = narrowed.min(no_more_than: 31)
+    narrowed = (shift + 3) ~sat- this.clz(value: second)
+    shift1 = narrowed.min(no_more_than: 31)
+    first = this.energy_at(start: 0, count: args.length, shift: shift0)
+    second = this.energy_at(start: args.length, count: args.length, shift: shift1)
+    past = this.subframes
+    if (first >> shift1) < (second >> shift0) {
+        past ~sat-= 1
+    }
+    start = ((past * this.sublength) ~sat- 128)
+    return start.min(no_more_than: 192)
+}
+
+pri func silk_plc.inverse_gain(gain: base.u32[..= 0x7FFF_FFFF]) base.i32 {
+    var normalized : base.u32[..= 0x7FFF_FFFF]
+    var headroom   : base.u32[..= 30]
+    var shift      : base.i32
+    var magnitude  : base.u32
+    var reciprocal : base.i32
+
+    if args.gain == 0 {
+        return 0
+    }
+    normalized = args.gain
+    while (normalized < 0x4000_0000) and (headroom < 30) {
+        normalized <<= 1
+        headroom += 1
+    }
+    reciprocal = this.math.normalized_reciprocal(normalized: normalized)
+    shift = (15 as base.i32) - (headroom as base.i32)
+    if shift <= -1 {
+        magnitude = (-(shift as base.i64)) as base.u32
+        reciprocal = this.math.left_shift_saturate_i32(value: reciprocal, shift: magnitude.max(no_less_than: 1).min(no_more_than: 31))
+    } else if shift > (0 as base.i32) {
+        magnitude = shift as base.u32
+        reciprocal = this.math.wrap_i32(value: this.math.floor_shift(value: reciprocal as base.i64,
+                shift: magnitude.max(no_less_than: 1).min(no_more_than: 32)))
+    }
+    if reciprocal > (0x3FFF_FFFF as base.i32) {
+        return 0x3FFF_FFFF
+    }
+    return reciprocal
+}
+
+pri func silk_plc.whiten!(pcm: nptr array[640] base.i32[-32768 ..= 32767], from: base.u32[..= 320], end: base.u32[..= 320]) {
+    var pos        : base.u32[..= 320]
+    var j          : base.u32
+    var index      : base.u32
+    var inverse    : base.i32
+    var prediction : base.i32
+    var residual   : base.i32
+
+    if args.pcm == nullptr {
+        return nothing
+    }
+    inverse = this.inverse_gain(gain: this.gains[1])
+    pos = args.from
+    while (pos < args.end) and (pos < 320),
+            inv args.pcm <> nullptr, {
+        prediction = 0
+        j = 0
+        while (j < this.order) and (j < 16),
+                inv args.pcm <> nullptr, {
+            index = (pos ~sat- j) ~sat- 1
+            if index >= 640 {
+                return nothing
+            }
+            prediction = this.math.wrap_i32(value: (prediction as base.i64) +
+                    ((args.pcm[index] as base.i64) * (this.lpc[j] as base.i64)))
+            j += 1
+        }
+        if pos >= 320 {
+            return nothing
+        }
+        residual = this.math.wrap_i32(value: ((args.pcm[pos] as base.i64) * 4096) - (prediction as base.i64))
+        residual = this.saturate16(value: this.math.round_shift(value: residual as base.i64, shift: 12))
+        this.signal[pos] = this.multiply(value: inverse, coeff: residual, shift: 16)
+        pos += 1
+    }
+}
+
+// Synthesize a lost 10 or 20 ms frame at the last received coded rate. The
+// predictor takes the channel's first 20 ms of raw PCM history and updates
+// its first 16 elements of Q14 LPC history. Append the resulting raw PCM to
+// the channel history before mixing any comfort noise or transition gain.
+pub func silk_plc.conceal!(dst: slice base.u8, pcm_history: nptr array[640] base.i32[-32768 ..= 32767],
+        lpc_history: nptr array[96] base.i32, subframes: base.u32) base.status {
+    var count      : base.u32[..= 4]
+    var sublength  : base.u32[..= 80]
+    var samples    : base.u32[..= 320]
+    var memory     : base.u32[..= 320]
+    var offset     : base.u32[..= 192]
+    var harmonic   : base.i32
+    var random     : base.i32
+    var gain       : base.i32
+    var scale      : base.i32
+    var invgain    : base.u32
+    var lag        : base.u32[..= 288]
+    var position   : base.u32[..= 640]
+    var candidate  : base.u32
+    var index      : base.u32
+    var j          : base.u32
+    var i          : base.u32
+    var k          : base.u32
+    var term       : base.i32
+    var prediction : base.i32
+    var sample     : base.i32
+    var word       : slice base.u8
+    var dst        : slice base.u8
+
+    if (this.rate == 0) or (this.gains[1] == 0) or (args.pcm_history == nullptr) or (args.lpc_history == nullptr) or
+            ((args.subframes <> 2) and (args.subframes <> 4)) {
+        return "#invalid SILK loss predictor input"
+    }
+    count = args.subframes.min(no_more_than: 4)
+    sublength = 5 * this.rate
+    samples = sublength * count
+    memory = 20 * this.rate
+    if args.dst.length() < (2 * (samples as base.u64)) {
+        return "#invalid SILK loss predictor input"
+    }
+    offset = this.random_offset!(length: sublength, subframes: count)
+    this.expand_lpc!()
+    harmonic = 31130
+    random = 29491
+    if this.voiced {
+        random = 26214
+    }
+    scale = this.random_q14
+    if this.losses == 0 {
+        harmonic = 32440
+        scale = 16384
+        if this.voiced {
+            random = 31130
+            scale = this.math.wrap_i32(value: (16384 as base.i64) - (this.pitch_gain as base.i64))
+            if scale < (3277 as base.i32) {
+                scale = 3277
+            }
+            scale = this.multiply(value: this.signed16(value: scale), coeff: this.ltpscale as base.i32, shift: 14)
+        } else {
+            random = 32440
+            invgain = this.stability.check_stability!()
+            invgain = invgain.min(no_more_than: 134_217728).max(no_less_than: 4_194304)
+            term = this.multiply(value: (invgain << 3) as base.i32, coeff: random, shift: 16)
+            random = this.math.wrap_i32(value: this.math.floor_shift(value: term as base.i64, shift: 14))
+        }
+    }
+    lag = (this.pitch_q8 + 128) >> 8
+    if (lag < 2) or (memory < (lag + this.order + 2)) {
+        return "#invalid SILK loss predictor input"
+    }
+    if this.pitch_gain <> 0 {
+        this.whiten!(pcm: args.pcm_history, from: memory ~sat- (lag + 2), end: memory)
+    }
+    position = memory
+    while k < count {
+        i = 0
+        while (i < sublength) and (i < 80) {
+            index = position ~sat- lag
+            if (index >= 640) or (position >= 640) {
+                return "#invalid SILK loss predictor input"
+            }
+            prediction = 2
+            if this.pitch_gain <> 0 {
+                term = this.multiply(value: this.signal[index], coeff: this.pitch_gain, shift: 16)
+                prediction = this.math.wrap_i32(value: (prediction as base.i64) + (term as base.i64))
+            }
+            this.seed = (this.seed ~mod* 196_314165) ~mod+ 907_633515
+            index = offset + (this.seed >> 25)
+            term = this.multiply(value: this.excitation[index], coeff: scale, shift: 16)
+            this.signal[position] = this.math.wrap_i32(value: ((prediction as base.i64) + (term as base.i64)) * 4)
+            position ~sat+= 1
+            i += 1
+        }
+        this.pitch_gain = this.multiply(value: this.pitch_gain, coeff: harmonic, shift: 15)
+        scale = this.multiply(value: scale, coeff: random, shift: 15)
+        candidate = this.pitch_q8 + ((this.pitch_q8 * 655) >> 16)
+        candidate = candidate.min(no_more_than: (18 * this.rate) << 8)
+        this.pitch_q8 = candidate.min(no_more_than: 73728)
+        lag = (this.pitch_q8 + 128) >> 8
+        k ~sat+= 1
+    }
+    this.random_q14 = scale
+    this.losses ~sat+= 1
+
+    i = 0
+    while i < 16 {
+        if args.lpc_history == nullptr {
+            return "#invalid SILK loss predictor input"
+        }
+        this.signal[(memory ~sat- 16) + i] = args.lpc_history[i]
+        i += 1
+    }
+    gain = (this.gains[1] >> 6) as base.i32
+    dst = args.dst
+    i = 0
+    while (i < samples) and (i < 320) {
+        position = memory + i
+        prediction = (this.order >> 1) as base.i32
+        j = 0
+        while (j < this.order) and (j < 16) {
+            index = (position ~sat- j) ~sat- 1
+            if index >= 640 {
+                return "#invalid SILK loss predictor input"
+            }
+            term = this.multiply(value: this.signal[index], coeff: this.lpc[j], shift: 16)
+            prediction = this.math.wrap_i32(value: (prediction as base.i64) + (term as base.i64))
+            j += 1
+        }
+        if (position >= 640) or (dst.length() < 2) {
+            return "#invalid SILK loss predictor input"
+        }
+        prediction = this.math.left_shift_saturate_i32(value: prediction, shift: 4)
+        sample = this.math.saturate_i32(value: (this.signal[position] as base.i64) + (prediction as base.i64))
+        this.signal[position] = sample
+        sample = this.multiply(value: sample, coeff: gain, shift: 16)
+        sample = this.saturate16(value: this.math.round_shift(value: sample as base.i64, shift: 8))
+        word = dst[.. 2]
+        word.poke_u16le!(a: ((((sample as base.i64) + (65536 as base.i64)) as base.u64) & 65535) as base.u16)
+        dst = dst[2 ..]
+        i ~sat+= 1
+    }
+    i = 0
+    position = (memory + samples) ~sat- 16
+    while i < 16 {
+        if ((position + i) >= 640) or (args.lpc_history == nullptr) {
+            return "#invalid SILK loss predictor input"
+        }
+        args.lpc_history[i] = this.signal[position + i]
+        i += 1
+    }
+    return ok
+}
+
+pub func silk_plc.random_scale_q14() base.i32 {
+    return this.random_q14
+}
+
+pub func silk_plc.previous_gain_q16() base.u32 {
+    return this.gains[1]
+}
+
+pub func silk_plc.loss_count() base.u32 {
+    return this.losses
+}
+
+pri func silk_plc.pcm_energy(pcm: roslice base.u8, shift: base.u32[..= 31]) base.u32 {
+    var src    : roslice base.u8
+    var word   : base.u32
+    var first  : base.i64
+    var second : base.i64
+    var pair   : base.u32
+    var sum    : base.u32
+    src = args.pcm
+    while src.length() >= 4 {
+        word = src.peek_u32le()
+        first = this.signed16(value: (word & 65535) as base.i32) as base.i64
+        second = this.signed16(value: (word >> 16) as base.i32) as base.i64
+        pair = (((((first * first) + (second * second)) + (0x1_0000_0000 as base.i64)) as base.u64) &
+                0xFFFF_FFFF) as base.u32
+        sum ~mod+= pair >> args.shift
+        src = src[4 ..]
+    }
+    return sum
+}
+
+pri func silk_plc.sqrt_approx(value: base.u32) base.u32 {
+    var zeros : base.u32[..= 32]
+    var frac  : base.u32[..= 127]
+    var y     : base.u32[..= 46214]
+    var norm  : base.u32
+    if (args.value == 0) or (args.value > 0x7FFF_FFFF) {
+        return 0
+    }
+    zeros = this.clz(value: args.value)
+    if zeros >= 32 {
+        return 0
+    }
+    norm = args.value ~mod<< zeros
+    frac = (norm >> 24) & 127
+    y = 46214
+    if (zeros & 1) <> 0 {
+        y = 32768
+    }
+    y >>= zeros >> 1
+    return y + (((y * frac) * 213) >> 16)
+}
+
+// Remember the final concealed waveform energy and smooth the first good
+// frame. Call after any comfort-noise mix, with a complete coded-rate frame.
+// The predictor and LPC history always retain the original signal.
+pub func silk_plc.glue!(pcm: slice base.u8, concealed: base.bool) base.status {
+    var length   : base.u32[..= 320]
+    var shift    : base.u32[..= 31]
+    var energy   : base.u32
+    var previous : base.u32
+    var headroom : base.u32[..= 31]
+    var frac     : base.u32
+    var gain     : base.u32
+    var slope    : base.u32
+    var sample   : base.i32
+    var pcm      : slice base.u8
+    var word     : slice base.u8
+
+    if (args.pcm.length() == 0) or (args.pcm.length() > 640) or ((args.pcm.length() & 3) <> 0) {
+        return "#invalid SILK loss predictor input"
+    }
+    if not (args.concealed or this.glued_loss) {
+        return ok
+    }
+    length = (args.pcm.length() >> 1) as base.u32
+    shift = 31 ~sat- this.clz(value: length)
+    energy = this.pcm_energy(pcm: args.pcm, shift: shift) ~mod+ length
+    gain = (shift + 3) ~sat- this.clz(value: energy)
+    shift = gain.min(no_more_than: 31)
+    energy = this.pcm_energy(pcm: args.pcm, shift: shift)
+    if args.concealed {
+        this.glued_loss = true
+        this.glue_energy = energy
+        this.glue_shift = shift
+        return ok
+    }
+    this.glued_loss = false
+    previous = this.glue_energy
+    if shift > this.glue_shift {
+        previous >>= shift ~sat- this.glue_shift
+    } else {
+        energy >>= this.glue_shift ~sat- shift
+    }
+    if energy <= previous {
+        return ok
+    }
+    gain = this.clz(value: previous) ~sat- 1
+    headroom = gain.min(no_more_than: 31)
+    previous ~mod<<= headroom
+    energy >>= 24 ~sat- headroom
+    frac = previous / energy.max(no_less_than: 1)
+    gain = this.sqrt_approx(value: frac) ~mod<< 4
+    if length == 0 {
+        return "#invalid SILK loss predictor input"
+    }
+    slope = ((65536 ~sat- gain) / length) << 2
+    pcm = args.pcm
+    while (pcm.length() >= 2) and (gain <= 65536) {
+        sample = this.signed16(value: pcm.peek_u16le() as base.i32)
+        sample = this.multiply(value: gain as base.i32, coeff: sample, shift: 16)
+        word = pcm[.. 2]
+        word.poke_u16le!(a: ((((sample as base.i64) + (0x1_0000_0000 as base.i64)) as base.u64) & 65535) as base.u16)
+        gain ~mod+= slope
+        pcm = pcm[2 ..]
+    }
+    return ok
+}
+
+pri func silk_plc.expand_lpc!() {
+    var i : base.u32
+    this.bandwidth_expand!(coefficients: this.lpc[..] as ptr array[16] base.i32, order: this.order, initial: 64881)
+    this.stability.order = this.order
+    while (i < this.order) and (i < 16) {
+        this.stability.coefficients[i] = this.saturate16(value: this.lpc[i] as base.i64)
+        i += 1
+    }
+}
+
+pri func silk_plc.bandwidth_expand!(coefficients: ptr array[16] base.i32, order: base.u32[..= 16],
+        initial: base.u32[..= 65536]) {
+    var i     : base.u32
+    var chirp : base.i32
+    var decay : base.i64[-65536 ..= 0]
+    var item  : base.i64
+    chirp = args.initial as base.i32
+    decay = (args.initial as base.i64) - (65536 as base.i64)
+    while (i < args.order) and (i < 16) {
+        item = this.math.round_shift(value: (chirp as base.i64) * (args.coefficients[i] as base.i64), shift: 16)
+        args.coefficients[i] = this.saturate16(value: item)
+        item = this.math.round_shift(value: decay * (chirp as base.i64), shift: 16)
+        chirp = this.math.wrap_i32(value: (chirp as base.i64) + item)
+        i += 1
+    }
+}

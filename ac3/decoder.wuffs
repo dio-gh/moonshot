@@ -1,0 +1,2647 @@
+// AC-3 and E-AC-3 decoding (ATSC A/52 and its Annex E) to Q24 PCM, matching
+// ac3_reference.py: FFmpeg's defaults (dynamic range compression applied at
+// scale 1, no dialogue normalisation, no heavy compression), FFmpeg's dither
+// generator and order, FFmpeg's channel order, and the exact window overlap
+// (see README.md for where that departs from FFmpeg). Enhanced coupling,
+// spectral extension, AHT and reduced sample rates are refused.
+//
+// A unit is FFmpeg's parser packet: an independent frame (or an AC-3 frame)
+// and the frames that follow it until the next such frame. Its first
+// dependent frame, when compatible, extends the channel layout.
+//
+// Coefficients before the dynamic range gain are Q58 words (|C| < 16, as
+// coupling coordinates are below 8 and invalid group codes reach 16/15 or
+// 4/3); the gain 2 dynrng = m 2^(v + 1) then gives Q54 transform input.
+
+pub status "#truncated AC-3 frame"
+pub status "#invalid AC-3 frame"
+pub status "#unsupported E-AC-3 feature"
+pub status "#AC-3 output buffer too short"
+pub status "#E-AC-3 substream"
+
+pub struct decoder?(
+        util          : base.utility,
+        // Bit reader over the current frame.
+        bit_pos       : base.u64,
+        bit_end       : base.u64,
+        overrun       : base.bool,
+
+        // The current frame's header.
+        bsid          : base.u32,
+        fscod : base.u32[..= 3],
+        sr_shift : base.u32[..= 3],
+        frame_size    : base.u32,
+        acmod : base.u32[..= 7],
+        lfeon : base.u32[..= 1],
+        nch : base.u32[..= 6],
+        fbw : base.u32[..= 5],
+        lfe_ch : base.u32[..= 6],
+        nblocks : base.u32[..= 6],
+        frame_type    : base.u32,
+        substream     : base.u32,
+        chanmap       : base.u32,
+        has_chanmap   : base.bool,
+        tmp           : base.u32,
+        rate          : base.u32,
+        eac3          : base.bool,
+
+        // Frame syntax flags.
+        snr_strategy  : base.u32,
+        blksw_syntax  : base.u32,
+        dither_syntax : base.u32,
+        ba_syntax     : base.u32,
+        fgain_syntax  : base.u32,
+        dba_syntax    : base.u32,
+        skip_syntax   : base.u32,
+        first_cpl_leak : base.u32,
+        phase_in_use  : base.u32,
+        num_cpl_bands : base.u32[..= 18],
+        num_remat : base.u32[..= 4],
+
+        // Bit allocation codes.
+        sdcycod       : base.u32,
+        fdcycod       : base.u32,
+        sgaincod      : base.u32,
+        dbpbcod       : base.u32,
+        floorcod      : base.u32,
+        cpl_fleak     : base.u32,
+        cpl_sleak     : base.u32,
+
+        // Dynamic range gains m 2^v, v + 9 stored.
+        dyn_m0        : base.u32,
+        dyn_m1        : base.u32,
+        dyn_v0        : base.u32,
+        dyn_v1        : base.u32,
+
+        // Grouped mantissas pending in the current block.
+        b1_count      : base.u32,
+        b1_codes      : base.u32,
+        b2_count      : base.u32,
+        b2_codes      : base.u32,
+        b4_count      : base.u32,
+        b4_code       : base.u32,
+
+        lfg_index     : base.u32,
+
+        // The last unit's output.
+        out_channels  : base.u32,
+        out_mask      : base.u64,
+        out_rate      : base.u32,
+        out_samples   : base.u32,
+        unit_off      : base.u64,
+        unit_len      : base.u64,
+) + (
+        wide          : wide_math,
+        transform     : block_transform,
+        allocator     : bit_allocator,
+        expdec        : exponent_decoder,
+        lfg           : array[64] base.u32,
+        block_switch  : array[8] base.u8,
+        dither_flag   : array[8] base.u8,
+        cpl_in_use    : array[8] base.u8,
+        cpl_strategy  : array[8] base.u8,
+        in_cpl        : array[8] base.u8,
+        first_cpl_coords : array[8] base.u8,
+        phase_flags   : array[32] base.u8,
+        cpl_coord_m   : array[256] base.u8,
+        cpl_coord_s   : array[256] base.u8,
+        cpl_bands     : array[32] base.u8,
+        cpl_band_size : array[32] base.u32,
+        remat_flags   : array[4] base.u8,
+        exp_strategy  : array[64] base.u8,
+        start_freq    : array[8] base.u32,
+        end_freq      : array[8] base.u32,
+        exp_groups    : array[8] base.u32,
+        csnr          : array[8] base.u32,
+        fsnr          : array[8] base.u32,
+        fgain         : array[8] base.u32,
+        dba           : array[256] base.u8,
+        dexps         : array[2048] base.u8,
+        bap           : array[2048] base.u8,
+        coef          : array[2048] base.u64,
+        // AHT: per channel, the hebap > 7 bins' gains, and every bin's six
+        // block values after the inverse DCT, Q58: [(ch * 256 + k) * 6 + blk].
+        uses_aht      : array[8] base.u8,
+        cur_blk       : base.u32,
+        gaq           : array[256] base.u8,
+        aht_x         : array[8] base.u64,
+        aht_pre       : array[16384] base.u64,
+        // Spectral extension. Per channel and band (ch * 32 + bnd): the
+        // blend factors sqrt(1 - nratio) and sqrt(3 nratio) at Q61, the
+        // coordinate mantissa and its exponent e + master (coordinate
+        // m 2^(2 - e - master)). spx_atten is the notch code plus one.
+        spx_in_use    : base.u32,
+        spx_dst_start : base.u32,
+        spx_src_start : base.u32,
+        spx_dst_end   : base.u32,
+        spx_nb        : base.u32,
+        uses_spx      : array[8] base.u8,
+        first_spx     : array[8] base.u8,
+        spx_atten     : array[8] base.u32,
+        spx_bands     : array[32] base.u8,
+        spx_band_size : array[32] base.u32,
+        spx_copy      : array[32] base.u32,
+        spx_wrap      : array[32] base.u8,
+        spx_sbl       : array[256] base.u64,
+        spx_nbl       : array[256] base.u64,
+        spx_m         : array[256] base.u8,
+        spx_ce        : array[256] base.u32,
+        spx_rms       : array[32] base.u64,
+        q_hi          : base.u64,
+        q_lo          : base.u64,
+        groups        : array[128] base.u8,
+        order         : array[16] base.u8,
+        locs          : array[64] base.u8,
+)
+
+// ---------------------------------------------------------------- state
+
+// Restores the initial state, as FFmpeg's flush does: zero overlap, fresh
+// dither generator.
+pub func decoder.flush!() {
+    var c : base.u32
+    var i : base.u32
+
+    while c < 8 {
+        this.first_spx[c] = 1
+        c += 1
+    }
+    this.spx_in_use = 0
+    this.transform.clear_delay!()
+    while i < 64 {
+        this.lfg[i & 63] = AC3_LFG_INIT[i]
+        this.exp_strategy[i & 63] = 0
+        i ~mod+= 1
+    }
+    this.lfg_index = 0
+    i = 0
+    while i < 8 {
+        this.block_switch[i & 7] = 0
+        this.dither_flag[i & 7] = 0
+        this.cpl_in_use[i & 7] = 0
+        this.cpl_strategy[i & 7] = 0
+        this.in_cpl[i & 7] = 0
+        this.first_cpl_coords[i & 7] = 1
+        this.start_freq[i & 7] = 0
+        this.end_freq[i & 7] = 0
+        this.exp_groups[i & 7] = 0
+        this.csnr[i & 7] = 0
+        this.fsnr[i & 7] = 0
+        this.fgain[i & 7] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 256 {
+        this.cpl_coord_m[i & 255] = 0
+        this.cpl_coord_s[i & 255] = 0
+        this.dba[i & 255] = 0
+        if (i & 31) == 0 {
+            this.dba[i & 255] = 2
+        }
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 32 {
+        this.phase_flags[i & 31] = 0
+        this.cpl_bands[i & 31] = AC3_DEFAULT_CPL_BANDS[i]
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 2048 {
+        this.dexps[i] = 0
+        this.bap[i] = 0
+        i ~mod+= 1
+    }
+    this.dyn_m0 = 32
+    this.dyn_m1 = 32
+    this.dyn_v0 = 4
+    this.dyn_v1 = 4
+    this.first_cpl_leak = 0
+    this.phase_in_use = 0
+    this.num_cpl_bands = 0
+    this.num_remat = 0
+    this.cpl_fleak = 0
+    this.cpl_sleak = 0
+}
+
+pri func decoder.lfg_get!() base.u32 {
+    var a : base.u32
+
+    a = this.lfg[(this.lfg_index ~mod- 24) & 63] ~mod+ this.lfg[(this.lfg_index ~mod- 55) & 63]
+    this.lfg[this.lfg_index & 63] = a
+    this.lfg_index ~mod+= 1
+    return a
+}
+
+// ---------------------------------------------------------------- bits
+
+pri func decoder.bits!(src: roslice base.u8, n: base.u32[..= 16]) base.u32 {
+    var v          : base.u32
+    var i          : base.u32
+    var byte_index : base.u64
+
+    if (this.bit_pos ~mod+ (args.n as base.u64)) > this.bit_end {
+        this.overrun = true
+        this.bit_pos = this.bit_end
+        return 0
+    }
+    while i < args.n {
+        byte_index = this.bit_pos >> 3
+        v = v ~mod<< 1
+        if byte_index < args.src.length() {
+            v |= ((args.src[byte_index] as base.u32) >> (7 - ((this.bit_pos & 7) as base.u32))) & 1
+        } else {
+            this.overrun = true
+        }
+        this.bit_pos ~mod+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+pri func decoder.skip!(n: base.u32) {
+    if (this.bit_pos ~mod+ (args.n as base.u64)) > this.bit_end {
+        this.overrun = true
+        this.bit_pos = this.bit_end
+        return nothing
+    }
+    this.bit_pos ~mod+= args.n as base.u64
+}
+
+// ---------------------------------------------------------------- units
+
+// The size of the syncframe at src[0 ..], or 0 when there is none. Sets
+// this.substream to 1 when the frame does not start a unit (an E-AC-3
+// dependent frame, reserved frame type or nonzero substream), else 0.
+pri func decoder.frame_at(src: roslice base.u8) base.u32 {
+    var bsid       : base.u32
+    var fscod      : base.u32
+    var frmsizecod : base.u32
+
+    if args.src.length() < 7 {
+        return 0
+    }
+    if (args.src[0] <> 0x0B) or (args.src[1] <> 0x77) {
+        return 0
+    }
+    bsid = (args.src[5] as base.u32) >> 3
+    if bsid <= 10 {
+        fscod = (args.src[4] as base.u32) >> 6
+        frmsizecod = (args.src[4] as base.u32) & 63
+        if (fscod == 3) or (frmsizecod > 37) {
+            return 0
+        }
+        return 2 * AC3_FRAME_WORDS[(frmsizecod * 3) + fscod]
+    } else if bsid <= 16 {
+        return ((((args.src[2] as base.u32) & 7) << 9) | ((args.src[3] as base.u32) << 1)) + 2
+    }
+    return 0
+}
+
+pri func decoder.frame_starts(src: roslice base.u8) base.bool {
+    var strmtyp : base.u32
+
+    if args.src.length() < 7 {
+        return false
+    }
+    if ((args.src[5] as base.u32) >> 3) <= 10 {
+        return true
+    }
+    strmtyp = (args.src[2] as base.u32) >> 6
+    return ((strmtyp == 0) or (strmtyp == 2)) and ((((args.src[2] as base.u32) >> 3) & 7) == 0)
+}
+
+// Finds the next unit in src, as FFmpeg's ac3 parser groups frames: after
+// unit_offset bytes that hold no syncframe come unit_length bytes. Without
+// eof, a unit is only complete once the frame after it is visible; when
+// more data is needed unit_length is 0 (and unit_offset bytes may be
+// dropped).
+pub func decoder.find_unit!(src: roslice base.u8, eof: base.bool) {
+    var pos  : base.u64
+    var end  : base.u64
+    var size : base.u32
+    var rest : roslice base.u8
+
+    this.unit_off = 0
+    this.unit_len = 0
+    while true {
+        if pos > args.src.length() {
+            this.unit_off = args.src.length()
+            return nothing
+        }
+        rest = args.src[pos ..]
+        if rest.length() < 7 {
+            this.unit_off = pos
+            if args.eof {
+                this.unit_off = args.src.length()
+            }
+            return nothing
+        }
+        size = this.frame_at(src: rest)
+        if size > 0 {
+            break
+        }
+        pos ~mod+= 1
+    }
+    this.unit_off = pos
+    end = pos ~mod+ (size as base.u64)
+    while true {
+        if end > args.src.length() {
+            if args.eof {
+                this.unit_len = args.src.length() ~mod- pos
+            }
+            return nothing
+        }
+        rest = args.src[end ..]
+        if rest.length() < 7 {
+            if args.eof {
+                this.unit_len = end ~mod- pos
+            }
+            return nothing
+        }
+        size = this.frame_at(src: rest)
+        if (size == 0) or this.frame_starts(src: rest) {
+            this.unit_len = end ~mod- pos
+            return nothing
+        }
+        end ~mod+= size as base.u64
+    }
+}
+
+pub func decoder.unit_offset() base.u64 {
+    return this.unit_off
+}
+
+pub func decoder.unit_length() base.u64 {
+    return this.unit_len
+}
+
+pub func decoder.channels() base.u32 {
+    return this.out_channels
+}
+
+pub func decoder.channel_mask() base.u64 {
+    return this.out_mask
+}
+
+pub func decoder.sample_rate() base.u32 {
+    return this.out_rate
+}
+
+// Samples per channel written by the last decode_unit (0 for a skipped unit).
+pub func decoder.samples() base.u32 {
+    return this.out_samples
+}
+
+// ---------------------------------------------------------------- headers
+
+// Parses the syncinfo and bit stream information at the start of src (FFmpeg's
+// ff_ac3_parse_header and ff_eac3_parse_header), leaving bit_pos after it.
+// Returns "#E-AC-3 substream" for a reserved frame type or a nonzero
+// substream, which FFmpeg reports as a frame type error.
+pri func decoder.parse_header!(src: roslice base.u8) base.status {
+    var v      : base.u32
+    var i      : base.u32
+    var n      : base.u32
+    var nprog  : base.u32
+    var layout : base.u64
+    var count  : base.u32
+
+    this.overrun = false
+    this.bit_pos = 0
+    this.bit_end = 64
+    this.has_chanmap = false
+    this.chanmap = 0
+    if args.src.length() < 6 {
+        return "#truncated AC-3 frame"
+    }
+    if (args.src[0] <> 0x0B) or (args.src[1] <> 0x77) {
+        return "#AC-3 frame sync error"
+    }
+    this.bsid = (args.src[5] as base.u32) >> 3
+    if this.bsid > 16 {
+        return "#invalid AC-3 bitstream id"
+    }
+    this.bit_end = 0xFFFF_FFFF
+    this.bit_pos = 16
+    this.nblocks = 6
+    this.substream = 0
+    if this.bsid <= 10 {
+        this.skip!(n: 16)
+        this.tmp = this.bits!(src: args.src, n: 2)
+        this.fscod = this.tmp & 3
+        if this.fscod == 3 {
+            return "#invalid AC-3 sample rate"
+        }
+        v = this.bits!(src: args.src, n: 6)
+        if v > 37 {
+            return "#invalid AC-3 frame size"
+        }
+        this.frame_size = 2 * AC3_FRAME_WORDS[(v * 3) + this.fscod.min(no_more_than: 2)]
+        this.skip!(n: 8)
+        this.tmp = this.bits!(src: args.src, n: 3)
+        this.acmod = this.tmp & 7
+        if this.acmod == 2 {
+            this.skip!(n: 2)
+        } else {
+            if ((this.acmod & 1) <> 0) and (this.acmod <> 1) {
+                this.skip!(n: 2)
+            }
+            if (this.acmod & 4) <> 0 {
+                this.skip!(n: 2)
+            }
+        }
+        this.tmp = this.bits!(src: args.src, n: 1)
+        this.lfeon = this.tmp & 1
+        this.sr_shift = 0
+        if this.bsid > 8 {
+            this.sr_shift = (this.bsid - 8) & 3
+        }
+        this.rate = AC3_SAMPLE_RATES[this.fscod & 3] >> (this.sr_shift & 3)
+        this.frame_type = 2
+        nprog = 1
+        if this.acmod == 0 {
+            nprog = 2
+        }
+        i = 0
+        while i < nprog {
+            this.skip!(n: 5)
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 8)
+            }
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 8)
+            }
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 7)
+            }
+            i ~mod+= 1
+        }
+        this.skip!(n: 2)
+        if this.bsid <> 6 {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 14)
+            }
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 14)
+            }
+        } else {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 14)
+            }
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 14)
+            }
+        }
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {
+            n = this.bits!(src: args.src, n: 6)
+            this.skip!(n: 8 ~mod* (n ~mod+ 1))
+        }
+    } else {
+        this.frame_type = this.bits!(src: args.src, n: 2)
+        if this.frame_type == 3 {
+            return "#E-AC-3 substream"
+        }
+        this.substream = this.bits!(src: args.src, n: 3)
+        this.tmp = this.bits!(src: args.src, n: 11)
+        this.frame_size = (this.tmp ~mod+ 1) ~mod<< 1
+        if this.frame_size < 7 {
+            return "#invalid AC-3 frame size"
+        }
+        this.tmp = this.bits!(src: args.src, n: 2)
+        this.fscod = this.tmp & 3
+        this.sr_shift = 0
+        if this.fscod == 3 {
+            v = this.bits!(src: args.src, n: 2)
+            if v == 3 {
+                return "#invalid AC-3 sample rate"
+            }
+            this.rate = AC3_SAMPLE_RATES[v & 3] / 2
+            this.sr_shift = 1
+        } else {
+            v = this.bits!(src: args.src, n: 2)
+            this.nblocks = EAC3_BLOCKS[v & 3]
+            this.rate = AC3_SAMPLE_RATES[this.fscod & 3]
+        }
+        this.tmp = this.bits!(src: args.src, n: 3)
+        this.acmod = this.tmp & 7
+        this.tmp = this.bits!(src: args.src, n: 1)
+        this.lfeon = this.tmp & 1
+        if this.substream <> 0 {
+            return "#E-AC-3 substream"
+        }
+        this.skip!(n: 5)
+        nprog = 1
+        if this.acmod == 0 {
+            nprog = 2
+        }
+        i = 0
+        while i < nprog {
+            this.skip!(n: 5)
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 8)
+            }
+            i ~mod+= 1
+        }
+        if this.frame_type == 1 {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.chanmap = this.bits!(src: args.src, n: 16)
+                layout = 0
+                i = 0
+                while i < 16 {
+                    if (this.chanmap & ((0x8000 as base.u32) >> i)) <> 0 {
+                        layout |= EAC3_CHANMAP_LOCATIONS[i]
+                    }
+                    i ~mod+= 1
+                }
+                count = 0
+                while layout <> 0 {
+                    count ~mod+= 1
+                    layout &= layout ~mod- 1
+                }
+                if count > 16 {
+                    return "#too many E-AC-3 channels"
+                }
+                this.has_chanmap = true
+            }
+        }
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {  // mixmdate
+            if this.acmod > 2 {
+                this.skip!(n: 2)
+                if (this.acmod & 1) <> 0 {
+                    this.skip!(n: 6)
+                }
+                if (this.acmod & 4) <> 0 {
+                    this.skip!(n: 6)
+                }
+            }
+            if this.lfeon <> 0 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                if this.tmp <> 0 {
+                    this.skip!(n: 5)
+                }
+            }
+            if this.frame_type == 0 {
+                i = 0
+                while i < nprog {
+                    this.tmp = this.bits!(src: args.src, n: 1)
+                    if this.tmp <> 0 {
+                        this.skip!(n: 6)
+                    }
+                    i ~mod+= 1
+                }
+                this.tmp = this.bits!(src: args.src, n: 1)
+                if this.tmp <> 0 {
+                    this.skip!(n: 6)
+                }
+                v = this.bits!(src: args.src, n: 2)
+                if v == 1 {
+                    this.skip!(n: 5)
+                } else if v == 2 {
+                    this.skip!(n: 12)
+                } else if v == 3 {
+                    n = this.bits!(src: args.src, n: 5)
+                    this.skip!(n: (n ~mod+ 2) ~mod<< 3)
+                }
+                if this.acmod < 2 {
+                    i = 0
+                    while i < nprog {
+                        this.tmp = this.bits!(src: args.src, n: 1)
+                        if this.tmp <> 0 {
+                            this.skip!(n: 14)
+                        }
+                        i ~mod+= 1
+                    }
+                }
+                this.tmp = this.bits!(src: args.src, n: 1)
+                if this.tmp <> 0 {
+                    i = 0
+                    while i < this.nblocks {
+                        this.tmp = 1
+                        if this.nblocks <> 1 {
+                            this.tmp = this.bits!(src: args.src, n: 1)
+                        }
+                        if this.tmp <> 0 {
+                            this.skip!(n: 5)
+                        }
+                        i ~mod+= 1
+                    }
+                }
+            }
+        }
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {  // infomdate
+            this.skip!(n: 5)
+            if this.acmod == 2 {
+                this.skip!(n: 4)
+            }
+            if this.acmod >= 6 {
+                this.skip!(n: 2)
+            }
+            i = 0
+            while i < nprog {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                if this.tmp <> 0 {
+                    this.skip!(n: 8)
+                }
+                i ~mod+= 1
+            }
+            if this.fscod <> 3 {
+                this.skip!(n: 1)
+            }
+        }
+        if (this.frame_type == 0) and (this.nblocks <> 6) {
+            this.skip!(n: 1)
+        }
+        if this.frame_type == 2 {
+            this.tmp = 1
+            if this.nblocks <> 6 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+            }
+            if this.tmp <> 0 {
+                this.skip!(n: 6)
+            }
+        }
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {  // addbsie, as FFmpeg reads it
+            n = this.bits!(src: args.src, n: 6)
+            i = 0
+            while i <= n {
+                if i == 0 {
+                    this.skip!(n: 7)
+                    this.tmp = this.bits!(src: args.src, n: 1)
+                    if this.tmp <> 0 {
+                        this.skip!(n: 8)
+                        i ~mod+= 1
+                    }
+                } else {
+                    this.skip!(n: 8)
+                }
+                i ~mod+= 1
+            }
+        }
+    }
+    this.fbw = AC3_FBW_CHANNELS[this.acmod & 7]
+    this.nch = this.fbw + this.lfeon
+    this.lfe_ch = this.fbw + 1
+    if this.overrun {
+        return "#truncated AC-3 frame"
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------- frames
+
+// FFmpeg's parse_frame_header state updates after the header.
+pri func decoder.setup_frame!() base.status {
+    var lfe : base.u32
+    var i   : base.u32
+
+    while i < 8 {
+        this.uses_aht[i] = 0
+        i += 1
+    }
+    lfe = this.lfe_ch & 7
+    if this.lfeon <> 0 {
+        this.start_freq[lfe & 7] = 0
+        this.end_freq[lfe & 7] = 7
+        this.exp_groups[lfe & 7] = 2
+        this.in_cpl[lfe & 7] = 0
+    }
+    if this.bsid <= 10 {
+        this.eac3 = false
+        this.snr_strategy = 2
+        this.blksw_syntax = 1
+        this.dither_syntax = 1
+        this.ba_syntax = 1
+        this.fgain_syntax = 0
+        this.first_cpl_leak = 0
+        this.dba_syntax = 1
+        this.skip_syntax = 1
+    } else {
+        this.eac3 = true
+        if this.fscod == 3 {
+            return "#unsupported E-AC-3 feature"
+        }
+    }
+    return ok
+}
+
+// ff_eac3_parse_header after the bit stream information: the audio frame.
+pri func decoder.parse_audfrm!(src: roslice base.u8) base.status {
+    var expstre   : base.u32
+    var ahte      : base.u32
+    var transproc : base.u32
+    var spxattene : base.u32
+    var ncplblks  : base.u32
+    var blk       : base.u32
+    var ch        : base.u32
+    var first     : base.u32
+    var code      : base.u32
+    var csnr      : base.u32
+    var fsnr      : base.u32
+    var use_aht   : base.u32
+    var words     : base.u32
+    var nbits     : base.u32
+
+    expstre = 1
+    if this.nblocks == 6 {
+        expstre = this.bits!(src: args.src, n: 1)
+        ahte = this.bits!(src: args.src, n: 1)
+    }
+    this.snr_strategy = this.bits!(src: args.src, n: 2)
+    transproc = this.bits!(src: args.src, n: 1)
+    this.blksw_syntax = this.bits!(src: args.src, n: 1)
+    if this.blksw_syntax == 0 {
+        ch = 0
+        while ch < 8 {
+            this.block_switch[ch & 7] = 0
+            ch ~mod+= 1
+        }
+    }
+    this.dither_syntax = this.bits!(src: args.src, n: 1)
+    if this.dither_syntax == 0 {
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.dither_flag[ch & 7] = 1
+            ch ~mod+= 1
+        }
+    }
+    this.dither_flag[0] = 0
+    this.dither_flag[this.lfe_ch & 7] = 0
+    this.ba_syntax = this.bits!(src: args.src, n: 1)
+    if this.ba_syntax == 0 {
+        this.sdcycod = 2
+        this.fdcycod = 1
+        this.sgaincod = 1
+        this.dbpbcod = 2
+        this.floorcod = 7
+    }
+    this.fgain_syntax = this.bits!(src: args.src, n: 1)
+    this.dba_syntax = this.bits!(src: args.src, n: 1)
+    this.skip_syntax = this.bits!(src: args.src, n: 1)
+    spxattene = this.bits!(src: args.src, n: 1)
+    if this.acmod > 1 {
+        blk = 0
+        while (blk < this.nblocks) and (blk < 8) {
+            this.cpl_strategy[blk & 7] = 1
+            if blk > 0 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.cpl_strategy[blk & 7] = (this.tmp & 0xFF) as base.u8
+            }
+            if this.cpl_strategy[blk & 7] <> 0 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.cpl_in_use[blk & 7] = (this.tmp & 0xFF) as base.u8
+            } else if blk > 0 {
+                this.cpl_in_use[blk & 7] = this.cpl_in_use[(blk - 1) & 7]
+            }
+            ncplblks ~mod+= this.cpl_in_use[blk & 7] as base.u32
+            blk ~mod+= 1
+        }
+    } else {
+        blk = 0
+        while blk < 8 {
+            this.cpl_in_use[blk & 7] = 0
+            blk ~mod+= 1
+        }
+    }
+    if expstre <> 0 {
+        blk = 0
+        while (blk < this.nblocks) and (blk < 8) {
+            ch = 1
+            if this.cpl_in_use[blk & 7] <> 0 {
+                ch = 0
+            }
+            while (ch <= this.fbw) and (ch < 8) {
+                this.tmp = this.bits!(src: args.src, n: 2)
+                this.exp_strategy[(((blk & 7) ~mod* 8) ~mod+ (ch & 7)) & 63] = (this.tmp & 0xFF) as base.u8
+                ch ~mod+= 1
+            }
+            blk ~mod+= 1
+        }
+    } else {
+        ch = 1
+        if (this.acmod > 1) and (ncplblks > 0) {
+            ch = 0
+        }
+        while (ch <= this.fbw) and (ch < 8) {
+            code = this.bits!(src: args.src, n: 5)
+            blk = 0
+            while blk < 6 {
+                this.exp_strategy[(((blk & 7) ~mod* 8) ~mod+ (ch & 7)) & 63] = AC3_FRM_EXPSTR[((code & 31) * 6) + (blk & 7)]
+                blk ~mod+= 1
+            }
+            ch ~mod+= 1
+        }
+    }
+    if this.lfeon <> 0 {
+        blk = 0
+        while (blk < this.nblocks) and (blk < 8) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            this.exp_strategy[(((blk & 7) * 8) + (this.lfe_ch & 7)) & 63] = (this.tmp & 0xFF) as base.u8
+            blk ~mod+= 1
+        }
+    }
+    if this.frame_type == 0 {
+        this.tmp = 1
+        if this.nblocks <> 6 {
+            this.tmp = this.bits!(src: args.src, n: 1)
+        }
+        if this.tmp <> 0 {
+            this.skip!(n: 5 * this.fbw)
+        }
+    }
+    if ahte <> 0 {
+        first = 1
+        if ncplblks == 6 {
+            first = 0
+        }
+        ch = first
+        while (ch <= this.nch) and (ch < 8) {
+            use_aht = 1
+            blk = 1
+            while blk < 6 {
+                if (this.exp_strategy[(((blk & 7) ~mod* 8) ~mod+ (ch & 7)) & 63] <> 0) or ((ch == 0) and (this.cpl_strategy[blk & 7] <> 0)) {
+                    use_aht = 0
+                    break
+                }
+                blk ~mod+= 1
+            }
+            if use_aht <> 0 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.uses_aht[ch & 7] = (this.tmp & 1) as base.u8
+            }
+            ch ~mod+= 1
+        }
+    }
+    if this.snr_strategy == 0 {
+        csnr = this.bits!(src: args.src, n: 6)
+        fsnr = this.bits!(src: args.src, n: 4)
+        ch = 0
+        while (ch <= this.nch) and (ch < 8) {
+            this.csnr[ch & 7] = csnr
+            this.fsnr[ch & 7] = fsnr
+            ch ~mod+= 1
+        }
+    }
+    if transproc <> 0 {
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.skip!(n: 18)
+            }
+            ch ~mod+= 1
+        }
+    }
+    ch = 1
+    while (ch <= this.fbw) and (ch < 8) {
+        this.spx_atten[ch & 7] = 0
+        if spxattene <> 0 {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                this.tmp = this.bits!(src: args.src, n: 5)
+                this.spx_atten[ch & 7] = this.tmp ~mod+ 1
+            }
+        }
+        ch ~mod+= 1
+    }
+    if this.nblocks > 1 {
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {
+            words = this.frame_size ~mod- 2
+            nbits = 0
+            while words > 1 {
+                nbits ~mod+= 1
+                words >>= 1
+            }
+            this.skip!(n: (this.nblocks ~mod- 1) ~mod* (4 ~mod+ nbits))
+        }
+    }
+    ch = 1
+    while (ch <= this.fbw) and (ch < 8) {
+        this.first_cpl_coords[ch & 7] = 1
+        this.first_spx[ch & 7] = 1
+        ch ~mod+= 1
+    }
+    this.first_cpl_leak = 1
+    return ok
+}
+
+// ---------------------------------------------------------------- blocks
+
+// The coupling band structure for subbands start .. end (A/52 cplbndstrc).
+pri func decoder.band_structure!(src: roslice base.u8, blk: base.u32, start: base.u32, end: base.u32) {
+    var sb : base.u32
+    var n  : base.u32
+
+    if args.blk == 0 {
+        sb = 0
+        while sb < 32 {
+            this.cpl_bands[sb & 31] = AC3_DEFAULT_CPL_BANDS[sb]
+            sb ~mod+= 1
+        }
+    }
+    this.tmp = 1
+    if this.eac3 {
+        this.tmp = this.bits!(src: args.src, n: 1)
+    }
+    if this.tmp <> 0 {
+        sb = args.start ~mod+ 1
+        while (sb < args.end) and (sb < 32) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            this.cpl_bands[sb & 31] = (this.tmp & 0xFF) as base.u8
+            sb ~mod+= 1
+        }
+    }
+    n = 0
+    this.cpl_band_size[0] = 12
+    sb = args.start ~mod+ 1
+    while (sb < args.end) and (sb < 32) {
+        if this.cpl_bands[sb & 31] <> 0 {
+            this.cpl_band_size[n & 31] ~mod+= 12
+        } else {
+            n ~mod+= 1
+            this.cpl_band_size[n & 31] = 12
+        }
+        sb ~mod+= 1
+    }
+    n ~mod+= 1
+    this.num_cpl_bands = n.min(no_more_than: 18)
+}
+
+// ---------------------------------------------------------------- spectral extension
+
+// FFmpeg's spx strategy (A/52 Annex E 2.3.3.4): channels, copy and
+// extension ranges and the band structure.
+pri func decoder.spx_strategy!(src: roslice base.u8, blk: base.u32) base.status {
+    var ch    : base.u32
+    var bits  : base.u32
+    var dst   : base.u32[..= 3]
+    var start : base.u32[..= 15]
+    var end   : base.u32[..= 17]
+    var sb    : base.u32
+    var n     : base.u32
+
+    if this.acmod == 1 {
+        this.uses_spx[1] = 1
+    } else {
+        bits = this.bits!(src: args.src, n: this.fbw)
+        ch = this.fbw
+        while (ch > 0) and (ch < 8) {
+            this.uses_spx[ch & 7] = (bits & 1) as base.u8
+            bits >>= 1
+            ch ~mod-= 1
+        }
+    }
+    this.tmp = this.bits!(src: args.src, n: 2)
+    dst = this.tmp & 3
+    this.tmp = this.bits!(src: args.src, n: 3)
+    start = (this.tmp & 7) + 2
+    if start > 7 {
+        start = (start * 2) - 7
+    }
+    this.tmp = this.bits!(src: args.src, n: 3)
+    end = (this.tmp & 7) + 5
+    if end > 7 {
+        end = (end * 2) - 7
+    }
+    if (start >= end) or (((dst * 12) + 25) >= ((start * 12) + 25)) {
+        return "#invalid AC-3 frame"
+    }
+    this.spx_dst_start = (dst * 12) + 25
+    this.spx_src_start = (start * 12) + 25
+    this.spx_dst_end = (end * 12) + 25
+    if args.blk == 0 {
+        sb = 0
+        while sb < 32 {
+            this.spx_bands[sb & 31] = AC3_DEFAULT_SPX_BANDS[sb]
+            sb ~mod+= 1
+        }
+    }
+    this.tmp = this.bits!(src: args.src, n: 1)
+    if this.tmp <> 0 {
+        sb = start ~mod+ 1
+        while (sb < end) and (sb < 32) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            this.spx_bands[sb & 31] = (this.tmp & 1) as base.u8
+            sb ~mod+= 1
+        }
+    }
+    n = 0
+    this.spx_band_size[0] = 12
+    sb = start ~mod+ 1
+    while (sb < end) and (sb < 32) {
+        if this.spx_bands[sb & 31] <> 0 {
+            this.spx_band_size[n & 31] ~mod+= 12
+        } else {
+            n ~mod+= 1
+            this.spx_band_size[n & 31] = 12
+        }
+        sb ~mod+= 1
+    }
+    n ~mod+= 1
+    this.spx_nb = n.min(no_more_than: 17)
+    return ok
+}
+
+// q = (hi, lo) / d for a small d (below 2^32), into (q_hi, q_lo).
+pri func decoder.div_small!(hi: base.u64, lo: base.u64, d: base.u64) {
+    var r : base.u64
+    var x : base.u64
+    var q1 : base.u64
+    var q0 : base.u64
+
+    if (args.d == 0) or (args.d >= 0x1_0000_0000) {
+        this.q_hi = 0
+        this.q_lo = 0
+        return nothing
+    }
+    this.q_hi = args.hi / args.d
+    r = args.hi % args.d
+    x = (r << 32) | (args.lo >> 32)
+    q1 = x / args.d
+    r = x % args.d
+    x = (r << 32) | (args.lo & 0xFFFF_FFFF)
+    q0 = x / args.d
+    this.q_lo = (q1 ~mod<< 32) | (q0 & 0xFFFF_FFFF)
+}
+
+// floor(sqrt((hi, lo))), the unsigned 128-bit value's square root.
+pri func decoder.isqrt128(hi: base.u64, lo: base.u64) base.u64 {
+    var r   : base.u64
+    var t   : base.u64
+    var th  : base.u64
+    var tl  : base.u64
+    var bit : base.u32
+
+    bit = 64
+    while bit > 0 {
+        bit -= 1
+        t = r | ((1 as base.u64) << (bit & 63))
+        th = this.wide.unsigned_mul_hi(a: t, b: t)
+        tl = t ~mod* t
+        if (th < args.hi) or ((th == args.hi) and (tl <= args.lo)) {
+            r = t
+        }
+    }
+    return r
+}
+
+// sqrt(num / den) at Q61, for 0 <= num <= 3 den.
+pri func decoder.blend!(num: base.u64, den: base.u64) base.u64 {
+    var hi : base.u64
+    var lo : base.u64
+
+    // q = num 2^64 / den (Q64), then sqrt(q 2^58).
+    this.div_small!(hi: args.num, lo: 0, d: args.den)
+    hi = (this.q_hi ~mod<< 58) | (this.q_lo >> 6)
+    lo = this.q_lo ~mod<< 58
+    return this.isqrt128(hi: hi, lo: lo)
+}
+
+// FFmpeg's spx coordinates: per band blend factors and coordinates.
+pri func decoder.spx_coordinates!(src: roslice base.u8) {
+    var ch     : base.u32
+    var present : base.u32
+    var blend  : base.u32
+    var master : base.u32
+    var b      : base.u32
+    var bnd    : base.u32
+    var bs     : base.u32
+    var num    : base.u64
+    var den    : base.u64
+    var e      : base.u32
+    var m      : base.u32
+    var i      : base.u32
+
+    ch = 1
+    while (ch <= this.fbw) and (ch < 8) {
+        if this.uses_spx[ch & 7] <> 0 {
+            present = 1
+            if this.first_spx[ch & 7] == 0 {
+                present = this.bits!(src: args.src, n: 1)
+            }
+            if present <> 0 {
+                this.first_spx[ch & 7] = 0
+                blend = this.bits!(src: args.src, n: 5)
+                this.tmp = this.bits!(src: args.src, n: 2)
+                master = (this.tmp & 3) * 3
+                b = this.spx_src_start
+                den = 32 * ((this.spx_dst_end & 0xFFFF) as base.u64)
+                bnd = 0
+                while (bnd < this.spx_nb) and (bnd < 32) {
+                    bs = this.spx_band_size[bnd] & 0xFFFF
+                    // nratio = (b + bs / 2) / dst_end - blend / 32, clipped to [0, 1].
+                    num = (((((b & 0xFFFF) + (bs >> 1)) * 32) as base.u64) ~mod- ((blend as base.u64) ~mod* ((this.spx_dst_end & 0xFFFF) as base.u64)))
+                    if (num >> 63) <> 0 {
+                        num = 0
+                    } else if num > den {
+                        num = den
+                    }
+                    b = (b & 0xFFFF) + bs
+                    e = this.bits!(src: args.src, n: 4)
+                    m = this.bits!(src: args.src, n: 2)
+                    if e == 15 {
+                        m = (m & 3) << 1
+                    } else {
+                        m = (m & 3) + 4
+                    }
+                    i = ((ch & 7) * 32) + (bnd & 31)
+                    this.spx_sbl[i] = this.blend!(num: den ~mod- num, den: den)
+                    this.spx_nbl[i] = this.blend!(num: 3 ~mod* num, den: den)
+                    this.spx_m[i] = (m & 7) as base.u8
+                    this.spx_ce[i] = (e & 15) + (master & 15)
+                    bnd ~mod+= 1
+                }
+            }
+        } else {
+            this.first_spx[ch & 7] = 1
+        }
+        ch ~mod+= 1
+    }
+}
+
+// FFmpeg's ff_eac3_apply_spectral_extension on C (Q58), before the dynrng
+// gain (the extension is homogeneous of degree one in its input): copy with
+// wrapping, band RMS (exact 128-bit sum, floor square root), notch, then
+// X sqrt(1 - nratio) coord - sqrt(3 nratio) coord rms r / 2^31 with
+// r = (int32) av_lfg_get(). The blend runs at Q52 so that no product can
+// overflow; results saturate at magnitude 16.
+pri func decoder.apply_spx!() {
+    var b      : base.u32[..= 255]
+    var bnd    : base.u32
+    var bs     : base.u32[..= 255]
+    var ncopy  : base.u32
+    var i      : base.u32[..= 255]
+    var cs     : base.u32
+    var ch     : base.u32
+    var lo     : base.u32[..= 1792]
+    var c      : base.u32
+    var k      : base.u32
+    var x      : base.u64
+    var sh     : base.u64
+    var sl     : base.u64
+    var ph     : base.u64
+    var pl     : base.u64
+    var code   : base.u32
+    var j      : base.u32
+    var idx    : base.u32
+    var v1     : base.u64
+    var v2     : base.u64
+    var v      : base.u64
+    var r      : base.u32
+    var s      : base.u32
+    var neg    : base.bool
+
+    // Copy sizes and wrap points.
+    bnd = 0
+    while bnd < 32 {
+        this.spx_wrap[bnd & 31] = 0
+        bnd ~mod+= 1
+    }
+    this.spx_wrap[0] = 1
+    b = this.spx_dst_start & 255
+    bnd = 0
+    while (bnd < this.spx_nb) and (bnd < 32) {
+        bs = this.spx_band_size[bnd & 31] & 255
+        if (b + bs) > this.spx_src_start {
+            this.spx_copy[ncopy & 31] = b ~mod- this.spx_dst_start
+            ncopy ~mod+= 1
+            b = this.spx_dst_start & 255
+            this.spx_wrap[bnd & 31] = 1
+        }
+        i = 0
+        while i < bs {
+            if b == this.spx_src_start {
+                this.spx_copy[ncopy & 31] = b ~mod- this.spx_dst_start
+                ncopy ~mod+= 1
+                b = this.spx_dst_start & 255
+            }
+            cs = bs ~mod- i
+            cs = cs.min(no_more_than: this.spx_src_start ~mod- b)
+            if cs == 0 {
+                break
+            }
+            b = (b ~mod+ cs) & 255
+            i = (i ~mod+ cs) & 255
+        }
+        bnd ~mod+= 1
+    }
+    this.spx_copy[ncopy & 31] = b ~mod- this.spx_dst_start
+    ncopy ~mod+= 1
+
+    ch = 1
+    while (ch <= this.fbw) and (ch < 7) {
+        if this.uses_spx[ch & 7] == 0 {
+            ch ~mod+= 1
+            continue
+        }
+        lo = (ch & 7) * 256
+        // Copy.
+        b = this.spx_src_start & 255
+        c = 0
+        while (c < ncopy) and (c < 32) {
+            k = 0
+            while (k < this.spx_copy[c & 31]) and (k < 256) {
+                this.coef[(lo + ((b ~mod+ k) & 255)) & 2047] = this.coef[(lo + ((this.spx_dst_start ~mod+ k) & 255)) & 2047]
+                k ~mod+= 1
+            }
+            b = (b ~mod+ this.spx_copy[c & 31]) & 255
+            c ~mod+= 1
+        }
+        // Band RMS: sqrt(sum (C / 4)^2 / size) 4, at Q58.
+        b = this.spx_src_start & 255
+        bnd = 0
+        while (bnd < this.spx_nb) and (bnd < 32) {
+            bs = this.spx_band_size[bnd & 31] & 255
+            sh = 0
+            sl = 0
+            k = 0
+            while k < bs {
+                x = this.wide.magnitude(v: this.coef[(lo + ((b ~mod+ k) & 255)) & 2047]) >> 2
+                ph = this.wide.unsigned_mul_hi(a: x, b: x)
+                pl = x ~mod* x
+                sl ~mod+= pl
+                if sl < pl {
+                    ph ~mod+= 1
+                }
+                sh ~mod+= ph
+                k ~mod+= 1
+            }
+            this.div_small!(hi: sh, lo: sl, d: bs as base.u64)
+            this.spx_rms[bnd & 31] = this.isqrt128(hi: this.q_hi, lo: this.q_lo) ~mod<< 2
+            b = (b ~mod+ bs) & 255
+            bnd ~mod+= 1
+        }
+        // Notch around every wrap point.
+        code = this.spx_atten[ch & 7]
+        if code > 0 {
+            code = (code - 1) & 31
+            b = (this.spx_src_start ~mod- 2) & 255
+            bnd = 0
+            while (bnd < this.spx_nb) and (bnd < 32) {
+                if this.spx_wrap[bnd & 31] <> 0 {
+                    j = 0
+                    while j < 5 {
+                        idx = j
+                        if j > 2 {
+                            idx = 4 - j
+                        }
+                        k = (lo + ((b ~mod+ j) & 255)) & 2047
+                        idx = ((code & 31) * 3) + (idx & 3)
+                        idx = idx.min(no_more_than: 95)
+                        this.coef[k] = this.wide.mul_shift(a: this.coef[k], b: AC3_SPX_ATTEN_Q62[idx], shift: 62)
+                        j ~mod+= 1
+                    }
+                }
+                b = (b ~mod+ this.spx_band_size[bnd & 31]) & 255
+                bnd ~mod+= 1
+            }
+        }
+        // Blend with noise.
+        b = this.spx_src_start & 255
+        bnd = 0
+        while (bnd < this.spx_nb) and (bnd < 32) {
+            bs = this.spx_band_size[bnd & 31] & 255
+            idx = ((ch & 7) * 32) + (bnd & 31)
+            k = 0
+            while k < bs {
+                r = this.lfg_get!()
+                c = (lo + ((b ~mod+ k) & 255)) & 2047
+                // Q58 Q61 / 2^64 is Q55; then Q52.
+                v1 = this.wide.mul_shift(a: this.coef[c], b: this.spx_sbl[idx & 255], shift: 64)
+                v1 = this.util.sign_extend_rshift_u64(a: v1, n: 3)
+                v2 = this.wide.mul_shift(a: this.spx_rms[bnd & 31], b: this.spx_nbl[idx & 255], shift: 64)
+                v2 = this.util.sign_extend_rshift_u64(a: v2, n: 3)
+                v2 = this.wide.mul_shift(a: v2, b: this.util.sign_extend_rshift_u64(a: (r as base.u64) << 32, n: 32), shift: 31)
+                // Q52: v = (v1 - v2) m, then 2^(2 - ce) to Q58 is a shift by 8 - ce.
+                v = (v1 ~mod- v2) ~mod* (this.spx_m[idx & 255] as base.u64)
+                s = this.spx_ce[idx & 255]
+                if s <= 8 {
+                    s = 8 - s
+                    neg = (v >> 63) <> 0
+                    x = this.wide.magnitude(v: v)
+                    if x >= ((1 as base.u64) << (62 - s)) {
+                        v = 0x3FFF_FFFF_FFFF_FFFF
+                        if neg {
+                            v = 0xC000_0000_0000_0001
+                        }
+                    } else {
+                        v = v ~mod<< s
+                    }
+                } else {
+                    s = s - 8
+                    s = s.min(no_more_than: 63)
+                    v = this.util.sign_extend_rshift_u64(a: v, n: s)
+                }
+                this.coef[c] = v
+                k ~mod+= 1
+            }
+            b = (b ~mod+ bs) & 255
+            bnd ~mod+= 1
+        }
+        ch ~mod+= 1
+    }
+}
+
+pri func decoder.coupling_strategy!(src: roslice base.u8, blk: base.u32) base.status {
+    var ch        : base.u32
+    var cpl_start : base.u32
+    var cpl_end   : base.u32
+
+    if not this.eac3 {
+        this.tmp = this.bits!(src: args.src, n: 1)
+        this.cpl_in_use[args.blk & 7] = (this.tmp & 0xFF) as base.u8
+    }
+    if this.cpl_in_use[args.blk & 7] <> 0 {
+        if this.acmod < 2 {
+            return "#invalid AC-3 frame"
+        }
+        if this.eac3 {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            if this.tmp <> 0 {
+                return "#unsupported E-AC-3 feature"
+            }
+        }
+        if this.eac3 and (this.acmod == 2) {
+            this.in_cpl[1] = 1
+            this.in_cpl[2] = 1
+        } else {
+            ch = 1
+            while (ch <= this.fbw) and (ch < 8) {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.in_cpl[ch & 7] = (this.tmp & 0xFF) as base.u8
+                ch ~mod+= 1
+            }
+        }
+        if this.acmod == 2 {
+            this.phase_in_use = this.bits!(src: args.src, n: 1)
+        }
+        cpl_start = this.bits!(src: args.src, n: 4)
+        if this.spx_in_use <> 0 {
+            cpl_end = (this.spx_src_start ~mod- 37) / 12
+        } else {
+            this.tmp = this.bits!(src: args.src, n: 4)
+            cpl_end = this.tmp ~mod+ 3
+        }
+        if cpl_start >= cpl_end {
+            return "#invalid AC-3 frame"
+        }
+        this.start_freq[0] = (cpl_start ~mod* 12) ~mod+ 37
+        this.end_freq[0] = (cpl_end ~mod* 12) ~mod+ 37
+        this.band_structure!(src: args.src, blk: args.blk, start: cpl_start, end: cpl_end)
+    } else {
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.in_cpl[ch & 7] = 0
+            this.first_cpl_coords[ch & 7] = 1
+            ch ~mod+= 1
+        }
+        this.first_cpl_leak = 0
+        if this.eac3 {
+            this.first_cpl_leak = 1
+        }
+        this.phase_in_use = 0
+    }
+    return ok
+}
+
+pri func decoder.coupling_coordinates!(src: roslice base.u8, blk: base.u32) base.status {
+    var ch     : base.u32
+    var bnd    : base.u32
+    var exist  : base.bool
+    var fresh  : base.bool
+    var master : base.u32
+    var e      : base.u32
+    var m      : base.u32
+
+    ch = 1
+    while (ch <= this.fbw) and (ch < 8) {
+        if this.in_cpl[ch & 7] <> 0 {
+            fresh = this.eac3 and (this.first_cpl_coords[ch & 7] <> 0)
+            if not fresh {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                fresh = this.tmp <> 0
+            }
+            if fresh {
+                this.first_cpl_coords[ch & 7] = 0
+                exist = true
+                this.tmp = this.bits!(src: args.src, n: 2)
+                master = 3 * (this.tmp & 3)
+                bnd = 0
+                while (bnd < this.num_cpl_bands) and (bnd < 32) {
+                    e = this.bits!(src: args.src, n: 4)
+                    m = this.bits!(src: args.src, n: 4)
+                    if e == 15 {
+                        this.cpl_coord_m[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255] = (m & 15) as base.u8
+                        this.cpl_coord_s[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255] = ((16 ~mod+ master) & 63) as base.u8
+                    } else {
+                        this.cpl_coord_m[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255] = ((m & 15) + 16) as base.u8
+                        this.cpl_coord_s[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255] = (((2 ~mod+ e) ~mod+ master) & 63) as base.u8
+                    }
+                    bnd ~mod+= 1
+                }
+            } else if args.blk == 0 {
+                return "#invalid AC-3 frame"
+            }
+        } else {
+            this.first_cpl_coords[ch & 7] = 1
+        }
+        ch ~mod+= 1
+    }
+    if (this.acmod == 2) and exist {
+        bnd = 0
+        while (bnd < this.num_cpl_bands) and (bnd < 32) {
+            this.phase_flags[bnd & 31] = 0
+            if this.phase_in_use <> 0 {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.phase_flags[bnd & 31] = (this.tmp & 0xFF) as base.u8
+            }
+            bnd ~mod+= 1
+        }
+    }
+    return ok
+}
+
+// Reads the exponents of channel ch (0 for coupling) for strategy strat.
+pri func decoder.read_exponents!(src: roslice base.u8, ch: base.u32[..= 6], strat: base.u32) base.status {
+    var absexp : base.u32
+    var ngrps  : base.u64[..= 128]
+    var n32    : base.u32[..= 128]
+    var g      : base.u64
+    var lo     : base.u64[..= 1536]
+    var start  : base.u32
+    var status : base.status
+
+    absexp = this.bits!(src: args.src, n: 4)
+    if args.ch == 0 {
+        absexp = absexp ~mod<< 1
+    }
+    lo = (args.ch as base.u64) * 256
+    this.dexps[lo] = (absexp & 31) as base.u8
+    n32 = this.exp_groups[args.ch & 7].min(no_more_than: 128)
+    ngrps = n32 as base.u64
+    while g < ngrps {
+        this.tmp = this.bits!(src: args.src, n: 7)
+        this.groups[g & 127] = (this.tmp & 0xFF) as base.u8
+        g ~mod+= 1
+    }
+    if this.overrun {
+        return "#truncated AC-3 frame"
+    }
+    start = this.start_freq[args.ch & 7]
+    if args.ch <> 0 {
+        start ~mod+= 1
+    }
+    status = this.expdec.decode!(groups: this.groups[.. ngrps], strategy: args.strat, absexp: absexp,
+            dst: this.dexps[lo ..], start: start)
+    if not status.is_ok() {
+        return "#invalid AC-3 frame"
+    }
+    return ok
+}
+
+pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot: base.u32) base.status {
+    var status   : base.status
+    var ch       : base.u32
+    var c        : base.u32[..= 6]
+    var first    : base.u32
+    var i        : base.u32
+    var code     : base.u32
+    var present  : base.u32
+    var cpl      : base.bool
+    var strat    : base.u32
+    var bw       : base.u32
+    var gs       : base.u32
+    var csnr     : base.u32
+    var fsnr     : base.u32
+    var mode     : base.u32
+    var nsegs    : base.u32
+    var seg      : base.u32
+    var skipl    : base.u32
+    var b        : base.u32
+    var es       : base.u32
+
+    es = args.blk * 8
+    // Block switch and dither flags.
+    if this.blksw_syntax <> 0 {
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            this.block_switch[ch & 7] = (this.tmp & 0xFF) as base.u8
+            ch ~mod+= 1
+        }
+    }
+    if this.dither_syntax <> 0 {
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.tmp = this.bits!(src: args.src, n: 1)
+            this.dither_flag[ch & 7] = (this.tmp & 0xFF) as base.u8
+            ch ~mod+= 1
+        }
+    }
+    // Dynamic range: dynrng, and dynrng2 for dual mono (read first into 1).
+    i = 0
+    if this.acmod == 0 {
+        i = 1
+    }
+    while true {
+        present = this.bits!(src: args.src, n: 1)
+        if present <> 0 {
+            code = this.bits!(src: args.src, n: 8)
+            if i == 0 {
+                this.dyn_m0 = (code & 31) | 32
+                this.dyn_v0 = ((code >> 5) ^ 4) & 7
+            } else {
+                this.dyn_m1 = (code & 31) | 32
+                this.dyn_v1 = ((code >> 5) ^ 4) & 7
+            }
+        } else if args.blk == 0 {
+            if i == 0 {
+                this.dyn_m0 = 32
+                this.dyn_v0 = 4
+            } else {
+                this.dyn_m1 = 32
+                this.dyn_v1 = 4
+            }
+        }
+        if i == 0 {
+            break
+        }
+        i = 0
+    }
+    // Spectral extension.
+    if this.eac3 {
+        present = 1
+        if args.blk > 0 {
+            present = this.bits!(src: args.src, n: 1)
+        }
+        if present <> 0 {
+            this.spx_in_use = this.bits!(src: args.src, n: 1)
+            if this.spx_in_use <> 0 {
+                status = this.spx_strategy!(src: args.src, blk: args.blk)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+        }
+    }
+    if (not this.eac3) or (this.spx_in_use == 0) {
+        this.spx_in_use = 0
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            this.uses_spx[ch & 7] = 0
+            this.first_spx[ch & 7] = 1
+            ch ~mod+= 1
+        }
+    } else {
+        this.spx_coordinates!(src: args.src)
+    }
+    // Coupling strategy and coordinates.
+    if this.eac3 {
+        present = this.cpl_strategy[args.blk & 7] as base.u32
+    } else {
+        present = this.bits!(src: args.src, n: 1)
+    }
+    if present <> 0 {
+        status = this.coupling_strategy!(src: args.src, blk: args.blk)
+        if not status.is_ok() {
+            return status
+        }
+    } else if not this.eac3 {
+        if args.blk == 0 {
+            return "#invalid AC-3 frame"
+        }
+        this.cpl_in_use[args.blk & 7] = this.cpl_in_use[(args.blk - 1) & 7]
+    }
+    cpl = this.cpl_in_use[args.blk & 7] <> 0
+    if cpl {
+        status = this.coupling_coordinates!(src: args.src, blk: args.blk)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    // Rematrixing.
+    if this.acmod == 2 {
+        present = 1
+        if (not this.eac3) or (args.blk > 0) {
+            present = this.bits!(src: args.src, n: 1)
+        }
+        if present <> 0 {
+            this.num_remat = 4
+            if cpl and (this.start_freq[0] <= 61) {
+                this.num_remat = 3
+                if this.start_freq[0] == 37 {
+                    this.num_remat = 2
+                }
+            } else if (this.spx_in_use <> 0) and (this.spx_src_start <= 61) {
+                this.num_remat = 3
+            }
+            b = 0
+            while b < this.num_remat {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.remat_flags[b & 3] = (this.tmp & 0xFF) as base.u8
+                b ~mod+= 1
+            }
+        } else if args.blk == 0 {
+            this.num_remat = 0
+        }
+    }
+    // Exponent strategies.
+    first = 1
+    if cpl {
+        first = 0
+    }
+    if not this.eac3 {
+        ch = first
+        while (ch <= this.nch) and (ch < 8) {
+            if ch == this.lfe_ch {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.exp_strategy[(es ~mod+ (ch & 7)) & 63] = (this.tmp & 0xFF) as base.u8
+            } else {
+                this.tmp = this.bits!(src: args.src, n: 2)
+                this.exp_strategy[(es ~mod+ (ch & 7)) & 63] = (this.tmp & 0xFF) as base.u8
+            }
+            ch ~mod+= 1
+        }
+    }
+    // Channel bandwidths.
+    ch = 1
+    while (ch <= this.fbw) and (ch < 8) {
+        this.start_freq[ch & 7] = 0
+        strat = this.exp_strategy[(es ~mod+ (ch & 7)) & 63] as base.u32
+        if strat <> 0 {
+            if this.in_cpl[ch & 7] <> 0 {
+                this.end_freq[ch & 7] = this.start_freq[0]
+            } else if this.uses_spx[ch & 7] <> 0 {
+                this.end_freq[ch & 7] = this.spx_src_start
+            } else {
+                bw = this.bits!(src: args.src, n: 6)
+                if bw > 60 {
+                    return "#invalid AC-3 frame"
+                }
+                this.end_freq[ch & 7] = (bw ~mod* 3) ~mod+ 73
+            }
+            gs = (3 as base.u32) << ((strat ~mod- 1) & 3)
+            this.exp_groups[ch & 7] = ((this.end_freq[ch & 7] ~mod+ gs) ~mod- 4) / gs
+        }
+        ch ~mod+= 1
+    }
+    strat = this.exp_strategy[es & 63] as base.u32
+    if cpl and (strat <> 0) {
+        gs = (3 as base.u32) << ((strat ~mod- 1) & 3)
+        this.exp_groups[0] = (this.end_freq[0] ~mod- this.start_freq[0]) / gs
+    }
+    // Exponents.
+    ch = first
+    while (ch <= this.nch) and (ch < 7) {
+        c = ch.min(no_more_than: 6)
+        strat = this.exp_strategy[(es ~mod+ (ch & 7)) & 63] as base.u32
+        if strat <> 0 {
+            status = this.read_exponents!(src: args.src, ch: c, strat: strat)
+            if not status.is_ok() {
+                return status
+            }
+            if (ch <> 0) and (ch <> this.lfe_ch) {
+                this.skip!(n: 2)
+            }
+        }
+        ch ~mod+= 1
+    }
+    // Bit allocation parameters.
+    if this.ba_syntax <> 0 {
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {
+            this.sdcycod = this.bits!(src: args.src, n: 2)
+            this.fdcycod = this.bits!(src: args.src, n: 2)
+            this.sgaincod = this.bits!(src: args.src, n: 2)
+            this.dbpbcod = this.bits!(src: args.src, n: 2)
+            this.floorcod = this.bits!(src: args.src, n: 3)
+        } else if args.blk == 0 {
+            return "#invalid AC-3 frame"
+        }
+    }
+    if (not this.eac3) or (args.blk == 0) {
+        present = 0
+        if this.snr_strategy <> 0 {
+            present = this.bits!(src: args.src, n: 1)
+        }
+        if present <> 0 {
+            csnr = this.bits!(src: args.src, n: 6)
+            ch = first
+            while (ch <= this.nch) and (ch < 8) {
+                if (ch == first) or (this.snr_strategy == 2) {
+                    fsnr = this.bits!(src: args.src, n: 4)
+                }
+                this.csnr[ch & 7] = csnr
+                this.fsnr[ch & 7] = fsnr
+                if not this.eac3 {
+                    this.fgain[ch & 7] = this.bits!(src: args.src, n: 3)
+                }
+                ch ~mod+= 1
+            }
+        } else if (not this.eac3) and (args.blk == 0) {
+            return "#invalid AC-3 frame"
+        }
+    }
+    present = 0
+    if this.fgain_syntax <> 0 {
+        present = this.bits!(src: args.src, n: 1)
+    }
+    if present <> 0 {
+        ch = first
+        while (ch <= this.nch) and (ch < 8) {
+            this.fgain[ch & 7] = this.bits!(src: args.src, n: 3)
+            ch ~mod+= 1
+        }
+    } else if this.eac3 and (args.blk == 0) {
+        ch = first
+        while (ch <= this.nch) and (ch < 8) {
+            this.fgain[ch & 7] = 4
+            ch ~mod+= 1
+        }
+    }
+    if this.frame_type == 0 {
+        this.tmp = this.bits!(src: args.src, n: 1)
+        if this.tmp <> 0 {
+            this.skip!(n: 10)
+        }
+    }
+    if cpl {
+        present = this.first_cpl_leak
+        if present == 0 {
+            present = this.bits!(src: args.src, n: 1)
+        }
+        if present <> 0 {
+            this.cpl_fleak = this.bits!(src: args.src, n: 3)
+            this.cpl_sleak = this.bits!(src: args.src, n: 3)
+        } else if (not this.eac3) and (args.blk == 0) {
+            return "#invalid AC-3 frame"
+        }
+        this.first_cpl_leak = 0
+    }
+    // Delta bit allocation.
+    present = 0
+    if this.dba_syntax <> 0 {
+        present = this.bits!(src: args.src, n: 1)
+    }
+    if present <> 0 {
+        ch = first
+        while (ch <= this.fbw) and (ch < 8) {
+            mode = this.bits!(src: args.src, n: 2)
+            if mode == 3 {
+                return "#invalid AC-3 frame"
+            }
+            this.dba[((ch & 7) ~mod* 32) & 255] = (mode & 3) as base.u8
+            ch ~mod+= 1
+        }
+        ch = first
+        while (ch <= this.fbw) and (ch < 8) {
+            if this.dba[((ch & 7) ~mod* 32) & 255] == 1 {
+                this.tmp = this.bits!(src: args.src, n: 3)
+                nsegs = (this.tmp & 7) + 1
+                this.dba[(((ch & 7) ~mod* 32) ~mod+ 1) & 255] = nsegs as base.u8
+                seg = 0
+                while seg < nsegs {
+                    this.tmp = this.bits!(src: args.src, n: 5)
+                    this.dba[((((ch & 7) * 32) + 2) + ((seg & 7) * 3)) & 255] = (this.tmp & 0xFF) as base.u8
+                    this.tmp = this.bits!(src: args.src, n: 4)
+                    this.dba[((((ch & 7) * 32) + 3) + ((seg & 7) * 3)) & 255] = (this.tmp & 0xFF) as base.u8
+                    this.tmp = this.bits!(src: args.src, n: 3)
+                    this.dba[((((ch & 7) * 32) + 4) + ((seg & 7) * 3)) & 255] = (this.tmp & 0xFF) as base.u8
+                    seg ~mod+= 1
+                }
+            }
+            ch ~mod+= 1
+        }
+    } else if args.blk == 0 {
+        ch = 0
+        while (ch <= this.nch) and (ch < 8) {
+            this.dba[((ch & 7) ~mod* 32) & 255] = 2
+            ch ~mod+= 1
+        }
+    }
+    if this.overrun {
+        return "#truncated AC-3 frame"
+    }
+    // Bit allocation.
+    ch = first
+    while (ch <= this.nch) and (ch < 7) {
+        c = ch.min(no_more_than: 6)
+        status = this.allocate!(ch: c)
+        if not status.is_ok() {
+            return status
+        }
+        ch ~mod+= 1
+    }
+    // Skip field.
+    present = 0
+    if this.skip_syntax <> 0 {
+        present = this.bits!(src: args.src, n: 1)
+    }
+    if present <> 0 {
+        skipl = this.bits!(src: args.src, n: 9)
+        this.skip!(n: 8 * (skipl & 511))
+    }
+    this.cur_blk = args.blk
+    status = this.decode_coefficients!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.overrun {
+        return "#truncated AC-3 frame"
+    }
+    this.synthesize_block!(blk: args.blk, slot: args.slot)
+    return ok
+}
+
+pri func decoder.allocate!(ch: base.u32[..= 6]) base.status {
+    var lo     : base.u64[..= 1536]
+    var dlo    : base.u64[..= 192]
+    var status : base.status
+    var k      : base.u64
+
+    lo = (args.ch as base.u64) * 256
+    dlo = (args.ch as base.u64) * 32
+    if this.start_freq[args.ch & 7] >= this.end_freq[args.ch & 7] {
+        k = 0
+        while k < 256 {
+            this.bap[lo + k] = 0
+            k ~mod+= 1
+        }
+        return ok
+    }
+    this.allocator.set_parameters!(fscod: this.fscod, sr_shift: this.sr_shift, sdcycod: this.sdcycod,
+            fdcycod: this.fdcycod, sgaincod: this.sgaincod, dbpbcod: this.dbpbcod, floorcod: this.floorcod)
+    status = this.allocator.allocate!(exps: this.dexps[lo ..], bap: this.bap[lo ..],
+            start: this.start_freq[args.ch & 7], end: this.end_freq[args.ch & 7],
+            fgaincod: this.fgain[args.ch & 7], csnroffst: this.csnr[args.ch & 7], fsnroffst: this.fsnr[args.ch & 7],
+            lfe: (args.ch == this.lfe_ch) and (args.ch <> 0), cpl_fleak: this.cpl_fleak, cpl_sleak: this.cpl_sleak,
+            hebap: this.uses_aht[args.ch & 7] <> 0, dba: this.dba[dlo ..])
+    if not status.is_ok() {
+        return "#invalid AC-3 frame"
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------- mantissas
+
+// (2 code - (levels - 1)) / levels * 2^-e in Q58, rounded to nearest.
+pri func decoder.symmetric(code: base.u32, levels: base.u32, e: base.u32) base.u64 {
+    var num : base.u64
+    var neg : base.bool
+    var q   : base.u64
+    var d   : base.u64
+
+    if (args.levels == 0) or (args.levels > 15) or (args.code > 15) or (args.e > 24) {
+        return 0
+    }
+    num = (2 * (args.code as base.u64)) ~mod- ((args.levels - 1) as base.u64)
+    neg = (num >> 63) <> 0
+    if neg {
+        num = (0 as base.u64) ~mod- num
+    }
+    num = (num & 31) << (58 - args.e)
+    d = args.levels as base.u64
+    if d == 0 {
+        return 0
+    }
+    q = (num ~mod+ (d >> 1)) / d
+    if neg {
+        return (0 as base.u64) ~mod- q
+    }
+    return q
+}
+
+// Mantissas of channel ch (0 for coupling) into coef[(ch & 7) * 256 + start .. end].
+pri func decoder.decode_mantissas!(src: roslice base.u8, ch: base.u32[..= 6]) {
+    var lo     : base.u32[..= 1536]
+    var k      : base.u32
+    var end    : base.u32
+    var bap    : base.u32
+    var e      : base.u32[..= 24]
+    var b8     : base.u8[..= 24]
+    var dither : base.bool
+    var r      : base.u32
+    var d      : base.u64
+    var g      : base.u32
+    var q      : base.u32[..= 16]
+    var m      : base.u32
+    var v      : base.u64
+
+    lo = args.ch * 256
+    dither = (args.ch == 0) or (this.dither_flag[args.ch & 7] <> 0)
+    k = this.start_freq[args.ch & 7]
+    end = this.end_freq[args.ch & 7].min(no_more_than: 256)
+    if this.uses_aht[args.ch & 7] <> 0 {
+        // Block 0 reads all six blocks' values; each block shifts its own.
+        if this.cur_blk == 0 {
+            this.decode_aht!(src: args.src, ch: args.ch)
+        }
+        while k < end {
+            b8 = this.dexps[(lo ~mod+ k) & 2047].min(no_more_than: 24)
+            e = b8 as base.u32
+            v = this.aht_pre[((((lo ~mod+ k) & 2047) ~mod* 6) ~mod+ this.cur_blk) & 16383]
+            this.coef[(lo ~mod+ k) & 2047] = this.util.sign_extend_rshift_u64(a: v, n: e)
+            k ~mod+= 1
+        }
+        return nothing
+    }
+    while k < end {
+        bap = this.bap[(lo ~mod+ k) & 2047] as base.u32
+        b8 = this.dexps[(lo ~mod+ k) & 2047].min(no_more_than: 24)
+        e = b8 as base.u32
+        v = 0
+        if bap == 0 {
+            if dither {
+                r = this.lfg_get!()
+                // (((r >> 8) * 181) >> 8) - 5931008, over 2^23.
+                d = ((((r >> 8) ~mod* 181) >> 8) as base.u64) ~mod- 5931008
+                v = d ~mod<< (35 - e)
+            }
+        } else if bap == 1 {
+            if this.b1_count > 0 {
+                this.b1_count -= 1
+                if this.b1_count == 1 {
+                    g = (this.b1_codes >> 4) & 15
+                } else {
+                    g = this.b1_codes & 15
+                }
+                v = this.symmetric(code: g, levels: 3, e: e)
+            } else {
+                g = this.bits!(src: args.src, n: 5)
+                if g < 27 {
+                    v = this.symmetric(code: g / 9, levels: 3, e: e)
+                    this.b1_codes = ((((g & 31) / 3) % 3) << 4) | (g % 3)
+                } else {
+                    v = this.symmetric(code: 3, levels: 3, e: e)
+                    this.b1_codes = ((((g ~mod- 27) & 7) / 3) << 4) | (((g ~mod- 27) & 7) % 3)
+                }
+                this.b1_count = 2
+            }
+        } else if bap == 2 {
+            if this.b2_count > 0 {
+                this.b2_count -= 1
+                if this.b2_count == 1 {
+                    g = (this.b2_codes >> 4) & 15
+                } else {
+                    g = this.b2_codes & 15
+                }
+                v = this.symmetric(code: g, levels: 5, e: e)
+            } else {
+                g = this.bits!(src: args.src, n: 7)
+                v = this.symmetric(code: g / 25, levels: 5, e: e)
+                this.b2_codes = (((g % 25) / 5) << 4) | (g % 5)
+                this.b2_count = 2
+            }
+        } else if bap == 3 {
+            this.tmp = this.bits!(src: args.src, n: 3)
+            v = this.symmetric(code: this.tmp, levels: 7, e: e)
+        } else if bap == 4 {
+            if this.b4_count > 0 {
+                this.b4_count = 0
+                v = this.symmetric(code: this.b4_code, levels: 11, e: e)
+            } else {
+                g = this.bits!(src: args.src, n: 7)
+                v = this.symmetric(code: g / 11, levels: 11, e: e)
+                this.b4_code = g % 11
+                this.b4_count = 1
+            }
+        } else if bap == 5 {
+            this.tmp = this.bits!(src: args.src, n: 4)
+            v = this.symmetric(code: this.tmp, levels: 15, e: e)
+        } else {
+            q = AC3_QUANT_BITS[bap.min(no_more_than: 15)]
+            if q > 0 {
+                m = this.bits!(src: args.src, n: q)
+                // m / 2^(q - 1) * 2^-e: sign-extend q bits, shift to Q58.
+                v = this.util.sign_extend_rshift_u64(a: (m as base.u64) ~mod<< ((64 - q) & 63), n: (64 - q) & 63)
+                v = v ~mod<< ((59 - q) - e)
+            }
+        }
+        this.coef[(lo ~mod+ k) & 2047] = v
+        k ~mod+= 1
+    }
+}
+
+// AHT mantissas of channel ch, all six blocks (A/52 Annex E 3.4; FFmpeg's
+// ff_eac3_decode_transform_coeffs_aht_ch), into pre as Q58 values after the
+// 6-point inverse DCT y[n] = x[0] + sqrt(2) sum x[j] cos(pi (2n + 1) j / 12):
+// VQ vectors v / 2^15, dither ((r & 0x7FFFFF) - 0x400000) / 2^23, GAQ
+// mantissas m / 2^(bits - 1), without gain the symmetric remap
+// m (1 + a) / 2^(bits - 1), and large mantissas m (1 + a) / 2^(mbits - 1) + b,
+// with Table E.2.6's Q15 a and b. Values reach the transform exactly; the
+// transform rounds each product. Every value x
+// is below 1.15 in magnitude, so |y| < 1.15 (1 + sqrt(2) 5) < 10 and the
+// saturation at 16 never acts; it only keeps the bound visible.
+pri func decoder.decode_aht!(src: roslice base.u8, ch: base.u32[..= 6]) {
+    var lo      : base.u32[..= 1536]
+    var k       : base.u32
+    var end     : base.u32
+    var mode    : base.u32
+    var end_bap : base.u32
+    var ng      : base.u32
+    var gs      : base.u32
+    var gc      : base.u32
+    var code    : base.u32
+    var hebap   : base.u32
+    var bits    : base.u32[..= 16]
+    var lg      : base.u32
+    var gbits   : base.u32[..= 16]
+    var mbits   : base.u32[..= 16]
+    var blk     : base.u32
+    var j       : base.u32
+    var m       : base.u32
+    var r       : base.u32
+    var mant    : base.u64
+    var v       : base.u64
+    var a       : base.u64
+    var neg     : base.bool
+    var acc     : base.u64
+    var w       : base.u64
+    var t       : base.u32
+
+    lo = args.ch * 256
+    k = this.start_freq[args.ch & 7]
+    end = this.end_freq[args.ch & 7].min(no_more_than: 256)
+    mode = this.bits!(src: args.src, n: 2)
+    end_bap = 12
+    if mode >= 2 {
+        end_bap = 17
+    }
+    if (mode == 1) or (mode == 2) {
+        while k < end {
+            hebap = this.bap[(lo ~mod+ k) & 2047] as base.u32
+            if (hebap > 7) and (hebap < end_bap) {
+                this.tmp = this.bits!(src: args.src, n: 1)
+                this.gaq[ng & 255] = ((this.tmp & 1) << ((mode ~mod- 1) & 1)) as base.u8
+                ng ~mod+= 1
+            }
+            k ~mod+= 1
+        }
+    } else if mode == 3 {
+        gc = 2
+        while k < end {
+            hebap = this.bap[(lo ~mod+ k) & 2047] as base.u32
+            if (hebap > 7) and (hebap < 17) {
+                if gc == 2 {
+                    code = this.bits!(src: args.src, n: 5)
+                    code = code.min(no_more_than: 26)
+                    this.gaq[ng & 255] = (code / 9) as base.u8
+                    this.gaq[(ng ~mod+ 1) & 255] = ((code % 9) / 3) as base.u8
+                    this.gaq[(ng ~mod+ 2) & 255] = (code % 3) as base.u8
+                    ng ~mod+= 3
+                    gc = 0
+                } else {
+                    gc ~mod+= 1
+                }
+            }
+            k ~mod+= 1
+        }
+    }
+    k = this.start_freq[args.ch & 7]
+    while k < end {
+        t = this.bap[(lo ~mod+ k) & 2047] as base.u32
+        hebap = t.min(no_more_than: 19)
+        bits = AC3_BITS_VS_HEBAP[hebap]
+        if hebap == 0 {
+            blk = 0
+            while blk < 6 {
+                r = this.lfg_get!()
+                this.aht_x[blk & 7] = (((r & 0x7F_FFFF) as base.u64) ~mod- 0x40_0000) ~mod<< 35
+                blk ~mod+= 1
+            }
+        } else if hebap < 8 {
+            m = this.bits!(src: args.src, n: bits)
+            t = (AC3_VQ_START[hebap] ~mod+ m) ~mod* 6
+            j = t.min(no_more_than: 5730)
+            blk = 0
+            while blk < 6 {
+                t = j ~mod+ blk
+                w = AC3_VQ[t.min(no_more_than: 5735)] as base.u64
+                this.aht_x[blk & 7] = this.util.sign_extend_rshift_u64(a: w ~mod<< 48, n: 48) ~mod<< 43
+                blk ~mod+= 1
+            }
+        } else {
+            lg = 0
+            if (mode <> 0) and (hebap < end_bap) {
+                t = this.gaq[gs & 255] as base.u32
+                lg = t.min(no_more_than: 2)
+                gs ~mod+= 1
+            }
+            t = bits ~mod- lg
+            gbits = t.min(no_more_than: 16)
+            blk = 0
+            while blk < 6 {
+                m = this.bits!(src: args.src, n: gbits)
+                if (gbits > 0) and (gbits < 17) {
+                    mant = this.util.sign_extend_rshift_u64(a: (m as base.u64) ~mod<< ((64 - gbits) & 63), n: (64 - gbits) & 63)
+                } else {
+                    mant = 0
+                }
+                if (lg <> 0) and (gbits > 0) and (m == ((1 as base.u32) << ((gbits ~mod- 1) & 15))) {
+                    // A large mantissa: m (1 + a) / 2^(mbits - 1) + b.
+                    t = (bits ~mod+ lg) ~mod- 2
+                    mbits = t.min(no_more_than: 16)
+                    m = this.bits!(src: args.src, n: mbits)
+                    if mbits > 0 {
+                        mant = this.util.sign_extend_rshift_u64(a: (m as base.u64) ~mod<< ((64 - mbits) & 63), n: (64 - mbits) & 63)
+                    } else {
+                        mant = 0
+                    }
+                    t = ((hebap ~mod- 8) ~mod* 2) ~mod+ (lg ~mod- 1)
+                    t = t.min(no_more_than: 17)
+                    a = this.util.sign_extend_rshift_u64(a: (AC3_GAQ_A[t] as base.u64) ~mod<< 48, n: 48)
+                    v = (mant ~mod* (32768 ~mod+ a)) ~mod<< ((44 ~mod- mbits) & 63)
+                    if (mant >> 63) == 0 {
+                        v ~mod+= (1 as base.u64) ~mod<< ((58 ~mod- lg) & 63)
+                    } else {
+                        w = AC3_GAQ_B[t] as base.u64
+                        v ~mod+= this.util.sign_extend_rshift_u64(a: w ~mod<< 48, n: 48) ~mod<< 43
+                    }
+                } else if lg <> 0 {
+                    v = mant ~mod<< ((59 ~mod- bits) & 63)
+                } else {
+                    // Gk = 1: the symmetric remap y = x + a x with Table E.2.6's
+                    // Q15 a, exactly: m (32768 + a) / 2^(bits + 14).
+                    t = hebap ~mod- 8
+                    t = t.min(no_more_than: 11)
+                    a = AC3_GAQ_REMAP_1[t] as base.u64
+                    v = (mant ~mod* (32768 ~mod+ a)) ~mod<< ((44 ~mod- bits) & 63)
+                }
+                this.aht_x[blk & 7] = v
+                blk ~mod+= 1
+            }
+        }
+        blk = 0
+        while blk < 6 {
+            acc = this.aht_x[0]
+            j = 1
+            while j < 6 {
+                t = ((((blk & 7) * 2) + 1) ~mod* j) % 24
+                m = t.min(no_more_than: 23)
+                acc ~mod+= this.wide.mul_shift(a: this.aht_x[j & 7], b: AC3_AHT_COS_Q61[m], shift: 61)
+                j ~mod+= 1
+            }
+            if ((acc >> 63) == 0) and (acc >= 0x4000_0000_0000_0000) {
+                acc = 0x3FFF_FFFF_FFFF_FFFF
+            } else if ((acc >> 63) <> 0) and (acc < 0xC000_0000_0000_0000) {
+                acc = 0xC000_0000_0000_0000
+            }
+            this.aht_pre[((((lo ~mod+ k) & 2047) ~mod* 6) ~mod+ blk) & 16383] = acc
+            blk ~mod+= 1
+        }
+        k ~mod+= 1
+    }
+}
+
+// Mantissas of every channel in bitstream order, the coupling channel after
+// the first coupled channel, then uncoupling and dither removal (FFmpeg's
+// decode_transform_coeffs).
+pri func decoder.decode_coefficients!(src: roslice base.u8) base.status {
+    var ch      : base.u32
+    var c       : base.u32[..= 6]
+    var got_cpl : base.bool
+    var end     : base.u32
+    var k       : base.u32
+
+    this.b1_count = 0
+    this.b2_count = 0
+    this.b4_count = 0
+    ch = 1
+    while (ch <= this.nch) and (ch < 7) {
+        c = ch.min(no_more_than: 6)
+        this.decode_mantissas!(src: args.src, ch: c)
+        if this.in_cpl[c & 7] <> 0 {
+            if not got_cpl {
+                this.decode_mantissas!(src: args.src, ch: 0)
+                this.uncouple!()
+                got_cpl = true
+            }
+            end = this.end_freq[0]
+        } else {
+            end = this.end_freq[c & 7]
+        }
+        k = end
+        while k < 256 {
+            this.coef[((c as base.u32) * 256) + k] = 0
+            k ~mod+= 1
+        }
+        ch ~mod+= 1
+    }
+    ch = 1
+    while (ch <= this.fbw) and (ch < 7) {
+        c = ch.min(no_more_than: 6)
+        if (this.dither_flag[c & 7] == 0) and (this.in_cpl[c & 7] <> 0) {
+            k = this.start_freq[0]
+            while (k < this.end_freq[0]) and (k < 256) {
+                if this.bap[k] == 0 {
+                    this.coef[((c as base.u32) * 256) + k] = 0
+                }
+                k ~mod+= 1
+            }
+        }
+        ch ~mod+= 1
+    }
+    return ok
+}
+
+// Coupled channels' bins from the coupling channel: cpl * m 2^-s per band.
+pri func decoder.uncouple!() {
+    var b   : base.u32
+    var bnd : base.u32
+    var be  : base.u32
+    var ch  : base.u32
+    var k   : base.u32
+    var m   : base.u64
+    var s   : base.u32[..= 64]
+    var s8  : base.u8[..= 64]
+    var v   : base.u64
+    var neg : base.bool
+
+    b = this.start_freq[0]
+    while (bnd < this.num_cpl_bands) and (bnd < 32) {
+        be = b ~mod+ this.cpl_band_size[bnd & 31]
+        ch = 1
+        while (ch <= this.fbw) and (ch < 8) {
+            if this.in_cpl[ch & 7] <> 0 {
+                m = this.cpl_coord_m[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255] as base.u64
+                s8 = this.cpl_coord_s[(((ch & 7) ~mod* 32) ~mod+ bnd) & 255].min(no_more_than: 64)
+                s = s8 as base.u32
+                neg = (ch == 2) and (this.phase_flags[bnd & 31] <> 0)
+                k = b
+                while (k < be) and (k < 256) {
+                    v = this.wide.mul_shift(a: this.coef[k], b: m, shift: s)
+                    if neg {
+                        v = (0 as base.u64) ~mod- v
+                    }
+                    this.coef[(((ch & 7) ~mod* 256) ~mod+ k) & 2047] = v
+                    k ~mod+= 1
+                }
+            }
+            ch ~mod+= 1
+        }
+        b = be
+        bnd ~mod+= 1
+    }
+}
+
+// Rematrixing, the dynamic range gain and the inverse transform of every
+// channel of the block.
+pri func decoder.synthesize_block!(blk: base.u32[..= 5], slot: base.u32) {
+    var end   : base.u32
+    var bnd   : base.u32
+    var k     : base.u32
+    var kend  : base.u32
+    var a     : base.u64
+    var b     : base.u64
+    var ch    : base.u32
+    var lo    : base.u32
+    var gm    : base.u64
+    var shift : base.u32[..= 64]
+    var gv    : base.u32
+
+    if this.acmod == 2 {
+        end = this.end_freq[1].min(no_more_than: this.end_freq[2])
+        while (bnd < this.num_remat) and (bnd < 4) {
+            if this.remat_flags[bnd & 3] <> 0 {
+                kend = end.min(no_more_than: AC3_REMATRIX_BAND[bnd + 1])
+                k = AC3_REMATRIX_BAND[bnd]
+                while (k < kend) and (k < 256) {
+                    a = this.coef[256 + k]
+                    b = this.coef[512 + k]
+                    this.coef[256 + k] = a ~mod+ b
+                    this.coef[512 + k] = a ~mod- b
+                    k ~mod+= 1
+                }
+            }
+            bnd ~mod+= 1
+        }
+    }
+    if this.spx_in_use <> 0 {
+        this.apply_spx!()
+    }
+    ch = 1
+    while (ch <= this.nch) and (ch < 7) {
+        // Dual mono: channel 1 takes dynrng (stored in 1), the rest dynrng2.
+        gm = this.dyn_m0 as base.u64
+        gv = this.dyn_v0
+        if (this.acmod == 0) and (ch == 1) {
+            gm = this.dyn_m1 as base.u64
+            gv = this.dyn_v1
+        }
+        // X (Q54) = C (Q58) m 2^(v + 1): shift 3 - v = 12 - (v + 9).
+        shift = (12 ~mod- (gv & 7)) & 15
+        lo = (ch & 7) * 256
+        k = 0
+        while k < 256 {
+            this.transform.spectrum[k] = this.wide.mul_shift(a: this.coef[(lo ~mod+ k) & 2047], b: gm, shift: shift)
+            k ~mod+= 1
+        }
+        this.transform.synthesize!(slot: (args.slot ~mod+ ch) ~mod- 1,
+                short: this.block_switch[ch & 7] <> 0,
+                base: ((((args.slot ~mod+ ch) ~mod- 1) & 15) << 11) | (args.blk << 8))
+        ch ~mod+= 1
+    }
+}
+
+// Decodes the frame at the start of src, whose header parse_header has read,
+// into delay and output slots slot ..
+pri func decoder.decode_frame!(src: roslice base.u8, slot: base.u32) base.status {
+    var status : base.status
+    var blk    : base.u32
+
+    status = this.setup_frame!()
+    if not status.is_ok() {
+        return status
+    }
+    this.bit_end = (this.frame_size as base.u64) * 8
+    if this.bsid > 10 {
+        status = this.parse_audfrm!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.overrun {
+            return "#truncated AC-3 frame"
+        }
+    }
+    while (blk < this.nblocks) and (blk < 6) {
+        status = this.decode_block!(src: args.src, blk: blk, slot: args.slot)
+        if not status.is_ok() {
+            return status
+        }
+        blk ~mod+= 1
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------- units
+
+// Decodes one unit (from find_unit) into interleaved little-endian Q24
+// words, nblocks * 256 samples per channel in FFmpeg's channel order. A unit
+// FFmpeg skips (a dependent or nonzero-substream frame first) or drops (a
+// following frame whose header fails) gives zero samples. Errors leave the
+// state partly updated, as FFmpeg's does.
+pub func decoder.decode_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status   : base.status
+    var rest     : roslice base.u8
+    var pos      : base.u64
+    var i_acmod  : base.u32
+    var i_lfeon  : base.u32
+    var i_blocks : base.u32
+    var i_rate   : base.u32
+    var has_dep  : base.bool
+    var d_acmod  : base.u32
+    var d_lfeon  : base.u32
+    var d_nch    : base.u32
+    var d_chmap  : base.u32
+    var d_has    : base.bool
+    var drop     : base.bool
+
+    this.out_samples = 0
+    this.out_channels = 0
+    status = this.parse_header!(src: args.src)
+    if status == "#E-AC-3 substream" {
+        return ok
+    } else if not status.is_ok() {
+        return status
+    }
+    if this.frame_type == 1 {
+        return ok
+    }
+    if (this.frame_size as base.u64) > args.src.length() {
+        return "#truncated AC-3 frame"
+    }
+    status = this.decode_frame!(src: args.src, slot: 0)
+    if not status.is_ok() {
+        return status
+    }
+    i_acmod = this.acmod
+    i_lfeon = this.lfeon
+    i_blocks = this.nblocks
+    i_rate = this.rate
+    pos = this.frame_size as base.u64
+    if pos <= args.src.length() {
+        rest = args.src[pos ..]
+        if rest.length() > 16 {
+            status = this.parse_header!(src: rest)
+            if not status.is_ok() {
+                drop = true
+            } else if (this.frame_type == 1) and (this.nblocks == i_blocks) and (this.rate == i_rate) {
+                if (this.frame_size as base.u64) > rest.length() {
+                    return "#truncated AC-3 frame"
+                }
+                status = this.decode_frame!(src: rest, slot: 8)
+                if not status.is_ok() {
+                    return status
+                }
+                has_dep = true
+                d_acmod = this.acmod
+                d_lfeon = this.lfeon
+                d_nch = this.nch
+                d_chmap = this.chanmap
+                d_has = this.has_chanmap
+                pos ~mod+= this.frame_size as base.u64
+                if pos <= args.src.length() {
+                    rest = args.src[pos ..]
+                    if rest.length() > 16 {
+                        status = this.parse_header!(src: rest)
+                        if not status.is_ok() {
+                            drop = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if drop {
+        return ok
+    }
+    this.assemble!(i_acmod: i_acmod, i_lfeon: i_lfeon, has_dep: has_dep, d_acmod: d_acmod,
+            d_lfeon: d_lfeon, d_nch: d_nch, d_chmap: d_chmap, d_has: d_has)
+    this.out_rate = i_rate
+    status = this.write_output!(dst: args.dst, blocks: i_blocks)
+    return status
+}
+
+// The rank of channel bit b among the bits of mask.
+pri func decoder.rank(mask: base.u64, b: base.u32) base.u32 {
+    var below : base.u64
+    var n     : base.u32
+
+    below = args.mask & (((1 as base.u64) ~mod<< (args.b & 63)) ~mod- 1)
+    while below <> 0 {
+        n ~mod+= 1
+        below &= below ~mod- 1
+    }
+    return n
+}
+
+// Output order (slot per output channel, 0xFF for silence) and mask: the
+// independent channels at their speaker bits, the dependent frame's coded
+// channels at its chanmap locations (ac3_reference.py _correct_order).
+pri func decoder.assemble!(i_acmod: base.u32, i_lfeon: base.u32, has_dep: base.bool, d_acmod: base.u32,
+        d_lfeon: base.u32, d_nch: base.u32, d_chmap: base.u32, d_has: base.bool) {
+    var ich   : base.u64
+    var mask  : base.u64
+    var dmask : base.u64
+    var loc   : base.u64
+    var i     : base.u32
+    var j     : base.u32
+    var n     : base.u32
+    var b     : base.u32
+    var nlocs : base.u32
+    var map   : base.u32
+    var r     : base.u32
+
+    ich = AC3_LAYOUTS[args.i_acmod & 7]
+    if args.i_lfeon <> 0 {
+        ich |= 8
+    }
+    i = 0
+    while i < 16 {
+        this.order[i & 15] = 0xFF
+        i ~mod+= 1
+    }
+    map = ((args.i_acmod & 7) * 16) + ((args.i_lfeon & 1) * 8)
+    if not args.has_dep {
+        n = AC3_FBW_CHANNELS[args.i_acmod & 7] + (args.i_lfeon & 1)
+        i = 0
+        while (i < n) and (i < 8) {
+            this.order[i & 15] = AC3_OUTPUT_MAP[(map ~mod+ i) & 127]
+            i ~mod+= 1
+        }
+        this.out_channels = n
+        this.out_mask = ich
+        return nothing
+    }
+    mask = ich
+    if args.d_has {
+        i = 0
+        while i < 16 {
+            if (args.d_chmap & ((0x8000 as base.u32) >> i)) <> 0 {
+                mask |= EAC3_CHANMAP_LOCATIONS[i]
+            }
+            i ~mod+= 1
+        }
+    }
+    // Independent channels: FFmpeg-order channel j has the j-th bit of ich.
+    j = 0
+    b = 0
+    while b < 64 {
+        if ((ich >> b) & 1) <> 0 {
+            r = this.rank(mask: mask, b: b)
+            this.order[r & 15] = AC3_OUTPUT_MAP[(map ~mod+ (j & 7)) & 127]
+            j ~mod+= 1
+        }
+        b ~mod+= 1
+    }
+    // The dependent frame's coded channels, in bitstream order, take locs.
+    nlocs = 0
+    if args.d_has {
+        i = 0
+        while i < 16 {
+            if (args.d_chmap & ((0x8000 as base.u32) >> i)) <> 0 {
+                loc = EAC3_CHANMAP_LOCATIONS[i]
+                b = 0
+                while b < 64 {
+                    if ((loc >> b) & 1) <> 0 {
+                        this.locs[nlocs & 63] = b as base.u8
+                        nlocs ~mod+= 1
+                        if (i < 5) or (i == 15) {
+                            break
+                        }
+                    }
+                    b ~mod+= 1
+                }
+            }
+            i ~mod+= 1
+        }
+    } else {
+        dmask = AC3_LAYOUTS[args.d_acmod & 7]
+        if args.d_lfeon <> 0 {
+            dmask |= 8
+        }
+        map = ((args.d_acmod & 7) * 16) + ((args.d_lfeon & 1) * 8)
+        j = 0
+        b = 0
+        while b < 64 {
+            if ((dmask >> b) & 1) <> 0 {
+                this.locs[AC3_OUTPUT_MAP[(map ~mod+ (j & 7)) & 127]] = b as base.u8
+                j ~mod+= 1
+            }
+            b ~mod+= 1
+        }
+        nlocs = j
+    }
+    i = 0
+    while (i < args.d_nch) and (i < nlocs) and (i < 64) {
+        b = this.locs[i & 63] as base.u32
+        if ((mask >> (b & 63)) & 1) <> 0 {
+            r = this.rank(mask: mask, b: b)
+            this.order[r & 15] = (8 + i) as base.u8
+        }
+        i ~mod+= 1
+    }
+    n = 0
+    loc = mask
+    while loc <> 0 {
+        n ~mod+= 1
+        loc &= loc ~mod- 1
+    }
+    this.out_channels = n.min(no_more_than: 16)
+    this.out_mask = mask
+}
+
+pri func decoder.write_output!(dst: slice base.u8, blocks: base.u32) base.status {
+    var total : base.u64
+    var nb    : base.u32[..= 6]
+    var s     : base.u32
+    var o     : base.u32
+    var slot  : base.u32
+    var word  : base.u32
+    var d     : slice base.u8
+    var w4    : slice base.u8
+
+    nb = args.blocks.min(no_more_than: 6)
+    total = (((this.out_channels & 31) as base.u64) * ((nb * 256) as base.u64)) * 4
+    if total > args.dst.length() {
+        return "#AC-3 output buffer too short"
+    }
+    d = args.dst
+    while s < this.blocks_samples(blocks: args.blocks) {
+        o = 0
+        while (o < this.out_channels) and (o < 16) {
+            slot = this.order[o & 15] as base.u32
+            word = 0
+            if slot < 16 {
+                word = this.transform.pcm[((slot << 11) | (s & 2047)) & 32767]
+            }
+            if d.length() >= 4 {
+                w4 = d[.. 4]
+                w4.poke_u32le!(a: word)
+                d = d[4 ..]
+            }
+            o ~mod+= 1
+        }
+        s ~mod+= 1
+    }
+    this.out_samples = this.blocks_samples(blocks: args.blocks)
+    return ok
+}
+
+pri func decoder.blocks_samples(blocks: base.u32) base.u32 {
+    return args.blocks.min(no_more_than: 6) * 256
+}

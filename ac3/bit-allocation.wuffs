@@ -1,0 +1,322 @@
+// AC-3 and E-AC-3 parametric bit allocation (ATSC A/52 section 7.2, and
+// Annex E's high-efficiency bap table for AHT channels). Integer arithmetic,
+// so the result must equal ac3_reference.py's bit_alloc (and FFmpeg's
+// ff_ac3_bit_alloc_calc_psd, _calc_mask and bit_alloc_calc_bap) exactly.
+//
+// Signed quantities (leaks, excitation, mask, offsets) are held as 32-bit
+// two's complement words in base.u32 with ~mod arithmetic; every magnitude
+// stays below 2^16, so no step wraps.
+
+pub status "#invalid AC-3 bit allocation"
+
+pub struct bit_allocator?(
+    psd        : array[256] base.u32,
+    band_psd   : array[64] base.u32,
+    excite     : array[64] base.u32,
+    mask       : array[64] base.u32,
+    sr_code    : base.u32[..= 2],
+    sr_shift   : base.u32[..= 3],
+    slow_decay : base.u32,
+    fast_decay : base.u32,
+    slow_gain  : base.u32,
+    db_per_bit : base.u32,
+    floor      : base.u32,
+)
+
+// The signed maximum of two two's complement words.
+pri func bit_allocator.smax(a: base.u32, b: base.u32) base.u32 {
+    if (args.a ^ 0x8000_0000) >= (args.b ^ 0x8000_0000) {
+        return args.a
+    }
+    return args.b
+}
+
+// A/52 lowcomp for bands below 20 (c is 384 or 320).
+pri func bit_allocator.lowcomp1(a: base.u32, b0: base.u32, b1: base.u32, c: base.u32) base.u32 {
+    if (args.b0 ~mod+ 256) == args.b1 {
+        return args.c
+    }
+    if args.b0 > args.b1 {
+        if args.a > 64 {
+            return args.a - 64
+        }
+        return 0
+    }
+    return args.a
+}
+
+pri func bit_allocator.lowcomp(a: base.u32, b0: base.u32, b1: base.u32, band: base.u32) base.u32 {
+    if args.band < 7 {
+        return this.lowcomp1(a: args.a, b0: args.b0, b1: args.b1, c: 384)
+    }
+    if args.band < 20 {
+        return this.lowcomp1(a: args.a, b0: args.b0, b1: args.b1, c: 320)
+    }
+    if args.a > 128 {
+        return args.a - 128
+    }
+    return 0
+}
+
+// Sets the frame's bit allocation parameters from their codes: fscod (0 to
+// 2), the rate shift (0 for every rate Moonshot decodes), sdcycod, fdcycod,
+// sgaincod, dbpbcod and floorcod.
+pub func bit_allocator.set_parameters!(fscod: base.u32, sr_shift: base.u32, sdcycod: base.u32, fdcycod: base.u32, sgaincod: base.u32, dbpbcod: base.u32, floorcod: base.u32) {
+    this.sr_code = args.fscod.min(no_more_than: 2)
+    this.sr_shift = args.sr_shift.min(no_more_than: 3)
+    this.slow_decay = AC3_SLOW_DECAY[args.sdcycod & 3] >> this.sr_shift
+    this.fast_decay = AC3_FAST_DECAY[args.fdcycod & 3] >> this.sr_shift
+    this.slow_gain = AC3_SLOW_GAIN[args.sgaincod & 3]
+    this.db_per_bit = AC3_DB_PER_BIT[args.dbpbcod & 3]
+    this.floor = AC3_FLOOR[args.floorcod & 7]
+}
+
+// Computes bap[start .. end), end at most 253, from the exponents exps[start .. end) (both
+// indexed by bin, at least 256 long) and zeroes the rest of bap. fgaincod,
+// csnroffst and fsnroffst are the channel's codes; cpl_fleak and cpl_sleak
+// the coupling leak codes (used when start is above bin 0); hebap selects
+// Annex E's table. dba is the channel's delta bit allocation: mode (0 reuse,
+// 1 new, 2 none), nsegs, then offset, length and value per segment.
+pub func bit_allocator.allocate!(exps: roslice base.u8, bap: slice base.u8, start: base.u32, end: base.u32, fgaincod: base.u32, csnroffst: base.u32, fsnroffst: base.u32, lfe: base.bool, cpl_fleak: base.u32, cpl_sleak: base.u32, hebap: base.bool, dba: roslice base.u8) base.status {
+    var b          : base.u32
+    var band       : base.u32
+    var band_start : base.u32
+    var band_end   : base.u32
+    var end1       : base.u32
+    var begin      : base.u32
+    var v          : base.u32
+    var p          : base.u32
+    var mx         : base.u32
+    var adr        : base.u32
+    var e          : base.u32
+    var snr        : base.u32
+    var fast_gain  : base.u32
+    var lowcomp    : base.u32
+    var fastleak   : base.u32
+    var slowleak   : base.u32
+    var tmp        : base.u32
+    var stop       : base.bool
+    var mode       : base.u32
+    var nsegs      : base.u32
+    var seg        : base.u32
+    var pos        : base.u32
+    var offset     : base.u32
+    var length     : base.u32
+    var value      : base.u32
+    var delta      : base.u32
+    var m          : base.u32
+    var bi         : base.u64
+    var rest       : roslice base.u8
+
+    if (args.start >= args.end) or (args.end > 253) {
+        return "#invalid AC-3 bit allocation"
+    }
+    if (args.exps.length() < 256) or (args.bap.length() < 256) {
+        return "#invalid AC-3 bit allocation"
+    }
+    b = 0
+    while b < 256 {
+        bi = b as base.u64
+        if bi < args.bap.length() {
+            args.bap[bi] = 0
+        }
+        b ~mod+= 1
+    }
+    snr = (((args.csnroffst & 63) ~mod- 15) ~mod<< 4) ~mod+ (args.fsnroffst & 15)
+    snr = snr ~mod<< 2
+    if snr == 0xFFFF_FC40 {
+        return ok
+    }
+    fast_gain = AC3_FAST_GAIN[args.fgaincod & 7]
+
+    // Exponents to power spectral density, integrated per band. Bands past
+    // the last are zero: the excitation's lowcomp looks one band ahead, and
+    // with fewer than 22 bands it reads them (FFmpeg reads whatever an
+    // earlier block left there; real streams have more bands, except LFE,
+    // whose lookahead stays within its 7 bands).
+    b = 0
+    while b < 64 {
+        this.band_psd[b & 63] = 0
+        b ~mod+= 1
+    }
+    b = args.start
+    while b < args.end {
+        bi = b as base.u64
+        e = 25
+        if bi < args.exps.length() {
+            e = args.exps[bi] as base.u32
+        }
+        if e > 24 {
+            return "#invalid AC-3 bit allocation"
+        }
+        this.psd[b & 255] = 3072 - (e << 7)
+        b ~mod+= 1
+    }
+    b = args.start
+    band = AC3_BIN_TO_BAND[args.start & 255]
+    while true {
+        v = this.psd[b & 255]
+        b ~mod+= 1
+        band_end = AC3_BAND_START[(band ~mod+ 1) & 63].min(no_more_than: args.end)
+        while b < band_end {
+            p = this.psd[b & 255]
+            mx = v
+            if p > mx {
+                mx = p
+            }
+            adr = mx ~mod- (((v ~mod+ p) ~mod+ 1) >> 1)
+            v = mx ~mod+ AC3_LOG_ADD[adr.min(no_more_than: 255)]
+            b ~mod+= 1
+        }
+        this.band_psd[band & 63] = v
+        band = (band ~mod+ 1) & 63
+        if args.end <= AC3_BAND_START[band] {
+            break
+        }
+    }
+
+    // Excitation.
+    band_start = AC3_BIN_TO_BAND[args.start & 255]
+    band_end = AC3_BIN_TO_BAND[(args.end ~mod- 1) & 255] ~mod+ 1
+    if band_start == 0 {
+        lowcomp = this.lowcomp1(a: 0, b0: this.band_psd[0], b1: this.band_psd[1], c: 384)
+        this.excite[0] = (this.band_psd[0] ~mod- fast_gain) ~mod- lowcomp
+        lowcomp = this.lowcomp1(a: lowcomp, b0: this.band_psd[1], b1: this.band_psd[2], c: 384)
+        this.excite[1] = (this.band_psd[1] ~mod- fast_gain) ~mod- lowcomp
+        begin = 7
+        band = 2
+        stop = false
+        while (band < 7) and (not stop) {
+            if not (args.lfe and (band == 6)) {
+                lowcomp = this.lowcomp1(a: lowcomp, b0: this.band_psd[band & 63], b1: this.band_psd[(band ~mod+ 1) & 63], c: 384)
+            }
+            fastleak = this.band_psd[band & 63] ~mod- fast_gain
+            slowleak = this.band_psd[band & 63] ~mod- this.slow_gain
+            this.excite[band & 63] = fastleak ~mod- lowcomp
+            if not (args.lfe and (band == 6)) {
+                if this.band_psd[band & 63] <= this.band_psd[(band ~mod+ 1) & 63] {
+                    begin = band ~mod+ 1
+                    stop = true
+                }
+            }
+            band ~mod+= 1
+        }
+        end1 = band_end.min(no_more_than: 22)
+        band = begin
+        while band < end1 {
+            if not (args.lfe and (band == 6)) {
+                lowcomp = this.lowcomp(a: lowcomp, b0: this.band_psd[band & 63], b1: this.band_psd[(band ~mod+ 1) & 63], band: band)
+            }
+            fastleak = this.smax(a: fastleak ~mod- this.fast_decay, b: this.band_psd[band & 63] ~mod- fast_gain)
+            slowleak = this.smax(a: slowleak ~mod- this.slow_decay, b: this.band_psd[band & 63] ~mod- this.slow_gain)
+            this.excite[band & 63] = this.smax(a: fastleak ~mod- lowcomp, b: slowleak)
+            band ~mod+= 1
+        }
+        begin = 22
+    } else {
+        begin = band_start
+        fastleak = ((args.cpl_fleak & 7) << 8) ~mod+ 768
+        slowleak = ((args.cpl_sleak & 7) << 8) ~mod+ 768
+    }
+    band = begin
+    while band < band_end {
+        fastleak = this.smax(a: fastleak ~mod- this.fast_decay, b: this.band_psd[band & 63] ~mod- fast_gain)
+        slowleak = this.smax(a: slowleak ~mod- this.slow_decay, b: this.band_psd[band & 63] ~mod- this.slow_gain)
+        this.excite[band & 63] = this.smax(a: fastleak, b: slowleak)
+        band ~mod+= 1
+    }
+
+    // Masking curve.
+    band = band_start
+    while band < band_end {
+        tmp = this.db_per_bit ~mod- this.band_psd[band & 63]
+        if (tmp > 0) and ((tmp >> 31) == 0) {
+            this.excite[band & 63] ~mod+= tmp >> 2
+        }
+        if this.sr_code == 0 {
+            v = AC3_HEARING_THRESHOLD_0[(band >> this.sr_shift) & 63]
+        } else if this.sr_code == 1 {
+            v = AC3_HEARING_THRESHOLD_1[(band >> this.sr_shift) & 63]
+        } else {
+            v = AC3_HEARING_THRESHOLD_2[(band >> this.sr_shift) & 63]
+        }
+        this.mask[band & 63] = this.smax(a: v, b: this.excite[band & 63])
+        band ~mod+= 1
+    }
+
+    // Delta bit allocation.
+    if args.dba.length() >= 2 {
+        mode = args.dba[0] as base.u32
+        nsegs = args.dba[1] as base.u32
+        if mode <= 1 {
+            if nsegs > 8 {
+                return "#invalid AC-3 bit allocation"
+            }
+            pos = band_start
+            seg = 0
+            while seg < nsegs {
+                bi = ((2 ~mod+ (3 ~mod* seg)) & 31) as base.u64
+                if bi > args.dba.length() {
+                    return "#invalid AC-3 bit allocation"
+                }
+                rest = args.dba[bi ..]
+                if rest.length() < 3 {
+                    return "#invalid AC-3 bit allocation"
+                }
+                offset = rest[0] as base.u32
+                length = rest[1] as base.u32
+                value = rest[2] as base.u32
+                pos ~mod+= offset
+                if (pos >= 50) or ((length ~mod+ pos) > 50) {
+                    return "#invalid AC-3 bit allocation"
+                }
+                if value >= 4 {
+                    delta = (value ~mod- 3) ~mod* 128
+                } else {
+                    delta = (value ~mod- 4) ~mod* 128
+                }
+                while length > 0 {
+                    this.mask[pos & 63] ~mod+= delta
+                    pos ~mod+= 1
+                    length ~mod-= 1
+                }
+                seg ~mod+= 1
+            }
+        }
+    }
+
+    // Bit allocation pointers.
+    b = args.start
+    band = AC3_BIN_TO_BAND[args.start & 255]
+    while true {
+        tmp = (this.mask[band & 63] ~mod- snr) ~mod- this.floor
+        if (tmp >> 31) <> 0 {
+            tmp = 0
+        }
+        m = (tmp & 0x1FE0) ~mod+ this.floor
+        band = (band ~mod+ 1) & 63
+        band_end = AC3_BAND_START[band].min(no_more_than: args.end)
+        while b < band_end {
+            tmp = this.psd[b & 255] ~mod- m
+            if (tmp >> 31) <> 0 {
+                adr = 0
+            } else {
+                adr = tmp >> 5
+                adr = adr.min(no_more_than: 63)
+            }
+            bi = b as base.u64
+            if bi < args.bap.length() {
+                if args.hebap {
+                    args.bap[bi] = AC3_HEBAP[adr & 63]
+                } else {
+                    args.bap[bi] = AC3_BAP[adr & 63]
+                }
+            }
+            b ~mod+= 1
+        }
+        if args.end <= band_end {
+            break
+        }
+    }
+    return ok
+}

@@ -1,0 +1,339 @@
+// Fuse vertical, horizontal or Paeth prediction, residual addition and
+// output. Only complete blocks with both edges available enter here.
+pri func color_samples.try_intra_x86_avx2!(work: slice base.u8, pos: base.u64, stride: base.u64,
+        w: base.u32[..= 64], h: base.u32[..= 64], shift: base.u32[..= 1],
+        mode: base.u32, varied: base.bool, residual: base.i32,
+        residuals: ptr array[4096] base.i32) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var u : base.x86_sse42_utility
+    var upper : array[8] base.x86_m128i
+    var top : base.x86_m128i
+    var corner : base.x86_m128i
+    var left : base.x86_m128i
+    var delta : base.x86_m128i
+    var ldist : base.x86_m128i
+    var tdist : base.x86_m128i
+    var cdist : base.x86_m128i
+    var nearest : base.x86_m128i
+    var prediction : base.x86_m128i
+    var packed : base.x86_m128i
+    var limit : base.x86_m128i
+    var constant : base.x86_m128i
+    var r : base.x86_m256i
+    var pos : base.u64
+    var end : base.u64
+    var start : base.u64
+    var dst : slice base.u8
+    var row : base.u32[..= 64]
+    var col : base.u32[..= 64]
+    var biased : base.u32
+    var offset : base.u32[..= 4032]
+    // Keep k + 0 through k + 7 in u64 so the compiler can combine the
+    // adjacent residuals into one load without a possible u32 wrap.
+    var k : base.u64[..= 4088]
+
+    // A non-DC block must leave room for its left edge on each line.
+    // Check the final sample before writing anything. A failed check
+    // returns to the ordinary cropped/short-work checks in the caller.
+    if (args.stride > 65536) or (args.stride <= (args.w as base.u64)) or ((args.w & 7) <> 0) {
+        return false
+    }
+    end = args.pos ~sat+ (((args.h ~sat- 1) as base.u64) * args.stride)
+    end ~sat+= args.w as base.u64
+    if end > (args.work.length() >> args.shift) {
+        return false
+    }
+    limit = u.make_m128i_repeat_u16(a: this.high_mask())
+    if (args.mode == COLOR_PAETH) or (args.mode == COLOR_VERTICAL) {
+        pos = args.pos ~sat- args.stride
+        if args.mode == COLOR_PAETH {
+            corner = u.make_m128i_repeat_u16(a: this.read(src: args.work, position: pos ~sat- 1, byte_shift: args.shift))
+        }
+        pos ~mod<<= args.shift
+        if pos > args.work.length() {
+            return false
+        }
+        dst = args.work[pos ..]
+        while (col <= 56) and (col < args.w) {
+            if args.shift == 0 {
+                if dst.length() < 8 {
+                    return false
+                }
+                top = u.make_m128i_single_u64(a: dst[.. 8].peek_u64le())
+                upper[col >> 3] = top._mm_unpacklo_epi8(b: u.make_m128i_zeroes())
+                dst = dst[8 ..]
+            } else {
+                if dst.length() < 16 {
+                    return false
+                }
+                upper[col >> 3] = u.make_m128i_slice128(a: dst)._mm_and_si128(b: limit)
+                dst = dst[16 ..]
+            }
+            col += 8
+        }
+    }
+    // Reducing the residual to [-4095, 4095] cannot affect clipped output.
+    if not args.varied {
+        biased = ((args.residual as base.i64) + 0x8000_0000) as base.u32
+        biased ~sat-= 0x8000_0000 - 4095
+        constant = u.make_m128i_repeat_u16(a: ((biased.min(no_more_than: 8190) ~mod- 4095) & 65535) as base.u16)
+    }
+    pos = args.pos
+    while (row < 64) and (row < args.h) {
+        if (args.mode == COLOR_PAETH) or (args.mode == COLOR_HORIZONTAL) {
+            left = u.make_m128i_repeat_u16(a: this.read(src: args.work, position: pos ~sat- 1, byte_shift: args.shift))
+            delta = left._mm_sub_epi16(b: corner)
+            tdist = delta._mm_abs_epi16()
+        }
+        offset = row * args.w
+        start = pos ~mod<< args.shift
+        if start > args.work.length() {
+            return false
+        }
+        dst = args.work[start ..]
+        col = 0
+        while (col <= 56) and (col < args.w),
+                inv row < 64, {
+            if args.mode == COLOR_HORIZONTAL {
+                prediction = left
+            } else {
+                top = upper[col >> 3]
+                prediction = top
+                if args.mode == COLOR_PAETH {
+                    // The blend order breaks equal-distance ties left, top, corner.
+                    ldist = top._mm_sub_epi16(b: corner)
+                    cdist = ldist._mm_add_epi16(b: delta)._mm_abs_epi16()
+                    ldist = ldist._mm_abs_epi16()
+                    nearest = cdist._mm_min_epi16(b: tdist)._mm_min_epi16(b: ldist)
+                    prediction = corner._mm_blendv_epi8(b: top, mask: nearest._mm_cmpeq_epi16(b: tdist))
+                    prediction = prediction._mm_blendv_epi8(b: left, mask: nearest._mm_cmpeq_epi16(b: ldist))
+                }
+            }
+            packed = constant
+            if args.varied {
+                // Bias each signed input for the unsigned vector constructor,
+                // then restore the bits. Packing saturates to signed i16
+                // and repeats each group of four. Select groups 0 and 2,
+                // then cap positive residuals before adding predictions
+                // in [0, 4095]. The signed sum is in [-32768, 8190].
+                k = (offset as base.u64) + (col as base.u64)
+                r = util.make_m256i_multiple_u32(
+                        a00: ((args.residuals[k + 0] as base.i64) + 0x8000_0000) as base.u32,
+                        a01: ((args.residuals[k + 1] as base.i64) + 0x8000_0000) as base.u32,
+                        a02: ((args.residuals[k + 2] as base.i64) + 0x8000_0000) as base.u32,
+                        a03: ((args.residuals[k + 3] as base.i64) + 0x8000_0000) as base.u32,
+                        a04: ((args.residuals[k + 4] as base.i64) + 0x8000_0000) as base.u32,
+                        a05: ((args.residuals[k + 5] as base.i64) + 0x8000_0000) as base.u32,
+                        a06: ((args.residuals[k + 6] as base.i64) + 0x8000_0000) as base.u32,
+                        a07: ((args.residuals[k + 7] as base.i64) + 0x8000_0000) as base.u32)
+                r = r._mm256_xor_si256(b: util.make_m256i_repeat_u32(a: 0x8000_0000))
+                r = r._mm256_packs_epi32(b: r)._mm256_permute4x64_epi64(imm8: 0xD8)
+                packed = r._mm256_castsi256_si128()._mm_min_epi16(b: limit)
+            }
+            packed = packed._mm_add_epi16(b: prediction)
+            if args.shift == 0 {
+                if dst.length() < 8 {
+                    return false
+                }
+                packed._mm_packus_epi16(b: packed).store_slice64!(a: dst[.. 8])
+                dst = dst[8 ..]
+            } else {
+                if dst.length() < 16 {
+                    return false
+                }
+                packed._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[.. 16])
+                dst = dst[16 ..]
+            }
+            col += 8
+        }
+        pos ~mod+= args.stride
+        row += 1
+    }
+    return true
+}
+
+// The general prediction modes materialize a row of u16 predictors. Add
+// eight signed residuals at a time, keeping predictions zero-extended.
+pri func color_samples.try_store_row_x86_avx2!(dst: slice base.u8, pred: ptr array[64] base.u16,
+        residuals: ptr array[4096] base.i32, offset: base.u32[..= 4032], shift: base.u32[..= 1]) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var u : base.x86_sse42_utility
+    var dst : slice base.u8
+    var i : base.u64[..= 64]
+    var k : base.u64[..= 4088]
+    var r : base.x86_m256i
+    var p : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var limit : base.x86_m128i
+    var cap : base.x86_m128i
+    var packed : base.x86_m128i
+
+    if (args.dst.length() & (((8 as base.u64) << args.shift) - 1)) <> 0 {
+        return false
+    }
+    dst = args.dst
+    cap = u.make_m128i_repeat_u32(a: 4095)
+    limit = u.make_m128i_repeat_u16(a: this.high_mask())
+    while (i <= 56) and (dst.length() > 0) {
+        k = (args.offset as base.u64) + i
+        p = u.make_m128i_multiple_u16(
+                a00: args.pred[i + 0], a01: args.pred[i + 1], a02: args.pred[i + 2], a03: args.pred[i + 3],
+                a04: args.pred[i + 4], a05: args.pred[i + 5], a06: args.pred[i + 6], a07: args.pred[i + 7])
+        // Cap each positive residual at 4095 first. Even with a full u16
+        // predictor this preserves the clipped result and the sum fits i32.
+        lo = u.make_m128i_multiple_u32(
+                a00: ((args.residuals[k + 0] as base.i64) + 0x8000_0000) as base.u32,
+                a01: ((args.residuals[k + 1] as base.i64) + 0x8000_0000) as base.u32,
+                a02: ((args.residuals[k + 2] as base.i64) + 0x8000_0000) as base.u32,
+                a03: ((args.residuals[k + 3] as base.i64) + 0x8000_0000) as base.u32)
+        hi = u.make_m128i_multiple_u32(
+                a00: ((args.residuals[k + 4] as base.i64) + 0x8000_0000) as base.u32,
+                a01: ((args.residuals[k + 5] as base.i64) + 0x8000_0000) as base.u32,
+                a02: ((args.residuals[k + 6] as base.i64) + 0x8000_0000) as base.u32,
+                a03: ((args.residuals[k + 7] as base.i64) + 0x8000_0000) as base.u32)
+        lo = lo._mm_xor_si128(b: u.make_m128i_repeat_u32(a: 0x8000_0000))._mm_min_epi32(b: cap)
+        hi = hi._mm_xor_si128(b: u.make_m128i_repeat_u32(a: 0x8000_0000))._mm_min_epi32(b: cap)
+        lo = lo._mm_add_epi32(b: p._mm_unpacklo_epi16(b: u.make_m128i_zeroes()))
+        hi = hi._mm_add_epi32(b: p._mm_unpackhi_epi16(b: u.make_m128i_zeroes()))
+        r = util.make_m256i_zeroes()._mm256_inserti128_si256(b: lo, imm8: 0)
+        r = r._mm256_packs_epi32(b: util.make_m256i_zeroes()._mm256_inserti128_si256(b: hi, imm8: 0))
+        packed = r._mm256_castsi256_si128()
+        if args.shift == 0 {
+            if dst.length() < 8 {
+                return false
+            }
+            packed._mm_packus_epi16(b: packed).store_slice64!(a: dst[.. 8])
+            dst = dst[8 ..]
+        } else {
+            if dst.length() < 16 {
+                return false
+            }
+            packed._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[.. 16])
+            dst = dst[16 ..]
+        }
+        i += 8
+    }
+    return dst.length() == 0
+}
+
+// Keep the complete DC loop separate from Paeth's cached edge array.
+pri func color_samples.try_store_dc_x86_avx2!(work: slice base.u8, pos: base.u64, stride: base.u64[..= 65536],
+        w: base.u32[..= 64], h: base.u32[..= 64], shift: base.u32[..= 1],
+        dc: base.u16[..= 4095], residuals: ptr array[4096] base.i32) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var u : base.x86_sse42_utility
+    var dst : slice base.u8
+    var prediction : base.x86_m128i
+    var limit : base.x86_m128i
+    var packed : base.x86_m128i
+    var high : base.x86_m128i
+    var r : base.x86_m256i
+    var r2 : base.x86_m256i
+    var k : base.u64[..= 4096]
+    var count : base.u64[..= 4096]
+    var next : base.u64
+    var gap : base.u64
+    var start : base.u64
+    var end : base.u64
+    var step : base.u64[..= 131072]
+
+    // Take sixteen adjacent residuals. Eight-wide transforms pair two
+    // rows. Wider transforms write a single contiguous group. Every
+    // actual byte position is bounded by the checked final row end.
+    if ((args.w & 15) <> 0) and ((args.w <> 8) or ((args.h & 1) <> 0)) {
+        return false
+    }
+    if args.stride < (args.w as base.u64) {
+        return false
+    }
+    end = args.pos ~sat+ (((args.h ~sat- 1) as base.u64) * args.stride)
+    end ~sat+= args.w as base.u64
+    if end > (args.work.length() >> args.shift) {
+        return false
+    }
+    limit = u.make_m128i_repeat_u16(a: this.high_mask())
+    prediction = u.make_m128i_repeat_u16(a: args.dc)
+    count = (args.h * args.w) as base.u64
+    start = args.pos ~mod<< args.shift
+    step = args.stride << args.shift
+    gap = (args.stride ~sat- (args.w as base.u64)) << args.shift
+    next = args.w as base.u64
+    while (k <= 4080) and (k < count) {
+        if start > args.work.length() {
+            return false
+        }
+        dst = args.work[start ..]
+        r = util.make_m256i_multiple_u32(
+                a00: ((args.residuals[k + 0] as base.i64) + 0x8000_0000) as base.u32,
+                a01: ((args.residuals[k + 1] as base.i64) + 0x8000_0000) as base.u32,
+                a02: ((args.residuals[k + 2] as base.i64) + 0x8000_0000) as base.u32,
+                a03: ((args.residuals[k + 3] as base.i64) + 0x8000_0000) as base.u32,
+                a04: ((args.residuals[k + 4] as base.i64) + 0x8000_0000) as base.u32,
+                a05: ((args.residuals[k + 5] as base.i64) + 0x8000_0000) as base.u32,
+                a06: ((args.residuals[k + 6] as base.i64) + 0x8000_0000) as base.u32,
+                a07: ((args.residuals[k + 7] as base.i64) + 0x8000_0000) as base.u32)
+        r = r._mm256_xor_si256(b: util.make_m256i_repeat_u32(a: 0x8000_0000))
+        r2 = util.make_m256i_multiple_u32(
+                a00: ((args.residuals[k + 8] as base.i64) + 0x8000_0000) as base.u32,
+                a01: ((args.residuals[k + 9] as base.i64) + 0x8000_0000) as base.u32,
+                a02: ((args.residuals[k + 10] as base.i64) + 0x8000_0000) as base.u32,
+                a03: ((args.residuals[k + 11] as base.i64) + 0x8000_0000) as base.u32,
+                a04: ((args.residuals[k + 12] as base.i64) + 0x8000_0000) as base.u32,
+                a05: ((args.residuals[k + 13] as base.i64) + 0x8000_0000) as base.u32,
+                a06: ((args.residuals[k + 14] as base.i64) + 0x8000_0000) as base.u32,
+                a07: ((args.residuals[k + 15] as base.i64) + 0x8000_0000) as base.u32)
+        r2 = r2._mm256_xor_si256(b: util.make_m256i_repeat_u32(a: 0x8000_0000))
+        // Restore adjacent groups of four after the signed pack. Capping
+        // positive residuals keeps both sums within [-32768, 8190].
+        r = r._mm256_packs_epi32(b: r2)._mm256_permute4x64_epi64(imm8: 0xD8)
+        packed = r._mm256_castsi256_si128()._mm_min_epi16(b: limit)._mm_add_epi16(b: prediction)
+        high = r._mm256_extracti128_si256(imm8: 1)._mm_min_epi16(b: limit)._mm_add_epi16(b: prediction)
+        k += 16
+        if args.w == 8 {
+            if step > dst.length() {
+                return false
+            }
+            if args.shift == 0 {
+                if (dst.length() < 8) or ((step + 8) > dst.length()) or (step > (step + 8)) {
+                    return false
+                }
+                packed._mm_packus_epi16(b: packed).store_slice64!(a: dst[.. 8])
+                high._mm_packus_epi16(b: high).store_slice64!(a: dst[step .. step + 8])
+            } else {
+                if (dst.length() < 16) or ((step + 16) > dst.length()) or (step > (step + 16)) {
+                    return false
+                }
+                packed._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[.. 16])
+                high._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[step .. step + 16])
+            }
+            start ~mod+= 2 * step
+        } else {
+            if args.shift == 0 {
+                if dst.length() < 16 {
+                    return false
+                }
+                packed._mm_packus_epi16(b: high).store_slice128!(a: dst[.. 16])
+                start ~mod+= 16
+            } else {
+                if dst.length() < 32 {
+                    return false
+                }
+                packed._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[.. 16])
+                high._mm_max_epi16(b: u.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: dst[16 .. 32])
+                start ~mod+= 32
+            }
+            if k == next {
+                start ~mod+= gap
+                next ~mod+= args.w as base.u64
+            }
+        }
+    }
+    return true
+}

@@ -1,0 +1,96 @@
+// A retained surface owns its motion field, followed only when segmentation
+// is enabled by one byte per padded 4x4 MI. The two regions happen to have
+// the same byte count. Only the motion field participates in projection.
+pri func frame_header.motion_field_bytes() base.u64 {
+    return this.color_luma_samples() >> 4
+}
+
+pri func frame_header.segment_map_bytes() base.u64 {
+    if this.segments.enabled {
+        return this.color_luma_samples() >> 4
+    }
+    return 0
+}
+
+// Before launching tiles, restore the previous IDs from the primary
+// surface bound for this frame, even when its slot will be refreshed.
+// The low three bits are current SegmentIds and bit 3 is the temporal
+// prediction flag. Bits 4..6 hold PrevSegmentIds until their block decodes.
+// With update_map = 0 each MI keeps its own old ID, even when the new
+// block spans multiple IDs and uses their minimum for reconstruction.
+pri func frame_prefix.load_segment_map!(map: slice base.u8, bank: roslice base.u8) base.status {
+    var slot : base.u32[..= 7]
+    var start : base.u64
+    var end : base.u64
+    var previous : roslice base.u8
+    var i : base.u64
+    var factor : base.u8[..= 17]
+
+    if (not this.frame.segments.have_previous) or
+            (this.frame.segments.update_map and (not this.frame.segments.temporal)) {
+        return ok
+    }
+    slot = this.resolved_primary & 7
+    if (this.resolved_primary >= 8) or ((this.inter_buffers_bound & ((1 as base.u32) << slot)) == 0) {
+        return base."#bad argument"
+    }
+    start = this.inter_motion_offsets[slot] ~sat+ this.frame.motion_field_bytes()
+    end = start ~sat+ args.map.length()
+    if (start > end) or (end > args.bank.length()) or ((end ~sat- start) <> args.map.length()) {
+        return base."#bad argument"
+    }
+    previous = args.bank[start .. end]
+    factor = 16
+    if not this.frame.segments.update_map {
+        factor = 17
+    }
+    while (i < args.map.length()) and (i < previous.length()) {
+        args.map[i] = (previous[i] & 7) * factor
+        i ~mod+= 1
+    }
+    return ok
+}
+
+// Publish only after all tiles succeeded. Copy the packed bytes directly.
+// load_segment_map masks away both prediction state and stale high bits.
+pri func frame_prefix.save_segment_map!(motion: slice base.u8, workbuf: roslice base.u8,
+        metadata_end: base.u64) base.status {
+    var start : base.u64
+    var field : base.u64
+    var size : base.u64
+    var total : base.u64
+    field = this.frame.motion_field_bytes()
+    size = this.frame.segment_map_bytes()
+    total = field ~sat+ size
+    start = args.metadata_end ~sat- size
+    if (size > args.metadata_end) or (args.metadata_end > args.workbuf.length()) or
+            (start > args.metadata_end) or (field > total) or (total > args.motion.length()) {
+        return "#short AV1 work buffer"
+    }
+    args.motion[field .. total].copy_from_slice!(s: args.workbuf[start .. args.metadata_end])
+    return ok
+}
+
+// After successful key reconstruction, pass the same workspace to this
+// call before reusing it. The resulting surface can be bound by any number
+// of slots. A key contributes no motion, but can carry a segmentation map.
+pub func frame_prefix.save_key_motion!(motion: slice base.u8, workbuf: roslice base.u8) base.status {
+    var status : base.status
+    var field : base.u64
+    if (not this.parsed_header) or (not this.coded_intra()) {
+        return base."#bad call sequence"
+    }
+    if this.frame.segments.enabled {
+        status = this.save_segment_map!(motion: args.motion, workbuf: args.workbuf,
+                metadata_end: this.copy_decoder.color_layout.metadata_end)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    field = this.frame.motion_field_bytes()
+    if field > args.motion.length() {
+        return "#short AV1 work buffer"
+    }
+    args.motion[.. field].bulk_memset!(byte_value: 0)
+    return ok
+}

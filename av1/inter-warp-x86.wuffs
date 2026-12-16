@@ -1,0 +1,368 @@
+// prepare checks 4*|alpha| + 7*|beta| and 4*|gamma| + 4*|delta|
+// against 65536. The displacement magnitude is therefore at most 65535.
+// Adding frac (0..65472) and 66048 gives a numerator in [513, 197055]
+// and a phase in [0, 192]. Add 2^22 for unsigned conversion and discard
+// it before shifting. No clamp is needed after a successful prepare.
+pri func inter_warper.prepared_phase(value: base.i64[-0x40_0000 ..= 0x40_0000]) base.u32[..= 255] {
+    return (((args.value + 0x41_0200) as base.u32) & 0x3_FFFF) >> 10
+}
+
+// Eight horizontally adjacent predictions with independently varying
+// warp phases. The separable case has constant horizontal weights across
+// rows and one common vertical phase within each output row.
+pri func inter_warper.warp_eight_x86_avx2!(src: roslice base.u8, src_stride: base.u32,
+        first_x: base.u32, iy: base.i64[-0x4000_0000 ..= 0x4000_0000], max_y: base.u32[..= 65535],
+        frac_x: base.i64[0 ..= 65472], frac_y: base.i64[0 ..= 65472],
+        dst: slice base.u8, dst_stride: base.u32, height: base.u32[..= 8],
+        sample_shift: base.u32[..= 1], compound: base.bool, twelve: base.bool) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var simd : base.x86_avx2_utility
+    var sse : base.x86_sse42_utility
+    var rows : array[15] array[16] base.u8
+    var row : base.u32[..= 15]
+    var offset : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var source_y : base.u32[..= 65535]
+    var x : base.i64
+    var y : base.i64
+    var phase : base.u32[..= 255]
+    var q0 : base.x86_m128i
+    var q1 : base.x86_m128i
+    var q2 : base.x86_m128i
+    var q3 : base.x86_m128i
+    var ab : base.x86_m128i
+    var cd : base.x86_m128i
+    var ef : base.x86_m128i
+    var gh : base.x86_m128i
+    var w0 : base.x86_m128i
+    var w1 : base.x86_m128i
+    var w2 : base.x86_m128i
+    var w3 : base.x86_m128i
+    var pixels : base.x86_m128i
+    var h0 : base.x86_m128i
+    var h1 : base.x86_m128i
+    var h2 : base.x86_m128i
+    var h3 : base.x86_m128i
+    var packed : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var r7 : base.x86_m128i
+    var zero : base.x86_m256i
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var c : base.x86_m256i
+    var d : base.x86_m256i
+    var mask : base.x86_m256i
+    var coeff0 : base.x86_m256i
+    var coeff1 : base.x86_m256i
+    var coeff2 : base.x86_m256i
+    var coeff3 : base.x86_m256i
+    var total : base.x86_m256i
+    var vertical_round : base.x86_m256i
+
+    zero = simd.make_m256i_zeroes()
+    mask = simd.make_m256i_repeat_u16(a: 1023)
+    vertical_round = simd.make_m256i_repeat_u32(a: 1024)
+    if args.twelve {
+        mask = simd.make_m256i_repeat_u16(a: 4095)
+        vertical_round = simd.make_m256i_repeat_u32(a: 256)
+    }
+    if args.compound {
+        vertical_round = simd.make_m256i_repeat_u32(a: 64)
+    }
+    // Center at 128, 512 or 2048. The phase sum is 128, so centering
+    // is exact through both rounding shifts. At 12 bits the midpoint is
+    // four times larger but the horizontal filter shifts by two more
+    // bits. Absolute tap mass <= 222 bounds both word intermediates by
+    // 14208 and both centered compound outputs by 24642.
+    while (row < 15) and (row < (args.height + 7)) {
+        source_y = this.samples.clamp_coordinate(coordinate: (args.iy + (row as base.i64)) - 7,
+                maximum: args.max_y)
+        offset = ((source_y as base.u64) * (args.src_stride as base.u64)) +
+                ((args.first_x as base.u64) << args.sample_shift)
+        if offset > args.src.length() {
+            return false
+        }
+        src = args.src[offset ..]
+        if (row == 0) or (this.beta <> 0) {
+            x = args.frac_x + (this.beta * ((row as base.i64) - 7))
+            // Transpose eight filters into four vectors, one per tap pair.
+            // Start with columns 0 and 2, then 1 and 3, to get raster order.
+            q0 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: x - (this.alpha * 4))],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: x - (this.alpha * 2))])
+            q1 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: x - (this.alpha * 3))],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: x - this.alpha)])
+            q2 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: x)],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: x + (this.alpha * 2))])
+            q3 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: x + this.alpha)],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: x + (this.alpha * 3))])
+
+            ab = q0._mm_unpacklo_epi16(b: q1)
+            cd = q0._mm_unpackhi_epi16(b: q1)
+            ef = q2._mm_unpacklo_epi16(b: q3)
+            gh = q2._mm_unpackhi_epi16(b: q3)
+            q0 = ab._mm_unpacklo_epi32(b: cd)
+            q1 = ab._mm_unpackhi_epi32(b: cd)
+            q2 = ef._mm_unpacklo_epi32(b: gh)
+            q3 = ef._mm_unpackhi_epi32(b: gh)
+            w0 = q0._mm_unpacklo_epi64(b: q2)
+            w1 = q0._mm_unpackhi_epi64(b: q2)
+            w2 = q1._mm_unpacklo_epi64(b: q3)
+            w3 = q1._mm_unpackhi_epi64(b: q3)
+        }
+        if args.sample_shift == 0 {
+            if src.length() < 15 {
+                return false
+            }
+            // The loads overlap at sample 7. Pairs (0,2), (1,3), (4,6),
+            // (5,7) have positive coefficient sums <= 128. No signed
+            // 16-bit pair can saturate even for an all-255 input.
+            pixels = sse.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[7 .. 15].peek_u64le())
+            h0 = pixels._mm_shuffle_epi8(b: sse.make_m128i_multiple_u64(
+                    a00: 0x0503_0402_0301_0200, a01: 0x0A07_0906_0705_0604))._mm_maddubs_epi16(b: w0)
+            h1 = pixels._mm_shuffle_epi8(b: sse.make_m128i_multiple_u64(
+                    a00: 0x0604_0503_0402_0301, a01: 0x0B09_0A07_0906_0705))._mm_maddubs_epi16(b: w1)
+            h2 = pixels._mm_shuffle_epi8(b: sse.make_m128i_multiple_u64(
+                    a00: 0x0A07_0906_0705_0604, a01: 0x0E0C_0D0B_0C0A_0B09))._mm_maddubs_epi16(b: w2)
+            h3 = pixels._mm_shuffle_epi8(b: sse.make_m128i_multiple_u64(
+                    a00: 0x0B09_0A07_0906_0705, a01: 0x0F0D_0E0C_0D0B_0C0A))._mm_maddubs_epi16(b: w3)
+            // Center the modular sum before shifting. With positive mass
+            // <= 175 and negative mass >= -47, sum - 128*128 + 4 fits i16.
+            h0 = h0._mm_add_epi16(b: h1)._mm_add_epi16(b: h2._mm_add_epi16(b: h3))
+            h0 = h0._mm_add_epi16(b: sse.make_m128i_repeat_u16(a: 0xC004))
+            packed = zero._mm256_inserti128_si256(b: h0, imm8: 0)._mm256_srai_epi16(imm8: 3).
+                    _mm256_castsi256_si128()
+        } else {
+            if src.length() < 30 {
+                return false
+            }
+            coeff0 = zero._mm256_inserti128_si256(b: w0._mm_unpacklo_epi8(b: w0), imm8: 0).
+                    _mm256_inserti128_si256(b: w0._mm_unpackhi_epi8(b: w0), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff1 = zero._mm256_inserti128_si256(b: w1._mm_unpacklo_epi8(b: w1), imm8: 0).
+                    _mm256_inserti128_si256(b: w1._mm_unpackhi_epi8(b: w1), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff2 = zero._mm256_inserti128_si256(b: w2._mm_unpacklo_epi8(b: w2), imm8: 0).
+                    _mm256_inserti128_si256(b: w2._mm_unpackhi_epi8(b: w2), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff3 = zero._mm256_inserti128_si256(b: w3._mm_unpacklo_epi8(b: w3), imm8: 0).
+                    _mm256_inserti128_si256(b: w3._mm_unpackhi_epi8(b: w3), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            lo = sse.make_m128i_slice128(a: src[0 .. 16])
+            hi = sse.make_m128i_slice128(a: src[4 .. 20])
+            a = zero._mm256_inserti128_si256(b: lo._mm_unpacklo_epi16(b: hi), imm8: 0).
+                    _mm256_inserti128_si256(b: lo._mm_unpackhi_epi16(b: hi), imm8: 1)
+            a = a._mm256_and_si256(b: mask)._mm256_madd_epi16(b: coeff0)
+            lo = sse.make_m128i_slice128(a: src[2 .. 18])
+            hi = sse.make_m128i_slice128(a: src[6 .. 22])
+            b = zero._mm256_inserti128_si256(b: lo._mm_unpacklo_epi16(b: hi), imm8: 0).
+                    _mm256_inserti128_si256(b: lo._mm_unpackhi_epi16(b: hi), imm8: 1)
+            b = b._mm256_and_si256(b: mask)._mm256_madd_epi16(b: coeff1)
+            lo = sse.make_m128i_slice128(a: src[8 .. 24])
+            hi = sse.make_m128i_slice128(a: src[12 .. 28])
+            c = zero._mm256_inserti128_si256(b: lo._mm_unpacklo_epi16(b: hi), imm8: 0).
+                    _mm256_inserti128_si256(b: lo._mm_unpackhi_epi16(b: hi), imm8: 1)
+            c = c._mm256_and_si256(b: mask)._mm256_madd_epi16(b: coeff2)
+            lo = sse.make_m128i_slice128(a: src[10 .. 26])
+            hi = sse.make_m128i_slice128(a: src[14 .. 30])
+            d = zero._mm256_inserti128_si256(b: lo._mm_unpacklo_epi16(b: hi), imm8: 0).
+                    _mm256_inserti128_si256(b: lo._mm_unpackhi_epi16(b: hi), imm8: 1)
+            d = d._mm256_and_si256(b: mask)._mm256_madd_epi16(b: coeff3)
+            total = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+            if args.twelve {
+                total = total._mm256_add_epi32(b: simd.make_m256i_repeat_u32(a: 0xFFFC_0010))._mm256_srai_epi32(imm8: 5)
+            } else {
+                total = total._mm256_add_epi32(b: simd.make_m256i_repeat_u32(a: 0xFFFF_0004))._mm256_srai_epi32(imm8: 3)
+            }
+            total = total._mm256_packs_epi32(b: total)._mm256_permute4x64_epi64(imm8: 0xD8)
+            packed = total._mm256_castsi256_si128()
+        }
+        packed.store_slice128!(a: rows[row][.. 16])
+        row += 1
+    }
+    row = 0
+    while (row < 8) and (row < args.height) {
+        y = args.frac_y + (this.delta * ((row as base.i64) - 4))
+        if this.gamma == 0 {
+            phase = this.prepared_phase(value: y)
+            // Expand one packed row of signed bytes and broadcast its pairs.
+            q0 = sse.make_m128i_single_u64(a: INTER_WARP_PACKED[phase])
+            q0 = q0._mm_unpacklo_epi8(b: q0)
+            a = zero._mm256_inserti128_si256(b: q0, imm8: 0).
+                    _mm256_inserti128_si256(b: q0, imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff0 = a._mm256_shuffle_epi32(imm8: 0x00)
+            coeff1 = a._mm256_shuffle_epi32(imm8: 0x55)
+            coeff2 = a._mm256_shuffle_epi32(imm8: 0xAA)
+            coeff3 = a._mm256_shuffle_epi32(imm8: 0xFF)
+        } else {
+            // A nonzero gamma needs per-column phases. Transpose as above.
+            q0 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: y - (this.gamma * 4))],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: y - (this.gamma * 2))])
+            q1 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: y - (this.gamma * 3))],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: y - this.gamma)])
+            q2 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: y)],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: y + (this.gamma * 2))])
+            q3 = sse.make_m128i_multiple_u64(
+                    a00: INTER_WARP_PACKED[this.prepared_phase(value: y + this.gamma)],
+                    a01: INTER_WARP_PACKED[this.prepared_phase(value: y + (this.gamma * 3))])
+
+            ab = q0._mm_unpacklo_epi16(b: q1)
+            cd = q0._mm_unpackhi_epi16(b: q1)
+            ef = q2._mm_unpacklo_epi16(b: q3)
+            gh = q2._mm_unpackhi_epi16(b: q3)
+            q0 = ab._mm_unpacklo_epi32(b: cd)
+            q1 = ab._mm_unpackhi_epi32(b: cd)
+            q2 = ef._mm_unpacklo_epi32(b: gh)
+            q3 = ef._mm_unpackhi_epi32(b: gh)
+            w0 = q0._mm_unpacklo_epi64(b: q2)
+            w1 = q0._mm_unpackhi_epi64(b: q2)
+            w2 = q1._mm_unpacklo_epi64(b: q3)
+            w3 = q1._mm_unpackhi_epi64(b: q3)
+            coeff0 = zero._mm256_inserti128_si256(b: w0._mm_unpacklo_epi8(b: w0), imm8: 0).
+                    _mm256_inserti128_si256(b: w0._mm_unpackhi_epi8(b: w0), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff1 = zero._mm256_inserti128_si256(b: w1._mm_unpacklo_epi8(b: w1), imm8: 0).
+                    _mm256_inserti128_si256(b: w1._mm_unpackhi_epi8(b: w1), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff2 = zero._mm256_inserti128_si256(b: w2._mm_unpacklo_epi8(b: w2), imm8: 0).
+                    _mm256_inserti128_si256(b: w2._mm_unpackhi_epi8(b: w2), imm8: 1)._mm256_srai_epi16(imm8: 8)
+            coeff3 = zero._mm256_inserti128_si256(b: w3._mm_unpacklo_epi8(b: w3), imm8: 0).
+                    _mm256_inserti128_si256(b: w3._mm_unpackhi_epi8(b: w3), imm8: 1)._mm256_srai_epi16(imm8: 8)
+        }
+        r0 = sse.make_m128i_slice128(a: rows[row + 0][.. 16])
+        r1 = sse.make_m128i_slice128(a: rows[row + 1][.. 16])
+        r2 = sse.make_m128i_slice128(a: rows[row + 2][.. 16])
+        r3 = sse.make_m128i_slice128(a: rows[row + 3][.. 16])
+        r4 = sse.make_m128i_slice128(a: rows[row + 4][.. 16])
+        r5 = sse.make_m128i_slice128(a: rows[row + 5][.. 16])
+        r6 = sse.make_m128i_slice128(a: rows[row + 6][.. 16])
+        r7 = sse.make_m128i_slice128(a: rows[row + 7][.. 16])
+        a = zero._mm256_inserti128_si256(b: r0._mm_unpacklo_epi16(b: r2), imm8: 0).
+                _mm256_inserti128_si256(b: r0._mm_unpackhi_epi16(b: r2), imm8: 1)
+        a = a._mm256_madd_epi16(b: coeff0)
+        b = zero._mm256_inserti128_si256(b: r1._mm_unpacklo_epi16(b: r3), imm8: 0).
+                _mm256_inserti128_si256(b: r1._mm_unpackhi_epi16(b: r3), imm8: 1)
+        b = b._mm256_madd_epi16(b: coeff1)
+        c = zero._mm256_inserti128_si256(b: r4._mm_unpacklo_epi16(b: r6), imm8: 0).
+                _mm256_inserti128_si256(b: r4._mm_unpackhi_epi16(b: r6), imm8: 1)
+        c = c._mm256_madd_epi16(b: coeff2)
+        d = zero._mm256_inserti128_si256(b: r5._mm_unpacklo_epi16(b: r7), imm8: 0).
+                _mm256_inserti128_si256(b: r5._mm_unpackhi_epi16(b: r7), imm8: 1)
+        d = d._mm256_madd_epi16(b: coeff3)
+        total = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+        total = total._mm256_add_epi32(b: vertical_round)
+        if args.compound {
+            total = total._mm256_srai_epi32(imm8: 7)
+        } else if args.twelve {
+            total = total._mm256_srai_epi32(imm8: 9)
+        } else {
+            total = total._mm256_srai_epi32(imm8: 11)
+        }
+        total = total._mm256_packs_epi32(b: total)._mm256_permute4x64_epi64(imm8: 0xD8)
+        packed = total._mm256_castsi256_si128()
+        offset = (row as base.u64) * (args.dst_stride as base.u64)
+        if offset > args.dst.length() {
+            return false
+        }
+        dst = args.dst[offset ..]
+        if args.compound {
+            if dst.length() < 16 {
+                return false
+            }
+            // Restore the midpoint in Q4 or Q2 plus the compound bias.
+            // 512 * 16 == 2048 * 4, so the two word depths agree.
+            packed = packed._mm_add_epi16(b: sse.make_m128i_repeat_u16(
+                    a: ((8192 as base.u32) << (2 * args.sample_shift)) as base.u16))
+            packed.store_slice128!(a: dst)
+        } else if args.sample_shift == 0 {
+            if dst.length() < 8 {
+                return false
+            }
+            packed = packed._mm_add_epi16(b: sse.make_m128i_repeat_u16(a: 128))
+            packed._mm_packus_epi16(b: packed).store_slice64!(a: dst)
+        } else {
+            if dst.length() < 16 {
+                return false
+            }
+            if args.twelve {
+                packed = packed._mm_add_epi16(b: sse.make_m128i_repeat_u16(a: 2048))
+            } else {
+                packed = packed._mm_add_epi16(b: sse.make_m128i_repeat_u16(a: 512))
+            }
+            packed = packed._mm_max_epi16(b: sse.make_m128i_zeroes())._mm_min_epi16(b: mask._mm256_castsi256_si128())
+            packed.store_slice128!(a: dst)
+        }
+        row += 1
+    }
+    return true
+}
+
+// INTER_WARP_FILTER in signed byte pairs (0,2), (1,3), (4,6), (5,7)
+// from least significant to most significant. Checked exhaustively by
+// test_inter_warp.c, including the arithmetic bounds for both passes.
+pri const INTER_WARP_PACKED : roarray[256] base.u64 = [
+    0x0000_0000_0100_7F00, 0x0000_0000_02FF_7F00, 0x0000_00FF_04FD_7F01, 0x0001_00FE_06FC_7E01,
+    0x0001_00FD_08FB_7E01, 0x0001_00FC_0BFA_7D01, 0x0001_00FC_0DF9_7C01, 0x0001_00FB_0FF8_7B02,
+    0x0001_00FA_12F7_7A02, 0x0001_00FA_14F6_7902, 0x0002_00F9_16F5_7802, 0x0002_00F8_19F4_7702,
+    0x0002_00F8_1BF3_7503, 0x0002_00F7_1DF3_7403, 0x0003_00F6_20F2_7203, 0x0002_00F6_23F1_7103,
+    0x0003_00F5_25F1_6F03, 0x0003_00F5_28F0_6D03, 0x0003_00F4_2AF0_6C03, 0x0003_00F3_2DEF_6A04,
+    0x0003_00F3_2FEF_6804, 0x0003_00F2_32EF_6604, 0x0003_00F2_34EF_6404, 0x0004_00F1_37EE_6204,
+    0x0003_00F1_3AEE_6004, 0x0004_00F0_3CEE_5E04, 0x0004_00F0_3FEE_5B04, 0x0004_00F0_41EE_5904,
+    0x0004_00EF_44EE_5704, 0x0004_00EF_46EE_5504, 0x0004_00EF_49EE_5204, 0x0004_00EF_4BEE_5004,
+    0x0004_00EE_4EEE_4E04, 0x0004_00EE_50EF_4B04, 0x0004_00EE_52EF_4904, 0x0004_00EE_55EF_4604,
+    0x0004_00EE_57EF_4404, 0x0004_00EE_59F0_4104, 0x0004_00EE_5BF0_3F04, 0x0004_00EE_5EF0_3C04,
+    0x0004_00EE_60F1_3A03, 0x0004_00EE_62F1_3704, 0x0004_00EF_64F2_3403, 0x0004_00EF_66F2_3203,
+    0x0004_00EF_68F3_2F03, 0x0004_00EF_6AF3_2D03, 0x0003_00F0_6CF4_2A03, 0x0003_00F0_6DF5_2803,
+    0x0003_00F1_6FF5_2503, 0x0003_00F1_71F6_2302, 0x0003_00F2_72F6_2003, 0x0003_00F3_74F7_1D02,
+    0x0003_00F3_75F8_1B02, 0x0002_00F4_77F8_1902, 0x0002_00F5_78F9_1602, 0x0002_00F6_79FA_1401,
+    0x0002_00F7_7AFA_1201, 0x0002_00F8_7BFB_0F01, 0x0001_00F9_7CFC_0D01, 0x0001_00FA_7DFC_0B01,
+    0x0001_00FB_7EFD_0801, 0x0001_00FC_7EFE_0601, 0x0001_00FD_7FFF_0400, 0x0000_00FF_7F00_0200,
+    0x0000_0001_7F00_0000, 0x0000_0002_7F00_FF00, 0x00FE_0104_7F01_FD00, 0x00FE_0106_7F01_FB00,
+    0x00FD_0108_7E02_FA00, 0xFFFC_020B_7E02_F9FF, 0xFFFB_020D_7D03_F8FF, 0xFFFA_0310_7C03_F6FF,
+    0xFFF9_0312_7B04_F5FF, 0xFFF9_0314_7A04_F4FF, 0xFFF8_0317_7904_F3FF, 0xFFF7_0419_7805_F2FE,
+    0xFFF6_041B_7705_F1FF, 0xFFF5_041E_7605_F0FF, 0xFFF4_0521_7406_EFFE, 0xFFF4_0523_7206_EFFE,
+    0xFFF3_0526_7106_EEFE, 0xFEF2_0629_6F07_EDFE, 0xFEF1_062B_6E07_EDFE, 0xFEF1_062E_6C07_ECFE,
+    0xFEF0_0631_6A07_ECFE, 0xFEF0_0733_6807_EBFE, 0xFEEF_0736_6607_EBFE, 0xFEEE_0738_6408_EBFE,
+    0xFEEE_073B_6208_EAFE, 0xFEED_073E_6008_EAFE, 0xFEED_0740_5E08_EAFE, 0xFEEC_0843_5B08_EAFE,
+    0xFEEC_0845_5908_EAFE, 0xFEEB_0848_5708_EAFE, 0xFEEB_084A_5408_EBFE, 0xFEEB_084D_5208_EAFE,
+    0xFEEB_084F_4F08_EBFE, 0xFEEA_0852_4D08_EBFE, 0xFEEB_0854_4A08_EBFE, 0xFEEA_0857_4808_EBFE,
+    0xFEEA_0859_4508_ECFE, 0xFEEA_085B_4308_ECFE, 0xFEEA_085E_4007_EDFE, 0xFEEA_0860_3E07_EDFE,
+    0xFEEA_0862_3B07_EEFE, 0xFEEB_0864_3807_EEFE, 0xFEEB_0766_3607_EFFE, 0xFEEB_0768_3307_F0FE,
+    0xFEEC_076A_3106_F0FE, 0xFEEC_076C_2E06_F1FE, 0xFEED_076E_2B06_F1FE, 0xFEED_076F_2906_F2FE,
+    0xFEEE_0671_2605_F3FF, 0xFEEF_0672_2305_F4FF, 0xFEEF_0674_2105_F4FF, 0xFFF0_0576_1E04_F5FF,
+    0xFFF1_0577_1B04_F6FF, 0xFEF2_0578_1904_F7FF, 0xFFF3_0479_1703_F8FF, 0xFFF4_047A_1403_F9FF,
+    0xFFF5_047B_1203_F9FF, 0xFFF6_037C_1003_FAFF, 0xFFF8_037D_0D02_FBFF, 0xFFF9_027E_0B02_FCFF,
+    0x00FA_027E_0801_FD00, 0x00FB_017F_0601_FE00, 0x00FD_017F_0401_FE00, 0x00FF_007F_0200_0000,
+    0x0000_007F_0100_0000, 0x0002_007F_FF00_0000, 0x0004_FF7F_FD00_0100, 0x0106_FE7E_FC00_0100,
+    0x0108_FD7E_FB00_0100, 0x010B_FC7D_FA00_0100, 0x010D_FC7C_F900_0100, 0x010F_FB7B_F800_0200,
+    0x0112_FA7A_F700_0200, 0x0114_FA79_F600_0200, 0x0216_F978_F500_0200, 0x0219_F877_F400_0200,
+    0x021B_F875_F300_0300, 0x021D_F774_F300_0300, 0x0320_F672_F200_0300, 0x0223_F671_F100_0300,
+    0x0325_F56F_F100_0300, 0x0328_F56D_F000_0300, 0x032A_F46C_F000_0300, 0x032D_F36A_EF00_0400,
+    0x032F_F368_EF00_0400, 0x0332_F266_EF00_0400, 0x0334_F264_EF00_0400, 0x0437_F162_EE00_0400,
+    0x033A_F160_EE00_0400, 0x043C_F05E_EE00_0400, 0x043F_F05B_EE00_0400, 0x0441_F059_EE00_0400,
+    0x0444_EF57_EE00_0400, 0x0446_EF55_EE00_0400, 0x0449_EF52_EE00_0400, 0x044B_EF50_EE00_0400,
+    0x044E_EE4E_EE00_0400, 0x0450_EE4B_EF00_0400, 0x0452_EE49_EF00_0400, 0x0455_EE46_EF00_0400,
+    0x0457_EE44_EF00_0400, 0x0459_EE41_F000_0400, 0x045B_EE3F_F000_0400, 0x045E_EE3C_F000_0400,
+    0x0460_EE3A_F100_0300, 0x0462_EE37_F100_0400, 0x0464_EF34_F200_0300, 0x0466_EF32_F200_0300,
+    0x0468_EF2F_F300_0300, 0x046A_EF2D_F300_0300, 0x036C_F02A_F400_0300, 0x036D_F028_F500_0300,
+    0x036F_F125_F500_0300, 0x0371_F123_F600_0200, 0x0372_F220_F600_0300, 0x0374_F31D_F700_0200,
+    0x0375_F31B_F800_0200, 0x0277_F419_F800_0200, 0x0278_F516_F900_0200, 0x0279_F614_FA00_0100,
+    0x027A_F712_FA00_0100, 0x027B_F80F_FB00_0100, 0x017C_F90D_FC00_0100, 0x017D_FA0B_FC00_0100,
+    0x017E_FB08_FD00_0100, 0x017E_FC06_FE00_0100, 0x017F_FD04_FF00_0000, 0x007F_FF02_0000_0000,
+    0x007F_FF02_0000_0000,
+    // Unused phase slots permit a simple unsigned byte index.
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]

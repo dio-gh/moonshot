@@ -1,0 +1,324 @@
+// SILK comfort-noise state based on libopus 1.6.1 silk/CNG.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK comfort noise input"
+
+pub struct silk_cng?(
+        rate_khz   : base.u32[..= 16],
+        order      : base.u32[..= 16],
+        nlsf_q15   : array[16] base.u32[..= 32767],
+        gain_q16   : base.u32[..= 0x7FFF_FFFF],
+        seed       : base.u32,
+        excitation : array[320] base.i32,
+        history    : array[336] base.i32,
+) + (
+        math : silk_fixed_math,
+        lpc  : silk_lpc,
+)
+
+pri func silk_cng.set_rate!(rate: base.u32) base.status {
+    var i    : base.u32
+    var step : base.u32[..= 32767]
+    var nlsf : base.u32
+    if (args.rate <> 8) and (args.rate <> 12) and (args.rate <> 16) {
+        return "#invalid SILK comfort noise input"
+    }
+    if this.rate_khz == args.rate {
+        return ok
+    }
+    this.rate_khz = args.rate.min(no_more_than: 16)
+    this.order = 10
+    if this.rate_khz == 16 {
+        this.order = 16
+    }
+    step = 32767 / (this.order + 1)
+    while (i < this.order) and (i < 16) {
+        nlsf = step * (i + 1)
+        this.nlsf_q15[i] = nlsf.min(no_more_than: 32767)
+        i += 1
+    }
+    this.gain_q16 = 0
+    this.seed = 3_176576
+    return ok
+}
+
+// Update the comfort-noise model after a received, decoded SILK frame.
+// An inactive frame supplies coded Q14 excitation, Q15 NLSF and Q16 gains.
+// The PCM from successful decoding is unchanged by this model update.
+pub func silk_cng.accept_good!(excitation: roslice base.u8, nlsf: nptr array[16] base.i32,
+        gains: nptr array[4] base.u32, rate_khz: base.u32, subframes: base.u32,
+        inactive: base.bool) base.status {
+    var status       : base.status
+    var i            : base.u32
+    var subframes    : base.u32[..= 4]
+    var sub_length   : base.u32[..= 80]
+    var shift_length : base.u32[..= 240]
+    var gain         : base.u32
+    var maximum      : base.u32
+    var loudest      : base.u32[..= 3]
+    var input        : roslice base.u8
+    var offset       : base.u64
+    var total        : base.u32
+    var target       : base.i64
+    var updated      : base.i64
+    var threshold    : base.i64
+
+    status = this.set_rate!(rate: args.rate_khz)
+    if not status.is_ok() {
+        return status
+    }
+    while (i < this.order) and (i < 16) {
+        this.history[i] = 0
+        i += 1
+    }
+    if not args.inactive {
+        return ok
+    }
+    if ((args.subframes <> 2) and (args.subframes <> 4)) or
+            (args.nlsf == nullptr) or (args.gains == nullptr) {
+        return "#invalid SILK comfort noise input"
+    }
+    sub_length = 5 * this.rate_khz
+    subframes = args.subframes.min(no_more_than: 4)
+    total = sub_length * subframes
+    if args.excitation.length() <> (4 * (total as base.u64)) {
+        return "#invalid SILK comfort noise input"
+    }
+    i = 0
+    while (i < this.order) and (i < 16) {
+        if args.nlsf == nullptr {
+            return "#invalid SILK comfort noise input"
+        }
+        target = args.nlsf[i] as base.i64
+        if (target < 0) or (target > 32767) {
+            return "#invalid SILK comfort noise input"
+        }
+        updated = (this.nlsf_q15[i] as base.i64) + this.math.floor_shift(
+                value: (target - (this.nlsf_q15[i] as base.i64)) * (16348 as base.i64), shift: 16)
+        if (updated < 0) or (updated > 32767) {
+            return "#invalid SILK comfort noise input"
+        }
+        this.nlsf_q15[i] = updated as base.u32
+        i += 1
+    }
+    i = 0
+    while (i < subframes) and (i < 4) {
+        if args.gains == nullptr {
+            return "#invalid SILK comfort noise input"
+        }
+        gain = args.gains[i]
+        if gain > 0x7FFF_FFFF {
+            return "#invalid SILK comfort noise input"
+        }
+        if gain > maximum {
+            maximum = gain
+            loudest = i
+        }
+        updated = (this.gain_q16 as base.i64) + this.math.floor_shift(
+                value: ((gain as base.i64) - (this.gain_q16 as base.i64)) * (4634 as base.i64), shift: 16)
+        if (updated < 0) or (updated > 0x7FFF_FFFF) {
+            return "#invalid SILK comfort noise input"
+        }
+        // The second check adapts faster as the excitation energy falls.
+        threshold = this.math.floor_shift(value: updated * (46396 as base.i64), shift: 16)
+        if threshold > (gain as base.i64) {
+            this.gain_q16 = gain
+        } else {
+            this.gain_q16 = updated as base.u32
+        }
+        i += 1
+    }
+    shift_length = (subframes ~sat- 1) * sub_length
+    i = shift_length
+    while (i > 0) and (i <= 240) {
+        i -= 1
+        this.excitation[i + sub_length] = this.excitation[i]
+    }
+    offset = (4 * loudest * sub_length) as base.u64
+    if offset > args.excitation.length() {
+        return "#invalid SILK comfort noise input"
+    }
+    input = args.excitation[offset ..]
+    i = 0
+    while (i < sub_length) and (i < 80) {
+        if input.length() < 4 {
+            return "#invalid SILK comfort noise input"
+        }
+        this.excitation[i] = this.math.signed_i32(bits: input.peek_u32le())
+        input = input[4 ..]
+        i += 1
+    }
+    return ok
+}
+
+// Add comfort noise to a concealed frame at the SILK coded rate. The
+// separate loss predictor supplies its output and two excitation scalars.
+pub func silk_cng.mix_loss!(pcm: slice base.u8, rate_khz: base.u32,
+        plc_random_scale_q14: base.i32, plc_previous_gain_q16: base.u32) base.status {
+    var status    : base.status
+    var nlsf      : array[16] base.i32
+    var lpc       : array[16] base.i32
+    var count     : base.u32[..= 320]
+    var i         : base.u32
+    var gain      : base.i32
+    var mask      : base.u32[..= 255]
+    var index     : base.u32[..= 255]
+    var position  : base.u32[..= 335]
+    var synthesis : base.i32
+    var scaled    : base.i32
+    var noise     : base.i32[-32768 ..= 32767]
+    var mixed     : base.i32[-32768 ..= 32767]
+    var pcm       : slice base.u8
+    var sample    : slice base.u8
+
+    if (args.pcm.length() > 640) or ((args.pcm.length() & 1) <> 0) or
+            ((args.plc_random_scale_q14 as base.i64) < -32768) or
+            ((args.plc_random_scale_q14 as base.i64) > 32767) or
+            (args.plc_previous_gain_q16 > 0x7FFF_FFFF) {
+        return "#invalid SILK comfort noise input"
+    }
+    status = this.set_rate!(rate: args.rate_khz)
+    if not status.is_ok() {
+        return status
+    }
+    count = (args.pcm.length() >> 1) as base.u32
+    if (count <> (10 * this.rate_khz)) and (count <> (20 * this.rate_khz)) {
+        return "#invalid SILK comfort noise input"
+    }
+    while (i < this.order) and (i < 16) {
+        nlsf[i] = this.nlsf_q15[i] as base.i32
+        i += 1
+    }
+    status = this.lpc.decode!(src: nlsf[..] as ptr array[16] base.i32, order: this.order)
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while (i < this.order) and (i < 16) {
+        lpc[i] = this.lpc.coefficients[i]
+        i += 1
+    }
+    gain = this.loss_gain_q10(scale: args.plc_random_scale_q14,
+            previous: args.plc_previous_gain_q16.min(no_more_than: 0x7FFF_FFFF))
+    mask = 255
+    while mask > count {
+        mask >>= 1
+    }
+    i = 0
+    pcm = args.pcm
+    while (i < count) and (i < 320) {
+        if pcm.length() < 2 {
+            return "#invalid SILK comfort noise input"
+        }
+        position = i + 16
+        this.seed = (this.seed ~mod* 196_314165) ~mod+ 907_633515
+        index = (this.seed >> 24) & mask
+        synthesis = this.math.left_shift_saturate_i32(value: this.predict(lpc: lpc[..] as ptr array[16] base.i32,
+                position: position), shift: 4)
+        synthesis = this.math.saturate_i32(value: (this.excitation[index] as base.i64) + (synthesis as base.i64))
+        this.history[position] = synthesis
+        scaled = this.math.wrap_i32(value: this.math.floor_shift(
+                value: (synthesis as base.i64) * (gain as base.i64), shift: 16))
+        noise = this.saturate_s16(value: this.math.round_shift(value: scaled as base.i64, shift: 8))
+        mixed = this.saturate_s16(value: (noise as base.i64) + (this.unpack_s16(word: pcm.peek_u16le()) as base.i64))
+        sample = pcm[.. 2]
+        sample.poke_u16le!(a: ((((mixed as base.i64) + (65536 as base.i64)) as base.u64) & 65535) as base.u16)
+        pcm = pcm[2 ..]
+        i ~sat+= 1
+    }
+    i = 0
+    while i < 16 {
+        this.history[i] = this.history[count + i]
+        i += 1
+    }
+    return ok
+}
+
+pri func silk_cng.predict(lpc: ptr array[16] base.i32, position: base.u32[..= 335]) base.i32 {
+    var j          : base.u32
+    var index      : base.u32
+    var prediction : base.i32
+    prediction = (this.order >> 1) as base.i32
+    while (j < this.order) and (j < 16) {
+        index = (args.position ~sat- j) ~sat- 1
+        if index >= 336 {
+            return 0
+        }
+        prediction = this.math.wrap_i32(value: (prediction as base.i64) + this.math.floor_shift(
+                value: (this.history[index] as base.i64) * (args.lpc[j] as base.i64), shift: 16))
+        j += 1
+    }
+    return prediction
+}
+
+pri func silk_cng.loss_gain_q10(scale: base.i32, previous: base.u32[..= 0x7FFF_FFFF]) base.i32 {
+    var random_gain : base.i32
+    var diff        : base.i32
+    var smoothed    : base.i32
+    var left        : base.i32
+    var right       : base.i32
+    var factor      : base.i64[0 ..= 65536]
+    var gain_q16    : base.i32
+
+    random_gain = this.math.wrap_i32(value: this.math.floor_shift(
+            value: (args.scale as base.i64) * (args.previous as base.i64), shift: 16))
+    smoothed = this.gain_q16 as base.i32
+    if (random_gain >= (0x0020_0000 as base.i32)) or (this.gain_q16 > 0x0080_0000) {
+        // The large-amplitude branch multiplies only the signed top halves.
+        left = this.math.wrap_i32(value: this.math.floor_shift(value: smoothed as base.i64, shift: 16))
+        right = this.math.wrap_i32(value: this.math.floor_shift(value: random_gain as base.i64, shift: 16))
+        left = this.math.wrap_i32(value: (left as base.i64) * (left as base.i64))
+        right = this.math.wrap_i32(value: (right as base.i64) * (right as base.i64))
+        factor = 65536
+    } else {
+        left = this.math.wrap_i32(value: this.math.floor_shift(
+                value: (smoothed as base.i64) * (smoothed as base.i64), shift: 16))
+        right = this.math.wrap_i32(value: this.math.floor_shift(
+                value: (random_gain as base.i64) * (random_gain as base.i64), shift: 16))
+        factor = 256
+    }
+    diff = this.math.wrap_i32(value: (left as base.i64) - ((right as base.i64) * (32 as base.i64)))
+    gain_q16 = this.math.wrap_i32(value: (this.sqrt_approx(value: diff) as base.i64) * factor)
+    return this.math.wrap_i32(value: this.math.floor_shift(value: gain_q16 as base.i64, shift: 6))
+}
+
+pri func silk_cng.sqrt_approx(value: base.i32) base.u32[..= 65535] {
+    var normalized : base.u32
+    var zeros      : base.u32[..= 31]
+    var frac_q7    : base.u32[..= 127]
+    var estimate   : base.u32[..= 46214]
+    var answer     : base.u32
+
+    if (args.value <= -1) or (args.value == 0) {
+        return 0
+    }
+    normalized = args.value as base.u32
+    while (normalized < 0x8000_0000) and (zeros < 31) {
+        normalized <<= 1
+        zeros += 1
+    }
+    frac_q7 = (normalized >> 24) & 127
+    estimate = 32768
+    if (zeros & 1) == 0 {
+        estimate = 46214
+    }
+    estimate >>= (zeros >> 1)
+    answer = estimate + (((estimate * frac_q7) * 213) >> 16)
+    return answer.min(no_more_than: 65535)
+}
+
+pri func silk_cng.saturate_s16(value: base.i64) base.i32[-32768 ..= 32767] {
+    if args.value < -32768 {
+        return -32768
+    } else if args.value > 32767 {
+        return 32767
+    }
+    return args.value as base.i32
+}
+
+pri func silk_cng.unpack_s16(word: base.u16) base.i32[-32768 ..= 32767] {
+    if args.word >= 32768 {
+        return (args.word as base.i32) - (65536 as base.i32)
+    }
+    return args.word as base.i32
+}

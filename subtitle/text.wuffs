@@ -1,0 +1,1055 @@
+// Text subtitle lexer: ASS/SSA script lines and event text with override
+// blocks, SRT and WebVTT cue text with markup and entities, and the numbers,
+// colours and clock times inside them. Every byte of a subtitle's text goes
+// through these functions; the C glue (subtitle_track.c) only matches the
+// names the lexer finds against known keys and builds styled runs.
+//
+// All offsets are absolute positions in the src slice the caller passes, and
+// the caller passes the same slice to every call that continues a scan. No
+// function reads outside src, whatever the bytes are.
+//
+// ---- Event text tokens (next_token!)
+//
+// start_text!(src, start, end, mode) starts a scan of src[start .. end] in mode 0 (ASS
+// event text), 1 (SRT cue text: HTML-like tags, a few entities, ASS override
+// blocks and \N), 2 (WebVTT cue text: tags and entities) or 3 (a list of
+// override tags without braces, as inside \t(...)). Each next_token!
+// call then sets token_kind():
+//   0 end of text
+//   1 TEXT: literal UTF-8 bytes token_start() .. token_end() (decode them with
+//     utf8_next); never contains a line break or a byte that starts markup
+//   2 HARD_BREAK: \N, or a line feed in the text
+//   3 SOFT_BREAK: \n (ASS only; the glue applies the wrap style)
+//   4 HARD_SPACE: \h (U+00A0)
+//   5 ASS_TAG: one override tag inside {...}, without its backslash, as
+//     token_start() .. token_end(); its parenthesised arguments, if any, are
+//     arg_count() spans arg_start(i) .. arg_end(i) (trimmed)
+//   6 MARKUP_TAG: <name attributes> or </name>: token_close() is 1 for a
+//     closing tag, the name is token_start() .. token_end() and the
+//     attributes span arg_start(0) .. arg_end(0) (see attribute!)
+//   7 ENTITY: an HTML character reference, code point token_value()
+// Carriage returns are skipped.
+
+pub status "#text: bad clock"
+
+pub struct text_lexer?(
+    // split!
+    f_count : base.u32[..= 32],
+    f_start : array[32] base.u64,
+    f_end   : array[32] base.u64,
+
+    // trim!
+    r_start : base.u64,
+    r_end   : base.u64,
+
+    // number!, color!, clock!
+    n_mag  : base.u64,
+    n_neg  : base.u32,
+    n_used : base.u64,
+    c_value : base.u32,
+    c_ok    : base.u32,
+    k_ms    : base.u64,
+
+    // attribute!
+    at_key_start : base.u64,
+    at_key_end   : base.u64,
+    at_val_start : base.u64,
+    at_val_end   : base.u64,
+    at_next      : base.u64,
+
+    // drawing_token!
+    d_next : base.u64,
+
+    // next_token!
+    mode      : base.u32,
+    pos       : base.u64,
+    end       : base.u64,
+    in_block  : base.u32,
+    block_end : base.u64,
+    t_kind  : base.u32,
+    t_start : base.u64,
+    t_end   : base.u64,
+    t_close : base.u32,
+    t_value : base.u32,
+    a_count : base.u32[..= 8],
+    a_start : array[8] base.u64,
+    a_end   : array[8] base.u64,
+)
+
+// ---------------- Byte access
+
+// The byte at pos, or 256 past the end of src.
+pri func text_lexer.at(src: roslice base.u8, pos: base.u64) base.u32[..= 256] {
+    if args.pos < args.src.length() {
+        return args.src[args.pos] as base.u32
+    }
+    return 256
+}
+
+pri func text_lexer.is_space(c: base.u32[..= 256]) base.bool {
+    return (args.c == ' ') or (args.c == '\t') or (args.c == '\r') or (args.c == '\n')
+}
+
+// ---------------- UTF-8
+
+// Decode the UTF-8 sequence at pos (pos < src.length()). Returns the code
+// point in the low 32 bits and the bytes used (1 to 4) above them. Invalid,
+// overlong, surrogate and truncated sequences give U+FFFD for one byte.
+pub func text_lexer.utf8_next(src: roslice base.u8, pos: base.u64) base.u64 {
+    var c0  : base.u32[..= 256]
+    var c   : base.u32[..= 256]
+    var n   : base.u32[..= 4]
+    var i   : base.u32
+    var v   : base.u32
+    var min : base.u32
+
+    c0 = this.at(src: args.src, pos: args.pos)
+    if c0 < 0x80 {
+        return (c0 as base.u64) | 0x1_0000_0000
+    } else if c0 >= 256 {
+        return 0x1_0000_FFFD
+    } else if (c0 >= 0xC2) and (c0 < 0xE0) {
+        n = 2
+        v = c0 & 0x1F
+        min = 0x80
+    } else if (c0 >= 0xE0) and (c0 < 0xF0) {
+        n = 3
+        v = c0 & 0x0F
+        min = 0x800
+    } else if (c0 >= 0xF0) and (c0 < 0xF5) {
+        n = 4
+        v = c0 & 0x07
+        min = 0x1_0000
+    } else {
+        return 0x1_0000_FFFD
+    }
+    i = 1
+    while i < n {
+        c = this.at(src: args.src, pos: args.pos ~sat+ (i as base.u64))
+        if (c >= 256) or ((c & 0xC0) <> 0x80) {
+            return 0x1_0000_FFFD
+        }
+        v = ((v & 0x1F_FFFF) << 6) | (c & 0x3F)
+        i ~sat+= 1
+    }
+    if (v < min) or (v > 0x10_FFFF) or ((v >= 0xD800) and (v < 0xE000)) {
+        return 0x1_0000_FFFD
+    }
+    return (v as base.u64) | ((n as base.u64) << 32)
+}
+
+// Decode the UTF-16 code unit(s) at pos (little- or big-endian) of a
+// sidecar file. Returns the code point in the low 32 bits and the bytes used
+// (2 or 4, or 1 for a lone trailing byte) above them; unpaired surrogates
+// give U+FFFD.
+pub func text_lexer.utf16_next(src: roslice base.u8, pos: base.u64, big_endian: base.u32) base.u64 {
+    var a  : base.u32[..= 256]
+    var b  : base.u32[..= 256]
+    var u  : base.u32
+    var l  : base.u32
+
+    a = this.at(src: args.src, pos: args.pos)
+    b = this.at(src: args.src, pos: args.pos ~sat+ 1)
+    if (a >= 256) or (b >= 256) {
+        return 0x1_0000_FFFD
+    }
+    if args.big_endian <> 0 {
+        u = (a << 8) | b
+    } else {
+        u = (b << 8) | a
+    }
+    if (u >= 0xDC00) and (u < 0xE000) {
+        return 0x2_0000_FFFD
+    }
+    if (u < 0xD800) or (u >= 0xDC00) {
+        return (u as base.u64) | 0x2_0000_0000
+    }
+    a = this.at(src: args.src, pos: args.pos ~sat+ 2)
+    b = this.at(src: args.src, pos: args.pos ~sat+ 3)
+    if (a >= 256) or (b >= 256) {
+        return 0x2_0000_FFFD
+    }
+    if args.big_endian <> 0 {
+        l = (a << 8) | b
+    } else {
+        l = (b << 8) | a
+    }
+    if (l < 0xDC00) or (l >= 0xE000) {
+        return 0x2_0000_FFFD
+    }
+    return ((0x1_0000 + (((u - 0xD800) & 0x3FF) << 10) + ((l - 0xDC00) & 0x3FF)) as base.u64) | 0x4_0000_0000
+}
+
+// ---------------- Lines, fields and trimming
+
+// The position of the first line feed at or after pos, or src.length().
+pub func text_lexer.line_end(src: roslice base.u8, pos: base.u64) base.u64 {
+    var p : base.u64
+    p = args.pos
+    while p < args.src.length() {
+        if args.src[p] == '\n' {
+            return p
+        }
+        p ~sat+= 1
+    }
+    return args.src.length()
+}
+
+// The first position in [pos, end) holding the byte b, or end.
+pub func text_lexer.find(src: roslice base.u8, pos: base.u64, end: base.u64, b: base.u32) base.u64 {
+    var p : base.u64
+    p = args.pos
+    while (p < args.end) and (p < args.src.length()) {
+        if (args.src[p] as base.u32) == args.b {
+            return p
+        }
+        p ~sat+= 1
+    }
+    return args.end
+}
+
+// Trim spaces, tabs, CR and LF from both ends of src[start .. end]; the result
+// is trimmed_start() .. trimmed_end().
+pub func text_lexer.trim!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var s : base.u64
+    var e : base.u64
+    s = args.start
+    e = args.end
+    if e > args.src.length() {
+        e = args.src.length()
+    }
+    while (s < e) and this.is_space(c: this.at(src: args.src, pos: s)) {
+        s ~sat+= 1
+    }
+    while (e > s) and this.is_space(c: this.at(src: args.src, pos: e ~sat- 1)) {
+        e ~sat-= 1
+    }
+    this.r_start = s
+    this.r_end = e
+}
+
+pub func text_lexer.trimmed_start() base.u64 {
+    return this.r_start
+}
+
+pub func text_lexer.trimmed_end() base.u64 {
+    return this.r_end
+}
+
+// Split src[start .. end] at the byte sep into at most max fields (1 to 32);
+// the last field takes the rest, separators included.
+pub func text_lexer.split!(src: roslice base.u8, start: base.u64, end: base.u64, sep: base.u32, max: base.u32) {
+    var p     : base.u64
+    var e     : base.u64
+    var first : base.u64
+    var count : base.u32[..= 32]
+    var limit : base.u32[..= 32]
+
+    limit = 32
+    if args.max < 32 {
+        limit = args.max
+    }
+    if limit == 0 {
+        limit = 1
+    }
+    e = args.end
+    if e > args.src.length() {
+        e = args.src.length()
+    }
+    p = args.start
+    first = p
+    while p < e {
+        if (this.at(src: args.src, pos: p) == args.sep) and (count < 31) and ((count + 1) < limit) {
+            this.f_start[count] = first
+            this.f_end[count] = p
+            count += 1
+            first = p ~sat+ 1
+        }
+        p ~sat+= 1
+    }
+    if count < 32 {
+        this.f_start[count] = first
+        this.f_end[count] = e
+        count += 1
+    }
+    this.f_count = count
+}
+
+pub func text_lexer.field_count() base.u32 {
+    return this.f_count
+}
+
+pub func text_lexer.field_start(i: base.u32) base.u64 {
+    if args.i < 32 {
+        return this.f_start[args.i]
+    }
+    return 0
+}
+
+pub func text_lexer.field_end(i: base.u32) base.u64 {
+    if args.i < 32 {
+        return this.f_end[args.i]
+    }
+    return 0
+}
+
+// ---------------- Numbers, colours and clocks
+
+// Parse an optionally signed decimal with an optional fraction from the
+// start of src[start .. end], after spaces and tabs. The magnitude is in
+// thousandths (saturating near 10^15). number_used() is the bytes up to the
+// last digit consumed, or 0 when there were no digits.
+pub func text_lexer.number!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var p      : base.u64
+    var e      : base.u64
+    var c      : base.u32[..= 256]
+    var whole  : base.u64[..= 10_000_000_000_009]
+    var frac   : base.u64
+    var scale  : base.u64[..= 100]
+    var digits : base.u32
+    var dot    : base.u32
+
+    e = args.end
+    if e > args.src.length() {
+        e = args.src.length()
+    }
+    this.n_mag = 0
+    this.n_neg = 0
+    this.n_used = 0
+    p = args.start
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c <> ' ') and (c <> '\t') {
+            break
+        }
+        p ~sat+= 1
+    }
+    c = this.at(src: args.src, pos: p)
+    if (p < e) and ((c == '-') or (c == '+')) {
+        if c == '-' {
+            this.n_neg = 1
+        }
+        p ~sat+= 1
+    }
+    scale = 100
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c >= '0') and (c <= '9') {
+            digits = 1
+            if dot == 0 {
+                if whole < 1_000_000_000_000 {
+                    whole = (whole * 10) + (((c - '0') & 15) as base.u64)
+                }
+            } else if scale > 0 {
+                frac = frac ~sat+ ((((c - '0') & 15) as base.u64) * scale)
+                scale = scale / 10
+            }
+            this.n_used = (p ~sat- args.start) ~sat+ 1
+        } else if (c == '.') and (dot == 0) {
+            dot = 1
+        } else {
+            break
+        }
+        p ~sat+= 1
+    }
+    if digits == 0 {
+        this.n_used = 0
+        this.n_neg = 0
+    } else {
+        this.n_mag = (whole * 1000) ~sat+ frac
+    }
+}
+
+// The last number! result in thousandths: magnitude and sign (1 negative).
+pub func text_lexer.number_magnitude() base.u64 {
+    return this.n_mag
+}
+
+pub func text_lexer.number_negative() base.u32 {
+    return this.n_neg
+}
+
+pub func text_lexer.number_used() base.u64 {
+    return this.n_used
+}
+
+// Parse an ASS colour or alpha from src[start .. end]: &HAABBGGRR&, &HBBGGRR,
+// H-prefixed or &-prefixed hexadecimal, or plain decimal (the older SSA
+// form). color_ok() is 0 when there are no digits.
+pub func text_lexer.color!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var p      : base.u64
+    var e      : base.u64
+    var c      : base.u32[..= 256]
+    var d      : base.u32
+    var hex    : base.u32
+    var v      : base.u64
+    var digits : base.u32
+
+    this.trim!(src: args.src, start: args.start, end: args.end)
+    p = this.r_start
+    e = this.r_end
+    this.c_value = 0
+    this.c_ok = 0
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c <> '&') and (c <> 'H') and (c <> 'h') and (c <> '#') {
+            break
+        }
+        hex = 1
+        p ~sat+= 1
+    }
+    while (p < e) and (digits < 16) {
+        c = this.at(src: args.src, pos: p)
+        if (c >= '0') and (c <= '9') {
+            d = (c - '0') & 15
+        } else if (hex <> 0) and (c >= 'a') and (c <= 'f') {
+            d = ((c - 'a') & 15) + 10
+        } else if (hex <> 0) and (c >= 'A') and (c <= 'F') {
+            d = ((c - 'A') & 15) + 10
+        } else {
+            break
+        }
+        if hex <> 0 {
+            v = ((v & 0x0FFF_FFFF_FFFF_FFFF) << 4) | ((d & 15) as base.u64)
+        } else if v < 0x1_0000_0000_0000 {
+            v = (v * 10) + ((d & 15) as base.u64)
+        }
+        digits ~sat+= 1
+        p ~sat+= 1
+    }
+    if digits > 0 {
+        this.c_ok = 1
+        this.c_value = (v & 0xFFFF_FFFF) as base.u32
+    }
+}
+
+pub func text_lexer.color_value() base.u32 {
+    return this.c_value
+}
+
+pub func text_lexer.color_ok() base.u32 {
+    return this.c_ok
+}
+
+// Parse a clock time from src[start .. end] (spaces trimmed): [[H:]M:]S with
+// an optional fraction after '.' or ',' (up to millisecond precision), as in
+// ASS "0:01:02.50" or SRT "00:01:02,500". The result is clock_ms().
+pub func text_lexer.clock!(src: roslice base.u8, start: base.u64, end: base.u64) base.status {
+    var p        : base.u64
+    var e        : base.u64
+    var c        : base.u32[..= 256]
+    var d        : base.u64[..= 15]
+    var p0       : base.u64[..= 1_000_000]
+    var p1       : base.u64[..= 1_000_000]
+    var p2       : base.u64[..= 1_000_000]
+    var count    : base.u32[..= 2]
+    var frac     : base.u64[..= 999]
+    var fdigits  : base.u32
+    var in_frac  : base.u32
+    var any      : base.u32
+    var h        : base.u64[..= 1_000_000]
+    var m        : base.u64[..= 1_000_000]
+    var s        : base.u64[..= 1_000_000]
+
+    this.trim!(src: args.src, start: args.start, end: args.end)
+    p = this.r_start
+    e = this.r_end
+    this.k_ms = 0
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c >= '0') and (c <= '9') {
+            any = 1
+            d = ((c - '0') & 15) as base.u64
+            if in_frac <> 0 {
+                if (fdigits < 3) and (frac < 100) {
+                    frac = (frac * 10) + d
+                }
+                fdigits ~sat+= 1
+            } else if count == 0 {
+                if p0 < 100_000 {
+                    p0 = (p0 * 10) + d
+                }
+            } else if count == 1 {
+                if p1 < 100_000 {
+                    p1 = (p1 * 10) + d
+                }
+            } else if p2 < 100_000 {
+                p2 = (p2 * 10) + d
+            }
+        } else if (c == ':') and (in_frac == 0) and (count < 2) {
+            count += 1
+        } else if ((c == '.') or (c == ',')) and (in_frac == 0) {
+            in_frac = 1
+        } else {
+            break
+        }
+        p ~sat+= 1
+    }
+    if any == 0 {
+        return "#text: bad clock"
+    }
+    if fdigits == 1 {
+        if frac < 100 {
+            frac = frac * 10
+        }
+        if frac < 100 {
+            frac = frac * 10
+        }
+    } else if fdigits == 2 {
+        if frac < 100 {
+            frac = frac * 10
+        }
+    }
+    if count == 2 {
+        h = p0
+        m = p1
+        s = p2
+    } else if count == 1 {
+        m = p0
+        s = p1
+    } else {
+        s = p0
+    }
+    this.k_ms = (((((h * 60) + m) * 60) + s) * 1000) + frac
+    return ok
+}
+
+pub func text_lexer.clock_ms() base.u64 {
+    return this.k_ms
+}
+
+// ---------------- Markup attributes
+
+// Parse one name=value attribute of a markup tag at or after pos, before
+// end: spaces are skipped, the value may be quoted with " or '. Results:
+// attribute_key_start/end, attribute_value_start/end (both empty when there
+// is none) and attribute_next(), where the next call should start (end when
+// done).
+pub func text_lexer.attribute!(src: roslice base.u8, pos: base.u64, end: base.u64) {
+    var p : base.u64
+    var e : base.u64
+    var c : base.u32[..= 256]
+    var q : base.u32[..= 256]
+
+    e = args.end
+    if e > args.src.length() {
+        e = args.src.length()
+    }
+    p = args.pos
+    while (p < e) and this.is_space(c: this.at(src: args.src, pos: p)) {
+        p ~sat+= 1
+    }
+    this.at_key_start = p
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c == '=') or this.is_space(c: c) {
+            break
+        }
+        p ~sat+= 1
+    }
+    this.at_key_end = p
+    this.at_val_start = p
+    this.at_val_end = p
+    if (p < e) and (this.at(src: args.src, pos: p) == '=') {
+        p ~sat+= 1
+        q = this.at(src: args.src, pos: p)
+        if (p < e) and ((q == '"') or (q == 0x27)) {
+            p ~sat+= 1
+            this.at_val_start = p
+            while (p < e) and (this.at(src: args.src, pos: p) <> q) {
+                p ~sat+= 1
+            }
+            this.at_val_end = p
+            if p < e {
+                p ~sat+= 1
+            }
+        } else {
+            this.at_val_start = p
+            while (p < e) and (not this.is_space(c: this.at(src: args.src, pos: p))) {
+                p ~sat+= 1
+            }
+            this.at_val_end = p
+        }
+    } else if (p < e) and (p == this.at_key_start) {
+        p ~sat+= 1
+    }
+    this.at_next = p
+}
+
+pub func text_lexer.attribute_key_start() base.u64 {
+    return this.at_key_start
+}
+
+pub func text_lexer.attribute_key_end() base.u64 {
+    return this.at_key_end
+}
+
+pub func text_lexer.attribute_value_start() base.u64 {
+    return this.at_val_start
+}
+
+pub func text_lexer.attribute_value_end() base.u64 {
+    return this.at_val_end
+}
+
+pub func text_lexer.attribute_next() base.u64 {
+    return this.at_next
+}
+
+// ---------------- Embedded fonts
+
+// Decode a font of an ASS [Fonts] section (its data lines concatenated
+// without line breaks) into dst: each character is 6 bits (byte - 33), four
+// characters make three bytes, and a tail of two or three characters makes
+// one or two (as libass's decode_font). Returns the bytes written, at most
+// dst.length(); other bytes than '!' .. '`' are skipped.
+pub func text_lexer.decode_font!(src: roslice base.u8, dst: slice base.u8) base.u64 {
+    var i   : base.u64
+    var n   : base.u64
+    var k   : base.u32[..= 4]
+    var acc : base.u32
+    var c   : base.u32
+
+    while i < args.src.length() {
+        c = args.src[i] as base.u32
+        i ~sat+= 1
+        if (c < 33) or (c > 96) {
+            continue
+        }
+        acc = (acc ~mod<< 6) | ((c - 33) & 63)
+        if k < 3 {
+            k += 1
+            continue
+        }
+        k = 0
+        if n < args.dst.length() {
+            args.dst[n] = ((acc >> 16) & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+        if n < args.dst.length() {
+            args.dst[n] = ((acc >> 8) & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+        if n < args.dst.length() {
+            args.dst[n] = (acc & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+        acc = 0
+    }
+    if k == 2 {
+        if n < args.dst.length() {
+            args.dst[n] = ((acc >> 4) & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+    } else if k == 3 {
+        if n < args.dst.length() {
+            args.dst[n] = ((acc >> 10) & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+        if n < args.dst.length() {
+            args.dst[n] = ((acc >> 2) & 0xFF) as base.u8
+            n ~sat+= 1
+        }
+    }
+    return n
+}
+
+// ---------------- Drawings
+
+// One token of an ASS drawing (\p, vector \clip) at src[pos .. end]:
+// returns 0 at the end, 1 for a number (number_magnitude/negative), or a
+// command letter m n l b s p c (lower case). drawing_next() is where the
+// next token starts. Other bytes are skipped.
+pub func text_lexer.drawing_token!(src: roslice base.u8, pos: base.u64, end: base.u64) base.u32 {
+    var p : base.u64
+    var e : base.u64
+    var c : base.u32[..= 256]
+
+    e = args.end
+    if e > args.src.length() {
+        e = args.src.length()
+    }
+    p = args.pos
+    while p < e {
+        c = this.at(src: args.src, pos: p)
+        if (c == 'm') or (c == 'n') or (c == 'l') or (c == 'b') or (c == 's') or (c == 'p') or (c == 'c') {
+            this.d_next = p ~sat+ 1
+            return c
+        }
+        if ((c >= '0') and (c <= '9')) or (c == '-') or (c == '+') or (c == '.') {
+            this.number!(src: args.src, start: p, end: e)
+            if this.n_used > 0 {
+                this.d_next = p ~sat+ this.n_used
+                return 1
+            }
+        }
+        p ~sat+= 1
+    }
+    this.d_next = e
+    return 0
+}
+
+pub func text_lexer.drawing_next() base.u64 {
+    return this.d_next
+}
+
+// ---------------- Event text
+
+pub func text_lexer.start_text!(src: roslice base.u8, start: base.u64, end: base.u64, mode: base.u32) {
+    this.end = args.end
+    if this.end > args.src.length() {
+        this.end = args.src.length()
+    }
+    this.pos = args.start
+    this.mode = args.mode
+    this.in_block = 0
+    this.block_end = 0
+    this.t_kind = 0
+    if args.mode == 3 {
+        this.mode = 0
+        this.in_block = 1
+        this.block_end = this.end
+    }
+}
+
+pub func text_lexer.token_kind() base.u32 {
+    return this.t_kind
+}
+
+pub func text_lexer.token_start() base.u64 {
+    return this.t_start
+}
+
+pub func text_lexer.token_end() base.u64 {
+    return this.t_end
+}
+
+pub func text_lexer.token_close() base.u32 {
+    return this.t_close
+}
+
+pub func text_lexer.token_value() base.u32 {
+    return this.t_value
+}
+
+pub func text_lexer.arg_count() base.u32 {
+    return this.a_count
+}
+
+pub func text_lexer.arg_start(i: base.u32) base.u64 {
+    if args.i < 8 {
+        return this.a_start[args.i]
+    }
+    return 0
+}
+
+pub func text_lexer.arg_end(i: base.u32) base.u64 {
+    if args.i < 8 {
+        return this.a_end[args.i]
+    }
+    return 0
+}
+
+// 1 when the byte c can start markup or a break in the current mode.
+pri func text_lexer.special(c: base.u32[..= 256]) base.bool {
+    if (args.c == '\n') or (args.c == '\r') {
+        return true
+    }
+    if this.mode == 0 {
+        return (args.c == '{') or (args.c == '\\')
+    } else if this.mode == 1 {
+        return (args.c == '{') or (args.c == '\\') or (args.c == '<') or (args.c == '&')
+    }
+    return (args.c == '<') or (args.c == '&')
+}
+
+// Split the parenthesised argument list of a tag in src[start .. end] (the
+// tag text after its name) into this.a_*.
+pub func text_lexer.split_args!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var p     : base.u64
+    var first : base.u64
+    var c     : base.u32[..= 256]
+    var depth : base.u32
+    var closed : base.u32
+
+    this.a_count = 0
+    p = this.find(src: args.src, pos: args.start, end: args.end, b: '(')
+    if p < args.end {
+        p ~sat+= 1
+        first = p
+        while p < args.end {
+            c = this.at(src: args.src, pos: p)
+            if c == '(' {
+                depth ~sat+= 1
+            } else if ((c == ',') or (c == ')')) and (depth == 0) {
+                this.trim!(src: args.src, start: first, end: p)
+                if this.a_count < 8 {
+                    this.a_start[this.a_count] = this.r_start
+                    this.a_end[this.a_count] = this.r_end
+                    this.a_count += 1
+                }
+                first = p ~sat+ 1
+                if c == ')' {
+                    closed = 1
+                    break
+                }
+            } else if c == ')' {
+                depth ~sat-= 1
+            }
+            p ~sat+= 1
+        }
+        // Unclosed list: the rest is the last argument.
+        this.trim!(src: args.src, start: first, end: args.end)
+        if (closed == 0) and (first < args.end) and (this.a_count < 8) {
+            this.a_start[this.a_count] = this.r_start
+            this.a_end[this.a_count] = this.r_end
+            this.a_count += 1
+        }
+    }
+}
+
+// Decode the HTML character reference at pos; returns its length, 0 when
+// none. Named references in mode 1 (SRT) are &amp; &lt; &gt; &nbsp; only, as
+// in FFmpeg's SRT decoder; WebVTT also has &quot; &apos; &lrm; &rlm; and
+// numeric references.
+pri func text_lexer.entity!(src: roslice base.u8, pos: base.u64) base.u64 {
+    var semi : base.u64
+    var n    : base.u64
+    var p    : base.u64
+    var c    : base.u32[..= 256]
+    var v    : base.u32
+    var hex  : base.u32[..= 1]
+    var good : base.u32
+
+    semi = this.find(src: args.src, pos: args.pos, end: this.end, b: ';')
+    if (semi >= this.end) or (semi < args.pos) or ((semi ~sat- args.pos) > 10) or ((semi ~sat- args.pos) < 2) {
+        return 0
+    }
+    n = (semi ~sat- args.pos) ~sat+ 1
+    if this.match(src: args.src, pos: args.pos, w: 0x26_616D_703B, n: 5) {  // &amp;
+        this.t_value = '&'
+        return 5
+    } else if this.match(src: args.src, pos: args.pos, w: 0x26_6C74_3B, n: 4) {  // &lt;
+        this.t_value = '<'
+        return 4
+    } else if this.match(src: args.src, pos: args.pos, w: 0x26_6774_3B, n: 4) {  // &gt;
+        this.t_value = '>'
+        return 4
+    } else if this.match(src: args.src, pos: args.pos, w: 0x266E_6273_703B, n: 6) {  // &nbsp;
+        this.t_value = 0xA0
+        return 6
+    }
+    if this.mode <> 2 {
+        return 0
+    }
+    if this.match(src: args.src, pos: args.pos, w: 0x2671_756F_743B, n: 6) {  // &quot;
+        this.t_value = '"'
+        return 6
+    } else if this.match(src: args.src, pos: args.pos, w: 0x2661_706F_733B, n: 6) {  // &apos;
+        this.t_value = 0x27
+        return 6
+    } else if this.match(src: args.src, pos: args.pos, w: 0x26_6C72_6D3B, n: 5) {  // &lrm;
+        this.t_value = 0x200E
+        return 5
+    } else if this.match(src: args.src, pos: args.pos, w: 0x26_726C_6D3B, n: 5) {  // &rlm;
+        this.t_value = 0x200F
+        return 5
+    }
+    // &#123; or &#x7B;
+    if this.at(src: args.src, pos: args.pos ~sat+ 1) <> '#' {
+        return 0
+    }
+    p = args.pos ~sat+ 2
+    c = this.at(src: args.src, pos: p)
+    if (c == 'x') or (c == 'X') {
+        hex = 1
+        p ~sat+= 1
+    }
+    while p < semi {
+        c = this.at(src: args.src, pos: p)
+        if (c >= '0') and (c <= '9') {
+            v = ((v & 0xF_FFFF) * (10 + (hex * 6))) + ((c - '0') & 15)
+        } else if (hex <> 0) and (c >= 'a') and (c <= 'f') {
+            v = ((v & 0xF_FFFF) * 16) + ((c - 'a') & 15) + 10
+        } else if (hex <> 0) and (c >= 'A') and (c <= 'F') {
+            v = ((v & 0xF_FFFF) * 16) + ((c - 'A') & 15) + 10
+        } else {
+            return 0
+        }
+        good = 1
+        p ~sat+= 1
+    }
+    if (good == 0) or (v == 0) or (v > 0x10_FFFF) or ((v >= 0xD800) and (v < 0xE000)) {
+        return 0
+    }
+    this.t_value = v
+    return n
+}
+
+// 1 when the n (up to 8) bytes at pos equal the big-endian bytes of w.
+pri func text_lexer.match(src: roslice base.u8, pos: base.u64, w: base.u64, n: base.u32[..= 8]) base.bool {
+    var i : base.u32
+    var shift : base.u32[..= 56]
+    var want : base.u32
+    while i < args.n {
+        shift = (((args.n ~mod- i) ~mod- 1) & 7) * 8
+        want = ((args.w >> shift) & 0xFF) as base.u32
+        if this.at(src: args.src, pos: args.pos ~sat+ (i as base.u64)) <> want {
+            return false
+        }
+        i ~sat+= 1
+    }
+    return true
+}
+
+// Advance to the next token (see the top of this file).
+pub func text_lexer.next_token!(src: roslice base.u8) base.u32 {
+    var p     : base.u64
+    var q     : base.u64
+    var c     : base.u32[..= 256]
+    var d     : base.u32[..= 256]
+    var depth : base.u32
+    var n     : base.u64
+
+    this.t_kind = 0
+    this.t_close = 0
+    this.t_value = 0
+    this.a_count = 0
+    if this.end > args.src.length() {
+        this.end = args.src.length()
+    }
+    while true {
+        // Inside an ASS override block: the next \tag, or leave the block.
+        if this.in_block <> 0 {
+            p = this.find(src: args.src, pos: this.pos, end: this.block_end, b: '\\')
+            if p >= this.block_end {
+                this.in_block = 0
+                this.pos = this.block_end ~sat+ 1
+                continue
+            }
+            q = p ~sat+ 1
+            depth = 0
+            while q < this.block_end {
+                c = this.at(src: args.src, pos: q)
+                if c == '(' {
+                    depth ~sat+= 1
+                } else if (c == ')') and (depth > 0) {
+                    depth ~sat-= 1
+                } else if (c == '\\') and (depth == 0) {
+                    break
+                }
+                q ~sat+= 1
+            }
+            this.t_kind = 5
+            this.t_start = p ~sat+ 1
+            this.t_end = q
+            this.split_args!(src: args.src, start: p ~sat+ 1, end: q)
+            this.pos = q
+            return this.t_kind
+        }
+        p = this.pos
+        if p >= this.end {
+            return this.t_kind
+        }
+        c = this.at(src: args.src, pos: p)
+        if c == '\r' {
+            this.pos = p ~sat+ 1
+            continue
+        }
+        if c == '\n' {
+            this.t_kind = 2
+            this.t_start = p
+            this.t_end = p ~sat+ 1
+            this.pos = p ~sat+ 1
+            return this.t_kind
+        }
+        if (c == '\\') and (this.mode <> 2) {
+            d = this.at(src: args.src, pos: p ~sat+ 1)
+            if ((p ~sat+ 1) < this.end) and ((d == 'N') or ((d == 'n') and (this.mode == 1))) {
+                this.t_kind = 2
+                this.t_start = p
+                this.t_end = p ~sat+ 2
+                this.pos = p ~sat+ 2
+                return this.t_kind
+            } else if ((p ~sat+ 1) < this.end) and (d == 'n') {
+                this.t_kind = 3
+                this.t_start = p
+                this.t_end = p ~sat+ 2
+                this.pos = p ~sat+ 2
+                return this.t_kind
+            } else if ((p ~sat+ 1) < this.end) and (d == 'h') and (this.mode == 0) {
+                this.t_kind = 4
+                this.t_start = p
+                this.t_end = p ~sat+ 2
+                this.pos = p ~sat+ 2
+                return this.t_kind
+            }
+        }
+        if (c == '{') and (this.mode <> 2) {
+            q = this.find(src: args.src, pos: p ~sat+ 1, end: this.end, b: '}')
+            // SRT passes only blocks that start with a backslash.
+            if (q < this.end) and ((this.mode == 0) or (this.at(src: args.src, pos: p ~sat+ 1) == '\\')) {
+                this.in_block = 1
+                this.block_end = q
+                this.pos = p ~sat+ 1
+                continue
+            }
+        }
+        if (c == '<') and (this.mode <> 0) {
+            q = p ~sat+ 1
+            while q < this.end {
+                d = this.at(src: args.src, pos: q)
+                if (d == '>') or (d == '\n') {
+                    break
+                }
+                q ~sat+= 1
+            }
+            if (q < this.end) and (this.at(src: args.src, pos: q) == '>') {
+                this.trim!(src: args.src, start: p ~sat+ 1, end: q)
+                n = this.r_start
+                if (n < this.r_end) and (this.at(src: args.src, pos: n) == '/') {
+                    this.t_close = 1
+                    n ~sat+= 1
+                }
+                this.t_start = n
+                while n < this.r_end {
+                    d = this.at(src: args.src, pos: n)
+                    if (d == ' ') or (d == '\t') or (d == '.') {
+                        break
+                    }
+                    n ~sat+= 1
+                }
+                this.t_end = n
+                this.a_count = 1
+                this.a_start[0] = n
+                this.a_end[0] = this.r_end
+                this.t_kind = 6
+                this.pos = q ~sat+ 1
+                return this.t_kind
+            }
+        }
+        if (c == '&') and (this.mode <> 0) {
+            n = this.entity!(src: args.src, pos: p)
+            if n > 0 {
+                this.t_kind = 7
+                this.t_start = p
+                this.t_end = p ~sat+ n
+                this.pos = p ~sat+ n
+                return this.t_kind
+            }
+        }
+        // Literal text up to the next special byte (at least one byte).
+        q = p ~sat+ 1
+        while q < this.end {
+            if this.special(c: this.at(src: args.src, pos: q)) {
+                break
+            }
+            q ~sat+= 1
+        }
+        this.t_kind = 1
+        this.t_start = p
+        this.t_end = q
+        this.pos = q
+        return this.t_kind
+    }
+}

@@ -1,0 +1,219 @@
+// Filter up to eight adjacent samples from a contiguous row at one phase.
+pri func lossy_decoder.filter_prediction_row_x86_sse42!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32[..= 64], average: base.bool, weights: ptr array[8] base.u32) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var util      : base.x86_sse42_utility
+    var shuffle01 : base.x86_m128i
+    var shuffle23 : base.x86_m128i
+    var shuffle45 : base.x86_m128i
+    var shuffle67 : base.x86_m128i
+    var step      : base.x86_m128i
+    var bias      : base.x86_m128i
+    var round     : base.x86_m128i
+    var w01       : base.x86_m128i
+    var w23       : base.x86_m128i
+    var w45       : base.x86_m128i
+    var w67       : base.x86_m128i
+    var pixels    : base.x86_m128i
+    var p01       : base.x86_m128i
+    var p23       : base.x86_m128i
+    var p45       : base.x86_m128i
+    var p67       : base.x86_m128i
+    var predictor : base.x86_m128i
+    var prior     : base.x86_m128i
+    var remaining : base.u32[..= 64]
+    var src       : roslice base.u8
+    var dst       : slice base.u8
+    var output    : slice base.u8
+    var status    : base.status
+
+    remaining = args.width
+    src = args.src
+    dst = args.dst
+    if ((remaining as base.u64) > dst.length()) or (((remaining as base.u64) + 7) > src.length()) {
+        return base."#bad argument"
+    }
+    // Each two-byte lane gathers neighboring samples for one output pixel.
+    shuffle01 = util.make_m128i_multiple_u64(a00: 0x0403_0302_0201_0100, a01: 0x0807_0706_0605_0504)
+    step = util.make_m128i_repeat_u8(a: 2)
+    shuffle23 = shuffle01._mm_add_epi8(b: step)
+    shuffle45 = shuffle23._mm_add_epi8(b: step)
+    shuffle67 = shuffle45._mm_add_epi8(b: step)
+    bias = util.make_m128i_repeat_u16(a: 16384)
+    round = util.make_m128i_repeat_u16(a: 16384 + 64)
+
+    // Every nonzero-phase coefficient fits in a signed byte. The extreme
+    // sum of two adjacent tap products is in [-6120, 32385], so each
+    // multiply-add stays within a signed 16-bit lane. The unsigned bias
+    // and modular additions are the same as in the vertical pass.
+    w01 = util.make_m128i_repeat_u16(a: (((args.weights[0] & 255) | ((args.weights[1] & 255) << 8)) as base.u16))
+    w23 = util.make_m128i_repeat_u16(a: (((args.weights[2] & 255) | ((args.weights[3] & 255) << 8)) as base.u16))
+    w45 = util.make_m128i_repeat_u16(a: (((args.weights[4] & 255) | ((args.weights[5] & 255) << 8)) as base.u16))
+    w67 = util.make_m128i_repeat_u16(a: (((args.weights[6] & 255) | ((args.weights[7] & 255) << 8)) as base.u16))
+
+    while (remaining >= 4) and (src.length() >= 11) and (dst.length() >= 4) {
+        if remaining >= 8 {
+            if src.length() < 15 {
+                return base."#bad argument"
+            }
+            if src.length() >= 16 {
+                pixels = util.make_m128i_slice128(a: src)
+            } else {
+                pixels = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[7 .. 15].peek_u64le() >> 8)
+            }
+        } else {
+            // Four outputs use eleven bytes. These overlapping loads
+            // leave unused lanes zero without reading a twelfth byte.
+            pixels = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[3 .. 11].peek_u64le() >> 40)
+        }
+        p01 = pixels._mm_shuffle_epi8(b: shuffle01)._mm_maddubs_epi16(b: w01)
+        p23 = pixels._mm_shuffle_epi8(b: shuffle23)._mm_maddubs_epi16(b: w23)
+        p45 = pixels._mm_shuffle_epi8(b: shuffle45)._mm_maddubs_epi16(b: w45)
+        p67 = pixels._mm_shuffle_epi8(b: shuffle67)._mm_maddubs_epi16(b: w67)
+        predictor = p01._mm_add_epi16(b: p23)._mm_add_epi16(b: p45._mm_add_epi16(b: p67))._mm_add_epi16(b: round)
+        predictor = predictor._mm_max_epu16(b: bias)._mm_sub_epi16(b: bias)._mm_srli_epi16(imm8: 7)
+        predictor = predictor._mm_packus_epi16(b: predictor)
+        if remaining >= 8 {
+            if (src.length() < 8) or (dst.length() < 8) {
+                return base."#bad argument"
+            }
+            if args.average {
+                prior = util.make_m128i_single_u64(a: dst.peek_u64le())
+                predictor = predictor._mm_avg_epu8(b: prior)
+            }
+            output = dst[.. 8]
+            src = src[8 ..]
+            dst = dst[8 ..]
+            predictor.store_slice64!(a: output)
+            remaining -= 8
+        } else {
+            if (src.length() < 4) or (dst.length() < 4) {
+                return base."#bad argument"
+            }
+            if args.average {
+                prior = util.make_m128i_single_u32(a: dst.peek_u32le())
+                predictor = predictor._mm_avg_epu8(b: prior)
+            }
+            output = dst[.. 4]
+            src = src[4 ..]
+            dst = dst[4 ..]
+            output.poke_u32le!(a: predictor.truncate_u32())
+            remaining -= 4
+        }
+    }
+    if remaining <> 0 {
+        status = this.filter_prediction_row_portable!(dst: dst, src: src, width: remaining,
+                average: args.average, weights: args.weights)
+        return status
+    }
+    return ok
+}
+
+// Process eight columns together from edge-extended, already clipped
+// rows. A four-wide tail reads only the initialized 64-byte scratch row.
+pri func lossy_decoder.filter_prediction_columns_x86_sse42!(dst: slice base.u8, stride: base.u32[..= 8192],
+        horizontal: ptr array[71] array[64] base.u8, width: base.u32[..= 64], height: base.u32[..= 64],
+        average: base.bool, weights: ptr array[8] base.u32) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var util   : base.x86_sse42_utility
+    var w01    : base.x86_m128i
+    var w23    : base.x86_m128i
+    var w45    : base.x86_m128i
+    var w67    : base.x86_m128i
+    var a      : base.x86_m128i
+    var b      : base.x86_m128i
+    var p01    : base.x86_m128i
+    var p23    : base.x86_m128i
+    var p45    : base.x86_m128i
+    var p67    : base.x86_m128i
+    var pixels : base.x86_m128i
+    var bias   : base.x86_m128i
+    var round  : base.x86_m128i
+    var row    : base.u32
+    var width  : base.u64[..= 64]
+    var span   : base.u64[..= 64]
+    var offset : base.u64
+    var output : slice base.u8
+    var next   : slice base.u8
+    var s0     : roslice base.u8
+    var s1     : roslice base.u8
+    var s2     : roslice base.u8
+    var s3     : roslice base.u8
+    var s4     : roslice base.u8
+    var s5     : roslice base.u8
+    var s6     : roslice base.u8
+    var s7     : roslice base.u8
+    var status : base.status
+
+    if (args.width & 3) <> 0 {
+        status = this.filter_prediction_columns_portable!(dst: args.dst, stride: args.stride,
+                horizontal: args.horizontal, width: args.width, height: args.height, average: args.average,
+                weights: args.weights)
+        return status
+    }
+    width = args.width as base.u64
+    span = ((width + 7) >> 3) << 3
+    w01 = util.make_m128i_repeat_u16(a: (((args.weights[0] & 255) | ((args.weights[1] & 255) << 8)) as base.u16))
+    w23 = util.make_m128i_repeat_u16(a: (((args.weights[2] & 255) | ((args.weights[3] & 255) << 8)) as base.u16))
+    w45 = util.make_m128i_repeat_u16(a: (((args.weights[4] & 255) | ((args.weights[5] & 255) << 8)) as base.u16))
+    w67 = util.make_m128i_repeat_u16(a: (((args.weights[6] & 255) | ((args.weights[7] & 255) << 8)) as base.u16))
+
+    // Every adjacent pair fits signed 16 bits. Across the four VP9 kernels
+    // and 15 nonzero phases, rounding and adding 16384 puts the full sum in
+    // [2678, 62858]. The modular additions leave this exact unsigned value.
+    bias = util.make_m128i_repeat_u16(a: 16384)
+    round = util.make_m128i_repeat_u16(a: 16384 + 64)
+
+    while (row < args.height) and (row < 64) {
+        offset = (row as base.u64) * (args.stride as base.u64)
+        if offset > args.dst.length() {
+            return base."#bad argument"
+        }
+        output = args.dst[offset ..]
+        if width > output.length() {
+            return base."#bad argument"
+        }
+        output = output[.. width]
+        iterate (s0 = args.horizontal[row][.. span], s1 = args.horizontal[row + 1][.. span],
+                s2 = args.horizontal[row + 2][.. span], s3 = args.horizontal[row + 3][.. span],
+                s4 = args.horizontal[row + 4][.. span], s5 = args.horizontal[row + 5][.. span],
+                s6 = args.horizontal[row + 6][.. span], s7 = args.horizontal[row + 7][.. span])(length: 8, advance: 8, unroll: 1) {
+            a = util.make_m128i_single_u64(a: s0.peek_u64le())
+            b = util.make_m128i_single_u64(a: s1.peek_u64le())
+            p01 = a._mm_unpacklo_epi8(b: b)._mm_maddubs_epi16(b: w01)
+            a = util.make_m128i_single_u64(a: s2.peek_u64le())
+            b = util.make_m128i_single_u64(a: s3.peek_u64le())
+            p23 = a._mm_unpacklo_epi8(b: b)._mm_maddubs_epi16(b: w23)
+            a = util.make_m128i_single_u64(a: s4.peek_u64le())
+            b = util.make_m128i_single_u64(a: s5.peek_u64le())
+            p45 = a._mm_unpacklo_epi8(b: b)._mm_maddubs_epi16(b: w45)
+            a = util.make_m128i_single_u64(a: s6.peek_u64le())
+            b = util.make_m128i_single_u64(a: s7.peek_u64le())
+            p67 = a._mm_unpacklo_epi8(b: b)._mm_maddubs_epi16(b: w67)
+            pixels = p01._mm_add_epi16(b: p23)._mm_add_epi16(b: p45._mm_add_epi16(b: p67))._mm_add_epi16(b: round)
+            pixels = pixels._mm_max_epu16(b: bias)._mm_sub_epi16(b: bias)._mm_srli_epi16(imm8: 7)
+            pixels = pixels._mm_packus_epi16(b: pixels)
+            if output.length() >= 8 {
+                if args.average {
+                    a = util.make_m128i_single_u64(a: output.peek_u64le())
+                    pixels = pixels._mm_avg_epu8(b: a)
+                }
+                next = output[.. 8]
+                output = output[8 ..]
+                pixels.store_slice64!(a: next)
+            } else if output.length() >= 4 {
+                if args.average {
+                    a = util.make_m128i_single_u32(a: output.peek_u32le())
+                    pixels = pixels._mm_avg_epu8(b: a)
+                }
+                output.poke_u32le!(a: pixels.truncate_u32())
+            } else {
+                return base."#bad argument"
+            }
+        }
+        row = (row & 63) + 1
+    }
+    return ok
+}

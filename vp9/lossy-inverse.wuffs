@@ -1,0 +1,380 @@
+// VP9 draft v0.7 §8.7.3. Apply the row and column inverse transforms and
+// add the rounded result to the corresponding prediction in an 8-bit plane.
+
+pub status "#invalid vp9 inverse transform arguments"
+
+pub struct lossy_inverse?(
+        util     : base.utility,
+        // A lossless picture (base_q_idx 0, no quantizer deltas) codes every
+        // block as a 4x4 Walsh-Hadamard transform.
+        lossless : base.u32[..= 1],
+        // Above 8 bits, planes hold 16-bit little-endian samples and
+        // add goes through add_high.
+        high      : base.u32[..= 1],
+        max_value : base.u32[..= 4095],
+) + (
+        vector_in  : array[32] array[4] base.u32,
+        vector_out : array[32] array[4] base.u32,
+        rows       : array[32] array[32] base.u32,
+        hin        : array[32] base.u32,
+        hout       : array[32] base.u32,
+)
+
+// coeffs contains EOB followed by the signed dequantized coefficients in
+// raster order, represented as unsigned two's-complement bit patterns.
+pri func lossy_inverse.add!(
+        plane: slice base.u8,
+        origin: base.u64,
+        stride: base.u32,
+        coeffs: ptr array[1025] base.u32,
+        tx_size: base.u32,
+        tx_type: base.u32) base.status {
+    var side     : base.u32[..= 32]
+    var size     : base.u32[..= 3]
+    var shift    : base.u32[..= 6]
+    var row      : base.u32
+    var col      : base.u32
+    var required : base.u64
+    var position : base.u64
+    var value    : base.u32
+    var row_adst : base.u32[..= 1]
+    var col_adst : base.u32[..= 1]
+    var dst      : slice base.u8
+    var status   : base.status
+    var lane     : base.u32
+    var active   : base.u32[..= 32]
+    var line     : slice base.u8
+    var nonzero  : base.u32
+
+    if this.high <> 0 {
+        status = this.add_high!(plane: args.plane, origin: args.origin, stride: args.stride,
+                coeffs: args.coeffs, tx_size: args.tx_size, tx_type: args.tx_type)
+        return status
+    }
+    if (args.tx_size > 3) or (args.tx_type > 3) {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    size = args.tx_size
+    side = (4 as base.u32) << size
+    if (args.stride < side) or (args.origin > args.plane.length()) {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    dst = args.plane[args.origin ..]
+    // A block flush with the right edge can have less than a full stride
+    // after its last row.
+    required = (((side ~sat- 1) as base.u64) * (args.stride as base.u64)) + (side as base.u64)
+    if required > dst.length() {
+        return "#invalid vp9 inverse transform arguments"
+    }
+    if args.coeffs[0] == 0 {
+        return ok
+    }
+    if this.lossless <> 0 {
+        if size <> 0 {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        status = this.add_wht!(dst: dst, stride: args.stride, coeffs: args.coeffs)
+        return status
+    }
+
+    // The first named transform acts on columns. 32x32 always uses DCT_DCT.
+    if size < 3 {
+        row_adst = (args.tx_type >> 1) & 1
+        col_adst = args.tx_type & 1
+    }
+    shift = 6
+    if size < 2 {
+        shift = 4 + size
+    }
+    // At EOB 1 only the first coefficient can be nonzero. Two cosine
+    // stages of a DCT_DCT turn that DC value into a constant residual.
+    if (args.coeffs[0] == 1) and ((row_adst | col_adst) == 0) {
+        value = this.signed_low16(a: args.coeffs[1])
+        value = this.signed_low16(a: this.round_kernel(a: value ~mod* VP9_COSPI_16_64))
+        value = this.signed_low16(a: this.round_kernel(a: value ~mod* VP9_COSPI_16_64))
+        value = this.util.sign_extend_rshift_u32(
+                a: value ~mod+ ((1 as base.u32) << (shift ~sat- 1)), n: shift)
+        if value == 0 {
+            return ok
+        }
+        status = this.add_dc!(dst: dst, stride: args.stride, side: side, residual: value)
+        return status
+    }
+
+    // In the default VP9 scan, these EOB bounds restrict every nonzero
+    // coefficient to the top-left 4x4, 8x8 or 16x16 square.
+    active = side
+    if args.tx_type == 0 {
+        if size == 1 {
+            if args.coeffs[0] <= 12 {
+                active = 4
+            }
+        } else if size == 2 {
+            if args.coeffs[0] <= 10 {
+                active = 4
+            } else if args.coeffs[0] <= 38 {
+                active = 8
+            }
+        } else if size == 3 {
+            if args.coeffs[0] <= 34 {
+                active = 8
+            } else if args.coeffs[0] <= 135 {
+                active = 16
+            }
+        }
+    }
+    // Both passes use the same zero frequencies beyond the active square.
+    // The one-dimensional kernels write into a separate output buffer.
+    col = active
+    while (col < side) and (col < 32) {
+        this.vector_in[col][0] = 0
+        this.vector_in[col][1] = 0
+        this.vector_in[col][2] = 0
+        this.vector_in[col][3] = 0
+        col += 1
+    }
+    // The four lanes are independent rows in the first pass, then independent
+    // columns in the second pass. Every VP9 transform side is divisible by four.
+    while (row < active) and (row <= 28) {
+        col = 0
+        nonzero = 0
+        while (col < active) and (col < 32),
+                inv row <= 28, {
+            lane = 0
+            while lane < 4,
+                    inv row <= 28,
+                    inv col < 32, {
+                value = args.coeffs[1 + ((row + lane) * side) + col]
+                this.vector_in[col][lane] = value
+                nonzero |= value
+                lane += 1
+            }
+            col += 1
+        }
+        col = 0
+        if nonzero <> 0 {
+            this.transform_1d!(size: size, adst: row_adst)
+        }
+        while (col < side) and (col < 32),
+                inv row <= 28, {
+            lane = 0
+            while lane < 4,
+                    inv row <= 28,
+                    inv col < 32, {
+                value = 0
+                if nonzero <> 0 {
+                    value = this.vector_out[col][lane]
+                }
+                this.rows[row + lane][col] = value
+                lane += 1
+            }
+            col += 1
+        }
+        row += 4
+    }
+
+    col = 0
+    while (col < side) and (col <= 28) {
+        row = 0
+        while (row < active) and (row < 32),
+                inv col <= 28, {
+            lane = 0
+            while lane < 4,
+                    inv col <= 28,
+                    inv row < 32, {
+                this.vector_in[row][lane] = this.rows[row][col + lane]
+                lane += 1
+            }
+            row += 1
+        }
+        this.transform_1d!(size: size, adst: col_adst)
+        row = 0
+        while (row < side) and (row < 32),
+                inv col <= 28, {
+            position = ((row as base.u64) * (args.stride as base.u64)) + (col as base.u64)
+            if position > dst.length() {
+                return "#invalid vp9 inverse transform arguments"
+            }
+            line = dst[position ..]
+            if line.length() < 4 {
+                return "#invalid vp9 inverse transform arguments"
+            }
+            lane = 0
+            while lane < 4,
+                    inv row < 32,
+                    inv col <= 28,
+                    inv line.length() >= 4, {
+                value = (line[lane] as base.u32) ~mod+ this.util.sign_extend_rshift_u32(
+                        a: this.vector_out[row][lane] ~mod+ ((1 as base.u32) << (shift ~sat- 1)),
+                        n: shift)
+                if value >= 0x8000_0000 {
+                    value = 0
+                } else if value > 255 {
+                    value = 255
+                }
+                line[lane] = (value & 255) as base.u8
+                lane += 1
+            }
+            row += 1
+        }
+        col += 4
+    }
+    return ok
+}
+
+// libvpx v1.15.2 vpx_iwht4x4_16_add_c. With EOB 1 only the first raster
+// coefficient is valid; vpx_iwht4x4_1_add_c gives the same result as the
+// full transform with the other fifteen coefficients zero.
+pri func lossy_inverse.add_wht!(dst: slice base.u8, stride: base.u32, coeffs: ptr array[1025] base.u32) base.status {
+    var i      : base.u32
+    var a      : base.u32
+    var b      : base.u32
+    var c      : base.u32
+    var d      : base.u32
+    var e      : base.u32
+    var offset : base.u64
+    var line   : slice base.u8
+    var value  : base.u32
+
+    while i < 16 {
+        this.rows[i >> 2][i & 3] = 0
+        if (i == 0) or (args.coeffs[0] > 1) {
+            this.rows[i >> 2][i & 3] = this.util.sign_extend_rshift_u32(a: args.coeffs[1 + i], n: 2)
+        }
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        a = this.rows[i][0]
+        c = this.rows[i][1]
+        d = this.rows[i][2]
+        b = this.rows[i][3]
+        a ~mod+= c
+        d ~mod-= b
+        e = this.util.sign_extend_rshift_u32(a: a ~mod- d, n: 1)
+        b = e ~mod- b
+        c = e ~mod- c
+        a ~mod-= b
+        d ~mod+= c
+        this.rows[i][0] = a
+        this.rows[i][1] = b
+        this.rows[i][2] = c
+        this.rows[i][3] = d
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        a = this.rows[0][i]
+        c = this.rows[1][i]
+        d = this.rows[2][i]
+        b = this.rows[3][i]
+        a ~mod+= c
+        d ~mod-= b
+        e = this.util.sign_extend_rshift_u32(a: a ~mod- d, n: 1)
+        b = e ~mod- b
+        c = e ~mod- c
+        a ~mod-= b
+        d ~mod+= c
+        this.vector_out[0][i] = a
+        this.vector_out[1][i] = b
+        this.vector_out[2][i] = c
+        this.vector_out[3][i] = d
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        offset = (i as base.u64) * (args.stride as base.u64)
+        if offset > args.dst.length() {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        line = args.dst[offset ..]
+        if line.length() < 4 {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        value = this.clip_add(pixel: line[0] as base.u32, residual: this.vector_out[i][0])
+        line[0] = (value & 255) as base.u8
+        value = this.clip_add(pixel: line[1] as base.u32, residual: this.vector_out[i][1])
+        line[1] = (value & 255) as base.u8
+        value = this.clip_add(pixel: line[2] as base.u32, residual: this.vector_out[i][2])
+        line[2] = (value & 255) as base.u8
+        value = this.clip_add(pixel: line[3] as base.u32, residual: this.vector_out[i][3])
+        line[3] = (value & 255) as base.u8
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_inverse.clip_add(pixel: base.u32, residual: base.u32) base.u32[..= 255] {
+    var value : base.u32
+    value = args.pixel ~mod+ args.residual
+    if value >= 0x8000_0000 {
+        return 0
+    } else if value > 255 {
+        return 255
+    }
+    return value
+}
+
+pri func lossy_inverse.add_dc!(dst: slice base.u8, stride: base.u32, side: base.u32[..= 32],
+        residual: base.u32) base.status {
+    var row    : base.u32
+    var col    : base.u64
+    var offset : base.u64
+    var line   : slice base.u8
+    var value  : base.u32
+    while row < args.side {
+        if offset > args.dst.length() {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        line = args.dst[offset ..]
+        if line.length() < (args.side as base.u64) {
+            return "#invalid vp9 inverse transform arguments"
+        }
+        col = 0
+        while (col < (args.side as base.u64)) and (col < line.length()) {
+            value = (line[col] as base.u32) ~mod+ args.residual
+            if value >= 0x8000_0000 {
+                value = 0
+            } else if value > 255 {
+                value = 255
+            }
+            line[col] = (value & 255) as base.u8
+            col ~sat+= 1
+        }
+        offset ~sat+= args.stride as base.u64
+        row ~sat+= 1
+    }
+    return ok
+}
+
+pri func lossy_inverse.transform_1d!(size: base.u32[..= 3], adst: base.u32[..= 1]) {
+    if args.size == 0 {
+        if args.adst == 0 {
+            this.idct4!()
+        } else {
+            this.iadst4!()
+        }
+    } else if args.size == 1 {
+        if args.adst == 0 {
+            this.idct8!()
+        } else {
+            this.iadst8!()
+        }
+    } else if args.size == 2 {
+        if args.adst == 0 {
+            this.idct16!()
+        } else {
+            this.iadst16!()
+        }
+    } else {
+        this.idct32!()
+    }
+}
+
+pri func lossy_inverse.round_kernel(a: base.u32) base.u32 {
+    return this.util.sign_extend_rshift_u32(a: args.a ~mod+ 8192, n: 14)
+}
+
+pri func lossy_inverse.signed_low16(a: base.u32) base.u32 {
+    return this.util.sign_extend_convert_u16_u32(a: (args.a & 0xFFFF) as base.u16)
+}

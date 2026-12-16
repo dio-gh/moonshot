@@ -1,0 +1,181 @@
+// AV1 v1.0.0 Errata 1 §§5.11.31–5.11.32. Motion vectors use eighths
+// of a luma sample. The row and column adapt separate CDFs.
+
+pri const MV_CLASS           : base.u32 = 0
+pri const MV_CLASS0_FRACTION : base.u32 = 1
+pri const MV_FRACTION        : base.u32 = 3
+pri const MV_SIGN            : base.u32 = 4
+pri const MV_CLASS0_HP       : base.u32 = 5
+pri const MV_HP              : base.u32 = 6
+pri const MV_CLASS0_BIT      : base.u32 = 7
+pri const MV_OFFSET_BIT      : base.u32 = 8
+pri const MV_JOINT           : base.u32 = 36
+
+// §9.4. Motion vector CDF endpoints with zero-initialized counts.
+pri const MV_COMPONENT_CDF : roarray[18] roarray[15] base.u16 = [
+        [28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767, 32768, 0, 0, 0, 0],
+        [16384, 24576, 26624, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [12288, 21248, 24128, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [8192, 17408, 21248, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [16384, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [20480, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [16384, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [27648, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [17408, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [17920, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [18944, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [20480, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [22528, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [24576, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [28672, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [29952, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [29952, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [30720, 32768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+]
+
+pri struct motion_vector_difference?(
+        row : base.i32,
+        col : base.i32,
+) + (
+        cdf : array[37] array[15] base.u16,
+)
+
+pri func motion_vector_difference.begin!() {
+    var i : base.u32[..= 18]
+    var j : base.u32[..= 15]
+
+    while i < 18 {
+        j = 0
+        while j < 15,
+                inv i < 18, {
+            this.cdf[i][j] = MV_COMPONENT_CDF[i][j]
+            this.cdf[i + 18][j] = MV_COMPONENT_CDF[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    this.cdf[MV_JOINT][0] = 4096
+    this.cdf[MV_JOINT][1] = 11264
+    this.cdf[MV_JOINT][2] = 19328
+    this.cdf[MV_JOINT][3] = 32768
+    this.cdf[MV_JOINT][4] = 0
+}
+
+pri func tile_decoder.read_mv_difference!(src: roslice base.u8, ref_row: base.i32, ref_col: base.i32,
+        force_integer: base.bool, allow_high_precision: base.bool) base.status {
+    var joint : base.u32
+    var row   : base.i64
+    var col   : base.i64
+    var delta : base.i32
+
+    row = args.ref_row as base.i64
+    col = args.ref_col as base.i64
+    joint = this.entropy.read_symbol!(src: args.src,
+            cdf: this.mv_difference.cdf[MV_JOINT][..] as ptr array[15] base.u16, n: 4, adapt: this.adapt)
+    if (joint & 2) <> 0 {
+        delta = this.read_mv_component!(src: args.src, axis: 0,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        row += delta as base.i64
+    }
+    if (joint & 1) <> 0 {
+        delta = this.read_mv_component!(src: args.src, axis: 18,
+                force_integer: args.force_integer, allow_high_precision: args.allow_high_precision)
+        col += delta as base.i64
+    }
+    if this.entropy.invalid or (row < -16383) or (row > 16383) or (col < -16383) or (col > 16383) {
+        return "#bad AV1 bitstream"
+    }
+    this.mv_difference.row = row as base.i32
+    this.mv_difference.col = col as base.i32
+    return ok
+}
+
+pri func tile_decoder.read_mv_component!(src: roslice base.u8, axis: base.u32[..= 18], force_integer: base.bool,
+        allow_high_precision: base.bool) base.i32 {
+    var sign      : base.u32
+    var mv_class  : base.u32
+    var index     : base.u32[..= 10]
+    var bit       : base.u32
+    var integer   : base.u32[..= 1023]
+    var fraction  : base.u32
+    var hp        : base.u32
+    var offset    : base.u32[..= 8192]
+    var model     : base.u32[..= 24]
+    var magnitude : base.i32[..= 16384]
+
+    sign = this.entropy.read_symbol!(src: args.src,
+            cdf: this.mv_difference.cdf[args.axis + MV_SIGN][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+    mv_class = this.entropy.read_symbol!(src: args.src,
+            cdf: this.mv_difference.cdf[args.axis + MV_CLASS][..] as ptr array[15] base.u16, n: 11, adapt: this.adapt)
+    if mv_class > 10 {
+        this.entropy.invalid = true
+        return 0
+    }
+    if mv_class == 0 {
+        bit = this.entropy.read_symbol!(src: args.src,
+                cdf: this.mv_difference.cdf[args.axis + MV_CLASS0_BIT][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+        integer = bit & 1
+    } else {
+        while (index < 10) and (index < mv_class) {
+            bit = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.mv_difference.cdf[args.axis + MV_OFFSET_BIT + index][..] as ptr array[15] base.u16,
+                    n: 2, adapt: this.adapt)
+            integer = (integer | ((bit & 1) << index)) & 1023
+            index += 1
+        }
+        offset = (8 as base.u32) << index
+    }
+    fraction = 3
+    hp = 1
+    if not args.force_integer {
+        model = args.axis + MV_FRACTION
+        if mv_class == 0 {
+            model = args.axis + MV_CLASS0_FRACTION + (integer & 1)
+        }
+        fraction = this.entropy.read_symbol!(src: args.src,
+                cdf: this.mv_difference.cdf[model][..] as ptr array[15] base.u16, n: 4, adapt: this.adapt)
+        if args.allow_high_precision {
+            model = args.axis + MV_HP
+            if mv_class == 0 {
+                model = args.axis + MV_CLASS0_HP
+            }
+            hp = this.entropy.read_symbol!(src: args.src,
+                    cdf: this.mv_difference.cdf[model][..] as ptr array[15] base.u16, n: 2, adapt: this.adapt)
+        }
+    }
+    magnitude = (offset + (integer << 3) + ((fraction & 3) << 1) + (hp & 1) + 1) as base.i32
+    if sign <> 0 {
+        return -magnitude
+    }
+    return magnitude
+}
+
+// §7.10.2.10. Round the magnitude and restore the sign so half-sample
+// ties in integer mode round toward zero, including negative inputs.
+pri func motion_vector_difference.lower_precision(value: base.i32, force_integer: base.bool,
+        allow_high_precision: base.bool) base.i32 {
+    var magnitude    : base.u64[..= 2147_483648]
+    var signed_value : base.i64[-2147_483648 ..= 2147_483647]
+
+    if (not args.force_integer) and args.allow_high_precision {
+        return args.value
+    }
+    signed_value = args.value as base.i64
+    if signed_value <= -1 {
+        magnitude = (-signed_value) as base.u64
+    } else {
+        magnitude = signed_value as base.u64
+    }
+    if args.force_integer {
+        magnitude = ((magnitude + 3) >> 3) << 3
+    } else {
+        magnitude = (magnitude >> 1) << 1
+    }
+    if signed_value <= -1 {
+        return (-(magnitude as base.i64)) as base.i32
+    }
+    if magnitude > 2147_483647 {
+        return 2147_483640
+    }
+    return magnitude as base.i32
+}

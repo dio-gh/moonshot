@@ -1,0 +1,236 @@
+// Fit AV1 local warped motion to causal neighboring projections. The
+// least-squares equations and reciprocal approximation are integer-only.
+
+pri struct inter_local_warp?(
+    matrix : array[6] base.i32,
+) + (
+    shear : inter_warper,
+)
+
+// Each pair is (column, row) in Q3 luma units relative to the block's
+// upper-left sample. The original points come from integer sample centers.
+// The projected points include the neighbors' motion vectors. The block
+// origin and dimensions are in luma samples, and its motion vector is Q3.
+// On failure the matrix is untouched and the caller can use translation.
+pri func inter_local_warp.fit!(pts: ptr array[16] base.i32,
+        pts_inref: ptr array[16] base.i32, count: base.u32, width: base.u32,
+        height: base.u32, x: base.u32, y: base.u32, mv_row: base.i32,
+        mv_col: base.i32) base.bool {
+    var index : base.u32[..= 16]
+    var center_x : base.i64[0 ..= 63]
+    var center_y : base.i64[0 ..= 63]
+    var src_x : base.i64[0 ..= 504]
+    var src_y : base.i64[0 ..= 504]
+    var mv_col : base.i64
+    var mv_row : base.i64
+    var ref_x : base.i64[-32768 ..= 33271]
+    var ref_y : base.i64[-32768 ..= 33271]
+    var sx : base.i64[-0x8000_0200 ..= 0x8000_0200]
+    var sy : base.i64[-0x8000_0200 ..= 0x8000_0200]
+    var dx : base.i64[-0x8000_8200 ..= 0x8000_8200]
+    var dy : base.i64[-0x8000_8200 ..= 0x8000_8200]
+    var ax : base.i64[-511 ..= 513]
+    var ay : base.i64[-511 ..= 513]
+    var a00 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var a01 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var a11 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var bx0 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var bx1 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var by0 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var by1 : base.i64[-0xA0_0000 ..= 0xA0_0000]
+    var determinant : base.i64[-0x1_0000_0000_0000 ..= 0x1_0000_0000_0000]
+    var abs_det : base.u64[..= 0x1_0000_0000_0000]
+    var normalizer : base.u64[..= 0x1_0000_0000_0000]
+    var msb : base.u32[..= 48]
+    var rounding_shift : base.u32[..= 46]
+    var fraction : base.u64
+    var divisor : base.u64[0 ..= 512]
+    var inverse : base.u64
+    var reciprocal : base.i64[-16384 ..= 16384]
+    var candidate : array[6] base.i32
+    var valid : base.bool
+    var x : base.i64[0 ..= 65595]
+    var y : base.i64[0 ..= 65595]
+    var vx : base.i64
+    var vy : base.i64
+
+    mv_col = args.mv_col as base.i64
+    mv_row = args.mv_row as base.i64
+    if (args.count == 0) or (args.count > 8) or
+            (args.width < 8) or (args.width > 128) or ((args.width & 3) <> 0) or
+            (args.height < 8) or (args.height > 128) or ((args.height & 3) <> 0) or
+            (args.x > 65532) or ((args.x & 3) <> 0) or
+            (args.y > 65532) or ((args.y & 3) <> 0) or
+            (mv_col < -32768) or (mv_col > 32767) or
+            (mv_row < -32768) or (mv_row > 32767) {
+        return false
+    }
+
+    // The affine fit is constrained to agree with the coded motion vector
+    // at the block center. Translate each set of points to its own center.
+    center_x = ((args.width.min(no_more_than: 128) >> 1) ~sat- 1) as base.i64
+    center_y = ((args.height.min(no_more_than: 128) >> 1) ~sat- 1) as base.i64
+    src_x = 8 * center_x
+    src_y = 8 * center_y
+    ref_x = src_x + mv_col
+    ref_y = src_y + mv_row
+    while (index < (2 * args.count)) and (index < 15) {
+        sx = (args.pts[index] as base.i64) - src_x
+        sy = (args.pts[index + 1] as base.i64) - src_y
+        dx = (args.pts_inref[index] as base.i64) - ref_x
+        dy = (args.pts_inref[index + 1] as base.i64) - ref_y
+        if (sx < -2048) or (sx > 2048) or (sy < -2048) or (sy > 2048) {
+            return false
+        }
+        if ((((sx + 2048) as base.u32) | ((sy + 2048) as base.u32)) & 7) <> 0 {
+            return false
+        }
+        if ((sx - dx) > -256) and ((sx - dx) < 256) and
+                ((sy - dy) > -256) and ((sy - dy) < 256) {
+            if (dx < -2303) or (dx > 2303) or (dy < -2303) or (dy > 2303) {
+                return false
+            }
+            // A = P^T P; Bx and By are P^T times each projected axis.
+            // Shifted source coordinates are multiples of eight, so
+            // (s + 4) / 4 can be applied before multiplying by d + 4.
+            ax = ((sx + 2048) / 4) - 511
+            ay = ((sy + 2048) / 4) - 511
+            a00 = this.add_product(sum: a00, a: ax, b: sx, diagonal: true)
+            a01 = this.add_product(sum: a01, a: ax, b: sy, diagonal: false)
+            a11 = this.add_product(sum: a11, a: ay, b: sy, diagonal: true)
+            bx0 = this.add_product(sum: bx0, a: ax, b: dx, diagonal: true)
+            bx1 = this.add_product(sum: bx1, a: ay, b: dx, diagonal: false)
+            by0 = this.add_product(sum: by0, a: ax, b: dy, diagonal: false)
+            by1 = this.add_product(sum: by1, a: ay, b: dy, diagonal: true)
+        }
+        index += 2
+    }
+
+    determinant = (a00 * a11) - (a01 * a01)
+    // Source coordinates are multiples of eight, so a nonzero determinant
+    // is a multiple of sixteen.
+    if determinant >= 16 {
+        abs_det = determinant as base.u64
+    } else if determinant <= -16 {
+        abs_det = (0 - determinant) as base.u64
+    } else {
+        return false
+    }
+    normalizer = abs_det
+    while normalizer > 1 {
+        if msb >= 48 {
+            return false
+        }
+        normalizer >>= 1
+        msb += 1
+    }
+    fraction = abs_det ~sat- ((1 as base.u64) << msb)
+    if msb > 8 {
+        fraction = (fraction + ((1 as base.u64) << (msb - 9))) >> (msb - 8)
+    } else {
+        fraction <<= (8 - msb)
+    }
+    // The reciprocal lookup entry for f is Round(2^22 / (256 + f)).
+    divisor = 256 + fraction.min(no_more_than: 256)
+    inverse = (4194304 + (divisor >> 1)) / divisor.max(no_less_than: 256)
+    reciprocal = inverse.min(no_more_than: 16384) as base.i64
+    if determinant < 0 {
+        reciprocal = 0 - reciprocal
+    }
+    // The reciprocal has 14 fractional bits and the affine matrix is Q16.
+    rounding_shift = msb ~sat- 2
+    candidate[2] = this.model_coefficient(value: ((a11 * bx0) - (a01 * bx1)) * reciprocal,
+            shift: rounding_shift, diagonal: true)
+    candidate[3] = this.model_coefficient(value: ((a00 * bx1) - (a01 * bx0)) * reciprocal,
+            shift: rounding_shift, diagonal: false)
+    candidate[4] = this.model_coefficient(value: ((a11 * by0) - (a01 * by1)) * reciprocal,
+            shift: rounding_shift, diagonal: false)
+    candidate[5] = this.model_coefficient(value: ((a00 * by1) - (a01 * by0)) * reciprocal,
+            shift: rounding_shift, diagonal: true)
+
+    // Re-anchor the transform at the absolute luma block center.
+    x = (args.x.min(no_more_than: 65532) as base.i64) + center_x
+    y = (args.y.min(no_more_than: 65532) as base.i64) + center_y
+    vx = ((args.mv_col as base.i64) * 8192) -
+            ((x * ((candidate[2] as base.i64) - 65536)) + (y * (candidate[3] as base.i64)))
+    vy = ((args.mv_row as base.i64) * 8192) -
+            ((x * (candidate[4] as base.i64)) + (y * ((candidate[5] as base.i64) - 65536)))
+    candidate[0] = this.translation(value: vx)
+    candidate[1] = this.translation(value: vy)
+    valid = this.shear.prepare!(matrix: candidate[..] as ptr array[6] base.i32)
+    if not valid {
+        return false
+    }
+    this.matrix[0] = candidate[0]
+    this.matrix[1] = candidate[1]
+    this.matrix[2] = candidate[2]
+    this.matrix[3] = candidate[3]
+    this.matrix[4] = candidate[4]
+    this.matrix[5] = candidate[5]
+    return true
+}
+
+// The left factor already incorporates the AV1 least-squares step and
+// two-bit downshift.
+pri func inter_local_warp.add_product(sum: base.i64[-0xA0_0000 ..= 0xA0_0000],
+        a: base.i64[-511 ..= 513], b: base.i64[-2303 ..= 2303],
+        diagonal: base.bool) base.i64[-0xA0_0000 ..= 0xA0_0000] {
+    var scaled : base.i64
+    scaled = args.sum + (args.a * (args.b + 4))
+    if args.diagonal {
+        scaled += 4
+    }
+    // The sample count and coordinate guards make the sum strictly smaller
+    // than this bound. Keep it explicit for checking the determinant.
+    if scaled < -0xA0_0000 {
+        return -0xA0_0000
+    }
+    if scaled > 0xA0_0000 {
+        return 0xA0_0000
+    }
+    return scaled
+}
+
+pri func inter_local_warp.model_coefficient(value: base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000],
+        shift: base.u32[..= 53], diagonal: base.bool) base.i32[-8191 ..= 73727] {
+    var value : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    var magnitude : base.u64[..= 0x4000_0000_0000_0000]
+    if args.value < 0 {
+        magnitude = (0 - args.value) as base.u64
+    } else {
+        magnitude = args.value as base.u64
+    }
+    if args.shift <> 0 {
+        magnitude = (magnitude + ((1 as base.u64) << (args.shift ~sat- 1))) >> args.shift
+    }
+    value = magnitude.min(no_more_than: 0x4000_0000_0000_0000) as base.i64
+    if args.value < 0 {
+        value = 0 - value
+    }
+    if args.diagonal {
+        if value < 57345 {
+            return 57345
+        }
+        if value > 73727 {
+            return 73727
+        }
+        return value as base.i32
+    }
+    if value < -8191 {
+        return -8191
+    }
+    if value > 8191 {
+        return 8191
+    }
+    return value as base.i32
+}
+
+pri func inter_local_warp.translation(value: base.i64) base.i32 {
+    if args.value < -8388608 {
+        return -8388608
+    }
+    if args.value > 8388607 {
+        return 8388607
+    }
+    return args.value as base.i32
+}

@@ -1,0 +1,214 @@
+// AAC long-term prediction (object type 4), ISO/IEC 14496-3 4.6.7, in the
+// order of FFmpeg's apply_ltp and update_ltp.
+//
+// Each channel keeps the outputs of its two previous frames (Q36 PCM) in
+// ltp_history. The windowed overlap of the previous frame, which completes
+// the standard's 3072-sample buffer, is the decoder's pending overlap.
+pub status "#AAC LTP prediction outside synthesis range"
+
+// The ltp_coef values of table 4.147 in Q62, rounded to nearest.
+pri const AAC_LTP_COEF_Q62 : roarray[8] base.u64 = [
+        0x2488_765B_A6EF_C372, 0x2C95_5B46_77B3_95C4, 0x3408_41ED_E119_8AEC, 0x3A52_CE03_2DB1_E9F2,
+        0x3F08_9A02_7525_460B, 0x4458_6013_660E_51D2, 0x4C74_57C0_B135_9792, 0x57A6_6DBD_72BC_B5FE,
+]
+
+// A signed 128-bit Q96 value rounded to Q36, ties toward positive infinity,
+// and clamped to magnitudes below 2^58 (2^22 PCM steps).
+pri func decoder.q96_to_q36(hi: base.u64, lo: base.u64) base.u64 {
+    var top : base.u64
+    var v : base.u64
+
+    top = this.util.sign_extend_rshift_u64(a: args.hi, n: 54)
+    if (top <> 0) and (top <> 0xFFFF_FFFF_FFFF_FFFF) {
+        if (args.hi >> 63) <> 0 {
+            return 0xFC00_0000_0000_0000
+        }
+        return 0x0400_0000_0000_0000
+    }
+    v = (args.hi ~mod<< 4) | (args.lo >> 60)
+    return v ~mod+ ((args.lo >> 59) & 1)
+}
+
+// The time-domain sample state[s] of the standard's LTP buffer, Q36.
+pri func decoder.ltp_state(c: base.u32[..= 7], s: base.u32[..= 3071]) base.u64 {
+    var k : base.u32[..= 65535]
+
+    if args.s < 2048 {
+        return this.ltp_history[(args.c * 2048) + args.s]
+    }
+    k = (args.c * 1024) + (args.s - 2048)
+    return this.q96_to_q36(hi: this.overlap_hi[k], lo: this.overlap_lo[k])
+}
+
+// The prediction of FFmpeg's windowing_and_mdct_ltp: the scaled lagged
+// state, windowed with the previous and current window shapes, folded and
+// transformed by the forward MDCT
+// X[k] = 2 sum z[n] cos(pi/1024 (n + 512.5)(k + 1/2)), then filtered with
+// the channel's TNS in the encoder direction and added to the spectrum in
+// the bands with ltp_long_used set. Long windows only.
+pri func decoder.apply_ltp!(src: roslice base.u8, c: base.u32[..= 7]) base.status {
+    var status : base.status
+    var sequence : base.u32
+    var shape : base.u32
+    var previous : base.u32
+    var lag : base.u32[..= 2047]
+    var count : base.u32
+    var coef : base.u64
+    var n : base.u32
+    var i : base.u32
+    var m : base.u32[..= 1023]
+    var s : base.u32
+    var t : base.u64
+    var w : base.u64
+    var z : base.u64
+    var fb : base.u32
+    var v : base.u64
+    var shift : base.u32
+    var band : base.u32
+    var start : base.u32[..= 1024]
+    var end : base.u32[..= 1024]
+    var used : base.u64
+    var max_sfb : base.u32
+    var line : base.u32
+    var sum : base.u64
+
+    sequence = this.channel_sequence[args.c] as base.u32
+    if sequence == 2 {
+        return ok
+    }
+    shape = this.channel_shape[args.c] as base.u32
+    previous = this.channel_previous_shape[args.c] as base.u32
+    lag = (this.channel_ltp_lag[args.c] as base.u32) & 2047
+    coef = AAC_LTP_COEF_Q62[this.channel_ltp_coef[args.c] & 7]
+    count = 2048
+    if lag < 1024 {
+        count = lag + 1024
+    }
+
+    i = 0
+    while i < 1024 {
+        this.ltp_pred[i] = 0
+        i += 1
+    }
+    n = 0
+    while n < 2048 {
+        if n >= count {
+            break
+        }
+        s = (2048 - lag) + n
+        if s >= 3072 {
+            break
+        }
+        t = this.wide.mul_shift(a: this.ltp_state(c: args.c, s: s), b: coef, shift: 62)
+        if n < 1024 {
+            if sequence <> 3 {  // not LONG_STOP_SEQUENCE
+                w = this.synthesis.long_window(shape: previous, i: n & 1023)
+            } else if n < 448 {
+                w = 0
+            } else if n < 576 {
+                w = this.synthesis.short_window(shape: previous, i: (n - 448) & 127)
+            } else {
+                w = 0x4000_0000_0000_0000
+            }
+        } else {
+            m = (n - 1024) & 1023
+            if sequence <> 1 {  // not LONG_START_SEQUENCE
+                w = this.synthesis.long_window(shape: shape, i: 1023 - m)
+            } else if m < 448 {
+                w = 0x4000_0000_0000_0000
+            } else if m < 576 {
+                w = this.synthesis.short_window(shape: shape, i: (575 - m) & 127)
+            } else {
+                w = 0
+            }
+        }
+        z = this.wide.mul_shift(a: t, b: w, shift: 62)
+        // Fold the 2048 windowed samples onto the 1024 DCT-IV inputs.
+        if n < 512 {
+            m = (n + 512) & 1023
+            this.ltp_pred[m] ~mod+= z
+        } else if n < 1536 {
+            m = (1535 - n) & 1023
+            this.ltp_pred[m] ~mod-= z
+        } else {
+            m = (n - 1536) & 1023
+            this.ltp_pred[m] ~mod-= z
+        }
+        n += 1
+    }
+
+    // The long transform of the folded values gives S[n] =
+    // sum u[k] cos(pi/1024 (n + 512.5)(k + 1/2)) times 2^fraction_bits, and
+    // X[j] = -2 S[1535 - j].
+    i = 0
+    while i < 1024 {
+        this.synthesis.spectrum[i] = this.ltp_pred[i]
+        i += 1
+    }
+    this.synthesis.transform!(long: true, start: 0)
+    if this.synthesis.silent {
+        return ok
+    }
+    fb = this.synthesis.fraction_bits
+    i = 0
+    while i < 1024 {
+        v = this.synthesis.samples[(1535 - i) & 2047]
+        if fb > 37 {
+            shift = (fb - 37) & 63
+            v = this.util.sign_extend_rshift_u64(a: v ~mod+ ((1 as base.u64) ~mod<< ((shift ~mod- 1) & 63)), n: shift)
+        } else if fb < 37 {
+            shift = (37 - fb) & 63
+            if (this.wide.bit_length(v: this.wide.magnitude(v: v)) ~mod+ shift) > 61 {
+                return "#AAC LTP prediction outside synthesis range"
+            }
+            v ~mod<<= shift
+        }
+        this.ltp_pred[i] = (0 as base.u64) ~mod- v
+        i += 1
+    }
+
+    if this.channel_tns[args.c] <> 0 {
+        status = this.tns.parse!(src: args.src, bit_offset: this.channel_tns[args.c], short: false)
+        if not status.is_ok() {
+            return status
+        }
+        i = 0
+        while i < 1024 {
+            this.tns.x[i] = this.ltp_pred[i]
+            i += 1
+        }
+        this.tns.analysis = true
+        status = this.tns.filter_spectrum!(rate_index: this.rate_index, max_sfb: this.channel_max_sfb[args.c] as base.u32)
+        this.tns.analysis = false
+        if not status.is_ok() {
+            return status
+        }
+        i = 0
+        while i < 1024 {
+            this.ltp_pred[i] = this.tns.x[i]
+            i += 1
+        }
+    }
+
+    used = this.channel_ltp_used[args.c]
+    max_sfb = this.channel_max_sfb[args.c] as base.u32
+    max_sfb = max_sfb.min(no_more_than: 40)
+    band = 0
+    while (band < max_sfb) and (band < 40) {
+        if ((used >> band) & 1) <> 0 {
+            start = this.bands.start(rate_index: this.rate_index, short: false, band: band)
+            end = this.bands.start(rate_index: this.rate_index, short: false, band: band + 1)
+            line = start
+            while (line < end) and (line < 1024) {
+                sum = this.x[(args.c * 1024) + line] ~mod+ this.ltp_pred[line]
+                if this.wide.bit_length(v: this.wide.magnitude(v: sum)) > 62 {
+                    return "#AAC LTP prediction outside synthesis range"
+                }
+                this.x[(args.c * 1024) + line] = sum
+                line += 1
+            }
+        }
+        band ~mod+= 1
+    }
+    return ok
+}

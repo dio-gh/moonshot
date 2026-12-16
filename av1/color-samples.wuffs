@@ -1,0 +1,107 @@
+// Byte storage for tightly packed 8-bit or little-endian 10/12-bit samples.
+pri struct color_samples?(
+    kernel_chosen : base.bool,
+    twelve : base.bool,
+)
+
+// byte_shift selects storage size. High-depth samples use two bytes
+// and must ignore any unused upper bits when reading a work buffer.
+pri func color_samples.high_mask() base.u16[1023 ..= 4095] {
+    if this.twelve {
+        return 4095
+    }
+    return 1023
+}
+
+pri func color_samples.max_sample(byte_shift: base.u32[..= 1]) base.u16[255 ..= 4095] {
+    if args.byte_shift == 0 {
+        return 255
+    }
+    return this.high_mask()
+}
+
+pri func color_samples.select_intra!() {
+    if not this.kernel_chosen {
+        choose try_intra = [try_intra_x86_avx2, try_intra]
+        choose try_store_row = [try_store_row_x86_avx2, try_store_row]
+        choose try_store_dc = [try_store_dc_x86_avx2, try_store_dc]
+        this.kernel_chosen = true
+    }
+}
+
+// Return false to leave the full reconstruction to the portable caller.
+pri func color_samples.try_intra!(work: slice base.u8, pos: base.u64, stride: base.u64,
+        w: base.u32[..= 64], h: base.u32[..= 64], shift: base.u32[..= 1],
+        mode: base.u32, varied: base.bool, residual: base.i32,
+        residuals: ptr array[4096] base.i32) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func color_samples.try_store_row!(dst: slice base.u8, pred: ptr array[64] base.u16,
+        residuals: ptr array[4096] base.i32, offset: base.u32[..= 4032], shift: base.u32[..= 1]) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func color_samples.try_store_dc!(work: slice base.u8, pos: base.u64, stride: base.u64[..= 65536],
+        w: base.u32[..= 64], h: base.u32[..= 64], shift: base.u32[..= 1],
+        dc: base.u16[..= 4095], residuals: ptr array[4096] base.i32) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func color_samples.read(src: roslice base.u8, position: base.u64,
+        byte_shift: base.u32[..= 1]) base.u16[..= 4095] {
+    var offset : base.u64
+    var upper : base.u64
+    var value : base.u16
+
+    if args.position >= (args.src.length() >> args.byte_shift) {
+        return 0
+    }
+    offset = args.position ~mod<< args.byte_shift
+    if offset >= args.src.length() {
+        return 0
+    }
+    value = args.src[offset] as base.u16
+    upper = offset ~sat+ 1
+    if (args.byte_shift <> 0) and (upper < args.src.length()) {
+        value |= (args.src[upper] as base.u16) << 8
+        return value & this.high_mask()
+    }
+    return value & 255
+}
+
+pri func color_samples.write!(dst: slice base.u8, position: base.u64,
+        byte_shift: base.u32[..= 1], pixel: base.u16) {
+    var offset : base.u64
+    var upper : base.u64
+
+    if args.position < (args.dst.length() >> args.byte_shift) {
+        offset = args.position ~mod<< args.byte_shift
+        upper = offset ~sat+ 1
+        if offset < args.dst.length() {
+            args.dst[offset] = (args.pixel & 255) as base.u8
+        }
+        if (args.byte_shift <> 0) and (upper < args.dst.length()) {
+            args.dst[upper] = ((args.pixel & this.high_mask()) >> 8) as base.u8
+        }
+    }
+}
+
+pri func color_samples.add_residual(prediction: base.u16, residual: base.i32,
+        byte_shift: base.u32[..= 1]) base.u16[..= 4095] {
+    var biased : base.u32
+    var limit : base.u32[..= 4095]
+
+    // Subtracting (2^31 - prediction) from the biased residual gives
+    // max(residual + prediction, 0), even at the signed i32 extremes.
+    limit = this.max_sample(byte_shift: args.byte_shift) as base.u32
+    biased = ((args.residual as base.i64) + 0x8000_0000) as base.u32
+    biased ~sat-= 0x8000_0000 - (args.prediction as base.u32)
+    return biased.min(no_more_than: limit) as base.u16
+}

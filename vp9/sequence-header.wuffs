@@ -1,0 +1,560 @@
+// Profile 0 frame prefix and independent inter-frame framing.
+// WebM Project VP9 draft v0.7 sections 6.1 and 6.2.
+
+pub status "#invalid vp9 superframe index"
+pub status "#unsupported vp9 inter frame context"
+pub status "#unsupported vp9 compound references"
+
+pub struct superframe?(
+        count  : base.u32[..= 8],
+        starts : array[8] base.u64,
+        sizes  : array[8] base.u64,
+)
+
+// Parse one packet as either a single coded frame or a complete superframe.
+// A reserved trailing marker requires a matching, fully accounting index.
+pub func superframe.decode!(src: roslice base.u8) base.status {
+    var length     : base.u64
+    var last       : base.u64
+    var marker     : base.u32
+    var count      : base.u32[..= 8]
+    var size_bytes : base.u32[..= 4]
+    var index_size : base.u64
+    var index      : base.u64
+    var cursor     : base.u64
+    var i          : base.u32
+    var j          : base.u32
+    var shift      : base.u32[..= 24]
+    var start      : base.u64
+    var size       : base.u64
+
+    this.count = 0
+    length = args.src.length()
+    if length == 0 {
+        return "#truncated vp9 frame header"
+    }
+    last = length - 1
+    if last >= args.src.length() {
+        return "#truncated vp9 frame header"
+    }
+    marker = args.src[last] as base.u32
+    if (marker & 0xE0) <> 0xC0 {
+        this.starts[0] = 0
+        this.sizes[0] = length
+        this.count = 1
+        return ok
+    }
+    count = (marker & 7) + 1
+    size_bytes = ((marker >> 3) & 3) + 1
+    index_size = (2 + (count * size_bytes)) as base.u64
+    if index_size >= length {
+        return "#invalid vp9 superframe index"
+    }
+    index = length ~sat- index_size
+    if index >= args.src.length() {
+        return "#invalid vp9 superframe index"
+    }
+    if (args.src[index] as base.u32) <> marker {
+        return "#invalid vp9 superframe index"
+    }
+    cursor = index ~sat+ 1
+    while (i < count) and (i < 8) {
+        size = 0
+        j = 0
+        while (j < size_bytes) and (j < 4),
+                inv i < 8,
+        {
+            if (cursor >= last) or (cursor >= args.src.length()) {
+                return "#invalid vp9 superframe index"
+            }
+            shift = j * 8
+            size |= (args.src[cursor] as base.u64) << shift
+            cursor ~sat+= 1
+            j += 1
+        }
+        if (size == 0) or (size > (index ~sat- start)) {
+            return "#invalid vp9 superframe index"
+        }
+        this.starts[i] = start
+        this.sizes[i] = size
+        start ~sat+= size
+        i += 1
+    }
+    if (cursor <> last) or (start <> index) {
+        return "#invalid vp9 superframe index"
+    }
+    this.count = count
+    return ok
+}
+
+pub func superframe.frame_count() base.u32 {
+    return this.count
+}
+
+pub func superframe.frame_start(index: base.u32) base.u64 {
+    if (args.index >= this.count) or (args.index >= 8) {
+        return 0
+    }
+    return this.starts[args.index]
+}
+
+pub func superframe.frame_size(index: base.u32) base.u64 {
+    if (args.index >= this.count) or (args.index >= 8) {
+        return 0
+    }
+    return this.sizes[args.index]
+}
+
+pub struct sequence_header?(
+        kind            : base.u32[..= 3],
+        visible         : base.u32[..= 1],
+        existing_slot   : base.u32[..= 7],
+        resilient       : base.u32[..= 1],
+        reset_context   : base.u32[..= 3],
+        refresh_context : base.u32[..= 1],
+        frame_parallel  : base.u32[..= 1],
+        context_index   : base.u32[..= 3],
+        refresh_flags   : base.u32[..= 255],
+        refs            : array[3] base.u32[..= 7],
+        sign_biases     : base.u32[..= 7],
+        use_hp          : base.u32[..= 1],
+        filter_kind     : base.u32[..= 4],
+        coded_width     : base.u32[..= 65536],
+        coded_height    : base.u32[..= 65536],
+        display_width   : base.u32[..= 65536],
+        display_height  : base.u32[..= 65536],
+        frame_profile   : base.u32[..= 3],
+        // Intra-only color config: implied in Profile 0, coded otherwise.
+        intra_depth     : base.u32[..= 12],
+        intra_space     : base.u32[..= 7],
+        intra_range     : base.u32[..= 1],
+        intra_sub_x     : base.u32[..= 1],
+        intra_sub_y     : base.u32[..= 1],
+        // Sizes of the eight reference slots, 0 when unknown. A frame size
+        // taken from a reference uses its slot's size.
+        slot_width      : array[8] base.u32[..= 65536],
+        slot_height     : array[8] base.u32[..= 65536],
+) + (
+        input : frame_header,
+)
+
+// Returns frame kind 0=key, 1=inter, 2=show existing, 3=intra only.
+// For frame size with refs, the caller supplies the dimensions shared by
+// all of its reference slots. Explicit coded dimensions are reported as read.
+// This prefix ends at the loop-filter fields for inter and intra-only frames.
+// Keyframes are classified only. Use lossy_header.decode for their full header.
+pub func sequence_header.decode!(src: roslice base.u8, ref_width: base.u32, ref_height: base.u32) base.status {
+    var status     : base.status
+    var first      : base.u32
+    var value      : base.u32
+    var i          : base.u32
+    var found_size : base.u32
+    var from_slot  : base.bool
+
+    this.input.bit_offset = 0
+    this.input.out_of_bits = 0
+    this.kind = 0
+    this.existing_slot = 0
+    this.reset_context = 0
+    this.refresh_context = 0
+    this.frame_parallel = 0
+    this.context_index = 0
+    this.refresh_flags = 0
+    this.refs[0] = 0
+    this.refs[1] = 0
+    this.refs[2] = 0
+    this.sign_biases = 0
+    this.use_hp = 0
+    this.filter_kind = 0
+    this.coded_width = 0
+    this.coded_height = 0
+    this.display_width = 0
+    this.display_height = 0
+    if args.src.length() == 0 {
+        return "#truncated vp9 frame header"
+    }
+    first = this.input.read_bits!(src: args.src, n: 2)
+    if first <> 2 {
+        return "#invalid vp9 frame marker"
+    }
+    first = this.input.read_bits!(src: args.src, n: 2)
+    this.frame_profile = ((first & 1) << 1) | ((first >> 1) & 1)
+    if this.frame_profile == 3 {
+        first = this.input.read_bits!(src: args.src, n: 1)
+        if first <> 0 {
+            return "#unsupported vp9 frame header"
+        }
+    }
+    // show_existing_frame, then frame_to_show_map_idx or frame_type,
+    // show_frame and error_resilient_mode.
+    first = this.input.read_bits!(src: args.src, n: 4)
+    if this.input.out_of_bits <> 0 {
+        return "#truncated vp9 frame header"
+    }
+    this.visible = (first >> 1) & 1
+    this.resilient = first & 1
+    if (first & 8) <> 0 {
+        this.kind = 2
+        this.visible = 1
+        this.resilient = 0
+        this.existing_slot = first & 7
+        return ok
+    }
+    if (first & 4) == 0 {
+        this.refresh_flags = 255
+        return ok
+    }
+    this.kind = 1
+    if this.visible == 0 {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            this.kind = 3
+        }
+    }
+    if this.resilient == 0 {
+        value = this.input.read_bits!(src: args.src, n: 2)
+        this.reset_context = value & 3
+    }
+    if this.kind == 3 {
+        value = this.input.read_bits!(src: args.src, n: 24)
+        if this.input.out_of_bits <> 0 {
+            return "#truncated vp9 frame header"
+        }
+        if value <> 0x49_8342 {
+            return "#invalid vp9 keyframe sync code"
+        }
+        status = this.read_intra_color!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    value = this.input.read_bits!(src: args.src, n: 8)
+    this.refresh_flags = value & 255
+    if this.kind == 1 {
+        while i < 3 {
+            value = this.input.read_bits!(src: args.src, n: 3)
+            this.refs[i] = value & 7
+            value = this.input.read_bits!(src: args.src, n: 1)
+            this.sign_biases |= (value & 1) << i
+            i += 1
+        }
+        i = 0
+        while i < 3 {
+            found_size = this.input.read_bits!(src: args.src, n: 1)
+            if found_size <> 0 {
+                break
+            }
+            i += 1
+        }
+    }
+    from_slot = false
+    if (found_size <> 0) and (i < 3) {
+        if this.slot_width[this.refs[i]] <> 0 {
+            from_slot = true
+            this.coded_width = this.slot_width[this.refs[i]]
+            this.coded_height = this.slot_height[this.refs[i]]
+        }
+    }
+    if from_slot {
+        // The size of the named reference slot.
+    } else if found_size <> 0 {
+        if (args.ref_width == 0) or (args.ref_width > 65536) or (args.ref_height == 0) or (args.ref_height > 65536) {
+            return base."#bad argument"
+        }
+        this.coded_width = args.ref_width
+        this.coded_height = args.ref_height
+    } else {
+        value = this.input.read_bits!(src: args.src, n: 16)
+        this.coded_width = (value & 0xFFFF) + 1
+        value = this.input.read_bits!(src: args.src, n: 16)
+        this.coded_height = (value & 0xFFFF) + 1
+    }
+    this.display_width = this.coded_width
+    this.display_height = this.coded_height
+    value = this.input.read_bits!(src: args.src, n: 1)
+    if value <> 0 {
+        value = this.input.read_bits!(src: args.src, n: 16)
+        this.display_width = (value & 0xFFFF) + 1
+        value = this.input.read_bits!(src: args.src, n: 16)
+        this.display_height = (value & 0xFFFF) + 1
+    }
+    if this.kind == 1 {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.use_hp = value & 1
+        value = this.input.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            this.filter_kind = 4
+        } else {
+            value = this.input.read_bits!(src: args.src, n: 2)
+            this.filter_kind = SEQUENCE_FILTER_WIRE_ORDER[value & 3]
+        }
+    }
+    if this.resilient <> 0 {
+        this.frame_parallel = 1
+    } else {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.refresh_context = value & 1
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.frame_parallel = value & 1
+    }
+    value = this.input.read_bits!(src: args.src, n: 2)
+    this.context_index = value & 3
+    if this.input.out_of_bits <> 0 {
+        return "#truncated vp9 frame header"
+    }
+    return ok
+}
+
+// libvpx v1.15.2 read_uncompressed_header: a Profile 0 intra-only frame is
+// 8-bit 4:2:0 BT.601 studio range; other profiles code the color config as a
+// keyframe does (read_bitdepth_colorspace_sampling).
+pri func sequence_header.read_intra_color!(src: roslice base.u8) base.status {
+    var value : base.u32
+
+    this.intra_depth = 8
+    this.intra_space = 1
+    this.intra_range = 0
+    this.intra_sub_x = 1
+    this.intra_sub_y = 1
+    if this.frame_profile == 0 {
+        return ok
+    }
+    if this.frame_profile >= 2 {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.intra_depth = 10 + ((value & 1) * 2)
+    }
+    value = this.input.read_bits!(src: args.src, n: 3)
+    this.intra_space = value & 7
+    if value == 7 {
+        this.intra_range = 1
+        if (this.frame_profile & 1) == 0 {
+            return "#unsupported vp9 frame header"
+        }
+        this.intra_sub_x = 0
+        this.intra_sub_y = 0
+    } else {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.intra_range = value & 1
+        if (this.frame_profile & 1) <> 0 {
+            value = this.input.read_bits!(src: args.src, n: 1)
+            this.intra_sub_x = value & 1
+            value = this.input.read_bits!(src: args.src, n: 1)
+            this.intra_sub_y = value & 1
+            if (this.intra_sub_x & this.intra_sub_y) <> 0 {
+                return "#unsupported vp9 frame header"
+            }
+        }
+    }
+    if (this.frame_profile & 1) <> 0 {
+        value = this.input.read_bits!(src: args.src, n: 1)
+        if value <> 0 {
+            return "#unsupported vp9 frame header"
+        }
+    }
+    return ok
+}
+
+pri const SEQUENCE_FILTER_WIRE_ORDER : roarray[4] base.u32[..= 4] = [1, 0, 2, 3]
+
+pub func sequence_header.frame_kind() base.u32 {
+    return this.kind
+}
+
+pub func sequence_header.show_frame() base.u32 {
+    return this.visible
+}
+
+pub func sequence_header.show_existing_slot() base.u32 {
+    return this.existing_slot
+}
+
+pub func sequence_header.error_resilient() base.u32 {
+    return this.resilient
+}
+
+pub func sequence_header.reset_frame_context() base.u32 {
+    return this.reset_context
+}
+
+pub func sequence_header.refresh_frame_context() base.u32 {
+    return this.refresh_context
+}
+
+pub func sequence_header.frame_parallel_decoding() base.u32 {
+    return this.frame_parallel
+}
+
+pub func sequence_header.frame_context_index() base.u32 {
+    return this.context_index
+}
+
+pub func sequence_header.refresh_frame_flags() base.u32 {
+    return this.refresh_flags
+}
+
+pub func sequence_header.ref_frame_idx(index: base.u32) base.u32 {
+    if args.index >= 3 {
+        return 0
+    }
+    return this.refs[args.index]
+}
+
+pub func sequence_header.reference_sign_biases() base.u32 {
+    return this.sign_biases
+}
+
+pub func sequence_header.allow_high_precision_mv() base.u32 {
+    return this.use_hp
+}
+
+pub func sequence_header.interpolation_filter() base.u32 {
+    return this.filter_kind
+}
+
+pub func sequence_header.width() base.u32 {
+    return this.coded_width
+}
+
+pub func sequence_header.height() base.u32 {
+    return this.coded_height
+}
+
+pub func lossy_header.inter_frame() base.u32 {
+    return this.is_inter
+}
+
+pub func lossy_header.show_frame() base.u32 {
+    if (this.is_inter == 0) and (this.intra_only == 0) {
+        return 1
+    }
+    return this.sequence.show_frame()
+}
+
+pub func lossy_header.refresh_frame_flags() base.u32 {
+    if (this.is_inter == 0) and (this.intra_only == 0) {
+        return 255
+    }
+    return this.sequence.refresh_frame_flags()
+}
+
+pub func lossy_header.ref_frame_idx(index: base.u32) base.u32 {
+    return this.sequence.ref_frame_idx(index: args.index)
+}
+
+pub func lossy_header.error_resilient() base.u32 {
+    return this.sequence.error_resilient()
+}
+
+pub func lossy_header.allow_high_precision_mv() base.u32 {
+    return this.sequence.allow_high_precision_mv()
+}
+
+pub func lossy_header.interpolation_filter() base.u32 {
+    return this.sequence.interpolation_filter()
+}
+
+pub func lossy_header.use_previous_motion_vectors() base.u32 {
+    return this.use_previous_mvs
+}
+
+// Decode an inter frame at the existing coded dimensions, including hidden
+// inter pictures. A saved entropy context must be exact to decode with it.
+// Reference validity and ownership remain the caller's responsibility.
+pub func lossy_header.set_slot_size!(slot: base.u32, width: base.u32, height: base.u32) {
+    if (args.slot < 8) and (args.width <= 65536) and (args.height <= 65536) {
+        this.sequence.slot_width[args.slot] = args.width
+        this.sequence.slot_height[args.slot] = args.height
+    }
+}
+
+// The size of the slot that reference 0, 1 or 2 names, 0 when unknown.
+pub func lossy_header.reference_width(index: base.u32) base.u32[..= 65536] {
+    if args.index >= 3 {
+        return 0
+    }
+    return this.sequence.slot_width[this.sequence.refs[args.index]]
+}
+
+pub func lossy_header.reference_height(index: base.u32) base.u32[..= 65536] {
+    if args.index >= 3 {
+        return 0
+    }
+    return this.sequence.slot_height[this.sequence.refs[args.index]]
+}
+
+pub func lossy_header.decode_inter!(src: roslice base.u8, ref_width: base.u32, ref_height: base.u32) base.status {
+    var status : base.status
+
+    status = this.sequence.decode!(src: args.src, ref_width: args.ref_width, ref_height: args.ref_height)
+    if not status.is_ok() {
+        return status
+    }
+    if this.sequence.kind == 3 {
+        status = this.decode_intra_only!(src: args.src, ref_width: args.ref_width, ref_height: args.ref_height)
+        return status
+    }
+    if this.sequence.kind <> 1 {
+        return "#unsupported vp9 inter frame context"
+    }
+    // References of another size are scaled; see sequence-predict-scaled.
+    if (this.sequence.coded_width == 0) or (this.sequence.coded_height == 0) or
+            (this.sequence.coded_width > 8192) or (this.sequence.coded_height > 8192) {
+        return "#unsupported vp9 frame header"
+    }
+    this.is_inter = 1
+    this.intra_only = 0
+    this.coded_width = this.sequence.coded_width
+    this.coded_height = this.sequence.coded_height
+    this.display_width = this.sequence.display_width
+    this.display_height = this.sequence.display_height
+    // The reset_frame_context field takes effect in VP9's past-independence
+    // path. For a coded inter picture that path runs only on error resilience.
+    this.context_reset = this.sequence.resilient
+    this.context_slot = this.sequence.context_index
+    if this.context_reset <> 0 {
+        this.context_slot = 0
+    }
+    this.use_previous_mvs = 0
+    if (this.sequence.resilient == 0) and (this.previous_shown_inter <> 0) and
+            (this.previous_width == this.coded_width) and (this.previous_height == this.coded_height) {
+        this.use_previous_mvs = 1
+    }
+    this.input.out_of_bits = 0
+    this.input.bit_offset = this.sequence.input.bit_offset
+    status = this.read_frame_body!(src: args.src)
+    return status
+}
+
+// A hidden intra-only frame (libvpx v1.15.2 read_uncompressed_header and
+// vp9_setup_past_independence) decodes like a keyframe: keyframe mode-info
+// syntax and default segmentation and loop-filter deltas. Its frame context
+// handling differs. Reset 3 or error resilience clears all four saved
+// contexts, reset 2 clears the coded context index only, and the picture then
+// always loads and refreshes context 0. Later pictures scale it if its size differs.
+pri func lossy_header.decode_intra_only!(src: roslice base.u8, ref_width: base.u32, ref_height: base.u32) base.status {
+    var status : base.status
+
+    if (this.sequence.coded_width == 0) or (this.sequence.coded_height == 0) or
+            (this.sequence.coded_width > 8192) or (this.sequence.coded_height > 8192) {
+        return "#unsupported vp9 frame header"
+    }
+    this.is_inter = 0
+    this.intra_only = 1
+    this.profile = this.sequence.frame_profile
+    this.depth = this.sequence.intra_depth
+    this.space = this.sequence.intra_space
+    this.range_flag = this.sequence.intra_range
+    this.sub_x = this.sequence.intra_sub_x
+    this.sub_y = this.sequence.intra_sub_y
+    this.coded_width = this.sequence.coded_width
+    this.coded_height = this.sequence.coded_height
+    this.display_width = this.sequence.display_width
+    this.display_height = this.sequence.display_height
+    this.context_reset = 1
+    this.context_slot = 0
+    this.use_previous_mvs = 0
+    this.input.out_of_bits = 0
+    this.input.bit_offset = this.sequence.input.bit_offset
+    status = this.read_frame_body!(src: args.src)
+    return status
+}

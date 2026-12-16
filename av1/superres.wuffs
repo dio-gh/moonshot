@@ -1,0 +1,378 @@
+// AV1 §§5.9.8 and 7.16. width is always the coded grid. Reference
+// pictures, render-size defaults and restoration use the enlarged grid.
+pri func frame_header.output_width() base.u32[..= 65536] {
+    return this.width.max(no_less_than: this.upscaled_width)
+}
+
+pri func frame_header.read_superres!(src: roslice base.u8, enabled: base.bool,
+        monochrome: base.bool) base.status {
+    var value : base.u32
+
+    this.superres_denom = 8
+    this.upscaled_width = this.width
+    if args.enabled {
+        value = this.bits.read!(src: args.src, n: 1)
+        if value <> 0 {
+            value = this.bits.read!(src: args.src, n: 3)
+            this.superres_denom = (value & 7) + 9
+            this.width = ((this.width * 8) + (this.superres_denom >> 1)) /
+                    this.superres_denom.max(no_less_than: 9)
+            if this.bits.exhausted {
+                return "#truncated AV1 bitstream"
+            }
+            if (this.width == 0) or (this.width >= this.upscaled_width) or
+                    ((not args.monochrome) and (this.sub_x <> 0) and
+                    (((this.width + 1) >> 1) >= ((this.upscaled_width + 1) >> 1))) {
+                return "#bad AV1 bitstream"
+            }
+        }
+        if this.bits.exhausted {
+            return "#truncated AV1 bitstream"
+        }
+    }
+    return ok
+}
+
+// Without restoration the upscaler writes directly into the tight destination.
+// Restoration needs both upscaled sources only when CDEF changed the picture.
+pri func frame_header.restoration_picture_bytes(bit_depth: base.u32) base.u64 {
+    var bytes : base.u64[..= 0x1_0000_0000]
+    var stride : base.u32[..= 65536]
+    var chroma : base.u64[..= 0x1_0000_0000]
+    var halo : base.u64
+
+    if this.upscaled_width <= this.width {
+        return this.color_picture_bytes(bit_depth: args.bit_depth)
+    }
+    stride = ((this.upscaled_width + 7) >> 3) << 3
+    bytes = (stride as base.u64) * ((((this.height + 7) >> 3) << 3) as base.u64)
+    chroma = bytes >> (this.sub_x + this.sub_y)
+    if (this.cdef_y_strengths | this.cdef_uv_strengths) <> 0 {
+        halo = this.upscaled_halo_samples(stride: stride, height: this.height, sub_x: this.sub_x)
+    }
+    // Both the CDEF source and the restored destination have full height.
+    if args.bit_depth > 8 {
+        return ((bytes * 4) + (chroma * 8)) ~sat+ (halo ~mod<< 1)
+    }
+    return ((bytes * 2) + (chroma * 4)) ~sat+ halo
+}
+
+// Each plane stores four rows per luma stripe boundary. Vertical chroma
+// subsampling changes the distance between boundaries but never their count.
+pri func frame_header.upscaled_halo_samples(stride: base.u32[..= 65536], height: base.u32[..= 65536],
+        sub_x: base.u32[..= 1]) base.u64 {
+    return ((args.stride + (2 * (args.stride >> args.sub_x))) as base.u64) *
+            ((((args.height + 7) >> 6) * 4) as base.u64)
+}
+
+pri func decoder.finish_superres!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, metadata: roslice base.u8, scratch: slice base.u8,
+        width: base.u32[..= 65536], height: base.u32[..= 65536], full: base.u32[..= 65536],
+        byte_shift: base.u32[..= 1], has_cdef: base.bool,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1], bit_depth: base.u32) base.status {
+    var status : base.status
+    var stride : base.u32[..= 32768]
+    var luma : base.u64
+    var bytes : base.u64
+    var start : base.u64
+    var out : slice base.u8
+    var before_cdef : slice base.u8
+    var after_cdef : slice base.u8
+
+    if (args.width == 0) or (args.width > 32768) or (args.width >= args.full) or (args.full > 32768) or
+            (args.height == 0) or (args.height > 16384) {
+        return "#unsupported AV1 feature"
+    }
+    if this.tile.restoration.types == 0 {
+        status = this.upscale_picture!(dst: args.dst, src: args.cdef, width: args.width,
+                full: args.full, height: args.height, byte_shift: args.byte_shift, padded: false, halo: false,
+                sub_x: args.sub_x, sub_y: args.sub_y, bit_depth: args.bit_depth)
+        return status
+    }
+    stride = ((args.full + 7) >> 3) << 3
+    luma = ((stride as base.u64) * ((((args.height + 7) >> 3) << 3) as base.u64)) << args.byte_shift
+    bytes = luma ~sat+ ((luma >> (args.sub_x + args.sub_y)) ~mod<< 1)
+    start = bytes
+    if args.has_cdef {
+        start ~sat+= this.frame.upscaled_halo_samples(stride: stride, height: args.height,
+                sub_x: args.sub_x) ~mod<< args.byte_shift
+    }
+    if (bytes > start) or (start > args.scratch.length()) or (bytes > args.scratch.length()) or
+            (bytes > (args.scratch.length() ~sat- start)) {
+        return "#short AV1 work buffer"
+    }
+    after_cdef = args.scratch[.. bytes]
+    status = this.upscale_picture!(dst: after_cdef, src: args.cdef, width: args.width,
+            full: args.full, height: args.height, byte_shift: args.byte_shift, padded: true, halo: false,
+            sub_x: args.sub_x, sub_y: args.sub_y, bit_depth: args.bit_depth)
+    if not status.is_ok() {
+        return status
+    }
+    before_cdef = after_cdef
+    if args.has_cdef {
+        before_cdef = args.scratch[bytes .. start]
+        status = this.upscale_picture!(dst: before_cdef, src: args.deblocked, width: args.width,
+                full: args.full, height: args.height, byte_shift: args.byte_shift, padded: true, halo: true,
+                sub_x: args.sub_x, sub_y: args.sub_y, bit_depth: args.bit_depth)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    out = args.scratch[start ..]
+    this.tile.restoration.packed_halo = args.has_cdef
+    status = this.tile.restoration.restore_color!(dst: out, deblocked: before_cdef, cdef: after_cdef, metadata: args.metadata)
+    this.tile.restoration.packed_halo = false
+    if not status.is_ok() {
+        return status
+    }
+    status = this.copy_color_planes!(dst: args.dst, work: out, width: args.full, height: args.height,
+            stride: stride, y_size: ((args.full as base.u64) * (args.height as base.u64)) << args.byte_shift,
+            uv_size: ((((args.full + args.sub_x) >> args.sub_x) as base.u64) *
+                    (((args.height + args.sub_y) >> args.sub_y) as base.u64)) << args.byte_shift,
+            luma_work_size: luma, byte_shift: args.byte_shift, sub_x: args.sub_x, sub_y: args.sub_y)
+    return status
+}
+
+pri func decoder.upscale_picture!(dst: slice base.u8, src: roslice base.u8, width: base.u32[..= 32768],
+        full: base.u32[..= 32768], height: base.u32[..= 16384], byte_shift: base.u32[..= 1],
+        padded: base.bool, halo: base.bool, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1], bit_depth: base.u32) base.status {
+    var plane : base.u32[..= 3]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var source_width : base.u32[..= 32768]
+    var cols : base.u32[..= 32768]
+    var rows : base.u32[..= 16384]
+    var pitch : base.u32[..= 32768]
+    var src_pitch : base.u32[..= 32768]
+    var padded_h : base.u32[..= 16384]
+    var stripe : base.u32[..= 64]
+    var src_pos : base.u64
+    var dst_pos : base.u64
+    var status : base.status
+
+    while plane < 3 {
+        cols = args.full
+        rows = args.height
+        source_width = args.width
+        if plane <> 0 {
+            sub_x = args.sub_x
+            sub_y = args.sub_y
+            if sub_x <> 0 {
+                cols = (args.full + 1) >> 1
+                source_width = (args.width + 1) >> 1
+            }
+            if sub_y <> 0 {
+                rows = (args.height + 1) >> 1
+            }
+        }
+        src_pitch = (((args.width + 7) >> 3) << 3) >> sub_x
+        padded_h = (((args.height + 7) >> 3) << 3) >> sub_y
+        pitch = cols
+        if args.padded {
+            pitch = (((args.full + 7) >> 3) << 3) >> sub_x
+        }
+        if (src_pos > args.src.length()) or (dst_pos > args.dst.length()) {
+            return "#short AV1 work buffer"
+        }
+        if args.halo {
+            stripe = (64 as base.u32) >> sub_y
+        }
+        if (not args.halo) or (((this.tile.restoration.types >> (plane * 2)) & 3) <> 0) {
+            status = this.tile.general_inter.predictor.upscale_plane!(src: args.src[src_pos ..],
+                    dst: args.dst[dst_pos ..], src_stride: src_pitch, dst_stride: pitch,
+                    width: source_width, full: cols, rows: rows, byte_shift: args.byte_shift, stripe: stripe,
+                    twelve: args.bit_depth == 12)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        src_pos ~sat+= ((src_pitch * padded_h) << args.byte_shift) as base.u64
+        if args.halo {
+            rows = ((args.height + 7) >> 6) * 4
+        } else if args.padded {
+            rows = padded_h
+        }
+        dst_pos ~sat+= ((pitch * rows) << args.byte_shift) as base.u64
+        plane += 1
+    }
+    return ok
+}
+
+// Keep the coordinate positive by adding one sample to the initial position.
+// Subtract that sample and the three-tap left halo at the clamped load.
+pri func inter_predictor.upscale_plane!(src: roslice base.u8, dst: slice base.u8,
+        src_stride: base.u32[..= 32768], dst_stride: base.u32[..= 32768],
+        width: base.u32[..= 32768], full: base.u32[..= 32768],
+        rows: base.u32[..= 16384], byte_shift: base.u32[..= 1], stripe: base.u32[..= 64],
+        twelve: base.bool) base.status {
+    var step : base.u32
+    var initial : base.u32
+    var product : base.u32
+    var span : base.u32
+    var first : base.u32
+    var last : base.u32[..= 32768]
+    var maximum : base.u32[..= 4095]
+    var y : base.u32[..= 16384]
+    var output_y : base.u32[..= 16384]
+    var output_rows : base.u32[..= 16384]
+    var x : base.u32[..= 32768]
+    var pos : base.u32
+    var phase : base.u32[..= 63]
+    var k : base.u32[..= 8]
+    var col : base.u32[..= 32767]
+    var px : base.u32[..= 4095]
+    var sum : base.u32
+    var status : base.status
+
+    output_rows = args.rows
+    if args.stripe == 64 {
+        output_rows = ((args.rows + 7) >> 6) * 4
+    } else if args.stripe == 32 {
+        output_rows = ((args.rows + 3) >> 5) * 4
+    } else if args.stripe <> 0 {
+        return base."#bad argument"
+    }
+    if (args.width == 0) or (args.full < args.width) or (args.src_stride < args.width) or
+            (args.dst_stride < args.full) or (args.full == 0) or
+            ((((args.src_stride * args.rows) << args.byte_shift) as base.u64) > args.src.length()) or
+            ((((args.dst_stride * output_rows) << args.byte_shift) as base.u64) > args.dst.length()) {
+        return "#short AV1 work buffer"
+    }
+    step = ((args.width << 14) + (args.full >> 1)) / args.full
+    // AV1 division truncates toward zero, including signed err / 2.
+    initial = 128 ~mod- ((((args.full ~sat- args.width) << 13) ~sat- (args.full >> 1)) / args.full)
+    product = args.full ~mod* step
+    if product >= (args.width << 14) {
+        initial ~mod-= (product ~sat- (args.width << 14)) >> 1
+    } else {
+        initial ~mod+= ((args.width << 14) ~sat- product) >> 1
+    }
+    maximum = 255
+    if args.byte_shift <> 0 {
+        maximum = 1023
+        if args.twelve {
+            maximum = 4095
+        }
+    }
+    if (args.stripe == 0) and (args.src_stride >= 24) {
+        choose upscale_middle = [upscale_middle_x86_sse42, upscale_middle]
+        span = this.upscale_middle!(src: args.src, dst: args.dst, src_stride: args.src_stride,
+                dst_stride: args.dst_stride, full: args.full, rows: args.rows, byte_shift: args.byte_shift,
+                initial: initial & 16383, step: step, maximum: maximum)
+        first = span & 65535
+        last = args.full.min(no_more_than: span >> 16)
+    }
+    while (y < args.rows) and (y < 16384) and (output_y < output_rows) and (output_y < 16384) {
+        // restoration_source.gather uses deblocked pixels only across a
+        // stripe boundary B, clamped to rows B-2, B-1, B and B+1. Here
+        // B = k * stripe - stripe/8, with stripe 32 for 4:2:0 chroma and 64 otherwise.
+        if (args.stripe <> 0) and (((y + (args.stripe >> 3) + 2) & (args.stripe ~sat- 1)) >= 4) {
+            y += 1
+            continue
+        }
+        pos = initial & 16383
+        x = 0
+        while (x < args.full) and (x < 32768), inv y < 16384, inv output_y < 16384, {
+            if (x == first) and (x < last) {
+                x = last
+                pos = (initial & 16383) ~mod+ (x ~mod* step)
+                continue
+            }
+            phase = (pos >> 8) & 63
+            sum = 64
+            k = 0
+            while k < 8, inv x < 32768, inv y < 16384, inv output_y < 16384, {
+                col = args.src_stride ~sat- 1
+                col = col.min(no_more_than: ((pos >> 14) + k) ~sat- 4)
+                px = this.load_depth_sample(src: args.src, row: ((args.src_stride * y) << args.byte_shift) as base.u64,
+                        x: col, sample_shift: args.byte_shift, sample_max: maximum)
+                sum ~mod+= this.signed_bits(value: (px as base.i64) * UPSCALE_FILTER[phase][k])
+                k += 1
+            }
+            // The unsigned accumulator is negative iff its high bit is set.
+            if sum >= 0x8000_0000 {
+                sum = 0
+            }
+            status = this.store_sample!(dst: args.dst,
+                    offset: (((args.dst_stride * output_y) + x) << args.byte_shift) as base.u64,
+                    sample_shift: args.byte_shift, sample: maximum.min(no_more_than: sum >> 7))
+            if not status.is_ok() {
+                return status
+            }
+            pos ~mod+= step
+            x += 1
+        }
+        output_y += 1
+        y += 1
+    }
+    return ok
+}
+
+
+// Upscale_Filter from AV1 section 7.16. Each phase sums to 128.
+pri const UPSCALE_FILTER : roarray[64] roarray[8] base.i64[-64 ..= 128] = [
+    [0, 0, 0, 128, 0, 0, 0, 0],
+    [0, 0, -1, 128, 2, -1, 0, 0],
+    [0, 1, -3, 127, 4, -2, 1, 0],
+    [0, 1, -4, 127, 6, -3, 1, 0],
+    [0, 2, -6, 126, 8, -3, 1, 0],
+    [0, 2, -7, 125, 11, -4, 1, 0],
+    [-1, 2, -8, 125, 13, -5, 2, 0],
+    [-1, 3, -9, 124, 15, -6, 2, 0],
+    [-1, 3, -10, 123, 18, -6, 2, -1],
+    [-1, 3, -11, 122, 20, -7, 3, -1],
+    [-1, 4, -12, 121, 22, -8, 3, -1],
+    [-1, 4, -13, 120, 25, -9, 3, -1],
+    [-1, 4, -14, 118, 28, -9, 3, -1],
+    [-1, 4, -15, 117, 30, -10, 4, -1],
+    [-1, 5, -16, 116, 32, -11, 4, -1],
+    [-1, 5, -16, 114, 35, -12, 4, -1],
+    [-1, 5, -17, 112, 38, -12, 4, -1],
+    [-1, 5, -18, 111, 40, -13, 5, -1],
+    [-1, 5, -18, 109, 43, -14, 5, -1],
+    [-1, 6, -19, 107, 45, -14, 5, -1],
+    [-1, 6, -19, 105, 48, -15, 5, -1],
+    [-1, 6, -19, 103, 51, -16, 5, -1],
+    [-1, 6, -20, 101, 53, -16, 6, -1],
+    [-1, 6, -20, 99, 56, -17, 6, -1],
+    [-1, 6, -20, 97, 58, -17, 6, -1],
+    [-1, 6, -20, 95, 61, -18, 6, -1],
+    [-2, 7, -20, 93, 64, -18, 6, -2],
+    [-2, 7, -20, 91, 66, -19, 6, -1],
+    [-2, 7, -20, 88, 69, -19, 6, -1],
+    [-2, 7, -20, 86, 71, -19, 6, -1],
+    [-2, 7, -20, 84, 74, -20, 7, -2],
+    [-2, 7, -20, 81, 76, -20, 7, -1],
+    [-2, 7, -20, 79, 79, -20, 7, -2],
+    [-1, 7, -20, 76, 81, -20, 7, -2],
+    [-2, 7, -20, 74, 84, -20, 7, -2],
+    [-1, 6, -19, 71, 86, -20, 7, -2],
+    [-1, 6, -19, 69, 88, -20, 7, -2],
+    [-1, 6, -19, 66, 91, -20, 7, -2],
+    [-2, 6, -18, 64, 93, -20, 7, -2],
+    [-1, 6, -18, 61, 95, -20, 6, -1],
+    [-1, 6, -17, 58, 97, -20, 6, -1],
+    [-1, 6, -17, 56, 99, -20, 6, -1],
+    [-1, 6, -16, 53, 101, -20, 6, -1],
+    [-1, 5, -16, 51, 103, -19, 6, -1],
+    [-1, 5, -15, 48, 105, -19, 6, -1],
+    [-1, 5, -14, 45, 107, -19, 6, -1],
+    [-1, 5, -14, 43, 109, -18, 5, -1],
+    [-1, 5, -13, 40, 111, -18, 5, -1],
+    [-1, 4, -12, 38, 112, -17, 5, -1],
+    [-1, 4, -12, 35, 114, -16, 5, -1],
+    [-1, 4, -11, 32, 116, -16, 5, -1],
+    [-1, 4, -10, 30, 117, -15, 4, -1],
+    [-1, 3, -9, 28, 118, -14, 4, -1],
+    [-1, 3, -9, 25, 120, -13, 4, -1],
+    [-1, 3, -8, 22, 121, -12, 4, -1],
+    [-1, 3, -7, 20, 122, -11, 3, -1],
+    [-1, 2, -6, 18, 123, -10, 3, -1],
+    [0, 2, -6, 15, 124, -9, 3, -1],
+    [0, 2, -5, 13, 125, -8, 2, -1],
+    [0, 1, -4, 11, 125, -7, 2, 0],
+    [0, 1, -3, 8, 126, -6, 2, 0],
+    [0, 1, -3, 6, 127, -4, 1, 0],
+    [0, 1, -2, 4, 127, -3, 1, 0],
+    [0, 0, -1, 2, 128, -1, 0, 0],
+]

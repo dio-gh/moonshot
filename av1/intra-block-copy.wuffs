@@ -1,0 +1,269 @@
+// AV1 v1.0.0 Errata 1 §7.11.3.8, prediction from an already decoded part
+// of the current tile. Displacement vectors are in eighths of a luma sample.
+
+pri const INTRABC_REFERENCE : base.u32 = 7
+
+pri struct intra_block_copy?(
+    reference_x : base.i32,
+    reference_y : base.i32,
+    picture_width : base.u32[..= 32768],
+    picture_height : base.u32[..= 16384],
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+) + (
+    samples : color_samples,
+)
+
+// Tile coordinates are in MIs, relative to a superblock-aligned tile origin.
+pri func intra_block_copy.valid(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], cols: base.u32[..= 1024],
+        rows: base.u32[..= 4096], sb_log2: base.u32[..= 5], chroma: base.bool,
+        dv_x: base.i32, dv_y: base.i32) base.bool {
+    var left : base.i64
+    var right : base.i64
+    var top : base.i64
+    var bottom : base.i64
+    var x : base.i64
+    var y : base.i64
+    var width : base.i64
+    var height : base.i64
+    var dv_x : base.i64
+    var dv_y : base.i64
+    var source_row : base.i64
+    var source_col : base.i64
+    var current_row : base.i64
+    var current_col : base.i64
+    var sb_columns : base.i64
+    var sb_size : base.u32[..= 128]
+    var gradient : base.i64[0 ..= 6]
+
+    if (args.x >= args.cols) or (args.y >= args.rows) or (args.sb_log2 < 4) {
+        return false
+    }
+    dv_x = args.dv_x as base.i64
+    dv_y = args.dv_y as base.i64
+    if (dv_x < -16383) or (dv_x > 16383) or (dv_y < -16383) or (dv_y > 16383) {
+        return false
+    }
+    x = (args.x << 2) as base.i64
+    y = (args.y << 2) as base.i64
+    width = ((4 as base.u32) << args.w) as base.i64
+    height = ((4 as base.u32) << args.h) as base.i64
+    left = (8 * x) + dv_x
+    top = (8 * y) + dv_y
+    if (left < 0) or (top < 0) {
+        return false
+    }
+    if ((left % 8) <> 0) or ((top % 8) <> 0) {
+        return false
+    }
+    left /= 8
+    top /= 8
+    right = left + width
+    bottom = top + height
+    if (right > ((args.cols << 2) as base.i64)) or
+            (bottom > ((args.rows << 2) as base.i64)) {
+        return false
+    }
+    if args.chroma and (((args.w < this.sub_x) and (left < 4)) or ((args.h < this.sub_y) and (top < 4))) {
+        return false
+    }
+    if (left < (x + width)) and (x < right) and (top < (y + height)) and (y < bottom) {
+        return false
+    }
+
+    // The source's bottom-right superblock must precede the current block
+    // by more than four 64-pixel columns, and precede its wavefront.
+    sb_size = (4 as base.u32) << args.sb_log2
+    sb_columns = ((args.cols + 15) >> 4) as base.i64
+    if (right <= 0) or (bottom <= 0) {
+        return false
+    }
+    source_row = (bottom - 1) / (sb_size.max(no_less_than: 64) as base.i64)
+    source_col = (right - 1) / 64
+    current_row = (args.y >> args.sb_log2) as base.i64
+    current_col = (args.x >> 4) as base.i64
+    if ((source_row * sb_columns) + source_col) >= (((current_row * sb_columns) + current_col) - 4) {
+        return false
+    }
+    gradient = 5
+    if args.sb_log2 == 5 {
+        gradient = 6
+    }
+    return (source_row <= current_row) and
+            (source_col < ((current_col - 4) + (gradient * (current_row - source_row))))
+}
+
+// Match the spatial reference-MV scan's top-right availability. Partition
+// tree coordinates are relative to a superblock-aligned tile origin.
+pri func intra_block_copy.has_top_right(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], cols: base.u32[..= 1024],
+        sb_log2: base.u32[..= 5], vertical_a: base.bool) base.bool {
+    var width : base.u32[..= 32]
+    var height : base.u32[..= 32]
+    var size : base.u32[..= 32]
+    var side : base.u32[..= 32]
+    var mask : base.u32[..= 31]
+    var column : base.u32[..= 31]
+    var row : base.u32[..= 31]
+    var available : base.bool
+
+    width = (1 as base.u32) << args.w
+    height = (1 as base.u32) << args.h
+    size = width.max(no_less_than: height)
+    if (args.y == 0) or ((args.x + width) >= args.cols) or (size > 16) {
+        return false
+    }
+    side = (1 as base.u32) << args.sb_log2
+    mask = side ~sat- 1
+    column = args.x & mask
+    row = args.y & mask
+    available = ((row & size) == 0) or ((column & size) == 0)
+    while (size < 32) and (size < side) {
+        if (column & size) == 0 {
+            break
+        }
+        size = size.min(no_more_than: 16) << 1
+        if ((column & size) <> 0) and ((row & size) <> 0) {
+            available = false
+            break
+        }
+    }
+    if width < height {
+        if ((column + width) & (height ~sat- 1)) <> 0 {
+            return true
+        }
+    } else if width > height {
+        if (row & (width ~sat- 1)) <> 0 {
+            return false
+        }
+    } else if args.vertical_a and ((row & width) <> 0) {
+        return false
+    }
+    return available
+}
+
+pri func intra_block_copy.select_reference!(nearest_x: base.i32, nearest_y: base.i32,
+        near_x: base.i32, near_y: base.i32, y: base.u32[..= 4095], sb_log2: base.u32[..= 5]) {
+    var sb_mi : base.u32[..= 32]
+    var sb_q3 : base.i32[0 ..= 1024]
+
+    this.reference_x = args.nearest_x
+    this.reference_y = args.nearest_y
+    if (this.reference_x == 0) and (this.reference_y == 0) {
+        this.reference_x = args.near_x
+        this.reference_y = args.near_y
+    }
+    if (this.reference_x == 0) and (this.reference_y == 0) {
+        sb_mi = (1 as base.u32) << args.sb_log2
+        sb_q3 = (sb_mi << 5) as base.i32
+        if args.y < sb_mi {
+            this.reference_x = -2048 - sb_q3
+        } else {
+            this.reference_y = (0 as base.i32) - sb_q3
+        }
+    }
+}
+
+// Copy a prediction rectangle from its plane. An odd luma displacement
+// needs the two-tap half-sample filter only on subsampled axes.
+pri func intra_block_copy.predict!(plane: slice base.u8, stride: base.u32[..= 65536],
+        width: base.u32[..= 32768], height: base.u32[..= 16384],
+        x: base.u32[..= 32768], y: base.u32[..= 16384],
+        w: base.u32[..= 128], h: base.u32[..= 128], dv_x: base.i32, dv_y: base.i32,
+        chroma: base.bool, byte_shift: base.u32[..= 1]) base.status {
+    var shift_x : base.u32[..= 4]
+    var shift_y : base.u32[..= 4]
+    var src_x : base.u32[..= 32768]
+    var src_y : base.u32[..= 16384]
+    var width : base.u32[..= 128]
+    var height : base.u32[..= 128]
+    var half_x : base.u32[..= 1]
+    var half_y : base.u32[..= 1]
+    var phase_x : base.i64
+    var phase_y : base.i64
+    var x : base.u32[..= 128]
+    var y : base.u32[..= 128]
+    var src_pos : base.u64
+    var dst_pos : base.u64
+    var next_row : base.u64
+    var stride : base.u64[..= 65536]
+    var value : base.u32[..= 4095]
+    var sum : base.u32
+    var sample : base.u16
+    var row : base.u32
+
+    if (args.x >= args.width) or (args.y >= args.height) or (args.w == 0) or (args.h == 0) or
+            (args.stride < args.width) or ((args.dv_x as base.i64) < -16383) or
+            ((args.dv_x as base.i64) > 16383) or ((args.dv_y as base.i64) < -16383) or
+            ((args.dv_y as base.i64) > 16383) {
+        return "#bad AV1 bitstream"
+    }
+    stride = args.stride as base.u64
+    if ((stride * (args.height as base.u64)) << args.byte_shift) > args.plane.length() {
+        return "#bad AV1 bitstream"
+    }
+    width = args.w.min(no_more_than: args.width ~sat- args.x)
+    height = args.h.min(no_more_than: args.height ~sat- args.y)
+    shift_x = 3
+    shift_y = 3
+    if args.chroma {
+        shift_x += this.sub_x
+        shift_y += this.sub_y
+    }
+    phase_x = (((args.x as base.u32) << shift_x) as base.i64) + (args.dv_x as base.i64)
+    phase_y = (((args.y as base.u32) << shift_y) as base.i64) + (args.dv_y as base.i64)
+    if (phase_x < 0) or (phase_y < 0) or
+            (phase_x >= ((args.width << shift_x) as base.i64)) or
+            (phase_y >= ((args.height << shift_y) as base.i64)) {
+        return "#bad AV1 bitstream"
+    }
+    if ((phase_x % 8) <> 0) or ((phase_y % 8) <> 0) {
+        return "#bad AV1 bitstream"
+    }
+    if shift_x == 4 {
+        half_x = (((phase_x as base.u64) >> 3) & 1) as base.u32
+    }
+    if shift_y == 4 {
+        half_y = (((phase_y as base.u64) >> 3) & 1) as base.u32
+    }
+    src_x = (((phase_x as base.u64) >> shift_x) & 32767) as base.u32
+    src_y = (((phase_y as base.u64) >> shift_y) & 16383) as base.u32
+    if ((src_x + width + half_x) > args.width) or ((src_y + height + half_y) > args.height) or
+            ((src_x < (args.x + width)) and (args.x < (src_x + width + half_x)) and
+            (src_y < (args.y + height)) and (args.y < (src_y + height + half_y))) {
+        return "#bad AV1 bitstream"
+    }
+    while (y < 128) and (y < height) {
+        x = 0
+        row = src_y + y
+        src_pos = ((row as base.u64) * stride) + (src_x as base.u64)
+        row = args.y + y
+        dst_pos = ((row as base.u64) * stride) + (args.x as base.u64)
+        while (x < 128) and (x < width),
+                inv y < 128, {
+            value = this.samples.read(src: args.plane, position: src_pos, byte_shift: args.byte_shift) as base.u32
+            sum = value
+            if half_x <> 0 {
+                sum ~sat+= this.samples.read(src: args.plane, position: src_pos ~sat+ 1,
+                        byte_shift: args.byte_shift) as base.u32
+            }
+            if half_y <> 0 {
+                next_row = src_pos ~sat+ stride
+                sum ~sat+= this.samples.read(src: args.plane, position: next_row,
+                        byte_shift: args.byte_shift) as base.u32
+                if half_x <> 0 {
+                    sum ~sat+= this.samples.read(src: args.plane, position: next_row ~sat+ 1,
+                            byte_shift: args.byte_shift) as base.u32
+                }
+            }
+            sample = (((sum ~sat+ (half_x + half_y)) >> (half_x + half_y)) & 4095) as base.u16
+            this.samples.write!(dst: args.plane, position: dst_pos, byte_shift: args.byte_shift, pixel: sample)
+            src_pos ~sat+= 1
+            dst_pos ~sat+= 1
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}

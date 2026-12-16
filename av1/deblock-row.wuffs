@@ -1,0 +1,310 @@
+// Pair two horizontal groups after checking both groups' grid entries,
+// filter level and halo. The frame scheduler has validated ten-bit input.
+pri func deblock_filter.filter_row!(plane: slice base.u8, center: base.u64,
+        across: base.u64[..= 8589934590], radius: base.u32[..= 7],
+        thresholds: base.u32, highbd: base.bool) base.status,
+        choosy,
+{
+    var status : base.status
+    var along : base.u64[..= 2]
+
+    along = 1
+    if args.highbd {
+        along = 2
+    }
+    status = this.filter_segment!(plane: args.plane, center: args.center,
+            across: args.across, along: along, length: 4, radius: args.radius,
+            thresholds: args.thresholds, vertical: false, highbd: args.highbd)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.filter_segment!(plane: args.plane, center: args.center ~mod+ (4 * along),
+            across: args.across, along: along, length: 4, radius: args.radius,
+            thresholds: args.thresholds, vertical: false, highbd: args.highbd)
+    return status
+}
+
+// Eight lanes along a horizontal edge, with one vector per tap.
+// All arithmetic below is exact in signed 16-bit lanes.
+pri func deblock_filter.filter_row_x86_sse42!(plane: slice base.u8, center: base.u64,
+        across: base.u64[..= 8589934590], radius: base.u32[..= 7],
+        thresholds: base.u32, highbd: base.bool) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var index : base.u32
+    var i : base.u32
+    var offset : base.u64
+    var rest : slice base.u8
+    var scale : base.u32[..= 4]
+    var write : base.u32[..= 6]
+    var util : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var taps : array[14] base.x86_m128i
+    var out : array[14] base.x86_m128i
+    var cap : base.x86_m128i
+    var inner : base.x86_m128i
+    var gradient : base.x86_m128i
+    var edge : base.x86_m128i
+    var threshold : base.x86_m128i
+    var mask : base.x86_m128i
+    var flat : base.x86_m128i
+    var wide : base.x86_m128i
+    var nonhev : base.x86_m128i
+    var delta : base.x86_m128i
+    var bias : base.x86_m128i
+    var sum : base.x86_m128i
+    var value : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+
+    zero = util.make_m128i_zeroes()
+    offset = args.center ~sat- (args.across * (args.radius as base.u64))
+    // A unit step between otherwise constant sides leaves every
+    // output unchanged, as in the paired four-lane edge filter.
+    // Give each half of a full-width edge a fixed trip count.
+    // The short filters read two, three or four rows per side.
+    if args.radius == 7 {
+        i = 0
+        while i < 7 {
+            if offset > args.plane.length() {
+                return "#short AV1 deblock plane"
+            }
+            rest = args.plane[offset ..]
+            if args.highbd {
+                if rest.length() < 16 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_slice128(a: rest)
+            } else {
+                if rest.length() < 8 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_single_u64(a: rest.peek_u64le())._mm_unpacklo_epi8(b: zero)
+            }
+            a = a._mm_or_si128(b: taps[i]._mm_xor_si128(b: taps[0]))
+            offset ~mod+= args.across
+            i += 1
+        }
+        i = 7
+        while i < 14 {
+            if offset > args.plane.length() {
+                return "#short AV1 deblock plane"
+            }
+            rest = args.plane[offset ..]
+            if args.highbd {
+                if rest.length() < 16 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_slice128(a: rest)
+            } else {
+                if rest.length() < 8 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_single_u64(a: rest.peek_u64le())._mm_unpacklo_epi8(b: zero)
+            }
+            b = b._mm_or_si128(b: taps[i]._mm_xor_si128(b: taps[7]))
+            offset ~mod+= args.across
+            i += 1
+        }
+    } else {
+        i = 7 - args.radius
+        while (i < 14) and (i < (7 + args.radius)) {
+            if offset > args.plane.length() {
+                return "#short AV1 deblock plane"
+            }
+            rest = args.plane[offset ..]
+            if args.highbd {
+                if rest.length() < 16 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_slice128(a: rest)
+            } else {
+                if rest.length() < 8 {
+                    return "#short AV1 deblock plane"
+                }
+                taps[i] = util.make_m128i_single_u64(a: rest.peek_u64le())._mm_unpacklo_epi8(b: zero)
+            }
+            if i < 7 {
+                a = a._mm_or_si128(b: taps[i]._mm_xor_si128(b: taps[7 - args.radius]))
+            } else {
+                b = b._mm_or_si128(b: taps[i]._mm_xor_si128(b: taps[7]))
+            }
+            offset ~mod+= args.across
+            i += 1
+        }
+    }
+    c = a._mm_or_si128(b: b)
+    delta = taps[7]._mm_sub_epi16(b: taps[6])
+    c = c._mm_or_si128(b: delta._mm_abs_epi16()._mm_srli_epi16(imm8: 1))
+    if c._mm_packs_epi16(b: zero).truncate_u64() == 0 {
+        return ok
+    }
+    if args.highbd {
+        scale = 2
+        if this.twelve {
+            scale = 4
+        }
+    }
+    inner = taps[5]._mm_sub_epi16(b: taps[6])._mm_abs_epi16()
+    inner = inner._mm_max_epu16(b: taps[8]._mm_sub_epi16(b: taps[7])._mm_abs_epi16())
+    gradient = inner
+    flat = inner
+    i = 2
+    while (i < args.radius) and (i < 4) {
+        gradient = gradient._mm_max_epu16(b: taps[6 - i]._mm_sub_epi16(b: taps[7 - i])._mm_abs_epi16())
+        gradient = gradient._mm_max_epu16(b: taps[7 + i]._mm_sub_epi16(b: taps[6 + i])._mm_abs_epi16())
+        flat = flat._mm_max_epu16(b: taps[6 - i]._mm_sub_epi16(b: taps[6])._mm_abs_epi16())
+        flat = flat._mm_max_epu16(b: taps[7 + i]._mm_sub_epi16(b: taps[7])._mm_abs_epi16())
+        i += 1
+    }
+    threshold = util.make_m128i_repeat_u16(a: ((args.thresholds & 255) << scale) as base.u16)
+    mask = gradient._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: gradient)
+    c = taps[5]._mm_sub_epi16(b: taps[8])
+    edge = delta._mm_abs_epi16()._mm_slli_epi16(imm8: 1)
+    edge = edge._mm_add_epi16(b: c._mm_abs_epi16()._mm_srli_epi16(imm8: 1))
+    threshold = util.make_m128i_repeat_u16(a: (((args.thresholds >> 8) & 255) << scale) as base.u16)
+    mask = mask._mm_and_si128(b: edge._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: edge))
+    if mask._mm_packs_epi16(b: zero).truncate_u64() == 0 {
+        return ok
+    }
+    write = 2
+    if args.radius >= 3 {
+        threshold = util.make_m128i_repeat_u16(a: ((1 as base.u32) << scale) as base.u16)
+        flat = mask._mm_and_si128(b: flat._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: flat))
+    } else {
+        flat = zero
+    }
+
+    out[5] = taps[5]
+    out[6] = taps[6]
+    out[7] = taps[7]
+    out[8] = taps[8]
+    if flat._mm_xor_si128(b: mask)._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+        threshold = util.make_m128i_repeat_u16(a: (((args.thresholds >> 16) & 255) << scale) as base.u16)
+        nonhev = inner._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: inner)
+        bias = util.make_m128i_repeat_u16(a: ((128 as base.u32) << scale) as base.u16)
+        cap = util.make_m128i_repeat_u16(a: (((256 as base.u32) << scale) - 1) as base.u16)
+        delta = delta._mm_add_epi16(b: delta._mm_slli_epi16(imm8: 1))
+        value = bias._mm_add_epi16(b: c)._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+        value = value._mm_blendv_epi8(b: bias, mask: nonhev)._mm_add_epi16(b: delta)
+        value = value._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+        value = bias._mm_blendv_epi8(b: value, mask: mask)
+        a = value._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 4))._mm_min_epu16(b: cap)._mm_srli_epi16(imm8: 3)
+        b = value._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 3))._mm_min_epu16(b: cap)._mm_srli_epi16(imm8: 3)
+        bias = bias._mm_srli_epi16(imm8: 3)
+        out[6] = taps[6]._mm_add_epi16(b: b._mm_sub_epi16(b: bias))._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+        out[7] = taps[7]._mm_add_epi16(b: bias._mm_sub_epi16(b: a))._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+        c = a._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 1))._mm_srli_epi16(imm8: 1)
+        bias = bias._mm_srli_epi16(imm8: 1)
+        delta = c._mm_sub_epi16(b: bias)._mm_and_si128(b: nonhev)
+        out[5] = taps[5]._mm_add_epi16(b: delta)._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+        out[8] = taps[8]._mm_sub_epi16(b: delta)._mm_max_epi16(b: zero)._mm_min_epi16(b: cap)
+    }
+
+    if flat._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+        if args.radius >= 4 {
+            out[4] = taps[4]
+            out[9] = taps[9]
+        }
+        if args.radius == 7 {
+            a = zero
+            i = 4
+            while i < 7 {
+                a = a._mm_max_epu16(b: taps[6 - i]._mm_sub_epi16(b: taps[6])._mm_abs_epi16())
+                a = a._mm_max_epu16(b: taps[7 + i]._mm_sub_epi16(b: taps[7])._mm_abs_epi16())
+                i += 1
+            }
+            threshold = util.make_m128i_repeat_u16(a: ((1 as base.u32) << scale) as base.u16)
+            wide = flat._mm_and_si128(b: a._mm_min_epu16(b: threshold)._mm_cmpeq_epi16(b: a))
+            flat = flat._mm_xor_si128(b: wide)
+        }
+
+        // Slide from P to Q with the first and last taps repeated.
+        if args.radius == 3 {
+            sum = taps[4]._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 4))
+            sum = sum._mm_add_epi16(b: taps[5])._mm_add_epi16(b: taps[6])._mm_add_epi16(b: taps[7])
+            i = 5
+            while (i >= 5) and (i < 9) {
+                value = sum._mm_add_epi16(b: taps[i - 1])._mm_add_epi16(b: taps[i])._mm_add_epi16(b: taps[i + 1])
+                out[i] = out[i]._mm_blendv_epi8(b: value._mm_srli_epi16(imm8: 3), mask: flat)
+                index = i - 2
+                sum = sum._mm_sub_epi16(b: taps[index.max(no_less_than: 4)])
+                index = i + 3
+                sum = sum._mm_add_epi16(b: taps[index.min(no_more_than: 9)])
+                i += 1
+            }
+        } else if flat._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+            write = 3
+            sum = taps[3]._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: taps[3])
+            sum = sum._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 4))
+            i = 4
+            while i < 8 {
+                sum = sum._mm_add_epi16(b: taps[i])
+                i += 1
+            }
+            i = 4
+            while (i >= 4) and (i < 10) {
+                value = sum._mm_add_epi16(b: taps[i])
+                out[i] = out[i]._mm_blendv_epi8(b: value._mm_srli_epi16(imm8: 3), mask: flat)
+                index = i - 3
+                sum = sum._mm_sub_epi16(b: taps[index.max(no_less_than: 3)])
+                index = i + 4
+                sum = sum._mm_add_epi16(b: taps[index.min(no_more_than: 10)])
+                i += 1
+            }
+        }
+        if wide._mm_packs_epi16(b: zero).truncate_u64() <> 0 {
+            write = 6
+            // The first windows share P5..Q5. Move P and Q outward
+            // together so their two sliding sums are independent.
+            a = util.make_m128i_repeat_u16(a: 8)
+            b = zero
+            i = 1
+            while i < 7 {
+                a = a._mm_add_epi16(b: taps[i])
+                b = b._mm_add_epi16(b: taps[i + 6])
+                i += 1
+            }
+            sum = a._mm_add_epi16(b: b)
+            a = sum._mm_add_epi16(b: taps[0])
+            b = sum._mm_add_epi16(b: taps[13])
+            i = 0
+            while i < 6 {
+                if i >= 3 {
+                    out[6 - i] = taps[6 - i]
+                    out[7 + i] = taps[7 + i]
+                }
+                value = a._mm_add_epi16(b: taps[5 - i])._mm_add_epi16(b: taps[6 - i])._mm_add_epi16(b: taps[7 - i])
+                out[6 - i] = out[6 - i]._mm_blendv_epi8(b: value._mm_srli_epi16(imm8: 4), mask: wide)
+                value = b._mm_add_epi16(b: taps[6 + i])._mm_add_epi16(b: taps[7 + i])._mm_add_epi16(b: taps[8 + i])
+                out[7 + i] = out[7 + i]._mm_blendv_epi8(b: value._mm_srli_epi16(imm8: 4), mask: wide)
+                a = a._mm_add_epi16(b: taps[0])._mm_sub_epi16(b: taps[12 - i])
+                b = b._mm_add_epi16(b: taps[13])._mm_sub_epi16(b: taps[i + 1])
+                i += 1
+            }
+        }
+    }
+    i = 7 - write
+    offset = args.center ~sat- (args.across * (write as base.u64))
+    while (i < 14) and (i < (7 + write)) {
+        if offset > args.plane.length() {
+            return "#short AV1 deblock plane"
+        }
+        rest = args.plane[offset ..]
+        if args.highbd {
+            if rest.length() < 16 {
+                return "#short AV1 deblock plane"
+            }
+            out[i].store_slice128!(a: rest)
+        } else {
+            if rest.length() < 8 {
+                return "#short AV1 deblock plane"
+            }
+            rest.poke_u64le!(a: out[i]._mm_packus_epi16(b: zero).truncate_u64())
+        }
+        offset ~mod+= args.across
+        i += 1
+    }
+    return ok
+}

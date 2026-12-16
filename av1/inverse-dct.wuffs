@@ -1,0 +1,599 @@
+// Staged inverse transforms for 8-, 10- and 12-bit AV1, section 7.13 of the bitstream
+// specification. Coefficients and spatial residuals are row-major. The
+// coefficient plane omits uncoded frequencies above index 31 on each axis.
+
+// All AV1 transform axes are multiples of four. One layer of butterfly
+// control and cosine loads serves four independent rows, then four columns.
+pri struct inverse_dct?(
+    util : base.utility,
+    stages_chosen : base.bool,
+) + (
+    plane : array[256] array[8] base.u32,
+    lanes : array[64] array[4] base.u32,
+)
+
+// Per-axis kernels indexed by AV1 Tx_Type. Zero is DCT, one is ADST,
+// two is flipped ADST, and three is the scaled identity.
+pri const INVERSE_HORIZONTAL : roarray[16] base.u32[..= 3] = [
+    0, 0, 1, 1, 0, 2, 2, 2, 1, 3, 3, 0, 3, 1, 3, 2,
+]
+pri const INVERSE_VERTICAL : roarray[16] base.u32[..= 3] = [
+    0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3,
+]
+pri const INVERSE_IDENTITY_SCALE : roarray[5] base.u32[..= 16384] = [
+    0, 16384, 11586, 8192, 5793,
+]
+
+pri func inverse_dct.transform!(log2_width: base.u32, log2_height: base.u32,
+        coeffs: ptr array[1024] base.i32, residual: ptr array[4096] base.i32) base.status {
+    var status : base.status
+
+    status = this.transform_type!(tx_type: 0, log2_width: args.log2_width,
+            log2_height: args.log2_height, coeffs: args.coeffs, residual: args.residual)
+    return status
+}
+
+pri func inverse_dct.transform_type!(tx_type: base.u32, log2_width: base.u32,
+        log2_height: base.u32, coeffs: ptr array[1024] base.i32,
+        residual: ptr array[4096] base.i32) base.status {
+    var status : base.status
+
+    status = this.transform_depth!(bit_depth: 8, tx_type: args.tx_type,
+            log2_width: args.log2_width, log2_height: args.log2_height,
+            coeffs: args.coeffs, residual: args.residual)
+    return status
+}
+
+pri func inverse_dct.transform_depth!(bit_depth: base.u32, tx_type: base.u32,
+        log2_width: base.u32, log2_height: base.u32, coeffs: ptr array[1024] base.i32,
+        residual: ptr array[4096] base.i32) base.status {
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var coded_width : base.u32[..= 32]
+    var coded_height : base.u32[..= 32]
+    var w : base.u32[..= 4]
+    var h : base.u32[..= 4]
+    var row_kind : base.u32[..= 3]
+    var col_kind : base.u32[..= 3]
+    var row_reverse_shift : base.u32[..= 4]
+    var col_reverse_shift : base.u32[..= 4]
+    var aspect : base.u32
+    var row_shift : base.u32[..= 2]
+    var row_limit : base.u32[..= 131072]
+    var col_limit : base.u32[..= 131072]
+    var row : base.u32[..= 64]
+    var col : base.u32[..= 64]
+    var frequency : base.u32[..= 63]
+    var offset : base.u32[..= 4095]
+    var count : base.u32[..= 1024]
+    var value : base.u32
+    var nonzero : base.u32
+    var lane : base.u32
+    var round : base.u32
+    var position : base.u32[..= 63]
+    var negate : base.bool
+    var handled : base.bool
+
+    if ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) or
+            (args.tx_type >= 16) or (args.log2_width < 2) or (args.log2_width > 6) or
+            (args.log2_height < 2) or (args.log2_height > 6) {
+        return base."#bad argument"
+    }
+    w = args.log2_width ~sat- 2
+    h = args.log2_height ~sat- 2
+    aspect = (w ~sat- h) | (h ~sat- w)
+    if aspect > 2 {
+        return base."#bad argument"
+    }
+    if args.tx_type <> 0 {
+        if (w == 4) or (h == 4) {
+            return base."#bad argument"
+        }
+        if ((w == 3) or (h == 3)) and (args.tx_type <> 9) {
+            return base."#bad argument"
+        }
+    }
+    width = (1 as base.u32) << args.log2_width
+    height = (1 as base.u32) << args.log2_height
+    coded_width = width.min(no_more_than: 32)
+    coded_height = height.min(no_more_than: 32)
+    row_kind = INVERSE_HORIZONTAL[args.tx_type]
+    col_kind = INVERSE_VERTICAL[args.tx_type]
+    row_shift = DC_ROW_SHIFT[w][h]
+    row_reverse_shift = 4 - w
+    col_reverse_shift = 4 - h
+    if not this.stages_chosen {
+        choose transform_low = [transform_low_x86_avx2, transform_low]
+        choose transform_tiles = [transform_tiles_x86_avx2, transform_tiles]
+        choose transform_stages = [transform_stages_x86_sse42, transform_stages]
+        this.stages_chosen = true
+    }
+    // At 12 bits only the row pass needs wider arithmetic. The column
+    // pass has the same 18-bit bounds as the existing 10-bit row pass.
+    row_limit = 32768
+    col_limit = 32768
+    if args.bit_depth == 10 {
+        row_limit = 131072
+    } else if args.bit_depth == 12 {
+        col_limit = 131072
+    }
+    round = ((1 as base.u32) << row_shift) >> 1
+
+    // A row of zeros transforms to zero. Skip trailing zero rows in
+    // both passes. Round the last occupied group up to a row using
+    // the coded pitch, which caps at 32 even on a 64-point axis.
+    count = coded_width * coded_height
+    while count >= 32 {
+        lane = 0
+        nonzero = 0
+        while lane < 32,
+                inv count >= 32, {
+            nonzero |= this.as_unsigned(value: args.coeffs[(count - 32) + lane])
+            lane += 1
+        }
+        if nonzero <> 0 {
+            break
+        }
+        count -= 32
+    }
+    count = ((count + coded_width) ~sat- 1) >> (w.min(no_more_than: 3) + 2)
+    coded_height = count.min(no_more_than: 32)
+    if (args.bit_depth <> 12) and (width >= 8) and (height >= 8) and (row_kind <> 3) and (col_kind <> 3) {
+        // Low-frequency DCT_DCT blocks can use a narrower exact bound.
+        if (width == height) and (args.tx_type == 0) and (coded_height <= 8) {
+            handled = this.transform_low!(coeffs: args.coeffs, residual: args.residual,
+                    size: width, active: coded_height)
+            if handled {
+                return ok
+            }
+        }
+        handled = this.transform_tiles!(coeffs: args.coeffs, residual: args.residual,
+                width: width, height: height, active: coded_height,
+                row_reverse: row_reverse_shift, col_reverse: col_reverse_shift,
+                row_kind: row_kind, col_kind: col_kind, row_shift: row_shift,
+                scale: aspect == 1, limit: row_limit)
+        if handled {
+            return ok
+        }
+    }
+    if (args.bit_depth <> 12) and (args.tx_type == 0) {
+        while (row < coded_height) and (row <= 28) {
+            col = 0
+            while col < width,
+                    inv row <= 28, {
+                assert col < 64 via "a < b: a < c; c <= b"(c: width)
+                frequency = IDCT_BIT_REVERSE[col] >> row_reverse_shift
+                lane = 0
+                while lane < 4,
+                        inv row <= 28,
+                        inv col < 64, {
+                    value = 0
+                    if frequency < coded_width {
+                        assert frequency < 32 via "a < b: a < c; c <= b"(c: coded_width)
+                        offset = ((row + lane) * coded_width) + frequency
+                        value = this.row_input(coefficient: args.coeffs[offset], scale: aspect == 1, limit: row_limit)
+                    }
+                    this.lanes[col][lane] = value
+                    lane += 1
+                }
+                col += 1
+            }
+            this.transform_stages!(size: width, start: row_reverse_shift, end: 10 - row_reverse_shift, limit: row_limit)
+            col = 0
+            while col < width,
+                    inv row <= 28, {
+                assert col < 64 via "a < b: a < c; c <= b"(c: width)
+                frequency = col
+                lane = 0
+                while lane < 4,
+                        inv row <= 28,
+                        inv col < 64, {
+                    value = this.lanes[frequency][lane]
+                    value = this.util.sign_extend_rshift_u32(a: value ~mod+ round, n: row_shift)
+                    offset = ((row + lane) * width) + col
+                    args.residual[offset] = this.as_signed(value: this.clip(value: value, limit: 32768))
+                    lane += 1
+                }
+                col += 1
+            }
+            row += 4
+        }
+
+        // Load each group of columns before replacing its row-pass values.
+        col = 0
+        while (col < width) and (col <= 60) {
+            row = 0
+            while row < height,
+                    inv col <= 60, {
+                assert row < 64 via "a < b: a < c; c <= b"(c: height)
+                frequency = IDCT_BIT_REVERSE[row] >> col_reverse_shift
+                lane = 0
+                while lane < 4,
+                        inv col <= 60,
+                        inv row < 64, {
+                    value = 0
+                    if frequency < coded_height {
+                        offset = (frequency * width) + col + lane
+                        value = this.as_unsigned(value: args.residual[offset])
+                    }
+                    this.lanes[row][lane] = value
+                    lane += 1
+                }
+                row += 1
+            }
+            this.transform_stages!(size: height, start: col_reverse_shift, end: 10 - col_reverse_shift, limit: 32768)
+            row = 0
+            while row < height,
+                    inv col <= 60, {
+                assert row < 64 via "a < b: a < c; c <= b"(c: height)
+                frequency = row
+                lane = 0
+                while lane < 4,
+                        inv col <= 60,
+                        inv row < 64, {
+                    value = this.lanes[frequency][lane]
+                    value = this.util.sign_extend_rshift_u32(a: value ~mod+ 8, n: 4)
+                    offset = (row * width) + col + lane
+                    args.residual[offset] = this.as_signed(value: value)
+                    lane += 1
+                }
+                row += 1
+            }
+            col += 4
+        }
+        return ok
+    }
+    while (row < coded_height) and (row <= 28) {
+        col = 0
+        nonzero = 0
+        while col < width,
+                inv row <= 28, {
+            assert col < 64 via "a < b: a < c; c <= b"(c: width)
+            frequency = this.axis_input(kind: row_kind, size: width, index: col,
+                    reverse_shift: row_reverse_shift)
+            lane = 0
+            while lane < 4,
+                    inv row <= 28,
+                    inv col < 64, {
+                value = 0
+                if frequency < coded_width {
+                    assert frequency < 32 via "a < b: a < c; c <= b"(c: coded_width)
+                    offset = ((row + lane) * coded_width) + frequency
+                    if args.bit_depth == 12 {
+                        value = this.row_input_12(coefficient: args.coeffs[offset], scale: aspect == 1)
+                    } else {
+                        value = this.row_input(coefficient: args.coeffs[offset], scale: aspect == 1, limit: row_limit)
+                    }
+                }
+                this.lanes[col][lane] = value
+                nonzero |= value
+                lane += 1
+            }
+            col += 1
+        }
+        if nonzero <> 0 {
+            if args.bit_depth == 12 {
+                this.transform_row_12!(kind: row_kind, size: width, reverse_shift: row_reverse_shift)
+            } else {
+                this.transform_axis!(kind: row_kind, size: width, reverse_shift: row_reverse_shift,
+                        limit: row_limit)
+            }
+        }
+        col = 0
+        while col < width,
+                inv row <= 28, {
+            assert col < 64 via "a < b: a < c; c <= b"(c: width)
+            position = this.position(kind: row_kind, size: width, index: col)
+            negate = this.negate(kind: row_kind, size: width, position: position)
+            frequency = this.axis_output(kind: row_kind, size: width, position: position,
+                    reverse_shift: row_reverse_shift)
+            lane = 0
+            while lane < 4,
+                    inv row <= 28,
+                    inv col < 64, {
+                value = this.lanes[frequency][lane]
+                if negate {
+                    value = (0 as base.u32) ~mod- value
+                }
+                value = this.util.sign_extend_rshift_u32(a: value ~mod+ round, n: row_shift)
+                offset = ((row + lane) * width) + col
+                args.residual[offset] = this.as_signed(value: this.clip(value: value, limit: col_limit))
+                lane += 1
+            }
+            col += 1
+        }
+        row += 4
+    }
+
+    // Load each group of columns before replacing its row-pass values.
+    col = 0
+    while (col < width) and (col <= 60) {
+        row = 0
+        nonzero = 0
+        while row < height,
+                inv col <= 60, {
+            assert row < 64 via "a < b: a < c; c <= b"(c: height)
+            frequency = this.axis_input(kind: col_kind, size: height, index: row,
+                    reverse_shift: col_reverse_shift)
+            lane = 0
+            while lane < 4,
+                    inv col <= 60,
+                    inv row < 64, {
+                value = 0
+                if frequency < coded_height {
+                    offset = (frequency * width) + col + lane
+                    value = this.as_unsigned(value: args.residual[offset])
+                }
+                this.lanes[row][lane] = value
+                nonzero |= value
+                lane += 1
+            }
+            row += 1
+        }
+        if nonzero <> 0 {
+            this.transform_axis!(kind: col_kind, size: height, reverse_shift: col_reverse_shift,
+                    limit: col_limit)
+        }
+        row = 0
+        while row < height,
+                inv col <= 60, {
+            assert row < 64 via "a < b: a < c; c <= b"(c: height)
+            position = this.position(kind: col_kind, size: height, index: row)
+            negate = this.negate(kind: col_kind, size: height, position: position)
+            frequency = this.axis_output(kind: col_kind, size: height, position: position,
+                    reverse_shift: col_reverse_shift)
+            lane = 0
+            while lane < 4,
+                    inv col <= 60,
+                    inv row < 64, {
+                value = this.lanes[frequency][lane]
+                if negate {
+                    value = (0 as base.u32) ~mod- value
+                }
+                value = this.util.sign_extend_rshift_u32(a: value ~mod+ 8, n: 4)
+                offset = (row * width) + col + lane
+                args.residual[offset] = this.as_signed(value: value)
+                lane += 1
+            }
+            row += 1
+        }
+        col += 4
+    }
+    return ok
+}
+
+// After the optional 2:1 scale the inputs are clipped to signed 16 or 18
+// bits. Clamp before the product only outside the range where scaling could
+// affect that result. This also handles unrestricted signed 32-bit callers.
+pri func inverse_dct.row_input(coefficient: base.i32, scale: base.bool,
+        limit: base.u32[..= 131072]) base.u32 {
+    var value : base.u32
+    value = this.as_unsigned(value: args.coefficient)
+    if args.scale {
+        value = this.clip(value: value, limit: 262144)
+        value = this.rotation_round(value: value ~mod* 2896)
+    }
+    return this.clip(value: value, limit: args.limit)
+}
+
+pri func inverse_dct.axis_input(kind: base.u32[..= 3], size: base.u32[..= 64],
+        index: base.u32[..= 63], reverse_shift: base.u32[..= 4]) base.u32[..= 63] {
+    if args.kind == 0 {
+        return IDCT_BIT_REVERSE[args.index] >> args.reverse_shift
+    } else if (args.kind == 3) or (args.size == 4) {
+        return args.index
+    } else if (args.index & 1) == 0 {
+        return (args.size ~sat- 1) ~sat- args.index
+    }
+    return args.index ~sat- 1
+}
+
+pri func inverse_dct.position(kind: base.u32[..= 3], size: base.u32[..= 64],
+        index: base.u32[..= 63]) base.u32[..= 63] {
+    if args.kind == 2 {
+        return (args.size ~sat- 1) ~sat- args.index
+    }
+    return args.index
+}
+
+pri func inverse_dct.negate(kind: base.u32[..= 3], size: base.u32[..= 64],
+        position: base.u32[..= 63]) base.bool {
+    return ((args.kind == 1) or (args.kind == 2)) and (args.size <> 4) and ((args.position & 1) <> 0)
+}
+
+pri func inverse_dct.axis_output(kind: base.u32[..= 3], size: base.u32[..= 64],
+        position: base.u32[..= 63], reverse_shift: base.u32[..= 4]) base.u32[..= 63] {
+    if (args.kind == 0) or (args.kind == 3) or (args.size == 4) {
+        return args.position
+    }
+    // The final ADST permutation reverses the bits of the Gray-coded index.
+    return IDCT_BIT_REVERSE[args.position ^ (args.position >> 1)] >> args.reverse_shift
+}
+
+pri func inverse_dct.transform_axis!(kind: base.u32[..= 3], size: base.u32[..= 64],
+        reverse_shift: base.u32[..= 4], limit: base.u32[..= 131072]) {
+    var i : base.u32[..= 64]
+    var lane : base.u32
+    var scale : base.u32[..= 16384]
+
+    if args.kind == 0 {
+        this.transform_stages!(size: args.size, start: args.reverse_shift,
+                end: 10 - args.reverse_shift, limit: args.limit)
+    } else if args.kind == 3 {
+        scale = INVERSE_IDENTITY_SCALE[args.reverse_shift]
+        while i < args.size {
+            assert i < 64 via "a < b: a < c; c <= b"(c: args.size)
+            lane = 0
+            while lane < 4,
+                    inv i < 64, {
+                this.lanes[i][lane] = this.rotation_round(value: this.lanes[i][lane] ~mod* scale)
+                lane += 1
+            }
+            i += 1
+        }
+    } else if args.size == 4 {
+        this.transform_adst4!()
+    } else if args.size == 8 {
+        this.transform_stages!(size: args.size, start: 10, end: 11, limit: args.limit)
+        this.transform_stages!(size: args.size, start: 14, end: 18, limit: args.limit)
+    } else {
+        this.transform_stages!(size: args.size, start: 11, end: 18, limit: args.limit)
+    }
+}
+
+// Pairs within a stage do not share lanes, so one array suffices.
+pri func inverse_dct.transform_stages!(size: base.u32[..= 64],
+        start: base.u32[..= 18], end: base.u32[..= 18], limit: base.u32[..= 131072]),
+        choosy,
+{
+    var stage : base.u32[..= 18]
+    var pair : base.u32[..= 289]
+    var end_pair : base.u32[..= 289]
+    var left : base.u32[..= 63]
+    var right : base.u32[..= 63]
+    var operation : base.u32[..= 63]
+    var lane : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var s : base.u32
+    var x : base.u32
+    var y : base.u32
+
+    stage = args.start
+    while stage < args.end {
+        assert stage < 18 via "a < b: a < c; c <= b"(c: args.end)
+        pair = INVERSE_STAGE_OFFSETS[stage]
+        end_pair = INVERSE_STAGE_OFFSETS[stage + 1]
+        while pair < end_pair,
+                inv stage < 18, {
+            assert pair < 289 via "a < b: a < c; c <= b"(c: end_pair)
+            right = INVERSE_PAIRS[pair][1]
+            if right >= args.size {
+                break
+            }
+            left = INVERSE_PAIRS[pair][0]
+            operation = INVERSE_PAIRS[pair][2]
+            if operation < 2 {
+                lane = 0
+                while lane < 4,
+                        inv stage < 18,
+                        inv pair < 289, {
+                    a = this.lanes[left][lane]
+                    b = this.lanes[right][lane]
+                    x = a ~mod+ b
+                    y = a ~mod- b
+                    if operation == 1 {
+                        x = b ~mod- a
+                        y = a ~mod+ b
+                    }
+                    this.lanes[left][lane] = this.clip(value: x, limit: args.limit)
+                    this.lanes[right][lane] = this.clip(value: y, limit: args.limit)
+                    lane += 1
+                }
+            } else {
+                c = IDCT_COSPI[INVERSE_PAIRS[pair][3]] as base.u32
+                s = IDCT_COSPI[INVERSE_PAIRS[pair][4]] as base.u32
+                // x and y hold the signed coefficients multiplying a and b
+                // for the left output. The right uses the other permutation.
+                x = c
+                y = s
+                if (operation == 3) or (operation == 5) {
+                    x = (0 as base.u32) ~mod- c
+                }
+                if (operation == 2) or (operation == 5) {
+                    y = (0 as base.u32) ~mod- s
+                }
+                if operation == 4 {
+                    c = (0 as base.u32) ~mod- c
+                } else if operation == 5 {
+                    s = (0 as base.u32) ~mod- s
+                }
+                lane = 0
+                while lane < 4,
+                        inv stage < 18,
+                        inv pair < 289, {
+                    a = this.lanes[left][lane]
+                    b = this.lanes[right][lane]
+                    this.lanes[left][lane] = this.rotation_round(value: (x ~mod* a) ~mod+ (y ~mod* b))
+                    this.lanes[right][lane] = this.rotation_round(value: (s ~mod* a) ~mod+ (c ~mod* b))
+                    lane += 1
+                }
+            }
+            pair += 1
+        }
+        stage += 1
+    }
+}
+
+// The four-point ADST uses sin(j*pi/9) factors with just one round.
+pri func inverse_dct.transform_adst4!() {
+    var lane : base.u32
+    var x0 : base.u32
+    var x1 : base.u32
+    var x2 : base.u32
+    var x3 : base.u32
+    var s0 : base.u32
+    var s1 : base.u32
+    var s2 : base.u32
+    var s3 : base.u32
+
+    while lane < 4 {
+        x0 = this.lanes[0][lane]
+        x1 = this.lanes[1][lane]
+        x2 = this.lanes[2][lane]
+        x3 = this.lanes[3][lane]
+        s0 = ((1321 ~mod* x0) ~mod+ (3803 ~mod* x2)) ~mod+ (2482 ~mod* x3)
+        s1 = ((2482 ~mod* x0) ~mod- (1321 ~mod* x2)) ~mod- (3803 ~mod* x3)
+        s2 = 3344 ~mod* ((x0 ~mod- x2) ~mod+ x3)
+        s3 = 3344 ~mod* x1
+        this.lanes[0][lane] = this.rotation_round(value: s0 ~mod+ s3)
+        this.lanes[1][lane] = this.rotation_round(value: s1 ~mod+ s3)
+        this.lanes[2][lane] = this.rotation_round(value: s2)
+        this.lanes[3][lane] = this.rotation_round(value: (s0 ~mod+ s1) ~mod- s3)
+        lane += 1
+    }
+}
+
+// Use unsigned two's-complement lanes between the signed input and output.
+// Flipping the sign bit maps signed order to unsigned for min/max clipping.
+pri func inverse_dct.as_unsigned(value: base.i32) base.u32 {
+    return (((args.value as base.i64) + 0x8000_0000) as base.u32) ^ 0x8000_0000
+}
+
+pri func inverse_dct.as_signed(value: base.u32) base.i32 {
+    return (((args.value ^ 0x8000_0000) as base.i64) - 0x8000_0000) as base.i32
+}
+
+pri func inverse_dct.clip(value: base.u32, limit: base.u32[..= 524288]) base.u32 {
+    var biased : base.u32
+    biased = args.value ^ 0x8000_0000
+    biased = biased.max(no_less_than: 0x8000_0000 - args.limit)
+    biased = biased.min(no_more_than: 0x7FFF_FFFF + args.limit)
+    return biased ^ 0x8000_0000
+}
+
+// Butterfly rotations consume at most 18-bit signed inputs. Each product
+// sum is bounded by 2 * 4096 * 131072. The ADST4 expressions use at most
+// 10950 * 131072. Identity32 can reach -2^31 before adding the bias. All
+// signed rounded numerators fit 32 bits and the right shift extends sign.
+pri func inverse_dct.rotation_round(value: base.u32) base.u32 {
+    return this.util.sign_extend_rshift_u32(a: args.value ~mod+ 2048, n: 12)
+}
+
+pri func inverse_dct.transform_tiles!(coeffs: ptr array[1024] base.i32,
+        residual: ptr array[4096] base.i32, width: base.u32[..= 64], height: base.u32[..= 64],
+        active: base.u32[..= 32], row_reverse: base.u32[..= 4], col_reverse: base.u32[..= 4],
+        row_kind: base.u32[..= 3], col_kind: base.u32[..= 3], row_shift: base.u32[..= 2],
+        scale: base.bool, limit: base.u32[..= 131072]) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func inverse_dct.transform_low!(coeffs: ptr array[1024] base.i32,
+        residual: ptr array[4096] base.i32, size: base.u32[..= 64], active: base.u32[..= 8]) base.bool,
+        choosy,
+{
+    return false
+}

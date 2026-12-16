@@ -1,0 +1,342 @@
+// Eight 16-bit lanes hold one luma row or two adjacent chroma rows.
+// The input window is at most 12x12 samples, including a two-sample
+// halo on each edge. Offsets are bytes from the top left of this window.
+pri func cdef_filter.filter_square_x86_sse42!(dst: slice base.u8, src: roslice base.u8,
+        width: base.u32, height: base.u32, stride: base.u32, x: base.u32, y: base.u32,
+        pitch_out: base.u32[..= 65536], wide: base.bool, byte_shift: base.u32[..= 1], direction: base.u32[..= 7],
+        parity: base.u32[..= 1], primary: base.u32[..= 60], secondary: base.u32[..= 60],
+        primary_shift: base.u32[..= 8], secondary_shift: base.u32[..= 8]) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var halo : array[288] base.u8
+    var offsets : array[6] base.u32[..= 104]
+    var side : base.u32[..= 12]
+    var row : base.u32[..= 12]
+    var left : base.u32[..= 2]
+    var right : base.u32[..= 2]
+    var end : base.u32[..= 12]
+    var gap : base.u32[..= 4]
+    var pos : base.u64
+    var at : base.u32[..= 288]
+    var pitch : base.u64
+    var skip : base.u64[..= 8]
+    var prefix : roslice base.u8
+    var suffix : roslice base.u8
+    var tail : slice base.u8
+    var i : base.u32[..= 8]
+    var group : base.u32[..= 3]
+    var dist : base.u32[..= 2]
+    var dir : base.u32[..= 7]
+    var p : base.u32[..= 272]
+    var q : base.u32[..= 272]
+    var step : base.u32[..= 168]
+    var off : base.u32[..= 104]
+    var shift : base.u32[..= 8]
+    var zero : base.x86_m128i
+    var mask : base.x86_m128i
+    var primary : base.x86_m128i
+    var secondary : base.x86_m128i
+    var taps : base.x86_m128i
+    var strength : base.x86_m128i
+    var center : base.x86_m128i
+    var minimum : base.x86_m128i
+    var maximum : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var da : base.x86_m128i
+    var db : base.x86_m128i
+    var near : base.x86_m128i
+    var far : base.x86_m128i
+    var sum : base.x86_m128i
+    var window : slice base.u8
+    var plus : roslice base.u8
+    var minus : roslice base.u8
+    var output : slice base.u8
+    var out_at : base.u32[..= 1048576]
+    var clip : base.bool
+
+    side = 8
+    if args.wide {
+        side = 12
+    }
+    zero = util.make_m128i_zeroes()
+    mask = util.make_m128i_repeat_u16(a: 1023)
+    // Copy each visible row with two possibly overlapping loads. The
+    // gap between the first and last load is 4 minus the missing columns.
+    // Use 4-sample loads for chroma and 8-sample loads for luma.
+    left = 2 ~sat- args.x
+    right = 2 ~sat- ((args.width ~sat- args.x) ~sat- (side ~sat- 4))
+    gap = 4 ~sat- (left + right)
+    row = 2 ~sat- args.y
+    end = side ~sat- (2 ~sat- ((args.height ~sat- args.y) ~sat- (side ~sat- 4)))
+    if (gap < 4) or (row <> 0) or (end <> side) {
+        // Missing samples are -16384 in signed lanes. The unsigned
+        // minimum and signed maximum both ignore them. Their absolute
+        // difference stays >= 16384: even >> 8 exceeds all strengths.
+        a = util.make_m128i_repeat_u16(a: 0xC000)
+        while at <= 272 {
+            window = halo[at ..]
+            if window.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: window)
+            at += 16
+        }
+    }
+    pitch = (args.stride as base.u64) << args.byte_shift
+    skip = (gap as base.u64) << args.byte_shift
+    pos = (((((args.y ~sat- 2) & 65535) as base.u64) * (args.stride as base.u64)) +
+            ((args.x ~sat- 2) as base.u64)) << args.byte_shift
+    while (row < end) and (row < 12) {
+        if pos > args.src.length() {
+            return false
+        }
+        prefix = args.src[pos ..]
+        if skip > prefix.length() {
+            return false
+        }
+        suffix = prefix[skip ..]
+        at = (row * 24) + (2 * left)
+        window = halo[at ..]
+        tail = halo[at + (2 * gap) ..]
+        if (not args.wide) and (gap == 4) {
+            // A complete chroma halo occupies one vector per source row.
+            if args.byte_shift == 0 {
+                if prefix.length() < 8 {
+                    return false
+                }
+                a = util.make_m128i_single_u64(a: prefix.peek_u64le())._mm_unpacklo_epi8(b: zero)
+            } else {
+                if prefix.length() < 16 {
+                    return false
+                }
+                a = util.make_m128i_slice128(a: prefix)._mm_and_si128(b: mask)
+            }
+            if window.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: window)
+        } else if not args.wide {
+            if args.byte_shift == 0 {
+                if (prefix.length() < 4) or (suffix.length() < 4) {
+                    return false
+                }
+                a = util.make_m128i_single_u32(a: prefix.peek_u32le())._mm_unpacklo_epi8(b: zero)
+                b = util.make_m128i_single_u32(a: suffix.peek_u32le())._mm_unpacklo_epi8(b: zero)
+            } else {
+                if (prefix.length() < 8) or (suffix.length() < 8) {
+                    return false
+                }
+                a = util.make_m128i_single_u64(a: prefix.peek_u64le())._mm_and_si128(b: mask)
+                b = util.make_m128i_single_u64(a: suffix.peek_u64le())._mm_and_si128(b: mask)
+            }
+            if window.length() < 8 {
+                return false
+            }
+            a.store_slice64!(a: window)
+            if tail.length() < 8 {
+                return false
+            }
+            b.store_slice64!(a: tail)
+        } else {
+            if args.byte_shift == 0 {
+                if prefix.length() < 8 {
+                    return false
+                }
+                a = util.make_m128i_single_u64(a: prefix.peek_u64le())._mm_unpacklo_epi8(b: zero)
+                if suffix.length() < 8 {
+                    return false
+                }
+                b = util.make_m128i_single_u64(a: suffix.peek_u64le())._mm_unpacklo_epi8(b: zero)
+            } else {
+                if prefix.length() < 16 {
+                    return false
+                }
+                a = util.make_m128i_slice128(a: prefix)._mm_and_si128(b: mask)
+                if suffix.length() < 16 {
+                    return false
+                }
+                b = util.make_m128i_slice128(a: suffix)._mm_and_si128(b: mask)
+            }
+            if window.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: window)
+            if tail.length() < 16 {
+                return false
+            }
+            b.store_slice128!(a: tail)
+        }
+        pos ~sat+= pitch
+        row += 1
+    }
+
+    // The sample at (2, 2) is byte 52. Reflect about it for negative taps.
+    while group < 3 {
+        dir = args.direction
+        if group == 1 {
+            dir = (dir + 2) & 7
+        } else if group == 2 {
+            dir = (dir + 6) & 7
+        }
+        dist = 0
+        while dist < 2, inv group < 3, {
+            offsets[(2 * group) + dist] = (24 * CDEF_DISPLACEMENT[dir][dist][1]) +
+                    (2 * CDEF_DISPLACEMENT[dir][dist][0])
+            dist += 1
+        }
+        group += 1
+    }
+    primary = util.make_m128i_repeat_u8(a: args.primary as base.u8)
+    secondary = util.make_m128i_repeat_u8(a: args.secondary as base.u8)
+    clip = (args.primary <> 0) and (args.secondary <> 0)
+    while i < 8 {
+        if args.wide {
+            step = 24 * i
+            window = halo[step + 52 ..]
+            if window.length() < 16 {
+                return false
+            }
+            center = util.make_m128i_slice128(a: window)
+        } else {
+            if i >= 2 {
+                break
+            }
+            step = 48 * i
+            window = halo[step + 52 ..]
+            if window.length() < 32 {
+                return false
+            }
+            center = util.make_m128i_multiple_u64(a00: window.peek_u64le(),
+                    a01: window[24 .. 32].peek_u64le())
+        }
+        minimum = center
+        maximum = center
+        sum = zero
+        group = 0
+        if args.primary == 0 {
+            group = 1
+        }
+        while group < 3, inv i < 8, {
+            if group == 0 {
+                strength = primary
+                shift = args.primary_shift
+                taps = util.make_m128i_repeat_u16(a: 0x0204)
+                if args.parity <> 0 {
+                    taps = util.make_m128i_repeat_u16(a: 0x0303)
+                }
+            } else {
+                if args.secondary == 0 {
+                    break
+                }
+                strength = secondary
+                shift = args.secondary_shift
+                taps = util.make_m128i_repeat_u16(a: 0x0102)
+            }
+            dist = 0
+            while dist < 2, inv i < 8, inv group < 3, {
+                off = offsets[(2 * group) + dist]
+                p = step + off
+                q = step + (104 - off)
+                plus = halo[p ..]
+                minus = halo[q ..]
+                if args.wide {
+                    if (plus.length() < 16) or (minus.length() < 16) {
+                        return false
+                    }
+                    a = util.make_m128i_slice128(a: plus)
+                    b = util.make_m128i_slice128(a: minus)
+                } else {
+                    if (plus.length() < 32) or (minus.length() < 32) {
+                        return false
+                    }
+                    a = util.make_m128i_multiple_u64(a00: plus.peek_u64le(), a01: plus[24 .. 32].peek_u64le())
+                    b = util.make_m128i_multiple_u64(a00: minus.peek_u64le(), a01: minus[24 .. 32].peek_u64le())
+                }
+                if clip {
+                    minimum = minimum._mm_min_epu16(b: a._mm_min_epu16(b: b))
+                    maximum = maximum._mm_max_epi16(b: a._mm_max_epi16(b: b))
+                }
+                // Saturate only after the shift. Magnitudes above 127
+                // exceed all strengths. Clamping a signed difference to
+                // a byte before clamping to [-limit, limit] is also exact.
+                da = a._mm_sub_epi16(b: center)
+                db = b._mm_sub_epi16(b: center)
+                a = da._mm_abs_epi16()._mm_srli_epi16(imm8: shift)
+                b = db._mm_abs_epi16()._mm_srli_epi16(imm8: shift)
+                a = strength._mm_sub_epi8(b: a._mm_packs_epi16(b: b))._mm_max_epi8(b: zero)
+                b = da._mm_packs_epi16(b: db)._mm_min_epi8(b: a)._mm_max_epi8(b: zero._mm_sub_epi8(b: a))
+                if dist == 0 {
+                    near = b
+                } else {
+                    far = b
+                }
+                dist += 1
+            }
+            // Each pair sum is in [-120, 120]. Interleave near and far
+            // as signed bytes, then multiply by the unsigned tap weights.
+            a = near._mm_unpacklo_epi8(b: far)._mm_add_epi8(b: near._mm_unpackhi_epi8(b: far))
+            sum = sum._mm_add_epi16(b: taps._mm_maddubs_epi16(b: a))
+            group += 1
+        }
+        // Bias before shifting. Subtract the sign bit for negative ties.
+        a = sum._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 2056))._mm_sub_epi16(b: sum._mm_srli_epi16(imm8: 15))
+        a = center._mm_add_epi16(b: a._mm_srli_epi16(imm8: 4))._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 128))
+        if clip {
+            a = a._mm_max_epi16(b: minimum)._mm_min_epi16(b: maximum)
+        }
+        // The entire neighborhood has already been read. The frame
+        // scheduler writes directly to the strided output plane.
+        out_at = i * args.pitch_out
+        if not args.wide {
+            out_at = (2 * i) * args.pitch_out
+        }
+        if (out_at as base.u64) > args.dst.length() {
+            return false
+        }
+        output = args.dst[out_at as base.u64 ..]
+        if args.byte_shift == 0 {
+            a = a._mm_packus_epi16(b: zero)
+            if args.wide {
+                if output.length() < 8 {
+                    return false
+                }
+                a.store_slice64!(a: output)
+            } else {
+                if output.length() < 4 {
+                    return false
+                }
+                output[.. 4].poke_u32le!(a: a.truncate_u32())
+                if (args.pitch_out as base.u64) > output.length() {
+                    return false
+                }
+                output = output[args.pitch_out as base.u64 ..]
+                if output.length() < 4 {
+                    return false
+                }
+                output[.. 4].poke_u32le!(a: a._mm_extract_epi32(imm8: 1))
+            }
+        } else if args.wide {
+            if output.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: output)
+        } else {
+            if output.length() < 8 {
+                return false
+            }
+            a.store_slice64!(a: output)
+            if (args.pitch_out as base.u64) > output.length() {
+                return false
+            }
+            output = output[args.pitch_out as base.u64 ..]
+            if output.length() < 8 {
+                return false
+            }
+            a._mm_srli_si128(imm8: 8).store_slice64!(a: output)
+        }
+        i += 1
+    }
+    return true
+}

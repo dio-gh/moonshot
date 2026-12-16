@@ -1,0 +1,224 @@
+// SILK NLSF-to-LPC conversion based on libopus 1.6.1 silk/NLSF2A.c,
+// silk/LPC_fit.c and silk/bwexpander_32.c. Copyright (c) 2006-2011 Skype Limited.
+// See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK LPC input"
+
+pri const SILK_LSF_ORDER_10 : roarray[10] base.u8[..= 9] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+pri const SILK_LSF_ORDER_16 : roarray[16] base.u8[..= 15] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+
+pub struct silk_lpc?(
+        order        : base.u32[..= 16],
+        inverse_gain : base.u32[..= 0x4000_0000],
+        coefficients : array[16] base.i32[-32768 ..= 32767],
+        raw          : array[16] base.i32,
+        stability    : array[16] base.i32,
+) + (
+        math : silk_fixed_math,
+)
+
+// Convert a sorted Q15 NLSF vector to Q12 LPC. Pass the current Q15 vector
+// for the second half of a frame, or an interpolated vector for the first.
+pub func silk_lpc.decode!(src: nptr array[16] base.i32, order: base.u32) base.status {
+    var cosine   : array[16] base.i32
+    var p        : array[9] base.i32
+    var q        : array[9] base.i32
+    var half     : base.u32[..= 8]
+    var k        : base.u32
+    var entry    : base.u32[..= 127]
+    var frac     : base.i32[0 ..= 255]
+    var slot     : base.u32[..= 15]
+    var nlsf     : base.i32
+    var previous : base.i32
+    var lo       : base.i32[-8192 ..= 8192]
+    var hi       : base.i32[-8192 ..= 8192]
+    var poly_p   : base.i64
+    var poly_q   : base.i64
+    var step     : base.u32
+    var mirror   : base.u32
+
+    if (args.src == nullptr) or ((args.order <> 10) and (args.order <> 16)) {
+        return "#invalid SILK LPC input"
+    }
+    this.order = 10
+    if args.order == 16 {
+        this.order = 16
+    }
+    while (k < this.order) and (k < 16) {
+        if args.src == nullptr {
+            return "#invalid SILK LPC input"
+        }
+        nlsf = args.src[k]
+        if (nlsf <= -1) or (nlsf > 32767) or (nlsf < previous) {
+            return "#invalid SILK LPC input"
+        }
+        previous = nlsf
+        entry = (nlsf as base.u32) >> 8
+        frac = ((nlsf as base.u32) & 255) as base.i32
+        lo = SILK_LSF_COS_Q12[entry] as base.i32
+        hi = SILK_LSF_COS_Q12[entry + 1] as base.i32
+        if this.order == 16 {
+            slot = SILK_LSF_ORDER_16[k] as base.u32
+        } else {
+            if k >= 10 {
+                return "#invalid SILK LPC input"
+            }
+            slot = SILK_LSF_ORDER_10[k] as base.u32
+        }
+        cosine[slot] = this.math.saturate_i32(value: this.math.round_shift(value: ((lo as base.i64) *
+                (256 as base.i64)) + (((hi - lo) * frac) as base.i64), shift: 4))
+        k ~sat+= 1
+    }
+
+    half = this.order >> 1
+    this.find_poly!(dst: p[..] as ptr array[9] base.i32, cosine: cosine[..] as ptr array[16] base.i32,
+            half: half, parity: 0)
+    this.find_poly!(dst: q[..] as ptr array[9] base.i32, cosine: cosine[..] as ptr array[16] base.i32,
+            half: half, parity: 1)
+    k = 0
+    while (k < half) and (k < 8) {
+        poly_p = (p[k + 1] as base.i64) + (p[k] as base.i64)
+        poly_q = (q[k + 1] as base.i64) - (q[k] as base.i64)
+        mirror = (this.order ~sat- k) ~sat- 1
+        if mirror >= 16 {
+            return "#invalid SILK LPC input"
+        }
+        this.raw[k] = this.math.saturate_i32(value: -poly_q - poly_p)
+        this.raw[mirror] = this.math.saturate_i32(value: poly_q - poly_p)
+        k += 1
+    }
+
+    this.fit!()
+    this.inverse_gain = this.check_stability!()
+    // The final zero chirp yields the identity filter if needed.
+    while (this.inverse_gain == 0) and (step < 16) {
+        this.expand!(chirp: 65536 - ((2 as base.u32) << step))
+        this.quantize!(clip_raw: false)
+        this.inverse_gain = this.check_stability!()
+        step += 1
+    }
+    return ok
+}
+
+pub func silk_lpc.q12(index: base.u32) base.i32 {
+    if (args.index >= this.order) or (args.index >= 16) {
+        return 0
+    }
+    return this.coefficients[args.index]
+}
+
+pub func silk_lpc.inverse_gain_q30() base.u32 {
+    return this.inverse_gain
+}
+
+pri func silk_lpc.find_poly!(dst: ptr array[9] base.i32, cosine: ptr array[16] base.i32,
+        half: base.u32[..= 8], parity: base.u32[..= 1]) {
+    var k       : base.u32
+    var n       : base.u32
+    var f       : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var product : base.i64
+    var value   : base.i64
+
+    args.dst[0] = 65536
+    args.dst[1] = this.math.saturate_i32(value: -(args.cosine[args.parity] as base.i64))
+    k = 1
+    while (k < args.half) and (k < 8) {
+        if k == 0 {
+            break
+        }
+        f = args.cosine[(2 * k) + args.parity] as base.i64
+        product = f * (args.dst[k] as base.i64)
+        value = ((args.dst[k - 1] as base.i64) * (2 as base.i64)) - this.math.round_shift(value: product, shift: 16)
+        args.dst[k + 1] = this.math.saturate_i32(value: value)
+        n = k
+        while (n > 1) and (n < 8) {
+            product = f * (args.dst[n - 1] as base.i64)
+            value = ((args.dst[n] as base.i64) + (args.dst[n - 2] as base.i64)) -
+                    this.math.round_shift(value: product, shift: 16)
+            args.dst[n] = this.math.saturate_i32(value: value)
+            n -= 1
+        }
+        args.dst[1] = this.math.saturate_i32(value: (args.dst[1] as base.i64) - f)
+        k ~sat+= 1
+    }
+}
+
+pri func silk_lpc.fit!() {
+    var iteration : base.u32
+    var k         : base.u32
+    var value     : base.i32
+    var magnitude : base.u32[..= 0x8000_0000]
+    var largest   : base.u32[..= 0x8000_0000]
+    var rounded   : base.u32
+    var maximum   : base.u32[..= 163838]
+    var position  : base.u32[..= 15]
+    var divisor   : base.u32
+    while iteration < 10 {
+        k = 0
+        largest = 0
+        position = 0
+        while (k < this.order) and (k < 16) {
+            value = this.raw[k]
+            if value <= -1 {
+                magnitude = (-(value as base.i64)) as base.u32
+            } else {
+                magnitude = value as base.u32
+            }
+            if magnitude > largest {
+                largest = magnitude
+                position = k
+            }
+            k += 1
+        }
+        rounded = (((largest as base.u64) + 16) >> 5) as base.u32
+        maximum = rounded.min(no_more_than: 163838)
+        if maximum <= 32767 {
+            break
+        }
+        divisor = (maximum * (position + 1)) >> 2
+        if divisor == 0 {
+            break
+        }
+        this.expand!(chirp: 65470 ~sat- (((maximum - 32767) << 14) / divisor))
+        iteration ~sat+= 1
+    }
+    this.quantize!(clip_raw: iteration == 10)
+}
+
+pri func silk_lpc.expand!(chirp: base.u32[..= 65536]) {
+    var i     : base.u32
+    var chirp : base.i32[-65536 ..= 65536]
+    var delta : base.i64[-65536 ..= 0]
+    var value : base.i64
+    chirp = args.chirp as base.i32
+    delta = (args.chirp as base.i64) - (65536 as base.i64)
+    while (i < this.order) and (i < 16) {
+        this.raw[i] = this.math.saturate_i32(value: this.math.floor_shift(
+                value: (chirp as base.i64) * (this.raw[i] as base.i64), shift: 16))
+        value = (chirp as base.i64) + this.math.round_shift(value: (chirp as base.i64) * delta, shift: 16)
+        if (value < -65536) or (value > 65536) {
+            break
+        }
+        chirp = value as base.i32
+        i += 1
+    }
+}
+
+pri func silk_lpc.quantize!(clip_raw: base.bool) {
+    var i     : base.u32
+    var value : base.i64
+    while (i < this.order) and (i < 16) {
+        value = this.math.round_shift(value: this.raw[i] as base.i64, shift: 5)
+        if value < -32768 {
+            this.coefficients[i] = -32768
+        } else if value > 32767 {
+            this.coefficients[i] = 32767
+        } else {
+            this.coefficients[i] = value as base.i32
+        }
+        if args.clip_raw {
+            this.raw[i] = (this.coefficients[i] * (32 as base.i32))
+        }
+        i += 1
+    }
+}

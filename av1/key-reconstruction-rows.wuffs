@@ -1,0 +1,405 @@
+// Keep the range decoder in tile raster order. Each superblock's commands
+// carry transform and intra prediction data to a reconstruction clone.
+// Replaying a row needs the left predecessor and the row above through
+// one column ahead, for directional prediction extensions.
+
+pri func frame_prefix.key_row_sb_shift() base.u32[..= 5] {
+    if this.sequence.use_128_superblock {
+        return 5
+    }
+    return 4
+}
+
+pub func frame_prefix.frame_key_row_columns() base.u32 {
+    var shift : base.u32[..= 7]
+    if (not this.coded_intra()) or (this.frame_tile_count() <> 1) or
+            this.frame.twelve or (this.sequence.sub_x <> 1) or (this.sequence.sub_y <> 1) or
+            this.frame.screen_content_tools or this.frame.allow_intrabc {
+        return 0
+    }
+    shift = this.key_row_sb_shift() + 2
+    return (this.frame.width ~sat+ (((1 as base.u32) << shift) ~sat- 1)) >> shift
+}
+
+pub func frame_prefix.frame_key_row_rows() base.u32 {
+    var shift : base.u32[..= 7]
+    if this.frame_key_row_columns() == 0 {
+        return 0
+    }
+    shift = this.key_row_sb_shift() + 2
+    return (this.frame.height ~sat+ (((1 as base.u32) << shift) ~sat- 1)) >> shift
+}
+
+pub func frame_prefix.frame_key_row_plan_len() base.u64 {
+    // At most one coefficient per 4:2:0 sample, plus a 16-byte command
+    // per transform of at least 16 samples. Partial SBs fit the same bound.
+    if this.sequence.use_128_superblock {
+        return 122880
+    }
+    return 30720
+}
+
+// Clone the prepared receiver before entropy parsing resumes on the owner.
+pub func frame_prefix.prepare_frame_key_rows!(src: roslice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+
+    if (not this.tile_jobs.prepared) or this.tile_jobs.key_wavefront or
+            (this.tile_jobs.complete <> 0) or (args.src.length() <> this.tile_jobs.src_len) or
+            (this.frame_key_row_columns() < 2) or (this.frame_key_row_rows() < 2) {
+        return base."#bad call sequence"
+    }
+    offset = this.copy_decoder.tile_offsets[0] as base.u64
+    end = offset + (this.copy_decoder.tile_sizes[0] as base.u64)
+    if (offset >= end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.copy_decoder.prepare_color_tile!(index: 0)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.copy_decoder.tile.begin_tile_decode!(src: args.src[offset .. end])
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_wavefront = true
+    this.tile_jobs.key_sealed = false
+    this.tile_jobs.key_sb_index = 0
+    return ok
+}
+
+// Only the owner writes filter metadata. Workers write the picture planes.
+pub func frame_prefix.parse_frame_key_superblock!(src: roslice base.u8, workbuf: slice base.u8,
+        plan: slice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+    var metadata_end : base.u64
+    var cols : base.u32
+    var x : base.u32
+    var y : base.u32
+    var sb_log2 : base.u32[..= 5]
+    var work : slice base.u8
+
+    if (not this.tile_jobs.key_wavefront) or this.tile_jobs.key_sealed or
+            (args.src.length() <> this.tile_jobs.src_len) or (args.workbuf.length() <> this.tile_jobs.work_len) or
+            (args.plan.length() < this.frame_key_row_plan_len()) {
+        return base."#bad call sequence"
+    }
+    cols = this.frame_key_row_columns()
+    if (cols == 0) or (this.tile_jobs.key_sb_index >= (cols ~mod* this.frame_key_row_rows())) {
+        return base."#bad call sequence"
+    }
+    offset = this.copy_decoder.tile_offsets[0] as base.u64
+    end = offset + (this.copy_decoder.tile_sizes[0] as base.u64)
+    metadata_end = this.copy_decoder.color_layout.metadata_end
+    if (offset >= end) or (end > args.src.length()) or (metadata_end > args.workbuf.length()) {
+        return "#bad AV1 bitstream"
+    }
+    sb_log2 = this.key_row_sb_shift()
+    x = (this.tile_jobs.key_sb_index % cols.max(no_less_than: 1)) ~mod<< sb_log2
+    y = (this.tile_jobs.key_sb_index / cols.max(no_less_than: 1)) ~mod<< sb_log2
+    if (x >= this.copy_decoder.tile.cols) or (y >= this.copy_decoder.tile.rows) {
+        return "#bad AV1 bitstream"
+    }
+    work = args.workbuf[.. metadata_end]
+    this.copy_decoder.tile.key_plan_used = 0
+    status = this.copy_decoder.tile.decode_tile_superblock!(src: args.src[offset .. end], work: work, metadata: work,
+            x: x & 1023, y: y.min(no_more_than: 4095), sb_log2: sb_log2, references: args.src[.. 0],
+            projected: args.src[.. 0], motion: args.workbuf[.. 0], scratch: args.plan)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_sb_index ~sat+= 1
+    return ok
+}
+
+pub func frame_prefix.frame_key_superblock_plan_used() base.u64 {
+    return this.copy_decoder.tile.key_plan_used
+}
+
+// The host publishes the predecessor pixel writes before calling a worker.
+pub func frame_prefix.reconstruct_frame_key_superblock!(workbuf: slice base.u8, plan: roslice base.u8,
+        column: base.u32, row: base.u32) base.status {
+    var picture_size : base.u64
+    var status : base.status
+    if (not this.tile_jobs.key_wavefront) or (args.column >= this.frame_key_row_columns()) or
+            (args.row >= this.frame_key_row_rows()) or (args.plan.length() == 0) or
+            (args.plan.length() > this.frame_key_row_plan_len()) or
+            (args.workbuf.length() <> this.tile_jobs.work_len) {
+        return base."#bad argument"
+    }
+    picture_size = this.copy_decoder.color_layout.picture_size
+    if picture_size > args.workbuf.length() {
+        return "#short AV1 work buffer"
+    }
+    status = this.copy_decoder.tile.replay_key_superblock!(work: args.workbuf[.. picture_size],
+            src: args.plan, column: args.column, row: args.row)
+    return status
+}
+
+pub func frame_prefix.seal_frame_key_rows!(src: roslice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+
+    if (not this.tile_jobs.key_wavefront) or this.tile_jobs.key_sealed or
+            (this.tile_jobs.key_sb_index <> (this.frame_key_row_columns() ~mod* this.frame_key_row_rows())) or
+            (args.src.length() <> this.tile_jobs.src_len) {
+        return base."#bad call sequence"
+    }
+    offset = this.copy_decoder.tile_offsets[0] as base.u64
+    end = offset + (this.copy_decoder.tile_sizes[0] as base.u64)
+    if (offset >= end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.copy_decoder.tile.finish_tile_decode!(src: args.src[offset .. end])
+    if not status.is_ok() {
+        return status
+    }
+    status = this.copy_decoder.finish_color_tile_entropy!(index: 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_sealed = true
+    return ok
+}
+
+// The caller joins every worker and supplies its total of successful jobs.
+pub func frame_prefix.commit_frame_key_rows!(completed: base.u32) base.status {
+    if (not this.tile_jobs.key_wavefront) or (not this.tile_jobs.key_sealed) or
+            (args.completed <> this.tile_jobs.key_sb_index) or (this.tile_jobs.complete <> 0) {
+        return base."#bad call sequence"
+    }
+    this.tile_jobs.complete = 1
+    return ok
+}
+
+// Four little-endian words carry transform geometry and coefficient flags,
+// coding-block geometry, directional modes, and filter/transform/CfL data.
+// Both MI positions take 10 bits for X and 12 bits for Y (up to 4095).
+// The horizontal ADST flag uses bit 26 of the modes word.
+// A varied transform appends its capped coefficient grid. A DC fast path
+// appends only the DC coefficient, and a zero transform has no payload.
+pri func tile_decoder.record_key_transform!(dst: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], tx_w: base.u32[..= 4], tx_h: base.u32[..= 4],
+        plane: base.u32[..= 2], tx_type: base.u32, nonzero: base.bool, varied: base.bool,
+        horizontal_adst: base.bool) base.status {
+    var geometry : base.u32
+    var block : base.u32
+    var modes : base.u32
+    var filter : base.u32
+    var coeffs : base.u32[..= 1024]
+    var i : base.u32[..= 1024]
+    var pos : base.u64
+    var word : base.u32
+    var biased : base.i64
+    var dst : slice base.u8
+
+    geometry = args.x | (args.y << 10) | (args.tx_w << 22) | (args.tx_h << 25) | (args.plane << 28)
+    if args.nonzero {
+        coeffs = 1
+        geometry |= 1 << 30
+        if args.varied {
+            coeffs = (16 as base.u32) << (args.tx_w.min(no_more_than: 3) + args.tx_h.min(no_more_than: 3))
+            geometry |= 1 << 31
+        }
+    }
+    block = this.lossy.block_x | (this.lossy.block_y << 10) | (this.lossy.block_w << 22) |
+            (this.lossy.block_h << 25) | (this.lossy.block_partition << 28)
+    modes = (this.lossy.y_mode & 15) | ((this.lossy.uv_mode & 15) << 4) |
+            (this.lossy.y_angle << 8) | (this.lossy.uv_angle << 16)
+    if args.horizontal_adst {
+        modes |= 1 << 26
+    }
+    if this.lossy.y_edge_smooth {
+        modes |= 1 << 24
+    }
+    if this.lossy.uv_edge_smooth {
+        modes |= 1 << 25
+    }
+    filter = this.lossy.filter_mode | ((args.tx_type & 15) << 3) |
+            (((this.lossy.cfl_cdfs.alpha_u + (16 as base.i32)) as base.u32) << 7) |
+            (((this.lossy.cfl_cdfs.alpha_v + (16 as base.i32)) as base.u32) << 13)
+    if this.lossy.lossless {
+        filter |= 1 << 19
+    }
+    pos = this.key_plan_used
+    if pos > args.dst.length() {
+        return "#bad AV1 bitstream"
+    }
+    dst = args.dst[pos ..]
+    if dst.length() < 16 {
+        return "#bad AV1 bitstream"
+    }
+    dst[.. 4].poke_u32le!(a: geometry)
+    dst[4 .. 8].poke_u32le!(a: block)
+    dst[8 .. 12].poke_u32le!(a: modes)
+    dst[12 .. 16].poke_u32le!(a: filter)
+    dst = dst[16 ..]
+    while (i < 1024) and (i < coeffs) {
+        if dst.length() < 4 {
+            return "#bad AV1 bitstream"
+        }
+        // Dequantization clips even 10-bit coefficients to this range.
+        biased = (this.lossy.dequantized[i] as base.i64) + 131072
+        if (biased < 0) or (biased > 262143) {
+            return "#bad AV1 bitstream"
+        }
+        word = biased as base.u32
+        dst[.. 4].poke_u32le!(a: word)
+        dst = dst[4 ..]
+        i += 1
+    }
+    this.key_plan_used = args.dst.length() ~sat- dst.length()
+    return ok
+}
+
+pri func tile_decoder.replay_key_superblock!(work: slice base.u8, src: roslice base.u8,
+        column: base.u32, row: base.u32) base.status {
+    var geometry : base.u32
+    var block : base.u32
+    var previous_block : base.u32
+    var modes : base.u32
+    var filter : base.u32
+    var x : base.u32[..= 1023]
+    var y : base.u32[..= 4095]
+    var tx_w : base.u32[..= 4]
+    var tx_h : base.u32[..= 4]
+    var plane : base.u32[..= 2]
+    var w : base.u32[..= 16]
+    var h : base.u32[..= 16]
+    var cols : base.u32[..= 1024]
+    var rows : base.u32[..= 4096]
+    var sub : base.u32[..= 1]
+    var sb_side : base.u32[..= 32]
+    var sb_x : base.u32
+    var sb_y : base.u32
+    var coeffs : base.u32[..= 1024]
+    var i : base.u32[..= 1024]
+    var word : base.u32
+    var src : roslice base.u8
+    var varied : base.bool
+    var dc : base.i32
+    var status : base.status
+
+    previous_block = 0xFFFF_FFFF
+    this.lossy.cfl_crop_width = 0
+    this.lossy.cfl_crop_height = 0
+    sb_side = (1 as base.u32) << this.lossy.sb_log2
+    src = args.src
+    while src.length() <> 0 {
+        if src.length() < 16 {
+            return "#bad AV1 bitstream"
+        }
+        geometry = src.peek_u32le()
+        block = src[4 .. 8].peek_u32le()
+        modes = src[8 .. 12].peek_u32le()
+        filter = src[12 .. 16].peek_u32le()
+        src = src[16 ..]
+        if (((geometry >> 22) & 7) > 4) or (((geometry >> 25) & 7) > 4) or
+                (((geometry >> 28) & 3) > 2) or (((block >> 22) & 7) > 5) or
+                (((block >> 25) & 7) > 5) or (((block >> 28) & 15) > 9) or
+                (((modes >> 8) & 255) > 212) or (((modes >> 16) & 255) > 212) or
+                ((filter & 7) > 5) or (((filter >> 7) & 63) > 32) or (((filter >> 13) & 63) > 32) {
+            return "#bad AV1 bitstream"
+        }
+        x = geometry & 1023
+        y = (geometry >> 10) & 4095
+        word = (geometry >> 22) & 7
+        tx_w = word.min(no_more_than: 4)
+        word = (geometry >> 25) & 7
+        tx_h = word.min(no_more_than: 4)
+        word = (geometry >> 28) & 3
+        plane = word.min(no_more_than: 2)
+        w = (1 as base.u32) << tx_w
+        h = (1 as base.u32) << tx_h
+        sub = 0
+        if plane <> 0 {
+            sub = 1
+        }
+        sb_x = (args.column ~mod* sb_side) >> sub
+        sb_y = (args.row ~mod* sb_side) >> sub
+        if (x < sb_x) or (y < sb_y) or ((x + w) > (sb_x ~sat+ (sb_side >> sub))) or
+                ((y + h) > (sb_y ~sat+ (sb_side >> sub))) {
+            return "#bad AV1 bitstream"
+        }
+        if block <> previous_block {
+            this.lossy.block_x = block & 1023
+            this.lossy.block_y = (block >> 10) & 4095
+            word = (block >> 22) & 7
+            this.lossy.block_w = word.min(no_more_than: 5)
+            word = (block >> 25) & 7
+            this.lossy.block_h = word.min(no_more_than: 5)
+            word = (block >> 28) & 15
+            this.lossy.block_partition = word.min(no_more_than: 9)
+            this.lossy.y_mode = modes & 15
+            this.lossy.uv_mode = (modes >> 4) & 15
+            word = (modes >> 8) & 255
+            this.lossy.y_angle = word.min(no_more_than: 212)
+            word = (modes >> 16) & 255
+            this.lossy.uv_angle = word.min(no_more_than: 212)
+            this.lossy.y_edge_smooth = (modes & (1 << 24)) <> 0
+            this.lossy.uv_edge_smooth = (modes & (1 << 25)) <> 0
+            word = filter & 7
+            this.lossy.filter_mode = word.min(no_more_than: 5)
+            word = (filter >> 7) & 63
+            this.lossy.cfl_cdfs.alpha_u = (word.min(no_more_than: 32) as base.i32) - (16 as base.i32)
+            word = (filter >> 13) & 63
+            this.lossy.cfl_cdfs.alpha_v = (word.min(no_more_than: 32) as base.i32) - (16 as base.i32)
+            this.begin_color_cfl_crop!()
+            previous_block = block
+        }
+        varied = (geometry & (1 << 31)) <> 0
+        dc = 0
+        if (geometry & (1 << 30)) <> 0 {
+            coeffs = 1
+            if varied {
+                coeffs = (16 as base.u32) << (tx_w.min(no_more_than: 3) + tx_h.min(no_more_than: 3))
+            }
+            i = 0
+            while (i < 1024) and (i < coeffs) {
+                if src.length() < 4 {
+                    return "#bad AV1 bitstream"
+                }
+                word = src.peek_u32le() & 262143
+                this.lossy.dequantized[i] = (word as base.i32) - (131072 as base.i32)
+                src = src[4 ..]
+                i += 1
+            }
+            if (filter & (1 << 19)) <> 0 {
+                if not varied {
+                    return "#bad AV1 bitstream"
+                }
+                status = this.lossy.transform_lossless!(tx_w: tx_w, tx_h: tx_h)
+                if not status.is_ok() {
+                    return status
+                }
+            } else if varied {
+                status = this.lossy.inverse.transform_depth!(bit_depth: this.lossy.bit_depth(),
+                        tx_type: (filter >> 3) & 15, log2_width: tx_w + 2, log2_height: tx_h + 2,
+                        coeffs: this.lossy.dequantized[..] as ptr array[1024] base.i32,
+                        residual: this.lossy.residual[..] as ptr array[4096] base.i32)
+                if not status.is_ok() {
+                    return status
+                }
+            } else {
+                this.lossy.dc_coefficient = this.lossy.dequantized[0]
+                dc = this.lossy.inverse_dc.residual(coefficient: this.lossy.dc_coefficient,
+                        log2_width: tx_w + 2, log2_height: tx_h + 2)
+            }
+        } else if varied {
+            return "#bad AV1 bitstream"
+        }
+        cols = this.cols >> sub
+        rows = this.rows >> sub
+        status = this.reconstruct_color_dc!(work: args.work, x: x, y: y, w: w, h: h,
+                cols: cols, rows: rows, plane: plane, residual: dc,
+                horizontal_adst: (modes & (1 << 26)) <> 0, varied_residual: varied)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}

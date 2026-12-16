@@ -1,0 +1,447 @@
+// Pack two signed filter coefficients for a multiply-add. The byte format is
+// used only with a nonzero phase, where all coefficients fit in [-24, 126].
+pri func inter_predictor.filter_pair(kernel: base.u32[..= 5], phase: base.u32[..= 15],
+        tap: base.u32[..= 6], bytes: base.bool) base.u32 {
+    var a : base.u32
+    var b : base.u32
+
+    a = this.signed_bits(value: INTER_FILTER[args.kernel][args.phase][args.tap])
+    b = this.signed_bits(value: INTER_FILTER[args.kernel][args.phase][args.tap + 1])
+    if args.bytes {
+        return ((a & 255) | ((b & 255) << 8)) * 0x1_0001
+    }
+    return (a & 0xFFFF) | ((b & 0xFFFF) << 16)
+}
+
+// Every coefficient is even. Logical shifts of the two's-complement
+// representation preserve the low byte of each signed half.
+pri func inter_predictor.filter_half_pair(kernel: base.u32[..= 5], phase: base.u32[..= 15],
+        tap: base.u32[..= 6]) base.u32 {
+    var a : base.u32
+    var b : base.u32
+
+    a = this.signed_bits(value: INTER_FILTER[args.kernel][args.phase][args.tap]) >> 1
+    b = this.signed_bits(value: INTER_FILTER[args.kernel][args.phase][args.tap + 1]) >> 1
+    return ((a & 255) | ((b & 255) << 8)) * 0x1_0001
+}
+
+// Process eight columns at a time. Each horizontal result is a vector of
+// signed Q4 (8/10 bit) or Q2 (12 bit) samples. Keep only the previous seven rows for the vertical pass,
+// and skip that pass entirely when the vertical phase is zero.
+pri func inter_predictor.convolve_stripes_x86_sse42!(src: roslice base.u8, src_stride: base.u32,
+        max_x: base.u32[..= 65535], max_y: base.u32[..= 65535],
+        start_x: base.i64[-0x0800_0000 ..= 0x07FF_FFFF],
+        start_y: base.i64[-0x0800_0003 ..= 0x07FF_FFFF],
+        dst: slice base.u8, dst_stride: base.u32, columns: base.u32[..= 128],
+        rows: base.u32[..= 135], kernel_x: base.u32[..= 5], kernel_y: base.u32[..= 5],
+        phase_x: base.u32[..= 15], phase_y: base.u32[..= 15],
+        sample_shift: base.u32[..= 1], compound_bias: base.u32[..= 24576], twelve: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var wx0 : base.x86_m128i
+    var wx1 : base.x86_m128i
+    var wx2 : base.x86_m128i
+    var wx3 : base.x86_m128i
+    var wy0 : base.x86_m128i
+    var wy1 : base.x86_m128i
+    var wy2 : base.x86_m128i
+    var wy3 : base.x86_m128i
+    var gather0 : base.x86_m128i
+    var gather1 : base.x86_m128i
+    var gather2 : base.x86_m128i
+    var gather3 : base.x86_m128i
+    var pack : base.x86_m128i
+    var mask : base.x86_m128i
+    var round : base.x86_m128i
+    var zero : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var r7 : base.x86_m128i
+    var result : base.x86_m128i
+    var x : base.i64[-0x0800_0003 ..= 0x07FF_FFFF]
+    var column : base.u32[..= 135]
+    var row : base.u32[..= 135]
+    var y : base.u32[..= 65535]
+    var start : base.i64[-0x0800_0003 ..= 0x0800_007E]
+    var edge : base.bool
+    var delta : base.i64[-0x0801_0002 ..= 0x0800_007E]
+    var adjust : base.u8
+    var m0 : base.x86_m128i
+    var m1 : base.x86_m128i
+    var m2 : base.x86_m128i
+    var m3 : base.x86_m128i
+    var pad : array[32] base.u8
+    var sx : base.u64[..= 65535]
+    var pos : base.u64
+    var dst_pos : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var byte_input : base.bool
+    var word_output : base.bool
+    var half_stripe : base.bool
+    var stripe_bytes : base.u32[..= 256]
+
+    // Each stripe loads up to sixteen contiguous samples, even at the
+    // left and right edges. Narrower reference planes use the scalar path.
+    if args.max_x < 15 {
+        return false
+    }
+    x = args.start_x
+    if args.phase_x <> 0 {
+        x -= 3
+    }
+    byte_input = args.sample_shift == 0
+    word_output = (not byte_input) or (args.compound_bias <> 0)
+    zero = util.make_m128i_zeroes()
+    mask = util.make_m128i_repeat_u16(a: 1023)
+    if args.twelve {
+        mask = util.make_m128i_repeat_u16(a: 4095)
+    }
+    // A single interior stripe needs no coordinate clamping. Omit
+    // the two zero outer taps as in convolve_wide_x86_avx2.
+    if byte_input and (args.columns <= 8) and (args.phase_x <> 0) and (args.phase_y <> 0) and
+            (args.kernel_x <> 2) and (args.kernel_y <> 2) and
+            (x >= 0) and ((x + 15) <= (args.max_x as base.i64)) and (args.start_y >= 0) and
+            ((args.start_y + (args.rows as base.i64)) <= ((args.max_y as base.i64) + 1)) {
+        stripe_bytes = args.columns
+        if word_output {
+            stripe_bytes = args.columns * 2
+        }
+        wx0 = util.make_m128i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 1))
+        wx1 = util.make_m128i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 3))
+        wx2 = util.make_m128i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 5))
+        wy0 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 1, bytes: false))
+        wy1 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 3, bytes: false))
+        wy2 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 5, bytes: false))
+        gather0 = util.make_m128i_multiple_u64(a00: 0x0504_0403_0302_0201, a01: 0x0908_0807_0706_0605)
+        gather1 = gather0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 2))
+        gather2 = gather0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+        pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+        round = util.make_m128i_repeat_u32(a: 1024)
+        if word_output {
+            round = util.make_m128i_repeat_u32(a: (args.compound_bias << 7) + 64)
+        }
+        pos = (((args.start_y + 1) as base.u64) * (args.src_stride as base.u64)) + (x as base.u64)
+        row = 1
+        while (row < 134) and ((row + 1) < args.rows) {
+            if pos > args.src.length() {
+                return false
+            }
+            src = args.src[pos ..]
+            pos ~sat+= args.src_stride as base.u64
+            if src.length() < 16 {
+                return false
+            }
+            a = util.make_m128i_slice128(a: src)
+            b = a._mm_shuffle_epi8(b: gather1)._mm_maddubs_epi16(b: wx1)
+            c = a._mm_shuffle_epi8(b: gather2)._mm_maddubs_epi16(b: wx2)
+            a = a._mm_shuffle_epi8(b: gather0)._mm_maddubs_epi16(b: wx0)
+            a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 8194)))
+            // The unsigned shift removes the 2-bit rounding factor.
+            // Undo the temporary 8192 bias after dividing by four.
+            r5 = a._mm_srli_epi16(imm8: 2)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 2048))
+            if row >= 6 {
+                a = r0._mm_unpacklo_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                b = r2._mm_unpacklo_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                c = r4._mm_unpacklo_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                lo = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: round))
+                a = r0._mm_unpackhi_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                b = r2._mm_unpackhi_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                c = r4._mm_unpackhi_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                hi = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: round))
+                if word_output {
+                    lo = lo._mm_srli_epi32(imm8: 7)
+                    hi = hi._mm_srli_epi32(imm8: 7)
+                } else {
+                    lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                    hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                }
+                result = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+                if dst_pos > args.dst.length() {
+                    return false
+                }
+                dst = args.dst[dst_pos ..]
+                dst_pos ~sat+= args.dst_stride as base.u64
+                if not word_output {
+                    result = result._mm_packus_epi16(b: result)
+                }
+                if (stripe_bytes == 2) and (dst.length() >= 2) {
+                    dst.poke_u16le!(a: (result.truncate_u32() & 65535) as base.u16)
+                } else if (stripe_bytes == 4) and (dst.length() >= 4) {
+                    dst.poke_u32le!(a: result.truncate_u32())
+                } else if (stripe_bytes == 8) and (dst.length() >= 8) {
+                    result.store_slice64!(a: dst)
+                } else if dst.length() >= 16 {
+                    result.store_slice128!(a: dst)
+                } else {
+                    return false
+                }
+            }
+            r0 = r1
+            r1 = r2
+            r2 = r3
+            r3 = r4
+            r4 = r5
+            row += 1
+        }
+        return true
+    }
+
+    if args.phase_x <> 0 {
+        wx0 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 0, bytes: byte_input))
+        wx1 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 2, bytes: byte_input))
+        wx2 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 4, bytes: byte_input))
+        wx3 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 6, bytes: byte_input))
+        // Share one horizontal shift of five for both word depths.
+        // At ten bits scale coefficients by four once per block so
+        // (4*S + 16) >> 5 == (S + 4) >> 3, including negative sums.
+        if (not byte_input) and (not args.twelve) {
+            wx0 = wx0._mm_slli_epi16(imm8: 2)
+            wx1 = wx1._mm_slli_epi16(imm8: 2)
+            wx2 = wx2._mm_slli_epi16(imm8: 2)
+            wx3 = wx3._mm_slli_epi16(imm8: 2)
+        }
+        gather0 = util.make_m128i_multiple_u64(a00: 0x0403_0302_0201_0100, a01: 0x0807_0706_0605_0504)
+        gather1 = gather0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 2))
+        gather2 = gather0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+        gather3 = gather0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 6))
+    }
+    if args.phase_y <> 0 {
+        wy0 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 0, bytes: false))
+        wy1 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 2, bytes: false))
+        wy2 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 4, bytes: false))
+        wy3 = util.make_m128i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 6, bytes: false))
+        pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+        round = util.make_m128i_repeat_u32(a: 1024)
+        if args.compound_bias <> 0 {
+            round = util.make_m128i_repeat_u32(a: (args.compound_bias << 7) + 64)
+        } else if args.twelve {
+            // Conversely, single-reference twelve-bit prediction requires
+            // nine vertical bits. Scale its coefficients for the shared
+            // eleven-bit shift. Compound always uses seven bits.
+            wy0 = wy0._mm_slli_epi16(imm8: 2)
+            wy1 = wy1._mm_slli_epi16(imm8: 2)
+            wy2 = wy2._mm_slli_epi16(imm8: 2)
+            wy3 = wy3._mm_slli_epi16(imm8: 2)
+        }
+    }
+
+    while (column < 128) and (column < args.columns) {
+        start = x + (column as base.i64)
+        edge = (start < 0) or ((start + 15) > (args.max_x as base.i64))
+        sx = this.clamp_coordinate(coordinate: start, maximum: args.max_x ~sat- 15) as base.u64
+        if edge {
+            // Map the stripe to a contiguous load of sixteen valid samples.
+            // Clamp the shuffle indices once, then reuse them on every row.
+            delta = start - (sx as base.i64)
+            if delta < -15 {
+                adjust = 256 - 15
+            } else if delta > 15 {
+                adjust = 15
+            } else {
+                adjust = (((delta + 256) as base.u32) & 255) as base.u8
+            }
+            a = util.make_m128i_multiple_u64(a00: 0x0706_0504_0302_0100, a01: 0x0F0E_0D0C_0B0A_0908)
+            a = a._mm_add_epi8(b: util.make_m128i_repeat_u8(a: adjust))
+            m0 = a._mm_max_epi8(b: zero)._mm_min_epi8(b: util.make_m128i_repeat_u8(a: 15))
+            if not byte_input {
+                // Expand word indices into pairs of byte indices. For the
+                // low source vector add 112 to zero out indices >= 16 via
+                // PSHUFB's high bit. For the upper vector subtract 16.
+                a = m0._mm_add_epi8(b: m0)
+                b = a._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 1))
+                c = a._mm_unpacklo_epi8(b: b)
+                d = a._mm_unpackhi_epi8(b: b)
+                m0 = c._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 112))
+                m1 = c._mm_sub_epi8(b: util.make_m128i_repeat_u8(a: 16))
+                m2 = d._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 112))
+                m3 = d._mm_sub_epi8(b: util.make_m128i_repeat_u8(a: 16))
+            }
+        }
+        half_stripe = (args.columns ~sat- column) < 8
+        dst_pos = column as base.u64
+        if word_output {
+            dst_pos = (column * 2) as base.u64
+        }
+        row = 0
+        while (row < 135) and (row < args.rows),
+                inv column < 128, {
+            y = this.clamp_coordinate(coordinate: args.start_y + (row as base.i64), maximum: args.max_y)
+            pos = ((y as base.u64) * (args.src_stride as base.u64)) + (sx << args.sample_shift)
+            if pos > args.src.length() {
+                return false
+            }
+            src = args.src[pos ..]
+            if src.length() < 16 {
+                return false
+            }
+            a = util.make_m128i_slice128(a: src)
+            if edge {
+                if byte_input {
+                    a = a._mm_shuffle_epi8(b: m0)
+                } else {
+                    if src.length() < 32 {
+                        return false
+                    }
+                    b = util.make_m128i_slice128(a: src[16 .. 32])
+                    c = a._mm_shuffle_epi8(b: m0)._mm_or_si128(b: b._mm_shuffle_epi8(b: m1))
+                    d = a._mm_shuffle_epi8(b: m2)._mm_or_si128(b: b._mm_shuffle_epi8(b: m3))
+                    c.store_slice128!(a: pad[.. 16])
+                    d.store_slice128!(a: pad[16 .. 32])
+                    src = pad[..]
+                    a = c
+                }
+            }
+            if args.phase_x == 0 {
+                if byte_input {
+                    a = a._mm_unpacklo_epi8(b: zero)
+                } else {
+                    a = a._mm_and_si128(b: mask)
+                }
+                if args.twelve {
+                    r7 = a._mm_slli_epi16(imm8: 2)
+                } else {
+                    r7 = a._mm_slli_epi16(imm8: 4)
+                }
+            } else if byte_input {
+                // In each tap pair the sum of positive weights is <= 126,
+                // so no signed pair saturates. For the entire phase, adding
+                // 16384 + 4 gives [2108, 63308]. Modular word sums are exact.
+                b = a._mm_shuffle_epi8(b: gather1)._mm_maddubs_epi16(b: wx1)
+                c = a._mm_shuffle_epi8(b: gather2)._mm_maddubs_epi16(b: wx2)
+                d = a._mm_shuffle_epi8(b: gather3)._mm_maddubs_epi16(b: wx3)
+                a = a._mm_shuffle_epi8(b: gather0)._mm_maddubs_epi16(b: wx0)
+                a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                a = a._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 16388))
+                r7 = a._mm_srli_epi16(imm8: 3)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 2048))
+            } else {
+                // Four even and four odd positions. The rounded results
+                // fit i16 in [-7166, 23546], so take bits [5,21) of each
+                // signed 32-bit sum after adding 16 for rounding.
+                if src.length() < 30 {
+                    return false
+                }
+                a = a._mm_and_si128(b: mask)._mm_madd_epi16(b: wx0)
+                b = util.make_m128i_slice128(a: src[4 .. 20])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx1)
+                c = util.make_m128i_slice128(a: src[8 .. 24])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx2)
+                d = util.make_m128i_slice128(a: src[12 .. 28])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx3)
+                lo = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))
+                a = util.make_m128i_slice128(a: src[2 .. 18])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx0)
+                b = util.make_m128i_slice128(a: src[6 .. 22])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx1)
+                c = util.make_m128i_slice128(a: src[10 .. 26])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx2)
+                d = util.make_m128i_slice128(a: src[14 .. 30])._mm_and_si128(b: mask)._mm_madd_epi16(b: wx3)
+                hi = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))
+                lo = lo._mm_add_epi32(b: util.make_m128i_repeat_u32(a: 16))._mm_srli_epi32(imm8: 5)
+                hi = hi._mm_add_epi32(b: util.make_m128i_repeat_u32(a: 16))._mm_slli_epi32(imm8: 11)
+                r7 = lo._mm_blend_epi16(b: hi, imm8: 0xAA)
+            }
+
+            if args.phase_y == 0 {
+                if args.compound_bias <> 0 {
+                    result = r7._mm_add_epi16(b: util.make_m128i_repeat_u16(a: args.compound_bias as base.u16))
+                } else if args.twelve {
+                    a = r7._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 2))
+                    result = a._mm_max_epi16(b: zero)._mm_srli_epi16(imm8: 2)
+                } else {
+                    a = r7._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 8))
+                    result = a._mm_max_epi16(b: zero)._mm_srli_epi16(imm8: 4)
+                }
+            } else {
+                // Both predictions use signed fixed-point samples without
+                // horizontal clipping. The vertical dot products fit i32.
+                // For compound output the rounding constant includes the
+                // bias, making the result nonnegative before shifting.
+                if row >= 7 {
+                    a = r0._mm_unpacklo_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                    b = r2._mm_unpacklo_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                    c = r4._mm_unpacklo_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                    d = r6._mm_unpacklo_epi16(b: r7)._mm_madd_epi16(b: wy3)
+                    lo = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))._mm_add_epi32(b: round)
+                    a = r0._mm_unpackhi_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                    b = r2._mm_unpackhi_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                    c = r4._mm_unpackhi_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                    d = r6._mm_unpackhi_epi16(b: r7)._mm_madd_epi16(b: wy3)
+                    hi = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))._mm_add_epi32(b: round)
+                    if args.compound_bias <> 0 {
+                        lo = lo._mm_srli_epi32(imm8: 7)
+                        hi = hi._mm_srli_epi32(imm8: 7)
+                    } else {
+                        lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                        hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                    }
+                    result = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = r7
+                if row < 7 {
+                    row += 1
+                    continue
+                }
+            }
+            if dst_pos > args.dst.length() {
+                return false
+            }
+            dst = args.dst[dst_pos ..]
+            if word_output {
+                if args.compound_bias == 0 {
+                    result = result._mm_min_epu16(b: mask)
+                }
+                if (args.columns == 2) and (dst.length() >= 4) {
+                    dst.poke_u32le!(a: result.truncate_u32())
+                } else if half_stripe and (dst.length() >= 8) {
+                    result.store_slice64!(a: dst)
+                } else if dst.length() >= 16 {
+                    result.store_slice128!(a: dst)
+                } else {
+                    return false
+                }
+            } else {
+                result = result._mm_packus_epi16(b: result)
+                if (args.columns == 2) and (dst.length() >= 2) {
+                    dst.poke_u16le!(a: (result.truncate_u32() & 65535) as base.u16)
+                } else if half_stripe and (dst.length() >= 4) {
+                    dst.poke_u32le!(a: result.truncate_u32())
+                } else if dst.length() >= 8 {
+                    result.store_slice64!(a: dst)
+                } else {
+                    return false
+                }
+            }
+            dst_pos ~sat+= args.dst_stride as base.u64
+            row += 1
+        }
+        column += 8
+    }
+    return true
+}

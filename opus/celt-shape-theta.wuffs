@@ -1,0 +1,247 @@
+// CELT split-angle syntax and bit-exact bit-allocation approximation.
+// RFC 6716 section 4.3.4.4 and libopus 1.6.1 celt/bands.c.
+// Copyright (c) 2007-2009 Xiph.Org Foundation and 2007-2008 CSIRO.
+// See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid CELT shape angle"
+
+pri func celt_prefix.decode_shape_angle!(src: roslice base.u8, band: base.u32[..= 20], dimensions: base.u32[2 ..= 176],
+        scale: base.u32[..= 4], blocks: base.u32[1 ..= 16], stereo: base.bool, bits: base.u32[..= 16383],
+        remaining: base.u32) base.status {
+    var qn         : base.u32[..= 256]
+    var quant      : base.u32
+    var theta      : base.u32[..= 16384]
+    var tell       : base.u32
+    var mid        : base.u32[..= 128]
+    var weight     : base.u32[..= 387]
+    var total      : base.u32
+    var point      : base.u32
+    var lo         : base.u32[..= 16897]
+    var hi         : base.u32[..= 16897]
+    var sym_low    : base.u32[..= 257]
+    var sym_hi     : base.u32[..= 257]
+    var probe      : base.u32[..= 257]
+    var bound      : base.u32[..= 16897]
+    var sine       : base.u32[..= 32767]
+    var cosine     : base.u32[..= 32767]
+    var logtan     : base.i32
+    var complement : base.u32[..= 16383]
+
+    qn = this.shape_angle_levels(band: args.band, dimensions: args.dimensions,
+            scale: args.scale, stereo: args.stereo, bits: args.bits)
+    this.shape_inversion = 0
+    tell = this.entropy.tell_frac()
+
+    if qn > 1 {
+        mid = qn >> 1
+        if args.stereo and (args.dimensions > 2) {
+            weight = 3 * (mid + 1)
+            total = weight + mid
+            point = this.entropy.symbol!(total: total)
+            if (point >= total) or (point > 514) {
+                return "#invalid CELT shape angle"
+            }
+            if point < weight {
+                quant = point / 3
+                lo = 3 * quant
+                hi = lo + 3
+            } else {
+                quant = ((point ~sat- weight) ~sat+ mid) ~sat+ 1
+                lo = point.min(no_more_than: 515)
+                hi = lo + 1
+            }
+            this.entropy.update!(src: args.src, low: lo, high: hi)
+        } else if (args.blocks > 1) or args.stereo {
+            quant = this.entropy.uint!(src: args.src, total: qn + 1)
+        } else {
+            total = (mid + 1) * (mid + 1)
+            point = this.entropy.symbol!(total: total)
+            sym_hi = qn + 1
+            // Find the triangular CDF boundary bracketing the symbol.
+            while sym_hi > (sym_low + 1) {
+                probe = (sym_low + sym_hi) >> 1
+                bound = this.triangular_low(quant: probe, qn: qn)
+                if bound <= point {
+                    sym_low = probe
+                } else {
+                    sym_hi = probe
+                }
+            }
+            quant = sym_low
+            lo = this.triangular_low(quant: sym_low, qn: qn)
+            hi = this.triangular_low(quant: sym_hi, qn: qn)
+            this.entropy.update!(src: args.src, low: lo, high: hi)
+        }
+        if (quant > qn) or (quant > 256) or (qn == 0) {
+            return "#invalid CELT shape angle"
+        }
+        quant = (quant << 14) / qn
+        if quant > 16384 {
+            return "#invalid CELT shape angle"
+        }
+        theta = quant
+    } else if args.stereo and (args.bits > 16) and (args.remaining > 16) {
+        this.shape_inversion = this.entropy.bit_logp!(src: args.src, logp: 2)
+    }
+    this.shape_theta = theta
+    this.shape_theta_cost = this.entropy.tell_frac() ~sat- tell
+
+    if theta == 0 {
+        this.shape_delta = -16384
+    } else if theta == 16384 {
+        this.shape_delta = 16384
+    } else {
+        if theta >= 16384 {
+            return "#invalid CELT shape angle"
+        }
+        cosine = this.shape_cos(angle: theta)
+        complement = 16384 - theta
+        sine = this.shape_cos(angle: complement)
+        logtan = this.shape_log_tan(sine: sine, cosine: cosine)
+        this.shape_delta = this.shape_frac_mul(a: ((args.dimensions - 1) << 7) as base.i32,
+                b: this.shape_clamp_i16(value: logtan))
+    }
+    if this.entropy.failed() <> 0 {
+        return "#invalid CELT shape angle"
+    }
+    return ok
+}
+
+pri func celt_prefix.shape_angle_levels(band: base.u32[..= 20], dimensions: base.u32[2 ..= 176],
+        scale: base.u32[..= 4], stereo: base.bool, bits: base.u32[..= 16383]) base.u32[1 ..= 256] {
+    var dof       : base.u32[..= 351]
+    var pulse_cap : base.u32[..= 60]
+    var threshold : base.u32[..= 16]
+    var shares    : base.u32
+    var budget    : base.u32[..= 64]
+    var power     : base.u32[..= 14]
+    var qn        : base.u32
+
+    if args.stereo and (args.band >= this.alloc_intensity) {
+        return 1
+    }
+    dof = (2 * args.dimensions) - 1
+    threshold = 4
+    if args.stereo and (args.dimensions == 2) {
+        dof = 2
+        threshold = 16
+    }
+    pulse_cap = ((CELT_LOG_WIDTH[args.band] as base.u32) + (args.scale << 3)) ~sat- 8
+    shares = (args.bits + (dof * (pulse_cap >> 1))) ~sat- (dof * threshold)
+    if dof == 0 {
+        return 1
+    }
+    shares /= dof
+    shares = shares.min(no_more_than: args.bits ~sat- (pulse_cap + 32))
+    budget = shares.min(no_more_than: 64)
+    if budget < 4 {
+        return 1
+    }
+    power = 14 - (budget >> 3)
+    qn = ((CELT_THETA_EXP2[budget & 7] as base.u32) >> power) + 1
+    qn &= 0xFFFF_FFFE
+    if qn == 0 {
+        return 1
+    }
+    return qn.min(no_more_than: 256)
+}
+
+pri func celt_prefix.triangular_low(quant: base.u32[..= 257], qn: base.u32[..= 256]) base.u32[..= 16897] {
+    var mid   : base.u32[..= 129]
+    var tail  : base.u32[..= 257]
+    var value : base.u32
+
+    mid = 1 + (args.qn >> 1)
+    if args.quant < mid {
+        value = (args.quant * (args.quant + 1)) >> 1
+    } else {
+        tail = (args.qn + 1) ~sat- args.quant
+        value = (mid * mid) ~sat- ((tail * (tail + 1)) >> 1)
+    }
+    return value.min(no_more_than: 16897)
+}
+
+// Round toward negative infinity independently of the host signed-shift rule.
+pri func celt_prefix.shape_floor_shift(value: base.i32[-1074_000000 ..= 1074_000000],
+        shift: base.u32[..= 16]) base.i32[-1074_065535 ..= 1074_065535] {
+    var magnitude : base.u32[..= 1074_000000]
+    var bias      : base.u32[..= 65535]
+    var quotient  : base.u32[..= 1074_065535]
+
+    if args.value <= -1 {
+        magnitude = (-args.value) as base.u32
+        bias = ((1 as base.u32) << args.shift) - 1
+        quotient = (magnitude + bias) >> args.shift
+        return -(quotient as base.i32)
+    }
+    return ((args.value as base.u32) >> args.shift) as base.i32
+}
+
+pri func celt_prefix.shape_frac_mul(a: base.i32[-32768 ..= 32767], b: base.i32[-32768 ..= 32767]) base.i32[-32768 ..= 32768] {
+    var rounded  : base.i32
+    var positive : base.u32
+
+    rounded = this.shape_floor_shift(value: (args.a * args.b) + (16384 as base.i32), shift: 15)
+    if rounded <= -1 {
+        if rounded < -32768 {
+            return -32768
+        }
+        return rounded
+    }
+    positive = rounded as base.u32
+    return positive.min(no_more_than: 32768) as base.i32
+}
+
+pri func celt_prefix.shape_clamp_i16(value: base.i32) base.i32[-32768 ..= 32767] {
+    var positive : base.u32
+
+    if args.value <= -1 {
+        if args.value < -32768 {
+            return -32768
+        }
+        return args.value
+    }
+    positive = args.value as base.u32
+    return positive.min(no_more_than: 32767) as base.i32
+}
+
+pri func celt_prefix.shape_cos(angle: base.u32[..= 16383]) base.u32[..= 32767] {
+    var x2       : base.i32[0 ..= 32767]
+    var term     : base.i32[-32768 ..= 32767]
+    var value    : base.i32
+    var positive : base.u32
+
+    x2 = (((args.angle * args.angle) + 4096) >> 13) as base.i32
+    term = this.shape_clamp_i16(value: (8277 as base.i32) + this.shape_frac_mul(a: -626, b: x2))
+    term = this.shape_clamp_i16(value: this.shape_frac_mul(a: x2, b: term) - (7651 as base.i32))
+    value = ((32768 as base.i32) - x2) + this.shape_frac_mul(a: x2, b: term)
+    if value <= -1 {
+        return 0
+    }
+    positive = value as base.u32
+    return positive.min(no_more_than: 32767)
+}
+
+pri func celt_prefix.shape_log_tan(sine: base.u32[..= 32767], cosine: base.u32[..= 32767]) base.i32 {
+    var left_log  : base.u32[..= 32]
+    var right_log : base.u32[..= 32]
+    var left      : base.u32
+    var right     : base.u32
+    var term1     : base.i32[-32768 ..= 32767]
+    var term2     : base.i32[-32768 ..= 32767]
+    var approx1   : base.i32
+    var approx2   : base.i32
+
+    left_log = this.entropy.bit_length(x: args.sine)
+    right_log = this.entropy.bit_length(x: args.cosine)
+    left = args.sine ~mod<< (15 ~sat- left_log)
+    right = args.cosine ~mod<< (15 ~sat- right_log)
+    if (left > 32767) or (right > 32767) {
+        return 0
+    }
+    term1 = this.shape_clamp_i16(value: this.shape_frac_mul(a: left as base.i32, b: -2597) + (7932 as base.i32))
+    term2 = this.shape_clamp_i16(value: this.shape_frac_mul(a: right as base.i32, b: -2597) + (7932 as base.i32))
+    approx1 = this.shape_frac_mul(a: left as base.i32, b: term1)
+    approx2 = this.shape_frac_mul(a: right as base.i32, b: term2)
+    return (((left_log as base.i32) - (right_log as base.i32)) * (2048 as base.i32)) + (approx1 - approx2)
+}

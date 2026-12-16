@@ -1,0 +1,414 @@
+// Frame postfilters follow the tile join. Deblocking runs in place before
+// any band reads the picture. Between the prepare and commit barriers the
+// receiver is immutable. Workers may share it or pass separate clones.
+// Every band has local filter state and writes only its assigned pixels.
+
+pri const FRAME_POSTFILTER_DEBLOCK : base.u32 = 0
+pri const FRAME_POSTFILTER_CDEF : base.u32 = 1
+pri const FRAME_POSTFILTER_RESTORATION : base.u32 = 2
+pri const FRAME_POSTFILTER_DEBLOCK_BAND : base.u32 = 3
+
+// The in-place pass can be scheduled in two directions. A band has at
+// least one 128-column or 64-row group, except at the cropped edge.
+// Small pictures keep the serial prepare_frame_cdef path.
+pub func frame_prefix.frame_deblock_band_count() base.u32 {
+    var bands : base.u32
+    if (not this.tile_jobs.prepared) or
+            ((this.frame.loop_filter_levels & 4095) == 0) {
+        return 0
+    }
+    bands = (this.frame.width + 127) >> 7
+    return bands.min(no_more_than: (this.frame.height + 63) >> 6)
+}
+
+// The owner checks the immutable grids before workers touch any pixels.
+// Keep CDEF and publication blocked until both directions have joined.
+// As with CDEF, the caller assigns each band exactly once per direction,
+// joins all jobs before committing on every receiver, and supplies the
+// same workspace throughout. All lanes share
+// the owner's checked levels and flags. No caller may change a grid or
+// access a band's pixels while the pool owns the frame.
+pub func frame_prefix.prepare_frame_deblock!(workbuf: slice base.u8) base.status {
+    var status : base.status
+    status = this.prepare_frame_deblock_to_cell!(workbuf: args.workbuf, cell: args.workbuf[.. 0])
+    return status
+}
+
+pub func frame_prefix.prepare_frame_deblock_to_cell!(workbuf: slice base.u8, cell: slice base.u8) base.status {
+    var pixels : base.u64
+    var tx_end : base.u64
+    var block_end : base.u64
+    var deblocked : slice base.u8
+    var cells : base.u64
+    var grid_flags : base.u32
+    var active : base.u32
+    if (this.frame_deblock_band_count() < 2) or this.tile_jobs.deblocked or
+            (this.tile_jobs.complete <> this.expected_frame_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    if this.coded_intra() {
+        pixels = this.copy_decoder.color_layout.picture_size
+        tx_end = this.copy_decoder.color_layout.grid_end
+        block_end = tx_end ~sat+ this.frame.color_block_filter_grid_bytes(inter: false)
+    } else {
+        pixels = this.inter_layout.reconstruction_size
+        tx_end = this.inter_layout.tx_end
+        block_end = this.inter_layout.block_end
+    }
+    if (args.workbuf.length() <> this.tile_jobs.work_len) or (pixels > tx_end) or (tx_end > block_end) or
+            (pixels > args.workbuf.length()) or (tx_end > args.workbuf.length()) or (block_end > args.workbuf.length()) {
+        return "#short AV1 work buffer"
+    }
+    deblocked = args.workbuf[.. pixels]
+    if this.tile_jobs.private_cell {
+        if this.inter_layout.picture_bytes > args.cell.length() {
+            return "#short AV1 output buffer"
+        }
+        if pixels == 0 {
+            deblocked = args.cell[.. this.inter_layout.picture_bytes]
+        }
+    }
+    // Validate before launching workers. Vertical filtering preserves the
+    // sample range. Horizontal jobs must never scan an adjacent column.
+    if (this.sequence.bit_depth > 8) and
+            (not this.copy_decoder.filters.valid_highbd_plane(samples: deblocked, twelve: this.frame.twelve)) {
+        return base."#bad argument"
+    }
+    cells = this.frame.color_luma_samples() >> 4
+    grid_flags = this.copy_decoder.filters.deblock_grid_flags!(grid: args.workbuf[pixels .. tx_end],
+            size: cells, width: (this.frame.width + 7) & 0xFFFF_FFF8)
+    if (grid_flags & 0x8000_0000) <> 0 {
+        return "#bad AV1 filter grid"
+    }
+    active = 0xFF_FFFF
+    if block_end > tx_end {
+        active = this.copy_decoder.filters.block_filter_levels(
+                grid: args.workbuf[tx_end .. block_end], size: cells)
+        if (active & 0x8000_0000) <> 0 {
+            return "#bad AV1 filter grid"
+        }
+    }
+    this.tile_jobs.deblock_active = active | grid_flags
+    this.tile_jobs.deblocked = true
+    this.tile_jobs.deblock_axis = 1
+    return ok
+}
+
+pub func frame_prefix.deblocking_frame_tiles() base.u64 {
+    if this.tile_jobs.prepared and (this.tile_jobs.deblock_axis == 1) {
+        return this.tile_jobs.complete
+    }
+    return 0
+}
+
+pub func frame_prefix.frame_deblock_levels() base.u32 {
+    if this.tile_jobs.prepared and (this.tile_jobs.deblock_axis == 1) {
+        return this.tile_jobs.deblock_active
+    }
+    return 0
+}
+
+// Advance an existing partial clone before the first direction. The
+// scheduler supplies the same owner's completed mask and resolved levels,
+// including the two validated grid flags in bits 24 and 25.
+pub func frame_prefix.join_frame_deblock_bands!(complete: base.u64, levels: base.u32) base.status {
+    var status : base.status
+    if (this.frame_deblock_band_count() < 2) or (args.levels > 0x03FF_FFFF) {
+        return base."#bad call sequence"
+    }
+    status = this.join_frame_deblock!(complete: args.complete)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.deblock_active = args.levels
+    this.tile_jobs.deblock_axis = 1
+    return ok
+}
+
+pub func frame_prefix.deblock_frame_band!(workbuf: slice base.u8, band: base.u32) base.status {
+    var status : base.status
+    status = this.deblock_frame_band_to_cell!(workbuf: args.workbuf, cell: args.workbuf[.. 0], band: args.band)
+    return status
+}
+
+pub func frame_prefix.deblock_frame_band_to_cell!(workbuf: slice base.u8, cell: slice base.u8,
+        band: base.u32) base.status {
+    var status : base.status
+    if (this.tile_jobs.deblock_axis == 0) or (args.band >= this.frame_deblock_band_count()) {
+        return base."#bad call sequence"
+    }
+    status = this.apply_frame_postfilter!(workbuf: args.workbuf, cell: args.cell,
+            stage: FRAME_POSTFILTER_DEBLOCK_BAND, band: args.band)
+    return status
+}
+
+// Exactly once on each participating receiver after the scheduler joins
+// every band of a direction. The first join enables the horizontal pass.
+pub func frame_prefix.commit_frame_deblock!(completed: base.u32) base.status {
+    if (not this.tile_jobs.prepared) or (this.tile_jobs.deblock_axis == 0) or
+            (args.completed <> this.frame_deblock_band_count()) {
+        return base."#bad call sequence"
+    }
+    if this.tile_jobs.deblock_axis == 1 {
+        this.tile_jobs.deblock_axis = 2
+    } else {
+        this.tile_jobs.deblock_axis = 0
+    }
+    return ok
+}
+
+pub func frame_prefix.prepare_frame_cdef!(workbuf: slice base.u8) base.status {
+    var status : base.status
+    status = this.prepare_frame_cdef_to_cell!(workbuf: args.workbuf, cell: args.workbuf[.. 0])
+    return status
+}
+
+pub func frame_prefix.prepare_frame_cdef_to_cell!(workbuf: slice base.u8, cell: slice base.u8) base.status {
+    var status : base.status
+    if (not this.tile_jobs.prepared) or this.tile_jobs.deblocked or
+            (this.tile_jobs.complete <> this.expected_frame_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    status = this.apply_frame_postfilter!(workbuf: args.workbuf, cell: args.cell,
+            stage: FRAME_POSTFILTER_DEBLOCK, band: 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.deblocked = true
+    return ok
+}
+
+// After the tile join, the owner coordinates deblocking. Pass its
+// completed mask to the same frame's partial tile or row receivers. They
+// already have the layout and filter parameters. Keep their masks partial
+// so that finish_frame_tiles cannot publish from a worker.
+pub func frame_prefix.deblocked_frame_tiles() base.u64 {
+    if this.tile_jobs.prepared and this.tile_jobs.deblocked and (this.tile_jobs.deblock_axis == 0) {
+        return this.tile_jobs.complete
+    }
+    return 0
+}
+
+pub func frame_prefix.join_frame_deblock!(complete: base.u64) base.status {
+    if (not this.tile_jobs.prepared) or this.tile_jobs.deblocked or (args.complete == 0) or
+            (args.complete <> this.expected_frame_tile_mask()) or (this.tile_jobs.complete == args.complete) {
+        return base."#bad call sequence"
+    }
+    this.tile_jobs.key_wavefront = false
+    this.tile_jobs.deblocked = true
+    return ok
+}
+
+pub func frame_prefix.frame_cdef_band_count() base.u32 {
+    if this.tile_jobs.prepared and this.tile_jobs.deblocked and (this.tile_jobs.deblock_axis == 0) and
+            (not this.tile_jobs.filtered) and
+            ((this.frame.cdef_y_strengths | this.frame.cdef_uv_strengths) <> 0) {
+        return (this.frame.height + 63) >> 6
+    }
+    return 0
+}
+
+pub func frame_prefix.filter_frame_cdef_band!(workbuf: slice base.u8, band: base.u32) base.status {
+    var status : base.status
+    status = this.filter_frame_cdef_band_to_cell!(workbuf: args.workbuf, cell: args.workbuf[.. 0], band: args.band)
+    return status
+}
+
+pub func frame_prefix.filter_frame_cdef_band_to_cell!(workbuf: slice base.u8, cell: slice base.u8,
+        band: base.u32) base.status {
+    var status : base.status
+    if args.band >= this.frame_cdef_band_count() {
+        return base."#bad call sequence"
+    }
+    status = this.apply_frame_postfilter!(workbuf: args.workbuf, cell: args.cell,
+            stage: FRAME_POSTFILTER_CDEF, band: args.band)
+    return status
+}
+
+// Commit on the owner after every scheduled band has completed successfully.
+// The caller assigns each band once and joins all workers before committing.
+pub func frame_prefix.commit_frame_cdef!(completed: base.u32) base.status {
+    if (not this.tile_jobs.prepared) or (not this.tile_jobs.deblocked) or this.tile_jobs.filtered or
+            (this.tile_jobs.deblock_axis <> 0) or (args.completed <> this.frame_cdef_band_count()) {
+        return base."#bad call sequence"
+    }
+    this.tile_jobs.filtered = true
+    return ok
+}
+
+pub func frame_prefix.frame_restoration_band_count() base.u32 {
+    if this.tile_jobs.prepared and this.tile_jobs.filtered and (not this.tile_jobs.restored) and
+            this.frame.restoration_active and (this.frame.width == this.frame.output_width()) {
+        return this.copy_decoder.tile.restoration.stripe_count()
+    }
+    return 0
+}
+
+pub func frame_prefix.restore_frame_band!(workbuf: slice base.u8, band: base.u32) base.status {
+    var status : base.status
+    status = this.restore_frame_band_to_cell!(workbuf: args.workbuf, cell: args.workbuf[.. 0], band: args.band)
+    return status
+}
+
+pub func frame_prefix.restore_frame_band_to_cell!(workbuf: slice base.u8, cell: slice base.u8,
+        band: base.u32) base.status {
+    var status : base.status
+    if args.band >= this.frame_restoration_band_count() {
+        return base."#bad call sequence"
+    }
+    status = this.apply_frame_postfilter!(workbuf: args.workbuf, cell: args.cell,
+            stage: FRAME_POSTFILTER_RESTORATION, band: args.band)
+    return status
+}
+
+// Restoration workers read the complete deblocked and CDEF pictures. Commit
+// their completed stripes on the owner before finish publishes the picture.
+pub func frame_prefix.commit_frame_restoration!(completed: base.u32) base.status {
+    if (not this.tile_jobs.prepared) or (not this.tile_jobs.filtered) or this.tile_jobs.restored or
+            (args.completed <> this.frame_restoration_band_count()) {
+        return base."#bad call sequence"
+    }
+    this.tile_jobs.restored = true
+    return ok
+}
+
+// The ! effect permits writes to workbuf and cell. Keep this receiver
+// strictly read-only. In particular all SIMD dispatch and temporary
+// storage must belong to this invocation, even on an error path.
+pri func frame_prefix.apply_frame_postfilter!(workbuf: slice base.u8, cell: slice base.u8,
+        stage: base.u32, band: base.u32) base.status {
+    var inter : base.bool
+    var pixels : base.u64
+    var tx_end : base.u64
+    var block_end : base.u64
+    var indices_end : base.u64
+    var metadata_end : base.u64
+    var cdef_end : base.u64
+    var filter_end : base.u64
+    var deblocked : slice base.u8
+    var cdef_picture : slice base.u8
+    var restored_picture : slice base.u8
+    var filters : intra_filters
+    var groups : base.u32
+    var count : base.u32
+    var shift : base.u32[..= 7]
+    var first : base.u32
+    var limit : base.u32
+    var source : roslice base.u8
+    var status : base.status
+
+    if args.workbuf.length() <> this.tile_jobs.work_len {
+        return "#short AV1 work buffer"
+    }
+    inter = this.coded_inter()
+    if inter {
+        pixels = this.inter_layout.reconstruction_size
+        tx_end = this.inter_layout.tx_end
+        block_end = this.inter_layout.block_end
+        indices_end = this.inter_layout.indices_end
+        metadata_end = this.inter_layout.restoration_table_end
+        cdef_end = this.inter_layout.cdef_end
+        filter_end = this.inter_layout.filter_end
+    } else {
+        pixels = this.copy_decoder.color_layout.picture_size
+        tx_end = this.copy_decoder.color_layout.grid_end
+        block_end = tx_end ~sat+ this.frame.color_block_filter_grid_bytes(inter: false)
+        // The deblocker's inter flag selects the per-block filter grid.
+        inter = block_end > tx_end
+        indices_end = this.copy_decoder.color_layout.restoration_start
+        metadata_end = this.copy_decoder.color_layout.metadata_end
+        cdef_end = metadata_end ~sat+ this.frame.color_cdef_bytes(bit_depth: this.sequence.bit_depth)
+        filter_end = this.copy_decoder.color_layout.work_size
+    }
+    if (pixels > tx_end) or (tx_end > block_end) or (block_end > indices_end) or (indices_end > metadata_end) or
+            (metadata_end > cdef_end) or (cdef_end > filter_end) or (filter_end > args.workbuf.length()) or
+            (pixels > args.workbuf.length()) or (tx_end > args.workbuf.length()) or (block_end > args.workbuf.length()) or
+            (indices_end > args.workbuf.length()) or (metadata_end > args.workbuf.length()) or (cdef_end > args.workbuf.length()) {
+        return "#short AV1 work buffer"
+    }
+    deblocked = args.workbuf[.. pixels]
+    cdef_picture = args.workbuf[metadata_end .. cdef_end]
+    restored_picture = args.workbuf[cdef_end .. filter_end]
+    if inter and this.tile_jobs.private_cell {
+        // Exactly one stage owns the final picture. If neither out-of-place
+        // filter is enabled, reconstruction already wrote the private cell.
+        if this.inter_layout.picture_bytes > args.cell.length() {
+            return "#short AV1 output buffer"
+        }
+        if this.frame.restoration_active {
+            restored_picture = args.cell[.. this.inter_layout.picture_bytes]
+        } else if (this.frame.cdef_y_strengths | this.frame.cdef_uv_strengths) <> 0 {
+            cdef_picture = args.cell[.. this.inter_layout.picture_bytes]
+        } else {
+            deblocked = args.cell[.. this.inter_layout.picture_bytes]
+        }
+    }
+    if args.stage == FRAME_POSTFILTER_DEBLOCK {
+        if (this.frame.loop_filter_levels & 4095) == 0 {
+            return ok
+        }
+        limit = 32768
+    } else if args.stage == FRAME_POSTFILTER_DEBLOCK_BAND {
+        count = this.frame_deblock_band_count().max(no_less_than: 1)
+        shift = 6
+        groups = (this.frame.height + 63) >> 6
+        if this.tile_jobs.deblock_axis == 2 {
+            shift = 7
+            groups = (this.frame.width + 127) >> 7
+        }
+        // At most 256 groups of 64 rows or 256 groups of 128 columns.
+        first = ((groups ~mod* args.band) / count) ~mod<< shift
+        limit = ((groups ~mod* (args.band ~mod+ 1)) / count) ~mod<< shift
+    }
+    if (args.stage == FRAME_POSTFILTER_DEBLOCK) or (args.stage == FRAME_POSTFILTER_DEBLOCK_BAND) {
+        filters.reset!()
+        status = filters.deblock_slice!(picture: deblocked, grid: args.workbuf[pixels .. tx_end],
+                block_filter_grid: args.workbuf[tx_end .. block_end], width: (this.frame.width + 7) & 0xFFFF_FFF8,
+                height: (this.frame.height + 7) & 0xFFFF_FFF8, visible_width: this.frame.width, visible_height: this.frame.height,
+                levels: this.frame.loop_filter_levels, sharpness: this.frame.loop_filter_sharpness,
+                intra_delta: this.frame.loop_filter_intra_delta, bit_depth: this.sequence.bit_depth, inter: inter,
+                sub_x: this.frame.sub_x, sub_y: this.frame.sub_y,
+                axis: this.tile_jobs.deblock_axis, first: first, limit: limit, enabled: this.tile_jobs.deblock_active)
+        return status
+    }
+    if args.stage == FRAME_POSTFILTER_CDEF {
+        filters.reset!()
+        status = filters.cdef_rows!(dst: cdef_picture,
+                src: deblocked, grid: args.workbuf[pixels .. tx_end], indices: args.workbuf[block_end .. indices_end],
+                width: (this.frame.width + 7) & 0xFFFF_FFF8, height: (this.frame.height + 7) & 0xFFFF_FFF8,
+                y_strengths: this.frame.cdef_y_strengths,
+                uv_strengths: this.frame.cdef_uv_strengths, bits: this.frame.cdef_bits, damping: this.frame.cdef_damping,
+                bit_depth: this.sequence.bit_depth, first_band: args.band, band_count: 1,
+                sub_x: this.frame.sub_x, sub_y: this.frame.sub_y)
+        return status
+    }
+    source = deblocked
+    if metadata_end <> cdef_end {
+        source = args.workbuf[metadata_end .. cdef_end]
+    }
+    status = this.apply_frame_restoration_band!(dst: restored_picture,
+            deblocked: deblocked, cdef: source, metadata: args.workbuf[.. metadata_end],
+            band: args.band)
+    return status
+}
+
+// Keep SGR's scratch off the deblock and CDEF paths. All filter parameters
+// are in the immutable unit table after reconstruction.
+pri func frame_prefix.apply_frame_restoration_band!(dst: slice base.u8, deblocked: roslice base.u8,
+        cdef: roslice base.u8, metadata: roslice base.u8, band: base.u32) base.status {
+    var stripe : restoration_state
+    var status : base.status
+
+    stripe.reset!()
+    stripe.full_x = this.copy_decoder.tile.restoration.full_x
+    stripe.full_y = this.copy_decoder.tile.restoration.full_y
+    stripe.configure!(types: this.copy_decoder.tile.restoration.types,
+            width: this.copy_decoder.tile.restoration.width, height: this.copy_decoder.tile.restoration.height,
+            bit_depth: this.copy_decoder.tile.restoration.bit_depth,
+            luma_log2: this.copy_decoder.tile.restoration.luma_log2,
+            chroma_log2: this.copy_decoder.tile.restoration.chroma_log2,
+            table_start: this.copy_decoder.tile.restoration.table_start)
+    status = stripe.restore_color_stripes!(dst: args.dst, deblocked: args.deblocked,
+            cdef: args.cdef, metadata: args.metadata, first_stripe: args.band, stripe_count: 1)
+    return status
+}

@@ -1,0 +1,344 @@
+// VP9 segmentation: VP9 draft v0.7 sections 6.2.11 and 6.4.7–6.4.12.
+// The map lifetime follows libvpx v1.15.2 vp9_decodemv.c and vp9_decoder.c.
+// Copyright (c) 2010 The WebM project authors. All Rights Reserved.
+// Distributed under the terms in LICENSE-libvpx and PATENTS-libvpx.
+
+// Feature order is ALT_Q, ALT_LF, REF_FRAME, SKIP. Data is 8, 6, 2 and 0
+// bits; the first two are signed.
+pri const VP9_SEG_FEATURE_BITS : roarray[4] base.u32[..= 8] = [8, 6, 2, 0]
+
+// Past-independent frames clear the features and select delta coding. Other
+// frames start from the features of the last decoded frame.
+pri func lossy_header.read_segmentation!(src: roslice base.u8) {
+    var i       : base.u32
+    var j       : base.u32
+    var value   : base.u32
+    var data    : base.i32[-255 ..= 255]
+
+    if this.context_reset <> 0 {
+        while i < 8 {
+            this.seg_features[i] = 0
+            i += 1
+        }
+        i = 0
+        while i < 32 {
+            this.seg_data[i] = 0
+            i += 1
+        }
+        this.seg_abs_delta = 0
+    } else {
+        this.seg_features[..].copy_from_slice!(s: this.saved_seg_features[..])
+        this.seg_data[..].copy_from_slice!(s: this.saved_seg_data[..])
+        this.seg_abs_delta = this.saved_seg_abs_delta
+    }
+    this.seg_update_map = 0
+    this.seg_temporal = 0
+    value = this.input.read_bits!(src: args.src, n: 1)
+    this.seg_enabled = value & 1
+    if this.seg_enabled == 0 {
+        return nothing
+    }
+    value = this.input.read_bits!(src: args.src, n: 1)
+    this.seg_update_map = value & 1
+    if this.seg_update_map <> 0 {
+        i = 0
+        while i < 7 {
+            this.seg_tree_probs[i] = 255
+            value = this.input.read_bits!(src: args.src, n: 1)
+            if value <> 0 {
+                value = this.input.read_bits!(src: args.src, n: 8)
+                this.seg_tree_probs[i] = (value & 255) as base.u8
+            }
+            i += 1
+        }
+        value = this.input.read_bits!(src: args.src, n: 1)
+        this.seg_temporal = value & 1
+        i = 0
+        while i < 3 {
+            this.seg_pred_probs[i] = 255
+            if this.seg_temporal <> 0 {
+                value = this.input.read_bits!(src: args.src, n: 1)
+                if value <> 0 {
+                    value = this.input.read_bits!(src: args.src, n: 8)
+                    this.seg_pred_probs[i] = (value & 255) as base.u8
+                }
+            }
+            i += 1
+        }
+    }
+    value = this.input.read_bits!(src: args.src, n: 1)
+    if value == 0 {
+        return nothing
+    }
+    value = this.input.read_bits!(src: args.src, n: 1)
+    this.seg_abs_delta = value & 1
+    i = 0
+    while i < 8 {
+        this.seg_features[i] = 0
+        j = 0
+        while j < 4,
+                inv i < 8,
+        {
+            data = 0
+            value = this.input.read_bits!(src: args.src, n: 1)
+            if value <> 0 {
+                this.seg_features[i] |= ((1 as base.u8) << j)
+                if VP9_SEG_FEATURE_BITS[j] > 0 {
+                    value = this.input.read_bits!(src: args.src, n: VP9_SEG_FEATURE_BITS[j])
+                    data = (value & 255) as base.i32
+                    if j < 2 {
+                        value = this.input.read_bits!(src: args.src, n: 1)
+                        if value <> 0 {
+                            data = 0 - data
+                        }
+                    }
+                }
+            }
+            this.seg_data[(i * 4) + j] = data
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pub func lossy_header.segmentation_enabled() base.u32[..= 1] {
+    return this.seg_enabled
+}
+
+pri func lossy_header.segment_feature(segment: base.u32[..= 7], feature: base.u32[..= 3]) base.bool {
+    return (this.seg_enabled <> 0) and (((this.seg_features[args.segment] >> args.feature) & 1) <> 0)
+}
+
+// libvpx vp9_get_qindex.
+pri func lossy_header.segment_qindex(segment: base.u32[..= 7]) base.u32[..= 255] {
+    var q : base.i32[-255 ..= 510]
+    if not this.segment_feature(segment: args.segment, feature: 0) {
+        return this.quantizer & 255
+    }
+    q = this.seg_data[args.segment * 4]
+    if this.seg_abs_delta == 0 {
+        q = q + ((this.quantizer & 255) as base.i32)
+    }
+    // wuffs-c emits an unsigned literal here (q < 0u, which C evaluates
+    // as unsigned), so compare against -1, which it emits as signed, first.
+    if q <= -1 {
+        return 0
+    } else if q > 255 {
+        return 255
+    }
+    return q as base.u32
+}
+
+// The segment's level before reference and mode deltas, as in libvpx
+// vp9_loop_filter_frame_init.
+pri func lossy_header.segment_filter_level(segment: base.u32[..= 7]) base.u32[..= 63] {
+    var level : base.i32[-255 ..= 318]
+    if not this.segment_feature(segment: args.segment, feature: 1) {
+        return this.loop_level & 63
+    }
+    level = this.seg_data[(args.segment * 4) + 1]
+    if this.seg_abs_delta == 0 {
+        level = level + ((this.loop_level & 63) as base.i32)
+    }
+    // As in segment_qindex, the negative test must come first.
+    if level <= -1 {
+        return 0
+    } else if level > 63 {
+        return 63
+    }
+    return level as base.u32
+}
+
+// Returns 4 when the segment does not fix the reference frame.
+pri func lossy_header.segment_reference(segment: base.u32[..= 7]) base.u32[..= 4] {
+    var data : base.i32[-255 ..= 255]
+    if not this.segment_feature(segment: args.segment, feature: 2) {
+        return 4
+    }
+    data = this.seg_data[(args.segment * 4) + 2]
+    if data <= -1 {
+        return 0
+    }
+    return (data as base.u32) & 3
+}
+
+pri func lossy_header.segment_skip(segment: base.u32[..= 7]) base.bool {
+    return this.segment_feature(segment: args.segment, feature: 3)
+}
+
+pub func lossy_decoder.segmentation_enabled() base.u32[..= 1] {
+    return this.header.seg_enabled
+}
+
+// Two N-byte segment maps follow the 53N-byte inter workspace, for intra
+// frames too. Map bytes hold the persistent segment ID in bits 0..2. The
+// current frame's map adds the temporal prediction flag in bit 3 and the
+// block's segment ID in bits 4..6; libvpx keeps those two in MODE_INFO.
+pri func lossy_decoder.segment_map_offset(bank: base.u32[..= 1]) base.u64 {
+    return this.motion_map_base() * ((53 + args.bank) as base.u64)
+}
+
+pri func lossy_decoder.segment_workbuf_len() base.u64 {
+    return this.motion_map_base() * 55
+}
+
+pri func lossy_decoder.segments_in_use() base.bool {
+    return (this.header.seg_enabled <> 0) or this.seg_last_valid
+}
+
+// After setup, decode_block selects the dequantizers of each block's segment.
+pri func lossy_decoder.configure_segmentation!() {
+    var i : base.u32
+    var q : base.u32[..= 255]
+
+    this.segment_id = 0
+    // libvpx resize_context_buffers zeroes the previous map when the size
+    // changes (vp9_init_context_buffers), so it then reads as segment 0.
+    this.seg_last_usable = this.seg_last_valid and (this.header.context_reset == 0) and
+            (this.header.width() == this.header.previous_width) and
+            (this.header.height() == this.header.previous_height)
+    if this.header.seg_enabled == 0 {
+        return nothing
+    }
+    while i < 8 {
+        q = this.header.segment_qindex(segment: i)
+        this.seg_y_ac_q[i] = q
+        this.seg_y_dc_q[i] = this.quant_index(q: q, delta: this.header.delta_y_dc())
+        this.seg_uv_dc_q[i] = this.quant_index(q: q, delta: this.header.delta_uv_dc())
+        this.seg_uv_ac_q[i] = this.quant_index(q: q, delta: this.header.delta_uv_ac())
+        i += 1
+    }
+}
+
+// libvpx swaps the maps after each decoded frame with segmentation enabled.
+// Past independence clears them; until a later swap they read as zero.
+pri func lossy_decoder.commit_segmentation!() {
+    if this.header.seg_enabled <> 0 {
+        this.seg_last_bank ^= 1
+        this.seg_last_valid = true
+    } else if this.header.context_reset <> 0 {
+        this.seg_last_valid = false
+    }
+}
+
+pri func lossy_decoder.previous_segment(map: roslice base.u8, cell: base.u64) base.u32[..= 7] {
+    var index : base.u64
+    if not this.seg_last_usable {
+        return 0
+    }
+    index = this.segment_map_offset(bank: this.seg_last_bank) ~sat+ args.cell
+    if index >= args.map.length() {
+        return 0
+    }
+    return (args.map[index] as base.u32) & 7
+}
+
+pri func lossy_decoder.segment_prediction_flag(map: roslice base.u8, cell: base.u64) base.u32[..= 1] {
+    var index : base.u64
+    index = this.segment_map_offset(bank: this.seg_last_bank ^ 1) ~sat+ args.cell
+    if index >= args.map.length() {
+        return 0
+    }
+    return ((args.map[index] as base.u32) >> 3) & 1
+}
+
+// libvpx read_intra_segment_id and read_inter_segment_id. Sets segment_id
+// and the block's dequantizers.
+pri func lossy_decoder.read_segment_id!(src: roslice base.u8, map: slice base.u8) base.status {
+    var current   : base.u64
+    var bottom    : base.u32[..= 1024]
+    var right     : base.u32[..= 1024]
+    var row       : base.u32[..= 1024]
+    var col       : base.u32[..= 1024]
+    var cell      : base.u64
+    var index     : base.u64
+    var predicted : base.u32[..= 7]
+    var id        : base.u32[..= 7]
+    var flag      : base.u32[..= 1]
+    var context   : base.u32[..= 2]
+    var bit       : base.u32[..= 1]
+    var node      : base.u32[..= 6]
+    var inter     : base.bool
+    var copy      : base.bool
+    var value     : base.u32
+
+    inter = this.header.inter_frame() <> 0
+    current = this.segment_map_offset(bank: this.seg_last_bank ^ 1)
+    if (current ~sat+ this.motion_map_base()) > args.map.length() {
+        return base."#bad argument"
+    }
+    bottom = this.mi_rows.min(no_more_than: this.mi_row + ((VP9_BLOCK_HEIGHT4[this.block_size] + 1) >> 1))
+    right = this.mi_cols.min(no_more_than: this.mi_col + ((VP9_BLOCK_WIDTH4[this.block_size] + 1) >> 1))
+    predicted = 7
+    if inter {
+        row = this.mi_row
+        while (row < bottom) and (row < 1024) {
+            col = this.mi_col
+            while (col < right) and (col < 1024),
+                    inv row < 1024,
+            {
+                cell = ((row as base.u64) * (this.mi_cols as base.u64)) + (col as base.u64)
+                predicted = predicted.min(no_more_than: this.previous_segment(map: args.map, cell: cell))
+                col += 1
+            }
+            row += 1
+        }
+    } else {
+        predicted = 0
+    }
+    copy = this.header.seg_update_map == 0
+    if copy {
+        id = predicted
+    } else if inter and (this.header.seg_temporal <> 0) {
+        if this.mi_row > 0 {
+            cell = (((this.mi_row ~sat- 1) as base.u64) * (this.mi_cols as base.u64)) + (this.mi_col as base.u64)
+            context = this.segment_prediction_flag(map: args.map, cell: cell)
+        }
+        if this.mi_col > this.tile_left {
+            cell = ((this.mi_row as base.u64) * (this.mi_cols as base.u64)) + ((this.mi_col ~sat- 1) as base.u64)
+            context = (context & 1) + this.segment_prediction_flag(map: args.map, cell: cell)
+        }
+        flag = this.tile.read!(src: args.src, probability: this.header.seg_pred_probs[context] as base.u32)
+        id = predicted
+    }
+    if (not copy) and (flag == 0) {
+        bit = this.tile.read!(src: args.src, probability: this.header.seg_tree_probs[0] as base.u32)
+        id = bit * 4
+        node = 1 + bit
+        bit = this.tile.read!(src: args.src, probability: this.header.seg_tree_probs[node] as base.u32)
+        id |= bit * 2
+        node = 3 + ((node - 1) * 2) + bit
+        bit = this.tile.read!(src: args.src, probability: this.header.seg_tree_probs[node] as base.u32)
+        id |= bit
+    }
+    if this.tile.failed() <> 0 {
+        return "#invalid lossy tile"
+    }
+    row = this.mi_row
+    while (row < bottom) and (row < 1024) {
+        col = this.mi_col
+        while (col < right) and (col < 1024),
+                inv row < 1024,
+        {
+            cell = ((row as base.u64) * (this.mi_cols as base.u64)) + (col as base.u64)
+            index = current ~sat+ cell
+            if index >= args.map.length() {
+                return base."#bad argument"
+            }
+            value = id | (flag << 3)
+            if copy {
+                // libvpx copy_segment_id; an intra block's own ID is zero.
+                value = this.previous_segment(map: args.map, cell: cell)
+            }
+            args.map[index] = ((value & 15) | (id << 4)) as base.u8
+            col += 1
+        }
+        row += 1
+    }
+    this.segment_id = id
+    this.y_ac_q = this.seg_y_ac_q[id]
+    this.y_dc_q = this.seg_y_dc_q[id]
+    this.uv_dc_q = this.seg_uv_dc_q[id]
+    this.uv_ac_q = this.seg_uv_ac_q[id]
+    return ok
+}

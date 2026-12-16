@@ -1,0 +1,91 @@
+// Constant weights, eight Q4 or Q2 samples per vector. The caller has validated
+// every plane and requires a width divisible by eight.
+pri func inter_predictor.blend_constant_x86_sse42!(src0: roslice base.u8, stride0: base.u32,
+        src1: roslice base.u8, stride1: base.u32, dst: slice base.u8, dst_stride: base.u32,
+        width: base.u32[..= 128], height: base.u32[..= 128], weight: base.u32[..= 64],
+        sample_shift: base.u32[..= 1], twelve: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var flip : base.x86_m128i
+    var weights : base.x86_m128i
+    var round : base.x86_m128i
+    var pack : base.x86_m128i
+    var zero : base.x86_m128i
+    var limit : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var pixels : base.x86_m128i
+    var bias : base.u32[..= 24576]
+    var y : base.u32[..= 128]
+    var i0 : base.u64
+    var i1 : base.u64
+    var id : base.u64
+    var n : base.u64[..= 256]
+    var src0 : roslice base.u8
+    var src1 : roslice base.u8
+    var dst : slice base.u8
+    var output : slice base.u8
+
+    // PMADDWD takes signed words. Convert every u16 input to its value
+    // minus 32768, then cancel the resulting offset (weights sum to 64)
+    // together with the compound bias and the final rounding step.
+    flip = util.make_m128i_repeat_u16(a: 32768)
+    weights = util.make_m128i_repeat_u32(a: args.weight | ((64 - args.weight) << 16))
+    bias = this.compound_bias(sample_shift: args.sample_shift)
+    round = util.make_m128i_repeat_u32(a: ((32768 - bias) << 6) + 512)
+    pack = util.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0)
+    zero = util.make_m128i_zeroes()
+    limit = util.make_m128i_repeat_u16(a: 1023)
+    if args.twelve {
+        // Q2 intermediates need only eight bits of rounding. Multiply
+        // both weights and the bias correction by four to share the
+        // ten-bit shift. Even 256 * 32768 is far inside a signed dword.
+        weights = weights._mm_slli_epi16(imm8: 2)
+        round = util.make_m128i_repeat_u32(a: ((32768 - bias) << 8) + 512)
+        limit = util.make_m128i_repeat_u16(a: 4095)
+    }
+    n = (args.width * 2) as base.u64
+    while (y < 128) and (y < args.height) {
+        i0 = (y as base.u64) * (args.stride0 as base.u64)
+        i1 = (y as base.u64) * (args.stride1 as base.u64)
+        id = (y as base.u64) * (args.dst_stride as base.u64)
+        y += 1
+        if (i0 > args.src0.length()) or (i1 > args.src1.length()) or (id > args.dst.length()) {
+            return false
+        }
+        src0 = args.src0[i0 ..]
+        src1 = args.src1[i1 ..]
+        dst = args.dst[id ..]
+        if (n > src0.length()) or (n > src1.length()) {
+            return false
+        }
+        iterate (src0 = src0[.. n], src1 = src1[.. n])(length: 16, advance: 16, unroll: 1) {
+            a = util.make_m128i_slice128(a: src0)._mm_xor_si128(b: flip)
+            b = util.make_m128i_slice128(a: src1)._mm_xor_si128(b: flip)
+            lo = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: weights)._mm_add_epi32(b: round)
+            hi = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: weights)._mm_add_epi32(b: round)
+            lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
+            hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
+            pixels = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+            if args.sample_shift == 0 {
+                if dst.length() < 8 {
+                    return false
+                }
+                output = dst[.. 8]
+                dst = dst[8 ..]
+                pixels._mm_packus_epi16(b: pixels).store_slice64!(a: output)
+            } else {
+                if dst.length() < 16 {
+                    return false
+                }
+                output = dst[.. 16]
+                dst = dst[16 ..]
+                pixels._mm_min_epu16(b: limit).store_slice128!(a: output)
+            }
+        }
+    }
+    return true
+}

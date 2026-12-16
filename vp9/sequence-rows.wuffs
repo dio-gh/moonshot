@@ -1,0 +1,392 @@
+// VP9 tile entropy stays serial. A producer saves one superblock's resolved
+// prediction modes and dequantized coefficients for a reconstruction worker.
+// The worker needs the preceding superblock in this row and the superblock
+// directly above. It never advances entropy or writes a motion/context map.
+
+// A 64x64 4:2:0 superblock has at most 6144 coefficients, 384 transform
+// records, and 64 prediction records of at most 11 words each.
+pub const ROW_COMMAND_CAPACITY : base.u32 = 8192
+
+// Row replay needs one coded tile per column.
+pub func lossy_decoder.tile_rows_log2() base.u32[..= 3] {
+    return this.header.tile_rows_log2() & 3
+}
+
+pub func lossy_decoder.row_frame_sb_rows() base.u32 {
+    return (this.mi_rows + 7) >> 3
+}
+
+pub func lossy_decoder.row_tile_sb_start(tile: base.u32) base.u32[..= 128] {
+    return this.row_tile_boundary(index: args.tile)
+}
+
+pub func lossy_decoder.row_tile_sb_end(tile: base.u32) base.u32[..= 128] {
+    return this.row_tile_boundary(index: args.tile ~sat+ 1)
+}
+
+pri func lossy_decoder.row_tile_boundary(index: base.u32) base.u32[..= 128] {
+    var columns : base.u32
+    var boundary : base.u32
+    columns = this.header.tile_cols_log2()
+    if (args.index > 64) or (columns > 6) {
+        return 0
+    }
+    boundary = (args.index * (this.row_stride >> 6)) >> (columns & 7)
+    return boundary.min(no_more_than: 128)
+}
+
+pri func lossy_decoder.configure_row_tile!(tile: base.u32[..= 63]) base.status {
+    var left : base.u32
+    var right : base.u32
+    left = this.row_tile_sb_start(tile: args.tile) * 8
+    right = this.row_tile_sb_end(tile: args.tile) * 8
+    right = right.min(no_more_than: this.mi_cols)
+    if (left >= right) or (right > 1024) or (left > 1024) {
+        return "#invalid lossy tile"
+    }
+    this.tile_left = left
+    this.tile_right = right
+    return ok
+}
+
+// Start with a copy of the prepared owner for each tile. Call each tile's
+// parser in raster order and export its normal tile counts after the last SB.
+// The caller discards the frame and joins outstanding replay on any error.
+pub func lossy_decoder.parse_frame_superblock!(src: roslice base.u8, workbuf: slice base.u8,
+        commands: nptr array[8192] base.u32, tile: base.u32, row: base.u32, column: base.u32) base.status {
+    var status : base.status
+    var left : base.u32
+    var right : base.u32
+    var start : base.u64
+    var end : base.u64
+    var tile_src : roslice base.u8
+    var empty_src : roslice base.u8
+    var empty_dst : slice base.u8
+    var tile : base.u32[..= 63]
+    var bit : base.u64
+
+    if this.tile_frame_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    // Row replay keeps the frame's dequantizers, so segments cannot vary them,
+    // and parses one coded tile per column, so the frame has one tile row.
+    if (this.header.seg_enabled <> 0) or (this.header.tile_rows_log2() <> 0) {
+        return "#unsupported lossy picture layout"
+    }
+    if (args.commands == nullptr) or (args.tile >= 64) or (args.tile >= this.tile_count()) or
+            (args.row >= this.row_frame_sb_rows()) or (args.column >= 128) or
+            (args.src.length() <> this.tile_input_len) or (args.workbuf.length() < this.workbuf_len()) {
+        return base."#bad argument"
+    }
+    tile = args.tile & 63
+    left = this.row_tile_sb_start(tile: tile)
+    right = this.row_tile_sb_end(tile: tile)
+    bit = (1 as base.u64) << tile
+    if (args.column < left) or (args.column >= right) or ((this.tile_complete_mask & bit) <> 0) {
+        return base."#bad call sequence"
+    }
+    start = this.header.tile_start(index: tile)
+    end = start ~sat+ this.header.tile_size(index: tile)
+    if (start >= end) or (end > args.src.length()) {
+        return "#invalid lossy tile"
+    }
+    tile_src = args.src[start .. end]
+    if this.row_parse_active {
+        if (args.tile <> this.row_parse_tile) or (args.row <> this.row_parse_row) or
+                (args.column <> this.row_parse_column) {
+            return base."#bad call sequence"
+        }
+    } else {
+        if (args.row <> 0) or (args.column <> left) {
+            return base."#bad call sequence"
+        }
+        status = this.configure_row_tile!(tile: tile)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.tile.start!(src: tile_src)
+        if not status.is_ok() {
+            return status
+        }
+        this.row_parse_tile = args.tile
+        this.row_parse_active = true
+    }
+    if args.column == left {
+        this.reset_left!()
+    }
+    this.row_command_pos = 0
+    status = this.walk_superblock!(src: tile_src, reference: empty_src, golden: empty_src, altref: empty_src,
+            dst: empty_dst, map: args.workbuf, start_row: (args.row & 127) * 8,
+            start_col: (args.column & 127) * 8, commands: args.commands)
+    if not status.is_ok() {
+        this.row_parse_active = false
+        this.tile_frame_phase = 0
+        return status
+    }
+    this.row_parse_column = args.column ~sat+ 1
+    this.row_parse_row = args.row
+    if this.row_parse_column == right {
+        this.row_parse_column = left
+        this.row_parse_row ~sat+= 1
+        if this.row_parse_row == this.row_frame_sb_rows() {
+            this.row_parse_active = false
+            status = this.tile.finish!(src: tile_src)
+            if not status.is_ok() {
+                this.tile_frame_phase = 0
+                return status
+            }
+            this.tile_complete_mask |= bit
+        }
+    }
+    return ok
+}
+
+pub func lossy_decoder.row_command_words() base.u32 {
+    return this.row_command_pos as base.u32
+}
+
+// Replay exactly the program published by the parser for this tile/SB.
+// Destination rectangles for simultaneously replayed SBs must be disjoint.
+pub func lossy_decoder.reconstruct_frame_superblock!(reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8,
+        commands: nptr roarray[8192] base.u32, command_words: base.u32,
+        tile: base.u32, row: base.u32, column: base.u32) base.status {
+    var status : base.status
+    var empty_src : roslice base.u8
+    var pixel_length : base.u64
+    var filter : base.u32[..= 3]
+    var row : base.u32
+    var col : base.u32
+
+    if this.tile_frame_phase <> 2 {
+        return base."#bad call sequence"
+    }
+    if (args.commands == nullptr) or (args.tile >= 64) or (args.tile >= this.tile_count()) or
+            (args.row >= this.row_frame_sb_rows()) or
+            (args.column < this.row_tile_sb_start(tile: args.tile)) or
+            (args.column >= this.row_tile_sb_end(tile: args.tile)) or
+            (args.command_words == 0) or (args.command_words > ROW_COMMAND_CAPACITY) {
+        return base."#bad argument"
+    }
+    pixel_length = this.pixelbuf_len()
+    if (pixel_length > args.dst.length()) or ((this.header.inter_frame() <> 0) and
+            ((this.reference_pixelbuf_len(index: 0) > args.reference.length()) or
+             (this.reference_pixelbuf_len(index: 1) > args.golden.length()) or
+             (this.reference_pixelbuf_len(index: 2) > args.altref.length()))) {
+        return base."#bad argument"
+    }
+    status = this.configure_row_tile!(tile: args.tile & 63)
+    if not status.is_ok() {
+        return status
+    }
+    row = (args.row & 127) * 8
+    col = (args.column & 127) * 8
+    this.row_command_pos = 0
+    this.row_command_limit = args.command_words as base.u64
+    while this.row_command_pos < this.row_command_limit {
+        status = this.read_row_block!(commands: args.commands, row: row, column: col)
+        if not status.is_ok() {
+            return status
+        }
+        if this.inter_block <> 0 {
+            filter = this.row_block_filter & 3
+            status = this.predict_inter_motion!(reference: args.reference, golden: args.golden,
+                    altref: args.altref, dst: args.dst, filter: filter)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        status = this.reconstruct_block!(src: empty_src, dst: args.dst,
+                commands: nullptr, replay: args.commands)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func lossy_decoder.write_row_block!(commands: nptr array[8192] base.u32,
+        filter: base.u32[..= 3]) base.status {
+    var offset : base.u64[..= 8192]
+    var count : base.u64[..= 11]
+    var end : base.u64
+
+    count = 3
+    if this.inter_block <> 0 {
+        count = 11
+    }
+    offset = this.row_command_pos
+    end = offset + count
+    if (args.commands == nullptr) or (end > 8192) {
+        return base."#bad argument"
+    }
+    args.commands[offset & 8191] = (this.mi_row << 16) | this.mi_col
+    args.commands[(offset + 1) & 8191] = this.block_size | (this.tx_size << 4) | (this.inter_block << 6) |
+            (this.primary_ref << 7) | (this.secondary_ref << 9) | (args.filter << 11)
+    args.commands[(offset + 2) & 8191] = this.y_mode | (this.uv_mode << 4) |
+            ((this.sub_modes[0] as base.u32) << 8) | ((this.sub_modes[1] as base.u32) << 12) |
+            ((this.sub_modes[2] as base.u32) << 16) | ((this.sub_modes[3] as base.u32) << 20)
+    if count == 11 {
+        args.commands[(offset + 3) & 8191] = this.block_mvs[0]
+        args.commands[(offset + 4) & 8191] = this.block_mvs[1]
+        args.commands[(offset + 5) & 8191] = this.block_mvs[2]
+        args.commands[(offset + 6) & 8191] = this.block_mvs[3]
+        args.commands[(offset + 7) & 8191] = this.block_mvs2[0]
+        args.commands[(offset + 8) & 8191] = this.block_mvs2[1]
+        args.commands[(offset + 9) & 8191] = this.block_mvs2[2]
+        args.commands[(offset + 10) & 8191] = this.block_mvs2[3]
+    }
+    this.row_command_pos = end
+    return ok
+}
+
+pri func lossy_decoder.read_row_block!(commands: nptr roarray[8192] base.u32,
+        row: base.u32, column: base.u32) base.status {
+    var offset : base.u64[..= 8192]
+    var count : base.u64[..= 11]
+    var end : base.u64
+    var row : base.u32
+    var col : base.u32
+    var state : base.u32
+    var size : base.u32
+    var mode : base.u32
+    var i : base.u32[..= 4]
+
+    offset = this.row_command_pos
+    if (args.commands == nullptr) or ((offset + 3) > this.row_command_limit) {
+        return base."#bad argument"
+    }
+    row = args.commands[offset & 8191] >> 16
+    col = args.commands[offset & 8191] & 65535
+    state = args.commands[(offset + 1) & 8191]
+    size = state & 15
+    if (row < args.row) or (row >= (args.row ~sat+ 8)) or (row >= this.mi_rows) or
+            (col < args.column) or (col >= (args.column ~sat+ 8)) or (col >= this.tile_right) or
+            (size > 12) {
+        return base."#bad argument"
+    }
+    if ((row ~sat+ ((VP9_BLOCK_HEIGHT4[size] + 1) >> 1)) > (args.row ~sat+ 8)) or
+            ((col ~sat+ ((VP9_BLOCK_WIDTH4[size] + 1) >> 1)) > (args.column ~sat+ 8)) {
+        return base."#bad argument"
+    }
+    this.mi_row = row & 1023
+    this.mi_col = col & 1023
+    this.block_size = size
+    this.tx_size = (state >> 4) & 3
+    if this.tx_size > VP9_BLOCK_MAX_TX[size] {
+        return base."#bad argument"
+    }
+    this.inter_block = (state >> 6) & 1
+    this.primary_ref = (state >> 7) & 3
+    this.secondary_ref = (state >> 9) & 3
+    this.row_block_filter = (state >> 11) & 3
+    state = args.commands[(offset + 2) & 8191]
+    mode = state & 15
+    if mode > 9 {
+        return base."#bad argument"
+    }
+    this.y_mode = mode
+    mode = (state >> 4) & 15
+    if mode > 9 {
+        return base."#bad argument"
+    }
+    this.uv_mode = mode
+    while i < 4,
+            inv args.commands <> nullptr, {
+        mode = (state >> (8 + (4 * i))) & 15
+        if mode > 9 {
+            return base."#bad argument"
+        }
+        this.sub_modes[i] = mode as base.u8
+        i += 1
+    }
+    count = 3
+    if this.inter_block <> 0 {
+        if ((offset + 11) > this.row_command_limit) or
+                (this.header.inter_frame() == 0) or (this.primary_ref == 0) {
+            return base."#bad argument"
+        }
+        count = 11
+        this.block_mvs[0] = args.commands[(offset + 3) & 8191]
+        this.block_mvs[1] = args.commands[(offset + 4) & 8191]
+        this.block_mvs[2] = args.commands[(offset + 5) & 8191]
+        this.block_mvs[3] = args.commands[(offset + 6) & 8191]
+        this.block_mvs2[0] = args.commands[(offset + 7) & 8191]
+        this.block_mvs2[1] = args.commands[(offset + 8) & 8191]
+        this.block_mvs2[2] = args.commands[(offset + 9) & 8191]
+        this.block_mvs2[3] = args.commands[(offset + 10) & 8191]
+    }
+    end = offset + count
+    if end > 8192 {
+        return base."#bad argument"
+    }
+    this.row_command_pos = end
+    return ok
+}
+
+pri func lossy_decoder.row_coeff_words(tx_size: base.u32[..= 3], tx_type: base.u32[..= 3],
+        eob: base.u32) base.u32[..= 1024] {
+    if args.eob == 0 {
+        return 0
+    }
+    if (args.eob == 1) and (args.tx_type == 0) {
+        return 1
+    }
+    return (16 as base.u32) << (2 * args.tx_size)
+}
+
+pri func lossy_decoder.write_row_transform!(commands: nptr array[8192] base.u32, tx_size: base.u32[..= 3],
+        tx_type: base.u32[..= 3], eob: base.u32) base.status {
+    var count : base.u32[..= 1024]
+    var offset : base.u64[..= 8192]
+    var end : base.u64
+    var i : base.u32[..= 1025]
+
+    count = this.row_coeff_words(tx_size: args.tx_size, tx_type: args.tx_type, eob: args.eob)
+    offset = this.row_command_pos
+    end = offset + ((count + 1) as base.u64)
+    if (args.commands == nullptr) or (end > 8192) {
+        return base."#bad argument"
+    }
+    this.row_command_pos = end
+    args.commands[offset & 8191] = args.eob
+    i = 1
+    while (i <= count) and (i < 1025),
+            inv args.commands <> nullptr, {
+        args.commands[(offset + (i as base.u64)) & 8191] = this.coefficients[i]
+        i += 1
+    }
+    return ok
+}
+
+pri func lossy_decoder.read_row_transform!(replay: nptr roarray[8192] base.u32, tx_size: base.u32[..= 3],
+        tx_type: base.u32[..= 3]) base.status {
+    var offset : base.u64[..= 8192]
+    var eob : base.u32
+    var count : base.u32[..= 1024]
+    var end : base.u64
+    var i : base.u32[..= 1025]
+
+    offset = this.row_command_pos
+    if (args.replay == nullptr) or (offset >= this.row_command_limit) {
+        return base."#bad argument"
+    }
+    eob = args.replay[offset & 8191]
+    if eob > ((16 as base.u32) << (2 * args.tx_size)) {
+        return base."#bad argument"
+    }
+    this.coefficients[0] = eob
+    count = this.row_coeff_words(tx_size: args.tx_size, tx_type: args.tx_type, eob: eob)
+    end = offset + ((count + 1) as base.u64)
+    if (end > this.row_command_limit) or (end > 8192) {
+        return base."#bad argument"
+    }
+    this.row_command_pos = end
+    i = 1
+    while (i <= count) and (i < 1025),
+            inv args.replay <> nullptr, {
+        this.coefficients[i] = args.replay[(offset + (i as base.u64)) & 8191]
+        i += 1
+    }
+    return ok
+}

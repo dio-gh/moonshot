@@ -1,0 +1,761 @@
+// The HDR and wide-gamut display conversion of vp9/viewer/hdr.md section 3:
+// Y'CbCr samples to 8-bit BT.709 (BT.1886 gamma 2.40) BGRA pixels. Every
+// output equals the staged reference definition exactly; the 1-D tables
+// are in tables.wuffs (generated and proven by hdr/tools/make_tables.py).
+
+pub status "#bad configuration"
+pub status "#bad row"
+
+// Stage 1 keeps each per-sample term of 65535 X' in fixed point with
+// S = 46 fractional bits, rounded up (hdr.md section 4), in two's
+// complement. The Y' term also carries STAGE1_BIAS = 1.25 * 2^62: for the
+// matrices accepted, every sum is in (-1.15, 2.17) * 2^62, so sum + bias
+// lies in [0, 2^64) and compares as an unsigned integer.
+pri const STAGE1_HALF : base.u64 = 0x2000_0000_0000
+pri const STAGE1_BIAS : base.u64 = 0x5000_0000_0000_0000
+
+// GAMUT (BT.2020 to BT.709, stage 3) is in tables.wuffs.
+
+pub struct converter?(
+    // 0: PQ (hdr.md stage 2 PQ), 1: HLG (3.1), 2: SDR transfer with BT.2020
+    // primaries (BT.1886), 3: as 0 with BT.709 primaries (no gamut stage),
+    // 4: SDR transfer, other primaries: stage 1 straight to 8 bits (3.2).
+    mode : base.u32[..= 4],
+    // The second grid of stage 1: 1023 (HDR10 output) or 255 (mode 4).
+    grid2 : base.u32[..= 1023],
+    peak : base.u32[..= 3],
+    gamut : base.bool,
+    depth : base.u32[..= 12],
+    sample_max : base.u32[..= 4095],
+) + (
+    // Stage 1 terms, indexed by sample: Y', 2(1-Kr)Cr', 2(1-Kb)Cb',
+    // the Cb and Cr terms of G' (negated), all times 65535 * 2^46.
+    term_y : array[4096] base.u64,
+    term_rv : array[4096] base.u64,
+    term_bu : array[4096] base.u64,
+    term_gu : array[4096] base.u64,
+    term_gv : array[4096] base.u64,
+    // The same terms times 1023 * 2^46 (HDR10 output).
+    term10_y : array[4096] base.u64,
+    term10_rv : array[4096] base.u64,
+    term10_bu : array[4096] base.u64,
+    term10_gu : array[4096] base.u64,
+    term10_gv : array[4096] base.u64,
+    // YCgCo (matrix 8) also has Cg in R' and Co in B'; zero otherwise.
+    term_ru : array[4096] base.u64,
+    term_bv : array[4096] base.u64,
+    term10_ru : array[4096] base.u64,
+    term10_bv : array[4096] base.u64,
+    // Stage 2 fused for this configuration: lin[e] = linear(e).
+    lin : array[65536] base.u32,
+    // HLG: the start of pq_code's scan, pq_bucket[i] = #{ j : U_j <= the
+    // smallest f of bucket i }. Buckets: f >> 6 below 2^20 (i < 16384),
+    // then for each 4 octaves [2^(16 + 4k), 2^(20 + 4k)), k = 1 ..= 5, the
+    // top 14 bits (f >> (6 + 4k), 1024 ..= 16383), 15360 each.
+    pq_bucket : array[93184] base.u16,
+    // Stage 4 by bucket: sdr_bucket[b] = #{ j : t_j <= b * 2^12 }.
+    sdr_bucket : array[65536] base.u8,
+)
+
+// configure! prepares a conversion. depth: 8 to 12; full: 0 studio range,
+// 1 full range; matrix: H.273 MatrixCoefficients 1, 5, 6, 7 or 9 (Kr and
+// Kb exact decimals, H.273 Table 4); transfer and primaries: H.273 code
+// points (16 PQ, 18 HLG, else an SDR transfer; 9 BT.2020); peak: the
+// mastering display maximum luminance in cd/m^2 (0 when unknown), which
+// picks the EETF table.
+pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
+        transfer: base.u32, primaries: base.u32, peak: base.u32) base.status {
+    var n : base.u32[..= 12]
+    var extra : base.u32
+    var shift : base.u32[..= 4]
+    var scale : base.u64[..= 16]
+    var offset_y : base.u64[..= 4096]
+    var center : base.u64[..= 2048]
+    var den_y : base.u64[..= 0x1_0000]
+    var den_c : base.u64[..= 0x1_0000]
+    var kr : base.u64[..= 9999]
+    var kb : base.u64[..= 9999]
+    var kg : base.u64[..= 10000]
+    var status : base.status
+    var grid : base.u32[..= 2]
+    var first : base.u32[..= 14]
+
+    if (args.depth < 8) or (args.depth > 12) or (args.full > 1) {
+        return "#bad configuration"
+    }
+    if args.matrix == 1 {
+        kr = 2126
+        kb = 722
+    } else if (args.matrix == 5) or (args.matrix == 6) {
+        kr = 2990
+        kb = 1140
+    } else if args.matrix == 7 {
+        kr = 2120
+        kb = 870
+    } else if args.matrix == 9 {
+        kr = 2627
+        kb = 593
+    } else if args.matrix == 4 {
+        kr = 3000  // FCC (H.273 MatrixCoefficients 4).
+        kb = 1100
+    } else if args.matrix == 8 {
+        kr = 0  // YCgCo: no Kr, Kb.
+        kb = 0
+    } else {
+        return "#bad configuration"
+    }
+    this.gamut = args.primaries == 9
+    if args.transfer == 16 {
+        this.mode = 0
+        if not this.gamut {
+            this.mode = 3
+        }
+    } else if args.transfer == 18 {
+        this.mode = 1
+    } else if this.gamut {
+        this.mode = 2
+    } else {
+        this.mode = 4
+    }
+    // The second grid: 1023 for HDR10 output, 255 for the direct output of
+    // mode 4.
+    this.grid2 = 1023
+    if this.mode == 4 {
+        this.grid2 = 255
+    }
+    n = args.depth.min(no_more_than: 12)
+    this.depth = n
+    this.sample_max = ((1 as base.u32) << n) - 1
+    extra = n ~mod- 8
+    shift = extra.min(no_more_than: 4)
+    scale = (1 as base.u64) << shift
+    center = (128 as base.u64) << shift
+    if args.full == 0 {
+        offset_y = 16 * scale
+        den_y = 219 * scale
+        den_c = 224 * scale
+    } else {
+        offset_y = 0
+        den_y = ((1 as base.u64) << n) - 1
+        den_c = den_y
+    }
+    kg = (10000 ~sat- kr) ~sat- kb
+    // The 16-bit grid (65535, the HDR conversion) and the second grid
+    // (grid2). Slots: 0 Y', 1 Cr' in R', 2 Cb' in B', 3 Cb' in G', 4 Cr' in
+    // G', 5 Cb' in R', 6 Cr' in B'; negative: a subtracted term.
+    grid = 0
+    while grid < 2 {
+        first = grid * 7
+        // Y' = (Y - offset)/den_y.
+        status = this.fill!(which: first + 0, p: 1, q: den_y, offset: offset_y, negative: false)
+        if not status.is_ok() {
+            return status
+        }
+        if args.matrix == 8 {
+            // H.273 (MatrixCoefficients 8): G' = Y' + Cg', R' = Y' - Cg' +
+            // Co', B' = Y' - Cg' - Co', with Cg' in the Cb plane and Co' in
+            // the Cr plane.
+            status = this.fill!(which: first + 1, p: 1, q: den_c, offset: center, negative: false)
+            if status.is_ok() {
+                status = this.fill!(which: first + 2, p: 1, q: den_c, offset: center, negative: true)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 3, p: 1, q: den_c, offset: center, negative: false)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 4, p: 0, q: 1, offset: center, negative: false)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 5, p: 1, q: den_c, offset: center, negative: true)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 6, p: 1, q: den_c, offset: center, negative: true)
+            }
+        } else {
+            // R' = Y' + 2(1 - Kr) Cr', B' = Y' + 2(1 - Kb) Cb',
+            // G' = Y' - (2 Kb (1 - Kb)/Kg) Cb' - (2 Kr (1 - Kr)/Kg) Cr'.
+            status = this.fill!(which: first + 1, p: 2 * (10000 - kr), q: 10000 * den_c, offset: center, negative: false)
+            if status.is_ok() {
+                status = this.fill!(which: first + 2, p: 2 * (10000 - kb), q: 10000 * den_c, offset: center, negative: false)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 3, p: (2 * kb) * (10000 - kb), q: (10000 * kg) ~mod* den_c, offset: center, negative: true)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 4, p: (2 * kr) * (10000 - kr), q: (10000 * kg) ~mod* den_c, offset: center, negative: true)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 5, p: 0, q: 1, offset: center, negative: false)
+            }
+            if status.is_ok() {
+                status = this.fill!(which: first + 6, p: 0, q: 1, offset: center, negative: false)
+            }
+        }
+        if not status.is_ok() {
+            return status
+        }
+        grid += 1
+    }
+    // The smallest table peak at or above the mastering peak (hdr.md stage 2).
+    this.peak = 3
+    if args.peak > 0 {
+        if args.peak <= 1000 {
+            this.peak = 0
+        } else if args.peak <= 2000 {
+            this.peak = 1
+        } else if args.peak <= 4000 {
+            this.peak = 2
+        }
+    }
+    if this.mode == 1 {
+        this.peak = 0  // HLG is displayed at 1000 cd/m^2.
+    }
+    this.fill_buckets!()
+    if this.mode <> 4 {
+        this.fill_linear!()
+    }
+    if this.mode == 1 {
+        this.fill_pq_buckets!()
+    }
+    return ok
+}
+
+// fill_linear! composes stage 2's tables for the configured mode and peak.
+pri func converter.fill_linear!() {
+    var e : base.u32
+
+    e = 0
+    while e < 65536 {
+        this.lin[e] = this.linear(e: e)
+        e += 1
+    }
+}
+
+// fill_buckets! sets sdr_bucket from the stage 4 thresholds.
+pri func converter.fill_buckets!() {
+    var b : base.u32
+    var j : base.u32[..= 255]
+
+    j = 0
+    b = 0
+    while b < 65536 {
+        while j < 255,
+                inv b < 65536,
+        {
+            if (SDR_T255[j] as base.u64) > ((b as base.u64) << 12) {
+                break
+            }
+            j += 1
+        }
+        this.sdr_bucket[b] = j as base.u8
+        b += 1
+    }
+}
+
+// fill! sets term table `which` at every sample v to
+// ceil(2^46 * 65535 * (p/q) * (v - offset)) (which 0 to 2, plus the bias
+// for 0) or to ceil(-2^46 * 65535 * (p/q) * (v - offset)) (which 3 and 4,
+// the subtracted G' terms), in two's complement. W = floor(2^46 * 65535 *
+// p / q) and its remainder r come from a bitwise long division; then the
+// exact value of the product is k W + k r / q for k = v - offset.
+pri func converter.fill!(which: base.u32, p: base.u64, q: base.u64, offset: base.u64, negative: base.bool) base.status {
+    var numerator : base.u64
+    var w : base.u64
+    var r : base.u64
+    var i : base.u32
+    var v : base.u64
+    var k : base.u64
+    var part : base.u64
+    var value : base.u64
+    var q : base.u64
+    var up : base.bool
+
+    if args.q == 0 {
+        return "#bad configuration"
+    }
+    if (args.q >= 0x100_0000_0000) or (args.p >= 0x1_0000_0000) {
+        return "#bad configuration"
+    }
+    q = args.q
+    if args.which < 7 {
+        numerator = args.p ~mod* 65535
+    } else {
+        numerator = args.p ~mod* (this.grid2 as base.u64)
+    }
+    w = numerator / q.max(no_less_than: 1)
+    r = numerator % q.max(no_less_than: 1)
+    i = 0
+    while i < 46 {
+        r = r ~mod<< 1
+        w = w ~mod<< 1
+        if r >= q {
+            r ~mod-= q
+            w ~mod+= 1
+        }
+        i += 1
+    }
+    v = 0
+    while v < 4096 {
+        if v > (this.sample_max as base.u64) {
+            break
+        }
+        // up: round the product (positive term) up, else round it down
+        // and negate (a subtracted term rounded up).
+        up = not args.negative
+        if v >= args.offset {
+            k = v - args.offset
+            if up {
+                part = ((k ~mod* r) ~mod+ (q ~mod- 1)) / q.max(no_less_than: 1)
+            } else {
+                part = (k ~mod* r) / q.max(no_less_than: 1)
+            }
+            value = (k ~mod* w) ~mod+ part
+        } else {
+            k = args.offset ~mod- v
+            if up {
+                part = (k ~mod* r) / q.max(no_less_than: 1)
+            } else {
+                part = ((k ~mod* r) ~mod+ (q ~mod- 1)) / q.max(no_less_than: 1)
+            }
+            value = 0 ~mod- ((k ~mod* w) ~mod+ part)
+        }
+        if args.negative {
+            value = 0 ~mod- value
+        }
+        if args.which == 0 {
+            this.term_y[v] = value ~mod+ STAGE1_BIAS
+        } else if args.which == 1 {
+            this.term_rv[v] = value
+        } else if args.which == 2 {
+            this.term_bu[v] = value
+        } else if args.which == 3 {
+            this.term_gu[v] = value
+        } else if args.which == 4 {
+            this.term_gv[v] = value
+        } else if args.which == 5 {
+            this.term_ru[v] = value
+        } else if args.which == 6 {
+            this.term_bv[v] = value
+        } else if args.which == 7 {
+            this.term10_y[v] = value ~mod+ STAGE1_BIAS
+        } else if args.which == 8 {
+            this.term10_rv[v] = value
+        } else if args.which == 9 {
+            this.term10_bu[v] = value
+        } else if args.which == 10 {
+            this.term10_gu[v] = value
+        } else if args.which == 11 {
+            this.term10_gv[v] = value
+        } else if args.which == 12 {
+            this.term10_ru[v] = value
+        } else {
+            this.term10_bv[v] = value
+        }
+        v += 1
+    }
+    return ok
+}
+
+// stage1 rounds a biased sum of terms to the 16-bit grid:
+// clamp(floor(x + 1/2), 0, 65535) for x = (sum - bias) / 2^46.
+pri func converter.stage1(sum: base.u64) base.u32[..= 65535] {
+    var t : base.u64
+
+    t = args.sum ~mod+ STAGE1_HALF
+    if t < STAGE1_BIAS {
+        return 0
+    }
+    t -= STAGE1_BIAS
+    t = t >> 46
+    return t.min(no_more_than: 65535) as base.u32
+}
+
+// linear maps a 16-bit non-linear value to Q28 linear light relative to SDR
+// white (stage 2) for the PQ and BT.1886 modes.
+pri func converter.linear(e: base.u32[..= 65535]) base.u32 {
+    var e4 : base.u32[..= 65535]
+
+    if this.mode == 2 {
+        return BT1886[args.e]
+    }
+    if this.peak == 0 {
+        e4 = EETF1000[args.e] as base.u32
+    } else if this.peak == 1 {
+        e4 = EETF2000[args.e] as base.u32
+    } else if this.peak == 2 {
+        e4 = EETF4000[args.e] as base.u32
+    } else {
+        e4 = EETF10000[args.e] as base.u32
+    }
+    return PQ_SDR[e4]
+}
+
+// fill_pq_buckets! sets pq_bucket from PQ_U.
+pri func converter.fill_pq_buckets!() {
+    var i : base.u32
+    var k : base.u32[..= 4]
+    var local : base.u32
+    var group : base.u32
+    var lower : base.u64
+    var j : base.u32[..= 65535]
+
+    j = 0
+    i = 0
+    while i < 93184 {
+        if i < 16384 {
+            lower = (i as base.u64) << 6
+        } else {
+            local = i - 16384
+            group = local / 15360
+            k = group.min(no_more_than: 4)
+            local = local ~mod- (k * 15360)
+            local = (local ~mod+ 1024) & 0x3FFF
+            lower = (local as base.u64) << (10 + (4 * k))
+        }
+        while j < 65535,
+                inv i < 93184,
+        {
+            if PQ_U[j] > lower {
+                break
+            }
+            j += 1
+        }
+        this.pq_bucket[i] = j as base.u16
+        i += 1
+    }
+}
+
+// pq_code is #{ j in 1 ..= 65535 : f >= U_j } for f in Q40 cd/m^2 / 10000,
+// U_j at PQ_U[j - 1] (increasing): from the bucket of f, count the few
+// thresholds inside it (at most 7 for these buckets).
+pri func converter.pq_code(f: base.u64) base.u32[..= 65535] {
+    var j : base.u32[..= 65535]
+    var i : base.u64
+    var start : base.u32
+
+    if args.f >= 0x100_0000_0000 {
+        return 65535  // U_65535 < 2^40.
+    }
+    if args.f < 0x10_0000 {
+        i = args.f >> 6
+        start = this.pq_bucket[i] as base.u32
+    } else if args.f < 0x100_0000 {
+        i = (args.f >> 10) + 15360
+        start = this.pq_bucket[i] as base.u32
+    } else if args.f < 0x1000_0000 {
+        i = (args.f >> 14) + 30720
+        start = this.pq_bucket[i] as base.u32
+    } else if args.f < 0x1_0000_0000 {
+        i = (args.f >> 18) + 46080
+        start = this.pq_bucket[i] as base.u32
+    } else if args.f < 0x10_0000_0000 {
+        i = (args.f >> 22) + 61440
+        start = this.pq_bucket[i] as base.u32
+    } else {
+        i = (args.f >> 26) + 76800
+        start = this.pq_bucket[i] as base.u32
+    }
+    j = start.min(no_more_than: 65535)
+    while j < 65535 {
+        if args.f < PQ_U[j] {
+            break
+        }
+        j += 1
+    }
+    return j
+}
+
+// sdr_code is #{ j in 1 ..= 255 : v >= t_j } (stage 4, N = 255).
+// From the bucket of v, count the few thresholds inside it.
+pri func converter.sdr_code(v: base.u64) base.u32[..= 255] {
+    var j : base.u32[..= 255]
+    var b : base.u64
+
+    if args.v >= 0x1000_0000 {
+        return 255  // t_255 < 2^28.
+    }
+    b = args.v >> 12
+    j = this.sdr_bucket[b] as base.u32
+    while j < 255 {
+        if args.v < (SDR_T255[j] as base.u64) {
+            break
+        }
+        j += 1
+    }
+    return j
+}
+
+// gamut_row is stage 3 for one output channel: floor((sum_j m_j l_j +
+// 2^27) / 2^28) in two's complement, clipped to [0, 2^28].
+pri func converter.gamut_row(row: base.u32[..= 2], r: base.u64, g: base.u64, b: base.u64) base.u64 {
+    var s : base.u64
+
+    s = GAMUT[args.row * 3] ~mod* args.r
+    s ~mod+= GAMUT[(args.row * 3) + 1] ~mod* args.g
+    s ~mod+= GAMUT[(args.row * 3) + 2] ~mod* args.b
+    s ~mod+= 0x800_0000
+    if (s >> 63) <> 0 {
+        return 0
+    }
+    s = s >> 28
+    return s.min(no_more_than: 0x1000_0000)
+}
+
+// nonlinear is stage 1 alone (for the proofs): e_R << 32 | e_G << 16 | e_B.
+pub func converter.nonlinear(y: base.u32, cb: base.u32, cr: base.u32) base.u64 {
+    var y0 : base.u32[..= 4095]
+    var u : base.u32[..= 4095]
+    var v : base.u32[..= 4095]
+    var r : base.u64
+    var g : base.u64
+    var b : base.u64
+
+    y0 = args.y.min(no_more_than: this.sample_max)
+    u = args.cb.min(no_more_than: this.sample_max)
+    v = args.cr.min(no_more_than: this.sample_max)
+    r = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
+    g = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
+    b = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+    return ((this.stage1(sum: r) as base.u64) << 32) | ((this.stage1(sum: g) as base.u64) << 16) |
+            (this.stage1(sum: b) as base.u64)
+}
+
+// pixel converts one sample triple to a BGRA8 pixel (alpha 0xFF).
+pub func converter.pixel(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
+    var y0 : base.u32[..= 4095]
+    var u : base.u32[..= 4095]
+    var v : base.u32[..= 4095]
+    var e_r : base.u32[..= 65535]
+    var e_g : base.u32[..= 65535]
+    var e_b : base.u32[..= 65535]
+    var l_r : base.u64
+    var l_g : base.u64
+    var l_b : base.u64
+    var h_r : base.u64
+    var h_g : base.u64
+    var h_b : base.u64
+    var ys : base.u64
+    var gain : base.u64
+    var o_r : base.u64
+    var o_g : base.u64
+    var o_b : base.u64
+    var sum : base.u64
+    var k_r : base.u32[..= 1023]
+    var k_g : base.u32[..= 1023]
+    var k_b : base.u32[..= 1023]
+
+    y0 = args.y.min(no_more_than: this.sample_max)
+    u = args.cb.min(no_more_than: this.sample_max)
+    v = args.cr.min(no_more_than: this.sample_max)
+    if this.mode == 4 {
+        // Direct output (hdr.md section 3.2): stage 1 on the 255 grid.
+        sum = (this.term10_y[y0] ~mod+ this.term10_ru[u]) ~mod+ this.term10_rv[v]
+        k_r = this.stage1_10(sum: sum)
+        sum = (this.term10_y[y0] ~mod+ this.term10_gu[u]) ~mod+ this.term10_gv[v]
+        k_g = this.stage1_10(sum: sum)
+        sum = (this.term10_y[y0] ~mod+ this.term10_bu[u]) ~mod+ this.term10_bv[v]
+        k_b = this.stage1_10(sum: sum)
+        return 0xFF00_0000 | (k_r.min(no_more_than: 255) << 16) | (k_g.min(no_more_than: 255) << 8) |
+                k_b.min(no_more_than: 255)
+    }
+    sum = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
+    e_r = this.stage1(sum: sum)
+    sum = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
+    e_g = this.stage1(sum: sum)
+    sum = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+    e_b = this.stage1(sum: sum)
+    if this.mode == 1 {
+        // HLG (hdr.md 3.1): scene light, Ys on the 16-bit grid, the OOTF gain
+        // at 1000 cd/m^2, display light in Q40 of 10000 cd/m^2, the 16-bit PQ
+        // code, then the PQ path with P = 1000.
+        h_r = HLG_INV[e_r] as base.u64
+        h_g = HLG_INV[e_g] as base.u64
+        h_b = HLG_INV[e_b] as base.u64
+        ys = ((((2627 * h_r) + (6780 * h_g) + (593 * h_b)) * 65535) + (5000 * 0x1000_0000)) / 10000
+        ys = ys >> 28
+        ys = ys.min(no_more_than: 65535)
+        gain = HLG_GAIN[ys] as base.u64
+        e_r = this.pq_code(f: ((gain * h_r) + 0x5_0000) / 0xA_0000)
+        e_g = this.pq_code(f: ((gain * h_g) + 0x5_0000) / 0xA_0000)
+        e_b = this.pq_code(f: ((gain * h_b) + 0x5_0000) / 0xA_0000)
+    }
+    l_r = this.lin[e_r] as base.u64
+    l_g = this.lin[e_g] as base.u64
+    l_b = this.lin[e_b] as base.u64
+    if this.gamut {
+        o_r = this.gamut_row(row: 0, r: l_r, g: l_g, b: l_b)
+        o_g = this.gamut_row(row: 1, r: l_r, g: l_g, b: l_b)
+        o_b = this.gamut_row(row: 2, r: l_r, g: l_g, b: l_b)
+    } else {
+        o_r = l_r
+        o_g = l_g
+        o_b = l_b
+    }
+    return 0xFF00_0000 | (this.sdr_code(v: o_r) << 16) | (this.sdr_code(v: o_g) << 8) |
+            this.sdr_code(v: o_b)
+}
+
+// stage1_10 is stage1 on the 10-bit grid: clamp(floor(x + 1/2), 0, 1023).
+pri func converter.stage1_10(sum: base.u64) base.u32[..= 1023] {
+    var t : base.u64
+
+    t = args.sum ~mod+ STAGE1_HALF
+    if t < STAGE1_BIAS {
+        return 0
+    }
+    t -= STAGE1_BIAS
+    t = t >> 46
+    t = t.min(no_more_than: this.grid2 as base.u64)
+    return t.min(no_more_than: 1023) as base.u32
+}
+
+// pq10_code is #{ j in 1 ..= 1023 : f >= T_j }, T_j at PQ_T1023[j - 1].
+pri func converter.pq10_code(f: base.u64) base.u32[..= 1023] {
+    var j : base.u32
+    var c : base.u32
+    var bit : base.u32
+
+    j = 0
+    bit = 512
+    while bit > 0 {
+        c = j ~mod+ bit
+        if (c >= 1) and (c <= 1023) {
+            if args.f >= PQ_T1023[c - 1] {
+                j = c
+            }
+        }
+        bit = bit >> 1
+    }
+    return j.min(no_more_than: 1023)
+}
+
+// pixel_hdr10 converts one sample triple of BT.2020 PQ or HLG to an HDR10
+// pixel (R10G10B10A2: R in bits 0 to 9, alpha 3): PQ is stage 1 on the
+// 10-bit grid; HLG is section 3.1's display light at 1000 cd/m^2 encoded
+// as the 10-bit PQ code. Other configurations give 0.
+pub func converter.pixel_hdr10(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
+    var y0 : base.u32[..= 4095]
+    var u : base.u32[..= 4095]
+    var v : base.u32[..= 4095]
+    var sum : base.u64
+    var e_r : base.u32[..= 65535]
+    var e_g : base.u32[..= 65535]
+    var e_b : base.u32[..= 65535]
+    var h_r : base.u64
+    var h_g : base.u64
+    var h_b : base.u64
+    var ys : base.u64
+    var gain : base.u64
+    var o_r : base.u32
+    var o_g : base.u32
+    var o_b : base.u32
+
+    if not this.gamut {
+        return 0
+    }
+    y0 = args.y.min(no_more_than: this.sample_max)
+    u = args.cb.min(no_more_than: this.sample_max)
+    v = args.cr.min(no_more_than: this.sample_max)
+    if this.mode == 0 {
+        sum = (this.term10_y[y0] ~mod+ this.term10_ru[u]) ~mod+ this.term10_rv[v]
+        o_r = this.stage1_10(sum: sum)
+        sum = (this.term10_y[y0] ~mod+ this.term10_gu[u]) ~mod+ this.term10_gv[v]
+        o_g = this.stage1_10(sum: sum)
+        sum = (this.term10_y[y0] ~mod+ this.term10_bu[u]) ~mod+ this.term10_bv[v]
+        o_b = this.stage1_10(sum: sum)
+    } else if this.mode == 1 {
+        sum = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
+        e_r = this.stage1(sum: sum)
+        sum = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
+        e_g = this.stage1(sum: sum)
+        sum = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+        e_b = this.stage1(sum: sum)
+        h_r = HLG_INV[e_r] as base.u64
+        h_g = HLG_INV[e_g] as base.u64
+        h_b = HLG_INV[e_b] as base.u64
+        ys = ((((2627 * h_r) + (6780 * h_g) + (593 * h_b)) * 65535) + (5000 * 0x1000_0000)) / 10000
+        ys = ys >> 28
+        ys = ys.min(no_more_than: 65535)
+        gain = HLG_GAIN[ys] as base.u64
+        o_r = this.pq10_code(f: ((gain * h_r) + 0x5_0000) / 0xA_0000)
+        o_g = this.pq10_code(f: ((gain * h_g) + 0x5_0000) / 0xA_0000)
+        o_b = this.pq10_code(f: ((gain * h_b) + 0x5_0000) / 0xA_0000)
+    } else {
+        return 0
+    }
+    return 0xC000_0000 | (o_b << 20) | (o_g << 10) | o_r
+}
+
+// convert_row! converts one row: y, cb and cr hold samples (one byte at
+// depth 8, else two bytes little-endian), the chroma rows subsampled
+// horizontally by 2^shift (0 or 1, chroma sample x >> shift); dst receives
+// width BGRA8 pixels (hdr10: R10G10B10A2 pixels of pixel_hdr10), each
+// four bytes little-endian.
+pub func converter.convert_row!(dst: slice base.u8, y: roslice base.u8, cb: roslice base.u8,
+        cr: roslice base.u8, width: base.u32, shift: base.u32, hdr10: base.bool) base.status {
+    var x : base.u32
+    var d : slice base.u8
+    var ys : roslice base.u8
+    var us : roslice base.u8
+    var vs : roslice base.u8
+    var sy : base.u32
+    var su : base.u32
+    var sv : base.u32
+    var p : base.u32
+    var step : base.u32
+
+    if args.shift > 1 {
+        return "#bad row"
+    }
+    d = args.dst
+    ys = args.y
+    us = args.cb
+    vs = args.cr
+    step = 1
+    if this.depth > 8 {
+        step = 2
+    }
+    x = 0
+    while x < args.width {
+        if step == 1 {
+            if (ys.length() < 1) or (us.length() < 1) or (vs.length() < 1) {
+                return "#bad row"
+            }
+            sy = ys[0] as base.u32
+            su = us[0] as base.u32
+            sv = vs[0] as base.u32
+            ys = ys[1 ..]
+            if (args.shift == 0) or ((x & 1) == 1) {
+                us = us[1 ..]
+                vs = vs[1 ..]
+            }
+        } else {
+            if (ys.length() < 2) or (us.length() < 2) or (vs.length() < 2) {
+                return "#bad row"
+            }
+            sy = (ys[0] as base.u32) | ((ys[1] as base.u32) << 8)
+            su = (us[0] as base.u32) | ((us[1] as base.u32) << 8)
+            sv = (vs[0] as base.u32) | ((vs[1] as base.u32) << 8)
+            ys = ys[2 ..]
+            if (args.shift == 0) or ((x & 1) == 1) {
+                us = us[2 ..]
+                vs = vs[2 ..]
+            }
+        }
+        if d.length() < 4 {
+            return "#bad row"
+        }
+        if args.hdr10 {
+            p = this.pixel_hdr10(y: sy, cb: su, cr: sv)
+        } else {
+            p = this.pixel(y: sy, cb: su, cr: sv)
+        }
+        d[0] = (p & 0xFF) as base.u8
+        d[1] = ((p >> 8) & 0xFF) as base.u8
+        d[2] = ((p >> 16) & 0xFF) as base.u8
+        d[3] = ((p >> 24) & 0xFF) as base.u8
+        d = d[4 ..]
+        x ~mod+= 1
+    }
+    return ok
+}

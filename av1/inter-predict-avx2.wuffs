@@ -1,0 +1,915 @@
+// Interior stripes of sixteen columns or a pair of them. The caller has
+// checked the entire tap window, including inactive taps. Byte predictors
+// with zero horizontal phase or paired four- or six-tap stripes come first.
+// The remaining paths center Q4 intermediates at the sample midpoint.
+pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32, columns: base.u32[..= 128],
+        rows: base.u32[..= 135], kernel_x: base.u32[..= 5], kernel_y: base.u32[..= 5],
+        phase_x: base.u32[..= 15], phase_y: base.u32[..= 15],
+        sample_shift: base.u32[..= 1], compound_bias: base.u32[..= 24576]) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var sse : base.x86_sse42_utility
+    var wx0 : base.x86_m256i
+    var wx1 : base.x86_m256i
+    var wx2 : base.x86_m256i
+    var wx3 : base.x86_m256i
+    var wy0 : base.x86_m256i
+    var wy1 : base.x86_m256i
+    var wy2 : base.x86_m256i
+    var wy3 : base.x86_m256i
+    var zero : base.x86_m256i
+    var mask : base.x86_m256i
+    var horizontal_round : base.x86_m256i
+    var vertical_round : base.x86_m256i
+    var output_bias : base.x86_m256i
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var c : base.x86_m256i
+    var d : base.x86_m256i
+    var lo : base.x86_m256i
+    var hi : base.x86_m256i
+    var r0 : base.x86_m256i
+    var r1 : base.x86_m256i
+    var r2 : base.x86_m256i
+    var r3 : base.x86_m256i
+    var r4 : base.x86_m256i
+    var r5 : base.x86_m256i
+    var r6 : base.x86_m256i
+    var r7 : base.x86_m256i
+    var result : base.x86_m256i
+    var lower : base.x86_m128i
+    var upper : base.x86_m128i
+    var first : base.x86_m128i
+    var second : base.x86_m128i
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var tail : slice base.u8
+    var off : base.u64
+    var out : base.u64
+    var row : base.u32[..= 135]
+    var col : base.u32[..= 128]
+    var limit : base.u32[..= 135]
+    var two : base.bool
+    var even : base.x86_m256i
+    var odd : base.x86_m256i
+    var s0 : base.x86_m256i
+    var s1 : base.x86_m256i
+    var s2 : base.x86_m256i
+    var s3 : base.x86_m256i
+    var s4 : base.x86_m256i
+    var s5 : base.x86_m256i
+    var bytes : base.bool
+    var compound : base.bool
+
+    // Neither row cursor wraps. An initial column contributes at most
+    // 256 bytes and at most 137 strides of u32 bytes are added, so
+    // even the final post-increment fits in 40 bits. Every vector
+    // access also checks the remaining length of its slice.
+    bytes = args.sample_shift == 0
+    compound = args.compound_bias <> 0
+    zero = util.make_m256i_zeroes()
+    mask = util.make_m256i_repeat_u16(a: 1023)
+    // A vertical-only byte prediction has no intermediate rounding.
+    // Halve every (even) tap and accumulate in signed words. The positive
+    // and negative coefficient sums are at most 92 and 28 respectively,
+    // so the dot products are in [-7140, 23460]. Adding the compound
+    // offset and rounding in advance gives unsigned values in
+    // [17438, 48038], so the final compound shift is logical.
+    if bytes and (args.phase_x == 0) {
+        wy0 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 0))
+        wy1 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 2))
+        wy2 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 4))
+        wy3 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 6))
+        vertical_round = util.make_m256i_repeat_u16(a: 32)
+        if compound {
+            vertical_round = util.make_m256i_repeat_u16(a: 24578)
+        }
+        while (col <= 112) and (col < args.columns) {
+            off = col as base.u64
+            out = off
+            if compound {
+                out = (col * 2) as base.u64
+            }
+            two = (col + 32) <= args.columns
+            col += 16
+            if two and (col <= 112) {
+                col += 16
+            }
+            row = 0
+            while (row < 135) and (row < args.rows) {
+                if off > args.src.length() {
+                    return false
+                }
+                src = args.src[off ..]
+                off ~mod+= args.src_stride as base.u64
+                if two {
+                    if src.length() < 32 {
+                        return false
+                    }
+                    r7 = util.make_m256i_slice256(a: src)
+                } else if src.length() >= 16 {
+                    lower = sse.make_m128i_slice128(a: src)
+                    r7 = zero._mm256_inserti128_si256(b: lower, imm8: 0)
+                } else {
+                    return false
+                }
+                if args.phase_y == 0 {
+                    lo = r7._mm256_unpacklo_epi8(b: zero)._mm256_slli_epi16(imm8: 6)
+                    hi = r7._mm256_unpackhi_epi8(b: zero)._mm256_slli_epi16(imm8: 6)
+                    lo = lo._mm256_add_epi16(b: vertical_round)
+                    hi = hi._mm256_add_epi16(b: vertical_round)
+                } else if row >= 7 {
+                    a = r0._mm256_unpacklo_epi8(b: r1)._mm256_maddubs_epi16(b: wy0)
+                    b = r2._mm256_unpacklo_epi8(b: r3)._mm256_maddubs_epi16(b: wy1)
+                    c = r4._mm256_unpacklo_epi8(b: r5)._mm256_maddubs_epi16(b: wy2)
+                    d = r6._mm256_unpacklo_epi8(b: r7)._mm256_maddubs_epi16(b: wy3)
+                    lo = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: d))
+                    lo = lo._mm256_add_epi16(b: vertical_round)
+                    a = r0._mm256_unpackhi_epi8(b: r1)._mm256_maddubs_epi16(b: wy0)
+                    b = r2._mm256_unpackhi_epi8(b: r3)._mm256_maddubs_epi16(b: wy1)
+                    c = r4._mm256_unpackhi_epi8(b: r5)._mm256_maddubs_epi16(b: wy2)
+                    d = r6._mm256_unpackhi_epi8(b: r7)._mm256_maddubs_epi16(b: wy3)
+                    hi = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: d))
+                    hi = hi._mm256_add_epi16(b: vertical_round)
+                }
+                if (args.phase_y == 0) or (row >= 7) {
+                    if out > args.dst.length() {
+                        return false
+                    }
+                    dst = args.dst[out ..]
+                    out ~mod+= args.dst_stride as base.u64
+                    if compound {
+                        lo = lo._mm256_srli_epi16(imm8: 2)
+                        hi = hi._mm256_srli_epi16(imm8: 2)
+                        if dst.length() < 32 {
+                            return false
+                        }
+                        lo._mm256_permute2x128_si256(b: hi, imm8: 0x20).store_slice256!(a: dst)
+                        if two {
+                            if dst.length() < 64 {
+                                return false
+                            }
+                            tail = dst[32 .. 64]
+                            lo._mm256_permute2x128_si256(b: hi, imm8: 0x31).store_slice256!(a: tail)
+                        }
+                    } else {
+                        lo = lo._mm256_srai_epi16(imm8: 6)
+                        hi = hi._mm256_srai_epi16(imm8: 6)
+                        first = lo._mm256_castsi256_si128()
+                        second = hi._mm256_castsi256_si128()
+                        if dst.length() < 16 {
+                            return false
+                        }
+                        first._mm_packus_epi16(b: second).store_slice128!(a: dst)
+                        if two {
+                            if dst.length() < 32 {
+                                return false
+                            }
+                            tail = dst[16 .. 32]
+                            first = lo._mm256_extracti128_si256(imm8: 1)
+                            second = hi._mm256_extracti128_si256(imm8: 1)
+                            first._mm_packus_epi16(b: second).store_slice128!(a: tail)
+                        }
+                    }
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = r7
+                row += 1
+            }
+        }
+        return true
+    }
+
+    // Two stripes together. Even and odd output positions get separate
+    // vectors and separate row windows, so each horizontal tap pair
+    // needs just two 32-byte loads. Restore raster order at the store.
+    // Halving the even horizontal coefficients gives the same Q4 result
+    // with (sum + 2) >> 2, including negative values. Those results are
+    // in [-1785, 5865]. Even the extreme vertical sums fit i32 and
+    // adding the compound bias before the shift still packs to i16.
+    if bytes and ((args.columns & 31) == 0) and (args.phase_x <> 0) and
+            (args.kernel_x <> 2) and ((args.phase_y == 0) or (args.kernel_y <> 2)) {
+        // The middle four taps alone suffice for smooth phases 2..6
+        // and 10..14, plus all bilinear and small-block filters. Four
+        // rows instead of six also reduce vector register pressure.
+        if (args.phase_y <> 0) and
+                ((args.kernel_x >= 3) or ((args.kernel_x == 1) and
+                ((args.phase_x & 7) >= 2) and ((args.phase_x & 7) <= 6))) and
+                ((args.kernel_y >= 3) or ((args.kernel_y == 1) and
+                ((args.phase_y & 7) >= 2) and ((args.phase_y & 7) <= 6))) {
+            horizontal_round = util.make_m256i_repeat_u16(a: 2)
+            vertical_round = util.make_m256i_repeat_u32(a: 1024)
+            if compound {
+                vertical_round = util.make_m256i_repeat_u32(a: (args.compound_bias << 7) + 64)
+            }
+            wx0 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 2))
+            wx1 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 4))
+            wy0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                    kernel: args.kernel_y, phase: args.phase_y, tap: 2, bytes: false))
+            wy1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                    kernel: args.kernel_y, phase: args.phase_y, tap: 4, bytes: false))
+            while (col <= 96) and (col < args.columns) {
+                off = (col as base.u64) + (2 * (args.src_stride as base.u64))
+                row = 2
+                limit = args.rows ~sat- 2
+                out = col as base.u64
+                if compound {
+                    out = (col * 2) as base.u64
+                }
+                col += 32
+                while (row < 135) and (row < limit) {
+                    if off > args.src.length() {
+                        return false
+                    }
+                    src = args.src[off ..]
+                    off ~mod+= args.src_stride as base.u64
+                    if src.length() < 37 {
+                        return false
+                    }
+                    a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_maddubs_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[4 .. 36])._mm256_maddubs_epi16(b: wx1)
+                    a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: horizontal_round)
+                    r3 = a._mm256_srai_epi16(imm8: 2)
+                    a = util.make_m256i_slice256(a: src[3 .. 35])._mm256_maddubs_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[5 .. 37])._mm256_maddubs_epi16(b: wx1)
+                    a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: horizontal_round)
+                    s3 = a._mm256_srai_epi16(imm8: 2)
+                    if row >= 5 {
+                        a = r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                        b = r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                        lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: vertical_round)
+                        a = r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                        b = r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                        hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: vertical_round)
+                        if compound {
+                            lo = lo._mm256_srai_epi32(imm8: 7)
+                            hi = hi._mm256_srai_epi32(imm8: 7)
+                        } else {
+                            lo = lo._mm256_srai_epi32(imm8: 11)
+                            hi = hi._mm256_srai_epi32(imm8: 11)
+                        }
+                        even = lo._mm256_packs_epi32(b: hi)
+                        a = s0._mm256_unpacklo_epi16(b: s1)._mm256_madd_epi16(b: wy0)
+                        b = s2._mm256_unpacklo_epi16(b: s3)._mm256_madd_epi16(b: wy1)
+                        lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: vertical_round)
+                        a = s0._mm256_unpackhi_epi16(b: s1)._mm256_madd_epi16(b: wy0)
+                        b = s2._mm256_unpackhi_epi16(b: s3)._mm256_madd_epi16(b: wy1)
+                        hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: vertical_round)
+                        if compound {
+                            lo = lo._mm256_srai_epi32(imm8: 7)
+                            hi = hi._mm256_srai_epi32(imm8: 7)
+                        } else {
+                            lo = lo._mm256_srai_epi32(imm8: 11)
+                            hi = hi._mm256_srai_epi32(imm8: 11)
+                        }
+                        odd = lo._mm256_packs_epi32(b: hi)
+                        if out > args.dst.length() {
+                            return false
+                        }
+                        dst = args.dst[out ..]
+                        out ~mod+= args.dst_stride as base.u64
+                        if compound {
+                            if dst.length() < 64 {
+                                return false
+                            }
+                            tail = dst[32 .. 64]
+                            lo = even._mm256_unpacklo_epi16(b: odd)
+                            hi = even._mm256_unpackhi_epi16(b: odd)
+                            lo._mm256_permute2x128_si256(b: hi, imm8: 0x20).store_slice256!(a: dst)
+                            lo._mm256_permute2x128_si256(b: hi, imm8: 0x31).store_slice256!(a: tail)
+                        } else if dst.length() >= 32 {
+                            tail = dst[16 .. 32]
+                            lower = even._mm256_castsi256_si128()
+                            upper = even._mm256_extracti128_si256(imm8: 1)
+                            first = lower._mm_packus_epi16(b: upper)
+                            lower = odd._mm256_castsi256_si128()
+                            upper = odd._mm256_extracti128_si256(imm8: 1)
+                            second = lower._mm_packus_epi16(b: upper)
+                            first._mm_unpacklo_epi8(b: second).store_slice128!(a: dst)
+                            first._mm_unpackhi_epi8(b: second).store_slice128!(a: tail)
+                        } else {
+                            return false
+                        }
+                    }
+                    r0 = r1
+                    r1 = r2
+                    r2 = r3
+                    s0 = s1
+                    s1 = s2
+                    s2 = s3
+                    row += 1
+                }
+            }
+            return true
+        }
+        wx0 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 1))
+        wx1 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 3))
+        wx2 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 5))
+        if args.phase_y == 0 {
+            // Collapse two rounds. floor((floor((S + 2) / 4) + 8) / 16)
+            // equals floor((S + 34) / 64), even for negative S.
+            horizontal_round = util.make_m256i_repeat_u16(a: 34)
+            if compound {
+                horizontal_round = util.make_m256i_repeat_u16(a: 24578)
+            }
+            while (col <= 96) and (col < args.columns) {
+                off = col as base.u64
+                row = 0
+                out = col as base.u64
+                if compound {
+                    out = (col * 2) as base.u64
+                }
+                col += 32
+                while (row < 135) and (row < args.rows) {
+                    if off > args.src.length() {
+                        return false
+                    }
+                    src = args.src[off ..]
+                    off ~mod+= args.src_stride as base.u64
+                    if src.length() < 38 {
+                        return false
+                    }
+                    a = util.make_m256i_slice256(a: src[1 .. 33])._mm256_maddubs_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[3 .. 35])._mm256_maddubs_epi16(b: wx1)
+                    c = util.make_m256i_slice256(a: src[5 .. 37])._mm256_maddubs_epi16(b: wx2)
+                    even = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                    a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_maddubs_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[4 .. 36])._mm256_maddubs_epi16(b: wx1)
+                    c = util.make_m256i_slice256(a: src[6 .. 38])._mm256_maddubs_epi16(b: wx2)
+                    odd = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                    if compound {
+                        even = even._mm256_srli_epi16(imm8: 2)
+                        odd = odd._mm256_srli_epi16(imm8: 2)
+                    } else {
+                        even = even._mm256_srai_epi16(imm8: 6)
+                        odd = odd._mm256_srai_epi16(imm8: 6)
+                    }
+                    if out > args.dst.length() {
+                        return false
+                    }
+                    dst = args.dst[out ..]
+                    out ~mod+= args.dst_stride as base.u64
+                    if compound {
+                        if dst.length() < 64 {
+                            return false
+                        }
+                        tail = dst[32 .. 64]
+                        lo = even._mm256_unpacklo_epi16(b: odd)
+                        hi = even._mm256_unpackhi_epi16(b: odd)
+                        lo._mm256_permute2x128_si256(b: hi, imm8: 0x20).store_slice256!(a: dst)
+                        lo._mm256_permute2x128_si256(b: hi, imm8: 0x31).store_slice256!(a: tail)
+                    } else if dst.length() >= 32 {
+                        tail = dst[16 .. 32]
+                        lower = even._mm256_castsi256_si128()
+                        upper = even._mm256_extracti128_si256(imm8: 1)
+                        first = lower._mm_packus_epi16(b: upper)
+                        lower = odd._mm256_castsi256_si128()
+                        upper = odd._mm256_extracti128_si256(imm8: 1)
+                        second = lower._mm_packus_epi16(b: upper)
+                        first._mm_unpacklo_epi8(b: second).store_slice128!(a: dst)
+                        first._mm_unpackhi_epi8(b: second).store_slice128!(a: tail)
+                    } else {
+                        return false
+                    }
+                    row += 1
+                }
+            }
+            return true
+        }
+        horizontal_round = util.make_m256i_repeat_u16(a: 2)
+        vertical_round = util.make_m256i_repeat_u32(a: 1024)
+        if compound {
+            vertical_round = util.make_m256i_repeat_u32(a: (args.compound_bias << 7) + 64)
+        }
+        wy0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 1, bytes: false))
+        wy1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 3, bytes: false))
+        wy2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 5, bytes: false))
+        while (col <= 96) and (col < args.columns) {
+            off = (col as base.u64) + (args.src_stride as base.u64)
+            row = 1
+            limit = args.rows ~sat- 1
+            out = col as base.u64
+            if compound {
+                out = (col * 2) as base.u64
+            }
+            col += 32
+            while (row < 135) and (row < limit) {
+                if off > args.src.length() {
+                    return false
+                }
+                src = args.src[off ..]
+                off ~mod+= args.src_stride as base.u64
+                if src.length() < 38 {
+                    return false
+                }
+                a = util.make_m256i_slice256(a: src[1 .. 33])._mm256_maddubs_epi16(b: wx0)
+                b = util.make_m256i_slice256(a: src[3 .. 35])._mm256_maddubs_epi16(b: wx1)
+                c = util.make_m256i_slice256(a: src[5 .. 37])._mm256_maddubs_epi16(b: wx2)
+                a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                r5 = a._mm256_srai_epi16(imm8: 2)
+                if row >= 6 {
+                    a = r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpacklo_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    a = r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpackhi_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    if compound {
+                        lo = lo._mm256_srai_epi32(imm8: 7)
+                        hi = hi._mm256_srai_epi32(imm8: 7)
+                    } else {
+                        lo = lo._mm256_srai_epi32(imm8: 11)
+                        hi = hi._mm256_srai_epi32(imm8: 11)
+                    }
+                    even = lo._mm256_packs_epi32(b: hi)
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_maddubs_epi16(b: wx0)
+                b = util.make_m256i_slice256(a: src[4 .. 36])._mm256_maddubs_epi16(b: wx1)
+                c = util.make_m256i_slice256(a: src[6 .. 38])._mm256_maddubs_epi16(b: wx2)
+                a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                s5 = a._mm256_srai_epi16(imm8: 2)
+                if row >= 6 {
+                    a = s0._mm256_unpacklo_epi16(b: s1)._mm256_madd_epi16(b: wy0)
+                    b = s2._mm256_unpacklo_epi16(b: s3)._mm256_madd_epi16(b: wy1)
+                    c = s4._mm256_unpacklo_epi16(b: s5)._mm256_madd_epi16(b: wy2)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    a = s0._mm256_unpackhi_epi16(b: s1)._mm256_madd_epi16(b: wy0)
+                    b = s2._mm256_unpackhi_epi16(b: s3)._mm256_madd_epi16(b: wy1)
+                    c = s4._mm256_unpackhi_epi16(b: s5)._mm256_madd_epi16(b: wy2)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    if compound {
+                        lo = lo._mm256_srai_epi32(imm8: 7)
+                        hi = hi._mm256_srai_epi32(imm8: 7)
+                    } else {
+                        lo = lo._mm256_srai_epi32(imm8: 11)
+                        hi = hi._mm256_srai_epi32(imm8: 11)
+                    }
+                    odd = lo._mm256_packs_epi32(b: hi)
+                    if out > args.dst.length() {
+                        return false
+                    }
+                    dst = args.dst[out ..]
+                    out ~mod+= args.dst_stride as base.u64
+                    if compound {
+                        if dst.length() < 64 {
+                            return false
+                        }
+                        tail = dst[32 .. 64]
+                        lo = even._mm256_unpacklo_epi16(b: odd)
+                        hi = even._mm256_unpackhi_epi16(b: odd)
+                        lo._mm256_permute2x128_si256(b: hi, imm8: 0x20).store_slice256!(a: dst)
+                        lo._mm256_permute2x128_si256(b: hi, imm8: 0x31).store_slice256!(a: tail)
+                    } else if dst.length() >= 32 {
+                        tail = dst[16 .. 32]
+                        lower = even._mm256_castsi256_si128()
+                        upper = even._mm256_extracti128_si256(imm8: 1)
+                        first = lower._mm_packus_epi16(b: upper)
+                        lower = odd._mm256_castsi256_si128()
+                        upper = odd._mm256_extracti128_si256(imm8: 1)
+                        second = lower._mm_packus_epi16(b: upper)
+                        first._mm_unpacklo_epi8(b: second).store_slice128!(a: dst)
+                        first._mm_unpackhi_epi8(b: second).store_slice128!(a: tail)
+                    } else {
+                        return false
+                    }
+                }
+                s0 = s1
+                s1 = s2
+                s2 = s3
+                s3 = s4
+                s4 = s5
+                row += 1
+            }
+        }
+        return true
+    }
+
+    // With no horizontal filtering the Q4 values are 16 times the
+    // input. Cancel that factor in the vertical dot product before
+    // rounding. The single-reference result is (S + 64) >> 7, while
+    // compound uses ((S + 4) >> 3) + 24576. Add the latter bias after
+    // narrowing the signed result (in [-7161, 23529]) to words.
+    if (not bytes) and (args.phase_x == 0) and (args.phase_y <> 0) and (args.kernel_y <> 2) {
+        vertical_round = util.make_m256i_repeat_u32(a: 64)
+        if compound {
+            vertical_round = util.make_m256i_repeat_u32(a: 4)
+            output_bias = util.make_m256i_repeat_u16(a: 24576)
+        }
+        wy0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 1, bytes: false))
+        wy1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 3, bytes: false))
+        wy2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 5, bytes: false))
+        while (col <= 112) and (col < args.columns) {
+            out = (col * 2) as base.u64
+            off = out + (args.src_stride as base.u64)
+            col += 16
+            row = 1
+            while (row < 134) and ((row + 1) < args.rows) {
+                if off > args.src.length() {
+                    return false
+                }
+                src = args.src[off ..]
+                off ~mod+= args.src_stride as base.u64
+                if src.length() < 32 {
+                    return false
+                }
+                r5 = util.make_m256i_slice256(a: src)._mm256_and_si256(b: mask)
+                if row >= 6 {
+                    a = r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpacklo_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    a = r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpackhi_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    if compound {
+                        lo = lo._mm256_srai_epi32(imm8: 3)
+                        hi = hi._mm256_srai_epi32(imm8: 3)
+                    } else {
+                        lo = lo._mm256_srai_epi32(imm8: 7)
+                        hi = hi._mm256_srai_epi32(imm8: 7)
+                    }
+                    result = lo._mm256_packs_epi32(b: hi)
+                    if out > args.dst.length() {
+                        return false
+                    }
+                    dst = args.dst[out ..]
+                    out ~mod+= args.dst_stride as base.u64
+                    if dst.length() < 32 {
+                        return false
+                    }
+                    if compound {
+                        result._mm256_add_epi16(b: output_bias).store_slice256!(a: dst)
+                    } else {
+                        lower = sse.make_m128i_zeroes()
+                        upper = sse.make_m128i_repeat_u16(a: 1023)
+                        first = result._mm256_castsi256_si128()
+                        second = result._mm256_extracti128_si256(imm8: 1)
+                        tail = dst[16 .. 32]
+                        first._mm_max_epi16(b: lower)._mm_min_epi16(b: upper).store_slice128!(a: dst)
+                        second._mm_max_epi16(b: lower)._mm_min_epi16(b: upper).store_slice128!(a: tail)
+                    }
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                row += 1
+            }
+        }
+        return true
+    }
+
+    // A horizontal phase sums to 128. Subtract the midpoint times 128
+    // and add 4 for rounding. The 8-bit result before the arithmetic
+    // shift fits signed words in [-30660, 30540], including the rounding.
+    // In the 10-bit case use 32-bit sums and take the low words after
+    // shifting. Centering also keeps both compound predictions in i16.
+    horizontal_round = util.make_m256i_repeat_u16(a: 0xC004)
+    output_bias = util.make_m256i_repeat_u16(a: 128)
+    if compound {
+        output_bias = util.make_m256i_repeat_u16(a: 8192)
+    }
+    if not bytes {
+        horizontal_round = util.make_m256i_repeat_u32(a: 0xFFFF_0004)
+        output_bias = util.make_m256i_repeat_u16(a: 512)
+        if compound {
+            output_bias = util.make_m256i_repeat_u16(a: 32768)
+        }
+    }
+    vertical_round = util.make_m256i_repeat_u32(a: 1024)
+    if compound {
+        vertical_round = util.make_m256i_repeat_u32(a: 64)
+    }
+    // Regular, smooth and bilinear kernels have zero outer taps. For
+    // two-dimensional prediction omit both outer rows and columns.
+    // At 8 bits halve the even horizontal weights so the central pair fits a
+    // signed word even for the regular half-pixel phase (76 + 76).
+    if (args.phase_x <> 0) and (args.phase_y <> 0) and
+            (args.kernel_x <> 2) and (args.kernel_y <> 2) {
+        if bytes {
+            horizontal_round = util.make_m256i_repeat_u16(a: 0xE002)
+            wx0 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 1))
+            wx1 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 3))
+            wx2 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 5))
+        } else {
+            wx0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 1, bytes: false))
+            wx1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 3, bytes: false))
+            wx2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 5, bytes: false))
+        }
+        wy0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 1, bytes: false))
+        wy1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 3, bytes: false))
+        wy2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 5, bytes: false))
+        while (col <= 112) and (col < args.columns) {
+            off = ((col << args.sample_shift) as base.u64) + (args.src_stride as base.u64)
+            out = (col << args.sample_shift) as base.u64
+            if compound {
+                out = (col * 2) as base.u64
+            }
+            col += 16
+            row = 1
+            while (row < 134) and ((row + 1) < args.rows) {
+                if off > args.src.length() {
+                    return false
+                }
+                src = args.src[off ..]
+                off ~mod+= args.src_stride as base.u64
+                if bytes {
+                    if src.length() < 22 {
+                        return false
+                    }
+                    lower = sse.make_m128i_slice128(a: src[1 .. 17])
+                    upper = sse.make_m128i_slice128(a: src[2 .. 18])
+                    a = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                    a = a._mm256_maddubs_epi16(b: wx0)
+                    lower = sse.make_m128i_slice128(a: src[3 .. 19])
+                    upper = sse.make_m128i_slice128(a: src[4 .. 20])
+                    b = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                    b = b._mm256_maddubs_epi16(b: wx1)
+                    lower = sse.make_m128i_slice128(a: src[5 .. 21])
+                    upper = sse.make_m128i_slice128(a: src[6 .. 22])
+                    c = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                    c = c._mm256_maddubs_epi16(b: wx2)
+                    a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                    r5 = a._mm256_srai_epi16(imm8: 2)
+                } else {
+                    if src.length() < 44 {
+                        return false
+                    }
+                    a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[6 .. 38])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx1)
+                    c = util.make_m256i_slice256(a: src[10 .. 42])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx2)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: horizontal_round))
+                    a = util.make_m256i_slice256(a: src[4 .. 36])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[8 .. 40])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx1)
+                    c = util.make_m256i_slice256(a: src[12 .. 44])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx2)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: horizontal_round))
+                    // Match the byte path's even and odd lane arrangement.
+                    lo = lo._mm256_srai_epi32(imm8: 3)
+                    hi = hi._mm256_srai_epi32(imm8: 3)
+                    r5 = lo._mm256_packs_epi32(b: hi)._mm256_permute4x64_epi64(imm8: 0xD8)
+                }
+                if row >= 6 {
+                    a = r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpacklo_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    a = r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpackhi_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: vertical_round))
+                    if compound {
+                        lo = lo._mm256_srai_epi32(imm8: 7)
+                        hi = hi._mm256_srai_epi32(imm8: 7)
+                    } else {
+                        lo = lo._mm256_srai_epi32(imm8: 11)
+                        hi = hi._mm256_srai_epi32(imm8: 11)
+                    }
+                    result = lo._mm256_packs_epi32(b: hi)._mm256_add_epi16(b: output_bias)
+                    if out > args.dst.length() {
+                        return false
+                    }
+                    dst = args.dst[out ..]
+                    out ~mod+= args.dst_stride as base.u64
+                    lower = result._mm256_castsi256_si128()
+                    upper = result._mm256_extracti128_si256(imm8: 1)
+                    first = lower._mm_unpacklo_epi16(b: upper)
+                    second = lower._mm_unpackhi_epi16(b: upper)
+                    if compound or (not bytes) {
+                        if dst.length() < 32 {
+                            return false
+                        }
+                        tail = dst[16 .. 32]
+                        if not compound {
+                            lower = sse.make_m128i_zeroes()
+                            upper = sse.make_m128i_repeat_u16(a: 1023)
+                            first = first._mm_max_epi16(b: lower)._mm_min_epi16(b: upper)
+                            second = second._mm_max_epi16(b: lower)._mm_min_epi16(b: upper)
+                        }
+                        first.store_slice128!(a: dst)
+                        second.store_slice128!(a: tail)
+                    } else if dst.length() >= 16 {
+                        first._mm_packus_epi16(b: second).store_slice128!(a: dst)
+                    } else {
+                        return false
+                    }
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                row += 1
+            }
+        }
+        return true
+    }
+
+    if args.phase_x <> 0 {
+        wx0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 0, bytes: bytes))
+        wx1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 2, bytes: bytes))
+        wx2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 4, bytes: bytes))
+        wx3 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_x, phase: args.phase_x, tap: 6, bytes: bytes))
+    }
+    if args.phase_y <> 0 {
+        wy0 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 0, bytes: false))
+        wy1 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 2, bytes: false))
+        wy2 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 4, bytes: false))
+        wy3 = util.make_m256i_repeat_u32(a: this.filter_pair(
+                kernel: args.kernel_y, phase: args.phase_y, tap: 6, bytes: false))
+    }
+
+    while (col <= 112) and (col < args.columns) {
+        off = (col << args.sample_shift) as base.u64
+        out = off
+        if compound {
+            out = (col * 2) as base.u64
+        }
+        col += 16
+        row = 0
+        while (row < 135) and (row < args.rows) {
+            if off > args.src.length() {
+                return false
+            }
+            src = args.src[off ..]
+            off ~mod+= args.src_stride as base.u64
+            if bytes {
+                if src.length() < 23 {
+                    return false
+                }
+                // Each tap pair has positive sum <= 126, so none of
+                // these signed 16-bit pairwise multiply-adds saturate.
+                lower = sse.make_m128i_slice128(a: src[.. 16])
+                upper = sse.make_m128i_slice128(a: src[1 .. 17])
+                a = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                a = a._mm256_maddubs_epi16(b: wx0)
+                lower = sse.make_m128i_slice128(a: src[2 .. 18])
+                upper = sse.make_m128i_slice128(a: src[3 .. 19])
+                b = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                b = b._mm256_maddubs_epi16(b: wx1)
+                lower = sse.make_m128i_slice128(a: src[4 .. 20])
+                upper = sse.make_m128i_slice128(a: src[5 .. 21])
+                c = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                c = c._mm256_maddubs_epi16(b: wx2)
+                lower = sse.make_m128i_slice128(a: src[6 .. 22])
+                upper = sse.make_m128i_slice128(a: src[7 .. 23])
+                d = zero._mm256_inserti128_si256(b: lower, imm8: 0)._mm256_inserti128_si256(b: upper, imm8: 1)
+                d = d._mm256_maddubs_epi16(b: wx3)
+                a = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: d))
+                r7 = a._mm256_add_epi16(b: horizontal_round)._mm256_srai_epi16(imm8: 3)
+            } else if args.phase_x == 0 {
+                if src.length() < 32 {
+                    return false
+                }
+                a = util.make_m256i_slice256(a: src)._mm256_and_si256(b: mask)
+                r7 = a._mm256_slli_epi16(imm8: 4)._mm256_sub_epi16(b: util.make_m256i_repeat_u16(a: 8192))
+            } else {
+                if src.length() < 46 {
+                    return false
+                }
+                // Alternate even and odd outputs by selecting bits [3,19)
+                // of their 32-bit accumulators into adjacent words.
+                a = util.make_m256i_slice256(a: src[.. 32])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx0)
+                b = util.make_m256i_slice256(a: src[4 .. 36])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx1)
+                c = util.make_m256i_slice256(a: src[8 .. 40])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx2)
+                d = util.make_m256i_slice256(a: src[12 .. 44])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx3)
+                lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+                a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx0)
+                b = util.make_m256i_slice256(a: src[6 .. 38])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx1)
+                c = util.make_m256i_slice256(a: src[10 .. 42])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx2)
+                d = util.make_m256i_slice256(a: src[14 .. 46])._mm256_and_si256(b: mask)._mm256_madd_epi16(b: wx3)
+                hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+                lo = lo._mm256_add_epi32(b: horizontal_round)._mm256_srli_epi32(imm8: 3)
+                hi = hi._mm256_add_epi32(b: horizontal_round)._mm256_slli_epi32(imm8: 13)
+                lo = lo._mm256_and_si256(b: util.make_m256i_repeat_u32(a: 65535))
+                hi = hi._mm256_and_si256(b: util.make_m256i_repeat_u32(a: 0xFFFF_0000))
+                r7 = lo._mm256_or_si256(b: hi)
+            }
+
+            if args.phase_y == 0 {
+                result = r7
+                if not compound {
+                    result = r7._mm256_add_epi16(b: util.make_m256i_repeat_u16(a: 8))._mm256_srai_epi16(imm8: 4)
+                }
+            } else {
+                if row >= 7 {
+                    a = r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpacklo_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    d = r6._mm256_unpacklo_epi16(b: r7)._mm256_madd_epi16(b: wy3)
+                    lo = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+                    lo = lo._mm256_add_epi32(b: vertical_round)
+                    a = r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: wy0)
+                    b = r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: wy1)
+                    c = r4._mm256_unpackhi_epi16(b: r5)._mm256_madd_epi16(b: wy2)
+                    d = r6._mm256_unpackhi_epi16(b: r7)._mm256_madd_epi16(b: wy3)
+                    hi = a._mm256_add_epi32(b: b)._mm256_add_epi32(b: c._mm256_add_epi32(b: d))
+                    hi = hi._mm256_add_epi32(b: vertical_round)
+                    if compound {
+                        lo = lo._mm256_srai_epi32(imm8: 7)
+                        hi = hi._mm256_srai_epi32(imm8: 7)
+                    } else {
+                        lo = lo._mm256_srai_epi32(imm8: 11)
+                        hi = hi._mm256_srai_epi32(imm8: 11)
+                    }
+                    // The worst centered compound range at 10 bits is
+                    // [-28780, 28764]. Narrowing here loses no precision.
+                    result = lo._mm256_packs_epi32(b: hi)
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = r7
+                if row < 7 {
+                    row += 1
+                    continue
+                }
+            }
+            if out > args.dst.length() {
+                return false
+            }
+            dst = args.dst[out ..]
+            out ~mod+= args.dst_stride as base.u64
+            // Restore the midpoint. Compound outputs additionally carry
+            // the standard bias (6144 or 24576) and four fractional bits.
+            result = result._mm256_add_epi16(b: output_bias)
+            lower = result._mm256_castsi256_si128()
+            upper = result._mm256_extracti128_si256(imm8: 1)
+            if bytes and (not compound) {
+                if dst.length() < 16 {
+                    return false
+                }
+                first = lower._mm_unpacklo_epi16(b: upper)
+                second = lower._mm_unpackhi_epi16(b: upper)
+                first._mm_packus_epi16(b: second).store_slice128!(a: dst)
+            } else {
+                if dst.length() < 32 {
+                    return false
+                }
+                tail = dst[16 .. 32]
+                if bytes {
+                    lower._mm_unpacklo_epi16(b: upper).store_slice128!(a: dst)
+                    lower._mm_unpackhi_epi16(b: upper).store_slice128!(a: tail)
+                } else if compound {
+                    result.store_slice256!(a: dst)
+                } else {
+                    first = sse.make_m128i_zeroes()
+                    second = sse.make_m128i_repeat_u16(a: 1023)
+                    lower._mm_max_epi16(b: first)._mm_min_epi16(b: second).store_slice128!(a: dst)
+                    upper._mm_max_epi16(b: first)._mm_min_epi16(b: second).store_slice128!(a: tail)
+                }
+            }
+            row += 1
+        }
+    }
+    return true
+}

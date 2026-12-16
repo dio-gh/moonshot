@@ -1,0 +1,355 @@
+// Stateful stereo AAC-LC decoder with separate channel overlap histories.
+
+pub status "#unsupported AAC stereo decoder configuration"
+pub status "#AAC stereo decoder requires configuration"
+
+pub struct lc_stereo_decoder?(
+    sample_rate : base.u32,
+    noise_state : base.u32,
+) + (
+    config : audio_specific_config,
+    pair : lc_pair,
+    left_synthesis : long_synthesis,
+    right_synthesis : long_synthesis,
+    left_pcm : array[4096] base.u8,
+    right_pcm : array[4096] base.u8,
+)
+
+// The two channels of a channel_pair_element: parsing, inverse quantization,
+// noise substitution, mid/side and intensity stereo, up to (not including)
+// TNS. noise_state carries FFmpeg's noise generator in and out.
+pri struct lc_pair?(
+    noise_state : base.u32,
+) + (
+    left : lc_mono_spectrum,
+    right : lc_mono_spectrum,
+    wide : wide_math,
+    ms_line : array[1024] base.u8,
+)
+
+pub func lc_stereo_decoder.configure!(src: roslice base.u8) base.status {
+    var status : base.status
+    var rate : base.u32
+
+    status = this.config.decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    rate = this.config.core_sample_rate()
+    if (rate < 7350) or (rate > 96000) or
+            (this.config.core_channels() <> 2) or (this.config.object_type() <> 2) or
+            (this.config.core_frame_length() <> 1024) or
+            (this.config.sbr_present() <> 0) or (this.config.ps_present() <> 0) {
+        return "#unsupported AAC stereo decoder configuration"
+    }
+    this.sample_rate = rate
+    this.pair.left.rate_index = this.config.core_rate_index()
+    this.pair.right.rate_index = this.pair.left.rate_index
+    this.noise_state = 0x1F2E3D4C
+    this.left_synthesis.reset_overlap!()
+    this.right_synthesis.reset_overlap!()
+    return ok
+}
+
+// 1 when the last decoded access unit had a fill element naming libfaac, as
+// FFmpeg's decoder reads it, and 0 otherwise. FFmpeg then skips 1,024 samples
+// of encoder delay.
+pub func lc_stereo_decoder.libfaac_signature() base.u32 {
+    return (this.pair.left.libfaac_signature | this.pair.right.libfaac_signature) & 1
+}
+
+// Decode one raw block containing a CPE. The destination is exactly 8192
+// bytes of interleaved signed PCM Q24 words in little-endian order, which
+// saturate at the signed 32-bit limits.
+pub func lc_stereo_decoder.decode!(src: roslice base.u8, pcm: slice base.u8) base.status {
+    var status : base.status
+    var element : base.u32
+    var shape : base.u32
+    var sequence : base.u32
+    var left : roslice base.u8
+    var right : roslice base.u8
+    var pcm : slice base.u8
+    var word : slice base.u8
+    var i : base.u32
+
+    if this.sample_rate == 0 {
+        return "#AAC stereo decoder requires configuration"
+    }
+    if args.pcm.length() <> 8192 {
+        return "#invalid AAC spectral frame"
+    }
+
+    this.pair.left.prefix.bits.bit_offset = 0
+    this.pair.left.prefix.bits.exhausted = 0
+    this.pair.left.libfaac_signature = 0
+    this.pair.right.libfaac_signature = 0
+    element = this.pair.left.read_element_id!(src: args.src)
+    if this.pair.left.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+    if element <> 1 {
+        return "#unsupported AAC spectral frame"
+    }
+    this.pair.noise_state = this.noise_state
+    status = this.pair.decode_spectra!(src: args.src, bit_offset: this.pair.left.prefix.bits.bit_offset)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.pair.right.read_end!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.pair.left.apply_tns!()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.pair.right.apply_tns!()
+    if not status.is_ok() {
+        return status
+    }
+
+    i = 0
+    while i < 1024 {
+        this.left_synthesis.spectrum[i] = this.pair.left.x[i]
+        this.right_synthesis.spectrum[i] = this.pair.right.x[i]
+        i += 1
+    }
+    sequence = this.pair.left.window_sequence()
+    shape = this.pair.left.window_shape()
+    status = this.left_synthesis.synthesize_q36!(sequence: sequence, shape: shape,
+            output: this.left_pcm[..])
+    if not status.is_ok() {
+        return status
+    }
+    sequence = this.pair.right.window_sequence()
+    shape = this.pair.right.window_shape()
+    status = this.right_synthesis.synthesize_q36!(sequence: sequence, shape: shape,
+            output: this.right_pcm[..])
+    if not status.is_ok() {
+        return status
+    }
+
+    this.noise_state = this.pair.noise_state
+    left = this.left_pcm[..]
+    right = this.right_pcm[..]
+    pcm = args.pcm
+    while (left.length() >= 4) and (right.length() >= 4) and (pcm.length() >= 8) {
+        word = pcm[.. 4]
+        word.copy_from_slice!(s: left[.. 4])
+        word = pcm[4 .. 8]
+        word.copy_from_slice!(s: right[.. 4])
+        left = left[4 ..]
+        right = right[4 ..]
+        pcm = pcm[8 ..]
+    }
+    return ok
+}
+
+// Parse a channel_pair_element whose element ID starts at bit_offset, then
+// reconstruct both spectra up to TNS. On success the right channel's bit
+// reader is positioned after the element.
+pri func lc_pair.decode_spectra!(src: roslice base.u8, bit_offset: base.u64) base.status {
+    var status : base.status
+
+    this.left.prefix.bits.bit_offset = args.bit_offset
+    this.left.prefix.bits.exhausted = 0
+    this.left.allow_intensity = 0
+    status = this.left.prefix.decode_element!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.left.prefix.saved_element <> 1 {
+        return "#unsupported AAC spectral frame"
+    }
+    status = this.left.decode_channel!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+
+    this.right.allow_intensity = this.left.prefix.saved_common_window
+    this.right.prefix.bits.bit_offset = this.left.prefix.bits.bit_offset
+    this.right.prefix.bits.exhausted = 0
+    this.right.prefix.saved_global_gain = this.right.prefix.bits.read_bits!(src: args.src, n: 8)
+    if this.left.prefix.saved_common_window <> 0 {
+        this.right.prefix.saved_window_sequence = this.left.prefix.saved_window_sequence
+        this.right.prefix.saved_window_shape = this.left.prefix.saved_window_shape
+        this.right.prefix.saved_max_sfb = this.left.prefix.saved_max_sfb
+        this.right.prefix.saved_scale_factor_grouping = this.left.prefix.saved_scale_factor_grouping
+        this.right.prefix.saved_predictor = this.left.prefix.saved_predictor
+        this.right.prefix.saved_ltp_present = this.left.prefix.saved_ltp2_present
+        this.right.prefix.saved_ltp_lag = this.left.prefix.saved_ltp2_lag
+        this.right.prefix.saved_ltp_coef = this.left.prefix.saved_ltp2_coef
+        this.right.prefix.saved_ltp_used = this.left.prefix.saved_ltp2_used
+    } else {
+        status = this.right.prefix.read_ics_info!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.right.prefix.bits.exhausted <> 0 {
+        return "#truncated AAC spectral frame"
+    }
+    status = this.right.decode_channel!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+
+    this.left.noise_state = this.noise_state
+    status = this.left.dequantize!()
+    if not status.is_ok() {
+        return status
+    }
+    this.right.noise_state = this.left.noise_state
+    status = this.right.dequantize!()
+    if not status.is_ok() {
+        return status
+    }
+    if this.left.prefix.saved_ms_mask_present <> 0 {
+        status = this.correlate_noise!()
+        if not status.is_ok() {
+            return status
+        }
+        this.build_ms_mask!()
+        status = this.apply_ms!()
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.left.prefix.saved_common_window <> 0 {
+        status = this.apply_intensity!()
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.noise_state = this.right.noise_state
+    return ok
+}
+
+pri func lc_pair.build_ms_mask!() {
+    var i : base.u32
+    var group : base.u32
+    var flat_band : base.u32
+    var band : base.u32
+    var window_length : base.u32
+    var windows : base.u32
+    var window : base.u32
+    var window_start : base.u32
+    var begin : base.u32
+    var end : base.u32
+    var line : base.u32
+
+    while i < 1024 {
+        this.ms_line[i & 1023] = 0
+        i ~sat+= 1
+    }
+    window_length = this.left.bands.window_length(short: this.left.prefix.saved_window_sequence == 2)
+
+    while (window_start < this.left.bands.window_length(short: false)) and (group < 8) {
+        windows = this.left.window_group_length[group & 7] as base.u32
+        band = 0
+        while band < this.left.prefix.saved_max_sfb {
+            if (this.left.band_codebook[flat_band & 127] < 13) and
+                    (this.right.band_codebook[flat_band & 127] < 13) and
+                    ((this.left.prefix.saved_ms_mask_present == 2) or
+                     (this.left.prefix.ms_used[flat_band & 127] <> 0)) {
+                begin = this.left.band_start(window_length: window_length, band: band)
+                end = this.left.band_start(window_length: window_length, band: band ~sat+ 1)
+                window = 0
+                while window < windows {
+                    line = begin
+                    while line < end {
+                        this.ms_line[(window_start ~sat+ line) & 1023] = 1
+                        line ~sat+= 1
+                    }
+                    window_start ~sat+= window_length
+                    window ~sat+= 1
+                }
+                window_start ~sat-= (windows & 15) * (window_length & 2047)
+            }
+            flat_band ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (windows & 15) * (window_length & 2047)
+        group ~sat+= 1
+    }
+}
+
+pri func lc_pair.apply_ms!() base.status {
+    var line : base.u32
+    var mid  : base.u64
+    var side : base.u64
+    var l    : base.u64
+    var r    : base.u64
+
+    while line < 1024 {
+        if this.ms_line[line] <> 0 {
+            mid = this.left.x[line]
+            side = this.right.x[line]
+            l = mid ~mod+ side
+            r = mid ~mod- side
+            if (this.wide.magnitude(v: l) >= 0x4000_0000_0000_0000) or
+                    (this.wide.magnitude(v: r) >= 0x4000_0000_0000_0000) {
+                return "#AAC spectrum outside long synthesis range"
+            }
+            this.left.x[line] = l
+            this.right.x[line] = r
+        }
+        line += 1
+    }
+    return ok
+}
+
+// ISO/IEC 14496-3 4.6.13.3: where both channels substitute noise in a band
+// whose ms_used flag is set, the right channel uses the left channel's random
+// vector, normalized to its own energy. The generator has still advanced
+// over the right channel's lines, as FFmpeg's, which ignores this rule, does.
+pri func lc_pair.correlate_noise!() base.status {
+    var status        : base.status
+    var group         : base.u32
+    var band          : base.u32
+    var flat_band     : base.u32
+    var window_length : base.u32
+    var windows       : base.u32
+    var window        : base.u32
+    var window_start  : base.u32
+    var begin         : base.u32
+    var end           : base.u32
+    var line          : base.u32
+
+    window_length = this.left.bands.window_length(short: this.left.prefix.saved_window_sequence == 2)
+    while (window_start < this.left.bands.window_length(short: false)) and (group < 8) {
+        windows = this.left.window_group_length[group & 7] as base.u32
+        band = 0
+        while band < this.left.prefix.saved_max_sfb {
+            if (this.left.band_codebook[flat_band & 127] == 13) and
+                    (this.right.band_codebook[flat_band & 127] == 13) and
+                    ((this.left.prefix.saved_ms_mask_present == 2) or
+                     (this.left.prefix.ms_used[flat_band & 127] <> 0)) {
+                begin = this.left.band_start(window_length: window_length, band: band)
+                end = this.left.band_start(window_length: window_length, band: band ~sat+ 1)
+                window = 0
+                while window < windows {
+                    line = window_start ~sat+ begin
+                    while (line < (window_start ~sat+ end)) and (line < 1024) {
+                        this.right.noise_raw[line] = this.left.noise_raw[line]
+                        line += 1
+                    }
+                    status = this.right.normalize_noise_band!(begin: window_start ~sat+ begin,
+                            end: window_start ~sat+ end,
+                            energy: this.right.band_scale[flat_band & 127] as base.u32)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    window_start ~sat+= window_length
+                    window ~sat+= 1
+                }
+                window_start ~sat-= (windows & 15) * (window_length & 2047)
+            }
+            flat_band ~sat+= 1
+            band ~sat+= 1
+        }
+        window_start ~sat+= (windows & 15) * (window_length & 2047)
+        group ~sat+= 1
+    }
+    return ok
+}

@@ -1,0 +1,838 @@
+// Sequence and picture parameter sets (clauses 7.3.2.1 and 7.3.2.2).
+// Inputs are RBSP bytes after the one-byte NAL unit header.
+
+// scaling_list() (clause 7.3.2.1.1.1): leaves the list, in scan order, in
+// sl_tmp and returns 1, or returns 2 for useDefaultScalingMatrixFlag.
+pri func decoder.parse_scaling_list!(src: roslice base.u8, size: base.u32[..= 64]) base.u32[..= 2] {
+    var last : base.u32
+    var next : base.u32
+    var j : base.u32
+    var delta : base.u32
+
+    last = 8
+    next = 8
+    while (j < args.size) and (j < 64) {
+        if next <> 0 {
+            delta = this.read_se!(src: args.src)
+            if not this.se_in(v: delta, bias: 128, hi: 255) {
+                this.bit_overrun = true
+            }
+            next = ((last ~mod+ delta) ~mod+ 256) & 255
+            if (j == 0) and (next == 0) {
+                return 2
+            }
+        }
+        if next <> 0 {
+            last = next
+        }
+        this.sl_tmp[j] = (last & 0xFF) as base.u8
+        j += 1
+    }
+    return 1
+}
+
+// Stores the list just parsed for list i of a parameter set at "at" in
+// tsps_sl (sps) or tpps_sl (pps).
+pri func decoder.keep_scaling_list!(pps: base.bool, at: base.u32[..= 122879], size: base.u32[..= 64]) {
+    var j : base.u32[..= 64]
+
+    while (j < args.size) and (j < 64) {
+        if args.pps {
+            this.tpps_sl[(args.at + j) % 122880] = this.sl_tmp[j & 63]
+        } else {
+            this.tsps_sl[(args.at + j) % 15360] = this.sl_tmp[j & 63]
+        }
+        j += 1
+    }
+}
+
+pri func decoder.skip_hrd!(src: roslice base.u8) {
+    var count : base.u32
+    var i : base.u32
+
+    count = this.read_ue!(src: args.src)
+    if count > 31 {
+        this.bit_overrun = true
+        return nothing
+    }
+    this.bitpos ~mod+= 8
+    while (i <= count) and (i < 32) {
+        this.read_ue!(src: args.src)
+        this.read_ue!(src: args.src)
+        this.read_bit!(src: args.src)
+        i += 1
+    }
+    this.bitpos ~mod+= 20
+}
+
+pub func decoder.parse_sps!(src: roslice base.u8) base.status {
+    var flag : base.u32
+    var profile : base.u32
+    var level : base.u32
+    var id : base.u32[..= 31]
+    var chroma_format : base.u32
+    var v : base.u32
+    var i : base.u32
+    var n : base.u32
+    var poc_type : base.u32
+    var cycle : base.u32
+    var wmbs : base.u32
+    var hmbs : base.u32
+    var frame_mbs_only : base.u32
+    var mbaff : base.u32[..= 1]
+    var crop : array[4] base.u32
+    var max_reorder : base.u32
+    var max_dec : base.u32
+    var full_range : base.u32
+    var matrix : base.u32
+    var primaries : base.u32
+    var transfer : base.u32
+    var sar_w : base.u32
+    var sar_h : base.u32
+    var scaling : base.u32
+    var st : base.u32[..= 2]
+    var states : base.u32
+    var depth : base.u32
+    var lossless : base.u32
+    var scp : base.u32
+
+    this.bitpos = 0
+    this.bit_overrun = false
+    profile = this.read_bits!(src: args.src, n: 8)
+    this.read_bits!(src: args.src, n: 8)
+    level = this.read_bits!(src: args.src, n: 8)
+    v = this.read_ue!(src: args.src)
+    if v > 31 {
+        return "#bad h264 parameter set"
+    }
+    id = v
+    chroma_format = 1
+    if (profile == 100) or (profile == 110) or (profile == 122) or (profile == 244) or
+            (profile == 44) or (profile == 83) or (profile == 86) or (profile == 118) or
+            (profile == 128) or (profile == 138) or (profile == 139) or (profile == 134) or
+            (profile == 135) {
+        chroma_format = this.read_ue!(src: args.src)
+        if chroma_format == 3 {
+            // separate_colour_plane_flag: three colour planes, each coded
+            // like a monochrome picture.
+            scp = this.read_bit!(src: args.src)
+        }
+        depth = this.read_ue!(src: args.src)  // bit_depth_luma_minus8
+        flag = this.read_ue!(src: args.src)  // bit_depth_chroma_minus8
+        if (depth > 6) or (flag > 6) {
+            return "#bad h264 parameter set"
+        }
+        if flag <> depth {
+            // Luma and chroma bit depths differ.
+            return "#unsupported h264 feature"
+        }
+        lossless = this.read_bit!(src: args.src)  // qpprime_y_zero_transform_bypass_flag
+        scaling = this.read_bit!(src: args.src)
+        if scaling <> 0 {  // seq_scaling_matrix_present_flag
+            // Lists 0 ..= 5 are 4×4 and 6, 7 are the luma 8×8 lists; 4:4:4
+            // has four more, for its Cb and Cr 8×8 blocks.
+            n = 8
+            if chroma_format == 3 {
+                n = 12
+            }
+            i = 0
+            while (i < n) and (i < 12) {
+                flag = this.read_bit!(src: args.src)
+                st = 0
+                if flag <> 0 {
+                    if i < 6 {
+                        st = this.parse_scaling_list!(src: args.src, size: 16)
+                        if (st == 1) and (id < 32) {
+                            this.keep_scaling_list!(pps: false, at: (id * 480) + (i * 16), size: 16)
+                        }
+                    } else {
+                        st = this.parse_scaling_list!(src: args.src, size: 64)
+                        if (st == 1) and (id < 32) {
+                            this.keep_scaling_list!(pps: false, at: (id * 480) + 96 + ((i - 6) * 64), size: 64)
+                        }
+                    }
+                }
+                states |= st << (2 * i)
+                i += 1
+            }
+        }
+    }
+    if chroma_format > 3 {
+        return "#bad h264 parameter set"
+    }
+    v = this.read_ue!(src: args.src)
+    if v > 12 {
+        return "#bad h264 parameter set"
+    }
+    this.tsps_log2_max_frame_num[id] = (v + 4) as base.u8
+    poc_type = this.read_ue!(src: args.src)
+    if poc_type > 2 {
+        return "#bad h264 parameter set"
+    }
+    this.tsps_poc_type[id] = poc_type as base.u8
+    this.tsps_log2_max_poc_lsb[id] = 4
+    this.tsps_delta_poc_zero[id] = 0
+    this.tsps_offset_non_ref[id] = 0
+    this.tsps_offset_top_bottom[id] = 0
+    this.tsps_poc_cycle_len[id] = 0
+    if poc_type == 0 {
+        v = this.read_ue!(src: args.src)
+        if v > 12 {
+            return "#bad h264 parameter set"
+        }
+        this.tsps_log2_max_poc_lsb[id] = (v + 4) as base.u8
+    } else if poc_type == 1 {
+        flag = this.read_bit!(src: args.src)
+        this.tsps_delta_poc_zero[id] = flag as base.u8
+        this.tsps_offset_non_ref[id] = this.read_se!(src: args.src)
+        this.tsps_offset_top_bottom[id] = this.read_se!(src: args.src)
+        cycle = this.read_ue!(src: args.src)
+        if cycle > 255 {
+            return "#bad h264 parameter set"
+        }
+        this.tsps_poc_cycle_len[id] = cycle as base.u8
+        i = 0
+        while (i < cycle) and (i < 256),
+                inv id <= 31,
+        {
+            this.tsps_poc_cycle[(id * 256) + i] = this.read_se!(src: args.src)
+            i += 1
+        }
+    }
+    v = this.read_ue!(src: args.src)
+    if v > 32 {
+        return "#bad h264 parameter set"
+    }
+    this.tsps_max_refs[id] = v as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tsps_gaps[id] = flag as base.u8
+    wmbs = this.read_ue!(src: args.src)
+    hmbs = this.read_ue!(src: args.src)
+    frame_mbs_only = this.read_bit!(src: args.src)
+    mbaff = 0
+    if frame_mbs_only == 0 {
+        // Field pictures, and macroblock-adaptive frame/field frames when
+        // mb_adaptive_frame_field_flag is 1.
+        mbaff = this.read_bit!(src: args.src)
+    }
+    if (wmbs >= MAX_WMBS) or (hmbs >= MAX_HMBS) {
+        return "#unsupported h264 feature"
+    }
+    wmbs += 1
+    hmbs += 1
+    if frame_mbs_only == 0 {
+        // FrameHeightInMbs = 2 * PicHeightInMapUnits.
+        if hmbs > 256 {
+            return "#unsupported h264 feature"
+        }
+        hmbs *= 2
+    }
+    flag = this.read_bit!(src: args.src)
+    this.tsps_direct_8x8[id] = flag as base.u8
+    flag = this.read_bit!(src: args.src)
+    if flag <> 0 {
+        crop[0] = this.read_ue!(src: args.src)
+        crop[1] = this.read_ue!(src: args.src)
+        crop[2] = this.read_ue!(src: args.src)
+        crop[3] = this.read_ue!(src: args.src)
+        // CropUnitX and CropUnitY are 2 for 4:2:0 frames, 1 for monochrome
+        // and 4:4:4; 4:2:2 frames have CropUnitX 2 and CropUnitY 1.
+        v = 8
+        n = 8
+        if (chroma_format == 0) or (chroma_format == 3) {
+            v = 16
+            n = 16
+        } else if chroma_format == 2 {
+            n = 16
+        }
+        // CropUnitY doubles without frame_mbs_only_flag.
+        if frame_mbs_only == 0 {
+            n = n / 2
+        }
+        if ((crop[0] ~mod+ crop[1]) >= (wmbs ~mod* v)) or ((crop[2] ~mod+ crop[3]) >= (hmbs ~mod* n)) or
+                (crop[0] >= 4096) or (crop[1] >= 4096) or (crop[2] >= 4096) or (crop[3] >= 4096) {
+            return "#bad h264 parameter set"
+        }
+    }
+    max_reorder = 0xFF
+    max_dec = 0xFF
+    full_range = 0
+    matrix = 2
+    primaries = 2
+    transfer = 2
+    sar_w = 0
+    sar_h = 0
+    if this.bit_overrun {
+        return "#bad h264 parameter set"
+    }
+    flag = this.read_bit!(src: args.src)
+    if flag <> 0 {  // vui_parameters_present_flag
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // aspect_ratio_info_present_flag
+            flag = this.read_bits!(src: args.src, n: 8)
+            if flag == 255 {
+                sar_w = this.read_bits!(src: args.src, n: 16)
+                sar_h = this.read_bits!(src: args.src, n: 16)
+            } else if flag <= 16 {
+                sar_w = SAR_WIDTH[flag] as base.u32
+                sar_h = SAR_HEIGHT[flag] as base.u32
+            }
+        }
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // overscan_info_present_flag
+            this.read_bit!(src: args.src)
+        }
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // video_signal_type_present_flag
+            this.read_bits!(src: args.src, n: 3)
+            full_range = this.read_bit!(src: args.src)
+            full_range |= 2
+            flag = this.read_bit!(src: args.src)
+            if flag <> 0 {  // colour_description_present_flag
+                primaries = this.read_bits!(src: args.src, n: 8)
+                transfer = this.read_bits!(src: args.src, n: 8)
+                matrix = this.read_bits!(src: args.src, n: 8)
+            }
+        }
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // chroma_loc_info_present_flag
+            this.read_ue!(src: args.src)
+            this.read_ue!(src: args.src)
+        }
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // timing_info_present_flag
+            this.bitpos ~mod+= 65
+        }
+        n = this.read_bit!(src: args.src)  // nal_hrd_parameters_present_flag
+        if n <> 0 {
+            this.skip_hrd!(src: args.src)
+        }
+        v = this.read_bit!(src: args.src)  // vcl_hrd_parameters_present_flag
+        if v <> 0 {
+            this.skip_hrd!(src: args.src)
+        }
+        if (n <> 0) or (v <> 0) {
+            this.read_bit!(src: args.src)  // low_delay_hrd_flag
+        }
+        this.read_bit!(src: args.src)  // pic_struct_present_flag
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // bitstream_restriction_flag
+            this.read_bit!(src: args.src)
+            this.read_ue!(src: args.src)
+            this.read_ue!(src: args.src)
+            this.read_ue!(src: args.src)
+            this.read_ue!(src: args.src)
+            max_reorder = this.read_ue!(src: args.src)
+            max_dec = this.read_ue!(src: args.src)
+        }
+        if this.bit_overrun {
+            // Tolerate a truncated VUI: keep the essential fields only.
+            max_reorder = 0xFF
+            max_dec = 0xFF
+        }
+    }
+    this.tsps_profile[id] = (profile & 0xFF) as base.u8
+    this.tsps_level[id] = (level & 0xFF) as base.u8
+    this.tsps_wmbs[id] = wmbs as base.u16
+    this.tsps_hmbs[id] = hmbs as base.u16
+    this.tsps_frame_mbs_only[id] = frame_mbs_only as base.u8
+    this.tsps_mbaff[id] = mbaff as base.u8
+    this.tsps_crop[(id * 4) + 0] = crop[0].min(no_more_than: 4095) as base.u16
+    this.tsps_crop[(id * 4) + 1] = crop[1].min(no_more_than: 4095) as base.u16
+    this.tsps_crop[(id * 4) + 2] = crop[2].min(no_more_than: 4095) as base.u16
+    this.tsps_crop[(id * 4) + 3] = crop[3].min(no_more_than: 4095) as base.u16
+    this.tsps_max_reorder[id] = max_reorder.min(no_more_than: 0xFF) as base.u8
+    this.tsps_max_dec_buffering[id] = max_dec.min(no_more_than: 0xFF) as base.u8
+    // Bit 0: video_full_range_flag; bit 1: video_signal_type_present_flag.
+    this.tsps_full_range[id] = (full_range & 3) as base.u8
+    this.tsps_matrix[id] = (matrix & 0xFF) as base.u8
+    this.tsps_primaries[id] = (primaries & 0xFF) as base.u8
+    this.tsps_transfer[id] = (transfer & 0xFF) as base.u8
+    this.tsps_sar_w[id] = (sar_w & 0xFFFF) as base.u16
+    this.tsps_sar_h[id] = (sar_h & 0xFFFF) as base.u16
+    this.tsps_scaling[id] = (scaling & 1) as base.u8
+    this.tsps_bit_depth[id] = ((depth & 7) + 8) as base.u8
+    this.tsps_lossless[id] = (lossless & 1) as base.u8
+    this.tsps_chroma_format[id] = (chroma_format & 3) as base.u8
+    this.tsps_scp[id] = (scp & 1) as base.u8
+    this.tsps_sl_state[id] = states & 0xFF_FFFF
+    this.sl_key = 0xFFFF_FFFF
+    this.tsps_valid[id] = 1
+    return ok
+}
+
+pub func decoder.parse_pps!(src: roslice base.u8) base.status {
+    var flag : base.u32
+    var id : base.u32[..= 255]
+    var sps : base.u32
+    var v : base.u32
+    var n : base.u32
+    var i : base.u32
+    var transform_8x8 : base.u32[..= 1]
+    var offset : base.u32
+    var matrix : base.u32[..= 1]
+    var st : base.u32[..= 2]
+    var states : base.u32
+
+    this.bitpos = 0
+    this.bit_overrun = false
+    v = this.read_ue!(src: args.src)
+    sps = this.read_ue!(src: args.src)
+    if (v > 255) or (sps > 31) {
+        return "#bad h264 parameter set"
+    }
+    id = v
+    flag = this.read_bit!(src: args.src)
+    this.tpps_cabac[id] = flag as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tpps_bottom_poc[id] = flag as base.u8
+    flag = this.read_ue!(src: args.src)
+    this.tpps_sg_num[id] = 1
+    if flag <> 0 {
+        // Slice groups (FMO).
+        if flag > 7 {
+            return "#bad h264 parameter set"
+        }
+        this.tpps_sg_num[id] = (flag + 1) as base.u8
+        v = this.parse_slice_groups!(src: args.src, id: id, n: flag + 1)
+        if v <> 0 {
+            if v == 2 {
+                return "#unsupported h264 feature"
+            }
+            return "#bad h264 parameter set"
+        }
+    }
+    v = this.read_ue!(src: args.src)
+    n = this.read_ue!(src: args.src)
+    if (v > 31) or (n > 31) {
+        return "#bad h264 parameter set"
+    }
+    this.tpps_num_ref[(id * 2) + 0] = (v + 1) as base.u8
+    this.tpps_num_ref[(id * 2) + 1] = (n + 1) as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tpps_weighted_pred[id] = flag as base.u8
+    v = this.read_bits!(src: args.src, n: 2)
+    if v > 2 {
+        return "#bad h264 parameter set"
+    }
+    this.tpps_weighted_bipred[id] = v as base.u8
+    v = this.read_se!(src: args.src)
+    // pic_init_qp_minus26 is in -(26 + QpBdOffsetY) ..= 25. Keep
+    // pic_init_qp + 36, which the slice header checks against the SPS.
+    if not this.se_in(v: v, bias: 62, hi: 87) {
+        return "#bad h264 parameter set"
+    }
+    this.tpps_init_qp[id] = ((v ~mod+ 62) & 127) as base.u8
+    // pic_init_qs_minus26 + 52, for SP slices.
+    v = this.read_se!(src: args.src)
+    if not this.se_in(v: v, bias: 26, hi: 51) {
+        return "#bad h264 parameter set"
+    }
+    this.tpps_init_qs[id] = ((v ~mod+ 52) & 127) as base.u8
+    offset = this.read_se!(src: args.src)
+    if not this.se_in(v: offset, bias: 12, hi: 24) {
+        return "#bad h264 parameter set"
+    }
+    offset = (offset ~mod+ 12) & 31
+    this.tpps_chroma_offset[(id * 2) + 0] = offset as base.u8
+    this.tpps_chroma_offset[(id * 2) + 1] = offset as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tpps_deblock_control[id] = flag as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tpps_constrained_intra[id] = flag as base.u8
+    flag = this.read_bit!(src: args.src)
+    this.tpps_redundant[id] = flag as base.u8
+    if this.more_rbsp_data(src: args.src) {
+        transform_8x8 = this.read_bit!(src: args.src)
+        flag = this.read_bit!(src: args.src)
+        if flag <> 0 {  // pic_scaling_matrix_present_flag
+            matrix = 1
+            // Six 4×4 lists, then with transform_8x8_mode_flag two 8×8
+            // lists, or six for a 4:4:4 SPS (clause 7.3.2.2).
+            n = 6 + (2 * transform_8x8)
+            if this.tsps_chroma_format[sps & 31] == 3 {
+                n = 6 + (6 * transform_8x8)
+            }
+            i = 0
+            while (i < n) and (i < 12) {
+                flag = this.read_bit!(src: args.src)
+                st = 0
+                if flag <> 0 {
+                    if i < 6 {
+                        st = this.parse_scaling_list!(src: args.src, size: 16)
+                        if st == 1 {
+                            this.keep_scaling_list!(pps: true, at: (id * 480) + (i * 16), size: 16)
+                        }
+                    } else {
+                        st = this.parse_scaling_list!(src: args.src, size: 64)
+                        if st == 1 {
+                            this.keep_scaling_list!(pps: true, at: (id * 480) + 96 + ((i - 6) * 64), size: 64)
+                        }
+                    }
+                }
+                states |= st << (2 * i)
+                i += 1
+            }
+        }
+        v = this.read_se!(src: args.src)
+        if not this.se_in(v: v, bias: 12, hi: 24) {
+            return "#bad h264 parameter set"
+        }
+        this.tpps_chroma_offset[(id * 2) + 1] = ((v ~mod+ 12) & 31) as base.u8
+    }
+    if this.bit_overrun {
+        return "#bad h264 parameter set"
+    }
+    this.tpps_sps[id] = (sps & 31) as base.u8
+    this.tpps_transform_8x8[id] = transform_8x8 as base.u8
+    this.tpps_matrix[id] = matrix as base.u8
+    this.tpps_sl_state[id] = states & 0xFF_FFFF
+    this.sl_key = 0xFFFF_FFFF
+    this.tpps_valid[id] = 1
+    return ok
+}
+
+// Resolves the scaling lists of picture parameter set pps and its sequence
+// parameter set sps with the fall-back rules of Table 7-2, and fills the
+// LevelScale tables ls4 and ls8 (clause 8.5.9) by list, qP % 6 and scan
+// index. Lists 0 ..= 5 are Intra Y, Cb, Cr and Inter Y, Cb, Cr 4×4; 6 ..= 11
+// Intra Y, Inter Y, Intra Cb, Inter Cb, Intra Cr and Inter Cr 8×8 (the last
+// four only in 4:4:4). In sl_seq and sl_cur list i < 6 is at 16 * i and list
+// i >= 6 at 96 + 64 * (i - 6).
+pri func decoder.resolve_scaling!(pps: base.u32[..= 255], sps: base.u32[..= 31], plane: base.u32[..= 2]) {
+    var key : base.u32
+    var i : base.u32[..= 12]
+    var j : base.u32[..= 64]
+    var size : base.u32[..= 64]
+    var off : base.u32[..= 416]
+    var prev : base.u32[..= 416]
+    var st : base.u32[..= 3]
+    var d : base.u32[..= 1]
+    var m : base.u32[..= 6]
+    var v : base.u32
+
+    key = args.pps | (args.sps << 8) | 0x1_0000 | (args.plane << 17)
+    if key == this.sl_key {
+        return nothing
+    }
+    this.sl_key = key
+
+    // Sequence-level lists into sl_seq, then picture-level ones into sl_cur.
+    // Fall-back rule A or B takes list i - 1 for the 4×4 Cb and Cr lists and
+    // list i - 2 for the 8×8 Cb and Cr lists.
+    i = 0
+    while i < 12 {
+        size = 16
+        off = i * 16
+        v = i ~mod- 1
+        prev = v.min(no_more_than: 7) * 16
+        d = 0
+        if i >= 3 {
+            d = 1
+        }
+        if i >= 6 {
+            size = 64
+            off = 96 + ((i - 6) * 64)
+            d = i & 1
+            v = i ~mod- 8
+            prev = 96 + (v.min(no_more_than: 3) * 64)
+        }
+        st = 0
+        if this.tsps_scaling[args.sps] <> 0 {
+            st = (this.tsps_sl_state[args.sps] >> (2 * i)) & 3
+            if (st == 0) and (i <> 0) and (i <> 3) and (i <> 6) and (i <> 7) {
+                st = 3
+            } else if st == 0 {
+                st = 2
+            }
+        }
+        j = 0
+        while (j < size) and (j < 64),
+                inv i < 12,
+        {
+            if st == 1 {
+                v = this.tsps_sl[((args.sps * 480) + off + j) % 15360] as base.u32
+            } else if st == 2 {
+                if size == 16 {
+                    v = DEFAULT_4X4[(d * 16) + (j & 15)] as base.u32
+                } else {
+                    v = DEFAULT_8X8[(d * 64) + (j & 63)] as base.u32
+                }
+            } else if st == 3 {
+                v = this.sl_seq[(prev + j) & 511] as base.u32
+            } else {
+                v = 16
+            }
+            this.sl_seq[(off + j) & 511] = (v & 0xFF) as base.u8
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 12 {
+        size = 16
+        off = i * 16
+        v = i ~mod- 1
+        prev = v.min(no_more_than: 7) * 16
+        d = 0
+        if i >= 3 {
+            d = 1
+        }
+        if i >= 6 {
+            size = 64
+            off = 96 + ((i - 6) * 64)
+            d = i & 1
+            v = i ~mod- 8
+            prev = 96 + (v.min(no_more_than: 3) * 64)
+        }
+        // 0: the sequence-level list, 1: explicit, 2: default, 3: previous.
+        st = 0
+        if this.tpps_matrix[args.pps] <> 0 {
+            st = ((this.tpps_sl_state[args.pps] >> (2 * i)) & 3) as base.u32
+            if st == 0 {
+                if (i <> 0) and (i <> 3) and (i <> 6) and (i <> 7) {
+                    st = 3
+                } else if this.tsps_scaling[args.sps] == 0 {
+                    st = 2
+                }
+            }
+        }
+        j = 0
+        while (j < size) and (j < 64),
+                inv i < 12,
+        {
+            if st == 1 {
+                v = this.tpps_sl[((args.pps * 480) + off + j) % 122880] as base.u32
+            } else if st == 2 {
+                if size == 16 {
+                    v = DEFAULT_4X4[(d * 16) + (j & 15)] as base.u32
+                } else {
+                    v = DEFAULT_8X8[(d * 64) + (j & 63)] as base.u32
+                }
+            } else if st == 3 {
+                v = this.sl_cur[(prev + j) & 511] as base.u32
+            } else {
+                v = this.sl_seq[(off + j) & 511] as base.u32
+            }
+            this.sl_cur[(off + j) & 511] = (v & 0xFF) as base.u8
+            j += 1
+        }
+        i += 1
+    }
+
+    // A colour plane of a picture with separate colour planes is decoded
+    // like luma with the lists of its colour (iYCbCr = colour_plane_id, as
+    // in JM): Intra and Inter 4×4 lists plane and 3 + plane, 8×8 lists
+    // 6 + 2 * plane and 7 + 2 * plane take the luma lists' places.
+    if args.plane > 0 {
+        j = 0
+        while j < 16,
+                inv args.plane > 0,
+        {
+            this.sl_cur[j] = this.sl_cur[(args.plane * 16) + j]
+            this.sl_cur[48 + j] = this.sl_cur[48 + (args.plane * 16) + j]
+            j += 1
+        }
+        j = 0
+        while j < 64,
+                inv args.plane > 0,
+        {
+            this.sl_cur[96 + j] = this.sl_cur[96 + (args.plane * 128) + j]
+            this.sl_cur[160 + j] = this.sl_cur[160 + (args.plane * 128) + j]
+            j += 1
+        }
+    }
+
+    // LevelScale4x4 = weightScale4x4 * normAdjust4x4 (16 times the flat
+    // DEQUANT_SCAN), LevelScale8x8 = weightScale8x8 * normAdjust8x8.
+    i = 0
+    while i < 6 {
+        m = 0
+        while m < 6,
+                inv i < 6,
+        {
+            j = 0
+            while j < 16,
+                    inv i < 6,
+                    inv m < 6,
+            {
+                this.ls4[(i * 96) + (m * 16) + j] = (this.sl_cur[(i * 16) + j] as base.u32) *
+                        DEQUANT_SCAN[(m * 16) + j]
+                this.ls4[576 + (i * 96) + (m * 16) + j] = (this.sl_cur[(i * 16) + FIELD_PERM4[j]] as base.u32) *
+                        DEQUANT_SCAN[(m * 16) + FIELD_PERM4[j]]
+                j += 1
+            }
+            m += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 6 {
+        m = 0
+        while m < 6,
+                inv i < 6,
+        {
+            j = 0
+            while j < 64,
+                    inv i < 6,
+                    inv m < 6,
+            {
+                this.ls8[(i * 384) + (m * 64) + j] = (this.sl_cur[96 + (i * 64) + j] as base.u32) *
+                        (DEQUANT8_SCAN[(m * 64) + j] >> 4)
+                this.ls8[2304 + (i * 384) + (m * 64) + j] = (this.sl_cur[96 + (i * 64) + FIELD_PERM8[j]] as base.u32) *
+                        (DEQUANT8_SCAN[(m * 64) + FIELD_PERM8[j]] >> 4)
+                j += 1
+            }
+            m += 1
+        }
+        i += 1
+    }
+}
+// Getters for the caller's picture order count and reference management.
+pub func decoder.sps_log2_max_frame_num(id: base.u32) base.u32 {
+    return this.tsps_log2_max_frame_num[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_poc_type(id: base.u32) base.u32 {
+    return this.tsps_poc_type[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_log2_max_poc_lsb(id: base.u32) base.u32 {
+    return this.tsps_log2_max_poc_lsb[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_delta_poc_always_zero(id: base.u32) base.u32 {
+    return this.tsps_delta_poc_zero[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_offset_for_non_ref_pic(id: base.u32) base.u32 {
+    return this.tsps_offset_non_ref[args.id & 31]
+}
+
+pub func decoder.sps_offset_for_top_to_bottom_field(id: base.u32) base.u32 {
+    return this.tsps_offset_top_bottom[args.id & 31]
+}
+
+pub func decoder.sps_poc_cycle_length(id: base.u32) base.u32 {
+    return this.tsps_poc_cycle_len[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_offset_for_ref_frame(id: base.u32, i: base.u32) base.u32 {
+    return this.tsps_poc_cycle[((args.id & 31) * 256) + (args.i & 255)]
+}
+
+pub func decoder.sps_max_num_ref_frames(id: base.u32) base.u32 {
+    return this.tsps_max_refs[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_gaps_allowed(id: base.u32) base.u32 {
+    return this.tsps_gaps[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_width_mbs(id: base.u32) base.u32 {
+    return this.tsps_wmbs[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_height_mbs(id: base.u32) base.u32 {
+    return this.tsps_hmbs[args.id & 31] as base.u32
+}
+
+// The cropping on one side (0 left, 1 right, 2 top, 3 bottom) in luma
+// samples.
+pub func decoder.sps_crop(id: base.u32, side: base.u32) base.u32 {
+    var v : base.u32
+    var cf : base.u8
+
+    v = this.tsps_crop[((args.id & 31) * 4) + (args.side & 3)] as base.u32
+    cf = this.tsps_chroma_format[args.id & 31]
+    // CropUnitX is 2 for 4:2:0 and 4:2:2, CropUnitY 2 for 4:2:0; both 1
+    // otherwise. CropUnitY doubles without frame_mbs_only_flag.
+    if (args.side & 2) == 0 {
+        if (cf == 1) or (cf == 2) {
+            v = v ~mod* 2
+        }
+    } else {
+        if cf == 1 {
+            v = v ~mod* 2
+        }
+        if this.tsps_frame_mbs_only[args.id & 31] == 0 {
+            v = v ~mod* 2
+        }
+    }
+    return v
+}
+
+// frame_mbs_only_flag: 0 when pictures may be fields or MBAFF frames.
+pub func decoder.sps_frame_mbs_only(id: base.u32) base.u32 {
+    return this.tsps_frame_mbs_only[args.id & 31] as base.u32
+}
+
+// mb_adaptive_frame_field_flag.
+pub func decoder.sps_mbaff(id: base.u32) base.u32 {
+    return this.tsps_mbaff[args.id & 31] as base.u32
+}
+
+// chroma_format_idc: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+pub func decoder.sps_chroma_format(id: base.u32) base.u32 {
+    return (this.tsps_chroma_format[args.id & 31] as base.u32) & 3
+}
+
+// separate_colour_plane_flag: 4:4:4 pictures coded as three colour planes.
+pub func decoder.sps_separate_colour_planes(id: base.u32) base.u32 {
+    return (this.tsps_scp[args.id & 31] as base.u32) & 1
+}
+
+pub func decoder.sps_max_num_reorder_frames(id: base.u32) base.u32 {
+    return this.tsps_max_reorder[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_max_dec_frame_buffering(id: base.u32) base.u32 {
+    return this.tsps_max_dec_buffering[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_profile(id: base.u32) base.u32 {
+    return this.tsps_profile[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_bit_depth(id: base.u32) base.u32 {
+    return this.tsps_bit_depth[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_level(id: base.u32) base.u32 {
+    return this.tsps_level[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_full_range(id: base.u32) base.u32 {
+    return (this.tsps_full_range[args.id & 31] & 1) as base.u32
+}
+
+// Whether the SPS VUI signals video_full_range_flag at all (otherwise a
+// player takes the container's range, as FFmpeg does).
+pub func decoder.sps_range_present(id: base.u32) base.u32 {
+    return (this.tsps_full_range[args.id & 31] >> 1) as base.u32
+}
+
+pub func decoder.sps_matrix_coefficients(id: base.u32) base.u32 {
+    return this.tsps_matrix[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_primaries(id: base.u32) base.u32 {
+    return this.tsps_primaries[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_transfer(id: base.u32) base.u32 {
+    return this.tsps_transfer[args.id & 31] as base.u32
+}
+
+// The sample aspect ratio. Both are zero when unspecified.
+pub func decoder.sps_sar_width(id: base.u32) base.u32 {
+    return this.tsps_sar_w[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_sar_height(id: base.u32) base.u32 {
+    return this.tsps_sar_h[args.id & 31] as base.u32
+}
+
+pub func decoder.sps_is_valid(id: base.u32) base.u32 {
+    return this.tsps_valid[args.id & 31] as base.u32
+}

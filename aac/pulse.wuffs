@@ -1,0 +1,66 @@
+// Long-window pulse coding, AAC-LC spectral syntax.
+
+pri func lc_mono_spectrum.read_pulse!(src: roslice base.u8, count: base.u32) base.status {
+    var band : base.u32
+    var line : base.u32
+    var increment : base.u32
+    var amplitude : base.u32
+    var i : base.u32
+
+    band = this.prefix.bits.read_bits!(src: args.src, n: 6)
+    if band >= this.bands.count(rate_index: this.rate_index, short: false) {
+        return "#invalid AAC spectral frame"
+    }
+    line = this.bands.start(rate_index: this.rate_index, short: false, band: band)
+    while i < args.count {
+        increment = this.prefix.bits.read_bits!(src: args.src, n: 5)
+        amplitude = this.prefix.bits.read_bits!(src: args.src, n: 4)
+        if this.prefix.bits.exhausted <> 0 {
+            return "#truncated AAC spectral frame"
+        }
+        line ~sat+= increment
+        if line >= 1024 {
+            return "#invalid AAC spectral frame"
+        }
+        this.pulse_line[i & 3] = (line & 1023) as base.u16
+        this.pulse_amplitude[i & 3] = (amplitude & 15) as base.u8
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func lc_mono_spectrum.apply_pulse!(count: base.u32) {
+    var i : base.u32
+    var band : base.u32
+    var line : base.u32
+    var offset : base.u32
+    var coefficient : base.u32
+    var amplitude : base.u32
+
+    while i < args.count {
+        line = this.pulse_line[i & 3] as base.u32
+        while (band < 51) and (this.bands.start(rate_index: this.rate_index, short: false, band: band ~sat+ 1) <= line) {
+            band ~sat+= 1
+        }
+        // ZERO_HCB and bands beyond max_sfb have no scalefactor.
+        if (band < this.prefix.saved_max_sfb) and (this.band_codebook[band & 127] <> 0) and
+                (this.band_codebook[band & 127] < 13) {
+            offset = (line & 1023) << 2
+            coefficient = (this.coefficient[offset] as base.u32) |
+                          ((this.coefficient[offset | 1] as base.u32) << 8) |
+                          ((this.coefficient[offset | 2] as base.u32) << 16) |
+                          ((this.coefficient[offset | 3] as base.u32) << 24)
+            amplitude = this.pulse_amplitude[i & 3] as base.u32
+            if (coefficient <> 0) and (coefficient < 0x8000_0000) {
+                coefficient ~mod+= amplitude
+            } else {
+                coefficient ~mod-= amplitude
+            }
+            this.coefficient[offset] = (coefficient & 255) as base.u8
+            this.coefficient[offset | 1] = ((coefficient >> 8) & 255) as base.u8
+            this.coefficient[offset | 2] = ((coefficient >> 16) & 255) as base.u8
+            this.coefficient[offset | 3] = (coefficient >> 24) as base.u8
+        }
+        i ~sat+= 1
+    }
+}

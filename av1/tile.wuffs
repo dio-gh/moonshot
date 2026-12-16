@@ -1,0 +1,604 @@
+// AV1 v1.0.0 Errata 1 Ă‚Â§Ă‚Â§6.10 and 7.11.2.5. Walk the coded partition tree
+// and validate the syntax of every visible block before producing luma.
+
+pri const PARTITION_NONE : base.u32 = 0
+pri const PARTITION_HORZ : base.u32 = 1
+pri const PARTITION_VERT : base.u32 = 2
+pri const PARTITION_SPLIT : base.u32 = 3
+pri const PARTITION_VERT_A : base.u32 = 6
+pri const PARTITION_VERT_B : base.u32 = 7
+pri const PARTITION_VERT_4 : base.u32 = 9
+
+// Non-recursive partition leaves, in bitstream order: dx and dy as quarters
+// of the enclosing square, then log2 width and height reductions.
+pri const PARTITION_LEAF_COUNT : roarray[10] base.u32[..= 4] = [1, 2, 2, 0, 3, 3, 3, 3, 4, 4]
+pri const PARTITION_LEAVES : roarray[10] roarray[4] base.u32[..= 255] = [
+    [0x00, 0, 0, 0],
+    [0x01, 0x21, 0, 0],
+    [0x04, 0x84, 0, 0],
+    [0, 0, 0, 0],
+    [0x05, 0x85, 0x21, 0],
+    [0x01, 0x25, 0xa5, 0],
+    [0x05, 0x25, 0x84, 0],
+    [0x04, 0x85, 0xa5, 0],
+    [0x02, 0x12, 0x22, 0x32],
+    [0x08, 0x48, 0x88, 0xc8],
+]
+
+pri struct tile_decoder?(
+    cols : base.u32[..= 1024],
+    rows : base.u32[..= 4096],
+    adapt : base.bool,
+    intrabc : base.bool,
+    palette : base.bool,
+    filter_intra : base.bool,
+    color : base.bool,
+    entropy_cdfs_prepared : base.bool,
+    key_plan_used : base.u64,
+) + (
+    entropy : symbol_reader,
+    inter_block : inter_block_reader,
+    inter_tx : inter_tx_state,
+    mv_difference : motion_vector_difference,
+    mv_candidates : motion_vector_candidates,
+    inter_copy : inter_copy_state,
+    intra_copy : intra_block_copy,
+    general_inter : inter_decode_state,
+    lossy : color_tile_state,
+    restoration : restoration_state,
+    cdf : array[57] array[15] base.u16,
+    above_width : array[1024] base.u32,
+    left_height : array[4096] base.u32,
+    above_skip : array[1024] base.u32,
+    left_skip : array[4096] base.u32,
+)
+
+pub func decoder.decode_luma!(dst: slice base.u8, src: roslice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+    var pixels : base.u64
+    var sb_log2 : base.u32[..= 5]
+    var width : base.u32
+    var height : base.u32
+
+    status = this.parse!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    width = this.frame.width
+    height = this.frame.height
+    if (width <> this.frame.output_width()) or
+            (this.sequence.bit_depth <> 8) or (this.sequence.monochrome == 0) or
+            this.frame.segments.enabled or (not this.frame.lossless) or (width > 128) or (height > 128) or
+            (this.tiles_parsed <> 1) {
+        return "#unsupported AV1 feature"
+    }
+    pixels = (this.frame.width as base.u64) * (this.frame.height as base.u64)
+    if pixels > args.dst.length() {
+        return "#short AV1 output buffer"
+    }
+    offset = this.tile_offsets[0] as base.u64
+    end = offset + (this.tile_sizes[0] as base.u64)
+    if (offset >= end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+
+    sb_log2 = 4
+    if this.sequence.use_128_superblock {
+        sb_log2 = 5
+    }
+    this.tile.cols = ((width + 7) >> 3) << 1
+    this.tile.rows = ((height + 7) >> 3) << 1
+    this.tile.adapt = not this.frame.disable_cdf_update
+    this.tile.intrabc = this.frame.allow_intrabc
+    this.tile.palette = this.frame.screen_content_tools
+    this.tile.filter_intra = this.sequence.enable_filter_intra
+    this.tile.color = false
+    status = this.tile.decode!(src: args.src[offset .. end], work: args.dst[.. 0], metadata: args.dst[.. 0], sb_log2: sb_log2,
+            references: args.src[.. 0], projected: args.src[.. 0], motion: args.dst[.. 0], scratch: args.dst[.. 0])
+    if not status.is_ok() {
+        return status
+    }
+
+    // Every decoded block is DC-predicted with no residual. The first
+    // predictor is the 8-bit midpoint, and the remaining predictors average
+    // already reconstructed midpoint samples. Their output is identical.
+    args.dst[.. pixels].bulk_memset!(byte_value: 128)
+    if this.frame.grain[0] <> 0 {
+        status = this.apply_grain!(dst: args.dst)
+        return status
+    }
+    return ok
+}
+
+pri func tile_decoder.reset_cdfs!() {
+    var i : base.u32[..= 57]
+    var j : base.u32[..= 15]
+
+    while i < 57 {
+        j = 0
+        while j < 15,
+                inv i < 57, {
+            this.cdf[i][j] = INITIAL_CDF[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    if this.color {
+        this.reset_segment_models!()
+    }
+}
+
+// The reconstruction surface and filter metadata may reside in separate
+// buffers. Metadata offsets are always relative to the workspace base.
+pri func tile_decoder.decode!(src: roslice base.u8, work: slice base.u8,
+        metadata: slice base.u8, sb_log2: base.u32[..= 5],
+        references: roslice base.u8, projected: roslice base.u8, motion: slice base.u8, scratch: slice base.u8) base.status {
+    var status : base.status
+    var x : base.u32
+    var y : base.u32
+    var sb_side : base.u32[..= 32]
+
+    status = this.begin_tile_decode!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    sb_side = (1 as base.u32) << args.sb_log2
+    while y < this.rows {
+        x = 0
+        while x < this.cols {
+            status = this.decode_tile_superblock!(src: args.src, work: args.work, metadata: args.metadata,
+                    x: x & 1023, y: y.min(no_more_than: 4095), sb_log2: args.sb_log2, references: args.references,
+                    projected: args.projected, motion: args.motion, scratch: args.scratch)
+            if not status.is_ok() {
+                return status
+            }
+            x ~sat+= sb_side
+        }
+        y ~sat+= sb_side
+    }
+    status = this.finish_tile_decode!(src: args.src)
+    return status
+}
+
+pri func tile_decoder.begin_tile_decode!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    if not this.entropy_cdfs_prepared {
+        this.inter_tx.begin!()
+        if not this.inter_copy.enabled {
+            this.reset_cdfs!()
+        }
+        if this.color {
+            this.lossy.begin!()
+            this.reset_restoration_models!()
+        }
+    }
+    if this.color and (this.restoration.types <> 0) {
+        this.reset_restoration_references!()
+    }
+    this.entropy_cdfs_prepared = false
+    this.entropy.start!(src: args.src)
+    if this.intrabc and this.color {
+        status = this.begin_intra_copy!()
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func tile_decoder.decode_tile_superblock!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095], sb_log2: base.u32[..= 5],
+        references: roslice base.u8, projected: roslice base.u8,
+        motion: slice base.u8, scratch: slice base.u8) base.status {
+    var status : base.status
+    var sb_side : base.u32[..= 32]
+
+    sb_side = (1 as base.u32) << args.sb_log2
+    this.lossy.read_delta_q = this.color and this.lossy.delta_q_present
+    if this.color and (this.restoration.types <> 0) {
+        status = this.read_restoration_sb!(src: args.src, work: args.metadata, x: args.x, y: args.y, sb_side: sb_side)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.decode_tree!(src: args.src, work: args.work, metadata: args.metadata, x: args.x, y: args.y,
+            level: args.sb_log2, references: args.references, projected: args.projected,
+            motion: args.motion, scratch: args.scratch)
+    if (not status.is_ok()) and this.entropy.invalid {
+        return "#bad AV1 bitstream"
+    }
+    return status
+}
+
+pri func tile_decoder.finish_tile_decode!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.entropy.finish!(src: args.src)
+    if this.intrabc and this.color {
+        // NDV adaptation is tile-local and must not enter the inter MV context.
+        this.mv_difference.begin!()
+    }
+    return status
+}
+
+pri func tile_decoder.decode_tree!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        level: base.u32[..= 5], references: roslice base.u8, projected: roslice base.u8,
+        motion: slice base.u8, scratch: slice base.u8) base.status {
+    var xs : array[16] base.u32
+    var ys : array[16] base.u32
+    var levels : array[16] base.u32
+    var length : base.u32[..= 16]
+    var pos : base.u32[..= 15]
+    var x : base.u32[..= 1023]
+    var y : base.u32[..= 4095]
+    var level : base.u32[..= 5]
+    var half : base.u32[..= 32]
+    var partition : base.u32
+    var status : base.status
+
+    xs[0] = args.x
+    ys[0] = args.y
+    levels[0] = args.level
+    length = 1
+    while length > 0 {
+        pos = (length ~sat- 1) & 15
+        length = pos
+        x = xs[pos] & 1023
+        if ys[pos] >= this.rows {
+            continue
+        }
+        y = ys[pos].min(no_more_than: 4095)
+        level = levels[pos].min(no_more_than: 5)
+        if x >= this.cols {
+            continue
+        }
+        partition = PARTITION_NONE
+        if level > 0 {
+            partition = this.read_partition!(src: args.src, x: x, y: y, level: level)
+        }
+        if partition == PARTITION_SPLIT {
+            // Push in reverse of the bitstream's top-left, top-right,
+            // bottom-left, bottom-right visiting order.
+            if pos > 12 {
+                return "#bad AV1 bitstream"
+            }
+            level ~sat-= 1
+            half = (1 as base.u32) << level
+            xs[pos + 3] = x
+            ys[pos + 3] = y
+            xs[pos + 2] = (x + half) & 1023
+            ys[pos + 2] = y
+            xs[pos + 1] = x
+            ys[pos + 1] = y + half
+            xs[pos] = (x + half) & 1023
+            ys[pos] = y + half
+            levels[pos + 3] = level
+            levels[pos + 2] = level
+            levels[pos + 1] = level
+            levels[pos] = level
+            length = pos + 4
+            continue
+        } else if partition >= 10 {
+            return "#bad AV1 bitstream"
+        }
+        status = this.decode_leaves!(src: args.src, work: args.work, metadata: args.metadata, x: x, y: y, level: level,
+                partition: partition, references: args.references, projected: args.projected, motion: args.motion, scratch: args.scratch)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pri func tile_decoder.read_partition!(src: roslice base.u8, x: base.u32[..= 1023], y: base.u32[..= 4095],
+        level: base.u32[..= 5]) base.u32 {
+    var model : base.u32[..= 19]
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 2]
+    var half : base.u32[..= 16]
+    var has_rows : base.bool
+    var has_cols : base.bool
+    var n : base.u32[..= 13]
+    var symbol : base.u32
+
+    half = ((1 as base.u32) << args.level) >> 1
+    has_rows = (args.y + half) < this.rows
+    has_cols = (args.x + half) < this.cols
+    if (not has_rows) and (not has_cols) {
+        return PARTITION_SPLIT
+    }
+    if (args.y > 0) and (this.above_width[args.x] < args.level) {
+        above = 1
+    }
+    if (args.x > 0) and (this.left_height[args.y] < args.level) {
+        left = 2
+    }
+    model = ((args.level ~sat- 1) * 4) + above + left
+    n = PARTITION_ALPHABET[args.level]
+    if has_rows and has_cols {
+        symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[model][..] as ptr array[15] base.u16,
+                n: n, adapt: this.adapt)
+        return symbol
+    }
+    symbol = this.read_edge_partition!(src: args.src, model: model, n: n, has_rows: has_rows)
+    return symbol
+}
+
+pri func tile_decoder.read_edge_partition!(src: roslice base.u8, model: base.u32[..= 19],
+        n: base.u32[..= 13], has_rows: base.bool) base.u32 {
+    var folded_symbols : base.u32
+    var i : base.u32[..= 13]
+    var cumulative : base.u32
+    var previous : base.u32
+    var split_mass : base.u32
+    var symbol : base.u32
+
+    // At an edge, AV1 folds several partition probabilities into SPLIT.
+    // The synthesized binary CDF itself is never adapted.
+    folded_symbols = 0x2DC  // 2, 3, 4, 6, 7, 9. Missing rows.
+    if args.has_rows {
+        folded_symbols = 0x17A  // 1, 3, 4, 5, 6, 8. Missing columns.
+    }
+    while (i < 13) and (i < args.n) {
+        cumulative = this.cdf[args.model][i] as base.u32
+        if ((folded_symbols >> i) & 1) <> 0 {
+            split_mass ~sat+= cumulative ~sat- previous
+        }
+        previous = cumulative
+        i += 1
+    }
+    this.cdf[EDGE_PARTITION_MODEL][0] = (32768 ~sat- split_mass) as base.u16
+    symbol = this.entropy.read_symbol!(src: args.src,
+            cdf: this.cdf[EDGE_PARTITION_MODEL][..] as ptr array[15] base.u16, n: 2, adapt: false)
+    if symbol <> 0 {
+        return PARTITION_SPLIT
+    }
+    if args.has_rows {
+        return PARTITION_VERT
+    }
+    return PARTITION_HORZ
+}
+
+pri func tile_decoder.decode_leaves!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        level: base.u32[..= 5], partition: base.u32[..= 9], references: roslice base.u8,
+        projected: roslice base.u8, motion: slice base.u8, scratch: slice base.u8) base.status {
+    var count : base.u32[..= 4]
+    var i : base.u32[..= 4]
+    var side : base.u32[..= 32]
+    var entry : base.u32[..= 255]
+    var x : base.u32
+    var y : base.u32
+    var width : base.u32[..= 5]
+    var height : base.u32[..= 5]
+    var status : base.status
+
+    // Subsampled_Size[block][1][0] is BLOCK_INVALID for every
+    // taller-than-wide luma partition, including the split A/B forms.
+    if this.color and (this.lossy.sub_x > this.lossy.sub_y) and
+            ((args.partition == PARTITION_VERT) or (args.partition == PARTITION_VERT_A) or
+            (args.partition == PARTITION_VERT_B) or (args.partition == PARTITION_VERT_4)) {
+        return "#bad AV1 bitstream"
+    }
+    side = (1 as base.u32) << args.level
+    count = PARTITION_LEAF_COUNT[args.partition]
+    while (i < 4) and (i < count) {
+        entry = PARTITION_LEAVES[args.partition][i]
+        x = args.x + ((side * ((entry >> 6) & 3)) >> 2)
+        y = args.y + ((side * ((entry >> 4) & 3)) >> 2)
+        if (x < this.cols) and (y < this.rows) {
+            width = args.level ~sat- ((entry >> 2) & 3)
+            height = args.level ~sat- (entry & 3)
+            this.lossy.block_partition = args.partition
+            status = this.decode_block!(src: args.src, work: args.work, metadata: args.metadata, x: x & 1023, y: y.min(no_more_than: 4095),
+                    width: width, height: height, references: args.references, projected: args.projected, motion: args.motion, scratch: args.scratch)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func tile_decoder.decode_block!(src: roslice base.u8, work: slice base.u8, metadata: slice base.u8,
+        x: base.u32[..= 1023], y: base.u32[..= 4095],
+        width: base.u32[..= 5], height: base.u32[..= 5], references: roslice base.u8,
+        projected: roslice base.u8, motion: slice base.u8, scratch: slice base.u8) base.status {
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 1]
+    var model : base.u32[..= 54]
+    var symbol : base.u32
+    var skip : base.u32[..= 1]
+    var status : base.status
+    var w : base.u32[..= 5]
+    var h : base.u32[..= 5]
+    var end_x : base.u32
+    var end_y : base.u32
+
+    if this.general_inter.enabled {
+        status = this.decode_inter_leaf!(src: args.src, work: args.work, metadata: args.metadata, references: args.references,
+                projected: args.projected, motion: args.motion, scratch: args.scratch, x: args.x, y: args.y, w: args.width, h: args.height)
+        return status
+    }
+    // A block can signal all-zero transforms without signaling skip.
+    if args.y > 0 {
+        above = this.above_skip[args.x] & 1
+    }
+    if args.x > 0 {
+        left = this.left_skip[args.y] & 1
+    }
+    if this.inter_copy.enabled and this.inter_copy.skip_mode {
+        status = this.decode_inter_copy_skip!(src: args.src, x: args.x, y: args.y.min(no_more_than: 1023),
+                w: args.width, h: args.height, above: above <> 0, left: left <> 0)
+        return status
+    }
+    if this.color and this.lossy.segments.enabled and this.lossy.segments.pre_skip {
+        status = this.read_segment!(src: args.src, metadata: args.metadata, x: args.x, y: args.y,
+                w: args.width, h: args.height, skip: false)
+        if not status.is_ok() {
+            return status
+        }
+        if (this.lossy.segment_flags & SEGMENT_SKIP) <> 0 {
+            skip = 1
+        }
+    }
+    if skip == 0 {
+        model = SKIP_MODEL + above + left
+        symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[model][..] as ptr array[15] base.u16,
+                n: 2, adapt: this.adapt)
+        skip = symbol & 1
+    }
+    if this.color and this.lossy.segments.enabled and (not this.lossy.segments.pre_skip) {
+        status = this.read_segment!(src: args.src, metadata: args.metadata, x: args.x, y: args.y,
+                w: args.width, h: args.height, skip: skip <> 0)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.inter_copy.enabled {
+        status = this.decode_inter_copy_block!(src: args.src, x: args.x, y: args.y.min(no_more_than: 1023),
+                w: args.width, h: args.height, skip: skip)
+        if status.is_ok() {
+            this.remember_leaf!(x: args.x, y: args.y, w: args.width, h: args.height, skip: skip)
+        }
+        return status
+    }
+    if this.color and (this.lossy.cdef_bits <> 0) {
+        status = this.read_color_cdef!(work: args.metadata, src: args.src, x: args.x, y: args.y,
+                block_w: args.width, block_h: args.height, skip: skip)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.lossy.read_delta_q {
+        this.lossy.read_delta_q = false
+        if (skip == 0) or (args.width <> this.lossy.sb_log2) or (args.height <> this.lossy.sb_log2) {
+            this.read_color_delta_q!(src: args.src)
+        }
+    }
+    if this.color and this.lossy.segments.enabled {
+        this.resolve_segment_q!()
+    }
+    if this.color and this.lossy.block_filter {
+        status = this.record_inter_filter_levels!(work: args.metadata, x: args.x, y: args.y,
+                w: args.width, h: args.height, ref: 0, mode: 0)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.intrabc {
+        symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[INTRABC_MODEL][..] as ptr array[15] base.u16,
+                n: 2, adapt: this.adapt)
+        if symbol <> 0 {
+            if not this.color {
+                return "#unsupported AV1 feature"
+            }
+            status = this.decode_intra_copy_leaf!(src: args.src, work: args.work, x: args.x, y: args.y,
+                    w: args.width, h: args.height, skip: skip)
+            return status
+        }
+    }
+    w = args.width
+    h = args.height
+    if this.color {
+        status = this.decode_color_intra_leaf!(src: args.src, work: args.work, metadata: args.metadata, x: args.x, y: args.y,
+                w: w, h: h, skip: skip, keyframe: true, plan: args.scratch)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[DC_MODE_MODEL][..] as ptr array[15] base.u16,
+                n: 13, adapt: this.adapt)
+        if symbol <> 0 {
+            return "#unsupported AV1 feature"  // Non-DC intra prediction.
+        }
+        if this.palette and (w > 0) and (h > 0) and (w <= 4) and (h <= 4) {
+            model = PALETTE_MODEL + (((w + h) ~sat- 2) & 7)
+            symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[model][..] as ptr array[15] base.u16,
+                    n: 2, adapt: this.adapt)
+            if symbol <> 0 {
+                return "#unsupported AV1 feature"  // A coded palette.
+            }
+        }
+        if this.filter_intra and (w < 4) and (h < 4) {
+            model = FILTER_MODEL + FILTER_BLOCK_SIZE[w & 3][h & 3]
+            symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[model][..] as ptr array[15] base.u16,
+                    n: 2, adapt: this.adapt)
+            if symbol <> 0 {
+                return "#unsupported AV1 feature"
+            }
+        }
+        if skip == 0 {
+            end_x = args.x + ((1 as base.u32) << w)
+            end_y = args.y + ((1 as base.u32) << h)
+            end_x = end_x.min(no_more_than: this.cols)
+            end_y = end_y.min(no_more_than: this.rows)
+            status = this.decode_zero_transforms!(src: args.src,
+                    cols: end_x ~sat- args.x, rows: end_y ~sat- args.y,
+                    single_transform: (w == 0) and (h == 0))
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+
+    this.remember_leaf!(x: args.x, y: args.y, w: w, h: h, skip: skip)
+    if this.intrabc and this.color {
+        status = this.mv_candidates.record!(x: args.x, y: args.y, w: w, h: h, ref: 0,
+                new_mv: false, row: 0, col: 0)
+        return status
+    }
+    return ok
+}
+
+pri func tile_decoder.remember_leaf!(x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], skip: base.u32[..= 1]) {
+    var end_x : base.u32
+    var end_y : base.u32
+    var i : base.u32
+    end_x = args.x + ((1 as base.u32) << args.w)
+    end_y = args.y + ((1 as base.u32) << args.h)
+    end_x = end_x.min(no_more_than: this.cols)
+    end_y = end_y.min(no_more_than: this.rows)
+    i = args.x
+    while (i < 1024) and (i < end_x) {
+        this.above_width[i] = args.w
+        this.above_skip[i] = args.skip
+        i ~sat+= 1
+    }
+    i = args.y
+    while (i < 4096) and (i < end_y) {
+        this.left_height[i] = args.h
+        this.left_skip[i] = args.skip
+        i ~sat+= 1
+    }
+}
+
+pri func tile_decoder.decode_zero_transforms!(src: roslice base.u8, cols: base.u32, rows: base.u32,
+        single_transform: base.bool) base.status {
+    var count : base.u32
+    var model : base.u32[..= 56]
+    var symbol : base.u32
+
+    // Lossless uses only 4x4 transforms. Each visible transform has the
+    // same model within this block because all neighboring levels are zero.
+    count = (args.cols & 63) * (args.rows & 63)
+    model = ZERO_TX_MODEL
+    if not args.single_transform {
+        model = ZERO_TX_MODEL + 1
+    }
+    while count > 0 {
+        symbol = this.entropy.read_symbol!(src: args.src, cdf: this.cdf[model][..] as ptr array[15] base.u16,
+                n: 2, adapt: this.adapt)
+        if symbol <> 1 {
+            return "#unsupported AV1 feature"  // A nonzero coefficient.
+        }
+        count ~sat-= 1
+    }
+    return ok
+}

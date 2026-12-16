@@ -1,0 +1,492 @@
+// CELT bit allocation, RFC 6716 section 4.3.3.
+// Based on libopus 1.6.1 celt/rate.c.
+// Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
+// Written by Jean-Marc Valin. See LICENSE-libopus for the BSD terms.
+
+pri func celt_prefix.allocate_bands!(src: roslice base.u8, budget: base.u32[..= 81600]) base.status {
+    var total      : base.u32
+    var start      : base.u32
+    var stop       : base.u32
+    var row        : base.u32
+    var slope      : base.u32[..= 64]
+    var probes     : base.u32
+    var band       : base.u32
+    var lower      : base.u32
+    var upper      : base.u32
+    var skip_start : base.u32[..= 20]
+    var skip_cost  : base.u32
+    var intensity  : base.u32
+    var dual_cost  : base.u32
+    var cost       : base.u32
+    var floor      : base.u32
+    var status     : base.status
+
+    floor = this.coarse_channels << 3
+    total = args.budget
+    if total >= 8 {
+        skip_cost = 8
+        total ~sat-= 8
+    }
+    if this.coarse_channels == 2 {
+        intensity = CELT_INTENSITY_COST[this.active_band_count() ~sat- this.start_band] as base.u32
+        if intensity > total {
+            intensity = 0
+        } else {
+            total ~sat-= intensity
+            if total >= 8 {
+                dual_cost = 8
+                total ~sat-= 8
+            }
+        }
+    }
+    this.prepare_allocation_curves!(floor: floor)
+
+    // Locate the adjacent allocation vectors that bracket the budget.
+    start = 1
+    stop = 10
+    while start <= stop {
+        row = (start ~sat+ stop) >> 1
+        if row >= 11 {
+            return "#invalid CELT band allocation"
+        }
+        cost = this.vector_cost(row: row, floor: floor)
+        if cost > total {
+            stop = row ~sat- 1
+        } else {
+            start = row ~sat+ 1
+        }
+    }
+    if (start == 0) or (start > 11) {
+        return "#invalid CELT band allocation"
+    }
+    stop = start - 1
+    band = this.start_band
+    skip_start = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        lower = this.vector_band_cost(row: stop, band: band)
+        upper = this.vector_band_cost(row: start, band: band)
+        if stop <> 0 {
+            lower ~sat+= this.alloc_boost[band]
+        }
+        upper ~sat+= this.alloc_boost[band]
+        if this.alloc_boost[band] <> 0 {
+            skip_start = band
+        }
+        this.alloc_curve0[band] = lower
+        this.alloc_curve1[band] = upper ~sat- lower
+        band ~sat+= 1
+    }
+
+    // Interpolate at 1/64 resolution. The upper endpoint can be unused.
+    start = 0
+    stop = 64
+    while probes < 6 {
+        row = (start ~sat+ stop) >> 1
+        if row > 64 {
+            return "#invalid CELT band allocation"
+        }
+        cost = this.interpolation_cost(fraction: row, floor: floor)
+        if cost > total {
+            stop = row
+        } else {
+            start = row
+        }
+        probes ~sat+= 1
+    }
+    if start > 64 {
+        return "#invalid CELT band allocation"
+    }
+    slope = start
+    cost = this.interpolated_bands!(fraction: slope, floor: floor)
+    if cost > total {
+        return "#invalid CELT band allocation"
+    }
+    status = this.finish_bit_allocation!(src: args.src, remaining: total ~sat- cost, floor: floor,
+            skip_start: skip_start, skip_cost: skip_cost, intensity_cost: intensity, dual_cost: dual_cost)
+    return status
+}
+
+pri func celt_prefix.prepare_allocation_curves!(floor: base.u32) {
+    var band      : base.u32
+    var width     : base.u32[..= 176]
+    var scale     : base.u32
+    var pivot     : base.u32[..= 8]
+    var up        : base.u32
+    var down      : base.u32
+    var threshold : base.u32
+
+    pivot = 5 + this.duration_index
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        width = (CELT_BAND_WIDTHS[band] as base.u32) << this.duration_index
+        threshold = (3 * width) >> 1
+        this.alloc_thresh[band] = threshold.max(no_less_than: args.floor)
+        scale = (width * this.coarse_channels * ((this.active_band_count() ~sat- 1) ~sat- band)) << 3
+        up = (scale * (this.alloc_trim ~sat- pivot)) >> 6
+        // A negative trim rounds toward minus infinity in the reference.
+        down = ((scale * (pivot ~sat- this.alloc_trim)) + 63) >> 6
+        if width == 1 {
+            down ~sat+= args.floor
+        }
+        this.alloc_tilt_up[band] = up
+        this.alloc_tilt_dn[band] = down
+        band ~sat+= 1
+    }
+}
+
+pri func celt_prefix.vector_band_cost(row: base.u32, band: base.u32[..= 20]) base.u32 {
+    var cost  : base.u32
+    var width : base.u32[..= 176]
+
+    if args.row >= 11 {
+        cost = this.alloc_cap[args.band]
+    } else {
+        width = (CELT_BAND_WIDTHS[args.band] as base.u32) << this.duration_index
+        cost = (this.coarse_channels * width * (CELT_BAND_VECTORS[args.row][args.band] as base.u32)) >> 2
+    }
+    if cost <> 0 {
+        cost = (cost ~sat+ this.alloc_tilt_up[args.band]) ~sat- this.alloc_tilt_dn[args.band]
+    }
+    return cost
+}
+
+pri func celt_prefix.vector_cost(row: base.u32, floor: base.u32) base.u32 {
+    var band   : base.u32
+    var cost   : base.u32
+    var sum    : base.u32
+    var active : base.bool
+
+    band = this.active_band_count()
+    while (band > this.start_band) and (band > 0) and (band <= 21) {
+        band -= 1
+        cost = this.vector_band_cost(row: args.row, band: band) ~sat+ this.alloc_boost[band]
+        if (cost >= this.alloc_thresh[band]) or active {
+            active = true
+            sum ~sat+= cost.min(no_more_than: this.alloc_cap[band])
+        } else if cost >= args.floor {
+            sum ~sat+= args.floor
+        }
+    }
+    return sum
+}
+
+pri func celt_prefix.interpolated_cost(band: base.u32[..= 20], fraction: base.u32[..= 64]) base.u32 {
+    var addition : base.u64
+
+    addition = ((this.alloc_curve1[args.band] as base.u64) * (args.fraction as base.u64)) >> 6
+    return this.alloc_curve0[args.band] ~sat+ (addition as base.u32)
+}
+
+pri func celt_prefix.interpolation_cost(fraction: base.u32[..= 64], floor: base.u32) base.u32 {
+    var band   : base.u32
+    var cost   : base.u32
+    var sum    : base.u32
+    var active : base.bool
+
+    band = this.active_band_count()
+    while (band > this.start_band) and (band > 0) and (band <= 21) {
+        band -= 1
+        cost = this.interpolated_cost(band: band, fraction: args.fraction)
+        if (cost >= this.alloc_thresh[band]) or active {
+            active = true
+            sum ~sat+= cost.min(no_more_than: this.alloc_cap[band])
+        } else if cost >= args.floor {
+            sum ~sat+= args.floor
+        }
+    }
+    return sum
+}
+
+pri func celt_prefix.interpolated_bands!(fraction: base.u32[..= 64], floor: base.u32) base.u32 {
+    var band   : base.u32
+    var cost   : base.u32
+    var sum    : base.u32
+    var active : base.bool
+
+    band = this.active_band_count()
+    while (band > this.start_band) and (band > 0) and (band <= 21) {
+        band -= 1
+        cost = this.interpolated_cost(band: band, fraction: args.fraction)
+        if (cost >= this.alloc_thresh[band]) or active {
+            active = true
+            cost = cost.min(no_more_than: this.alloc_cap[band])
+        } else if cost >= args.floor {
+            cost = args.floor
+        } else {
+            cost = 0
+        }
+        this.alloc_shape[band] = cost
+        sum ~sat+= cost
+    }
+    return sum
+}
+
+pri func celt_prefix.finish_bit_allocation!(src: roslice base.u8, remaining: base.u32, floor: base.u32,
+        skip_start: base.u32[..= 20], skip_cost: base.u32, intensity_cost: base.u32, dual_cost: base.u32) base.status {
+    var coded       : base.u32[..= 21]
+    var band        : base.u32
+    var available   : base.u32
+    var total_width : base.u32
+    var lower_edge  : base.u32
+    var width       : base.u32[..= 22]
+    var per_bin     : base.u32[..= 81600]
+    var rem         : base.u32
+    var band_bits   : base.u32
+    var used        : base.u32
+    var intensity   : base.u32
+    var next_cost   : base.u32
+    var decision    : base.u32
+    var extra       : base.u32
+    var status      : base.status
+
+    // Process skip flags backwards. Track the unallocated budget directly,
+    // including bits recovered as the intensity-stereo alphabet shrinks.
+    available = args.remaining
+    intensity = args.intensity_cost
+    coded = this.active_band_count()
+    lower_edge = CELT_BAND_EDGES[this.start_band] as base.u32
+    while coded > 0 {
+        band = coded - 1
+        if band <= args.skip_start {
+            available ~sat+= args.skip_cost
+            break
+        }
+        if band >= 21 {
+            return "#invalid CELT band allocation"
+        }
+        total_width = (CELT_BAND_EDGES[coded] as base.u32) ~sat- lower_edge
+        if (total_width == 0) or (available > 81600) {
+            return "#invalid CELT band allocation"
+        }
+        per_bin = available / total_width
+        rem = (available % total_width) ~sat- ((CELT_BAND_EDGES[band] as base.u32) ~sat- lower_edge)
+        width = CELT_BAND_WIDTHS[band] as base.u32
+        band_bits = this.alloc_shape[band] ~sat+ (per_bin * width)
+        band_bits ~sat+= rem
+        used = 0
+        if band_bits >= this.alloc_thresh[band].max(no_less_than: args.floor ~sat+ 8) {
+            decision = this.entropy.bit_logp!(src: args.src, logp: 1)
+            if decision <> 0 {
+                break
+            }
+            used = 8
+            band_bits ~sat-= 8
+        }
+        if intensity <> 0 {
+            next_cost = CELT_INTENSITY_COST[band ~sat- this.start_band] as base.u32
+            available ~sat+= intensity ~sat- next_cost
+            intensity = next_cost
+        }
+        available ~sat+= this.alloc_shape[band]
+        this.alloc_shape[band] = 0
+        if band_bits >= args.floor {
+            this.alloc_shape[band] = args.floor
+            used ~sat+= args.floor
+        }
+        if used > available {
+            return "#invalid CELT band allocation"
+        }
+        available ~sat-= used
+        coded ~sat-= 1
+    }
+    if coded <= this.start_band {
+        return "#invalid CELT band allocation"
+    }
+    if intensity <> 0 {
+        decision = this.entropy.uint!(src: args.src, total: (coded + 1) ~sat- this.start_band)
+        decision ~sat+= this.start_band
+        if (decision > coded) or (decision > 21) {
+            return "#invalid CELT band allocation"
+        }
+        this.alloc_intensity = decision
+    }
+    if this.alloc_intensity <= this.start_band {
+        available ~sat+= args.dual_cost
+    } else if args.dual_cost <> 0 {
+        this.alloc_dual = this.entropy.bit_logp!(src: args.src, logp: 1)
+    }
+
+    // Give each remaining bin the same allocation, favoring lower bands
+    // for the remainder. For skipped bands alloc_shape currently holds
+    // only their one-bit-per-channel fine-energy floor, if allocated.
+    total_width = (CELT_BAND_EDGES[coded] as base.u32) ~sat- lower_edge
+    if (total_width == 0) or (available > 81600) {
+        return "#invalid CELT band allocation"
+    }
+    per_bin = available / total_width
+    rem = available % total_width
+    band = this.start_band
+    while (band < coded) and (band < 21) {
+        width = CELT_BAND_WIDTHS[band] as base.u32
+        extra = rem.min(no_more_than: width)
+        rem ~sat-= extra
+        this.alloc_shape[band] ~sat+= (per_bin * width) ~sat+ extra
+        band ~sat+= 1
+    }
+    status = this.allocate_fine_energy!(coded: coded)
+    if not status.is_ok() {
+        return status
+    }
+    this.alloc_coded = coded
+    return ok
+}
+
+pri func celt_prefix.allocate_fine_energy!(coded: base.u32[..= 21]) base.status {
+    var band      : base.u32
+    var shape     : base.u32
+    var bits      : base.u32
+    var shifted   : base.u32
+    var width     : base.u32[..= 176]
+    var floor     : base.u32[..= 16]
+    var stereo    : base.u32[..= 1]
+    var divisor   : base.u32[..= 353]
+    var log_width : base.u32[..= 60]
+    var dof_log   : base.u32[..= 21180]
+    var fine_bias : base.u32
+    var fair      : base.u32
+    var excess    : base.u32
+    var extra     : base.u32
+    var balance   : base.u32
+    var fine      : base.u32[..= 8]
+    var priority  : base.u32[..= 1]
+
+    floor = this.coarse_channels << 3
+    stereo = this.coarse_channels ~sat- 1
+    band = this.start_band
+    while (band < 21) and (band < this.active_band_count()) {
+        fine = 0
+        priority = 1
+        shape = 0
+        if band >= args.coded {
+            shifted = this.alloc_shape[band] >> (3 + stereo)
+            if shifted > 1 {
+                return "#invalid CELT band allocation"
+            }
+            fine = shifted
+            priority = 1 - shifted
+        } else {
+            width = (CELT_BAND_WIDTHS[band] as base.u32) << this.duration_index
+            bits = this.alloc_shape[band] ~sat+ balance
+            if width <= 1 {
+                shape = bits.min(no_more_than: floor)
+                excess = bits ~sat- shape
+            } else {
+                shape = bits.min(no_more_than: this.alloc_cap[band])
+                excess = bits ~sat- shape
+                divisor = this.coarse_channels * width
+                if (stereo <> 0) and (width > 2) and (this.alloc_dual == 0) and (band < this.alloc_intensity) {
+                    // The stereo coupling angle is one extra degree of freedom.
+                    if divisor >= 353 {
+                        return "#invalid CELT band allocation"
+                    }
+                    divisor += 1
+                }
+                if divisor == 0 {
+                    return "#invalid CELT band allocation"
+                }
+                log_width = (CELT_LOG_WIDTH[band] as base.u32) + (this.duration_index << 3)
+                dof_log = divisor * log_width
+                // Keep the potentially negative offset split into a bias and
+                // positive terms, so clamping and rounding are explicit.
+                fine_bias = 21 * divisor
+                fair = shape ~sat+ (dof_log >> 1)
+                if width == 2 {
+                    fair ~sat+= divisor << 1
+                }
+                if fair < (fine_bias + (divisor << 4)) {
+                    fair ~sat+= dof_log >> 2
+                } else if fair < (fine_bias + (24 * divisor)) {
+                    fair ~sat+= dof_log >> 3
+                }
+                shifted = (((fair ~sat+ (divisor << 2)) ~sat- fine_bias) / divisor) >> 3
+                shifted = shifted.min(no_more_than: shape >> (3 + stereo))
+                fine = shifted.min(no_more_than: 8)
+                priority = 0
+                if (fine_bias + ((fine * divisor) << 3)) >= fair {
+                    priority = 1
+                }
+                shape ~sat-= fine * floor
+            }
+            if excess <> 0 {
+                shifted = excess >> (3 + stereo)
+                extra = shifted.min(no_more_than: 8 - fine)
+                shifted = fine ~sat+ extra
+                if shifted > 8 {
+                    return "#invalid CELT band allocation"
+                }
+                fine = shifted
+                extra = extra.min(no_more_than: 8) * floor
+                priority = 0
+                if (extra ~sat+ balance) >= excess {
+                    priority = 1
+                }
+                excess ~sat-= extra
+            }
+            balance = excess
+        }
+        this.alloc_shape[band] = shape
+        this.alloc_fine[band] = fine
+        this.alloc_prio[band] = priority
+        band ~sat+= 1
+    }
+    if balance > 81600 {
+        return "#invalid CELT band allocation"
+    }
+    this.alloc_balance = balance
+    return ok
+}
+
+pub func celt_prefix.coded_band_count() base.u32 {
+    return this.alloc_coded
+}
+
+pub func celt_prefix.stereo_intensity_band() base.u32 {
+    return this.alloc_intensity
+}
+
+pub func celt_prefix.dual_stereo() base.u32 {
+    return this.alloc_dual
+}
+
+pub func celt_prefix.spread_mode() base.u32 {
+    return this.alloc_spread
+}
+
+pub func celt_prefix.anticollapse_reserved() base.u32 {
+    return this.alloc_anti
+}
+
+pub func celt_prefix.allocation_balance() base.i32 {
+    return this.alloc_balance as base.i32
+}
+
+pub func celt_prefix.tf_change(band: base.u32) base.i32 {
+    if (this.alloc_coded == 0) or (args.band >= 21) or (args.band >= this.active_band_count()) {
+        return 0
+    }
+    return this.alloc_tf[args.band]
+}
+
+pub func celt_prefix.band_shape_bits(band: base.u32) base.i32 {
+    var bits : base.u32
+
+    if (this.alloc_coded == 0) or (args.band >= 21) or (args.band >= this.active_band_count()) {
+        return 0
+    }
+    bits = this.alloc_shape[args.band]
+    return bits.min(no_more_than: 81600) as base.i32
+}
+
+pub func celt_prefix.band_fine_bits(band: base.u32) base.u32 {
+    if (this.alloc_coded == 0) or (args.band >= 21) or (args.band >= this.active_band_count()) {
+        return 0
+    }
+    return this.alloc_fine[args.band]
+}
+
+pub func celt_prefix.band_fine_priority(band: base.u32) base.u32 {
+    if (this.alloc_coded == 0) or (args.band >= 21) or (args.band >= this.active_band_count()) {
+        return 0
+    }
+    return this.alloc_prio[args.band]
+}

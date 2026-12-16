@@ -1,0 +1,338 @@
+// SILK normalized line spectral frequency reconstruction, RFC 6716
+// section 4.2.7.5. Based on libopus 1.6.1 silk/NLSF_{decode,unpack,stabilize}.c.
+// Copyright (c) 2006-2011 Skype Limited. See LICENSE-libopus for the BSD terms.
+
+pub status "#invalid SILK NLSF indices"
+
+pub struct silk_nlsf?(
+        parsed_order : base.u32[..= 16],
+        values       : array[16] base.u32[..= 32767],
+)
+
+// indices[0] chooses one of 32 first-stage vectors. indices[1..order]
+// hold signed residual indices. Orders 10 and 16 use NB/MB and WB
+// codebooks respectively.
+pub func silk_nlsf.decode!(indices: nptr array[17] base.i32, order: base.u32) base.status {
+    var last       : base.i32[-32768 ..= 32767]
+    var input      : base.i32
+    var vector     : base.u32[..= 31]
+    var offset     : base.u32
+    var band       : base.u32
+    var entry      : base.u32
+    var code       : base.i32[-10 ..= 10]
+    var adjust     : base.i32[-10240 ..= 10240]
+    var residual   : base.i32
+    var prediction : base.u32[..= 255]
+    var step       : base.i32[0 ..= 11796]
+    var weight     : base.u32[..= 32767]
+    var mean       : base.i32[0 ..= 32640]
+    var scaled     : base.i32
+    var value      : base.u32
+    var magnitude  : base.u32[..= 32768]
+    var status     : base.status
+
+    if (args.indices == nullptr) or ((args.order <> 10) and (args.order <> 16)) {
+        return "#invalid SILK NLSF indices"
+    }
+    input = args.indices[0]
+    if input <= -1 {
+        return "#invalid SILK NLSF indices"
+    }
+    value = input as base.u32
+    if value > 31 {
+        return "#invalid SILK NLSF indices"
+    }
+    vector = value
+    this.parsed_order = 10
+    if args.order == 16 {
+        this.parsed_order = 16
+    }
+    offset = vector * this.parsed_order
+    band = this.parsed_order
+    step = 11796
+    if this.parsed_order == 16 {
+        step = 9830
+    }
+    while (band > 0) and (band <= 16) {
+        if args.indices == nullptr {
+            return "#invalid SILK NLSF indices"
+        }
+        input = args.indices[band]
+        band -= 1
+        if input <= -1 {
+            if input < -10 {
+                return "#invalid SILK NLSF indices"
+            }
+            code = input
+        } else {
+            value = input as base.u32
+            if value > 10 {
+                return "#invalid SILK NLSF indices"
+            }
+            code = value as base.i32
+        }
+        prediction = this.predictor(vector: vector, band: band)
+        adjust = code * (1024 as base.i32)
+        if adjust <= -1 {
+            adjust += (102 as base.i32)
+        } else if adjust <> 0 {
+            adjust -= (102 as base.i32)
+        }
+        residual = this.arithmetic_shift(value: last * (prediction as base.i32), shift: 8) +
+                this.arithmetic_shift(value: adjust * step, shift: 16)
+        if residual <= -1 {
+            if residual < -32768 {
+                return "#invalid SILK NLSF indices"
+            }
+            last = residual
+        } else {
+            value = residual as base.u32
+            if value > 32767 {
+                return "#invalid SILK NLSF indices"
+            }
+            last = value as base.i32
+        }
+        entry = offset ~sat+ band
+        if this.parsed_order == 16 {
+            if entry >= 512 {
+                return "#invalid SILK NLSF indices"
+            }
+            weight = SILK_NLSF_WEIGHT_WB[entry] as base.u32
+            mean = ((SILK_NLSF_SCALE_WB[entry] as base.u32) << 7) as base.i32
+        } else {
+            if entry >= 320 {
+                return "#invalid SILK NLSF indices"
+            }
+            weight = SILK_NLSF_WEIGHT_NB_MB[entry] as base.u32
+            mean = ((SILK_NLSF_SCALE_NB_MB[entry] as base.u32) << 7) as base.i32
+        }
+        if weight == 0 {
+            return "#invalid SILK NLSF indices"
+        }
+        if last <= -1 {
+            magnitude = (-last) as base.u32
+            scaled = mean - (((magnitude << 14) / weight) as base.i32)
+        } else {
+            magnitude = last as base.u32
+            scaled = mean + (((magnitude << 14) / weight) as base.i32)
+        }
+        if scaled <= -1 {
+            this.values[band] = 0
+        } else {
+            value = scaled as base.u32
+            this.values[band] = value.min(no_more_than: 32767)
+        }
+    }
+    status = this.stabilize!()
+    return status
+}
+
+pub func silk_nlsf.q15(index: base.u32) base.u32 {
+    if (args.index >= 16) or (args.index >= this.parsed_order) {
+        return 0
+    }
+    return this.values[args.index]
+}
+
+// Interpolate one coefficient for the first two subframes of a 20 ms
+// frame. weight_q2 is the decoded weight on this frame, in quarters.
+pub func silk_nlsf.interpolated_q15(index: base.u32, previous: base.u32, weight_q2: base.u32) base.u32 {
+    if (args.index >= 16) or (args.index >= this.parsed_order) or
+            (args.previous > 32767) or (args.weight_q2 > 4) {
+        return 0
+    }
+    return (((4 ~sat- args.weight_q2) * args.previous) +
+            (args.weight_q2 * this.values[args.index])) >> 2
+}
+
+pri func silk_nlsf.predictor(vector: base.u32[..= 31], band: base.u32[..= 15]) base.u32[..= 255] {
+    var pair       : base.u32
+    var selector   : base.u32[..= 255]
+    var index      : base.u32
+    var upper_pred : base.u32[..= 1]
+
+    pair = ((args.vector * this.parsed_order) + args.band) >> 1
+    if this.parsed_order == 16 {
+        if pair >= 256 {
+            return 0
+        }
+        selector = SILK_NLSF_SELECT_WB[pair] as base.u32
+    } else {
+        if pair >= 160 {
+            return 0
+        }
+        selector = SILK_NLSF_SELECT_NB_MB[pair] as base.u32
+    }
+    upper_pred = (selector >> ((args.band & 1) << 2)) & 1
+    index = args.band + (upper_pred * (this.parsed_order ~sat- 1))
+    if this.parsed_order == 16 {
+        if index < 30 {
+            return SILK_NLSF_PRED_WB[index] as base.u32
+        }
+    } else if index < 18 {
+        return SILK_NLSF_PRED_NB_MB[index] as base.u32
+    }
+    return 0
+}
+
+pri func silk_nlsf.arithmetic_shift(value: base.i32[-134_217728 ..= 134_217728],
+        shift: base.u32[..= 16]) base.i32[-134_283263 ..= 134_283263] {
+    var magnitude : base.u32[..= 134_217728]
+    var bias      : base.u32[..= 65535]
+    var truncated : base.u32[..= 134_283263]
+
+    if args.value <= -1 {
+        magnitude = (-args.value) as base.u32
+        bias = ((1 as base.u32) << args.shift) - 1
+        truncated = (magnitude + bias) >> args.shift
+        return -(truncated as base.i32)
+    }
+    return ((args.value as base.u32) >> args.shift) as base.i32
+}
+
+pri func silk_nlsf.delta(index: base.u32) base.u32[..= 461] {
+    var distance : base.u32
+
+    if this.parsed_order == 16 {
+        if args.index < 17 {
+            distance = SILK_NLSF_DELTA_WB[args.index] as base.u32
+        }
+    } else if args.index < 11 {
+        distance = SILK_NLSF_DELTA_NB_MB[args.index] as base.u32
+    }
+    return distance.min(no_more_than: 461)
+}
+
+pri func silk_nlsf.stabilize!() base.status {
+    var attempt : base.u32
+    var count   : base.u32[..= 16]
+    var last    : base.u32[..= 15]
+    var i       : base.u32
+    var before  : base.u32
+    var worst   : base.u32
+    var gap     : base.u32
+    var maximum : base.u32
+    var lower   : base.u32
+    var upper   : base.u32
+    var center  : base.u32
+    var half    : base.u32
+    var value   : base.u32
+    var status  : base.status
+
+    count = this.parsed_order
+    if count == 0 {
+        return "#invalid SILK NLSF indices"
+    }
+    last = count - 1
+    while attempt < 20 {
+        maximum = this.delta(index: 0) ~sat- this.values[0]
+        worst = 0
+        i = 1
+        while (i < count) and (i < 16) {
+            if i == 0 {
+                return "#invalid SILK NLSF indices"
+            }
+            gap = (this.values[i - 1] + this.delta(index: i)) ~sat- this.values[i]
+            if gap > maximum {
+                maximum = gap
+                worst = i
+            }
+            i ~sat+= 1
+        }
+        gap = (this.values[last] + this.delta(index: count)) ~sat- 32768
+        if gap > maximum {
+            maximum = gap
+            worst = count
+        }
+        if maximum == 0 {
+            return ok
+        }
+        if worst == 0 {
+            this.values[0] = this.delta(index: 0)
+        } else if worst == count {
+            value = 32768 ~sat- this.delta(index: count)
+            this.values[last] = value.min(no_more_than: 32767)
+        } else {
+            half = this.delta(index: worst) >> 1
+            lower = half
+            i = 0
+            while i < worst {
+                lower ~sat+= this.delta(index: i)
+                i ~sat+= 1
+            }
+            upper = 32768 ~sat- half
+            i = count
+            while i > worst {
+                upper ~sat-= this.delta(index: i)
+                i ~sat-= 1
+            }
+            if (worst == 0) or (worst >= 16) {
+                return "#invalid SILK NLSF indices"
+            }
+            before = worst - 1
+            center = ((this.values[before] + this.values[worst]) + 1) >> 1
+            center = center.max(no_less_than: lower).min(no_more_than: upper)
+            value = center ~sat- half
+            this.values[before] = value.min(no_more_than: 32767)
+            value ~sat+= this.delta(index: worst)
+            this.values[worst] = value.min(no_more_than: 32767)
+        }
+        attempt ~sat+= 1
+    }
+    status = this.stabilize_sorted!()
+    return status
+}
+
+// Fallback for badly unordered vectors. Sort first, then enforce the
+// minimum gaps forward and backward.
+pri func silk_nlsf.stabilize_sorted!() base.status {
+    var i     : base.u32
+    var pos   : base.u32
+    var count : base.u32[..= 16]
+    var last  : base.u32[..= 15]
+    var value : base.u32[..= 32767]
+    var lower : base.u32
+    var upper : base.u32
+
+    count = this.parsed_order
+    if count == 0 {
+        return "#invalid SILK NLSF indices"
+    }
+    last = count - 1
+    i = 1
+    while (i < count) and (i < 16) {
+        pos = i
+        value = this.values[i]
+        while (pos > 0) and (pos < 16) {
+            if this.values[pos - 1] <= value {
+                break
+            }
+            this.values[pos] = this.values[pos - 1]
+            pos ~sat-= 1
+        }
+        if pos >= 16 {
+            return "#invalid SILK NLSF indices"
+        }
+        this.values[pos] = value
+        i ~sat+= 1
+    }
+    this.values[0] = this.values[0].max(no_less_than: this.delta(index: 0)).min(no_more_than: 32767)
+    i = 1
+    while (i < count) and (i < 16) {
+        if i == 0 {
+            return "#invalid SILK NLSF indices"
+        }
+        lower = this.values[i - 1] + this.delta(index: i)
+        this.values[i] = this.values[i].max(no_less_than: lower).min(no_more_than: 32767)
+        i ~sat+= 1
+    }
+    upper = 32768 ~sat- this.delta(index: count)
+    this.values[last] = this.values[last].min(no_more_than: upper).min(no_more_than: 32767)
+    i = last
+    while (i > 0) and (i < 16) {
+        upper = this.values[i] ~sat- this.delta(index: i)
+        this.values[i - 1] = this.values[i - 1].min(no_more_than: upper).min(no_more_than: 32767)
+        i ~sat-= 1
+    }
+    return ok
+}

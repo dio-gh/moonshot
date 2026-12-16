@@ -1,0 +1,566 @@
+// One AAC channel's inverse MDCT, windowing and overlap-add (ISO/IEC 14496-3
+// 4.6.11 and 4.6.18), in exact-product fixed point.
+//
+// The spectrum holds Q36 words in the units of the standard's IMDCT input,
+// x[n] = (1/N) sum_k X[k] cos(pi/N (n + N/2 + 1/2)(k + 1/2)), whose output is
+// in signed 16-bit PCM units. The transform runs in 64-bit block floating
+// point: the input is scaled so that its peak magnitude lies just below 2^61
+// and each stage halves all values only when a magnitude reaches 2^61.
+// Products use Q62 constants and are rounded once to 64 bits. Windowed
+// samples and the overlap are kept as signed 128-bit Q96 PCM values, and the
+// Q24 output is rounded to odd from them, so rounding it once more to nearest
+// at any coarser precision (S16 included) is correctly rounded.
+
+pub status "#invalid AAC long synthesis buffer length"
+pub status "#AAC spectrum outside long synthesis range"
+pub status "#invalid AAC synthesis window"
+
+pub struct long_synthesis?(
+        util           : base.utility,
+        has_overlap    : base.bool,
+        previous_shape : base.u32,
+        // The transform outputs are N times the IMDCT outputs, in PCM units,
+        // times 2^fraction_bits. A silent transform has all-zero outputs.
+        fraction_bits  : base.u32,
+        silent         : base.bool,
+        // Whether frames have 960 samples instead of 1024 (synthesis-960.wuffs).
+        frame_960      : base.bool,
+) + (
+        wide           : wide_math,
+        // The Q36 input spectrum.
+        spectrum       : array[1024] base.u64,
+        // The complex FFT has up to 512 points.
+        re             : array[512] base.u64,
+        im             : array[512] base.u64,
+        samples        : array[2048] base.u64,
+        // Windowed samples and the pending overlap, signed 128-bit Q96.
+        block_hi       : array[2048] base.u64,
+        block_lo       : array[2048] base.u64,
+        overlap_hi     : array[1024] base.u64,
+        overlap_lo     : array[1024] base.u64,
+        // The 15-point DFT's inputs, input sums and differences, and 128-bit
+        // accumulators (960-sample frames).
+        t_re           : array[16] base.u64,
+        t_im           : array[16] base.u64,
+        p_re           : array[8] base.u64,
+        p_im           : array[8] base.u64,
+        d_re           : array[8] base.u64,
+        d_im           : array[8] base.u64,
+        acc_hi         : array[4] base.u64,
+        acc_lo         : array[4] base.u64,
+)
+
+pub func long_synthesis.reset_overlap!() {
+    this.has_overlap = false
+    this.previous_shape = 0
+}
+
+// Select 960-sample (true) or 1024-sample frames for window_block!. The
+// public synthesize methods always use 1024-sample frames.
+pri func long_synthesis.set_frame_960!(enable: base.bool) {
+    this.frame_960 = args.enable
+}
+
+// The cosine of phase * pi/4096 in Q62.
+pri func long_synthesis.cos_q62(phase: base.u32) base.u64 {
+    var p : base.u32[0 ..= 2048]
+    var v : base.u64
+    p = args.phase & 2047
+    if (args.phase & 2048) <> 0 {
+        p = 2048 - (args.phase & 2047)
+    }
+    v = AAC_COS_Q62[p]
+    if (((args.phase >> 12) ^ (args.phase >> 11)) & 1) <> 0 {
+        return (0 as base.u64) ~mod- v
+    }
+    return v
+}
+
+// Clamp a signed modular value to the signed 32-bit range.
+pri func long_synthesis.saturate(value: base.u64) base.u32 {
+    if (args.value ~mod+ 0x8000_0000) <= 0xFFFF_FFFF {
+        return (args.value & 0xFFFF_FFFF) as base.u32
+    } else if (args.value >> 63) <> 0 {
+        return 0x8000_0000
+    }
+    return 0x7FFF_FFFF
+}
+
+// Halve every FFT value, with rounding, until all magnitudes are below 2^61.
+pri func long_synthesis.normalize!(n4: base.u32) {
+    var peak   : base.u64
+    var k      : base.u32
+    var length : base.u32
+    var count  : base.u32
+    var half   : base.u64
+
+    while (k < args.n4) and (k < 512) {
+        peak |= this.wide.magnitude(v: this.re[k]) | this.wide.magnitude(v: this.im[k])
+        k += 1
+    }
+    length = this.wide.bit_length(v: peak)
+    if length > 61 {
+        count = (length ~mod- 61) & 3
+        half = (1 as base.u64) ~mod<< ((count ~mod- 1) & 3)
+        this.fraction_bits ~mod-= count
+        k = 0
+        while (k < args.n4) and (k < 512) {
+            this.re[k] = this.util.sign_extend_rshift_u64(a: this.re[k] ~mod+ half, n: count & 3)
+            this.im[k] = this.util.sign_extend_rshift_u64(a: this.im[k] ~mod+ half, n: count & 3)
+            k += 1
+        }
+    }
+}
+
+// Transform 1024 bins (long) or the 128 bins at start (short) into twice as
+// many samples, N times the standard's IMDCT output. FFmpeg's ordering of a
+// quarter-length complex FFT between two rotations computes the sum.
+pri func long_synthesis.transform!(long: base.bool, start: base.u32[..= 896]) {
+    var n2   : base.u32[..= 1024]
+    var k    : base.u32
+    var peak : base.u64
+
+    n2 = 128
+    if args.long {
+        n2 = 1024
+    }
+    if this.frame_960 {
+        n2 = 120
+        if args.long {
+            n2 = 960
+        }
+    }
+    while (k < n2) and (k < 1024) {
+        peak |= this.wide.magnitude(v: this.spectrum[(args.start ~mod+ k) & 1023])
+        k += 1
+    }
+    this.silent = peak == 0
+    if this.silent {
+        return nothing
+    }
+    if this.frame_960 {
+        this.transform_core_960!(long: args.long, start: args.start, peak: peak)
+    } else {
+        this.transform_core!(long: args.long, start: args.start, peak: peak)
+    }
+}
+
+pri func long_synthesis.transform_core!(long: base.bool, start: base.u32[..= 896], peak: base.u64) {
+    var n2     : base.u32[..= 1024]
+    var n4     : base.u32[..= 512]
+    var n8     : base.u32[..= 256]
+    var shift  : base.u32[..= 3]
+    var k      : base.u32
+    var j      : base.u32
+    var e      : base.u32
+    var o      : base.u32
+    var size   : base.u32
+    var half   : base.u32
+    var stride : base.u32
+    var phase  : base.u32
+    var first_shift : base.u32[..= 64]
+    var length : base.u32
+    var a      : base.u64
+    var b      : base.u64
+    var c      : base.u64
+    var s      : base.u64
+    var tr     : base.u64
+    var ti     : base.u64
+    var er     : base.u64
+    var ei     : base.u64
+
+    n2 = 128
+    n4 = 64
+    n8 = 32
+    shift = 3
+    if args.long {
+        n2 = 1024
+        n4 = 512
+        n8 = 256
+        shift = 0
+    }
+
+    // Scale the pre-rotation so that its peak magnitude is below 2^60.5.
+    length = this.wide.bit_length(v: args.peak)
+    first_shift = length.min(no_more_than: 62) + 2
+    this.fraction_bits = 98 ~mod- first_shift
+
+    // Pre-rotation into bit-reversed order: z[k] = (X[N-1-2k] + iX[2k]) w[k].
+    k = 0
+    while (k < n4) and (k < 512) {
+        a = this.spectrum[(args.start ~mod+ ((n2 ~mod- 1) ~mod- (2 * k))) & 1023]
+        b = this.spectrum[(args.start ~mod+ (2 * k)) & 1023]
+        if args.long {
+            c = AAC_IMDCT_LONG_COS_Q62[k]
+            s = AAC_IMDCT_LONG_SIN_Q62[k]
+        } else {
+            c = AAC_IMDCT_SHORT_COS_Q62[k & 63]
+            s = AAC_IMDCT_SHORT_SIN_Q62[k & 63]
+        }
+        j = (AAC_BIT_REVERSE_512[k] as base.u32) >> shift
+        this.re[j & 511] = this.wide.mul_shift(a: a, b: c, shift: first_shift) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: first_shift)
+        this.im[j & 511] = this.wide.mul_shift(a: a, b: s, shift: first_shift) ~mod+
+                this.wide.mul_shift(a: b, b: c, shift: first_shift)
+        k += 1
+    }
+
+    // Radix-2 inverse FFT. Twiddle phases are in units of pi/4096:
+    // exp(2 pi i j/size) has phase j * 8192/size.
+    size = 2
+    stride = 4096
+    while (size <= n4) and (stride > 0) {
+        this.normalize!(n4: n4)
+        half = size >> 1
+        j = 0
+        while (j < half) and (j < 256) {
+            phase = j ~mod* stride
+            c = this.cos_q62(phase: phase)
+            s = this.cos_q62(phase: phase ~mod+ 6144)
+            e = j
+            while (e < n4) and (e < 512) {
+                o = (e ~mod+ half) & 511
+                a = this.re[o]
+                b = this.im[o]
+                tr = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                        this.wide.mul_shift(a: b, b: s, shift: 62)
+                ti = this.wide.mul_shift(a: a, b: s, shift: 62) ~mod+
+                        this.wide.mul_shift(a: b, b: c, shift: 62)
+                er = this.re[e]
+                ei = this.im[e]
+                this.re[e] = er ~mod+ tr
+                this.im[e] = ei ~mod+ ti
+                this.re[o] = er ~mod- tr
+                this.im[o] = ei ~mod- ti
+                e ~mod+= size
+            }
+            // The inner loop drops the outer condition's facts.
+            j ~mod+= 1
+        }
+        size ~mod<<= 1
+        stride >>= 1
+    }
+    this.normalize!(n4: n4)
+
+    // Post-rotation by the negated twiddles writes the middle half, then the
+    // IMDCT symmetries supply the outer quarters.
+    k = 0
+    while (k < n8) and (k < 256) {
+        j = ((n8 ~mod- 1) ~mod- k) & 255
+        if args.long {
+            c = AAC_IMDCT_LONG_COS_Q62[j]
+            s = AAC_IMDCT_LONG_SIN_Q62[j]
+        } else {
+            c = AAC_IMDCT_SHORT_COS_Q62[j & 63]
+            s = AAC_IMDCT_SHORT_SIN_Q62[j & 63]
+        }
+        a = this.re[j]
+        b = this.im[j]
+        // Element 2j is the real part and element 2j+1 the imaginary part.
+        this.samples[(n4 ~mod+ (2 * j)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        tr = ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+
+        o = (n8 ~mod+ k) & 511
+        if args.long {
+            c = AAC_IMDCT_LONG_COS_Q62[o]
+            s = AAC_IMDCT_LONG_SIN_Q62[o]
+        } else {
+            c = AAC_IMDCT_SHORT_COS_Q62[o & 63]
+            s = AAC_IMDCT_SHORT_SIN_Q62[o & 63]
+        }
+        a = this.re[o]
+        b = this.im[o]
+        this.samples[(n4 ~mod+ (2 * o)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
+                this.wide.mul_shift(a: b, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * j) + 1)) & 2047] =
+                ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
+                this.wide.mul_shift(a: a, b: s, shift: 62)
+        this.samples[(n4 ~mod+ ((2 * o) + 1)) & 2047] = tr
+        k += 1
+    }
+    k = 0
+    while (k < n4) and (k < 512) {
+        this.samples[k] = (0 as base.u64) ~mod- this.samples[((n2 ~mod- 1) ~mod- k) & 2047]
+        this.samples[(((2 * n2) ~mod- 1) ~mod- k) & 2047] = this.samples[(n2 ~mod+ k) & 2047]
+        k += 1
+    }
+}
+
+// Window a transformed sample by a Q62 weight into block[index] as a signed
+// 128-bit Q96 PCM value, adding to the block entry or replacing it. log_n is
+// log2 of the transform's bin count.
+pri func long_synthesis.window_into!(index: base.u32[..= 2047], sample: base.u64,
+        weight: base.u64, log_n: base.u32[..= 10], accumulate: base.bool) {
+    if (args.weight == 0) or this.silent {
+        if not args.accumulate {
+            this.block_hi[args.index] = 0
+            this.block_lo[args.index] = 0
+        }
+    } else {
+        this.window_product!(index: args.index, sample: args.sample, weight: args.weight,
+                log_n: args.log_n, accumulate: args.accumulate)
+    }
+}
+
+pri func long_synthesis.window_product!(index: base.u32[..= 2047], sample: base.u64,
+        weight: base.u64, log_n: base.u32[..= 10], accumulate: base.bool) {
+    var hi    : base.u64
+    var lo    : base.u64
+    var sum   : base.u64
+    var shift : base.u32
+    var count : base.u32
+
+    this.wide.mul!(a: args.sample, b: args.weight)
+    hi = this.wide.hi
+    lo = this.wide.lo
+    // The product has fraction_bits + 62 + log_n fractional bits; keep 96.
+    shift = (this.fraction_bits ~mod+ args.log_n) ~mod+ 30
+    if shift > 64 {
+        count = (shift ~mod- 64) & 127
+        if count < 64 {
+            sum = lo ~mod+ ((1 as base.u64) ~mod<< ((count ~mod- 1) & 63))
+            if sum < lo {
+                hi ~mod+= 1
+            }
+            lo = (sum >> (count & 63)) | (hi ~mod<< ((64 ~mod- count) & 63))
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: count & 63)
+        } else if count == 64 {
+            if (lo >> 63) <> 0 {
+                hi ~mod+= 1
+            }
+            lo = hi
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        } else {
+            // The bias 2^(count - 1) falls in the high word. Counts stay
+            // below 128, as fraction_bits is at most 95.
+            hi ~mod+= (1 as base.u64) ~mod<< ((count ~mod- 65) & 63)
+            lo = this.util.sign_extend_rshift_u64(a: hi, n: (count ~mod- 64) & 63)
+            hi = this.util.sign_extend_rshift_u64(a: hi, n: 63)
+        }
+    } else if shift < 64 {
+        count = (64 ~mod- shift) & 63
+        hi = (hi ~mod<< count) | (lo >> ((64 ~mod- count) & 63))
+        lo ~mod<<= count
+    }
+    if args.accumulate {
+        sum = this.block_lo[args.index] ~mod+ lo
+        hi ~mod+= this.block_hi[args.index]
+        if sum < lo {
+            hi ~mod+= 1
+        }
+        lo = sum
+    }
+    this.block_hi[args.index] = hi
+    this.block_lo[args.index] = lo
+}
+
+pri func long_synthesis.long_window(shape: base.u32, i: base.u32[..= 1023]) base.u64 {
+    if args.shape == 1 {
+        return AAC_LONG_KBD_Q62[args.i]
+    }
+    return AAC_COS_Q62[2047 - (2 * args.i)]
+}
+
+pri func long_synthesis.short_window(shape: base.u32, i: base.u32[..= 127]) base.u64 {
+    if args.shape == 1 {
+        return AAC_SHORT_KBD_Q62[args.i]
+    }
+    return AAC_COS_Q62[2040 - (16 * args.i)]
+}
+
+pri func long_synthesis.long_block!(sequence: base.u32, shape: base.u32) {
+    var i            : base.u32
+    var left_weight  : base.u64
+    var right_weight : base.u64
+
+    this.transform!(long: true, start: 0)
+    while i < 1024 {
+        if args.sequence == 3 {  // LONG_STOP_SEQUENCE
+            left_weight = 0
+            if (i >= 448) and (i < 576) {
+                left_weight = this.short_window(shape: this.previous_shape, i: i - 448)
+            } else if i >= 576 {
+                left_weight = 0x4000_0000_0000_0000
+            }
+        } else {
+            left_weight = this.long_window(shape: this.previous_shape, i: i)
+        }
+        if args.sequence == 1 {  // LONG_START_SEQUENCE
+            right_weight = 0
+            if i < 448 {
+                right_weight = 0x4000_0000_0000_0000
+            } else if (i >= 448) and (i < 576) {
+                right_weight = this.short_window(shape: args.shape, i: 575 - i)
+            }
+        } else {
+            right_weight = this.long_window(shape: args.shape, i: 1023 - i)
+        }
+        this.window_into!(index: i, sample: this.samples[i], weight: left_weight,
+                log_n: 10, accumulate: false)
+        this.window_into!(index: 1024 + i, sample: this.samples[1024 + i], weight: right_weight,
+                log_n: 10, accumulate: false)
+        i += 1
+    }
+}
+
+pri func long_synthesis.short_blocks!(shape: base.u32) {
+    var i          : base.u32
+    var block      : base.u32
+    var start      : base.u32[..= 896]
+    var index      : base.u32[..= 1471]
+    var left_shape : base.u32
+    while i < 2048 {
+        this.block_hi[i] = 0
+        this.block_lo[i] = 0
+        i += 1
+    }
+
+    left_shape = this.previous_shape
+    while block < 8 {
+        start = 128 * block
+        this.transform!(long: false, start: start)
+        i = 0
+        while i < 128 {
+            index = 448 + start + i
+            this.window_into!(index: index, sample: this.samples[i],
+                    weight: this.short_window(shape: left_shape, i: i), log_n: 7, accumulate: true)
+            this.window_into!(index: index + 128, sample: this.samples[128 + i],
+                    weight: this.short_window(shape: args.shape, i: 127 - i), log_n: 7, accumulate: true)
+            i += 1
+        }
+        left_shape = args.shape
+        block ~mod+= 1
+    }
+}
+
+// Synthesize the Q36 spectrum into exactly 4096 bytes of Q24 words, rounded
+// to odd and saturated. For EIGHT_SHORT_SEQUENCE the eight 128-bin spectra
+// are consecutive. Prior shape starts as sine, with zero overlap. The caller
+// supplies chronological frames and is responsible for a valid sequence of
+// windows. On error the state and destination are preserved.
+pri func long_synthesis.synthesize_q36!(sequence: base.u32, shape: base.u32, output: slice base.u8) base.status {
+    var dst  : slice base.u8
+    var word : slice base.u8
+    var i    : base.u32
+    var hi   : base.u64
+    var lo   : base.u64
+    var sum  : base.u64
+    var q24  : base.u64
+
+    if (args.sequence > 3) or (args.shape > 1) {
+        return "#invalid AAC synthesis window"
+    }
+    if args.output.length() <> 4096 {
+        return "#invalid AAC long synthesis buffer length"
+    }
+    this.frame_960 = false
+
+    if args.sequence == 2 {  // EIGHT_SHORT_SEQUENCE
+        this.short_blocks!(shape: args.shape)
+    } else {
+        this.long_block!(sequence: args.sequence, shape: args.shape)
+    }
+
+    dst = args.output
+    while (i < 1024) and (dst.length() >= 4) {
+        hi = this.block_hi[i]
+        lo = this.block_lo[i]
+        if this.has_overlap {
+            sum = lo ~mod+ this.overlap_lo[i]
+            hi ~mod+= this.overlap_hi[i]
+            if sum < lo {
+                hi ~mod+= 1
+            }
+            lo = sum
+        }
+        this.overlap_hi[i] = this.block_hi[1024 + i]
+        this.overlap_lo[i] = this.block_lo[1024 + i]
+        // Q96 PCM units to Q24 full-scale units (PCM units times 2^9):
+        // round down, then set the low bit if inexact.
+        q24 = this.util.sign_extend_rshift_u64(a: hi, n: 23)
+        if ((hi & 0x7F_FFFF) | lo) <> 0 {
+            q24 |= 1
+        }
+        word = dst[.. 4]
+        word.poke_u32le!(a: this.saturate(value: q24))
+        dst = dst[4 ..]
+        i += 1
+    }
+    this.has_overlap = true
+    this.previous_shape = args.shape
+    return ok
+}
+
+// Transform and window the Q36 spectrum into the 2048 signed 128-bit Q96
+// values of block_hi and block_lo (1920 with 960-sample frames: the frame's
+// half is entries 0 to 959 and the next frame's overlap 960 to 1919), after
+// the given previous window shape.
+// The caller keeps the overlap: the first half adds to the previous block's
+// second half. The struct's own overlap is not used.
+pri func long_synthesis.window_block!(sequence: base.u32, shape: base.u32, previous_shape: base.u32) base.status {
+    if (args.sequence > 3) or (args.shape > 1) or (args.previous_shape > 1) {
+        return "#invalid AAC synthesis window"
+    }
+    this.previous_shape = args.previous_shape
+    if this.frame_960 {
+        if args.sequence == 2 {  // EIGHT_SHORT_SEQUENCE
+            this.short_blocks_960!(shape: args.shape)
+        } else {
+            this.long_block_960!(sequence: args.sequence, shape: args.shape)
+        }
+    } else if args.sequence == 2 {
+        this.short_blocks!(shape: args.shape)
+    } else {
+        this.long_block!(sequence: args.sequence, shape: args.shape)
+    }
+    return ok
+}
+
+// Both buffers are exactly 4096 bytes. The input holds signed legacy Q18
+// bins, each four times the standard's IMDCT input value, of magnitude at
+// most 2^28. Output words are Q24 PCM, rounded to odd and saturated.
+// The buffers may overlap. On error the state and destination are preserved.
+pub func long_synthesis.synthesize_frame!(
+        sequence: base.u32,
+        shape: base.u32,
+        input: roslice base.u8,
+        output: slice base.u8) base.status {
+    var status : base.status
+    var src  : roslice base.u8
+    var i    : base.u32
+    var bits : base.u32
+
+    if (args.sequence > 3) or (args.shape > 1) {
+        return "#invalid AAC synthesis window"
+    }
+    if (args.input.length() <> 4096) or (args.output.length() <> 4096) {
+        return "#invalid AAC long synthesis buffer length"
+    }
+    src = args.input
+    while (i < 1024) and (src.length() >= 4) {
+        bits = src.peek_u32le()
+        if (bits > 0x1000_0000) and (bits < 0xF000_0000) {
+            return "#AAC spectrum outside long synthesis range"
+        }
+        src = src[4 ..]
+        i += 1
+    }
+    src = args.input
+    i = 0
+    while (i < 1024) and (src.length() >= 4) {
+        bits = src.peek_u32le()
+        this.spectrum[i] = this.util.sign_extend_rshift_u64(a: (bits as base.u64) << 32, n: 32) ~mod<< 34
+        src = src[4 ..]
+        i += 1
+    }
+    status = this.synthesize_q36!(sequence: args.sequence, shape: args.shape, output: args.output)
+    return status
+}
+
+pub func long_synthesis.synthesize!(input: roslice base.u8, output: slice base.u8) base.status {
+    var result : base.status
+    result = this.synthesize_frame!(sequence: 0, shape: 0, input: args.input, output: args.output)
+    return result
+}

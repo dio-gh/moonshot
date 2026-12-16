@@ -1,0 +1,85 @@
+// AAC inverse quantization |q|^(4/3) * 2^((sf - 100) / 4). The decoder works
+// in Q36 spectrum units: a word w stands for w / 2^36 in the units in which
+// ISO/IEC 14496-3 defines the inverse MDCT's input, whose output is then in
+// signed 16-bit PCM units.
+
+pub const AAC_INVALID_SPECTRUM : base.u32 = 0x8000_0000
+pri const AAC_INVALID_Q36 : base.u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub struct inverse_quantizer?() + (
+    wide : wide_math,
+)
+
+// The magnitude |q|^(4/3) * 2^((quarter - 200) / 4) in Q36, rounded to
+// nearest from the exact product of the correctly rounded table entries.
+// Returns AAC_INVALID_Q36 if the result is 2^62 or more, that is beyond
+// 2^26 spectrum units.
+pri func inverse_quantizer.magnitude_q36(magnitude: base.u32[..= 8207], quarter: base.u32[..= 1023]) base.u64 {
+    var up    : base.u32
+    var shift : base.u32
+    var hi    : base.u64
+
+    if args.magnitude == 0 {
+        return 0
+    }
+    // With the mantissa m in [2^63, 2^64), the exponent e and the quarter
+    // power p in [2^62, 2^62.75), the Q36 result is m * p * 2^(e + quarter/4 - 139),
+    // where m * p lies in [2^125, 2^126.75).
+    up = (AAC_POW43_EXPONENT[args.magnitude] as base.u32) + (args.quarter >> 2)
+    if up >= 76 {
+        return AAC_INVALID_Q36
+    }
+    shift = 139 ~mod- up
+    if shift >= 128 {
+        return 0
+    }
+    // For shifts of 65 or more, the product's low word cannot change the
+    // rounded quotient, so only the high word is needed. A shift of 64
+    // rounds with the low word's top bit.
+    hi = this.wide.unsigned_mul_hi(
+            a: AAC_POW43_MANTISSA[args.magnitude],
+            b: AAC_QUARTER_POWERS_Q62[args.quarter & 3])
+    if shift == 64 {
+        hi ~mod+= (AAC_POW43_MANTISSA[args.magnitude] ~mod*
+                AAC_QUARTER_POWERS_Q62[args.quarter & 3]) >> 63
+        if hi >= 0x4000_0000_0000_0000 {
+            return AAC_INVALID_Q36
+        }
+        return hi
+    }
+    hi ~mod+= (1 as base.u64) ~mod<< ((shift ~mod- 65) & 63)
+    return hi >> ((shift ~mod- 64) & 63)
+}
+
+// Two's-complement coefficient magnitude <= 8191 and unsigned scalefactor
+// <= 255. Returns the legacy Q18 bin, four times the standard's IMDCT input
+// value, rounded to nearest with ties away from zero, or
+// AAC_INVALID_SPECTRUM for bad input or a magnitude beyond 2^28. (The 2/N
+// transform of long_synthesis.synthesize_frame turns such bins into Q24.)
+pub func inverse_quantizer.scale(coefficient: base.u32, scalefactor: base.u32) base.u32 {
+    var magnitude : base.u32
+    var value     : base.u64
+
+    if args.scalefactor > 255 {
+        return AAC_INVALID_SPECTRUM
+    }
+    magnitude = args.coefficient
+    if args.coefficient >= 0x8000_0000 {
+        magnitude = (0 as base.u32) ~mod- args.coefficient
+    }
+    if magnitude > 8191 {
+        return AAC_INVALID_SPECTRUM
+    }
+    value = this.magnitude_q36(magnitude: magnitude & 8191, quarter: (args.scalefactor & 255) + 100)
+    if value == AAC_INVALID_Q36 {
+        return AAC_INVALID_SPECTRUM
+    }
+    value = (value ~mod+ 0x2_0000_0000) >> 34
+    if value > 0x1000_0000 {
+        return AAC_INVALID_SPECTRUM
+    }
+    if args.coefficient >= 0x8000_0000 {
+        return (0 as base.u32) ~mod- ((value & 0x1FFF_FFFF) as base.u32)
+    }
+    return (value & 0x1FFF_FFFF) as base.u32
+}

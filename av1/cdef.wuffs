@@ -1,0 +1,228 @@
+// Bounded CDEF sample filter, AV1 v1.0.0 Errata 1 §7.15.3.
+
+pub struct cdef_filter?(
+    best_direction : base.u32[..= 7],
+    kernels_chosen : base.bool,
+    directional_variance : base.u32,
+)
+
+// Paired x/y displacements for each distance, offset by two so both
+// forward and backward taps can be addressed with unsigned coordinates.
+pri const CDEF_DISPLACEMENT : roarray[8] roarray[2] roarray[2] base.u32[..= 4] = [
+    [[3, 1], [4, 0]], [[3, 2], [4, 1]], [[3, 2], [4, 2]], [[3, 2], [4, 3]],
+    [[3, 3], [4, 4]], [[2, 3], [3, 4]], [[2, 3], [2, 4]], [[2, 3], [1, 4]],
+]
+
+pri const CDEF_PRIMARY_TAP : roarray[2] roarray[2] base.u32[..= 4] = [[4, 2], [3, 3]]
+
+// The caller supplies the clipped filter region as a read-only plane and
+// chooses the direction, scaled strengths and damping for this sample.
+// Coordinates and stride are measured in samples. High-bit-depth samples are
+// stored as little-endian pairs. The return value is zero for invalid input.
+pub func cdef_filter.sample(src: roslice base.u8, width: base.u32, height: base.u32,
+        stride: base.u32, x: base.u32, y: base.u32, bit_depth: base.u32,
+        direction: base.u32, primary: base.u32, secondary: base.u32, damping: base.u32) base.u32 {
+    var byte_shift : base.u32[..= 1]
+    var coeff_shift : base.u32[..= 4]
+    var primary : base.u32[..= 240]
+    var secondary : base.u32[..= 240]
+
+    if (args.width > 65536) or (args.height > 65536) or (args.stride < args.width) or
+            (args.x >= args.width) or (args.y >= args.height) or (args.direction > 7) or
+            ((args.damping > 8) and ((args.bit_depth <> 12) or (args.damping > 10))) or ((args.bit_depth <> 8) and (args.bit_depth <> 10) and (args.bit_depth <> 12)) {
+        return 0
+    }
+    if args.bit_depth > 8 {
+        byte_shift = 1
+        coeff_shift = 2
+        if args.bit_depth == 12 {
+            coeff_shift = 4
+        }
+    }
+    if (args.primary > ((15 as base.u32) << coeff_shift)) or
+            (args.secondary > ((4 as base.u32) << coeff_shift)) {
+        return 0
+    }
+    if this.region_size(width: args.width, height: args.height, stride: args.stride,
+            byte_shift: byte_shift) > args.src.length() {
+        return 0
+    }
+    primary = args.primary.min(no_more_than: 240)
+    secondary = args.secondary & 127
+    return this.filter_sample(src: args.src, width: args.width, height: args.height,
+            stride: args.stride, x: args.x, y: args.y, byte_shift: byte_shift,
+            twelve: args.bit_depth == 12, direction: args.direction & 7, parity: (primary >> coeff_shift) & 1,
+            primary: primary, secondary: secondary,
+            primary_shift: this.constraint_shift(strength: primary, damping: args.damping),
+            secondary_shift: this.constraint_shift(strength: secondary, damping: args.damping))
+}
+
+// Evaluate the taps after the caller validates the plane and strengths.
+pri func cdef_filter.filter_sample(src: roslice base.u8, width: base.u32, height: base.u32,
+        stride: base.u32, x: base.u32, y: base.u32, byte_shift: base.u32[..= 1],
+        twelve: base.bool, direction: base.u32[..= 7], parity: base.u32[..= 1],
+        primary: base.u32[..= 240], secondary: base.u32[..= 240],
+        primary_shift: base.u32[..= 10], secondary_shift: base.u32[..= 10]) base.u32 {
+    var center : base.u32
+    var minimum : base.u32
+    var maximum : base.u32
+    var positive : base.u32
+    var negative : base.u32
+    var group : base.u32[..= 3]
+    var group_end : base.u32[..= 3]
+    var clip_output : base.bool
+    var dir : base.u32[..= 7]
+    var distance : base.u32[..= 2]
+    var sign : base.u32[..= 2]
+    var strength : base.u32[..= 240]
+    var shift : base.u32[..= 10]
+    var tap : base.u32[..= 4]
+    var dx : base.u32[..= 4]
+    var dy : base.u32[..= 4]
+    var x : base.u64
+    var y : base.u64
+    var neighbor : base.u32
+    var output : base.u32
+
+    center = this.sample_at(src: args.src, stride: args.stride, x: args.x & 65535,
+            y: args.y & 65535, byte_shift: args.byte_shift, twelve: args.twelve)
+    if (args.primary | args.secondary) == 0 {
+        return center
+    }
+    // Either set of taps alone has total weight at most 12 of 16.
+    // A constrained difference has at most its input magnitude, so the
+    // rounded correction then stays within the contributing sample range.
+    clip_output = (args.primary <> 0) and (args.secondary <> 0)
+    minimum = center
+    maximum = center
+    group_end = 3
+    if args.primary == 0 {
+        group = 1
+    }
+    if args.secondary == 0 {
+        group_end = 1
+    }
+    while (group < 3) and (group < group_end) {
+        dir = args.direction
+        strength = args.primary
+        shift = args.primary_shift
+        if group <> 0 {
+            strength = args.secondary
+            shift = args.secondary_shift
+            if group == 1 {
+                dir = (dir + 2) & 7
+            } else {
+                dir = (dir + 6) & 7
+            }
+        }
+        distance = 0
+        while distance < 2,
+                inv group < 3, {
+            tap = CDEF_PRIMARY_TAP[args.parity][distance]
+            if group <> 0 {
+                tap = 2 ~sat- distance
+            }
+            dx = CDEF_DISPLACEMENT[dir][distance][0]
+            dy = CDEF_DISPLACEMENT[dir][distance][1]
+            sign = 0
+            while sign < 2,
+                    inv group < 3,
+                    inv distance < 2, {
+                x = (args.x as base.u64) + (dx as base.u64)
+                y = (args.y as base.u64) + (dy as base.u64)
+                if sign <> 0 {
+                    x = (args.x as base.u64) + ((4 ~sat- dx) as base.u64)
+                    y = (args.y as base.u64) + ((4 ~sat- dy) as base.u64)
+                }
+                if (x >= 2) and (y >= 2) {
+                    x ~sat-= 2
+                    y ~sat-= 2
+                    if (x < (args.width as base.u64)) and (y < (args.height as base.u64)) {
+                        neighbor = this.sample_at(src: args.src, stride: args.stride,
+                                x: ((x & 65535) as base.u32), y: ((y & 65535) as base.u32),
+                                byte_shift: args.byte_shift, twelve: args.twelve)
+                        if clip_output {
+                            minimum = minimum.min(no_more_than: neighbor)
+                            maximum = maximum.max(no_less_than: neighbor)
+                        }
+                        if neighbor >= center {
+                            positive ~sat+= tap * this.constrain(magnitude: neighbor ~sat- center,
+                                    strength: strength, shift: shift)
+                        } else {
+                            negative ~sat+= tap * this.constrain(magnitude: center ~sat- neighbor,
+                                    strength: strength, shift: shift)
+                        }
+                    }
+                }
+                sign += 1
+            }
+            distance += 1
+        }
+        group += 1
+    }
+    // The correction rounds to the nearest integer, with ties away from
+    // zero. Keep the two signs separate until after the unsigned shift.
+    if positive >= negative {
+        output = center ~sat+ (((positive ~sat- negative) ~sat+ 8) >> 4)
+    } else {
+        output = center ~sat- (((negative ~sat- positive) ~sat+ 8) >> 4)
+    }
+    if clip_output {
+        output = output.max(no_less_than: minimum)
+        output = output.min(no_more_than: maximum)
+    }
+    return output
+}
+
+pri func cdef_filter.region_size(width: base.u32, height: base.u32, stride: base.u32,
+        byte_shift: base.u32[..= 1]) base.u64 {
+    var earlier_rows : base.u32
+    var before_last_row : base.u32[..= 65535]
+
+    earlier_rows = args.height ~sat- 1
+    before_last_row = earlier_rows.min(no_more_than: 65535)
+    return (((before_last_row as base.u64) * (args.stride as base.u64)) +
+            (args.width as base.u64)) << args.byte_shift
+}
+
+pri func cdef_filter.sample_at(src: roslice base.u8, stride: base.u32, x: base.u32[..= 65535],
+        y: base.u32[..= 65535], byte_shift: base.u32[..= 1], twelve: base.bool) base.u32 {
+    var offset : base.u64
+    var lo : base.u32
+
+    offset = (((args.y as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) << args.byte_shift
+    if offset >= args.src.length() {
+        return 0
+    }
+    lo = args.src[offset] as base.u32
+    if (args.byte_shift <> 0) and ((offset + 1) < args.src.length()) {
+        if args.twelve {
+            return lo | (((args.src[offset + 1] as base.u32) & 15) << 8)
+        }
+        return lo | (((args.src[offset + 1] as base.u32) & 3) << 8)
+    }
+    return lo
+}
+
+// Floor(log2(i)) with zero mapped to zero for disabled taps.
+pri const CDEF_LOG2 : roarray[64] base.u32[..= 5] = [
+    0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+]
+
+pri func cdef_filter.constraint_shift(strength: base.u32[..= 240], damping: base.u32) base.u32[..= 10] {
+    var shift : base.u32
+    if args.strength < 64 {
+        shift = args.damping ~sat- CDEF_LOG2[args.strength]
+    } else {
+        shift = args.damping ~sat- (6 + CDEF_LOG2[(args.strength >> 6) & 3])
+    }
+    return shift.min(no_more_than: 10)
+}
+
+pri func cdef_filter.constrain(magnitude: base.u32, strength: base.u32[..= 240],
+        shift: base.u32[..= 10]) base.u32[..= 240] {
+    return args.magnitude.min(no_more_than: args.strength ~sat- (args.magnitude >> args.shift))
+}
