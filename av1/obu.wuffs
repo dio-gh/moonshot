@@ -98,7 +98,7 @@ pri struct obu_reader?(
 // Padded LEB128 is legal, with at most eight coded bytes.
 pri func obu_reader.next!(src: roslice base.u8) base.status {
     var cursor : base.u64
-    var shift : base.u32[..= 49]
+    var shift : base.u32[..= 56]
     var value : base.u32
     var size : base.u64
     var length : base.u64
@@ -143,7 +143,9 @@ pri func obu_reader.next!(src: roslice base.u8) base.status {
         if value < 128 {
             break
         }
-        if shift > 42 {
+        // §4.10.5: leb128 reads at most eight bytes, and the eighth must
+        // have its most significant bit clear.
+        if shift >= 49 {
             return "#bad AV1 bitstream"
         }
         shift += 7
@@ -157,4 +159,136 @@ pri func obu_reader.next!(src: roslice base.u8) base.status {
     this.start = cursor
     this.end = cursor ~sat+ size
     return ok
+}
+
+// A public framer for hosts that walk the OBUs of a packet-bounded unit
+// themselves (§5.3.1 open_bitstream_unit, §5.3.2 obu_header, §5.3.3
+// obu_extension_header, §4.10.5 leb128). A final OBU without obu_size takes
+// the remaining bytes. A temporal delimiter (§5.6) has an empty payload.
+pub struct obu_framer?(
+    has_size : base.bool,
+) + (
+    reader : obu_reader,
+)
+
+// Frame the OBU at the given offset. After success, end() is the offset of
+// the next OBU and payload_start() the first byte after the header,
+// extension and size fields.
+pub func obu_framer.next!(src: roslice base.u8, offset: base.u64) base.status {
+    var status : base.status
+
+    if args.offset > args.src.length() {
+        return base."#bad argument"
+    }
+    this.has_size = false
+    this.reader.packet_bounded = true
+    this.reader.end = args.offset
+    status = this.reader.next!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.reader.kind == 2) and (this.reader.start <> this.reader.end) {
+        return "#bad AV1 bitstream"
+    }
+    if args.offset < args.src.length() {
+        this.has_size = (args.src[args.offset] & 2) <> 0
+    }
+    return ok
+}
+
+pub func obu_framer.end() base.u64 {
+    return this.reader.end
+}
+
+pub func obu_framer.payload_start() base.u64 {
+    return this.reader.start
+}
+
+// obu_type, §5.3.2.
+pub func obu_framer.kind() base.u32 {
+    return this.reader.kind
+}
+
+pub func obu_framer.has_extension() base.u32 {
+    if this.reader.has_extension {
+        return 1
+    }
+    return 0
+}
+
+// The extension byte with its three reserved low bits cleared: temporal_id
+// in bits 7..5 and spatial_id in bits 4..3 (§5.3.3). Zero when absent.
+pub func obu_framer.extension() base.u32 {
+    return this.reader.extension
+}
+
+pub func obu_framer.has_size_field() base.u32 {
+    if this.has_size {
+        return 1
+    }
+    return 0
+}
+
+// Copy the one whole OBU in src to dst with an explicit obu_size field
+// (obu_has_size_field set, §5.3.2), so that it can be followed by other
+// OBUs. The size is coded in the fewest leb128 bytes (§4.10.5). Returns
+// the number of bytes written, or zero if src is not exactly one valid
+// OBU or dst is too short. dst needs src.length() plus 5 bytes at most.
+pub func obu_framer.write_sized!(dst: slice base.u8, src: roslice base.u8) base.u64 {
+    var status : base.status
+    var header : base.u64
+    var payload : base.u64
+    var remaining : base.u64
+    var n : base.u64
+    var byte : base.u8
+
+    status = this.next!(src: args.src, offset: 0)
+    if not status.is_ok() {
+        return 0
+    }
+    if this.reader.end <> args.src.length() {
+        return 0
+    }
+    if this.has_size {
+        if args.dst.length() < args.src.length() {
+            return 0
+        }
+        args.dst.copy_from_slice!(s: args.src)
+        return args.src.length()
+    }
+    header = this.reader.start
+    if header > args.src.length() {
+        return 0
+    }
+    payload = args.src.length() ~sat- header
+    if args.dst.length() < (args.src.length() ~sat+ 5) {
+        return 0
+    }
+    args.dst.copy_from_slice!(s: args.src[.. header])
+    if args.dst.length() <= 0 {
+        return 0
+    }
+    args.dst[0] |= 2
+    n = header
+    remaining = payload
+    while n < args.dst.length() {
+        byte = (remaining & 127) as base.u8
+        remaining >>= 7
+        if remaining <> 0 {
+            byte |= 128
+        }
+        args.dst[n] = byte
+        n ~sat+= 1
+        if remaining == 0 {
+            break
+        }
+    }
+    if remaining <> 0 {
+        return 0
+    }
+    if (n > args.dst.length()) or (header > args.src.length()) {
+        return 0
+    }
+    args.dst[n ..].copy_from_slice!(s: args.src[header ..])
+    return n ~sat+ payload
 }

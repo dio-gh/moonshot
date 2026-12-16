@@ -560,52 +560,25 @@ static bool reserve_bytes(byte_buffer* buffer, size_t size) {
 
 #include "av1_tile_workers.h"
 
-// Read just the framing so the host can hand the picture decoder the original
-// key OBUs and report offsets into the original packet. Wuffs reads the syntax.
-static const char* sequence_obu(wuffs_base__slice_u8 packet, size_t start,
-                                size_t* end, uint32_t* kind) {
-  uint8_t header = packet.ptr[start++];
-  if ((header & 0x80) != 0) {
-    return wuffs_av1__error__bad_av1_bitstream;
+// AV1 5.3: the OBU framing (header, extension and leb128 size) is read in
+// Wuffs (obu_framer, obu.wuffs). The host hands the picture decoder the
+// original key OBUs and reports offsets into the original packet.
+static void init_framer(wuffs_av1__obu_framer* framer) {
+  // On failure every later call reports "#initialize not called".
+  wuffs_base__status status = wuffs_av1__obu_framer__initialize(
+      framer, sizeof *framer, WUFFS_VERSION, WUFFS_INITIALIZE__DEFAULT_OPTIONS);
+  (void)status;
+}
+
+static const char* sequence_obu(wuffs_av1__obu_framer* framer, wuffs_base__slice_u8 packet,
+                                size_t start, size_t* end, uint32_t* kind) {
+  wuffs_base__status status = wuffs_av1__obu_framer__next(framer, packet, start);
+  if (status.repr) {
+    return status.repr;
   }
-  if (header & 4) {
-    if (start >= packet.len) {
-      return wuffs_av1__error__truncated_av1_bitstream;
-    }
-    start++;  // The sequence reader decides layer membership.
-  }
-  if ((header & 2) == 0) {
-    *kind = (header >> 3) & 15;
-    if (packet.len - start > UINT32_MAX ||
-        (*kind == OBU_TEMPORAL_DELIMITER && start != packet.len)) {
-      return wuffs_av1__error__bad_av1_bitstream;
-    }
-    *end = packet.len;
-    return NULL;
-  }
-  uint64_t size = 0;
-  for (uint32_t shift = 0; shift <= 49; shift += 7) {
-    if (start >= packet.len) {
-      return wuffs_av1__error__truncated_av1_bitstream;
-    }
-    uint8_t value = packet.ptr[start++];
-    size |= ((uint64_t)(value & 127)) << shift;
-    if (value < 128) {
-      if (size > UINT32_MAX) {
-        return wuffs_av1__error__bad_av1_bitstream;
-      }
-      if (size > packet.len - start) {
-        return wuffs_av1__error__truncated_av1_bitstream;
-      }
-      *kind = (header >> 3) & 15;
-      if (*kind == OBU_TEMPORAL_DELIMITER && size != 0) {
-        return wuffs_av1__error__bad_av1_bitstream;
-      }
-      *end = start + (size_t)size;
-      return NULL;
-    }
-  }
-  return wuffs_av1__error__bad_av1_bitstream;
+  *end = (size_t)wuffs_av1__obu_framer__end(framer);
+  *kind = wuffs_av1__obu_framer__kind(framer);
+  return NULL;
 }
 
 static void replace_slot(sequence_host* host, uint32_t slot, int picture) {
@@ -629,25 +602,15 @@ static const char* install_sequence(sequence_host* host, wuffs_base__slice_u8 ob
   }
   // This OBU is later prepended to each isolated key. Give an implicitly
   // sized final OBU an explicit length before it stops being the last one.
-  bool implicit = !(obu.ptr[0] & 2);
-  if (obu.len > SIZE_MAX - 5 || !reserve_bytes(&host->sequence, obu.len + (implicit ? 5 : 0))) {
+  if (obu.len > SIZE_MAX - 5 || !reserve_bytes(&host->sequence, obu.len + 5)) {
     return "could not allocate sequence header";
   }
-  if (implicit) {
-    size_t n = 1 + !!(obu.ptr[0] & 4);
-    size_t payload = obu.len - n;  // sequence_obu checked the extension and the 32-bit bound.
-    uint32_t remaining = (uint32_t)payload;
-    memcpy(host->sequence.data, obu.ptr, n);
-    host->sequence.data[0] |= 2;
-    do {
-      host->sequence.data[n++] = (uint8_t)((remaining & 127) | (remaining >= 128 ? 128 : 0));
-      remaining >>= 7;
-    } while (remaining);
-    memcpy(host->sequence.data + n, obu.ptr + obu.len - payload, payload);
-    host->sequence_size = n + payload;
-  } else {
-    memcpy(host->sequence.data, obu.ptr, obu.len);
-    host->sequence_size = obu.len;
+  wuffs_av1__obu_framer framer;
+  init_framer(&framer);
+  host->sequence_size = (size_t)wuffs_av1__obu_framer__write_sized(
+      &framer, wuffs_base__make_slice_u8(host->sequence.data, obu.len + 5), obu);
+  if (!host->sequence_size) {
+    return wuffs_av1__error__bad_av1_bitstream;
   }
   uint32_t valid = wuffs_av1__frame_prefix__valid_mask(host->reader);
   for (uint32_t i = 0; i < SEQUENCE_SLOTS; i++) {
@@ -1020,10 +983,12 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
     if (split) {
       // Separate tile groups belong to this frame through the next frame,
       // sequence or delimiter OBU. Keep metadata and padding in that span.
+      wuffs_av1__obu_framer framer;
+      init_framer(&framer);
       while (*end < packet.len) {
         size_t next = 0;
         uint32_t kind = 0;
-        const char* error = sequence_obu(packet, *end, &next, &kind);
+        const char* error = sequence_obu(&framer, packet, *end, &next, &kind);
         if (error) {
           return error;
         }
@@ -1112,23 +1077,26 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
 // Bound every remaining OBU and require tile data on split coded frames.
 static bool delayed_access_tail(wuffs_base__slice_u8 packet, size_t start, size_t pos, bool split) {
   bool tiles = false;
+  size_t end = 0;
+  uint32_t kind = 0;
+  wuffs_av1__obu_framer framer;
+  init_framer(&framer);
+  // Tile groups must carry the extension of the frame header OBU at start.
+  if (sequence_obu(&framer, packet, start, &end, &kind)) {
+    return false;
+  }
+  uint32_t has_extension = wuffs_av1__obu_framer__has_extension(&framer);
+  uint32_t extension = wuffs_av1__obu_framer__extension(&framer);
   while (pos < packet.len) {
-    size_t end = 0;
-    uint32_t kind = 0;
-    if (sequence_obu(packet, pos, &end, &kind)) {
+    if (sequence_obu(&framer, packet, pos, &end, &kind)) {
       return false;
     }
     if (split && kind == OBU_TILE_GROUP) {
-      if (((packet.ptr[start] ^ packet.ptr[pos]) & 4) ||
-          ((packet.ptr[start] & 4) && ((packet.ptr[start + 1] ^ packet.ptr[pos + 1]) & 0xF8))) {
+      if (wuffs_av1__obu_framer__has_extension(&framer) != has_extension ||
+          wuffs_av1__obu_framer__extension(&framer) != extension) {
         return false;
       }
-      size_t payload = pos + 1 + ((packet.ptr[pos] & 4) != 0);
-      if (packet.ptr[pos] & 2) {
-        while (payload < end && (packet.ptr[payload++] & 128)) {
-        }
-      }
-      if (payload >= end) {
+      if (wuffs_av1__obu_framer__payload_start(&framer) >= end) {
         return false;
       }
       tiles = true;
@@ -1151,28 +1119,30 @@ static bool sequence_packet(sequence_host* host, wuffs_base__slice_u8 packet,
 #ifdef WUFFS_AV1_PLAYER
   bool unit_colour = false;
 #endif
+  wuffs_av1__obu_framer framer;
+  init_framer(&framer);
   for (size_t start = 0; start < packet.len;) {
     size_t end = 0;
     uint32_t kind = 0;
-    const char* error = sequence_obu(packet, start, &end, &kind);
+    const char* error = sequence_obu(&framer, packet, start, &end, &kind);
+    bool extended = !error && wuffs_av1__obu_framer__has_extension(&framer);
+    uint32_t layer = extended ? wuffs_av1__obu_framer__extension(&framer) : 0;
     if (!error && host->explicit_op) {
       // A packet bounds one temporal unit. Also reset on an in-band delimiter.
       if (!start || kind == OBU_TEMPORAL_DELIMITER) {
         host->last_layer = -1;
         host->layer_shown = false;
       }
-      bool extended = (packet.ptr[start] & 4) != 0;
       if (!wuffs_av1__frame_prefix__valid_extension(host->reader, kind, extended)) {
         error = wuffs_av1__error__bad_av1_bitstream;
       } else if (extended) {
-        int layer = packet.ptr[start + 1] & 0xF8;
         int previous = host->last_layer;
-        if (previous >= 0 && ((layer & 24) < (previous & 24) ||
-            ((layer & 24) == (previous & 24) && layer != previous))) {
+        if (previous >= 0 && ((int)(layer & 24) < (previous & 24) ||
+            ((int)(layer & 24) == (previous & 24) && (int)layer != previous))) {
           error = wuffs_av1__error__bad_av1_bitstream;
         }
-        if (previous != layer) host->layer_shown = false;
-        host->last_layer = layer;
+        if (previous != (int)layer) host->layer_shown = false;
+        host->last_layer = (int)layer;
       }
     }
     if (!error && drop_frames && (kind == OBU_FRAME_HEADER || kind == OBU_FRAME ||
@@ -1181,8 +1151,8 @@ static bool sequence_packet(sequence_host* host, wuffs_base__slice_u8 packet,
       continue;
     }
     if (!error) {
-      if (kind > OBU_TEMPORAL_DELIMITER && (packet.ptr[start] & 4) &&
-          !wuffs_av1__frame_prefix__accepts_layer(host->reader, packet.ptr[start + 1])) {
+      if (kind > OBU_TEMPORAL_DELIMITER && extended &&
+          !wuffs_av1__frame_prefix__accepts_layer(host->reader, layer)) {
         start = end;
         continue;
       }
