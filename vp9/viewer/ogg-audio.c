@@ -27,8 +27,9 @@
 //    (ogg/decoder.wuffs). Bytes that do not form a valid page are skipped to
 //    the next capture pattern that does. Pages of other logical streams are
 //    ignored; packets are rebuilt from the lacing values of the Vorbis
-//    stream's pages, and a packet whose start or end was lost is dropped. A
-//    page sequence number that does not follow the last marks lost pages.
+//    stream's pages, also in Wuffs (the packets struct), and a packet whose
+//    start or end was lost is dropped. A page sequence number that does not
+//    follow the last marks lost pages.
 //  - The first Vorbis stream is the one whose identification header opens
 //    the first beginning-of-stream page with one. Its three header packets
 //    configure the Wuffs Vorbis decoder. A packet that fails to decode
@@ -92,24 +93,14 @@ struct stream {
   size_t window_length;
 };
 
-// The packets of one logical stream, in order.
+// The packets of one logical stream, in order. ogg/decoder.wuffs rebuilds
+// them from the pages' lacing values; this holds the buffer they fill.
 struct cursor {
   uint32_t serial;
   uint64_t next;  // Where the search for the next page starts.
   struct page page;
-  bool in_page;
-  uint32_t segment;  // The next segment of page, at body offset body.
-  uint32_t body;
-  int last_end;      // The page's last segment that ends a packet, or -1.
-  bool continuing;   // The previous page ended inside a packet.
-  bool orphan;       // The packet being read lost its start: drop it.
-  bool returned;     // packet holds the packet returned last.
-  bool ended;        // The end-of-stream page has been read.
-  bool sequenced;    // sequence numbers the last page read.
-  uint32_t sequence;
-  bool lost;         // Pages were lost since the last packet returned.
+  wuffs_ogg__packets packets;
   uint8_t* packet;
-  size_t length;
   size_t capacity;
 };
 
@@ -208,67 +199,46 @@ static bool next_page(struct stream* s, uint64_t from, struct page* p) {
 static void cursor_start(struct cursor* c, uint32_t serial, uint64_t from) {
   c->serial = serial;
   c->next = from;
-  c->in_page = c->continuing = c->orphan = c->returned = c->ended = false;
-  c->sequenced = c->lost = false;
-  c->length = 0;
+  // Only a mismatched Wuffs version or size fails, and step then reports it.
+  wuffs_base__status status =
+      wuffs_ogg__packets__initialize(&c->packets, sizeof c->packets, WUFFS_VERSION, 0);
+  (void)status;
 }
 
-static bool append(struct cursor* c, const uint8_t* data, size_t n) {
-  if (n > PACKET_MAX - c->length) return false;
-  if (c->length + n > c->capacity) {
+// Room for n more bytes after the pending packet's.
+static bool reserve(struct cursor* c, uint64_t n) {
+  uint64_t length = wuffs_ogg__packets__packet_length(&c->packets);
+  if (length > PACKET_MAX || n > PACKET_MAX - length) return false;
+  size_t need = (size_t)(length + n);
+  if (need > c->capacity) {
     size_t capacity = c->capacity ? c->capacity : 4096;
-    while (capacity < c->length + n) capacity *= 2;
+    while (capacity < need) capacity *= 2;
     uint8_t* grown = realloc(c->packet, capacity);
     if (!grown) return false;
     c->packet = grown;
     c->capacity = capacity;
   }
-  memcpy(c->packet + c->length, data, n);
-  c->length += n;
   return true;
 }
 
 // The next packet of the cursor's stream, valid until the next call. False
-// at the end of the stream, with *error set if reading failed.
+// at the end of the stream, with *error set if reading failed. Pages are
+// read here; wuffs_ogg__packets decides which bytes form packets (continued
+// packets, orphans, lost pages and the end of stream, ogg/decoder.wuffs) and
+// copies them.
 static bool next_packet(struct stream* s, struct cursor* c, struct packet* out,
                         const char** error) {
-  if (c->returned) {
-    c->returned = false;
-    c->length = 0;
-  }
+  wuffs_ogg__packets* k = &c->packets;
   for (;;) {
-    if (!c->in_page) {
-      if (c->ended) return false;
+    if (!wuffs_ogg__packets__in_page(k)) {
+      if (wuffs_ogg__packets__ended(k)) return false;
       struct page p;
       do {
         if (!next_page(s, c->next, &p)) return false;
         c->next = p.offset + p.size;
       } while (p.serial != c->serial);
-      bool continued = p.type & 1;
-      if (c->sequenced && p.sequence != c->sequence + 1) {
-        // Pages were lost, as libogg finds them: drop the partial packet.
-        c->lost = true;
-        c->continuing = false;
-        c->length = 0;
-      }
-      c->sequenced = true;
-      c->sequence = p.sequence;
-      if (continued && !c->continuing) {
-        c->orphan = true;
-      } else if (!continued && c->continuing) {
-        c->length = 0;
-        c->orphan = false;
-      }
+      wuffs_ogg__packets__begin_page(k, p.type, p.sequence, slice(p.lacing, p.segments));
       c->page = p;
-      c->in_page = true;
-      c->segment = c->body = 0;
-      c->last_end = -1;
-      for (uint32_t i = p.segments; i-- > 0;) {
-        if (p.lacing[i] < 255) {
-          c->last_end = (int)i;
-          break;
-        }
-      }
     }
     size_t available;
     uint32_t body_size = c->page.size - c->page.header;
@@ -277,38 +247,29 @@ static bool next_packet(struct stream* s, struct cursor* c, struct packet* out,
       *error = "Could not read an Ogg page.";
       return false;
     }
-    while (c->segment < c->page.segments) {
-      uint32_t i = c->segment++;
-      uint32_t lace = c->page.lacing[i];
-      if (!c->orphan && !append(c, body + c->body, lace)) {
-        *error = "An Ogg packet is too large.";
-        return false;
-      }
-      c->body += lace;
-      if (lace == 255) continue;
-      if (c->orphan) {
-        c->orphan = false;
-        c->length = 0;
-        continue;
-      }
+    wuffs_base__slice_u8 page_body = slice(body, available);
+    wuffs_base__status status = wuffs_ogg__packets__step(k, page_body);
+    if (status.repr == wuffs_ogg__error__ogg_packet_too_large ||
+        (!status.repr && !reserve(c, wuffs_ogg__packets__span_length(k)))) {
+      *error = "An Ogg packet is too large.";
+      return false;
+    }
+    if (!status.repr) {
+      status = wuffs_ogg__packets__copy_span(k, slice(c->packet, c->capacity), page_body);
+    }
+    if (status.repr) {
+      *error = "Could not read an Ogg page.";
+      return false;
+    }
+    if (wuffs_ogg__packets__packet_ready(k)) {
       out->data = c->packet;
-      out->length = c->length;
+      out->length = (size_t)wuffs_ogg__packets__packet_length(k);
       out->page_granule = c->page.granule;
-      out->last_on_page = (int)i == c->last_end;
+      out->last_on_page = wuffs_ogg__packets__last_on_page(k);
       out->final = c->page.type & 4;
-      out->after_loss = c->lost;
-      c->lost = false;
-      c->returned = true;
-      c->continuing = false;
-      if (c->segment == c->page.segments) {
-        c->in_page = false;
-        if (c->page.type & 4) c->ended = true;
-      }
+      out->after_loss = wuffs_ogg__packets__after_loss(k);
       return true;
     }
-    c->in_page = false;
-    if (c->page.segments) c->continuing = c->page.lacing[c->page.segments - 1] == 255;
-    if (c->page.type & 4) c->ended = true;
   }
 }
 
@@ -1114,7 +1075,7 @@ bool ogg_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
     uint64_t final = b.granule;
     uint64_t at = c.next;
     // Every page is read: a chained link may reuse a serial number.
-    if (!c.ended) {
+    if (!wuffs_ogg__packets__ended(&c.packets)) {
       struct page p;
       for (; next_page(&s, at, &p); at = p.offset + p.size) {
         if (p.serial != l.serial) continue;

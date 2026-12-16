@@ -217,3 +217,280 @@ pub func decoder.page_size() base.u32 {
 pub func decoder.needed() base.u64 {
     return this.page_needed
 }
+
+// ---------------- Packets
+
+// Packets of one logical stream, rebuilt from its pages' lacing values.
+//
+// RFC 3533 section 5: a packet is cut into segments of 255 bytes and one
+// shorter final segment, so a lacing value below 255 ends a packet after
+// that many bytes, a value of 255 means that the packet goes on, a packet of
+// a multiple of 255 bytes ends with a value of 0, and a zero-length packet is
+// a single value of 0. Section 6: header type bit 0x01 marks a page that
+// continues a packet from the previous page, bit 0x04 the last page of the
+// stream, and page_sequence_number lets a decoder find lost pages.
+//
+// Damaged streams play as follows:
+//  - A continued page that continues no pending packet starts an orphan:
+//    its bytes are dropped up to the next lacing value below 255.
+//  - A page that is not continued while a packet is pending drops the
+//    pending bytes (the packet's end was lost).
+//  - A sequence number that does not follow the last page's marks lost
+//    pages: the pending bytes are dropped, the stream no longer counts as
+//    continuing, and the next packet is reported after_loss(). An orphan
+//    still pending at that point stays an orphan, so the first packet of the
+//    next page is dropped as well, even when that page is not continued.
+//  - Bytes still pending when the end-of-stream page ends are dropped.
+//  - A packet longer than max_length() bytes is "#Ogg packet too large".
+//
+// Use: begin_page with each page of the stream, in order; then step with
+// the page body until in_page() is false. After each step, grow the packet
+// buffer to packet_length() + span_length() bytes and call copy_span. When
+// packet_ready(), the buffer's first packet_length() bytes are a packet; they
+// stay there until the next begin_page or step. A stream ends after a page
+// for which ended() is true.
+
+pub status "#Ogg packet too large"
+pub status "#short Ogg page body"
+pub status "#short Ogg packet buffer"
+
+// The default packet size cap. The viewer's largest packets are Vorbis
+// setup headers, which FFmpeg keeps far below this.
+pri const PACKET_MAX : base.u64 = 0x1000_0000
+
+pub struct packets?(
+    max_len      : base.u64,
+    length       : base.u64,
+    span_start   : base.u64,
+    span_len     : base.u64,
+    body_offset  : base.u64,
+    body_size    : base.u64,
+    sequence     : base.u32,
+    nseg         : base.u32[..= 255],
+    segment      : base.u32,
+    last_end     : base.u32,
+    htype        : base.u8,
+    sequenced    : base.bool,
+    continuing   : base.bool,
+    orphan       : base.bool,
+    lost         : base.bool,
+    inside       : base.bool,
+    eos_read     : base.bool,
+    returned     : base.bool,
+    ready        : base.bool,
+    is_last      : base.bool,
+    was_lost     : base.bool,
+    lacing       : array[256] base.u8,
+)
+
+// Packets longer than n bytes are errors; 0 restores the default cap.
+pub func packets.set_max_length!(n: base.u64) {
+    this.max_len = args.n
+}
+
+pub func packets.max_length() base.u64 {
+    if this.max_len == 0 {
+        return PACKET_MAX
+    }
+    return this.max_len
+}
+
+// Start the next page of the stream: its header type, its sequence number
+// and its lacing values (RFC 3533 section 6, fields 2, 6, 8 and 9).
+pub func packets.begin_page!(header_type: base.u8, sequence: base.u32, lacing: roslice base.u8) {
+    var continued : base.u8
+    var n         : base.u64[..= 255]
+    var i         : base.u32
+    var j         : base.u64
+    var b         : base.u8
+    var size      : base.u64
+
+    if this.returned {
+        this.returned = false
+        this.length = 0
+    }
+    continued = args.header_type & 1
+    if this.sequenced and (args.sequence <> (this.sequence ~mod+ 1)) {
+        this.lost = true
+        this.continuing = false
+        this.length = 0
+    }
+    this.sequenced = true
+    this.sequence = args.sequence
+    if (continued <> 0) and (not this.continuing) {
+        this.orphan = true
+    } else if (continued == 0) and this.continuing {
+        this.length = 0
+        this.orphan = false
+    }
+    n = args.lacing.length().min(no_more_than: 255)
+    this.nseg = n as base.u32
+    // The last segment that ends a packet, or 256 when none does.
+    this.last_end = 256
+    while i < this.nseg {
+        j = i as base.u64
+        b = 0
+        if j < args.lacing.length() {
+            b = args.lacing[j]
+        }
+        this.lacing[i & 255] = b
+        if b < 255 {
+            this.last_end = i
+        }
+        size ~mod+= b as base.u64
+        i ~mod+= 1
+    }
+    this.body_size = size
+    this.htype = args.header_type
+    this.segment = 0
+    this.body_offset = 0
+    this.span_start = 0
+    this.span_len = 0
+    this.ready = false
+    this.inside = true
+}
+
+// Read the page's segments up to the end of the next packet or of the page.
+// body holds the page body. The bytes read for the pending packet are the
+// span that copy_span appends.
+pub func packets.step!(body: roslice base.u8) base.status {
+    var max  : base.u64
+    var i    : base.u32
+    var lace : base.u64
+
+    if this.returned {
+        this.returned = false
+        this.length = 0
+    }
+    this.ready = false
+    this.span_start = this.body_offset
+    this.span_len = 0
+    if not this.inside {
+        return ok
+    }
+    if args.body.length() < this.body_size {
+        return "#short Ogg page body"
+    }
+    max = this.max_length()
+    while this.segment < this.nseg {
+        i = this.segment
+        this.segment = i ~mod+ 1
+        lace = this.lacing[i & 255] as base.u64
+        if not this.orphan {
+            if ((this.length ~sat+ this.span_len) ~sat+ lace) > max {
+                return "#Ogg packet too large"
+            }
+            this.span_len ~mod+= lace
+        }
+        this.body_offset ~mod+= lace
+        if lace == 255 {
+            continue
+        }
+        if this.orphan {
+            this.orphan = false
+            this.length = 0
+            this.span_start = this.body_offset
+            continue
+        }
+        this.ready = true
+        this.is_last = (i == this.last_end)
+        this.was_lost = this.lost
+        this.lost = false
+        this.returned = true
+        this.continuing = false
+        if this.segment >= this.nseg {
+            this.inside = false
+            if (this.htype & 4) <> 0 {
+                this.eos_read = true
+            }
+        }
+        return ok
+    }
+    // The page ends inside a packet when its last lacing value is 255.
+    this.inside = false
+    if this.nseg > 0 {
+        this.continuing = (this.lacing[(this.nseg ~mod- 1) & 255] == 255)
+    }
+    if (this.htype & 4) <> 0 {
+        this.eos_read = true
+    }
+    return ok
+}
+
+// Append the last step's span of body to the pending packet, which fills
+// packet[.. packet_length()].
+pub func packets.copy_span!(packet: slice base.u8, body: roslice base.u8) base.status {
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+
+    if this.span_len == 0 {
+        return ok
+    }
+    a = this.span_start
+    b = a ~sat+ this.span_len
+    c = this.length
+    d = c ~sat+ this.span_len
+    if (a > b) or (b > args.body.length()) {
+        return "#short Ogg page body"
+    }
+    if (c > d) or (d > args.packet.length()) {
+        return "#short Ogg packet buffer"
+    }
+    args.packet[c .. d].copy_from_slice!(s: args.body[a .. b])
+    this.length = d
+    this.span_len = 0
+    return ok
+}
+
+// Whether the last step ended a packet.
+pub func packets.packet_ready() base.u8 {
+    if this.ready {
+        return 1
+    }
+    return 0
+}
+
+// The pending packet's length so far, or the ready packet's length.
+pub func packets.packet_length() base.u64 {
+    return this.length
+}
+
+// The bytes that the last step read for the pending packet.
+pub func packets.span_length() base.u64 {
+    return this.span_len
+}
+
+// Whether the ready packet ends the last packet that completes on its page,
+// whose granule position is then the packet's end (RFC 3533 section 6,
+// field 3).
+pub func packets.last_on_page() base.u8 {
+    if this.is_last {
+        return 1
+    }
+    return 0
+}
+
+// Whether pages were lost since the packet before the ready one.
+pub func packets.after_loss() base.u8 {
+    if this.was_lost {
+        return 1
+    }
+    return 0
+}
+
+pub func packets.in_page() base.u8 {
+    if this.inside {
+        return 1
+    }
+    return 0
+}
+
+// Whether the end-of-stream page has been read.
+pub func packets.ended() base.u8 {
+    if this.eos_read {
+        return 1
+    }
+    return 0
+}
