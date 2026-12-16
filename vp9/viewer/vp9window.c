@@ -1828,7 +1828,10 @@ static void draw_subtitles(struct playback* play, HDC canvas, RECT box, int64_t 
   while (play->sub_fonts_loaded < fonts) {
     size_t size = 0;
     const void* data = sub_index_font(play->subs, play->sub_fonts_loaded++, &size);
-    if (data) sub_renderer_add_font_borrowed(play->sub_renderer, data, size);
+    // Only fonts whose sfnt table directory checks out (in Wuffs) reach GDI.
+    if (data && sub_font_acceptable(data, size)) {
+      sub_renderer_add_font_borrowed(play->sub_renderer, data, size);
+    }
   }
   sub_renderer_set_notify(play->sub_renderer,
                           wants_forward_playback(play) ? NULL : play->window);

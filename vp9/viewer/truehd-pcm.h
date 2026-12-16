@@ -223,7 +223,9 @@ static inline const char* truehd_pcm_decode_sample(struct truehd_pcm_decoder* d,
     if (status.repr) return status.repr;
     if (wuffs_truehd__decoder__decode_errors(d->decoder) != errors) break;
     // Without an error the length field was at least 4 and within the rest.
-    pos += (size_t)(((data[pos] << 8) | data[pos + 1]) & 0xFFF) * 2;
+    uint64_t length = wuffs_truehd__decoder__decoded_unit_length(d->decoder);
+    if (length < 4 || length > size - pos) break;
+    pos += (size_t)length;
     d->units++;
     const char* detail = truehd_pcm_take(d);
     if (detail) return detail;

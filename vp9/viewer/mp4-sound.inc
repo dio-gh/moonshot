@@ -242,27 +242,6 @@ static enum audio_decode_result sound_put(struct sound_run* r, uint64_t position
   return AUDIO_DECODE_COMPLETE;
 }
 
-// An OpusHead from a dOps payload: the same fields, little-endian.
-static size_t sound_opus_head(const uint8_t* dops, size_t size, uint8_t* head) {
-  if (size < 11 || dops[0] != 0) return 0;
-  size_t table = dops[10] ? 2 + (size_t)dops[1] : 0;
-  if (size < 11 + table) return 0;
-  memcpy(head, "OpusHead", 8);
-  head[8] = 1;
-  head[9] = dops[1];
-  head[10] = dops[3];
-  head[11] = dops[2];
-  head[12] = dops[7];
-  head[13] = dops[6];
-  head[14] = dops[5];
-  head[15] = dops[4];
-  head[16] = dops[9];
-  head[17] = dops[8];
-  head[18] = dops[10];
-  memcpy(head + 19, dops + 11, table);
-  return 19 + table;
-}
-
 // A FLAC track's decoder and the S16 frames of its last sample, in the
 // format rate and channels. With follow set a sample may change the
 // format, as FFmpeg follows it (RFC 9639 section 9).
@@ -853,7 +832,7 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     size_t head_size = 0;
     if (info->config_size <= sizeof dops &&
         mp4_index_read(index, info->config_offset, dops, info->config_size)) {
-      head_size = sound_opus_head(dops, info->config_size, head);
+      head_size = mp4_opus_head_from_dops(dops, info->config_size, head, sizeof head);
     }
     const char* error = "Invalid MP4 Opus configuration.";
     if (head_size) stream = native_opus_stream_open(head, head_size, &error);
@@ -960,9 +939,15 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
       *detail = "Could not allocate the FLAC decoder.";
       goto done;
     }
+    // The block header must be STREAMINFO's, 34 bytes (the last flag may
+    // be either), as stream_parser checks a stream's first block.
+    wuffs_flac__stream_parser dfla_parser;
     if (info->config_size < sizeof dfla ||
         !mp4_index_read(index, info->config_offset, dfla, sizeof dfla) || dfla[0] ||
-        (dfla[4] & 0x7F) || ((uint32_t)dfla[5] << 16 | (uint32_t)dfla[6] << 8 | dfla[7]) != 34 ||
+        wuffs_flac__stream_parser__initialize(&dfla_parser, sizeof dfla_parser, WUFFS_VERSION,
+                                              0).repr ||
+        wuffs_flac__stream_parser__metadata_block_header(
+            &dfla_parser, wuffs_base__make_slice_u8(dfla + 4, 4)).repr ||
         wuffs_flac__decoder__configure(flac_state.decoder,
                                        wuffs_base__make_slice_u8(dfla + 8, 34)).repr) {
       *detail = "Invalid MP4 FLAC configuration.";

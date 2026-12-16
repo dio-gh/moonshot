@@ -775,33 +775,15 @@ static size_t unescape_to(wuffs_h264__decoder* d, uint8_t* dst, size_t capacity,
                                                wuffs_base__make_slice_u8((uint8_t*)nal + 1, size - 1));
 }
 
-static bool read_ue(const uint8_t* p, size_t n, size_t* bit, uint32_t* value) {
-  unsigned zeros = 0;
-  for (;;) {
-    if (*bit >= 8 * n) return false;
-    unsigned b = (p[*bit >> 3] >> (7 - (*bit & 7))) & 1;
-    ++*bit;
-    if (b) break;
-    if (++zeros > 31) return false;
-  }
-  uint32_t v = 0;
-  for (unsigned i = 0; i < zeros; ++i) {
-    if (*bit >= 8 * n) return false;
-    v = (v << 1) | ((p[*bit >> 3] >> (7 - (*bit & 7))) & 1);
-    ++*bit;
-  }
-  *value = (uint32_t)(((uint64_t)1 << zeros) - 1 + v);
-  return true;
-}
-
 static const char* parameter_set(h264_host* h, const uint8_t* nal, size_t size, unsigned type) {
   if (size < 2) return "Truncated H.264 parameter set.";
   const char* error = grow(&h->rbsp, &h->rbsp_capacity, size);
   if (error) return error;
   size_t length = unescape_to(h->dec, h->rbsp, h->rbsp_capacity, nal, size);
-  size_t bit = type == 7 ? 24 : 0;
-  uint32_t id = 0;
-  if (!read_ue(h->rbsp, length, &bit, &id) || id >= (type == 7 ? 32u : 256u)) {
+  // seq_parameter_set_id follows the SPS's 3 profile and level bytes.
+  uint64_t id = wuffs_h264__decoder__parameter_set_id(
+      h->dec, wuffs_base__make_slice_u8(h->rbsp, length), type == 7 ? 24 : 0);
+  if (id >= (type == 7 ? 32u : 256u)) {
     return "Invalid H.264 parameter set id.";
   }
   saved_nal* saved = type == 7 ? &h->sps[id] : &h->pps[id];
@@ -3252,9 +3234,8 @@ const char* h264_probe_sps(const uint8_t* nal, size_t size, h264_sps_info* info)
     error = "Cannot allocate an H.264 parameter parser.";
   } else {
     size_t length = unescape_to(d, rbsp, size, nal, size);
-    size_t bit = 24;
-    uint32_t id = 0;
-    if (!read_ue(rbsp, length, &bit, &id) || id >= 32) {
+    uint64_t id = wuffs_h264__decoder__parameter_set_id(d, wuffs_base__make_slice_u8(rbsp, length), 24);
+    if (id >= 32) {
       error = "Invalid H.264 SPS id.";
     } else {
       wuffs_base__status status = wuffs_h264__decoder__parse_sps(d, wuffs_base__make_slice_u8(rbsp, length));

@@ -315,7 +315,9 @@ static bool demux_next(struct stream* s, uint64_t* begin, uint64_t* end) {
     size_t available;
     const uint8_t* b = bytes_at(s, p, &available);
     if (available < ADTS_HEADER) break;
-    if (!(b[0] == 0xFF && (b[1] & 0xF0) == 0xF0)) {
+    // Syncword and aac_frame_length, read as FFmpeg's demuxer reads them.
+    uint32_t framed = wuffs_aacframe__adts_header__demux_length(s->header, slice(b, available));
+    if (!framed) {
       if (available < ID3_HEADER) break;
       uint64_t tag = id3v2_at(s, p);
       if (tag) {
@@ -325,7 +327,7 @@ static bool demux_next(struct stream* s, uint64_t* begin, uint64_t* end) {
       }
       continue;
     }
-    uint32_t length = ((uint32_t)(b[3] & 3) << 11) | ((uint32_t)b[4] << 3) | (b[5] >> 5);
+    uint32_t length = framed & 0xFFFF;
     if (length < ADTS_HEADER) break;
     *begin = p;
     *end = length < s->size - p ? p + length : s->size;
@@ -531,14 +533,13 @@ static bool loas_next(struct stream* s, struct unit* u) {
       s->pos = s->size;
       return false;
     }
-    size_t i = 0;
-    while (i + 3 <= available && !(b[i] == 0x56 && (b[i + 1] & 0xE0) == 0xE0)) ++i;
-    if (i + 3 > available) {
+    size_t i = (size_t)wuffs_aacframe__latm_mux__loas_sync_position(s->mux, slice(b, available));
+    if (i > available - 3) {
       p += available - 2;
       continue;
     }
     uint64_t sync = p + i;
-    uint64_t length = ((((uint64_t)b[i + 1] & 0x1F) << 8) | b[i + 2]) + 3;
+    uint64_t length = wuffs_aacframe__latm_mux__loas_frame_length(s->mux, slice(b + i, available - i));
     uint64_t end = length < s->size - sync ? sync + length : s->size;
     s->pos = end;
     memset(u, 0, sizeof *u);

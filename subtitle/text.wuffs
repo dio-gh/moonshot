@@ -180,6 +180,68 @@ pub func text_lexer.utf16_next(src: roslice base.u8, pos: base.u64, big_endian: 
     return ((0x1_0000 + (((u - 0xD800) & 0x3FF) << 10) + ((l - 0xDC00) & 0x3FF)) as base.u64) | 0x4_0000_0000
 }
 
+// The byte order mark of a UTF-16 sidecar file: 1 for little-endian
+// (FF FE), 2 for big-endian (FE FF), or 0 for none.
+pub func text_lexer.utf16_bom(src: roslice base.u8) base.u32 {
+    if args.src.length() < 2 {
+        return 0
+    }
+    if (args.src[0] == 0xFF) and (args.src[1] == 0xFE) {
+        return 1
+    }
+    if (args.src[0] == 0xFE) and (args.src[1] == 0xFF) {
+        return 2
+    }
+    return 0
+}
+
+// Convert a UTF-16 sidecar file's code units after its 2-byte byte order
+// mark to UTF-8 in dst, through utf16_next. Returns the bytes written. A dst
+// of 2 * src.length() + 4 bytes always holds the whole text; a shorter dst
+// truncates it.
+pub func text_lexer.utf16_to_utf8!(dst: slice base.u8, src: roslice base.u8, big_endian: base.u32) base.u64 {
+    var i    : base.u64
+    var o    : base.u64
+    var r    : base.u64
+    var u    : base.u32
+    var used : base.u64
+
+    i = 2
+    while i < args.src.length() {
+        r = this.utf16_next(src: args.src, pos: i, big_endian: args.big_endian)
+        u = (r & 0xFFFF_FFFF) as base.u32
+        used = r >> 32
+        if used == 0 {
+            used = 1
+        }
+        i ~sat+= used
+        if u < 0x80 {
+            o = this.put!(dst: args.dst, pos: o, b: u)
+        } else if u < 0x800 {
+            o = this.put!(dst: args.dst, pos: o, b: 0xC0 | (u >> 6))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | (u & 63))
+        } else if u < 0x1_0000 {
+            o = this.put!(dst: args.dst, pos: o, b: 0xE0 | (u >> 12))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | ((u >> 6) & 63))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | (u & 63))
+        } else {
+            o = this.put!(dst: args.dst, pos: o, b: 0xF0 | ((u >> 18) & 7))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | ((u >> 12) & 63))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | ((u >> 6) & 63))
+            o = this.put!(dst: args.dst, pos: o, b: 0x80 | (u & 63))
+        }
+    }
+    return o
+}
+
+pri func text_lexer.put!(dst: slice base.u8, pos: base.u64, b: base.u32) base.u64 {
+    if args.pos < args.dst.length() {
+        args.dst[args.pos] = (args.b & 0xFF) as base.u8
+        return args.pos ~sat+ 1
+    }
+    return args.pos
+}
+
 // ---------------- Lines, fields and trimming
 
 // The position of the first line feed at or after pos, or src.length().

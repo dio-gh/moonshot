@@ -96,18 +96,18 @@ struct picture_timing {
 // Returns the Profile 0 equivalent of byte 0, or 0 for an invalid marker or
 // reserved bit. *next receives the equivalent following byte and *existing
 // the size of a show-existing frame.
+// The bits are read by wuffs_vp9first__frame_header__frame_prefix.
 static uint8_t vp9_frame_prefix(const uint8_t* p, size_t n, uint8_t* next, size_t* existing) {
-  *next = 0;
-  *existing = 1;
-  if (!n || (p[0] & 0xC0) != 0x80) return 0;
-  if ((p[0] & 0x30) != 0x30) {
-    *next = n > 1 ? p[1] : 0;
-    return (uint8_t)(p[0] & 0xCF);
+  wuffs_vp9first__frame_header reader;
+  uint32_t packed = 0x10000;
+  if (!wuffs_vp9first__frame_header__initialize(&reader, sizeof reader, WUFFS_VERSION,
+          WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED).repr) {
+    packed = wuffs_vp9first__frame_header__frame_prefix(
+        &reader, wuffs_base__make_slice_u8((uint8_t*)p, p ? n : 0));
   }
-  if ((p[0] & 8) || n < 2) return 0;
-  *existing = 2;
-  *next = (uint8_t)((p[1] << 1) | (n > 2 ? p[2] >> 7 : 0));
-  return (uint8_t)(0x80 | ((p[0] & 7) << 1) | (p[1] >> 7));
+  *next = (uint8_t)(packed >> 8);
+  *existing = (packed >> 16) == 2 ? 2 : 1;
+  return (uint8_t)packed;
 }
 
 #ifdef WUFFS_VP9_VIEWER

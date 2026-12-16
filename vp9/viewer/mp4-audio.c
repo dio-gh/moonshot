@@ -196,9 +196,11 @@ static bool compatible_truehd(mp4_index* index, size_t number, struct mp4_audio_
       !mp4_index_read(index, track->info.config_offset, dmlp, sizeof dmlp)) {
     return false;
   }
-  uint32_t format_info = (uint32_t)dmlp[0] << 24 | (uint32_t)dmlp[1] << 16 |
-                         (uint32_t)dmlp[2] << 8 | dmlp[3];
-  uint32_t assignment = format_info & 0x1FFF ? format_info & 0x1FFF : (format_info >> 15) & 0x1F;
+  wuffs_truehd__decoder* reader = wuffs_truehd__decoder__alloc();
+  if (!reader) return false;
+  uint32_t assignment = wuffs_truehd__decoder__dmlp_channel_assignment(
+      reader, wuffs_base__make_slice_u8(dmlp, sizeof dmlp));
+  free(reader);
   track->truehd_channels = truehd_pcm_assignment_channels(assignment);
   struct truehd_mp4_probe probe = {
       .index = index, .cursor = mp4_index_cursor(index, number),

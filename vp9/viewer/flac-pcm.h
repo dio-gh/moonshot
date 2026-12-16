@@ -147,21 +147,14 @@ static inline const char* flac_pcm_format(uint32_t rate, unsigned channels, uint
 // The block size that a FLAC frame header gives (RFC 9639 section 9.1.1),
 // or 0 when the bytes do not start a frame header.
 static inline uint32_t flac_pcm_header_block(const uint8_t* p, size_t size) {
-  if (size < 5 || p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
-  unsigned code = p[2] >> 4;
-  if (!code) return 0;
-  if (code == 1) return 192;
-  if (code <= 5) return 576u << (code - 2);
-  if (code >= 8) return 256u << (code - 8);
-  // Codes 6 and 7 store the size after the coded number, which takes 1 to 7
-  // bytes as UTF-8 extended to 36 bits does.
-  uint8_t lead = p[4];
-  size_t length = lead < 0x80 ? 1 : lead < 0xC0 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3
-                : lead < 0xF8 ? 4 : lead < 0xFC ? 5 : lead < 0xFE ? 6 : lead == 0xFE ? 7 : 0;
-  if (!length) return 0;
-  size_t at = 4 + length;
-  if (code == 6) return at < size ? (uint32_t)p[at] + 1 : 0;
-  return at + 1 < size ? ((uint32_t)p[at] << 8 | p[at + 1]) + 1 : 0;
+  // Heap-allocated: the struct is opaque in units without the Wuffs
+  // implementation (flac-audio.c).
+  wuffs_flac__frame_header* header = p ? wuffs_flac__frame_header__alloc() : NULL;
+  if (!header) return 0;
+  uint32_t block =
+      wuffs_flac__frame_header__block_size(header, wuffs_base__make_slice_u8((uint8_t*)p, size));
+  free(header);
+  return block;
 }
 
 // Convert frames [start, start + frames) of a decoded FLAC block, planar
@@ -188,44 +181,19 @@ static inline void flac_pcm_to_s16(const uint8_t* cells, unsigned channels, uint
 static inline bool flac_pcm_header_format(const uint8_t* p, size_t size, uint32_t stream_rate,
                                           uint32_t* rate, unsigned* channels, uint32_t* block,
                                           uint64_t* number) {
-  *block = flac_pcm_header_block(p, size);
-  if (!*block) return false;
-  uint8_t lead = p[4];
-  size_t length = lead < 0x80 ? 1 : lead < 0xC0 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3
-                : lead < 0xF8 ? 4 : lead < 0xFC ? 5 : lead < 0xFE ? 6 : lead == 0xFE ? 7 : 0;
-  if (!length || 4 + length > size) return false;
-  *number = length == 1 ? lead : length == 7 ? 0 : lead & (0x7Fu >> length);
-  for (size_t i = 1; i < length; ++i) {
-    if ((p[4 + i] & 0xC0) != 0x80) return false;
-    *number = *number << 6 | (p[4 + i] & 0x3F);
+  // Parsed by the Wuffs flac package (frame-header.wuffs).
+  wuffs_flac__frame_header* header = p ? wuffs_flac__frame_header__alloc() : NULL;
+  bool ok = header && wuffs_flac__frame_header__parse(
+                          header, wuffs_base__make_slice_u8((uint8_t*)p, size), stream_rate);
+  *block = 0;
+  if (ok) {
+    *rate = wuffs_flac__frame_header__rate(header);
+    *channels = wuffs_flac__frame_header__channels(header);
+    *block = wuffs_flac__frame_header__block(header);
+    *number = wuffs_flac__frame_header__number(header);
   }
-  size_t at = 4 + length;
-  unsigned code = p[2] >> 4;
-  at += code == 6 ? 1 : code == 7 ? 2 : 0;
-  static const uint32_t rates[12] = {0,     88200, 176400, 192000, 8000,  16000,
-                                     22050, 24000, 32000,  44100,  48000, 96000};
-  unsigned rate_code = p[2] & 15;
-  if (rate_code == 15) return false;
-  if (rate_code < 12) {
-    *rate = rate_code ? rates[rate_code] : stream_rate;
-  } else if (rate_code == 12) {
-    if (at >= size) return false;
-    *rate = (uint32_t)p[at++] * 1000;
-  } else {
-    if (at + 1 >= size) return false;
-    *rate = ((uint32_t)p[at] << 8 | p[at + 1]) * (rate_code == 14 ? 10 : 1);
-    at += 2;
-  }
-  unsigned assignment = p[3] >> 4;
-  if (assignment > 10) return false;
-  *channels = assignment < 8 ? assignment + 1 : 2;
-  if (at >= size) return false;
-  uint8_t crc = 0;  // x^8 + x^2 + x + 1
-  for (size_t i = 0; i < at; ++i) {
-    crc ^= p[i];
-    for (int k = 0; k < 8; ++k) crc = (uint8_t)(crc & 0x80 ? (crc << 1) ^ 0x07 : crc << 1);
-  }
-  return crc == p[at] && *rate;
+  free(header);
+  return ok;
 }
 
 // The 48 kHz frames that a resampler run started at a segment's first of

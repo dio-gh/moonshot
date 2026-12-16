@@ -2529,3 +2529,14 @@ mp4_file_type_prefix(const uint8_t* bytes, size_t count) {
   }
   return wuffs_mp4__decoder__box_end(&decoder) >= header + 8;
 }
+
+size_t
+mp4_opus_head_from_dops(const uint8_t* dops, size_t size, uint8_t* head, size_t capacity) {
+  wuffs_mp4__entry_fields reader;
+  if (!dops || !head || !entry_fields(&reader)) {
+    return 0;
+  }
+  return (size_t)wuffs_mp4__entry_fields__opus_head_from_dops(
+      &reader, wuffs_base__make_slice_u8(head, capacity),
+      wuffs_base__make_slice_u8((uint8_t*)dops, size));
+}

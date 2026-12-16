@@ -231,4 +231,9 @@ bool mp4_vpcc_colour(const uint8_t* record, size_t size, uint16_t* primaries,
 // the Wuffs box header reader (decoder.wuffs).
 bool mp4_file_type_prefix(const uint8_t* bytes, size_t count);
 
+// The OpusHead that a dOps payload describes, written to head (capacity of
+// at least 276 bytes) by the Wuffs entry field reader; returns its size, or
+// 0 for a dOps that is not version 0 or is short.
+size_t mp4_opus_head_from_dops(const uint8_t* dops, size_t size, uint8_t* head, size_t capacity);
+
 #endif

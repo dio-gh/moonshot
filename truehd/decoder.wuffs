@@ -45,6 +45,7 @@ pub struct decoder?(
         parser_unit_samples : base.u32,
         f_unit_offset       : base.u64,
         f_unit_length       : base.u64,
+        f_decoded_length    : base.u64,
 
         // Major sync.
         params_valid           : base.bool,
@@ -164,6 +165,51 @@ pub func decoder.unit_offset() base.u64 {
 
 pub func decoder.unit_length() base.u64 {
     return this.f_unit_length
+}
+
+// Whether src starts with an access unit whose 4-byte header is followed by
+// a major sync signature: 0xF8726FBA (TrueHD) or 0xF8726FBB (MLP). Returns
+// 1 if so, else 0.
+pub func decoder.is_major_sync(src: roslice base.u8) base.u32 {
+    var s   : roslice base.u8
+    var sig : base.u32
+
+    s = args.src
+    if s.length() < 8 {
+        return 0
+    }
+    s = s[4 ..]
+    if s.length() < 4 {
+        return 0
+    }
+    sig = s.peek_u32be()
+    if (sig == 0xF872_6FBA) or (sig == 0xF872_6FBB) {
+        return 1
+    }
+    return 0
+}
+
+// The channel assignment of an MP4 dmlp box payload (Dolby's MLP in ISO
+// BMFF, format_info first), as FFmpeg's mov_read_dmlp takes it: the 13-bit
+// TrueHD assignment, else the 5-bit 6-channel one. Returns 0 when src holds
+// fewer than 4 bytes.
+pub func decoder.dmlp_channel_assignment(src: roslice base.u8) base.u32 {
+    var format_info : base.u32
+
+    if args.src.length() < 4 {
+        return 0
+    }
+    format_info = args.src.peek_u32be()
+    if (format_info & 0x1FFF) <> 0 {
+        return format_info & 0x1FFF
+    }
+    return (format_info >> 15) & 0x1F
+}
+
+// The length field of the access unit that decode_unit last read, in bytes
+// (4 or more and within its src), or 0 when that length was invalid.
+pub func decoder.decoded_unit_length() base.u64 {
+    return this.f_decoded_length
 }
 
 // Samples per channel in each access unit, by the parser's latest major
@@ -1727,6 +1773,7 @@ pri func decoder.read_access_unit!(src: roslice base.u8, dst: slice base.u8) bas
     var is_major           : base.bool
     var sub                : roslice base.u8
 
+    this.f_decoded_length = 0
     if args.src.length() < 4 {
         return "#mlp decode error"
     }
@@ -1734,6 +1781,7 @@ pri func decoder.read_access_unit!(src: roslice base.u8, dst: slice base.u8) bas
     if (length < 4) or (length > args.src.length()) {
         return "#mlp decode error"
     }
+    this.f_decoded_length = length
     header_size = 4
     this.br_init!(start: 4, size_bits: (length ~mod- 4) ~mod* 8)
     is_major = false

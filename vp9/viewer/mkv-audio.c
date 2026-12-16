@@ -276,12 +276,6 @@ static uint32_t whole_frequency(double frequency) {
   return frequency >= 0 && frequency < 4294967296.0 ? (uint32_t)frequency : 0;
 }
 
-static uint32_t little_endian(const uint8_t* p, unsigned bytes) {
-  uint32_t v = 0;
-  while (bytes--) v = (v << 8) | p[bytes];
-  return v;
-}
-
 // A_MS/ACM: the PCM format, channel count and channel mask (0 for the
 // default layout) of its WAVEFORMATEX, or false if it is not PCM that plays
 // here.
@@ -292,29 +286,18 @@ static bool acm_pcm(FILE* file, const struct matroska_codec_track* t, enum pcm_s
   if (t->private_size < 14) return false;
   size_t size = t->private_size < sizeof w ? (size_t)t->private_size : sizeof w;
   if (!read_private(file, t, w, size)) return false;
-  uint32_t tag = little_endian(w, 2);
-  *channels = little_endian(w + 2, 2);
-  *block_align = little_endian(w + 12, 2);
-  uint32_t bits = t->private_size == 14 ? 8 : little_endian(w + 14, 2);
-  *mask = 0;
-  if (t->private_size >= 18 && tag == 0xFFFE) {
-    uint64_t extra = t->private_size - 18;
-    uint32_t cb_size = little_endian(w + 16, 2);
-    if (cb_size > extra) cb_size = (uint32_t)extra;
-    if (cb_size < 22) return false;
-    // wValidBitsPerSample, dwChannelMask, then the subformat GUID, whose
-    // first word is the format tag when the rest is the media subtype base
-    // 00000000-0000-0010-8000-00AA00389B71.
-    static const uint8_t base[12] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00,
-                                     0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
-    if (little_endian(w + 18, 2)) bits = little_endian(w + 18, 2);
-    uint32_t layout = little_endian(w + 20, 4);
-    if (memcmp(w + 28, base, sizeof base)) return false;
-    tag = little_endian(w + 24, 4);
-    unsigned named = 0;
-    for (uint32_t m = layout; m; m &= m - 1) ++named;
-    if (named == *channels) *mask = layout;
+  // The WAVEFORMATEX(TENSIBLE) fields, read by the Wuffs adpcm package.
+  wuffs_adpcm__waveformatex header;
+  if (wuffs_adpcm__waveformatex__initialize(&header, sizeof header, WUFFS_VERSION, 0).repr ||
+      !wuffs_adpcm__waveformatex__parse(&header, wuffs_base__make_slice_u8(w, size),
+                                        t->private_size)) {
+    return false;
   }
+  uint32_t tag = wuffs_adpcm__waveformatex__format_tag(&header);
+  *channels = wuffs_adpcm__waveformatex__channels(&header);
+  *block_align = wuffs_adpcm__waveformatex__block_align(&header);
+  uint32_t bits = wuffs_adpcm__waveformatex__bits(&header);
+  *mask = wuffs_adpcm__waveformatex__channel_mask(&header);
   if (tag == 3 && (bits == 32 || bits == 64)) {
     *pcm = bits == 32 ? PCM_S16_F32LE : PCM_S16_F64LE;
     return true;
@@ -1827,9 +1810,10 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
   if (truehd && !run->index && !p->lace_index) {
     if (!load_packet(run, p)) return false;
     run->loaded = true;  // For the branch below.
-    const uint8_t* f = run->frame;
-    run->truehd_origin_known = run->frame_size >= 8 && f[4] == 0xF8 && f[5] == 0x72 &&
-                               f[6] == 0x6F && (f[7] == 0xBA || f[7] == 0xBB);
+    run->truehd_origin_known =
+        run->truehd.decoder &&
+        wuffs_truehd__decoder__is_major_sync(
+            run->truehd.decoder, wuffs_base__make_slice_u8((uint8_t*)run->frame, run->frame_size));
   }
   // Otherwise the units decoded from the start are placed as after a jump.
   const bool truehd_origin = truehd && run->cues && !run->truehd_origin_known &&

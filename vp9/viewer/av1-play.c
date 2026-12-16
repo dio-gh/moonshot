@@ -378,7 +378,10 @@ static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t pa
   if (!alive(b)) return false;
   if (!b->configured) {
     size_t n = b->track.private_size;
-    if (n && (n < 4 || n > sizeof(b->track.private_data) || b->track.private_data[0] != 0x81)) {
+    // The av1C record is checked by Wuffs, as the MP4 path checks it.
+    if (n && (n > sizeof(b->track.private_data) ||
+              !wuffs_av1__frame_prefix__av1c_ok(
+                  host->reader, wuffs_base__make_slice_u8(b->track.private_data, n)))) {
       b->error = "Invalid AV1 CodecPrivate configuration.";
       return false;
     }

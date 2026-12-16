@@ -1402,24 +1402,15 @@ struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data
   if (!data || size > (64u << 20)) return NULL;
   char* utf8 = NULL;
   struct span text = {(const char*)data, size};
-  if (size >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF))) {
-    // UTF-16 with BOM to UTF-8; the lexer decodes the code units.
-    bool be = data[0] == 0xFE;
-    wuffs_subtitle__text_lexer* L = lexer();
-    utf8 = L ? malloc(size * 2 + 4) : NULL;
+  wuffs_subtitle__text_lexer* L = lexer();
+  wuffs_base__slice_u8 all = wuffs_base__make_slice_u8((uint8_t*)data, size);
+  uint32_t bom = L ? wuffs_subtitle__text_lexer__utf16_bom(L, all) : 0;
+  if (bom) {
+    // UTF-16 with BOM to UTF-8, converted by the lexer.
+    utf8 = malloc(size * 2 + 4);
     if (!utf8) return NULL;
-    size_t o = 0;
-    wuffs_base__slice_u8 all = wuffs_base__make_slice_u8((uint8_t*)data, size);
-    for (size_t i = 2; i < size;) {
-      uint64_t r = wuffs_subtitle__text_lexer__utf16_next(L, all, i, be);
-      uint32_t u = (uint32_t)r;
-      size_t used = (size_t)(r >> 32);
-      i += used ? used : 1;
-      if (u < 0x80) utf8[o++] = (char)u;
-      else if (u < 0x800) { utf8[o++] = (char)(0xC0 | u >> 6); utf8[o++] = (char)(0x80 | (u & 63)); }
-      else if (u < 0x10000) { utf8[o++] = (char)(0xE0 | u >> 12); utf8[o++] = (char)(0x80 | ((u >> 6) & 63)); utf8[o++] = (char)(0x80 | (u & 63)); }
-      else { utf8[o++] = (char)(0xF0 | u >> 18); utf8[o++] = (char)(0x80 | ((u >> 12) & 63)); utf8[o++] = (char)(0x80 | ((u >> 6) & 63)); utf8[o++] = (char)(0x80 | (u & 63)); }
-    }
+    size_t o = (size_t)wuffs_subtitle__text_lexer__utf16_to_utf8(
+        L, wuffs_base__make_slice_u8((uint8_t*)utf8, size * 2 + 4), all, bom == 2);
     text = (struct span){utf8, o};
   } else if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
     text = (struct span){(const char*)data + 3, size - 3};
@@ -1429,4 +1420,11 @@ struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data
   if (t && !t->event_count) { sub_track_destroy(t); t = NULL; }
   if (t) t->complete = true;
   return t;
+}
+
+bool sub_font_acceptable(const void* data, size_t size) {
+  if (!data) return false;
+  wuffs_subtitle__font_gate gate;
+  if (wuffs_subtitle__font_gate__initialize(&gate, sizeof gate, WUFFS_VERSION, 0).repr) return false;
+  return wuffs_subtitle__font_gate__check(&gate, wuffs_base__make_slice_u8((uint8_t*)data, size)) != 0;
 }

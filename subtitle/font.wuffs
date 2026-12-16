@@ -1,0 +1,131 @@
+// A gate for the fonts that subtitles attach (Matroska attachments, ASS
+// [Fonts]) before their bytes reach the Windows font parsers: the sfnt table
+// directory of a TrueType or OpenType font (OpenType 1.9, "Organization of
+// an OpenType Font"), or of every font of a TrueType Collection, must lie
+// within the bytes. A table may not start past the end; one may not run past
+// it either, except hmtx and vmtx, which FreeType also tolerates there
+// (sfobjs.c check_table_dir). A head (or bhed) table must be present. Table
+// checksums are not checked: real fonts often get them wrong.
+
+pub struct font_gate?(
+        unused : base.u32,
+)
+
+pri func font_gate.u32_at(src: roslice base.u8, at: base.u64) base.u32 {
+    var s : roslice base.u8
+
+    if args.at >= args.src.length() {
+        return 0
+    }
+    s = args.src[args.at ..]
+    if s.length() < 4 {
+        return 0
+    }
+    return s.peek_u32be()
+}
+
+pri func font_gate.u16_at(src: roslice base.u8, at: base.u64) base.u32 {
+    var s : roslice base.u8
+
+    if args.at >= args.src.length() {
+        return 0
+    }
+    s = args.src[args.at ..]
+    if s.length() < 2 {
+        return 0
+    }
+    return s.peek_u16be() as base.u32
+}
+
+// 1 when the offset table at at, and its table records, pass the gate.
+pri func font_gate.directory_ok(src: roslice base.u8, at: base.u64) base.u32 {
+    var version : base.u32
+    var count   : base.u64
+    var i       : base.u64
+    var record  : base.u64
+    var tag     : base.u32
+    var offset  : base.u64
+    var length  : base.u64
+    var size    : base.u64
+    var head    : base.bool
+
+    size = args.src.length()
+    if args.at > size {
+        return 0
+    }
+    if (size ~sat- args.at) < 12 {
+        return 0
+    }
+    version = this.u32_at(src: args.src, at: args.at)
+    if (version <> 0x0001_0000) and (version <> 0x4F54_544F) and
+            (version <> 0x7472_7565) and (version <> 0x7479_7031) {
+        return 0
+    }
+    count = this.u16_at(src: args.src, at: args.at ~sat+ 4) as base.u64
+    if (count == 0) or ((((size ~sat- args.at) ~sat- 12) / 16) < count) {
+        return 0
+    }
+    while i < count {
+        record = (args.at ~sat+ 12) ~sat+ (i ~mod* 16)
+        tag = this.u32_at(src: args.src, at: record)
+        if not this.tag_ok(tag: tag) {
+            return 0
+        }
+        offset = this.u32_at(src: args.src, at: record ~sat+ 8) as base.u64
+        length = this.u32_at(src: args.src, at: record ~sat+ 12) as base.u64
+        if offset > size {
+            return 0
+        }
+        if (length > (size ~sat- offset)) and (tag <> 0x686D_7478) and (tag <> 0x766D_7478) {
+            return 0
+        }
+        if (tag == 0x6865_6164) or (tag == 0x6268_6564) {
+            head = true
+        }
+        i ~sat+= 1
+    }
+    if head {
+        return 1
+    }
+    return 0
+}
+
+// Four printable ASCII characters (0x20 to 0x7E).
+pri func font_gate.tag_ok(tag: base.u32) base.bool {
+    var k : base.u32
+    var c : base.u32
+
+    while k < 32 {
+        c = (args.tag >> k) & 0xFF
+        if (c < 0x20) or (c > 0x7E) {
+            return false
+        }
+        k += 8
+    }
+    return true
+}
+
+// 1 when src is a font that passes the gate, else 0.
+pub func font_gate.check(src: roslice base.u8) base.u32 {
+    var fonts : base.u64
+    var i     : base.u64
+
+    if this.u32_at(src: args.src, at: 0) <> 0x7474_6366 {
+        return this.directory_ok(src: args.src, at: 0)
+    }
+    // A collection: ttcf, version, numFonts, then one offset per font.
+    fonts = this.u32_at(src: args.src, at: 8) as base.u64
+    if (fonts == 0) or (args.src.length() < 12) {
+        return 0
+    }
+    if ((args.src.length() ~sat- 12) / 4) < fonts {
+        return 0
+    }
+    while i < fonts {
+        if this.directory_ok(src: args.src, at: this.u32_at(src: args.src, at: 12 ~sat+ (i ~mod* 4)) as base.u64) == 0 {
+            return 0
+        }
+        i ~sat+= 1
+    }
+    return 1
+}
