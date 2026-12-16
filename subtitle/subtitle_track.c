@@ -1433,3 +1433,15 @@ bool sub_font_acceptable(const void* data, size_t size) {
   if (wuffs_subtitle__font_gate__initialize(&gate, sizeof gate, WUFFS_VERSION, 0).repr) return false;
   return wuffs_subtitle__font_gate__check(&gate, wuffs_base__make_slice_u8((uint8_t*)data, size)) != 0;
 }
+
+bool sub_font_os2_style(const void* os2, size_t size, uint16_t* weight, uint16_t* selection) {
+  if (!os2) return false;
+  wuffs_subtitle__font_gate gate;
+  if (wuffs_subtitle__font_gate__initialize(&gate, sizeof gate, WUFFS_VERSION, 0).repr) return false;
+  const uint64_t style =
+      wuffs_subtitle__font_gate__os2_style(&gate, wuffs_base__make_slice_u8((uint8_t*)os2, size));
+  if (!(style >> 32)) return false;
+  *weight = (uint16_t)(style >> 16);
+  *selection = (uint16_t)style;
+  return true;
+}

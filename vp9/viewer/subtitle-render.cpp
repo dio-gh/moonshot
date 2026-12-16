@@ -462,12 +462,14 @@ bool find_faces(HDC dc, const wchar_t* name, gdi_faces* out) {
     if (!probe) continue;
     HGDIOBJ old = SelectObject(dc, probe);
     WCHAR face[LF_FACESIZE] = {0};
+    // GDI finds the OS/2 table; Wuffs reads its fields (subtitle/font.wuffs).
     BYTE os2[64];
+    uint16_t weight_class = 0, fs = 0;
     // The family must be the one named: otherwise GDI substituted another.
     if (GetTextFaceW(dc, LF_FACESIZE, face) && !_wcsicmp(face, name) &&
-        GetFontData(dc, 0x322F534F /* 'OS/2' */, 0, os2, sizeof os2) == sizeof os2) {
-      const LONG weight = mn(mx((os2[4] << 8) | os2[5], 1), 1000);
-      const int fs = (os2[62] << 8) | os2[63];
+        GetFontData(dc, 0x322F534F /* 'OS/2' */, 0, os2, sizeof os2) == sizeof os2 &&
+        sub_font_os2_style(os2, sizeof os2, &weight_class, &fs)) {
+      const LONG weight = mn(mx((int)weight_class, 1), 1000);
       const int real = (weight >= FW_SEMIBOLD ? 1 : 0) | ((fs & 0x201) ? 2 : 0);  // italic, oblique
       if (!out->have[real]) {
         out->have[real] = true;

@@ -219,6 +219,11 @@ enum sub_codec sub_codec_from_matroska(const char* codec_id);
 // table directory lies within them (subtitle/font.wuffs font_gate.check).
 bool sub_font_acceptable(const void* data, size_t size);
 
+// usWeightClass and fsSelection from a font's OS/2 table (os2, size bytes,
+// as GDI GetFontData returns it): subtitle/font.wuffs font_gate.os2_style.
+// False when the table is shorter than 64 bytes.
+bool sub_font_os2_style(const void* os2, size_t size, uint16_t* weight, uint16_t* selection);
+
 #ifdef __cplusplus
 }
 #endif
