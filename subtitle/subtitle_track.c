@@ -351,6 +351,8 @@ static void parse_header(struct sub_track* t, struct span text, struct format* e
     if (section == INFO) {
       if (span_ieq(key, "playresx")) t->play_res_x = to_int(span_number(value, NULL));
       else if (span_ieq(key, "playresy")) t->play_res_y = to_int(span_number(value, NULL));
+      else if (span_ieq(key, "layoutresx")) t->layout_res_x = to_int(span_number(value, NULL));
+      else if (span_ieq(key, "layoutresy")) t->layout_res_y = to_int(span_number(value, NULL));
       else if (span_ieq(key, "wrapstyle")) t->wrap_style = to_int(span_number(value, NULL));
       else if (span_ieq(key, "scaledborderandshadow")) t->scaled_border_and_shadow = span_iprefix(value, "yes");
       else if (span_ieq(key, "kerning")) t->kerning = span_iprefix(value, "yes");
@@ -374,6 +376,9 @@ static void parse_header(struct sub_track* t, struct span text, struct format* e
   else if (px <= 0) px = py == 1024 ? 1280 : py * 4 / 3;
   t->play_res_x = (int)(px > 65536 ? 65536 : px);
   t->play_res_y = (int)(py > 65536 ? 65536 : py);
+  // libass uses LayoutRes only when both are positive.
+  if (t->layout_res_x <= 0 || t->layout_res_y <= 0 || t->layout_res_x > 65536 || t->layout_res_y > 65536)
+    t->layout_res_x = t->layout_res_y = 0;
   if (t->wrap_style < 0 || t->wrap_style > 3) t->wrap_style = 0;
 }
 

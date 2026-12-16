@@ -158,6 +158,10 @@ struct sub_track {
   // ASS script info (defaults for SRT/WebVTT: 384 x 288, like FFmpeg's
   // ff_ass_subtitle_header_default).
   int play_res_x, play_res_y;
+  // [Script Info] LayoutResX/LayoutResY (0 when absent, always for SRT/WebVTT):
+  // the resolution the script was laid out against; libass stretches glyphs
+  // horizontally by (frame aspect) / (LayoutRes aspect) when both are given.
+  int layout_res_x, layout_res_y;
   int wrap_style;
   bool scaled_border_and_shadow;
   bool kerning;  // [Script Info] Kerning: yes

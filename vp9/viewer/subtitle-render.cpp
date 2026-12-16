@@ -4,7 +4,10 @@
 //   1. Resolve every run: font (the real face GDI selects, as VSFilter,
 //      attached fonts included, falling back to Arial, then Segoe UI),
 //      VSFilter cell-height em size from GDI's ascent and descent,
-//      horizontal stretch (scale_x, scale_y and the PlayRes aspect),
+//      horizontal stretch (scale_x, scale_y; not the PlayRes aspect: as in
+//      libass with storage size = frame size, glyphs scale with the frame
+//      height alone, unless the script gives LayoutResX/Y, then by frame
+//      aspect / LayoutRes aspect),
 //      spacing, outline, shadow.
 //   2. Measure advances with GDI at a 1024 px reference em (near-linear,
 //      unhinted widths), split paragraphs at hard breaks, wrap at spaces
@@ -211,11 +214,13 @@ bool same_event(const event_key& a, const event_key& b, bool same_index = true) 
 struct raster_key {
   int box_w, box_h, play_x, play_y;
   uint32_t font_gen;  // bumped when attached fonts are added or cleared
+  int layout_x, layout_y;  // the track's LayoutResX/Y, 0 when absent
 };
 
 bool same_raster(const raster_key& a, const raster_key& b) {
   return a.box_w == b.box_w && a.box_h == b.box_h && a.play_x == b.play_x &&
-         a.play_y == b.play_y && a.font_gen == b.font_gen;
+         a.play_y == b.play_y && a.font_gen == b.font_gen && a.layout_x == b.layout_x &&
+         a.layout_y == b.layout_y;
 }
 
 struct cache_entry {
@@ -965,8 +970,9 @@ bool render_pgs(worker_ctx* r, const sub_event* e, int box_w, int box_h, cache_e
   return true;
 }
 
-// Resolve the drawing parameters of one run.
-run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy) {
+// Resolve the drawing parameters of one run. sx, sy: device px per script
+// px; gx: the horizontal glyph scale (see render_text).
+run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy, double gx) {
   run_info ri;
   memset(&ri, 0, sizeof ri);
   ri.hstretch = 1;
@@ -979,7 +985,7 @@ run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy) {
   const double cell_em = ri.font->ascent_em + ri.font->descent_em;
   // VSFilter: Fontsize is the cell height (ascent + descent).
   ri.em = mn(size * sy * scale_y / cell_em, kMaxEmPx);
-  ri.hstretch = scale_y > 0 ? clampd(sx * scale_x / (sy * scale_y), 0, 100) : 0;
+  ri.hstretch = scale_y > 0 ? clampd(gx * scale_x / (sy * scale_y), 0, 100) : 0;
   ri.visible = ri.em >= 0.05 && ri.hstretch > 1e-3;
   ri.asc = ri.font->ascent_em * ri.em;
   ri.desc = ri.font->descent_em * ri.em;
@@ -1251,9 +1257,18 @@ void blur_mask(mask& m, double sigma, int be_passes, vec<uint16_t>& tmp) {
 }
 
 bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px, int py,
-                 cache_entry* c) {
+                 int layout_x, int layout_y, cache_entry* c) {
   if (!e->runs || !e->run_count) return true;
+  // Glyph widths use gx, the vertical scale times libass's pixel aspect: 1
+  // (storage size = frame size), or frame aspect / LayoutRes aspect when the
+  // script gives one. So a 384x288 PlayRes (converted SRT/WebVTT) does not
+  // stretch glyphs on 16:9. Positions, margins, wrap width, outline, shadow
+  // and drawings keep sx, as in libass (checked against it at 1920x1080).
   const double sx = (double)box_w / px, sy = (double)box_h / py;
+  const double par = layout_x > 0 && layout_y > 0
+                         ? clampd((double)box_w * layout_y / ((double)box_h * layout_x), 1e-3, 1e3)
+                         : 1;
+  const double gx = sy * par;
   const uint32_t run_count = mn(e->run_count, kMaxRuns);
   vec<run_info> runs;
   vec<item> items;
@@ -1263,7 +1278,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
   uint32_t chars = 0;
   for (uint32_t i = 0; i < run_count; i++) {
     const sub_run* run = &e->runs[i];
-    runs[i] = resolve_run(r, run, sx, sy);
+    runs[i] = resolve_run(r, run, sx, sy, gx);
     run_info& rx = runs[i];
     rx.be = clampd(run->be, 0, 100);
     rx.blur_px = clampd(run->blur, 0, 100) * sy;
@@ -2075,6 +2090,7 @@ cache_entry* find_fallback(sub_renderer* r, const event_key& ev, const raster_ke
   for (size_t i = 0; i < r->cache.size(); i++) {
     cache_entry* c = r->cache[i];
     if (c->failed || c->rk.play_x != rk.play_x || c->rk.play_y != rk.play_y ||
+        c->rk.layout_x != rk.layout_x || c->rk.layout_y != rk.layout_y ||
         c->rk.box_w <= 0 || c->rk.box_h <= 0 || !same_event(c->ev, ev, false))
       continue;
     const double d = fabs(log((double)rk.box_w / c->rk.box_w)) +
@@ -2178,7 +2194,8 @@ cache_entry* render_job(worker_ctx* w, const job* j) {
   const sub_event* e = &j->e;
   const bool ok = (e->bitmap_count && e->bitmaps)
                       ? render_pgs(w, e, j->rk.box_w, j->rk.box_h, c)
-                      : render_text(w, e, j->rk.box_w, j->rk.box_h, j->rk.play_x, j->rk.play_y, c);
+                      : render_text(w, e, j->rk.box_w, j->rk.box_h, j->rk.play_x, j->rk.play_y,
+                                    j->rk.layout_x, j->rk.layout_y, c);
   if (!ok) {  // over budget or out of memory: an empty marker, retried later
     delete c;
     c = new cache_entry();
@@ -2464,7 +2481,7 @@ extern "C" int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT box,
 
   EnterCriticalSection(&r->lock);
   const uint64_t epoch = ++r->epoch;
-  const raster_key rk = {box_w, box_h, px, py, r->font_gen};
+  const raster_key rk = {box_w, box_h, px, py, r->font_gen, track->layout_res_x, track->layout_res_y};
   bool work = false;
   vec<placed> list;
   for (size_t ai = 0; ai < active.size(); ai++) {
