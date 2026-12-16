@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/moonshot.png" width="128" height="128" alt="Moonshot icon"></p>
+
 # Moonshot
 
 Moonshot is a software-only media player for Windows. Its demuxers and decoders
