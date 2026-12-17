@@ -979,3 +979,129 @@ pub func converter.convert_row!(dst: slice base.u8, y: roslice base.u8, cb: rosl
     }
     return ok
 }
+
+// Half-size 4:2:0 viewport. Every 2x2 square shares one chroma sample.
+// Map and clip each RGB tap before the Q16 bilinear average. Both weights
+// are 128, so rounding once is (a+b+c+d+2)>>2 per channel. Separate the
+// middle lane to fit four 8- or 10-bit sums without carries into a neighbor.
+// The largest upper sum is 4094 << 20. No 32-bit addition wraps.
+pub func converter.half_420_row!(dst: slice base.u8, top: roslice base.u8,
+        bottom: roslice base.u8, cb: roslice base.u8, cr: roslice base.u8,
+        width: base.u32, hdr10: base.bool) base.status {
+    var d : slice base.u8
+    var t : roslice base.u8
+    var b : roslice base.u8
+    var us : roslice base.u8
+    var vs : roslice base.u8
+    var n : base.u32
+    var u : base.u32
+    var v : base.u32
+    var k : base.u32
+    var l : base.u32
+    var m : base.u32
+    var p : base.u32
+    var o0 : base.u32
+    var o1 : base.u32
+    var o2 : base.u32
+    var o3 : base.u32
+    var rb : base.u32
+    var g : base.u32
+    var mask_rb : base.u32
+    var mask_g : base.u32
+    var bias_rb : base.u32
+    var bias_g : base.u32
+    var alpha : base.u32
+
+    if this.identity {
+        return "#bad row"
+    }
+    d = args.dst
+    t = args.top
+    b = args.bottom
+    us = args.cb
+    vs = args.cr
+    n = args.width
+    mask_rb = 0x00FF_00FF
+    mask_g = 0x0000_FF00
+    bias_rb = 0x0002_0002
+    bias_g = 0x0000_0200
+    alpha = 0xFF00_0000
+    if args.hdr10 {
+        mask_rb = 0x3FF0_03FF
+        mask_g = 0x000F_FC00
+        bias_rb = 0x0020_0002
+        bias_g = 0x0000_0800
+        alpha = 0xC000_0000
+    }
+    while n > 0 {
+        if this.depth == 8 {
+            if (t.length() < 2) or (b.length() < 2) or (us.length() < 1) or (vs.length() < 1) {
+                return "#bad row"
+            }
+            k = t[0] as base.u32
+            l = t[1] as base.u32
+            m = b[0] as base.u32
+            p = b[1] as base.u32
+            u = us[0] as base.u32
+            v = vs[0] as base.u32
+            t = t[2 ..]
+            b = b[2 ..]
+            us = us[1 ..]
+            vs = vs[1 ..]
+        } else {
+            if (t.length() < 4) or (b.length() < 4) or (us.length() < 2) or (vs.length() < 2) {
+                return "#bad row"
+            }
+            k = t.peek_u16le() as base.u32
+            l = t.peek_u32le() >> 16
+            m = b.peek_u16le() as base.u32
+            p = b.peek_u32le() >> 16
+            u = us.peek_u16le() as base.u32
+            v = vs.peek_u16le() as base.u32
+            t = t[4 ..]
+            b = b[4 ..]
+            us = us[2 ..]
+            vs = vs[2 ..]
+        }
+        if d.length() < 4 {
+            return "#bad row"
+        }
+        if args.hdr10 {
+            o0 = this.pixel_hdr10(y: k, cb: u, cr: v)
+            o1 = o0
+            if l <> k {
+                o1 = this.pixel_hdr10(y: l, cb: u, cr: v)
+            }
+            o2 = o0
+            if m <> k {
+                o2 = this.pixel_hdr10(y: m, cb: u, cr: v)
+            }
+            o3 = o2
+            if p <> m {
+                o3 = this.pixel_hdr10(y: p, cb: u, cr: v)
+            }
+        } else {
+            o0 = this.pixel(y: k, cb: u, cr: v)
+            o1 = o0
+            if l <> k {
+                o1 = this.pixel(y: l, cb: u, cr: v)
+            }
+            o2 = o0
+            if m <> k {
+                o2 = this.pixel(y: m, cb: u, cr: v)
+            }
+            o3 = o2
+            if p <> m {
+                o3 = this.pixel(y: p, cb: u, cr: v)
+            }
+        }
+        rb = ((o0 & mask_rb) ~mod+ (o1 & mask_rb)) ~mod+ ((o2 & mask_rb) ~mod+ (o3 & mask_rb))
+        g = ((o0 & mask_g) ~mod+ (o1 & mask_g)) ~mod+ ((o2 & mask_g) ~mod+ (o3 & mask_g))
+        rb ~mod+= bias_rb
+        g ~mod+= bias_g
+        d[.. 4].poke_u32le!(a: alpha | ((rb >> 2) & mask_rb) | ((g >> 2) & mask_g))
+        d = d[4 ..]
+        n -= 1
+    }
+    return ok
+}

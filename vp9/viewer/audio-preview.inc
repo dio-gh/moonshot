@@ -384,8 +384,9 @@ static void preview_progress(struct audio_preview* p, uint64_t generation, enum 
   AcquireSRWLockExclusive(&p->commands);
   if (p->command.generation == generation) {
     p->clock.state = state;
+    p->clock.start_qpc_100ns = state == AUDIO_WAITING ? qpc : 0;
     p->output.played = (LONG64)played;
-    p->output.clock_qpc = (LONG64)qpc;
+    p->output.clock_qpc = state == AUDIO_CLOCK ? (LONG64)qpc : 0;
     p->output.submitted = (LONG64)sent;
   }
   ReleaseSRWLockExclusive(&p->commands);
@@ -413,6 +414,16 @@ static HRESULT preview_stage(const struct audio_speed_ops* ops, void* stage, con
     }
   }
   return S_OK;
+}
+
+// Only use a measured device clock and samples actually in the endpoint.
+// A resumed command or gap needs a new origin. A staged rate conversion
+// can still hold samples outside the endpoint and uses its live clock.
+static uint64_t preview_scheduled_start(uint64_t qpc, uint64_t raw, uint64_t base,
+                                        UINT32 capacity, unsigned rate) {
+  if (!qpc || !rate || raw >= base || base - raw > capacity) return 0;
+  uint64_t delay = ((base - raw) * UINT64_C(10000000) + rate / 2) / rate;
+  return qpc <= UINT64_MAX - delay ? qpc + delay : 0;
 }
 
 static HRESULT preview_service(struct audio_output* out, IAudioClient* client, IAudioRenderClient* render,
@@ -468,7 +479,16 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
     if (played > sent) played = sent;
     enum audio_state state = ended && played == sent ? AUDIO_DRAINED :
                              (segment && raw >= device_base && !gap ? AUDIO_CLOCK : AUDIO_WAITING);
-    preview_progress(p, current.generation, state, played, state == AUDIO_CLOCK ? qpc : 0, sent);
+    // A held command can start after previously submitted audio. Use
+    // the same device position and timestamp as the running clock, and
+    // only schedule samples already written to the endpoint. A gap,
+    // a resumed source or a staged rate conversion needs the live clock.
+    uint64_t timestamp = state == AUDIO_CLOCK ? qpc : 0;
+    if (state == AUDIO_WAITING && current.action == PREVIEW_RUN && running && !ops &&
+        segment && !gap && !source_base && sent) {
+      timestamp = preview_scheduled_start(qpc, raw, device_base, capacity, stream_rate);
+    }
+    preview_progress(p, current.generation, state, played, timestamp, sent);
     if (running && state == AUDIO_DRAINED && quiet >= stream_rate) {
       // A completed tap can be shorter than the mixer's pipeline. Keep
       // submitting silence after it before putting this idle client to sleep.
@@ -490,6 +510,12 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
       if (space > fits) space = fits;
     }
     size_t n = 0, count = 0;
+    // Start the endpoint with silence to obtain a measured sample clock
+    // before submitting a continuous preview. A tap never takes this path.
+    if (!running && !ops && current.action == PREVIEW_RUN && !ended && !segment && !sent) {
+      memset(samples, 0, space * out->channels * sizeof *samples);
+      count = space;
+    }
     if (space && release_left) {
       count = space < release_left ? space : release_left;
       for (size_t i = 0; i < count; ++i) {
@@ -551,6 +577,11 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
         memmove(staged, staged + (size_t)n * out->channels, (size_t)staged_frames * out->channels * sizeof *staged);
       }
     }
+    if (running && !ops && current.action == PREVIEW_RUN && segment && !gap &&
+        !source_base && n && n == sent) {
+      uint64_t start = preview_scheduled_start(qpc, raw, device_base, capacity, stream_rate);
+      preview_progress(p, current.generation, AUDIO_WAITING, 0, start, sent);
+    }
     if (count && !running) {
       if (FAILED(hr = IAudioClient_Start(client))) break;
       running = true;
@@ -579,6 +610,7 @@ static void rebind_preview(struct audio_output* out) {
   struct audio_preview* p = (struct audio_preview*)out;
   AcquireSRWLockExclusive(&p->commands);
   if (p->command.direction && p->command.action != PREVIEW_PRIME) p->clock.state = AUDIO_WAITING;
+  p->clock.start_qpc_100ns = 0;
   out->clock_qpc = 0;
   out->submitted = out->played;
   ReleaseSRWLockExclusive(&p->commands);

@@ -1,0 +1,239 @@
+// ITU-T H.265 sections 7.3.1, 7.4.2 and 9.2.
+
+pub status "#invalid hevc nal or rbsp"
+pub status "#unsupported hevc syntax"
+pub status "#missing hevc parameter set"
+
+pub struct nal_reader?(
+        unit_type  : base.u32[..= 63],
+        layer_id   : base.u32[..= 63],
+        temporal_id_plus1 : base.u32[..= 7],
+        offset     : base.u64,
+        bit_count  : base.u64,
+        bits_left  : base.u32[..= 8],
+        current    : base.u32[..= 255],
+        zero_bytes : base.u32[..= 2],
+        bad        : base.bool,
+)
+
+// Each call refers to the same complete, escaped NAL with its two-byte header
+// and no framing prefix. The reader only checks bytes of the EBSP it consumes.
+pub func nal_reader.start!(src: roslice base.u8) base.status {
+    var header : base.u32
+    this.unit_type = 0
+    this.layer_id = 0
+    this.temporal_id_plus1 = 0
+    this.offset = 2
+    this.bit_count = 0
+    this.bits_left = 0
+    this.current = 0
+    this.zero_bytes = 0
+    this.bad = true
+    if args.src.length() < 2 {
+        return "#invalid hevc nal or rbsp"
+    }
+    header = ((args.src[0] as base.u32) << 8) | (args.src[1] as base.u32)
+    if ((header & 0x8000) <> 0) or ((header & 7) == 0) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.unit_type = (header >> 9) & 63
+    this.layer_id = (header >> 3) & 63
+    this.temporal_id_plus1 = header & 7
+    this.bad = false
+    return ok
+}
+
+pub func nal_reader.nal_unit_type() base.u32 {
+    return this.unit_type
+}
+
+pub func nal_reader.nuh_layer_id() base.u32 {
+    return this.layer_id
+}
+
+pub func nal_reader.nuh_temporal_id_plus1() base.u32 {
+    return this.temporal_id_plus1
+}
+
+// The offset counts unescaped payload bits after the two-byte NAL header.
+pub func nal_reader.bit_offset() base.u64 {
+    return this.bit_count
+}
+
+// Validate each byte of a complete escaped NAL independently of bit parsing.
+// A terminal prevention byte can follow the zero bytes of cabac_zero_word.
+pub func nal_reader.validate!(src: roslice base.u8) base.status {
+    var status : base.status
+    var i : base.u64
+    var octet : base.u8
+    var zeros : base.u32[..= 2]
+    status = this.start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    i = 2
+    while i < args.src.length() {
+        octet = args.src[i]
+        i ~sat+= 1
+        if zeros == 2 {
+            if octet < 3 {
+                return "#invalid hevc nal or rbsp"
+            }
+            if octet == 3 {
+                if i < args.src.length() {
+                    if args.src[i] > 3 {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                }
+                zeros = 0
+                continue
+            }
+        }
+        if octet == 0 {
+            zeros = (zeros & 1) + 1
+        } else {
+            zeros = 0
+        }
+    }
+    if zeros <> 0 {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+
+pri func nal_reader.read!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var i     : base.u32
+    var octet : base.u8
+    var shift : base.u32[..= 7]
+    var value : base.u32
+    if this.bad {
+        return 0
+    }
+    while i < args.n {
+        if this.bits_left == 0 {
+            if this.offset >= args.src.length() {
+                this.bad = true
+                return 0
+            }
+            octet = args.src[this.offset]
+            this.offset ~sat+= 1
+            if this.zero_bytes == 2 {
+                if octet < 3 {
+                    this.bad = true
+                    return 0
+                }
+                if octet == 3 {
+                    if this.offset >= args.src.length() {
+                        this.bad = true
+                        return 0
+                    }
+                    octet = args.src[this.offset]
+                    if octet > 3 {
+                        this.bad = true
+                        return 0
+                    }
+                    this.offset ~sat+= 1
+                    this.zero_bytes = 0
+                }
+            }
+            if octet == 0 {
+                this.zero_bytes = (this.zero_bytes & 1) + 1
+            } else {
+                this.zero_bytes = 0
+            }
+            this.current = octet as base.u32
+            this.bits_left = 8
+        }
+        shift = (this.bits_left ~sat- 1) & 7
+        this.bits_left = shift
+        value = (value ~mod<< 1) | ((this.current >> shift) & 1)
+        this.bit_count ~sat+= 1
+        i ~sat+= 1
+    }
+    return value
+}
+
+// 9.2: 31 leading zero bits are needed by fields such as
+// sps_max_latency_increase_plus1, which allow every value through 2^32-2.
+pri func nal_reader.ue!(src: roslice base.u8) base.u32[..= 0xFFFF_FFFE] {
+    var zeros : base.u32[..= 31]
+    var value : base.u32
+    value = this.read!(src: args.src, n: 1)
+    while value == 0 {
+        if this.bad {
+            return 0
+        }
+        if zeros >= 31 {
+            this.bad = true
+            return 0
+        }
+        zeros += 1
+        value = this.read!(src: args.src, n: 1)
+    }
+    value = this.read!(src: args.src, n: zeros)
+    return ((((1 as base.u32) << zeros) - 1) + (value & 0x7FFF_FFFF))
+}
+
+pri func nal_reader.se!(src: roslice base.u8) base.i32[-0x3FFF_FFFF ..= 0x3FFF_FFFF] {
+    var code      : base.u32[..= 0xFFFF_FFFE]
+    var magnitude : base.i32[..= 0x3FFF_FFFF]
+    code = this.ue!(src: args.src)
+    // All supported signed fields have much tighter semantic bounds.
+    if code > 0x7FFF_FFFE {
+        this.bad = true
+        return 0
+    }
+    magnitude = ((code + 1) >> 1) as base.i32
+    if (code & 1) == 0 {
+        return -magnitude
+    }
+    return magnitude
+}
+
+pri func nal_reader.has_more(src: roslice base.u8) base.bool {
+    var bit  : base.u32[..= 7]
+    var mask : base.u32
+    if this.bits_left == 0 {
+        if this.offset >= args.src.length() {
+            return false
+        }
+        if (this.offset ~sat+ 1) <> args.src.length() {
+            return true
+        }
+        return args.src[this.offset] <> 0x80
+    }
+    if this.offset < args.src.length() {
+        return true
+    }
+    bit = (this.bits_left ~sat- 1) & 7
+    mask = (1 as base.u32) << bit
+    return (this.current & ((mask << 1) - 1)) <> mask
+}
+
+pri func nal_reader.finish!(src: roslice base.u8) base.status {
+    var stop    : base.u32
+    var padding : base.u32
+    stop = this.read!(src: args.src, n: 1)
+    padding = this.read!(src: args.src, n: this.bits_left)
+    if this.bad or (stop <> 1) or (padding <> 0) or (this.offset <> args.src.length()) {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+// 7.4.3.1..3: VPS extension data and the flags following non-zero
+// {sps,pps}_extension_4bits are ignored by this version. Still validate
+// emulation prevention and rbsp_trailing_bits rather than skipping EBSP.
+pri func nal_reader.finish_extension!(src: roslice base.u8) base.status {
+    var ignored : base.u32
+    var status : base.status
+    while this.has_more(src: args.src) {
+        ignored = this.read!(src: args.src, n: 1)
+        if this.bad {
+            return "#invalid hevc nal or rbsp"
+        }
+    }
+    status = this.finish!(src: args.src)
+    return status
+}

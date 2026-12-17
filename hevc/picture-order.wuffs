@@ -1,0 +1,74 @@
+// ITU-T H.265 (V11), single-layer picture order and list arithmetic.
+// Keep all intermediate POCs signed and wide. The host checks a derived
+// picture's final POC against the signed 32-bit bound before publication.
+pub struct picture_order?(
+        bits : base.u32,
+)
+
+pub func picture_order.configure!(bits: base.u32) {
+    this.bits = args.bits
+}
+
+// 8.3.1, equations 8-1 and 8-2. At exactly half a cycle both directions
+// select the later occurrence. Adding 2^31 before extracting the low bits
+// avoids relying on bitwise operations on negative signed values.
+pub func picture_order.unfold(previous: base.i32, lsb: base.u32, restart: base.bool) base.i64 {
+    var period : base.u32[..= 65536]
+    var low : base.u32
+    var upper : base.i64[-4294967296 ..= 4294967295]
+    if (this.bits < 4) or (this.bits > 16) {
+        return 0x80000000
+    }
+    period = (1 as base.u32) << this.bits
+    if args.lsb >= period {
+        return 0x80000000
+    }
+    if args.restart {
+        return args.lsb as base.i64
+    }
+    low = (((args.previous as base.i64) + 0x80000000) as base.u32) & (period - 1)
+    upper = (args.previous as base.i64) - (low as base.i64)
+    if args.lsb < low {
+        if (low ~mod- args.lsb) >= (period >> 1) {
+            return upper + (period as base.i64) + (args.lsb as base.i64)
+        }
+    } else if (args.lsb ~mod- low) > (period >> 1) {
+        return (upper - (period as base.i64)) + (args.lsb as base.i64)
+    }
+    return upper + (args.lsb as base.i64)
+}
+
+// 8.3.2, equation 8-5. The cycle count was accumulated by 7-52.
+pub func picture_order.long_term(poc: base.i32, lsb: base.u32, cycles: base.u32) base.i64 {
+    var period : base.u32[..= 65536]
+    var low : base.u32
+    if (this.bits < 4) or (this.bits > 16) {
+        return 0x80000000
+    }
+    period = (1 as base.u32) << this.bits
+    if args.lsb >= period {
+        return 0x80000000
+    }
+    low = (((args.poc as base.i64) + 0x80000000) as base.u32) & (period - 1)
+    return (((args.poc as base.i64) - (low as base.i64)) + (args.lsb as base.i64)) -
+            ((args.cycles as base.i64) * (period as base.i64))
+}
+
+// 8.3.4, equations 8-8 through 8-11. The host retains the current
+// references in negative, positive, long-term order. L1 rotates just the
+// short-term prefix. Repeating the period implements temporary list padding.
+pub func picture_order.index(before: base.u32, after: base.u32, total: base.u32, l1: base.bool, index: base.u32) base.u32 {
+    var i : base.u32
+    if (args.total == 0) or (args.total > 15) or (args.before > 15) or (args.after > 15) {
+        return 15
+    }
+    i = args.index % args.total
+    if args.l1 {
+        if i < args.after {
+            return args.before + i
+        } else if i < (args.before + args.after) {
+            return i ~mod- args.after
+        }
+    }
+    return i
+}

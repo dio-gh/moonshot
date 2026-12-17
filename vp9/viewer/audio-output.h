@@ -166,6 +166,7 @@ struct audio_preview_clock {
   int64_t timestamp_ns;
   const char* message;
   unsigned stream_rate;
+  uint64_t start_qpc_100ns;  // Scheduled first sample, only while waiting.
 };
 
 // All positions are file-local native presentation timestamps. A slice is

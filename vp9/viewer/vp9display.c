@@ -90,6 +90,19 @@ bool vp9_refresh_slot_available(struct vp9_display_rate rate, struct vp9_refresh
          (time - used.time) * rate.numerator > 0.5 * rate.denominator;
 }
 
+bool vp9_slot_confirmed_early(struct vp9_display_rate rate, struct vp9_refresh_slot used,
+                              uint32_t submitted, uint32_t shown, double time, uint32_t refresh) {
+  // A transition from composed to independent flip can shorten the
+  // pipeline. Retire a reservation only when its own Present is on
+  // screen, nothing newer is queued and both time and count show the
+  // same advance. DXGI refresh labels alone can repeat or skip.
+  if (!submitted || shown != submitted || shown - used.prior_present != 1 ||
+      !rate.rational || !rate.numerator || !rate.denominator) return false;
+  uint32_t slots = used.refresh - refresh;
+  double periods = (used.time - time) * rate.numerator / rate.denominator;
+  return slots && slots <= INT32_MAX && fabs(periods - slots) < 0.5;
+}
+
 // In media time, halfway from this scan-out to the next one. Use the
 // actual display period and playback speed. An unknown refresh has no lead.
 double vp9_half_refresh_ns(struct vp9_display_rate rate, unsigned stream_rate) {

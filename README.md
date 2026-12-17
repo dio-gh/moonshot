@@ -15,7 +15,8 @@ The default video renderer uses Direct3D 12 for presentation.
 - **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4 and QuickTime
   (`.mp4`, `.m4a`, `.mov`), Ogg Vorbis (`.ogg`, `.oga`), and raw FLAC, MP3, AAC
   (`.aac`) and LOAS/LATM streams.
-- **Video** includes VP9, AV1 and H.264 (AVC). Supported BT.2020 PQ and
+- **Video** includes VP9, AV1, H.264 (AVC) and H.265 (HEVC). Moonshot
+  decodes HEVC in Matroska, MP4 and MOV on the CPU. Supported BT.2020 PQ and
   HLG video can use 10-bit HDR output through Direct3D 12 when HDR is enabled
   on the display. HLG is converted to PQ. On SDR displays and with the GDI
   renderer, Moonshot tone-maps these pictures to SDR.
@@ -125,6 +126,14 @@ original timeline for fractional refresh matching. The `--count` and
 
 ## Alpha limitations
 
+The HEVC decoder targets Main and Main 10, with support for some 4:4:4
+streams. It decodes the base layer. Enhancement layers, screen content
+coding and separate colour planes are unsupported. High-bitrate material
+can exceed the available CPU throughput.
+Opening large files, seeking across long intervals between keyframes and
+starting reverse playback without cached pictures can take time. Switching
+fullscreen with Alt+Enter can skip a picture during the transition.
+
 The renderer leaves the Windows HDR setting unchanged. Physical HDR displays,
 moves between unlike displays and discrete speaker routing need hardware
 verification. High-detail HLG video can be expensive to convert to SDR.
@@ -150,7 +159,7 @@ libraries. Some of these sources adapt code and data from other projects.
 
 Moonshot's original code is under the MIT license (see LICENSE). The
 decoders implement parts of the VP9 and AV1 bitstream specifications,
-ITU-T H.264, ISO/IEC 14496-3 (AAC), ATSC A/52 (AC-3 and E-AC-3), ISO/IEC
+ITU-T H.264 and H.265, ISO/IEC 14496-3 (AAC), ATSC A/52 (AC-3 and E-AC-3), ISO/IEC
 11172-3 (MP3), RFC 6716 (Opus), RFC 9639 (FLAC), the Vorbis I specification,
 RFC 9559 (Matroska) and ISO/IEC 14496-12 (MP4). Tests compare decoded pictures
 and PCM samples with reference outputs, including FFmpeg's.

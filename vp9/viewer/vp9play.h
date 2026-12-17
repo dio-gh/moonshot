@@ -59,7 +59,7 @@ struct vp9_play_frame {
   int64_t timestamp_ns;
   uint64_t index;
   // The VP9 callback supplies the existing padded 8-bit I420 layout and
-  // leaves these zero. AV1 supplies tightly packed monochrome or YUV.
+  // leaves these zero. AV1, AVC and HEVC supply tightly packed planes.
   uint32_t depth;
   uint32_t layout;  // 0 = 420 or neutral mono, 1 = 422, 2 = 444
   size_t bytes;
@@ -78,11 +78,15 @@ struct vp9_play_frame {
   // H.264: the container's matrix or range changed the SDR conversion from
   // what the VUI alone gives (--colour reports it; hdr.md section 2.3).
   bool container_colour;
+  // A transport marker for missing MP4 video. The tiny black surface
+  // carries an explicit warning in the player and is never exportable.
+  bool missing;
 };
 
 enum {
   VP9_PLAY_CODEC_IMPLIED = 0,
   VP9_PLAY_CODEC_H264 = 1,
+  VP9_PLAY_CODEC_HEVC = 2,
 };
 
 // The frame and its pixels are borrowed only for this call. Returning false
@@ -273,7 +277,7 @@ struct viewer_seek_info {
   volatile unsigned recovery_sei;
 };
 enum { VIEWER_RESTART_UNCHECKED, VIEWER_RESTART_IDR, VIEWER_RESTART_RECOVERY_SEI,
-       VIEWER_RESTART_STRICT, VIEWER_RESTART_FIRST_BLOCK };
+       VIEWER_RESTART_STRICT, VIEWER_RESTART_FIRST_BLOCK, VIEWER_RESTART_IRAP };
 // The selected VP9 track and its first picture's time.
 bool vp9_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context);

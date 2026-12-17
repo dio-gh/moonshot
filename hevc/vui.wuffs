@@ -1,0 +1,156 @@
+// ITU-T H.265 Annex E. The SPS exposes video signal range and CICP fields.
+
+// Table E.1, entries 1..16. Zero and reserved values are unspecified.
+pri const SAR_W : roarray[16] base.u32 = [1, 12, 10, 16, 40, 24, 20, 32, 80, 18, 15, 64, 160, 4, 3, 2]
+pri const SAR_H : roarray[16] base.u32 = [1, 11, 11, 11, 33, 11, 11, 11, 33, 11, 11, 33, 99, 3, 2, 1]
+
+pri func header_decoder.read_vui!(src: roslice base.u8, sub_layers_minus1: base.u32[..= 7], sps: base.u32[..= 15]) base.status {
+    var flag    : base.u32
+    var info    : base.u32
+    var ignored : base.u32
+    var status  : base.status
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        info = this.bits.read!(src: args.src, n: 8)
+        if (info > 0) and (info <= 16) {
+            this.sps[args.sps].sar_width = SAR_W[(info ~sat- 1) & 15]
+            this.sps[args.sps].sar_height = SAR_H[(info ~sat- 1) & 15]
+        } else if info == 255 {
+            this.sps[args.sps].sar_width = this.bits.read!(src: args.src, n: 16)
+            this.sps[args.sps].sar_height = this.bits.read!(src: args.src, n: 16)
+        }
+    }
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        ignored = this.bits.read!(src: args.src, n: 1)
+    }
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        info = this.bits.read!(src: args.src, n: 5)
+        this.sps[args.sps].range_present = 1
+        this.last_full_range = (info >> 1) & 1
+        if (info & 1) <> 0 {
+            this.last_primaries = this.bits.read!(src: args.src, n: 8)
+            this.last_transfer = this.bits.read!(src: args.src, n: 8)
+            this.last_matrix = this.bits.read!(src: args.src, n: 8)
+        }
+    }
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        this.sps[args.sps].chroma_sample_loc_type_top_field = this.bits.ue!(src: args.src)
+        this.sps[args.sps].chroma_sample_loc_type_bottom_field = this.bits.ue!(src: args.src)
+    }
+    info = this.bits.read!(src: args.src, n: 4)
+    this.sps[args.sps].field_seq = (info >> 2) & 1
+    this.sps[args.sps].frame_field_info = (info >> 1) & 1
+    if (info & 1) <> 0 {
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+    }
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        this.sps[args.sps].num_units_in_tick = this.bits.read!(src: args.src, n: 32)
+        this.sps[args.sps].time_scale = this.bits.read!(src: args.src, n: 32)
+        flag = this.bits.read!(src: args.src, n: 1)
+        if flag <> 0 {
+            ignored = this.bits.ue!(src: args.src)
+        }
+        flag = this.bits.read!(src: args.src, n: 1)
+        if flag <> 0 {
+            status = this.skip_hrd!(src: args.src, sub_layers_minus1: args.sub_layers_minus1, common: 1)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    flag = this.bits.read!(src: args.src, n: 1)
+    if flag <> 0 {
+        ignored = this.bits.read!(src: args.src, n: 3)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+pri func header_decoder.skip_hrd!(src: roslice base.u8, sub_layers_minus1: base.u32[..= 7], common: base.u32) base.status {
+    var kind         : base.u32
+    var sub_pic      : base.u32
+    var i            : base.u32[..= 8]
+    var j            : base.u32
+    var a            : base.u32
+    var b            : base.u32
+    var count_minus1 : base.u32
+    var ignored      : base.u32
+    // E.2.2, 7.4.3.1. Common syntax omitted in a VPS HRD set is
+    // inferred from the previous HRD set, including sub-picture syntax.
+    if args.common <> 0 {
+        this.hrd_kind = this.bits.read!(src: args.src, n: 2)
+        this.hrd_sub_pic = 0
+    }
+    kind = this.hrd_kind
+    sub_pic = this.hrd_sub_pic
+    if (args.common <> 0) and (kind <> 0) {
+        sub_pic = this.bits.read!(src: args.src, n: 1)
+        this.hrd_sub_pic = sub_pic
+        if sub_pic <> 0 {
+            ignored = this.bits.read!(src: args.src, n: 19)
+        }
+        ignored = this.bits.read!(src: args.src, n: 8)
+        if sub_pic <> 0 {
+            ignored = this.bits.read!(src: args.src, n: 4)
+        }
+        ignored = this.bits.read!(src: args.src, n: 15)
+    }
+    while i <= args.sub_layers_minus1 {
+        a = this.bits.read!(src: args.src, n: 1)
+        if a == 0 {
+            a = this.bits.read!(src: args.src, n: 1)
+        }
+        b = 0
+        if a <> 0 {
+            ignored = this.bits.ue!(src: args.src)
+        } else {
+            b = this.bits.read!(src: args.src, n: 1)
+        }
+        count_minus1 = 0
+        if b == 0 {
+            count_minus1 = this.bits.ue!(src: args.src)
+        }
+        if count_minus1 > 31 {
+            return "#invalid hevc nal or rbsp"
+        }
+        j = 0
+        while j < 2 {
+            if ((kind >> (j & 1)) & 1) <> 0 {
+                a = 0
+                while a <= count_minus1 {
+                    ignored = this.bits.ue!(src: args.src)
+                    ignored = this.bits.ue!(src: args.src)
+                    if sub_pic <> 0 {
+                        ignored = this.bits.ue!(src: args.src)
+                        ignored = this.bits.ue!(src: args.src)
+                    }
+                    ignored = this.bits.read!(src: args.src, n: 1)
+                    if this.bits.bad {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    a ~sat+= 1
+                }
+            }
+            j ~sat+= 1
+        }
+        i = (i & 7) + 1
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}

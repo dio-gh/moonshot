@@ -1,0 +1,428 @@
+// ITU-T H.265 7.3.2.1, 7.3.2.2, 7.3.3 and 7.3.7.
+
+pri func header_decoder.read_ptl!(src: roslice base.u8, sub_layers_minus1: base.u32[..= 7]) base.status {
+    var general : base.u32
+    var ignored : base.u32
+    var i       : base.u32[..= 8]
+    var flags   : array[8] base.u32
+    general = this.bits.read!(src: args.src, n: 8)
+    this.last_tier = (general >> 5) & 1
+    this.last_profile = general & 31
+    this.last_compatibility = this.bits.read!(src: args.src, n: 32)
+    // The profile-dependent constraint syntax occupies exactly 48 bits.
+    ignored = this.bits.read!(src: args.src, n: 32)
+    ignored = this.bits.read!(src: args.src, n: 16)
+    this.last_level = this.bits.read!(src: args.src, n: 8)
+    this.last_sub_layers = args.sub_layers_minus1 + 1
+    while i < args.sub_layers_minus1 {
+        flags[i & 7] = this.bits.read!(src: args.src, n: 2)
+        i = (i & 7) + 1
+    }
+    if args.sub_layers_minus1 <> 0 {
+        while i < 8 {
+            ignored = this.bits.read!(src: args.src, n: 2)
+            i = (i & 7) + 1
+        }
+    }
+    i = 0
+    while i < args.sub_layers_minus1 {
+        if (flags[i & 7] & 2) <> 0 {
+            ignored = this.bits.read!(src: args.src, n: 8)
+            ignored = this.bits.read!(src: args.src, n: 32)
+            ignored = this.bits.read!(src: args.src, n: 32)
+            ignored = this.bits.read!(src: args.src, n: 16)
+        }
+        if (flags[i & 7] & 1) <> 0 {
+            ignored = this.bits.read!(src: args.src, n: 8)
+        }
+        i = (i & 7) + 1
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    if (general & 0xC0) <> 0 {
+        return "#unsupported hevc syntax"
+    }
+    return ok
+}
+
+pri func header_decoder.read_vps!(src: roslice base.u8) base.status {
+    var value     : base.u32
+    var condition : base.u32
+    var id        : base.u32
+    var layers    : base.u32
+    var base_flags : base.u32
+    var max_id : base.u32
+    var sets : base.u32
+    var selected : base.u32
+    var i : base.u32
+    var j : base.u32
+    var common : base.u32
+    var seen : array[1024] base.bool
+    var sub       : base.u32[..= 7]
+    var nesting   : base.u32
+    var ignored   : base.u32
+    var status    : base.status
+    id = this.bits.read!(src: args.src, n: 4)
+    base_flags = this.bits.read!(src: args.src, n: 2)
+    layers = this.bits.read!(src: args.src, n: 6)
+    value = this.bits.read!(src: args.src, n: 3)
+    sub = value & 7
+    nesting = this.bits.read!(src: args.src, n: 1)
+    ignored = this.bits.read!(src: args.src, n: 16)
+    // The VPS reserves this 16-bit field and instructs decoders to ignore it.
+    if (sub > 6) or ((sub == 0) and (nesting == 0)) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    // 7.4.3.1: only an internal and available base layer can be output
+    // without an external source. Layer set zero is always { 0 }. 7.4.2.2
+    // directs Annex A decoders without INBLD to discard non-base NALs.
+    if base_flags <> 3 {
+        return "#unsupported hevc syntax"
+    }
+    status = this.read_ptl!(src: args.src, sub_layers_minus1: sub)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.read_ordering!(src: args.src, sub_layers_minus1: sub)
+    if not status.is_ok() {
+        return status
+    }
+    max_id = this.bits.read!(src: args.src, n: 6)
+    sets = this.bits.ue!(src: args.src)
+    if sets > 1023 {
+        return "#invalid hevc nal or rbsp"
+    }
+    while i < sets {
+        selected = 0
+        j = 0
+        while j <= max_id {
+            value = this.bits.read!(src: args.src, n: 1)
+            selected ~sat+= value
+            j ~sat+= 1
+        }
+        if (selected == 0) or (selected > (layers ~sat+ 1)) or this.bits.bad {
+            return "#invalid hevc nal or rbsp"
+        }
+        i ~sat+= 1
+    }
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        ignored = this.bits.read!(src: args.src, n: 32)
+        ignored = this.bits.read!(src: args.src, n: 32)
+        condition = this.bits.read!(src: args.src, n: 1)
+        if condition <> 0 {
+            ignored = this.bits.ue!(src: args.src)
+        }
+        condition = this.bits.ue!(src: args.src)
+        if condition > (sets ~sat+ 1) {
+            return "#invalid hevc nal or rbsp"
+        }
+        i = 0
+        common = 1
+        while i < condition {
+            value = this.bits.ue!(src: args.src)
+            if (value > sets) or seen[value & 1023] {
+                return "#invalid hevc nal or rbsp"
+            }
+            seen[value & 1023] = true
+            if i <> 0 {
+                common = this.bits.read!(src: args.src, n: 1)
+            }
+            status = this.skip_hrd!(src: args.src, sub_layers_minus1: sub, common: common)
+            if not status.is_ok() {
+                return status
+            }
+            i ~sat+= 1
+        }
+    }
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        status = this.bits.finish_extension!(src: args.src)
+    } else {
+        status = this.bits.finish!(src: args.src)
+    }
+    if status.is_ok() {
+        this.last_vps_id = id
+        this.available_vps |= (1 as base.u32) << (id & 15)
+    }
+    return status
+}
+
+pri func header_decoder.read_ordering!(src: roslice base.u8, sub_layers_minus1: base.u32[..= 7]) base.status {
+    var condition : base.u32
+    var i         : base.u32[..= 8]
+    var buffering : base.u32
+    var reorder   : base.u32
+    var previous_buffering : base.u32
+    var previous_reorder : base.u32
+    var ignored   : base.u32
+    i = args.sub_layers_minus1
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        i = 0
+    }
+    while i <= args.sub_layers_minus1 {
+        buffering = this.bits.ue!(src: args.src)
+        reorder = this.bits.ue!(src: args.src)
+        ignored = this.bits.ue!(src: args.src)
+        if (buffering < previous_buffering) or (reorder < previous_reorder) {
+            return "#invalid hevc nal or rbsp"
+        }
+        previous_buffering = buffering
+        previous_reorder = reorder
+        if this.bits.bad or (buffering > 15) or (reorder > buffering) {
+            return "#invalid hevc nal or rbsp"
+        }
+        i = (i & 7) + 1
+    }
+    this.buffered = buffering ~sat+ 1
+    this.reorder = reorder
+    this.latency = ignored
+    return ok
+}
+
+pri func header_decoder.read_sps!(src: roslice base.u8) base.status {
+    var condition    : base.u32
+    var vps_id       : base.u32
+    var sub          : base.u32[..= 7]
+    var nesting      : base.u32
+    var id           : base.u32
+    var chroma       : base.u32
+    var separate     : base.u32
+    var width        : base.u32
+    var height       : base.u32
+    var luma_depth   : base.u32
+    var chroma_depth : base.u32
+    var poc          : base.u32
+    var clean : sequence_parameters
+    var min_cb       : base.u32
+    var diff_cb      : base.u32
+    var left         : base.u32
+    var right        : base.u32
+    var top          : base.u32
+    var bottom       : base.u32
+    var crop_x       : base.u64[..= 2]
+    var crop_y       : base.u64[..= 2]
+    var crop_width   : base.u64
+    var crop_height  : base.u64
+    var log2_ctb     : base.u32
+    var sid : base.u32[..= 15]
+    var ext : base.u32
+    var cb_mask : base.u32
+    var value        : base.u32
+    var i            : base.u32
+    var rps_count    : base.u32
+    var sao          : base.u32
+    var status       : base.status
+
+    vps_id = this.bits.read!(src: args.src, n: 4)
+    value = this.bits.read!(src: args.src, n: 3)
+    sub = value & 7
+    nesting = this.bits.read!(src: args.src, n: 1)
+    if (sub > 6) or ((sub == 0) and (nesting == 0)) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    status = this.read_ptl!(src: args.src, sub_layers_minus1: sub)
+    if not status.is_ok() {
+        return status
+    }
+    id = this.bits.ue!(src: args.src)
+    chroma = this.bits.ue!(src: args.src)
+    if (id > 15) or (chroma > 3) {
+        return "#invalid hevc nal or rbsp"
+    }
+    if chroma == 3 {
+        separate = this.bits.read!(src: args.src, n: 1)
+    }
+    width = this.bits.ue!(src: args.src)
+    height = this.bits.ue!(src: args.src)
+    if (width == 0) or (height == 0) {
+        return "#invalid hevc nal or rbsp"
+    }
+    if (width > 65535) or (height > 65535) {
+        return "#unsupported hevc syntax"
+    }
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        left = this.bits.ue!(src: args.src)
+        right = this.bits.ue!(src: args.src)
+        top = this.bits.ue!(src: args.src)
+        bottom = this.bits.ue!(src: args.src)
+    }
+    luma_depth = this.bits.ue!(src: args.src)
+    chroma_depth = this.bits.ue!(src: args.src)
+    poc = this.bits.ue!(src: args.src)
+    if (luma_depth > 8) or (chroma_depth > 8) or (poc > 12) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    crop_x = 1
+    crop_y = 1
+    if (chroma == 1) or (chroma == 2) {
+        crop_x = 2
+    }
+    if chroma == 1 {
+        crop_y = 2
+    }
+    crop_width = crop_x * ((left as base.u64) + (right as base.u64))
+    crop_height = crop_y * ((top as base.u64) + (bottom as base.u64))
+    if (crop_width >= (width as base.u64)) or (crop_height >= (height as base.u64)) {
+        return "#invalid hevc nal or rbsp"
+    }
+    status = this.read_ordering!(src: args.src, sub_layers_minus1: sub)
+    if not status.is_ok() {
+        return status
+    }
+    min_cb = this.bits.ue!(src: args.src)
+    diff_cb = this.bits.ue!(src: args.src)
+    sid = id & 15
+    this.sps[sid] = clean
+    this.sps[sid].max_dec_pic_buffering = this.buffered
+    this.sps[sid].max_num_reorder_pics = this.reorder
+    this.sps[sid].max_latency_increase_plus1 = this.latency
+    log2_ctb = (min_cb & 3) + (diff_cb & 3) + 3
+    if (min_cb > 3) or (diff_cb > 3) or (log2_ctb < 4) or (log2_ctb > 6) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.sps[sid].min_cb_log2 = (min_cb & 3) + 3
+    cb_mask = ((1 as base.u32) << ((min_cb & 3) + 3)) - 1
+    if ((width | height) & cb_mask) <> 0 {
+        return "#invalid hevc nal or rbsp"
+    }
+    value = this.bits.ue!(src: args.src)
+    this.sps[sid].min_tb_log2 = value ~sat+ 2
+    value = this.bits.ue!(src: args.src)
+    this.sps[sid].max_tb_log2 = this.sps[sid].min_tb_log2 ~sat+ value
+    this.sps[sid].max_transform_hierarchy_depth_inter = this.bits.ue!(src: args.src)
+    this.sps[sid].max_transform_hierarchy_depth_intra = this.bits.ue!(src: args.src)
+    value = log2_ctb ~sat- this.sps[sid].min_tb_log2
+    if (this.sps[sid].min_tb_log2 >= this.sps[sid].min_cb_log2) or
+            (this.sps[sid].max_tb_log2 > 5) or (this.sps[sid].max_tb_log2 > log2_ctb) or
+            (this.sps[sid].max_transform_hierarchy_depth_inter > value) or
+            (this.sps[sid].max_transform_hierarchy_depth_intra > value) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.sps[sid].scaling_list_enabled = this.bits.read!(src: args.src, n: 1)
+    if this.sps[sid].scaling_list_enabled <> 0 {
+        condition = this.bits.read!(src: args.src, n: 1)
+        status = this.scaling_lists!(src: args.src, slot: sid, present: condition)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.sps[sid].amp_enabled = this.bits.read!(src: args.src, n: 1)
+    sao = this.bits.read!(src: args.src, n: 1)
+    this.sps[sid].pcm_enabled = this.bits.read!(src: args.src, n: 1)
+    if this.sps[sid].pcm_enabled <> 0 {
+        value = this.bits.read!(src: args.src, n: 8)
+        this.sps[sid].pcm_luma_depth = ((value >> 4) & 15) + 1
+        this.sps[sid].pcm_chroma_depth = (value & 15) + 1
+        value = this.bits.ue!(src: args.src)
+        this.sps[sid].pcm_min_log2 = value ~sat+ 3
+        value = this.bits.ue!(src: args.src)
+        this.sps[sid].pcm_max_log2 = value ~sat+ this.sps[sid].pcm_min_log2
+        if (this.sps[sid].pcm_max_log2 > log2_ctb) or (this.sps[sid].pcm_max_log2 > 5) or
+                ((this.sps[sid].pcm_min_log2 < this.sps[sid].min_cb_log2) and (this.sps[sid].pcm_min_log2 < 5)) or
+                (this.sps[sid].pcm_luma_depth > (luma_depth ~sat+ 8)) or
+                ((chroma <> 0) and (this.sps[sid].pcm_chroma_depth > (chroma_depth ~sat+ 8))) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.sps[sid].pcm_loop_filter_disabled = this.bits.read!(src: args.src, n: 1)
+    }
+    rps_count = this.bits.ue!(src: args.src)
+    if rps_count > 64 {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.sps[sid].rps_count = rps_count
+    while i < rps_count {
+        status = this.read_rps!(src: args.src, sps: sid, index: i, at_slice: false)
+        if not status.is_ok() {
+            return status
+        }
+        i ~sat+= 1
+    }
+    this.sps[sid].lt_present = this.bits.read!(src: args.src, n: 1)
+    if this.sps[sid].lt_present <> 0 {
+        value = this.bits.ue!(src: args.src)
+        if value > 32 {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.sps[sid].lt_count = value
+        i = 0
+        while i < value {
+            this.sps[sid].lt_lsb[i & 31] = this.bits.read!(src: args.src, n: (poc & 15) + 4)
+            this.sps[sid].lt_used[i & 31] = this.bits.read!(src: args.src, n: 1)
+            i ~sat+= 1
+        }
+    }
+    this.sps[sid].temporal_mvp = this.bits.read!(src: args.src, n: 1)
+    this.sps[sid].strong_intra_smoothing_enabled = this.bits.read!(src: args.src, n: 1)
+    this.last_full_range = 0
+    this.last_primaries = 2
+    this.last_transfer = 2
+    this.last_matrix = 2
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        status = this.read_vui!(src: args.src, sub_layers_minus1: sub, sps: sid)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    condition = this.bits.read!(src: args.src, n: 1)
+    if condition <> 0 {
+        ext = this.bits.read!(src: args.src, n: 8)
+        if (ext & 0x30) <> 0 {
+            return "#unsupported hevc syntax"
+        }
+        if (ext & 128) <> 0 {
+            this.sps[sid].transform_skip_rotation_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].transform_skip_context_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].implicit_rdpcm_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].explicit_rdpcm_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].extended_precision_processing = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].intra_smoothing_disabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].high_precision_offsets_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].persistent_rice_adaptation_enabled = this.bits.read!(src: args.src, n: 1)
+            this.sps[sid].cabac_bypass_alignment_enabled = this.bits.read!(src: args.src, n: 1)
+        }
+        // Annex F: inter_view_mv_vert_constraint_flag only constrains
+        // motion vectors for inter-layer prediction, absent at layer 0.
+        if (ext & 64) <> 0 {
+            value = this.bits.read!(src: args.src, n: 1)
+        }
+    }
+    if (ext & 15) <> 0 {
+        status = this.bits.finish_extension!(src: args.src)
+    } else {
+        status = this.bits.finish!(src: args.src)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    this.sps[sid].crop_left = (crop_x * ((left & 65535) as base.u64)) as base.u32
+    this.sps[sid].crop_top = (crop_y * ((top & 65535) as base.u64)) as base.u32
+    this.sps[sid].valid = true
+    this.sps[sid].vps_id = vps_id
+    this.sps[sid].profile = this.last_profile
+    this.sps[sid].compatibility = this.last_compatibility
+    this.sps[sid].tier = this.last_tier
+    this.sps[sid].level = this.last_level
+    this.sps[sid].sub_layers = this.last_sub_layers
+    this.sps[sid].chroma = chroma
+    this.sps[sid].separate = separate
+    this.sps[sid].coded_width = width
+    this.sps[sid].coded_height = height
+    this.sps[sid].width = width ~sat- ((crop_width & 0xFFFF) as base.u32)
+    this.sps[sid].height = height ~sat- ((crop_height & 0xFFFF) as base.u32)
+    this.sps[sid].luma_depth = (luma_depth & 15) + 8
+    this.sps[sid].chroma_depth = (chroma_depth & 15) + 8
+    this.sps[sid].poc_bits = (poc & 15) + 4
+    this.sps[sid].ctb_log2 = log2_ctb
+    this.sps[sid].sao_enabled = sao
+    this.sps[sid].full_range = this.last_full_range
+    this.sps[sid].primaries = this.last_primaries
+    this.sps[sid].transfer = this.last_transfer
+    this.sps[sid].matrix = this.last_matrix
+    this.select_sps!(id: id & 15)
+    return ok
+}

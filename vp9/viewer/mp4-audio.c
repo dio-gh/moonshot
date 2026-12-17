@@ -63,6 +63,41 @@ bool mp4_audio_detect(FILE* source) {
   return mp4_has_file_type(source);
 }
 
+bool mp4_audio_recover_zeros;
+
+// Each open owns an even generation number and its low warning bit.
+// A retiring producer cannot set the new file's warning after a reset.
+static volatile LONG mp4_missing_state;
+
+void mp4_audio_reset_missing(void) {
+  for (;;) {
+    LONG old = InterlockedCompareExchange(&mp4_missing_state, 0, 0);
+    LONG next = (LONG)(((uint32_t)old & ~1u) + 2u);
+    if (InterlockedCompareExchange(&mp4_missing_state, next, old) == old) return;
+  }
+}
+
+bool mp4_audio_has_missing(void) {
+  return (InterlockedCompareExchange(&mp4_missing_state, 0, 0) & 1) != 0;
+}
+
+// Limit gap treatment to an unambiguous single HEVC movie track. No
+// audio-only file, still image, AVC or alternate video track qualifies.
+static bool hevc_movie(const mp4_index* index) {
+  bool found = false;
+  for (size_t i = 0; i < mp4_index_track_count(index); ++i) {
+    mp4_track_info info;
+    if (!mp4_index_track(index, i, &info)) return false;
+    if (info.handler != MP4_TAG('v','i','d','e')) continue;
+    if (found || info.fragmented || info.item_width || info.item_height || info.descriptions != 1 ||
+        (info.codec != MP4_TAG('h','v','c','1') && info.codec != MP4_TAG('h','e','v','1'))) {
+      return false;
+    }
+    found = true;
+  }
+  return found;
+}
+
 // Decode the unit from fresh decoder state, as aac_pcm_probe does. With
 // format, also decide implicit SBR there.
 static bool probe_unit(const mp4_index* index, const struct mp4_audio_track* track,
@@ -796,6 +831,7 @@ const wchar_t* mp4_audio_label(FILE* file) {
 static enum audio_decode_result run_audio(
     FILE* source, uint64_t id, int64_t skip_before_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, int64_t* first, int64_t* end, const char** detail) {
+  const LONG generation = InterlockedCompareExchange(&mp4_missing_state, 0, 0) & ~1L;
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   if (!mp4_audio_detect(source)) return AUDIO_DECODE_NO_TRACK;
   const char* refusal = NULL;
@@ -896,6 +932,16 @@ static enum audio_decode_result run_audio(
   }
   const bool aac = !track.ac3 && !track.truehd;
   const bool scan = aac && !format->sbr_mode && wuffs_aac__decoder__can_scan_lc(decoder.decoder);
+  // This playback policy is only for a simple indexed AAC-LC timeline.
+  // At 48 kHz one media tick is one output sample and no resampler can
+  // mix a preceding good sample into a missing interval. Implicit SBR
+  // must already have been ruled out by the first intact access unit.
+  const bool recover = mp4_audio_recover_zeros && scan && !edited && !track.info.fragmented &&
+                       track.info.descriptions == 1 && track.ticks == 1 &&
+                       track.rate == AAC_PCM_SAMPLE_RATE && frame_samples == 1024 &&
+                       format->core_rate == track.rate && format->core_channels == format->channels &&
+                       !aac_pcm_resampling(&resampled) && hevc_movie(index);
+  bool in_gap = false;
   if (scan) decoder.token = aac_history_track(source, AAC_HISTORY_MP4, number);
   if (aac && (edited || !scan)) skip_end = INT64_MIN;
   uint64_t next_media = 0;
@@ -965,6 +1011,7 @@ static enum audio_decode_result run_audio(
     }
     bool skip = i > layout.lead && !last && end_ns <= skip_end &&
                 !(keep_prefix && i - layout.lead <= AAC_PCM_SEEK_PREFIX_UNITS);
+    bool conceal = false;
     if (aac) {
       // The edit selects samples of the original media, including the
       // noise sequence and synthesis state of packets outside that edit.
@@ -1004,6 +1051,32 @@ static enum audio_decode_result run_audio(
         if (!mp4_index_read(index, raw.offset, packet, raw.size)) {
           *detail = "Could not read an MP4 AAC packet.";
           goto done;
+        }
+        // ISO/IEC 14496-3, subpart 4: a raw_data_block terminates with
+        // ID_END (111). A complete nonempty all-zero sample cannot be
+        // coded silence. Preserve its indexed time as a declared gap.
+        // Never reinterpret a short read, parse error or configuration
+        // change as a missing packet. No forward search or gap-sized buffer.
+        if (recover && decoder.units && raw.description == 1 && !raw.discard &&
+            raw.duration == frame_samples && mp4_zero_sample(packet, raw.size)) {
+          InterlockedCompareExchange(&mp4_missing_state, generation | 1L, generation);
+          in_gap = true;
+          conceal = true;
+          break;
+        }
+        if (in_gap) {
+          // Neither overlap nor perceptual-noise history can be recovered
+          // from absent bits. Throw away pending seek blocks and the
+          // history token. Synthesize the next intact block from fresh
+          // state, but mute its one-frame overlap (14496-3, 4.6.11).
+          aac_pcm_close(&decoder);
+          status = open_decoder(&track, config, &decoder);
+          if (status.repr) {
+            *detail = status.repr;
+            goto done;
+          }
+          in_gap = false;
+          conceal = true;
         }
         decoder.key = raw.media_ordinal;
         decoder.scan = scan && decoder.units &&
@@ -1062,6 +1135,7 @@ static enum audio_decode_result run_audio(
       history = present && !warmup && aac_pcm_resampling(&resampled);
       present = present && last;
     }
+    if (conceal && present) memset(decoder.words, 0, decoder.words_size);
     if (track.truehd && truehd.samples != frame_samples && (present || history)) {
       if (!warming || truehd.samples > frame_samples) {
         *detail = "A TrueHD sample's length departs from the first sample's.";

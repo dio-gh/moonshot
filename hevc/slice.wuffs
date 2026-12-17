@@ -1,0 +1,331 @@
+// H.265 7.3.6.1 and 7.4.7.1. Complete independent headers are retained
+// for dependent segments. All segment-local fields are parsed afresh.
+pri func header_decoder.read_slice!(src: roslice base.u8) base.status {
+    var first : base.u32
+    var dependent : base.u32
+    var address : base.u32
+    var count : base.u32
+    var n : base.u32[..= 32]
+    var pps : base.u32[..= 63]
+    var sps : base.u32[..= 15]
+    var w : base.u32
+    var h : base.u32
+    var size : base.u32[..= 128]
+    var log : base.u32[..= 7]
+    var type : base.u32
+    var value : base.u32
+    var no_prior : base.u32
+    var status : base.status
+    var empty : segment_parameters
+    var bound : base.bool
+    first = this.bits.read!(src: args.src, n: 1)
+    if this.bits.unit_type >= 16 {
+        no_prior = this.bits.read!(src: args.src, n: 1)
+    }
+    value = this.bits.ue!(src: args.src)
+    if (value > 63) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    pps = value & 63
+    if not this.pps[pps].valid {
+        return "#missing hevc parameter set"
+    }
+    sps = this.pps[pps].sps_id
+    if not this.sps[sps].valid {
+        return "#missing hevc parameter set"
+    }
+    if this.bits.temporal_id_plus1 > this.sps[sps].sub_layers {
+        return "#invalid hevc nal or rbsp"
+    }
+    if this.sps[sps].separate <> 0 {
+        return "#unsupported hevc syntax"
+    }
+    if ((this.available_vps >> (this.sps[sps].vps_id & 15)) & 1) == 0 {
+        return "#missing hevc parameter set"
+    }
+    bound = this.bind_pps!(id: pps)
+    if not bound {
+        return "#invalid hevc nal or rbsp"
+    }
+    log = this.sps[sps].ctb_log2 & 7
+    size = (1 as base.u32) << log
+    w = ((this.sps[sps].coded_width & 65535) + (size ~sat- 1)) >> log
+    h = ((this.sps[sps].coded_height & 65535) + (size ~sat- 1)) >> log
+    count = (w & 8191) * (h & 8191)
+    if first == 0 {
+        if this.pps[pps].dependent <> 0 {
+            dependent = this.bits.read!(src: args.src, n: 1)
+        }
+        n = this.index_bits(count: count)
+        address = this.bits.read!(src: args.src, n: n)
+        if (address == 0) or (address >= count) {
+            return "#invalid hevc nal or rbsp"
+        }
+    }
+    if dependent == 0 {
+        this.seg[0] = empty
+        this.seg[0].no_output_of_prior_pics = no_prior
+        value = this.bits.read!(src: args.src, n: this.pps[pps].extra_bits)
+        type = this.bits.ue!(src: args.src)
+        if (type > 2) or ((this.bits.unit_type >= 16) and (type <> 2)) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.seg[0].pic_output_flag = 1
+        if this.pps[pps].output_present <> 0 {
+            this.seg[0].pic_output_flag = this.bits.read!(src: args.src, n: 1)
+        }
+        if (this.bits.unit_type <> 19) and (this.bits.unit_type <> 20) {
+            this.seg[0].poc_lsb = this.bits.read!(src: args.src, n: this.sps[sps].poc_bits & 31)
+            status = this.slice_rps!(src: args.src, sps: sps)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if this.sps[sps].sao_enabled <> 0 {
+            this.seg[0].sao_luma = this.bits.read!(src: args.src, n: 1)
+            if this.sps[sps].chroma <> 0 {
+                this.seg[0].sao_chroma = this.bits.read!(src: args.src, n: 1)
+            }
+        }
+        if type < 2 {
+            status = this.read_inter!(src: args.src, pps: pps, sps: sps, type: type)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        status = this.slice_quantizer!(src: args.src, pps: pps, sps: sps)
+        if not status.is_ok() {
+            return status
+        }
+        this.inherited_pps = pps
+        this.last_slice_type = type
+    } else if (not this.in_picture) or (this.inherited_pps <> pps) or (this.seg[0].no_output_of_prior_pics <> no_prior) {
+        return "#invalid hevc nal or rbsp"
+    }
+    // 7.4.7.1: one subset per tile, or one per tile-column CTU
+    // row for WPP (a single tile column when tiles are disabled).
+    if this.pps[pps].wpp == 0 {
+        h = this.pps[pps].num_tile_rows
+    }
+    count = (this.pps[pps].num_tile_columns & 31) * (h & 8191)
+    status = this.segment_tail!(src: args.src, pps: pps, count: count)
+    if not status.is_ok() {
+        return status
+    }
+    this.in_picture = true
+    this.select_pps!(id: pps)
+    this.first_slice = first
+    this.dependent_slice = dependent
+    this.slice_address = address
+    this.last_slice_qp = this.seg[0].slice_qp
+    this.last_slice_sao_luma = this.seg[0].sao_luma
+    this.last_slice_sao_chroma = this.seg[0].sao_chroma
+    this.last_poc = this.seg[0].poc_lsb
+    return ok
+}
+
+// Reference list modification syntax (7.3.6.2) and inter prediction flags.
+pri func header_decoder.read_inter!(src: roslice base.u8, pps: base.u32[..= 63],
+        sps: base.u32[..= 15], type: base.u32) base.status {
+    var value : base.u32
+    var override : base.u32
+    var n : base.u32[..= 32]
+    var l : base.u32
+    var lists : base.u32[..= 2]
+    var i : base.u32
+    var status : base.status
+    if this.seg[0].num_pic_total_curr == 0 {
+        return "#invalid hevc nal or rbsp"
+    }
+    lists = 1
+    if args.type == 0 {
+        lists = 2
+    }
+    override = this.bits.read!(src: args.src, n: 1)
+    while l < lists {
+        value = this.pps[args.pps].refs_default[l & 1]
+        if override <> 0 {
+            value = this.bits.ue!(src: args.src)
+            value ~sat+= 1
+        }
+        if (value == 0) or (value > 15) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.seg[0].num_ref_idx_active[l & 1] = value
+        l ~sat+= 1
+    }
+    if (this.pps[args.pps].lists_modification_present <> 0) and (this.seg[0].num_pic_total_curr > 1) {
+        n = this.index_bits(count: this.seg[0].num_pic_total_curr)
+        l = 0
+        while l < lists {
+            this.seg[0].list_modification_flag[l & 1] = this.bits.read!(src: args.src, n: 1)
+            if this.seg[0].list_modification_flag[l & 1] <> 0 {
+                i = 0
+                while i < this.seg[0].num_ref_idx_active[l & 1] {
+                    value = this.bits.read!(src: args.src, n: n)
+                    if value >= this.seg[0].num_pic_total_curr {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    this.seg[0].list_entry[l & 1][i & 15] = value
+                    i ~sat+= 1
+                }
+            }
+            l ~sat+= 1
+        }
+    }
+    if args.type == 0 {
+        this.seg[0].mvd_l1_zero = this.bits.read!(src: args.src, n: 1)
+    }
+    if this.pps[args.pps].cabac_init_present <> 0 {
+        this.seg[0].cabac_init_flag = this.bits.read!(src: args.src, n: 1)
+    }
+    this.seg[0].collocated_from_l0 = 1
+    if this.seg[0].temporal_mvp_enabled <> 0 {
+        if args.type == 0 {
+            this.seg[0].collocated_from_l0 = this.bits.read!(src: args.src, n: 1)
+        }
+        l = this.seg[0].collocated_from_l0 ^ 1
+        if this.seg[0].num_ref_idx_active[l & 1] > 1 {
+            value = this.bits.ue!(src: args.src)
+            if value >= this.seg[0].num_ref_idx_active[l & 1] {
+                return "#invalid hevc nal or rbsp"
+            }
+            this.seg[0].collocated_ref_idx = value
+        }
+    }
+    if ((this.pps[args.pps].weighted_pred <> 0) and (args.type == 1)) or
+            ((this.pps[args.pps].weighted_bipred <> 0) and (args.type == 0)) {
+        status = this.weights!(src: args.src, sps: args.sps, lists: lists)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    value = this.bits.ue!(src: args.src)
+    if (value > 4) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.seg[0].max_num_merge_cand = 5 ~sat- value
+    return ok
+}
+
+pri func header_decoder.slice_quantizer!(src: roslice base.u8,
+        pps: base.u32[..= 63], sps: base.u32[..= 15]) base.status {
+    var delta : base.i32
+    var sum : base.i64
+    var qp : base.i32
+    var min_qp : base.i32
+    var flag : base.u32
+    delta = this.bits.se!(src: args.src)
+    if (delta < -128) or (delta > (127 as base.i32)) {
+        return "#invalid hevc nal or rbsp"
+    }
+    qp = ((this.pps[args.pps].initial_qp_plus48 as base.i32) - (48 as base.i32)) + delta
+    min_qp = -((6 as base.i32) * (((this.sps[args.sps].luma_depth ~sat- 8) & 15) as base.i32))
+    if (qp < min_qp) or (qp > (51 as base.i32)) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.seg[0].slice_qp = qp
+    if this.pps[args.pps].chroma_qp_offsets_present <> 0 {
+        delta = this.bits.se!(src: args.src)
+        sum = (delta as base.i64) + (this.pps[args.pps].pps_cb_qp_offset as base.i64)
+        if (delta < -12) or (delta > (12 as base.i32)) or (sum < -12) or (sum > 12) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.seg[0].slice_cb_qp_offset = delta
+        delta = this.bits.se!(src: args.src)
+        sum = (delta as base.i64) + (this.pps[args.pps].pps_cr_qp_offset as base.i64)
+        if (delta < -12) or (delta > (12 as base.i32)) or (sum < -12) or (sum > 12) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.seg[0].slice_cr_qp_offset = delta
+    }
+    if this.pps[args.pps].chroma_qp_offset_list_enabled <> 0 {
+        this.seg[0].cu_chroma_qp_offset_enabled = this.bits.read!(src: args.src, n: 1)
+    }
+    flag = 0
+    if this.pps[args.pps].override_deblock <> 0 {
+        flag = this.bits.read!(src: args.src, n: 1)
+    }
+    if flag <> 0 {
+        this.seg[0].deblocking_filter_disabled = this.bits.read!(src: args.src, n: 1)
+        if this.seg[0].deblocking_filter_disabled == 0 {
+            this.seg[0].beta_offset_div2 = this.bits.se!(src: args.src)
+            this.seg[0].tc_offset_div2 = this.bits.se!(src: args.src)
+            if (this.seg[0].beta_offset_div2 < -6) or (this.seg[0].beta_offset_div2 > (6 as base.i32)) or
+                    (this.seg[0].tc_offset_div2 < -6) or (this.seg[0].tc_offset_div2 > (6 as base.i32)) {
+                return "#invalid hevc nal or rbsp"
+            }
+        }
+    } else {
+        this.seg[0].deblocking_filter_disabled = this.pps[args.pps].disable_deblock
+        this.seg[0].beta_offset_div2 = this.pps[args.pps].beta_offset_div2
+        this.seg[0].tc_offset_div2 = this.pps[args.pps].tc_offset_div2
+    }
+    this.seg[0].loop_filter_across_slices_enabled = this.pps[args.pps].across_slices
+    if (this.pps[args.pps].across_slices <> 0) and
+            ((this.seg[0].sao_luma <> 0) or (this.seg[0].sao_chroma <> 0) or (this.seg[0].deblocking_filter_disabled == 0)) {
+        this.seg[0].loop_filter_across_slices_enabled = this.bits.read!(src: args.src, n: 1)
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+pri func header_decoder.segment_tail!(src: roslice base.u8, pps: base.u32[..= 63],
+        count: base.u32) base.status {
+    var entries : base.u32
+    var width : base.u32
+    var value : base.u32
+    var i : base.u32
+    var total : base.u64
+    this.num_entry_points = 0
+    if (this.pps[args.pps].tiles_enabled <> 0) or (this.pps[args.pps].wpp <> 0) {
+        entries = this.bits.ue!(src: args.src)
+        if entries >= args.count {
+            return "#invalid hevc nal or rbsp"
+        }
+        if entries > 4096 {
+            return "#unsupported hevc syntax"
+        }
+        this.num_entry_points = entries
+        if entries <> 0 {
+            width = this.bits.ue!(src: args.src)
+            if width > 31 {
+                return "#invalid hevc nal or rbsp"
+            }
+            while i < entries {
+                value = this.bits.read!(src: args.src, n: (width & 31) + 1)
+                total ~sat+= (value as base.u64) + 1
+                if this.bits.bad or (total >= args.src.length()) or (total > 0xFFFF_FFFF) {
+                    return "#invalid hevc nal or rbsp"
+                }
+                this.entry_offset[i & 4095] = total as base.u32
+                i ~sat+= 1
+            }
+        }
+    }
+    if this.pps[args.pps].segment_extension <> 0 {
+        entries = this.bits.ue!(src: args.src)
+        if entries > 256 {
+            return "#invalid hevc nal or rbsp"
+        }
+        i = 0
+        while i < entries {
+            value = this.bits.read!(src: args.src, n: 8)
+            i ~sat+= 1
+        }
+    }
+    this.last_slice_offset = this.bits.bit_count
+    value = this.bits.read!(src: args.src, n: 1)
+    if value <> 1 {
+        return "#invalid hevc nal or rbsp"
+    }
+    value = this.bits.read!(src: args.src, n: this.bits.bits_left)
+    if this.bits.bad or (value <> 0) or (this.bits.offset > 0xFFFF_FFFF) or
+            ((this.bits.offset ~sat+ total) >= args.src.length()) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.slice_data_byte = this.bits.offset as base.u32
+    return ok
+}

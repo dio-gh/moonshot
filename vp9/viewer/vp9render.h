@@ -26,6 +26,16 @@ struct vp9_present_statistics {
   uint32_t swap_chain_generation;
 };
 
+// A composed swap chain can consistently report the previous present.
+// Count it as settled only while both counters advance together at
+// constant depth. Any depth change must establish a new sequence.
+static inline unsigned vp9_preroll_streak(unsigned streak, uint32_t lag, uint32_t previous_lag,
+                                           uint32_t presents, uint32_t refreshes) {
+  if (lag > 1) return 0;
+  if (lag != previous_lag || presents != 1 || refreshes != 1) return 1;
+  return streak + 1;
+}
+
 struct vp9_renderer* vp9_renderer_create(void);
 void vp9_renderer_destroy(struct vp9_renderer* renderer);
 void vp9_renderer_set_gdi(struct vp9_renderer* renderer, bool force);

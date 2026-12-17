@@ -10,7 +10,7 @@
 // HDR metadata glue between the decoders and containers and the Wuffs hdr
 // package (hdr/metadata.wuffs). The rules are those of hdr.md section 2.
 
-// The latest metadata a bitstream carried: SEI messages (H.264, later HEVC)
+// The latest metadata a bitstream carried: SEI messages (H.264 and HEVC)
 // or AV1 metadata OBUs. It persists until replaced.
 struct hdr_latch {
   struct vp9_hdr_metadata metadata;

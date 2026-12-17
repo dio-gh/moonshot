@@ -241,6 +241,13 @@ entry_fields(wuffs_mp4__entry_fields* reader) {
   return !wuffs_mp4__entry_fields__initialize(reader, sizeof(*reader), WUFFS_VERSION, 0).repr;
 }
 
+bool
+mp4_zero_sample(uint8_t* src, size_t size) {
+  wuffs_mp4__entry_fields reader;
+  return src && entry_fields(&reader) &&
+         wuffs_mp4__entry_fields__zero_sample(&reader, wuffs_base__make_slice_u8(src, size));
+}
+
 // The AudioSpecificConfig of an esds, read by the Wuffs esds reader.
 static bool
 audio_config(movie* m, span esds, span* result) {
@@ -423,7 +430,8 @@ sound_entry(movie* m, box b, entry_info* e) {
 // and AAC set keeps an empty configuration, and so does an entry of the set
 // with irregular child boxes, an mp4a entry without an AAC decoder
 // descriptor, an AVC or HEVC entry whose avcC or hvcC is not a version 1
-// record of at least 7 or 23 bytes, and an av01 or vp09 entry without a valid
+// record of at least 7 or 23 bytes (or an hev1 byte-stream VPS prefix),
+// and an av01 or vp09 entry without a valid
 // av1C or vpcC: the track stays indexed but is not decodable.
 static bool
 sample_entry(movie* m, box b, entry_info* e) {
@@ -445,10 +453,16 @@ sample_entry(movie* m, box b, entry_info* e) {
       children.start += 78;
       uint32_t type = avc ? TAG('a','v','c','C') : TAG('h','v','c','C');
       visual_extras(m, children, e);
-      if (find_box(m, children, type, &e->config) && e->config.start &&
-          wuffs_mp4__entry_fields__avc_config_ok(&reader, payload_slice(m->data, e->config),
-                                                 hevc)) {
-        return true;
+      if (find_box(m, children, type, &e->config) && e->config.start) {
+        wuffs_base__slice_u8 config = payload_slice(m->data, e->config);
+        // A non-standard hev1 muxer can put the complete configuration
+        // in-band. Preserve an explicitly empty hvcC, distinct from an
+        // absent or malformed box. Playback must verify the first sample.
+        if (wuffs_mp4__entry_fields__avc_config_ok(&reader, config, hevc) ||
+            (b.type == TAG('h','e','v','1') &&
+             (!config.len || wuffs_mp4__entry_fields__hevc_annex_b_prefix(&reader, config)))) {
+          return true;
+        }
       }
     }
     e->config = (span){0};
@@ -2011,7 +2025,8 @@ mp4_index_track(const mp4_index* index, size_t i, mp4_track_info* info) {
       .id = t->id,
       .codec = t->codec,
       .timescale = t->scale,
-      .config_offset = config_size || (t->config.start && t->codec == TAG('a','v','0','1'))
+      .config_offset = config_size || (t->config.start && (t->codec == TAG('a','v','0','1') ||
+                                                            t->codec == TAG('h','e','v','1')))
                            ? (index->item ? index->item_config
                                           : index->metadata_start + t->config.start)
                            : 0,
@@ -2102,7 +2117,8 @@ mp4_index_description(const mp4_index* index, size_t i, uint32_t number,
   size_t size = length(e->config);
   *description = (mp4_description){
       .codec = e->type,
-      .config_offset = size || (e->config.start && e->type == TAG('a','v','0','1'))
+      .config_offset = size || (e->config.start && (e->type == TAG('a','v','0','1') ||
+                                                   e->type == TAG('h','e','v','1')))
                            ? (index->item ? index->item_config
                                           : index->metadata_start + e->config.start)
                            : 0,

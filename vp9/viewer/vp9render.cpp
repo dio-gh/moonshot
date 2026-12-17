@@ -95,7 +95,7 @@ class flip_presenter {
   UINT width_ = 0, height_ = 0;
   UINT last_statistics_ = 0;
   UINT last_preroll_submission_ = 0;
-  UINT previous_refresh_ = 0;
+  UINT previous_refresh_ = 0, previous_lag_ = 0;
   UINT consecutive_flips_ = 0, preroll_submissions_ = 0;
   HRESULT error_ = S_OK;
   bool slot_ = false;
@@ -491,12 +491,10 @@ bool flip_presenter::statistics(vp9_present_statistics* stats) {
   if (FAILED(swap_chain_->GetFrameStatistics(&sample)) || !sample.PresentCount ||
       sample.PresentCount == last_statistics_ || !sample.SyncQPCTime.QuadPart) return false;
   if (!prerolled()) {
-    if (sample.PresentCount != last_preroll_submission_) {
-      consecutive_flips_ = 0;
-    } else {
-      consecutive_flips_ = sample.PresentCount - last_statistics_ == 1 &&
-          sample.PresentRefreshCount - previous_refresh_ == 1 ? consecutive_flips_ + 1 : 1;
-    }
+    const UINT lag = last_preroll_submission_ - sample.PresentCount;
+    consecutive_flips_ = vp9_preroll_streak(consecutive_flips_, lag, previous_lag_,
+        sample.PresentCount - last_statistics_, sample.PresentRefreshCount - previous_refresh_);
+    previous_lag_ = lag;
     previous_refresh_ = sample.PresentRefreshCount;
   }
   last_statistics_ = sample.PresentCount;

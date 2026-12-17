@@ -1,0 +1,298 @@
+// ISO/IEC 14496-15 section 8.3.3 and H.265 Annex B. All spans, including
+// the last configuration array, must fit in the original bounded record.
+pub struct framer?(
+        cursor    : base.u64,
+        first     : base.u64,
+        length    : base.u64,
+        zeros     : base.u64,
+        previous  : base.u64,
+        arrays    : base.u32,
+        remaining : base.u32,
+        kind      : base.u32,
+        prefix    : base.u32,
+        array_bit : base.u8,
+        sets      : base.u8,
+        trim      : base.bool,
+        config    : base.bool,
+        found     : base.bool,
+)
+
+pub func framer.start!(src: roslice base.u8, width: base.u32, compat: base.bool) base.u32 {
+    this.cursor = 0
+    this.array_bit = 0
+    this.sets = 0
+    this.config = args.width == 0
+    this.trim = args.compat
+    this.remaining = 0
+    this.prefix = args.width
+    if this.config {
+        if args.src.length() < 23 {
+            return 0
+        }
+        if args.src[0] <> 1 {
+            if (not args.compat) or (args.src[0] <> 0) or ((args.src[1] == 0) and (args.src[2] <= 1)) {
+                return 0
+            }
+        }
+        // Older muxers also wrote one into the reserved bit of every
+        // array. Restrict this case to an ordinary version-1 header with
+        // all three nonempty parameter arrays present.
+        if args.src.length() > 23 {
+            if (args.src[23] & 0x40) <> 0 {
+                if (args.src[0] <> 1) or (args.src[22] < 3) {
+                    return 0
+                }
+                this.array_bit = 0x40
+            }
+        }
+        // A deployed version-1 writer clears all five groups of reserved
+        // bits. Admit this one alternative without relaxing field lengths,
+        // array boundaries or the independent NAL header checks.
+        if ((args.src[13] & 0xF0) <> 0xF0) or
+                ((args.src[15] & 0xFC) <> 0xFC) or
+                ((args.src[16] & 0xFC) <> 0xFC) or
+                ((args.src[17] & 0xF8) <> 0xF8) or
+                ((args.src[18] & 0xF8) <> 0xF8) {
+            if (args.src[0] <> 1) or (this.array_bit <> 0) or
+                    ((args.src[13] & 0xF0) <> 0) or
+                    ((args.src[15] & 0xFC) <> 0) or
+                    ((args.src[16] & 0xFC) <> 0) or
+                    ((args.src[17] & 0xF8) <> 0) or
+                    ((args.src[18] & 0xF8) <> 0) {
+                return 0
+            }
+        }
+        this.prefix = ((args.src[21] as base.u32) & 3) + 1
+        this.arrays = args.src[22] as base.u32
+        this.cursor = 23
+    }
+    if (args.src.length() > 0) and ((this.prefix == 1) or (this.prefix == 2) or (this.prefix == 4)) {
+        return 1
+    }
+    return 0
+}
+
+// 0 = malformed, 1 = complete, 2 = unit available.
+pub func framer.next!(src: roslice base.u8) base.u32 {
+    var s : roslice base.u8
+    var n : base.u64
+    var w : base.u32
+    var k : base.u32
+
+    w = this.prefix
+    if this.cursor > args.src.length() {
+        return 0
+    }
+    s = args.src[this.cursor ..]
+    if this.config {
+        while this.remaining == 0 {
+            if this.arrays == 0 {
+                if (s.length() <> 0) or ((this.array_bit <> 0) and (this.sets <> 7)) {
+                    return 0
+                }
+                return 1
+            }
+            if s.length() < 3 {
+                return 0
+            }
+            if (s[0] & 0x40) <> this.array_bit {
+                return 0
+            }
+            this.arrays ~sat-= 1
+            this.kind = (s[0] as base.u32) & 63
+            this.remaining = ((s[1] as base.u32) << 8) | (s[2] as base.u32)
+            if this.remaining > 0 {
+                if this.kind == 32 {
+                    this.sets |= 1
+                } else if this.kind == 33 {
+                    this.sets |= 2
+                } else if this.kind == 34 {
+                    this.sets |= 4
+                }
+            }
+            s = s[3 ..]
+        }
+        this.remaining ~sat-= 1
+        w = 2
+    } else if s.length() == 0 {
+        return 1
+    }
+    if w == 1 {
+        if s.length() < 1 {
+            return 0
+        }
+        n = s[0] as base.u64
+        s = s[1 ..]
+    } else if w == 2 {
+        if s.length() < 2 {
+            return 0
+        }
+        n = s.peek_u16be() as base.u64
+        s = s[2 ..]
+    } else if w == 4 {
+        if s.length() < 4 {
+            return 0
+        }
+        n = s.peek_u32be() as base.u64
+        s = s[4 ..]
+    } else {
+        return 0
+    }
+    if (n < 2) or (n > s.length()) {
+        return 0
+    }
+    this.first = args.src.length() ~sat- s.length()
+    this.cursor = this.first ~sat+ n
+    if this.config or this.trim {
+        if s.length() < 2 {
+            return 0
+        }
+        k = ((s[0] as base.u32) >> 1) & 63
+        if this.config and (k <> this.kind) {
+            return 0
+        }
+        // Some Matroska muxers preserve Annex B trailing_zero_8bits.
+        // Remove one isolated trailing zero only. The trimmed NAL must
+        // still pass the normal RBSP and entropy alignment checks.
+        if this.trim and (n > 3) and
+                ((this.config and (k >= 32) and (k <= 34)) or
+                ((not this.config) and (k <= 31))) {
+            if n > s.length() {
+                return 0
+            }
+            if (n - 1) >= s.length() {
+                return 0
+            }
+            if (n - 2) >= s.length() {
+                return 0
+            }
+            if (s[n - 1] == 0) and (s[n - 2] <> 0) {
+                n -= 1
+            }
+        }
+    }
+    this.length = n
+    return 2
+}
+
+pub func framer.width() base.u32 {
+    return this.prefix
+}
+
+pub func framer.offset() base.u64 {
+    return this.first
+}
+
+pub func framer.size() base.u64 {
+    return this.length
+}
+
+// Annex B. A zero run may straddle any number of read boundaries.
+// Keep its length pending until we can distinguish an interior run from
+// trailing_zero_8bits and a following start_code_prefix_one_3bytes.
+pub func framer.scan!(src: roslice base.u8) base.u32 {
+    var i : base.u64
+    var b : base.u8
+
+    this.previous = 0
+    this.length = 0
+    this.cursor = args.src.length()
+    while i < args.src.length() {
+        b = args.src[i]
+        i ~sat+= 1
+        if b == 0 {
+            this.zeros ~sat+= 1
+            continue
+        }
+        if (b == 1) and (this.zeros >= 2) {
+            this.zeros = 0
+            this.cursor = i
+            this.found = true
+            return 2
+        }
+        if not this.found {
+            return 0
+        }
+        if this.length == 0 {
+            this.previous = this.zeros ~sat- (i ~sat- 1)
+        }
+        this.zeros = 0
+        this.length = i
+    }
+    return 1
+}
+
+pub func framer.prepend() base.u64 {
+    return this.previous
+}
+
+pub func framer.consumed() base.u64 {
+    return this.cursor
+}
+
+// Output bits 0..5 nal_unit_type, bit 6 first_slice_segment_in_pic_flag,
+// Return 63 (unspecified) for discarded layers, all-ones for invalid input.
+pub func framer.probe(src: roslice base.u8) base.u32 {
+    var t : base.u32
+    var header : base.u32
+    if args.src.length() < 2 {
+        return 0xFFFF_FFFF
+    }
+    header = args.src.peek_u16be() as base.u32
+    if ((header & 0x8000) <> 0) or ((header & 7) == 0) {
+        return 0xFFFF_FFFF
+    }
+    // H.265 7.4.2.2. This is an Annex A decoder without the INBLD
+    // capability. Discard all other layers before inspecting their data.
+    if ((header >> 3) & 63) <> 0 {
+        return 63
+    }
+    t = (header >> 9) & 63
+    if t < 32 {
+        if args.src.length() < 3 {
+            return 0xFFFF_FFFF
+        }
+        t |= ((args.src[2] as base.u32) >> 7) ~mod<< 6
+    }
+    return t
+}
+
+// H.265 7.3.1.1. Prefix and suffix SEI payload, for the HDR metadata reader.
+pub func framer.rbsp!(src: roslice base.u8, dst: slice base.u8) base.u64 {
+    var i : base.u64
+    var j : base.u64
+    var b : base.u8
+    var zeros : base.u32
+    i = 2
+    while i < args.src.length() {
+        b = args.src[i]
+        i ~sat+= 1
+        if zeros == 2 {
+            if b < 3 {
+                return 0
+            }
+            if b == 3 {
+                if i >= args.src.length() {
+                    return 0
+                }
+                b = args.src[i]
+                if b > 3 {
+                    return 0
+                }
+                i ~sat+= 1
+                zeros = 0
+            }
+        }
+        if j >= args.dst.length() {
+            return 0
+        }
+        args.dst[j] = b
+        j ~sat+= 1
+        if b == 0 {
+            zeros ~sat+= 1
+        } else {
+            zeros = 0
+        }
+    }
+    return j
+}

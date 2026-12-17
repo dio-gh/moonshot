@@ -1,0 +1,126 @@
+// ITU-T H.265 7.3.6.3 and 7.4.7.3. Expand defaults and convert offsets
+// once per reference, including range-extension high precision (7-31..34).
+pri func header_decoder.weights!(src: roslice base.u8, sps: base.u32[..= 15],
+        lists: base.u32[..= 2]) base.status {
+    var l : base.u32
+    var i : base.u32
+    var c : base.u32
+    var present : array[2] array[16] base.u32
+    var flags : base.u32
+    var count : base.u32
+    var n : base.u32[..= 7]
+    var depth : base.u32
+    var half : base.i32[0 ..= 32768]
+    var scale : base.i32[0 ..= 256]
+    var delta : base.i32
+    var denom : base.i64
+    var weight : base.i32
+    var offset : base.i32
+    var bias : base.i32
+    var flag : base.u32
+
+    this.seg[0].luma_log2_weight_denom = this.bits.ue!(src: args.src)
+    if this.seg[0].luma_log2_weight_denom > 7 {
+        return "#invalid hevc nal or rbsp"
+    }
+    if this.sps[args.sps].chroma <> 0 {
+        delta = this.bits.se!(src: args.src)
+        if (delta < -7) or (delta > (7 as base.i32)) {
+            return "#invalid hevc nal or rbsp"
+        }
+        denom = (delta as base.i64) + ((this.seg[0].luma_log2_weight_denom & 7) as base.i64)
+        if (denom < 0) or (denom > 7) {
+            return "#invalid hevc nal or rbsp"
+        }
+        this.seg[0].chroma_log2_weight_denom = denom as base.u32
+    }
+    while l < args.lists {
+        count = this.seg[0].num_ref_idx_active[l & 1]
+        c = 0
+        while c < 2 {
+            if (c == 0) or (this.sps[args.sps].chroma <> 0) {
+                i = 0
+                while i < count {
+                    flag = this.bits.read!(src: args.src, n: 1)
+                    present[c & 1][i & 15] = flag
+                    flags ~sat+= (flag & 1) << (c & 1)
+                    if (flags > 24) or this.bits.bad {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    i ~sat+= 1
+                }
+            }
+            c ~sat+= 1
+        }
+        i = 0
+        while i < count {
+            c = 0
+            while c < 3 {
+                n = this.seg[0].luma_log2_weight_denom & 7
+                depth = this.sps[args.sps].luma_depth
+                flag = present[0][i & 15]
+                if c <> 0 {
+                    n = this.seg[0].chroma_log2_weight_denom & 7
+                    depth = this.sps[args.sps].chroma_depth
+                    flag = present[1][i & 15]
+                }
+                weight = ((1 as base.u32) << n) as base.i32
+                offset = 0
+                if flag <> 0 {
+                    half = 128
+                    if (depth < 8) or (depth > 16) {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    scale = ((1 as base.u32) << (depth - 8)) as base.i32
+                    if this.sps[args.sps].high_precision_offsets_enabled <> 0 {
+                        half = scale * 128
+                        scale = 1
+                    }
+                    delta = this.bits.se!(src: args.src)
+                    offset = this.bits.se!(src: args.src)
+                    if (delta < -128) or (delta > (127 as base.i32)) or this.bits.bad {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    weight = ((((1 as base.u32) << n) as base.i32) + ((((delta + 128) as base.u32) & 255) as base.i32)) - (128 as base.i32)
+                    if c == 0 {
+                        if (offset < -half) or (offset >= half) {
+                            return "#invalid hevc nal or rbsp"
+                        }
+                    } else {
+                        if (offset < -((4 as base.i32) * half)) or (offset >= ((4 as base.i32) * half)) or
+                                (offset < -131072) or (offset >= (131072 as base.i32)) {
+                            return "#invalid hevc nal or rbsp"
+                        }
+                        // Since n <= 7, 128 * half / 2^n is exact. Bias
+                        // the signed product before shifting to preserve
+                        // floor rounding for negative weights (7-58).
+                        bias = (((half * (weight + 128)) as base.u32) >> n) as base.i32
+                        offset = ((half + offset) - bias) + ((((128 * half) as base.u32) >> n) as base.i32)
+                        if offset < -half {
+                            offset = -half
+                        } else if offset >= half {
+                            offset = half - 1
+                        }
+                    }
+                    if (offset < -32768) or (offset > (32767 as base.i32)) {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    denom = (offset as base.i64) * (scale as base.i64)
+                    if (denom < -32768) or (denom > 32767) {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    offset = denom as base.i32
+                }
+                this.seg[0].weight[l & 1][i & 15][c & 3] = weight
+                this.seg[0].offset[l & 1][i & 15][c & 3] = offset
+                c ~sat+= 1
+            }
+            i ~sat+= 1
+        }
+        l ~sat+= 1
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}

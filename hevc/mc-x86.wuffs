@@ -1,0 +1,446 @@
+// H.265 V11 equations 8-224..228, 8-241..249 and 8-262..277.
+// Pack adjacent taps for a signed pair multiply-add. The phase tables
+// stay shared with the scalar path. The power-of-two scale harmonizes
+// the horizontal shift to four bits for every supported sample depth.
+pri func motion_compensator.pair(chroma: base.bool, phase: base.u32[..= 7],
+        index: base.u32[..= 6], scale: base.u32[..= 16]) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    if args.chroma {
+        a = MC_CHROMA[args.phase][args.index & 2]
+        b = MC_CHROMA[args.phase][(args.index & 2) + 1]
+    } else {
+        a = MC_LUMA[args.phase & 3][args.index]
+        b = MC_LUMA[args.phase & 3][args.index + 1]
+    }
+    return ((a ~mod* args.scale) & 65535) | ((b ~mod* args.scale) ~mod<< 16)
+}
+
+pri func motion_compensator.prepare4!(src: roslice base.u8, stride: base.u32,
+        w: base.u32[..= 64], rows: base.u32[..= 71], sh: base.u32[..= 4],
+        chroma: base.bool, fx: base.u32[..= 7], fy: base.u32[..= 7], slot: base.u32[..= 1]) base.u32,
+        choosy,
+{
+    return 0
+}
+
+pri func motion_compensator.emit4!(dst: slice base.u8, stride: base.u32,
+        w: base.u32[..= 127], h: base.u32[..= 127], bi: base.bool,
+        shift: base.u32[..= 14], bias: base.u32, limit: base.u32,
+        w0: base.u32, w1: base.u32) base.bool,
+        choosy,
+{
+    return false
+}
+
+// Center H and V around 8192. For valid 8..12-bit references, the
+// horizontal range is [-6144,22528] before centering. Each kernel's
+// positive and negative weight sums are at most 88 and 24. Applying
+// the vertical kernel to centered H therefore stays within +/-25088.
+// Consequently neither AVX2 pack saturates. SSE4.2 retains the low
+// 16 bits after shifting. For shifts <=6 these bits are identical for
+// logical and arithmetic shifts.
+pri func motion_compensator.prepare16!(src: roslice base.u8, stride: base.u32,
+        w: base.u32[..= 64], rows: base.u32[..= 71], sh: base.u32[..= 4],
+        chroma: base.bool, fx: base.u32[..= 7], fy: base.u32[..= 7], slot: base.u32[..= 1]) base.u32,
+        choosy,
+{
+    return 0
+}
+
+pri func motion_compensator.prepare16_avx2!(src: roslice base.u8, stride: base.u32,
+        w: base.u32[..= 64], rows: base.u32[..= 71], sh: base.u32[..= 4],
+        chroma: base.bool, fx: base.u32[..= 7], fy: base.u32[..= 7], slot: base.u32[..= 1]) base.u32,
+        choose cpu_arch >= x86_avx2,
+{
+    var util : base.x86_avx2_utility
+    var h01 : base.x86_m256i
+    var h23 : base.x86_m256i
+    var h45 : base.x86_m256i
+    var h67 : base.x86_m256i
+    var v01 : base.x86_m256i
+    var v23 : base.x86_m256i
+    var v45 : base.x86_m256i
+    var v67 : base.x86_m256i
+    var center : base.x86_m256i
+    var a : base.x86_m256i
+    var odd : base.x86_m256i
+    var b : base.x86_m256i
+    var sum : base.x86_m256i
+    var r0 : base.x86_m256i
+    var r1 : base.x86_m256i
+    var r2 : base.x86_m256i
+    var r3 : base.x86_m256i
+    var r4 : base.x86_m256i
+    var r5 : base.x86_m256i
+    var r6 : base.x86_m256i
+    var y : base.u32[..= 71]
+    var x : base.u32[..= 64]
+    var halo : base.u32[..= 7]
+    var p : base.u32[..= 16383]
+    var i : base.u32[..= 63]
+    var scale : base.u32[..= 16]
+    var pos : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+
+    scale = (16 as base.u32) >> args.sh
+    if args.fx == 0 {
+        h01 = util.make_m256i_repeat_u16(a: (4 * scale) as base.u16)
+    } else {
+        h01 = util.make_m256i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fx, index: 0, scale: scale))
+        h23 = util.make_m256i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fx, index: 2, scale: scale))
+        h45 = util.make_m256i_repeat_u32(a: this.pair(chroma: false, phase: args.fx, index: 4, scale: scale))
+        h67 = util.make_m256i_repeat_u32(a: this.pair(chroma: false, phase: args.fx, index: 6, scale: scale))
+    }
+    if args.fy <> 0 {
+        halo = 7
+        if args.chroma {
+            halo = 3
+        }
+        v01 = util.make_m256i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fy, index: 0, scale: 1))
+        v23 = util.make_m256i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fy, index: 2, scale: 1))
+        if args.chroma {
+            v45 = v01
+            v67 = v23
+        } else {
+            v45 = util.make_m256i_repeat_u32(a: this.pair(chroma: false, phase: args.fy, index: 4, scale: 1))
+            v67 = util.make_m256i_repeat_u32(a: this.pair(chroma: false, phase: args.fy, index: 6, scale: 1))
+        }
+    }
+    center = util.make_m256i_repeat_u16(a: 8192)
+    while (x < args.w) and (x <= 48) {
+        y = 0
+        while (y < args.rows) and (y < 71), inv x <= 48, {
+            pos = ((y as base.u64) * (args.stride as base.u64)) + ((x as base.u64) * 2)
+            if pos > args.src.length() {
+                return 2
+            }
+            src = args.src[pos ..]
+            if args.fx == 0 {
+                if src.length() < 32 {
+                    return 2
+                }
+                a = util.make_m256i_slice256(a: src)._mm256_mullo_epi16(b: h01)
+            } else {
+                if src.length() < 38 {
+                    return 2
+                }
+                // Neighboring 16-word loads produce the eight even and
+                // eight odd outputs. The last load ends at the halo edge.
+                sum = util.make_m256i_slice256(a: src)._mm256_madd_epi16(b: h01)
+                odd = util.make_m256i_slice256(a: src[2 .. 34])._mm256_madd_epi16(b: h01)
+                sum = sum._mm256_add_epi32(b: util.make_m256i_slice256(a: src[4 .. 36])._mm256_madd_epi16(b: h23))
+                odd = odd._mm256_add_epi32(b: util.make_m256i_slice256(a: src[6 .. 38])._mm256_madd_epi16(b: h23))
+                if not args.chroma {
+                    if src.length() < 46 {
+                        return 2
+                    }
+                    sum = sum._mm256_add_epi32(b: util.make_m256i_slice256(a: src[8 .. 40])._mm256_madd_epi16(b: h45))
+                    odd = odd._mm256_add_epi32(b: util.make_m256i_slice256(a: src[10 .. 42])._mm256_madd_epi16(b: h45))
+                    sum = sum._mm256_add_epi32(b: util.make_m256i_slice256(a: src[12 .. 44])._mm256_madd_epi16(b: h67))
+                    odd = odd._mm256_add_epi32(b: util.make_m256i_slice256(a: src[14 .. 46])._mm256_madd_epi16(b: h67))
+                }
+                sum = sum._mm256_srai_epi32(imm8: 4)
+                odd = odd._mm256_srai_epi32(imm8: 4)
+                b = sum._mm256_unpackhi_epi32(b: odd)
+                a = sum._mm256_unpacklo_epi32(b: odd)._mm256_packs_epi32(b: b)
+            }
+            a = a._mm256_sub_epi16(b: center)
+            // r0..r6 are the seven preceding rows. Chroma uses only
+            // the last three. The first halo rows fill the history.
+            if args.fy <> 0 {
+                if y >= halo {
+                    sum = r4._mm256_unpacklo_epi16(b: r5)._mm256_madd_epi16(b: v45)
+                    odd = r4._mm256_unpackhi_epi16(b: r5)._mm256_madd_epi16(b: v45)
+                    sum = sum._mm256_add_epi32(b: r6._mm256_unpacklo_epi16(b: a)._mm256_madd_epi16(b: v67))
+                    odd = odd._mm256_add_epi32(b: r6._mm256_unpackhi_epi16(b: a)._mm256_madd_epi16(b: v67))
+                    if not args.chroma {
+                        sum = sum._mm256_add_epi32(b: r0._mm256_unpacklo_epi16(b: r1)._mm256_madd_epi16(b: v01))
+                        odd = odd._mm256_add_epi32(b: r0._mm256_unpackhi_epi16(b: r1)._mm256_madd_epi16(b: v01))
+                        sum = sum._mm256_add_epi32(b: r2._mm256_unpacklo_epi16(b: r3)._mm256_madd_epi16(b: v23))
+                        odd = odd._mm256_add_epi32(b: r2._mm256_unpackhi_epi16(b: r3)._mm256_madd_epi16(b: v23))
+                    }
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = a
+            }
+            if y >= halo {
+                i = (y ~sat- halo) & 63
+                if args.fy <> 0 {
+                    a = sum._mm256_srai_epi32(imm8: 6)._mm256_packs_epi32(b: odd._mm256_srai_epi32(imm8: 6))
+                }
+                p = (args.slot * 8192) + (i * 128) + (x * 2)
+                if p > 16352 {
+                    return 2
+                }
+                dst = this.packed[p ..]
+                if dst.length() < 32 {
+                    return 2
+                }
+                a.store_slice256!(a: dst)
+            }
+            y += 1
+        }
+        x += 16
+    }
+    return 1
+}
+
+pri func motion_compensator.prepare4_sse42!(src: roslice base.u8, stride: base.u32,
+        w: base.u32[..= 64], rows: base.u32[..= 71], sh: base.u32[..= 4],
+        chroma: base.bool, fx: base.u32[..= 7], fy: base.u32[..= 7], slot: base.u32[..= 1]) base.u32,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var h01 : base.x86_m128i
+    var h23 : base.x86_m128i
+    var h45 : base.x86_m128i
+    var h67 : base.x86_m128i
+    var v01 : base.x86_m128i
+    var v23 : base.x86_m128i
+    var v45 : base.x86_m128i
+    var v67 : base.x86_m128i
+    var pick0 : base.x86_m128i
+    var pick1 : base.x86_m128i
+    var pick2 : base.x86_m128i
+    var pick3 : base.x86_m128i
+    var narrow : base.x86_m128i
+    var center : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var sum : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var y : base.u32[..= 71]
+    var x : base.u32[..= 64]
+    var halo : base.u32[..= 7]
+    var p : base.u32[..= 16383]
+    var i : base.u32[..= 63]
+    var scale : base.u32[..= 16]
+    var pos : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+
+    scale = (16 as base.u32) >> args.sh
+    if args.fx == 0 {
+        h01 = util.make_m128i_repeat_u32(a: 64 * scale)
+    } else {
+        h01 = util.make_m128i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fx, index: 0, scale: scale))
+        h23 = util.make_m128i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fx, index: 2, scale: scale))
+        h45 = util.make_m128i_repeat_u32(a: this.pair(chroma: false, phase: args.fx, index: 4, scale: scale))
+        h67 = util.make_m128i_repeat_u32(a: this.pair(chroma: false, phase: args.fx, index: 6, scale: scale))
+    }
+    if args.fy <> 0 {
+        halo = 7
+        if args.chroma {
+            halo = 3
+        }
+        v01 = util.make_m128i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fy, index: 0, scale: 1))
+        v23 = util.make_m128i_repeat_u32(a: this.pair(chroma: args.chroma, phase: args.fy, index: 2, scale: 1))
+        if args.chroma {
+            v45 = v01
+            v67 = v23
+        } else {
+            v45 = util.make_m128i_repeat_u32(a: this.pair(chroma: false, phase: args.fy, index: 4, scale: 1))
+            v67 = util.make_m128i_repeat_u32(a: this.pair(chroma: false, phase: args.fy, index: 6, scale: 1))
+        }
+    }
+    // Each shuffle builds four pairs for four consecutive outputs.
+    // The second luma load starts three samples after the first.
+    pick0 = util.make_m128i_multiple_u64(a00: 0x0504030203020100, a01: 0x0908070607060504)
+    pick1 = pick0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+    pick2 = pick0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 2))
+    pick3 = pick2._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+    narrow = util.make_m128i_multiple_u64(a00: 0x0D0C090805040100, a01: 0x8080808080808080)
+    center = util.make_m128i_repeat_u16(a: 8192)
+    while (x < args.w) and (x <= 60) {
+        y = 0
+        while (y < args.rows) and (y < 71), inv x <= 60, {
+            pos = ((y as base.u64) * (args.stride as base.u64)) + ((x as base.u64) * 2)
+            if pos > args.src.length() {
+                return 2
+            }
+            src = args.src[pos ..]
+            if args.fx == 0 {
+                if src.length() < 8 {
+                    return 2
+                }
+                a = util.make_m128i_single_u64(a: src.peek_u64le())
+                sum = a._mm_unpacklo_epi16(b: a)._mm_madd_epi16(b: h01)
+            } else {
+                if args.chroma {
+                    if src.length() < 14 {
+                        return 2
+                    }
+                    a = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[6 .. 14].peek_u64le() >> 16)
+                } else {
+                    if src.length() < 22 {
+                        return 2
+                    }
+                    a = util.make_m128i_slice128(a: src)
+                    b = util.make_m128i_slice128(a: src[6 .. 22])
+                }
+                sum = a._mm_shuffle_epi8(b: pick0)._mm_madd_epi16(b: h01)
+                sum = sum._mm_add_epi32(b: a._mm_shuffle_epi8(b: pick1)._mm_madd_epi16(b: h23))
+                if not args.chroma {
+                    sum = sum._mm_add_epi32(b: b._mm_shuffle_epi8(b: pick2)._mm_madd_epi16(b: h45))
+                    sum = sum._mm_add_epi32(b: b._mm_shuffle_epi8(b: pick3)._mm_madd_epi16(b: h67))
+                }
+            }
+            a = sum._mm_srli_epi32(imm8: 4)._mm_shuffle_epi8(b: narrow)._mm_sub_epi16(b: center)
+            // r0..r6 are the seven preceding rows. Chroma uses only
+            // the last three. The first halo rows fill the history.
+            if args.fy <> 0 {
+                if y >= halo {
+                    sum = r4._mm_unpacklo_epi16(b: r5)._mm_madd_epi16(b: v45)
+                    sum = sum._mm_add_epi32(b: r6._mm_unpacklo_epi16(b: a)._mm_madd_epi16(b: v67))
+                    if not args.chroma {
+                        sum = sum._mm_add_epi32(b: r0._mm_unpacklo_epi16(b: r1)._mm_madd_epi16(b: v01))
+                        sum = sum._mm_add_epi32(b: r2._mm_unpacklo_epi16(b: r3)._mm_madd_epi16(b: v23))
+                    }
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = a
+            }
+            if y >= halo {
+                i = (y ~sat- halo) & 63
+                if args.fy <> 0 {
+                    a = sum._mm_srli_epi32(imm8: 6)._mm_shuffle_epi8(b: narrow)
+                }
+                p = (args.slot * 8192) + (i * 128) + (x * 2)
+                if p > 16376 {
+                    return 2
+                }
+                dst = this.packed[p ..]
+                if dst.length() < 8 {
+                    return 2
+                }
+                a.store_slice64!(a: dst)
+            }
+            y += 1
+        }
+        x += 4
+    }
+    return 1
+}
+
+// Inverse-center the predictors in the rounding term. The dynamic
+// right shift follows saturation at limit << shift. Multiplication by
+// 2^(16-shift) then places the truncated result in the upper halfwords.
+pri func motion_compensator.emit4_sse42!(dst: slice base.u8, stride: base.u32,
+        w: base.u32[..= 127], h: base.u32[..= 127], bi: base.bool,
+        shift: base.u32[..= 14], bias: base.u32, limit: base.u32,
+        w0: base.u32, w1: base.u32) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var wt : base.x86_m128i
+    var rnd : base.x86_m128i
+    var hi : base.x86_m128i
+    var lo : base.x86_m128i
+    var align : base.x86_m128i
+    var shuffle : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var raw : base.x86_m128i
+    var upper : base.x86_m128i
+    var output : slice base.u8
+    var pred : slice base.u8
+    var second : base.u32
+    var x : base.u32[..= 64]
+    var y : base.u32[..= 64]
+    var p : base.u32[..= 8184]
+    var pos : base.u64
+    var dst : slice base.u8
+
+    if args.bi {
+        second = args.w1
+    }
+    if ((args.w0 ~mod+ 32768) > 65535) or ((second ~mod+ 32768) > 65535) {
+        return false
+    }
+    wt = util.make_m128i_repeat_u32(a: (args.w0 & 65535) | (second ~mod<< 16))
+    rnd = util.make_m128i_repeat_u32(a: args.bias ~mod+ ((args.w0 ~mod+ second) ~mod<< 13))
+    hi = util.make_m128i_repeat_u32(a: args.limit ~mod<< args.shift)
+    lo = util.make_m128i_zeroes()
+    align = util.make_m128i_repeat_u32(a: (65536 as base.u32) >> args.shift)
+    shuffle = util.make_m128i_multiple_u64(a00: 0x0F0E0B0A07060302, a01: 0x8080808080808080)
+    while (y < args.h) and (y < 64) {
+        pos = (y as base.u64) * (args.stride as base.u64)
+        if pos > args.dst.length() {
+            return false
+        }
+        dst = args.dst[pos ..]
+        x = 0
+        while ((x + 8) <= args.w) and (x <= 56), inv y < 64, {
+            p = (y * 128) + (x * 2)
+            pred = this.packed[p ..]
+            if pred.length() < 16 {
+                return false
+            }
+            a = util.make_m128i_slice128(a: pred)
+            b = a
+            if args.bi {
+                pred = this.packed[p + 8192 ..]
+                if pred.length() < 16 {
+                    return false
+                }
+                b = util.make_m128i_slice128(a: pred)
+            }
+            raw = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: wt)._mm_add_epi32(b: rnd)
+            upper = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: wt)._mm_add_epi32(b: rnd)
+            raw = raw._mm_max_epi32(b: lo)._mm_min_epi32(b: hi)._mm_mullo_epi32(b: align)
+            upper = upper._mm_max_epi32(b: lo)._mm_min_epi32(b: hi)._mm_mullo_epi32(b: align)
+            if dst.length() < 16 {
+                return false
+            }
+            output = dst[.. 16]
+            dst = dst[16 ..]
+            raw._mm_shuffle_epi8(b: shuffle)._mm_unpacklo_epi64(b: upper._mm_shuffle_epi8(b: shuffle)).store_slice128!(a: output)
+            x += 8
+        }
+        while (x < args.w) and (x <= 60), inv y < 64, {
+            p = (y * 128) + (x * 2)
+            pred = this.packed[p ..]
+            if pred.length() < 8 {
+                return false
+            }
+            a = util.make_m128i_single_u64(a: pred.peek_u64le())
+            b = a
+            if args.bi {
+                pred = this.packed[p + 8192 ..]
+                if pred.length() < 8 {
+                    return false
+                }
+                b = util.make_m128i_single_u64(a: pred.peek_u64le())
+            }
+            raw = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: wt)._mm_add_epi32(b: rnd)
+            raw = raw._mm_max_epi32(b: lo)._mm_min_epi32(b: hi)._mm_mullo_epi32(b: align)
+            if dst.length() < 8 {
+                return false
+            }
+            output = dst[.. 8]
+            dst = dst[8 ..]
+            raw._mm_shuffle_epi8(b: shuffle).store_slice64!(a: output)
+            x += 4
+        }
+        y += 1
+    }
+    return true
+}

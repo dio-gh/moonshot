@@ -18,7 +18,7 @@ static bool transport_frame(void* opaque, const struct vp9_play_frame* f) {
       start != f->timestamp_ns || end < start ||
       !video_index_frame_at_time(t->index, start, &hit) ||
       hit < f->index || (end > start && hit != f->index) ||
-      (video_index_is_av1(t->index) != (f->depth != 0))) {
+      (video_index_is_av1(t->index) != (f->depth && f->codec == VP9_PLAY_CODEC_IMPLIED))) {
     t->probe.failed = true;
     return false;
   }

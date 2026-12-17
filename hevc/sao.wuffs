@@ -1,0 +1,212 @@
+// ITU-T H.265 (V11), sections 7.3.8.3 and 7.4.9.3, equations 9-6 and 9-7
+// and tables 9-5, 9-6, 9-43 and 9-48.
+pri const SAO_TYPE_INIT_VALUE : roarray[3] base.u32[..= 255] = [200, 185, 160]
+
+pub struct sao_component(
+    kind: base.u32[..= 2],
+    position: base.u32[..= 31],
+    signed_offsets: array[4] base.i32,
+)
+
+// Context 0 is merge and context 1 is type. Each takes seven bits. The
+// caller keeps this state where other CABAC contexts live, so tile and WPP
+// initialization or restoration uses the same policy for all contexts.
+// init_type is 0 for I, 1 for P and 2 for B, swapping 1 and 2 when
+// cabac_init_flag is set. 16384 reports an invalid type.
+pub func cabac_reader.sao_initial_contexts(init_type: base.u32, slice_qp: base.i32) base.u32[..= 16384] {
+    var merge: base.u32[..= 128]
+    var kind: base.u32[..= 128]
+    if args.init_type >= 3 {
+        return 16384
+    }
+    merge = this.initial_context(init_value: 153, slice_qp: args.slice_qp)
+    kind = this.initial_context(init_value: SAO_TYPE_INIT_VALUE[args.init_type], slice_qp: args.slice_qp)
+    return (merge & 127) | ((kind & 127) << 7)
+}
+
+// enable flags are luma (1) and Cb/Cr (2). Neighbor availability flags
+// are left (1) and up (2), calculated by the caller from the picture,
+// slice and tile boundaries. The last output is readable only on success.
+pub func cabac_reader.read_sao!(src: roslice base.u8, contexts: base.u32,
+        enabled: base.u32, neighbors: base.u32, bit_depth_luma: base.u32,
+        bit_depth_chroma: base.u32) base.status {
+    var ready: base.u32[..= 1]
+    var result: base.u32[..= 255]
+    var component: base.u32[..= 3]
+    var plane: base.u32[..= 2]
+    var io_depth: base.u32[..= 10]
+    var luma_depth: base.u32[..= 10]
+    var chroma_depth: base.u32[..= 10]
+    var enabled_mask: base.u32
+    var kind: base.u32[..= 2]
+    var category: base.u32[..= 4]
+    var magnitude_limit: base.u32[..= 31]
+    var magnitude: array[4] base.u32[..= 31]
+    var sign: base.u32[..= 1]
+    var pos: base.u32[..= 31]
+    ready = this.ready!(src: args.src)
+    if (ready == 0) or (args.contexts > 16383) or
+            (args.enabled > 3) or (args.neighbors > 3) or
+            (args.bit_depth_luma < 8) or (args.bit_depth_luma > 16) or
+            (args.bit_depth_chroma < 8) or (args.bit_depth_chroma > 16) {
+        this.bits.bad = true
+        return "#invalid hevc nal or rbsp"
+    }
+    luma_depth = args.bit_depth_luma.min(no_more_than: 10)
+    chroma_depth = args.bit_depth_chroma.min(no_more_than: 10)
+    this.sao_probability = args.contexts
+    this.sao_merge = 0
+    while component < 3 {
+        plane = component
+        this.sao_plane[plane].kind = 0
+        this.sao_plane[plane].position = 0
+        category = 0
+        while category < 4 {
+            this.sao_plane[plane].signed_offsets[category] = 0
+            category += 1
+        }
+        component = plane + 1
+    }
+    if args.enabled == 0 {
+        return ok
+    }
+
+    if (args.neighbors & 1) <> 0 {
+        result = this.decision!(src: args.src, context: this.sao_probability & 127)
+        this.sao_probability = (this.sao_probability & 16256) | (result >> 1)
+        if (result & 1) <> 0 {
+            this.sao_merge = 1
+            return ok
+        }
+    }
+    if (args.neighbors & 2) <> 0 {
+        result = this.decision!(src: args.src, context: this.sao_probability & 127)
+        this.sao_probability = (this.sao_probability & 16256) | (result >> 1)
+        if (result & 1) <> 0 {
+            this.sao_merge = 2
+            return ok
+        }
+    }
+
+    component = 0
+    while (component < 3) and (not this.bits.bad) {
+        plane = component
+        enabled_mask = 1
+        io_depth = luma_depth
+        if component > 0 {
+            enabled_mask = 2
+            io_depth = chroma_depth
+        }
+        if (args.enabled & enabled_mask) <> 0 {
+            if component == 2 {
+                kind = this.sao_plane[1].kind
+            } else {
+                result = this.decision!(src: args.src, context: this.sao_probability >> 7)
+                this.sao_probability = (this.sao_probability & 127) | ((result >> 1) << 7)
+                kind = 0
+                if (result & 1) <> 0 {
+                    sign = this.bypass!(src: args.src)
+                    kind = 1 + sign
+                }
+            }
+            this.sao_plane[plane].kind = kind
+            if kind <> 0 {
+                magnitude_limit = (((1 as base.u32) << ((io_depth ~sat- 5) & 7)) - 1) & 31
+                category = 0
+                while category < 4 {
+                    magnitude[category] = this.sao_unary!(src: args.src, limit: magnitude_limit)
+                    category += 1
+                }
+                category = 0
+                while category < 4 {
+                    sign = 0
+                    if kind == 1 {
+                        if magnitude[category] <> 0 {
+                            sign = this.bypass!(src: args.src)
+                        }
+                    } else if category >= 2 {
+                        sign = 1
+                    }
+                    if sign <> 0 {
+                        this.sao_plane[plane].signed_offsets[category] = -(magnitude[category] as base.i32)
+                    } else {
+                        this.sao_plane[plane].signed_offsets[category] = magnitude[category] as base.i32
+                    }
+                    category += 1
+                }
+                if kind == 1 {
+                    pos = this.sao_bypass_bits!(src: args.src, width: 5)
+                } else if component == 2 {
+                    pos = this.sao_plane[1].position
+                } else {
+                    pos = this.sao_bypass_bits!(src: args.src, width: 2)
+                }
+                this.sao_plane[plane].position = pos
+            }
+        }
+        component = plane + 1
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+pri func cabac_reader.sao_unary!(src: roslice base.u8, limit: base.u32[..= 31]) base.u32[..= 31] {
+    var n: base.u32[..= 31]
+    var bit: base.u32[..= 1]
+    while (n < args.limit) and (n < 31) {
+        bit = this.bypass!(src: args.src)
+        if bit == 0 {
+            return n
+        }
+        n += 1
+    }
+    return n
+}
+
+pri func cabac_reader.sao_bypass_bits!(src: roslice base.u8, width: base.u32[..= 5]) base.u32[..= 31] {
+    var n: base.u32[..= 5]
+    var bit: base.u32[..= 1]
+    var value: base.u32[..= 31]
+    while (n < args.width) and (n < 5) {
+        bit = this.bypass!(src: args.src)
+        value = ((value << 1) | bit) & 31
+        n += 1
+    }
+    return value
+}
+
+pub func cabac_reader.sao_contexts() base.u32[..= 16383] {
+    return this.sao_probability
+}
+
+// Merge direction is 0 for explicit values, 1 for left and 2 for up.
+// For a merge, copy the CTU parameters from the named available neighbor.
+pub func cabac_reader.sao_merge_direction() base.u32[..= 2] {
+    return this.sao_merge
+}
+
+// Component 0 is Y, 1 Cb and 2 Cr. Types are 0 off, 1 band and 2 edge.
+pub func cabac_reader.sao_kind(component: base.u32) base.u32[..= 2] {
+    if args.component >= 3 {
+        return 0
+    }
+    return this.sao_plane[args.component].kind
+}
+
+// Band position for type 1, edge class for type 2.
+pub func cabac_reader.sao_position(component: base.u32) base.u32[..= 31] {
+    if args.component >= 3 {
+        return 0
+    }
+    return this.sao_plane[args.component].position
+}
+
+// The signed offsets are before any scaling signaled by a PPS extension.
+pub func cabac_reader.sao_offset(component: base.u32, category: base.u32) base.i32 {
+    if (args.component >= 3) or (args.category >= 4) {
+        return 0
+    }
+    return this.sao_plane[args.component].signed_offsets[args.category]
+}

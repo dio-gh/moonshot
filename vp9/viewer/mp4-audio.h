@@ -6,6 +6,12 @@
 // Recognize ftyp or a QuickTime reference movie prefix without seeking away.
 bool mp4_audio_detect(FILE* source);
 
+// Viewer-only policy, set before starting workers. Decoders and probes
+// default to strict handling. Reset the warning when changing media.
+extern bool mp4_audio_recover_zeros;
+void mp4_audio_reset_missing(void);
+bool mp4_audio_has_missing(void);
+
 // Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
 void mp4_audio_choices(FILE* source, struct audio_choices* choices);
 enum audio_decode_result mp4_play_native_track_from(

@@ -1,7 +1,7 @@
 #ifndef MOONSHOT_VIEWER_SELECT_H
 #define MOONSHOT_VIEWER_SELECT_H
 
-// The combined viewer's Matroska video track selection, including H.264.
+// The combined viewer's Matroska video track selection, including AVC and HEVC.
 // Implemented by vp9extract.c when built with WUFFS_VP9_VIEWER,
 // WUFFS_VIEWER_AV1 and WUFFS_VIEWER_AVC.
 #include "../vp9/viewer/vp9play.h"
@@ -10,6 +10,7 @@ enum viewer_video_codec {
   VIEWER_VIDEO_VP9,
   VIEWER_VIDEO_AV1,
   VIEWER_VIDEO_AVC,
+  VIEWER_VIDEO_HEVC,
 };
 
 struct viewer_video_choice {
@@ -17,7 +18,7 @@ struct viewer_video_choice {
   uint64_t track;  // Matroska TrackNumber.
 };
 
-// viewer_detect_codec with V_MPEG4/ISO/AVC among the candidates: enabled
+// viewer_detect_codec with AVC and HEVC among the candidates: enabled
 // video tracks with a supported codec and clear packaging, where the first
 // default track wins, else the first. Reads only the preamble through the
 // first Cluster header and restores the file position. Matroska input only:

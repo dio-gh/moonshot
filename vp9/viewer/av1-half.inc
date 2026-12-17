@@ -116,6 +116,17 @@ static AVX2 void half_avx2(uint32_t* out, const struct source* s, unsigned end) 
 
 #endif
 
+static void half_rows(uint32_t* out, const struct source* s, unsigned x) {
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+  if (x) half_avx2(out, s, x);
+#endif
+  if (x != s->cw) half_scalar(out, s, x);
+}
+
+#ifdef AV1_PIXELS_POOL
+static bool half_parallel(uint32_t* out, const struct source* s, unsigned avx2_end);
+#endif
+
 static bool half_convert(struct bitmap* out, const struct vp9_play_frame* f,
                          unsigned w, unsigned h) {
   if (!allocate_bitmap(out, (size_t)w * h)) return false;
@@ -131,10 +142,12 @@ static bool half_convert(struct bitmap* out, const struct vp9_play_frame* f,
   // Wide full-range requires the scalar 1023/4095 denominator.
   if (!s.max_full && w >= 8 && IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
     x = w & ~7u;
-    half_avx2(out->pixels, &s, x);
   }
 #endif
-  if (x != w) half_scalar(out->pixels, &s, x);
+#ifdef AV1_PIXELS_POOL
+  if (!half_parallel(out->pixels, &s, x))
+#endif
+    half_rows(out->pixels, &s, x);
   out->width = w;
   out->height = h;
   return true;

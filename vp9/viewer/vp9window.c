@@ -196,6 +196,7 @@ struct playback {
   bool no_video;
   const char* error;
   const char* video_warning;
+  bool missing_video;
   unsigned first;
   unsigned ready;
   unsigned slots;
@@ -583,6 +584,7 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     job->restart_pending = false;
   }
   if (publish) {
+    if (frame->missing) play->missing_video = true;
     if (job->publish_plan) {
       // The scan either sees this complete plan or sees that the active
       // request hasn't published yet. Never expose a mutable decoder slot.
@@ -1357,6 +1359,25 @@ static void poll_display_feedback(struct playback* play) {
       uint32_t delay = stats.present_refresh - predicted;
       play->display_submissions[slot].present_id = 0;
       if (stats.present_refresh == stats.sync_refresh) {
+        // A previous estimate can reserve the next slot even after
+        // this picture reached the screen one vblank earlier.
+        if (play->dxgi_refresh_used && play->submitted_chain == stats.swap_chain_generation &&
+            vp9_slot_confirmed_early(play->display_rate, play->last_dxgi_slot,
+                play->submitted_present, stats.present_id,
+                stats.sync_qpc / play->counter_frequency, stats.present_refresh)) {
+          play->dxgi_refresh_used = false;
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+          // The last pre-roll still reached the screen on the immediately
+          // following refresh. The next picture can no longer be behind it.
+          // A second observation would arrive after motion has started.
+          if (play->audio_origin && !play->heard_audio && !play->visible.index &&
+              !play->visible.cycle && !play->paused && !play->held_playback && !depth &&
+              stats.present_refresh == predicted && play->display_queue_delay == 1) {
+            play->display_queue_delay = 0;
+            play->matching_delay_samples = 0;
+          }
+#endif
+        }
         // A 30 fps source can normally display on every other refresh. Only
         // re-anchor if consecutive submissions targeted adjacent refreshes.
         if (play->last_observed_present && stats.present_id - play->last_observed_present == 1 &&
@@ -1649,6 +1670,7 @@ static const wchar_t* codec_label(const struct bitmap* bitmap) {
   return L"AV1 (experimental)";
 #else
   if (!bitmap->pixels) return L"WebM";
+  if (bitmap->av1.i420 && bitmap->av1.codec == VP9_PLAY_CODEC_HEVC) return L"HEVC";
   if (bitmap->av1.i420 && bitmap->av1.codec == VP9_PLAY_CODEC_H264) return L"H.264";
   return bitmap->av1.i420 ? L"AV1" : L"VP9";
 #endif
@@ -1755,15 +1777,8 @@ static RECT aspect_fit(int width, int height, uint32_t rw, uint32_t rh) {
   if (width <= 0 || height <= 0 || !rw || !rh) {
     return rect;
   }
-  int fit_width = width;
-  int fit_height = height;
-  if ((uint64_t)width * rh > (uint64_t)height * rw) {
-    fit_width = (int)(((uint64_t)height * rw) / rh);
-  } else {
-    fit_height = (int)(((uint64_t)width * rh) / rw);
-  }
-  if (!fit_width) fit_width = 1;
-  if (!fit_height) fit_height = 1;
+  int fit_width, fit_height;
+  vp9_fit_viewport(width, height, rw, rh, &fit_width, &fit_height);
   rect.left = (width - fit_width) / 2;
   rect.top = (height - fit_height) / 2;
   rect.right = rect.left + fit_width;
@@ -1966,11 +1981,15 @@ static void replace_audio_session(struct playback* play, int64_t pts, bool seek,
   play->audio_handoff = false;
   play->audio_seek = false;
   play->audio_loop_frames = 0;
-  play->resync_after_clock_change = play->audio != NULL;
+  // An ordinary seek restarts audio at the picture already on screen.
+  // Its first successor is still current even if the old composition
+  // depth would admit another. A scheduled handoff keeps a running clock.
+  play->resync_after_clock_change = play->audio && (!seek || scheduled);
   // A new audio clock: choose the start phase again. The integral, the rate
   // difference between the audio device and the display, still holds.
   play->refresh_lock.samples = 0;
   play->refresh_lock.aligned = false;
+  play->refresh_lock.offset_ns = 0;
   if (!play->audio) {
     play->audio_note = "Audio could not start. Continuing with video.";
   } else {
@@ -2175,7 +2194,8 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
   const struct sub_track* track = choice >= 0 ? sub_index_track(play->subs, (uint32_t)choice) : NULL;
   // Use the decoded picture, never a scaled preview or HDR overlay. Do
   // not infer non-square pixels from a rounded window size during resize.
-  const bool anamorphic = frame->render_width && frame->render_height &&
+  const bool anamorphic = !(frame->av1.i420 && frame->av1.missing) &&
+      frame->render_width && frame->render_height &&
       (uint64_t)frame->width * frame->render_height != (uint64_t)frame->height * frame->render_width;
   bool drawn = track && sub_renderer_draw_video(play->sub_renderer, canvas, box, track, pts,
       anamorphic ? frame->width : 0, anamorphic ? frame->height : 0) > 0;
@@ -2254,6 +2274,10 @@ static bool media_open(struct playback* play, const wchar_t* path) {
 #endif
   play->fractional_cadence = 0;
   play->video_timing = (struct vp9_video_timing){0};
+  play->missing_video = false;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  mp4_audio_reset_missing();
+#endif
   InterlockedIncrement(&play->media_generation);
   reset_decoder_locked(play, 0, false);
   LeaveCriticalSection(&play->mutex);
@@ -2583,8 +2607,15 @@ static void advance_held_playback(struct playback* play, double now, bool can_pr
   if (play->preview) {
     struct audio_preview_clock clock = audio_preview_clock(play->preview);
     if (clock.state == AUDIO_WAITING) {
-      play->resync_after_clock_change |= play->held_clock_set;
-      return;
+      if (!clock.start_qpc_100ns) {
+        play->resync_after_clock_change |= play->held_clock_set;
+        return;
+      }
+      // The endpoint is already running. A composed flip may need to
+      // leave before its matching sample reaches the speaker queue.
+      play->held_rate = clock.stream_rate;
+      play->start_time = (double)clock.start_qpc_100ns / 1e7;
+      play->held_clock_set = true;
     }
     if (clock.state == AUDIO_CLOCK || clock.state == AUDIO_DRAINED) {
       if (clock.state == AUDIO_CLOCK) play->held_rate = clock.stream_rate;
@@ -2599,7 +2630,12 @@ static void advance_held_playback(struct playback* play, double now, bool can_pr
     play->start_time = now;
     play->held_clock_set = true;
   }
-  if (!clock_was_set) title_update(play);
+  if (!clock_was_set) {
+    // The preview clock just started at the held picture. A change of
+    // display depth while paused belongs to the previous clock.
+    play->resync_after_clock_change = false;
+    title_update(play);
+  }
   if (!can_present) return;
   struct refresh_deadline deadline = display_deadline(play, now, queued);
   bool resync = play->resync_after_clock_change && deadline.valid;
@@ -3265,6 +3301,25 @@ static void route_handoff_step(struct playback* play, double now, const struct v
 #include "avsync.inc"
 #include "video-catchup.inc"
 
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+// The endpoint primes with silence after display preroll. If the composed
+// queue drains here, the first moving flip can switch to independent mode
+// one refresh ahead of our estimate. Keep sampling the actual pipeline
+// with the still picture until the first media deadline. A due picture
+// always gets first refusal, and each repeat consumes a real display slot.
+static bool bridge_audio_preroll(struct playback* play, double now,
+                                 struct refresh_deadline deadline) {
+  if (!deadline.valid || !play->display_queue_delay || !play->audio_origin ||
+      play->heard_audio || !play->visible.pixels || play->visible.index ||
+      play->visible.cycle || play->first_picture_pending || play->paused ||
+      play->ended || play->uncapped || play->resume_wait || play->route_handoff ||
+      !vp9_renderer_is_d3d12(play->renderer) ||
+      !display_slot_available(play, now, 0, deadline)) return false;
+  used_display_slot(play, now, deadline);
+  return true;
+}
+#endif
+
 static void advance(struct playback* play) {
   double now = now_seconds(play);
   bool redraw = false;
@@ -3712,6 +3767,8 @@ static void advance(struct playback* play) {
     }
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+  if (!presented && can_present && (waiting_for_audio || scheduled_origin > 0) &&
+      bridge_audio_preroll(play, now, deadline)) redraw = true;
   bool audio_osd_changed = update_audio_osd(play,
       !play->visible.pixels && (play->audio_only || (no_video && have_audio_extent)),
       have_audio_extent, first_audio_pts, last_audio_pts, audio_clock, audio_drained);
@@ -3906,6 +3963,7 @@ static void paint(struct playback* play) {
   play->painted_error = error;
   LeaveCriticalSection(&play->mutex);
 
+  bool missing = frame->pixels && frame->av1.i420 && frame->av1.missing;
   if (play->info && frame->pixels) {
     wchar_t count[48] = L"…";
     if (complete) {
@@ -3923,6 +3981,10 @@ static void paint(struct playback* play) {
         codec_label(frame), number, count, (double)frame->timestamp_ns / 1e9,
         frame->width, frame->height, frame->render_width, frame->render_height,
         play->frame_ms, play->fps);
+    if (missing) {
+      swprintf(info, sizeof info / sizeof *info, L"HEVC  |  Missing frame %ls / %ls  |  PTS %.3f s",
+               number, count, (double)frame->timestamp_ns / 1e9);
+    }
     RECT text = {margin, margin, area.right - margin, area.bottom - margin};
     DrawTextW(canvas, info, -1, &text, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
   }
@@ -3938,12 +4000,14 @@ static void paint(struct playback* play) {
   }
 #endif
 
-  if (error || !frame->pixels) {
+  if (error || missing || !frame->pixels) {
     wchar_t diagnostic[256];
     const wchar_t* text;
     if (error) {
       text = MultiByteToWideChar(CP_UTF8, 0, error, -1, diagnostic,
           sizeof(diagnostic) / sizeof(*diagnostic)) ? diagnostic : L"Playback failed. Press D for diagnostics.";
+    } else if (missing) {
+      text = L"Missing video data. Press D for diagnostics.";
     } else if (!play->path[0]) {
       text = L"Press O to open a media file";
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
@@ -3972,7 +4036,7 @@ static void paint(struct playback* play) {
 #endif
   if (old_font) SelectObject(canvas, old_font);
   // A clean HDR frame can skip reading every pixel of the overlay DIB.
-  if (!subtitles_drawn && !play->notice && !play->info && !error && frame->pixels
+  if (!subtitles_drawn && !play->notice && !play->info && !error && !missing && frame->pixels
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
       && !play->audio_note
 #endif
@@ -4044,6 +4108,7 @@ static void diagnostics(struct playback* play, bool show) {
   wchar_t track[160] = L"Not indexed yet";
   EnterCriticalSection(&play->mutex);
   const char* problem = play->error ? play->error : play->video_warning;
+  if (!problem && play->missing_video) problem = "Missing HEVC samples. Video resumes at the next intact IDR.";
 #ifdef WUFFS_VIEWER_AV1
   char described[160];
   if (play->index && video_index_describe(play->index, described, sizeof described)) {
@@ -4058,6 +4123,9 @@ static void diagnostics(struct playback* play, bool show) {
   const char* audio_status = play->routed_audio == AUDIO_ROUTE_MUTED ? "Windows muted the playback endpoint." :
                              play->routed_audio == AUDIO_ROUTE_ABSENT ? "The default playback endpoint is unavailable." :
                              play->audio_note;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (!audio_status && mp4_audio_has_missing()) audio_status = "Missing AAC samples replaced with silence.";
+#endif
   describe_status(audio, sizeof(audio) / sizeof(*audio), audio_status);
   struct audio_metrics metrics;
   if (play->audio && audio_output_metrics(play->audio, &metrics)) {
@@ -4137,6 +4205,10 @@ static void open_dialog(struct playback* play) {
 
 static void export_png(struct playback* play) {
   if (!play->visible.pixels || play->pending_step) return;
+  if (play->visible.av1.i420 && play->visible.av1.missing) {
+    notice(play, L"Cannot save a missing video frame");
+    return;
+  }
   bool resume = !play->paused;
   if (resume) pause_playback(play, true);
   wchar_t file[MAX_MEDIA_PATH];
@@ -4701,6 +4773,10 @@ int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
   play.diagnose = diagnose;
 #ifdef WUFFS_VIEWER_AVC
   enable_nonref_skipping();
+  avc_play_recover_zeros = true;
+#endif
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  mp4_audio_recover_zeros = true;
 #endif
   InitializeConditionVariable(&play.changed);
   play.stop = CreateEventW(NULL, TRUE, FALSE, NULL);

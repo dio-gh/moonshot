@@ -1,0 +1,74 @@
+#ifndef MOONSHOT_HEVC_HOST_H
+#define MOONSHOT_HEVC_HOST_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct hevc_host hevc_host;
+
+// All three component buffers belong to the same storage allocation.
+// For uniform 8-bit output the visible planes are tightly packed Y Cb Cr,
+// in that order. Wider samples use two-byte little-endian cells and may
+// include padding or cropping. Monochrome has neutral 4:2:0 display chroma.
+typedef struct {
+  const uint8_t* plane[3];  // Visible luma, Cb and Cr. 8-bit or LE16.
+  size_t stride[3];         // Byte offsets to the same column next row.
+  unsigned width, height;   // Luma after conformance cropping.
+  unsigned bit_depth, chroma_bit_depth, chroma_format;
+  unsigned matrix, primaries, transfer, sar_width, sar_height;
+  bool full_range, range_present;
+  bool idr, irap;
+  bool tainted;
+  int64_t pts, poc;
+  uint64_t tag;
+  unsigned handle;
+  int64_t decode_ns, submit_ns;
+} hevc_picture;
+
+typedef struct {
+  unsigned width, height;
+  unsigned profile, level;
+  bool full_range, range_present;
+  unsigned matrix, primaries, transfer, sar_width, sar_height;
+  unsigned bit_depth, chroma_bit_depth, chroma_format;
+} hevc_sps_info;
+
+// An ignored, non-base layer reports type 63 and first_slice false.
+const char* hevc_probe_nal(const uint8_t* nal, size_t size, unsigned* type, bool* first_slice);
+const char* hevc_probe_sps(const uint8_t* nal, size_t size, hevc_sps_info* info);
+
+// Invoke the host from one controlling thread. This limits the internal
+// decoder concurrency to 1..64 workers. A zero requests serial execution.
+// Errors in an in-flight picture can surface on a later unit or at drain.
+// Always drain after the last unit and continue polling until the queue is
+// empty. On error reset or destroy before feeding a new sequence.
+hevc_host* hevc_host_create(unsigned threads, unsigned extra_outputs);
+void hevc_host_free(hevc_host* host);
+typedef void (*hevc_sei_hook)(void* context, const uint8_t* rbsp, size_t size);
+void hevc_host_set_sei_hook(hevc_host* host, hevc_sei_hook hook, void* context);
+// Parameter sets may be supplied outside of access units. Each call borrows
+// one escaped NAL including the two header bytes, with no framing.
+const char* hevc_host_begin_unit(hevc_host* host, int64_t pts, uint64_t tag);
+const char* hevc_host_nal(hevc_host* host, const uint8_t* nal, size_t size);
+const char* hevc_host_end_unit(hevc_host* host);
+char hevc_host_unit_type(const hevc_host* host);  // K IRAP, I, P, B, or 0
+bool hevc_host_unit_hidden(const hevc_host* host);
+// Optional low-latency end of stream. Seal the input, then poll outputs
+// until false. Each poll waits for just the next display-order picture.
+// Always call drain to detect any late errors including hidden pictures.
+const char* hevc_host_finish_input(hevc_host* host);
+// Alternatively drain immediately after the final access unit, then poll
+// outputs. On success all pictures, including hidden ones, are complete.
+const char* hevc_host_drain(hevc_host* host);
+// Poll outputs after each access unit until this returns false. The
+// asynchronous pipeline can defer a ready picture to the next unit to
+// maintain decoder occupancy. Drain then poll until false at end of input.
+// Pictures remain valid until released. Reset invalidates all pictures,
+// discards the DPB and retains parameter sets.
+bool hevc_host_output(hevc_host* host, hevc_picture* picture);
+bool hevc_host_output_pending(hevc_host* host);
+void hevc_host_release(hevc_host* host, const hevc_picture* picture);
+void hevc_host_reset(hevc_host* host);
+
+#endif

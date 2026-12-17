@@ -1,0 +1,428 @@
+// ITU-T H.265 (V11), 8.7.3.2 and Table 8-13.
+pub struct sao_filter?(chosen: base.bool,) + (
+    output: array[4096] base.u16,
+)
+
+// src is a tightly packed CTB with one unfiltered sample of padding on all
+// four sides. dst and allow are tightly packed CTB-sized arrays. The caller
+// marks samples whose PCM, transform bypass, slice, tile and picture bounds
+// permit filtering with nonzero allow bytes. In particular it must clear
+// allow wherever an edge direction uses an unavailable neighbor.
+//
+// The four offsets are signed bytes in category order. Main and Main10
+// use unscaled offsets. For 11 or 12 bits the caller applies the PPS
+// offset shift where enabled. The little-endian 16-bit cells hold unpacked
+// 8 to 12-bit samples. src and dst may overlap because publication follows
+// filtering.
+pub func sao_filter.apply!(src: roslice base.u8, dst: slice base.u8,
+        allow: roslice base.u8, offsets: roslice base.u8, width: base.u32,
+        height: base.u32, bit_depth: base.u32, kind: base.u32,
+        position: base.u32) base.status {
+    var status: base.status
+    status = this.apply_pitched!(src: args.src, dst: args.dst, allow: args.allow,
+            offsets: args.offsets, width: args.width, height: args.height,
+            bit_depth: args.bit_depth, kind: args.kind, position: args.position,
+            pitch: args.width, direct_band: false)
+    return status
+}
+
+pri func sao_filter.apply_pitched!(src: roslice base.u8, dst: slice base.u8,
+        allow: roslice base.u8, offsets: roslice base.u8, width: base.u32,
+        height: base.u32, bit_depth: base.u32, kind: base.u32,
+        position: base.u32, pitch: base.u32, direct_band: base.bool) base.status {
+    var pitch: base.u64[..= 0x80000]
+    var width: base.u32[..= 64]
+    var height: base.u32[..= 64]
+    var stride: base.u32[..= 66]
+    var bit_depth: base.u32[..= 12]
+    var count: base.u32[..= 4096]
+    var max_value: base.u32[..= 4095]
+    var band_shift: base.u32[..= 7]
+    var delta: base.u32[..= 67]
+    var row: base.u32[..= 64]
+    var col: base.u32[..= 64]
+    var index: base.u64
+    var out_high: base.u64
+    var result: base.u16
+    var out_position: base.u64
+    var center: base.u64
+    var before: base.u64
+    var after: base.u64
+    var sample: base.u16
+    var left: base.u16
+    var right: base.u16
+    var category: base.u32[..= 4]
+    var offset_index: base.u64
+    var band: base.u32
+    var offset: base.i32[-128 ..= 127]
+    var encoded: base.u8
+    var changed: base.i32
+    var clamped: base.u32
+    if (args.width == 0) or (args.width > 64) or
+            (args.height == 0) or (args.height > 64) or
+            (args.bit_depth < 8) or (args.bit_depth > 12) or
+            (args.kind > 2) or (args.position > 31) or
+            ((args.kind == 2) and (args.position > 3)) or
+            (args.offsets.length() < 4) {
+        return base."#bad argument"
+    }
+    width = args.width
+    height = args.height
+    bit_depth = args.bit_depth
+    if (args.pitch < width) or (args.pitch > 0x80000) {
+        return base."#bad argument"
+    }
+    pitch = args.pitch as base.u64
+    stride = width + 2
+    count = width * height
+    if (args.src.length() < ((2 * stride * (height + 2)) as base.u64)) or
+            (args.dst.length() < (2 * ((((height ~sat- 1) as base.u64) * pitch) + (width as base.u64)))) or
+            (args.allow.length() < (count as base.u64)) {
+        return base."#bad argument"
+    }
+    band_shift = bit_depth ~sat- 5
+    max_value = (((1 as base.u32) << (band_shift + 5)) - 1) & 4095
+    delta = stride - 1
+    if args.position == 0 {
+        delta = 1
+    } else if args.position == 1 {
+        delta = stride
+    } else if args.position == 2 {
+        delta = stride + 1
+    }
+    while row < height {
+        col = 0
+        while col < width {
+            index = ((row * width) + col) as base.u64
+            center = (2 * (((row + 1) * stride) + col + 1)) as base.u64
+            if (index >= (count as base.u64)) or (index >= 4096) or
+                    (index >= args.allow.length()) {
+                return base."#bad argument"
+            }
+            if args.direct_band and (args.kind == 1) {
+                out_position = 2 * (((row as base.u64) * pitch) + (col as base.u64))
+                sample = this.read_word(src: args.dst, offset: out_position)
+            } else {
+                sample = this.read_word(src: args.src, offset: center)
+            }
+            if (sample as base.u32) > max_value {
+                return base."#bad argument"
+            }
+            this.output[index] = sample
+            if (args.allow[index] <> 0) and (args.kind <> 0) {
+                category = 4
+                if args.kind == 1 {
+                    band = (((sample as base.u32) >> band_shift) ~mod- args.position) & 31
+                    if band < 4 {
+                        category = band
+                    }
+                } else {
+                    before = center ~sat- ((2 * delta) as base.u64)
+                    after = center + ((2 * delta) as base.u64)
+                    left = this.read_word(src: args.src, offset: before)
+                    right = this.read_word(src: args.src, offset: after)
+                    if ((left as base.u32) > max_value) or ((right as base.u32) > max_value) {
+                        return base."#bad argument"
+                    }
+                    category = this.edge_category(sample: sample, a: left, b: right)
+                }
+                if category < 4 {
+                    offset_index = category as base.u64
+                    if offset_index >= args.offsets.length() {
+                        return base."#bad argument"
+                    }
+                    encoded = args.offsets[offset_index]
+                    offset = (encoded & 127) as base.i32
+                    if (encoded & 128) <> 0 {
+                        offset -= (128 as base.i32)
+                    }
+                    changed = (sample as base.i32) + offset
+                    clamped = 0
+                    if changed > -1 {
+                        clamped = changed as base.u32
+                        clamped = clamped.min(no_more_than: max_value)
+                    }
+                    this.output[index] = (clamped & 4095) as base.u16
+                }
+            }
+            if col >= 64 {
+                return base."#bad argument"
+            }
+            col += 1
+        }
+        if row >= 64 {
+            return base."#bad argument"
+        }
+        row += 1
+    }
+    index = 0
+    row = 0
+    col = 0
+    while (index < (count as base.u64)) and (index < 4096) {
+        out_position = 2 * (((row as base.u64) * pitch) + (col as base.u64))
+        out_high = out_position + 1
+        if (out_position >= args.dst.length()) or (out_high >= args.dst.length()) {
+            return base."#bad argument"
+        }
+        result = this.output[index]
+        args.dst[out_position] = (result & 255) as base.u8
+        args.dst[out_high] = (result >> 8) as base.u8
+        index += 1
+        if col >= 64 {
+            return base."#bad argument"
+        }
+        col += 1
+        if col == width {
+            col = 0
+            if row >= 64 {
+                return base."#bad argument"
+            }
+            row += 1
+        }
+    }
+    return ok
+}
+
+pri func sao_filter.edge_category(sample: base.u16, a: base.u16, b: base.u16) base.u32[..= 4] {
+    var sign_a: base.u32[..= 2]
+    var sign_b: base.u32[..= 2]
+    var sign_sum: base.u32[..= 4]
+    sign_a = 1
+    sign_b = 1
+    if args.sample > args.a {
+        sign_a = 2
+    } else if args.sample < args.a {
+        sign_a = 0
+    }
+    if args.sample > args.b {
+        sign_b = 2
+    } else if args.sample < args.b {
+        sign_b = 0
+    }
+    sign_sum = sign_a + sign_b
+    if sign_sum == 2 {
+        return 4
+    }
+    if sign_sum > 2 {
+        return sign_sum - 1
+    }
+    return sign_sum
+}
+
+pri func sao_filter.read_word(src: roslice base.u8, offset: base.u64) base.u16 {
+    var high: base.u64
+    high = args.offset ~sat+ 1
+    if (args.offset >= args.src.length()) or (high >= args.src.length()) {
+        return 65535
+    }
+    return (args.src[args.offset] as base.u16) | ((args.src[high] as base.u16) << 8)
+}
+
+// Write directly to rows of the reconstructed plane, at pitch samples per
+// row. For band offsets dst is also the input. For edge offsets the host
+// supplies a disjoint, padded src snapshot. All inputs are reconstructed,
+// clipped sample cells. apply! retains tightly packed, overlapping support.
+pub func sao_filter.stream!(src: roslice base.u8, dst: slice base.u8,
+        allow: roslice base.u8, offsets: roslice base.u8, width: base.u32,
+        height: base.u32, bit_depth: base.u32, kind: base.u32,
+        position: base.u32, pitch: base.u32) base.status {
+    var status: base.status
+    if not this.chosen {
+        choose stream_blocks = [stream_x86_sse42]
+        this.chosen = true
+    }
+    if ((args.width & 7) <> 0) or (args.kind == 0) {
+        status = this.apply_pitched!(src: args.src, dst: args.dst, allow: args.allow,
+            offsets: args.offsets, width: args.width, height: args.height,
+            bit_depth: args.bit_depth, kind: args.kind, position: args.position,
+            pitch: args.pitch, direct_band: true)
+        return status
+    }
+    status = this.stream_blocks!(src: args.src, dst: args.dst, allow: args.allow,
+            offsets: args.offsets, width: args.width, height: args.height,
+            bit_depth: args.bit_depth, kind: args.kind, position: args.position,
+            pitch: args.pitch)
+    return status
+}
+
+pri func sao_filter.stream_blocks!(src: roslice base.u8, dst: slice base.u8,
+        allow: roslice base.u8, offsets: roslice base.u8, width: base.u32,
+        height: base.u32, bit_depth: base.u32, kind: base.u32,
+        position: base.u32, pitch: base.u32) base.status,
+        choosy,
+{
+    var status: base.status
+    status = this.apply_pitched!(src: args.src, dst: args.dst, allow: args.allow,
+            offsets: args.offsets, width: args.width, height: args.height,
+            bit_depth: args.bit_depth, kind: args.kind, position: args.position,
+            pitch: args.pitch, direct_band: true)
+    return status
+}
+
+// H.265 equations 8-411 to 8-415. Store signed offsets in 16-bit cells
+// indexed directly by edgeIdx before remapping, or by clipped band number.
+// Each shuffle selects the two bytes of a single lookup cell.
+pri func sao_filter.expand_offset(b: base.u8) base.u16 {
+    if args.b < 128 {
+        return args.b as base.u16
+    }
+    return 0xFF00 | (args.b as base.u16)
+}
+
+pri func sao_filter.stream_x86_sse42!(src: roslice base.u8, dst: slice base.u8,
+        allow: roslice base.u8, offsets: roslice base.u8, width: base.u32,
+        height: base.u32, bit_depth: base.u32, kind: base.u32,
+        position: base.u32, pitch: base.u32) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var util: base.x86_sse42_utility
+    var width: base.u32[..= 64]
+    var height: base.u32[..= 64]
+    var depth: base.u32[..= 12]
+    var stride: base.u32[..= 66]
+    var delta: base.u32[..= 67]
+    var row: base.u32[..= 64]
+    var col: base.u32[..= 64]
+    var center: base.u64[..= 8700]
+    var prev: base.u64
+    var next: base.u64
+    var mask: base.u64[..= 4096]
+    var pitch: base.u64[..= 0x80000]
+    var idx: base.u64
+    var cells: roslice base.u8
+    var out: slice base.u8
+    var flags: roslice base.u8
+    var a: base.u16
+    var b: base.u16
+    var c: base.u16
+    var d: base.u16
+    var offset: base.x86_m128i
+    var zero: base.x86_m128i
+    var plus: base.x86_m128i
+    var minus: base.x86_m128i
+    var two: base.x86_m128i
+    var four: base.x86_m128i
+    var top: base.x86_m128i
+    var band: base.x86_m128i
+    var origin: base.x86_m128i
+    var lookup: base.x86_m128i
+    var mid: base.x86_m128i
+    var fwd: base.x86_m128i
+    var back: base.x86_m128i
+    var cat: base.x86_m128i
+    var keys: base.x86_m128i
+    var keep: base.x86_m128i
+    var result: base.x86_m128i
+    var unit: base.x86_m128i
+    if (args.width == 0) or (args.width > 64) or ((args.width & 7) <> 0) or
+            (args.height == 0) or (args.height > 64) or
+            (args.bit_depth < 8) or (args.bit_depth > 12) or
+            (args.kind == 0) or (args.kind > 2) or (args.position > 31) or
+            ((args.kind == 2) and (args.position > 3)) or
+            (args.offsets.length() < 4) {
+        return base."#bad argument"
+    }
+    width = args.width
+    height = args.height
+    depth = args.bit_depth
+    if (args.pitch < width) or (args.pitch > 0x80000) {
+        return base."#bad argument"
+    }
+    pitch = args.pitch as base.u64
+    stride = width + 2
+    if (args.src.length() < ((2 * stride * (height + 2)) as base.u64)) or
+            (args.dst.length() < (2 * ((((height ~sat- 1) as base.u64) * pitch) + (width as base.u64)))) or
+            (args.allow.length() < ((width * height) as base.u64)) {
+        return base."#bad argument"
+    }
+    a = this.expand_offset(b: args.offsets[0])
+    b = this.expand_offset(b: args.offsets[1])
+    c = this.expand_offset(b: args.offsets[2])
+    d = this.expand_offset(b: args.offsets[3])
+    zero = util.make_m128i_zeroes()
+    plus = util.make_m128i_repeat_u16(a: 1)
+    minus = util.make_m128i_repeat_u16(a: 65535)
+    two = util.make_m128i_repeat_u16(a: 2)
+    four = util.make_m128i_repeat_u16(a: 4)
+    band = util.make_m128i_repeat_u16(a: 31)
+    origin = util.make_m128i_repeat_u16(a: args.position as base.u16)
+    top = util.make_m128i_repeat_u16(a: ((((1 as base.u32) << depth) ~sat- 1) & 4095) as base.u16)
+    unit = util.make_m128i_repeat_u16(a: 256)
+    if args.kind == 1 {
+        lookup = util.make_m128i_multiple_u16(a00: a, a01: b, a02: c, a03: d, a04: 0, a05: 0, a06: 0, a07: 0)
+    } else {
+        lookup = util.make_m128i_multiple_u16(a00: a, a01: b, a02: 0, a03: c, a04: d, a05: 0, a06: 0, a07: 0)
+    }
+    delta = stride - 1
+    if args.position == 0 {
+        delta = 1
+    } else if args.position == 1 {
+        delta = stride
+    } else if args.position == 2 {
+        delta = stride + 1
+    }
+    while (row < height) and (row < 64) {
+        col = 0
+        while (col < width) and (col <= 56), inv row < 64, {
+            center = (2 * (((row + 1) * stride) + col + 1)) as base.u64
+            mask = ((row * width) + col) as base.u64
+            idx = 2 * (((row as base.u64) * pitch) + (col as base.u64))
+            if (center > args.src.length()) or (mask > args.allow.length()) or
+                    (idx > args.dst.length()) {
+                return base."#bad argument"
+            }
+            cells = args.src[center ..]
+            flags = args.allow[mask ..]
+            out = args.dst[idx ..]
+            if (cells.length() < 16) or (flags.length() < 8) or (out.length() < 16) {
+                return base."#bad argument"
+            }
+            if args.kind == 1 {
+                mid = util.make_m128i_slice128(a: out[.. 16])
+                if depth == 8 {
+                    cat = mid._mm_srli_epi16(imm8: 3)
+                } else if depth == 10 {
+                    cat = mid._mm_srli_epi16(imm8: 5)
+                } else if depth == 12 {
+                    cat = mid._mm_srli_epi16(imm8: 7)
+                } else if depth == 9 {
+                    cat = mid._mm_srli_epi16(imm8: 4)
+                } else {
+                    cat = mid._mm_srli_epi16(imm8: 6)
+                }
+                cat = cat._mm_sub_epi16(b: origin)._mm_and_si128(b: band)._mm_min_epu16(b: four)
+            } else {
+                mid = util.make_m128i_slice128(a: cells[.. 16])
+                prev = center ~sat- ((2 * delta) as base.u64)
+                next = center + ((2 * delta) as base.u64)
+                if (prev > args.src.length()) or (next > args.src.length()) {
+                    return base."#bad argument"
+                }
+                cells = args.src[prev ..]
+                if cells.length() < 16 {
+                    return base."#bad argument"
+                }
+                back = util.make_m128i_slice128(a: cells[.. 16])
+                cells = args.src[next ..]
+                if cells.length() < 16 {
+                    return base."#bad argument"
+                }
+                fwd = util.make_m128i_slice128(a: cells[.. 16])
+                back = mid._mm_sub_epi16(b: back)._mm_max_epi16(b: minus)._mm_min_epi16(b: plus)
+                fwd = mid._mm_sub_epi16(b: fwd)._mm_max_epi16(b: minus)._mm_min_epi16(b: plus)
+                cat = two._mm_add_epi16(b: back)._mm_add_epi16(b: fwd)
+            }
+            keys = cat._mm_slli_epi16(imm8: 1)
+            keys = keys._mm_or_si128(b: keys._mm_slli_epi16(imm8: 8))._mm_or_si128(b: unit)
+            offset = lookup._mm_shuffle_epi8(b: keys)
+            result = mid._mm_add_epi16(b: offset)._mm_max_epi16(b: zero)._mm_min_epi16(b: top)
+            keep = util.make_m128i_single_u64(a: flags.peek_u64le())
+            keep = keep._mm_unpacklo_epi8(b: zero)._mm_cmpeq_epi16(b: zero)
+            result = result._mm_blendv_epi8(b: mid, mask: keep)
+            result.store_slice128!(a: out[.. 16])
+            col += 8
+        }
+        row += 1
+    }
+    return ok
+}

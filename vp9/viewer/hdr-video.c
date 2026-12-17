@@ -162,7 +162,34 @@ static bool hdr_sampled_rows(const struct hdr_frame* h, uint32_t first, uint32_t
   return true;
 }
 
+// Exact 2:1 on both axes with 4:2:0. One row of output consumes two
+// complete luma rows and a row from each chroma plane. Keep all four taps
+// inside Wuffs, with no intermediate full-resolution BGRA allocation.
+static bool hdr_half_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
+  const struct vp9_play_frame* f = h->f;
+  size_t cell = f->depth == 8 ? 1 : 2;
+  size_t row = (size_t)f->width * cell;
+  size_t chroma = (size_t)h->width * cell;
+  const uint8_t* u = f->i420 + f->height * row;
+  for (uint32_t y = first; y < end && y < h->height; ++y) {
+    const uint8_t* top = f->i420 + 2 * y * row;
+    const uint8_t* cb = u + y * chroma;
+    const uint8_t* cr = cb + h->height * chroma;
+    wuffs_base__status st = wuffs_hdr__converter__half_420_row(
+        &h->converter->instance,
+        wuffs_base__make_slice_u8((uint8_t*)(h->out + (size_t)y * h->width), h->width * 4u),
+        wuffs_base__make_slice_u8((uint8_t*)top, row),
+        wuffs_base__make_slice_u8((uint8_t*)top + row, row),
+        wuffs_base__make_slice_u8((uint8_t*)cb, chroma),
+        wuffs_base__make_slice_u8((uint8_t*)cr, chroma), h->width, h->hdr10);
+    if (st.repr) return false;
+  }
+  return true;
+}
+
 bool hdr_frame_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
+  if (h->f->layout == 0 && h->width * 2u == h->f->width && h->height * 2u == h->f->height)
+    return hdr_half_rows(h, first, end);
   if (h->width != h->f->width || h->height != h->f->height)
     return hdr_sampled_rows(h, first, end);
   const struct vp9_play_frame* f = h->f;

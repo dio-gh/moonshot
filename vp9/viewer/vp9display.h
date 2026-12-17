@@ -19,6 +19,8 @@ struct vp9_refresh_slot {
 bool vp9_refresh_slot_available(struct vp9_display_rate rate, struct vp9_refresh_slot used,
                                 double time, uint32_t refresh, uint32_t submitted, uint32_t shown,
                                 bool composed);
+bool vp9_slot_confirmed_early(struct vp9_display_rate rate, struct vp9_refresh_slot used,
+                              uint32_t submitted, uint32_t shown, double time, uint32_t refresh);
 double vp9_half_refresh_ns(struct vp9_display_rate rate, unsigned stream_rate);
 bool vp9_sparse_reports(uint32_t previous_present, uint32_t present,
                         uint32_t previous_refresh, uint32_t refresh, unsigned max_queued);

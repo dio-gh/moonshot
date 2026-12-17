@@ -1,0 +1,279 @@
+// ITU-T H.265 7.3.2.3, 7.4.3.3. Bind tile geometry at activation.
+pri func header_decoder.read_pps!(src: roslice base.u8) base.status {
+    var p : picture_parameters
+    var id : base.u32
+    var value : base.u32
+    var s : base.u32[..= 15]
+    var bound : base.bool
+    var init_qp : base.i32
+    var status : base.status
+    var count : base.u32
+    var i : base.u32
+    var ext : base.u32
+    id = this.bits.ue!(src: args.src)
+    value = this.bits.ue!(src: args.src)
+    if (id > 63) or (value > 15) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    s = value & 15
+    p.sps_id = s
+    p.dependent = this.bits.read!(src: args.src, n: 1)
+    p.output_present = this.bits.read!(src: args.src, n: 1)
+    value = this.bits.read!(src: args.src, n: 3)
+    p.extra_bits = value & 7
+    p.sign_data_hiding_enabled = this.bits.read!(src: args.src, n: 1)
+    p.cabac_init_present = this.bits.read!(src: args.src, n: 1)
+    value = this.bits.ue!(src: args.src)
+    p.refs_default[0] = value ~sat+ 1
+    value = this.bits.ue!(src: args.src)
+    p.refs_default[1] = value ~sat+ 1
+    init_qp = this.bits.se!(src: args.src)
+    if (p.refs_default[0] > 15) or (p.refs_default[1] > 15) or
+            (init_qp < -74) or (init_qp > (25 as base.i32)) or this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    p.initial_qp_plus48 = (((init_qp as base.i64) + 74) as base.u32) & 127
+    p.constrained_intra_pred = this.bits.read!(src: args.src, n: 1)
+    p.transform_skip_enabled = this.bits.read!(src: args.src, n: 1)
+    p.cu_qp_delta_enabled = this.bits.read!(src: args.src, n: 1)
+    if p.cu_qp_delta_enabled <> 0 {
+        p.diff_cu_qp_delta_depth = this.bits.ue!(src: args.src)
+        if p.diff_cu_qp_delta_depth > 3 {
+            return "#invalid hevc nal or rbsp"
+        }
+    }
+    p.pps_cb_qp_offset = this.bits.se!(src: args.src)
+    p.pps_cr_qp_offset = this.bits.se!(src: args.src)
+    if (p.pps_cb_qp_offset < -12) or (p.pps_cb_qp_offset > (12 as base.i32)) or
+            (p.pps_cr_qp_offset < -12) or (p.pps_cr_qp_offset > (12 as base.i32)) {
+        return "#invalid hevc nal or rbsp"
+    }
+    p.chroma_qp_offsets_present = this.bits.read!(src: args.src, n: 1)
+    p.weighted_pred = this.bits.read!(src: args.src, n: 1)
+    p.weighted_bipred = this.bits.read!(src: args.src, n: 1)
+    p.transquant_bypass_enabled = this.bits.read!(src: args.src, n: 1)
+    p.tiles_enabled = this.bits.read!(src: args.src, n: 1)
+    p.wpp = this.bits.read!(src: args.src, n: 1)
+    this.pps[id & 63] = p
+    status = this.tile_layout!(src: args.src, pps: id & 63)
+    if not status.is_ok() {
+        return status
+    }
+    p = this.pps[id & 63]
+    p.across_slices = this.bits.read!(src: args.src, n: 1)
+    value = this.bits.read!(src: args.src, n: 1)
+    if value <> 0 {
+        p.override_deblock = this.bits.read!(src: args.src, n: 1)
+        p.disable_deblock = this.bits.read!(src: args.src, n: 1)
+        if p.disable_deblock == 0 {
+            p.beta_offset_div2 = this.bits.se!(src: args.src)
+            p.tc_offset_div2 = this.bits.se!(src: args.src)
+            if (p.beta_offset_div2 < -6) or (p.beta_offset_div2 > (6 as base.i32)) or
+                    (p.tc_offset_div2 < -6) or (p.tc_offset_div2 > (6 as base.i32)) {
+                return "#invalid hevc nal or rbsp"
+            }
+        }
+    }
+    p.scaling_present = this.bits.read!(src: args.src, n: 1)
+    if p.scaling_present <> 0 {
+        status = this.scaling_lists!(src: args.src, slot: 16 + (id & 63), present: 1)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    p.lists_modification_present = this.bits.read!(src: args.src, n: 1)
+    value = this.bits.ue!(src: args.src)
+    p.log2_parallel_merge_level = value ~sat+ 2
+    if p.log2_parallel_merge_level > 6 {
+        return "#invalid hevc nal or rbsp"
+    }
+    p.segment_extension = this.bits.read!(src: args.src, n: 1)
+    p.max_transform_skip_log2 = 2
+    value = this.bits.read!(src: args.src, n: 1)
+    if value <> 0 {
+        ext = this.bits.read!(src: args.src, n: 8)
+        if (ext & 0x30) <> 0 {
+            return "#unsupported hevc syntax"
+        }
+        if (ext & 128) <> 0 {
+            if p.transform_skip_enabled <> 0 {
+                value = this.bits.ue!(src: args.src)
+                p.max_transform_skip_log2 = value ~sat+ 2
+                if p.max_transform_skip_log2 > 5 {
+                    return "#invalid hevc nal or rbsp"
+                }
+            }
+            p.cross_component_prediction_enabled = this.bits.read!(src: args.src, n: 1)
+            p.chroma_qp_offset_list_enabled = this.bits.read!(src: args.src, n: 1)
+            if p.chroma_qp_offset_list_enabled <> 0 {
+                p.diff_cu_chroma_qp_offset_depth = this.bits.ue!(src: args.src)
+                count = this.bits.ue!(src: args.src)
+                if (count > 5) or (p.diff_cu_chroma_qp_offset_depth > 3) {
+                    return "#invalid hevc nal or rbsp"
+                }
+                p.chroma_qp_offset_list_len = count ~sat+ 1
+                while i <= count {
+                    p.cb_qp_offset_list[i & 7] = this.bits.se!(src: args.src)
+                    p.cr_qp_offset_list[i & 7] = this.bits.se!(src: args.src)
+                    if (p.cb_qp_offset_list[i & 7] < -12) or (p.cb_qp_offset_list[i & 7] > (12 as base.i32)) or
+                            (p.cr_qp_offset_list[i & 7] < -12) or (p.cr_qp_offset_list[i & 7] > (12 as base.i32)) {
+                        return "#invalid hevc nal or rbsp"
+                    }
+                    i ~sat+= 1
+                }
+            }
+            p.log2_sao_offset_scale_luma = this.bits.ue!(src: args.src)
+            p.log2_sao_offset_scale_chroma = this.bits.ue!(src: args.src)
+            if (p.log2_sao_offset_scale_luma > 6) or
+                    (p.log2_sao_offset_scale_chroma > 6) {
+                return "#invalid hevc nal or rbsp"
+            }
+        }
+        // Annex F: permit the layer-zero PPS extension only when
+        // no POC reset, inferred scaling, offset or colour mapping
+        // operation could refer to a different layer.
+        if (ext & 64) <> 0 {
+            value = this.bits.read!(src: args.src, n: 4)
+            if value <> 2 {
+                return "#unsupported hevc syntax"
+            }
+        }
+    }
+    if (ext & 15) <> 0 {
+        status = this.bits.finish_extension!(src: args.src)
+    } else {
+        status = this.bits.finish!(src: args.src)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    p.valid = true
+    this.pps[id & 63] = p
+    // 7.4.2.4.2: an SPS must be available on PPS activation, not on
+    // reception. Bind opportunistically for parameter probes, then
+    // revalidate on activation in case the referenced SPS changed.
+    bound = this.bind_pps!(id: id & 63)
+    this.select_pps!(id: id & 63)
+    return ok
+}
+
+pri func header_decoder.tile_layout!(src: roslice base.u8, pps: base.u32[..= 63]) base.status {
+    var v : base.u32
+    var i : base.u32
+    this.pps[args.pps].num_tile_columns = 1
+    this.pps[args.pps].num_tile_rows = 1
+    this.pps[args.pps].loop_filter_across_tiles_enabled = 1
+    if this.pps[args.pps].tiles_enabled <> 0 {
+        v = this.bits.ue!(src: args.src)
+        this.pps[args.pps].num_tile_columns = v ~sat+ 1
+        v = this.bits.ue!(src: args.src)
+        this.pps[args.pps].num_tile_rows = v ~sat+ 1
+        if (this.pps[args.pps].num_tile_columns > 20) or (this.pps[args.pps].num_tile_rows > 22) {
+            return "#unsupported hevc syntax"
+        }
+        this.pps[args.pps].uniform_spacing = this.bits.read!(src: args.src, n: 1)
+        if this.pps[args.pps].uniform_spacing == 0 {
+            while (i ~sat+ 1) < this.pps[args.pps].num_tile_columns {
+                v = this.bits.ue!(src: args.src)
+                this.pps[args.pps].column_width[i & 31] = v ~sat+ 1
+                i ~sat+= 1
+            }
+            i = 0
+            while (i ~sat+ 1) < this.pps[args.pps].num_tile_rows {
+                v = this.bits.ue!(src: args.src)
+                this.pps[args.pps].row_height[i & 31] = v ~sat+ 1
+                i ~sat+= 1
+            }
+        }
+        this.pps[args.pps].loop_filter_across_tiles_enabled = this.bits.read!(src: args.src, n: 1)
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+// Never retain NAL memory for an early PPS. Its syntax is independent of
+// the SPS. Resolve all cross-parameter limits and inferred tile dimensions
+// only against the SPS that will actually supply the picture geometry.
+pri func header_decoder.bind_pps!(id: base.u32[..= 63]) base.bool {
+    var p : picture_parameters
+    var s : base.u32[..= 15]
+    var log : base.u32[..= 7]
+    var depth : base.u32
+    var min_qp : base.u32
+    var pad : base.u32
+    var dim : base.u32
+    var total : base.u32
+    var parts : base.u32
+    var i : base.u32
+    var previous : base.u32
+    var boundary : base.u32
+    p = this.pps[args.id]
+    s = p.sps_id
+    if not this.sps[s].valid {
+        return false
+    }
+    log = this.sps[s].ctb_log2 & 7
+    depth = log ~sat- this.sps[s].min_cb_log2
+    min_qp = 48 ~sat- (6 * ((this.sps[s].luma_depth ~sat- 8) & 15))
+    if (p.initial_qp_plus48 < min_qp) or (p.diff_cu_qp_delta_depth > depth) or
+            (p.diff_cu_chroma_qp_offset_depth > depth) or (p.log2_parallel_merge_level > log) or
+            (p.max_transform_skip_log2 > this.sps[s].max_tb_log2) or
+            ((p.cross_component_prediction_enabled <> 0) and (this.sps[s].chroma <> 3)) or
+            ((p.scaling_present <> 0) and (this.sps[s].scaling_list_enabled == 0)) or
+            (p.log2_sao_offset_scale_luma > (this.sps[s].luma_depth ~sat- 10)) or
+            (p.log2_sao_offset_scale_chroma > (this.sps[s].chroma_depth ~sat- 10)) {
+        return false
+    }
+    pad = ((1 as base.u32) << log) ~sat- 1
+    while dim < 2 {
+        total = (this.sps[s].coded_width ~sat+ pad) >> log
+        parts = p.num_tile_columns
+        if dim <> 0 {
+            total = (this.sps[s].coded_height ~sat+ pad) >> log
+            parts = p.num_tile_rows
+        }
+        if (parts == 0) or (parts > 22) or (parts > total) {
+            return false
+        }
+        previous = 0
+        i = 0
+        while i < parts {
+            boundary = total
+            if (i ~sat+ 1) < parts {
+                if (p.uniform_spacing <> 0) and (parts > 0) {
+                    boundary = (((i & 31) + 1) * (total & 65535)) / parts
+                } else if dim == 0 {
+                    boundary = previous ~sat+ p.column_width[i & 31]
+                } else {
+                    boundary = previous ~sat+ p.row_height[i & 31]
+                }
+            }
+            if (boundary <= previous) or (boundary > total) {
+                return false
+            }
+            if dim == 0 {
+                p.column_width[i & 31] = boundary ~sat- previous
+            } else {
+                p.row_height[i & 31] = boundary ~sat- previous
+            }
+            previous = boundary
+            i ~sat+= 1
+        }
+        dim ~sat+= 1
+    }
+    p.bound = true
+    this.pps[args.id] = p
+    return true
+}
+
+pri func header_decoder.select_pps!(id: base.u32[..= 63]) {
+    this.last_pps_id = args.id
+    this.last_tiles = this.pps[args.id].tiles_enabled
+    this.last_wpp = this.pps[args.id].wpp
+    this.last_sps_id = this.pps[args.id].sps_id
+    if this.sps[this.pps[args.id].sps_id].valid {
+        this.select_sps!(id: this.pps[args.id].sps_id)
+    }
+}

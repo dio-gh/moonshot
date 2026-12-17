@@ -38,7 +38,7 @@ typedef char command_char;
 #include "../vp9/viewer/mp4-video.h"
 #endif
 #if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_AVC)
-// The probe also selects H.264 tracks, which play through avc-play.c.
+// The probe also selects AVC and HEVC tracks, which play through avc-play.c.
 #define VIEWER_SELECTS_AVC 1
 #include "viewer_select.h"
 #endif
@@ -139,6 +139,7 @@ struct track_entry {
   bool is_av1;
 #ifdef VIEWER_SELECTS_AVC
   bool is_avc;
+  bool is_hevc;
 #endif
   bool disabled;
   bool nondefault;
@@ -242,6 +243,7 @@ struct extractor {
 #ifdef VIEWER_SELECTS_AVC
   bool consider_avc;
   bool selected_avc;
+  bool selected_hevc;
 #endif
   bool saw_unknown_video;
   const char* unsupported;
@@ -433,9 +435,10 @@ static bool read_track_field(struct extractor* extractor,
       track->is_av1 = !strcmp(id, "V_AV1");
       track->supported_codec = track->is_av1 || !strcmp(id, "V_VP9");
 #ifdef VIEWER_SELECTS_AVC
-      // Only the probe selects H.264: the VP9 and AV1 readers never do.
+      // Only the probe selects AVC and HEVC: the VP9 and AV1 readers never do.
       track->is_avc = extractor->consider_avc && !strcmp(id, "V_MPEG4/ISO/AVC");
-      track->supported_codec |= track->is_avc;
+      track->is_hevc = extractor->consider_avc && element->size == 16 && !strcmp(id, "V_MPEGH/ISO/HEVC");
+      track->supported_codec |= track->is_avc || track->is_hevc;
 #endif
 #else
       track->supported_codec = !strcmp(id, VIDEO_CODEC_ID);
@@ -555,7 +558,7 @@ static const char* unsupported_track(const struct track_entry* track) {
 #ifdef VIDEO_CONTENT_ENCODINGS
 #ifdef VIEWER_SELECTS_AVC
   // H.264 plays through the packet scanner, which undoes its encodings.
-  if ((track->seen & TRACK_ENCODINGS) && track->is_avc) {
+  if ((track->seen & TRACK_ENCODINGS) && (track->is_avc || track->is_hevc)) {
     return "selected " VIDEO_CODEC_NAME " track uses unsupported ContentEncodings";
   }
 #endif
@@ -572,8 +575,8 @@ static const char* unsupported_track(const struct track_entry* track) {
     return "selected " VIDEO_CODEC_NAME " track has an invalid CodecDelay";
   }
 #ifdef VIEWER_SELECTS_AVC
-  // The H.264 reader loads its own decoder configuration of up to 1 MiB.
-  if (track->is_avc) return NULL;
+  // The AVC/HEVC reader loads its own decoder configuration of up to 1 MiB.
+  if (track->is_avc || track->is_hevc) return NULL;
 #endif
   if (track->codec_private_size > MAX_CODEC_PRIVATE) {
     return "selected " VIDEO_CODEC_NAME " CodecPrivate exceeds 4096 bytes";
@@ -632,7 +635,7 @@ static bool finish_track(struct extractor* extractor) {
   const char* reason = unsupported_track(track);
 #ifdef VIDEO_CONTENT_ENCODINGS
 #ifdef VIEWER_SELECTS_AVC
-  bool avc = track->is_avc;
+  bool avc = track->is_avc || track->is_hevc;
 #else
   bool avc = false;
 #endif
@@ -666,6 +669,7 @@ static bool finish_track(struct extractor* extractor) {
   extractor->selected_av1 = track->is_av1;
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = track->is_avc;
+  extractor->selected_hevc = track->is_hevc;
 #endif
 #endif
 #ifdef WUFFS_VP9_VIEWER
@@ -696,6 +700,7 @@ static void drop_disabled_selection(struct extractor* extractor) {
   extractor->selected_av1 = false;
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = false;
+  extractor->selected_hevc = false;
 #endif
 #endif
 }
@@ -1632,7 +1637,8 @@ enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choi
   if (fsetpos(source, &position)) return VP9_VIDEO_ERROR;
   if (extractor.selection_failure) return extractor.selection_failure;
   if (!okay) return VP9_VIDEO_ERROR;
-  choice->codec = extractor.selected_avc ? VIEWER_VIDEO_AVC :
+  choice->codec = extractor.selected_hevc ? VIEWER_VIDEO_HEVC :
+                  extractor.selected_avc ? VIEWER_VIDEO_AVC :
                   extractor.selected_av1 ? VIEWER_VIDEO_AV1 : VIEWER_VIDEO_VP9;
   choice->track = extractor.selected_track;
   return VP9_VIDEO_COMPLETE;

@@ -1,0 +1,282 @@
+// H.265 (V11), 8.4.2 and 8.4.3. Prediction directions are reconstructed
+// from the two available neighbors in luma sample order. An unavailable
+// direction is replaced by DC before calling luma_mode.
+pub struct tree_math?(
+    util : base.utility,
+)
+
+pub func tree_math.luma_mode(left: base.u32, above: base.u32,
+        prev: base.bool, index: base.u32) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var t : base.u32
+    if (args.left > 34) or (args.above > 34) {
+        return 35
+    }
+    a = args.left
+    b = args.above
+    if a == b {
+        if a < 2 {
+            a = 0
+            b = 1
+            c = 26
+        } else {
+            b = 2 + ((a ~mod+ 29) & 31)
+            c = 2 + ((a ~mod- 1) & 31)
+        }
+    } else if (a == 0) or (b == 0) {
+        c = 1
+        if (a == 1) or (b == 1) {
+            c = 26
+        }
+    }
+    if args.prev {
+        if args.index == 0 {
+            return a
+        } else if args.index == 1 {
+            return b
+        } else if args.index == 2 {
+            return c
+        }
+        return 35
+    }
+    // Decode an ordinal in the complement of the three most likely modes.
+    if args.index > 31 {
+        return 35
+    }
+    if b < a {
+        t = a
+        a = b
+        b = t
+    }
+    if c < a {
+        t = a
+        a = c
+        c = t
+    }
+    if c < b {
+        t = b
+        b = c
+        c = t
+    }
+    t = args.index
+    if t >= a {
+        t ~mod+= 1
+    }
+    if t >= b {
+        t ~mod+= 1
+    }
+    if t >= c {
+        t ~mod+= 1
+    }
+    return t
+}
+
+// Tables 8-2 and 8-3. In 4:2:2 the chroma aspect ratio changes the angle.
+pri const TREE_422 : roarray[35] base.u8 = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20,
+    21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+]
+
+pub func tree_math.chroma_mode(luma: base.u32, code: base.u32,
+        is_422: base.bool) base.u32 {
+    var mode : base.u32
+    if (args.luma > 34) or (args.code > 4) {
+        return 35
+    }
+    if args.code == 4 {
+        mode = args.luma
+    } else {
+        if args.code == 1 {
+            mode = 26
+        } else if args.code == 2 {
+            mode = 10
+        } else if args.code == 3 {
+            mode = 1
+        }
+        if mode == args.luma {
+            mode = 34
+        }
+    }
+    if args.is_422 and (mode <= 34) {
+        return TREE_422[mode] as base.u32
+    }
+    return mode
+}
+
+// H.265 (V11) 8.6.6 and 8.6.7. Combine a predicted plane region with a
+// transformed block in raster order. Cross-component prediction adds a
+// depth-adjusted fraction of the Y residual before output clipping.
+// Input samples are LE16. Residuals are signed two's-complement LE32.
+pub func tree_math.prepare!() {
+    choose add_block = [add_block_sse42]
+}
+
+pub func tree_math.reconstruct!(dst: slice base.u8, stride: base.u64,
+        size: base.u32, depth: base.u32, residual: roslice base.u8,
+        luma: roslice base.u8, luma_depth: base.u32, scale: base.u32) base.status {
+    var status : base.status
+    status = this.add_block!(dst: args.dst, stride: args.stride, size: args.size, depth: args.depth,
+            residual: args.residual, luma: args.luma, luma_depth: args.luma_depth, scale: args.scale)
+    return status
+}
+
+// Four additions at a time for ordinary 8.6.7 reconstruction. Zero-extend
+// LE16 predictions. Clamp each signed sum before keeping its two low bytes.
+// Since the output is <= 65535, no rounding or saturation occurs at pack.
+pri func tree_math.add_block_sse42!(dst: slice base.u8, stride: base.u64,
+        size: base.u32, depth: base.u32, residual: roslice base.u8,
+        luma: roslice base.u8, luma_depth: base.u32, scale: base.u32) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var status : base.status
+    var u : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var peak : base.x86_m128i
+    var pack : base.x86_m128i
+    var v : base.x86_m128i
+    var d : base.x86_m128i
+    var extra : base.u64
+    var row : slice base.u8
+    var pixels : slice base.u8
+    var coeff : roslice base.u8
+    var width : base.u64[..= 64]
+    var i : base.u32
+    var j : base.u32
+
+    if (args.scale <> 0) or ((args.size & 3) <> 0) {
+        status = this.add_block_portable!(dst: args.dst, stride: args.stride, size: args.size, depth: args.depth,
+                residual: args.residual, luma: args.luma, luma_depth: args.luma_depth, scale: args.scale)
+        return status
+    }
+    if (args.depth < 8) or (args.depth > 16) or
+            (args.luma_depth < 8) or (args.luma_depth > 16) or
+            (args.size == 0) or (args.size > 32) {
+        return base."#bad argument"
+    }
+    width = 2 * (args.size as base.u64)
+    if args.stride < width {
+        return base."#bad argument"
+    }
+    extra = args.stride ~sat- width
+    zero = u.make_m128i_zeroes()
+    peak = u.make_m128i_repeat_u32(a: ((1 as base.u32) << (args.depth & 31)) ~mod- 1)
+    pack = u.make_m128i_single_u64(a: 0x0D0C_0908_0504_0100)
+    row = args.dst
+    coeff = args.residual
+    while (i < args.size) and (i < 32) {
+        j = 0
+        while (j < args.size) and (j < 32), inv i < 32, {
+            if (row.length() < 8) or (coeff.length() < 16) {
+                return base."#bad argument"
+            }
+            pixels = row[.. 8]
+            row = row[8 ..]
+            v = u.make_m128i_single_u64(a: pixels.peek_u64le())
+            d = u.make_m128i_slice128(a: coeff)
+            coeff = coeff[16 ..]
+            v = v._mm_unpacklo_epi16(b: zero)._mm_add_epi32(b: d)
+            v = v._mm_max_epi32(b: zero)._mm_min_epi32(b: peak)
+            v = v._mm_shuffle_epi8(b: pack)
+            v.store_slice64!(a: pixels)
+            j += 4
+        }
+        i += 1
+        if i < args.size {
+            if extra > row.length() {
+                return base."#bad argument"
+            }
+            row = row[extra ..]
+        }
+    }
+    return ok
+}
+
+pri func tree_math.add_block!(dst: slice base.u8, stride: base.u64,
+        size: base.u32, depth: base.u32, residual: roslice base.u8,
+        luma: roslice base.u8, luma_depth: base.u32, scale: base.u32) base.status,
+        choosy,
+{
+    var status : base.status
+    status = this.add_block_portable!(dst: args.dst, stride: args.stride, size: args.size, depth: args.depth,
+            residual: args.residual, luma: args.luma, luma_depth: args.luma_depth, scale: args.scale)
+    return status
+}
+
+pri func tree_math.add_block_portable!(dst: slice base.u8, stride: base.u64,
+        size: base.u32, depth: base.u32, residual: roslice base.u8,
+        luma: roslice base.u8, luma_depth: base.u32, scale: base.u32) base.status {
+    var row : slice base.u8
+    var pixels : slice base.u8
+    var coeff : roslice base.u8
+    var ycoeff : roslice base.u8
+    var n : base.u64
+    var i : base.u32
+    var j : base.u32
+    var v : base.u32
+    var y : base.u32
+    var max_value : base.u32
+    var lshift : base.u32[..= 15]
+    var rshift : base.u32[..= 15]
+
+    if (args.depth < 8) or (args.depth > 16) or
+            (args.luma_depth < 8) or (args.luma_depth > 16) or
+            (args.size == 0) or (args.size > 32) {
+        return base."#bad argument"
+    }
+    max_value = ((1 as base.u32) << (args.depth & 31)) ~mod- 1
+    if args.luma_depth > args.depth {
+        rshift = (args.luma_depth ~sat- args.depth) & 15
+    } else {
+        lshift = (args.depth ~sat- args.luma_depth) & 15
+    }
+    n = args.size as base.u64
+    if args.stride < (2 * n) {
+        return base."#bad argument"
+    }
+    row = args.dst
+    coeff = args.residual
+    ycoeff = args.luma
+    while (i < args.size) and (i < 32) {
+        pixels = row
+        j = 0
+        while (j < args.size) and (j < 32), inv i < 32, {
+            if (pixels.length() < 2) or (coeff.length() < 4) {
+                return base."#bad argument"
+            }
+            v = coeff.peek_u32le() ~mod+ (pixels.peek_u16le() as base.u32)
+            if args.scale <> 0 {
+                if ycoeff.length() < 4 {
+                    return base."#bad argument"
+                }
+                y = this.util.sign_extend_rshift_u32(a: ycoeff.peek_u32le(), n: rshift)
+                y = (y ~mod<< lshift) ~mod* args.scale
+                v ~mod+= this.util.sign_extend_rshift_u32(a: y, n: 3)
+                ycoeff = ycoeff[4 ..]
+            }
+            if v > max_value {
+                if v >= 0x80000000 {
+                    v = 0
+                } else {
+                    v = max_value
+                }
+            }
+            pixels.poke_u16le!(a: (v & 65535) as base.u16)
+            if pixels.length() < 2 {
+                return base."#bad argument"
+            }
+            pixels = pixels[2 ..]
+            coeff = coeff[4 ..]
+            j += 1
+        }
+        i += 1
+        if i < args.size {
+            if args.stride > row.length() {
+                return base."#bad argument"
+            }
+            row = row[args.stride ..]
+        }
+    }
+    return ok
+}

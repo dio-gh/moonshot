@@ -84,7 +84,7 @@ try {
     Write-Generated 'wuffs-vp9first.c' 'vp9first' (@($vp9First | ForEach-Object { Join-Path $PSScriptRoot "vp9\$_" }) +
         (Get-WuffsSources 'vp9' { $_.Name -match '^(lossy|sequence)-.*\.wuffs$' }))
     Write-Generated 'wuffs-av1.c' 'av1' (Get-WuffsSources 'av1')
-    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff')) {
+    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'hevc', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff')) {
         $sources = Get-WuffsSources $package
         # Vorbis shares the AAC package's wide_math.
         if ($package -eq 'vorbis') { $sources += (Join-Path $PSScriptRoot 'aac\wide.wuffs') }
@@ -134,7 +134,7 @@ $cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/fi
     'vp9/viewer/mp3-audio.c', 'vp9/viewer/aac-audio.c', 'vp9/viewer/ogg-audio.c',
     'ebml/matroska_avc_aac.c', 'ebml/matroska_content.c', 'vp9/viewer/mp4-video.c', 'vp9/vp9sequence.c',
     'ebml/vp9extract.c', 'opus/native_opus.c', 'opus/opuswebm.c', 'vp9/viewer/avc-play.c', 'mp4/mp4_avc.c',
-    'h264/h264_host.c', 'vp9/viewer/hdr-video.c', 'vp9/viewer/subtitle-index.c', 'subtitle/subtitle_track.c') + $av1Sources
+    'h264/h264_host.c', 'vp9/viewer/hdr-video.c', 'hevc/hevc_host.c', 'hevc/hevc_framing.c', 'vp9/viewer/subtitle-index.c', 'subtitle/subtitle_track.c') + $av1Sources
 
 $objects = @()
 foreach ($source in $cSources) {
@@ -143,6 +143,7 @@ foreach ($source in $cSources) {
     # raise the minimum instruction set for the whole viewer.
     $arch = @()
     if ($source -in $av1Sources) { $arch = @('-O3', '-include', (Join-Path $av1 'av1_arch.h')) }
+    elseif ($source -eq 'hevc/hevc_host.c') { $arch = @('-O3') }
     Invoke-Checked "Compiling $source" { clang @cOptions @arch -c (Join-Path $PSScriptRoot $source) -o $object }
     $objects += $object
 }

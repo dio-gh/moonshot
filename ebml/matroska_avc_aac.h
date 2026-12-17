@@ -260,6 +260,9 @@ struct matroska_scan_options {
   // BlockAdditions are allowed on subtitle blocks (content ignored); a laced
   // or empty subtitle block is skipped alone.
   bool subtitles;
+  // Structural index and seek planning only. Use smaller reads after
+  // skipping large payloads, and seek across skips larger than chunk_size.
+  bool sparse_blocks;
   // Optional. Reports every AttachedFile of an Attachments element: before
   // the first Cluster, or, when the SeekHead names a later one, before the
   // first packet (otherwise when the scan reaches it).

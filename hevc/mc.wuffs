@@ -1,0 +1,403 @@
+// H.265 (V11), 8.5.3.3.3 and 8.5.3.3.4. The rows below are the
+// coefficients of equations 8-224..226 and 8-241..247, with zero padding
+// for the unneeded taps. Negative multipliers use modular u32 arithmetic.
+// Vertical interpolation uses exactly the same kernels.
+pri const MC_LUMA : roarray[4] roarray[8] base.u32 = [
+    [0, 0, 0, 64, 0, 0, 0, 0],
+    [0xFFFFFFFF, 4, 0xFFFFFFF6, 58, 17, 0xFFFFFFFB, 1, 0],
+    [0xFFFFFFFF, 4, 0xFFFFFFF5, 40, 40, 0xFFFFFFF5, 4, 0xFFFFFFFF],
+    [0, 1, 0xFFFFFFFB, 17, 58, 0xFFFFFFF6, 4, 0xFFFFFFFF],
+]
+pri const MC_CHROMA : roarray[8] roarray[4] base.u32 = [
+    [0, 64, 0, 0],
+    [0xFFFFFFFE, 58, 10, 0xFFFFFFFE],
+    [0xFFFFFFFC, 54, 16, 0xFFFFFFFE],
+    [0xFFFFFFFA, 46, 28, 0xFFFFFFFC],
+    [0xFFFFFFFC, 36, 36, 0xFFFFFFFC],
+    [0xFFFFFFFC, 28, 46, 0xFFFFFFFA],
+    [0xFFFFFFFE, 16, 54, 0xFFFFFFFC],
+    [0xFFFFFFFE, 10, 58, 0xFFFFFFFE],
+]
+
+// One instance per active worker. Only the initialized portions of the
+// two slot buffers are read. Shape tags invalidate mismatched submissions.
+pub struct motion_compensator?(
+    util : base.utility,
+    chosen : base.bool,
+    vector : array[2] base.bool,
+    shape : array[2] base.u32,
+) + (
+    packed : array[16384] base.u8,
+    line : array[4544] base.u32,
+    block : array[8192] base.u32,
+)
+
+// Source is a window of little-endian 16-bit samples with the necessary
+// clipped halo already materialized when the filter crosses a picture edge.
+// Vertical-only filtering is algebraically the same as applying the integer
+// horizontal kernel (power of two), then the vertical kernel and shifting 6.
+// Never round or clip the intermediate interpolation values.
+pub func motion_compensator.prepare!(src: roslice base.u8, stride: base.u32,
+        width: base.u32, height: base.u32, depth: base.u32, chroma: base.u32,
+        fx: base.u32, fy: base.u32, slot: base.u32) base.status {
+    var y : base.u32[..= 71]
+    var x : base.u32[..= 64]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var rows : base.u32[..= 71]
+    var row : base.u32[..= 4480]
+    var phase : base.u32[..= 7]
+    var sh : base.u32[..= 4]
+    var p : base.u32[..= 4095]
+    var b : base.u32[..= 4096]
+    var pos : base.u64
+    var raw : base.u32
+    var src : roslice base.u8
+    var s : roslice base.u8
+    var a0 : base.u32
+    var a1 : base.u32
+    var a2 : base.u32
+    var a3 : base.u32
+    var a4 : base.u32
+    var a5 : base.u32
+    var a6 : base.u32
+    var a7 : base.u32
+    var result : base.u32
+
+    if (args.width == 0) or (args.width > 64) or (args.height == 0) or (args.height > 64) or
+            (args.depth < 8) or (args.depth > 16) or (args.slot > 1) or
+            (args.fx > 7) or (args.fy > 7) or (args.chroma > 1) or
+            ((args.chroma == 0) and ((args.fx > 3) or (args.fy > 3))) {
+        return base."#bad argument"
+    }
+    w = args.width
+    h = args.height
+    b = (args.slot & 1) * 4096
+    this.shape[args.slot & 1] = 0
+    sh = args.depth.min(no_more_than: 12) - 8
+    rows = h
+    if args.fy <> 0 {
+        if args.chroma == 0 {
+            rows = h + 7
+        } else {
+            rows = h + 3
+        }
+    }
+    this.vector[args.slot & 1] = false
+    // Resolve hardware support once per worker. A zero result selects
+    // the next available width, one denotes success, two a short slice.
+    // The width and bit depth are identical across both predictors.
+    if ((w & 3) == 0) and (args.depth <= 12) {
+        if not this.chosen {
+            choose prepare16 = [prepare16_avx2, prepare16]
+            choose prepare4 = [prepare4_sse42, prepare4]
+            choose emit4 = [emit4_sse42, emit4]
+            this.chosen = true
+        }
+        if (w & 15) == 0 {
+            result = this.prepare16!(src: args.src, stride: args.stride, w: w, rows: rows,
+                    sh: sh, chroma: args.chroma <> 0, fx: args.fx & 7, fy: args.fy & 7, slot: args.slot & 1)
+        }
+        if result == 0 {
+            result = this.prepare4!(src: args.src, stride: args.stride, w: w, rows: rows,
+                    sh: sh, chroma: args.chroma <> 0, fx: args.fx & 7, fy: args.fy & 7, slot: args.slot & 1)
+        }
+        if result == 1 {
+            this.vector[args.slot & 1] = true
+            this.shape[args.slot & 1] = (w | (h << 8)) | ((args.depth & 31) << 16)
+            return ok
+        } else if result <> 0 {
+            return base."#bad argument"
+        }
+    }
+    phase = args.fx & 7
+    if args.chroma == 0 {
+        a0 = MC_LUMA[phase & 3][0]
+        a1 = MC_LUMA[phase & 3][1]
+        a2 = MC_LUMA[phase & 3][2]
+        a3 = MC_LUMA[phase & 3][3]
+        a4 = MC_LUMA[phase & 3][4]
+        a5 = MC_LUMA[phase & 3][5]
+        a6 = MC_LUMA[phase & 3][6]
+        a7 = MC_LUMA[phase & 3][7]
+    } else {
+        a0 = MC_CHROMA[phase][0]
+        a1 = MC_CHROMA[phase][1]
+        a2 = MC_CHROMA[phase][2]
+        a3 = MC_CHROMA[phase][3]
+    }
+    while (y < rows) and (y < 71) {
+        row = y * 64
+        pos = (y as base.u64) * (args.stride as base.u64)
+        if pos > args.src.length() {
+            return base."#bad argument"
+        }
+        src = args.src[pos ..]
+        x = 0
+        if args.fx == 0 {
+            while (x < w) and (x < 64), inv y < 71, {
+                if src.length() < 2 {
+                    return base."#bad argument"
+                }
+                this.line[row + x] = ((src.peek_u16le() as base.u32) << 6) >> sh
+                src = src[2 ..]
+                x += 1
+            }
+        } else if args.chroma == 0 {
+            while (x < w) and (x < 64), inv y < 71, {
+                if src.length() < 16 {
+                    return base."#bad argument"
+                }
+                s = src[.. 16]
+                raw = (s.peek_u16le() as base.u32) ~mod* a0
+                s = src[2 .. 4]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a1
+                s = src[4 .. 6]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a2
+                s = src[6 .. 8]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a3
+                s = src[8 .. 10]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a4
+                s = src[10 .. 12]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a5
+                s = src[12 .. 14]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a6
+                s = src[14 .. 16]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a7
+                this.line[row + x] = this.util.sign_extend_rshift_u32(a: raw, n: sh)
+                src = src[2 ..]
+                x += 1
+            }
+        } else {
+            while (x < w) and (x < 64), inv y < 71, {
+                if src.length() < 8 {
+                    return base."#bad argument"
+                }
+                s = src[.. 8]
+                raw = (s.peek_u16le() as base.u32) ~mod* a0
+                s = src[2 .. 4]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a1
+                s = src[4 .. 6]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a2
+                s = src[6 .. 8]
+                raw ~mod+= (s.peek_u16le() as base.u32) ~mod* a3
+                this.line[row + x] = this.util.sign_extend_rshift_u32(a: raw, n: sh)
+                src = src[2 ..]
+                x += 1
+            }
+        }
+        y += 1
+    }
+    phase = args.fy & 7
+    if args.chroma == 0 {
+        a0 = MC_LUMA[phase & 3][0]
+        a1 = MC_LUMA[phase & 3][1]
+        a2 = MC_LUMA[phase & 3][2]
+        a3 = MC_LUMA[phase & 3][3]
+        a4 = MC_LUMA[phase & 3][4]
+        a5 = MC_LUMA[phase & 3][5]
+        a6 = MC_LUMA[phase & 3][6]
+        a7 = MC_LUMA[phase & 3][7]
+    } else {
+        a0 = MC_CHROMA[phase][0]
+        a1 = MC_CHROMA[phase][1]
+        a2 = MC_CHROMA[phase][2]
+        a3 = MC_CHROMA[phase][3]
+    }
+    y = 0
+    while (y < h) and (y < 64) {
+        row = y * 64
+        x = 0
+        if args.fy == 0 {
+            while (x < w) and (x < 64), inv y < 64, {
+                p = (row + x) & 4095
+                this.block[b + p] = this.line[p]
+                x += 1
+            }
+        } else if args.chroma == 0 {
+            while (x < w) and (x < 64), inv y < 64, {
+                p = (row + x) & 4095
+                raw = this.line[p + 0] ~mod* a0
+                raw ~mod+= this.line[p + 64] ~mod* a1
+                raw ~mod+= this.line[p + 128] ~mod* a2
+                raw ~mod+= this.line[p + 192] ~mod* a3
+                raw ~mod+= this.line[p + 256] ~mod* a4
+                raw ~mod+= this.line[p + 320] ~mod* a5
+                raw ~mod+= this.line[p + 384] ~mod* a6
+                raw ~mod+= this.line[p + 448] ~mod* a7
+                this.block[b + p] = this.util.sign_extend_rshift_u32(a: raw, n: 6)
+                x += 1
+            }
+        } else {
+            while (x < w) and (x < 64), inv y < 64, {
+                p = (row + x) & 4095
+                raw = this.line[p + 0] ~mod* a0
+                raw ~mod+= this.line[p + 64] ~mod* a1
+                raw ~mod+= this.line[p + 128] ~mod* a2
+                raw ~mod+= this.line[p + 192] ~mod* a3
+                this.block[b + p] = this.util.sign_extend_rshift_u32(a: raw, n: 6)
+                x += 1
+            }
+        }
+        y += 1
+    }
+    this.shape[args.slot & 1] = (w | (h << 8)) | ((args.depth & 31) << 16)
+    return ok
+}
+
+// Equations 8-262 through 8-277, with slot zero denoting the first
+// contributing list (either L0 or L1). When no weights are signalled,
+// denom=offsets=0 and the multipliers are 1. Offsets are already scaled
+// to the respective bit depth. Both are passed with their u32 bit pattern.
+// 8..16-bit input, two filters of L1 norm at most 112 and legal weights
+// keep all signed products and weighted sums within i32. Carrying these
+// as modular values defers the sole signed comparison until clipping.
+pub func motion_compensator.emit!(dst: slice base.u8, stride: base.u32,
+        width: base.u32, height: base.u32, depth: base.u32, bi: base.u32,
+        denom: base.u32, w0: base.u32, w1: base.u32,
+        o0: base.u32, o1: base.u32) base.status {
+    var shape : base.u32
+    var computed : base.bool
+    var x : base.u32[..= 64]
+    var y : base.u32[..= 64]
+    var p : base.u32[..= 4095]
+    var shift : base.u32[..= 14]
+    var scale : base.u32[..= 8192]
+    var round : base.u32
+    var raw : base.u32
+    var pos : base.u64
+    var limit : base.u32
+    var word : slice base.u8
+    var dst : slice base.u8
+
+    if (args.width == 0) or (args.width > 64) or (args.height == 0) or (args.height > 64) or
+            (args.depth < 8) or (args.depth > 16) or (args.bi > 1) or (args.denom > 7) {
+        return base."#bad argument"
+    }
+    shape = ((args.width & 127) | ((args.height & 127) << 8)) | ((args.depth & 31) << 16)
+    if (this.shape[0] <> shape) or ((args.bi <> 0) and (this.shape[1] <> shape)) {
+        return base."#bad argument"
+    }
+    this.shape[0] = 0
+    this.shape[1] = 0
+    shift = (14 - args.depth.min(no_more_than: 12)) + args.denom
+    scale = (1 as base.u32) << shift
+    if args.bi == 0 {
+        round = (scale >> 1) ~mod+ (args.o0 ~mod* scale)
+    } else {
+        round = ((args.o0 ~mod+ args.o1) ~mod+ 1) ~mod* scale
+        shift += 1
+    }
+    limit = ((1 as base.u32) << args.depth) - 1
+    if this.vector[0] {
+        if (args.bi <> 0) and (not this.vector[1]) {
+            return base."#bad argument"
+        }
+        computed = this.emit4!(dst: args.dst, stride: args.stride, w: args.width & 127,
+                h: args.height & 127, bi: args.bi <> 0, shift: shift, bias: round, limit: limit,
+                w0: args.w0, w1: args.w1)
+        if not computed {
+            return base."#bad argument"
+        }
+        return ok
+    } else if (args.bi <> 0) and this.vector[1] {
+        return base."#bad argument"
+    }
+    while (y < args.height) and (y < 64) {
+        pos = (y as base.u64) * (args.stride as base.u64)
+        if pos > args.dst.length() {
+            return base."#bad argument"
+        }
+        dst = args.dst[pos ..]
+        x = 0
+        while (x < args.width) and (x < 64), inv y < 64, {
+            if dst.length() < 2 {
+                return base."#bad argument"
+            }
+            p = (y * 64) + x
+            raw = (this.block[p] ~mod* args.w0) ~mod+ round
+            if args.bi <> 0 {
+                raw ~mod+= this.block[4096 + p] ~mod* args.w1
+            }
+            if raw >= 0x80000000 {
+                raw = 0
+            }
+            raw = raw >> shift
+            raw = raw.min(no_more_than: limit)
+            word = dst[.. 2]
+            word.poke_u16le!(a: (raw & 65535) as base.u16)
+            dst = dst[2 ..]
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}
+
+// For two integer, equally weighted predictions Eq. 8-264 reduces to
+// ceil((a+b)/2). In each lane this equals (a|b) - floor((a^b)/2).
+// The minuend dominates in every 16-bit lane so no borrow crosses lanes.
+pub func motion_compensator.average!(dst: slice base.u8, stride: base.u32,
+        src0: roslice base.u8, stride0: base.u32,
+        src1: roslice base.u8, stride1: base.u32,
+        width: base.u32, height: base.u32) base.status {
+    var y : base.u64[..= 64]
+    var x : base.u32[..= 64]
+    var p : base.u64
+    var a : roslice base.u8
+    var b : roslice base.u8
+    var d : slice base.u8
+    var s : slice base.u8
+    var u : base.u64
+    var v : base.u64
+
+    if (args.width > 64) or (args.height > 64) {
+        return base."#bad argument"
+    }
+    while (y < (args.height as base.u64)) and (y < 64) {
+        p = y * (args.stride0 as base.u64)
+        if p > args.src0.length() {
+            return base."#bad argument"
+        }
+        a = args.src0[p ..]
+        p = y * (args.stride1 as base.u64)
+        if p > args.src1.length() {
+            return base."#bad argument"
+        }
+        b = args.src1[p ..]
+        p = y * (args.stride as base.u64)
+        if p > args.dst.length() {
+            return base."#bad argument"
+        }
+        d = args.dst[p ..]
+        x = 0
+        while ((x + 4) <= args.width) and (x <= 60), inv y < 64, {
+            if (a.length() < 8) or (b.length() < 8) or (d.length() < 8) {
+                return base."#bad argument"
+            }
+            u = a.peek_u64le()
+            v = b.peek_u64le()
+            s = d[.. 8]
+            s.poke_u64le!(a: (u | v) ~mod- (((u ^ v) >> 1) & 0x7FFF7FFF7FFF7FFF))
+            d = d[8 ..]
+            a = a[8 ..]
+            b = b[8 ..]
+            x += 4
+        }
+        while (x < args.width) and (x < 64), inv y < 64, {
+            if (a.length() < 2) or (b.length() < 2) or (d.length() < 2) {
+                return base."#bad argument"
+            }
+            u = a.peek_u16le() as base.u64
+            v = b.peek_u16le() as base.u64
+            s = d[.. 2]
+            s.poke_u16le!(a: ((((u | v) ~mod- ((u ^ v) >> 1))) & 65535) as base.u16)
+            d = d[2 ..]
+            a = a[2 ..]
+            b = b[2 ..]
+            x += 1
+        }
+        y += 1
+    }
+    return ok
+}

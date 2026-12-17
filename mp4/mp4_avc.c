@@ -91,17 +91,16 @@ mp4_avc_config(mp4_avc_reader* reader, avc_nal_visitor visit, void* context) {
 }
 
 static bool
-inside_edit(const mp4_avc_reader* reader, int64_t pts) {
-  const mp4_track_info* track = &reader->track;
+inside_edit(const mp4_track_info* track, uint32_t movie_scale, int64_t pts) {
   if (track->edit_start < 0) return true;
   if (pts < track->edit_start) return false;
   uint64_t ticks = (uint64_t)(pts - track->edit_start);
   uint64_t media_seconds = ticks / track->timescale;
-  uint64_t edit_seconds = track->edit_duration / reader->movie_scale;
+  uint64_t edit_seconds = track->edit_duration / movie_scale;
   if (media_seconds != edit_seconds) return media_seconds < edit_seconds;
   // Each cross product consists of two values no wider than 32 bits.
-  return (ticks % track->timescale) * reader->movie_scale <
-         (track->edit_duration % reader->movie_scale) * track->timescale;
+  return (ticks % track->timescale) * movie_scale <
+         (track->edit_duration % movie_scale) * track->timescale;
 }
 
 int
@@ -112,30 +111,42 @@ mp4_avc_next(mp4_avc_reader* reader, mp4_avc_packet* packet, const char** error)
     return -1;
   }
   reader->have_current = false;
+  int status = mp4_nal_timing_next(reader->cursor, &reader->track, reader->movie_scale, packet, error);
+  if (status > 0) {
+    reader->current = packet->sample;
+    reader->have_current = true;
+  }
+  return status;
+}
+
+int
+mp4_nal_timing_next(mp4_cursor* cursor, const mp4_track_info* track, uint32_t movie_scale,
+                    mp4_avc_packet* packet, const char** error) {
+  if (error) *error = NULL;
+  if (!cursor || !track || !movie_scale || !track->timescale || !packet) {
+    if (error) *error = "Invalid MP4 video timing.";
+    return -1;
+  }
   mp4_avc_packet next = {0};
   int status;
-  // Like FFmpeg's decoder, skip an empty sample, which a sample table can
-  // hold. A track run cannot.
+  // Empty samples in the sample table have no NALs to feed.
   do {
-    status = mp4_cursor_next(reader->cursor, &next.sample);
+    status = mp4_cursor_next(cursor, &next.sample);
   } while (status > 0 && !next.sample.size);
   if (status <= 0) {
-    if (status < 0 && error) *error = "Invalid MP4 AVC sample table.";
+    if (status < 0 && error) *error = "Invalid MP4 video sample table.";
     return status;
   }
-  const mp4_track_info* track = &reader->track;
   if (!mp4_time_ns(next.sample.dts, track->timescale, track->edit_start,
-                   track->edit_delay, reader->movie_scale, &next.dts_ns) ||
+                   track->edit_delay, movie_scale, &next.dts_ns) ||
       !mp4_time_ns(next.sample.pts, track->timescale, track->edit_start,
-                   track->edit_delay, reader->movie_scale, &next.pts_ns)) {
-    if (error) *error = "MP4 AVC timestamp is outside the nanosecond clock range.";
+                   track->edit_delay, movie_scale, &next.pts_ns)) {
+    if (error) *error = "MP4 video timestamp is outside the nanosecond clock range.";
     return -1;
   }
   // A sample marked discard (overlapping track fragments) is decoded and
   // not shown, as FFmpeg's decoder drops its picture.
-  next.in_edit = !next.sample.discard && inside_edit(reader, next.sample.pts);
-  reader->current = next.sample;
-  reader->have_current = true;
+  next.in_edit = !next.sample.discard && inside_edit(track, movie_scale, next.sample.pts);
   *packet = next;
   return 1;
 }

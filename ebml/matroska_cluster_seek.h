@@ -14,12 +14,18 @@ struct matroska_cluster_entry {
 
 struct matroska_cluster_map {
   size_t count;
+  bool unordered;
   struct matroska_cluster_entry entries[];
 };
 
 // Reads headers on demand on a seek worker. The caller owns the returned
 // immutable map (one free). On failure or cancellation use the full index.
 struct matroska_cluster_map* matroska_cluster_map_read(
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context);
+
+// HEVC can validate the entire span of overlapping Cluster times before
+// deciding on a restart. Keep entries in physical order even in this case.
+struct matroska_cluster_map* matroska_hevc_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context);
 
 #endif

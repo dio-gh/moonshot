@@ -244,9 +244,11 @@ static bool probe_frame(void* context, const struct vp9_play_frame* frame) {
   return --probe->remaining != 0 && !ferror(stdout);
 }
 
-// --bench FILE START_SECONDS COUNT THREADS CONVERT: headless decode
+// --bench FILE START_SECONDS COUNT THREADS CONVERT [WIDTH HEIGHT]: headless decode
 // throughput of COUNT pictures from the keyframe at or before START, with
-// (CONVERT 1) or without (0) the player's BGRA conversion. No pixels are kept.
+// (CONVERT 1) or without (0) the player's queue copy and BGRA conversion.
+// The optional client size uses the same aspect fit as the window. Native
+// size otherwise. The UI thread, swap chain and endpoint are not timed.
 #ifdef VP9_STAGE_TIMING
 extern double vp9_stage_seconds[3];
 extern unsigned long long vp9_stage_frames[3];
@@ -255,6 +257,7 @@ extern unsigned long long vp9_stage_frames[3];
 struct bench {
   unsigned remaining, count;
   bool convert;
+  int client_w, client_h;
   double convert_seconds;
   struct bitmap bitmap;
   LARGE_INTEGER* stamps;
@@ -273,7 +276,16 @@ static bool bench_frame(void* context, const struct vp9_play_frame* frame) {
     bool converted;
 #ifdef VIEWER_HAS_AV1
     if (frame->depth) {
-      converted = av1_convert(&bench->bitmap, frame, 0, 0);
+      // Zero dimensions select the scalar export oracle in av1_convert.
+      // Measure the actual player path instead, including its owned copy.
+      int tw = (int)frame->width, th = (int)frame->height;
+      if (bench->client_w) {
+        vp9_fit_viewport(bench->client_w, bench->client_h,
+                         frame->render_width ? frame->render_width : frame->width,
+                         frame->render_height ? frame->render_height : frame->height, &tw, &th);
+      }
+      converted = av1_store_output(&bench->bitmap, frame, tw, th, false) &&
+                  bench->bitmap.view_width && bench->bitmap.view_height;
     } else
 #endif
     converted = vp9_bitmap_convert(&bench->bitmap, frame);
@@ -296,10 +308,17 @@ static bool bench_frame(void* context, const struct vp9_play_frame* frame) {
 }
 
 static int run_bench(int argc, wchar_t** argv) {
-  if (argc != 7) return 2;
+  if (argc != 7 && argc != 9) return 2;
   double start = _wtof(argv[3]);
   unsigned count = (unsigned)_wtoi(argv[4]), threads = (unsigned)_wtoi(argv[5]);
+  if (!count || count > INT32_MAX || !threads || threads > 64) return 2;
   struct bench bench = {.remaining = count, .convert = _wtoi(argv[6]) != 0};
+  if (argc == 9) {
+    bench.client_w = _wtoi(argv[7]);
+    bench.client_h = _wtoi(argv[8]);
+    if (!bench.convert || bench.client_w <= 0 || bench.client_h <= 0 ||
+        bench.client_w > 32768 || bench.client_h > 32768) return 2;
+  }
   vp9_bitmap_convert_threads(threads);
   wchar_t* frames_path = NULL;
   size_t frames_length = 0;
@@ -310,7 +329,7 @@ static int run_bench(int argc, wchar_t** argv) {
   free(frames_path);
   bench.stamps = calloc(count + 1, sizeof *bench.stamps);
   FILE* file = vp9_open_source(argv[2]);
-  if (!file || !bench.stamps || !count || !threads) return 1;
+  if (!file || !bench.stamps) return 1;
   struct video_index* index = NULL;
   const char* detail = NULL;
   if (video_build_index(file, &index, NULL, NULL, &detail) != VP9_VIDEO_COMPLETE) {
@@ -323,9 +342,17 @@ static int run_bench(int argc, wchar_t** argv) {
   LARGE_INTEGER frequency, begin;
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&begin);
-  video_webm_remember(file, threads, index, key, NULL, bench_frame, NULL, &bench, &detail);
+  enum vp9_video_result result = video_webm_remember(file, threads, index, key, NULL,
+                                                       bench_frame, NULL, &bench, &detail);
   fclose(file);
-  if (bench.count < 2) return 1;
+  video_index_release(index);
+  if (bench.frames) fclose(bench.frames);
+  free(bench.bitmap.pixels);
+  if (bench.count < 2 || (bench.remaining && result != VP9_VIDEO_COMPLETE)) {
+    if (detail) fprintf(stderr, "vp9viewer: %s\n", detail);
+    free(bench.stamps);
+    return 1;
+  }
   double f = (double)frequency.QuadPart;
   double total = (double)(bench.stamps[bench.count - 1].QuadPart - begin.QuadPart) / f;
   // Exclude the start-up picture: steady rate over the remaining ones.
@@ -347,8 +374,9 @@ static int run_bench(int argc, wchar_t** argv) {
              vp9_stage_frames[i]);
   }
 #endif
-  if (bench.frames) fclose(bench.frames);
-  free(bench.bitmap.pixels);
+  if (bench.convert && bench.bitmap.view_width) {
+    printf("queue_bgra=%ux%u\n", bench.bitmap.view_width, bench.bitmap.view_height);
+  }
   free(bench.stamps);
   return 0;
 }
@@ -656,10 +684,10 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
     enum vp9_video_result result = video_seek_time(file, threads, table, at, 0, &c->info,
         seek_capture_frame, NULL, c, &detail);
     QueryPerformanceCounter(&t1);
-    static const char* const kinds[] = {"unchecked", "idr", "sei", "strict", "first"};
+    static const char* const kinds[] = {"unchecked", "idr", "sei", "strict", "first", "irap"};
     printf("provisional t=%ls result=%d restart=%s kind=%s back=%u sei=%x first_ms=%.1f"
            " total_ms=%.1f", argv[first_time + i], result == VP9_VIDEO_COMPLETE || c->got == pictures,
-           c->info.proven ? "proven" : "unverified", kinds[c->info.restart_kind % 5],
+           c->info.proven ? "proven" : "unverified", kinds[c->info.restart_kind % (sizeof kinds / sizeof kinds[0])],
            c->info.steps_back, c->info.recovery_sei,
            c->got ? seek_ms(t0, c->first_at) : -1.0, seek_ms(t0, t1));
     seek_print(c);
@@ -714,7 +742,7 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
       printf("redecide t=%ls %s marking_reads=%ld\n", argv[first_time + i],
              !answered ? "unanswered" : held ? "reseek" : "keep", avc_play_marking_reads - before);
     }
-    unsigned ref_equal = 0;
+    unsigned ref_equal = 0, ref_compared = 0;
     struct seek_reference ref = {.hasher = hasher};
     if (reference && index && timing.count && timing.count < (1u << 24)) {
       // The pictures of a decode from the first picture: no restart at all.
@@ -772,12 +800,16 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
                     !memcmp(c.hash, provisional[i].hash, c.got * sizeof(c.hash[0]));
         equal += same;
         if (!same) printf("MISMATCH t=%ls\n", argv[first_time + i]);
-        if (ref.hash) {
-          bool same_ref = c.got && frame + c.got <= ref.got &&
-                          !memcmp(c.hash, ref.hash + frame, c.got * sizeof(c.hash[0]));
-          ref_equal += same_ref;
-          printf("reference t=%ls %s\n", argv[first_time + i], same_ref ? "equal" : "differs");
-        }
+      }
+      // MP4 has no provisional table but can still check its indexed
+      // starts against uninterrupted output. Require the complete window.
+      if (ref.hash) {
+        ++ref_compared;
+        bool same_ref = c.got && frame + c.got <= ref.got &&
+                        (c.got == pictures || frame + c.got == timing.count) &&
+                        !memcmp(c.hash, ref.hash + frame, c.got * sizeof(c.hash[0]));
+        ref_equal += same_ref;
+        printf("reference t=%ls %s\n", argv[first_time + i], same_ref ? "equal" : "differs");
       }
     }
     // Keyframe arrows before the index: the adjacent Cue point's picture
@@ -831,9 +863,12 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
     printf("equal=%u/%u\n", equal, compared);
     if (equal != compared) status = 3;
     if (ref.hash) {
-      printf("reference_equal=%u/%u\n", ref_equal, compared);
-      if (ref_equal != compared) status = 3;
+      printf("reference_equal=%u/%u\n", ref_equal, ref_compared);
+      if (!ref_compared || ref_equal != ref_compared || ref.got != ref.capacity) status = 3;
       free(ref.hash);
+    } else if (reference) {
+      fputs("reference decode unavailable\n", stderr);
+      status = 3;
     }
     video_index_release(index);
   }

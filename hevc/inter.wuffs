@@ -1,0 +1,361 @@
+// H.265 V11, clauses 8.5.3.2.1 to 8.5.3.2.9. Motion candidates for
+// ordinary inter prediction (no screen content extensions).
+//
+// Each list entry contains, from least significant bits up:
+//   16-bit X and Y in quarter-luma units, two's complement,
+//   16-bit POC distance, biased by 32768 (clause 8.3.1),
+//   one long-term flag and the reference index plus one.
+// Zero denotes an unavailable prediction direction. The caller collects
+// the two lists of the available blocks from the frame grids (6.4).
+pub struct motion_candidates?(
+    entries: array[16] base.u64,
+    order: array[4] base.u32[..= 5],
+    selected: array[2] base.u64,
+)
+
+// Slot order A0, A1, B0, B1, B2, bottom-right, centre, requested refs.
+// top-level functions operate on a complete set of eight pairs.
+pub func motion_candidates.put!(slot: base.u32, first: base.u64, second: base.u64) {
+    if args.slot < 8 {
+        this.entries[args.slot * 2] = args.first
+        this.entries[(args.slot * 2) + 1] = args.second
+    }
+}
+
+pri func motion_candidates.distance(entry: base.u64) base.i32[-128 ..= 127] {
+    var biased: base.u32[..= 65535]
+    biased = ((args.entry >> 32) & 65535) as base.u32
+    if biased < 32640 {
+        return -128
+    }
+    if biased > 32895 {
+        return 127
+    }
+    return (biased as base.i32) - (32768 as base.i32)
+}
+
+// Equations 8-179..183, 8-193..197, 8-205..209. The reciprocal
+// truncates toward zero. The following right shift instead rounds down.
+// A multiple of 64 keeps the latter calculation unsigned.
+pri func motion_candidates.factor(td: base.i32[-128 ..= 127],
+        tb: base.i32[-128 ..= 127]) base.i32[-4096 ..= 4095] {
+    var magnitude: base.u32[..= 128]
+    var recip: base.i32[-16448 ..= 16448]
+    var biased: base.u32
+    if args.td <= -1 {
+        magnitude = ((0 as base.i32) - args.td) as base.u32
+    } else {
+        magnitude = args.td as base.u32
+    }
+    if magnitude == 0 {
+        return 0
+    }
+    recip = ((16384 + (magnitude >> 1)) / magnitude) as base.i32
+    if args.td <= -1 {
+        recip = (0 as base.i32) - recip
+    }
+    biased = ((4194336 as base.i32) + (args.tb * recip)) as base.u32
+    if biased < 3932160 {
+        return -4096
+    }
+    if biased >= 4456448 {
+        return 4095
+    }
+    return ((biased >> 6) as base.i32) - (65536 as base.i32)
+}
+
+pri func motion_candidates.scale_one(raw: base.u32,
+        factor: base.i32[-4096 ..= 4095]) base.u32[..= 65535] {
+    var v: base.i32[-32768 ..= 32767]
+    var product: base.i32[-134217728 ..= 134217728]
+    var r: base.u32
+    v = (((args.raw & 65535) ^ 32768) as base.i32) - (32768 as base.i32)
+    product = v * args.factor
+    if product <= -1 {
+        r = ((((0 as base.i32) - product) as base.u32) + 127) >> 8
+        if r >= 32768 {
+            return 32768
+        }
+        return (0 ~mod- r) & 65535
+    }
+    r = ((product as base.u32) + 127) >> 8
+    if r > 32767 {
+        return 32767
+    }
+    return r
+}
+
+pri func motion_candidates.scale(src: base.u64, target: base.u64) base.u32 {
+    var raw: base.u32
+    var factor: base.i32[-4096 ..= 4095]
+    raw = (args.src & 0xFFFF_FFFF) as base.u32
+    if ((args.target & 0x1_0000_0000_0000) <> 0) or
+            (((args.src ^ args.target) & 0xFFFF_0000_0000) == 0) {
+        return raw
+    }
+    factor = this.factor(td: this.distance(entry: args.src), tb: this.distance(entry: args.target))
+    return this.scale_one(raw: raw, factor: factor) |
+            (this.scale_one(raw: raw >> 16, factor: factor) << 16)
+}
+
+// Temporal candidates (8.5.3.2.8 and .9). If the collocated block is
+// bidirectional, its list number equals collocated_from_l0_flag except
+// for low-delay lists where the current prediction direction wins.
+pri func motion_candidates.temporal(direction: base.u32[..= 1],
+        choice: base.u32) base.u64 {
+    var i: base.u32[..= 14]
+    var src: base.u64
+    var target: base.u64
+    var pick: base.u32[..= 1]
+    target = this.entries[14 + args.direction]
+    if target == 0 {
+        return 0
+    }
+    pick = args.direction
+    if args.choice <= 1 {
+        pick = args.choice
+    }
+    i = 10
+    while i < 13 {
+        src = this.entries[i + pick]
+        if src == 0 {
+            src = this.entries[i + (pick ^ 1)]
+        }
+        if (src <> 0) and (((src ^ target) & 0x1_0000_0000_0000) == 0) {
+            return (target & 0xFFFF_FFFF_0000_0000) |
+                    (this.scale(src: src, target: target) as base.u64)
+        }
+        i += 2
+    }
+    return 0
+}
+
+// Scan either A0,A1 or B0,B1,B2 in order. Search both directions at
+// each location before moving to the next one. An entry with the same
+// POC but a different index is an exact match.
+pri func motion_candidates.spatial(direction: base.u32[..= 1],
+        begin: base.u32[..= 4], end: base.u32[..= 10],
+        exact: base.bool) base.u64 {
+    var mask: base.u64
+    var target: base.u64
+    var src: base.u64
+    var i: base.u32[..= 11]
+    target = this.entries[14 + args.direction]
+    mask = 0x1_0000_0000_0000
+    if args.exact {
+        mask = 0xFFFF_0000_0000
+    }
+    i = args.begin
+    while (i < args.end) and (i < 10) {
+        src = this.entries[i + args.direction]
+        if (src <> 0) and (((src ^ target) & mask) == 0) {
+            return src
+        }
+        src = this.entries[i + (args.direction ^ 1)]
+        if (src <> 0) and (((src ^ target) & mask) == 0) {
+            return src
+        }
+        i += 2
+    }
+    return 0
+}
+
+// AMVP, equations 8-170..197. If neither left-hand block is available,
+// an exact upper match becomes candidate A. Only in this case may
+// candidate B use a scaled motion vector from above.
+pri func motion_candidates.predictor(direction: base.u32[..= 1],
+        second: base.bool, choice: base.u32) base.u32 {
+    var left: base.bool
+    var target: base.u64
+    var a: base.u64
+    var b: base.u64
+    var first_mv: base.u32
+    var other_mv: base.u32
+    left = (this.entries[0] | this.entries[1] | this.entries[2] | this.entries[3]) <> 0
+    target = this.entries[14 + args.direction]
+    if left {
+        a = this.spatial(direction: args.direction, begin: 0, end: 4, exact: true)
+        if a == 0 {
+            a = this.spatial(direction: args.direction, begin: 0, end: 4, exact: false)
+        }
+    } else {
+        a = this.spatial(direction: args.direction, begin: 4, end: 10, exact: true)
+    }
+    if a <> 0 {
+        first_mv = this.scale(src: a, target: target)
+        if not args.second {
+            return first_mv
+        }
+    }
+    b = this.spatial(direction: args.direction, begin: 4, end: 10, exact: left)
+    if b <> 0 {
+        other_mv = this.scale(src: b, target: target)
+        if a == 0 {
+            if not args.second {
+                return other_mv
+            }
+        } else if other_mv <> first_mv {
+            return other_mv
+        }
+    }
+    if args.second and (a == 0) and (b == 0) {
+        return 0
+    }
+    return (this.temporal(direction: args.direction, choice: args.choice) & 0xFFFF_FFFF) as base.u32
+}
+
+// Add MVD independently in the two residue rings modulo 65536 (8-94..97).
+pub func motion_candidates.explicit_mv(direction: base.u32, second: base.bool,
+        choice: base.u32, mvd: base.u32) base.u32 {
+    var v: base.u32
+    if (args.direction > 1) or (this.entries[14 + (args.direction & 1)] == 0) {
+        return 0
+    }
+    v = this.predictor(direction: args.direction & 1, second: args.second, choice: args.choice)
+    return ((v ~mod+ args.mvd) & 65535) |
+            (((v & 0xFFFF_0000) ~mod+ args.mvd) & 0xFFFF_0000)
+}
+
+// Merge, 8.5.3.2.2 through .5. Prune only the prescribed pairs.
+// Unavailable slots have two zero words. They cannot compare equal to
+// a candidate, even a predictor using index 0 and zero displacement.
+pri func motion_candidates.same(x: base.u32[..= 4], y: base.u32[..= 4]) base.bool {
+    return (this.entries[args.x * 2] == this.entries[args.y * 2]) and
+            (this.entries[(args.x * 2) + 1] == this.entries[(args.y * 2) + 1])
+}
+
+pri func motion_candidates.merge_spatial!() base.u32[..= 4] {
+    var count: base.u32[..= 4]
+    // A1
+    if (this.entries[2] | this.entries[3]) <> 0 {
+        this.order[0] = 1
+        count = 1
+    }
+    // B1
+    if (count < 4) and ((this.entries[6] | this.entries[7]) <> 0) and (not this.same(x: 3, y: 1)) {
+        this.order[count] = 3
+        count += 1
+    }
+    // B0
+    if (count < 4) and ((this.entries[4] | this.entries[5]) <> 0) and (not this.same(x: 2, y: 3)) {
+        this.order[count] = 2
+        count += 1
+    }
+    // A0
+    if (count < 4) and ((this.entries[0] | this.entries[1]) <> 0) and (not this.same(x: 0, y: 1)) {
+        this.order[count] = 0
+        count += 1
+    }
+    // B2
+    if (count < 4) and ((this.entries[8] | this.entries[9]) <> 0) and
+            (not this.same(x: 4, y: 1)) and (not this.same(x: 4, y: 3)) {
+        this.order[count] = 4
+        count += 1
+    }
+    return count
+}
+
+// Resolve a merge index. The index itself caps the prefix to construct.
+// Slots 5 and 6 are consumed. Counts specify each reference list length,
+// with an empty L1 for P slices.
+pub func motion_candidates.merge!(index: base.u32, count0: base.u32,
+        count1: base.u32, choice: base.u32, narrow: base.bool) {
+    var size: base.u32[..= 4]
+    var remaining: base.u32
+    var first: base.u64
+    var second: base.u64
+    var pair: base.u32[..= 2]
+    var newer: base.u32
+    var older: base.u32
+    var a: base.u32[..= 5]
+    var b: base.u32[..= 5]
+    var zero_ref: base.u32[..= 4]
+    this.selected[0] = 0
+    this.selected[1] = 0
+    if args.index > 4 {
+        return nothing
+    }
+    size = this.merge_spatial!()
+    if (args.index < size) and (args.index < 4) {
+        b = this.order[args.index]
+        this.selected[0] = this.entries[b * 2]
+        if (not args.narrow) or (this.selected[0] == 0) {
+            this.selected[1] = this.entries[(b * 2) + 1]
+        }
+        return nothing
+    }
+    if args.index < size {
+        return nothing
+    }
+    remaining = args.index - size
+    first = this.temporal(direction: 0, choice: args.choice)
+    second = this.temporal(direction: 1, choice: args.choice)
+    if (first | second) <> 0 {
+        if remaining == 0 {
+            this.selected[0] = first
+            if (not args.narrow) or (first == 0) {
+                this.selected[1] = second
+            }
+            return nothing
+        }
+        remaining -= 1
+        if size < 4 {
+            this.entries[10] = first
+            this.entries[11] = second
+            this.order[size] = 5
+            size += 1
+        }
+    }
+
+    // Table 8-7 pairs each new candidate with all its predecessors.
+    // Append only unequal predictions, without feeding combinations back.
+    if args.count1 <> 0 {
+        newer = 1
+        while (newer < size) and (newer < 4) {
+            older = 0
+            while (older < newer) and (older < 4) {
+                pair = 0
+                while (pair < 2) and (older < 4) and (newer < 4) {
+                    a = this.order[older]
+                    b = this.order[newer]
+                    if pair == 1 {
+                        b = this.order[older]
+                        a = this.order[newer]
+                    }
+                    first = this.entries[2 * a]
+                    second = this.entries[(2 * b) + 1]
+                    if (first <> 0) and (second <> 0) and
+                            (((first ^ second) & 0xFFFF_FFFF_FFFF) <> 0) {
+                        if remaining == 0 {
+                            this.selected[0] = first
+                            if not args.narrow {
+                                this.selected[1] = second
+                            }
+                            return nothing
+                        }
+                        remaining -= 1
+                    }
+                    pair += 1
+                }
+                older ~mod+= 1
+            }
+            newer ~mod+= 1
+        }
+    }
+
+    // A zero candidate cycles through the common prefix once. Every
+    // further entry uses reference zero. No later operation consumes its
+    // temporal metadata, so only the index field is needed.
+    if (remaining < args.count0) and (remaining <= 4) and
+            ((args.count1 == 0) or (remaining < args.count1)) {
+        zero_ref = remaining
+    }
+    this.selected[0] = ((zero_ref + 1) as base.u64) << 49
+    if (args.count1 <> 0) and (not args.narrow) {
+        this.selected[1] = this.selected[0]
+    }
+}
+
+pub func motion_candidates.merged(direction: base.u32) base.u64 {
+    return this.selected[args.direction & 1]
+}

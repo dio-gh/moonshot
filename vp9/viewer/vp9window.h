@@ -3,6 +3,23 @@
 
 #include "vp9play.h"
 
+// Shared by the window's aspect box and the headless --bench conversion.
+// Inputs are positive. Round down, with a minimum extent of one pixel.
+static inline void vp9_fit_viewport(int width, int height, uint32_t rw, uint32_t rh,
+                                    int* tw, int* th) {
+  int fit_width = width;
+  int fit_height = height;
+  if ((uint64_t)width * rh > (uint64_t)height * rw) {
+    fit_width = (int)(((uint64_t)height * rw) / rh);
+  } else {
+    fit_height = (int)(((uint64_t)width * rh) / rw);
+  }
+  if (!fit_width) fit_width = 1;
+  if (!fit_height) fit_height = 1;
+  *tw = fit_width;
+  *th = fit_height;
+}
+
 struct bitmap {
   uint32_t* pixels;
   size_t capacity;

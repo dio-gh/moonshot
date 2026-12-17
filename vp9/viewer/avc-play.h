@@ -3,12 +3,17 @@
 
 #include "vp9play.h"
 
-// H.264 video from an MP4 or Matroska track through the Wuffs h264 host. It
+// AVC or HEVC from an MP4 or Matroska track through its Wuffs decoder. It
 // shares the viewer's borrowed-frame, index and reverse-cache contracts with
 // VP9 and AV1. Display indices count the pictures inside the movie edit in
 // composition order. Decoding restarts at sync samples. A Matroska source
 // (EBML magic at byte zero) plays the track that viewer_detect_video selects,
 // with block timestamps as presentation times and keyframe flags as syncs.
+// NAL-based codecs that share this indexer and presenter.
+bool avc_play_supported_mp4(uint32_t codec);
+// Strict by default. Only the interactive player opts into timeline
+// markers for independently verified missing MP4 video samples.
+extern bool avc_play_recover_zeros;
 struct avc_play_index;
 enum vp9_video_result avc_play_build_index(FILE* source, struct avc_play_index** index,
     vp9_play_continue keep_going, void* context, const char** detail);
@@ -29,9 +34,9 @@ enum vp9_video_result avc_play_scan_video(FILE* source, struct vp9_video_timing*
 // A short ASCII description such as "H.264 High, 1920x1080, Matroska track 1".
 bool avc_play_index_describe(const struct avc_play_index* index, char* text, size_t capacity);
 
-// The H.264 TrackNumber that plays from a Matroska file: viewer_detect_video's
+// The AVC or HEVC TrackNumber that plays from a Matroska file: viewer_detect_video's
 // choice or, when Info or Tracks follow the Clusters, the first enabled
-// default H.264 track the SeekHead leads to, else the first one. Restores the
+// default AVC or HEVC track the SeekHead leads to, else the first one. Restores the
 // file position. VP9_VIDEO_NO_TRACK when another codec's track is selected.
 enum vp9_video_result avc_play_matroska_track(FILE* source, uint64_t* track,
     vp9_play_continue keep_going, void* context, const char** detail);
@@ -72,10 +77,10 @@ enum { AVC_SKIPPED_PENDING = 64 };
 // window are taken to be shown before it. Shown pictures are those an indexed
 // run shows from the picture at time_ns, numbered from number_base.
 struct avc_cue_table;
-// VP9_VIDEO_UNSUPPORTED: not Matroska H.264, invalid timestamp scale, or a
+// VP9_VIDEO_UNSUPPORTED: not Matroska AVC or HEVC, invalid timestamp scale, or a
 // track whose blocks may fail to decode.
 enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out, uint64_t* scale,
-    vp9_play_continue keep_going, void* context, const char** detail);
+    bool* hevc, vp9_play_continue keep_going, void* context, const char** detail);
 void avc_cue_table_retain(struct avc_cue_table* table);
 void avc_cue_table_release(struct avc_cue_table* table);
 // The first picture's time and, from Info's Duration, the end (INT64_MIN
@@ -96,7 +101,7 @@ bool avc_play_index_long_term_held(const struct avc_play_index* index, FILE* sou
 extern volatile long avc_play_marking_reads;
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
-    int64_t time_ns, uint64_t number_base,
+    uint64_t through, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info,
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail);
 

@@ -1,0 +1,526 @@
+// H.265 (V11), 8.7.2.5.3 through 8.7.2.5.8. The scheduler resolves the
+// neighbor identities, QPs, threshold indices and side protection flags.
+// This primitive operates on one group of four parallel eight-sample lines.
+pub struct deblock?(chosen: base.bool,)
+
+pri func deblock.at(src: roslice base.u8, i: base.u64[..= 0x7FFFFFFF]) base.u32[..= 65535] {
+    if (args.i >= args.src.length()) or ((args.i + 1) >= args.src.length()) {
+        return 0
+    }
+    return (args.src[args.i] as base.u32) | ((args.src[args.i + 1] as base.u32) << 8)
+}
+
+pri func deblock.put!(dst: slice base.u8, i: base.u64[..= 0x7FFFFFFF], value: base.u32) {
+    if (args.i < args.dst.length()) and ((args.i + 1) < args.dst.length()) {
+        args.dst[args.i] = (args.value & 255) as base.u8
+        args.dst[args.i + 1] = ((args.value >> 8) & 255) as base.u8
+    }
+}
+
+pri func deblock.distance(a: base.u32[..= 131070], b: base.u32[..= 131070]) base.u32[..= 131070] {
+    if args.a > args.b {
+        return args.a - args.b
+    }
+    return args.b ~sat- args.a
+}
+
+pri func deblock.near(sample: base.u32[..= 65535], target: base.u32, radius: base.u32[..= 768]) base.u32 {
+    return args.target.max(no_less_than: args.sample ~sat- args.radius).min(no_more_than: args.sample + args.radius)
+}
+
+// Signed delta uses bias 65536. Addition before the shift gives floor
+// rounding even for a negative numerator, without signed shift assumptions.
+pri func deblock.add(sample: base.u32[..= 65535], delta: base.u32[..= 131072],
+        radius: base.u32[..= 384], limit: base.u32) base.u32 {
+    var biased: base.u32[..= 131072]
+    biased = args.delta.max(no_less_than: 65536 - args.radius).min(no_more_than: 65536 + args.radius)
+    return args.limit.min(no_more_than: (args.sample + biased) ~sat- 65536)
+}
+
+// src starts at p3 of line zero, across and along are pitches in bytes.
+// Bits 0 and 1 of sides enable writes on sides P and Q independently.
+// beta and tc already include the bit depth multipliers.
+pub func deblock.filter!(src: slice base.u8, across: base.u32, along: base.u32,
+        beta: base.u32, tc: base.u32, limit: base.u32, sides: base.u32,
+        chroma: base.bool) base.status {
+    var a: base.u64[..= 0x100000]
+    var b: base.u64[..= 0x100000]
+    var i: base.u64[..= 0x300000]
+    var row: base.u32[..= 4]
+    var tc: base.u32[..= 384]
+    var beta: base.u32[..= 1024]
+    var dp: base.u32[..= 262140]
+    var dq: base.u32[..= 262140]
+    var lp: base.u32[..= 131070]
+    var lq: base.u32[..= 131070]
+    var dp0: base.u32[..= 131070]
+    var dq0: base.u32[..= 131070]
+    var p0: base.u32[..= 65535]
+    var p1: base.u32[..= 65535]
+    var p2: base.u32[..= 65535]
+    var p3: base.u32[..= 65535]
+    var q0: base.u32[..= 65535]
+    var q1: base.u32[..= 65535]
+    var q2: base.u32[..= 65535]
+    var q3: base.u32[..= 65535]
+    var strong: base.bool
+    var edge: base.u32
+    var delta: base.u32[..= 131072]
+    var opposite: base.u32[..= 131072]
+    var secondary: base.u32[..= 131072]
+    var update: base.bool
+    if (args.across < 2) or (args.across > 0x100000) or
+            (args.along < 2) or (args.along > 0x100000) or
+            (args.tc > 384) or (args.beta > 1024) or (args.limit > 4095) {
+        return base."#bad argument"
+    }
+    a = args.across as base.u64
+    b = args.along as base.u64
+    if args.src.length() < ((7 * a) + (3 * b) + 2) {
+        return base."#bad argument"
+    }
+    tc = args.tc
+    beta = args.beta
+    if (tc == 0) or (args.sides == 0) {
+        return ok
+    }
+    if not args.chroma {
+        // Equations 8-352 through 8-369, and the two dSam tests.
+        strong = true
+        while row < 2 {
+            i = 0
+            if row == 1 {
+                i = 3 * b
+            }
+            p3 = this.at(src: args.src, i: i)
+            p2 = this.at(src: args.src, i: i + a)
+            p1 = this.at(src: args.src, i: i + (2 * a))
+            p0 = this.at(src: args.src, i: i + (3 * a))
+            q0 = this.at(src: args.src, i: i + (4 * a))
+            q1 = this.at(src: args.src, i: i + (5 * a))
+            q2 = this.at(src: args.src, i: i + (6 * a))
+            q3 = this.at(src: args.src, i: i + (7 * a))
+            lp = this.distance(a: p2 + p0, b: 2 * p1)
+            lq = this.distance(a: q2 + q0, b: 2 * q1)
+            if (2 * (lp + lq)) >= (beta >> 2) {
+                strong = false
+            } else if (this.distance(a: p3, b: p0) + this.distance(a: q3, b: q0)) >= (beta >> 3) {
+                strong = false
+            } else if this.distance(a: p0, b: q0) >= (((5 * tc) + 1) >> 1) {
+                strong = false
+            }
+            if row == 0 {
+                dp0 = lp
+                dq0 = lq
+            }
+            row += 1
+        }
+        dp = dp0 + lp
+        dq = dq0 + lq
+        if (dp + dq) >= beta {
+            return ok
+        }
+        edge = (beta + (beta >> 1)) >> 3
+    }
+
+    row = 0
+    while row < 4 {
+        i = (row as base.u64) * b
+        p1 = this.at(src: args.src, i: i + (2 * a))
+        p0 = this.at(src: args.src, i: i + (3 * a))
+        q0 = this.at(src: args.src, i: i + (4 * a))
+        q1 = this.at(src: args.src, i: i + (5 * a))
+        if strong {
+            // Equations 8-389 through 8-394. Load the complete line before
+            // replacing any sample, even if only one side may be written.
+            p3 = this.at(src: args.src, i: i)
+            p2 = this.at(src: args.src, i: i + a)
+            q2 = this.at(src: args.src, i: i + (6 * a))
+            q3 = this.at(src: args.src, i: i + (7 * a))
+            if (args.sides & 1) <> 0 {
+                this.put!(dst: args.src, i: i + (3 * a), value: this.near(sample: p0,
+                        target: (p2 + (2 * p1) + (2 * p0) + (2 * q0) + q1 + 4) >> 3, radius: 2 * tc))
+                this.put!(dst: args.src, i: i + (2 * a), value: this.near(sample: p1,
+                        target: (p2 + p1 + p0 + q0 + 2) >> 2, radius: 2 * tc))
+                this.put!(dst: args.src, i: i + a, value: this.near(sample: p2,
+                        target: ((2 * p3) + (3 * p2) + p1 + p0 + q0 + 4) >> 3, radius: 2 * tc))
+            }
+            if (args.sides & 2) <> 0 {
+                this.put!(dst: args.src, i: i + (4 * a), value: this.near(sample: q0,
+                        target: (p1 + (2 * p0) + (2 * q0) + (2 * q1) + q2 + 4) >> 3, radius: 2 * tc))
+                this.put!(dst: args.src, i: i + (5 * a), value: this.near(sample: q1,
+                        target: (p0 + q0 + q1 + q2 + 2) >> 2, radius: 2 * tc))
+                this.put!(dst: args.src, i: i + (6 * a), value: this.near(sample: q2,
+                        target: (p0 + q0 + q1 + (3 * q2) + (2 * q3) + 4) >> 3, radius: 2 * tc))
+            }
+        } else {
+            // Equations 8-395 through 8-405, including the strict gate on
+            // the unclipped luma delta. Inputs are at most 16 bits here.
+            update = true
+            if args.chroma {
+                delta = (((524292 + (4 * q0) + p1) - (4 * p0)) - q1) >> 3
+            } else {
+                delta = (((1048584 + (9 * q0) + (3 * p1)) - (9 * p0)) - (3 * q1)) >> 4
+                if (delta <= (65536 - (10 * tc))) or (delta >= (65536 + (10 * tc))) {
+                    update = false
+                }
+            }
+            if update {
+                delta = delta.max(no_less_than: 65536 - tc).min(no_more_than: 65536 + tc)
+                opposite = 131072 - delta
+                if (args.sides & 1) <> 0 {
+                    if (not args.chroma) and (dp < edge) {
+                        p2 = this.at(src: args.src, i: i + a)
+                        secondary = ((65536 + ((p2 + p0 + 1) >> 1) + delta) - p1) >> 1
+                        this.put!(dst: args.src, i: i + (2 * a), value: this.add(
+                                sample: p1, delta: secondary, radius: tc >> 1, limit: args.limit))
+                    }
+                    this.put!(dst: args.src, i: i + (3 * a), value: this.add(
+                            sample: p0, delta: delta, radius: tc, limit: args.limit))
+                }
+                if (args.sides & 2) <> 0 {
+                    if (not args.chroma) and (dq < edge) {
+                        q2 = this.at(src: args.src, i: i + (6 * a))
+                        secondary = ((65536 + ((q2 + q0 + 1) >> 1) + opposite) - q1) >> 1
+                        this.put!(dst: args.src, i: i + (5 * a), value: this.add(
+                                sample: q1, delta: secondary, radius: tc >> 1, limit: args.limit))
+                    }
+                    this.put!(dst: args.src, i: i + (4 * a), value: this.add(
+                            sample: q0, delta: opposite, radius: tc, limit: args.limit))
+                }
+            }
+        }
+        row += 1
+    }
+    return ok
+}
+
+// H.265 equations 8-352 through 8-405. The host supplies four parallel
+// lines across an eight-cell edge. Each encoded sample is reconstructed
+// and already clipped to the selected 8 through 12 bit unsigned range.
+// Only contiguous rows or columns are vectorized.
+pub func deblock.stream!(src: slice base.u8, across: base.u32, along: base.u32,
+        beta: base.u32, tc: base.u32, limit: base.u32, sides: base.u32,
+        chroma: base.bool) base.status {
+    var status: base.status
+    if not this.chosen {
+        choose group = [group_x86_sse42]
+        this.chosen = true
+    }
+    status = this.group!(src: args.src, across: args.across, along: args.along,
+            beta: args.beta, tc: args.tc, limit: args.limit, sides: args.sides, chroma: args.chroma)
+    return status
+}
+
+pri func deblock.group!(src: slice base.u8, across: base.u32, along: base.u32,
+        beta: base.u32, tc: base.u32, limit: base.u32, sides: base.u32,
+        chroma: base.bool) base.status,
+        choosy,
+{
+    var status: base.status
+    status = this.filter!(src: args.src, across: args.across, along: args.along,
+            beta: args.beta, tc: args.tc, limit: args.limit, sides: args.sides, chroma: args.chroma)
+    return status
+}
+
+pri func deblock.group_x86_sse42!(src: slice base.u8, across: base.u32, along: base.u32,
+        beta: base.u32, tc: base.u32, limit: base.u32, sides: base.u32,
+        chroma: base.bool) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var util: base.x86_sse42_utility
+    var pitch: base.u64[..= 0x100000]
+    var off: base.u64[..= 0x700000]
+    var vertical: base.bool
+    var strong: base.bool
+    var dpv: base.u32
+    var dqv: base.u32
+    var beta: base.u32[..= 1024]
+    var tc: base.u32[..= 384]
+    var secondary: base.u32
+    var r0: slice base.u8
+    var r1: slice base.u8
+    var r2: slice base.u8
+    var r3: slice base.u8
+    var r4: slice base.u8
+    var r5: slice base.u8
+    var r6: slice base.u8
+    var r7: slice base.u8
+    var x0: base.x86_m128i
+    var x1: base.x86_m128i
+    var x2: base.x86_m128i
+    var x3: base.x86_m128i
+    var m0: base.x86_m128i
+    var m1: base.x86_m128i
+    var m2: base.x86_m128i
+    var m3: base.x86_m128i
+    var p3: base.x86_m128i
+    var p2: base.x86_m128i
+    var p1: base.x86_m128i
+    var p0: base.x86_m128i
+    var q0: base.x86_m128i
+    var q1: base.x86_m128i
+    var q2: base.x86_m128i
+    var q3: base.x86_m128i
+    var a0: base.x86_m128i
+    var a1: base.x86_m128i
+    var a2: base.x86_m128i
+    var b0: base.x86_m128i
+    var b1: base.x86_m128i
+    var b2: base.x86_m128i
+    var zero: base.x86_m128i
+    var maxval: base.x86_m128i
+    var two: base.x86_m128i
+    var four: base.x86_m128i
+    var plus: base.x86_m128i
+    var minus: base.x86_m128i
+    var bias: base.x86_m128i
+    var mid: base.x86_m128i
+    var dp: base.x86_m128i
+    var dq: base.x86_m128i
+    var jump: base.x86_m128i
+    var far: base.x86_m128i
+    var t: base.x86_m128i
+    var v: base.x86_m128i
+    var k: base.x86_m128i
+    var delta: base.x86_m128i
+    var mask: base.x86_m128i
+    var ep: base.x86_m128i
+    var eq: base.x86_m128i
+    if (args.tc > 384) or (args.beta > 1024) or (args.limit > 4095) or
+            (args.across > 0x100000) or (args.along > 0x100000) {
+        return base."#bad argument"
+    }
+    tc = args.tc
+    beta = args.beta
+    if args.src.length() < ((7 * (args.across as base.u64)) + (3 * (args.along as base.u64)) + 2) {
+        return base."#bad argument"
+    }
+    if (tc == 0) or (args.sides == 0) {
+        return ok
+    }
+    vertical = args.across == 2
+    if vertical {
+        if args.along < 16 {
+            return base."#bad argument"
+        }
+        pitch = args.along as base.u64
+    } else {
+        if (args.across < 8) or (args.along <> 2) {
+            return base."#bad argument"
+        }
+        pitch = args.across as base.u64
+    }
+    r0 = args.src
+    off = 1 * pitch
+    if off > args.src.length() {
+        return base."#bad argument"
+    }
+    r1 = args.src[off ..]
+    off = 2 * pitch
+    if off > args.src.length() {
+        return base."#bad argument"
+    }
+    r2 = args.src[off ..]
+    off = 3 * pitch
+    if off > args.src.length() {
+        return base."#bad argument"
+    }
+    r3 = args.src[off ..]
+    if vertical {
+        if (r0.length() < 16) or (r1.length() < 16) or
+                (r2.length() < 16) or (r3.length() < 16) {
+            return base."#bad argument"
+        }
+        // Transpose four rows so lane k is line k for every sample.
+        x0 = util.make_m128i_slice128(a: r0[.. 16])
+        x1 = util.make_m128i_slice128(a: r1[.. 16])
+        x2 = util.make_m128i_slice128(a: r2[.. 16])
+        x3 = util.make_m128i_slice128(a: r3[.. 16])
+        m0 = x0._mm_unpacklo_epi16(b: x1)
+        m1 = x2._mm_unpacklo_epi16(b: x3)
+        m2 = x0._mm_unpackhi_epi16(b: x1)
+        m3 = x2._mm_unpackhi_epi16(b: x3)
+        p3 = m0._mm_unpacklo_epi32(b: m1)
+        p2 = p3._mm_srli_si128(imm8: 8)
+        p1 = m0._mm_unpackhi_epi32(b: m1)
+        p0 = p1._mm_srli_si128(imm8: 8)
+        q0 = m2._mm_unpacklo_epi32(b: m3)
+        q1 = q0._mm_srli_si128(imm8: 8)
+        q2 = m2._mm_unpackhi_epi32(b: m3)
+        q3 = q2._mm_srli_si128(imm8: 8)
+    } else {
+        off = 4 * pitch
+        if off > args.src.length() {
+            return base."#bad argument"
+        }
+        r4 = args.src[off ..]
+        off = 5 * pitch
+        if off > args.src.length() {
+            return base."#bad argument"
+        }
+        r5 = args.src[off ..]
+        off = 6 * pitch
+        if off > args.src.length() {
+            return base."#bad argument"
+        }
+        r6 = args.src[off ..]
+        off = 7 * pitch
+        if off > args.src.length() {
+            return base."#bad argument"
+        }
+        r7 = args.src[off ..]
+        if (r0.length() < 8) or (r1.length() < 8) or
+                (r2.length() < 8) or (r3.length() < 8) or
+                (r4.length() < 8) or (r5.length() < 8) or
+                (r6.length() < 8) or (r7.length() < 8) {
+            return base."#bad argument"
+        }
+        p3 = util.make_m128i_single_u64(a: r0.peek_u64le())
+        p2 = util.make_m128i_single_u64(a: r1.peek_u64le())
+        p1 = util.make_m128i_single_u64(a: r2.peek_u64le())
+        p0 = util.make_m128i_single_u64(a: r3.peek_u64le())
+        q0 = util.make_m128i_single_u64(a: r4.peek_u64le())
+        q1 = util.make_m128i_single_u64(a: r5.peek_u64le())
+        q2 = util.make_m128i_single_u64(a: r6.peek_u64le())
+        q3 = util.make_m128i_single_u64(a: r7.peek_u64le())
+    }
+    if not args.chroma {
+        dp = p0._mm_add_epi16(b: p2)._mm_sub_epi16(b: p1._mm_slli_epi16(imm8: 1))._mm_abs_epi16()
+        dq = q0._mm_add_epi16(b: q2)._mm_sub_epi16(b: q1._mm_slli_epi16(imm8: 1))._mm_abs_epi16()
+        dpv = (dp._mm_extract_epi16(imm8: 0) as base.u32) + (dp._mm_extract_epi16(imm8: 3) as base.u32)
+        dqv = (dq._mm_extract_epi16(imm8: 0) as base.u32) + (dq._mm_extract_epi16(imm8: 3) as base.u32)
+        if (dpv ~mod+ dqv) >= beta {
+            return ok
+        }
+        // The largest of lines 0 and 3 controls each strong criterion.
+        t = dp._mm_add_epi16(b: dq)
+        jump = p0._mm_sub_epi16(b: q0)._mm_abs_epi16()
+        far = p3._mm_sub_epi16(b: p0)._mm_abs_epi16()._mm_add_epi16(b: q3._mm_sub_epi16(b: q0)._mm_abs_epi16())
+        t = t._mm_max_epu16(b: t._mm_srli_si128(imm8: 6))
+        jump = jump._mm_max_epu16(b: jump._mm_srli_si128(imm8: 6))
+        far = far._mm_max_epu16(b: far._mm_srli_si128(imm8: 6))
+        strong = ((2 * (t._mm_extract_epi16(imm8: 0) as base.u32)) < (beta >> 2)) and
+                ((jump._mm_extract_epi16(imm8: 0) as base.u32) < (((5 * tc) + 1) >> 1)) and
+                ((far._mm_extract_epi16(imm8: 0) as base.u32) < (beta >> 3))
+    }
+    zero = util.make_m128i_zeroes()
+    maxval = util.make_m128i_repeat_u16(a: args.limit as base.u16)
+    plus = util.make_m128i_repeat_u16(a: tc as base.u16)
+    minus = zero._mm_sub_epi16(b: plus)
+    a2 = p2
+    a1 = p1
+    a0 = p0
+    b0 = q0
+    b1 = q1
+    b2 = q2
+    if strong {
+        // Eight nonnegative weights. Even 8 * 4095 + 4 fits int16.
+        two = util.make_m128i_repeat_u16(a: 2)
+        four = util.make_m128i_repeat_u16(a: 4)
+        plus = plus._mm_slli_epi16(imm8: 1)
+        minus = minus._mm_slli_epi16(imm8: 1)
+        mid = p0._mm_add_epi16(b: q0)
+        if (args.sides & 1) <> 0 {
+            t = mid._mm_add_epi16(b: p1)
+            a0 = t._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: p2)._mm_add_epi16(b: q1)._mm_add_epi16(b: four)._mm_srli_epi16(imm8: 3)
+            t = t._mm_add_epi16(b: p2)
+            a1 = t._mm_add_epi16(b: two)._mm_srli_epi16(imm8: 2)
+            a2 = t._mm_add_epi16(b: p3._mm_add_epi16(b: p2)._mm_slli_epi16(imm8: 1))._mm_add_epi16(b: four)._mm_srli_epi16(imm8: 3)
+            a0 = a0._mm_max_epi16(b: p0._mm_add_epi16(b: minus))._mm_min_epi16(b: p0._mm_add_epi16(b: plus))
+            a1 = a1._mm_max_epi16(b: p1._mm_add_epi16(b: minus))._mm_min_epi16(b: p1._mm_add_epi16(b: plus))
+            a2 = a2._mm_max_epi16(b: p2._mm_add_epi16(b: minus))._mm_min_epi16(b: p2._mm_add_epi16(b: plus))
+        }
+        if (args.sides & 2) <> 0 {
+            t = mid._mm_add_epi16(b: q1)
+            b0 = t._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: q2)._mm_add_epi16(b: p1)._mm_add_epi16(b: four)._mm_srli_epi16(imm8: 3)
+            t = t._mm_add_epi16(b: q2)
+            b1 = t._mm_add_epi16(b: two)._mm_srli_epi16(imm8: 2)
+            b2 = t._mm_add_epi16(b: q3._mm_add_epi16(b: q2)._mm_slli_epi16(imm8: 1))._mm_add_epi16(b: four)._mm_srli_epi16(imm8: 3)
+            b0 = b0._mm_max_epi16(b: q0._mm_add_epi16(b: minus))._mm_min_epi16(b: q0._mm_add_epi16(b: plus))
+            b1 = b1._mm_max_epi16(b: q1._mm_add_epi16(b: minus))._mm_min_epi16(b: q1._mm_add_epi16(b: plus))
+            b2 = b2._mm_max_epi16(b: q2._mm_add_epi16(b: minus))._mm_min_epi16(b: q2._mm_add_epi16(b: plus))
+        }
+    } else {
+        t = q0._mm_sub_epi16(b: p0)
+        v = q1._mm_sub_epi16(b: p1)
+        if args.chroma {
+            // 4 * (q0 - p0) - (q1 - p1) lies within +/-20475.
+            // Use an unsigned shift of the biased numerator.
+            delta = t._mm_slli_epi16(imm8: 2)._mm_sub_epi16(b: v).
+                    _mm_add_epi16(b: util.make_m128i_repeat_u16(a: 32772)).
+                    _mm_srli_epi16(imm8: 3)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 4096))
+        } else {
+            // Let k = 3*(q0-p0) - (q1-p1), in [-16380,16380].
+            // floor((3*k+8)/16) = floor(k/8) + floor((k+2*(k mod 8)+8)/16).
+            // Both pieces fit unsigned 16-bit after adding 16384.
+            k = t._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: t)._mm_sub_epi16(b: v)
+            v = k._mm_and_si128(b: util.make_m128i_repeat_u16(a: 7))._mm_slli_epi16(imm8: 1)
+            k = k._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 16384))
+            t = k._mm_add_epi16(b: v)._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 8))
+            delta = k._mm_srli_epi16(imm8: 3)._mm_add_epi16(b: t._mm_srli_epi16(imm8: 4)).
+                    _mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 3072))
+            t = util.make_m128i_repeat_u16(a: (10 * tc) as base.u16)
+            mask = delta._mm_abs_epi16()._mm_min_epu16(b: t)._mm_cmpeq_epi16(b: t)
+            plus = plus._mm_blendv_epi8(b: zero, mask: mask)
+            minus = minus._mm_blendv_epi8(b: zero, mask: mask)
+        }
+        delta = delta._mm_max_epi16(b: minus)._mm_min_epi16(b: plus)
+        if (args.sides & 1) <> 0 {
+            a0 = p0._mm_add_epi16(b: delta)._mm_max_epi16(b: zero)._mm_min_epi16(b: maxval)
+        }
+        if (args.sides & 2) <> 0 {
+            b0 = q0._mm_sub_epi16(b: delta)._mm_max_epi16(b: zero)._mm_min_epi16(b: maxval)
+        }
+        if not args.chroma {
+            secondary = (beta + (beta >> 1)) >> 3
+            plus = plus._mm_srli_epi16(imm8: 1)
+            minus = zero._mm_sub_epi16(b: plus)
+            bias = util.make_m128i_repeat_u16(a: 8192)
+            mid = util.make_m128i_repeat_u16(a: 4096)
+            if ((args.sides & 1) <> 0) and (dpv < secondary) {
+                t = p2._mm_avg_epu16(b: p0)._mm_sub_epi16(b: p1)._mm_add_epi16(b: delta)
+                t = t._mm_add_epi16(b: bias)._mm_srli_epi16(imm8: 1)._mm_sub_epi16(b: mid)
+                t = t._mm_max_epi16(b: minus)._mm_min_epi16(b: plus)
+                a1 = p1._mm_add_epi16(b: t)._mm_max_epi16(b: zero)._mm_min_epi16(b: maxval)
+            }
+            if ((args.sides & 2) <> 0) and (dqv < secondary) {
+                t = q2._mm_avg_epu16(b: q0)._mm_sub_epi16(b: q1)._mm_sub_epi16(b: delta)
+                t = t._mm_add_epi16(b: bias)._mm_srli_epi16(imm8: 1)._mm_sub_epi16(b: mid)
+                t = t._mm_max_epi16(b: minus)._mm_min_epi16(b: plus)
+                b1 = q1._mm_add_epi16(b: t)._mm_max_epi16(b: zero)._mm_min_epi16(b: maxval)
+            }
+        }
+    }
+
+    if vertical {
+        if (r0.length() < 16) or (r1.length() < 16) or
+                (r2.length() < 16) or (r3.length() < 16) {
+            return base."#bad argument"
+        }
+        m0 = p3._mm_unpacklo_epi16(b: a2)
+        m1 = a1._mm_unpacklo_epi16(b: a0)
+        m2 = b0._mm_unpacklo_epi16(b: b1)
+        m3 = b2._mm_unpacklo_epi16(b: q3)
+        x0 = m0._mm_unpacklo_epi32(b: m1)
+        x1 = m2._mm_unpacklo_epi32(b: m3)
+        x2 = m0._mm_unpackhi_epi32(b: m1)
+        x3 = m2._mm_unpackhi_epi32(b: m3)
+        x0._mm_unpacklo_epi64(b: x1).store_slice128!(a: r0[.. 16])
+        x0._mm_unpackhi_epi64(b: x1).store_slice128!(a: r1[.. 16])
+        x2._mm_unpacklo_epi64(b: x3).store_slice128!(a: r2[.. 16])
+        x2._mm_unpackhi_epi64(b: x3).store_slice128!(a: r3[.. 16])
+    } else {
+        if (r1.length() < 8) or (r2.length() < 8) or (r3.length() < 8) or
+                (r4.length() < 8) or (r5.length() < 8) or (r6.length() < 8) {
+            return base."#bad argument"
+        }
+        a2.store_slice64!(a: r1[.. 8])
+        a1.store_slice64!(a: r2[.. 8])
+        a0.store_slice64!(a: r3[.. 8])
+        b0.store_slice64!(a: r4[.. 8])
+        b1.store_slice64!(a: r5[.. 8])
+        b2.store_slice64!(a: r6[.. 8])
+    }
+    return ok
+}

@@ -1,0 +1,254 @@
+// H.265 V11 7.3.8, 7.4.9, Tables 9-43 and 9-45..9-48.
+// The caller supplies sizes and neighbour-derived context increments.
+// This file handles variable length binarizations and validates their bounds.
+
+// Table 9-45. Return the PartMode, using 3 for PART_NxN in either mode.
+pub func cabac_reader.part_mode!(src: roslice base.u8, intra: base.u32,
+        log2_cb: base.u32, min_cb_log2: base.u32, amp: base.u32) base.u32[..= 7] {
+    var b: base.u32[..= 1]
+    var horizontal: base.u32[..= 1]
+    if (args.min_cb_log2 < 3) or (args.min_cb_log2 > args.log2_cb) or
+            (args.log2_cb > 6) or (args.intra > 1) or (args.amp > 1) {
+        this.bits.bad = true
+        return 0
+    }
+    if (args.intra <> 0) and (args.log2_cb <> args.min_cb_log2) {
+        return 0
+    }
+    b = this.bin!(src: args.src, ctx: CTX_PART_MODE)
+    if b <> 0 {
+        return 0
+    }
+    if args.intra <> 0 {
+        return 3
+    }
+    horizontal = this.bin!(src: args.src, ctx: CTX_PART_MODE + 1)
+    if args.log2_cb == args.min_cb_log2 {
+        if (horizontal == 0) and (args.log2_cb > 3) {
+            b = this.bin!(src: args.src, ctx: CTX_PART_MODE + 2)
+            if b == 0 {
+                return 3
+            }
+        }
+    } else if args.amp <> 0 {
+        b = this.bin!(src: args.src, ctx: CTX_PART_MODE + 3)
+        if b == 0 {
+            b = this.bypass!(src: args.src)
+            return (6 - (horizontal << 1)) + b
+        }
+    }
+    return 2 - horizontal
+}
+
+pub func cabac_reader.mpm_idx!(src: roslice base.u8) base.u32[..= 2] {
+    var b: base.u32[..= 1]
+    b = this.bypass!(src: args.src)
+    if b == 0 {
+        return 0
+    }
+    b = this.bypass!(src: args.src)
+    return 1 + b
+}
+
+pub func cabac_reader.chroma_mode!(src: roslice base.u8) base.u32[..= 4] {
+    var b: base.u32[..= 1]
+    var value: base.u32
+    b = this.bin!(src: args.src, ctx: CTX_INTRA_CHROMA_PRED_MODE)
+    if b == 0 {
+        return 4
+    }
+    value = this.bypass_n!(src: args.src, n: 2)
+    return value & 3
+}
+
+pub func cabac_reader.inter_pred_idc!(src: roslice base.u8, ct_depth: base.u32,
+        width: base.u32, height: base.u32) base.u32[..= 2] {
+    var b: base.u32[..= 1]
+    if (args.ct_depth > 3) or (args.width > 64) or (args.height > 64) {
+        this.bits.bad = true
+        return 0
+    }
+    if (args.width + args.height) <> 12 {
+        b = this.bin!(src: args.src, ctx: CTX_INTER_PRED_IDC + args.ct_depth)
+        if b <> 0 {
+            return 2
+        }
+    }
+    b = this.bin!(src: args.src, ctx: CTX_INTER_PRED_IDC + 4)
+    return b
+}
+
+// Truncated unary for merge_idx and ref_idx. One or two context-coded
+// decisions, respectively, and the remaining decisions in bypass mode.
+pub func cabac_reader.list_index!(src: roslice base.u8, count: base.u32,
+        merge: base.u32) base.u32[..= 14] {
+    var b: base.u32[..= 1]
+    var idx: base.u32[..= 14]
+    if (args.count < 1) or (args.count > 15) or (args.merge > 1) or
+            ((args.merge <> 0) and (args.count > 5)) {
+        this.bits.bad = true
+        return 0
+    }
+    while ((idx + 1) < args.count) and (idx < 14) {
+        if (idx == 0) and (args.merge <> 0) {
+            b = this.bin!(src: args.src, ctx: CTX_MERGE_IDX)
+        } else if (idx < 2) and (args.merge == 0) {
+            b = this.bin!(src: args.src, ctx: CTX_REF_IDX + idx)
+        } else {
+            b = this.bypass!(src: args.src)
+        }
+        if b == 0 {
+            break
+        }
+        idx += 1
+    }
+    return idx
+}
+
+// Section 9.3.3.3. For non-residual EG0 and EG1 an order above 15
+// already exceeds the largest representable MVD or delta QP.
+pri func cabac_reader.short_eg!(src: roslice base.u8, order: base.u32[..= 1]) base.u32[..= 65535] {
+    var b: base.u32[..= 1]
+    var n: base.u32[..= 15]
+    var suffix: base.u32
+    var prefix: base.u32
+    n = args.order
+    while true {
+        b = this.bypass!(src: args.src)
+        if b == 0 {
+            break
+        }
+        if n == 15 {
+            this.bits.bad = true
+            return 0
+        }
+        n += 1
+    }
+    prefix = ((1 as base.u32) << n) ~sat- ((1 as base.u32) << args.order)
+    suffix = this.bypass_n!(src: args.src, n: n)
+    return (prefix + (suffix & 32767)) & 65535
+}
+
+// Read flags for both components before reading magnitudes and signs.
+pub func cabac_reader.read_mvd!(src: roslice base.u8) base.status {
+    var greater0: array[2] base.u32[..= 1]
+    var greater1: array[2] base.u32[..= 1]
+    var i: base.u32[..= 2]
+    var v: base.u32[..= 65535]
+    var magnitude: base.i32[0 ..= 65537]
+    var sign: base.u32[..= 1]
+    greater0[0] = this.bin!(src: args.src, ctx: CTX_ABS_MVD_GREATER0_FLAG)
+    greater0[1] = this.bin!(src: args.src, ctx: CTX_ABS_MVD_GREATER0_FLAG)
+    if greater0[0] <> 0 {
+        greater1[0] = this.bin!(src: args.src, ctx: CTX_ABS_MVD_GREATER0_FLAG + 1)
+    }
+    if greater0[1] <> 0 {
+        greater1[1] = this.bin!(src: args.src, ctx: CTX_ABS_MVD_GREATER0_FLAG + 1)
+    }
+    while i < 2 {
+        this.mvd[i] = 0
+        if greater0[i] <> 0 {
+            magnitude = 1
+            if greater1[i] <> 0 {
+                v = this.short_eg!(src: args.src, order: 1)
+                magnitude = (v + 2) as base.i32
+            }
+            sign = this.bypass!(src: args.src)
+            if (magnitude > (32768 as base.i32)) or ((magnitude == 32768) and (sign == 0)) {
+                this.bits.bad = true
+                return "#invalid hevc nal or rbsp"
+            }
+            if sign <> 0 {
+                this.mvd[i] = -magnitude
+            } else {
+                this.mvd[i] = magnitude
+            }
+        }
+        i += 1
+    }
+    if this.bits.bad {
+        return "#invalid hevc nal or rbsp"
+    }
+    return ok
+}
+
+pub func cabac_reader.mvd_component(i: base.u32) base.i32 {
+    return this.mvd[args.i & 1]
+}
+
+// Section 9.3.3.10. The caller also checks the actual QpBdOffsetY limit.
+pub func cabac_reader.qp_delta!(src: roslice base.u8) base.i32 {
+    var n: base.u32[..= 5]
+    var b: base.u32[..= 1]
+    var suffix: base.u32[..= 65535]
+    var v: base.i32[0 ..= 65540]
+    while n < 5 {
+        b = this.bin!(src: args.src, ctx: CTX_CU_QP_DELTA_ABS + n.min(no_more_than: 1))
+        if b == 0 {
+            break
+        }
+        n += 1
+    }
+    if n == 0 {
+        return 0
+    }
+    if n == 5 {
+        suffix = this.short_eg!(src: args.src, order: 0)
+    }
+    v = (n + suffix) as base.i32
+    b = this.bypass!(src: args.src)
+    if (v > (50 as base.i32)) or ((v == 50) and (b == 0)) {
+        this.bits.bad = true
+        return 0
+    }
+    if b <> 0 {
+        return -v
+    }
+    return v
+}
+
+pub func cabac_reader.chroma_qp_offset_idx!(src: roslice base.u8, count: base.u32) base.u32[..= 5] {
+    var n: base.u32[..= 5]
+    var b: base.u32[..= 1]
+    if (args.count < 1) or (args.count > 6) {
+        this.bits.bad = true
+        return 0
+    }
+    while ((n + 1) < args.count) and (n < 5) {
+        b = this.bin!(src: args.src, ctx: CTX_CU_CHROMA_QP_OFFSET_IDX)
+        if b == 0 {
+            break
+        }
+        n += 1
+    }
+    return n
+}
+
+// Section 7.4.9.9. c in the syntax table is component minus one.
+pub func cabac_reader.cross_scale!(src: roslice base.u8, component: base.u32) base.i32 {
+    var n: base.u32[..= 4]
+    var c: base.u32[..= 1]
+    var b: base.u32[..= 1]
+    var v: base.i32[0 ..= 8]
+    if (args.component < 1) or (args.component > 2) {
+        this.bits.bad = true
+        return 0
+    }
+    c = args.component - 1
+    while n < 4 {
+        b = this.bin!(src: args.src, ctx: CTX_LOG2_RES_SCALE_ABS_PLUS1 + (4 * c) + n)
+        if b == 0 {
+            break
+        }
+        n += 1
+    }
+    if n == 0 {
+        return 0
+    }
+    v = ((1 as base.u32) << (n - 1)) as base.i32
+    b = this.bin!(src: args.src, ctx: CTX_RES_SCALE_SIGN_FLAG + c)
+    if b <> 0 {
+        return -v
+    }
+    return v
+}

@@ -9,6 +9,10 @@
 typedef struct mp4_index mp4_index;
 typedef struct mp4_cursor mp4_cursor;
 
+// A complete, independently bounded sample read. Empty and short reads
+// must be rejected at the I/O layer before attempting playback recovery.
+bool mp4_zero_sample(uint8_t* src, size_t size);
+
 // handler is MP4_TAG('v','i','d','e') or MP4_TAG('s','o','u','n') (an AVIF image
 // sequence or still image is video, README.md), and codec is
 // the sample-entry type. config_size is 0 for an entry whose decoder
@@ -17,7 +21,9 @@ typedef struct mp4_cursor mp4_cursor;
 // For av01 the configuration is the av1C payload (AV1CodecConfigurationRecord)
 // and for vp09 the complete vpcC payload, its version 1 FullBox header
 // included. An empty av1C, which leaves the sequence header to the samples,
-// gives a config_offset with a config_size of 0. colour reports the first
+// gives a config_offset with a config_size of 0. The same distinction
+// records an explicitly empty hev1 hvcC for players that handle in-band
+// Annex B. Missing or malformed records have no offset. colour reports the first
 // nclx or nclc colr box of a configured avc1, avc3, hvc1 or hev1 entry, or
 // of a configured
 // av01 or vp09 entry, as H.273 code points. nclc carries no range flag.

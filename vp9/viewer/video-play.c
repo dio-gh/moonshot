@@ -21,7 +21,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-enum codec { CODEC_VP9, CODEC_AV1, CODEC_AVC };
+// AVC and HEVC share a NAL transport. The selected track chooses the decoder.
+enum codec { CODEC_VP9, CODEC_AV1, CODEC_NAL };
 
 // Decoder pictures hidden after the leading ones: an ascending list.
 struct hidden_set {
@@ -95,8 +96,8 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
       if (!mp4_index_track(mp4, i, &track) || track.handler != MP4_TAG('v','i','d','e')) continue;
       video = true;
 #ifdef WUFFS_VIEWER_AVC
-      if (track.codec == MP4_TAG('a','v','c','1') || track.codec == MP4_TAG('a','v','c','3')) {
-        *codec = CODEC_AVC;
+      if (avc_play_supported_mp4(track.codec)) {
+        *codec = CODEC_NAL;
         decodable = true;
       }
 #endif
@@ -126,25 +127,25 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
   }
 #endif
 #ifdef WUFFS_VIEWER_AVC
-  // Matroska H.264 competes with VP9 and AV1 under one selection rule.
+  // Matroska AVC and HEVC compete with VP9 and AV1 under one selection rule.
   struct viewer_video_choice choice;
   enum vp9_video_result result = viewer_detect_video(source, &choice, live, context);
   if (result == VP9_VIDEO_COMPLETE) {
-    if (choice.codec == VIEWER_VIDEO_AVC) *codec = CODEC_AVC;
+    if (choice.codec == VIEWER_VIDEO_AVC || choice.codec == VIEWER_VIDEO_HEVC) *codec = CODEC_NAL;
     if (choice.codec == VIEWER_VIDEO_AV1) *codec = CODEC_AV1;
     return result;
   }
   if (result == VP9_VIDEO_ERROR) {
-    // Info or Tracks after the Clusters: only H.264 follows the SeekHead.
+    // Info or Tracks after the Clusters: only the AVC/HEVC reader follows the SeekHead.
     uint64_t track;
     const char* ignored;
     if (avc_play_matroska_track(source, &track, live, context, &ignored) == VP9_VIDEO_COMPLETE) {
-      *codec = CODEC_AVC;
+      *codec = CODEC_NAL;
       return VP9_VIDEO_COMPLETE;
     }
   }
-  if (result == VP9_VIDEO_NO_TRACK) *detail = "No enabled VP9, AV1 or H.264 track.";
-  if (result == VP9_VIDEO_UNSUPPORTED) *detail = "Unsupported video codec. Moonshot plays VP9, AV1 and H.264 video.";
+  if (result == VP9_VIDEO_NO_TRACK) *detail = "No enabled VP9, AV1, H.264 or HEVC track.";
+  if (result == VP9_VIDEO_UNSUPPORTED) *detail = "Unsupported video codec. Moonshot plays VP9, AV1, H.264 and HEVC video.";
 #else
   bool av1 = false;
   enum vp9_video_result result = viewer_detect_codec(source, &av1, live, context);
@@ -158,7 +159,7 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
 
 static enum codec index_codec(const struct video_index* index) {
 #ifdef WUFFS_VIEWER_AVC
-  if (index->avc) return CODEC_AVC;
+  if (index->avc) return CODEC_NAL;
 #endif
   return index->av1 ? CODEC_AV1 : CODEC_VP9;
 }
@@ -189,7 +190,7 @@ bool video_index_describe(const struct video_index* index, char* text, size_t ca
   if (index->raw) index = index->raw;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_describe(index->avc, text, capacity);
+    case CODEC_NAL: return avc_play_index_describe(index->avc, text, capacity);
 #endif
     case CODEC_AV1: return capacity > 3 && snprintf(text, capacity, "AV1") == 3;
     default: return capacity > 3 && snprintf(text, capacity, "VP9") == 3;
@@ -268,7 +269,7 @@ enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index
   index->discards = discards;
   switch (codec) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC:
+    case CODEC_NAL:
       result = avc_play_build_bounded_index(source, &index->avc, limit, live, context, detail);
       break;
 #endif
@@ -314,7 +315,7 @@ enum vp9_video_result video_scan_video(FILE* source, struct vp9_video_timing* ti
   }
   switch (codec) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_scan_video(source, timing, live, context, detail);
+    case CODEC_NAL: return avc_play_scan_video(source, timing, live, context, detail);
 #endif
     case CODEC_AV1: return av1_play_scan_video(source, timing, live, context, detail);
     default: return vp9_play_scan_video(source, timing, live, context, detail);
@@ -333,7 +334,7 @@ static bool decoder_timing(const struct video_index* index, struct vp9_video_tim
   if (!index) return false;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_timing(index->avc, timing);
+    case CODEC_NAL: return avc_play_index_timing(index->avc, timing);
 #endif
     case CODEC_AV1: return av1_play_index_timing(index->av1, timing);
     default: return vp9_play_index_timing(index->vp9, timing);
@@ -345,7 +346,7 @@ static bool decoder_frame_interval(const struct video_index* index, uint64_t fra
   if (!index) return false;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_frame_interval(index->avc, frame, pts, end);
+    case CODEC_NAL: return avc_play_index_frame_interval(index->avc, frame, pts, end);
 #endif
     case CODEC_AV1: return av1_play_index_frame_interval(index->av1, frame, pts, end);
     default: return vp9_play_index_frame_interval(index->vp9, frame, pts, end);
@@ -357,7 +358,7 @@ static bool decoder_adjacent_keyframe(const struct video_index* index,
   if (!index) return false;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_adjacent_keyframe(index->avc, current_frame, next, frame);
+    case CODEC_NAL: return avc_play_index_adjacent_keyframe(index->avc, current_frame, next, frame);
 #endif
     case CODEC_AV1: return av1_play_index_adjacent_keyframe(index->av1, current_frame, next, frame);
     default: return vp9_play_index_adjacent_keyframe(index->vp9, current_frame, next, frame);
@@ -368,7 +369,7 @@ static bool decoder_frame_at_time(const struct video_index* index, int64_t pts, 
   if (!index) return false;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_frame_at_time(index->avc, pts, frame);
+    case CODEC_NAL: return avc_play_index_frame_at_time(index->avc, pts, frame);
 #endif
     case CODEC_AV1: return av1_play_index_frame_at_time(index->av1, pts, frame);
     default: return vp9_play_index_frame_at_time(index->vp9, pts, frame);
@@ -517,7 +518,7 @@ enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
   enum vp9_video_result result;
   switch (codec) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC:
+    case CODEC_NAL:
       result = avc_play_remember(source, threads, index ? index->avc : NULL, first,
           cache ? &cache->avc : NULL, display, live, context, detail);
       break;
@@ -551,7 +552,7 @@ enum vp9_video_result video_webm_seek_for_reverse(FILE* source, unsigned threads
   present_through(&p, &display, &live, &context);
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC:
+    case CODEC_NAL:
       return avc_play_seek_for_reverse(source, threads, index->avc, first, &cache->avc,
           display, live, context, detail);
 #endif
@@ -580,7 +581,7 @@ enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
   present_through(&p, &display, &live, &context);
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC:
+    case CODEC_NAL:
       return avc_play_reverse_cached(source, threads, index->avc, first, loop, &cache->avc,
           display, live, context, detail);
 #endif
@@ -768,8 +769,9 @@ struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live
   // Edit lists, which hide pictures, are MP4 alone.
   struct avc_cue_table* avc = NULL;
   uint64_t scale = 0;
-  if (codec != CODEC_AVC || start != INT64_MIN || discards.count ||
-      avc_play_cue_table(source, &avc, &scale, live, context, &detail) != VP9_VIDEO_COMPLETE) {
+  bool hevc = false;
+  if (codec != CODEC_NAL || start != INT64_MIN || discards.count ||
+      avc_play_cue_table(source, &avc, &scale, &hevc, live, context, &detail) != VP9_VIDEO_COMPLETE) {
     _fseeki64(source, 0, SEEK_SET);
     return NULL;
   }
@@ -783,6 +785,20 @@ struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live
   table->scale = scale;
   table->references = 1;
   table->avc = avc;
+  if (hevc) {
+    // The count worker is already about to walk the entire file. Find
+    // structural Cluster boundaries first, off the decode worker. Large
+    // HDD-backed files can take more than an interactive seek's deadline.
+    // The map still has hard read, header and allocation limits. Never
+    // publish a partial walk or substitute positions claimed by Cues.
+    table->clusters = matroska_hevc_cluster_map_read(source, scale, live, context);
+    table->unavailable = !table->clusters;
+    if ((live && !live(context)) || !same_file(source, &table->stamp) ||
+        _fseeki64(source, 0, SEEK_SET)) {
+      video_seek_release(table);
+      return NULL;
+    }
+  }
   return table;
 #else
   (void)source, (void)live, (void)context;
@@ -839,7 +855,7 @@ bool video_index_restart_held(const struct video_index* index, FILE* source, int
         !matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
     index = index->raw;
   }
-  if (index && index_codec(index) == CODEC_AVC) {
+  if (index && index_codec(index) == CODEC_NAL) {
     return avc_play_index_long_term_held(index->avc, source, time_ns, held);
   }
 #endif
@@ -858,7 +874,7 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
   }
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
-    case CODEC_AVC: return avc_play_index_restart_offset(index->avc, time_ns, offset);
+    case CODEC_NAL: return avc_play_index_restart_offset(index->avc, time_ns, offset);
 #endif
     case CODEC_VP9: return vp9_play_index_restart_offset(index->vp9, time_ns, offset);
     case CODEC_AV1: return av1_play_index_restart_offset(index->av1, time_ns, offset);
@@ -879,7 +895,7 @@ static bool directory_live(void* opaque) {
   return !job->cancelled && GetTickCount64() - job->start < 500;
 }
 
-// Build once, only on the decoder worker's first time seek. SeekHead and
+// Build lazily if the count worker did not prepare a map. SeekHead and
 // Cue positions are untrusted: even a plausible Cluster at a claimed byte
 // position can be embedded inside a packet. Keep authored Cue *times* for
 // key navigation, but only jump to structural Segment-child boundaries.
@@ -910,18 +926,34 @@ enum { SEEK_WINDOWS = 9 };
 // The codec still checks block PTS, keyframes, reorder and dependencies.
 // A zero offset is the only permission to plan from the start of the file.
 static size_t seek_windows(const struct matroska_cluster_map* map, int64_t time_ns,
-                           struct viewer_cue* windows) {
+                           struct viewer_cue* windows, uint64_t* through) {
+  *through = 0;
   size_t lo = 0, hi = map->count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (map->entries[mid].time_ns <= time_ns) lo = mid + 1;
-    else hi = mid;
+  if (map->unordered) {
+    // Cluster timestamps can run backwards across track boundaries.
+    // Keep file order. Start before the first crossing and require the
+    // planner to include every later overlapping Cluster before counting
+    // the two following sync points. Never trust a Cue's byte position.
+    while (lo < hi && map->entries[lo].time_ns <= time_ns) ++lo;
+    for (size_t i = hi; i > lo; --i) {
+      if (map->entries[i - 1].time_ns <= time_ns) {
+        *through = map->entries[i - 1].offset;
+        break;
+      }
+    }
+  } else {
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      if (map->entries[mid].time_ns <= time_ns) lo = mid + 1;
+      else hi = mid;
+    }
   }
   size_t at = lo ? lo - 1 : 0, count = 0;
   for (size_t back = 0; count < SEEK_WINDOWS; back = back ? back * 2 : 1) {
     size_t pos = back < at ? at - back : 0;
     const struct matroska_cluster_entry* entry = &map->entries[pos];
-    if (map->entries[at].offset - entry->offset > VIEWER_SEEK_PLAN_BYTES) break;
+    uint64_t last = *through ? *through : map->entries[at].offset;
+    if (last - entry->offset > VIEWER_SEEK_PLAN_BYTES) break;
     windows[SEEK_WINDOWS - ++count] =
         (struct viewer_cue){pos ? entry->time_ns : INT64_MIN, pos ? entry->offset : 0};
     if (!pos) break;
@@ -939,7 +971,8 @@ enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
     return VP9_VIDEO_ERROR;
   }
   struct viewer_cue windows[SEEK_WINDOWS];
-  size_t count = seek_windows(map, time_ns, windows);
+  uint64_t through = 0;
+  size_t count = seek_windows(map, time_ns, windows, &through);
   const struct viewer_cue* starts = windows + SEEK_WINDOWS - count;
   if (table->av1) {
     return av1_play_seek_time(source, threads, starts, count, time_ns,
@@ -951,8 +984,8 @@ enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
   }
 #ifdef WUFFS_VIEWER_AVC
   if (table && table->avc) {
-    return avc_play_seek_time(source, threads, table->avc, starts, count, time_ns, number_base, info, display,
-                              live, context, detail);
+    return avc_play_seek_time(source, threads, table->avc, starts, count, through, time_ns,
+                              number_base, info, display, live, context, detail);
   }
 #endif
   (void)source, (void)threads, (void)time_ns, (void)number_base, (void)display, (void)live;

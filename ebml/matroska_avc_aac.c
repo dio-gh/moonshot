@@ -176,6 +176,7 @@ struct scan {
   uint64_t cluster_timestamp;
   uint64_t cluster_offset;
   uint64_t file_size;
+  uint64_t last_skip_end;
   bool seekable;
   struct matroska_scan_options options;
   bool stopped;
@@ -270,13 +271,31 @@ static bool seek_input(struct scan* scanner, uint64_t offset) {
 }
 
 static bool skip_bytes(struct scan* scanner, uint64_t count) {
-  if (scanner->seekable && count > EBML_MAX_CHUNK_SIZE) {
+  // Keep large sequential reads for dense runs of small packets. After
+  // a structural jump, the next refill usually only needs a few headers
+  // before skipping another large packet. A full-size refill at every
+  // jump can exhaust a seek probe's byte limit on video payload alone.
+  bool sparse = scanner->options.sparse_blocks && !scanner->options.read_payloads;
+  size_t chunk = sparse ? scanner->options.chunk_size : EBML_MAX_CHUNK_SIZE;
+  if (scanner->seekable && count > chunk) {
     uint64_t pos = wuffs_base__io_buffer__reader_position(&scanner->stream.src);
     if (pos > scanner->file_size || count > scanner->file_size - pos) {
       return damage(scanner, "truncated payload");
     }
+    if (sparse) {
+      // Interleaved audio can span several pages. Reserve twice the
+      // previous gap, rounded up to 4 KiB, within the caller's chunk.
+      size_t next = chunk;
+      if (scanner->last_skip_end && pos >= scanner->last_skip_end) {
+        uint64_t gap = pos - scanner->last_skip_end;
+        if (gap < chunk / 2) next = 4096 + (((size_t)gap * 2) & ~(size_t)4095);
+      }
+      scanner->stream.chunk_size = next < chunk ? next : chunk;
+      scanner->last_skip_end = pos + count;
+    }
     return seek_input(scanner, pos + count);
   }
+  if (sparse) scanner->stream.chunk_size = chunk;
   return ebml_stream_consume(&scanner->stream, count, NULL, NULL);
 }
 
@@ -819,7 +838,7 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
         .has_pts = !i || t->duration != 0,
         // FFmpeg's H.264 parser marks a key frame by its NAL units; in a
         // laced Block, only the first frame keeps the Block's flag here.
-        .random_access = (flags & 0x80) != 0 && (!i || t->track.codec != MATROSKA_AVC),
+        .random_access = (flags & 0x80) != 0 && (!i || (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC)),
         .lace_index = (uint32_t)i,
         .lace_count = (uint32_t)count,
         .cluster_offset = scanner->cluster_offset,
@@ -862,7 +881,8 @@ static bool finish_group(struct scan* scanner) {
   for (size_t i = 0; i < group->count; ++i) {
     group->packets[i].discard_padding_ns = group->padding;
     group->packets[i].random_access = !group->has_reference &&
-        (!group->packets[i].lace_index || t->track.codec != MATROSKA_AVC);
+        (!group->packets[i].lace_index ||
+         (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC));
     group->packets[i].duration_ns = duration_ns;
   }
   // A nonzero BlockDuration, wherever it is in the BlockGroup, times the

@@ -1,0 +1,267 @@
+// H.265 V11 9.3.2.2 through 9.3.2.6. A restart point follows
+// byte_alignment() so the previous RBSP byte is always nonzero. The
+// caller supplies the original escaped VCL NAL truncated at the end of
+// the substream. Entry offsets do count emulation prevention bytes.
+pub func cabac_reader.start_entry!(src: roslice base.u8, offset: base.u64,
+        slice_type: base.u32, slice_qp: base.i32, swap_init: base.u32,
+        previous: roslice base.u8) base.status {
+    var status: base.status
+    var which: base.u32[..= 2]
+    var j: base.u32[..= 185]
+    var state: base.u32[..= 128]
+    this.active = false
+    this.pcm = false
+    this.src_length = args.src.length()
+    status = this.bits.start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.bits.nal_unit_type() >= 32) or (args.offset < 2) or
+            (args.offset >= args.src.length()) or (args.slice_type > 2) or
+            (args.swap_init > 1) or ((args.slice_type == 2) and (args.swap_init <> 0)) {
+        this.bits.bad = true
+        return "#invalid hevc nal or rbsp"
+    }
+    this.bits.offset = args.offset
+    if args.previous.length() <> 0 {
+        status = this.restore_models!(src: args.previous)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        if args.slice_type < 2 {
+            which = 1 + ((args.slice_type ^ args.swap_init ^ 1) & 1)
+        }
+        while j < 185 {
+            state = this.initial_context(init_value: CTX_INIT_VALUE[which][j], slice_qp: args.slice_qp)
+            this.contexts[j] = (state & 127) as base.u8
+            j += 1
+        }
+        this.rice[0] = 0
+        this.rice[1] = 0
+        this.rice[2] = 0
+        this.rice[3] = 0
+    }
+    status = this.start_arithmetic!(src: args.src)
+    return status
+}
+
+// Only the adaptive states travel between WPP rows. The arithmetic
+// registers, read cursor and scratch arrays are local to the row.
+pub func cabac_reader.save_models!(dst: slice base.u8) base.status {
+    var j: base.u32[..= 185]
+    if this.bits.bad or (args.dst.length() <> 189) {
+        return "#invalid hevc nal or rbsp"
+    }
+    while j < 185 {
+        if args.dst.length() < 189 {
+            return "#invalid hevc nal or rbsp"
+        }
+        args.dst[j] = this.contexts[j]
+        j += 1
+    }
+    j = 0
+    while j < 4 {
+        if args.dst.length() < 189 {
+            return "#invalid hevc nal or rbsp"
+        }
+        args.dst[185 + j] = this.rice[j] as base.u8
+        j += 1
+    }
+    return ok
+}
+
+pub func cabac_reader.restore_models!(src: roslice base.u8) base.status {
+    var j: base.u32[..= 185]
+    var v: base.u8
+    if args.src.length() <> 189 {
+        this.bits.bad = true
+        return "#invalid hevc nal or rbsp"
+    }
+    while j < 185 {
+        if args.src.length() < 189 {
+            return "#invalid hevc nal or rbsp"
+        }
+        v = args.src[j]
+        if v > 125 {
+            this.bits.bad = true
+            return "#invalid hevc nal or rbsp"
+        }
+        this.contexts[j] = v
+        j += 1
+    }
+    j = 0
+    while j < 4 {
+        if args.src.length() < 189 {
+            return "#invalid hevc nal or rbsp"
+        }
+        v = args.src[185 + j]
+        if v > 127 {
+            this.bits.bad = true
+            return "#invalid hevc nal or rbsp"
+        }
+        this.rice[j] = v as base.u32
+        j += 1
+    }
+    return ok
+}
+
+pub func cabac_reader.bin!(src: roslice base.u8, ctx: base.u32) base.u32[..= 1] {
+    var result: base.u32[..= 255]
+    if (args.ctx >= 185) or (not this.active) or this.bits.bad or
+            (args.src.length() <> this.src_length) {
+        this.bits.bad = true
+        return 0
+    }
+    result = this.partition!(src: args.src, slot: args.ctx)
+    return result & 1
+}
+
+// Section 9.3.4.3.6. The encoder has confined the interval to 256.
+pub func cabac_reader.align_bypass!() {
+    if (not this.active) or (this.code >= 65536) {
+        this.bits.bad = true
+    }
+    this.range = 256
+}
+
+// Combining k consecutive bypass decisions amounts to division by
+// ivlCurrRange. Let z = ivlOffset * 2^k + nextBits. Then the k-bin
+// string is floor(z / ivlCurrRange) and z mod ivlCurrRange is the
+// resulting offset. This also holds with the extra 8 fractional
+// bits and the divisor shifted by 8. A group consumes at most one
+// extra byte. Since code < (510 << 8), shifting by up to 8 bits
+// and appending the fractional remainder fits into 25 bits.
+pub func cabac_reader.bypass_n!(src: roslice base.u8, n: base.u32) base.u32 {
+    var left: base.u32
+    var value: base.u32
+    var k: base.u32[..= 8]
+    var z: base.u32[..= 33554431]
+    var range: base.u32[..= 131071]
+    var digit: base.u32
+    var valid: base.u32[..= 1]
+    var single: base.u32[..= 1]
+    if args.n == 1 {
+        single = this.bypass!(src: args.src)
+        return single
+    }
+    valid = this.ready!(src: args.src)
+    if (args.n > 32) or (valid == 0) {
+        this.bits.bad = true
+        return 0
+    }
+    range = this.range << 8
+    left = args.n
+    while left > 0 {
+        k = left.min(no_more_than: 8)
+        z = this.shift_in!(src: args.src, code: this.code, n: k)
+        if this.bits.bad or (range == 0) {
+            return 0
+        }
+        digit = z / range
+        this.code = (z % range) & 131071
+        value = (value ~mod<< k) | digit
+        left ~sat-= k
+    }
+    return value
+}
+
+// Section 7.3.8.1 and 9.3.4.3.5. The stop or alignment one has
+// already entered ivlOffset. Check every alignment zero and require
+// the next substream to start at precisely the advertised boundary.
+// After the last subset, only zero words may remain. Each RBSP pair
+// 00 00 must be followed by the terminal or intervening 03 in EBSP.
+pub func cabac_reader.finish_entry!(src: roslice base.u8, slice_end: base.u32) base.status {
+    var one: base.u32[..= 1]
+    var n: base.u32[..= 8]
+    var octet: base.u8
+    var phase: base.u32[..= 2]
+    var i: base.u64
+    if args.slice_end == 0 {
+        one = this.terminate!(src: args.src)
+        if one == 0 {
+            this.bits.bad = true
+        }
+    }
+    if this.bits.bad or this.active or this.pcm or (args.src.length() <> this.src_length) {
+        return "#invalid hevc nal or rbsp"
+    }
+    n = this.bits.bits_left
+    if (this.bits.current & (((1 as base.u32) << n) - 1)) <> 0 {
+        return "#invalid hevc nal or rbsp"
+    }
+    i = this.bits.offset
+    if args.slice_end == 0 {
+        if i <> args.src.length() {
+            return "#invalid hevc nal or rbsp"
+        }
+    } else {
+        while i < args.src.length() {
+            octet = args.src[i]
+            if phase == 2 {
+                if octet <> 3 {
+                    return "#invalid hevc nal or rbsp"
+                }
+                phase = 0
+            } else {
+                if octet <> 0 {
+                    return "#invalid hevc nal or rbsp"
+                }
+                phase += 1
+            }
+            i ~sat+= 1
+        }
+        if phase <> 0 {
+            return "#invalid hevc nal or rbsp"
+        }
+    }
+    return ok
+}
+
+pub func cabac_reader.align_pcm!(src: roslice base.u8) base.status {
+    var zeros: base.u32
+    if this.bits.bad or this.active or this.pcm or (args.src.length() <> this.src_length) {
+        return "#invalid hevc nal or rbsp"
+    }
+    zeros = this.bits.read!(src: args.src, n: this.bits.bits_left)
+    if this.bits.bad or (zeros <> 0) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.pcm = true
+    return ok
+}
+
+pub func cabac_reader.pcm_sample!(src: roslice base.u8, n: base.u32) base.u32 {
+    var value: base.u32
+    if (not this.pcm) or (args.src.length() <> this.src_length) or (args.n > 16) or (args.n < 1) {
+        this.bits.bad = true
+        return 0
+    }
+    value = this.bits.read!(src: args.src, n: args.n)
+    return value
+}
+
+pub func cabac_reader.restart_pcm!(src: roslice base.u8) base.status {
+    var status: base.status
+    if (not this.pcm) or (args.src.length() <> this.src_length) or (this.bits.bits_left <> 0) {
+        return "#invalid hevc nal or rbsp"
+    }
+    this.pcm = false
+    status = this.start_arithmetic!(src: args.src)
+    return status
+}
+
+pub func cabac_reader.read_ctu_sao!(src: roslice base.u8, enabled: base.u32, neighbors: base.u32,
+        depth_y: base.u32, depth_c: base.u32) base.status {
+    var status: base.status
+    var packed: base.u32
+    packed = (this.contexts[0] as base.u32) | ((this.contexts[1] as base.u32) << 7)
+    status = this.read_sao!(src: args.src, contexts: packed, enabled: args.enabled,
+            neighbors: args.neighbors, bit_depth_luma: args.depth_y, bit_depth_chroma: args.depth_c)
+    if not status.is_ok() {
+        return status
+    }
+    this.contexts[0] = (this.sao_probability & 127) as base.u8
+    this.contexts[1] = (this.sao_probability >> 7) as base.u8
+    return ok
+}
