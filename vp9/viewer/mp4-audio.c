@@ -36,7 +36,6 @@
 enum {
   MAX_CONFIG_BYTES = AAC_PCM_MAX_CONFIG_BYTES,
   MAX_PACKET_BYTES = AAC_PCM_MAX_PACKET_BYTES,
-  SEEK_PREROLL_SAMPLES = AAC_PCM_SEEK_PREROLL_SAMPLES,
   // A seek decodes at least this many TrueHD units before the presented
   // ones, which covers the 128 units within which a major sync recurs.
   TRUEHD_WARM_UNITS = 128,
@@ -93,7 +92,7 @@ static bool compatible_config(mp4_index* index, size_t number, struct mp4_audio_
   if (!aac_pcm_config(config, info->config_size, &track->format)) return false;
   // The first unit decides implicit SBR (HE-AAC signalled only in the access
   // units), and declines tools that the decoder lacks.
-  mp4_cursor* cursor = mp4_index_cursor(index, number);
+  mp4_cursor* cursor = mp4_index_media_cursor(index, number);
   if (!cursor) return false;
   // The first unit with bytes, as FFmpeg's command line drops empty ones.
   mp4_sample sample;
@@ -253,8 +252,9 @@ static bool rescale(int64_t a, uint64_t b, uint64_t c, int64_t* result) {
 // The MP4 timing only selects them (libavformat/mov.c mov_fix_index and
 // mov_finalize_packet, libavformat/demux.c and libavcodec/decode.c):
 //
-//  - With an edit, decoding starts at the access unit that begins at or
-//    before one second ahead of the edit's media time. The units before the
+//  - With an edit, skip accounting starts at the access unit that begins
+//    at or before one second ahead of the edit's media time. AAC also
+//    restores state from all earlier media packets. The units before the
 //    edit are decoded and discarded, and the skip adds up their sample table
 //    durations and the part of a straddling unit that precedes the edit.
 //    Each discarded unit takes its decoded samples (the frame: 1,024, or 960
@@ -806,6 +806,7 @@ static enum audio_decode_result run_audio(
   }
   struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};
   mp4_cursor* cursor = NULL;
+  mp4_cursor* media = NULL;
   struct aac_pcm_decoder decoder = {0};
   struct ac3_pcm_decoder ac3 = {0};
   struct truehd_pcm_decoder truehd = {0};
@@ -889,10 +890,15 @@ static enum audio_decode_result run_audio(
   int64_t skip_end = INT64_MIN;
   if (skip_before_ns != INT64_MIN) {
     int64_t preroll = (int64_t)(track.truehd ? (uint32_t)TRUEHD_WARM_UNITS * track.frame
-                                             : aac_pcm_seek_preroll(&track.format)) *
+                                             : AAC_PCM_SEEK_PREROLL_SAMPLES) *
                       INT64_C(1000000000) / track.rate;
     skip_end = skip_before_ns > INT64_MIN + preroll ? skip_before_ns - preroll : INT64_MIN;
   }
+  const bool aac = !track.ac3 && !track.truehd;
+  const bool scan = aac && !format->sbr_mode && wuffs_aac__decoder__can_scan_lc(decoder.decoder);
+  if (scan) decoder.token = aac_history_track(source, AAC_HISTORY_MP4, number);
+  if (aac && (edited || !scan)) skip_end = INT64_MIN;
+  uint64_t next_media = 0;
   bool keep_prefix = !track.ac3 && !track.truehd &&
                      aac_pcm_seek_prefix(format, resampled.origin_ns, skip_end);
   bool skipped = false;
@@ -910,7 +916,7 @@ static enum audio_decode_result run_audio(
       *detail = "Malformed MP4 audio sample table.";
       goto done;
     }
-    if (i < layout.first) continue;
+    if (i < layout.first && !aac) continue;
     // The unit's presented samples, and their position in the presentation.
     bool last = i == layout.last;
     uint32_t start = 0, frames = 0;
@@ -925,6 +931,10 @@ static enum audio_decode_result run_audio(
       // The silence of an empty edit or a dwell before the unit.
       if (skipped && gap) resampled.restarted = true;
       for (uint64_t sent = 0; sent < gap;) {
+        if (keep_going && !keep_going(context)) {
+          result = AUDIO_DECODE_STOPPED;
+          goto done;
+        }
         uint32_t n = gap - sent < AAC_PCM_CHUNK ? (uint32_t)(gap - sent) : AAC_PCM_CHUNK;
         int64_t at;
         if (!timestamp(&track, position + sent, &at)) {
@@ -953,8 +963,59 @@ static enum audio_decode_result run_audio(
       *detail = "MP4 audio timestamp exceeds the playback clock range.";
       goto done;
     }
-    if (i > layout.lead && !last && end_ns <= skip_end &&
-        !(keep_prefix && i - layout.lead <= AAC_PCM_SEEK_PREFIX_UNITS)) {
+    bool skip = i > layout.lead && !last && end_ns <= skip_end &&
+                !(keep_prefix && i - layout.lead <= AAC_PCM_SEEK_PREFIX_UNITS);
+    if (aac) {
+      // The edit selects samples of the original media, including the
+      // noise sequence and synthesis state of packets outside that edit.
+      // Walk a second cursor only for a mixed edit list. Rewinds replay
+      // from packet zero, without expanding repeated edits in memory.
+      if (edited && !frames) continue;
+      if (edited && (!media || next_media > sample.media_ordinal)) {
+        if (media) {
+          status = open_decoder(&track, config, &decoder);
+          if (status.repr) {
+            *detail = status.repr;
+            goto done;
+          }
+          mp4_cursor_free(media);
+        }
+        media = mp4_index_media_cursor(index, number);
+        if (!media) {
+          *detail = "Could not initialize the MP4 audio cursor.";
+          goto done;
+        }
+        next_media = 0;
+      }
+      do {
+        mp4_sample raw = sample;
+        if (media) {
+          if (keep_going && !keep_going(context)) {
+            result = AUDIO_DECODE_STOPPED;
+            goto done;
+          }
+          if (mp4_cursor_next(media, &raw) != 1 || raw.size > track.max_packet) {
+            *detail = "Malformed MP4 audio sample table.";
+            goto done;
+          }
+          ++next_media;
+        }
+        if (!raw.size) continue;
+        if (!mp4_index_read(index, raw.offset, packet, raw.size)) {
+          *detail = "Could not read an MP4 AAC packet.";
+          goto done;
+        }
+        decoder.key = raw.media_ordinal;
+        decoder.scan = scan && decoder.units &&
+                       (skip || !frames || raw.media_ordinal < sample.media_ordinal);
+        status = aac_pcm_decode(&decoder, format, packet, raw.size);
+        if (status.repr) {
+          *detail = aac_pcm_unsupported(status) ? aac_pcm_unsupported_detail : status.repr;
+          goto done;
+        }
+      } while (media && next_media <= sample.media_ordinal);
+    }
+    if (skip) {
       // Abandon the resampled run so far. Its pending output precedes the
       // seek, so it would only be trimmed.
       resampled.active = false;
@@ -962,24 +1023,21 @@ static enum audio_decode_result run_audio(
       continue;
     }
     if (skipped) {
-      // Restart after a skipped run. Fresh state differs from continuous
-      // decoding only until the warm-up units have been decoded.
+      // The AAC decoder has retained its generator and final two blocks.
       skipped = false;
       status = track.ac3      ? wuffs_base__make_status(ac3_pcm_open(&ac3))
                : track.truehd ? wuffs_base__make_status(open_truehd(&truehd, &track))
-                              : open_decoder(&track, config, &decoder);
+                              : wuffs_base__make_status(NULL);
       if (status.repr) {
         *detail = status.repr;
         goto done;
       }
       // A restarted TrueHD decoder drops units until its next major sync.
-      warmup = track.truehd ? TRUEHD_WARM_UNITS : aac_pcm_seek_warmup(&track.format);
+      warmup = track.truehd ? TRUEHD_WARM_UNITS : AAC_PCM_SEEK_WARMUP_UNITS;
       resampled.restarted = true;
     }
-    // Decode priming before the edit, including AAC overlap and noise
-    // history. Present only the retained samples below.
-    if (!mp4_index_read(index, sample.offset, packet, sample.size)) {
-      *detail = "Could not read an MP4 AAC packet.";
+    if (!aac && !mp4_index_read(index, sample.offset, packet, sample.size)) {
+      *detail = "Could not read an MP4 audio packet.";
       goto done;
     }
     if (track.ac3) {
@@ -991,12 +1049,6 @@ static enum audio_decode_result run_audio(
     } else if (track.truehd) {
       *detail = truehd_pcm_decode_sample(&truehd, packet, sample.size);
       if (*detail) goto done;
-    } else {
-      status = aac_pcm_decode(&decoder, &track.format, packet, sample.size);
-      if (status.repr) {
-        *detail = aac_pcm_unsupported(status) ? aac_pcm_unsupported_detail : status.repr;
-        goto done;
-      }
     }
     // A warm-up unit is presented only when it is the last one. It then
     // precedes the seek by more than the preroll, and only carries timing.
@@ -1006,11 +1058,7 @@ static enum audio_decode_result run_audio(
     bool history = false;
     const bool warming = warmup > 0;
     if (warmup) {
-      // SBR restarts with its next header; until then the unit stays warm-up.
-      if (warmup > 1 || track.ac3 || track.truehd ||
-          !aac_pcm_sbr_waiting(&decoder, &track.format)) {
-        --warmup;
-      }
+      --warmup;
       history = present && !warmup && aac_pcm_resampling(&resampled);
       present = present && last;
     }
@@ -1066,6 +1114,7 @@ done:
   aac_pcm_close(&decoder);
   ac3_pcm_close(&ac3);
   truehd_pcm_close(&truehd);
+  mp4_cursor_free(media);
   mp4_cursor_free(cursor);
   mp4_index_free(index);
   return result;

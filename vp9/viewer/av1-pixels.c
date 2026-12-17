@@ -402,8 +402,10 @@ static bool run_bands(struct full_job* job_pointer, uint32_t threads, uint32_t c
 #endif
 
 void av1_view_size(const struct vp9_play_frame* f, int tw, int th, uint32_t* w, uint32_t* h) {
-  bool scaled = !hdr_frame_converts(f) && (half_geometry(f, tw, th) ||
-      (tw > 0 && th > 0 && (uint64_t)tw * th <= (uint64_t)f->width * f->height / 8));
+  bool sparse = tw > 0 && th > 0 && (uint64_t)tw * th <= (uint64_t)f->width * f->height / 8;
+  bool scaled = hdr_frame_converts(f)
+      ? sparse && (unsigned)tw <= f->width / 2 && (unsigned)th <= f->height / 2
+      : sparse || half_geometry(f, tw, th);
   *w = scaled ? (uint32_t)tw : f->width;
   *h = scaled ? (uint32_t)th : f->height;
 }
@@ -447,12 +449,12 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
   if (!valid(f) || (hdr10 && !hdr_frame_can_output_pq(f))) return false;
   out->width = out->height = 0;
   out->view_hdr10 = hdr10;
-  // PQ, HLG and BT.2020 pictures: the exact conversion of hdr.md section 3
-  // at full size (the renderer scales). Every pixel is the same on any
-  // number of threads.
+  // PQ, HLG and BT.2020 pictures use the exact conversion of hdr.md
+  // section 3. Small viewports require only nonzero interpolation taps.
   struct hdr_frame hdr;
   if (hdr_frame_begin(&hdr, f, NULL)) {
-    if (!allocate_bitmap(out, (size_t)f->width * f->height)) {
+    av1_view_size(f, tw, th, &hdr.width, &hdr.height);
+    if (!allocate_bitmap(out, (size_t)hdr.width * hdr.height)) {
       hdr_frame_end(&hdr);
       return false;
     }
@@ -460,13 +462,13 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
     hdr.hdr10 = hdr10;
     bool ok = false;
 #ifdef AV1_PIXELS_POOL
-    if (!hdr_parallel(&hdr, f->height, &ok))
+    if (!hdr_parallel(&hdr, hdr.height, &ok))
 #endif
-      ok = hdr_frame_rows(&hdr, 0, f->height);
+      ok = hdr_frame_rows(&hdr, 0, hdr.height);
     hdr_frame_end(&hdr);
     if (!ok) return false;
-    out->width = f->width;
-    out->height = f->height;
+    out->width = hdr.width;
+    out->height = hdr.height;
     return true;
   }
   // No approximation of a picture that needs the exact conversion (FCC and

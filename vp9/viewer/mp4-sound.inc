@@ -659,7 +659,7 @@ static enum audio_decode_result sound_flac_segmented(mp4_index* index, size_t nu
     uint64_t coded;
     bool cold = (!emit || (skip_end != INT64_MIN && position)) && track->ticks &&
                 flac_pcm_header_format(packet, sample.size, stream_rate, &rate, &channels, &block,
-                                       &coded) &&
+                                       &coded, NULL) &&
                 sample.duration == (uint64_t)block * track->ticks;
     if (cold) {
       // Skipped unless it ends after the seek's preroll; decoded then.
@@ -928,19 +928,36 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
       *detail = "Could not allocate the FLAC decoder.";
       goto done;
     }
-    // The block header must be STREAMINFO's, 34 bytes (the last flag may
-    // be either), as stream_parser checks a stream's first block.
+    // Wuffs checks the FullBox, STREAMINFO and each metadata block extent.
+    // Read only headers after STREAMINFO and bound seeks on large boxes.
     wuffs_flac__stream_parser dfla_parser;
     if (info->config_size < sizeof dfla ||
-        !mp4_index_read(index, info->config_offset, dfla, sizeof dfla) || dfla[0] ||
+        !mp4_index_read(index, info->config_offset, dfla, sizeof dfla) ||
         wuffs_flac__stream_parser__initialize(&dfla_parser, sizeof dfla_parser, WUFFS_VERSION,
                                               0).repr ||
-        wuffs_flac__stream_parser__metadata_block_header(
-            &dfla_parser, wuffs_base__make_slice_u8(dfla + 4, 4)).repr ||
+        wuffs_flac__stream_parser__mp4_block_header(
+            &dfla_parser, wuffs_base__make_slice_u8(dfla, 8), info->config_size).repr ||
         wuffs_flac__decoder__configure(flac_state.decoder,
                                        wuffs_base__make_slice_u8(dfla + 8, 34)).repr) {
       *detail = "Invalid MP4 FLAC configuration.";
       goto done;
+    }
+    size_t pos = sizeof dfla;
+    for (unsigned blocks = 1; pos < info->config_size; blocks++) {
+      if (keep_going && !keep_going(context)) {
+        result = AUDIO_DECODE_STOPPED;
+        goto done;
+      }
+      uint8_t header[4];
+      size_t remaining = info->config_size - pos;
+      if (blocks >= 4096 || remaining < sizeof header || pos > UINT64_MAX - info->config_offset ||
+          !mp4_index_read(index, info->config_offset + pos, header, sizeof header) ||
+          wuffs_flac__stream_parser__mp4_block_header(
+              &dfla_parser, wuffs_base__make_slice_u8(header, sizeof header), remaining).repr) {
+        *detail = "Invalid or excessive MP4 FLAC metadata.";
+        goto done;
+      }
+      pos += sizeof header + wuffs_flac__stream_parser__block_length(&dfla_parser);
     }
     // FFmpeg's decoder does not check the CRC-16 footer.
     wuffs_flac__decoder__set_options(flac_state.decoder, 1, 1);
@@ -1034,7 +1051,7 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
         goto done;
       }
       if (flac_pcm_header_format(head, k, rate, &header_rate, &header_channels, &block,
-                                 &coded) &&
+                                 &coded, NULL) &&
           (header_rate != rate || header_channels != channels)) {
         flac_changes = true;
         // Continue checking timing, even after a format change.

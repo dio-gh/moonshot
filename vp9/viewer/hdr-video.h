@@ -84,23 +84,24 @@ static inline uint32_t hdr_effective_code(uint32_t kind, uint32_t bitstream, uin
 }
 
 // The display conversion of hdr.md section 3 (hdr/convert.wuffs) for a
-// picture with a PQ or HLG transfer or BT.2020 primaries: Y'CbCr to 8-bit
-// BT.709 BGRA. hdr_frame_begin returns false when f takes the SDR path
-// (or has a format the conversion does not take: identity matrix, more
-// than 12 bits). After a successful begin, any threads may convert rows.
+// PQ, HLG and wide-gamut Y'CbCr or full-range GBR, 8 through 14 bits.
+// hdr_frame_begin returns false when f takes the ordinary SDR path or
+// setup fails. After a successful begin, any threads may convert rows.
 // Call hdr_frame_end once after all such threads finish, even on failure.
 struct hdr_frame {
   struct hdr_converter* converter;  // One reference held across all row jobs.
   const struct vp9_play_frame* f;
-  uint32_t* out;          // width x height pixels.
+  uint32_t* out;
+  uint32_t width, height; // Converted output extent. Defaults to native.
   bool hdr10;             // R10G10B10A2 PQ instead of tone-mapped BGRA8.
 };
 // Spaces 8 (FCC), 9 (YCgCo) and 10 (derived NCL) have no other converter.
 static inline bool hdr_frame_converts(const struct vp9_play_frame* f) {
   bool hdr = f->transfer == 16 || f->transfer == 18;
   bool exact_only = f->color_space == 8 || f->color_space == 9 || f->color_space == 10;
-  return (hdr || f->primaries == 9 || exact_only) && f->color_space != 7 && f->depth >= 8 &&
-         f->depth <= 12;
+  bool identity_ok = f->color_space != 7 || (f->layout == 2 && f->color_range == 1);
+  return (hdr || f->primaries == 9 || exact_only) && identity_ok && f->depth >= 8 &&
+         f->depth <= 14;
 }
 // Only BT.2020 sources have a direct HDR10 path. Unspecified primaries
 // follow the same BT.2100 default as hdr_frame_begin.

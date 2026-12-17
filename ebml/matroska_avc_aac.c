@@ -98,6 +98,11 @@ enum {
   ID_LANGUAGE = 0x22B59C,
   ID_LANGUAGE_BCP47 = 0x22B59D,
   ID_FLAG_FORCED = 0x55AA,
+  ID_FLAG_HEARING_IMPAIRED = 0x55AB,
+  ID_FLAG_VISUAL_IMPAIRED = 0x55AC,
+  ID_FLAG_TEXT_DESCRIPTIONS = 0x55AD,
+  ID_FLAG_ORIGINAL = 0x55AE,
+  ID_FLAG_COMMENTARY = 0x55AF,
   ID_ATTACHMENTS = 0x1941A469,
   ID_ATTACHED_FILE = 0x61A7,
   ID_FILE_NAME = 0x466E,
@@ -185,6 +190,7 @@ struct scan {
   uint64_t read_chapters_offset;
   size_t chapters_bytes;
   struct matroska_chapter_data chapters;
+  bool info_uuid_seen;
   bool (*probe_live)(void*);
   // Attachments named in the SeekHead, read before the first Cluster; the
   // element is then skipped when the scan reaches it.
@@ -347,6 +353,8 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
       ID_CODEC_DELAY, ID_TRACK_TIMESTAMP_SCALE, ID_CONTENT_ENCODINGS,
       ID_FLAG_DEFAULT, ID_SEEK_PREROLL, ID_AUDIO, ID_SAMPLING_FREQUENCY,
       ID_OUTPUT_SAMPLING_FREQUENCY, ID_CHANNELS, ID_BIT_DEPTH,
+      ID_FLAG_HEARING_IMPAIRED, ID_FLAG_VISUAL_IMPAIRED, ID_FLAG_TEXT_DESCRIPTIONS,
+      ID_FLAG_ORIGINAL, ID_FLAG_COMMENTARY,
   };
   for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
     if (fields[i] != e->id) continue;
@@ -445,11 +453,26 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
     case ID_SEEK_PREROLL:
       return read_uint(scanner, e, &t->track.seek_preroll_ns);
     case ID_NAME:
+      t->track.truncated_identity |= e->size >= sizeof t->track.name;
       return read_string(scanner, e, t->track.name, sizeof t->track.name);
     case ID_LANGUAGE:
+      t->track.truncated_identity |= e->size >= sizeof t->track.language;
       return read_string(scanner, e, t->track.language, sizeof t->track.language);
     case ID_LANGUAGE_BCP47:
+      t->track.truncated_identity |= e->size >= sizeof t->track.language_bcp47;
       return read_string(scanner, e, t->track.language_bcp47, sizeof t->track.language_bcp47);
+    case ID_FLAG_HEARING_IMPAIRED:
+    case ID_FLAG_VISUAL_IMPAIRED:
+    case ID_FLAG_TEXT_DESCRIPTIONS:
+    case ID_FLAG_ORIGINAL:
+    case ID_FLAG_COMMENTARY: {
+      if (!read_uint(scanner, e, &value)) return false;
+      if (value > 1 && scanner->options.strict) return fail("invalid role flag");
+      uint8_t bit = (uint8_t)(1U << (e->id - ID_FLAG_HEARING_IMPAIRED));
+      if (value) t->track.role_flags |= bit;
+      else t->track.role_flags &= (uint8_t)~bit;
+      return true;
+    }
     case ID_FLAG_FORCED:
       if (!read_uint(scanner, e, &value)) return false;
       t->track.flag_forced = value != 0;
@@ -525,18 +548,27 @@ static void release_entry(struct track_entry* t) {
 static bool finish_track(struct scan* scanner) {
   struct track_entry* t = &scanner->current;
   scanner->in_track = false;
-  if (!t->type || !t->has_codec_id || !t->track.number ||
+  bool invalid = !t->type || !t->has_codec_id || !t->track.number ||
       t->track.number > UINT64_C(0x00FFFFFFFFFFFFFF) ||
-      scanner->track_count == MAX_TRACKS || find_track(scanner, t->track.number)) {
+      scanner->track_count == MAX_TRACKS || find_track(scanner, t->track.number);
+  if (!invalid && !matroska_content_setup(&t->content, scanner->options.allow_header_stripping,
+                                           scanner->options.allow_zlib, t->private_stored,
+                                           &t->track)) {
+    t->unsupported = true;
+  }
+  if (scanner->options.charge_track &&
+      !scanner->options.charge_track(scanner->options.read_context, t->type,
+                                     t->track.private_size, t->track.header_strip_size)) {
+    scanner->stream.io_error = true;  // A budget stop never starts damaged-file recovery.
+    release_entry(t);
+    return false;
+  }
+  if (invalid) {
     // FFmpeg's Blocks go to the first TrackEntry of a number; it makes no
     // stream of an entry without a CodecID or TrackNumber.
     release_entry(t);
     if (!scanner->options.strict) return true;
     return fail("invalid, duplicate or excessive TrackEntry");
-  }
-  if (!matroska_content_setup(&t->content, scanner->options.allow_header_stripping,
-                              scanner->options.allow_zlib, t->private_stored, &t->track)) {
-    t->unsupported = true;
   }
   matroska_content_encodings_free(&t->content);
   free(t->private_stored);
@@ -1068,6 +1100,9 @@ static bool read_chapters(struct scan* scanner, const struct ebml_element* e) {
   }
   size_t size = (size_t)e->size;
   scanner->chapters_bytes += size;
+  if (scanner->stream.read_budget && size > *scanner->stream.read_budget +
+      (scanner->stream.src.meta.wi - scanner->stream.src.meta.ri))
+    return fail("Chapters exceeds read budget");
   uint8_t* data = malloc(size);
   if (!data) return fail("allocating Chapters failed");
   for (size_t pos = 0; pos < size;) {
@@ -1237,6 +1272,7 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
         if (scanner->clusters) return skip(scanner, e);
         if (scanner->info && scanner->options.strict) return fail("duplicate Info");
         scanner->info = true;
+        scanner->info_uuid_seen = false;
         // FFmpeg starts each Info from the defaults.
         scanner->scale = 1000000;
         return ebml_stream_enter(&scanner->stream, e);
@@ -1281,8 +1317,15 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
   if (depth == 2 && parent == ID_INFO && id == ID_SEGMENT_UUID && scanner->options.chapters) {
     static const uint8_t empty[16] = {0};
     uint8_t uuid[16];
-    if (e->size != sizeof uuid || !ebml_stream_consume(&scanner->stream, sizeof uuid, uuid, NULL) ||
-        !memcmp(uuid, empty, sizeof uuid)) return fail("invalid SegmentUUID");
+    if (scanner->info_uuid_seen || e->size != sizeof uuid ||
+        !ebml_stream_consume(&scanner->stream, sizeof uuid, uuid, NULL)) return fail("invalid SegmentUUID");
+    wuffs_ebml__segment_uuid_decoder id_decoder;
+    wuffs_base__io_buffer id_src = wuffs_base__ptr_u8__reader(uuid, sizeof uuid, true);
+    if (wuffs_ebml__segment_uuid_decoder__initialize(&id_decoder, sizeof id_decoder,
+                                                    WUFFS_VERSION, 0).repr ||
+        wuffs_ebml__segment_uuid_decoder__decode(&id_decoder, &id_src).repr ||
+        !wuffs_ebml__segment_uuid_decoder__valid(&id_decoder)) return fail("invalid SegmentUUID");
+    scanner->info_uuid_seen = true;
     if (memcmp(scanner->chapters.uuid, empty, sizeof uuid) &&
         memcmp(scanner->chapters.uuid, uuid, sizeof uuid)) return fail("conflicting SegmentUUID");
     memcpy(scanner->chapters.uuid, uuid, sizeof uuid);
@@ -1539,6 +1582,12 @@ static bool probe_skip(struct scan* scanner, const struct ebml_element* e) {
 
 bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
                              bool (*live)(void*), void* context) {
+  return matroska_probe_limited(input, result, live, context, NULL, false);
+}
+
+bool matroska_probe_limited(FILE* input, struct matroska_chapter_data* result,
+                            bool (*live)(void*), void* context,
+                            size_t* read_budget, bool identity_only) {
   if (!input || !result || result->bytes) return false;
   struct scan* scanner = calloc(1, sizeof *scanner);
   if (!scanner) return false;
@@ -1552,7 +1601,11 @@ bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
   bool ok = ebml_stream_init(stream, input, 256) && init_file_size(scanner, input) &&
             scanner->seekable;
   wuffs_ebml__decoder__set_lenient_element_ids(&stream->decoder, true);
-  unsigned remaining = 1U << 24;
+  stream->read_budget = read_budget;
+  // Each header consumes at least two bytes. The 64 KiB identity budget
+  // therefore always wins before this bound. A tighter first-pass element
+  // cap could silently miss an ambiguous UUID after a long run of tiny Void.
+  unsigned remaining = read_budget ? (1U << 19) : (1U << 24);
   while (ok) {
     if ((live && !live(context)) || !remaining--) {
       ok = false;
@@ -1564,12 +1617,13 @@ bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
       ok = next == 0 && scanner->segment;
       break;
     }
+    if (identity_only && scanner->info && e.depth < 2) break;
     if (e.depth == 1 && stream->parents[0].id == EBML_ID_SEGMENT) {
       if (e.id == EBML_ID_CLUSTER && e.unknown) {
         ok = ebml_stream_enter(stream, &e);
         continue;
       }
-      if (e.id != ID_INFO && e.id != ID_CHAPTERS) {
+      if (e.id != ID_INFO && (identity_only || e.id != ID_CHAPTERS)) {
         ok = probe_skip(scanner, &e);
         continue;
       }
@@ -1604,6 +1658,9 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
   bool ok = ebml_stream_init(&scanner->stream, input, options->chunk_size) &&
             init_file_size(scanner, input);
   if (ok) {
+    scanner->stream.read_budget = options->read_budget;
+    scanner->stream.read_live = options->read_live;
+    scanner->stream.read_context = options->read_context;
     struct ebml_element e;
     ok = !wuffs_ebml__block_decoder__initialize(
         &scanner->block, sizeof scanner->block, WUFFS_VERSION, 0).repr;
@@ -1682,3 +1739,7 @@ bool matroska_avc_aac_scan(FILE* input, size_t chunk_size, void* context,
                            matroska_packet_callback on_packet) {
   return matroska_scan(input, chunk_size, context, on_track, on_packet);
 }
+
+#ifdef WUFFS_VP9_VIEWER
+#include "matroska_cluster_seek.inc"
+#endif

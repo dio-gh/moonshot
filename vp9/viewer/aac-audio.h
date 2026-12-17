@@ -20,8 +20,8 @@ enum audio_decode_result aac_play_native_audio(
     FILE*, audio_emit_pcm, audio_continue, void*, const char**);
 
 // Seek variant. Still presents the first and last frames. ADTS and LOAS
-// may skip PCM before the preroll on distant seeks, then restart as MP4
-// does. ADIF has to decode the prefix to identify its frame boundaries.
+// may skip synthesis before the preroll on distant AAC-LC seeks, as in
+// MP4. ADIF has to decode the prefix to identify its frame boundaries.
 enum audio_decode_result aac_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 

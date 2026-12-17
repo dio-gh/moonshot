@@ -51,8 +51,7 @@
 //    reads it.
 //  - A Vorbis stream chained after the first ends plays on back to back,
 //    its first packet priming a new decoder. One with another rate or
-//    channel count plays on a new output when the output layout stays the
-//    same; otherwise playback ends there.
+//    channel count starts a new resampler on the original speaker layout.
 
 enum {
   CHUNK = AAC_PCM_CHUNK,
@@ -486,10 +485,11 @@ struct run {
   audio_continue keep_going;
   void* context;
   struct aac_pcm_output out;
-  bool out_open;
+  unsigned layout;  // Fixed by the first link, across rate and speaker changes.
+  struct aac_pcm_placement placement;
+  wuffs_aac__downmixer* mono;
   uint32_t rate;
   unsigned channels;
-  struct aac_downmix_matrix matrix;
   // Presentation positions are link positions plus offset. The output
   // counts from origin, the first presented sample's, at origin_ns, and
   // starts over when a chained link changes the rate or channels.
@@ -523,7 +523,17 @@ static bool track(void* context, const int16_t* pcm, size_t frames, unsigned lay
   struct run* run = context;
   int64_t end = pts + (int64_t)(frames * UINT64_C(1000000000) / AAC_PCM_SAMPLE_RATE);
   if (end > run->emitted_ns) run->emitted_ns = end;
-  return run->silent || run->emit(run->context, pcm, frames, layout, pts);
+  if (run->silent) return true;
+  if (layout == run->layout) return run->emit(run->context, pcm, frames, layout, pts);
+  if (run->layout != 1)
+    return aac_pcm_place(&run->placement, pcm, frames, pts, run->emit, run->context);
+  // A mono first link fixes the stream to the centered half-sum of the
+  // same stereo samples that a stereo device would hear.
+  int16_t mono[CHUNK];
+  if (layout != 2 || !run->mono || frames > CHUNK || wuffs_aac__downmixer__mix(run->mono,
+          wuffs_base__make_slice_u8((uint8_t*)mono, frames * 2),
+          wuffs_base__make_slice_u8((uint8_t*)pcm, frames * 4)) != frames) return false;
+  return run->emit(run->context, mono, frames, 1, pts);
 }
 
 static bool time_at(uint64_t position, uint32_t rate, int64_t* ns) {
@@ -623,29 +633,47 @@ static enum audio_decode_result present_held(struct run* run) {
   return AUDIO_DECODE_COMPLETE;
 }
 
-// The output layout that a link presents, or 0 if it cannot be presented.
-static unsigned link_layout(const struct link* l, struct aac_downmix_matrix* matrix) {
-  struct aac_pcm_output out = {0};
-  unsigned layout = 0;
-  if (!link_format(l, matrix) &&
-      !aac_pcm_output_open(&out, l->rate, l->channels, l->channels > 1 ? matrix : NULL)) {
-    layout = out.layout;
+// Reconfigure after the previous resampler has flushed. Later links may
+// downmix or use a subset of the original speakers. Only the first link
+// consults the endpoint, so a change of default device cannot split a chain.
+static const char* open_output(struct run* run, const struct link* next,
+                                struct aac_downmix_matrix* matrix) {
+  unsigned n = next->channels;
+  const struct aac_downmix_matrix* input = n == 1 ? NULL : matrix;
+  uint32_t target = audio_pcm_mask(run->layout);
+  if (n == 1 && run->layout && run->layout != 1 && !(target & 4)) {
+    aac_pcm_upmix_matrix(matrix);
+    input = matrix;
   }
-  aac_pcm_output_close(&out);
-  return layout;
+  const char* error = run->layout
+      ? aac_pcm_output_for_speakers(&run->out, next->rate, n, input, target)
+      : aac_pcm_output_open(&run->out, next->rate, n, input);
+  if (error) return error;
+  if (!run->layout) run->layout = run->out.layout;
+  if (run->layout != run->out.layout) {
+    if (run->layout == 1) {
+      if (!run->mono) {
+        run->mono = wuffs_aac__downmixer__alloc();
+        if (!run->mono || wuffs_aac__downmixer__configure(run->mono, 2, 1).repr ||
+            wuffs_aac__downmixer__set_coefficient(run->mono, 0, 0, 16384).repr ||
+            wuffs_aac__downmixer__set_coefficient(run->mono, 0, 1, 16384).repr)
+          return "Could not initialize the Ogg chain's mono mixer.";
+      }
+    } else if (!aac_pcm_placement_init(&run->placement, run->out.layout, run->layout)) {
+      return "Unsupported Ogg Vorbis channel layout change.";
+    }
+  }
+  run->rate = next->rate;
+  run->channels = n;
+  return NULL;
 }
 
-// A chained link with another rate or channels plays on with a new output,
-// from the instant the last decoded sample ends, when its output layout is
-// the same; the audio device keeps one layout. Otherwise *declined names the
-// reason, and playback ends.
+// A supported chained link follows the last decoded sample of its predecessor.
 static enum audio_decode_result switch_output(struct run* run, const struct link* next,
                                               const char** declined) {
   struct aac_downmix_matrix matrix;
-  if (link_layout(next, &matrix) != run->out.layout) {
-    *declined = "A chained Ogg Vorbis stream changes the output layout.";
-    return AUDIO_DECODE_COMPLETE;
-  }
+  *declined = link_format(next, &matrix);
+  if (*declined) return AUDIO_DECODE_COMPLETE;
   int64_t at;
   if (!time_at((uint64_t)(run->end - (int64_t)run->origin), run->rate, &at) ||
       at > INT64_MAX - run->origin_ns) {
@@ -662,16 +690,8 @@ static enum audio_decode_result switch_output(struct run* run, const struct link
   run->silent = false;
   run->skipping = skipping;
   if (step != AUDIO_DECODE_COMPLETE) return step;
-  const char* error = aac_pcm_output_open(&run->out, next->rate, next->channels,
-                                          next->channels > 1 ? &matrix : NULL);
-  if (error) {
-    run->out_open = false;
-    run->detail = error;
-    return AUDIO_DECODE_ERROR;
-  }
-  run->rate = next->rate;
-  run->channels = next->channels;
-  run->matrix = matrix;
+  run->detail = open_output(run, next, &matrix);
+  if (run->detail) return AUDIO_DECODE_ERROR;
   run->origin_ns += at;
   // The last output's resampler ends on its own frame grid, up to a frame
   // after the samples: the next output follows it.
@@ -866,14 +886,9 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     goto done;
   }
   const char* error = link_open(&run->s, &run->c, &bos, &run->link);
-  if (!error) error = link_format(&run->link, &run->matrix);
-  if (!error) {
-    run->rate = run->link.rate;
-    run->channels = run->link.channels;
-    error = aac_pcm_output_open(&run->out, run->rate, run->channels,
-                                run->channels > 1 ? &run->matrix : NULL);
-    run->out_open = !error;
-  }
+  struct aac_downmix_matrix matrix;
+  if (!error) error = link_format(&run->link, &matrix);
+  if (!error) error = open_output(run, &run->link, &matrix);
   if (error) {
     *detail = error;
     goto done;
@@ -986,7 +1001,8 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   }
 
 done:
-  if (run->out_open) aac_pcm_output_close(&run->out);
+  aac_pcm_output_close(&run->out);
+  free(run->mono);
   link_close(&run->link);
   free(run->c.packet);
   free(run->batch.data);
@@ -1041,7 +1057,7 @@ bool ogg_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
   uint64_t origin = 0, total = 0;
   int64_t origin_ns = 0;
   uint32_t rate = 0;
-  unsigned channels = 0, layout = 0;
+  unsigned channels = 0;
   uint64_t mask = 0;
   if (!stream_open(&s, source)) goto done;
   for (uint64_t from = 0; find_link(&s, from, &bos);) {
@@ -1054,7 +1070,7 @@ bool ogg_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
     if (found && (l.rate != rate || l.channels != channels || l.mask != mask)) {
       struct aac_downmix_matrix matrix;
       int64_t at;
-      if (link_layout(&l, &matrix) != layout || !time_at(total - origin, rate, &at) ||
+      if (link_format(&l, &matrix) || !time_at(total - origin, rate, &at) ||
           at > INT64_MAX - origin_ns) {
         break;
       }
@@ -1088,12 +1104,12 @@ bool ogg_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
     }
     if (!found) {
       struct aac_downmix_matrix matrix;
-      layout = link_layout(&l, &matrix);
+      if (link_format(&l, &matrix)) break;
       rate = l.rate;
       channels = l.channels;
       mask = l.mask;
       origin = total = start;
-      if (!layout || !time_at(origin, rate, &origin_ns)) break;
+      if (!time_at(origin, rate, &origin_ns)) break;
       *first = origin_ns;
       found = true;
     }

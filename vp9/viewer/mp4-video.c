@@ -2,6 +2,7 @@
 // the MP4 index of its own handle. Sample-table walks read no payload: one
 // finds where an edited track ends, and a resumption walks to its bookmark.
 #include "mp4-video.h"
+#include "video-orient.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +205,9 @@ static enum vp9_video_result open_track(FILE* source, bool want_av1,
 static enum vp9_video_result describe(struct track_source* s, struct vp9_track_metadata* metadata) {
   const mp4_track_info* info = &s->info;
   memset(metadata, 0, sizeof(*metadata));
+  video_orientation(metadata->orient, info->display);
+  metadata->item_width = info->item_width;
+  metadata->item_height = info->item_height;
   metadata->color.matrix = 2;  // Unspecified.
   if (info->colour) {
     metadata->color = (struct vp9_container_color){info->matrix, info->full_range ? 2 : 0,

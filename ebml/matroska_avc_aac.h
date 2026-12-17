@@ -101,6 +101,10 @@ struct matroska_codec_track {
   char language[16];
   char language_bcp47[36];
   bool flag_forced;
+  // RFC 9559 5.1.4.1.7 through 5.1.4.1.11, bit 0 to 4, respectively:
+  // hearing impaired, visual impaired, text descriptions, original, commentary.
+  uint8_t role_flags;
+  bool truncated_identity;  // A name or language did not fit the fields above.
   // How packets are stored: header stripping, zlib, bzlib, LZO1X or several
   // of them (all but header stripping with allow_zlib only), or none.
   // Packets give the stored bytes; matroska_content.h decodes.
@@ -195,6 +199,13 @@ struct matroska_chapter_data {
 bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
                              bool (*live)(void*), void* context);
 
+// For authorized local sibling handles only. Pass an unbuffered file at
+// byte zero. Identity-only mode stops after Info and never loads Chapters.
+// The read cap is debited even on failure. Never accept a partial result.
+bool matroska_probe_limited(FILE* input, struct matroska_chapter_data* result,
+                            bool (*live)(void*), void* context,
+                            size_t* read_budget, bool identity_only);
+
 struct matroska_scan_options {
   size_t chunk_size;
   // Absolute Cluster element offset from a previous scan of the same file.
@@ -280,6 +291,17 @@ struct matroska_scan_options {
   // success only. A metadata-only scan finds early Chapters and ones named
   // by a SeekHead. A full scan also finds unindexed late Chapters.
   struct matroska_chapter_data* chapters;
+  // Optional per-generation cancellation at each element and refill, and
+  // an optional refill cap shared across scans. Exhaustion or cancellation
+  // aborts without resynchronizing. Normal playback has no read cap.
+  size_t* read_budget;
+  bool (*read_live)(void*);
+  void* read_context;
+  // Optional work cap for catalog probes. Called on every declaration,
+  // even a disabled, malformed or unmapped one, before holding a copy.
+  // Sizes include decoded CodecPrivate and header stripping where present.
+  bool (*charge_track)(void* read_context, uint64_t type, uint64_t private_size,
+                       size_t header_size);
 };
 
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,

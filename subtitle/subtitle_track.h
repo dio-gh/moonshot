@@ -33,6 +33,7 @@ struct sub_style {
   float size;           // script pixels (PlayResY units), cell height as in VSFilter
   uint32_t colors[4];
   bool bold, italic, underline, strike;
+  bool bidi_auto;  // ASS Encoding -1: resolve direction across style runs
   float scale_x, scale_y;  // percent
   float spacing;           // script pixels
   float angle;             // degrees: the default \frz
@@ -126,6 +127,7 @@ struct sub_event {
   // sub_event_at for any other time. source is the event's ASS text.
   bool animated;
   bool kerning;  // the script's "Kerning: yes" (libass kerns only then)
+  bool bidi_auto;
   char* source;
   uint32_t source_len;
   int32_t style_index;
@@ -153,7 +155,9 @@ struct sub_track {
   enum sub_codec codec;
   uint64_t track_number;  // Matroska TrackNumber, 0 for a sidecar
   char name[128];         // UTF-8, may be empty
-  char language[16];      // may be empty
+  char language[36];      // full Matroska LanguageBCP47 or Language
+  uint8_t role_flags;
+  bool truncated_identity;  // never match across sources when true
   bool flag_default, flag_forced, flag_enabled;
   // ASS script info (defaults for SRT/WebVTT: 384 x 288, like FFmpeg's
   // ff_ass_subtitle_header_default).
@@ -185,6 +189,17 @@ struct sub_track {
 struct sub_track* sub_track_create(enum sub_codec codec, const uint8_t* codec_private,
                                    size_t private_size);
 void sub_track_destroy(struct sub_track* track);
+
+// Optional, for an unpublished set of Matroska tracks owned by one
+// indexing thread. Bind once per newly created, empty track. The same
+// counter must outlive all tracks in that set. A failed reservation
+// permanently invalidates the set, which must be discarded as a unit.
+// Script fonts are accounted separately on transfer to the font index.
+struct sub_storage_budget {
+  size_t remaining;
+  bool exhausted;
+};
+bool sub_track_bind_storage(struct sub_track* track, struct sub_storage_budget* storage);
 
 // Add one Matroska block. duration_ns < 0 means BlockDuration was absent.
 // Returns false when the block could not be parsed (counted in

@@ -1,6 +1,7 @@
 // Connect the ordered AV1 host to the viewer's borrowed-picture callback.
 // The VP9 decoder has its own reference state, index and reverse cache.
 #include "av1-play.h"
+#include "video-orient.h"
 #ifdef WUFFS_AV1_EXTRACT
 // The standalone AV1-only extractor uses the original callback names.
 #define av1_play_extract_from_located vp9_play_extract_from_located
@@ -68,6 +69,8 @@ struct av1_bridge {
   unsigned cost_count;
   struct vp9_track_metadata track;
   struct vp9_packet_location location;
+  uint8_t* oriented;
+  size_t oriented_capacity;
   struct av1_play_index* scan;
   const struct av1_play_index* seek;
   vp9_play_display display;
@@ -99,6 +102,7 @@ struct av1_bridge {
   bool from_cluster;
   uint64_t start_cluster;
   bool windowed;
+  size_t* window_budget;
   int64_t until;
   bool window_stop;
   bool window_play;
@@ -213,6 +217,11 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
     }
   }
   if (!wuffs_av1__frame_prefix__shown(r)) return NULL;
+  // AVIF 2.2.2. Compare the output extent, before any presentation
+  // transform, not the sequence maximum or the render dimensions.
+  if (b->track.item_width && (b->track.item_width != w || b->track.item_height != h)) {
+    return "AVIF item dimensions disagree with the AV1 picture.";
+  }
   if (b->shown) return "Multiple shown pictures in one WebM packet are unsupported.";
   b->shown = true;
   struct av1_play_index* idx = b->scan;
@@ -364,7 +373,7 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
       break;
     default: b->error = "Unsupported AV1 display matrix."; return false;
   }
-  const struct vp9_play_frame frame = {
+  struct vp9_play_frame frame = {
     .i420 = pixels.ptr, .width = picture->width, .height = picture->height,
     .stride = picture->width, .storage_height = picture->height,
     .render_width = wuffs_av1__frame_prefix__render_width(reader),
@@ -373,6 +382,37 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
     .timestamp_ns = pts, .index = index + b->number_offset, .depth = picture->depth, .bytes = pixels.len,
     .transfer = transfer, .primaries = primaries, .matrix = (uint32_t)matrix, .hdr = hdr,
   };
+  // Do not transform the reference surfaces, including shown-again frames.
+  // Retain a single packed scratch picture only for non-identity tracks.
+  const int8_t* orient = b->track.orient;
+  if (video_needs_orientation(orient, layout)) {
+    unsigned cell = frame.depth == 8 ? 1 : 2;
+    unsigned w = frame.width, h = frame.height;
+    unsigned cw = layout == 2 ? w : (w + 1) / 2;
+    unsigned ch = layout == 0 ? (h + 1) / 2 : h;
+    size_t luma = (size_t)w * h * cell, chroma = (size_t)cw * ch * cell;
+    if (frame.bytes != luma + 2 * chroma) {
+      b->error = "Unexpected AV1 display plane lengths.";
+      return false;
+    }
+    if (frame.bytes > b->oriented_capacity) {
+      uint8_t* data = realloc(b->oriented, frame.bytes);
+      if (!data) {
+        b->error = "Cannot allocate an oriented AV1 picture.";
+        return false;
+      }
+      b->oriented = data;
+      b->oriented_capacity = frame.bytes;
+    }
+    video_orient_plane(b->oriented, frame.i420, (size_t)w * cell, w, h, cell, orient, false);
+    for (unsigned plane = 0; plane < 2; ++plane) {
+      size_t at = luma + plane * chroma;
+      video_orient_plane(b->oriented + at, frame.i420 + at, (size_t)cw * cell, cw, ch,
+                         cell, orient, false);
+    }
+    frame.i420 = b->oriented;
+    if (orient[1]) video_swap_display_axes(&frame);
+  }
   if (b->display(b->context, &frame)) return true;
   b->stopped = true;
   return false;
@@ -383,6 +423,7 @@ static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t pa
   sequence_host* host = opaque;
   struct av1_bridge* b = host->player;
   if (!alive(b)) return false;
+  if (b->windowed && (packet >= 16384 || b->scan->timing.count >= 16384)) return false;
   if (!b->configured) {
     size_t n = b->track.private_size;
     // The av1C record is checked by Wuffs, as the MP4 path checks it.
@@ -455,7 +496,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
                                            active_host, &host);
   } else if (b->from_cluster && !b->seek) {
     result = viewer_extract_located_from_cluster(source, true, b->start_cluster, process_packet,
-                                                 active_host, &host, &b->track);
+                                                 active_host, &host, &b->track, b->window_budget);
   } else if (!b->seek || !_fseeki64(source, 0, SEEK_SET)) {
     result = av1_play_extract_located(source, process_packet, active_host, &host, &b->track);
   }
@@ -473,6 +514,9 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     *detail = "AV1 source ended before the indexed display count.";
   }
   av1_tile_pool_destroy(host.tile_pool);
+  free(b->oriented);
+  b->oriented = NULL;
+  b->oriented_capacity = 0;
   free(host.reader);
   free(host.sequence.data);
   free(host.key_input.data);
@@ -612,13 +656,13 @@ static void window_free(struct av1_play_index* idx) {
 // frame of their packet and INTRA_ONLY frames never become restarts here
 // either.
 static bool window(FILE* source, uint64_t cluster, int64_t until, struct av1_play_index* idx,
-                   uint64_t* track, vp9_play_continue keep_going, void* context) {
+                   uint64_t* track, vp9_play_continue keep_going, void* context, size_t* budget) {
   window_free(idx);
   idx->references = 1;
   if (_fseeki64(source, 0, SEEK_SET) || !file_stamp(source, &idx->stamp)) return false;
   struct av1_bridge b = {.scan = idx, .keep_going = keep_going, .context = context,
                          .from_cluster = true, .start_cluster = cluster, .windowed = true,
-                         .until = until};
+                         .until = until, .window_budget = budget};
   const char* detail;
   enum vp9_video_result result = run(source, 1, &b, &detail);
   idx->track = b.track;
@@ -629,7 +673,8 @@ static bool window(FILE* source, uint64_t cluster, int64_t until, struct av1_pla
 bool av1_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context) {
   struct av1_play_index idx = {0};
-  bool okay = window(source, 0, INT64_MIN, &idx, track, keep_going, context);
+  size_t budget = VIEWER_SEEK_PROBE_BYTES;
+  bool okay = window(source, 0, INT64_MIN, &idx, track, keep_going, context, &budget);
   if (okay) *first_pts = idx.points[0].pts;
   window_free(&idx);
   return okay && *track;
@@ -667,10 +712,12 @@ enum vp9_video_result av1_play_seek_time(FILE* source, unsigned threads,
   struct av1_play_index idx = {0};
   uint64_t target = 0;
   bool found = false, proven = false;
+  size_t budget = VIEWER_SEEK_PLAN_BYTES;
   for (size_t back = 1; !found && back <= 9; ++back) {
-    bool from_start = lo < back;
+    if (!budget || lo < back || (keep_going && !keep_going(context))) break;
+    bool from_start = !cues[lo - back].cluster;
     if (!window(source, from_start ? 0 : cues[lo - back].cluster, time_ns, &idx, NULL,
-                keep_going, context)) {
+                keep_going, context, &budget)) {
       if (from_start) break;
       continue;
     }

@@ -71,6 +71,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
   HANDLE waits[] = {audio->stop, audio->control, event};
   const uint64_t device_origin = audio->render_played;
+  struct device_preroll prime = {0};
   // written: media frames pushed into the stage. device_total: endpoint
   // frames submitted, silence included. device_skew: endpoint frames the
   // device advanced past our PCM during an underrun.
@@ -81,10 +82,14 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
   int applied_trim = 0;
   UINT64 position = 0, qpc = 0;
   while (active(audio)) {
+    if (load(&audio->switch_endpoint)) {
+      result = AUDCLNT_E_DEVICE_INVALIDATED;
+      break;
+    }
     UINT32 padding;
     result = IAudioClient_GetCurrentPadding(client, &padding);
     if (FAILED(result)) break;
-    note_consumed(audio, device_total - padding);
+    note_consumed(audio, device_total > padding ? device_total - padding : 0);
     bool ended = load(&audio->source_done) != 0;
     bool paused = load(&audio->paused) != 0;
     uint32_t available = (uint32_t)load(&audio->write_pos) - (uint32_t)written;
@@ -124,8 +129,19 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
     }
     result = IAudioClock_GetPosition(clock, &position, &qpc);
     if (FAILED(result)) break;
-    if (result == S_OK) {
-      uint64_t device = (uint64_t)((double)position * SAMPLE_RATE / (double)frequency);
+    bool positioned = result == S_OK;
+    uint64_t raw = (uint64_t)((double)position * SAMPLE_RATE / (double)frequency);
+    // Keep the normal prefill requirement even though the endpoint can
+    // start on silence before the Wuffs stage has produced a full block.
+    UINT32 prefill = capacity < SPEED_STAGE_FRAMES ? capacity : SPEED_STAGE_FRAMES;
+    if (!paused && !device_origin && !device_total && (available || staged_frames) &&
+        (available + staged_frames >= prefill || ended || prime.frames)) {
+      result = prime_video(audio, client, render, &prime, &running, SAMPLE_RATE, capacity, &padding,
+                           raw, positioned ? qpc : 0);
+      if (FAILED(result)) break;
+    }
+    if (positioned) {
+      uint64_t device = media_device_frame(prime, raw, &qpc, SAMPLE_RATE);
       if (underrun && device > device_total + device_skew) device_skew = device - device_total;
       device = device > device_skew ? device - device_skew : 0;
       if (device > device_total) device = device_total;
@@ -203,12 +219,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
       if (FAILED(result)) break;
       uint32_t count = staged_frames < space ? staged_frames : space;
       if (count && (running || count == space || ended || padding)) {
-        BYTE* dest;
-        result = IAudioRenderClient_GetBuffer(render, count, &dest);
-        if (SUCCEEDED(result)) {
-          memcpy(dest, staged, (size_t)count * channels * sizeof *staged);
-          result = IAudioRenderClient_ReleaseBuffer(render, count, 0);
-        }
+        result = submit_pcm(render, audio, staged, count, NULL, count);
         if (FAILED(result)) break;
         device_total += count;
         staged_frames -= count;

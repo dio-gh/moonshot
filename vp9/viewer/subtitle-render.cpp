@@ -61,6 +61,7 @@
 #include <wctype.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <usp10.h>
 
 namespace {
 
@@ -148,7 +149,7 @@ struct vec {
 
 // One GDI glyph outline cached in font_entry (see glyph_of).
 struct glyph_slot {
-  uint32_t key;           // UTF-16 code unit + 1; 0 marks an empty slot
+  uint32_t key;           // UTF-16 + 1 or glyph id + 65537, 0 marks an empty slot
   uint32_t first, count;  // range in font_entry::gpts and gtypes
   bool missing;           // no outline in the GDI font: GDI+ draws it
   LONG ink_x;             // unhinted black box in kRefEm units
@@ -247,6 +248,7 @@ struct cache_entry {
 
 struct run_info {
   bool visible;
+  bool separate_rtl;
   font_entry* font;
   double em, hstretch, asc, desc, spacing;  // device px
   double ox, oy, shx, shy, bold_px;
@@ -263,6 +265,8 @@ struct item {
   uint32_t run, off;
   uint8_t len;
   bool space;
+  bool hidden, split;
+  BYTE level;
   double adv;  // device px including spacing
   double ext;  // unstretched glyph advance, device px, without spacing
 };
@@ -530,10 +534,10 @@ bool parse_outline(font_entry* f, const BYTE* p, DWORD size) {
 // The cached GDI outline of one UTF-16 code unit in f, or null when the
 // GDI font has no glyph for it (or GDI gives no outline): GDI+ then draws
 // it, with its font fallback.
-const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch) {
+const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch, bool by_id = false) {
   if (!f->gdi_outlines || !f->measure || !r->measure_dc) return nullptr;
   if (!f->gslots.size() && !f->gslots.resize(64)) return nullptr;
-  const uint32_t key = (uint32_t)ch + 1;
+  const uint32_t key = (uint32_t)ch + (by_id ? 65537u : 1u);
   size_t mask = f->gslots.size() - 1, h = (key * 2654435761u) & mask;
   for (; f->gslots[h].key; h = (h + 1) & mask) {
     if (f->gslots[h].key == key) return f->gslots[h].missing ? nullptr : &f->gslots[h];
@@ -561,8 +565,8 @@ const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch) {
   }
   glyph_slot slot = {key, (uint32_t)f->gpts.size(), 0, true, 0, 0};
   HGDIOBJ old = SelectObject(r->measure_dc, f->measure);
-  WORD index = 0xFFFF;
-  if (GetGlyphIndicesW(r->measure_dc, &ch, 1, &index, GGI_MARK_NONEXISTING_GLYPHS) == 1 &&
+  WORD index = by_id ? ch : 0xFFFF;
+  if ((by_id || GetGlyphIndicesW(r->measure_dc, &ch, 1, &index, GGI_MARK_NONEXISTING_GLYPHS) == 1) &&
       index != 0xFFFF) {
     GLYPHMETRICS gm;
     const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
@@ -590,26 +594,78 @@ const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch) {
   return slot.missing ? nullptr : &f->gslots[h];
 }
 
+bool add_outline(worker_ctx* r, font_entry* f, Gdiplus::GraphicsPath& path,
+                 const glyph_slot* g, double x, double y) {
+  if (!g) return false;
+  if (!g->count) return true;
+  if (!r->glyph_points.resize(g->count)) return false;
+  for (uint32_t i = 0; i < g->count; i++) {
+    r->glyph_points[i] = f->gpts[g->first + i];
+    r->glyph_points[i].X += (Gdiplus::REAL)x;
+    r->glyph_points[i].Y += (Gdiplus::REAL)y;
+  }
+  Gdiplus::GraphicsPath glyph(r->glyph_points.p, f->gtypes.p + g->first, (INT)g->count,
+                              Gdiplus::FillModeWinding);
+  return path.AddPath(&glyph, FALSE) == Gdiplus::Ok;
+}
+
 // Add one glyph (len UTF-16 units) at x, path units: the GDI outline when
 // the font has one, else GDI+'s AddString with its baseline on GDI's.
 void add_glyph(worker_ctx* r, font_entry* f, Gdiplus::GraphicsPath& path, const wchar_t* text,
                uint32_t len, double x) {
-  const glyph_slot* g = len == 1 ? glyph_of(r, f, text[0]) : nullptr;
-  if (g) {
-    if (!g->count || !r->glyph_points.resize(g->count)) return;
-    for (uint32_t i = 0; i < g->count; i++) {
-      r->glyph_points[i] = f->gpts[g->first + i];
-      r->glyph_points[i].X += (Gdiplus::REAL)x;
-    }
-    Gdiplus::GraphicsPath glyph(r->glyph_points.p, f->gtypes.p + g->first, (INT)g->count,
-                                Gdiplus::FillModeWinding);
-    path.AddPath(&glyph, FALSE);
+  if (len == 1 && add_outline(r, f, path, glyph_of(r, f, text[0]), x, 0))
     return;
-  }
   path.AddString(text, (INT)len, f->family, f->style, (Gdiplus::REAL)kPathEm,
                  Gdiplus::PointF((Gdiplus::REAL)x,
                                  (Gdiplus::REAL)((f->ascent_em - f->plus_ascent_em) * kPathEm)),
                  r->format);
+}
+
+// Complex scripts with letter spacing need shaped glyph advances, which
+// AddString does not expose. Work on one logical piece at a time. Reject
+// a missing glyph or mixed script before publishing any partial path.
+bool spaced_shape(worker_ctx* r, const run_info& ri, Gdiplus::GraphicsPath& path,
+                  const wchar_t* text, int n, BYTE level, double lead) {
+  font_entry* f = ri.font;
+  if (!f->gdi_outlines || !f->measure || !r->measure_dc || n < 1 || n > (int)kMaxChars) return false;
+  SCRIPT_CONTROL control{};
+  SCRIPT_STATE state{};
+  state.uBidiLevel = level;
+  SCRIPT_ITEM part[3]{};
+  int count = 0;
+  if (FAILED(ScriptItemize(text, n, 2, &control, &state, part, &count)) || count != 1)
+    return false;
+  const int cap = n * 2 + 16;
+  vec<WORD> glyphs, clusters;
+  vec<SCRIPT_VISATTR> vis;
+  vec<int> widths;
+  vec<GOFFSET> offsets;
+  if (!glyphs.resize(cap) || !vis.resize(cap) || !clusters.resize(n) ||
+      !widths.resize(cap) || !offsets.resize(cap)) return false;
+  HGDIOBJ old = SelectObject(r->measure_dc, f->measure);
+  if (!old || old == HGDI_ERROR) return false;
+  SCRIPT_CACHE cache = nullptr;
+  SCRIPT_ANALYSIS a = part[0].a;
+  int size = 0;
+  const bool ready = SUCCEEDED(ScriptShape(r->measure_dc, &cache, text, n, cap, &a,
+                                            glyphs.p, clusters.p, vis.p, &size)) &&
+                     size > 0 && size <= cap &&
+                     SUCCEEDED(ScriptPlace(r->measure_dc, &cache, glyphs.p, size, vis.p, &a,
+                                            widths.p, offsets.p, nullptr));
+  ScriptFreeCache(&cache);
+  SelectObject(r->measure_dc, old);
+  if (!ready) return false;
+  Gdiplus::GraphicsPath shaped(Gdiplus::FillModeWinding);
+  const double scale = kPathEm / kRefEm;
+  const double spacing = ri.spacing * kPathEm / (ri.em * ri.hstretch);
+  double pen = lead;
+  for (int i = 0; i < size; i++) {
+    if (i && vis[i].fClusterStart) pen += spacing;
+    if (!glyphs[i] || !add_outline(r, f, shaped, glyph_of(r, f, glyphs[i], true),
+                                   pen + offsets[i].du * scale, -(offsets[i].dv * scale))) return false;
+    pen += widths[i] * scale;
+  }
+  return path.AddPath(&shaped, FALSE) == Gdiplus::Ok;
 }
 
 Gdiplus::FontFamily* try_family(const wchar_t* name,
@@ -771,6 +827,7 @@ uint64_t event_hash(const sub_event* e) {
   h = fnv_v(h, e->margin_v);
   h = fnv_v(h, e->wrap_style);
   h = fnv_v(h, (int)e->kerning);
+  h = fnv_v(h, (int)e->bidi_auto);
   h = fnv_v(h, e->video_w);
   h = fnv_v(h, e->video_h);
   if (e->runs) {
@@ -976,9 +1033,170 @@ bool render_pgs(worker_ctx* r, const sub_event* e, int box_w, int box_h, cache_e
   return true;
 }
 
+// Direction marks affect the Unicode bidi algorithm but have no glyph or
+// letter spacing. ZWJ and ZWNJ must still reach the shaping engine.
+bool bidi_mark(wchar_t c) {
+  return c == 0x061C || c == 0x200E || c == 0x200F ||
+         (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
+}
+
+// Encoding -1 asks for paragraph direction across style changes. Resolve
+// before wrapping, reorder after wrapping. Keep one item per scalar and
+// one object replacement character per drawing. The UTF-16 scratch space
+// is bounded by the event budgets kMaxChars + kMaxRuns.
+bool bidi_levels(const sub_event* ev, vec<item>& items, uint32_t a, uint32_t b) {
+  if (b <= a) return true;
+  vec<wchar_t> text;
+  for (uint32_t i = a; i < b; i++) {
+    const item& x = items[i];
+    if (!x.len && !text.push(0xFFFC)) return false;
+    for (uint32_t u = 0; u < x.len; u++)
+      if (!text.push(ev->runs[x.run].text[x.off + u])) return false;
+  }
+  const int n = (int)text.size();
+  vec<WORD> types;
+  vec<SCRIPT_ITEM> scripts;
+  if (!types.resize(n) || !scripts.resize(n + 2)) return false;
+  SCRIPT_CONTROL control{};
+  SCRIPT_STATE state{};
+  if (GetStringTypeW(CT_CTYPE2, text.p, n, types.p)) {
+    // P2: isolate contents do not determine the base direction.
+    int isolates = 0;
+    for (int i = 0; i < n; i++) {
+      if (text[i] >= 0x2066 && text[i] <= 0x2068) isolates++;
+      if (text[i] == 0x2069 && isolates) isolates--;
+      if (isolates) continue;
+      if (types[i] == C2_RIGHTTOLEFT) { state.uBidiLevel = 1; break; }
+      if (types[i] == C2_LEFTTORIGHT) break;
+    }
+  }
+  int count = 0;
+  if (FAILED(ScriptItemize(text.p, n, n + 1, &control, &state, scripts.p, &count)) ||
+      count <= 0 || count > n)
+    return true;  // leave the paragraph in its original order
+  int offset = 0, script = 0;
+  for (uint32_t i = a; i < b; i++) {
+    while (script + 1 < count && scripts[script + 1].iCharPos <= offset) script++;
+    items[i].level = scripts[script].a.s.uBidiLevel;
+    // Boundary-neutral ESC has no directional effect. Keep its visible
+    // placeholder beside the preceding scalar instead of moving a .notdef
+    // box to the other edge of a numeric run.
+    if (i > a && text[offset] == 0x001B) items[i].level = items[i - 1].level;
+    offset += items[i].len ? items[i].len : 1;
+  }
+  return true;
+}
+
+// In legacy ASS encoding, nonzero spacing puts simple RTL letters into
+// separate logical pieces, in the same order as separate style runs.
+// Do not separate combining marks, join controls or mixed runs.
+bool separate_rtl_widths(HDC dc, const wchar_t* text, int n, int* dx) {
+  if (!n || text[0] < 0x80) return false;
+  vec<WORD> types, glyphs;
+  vec<int> widths;
+  if (!types.resize(n) || !glyphs.resize(n) || !widths.resize(n)) return false;
+  if (!GetStringTypeW(CT_CTYPE2, text, n, types.p)) return false;
+  for (int i = 0; i < n; i++) if (types[i] != C2_RIGHTTOLEFT || bidi_mark(text[i])) return false;
+  if (!GetStringTypeW(CT_CTYPE3, text, n, types.p)) return false;
+  for (int i = 0; i < n; i++)
+    if (types[i] & (C3_NONSPACING | C3_DIACRITIC | C3_VOWELMARK | C3_HIGHSURROGATE | C3_LOWSURROGATE))
+      return false;
+  if (GetGlyphIndicesW(dc, text, n, glyphs.p, GGI_MARK_NONEXISTING_GLYPHS) != (DWORD)n) return false;
+  for (int i = 0; i < n; i++) if (glyphs[i] == 0xFFFF || !glyphs[i]) return false;
+  if (!GetCharWidthI(dc, 0, n, glyphs.p, widths.p)) return false;
+  int sum = 0;
+  for (int i = 0; i < n; i++) {
+    if (widths[i] < 0 || widths[i] > INT32_MAX - sum) return false;
+    widths[i] = sum += widths[i];
+  }
+  memcpy(dx, widths.p, n * sizeof(int));
+  return true;
+}
+
+// L2 reorders pieces, not individual UTF-16 units. Each piece keeps its
+// original logical order for GDI+ to shape cursive and combining text.
+// Split off spaces so a trailing RTL space ends up left of its word.
+bool bidi_line(vec<item>& items, uint32_t a, uint32_t b) {
+  uint32_t k = a;
+  while (k < b && !items[k].level) k++;
+  if (k == b) return true;
+  vec<range> pieces;
+  vec<BYTE> levels;
+  vec<int> order;
+  vec<item> visual;
+  if (!visual.reserve(b - a)) return false;
+  for (uint32_t i = a; i < b;) {
+    uint32_t j = i + 1;
+    while (j < b && items[j].run == items[i].run &&
+           items[j].level == items[i].level && items[j].space == items[i].space &&
+           items[j].hidden == items[i].hidden) j++;
+    if (!pieces.push(range{i, j}) || !levels.push(items[i].level)) return false;
+    i = j;
+  }
+  if (!order.resize(pieces.size())) return false;
+  if (FAILED(ScriptLayout((int)levels.size(), levels.p, order.p, nullptr))) return true;
+  for (size_t i = 0; i < order.size(); i++) {
+    if ((size_t)order[i] >= pieces.size()) return false;
+    const range p = pieces[order[i]];
+    for (uint32_t j = p.a; j < p.b; j++) {
+      if (!visual.push(items[j])) return false;
+      visual.back().split = j == p.a;
+    }
+  }
+  if (visual.size() != b - a) return false;
+  memcpy(items.p + a, visual.p, visual.size() * sizeof(item));
+  return true;
+}
+
+// GDI+ may select a fallback face while adding a path. If GDI measured
+// .notdef instead, the line's advances and baseline disagree with the ink.
+// Prefer a face that covers a whole missing run. Never replace available
+// glyphs of the requested face or split an individual grapheme here.
+font_entry* covered_face(worker_ctx* r, const sub_run* run, uint32_t n, font_entry* base) {
+  if (!base || !base->measure || !r->measure_dc || !n) return base;
+  const wchar_t* t = run->text;
+  bool probe = false, korean = false, cjk = false, indic = false;
+  for (uint32_t i = 0; i < n; i++) {
+    const wchar_t ch = t[i];
+    if (ch >= 0xD800 && ch < 0xE000) return base;
+    if (ch >= 0x80 && !bidi_mark(ch)) probe = true;
+    if ((ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x1100 && ch <= 0x11FF)) korean = true;
+    if (ch >= 0x3000 && ch <= 0x9FFF) cjk = true;
+    if (ch >= 0x0900 && ch < 0x0E00) indic = true;
+  }
+  if (!probe) return base;
+  vec<WORD> indices;
+  if (!indices.resize(n)) return base;
+  auto has = [&](font_entry* f, bool want_present) {
+    if (!f || !f->measure) return false;
+    HGDIOBJ old = SelectObject(r->measure_dc, f->measure);
+    if (!old || old == HGDI_ERROR) return false;
+    DWORD got = GetGlyphIndicesW(r->measure_dc, t, (int)n, indices.p,
+                                 GGI_MARK_NONEXISTING_GLYPHS);
+    SelectObject(r->measure_dc, old);
+    if (got != n) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < n; i++) {
+      if (t[i] <= L' ' || bidi_mark(t[i]) || (t[i] >= 0x200B && t[i] <= 0x200D)) continue;
+      if ((indices[i] != 0xFFFF && indices[i] != 0) != want_present) return false;
+      any = true;
+    }
+    return any;
+  };
+  if (!has(base, false)) return base;
+  const wchar_t* preferred = korean ? L"Malgun Gothic" : cjk ? L"Yu Gothic UI Semibold" :
+                             indic ? L"Nirmala UI" : L"Arial";
+  const wchar_t* faces[] = {preferred, cjk ? L"Microsoft YaHei" : L"Tahoma", L"Segoe UI"};
+  for (const wchar_t* name : faces) {
+    font_entry* f = get_font(r, name, run->bold, run->italic);
+    if (f != base && has(f, true)) return f;
+  }
+  return base;
+}
+
 // Resolve the drawing parameters of one run. sx, sy: device px per script
 // px; gx: the horizontal glyph scale (see render_text).
-run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy, double gx) {
+run_info resolve_run(worker_ctx* r, const sub_run* run, uint32_t n, double sx, double sy, double gx) {
   run_info ri;
   memset(&ri, 0, sizeof ri);
   ri.hstretch = 1;
@@ -987,6 +1205,7 @@ run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy, do
   const double scale_y = clampd(run->scale_y, 0, 10000) / 100;
   const double size = clampd(run->size, 0, 1e7);
   ri.font = get_font(r, run->font, run->bold, run->italic);
+  if (run->kind == SUB_RUN_TEXT && run->text) ri.font = covered_face(r, run, n, ri.font);
   if (!ri.font) return ri;
   const double cell_em = ri.font->ascent_em + ri.font->descent_em;
   // VSFilter: Fontsize is the cell height (ascent + descent).
@@ -1298,7 +1517,8 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
   uint32_t chars = 0;
   for (uint32_t i = 0; i < run_count; i++) {
     const sub_run* run = &e->runs[i];
-    runs[i] = resolve_run(r, run, sx, sy, gx);
+    const uint32_t n = mn(run->length, kMaxChars - chars);
+    runs[i] = resolve_run(r, run, n, sx, sy, gx);
     run_info& rx = runs[i];
     rx.be = clampd(run->be, 0, 100);
     rx.blur_px = clampd(run->blur, 0, 100) * sy;
@@ -1324,7 +1544,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
       rx.spacing = 0;
       rx.asc = clampd((max_y - run->pbo) * rx.dsy, 0, 1e6);
       rx.desc = 0;
-      item itm;
+      item itm{};
       itm.run = i;
       itm.off = 0;
       itm.len = 0;
@@ -1334,21 +1554,32 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
       continue;
     }
     if (run->kind == SUB_RUN_HARD_BREAK) {
-      breaks.push((uint32_t)items.size());
-      break_runs.push(i);
+      if (!breaks.push((uint32_t)items.size()) || !break_runs.push(i)) return false;
       continue;
     }
     if (run->kind != SUB_RUN_TEXT || !run->text || !run->length || chars >= kMaxChars) continue;
     const run_info& ri = runs[i];
-    const uint32_t n = mn(run->length, kMaxChars - chars);
     chars += n;
     if (!r->dx.resize(n)) return false;
     memset(r->dx.p, 0, n * sizeof(int));
+    int missing_advance = 0;
+    int ascii[95];
+    bool plain_ascii = false;
     if (ri.font && ri.font->measure && ri.visible) {
       HGDIOBJ old = SelectObject(r->measure_dc, ri.font->measure);
       SIZE size;
       if (!GetTextExtentExPointW(r->measure_dc, run->text, (int)n, 0, nullptr, r->dx.p, &size))
         memset(r->dx.p, 0, n * sizeof(int));
+      // Literal ESC is text, never an escape sequence. GDI measures it as
+      // a short space even when the renderer draws the font's .notdef box.
+      if (wmemchr(run->text, 0x001B, n))
+        GetCharWidthI(r->measure_dc, 0, 1, nullptr, &missing_advance);
+      // On mixed-script lines LPK can kern even without "Kerning: yes".
+      // Arial, for example, shortens a space before A from 569 to 456
+      // units. The effect accumulates across the line. In paragraph mode
+      // ASCII pieces are drawn glyph by glyph at their nominal advances.
+      if (e->bidi_auto && !e->kerning && ri.font->gdi_outlines)
+        plain_ascii = GetCharWidth32W(r->measure_dc, 0x20, 0x7E, ascii) != FALSE;
       if (e->kerning && n > 1) {
         // "Kerning: yes": kerned advances (GCP_USEKERNING), cumulative like
         // GetTextExtentExPointW's.
@@ -1360,11 +1591,16 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
           gcp.lpDx = adv.p;
           gcp.nGlyphs = n;
           if (GetCharacterPlacementW(r->measure_dc, run->text, (int)n, 0, &gcp, GCP_USEKERNING)) {
-            int sum = 0;
-            for (uint32_t k = 0; k < n; k++) r->dx[k] = sum += adv[k];
+            int64_t sum = 0;
+            for (uint32_t k = 0; k < n; k++) {
+              sum += adv[k];
+              r->dx[k] = (int)mn<int64_t>(INT32_MAX, mx<int64_t>(0, sum));
+            }
           }
         }
       }
+      if (!e->bidi_auto && ri.spacing != 0 && ri.font->gdi_outlines)
+        rx.separate_rtl = separate_rtl_widths(r->measure_dc, run->text, (int)n, r->dx.p);
       SelectObject(r->measure_dc, old);
     }
     int prev = 0;
@@ -1375,15 +1611,19 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
           run->text[k + 1] < 0xE000)
         len = 2;
       const int end = r->dx[k + len - 1];
-      const double ext = mx(0, end - prev) * ri.em / kRefEm;
+      const int width = ch == 0x001B && missing_advance > 0 ? missing_advance :
+                        plain_ascii && ch >= 0x20 && ch <= 0x7E ? mx(0, ascii[ch - 0x20]) :
+                        end > prev ? end - prev : 0;
+      const double ext = width * ri.em / kRefEm;
       prev = mx(prev, end);
-      item itm;
+      item itm{};
       itm.run = i;
       itm.off = k;
       itm.len = len;
-      itm.space = ch == L' ' || ch == 0x200B || ch == L'\t';
-      itm.ext = ri.visible ? ext : 0;
-      itm.adv = ri.visible ? ext * ri.hstretch + ri.spacing : 0;
+      itm.hidden = bidi_mark(ch);
+      itm.space = itm.hidden || ch == L' ' || ch == 0x200B || ch == L'\t';
+      itm.ext = ri.visible && !itm.hidden ? ext : 0;
+      itm.adv = ri.visible && !itm.hidden ? ext * ri.hstretch + ri.spacing : 0;
       if (!items.push(itm)) return false;
       k += len;
     }
@@ -1406,6 +1646,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
   uint32_t p0 = 0;
   for (size_t k = 0; k <= breaks.size() && ranges.size() < kMaxLines; k++) {
     const uint32_t p1 = k < breaks.size() ? breaks[k] : (uint32_t)items.size();
+    if (e->bidi_auto && !bidi_levels(e, items, p0, p1)) return false;
     const size_t before = ranges.size();
     wrap_paragraph(r, e, runs, items, pre, p0, p1, max_w, wrap, ranges);
     for (size_t j = before; j < ranges.size(); j++)
@@ -1422,6 +1663,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
     while (a < b && items[a].space) a++;
     while (b > a && items[b - 1].space) b--;
     line_info l = {a, b, pre[b] - pre[a], 0, 0, 0, 0};
+    if (e->bidi_auto && !bidi_line(items, a, b)) return false;
     bool metrics = false;
     for (uint32_t i = a; i < b; i++) {
       const run_info& ri = runs[items[i].run];
@@ -1505,12 +1747,13 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
       const uint32_t run_index = items[i].run;
       uint32_t j = i;
       double seg_ext = 0;
-      while (j < l.b && items[j].run == run_index) {
+      while (j < l.b && items[j].run == run_index &&
+             (j == i || !items[j].split) && items[j].hidden == items[i].hidden) {
         seg_ext += items[j].adv;
         j++;
       }
       const run_info& ri = runs[run_index];
-      if (!ri.visible) {
+      if (!ri.visible || items[i].hidden) {
         i = j;
         continue;
       }
@@ -1579,9 +1822,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
             complex = true;
         }
       }
-      // Complex scripts keep their shaping even with \fsp (its spacing is
-      // then not applied: GDI+ cannot space a shaped string).
-      if (complex) {
+      if (complex && !ri.separate_rtl) {
         uint32_t first = i;
         while (first < j && items[first].space) first++;
         if (first < j) {
@@ -1589,11 +1830,13 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
           const uint32_t end = items[j - 1].off + items[j - 1].len;
           double lead = 0;
           for (uint32_t k = i; k < first; k++) lead += items[k].ext;
-          path.AddString(run->text + off, (INT)(end - off), ri.font->family, ri.font->style, em,
-                         Gdiplus::PointF((Gdiplus::REAL)(lead / f),
-                                         (Gdiplus::REAL)((ri.font->ascent_em -
-                                                          ri.font->plus_ascent_em) * kPathEm)),
-                         r->format);
+          if (!ri.spacing || !spaced_shape(r, ri, path, run->text + off, (int)(end - off),
+                                           items[first].level, lead / f))
+            path.AddString(run->text + off, (INT)(end - off), ri.font->family, ri.font->style, em,
+                           Gdiplus::PointF((Gdiplus::REAL)(lead / f),
+                                           (Gdiplus::REAL)((ri.font->ascent_em -
+                                                            ri.font->plus_ascent_em) * kPathEm)),
+                           r->format);
         }
       } else {
         double u = 0;
@@ -2085,6 +2328,9 @@ job* make_job(const event_key& ev, const raster_key& rk, const sub_event* e, siz
     memcpy(text, run->text, n * sizeof(wchar_t));
     runs[i].text = text;
     runs[i].length = n;
+    // Keep the budget charged for a high surrogate cut at the snapshot
+    // limit, but never send half a scalar to a shaping or measurement API.
+    if (text[n - 1] >= 0xD800 && text[n - 1] < 0xDC00) --runs[i].length;
     text += n;
     chars += n;
   }
@@ -2413,7 +2659,7 @@ extern "C" bool sub_renderer_add_font_borrowed(struct sub_renderer* r, const voi
   return queue_font(r, data, size, false);
 }
 
-extern "C" void sub_renderer_clear_fonts(struct sub_renderer* r) {
+static void clear_fonts(struct sub_renderer* r, bool wait) {
   if (!r) return;
   EnterCriticalSection(&r->lock);
   // Fonts not yet registered are simply dropped.
@@ -2421,14 +2667,26 @@ extern "C" void sub_renderer_clear_fonts(struct sub_renderer* r) {
     if (r->pending_fonts[i].owned) free(r->pending_fonts[i].data);
   }
   r->pending_fonts.n = 0;
-  if (r->fonts_queued) {  // the worker may hold fonts: wait until it released them
+  if (r->fonts_queued) {
     r->fonts_queued = 0;
-    const uint64_t request = ++r->clear_request;
+    ++r->clear_request;
     r->idle = false;
     WakeConditionVariable(&r->wake);
-    while (r->clear_done < request && !r->quit) SleepConditionVariableCS(&r->settled, &r->lock, INFINITE);
   }
+  // A prior asynchronous switch can still own the old source's fonts even
+  // if the new source did not queue any. Always wait for it at close.
+  while (wait && r->clear_done != r->clear_request && !r->quit)
+    SleepConditionVariableCS(&r->settled, &r->lock, INFINITE);
   LeaveCriticalSection(&r->lock);
+}
+
+extern "C" void sub_renderer_clear_fonts(struct sub_renderer* r) {
+  clear_fonts(r, true);
+}
+
+extern "C" void sub_renderer_switch_source(struct sub_renderer* r) {
+  sub_renderer_reset(r);
+  clear_fonts(r, false);
 }
 
 extern "C" void sub_renderer_destroy(struct sub_renderer* r) {

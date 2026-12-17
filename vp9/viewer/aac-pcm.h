@@ -52,6 +52,7 @@
 #define MOONSHOT_VIEWER_AAC_PCM_H
 
 #include "audio-output.h"
+#include "aac-history.h"
 #include "../../aac/downmix_matrix.h"
 #include "wuffs-aacframe.c"
 
@@ -73,17 +74,12 @@ enum {
   AAC_PCM_MAX_CONFIG_BYTES = 256,
   // AAC allows 6,144 bits per channel and access unit.
   AAC_PCM_MAX_PACKET_BYTES = 768 * AAC_PCM_MAX_CHANNELS,
-  // A seek resumes decoding this many samples before the requested instant.
-  // The first two access units after the restart only rebuild the MDCT
-  // overlap and window-shape history, and are not presented.
+  // LC seeks resume synthesis ahead of the requested sample. Allow
+  // two complete units to restore the resampler before presenting PCM.
   AAC_PCM_SEEK_PREROLL_SAMPLES = 4096,
-  // Keep the continuous PNS generator through short seeks. A hard unit
-  // cap also bounds time spent on packets discarded by edits or padding.
-  AAC_PCM_SEEK_PREFIX_UNITS = 64,
   AAC_PCM_SEEK_WARMUP_UNITS = 2,
-  // A restarted decoder's SBR waits at most this many access units for its
-  // first header before its units are presented with the low band only.
-  AAC_PCM_SBR_WAIT_UNITS = 64,
+  // For a short prefix it is simpler to keep synthesizing.
+  AAC_PCM_SEEK_PREFIX_UNITS = 64,
   // FFmpeg's decoder skips libfaac's encoder delay, 1,024 samples, from a
   // frame that names libfaac in a fill element, whatever the frame length.
   AAC_PCM_LIBFAAC_SKIP = 1024,
@@ -200,8 +196,22 @@ static inline int16_t aac_pcm_quantize_q24(const uint8_t* p) {
   return (int16_t)value;
 }
 
+// Two complete LC blocks suffice for MDCT overlap, including the previous
+// window shape. Keep compressed data so a sparse unit can restore all of
+// the channels it omits before decoding it normally.
+struct aac_pcm_saved {
+  uint64_t end_bit;
+  size_t size;
+  uint32_t state;
+  uint8_t bytes[AAC_PCM_MAX_PACKET_BYTES];
+};
+
 struct aac_pcm_decoder {
   wuffs_aac__decoder* decoder;
+  struct aac_pcm_saved* saved;
+  unsigned pending, front;
+  uint64_t token, key;
+  bool scan;
   uint8_t* words;  // One access unit: frame Q24 words per channel.
   size_t words_size;
   uint32_t units;  // Access units decoded since the decoder was opened.
@@ -212,6 +222,7 @@ struct aac_pcm_decoder {
 };
 
 static inline void aac_pcm_close(struct aac_pcm_decoder* d) {
+  free(d->saved);
   free(d->decoder);
   free(d->words);
   free(d->adts);
@@ -226,6 +237,8 @@ static inline wuffs_base__status aac_pcm_open(struct aac_pcm_decoder* d,
   free(d->decoder);
   d->decoder = NULL;
   d->units = 0;
+  d->front = d->pending = 0;
+  d->scan = false;
   // With SBR output, the decoder takes 8192 bytes per output channel.
   size_t words = format->sbr_output
       ? (size_t)8192 * (format->core_channels < 2 ? 2 : format->core_channels)
@@ -338,6 +351,77 @@ static inline wuffs_base__status aac_pcm_words(struct aac_pcm_decoder* d, const 
   return status;
 }
 
+// After a scan, replay the last two complete units with their original
+// noise state before any more PCM is needed. There are no PCM callbacks.
+static inline wuffs_base__status aac_pcm_drain(struct aac_pcm_decoder* d) {
+  if (d->pending) {
+    wuffs_aac__decoder__restore_pns_state(d->decoder, d->saved[d->front].state);
+    while (d->pending) {
+      struct aac_pcm_saved* s = &d->saved[d->front];
+      uint64_t bits;
+      wuffs_base__status status = aac_pcm_words(d, s->bytes, s->size, 0, s->end_bit,
+                                               s->end_bit ? &bits : NULL);
+      if (status.repr) return status;
+      d->front ^= 1;
+      --d->pending;
+    }
+  }
+  return wuffs_base__make_status(NULL);
+}
+
+// Survey skipped LC units in the same decoder. Packet syntax and noise
+// generation belong to Wuffs. Only a history hit on this very open file,
+// worker, container, track and packet can omit the syntax pass.
+static inline wuffs_base__status aac_pcm_advance(struct aac_pcm_decoder* d,
+                                                 const uint8_t* src, size_t size,
+                                                 uint64_t start_bit, uint64_t end_bit,
+                                                 uint64_t* bits) {
+  wuffs_base__status status = wuffs_base__make_status(NULL);
+  if (d->scan && !start_bit && (!bits || end_bit) && size <= AAC_PCM_MAX_PACKET_BYTES) {
+    if (!d->saved) d->saved = malloc(2 * sizeof *d->saved);
+    // Lack of scratch space only costs time. Keep synthesizing the prefix.
+    if (d->saved) {
+      uint32_t before = wuffs_aac__decoder__pns_state(d->decoder);
+      uint32_t after;
+      bool hit = d->token && aac_history_step(d->token, d->key, true, &after);
+      if (hit) {
+        wuffs_aac__decoder__restore_pns_state(d->decoder, after);
+      } else {
+        wuffs_aac__decoder__scan_lc(d->decoder, true);
+        status = aac_pcm_words(d, src, size, start_bit, end_bit, bits);
+        wuffs_aac__decoder__scan_lc(d->decoder, false);
+        if (status.repr) return status;
+      }
+      if (hit || wuffs_aac__decoder__all_channels_present(d->decoder)) {
+        if (!hit && d->token) {
+          after = wuffs_aac__decoder__pns_state(d->decoder);
+          aac_history_step(d->token, d->key, false, &after);
+        }
+        if (d->pending == 2) {
+          d->front ^= 1;
+          --d->pending;
+        }
+        struct aac_pcm_saved* s = &d->saved[(d->front + d->pending++) & 1];
+        s->state = before;
+        s->end_bit = end_bit;
+        s->size = size;
+        memcpy(s->bytes, src, size);
+        return status;
+      }
+      // An omitted channel retains its old overlap indefinitely. Resolve
+      // the preceding complete units, then synthesize this sparse unit.
+      wuffs_aac__decoder__restore_pns_state(d->decoder, before);
+    }
+  }
+  if (d->pending) status = aac_pcm_drain(d);
+  if (!status.repr) status = aac_pcm_words(d, src, size, start_bit, end_bit, bits);
+  if (!status.repr && d->token && wuffs_aac__decoder__all_channels_present(d->decoder)) {
+    uint32_t after = wuffs_aac__decoder__pns_state(d->decoder);
+    aac_history_step(d->token, d->key, false, &after);
+  }
+  return status;
+}
+
 static inline wuffs_base__status aac_pcm_decode_block(struct aac_pcm_decoder* d,
                                                       const struct aac_pcm_format* format,
                                                       const uint8_t* packet, size_t size,
@@ -345,7 +429,7 @@ static inline wuffs_base__status aac_pcm_decode_block(struct aac_pcm_decoder* d,
                                                       uint64_t* bits) {
   wuffs_base__status status = wuffs_base__make_status(NULL);
   if (!bits) status = aac_pcm_block(d, format, &packet, &size);
-  if (!status.repr) status = aac_pcm_words(d, packet, size, start_bit, end_bit, bits);
+  if (!status.repr) status = aac_pcm_advance(d, packet, size, start_bit, end_bit, bits);
   if (!status.repr && format->sbr_output &&
       wuffs_aac__decoder__sbr_info(d->decoder, 0, AAC_PCM_SBR_MODE, 0) != format->sbr_mode) {
     status = wuffs_base__make_status(aac_pcm_changed_detail);
@@ -379,43 +463,13 @@ static inline bool aac_pcm_no_audio(wuffs_base__status status) {
   return status.repr == aac_pcm_no_audio_detail;
 }
 
-// Samples at the decoded rate that a seek resumes decoding before the
-// requested instant. SBR restarts only with its next header, which encoders
-// repeat at least about once a second, so it takes a second.
-static inline uint32_t aac_pcm_seek_preroll(const struct aac_pcm_format* format) {
-  return format->sbr_mode == 1 && format->rate > AAC_PCM_SEEK_PREROLL_SAMPLES
-      ? format->rate : AAC_PCM_SEEK_PREROLL_SAMPLES;
-}
-
-// A restart at most 64 access units from the origin can keep the live
-// decoder. Unsigned subtraction also covers origins before zero.
+// Skip the scan for a short prefix. Unsigned subtraction also covers
+// origins before zero.
 static inline bool aac_pcm_seek_prefix(const struct aac_pcm_format* format,
                                         int64_t origin_ns, int64_t skip_end) {
   return skip_end <= origin_ns ||
          (uint64_t)skip_end - (uint64_t)origin_ns <=
              UINT64_C(1000000000) * AAC_PCM_SEEK_PREFIX_UNITS * format->frame / format->rate;
-}
-
-// Units that a restarted decoder decodes before it presents any. Parametric
-// stereo parameters may be delta coded from frames before the restart, so
-// mono HE-AAC (which may carry PS) warms up for all of the preroll but its
-// last unit, which still precedes the seek.
-static inline unsigned aac_pcm_seek_warmup(const struct aac_pcm_format* format) {
-  if (format->sbr_mode == 1 && format->core_channels == 1 && format->frame) {
-    unsigned units = aac_pcm_seek_preroll(format) / format->frame;
-    if (units > AAC_PCM_SEEK_WARMUP_UNITS + 1) return units - 1;
-  }
-  return AAC_PCM_SEEK_WARMUP_UNITS;
-}
-
-// Whether a restarted decoder's SBR still waits for its first header (the
-// high band starts with it), which keeps decoded units warm-up, for at most
-// AAC_PCM_SBR_WAIT_UNITS units.
-static inline bool aac_pcm_sbr_waiting(const struct aac_pcm_decoder* d,
-                                       const struct aac_pcm_format* format) {
-  // sbr_info field 8: the SBR headers seen by the element on channel 0.
-  return format->sbr_mode == 1 && d->units < AAC_PCM_SBR_WAIT_UNITS &&
-         !wuffs_aac__decoder__sbr_info(d->decoder, 0, 8, 0);
 }
 
 // The Wuffs decoder's status for access units that need a tool it lacks,
@@ -506,6 +560,9 @@ void aac_pcm_force_speakers(enum aac_pcm_speakers speakers);
 // one channel and FL and FR for two. Stereo when the endpoint cannot be
 // queried or reports no mask.
 uint32_t aac_pcm_speakers(void);
+// A playback producer owns one ring or preview cache across all its loops.
+// Keep the original layout there, including across default endpoint changes.
+void aac_pcm_pin_worker_speakers(void);
 
 #ifdef AAC_PCM_IMPLEMENTATION
 #ifndef COBJMACROS
@@ -517,6 +574,7 @@ uint32_t aac_pcm_speakers(void);
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include "speaker-mask.h"
 #pragma comment(lib, "ole32.lib")
 
 static volatile LONG aac_pcm_forced_speakers = AAC_PCM_SPEAKERS_ENDPOINT;
@@ -547,13 +605,7 @@ static uint32_t aac_pcm_endpoint_speakers(void) {
                                                             &device)) &&
       SUCCEEDED(IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void**)&client)) &&
       SUCCEEDED(IAudioClient_GetMixFormat(client, &mix)) && mix) {
-    if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22) {
-      speakers = ((const WAVEFORMATEXTENSIBLE*)mix)->dwChannelMask & 0x3FFFF;
-    } else if (mix->nChannels == 1) {
-      speakers = 0x4;
-    } else if (mix->nChannels == 2) {
-      speakers = 0x3;
-    }
+    speakers = mix_speaker_mask(mix);
   }
   if (mix) CoTaskMemFree(mix);
   if (client) IAudioClient_Release(client);
@@ -563,7 +615,14 @@ static uint32_t aac_pcm_endpoint_speakers(void) {
   return speakers;
 }
 
-uint32_t aac_pcm_speakers(void) {
+static __declspec(thread) bool aac_pcm_worker;
+static __declspec(thread) uint32_t aac_pcm_worker_mask;
+
+void aac_pcm_pin_worker_speakers(void) {
+  aac_pcm_worker = true;
+}
+
+static uint32_t aac_pcm_query_speakers(void) {
   enum { STEREO = 0x3, ALL = 0x3FFFF };
   LONG forced = InterlockedCompareExchange(&aac_pcm_forced_speakers, 0, 0);
   if (forced != AAC_PCM_SPEAKERS_ENDPOINT) {
@@ -578,6 +637,12 @@ uint32_t aac_pcm_speakers(void) {
   uint32_t speakers = aac_pcm_endpoint_speakers();
   return speakers ? speakers : STEREO;
 }
+
+uint32_t aac_pcm_speakers(void) {
+  if (!aac_pcm_worker) return aac_pcm_query_speakers();
+  if (!aac_pcm_worker_mask) aac_pcm_worker_mask = aac_pcm_query_speakers();
+  return aac_pcm_worker_mask;
+}
 #endif
 
 // Whether a layout of channels passes through to speakers: up to eight
@@ -588,6 +653,52 @@ static inline bool aac_pcm_passes_through(unsigned channels, uint64_t layout,
   return channels > 2 && channels <= AAC_PCM_MAX_OUTPUT_CHANNELS &&
          aac_downmix_popcount(speakers) > 2 && !(layout & ~(uint64_t)speakers) &&
          aac_downmix_popcount(layout) == channels;
+}
+
+// FFmpeg's mono-to-stereo matrix: front center to both fronts at -3 dB.
+static inline void aac_pcm_upmix_matrix(struct aac_downmix_matrix* m) {
+  memset(m, 0, sizeof *m);
+  m->inputs = 1;
+  m->layout = AAC_DOWNMIX_BIT(AAC_DOWNMIX_FC);
+  m->coefficient[0][0] = m->coefficient[1][0] =
+      (int32_t)lrintf((float)(AAC_DOWNMIX_SQRT1_2 * 32768));
+}
+
+// A later segment can have fewer speakers than a stream's original
+// surround layout. Keep each named position and explicitly silence unused
+// ones. Segments that need other speakers arrive already mixed to L/R.
+struct aac_pcm_placement {
+  unsigned from, to;
+  unsigned slot[AAC_PCM_MAX_OUTPUT_CHANNELS];
+};
+
+static inline bool aac_pcm_placement_init(struct aac_pcm_placement* place,
+                                          unsigned from, unsigned to) {
+  unsigned in = audio_pcm_channels(from), out = audio_pcm_channels(to);
+  uint32_t mask = in == 1 ? 4 : in == 2 ? 3 : audio_pcm_mask(from);
+  uint32_t target = audio_pcm_mask(to);
+  if (!in || in > out || out > AAC_PCM_MAX_OUTPUT_CHANNELS || (mask & ~target) ||
+      (target >> 18) || aac_downmix_popcount(mask) != in ||
+      aac_downmix_popcount(target) != out) return false;
+  place->from = from;
+  place->to = to;
+  for (unsigned bit = 0; bit < 18; ++bit) {
+    if (mask & (1u << bit))
+      place->slot[aac_downmix_index(mask, bit)] = aac_downmix_index(target, bit);
+  }
+  return true;
+}
+
+static inline bool aac_pcm_place(const struct aac_pcm_placement* place, const int16_t* pcm,
+                                  size_t frames, int64_t pts, audio_emit_pcm emit, void* context) {
+  unsigned in = audio_pcm_channels(place->from), out = audio_pcm_channels(place->to);
+  if (frames > AAC_PCM_CHUNK) return false;
+  int16_t expanded[AAC_PCM_CHUNK * AAC_PCM_MAX_OUTPUT_CHANNELS];
+  memset(expanded, 0, frames * out * sizeof *expanded);
+  for (size_t i = 0; i < frames; ++i) {
+    for (unsigned j = 0; j < in; ++j) expanded[i * out + place->slot[j]] = pcm[i * in + j];
+  }
+  return emit(context, expanded, frames, place->to, pts);
 }
 
 // Presentation of interleaved S16 frames at the source rate. Resampled output
@@ -628,12 +739,11 @@ static inline void aac_pcm_output_close(struct aac_pcm_output* out) {
 // layout and FFmpeg's stereo downmix, which applies unless it is an identity
 // or the channels pass through to surround speakers (aac_pcm_speakers).
 // Returns NULL or an error message.
-static inline const char* aac_pcm_output_open(struct aac_pcm_output* out, uint32_t rate,
-                                              unsigned channels,
-                                              const struct aac_downmix_matrix* matrix) {
+static inline const char* aac_pcm_output_for_speakers(struct aac_pcm_output* out, uint32_t rate,
+    unsigned channels, const struct aac_downmix_matrix* matrix, uint32_t speakers) {
   aac_pcm_output_close(out);
   bool mix = matrix && !matrix->identity;
-  bool through = mix && aac_pcm_passes_through(channels, matrix->layout, aac_pcm_speakers());
+  bool through = mix && aac_pcm_passes_through(channels, matrix->layout, speakers);
   if (through) mix = false;
   if (!channels || channels > AAC_PCM_MAX_CHANNELS ||
       (!mix && channels > AAC_PCM_MAX_OUTPUT_CHANNELS)) {
@@ -685,6 +795,13 @@ static inline const char* aac_pcm_output_open(struct aac_pcm_output* out, uint32
     if (status.repr) return status.repr;
   }
   return NULL;
+}
+
+static inline const char* aac_pcm_output_open(struct aac_pcm_output* out, uint32_t rate,
+                                              unsigned channels,
+                                              const struct aac_downmix_matrix* matrix) {
+  uint32_t speakers = channels > 2 && matrix && !matrix->identity ? aac_pcm_speakers() : 0;
+  return aac_pcm_output_for_speakers(out, rate, channels, matrix, speakers);
 }
 
 // Whether the output runs through resamplers, which take the last warm-up

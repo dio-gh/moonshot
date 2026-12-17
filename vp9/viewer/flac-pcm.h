@@ -106,15 +106,6 @@ static inline bool flac_pcm_mono_matrix(unsigned channels, struct aac_downmix_ma
   return true;
 }
 
-// FFmpeg's mono-to-stereo matrix: front center to both fronts at -3 dB.
-static inline void flac_pcm_upmix_matrix(struct aac_downmix_matrix* m) {
-  memset(m, 0, sizeof *m);
-  m->inputs = 1;
-  m->layout = AAC_DOWNMIX_BIT(AAC_DOWNMIX_FC);
-  m->coefficient[0][0] = m->coefficient[1][0] =
-      (int32_t)lrintf((float)(AAC_DOWNMIX_SQRT1_2 * 32768));
-}
-
 // Whether a stream plays, and for two or more channels the stereo matrix.
 // Returns NULL or the reason it does not.
 static inline const char* flac_pcm_format(uint32_t rate, unsigned channels, uint32_t depth,
@@ -166,7 +157,7 @@ static inline void flac_pcm_to_s16(const uint8_t* cells, unsigned channels, uint
 // not start a valid header.
 static inline bool flac_pcm_header_format(const uint8_t* p, size_t size, uint32_t stream_rate,
                                           uint32_t* rate, unsigned* channels, uint32_t* block,
-                                          uint64_t* number) {
+                                          uint64_t* number, bool* variable) {
   // Parsed by the Wuffs flac package (frame-header.wuffs).
   wuffs_flac__frame_header* header = p ? wuffs_flac__frame_header__alloc() : NULL;
   bool ok = header && wuffs_flac__frame_header__parse(
@@ -177,6 +168,7 @@ static inline bool flac_pcm_header_format(const uint8_t* p, size_t size, uint32_
     *channels = wuffs_flac__frame_header__channels(header);
     *block = wuffs_flac__frame_header__block(header);
     *number = wuffs_flac__frame_header__number(header);
+    if (variable) *variable = wuffs_flac__frame_header__variable_blocking(header) != 0;
   }
   free(header);
   return ok;
@@ -199,9 +191,10 @@ static inline uint64_t flac_pcm_segment_frames(uint32_t rate, uint64_t samples) 
 }
 
 // Following a FLAC stream whose sample rate or channel count changes
-// between frames (RFC 9639 section 9), as FFmpeg's command line follows it:
-// at each change it rebuilds the filter graph, dropping the resampler's
-// pending output, and keeps the first segment's output layout. A mono
+// between frames (RFC 9639 section 9). As in FFmpeg's mono and stereo
+// output, each change drops the resampler's pending output and keeps the
+// first segment's output layout. Surround maps later frames to those
+// speakers or mixes down to the front pair when they cannot fit. A mono
 // stream that grows mixes to mono (mono), and a stereo one that shrinks to
 // one channel mixes up to stereo, before resampling above 24 kHz
 // (prescale). Each segment's resampler grid starts at its first sample,
@@ -220,6 +213,8 @@ struct flac_pcm_follower {
   unsigned layout;
   bool mono;
   bool prescale;
+  bool expand;
+  struct aac_pcm_placement placement;
   audio_emit_pcm emit;
   audio_continue keep_going;
   void* context;
@@ -259,21 +254,29 @@ static inline bool flac_pcm_emit_mono(void* context, const int16_t* pcm, size_t 
   return f->emit(f->context, f->mixed, frames, f->layout, pts);
 }
 
+// A later segment can have fewer speakers than the original surround
+// layout. Preserve each named position and explicitly silence unused ones.
+// A segment that needs other speakers has already been downmixed to L/R.
+static inline bool flac_pcm_expand(void* context, const int16_t* pcm, size_t frames,
+                                    unsigned layout, int64_t pts) {
+  struct flac_pcm_follower* f = context;
+  (void)layout;
+  return aac_pcm_place(&f->placement, pcm, frames, pts, f->emit, f->context);
+}
+
 static inline audio_emit_pcm flac_pcm_follower_emit(struct flac_pcm_follower* f) {
-  return f->mono ? flac_pcm_emit_mono : f->emit;
+  return f->mono ? flac_pcm_emit_mono : f->expand ? flac_pcm_expand : f->emit;
 }
 
 static inline void* flac_pcm_follower_context(struct flac_pcm_follower* f) {
-  return f->mono ? f : f->context;
+  return (f->mono || f->expand) ? f : f->context;
 }
 
 // Start the segment of a frame at position, in rate and channels, ending
 // the one before it, unless the format stays. With out NULL only the
-// timing follows, as when counting samples. False with *detail when the
-// stream cannot go on in this format: *result stays AUDIO_DECODE_COMPLETE
-// when a surround layout passed through to the speakers would change, which
-// cannot happen during playback (RFC 9639 section 9 lets a decoder stop at
-// a change), and is AUDIO_DECODE_ERROR past the clock range.
+// timing follows, as when counting samples. Once open, the first segment's
+// layout determines whether later segments can pass through. The endpoint
+// may have more speakers than this stream's fixed output.
 static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_output* out,
                                    uint32_t rate, unsigned channels, uint64_t position,
                                    enum audio_decode_result* result, const char** detail) {
@@ -310,10 +313,11 @@ static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_o
   if (!error && f->open && audio_pcm_channels(f->layout) == 1 && channels > 1) {
     mono = flac_pcm_mono_matrix(channels, &matrix);
     if (!mono) error = "Moonshot cannot downmix this FLAC channel layout to mono.";
-  } else if (!error && f->open && f->layout == 2 && channels == 1) {
+  } else if (!error && f->open && channels == 1 && audio_pcm_channels(f->layout) > 1 &&
+             !(audio_pcm_mask(f->layout) & 4)) {
     // swr_init's resample_first: 2 / 1 - 1 < 48000 / rate - 1.
     if (rate < 24000) {
-      flac_pcm_upmix_matrix(&matrix);
+      aac_pcm_upmix_matrix(&matrix);
       mix = true;
     } else {
       prescale = true;
@@ -324,10 +328,15 @@ static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_o
     }
   }
   struct aac_pcm_output next = {0};
+  bool expand = false;
   if (!error && out) {
-    error = aac_pcm_output_open(&next, rate, width, mix || prescale ? &matrix : NULL);
+    const struct aac_downmix_matrix* input = mix || prescale ? &matrix : NULL;
+    uint32_t target = audio_pcm_mask(f->layout);
+    error = f->open ? aac_pcm_output_for_speakers(&next, rate, width, input, target)
+                    : aac_pcm_output_open(&next, rate, width, input);
     if (!error && f->open && (mono ? 1u : next.layout) != f->layout) {
-      error = "The FLAC channel layout changes where playback cannot follow.";
+      expand = aac_pcm_placement_init(&f->placement, next.layout, f->layout);
+      if (!expand) error = "Unsupported FLAC channel layout change.";
     }
   }
   if (error) {
@@ -346,6 +355,7 @@ static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_o
     if (!f->open) f->layout = next.layout;
   }
   f->mono = mono;
+  f->expand = expand;
   f->prescale = prescale;
   f->open = true;
   f->rate = rate;
@@ -370,7 +380,7 @@ static inline enum audio_decode_result flac_pcm_present(struct flac_pcm_follower
   if (f->prescale) {
     // rematrix.c's copy_s16 with the -3 dB weight, into both channels.
     struct aac_downmix_matrix up;
-    flac_pcm_upmix_matrix(&up);
+    aac_pcm_upmix_matrix(&up);
     int32_t weight = up.coefficient[0][0];
     for (uint32_t i = 0; i < frames; ++i) {
       int16_t y = (int16_t)((pcm[i] * weight + 16384) >> 15);

@@ -12,9 +12,10 @@
 //  - zlib (0), bzlib (1) and LZO1X (2) decompress each stored frame as one
 //    stream: zlib (RFC 1950) with the Wuffs standard library's std/zlib,
 //    which checks the Adler-32; bzip2 with std/bzip2, which checks the block
-//    and stream CRCs; LZO1X with lzo1x.wuffs, as FFmpeg's av_lzo1x_decode
-//    reads it. As in FFmpeg's matroska_decode_buffer, an empty frame, a
-//    stream that does not end or fails its checksum, or a zlib preset
+//    and stream CRCs. LZO1X uses lzo1x.wuffs with a frame-local history
+//    and short end marker compatibility inherited from the earlier
+//    FFmpeg av_lzo1x_decode model. As in FFmpeg's matroska_decode_buffer,
+//    an empty frame, a stream that does not end or fails its checksum, or a zlib preset
 //    dictionary is an error, and bytes after the end of the stream are
 //    ignored.
 //  - Several encodings are undone in turn, the highest ContentEncodingOrder

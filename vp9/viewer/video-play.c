@@ -243,7 +243,16 @@ static uint64_t presented_frame(const struct video_index* index, uint64_t d) {
 
 enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
     vp9_play_continue live, void* context, const char** detail) {
+  return video_build_bounded_index(source, out, UINT32_MAX, live, context, detail);
+}
+
+enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index** out,
+    uint32_t limit, vp9_play_continue live, void* context, const char** detail) {
   *out = NULL;
+  if (!limit) {
+    *detail = "Linked chapter video index limit exceeded.";
+    return VP9_VIDEO_ERROR;
+  }
   enum codec codec;
   int64_t start;
   struct hidden_set discards;
@@ -260,7 +269,7 @@ enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
   switch (codec) {
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_AVC:
-      result = avc_play_build_index(source, &index->avc, live, context, detail);
+      result = avc_play_build_bounded_index(source, &index->avc, limit, live, context, detail);
       break;
 #endif
     case CODEC_AV1:
@@ -272,6 +281,15 @@ enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
   }
   if (result == VP9_VIDEO_COMPLETE && (start != INT64_MIN || discards.count)) {
     result = hide_before(index, start, detail);
+  }
+  if (result == VP9_VIDEO_COMPLETE && limit != UINT32_MAX) {
+    // VP9 and AV1 independently cap temporary tables while scanning.
+    // AVC also enforces this budget in its per-packet allocation path.
+    struct vp9_video_timing timing;
+    if (!video_index_timing(index, &timing) || timing.count > limit) {
+      *detail = "Linked chapter video index limit exceeded.";
+      result = VP9_VIDEO_ERROR;
+    }
   }
   if (result == VP9_VIDEO_COMPLETE) *out = index;
   else video_index_release(index);
@@ -459,6 +477,7 @@ static void present_through(struct presenter* p, vp9_play_display* display,
 
 void video_reverse_cache_clear(video_reverse_cache* cache) {
   if (!cache) return;
+  cache->chapter_source = 0;
   vp9_reverse_cache_clear(&cache->vp9);
   av1_reverse_cache_clear(&cache->av1);
 #ifdef WUFFS_VIEWER_AVC
@@ -576,8 +595,16 @@ enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
 
 // ---------------- Seeking by time before the index exists
 
+#include "video-file.h"
+#include "../../ebml/matroska_cluster_seek.h"
+
 struct video_seek_table {
   LONG references;
+  struct video_file_stamp stamp;
+  uint64_t scale;
+  SRWLOCK lock;
+  struct matroska_cluster_map* clusters;
+  bool unavailable;
 #ifdef WUFFS_VIEWER_AVC
   struct avc_cue_table* avc;
 #endif
@@ -596,41 +623,45 @@ static bool matroska_file(FILE* source) {
   return !_fseeki64(source, 0, SEEK_SET) && found;
 }
 
-const char* video_probe_program(FILE* file, vp9_play_continue live, void* context,
-                                struct matroska_program** out) {
-  if (!file || !out) return "Missing chapter input.";
+const char* video_probe_program(FILE* file, const wchar_t* path,
+                                const struct matroska_chapter_data* metadata,
+                                vp9_play_continue live, void* context,
+                                struct matroska_program** out, struct matroska_roster** roster) {
+  if (!file || !out || !roster) return "Missing chapter input.";
   *out = NULL;
+  *roster = NULL;
   if (_fseeki64(file, 0, SEEK_SET)) return "Cannot rewind the chapter input.";
   bool matroska = viewer_read_ebml_prefix(file);
   if (ferror(file) || _fseeki64(file, 0, SEEK_SET)) return "Cannot read the chapter input.";
   if (!matroska) return NULL;
-  // The decoder index verifies source bounds before publishing the program.
-  // Until then, the signed timestamp domain bounds all interval arithmetic.
-  struct matroska_chapter_source input = {.duration_ns = INT64_MAX};
-  bool ok = matroska_probe_chapters(file, &input.data, live, context);
-  if (_fseeki64(file, 0, SEEK_SET) || !ok) {
-    free(input.data.bytes);
-    return "Cannot read the Matroska chapter directory.";
-  }
-  if (!input.data.bytes) return NULL;
-  const char* error = matroska_compile_program(&input, 1, 0, NULL, out);
-  free(input.data.bytes);
-  if (error) return error;
-  if (!(*out)->ordered) {
+  if (!metadata) return matroska_resolve_program(file, path, live, context, out, roster);
+  const char* error = matroska_resolve_metadata(file, path, metadata, live, context, out, roster);
+  // A roster already required this complete check on the pinned root
+  // before discovering siblings. A single-source edit needs it here.
+  if (error || !*out || *roster) return error;
+  // Guard against late conflicting copies before allowing any output.
+  struct matroska_chapter_data check = {0};
+  bool same = matroska_probe_chapters(file, &check, live, context) && check.bytes &&
+      check.size == metadata->size && !memcmp(check.bytes, metadata->bytes, check.size) &&
+      !memcmp(check.uuid, metadata->uuid, sizeof check.uuid);
+  free(check.bytes);
+  if (_fseeki64(file, 0, SEEK_SET) || !same) {
     free(*out);
     *out = NULL;
+    return "Inconsistent ordered chapter metadata.";
   }
   return NULL;
 }
 
 const char* video_apply_program(struct video_index** index, struct matroska_program** program,
+                                struct matroska_roster* roster, const struct audio_choices* choices,
                                 vp9_play_continue live, void* context) {
   if (!index || !*index || (*index)->chapters || !program || !*program) {
     return "Ordered playback requires a source video index.";
   }
   struct video_index* wrapper = calloc(1, sizeof *wrapper);
   if (!wrapper) return "Allocating a chapter presentation failed.";
-  const char* error = chapter_video_open(*program, *index, live, context, &wrapper->chapters);
+  const char* error = chapter_video_open(*program, *index, roster, choices, live, context, &wrapper->chapters);
   if (error) {
     free(wrapper);
     return error;
@@ -641,6 +672,14 @@ const char* video_apply_program(struct video_index** index, struct matroska_prog
   *index = wrapper;
   *program = NULL;
   return NULL;
+}
+
+const struct chapter_video* video_index_chapters(const struct video_index* index) {
+  return index ? index->chapters : NULL;
+}
+
+struct matroska_roster* video_index_roster(const struct video_index* index) {
+  return index ? chapter_roster(index->chapters) : NULL;
 }
 
 const struct matroska_program* video_index_program(const struct video_index* index) {
@@ -688,19 +727,24 @@ static struct video_seek_table* vp9_seek_table(FILE* source, bool av1, vp9_play_
   t->av1 = av1;
   bool okay = av1 ? av1_play_seek_probe(source, &t->track, &t->first_pts, live, context)
                   : vp9_play_seek_probe(source, &t->track, &t->first_pts, live, context);
+  size_t budget = VIEWER_SEEK_PROBE_BYTES;
   struct matroska_scan_options options = {.chunk_size = 64 * 1024, .metadata_only = true,
       .on_cue = add_cue, .any_track_cues = true, .map_all = true, .map_disabled = true,
+      .read_budget = &budget, .read_live = live, .read_context = context,
       .map_vorbis = true,  // Also accepts the webm DocType.
       .info_duration = &duration, .timestamp_scale = &scale};
   okay = okay && !_fseeki64(source, 0, SEEK_SET) &&
-         matroska_scan_with_options(source, &options, t, any_track, NULL) && t->cue_count;
+         matroska_scan_with_options(source, &options, t, any_track, NULL) && scale &&
+         file_stamp(source, &t->stamp);
   _fseeki64(source, 0, SEEK_SET);
   if (!okay) {
     free(t->cues);
     free(t);
     return NULL;
   }
-  qsort(t->cues, t->cue_count, sizeof(*t->cues), compare_cue);
+  InitializeSRWLock(&t->lock);
+  t->scale = scale;
+  if (t->cue_count > 1) qsort(t->cues, t->cue_count, sizeof(*t->cues), compare_cue);
   if (duration > 0 && duration * (double)scale < 9.2e18) t->end_pts = (int64_t)(duration * (double)scale);
   return t;
 }
@@ -723,16 +767,20 @@ struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live
   }
   // Edit lists, which hide pictures, are MP4 alone.
   struct avc_cue_table* avc = NULL;
+  uint64_t scale = 0;
   if (codec != CODEC_AVC || start != INT64_MIN || discards.count ||
-      avc_play_cue_table(source, &avc, live, context, &detail) != VP9_VIDEO_COMPLETE) {
+      avc_play_cue_table(source, &avc, &scale, live, context, &detail) != VP9_VIDEO_COMPLETE) {
     _fseeki64(source, 0, SEEK_SET);
     return NULL;
   }
   struct video_seek_table* table = calloc(1, sizeof(*table));
-  if (!table) {
+  if (!table || !file_stamp(source, &table->stamp)) {
     avc_cue_table_release(avc);
+    free(table);
     return NULL;
   }
+  InitializeSRWLock(&table->lock);
+  table->scale = scale;
   table->references = 1;
   table->avc = avc;
   return table;
@@ -752,6 +800,7 @@ void video_seek_release(struct video_seek_table* table) {
   avc_cue_table_release(table->avc);
 #endif
   free(table->cues);
+  free(table->clusters);
   free(table);
 }
 
@@ -778,14 +827,16 @@ void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, i
 #ifdef WUFFS_VIEWER_AVC
   if (table && table->avc) avc_cue_table_span(table->avc, first_pts, end_pts);
 #endif
-  if (table && table->cues) *first_pts = table->first_pts, *end_pts = table->end_pts;
+  if (table && table->track) *first_pts = table->first_pts, *end_pts = table->end_pts;
 }
 
 bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
                               bool* held) {
 #ifdef WUFFS_VIEWER_AVC
   if (index && index->chapters) {
-    if (!matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
+    // A linked occurrence has no meaningful byte offset in the root file.
+    if (video_index_roster(index) ||
+        !matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
     index = index->raw;
   }
   if (index && index_codec(index) == CODEC_AVC) {
@@ -800,7 +851,9 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
                                 uint64_t* offset) {
   if (!index) return false;
   if (index->chapters) {
-    if (!matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
+    // A linked occurrence has no meaningful byte offset in the root file.
+    if (video_index_roster(index) ||
+        !matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
     index = index->raw;
   }
   switch (index_codec(index)) {
@@ -813,21 +866,92 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
   }
 }
 
+struct directory_job {
+  vp9_play_continue live;
+  void* context;
+  ULONGLONG start;
+  bool cancelled;
+};
+
+static bool directory_live(void* opaque) {
+  struct directory_job* job = opaque;
+  job->cancelled = job->live && !job->live(job->context);
+  return !job->cancelled && GetTickCount64() - job->start < 500;
+}
+
+// Build once, only on the decoder worker's first time seek. SeekHead and
+// Cue positions are untrusted: even a plausible Cluster at a claimed byte
+// position can be embedded inside a packet. Keep authored Cue *times* for
+// key navigation, but only jump to structural Segment-child boundaries.
+static const struct matroska_cluster_map* directory(FILE* source, struct video_seek_table* t,
+                                                    vp9_play_continue live, void* context) {
+  if (!t || (live && !live(context)) || !same_file(source, &t->stamp) ||
+      !TryAcquireSRWLockExclusive(&t->lock)) return NULL;
+  if (!t->clusters && !t->unavailable) {
+    struct directory_job job = {live, context, GetTickCount64(), false};
+    t->clusters = matroska_cluster_map_read(source, t->scale, directory_live, &job);
+    // Let a superseding generation retry a cancelled walk. Never repeat a
+    // walk that exceeded a resource limit or found unsuitable structure.
+    t->unavailable = !t->clusters && !job.cancelled;
+    if (t->clusters && !same_file(source, &t->stamp)) {
+      free(t->clusters);
+      t->clusters = NULL;
+      t->unavailable = true;
+    }
+  }
+  const struct matroska_cluster_map* map = t->clusters;
+  ReleaseSRWLockExclusive(&t->lock);
+  return map;
+}
+
+enum { SEEK_WINDOWS = 9 };
+
+// Bisect the verified timestamps, then widen backwards geometrically.
+// The codec still checks block PTS, keyframes, reorder and dependencies.
+// A zero offset is the only permission to plan from the start of the file.
+static size_t seek_windows(const struct matroska_cluster_map* map, int64_t time_ns,
+                           struct viewer_cue* windows) {
+  size_t lo = 0, hi = map->count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (map->entries[mid].time_ns <= time_ns) lo = mid + 1;
+    else hi = mid;
+  }
+  size_t at = lo ? lo - 1 : 0, count = 0;
+  for (size_t back = 0; count < SEEK_WINDOWS; back = back ? back * 2 : 1) {
+    size_t pos = back < at ? at - back : 0;
+    const struct matroska_cluster_entry* entry = &map->entries[pos];
+    if (map->entries[at].offset - entry->offset > VIEWER_SEEK_PLAN_BYTES) break;
+    windows[SEEK_WINDOWS - ++count] =
+        (struct viewer_cue){pos ? entry->time_ns : INT64_MIN, pos ? entry->offset : 0};
+    if (!pos) break;
+  }
+  return count;
+}
+
 enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
-    const struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
+    struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
     void* context, const char** detail) {
-  if (table && table->cues && table->av1) {
-    return av1_play_seek_time(source, threads, table->cues, table->cue_count, time_ns,
+  const struct matroska_cluster_map* map = directory(source, table, live, context);
+  if (!map || (live && !live(context))) {
+    *detail = "This seek needs the video index.";
+    return VP9_VIDEO_ERROR;
+  }
+  struct viewer_cue windows[SEEK_WINDOWS];
+  size_t count = seek_windows(map, time_ns, windows);
+  const struct viewer_cue* starts = windows + SEEK_WINDOWS - count;
+  if (table->av1) {
+    return av1_play_seek_time(source, threads, starts, count, time_ns,
                               number_base, info, display, live, context, detail);
   }
-  if (table && table->cues) {
-    return vp9_play_seek_time(source, threads, table->cues, table->cue_count, time_ns,
+  if (table->track) {
+    return vp9_play_seek_time(source, threads, starts, count, time_ns,
                               number_base, info, display, live, context, detail);
   }
 #ifdef WUFFS_VIEWER_AVC
   if (table && table->avc) {
-    return avc_play_seek_time(source, threads, table->avc, time_ns, number_base, info, display,
+    return avc_play_seek_time(source, threads, table->avc, starts, count, time_ns, number_base, info, display,
                               live, context, detail);
   }
 #endif

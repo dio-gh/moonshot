@@ -12,6 +12,9 @@
 struct avc_play_index;
 enum vp9_video_result avc_play_build_index(FILE* source, struct avc_play_index** index,
     vp9_play_continue keep_going, void* context, const char** detail);
+// Limit Matroska sample growth while indexing an additional linked source.
+enum vp9_video_result avc_play_build_bounded_index(FILE* source, struct avc_play_index** index,
+    uint32_t matroska_limit, vp9_play_continue keep_going, void* context, const char** detail);
 void avc_play_index_retain(struct avc_play_index* index);
 void avc_play_index_release(struct avc_play_index* index);
 bool avc_play_index_timing(const struct avc_play_index* index, struct vp9_video_timing* timing);
@@ -60,18 +63,18 @@ extern volatile long avc_play_check_passes;
 extern vp9_play_display avc_play_skip_display;
 enum { AVC_SKIPPED_PENDING = 64 };
 
-// Seeking by time before an index exists, in Matroska with Cues. The table
-// holds the H.264 track's Cues. A seek restarts where the index would: a
-// window of block headers from the Cue before the chosen one through the
+// Seeking by time before an index exists, with or without Matroska Cues.
+// The table holds track identity, timing and optional key navigation times.
+// A window of block headers from a verified earlier Cluster through the
 // second random-access block after the time gives the latest sync block that
 // precedes, in decoding order, every block shown at or after the picture at
 // that time and is itself shown no later (order_samples). Blocks before the
 // window are taken to be shown before it. Shown pictures are those an indexed
 // run shows from the picture at time_ns, numbered from number_base.
 struct avc_cue_table;
-// VP9_VIDEO_UNSUPPORTED: not Matroska H.264, no Cues for the track, or a
+// VP9_VIDEO_UNSUPPORTED: not Matroska H.264, invalid timestamp scale, or a
 // track whose blocks may fail to decode.
-enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out,
+enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out, uint64_t* scale,
     vp9_play_continue keep_going, void* context, const char** detail);
 void avc_cue_table_retain(struct avc_cue_table* table);
 void avc_cue_table_release(struct avc_cue_table* table);
@@ -92,7 +95,8 @@ bool avc_play_index_long_term_held(const struct avc_play_index* index, FILE* sou
 // Samples the long-term scan has read so far (--seek-test).
 extern volatile long avc_play_marking_reads;
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
-    const struct avc_cue_table* table, int64_t time_ns, uint64_t number_base,
+    const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
+    int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info,
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail);
 

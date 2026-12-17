@@ -5,6 +5,17 @@
 
 // Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
 void mkv_audio_choices(FILE* source, struct audio_choices* choices);
+struct matroska_chapter_data;
+// As above, optionally collecting early or SeekHead-indexed Chapters. A
+// successful survey can have no audio. Pass a zeroed chapters result.
+// A failed or canceled survey clears both outputs and restores the cursor.
+bool mkv_audio_choices_with_chapters(FILE* source, struct audio_choices* choices,
+                                    struct matroska_chapter_data* chapters,
+                                    audio_continue live, void* context);
+// Resolve every root choice to a unique TrackNumber in a linked source.
+// On failure, return a static diagnostic and leave the caller's row intact.
+const char* mkv_linked_audio_source(FILE* source, const struct audio_choices* root,
+                                    uint64_t* mapping_row, audio_continue live, void* context);
 enum audio_decode_result mkv_play_native_track_from(
     FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
 bool mkv_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
@@ -45,12 +56,11 @@ enum audio_decode_result mkv_play_native_audio(
     FILE*, audio_emit_pcm, audio_continue, void*, const char**);
 
 // Seek variant. Still presents the first frame with samples, which carries
-// the track origin, then may omit PCM that ends before start_ns. Decoding
-// resumes 4,096 samples, or SeekPreRoll if longer, before start_ns, at a
-// Cluster that Cues name when the file has them, and discards two warm-up
-// frames. Output from start_ns matches continuous decoding except in
-// noise-substituted AAC bands, and for PCM whose Blocks vary in size (the
-// Block's timestamp then places it, to the nearest sample). TrueHD units
+// the track origin, then may omit PCM that ends before start_ns. AAC-LC
+// can omit synthesis but still advances the noise generator. No AAC Cue
+// jump can supply that history. Other codecs can resume at a Cluster
+// named by Cues, with preroll. For PCM whose Blocks vary in size, each
+// Block's timestamp places it to the nearest sample. TrueHD units
 // after a Cue jump are placed by Block timestamps, or else replayed.
 enum audio_decode_result mkv_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);

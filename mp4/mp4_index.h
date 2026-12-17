@@ -93,6 +93,9 @@ typedef struct {
   int32_t roll_distance;
   int32_t display[9];
   mp4_hdr_boxes hdr;
+  // AVIF still image extents before rotation. Both zero if unspecified
+  // or if this is a movie track, including an AVIF image sequence.
+  uint32_t item_width, item_height;
 } mp4_track_info;
 
 // The sound description of a PCM, Opus, MP3, FLAC, AMR-NB or TrueHD entry,
@@ -145,8 +148,11 @@ typedef struct {
   uint32_t size, ordinal;
   int64_t dts, pts;
   uint32_t duration;
-  bool sync;
   uint32_t description;
+  // Before edit-list repetition or cuts, in mp4_index_media_cursor.
+  // Applies to packet tracks, not coalesced PCM and ADPCM chunks.
+  uint32_t media_ordinal;
+  bool sync;
   bool discard;
   // The zero-based chunk of a sample table sample, or UINT32_MAX for a
   // fragment run's sample.
@@ -228,6 +234,8 @@ bool mp4_index_description(const mp4_index* index, size_t track, uint32_t number
 // backward cut to reproduce its predictor. An empty edit or a dwell after
 // the first media edit leaves a gap in the times, which presents silence.
 mp4_cursor* mp4_index_cursor(const mp4_index* index, size_t track);
+// Original packet sequence for decoders whose history can outlive an edit.
+mp4_cursor* mp4_index_media_cursor(const mp4_index* index, size_t track);
 void mp4_cursor_free(mp4_cursor* cursor);
 int mp4_cursor_next(mp4_cursor* cursor, mp4_sample* sample);
 

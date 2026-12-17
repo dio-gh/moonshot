@@ -15,16 +15,28 @@
 // one decoder worker and is discarded on any change of media generation.
 struct video_index;
 struct matroska_program;
+struct matroska_roster;
+struct matroska_chapter_data;
+struct audio_choices;
 // Probe before any consumer presents the file. A successful NULL result
 // selects the existing linear path. The caller owns a returned program
-// until video_apply_program consumes it on success. A failure is fatal.
-const char* video_probe_program(FILE* file, vp9_play_continue live, void* context,
-                                struct matroska_program** out);
+// until video_apply_program consumes it on success. Release a returned
+// roster after applying the program. A failure rejects the entire edit.
+// Only automatic mode may then offer the original, unedited presentation.
+const char* video_probe_program(FILE* file, const wchar_t* path,
+                                const struct matroska_chapter_data* metadata,
+                                vp9_play_continue live, void* context,
+                                struct matroska_program** out, struct matroska_roster** roster);
 const char* video_apply_program(struct video_index** index, struct matroska_program** program,
+                                struct matroska_roster* roster, const struct audio_choices* choices,
                                 vp9_play_continue live, void* context);
 // Borrowed for the lifetime of the retained index. NULL for linear video.
 const struct matroska_program* video_index_program(const struct video_index* index);
+// Borrowed. NULL unless the approved edition spans multiple sources.
+// Retain the roster or its index before handing it to another worker.
+struct matroska_roster* video_index_roster(const struct video_index* index);
 typedef struct {
+  size_t chapter_source;
   struct vp9_reverse_cache* vp9;
   struct av1_reverse_cache* av1;
 #ifdef WUFFS_VIEWER_AVC
@@ -67,7 +79,7 @@ bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts, 
 // Shows the pictures an indexed run shows from the picture at time_ns, numbered
 // from number_base.
 enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
-    const struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
+    struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
     void* context, const char** detail);
 // Where the index restarts for the picture at time_ns (viewer_seek_info).
@@ -134,7 +146,7 @@ static inline void video_seek_span(const struct video_seek_table* table, int64_t
 }
 struct viewer_seek_info;
 static inline enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
-    const struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
+    struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
     void* context, const char** detail) {
   (void)info;

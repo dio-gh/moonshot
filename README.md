@@ -78,9 +78,11 @@ takes priority. Moonshot can fall back to another audio track if a preferred
 format fails its initial check. A damaged packet later in playback does
 not trigger a track change.
 
-In MKV and WebM files with usable Cues you can seek while indexing continues.
-The first picture after an early seek can be provisional. Moonshot rechecks the
-position when the index is ready and corrects the picture if necessary.
+You can seek by time in supported MKV and WebM files while indexing
+continues. Moonshot can search Cluster timestamps when Cues are missing or
+sparse. The player checks the provisional picture against the completed
+index and corrects it if needed. Some jumps and keyframe commands still
+have to wait for the index.
 
 Choose a file on a local disk, network share or cloud-backed drive. Windows
 may download the file while reading it. Moonshot also looks for matching
@@ -98,33 +100,47 @@ for the full list.
 
 ### Ordered chapters
 
-Use `Moonshot.exe --ordered-chapters FILE` to follow the default ordered
-edition in a supported Matroska video. The player reads the chapter list
-and builds an index before playback. Without this option it plays the file
-in storage order.
+Moonshot automatically looks for a default ordered edition in supported
+Matroska video. It checks early metadata and the chapter index. Finding an
+edition can delay playback while the player builds the timeline.
 
-This experimental mode handles chapters in one file. It refuses editions
-that require another segment and never searches for a missing file. Audio
-can take time to catch up after a backward cut or a jump into a long track.
-Ordered playback keeps the source speed. Use the normal mode for fractional
-refresh matching, audio-only files and the `--count` and `--probe` commands.
+For a linked edition, the player checks segment IDs in other .mkv and
+.webm files in the same folder on a local fixed drive. It ignores paths
+stored in the video. It does not recurse into subfolders, follow links,
+search network shares or fetch cloud placeholders for this lookup. It
+checks at most 4,096 directory entries and 64 candidates, with at most
+eight files in one timeline. Linked sources together can contain at most
+8 GiB and 2,097,152 pictures in addition to the file you opened. Only that
+file gets sidecar lookup. Linked subtitles become available after a complete
+scan. They can appear late or be unavailable if their index exceeds its
+memory budget.
+
+If a required segment is missing, ambiguous or unsupported, automatic
+playback can fall back to the original file in storage order. Use
+`--ordered-chapters` for a full chapter scan and strict handling of
+unavailable links, or `--no-ordered-chapters` to skip discovery and play
+only the opened file. Ordered playback uses source speed. Use the
+original timeline for fractional refresh matching. The `--count` and
+`--probe` commands operate on the original file.
 
 ## Alpha limitations
 
-The renderer leaves the Windows HDR setting unchanged. HDR buffer tests
-cover conversion and readback. Physical HDR displays and moves between
-different display types still need testing. High-resolution HLG conversion
-can fall behind playback. Changing or losing an output device can briefly
-interrupt playback.
+The renderer leaves the Windows HDR setting unchanged. Physical HDR displays,
+moves between unlike displays and discrete speaker routing need hardware
+verification. High-detail HLG video can be expensive to convert to SDR.
+Changing or losing an output device can briefly interrupt playback.
+The first picture can appear as a still preview during device startup.
+Refresh matching targets the display cadence once the playback clock runs.
+On one 60 Hz system, Windows discarded pictures during desktop
+composition when other windows covered the player. The same clips
+played at full rate with the player visible and using independent flip.
+A decoder frame count alone cannot show whether every picture reached
+the display.
 
-With fractional refresh matching enabled, the first picture can stay on
-screen for an extra refresh. This was observed when matching 59.94 fps
-video to a 60 Hz display.
-
-Some files need a longer seek history to reproduce the exact audio samples
-heard during uninterrupted playback. This includes distant AAC seeks with
-perceptual noise substitution. Some subtitle layouts differ from other
-players. Windows still handles font shaping and glyph rendering.
+AAC seeking preserves decoder history. A distant seek in an HE-AAC track
+can take time because the player may have to replay earlier packets.
+960-sample HE-AAC is unsupported. Some subtitle layouts differ from other
+players. Windows handles font shaping and glyph rendering.
 
 ## License and provenance
 
@@ -146,7 +162,7 @@ The following components retain their upstream notices.
 - `vp9/` and `av1/`: some tables and transform code adapted from libvpx
   and libaom (BSD licenses, `vp9/LICENSE-libvpx` and `av1/LICENSE-libaom`).
 - `truehd/`, `mp3/decoder.wuffs`, `mp3/layer3.wuffs`, `subtitle/pgs.wuffs`
-  and `ebml/lzo1x.wuffs`: follow FFmpeg's decoders, so they are under the
+  and `ebml/lzo1x.wuffs` retain FFmpeg attribution and are under the
   GNU LGPL 2.1 or later. Their complete source is here, so
   you can change them and rebuild Moonshot.exe with `build.ps1`.
 

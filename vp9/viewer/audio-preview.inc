@@ -194,6 +194,9 @@ static bool preview_collect(void* context, const int16_t* pcm, size_t frames,
 }
 
 static unsigned __stdcall cache_preview(void* context) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_pcm_pin_worker_speakers();
+#endif
   struct audio_preview* p = context;
   struct audio_output* out = &p->output;
   HANDLE waits[] = {out->stop, p->demand};
@@ -231,7 +234,17 @@ static unsigned __stdcall cache_preview(void* context) {
       scan.wrap = true;
       scan.generation = c.generation;
     }
-    if (!source) _wfopen_s(&source, out->path, L"rb");
+    if (!source) {
+#ifdef WUFFS_VIEWER_AV1
+      struct matroska_roster* roster = video_index_roster(out->chapters);
+      if (roster) source = matroska_roster_open(roster, 0);
+      else
+#endif
+        _wfopen_s(&source, out->path, L"rb");
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+      aac_history_bind(source);
+#endif
+    }
     if (!source || _fseeki64(source, 0, SEEK_SET)) {
       fail(out, "Cannot open or rewind the native audio preview.");
       break;
@@ -249,7 +262,7 @@ static unsigned __stdcall cache_preview(void* context) {
                                           : INT64_MIN;
 #ifdef WUFFS_VIEWER_AV1
       if (out->chapters) {
-        result = chapter_play_audio(source, video_index_program(out->chapters), out->track_id,
+        result = chapter_play_audio(source, out->chapters, out->track_id,
             start, vp9_play_native_track_from, preview_collect, scan_needed, &scan, &detail);
       } else
 #endif
@@ -284,6 +297,9 @@ static unsigned __stdcall cache_preview(void* context) {
     free(scan.pending);
     if (scan.next_page == scan.end_page || result == AUDIO_DECODE_COMPLETE) SetEvent(p->demand);
   }
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_history_unbind();
+#endif
   if (source) fclose(source);
   return 0;
 }
@@ -375,14 +391,6 @@ static void preview_progress(struct audio_preview* p, uint64_t generation, enum 
   ReleaseSRWLockExclusive(&p->commands);
 }
 
-static HRESULT preview_submit(IAudioRenderClient* render, const int16_t* samples,
-                              unsigned channels, UINT32 count) {
-  BYTE* dst;
-  HRESULT hr = IAudioRenderClient_GetBuffer(render, count, &dst);
-  if (FAILED(hr)) return hr;
-  memcpy(dst, samples, count * channels * sizeof *samples);
-  return IAudioRenderClient_ReleaseBuffer(render, count, 0);
-}
 
 // At the fractional rate the preview plays through the Wuffs speed stage onto
 // a 48 kHz endpoint, as the forward stream does (audio-speed-service.inc),
@@ -432,6 +440,10 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
   bool stage_started = false;
   if (ops && !staged) return E_OUTOFMEMORY;
   while (active(out)) {
+    if (load(&out->switch_endpoint)) {
+      hr = AUDCLNT_E_DEVICE_INVALIDATED;
+      break;
+    }
     UINT32 padding;
     hr = IAudioClient_GetCurrentPadding(client, &padding);
     if (FAILED(hr)) break;
@@ -519,7 +531,7 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
         stage_started = true;
         hr = preview_stage(ops, out->speed, samples, out->channels, count, staged, &staged_frames);
       } else {
-        hr = preview_submit(render, samples, out->channels, (UINT32)count);
+        hr = submit_pcm(render, out, samples, (UINT32)count, NULL, (UINT32)count);
       }
       if (FAILED(hr)) break;
       written += count;
@@ -533,7 +545,7 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
       UINT32 room = capacity - padding;
       UINT32 n = staged_frames < room ? staged_frames : room;
       if (n) {
-        hr = preview_submit(render, staged, out->channels, n);
+        hr = submit_pcm(render, out, staged, n, NULL, n);
         if (FAILED(hr)) break;
         staged_frames -= n;
         memmove(staged, staged + (size_t)n * out->channels, (size_t)staged_frames * out->channels * sizeof *staged);

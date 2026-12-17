@@ -1,16 +1,15 @@
-// The HDR and wide-gamut display conversion of vp9/viewer/hdr.md section 3:
-// Y'CbCr samples to 8-bit BT.709 (BT.1886 gamma 2.40) BGRA pixels. Every
-// output equals the staged reference definition exactly; the 1-D tables
-// are in tables.wuffs (generated and proven by hdr/tools/make_tables.py).
+// HDR and wide-gamut Y'CbCr or full-range GBR to BT.709 BGRA8 or
+// BT.2020 PQ R10G10B10A2. The staged reference in vp9/viewer/hdr.md
+// section 3 uses the same proven 1-D functions in tables.wuffs.
 
 pub status "#bad configuration"
 pub status "#bad row"
 
 // Stage 1 keeps each per-sample term of 65535 X' in fixed point with
 // S = 46 fractional bits, rounded up (hdr.md section 4), in two's
-// complement. The Y' term also carries STAGE1_BIAS = 1.25 * 2^62: for the
-// matrices accepted, every sum is in (-1.15, 2.17) * 2^62, so sum + bias
-// lies in [0, 2^64) and compares as an unsigned integer.
+// complement. The Y' term also carries STAGE1_BIAS = 1.25 * 2^62.
+// The bounds checked by hdr/tools/test_derived_ncl.py include excursions,
+// so sum + bias fits in [0, 2^64) even for extreme YCgCo chroma.
 pri const STAGE1_HALF : base.u64 = 0x2000_0000_0000
 pri const STAGE1_BIAS : base.u64 = 0x5000_0000_0000_0000
 
@@ -39,27 +38,28 @@ pub struct converter?(
     grid2 : base.u32[..= 1023],
     peak : base.u32[..= 3],
     gamut : base.bool,
-    depth : base.u32[..= 12],
-    sample_max : base.u32[..= 4095],
+    identity : base.bool,
+    depth : base.u32[..= 14],
+    sample_max : base.u32[..= 16383],
 ) + (
     // Stage 1 terms, indexed by sample: Y', 2(1-Kr)Cr', 2(1-Kb)Cb',
     // the Cb and Cr terms of G' (negated), all times 65535 * 2^46.
-    term_y : array[4096] base.u64,
-    term_rv : array[4096] base.u64,
-    term_bu : array[4096] base.u64,
-    term_gu : array[4096] base.u64,
-    term_gv : array[4096] base.u64,
+    term_y : array[16384] base.u64,
+    term_rv : array[16384] base.u64,
+    term_bu : array[16384] base.u64,
+    term_gu : array[16384] base.u64,
+    term_gv : array[16384] base.u64,
     // The same terms times 1023 * 2^46 (HDR10 output).
-    term10_y : array[4096] base.u64,
-    term10_rv : array[4096] base.u64,
-    term10_bu : array[4096] base.u64,
-    term10_gu : array[4096] base.u64,
-    term10_gv : array[4096] base.u64,
+    term10_y : array[16384] base.u64,
+    term10_rv : array[16384] base.u64,
+    term10_bu : array[16384] base.u64,
+    term10_gu : array[16384] base.u64,
+    term10_gv : array[16384] base.u64,
     // YCgCo (matrix 8) also has Cg in R' and Co in B'; zero otherwise.
-    term_ru : array[4096] base.u64,
-    term_bv : array[4096] base.u64,
-    term10_ru : array[4096] base.u64,
-    term10_bv : array[4096] base.u64,
+    term_ru : array[16384] base.u64,
+    term_bv : array[16384] base.u64,
+    term10_ru : array[16384] base.u64,
+    term10_bv : array[16384] base.u64,
     // Stage 2 fused for this configuration: lin[e] = linear(e).
     lin : array[65536] base.u32,
     // HLG: the start of pq_code's scan, pq_bucket[i] = #{ j : U_j <= the
@@ -67,24 +67,27 @@ pub struct converter?(
     // then for each 4 octaves [2^(16 + 4k), 2^(20 + 4k)), k = 1 ..= 5, the
     // top 14 bits (f >> (6 + 4k), 1024 ..= 16383), 15360 each.
     pq_bucket : array[93184] base.u16,
+    // HLG to 10-bit PQ uses one comparison per channel. Each bucket
+    // packs the first code above its lower endpoint with that threshold.
+    pq10_bucket : array[10240] base.u64,
     // Stage 4 by bucket: sdr_bucket[b] = #{ j : t_j <= b * 2^12 }.
     sdr_bucket : array[65536] base.u8,
 )
 
-// configure! prepares a conversion. depth: 8 to 12; full: 0 studio range,
-// 1 full range; matrix: H.273 MatrixCoefficients 1, 4, 5, 6, 7, 8, 9 or 12
-// (12 with BT.709 or BT.2020 primaries); transfer and primaries: H.273 code
+// configure! prepares a conversion. depth: 8 to 14; full: 0 studio range,
+// 1 full range; matrix: H.273 MatrixCoefficients 0, 1, 4, 5, 6, 7, 8, 9 or 12
+// (0 full range, 12 with BT.709 or BT.2020 at 8, 10 or 12 bits). H.273 code
 // points (16 PQ, 18 HLG, else an SDR transfer; 9 BT.2020); peak: the
 // mastering display maximum luminance in cd/m^2 (0 when unknown), which
 // picks the EETF table.
 pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
         transfer: base.u32, primaries: base.u32, peak: base.u32) base.status {
-    var n : base.u32[..= 12]
+    var n : base.u32[..= 14]
     var extra : base.u32
-    var shift : base.u32[..= 4]
-    var scale : base.u64[..= 16]
+    var shift : base.u32[..= 6]
+    var scale : base.u64[..= 64]
     var offset_y : base.u64[..= 4096]
-    var center : base.u64[..= 2048]
+    var center : base.u64[..= 8192]
     var den_y : base.u64[..= 0x1_0000]
     var den_c : base.u64[..= 0x1_0000]
     var kr : base.u64[..= 9999]
@@ -96,10 +99,15 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
     var start : base.u32[..= 20]
     var j : base.u32[..= 4]
 
-    if (args.depth < 8) or (args.depth > 12) or (args.full > 1) {
+    if (args.depth < 8) or (args.depth > 14) or (args.full > 1) {
         return "#bad configuration"
     }
-    if args.matrix == 1 {
+    this.identity = args.matrix == 0
+    if this.identity {
+        if args.full == 0 {
+            return "#bad configuration"
+        }
+    } else if args.matrix == 1 {
         kr = 2126
         kb = 722
     } else if (args.matrix == 5) or (args.matrix == 6) {
@@ -144,11 +152,11 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
     if this.mode == 4 {
         this.grid2 = 255
     }
-    n = args.depth.min(no_more_than: 12)
+    n = args.depth.min(no_more_than: 14)
     this.depth = n
     this.sample_max = ((1 as base.u32) << n) - 1
     extra = n ~mod- 8
-    shift = extra.min(no_more_than: 4)
+    shift = extra.min(no_more_than: 6)
     scale = (1 as base.u64) << shift
     center = (128 as base.u64) << shift
     if args.full == 0 {
@@ -172,7 +180,9 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
         if not status.is_ok() {
             return status
         }
-        if args.matrix == 12 {
+        if this.identity {
+            // In full-range GBR, each channel uses the Y table directly.
+        } else if args.matrix == 12 {
             start = 8
             if grid <> 0 {
                 start = 4
@@ -264,6 +274,7 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
     }
     if this.mode == 1 {
         this.fill_pq_buckets!()
+        this.fill_pq10_buckets!()
     }
     return ok
 }
@@ -329,7 +340,7 @@ pri func converter.fill_terms!(which: base.u32, p: base.u64, q: base.u64, offset
     if args.q == 0 {
         return "#bad configuration"
     }
-    if (args.q >= 0x100_0000_0000) or ((not args.scaled) and (args.p >= 0x1_0000_0000)) {
+    if (args.q >= 0x400_0000_0000) or ((not args.scaled) and (args.p >= 0x1_0000_0000)) {
         return "#bad configuration"
     }
     q = args.q
@@ -353,7 +364,7 @@ pri func converter.fill_terms!(which: base.u32, p: base.u64, q: base.u64, offset
         i += 1
     }
     v = 0
-    while v < 4096 {
+    while v < 16384 {
         if v > (this.sample_max as base.u64) {
             break
         }
@@ -427,11 +438,9 @@ pri func converter.stage1(sum: base.u64) base.u32[..= 65535] {
     var t : base.u64
 
     t = args.sum ~mod+ STAGE1_HALF
-    if t < STAGE1_BIAS {
-        return 0
-    }
-    t -= STAGE1_BIAS
-    t = t >> 46
+    // The bias is a multiple of 2^46. Dropping fraction bits first
+    // lets the CPU saturate without a branch on out-of-gamut channels.
+    t = (t >> 46) ~sat- (STAGE1_BIAS >> 46)
     return t.min(no_more_than: 65535) as base.u32
 }
 
@@ -568,9 +577,9 @@ pri func converter.gamut_row(row: base.u32[..= 2], r: base.u64, g: base.u64, b: 
 
 // nonlinear is stage 1 alone (for the proofs): e_R << 32 | e_G << 16 | e_B.
 pub func converter.nonlinear(y: base.u32, cb: base.u32, cr: base.u32) base.u64 {
-    var y0 : base.u32[..= 4095]
-    var u : base.u32[..= 4095]
-    var v : base.u32[..= 4095]
+    var y0 : base.u32[..= 16383]
+    var u : base.u32[..= 16383]
+    var v : base.u32[..= 16383]
     var r : base.u64
     var g : base.u64
     var b : base.u64
@@ -578,18 +587,24 @@ pub func converter.nonlinear(y: base.u32, cb: base.u32, cr: base.u32) base.u64 {
     y0 = args.y.min(no_more_than: this.sample_max)
     u = args.cb.min(no_more_than: this.sample_max)
     v = args.cr.min(no_more_than: this.sample_max)
-    r = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
-    g = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
-    b = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+    if this.identity {
+        r = this.term_y[v]
+        g = this.term_y[y0]
+        b = this.term_y[u]
+    } else {
+        r = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
+        g = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
+        b = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+    }
     return ((this.stage1(sum: r) as base.u64) << 32) | ((this.stage1(sum: g) as base.u64) << 16) |
             (this.stage1(sum: b) as base.u64)
 }
 
 // pixel converts one sample triple to a BGRA8 pixel (alpha 0xFF).
 pub func converter.pixel(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
-    var y0 : base.u32[..= 4095]
-    var u : base.u32[..= 4095]
-    var v : base.u32[..= 4095]
+    var y0 : base.u32[..= 16383]
+    var u : base.u32[..= 16383]
+    var v : base.u32[..= 16383]
     var e_r : base.u32[..= 65535]
     var e_g : base.u32[..= 65535]
     var e_b : base.u32[..= 65535]
@@ -612,6 +627,12 @@ pub func converter.pixel(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
     y0 = args.y.min(no_more_than: this.sample_max)
     u = args.cb.min(no_more_than: this.sample_max)
     v = args.cr.min(no_more_than: this.sample_max)
+    if this.identity and (this.mode == 4) {
+        k_r = this.stage1_10(sum: this.term10_y[v])
+        k_g = this.stage1_10(sum: this.term10_y[y0])
+        k_b = this.stage1_10(sum: this.term10_y[u])
+        return 0xFF00_0000 | (k_r << 16) | (k_g << 8) | k_b
+    }
     if this.mode == 4 {
         // Direct output (hdr.md section 3.2): stage 1 on the 255 grid.
         sum = (this.term10_y[y0] ~mod+ this.term10_ru[u]) ~mod+ this.term10_rv[v]
@@ -623,12 +644,18 @@ pub func converter.pixel(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
         return 0xFF00_0000 | (k_r.min(no_more_than: 255) << 16) | (k_g.min(no_more_than: 255) << 8) |
                 k_b.min(no_more_than: 255)
     }
-    sum = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
-    e_r = this.stage1(sum: sum)
-    sum = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
-    e_g = this.stage1(sum: sum)
-    sum = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
-    e_b = this.stage1(sum: sum)
+    if this.identity {
+        e_r = this.stage1(sum: this.term_y[v])
+        e_g = this.stage1(sum: this.term_y[y0])
+        e_b = this.stage1(sum: this.term_y[u])
+    } else {
+        sum = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
+        e_r = this.stage1(sum: sum)
+        sum = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
+        e_g = this.stage1(sum: sum)
+        sum = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
+        e_b = this.stage1(sum: sum)
+    }
     if this.mode == 1 {
         // HLG (hdr.md 3.1): scene light, Ys on the 16-bit grid, the OOTF gain
         // at 1000 cd/m^2, display light in Q40 of 10000 cd/m^2, the 16-bit PQ
@@ -665,47 +692,69 @@ pri func converter.stage1_10(sum: base.u64) base.u32[..= 1023] {
     var t : base.u64
 
     t = args.sum ~mod+ STAGE1_HALF
-    if t < STAGE1_BIAS {
-        return 0
-    }
-    t -= STAGE1_BIAS
-    t = t >> 46
+    // The bias is a multiple of 2^46. Dropping fraction bits first
+    // lets the CPU saturate without a branch on out-of-gamut channels.
+    t = (t >> 46) ~sat- (STAGE1_BIAS >> 46)
     t = t.min(no_more_than: this.grid2 as base.u64)
     return t.min(no_more_than: 1023) as base.u32
 }
 
-// pq10_code is #{ j in 1 ..= 1023 : f >= T_j }, T_j at PQ_T1023[j - 1].
-pri func converter.pq10_code(f: base.u64) base.u32[..= 1023] {
-    var j : base.u32
-    var c : base.u32
-    var bit : base.u32
+// For HLG, computing f = floor((gain * h + 327680) / 655360) and
+// testing f >= T is exactly (gain * h) >> 16 >= 10 * T - 5. The latter
+// product q is below 2^41 (gain <= 2^28, h <= 2^28 + 7). Group the
+// intervals below 2^25 and the next four groups of four octaves into
+// buckets with 11 significant bits. Each contains at most one threshold,
+// checked over the entire domain in hdr/tools/prove_convert.c.
+pri func converter.fill_pq10_buckets!() {
+    var group : base.u32[..= 5]
+    var first : base.u32[..= 2048]
+    var i : base.u32[..= 2048]
+    var j : base.u32[..= 1022]
+    var lower : base.u64
+    var next : base.u64
 
-    j = 0
-    bit = 512
-    while bit > 0 {
-        c = j ~mod+ bit
-        if (c >= 1) and (c <= 1023) {
-            if args.f >= PQ_T1023[c - 1] {
-                j = c
+    next = (PQ_T1023[0] ~mod* 10) ~mod- 5
+    while group < 5 {
+        i = first
+        while i < 2048,
+                inv group < 5,
+        {
+            lower = (i as base.u64) << (14 + (group * 4))
+            while j < 1022,
+                    inv group < 5,
+                    inv i < 2048,
+            {
+                if lower < next {
+                    break
+                }
+                j += 1
+                next = (PQ_T1023[j] ~mod* 10) ~mod- 5
             }
+            this.pq10_bucket[(group * 2048) + i] = (next ~mod<< 10) | ((j + 1) as base.u64)
+            i += 1
         }
-        bit = bit >> 1
+        first = 128
+        group += 1
     }
-    return j.min(no_more_than: 1023)
 }
 
-// pixel_hdr10 converts one sample triple of BT.2020 PQ or HLG to an HDR10
-// pixel (R10G10B10A2: R in bits 0 to 9, alpha 3): PQ is stage 1 on the
-// 10-bit grid; HLG is section 3.1's display light at 1000 cd/m^2 encoded
-// as the 10-bit PQ code. Other configurations give 0.
-pub func converter.pixel_hdr10(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
-    var y0 : base.u32[..= 4095]
-    var u : base.u32[..= 4095]
-    var v : base.u32[..= 4095]
-    var sum : base.u64
-    var e_r : base.u32[..= 65535]
-    var e_g : base.u32[..= 65535]
-    var e_b : base.u32[..= 65535]
+// The low ten bits of the entry hold j+1. If q is below the next
+// threshold, the sign bit of the wrapped subtraction decrements it to j.
+pri func converter.pq10_code(q: base.u64) base.u32[..= 1023] {
+    var q : base.u64[..= 0x1FF_FFFF_FFFF]
+    var group : base.u64[..= 4]
+    var i : base.u64[..= 2047]
+    var entry : base.u64
+
+    q = args.q & 0x1FF_FFFF_FFFF
+    group = ((0x1FF_FFFF ~mod- q) >> 63) + ((0x1FFF_FFFF ~mod- q) >> 63) +
+            ((0x1_FFFF_FFFF ~mod- q) >> 63) + ((0x1F_FFFF_FFFF ~mod- q) >> 63)
+    i = (q >> (14 + (group * 4))) & 2047
+    entry = this.pq10_bucket[(group * 2048) + i]
+    return ((entry ~mod- ((q ~mod- (entry >> 10)) >> 63)) & 1023) as base.u32
+}
+
+pri func converter.hlg10(r: base.u64, g: base.u64, b: base.u64) base.u32 {
     var h_r : base.u64
     var h_g : base.u64
     var h_b : base.u64
@@ -715,40 +764,128 @@ pub func converter.pixel_hdr10(y: base.u32, cb: base.u32, cr: base.u32) base.u32
     var o_g : base.u32
     var o_b : base.u32
 
+    h_r = HLG_INV[this.stage1(sum: args.r)] as base.u64
+    h_g = HLG_INV[this.stage1(sum: args.g)] as base.u64
+    h_b = HLG_INV[this.stage1(sum: args.b)] as base.u64
+    ys = ((((2627 * h_r) + (6780 * h_g) + (593 * h_b)) * 65535) + (5000 * 0x1000_0000)) / 10000
+    ys = ys >> 28
+    ys = ys.min(no_more_than: 65535)
+    gain = HLG_GAIN[ys] as base.u64
+    o_r = this.pq10_code(q: (gain * h_r) >> 16)
+    o_g = this.pq10_code(q: (gain * h_g) >> 16)
+    o_b = this.pq10_code(q: (gain * h_b) >> 16)
+    return 0xC000_0000 | (o_b << 20) | (o_g << 10) | o_r
+}
+
+pri func converter.pq10(r: base.u64, g: base.u64, b: base.u64) base.u32 {
+    return 0xC000_0000 | this.stage1_10(sum: args.r) |
+            (this.stage1_10(sum: args.g) << 10) | (this.stage1_10(sum: args.b) << 20)
+}
+
+// pixel_hdr10 converts one sample triple of BT.2020 PQ or HLG to an HDR10
+// pixel (R10G10B10A2: R in bits 0 to 9, alpha 3): PQ is stage 1 on the
+// 10-bit grid; HLG is section 3.1's display light at 1000 cd/m^2 encoded
+// as the 10-bit PQ code. Other configurations give 0.
+pub func converter.pixel_hdr10(y: base.u32, cb: base.u32, cr: base.u32) base.u32 {
+    var y0 : base.u32[..= 16383]
+    var u : base.u32[..= 16383]
+    var v : base.u32[..= 16383]
+    var a : base.u64
+
     if not this.gamut {
         return 0
     }
     y0 = args.y.min(no_more_than: this.sample_max)
     u = args.cb.min(no_more_than: this.sample_max)
     v = args.cr.min(no_more_than: this.sample_max)
-    if this.mode == 0 {
-        sum = (this.term10_y[y0] ~mod+ this.term10_ru[u]) ~mod+ this.term10_rv[v]
-        o_r = this.stage1_10(sum: sum)
-        sum = (this.term10_y[y0] ~mod+ this.term10_gu[u]) ~mod+ this.term10_gv[v]
-        o_g = this.stage1_10(sum: sum)
-        sum = (this.term10_y[y0] ~mod+ this.term10_bu[u]) ~mod+ this.term10_bv[v]
-        o_b = this.stage1_10(sum: sum)
-    } else if this.mode == 1 {
-        sum = (this.term_y[y0] ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v]
-        e_r = this.stage1(sum: sum)
-        sum = (this.term_y[y0] ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v]
-        e_g = this.stage1(sum: sum)
-        sum = (this.term_y[y0] ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v]
-        e_b = this.stage1(sum: sum)
-        h_r = HLG_INV[e_r] as base.u64
-        h_g = HLG_INV[e_g] as base.u64
-        h_b = HLG_INV[e_b] as base.u64
-        ys = ((((2627 * h_r) + (6780 * h_g) + (593 * h_b)) * 65535) + (5000 * 0x1000_0000)) / 10000
-        ys = ys >> 28
-        ys = ys.min(no_more_than: 65535)
-        gain = HLG_GAIN[ys] as base.u64
-        o_r = this.pq10_code(f: ((gain * h_r) + 0x5_0000) / 0xA_0000)
-        o_g = this.pq10_code(f: ((gain * h_g) + 0x5_0000) / 0xA_0000)
-        o_b = this.pq10_code(f: ((gain * h_b) + 0x5_0000) / 0xA_0000)
-    } else {
+    if this.identity {
+        if this.mode == 0 {
+            return this.pq10(r: this.term10_y[v], g: this.term10_y[y0], b: this.term10_y[u])
+        }
+        if this.mode == 1 {
+            return this.hlg10(r: this.term_y[v], g: this.term_y[y0], b: this.term_y[u])
+        }
         return 0
     }
-    return 0xC000_0000 | (o_b << 20) | (o_g << 10) | o_r
+    if this.mode == 0 {
+        a = this.term10_y[y0]
+        return this.pq10(r: (a ~mod+ this.term10_ru[u]) ~mod+ this.term10_rv[v],
+                g: (a ~mod+ this.term10_gu[u]) ~mod+ this.term10_gv[v],
+                b: (a ~mod+ this.term10_bu[u]) ~mod+ this.term10_bv[v])
+    }
+    if this.mode == 1 {
+        a = this.term_y[y0]
+        return this.hlg10(r: (a ~mod+ this.term_ru[u]) ~mod+ this.term_rv[v],
+                g: (a ~mod+ this.term_gu[u]) ~mod+ this.term_gv[v],
+                b: (a ~mod+ this.term_bu[u]) ~mod+ this.term_bv[v])
+    }
+    return 0
+}
+
+// In high-bit-depth 4:2:0 and 4:2:2, combine each pair's chroma once.
+pri func converter.pair_row!(dst: slice base.u8, y: roslice base.u8, cb: roslice base.u8,
+        cr: roslice base.u8, pairs: base.u32) base.status {
+    var d : slice base.u8
+    var y : roslice base.u8
+    var cb : roslice base.u8
+    var cr : roslice base.u8
+    var u : base.u32[..= 16383]
+    var v : base.u32[..= 16383]
+    var k : base.u32[..= 16383]
+    var l : base.u32[..= 16383]
+    var r : base.u64
+    var g : base.u64
+    var b : base.u64
+    var a0 : base.u64
+    var a1 : base.u64
+    var o0 : base.u32
+    var o1 : base.u32
+    var n : base.u32
+
+    d = args.dst
+    y = args.y
+    cb = args.cb
+    cr = args.cr
+    n = args.pairs
+    while n > 0 {
+        if (y.length() < 4) or (cb.length() < 2) or (cr.length() < 2) {
+            return "#bad row"
+        }
+        u = this.sample_max.min(no_more_than: cb.peek_u16le() as base.u32)
+        v = this.sample_max.min(no_more_than: cr.peek_u16le() as base.u32)
+        k = this.sample_max.min(no_more_than: y.peek_u16le() as base.u32)
+        l = this.sample_max.min(no_more_than: y.peek_u32le() >> 16)
+        if this.mode == 0 {
+            r = this.term10_ru[u] ~mod+ this.term10_rv[v]
+            g = this.term10_gu[u] ~mod+ this.term10_gv[v]
+            b = this.term10_bu[u] ~mod+ this.term10_bv[v]
+            a0 = this.term10_y[k]
+            a1 = this.term10_y[l]
+            o0 = this.pq10(r: a0 ~mod+ r, g: a0 ~mod+ g, b: a0 ~mod+ b)
+            o1 = this.pq10(r: a1 ~mod+ r, g: a1 ~mod+ g, b: a1 ~mod+ b)
+        } else {
+            r = this.term_ru[u] ~mod+ this.term_rv[v]
+            g = this.term_gu[u] ~mod+ this.term_gv[v]
+            b = this.term_bu[u] ~mod+ this.term_bv[v]
+            a0 = this.term_y[k]
+            a1 = this.term_y[l]
+            o0 = this.hlg10(r: a0 ~mod+ r, g: a0 ~mod+ g, b: a0 ~mod+ b)
+            o1 = o0
+            if k <> l {
+                o1 = this.hlg10(r: a1 ~mod+ r, g: a1 ~mod+ g, b: a1 ~mod+ b)
+            }
+        }
+        if d.length() < 8 {
+            return "#bad row"
+        }
+        d[.. 8].poke_u64le!(a: (o0 as base.u64) | ((o1 as base.u64) << 32))
+        y = y[4 ..]
+        cb = cb[2 ..]
+        cr = cr[2 ..]
+        d = d[8 ..]
+        n -= 1
+    }
+    return ok
 }
 
 // convert_row! converts one row: y, cb and cr hold samples (one byte at
@@ -768,7 +905,18 @@ pub func converter.convert_row!(dst: slice base.u8, y: roslice base.u8, cb: rosl
     var sv : base.u32
     var p : base.u32
     var step : base.u32
+    var result : base.status
+    var previous : base.u64
+    var key : base.u64
 
+    if this.identity and (args.shift <> 0) {
+        return "#bad row"
+    }
+    if args.hdr10 and this.gamut and (this.mode <= 1) and (this.depth > 8) and
+            (args.shift == 1) and ((args.width & 1) == 0) {
+        result = this.pair_row!(dst: args.dst, y: args.y, cb: args.cb, cr: args.cr, pairs: args.width >> 1)
+        return result
+    }
     if args.shift > 1 {
         return "#bad row"
     }
@@ -776,6 +924,9 @@ pub func converter.convert_row!(dst: slice base.u8, y: roslice base.u8, cb: rosl
     ys = args.y
     us = args.cb
     vs = args.cr
+    // A triple of raw samples occupies at most 48 bits. A matching
+    // triple on the same row has the same output through every stage.
+    previous = 0xFFFF_FFFF_FFFF_FFFF
     step = 1
     if this.depth > 8 {
         step = 2
@@ -810,10 +961,14 @@ pub func converter.convert_row!(dst: slice base.u8, y: roslice base.u8, cb: rosl
         if d.length() < 4 {
             return "#bad row"
         }
-        if args.hdr10 {
-            p = this.pixel_hdr10(y: sy, cb: su, cr: sv)
-        } else {
-            p = this.pixel(y: sy, cb: su, cr: sv)
+        key = (sy as base.u64) | ((su as base.u64) << 16) | ((sv as base.u64) << 32)
+        if key <> previous {
+            previous = key
+            if args.hdr10 {
+                p = this.pixel_hdr10(y: sy, cb: su, cr: sv)
+            } else {
+                p = this.pixel(y: sy, cb: su, cr: sv)
+            }
         }
         d[0] = (p & 0xFF) as base.u8
         d[1] = ((p >> 8) & 0xFF) as base.u8

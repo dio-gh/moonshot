@@ -128,7 +128,7 @@ $cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $vi
 $av1Sources = @('vp9/viewer/av1-play.c', 'av1/av1_frame_frontier.c', 'av1/av1_frame_decode_job.c')
 $cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/file-picker.c', 'vp9/viewer/vp9diagnostics.c',
     'vp9/viewer/vp9display.c', 'vp9/viewer/vp9seek.c', 'vp9/viewer/video-play.c', 'vp9/viewer/av1-pixels.c',
-    'vp9/viewer/chapter-play.c', 'ebml/matroska_chapters.c',
+    'vp9/viewer/chapter-play.c', 'ebml/matroska_chapters.c', 'ebml/matroska_resolver.c',
     'vp9/viewer/audio-output.c', 'vp9/viewer/audio-speed.c', 'vp9/viewer/native-audio.c',
     'vp9/viewer/mp4-audio.c', 'mp4/mp4_index.c', 'vp9/viewer/mkv-audio.c', 'vp9/viewer/flac-audio.c',
     'vp9/viewer/mp3-audio.c', 'vp9/viewer/aac-audio.c', 'vp9/viewer/ogg-audio.c',
@@ -156,7 +156,7 @@ $resources = Join-Path $out 'viewer-vp9viewer.res'
 Invoke-Checked 'Compiling the Windows resources' { llvm-rc /I $viewer /fo $resources (Join-Path $viewer 'vp9viewer.rc') }
 $exe = Join-Path $out 'Moonshot.exe'
 Invoke-Checked 'Linking Moonshot.exe' {
-    clang++ @objects $resources -luser32 -lgdi32 -lcomdlg32 -lshell32 -lgdiplus -ldxgi -ldwmapi `
+    clang++ @objects $resources -luser32 -lusp10 -lgdi32 -lcomdlg32 -lshell32 -lgdiplus -ldxgi -ldwmapi `
         -lruntimeobject -lole32 -luuid -lavrt '-Wl,/SUBSYSTEM:WINDOWS' '-Wl,/ENTRY:wmainCRTStartup' '-Wl,/MANIFEST:NO' -o $exe
 }
 # Refuse direct network and legacy URL-capable picker imports. This check

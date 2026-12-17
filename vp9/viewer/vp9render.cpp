@@ -36,11 +36,12 @@ class flip_presenter {
   ~flip_presenter();
   bool prepare_device();
   bool bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving);
+  bool detach_window();
   HRESULT set_moving(bool moving) { return swap_chain_->SetMaximumFrameLatency(moving ? 2 : 1); }
   bool ready();
   bool hdr10() const { return format_ == DXGI_FORMAT_R10G10B10A2_UNORM; }
   bool hdr_enabled(HWND window);
-  void invalidate_display() { monitor_ = nullptr; }
+  void invalidate_display() { monitor_ = nullptr; refresh_signal_ = true; }
   bool stale_output();
   bool set_output(const vp9_play_frame* frame, UINT width, UINT height);
   int wait_reason() const { return wait_reason_; }
@@ -70,7 +71,7 @@ class flip_presenter {
   ComPtr<IDXGIFactory2> factory_;
   HMONITOR monitor_ = nullptr;
   ULONGLONG next_check_ = 0;
-  bool hdr_enabled_ = false, have_metadata_ = false;
+  bool hdr_enabled_ = false, have_metadata_ = false, refresh_signal_ = false;
   DXGI_HDR_METADATA_HDR10 metadata_{};
 
   bool get_back_buffers(UINT width, UINT height);
@@ -110,6 +111,19 @@ flip_presenter::~flip_presenter() {
   }
   if (ready_) CloseHandle(ready_);
   if (completed_) CloseHandle(completed_);
+}
+
+bool flip_presenter::detach_window() {
+  // The waitable handle and chain belong to the window thread. Drop them
+  // before painting with GDI. A removed device returns UINT64_MAX here.
+  // For a copy still in flight, leave all cleanup to the normal destructor.
+  if (fence_ && fence_->GetCompletedValue() < fence_value_) return false;
+  if (ready_) CloseHandle(ready_);
+  ready_ = nullptr;
+  for (auto& buffer : back_buffers_) buffer.Reset();
+  swap_chain_.Reset();
+  factory_.Reset();
+  return true;
 }
 
 bool flip_presenter::prepare_device() {
@@ -180,7 +194,7 @@ bool flip_presenter::stale_output() {
   if (!monitor_ || GetTickCount64() < next_check_) return false;
   next_check_ = GetTickCount64() + 500;
   if (factory_ && factory_->IsCurrent()) return false;
-  monitor_ = nullptr;
+  invalidate_display();
   return true;
 }
 
@@ -192,6 +206,7 @@ bool flip_presenter::hdr_enabled(HWND window) {
   HMONITOR current = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
   if (current && monitor_ == current) return hdr_enabled_;
   monitor_ = current;
+  refresh_signal_ = true;
   hdr_enabled_ = false;
   if (!current) return false;
   if (!factory_ || !factory_->IsCurrent()) {
@@ -223,7 +238,14 @@ static DXGI_HDR_METADATA_HDR10 hdr10_metadata(const vp9_play_frame& frame) {
                                    {15635, 16450}, 1000, 50, 0, 0};
   if (frame.transfer == 18) return result;
   const auto& m = frame.hdr;
-  if (m.has_primaries) {
+  // Reject impossible xy points as a set. A corrupt metadata field must
+  // not replace a valid D65 default with an out-of-range value.
+  auto valid_xy = [](UINT16 x, UINT16 y) {
+    return x && y && static_cast<UINT>(x) + y <= 50000;
+  };
+  if (m.has_primaries && valid_xy(m.white_x, m.white_y) &&
+      valid_xy(m.primary_x[0], m.primary_y[0]) && valid_xy(m.primary_x[1], m.primary_y[1]) &&
+      valid_xy(m.primary_x[2], m.primary_y[2])) {
     UINT16* xy[] = {result.RedPrimary, result.GreenPrimary, result.BluePrimary};
     for (unsigned i = 0; i < 3; ++i) {
       xy[i][0] = m.primary_x[i];
@@ -235,8 +257,11 @@ static DXGI_HDR_METADATA_HDR10 hdr10_metadata(const vp9_play_frame& frame) {
   // DXGI's max is in whole nits. Its minimum uses units of 0.0001 nit.
   if (m.has_luminance && m.max_luminance >= 10000 &&
       m.max_luminance <= 100000000 && m.min_luminance < m.max_luminance) {
-    result.MaxMasteringLuminance = (m.max_luminance + 5000) / 10000;
-    result.MinMasteringLuminance = m.min_luminance;
+    UINT peak = (m.max_luminance + 5000) / 10000;
+    if (m.min_luminance < peak * 10000) {
+      result.MaxMasteringLuminance = peak;
+      result.MinMasteringLuminance = m.min_luminance;
+    }
   }
   if (m.has_light) {
     result.MaxContentLightLevel = m.max_cll;
@@ -247,12 +272,15 @@ static DXGI_HDR_METADATA_HDR10 hdr10_metadata(const vp9_play_frame& frame) {
 
 bool flip_presenter::set_output(const vp9_play_frame* frame, UINT width, UINT height) {
   const bool want = frame != nullptr;
-  if (want != hdr10() || (want && (width != width_ || height != height_))) {
+  const bool resize = want != hdr10() || (want && (width != width_ || height != height_));
+  if (resize || (want && refresh_signal_)) {
     // All uses are between ready() and the next submission. In particular
     // there must be no pending copy when releasing the previous buffers.
     if (FAILED(error_) || fence_->GetCompletedValue() != fence_value_) return false;
     format_ = want ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-    if (!get_back_buffers(width, height) || !prepare_upload(width, height)) return false;
+    if (resize && (!get_back_buffers(width, height) || !prepare_upload(width, height))) return false;
+    // A monitor change can preserve size and pixel format while changing
+    // color space support. Revalidate and re-send the metadata there too.
     auto space = want ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 :
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 #ifdef VP9_RENDER_TEST
@@ -269,6 +297,7 @@ bool flip_presenter::set_output(const vp9_play_frame* frame, UINT width, UINT he
       if (SUCCEEDED(swap_chain_.As(&chain))) chain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
     }
     have_metadata_ = false;
+    refresh_signal_ = false;
   }
   if (want) {
     auto md = hdr10_metadata(*frame);
@@ -511,6 +540,7 @@ struct vp9_renderer {
   bilinear_scaler scaler;
   flip_presenter* flip;
   flip_preparation* preparation;
+  flip_preparation* retirement;
   uint64_t retry_at;  // 0 allows first open. UINT64_MAX waits for a display change.
   uint32_t swap_chain_generation;
   bool force_gdi;
@@ -544,23 +574,38 @@ static void release_preparation(flip_preparation* work) {
 
 static DWORD WINAPI prepare_replacement(void* context) {
   auto* work = static_cast<flip_preparation*>(context);
-  // GPU setup can be slow. The window thread continues to paint with GDI.
-  work->presenter = prepare_flip();
+  // Both GPU setup and final device release can take several refreshes.
+  // No worker holds a window or a pointer to the renderer.
+  if (work->presenter) {
+    delete work->presenter;
+    work->presenter = nullptr;
+  } else {
+    work->presenter = prepare_flip();
+  }
   InterlockedExchange(&work->ready, 1);
   release_preparation(work);
   return 0;
 }
 
-static bool start_preparation(vp9_renderer* renderer) {
+static bool start_device_work(flip_preparation** slot, flip_presenter* retiring) {
   auto* work = static_cast<flip_preparation*>(calloc(1, sizeof(flip_preparation)));
   if (!work) return false;
   work->references = 2;
+  work->presenter = retiring;
   if (!QueueUserWorkItem(prepare_replacement, work, WT_EXECUTELONGFUNCTION)) {
     free(work);
     return false;
   }
-  renderer->preparation = work;
+  *slot = work;
   return true;
+}
+
+static bool start_preparation(vp9_renderer* renderer) {
+  // D3D12 devices are singletons per adapter. A still-live removed
+  // device can make its replacement fail. retry_due waits for retirement.
+  release_preparation(renderer->retirement);
+  renderer->retirement = nullptr;
+  return start_device_work(&renderer->preparation, nullptr);
 }
 
 static void release_flip(struct vp9_renderer* renderer) {
@@ -571,6 +616,10 @@ static void release_flip(struct vp9_renderer* renderer) {
 }
 
 static void stop_flip(struct vp9_renderer* renderer, bool device_lost) {
+  if (device_lost && renderer->flip && renderer->flip->detach_window() &&
+      start_device_work(&renderer->retirement, renderer->flip)) {
+    renderer->flip = nullptr;
+  }
   release_flip(renderer);
   renderer->retry_at = UINT64_MAX;
   if (device_lost && !renderer->used_device_retry) {
@@ -612,6 +661,7 @@ void vp9_renderer_destroy(struct vp9_renderer* renderer) {
   free(renderer->pq);
   release_scaler(&renderer->scaler);
   release_flip(renderer);
+  release_preparation(renderer->retirement);
   Gdiplus::GdiplusShutdown(renderer->token);
   free(renderer);
 }
@@ -645,6 +695,7 @@ void vp9_renderer_display_changed(struct vp9_renderer* renderer) {
 bool vp9_renderer_retry_due(const struct vp9_renderer* renderer) {
   if (renderer && renderer->flip) return renderer->flip->stale_output();
   return renderer && !renderer->force_gdi && renderer->retry_at &&
+         (!renderer->retirement || InterlockedCompareExchange(&renderer->retirement->ready, 0, 0)) &&
          GetTickCount64() >= renderer->retry_at && (!renderer->preparation ||
          InterlockedCompareExchange(&renderer->preparation->ready, 0, 0));
 }

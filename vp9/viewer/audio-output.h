@@ -25,6 +25,9 @@ struct audio_clock {
   enum audio_state state;
   int64_t timestamp_ns;
   bool have_timestamp;
+  // Frozen display position before PCM starts or during recovery. Diagnostic only.
+  // It is neither a running clock nor permission to hand off to wall time.
+  bool held_timestamp;
   const char* message;
   uint64_t sample_qpc_100ns;
   int64_t sample_media_ns;
@@ -67,10 +70,18 @@ struct audio_choice {
   const wchar_t* codec;
   char language[36];
   bool japanese;
+  // Matroska linked editions map logical tracks by identity. Neither a
+  // TrackNumber nor a position in the file is a cross-segment identifier.
+  char matroska_codec[32], name[128];
+  unsigned channels;
+  uint64_t channel_mask;
+  uint8_t role_flags;
+  bool truncated_identity;
 };
 struct audio_choices {
   struct audio_choice tracks[AUDIO_CHOICE_LIMIT];
   unsigned count, selected;
+  bool incomplete;  // Truncation prevents unique cross-segment matching.
 };
 
 struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode);
@@ -108,6 +119,8 @@ bool vp9_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* f
 // Scan native audio packet presentation intervals without synthesizing PCM.
 bool vp9_scan_native_audio(FILE*, audio_continue, void*, int64_t* first, int64_t* end);
 void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns);
+// Optional, once from the UI thread before releasing a paused video start.
+void audio_output_start_grid(struct audio_output* audio, double sync_100ns, double period_100ns);
 // Publish full file extents, including the final video frame's hold. Use
 // video_done for audio-only files or when full video timing is unavailable.
 void audio_output_video_timing(struct audio_output* audio, int64_t first_pts_ns, int64_t end_pts_ns);
@@ -120,6 +133,8 @@ uint64_t audio_output_loop_frames(struct audio_output* audio);
 // Zero means the session is looping.
 uint64_t audio_output_stop_cycle(struct audio_output* audio);
 void audio_output_pause(struct audio_output* audio, bool paused);
+// A confirmed missing track is distinct from a seek with no remaining PCM.
+bool audio_output_no_track(struct audio_output* audio);
 // Whether a paused stream that never started holds enough PCM, on an open
 // endpoint, to start at once when unpaused.
 bool audio_output_primed(struct audio_output* audio);
@@ -142,6 +157,9 @@ void audio_output_release(struct audio_output* audio);
 void audio_output_destroy(struct audio_output* audio);
 
 struct audio_preview;
+// On an available route, follow changes of the default multimedia endpoint
+// even if Windows kept the old stream valid. Called by the window thread.
+void audio_route_follow(struct audio_route* route, struct audio_output* audio, struct audio_preview* preview);
 struct audio_preview_clock {
   enum audio_state state;
   uint64_t elapsed_ns;

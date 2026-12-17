@@ -112,6 +112,10 @@ struct vp9_track_metadata {
   uint64_t default_duration_ns;
   size_t private_size;
   uint8_t private_data[4096];
+  // MP4 display axes (a, b, c, d). All zero means no transform.
+  int8_t orient[4];
+  // Nonzero only for an AVIF primary item with known spatial extents.
+  uint32_t item_width, item_height;
 };
 
 struct vp9_video_timing {
@@ -244,7 +248,10 @@ enum vp9_video_result vp9_play_extract_from_located(FILE* source, const struct v
     uint64_t packet_number, vp9_play_located_packet packet, vp9_play_continue keep_going, void* context);
 
 #ifdef WUFFS_VIEWER_AV1
-// Seeking by time before an index exists: a track's Cues by time.
+// Shared refill limits. Opening probes and all retries of one provisional
+// seek are bounded independently. Indexed playback is uncapped.
+enum { VIEWER_SEEK_PROBE_BYTES = 16u << 20, VIEWER_SEEK_PLAN_BYTES = 128u << 20 };
+// Authored Cue times for navigation or verified windows for decoding.
 struct viewer_cue {
   int64_t time_ns;
   uint64_t cluster;
@@ -289,7 +296,7 @@ enum vp9_video_result av1_play_extract_located(FILE* source, vp9_play_located_pa
     vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata);
 enum vp9_video_result viewer_extract_located_from_cluster(FILE* source, bool want_av1,
     uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
-    void* context, struct vp9_track_metadata* metadata);
+    void* context, struct vp9_track_metadata* metadata, size_t* read_budget);
 enum vp9_video_result av1_play_extract_from_located(FILE* source, const struct vp9_packet_location* location,
     uint64_t packet_number, vp9_play_located_packet packet, vp9_play_continue keep_going, void* context);
 #endif

@@ -19,6 +19,7 @@ struct expansion {
   const struct matroska_chapter_source* sources;
   size_t count;
   const volatile long* cancel;
+  const struct matroska_provider* provider;
   struct matroska_program* program;
   size_t source_stack[MAX_LINK_DEPTH];
   uint64_t edition_stack[MAX_LINK_DEPTH];
@@ -46,7 +47,12 @@ static const char* append(struct expansion* work, size_t source, uint64_t uid,
   return NULL;
 }
 
-static const char* find_segment(const struct expansion* work, uint64_t hi, uint64_t lo,
+static bool cancelled(const struct expansion* work) {
+  const struct matroska_provider* p = work->provider;
+  return (work->cancel && *work->cancel) || (p && p->live && !p->live(p->context));
+}
+
+static const char* find_segment(struct expansion* work, uint64_t hi, uint64_t lo,
                                 size_t* target) {
   uint8_t uuid[16];
   for (size_t i = 0; i < 8; ++i) {
@@ -59,14 +65,23 @@ static const char* find_segment(const struct expansion* work, uint64_t hi, uint6
     if (found != work->count) return "ambiguous chapter SegmentUUID";
     found = i;
   }
-  if (found == work->count) return "missing chapter SegmentUUID";
+  if (found == work->count) {
+    const struct matroska_provider* p = work->provider;
+    if (!p) return "missing chapter SegmentUUID";
+    if (found >= p->capacity) return "chapter source limit exceeded";
+    const char* error = p->supply(p->context, found, uuid);
+    if (error) return error;
+    if (memcmp(work->sources[found].data.uuid, uuid, sizeof uuid))
+      return "mismatched chapter SegmentUUID";
+    ++work->count;
+  }
   *target = found;
   return NULL;
 }
 
 static const char* expand(struct expansion* work, size_t depth, size_t source,
                           uint64_t edition, uint64_t referring_uid) {
-  if (work->cancel && *work->cancel) return "chapter scan cancelled";
+  if (cancelled(work)) return "chapter scan cancelled";
   if (depth >= MAX_LINK_DEPTH) return "chapter link depth exceeded";
   const struct matroska_chapter_source* input = &work->sources[source];
   if (input->duration_ns <= 0) return "missing source duration";
@@ -98,6 +113,10 @@ static const char* expand(struct expansion* work, size_t depth, size_t source,
     work->program->edition_uid = edition;
   }
   if (!ordered) {
+    if (depth && work->provider && input->duration_ns == INT64_MAX) {
+      error = "linked simple edition requires a known source duration";
+      goto done;
+    }
     error = append(work, source, referring_uid, 0, (uint64_t)input->duration_ns);
     goto done;
   }
@@ -111,7 +130,7 @@ static const char* expand(struct expansion* work, size_t depth, size_t source,
   work->edition_stack[depth] = edition;
   uint32_t count = wuffs_ebml__chapter_decoder__leaf_count(decoder);
   for (uint32_t i = 0; i < count; ++i) {
-    if (work->cancel && *work->cancel) {
+    if (cancelled(work)) {
       error = "chapter scan cancelled";
       break;
     }
@@ -153,10 +172,11 @@ done:
   return error;
 }
 
-const char* matroska_compile_program(const struct matroska_chapter_source* sources,
-                                    size_t count, uint64_t edition_uid,
-                                    const volatile long* cancel,
-                                    struct matroska_program** out) {
+static const char* compile_program(const struct matroska_chapter_source* sources,
+                                   size_t count, uint64_t edition_uid,
+                                   const volatile long* cancel,
+                                   const struct matroska_provider* provider,
+                                   struct matroska_program** out) {
   if (!out) return "missing chapter result";
   *out = NULL;
   if (!sources || !count || count > MAX_SOURCES) return "invalid chapter source count";
@@ -164,7 +184,7 @@ const char* matroska_compile_program(const struct matroska_chapter_source* sourc
   struct matroska_program* program = calloc(1, sizeof *program + capacity * sizeof program->spans[0]);
   if (!program) return "allocating chapter timeline failed";
   struct expansion work = {
-    .sources = sources, .count = count, .cancel = cancel, .program = program,
+    .sources = sources, .count = count, .cancel = cancel, .provider = provider, .program = program,
   };
   const char* error = expand(&work, 0, 0, edition_uid, 0);
   if (!error && !program->count) error = "ordered edition has no playable duration";
@@ -174,6 +194,21 @@ const char* matroska_compile_program(const struct matroska_chapter_source* sourc
   }
   *out = program;
   return NULL;
+}
+
+const char* matroska_compile_program(const struct matroska_chapter_source* sources,
+                                    size_t count, uint64_t edition_uid,
+                                    const volatile long* cancel,
+                                    struct matroska_program** out) {
+  return compile_program(sources, count, edition_uid, cancel, NULL, out);
+}
+
+const char* matroska_compile_linked(const struct matroska_chapter_source* sources,
+                                    const struct matroska_provider* provider,
+                                    struct matroska_program** out) {
+  if (!provider || !provider->supply || !provider->capacity || provider->capacity > MAX_SOURCES)
+    return "invalid chapter provider";
+  return compile_program(sources, 1, 0, NULL, provider, out);
 }
 
 const struct matroska_span* matroska_lookup_time(const struct matroska_program* program,

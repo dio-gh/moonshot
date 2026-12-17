@@ -1,4 +1,5 @@
 #include "chapter-play.h"
+#include "mkv-audio.h"
 
 #include <stdlib.h>
 
@@ -10,15 +11,19 @@ struct occurrence {
 };
 
 struct chapter_video {
-  struct video_index* source;
+  struct video_index* source[MATROSKA_ROSTER_LIMIT];
+  uint64_t tracks[MATROSKA_ROSTER_LIMIT][AUDIO_CHOICE_LIMIT];
+  unsigned audio_count, selected;
   struct matroska_program* program;
+  struct matroska_roster* roster;
   uint64_t count;
   struct occurrence cuts[];
 };
 
 void chapter_video_close(struct chapter_video* video) {
   if (!video) return;
-  video_index_release(video->source);
+  for (size_t i = 0; i < MATROSKA_ROSTER_LIMIT; ++i) video_index_release(video->source[i]);
+  matroska_roster_release(video->roster);
   free(video->program);
   free(video);
 }
@@ -27,47 +32,110 @@ const struct matroska_program* chapter_program(const struct chapter_video* video
   return video ? video->program : NULL;
 }
 
+struct matroska_roster* chapter_roster(const struct chapter_video* video) {
+  return video ? video->roster : NULL;
+}
+
+static const char* validate_source(struct video_index* source, struct vp9_video_timing* timing,
+                                   vp9_play_continue live, void* context) {
+  if (!video_index_timing(source, timing) || !timing->count || timing->end_pts_ns <= 0) {
+    return "Missing ordered chapter video timing.";
+  }
+  // Reject duplicate or decreasing PTS once per source. Repeated occurrences
+  // do not cause any extra scan of the codec's full set of pictures.
+  int64_t end = timing->first_pts_ns;
+  for (uint64_t i = 0; i < timing->count; ++i) {
+    if (!(i & 1023) && live && !live(context)) return "Ordered chapter indexing cancelled.";
+    int64_t begin, previous = end;
+    if (!video_index_frame_interval(source, i, &begin, &end) ||
+        begin != previous || end <= begin) {
+      return "Ordered chapters require contiguous, increasing picture intervals.";
+    }
+  }
+  return end == timing->end_pts_ns ? NULL : "Inconsistent ordered chapter video timing.";
+}
+
+static const char* load_link(struct chapter_video* video, size_t id,
+                             uint32_t frame_limit, uint64_t* byte_limit,
+                             const struct audio_choices* choices, vp9_play_continue live,
+                             void* context) {
+  FILE* input = matroska_roster_open(video->roster, id);
+  if (!input) return "Cannot open the verified chapter source.";
+  int64_t size = _fseeki64(input, 0, SEEK_END) ? -1 : _ftelli64(input);
+  if (size <= 0 || (uint64_t)size > *byte_limit || _fseeki64(input, 0, SEEK_SET)) {
+    fclose(input);
+    return "Linked chapter source size limit exceeded.";
+  }
+  *byte_limit -= (uint64_t)size;
+  const char* error = mkv_linked_audio_source(input, choices, video->tracks[id], live, context);
+  if (!error) {
+    const char* detail = NULL;  // A decoder may leave a default diagnostic even on success.
+    if (_fseeki64(input, 0, SEEK_SET) ||
+        video_build_bounded_index(input, &video->source[id], frame_limit, live, context, &detail) !=
+            VP9_VIDEO_COMPLETE) {
+      error = "Cannot index the linked chapter video.";
+    }
+  }
+  fclose(input);
+  return error;
+}
+
 const char* chapter_video_open(struct matroska_program* program,
-                               struct video_index* source, vp9_play_continue live,
+                               struct video_index* source, struct matroska_roster* roster,
+                               const struct audio_choices* choices, vp9_play_continue live,
                                void* context, struct chapter_video** out) {
   if (!out || !program || !source || !program->ordered || !program->count ||
       program->count > 4096) return "Missing ordered chapter input.";
   *out = NULL;
-  struct vp9_video_timing timing;
-  if (!video_index_timing(source, &timing) || !timing.count || timing.end_pts_ns <= 0) {
-    return "Missing ordered chapter video timing.";
+  size_t sources = roster ? matroska_roster_count(roster) : 1;
+  if (!sources || sources > MATROSKA_ROSTER_LIMIT || (roster && (!choices ||
+      choices->count > AUDIO_CHOICE_LIMIT || (choices->count && choices->selected >= choices->count)))) {
+    return "Invalid linked chapter sources.";
   }
-  const char* error = NULL;
   struct chapter_video* video = calloc(1, sizeof *video + program->count * sizeof video->cuts[0]);
   if (!video) return "Allocating the ordered chapter index failed.";
   video_index_retain(source);
-  video->source = source;
+  video->source[0] = source;
   video->program = program;
-
-  // Fast seek and reverse rely on a one-to-one mapping between intervals
-  // and displayed source pictures. Reject duplicate or decreasing PTS once
-  // per source, independently of how often the material is repeated.
-  int64_t end = timing.first_pts_ns;
-  error = "Ordered chapters require contiguous, increasing picture intervals.";
-  for (uint64_t i = 0; i < timing.count; ++i) {
-    if (!(i & 1023) && live && !live(context)) {
-      error = "Ordered chapter indexing cancelled.";
-      goto fail;
-    }
-    int64_t begin, previous = end;
-    if (!video_index_frame_interval(source, i, &begin, &end) ||
-        begin != previous || end <= begin) goto fail;
+  video->roster = matroska_roster_retain(roster);
+  if (roster) {
+    video->audio_count = choices->count;
+    video->selected = choices->selected;
+    for (unsigned i = 0; i < choices->count; ++i) video->tracks[0][i] = choices->tracks[i].id;
   }
-  if (end != timing.end_pts_ns) goto fail;
-  error = "The ordered chapter lies outside the video presentation.";
+  struct vp9_video_timing timing[MATROSKA_ROSTER_LIMIT] = {0};
+  const char* error = validate_source(source, &timing[0], live, context);
+  if (error) goto fail;
+  // Charge each additional source once. This bounds indexing and cold
+  // preroll while leaving the explicitly opened file's limits unchanged.
+  uint32_t remaining_frames = 2 * 1024 * 1024;
+  uint64_t remaining_bytes = UINT64_C(8) << 30;
   for (size_t i = 0; i < program->count; ++i) {
     const struct matroska_span* s = &program->spans[i];
     struct occurrence* c = &video->cuts[i];
     c->base = video->count;
-    if (s->source || s->start_ns < timing.first_pts_ns || s->end_ns > timing.end_pts_ns ||
-        !video_index_frame_at_time(source, s->start_ns, &c->first) ||
-        !video_index_frame_at_time(source, s->end_ns - 1, &c->last) ||
-        c->last < c->first || c->last >= timing.count) goto fail;
+    if (live && !live(context)) {
+      error = "Ordered chapter indexing cancelled.";
+      goto fail;
+    }
+    if (s->source >= sources) {
+      error = "Unresolved chapter source.";
+      goto fail;
+    }
+    struct vp9_video_timing* t = &timing[s->source];
+    if (!video->source[s->source]) {
+      error = load_link(video, s->source, remaining_frames, &remaining_bytes, choices, live, context);
+      if (error) goto fail;
+      error = validate_source(video->source[s->source], t, live, context);
+      if (error) goto fail;
+      remaining_frames -= (uint32_t)t->count;
+    }
+    struct video_index* index = video->source[s->source];
+    error = "The ordered chapter lies outside the video presentation.";
+    if (s->start_ns < t->first_pts_ns || s->end_ns > t->end_pts_ns ||
+        !video_index_frame_at_time(index, s->start_ns, &c->first) ||
+        !video_index_frame_at_time(index, s->end_ns - 1, &c->last) ||
+        c->last < c->first || c->last >= t->count) goto fail;
     uint64_t count = c->last - c->first + 1;
     // Leave the upper end of the range for provisional frame IDs.
     if (count > (UINT64_C(1) << 48) - video->count) goto fail;
@@ -106,7 +174,7 @@ bool chapter_frame_at(const struct chapter_video* video, int64_t pts, uint64_t* 
   int64_t source;
   const struct matroska_span* s = matroska_lookup_time(video->program, pts, &source);
   uint64_t raw;
-  if (!s || !video_index_frame_at_time(video->source, source, &raw)) return false;
+  if (!s || !video_index_frame_at_time(video->source[s->source], source, &raw)) return false;
   const struct occurrence* c = &video->cuts[s - video->program->spans];
   if (raw < c->first || raw > c->last) return false;
   *frame = c->base + (raw - c->first);
@@ -119,7 +187,7 @@ bool chapter_interval(const struct chapter_video* video, uint64_t frame,
   size_t i = occurrence_at(video, frame);
   const struct occurrence* c = &video->cuts[i];
   int64_t a, b;
-  return video_index_frame_interval(video->source, c->first + (frame - c->base), &a, &b) &&
+  return video_index_frame_interval(video->source[video->program->spans[i].source], c->first + (frame - c->base), &a, &b) &&
          matroska_clip_interval(&video->program->spans[i], a, b, pts, end);
 }
 
@@ -131,7 +199,7 @@ bool chapter_adjacent_key(const struct chapter_video* video, uint64_t current,
   while (true) {
     const struct occurrence* c = &video->cuts[i];
     uint64_t key;
-    if (video_index_adjacent_keyframe(video->source, query, next, &key) &&
+    if (video_index_adjacent_keyframe(video->source[video->program->spans[i].source], query, next, &key) &&
         key >= c->first && key <= c->last) {
       *frame = c->base + (key - c->first);
       return true;
@@ -149,7 +217,7 @@ bool chapter_adjacent_key(const struct chapter_video* video, uint64_t current,
     } else {
       if (!i) return false;
       c = &video->cuts[--i];
-      if (c->last && video_index_adjacent_keyframe(video->source, c->last - 1, true, &key) &&
+      if (c->last && video_index_adjacent_keyframe(video->source[video->program->spans[i].source], c->last - 1, true, &key) &&
           key == c->last) {
         *frame = c->base + (key - c->first);
         return true;
@@ -222,27 +290,36 @@ enum vp9_video_result chapter_play_video(
   size_t i = occurrence_at(video, first);
   while (!live || live(context)) {
     const struct occurrence* c = &video->cuts[i];
+    size_t id = video->program->spans[i].source;
+    struct video_index* source = video->source[id];
     struct delivery d = {
-      .source = video->source, .cut = c, .span = &video->program->spans[i],
+      .source = source, .cut = c, .span = &video->program->spans[i],
       .expected = c->first + (first - c->base),
       .reverse = reverse, .display = display, .live = live, .context = context,
     };
-    if (_fseeki64(file, 0, SEEK_SET)) {
+    // Never use another segment's picture numbers as reverse cache keys.
+    if (cache && cache->chapter_source != id) {
+      video_reverse_cache_clear(cache);
+      cache->chapter_source = id;
+    }
+    FILE* input = id ? matroska_roster_open(video->roster, id) : file;
+    if (!input || (!id && _fseeki64(input, 0, SEEK_SET))) {
       *detail = "Cannot restart ordered chapter input.";
       return VP9_VIDEO_ERROR;
     }
     enum vp9_video_result result;
     if (reverse) {
-      result = video_webm_reverse_cached(file, threads, video->source, d.expected, false, cache,
+      result = video_webm_reverse_cached(input, threads, source, d.expected, false, cache,
           deliver, delivering, &d, detail);
     } else if (direction == CHAPTER_PRIME_REVERSE) {
-      result = video_webm_seek_for_reverse(file, threads, video->source, d.expected, cache,
+      result = video_webm_seek_for_reverse(input, threads, source, d.expected, cache,
           deliver, delivering, &d, detail);
       direction = CHAPTER_FORWARD;
     } else {
-      result = video_webm_remember(file, threads, video->source, d.expected, cache,
+      result = video_webm_remember(input, threads, source, d.expected, cache,
           deliver, delivering, &d, detail);
     }
+    if (id) fclose(input);
     if (!d.complete) {
       if (result == VP9_VIDEO_COMPLETE || !*detail) *detail = "Incomplete ordered chapter.";
       return VP9_VIDEO_ERROR;
@@ -280,6 +357,7 @@ static int64_t pcm_position(int64_t ns) {
 struct sound {
   const struct matroska_program* program;
   size_t next;
+  size_t source;
   int64_t seek;
   struct matroska_samples left;
   audio_emit_pcm emit;
@@ -331,7 +409,9 @@ static bool next_samples(struct sound* sound) {
       left->output_first += skip;
       left->count -= skip;
     }
-    return left->source_first >= current;
+    bool same = s->source == sound->source;
+    sound->source = s->source;
+    return same && left->source_first >= current;
   }
   left->count = 0;
   return false;
@@ -371,16 +451,22 @@ static bool clip_pcm(void* opaque, const int16_t* samples, size_t frames, unsign
 }
 
 enum audio_decode_result chapter_play_audio(
-    FILE* file, const struct matroska_program* program, uint64_t track,
+    FILE* file, const struct video_index* index, uint64_t track,
     int64_t start_ns, chapter_decode_audio decode, audio_emit_pcm emit,
     audio_continue live, void* context, const char** detail) {
+  const struct chapter_video* video = video_index_chapters(index);
+  const struct matroska_program* program = chapter_program(video);
   if (!program || !file || !decode || !emit || !detail) return AUDIO_DECODE_ERROR;
-  // A single-source player must not start output and only then discover
-  // a link that it cannot route.
-  for (size_t i = 0; i < program->count; ++i) {
-    if (program->spans[i].source) {
-      *detail = "Cannot route the ordered chapter audio.";
-      return AUDIO_DECODE_ERROR;
+  unsigned choice = video->selected;
+  if (video->roster) {
+    if (!video->audio_count) return AUDIO_DECODE_NO_TRACK;
+    if (track) {
+      choice = 0;
+      while (choice < video->audio_count && video->tracks[0][choice] != track) ++choice;
+      if (choice == video->audio_count) {
+        *detail = "Cannot route the ordered chapter audio track.";
+        return AUDIO_DECODE_ERROR;
+      }
     }
   }
   struct sound sound = {.program = program, .emit = emit, .live = live, .context = context};
@@ -390,7 +476,9 @@ enum audio_decode_result chapter_play_audio(
   next_samples(&sound);
   while (sound.left.count) {
     if (!sound_live(&sound)) return AUDIO_DECODE_STOPPED;
-    if (_fseeki64(file, 0, SEEK_SET)) {
+    size_t id = sound.source;
+    FILE* input = id ? matroska_roster_open(video->roster, id) : file;
+    if (!input || (!id && _fseeki64(input, 0, SEEK_SET))) {
       *detail = "Cannot restart ordered chapter audio.";
       return AUDIO_DECODE_ERROR;
     }
@@ -398,8 +486,10 @@ enum audio_decode_result chapter_play_audio(
     // AAC perceptual-noise substitution). Restore linearly until a decoder
     // can provide a proof of an exact restart or a state checkpoint.
     sound.cut = false;
-    enum audio_decode_result result = decode(file, track, INT64_MIN,
+    uint64_t selected = video->roster ? video->tracks[id][choice] : track;
+    enum audio_decode_result result = decode(input, selected, INT64_MIN,
         clip_pcm, sound_live, &sound, detail);
+    if (id) fclose(input);
     if (sound.bad) {
       *detail = "Unsupported ordered chapter PCM layout.";
       return AUDIO_DECODE_ERROR;

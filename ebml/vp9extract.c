@@ -1526,7 +1526,8 @@ static bool extract_started(struct extractor* extractor) {
       // Damage after the first Cluster: resynchronize as FFmpeg does. A
       // bookmark must still point at its packet.
       struct ebml_stream* stream = &extractor->stream;
-      if (!(extractor->damaged || stream->damaged) || stream->io_error || !extractor->saw_cluster ||
+      if (!(extractor->damaged || stream->damaged) || stream->io_error || stream->read_budget ||
+          !extractor->saw_cluster ||
           extractor->checking_bookmark) {
         return false;
       }
@@ -1641,7 +1642,8 @@ enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choi
 
 static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint64_t cluster,
     vp9_play_packet packet, vp9_play_located_packet located,
-    vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata) {
+    vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata,
+    size_t* read_budget) {
   if (!source || (!packet && !located)) return VP9_VIDEO_ERROR;
 #ifdef WUFFS_VIEWER_MP4_VIDEO
   if (cluster && mp4_video_source(source)) return VP9_VIDEO_ERROR;
@@ -1657,7 +1659,15 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
   extractor.keep_going = keep_going;
   extractor.context = context;
   extractor.metadata = metadata;
-  bool okay = extract(&extractor, source, EBML_DEFAULT_CHUNK_SIZE);
+  bool okay = initialize_extractor(&extractor, source, EBML_DEFAULT_CHUNK_SIZE);
+  if (okay) {
+    extractor.stream.read_budget = read_budget;
+    if (read_budget) {
+      extractor.stream.read_live = keep_going;
+      extractor.stream.read_context = context;
+    }
+    okay = extract_started(&extractor);
+  }
   release_extractor(&extractor);
   if (extractor.selection_failure) return extractor.selection_failure;
   return okay ? VP9_VIDEO_COMPLETE : VP9_VIDEO_ERROR;
@@ -1666,7 +1676,7 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
 static enum vp9_video_result extract_video(FILE* source, bool want_av1,
     vp9_play_packet packet, vp9_play_located_packet located,
     vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata) {
-  return extract_video_at(source, want_av1, 0, packet, located, keep_going, context, metadata);
+  return extract_video_at(source, want_av1, 0, packet, located, keep_going, context, metadata, NULL);
 }
 
 #ifdef WUFFS_VIEWER_AV1
@@ -1674,8 +1684,9 @@ static enum vp9_video_result extract_video(FILE* source, bool want_av1,
 // from zero there. The located bookmarks are absolute.
 enum vp9_video_result viewer_extract_located_from_cluster(FILE* source, bool want_av1,
     uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
-    void* context, struct vp9_track_metadata* metadata) {
-  return extract_video_at(source, want_av1, cluster, NULL, packet, keep_going, context, metadata);
+    void* context, struct vp9_track_metadata* metadata, size_t* read_budget) {
+  return extract_video_at(source, want_av1, cluster, NULL, packet, keep_going, context, metadata,
+                          read_budget);
 }
 #endif
 

@@ -142,6 +142,10 @@ struct ebml_stream {
   wuffs_base__io_buffer src;
   FILE* file;
   size_t chunk_size;
+  // Optional shared refill cap for discovery and speculative seek windows.
+  size_t* read_budget;
+  bool (*read_live)(void*);
+  void* read_context;
   // After next returns an element, parents[0..depth) is its read-only ancestry.
   size_t depth;
   struct ebml_parent parents[EBML_MAX_DEPTH];
@@ -164,6 +168,9 @@ static bool ebml_stream_init(struct ebml_stream* stream, FILE* file,
   }
   stream->file = file;
   stream->chunk_size = chunk_size;
+  stream->read_budget = NULL;
+  stream->read_live = NULL;
+  stream->read_context = NULL;
   stream->depth = 0;
   stream->src =
       wuffs_base__ptr_u8__writer(stream->buffer, sizeof stream->buffer);
@@ -195,8 +202,20 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
   if (available > stream->chunk_size) {
     available = stream->chunk_size;
   }
-  src->meta.wi += fread(wuffs_base__io_buffer__writer_pointer(src), 1,
-                        available, stream->file);
+  if (stream->read_live && !stream->read_live(stream->read_context)) {
+    stream->io_error = true;
+    return false;
+  }
+  if (stream->read_budget && available > *stream->read_budget) {
+    available = *stream->read_budget;
+    if (!available) {
+      stream->io_error = true;
+      return false;
+    }
+  }
+  size_t n = fread(wuffs_base__io_buffer__writer_pointer(src), 1, available, stream->file);
+  if (stream->read_budget) *stream->read_budget -= n;
+  src->meta.wi += n;
   if (ferror(stream->file)) {
     perror(EBML_STREAM_TOOL_NAME ": read input");
     stream->io_error = true;
@@ -292,6 +311,12 @@ static bool ebml_stream_consume(struct ebml_stream* stream, uint64_t remaining,
 // calling again, enter a Master or finish consuming the finite payload.
 static int ebml_stream_next(struct ebml_stream* stream,
                             struct ebml_element* element) {
+  // A scan can jump over very large payloads between refills. Check the
+  // generation here too, including nested metadata walks.
+  if (stream->read_live && !stream->read_live(stream->read_context)) {
+    stream->io_error = true;
+    return -1;
+  }
   wuffs_base__io_buffer* src = &stream->src;
   struct ebml_parent* parents = stream->parents;
   size_t depth = stream->depth;

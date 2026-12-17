@@ -37,6 +37,7 @@ typedef char command_char;
 #include "wuffs-sha256.c"
 #ifdef WUFFS_VP9_VIEWER
 #include "viewer/vp9play.h"
+#include "viewer/video-orient.h"
 #include "viewer/picture-costs.h"
 #include "viewer/video-file.h"
 #include "viewer/hdr-video.h"
@@ -334,13 +335,25 @@ static const char* pack_picture(struct sequence* sequence, const struct picture*
   size_t chroma_stride = stride >> picture->sub_x;
   const uint8_t* source = picture->storage.data;
   uint8_t* out = sequence->packed.data;
-  for (uint32_t y = 0; y < height; ++y) {
-    memcpy(out + y * (size_t)width * sample, source + y * stride, (size_t)width * sample);
+  const int8_t* orient = sequence->metadata.orient;
+  frame->layout = picture->sub_x ? (picture->sub_y ? 0 : 1) : 2;
+  bool transform = video_needs_orientation(orient, frame->layout);
+  if (transform) {
+    video_orient_plane(out, source, stride, width, height, (unsigned)sample, orient, false);
+  } else {
+    for (uint32_t y = 0; y < height; ++y) {
+      memcpy(out + y * (size_t)width * sample, source + y * stride, (size_t)width * sample);
+    }
   }
   for (unsigned plane = 0; plane < 2; ++plane) {
     const uint8_t* from = source + stride * picture->storage_height +
         plane * chroma_stride * (picture->storage_height >> picture->sub_y);
     uint8_t* to = out + luma + plane * chroma;
+    if (transform) {
+      video_orient_plane(to, from, chroma_stride, cw, out_ch, (unsigned)sample, orient,
+                         !picture->sub_x && picture->sub_y);
+      continue;
+    }
     for (uint32_t y = 0; y < out_ch; ++y) {
       uint32_t row = picture->sub_x ? y : y >> picture->sub_y;
       memcpy(to + y * (size_t)cw * sample, from + row * chroma_stride, (size_t)cw * sample);
@@ -350,8 +363,8 @@ static const char* pack_picture(struct sequence* sequence, const struct picture*
   frame->stride = width;
   frame->storage_height = height;
   frame->depth = picture->depth;
-  frame->layout = picture->sub_x ? (picture->sub_y ? 0 : 1) : 2;
   frame->bytes = luma + 2 * chroma;
+  if (transform && orient[1]) video_swap_display_axes(frame);
   return NULL;
 }
 #endif
@@ -392,6 +405,12 @@ static const char* display_frame(struct sequence* sequence,
       hdr_frame_converts(&native)) {
     const char* error = pack_picture(sequence, picture, &frame);
     if (error) return error;
+  } else if (video_needs_orientation(sequence->metadata.orient, 0)) {
+    const char* error = pack_picture(sequence, picture, &frame);
+    if (error) return error;
+    // Keep the 8-bit SDR callback and conversion used by the upright track.
+    frame.depth = 0;
+    frame.bytes = 0;
   }
   if (!sequence->display(sequence->context, &frame)) return "display stopped";
   if (sequence->stop_index && sequence->next_index == sequence->stop_index) {
@@ -1267,6 +1286,7 @@ struct window_scan {
 static bool window_packet(void* context, uint8_t* input, size_t length,
     uint64_t packet_number, int64_t timestamp, const struct vp9_packet_location* location) {
   struct window_scan* w = context;
+  if (packet_number >= 16384 || w->scan.count >= 16384) return false;
   if (!w->track && location) w->track = location->track;
   if (!count_located_packet(&w->scan, input, length, packet_number, timestamp, location)) return false;
   if (w->scan.count && w->scan.index->pts[w->scan.count - 1] > w->until) {
@@ -1283,7 +1303,7 @@ static void window_free(struct vp9_play_index* index) {
 }
 
 static bool window(FILE* source, uint64_t cluster, int64_t until, struct vp9_play_index* index,
-                   struct window_scan* w, vp9_play_continue keep_going, void* context) {
+                   struct window_scan* w, vp9_play_continue keep_going, void* context, size_t* budget) {
   window_free(index);
   memset(w, 0, sizeof *w);
   w->until = until;
@@ -1294,7 +1314,7 @@ static bool window(FILE* source, uint64_t cluster, int64_t until, struct vp9_pla
                                               WUFFS_VERSION, 0).repr ||
       fseek(source, 0, SEEK_SET)) return false;
   enum vp9_video_result result = viewer_extract_located_from_cluster(source, false, cluster,
-      window_packet, count_continues, w, &w->scan.metadata);
+      window_packet, count_continues, w, &w->scan.metadata, budget);
   index->timing.count = w->scan.count;
   return (result == VP9_VIDEO_COMPLETE || w->stopped) && !w->scan.error && w->scan.count &&
          index->point_count;
@@ -1312,7 +1332,8 @@ bool vp9_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context) {
   struct vp9_play_index index = {0};
   struct window_scan w;
-  bool okay = window(source, 0, INT64_MIN, &index, &w, keep_going, context);
+  size_t budget = VIEWER_SEEK_PROBE_BYTES;
+  bool okay = window(source, 0, INT64_MIN, &index, &w, keep_going, context, &budget);
   if (okay) {
     *track = w.track;
     *first_pts = index.pts[0];
@@ -1343,10 +1364,12 @@ enum vp9_video_result vp9_play_seek_time(FILE* source, unsigned threads,
   struct window_scan w;
   const struct vp9_seek_point* point = NULL;
   uint64_t target = 0;
+  size_t budget = VIEWER_SEEK_PLAN_BYTES;
   for (size_t back = 1; !point && back <= 9; ++back) {
-    bool from_start = lo < back;
+    if (!budget || lo < back || (keep_going && !keep_going(context))) break;
+    bool from_start = !cues[lo - back].cluster;
     if (!window(source, from_start ? 0 : cues[lo - back].cluster, time_ns, &index, &w,
-                keep_going, context)) {
+                keep_going, context, &budget)) {
       if (from_start) break;
       continue;
     }

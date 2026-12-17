@@ -14,6 +14,10 @@ static bool avsync_logging(struct playback* play, double now) {
     free(path);
     {
       if (log->file) {
+        // A forced write here or on a timing row can cost the refresh
+        // being measured. Batch diagnostics until the buffer fills or
+        // the viewer closes, just like the per-picture trace.
+        setvbuf(log->file, NULL, _IOFBF, 64 * 1024);
         log->start = log->last = now;
         log->err_min = 1e300;
         log->err_max = -1e300;
@@ -23,7 +27,6 @@ static bool avsync_logging(struct playback* play, double now) {
             "skipped,late,err_mean_ms,err_min_ms,err_max_ms,ready,underruns,device_starts,trim_ppm,"
             "decode_lag_ms,decode_fps,jumps,jumped_frames,dropped_total,key_cost_ms,inter_cost_ms,wuffs_speed,"
             "refresh_phase,skipped_total,convert_ms,refresh_offset_ms,refresh_aligned\n");
-        fflush(log->file);
       }
     }
   }
@@ -120,7 +123,6 @@ static void avsync_tick(struct playback* play, double now, int audio_state,
       play->refresh_lock.samples ? play->refresh_lock.phase : 0.0,
       (unsigned long long)play->catchup.skipped_seen, play->catchup.convert_cost * 1e3,
       play->refresh_lock.offset_ns / 1e6, play->refresh_lock.aligned);
-  fflush(log->file);
   log->presents = log->skipped = log->late = 0;
   log->err_sum = 0;
   log->err_min = 1e300;

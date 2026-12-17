@@ -76,6 +76,7 @@ bool hdr_frame_begin(struct hdr_frame* h, const struct vp9_play_frame* f, uint32
     case 1: case 3: matrix = 5; break;  // BT.601 (VP9 3: SMPTE 170M)
     case 2: matrix = 1; break;  // BT.709
     case 4: matrix = 7; break;  // SMPTE 240M
+    case 7: matrix = 0; break;  // Full-range GBR
     case 8: matrix = 4; break;  // FCC
     case 9: matrix = 8; break;  // YCgCo
     case 10: matrix = 12; break;  // Chromaticity-derived non-constant luminance
@@ -88,6 +89,8 @@ bool hdr_frame_begin(struct hdr_frame* h, const struct vp9_play_frame* f, uint32
                                primaries, peak);
   h->hdr10 = false;
   h->f = f;
+  h->width = f->width;
+  h->height = f->height;
   h->out = out;
   return h->converter != NULL;
 }
@@ -97,7 +100,71 @@ void hdr_frame_end(struct hdr_frame* h) {
   h->converter = NULL;
 }
 
+// For a small destination only the nonzero taps influence the visible
+// picture. Convert those with exactly the same Wuffs operation as the full
+// row. Center coordinates and the single Q16 rounding match vp9render.cpp.
+static unsigned position_q8(unsigned i, unsigned extent, unsigned target) {
+  // At 8192 source pixels the numerator can require 33 bits.
+  return (unsigned)(((2ULL * i + 1) * extent * 128 + target / 2) / target - 128);
+}
+
+static unsigned hdr_sample(const struct vp9_play_frame* f, size_t index) {
+  if (f->depth == 8) return f->i420[index];
+  uint16_t cell;
+  memcpy(&cell, f->i420 + index * 2, 2);
+  return cell;
+}
+
+static uint32_t hdr_tap(const struct hdr_frame* h, unsigned x, unsigned y) {
+  const struct vp9_play_frame* f = h->f;
+  unsigned sx = f->layout != 2, sy = f->layout == 0;
+  size_t cw = (f->width + sx) >> sx, ch = (f->height + sy) >> sy;
+  size_t i = (size_t)f->width * f->height + (y >> sy) * cw + (x >> sx);
+  unsigned a = hdr_sample(f, (size_t)y * f->width + x);
+  unsigned b = hdr_sample(f, i);
+  unsigned c = hdr_sample(f, i + cw * ch);
+  return h->hdr10 ? wuffs_hdr__converter__pixel_hdr10(&h->converter->instance, a, b, c)
+                  : wuffs_hdr__converter__pixel(&h->converter->instance, a, b, c);
+}
+
+static bool hdr_sampled_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
+  const struct vp9_play_frame* f = h->f;
+  // At least 2:1 on both axes ensures both taps are inside the frame,
+  // even when an endpoint has zero weight. Samples are native viewer
+  // planes, limited to 8192 on each axis.
+  if (!h->width || !h->height || h->width > f->width / 2 || h->height > f->height / 2 ||
+      f->width > 8192 || f->height > 8192) return false;
+  unsigned bits = h->hdr10 ? 10 : 8, mask = (1u << bits) - 1;
+  for (uint32_t j = first; j < end && j < h->height; ++j) {
+    unsigned yq = position_q8(j, f->height, h->height);
+    unsigned y = yq >> 8, v = yq & 255;
+    for (uint32_t i = 0; i < h->width; ++i) {
+      unsigned xq = position_q8(i, f->width, h->width);
+      unsigned x = xq >> 8, u = xq & 255;
+      uint32_t a = hdr_tap(h, x, y);
+      uint32_t* dest = h->out + (size_t)j * h->width + i;
+      if (!(u | v)) {
+        *dest = a;
+        continue;
+      }
+      uint32_t b = u ? hdr_tap(h, x + 1, y) : a;
+      uint32_t c = v ? hdr_tap(h, x, y + 1) : a;
+      uint32_t d = u && v ? hdr_tap(h, x + 1, y + 1) : c;
+      uint32_t pixel = h->hdr10 ? 0xC0000000 : 0xFF000000;
+      for (unsigned shift = 0; shift < 3 * bits; shift += bits) {
+        uint32_t top = ((a >> shift) & mask) * (256 - u) + ((b >> shift) & mask) * u;
+        uint32_t bot = ((c >> shift) & mask) * (256 - u) + ((d >> shift) & mask) * u;
+        pixel |= ((top * (256 - v) + bot * v + 32768) >> 16) << shift;
+      }
+      *dest = pixel;
+    }
+  }
+  return true;
+}
+
 bool hdr_frame_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
+  if (h->width != h->f->width || h->height != h->f->height)
+    return hdr_sampled_rows(h, first, end);
   const struct vp9_play_frame* f = h->f;
   wuffs_hdr__converter* c = &h->converter->instance;
   size_t bps = f->depth == 8 ? 1 : 2;

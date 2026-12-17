@@ -34,9 +34,9 @@ enum audio_decode_result mp4_play_native_audio(
 
 // Seek variant. Still presents the first access unit with samples, which
 // carries the track origin, then may omit PCM that ends before start_ns:
-// decoding resumes 4,096 samples earlier and discards two warm-up access
-// units. Output from start_ns matches continuous decoding except in
-// noise-substituted bands.
+// AAC-LC can omit synthesis while still advancing the noise generator,
+// then resumes synthesis ahead of the requested samples. Stateful tools
+// such as SBR instead decode the prefix fully.
 enum audio_decode_result mp4_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 

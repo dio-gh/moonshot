@@ -10,17 +10,23 @@
 #include <avrt.h>
 #include <endpointvolume.h>
 #include <process.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "audio-output.h"
 #include "audio-speed.h"
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+#include "aac-history.h"
+#endif
 #ifdef WUFFS_VIEWER_AV1
 #include "chapter-play.h"
 #endif
 #include "../../opus/opus_speaker_layout.h"
+#include "endpoint-pcm.h"
 
 enum { SAMPLE_RATE = 48000, MAX_PACKET = 5760, RING_FRAMES = 8192 };
+enum { SOURCE_FINISHED = 1, SOURCE_NO_TRACK = 2 };  // Both set source_done.
 
 // These interface identifiers are declared but not defined by the C SDK headers.
 static const GUID device_enumerator =
@@ -43,6 +49,9 @@ static const GUID endpoint_volume_iid =
 struct audio_route {
   HANDLE stop, worker;
   volatile LONG state;
+  volatile LONG poll;
+  SRWLOCK lock;
+  wchar_t* identity;
 };
 
 struct route_controls {
@@ -83,6 +92,20 @@ static enum audio_route_state read_route(IMMDeviceEnumerator* devices, struct ro
   return AUDIO_ROUTE_OPEN;
 }
 
+static void publish_route(struct audio_route* route, enum audio_route_state state, const wchar_t* identity) {
+  // Only the watcher writes this copy. Keep all COM calls and allocations
+  // out of the lock used by the window thread.
+  wchar_t* old = route->identity;
+  bool changed = (!identity && old) || (identity && (!old || wcscmp(identity, old)));
+  wchar_t* next = changed && identity ? _wcsdup(identity) : NULL;
+  AcquireSRWLockExclusive(&route->lock);
+  if (changed) route->identity = next;
+  InterlockedExchange(&route->state, state);
+  InterlockedIncrement(&route->poll);
+  ReleaseSRWLockExclusive(&route->lock);
+  if (changed) free(old);
+}
+
 static unsigned __stdcall watch_route(void* context) {
   struct audio_route* route = context;
   HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -92,7 +115,7 @@ static unsigned __stdcall watch_route(void* context) {
     if (SUCCEEDED(initialized) && !devices)
       CoCreateInstance(&device_enumerator, NULL, CLSCTX_ALL, &device_enumerator_iid, (void**)&devices);
     enum audio_route_state state = devices ? read_route(devices, &controls) : AUDIO_ROUTE_OPEN;
-    InterlockedExchange(&route->state, state);
+    publish_route(route, state, controls.identity);
   } while (WaitForSingleObject(route->stop, 250) == WAIT_TIMEOUT);
   if (devices) IMMDeviceEnumerator_Release(devices);
   release_route_controls(&controls);
@@ -121,6 +144,7 @@ void audio_route_destroy(struct audio_route* route) {
   WaitForSingleObject(route->worker, INFINITE);
   CloseHandle(route->worker);
   CloseHandle(route->stop);
+  free(route->identity);
   free(route);
 }
 
@@ -132,8 +156,13 @@ struct audio_output {
   audio_decode_pcm_from decode_from;  // Optional, for a first pass after a seek.
   HANDLE producer, renderer;
   HANDLE stop, control, room, video, timing, repeat;
+  SRWLOCK endpoint_lock;
+  const wchar_t* endpoint_id;  // Borrowed from the render thread while serving.
+  volatile LONG switch_endpoint;
+  LONG observed_poll;  // Window thread only.
   void* volatile failure;
-  volatile LONG source_done, paused, video_known;
+  volatile LONG source_done, paused, video_known, start_grid;
+  double sync_100ns, period_100ns;
   volatile LONG write_pos, read_pos;
   volatile LONG state, clock_seq;
   volatile LONG64 played, clock_qpc, submitted;
@@ -152,10 +181,13 @@ struct audio_output {
   uint64_t period, first_boundary, committed, stop_cycle;
   unsigned channels;
   uint32_t mask;  // The Windows speaker mask, or 0 for the default for channels.
+  struct endpoint_pcm endpoint_pcm;  // Render thread only. Rebuilt on each bind.
   uint64_t queued;
   uint64_t render_played;  // Confirmed by the endpoint. Owned by the render thread.
   int16_t pcm[OPUS_SPEAKER_CHANNELS * RING_FRAMES];
   struct audio_clock last_clock;
+  bool have_clock_floor;
+  int64_t clock_floor;  // Window thread only. Survives AUDIO_WAITING on rebind.
   volatile LONG64 consumed, consumed_qpc;  // Diagnostics: stream frames the engine accepted.
   void* speed;  // The 1001/1000 speed stage, when the forward stream plays matched.
   volatile LONG trim_ppm, applied_trim_ppm;
@@ -252,7 +284,8 @@ static bool put_pcm(struct audio_output* audio, const int16_t* samples, uint64_t
 static bool layout_valid(unsigned channels, uint32_t mask) {
   unsigned speakers = 0;
   for (uint32_t m = mask; m; m &= m - 1) ++speakers;
-  return channels >= 1 && channels <= OPUS_SPEAKER_CHANNELS && (!mask || speakers == channels);
+  return channels >= 1 && channels <= OPUS_SPEAKER_CHANNELS &&
+         !(mask & ~UINT32_C(0x3FFFF)) && (!mask || speakers == channels);
 }
 
 static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
@@ -290,14 +323,20 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
     }
   }
   if (!audio->repeating && timestamp < audio->minimum_pts) {
-    // The exported integer nanoseconds can differ from the rational sample
-    // instant by half a nanosecond. Account for that when comparing boundaries.
-    uint64_t skip = frames_between(timestamp, audio->minimum_pts,
-                                   UINT64_C(999976000));
+    // Convert each endpoint on the track's grid before subtracting.
+    // Callback PTS may be floored while the requested sample is rounded.
+    // Subtracting these nanoseconds first can lose the boundary sample,
+    // leaving a one-sample hole. Keep the existing ceil rule for genuinely
+    // fractional targets, allowing half a nanosecond of PTS rounding.
+    int64_t anchor = audio->first_audio_pts < timestamp ? audio->first_audio_pts : timestamp;
+    uint64_t target = frames_between(anchor, audio->minimum_pts,
+                                     UINT64_C(1000000000) - SAMPLE_RATE / 2);
+    uint64_t chunk = (uint64_t)sample_position(anchor, timestamp);
+    uint64_t skip = target > chunk ? target - chunk : 0;
     if (skip >= frames) return active(audio);
     samples += (size_t)skip * channels;
     frames -= (size_t)skip;
-    timestamp = frames_at(timestamp, skip);
+    timestamp = frames_at(anchor, chunk + skip);
   }
   int64_t local = sample_position(audio->repeating ? audio->cycle_origin_pts : audio->origin_pts,
                                   timestamp);
@@ -356,6 +395,9 @@ static bool may_repeat(struct audio_output* audio, uint64_t completed) {
 }
 
 static unsigned __stdcall decode_audio(void* context) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_pcm_pin_worker_speakers();
+#endif
   struct audio_output* audio = context;
   // Video decoding can saturate every core. Audio decoding is cheap and its
   // ring holds only 170 ms, so it must win the CPU: video never starves it.
@@ -368,7 +410,15 @@ static unsigned __stdcall decode_audio(void* context) {
   FILE* source = NULL;
   const char* detail = "Opening audio input failed.";
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
-  _wfopen_s(&source, audio->path, L"rb");
+#ifdef WUFFS_VIEWER_AV1
+  struct matroska_roster* roster = video_index_roster(audio->chapters);
+  if (roster) source = matroska_roster_open(roster, 0);
+  else
+#endif
+    _wfopen_s(&source, audio->path, L"rb");
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_history_bind(source);
+#endif
   int16_t* short_cycle = NULL;
   uint64_t boundary = 0, cycle = 0;
   while (source && active(audio)) {
@@ -378,7 +428,7 @@ static unsigned __stdcall decode_audio(void* context) {
 #ifdef WUFFS_VIEWER_AV1
       if (audio->chapters) {
         const struct matroska_program* program = video_index_program(audio->chapters);
-        result = chapter_play_audio(source, program, audio->track_id,
+        result = chapter_play_audio(source, audio->chapters, audio->track_id,
             cycle ? INT64_MIN : audio->minimum_pts, vp9_play_native_track_from,
             queue_pcm, active, audio, &detail);
         if (!cycle && !audio->channels && result == AUDIO_DECODE_COMPLETE) {
@@ -451,10 +501,14 @@ static unsigned __stdcall decode_audio(void* context) {
     boundary += audio->period;
   }
   free(short_cycle);
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  aac_history_unbind();
+#endif
   if (source) fclose(source);
   if (result == AUDIO_DECODE_ERROR && active(audio))
     fail(audio, detail ? detail : "Decoding audio failed.");
-  InterlockedExchange(&audio->source_done, 1);
+  InterlockedExchange(&audio->source_done,
+      result == AUDIO_DECODE_NO_TRACK && !audio->channels ? SOURCE_NO_TRACK : SOURCE_FINISHED);
   SetEvent(audio->control);
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
   return 0;
@@ -478,11 +532,33 @@ static void speaker_format(WAVEFORMATEXTENSIBLE* spec, unsigned channels, uint32
   }
 }
 
-static HRESULT init_client(IMMDevice* device, IAudioClient** client, unsigned channels,
-                           uint32_t mask, unsigned stream_rate, unsigned* period) {
+static bool endpoint_format(struct audio_output* audio, IAudioClient* client,
+                            WAVEFORMATEXTENSIBLE* spec, unsigned rate) {
+  struct endpoint_pcm* out = &audio->endpoint_pcm;
+  if (!out->channels) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    // The device actually activated can differ from the producer's probe.
+    // Ask the already activated client once, including after device loss.
+    WAVEFORMATEX* mix = NULL;
+    uint32_t speakers = 0;
+    if (audio->channels > 1 && SUCCEEDED(IAudioClient_GetMixFormat(client, &mix)))
+      speakers = mix_speaker_mask(mix);
+    if (mix) CoTaskMemFree(mix);
+    if (!prepare_endpoint_pcm(out, audio->channels, audio->mask, speakers)) return false;
+#else
+    (void)client;
+    out->channels = audio->channels;
+    out->mask = audio->mask;
+#endif
+  }
+  speaker_format(spec, out->channels, out->mask, rate);
+  return true;
+}
+
+static HRESULT init_client(struct audio_output* audio, IMMDevice* device, IAudioClient** client,
+                           unsigned stream_rate, unsigned* period) {
   WAVEFORMATEXTENSIBLE spec;
   WAVEFORMATEX* format = &spec.Format;
-  speaker_format(&spec, channels, mask, stream_rate);
   DWORD event_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
   *period = 0;
   HRESULT result;
@@ -491,6 +567,10 @@ static HRESULT init_client(IMMDevice* device, IAudioClient** client, unsigned ch
     IAudioClient3* low_latency = NULL;
     result = IMMDevice_Activate(device, &client3_iid, CLSCTX_ALL, NULL, (void**)&low_latency);
     if (SUCCEEDED(result)) {
+      if (!endpoint_format(audio, (IAudioClient*)low_latency, &spec, stream_rate)) {
+        IAudioClient3_Release(low_latency);
+        return E_FAIL;
+      }
       UINT32 standard, fundamental, minimum, maximum;
       result = IAudioClient3_GetSharedModeEnginePeriod(low_latency, format, &standard,
                                                        &fundamental, &minimum, &maximum);
@@ -508,6 +588,7 @@ static HRESULT init_client(IMMDevice* device, IAudioClient** client, unsigned ch
   }
   result = IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void**)client);
   if (FAILED(result)) return result;
+  if (!endpoint_format(audio, *client, &spec, stream_rate)) return E_FAIL;
   REFERENCE_TIME engine_period = 0;
   if (SUCCEEDED(IAudioClient_GetDevicePeriod(*client, &engine_period, NULL)) && engine_period > 0) {
     *period = (unsigned)(((uint64_t)engine_period * stream_rate + 5000000) / 10000000);
@@ -517,18 +598,55 @@ static HRESULT init_client(IMMDevice* device, IAudioClient** client, unsigned ch
       0, 0, format, NULL);
 }
 
-static HRESULT submit(IAudioRenderClient* render, struct audio_output* audio,
-                      uint32_t read, uint32_t count) {
+// Only a format refusal merits a different layout. An unavailable device
+// must go directly to recovery. Retry fractional speed at the source rate.
+static HRESULT init_routed_client(struct audio_output* audio, IMMDevice* device,
+                                  IAudioClient** client, unsigned* stream_rate,
+                                  unsigned device_rate, unsigned* period) {
+  for (;;) {
+    HRESULT result = init_client(audio, device, client, device_rate, period);
+    if (SUCCEEDED(result) || !*client ||
+        (result != AUDCLNT_E_UNSUPPORTED_FORMAT && result != E_INVALIDARG)) return result;
+    IAudioClient_Release(*client);
+    *client = NULL;
+    if (device_rate != SAMPLE_RATE) {
+      *stream_rate = device_rate = SAMPLE_RATE;
+      continue;
+    }
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    if (audio->endpoint_pcm.channels > 2) {
+      if (!prepare_endpoint_pcm(&audio->endpoint_pcm, audio->channels, audio->mask, 3)) return E_FAIL;
+      continue;
+    }
+#endif
+    return result;
+  }
+}
+
+// Contiguous PCM from the speed stage or preview, or two runs straddling
+// the ring boundary. GetBuffer and ReleaseBuffer always count device frames.
+static HRESULT submit_pcm(IAudioRenderClient* render, struct audio_output* audio,
+                          const int16_t* samples, UINT32 first, const int16_t* tail, UINT32 count) {
   BYTE* dest;
   HRESULT result = IAudioRenderClient_GetBuffer(render, count, &dest);
   if (FAILED(result)) return result;
+  const struct endpoint_pcm* out = &audio->endpoint_pcm;
+  bool ok = copy_endpoint_pcm(out, audio->channels, dest, samples, first);
+  if (ok && first < count) {
+    dest += (size_t)first * out->channels * sizeof *samples;
+    ok = copy_endpoint_pcm(out, audio->channels, dest, tail, count - first);
+  }
+  result = IAudioRenderClient_ReleaseBuffer(render, count, ok ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+  return ok ? result : E_FAIL;
+}
+
+static HRESULT submit(IAudioRenderClient* render, struct audio_output* audio,
+                      uint32_t read, uint32_t count) {
   uint32_t index = read % RING_FRAMES;
   uint32_t first = RING_FRAMES - index;
   if (first > count) first = count;
-  size_t align = audio->channels * sizeof *audio->pcm;
-  memcpy(dest, (const BYTE*)audio->pcm + index * align, first * align);
-  if (first < count) memcpy(dest + first * align, audio->pcm, (count - first) * align);
-  return IAudioRenderClient_ReleaseBuffer(render, count, 0);
+  return submit_pcm(render, audio, audio->pcm + (size_t)index * audio->channels, first,
+                    audio->pcm, count);
 }
 
 static void publish(struct audio_output* audio, uint64_t played,
@@ -567,6 +685,82 @@ uint64_t audio_output_consumed(struct audio_output* audio, uint64_t* qpc) {
   return load64(&audio->consumed);
 }
 
+// First video start only. Device frame zero is not a usable clock
+// anchor: a shared endpoint can report zero through a whole engine
+// period. Run it on silence until it reports progress. Align the first
+// real sample to a display slot using that observation, with no change
+// to the PCM ring, source timestamps, playback speed or loop boundaries.
+struct device_preroll {
+  uint64_t frames, target;
+};
+
+void audio_output_start_grid(struct audio_output* audio, double sync_100ns, double period_100ns) {
+  if (sync_100ns > 0 && period_100ns > 0 && period_100ns <= 1e7 &&
+      load(&audio->paused) && load(&audio->video_known) &&
+      !load(&audio->device_starts) && !load(&audio->start_grid)) {
+    audio->sync_100ns = sync_100ns;
+    audio->period_100ns = period_100ns;
+    InterlockedExchange(&audio->start_grid, 1);
+  }
+}
+
+static uint64_t preroll_target(struct audio_output* audio, uint64_t submitted,
+                               uint64_t position, uint64_t qpc, unsigned rate) {
+  // At qpc the endpoint played position frames. The first unfilled
+  // device frame follows all the silence already submitted. Round the
+  // distance to the next vblank to the nearest device sample.
+  // If audio leads, align the first video timestamp and preserve the
+  // authored separation. The device rate can differ from media speed.
+  double lead = ((double)audio->video_pts - (double)audio->origin_pts) *
+                (SAMPLE_RATE / 100.0) / audio_output_stream_rate(audio);
+  double elapsed = (double)qpc - audio->sync_100ns + lead +
+                   ((double)submitted - (double)position) * 1e7 / rate;
+  double remaining = ceil(elapsed / audio->period_100ns) * audio->period_100ns - elapsed;
+  return submitted + (uint64_t)(remaining * rate / 1e7 + 0.5);
+}
+
+static HRESULT prime_video(struct audio_output* audio, IAudioClient* client,
+                           IAudioRenderClient* render, struct device_preroll* prime,
+                           bool* running, unsigned rate, UINT32 capacity, UINT32* padding,
+                           uint64_t position, uint64_t qpc) {
+  if (!load(&audio->start_grid) || (!prime->frames && load(&audio->device_starts)))
+    return S_OK;
+  if (!prime->target && prime->frames) {
+    if (position && qpc)
+      prime->target = preroll_target(audio, prime->frames, position, qpc, rate);
+    else if (prime->frames >= 2ULL * capacity)
+      prime->target = prime->frames;  // No usable position. Bound the wait.
+  }
+  UINT32 count = capacity - *padding;
+  if (prime->target && count > prime->target - prime->frames)
+    count = (UINT32)(prime->target - prime->frames);
+  if (count) {
+    BYTE* silence;
+    HRESULT result = IAudioRenderClient_GetBuffer(render, count, &silence);
+    if (SUCCEEDED(result))
+      result = IAudioRenderClient_ReleaseBuffer(render, count, AUDCLNT_BUFFERFLAGS_SILENT);
+    if (FAILED(result)) return result;
+    prime->frames += count;
+    *padding += count;
+  }
+  if (!*running && *padding) {
+    HRESULT result = IAudioClient_Start(client);
+    if (FAILED(result)) return result;
+    InterlockedIncrement(&audio->device_starts);
+    *running = true;
+  }
+  return S_OK;
+}
+
+static uint64_t media_device_frame(struct device_preroll prime, uint64_t position,
+                                   UINT64* qpc, unsigned rate) {
+  if (position >= prime.frames) return position - prime.frames;
+  // No media sample has played yet. Predict the instant the first
+  // one reaches the device from the same clock reading as the position.
+  if (*qpc) *qpc += ((prime.frames - position) * 10000000 + rate / 2) / rate;
+  return 0;
+}
+
 static HRESULT service(struct audio_output* audio, IAudioClient* client,
                        IAudioRenderClient* render, IAudioClock* clock,
                        HANDLE event, UINT32 capacity) {
@@ -579,16 +773,21 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
   HANDLE waits[] = {audio->stop, audio->control, event};
   const uint64_t device_origin = audio->render_played;
+  struct device_preroll prime = {0};
   uint64_t written = device_origin, played = device_origin, rebuffer_offset = 0;
   uint64_t trailing_silence = 0;
   UINT64 position = 0, qpc = 0;
   bool running = false;
   uint32_t prefill = capacity < RING_FRAMES ? capacity : RING_FRAMES;
   while (active(audio)) {
+    if (load(&audio->switch_endpoint)) {
+      result = AUDCLNT_E_DEVICE_INVALIDATED;
+      break;
+    }
     UINT32 padding;
     result = IAudioClient_GetCurrentPadding(client, &padding);
     if (FAILED(result)) break;
-    note_consumed(audio, written - padding);
+    note_consumed(audio, written > padding ? written - padding : 0);
     bool ended = load(&audio->source_done) != 0;
     bool paused = load(&audio->paused) != 0;
     uint32_t read = (uint32_t)written;
@@ -623,9 +822,15 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
     }
     result = IAudioClock_GetPosition(clock, &position, &qpc);
     if (FAILED(result)) break;
-    if (result == S_OK) {
-      // Convert elapsed device time into samples from the unchanged PCM ring.
-      uint64_t frames = device_origin + (uint64_t)((double)position * stream_rate / (double)frequency);
+    bool positioned = result == S_OK;
+    uint64_t raw = (uint64_t)((double)position * stream_rate / (double)frequency);
+    if (!paused && !written && (available >= prefill || (ended && available))) {
+      result = prime_video(audio, client, render, &prime, &running, stream_rate, capacity, &padding,
+                           raw, positioned ? qpc : 0);
+      if (FAILED(result)) break;
+    }
+    if (positioned) {
+      uint64_t frames = device_origin + media_device_frame(prime, raw, &qpc, stream_rate);
       if (underrun && frames > written) rebuffer_offset = frames - written;
       uint64_t adjusted = frames > rebuffer_offset ? frames - rebuffer_offset : 0;
       if (adjusted > written) adjusted = written;
@@ -715,7 +920,8 @@ typedef HRESULT (*render_service)(struct audio_output*, IAudioClient*, IAudioRen
                                   IAudioClock*, HANDLE, UINT32);
 typedef void (*render_rebind)(struct audio_output*);
 
-static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_service serve) {
+static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_service serve,
+                                       render_rebind rebind, bool* stable) {
   HRESULT result = CoInitializeEx(NULL, COINIT_MULTITHREADED);
   if (FAILED(result)) return result;
   IMMDeviceEnumerator* devices = NULL;
@@ -735,16 +941,7 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
   if (SUCCEEDED(result))
     result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eMultimedia, &device);
   if (SUCCEEDED(result)) {
-    // The speed stage resamples any 1 to 8 channels alike, so a passthrough
-    // layout keeps its mask and still plays matched.
-    result = init_client(device, &client, audio->channels, audio->mask, device_rate,
-                         &min_period_frames);
-    if (FAILED(result) && device_rate != SAMPLE_RATE) {
-      if (client) IAudioClient_Release(client);
-      client = NULL;
-      stream_rate = SAMPLE_RATE;
-      result = init_client(device, &client, audio->channels, audio->mask, stream_rate, &min_period_frames);
-    }
+    result = init_routed_client(audio, device, &client, &stream_rate, device_rate, &min_period_frames);
   }
   if (SUCCEEDED(result)) result = IAudioClient_GetBufferSize(client, &capacity);
   if (SUCCEEDED(result) && !capacity) result = E_FAIL;
@@ -760,8 +957,24 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
     InterlockedExchange(&audio->min_period_frames, (LONG)min_period_frames);
     InterlockedExchange(&audio->stream_rate, (LONG)stream_rate);
     InterlockedExchange(&audio->buffer_frames, (LONG)capacity);
+    wchar_t* identity = NULL;
+    if (FAILED(IMMDevice_GetId(device, &identity))) identity = NULL;
+    AcquireSRWLockExclusive(&audio->endpoint_lock);
+    audio->endpoint_id = identity;
+    ReleaseSRWLockExclusive(&audio->endpoint_lock);
+    ULONGLONG started = GetTickCount64();
     result = serve(audio, client, render, clock, event, capacity);
+    *stable = GetTickCount64() - started >= 1000;
+    // Stop extrapolating immediately. Releasing a failed client can block
+    // while Windows tears down the old graph.
+    if (FAILED(result) && active(audio)) rebind(audio);
+    AcquireSRWLockExclusive(&audio->endpoint_lock);
+    audio->endpoint_id = NULL;
+    InterlockedExchange(&audio->switch_endpoint, 0);
+    ReleaseSRWLockExclusive(&audio->endpoint_lock);
+    CoTaskMemFree(identity);
   }
+  close_endpoint_pcm(&audio->endpoint_pcm);
   if (clock) IAudioClock_Release(clock);
   if (render) IAudioRenderClient_Release(render);
   if (client) IAudioClient_Release(client);
@@ -774,31 +987,31 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
 
 static bool endpoint_invalidated(HRESULT result) {
   return result == AUDCLNT_E_DEVICE_INVALIDATED || result == AUDCLNT_E_RESOURCES_INVALIDATED ||
-         result == AUDCLNT_E_SERVICE_NOT_RUNNING;
+         result == AUDCLNT_E_SERVICE_NOT_RUNNING || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+static DWORD endpoint_retry_ms(HRESULT result, bool stable, unsigned* attempts) {
+  // A slow failed activation is not a successful period of playback.
+  // Only a stable endpoint earns another full set of retries.
+  if (stable) *attempts = 0;
+  if ((!*attempts && !endpoint_invalidated(result)) || *attempts >= 3) return INFINITE;
+  // The replacement may already be available. Try it once immediately.
+  return 100 * (*attempts)++;
 }
 
 static unsigned run_endpoint(struct audio_output* audio, render_service serve, render_rebind rebind) {
   unsigned attempts = 0;
-  bool rebinding = false;
   while (active(audio)) {
-    ULONGLONG started = GetTickCount64();
-    HRESULT result = open_and_serve_endpoint(audio, serve);
+    bool stable = false;
+    HRESULT result = open_and_serve_endpoint(audio, serve, rebind, &stable);
     if (SUCCEEDED(result) || !active(audio)) break;
-    if (GetTickCount64() - started >= 1000) {
-      attempts = 0;
-      rebinding = false;
-    }
-    if (endpoint_invalidated(result)) rebinding = true;
-    if (!rebinding || attempts == 3) {
-      fail(audio, rebinding ? "Windows could not reopen the audio endpoint." :
-                             "Windows Core Audio could not render this stream.");
+    DWORD delay = endpoint_retry_ms(result, stable, &attempts);
+    if (delay == INFINITE) {
+      fail(audio, attempts ? "Windows could not reopen the audio endpoint." :
+                           "Windows Core Audio could not render this stream.");
       break;
     }
-    ++attempts;
-    rebind(audio);
-    // Let Windows publish its replacement endpoint. Cancellation still wakes
-    // the render thread immediately when the viewer closes or opens a file.
-    if (WaitForSingleObject(audio->stop, 100 * attempts) != WAIT_TIMEOUT) break;
+    if (delay && WaitForSingleObject(audio->stop, delay) != WAIT_TIMEOUT) break;
   }
   return 0;
 }
@@ -956,6 +1169,10 @@ void audio_output_pause(struct audio_output* audio, bool paused) {
   SetEvent(audio->control);
 }
 
+bool audio_output_no_track(struct audio_output* audio) {
+  return load(&audio->source_done) == SOURCE_NO_TRACK;
+}
+
 bool audio_output_primed(struct audio_output* audio) {
   if (!active(audio) || InterlockedCompareExchangePointer(&audio->failure, NULL, NULL)) return false;
   uint32_t capacity = (uint32_t)load(&audio->buffer_frames);
@@ -981,11 +1198,29 @@ struct audio_clock audio_output_clock(struct audio_output* audio) {
       current.sample_qpc_100ns = qpc;
       current.sample_media_ns = frames_at(audio->origin_pts, played);
     }
-    if (played && qpc && !load(&audio->paused)) {
+    // A pause during the silent prefix can restart the endpoint
+    // before its first source sample. The future origin still applies.
+    bool aligned_start = !played && current.state == AUDIO_CLOCK && load(&audio->start_grid);
+    if (aligned_start && !qpc && !load(&audio->paused)) {
+      current = (struct audio_clock){.state = AUDIO_WAITING};
+      goto check_status;
+    }
+    if (qpc && (played || aligned_start) && !load(&audio->paused)) {
       LARGE_INTEGER ticks, rate;
       QueryPerformanceCounter(&ticks);
       QueryPerformanceFrequency(&rate);
       uint64_t now = (uint64_t)((double)ticks.QuadPart * 10000000 / (double)rate.QuadPart);
+      if (!played && now < qpc) {
+        // The source hasn't started. Keep its scheduled first sample
+        // available to displays which must enqueue ahead of that instant.
+        // Hold the diagnostic playhead there, too. Falling back to wall
+        // time here would include the device-only prefix in media time.
+        current.held_timestamp = true;
+        current.timestamp_ns = audio->have_clock_floor && audio->clock_floor > current.sample_media_ns ?
+                               audio->clock_floor : current.sample_media_ns;
+        current.state = AUDIO_WAITING;
+        goto check_status;
+      }
       if (now > qpc && now - qpc < 200000) {
         played += (now - qpc) * audio_output_stream_rate(audio) / 10000000;
       }
@@ -993,13 +1228,27 @@ struct audio_clock audio_output_clock(struct audio_output* audio) {
     }
     current.have_timestamp = true;
     current.timestamp_ns = frames_at(audio->origin_pts, played);
-    if (audio->last_clock.have_timestamp && current.timestamp_ns < audio->last_clock.timestamp_ns)
-      current.timestamp_ns = audio->last_clock.timestamp_ns;
+    // The old clock may have extrapolated past its last confirmed sample.
+    // Resume PCM there, but do not wind the displayed timeline back when
+    // AUDIO_WAITING ends. Leave raw sample timestamps intact for diagnostics.
+    if (audio->have_clock_floor && current.timestamp_ns < audio->clock_floor)
+      current.timestamp_ns = audio->clock_floor;
+    audio->clock_floor = current.timestamp_ns;
+    audio->have_clock_floor = true;
+  } else if (current.state == AUDIO_WAITING && audio->have_clock_floor) {
+    // The endpoint can disappear after a picture is selected but before it
+    // is painted. Keep the display position at the last confirmed sample
+    // (or a projection already used), without publishing a fresh QPC pair.
+    int64_t confirmed = frames_at(audio->origin_pts, played);
+    if (confirmed > audio->clock_floor) audio->clock_floor = confirmed;
+    current.timestamp_ns = audio->clock_floor;
+    current.held_timestamp = true;
   }
 check_status:
   if (!active(audio) || (current.state == AUDIO_WAITING && load(&audio->source_done) &&
                          !load(&audio->write_pos))) {
     current.state = AUDIO_SILENT;
+    current.held_timestamp = false;
     current.message = InterlockedCompareExchangePointer(&audio->failure, NULL, NULL);
   }
   audio->last_clock = current;
@@ -1057,3 +1306,27 @@ void audio_output_release(struct audio_output* audio) {
 }
 
 #include "audio-preview.inc"
+
+static void follow_default(struct audio_route* route, struct audio_output* out) {
+  if (!out) return;
+  LONG poll = load(&route->poll);
+  if (out->observed_poll == poll) return;
+  LONG previous = out->observed_poll;
+  out->observed_poll = poll;
+  // A new stream just queried the default. Do not compare it with a
+  // snapshot that may predate its creation.
+  if (!previous) return;
+  AcquireSRWLockShared(&route->lock);
+  AcquireSRWLockShared(&out->endpoint_lock);
+  if (audio_route_state(route) == AUDIO_ROUTE_OPEN && route->identity && out->endpoint_id &&
+      wcscmp(route->identity, out->endpoint_id) &&
+      !InterlockedExchange(&out->switch_endpoint, 1)) SetEvent(out->control);
+  ReleaseSRWLockShared(&out->endpoint_lock);
+  ReleaseSRWLockShared(&route->lock);
+}
+
+void audio_route_follow(struct audio_route* route, struct audio_output* audio, struct audio_preview* preview) {
+  if (!route) return;
+  follow_default(route, audio);
+  if (preview) follow_default(route, &preview->output);
+}

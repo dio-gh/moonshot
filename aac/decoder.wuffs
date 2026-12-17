@@ -174,6 +174,8 @@ pub func decoder.configure!(src: roslice base.u8) base.status {
     var slots : base.u32
 
     this.configured_rate = 0
+    this.pair.left.scan_only = false
+    this.pair.right.scan_only = false
     status = this.config.decode!(src: args.src)
     if not status.is_ok() {
         return status
@@ -334,6 +336,47 @@ pub func decoder.configure!(src: roslice base.u8) base.status {
     }
     this.configured_rate = rate
     return ok
+}
+
+// State immediately before the next access unit. A host that has already
+// traversed that unit in this stream can restore the same PNS sequence on
+// a seek. The normal MDCT overlap preroll is still required.
+pub func decoder.pns_state() base.u32 {
+    return this.noise_state
+}
+
+pub func decoder.restore_pns_state!(state: base.u32) {
+    this.noise_state = args.state
+}
+
+// Only independent LC transforms have a finite restart horizon. Coupling,
+// LTP and the SBR/PS banks carry history beyond the last ordinary window.
+pub func decoder.can_scan_lc() base.u32 {
+    if (this.configured_rate > 0) and (not this.ltp_mode) and
+            (this.cce_slots == 0) and (this.sbr_mode <> 1) {
+        return 1
+    }
+    return 0
+}
+
+// Parse a whole raw_data_block as usual but advance only the noise
+// generator. The caller must synthesize the last two complete access
+// units before requesting PCM. An incomplete channel set has to be
+// synthesized too, as absent channels retain their previous overlap.
+pub func decoder.scan_lc!(enabled: base.bool) {
+    this.pair.left.scan_only = args.enabled and (this.can_scan_lc() <> 0) and (this.sbr_mode == 0)
+    this.pair.right.scan_only = this.pair.left.scan_only
+}
+
+pub func decoder.all_channels_present() base.u32 {
+    var i : base.u32
+    while (i < this.channel_count) and (i < 64) {
+        if this.channel_present[i] == 0 {
+            return 0
+        }
+        i += 1
+    }
+    return 1
 }
 
 // Enable SBR (HE-AAC v1) parsing before configure: explicitly signaled SBR
@@ -859,6 +902,9 @@ pri func decoder.decode_block!(src: roslice base.u8, pcm: slice base.u8, start_b
     this.sbr_core_mode = this.sbr_output and (this.sbr_mode == 1)
     this.sbr_frame_samples = this.frame_length
 
+    if this.pair.left.scan_only {
+        return ok
+    }
     // Coupling channels: TNS, then synthesis of independently switched ones.
     i = 0
     while i < 4 {
@@ -895,6 +941,9 @@ pri func decoder.store_channel!(channel: base.u32, element: base.u32, tag: base.
     c = args.channel & 63
     base_line = c * 1024
     this.channel_present[c] = 1
+    if this.pair.left.scan_only {
+        return nothing
+    }
     this.channel_element[c] = (args.element & 3) as base.u8
     this.channel_tag[c] = (args.tag & 15) as base.u8
     this.channel_side[c] = (args.side & 1) as base.u8

@@ -73,15 +73,19 @@ double vp9_next_refresh(struct vp9_display_rate rate, double now, double last_sy
 }
 
 bool vp9_refresh_slot_available(struct vp9_display_rate rate, struct vp9_refresh_slot used,
-                                double time, uint32_t refresh, uint32_t submitted, uint32_t shown) {
+                                double time, uint32_t refresh, uint32_t submitted, uint32_t shown,
+                                bool composed) {
   if (refresh != used.refresh) return true;
   // Some DXGI reports advance SyncRefreshCount by one over two vblanks.
   // A prediction made before the report can then have the same count
   // as the next vblank. Waiting for the count to advance misses another
-  // refresh, which can repeat the undercount. Reuse that count only once
-  // the new submission has actually been shown and the time belongs to
-  // a later slot. Half a period separates two neighboring vblank times.
-  return submitted && submitted != used.prior_present && submitted == shown &&
+  // refresh, which can repeat the undercount. Require evidence that the
+  // pipeline advanced and a later physical slot is available. On a
+  // confirmed one-deep chain the last flip is still queued when its
+  // predecessor appears. Only that exact pair can stand in for it.
+  bool advanced = submitted == shown ||
+      (composed && shown && shown == used.prior_present && submitted - shown == 1);
+  return submitted && submitted != used.prior_present && advanced &&
          rate.rational && rate.numerator && rate.denominator &&
          (time - used.time) * rate.numerator > 0.5 * rate.denominator;
 }
@@ -100,6 +104,34 @@ bool vp9_sparse_reports(uint32_t previous_present, uint32_t present,
   uint32_t pictures = present - previous_present, slots = refresh - previous_refresh;
   return previous_present && present && pictures > max_queued && pictures <= INT32_MAX &&
          slots > max_queued && slots <= INT32_MAX;
+}
+
+bool vp9_stable_pipeline(int32_t unreported, uint32_t queued, uint32_t depth, uint32_t learned) {
+  // On the first refresh after a report the outstanding IDs still
+  // include the flip due at that refresh. If a ready renderer and two
+  // independent depth measurements agree, a single unreported flip
+  // adds no new information. A larger backlog needs fresh feedback.
+  return unreported == 1 && depth == learned && queued && queued - 1 <= depth;
+}
+
+unsigned vp9_preroll_lead(struct vp9_display_rate rate, int32_t count,
+                          double previous, double latest) {
+  // At a continuous flip cadence each submission after the reported
+  // present occupies the following refresh. Compare the last two returns
+  // to the next physical slot after each. Require agreement. An anchor
+  // before the submissions (sparse) or after them (dense) works alike.
+  if (!rate.numerator || !rate.denominator || previous >= latest) return 0;
+  double hz = (double)rate.numerator / rate.denominator;
+  double lead = count - floor(latest * hz) - 1;
+  return (lead == 1 || lead == 2) && lead == count - floor(previous * hz) - 2 ?
+      (unsigned)lead : 0;
+}
+
+bool vp9_preroll_complete(bool primed, bool can_present, double elapsed) {
+  // The final pre-roll copy can still be queued. Start the media clock
+  // with a slot for the next picture. Keep the existing timeout for a
+  // stalled display so it cannot hold audio indefinitely.
+  return (primed && can_present) || elapsed >= 0.5;
 }
 
 unsigned vp9_fractional_cadence(const struct video_index* index,

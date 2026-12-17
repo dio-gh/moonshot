@@ -576,10 +576,15 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   if (skip_before_ns != INT64_MIN && skip_before_ns > 0) {
     uint64_t sample = (uint64_t)(skip_before_ns / NS) * format->rate +
                       (uint64_t)(skip_before_ns % NS) * format->rate / (uint64_t)NS;
-    uint64_t preroll = aac_pcm_seek_preroll(format);
+    uint64_t preroll = AAC_PCM_SEEK_PREROLL_SAMPLES;
     skip_end = sample > preroll ? sample - preroll : 0;
   }
   const uint32_t frame = format->frame;
+  if (!format->sbr_mode && wuffs_aac__decoder__can_scan_lc(decoder.decoder)) {
+    decoder.token = aac_history_track(s->file, s->loas ? AAC_HISTORY_LOAS : AAC_HISTORY_ADTS, 0);
+  } else {
+    skip_end = 0;  // SBR, PS, LTP and coupling require continuous synthesis.
+  }
   if (skip_end <= AAC_PCM_SEEK_PREFIX_UNITS * frame) skip_end = 0;
   // A seek never skips the stream's last frame, which carries the end
   // (MP4 presents its last unit likewise), nor the warm-up frames before it,
@@ -608,28 +613,10 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
     bool last = counts && counted + 1 == frames;
     // The warm-up frames before the last are never skipped either, so that
     // a seek near or past the end still decodes the last frame exactly.
-    bool near_end = counts && counted + 1 + aac_pcm_seek_warmup(format) >= frames;
+    bool near_end = counts && counted + 1 + AAC_PCM_SEEK_WARMUP_UNITS >= frames;
     counted += counts;
-    // Units before the seek are skipped without decoding, counted by their
-    // headers. The first decoded frame carries the track origin.
-    if (!first && !near_end && position + frame <= skip_end) {
-      if (counts) {
-        out.active = false;
-        skipped = true;
-        position += frame;
-      }
-      continue;
-    }
-    if (skipped) {
-      skipped = false;
-      status = aac_pcm_open(&decoder, format, t.config, t.config_size);
-      if (status.repr) {
-        *detail = status.repr;
-        goto done;
-      }
-      warmup = aac_pcm_seek_warmup(format);
-      out.restarted = true;
-    }
+    decoder.key = s->pos;
+    decoder.scan = !first && !near_end && position + frame <= skip_end;
     status = unit_decode(s, &t, &decoder, &u);
     if (status.repr) {
       if (aac_pcm_unsupported(status)) {
@@ -638,11 +625,22 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
       }
       continue;  // FFmpeg loses the frame, or it has none.
     }
+    if (decoder.scan) {
+      out.active = false;
+      skipped = true;
+      position += frame;
+      continue;
+    }
+    if (skipped) {
+      skipped = false;
+      warmup = AAC_PCM_SEEK_WARMUP_UNITS;
+      out.restarted = true;
+    }
     // A warm-up frame is presented only when it is the last one; the last
     // warm-up frame is the resampler's history for the first presented one.
     bool present = true, history = false;
     if (warmup) {
-      if (warmup > 1 || !aac_pcm_sbr_waiting(&decoder, format)) --warmup;
+      --warmup;
       history = !warmup && aac_pcm_resampling(&out);
       present = last;
     }

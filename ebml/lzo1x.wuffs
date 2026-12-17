@@ -2,216 +2,200 @@
 // Follows FFmpeg's LZO1X decompressor (libavutil/lzo.c).
 // FFmpeg is copyright the FFmpeg developers and licensed under the GNU
 // LGPL 2.1 or later; see THIRD_PARTY_NOTICES.txt.
-// LZO1X decompression for Matroska's ContentCompAlgo 2 (RFC 9559 section
-// 5.1.4.1.31.8), one frame at a time, as FFmpeg's av_lzo1x_decode
-// (libavutil/lzo.c) reads it for matroska_decode_buffer:
+// Matroska ContentCompAlgo 2, original LZO1X byte format (RFC 9559
+// section 5.1.4.1.31.6 and its [LZO] reference). See lzo1x-design.md.
 //
-//  - The stream ends at the end-of-stream instruction, a 0x11 opcode with a
-//    zero distance. Input after it is ignored.
-//  - An opcode below 16 after a first literal run (an initial byte above
-//    17) is an error, as in FFmpeg.
-//  - A match that reaches back before the frame's first byte is an error.
-//  - FFmpeg reads opcodes and match distances without checking the input
-//    end (INBUF_PADDED), from the zero bytes of AV_INPUT_BUFFER_PADDING_SIZE
-//    that follow a packet, and this decoder reads zero bytes there too. A
-//    stream that lacks the last bytes of its end-of-stream instruction can
-//    therefore end. Lengths and literals that run out of input are an error,
-//    as is any read past the end that the stream does not end in, as there.
-//
-// Matches copy from the bytes already written to dst: dst must hold the
-// whole output so far, from its first byte, across every call.
+// Historical attribution retained for review: the previous implementation
+// followed FFmpeg's av_lzo1x_decode (libavutil/lzo.c), as used by
+// matroska_decode_buffer. The current parser is based on the wire format.
 
 pub status "#bad back-reference"
 pub status "#bad instruction"
 pub status "#bad length"
 pub status "#truncated input"
+pub status "#trailing input"
 
-// The farthest a match reaches back: 0x4000 + 0x3FFF bytes.
 pub const DECODER_DST_HISTORY_RETAIN_LENGTH_MAX_INCL_WORST_CASE : base.u64 = 0xBFFF
 
 pub struct decoder?(
-        // The result of read_length.
-        length : base.u32,
-        // The result of read_padded, and how many bytes it read past the
-        // end of the input.
-        padded : base.u8,
-        past   : base.u32,
+        strict           : base.bool,
+        pending_end      : base.bool,
+        extended_count   : base.u32,
 )
 
+// Set before decoding. Strict mode requires the canonical three-byte
+// terminator at the exact end of a closed input. The player normally
+// accepts a shortened terminator and ignores bytes after a complete one.
+pub func decoder.set_strict!(enabled: base.bool) {
+    this.strict = args.enabled
+}
+
+// Supply one frame per initialized decoder. Retain up to 49151 bytes
+// of its preceding output when resuming after either suspension.
 pub func decoder.transform_io?(dst: base.io_writer, src: base.io_reader) {
     var status : base.status
 
     while true {
-        status =? this.do_transform_io?(dst: args.dst, src: args.src)
+        status =? this.stream?(src: args.src, dst: args.dst)
         if (status == base."$short read") and args.src.is_closed() {
+            if this.pending_end and (not this.strict) {
+                return ok
+            }
             return "#truncated input"
         }
         yield? status
     }
 }
 
-pri func decoder.do_transform_io?(dst: base.io_writer, src: base.io_reader) {
-    var x     : base.u32
-    var state : base.u32
-    var count : base.u32
-    var back  : base.u32
+// A zero size field extends the maximum inline length. Each continuation
+// contributes 255. The terminating octet supplies a further 1..255.
+pri func decoder.extend?(src: base.io_reader, start: base.u32[..= 33]) {
+    var total : base.u64
+    var octet : base.u64[..= 255]
 
-    this.past = 0
-    this.read_padded?(src: args.src)
-    x = this.padded as base.u32
-    if x > 17 {
-        this.copy_literals?(dst: args.dst, src: args.src, n: x - 17)
-        this.read_padded?(src: args.src)
-        x = this.padded as base.u32
-        if x < 16 {
-            return "#bad instruction"
+    total = args.start as base.u64
+    while true {
+        octet = args.src.read_u8_as_u64?()
+        if octet == 0 {
+            total ~mod+= 255
+        } else {
+            total ~mod+= octet
+        }
+        if total > 0xFFFF_FFFF {
+            return "#bad length"
+        }
+        if octet <> 0 {
+            this.extended_count = total as base.u32
+            return ok
         }
     }
-    if this.past > 0 {
-        return "#truncated input"
-    }
+}
 
+// An instruction emits a history span followed by an inline span. Either
+// span can be empty. Only the inline count changes the next tag's meaning.
+pri func decoder.stream?(src: base.io_reader, dst: base.io_writer) {
+    var initial    : base.bool
+    var tag        : base.u32[..= 255]
+    var lo         : base.u32[..= 255]
+    var hi         : base.u32[..= 255]
+    var field      : base.u32
+    var distance   : base.u32
+    var history    : base.u32
+    var literals   : base.u32
+    var previous   : base.u32
+    var available  : base.u32
+    var copied     : base.u32
+
+    initial = true
+    this.pending_end = false
     while true {
-        if x > 15 {
-            if x > 63 {
-                // M2: 3 to 8 bytes from up to 0x800 back.
-                count = (x >> 5) ~mod- 1
-                this.read_padded?(src: args.src)
-                back = ((this.padded as base.u32) << 3) + ((x >> 2) & 7) + 1
-            } else if x > 31 {
-                // M3: from up to 0x4000 back.
-                this.read_length?(src: args.src, x: x, mask: 31)
-                count = this.length
-                this.read_padded?(src: args.src)
-                x = this.padded as base.u32
-                this.read_padded?(src: args.src)
-                back = ((this.padded as base.u32) << 6) + (x >> 2) + 1
+        tag = args.src.read_u8_as_u32?()
+        history = 0
+        if initial and (tag > 17) {
+            literals = tag - 17
+        } else if (tag < 16) and (previous == 0) {
+            if tag == 0 {
+                this.extend?(src: args.src, start: 18)
+                literals = this.extended_count
             } else {
-                // M4: from 0x4000 to 0xBFFF back, or the end of the stream.
-                this.read_length?(src: args.src, x: x, mask: 7)
-                count = this.length
-                back = 0x4000 + ((x & 8) << 11)
-                this.read_padded?(src: args.src)
-                x = this.padded as base.u32
-                this.read_padded?(src: args.src)
-                back = (back ~mod+ ((this.padded as base.u32) << 6)) ~mod+ (x >> 2)
-                if back == 0x4000 {
-                    if count <> 1 {
-                        return "#bad instruction"
-                    }
-                    return ok
+                literals = tag + 3
+            }
+        } else if (tag < 16) or (tag >= 64) {
+            // Short forms split the offset across the tag and one octet.
+            hi = args.src.read_u8_as_u32?()
+            literals = tag & 3
+            if tag < 16 {
+                distance = (hi * 4) + (tag >> 2) + 1
+                history = 2
+                if previous >= 4 {
+                    distance += 2048
+                    history = 3
+                }
+            } else {
+                distance = (hi * 8) + ((tag >> 2) & 7) + 1
+                history = (tag >> 5) + 1
+            }
+        } else {
+            // Wide forms use a 14-bit offset and a two-bit literal count.
+            if tag < 32 {
+                history = (tag & 7) + 2
+                if history == 2 {
+                    this.extend?(src: args.src, start: 9)
+                    history = this.extended_count
+                }
+            } else {
+                history = (tag & 31) + 2
+                if history == 2 {
+                    this.extend?(src: args.src, start: 33)
+                    history = this.extended_count
                 }
             }
-        } else if state == 0 {
-            // A literal run of 4 or more bytes, then an M2 or longer match,
-            // or a 3-byte match from 0x801 to 0xC00 back.
-            this.read_length?(src: args.src, x: x, mask: 15)
-            count = this.length
-            this.copy_literals?(dst: args.dst, src: args.src, n: count ~sat+ 3)
-            this.read_padded?(src: args.src)
-            x = this.padded as base.u32
-            if x > 15 {
-                continue
+            // Only a possible end marker can finish at a short frame
+            // boundary. The low two bits are ignored in compatibility
+            // mode. Never peek into the next frame of a lace.
+            this.pending_end = tag == 17
+            lo = args.src.read_u8_as_u32?()
+            this.pending_end = this.pending_end and (lo < 4)
+            hi = args.src.read_u8_as_u32?()
+            this.pending_end = false
+            literals = lo & 3
+            field = (hi * 64) + (lo >> 2)
+            if tag >= 32 {
+                distance = field + 1
+            } else if (field == 0) and ((tag & 8) == 0) {
+                if tag <> 17 {
+                    return "#bad instruction"
+                }
+                if this.strict {
+                    if literals <> 0 {
+                        return "#bad instruction"
+                    }
+                    while (args.src.length() == 0) and (not args.src.is_closed()) {
+                        yield? base."$short read"
+                    }
+                    if args.src.length() <> 0 {
+                        return "#trailing input"
+                    }
+                }
+                return ok
+            } else {
+                distance = 16384 + ((tag & 8) * 2048) + field
             }
-            count = 1
-            this.read_padded?(src: args.src)
-            back = 0x801 + ((this.padded as base.u32) << 2) + (x >> 2)
-        } else {
-            // M1 after 1 to 3 literals: 2 bytes from up to 0x400 back.
-            count = 0
-            this.read_padded?(src: args.src)
-            back = ((this.padded as base.u32) << 2) + (x >> 2) + 1
         }
-        this.copy_match?(dst: args.dst, n: count ~sat+ 2, distance: back)
-        // The low two bits of a match's last byte count the literals after
-        // it, and the next opcode below 16 depends on them.
-        state = x & 3
-        this.copy_literals?(dst: args.dst, src: args.src, n: state)
-        this.read_padded?(src: args.src)
-        x = this.padded as base.u32
-    }
-}
+        initial = false
+        previous = literals
 
-// Sets this.padded to the next input byte, as FFmpeg's GETB reads it: past
-// the end of the input, a zero byte of its padding.
-pri func decoder.read_padded?(src: base.io_reader) {
-    var c8 : base.u8
-
-    while args.src.length() == 0 {
-        if args.src.is_closed() {
-            this.past ~sat+= 1
-            this.padded = 0
-            return ok
+        // Track the frame's own history independently of the destination
+        // buffer. Bytes written before the frame cannot satisfy a match.
+        if history > 0 {
+            if (distance == 0) or (distance > available) {
+                return "#bad back-reference"
+            }
+            available ~sat+= history
+            while true {
+                if (distance as base.u64) > args.dst.history_length() {
+                    return "#bad back-reference"
+                }
+                copied = args.dst.limited_copy_u32_from_history!(up_to: history, distance: distance)
+                if history <= copied {
+                    break
+                }
+                history -= copied
+                yield? base."$short write"
+            }
         }
-        yield? base."$short read"
-    }
-    c8 = args.src.read_u8?()
-    this.padded = c8
-}
-
-// Sets this.length to a match or literal-run length: the low bits of x, or,
-// when they are zero, mask plus 255 per zero byte plus the nonzero byte that
-// ends them, as FFmpeg's get_len reads it.
-pri func decoder.read_length?(src: base.io_reader, x: base.u32, mask: base.u32) {
-    var c8    : base.u8
-    var count : base.u32
-
-    count = args.x & args.mask
-    if count == 0 {
-        while true {
-            c8 = args.src.read_u8?()
-            if c8 <> 0 {
+        available ~sat+= literals
+        while literals > 0 {
+            copied = args.dst.limited_copy_u32_from_reader!(up_to: literals, r: args.src)
+            if literals <= copied {
                 break
             }
-            // FFmpeg's limit: INT_MAX - 1000.
-            if count >= 0x7FFF_FC17 {
-                return "#bad length"
+            literals -= copied
+            if args.src.length() == 0 {
+                yield? base."$short read"
+            } else {
+                yield? base."$short write"
             }
-            count = count ~sat+ 255
         }
-        count = (count ~sat+ args.mask) ~sat+ (c8 as base.u32)
-    }
-    this.length = count
-}
-
-pri func decoder.copy_literals?(dst: base.io_writer, src: base.io_reader, n: base.u32) {
-    var remaining : base.u32
-    var n_copied  : base.u32
-
-    // FFmpeg's copy fails once a padded read has passed the input end, even
-    // for no bytes.
-    if this.past > 0 {
-        return "#truncated input"
-    }
-    remaining = args.n
-    while remaining > 0 {
-        n_copied = args.dst.limited_copy_u32_from_reader!(up_to: remaining, r: args.src)
-        if remaining <= n_copied {
-            return ok
-        }
-        remaining -= n_copied
-        if args.src.length() == 0 {
-            yield? base."$short read"
-        } else {
-            yield? base."$short write"
-        }
-    }
-}
-
-pri func decoder.copy_match?(dst: base.io_writer, n: base.u32, distance: base.u32) {
-    var remaining : base.u32
-    var n_copied  : base.u32
-
-    remaining = args.n
-    while true {
-        if (args.distance as base.u64) > args.dst.history_length() {
-            return "#bad back-reference"
-        }
-        n_copied = args.dst.limited_copy_u32_from_history!(up_to: remaining, distance: args.distance)
-        if remaining <= n_copied {
-            return ok
-        }
-        remaining -= n_copied
-        yield? base."$short write"
     }
 }

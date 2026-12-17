@@ -25,6 +25,25 @@ static inline bool vp9_loop_presentation(int64_t pts, uint64_t cycle,
   return true;
 }
 
+// Find the pass containing a future audio handoff, even if the device needs
+// several whole loops to get ready. Invert the cumulative rounding above:
+// floor(sample * 1e9 / 48000) <= elapsed exactly when
+// sample * 1e9 < (elapsed + 1) * 48000. Split seconds before multiplying.
+static inline bool vp9_loop_locate(int64_t first, int64_t target, uint64_t frames_per_cycle,
+    uint64_t ns_per_cycle, uint64_t* cycle, int64_t* offset) {
+  if (target < first) return false;
+  uint64_t elapsed = (uint64_t)target - (uint64_t)first;
+  if (frames_per_cycle) {
+    uint64_t samples = (elapsed / 1000000000) * 48000 +
+        (((elapsed % 1000000000) + 1) * 48000 - 1) / 1000000000;
+    *cycle = samples / frames_per_cycle;
+  } else {
+    if (!ns_per_cycle) return false;
+    *cycle = elapsed / ns_per_cycle;
+  }
+  return vp9_loop_presentation(0, *cycle, frames_per_cycle, ns_per_cycle, offset);
+}
+
 // Map a file-local picture boundary onto the positive transport clock used by
 // a directional run. Cycle zero can start anywhere in the file.
 static inline bool vp9_directional_due(int64_t first, int64_t end, int64_t cursor,

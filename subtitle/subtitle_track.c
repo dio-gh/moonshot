@@ -34,12 +34,32 @@ struct pgs_state {
 
 struct state {
   struct pgs_state pgs;
+  struct sub_storage_budget* storage;
   wuffs_subtitle__ass_script* ass;  // Matroska header and blocks, track-owned.
   int64_t arrivals;
   bool sorted;
 };
 
 static struct state* state_of(struct sub_track* t) { return (struct state*)t->state; }
+
+static bool charge(struct sub_track* t, size_t bytes) {
+  struct sub_storage_budget* s = state_of(t)->storage;
+  if (!s) return true;
+  if (s->exhausted || bytes > s->remaining) {
+    s->exhausted = true;
+    return false;
+  }
+  s->remaining -= bytes;
+  return true;
+}
+
+bool sub_track_bind_storage(struct sub_track* t, struct sub_storage_budget* storage) {
+  if (!t || !storage || !t->state || t->event_count || t->event_capacity ||
+      state_of(t)->storage || state_of(t)->arrivals) return false;
+  state_of(t)->storage = storage;
+  return charge(t, sizeof *t + sizeof(struct state) + t->style_count * sizeof *t->styles +
+                   (state_of(t)->ass ? sizeof__wuffs_subtitle__ass_script() : 0));
+}
 
 // ---------------- small text helpers (bounded, never NUL-dependent)
 
@@ -208,7 +228,7 @@ static struct span sub_span(struct span text, uint64_t a, uint64_t b) {
 static void add_parsed_style(struct sub_track* t, wuffs_subtitle__ass_script* S, struct span text) {
   struct sub_style s = default_style();
   const bool v4plus = !wuffs_subtitle__ass_script__style_legacy(S);
-  for (uint32_t k = 0; k <= WUFFS_SUBTITLE__STYLE_MARGIN_V; ++k) {
+  for (uint32_t k = 0; k <= WUFFS_SUBTITLE__STYLE_ENCODING; ++k) {
     if (!wuffs_subtitle__ass_script__style_has(S, k)) continue;
     struct span v = sub_span(text, wuffs_subtitle__ass_script__style_start(S, k), wuffs_subtitle__ass_script__style_end(S, k));
     const double num = fixed_number(wuffs_subtitle__ass_script__style_magnitude(S, k),
@@ -237,6 +257,7 @@ static void add_parsed_style(struct sub_track* t, wuffs_subtitle__ass_script* S,
       case WUFFS_SUBTITLE__STYLE_MARGIN_L: s.margin_l = to_int(num); break;
       case WUFFS_SUBTITLE__STYLE_MARGIN_R: s.margin_r = to_int(num); break;
       case WUFFS_SUBTITLE__STYLE_MARGIN_V: s.margin_v = to_int(num); break;
+      case WUFFS_SUBTITLE__STYLE_ENCODING: s.bidi_auto = num == -1; break;
     }
   }
   if (s.alignment < 1 || s.alignment > 9) s.alignment = 2;
@@ -332,7 +353,8 @@ struct builder {
   size_t text_len, text_cap;
   size_t run_start;         // text offset where the current run starts
   struct sub_run* runs;
-  uint32_t run_count;
+  uint32_t run_count, run_cap;
+  bool truncated;
   int drawing;              // \p level: text is a drawing while > 0
   double now_ms;            // time (from start) that \t and karaoke resolve at
   double duration_ms;
@@ -364,10 +386,11 @@ static void run_from_style(struct sub_run* r, const struct sub_style* s) {
 }
 
 static void push_run(struct builder* b, int kind) {
-  if (b->run_count >= MAX_RUNS) return;
+  if (b->run_count >= MAX_RUNS) { b->truncated = true; return; }
   struct sub_run* grown = realloc(b->runs, (b->run_count + 1) * sizeof *grown);
-  if (!grown) return;
+  if (!grown) { b->truncated = true; return; }
   b->runs = grown;
+  b->run_cap = b->run_count + 1;
   struct sub_run r = b->cur;
   r.kind = kind;
   if (b->k_type != K_NONE) {
@@ -396,10 +419,10 @@ static void flush_text(struct builder* b) {
 static void put_char(struct builder* b, uint32_t cp) {
   if (b->drawing > 0) return;
   if (b->text_len + 2 >= b->text_cap) {
-    if (b->text_cap >= MAX_EVENT_TEXT) return;
+    if (b->text_cap >= MAX_EVENT_TEXT) { b->truncated = true; return; }
     size_t cap = b->text_cap ? b->text_cap * 2 : 128;
     wchar_t* grown = realloc(b->text, cap * sizeof *grown);
-    if (!grown) return;
+    if (!grown) { b->truncated = true; return; }
     b->text = grown;
     b->text_cap = cap;
   }
@@ -440,11 +463,11 @@ static size_t paren_args(struct span s, double* nums, size_t max, struct span* r
 // ---- Drawings (\p and vector \clip): commands lexed by drawing_token!.
 
 static bool push_op(struct builder* b, int op, double x, double y) {
-  if (b->path_count >= MAX_PATH_OPS) return false;
+  if (b->path_count >= MAX_PATH_OPS) { b->truncated = true; return false; }
   if (b->path_count == b->path_cap) {
     uint32_t cap = b->path_cap ? b->path_cap * 2 : 64;
     struct sub_path_op* grown = realloc(b->paths, cap * sizeof *grown);
-    if (!grown) return false;
+    if (!grown) { b->truncated = true; return false; }
     b->paths = grown;
     b->path_cap = cap;
   }
@@ -551,7 +574,8 @@ static void push_drawing(struct builder* b, struct span s) {
   flush_text(b);
   uint32_t first = b->path_count;
   uint32_t n = parse_drawing(b, s);
-  if (!n || b->run_count >= MAX_RUNS) return;
+  if (!n) return;
+  if (b->run_count >= MAX_RUNS) { b->truncated = true; return; }
   b->cur.path_first = first;
   b->cur.path_count = n;
   b->cur.drawing_scale = (float)ldexp(1.0, 1 - (b->drawing > 30 ? 30 : b->drawing));
@@ -600,13 +624,6 @@ static void alpha_tag(struct builder* b, int which, struct span v, double k) {
   b->cur.colors[which] = lerp_color(b->cur.colors[which], a << 24, k, 0xFF000000u);
 }
 
-static bool tag_is(struct span t, const char* name, struct span* arg) {
-  size_t n = strlen(name);
-  if (t.n < n || memcmp(t.p, name, n)) return false;
-  *arg = (struct span){t.p + n, t.n - n};
-  return true;
-}
-
 // A numeric tag: the argument, or (no argument, outside \t) the style value.
 static bool num_arg(struct span a, double k, double style_value, double* out) {
   if (a.n) { size_t used; double v = span_number(a, &used); if (!used) return false; *out = v; return true; }
@@ -621,54 +638,64 @@ static void apply_tags(struct builder* b, struct span list, bool* positioned, do
 // [0, 1]: inside \t, animatable tags move the fraction k towards their
 // value and the others are ignored (as libass).
 static void apply_tag(struct builder* b, struct span t, bool* positioned, double k) {
-  struct span a, raw[8];
+  struct span raw[8];
   double nums[8], v;
   const bool anim = k >= 0;
   t = trim(t);
   if (!t.n) return;
   if (!anim) flush_text(b);
-  // Longest names first where prefixes overlap.
-  if (tag_is(t, "xbord", &a)) { if (num_arg(a, k, b->base->outline, &v)) setf(&b->cur.outline_x, v < 0 ? 0 : v, k); }
-  else if (tag_is(t, "ybord", &a)) { if (num_arg(a, k, b->base->outline, &v)) setf(&b->cur.outline_y, v < 0 ? 0 : v, k); }
-  else if (tag_is(t, "bord", &a)) { if (num_arg(a, k, b->base->outline, &v)) { v = v < 0 ? 0 : v; setf(&b->cur.outline_x, v, k); setf(&b->cur.outline_y, v, k); } }
-  else if (tag_is(t, "xshad", &a)) { if (num_arg(a, k, b->base->shadow, &v)) setf(&b->cur.shadow_x, v, k); }
-  else if (tag_is(t, "yshad", &a)) { if (num_arg(a, k, b->base->shadow, &v)) setf(&b->cur.shadow_y, v, k); }
-  else if (tag_is(t, "shad", &a)) { if (num_arg(a, k, b->base->shadow, &v)) { v = v < 0 ? 0 : v; setf(&b->cur.shadow_x, v, k); setf(&b->cur.shadow_y, v, k); } }
-  else if (tag_is(t, "fscx", &a)) { if (num_arg(a, k, b->base->scale_x, &v)) setf(&b->cur.scale_x, v < 0 ? 0 : v, k); }
-  else if (tag_is(t, "fscy", &a)) { if (num_arg(a, k, b->base->scale_y, &v)) setf(&b->cur.scale_y, v < 0 ? 0 : v, k); }
-  else if (tag_is(t, "fsc", &a)) { if (!anim && !a.n) { b->cur.scale_x = b->base->scale_x; b->cur.scale_y = b->base->scale_y; } }
-  else if (tag_is(t, "fsp", &a)) { if (num_arg(a, k, b->base->spacing, &v)) setf(&b->cur.spacing, v, k); }
-  else if (tag_is(t, "frx", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.frx, v, k); }
-  else if (tag_is(t, "fry", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fry, v, k); }
-  else if (tag_is(t, "frz", &a) || tag_is(t, "fr", &a)) { if (num_arg(a, k, b->base->angle, &v)) setf(&b->cur.frz, v, k); }
-  else if (tag_is(t, "fax", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fax, v, k); }
-  else if (tag_is(t, "fay", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fay, v, k); }
-  else if (tag_is(t, "fs", &a)) {
+  wuffs_subtitle__text_lexer* L = lexer();
+  if (!L) return;
+  uint32_t tag = wuffs_subtitle__text_lexer__override_tag(L, slice_of(t));
+  size_t size = wuffs_subtitle__text_lexer__override_size(L);
+  uint32_t component = wuffs_subtitle__text_lexer__override_component(L);
+  if (!size || size > t.n || component >= 4) return;
+  struct span a = {t.p + size, t.n - size};
+  if (tag == WUFFS_SUBTITLE__TAG_XBORD) { if (num_arg(a, k, b->base->outline, &v)) setf(&b->cur.outline_x, v < 0 ? 0 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_YBORD) { if (num_arg(a, k, b->base->outline, &v)) setf(&b->cur.outline_y, v < 0 ? 0 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_BORD) { if (num_arg(a, k, b->base->outline, &v)) { v = v < 0 ? 0 : v; setf(&b->cur.outline_x, v, k); setf(&b->cur.outline_y, v, k); } }
+  else if (tag == WUFFS_SUBTITLE__TAG_XSHAD) { if (num_arg(a, k, b->base->shadow, &v)) setf(&b->cur.shadow_x, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_YSHAD) { if (num_arg(a, k, b->base->shadow, &v)) setf(&b->cur.shadow_y, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_SHAD) { if (num_arg(a, k, b->base->shadow, &v)) { v = v < 0 ? 0 : v; setf(&b->cur.shadow_x, v, k); setf(&b->cur.shadow_y, v, k); } }
+  else if (tag == WUFFS_SUBTITLE__TAG_FSCX) { if (num_arg(a, k, b->base->scale_x, &v)) setf(&b->cur.scale_x, v < 0 ? 0 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FSCY) { if (num_arg(a, k, b->base->scale_y, &v)) setf(&b->cur.scale_y, v < 0 ? 0 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FSC) { if (!anim && !a.n) { b->cur.scale_x = b->base->scale_x; b->cur.scale_y = b->base->scale_y; } }
+  else if (tag == WUFFS_SUBTITLE__TAG_FSP) { if (num_arg(a, k, b->base->spacing, &v)) setf(&b->cur.spacing, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FRX) { if (num_arg(a, k, 0, &v)) setf(&b->cur.frx, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FRY) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fry, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FRZ) { if (num_arg(a, k, b->base->angle, &v)) setf(&b->cur.frz, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FAX) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fax, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FAY) { if (num_arg(a, k, 0, &v)) setf(&b->cur.fay, v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_FS || tag == WUFFS_SUBTITLE__TAG_FS_RELATIVE) {
     if (!a.n) { if (!anim) b->cur.size = b->base->size; }
-    else if (a.p[0] == '+' || a.p[0] == '-') { if (!anim) b->cur.size *= (float)(1 + span_number(a, NULL) / 10); }
+    else if (tag == WUFFS_SUBTITLE__TAG_FS_RELATIVE) { if (!anim) b->cur.size *= (float)(1 + span_number(a, NULL) / 10); }
     else { v = span_number(a, NULL); if (v > 0) setf(&b->cur.size, v, k); }
   }
-  else if (tag_is(t, "fn", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_FN) {
     if (anim) return;
     if (a.n) set_face(trim(a), b->cur.font);
     else memcpy(b->cur.font, b->base->font, sizeof b->cur.font);
   }
-  else if (tag_is(t, "fe", &a)) { /* font encoding: Unicode text needs none */ }
-  else if (tag_is(t, "fade", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_FE) {
+    // The initial font encoding controls bidi layout, not UTF decoding.
+    if (!anim && !b->run_count && !b->text_len)
+      b->ev.bidi_auto = a.n ? span_number(a, NULL) == -1 : b->base->bidi_auto;
+  }
+  else if (tag == WUFFS_SUBTITLE__TAG_FADE) {
     if (anim) return;
     size_t n = paren_args(a, nums, 7, NULL);
     if (n == 7) { b->ev.fade_mode = SUB_FADE_COMPLEX; for (int i = 0; i < 7; ++i) b->ev.fade[i] = to_int(nums[i]); }
     else if (n == 2) { b->ev.fade_mode = SUB_FADE_SIMPLE; b->ev.fade[0] = to_int(nums[0]); b->ev.fade[1] = to_int(nums[1]); }
   }
-  else if (tag_is(t, "fad", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_FAD) {
     if (!anim && paren_args(a, nums, 2, NULL) == 2) { b->ev.fade_mode = SUB_FADE_SIMPLE; b->ev.fade[0] = to_int(nums[0]); b->ev.fade[1] = to_int(nums[1]); }
   }
-  else if (tag_is(t, "pos", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_POS) {
     if (!anim && !*positioned && paren_args(a, nums, 2, NULL) == 2) {
       b->ev.has_pos = true; b->ev.pos_x = (float)nums[0]; b->ev.pos_y = (float)nums[1]; *positioned = true;
     }
   }
-  else if (tag_is(t, "move", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_MOVE) {
     size_t n = anim ? 0 : paren_args(a, nums, 6, NULL);
     if (!*positioned && (n == 4 || n == 6)) {
       b->ev.has_pos = b->ev.has_move = true;
@@ -678,13 +705,13 @@ static void apply_tag(struct builder* b, struct span t, bool* positioned, double
       *positioned = true;
     }
   }
-  else if (tag_is(t, "org", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_ORG) {
     if (!anim && !b->org_set && paren_args(a, nums, 2, NULL) == 2) {
       b->ev.has_org = true; b->ev.org_x = (float)nums[0]; b->ev.org_y = (float)nums[1]; b->org_set = true;
     }
   }
-  else if (tag_is(t, "iclip", &a) || tag_is(t, "clip", &a)) {
-    bool inverse = t.p[0] == 'i';
+  else if (tag == WUFFS_SUBTITLE__TAG_ICLIP || tag == WUFFS_SUBTITLE__TAG_CLIP) {
+    bool inverse = tag == WUFFS_SUBTITLE__TAG_ICLIP;
     size_t n = paren_args(a, nums, 4, raw);
     if (n == 4) {
       if (anim && b->ev.clip_mode == SUB_CLIP_RECT) {
@@ -708,26 +735,27 @@ static void apply_tag(struct builder* b, struct span t, bool* positioned, double
       }
     }
   }
-  else if (tag_is(t, "blur", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.blur, v < 0 ? 0 : v > 100 ? 100 : v, k); }
-  else if (tag_is(t, "be", &a)) { if (num_arg(a, k, 0, &v)) setf(&b->cur.be, v < 0 ? 0 : v > 100 ? 100 : v, k); }
-  else if (tag_is(t, "an", &a)) { int x = to_int(span_number(a, NULL)); if (!anim && x >= 1 && x <= 9 && !b->ev.alignment) b->ev.alignment = x; }
-  else if (tag_is(t, "alpha", &a)) { for (int i = 0; i < 4; ++i) alpha_tag(b, i, a, k); }
-  else if (t.n >= 2 && t.p[0] >= '1' && t.p[0] <= '4' && t.p[1] == 'a') { alpha_tag(b, t.p[0] - '1', (struct span){t.p + 2, t.n - 2}, k); }
-  else if (t.n >= 2 && t.p[0] >= '1' && t.p[0] <= '4' && t.p[1] == 'c') { color_tag(b, t.p[0] - '1', (struct span){t.p + 2, t.n - 2}, k); }
-  else if (tag_is(t, "pbo", &a)) { if (!anim) b->cur.pbo = (float)span_number(a, NULL); }
-  else if (tag_is(t, "kf", &a) || tag_is(t, "ko", &a) || tag_is(t, "kt", &a) || tag_is(t, "k", &a) ||
-           tag_is(t, "K", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_BLUR) { if (num_arg(a, k, 0, &v)) setf(&b->cur.blur, v < 0 ? 0 : v > 100 ? 100 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_BE) { if (num_arg(a, k, 0, &v)) setf(&b->cur.be, v < 0 ? 0 : v > 100 ? 100 : v, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_AN) { int x = to_int(span_number(a, NULL)); if (!anim && x >= 1 && x <= 9 && !b->ev.alignment) b->ev.alignment = x; }
+  else if (tag == WUFFS_SUBTITLE__TAG_ALPHA) { for (int i = 0; i < 4; ++i) alpha_tag(b, i, a, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_COMPONENT_ALPHA) { alpha_tag(b, (int)component, a, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_COMPONENT_COLOR) { color_tag(b, (int)component, a, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_PBO) { if (!anim) b->cur.pbo = (float)span_number(a, NULL); }
+  else if (tag == WUFFS_SUBTITLE__TAG_KF || tag == WUFFS_SUBTITLE__TAG_KO ||
+           tag == WUFFS_SUBTITLE__TAG_KT || tag == WUFFS_SUBTITLE__TAG_K) {
     if (anim) return;
     double cs = span_number(a, NULL);
     b->animated = true;
-    if (t.p[1] == 't' && t.p[0] == 'k') { b->k_accum = cs * 10; return; }
-    b->k_type = t.p[0] == 'K' || t.p[1] == 'f' ? K_SWEEP : t.p[1] == 'o' ? K_OUTLINE : K_FILL;
+    if (tag == WUFFS_SUBTITLE__TAG_KT) { b->k_accum = cs * 10; return; }
+    b->k_type = tag == WUFFS_SUBTITLE__TAG_KF ? K_SWEEP :
+                tag == WUFFS_SUBTITLE__TAG_KO ? K_OUTLINE : K_FILL;
     b->k_start = b->k_accum;
     b->k_count++;
     b->k_dur = cs > 0 ? cs * 10 : 0;
     b->k_accum += b->k_dur;
   }
-  else if (tag_is(t, "t", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_T) {
     // \t([t1, t2,] [accel,] tags): animate from the current values.
     if (anim) return;
     size_t n = paren_args(a, nums, 8, raw);
@@ -745,15 +773,15 @@ static void apply_tag(struct builder* b, struct span t, bool* positioned, double
     if (accel > 0 && accel != 1 && f > 0 && f < 1) f = pow(f, accel);
     apply_tags(b, raw[n - 1], positioned, f);
   }
-  else if (tag_is(t, "c", &a)) { color_tag(b, 0, a, k); }
-  else if (tag_is(t, "a", &a)) { int x = to_int(span_number(a, NULL)); if (!anim && x > 0 && !b->ev.alignment) b->ev.alignment = legacy_alignment(x); }
+  else if (tag == WUFFS_SUBTITLE__TAG_C) { color_tag(b, 0, a, k); }
+  else if (tag == WUFFS_SUBTITLE__TAG_A) { int x = to_int(span_number(a, NULL)); if (!anim && x > 0 && !b->ev.alignment) b->ev.alignment = legacy_alignment(x); }
   else if (anim) { /* the rest is not animatable */ }
-  else if (tag_is(t, "b", &a)) { v = span_number(a, NULL); b->cur.bold = a.n ? (v == 1 || v >= 500) : b->base->bold; }
-  else if (tag_is(t, "i", &a)) { b->cur.italic = a.n ? span_number(a, NULL) != 0 : b->base->italic; }
-  else if (tag_is(t, "u", &a)) { b->cur.underline = a.n ? span_number(a, NULL) != 0 : b->base->underline; }
-  else if (tag_is(t, "s", &a)) { b->cur.strike = a.n ? span_number(a, NULL) != 0 : b->base->strike; }
-  else if (tag_is(t, "q", &a)) { int x = to_int(span_number(a, NULL)); if (x >= 0 && x <= 3) b->ev.wrap_style = x; }
-  else if (tag_is(t, "r", &a)) {
+  else if (tag == WUFFS_SUBTITLE__TAG_B) { v = span_number(a, NULL); b->cur.bold = a.n ? (v == 1 || v >= 500) : b->base->bold; }
+  else if (tag == WUFFS_SUBTITLE__TAG_I) { b->cur.italic = a.n ? span_number(a, NULL) != 0 : b->base->italic; }
+  else if (tag == WUFFS_SUBTITLE__TAG_U) { b->cur.underline = a.n ? span_number(a, NULL) != 0 : b->base->underline; }
+  else if (tag == WUFFS_SUBTITLE__TAG_S) { b->cur.strike = a.n ? span_number(a, NULL) != 0 : b->base->strike; }
+  else if (tag == WUFFS_SUBTITLE__TAG_Q) { int x = to_int(span_number(a, NULL)); if (x >= 0 && x <= 3) b->ev.wrap_style = x; }
+  else if (tag == WUFFS_SUBTITLE__TAG_R) {
     const struct sub_style* st = a.n ? find_style(b->track, a) : b->base;
     if (st) {
       float kf = b->cur.karaoke_fill;
@@ -761,7 +789,7 @@ static void apply_tag(struct builder* b, struct span t, bool* positioned, double
       b->cur.karaoke_fill = kf;
     }
   }
-  else if (tag_is(t, "p", &a)) { b->drawing = to_int(span_number(a, NULL)); }
+  else if (tag == WUFFS_SUBTITLE__TAG_P) { b->drawing = to_int(span_number(a, NULL)); }
   // Unknown tags: ignored.
 }
 
@@ -918,6 +946,7 @@ static bool append_event(struct sub_track* t, const struct sub_event* ev) {
   if (t->event_count >= MAX_EVENTS) return false;
   if (t->event_count == t->event_capacity) {
     uint32_t cap = t->event_capacity ? t->event_capacity * 2 : 256;
+    if (!charge(t, (cap - t->event_capacity) * sizeof *t->events)) return false;
     struct sub_event* grown = realloc(t->events, cap * sizeof *grown);
     if (!grown) return false;
     t->events = grown;
@@ -941,7 +970,11 @@ static bool finish_builder(struct builder* b) {
   bool any = false;
   for (uint32_t i = 0; i < b->run_count; ++i)
     any |= (b->runs[i].kind == SUB_RUN_TEXT && b->runs[i].length) || b->runs[i].kind == SUB_RUN_DRAWING;
-  if (!any) { free(b->runs); free(b->text); free(b->paths); return true; }
+  if (!any) {
+    free(b->runs); free(b->text); free(b->paths);
+    b->runs = NULL; b->text = NULL; b->paths = NULL;
+    return true;
+  }
   for (uint32_t i = 0; i < b->run_count; ++i) {
     size_t offset = (size_t)(uintptr_t)b->runs[i].text;
     b->runs[i].text = b->text ? b->text + offset : NULL;
@@ -964,14 +997,21 @@ static void free_built(struct builder* b) {
 // finish_builder, then add the event to the track (owned by it).
 static bool commit_builder(struct builder* b, struct span source) {
   if (!finish_builder(b)) { free_built(b); return false; }
+  if (b->truncated && state_of(b->track)->storage) { free_built(b); return false; }
   if (!b->ev.runs) return true;  // empty: dropped
+  // Charge actual capacities, including drawing storage, slack in UTF-16
+  // growth and trailing breaks trimmed from the logical run count.
+  if (!charge(b->track, b->run_cap * sizeof *b->runs + b->text_cap * sizeof *b->text +
+                         b->path_cap * sizeof *b->paths)) { free_built(b); return false; }
   // A moving event with a clip or an \org: those stay in screen (script)
   // coordinates while the text moves, so its raster depends on the time.
   if (b->ev.has_move && (b->ev.clip_mode != SUB_CLIP_NONE || b->ev.has_org)) b->animated = true;
   if (b->animated && source.n) {
+    if (!charge(b->track, source.n)) { free_built(b); return false; }
     b->ev.animated = true;
     b->ev.source = malloc(source.n);
     if (b->ev.source) { memcpy(b->ev.source, source.p, source.n); b->ev.source_len = (uint32_t)source.n; }
+    else if (state_of(b->track)->storage) { free_built(b); return false; }
     else b->ev.animated = false;
     b->ev.style_index = (int32_t)(b->base - b->track->styles);
   }
@@ -994,6 +1034,7 @@ static void builder_init(struct builder* b, struct sub_track* t, const struct su
   b->ev.margin_v = style->margin_v;
   b->ev.wrap_style = t->wrap_style;
   b->ev.kerning = t->kerning;
+  b->ev.bidi_auto = style->bidi_auto;
   b->duration_ms = end > start ? ((double)end - (double)start) / 1e6 : 0;
 }
 
@@ -1056,10 +1097,16 @@ static bool add_markup_event(struct sub_track* t, struct span payload, int64_t s
 static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts) {
   struct pgs_state* p = &state_of(t)->pgs;
   if (!p->decoder) {
+    if (!charge(t, sizeof__wuffs_subtitle__pgs_decoder() + WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE))
+      return false;
     p->decoder = wuffs_subtitle__pgs_decoder__alloc();
     p->arena = malloc(WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE);
     p->open_event = -1;
-    if (!p->decoder || !p->arena) return false;
+    if (!p->decoder || !p->arena) {
+      free(p->decoder); p->decoder = NULL;
+      free(p->arena); p->arena = NULL;
+      return false;
+    }
   }
   wuffs_base__slice_u8 arena = wuffs_base__make_slice_u8(p->arena, WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE);
   wuffs_base__status status = wuffs_subtitle__pgs_decoder__decode(
@@ -1082,6 +1129,15 @@ static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size,
   ev.alignment = 2;
   ev.video_w = (int)wuffs_subtitle__pgs_decoder__video_width(p->decoder);
   ev.video_h = (int)wuffs_subtitle__pgs_decoder__video_height(p->decoder);
+  if (state_of(t)->storage) {
+    // Reserve all rectangles before allocating even the first BGRA image.
+    if (!charge(t, n * sizeof *ev.bitmaps)) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+      uint32_t w = wuffs_subtitle__pgs_decoder__rect_width(p->decoder, i);
+      uint32_t h = wuffs_subtitle__pgs_decoder__rect_height(p->decoder, i);
+      if (!w || !h || (uint64_t)w * h > (1u << 26) || !charge(t, (size_t)w * h * 4)) return false;
+    }
+  }
   ev.bitmaps = calloc(n, sizeof *ev.bitmaps);
   if (!ev.bitmaps) return false;
   for (uint32_t i = 0; i < n; ++i) {
@@ -1089,7 +1145,7 @@ static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size,
     uint32_t h = wuffs_subtitle__pgs_decoder__rect_height(p->decoder, i);
     if (!w || !h || (uint64_t)w * h > (1u << 26)) continue;
     uint8_t* rgba = malloc((size_t)w * h * 4);
-    if (!rgba) continue;
+    if (!rgba) { if (state_of(t)->storage) ok = false; continue; }
     if (wuffs_subtitle__pgs_decoder__render_rgba(p->decoder, i,
             wuffs_base__make_slice_u8(rgba, (size_t)w * h * 4), arena).repr) {
       free(rgba);
@@ -1112,7 +1168,7 @@ static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size,
     ev.forced |= wuffs_subtitle__pgs_decoder__rect_forced(p->decoder, i) != 0;
   }
   if (!ev.bitmap_count) { free(ev.bitmaps); return ok; }
-  if (!append_event(t, &ev)) {
+  if ((!ok && state_of(t)->storage) || !append_event(t, &ev)) {
     for (uint32_t i = 0; i < ev.bitmap_count; ++i) free(ev.bitmaps[i].bgra);
     free(ev.bitmaps);
     return false;
@@ -1231,6 +1287,7 @@ void sub_track_destroy(struct sub_track* t) {
 bool sub_track_add_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts, int64_t duration) {
   if (!t || !data) return false;
   struct state* st = state_of(t);
+  if (st->storage && st->storage->exhausted) return false;
   st->arrivals++;
   bool ok;
   if (t->codec == SUB_CODEC_PGS) {

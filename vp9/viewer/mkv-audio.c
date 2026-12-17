@@ -3,6 +3,7 @@
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
 #include "../../opus/native_opus.h"
+#include "../../opus/opus_speaker_layout.h"
 
 #include <intrin.h>
 #include <stdlib.h>
@@ -211,7 +212,75 @@ struct survey_subtitle {
   bool flag_default, flag_forced, enabled;
 };
 
+// Per discovered source. All metadata and first-packet scans share one
+// input allowance (including seeks, recovery and direct reads) and one
+// allowance for decoded track metadata. Declaration caps apply to every
+// walk, including disabled, unknown and duplicate entries. The user's
+// explicitly opened file has no extra caps.
+struct linked_budget {
+  size_t bytes, content;
+  unsigned steps, tracks, audio;
+  bool silent;
+  const char* error;
+};
+
+struct catalog {
+  struct linked_budget* budget;
+  struct audio_choices* choices;
+  struct matroska_chapter_data* chapters;
+  audio_continue live;
+  void* context;
+  bool ok, canceled;
+};
+
+// Keep cancellation sticky through cleanup. Some codec probes deliberately
+// accept missing or damaged first packets, but never a canceled scan.
+static bool catalog_live(void* context) {
+  struct catalog* catalog = context;
+  if (!catalog) return true;
+  struct linked_budget* b = catalog->budget;
+  if (b) {
+    if (b->error) return false;
+    if (!b->bytes) b->error = "Linked audio input limit exceeded.";
+    else if (!b->steps) b->error = "Linked audio metadata work limit exceeded.";
+    if (b->error) return false;
+    --b->steps;
+  }
+  if (!catalog->canceled && catalog->live) catalog->canceled = !catalog->live(catalog->context);
+  return !catalog->canceled;
+}
+
+static size_t* catalog_begin(struct catalog* catalog) {
+  if (!catalog || !catalog->budget) return NULL;
+  struct linked_budget* b = catalog->budget;
+  b->tracks = b->audio = 0;
+  return &b->bytes;
+}
+
+static bool catalog_track(void* context, uint64_t type, uint64_t size, size_t strip) {
+  struct linked_budget* b = ((struct catalog*)context)->budget;
+  if (++b->tracks > 256 || (type == 2 && ++b->audio > AUDIO_CHOICE_LIMIT)) {
+    b->error = "Linked audio track limit exceeded.";
+  } else if (size > b->content || strip > b->content - size) {
+    b->error = "Linked audio track data limit exceeded.";
+  } else {
+    b->content -= (size_t)size + strip;
+  }
+  return !b->error;
+}
+
+// The EBML reader charges refills. Charge the non-streaming reads too.
+static bool catalog_read(struct catalog* catalog, uint64_t size) {
+  if (!catalog || !catalog->budget) return true;
+  struct linked_budget* b = catalog->budget;
+  if (size >= b->bytes) b->error = "Linked audio input limit exceeded.";
+  if (b->error) return false;
+  b->bytes -= (size_t)size;
+  return true;
+}
+
 struct survey {
+  struct catalog* catalog;
   struct matroska_codec_track* tracks;
   size_t count;
   size_t capacity;
@@ -226,6 +295,7 @@ struct survey {
 // tracks, as many as subtitle-index.c keeps.
 static bool survey_track(void* context, const struct matroska_codec_track* track) {
   struct survey* s = context;
+  if (!catalog_live(s->catalog)) return false;
   if (track->type == 17 && track->codec == MATROSKA_SUBTITLE) {
     s->enabled_subtitles |= track->enabled;
     if (track->supported && s->subtitle_count < MAX_SURVEY_SUBTITLES) {
@@ -245,12 +315,16 @@ static bool survey_track(void* context, const struct matroska_codec_track* track
     size_t capacity = s->capacity ? 2 * s->capacity : 16;
     struct matroska_codec_track* tracks =
         capacity <= MAX_SURVEY_TRACKS ? realloc(s->tracks, capacity * sizeof *tracks) : NULL;
-    if (!tracks) return true;
+    if (!tracks) {
+      if (s->catalog) s->catalog->choices->incomplete = true;
+      return true;
+    }
     s->tracks = tracks;
     s->capacity = capacity;
   }
   // Copies, with their header stripping and decoded CodecPrivate.
   if (matroska_codec_track_copy(&s->tracks[s->count], track)) ++s->count;
+  else if (s->catalog) s->catalog->choices->incomplete = true;
   return true;
 }
 
@@ -500,13 +574,17 @@ static bool first_packet(void* context, const struct matroska_codec_packet* p) {
 // frames), and declines tools that the decoder lacks, like an unsupported
 // configuration.
 static bool aac_frames_supported(FILE* file, int64_t here, const struct matroska_codec_track* t,
-                                 struct mkv_track* track) {
+                                 struct mkv_track* track, struct catalog* catalog) {
   struct first_packet first = {0};
   const struct matroska_scan_options options = {
+      .read_live = catalog ? catalog_live : NULL, .read_context = catalog,
+      .read_budget = catalog_begin(catalog),
+      .charge_track = catalog && catalog->budget ? catalog_track : NULL,
       .chunk_size = SCAN_CHUNK, .max_packets = 1, .only_track = t->number,
       .allow_header_stripping = true, .allow_zlib = true};
   if (_fseeki64(file, here, SEEK_SET)) return false;
   matroska_scan_with_options(file, &options, &first, first_track, first_packet);
+  if (!catalog_live(catalog)) return false;
   // An encoded frame's decoded size is checked when it is decoded.
   uint64_t largest = t->compression == MATROSKA_COMPRESSION_NONE ? AAC_PCM_MAX_PACKET_BYTES
                                                                  : MAX_FLAC_FRAME;
@@ -517,7 +595,8 @@ static bool aac_frames_supported(FILE* file, int64_t here, const struct matroska
   matroska_frame_decoder_init(&content, t, AAC_PCM_MAX_PACKET_BYTES);
   const uint8_t* frame;
   size_t size;
-  if (packet && read_at(file, first.packet.offset, packet, (size_t)first.packet.size) &&
+  if (packet && catalog_read(catalog, first.packet.size) &&
+      read_at(file, first.packet.offset, packet, (size_t)first.packet.size) &&
       !matroska_frame_decode(&content, packet, (size_t)first.packet.size, &frame, &size)) {
     supported = aac_pcm_probe_format(&track->format, track->config, track->config_size, frame,
                                      size, &libfaac);
@@ -554,13 +633,17 @@ static bool flac_track(FILE* file, const struct matroska_codec_track* t, struct 
 // A_AC3 and A_EAC3: the first frame's format (ac3-pcm.h), once its
 // ContentEncoding (header stripping or zlib) is undone.
 static bool ac3_track(FILE* file, int64_t here, const struct matroska_codec_track* t,
-                      struct mkv_track* out) {
+                      struct mkv_track* out, struct catalog* catalog) {
   struct first_packet first = {0};
   const struct matroska_scan_options options = {
+      .read_live = catalog ? catalog_live : NULL, .read_context = catalog,
+      .read_budget = catalog_begin(catalog),
+      .charge_track = catalog && catalog->budget ? catalog_track : NULL,
       .chunk_size = SCAN_CHUNK, .max_packets = 1, .only_track = t->number, .map_ac3 = true,
       .allow_header_stripping = true, .allow_zlib = true};
   if (_fseeki64(file, here, SEEK_SET)) return false;
   matroska_scan_with_options(file, &options, &first, first_track, first_packet);
+  if (!catalog_live(catalog)) return false;
   uint64_t largest = t->compression == MATROSKA_COMPRESSION_NONE ? AC3_PCM_MAX_PACKET_BYTES
                                                                  : MAX_FLAC_FRAME;
   if (!first.found || first.packet.size > largest) return false;
@@ -570,7 +653,8 @@ static bool ac3_track(FILE* file, int64_t here, const struct matroska_codec_trac
   matroska_frame_decoder_init(&content, t, AC3_PCM_MAX_PACKET_BYTES);
   const uint8_t* frame;
   size_t size;
-  if (packet && read_at(file, first.packet.offset, packet, (size_t)first.packet.size) &&
+  if (packet && catalog_read(catalog, first.packet.size) &&
+      read_at(file, first.packet.offset, packet, (size_t)first.packet.size) &&
       !matroska_frame_decode(&content, packet, (size_t)first.packet.size, &frame, &size)) {
     playable = !ac3_pcm_probe(frame, size, &out->format);
   }
@@ -587,6 +671,7 @@ enum { TRUEHD_PROBE_PACKETS = 64 };
 
 struct truehd_probe {
   FILE* file;
+  struct catalog* catalog;
   const struct matroska_codec_track* track;
   struct matroska_codec_packet packets[TRUEHD_PROBE_PACKETS];
   size_t count, next;
@@ -602,22 +687,27 @@ static bool truehd_probe_packet(void* context, const struct matroska_codec_packe
 
 static bool truehd_probe_next(void* context, const uint8_t** data, size_t* size) {
   struct truehd_probe* probe = context;
-  if (probe->next == probe->count) return false;
+  if (probe->next == probe->count || !catalog_live(probe->catalog)) return false;
   const struct matroska_codec_packet* p = &probe->packets[probe->next++];
   if (p->size > TRUEHD_PCM_MAX_PACKET_BYTES) return false;
   free(probe->packet);
   probe->packet = malloc(p->size ? (size_t)p->size : 1);
-  return probe->packet && read_at(probe->file, p->offset, probe->packet, (size_t)p->size) &&
+  return probe->packet && catalog_read(probe->catalog, p->size) &&
+         read_at(probe->file, p->offset, probe->packet, (size_t)p->size) &&
          !matroska_frame_decode(&probe->content, probe->packet, (size_t)p->size, data, size);
 }
 
 static bool truehd_track(FILE* file, int64_t here, const struct matroska_codec_track* t,
-                         struct mkv_track* out) {
+                         struct mkv_track* out, struct catalog* catalog) {
   struct truehd_probe* probe = calloc(1, sizeof *probe);
   if (!probe) return false;
   probe->file = file;
   probe->track = t;
+  probe->catalog = catalog;
   const struct matroska_scan_options options = {
+      .read_live = catalog ? catalog_live : NULL, .read_context = catalog,
+      .read_budget = catalog_begin(catalog),
+      .charge_track = catalog && catalog->budget ? catalog_track : NULL,
       .chunk_size = SCAN_CHUNK, .max_packets = TRUEHD_PROBE_PACKETS, .only_track = t->number,
       .map_truehd = true, .allow_header_stripping = true, .allow_zlib = true};
   bool playable = false;
@@ -637,7 +727,8 @@ static bool truehd_track(FILE* file, int64_t here, const struct matroska_codec_t
 
 // A codec ID cannot establish that an Opus track will play. Validate the
 // actual OpusHead through the same Wuffs decoder used for audio playback.
-static bool opus_supported(FILE* file, const struct matroska_codec_track* t) {
+static bool opus_supported(FILE* file, const struct matroska_codec_track* t,
+                           struct mkv_track* selected) {
   if (t->unsupported_encoding || t->private_size < 19 || t->private_size > 65025 ||
       t->number >= (UINT64_C(1) << 56)) return false;
   size_t size = (size_t)t->private_size;
@@ -649,6 +740,8 @@ static bool opus_supported(FILE* file, const struct matroska_codec_track* t) {
   struct native_opus_stream* stream = conventional ? native_opus_stream_open(bytes, size, &error) : NULL;
   free(bytes);
   if (!stream) return false;
+  selected->channels = channels;
+  selected->format.matrix.layout = opus_speaker_layouts[channels].mask;
   native_opus_stream_close(stream);
   return true;
 }
@@ -657,8 +750,11 @@ static bool opus_supported(FILE* file, const struct matroska_codec_track* t) {
 static bool try_track(FILE* file, int64_t here, struct survey* s, size_t i,
                       struct mkv_track* selected, enum mkv_audio_codec* result) {
   const struct matroska_codec_track* t = &s->tracks[i];
+  // Every codec below reads at most its CodecPrivate once, and only
+  // from disk when it has no buffered decoded copy.
+  if (!t->private_data && !catalog_read(s->catalog, t->private_size)) return false;
   if (!strcmp(t->codec_id, "A_OPUS")) {
-    if (!opus_supported(file, t)) {
+    if (!opus_supported(file, t, selected)) {
       *result = MKV_AUDIO_UNSUPPORTED;
       if (!selected->content.unsupported_encoding)
         selected->content.unsupported_encoding = t->unsupported_encoding;
@@ -682,12 +778,12 @@ static bool try_track(FILE* file, int64_t here, struct survey* s, size_t i,
   bool playable = t->supported && (t->codec == MATROSKA_AAC      ? aac_track(file, t, &candidate)
                                    : t->codec == MATROSKA_PCM    ? pcm_track(file, t, &candidate)
                                    : t->codec == MATROSKA_MP3    ? mp3_track(t, &candidate)
-                                   : t->codec == MATROSKA_AC3    ? ac3_track(file, here, t, &candidate)
-                                   : t->codec == MATROSKA_TRUEHD ? truehd_track(file, here, t, &candidate)
+                                   : t->codec == MATROSKA_AC3    ? ac3_track(file, here, t, &candidate, s->catalog)
+                                   : t->codec == MATROSKA_TRUEHD ? truehd_track(file, here, t, &candidate, s->catalog)
                                    : t->codec == MATROSKA_VORBIS ? vorbis_track(file, t, &candidate)
                                                                  : flac_track(file, t, &candidate));
   if (playable && t->codec == MATROSKA_AAC) {
-    playable = aac_frames_supported(file, here, t, &candidate);
+    playable = aac_frames_supported(file, here, t, &candidate, s->catalog);
   }
   if (!playable) return false;
   candidate.codec = t->codec == MATROSKA_AAC      ? MKV_AUDIO_AAC
@@ -728,19 +824,25 @@ static bool wants_japanese_audio(const struct survey* s) {
 // The counter thread requests a bounded catalog in TrackEntry order. A
 // decode or scan only needs a single track, with zero meaning automatic.
 static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected, uint64_t id,
-                                         struct audio_choices* choices) {
+                                         struct catalog* catalog) {
+  struct audio_choices* choices = catalog ? catalog->choices : NULL;
   memset(selected, 0, sizeof *selected);
+  if (!catalog_live(catalog)) return MKV_AUDIO_NONE;
   int64_t here = _ftelli64(file);
   if (here < 0) return MKV_AUDIO_NONE;
   // EBML's magic number, so that other files skip the scanner's diagnostics.
-  bool ebml = viewer_read_ebml_prefix(file);
+  bool ebml = catalog_read(catalog, 4) && viewer_read_ebml_prefix(file);
   if (_fseeki64(file, here, SEEK_SET) || !ebml) return MKV_AUDIO_NONE;
   const struct matroska_scan_options options = {
+      .read_live = catalog ? catalog_live : NULL, .read_context = catalog,
+      .read_budget = catalog_begin(catalog),
+      .charge_track = catalog && catalog->budget ? catalog_track : NULL,
       .chunk_size = SCAN_CHUNK, .metadata_only = true, .survey = true, .map_pcm = true,
       .map_mp3 = true, .map_ac3 = true, .map_truehd = true, .map_vorbis = true, .allow_header_stripping = true,
-      .allow_zlib = true, .subtitles = true};
+      .allow_zlib = true, .subtitles = true, .chapters = catalog ? catalog->chapters : NULL};
   struct survey* s = calloc(1, sizeof *s);
   if (!s) return MKV_AUDIO_NONE;
+  s->catalog = catalog;
   bool matroska = matroska_scan_with_options(file, &options, s, survey_track, NULL);
   enum mkv_audio_codec result = MKV_AUDIO_NONE;
   // FFmpeg ignores FlagEnabled: a disabled audio track plays when no
@@ -754,6 +856,9 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
   // A normal decode probes preferred candidates first. Catalog construction
   // checks each candidate once in file order and records the preferred one.
   unsigned passes = prefer && !choices ? 2 : 1;
+  // A silent episode has no routes. Still check the sibling declarations
+  // before admitting its index, but never probe an unused codec.
+  if (catalog && catalog->budget && catalog->budget->silent) passes = 0;
   bool done = false;
   for (unsigned pass = 0; matroska && !done && pass < passes; ++pass) {
     for (size_t i = 0; i < s->count; ++i) {
@@ -762,6 +867,15 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
       const char* language = t->language_bcp47[0] ? t->language_bcp47 : t->language;
       bool japanese = viewer_language_japanese(language);
       if (passes == 2 && japanese != (pass == 0)) continue;
+      if (!catalog_live(catalog)) {
+        matroska = false;
+        break;
+      }
+      if (choices && choices->count == AUDIO_CHOICE_LIMIT) {
+        choices->incomplete = true;
+        if (!prefer || preferred) break;
+        if (!japanese) continue;
+      }
       if (!choices) {
         if (try_track(file, here, s, i, selected, &result)) {
           done = true;
@@ -784,13 +898,18 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
         choice->id = t->number;
         choice->codec = labels[codec];
         choice->japanese = japanese;
+        choice->channels = option.channels;
+        choice->channel_mask = option.channels == 1 ? 4 : option.format.matrix.layout;
+        choice->role_flags = t->role_flags;
+        choice->truncated_identity = t->truncated_identity;
+        memcpy(choice->matroska_codec, t->codec_id, sizeof choice->matroska_codec);
+        memcpy(choice->name, t->name, sizeof choice->name);
         snprintf(choice->language, sizeof choice->language, "%s", language);
         if (pick) {
           choices->selected = at;
           preferred = true;
         }
       }
-      if (choices->count == AUDIO_CHOICE_LIMIT && (!prefer || preferred)) break;
     }
   }
   for (size_t i = 0; i < s->count; ++i) matroska_codec_track_free(&s->tracks[i]);
@@ -800,13 +919,68 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
     matroska_codec_track_free(&selected->content);
     return MKV_AUDIO_NONE;
   }
+  if (catalog) catalog->ok = matroska && catalog_live(catalog);
   return result;
 }
 
-void mkv_audio_choices(FILE* file, struct audio_choices* choices) {
+bool mkv_audio_choices_with_chapters(FILE* file, struct audio_choices* choices,
+                                    struct matroska_chapter_data* chapters,
+                                    audio_continue live, void* context) {
   struct mkv_track track;
+  struct catalog catalog = {
+      .choices = choices, .chapters = chapters, .live = live, .context = context};
   *choices = (struct audio_choices){0};
-  select_track(file, &track, 0, choices);
+  select_track(file, &track, 0, &catalog);
+  if (!catalog.ok) *choices = (struct audio_choices){0};
+  if (!catalog.ok && chapters) {
+    free(chapters->bytes);
+    *chapters = (struct matroska_chapter_data){0};
+  }
+  return catalog.ok;
+}
+
+void mkv_audio_choices(FILE* file, struct audio_choices* choices) {
+  mkv_audio_choices_with_chapters(file, choices, NULL, NULL, NULL);
+}
+
+static bool same_audio_identity(const struct audio_choice* a, const struct audio_choice* b) {
+  return !a->truncated_identity && !b->truncated_identity &&
+         a->role_flags == b->role_flags && a->channels == b->channels &&
+         a->channel_mask == b->channel_mask && !strcmp(a->matroska_codec, b->matroska_codec) &&
+         viewer_language_same(a->language, b->language) && !strcmp(a->name, b->name);
+}
+
+const char* mkv_linked_audio_source(FILE* source, const struct audio_choices* root,
+                                    uint64_t* mapping_row, audio_continue live, void* context) {
+  if (!source || !root || !mapping_row || root->incomplete || root->count > AUDIO_CHOICE_LIMIT)
+    return "Incomplete root audio track list.";
+  struct audio_choices linked = {0};
+  struct linked_budget budget = {
+      .bytes = 64u << 20, .content = 32u << 20, .steps = 1u << 19, .silent = !root->count};
+  struct catalog catalog = {
+      .choices = &linked, .live = live, .context = context, .budget = &budget};
+  struct mkv_track track;
+  select_track(source, &track, 0, &catalog);
+  if (!catalog_live(&catalog)) return budget.error ? budget.error : "Linked audio selection canceled.";
+  if (!catalog.ok || linked.incomplete) return "Incomplete linked audio track list.";
+  uint64_t pending[AUDIO_CHOICE_LIMIT];
+  for (unsigned i = 0; i < root->count; ++i) {
+    uint64_t id = 0;
+    for (unsigned j = 0; j < linked.count; ++j) {
+      const struct audio_choice* candidate = &linked.tracks[j];
+      if (!same_audio_identity(&root->tracks[i], candidate)) continue;
+      if (id) return "Ambiguous linked audio track.";
+      id = candidate->id;
+    }
+    if (!id) return "No compatible linked audio track.";
+    for (unsigned j = 0; j < i; ++j) {
+      if (pending[j] == id) return "Duplicate linked audio track.";
+    }
+    pending[i] = id;
+  }
+  if (!catalog_live(&catalog)) return budget.error ? budget.error : "Linked audio selection canceled.";
+  memcpy(mapping_row, pending, root->count * sizeof *pending);
+  return NULL;
 }
 
 enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t id, uint64_t* opus_track) {
@@ -1169,12 +1343,14 @@ static bool flac_header(struct run* run, const struct matroska_codec_packet* p,
   uint64_t number;
   *samples = run->track.flac_max_block;
   run->flac_numbered = false;
-  if (flac_pcm_header_format(header, size, run->track.rate, &rate, &channels, &block, &number)) {
+  bool variable;
+  if (flac_pcm_header_format(header, size, run->track.rate, &rate, &channels, &block, &number,
+                             &variable)) {
     *samples = block;
     run->flac_rate = rate;
     run->flac_channels = channels;
-    run->flac_numbered = (header[1] & 1) || number <= UINT64_MAX / run->track.flac_max_block;
-    run->flac_number = header[1] & 1 ? number : number * run->track.flac_max_block;
+    run->flac_numbered = variable || number <= UINT64_MAX / run->track.flac_max_block;
+    run->flac_number = variable ? number : number * run->track.flac_max_block;
   }
   run->flac_piece[0] = (struct flac_piece){0, 0, run->flac_rate, run->flac_channels};
   run->flac_pieces = 1;
@@ -1214,6 +1390,7 @@ static uint32_t decode_packet(struct run* run, const struct matroska_codec_packe
   if (!load_packet(run, p)) return 0;
   wuffs_base__status status;
   if (run->track.codec == MKV_AUDIO_AAC) {
+    run->aac.key = p->offset;
     status = aac_pcm_decode(&run->aac, &run->track.format, run->frame, run->frame_size);
     if (status.repr) {
       return fail_run(run, aac_pcm_unsupported(status) ? aac_pcm_unsupported_detail : status.repr),
@@ -2179,6 +2356,11 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
 
   if (run->lead_found && !lead && !last && end_ns <= run->skip_end &&
       (!aac || run->index > run->prefix_end)) {
+    if (aac) {
+      run->aac.scan = true;
+      if (!decode_packet(run, p)) return false;
+      run->aac.scan = false;
+    }
     // Abandon the resampled run so far. Its pending output precedes the
     // seek, so it would only be trimmed.
     run->out.active = false;
@@ -2186,17 +2368,18 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
     return true;
   }
   if (run->skipped) {
-    // Restart after skipped packets. A fresh AAC decoder differs from
-    // continuous decoding only until the warm-up frames have been decoded.
-    // FLAC frames decode independently.
+    // AAC has traversed the skipped spectral syntax to retain its exact
+    // generator state. FLAC frames decode independently.
     run->skipped = false;
     run->out.restarted = true;
     // Undo a FLAC gap's shift of the old run.
     run->out.origin_ns = flac ? run->follow.origin_ns : run->origin_ns;
     if (framed) {
-      wuffs_base__status status = open_decoder(run);
-      if (status.repr) return fail_run(run, status.repr);
-      run->warmup = aac_pcm_seek_warmup(&run->track.format);
+      if (!aac) {
+        wuffs_base__status status = open_decoder(run);
+        if (status.repr) return fail_run(run, status.repr);
+      }
+      run->warmup = AAC_PCM_SEEK_WARMUP_UNITS;
     }
   }
   if (pcm) {
@@ -2223,10 +2406,7 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
   bool shown = count > 0;
   bool history = false;
   if (run->warmup) {
-    // SBR restarts with its next header; until then the frame stays warm-up.
-    if (run->warmup > 1 || !aac || !aac_pcm_sbr_waiting(&run->aac, &run->track.format)) {
-      --run->warmup;
-    }
+    --run->warmup;
     history = shown && !run->warmup && aac_pcm_resampling(&run->out);
     shown = shown && last;
   }
@@ -2469,15 +2649,20 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
   }
   if (emit) {
     const struct aac_pcm_format* format = &run->track.format;
+    if (codec == MKV_AUDIO_AAC) {
+      if (!format->sbr_mode && wuffs_aac__decoder__can_scan_lc(run->aac.decoder)) {
+        run->aac.token = aac_history_track(source, AAC_HISTORY_MKV, run->track.number);
+      } else {
+        skip_before_ns = INT64_MIN;
+      }
+    }
     *detail = aac_pcm_output_open(
         &run->out, run->track.rate, run->track.channels,
         format->channels > 1 ? &format->matrix : NULL);
     if (*detail) goto done;
   }
   if (skip_before_ns != INT64_MIN) {
-    int64_t preroll = (int64_t)(codec == MKV_AUDIO_AAC
-                                    ? aac_pcm_seek_preroll(&run->track.format)
-                                    : AAC_PCM_SEEK_PREROLL_SAMPLES) * NS / run->track.rate;
+    int64_t preroll = (int64_t)AAC_PCM_SEEK_PREROLL_SAMPLES * NS / run->track.rate;
     if (run->track.seek_preroll_ns > (uint64_t)preroll &&
         run->track.seek_preroll_ns <= (uint64_t)NS * 60) {
       preroll = (int64_t)run->track.seek_preroll_ns;
@@ -2487,7 +2672,8 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
     // resync places (process), or Vorbis, whose packets vorbis_place places,
     // or TrueHD, whose units Block timestamps place (truehd_place). FLAC
     // frames of varying size are decoded in turn.
-    if (codec == MKV_AUDIO_AAC || codec == MKV_AUDIO_AC3 || codec == MKV_AUDIO_PCM ||
+    // AAC Cues carry timestamps, not the skipped generator or synthesis state.
+    if (codec == MKV_AUDIO_AC3 || codec == MKV_AUDIO_PCM ||
         codec == MKV_AUDIO_MP3 || codec == MKV_AUDIO_VORBIS || codec == MKV_AUDIO_TRUEHD ||
         (codec == MKV_AUDIO_FLAC && run->track.flac_min_block == run->track.flac_max_block)) {
       read_cues(source, run->track.number, &cues);

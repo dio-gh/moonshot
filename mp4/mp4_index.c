@@ -124,6 +124,7 @@ struct mp4_index {
   // item_config.
   bool item;
   uint64_t item_config;
+  uint32_t item_width, item_height;
   // Why the file is refused (mp4_index_open_checked), or NULL.
   const char* refusal;
   moof_span* moofs;
@@ -1324,7 +1325,7 @@ item_movie(movie* m, FILE* f, file_span meta) {
   }
   span av1c = {0}, colr = {0};
   uint32_t width = 0, height = 0, angle = 0;
-  bool mirror = false, axis = false;
+  bool mirror = false, axis = false, rotated = false;
   for (uint32_t n = 0; n < 256; n++) {
     uint32_t k = wuffs_mp4__item_reader__association(&reader, payload_slice(m->data, ipma), id,
                                                      n, count);
@@ -1334,32 +1335,36 @@ item_movie(movie* m, FILE* f, file_span meta) {
     const box* p = &properties[k - 1];
     wuffs_base__slice_u8 payload = payload_slice(m->data, p->payload);
     if (p->type == TAG('a','v','1','C')) {
+      // An AVIF item requires one configuration. The empty av1C fallback
+      // for an MP4 track with in-band headers is not an image property.
+      if (av1c.start || !payload.len) return false;
       av1c = p->payload;
     } else if (p->type == TAG('c','o','l','r') && !colr.start) {
       colr = p->payload;
     } else if (p->type == TAG('i','s','p','e')) {
-      if (wuffs_mp4__item_reader__ispe(&reader, payload)) {
-        width = wuffs_mp4__item_reader__width(&reader);
-        height = wuffs_mp4__item_reader__height(&reader);
-      }
+      uint32_t status = wuffs_mp4__item_reader__ispe(&reader, payload);
+      if (status == 2 && !wuffs_mp4__item_reader__essential(&reader)) continue;
+      if (status != 1 || width) return false;
+      width = wuffs_mp4__item_reader__width(&reader);
+      height = wuffs_mp4__item_reader__height(&reader);
     } else if (p->type == TAG('i','r','o','t')) {
       uint32_t quarter_turns = wuffs_mp4__item_reader__irot(&reader, payload);
-      if (quarter_turns < 4) {
-        angle = quarter_turns;
-      }
+      if (quarter_turns >= 4 || rotated) return false;
+      // Apply transforms in association order. Moving an earlier reflection
+      // after a rotation reverses the direction of that rotation.
+      angle = mirror ? ((4 - quarter_turns) & 3) : quarter_turns;
+      rotated = true;
     } else if (p->type == TAG('i','m','i','r')) {
       uint32_t mirror_axis = wuffs_mp4__item_reader__imir(&reader, payload);
-      if (mirror_axis < 2) {
-        mirror = true;
-        axis = mirror_axis;
-      }
+      if (mirror_axis >= 2 || mirror) return false;
+      mirror = true;
+      axis = mirror_axis != 0;
     }
   }
   if (!av1c.start || width > 65535 || height > 65535) {
     return false;
   }
-  // FFmpeg's display matrix: av_display_rotation_set(-angle * 90), then
-  // av_display_matrix_flip with hflip = axis and vflip = !axis.
+  // Quarter turns anticlockwise, then reflect the output axis.
   static const int32_t cosines[4] = {1, 0, -1, 0};
   static const int32_t sines[4] = {0, 1, 0, -1};
   int32_t c = cosines[angle], s = sines[angle];
@@ -1489,6 +1494,8 @@ item_movie(movie* m, FILE* f, file_span meta) {
     return false;
   }
   m->item_config = meta.start + av1c.start;
+  m->item_width = width;
+  m->item_height = height;
   free(m->data);
   // The movie's payload, as load_metadata keeps moov's.
   m->metadata_size = b.size - 8;
@@ -2009,6 +2016,8 @@ mp4_index_track(const mp4_index* index, size_t i, mp4_track_info* info) {
                                           : index->metadata_start + t->config.start)
                            : 0,
       .config_size = config_size,
+      .item_width = index->item_width,
+      .item_height = index->item_height,
       // A track with several edits is timed by its cursor (edited_samples).
       .edit_start = edited_track(index, t) ? -1 : t->edit_start,
       .edit_duration = edited_track(index, t) ? 0 : t->edit_duration,
@@ -2501,6 +2510,7 @@ edited_samples(mp4_cursor* c) {
     size_t b = out[j].ordinal;
     out[j].dts -= move;
     out[j].pts = audio ? out[j].dts : out[j].dts + (base[b].pts - base[b].dts) + shift;
+    out[j].media_ordinal = (uint32_t)b;
     out[j].ordinal = (uint32_t)j;
   }
   free(base);
@@ -2515,7 +2525,7 @@ edited_samples(mp4_cursor* c) {
 }
 
 mp4_cursor*
-mp4_index_cursor(const mp4_index* index, size_t i) {
+mp4_index_media_cursor(const mp4_index* index, size_t i) {
   if (i >= index->num_tracks) {
     return NULL;
   }
@@ -2524,11 +2534,20 @@ mp4_index_cursor(const mp4_index* index, size_t i) {
     c->m = index;
     c->t = &index->tracks[i];
     c->slot = i;
-    if (!cursor_init(c) || (edited_track(index, c->t) && !edited_samples(c))) {
-      free(c->edited);
+    if (!cursor_init(c)) {
       free(c);
       c = NULL;
     }
+  }
+  return c;
+}
+
+mp4_cursor*
+mp4_index_cursor(const mp4_index* index, size_t i) {
+  mp4_cursor* c = mp4_index_media_cursor(index, i);
+  if (c && edited_track(index, c->t) && !edited_samples(c)) {
+    mp4_cursor_free(c);
+    c = NULL;
   }
   return c;
 }
@@ -2554,6 +2573,7 @@ mp4_cursor_next(mp4_cursor* cursor, mp4_sample* sample) {
     return 1;
   }
   int result = cursor_next(cursor, sample);
+  if (result > 0) sample->media_ordinal = sample->ordinal;
   cursor->failed = result < 0;
   return result;
 }

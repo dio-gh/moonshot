@@ -38,6 +38,20 @@ const char* matroska_compile_program(const struct matroska_chapter_source* sourc
                                     const volatile long* cancel,
                                     struct matroska_program** out);
 
+// Resolve missing UUIDs only when reached from a selected, enabled ordered
+// leaf. The provider owns a mutable, initially one-element source table and
+// fills the next slot with the validated match before returning success.
+struct matroska_provider {
+  size_t capacity;
+  const char* (*supply)(void*, size_t, const uint8_t[16]);
+  bool (*live)(void*);
+  void* context;
+};
+
+const char* matroska_compile_linked(const struct matroska_chapter_source* sources,
+                                    const struct matroska_provider* provider,
+                                    struct matroska_program** out);
+
 // Seek, step, reverse and loop in presentation time. The returned occurrence
 // identifies the source and the actual preroll target for the decoder.
 const struct matroska_span* matroska_lookup_time(const struct matroska_program* program,

@@ -445,12 +445,12 @@ static int usage(FILE* output, int status) {
         L"G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         L"A cycles audio tracks. S cycles subtitles.\n"
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
-        L"Command-line options: --threads N, --ahead 2..12, --probe N, --count, --diagnose, --trace FILE, --match-refresh, --ordered-chapters, --gdi, --uncapped.",
+        L"Command-line options: --threads N, --ahead 2..12, --probe N, --count, --diagnose, --trace FILE, --match-refresh, --ordered-chapters, --no-ordered-chapters, --gdi, --uncapped.",
         status ? L"Unrecognized or incomplete Moonshot arguments" : L"Moonshot",
         MB_OK | (status ? MB_ICONERROR : MB_ICONINFORMATION));
     return status;
   }
-  fputs("Usage: Moonshot [--threads 1..64] [--ahead 2..12] [--match-refresh | --uncapped] [--ordered-chapters] [--probe FRAME_COUNT | --count] [INPUT]\n"
+  fputs("Usage: Moonshot [--threads 1..64] [--ahead 2..12] [--match-refresh | --uncapped] [--ordered-chapters | --no-ordered-chapters] [--probe FRAME_COUNT | --count] [INPUT]\n"
         "Press O to open a video or audio file, or drop one onto the window.\n"
         "Space pauses or resumes. Tap , or . to step while paused, or hold to play.\n"
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
@@ -460,7 +460,9 @@ static int usage(FILE* output, int status) {
         "--count prints the track's declared visible frame count.\n"
         "--diagnose writes a summary when stderr is redirected.\n"
         "--trace FILE saves frame timing and available DXGI feedback when the viewer closes.\n"
-        "--ordered-chapters applies a same-file Matroska edition to playback. Linked segments are unsupported.\n"
+        "Matroska playback automatically checks for an indexed default ordered edition.\n"
+        "--ordered-chapters requires a complete chapter scan and refuses invalid or unavailable links.\n"
+        "--no-ordered-chapters plays the original file alone.\n"
         "--gdi uses the compatibility renderer.\n"
         "--uncapped benchmarks video without media pacing or audio.\n"
         "--test-index-delay MS holds the frame index back (tests of seeking before it).\n"
@@ -862,7 +864,7 @@ int wmain(int argc, wchar_t** argv) {
   bool diagnose = false;
   bool match_refresh = false;
   bool force_gdi = false;
-  bool ordered_chapters = false;
+  enum vp9_chapter_mode ordered_chapters = CHAPTERS_AUTO;
   bool uncapped = false;
   const wchar_t* trace_path = NULL;
   const wchar_t* path = NULL;
@@ -890,8 +892,10 @@ int wmain(int argc, wchar_t** argv) {
     } else if (!match_refresh && !wcscmp(argv[i], L"--match-refresh")) {
       match_refresh = true;
 #ifdef WUFFS_VIEWER_AV1
-    } else if (!ordered_chapters && !wcscmp(argv[i], L"--ordered-chapters")) {
-      ordered_chapters = true;
+    } else if (ordered_chapters == CHAPTERS_AUTO && !wcscmp(argv[i], L"--ordered-chapters")) {
+      ordered_chapters = CHAPTERS_STRICT;
+    } else if (ordered_chapters == CHAPTERS_AUTO && !wcscmp(argv[i], L"--no-ordered-chapters")) {
+      ordered_chapters = CHAPTERS_OFF;
 #endif
     } else if (!force_gdi && !wcscmp(argv[i], L"--gdi")) {
       force_gdi = true;
@@ -910,7 +914,7 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   if ((ahead && (uncapped || probe || count)) || (uncapped && match_refresh) || (probe && count) || ((probe || count) &&
-        (!path || diagnose || trace_path || match_refresh || force_gdi || uncapped || ordered_chapters))) {
+        (!path || diagnose || trace_path || match_refresh || force_gdi || uncapped || ordered_chapters != CHAPTERS_AUTO))) {
     return usage(stderr, 2);
   }
   if (!threads) {

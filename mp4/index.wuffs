@@ -420,10 +420,15 @@ pub func entry_fields.avc_config_ok(src: roslice base.u8, hevc: base.bool) base.
     return 0
 }
 
-// An av1C: marker 1, version 1, and a known seq_profile.
+// AV1-ISOBMFF 2.3.3 and 2.3.4. Match frame_prefix.av1c_ok. Byte 3 is
+// either zero or 0001 followed by an initial presentation delay minus 1.
+// This qualifies the record prefix, not its agreement with all coded OBUs.
 pri func entry_fields.av1c_ok_bool(src: roslice base.u8) base.bool {
-    return (args.src.length() >= 4) and (this.byte_at(src: args.src, at: 0) == 0x81) and
-            ((this.byte_at(src: args.src, at: 1) >> 5) <= 2)
+    if args.src.length() < 4 {
+        return false
+    }
+    return (args.src[0] == 0x81) and ((args.src[1] >> 5) <= 2) and
+            ((args.src[3] == 0) or ((args.src[3] >> 4) == 1))
 }
 
 pub func entry_fields.av1c_ok(src: roslice base.u8) base.u32 {
@@ -915,6 +920,7 @@ pub struct item_reader?(
         v_length : base.u64,
         v_idat   : base.bool,
         v_reference : base.u32,
+        v_essential : base.bool,
         bad      : base.bool,
         v_width  : base.u32,
         v_height : base.u32,
@@ -949,15 +955,28 @@ pub func item_reader.idat() base.u32 {
     return 0
 }
 
-// ispe (23008-12 6.5.3.2): the image width and height after the FullBox
-// header, which mov_read_ispe reads whatever its version. Returns 1 and sets
-// width and height, or returns 0 and keeps them for a payload under 12 bytes.
+// ispe (23008-12 6.5.3.2). Return 1 and commit both dimensions only for
+// version zero with no flags. Unknown versions (2) can be skipped if this
+// property was not essential. A damaged known property returns 0.
 pub func item_reader.ispe!(src: roslice base.u8) base.u32 {
-    if args.src.length() < 12 {
+    var width : base.u32
+    var height : base.u32
+    if args.src.length() < 4 {
         return 0
     }
-    this.v_width = this.fields.u32_at(src: args.src, at: 4)
-    this.v_height = this.fields.u32_at(src: args.src, at: 8)
+    if args.src[0] <> 0 {
+        return 2
+    }
+    if (args.src.length() < 12) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
+        return 0
+    }
+    width = this.fields.u32_at(src: args.src, at: 4)
+    height = this.fields.u32_at(src: args.src, at: 8)
+    if (width == 0) or (height == 0) {
+        return 0
+    }
+    this.v_width = width
+    this.v_height = height
     return 1
 }
 
@@ -970,22 +989,27 @@ pub func item_reader.height() base.u32 {
 }
 
 // irot (23008-12 6.5.10): the anticlockwise angle in quarter turns, 0 to 3
-// (the low two bits of its byte, as FFmpeg reads it), or 4 for an empty
-// payload, which leaves the angle unchanged.
+// or 4 if truncated or any of the six reserved bits are set.
 pub func item_reader.irot(src: roslice base.u8) base.u32 {
     if args.src.length() < 1 {
         return 4
     }
-    return (args.src[0] & 3) as base.u32
+    if args.src[0] > 3 {
+        return 4
+    }
+    return args.src[0] as base.u32
 }
 
-// imir (23008-12 6.5.12): the mirror axis, 0 vertical or 1 horizontal (the
-// low bit of its byte), or 2 for an empty payload, which mirrors nothing.
+// imir (23008-12:2022 6.5.12): 0 exchanges top and bottom, 1 exchanges
+// left and right. Return 2 for missing data or nonzero reserved bits.
 pub func item_reader.imir(src: roslice base.u8) base.u32 {
     if args.src.length() < 1 {
         return 2
     }
-    return (args.src[0] & 1) as base.u32
+    if args.src[0] > 1 {
+        return 2
+    }
+    return args.src[0] as base.u32
 }
 
 // A big-endian field of 0 to 8 bytes at pos. A field beyond the payload
@@ -1197,6 +1221,7 @@ pub func item_reader.association!(src: roslice base.u8, id: base.u32, n: base.u3
     var value : base.u64
 
     this.bad = false
+    this.v_essential = false
     version = this.field!(src: args.src, pos: 0, width: 1)
     value = this.field!(src: args.src, pos: 3, width: 1)
     wide = (value & 1) <> 0
@@ -1216,12 +1241,12 @@ pub func item_reader.association!(src: roslice base.u8, id: base.u32, n: base.u3
         k = 0
         while k < associations {
             if wide {
-                index = this.field!(src: args.src, pos: pos, width: 2)
-                index &= 0x7FFF
+                value = this.field!(src: args.src, pos: pos, width: 2)
+                index = value & 0x7FFF
                 pos ~sat+= 2
             } else {
-                index = this.field!(src: args.src, pos: pos, width: 1)
-                index &= 0x7F
+                value = this.field!(src: args.src, pos: pos, width: 1)
+                index = value & 0x7F
                 pos ~sat+= 1
             }
             if this.bad or (index == 0) or (index > (args.properties as base.u64)) {
@@ -1229,9 +1254,18 @@ pub func item_reader.association!(src: roslice base.u8, id: base.u32, n: base.u3
             }
             if (item == (args.id as base.u64)) and (k == (args.n as base.u64)) and (result == 0) {
                 result = (index & 0x7FFF) as base.u32
+                this.v_essential = value <> index
             }
             k ~mod+= 1
         }
     }
     return result
+}
+
+// The most recent nonzero association may require the reader to understand it.
+pub func item_reader.essential() base.u32 {
+    if this.v_essential {
+        return 1
+    }
+    return 0
 }

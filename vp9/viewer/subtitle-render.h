@@ -100,6 +100,10 @@ void sub_renderer_get_stats(const struct sub_renderer* r, struct sub_renderer_st
 // clears them too.
 bool sub_renderer_add_font(struct sub_renderer* r, const void* data, size_t size);
 bool sub_renderer_add_font_borrowed(struct sub_renderer* r, const void* data, size_t size);
+// Drop the old source's rasters and queue a font clear before the next
+// source. Never waits for rasterization. Keep all source data alive until
+// sub_renderer_clear_fonts (synchronous) or destroy returns.
+void sub_renderer_switch_source(struct sub_renderer* r);
 void sub_renderer_clear_fonts(struct sub_renderer* r);
 
 #ifdef __cplusplus

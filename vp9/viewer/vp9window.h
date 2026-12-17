@@ -43,9 +43,10 @@ FILE* vp9_open_source(const wchar_t* path);
 // --test-index-delay MS: hold the index back, so that a short test clip
 // shows the state before the index exists. Zero normally.
 extern unsigned vp9_test_index_delay_ms;
+enum vp9_chapter_mode { CHAPTERS_OFF, CHAPTERS_STRICT, CHAPTERS_AUTO };
 int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
                     const wchar_t* trace_path, bool match_refresh, bool force_gdi, bool uncapped,
-                    unsigned ahead, bool ordered_chapters);
+                    unsigned ahead, enum vp9_chapter_mode ordered_chapters);
 void vp9_startup_error(const wchar_t* message);
 
 #endif

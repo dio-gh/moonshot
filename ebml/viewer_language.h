@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 // Default audio and subtitle tracks by language.
 //
@@ -35,6 +36,25 @@ static inline bool viewer_language_primary_is(const char* tag, const char* code)
 // language: LanguageBCP47 when present, else Language.
 static inline bool viewer_language_japanese(const char* language) {
   return viewer_language_primary_is(language, "jpn") || viewer_language_primary_is(language, "ja");
+}
+
+// Linked tracks compare complete language tags. Do not equate distinct
+// scripts or regions just because their primary subtags match.
+static inline bool viewer_language_same(const char* a, const char* b) {
+  if (!a || !b) return false;
+  size_t i = 0;
+  while (a[i] && b[i]) {
+    char ca = a[i], cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) break;
+    ++i;
+  }
+  if (!a[i] && !b[i]) return true;
+  if (strpbrk(a, "-_") || strpbrk(b, "-_")) return false;
+  return (viewer_language_japanese(a) && viewer_language_japanese(b)) ||
+         (viewer_language_primary_is(a, "eng") && viewer_language_primary_is(b, "en")) ||
+         (viewer_language_primary_is(a, "en") && viewer_language_primary_is(b, "eng"));
 }
 
 enum viewer_sub_language {
