@@ -14,6 +14,16 @@
 // The index owns a typed decoder index. The reverse cache is local to
 // one decoder worker and is discarded on any change of media generation.
 struct video_index;
+struct matroska_program;
+// Probe before any consumer presents the file. A successful NULL result
+// selects the existing linear path. The caller owns a returned program
+// until video_apply_program consumes it on success. A failure is fatal.
+const char* video_probe_program(FILE* file, vp9_play_continue live, void* context,
+                                struct matroska_program** out);
+const char* video_apply_program(struct video_index** index, struct matroska_program** program,
+                                vp9_play_continue live, void* context);
+// Borrowed for the lifetime of the retained index. NULL for linear video.
+const struct matroska_program* video_index_program(const struct video_index* index);
 typedef struct {
   struct vp9_reverse_cache* vp9;
   struct av1_reverse_cache* av1;

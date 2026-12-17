@@ -10,6 +10,17 @@ struct vp9_display_rate {
   bool rational;
 };
 
+struct vp9_refresh_slot {
+  double time;
+  uint32_t refresh;
+  uint32_t prior_present;
+};
+
+bool vp9_refresh_slot_available(struct vp9_display_rate rate, struct vp9_refresh_slot used,
+                                double time, uint32_t refresh, uint32_t submitted, uint32_t shown);
+double vp9_half_refresh_ns(struct vp9_display_rate rate, unsigned stream_rate);
+bool vp9_sparse_reports(uint32_t previous_present, uint32_t present,
+                        uint32_t previous_refresh, uint32_t refresh, unsigned max_queued);
 struct vp9_display_rate vp9_monitor_rate(HMONITOR monitor);
 double vp9_next_refresh(struct vp9_display_rate rate, double now, double last_sync);
 // As vp9_next_refresh, extrapolating the anchor for up to max_age seconds.

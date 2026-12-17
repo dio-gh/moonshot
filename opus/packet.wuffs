@@ -34,8 +34,60 @@ pub func packet.decode_self_delimited!(src: roslice base.u8) base.status {
     return status
 }
 
+// RFC 6716 section 3.1, Table 2. Units are samples at 48 kHz.
+pri func packet.toc_samples(config: base.u32[..= 31]) base.u32[..= 2880] {
+    if args.config >= 16 {
+        return (120 as base.u32) << (args.config & 3)
+    } else if args.config >= 12 {
+        return (480 as base.u32) << (args.config & 1)
+    } else if (args.config & 3) == 3 {
+        return 2880
+    }
+    return (480 as base.u32) << (args.config & 3)
+}
+
+// RFC 6716 sections 3.2.1 to 3.2.5. Zero means missing/invalid framing.
+pri func packet.toc_count(src: roslice base.u8) base.u32[..= 48] {
+    var code : base.u32
+    var count : base.u32
+
+    if args.src.length() < 1 {
+        return 0
+    }
+    code = (args.src[0] as base.u32) & 3
+    if code == 0 {
+        return 1
+    } else if code < 3 {
+        return 2
+    }
+    if args.src.length() < 2 {
+        return 0
+    }
+    count = (args.src[1] as base.u32) & 63
+    if count > 48 {
+        return 0
+    }
+    return count
+}
+
+// Duration only, for lacing timestamps and DiscardPadding. A multistream
+// packet starts with a self-delimited subpacket. The size fields and payload
+// are the decoder's responsibility, independent of this timing query.
+pub func packet.duration_from_prefix(src: roslice base.u8) base.u32 {
+    var total : base.u32
+
+    if args.src.length() == 0 {
+        return 0
+    }
+    total = this.toc_count(src: args.src) *
+            this.toc_samples(config: (args.src[0] as base.u32) >> 3)
+    if total > 5760 {
+        return 0
+    }
+    return total
+}
+
 pri func packet.parse!(src: roslice base.u8, self_delimited: base.bool) base.status {
-    var config  : base.u32[..= 31]
     var code    : base.u32[..= 3]
     var count   : base.u32[..= 48]
     var control : base.u32[..= 255]
@@ -57,32 +109,19 @@ pri func packet.parse!(src: roslice base.u8, self_delimited: base.bool) base.sta
         return "#invalid Opus packet"
     }
     this.parsed_toc = args.src[0] as base.u32
-    config = this.parsed_toc >> 3
     code = this.parsed_toc & 3
-    if config >= 16 {
-        this.frame_samples = (120 as base.u32) << (config & 3)
-    } else if config >= 12 {
-        this.frame_samples = (480 as base.u32) << (config & 1)
-    } else if (config & 3) == 3 {
-        this.frame_samples = 2880
-    } else {
-        this.frame_samples = (480 as base.u32) << (config & 3)
+    this.frame_samples = this.toc_samples(config: this.parsed_toc >> 3)
+    count = this.toc_count(src: args.src)
+    if (count == 0) or ((count * this.frame_samples) > 5760) {
+        return "#invalid Opus packet"
     }
 
     cursor = 1
-    count = 1
     if code == 3 {
         if args.src.length() < 2 {
             return "#invalid Opus packet"
         }
         control = args.src[1] as base.u32
-        if ((control & 63) == 0) or ((control & 63) > 48) {
-            return "#invalid Opus packet"
-        }
-        count = control & 63
-        if (count * this.frame_samples) > 5760 {
-            return "#invalid Opus packet"
-        }
         cursor = 2
         vbr = (control & 128) <> 0
         if (control & 64) <> 0 {
@@ -106,7 +145,6 @@ pri func packet.parse!(src: roslice base.u8, self_delimited: base.bool) base.sta
             }
         }
     } else if code <> 0 {
-        count = 2
         vbr = (code == 2)
     }
 

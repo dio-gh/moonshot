@@ -21,17 +21,6 @@ enum {
   FLAC_PCM_MAX_CHANNELS = 8,
 };
 
-// The sampling frequencies that the Wuffs resampler takes, and 48 kHz.
-static inline bool flac_pcm_rate_supported(uint32_t rate) {
-  static const uint32_t rates[] = {7350,  8000,  11025, 12000,  16000,  22050,
-                                   24000, 32000, 44100, 48000,  64000,  88200,
-                                   96000, 176400, 192000, 352800, 384000};
-  for (size_t i = 0; i < sizeof rates / sizeof *rates; ++i) {
-    if (rates[i] == rate) return true;
-  }
-  return false;
-}
-
 // FFmpeg's FLAC channel layouts (libavcodec/flac.c) as AVChannel masks:
 // mono, stereo, 3.0, quad, 5.0, 5.1, 6.1 and 7.1. RFC 9639 section 9.1.3
 // names the same speakers, with FFmpeg calling the 5.0 and 5.1 surrounds
@@ -131,10 +120,7 @@ static inline void flac_pcm_upmix_matrix(struct aac_downmix_matrix* m) {
 static inline const char* flac_pcm_format(uint32_t rate, unsigned channels, uint32_t depth,
                                           struct aac_downmix_matrix* matrix) {
   memset(matrix, 0, sizeof *matrix);
-  if (!flac_pcm_rate_supported(rate)) {
-    return "This FLAC sample rate is not supported. Moonshot plays FLAC at 7.35 to 96 kHz, "
-           "176.4, 192, 352.8 and 384 kHz.";
-  }
+  if (!rate || rate > 0xFFFFF) return "Invalid FLAC sample rate.";
   if (channels < 1 || channels > FLAC_PCM_MAX_CHANNELS || depth < 4 || depth > 32) {
     return "Unsupported FLAC channel count or bit depth.";
   }
@@ -206,7 +192,8 @@ static inline uint64_t flac_pcm_segment_frames(uint32_t rate, uint64_t samples) 
   uint64_t length = aac_pcm_restart_lead(rate);
   if (samples < length + 1) return 0;
   uint64_t n = samples - length / 2;
-  // ceil(n * 48000 / rate), without overflow below 2^52 samples.
+  // ceil(n * 48000 / rate). Even one Hz is valid.
+  if (n / rate >= UINT64_MAX / AAC_PCM_SAMPLE_RATE) return UINT64_MAX;
   return n / rate * AAC_PCM_SAMPLE_RATE +
          (n % rate * AAC_PCM_SAMPLE_RATE + rate - 1) / rate;
 }
@@ -234,6 +221,7 @@ struct flac_pcm_follower {
   bool mono;
   bool prescale;
   audio_emit_pcm emit;
+  audio_continue keep_going;
   void* context;
   int16_t wide[AAC_PCM_CHUNK * 2];
   int16_t mixed[AAC_PCM_CHUNK];
@@ -306,6 +294,15 @@ static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_o
       return false;
     }
     origin_ns = f->zero_ns + offset;
+    if (out && out->fractional && out->active &&
+        wuffs_aac__fractional_resampler__next_output_frame(out->fractional) < frames) {
+      // The final interpolated phase may have waited for one more sample.
+      // Resolve it before the outgoing segment loses its layout and clock.
+      wuffs_aac__fractional_resampler__end_segment(out->fractional);
+      *result = aac_pcm_resample(out, NULL, 0, flac_pcm_follower_emit(f),
+                                 flac_pcm_follower_context(f), detail);
+      if (*result != AUDIO_DECODE_COMPLETE) return false;
+    }
   }
   // The emitted layout stays the first segment's.
   unsigned width = channels;
@@ -342,6 +339,8 @@ static inline bool flac_pcm_follow(struct flac_pcm_follower* f, struct aac_pcm_o
     bool restarted = out->restarted;
     aac_pcm_output_close(out);
     *out = next;
+    out->keep_going = f->keep_going;
+    out->keep_context = f->context;
     out->origin_ns = origin_ns;
     out->restarted = restarted;
     if (!f->open) f->layout = next.layout;

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "subtitle-index.h"
+#include "media-prefix.h"
 #include "../../ebml/matroska_avc_aac.h"
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
@@ -54,16 +55,13 @@ struct sub_index {
   bool has_decoder[MAX_SUB_TRACKS];
   uint32_t track_count;
   bool tracks_known;
-  int default_track;
+  int default_track, japanese_track;
   struct sub_font fonts[MAX_FONTS];
   uint32_t font_count;
   size_t font_total;
   uint32_t unsupported;
   // Some Matroska subtitle track is enabled.
   bool enabled_subtitles;
-  // Audio tracks, for the language rule (viewer_language.h): some audio
-  // track is enabled; an enabled or a disabled one is Japanese.
-  bool enabled_audio, japanese_enabled, japanese_disabled;
   // Indexer thread only.
   struct pending_track pending[MAX_SUB_TRACKS];
   uint32_t pending_count;
@@ -177,15 +175,6 @@ static void load_sidecars(struct sub_index* index) {
 static bool survey_track(void* context, const struct matroska_codec_track* t) {
   struct sub_index* index = context;
   if (index->cancel) return false;
-  if (t->type == 2) {
-    // As in mkv-audio.c: disabled audio plays only when no enabled one exists.
-    index->enabled_audio |= t->enabled;
-    if (viewer_language_japanese(t->language_bcp47[0] ? t->language_bcp47 : t->language)) {
-      if (t->enabled) index->japanese_enabled = true;
-      else index->japanese_disabled = true;
-    }
-    return true;
-  }
   if (t->codec != MATROSKA_SUBTITLE || t->type != 17) return true;
   // FFmpeg ignores FlagEnabled: disabled tracks are listed only when no
   // enabled subtitle track exists (index_matroska).
@@ -268,22 +257,20 @@ static bool on_attachment(void* context, const struct matroska_attachment* a) {
 }
 
 static void choose_default(struct sub_index* index) {
-  // The language rule (viewer_language.h) takes the Japanese audio tracks
-  // that may play: the enabled ones, else the disabled ones.
-  bool japanese = index->enabled_audio ? index->japanese_enabled : index->japanese_disabled;
+  // The decoder survey determines which audio will play, independently of this index.
   struct viewer_sub_candidate candidates[MAX_SUB_TRACKS];
   for (uint32_t i = 0; i < index->track_count; ++i) {
     const struct sub_track* t = index->tracks[i];
     candidates[i] = (struct viewer_sub_candidate){t->language, t->name, t->flag_default, t->flag_forced};
   }
-  index->default_track = viewer_default_subtitle(candidates, index->track_count, japanese);
+  index->default_track = viewer_default_subtitle(candidates, index->track_count, false);
+  index->japanese_track = viewer_default_subtitle(candidates, index->track_count, true);
 }
 
 static void index_matroska(struct sub_index* index) {
   FILE* file = open_read(index->path);
   if (!file) return;
-  uint8_t magic[4];
-  if (fread(magic, 1, 4, file) != 4 || memcmp(magic, "\x1A\x45\xDF\xA3", 4) || fseek(file, 0, SEEK_SET)) {
+  if (!viewer_read_ebml_prefix(file) || fseek(file, 0, SEEK_SET)) {
     fclose(file);
     return;
   }
@@ -376,7 +363,7 @@ struct sub_index* sub_index_open(const wchar_t* path, void* window) {
   if (!index) return NULL;
   index->path = _wcsdup(path);
   index->window = window;
-  index->default_track = -1;
+  index->default_track = index->japanese_track = -1;
   if (!index->path || !InitializeCriticalSectionEx(&index->lock, 0, 0)) {
     free(index->path);
     free(index);
@@ -415,7 +402,9 @@ struct sub_track* sub_index_track(const struct sub_index* index, uint32_t i) {
   return i < index->track_count ? index->tracks[i] : NULL;
 }
 bool sub_index_tracks_known(const struct sub_index* index) { return index->tracks_known; }
-int sub_index_default_track(const struct sub_index* index) { return index->default_track; }
+int sub_index_default_track(const struct sub_index* index, bool japanese) {
+  return japanese ? index->japanese_track : index->default_track;
+}
 uint32_t sub_index_font_count(const struct sub_index* index) { return index->font_count; }
 const void* sub_index_font(const struct sub_index* index, uint32_t i, size_t* size) {
   if (i >= index->font_count) return NULL;

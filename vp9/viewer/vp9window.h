@@ -23,6 +23,7 @@ struct bitmap {
   uint32_t view_offset;  // In cells from pixels.
   uint32_t view_width;
   uint32_t view_height;
+  bool view_hdr10;  // True only for a converted view in R10G10B10A2 PQ.
 };
 
 bool vp9_bitmap_convert(struct bitmap* bitmap, const struct vp9_play_frame* frame);
@@ -33,6 +34,8 @@ bool av1_store(struct bitmap*, const struct vp9_play_frame*);
 // av1_store plus the viewport conversion for the box tw x th (none if 0).
 bool av1_store_view(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
 bool av1_convert(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
+bool av1_store_output(struct bitmap*, const struct vp9_play_frame*, int tw, int th, bool hdr10);
+bool av1_convert_output(struct bitmap*, const struct vp9_play_frame*, int tw, int th, bool hdr10);
 // The size av1_convert produces for this viewport box.
 void av1_view_size(const struct vp9_play_frame*, int tw, int th, uint32_t* w, uint32_t* h);
 unsigned av1_queue_limit(size_t frame_bytes, unsigned ahead);
@@ -42,7 +45,7 @@ FILE* vp9_open_source(const wchar_t* path);
 extern unsigned vp9_test_index_delay_ms;
 int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
                     const wchar_t* trace_path, bool match_refresh, bool force_gdi, bool uncapped,
-                    unsigned ahead);
+                    unsigned ahead, bool ordered_chapters);
 void vp9_startup_error(const wchar_t* message);
 
 #endif

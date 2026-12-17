@@ -1,14 +1,18 @@
-// A gate for the fonts that subtitles attach (Matroska attachments, ASS
-// [Fonts]) before their bytes reach the Windows font parsers: the sfnt table
-// directory of a TrueType or OpenType font (OpenType 1.9, "Organization of
-// an OpenType Font"), or of every font of a TrueType Collection, must lie
-// within the bytes. A table may not start past the end; one may not run past
-// it either, except hmtx and vmtx, which FreeType also tolerates there
-// (sfobjs.c check_table_dir). A head (or bhed) table must be present. Table
-// checksums are not checked: real fonts often get them wrong.
+// Conservative gate for untrusted subtitle fonts. OpenType 1.9.1,
+// "OpenType font file", "head", "maxp", "hhea"/"hmtx", "vhea"/"vmtx",
+// "loca", "glyf", "name" and "cmap" at
+// https://learn.microsoft.com/en-us/typography/opentype/spec/
+//
+// This checks container structure and the references below. It does not
+// interpret outlines, programs or layout rules, or rely on checksums as a
+// security property. Unsupported or malformed fonts fall back to a family
+// already installed on the system. The face/table limits are player budgets.
+// All table offsets in a collection are relative to the whole collection.
 
 pub struct font_gate?(
-        unused : base.u32,
+    first : array[64] base.u64,  // table-directory ranges of this collection
+    limit : array[64] base.u64,
+    faces : base.u32[..= 64],
 )
 
 pri func font_gate.u32_at(src: roslice base.u8, at: base.u64) base.u32 {
@@ -37,60 +41,7 @@ pri func font_gate.u16_at(src: roslice base.u8, at: base.u64) base.u32 {
     return s.peek_u16be() as base.u32
 }
 
-// 1 when the offset table at at, and its table records, pass the gate.
-pri func font_gate.directory_ok(src: roslice base.u8, at: base.u64) base.u32 {
-    var version : base.u32
-    var count   : base.u64
-    var i       : base.u64
-    var record  : base.u64
-    var tag     : base.u32
-    var offset  : base.u64
-    var length  : base.u64
-    var size    : base.u64
-    var head    : base.bool
-
-    size = args.src.length()
-    if args.at > size {
-        return 0
-    }
-    if (size ~sat- args.at) < 12 {
-        return 0
-    }
-    version = this.u32_at(src: args.src, at: args.at)
-    if (version <> 0x0001_0000) and (version <> 0x4F54_544F) and
-            (version <> 0x7472_7565) and (version <> 0x7479_7031) {
-        return 0
-    }
-    count = this.u16_at(src: args.src, at: args.at ~sat+ 4) as base.u64
-    if (count == 0) or ((((size ~sat- args.at) ~sat- 12) / 16) < count) {
-        return 0
-    }
-    while i < count {
-        record = (args.at ~sat+ 12) ~sat+ (i ~mod* 16)
-        tag = this.u32_at(src: args.src, at: record)
-        if not this.tag_ok(tag: tag) {
-            return 0
-        }
-        offset = this.u32_at(src: args.src, at: record ~sat+ 8) as base.u64
-        length = this.u32_at(src: args.src, at: record ~sat+ 12) as base.u64
-        if offset > size {
-            return 0
-        }
-        if (length > (size ~sat- offset)) and (tag <> 0x686D_7478) and (tag <> 0x766D_7478) {
-            return 0
-        }
-        if (tag == 0x6865_6164) or (tag == 0x6268_6564) {
-            head = true
-        }
-        i ~sat+= 1
-    }
-    if head {
-        return 1
-    }
-    return 0
-}
-
-// Four printable ASCII characters (0x20 to 0x7E).
+// Four printable ASCII bytes.
 pri func font_gate.tag_ok(tag: base.u32) base.bool {
     var k : base.u32
     var c : base.u32
@@ -105,27 +56,472 @@ pri func font_gate.tag_ok(tag: base.u32) base.bool {
     return true
 }
 
-// 1 when src is a font that passes the gate, else 0.
-pub func font_gate.check(src: roslice base.u8) base.u32 {
-    var fonts : base.u64
-    var i     : base.u64
+pri func font_gate.intersects_directory(start: base.u64, end: base.u64) base.bool {
+    var n : base.u32
 
-    if this.u32_at(src: args.src, at: 0) <> 0x7474_6366 {
-        return this.directory_ok(src: args.src, at: 0)
+    while n < this.faces {
+        if n >= 64 {
+            return true
+        }
+        if (args.start < this.limit[n]) and (this.first[n] < args.end) {
+            return true
+        }
+        n += 1
     }
-    // A collection: ttcf, version, numFonts, then one offset per font.
-    fonts = this.u32_at(src: args.src, at: 8) as base.u64
-    if (fonts == 0) or (args.src.length() < 12) {
-        return 0
+    return false
+}
+
+// A directory is an offset table and some four-byte aligned records.
+// Distinct faces may share payloads but must have their own directories.
+pri func font_gate.add_directory!(src: roslice base.u8, at: base.u64, low: base.u64) base.bool {
+    var count : base.u64
+    var end : base.u64
+    var n : base.u32
+
+    if (args.at < args.low) or ((args.at & 3) <> 0) or ((args.src.length() ~sat- args.at) < 12) {
+        return false
     }
-    if ((args.src.length() ~sat- 12) / 4) < fonts {
-        return 0
+    count = this.u16_at(src: args.src, at: args.at ~sat+ 4) as base.u64
+    if (count < 1) or (count > 128) {
+        return false
     }
-    while i < fonts {
-        if this.directory_ok(src: args.src, at: this.u32_at(src: args.src, at: 12 ~sat+ (i ~mod* 4)) as base.u64) == 0 {
-            return 0
+    end = (args.at ~sat+ 12) ~sat+ (count ~mod* 16)
+    if (end > args.src.length()) or this.intersects_directory(start: args.at, end: end) {
+        return false
+    }
+    n = this.faces
+    if n >= 64 {
+        return false
+    }
+    this.first[n] = args.at
+    this.limit[n] = end
+    this.faces = n + 1
+    return true
+}
+
+// Name records (and version 1 language tags) index the common string
+// storage. Neither the record array nor a string may run beyond the table.
+pri func font_gate.names_ok(src: roslice base.u8, at: base.u64, size: base.u64) base.bool {
+    var ver : base.u32
+    var n : base.u64
+    var strings : base.u64
+    var i : base.u64
+    var p : base.u64
+    var langs : base.u64
+
+    if args.size < 6 {
+        return false
+    }
+    ver = this.u16_at(src: args.src, at: args.at)
+    n = this.u16_at(src: args.src, at: args.at ~sat+ 2) as base.u64
+    strings = this.u16_at(src: args.src, at: args.at ~sat+ 4) as base.u64
+    p = 6 ~sat+ (n ~mod* 12)
+    if (ver > 1) or (n == 0) or (p > strings) or (strings > args.size) {
+        return false
+    }
+    if ver == 1 {
+        if (p ~sat+ 2) > strings {
+            return false
+        }
+        langs = this.u16_at(src: args.src, at: args.at ~sat+ p) as base.u64
+        p ~sat+= 2
+        if (p ~sat+ (langs ~mod* 4)) > strings {
+            return false
+        }
+        while i < langs {
+            if not this.string_ok(src: args.src, at: args.at ~sat+ p, size: args.size ~sat- strings) {
+                return false
+            }
+            p ~sat+= 4
+            i ~sat+= 1
+        }
+    }
+    p = args.at ~sat+ 14
+    i = 0
+    while i < n {
+        if not this.string_ok(src: args.src, at: p, size: args.size ~sat- strings) {
+            return false
+        }
+        p ~sat+= 12
+        i ~sat+= 1
+    }
+    return true
+}
+
+pri func font_gate.string_ok(src: roslice base.u8, at: base.u64, size: base.u64) base.bool {
+    var n : base.u64
+    var offset : base.u64
+
+    n = this.u16_at(src: args.src, at: args.at) as base.u64
+    offset = this.u16_at(src: args.src, at: args.at ~sat+ 2) as base.u64
+    return (offset ~sat+ n) <= args.size
+}
+
+// Check the encoding directory, each subtable envelope and its primary
+// arrays. Multiple encoding records can point at the same subtable.
+pri func font_gate.cmap_ok(src: roslice base.u8, at: base.u64, size: base.u64) base.bool {
+    var n : base.u64
+    var i : base.u64
+    var offset : base.u64
+    var p : base.u64
+    var fmt : base.u32
+    var length : base.u64
+    var count : base.u64
+
+    if (args.size < 4) or (this.u16_at(src: args.src, at: args.at) <> 0) {
+        return false
+    }
+    n = this.u16_at(src: args.src, at: args.at ~sat+ 2) as base.u64
+    if (n == 0) or (n > 256) or ((4 ~sat+ (n ~mod* 8)) > args.size) {
+        return false
+    }
+    while i < n {
+        offset = this.u32_at(src: args.src, at: (args.at ~sat+ 8) ~sat+ (i ~mod* 8)) as base.u64
+        if (offset < (4 ~sat+ (n ~mod* 8))) or ((args.size ~sat- offset) < 6) {
+            return false
+        }
+        p = args.at ~sat+ offset
+        fmt = this.u16_at(src: args.src, at: p)
+        if fmt < 8 {
+            length = this.u16_at(src: args.src, at: p ~sat+ 2) as base.u64
+        } else if fmt == 14 {
+            length = this.u32_at(src: args.src, at: p ~sat+ 2) as base.u64
+        } else {
+            if (args.size ~sat- offset) < 8 {
+                return false
+            }
+            length = this.u32_at(src: args.src, at: p ~sat+ 4) as base.u64
+        }
+        if length > (args.size ~sat- offset) {
+            return false
+        }
+        if fmt == 0 {
+            if length < 262 {
+                return false
+            }
+        } else if fmt == 2 {
+            if length < 526 {
+                return false
+            }
+        } else if fmt == 4 {
+            if length < 24 {
+                return false
+            }
+            count = this.u16_at(src: args.src, at: p ~sat+ 6) as base.u64
+            if (count == 0) or ((count & 1) <> 0) or ((16 ~sat+ (count ~mod* 4)) > length) {
+                return false
+            }
+        } else if fmt == 6 {
+            if length < 10 {
+                return false
+            }
+            count = this.u16_at(src: args.src, at: p ~sat+ 8) as base.u64
+            if (10 ~sat+ (count ~mod* 2)) > length {
+                return false
+            }
+        } else if fmt == 8 {
+            if length < 8208 {
+                return false
+            }
+            count = this.u32_at(src: args.src, at: p ~sat+ 8204) as base.u64
+            if (8208 ~sat+ (count ~mod* 12)) > length {
+                return false
+            }
+        } else if fmt == 10 {
+            if length < 20 {
+                return false
+            }
+            count = this.u32_at(src: args.src, at: p ~sat+ 16) as base.u64
+            if (20 ~sat+ (count ~mod* 2)) > length {
+                return false
+            }
+        } else if (fmt == 12) or (fmt == 13) {
+            if length < 16 {
+                return false
+            }
+            count = this.u32_at(src: args.src, at: p ~sat+ 12) as base.u64
+            if (16 ~sat+ (count ~mod* 12)) > length {
+                return false
+            }
+        } else if fmt == 14 {
+            if length < 10 {
+                return false
+            }
+            count = this.u32_at(src: args.src, at: p ~sat+ 6) as base.u64
+            if (10 ~sat+ (count ~mod* 11)) > length {
+                return false
+            }
+        } else {
+            return false
         }
         i ~sat+= 1
+    }
+    return true
+}
+
+// Check the glyph range vector including the final sentinel. A repeated
+// offset denotes an empty glyph. Every non-empty glyph needs its header.
+pri func font_gate.locations_ok(src: roslice base.u8, at: base.u64, size: base.u64, wide: base.u32, glyphs: base.u64, bytes: base.u64) base.bool {
+    var p : base.u64
+    var i : base.u64
+    var last : base.u64
+    var curr : base.u64
+
+    if args.wide > 1 {
+        return false
+    }
+    if (args.glyphs ~sat+ 1) > (args.size / (2 + ((args.wide * 2) as base.u64))) {
+        return false
+    }
+    p = args.at
+    while i <= args.glyphs {
+        if args.wide == 0 {
+            curr = (this.u16_at(src: args.src, at: p) as base.u64) ~mod* 2
+            p ~sat+= 2
+        } else {
+            curr = this.u32_at(src: args.src, at: p) as base.u64
+            p ~sat+= 4
+        }
+        if (curr > args.bytes) or (curr < last) or ((i == 0) and (curr <> 0)) {
+            return false
+        }
+        if (curr <> last) and ((curr ~sat- last) < 10) {
+            return false
+        }
+        last = curr
+        i ~sat+= 1
+    }
+    return true
+}
+
+pri func font_gate.metrics_ok(src: roslice base.u8, at: base.u64, size: base.u64, glyphs: base.u64) base.bool {
+    var n : base.u64
+
+    n = this.u16_at(src: args.src, at: args.at ~sat+ 34) as base.u64
+    // n long metrics (4 bytes each) and glyphs-n extra bearings (2 each).
+    return (n > 0) and (n <= args.glyphs) and (((n ~sat+ args.glyphs) ~mod* 2) <= args.size)
+}
+
+pri func font_gate.face_ok(src: roslice base.u8, at: base.u64, low: base.u64, high: base.u64) base.bool {
+    var version : base.u32
+    var count : base.u64
+    var i : base.u64
+    var j : base.u64
+    var r : base.u64
+    var s : base.u64
+    var tag : base.u32
+    var offset : base.u64
+    var length : base.u64
+    var start : base.u64
+    var span : base.u64
+    var head : base.u64
+    var glyphs : base.u64
+    var units : base.u32
+    var hhea : base.u64
+    var hmtx : base.u64
+    var vhea : base.u64
+    var vmtx : base.u64
+    var loca : base.u64
+    var offsets : base.u64
+    var glyf : base.u64
+    var cff : base.bool
+    var names : base.bool
+    var cmap : base.bool
+    var has_post : base.bool
+    var os2 : base.bool
+
+    version = this.u32_at(src: args.src, at: args.at)
+    if (version <> 0x0001_0000) and (version <> 0x7472_7565) and (version <> 0x4F54_544F) {
+        return false
+    }
+    // add_directory! has already bounded the record count to 128.
+    count = this.u16_at(src: args.src, at: args.at ~sat+ 4) as base.u64
+    r = args.at ~sat+ 12
+    while i < count {
+        tag = this.u32_at(src: args.src, at: r)
+        offset = this.u32_at(src: args.src, at: r ~sat+ 8) as base.u64
+        length = this.u32_at(src: args.src, at: r ~sat+ 12) as base.u64
+        if (not this.tag_ok(tag: tag)) or ((offset & 3) <> 0) or
+                (offset < args.low) or ((offset ~sat+ length) > args.high) or
+                this.intersects_directory(start: offset, end: offset ~sat+ length) {
+            return false
+        }
+        // Unlike a collection sharing data between faces, a face never
+        // needs overlapping tables. No two records may claim the same tag.
+        j = 0
+        s = args.at ~sat+ 12
+        while j < i {
+            start = this.u32_at(src: args.src, at: s ~sat+ 8) as base.u64
+            span = this.u32_at(src: args.src, at: s ~sat+ 12) as base.u64
+            if (tag == this.u32_at(src: args.src, at: s)) or
+                    ((span > 0) and (length > 0) and (start < (offset ~sat+ length)) and (offset < (start ~sat+ span))) {
+                return false
+            }
+            s ~sat+= 16
+            j ~sat+= 1
+        }
+        if tag == 0x6865_6164 {  // head
+            if (length < 54) or (this.u32_at(src: args.src, at: offset) <> 0x0001_0000) or
+                    (this.u32_at(src: args.src, at: offset ~sat+ 12) <> 0x5F0F_3CF5) {
+                return false
+            }
+            units = this.u16_at(src: args.src, at: offset ~sat+ 18)
+            if (units < 16) or (units > 16384) {
+                return false
+            }
+            head = offset
+        } else if tag == 0x6D61_7870 {  // maxp
+            if length < 6 {
+                return false
+            }
+            if version == 0x4F54_544F {
+                if this.u32_at(src: args.src, at: offset) <> 0x0000_5000 {
+                    return false
+                }
+            } else if (length < 32) or (this.u32_at(src: args.src, at: offset) <> 0x0001_0000) {
+                return false
+            }
+            glyphs = this.u16_at(src: args.src, at: offset ~sat+ 4) as base.u64
+        } else if tag == 0x6868_6561 {  // hhea
+            if length < 36 {
+                return false
+            }
+            hhea = offset
+        } else if tag == 0x686D_7478 {  // hmtx
+            hmtx = length
+        } else if tag == 0x7668_6561 {  // vhea
+            if length < 36 {
+                return false
+            }
+            vhea = offset
+        } else if tag == 0x766D_7478 {  // vmtx
+            if length == 0 {
+                return false
+            }
+            vmtx = length
+        } else if tag == 0x6E61_6D65 {  // name
+            names = this.names_ok(src: args.src, at: offset, size: length)
+        } else if tag == 0x636D_6170 {  // cmap
+            cmap = this.cmap_ok(src: args.src, at: offset, size: length)
+        } else if tag == 0x4F53_2F32 {  // OS/2
+            os2 = length >= 68
+        } else if tag == 0x706F_7374 {  // post
+            has_post = length >= 32
+        } else if tag == 0x6C6F_6361 {  // loca
+            loca = offset
+            offsets = length
+        } else if tag == 0x676C_7966 {  // glyf
+            if version == 0x4F54_544F {
+                return false
+            }
+            glyf = length
+        } else if (tag == 0x4346_4620) or (tag == 0x4346_4632) {  // CFF or CFF2
+            if cff or (version <> 0x4F54_544F) or (length < 5) {
+                return false
+            }
+            // Only check the outer CFF header, never interpret charstrings.
+            span = ((this.u16_at(src: args.src, at: offset ~sat+ 2) >> 8) & 255) as base.u64
+            if tag == 0x4346_4620 {
+                if ((this.u16_at(src: args.src, at: offset) >> 8) <> 1) or (span < 4) or ((span ~sat+ 2) > length) {
+                    return false
+                }
+            } else {
+                if ((this.u16_at(src: args.src, at: offset) >> 8) <> 2) or (span < 5) or
+                        ((span ~sat+ (this.u16_at(src: args.src, at: offset ~sat+ 3) as base.u64)) > length) {
+                    return false
+                }
+            }
+            cff = true
+        }
+        r ~sat+= 16
+        i ~sat+= 1
+    }
+    if (head == 0) or (glyphs == 0) or (hhea == 0) or (not cmap) or (not names) or (not os2) or (not has_post) {
+        return false
+    }
+    if not this.metrics_ok(src: args.src, at: hhea, size: hmtx, glyphs: glyphs) {
+        return false
+    }
+    if (vhea <> 0) or (vmtx <> 0) {
+        if (vhea == 0) or (not this.metrics_ok(src: args.src, at: vhea, size: vmtx, glyphs: glyphs)) {
+            return false
+        }
+    }
+    if version == 0x4F54_544F {
+        return cff and (loca == 0)
+    }
+    return (loca <> 0) and (glyf <> 0) and
+            this.locations_ok(src: args.src, at: loca, size: offsets, wide: this.u16_at(src: args.src, at: head ~sat+ 50),
+                glyphs: glyphs, bytes: glyf)
+}
+
+// All top-level ranges are measured in bytes from the start of src.
+// At most 64 directories, 128 records per directory, 256 cmap entries
+// and 65536 glyph offsets per face, even with repeated collection offsets.
+pub func font_gate.check!(src: roslice base.u8) base.u32 {
+    var version : base.u32
+    var fonts : base.u64
+    var low : base.u64
+    var high : base.u64
+    var p : base.u64
+    var i : base.u32
+    var tag : base.u32
+    var sig : base.u64
+    var size : base.u64
+    var added : base.bool
+
+    this.faces = 0
+    high = args.src.length()
+    if (high < 12) or (high > 0x0400_0000) {
+        return 0
+    }
+    if this.u32_at(src: args.src, at: 0) == 0x7474_6366 {  // ttcf
+        version = this.u32_at(src: args.src, at: 4)
+        fonts = this.u32_at(src: args.src, at: 8) as base.u64
+        if ((version <> 0x0001_0000) and (version <> 0x0002_0000)) or (fonts == 0) or (fonts > 64) {
+            return 0
+        }
+        low = 12 ~sat+ (fonts ~mod* 4)
+        if version == 0x0002_0000 {
+            p = low
+            low ~sat+= 12
+            if low > high {
+                return 0
+            }
+            tag = this.u32_at(src: args.src, at: p)
+            size = this.u32_at(src: args.src, at: p ~sat+ 4) as base.u64
+            sig = this.u32_at(src: args.src, at: p ~sat+ 8) as base.u64
+            if (tag <> 0) or (size <> 0) or (sig <> 0) {
+                if (tag <> 0x4453_4947) or (size == 0) or (sig < low) or ((sig ~sat+ size) <> high) {
+                    return 0
+                }
+                high = sig
+            }
+        }
+        p = 12
+        while (i as base.u64) < fonts {
+            added = this.add_directory!(src: args.src, at: this.u32_at(src: args.src, at: p) as base.u64, low: low)
+            if not added {
+                return 0
+            }
+            i ~sat+= 1
+            p ~sat+= 4
+        }
+    } else {
+        added = this.add_directory!(src: args.src, at: 0, low: 0)
+        if not added {
+            return 0
+        }
+    }
+    i = 0
+    while i < this.faces {
+        if i >= 64 {
+            return 0
+        }
+        if (this.limit[i] > high) or (not this.face_ok(src: args.src, at: this.first[i], low: low, high: high)) {
+            return 0
+        }
+        i += 1
     }
     return 1
 }

@@ -409,18 +409,26 @@ void av1_view_size(const struct vp9_play_frame* f, int tw, int th, uint32_t* w, 
 }
 
 bool av1_store_view(struct bitmap* bitmap, const struct vp9_play_frame* f, int tw, int th) {
+  return av1_store_output(bitmap, f, tw, th, false);
+}
+
+bool av1_store_output(struct bitmap* bitmap, const struct vp9_play_frame* f, int tw, int th,
+                      bool hdr10) {
   if (!valid(f)) return false;
   size_t native = (f->bytes + 3) / 4;
   uint32_t vw = 0, vh = 0;
   if (tw > 0 && th > 0) av1_view_size(f, tw, th, &vw, &vh);
   size_t view = (size_t)vw * vh;
   if (!allocate_bitmap(bitmap, native + view) || !av1_store(bitmap, f)) return false;
+  bitmap->view_hdr10 = false;
   if (view) {
+    hdr10 = hdr10 && hdr_frame_can_output_pq(f);
     // Capacity suffices, so av1_convert writes in place without reallocating.
     struct bitmap out = {.pixels = bitmap->pixels + native, .capacity = view};
-    if (av1_convert(&out, &bitmap->av1, tw, th) && out.pixels == bitmap->pixels + native &&
+    if (av1_convert_output(&out, &bitmap->av1, tw, th, hdr10) && out.pixels == bitmap->pixels + native &&
         out.width == vw && out.height == vh) {
       bitmap->view_offset = (uint32_t)native;
+      bitmap->view_hdr10 = hdr10;
       bitmap->view_width = vw;
       bitmap->view_height = vh;
     }
@@ -431,19 +439,31 @@ bool av1_store_view(struct bitmap* bitmap, const struct vp9_play_frame* f, int t
 // Return native pixels for the renderer unless we can fuse the exact
 // half-scale result or skip at least half the conversions by sampling sparsely.
 bool av1_convert(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th) {
-  if (!valid(f)) return false;
+  return av1_convert_output(out, f, tw, th, false);
+}
+
+bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
+                        bool hdr10) {
+  if (!valid(f) || (hdr10 && !hdr_frame_can_output_pq(f))) return false;
+  out->width = out->height = 0;
+  out->view_hdr10 = hdr10;
   // PQ, HLG and BT.2020 pictures: the exact conversion of hdr.md section 3
   // at full size (the renderer scales). Every pixel is the same on any
   // number of threads.
   struct hdr_frame hdr;
   if (hdr_frame_begin(&hdr, f, NULL)) {
-    if (!allocate_bitmap(out, (size_t)f->width * f->height)) return false;
+    if (!allocate_bitmap(out, (size_t)f->width * f->height)) {
+      hdr_frame_end(&hdr);
+      return false;
+    }
     hdr.out = out->pixels;
+    hdr.hdr10 = hdr10;
     bool ok = false;
 #ifdef AV1_PIXELS_POOL
     if (!hdr_parallel(&hdr, f->height, &ok))
 #endif
       ok = hdr_frame_rows(&hdr, 0, f->height);
+    hdr_frame_end(&hdr);
     if (!ok) return false;
     out->width = f->width;
     out->height = f->height;

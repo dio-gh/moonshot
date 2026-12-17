@@ -54,6 +54,8 @@ enum {
   ID_CUE_CLUSTER_POSITION = 0xF1,
   ID_CUE_CODEC_STATE = 0xEA,
   ID_INFO = 0x1549A966,
+  ID_SEGMENT_UUID = 0x73A4,
+  ID_CHAPTERS = 0x1043A770,
   ID_TIMESTAMP_SCALE = 0x2AD7B1,
   ID_TRACKS = 0x1654AE6B,
   ID_TRACK_ENTRY = 0xAE,
@@ -177,8 +179,13 @@ struct scan {
   uint64_t lazy_tracks_offset;
   uint64_t cues_offset;
   // A SeekHead that the first SeekHead names, as mkvmerge writes one after
-  // the Clusters for its Cues. Followed for on_cue only.
+  // the Clusters for its Cues. Followed for on_cue and chapters.
   uint64_t chained_seek_head_offset;
+  uint64_t chapters_offset;
+  uint64_t read_chapters_offset;
+  size_t chapters_bytes;
+  struct matroska_chapter_data chapters;
+  bool (*probe_live)(void*);
   // Attachments named in the SeekHead, read before the first Cluster; the
   // element is then skipped when the scan reaches it.
   uint64_t attachments_offset;
@@ -855,6 +862,7 @@ static bool read_seek_entry(struct scan* scanner, const struct ebml_element* e) 
       if (scanner->seek_id == ID_INFO && !scanner->lazy_info_offset) scanner->lazy_info_offset = absolute;
       if (scanner->seek_id == ID_TRACKS && !scanner->lazy_tracks_offset) scanner->lazy_tracks_offset = absolute;
       if (scanner->seek_id == ID_CUES) scanner->cues_offset = absolute;
+      if (scanner->seek_id == ID_CHAPTERS && !scanner->chapters_offset) scanner->chapters_offset = absolute;
       if (scanner->seek_id == ID_SEEK_HEAD && !scanner->chained_seek_head_offset) {
         scanner->chained_seek_head_offset = absolute;
       }
@@ -876,6 +884,7 @@ static bool load_metadata(struct scan* scanner, uint32_t expected_id, uint64_t o
   uint64_t end = e.payload_offset + e.size;
   if (!dispatch(scanner, &e)) return false;
   while (wuffs_base__io_buffer__reader_position(&stream->src) < end) {
+    if (scanner->probe_live && !scanner->probe_live(scanner->context)) return false;
     if (ebml_stream_next(stream, &e) != 1) return fail("incomplete SeekHead metadata target");
     if (scanner->in_track && e.depth < 3 && !finish_track(scanner)) return false;
     if (!dispatch(scanner, &e)) return false;
@@ -1050,6 +1059,39 @@ static bool read_attachments(struct scan* scanner, const struct ebml_element* el
   return true;
 }
 
+// A recurring Chapters element is a copy of the same top-level element.
+// Never merge independent payloads or let repeated copies exhaust memory.
+static bool read_chapters(struct scan* scanner, const struct ebml_element* e) {
+  if (e->header_offset == scanner->read_chapters_offset) return skip(scanner, e);
+  if (e->unknown || !e->size || e->size > MAX_SEEK_METADATA - scanner->chapters_bytes) {
+    return fail("invalid or oversized Chapters");
+  }
+  size_t size = (size_t)e->size;
+  scanner->chapters_bytes += size;
+  uint8_t* data = malloc(size);
+  if (!data) return fail("allocating Chapters failed");
+  for (size_t pos = 0; pos < size;) {
+    size_t n = size - pos;
+    if (n > EBML_MAX_CHUNK_SIZE) n = EBML_MAX_CHUNK_SIZE;
+    if ((scanner->options.cancel && *scanner->options.cancel) ||
+        (scanner->probe_live && !scanner->probe_live(scanner->context)) ||
+        !ebml_stream_consume(&scanner->stream, n, data + pos, NULL)) {
+      free(data);
+      return false;
+    }
+    pos += n;
+  }
+  if (scanner->chapters.bytes) {
+    bool same = size == scanner->chapters.size && !memcmp(data, scanner->chapters.bytes, size);
+    free(data);
+    return same || fail("conflicting Chapters");
+  }
+  scanner->chapters.bytes = data;
+  scanner->chapters.size = size;
+  scanner->read_chapters_offset = e->header_offset;
+  return true;
+}
+
 static bool start_clusters(struct scan* scanner, const struct ebml_element* first) {
   struct ebml_stream* stream = &scanner->stream;
   // Without any Info, FFmpeg uses the default TimestampScale.
@@ -1062,19 +1104,22 @@ static bool start_clusters(struct scan* scanner, const struct ebml_element* firs
   if (!scanner->mapped_count && !scanner->options.survey) {
     return fail("missing AVC/HEVC/AAC/FLAC tracks");
   }
-  bool need_chain = scanner->options.on_cue && !scanner->cues_offset && !scanner->loaded_cues &&
-                    scanner->chained_seek_head_offset > first->header_offset;
+  bool seek_cues = scanner->options.on_cue && !scanner->cues_offset && !scanner->loaded_cues;
+  bool seek_chapters = scanner->options.chapters && !scanner->chapters_offset && !scanner->chapters.bytes;
+  bool need_chain = (seek_cues || seek_chapters) && scanner->chained_seek_head_offset > first->header_offset;
   if (need_chain) {
     // FFmpeg reads such a SeekHead too (matroska_parse_seekhead_entry). One
     // that does not read leaves the Cues unknown, as before.
     uint64_t chained = scanner->chained_seek_head_offset;
     scanner->chained_seek_head_offset = 0;
     if (!load_metadata(scanner, ID_SEEK_HEAD, chained)) {
-      scanner->cues_offset = 0;
-      if (stream->io_error) return false;
+      if (seek_cues) scanner->cues_offset = 0;
+      if (seek_chapters || stream->io_error) return false;
     }
     stream->depth = 1;
   }
+  bool need_chapters = scanner->options.chapters && !scanner->chapters.bytes && scanner->chapters_offset;
+  if (need_chapters && !load_metadata(scanner, ID_CHAPTERS, scanner->chapters_offset)) return false;
   bool need_cues = scanner->options.on_cue && scanner->cues_offset && !scanner->loaded_cues;
   if (need_cues) {
     if (scanner->cues_offset >= stream->parents[0].end ||
@@ -1125,7 +1170,8 @@ static bool start_clusters(struct scan* scanner, const struct ebml_element* firs
     scanner->cluster_timestamp = 0;
     return ebml_stream_enter(stream, &cluster);
   }
-  if ((need_info || need_tracks || need_chain || need_cues || need_attachments) && !seek_input(scanner, first->payload_offset)) return false;
+  if ((need_info || need_tracks || need_chain || need_cues || need_attachments || need_chapters) &&
+      !seek_input(scanner, first->payload_offset)) return false;
   scanner->clusters = true;
   scanner->rescan = false;
   scanner->cluster_offset = first->header_offset;
@@ -1205,6 +1251,9 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
         if (scanner->info && scanner->tracks) return read_cues(scanner, e);
         if (scanner->seekable) scanner->cues_offset = e->header_offset;
         return skip(scanner, e);
+      case ID_CHAPTERS:
+        if (!scanner->options.chapters) return skip(scanner, e);
+        return read_chapters(scanner, e);
       case ID_ATTACHMENTS:
         if (!scanner->options.on_attachment || e->unknown) break;
         if (scanner->loaded_attachments && e->header_offset == scanner->read_attachments_offset) return skip(scanner, e);
@@ -1229,6 +1278,16 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
     return ebml_stream_enter(&scanner->stream, e);
   }
   if (depth == 3 && parent == ID_SEEK) return read_seek_entry(scanner, e);
+  if (depth == 2 && parent == ID_INFO && id == ID_SEGMENT_UUID && scanner->options.chapters) {
+    static const uint8_t empty[16] = {0};
+    uint8_t uuid[16];
+    if (e->size != sizeof uuid || !ebml_stream_consume(&scanner->stream, sizeof uuid, uuid, NULL) ||
+        !memcmp(uuid, empty, sizeof uuid)) return fail("invalid SegmentUUID");
+    if (memcmp(scanner->chapters.uuid, empty, sizeof uuid) &&
+        memcmp(scanner->chapters.uuid, uuid, sizeof uuid)) return fail("conflicting SegmentUUID");
+    memcpy(scanner->chapters.uuid, uuid, sizeof uuid);
+    return true;
+  }
   if (depth == 2 && parent == ID_INFO && id == 0x4489 && scanner->options.info_duration) {
     double duration;
     if (!read_float(scanner, e, &duration)) return fail("invalid Duration");
@@ -1405,7 +1464,7 @@ static void note_element(struct scan* scanner, const struct ebml_element* e) {
   if (e->depth == 1 && parent == EBML_ID_SEGMENT) {
     known |= e->id == ID_SEEK_HEAD || e->id == ID_INFO || e->id == ID_TRACKS ||
              e->id == ID_CUES || e->id == 0x1254C367 || e->id == ID_ATTACHMENTS ||
-             e->id == 0x1043A770 || e->id == EBML_ID_CLUSTER;
+             e->id == ID_CHAPTERS || e->id == EBML_ID_CLUSTER;
   } else if (e->depth == 2 && parent == EBML_ID_CLUSTER) {
     // SimpleBlock, BlockGroup, Timestamp, Position, PrevSize.
     known |= e->id == ID_SIMPLE_BLOCK || e->id == ID_BLOCK_GROUP || e->id == ID_TIMESTAMP ||
@@ -1467,11 +1526,72 @@ static bool init_file_size(struct scan* scanner, FILE* input) {
   return true;
 }
 
+// The optional playback probe cannot infer absence from a SeekHead. Walk
+// all Segment children, including late and recurring Chapters. Ignore
+// directory offsets and skip packet contents, even in unsized Clusters.
+static bool probe_skip(struct scan* scanner, const struct ebml_element* e) {
+  struct ebml_stream* stream = &scanner->stream;
+  if (e->unknown || e->payload_offset > scanner->file_size ||
+      e->size > scanner->file_size - e->payload_offset) return false;
+  if (e->size <= stream->src.meta.wi - stream->src.meta.ri) return skip(scanner, e);
+  return seek_input(scanner, e->payload_offset + e->size);
+}
+
+bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
+                             bool (*live)(void*), void* context) {
+  if (!input || !result || result->bytes) return false;
+  struct scan* scanner = calloc(1, sizeof *scanner);
+  if (!scanner) return false;
+  scanner->options.survey = true;  // Matroska or WebM.
+  scanner->options.chapters = result;
+  scanner->probe_live = live;
+  scanner->context = context;
+  struct ebml_stream* stream = &scanner->stream;
+  // Keep speculative read-ahead small when skipping large Clusters. Bound
+  // header work even on hostile runs of tiny Void or unknown-size children.
+  bool ok = ebml_stream_init(stream, input, 256) && init_file_size(scanner, input) &&
+            scanner->seekable;
+  wuffs_ebml__decoder__set_lenient_element_ids(&stream->decoder, true);
+  unsigned remaining = 1U << 24;
+  while (ok) {
+    if ((live && !live(context)) || !remaining--) {
+      ok = false;
+      break;
+    }
+    struct ebml_element e;
+    int next = ebml_stream_next(stream, &e);
+    if (next != 1) {
+      ok = next == 0 && scanner->segment;
+      break;
+    }
+    if (e.depth == 1 && stream->parents[0].id == EBML_ID_SEGMENT) {
+      if (e.id == EBML_ID_CLUSTER && e.unknown) {
+        ok = ebml_stream_enter(stream, &e);
+        continue;
+      }
+      if (e.id != ID_INFO && e.id != ID_CHAPTERS) {
+        ok = probe_skip(scanner, &e);
+        continue;
+      }
+    }
+    if (e.depth == 2 && stream->parents[1].id == EBML_ID_CLUSTER) {
+      ok = probe_skip(scanner, &e);
+      continue;
+    }
+    ok = dispatch(scanner, &e);
+  }
+  if (ok) *result = scanner->chapters;
+  else free(scanner->chapters.bytes);
+  free(scanner);
+  return ok;
+}
+
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,
                                 void* context, matroska_track_callback on_track,
                                 matroska_packet_callback on_packet) {
   if (!options || !on_track || (!on_packet && !options->metadata_only) ||
-      (options->survey && !options->metadata_only)) {
+      (options->survey && !options->metadata_only) ||
+      (options->chapters && options->chapters->bytes)) {
     return fail("missing scan options or required callbacks");
   }
   struct scan* scanner = calloc(1, sizeof *scanner);
@@ -1540,6 +1660,11 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
   }
   free(scanner->tracks_by_number);
   free(scanner->cue_positions);
+  if (ok && options->chapters) {
+    *options->chapters = scanner->chapters;
+  } else {
+    free(scanner->chapters.bytes);
+  }
   free(scanner->data);
   free(scanner);
   return ok;

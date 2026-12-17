@@ -8,6 +8,7 @@
 // the video units the base.
 #define WUFFS_NONMONOLITHIC
 #include "wuffs-flac.c"
+#include "wuffs-sniff.c"
 #include "wuffs-aac.c"
 #include "flac-pcm.h"
 
@@ -122,19 +123,17 @@ static uint64_t raw_start(FILE* file, wuffs_flac__stream_parser* parser,
   if (_fseeki64(file, 0, SEEK_END)) return found;
   int64_t size = _ftelli64(file);
   size_t n = size < 0 ? 0 : (uint64_t)size < RAW_READ ? (size_t)size : RAW_READ;
-  uint8_t* data = n ? malloc(n) : NULL;
+  // A single Block or sample can contain consecutive FLAC frames. Rule
+  // out containers before allocating a decoder and its sample workspace.
+  uint8_t prefix[8];
+  if (n < sizeof prefix || !read_at(file, 0, prefix, sizeof prefix) ||
+      (wuffs_sniff__prefix(slice(prefix, sizeof prefix)) & WUFFS_SNIFF__SKIP_RAW_FLAC)) {
+    return found;
+  }
+  uint8_t* data = malloc(n);
   wuffs_flac__decoder* decoder = malloc(sizeof__wuffs_flac__decoder());
   uint8_t* cells = malloc((size_t)65535 * FLAC_PCM_MAX_CHANNELS * 8);
-  // Containers that can carry FLAC frames back to back, in a Matroska Block
-  // or an MP4 sample, are never raw streams, nor are Ogg, RIFF or ID3.
-  bool container = n >= 8 && data &&
-                   read_at(file, 0, data, 8) &&
-                   (!memcmp(data, "\x1A\x45\xDF\xA3", 4) || !memcmp(data, "OggS", 4) ||
-                    !memcmp(data, "RIFF", 4) || !memcmp(data, "ID3", 3) ||
-                    !memcmp(data + 4, "ftyp", 4) || !memcmp(data + 4, "moov", 4) ||
-                    !memcmp(data + 4, "mdat", 4) || !memcmp(data + 4, "free", 4) ||
-                    !memcmp(data + 4, "wide", 4) || !memcmp(data + 4, "skip", 4));
-  if (!container && data && decoder && cells && read_at(file, 0, data, n)) {
+  if (data && decoder && cells && read_at(file, 0, data, n)) {
     size_t limit = n < RAW_SEARCH ? n : RAW_SEARCH;
     for (size_t at = 0; at < limit && found == UINT64_MAX;) {
       uint64_t index = wuffs_flac__stream_parser__find_sync(parser, slice(data + at, limit - at));
@@ -506,6 +505,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   run->keep_going = keep_going;
   run->context = context;
   run->follow.emit = emit;
+  run->follow.keep_going = keep_going;
   run->follow.context = context;
   struct stream* s = &run->s;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;

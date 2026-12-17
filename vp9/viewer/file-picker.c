@@ -124,7 +124,10 @@ static HWND owner;
 static bool warning;
 
 static void refuse(HWND window) {
-  if (warning) return;
+  // The shell restores folders and initializes its controls before Show
+  // makes the dialog visible. Keep rejecting invalid names and navigation,
+  // but don't place a modal warning over a hidden picker during startup.
+  if (warning || !window || !IsWindowVisible(window)) return;
   warning = true;
   MessageBoxW(window, refusal, L"Moonshot", MB_OK | MB_ICONWARNING);
   warning = false;
@@ -151,7 +154,7 @@ static LRESULT CALLBACK guard_combo(HWND window, UINT msg, WPARAM w, LPARAM l,
              (HIWORD(w) == EN_UPDATE || HIWORD(w) == EN_CHANGE) &&
              GetParent((HWND)l) == window && !edit_ok((HWND)l)) {
     SetWindowTextW((HWND)l, L"");
-    refuse(owner);
+    if (IsWindowVisible((HWND)l)) refuse(owner);
     return 0;
   }
   return DefSubclassProc(window, msg, w, l);
@@ -165,7 +168,7 @@ static LRESULT CALLBACK guard_edit(HWND window, UINT msg, WPARAM w, LPARAM l,
   if (msg == WM_NCDESTROY) {
     RemoveWindowSubclass(window, guard_edit, id);
   } else if (active && msg == WM_SETTEXT && l && !typed_name_ok((const wchar_t*)l)) {
-    refuse(owner);
+    if (IsWindowVisible(window)) refuse(owner);
     return FALSE;
   }
   return DefSubclassProc(window, msg, w, l);

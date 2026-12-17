@@ -4,12 +4,10 @@
 //   1. Resolve every run: font (the real face GDI selects, as VSFilter,
 //      attached fonts included, falling back to Arial, then Segoe UI),
 //      VSFilter cell-height em size from GDI's ascent and descent,
-//      horizontal stretch (scale_x, scale_y; not the PlayRes aspect: as in
-//      libass with storage size = frame size, glyphs scale with the frame
-//      height alone, unless the script gives LayoutResX/Y, then by frame
-//      aspect / LayoutRes aspect),
+//      horizontal stretch (scale_x, scale_y, and frame aspect divided
+//      by LayoutRes aspect or the storage aspect of anamorphic ASS),
 //      spacing, outline, shadow.
-//   2. Measure advances with GDI at a 1024 px reference em (near-linear,
+//   2. Measure advances with GDI at a 2048 px reference em (near-linear,
 //      unhinted widths), split paragraphs at hard breaks, wrap at spaces
 //      (libass wrap styles 0..3), trim spaces at line ends, and stack lines
 //      with per-line ascent/descent maxima.
@@ -66,7 +64,9 @@
 
 namespace {
 
-constexpr int kRefEm = 1024;                 // GDI measuring em, pixels
+// GDI returns integral advances. A 2048-unit TrueType em (e.g. Arial)
+// measured at half-size accumulates rounding across a long line.
+constexpr int kRefEm = 2048;                 // GDI measuring em, pixels
 constexpr uint32_t kMaxActive = 256;         // events drawn per paint
 constexpr uint32_t kMaxRuns = 1024;          // runs per event
 constexpr uint32_t kMaxChars = 8192;         // UTF-16 units per event
@@ -151,6 +151,8 @@ struct glyph_slot {
   uint32_t key;           // UTF-16 code unit + 1; 0 marks an empty slot
   uint32_t first, count;  // range in font_entry::gpts and gtypes
   bool missing;           // no outline in the GDI font: GDI+ draws it
+  LONG ink_x;             // unhinted black box in kRefEm units
+  UINT ink_width;
 };
 
 struct font_entry {
@@ -214,7 +216,7 @@ bool same_event(const event_key& a, const event_key& b, bool same_index = true) 
 struct raster_key {
   int box_w, box_h, play_x, play_y;
   uint32_t font_gen;  // bumped when attached fonts are added or cleared
-  int layout_x, layout_y;  // the track's LayoutResX/Y, 0 when absent
+  int layout_x, layout_y;  // LayoutRes, or storage for anamorphic ASS
 };
 
 bool same_raster(const raster_key& a, const raster_key& b) {
@@ -557,7 +559,7 @@ const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch) {
     mask = f->gslots.size() - 1;
     for (h = (key * 2654435761u) & mask; f->gslots[h].key;) h = (h + 1) & mask;
   }
-  glyph_slot slot = {key, (uint32_t)f->gpts.size(), 0, true};
+  glyph_slot slot = {key, (uint32_t)f->gpts.size(), 0, true, 0, 0};
   HGDIOBJ old = SelectObject(r->measure_dc, f->measure);
   WORD index = 0xFFFF;
   if (GetGlyphIndicesW(r->measure_dc, &ch, 1, &index, GGI_MARK_NONEXISTING_GLYPHS) == 1 &&
@@ -573,6 +575,8 @@ const glyph_slot* glyph_of(worker_ctx* r, font_entry* f, wchar_t ch) {
                                 &identity) != GDI_ERROR &&
                parse_outline(f, r->outline_bytes.p, size)) {
       slot.missing = false;
+      slot.ink_x = gm.gmptGlyphOrigin.x;
+      slot.ink_width = gm.gmBlackBoxX;
     }
   }
   SelectObject(r->measure_dc, old);
@@ -1008,12 +1012,6 @@ run_info resolve_run(worker_ctx* r, const sub_run* run, double sx, double sy, do
   return ri;
 }
 
-double trimmed_width(const vec<item>& it, const vec<double>& pre, uint32_t a, uint32_t b) {
-  while (a < b && it[a].space) a++;
-  while (b > a && it[b - 1].space) b--;
-  return pre[b] - pre[a];
-}
-
 bool has_content(const vec<item>& it, uint32_t a, uint32_t b) {
   for (uint32_t i = a; i < b; i++) {
     if (!it[i].space) return true;
@@ -1022,10 +1020,30 @@ bool has_content(const vec<item>& it, uint32_t a, uint32_t b) {
 }
 
 // Wrap items [p0, p1) into lines (untrimmed ranges) following libass.
-void wrap_paragraph(const vec<item>& it, const vec<double>& pre, uint32_t p0, uint32_t p1,
+void wrap_paragraph(worker_ctx* w, const sub_event* ev, const vec<run_info>& runs,
+                    const vec<item>& it, const vec<double>& pre, uint32_t p0, uint32_t p1,
                     double max_w, int style, vec<range>& out) {
+  // Fit the ink between margins. The last advance includes \fsp and the
+  // two outside bearings can absorb several more pixels. Keep the full
+  // advances for alignment, pen placement and karaoke. Only the candidate
+  // endpoints need glyph metrics, cached with their outlines for drawing.
+  auto edge = [&](const item& v, bool right) {
+    const run_info& ri = runs[v.run];
+    if (v.len == 1 && ri.visible) {
+      const glyph_slot* g = glyph_of(w, ri.font, ev->runs[v.run].text[v.off]);
+      if (g && g->count)
+        return (g->ink_x + (right ? (double)g->ink_width : 0)) * ri.em * ri.hstretch / kRefEm;
+    }
+    return right ? v.ext * ri.hstretch : 0.0;
+  };
+  auto width = [&](uint32_t a, uint32_t b) {
+    while (a < b && it[a].space) a++;
+    while (b > a && it[b - 1].space) b--;
+    if (a == b) return 0.0;
+    return pre[b - 1] - pre[a] + edge(it[b - 1], true) - edge(it[a], false);
+  };
   const size_t first = out.size();
-  if (style == 2 || !(max_w > 0) || trimmed_width(it, pre, p0, p1) <= max_w) {
+  if (style == 2 || !(max_w > 0) || width(p0, p1) <= max_w) {
     out.push(range{p0, p1});
     return;
   }
@@ -1033,14 +1051,14 @@ void wrap_paragraph(const vec<item>& it, const vec<double>& pre, uint32_t p0, ui
   while (out.size() - first < kMaxLines) {
     while (a < p1 && it[a].space) a++;
     if (a >= p1) break;
-    if (trimmed_width(it, pre, a, p1) <= max_w) {
+    if (width(a, p1) <= max_w) {
       out.push(range{a, p1});
       break;
     }
     uint32_t best = UINT32_MAX, over = UINT32_MAX;
     for (uint32_t s = a + 1; s < p1; s++) {
       if (!it[s].space || it[s - 1].space) continue;
-      if (trimmed_width(it, pre, a, s) <= max_w) {
+      if (width(a, s) <= max_w) {
         best = s;
       } else {
         over = s;
@@ -1066,8 +1084,8 @@ void wrap_paragraph(const vec<item>& it, const vec<double>& pre, uint32_t p0, ui
     changed = false;
     for (size_t j = first; j + 1 < out.size(); j++) {
       const uint32_t a1 = out[j].a, b1 = out[j].b, b2 = out[j + 1].b;
-      const double l1 = trimmed_width(it, pre, a1, b1);
-      const double l2 = trimmed_width(it, pre, out[j + 1].a, b2);
+      const double l1 = width(a1, b1);
+      const double l2 = width(out[j + 1].a, b2);
       if (!(l1 > l2)) continue;
       uint32_t e = b1;
       while (e > a1 && it[e - 1].space) e--;
@@ -1076,8 +1094,8 @@ void wrap_paragraph(const vec<item>& it, const vec<double>& pre, uint32_t p0, ui
       if (s <= a1 || !has_content(it, a1, s)) continue;
       uint32_t cut = s;
       while (cut > a1 && it[cut - 1].space) cut--;
-      const double l1n = trimmed_width(it, pre, a1, cut);
-      const double l2n = trimmed_width(it, pre, s, b2);
+      const double l1n = width(a1, cut);
+      const double l2n = width(s, b2);
       if (l2n > max_w && l2 <= max_w) continue;
       if (style == 0 && l1n < l2n) continue;
       out[j].b = cut;
@@ -1262,8 +1280,8 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
                  int layout_x, int layout_y, cache_entry* c) {
   if (!e->runs || !e->run_count) return true;
   // Glyph widths use gx, the vertical scale times libass's pixel aspect: 1
-  // (storage size = frame size), or frame aspect / LayoutRes aspect when the
-  // script gives one. So a 384x288 PlayRes (converted SRT/WebVTT) does not
+  // (square pixels), or frame aspect / effective layout aspect. The
+  // 384x288 PlayRes of converted SRT/WebVTT does not by itself
   // stretch glyphs on 16:9. Positions, margins, wrap width, outline, shadow
   // and drawings keep sx, as in libass (checked against it at 1920x1080).
   const double sx = (double)box_w / px, sy = (double)box_h / py;
@@ -1389,7 +1407,7 @@ bool render_text(worker_ctx* r, const sub_event* e, int box_w, int box_h, int px
   for (size_t k = 0; k <= breaks.size() && ranges.size() < kMaxLines; k++) {
     const uint32_t p1 = k < breaks.size() ? breaks[k] : (uint32_t)items.size();
     const size_t before = ranges.size();
-    wrap_paragraph(items, pre, p0, p1, max_w, wrap, ranges);
+    wrap_paragraph(r, e, runs, items, pre, p0, p1, max_w, wrap, ranges);
     for (size_t j = before; j < ranges.size(); j++)
       range_break.push(k < breaks.size() ? (int)break_runs[k] : -1);
     p0 = p1;
@@ -2162,17 +2180,28 @@ void worker_clear_fonts(worker_ctx* w) {
   w->font_data.release();
 }
 
-void worker_add_font(worker_ctx* w, const pending_font& f) {
+bool worker_add_font(worker_ctx* w, const pending_font& f) {
+  // The only registration path for both Matroska attachments and ASS
+  // embedded fonts. Check the actual buffer here, outside the paint lock,
+  // before passing it to either Windows font API.
+  if (!sub_font_acceptable(f.data, f.size)) {
+    if (f.owned) free(f.data);
+    return false;
+  }
   if (f.owned && !w->font_data.push(f.data)) {
     free(f.data);
-    return;
+    return false;
   }
   DWORD installed = 0;
   HANDLE gdi = AddFontMemResourceEx(f.data, (DWORD)f.size, nullptr, &installed);
-  if (gdi && !w->gdi_fonts.push(gdi)) RemoveFontMemResourceEx(gdi);
-  if (!w->ok) return;
+  if (gdi && !w->gdi_fonts.push(gdi)) {
+    RemoveFontMemResourceEx(gdi);
+    gdi = nullptr;
+  }
+  if (!w->ok) return gdi != nullptr;
   if (!w->private_fonts) w->private_fonts = new Gdiplus::PrivateFontCollection();
-  if (w->private_fonts) w->private_fonts->AddMemoryFont(f.data, (INT)f.size);
+  const bool added = w->private_fonts && w->private_fonts->AddMemoryFont(f.data, (INT)f.size) == Gdiplus::Ok;
+  return added || gdi != nullptr;
 }
 
 void worker_stop(worker_ctx* w) {
@@ -2230,10 +2259,12 @@ DWORD WINAPI worker_main(void* param) {
       swap_vec(adds, r->pending_fonts);
       LeaveCriticalSection(&r->lock);
       if (clear) worker_clear_fonts(w);
-      for (size_t i = 0; i < adds.size(); i++) worker_add_font(w, adds[i]);
+      bool changed = clear;
+      for (size_t i = 0; i < adds.size(); i++) changed |= worker_add_font(w, adds[i]);
       // Families resolved before may now resolve to the new fonts.
-      drop_font_entries(w);
+      if (changed) drop_font_entries(w);
       EnterCriticalSection(&r->lock);
+      if (!changed) continue;  // leave valid rasters in place on rejection
       r->clear_done = request;
       // Queued jobs will be rendered with the new font set; finished rasters
       // stay usable as fallbacks until their re-rendered versions are ready.
@@ -2336,7 +2367,7 @@ DWORD WINAPI worker_main(void* param) {
 }
 
 bool queue_font(sub_renderer* r, const void* data, size_t size, bool copy) {
-  if (!r || !data || !size || size > 0x7FFFFFFF) return false;
+  if (!r || !data || !size || size > (64u << 20)) return false;
   void* p = const_cast<void*>(data);
   if (copy) {
     p = malloc(size);
@@ -2460,6 +2491,12 @@ extern "C" void sub_renderer_get_stats(const struct sub_renderer* r,
 
 extern "C" int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT box,
                                  const struct sub_track* track, int64_t t) {
+  return sub_renderer_draw_video(r, canvas, box, track, t, 0, 0);
+}
+
+extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT box,
+                                       const struct sub_track* track, int64_t t,
+                                       uint32_t storage_w, uint32_t storage_h) {
   if (!r) return 0;
   r->stats = sub_renderer_stats{};
   const int64_t box_w64 = (int64_t)box.right - box.left, box_h64 = (int64_t)box.bottom - box.top;
@@ -2481,9 +2518,17 @@ extern "C" int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT box,
   const sub_event* events = track->events;
   const uint32_t event_count = track->event_count;
 
+  // Keep the effective layout in the raster key. A change of storage
+  // aspect at a fixed output size must also invalidate fallback rasters.
+  int lx = track->layout_res_x, ly = track->layout_res_y;
+  if (track->codec == SUB_CODEC_ASS && (lx <= 0 || ly <= 0) && storage_w && storage_h &&
+      storage_w <= INT_MAX && storage_h <= INT_MAX) {
+    lx = (int)storage_w;
+    ly = (int)storage_h;
+  }
   EnterCriticalSection(&r->lock);
   const uint64_t epoch = ++r->epoch;
-  const raster_key rk = {box_w, box_h, px, py, r->font_gen, track->layout_res_x, track->layout_res_y};
+  const raster_key rk = {box_w, box_h, px, py, r->font_gen, lx, ly};
   bool work = false;
   vec<placed> list;
   for (size_t ai = 0; ai < active.size(); ai++) {

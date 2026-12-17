@@ -214,9 +214,8 @@ void sub_event_free(struct sub_event* event);
 // The CodecID mapping for Matroska.
 enum sub_codec sub_codec_from_matroska(const char* codec_id);
 
-// The gate for attached fonts before the Windows font parsers see them:
-// true when the bytes are a TrueType/OpenType font or collection whose
-// table directory lies within them (subtitle/font.wuffs font_gate.check).
+// Structural checks before passing an attachment to the Windows font
+// parsers (subtitle/font.wuffs). A pass does not validate glyph programs.
 bool sub_font_acceptable(const void* data, size_t size);
 
 // usWeightClass and fsSelection from a font's OS/2 table (os2, size bytes,

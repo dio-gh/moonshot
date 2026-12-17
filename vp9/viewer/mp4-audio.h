@@ -6,6 +6,12 @@
 // Recognize ftyp or a QuickTime reference movie prefix without seeking away.
 bool mp4_audio_detect(FILE* source);
 
+// Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
+void mp4_audio_choices(FILE* source, struct audio_choices* choices);
+enum audio_decode_result mp4_play_native_track_from(
+    FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+bool mp4_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
+
 // Decode the first supported AAC-LC track into the viewer's 48 kHz S16
 // callback. Accepted tracks use 1024-sample access units (or 960 with
 // frameLengthFlag 1) at any AAC sampling frequency from 7.35 to 96 kHz,

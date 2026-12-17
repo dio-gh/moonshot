@@ -8,6 +8,7 @@
 // units the base.
 #define WUFFS_NONMONOLITHIC
 #include "wuffs-mp3.c"
+#include "wuffs-sniff.c"
 #include "wuffs-aac.c"
 #include "aac-pcm.h"
 
@@ -187,23 +188,11 @@ static const char* stream_open(struct stream* s, FILE* file, bool* mp3) {
 bool mp3_audio_detect(FILE* source) {
   int64_t here = _ftelli64(source);
   if (here < 0) return false;
-  uint8_t magic[12] = {0};
+  uint8_t prefix[WUFFS_SNIFF__MAX_PREFIX];
   bool found = false;
-  // Other containers that may hold MP3 frames near their start have their
-  // own demuxers in FFmpeg.
-  static const char* const containers[] = {"\x1A\x45\xDF\xA3", "RIFF", "OggS", "fLaC", "FORM",
-                                            "\0\0\1\xBA", "\0\0\1\xB3"};
-  static const char* const boxes[] = {"ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"};
-  bool other = !read_at(source, 0, magic, 8);
-  for (size_t i = 0; i < sizeof containers / sizeof *containers; ++i) {
-    other = other || !memcmp(magic, containers[i], 4);
-  }
-  for (size_t i = 0; i < sizeof boxes / sizeof *boxes; ++i) {
-    other = other || !memcmp(magic + 4, boxes[i], 4);
-  }
-  uint8_t sync = 0;
-  if (magic[0] == 0x47 && read_at(source, 188, &sync, 1) && sync == 0x47) other = true;
-  if (!other) {
+  // A container can itself hold consecutive MP3 frames near the start.
+  size_t n = _fseeki64(source, 0, SEEK_SET) ? 0 : fread(prefix, 1, sizeof prefix, source);
+  if (n >= 8 && !(wuffs_sniff__prefix(slice(prefix, n)) & WUFFS_SNIFF__SKIP_MP3_AAC)) {
     struct stream s;
     bool mp3;
     stream_open(&s, source, &mp3);

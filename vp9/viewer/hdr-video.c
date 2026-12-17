@@ -11,23 +11,32 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-// Configured converters, kept for the life of the process: a stream uses
-// one or two configurations, and a converter is read-only once published.
+// Each occupied cache slot owns a reference. A frame takes its own under
+// the cache lock before a concurrent miss can evict the converter. Its
+// workers only read the instance and finish before the frame releases it.
 #define HDR_CONVERTERS 8
+struct hdr_converter {
+  volatile LONG references;
+  wuffs_hdr__converter instance;
+};
 static struct {
   uint32_t key;
-  wuffs_hdr__converter* converter;
+  struct hdr_converter* converter;
 } converters[HDR_CONVERTERS];
+static size_t next_converter;
 static SRWLOCK converters_lock = SRWLOCK_INIT;
 
-static const wuffs_hdr__converter* converter_for(uint32_t depth, uint32_t full, uint32_t matrix,
-                                                 uint32_t transfer, uint32_t primaries,
-                                                 uint32_t peak) {
+static void release_converter(struct hdr_converter* c) {
+  if (c && !InterlockedDecrement(&c->references)) free(c);
+}
+
+static struct hdr_converter* converter_for(uint32_t depth, uint32_t full, uint32_t matrix,
+                                            uint32_t transfer, uint32_t primaries, uint32_t peak) {
   // The peak only matters as its EETF table: 1000, 2000, 4000 or else.
   uint32_t table = peak == 0 ? 3 : peak <= 1000 ? 0 : peak <= 2000 ? 1 : peak <= 4000 ? 2 : 3;
   uint32_t key = 1u | depth << 1 | full << 5 | matrix << 6 | transfer << 11 | primaries << 17 |
                  table << 23;
-  const wuffs_hdr__converter* found = NULL;
+  struct hdr_converter* found = NULL;
   AcquireSRWLockExclusive(&converters_lock);
   size_t i = 0;
   for (; i < HDR_CONVERTERS && converters[i].key; ++i) {
@@ -38,15 +47,15 @@ static const wuffs_hdr__converter* converter_for(uint32_t depth, uint32_t full, 
   }
   if (!found) {
     static const uint32_t peaks[4] = {1000, 2000, 4000, 0};
-    wuffs_hdr__converter* c = calloc(1, sizeof__wuffs_hdr__converter());
-    if (c && !wuffs_hdr__converter__initialize(c, sizeof__wuffs_hdr__converter(), WUFFS_VERSION,
+    struct hdr_converter* c = calloc(1, sizeof(*c));
+    if (c && !wuffs_hdr__converter__initialize(&c->instance, sizeof(c->instance), WUFFS_VERSION,
                                                WUFFS_INITIALIZE__ALREADY_ZEROED).repr &&
-        !wuffs_hdr__converter__configure(c, depth, full, matrix, transfer, primaries,
+        !wuffs_hdr__converter__configure(&c->instance, depth, full, matrix, transfer, primaries,
                                          peaks[table]).repr) {
-      // With every slot taken, the last is reused. Its old converter is not
-      // freed: another thread may still be converting with it (at most one
-      // small object per configuration beyond eight).
-      if (i == HDR_CONVERTERS) i = HDR_CONVERTERS - 1;
+      c->references = 1;
+      i = next_converter;
+      next_converter = (i + 1) % HDR_CONVERTERS;
+      release_converter(converters[i].converter);
       converters[i].key = key;
       converters[i].converter = c;
       found = c;
@@ -54,6 +63,7 @@ static const wuffs_hdr__converter* converter_for(uint32_t depth, uint32_t full, 
       free(c);
     }
   }
+  if (found) InterlockedIncrement(&found->references);
   ReleaseSRWLockExclusive(&converters_lock);
   return found;
 }
@@ -68,21 +78,28 @@ bool hdr_frame_begin(struct hdr_frame* h, const struct vp9_play_frame* f, uint32
     case 4: matrix = 7; break;  // SMPTE 240M
     case 8: matrix = 4; break;  // FCC
     case 9: matrix = 8; break;  // YCgCo
+    case 10: matrix = 12; break;  // Chromaticity-derived non-constant luminance
     default: matrix = 9; break;  // BT.2020 non-constant luminance
   }
   // PQ and HLG are BT.2100 signals: unspecified primaries are BT.2020.
   uint32_t primaries = f->primaries == 9 || (hdr && f->primaries == 2) ? 9 : 1;
-  uint32_t peak = f->hdr.has_luminance ? (f->hdr.max_luminance + 9999) / 10000 : 0;
+  uint32_t peak = f->hdr.has_luminance ? (uint32_t)(((uint64_t)f->hdr.max_luminance + 9999) / 10000) : 0;
   h->converter = converter_for(f->depth, f->color_range != 0, matrix, hdr ? f->transfer : 1,
                                primaries, peak);
+  h->hdr10 = false;
   h->f = f;
   h->out = out;
   return h->converter != NULL;
 }
 
+void hdr_frame_end(struct hdr_frame* h) {
+  release_converter(h->converter);
+  h->converter = NULL;
+}
+
 bool hdr_frame_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
   const struct vp9_play_frame* f = h->f;
-  wuffs_hdr__converter* c = (wuffs_hdr__converter*)h->converter;
+  wuffs_hdr__converter* c = &h->converter->instance;
   size_t bps = f->depth == 8 ? 1 : 2;
   unsigned sx = f->layout != 2, sy = f->layout == 0;
   size_t cw = (f->width + sx) >> sx, ch = (f->height + sy) >> sy;
@@ -95,7 +112,7 @@ bool hdr_frame_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
         c, wuffs_base__make_slice_u8((uint8_t*)(h->out + (size_t)y * f->width), f->width * 4u),
         wuffs_base__make_slice_u8((uint8_t*)row, f->width * bps),
         wuffs_base__make_slice_u8((uint8_t*)cb, cw * bps),
-        wuffs_base__make_slice_u8((uint8_t*)cr, cw * bps), f->width, sx, false);
+        wuffs_base__make_slice_u8((uint8_t*)cr, cw * bps), f->width, sx, h->hdr10);
     if (st.repr) return false;
   }
   return true;

@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 struct vp9_renderer;
+struct vp9_play_frame;
 
 enum vp9_render_result {
   VP9_RENDER_GDI,
@@ -48,6 +49,12 @@ bool vp9_renderer_statistics(struct vp9_renderer* renderer,
                               struct vp9_present_statistics* stats);
 HDC vp9_renderer_begin(struct vp9_renderer* renderer, HDC window,
                        int width, int height);
+// Between begin and draw, only for BT.2020 PQ/HLG. A false result
+// requests the ordinary tone-mapped canvas. The DIB is the transparent
+// overlay layer when an HDR10 picture is accepted.
+bool vp9_renderer_hdr10(struct vp9_renderer* renderer, HWND target,
+                        const struct vp9_play_frame* picture, RECT box);
+void vp9_renderer_no_overlays(struct vp9_renderer* renderer);
 void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
                        const BYTE* bgra, int width, int height, RECT box);
 enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,

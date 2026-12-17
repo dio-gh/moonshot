@@ -14,8 +14,8 @@
 // container-driven defaults.
 //
 // mkv-audio.c tries the Japanese audio tracks first when
-// viewer_preferred_subtitle finds a track; subtitle-index.c takes that
-// track as the default when an audio track is Japanese. Both see the same
+// viewer_preferred_subtitle finds a track. The viewer takes that track
+// as the default if the selected audio is Japanese. Both see the same
 // Matroska TrackEntries. These helpers only compare the bounded,
 // NUL-terminated strings the Matroska scanner already extracted.
 

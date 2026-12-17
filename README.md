@@ -15,8 +15,10 @@ The default video renderer uses Direct3D 12 for presentation.
 - **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4 and QuickTime
   (`.mp4`, `.m4a`, `.mov`), Ogg Vorbis (`.ogg`, `.oga`), and raw FLAC, MP3, AAC
   (`.aac`) and LOAS/LATM streams.
-- **Video** includes VP9, AV1 and H.264 (AVC). HDR video (PQ and HLG) is tone-mapped to
-  SDR.
+- **Video** includes VP9, AV1 and H.264 (AVC). Supported BT.2020 PQ and
+  HLG video can use 10-bit HDR output through Direct3D 12 when HDR is enabled
+  on the display. HLG is converted to PQ. On SDR displays and with the GDI
+  renderer, Moonshot tone-maps these pictures to SDR.
 - **Audio** includes Opus, Vorbis, AAC (LC, HE-AAC with SBR and PS), MP3, FLAC,
   AC-3, E-AC-3, TrueHD/MLP, ALAC, PCM and ADPCM/G.711. Moonshot can send up
   to eight channels to a matching output device. It mixes supported layouts
@@ -59,6 +61,7 @@ there is one. Automatic selection skips signs/songs-only and forced tracks.
 | 0 to 9 | Jump to 0% to 90% of the duration |
 | G | Go to a position |
 | L | Toggle looping |
+| A | Cycle audio tracks in Matroska, WebM and MP4-family files |
 | S | Cycle subtitle tracks |
 | I | Toggle frame information |
 | D | Open diagnostics |
@@ -67,6 +70,13 @@ there is one. Automatic selection skips signs/songs-only and forced tracks.
 | Alt+Enter | Toggle full screen |
 | O | Open a file |
 | Esc or Q | Close |
+
+Audio switching can pause playback briefly. Automatic subtitle selection
+follows the audio track when language information is available. If you
+select a subtitle track or turn subtitles off with **S**, that choice
+takes priority. Moonshot can fall back to another audio track if a preferred
+format fails its initial check. A damaged packet later in playback does
+not trigger a track change.
 
 In MKV and WebM files with usable Cues you can seek while indexing continues.
 The first picture after an early seek can be provisional. Moonshot rechecks the
@@ -85,6 +95,36 @@ Command-line options: `--threads 1..64`, `--ahead 2..12`, `--match-refresh`,
 `--gdi` (compatibility renderer), `--uncapped` (benchmark video without pacing
 or audio), `--diagnose`, `--trace FILE`. Run `Moonshot --help` from a console
 for the full list.
+
+### Ordered chapters
+
+Use `Moonshot.exe --ordered-chapters FILE` to follow the default ordered
+edition in a supported Matroska video. The player reads the chapter list
+and builds an index before playback. Without this option it plays the file
+in storage order.
+
+This experimental mode handles chapters in one file. It refuses editions
+that require another segment and never searches for a missing file. Audio
+can take time to catch up after a backward cut or a jump into a long track.
+Ordered playback keeps the source speed. Use the normal mode for fractional
+refresh matching, audio-only files and the `--count` and `--probe` commands.
+
+## Alpha limitations
+
+The renderer leaves the Windows HDR setting unchanged. HDR buffer tests
+cover conversion and readback. Physical HDR displays and moves between
+different display types still need testing. High-resolution HLG conversion
+can fall behind playback. Changing or losing an output device can briefly
+interrupt playback.
+
+With fractional refresh matching enabled, the first picture can stay on
+screen for an extra refresh. This was observed when matching 59.94 fps
+video to a 60 Hz display.
+
+Some files need a longer seek history to reproduce the exact audio samples
+heard during uninterrupted playback. This includes distant AAC seeks with
+perceptual noise substitution. Some subtitle layouts differ from other
+players. Windows still handles font shaping and glyph rendering.
 
 ## License and provenance
 

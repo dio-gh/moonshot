@@ -37,9 +37,9 @@ uint32_t sub_index_track_count(const struct sub_index* index);
 struct sub_track* sub_index_track(const struct sub_index* index, uint32_t i);
 // True once every track is known (blocks may still be arriving).
 bool sub_index_tracks_known(const struct sub_index* index);
-// The default track (FlagForced+FlagDefault, else FlagDefault, else the
-// first), or -1 when there is none.
-int sub_index_default_track(const struct sub_index* index);
+// Automatic subtitles follow the selected playable audio track. Returns
+// -1 when there is no subtitle track.
+int sub_index_default_track(const struct sub_index* index, bool japanese);
 uint32_t sub_index_font_count(const struct sub_index* index);
 const void* sub_index_font(const struct sub_index* index, uint32_t i, size_t* size);
 // Subtitle tracks skipped as unsupported (zlib-compressed, encrypted, ...).

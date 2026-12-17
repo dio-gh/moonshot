@@ -1,0 +1,58 @@
+// Routing hints only. A matching prefix cannot establish that the stream
+// is playable. Each demuxer still checks its own headers and lengths.
+pub const EBML : base.u32 = 1
+pub const ADIF : base.u32 = 2
+pub const SKIP_MP3_AAC : base.u32 = 4
+pub const SKIP_RAW_FLAC : base.u32 = 8
+pub const MAX_PREFIX : base.u32 = 189
+
+// Inspect at most the first two MPEG-TS sync bytes. An EBML signature
+// needs only four bytes. Audio dispatch uses at least eight so that it
+// can also consider the first box type, independently of the size word.
+pub func prefix(src: roslice base.u8) base.u32 {
+    var head : base.u32
+    var box : base.u32
+    var flags : base.u32
+
+    if args.src.length() < 4 {
+        return 0
+    }
+    head = args.src.peek_u32be()
+    if head == 0x1A45_DFA3 {  // EBML Header (RFC 8794)
+        flags = EBML
+    }
+    if args.src.length() < 8 {
+        return flags
+    }
+    box = args.src[4 .. 8].peek_u32be()
+    if head == 0x4144_4946 {  // ADIF (ISO/IEC 14496-3)
+        flags = ADIF
+    }
+
+    // EBML, RIFF, OggS, or an ISO BMFF / QuickTime leading box
+    // (ftyp, moov, mdat, free, skip, wide). The separate MP4 probe
+    // checks the actual ftyp box, including its length.
+    if (flags == EBML) or (head == 0x5249_4646) or (head == 0x4F67_6753) or
+            (box == 0x6674_7970) or (box == 0x6D6F_6F76) or (box == 0x6D64_6174) or
+            (box == 0x6672_6565) or (box == 0x736B_6970) or (box == 0x7769_6465) {
+        return flags | SKIP_MP3_AAC | SKIP_RAW_FLAC
+    }
+
+    // ID3 can precede MP3, AAC or a FLAC marker. Only the fallback
+    // search for markerless FLAC frames must skip tagged files.
+    if (head >> 8) == 0x49_4433 {
+        flags |= SKIP_RAW_FLAC
+    }
+    // fLaC, FORM, MPEG pack or sequence start codes, QuickTime pnot,
+    // or two sync bytes spaced one ISO/IEC 13818-1 TS packet apart.
+    if (head == 0x664C_6143) or (head == 0x464F_524D) or (head == 0x0000_01BA) or
+            (head == 0x0000_01B3) or (box == 0x706E_6F74) {
+        flags |= SKIP_MP3_AAC
+    }
+    if args.src.length() >= 189 {
+        if (args.src[0] == 0x47) and (args.src[188] == 0x47) {
+            flags |= SKIP_MP3_AAC
+        }
+    }
+    return flags
+}

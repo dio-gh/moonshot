@@ -355,6 +355,13 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
     // FCC and YCgCo: the exact conversion of hdr.md (spaces 8 and 9).
     case 4: space = 8; break;
     case 8: space = 9; break;
+    case 12:
+      if (primaries != 1 && primaries != 9) {
+        b->error = "AV1 chromaticity-derived conversion needs BT.709 or BT.2020 primaries.";
+        return false;
+      }
+      space = 10;
+      break;
     default: b->error = "Unsupported AV1 display matrix."; return false;
   }
   const struct vp9_play_frame frame = {

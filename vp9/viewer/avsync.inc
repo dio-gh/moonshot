@@ -134,7 +134,7 @@ static const double REFRESH_LOCK_KP = 6000;  // ppm per refresh of phase.
 static const double REFRESH_LOCK_KI = 900;   // ppm per second per refresh of phase.
 
 // Called for each picture presented alone in its refresh while refresh
-// matching resamples in Wuffs. target_ns is the media time at the deadline
+// matching resamples in Wuffs. target_ns is the midpoint after the chosen
 // refresh, so target - presentation lies in [0, one refresh of media).
 static void refresh_lock_update(struct playback* play, double now, double target_ns,
                                 int64_t presentation) {

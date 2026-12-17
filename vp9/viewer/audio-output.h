@@ -8,6 +8,7 @@
 #include <wchar.h>
 
 struct audio_output;
+struct video_index;
 
 struct audio_route;
 enum audio_route_state { AUDIO_ROUTE_PENDING, AUDIO_ROUTE_OPEN, AUDIO_ROUTE_MUTED, AUDIO_ROUTE_ABSENT };
@@ -58,6 +59,20 @@ enum audio_decode_result {
 typedef enum audio_decode_result (*audio_decode_pcm)(
     FILE*, audio_emit_pcm, audio_continue, void*, const char**);
 
+// File-local track IDs, never pointers into a container scanner. Zero means
+// automatic selection. Publish this snapshot only for the open file.
+enum { AUDIO_CHOICE_LIMIT = 64 };
+struct audio_choice {
+  uint64_t id;
+  const wchar_t* codec;
+  char language[36];
+  bool japanese;
+};
+struct audio_choices {
+  struct audio_choice tracks[AUDIO_CHOICE_LIMIT];
+  unsigned count, selected;
+};
+
 struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode);
 struct audio_output* audio_output_start_at(const wchar_t* path, audio_decode_pcm decode,
                                           int64_t min_pts_ns);
@@ -67,6 +82,13 @@ enum { AUDIO_OUTPUT_FRACTIONAL_RATE = 48048 };
 // The source timestamps and loop lengths retain their native 48 kHz grid.
 struct audio_output* audio_output_start_at_rate(const wchar_t* path, audio_decode_pcm decode,
                                                 int64_t min_pts_ns, unsigned stream_rate);
+// The ID is immutable for the worker lifetime, including subsequent loops.
+struct audio_output* audio_output_start_track(const wchar_t* path, audio_decode_pcm decode,
+                                             int64_t min_pts_ns, unsigned stream_rate, uint64_t id);
+// For an ordered presentation the audio workers retain the same immutable
+// index as the video worker. A NULL index keeps ordinary linear playback.
+struct audio_output* audio_output_start_program(const wchar_t* path, audio_decode_pcm decode,
+    int64_t min_pts_ns, unsigned stream_rate, uint64_t id, struct video_index* index);
 // Zero until negotiation succeeds. The fractional request can fall back to 48000.
 unsigned audio_output_stream_rate(struct audio_output* audio);
 enum audio_decode_result vp9_play_native_audio(
@@ -80,6 +102,9 @@ typedef enum audio_decode_result (*audio_decode_pcm_from)(
     FILE*, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
 enum audio_decode_result vp9_play_native_audio_from(
     FILE*, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+enum audio_decode_result vp9_play_native_track_from(
+    FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+bool vp9_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
 // Scan native audio packet presentation intervals without synthesizing PCM.
 bool vp9_scan_native_audio(FILE*, audio_continue, void*, int64_t* first, int64_t* end);
 void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns);
@@ -128,6 +153,10 @@ struct audio_preview_clock {
 // All positions are file-local native presentation timestamps. A slice is
 // [lo, hi). A negative run starts immediately before its exclusive cursor.
 // Commands return immediately; a newer command supersedes any pending one.
+struct audio_preview* audio_preview_open_track(const wchar_t* path, audio_decode_pcm decode,
+                                              unsigned stream_rate, uint64_t id);
+struct audio_preview* audio_preview_open_program(const wchar_t* path, audio_decode_pcm decode,
+    unsigned stream_rate, uint64_t id, struct video_index* index);
 struct audio_preview* audio_preview_open(const wchar_t* path, audio_decode_pcm decode);
 struct audio_preview* audio_preview_open_at_rate(const wchar_t* path, audio_decode_pcm decode,
                                                 unsigned stream_rate);

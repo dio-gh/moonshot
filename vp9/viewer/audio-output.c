@@ -15,6 +15,9 @@
 
 #include "audio-output.h"
 #include "audio-speed.h"
+#ifdef WUFFS_VIEWER_AV1
+#include "chapter-play.h"
+#endif
 #include "../../opus/opus_speaker_layout.h"
 
 enum { SAMPLE_RATE = 48000, MAX_PACKET = 5760, RING_FRAMES = 8192 };
@@ -124,6 +127,8 @@ void audio_route_destroy(struct audio_route* route) {
 struct audio_output {
   wchar_t* path;
   audio_decode_pcm decode;
+  uint64_t track_id;  // Copied before worker creation, immutable across loops.
+  struct video_index* chapters;  // Retained until both audio workers exit.
   audio_decode_pcm_from decode_from;  // Optional, for a first pass after a seek.
   HANDLE producer, renderer;
   HANDLE stop, control, room, video, timing, repeat;
@@ -265,10 +270,12 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
     HANDLE waits[] = {audio->stop, audio->video};
     if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
       return false;
-    audio->first_audio_pts = timestamp;
+    audio->first_audio_pts = audio->chapters ? 0 : timestamp;
     audio->end_audio_pts = timestamp;
     audio->origin_pts = timestamp;
-    if (load(&audio->video_known) && audio->video_pts < timestamp)
+    // Ordered PCM already starts at the first included output sample.
+    // Re-anchoring to a fractional video edge could insert a silent sample.
+    if (!audio->chapters && load(&audio->video_known) && audio->video_pts < timestamp)
       audio->origin_pts = audio->video_pts;
     if (audio->origin_pts < audio->minimum_pts) audio->origin_pts = audio->minimum_pts;
     audio->channels = channels;
@@ -368,9 +375,43 @@ static unsigned __stdcall decode_audio(void* context) {
     if (short_cycle) {
       if (!put_pcm(audio, short_cycle, audio->period)) break;
     } else {
-      result = audio->decode_from && !cycle
-          ? audio->decode_from(source, audio->minimum_pts, queue_pcm, active, audio, &detail)
-          : audio->decode(source, queue_pcm, active, audio, &detail);
+#ifdef WUFFS_VIEWER_AV1
+      if (audio->chapters) {
+        const struct matroska_program* program = video_index_program(audio->chapters);
+        result = chapter_play_audio(source, program, audio->track_id,
+            cycle ? INT64_MIN : audio->minimum_pts, vp9_play_native_track_from,
+            queue_pcm, active, audio, &detail);
+        if (!cycle && !audio->channels && result == AUDIO_DECODE_COMPLETE) {
+          // A seek into the final fraction of one sample can leave no PCM
+          // before the cut. The window sets loop policy before video start.
+          // Let the first actual sample come from the next cycle, preserving
+          // an exact zero-length first pass without manufacturing silence.
+          HANDLE waits[] = {audio->stop, audio->video};
+          if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1 ||
+              audio_output_stop_cycle(audio)) break;
+          boundary = frames_between(0, program->duration_ns, UINT64_C(999999999));
+          AcquireSRWLockExclusive(&audio->schedule);
+          audio->period = boundary;
+          audio->first_boundary = 0;
+          ReleaseSRWLockExclusive(&audio->schedule);
+          audio->minimum_pts = program->duration_ns;
+          audio->repeating = true;
+          cycle = 1;
+          continue;
+        }
+      } else
+#endif
+#if defined(WUFFS_VIEWER_MKV_AUDIO) || defined(WUFFS_VIEWER_MP4_AUDIO)
+      if (audio->track_id) {
+        result = vp9_play_native_track_from(source, audio->track_id,
+            cycle ? INT64_MIN : audio->minimum_pts, queue_pcm, active, audio, &detail);
+      } else
+#endif
+      {
+        result = audio->decode_from && !cycle
+            ? audio->decode_from(source, audio->minimum_pts, queue_pcm, active, audio, &detail)
+            : audio->decode(source, queue_pcm, active, audio, &detail);
+      }
       if (result != AUDIO_DECODE_COMPLETE || !audio->channels) break;
       if (!cycle) {
         if (!finish_first_pass(audio)) break;
@@ -783,11 +824,42 @@ static unsigned __stdcall render_audio(void* context) {
 }
 struct audio_output* audio_output_start_at_rate(const wchar_t* path, audio_decode_pcm decode,
                                                 int64_t min_pts_ns, unsigned stream_rate) {
+  return audio_output_start_track(path, decode, min_pts_ns, stream_rate, 0);
+}
+
+struct audio_output* audio_output_start_track(const wchar_t* path, audio_decode_pcm decode,
+                                             int64_t min_pts_ns, unsigned stream_rate, uint64_t id) {
+  return audio_output_start_program(path, decode, min_pts_ns, stream_rate, id, NULL);
+}
+
+static void bind_audio_program(struct audio_output* out, struct video_index* index) {
+#ifdef WUFFS_VIEWER_AV1
+  if (video_index_program(index)) {
+    video_index_retain(index);
+    out->chapters = index;
+  }
+#else
+  (void)out, (void)index;
+#endif
+}
+
+static void release_audio_program(struct audio_output* out) {
+#ifdef WUFFS_VIEWER_AV1
+  video_index_release(out->chapters);
+#else
+  (void)out;
+#endif
+}
+
+struct audio_output* audio_output_start_program(const wchar_t* path, audio_decode_pcm decode,
+    int64_t min_pts_ns, unsigned stream_rate, uint64_t id, struct video_index* index) {
   if (stream_rate != SAMPLE_RATE && stream_rate != AUDIO_OUTPUT_FRACTIONAL_RATE) return NULL;
   struct audio_output* audio = calloc(1, sizeof *audio);
   if (!audio) return NULL;
   audio->path = _wcsdup(path);
   audio->decode = decode;
+  audio->track_id = id;
+  bind_audio_program(audio, index);
   if (decode == vp9_play_native_audio) audio->decode_from = vp9_play_native_audio_from;
   audio->minimum_pts = min_pts_ns;
   audio->requested_rate = stream_rate;
@@ -969,6 +1041,7 @@ void audio_output_destroy(struct audio_output* audio) {
   if (audio->timing) CloseHandle(audio->timing);
   if (audio->repeat) CloseHandle(audio->repeat);
   if (audio->speed) speed_ops->destroy(audio->speed);
+  release_audio_program(audio);
   free(audio->path);
   free(audio);
 }

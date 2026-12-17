@@ -298,6 +298,7 @@ struct h264_host {
 
   // The access unit and picture being parsed.
   bool unit_open;
+  char unit_type;  // First parsed slice of this access unit, for diagnostics.
   int64_t unit_pts;
   uint64_t unit_tag;
   uint32_t unit_recovery;  // The access unit's recovery point SEI (sei.wuffs), or 0.
@@ -2537,6 +2538,13 @@ static const char* add_slice(h264_host* h, const uint8_t* nal, size_t size) {
   wuffs_base__slice_u8 rbsp = wuffs_base__make_slice_u8(h->rbsp, length);
   wuffs_base__status status = wuffs_h264__decoder__parse_slice_header(d, rbsp, nal_type, nal_ref_idc);
   if (status.repr) return status_text(status);
+  // Use the same Wuffs header that drives decoding, including the SP to P
+  // normalization. Latch in decode order before any picture can be reordered.
+  if (!h->unit_type) {
+    unsigned type = wuffs_h264__decoder__slice_type(d);
+    char letter = nal_type == 5 ? 'K' : type == 2 ? 'I' : type == 1 ? 'B' : 'P';
+    h->unit_type = nal_ref_idc ? letter : (char)(letter + ('a' - 'A'));
+  }
   if (wuffs_h264__decoder__slice_redundant_pic_cnt(d)) return NULL;
   unsigned plane = wuffs_h264__decoder__slice_colour_plane(d) & 3;
   uint32_t first_mb = wuffs_h264__decoder__slice_first_mb(d);
@@ -2911,6 +2919,7 @@ void h264_host_free(h264_host* h) {
 const char* h264_host_begin_unit(h264_host* h, int64_t pts, uint64_t tag) {
   if (h->unit_open) return "H.264 access unit already open.";
   h->unit_open = true;
+  h->unit_type = 0;
   h->unit_pts = pts;
   h->unit_tag = tag;
   h->unit_recovery = 0;
@@ -2986,6 +2995,7 @@ const char* h264_marking_scan_nal(h264_marking_scan* m, const uint8_t* nal, size
 }
 
 uint32_t h264_host_unit_recovery(const h264_host* h) { return h->unit_recovery; }
+char h264_host_unit_type(const h264_host* h) { return h->unit_type; }
 
 int h264_host_strict_state(const h264_host* h) {
   if (h->strict_unsafe) return H264_STRICT_UNSAFE;
@@ -3215,6 +3225,7 @@ void h264_host_reset(h264_host* h) {
   h->cur = NO_SLOT;
   h->pending = NO_SLOT;
   h->unit_open = false;
+  h->unit_type = 0;
   h->have_sequence = false;
   h->prev_poc_msb = h->prev_poc_lsb = 0;
   h->prev_frame_num_offset = h->prev_frame_num = h->prev_ref_frame_num = 0;
@@ -3234,10 +3245,11 @@ const char* h264_probe_sps(const uint8_t* nal, size_t size, h264_sps_info* info)
     error = "Cannot allocate an H.264 parameter parser.";
   } else {
     size_t length = unescape_to(d, rbsp, size, nal, size);
-    uint64_t id = wuffs_h264__decoder__parameter_set_id(d, wuffs_base__make_slice_u8(rbsp, length), 24);
-    if (id >= 32) {
+    uint64_t parameter_id = wuffs_h264__decoder__parameter_set_id(d, wuffs_base__make_slice_u8(rbsp, length), 24);
+    if (parameter_id >= 32) {
       error = "Invalid H.264 SPS id.";
     } else {
+      uint32_t id = (uint32_t)parameter_id;
       wuffs_base__status status = wuffs_h264__decoder__parse_sps(d, wuffs_base__make_slice_u8(rbsp, length));
       if (status.repr) {
         error = status_text(status);

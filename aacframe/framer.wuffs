@@ -1,0 +1,76 @@
+// Raw ADTS, ISO/IEC 13818-7 section 6.2 and ISO/IEC 14496-3 section 1.A.2.
+//
+// An ADTS frame starts with the 12-bit syncword, uses layer zero, and
+// includes the header in its 13-bit byte length. Look for another header
+// only outside that extent. Invalid headers supply no trustworthy extent.
+// The recovery policy for damaged streams is local to this reader.
+
+pub struct adts_framer?(
+        skipped : base.u32,
+        size : base.u32,
+) + (
+        header : adts_header,
+)
+
+pub func adts_framer.restart!() {
+    this.skipped = 0
+    this.size = 0
+}
+
+pub func adts_framer.frame_size() base.u32 {
+    return this.size
+}
+
+// Supply at least 8191 bytes from the current cursor, or the whole tail with
+// final set. Advance by the returned byte count. A nonzero frame_size is
+// the length of the frame ending at that cursor. Otherwise the advance skips
+// metadata or junk. Zero advance ends a search or requests a larger window.
+//
+// A tag is meaningful only at a packet boundary. Its declared span can
+// exceed this window, so the caller also checks it against the file extent.
+pub func adts_framer.next!(src: roslice base.u8, final: base.bool) base.u64 {
+    var pos : base.u64
+    var tail : roslice base.u8
+    var tag : base.u64
+    var length : base.u32
+
+    this.size = 0
+    if this.skipped == 0 {
+        if (args.src.length() < 10) and (not args.final) {
+            return 0
+        }
+        tag = this.header.id3v2_length(src: args.src)
+        if tag <> 0 {
+            return tag
+        }
+    }
+
+    // Bound a damaged span across calls, even if a file window ends
+    // between sync bytes. Retain up to six bytes for a split header.
+    while (pos < args.src.length()) and (this.skipped < 5000000) {
+        tail = args.src[pos ..]
+        if tail.length() < 7 {
+            break
+        }
+        if (tail.peek_u16be() & 0xFFF6) == 0xFFF0 {
+            length = this.header.parse!(src: tail)
+            if length >= this.header.header_length() {
+                if (length as base.u64) > tail.length() {
+                    if not args.final {
+                        // Keep this whole frame for the next window.
+                        return pos
+                    }
+                    // A final incomplete payload may still contain a
+                    // complete raw_data_block. Let the decoder decide.
+                    length = (tail.length() & 0x1FFF) as base.u32
+                }
+                this.size = length
+                this.skipped = 0
+                return pos ~sat+ (length as base.u64)
+            }
+        }
+        pos ~sat+= 1
+        this.skipped ~sat+= 1
+    }
+    return pos
+}

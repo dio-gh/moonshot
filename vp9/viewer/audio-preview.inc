@@ -56,11 +56,20 @@ static int64_t preview_cursor(const struct preview_command* c, uint64_t elapsed)
   return c->direction > 0 ? c->lo + offset : c->hi - offset;
 }
 
+static int64_t preview_boundary(const struct audio_preview* p, int64_t pts) {
+  if (!p->output.chapters) return preview_edge(p->grid_origin, pts);
+  // An ordered program clips against exact rational sample instants. Use
+  // ceil(pts * 48000 / 1e9) at both sides of every slice, just as the main
+  // producer does. Rounded native timestamps are still used for packets.
+  return pts < 0 ? -(int64_t)frames_between(pts, 0, 0)
+                 : (int64_t)frames_between(0, pts, UINT64_C(999999999));
+}
+
 static void align_preview(struct audio_preview* p) {
   struct preview_command* c = &p->command;
-  c->lo = preview_edge(p->grid_origin, c->lo_ns);
-  c->hi = preview_edge(p->grid_origin, c->hi_ns);
-  c->cursor = preview_edge(p->grid_origin, c->cursor_ns);
+  c->lo = preview_boundary(p, c->lo_ns);
+  c->hi = preview_boundary(p, c->hi_ns);
+  c->cursor = preview_boundary(p, c->cursor_ns);
   if (c->cursor < c->lo) c->cursor = c->lo;
   if (c->cursor > c->hi) c->cursor = c->hi;
   int64_t start = c->direction && c->hi > c->lo ? preview_cursor(c, 0) : c->cursor;
@@ -147,7 +156,7 @@ static bool preview_collect(void* context, const int16_t* pcm, size_t frames,
     out->channels = channels;
     out->mask = mask;
     AcquireSRWLockExclusive(&s->preview->commands);
-    s->preview->grid_origin = pts;
+    s->preview->grid_origin = out->chapters ? 0 : pts;
     align_preview(s->preview);
     ReleaseSRWLockExclusive(&s->preview->commands);
     SetEvent(s->preview->demand);
@@ -238,7 +247,21 @@ static unsigned __stdcall cache_preview(void* context) {
       ReleaseSRWLockShared(&p->commands);
       int64_t start = scan.first_page > 0 ? frames_at(origin, (uint64_t)scan.first_page * PREVIEW_PAGE)
                                           : INT64_MIN;
-      result = out->decode_from(source, start, preview_collect, scan_needed, &scan, &detail);
+#ifdef WUFFS_VIEWER_AV1
+      if (out->chapters) {
+        result = chapter_play_audio(source, video_index_program(out->chapters), out->track_id,
+            start, vp9_play_native_track_from, preview_collect, scan_needed, &scan, &detail);
+      } else
+#endif
+#if defined(WUFFS_VIEWER_MKV_AUDIO) || defined(WUFFS_VIEWER_MP4_AUDIO)
+      if (out->track_id) {
+        result = vp9_play_native_track_from(source, out->track_id, start, preview_collect,
+                                            scan_needed, &scan, &detail);
+      } else
+#endif
+      {
+        result = out->decode_from(source, start, preview_collect, scan_needed, &scan, &detail);
+      }
     } else {
       result = out->decode(source, preview_collect, scan_needed, &scan, &detail);
     }
@@ -574,18 +597,31 @@ static void destroy_preview(struct audio_preview* p) {
   if (out->control) CloseHandle(out->control);
   if (out->stop) CloseHandle(out->stop);
   if (out->speed) speed_ops->destroy(out->speed);
+  release_audio_program(out);
   free(out->path);
   free(p);
 }
 
 struct audio_preview* audio_preview_open_at_rate(const wchar_t* path, audio_decode_pcm decode,
                                                 unsigned stream_rate) {
+  return audio_preview_open_track(path, decode, stream_rate, 0);
+}
+
+struct audio_preview* audio_preview_open_track(const wchar_t* path, audio_decode_pcm decode,
+                                              unsigned stream_rate, uint64_t id) {
+  return audio_preview_open_program(path, decode, stream_rate, id, NULL);
+}
+
+struct audio_preview* audio_preview_open_program(const wchar_t* path, audio_decode_pcm decode,
+    unsigned stream_rate, uint64_t id, struct video_index* index) {
   if (!path || !decode || (stream_rate != SAMPLE_RATE && stream_rate != AUDIO_OUTPUT_FRACTIONAL_RATE)) return NULL;
   struct audio_preview* p = calloc(1, sizeof *p);
   if (!p) return NULL;
   struct audio_output* out = &p->output;
   out->path = _wcsdup(path);
   out->decode = decode;
+  out->track_id = id;
+  bind_audio_program(out, index);
   if (decode == vp9_play_native_audio) out->decode_from = vp9_play_native_audio_from;
   out->requested_rate = stream_rate;
   if (stream_rate == AUDIO_OUTPUT_FRACTIONAL_RATE && speed_ops) out->speed = speed_ops->create();

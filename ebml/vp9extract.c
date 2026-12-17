@@ -46,6 +46,11 @@ typedef char command_char;
 #define WUFFS_CONFIG__MODULE__BASE__CORE
 #endif
 #include "wuffs-ebml.c"
+#ifdef WUFFS_VP9_VIEWER
+// One prefix classifier shared by the viewer's audio, video and subtitle probes.
+#define WUFFS_CONFIG__MODULE__SNIFF
+#include "wuffs-sniff.c"
+#endif
 #ifdef WUFFS_VIEWER_AV1
 #define VIDEO_EXTRACTOR_NAME "viewer"
 #define VIDEO_CODEC_NAME "video"

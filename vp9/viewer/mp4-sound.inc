@@ -37,10 +37,9 @@
 // are samples, or in chunk mode (as for PCM) mov_build_index's cuts of each
 // chunk: one frame a packet from 160 samples a frame, else whole frames up to
 // 1024 samples, or without a frame size 1024 samples of the sample size.
-// FFmpeg trims no end: every packet that starts before the edit's end (all
-// of them without an edit) plays all its decoded frames, so the frames are
-// counted by decoding, and only the edit's media time trims the start (in
-// chunk mode a tick a frame).
+// Without an edit, every decoded frame plays. An explicit media edit
+// trims both boundaries in decoded samples before resampling, even when
+// the end falls inside a packet. FFmpeg leaves the last packet untrimmed.
 // FLAC ('fLaC' entries with a dfLa box, "Encapsulation of FLAC in ISO Base
 // Media File Format") decodes with the Wuffs flac package, configured from
 // the dfLa STREAMINFO as FFmpeg's mov_read_dfla takes it (version 0, and
@@ -66,8 +65,7 @@
 // layout and sampling frequency the configuration gives, as FFmpeg's decoder
 // takes them. A sample that fails to decode is dropped, as FFmpeg drops it.
 // It is timed and trimmed as FLAC, and a seek skips decoding the samples it
-// skips whose duration agrees with the frame length in their first header. A track timed by several edits
-// (sound_edited) is refused.
+// skips whose duration agrees with the frame length in their first header.
 //
 // A track with several edits, or an edit at another rate, is timed by its
 // cursor as ISO 14496-12 8.6.6 presents it (sound_edited below); FFmpeg
@@ -338,27 +336,6 @@ static bool sound_adpcm_decode(struct sound_adpcm* a, const mp4_sound* sound, un
   return true;
 }
 
-// The next packet of a chunk with left samples to go, as mov_build_index
-// cuts it: its samples and bytes. False where FFmpeg indexes no more.
-static bool sound_adpcm_cut(const mp4_sound* sound, uint64_t sample_size, uint64_t left,
-                            uint64_t* samples, uint64_t* bytes) {
-  uint64_t spf = sound->frame_samples, bpf = sound->block_bytes;
-  if (spf > 1 && !bpf) return false;
-  if (spf >= 160) {
-    // One frame a packet; a partial last frame is not indexed.
-    if (left < spf) return false;
-    *samples = spf;
-    *bytes = bpf;
-  } else if (spf > 1) {
-    *samples = (1024 / spf) * spf < left ? (1024 / spf) * spf : left;
-    *bytes = *samples / spf * bpf;
-  } else {
-    *samples = left < 1024 ? left : 1024;
-    *bytes = *samples * sample_size;
-  }
-  return *samples > 0;
-}
-
 // Present the frames [f, f + n) of the decoded media, which pcm holds, or
 // for PCM read them from offset. Frames outside [m, m + N) are dropped.
 struct sound_source {
@@ -420,6 +397,9 @@ struct sound_decoders {
   wuffs_mp3__decoder* mp3;
   uint8_t* mp3_bytes;
   struct sound_flac* flac;
+  struct sound_adpcm* adpcm;
+  wuffs_alac__decoder* alac;
+  struct pcm_s16_alac_buffers* alac_buffers;
   size_t max_packet;  // The largest unit read, at least SOUND_MAX_PACKET_BYTES.
 };
 
@@ -432,7 +412,7 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
   struct mp4_audio_track* track = r->track;
   const mp4_track_info* info = &track->info;
   const unsigned channels = r->channels;
-  const bool decoded = d->opus || d->mp3 || d->flac;
+  const bool decoded = d->opus || d->mp3 || d->flac || d->adpcm || d->alac;
   const size_t max_packet = d->max_packet > SOUND_MAX_PACKET_BYTES ? d->max_packet
                                                                    : SOUND_MAX_PACKET_BYTES;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
@@ -482,6 +462,8 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
 
   *r->detail = aac_pcm_output_open(&r->out, rate, channels, matrix);
   if (*r->detail) return AUDIO_DECODE_ERROR;
+  r->out.keep_going = keep_going;
+  r->out.keep_context = r->context;
   if (!timestamp(track, 0, &r->out.origin_ns)) goto timing;
   if (skip_before_ns != INT64_MIN) {
     int64_t preroll = (int64_t)AAC_PCM_SEEK_PREROLL_SAMPLES * INT64_C(1000000000) / rate;
@@ -511,6 +493,7 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
       goto done;
     }
     if (at >= (int64_t)r->frames) break;
+    if (d->adpcm && sample.adpcm_restart) wuffs_adpcm__decoder__flush(&d->adpcm->decoder);
     if (!sample.size) continue;
     // The unit's decoded frames: PCM in place, else decoded into pcm.
     const int16_t* pcm = NULL;
@@ -533,6 +516,15 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
         n = sound_flac_decode(d->flac, src->bytes, sample.size, r->detail);
         if (n == UINT32_MAX) goto done;
         pcm = d->flac->pcm;
+      } else if (d->alac) {
+        n = pcm_s16_alac_packet(d->alac, d->alac_buffers, src->bytes, sample.size);
+        pcm = d->alac_buffers->pcm;
+      } else if (d->adpcm) {
+        if (!sound_adpcm_decode(d->adpcm, src->sound, channels, src->bytes, sample.size, &n)) {
+          *r->detail = "Could not allocate MP4 ADPCM buffers.";
+          goto done;
+        }
+        pcm = d->adpcm->pcm;
       } else {
         *r->detail = native_opus_stream_decode(d->opus, src->bytes, sample.size, &pcm, &n);
         if (*r->detail) goto done;
@@ -624,7 +616,8 @@ static enum audio_decode_result sound_flac_segmented(mp4_index* index, size_t nu
                                                      audio_continue keep_going, void* context,
                                                      int64_t* first, int64_t* end,
                                                      const char** detail) {
-  struct flac_pcm_follower follow = {.depth = fs->depth, .emit = emit, .context = context};
+  struct flac_pcm_follower follow = {.depth = fs->depth, .emit = emit, .keep_going = keep_going,
+                                     .context = context};
   struct aac_pcm_output out = {0};
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
   mp4_cursor* cursor = NULL;
@@ -925,10 +918,6 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     size_t bound = (size_t)wuffs_alac__decoder__max_frame_samples(alac_decoder) * channels * 4 +
                    64 * (size_t)channels + 64;
     if (bound > max_packet) max_packet = bound;
-    if (edited_sound(info)) {
-      *detail = "MP4 ALAC timed by several edits is not supported.";
-      goto done;
-    }
   } else if (flac) {
     // dfLa: version 0 and flags, then STREAMINFO's block header and body.
     uint8_t dfla[8 + 34];
@@ -987,13 +976,9 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     goto done;
   }
   if (edited_sound(info)) {
-    // ADPCM packets are cuts of chunks (sound_adpcm_cut), which the edited
-    // units do not follow.
-    if (adpcm) {
-      *detail = "An MP4 ADPCM track with several edits is not supported.";
-      goto done;
-    }
     struct sound_decoders decoders = {.opus = stream, .mp3 = mp3_decoder, .mp3_bytes = mp3_bytes,
+                                      .adpcm = adpcm ? &adpcm_state : NULL, .alac = alac_decoder,
+                                      .alac_buffers = &alac_buffers,
                                       .flac = flac ? &flac_state : NULL, .max_packet = max_packet};
     r.channels = channels;
     result = sound_edited(index, number, &r, &src, &decoders, rate, channels > 1 ? &matrix : NULL,
@@ -1016,17 +1001,28 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     *detail = "Could not initialize the MP4 audio cursor.";
     goto done;
   }
-  bool chunked = !opus && !mp3;
+  bool chunked = !decoded || adpcm;
   uint64_t samples = 0, total_ticks = 0, pcm_frames = 0;
+  int64_t composition = 0, origin = 0;
   mp4_sample sample;
   int next;
   bool flac_changes = false;  // A FLAC sample's header changes the format.
   while ((next = mp4_cursor_next(cursor, &sample)) > 0) {
+    // This planner counts samples from the first packet, so its zero
+    // is the first PTS (including a fragment's initial decode time).
+    // A changing offset cannot be represented by one continuous run.
+    if (!samples) {
+      composition = sample.pts - sample.dts;
+      origin = sample.pts;
+    } else if (sample.pts - sample.dts != composition) {
+      *detail = "Changing composition offsets in an MP4 audio track.";
+      goto done;
+    }
     if (sample.duration != 1) chunked = false;
     if (sample.chunk == UINT32_MAX) chunked = false;
     total_ticks += sample.duration;
     ++samples;
-    if (sample.discard || !sample.size) continue;
+    if (flac_changes || sample.discard || !sample.size) continue;
     if (flac) {
       uint8_t head[16];
       size_t k = sample.size < sizeof head ? (size_t)sample.size : sizeof head;
@@ -1041,7 +1037,8 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
                                  &coded) &&
           (header_rate != rate || header_channels != channels)) {
         flac_changes = true;
-        break;
+        // Continue checking timing, even after a format change.
+        continue;
       }
     }
     if (!decoded) {
@@ -1076,15 +1073,15 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     *detail = "Unsupported MP4 audio timing.";
     goto done;
   }
+  int64_t edit_start = 0, edit_ticks = INT64_MAX, edit_end = INT64_MAX;
+  if (edit && !media_edit(track, origin, &edit_start, &edit_ticks, &edit_end)) goto timing;
+  if (edit && origin && edit_end <= 0) {
+    result = AUDIO_DECODE_NO_TRACK;
+    goto done;
+  }
   if (adpcm) {
-    // The decoded frames of the packets that start before the edit's end.
-    int64_t edit_end = INT64_MAX, adpcm_ticks = 0, edit_length;
-    if (edit && info->edit_duration <= (uint64_t)INT64_MAX &&
-        rescale((int64_t)info->edit_duration, info->timescale, track->movie_scale,
-                &edit_length) &&
-        info->edit_start <= INT64_MAX - edit_length) {
-      edit_end = info->edit_start + edit_length;
-    }
+    // Count complete decoded packets. A packet may contain padding past
+    // the edit's end, removed below on the native sample grid.
     pcm_frames = 0;
     cursor = mp4_index_cursor(index, number);
     if (!cursor) {
@@ -1102,15 +1099,14 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
       }
       if (chunked && chunk_open && (!next || sample.chunk != in_chunk)) {
         uint64_t cut, bytes;
-        while (sound_adpcm_cut(sound, chunk_size, chunk_left, &cut, &bytes)) {
+        while (mp4_adpcm_cut(sound, chunk_size, chunk_left, &cut, &bytes)) {
           uint32_t n = 0;
           if (bytes > SOUND_MAX_PACKET_BYTES || !mp4_index_read(index, chunk_at, packet, bytes) ||
               !sound_adpcm_decode(&adpcm_state, sound, channels, packet, bytes, &n)) {
             *detail = "Could not read an MP4 ADPCM packet.";
             goto done;
           }
-          if (adpcm_ticks < edit_end) pcm_frames += n;
-          adpcm_ticks += (int64_t)cut;
+          pcm_frames += n;
           chunk_at += bytes;
           chunk_left -= cut;
         }
@@ -1137,12 +1133,12 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
           goto done;
         }
       }
-      if (adpcm_ticks < edit_end) pcm_frames += n;
-      adpcm_ticks = adpcm_ticks > INT64_MAX - (int64_t)sample.duration
-                        ? INT64_MAX : adpcm_ticks + (int64_t)sample.duration;
+      pcm_frames += n;
     }
     mp4_cursor_free(cursor);
     cursor = NULL;
+    // The counting pass must not seed the first ima4 packet's predictor.
+    wuffs_adpcm__decoder__flush(&adpcm_state.decoder);
     if (pcm_frames > (uint64_t)INT64_MAX / 2) {
       *detail = "Unsupported MP4 audio timing.";
       goto done;
@@ -1159,12 +1155,12 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
   if (flac_changes) {
     // The sample table times only the first format, so an edit's length,
     // FFmpeg's muxer's whole table, does not cut the decoded frames. An edit
-    // that starts later is not followed.
-    if (edit && info->edit_start) {
+    // that does not start at the first composition time is not followed.
+    if (edit && info->edit_start != origin) {
       *detail = "An MP4 FLAC frame changes the sample rate or channel count in an edited track.";
       goto done;
     }
-    track->low = 0;
+    track->low = origin;
     result = sound_flac_segmented(index, number, track, &flac_state, packet, max_packet,
                                   skip_before_ns, emit, keep_going, context, first, end, detail);
     goto done;
@@ -1178,14 +1174,9 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
 
   // The presented frames [m, end).
   int64_t m = 0, stop = total;
-  int64_t edit_ticks = INT64_MAX;
   if (edit) {
-    if (info->edit_duration > (uint64_t)INT64_MAX ||
-        !rescale((int64_t)info->edit_duration, info->timescale, track->movie_scale, &edit_ticks) ||
-        !sound_frames(track, chunked, info->edit_start, &m)) {
-      goto timing;
-    }
-    track->low = info->edit_start;
+    if (!sound_frames(track, chunked, edit_start, &m)) goto timing;
+    track->low = edit_start;
   } else if (opus) {
     m = native_opus_stream_pre_skip(stream);
     int64_t ticks;
@@ -1194,13 +1185,14 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
   } else {
     track->low = 0;
   }
-  if (opus) {
+  if (!checked_add(track->low, origin, &track->low)) goto timing;
+  if (opus || adpcm) {
     if (edit) {
       int64_t length;
-      if (!sound_frames(track, false, edit_ticks, &length)) goto timing;
+      if (!sound_frames(track, chunked, edit_ticks, &length)) goto timing;
       if (length < stop - m) stop = m + length;
     }
-  } else if (!counted && !adpcm) {
+  } else if (!counted) {
     // The least of the mdhd duration, the sample table total and the edit.
     int64_t stream_ticks = (int64_t)total_ticks;
     if (info->media_duration && info->media_duration < (uint64_t)stream_ticks) {
@@ -1226,6 +1218,8 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
 
   *detail = aac_pcm_output_open(&r.out, rate, channels, channels > 1 ? &matrix : NULL);
   if (*detail) goto done;
+  r.out.keep_going = keep_going;
+  r.out.keep_context = context;
   if (!timestamp(track, 0, &r.out.origin_ns)) goto timing;
   if (skip_before_ns != INT64_MIN) {
     int64_t preroll = (int64_t)AAC_PCM_SEEK_PREROLL_SAMPLES * INT64_C(1000000000) / rate;
@@ -1274,7 +1268,7 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
         // The chunk's packets as FFmpeg cuts them, each decoded in turn.
         uint64_t left = chunk_frames, at = chunk_offset, cut, bytes;
         while (step == AUDIO_DECODE_COMPLETE && f < stop &&
-               sound_adpcm_cut(sound, chunk_sample_size, left, &cut, &bytes)) {
+               mp4_adpcm_cut(sound, chunk_sample_size, left, &cut, &bytes)) {
           uint32_t n = 0;
           if (bytes > SOUND_MAX_PACKET_BYTES || !mp4_index_read(index, at, packet, bytes)) {
             *detail = "Could not read an MP4 ADPCM packet.";

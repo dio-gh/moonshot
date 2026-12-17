@@ -14,6 +14,20 @@ pub status "#bad row"
 pri const STAGE1_HALF : base.u64 = 0x2000_0000_0000
 pri const STAGE1_BIAS : base.u64 = 0x5000_0000_0000_0000
 
+// MatrixCoefficients 12. H.273 (07/2024) Table 2 and equations 39-47.
+// For BT.709, then BT.2020, each row holds floor(grid * 2^46 * coefficient)
+// for R' from Cr', B' from Cb', then the magnitudes of G' from Cb' and Cr'.
+// Grids 255, 1023, 65535. tools/test_derived_ncl.py derives these integers
+// and checks the distance to every reachable rounding boundary.
+pri const DERIVED_NCL : roarray[24] base.u64 = [
+    28256858229362436, 33297217419290155, 3361169598073131, 8401528788000851,
+    113359866543677537, 133580601646799331, 13484221564034564, 33704956667156357,
+    7262012564946146091, 8557384876757570061, 863820586704794890, 2159192898516218860,
+    26460258683244777, 33759835999670959, 2952834685851761, 10252412002277943,
+    106152331893958461, 135436518539856437, 11846077975005301, 41130264620903277,
+    6800286481593907923, 8676277851915436621, 758878514263902687, 2634869884585431386,
+]
+
 // GAMUT (BT.2020 to BT.709, stage 3) is in tables.wuffs.
 
 pub struct converter?(
@@ -58,8 +72,8 @@ pub struct converter?(
 )
 
 // configure! prepares a conversion. depth: 8 to 12; full: 0 studio range,
-// 1 full range; matrix: H.273 MatrixCoefficients 1, 5, 6, 7 or 9 (Kr and
-// Kb exact decimals, H.273 Table 4); transfer and primaries: H.273 code
+// 1 full range; matrix: H.273 MatrixCoefficients 1, 4, 5, 6, 7, 8, 9 or 12
+// (12 with BT.709 or BT.2020 primaries); transfer and primaries: H.273 code
 // points (16 PQ, 18 HLG, else an SDR transfer; 9 BT.2020); peak: the
 // mastering display maximum luminance in cd/m^2 (0 when unknown), which
 // picks the EETF table.
@@ -79,6 +93,8 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
     var status : base.status
     var grid : base.u32[..= 2]
     var first : base.u32[..= 14]
+    var start : base.u32[..= 20]
+    var j : base.u32[..= 4]
 
     if (args.depth < 8) or (args.depth > 12) or (args.full > 1) {
         return "#bad configuration"
@@ -101,6 +117,11 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
     } else if args.matrix == 8 {
         kr = 0  // YCgCo: no Kr, Kb.
         kb = 0
+    } else if args.matrix == 12 {
+        if ((args.primaries <> 1) and (args.primaries <> 9)) or
+                ((args.depth <> 8) and (args.depth <> 10) and (args.depth <> 12)) {
+            return "#bad configuration"
+        }
     } else {
         return "#bad configuration"
     }
@@ -151,7 +172,34 @@ pub func converter.configure!(depth: base.u32, full: base.u32, matrix: base.u32,
         if not status.is_ok() {
             return status
         }
-        if args.matrix == 8 {
+        if args.matrix == 12 {
+            start = 8
+            if grid <> 0 {
+                start = 4
+                if this.grid2 == 255 {
+                    start = 0
+                }
+            }
+            if args.primaries == 9 {
+                start = start.min(no_more_than: 8) + 12
+            }
+            j = 0
+            while j < 4,
+                    inv grid < 2,
+            {
+                status = this.fill_terms!(which: first + j + 1, p: DERIVED_NCL[start + j],
+                        q: den_c, offset: center, negative: j >= 2, scaled: true)
+                if not status.is_ok() {
+                    return status
+                }
+                j += 1
+            }
+            // Clear the cross terms, including on reconfiguration from YCgCo.
+            status = this.fill!(which: first + 5, p: 0, q: 1, offset: center, negative: false)
+            if status.is_ok() {
+                status = this.fill!(which: first + 6, p: 0, q: 1, offset: center, negative: false)
+            }
+        } else if args.matrix == 8 {
             // H.273 (MatrixCoefficients 8): G' = Y' + Cg', R' = Y' - Cg' +
             // Co', B' = Y' - Cg' - Co', with Cg' in the Cb plane and Co' in
             // the Cr plane.
@@ -259,6 +307,14 @@ pri func converter.fill_buckets!() {
 // p / q) and its remainder r come from a bitwise long division; then the
 // exact value of the product is k W + k r / q for k = v - offset.
 pri func converter.fill!(which: base.u32, p: base.u64, q: base.u64, offset: base.u64, negative: base.bool) base.status {
+    var status : base.status
+    status = this.fill_terms!(which: args.which, p: args.p, q: args.q, offset: args.offset,
+            negative: args.negative, scaled: false)
+    return status
+}
+
+pri func converter.fill_terms!(which: base.u32, p: base.u64, q: base.u64, offset: base.u64,
+        negative: base.bool, scaled: base.bool) base.status {
     var numerator : base.u64
     var w : base.u64
     var r : base.u64
@@ -273,11 +329,13 @@ pri func converter.fill!(which: base.u32, p: base.u64, q: base.u64, offset: base
     if args.q == 0 {
         return "#bad configuration"
     }
-    if (args.q >= 0x100_0000_0000) or (args.p >= 0x1_0000_0000) {
+    if (args.q >= 0x100_0000_0000) or ((not args.scaled) and (args.p >= 0x1_0000_0000)) {
         return "#bad configuration"
     }
     q = args.q
-    if args.which < 7 {
+    if args.scaled {
+        numerator = args.p
+    } else if args.which < 7 {
         numerator = args.p ~mod* 65535
     } else {
         numerator = args.p ~mod* (this.grid2 as base.u64)
@@ -285,7 +343,7 @@ pri func converter.fill!(which: base.u32, p: base.u64, q: base.u64, offset: base
     w = numerator / q.max(no_less_than: 1)
     r = numerator % q.max(no_less_than: 1)
     i = 0
-    while i < 46 {
+    while (not args.scaled) and (i < 46) {
         r = r ~mod<< 1
         w = w ~mod<< 1
         if r >= q {
@@ -321,6 +379,13 @@ pri func converter.fill!(which: base.u32, p: base.u64, q: base.u64, offset: base
         }
         if args.negative {
             value = 0 ~mod- value
+        }
+        // The scaled constant was rounded down by less than one unit.
+        // |v - offset| / q < 1, so a single unit restores the upper bound.
+        // Each chroma term is then high by less than 3 units, including
+        // its own ceiling. The 3-term sum is high by less than 7.
+        if args.scaled {
+            value ~mod+= 1
         }
         if args.which == 0 {
             this.term_y[v] = value ~mod+ STAGE1_BIAS

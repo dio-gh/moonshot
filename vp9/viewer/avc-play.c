@@ -5,6 +5,7 @@
 // start streams blocks from the scanner while the viewer builds the index in
 // the background, and only seeks and reverse playback wait for it.
 #include "avc-play.h"
+#include "media-prefix.h"
 #include <stdlib.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
@@ -494,12 +495,9 @@ static enum vp9_video_result build_mp4_index(FILE* source, struct avc_play_index
 // ---------------- Matroska
 
 static bool matroska_source(FILE* source) {
-  static const uint8_t magic[4] = {0x1A, 0x45, 0xDF, 0xA3};
-  uint8_t head[4];
   fpos_t position;
   if (!source || fgetpos(source, &position)) return false;
-  bool found = !fseek(source, 0, SEEK_SET) && fread(head, 1, 4, source) == 4 &&
-               !memcmp(head, magic, 4);
+  bool found = !fseek(source, 0, SEEK_SET) && viewer_read_ebml_prefix(source);
   return !fsetpos(source, &position) && found;
 }
 
@@ -1112,40 +1110,6 @@ static const char* feed_nal(void* context, uint8_t* nal, size_t size) {
   return h264_host_nal(r->host, nal, size);
 }
 
-// --costs only (picture-costs.h): the type of an access unit's first slice.
-// Reads nal_unit_type, nal_ref_idc, first_mb_in_slice and slice_type, which
-// the Wuffs decoder parses again for the actual decode.
-static unsigned cost_ue(uint64_t window, unsigned* used) {
-  unsigned zeros = 0;
-  while (zeros < 24 && *used + zeros < 64 && !((window >> (63 - *used - zeros)) & 1)) ++zeros;
-  if (zeros >= 24 || *used + 2 * zeros + 1 > 64) return UINT32_MAX;
-  uint64_t value = (window << *used) >> (63 - 2 * zeros);
-  *used += 2 * zeros + 1;
-  return (unsigned)(value - 1);
-}
-
-static const char* cost_nal(void* context, uint8_t* nal, size_t size) {
-  char* type = context;
-  unsigned kind = size ? nal[0] & 31 : 0;
-  if (*type || (kind != 1 && kind != 5)) return NULL;
-  uint64_t window = 0;
-  unsigned bytes = 0, zeros = 0;
-  for (size_t i = 1; i < size && bytes < 8; ++i) {
-    if (zeros >= 2 && nal[i] == 3) {
-      zeros = 0;
-      continue;
-    }
-    zeros = nal[i] ? 0 : zeros + 1;
-    window |= (uint64_t)nal[i] << (56 - 8 * bytes++);
-  }
-  unsigned used = 0;
-  unsigned first_mb = cost_ue(window, &used);
-  unsigned slice = first_mb == UINT32_MAX ? UINT32_MAX : cost_ue(window, &used);
-  char letter = kind == 5 ? 'K' : slice == UINT32_MAX ? '?' : "PBIPI"[slice % 5];
-  *type = ((nal[0] >> 5) & 3) || letter == '?' ? letter : (char)(letter + 32);
-  return NULL;
-}
-
 static uint32_t color_space(unsigned matrix, unsigned height, unsigned depth) {
   switch (matrix) {
     case 1: return 2;          // BT.709
@@ -1695,12 +1659,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     if (error) break;
     uint8_t* data = (uint8_t*)frame;  // The NAL visitors leave it unchanged.
     error = avc_visit_sample(data, total, width, NULL, NULL);
-    char cost_type[2] = {0, 0};
-    double cost_begin = 0;
-    if (!error && picture_costs_file) {
-      avc_visit_sample(data, total, width, cost_nal, cost_type);
-      cost_begin = picture_costs_now();
-    }
+    double cost_begin = !error && picture_costs_file ? picture_costs_now() : 0;
     // A non-reference picture the window will surely show late is not
     // decoded at all (avc_play_skip_nonref). Its display index is reported
     // as skipped when output reaches it. Not in output-order numbering (see
@@ -1725,6 +1684,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     if (!error) unit_end(r, i);
     if (!error) error = h264_host_end_unit(r->host);
     if (!error && picture_costs_file) {
+      char cost_type[2] = {h264_host_unit_type(r->host), 0};
       if (!cost_type[0]) cost_type[0] = '-';
       picture_costs_note('h', cost_type, total, picture_costs_now() - cost_begin);
     }

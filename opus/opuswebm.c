@@ -14,13 +14,24 @@
 // The VP9 viewer already links both implementations in its video units.
 #define WUFFS_IMPLEMENTATION
 #define WUFFS_CONFIG__MODULES
-#ifdef OPUS_WEBM_SHARED_WUFFS
 #define WUFFS_NONMONOLITHIC
-#else
+#ifndef OPUS_WEBM_SHARED_WUFFS
 #define WUFFS_CONFIG__MODULE__BASE__CORE
 #define WUFFS_CONFIG__MODULE__EBML
 #endif
 #include "wuffs-ebml.c"
+// The native, reference and CELT tools link their generated packet
+// implementation in another unit. The demux-only test embeds just packet.
+#if defined(OPUS_WEBM_PACKET_ONLY)
+#define WUFFS_CONFIG__MODULE__OPUS
+#include "wuffs-opus-packet.c"
+#elif defined(OPUS_WEBM_REFERENCE)
+#include "wuffs-opus-head.c"
+#elif defined(OPUS_WEBM_ENERGY)
+#include "wuffs-opus-energy.c"
+#else
+#include "wuffs-opus-native.c"
+#endif
 #define EBML_STREAM_TOOL_NAME "opuswebm"
 #include "../ebml/ebml_stream.h"
 #include "../ebml/ebml_lacing.h"
@@ -115,6 +126,7 @@ struct opus_block_group {
 struct opus_reader {
   struct ebml_stream stream;
   wuffs_ebml__block_decoder block;
+  wuffs_opus__packet timing;
   void* context;
   opus_webm_track_fn on_track;
   opus_webm_packet_fn on_packet;
@@ -527,29 +539,6 @@ static const char* select_entry(struct opus_reader* reader, struct opus_track_en
                           : NULL;
 }
 
-// RFC 6716 Sections 3.1–3.2: TOC frame duration and frame count. Payload
-// syntax other than these timing fields belongs to the Opus decoder.
-static uint32_t opus_duration(const uint8_t* data, size_t size) {
-  if (!size) {
-    return 0;
-  }
-  uint32_t toc = data[0];
-  uint32_t samples;
-  if (toc & 0x80) {
-    samples = 120u << ((toc >> 3) & 3);
-  } else if ((toc & 0x60) == 0x60) {
-    samples = (toc & 8) ? 960 : 480;
-  } else {
-    uint32_t config = (toc >> 3) & 3;
-    samples = config == 3 ? 2880 : (480u << config);
-  }
-  uint32_t code = toc & 3;
-  uint32_t count =
-      code == 0 ? 1 : (code < 3 ? 2 : (size < 2 ? 0 : data[1] & 63));
-  samples *= count;
-  return samples <= 5760 ? samples : 0;
-}
-
 static const char* emit_block(struct opus_reader* reader,
                               const struct opus_block_group* block, int64_t timestamp) {
   size_t sizes[EBML_MAX_LACES];
@@ -602,7 +591,8 @@ static const char* emit_block(struct opus_reader* reader,
     if (!sizes[i]) {
       continue;
     }
-    samples[i] = opus_duration(data + end, sizes[i]);
+    samples[i] = wuffs_opus__packet__duration_from_prefix(
+        &reader->timing, wuffs_base__make_slice_u8((uint8_t*)(data + end), sizes[i]));
     if (!samples[i]) {
       return "invalid Opus TOC duration";
     }
@@ -1092,7 +1082,10 @@ static const char* read_stream(struct opus_reader* reader,
   if (!ebml_stream_init(&reader->stream, input, chunk_size)) {
     return transport_error;
   }
-  wuffs_base__status status = wuffs_ebml__block_decoder__initialize(
+  wuffs_base__status status = wuffs_opus__packet__initialize(
+      &reader->timing, sizeof reader->timing, WUFFS_VERSION, 0);
+  if (status.repr) return wuffs_base__status__message(&status);
+  status = wuffs_ebml__block_decoder__initialize(
       &reader->block, sizeof reader->block, WUFFS_VERSION, 0);
   if (status.repr) {
     return wuffs_base__status__message(&status);

@@ -72,6 +72,36 @@ double vp9_next_refresh(struct vp9_display_rate rate, double now, double last_sy
   return vp9_next_refresh_within(rate, now, last_sync, 3 * period);
 }
 
+bool vp9_refresh_slot_available(struct vp9_display_rate rate, struct vp9_refresh_slot used,
+                                double time, uint32_t refresh, uint32_t submitted, uint32_t shown) {
+  if (refresh != used.refresh) return true;
+  // Some DXGI reports advance SyncRefreshCount by one over two vblanks.
+  // A prediction made before the report can then have the same count
+  // as the next vblank. Waiting for the count to advance misses another
+  // refresh, which can repeat the undercount. Reuse that count only once
+  // the new submission has actually been shown and the time belongs to
+  // a later slot. Half a period separates two neighboring vblank times.
+  return submitted && submitted != used.prior_present && submitted == shown &&
+         rate.rational && rate.numerator && rate.denominator &&
+         (time - used.time) * rate.numerator > 0.5 * rate.denominator;
+}
+
+// In media time, halfway from this scan-out to the next one. Use the
+// actual display period and playback speed. An unknown refresh has no lead.
+double vp9_half_refresh_ns(struct vp9_display_rate rate, unsigned stream_rate) {
+  if (!rate.rational || !rate.numerator || !rate.denominator) return 0;
+  return 5e8 * rate.denominator / rate.numerator * stream_rate / 48000;
+}
+
+bool vp9_sparse_reports(uint32_t previous_present, uint32_t present,
+                        uint32_t previous_refresh, uint32_t refresh, unsigned max_queued) {
+  // A full queue can account for a short gap. A low frame rate or pause
+  // can account for missing refreshes without missing submissions.
+  uint32_t pictures = present - previous_present, slots = refresh - previous_refresh;
+  return previous_present && present && pictures > max_queued && pictures <= INT32_MAX &&
+         slots > max_queued && slots <= INT32_MAX;
+}
+
 unsigned vp9_fractional_cadence(const struct video_index* index,
                                  const struct vp9_video_timing* timing) {
   if (!index || timing->count < 2) return 0;

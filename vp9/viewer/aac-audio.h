@@ -19,9 +19,9 @@ bool aac_audio_detect(FILE* source);
 enum audio_decode_result aac_play_native_audio(
     FILE*, audio_emit_pcm, audio_continue, void*, const char**);
 
-// Seek variant. Still presents the first frame and the last, and omits PCM
-// between them that ends before start_ns less the preroll. Decoding restarts with fresh decoder
-// state and warm-up frames, as for MP4 (aac-pcm.h).
+// Seek variant. Still presents the first and last frames. ADTS and LOAS
+// may skip PCM before the preroll on distant seeks, then restart as MP4
+// does. ADIF has to decode the prefix to identify its frame boundaries.
 enum audio_decode_result aac_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 

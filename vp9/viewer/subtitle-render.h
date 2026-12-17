@@ -56,6 +56,12 @@ void sub_renderer_reset(struct sub_renderer* r);
 // compositing ready rasters.
 int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT video_box,
                       const struct sub_track* track, int64_t t_ns);
+// For anamorphic video, supply the decoded picture dimensions before
+// display-aspect correction. Zeroes mean square pixels, as above. Native
+// ASS/SSA uses this aspect only when the script omits LayoutRes.
+int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT video_box,
+                            const struct sub_track* track, int64_t t_ns,
+                            uint32_t storage_w, uint32_t storage_h);
 // Block until the worker has rendered every job the last draw queued (and
 // processed queued fonts). For tests and diagnostics.
 void sub_renderer_flush(struct sub_renderer* r);
@@ -82,12 +88,13 @@ struct sub_renderer_stats {
 };
 void sub_renderer_get_stats(const struct sub_renderer* r, struct sub_renderer_stats* stats);
 
-// Fonts attached to the media file (Matroska attachments). The worker
-// registers them with GDI (AddFontMemResourceEx, process-private) and adds
+// Fonts from Matroska attachments or ASS [Fonts]. The worker validates
+// them with the Wuffs gate. It registers accepted fonts with GDI
+// (AddFontMemResourceEx, process-private) and adds
 // them to a GDI+ private collection that family lookup searches before the
 // installed fonts; rasters made before are re-rendered. Returns false only
 // when the font could not be queued. sub_renderer_add_font copies the bytes;
-// sub_renderer_add_font_borrowed does not: the bytes must stay valid until
+// sub_renderer_add_font_borrowed does not: bytes must stay immutable until
 // sub_renderer_clear_fonts or sub_renderer_destroy returns. Clear them when
 // the file is closed (clear waits for the worker to release them); destroy
 // clears them too.

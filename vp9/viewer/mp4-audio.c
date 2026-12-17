@@ -64,34 +64,6 @@ bool mp4_audio_detect(FILE* source) {
   return mp4_has_file_type(source);
 }
 
-const wchar_t* mp4_audio_label(FILE* source) {
-  const wchar_t* label = L"AAC";
-  int64_t here = _ftelli64(source);
-  mp4_index* index = here >= 0 && mp4_audio_detect(source) ? mp4_index_open(source) : NULL;
-  for (size_t number = 0; index && number < mp4_index_track_count(index); ++number) {
-    // The track choice of mp4_play_native_audio.
-    mp4_track_info info;
-    mp4_sound sound;
-    if (!mp4_index_track(index, number, &info)) continue;
-    if (info.handler == MP4_TAG('s', 'o', 'u', 'n') && mp4_index_sound(index, number, &sound)) {
-      if (sound.format == MP4_SOUND_OPUS) label = L"Opus";
-      if (sound.format == MP4_SOUND_MP3) label = L"MP3";
-      if (sound.format == MP4_SOUND_TRUEHD) label = L"TrueHD";
-      if (sound.format == MP4_SOUND_FLAC) label = L"FLAC";
-      if (pcm_s16_known(sound.format)) label = L"PCM";
-      if (label[0] != L'A') break;
-    }
-    if (info.codec == MP4_TAG('a', 'c', '-', '3') || info.codec == MP4_TAG('e', 'c', '-', '3')) {
-      label = L"AC-3";
-      break;
-    }
-    if (info.codec == MP4_TAG('m', 'p', '4', 'a') && info.config_size) break;
-  }
-  mp4_index_free(index);
-  if (here >= 0) _fseeki64(source, here, SEEK_SET);
-  return label;
-}
-
 // Decode the unit from fresh decoder state, as aac_pcm_probe does. With
 // format, also decide implicit SBR there.
 static bool probe_unit(const mp4_index* index, const struct mp4_audio_track* track,
@@ -245,7 +217,7 @@ static bool sample_ticks(const struct mp4_audio_track* track, uint64_t samples, 
 
 static bool timestamp(const struct mp4_audio_track* track, uint64_t position, int64_t* ns) {
   int64_t ticks;
-  if (!sample_ticks(track, position, &ticks) || ticks > INT64_MAX - track->low) return false;
+  if (!sample_ticks(track, position, &ticks) || track->low > INT64_MAX - ticks) return false;
   return mp4_time_ns(track->low + ticks, track->info.timescale,
                      track->info.edit_start, track->info.edit_delay, track->movie_scale, ns);
 }
@@ -355,6 +327,23 @@ static bool checked_add(int64_t a, int64_t b, int64_t* sum) {
   return true;
 }
 
+// Simple edits refer to composition time. Shift the edit into the
+// planner's clock, preserving a leading gap by cutting it from the
+// available duration. The output timestamp restores the same offset.
+static bool media_edit(const struct mp4_audio_track* track, int64_t offset,
+                       int64_t* start, int64_t* length, int64_t* end) {
+  const mp4_track_info* info = &track->info;
+  if (info->edit_duration > (uint64_t)INT64_MAX || offset == INT64_MIN ||
+      !rescale((int64_t)info->edit_duration, info->timescale, track->movie_scale, length) ||
+      !checked_add(info->edit_start, *length, end) || !checked_add(*end, -offset, end) ||
+      !checked_add(info->edit_start, -offset, start)) {
+    return false;
+  }
+  if (*start < 0) *start = 0;
+  *length = *end > *start ? *end - *start : 0;
+  return true;
+}
+
 // A sound track with several edits, or one edit at another rate, is timed by
 // its cursor (mp4_index.h): every unit is decoded from the first, a unit
 // marked discard presents nothing, the others their samples inside their
@@ -443,17 +432,9 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
   const uint32_t frame_samples = track->frame;
   const int64_t frame = frame_samples;
   bool edit = info->edit_start >= 0;
-  int64_t media_time = edit ? info->edit_start : 0;
+  int64_t media_time = 0;
   int64_t edit_length = 0, edit_end = INT64_MAX;
-  if (edit) {
-    if (info->edit_duration > (uint64_t)INT64_MAX ||
-        !rescale((int64_t)info->edit_duration, info->timescale, track->movie_scale, &edit_length) ||
-        !checked_add(media_time, edit_length, &edit_end)) {
-      *detail = "Unsupported MP4 audio edit.";
-      return false;
-    }
-  }
-  int64_t search = media_time > (int64_t)info->timescale ? media_time - info->timescale : 0;
+  int64_t composition = 0, search = 0;
   // The gapless tag's skip, which makes a later unit the lead.
   int64_t gapless_skip = edit ? 0 : (int64_t)info->gapless_priming;
 
@@ -481,7 +462,23 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
   int next;
   *layout = (struct layout){0};
   while ((next = mp4_cursor_next(cursor, &sample)) > 0) {
-    if (sample.pts != sample.dts || sample.size > track->max_packet ||
+    // The index checked PTS = DTS + a 32-bit composition offset. A
+    // constant offset moves the presentation without changing any packet
+    // duration. Translate the edit from composition to decode time once,
+    // keeping only its overlap with nonnegative DTS. Restore the offset
+    // at the output origin, including any gap before the first sample.
+    if (!count) {
+      composition = sample.pts - sample.dts;
+      if (edit) {
+        if (!media_edit(track, composition, &media_time, &edit_length, &edit_end)) {
+          mp4_cursor_free(cursor);
+          *detail = "Unsupported MP4 audio edit.";
+          return false;
+        }
+        search = media_time > (int64_t)info->timescale ? media_time - info->timescale : 0;
+      }
+    }
+    if (sample.pts - sample.dts != composition || sample.size > track->max_packet ||
         !checked_add(total, sample.duration, &total)) {
       mp4_cursor_free(cursor);
       *detail = "Unsupported MP4 AAC packet size or audio timing.";
@@ -514,7 +511,7 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
     *detail = "Malformed MP4 audio sample table.";
     return false;
   }
-  if (!count) return true;
+  if (!count || (edit && composition && edit_end <= 0)) return true;
   layout->first = key.set ? key.first : any.first;
   const bool first_found = key.set ? key.found : any.found;
   const mp4_sample first_sample = key.set ? key.sample : any.sample;
@@ -718,11 +715,11 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
       !checked_add(lead_dts_found, lead_ticks, &low) || !full_found ||
       !sample_ticks(track, full_remaining, &full_ticks) ||
       !checked_add(full_dts, full_ticks, &late) || !checked_add(low, -late, &late) ||
-      (edit && !libfaac && !checked_add(media_time, late, &low))) {
+      (edit && !libfaac && !checked_add(media_time, late, &low)) ||
+      !checked_add(low, composition, &track->low)) {
     *detail = "Unsupported MP4 AAC packet size or audio timing.";
     return false;
   }
-  track->low = low;
   int64_t last_count = layout->lead == layout->last ? frame - layout->lead_skip : frame;
   if (dropped || !last_presents) {
     last_count = 0;
@@ -743,12 +740,61 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
 
 #include "mp4-sound.inc"
 
+// The same initial format checks feed automatic selection, the track
+// catalog and explicit-track playback. Track IDs survive index rebuilds.
+static const wchar_t* choose_format(mp4_index* index, size_t number, struct mp4_audio_track* track,
+                                     mp4_sound* sound, uint8_t* config, bool* recognized) {
+  const mp4_track_info* info = &track->info;
+  if (info->handler != MP4_TAG('s','o','u','n')) return NULL;
+  if (mp4_index_sound(index, number, sound)) {
+    if (sound->format == MP4_SOUND_OPUS) return L"Opus";
+    if (sound->format == MP4_SOUND_MP3) return L"MP3";
+    if (sound->format == MP4_SOUND_FLAC) return L"FLAC";
+    if (pcm_s16_known(sound->format)) return L"PCM";
+    track->truehd = sound->format == MP4_SOUND_TRUEHD;
+  }
+  track->ac3 = info->codec == MP4_TAG('a','c','-','3') || info->codec == MP4_TAG('e','c','-','3');
+  if (!track->ac3 && !track->truehd &&
+      (info->codec != MP4_TAG('m','p','4','a') || !info->config_size)) return NULL;
+  *recognized = true;
+  track->max_packet = track->ac3 ? AC3_PCM_MAX_PACKET_BYTES
+                      : track->truehd ? TRUEHD_PCM_MAX_PACKET_BYTES : MAX_PACKET_BYTES;
+  if (track->ac3) return compatible_ac3(index, number, track) ? L"AC-3" : NULL;
+  if (track->truehd) return compatible_truehd(index, number, track) ? L"TrueHD" : NULL;
+  return compatible_config(index, number, track, config) ? L"AAC" : NULL;
+}
+
+void mp4_audio_choices(FILE* file, struct audio_choices* choices) {
+  *choices = (struct audio_choices){0};
+  int64_t here = _ftelli64(file);
+  mp4_index* index = here >= 0 && mp4_audio_detect(file) ? mp4_index_open(file) : NULL;
+  uint8_t config[MAX_CONFIG_BYTES];
+  for (size_t n = 0; index && n < mp4_index_track_count(index) &&
+       choices->count < AUDIO_CHOICE_LIMIT; ++n) {
+    struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};
+    mp4_sound sound = {0};
+    bool recognized = false;
+    if (!mp4_index_track(index, n, &track.info)) continue;
+    const wchar_t* label = choose_format(index, n, &track, &sound, config, &recognized);
+    if (label) choices->tracks[choices->count++] =
+        (struct audio_choice){.id = track.info.id, .codec = label};
+  }
+  mp4_index_free(index);
+  if (here >= 0) _fseeki64(file, here, SEEK_SET);
+}
+
+const wchar_t* mp4_audio_label(FILE* file) {
+  struct audio_choices choices;
+  mp4_audio_choices(file, &choices);
+  return choices.count ? choices.tracks[0].codec : L"AAC";
+}
+
 // skip_before_ns is INT64_MIN to decode every access unit. Otherwise the
 // first presented access unit is still presented, so callers see the track
 // origin, and so is the last one. Units that end well before skip_before_ns
 // are neither read nor decoded.
 static enum audio_decode_result run_audio(
-    FILE* source, int64_t skip_before_ns, audio_emit_pcm emit, audio_continue keep_going,
+    FILE* source, uint64_t id, int64_t skip_before_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, int64_t* first, int64_t* end, const char** detail) {
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   if (!mp4_audio_detect(source)) return AUDIO_DECODE_NO_TRACK;
@@ -772,33 +818,15 @@ static enum audio_decode_result run_audio(
   size_t number = 0;
   uint8_t config[MAX_CONFIG_BYTES];
   for (; number < mp4_index_track_count(index); ++number) {
-    // An mp4a entry with no configuration holds audio other than AAC, which
-    // plays as if the file had no audio track.
-    mp4_sound sound;
-    if (mp4_index_track(index, number, &track.info) && track.info.handler == MP4_TAG('s','o','u','n') &&
-        mp4_index_sound(index, number, &sound) &&
-        (sound.format == MP4_SOUND_OPUS || sound.format == MP4_SOUND_MP3 ||
-         sound.format == MP4_SOUND_FLAC ||
-         pcm_s16_known(sound.format))) {
-      // PCM, G.711, ADPCM, Opus, MP3 and FLAC (mp4-sound.inc).
+    track = (struct mp4_audio_track){.movie_scale = mp4_index_timescale(index)};
+    if (!mp4_index_track(index, number, &track.info) || (id && track.info.id != id)) continue;
+    mp4_sound sound = {0};
+    if (!choose_format(index, number, &track, &sound, config, &aac_present)) continue;
+    if (!track.max_packet) {
       result = run_sound(index, number, &track, &sound, skip_before_ns, emit, keep_going, context,
                          first, end, detail);
       goto done;
     }
-    if (!mp4_index_track(index, number, &track.info)) continue;
-    track.ac3 = track.info.codec == MP4_TAG('a', 'c', '-', '3') ||
-                track.info.codec == MP4_TAG('e', 'c', '-', '3');
-    track.truehd = track.info.handler == MP4_TAG('s', 'o', 'u', 'n') &&
-                   mp4_index_sound(index, number, &sound) && sound.format == MP4_SOUND_TRUEHD;
-    if (!track.ac3 && !track.truehd &&
-        (track.info.codec != MP4_TAG('m', 'p', '4', 'a') || !track.info.config_size)) continue;
-    aac_present = true;
-    track.max_packet = track.ac3      ? AC3_PCM_MAX_PACKET_BYTES
-                       : track.truehd ? TRUEHD_PCM_MAX_PACKET_BYTES
-                                      : MAX_PACKET_BYTES;
-    if (!(track.ac3      ? compatible_ac3(index, number, &track)
-          : track.truehd ? compatible_truehd(index, number, &track)
-                         : compatible_config(index, number, &track, config))) continue;
     track.low = track.info.edit_start < 0 ? 0 : track.info.edit_start;
     edited = edited_sound(&track.info);
     if (!(edited ? plan_edited(index, number, &track, &layout, detail)
@@ -865,6 +893,8 @@ static enum audio_decode_result run_audio(
                       INT64_C(1000000000) / track.rate;
     skip_end = skip_before_ns > INT64_MIN + preroll ? skip_before_ns - preroll : INT64_MIN;
   }
+  bool keep_prefix = !track.ac3 && !track.truehd &&
+                     aac_pcm_seek_prefix(format, resampled.origin_ns, skip_end);
   bool skipped = false;
   unsigned warmup = 0;
   uint64_t presented = 0;  // Samples of the units before this one.
@@ -923,7 +953,8 @@ static enum audio_decode_result run_audio(
       *detail = "MP4 audio timestamp exceeds the playback clock range.";
       goto done;
     }
-    if (i > layout.lead && !last && end_ns <= skip_end) {
+    if (i > layout.lead && !last && end_ns <= skip_end &&
+        !(keep_prefix && i - layout.lead <= AAC_PCM_SEEK_PREFIX_UNITS)) {
       // Abandon the resampled run so far. Its pending output precedes the
       // seek, so it would only be trimmed.
       resampled.active = false;
@@ -1049,11 +1080,17 @@ enum audio_decode_result mp4_play_native_audio(
     *detail = "No MP4 audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, INT64_MIN, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, 0, INT64_MIN, emit, keep_going, context, NULL, NULL, detail);
 }
 
 enum audio_decode_result mp4_play_native_audio_from(
     FILE* source, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
+    void* context, const char** detail) {
+  return mp4_play_native_track_from(source, 0, start_ns, emit, keep_going, context, detail);
+}
+
+enum audio_decode_result mp4_play_native_track_from(
+    FILE* source, uint64_t id, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
   if (!detail) return AUDIO_DECODE_ERROR;
   *detail = NULL;
@@ -1061,15 +1098,20 @@ enum audio_decode_result mp4_play_native_audio_from(
     *detail = "No MP4 audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, start_ns, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, id, start_ns, emit, keep_going, context, NULL, NULL, detail);
 }
 
 bool mp4_scan_native_audio(FILE* source, audio_continue keep_going, void* context,
                            int64_t* first, int64_t* end) {
+  return mp4_scan_native_track(source, 0, keep_going, context, first, end);
+}
+
+bool mp4_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going, void* context,
+                           int64_t* first, int64_t* end) {
   const char* detail = NULL;
   int64_t a, b;
   if (!first || !end ||
-      run_audio(source, INT64_MIN, NULL, keep_going, context, &a, &b, &detail) !=
+      run_audio(source, id, INT64_MIN, NULL, keep_going, context, &a, &b, &detail) !=
           AUDIO_DECODE_COMPLETE) {
     return false;
   }

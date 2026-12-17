@@ -115,6 +115,11 @@ int h264_host_strict_state(const h264_host* host);
 // recovery_frame_cnt (0xFFFFFF when larger).
 uint32_t h264_host_unit_recovery(const h264_host* host);
 
+// First parsed slice of the current or just-ended access unit, in decode
+// order. K for IDR, I, P (including SP), B, lowercase for non-reference
+// pictures, or zero if none. Cleared by begin_unit and reset.
+char h264_host_unit_type(const h264_host* host);
+
 // Long-term marking in a stretch of the stream, without decoding pictures:
 // feed parameter sets and slices in decode order. Each slice sets
 // H264_MARK_SLICE, and H264_MARK_IDR for an IDR slice, H264_MARK_LONG_TERM

@@ -180,6 +180,21 @@ struct matroska_attachment {
 
 typedef bool (*matroska_attachment_callback)(void*, const struct matroska_attachment*);
 
+// Owner of a bounded Chapters payload and the primary SegmentUUID. The
+// empty payload pointer and zero UUID mean absent. Free bytes after use.
+struct matroska_chapter_data {
+  uint8_t uuid[16];
+  uint8_t* bytes;
+  size_t size;
+};
+
+// Before playback, read Chapters without mapping any tracks or blocks.
+// Scan all Segment child headers and skip Cluster payloads, independently
+// of possibly incomplete SeekHead entries. Requires a seekable file at byte
+// zero. A successful result owns bytes as above.
+bool matroska_probe_chapters(FILE* input, struct matroska_chapter_data* result,
+                             bool (*live)(void*), void* context);
+
 struct matroska_scan_options {
   size_t chunk_size;
   // Absolute Cluster element offset from a previous scan of the same file.
@@ -261,6 +276,10 @@ struct matroska_scan_options {
   // Map every track whatever its codec, enabled or not, with codec
   // MATROSKA_UNMAPPED when unknown and lacing allowed: for container dumps.
   bool map_all;
+  // Optional. Pass a zeroed result. The scanner transfers ownership on
+  // success only. A metadata-only scan finds early Chapters and ones named
+  // by a SeekHead. A full scan also finds unindexed late Chapters.
+  struct matroska_chapter_data* chapters;
 };
 
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,

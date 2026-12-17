@@ -77,6 +77,9 @@ enum {
   // The first two access units after the restart only rebuild the MDCT
   // overlap and window-shape history, and are not presented.
   AAC_PCM_SEEK_PREROLL_SAMPLES = 4096,
+  // Keep the continuous PNS generator through short seeks. A hard unit
+  // cap also bounds time spent on packets discarded by edits or padding.
+  AAC_PCM_SEEK_PREFIX_UNITS = 64,
   AAC_PCM_SEEK_WARMUP_UNITS = 2,
   // A restarted decoder's SBR waits at most this many access units for its
   // first header before its units are presented with the low band only.
@@ -384,6 +387,15 @@ static inline uint32_t aac_pcm_seek_preroll(const struct aac_pcm_format* format)
       ? format->rate : AAC_PCM_SEEK_PREROLL_SAMPLES;
 }
 
+// A restart at most 64 access units from the origin can keep the live
+// decoder. Unsigned subtraction also covers origins before zero.
+static inline bool aac_pcm_seek_prefix(const struct aac_pcm_format* format,
+                                        int64_t origin_ns, int64_t skip_end) {
+  return skip_end <= origin_ns ||
+         (uint64_t)skip_end - (uint64_t)origin_ns <=
+             UINT64_C(1000000000) * AAC_PCM_SEEK_PREFIX_UNITS * format->frame / format->rate;
+}
+
 // Units that a restarted decoder decodes before it presents any. Parametric
 // stereo parameters may be delta coded from frames before the restart, so
 // mono HE-AAC (which may carry PS) warms up for all of the preroll but its
@@ -590,6 +602,9 @@ struct aac_pcm_output {
   uint32_t rate;
   unsigned groups;     // Resampler runs, none at 48 kHz.
   wuffs_aac__resampler* resampler[AAC_PCM_MAX_GROUPS];
+  wuffs_aac__fractional_resampler* fractional;  // A single group at an unlisted FLAC rate.
+  audio_continue keep_going;
+  void* keep_context;
   wuffs_aac__downmixer* downmixer;  // NULL when channels pass through.
   int16_t* pcm;        // AAC_PCM_CHUNK frames in, for aac_pcm_present.
   int16_t* resampled;  // AAC_PCM_CHUNK frames from the resamplers.
@@ -603,6 +618,7 @@ struct aac_pcm_output {
 
 static inline void aac_pcm_output_close(struct aac_pcm_output* out) {
   for (unsigned g = 0; g < AAC_PCM_MAX_GROUPS; ++g) free(out->resampler[g]);
+  free(out->fractional);
   free(out->downmixer);
   free(out->pcm);
   memset(out, 0, sizeof *out);
@@ -639,9 +655,22 @@ static inline const char* aac_pcm_output_open(struct aac_pcm_output* out, uint32
   out->mixed = out->resampled + frame;
   out->bytes = (uint8_t*)(out->mixed + stereo);
   out->staging = out->bytes + frame * 2;
-  for (unsigned g = 0; g < out->groups; ++g) {
-    out->resampler[g] = wuffs_aac__resampler__alloc();
-    if (!out->resampler[g]) return "Could not allocate the audio resampler.";
+  if (!wuffs_aac__resampler_has_bank(rate)) {
+    if (!rate || rate > 0xFFFFF || out->groups != 1) return "Unsupported resampling format.";
+    // The filter rows are written on demand. A short segment should not
+    // have to clear the entire cache at every format change.
+    size_t size = sizeof__wuffs_aac__fractional_resampler();
+    out->fractional = malloc(size);
+    if (!out->fractional ||
+        wuffs_aac__fractional_resampler__initialize(out->fractional, size, WUFFS_VERSION,
+            WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED).repr) {
+      return "Could not allocate the fractional audio resampler.";
+    }
+  } else {
+    for (unsigned g = 0; g < out->groups; ++g) {
+      out->resampler[g] = wuffs_aac__resampler__alloc();
+      if (!out->resampler[g]) return "Could not allocate the audio resampler.";
+    }
   }
   if (mix) {
     out->downmixer = wuffs_aac__downmixer__alloc();
@@ -664,10 +693,14 @@ static inline bool aac_pcm_resampling(const struct aac_pcm_output* out) {
   return out->groups != 0;
 }
 
-static inline int64_t aac_pcm_resampled_ns(const struct aac_pcm_output* r, uint64_t frame) {
-  return r->origin_ns +
-         (int64_t)(frame / AAC_PCM_SAMPLE_RATE) * INT64_C(1000000000) +
-         (int64_t)(frame % AAC_PCM_SAMPLE_RATE) * INT64_C(1000000000) / AAC_PCM_SAMPLE_RATE;
+static inline bool aac_pcm_resampled_ns(const struct aac_pcm_output* r, uint64_t frame, int64_t* pts) {
+  uint64_t sec = frame / AAC_PCM_SAMPLE_RATE;
+  if (sec >= (uint64_t)(INT64_MAX / INT64_C(1000000000))) return false;
+  int64_t offset = (int64_t)sec * INT64_C(1000000000) +
+                   (int64_t)(frame % AAC_PCM_SAMPLE_RATE) * INT64_C(1000000000) / AAC_PCM_SAMPLE_RATE;
+  if (r->origin_ns > INT64_MAX - offset) return false;
+  *pts = r->origin_ns + offset;
+  return true;
 }
 
 // Emit frames at the output rate, downmixed when the output mixes.
@@ -706,7 +739,8 @@ static inline wuffs_base__status aac_pcm_push(struct aac_pcm_output* out, const 
   for (unsigned g = 0; g < out->groups; ++g) {
     wuffs_base__status status;
     if (frames == SIZE_MAX) {
-      status = wuffs_aac__resampler__finish(out->resampler[g]);
+      status = out->fractional ? wuffs_aac__fractional_resampler__finish(out->fractional)
+                               : wuffs_aac__resampler__finish(out->resampler[g]);
     } else {
       unsigned first = g * AAC_PCM_GROUP_CHANNELS;
       unsigned width = channels - first < AAC_PCM_GROUP_CHANNELS ? channels - first
@@ -719,8 +753,9 @@ static inline wuffs_base__status aac_pcm_push(struct aac_pcm_output* out, const 
           p[1] = (uint8_t)(value >> 8);
         }
       }
-      status = wuffs_aac__resampler__push(
-          out->resampler[g], wuffs_base__make_slice_u8(out->staging, frames * width * 2));
+      wuffs_base__slice_u8 input = wuffs_base__make_slice_u8(out->staging, frames * width * 2);
+      status = out->fractional ? wuffs_aac__fractional_resampler__push(out->fractional, input)
+                               : wuffs_aac__resampler__push(out->resampler[g], input);
     }
     if (status.repr) return status;
   }
@@ -734,22 +769,38 @@ static inline enum audio_decode_result aac_pcm_resample(struct aac_pcm_output* o
                                                         audio_emit_pcm emit, void* context,
                                                         const char** detail) {
   unsigned channels = out->channels;
-  wuffs_base__status status = aac_pcm_push(out, pcm, frames);
-  if (status.repr) {
-    *detail = status.repr;
-    return AUDIO_DECODE_ERROR;
+  // The longest fractional filters need more history. Each call carries at
+  // most 1024 frames, so a single split fits the same 2048-frame ring.
+  if (out->fractional && frames > 512 && frames != SIZE_MAX) {
+    enum audio_decode_result step = aac_pcm_resample(out, pcm, 512, emit, context, detail);
+    if (step != AUDIO_DECODE_COMPLETE) return step;
+    if (pcm) pcm += 512 * channels;
+    frames -= 512;
+  }
+  if (frames) {
+    wuffs_base__status status = aac_pcm_push(out, pcm, frames);
+    if (status.repr) {
+      *detail = status.repr;
+      return AUDIO_DECODE_ERROR;
+    }
   }
   if (frames == SIZE_MAX) out->active = false;
   for (;;) {
-    uint64_t next = wuffs_aac__resampler__next_output_frame(out->resampler[0]);
+    // One 1 Hz input frame spans 48000 output frames. A stop request
+    // must not wait for an entire input block to drain.
+    if (out->fractional && out->keep_going && !out->keep_going(out->keep_context)) {
+      return AUDIO_DECODE_STOPPED;
+    }
+    uint64_t next = out->fractional ? wuffs_aac__fractional_resampler__next_output_frame(out->fractional)
+                                    : wuffs_aac__resampler__next_output_frame(out->resampler[0]);
     size_t count = 0;
     for (unsigned g = 0; g < out->groups; ++g) {
       unsigned first = g * AAC_PCM_GROUP_CHANNELS;
       unsigned width = channels - first < AAC_PCM_GROUP_CHANNELS ? channels - first
                                                                  : AAC_PCM_GROUP_CHANNELS;
-      uint64_t pulled = wuffs_aac__resampler__pull(
-          out->resampler[g],
-          wuffs_base__make_slice_u8(out->staging, (size_t)AAC_PCM_CHUNK * width * 2));
+      wuffs_base__slice_u8 dst = wuffs_base__make_slice_u8(out->staging, (size_t)AAC_PCM_CHUNK * width * 2);
+      uint64_t pulled = out->fractional ? wuffs_aac__fractional_resampler__pull(out->fractional, dst)
+                                        : wuffs_aac__resampler__pull(out->resampler[g], dst);
       if (g && pulled != count) {
         *detail = "The audio resampler runs disagree.";
         return AUDIO_DECODE_ERROR;
@@ -763,9 +814,12 @@ static inline enum audio_decode_result aac_pcm_resample(struct aac_pcm_output* o
       }
     }
     if (!count) return AUDIO_DECODE_COMPLETE;
-    enum audio_decode_result step = aac_pcm_emit(out, out->resampled, count,
-                                                 aac_pcm_resampled_ns(out, next), emit, context,
-                                                 detail);
+    int64_t pts;
+    if (!aac_pcm_resampled_ns(out, next, &pts)) {
+      *detail = "Audio exceeds the playback clock range.";
+      return AUDIO_DECODE_ERROR;
+    }
+    enum audio_decode_result step = aac_pcm_emit(out, out->resampled, count, pts, emit, context, detail);
     if (step != AUDIO_DECODE_COMPLETE) return step;
   }
 }
@@ -775,16 +829,8 @@ static inline enum audio_decode_result aac_pcm_resample(struct aac_pcm_output* o
 // between the chunk boundaries of continuous playback, and a run of only the
 // final unit has enough frames to end where continuous playback ends.
 static inline uint64_t aac_pcm_restart_lead(uint32_t rate) {
-  switch (rate) {
-    case 384000: return 264;
-    case 352800: return 244;
-    case 192000: return 132;
-    case 176400: return 122;
-    case 96000: return 66;
-    case 88200: return 62;
-    case 64000: return 44;
-  }
-  return 32;
+  // Smallest even length >= 32 / min(1, 0.97 * 48000 / rate).
+  return rate <= 46560 ? 32 : 2 * (((uint64_t)rate + 2909) / 2910);
 }
 
 // Present S16 frames, the presentation's samples from position on, which
@@ -802,8 +848,9 @@ static inline enum audio_decode_result aac_pcm_present_s16(
     for (unsigned g = 0; g < out->groups; ++g) {
       unsigned width = out->channels - g * AAC_PCM_GROUP_CHANNELS;
       if (width > AAC_PCM_GROUP_CHANNELS) width = AAC_PCM_GROUP_CHANNELS;
-      wuffs_base__status status =
-          wuffs_aac__resampler__start(out->resampler[g], out->rate, width, position - lead);
+      wuffs_base__status status = out->fractional
+          ? wuffs_aac__fractional_resampler__start(out->fractional, out->rate, width, position - lead)
+          : wuffs_aac__resampler__start(out->resampler[g], out->rate, width, position - lead);
       if (status.repr) {
         *detail = status.repr;
         return AUDIO_DECODE_ERROR;

@@ -3,6 +3,12 @@
 
 #include "audio-output.h"
 
+// Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
+void mkv_audio_choices(FILE* source, struct audio_choices* choices);
+enum audio_decode_result mkv_play_native_track_from(
+    FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+bool mkv_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
+
 // The audio a Matroska file plays: its first enabled audio track, in
 // TrackEntry order, that a native decoder accepts, as the WebM Opus reader
 // takes the first enabled A_OPUS track. Tracks that the viewer cannot play
@@ -25,10 +31,8 @@ enum mkv_audio_codec {
 // Survey a Matroska file's tracks without changing the caller's position.
 // The file must be positioned at its start.
 enum mkv_audio_codec mkv_audio_detect(FILE* source);
-// As mkv_audio_detect. For MKV_AUDIO_OPUS chosen by the language rule,
-// *opus_track receives its TrackNumber for opus_webm_read_track, else 0:
-// the WebM Opus reader's own choice.
-enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t* opus_track);
+// A selected Opus track always supplies its own TrackNumber to the reader.
+enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t id, uint64_t* opus_track);
 
 // Decode the selected AAC, FLAC or AC-3 track into the viewer's 48 kHz S16
 // callback, presenting the samples FFmpeg 9.0.1 presents, except where it

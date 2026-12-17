@@ -1,12 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include "vp9render.h"
+#include "vp9play.h"
+#include <math.h>
 
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <d3d12.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <wrl/client.h>
@@ -36,6 +38,11 @@ class flip_presenter {
   bool bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving);
   HRESULT set_moving(bool moving) { return swap_chain_->SetMaximumFrameLatency(moving ? 2 : 1); }
   bool ready();
+  bool hdr10() const { return format_ == DXGI_FORMAT_R10G10B10A2_UNORM; }
+  bool hdr_enabled(HWND window);
+  void invalidate_display() { monitor_ = nullptr; }
+  bool stale_output();
+  bool set_output(const vp9_play_frame* frame, UINT width, UINT height);
   int wait_reason() const { return wait_reason_; }
   bool prerolled() const;
   HRESULT present(const BYTE* pixels, UINT width, UINT height, UINT stride, uint32_t* id);
@@ -44,6 +51,11 @@ class flip_presenter {
 #ifdef VP9_RENDER_TEST
   void simulate_device_loss() { error_ = DXGI_ERROR_DEVICE_REMOVED; }
   unsigned upload_allocations = 0;
+  bool simulate_hdr = false;
+  bool reject_hdr = false;
+  bool capture = false;
+  bool readback(uint32_t* pixels);
+  ComPtr<ID3D12Resource> captured;
   unsigned queue_depth() const {
     UINT depth = 0;
     return SUCCEEDED(swap_chain_->GetMaximumFrameLatency(&depth)) ? depth : 0;
@@ -54,7 +66,12 @@ class flip_presenter {
   // Keep a drawing buffer available when DWM queues a second flip during a
   // native window move. Ordinary playback still has a one-frame queue.
   static constexpr UINT buffer_count = 3;
-  static constexpr DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  DXGI_FORMAT format_ = DXGI_FORMAT_B8G8R8A8_UNORM;
+  ComPtr<IDXGIFactory2> factory_;
+  HMONITOR monitor_ = nullptr;
+  ULONGLONG next_check_ = 0;
+  bool hdr_enabled_ = false, have_metadata_ = false;
+  DXGI_HDR_METADATA_HDR10 metadata_{};
 
   bool get_back_buffers(UINT width, UINT height);
   bool prepare_upload(UINT width, UINT height);
@@ -132,7 +149,7 @@ bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool unca
   DXGI_SWAP_CHAIN_DESC1 descriptor{};
   descriptor.Width = width;
   descriptor.Height = height;
-  descriptor.Format = format;
+  descriptor.Format = format_;
   descriptor.SampleDesc.Count = 1;
   descriptor.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
   descriptor.BufferCount = buffer_count;
@@ -147,6 +164,7 @@ bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool unca
       FAILED(swap_chain.As(&swap_chain_)) ||
       FAILED(set_moving(moving))) return false;
   factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES);
+  factory_ = factory;
   ready_ = swap_chain_->GetFrameLatencyWaitableObject();
   if (!ready_) return false;
   UINT support = 0;
@@ -156,10 +174,124 @@ bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool unca
   return get_back_buffers(width, height) && prepare_upload(width, height);
 }
 
+// Output descriptions belong to the factory that enumerated them. Windows
+// invalidates it on an Advanced Color change, even without a monitor move.
+bool flip_presenter::stale_output() {
+  if (!monitor_ || GetTickCount64() < next_check_) return false;
+  next_check_ = GetTickCount64() + 500;
+  if (factory_ && factory_->IsCurrent()) return false;
+  monitor_ = nullptr;
+  return true;
+}
+
+bool flip_presenter::hdr_enabled(HWND window) {
+#ifdef VP9_RENDER_TEST
+  if (simulate_hdr) return true;
+#endif
+  stale_output();
+  HMONITOR current = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+  if (current && monitor_ == current) return hdr_enabled_;
+  monitor_ = current;
+  hdr_enabled_ = false;
+  if (!current) return false;
+  if (!factory_ || !factory_->IsCurrent()) {
+    factory_.Reset();
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory_)))) return false;
+  }
+  for (UINT a = 0; ; ++a) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory_->EnumAdapters1(a, &adapter))) break;
+    for (UINT n = 0; ; ++n) {
+      ComPtr<IDXGIOutput> out;
+      if (FAILED(adapter->EnumOutputs(n, &out))) break;
+      ComPtr<IDXGIOutput6> modern;
+      DXGI_OUTPUT_DESC1 desc{};
+      if (SUCCEEDED(out.As(&modern)) && SUCCEEDED(modern->GetDesc1(&desc)) &&
+          desc.AttachedToDesktop && desc.Monitor == current) {
+        hdr_enabled_ = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        return hdr_enabled_;
+      }
+    }
+  }
+  return false;
+}
+
+static DXGI_HDR_METADATA_HDR10 hdr10_metadata(const vp9_play_frame& frame) {
+  // BT.2020/D65, 1000 nits, 0.005 nit black. HLG uses the reference
+  // display in the Wuffs conversion, regardless of input mastering data.
+  DXGI_HDR_METADATA_HDR10 result = {{35400, 14600}, {8500, 39850}, {6550, 2300},
+                                   {15635, 16450}, 1000, 50, 0, 0};
+  if (frame.transfer == 18) return result;
+  const auto& m = frame.hdr;
+  if (m.has_primaries) {
+    UINT16* xy[] = {result.RedPrimary, result.GreenPrimary, result.BluePrimary};
+    for (unsigned i = 0; i < 3; ++i) {
+      xy[i][0] = m.primary_x[i];
+      xy[i][1] = m.primary_y[i];
+    }
+    result.WhitePoint[0] = m.white_x;
+    result.WhitePoint[1] = m.white_y;
+  }
+  // DXGI's max is in whole nits. Its minimum uses units of 0.0001 nit.
+  if (m.has_luminance && m.max_luminance >= 10000 &&
+      m.max_luminance <= 100000000 && m.min_luminance < m.max_luminance) {
+    result.MaxMasteringLuminance = (m.max_luminance + 5000) / 10000;
+    result.MinMasteringLuminance = m.min_luminance;
+  }
+  if (m.has_light) {
+    result.MaxContentLightLevel = m.max_cll;
+    result.MaxFrameAverageLightLevel = m.max_fall;
+  }
+  return result;
+}
+
+bool flip_presenter::set_output(const vp9_play_frame* frame, UINT width, UINT height) {
+  const bool want = frame != nullptr;
+  if (want != hdr10() || (want && (width != width_ || height != height_))) {
+    // All uses are between ready() and the next submission. In particular
+    // there must be no pending copy when releasing the previous buffers.
+    if (FAILED(error_) || fence_->GetCompletedValue() != fence_value_) return false;
+    format_ = want ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!get_back_buffers(width, height) || !prepare_upload(width, height)) return false;
+    auto space = want ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 :
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+#ifdef VP9_RENDER_TEST
+    // Exercise R10 copies on an SDR desktop without labeling them PQ.
+    if (want && reject_hdr) return false;
+    if (simulate_hdr) space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+#endif
+    UINT support = 0;
+    if (FAILED(swap_chain_->CheckColorSpaceSupport(space, &support)) ||
+        !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ||
+        FAILED(swap_chain_->SetColorSpace1(space))) return false;
+    if (!want && have_metadata_) {
+      ComPtr<IDXGISwapChain4> chain;
+      if (SUCCEEDED(swap_chain_.As(&chain))) chain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+    }
+    have_metadata_ = false;
+  }
+  if (want) {
+    auto md = hdr10_metadata(*frame);
+    if (!have_metadata_ || memcmp(&md, &metadata_, sizeof md)) {
+      // Advisory only. Windows may ignore static metadata. The mandatory
+      // PQ transfer and BT.2020 primaries are signaled via SetColorSpace1.
+      ComPtr<IDXGISwapChain4> chain;
+#ifdef VP9_RENDER_TEST
+      if (!simulate_hdr)
+#endif
+      if (SUCCEEDED(swap_chain_.As(&chain)))
+        chain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof md, &md);
+      metadata_ = md;
+      have_metadata_ = true;
+    }
+  }
+  return true;
+}
+
 bool flip_presenter::get_back_buffers(UINT width, UINT height) {
   if (width_ || height_) {
     for (auto& buffer : back_buffers_) buffer.Reset();
-    if (FAILED(swap_chain_->ResizeBuffers(buffer_count, width, height, format, flags_))) return false;
+    if (FAILED(swap_chain_->ResizeBuffers(buffer_count, width, height, format_, flags_))) return false;
   }
   for (UINT i = 0; i < buffer_count; ++i) {
     if (FAILED(swap_chain_->GetBuffer(i, IID_PPV_ARGS(&back_buffers_[i])))) return false;
@@ -260,6 +392,25 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
   copy_->ResourceBarrier(1, &barrier);
   copy_->CopyTextureRegion(&output, 0, 0, 0, &input, nullptr);
   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+#ifdef VP9_RENDER_TEST
+  if (capture) {
+    // The test reads the actual back buffer before flip-discard Present.
+    auto desc = upload_->GetDesc();
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    captured.Reset();
+    hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&captured));
+    if (FAILED(hr)) return hr;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    copy_->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION read = input;
+    read.pResource = captured.Get();
+    copy_->CopyTextureRegion(&read, 0, 0, 0, &output, nullptr);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  }
+#endif
   barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
   copy_->ResourceBarrier(1, &barrier);
   hr = copy_->Close();
@@ -284,6 +435,21 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
   }
   return hr;
 }
+
+#ifdef VP9_RENDER_TEST
+bool flip_presenter::readback(uint32_t* pixels) {
+  if (!captured || FAILED(fence_->SetEventOnCompletion(fence_value_, completed_)) ||
+      WaitForSingleObject(completed_, 5000) != WAIT_OBJECT_0) return false;
+  void* mapped = nullptr;
+  if (FAILED(captured->Map(0, nullptr, &mapped))) return false;
+  for (UINT y = 0; y < height_; ++y)
+    memcpy(pixels + static_cast<size_t>(y) * width_, static_cast<BYTE*>(mapped) + layout_.Offset +
+            static_cast<size_t>(y) * layout_.Footprint.RowPitch, width_ * 4);
+  D3D12_RANGE no_write{0, 0};
+  captured->Unmap(0, &no_write);
+  return true;
+}
+#endif
 
 bool flip_presenter::prerolled() const {
   // Look for regular refresh feedback, with a bound on outputs where it is
@@ -351,6 +517,9 @@ struct vp9_renderer {
   bool uncapped;
   bool moving;
   bool used_device_retry;
+  uint32_t* pq;
+  size_t pq_capacity;
+  bool hdr_pending, hdr_frame, clean_picture;
 };
 
 static constexpr uint64_t device_retry_delay_ms = 1000;
@@ -440,6 +609,7 @@ void vp9_renderer_destroy(struct vp9_renderer* renderer) {
   if (renderer->memory) {
     DeleteDC(renderer->memory);
   }
+  free(renderer->pq);
   release_scaler(&renderer->scaler);
   release_flip(renderer);
   Gdiplus::GdiplusShutdown(renderer->token);
@@ -465,6 +635,7 @@ void vp9_renderer_set_moving(struct vp9_renderer* renderer, bool moving) {
 void vp9_renderer_display_changed(struct vp9_renderer* renderer) {
   if (!renderer || renderer->force_gdi) return;
   renderer->used_device_retry = false;
+  if (renderer->flip) renderer->flip->invalidate_display();
   if (!renderer->flip) {
     release_flip(renderer);
     renderer->retry_at = GetTickCount64();
@@ -472,7 +643,8 @@ void vp9_renderer_display_changed(struct vp9_renderer* renderer) {
 }
 
 bool vp9_renderer_retry_due(const struct vp9_renderer* renderer) {
-  return renderer && !renderer->force_gdi && !renderer->flip && renderer->retry_at &&
+  if (renderer && renderer->flip) return renderer->flip->stale_output();
+  return renderer && !renderer->force_gdi && renderer->retry_at &&
          GetTickCount64() >= renderer->retry_at && (!renderer->preparation ||
          InterlockedCompareExchange(&renderer->preparation->ready, 0, 0));
 }
@@ -509,6 +681,7 @@ bool vp9_renderer_statistics(struct vp9_renderer* renderer, vp9_present_statisti
 HDC vp9_renderer_begin(struct vp9_renderer* renderer, HDC window,
                        int width, int height) {
   if (!renderer || !window || width <= 0 || height <= 0) return nullptr;
+  renderer->hdr_pending = renderer->hdr_frame = renderer->clean_picture = false;
   const auto draw_direct = [renderer]() -> HDC {
     if (renderer->flip || vp9_renderer_retry_due(renderer)) stop_flip(renderer, false);
     return nullptr;
@@ -662,12 +835,120 @@ static void draw_with_gdiplus(HDC destination, const BYTE* bgra, int width, int 
   }
 }
 
+// Full-range 10-bit PQ channels. Work per channel to retain the same
+// center sampling, Q8 weights and single rounding as the SDR scaler.
+static void scale_hdr10(const bilinear_scaler& s, uint32_t* target, int stride,
+                        const uint32_t* source) {
+  for (int y = 0; y < s.target_height; ++y) {
+    auto v = s.y[y];
+    auto top = source + static_cast<size_t>(v.first) * s.source_width;
+    auto bottom = source + static_cast<size_t>(v.last) * s.source_width;
+    for (int x = 0; x < s.target_width; ++x) {
+      auto u = s.x[x];
+      uint32_t p = 0xC0000000;
+      for (unsigned shift = 0; shift < 30; shift += 10) {
+        auto row = [&](const uint32_t* r) {
+          return ((r[u.first] >> shift) & 1023) * (256 - u.weight) +
+                 ((r[u.last] >> shift) & 1023) * u.weight;
+        };
+        uint32_t sum = row(top) * (256 - v.weight) + row(bottom) * v.weight;
+        p |= ((sum + 32768) >> 16) << shift;
+      }
+      target[x] = p;
+    }
+    target += stride;
+  }
+}
+
+// ST 2084 display luminance in cd/m². Tables are computed once, never
+// per picture. BT.2408 graphics white is 203 cd/m².
+struct overlay_light {
+  double srgb[256], pq[1024], threshold[1023];
+  static double luminance(double e) {
+    double x = pow(e / 1023.0, 32.0 / 2523);
+    return 10000 * pow(max(0.0, x - 3424.0 / 4096) /
+                            (2413.0 / 128 - 2392.0 / 128 * x), 16384.0 / 2610);
+  }
+  overlay_light() {
+    for (int i = 0; i < 256; ++i) {
+      double e = i / 255.0;
+      srgb[i] = 203 * (e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4));
+    }
+    for (int i = 0; i < 1024; ++i) pq[i] = luminance(i);
+    for (int i = 0; i < 1023; ++i) threshold[i] = luminance(i + 0.5);
+  }
+  unsigned code(double light) const {
+    unsigned lo = 0, hi = 1023;
+    while (lo < hi) {
+      unsigned m = (lo + hi) / 2;
+      if (light >= threshold[m]) lo = m + 1;
+      else hi = m;
+    }
+    return lo;
+  }
+};
+
+static uint32_t blend_overlay(uint32_t background, uint32_t bgra) {
+  if (!bgra) return background;
+  static const overlay_light light;
+  // GdiAlphaBlend produces premultiplied BGRA. GDI opaque text clears the
+  // high byte, but has nonzero RGB (including its opaque gray backing).
+  unsigned a = bgra >> 24;
+  if (!a) a = 255;
+  auto component = [&](unsigned shift) {
+    unsigned v = (bgra >> shift) & 255;
+    return light.srgb[min(255u, (v * 255 + a / 2) / a)];
+  };
+  double r = component(16), g = component(8), b = component(0);
+  auto blend = [&](unsigned shift, double target) {
+    double base = light.pq[(background >> shift) & 1023];
+    return light.code(((255 - a) * base + a * target) / 255) << shift;
+  };
+  // Linear sRGB/BT.709 primaries to BT.2020 (D65), then composite in light.
+  return 0xC0000000 |
+         blend(0,  0.627404 * r + 0.329283 * g + 0.043313 * b) |
+         blend(10, 0.069097 * r + 0.919540 * g + 0.011363 * b) |
+         blend(20, 0.016391 * r + 0.088013 * g + 0.895596 * b);
+}
+
+void vp9_renderer_no_overlays(vp9_renderer* r) {
+  if (r) r->clean_picture = true;
+}
+
+static void compose_hdr10(vp9_renderer* r) {
+  for (int y = 0; y < r->height; ++y) {
+    auto row = r->pq + static_cast<size_t>(y) * r->width;
+    auto layer = reinterpret_cast<const uint32_t*>(r->pixels) +
+                 static_cast<size_t>(y) * r->canvas_width;
+    for (int x = 0; x < r->width; ++x) {
+      if (layer[x]) row[x] = blend_overlay(row[x], layer[x]);
+    }
+  }
+}
+
 void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
                        const BYTE* bgra, int width, int height, RECT box) {
   if (!destination || !bgra || width <= 0 || width > INT_MAX / 4 || height <= 0 ||
       box.right <= box.left || box.bottom <= box.top) return;
   const int tw = box.right - box.left, th = box.bottom - box.top;
   const bool same_size = tw == width && th == height;
+  if (renderer && renderer->hdr_pending) {
+    // hdr10() already validated the rectangle and reserved all storage.
+    GdiFlush();
+    auto src = reinterpret_cast<const uint32_t*>(bgra);
+    uint32_t* dest = renderer->pq + static_cast<size_t>(box.top) * renderer->width + box.left;
+    if (same_size) {
+      for (int y = 0; y < height; ++y) {
+        memcpy(dest, src, static_cast<size_t>(width) * 4);
+        dest += renderer->width;
+        src += width;
+      }
+    } else {
+      scale_hdr10(renderer->scaler, dest, renderer->width, src);
+    }
+    renderer->hdr_frame = true;
+    return;
+  }
   if (!renderer || destination != renderer->memory || !renderer->pixels ||
       box.left < 0 || box.top < 0 || box.right > renderer->width ||
       box.bottom > renderer->height ||
@@ -745,6 +1026,36 @@ static void open_flip(vp9_renderer* renderer, HWND target) {
   }
 }
 
+bool vp9_renderer_hdr10(vp9_renderer* r, HWND target, const vp9_play_frame* f, RECT box) {
+  if (!r || r->force_gdi || !r->pixels || !f || (f->transfer != 16 && f->transfer != 18) ||
+      (f->primaries != 9 && f->primaries != 2) || !f->width || !f->height ||
+      box.left < 0 || box.top < 0 || box.right > r->width || box.bottom > r->height ||
+      box.left >= box.right || box.top >= box.bottom) return false;
+  if (!r->flip) open_flip(r, target);
+  if (!r->flip || !r->flip->hdr_enabled(target)) return false;
+  UINT tw = box.right - box.left, th = box.bottom - box.top;
+  if ((tw != f->width || th != f->height) &&
+      !configure_scaler(&r->scaler, f->width, f->height, tw, th)) return false;
+  const size_t count = static_cast<size_t>(r->width) * r->height;
+  if (count > r->pq_capacity) {
+    auto* p = static_cast<uint32_t*>(realloc(r->pq, count * 4));
+    if (!p) return false;
+    r->pq = p;
+    r->pq_capacity = count;
+  }
+  if (!r->flip->set_output(f, r->width, r->height)) {
+    stop_flip(r, r->flip->device_removed());
+    return false;
+  }
+  // FillRect(BLACK_BRUSH) cleared the overlay DIB. Letterbox pixels in the
+  // independent R10 layer are opaque black. Never expose R10 pixels to GDI.
+  if (tw != static_cast<UINT>(r->width) || th != static_cast<UINT>(r->height)) {
+    for (size_t i = 0; i < count; ++i) r->pq[i] = 0xC0000000;
+  }
+  r->hdr_pending = true;
+  return true;
+}
+
 enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
     HWND target, HDC window, RECT dirty, bool has_picture, uint32_t* present_id) {
   if (present_id) *present_id = 0;
@@ -752,8 +1063,12 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
     if (!renderer->flip && has_picture) open_flip(renderer, target);
     if (renderer->flip) {
       GdiFlush();
-      HRESULT hr = renderer->flip->present(renderer->pixels, renderer->width, renderer->height,
-                                            renderer->canvas_width * 4, present_id);
+      const bool hdr = renderer->hdr_frame;
+      if (hdr && !renderer->clean_picture) compose_hdr10(renderer);
+      const BYTE* pixels = hdr ? reinterpret_cast<BYTE*>(renderer->pq) : renderer->pixels;
+      UINT stride = hdr ? static_cast<UINT>(renderer->width) : renderer->canvas_width;
+      HRESULT hr = !hdr && !renderer->flip->set_output(nullptr, renderer->width, renderer->height) ? E_FAIL :
+          renderer->flip->present(pixels, renderer->width, renderer->height, stride * 4, present_id);
       if (hr == S_OK) return VP9_RENDER_D3D12;
       if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) return VP9_RENDER_BUSY;
       // The window can use GDI again once the flip chain has been released.
@@ -761,6 +1076,9 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
                                renderer->flip->device_removed();
       stop_flip(renderer, device_lost);
       InvalidateRect(target, nullptr, FALSE);
+      // The HDR DIB contains only overlays. Repaint from native samples
+      // via the SDR path after a failed HDR submit.
+      if (hdr) return VP9_RENDER_BUSY;
       dirty = {0, 0, renderer->width, renderer->height};
     }
   }

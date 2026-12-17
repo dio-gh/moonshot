@@ -130,6 +130,11 @@ typedef struct {
   uint32_t channels, bits, rate, frame_bytes, frame_samples, block_bytes;
 } mp4_sound;
 
+// In ADPCM chunk mode the sample table counts ticks. Both the edited
+// cursor and the plain playback path need the same packet boundaries.
+bool mp4_adpcm_cut(const mp4_sound* sound, uint64_t sample_size, uint64_t left,
+                   uint64_t* samples, uint64_t* bytes);
+
 // description is the one-based sample description index. discard marks a
 // sample that FFmpeg decodes but does not present: a fragment sample whose
 // decode time does not pass the last one before its track run. size may be
@@ -151,8 +156,11 @@ typedef struct {
   uint32_t trim_start, trim_end;
   // For a PCM track timed by its edits whose samples all last one tick in a
   // sample table, as FFmpeg reads such a track: the unit is a whole chunk,
-  // of duration samples from offset, and size is their summed size.
+  // of duration samples from offset, and size is their summed size. In
+  // ADPCM chunk mode it is one compressed packet of that chunk instead.
   bool chunk_unit;
+  // An edited QuickTime IMA track restarting at the first media packet.
+  bool adpcm_restart;
 } mp4_sample;
 
 // One entry of a track's edit list. media_time is -1 for an empty edit.
@@ -211,11 +219,13 @@ bool mp4_index_description(const mp4_index* index, size_t track, uint32_t number
 // ticks. Samples presented outside their edit are marked discard.
 //
 // A sound track's units instead present the media [media_time, media_time
-// + duration) of each edit exactly at the edit's place: dts is the
+// + duration) of each edit exactly at the edit's place: dts and pts are the
 // presentation time of a unit's first presented tick, from the start of
 // the leading empty edits, and trim_start and trim_end its ticks outside
 // the edit. The units of the second before each edit come first, marked
-// discard, to be decoded and not presented. An empty edit or a dwell after
+// discard, to be decoded and not presented. QuickTime IMA instead keeps
+// decoding through forward cuts and restarts from the first packet on a
+// backward cut to reproduce its predictor. An empty edit or a dwell after
 // the first media edit leaves a gap in the times, which presents silence.
 mp4_cursor* mp4_index_cursor(const mp4_index* index, size_t track);
 void mp4_cursor_free(mp4_cursor* cursor);

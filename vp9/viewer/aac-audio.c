@@ -7,25 +7,13 @@
 // implementations, which the MP4 and Matroska adapters share.
 #define WUFFS_NONMONOLITHIC
 #include "wuffs-aac.c"
+#include "wuffs-sniff.c"
 #include "aac-pcm.h"
 
-// FFmpeg 9.0.1 reads a raw ADTS file in three layers, which this file
-// follows. The header parsing is in Wuffs (aacframe/adts.wuffs).
-//  - libavformat/aacdec.c: avformat_open_input skips the ID3v2 tags at the
-//    start, then read_header resynchronizes to the first byte pair whose 12
-//    bits are 0xFFF within the probe size (5,000,000 bytes). Each packet is
-//    the 7 header bytes and the rest of aac_frame_length; the packet's first
-//    12 bits are the only check, and a length below 7 ends the stream.
-//    Where a packet would start without them, an ID3v2 tag is skipped, and
-//    otherwise those 10 bytes are dropped and the stream resynchronizes.
-//  - libavcodec/aac_ac3_parser.c with aac_parser.c (AVSTREAM_PARSE_FULL_RAW)
-//    cuts the concatenated packets again: from each header that
-//    ff_adts_header_parse accepts (a listed sampling frequency, a length of
-//    at least 7), searched byte by byte, to its aac_frame_length; bytes
-//    between such frames become packets of their own.
-//  - libavcodec/aac/aacdec.c decodes each packet (aac-pcm.h, aac_pcm_block).
-//    A packet that fails is lost, and FFmpeg presents the decoded frames back
-//    to back from the first.
+// The Wuffs framer locates raw ADTS frames (ISO/IEC 13818-7 section 6.2).
+// The host supplies a contiguous lookahead window and advances by the
+// returned byte count. Header fields determine the boundary. The AAC decoder
+// decides whether a payload can be played, including a short final frame.
 // The output keeps the first decoded frame's sampling frequency and channel
 // count, and decides implicit SBR there; frames whose ADTS header names
 // another frequency or channel configuration fail (FFmpeg would reconfigure
@@ -69,8 +57,7 @@
 
 enum {
   ID3_HEADER = 10,
-  ADTS_HEADER = 7,
-  RESYNC_SPAN = 5000000,         // FFmpeg's default probesize.
+  RESYNC_SPAN = 5000000,         // LOAS configuration probe limit.
   PROBE_BYTES = 1 << 20,         // PROBE_BUF_MAX.
   WINDOW = 1 << 20,
   MAX_FRAME = 8192,              // aac_frame_length has 13 bits.
@@ -98,6 +85,7 @@ struct stream {
   uint64_t window_base;
   size_t window_length;
   wuffs_aacframe__adts_header* header;  // Allocated: opaque outside mp4-audio.c.
+  wuffs_aacframe__adts_framer* framer;
   wuffs_aacframe__adif_header* adif_header;
   // LOAS: the LATM parser and the configuration it last took.
   wuffs_aacframe__latm_mux* mux;
@@ -116,7 +104,6 @@ struct stream {
   // The demuxer.
   uint64_t audio;  // The first packet's offset.
   uint64_t pos;
-  bool done;
 };
 
 static bool read_at(FILE* file, uint64_t offset, void* buffer, size_t size) {
@@ -164,27 +151,10 @@ static uint64_t id3v2_at(struct stream* s, uint64_t pos) {
   return wuffs_aacframe__adts_header__id3v2_length(s->header, slice(p, ID3_HEADER));
 }
 
-static bool sync_at(struct stream* s, uint64_t pos) {
-  size_t available;
-  const uint8_t* p = bytes_at(s, pos, &available);
-  return available >= 2 && p[0] == 0xFF && (p[1] & 0xF0) == 0xF0;
-}
-
-// adts_aac_resync from start: the first byte pair from start whose 12 bits
-// are 0xFFF, read within the probe size.
-static bool resync(struct stream* s, uint64_t start) {
-  for (uint64_t k = start; k + 1 < s->size && k + 1 - start < RESYNC_SPAN; ++k) {
-    if (sync_at(s, k)) {
-      s->pos = k;
-      return true;
-    }
-  }
-  return false;
-}
-
 static void stream_close(struct stream* s) {
   free(s->window);
   free(s->header);
+  free(s->framer);
   free(s->adif_header);
   free(s->mux);
   memset(s, 0, sizeof *s);
@@ -209,18 +179,6 @@ static bool stream_init(struct stream* s, FILE* file, const uint8_t* bytes, uint
   return s->header && s->adif_header && s->mux;
 }
 
-// After the ID3v2 tags at the start, which FFmpeg reads one after another.
-static uint64_t skip_id3v2(struct stream* s) {
-  uint64_t at = 0;
-  for (;;) {
-    uint64_t length = id3v2_at(s, at);
-    if (!length) return at;
-    at += length;
-  }
-}
-
-// An ADIF header at the start, with its configuration. The header is at
-// most a few kilobytes: 16 program configurations and their comments.
 static bool adif_open(struct stream* s) {
   size_t available;
   const uint8_t* p = bytes_from(s, 0, MAX_BLOCK, &available);
@@ -243,25 +201,11 @@ enum transport { TRANSPORT_NONE, TRANSPORT_ADTS, TRANSPORT_LOAS, TRANSPORT_ADIF 
 // score above 25 (FFmpeg would try other formats for lower scores), and
 // ADIF by its magic (no FFmpeg demuxer reads it).
 static enum transport transport(struct stream* s) {
-  uint8_t magic[8] = {0};
   size_t available;
   const uint8_t* p = bytes_at(s, 0, &available);
-  if (available >= sizeof magic) memcpy(magic, p, sizeof magic);
-  if (!memcmp(magic, "ADIF", 4)) return adif_open(s) ? TRANSPORT_ADIF : TRANSPORT_NONE;
-  // Other containers that FFmpeg recognizes first.
-  static const char* const containers[] = {"\x1A\x45\xDF\xA3", "RIFF", "OggS", "fLaC", "FORM",
-                                            "\0\0\1\xBA", "\0\0\1\xB3"};
-  static const char* const boxes[] = {"ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"};
-  for (size_t i = 0; i < sizeof containers / sizeof *containers; ++i) {
-    if (!memcmp(magic, containers[i], 4)) return TRANSPORT_NONE;
-  }
-  for (size_t i = 0; i < sizeof boxes / sizeof *boxes; ++i) {
-    if (!memcmp(magic + 4, boxes[i], 4)) return TRANSPORT_NONE;
-  }
-  if (magic[0] == 0x47 && s->size > 188) {
-    p = bytes_at(s, 188, &available);
-    if (available && p[0] == 0x47) return TRANSPORT_NONE;
-  }
+  uint32_t flags = wuffs_sniff__prefix(slice(p, available));
+  if (flags & WUFFS_SNIFF__ADIF) return adif_open(s) ? TRANSPORT_ADIF : TRANSPORT_NONE;
+  if (flags & WUFFS_SNIFF__SKIP_MP3_AAC) return TRANSPORT_NONE;
   // av_probe_input_format3 skips one ID3v2 tag in the probe buffer.
   uint64_t at = id3v2_at(s, 0);
   if (at >= s->size) return TRANSPORT_NONE;
@@ -289,223 +233,52 @@ static bool detect(struct stream* s) {
   return transport(s) != TRANSPORT_NONE;
 }
 
-// Open the demuxer after the ID3v2 tags. False when FFmpeg's read_header
-// finds no sync.
 static void loas_reset(struct stream* s);
 static bool loas_probe(struct stream* s);
 
-static bool demux_open(struct stream* s) {
-  s->done = false;
-  if (s->loas) {
-    // loasdec.c lacks FF_INFMT_FLAG_ID3V2_AUTO: its packets start at byte
-    // 0, so an ID3v2 tag in front joins the first frame's packet, which the
-    // decoder then rejects. (The probe looks past the tag.)
-    s->audio = s->pos = 0;
-    return s->size > 0 && loas_probe(s);
-  }
-  if (!resync(s, skip_id3v2(s))) return false;
-  s->audio = s->pos;
-  return true;
-}
-
-// adts_aac_read_packet: the next packet's byte range.
-static bool demux_next(struct stream* s, uint64_t* begin, uint64_t* end) {
-  while (!s->done) {
-    uint64_t p = s->pos;
+// The returned view remains valid until the next read. An ID3v2 skip can
+// span more than one file window. An audio frame must fit in this window.
+static bool adts_next(struct stream* s, const uint8_t** unit, size_t* size) {
+  while (s->pos < s->size) {
     size_t available;
-    const uint8_t* b = bytes_at(s, p, &available);
-    if (available < ADTS_HEADER) break;
-    // Syncword and aac_frame_length, read as FFmpeg's demuxer reads them.
-    uint32_t framed = wuffs_aacframe__adts_header__demux_length(s->header, slice(b, available));
-    if (!framed) {
-      if (available < ID3_HEADER) break;
-      uint64_t tag = id3v2_at(s, p);
-      if (tag) {
-        s->pos = tag < s->size - p ? p + tag : s->size;
-      } else if (!resync(s, p + ID3_HEADER)) {
-        break;
-      }
-      continue;
-    }
-    uint32_t length = framed & 0xFFFF;
-    if (length < ADTS_HEADER) break;
-    *begin = p;
-    *end = length < s->size - p ? p + length : s->size;
-    s->pos = *end;
+    const uint8_t* src = bytes_at(s, s->pos, &available);
+    if (!src) return false;
+    uint64_t remaining = s->size - s->pos;
+    uint64_t advance = wuffs_aacframe__adts_framer__next(
+        s->framer, slice(src, available), available == remaining);
+    if (!advance || advance > remaining) return false;
+    s->pos += advance;
+    uint32_t length = wuffs_aacframe__adts_framer__frame_size(s->framer);
+    if (!length) continue;
+    if (advance > available || length > advance) return false;
+    *unit = src + (size_t)(advance - length);
+    *size = length;
     return true;
   }
-  s->done = true;
   return false;
 }
 
-// ---------------- The parser
-
-enum { END_NOT_FOUND = -100 };
-
-struct parser {
-  uint64_t state;
-  int64_t remaining;
-  uint8_t* buffer;
-  size_t capacity;
-  int64_t index;
-  int64_t overread, overread_index;
-  // The current demuxer packet, and the unread part of it.
-  uint8_t* packet;
-  size_t packet_capacity;
-  size_t packet_size, packet_at;
-  bool flushing, flushed;
-  // The last output.
-  const uint8_t* out;
-  size_t out_size;
-};
-
-static void parser_close(struct parser* p) {
-  free(p->buffer);
-  free(p->packet);
-  memset(p, 0, sizeof *p);
-}
-
-static bool reserve(uint8_t** buffer, size_t* capacity, size_t size) {
-  if (size <= *capacity) return true;
-  size_t grown = *capacity ? *capacity : 4096;
-  while (grown < size) grown *= 2;
-  uint8_t* more = realloc(*buffer, grown);
-  if (!more) return false;
-  *buffer = more;
-  *capacity = grown;
+static bool demux_open(struct stream* s) {
+  if (s->loas) {
+    // A leading ID3v2 tag joins the first LOAS packet, as before.
+    s->audio = s->pos = 0;
+    return s->size > 0 && loas_probe(s);
+  }
+  s->framer = wuffs_aacframe__adts_framer__alloc();
+  const uint8_t* first;
+  size_t size;
+  if (!s->framer || !adts_next(s, &first, &size)) return false;
+  s->audio = s->pos - size;
   return true;
 }
 
-// ff_combine_frame. Returns -1 while the frame is incomplete, -2 on error.
-static int combine(struct parser* p, int64_t next, const uint8_t** buf, size_t* buf_size) {
-  for (; p->overread > 0; p->overread--) p->buffer[p->index++] = p->buffer[p->overread_index++];
-  if (next > (int64_t)*buf_size) return -2;
-  if (!*buf_size && next == END_NOT_FOUND) next = 0;
-  int64_t last_index = p->index;
-  if (next == END_NOT_FOUND) {
-    if (!reserve(&p->buffer, &p->capacity, (size_t)p->index + *buf_size)) return -2;
-    memcpy(p->buffer + p->index, *buf, *buf_size);
-    p->index += (int64_t)*buf_size;
-    return -1;
-  }
-  int64_t size = p->index + next;
-  p->overread_index = size;
-  if (size < 0) return -2;
-  if (p->index) {
-    if (next > 0) {
-      if (!reserve(&p->buffer, &p->capacity, (size_t)size)) return -2;
-      memcpy(p->buffer + p->index, *buf, (size_t)next);
-    }
-    p->index = 0;
-    *buf = p->buffer;
-  }
-  *buf_size = (size_t)size;
-  (void)last_index;
-  if (next < 0) p->overread = -next;
-  return 0;
-}
-
-// ff_aac_ac3_parse with aac_sync. Returns the bytes consumed; p->out_size
-// is nonzero when a packet is out.
-static int64_t parse(struct parser* p, struct stream* s, const uint8_t* buf, size_t buf_size) {
-  int64_t i;
-  p->out = NULL;
-  p->out_size = 0;
-get_next:
-  i = END_NOT_FOUND;
-  if (p->remaining <= (int64_t)buf_size) {
-    if (p->remaining) {
-      i = p->remaining;
-      p->remaining = 0;
-    } else {
-      uint32_t len = 0;
-      for (i = 0; i < (int64_t)buf_size; i++) {
-        p->state = (p->state << 8) + buf[i];
-        uint8_t head[8];
-        for (int k = 0; k < 8; ++k) head[k] = (uint8_t)(p->state >> (56 - 8 * k));
-        if ((len = parse_header(s, head + 1, ADTS_HEADER))) break;
-      }
-      if (!len) {
-        i = END_NOT_FOUND;
-      } else {
-        p->state = 0;
-        i -= ADTS_HEADER - 1;
-        p->remaining = len;
-        if (p->index + i <= 0) {
-          p->remaining += i;
-          goto get_next;
-        } else if (i < 0) {
-          p->remaining += i;
-        }
-      }
-    }
-  }
-  const uint8_t* out = buf;
-  size_t out_size = buf_size;
-  if (combine(p, i, &out, &out_size) < 0) {
-    p->remaining -= p->remaining < (int64_t)buf_size ? p->remaining : (int64_t)buf_size;
-    return (int64_t)buf_size;
-  }
-  p->out = out;
-  p->out_size = out_size;
-  return i < 0 ? 0 : i;
-}
-
-// The next packet that FFmpeg's parser gives the decoder. False at the end.
-static bool next_unit(struct parser* p, struct stream* s, const uint8_t** unit, size_t* size) {
-  for (;;) {
-    if (p->flushed) return false;
-    if (p->packet_at >= p->packet_size && !p->flushing) {
-      uint64_t begin, end;
-      if (demux_next(s, &begin, &end)) {
-        size_t n = (size_t)(end - begin);
-        if (!reserve(&p->packet, &p->packet_capacity, n ? n : 1)) return false;
-        size_t done = 0;
-        while (done < n) {
-          size_t available;
-          const uint8_t* b = bytes_at(s, begin + done, &available);
-          if (!b) return false;
-          size_t take = available < n - done ? available : n - done;
-          memcpy(p->packet + done, b, take);
-          done += take;
-        }
-        p->packet_size = n;
-        p->packet_at = 0;
-      } else {
-        p->flushing = true;
-      }
-    }
-    if (p->flushing) {
-      // parse_packet flushes while the parser has output.
-      parse(p, s, NULL, 0);
-      if (!p->out_size) {
-        p->flushed = true;
-        return false;
-      }
-    } else {
-      int64_t used = parse(p, s, p->packet + p->packet_at, p->packet_size - p->packet_at);
-      p->packet_at += (size_t)used;
-      if (!p->out_size) continue;
-    }
-    *unit = p->out;
-    *size = p->out_size;
-    return true;
-  }
-}
-
-static void parser_start(struct parser* p, struct stream* s) {
-  uint8_t* buffer = p->buffer;
-  size_t capacity = p->capacity;
-  uint8_t* packet = p->packet;
-  size_t packet_capacity = p->packet_capacity;
-  memset(p, 0, sizeof *p);
-  p->buffer = buffer;
-  p->capacity = capacity;
-  p->packet = packet;
-  p->packet_capacity = packet_capacity;
+static void rewind_stream(struct stream* s) {
   s->pos = s->audio;
-  s->done = false;
-  if (s->loas) loas_reset(s);
+  if (s->loas) {
+    loas_reset(s);
+  } else {
+    wuffs_aacframe__adts_framer__restart(s->framer);
+  }
 }
 
 // ---------------- LOAS
@@ -612,10 +385,10 @@ struct track {
   struct aac_pcm_format format;
 };
 
-static bool unit_next(struct parser* p, struct stream* s, struct unit* u) {
+static bool unit_next(struct stream* s, struct unit* u) {
   if (s->loas) return loas_next(s, u);
   memset(u, 0, sizeof *u);
-  return next_unit(p, s, &u->data, &u->size);
+  return adts_next(s, &u->data, &u->size);
 }
 
 // Whether a LOAS packet's payload is decoded with the track's
@@ -640,8 +413,7 @@ static wuffs_base__status unit_decode(struct stream* s, const struct track* t,
 
 // The ADTS header that starts unit, if any.
 static bool unit_header(struct stream* s, const uint8_t* unit, size_t size) {
-  return size >= 2 && unit[0] == 0xFF && (unit[1] & 0xF0) == 0xF0 &&
-         parse_header(s, unit, size);
+  return parse_header(s, unit, size) != 0;
 }
 
 // Whether a unit is one of the stream's frames by its header: FFmpeg's
@@ -670,12 +442,12 @@ static bool unit_counts(struct stream* s, const struct track* t, const struct un
 static const char* loas_track(struct stream* s, const struct unit* u, struct track* t,
                               bool* configured);
 
-static const char* track_open(struct stream* s, struct parser* p, struct track* t) {
+static const char* track_open(struct stream* s, struct track* t) {
   memset(t, 0, sizeof *t);
-  parser_start(p, s);
+  rewind_stream(s);
   struct unit u;
   bool configured = false;
-  for (unsigned tries = 0; tries < FIRST_UNITS && unit_next(p, s, &u);) {
+  for (unsigned tries = 0; tries < FIRST_UNITS && unit_next(s, &u);) {
     if (s->loas) {
       if (u.latm != WUFFS_AACFRAME__RESULT_PAYLOAD) continue;
       ++tries;
@@ -717,7 +489,7 @@ static const char* track_open(struct stream* s, struct parser* p, struct track* 
     configured = true;
     break;
   }
-  parser_start(p, s);
+  rewind_stream(s);
   if (configured) return NULL;
   return s->loas ? "No LOAS frame decodes." : "No ADTS frame decodes.";
 }
@@ -764,7 +536,7 @@ static bool time_at(uint64_t position, uint32_t rate, int64_t* ns) {
   return true;
 }
 
-static enum audio_decode_result run_adif(struct stream* s, int64_t skip_before_ns,
+static enum audio_decode_result run_adif(struct stream* s,
                                          audio_emit_pcm emit, audio_continue keep_going,
                                          void* context, const char** detail);
 
@@ -773,13 +545,12 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
                                           void* context, const char** detail) {
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
-  struct parser p = {0};
   struct track t;
   struct aac_pcm_decoder decoder = {0};
   struct aac_pcm_output out = {0};
   enum transport kind = transport(s);
   if (kind == TRANSPORT_ADIF) {
-    return run_adif(s, skip_before_ns, emit, keep_going, context, detail);
+    return run_adif(s, emit, keep_going, context, detail);
   }
   s->loas = kind == TRANSPORT_LOAS;
   if (!demux_open(s)) {
@@ -787,7 +558,7 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
     result = AUDIO_DECODE_NO_TRACK;
     goto done;
   }
-  *detail = track_open(s, &p, &t);
+  *detail = track_open(s, &t);
   if (*detail) goto done;
   const struct aac_pcm_format* format = &t.format;
   wuffs_base__status status = aac_pcm_open(&decoder, format, t.config, t.config_size);
@@ -809,25 +580,26 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
     skip_end = sample > preroll ? sample - preroll : 0;
   }
   const uint32_t frame = format->frame;
+  if (skip_end <= AAC_PCM_SEEK_PREFIX_UNITS * frame) skip_end = 0;
   // A seek never skips the stream's last frame, which carries the end
   // (MP4 presents its last unit likewise), nor the warm-up frames before it,
   // so it counts the frames first.
   uint64_t frames = 0, counted = 0;
   struct unit u;
   if (skip_end) {
-    while (unit_next(&p, s, &u)) {
+    while (unit_next(s, &u)) {
       if (keep_going && !keep_going(context)) {
         result = AUDIO_DECODE_STOPPED;
         goto done;
       }
       frames += unit_counts(s, &t, &u);
     }
-    parser_start(&p, s);
+    rewind_stream(s);
   }
   bool first = true, skipped = false;
   unsigned warmup = 0;
   uint64_t position = 0;
-  while (unit_next(&p, s, &u)) {
+  while (unit_next(s, &u)) {
     if (keep_going && !keep_going(context)) {
       result = AUDIO_DECODE_STOPPED;
       goto done;
@@ -901,7 +673,6 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
 done:
   aac_pcm_output_close(&out);
   aac_pcm_close(&decoder);
-  parser_close(&p);
   return result;
 }
 
@@ -953,7 +724,7 @@ static const char* adif_format(struct stream* s, struct aac_pcm_format* format) 
   return "The ADIF stream has no raw data block with audio.";
 }
 
-static enum audio_decode_result run_adif(struct stream* s, int64_t skip_before_ns,
+static enum audio_decode_result run_adif(struct stream* s,
                                          audio_emit_pcm emit, audio_continue keep_going,
                                          void* context, const char** detail) {
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
@@ -972,124 +743,44 @@ static enum audio_decode_result run_adif(struct stream* s, int64_t skip_before_n
                                 format.channels > 1 ? &format.matrix : NULL);
   if (*detail) goto done;
   out.origin_ns = 0;
-  uint64_t skip_end = 0;
-  if (skip_before_ns != INT64_MIN && skip_before_ns > 0) {
-    uint64_t sample = (uint64_t)(skip_before_ns / NS) * format.rate +
-                      (uint64_t)(skip_before_ns % NS) * format.rate / (uint64_t)NS;
-    uint64_t preroll = aac_pcm_seek_preroll(&format);
-    skip_end = sample > preroll ? sample - preroll : 0;
-  }
+  // ADIF has no cheap restart points. The old seek decoded the entire
+  // stream to build a temporary block index and decoded the suffix again.
+  // Decode once, including for seeks. The consumer trims the prefix,
+  // preserving PNS, overlap and resampler history exactly.
   const uint32_t frame = format.frame;
-  // A seek first finds every block's start, decoding them all, so that it
-  // can skip blocks without decoding and restart as raw ADTS does: never
-  // skipping the last block or the warm-up blocks before it.
-  uint64_t* starts = NULL;
-  size_t blocks = 0;
-  if (skip_end) {
-    size_t capacity = 0;
-    struct aac_pcm_decoder scan = {0};
-    status = aac_pcm_open(&scan, &format, s->adif_config, s->adif_config_size);
-    for (uint64_t at = s->adif_blocks; !status.repr && at < s->size;) {
-      if (keep_going && !keep_going(context)) {
-        aac_pcm_close(&scan);
-        free(starts);
-        result = AUDIO_DECODE_STOPPED;
-        goto done;
-      }
-      size_t used;
-      wuffs_base__status block = adif_block(s, &scan, &format, at, &used);
-      if (aac_pcm_no_audio(block)) {
-        at += used;
-        continue;
-      }
-      if (block.repr) break;
-      if (blocks == capacity) {
-        capacity = capacity ? 2 * capacity : 1024;
-        uint64_t* more = realloc(starts, capacity * sizeof *starts);
-        if (!more) {
-          aac_pcm_close(&scan);
-          free(starts);
-          *detail = "Could not allocate the ADIF block index.";
-          goto done;
-        }
-        starts = more;
-      }
-      starts[blocks++] = at;
-      at += used;
-    }
-    aac_pcm_close(&scan);
-    if (status.repr) {
-      free(starts);
-      *detail = status.repr;
-      goto done;
-    }
-  }
-  bool first = true, skipped = false;
-  unsigned warmup = 0;
+  bool first = true;
   uint64_t position = 0, pos = s->adif_blocks;
-  for (size_t k = 0;; ++k) {
-    if (starts ? k >= blocks : pos >= s->size) break;
+  while (pos < s->size) {
     if (keep_going && !keep_going(context)) {
       result = AUDIO_DECODE_STOPPED;
       break;
     }
-    if (starts) pos = starts[k];
-    bool near_end = starts && k + 1 + aac_pcm_seek_warmup(&format) >= blocks;
-    if (!first && !near_end && position + frame <= skip_end) {
-      out.active = false;
-      skipped = true;
-      position += frame;
-      continue;
-    }
-    if (skipped) {
-      // Restart as raw ADTS does.
-      skipped = false;
-      status = aac_pcm_open(&decoder, &format, s->adif_config, s->adif_config_size);
-      if (status.repr) {
-        *detail = status.repr;
-        break;
-      }
-      warmup = aac_pcm_seek_warmup(&format);
-      out.restarted = true;
-    }
     size_t used;
     status = adif_block(s, &decoder, &format, pos, &used);
     if (aac_pcm_no_audio(status)) {
-      pos += used;  // Never an indexed block.
+      pos += used;
       continue;
     }
     if (status.repr) {
       if (aac_pcm_unsupported(status)) {
         *detail = aac_pcm_unsupported_detail;
-      } else if (first || starts) {
+      } else if (first) {
         *detail = status.repr;
-      } else {
-        break;  // No later block boundary is known.
       }
-      break;
+      break;  // No later block boundary is known.
     }
     pos += used;
-    // The last block carries the end, as in raw ADTS.
-    bool last = starts ? k + 1 == blocks : pos >= s->size;
-    bool present = true, history = false;
-    if (warmup) {
-      if (warmup > 1 || !aac_pcm_sbr_waiting(&decoder, &format)) --warmup;
-      history = !warmup && aac_pcm_resampling(&out);
-      present = last;
-    }
-    for (uint32_t sent = 0; (present || history) && sent < frame;) {
+    for (uint32_t sent = 0; sent < frame;) {
       uint32_t n = frame - sent < AAC_PCM_CHUNK ? frame - sent : AAC_PCM_CHUNK;
       int64_t at;
       if (!time_at(position + sent, format.rate, &at)) {
         *detail = "AAC audio exceeds the playback clock range.";
-        free(starts);
         goto done;
       }
       enum audio_decode_result step = aac_pcm_present(&out, decoder.words, sent, n,
                                                       position + sent, at, emit, context, detail);
       if (step != AUDIO_DECODE_COMPLETE) {
         result = step;
-        free(starts);
         goto done;
       }
       sent += n;
@@ -1097,7 +788,6 @@ static enum audio_decode_result run_adif(struct stream* s, int64_t skip_before_n
     first = false;
     position += frame;
   }
-  free(starts);
   if (!*detail && result != AUDIO_DECODE_STOPPED) {
     result = aac_pcm_finish(&out, emit, context, detail);
   }
@@ -1138,21 +828,19 @@ static bool scan(struct stream* s, audio_continue keep_going, void* context, int
   enum transport kind = transport(s);
   if (kind == TRANSPORT_ADIF) return scan_adif(s, keep_going, context, first, end);
   s->loas = kind == TRANSPORT_LOAS;
-  struct parser p = {0};
   struct track t;
   bool found = false;
-  if (demux_open(s) && !track_open(s, &p, &t)) {
+  if (demux_open(s) && !track_open(s, &t)) {
     uint64_t frames = 0;
     struct unit u;
     bool going = true;
-    while (going && unit_next(&p, s, &u)) {
+    while (going && unit_next(s, &u)) {
       going = !keep_going || keep_going(context);
       if (unit_counts(s, &t, &u)) frames += t.format.frame;
     }
     found = going && frames && time_at(frames, t.format.rate, end);
     if (found) *first = 0;
   }
-  parser_close(&p);
   return found;
 }
 

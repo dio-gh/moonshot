@@ -70,7 +70,7 @@ try {
     Invoke-Checked 'Building wuffs' { go build -buildvcs=false -o $tool ./cmd/wuffs }
 
     Write-Generated 'wuffs-base.c' 'base' @()
-    Write-Generated 'wuffs-ebml.c' 'ebml' @((Join-Path $PSScriptRoot 'ebml\decoder.wuffs'), (Join-Path $PSScriptRoot 'ebml\block.wuffs'))
+    Write-Generated 'wuffs-ebml.c' 'ebml' @((Join-Path $PSScriptRoot 'ebml\decoder.wuffs'), (Join-Path $PSScriptRoot 'ebml\block.wuffs'), (Join-Path $PSScriptRoot 'ebml\chapters.wuffs'))
     Write-Generated 'wuffs-lzo1x.c' 'lzo1x' @(Join-Path $PSScriptRoot 'ebml\lzo1x.wuffs')
 
     # Opus: the native decoder's packages, without the RFC-only CELT variants.
@@ -84,7 +84,7 @@ try {
     Write-Generated 'wuffs-vp9first.c' 'vp9first' (@($vp9First | ForEach-Object { Join-Path $PSScriptRoot "vp9\$_" }) +
         (Get-WuffsSources 'vp9' { $_.Name -match '^(lossy|sequence)-.*\.wuffs$' }))
     Write-Generated 'wuffs-av1.c' 'av1' (Get-WuffsSources 'av1')
-    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr')) {
+    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff')) {
         $sources = Get-WuffsSources $package
         # Vorbis shares the AAC package's wide_math.
         if ($package -eq 'vorbis') { $sources += (Join-Path $PSScriptRoot 'aac\wide.wuffs') }
@@ -128,6 +128,7 @@ $cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $vi
 $av1Sources = @('vp9/viewer/av1-play.c', 'av1/av1_frame_frontier.c', 'av1/av1_frame_decode_job.c')
 $cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/file-picker.c', 'vp9/viewer/vp9diagnostics.c',
     'vp9/viewer/vp9display.c', 'vp9/viewer/vp9seek.c', 'vp9/viewer/video-play.c', 'vp9/viewer/av1-pixels.c',
+    'vp9/viewer/chapter-play.c', 'ebml/matroska_chapters.c',
     'vp9/viewer/audio-output.c', 'vp9/viewer/audio-speed.c', 'vp9/viewer/native-audio.c',
     'vp9/viewer/mp4-audio.c', 'mp4/mp4_index.c', 'vp9/viewer/mkv-audio.c', 'vp9/viewer/flac-audio.c',
     'vp9/viewer/mp3-audio.c', 'vp9/viewer/aac-audio.c', 'vp9/viewer/ogg-audio.c',

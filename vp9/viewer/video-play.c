@@ -2,6 +2,8 @@
 // video track on its own handle. Indexed seeks reuse the codec carried by
 // that index. There is deliberately no process-global "current decoder".
 #include "video-play.h"
+#include "chapter-play.h"
+#include "media-prefix.h"
 #ifdef WUFFS_VIEWER_MP4_AUDIO
 #include "mp4-audio.h"
 #include "../../mp4/mp4_index.h"
@@ -51,6 +53,10 @@ static uint64_t hidden_below(const struct hidden_set* set, uint64_t frame) {
 
 struct video_index {
   LONG references;
+  // Only for ordered Matroska. chapters retains the unedited decoder
+  // index, which raw borrows for codec-specific descriptions and restarts.
+  struct chapter_video* chapters;
+  struct video_index* raw;
   struct vp9_play_index* vp9;
   struct av1_play_index* av1;
 #ifdef WUFFS_VIEWER_AVC
@@ -168,17 +174,19 @@ void video_index_release(struct video_index* index) {
 #ifdef WUFFS_VIEWER_AVC
     avc_play_index_release(index->avc);
 #endif
+    chapter_video_close(index->chapters);
     free(index->discards.frames);
     free(index);
   }
 }
 
 bool video_index_is_av1(const struct video_index* index) {
-  return index && index->av1;
+  return index && (index->raw ? index->raw : index)->av1;
 }
 
 bool video_index_describe(const struct video_index* index, char* text, size_t capacity) {
   if (!index || !text || !capacity) return false;
+  if (index->raw) index = index->raw;
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_AVC: return avc_play_index_describe(index->avc, text, capacity);
@@ -351,6 +359,7 @@ static bool decoder_frame_at_time(const struct video_index* index, int64_t pts, 
 
 // The public accessors count presented pictures only.
 bool video_index_timing(const struct video_index* index, struct vp9_video_timing* timing) {
+  if (index && index->chapters) return chapter_timing(index->chapters, timing);
   if (!decoder_timing(index, timing)) return false;
   if (index->hidden || index->discards.count) {
     int64_t end;
@@ -364,6 +373,7 @@ bool video_index_timing(const struct video_index* index, struct vp9_video_timing
 // discarded pictures after it, which share its time.
 bool video_index_frame_interval(const struct video_index* index, uint64_t frame,
     int64_t* pts, int64_t* end) {
+  if (index && index->chapters) return chapter_interval(index->chapters, frame, pts, end);
   if (!index || frame >= UINT64_MAX - index->hidden - index->discards.count) return false;
   uint64_t d = decoder_frame(index, frame), last = d;
   int64_t ignored;
@@ -376,6 +386,7 @@ bool video_index_frame_interval(const struct video_index* index, uint64_t frame,
 bool video_index_adjacent_keyframe(const struct video_index* index,
     uint64_t current_frame, bool next, uint64_t* frame) {
   uint64_t found;
+  if (index && index->chapters) return chapter_adjacent_key(index->chapters, current_frame, next, frame);
   if (!index || current_frame >= UINT64_MAX - index->hidden - index->discards.count || !frame ||
       !decoder_adjacent_keyframe(index, decoder_frame(index, current_frame), next, &found)) {
     return false;
@@ -391,6 +402,7 @@ bool video_index_adjacent_keyframe(const struct video_index* index,
 
 bool video_index_frame_at_time(const struct video_index* index, int64_t pts, uint64_t* frame) {
   uint64_t found;
+  if (index && index->chapters) return chapter_frame_at(index->chapters, pts, frame);
   if (!index || !frame || !decoder_frame_at_time(index, pts, &found)) return false;
   // A discarded picture shares the time of the presented one before it.
   while (found > index->hidden && hidden_contains(&index->discards, found)) --found;
@@ -464,6 +476,10 @@ bool video_reverse_cache_active(const video_reverse_cache* cache) {
 enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
     const struct video_index* index, uint64_t first, video_reverse_cache* cache,
     vp9_play_display display, vp9_play_continue live, void* context, const char** detail) {
+  if (index && index->chapters) {
+    return chapter_play_video(source, threads, index->chapters, first, CHAPTER_FORWARD, false,
+                              cache, display, live, context, detail);
+  }
   enum codec codec = index ? index_codec(index) : CODEC_VP9;
   struct presenter p = {.indexed = index != NULL, .hidden = index ? index->hidden : 0,
                         .start = INT64_MIN, .discards = index ? &index->discards : NULL};
@@ -503,6 +519,10 @@ enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
 enum vp9_video_result video_webm_seek_for_reverse(FILE* source, unsigned threads,
     struct video_index* index, uint64_t first, video_reverse_cache* cache,
     vp9_play_display display, vp9_play_continue live, void* context, const char** detail) {
+  if (index && index->chapters) {
+    return chapter_play_video(source, threads, index->chapters, first, CHAPTER_PRIME_REVERSE, false,
+                              cache, display, live, context, detail);
+  }
   if (!index || !cache || first >= UINT64_MAX - index->hidden - index->discards.count) {
     *detail = "A prepared seek requires a video index and cache.";
     return VP9_VIDEO_ERROR;
@@ -528,6 +548,10 @@ enum vp9_video_result video_webm_seek_for_reverse(FILE* source, unsigned threads
 enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
     const struct video_index* index, uint64_t first, bool loop, video_reverse_cache* cache,
     vp9_play_display display, vp9_play_continue live, void* context, const char** detail) {
+  if (index && index->chapters) {
+    return chapter_play_video(source, threads, index->chapters, first, CHAPTER_REVERSE, loop,
+                              cache, display, live, context, detail);
+  }
   if (!index || !cache || first >= UINT64_MAX - index->hidden - index->discards.count) {
     *detail = "Reverse playback requires a video index and cache.";
     return VP9_VIDEO_ERROR;
@@ -567,12 +591,60 @@ struct video_seek_table {
 };
 
 static bool matroska_file(FILE* source) {
-  static const uint8_t magic[4] = {0x1A, 0x45, 0xDF, 0xA3};
-  uint8_t head[4];
-  bool found = !_fseeki64(source, 0, SEEK_SET) && fread(head, 1, 4, source) == 4 &&
-               !memcmp(head, magic, 4);
-  _fseeki64(source, 0, SEEK_SET);
-  return found;
+  if (_fseeki64(source, 0, SEEK_SET)) return false;
+  bool found = viewer_read_ebml_prefix(source);
+  return !_fseeki64(source, 0, SEEK_SET) && found;
+}
+
+const char* video_probe_program(FILE* file, vp9_play_continue live, void* context,
+                                struct matroska_program** out) {
+  if (!file || !out) return "Missing chapter input.";
+  *out = NULL;
+  if (_fseeki64(file, 0, SEEK_SET)) return "Cannot rewind the chapter input.";
+  bool matroska = viewer_read_ebml_prefix(file);
+  if (ferror(file) || _fseeki64(file, 0, SEEK_SET)) return "Cannot read the chapter input.";
+  if (!matroska) return NULL;
+  // The decoder index verifies source bounds before publishing the program.
+  // Until then, the signed timestamp domain bounds all interval arithmetic.
+  struct matroska_chapter_source input = {.duration_ns = INT64_MAX};
+  bool ok = matroska_probe_chapters(file, &input.data, live, context);
+  if (_fseeki64(file, 0, SEEK_SET) || !ok) {
+    free(input.data.bytes);
+    return "Cannot read the Matroska chapter directory.";
+  }
+  if (!input.data.bytes) return NULL;
+  const char* error = matroska_compile_program(&input, 1, 0, NULL, out);
+  free(input.data.bytes);
+  if (error) return error;
+  if (!(*out)->ordered) {
+    free(*out);
+    *out = NULL;
+  }
+  return NULL;
+}
+
+const char* video_apply_program(struct video_index** index, struct matroska_program** program,
+                                vp9_play_continue live, void* context) {
+  if (!index || !*index || (*index)->chapters || !program || !*program) {
+    return "Ordered playback requires a source video index.";
+  }
+  struct video_index* wrapper = calloc(1, sizeof *wrapper);
+  if (!wrapper) return "Allocating a chapter presentation failed.";
+  const char* error = chapter_video_open(*program, *index, live, context, &wrapper->chapters);
+  if (error) {
+    free(wrapper);
+    return error;
+  }
+  wrapper->references = 1;
+  wrapper->raw = *index;  // Borrow the retained reference in chapters.
+  video_index_release(*index);
+  *index = wrapper;
+  *program = NULL;
+  return NULL;
+}
+
+const struct matroska_program* video_index_program(const struct video_index* index) {
+  return index ? chapter_program(index->chapters) : NULL;
 }
 
 static bool add_cue(void* opaque, const struct matroska_cue* cue) {
@@ -712,6 +784,10 @@ void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, i
 bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
                               bool* held) {
 #ifdef WUFFS_VIEWER_AVC
+  if (index && index->chapters) {
+    if (!matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
+    index = index->raw;
+  }
   if (index && index_codec(index) == CODEC_AVC) {
     return avc_play_index_long_term_held(index->avc, source, time_ns, held);
   }
@@ -723,6 +799,10 @@ bool video_index_restart_held(const struct video_index* index, FILE* source, int
 bool video_index_restart_offset(const struct video_index* index, int64_t time_ns,
                                 uint64_t* offset) {
   if (!index) return false;
+  if (index->chapters) {
+    if (!matroska_lookup_time(video_index_program(index), time_ns, &time_ns)) return false;
+    index = index->raw;
+  }
   switch (index_codec(index)) {
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_AVC: return avc_play_index_restart_offset(index->avc, time_ns, offset);

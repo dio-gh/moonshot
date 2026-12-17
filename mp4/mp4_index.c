@@ -2122,11 +2122,35 @@ edited_track(const mp4_index* m, const track* t) {
          !t->edits_simple && t->edit_count && t->elst.start && m->timescale;
 }
 
-// Whether a PCM track's samples all last one tick in a sample table, as
-// FFmpeg then reads uncompressed sound a chunk at a time (mp4-sound.inc).
+// The next packet of an ADPCM chunk with left samples to go, as
+// mov_build_index cuts it. False where FFmpeg indexes no more.
+bool
+mp4_adpcm_cut(const mp4_sound* sound, uint64_t sample_size, uint64_t left,
+              uint64_t* samples, uint64_t* bytes) {
+  uint64_t spf = sound->frame_samples, bpf = sound->block_bytes;
+  if (spf > 1 && !bpf) return false;
+  if (spf >= 160) {
+    // One frame a packet; a partial last frame is not indexed.
+    if (left < spf) return false;
+    *samples = spf;
+    *bytes = bpf;
+  } else if (spf > 1) {
+    *samples = (1024 / spf) * spf < left ? (1024 / spf) * spf : left;
+    *bytes = *samples / spf * bpf;
+  } else {
+    *samples = left < 1024 ? left : 1024;
+    *bytes = *samples * sample_size;
+  }
+  return *samples > 0;
+}
+
+// Whether a PCM or ADPCM track's samples all last one tick in a sample
+// table, as FFmpeg then reads sound a chunk at a time (mp4-sound.inc).
 static bool
 chunk_units(const mp4_cursor* c) {
-  if (c->t->sound.format < MP4_SOUND_PCM_U8 || c->t->sound.format > MP4_SOUND_PCM_S32BE) {
+  uint32_t format = c->t->sound.format;
+  if ((format < MP4_SOUND_PCM_U8 || format > MP4_SOUND_PCM_S32BE) &&
+      (format < MP4_SOUND_ADPCM_MS || format > MP4_SOUND_ADPCM_IMA_QT)) {
     return false;
   }
   mp4_cursor* probe = calloc(1, sizeof(*probe));
@@ -2225,13 +2249,48 @@ edited_samples(mp4_cursor* c) {
   // PCM frames.
   bool audio = t->handler == TAG('s','o','u','n');
   bool chunks = audio && chunk_units(c);
+  bool adpcm = audio && t->sound.format >= MP4_SOUND_ADPCM_MS &&
+               t->sound.format <= MP4_SOUND_ADPCM_IMA_QT;
+  bool ima_qt = audio && t->sound.format == MP4_SOUND_ADPCM_IMA_QT;
+  bool uniform_offset = true;
+  uint64_t packet_offset = 0, packet_left = 0;
   size_t n = 0, capacity = 0;
   mp4_sample* base = NULL;
   mp4_sample sample;
   int status;
   int64_t shift = 0;  // FFmpeg's dts_shift: the largest negative offset.
   while ((status = cursor_next(c, &sample)) > 0) {
-    if (chunks && n && base[n - 1].chunk == sample.chunk) {
+    if (audio && n && sample.pts - sample.dts != base[0].pts - base[0].dts) {
+      uniform_offset = false;
+      if (chunks) {
+        // A coalesced PCM or ADPCM packet has only one timestamp.
+        // Refuse to throw away offset changes between its source ticks.
+        status = -1;
+        break;
+      }
+    }
+    if (chunks && adpcm) {
+      // The table counts a tick a sample (often of one notional byte).
+      // Accumulate only real packets so an edit can cut through a block
+      // without changing what is fed to the decoder.
+      if (packet_left) {
+        --packet_left;
+        continue;
+      }
+      if (!n || base[n - 1].chunk != sample.chunk) packet_offset = sample.offset;
+      uint64_t cut, bytes;
+      if (!mp4_adpcm_cut(&t->sound, sample.size, (uint64_t)c->chunk_remaining + 1,
+                         &cut, &bytes) || !bytes || bytes > UINT32_MAX ||
+          !inside_mdat(m, packet_offset, (uint32_t)bytes)) {
+        status = -1;
+        break;
+      }
+      sample.offset = packet_offset;
+      sample.size = (uint32_t)bytes;
+      sample.duration = (uint32_t)cut;
+      packet_offset += bytes;
+      packet_left = cut - 1;
+    } else if (chunks && n && base[n - 1].chunk == sample.chunk) {
       base[n - 1].duration++;
       base[n - 1].size = sample.size > UINT32_MAX - base[n - 1].size ? UINT32_MAX
                                                                      : base[n - 1].size + sample.size;
@@ -2276,8 +2335,11 @@ edited_samples(mp4_cursor* c) {
   // FFmpeg's new decode times start at -dts_shift and present at
   // decode time + offset + dts_shift. min_corrected_pts starts at -1, which
   // stands for none, also when it is then set below 0.
-  int64_t entry_end = -shift, empty = 0, lowest = -1;
+  // Only video needs a decode-time shift for reordered pictures. Audio
+  // edit times already identify the presented tick on the movie clock.
+  int64_t entry_end = audio ? 0 : -shift, empty = 0, lowest = -1;
   bool found_media = false;
+  size_t ima_next = 0;
   for (uint32_t e = 0; e < t->edit_count; e++) {
     if (wuffs_mp4__edit_reader__next(&reader, src).repr) break;
     int64_t time = wuffs_mp4__edit_reader__media_time(&reader);
@@ -2353,16 +2415,34 @@ edited_samples(mp4_cursor* c) {
       // FFmpeg does, and not presented. FFmpeg instead keeps whole units at
       // every boundary after the first media edit's start.
       int64_t search = time - (int64_t)t->scale, end = sat_add(time, duration);
-      if (search < base[0].dts - shift) search = base[0].dts - shift;
-      int64_t from = edit_entry(base, n, search, offsets);
+      // Preroll must start at the same packet when the edit and the
+      // media shift together. Searching raw DTS with a negative-offset
+      // PTS picks an earlier packet and can change decoder state.
+      if (uniform_offset) search = sat_add(search, base[0].dts - base[0].pts);
+      int64_t earliest = uniform_offset ? base[0].dts : base[0].dts - shift;
+      if (search < earliest) search = earliest;
+      int64_t from = edit_entry(base, n, search, offsets && !uniform_offset);
+      if (ima_qt) {
+        // An ima4 header omits the low seven predictor bits. They can
+        // survive arbitrarily long. Continue through skipped packets
+        // on a forward cut and replay from the beginning on a rewind.
+        if (ima_next && sat_add(base[ima_next - 1].pts, base[ima_next - 1].duration) > time) {
+          ima_next = 0;
+        }
+        from = (int64_t)ima_next;
+      }
       for (size_t i = from < 0 ? 0 : (size_t)from; i < n; i++) {
         int64_t cts = base[i].pts, unit_end = sat_add(cts, (int64_t)base[i].duration);
         if (cts >= end) break;
         mp4_sample kept = base[i];
         kept.ordinal = (uint32_t)i;  // The table sample, until renumbered.
+        if (ima_qt) {
+          kept.adpcm_restart = i == 0;
+          ima_next = i + 1;
+        }
         if (unit_end <= time) {
           kept.discard = true;
-          kept.dts = counter - (time - cts);
+          kept.dts = sat_add(counter - time, cts);
         } else {
           kept.trim_start = cts < time ? (uint32_t)(time - cts) : 0;
           kept.trim_end = unit_end > end ? (uint32_t)(unit_end - end) : 0;
@@ -2420,7 +2500,7 @@ edited_samples(mp4_cursor* c) {
   for (size_t j = 0; j < count; j++) {
     size_t b = out[j].ordinal;
     out[j].dts -= move;
-    out[j].pts = out[j].dts + (base[b].pts - base[b].dts) + shift;
+    out[j].pts = audio ? out[j].dts : out[j].dts + (base[b].pts - base[b].dts) + shift;
     out[j].ordinal = (uint32_t)j;
   }
   free(base);

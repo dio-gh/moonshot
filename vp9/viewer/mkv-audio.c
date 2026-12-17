@@ -2,6 +2,7 @@
 #include "../../ebml/matroska_avc_aac.h"
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
+#include "../../opus/native_opus.h"
 
 #include <intrin.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 // only its declarations: the implementation is in the viewer's video units, as
 // for matroska_avc_aac.c.
 #include "wuffs-ebml.c"
+#include "media-prefix.h"
 #include "../../ebml/ebml_lacing.h"
 
 // FFmpeg 9.0.1 presents a Matroska audio track as follows
@@ -633,14 +635,35 @@ static bool truehd_track(FILE* file, int64_t here, const struct matroska_codec_t
   return playable;
 }
 
-// Probes one audio track of the survey. Returns true when the search ends:
-// an Opus track (the WebM Opus reader plays it), or a playable track, which
-// moves into *selected. Otherwise a candidate codec makes the result
-// MKV_AUDIO_UNSUPPORTED, and the first such track's reason, if any, stays.
+// A codec ID cannot establish that an Opus track will play. Validate the
+// actual OpusHead through the same Wuffs decoder used for audio playback.
+static bool opus_supported(FILE* file, const struct matroska_codec_track* t) {
+  if (t->unsupported_encoding || t->private_size < 19 || t->private_size > 65025 ||
+      t->number >= (UINT64_C(1) << 56)) return false;
+  size_t size = (size_t)t->private_size;
+  uint8_t* bytes = malloc(size);
+  const char* error = NULL;
+  unsigned channels = 0, family = 0;
+  bool conventional = bytes && read_private(file, t, bytes, size) &&
+      native_opus_head_prefix(bytes, size, &channels, &family, NULL) && family <= 1 && channels <= 8;
+  struct native_opus_stream* stream = conventional ? native_opus_stream_open(bytes, size, &error) : NULL;
+  free(bytes);
+  if (!stream) return false;
+  native_opus_stream_close(stream);
+  return true;
+}
+
+// Try one candidate. A successful selection takes ownership of its content.
 static bool try_track(FILE* file, int64_t here, struct survey* s, size_t i,
                       struct mkv_track* selected, enum mkv_audio_codec* result) {
   const struct matroska_codec_track* t = &s->tracks[i];
   if (!strcmp(t->codec_id, "A_OPUS")) {
+    if (!opus_supported(file, t)) {
+      *result = MKV_AUDIO_UNSUPPORTED;
+      if (!selected->content.unsupported_encoding)
+        selected->content.unsupported_encoding = t->unsupported_encoding;
+      return false;
+    }
     *result = MKV_AUDIO_OPUS;
     selected->number = t->number;
     return true;
@@ -702,19 +725,15 @@ static bool wants_japanese_audio(const struct survey* s) {
   return viewer_preferred_subtitle(candidates, count) >= 0;
 }
 
-// Select the track: the first playable one, or, by the language rule, the
-// first playable Japanese one when there is one. Returns MKV_AUDIO_NONE when
-// the file is not Matroska. *by_rule (optional) tells whether the language
-// rule chose the track.
-static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected, bool* by_rule) {
+// The counter thread requests a bounded catalog in TrackEntry order. A
+// decode or scan only needs a single track, with zero meaning automatic.
+static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected, uint64_t id,
+                                         struct audio_choices* choices) {
   memset(selected, 0, sizeof *selected);
-  if (by_rule) *by_rule = false;
   int64_t here = _ftelli64(file);
   if (here < 0) return MKV_AUDIO_NONE;
   // EBML's magic number, so that other files skip the scanner's diagnostics.
-  static const uint8_t magic[4] = {0x1A, 0x45, 0xDF, 0xA3};
-  uint8_t head[4];
-  bool ebml = fread(head, 1, sizeof head, file) == sizeof head && !memcmp(head, magic, 4);
+  bool ebml = viewer_read_ebml_prefix(file);
   if (_fseeki64(file, here, SEEK_SET) || !ebml) return MKV_AUDIO_NONE;
   const struct matroska_scan_options options = {
       .chunk_size = SCAN_CHUNK, .metadata_only = true, .survey = true, .map_pcm = true,
@@ -730,29 +749,49 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
   for (size_t i = 0; matroska && i < s->count; ++i) {
     enabled_audio |= s->tracks[i].type == 2 && s->tracks[i].enabled;
   }
+  bool prefer = !id && matroska && wants_japanese_audio(s);
+  bool preferred = false;
+  // A normal decode probes preferred candidates first. Catalog construction
+  // checks each candidate once in file order and records the preferred one.
+  unsigned passes = prefer && !choices ? 2 : 1;
   bool done = false;
-  if (matroska && wants_japanese_audio(s)) {
-    // A Japanese track that does not play leaves no trace: the ordinary
-    // search below then runs as without the rule.
-    struct mkv_track japanese = {0};
-    enum mkv_audio_codec japanese_result = MKV_AUDIO_NONE;
+  for (unsigned pass = 0; matroska && !done && pass < passes; ++pass) {
     for (size_t i = 0; i < s->count; ++i) {
       const struct matroska_codec_track* t = &s->tracks[i];
-      if (t->type != 2 || (enabled_audio && !t->enabled)) continue;
-      if (!viewer_language_japanese(t->language_bcp47[0] ? t->language_bcp47 : t->language)) continue;
-      if (try_track(file, here, s, i, &japanese, &japanese_result)) {
-        *selected = japanese;
-        result = japanese_result;
-        done = true;
-        if (by_rule) *by_rule = true;
-        break;
+      if (t->type != 2 || (enabled_audio && !t->enabled) || (id && t->number != id)) continue;
+      const char* language = t->language_bcp47[0] ? t->language_bcp47 : t->language;
+      bool japanese = viewer_language_japanese(language);
+      if (passes == 2 && japanese != (pass == 0)) continue;
+      if (!choices) {
+        if (try_track(file, here, s, i, selected, &result)) {
+          done = true;
+          break;
+        }
+        continue;
       }
+      struct mkv_track option = {0};
+      enum mkv_audio_codec codec = MKV_AUDIO_NONE;
+      if (!try_track(file, here, s, i, &option, &codec)) continue;
+      static const wchar_t* const labels[] = {
+          L"", L"AAC", L"FLAC", L"Opus", L"", L"PCM", L"MP3", L"AC-3", L"TrueHD", L"Vorbis"};
+      matroska_codec_track_free(&option.content);
+      bool pick = prefer && japanese && !preferred;
+      unsigned at = choices->count;
+      if (at < AUDIO_CHOICE_LIMIT || pick) {
+        if (at == AUDIO_CHOICE_LIMIT) --at;
+        else ++choices->count;
+        struct audio_choice* choice = &choices->tracks[at];
+        choice->id = t->number;
+        choice->codec = labels[codec];
+        choice->japanese = japanese;
+        snprintf(choice->language, sizeof choice->language, "%s", language);
+        if (pick) {
+          choices->selected = at;
+          preferred = true;
+        }
+      }
+      if (choices->count == AUDIO_CHOICE_LIMIT && (!prefer || preferred)) break;
     }
-  }
-  for (size_t i = 0; matroska && !done && i < s->count; ++i) {
-    const struct matroska_codec_track* t = &s->tracks[i];
-    if (t->type != 2 || (enabled_audio && !t->enabled)) continue;
-    done = try_track(file, here, s, i, selected, &result);
   }
   for (size_t i = 0; i < s->count; ++i) matroska_codec_track_free(&s->tracks[i]);
   free(s->tracks);
@@ -764,16 +803,21 @@ static enum mkv_audio_codec select_track(FILE* file, struct mkv_track* selected,
   return result;
 }
 
-enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t* opus_track) {
+void mkv_audio_choices(FILE* file, struct audio_choices* choices) {
   struct mkv_track track;
-  bool by_rule = false;
-  enum mkv_audio_codec codec = select_track(source, &track, &by_rule);
+  *choices = (struct audio_choices){0};
+  select_track(file, &track, 0, choices);
+}
+
+enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t id, uint64_t* opus_track) {
+  struct mkv_track track;
+  enum mkv_audio_codec codec = select_track(source, &track, id, NULL);
   matroska_codec_track_free(&track.content);
-  if (opus_track) *opus_track = codec == MKV_AUDIO_OPUS && by_rule ? track.number : 0;
+  if (opus_track) *opus_track = codec == MKV_AUDIO_OPUS ? track.number : 0;
   return codec;
 }
 
-enum mkv_audio_codec mkv_audio_detect(FILE* source) { return mkv_audio_detect_track(source, NULL); }
+enum mkv_audio_codec mkv_audio_detect(FILE* source) { return mkv_audio_detect_track(source, 0, NULL); }
 
 // ---------------- Presentation
 
@@ -826,6 +870,7 @@ struct run {
 
   // Seeking, as for MP4.
   int64_t skip_end;
+  uint64_t prefix_end;  // AAC packet index through which to keep the live decoder.
   bool skipped;
   unsigned warmup;
   // A Cue-named Cluster to restart at once the lead is presented.
@@ -2081,6 +2126,10 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
     run->out.origin_ns = run->origin_ns;
     run->follow.zero_ns = run->origin_ns;
     run->position = 0;
+    if (aac && aac_pcm_seek_prefix(&run->track.format, run->origin_ns, run->skip_end)) {
+      run->prefix_end = run->index + AAC_PCM_SEEK_PREFIX_UNITS;
+      run->cues = NULL;  // A Cue jump would lose the PNS state.
+    }
     lead = true;
   }
   if (run->flac_gap && run->lead_found && !lead) {
@@ -2128,7 +2177,8 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
   }
   if (!run->emit) return true;
 
-  if (run->lead_found && !lead && !last && end_ns <= run->skip_end) {
+  if (run->lead_found && !lead && !last && end_ns <= run->skip_end &&
+      (!aac || run->index > run->prefix_end)) {
     // Abandon the resampled run so far. Its pending output precedes the
     // seek, so it would only be trimmed.
     run->out.active = false;
@@ -2344,7 +2394,7 @@ static void replay(struct run* run, const struct replay_mark* mark) {
 }
 
 // skip_before_ns is INT64_MIN to decode every packet.
-static enum audio_decode_result run_audio(FILE* source, int64_t skip_before_ns,
+static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t skip_before_ns,
                                           audio_emit_pcm emit, audio_continue keep_going,
                                           void* context, int64_t* first, int64_t* end,
                                           const char** detail) {
@@ -2362,7 +2412,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t skip_before_ns,
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
   struct cue_list cues = {0};
   int64_t here = _ftelli64(source);
-  enum mkv_audio_codec codec = here < 0 ? MKV_AUDIO_NONE : select_track(source, &run->track, NULL);
+  enum mkv_audio_codec codec = here < 0 ? MKV_AUDIO_NONE : select_track(source, &run->track, id, NULL);
   if (codec == MKV_AUDIO_UNSUPPORTED && run->track.content.unsupported_encoding) {
     // Encryption, for one: the track's frames cannot be read.
     *detail = run->track.content.unsupported_encoding;
@@ -2404,6 +2454,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t skip_before_ns,
     run->flac_channels = run->track.channels;
     run->follow.depth = run->track.flac_depth;
     run->follow.emit = emit;
+    run->follow.keep_going = keep_going;
     run->follow.context = context;
     run->flac_cells = malloc(run->flac_cells_size);
     if (!run->flac || !run->flac_cells) {
@@ -2565,11 +2616,17 @@ enum audio_decode_result mkv_play_native_audio(
     *detail = "No Matroska audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, INT64_MIN, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, 0, INT64_MIN, emit, keep_going, context, NULL, NULL, detail);
 }
 
 enum audio_decode_result mkv_play_native_audio_from(
     FILE* source, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
+    void* context, const char** detail) {
+  return mkv_play_native_track_from(source, 0, start_ns, emit, keep_going, context, detail);
+}
+
+enum audio_decode_result mkv_play_native_track_from(
+    FILE* source, uint64_t id, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
   if (!detail) return AUDIO_DECODE_ERROR;
   *detail = NULL;
@@ -2577,15 +2634,20 @@ enum audio_decode_result mkv_play_native_audio_from(
     *detail = "No Matroska audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, start_ns, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, id, start_ns, emit, keep_going, context, NULL, NULL, detail);
 }
 
 bool mkv_scan_native_audio(FILE* source, audio_continue keep_going, void* context,
                            int64_t* first, int64_t* end) {
+  return mkv_scan_native_track(source, 0, keep_going, context, first, end);
+}
+
+bool mkv_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going, void* context,
+                           int64_t* first, int64_t* end) {
   const char* detail = NULL;
   int64_t a = 0, b = 0;
   if (!first || !end ||
-      run_audio(source, INT64_MIN, NULL, keep_going, context, &a, &b, &detail) !=
+      run_audio(source, id, INT64_MIN, NULL, keep_going, context, &a, &b, &detail) !=
           AUDIO_DECODE_COMPLETE) {
     return false;
   }
