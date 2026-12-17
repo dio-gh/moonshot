@@ -1,0 +1,984 @@
+// ASS/SSA scripts and SubRip files above the lexer: the line and section
+// structure, the [Script Info] keys, the Format lines that name the columns
+// of Style and Dialogue lines, the Style and Dialogue fields with their
+// numbers, colours and times, the [Fonts] entries, the Matroska ASS block
+// fields, and the SubRip cue blocks. The C glue (subtitle_track.c) only
+// allocates and copies these results into its structures.
+//
+// Written from the SSA v4.00+ script format document (sections in square
+// brackets, "key: value" lines, comment lines starting with ';', the Format
+// line naming the comma separated columns of the Style and Dialogue lines,
+// the last column taking the rest of the line, H:MM:SS.cc times) and the
+// de-facto SubRip format (a cue number, a "start --> end" timing line with
+// HH:MM:SS,mmm times, then text lines up to a blank line). Matroska ASS
+// blocks carry ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV,
+// Effect and Text, comma separated, as the Matroska codec specifications
+// describe them.
+//
+// Only the sections below are read; every other section ([Graphics],
+// [Aegisub Project Garbage] and the rest) is skipped whole, so no key of
+// theirs (Video File, Audio File, Keyframes File, ...) is ever returned.
+// Lines are trimmed of spaces, tabs, CR and LF at both ends. Key words are
+// matched case-insensitively (ASCII letters only).
+//
+// Positions are absolute offsets in the src slice the caller passes, and the
+// caller passes the same slice to every call of one scan.
+
+// ---------------- ASS/SSA scripts
+
+// Sections.
+pri const SECTION_NONE   : base.u32 = 0
+pri const SECTION_INFO   : base.u32 = 1
+pri const SECTION_STYLES : base.u32 = 2
+pri const SECTION_EVENTS : base.u32 = 3
+pri const SECTION_FONTS  : base.u32 = 4
+
+// Ids into KEY_BYTES and KEY_LEN.
+pri const KEY_SCRIPT_INFO : base.u32 = 0
+pri const KEY_FONTS       : base.u32 = 1
+pri const KEY_V4P_STYLES  : base.u32 = 2
+pri const KEY_V4_STYLES   : base.u32 = 3
+pri const KEY_EVENTS      : base.u32 = 4
+pri const KEY_FORMAT      : base.u32 = 5
+pri const KEY_STYLE       : base.u32 = 6
+pri const KEY_DIALOGUE    : base.u32 = 7
+pri const KEY_FONTNAME    : base.u32 = 8
+pri const KEY_YES         : base.u32 = 9
+pri const KEY_INFO_FIRST  : base.u32 = 10  // 7 [Script Info] keys
+pri const KEY_STYLE_FIRST : base.u32 = 17  // 23 Style columns
+pri const KEY_EVENT_FIRST : base.u32 = 40  // 11 Dialogue columns
+
+// next_header_item! results.
+pub const ITEM_END   : base.u32 = 0
+pub const ITEM_INFO  : base.u32 = 1
+pub const ITEM_STYLE : base.u32 = 2
+pub const ITEM_FONT  : base.u32 = 3
+
+// [Script Info] keys (info_key()).
+pub const INFO_PLAY_RES_X               : base.u32 = 1
+pub const INFO_PLAY_RES_Y               : base.u32 = 2
+pub const INFO_LAYOUT_RES_X             : base.u32 = 3
+pub const INFO_LAYOUT_RES_Y             : base.u32 = 4
+pub const INFO_WRAP_STYLE               : base.u32 = 5
+pub const INFO_SCALED_BORDER_AND_SHADOW : base.u32 = 6
+pub const INFO_KERNING                  : base.u32 = 7
+
+// Style fields (style_has(k) and the other style_* accessors): the Style
+// columns in this order. TertiaryColour (the SSA v4 name of the outline
+// colour) shares OUTLINE_COLOUR; when a line has both, the later column
+// counts.
+pub const STYLE_NAME             : base.u32 = 0
+pub const STYLE_FONTNAME         : base.u32 = 1
+pub const STYLE_FONTSIZE         : base.u32 = 2
+pub const STYLE_PRIMARY_COLOUR   : base.u32 = 3
+pub const STYLE_SECONDARY_COLOUR : base.u32 = 4
+pub const STYLE_OUTLINE_COLOUR   : base.u32 = 5
+pub const STYLE_BACK_COLOUR      : base.u32 = 6
+pub const STYLE_BOLD             : base.u32 = 7
+pub const STYLE_ITALIC           : base.u32 = 8
+pub const STYLE_UNDERLINE        : base.u32 = 9
+pub const STYLE_STRIKEOUT        : base.u32 = 10
+pub const STYLE_SCALE_X          : base.u32 = 11
+pub const STYLE_SCALE_Y          : base.u32 = 12
+pub const STYLE_SPACING          : base.u32 = 13
+pub const STYLE_ANGLE            : base.u32 = 14
+pub const STYLE_BORDER_STYLE     : base.u32 = 15
+pub const STYLE_OUTLINE          : base.u32 = 16
+pub const STYLE_SHADOW           : base.u32 = 17
+pub const STYLE_ALIGNMENT        : base.u32 = 18
+pub const STYLE_MARGIN_L         : base.u32 = 19
+pub const STYLE_MARGIN_R         : base.u32 = 20
+pub const STYLE_MARGIN_V         : base.u32 = 21
+
+// Event fields (event_has(k) and the other event_* accessors), for
+// Dialogue lines and Matroska blocks.
+pub const EVENT_LAYER      : base.u32 = 0
+pub const EVENT_START      : base.u32 = 1
+pub const EVENT_END        : base.u32 = 2
+pub const EVENT_STYLE      : base.u32 = 3
+pub const EVENT_NAME       : base.u32 = 4
+pub const EVENT_MARGIN_L   : base.u32 = 5
+pub const EVENT_MARGIN_R   : base.u32 = 6
+pub const EVENT_MARGIN_V   : base.u32 = 7
+pub const EVENT_EFFECT     : base.u32 = 8
+pub const EVENT_TEXT       : base.u32 = 9
+pub const EVENT_MARKED     : base.u32 = 10
+pub const EVENT_READ_ORDER : base.u32 = 11
+
+// An ASS/SSA script, read in two passes over the same src:
+//   - next_header_item! returns the [Script Info] keys, the Style lines and
+//     the [Fonts] entries in file order (ITEM_*), and records the column
+//     order of the Style and Dialogue lines from their Format lines;
+//   - then next_dialogue! returns the Dialogue lines of the event sections, in
+//     the column order of the last [Events] Format line (or the standard
+//     Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect,
+//     Text when there is none).
+// block! reads one Matroska ASS block on its own.
+pub struct ass_script?(
+    // The header pass.
+    pos          : base.u64,
+    section      : base.u32,
+    v4_legacy    : base.u32,  // in [V4 Styles]: legacy alignment numbers
+    sf_count     : base.u32[..= 32],
+    sf_slot      : array[32] base.u8,  // style field per column, or 0xFF
+    ef_count     : base.u32[..= 32],
+    ef_slot      : array[32] base.u8,  // event field per column, or 0xFF
+    font_pending : base.u32,
+    fn_start     : base.u64,
+    fn_end       : base.u64,
+    fd_start     : base.u64,
+    fd_end       : base.u64,
+
+    // The dialogue pass.
+    d_pos  : base.u64,
+    d_skip : base.bool,
+
+    // ITEM_INFO.
+    i_key    : base.u32,
+    v_mag    : base.u64,
+    v_neg    : base.u32,
+    v_yes    : base.u32,
+
+    // ITEM_STYLE.
+    s_legacy : base.u32,
+    s_set    : array[22] base.u8,
+    s_start  : array[22] base.u64,
+    s_end    : array[22] base.u64,
+    s_mag    : array[22] base.u64,
+    s_neg    : array[22] base.u8,
+    s_color  : array[22] base.u32,
+
+    // ITEM_FONT.
+    o_name_start : base.u64,
+    o_name_end   : base.u64,
+    o_data_start : base.u64,
+    o_data_end   : base.u64,
+
+    // next_dialogue! and block!.
+    e_set     : array[12] base.u8,
+    e_start   : array[12] base.u64,
+    e_end     : array[12] base.u64,
+    e_mag     : array[12] base.u64,
+    e_neg     : array[12] base.u8,
+    e_from_ms : base.u64,
+    e_to_ms   : base.u64,
+) + (
+    lex : text_lexer,
+)
+
+// True when src[start .. end] equals key word k (prefix: starts with it),
+// ignoring the case of ASCII letters.
+pri func ass_script.key_is(src: roslice base.u8, start: base.u64, end: base.u64, k: base.u32[..= 63], prefix: base.bool) base.bool {
+    var n : base.u64
+    var i : base.u32[..= 24]
+    var c : base.u32[..= 256]
+
+    n = KEY_LEN[args.k] as base.u64
+    if args.end < args.start {
+        return false
+    }
+    if args.prefix {
+        if (args.end - args.start) < n {
+            return false
+        }
+    } else if (args.end - args.start) <> n {
+        return false
+    }
+    while i < 24 {
+        if (i as base.u64) >= n {
+            break
+        }
+        c = this.lex.at(src: args.src, pos: args.start ~sat+ (i as base.u64))
+        if (c >= 'A') and (c <= 'Z') {
+            c = c + 0x20
+        }
+        if c <> (KEY_BYTES[(args.k * 24) + i] as base.u32) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Trim the line from pos (to its line feed) into lex.r_start .. lex.r_end
+// and return where the next line starts.
+pri func ass_script.line!(src: roslice base.u8, pos: base.u64) base.u64 {
+    var j : base.u64
+
+    j = this.lex.line_end(src: args.src, pos: args.pos)
+    this.lex.trim!(src: args.src, start: args.pos, end: j)
+    return j ~sat+ 1
+}
+
+// The next header item (ITEM_*), ITEM_END after the last.
+pub func ass_script.next_header_item!(src: roslice base.u8) base.u32 {
+    var j      : base.u64
+    var next   : base.u64
+    var ls     : base.u64
+    var le     : base.u64
+    var colon  : base.u64
+    var ks     : base.u64
+    var ke     : base.u64
+    var vs     : base.u64
+    var ve     : base.u64
+    var c      : base.u32[..= 256]
+    var k      : base.u32[..= 7]
+    var found  : base.u32
+    var emit   : base.u32
+
+    while true {
+        if this.pos >= args.src.length() {
+            // The end of the file ends the last [Fonts] entry.
+            if this.font_pending <> 0 {
+                this.font_pending = 0
+                this.o_name_start = this.fn_start
+                this.o_name_end = this.fn_end
+                this.o_data_start = this.fd_start
+                this.o_data_end = this.fd_end
+                return ITEM_FONT
+            }
+            return ITEM_END
+        }
+        j = this.lex.line_end(src: args.src, pos: this.pos)
+        this.lex.trim!(src: args.src, start: this.pos, end: j)
+        ls = this.lex.trimmed_start()
+        le = this.lex.trimmed_end()
+        next = j ~sat+ 1
+        this.pos = next
+        c = this.lex.at(src: args.src, pos: ls)
+
+        // [Fonts]: "fontname: <file name>" starts an entry; its data lines
+        // follow, up to the next fontname line or section header. The
+        // encoding uses ':' and ';', so data lines are not split into keys.
+        if (this.section == SECTION_FONTS) and (ls < le) and (c <> '[') {
+            if this.key_is(src: args.src, start: ls, end: le, k: KEY_FONTNAME, prefix: true) {
+                emit = this.font_pending
+                if emit <> 0 {
+                    this.o_name_start = this.fn_start
+                    this.o_name_end = this.fn_end
+                    this.o_data_start = this.fd_start
+                    this.o_data_end = this.fd_end
+                }
+                this.lex.trim!(src: args.src, start: ls ~sat+ 9, end: le)
+                this.fn_start = this.lex.trimmed_start()
+                this.fn_end = this.lex.trimmed_end()
+                this.fd_start = next
+                if this.fd_start > args.src.length() {
+                    this.fd_start = args.src.length()
+                }
+                this.fd_end = this.fd_start
+                this.font_pending = 1
+                if emit <> 0 {
+                    return ITEM_FONT
+                }
+            } else if this.font_pending <> 0 {
+                this.fd_end = j
+            }
+            continue
+        }
+        if (ls >= le) or (c == ';') {
+            continue
+        }
+
+        // A section header.
+        if c == '[' {
+            emit = 0
+            if (this.section == SECTION_FONTS) and (this.font_pending <> 0) {
+                this.font_pending = 0
+                this.o_name_start = this.fn_start
+                this.o_name_end = this.fn_end
+                this.o_data_start = this.fd_start
+                this.o_data_end = this.fd_end
+                emit = 1
+            }
+            if this.key_is(src: args.src, start: ls, end: le, k: KEY_SCRIPT_INFO, prefix: true) {
+                this.section = SECTION_INFO
+            } else if this.key_is(src: args.src, start: ls, end: le, k: KEY_FONTS, prefix: true) {
+                this.section = SECTION_FONTS
+            } else if this.key_is(src: args.src, start: ls, end: le, k: KEY_V4P_STYLES, prefix: true) {
+                this.section = SECTION_STYLES
+                this.v4_legacy = 0
+                this.sf_count = 0
+            } else if this.key_is(src: args.src, start: ls, end: le, k: KEY_V4_STYLES, prefix: true) {
+                this.section = SECTION_STYLES
+                this.v4_legacy = 1
+                this.sf_count = 0
+            } else if this.key_is(src: args.src, start: ls, end: le, k: KEY_EVENTS, prefix: true) {
+                this.section = SECTION_EVENTS
+            } else {
+                this.section = SECTION_NONE
+            }
+            if emit <> 0 {
+                return ITEM_FONT
+            }
+            continue
+        }
+
+        // key: value
+        colon = this.lex.find(src: args.src, pos: ls, end: le, b: ':')
+        if colon >= le {
+            continue
+        }
+        this.lex.trim!(src: args.src, start: ls, end: colon)
+        ks = this.lex.trimmed_start()
+        ke = this.lex.trimmed_end()
+        this.lex.trim!(src: args.src, start: colon ~sat+ 1, end: le)
+        vs = this.lex.trimmed_start()
+        ve = this.lex.trimmed_end()
+        if this.section == SECTION_INFO {
+            found = 0
+            k = 0
+            while k < 7 {
+                if this.key_is(src: args.src, start: ks, end: ke, k: KEY_INFO_FIRST + k, prefix: false) {
+                    found = 1
+                    break
+                }
+                k += 1
+            }
+            if found <> 0 {
+                this.i_key = (k as base.u32) + 1
+                this.lex.number!(src: args.src, start: vs, end: ve)
+                this.v_mag = this.lex.number_magnitude()
+                this.v_neg = this.lex.number_negative()
+                this.v_yes = 0
+                if this.key_is(src: args.src, start: vs, end: ve, k: KEY_YES, prefix: true) {
+                    this.v_yes = 1
+                }
+                return ITEM_INFO
+            }
+        } else if this.section == SECTION_STYLES {
+            if this.key_is(src: args.src, start: ks, end: ke, k: KEY_FORMAT, prefix: false) {
+                this.read_format!(src: args.src, start: vs, end: ve, events: false)
+            } else if this.key_is(src: args.src, start: ks, end: ke, k: KEY_STYLE, prefix: false) {
+                this.style_line!(src: args.src, start: vs, end: ve)
+                return ITEM_STYLE
+            }
+        } else if this.section == SECTION_EVENTS {
+            if this.key_is(src: args.src, start: ks, end: ke, k: KEY_FORMAT, prefix: false) {
+                this.read_format!(src: args.src, start: vs, end: ve, events: true)
+            }
+        }
+    }
+}
+
+// A Format line: the field of each column (0xFF for an unknown name).
+pri func ass_script.read_format!(src: roslice base.u8, start: base.u64, end: base.u64, events: base.bool) {
+    var n    : base.u32[..= 32]
+    var got  : base.u32
+    var i    : base.u32[..= 32]
+    var at   : base.u32[..= 31]
+    var k    : base.u32[..= 23]
+    var slot : base.u8
+    var ks   : base.u64
+    var ke   : base.u64
+
+    this.lex.split!(src: args.src, start: args.start, end: args.end, sep: ',', max: 32)
+    got = this.lex.field_count()
+    n = 32
+    if got < 32 {
+        n = got
+    }
+    while i < n {
+        assert i < 32 via "a < b: a < c; c <= b"(c: n)
+        at = i
+        this.lex.trim!(src: args.src, start: this.lex.field_start(i: i), end: this.lex.field_end(i: i))
+        ks = this.lex.trimmed_start()
+        ke = this.lex.trimmed_end()
+        slot = 0xFF
+        k = 0
+        if args.events {
+            while k < 11 {
+                if this.key_is(src: args.src, start: ks, end: ke, k: KEY_EVENT_FIRST + k, prefix: false) {
+                    slot = k as base.u8
+                    break
+                }
+                k += 1
+            }
+            this.ef_slot[at] = slot
+        } else {
+            while k < 23 {
+                if this.key_is(src: args.src, start: ks, end: ke, k: KEY_STYLE_FIRST + k, prefix: false) {
+                    if k == 22 {
+                        slot = STYLE_OUTLINE_COLOUR as base.u8
+                    } else {
+                        slot = k as base.u8
+                    }
+                    break
+                }
+                k += 1
+            }
+            this.sf_slot[at] = slot
+        }
+        i = at + 1
+    }
+    if args.events {
+        this.ef_count = n
+    } else {
+        this.sf_count = n
+    }
+}
+
+// A Style line's value src[start .. end]: its fields by the last Format
+// line of the section (without one: the 23 columns in order).
+pri func ass_script.style_line!(src: roslice base.u8, start: base.u64, end: base.u64) {
+    var n    : base.u32[..= 32]
+    var got  : base.u32
+    var max  : base.u32[..= 32]
+    var i    : base.u32[..= 32]
+    var slot : base.u32[..= 255]
+    var vs   : base.u64
+    var ve   : base.u64
+
+    i = 0
+    while i < 22 {
+        this.s_set[i] = 0
+        this.s_start[i] = 0
+        this.s_end[i] = 0
+        this.s_mag[i] = 0
+        this.s_neg[i] = 0
+        this.s_color[i] = 0
+        i += 1
+    }
+    this.s_legacy = this.v4_legacy
+    max = 23
+    if this.sf_count > 0 {
+        max = this.sf_count
+    }
+    this.lex.split!(src: args.src, start: args.start, end: args.end, sep: ',', max: max)
+    got = this.lex.field_count()
+    n = max
+    if got < 32 {
+        if got < (max as base.u32) {
+            n = got
+        }
+    }
+    i = 0
+    while i < n {
+        assert i < 32 via "a < b: a < c; c <= b"(c: n)
+        slot = 0xFF
+        if this.sf_count > 0 {
+            slot = this.sf_slot[i] as base.u32
+        } else if i == 22 {
+            slot = STYLE_OUTLINE_COLOUR
+        } else if i < 22 {
+            slot = i
+        }
+        if slot < 22 {
+            this.lex.trim!(src: args.src, start: this.lex.field_start(i: i), end: this.lex.field_end(i: i))
+            vs = this.lex.trimmed_start()
+            ve = this.lex.trimmed_end()
+            this.s_set[slot] = 1
+            this.s_start[slot] = vs
+            this.s_end[slot] = ve
+            this.lex.number!(src: args.src, start: vs, end: ve)
+            this.s_mag[slot] = this.lex.number_magnitude()
+            this.s_neg[slot] = (this.lex.number_negative() & 1) as base.u8
+            this.lex.color!(src: args.src, start: vs, end: ve)
+            this.s_color[slot] = this.lex.color_value()
+        }
+        i += 1
+    }
+}
+
+// Start the dialogue pass (after the header pass).
+pub func ass_script.start_dialogues!() {
+    this.d_pos = 0
+    this.d_skip = false
+}
+
+// The next Dialogue line of the file: 1 with its fields (event_*), 2 for a
+// line with too few fields or a bad Start or End time, 0 at the end.
+pub func ass_script.next_dialogue!(src: roslice base.u8) base.u32 {
+    var ls     : base.u64
+    var le     : base.u64
+    var result : base.u32
+
+    while this.d_pos < args.src.length() {
+        this.d_pos = this.line!(src: args.src, pos: this.d_pos)
+        ls = this.lex.trimmed_start()
+        le = this.lex.trimmed_end()
+        // Aegisub project metadata, [Graphics], [Fonts] and other
+        // non-event sections cannot introduce dialogue. Keep support
+        // for legacy files with no section headers and for dialogue
+        // immediately following a style, before the first [Events].
+        if this.lex.at(src: args.src, pos: ls) == '[' {
+            this.d_skip = not (this.key_is(src: args.src, start: ls, end: le, k: KEY_EVENTS, prefix: true) or
+                    this.key_is(src: args.src, start: ls, end: le, k: KEY_V4P_STYLES, prefix: true) or
+                    this.key_is(src: args.src, start: ls, end: le, k: KEY_V4_STYLES, prefix: true))
+            continue
+        }
+        if this.d_skip {
+            continue
+        }
+        if this.key_is(src: args.src, start: ls, end: le, k: KEY_DIALOGUE, prefix: true) {
+            result = this.dialogue_fields!(src: args.src, start: ls ~sat+ 9, end: le)
+            return result
+        }
+    }
+    return 0
+}
+
+pri func ass_script.clear_event!() {
+    var i : base.u32
+
+    while i < 12 {
+        assert i < 12
+        this.e_set[i] = 0
+        this.e_start[i] = 0
+        this.e_end[i] = 0
+        this.e_mag[i] = 0
+        this.e_neg[i] = 0
+        i += 1
+    }
+    this.e_from_ms = 0
+    this.e_to_ms = 0
+}
+
+// Numeric event fields. Text, actor names and effects can be large.
+// Clock fields are parsed separately by dialogue_fields.
+pri func ass_script.event_numbers!(src: roslice base.u8) {
+    var i : base.u32
+
+    while i < 12 {
+        assert i < 12
+        if (this.e_set[i] <> 0) and ((i == EVENT_LAYER) or
+                ((i >= EVENT_MARGIN_L) and (i <= EVENT_MARGIN_V)) or (i == EVENT_READ_ORDER)) {
+            this.lex.number!(src: args.src, start: this.e_start[i], end: this.e_end[i])
+            this.e_mag[i] = this.lex.number_magnitude()
+            this.e_neg[i] = (this.lex.number_negative() & 1) as base.u8
+        }
+        i += 1
+    }
+}
+
+pri func ass_script.dialogue_fields!(src: roslice base.u8, start: base.u64, end: base.u64) base.u32 {
+    var count  : base.u32[..= 32]
+    var got    : base.u32
+    var i      : base.u32[..= 32]
+    var slot   : base.u32[..= 255]
+    var status : base.status
+
+    this.clear_event!()
+    count = 10
+    if this.ef_count > 0 {
+        count = this.ef_count
+    }
+    this.lex.split!(src: args.src, start: args.start, end: args.end, sep: ',', max: count)
+    got = this.lex.field_count()
+    if got <> (count as base.u32) {
+        return 2
+    }
+    while i < count {
+        assert i < 32 via "a < b: a < c; c <= b"(c: count)
+        slot = i
+        if this.ef_count > 0 {
+            slot = this.ef_slot[i] as base.u32
+        }
+        if slot < 11 {
+            this.e_set[slot] = 1
+            this.e_start[slot] = this.lex.field_start(i: i)
+            this.e_end[slot] = this.lex.field_end(i: i)
+        }
+        i += 1
+    }
+    this.event_numbers!(src: args.src)
+    if (this.e_set[1] == 0) or (this.e_set[2] == 0) {
+        return 2
+    }
+    status = this.lex.clock!(src: args.src, start: this.e_start[1], end: this.e_end[1])
+    if not status.is_ok() {
+        return 2
+    }
+    this.e_from_ms = this.lex.clock_ms()
+    status = this.lex.clock!(src: args.src, start: this.e_start[2], end: this.e_end[2])
+    if not status.is_ok() {
+        return 2
+    }
+    this.e_to_ms = this.lex.clock_ms()
+    return 1
+}
+
+// One Matroska ASS block: ReadOrder, Layer, Style, Name, MarginL, MarginR,
+// MarginV, Effect, Text. 1 with its fields (event_*, EVENT_READ_ORDER for
+// the first), 2 for fewer than 9 fields or a ReadOrder without digits.
+pub func ass_script.block!(src: roslice base.u8) base.u32 {
+    var i : base.u32[..= 9]
+
+    this.clear_event!()
+    this.lex.split!(src: args.src, start: 0, end: args.src.length(), sep: ',', max: 9)
+    if this.lex.field_count() <> 9 {
+        return 2
+    }
+    while i < 9 {
+        this.e_set[BLOCK_FIELD[i]] = 1
+        this.e_start[BLOCK_FIELD[i]] = this.lex.field_start(i: i)
+        this.e_end[BLOCK_FIELD[i]] = this.lex.field_end(i: i)
+        i += 1
+    }
+    this.event_numbers!(src: args.src)
+    // READ_ORDER is the last numeric slot, and always present in a block.
+    if this.lex.number_used() == 0 {
+        return 2
+    }
+    return 1
+}
+
+// The event field of each Matroska block column.
+pri const BLOCK_FIELD : roarray[9] base.u8[..= 11] = [
+    11, 0, 3, 4, 5, 6, 7, 8, 9,
+]
+
+// ---- Results
+
+// ITEM_INFO: the key (INFO_*), its value as a number (thousandths, see
+// text_lexer.number!) and whether the value starts with "yes".
+pub func ass_script.info_key() base.u32 {
+    return this.i_key
+}
+
+pub func ass_script.value_magnitude() base.u64 {
+    return this.v_mag
+}
+
+pub func ass_script.value_negative() base.u32 {
+    return this.v_neg
+}
+
+pub func ass_script.value_yes() base.u32 {
+    return this.v_yes
+}
+
+// ITEM_STYLE: 1 when the line was in a [V4 Styles] section (legacy
+// alignment numbers), and per field (STYLE_*): whether the line has it, its
+// trimmed span, and its value as a number and as a colour.
+pub func ass_script.style_legacy() base.u32 {
+    return this.s_legacy
+}
+
+pub func ass_script.style_has(k: base.u32) base.u32 {
+    if args.k < 22 {
+        return this.s_set[args.k] as base.u32
+    }
+    return 0
+}
+
+pub func ass_script.style_start(k: base.u32) base.u64 {
+    if args.k < 22 {
+        return this.s_start[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.style_end(k: base.u32) base.u64 {
+    if args.k < 22 {
+        return this.s_end[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.style_magnitude(k: base.u32) base.u64 {
+    if args.k < 22 {
+        return this.s_mag[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.style_negative(k: base.u32) base.u32 {
+    if args.k < 22 {
+        return this.s_neg[args.k] as base.u32
+    }
+    return 0
+}
+
+pub func ass_script.style_color(k: base.u32) base.u32 {
+    if args.k < 22 {
+        return this.s_color[args.k]
+    }
+    return 0
+}
+
+// ITEM_FONT: the trimmed file name after "fontname:" and the span of its
+// data lines (line breaks included).
+pub func ass_script.font_name_start() base.u64 {
+    return this.o_name_start
+}
+
+pub func ass_script.font_name_end() base.u64 {
+    return this.o_name_end
+}
+
+pub func ass_script.font_data_start() base.u64 {
+    return this.o_data_start
+}
+
+pub func ass_script.font_data_end() base.u64 {
+    return this.o_data_end
+}
+
+// Dialogue lines and blocks: per field (EVENT_*) whether it is there, its
+// span (untrimmed) and its value as a number; the Start and End times of a
+// Dialogue line in milliseconds.
+pub func ass_script.event_has(k: base.u32) base.u32 {
+    if args.k < 12 {
+        return this.e_set[args.k] as base.u32
+    }
+    return 0
+}
+
+pub func ass_script.event_start(k: base.u32) base.u64 {
+    if args.k < 12 {
+        return this.e_start[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.event_end(k: base.u32) base.u64 {
+    if args.k < 12 {
+        return this.e_end[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.event_magnitude(k: base.u32) base.u64 {
+    if args.k < 12 {
+        return this.e_mag[args.k]
+    }
+    return 0
+}
+
+pub func ass_script.event_negative(k: base.u32) base.u32 {
+    if args.k < 12 {
+        return this.e_neg[args.k] as base.u32
+    }
+    return 0
+}
+
+pub func ass_script.event_from_ms() base.u64 {
+    return this.e_from_ms
+}
+
+pub func ass_script.event_to_ms() base.u64 {
+    return this.e_to_ms
+}
+
+// ---------------- SubRip
+
+// A SubRip file: next_cue! returns each cue (1) with its times and the span
+// of its text lines, or 2 for a timing line whose times do not parse, 0 at
+// the end. A timing line is any line holding "-->"; the lines before it
+// (the cue number, stray text) are skipped. Its text is every following
+// line up to a blank one (or the end of the file).
+pub struct srt_reader?(
+    pos          : base.u64,
+    c_from_ms    : base.u64,
+    c_to_ms      : base.u64,
+    c_text_start : base.u64,
+    c_text_end   : base.u64,
+) + (
+    lex : text_lexer,
+)
+
+pub func srt_reader.next_cue!(src: roslice base.u8) base.u32 {
+    var j      : base.u64
+    var ls     : base.u64
+    var le     : base.u64
+    var k      : base.u64
+    var arrow  : base.u64
+    var found  : base.u32
+    var ts     : base.u64
+    var te     : base.u64
+    var status : base.status
+
+    while this.pos < args.src.length() {
+        j = this.lex.line_end(src: args.src, pos: this.pos)
+        this.lex.trim!(src: args.src, start: this.pos, end: j)
+        ls = this.lex.trimmed_start()
+        le = this.lex.trimmed_end()
+        this.pos = j ~sat+ 1
+        found = 0
+        k = this.lex.find(src: args.src, pos: ls, end: le, b: '>')
+        while k < le {
+            if (k >= (ls ~sat+ 2)) and (this.lex.at(src: args.src, pos: k ~sat- 1) == '-') and
+                    (this.lex.at(src: args.src, pos: k ~sat- 2) == '-') {
+                arrow = k ~sat- 2
+                found = 1
+                break
+            }
+            k = this.lex.find(src: args.src, pos: k ~sat+ 1, end: le, b: '>')
+        }
+        if found == 0 {
+            continue
+        }
+        status = this.lex.clock!(src: args.src, start: ls, end: arrow)
+        if not status.is_ok() {
+            return 2
+        }
+        this.c_from_ms = this.lex.clock_ms()
+        status = this.lex.clock!(src: args.src, start: arrow ~sat+ 3, end: le)
+        if not status.is_ok() {
+            return 2
+        }
+        this.c_to_ms = this.lex.clock_ms()
+        ts = this.pos
+        te = this.pos
+        while this.pos < args.src.length() {
+            j = this.lex.line_end(src: args.src, pos: this.pos)
+            this.lex.trim!(src: args.src, start: this.pos, end: j)
+            if this.lex.trimmed_start() >= this.lex.trimmed_end() {
+                this.pos = j ~sat+ 1
+                break
+            }
+            te = j
+            this.pos = j ~sat+ 1
+        }
+        this.c_text_start = ts
+        this.c_text_end = te
+        return 1
+    }
+    return 0
+}
+
+pub func srt_reader.cue_from_ms() base.u64 {
+    return this.c_from_ms
+}
+
+pub func srt_reader.cue_to_ms() base.u64 {
+    return this.c_to_ms
+}
+
+pub func srt_reader.text_start() base.u64 {
+    return this.c_text_start
+}
+
+pub func srt_reader.text_end() base.u64 {
+    return this.c_text_end
+}
+
+// ---------------- Key words
+
+// Key words in lower case, zero padded to 24 bytes, and their lengths.
+// Ids (KEY_* above):
+//  0 [script info]
+//  1 [fonts]
+//  2 [v4+ styles]
+//  3 [v4 styles]
+//  4 [events]
+//  5 format
+//  6 style
+//  7 dialogue:
+//  8 fontname:
+//  9 yes
+// 10 playresx
+// 11 playresy
+// 12 layoutresx
+// 13 layoutresy
+// 14 wrapstyle
+// 15 scaledborderandshadow
+// 16 kerning
+// 17 name
+// 18 fontname
+// 19 fontsize
+// 20 primarycolour
+// 21 secondarycolour
+// 22 outlinecolour
+// 23 backcolour
+// 24 bold
+// 25 italic
+// 26 underline
+// 27 strikeout
+// 28 scalex
+// 29 scaley
+// 30 spacing
+// 31 angle
+// 32 borderstyle
+// 33 outline
+// 34 shadow
+// 35 alignment
+// 36 marginl
+// 37 marginr
+// 38 marginv
+// 39 tertiarycolour
+// 40 layer
+// 41 start
+// 42 end
+// 43 style
+// 44 name
+// 45 marginl
+// 46 marginr
+// 47 marginv
+// 48 effect
+// 49 text
+// 50 marked
+pri const KEY_BYTES : roarray[1536] base.u8 = [
+    0x5B, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74, 0x20, 0x69, 0x6E, 0x66, 0x6F, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5B, 0x66, 0x6F, 0x6E, 0x74, 0x73, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5B, 0x76, 0x34, 0x2B, 0x20, 0x73, 0x74, 0x79, 0x6C, 0x65, 0x73, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5B, 0x76, 0x34, 0x20, 0x73, 0x74, 0x79, 0x6C, 0x65, 0x73, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5B, 0x65, 0x76, 0x65, 0x6E, 0x74, 0x73, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x74, 0x79, 0x6C, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x64, 0x69, 0x61, 0x6C, 0x6F, 0x67, 0x75, 0x65, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x6F, 0x6E, 0x74, 0x6E, 0x61, 0x6D, 0x65, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x79, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x70, 0x6C, 0x61, 0x79, 0x72, 0x65, 0x73, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x70, 0x6C, 0x61, 0x79, 0x72, 0x65, 0x73, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6C, 0x61, 0x79, 0x6F, 0x75, 0x74, 0x72, 0x65, 0x73, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6C, 0x61, 0x79, 0x6F, 0x75, 0x74, 0x72, 0x65, 0x73, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x77, 0x72, 0x61, 0x70, 0x73, 0x74, 0x79, 0x6C, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x63, 0x61, 0x6C, 0x65, 0x64, 0x62, 0x6F, 0x72, 0x64, 0x65, 0x72, 0x61, 0x6E, 0x64, 0x73, 0x68, 0x61, 0x64, 0x6F, 0x77, 0x00, 0x00, 0x00,
+    0x6B, 0x65, 0x72, 0x6E, 0x69, 0x6E, 0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6E, 0x61, 0x6D, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x6F, 0x6E, 0x74, 0x6E, 0x61, 0x6D, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x6F, 0x6E, 0x74, 0x73, 0x69, 0x7A, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x70, 0x72, 0x69, 0x6D, 0x61, 0x72, 0x79, 0x63, 0x6F, 0x6C, 0x6F, 0x75, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x65, 0x63, 0x6F, 0x6E, 0x64, 0x61, 0x72, 0x79, 0x63, 0x6F, 0x6C, 0x6F, 0x75, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6F, 0x75, 0x74, 0x6C, 0x69, 0x6E, 0x65, 0x63, 0x6F, 0x6C, 0x6F, 0x75, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x62, 0x61, 0x63, 0x6B, 0x63, 0x6F, 0x6C, 0x6F, 0x75, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x62, 0x6F, 0x6C, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x69, 0x74, 0x61, 0x6C, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x75, 0x6E, 0x64, 0x65, 0x72, 0x6C, 0x69, 0x6E, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x74, 0x72, 0x69, 0x6B, 0x65, 0x6F, 0x75, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x63, 0x61, 0x6C, 0x65, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x63, 0x61, 0x6C, 0x65, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x70, 0x61, 0x63, 0x69, 0x6E, 0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x61, 0x6E, 0x67, 0x6C, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x62, 0x6F, 0x72, 0x64, 0x65, 0x72, 0x73, 0x74, 0x79, 0x6C, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6F, 0x75, 0x74, 0x6C, 0x69, 0x6E, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x68, 0x61, 0x64, 0x6F, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x61, 0x6C, 0x69, 0x67, 0x6E, 0x6D, 0x65, 0x6E, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x76, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x74, 0x65, 0x72, 0x74, 0x69, 0x61, 0x72, 0x79, 0x63, 0x6F, 0x6C, 0x6F, 0x75, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6C, 0x61, 0x79, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x65, 0x6E, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x73, 0x74, 0x79, 0x6C, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6E, 0x61, 0x6D, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x67, 0x69, 0x6E, 0x76, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x65, 0x66, 0x66, 0x65, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x6D, 0x61, 0x72, 0x6B, 0x65, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+pri const KEY_LEN : roarray[64] base.u8[..= 24] = [
+    0x0D, 0x07, 0x0C, 0x0B, 0x08, 0x06, 0x05, 0x09, 0x09, 0x03, 0x08, 0x08, 0x0A, 0x0A, 0x09, 0x15,
+    0x07, 0x04, 0x08, 0x08, 0x0D, 0x0F, 0x0D, 0x0A, 0x04, 0x06, 0x09, 0x09, 0x06, 0x06, 0x07, 0x05,
+    0x0B, 0x07, 0x06, 0x09, 0x07, 0x07, 0x07, 0x0E, 0x05, 0x05, 0x03, 0x05, 0x04, 0x07, 0x07, 0x07,
+    0x06, 0x04, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]

@@ -180,6 +180,10 @@ typedef struct {
 // the FILE*, which the caller must keep open until the index is freed.
 // Calls sharing a FILE* require external synchronization.
 mp4_index* mp4_index_open(FILE* f);
+// Like mp4_index_open. If refusal is supplied, set *refusal to a static
+// diagnostic for an unsupported data reference or QuickTime reference
+// movie, otherwise NULL. Moonshot never follows such references.
+mp4_index* mp4_index_open_checked(FILE* f, const char** refusal);
 void mp4_index_free(mp4_index* index);
 uint32_t mp4_index_timescale(const mp4_index* index);
 size_t mp4_index_track_count(const mp4_index* index);
@@ -228,7 +232,8 @@ bool mp4_vpcc_colour(const uint8_t* record, size_t size, uint16_t* primaries,
 
 // Whether the first count bytes of a file (count >= 16, or >= 24 for a
 // 64-bit size) start with an ftyp box of at least 8 payload bytes, read by
-// the Wuffs box header reader (decoder.wuffs).
+// the Wuffs box header reader (decoder.wuffs). Also recognize a leading
+// moov/rmra for an explicit QuickTime reference movie refusal.
 bool mp4_file_type_prefix(const uint8_t* bytes, size_t count);
 
 // The OpusHead that a dOps payload describes, written to head (capacity of

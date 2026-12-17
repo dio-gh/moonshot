@@ -1,8 +1,8 @@
 // Subtitle tracks for the Moonshot viewer: the parsed, render-ready model.
 //
-// The Wuffs package `subtitle` (text.wuffs, pgs.wuffs) lexes the untrusted
-// bytes: ASS/SSA header lines, event fields, override blocks, SRT/WebVTT
-// markup, timestamps and PGS segments. subtitle_track.c is the glue that
+// The Wuffs subtitle package parses ASS/SSA and SRT structure (script.wuffs),
+// override blocks, SRT/WebVTT markup and timestamps (text.wuffs), and
+// PGS segments (pgs.wuffs). subtitle_track.c is the glue that
 // turns those tokens into the structures below. A renderer only reads them.
 #ifndef MOONSHOT_SUBTITLE_TRACK_H
 #define MOONSHOT_SUBTITLE_TRACK_H

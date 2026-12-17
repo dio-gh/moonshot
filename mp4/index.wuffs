@@ -209,58 +209,97 @@ pub func header_box.descriptions!(src: roslice base.u8) base.status {
     return ok
 }
 
-// Whether a dref (8.7.2) marks the media as being in this file: a version 0
-// table of one entry, the whole rest of the payload but for fewer than 8
-// bytes, which is an ISO url entry with no location or a QuickTime alias,
-// whose record is then unused, with the self-reference flag. The entry's
-// header is read as the box header reader reads one inside a parent.
-pri func header_box.self_contained_bool(src: roslice base.u8) base.bool {
+// A version 0 DataReferenceBox (ISO/IEC 14496-12 8.7.2). Validate the
+// complete table once. Each SampleEntry's 16-bit, one-based reference
+// index can then be checked in constant time. Never interpret a location.
+pub struct reference_table?(
+        count : base.u32,
+) + (
+        fields : field_reader,
+        local  : array[2048] base.u32,
+)
+
+pub func reference_table.read!(src: roslice base.u8) base.status {
     var length : base.u64
+    var count : base.u32
+    var pos : base.u64
+    var n : base.u32
     var size : base.u64
     var header : base.u64
     var kind : base.u32
+    var flags : base.u32
+    var word : base.u32
 
+    this.count = 0
     length = args.src.length()
-    if (length < 16) or (this.fields.u32_at(src: args.src, at: 0) <> 0) or
-            (this.fields.u32_at(src: args.src, at: 4) <> 1) {
-        return false
+    if (length < 8) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
+        return "#invalid box payload"
     }
-    size = this.fields.u32_at(src: args.src, at: 8) as base.u64
-    kind = this.fields.u32_at(src: args.src, at: 12)
-    header = 8
-    if size == 1 {
-        if length < 24 {
-            return false
+    count = this.fields.u32_at(src: args.src, at: 4)
+    if (count == 0) or (count > 0xFFFF) {
+        return "#invalid box payload"
+    }
+    pos = 8
+    while n < count {
+        if (length ~sat- pos) < 8 {
+            return "#invalid box payload"
         }
-        size = this.fields.u64_at(src: args.src, at: 16)
-        header = 16
-    } else if size == 0 {
-        return false
-    }
-    if kind == 0x7575_6964 {  // uuid
-        header ~sat+= 16
-        if (length ~sat- 8) < header {
-            return false
+        size = this.fields.u32_at(src: args.src, at: pos) as base.u64
+        kind = this.fields.u32_at(src: args.src, at: pos ~sat+ 4)
+        header = 8
+        if size == 1 {
+            if (length ~sat- pos) < 16 {
+                return "#invalid box payload"
+            }
+            size = this.fields.u64_at(src: args.src, at: pos ~sat+ 8)
+            header = 16
+        } else if size == 0 {
+            return "#invalid box payload"
         }
+        if kind == 0x7575_6964 {  // uuid
+            header ~sat+= 16
+        }
+        if (size > (length ~sat- pos)) or ((size ~sat- header) < 4) {
+            return "#invalid box payload"
+        }
+
+        // Only version 0 with exactly the self-reference flag qualifies.
+        // A self-contained 'url ' has no location. A QuickTime 'alis'
+        // can carry an unused alias record. Everything else stays opaque.
+        word = (n >> 5) & 2047
+        if (n & 31) == 0 {
+            this.local[word] = 0
+        }
+        flags = this.fields.u32_at(src: args.src, at: pos ~sat+ header)
+        if (flags == 1) and ((kind == 0x7572_6C20) or (kind == 0x616C_6973)) {
+            if (kind == 0x7572_6C20) and ((size ~sat- header) <> 4) {
+                return "#invalid box payload"
+            }
+            this.local[word] |= (1 as base.u32) << (n & 31)
+        }
+        pos ~sat+= size
+        n ~sat+= 1
     }
-    if (size < header) or (size > (length ~sat- 8)) {
-        return false
+    // A QuickTime terminator can leave fewer than eight bytes at the end.
+    if (length ~sat- pos) >= 8 {
+        return "#invalid box payload"
     }
-    // No further box: fewer than 8 bytes follow.
-    if ((length ~sat- 8) ~sat- size) >= 8 {
-        return false
-    }
-    if ((size ~sat- header) < 4) or (this.fields.u32_at(src: args.src, at: 8 ~sat+ header) <> 1) {
-        return false
-    }
-    return ((kind == 0x7572_6C20) and ((size ~sat- header) == 4)) or (kind == 0x616C_6973)  // "url ", alis
+    this.count = count
+    return ok
 }
 
-pub func header_box.self_contained(src: roslice base.u8) base.u32 {
-    if this.self_contained_bool(src: args.src) {
+// 0 for an invalid index, 1 for this file, 2 for an unsupported reference.
+pub func reference_table.lookup(index: base.u32) base.u32 {
+    var n : base.u32
+
+    if (args.index == 0) or (args.index > this.count) {
+        return 0
+    }
+    n = args.index ~sat- 1
+    if ((this.local[(n >> 5) & 2047] >> (n & 31)) & 1) <> 0 {
         return 1
     }
-    return 0
+    return 2
 }
 
 // ---- Sample entries (8.5.2) and their codec boxes
@@ -355,17 +394,12 @@ pri func entry_fields.byte_at(src: roslice base.u8, at: base.u64) base.u32 {
     return 0
 }
 
-// A SampleEntry: six reserved bytes and a data reference index of 1.
-pri func entry_fields.entry_ok_bool(src: roslice base.u8) base.bool {
-    return (args.src.length() >= 8) and (this.byte_at(src: args.src, at: 6) == 0) and
-            (this.byte_at(src: args.src, at: 7) == 1)
-}
-
-pub func entry_fields.entry_ok(src: roslice base.u8) base.u32 {
-    if this.entry_ok_bool(src: args.src) {
-        return 1
+// A SampleEntry's data reference index (from 1), naming an entry of dref.
+pub func entry_fields.data_reference_index(src: roslice base.u8) base.u32 {
+    if args.src.length() < 8 {
+        return 0
     }
-    return 0
+    return ((args.src[6] as base.u32) << 8) | (args.src[7] as base.u32)
 }
 
 // An avcC or hvcC of configuration version 1 and at least 7 or 23 bytes.
@@ -880,6 +914,7 @@ pub struct item_reader?(
         v_offset : base.u64,
         v_length : base.u64,
         v_idat   : base.bool,
+        v_reference : base.u32,
         bad      : base.bool,
         v_width  : base.u32,
         v_height : base.u32,
@@ -899,6 +934,12 @@ pub func item_reader.offset() base.u64 {
 
 pub func item_reader.length() base.u64 {
     return this.v_length
+}
+
+// The item's iloc data_reference_index: 0 for this file, else an entry of
+// the meta box's dref, which the host refuses.
+pub func item_reader.data_reference() base.u32 {
+    return this.v_reference
 }
 
 pub func item_reader.idat() base.u32 {
@@ -1037,7 +1078,8 @@ pub func item_reader.find_type!(src: roslice base.u8, id: base.u32) base.status 
     return ok
 }
 
-// iloc (14496-12 8.11.3) as mov_read_iloc reads it: no index fields, a
+// iloc (14496-12 8.11.3) as mov_read_iloc reads it, keeping the item's
+// data_reference_index for the host: no index fields, a
 // construction method of 0 (file offset) or 1 (idat), and at most one
 // extent per item. Sets the item's extent; an item without an entry fails.
 pub func item_reader.locate!(src: roslice base.u8, id: base.u32) base.status {
@@ -1055,8 +1097,10 @@ pub func item_reader.locate!(src: roslice base.u8, id: base.u32) base.status {
     var offset : base.u64
     var length : base.u64
     var found : base.bool
+    var reference : base.u64
 
     this.bad = false
+    this.v_reference = 0
     this.v_offset = 0
     this.v_length = 0
     this.v_idat = false
@@ -1096,13 +1140,20 @@ pub func item_reader.locate!(src: roslice base.u8, id: base.u32) base.status {
         if method > 1 {
             return "#invalid box payload"
         }
+        reference = this.field!(src: args.src, pos: pos, width: 2)
         pos ~sat+= 2
         base_offset = this.field!(src: args.src, pos: pos, width: base_size)
         pos ~sat+= base_size as base.u64
         extents = this.field!(src: args.src, pos: pos, width: 2)
         pos ~sat+= 2
-        if extents > 1 {
+        if this.bad or (extents > 1) {
             return "#invalid box payload"
+        }
+        if extents == 0 {
+            if item == (args.id as base.u64) {
+                return "#invalid box payload"
+            }
+            continue
         }
         offset = this.field!(src: args.src, pos: pos, width: offset_size)
         pos ~sat+= offset_size as base.u64
@@ -1114,9 +1165,13 @@ pub func item_reader.locate!(src: roslice base.u8, id: base.u32) base.status {
             return "#invalid box payload"
         }
         if item == (args.id as base.u64) {
+            if found {
+                return "#invalid box payload"
+            }
             this.v_offset = base_offset ~sat+ offset
             this.v_length = length
             this.v_idat = method == 1
+            this.v_reference = (reference & 0xFFFF) as base.u32
             found = true
         }
     }

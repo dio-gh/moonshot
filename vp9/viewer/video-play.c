@@ -76,9 +76,10 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (mp4_audio_detect(source)) {
     if (live && !live(context)) return VP9_VIDEO_ERROR;
-    mp4_index* mp4 = mp4_index_open(source);
+    const char* refusal = NULL;
+    mp4_index* mp4 = mp4_index_open_checked(source, &refusal);
     if (!mp4) {
-      *detail = "Could not read the supported MP4 or M4A track index.";
+      *detail = refusal ? refusal : "Could not read the supported MP4 or M4A track index.";
       return VP9_VIDEO_ERROR;
     }
     // The first video track that a player decodes selects the codec.

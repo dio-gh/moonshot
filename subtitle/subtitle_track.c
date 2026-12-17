@@ -1,9 +1,12 @@
 // Glue from subtitle bytes to the render model in subtitle_track.h.
 //
 // All parsing of untrusted bytes is in the Wuffs package `subtitle`: PGS in
-// pgs.wuffs, and the text formats (lines, fields, override tags, markup,
-// entities, numbers, colours, clocks, UTF-8) in text.wuffs. This file is
-// glue: it matches the spans the lexer returns against known names.
+// pgs.wuffs; the ASS/SSA script structure ([Script Info] keys, Format,
+// Style and Dialogue lines, [Fonts] entries, Matroska ASS block fields) and
+// SubRip cue blocks in script.wuffs; and the text inside them (override
+// tags, markup, entities, numbers, colours, clocks, UTF-8) in text.wuffs.
+// This file is glue: it allocates, copies the Wuffs results into its
+// structures and matches the spans the lexer returns against known names.
 #include "subtitle_track.h"
 
 #include <stdio.h>
@@ -31,6 +34,7 @@ struct pgs_state {
 
 struct state {
   struct pgs_state pgs;
+  wuffs_subtitle__ass_script* ass;  // Matroska header and blocks, track-owned.
   int64_t arrivals;
   bool sorted;
 };
@@ -93,11 +97,6 @@ static bool span_ieq(struct span s, const char* lit) {
   return true;
 }
 
-static bool span_iprefix(struct span s, const char* lit) {
-  size_t n = strlen(lit);
-  return s.n >= n && span_ieq((struct span){s.p, n}, lit);
-}
-
 // Saturating double to int (no undefined conversion of huge numbers).
 static int to_int(double v) {
   if (!(v > -1e9)) return v != v ? 0 : -1000000000;
@@ -105,13 +104,18 @@ static int to_int(double v) {
   return (int)v;
 }
 
+// A Wuffs number (magnitude in thousandths and sign) as a double.
+static double fixed_number(uint64_t magnitude, uint32_t negative) {
+  double v = (double)magnitude / 1000.0;
+  return negative ? -v : v;
+}
+
 static double span_number(struct span s, size_t* used) {
   wuffs_subtitle__text_lexer* L = lexer();
   if (!L) { if (used) *used = 0; return 0; }
   wuffs_subtitle__text_lexer__number(L, slice_of(s), 0, s.n);
   if (used) *used = (size_t)wuffs_subtitle__text_lexer__number_used(L);
-  double v = (double)wuffs_subtitle__text_lexer__number_magnitude(L) / 1000.0;
-  return wuffs_subtitle__text_lexer__number_negative(L) ? -v : v;
+  return fixed_number(wuffs_subtitle__text_lexer__number_magnitude(L), wuffs_subtitle__text_lexer__number_negative(L));
 }
 
 static uint32_t span_color(struct span s, bool* ok) {
@@ -132,27 +136,18 @@ static size_t utf8_decode(const char* p, size_t n, uint32_t* cp) {
   return used >= 1 && used <= n ? used : 1;
 }
 
-static size_t line_end(struct span text, size_t from) {
+// Style, \fn and SRT face= all use this one gate. A rejected family gets
+// the same first fallback as an unavailable one in the viewer.
+static void set_face(struct span name, wchar_t out[64]) {
   wuffs_subtitle__text_lexer* L = lexer();
-  if (!L) return text.n;
-  return (size_t)wuffs_subtitle__text_lexer__line_end(L, slice_of(text), from);
-}
-
-static size_t find_byte(struct span s, size_t from, char b) {
-  wuffs_subtitle__text_lexer* L = lexer();
-  if (!L) return s.n;
-  return (size_t)wuffs_subtitle__text_lexer__find(L, slice_of(s), from, s.n, (uint8_t)b);
-}
-
-static void utf8_to_wide(struct span s, wchar_t* out, size_t cap) {
-  size_t o = 0;
-  for (size_t i = 0; i < s.n && o + 2 < cap;) {
-    uint32_t cp;
-    i += utf8_decode(s.p + i, s.n - i, &cp);
-    if (cp >= 0x10000) { cp -= 0x10000; out[o++] = (wchar_t)(0xD800 + (cp >> 10)); out[o++] = (wchar_t)(0xDC00 + (cp & 0x3FF)); }
-    else out[o++] = (wchar_t)cp;
+  if (!L || !wuffs_subtitle__text_lexer__face_name(L, slice_of(name))) {
+    memcpy(out, L"Arial", 6 * sizeof(*out));
+    return;
   }
-  out[o] = 0;
+  for (uint32_t i = 0; i < 64; i++) {
+    out[i] = (wchar_t)wuffs_subtitle__text_lexer__face_unit(L, i);
+    if (!out[i]) break;
+  }
 }
 
 // ---------------- styles
@@ -203,73 +198,45 @@ static const struct sub_style* find_style(const struct sub_track* t, struct span
   return t->style_count ? &t->styles[0] : NULL;
 }
 
-// Split at commas into at most max fields; the last field takes the rest.
-static size_t split_fields(struct span s, struct span* f, size_t max) {
-  wuffs_subtitle__text_lexer* L = lexer();
-  if (!L || !max) return 0;
-  wuffs_subtitle__text_lexer__split(L, slice_of(s), 0, s.n, ',', (uint32_t)(max > 32 ? 32 : max));
-  uint32_t n = wuffs_subtitle__text_lexer__field_count(L);
-  if (n > max) n = (uint32_t)max;
-  for (uint32_t i = 0; i < n; ++i) {
-    uint64_t a = wuffs_subtitle__text_lexer__field_start(L, i), b = wuffs_subtitle__text_lexer__field_end(L, i);
-    f[i] = (struct span){s.p + a, (size_t)(b - a)};
-  }
-  return n;
+// A span src[a .. b) of text that a Wuffs reader returned, or an empty one.
+static struct span sub_span(struct span text, uint64_t a, uint64_t b) {
+  if (a > b || b > text.n) return (struct span){text.p, 0};
+  return (struct span){text.p + a, (size_t)(b - a)};
 }
 
-struct format { int index[32]; size_t count; };
-
-static const char* const style_keys[] = {
-    "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "outlinecolour",
-    "backcolour", "bold", "italic", "underline", "strikeout", "scalex", "scaley", "spacing",
-    "angle", "borderstyle", "outline", "shadow", "alignment", "marginl", "marginr", "marginv",
-    "tertiarycolour", NULL};
-
-static void parse_format(struct span line, struct format* fmt, const char* const* keys) {
-  struct span f[32];
-  size_t n = split_fields(line, f, 32);
-  fmt->count = n;
-  for (size_t i = 0; i < n; ++i) {
-    fmt->index[i] = -1;
-    struct span k = trim(f[i]);
-    for (int j = 0; keys[j]; ++j) {
-      if (span_ieq(k, keys[j])) { fmt->index[i] = j; break; }
-    }
-  }
-}
-
-static void parse_style_line(struct sub_track* t, struct span line, const struct format* fmt, bool v4plus) {
-  struct span f[32];
-  size_t n = split_fields(line, f, fmt->count ? fmt->count : 23);
+// A Style line (script.wuffs read its fields by the section's Format line).
+static void add_parsed_style(struct sub_track* t, wuffs_subtitle__ass_script* S, struct span text) {
   struct sub_style s = default_style();
-  for (size_t i = 0; i < n; ++i) {
-    int key = fmt->count ? (i < fmt->count ? fmt->index[i] : -1) : (int)i;
-    struct span v = trim(f[i]);
-    bool ok;
-    double num = span_number(v, NULL);
-    switch (key) {
-      case 0: { size_t m = v.n < sizeof s.name - 1 ? v.n : sizeof s.name - 1; memcpy(s.name, v.p, m); s.name[m] = 0; break; }
-      case 1: utf8_to_wide(v, s.font, sizeof s.font / sizeof *s.font); break;
-      case 2: s.size = (float)num; break;
-      case 3: s.colors[0] = span_color(v, &ok); break;
-      case 4: s.colors[1] = span_color(v, &ok); break;
-      case 5: case 22: s.colors[2] = span_color(v, &ok); break;
-      case 6: s.colors[3] = span_color(v, &ok); break;
-      case 7: s.bold = num != 0; break;
-      case 8: s.italic = num != 0; break;
-      case 9: s.underline = num != 0; break;
-      case 10: s.strike = num != 0; break;
-      case 11: s.scale_x = (float)num; break;
-      case 12: s.scale_y = (float)num; break;
-      case 13: s.spacing = (float)num; break;
-      case 14: s.angle = (float)num; break;
-      case 15: s.border_style = to_int(num); break;
-      case 16: s.outline = (float)num; break;
-      case 17: s.shadow = (float)num; break;
-      case 18: s.alignment = v4plus ? to_int(num) : legacy_alignment(to_int(num)); break;
-      case 19: s.margin_l = to_int(num); break;
-      case 20: s.margin_r = to_int(num); break;
-      case 21: s.margin_v = to_int(num); break;
+  const bool v4plus = !wuffs_subtitle__ass_script__style_legacy(S);
+  for (uint32_t k = 0; k <= WUFFS_SUBTITLE__STYLE_MARGIN_V; ++k) {
+    if (!wuffs_subtitle__ass_script__style_has(S, k)) continue;
+    struct span v = sub_span(text, wuffs_subtitle__ass_script__style_start(S, k), wuffs_subtitle__ass_script__style_end(S, k));
+    const double num = fixed_number(wuffs_subtitle__ass_script__style_magnitude(S, k),
+                                    wuffs_subtitle__ass_script__style_negative(S, k));
+    const uint32_t color = wuffs_subtitle__ass_script__style_color(S, k);
+    switch (k) {
+      case WUFFS_SUBTITLE__STYLE_NAME: { size_t m = v.n < sizeof s.name - 1 ? v.n : sizeof s.name - 1; memcpy(s.name, v.p, m); s.name[m] = 0; break; }
+      case WUFFS_SUBTITLE__STYLE_FONTNAME: set_face(v, s.font); break;
+      case WUFFS_SUBTITLE__STYLE_FONTSIZE: s.size = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_PRIMARY_COLOUR: s.colors[0] = color; break;
+      case WUFFS_SUBTITLE__STYLE_SECONDARY_COLOUR: s.colors[1] = color; break;
+      case WUFFS_SUBTITLE__STYLE_OUTLINE_COLOUR: s.colors[2] = color; break;  // or TertiaryColour
+      case WUFFS_SUBTITLE__STYLE_BACK_COLOUR: s.colors[3] = color; break;
+      case WUFFS_SUBTITLE__STYLE_BOLD: s.bold = num != 0; break;
+      case WUFFS_SUBTITLE__STYLE_ITALIC: s.italic = num != 0; break;
+      case WUFFS_SUBTITLE__STYLE_UNDERLINE: s.underline = num != 0; break;
+      case WUFFS_SUBTITLE__STYLE_STRIKEOUT: s.strike = num != 0; break;
+      case WUFFS_SUBTITLE__STYLE_SCALE_X: s.scale_x = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_SCALE_Y: s.scale_y = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_SPACING: s.spacing = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_ANGLE: s.angle = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_BORDER_STYLE: s.border_style = to_int(num); break;
+      case WUFFS_SUBTITLE__STYLE_OUTLINE: s.outline = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_SHADOW: s.shadow = (float)num; break;
+      case WUFFS_SUBTITLE__STYLE_ALIGNMENT: s.alignment = v4plus ? to_int(num) : legacy_alignment(to_int(num)); break;
+      case WUFFS_SUBTITLE__STYLE_MARGIN_L: s.margin_l = to_int(num); break;
+      case WUFFS_SUBTITLE__STYLE_MARGIN_R: s.margin_r = to_int(num); break;
+      case WUFFS_SUBTITLE__STYLE_MARGIN_V: s.margin_v = to_int(num); break;
     }
   }
   if (s.alignment < 1 || s.alignment > 9) s.alignment = 2;
@@ -284,7 +251,10 @@ static void parse_style_line(struct sub_track* t, struct span line, const struct
 enum { MAX_EMBEDDED_FONTS = 64, MAX_EMBEDDED_FONT_BYTES = 64 << 20 };
 
 // Decode one [Fonts] entry: its data lines src (line breaks included,
-// skipped by the decoder) through the Wuffs lexer.
+// skipped by the decoder) through the Wuffs lexer. The name (a file name)
+// is kept as a label only: nothing opens or looks it up. The decoded bytes
+// reach the renderer only through the font gate (sub_font_acceptable,
+// font.wuffs), like attached fonts.
 static void add_embedded_font(struct sub_track* t, struct span name, struct span data) {
   wuffs_subtitle__text_lexer* L = lexer();
   if (!L || !data.n || t->font_count >= MAX_EMBEDDED_FONTS) return;
@@ -306,67 +276,36 @@ static void add_embedded_font(struct sub_track* t, struct span name, struct span
   f->size = (size_t)n;
 }
 
-// Script header lines: [Script Info] keys and style sections. Returns the
-// position after the header in *events_at when an [Events] section exists.
-static void parse_header(struct sub_track* t, struct span text, struct format* event_format) {
-  enum { NONE, INFO, STYLES, EVENTS, FONTS } section = NONE;
-  struct span font_name = {NULL, 0};
-  size_t font_start = 0, font_end = 0;  // data lines of the current font in text
-  bool v4plus = true;
-  struct format fmt = {{0}, 0};
-  size_t i = 0;
-  while (i < text.n) {
-    size_t j = line_end(text, i);
-    struct span line = trim((struct span){text.p + i, j - i});
-    i = j + 1;
-    if (section == FONTS && line.n && line.p[0] != '[') {
-      // The encoding uses ':' and ';': no key/value split here.
-      if (span_iprefix(line, "fontname:")) {
-        if (font_name.p) add_embedded_font(t, font_name, (struct span){text.p + font_start, font_end - font_start});
-        font_name = trim((struct span){line.p + 9, line.n - 9});
-        font_start = font_end = i < text.n ? i : text.n;
-      } else if (font_name.p) {
-        font_end = j;
+// The script header through script.wuffs: [Script Info] keys, Style lines
+// and [Fonts] entries (S records the Dialogue column order on the way).
+// Other sections ([Graphics], [Aegisub Project Garbage], ...) are skipped
+// by the reader.
+static void parse_header(struct sub_track* t, struct span text, wuffs_subtitle__ass_script* S) {
+  const wuffs_base__slice_u8 src = slice_of(text);
+  for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    const uint32_t item = wuffs_subtitle__ass_script__next_header_item(S, src);
+    if (item == WUFFS_SUBTITLE__ITEM_END) break;
+    if (item == WUFFS_SUBTITLE__ITEM_INFO) {
+      const double v = fixed_number(wuffs_subtitle__ass_script__value_magnitude(S),
+                                    wuffs_subtitle__ass_script__value_negative(S));
+      const bool yes = wuffs_subtitle__ass_script__value_yes(S) != 0;
+      switch (wuffs_subtitle__ass_script__info_key(S)) {
+        case WUFFS_SUBTITLE__INFO_PLAY_RES_X: t->play_res_x = to_int(v); break;
+        case WUFFS_SUBTITLE__INFO_PLAY_RES_Y: t->play_res_y = to_int(v); break;
+        case WUFFS_SUBTITLE__INFO_LAYOUT_RES_X: t->layout_res_x = to_int(v); break;
+        case WUFFS_SUBTITLE__INFO_LAYOUT_RES_Y: t->layout_res_y = to_int(v); break;
+        case WUFFS_SUBTITLE__INFO_WRAP_STYLE: t->wrap_style = to_int(v); break;
+        case WUFFS_SUBTITLE__INFO_SCALED_BORDER_AND_SHADOW: t->scaled_border_and_shadow = yes; break;
+        case WUFFS_SUBTITLE__INFO_KERNING: t->kerning = yes; break;
       }
-      continue;
-    }
-    if (!line.n || line.p[0] == ';') continue;
-    if (line.p[0] == '[') {
-      if (section == FONTS && font_name.p) {
-        add_embedded_font(t, font_name, (struct span){text.p + font_start, font_end - font_start});
-        font_name = (struct span){NULL, 0};
-      }
-      if (span_iprefix(line, "[script info]")) section = INFO;
-      else if (span_iprefix(line, "[fonts]")) section = FONTS;
-      else if (span_iprefix(line, "[v4+ styles]")) { section = STYLES; v4plus = true; fmt.count = 0; }
-      else if (span_iprefix(line, "[v4 styles]")) { section = STYLES; v4plus = false; fmt.count = 0; }
-      else if (span_iprefix(line, "[events]")) section = EVENTS;
-      else section = NONE;
-      continue;
-    }
-    size_t colon = find_byte(line, 0, ':');
-    if (colon == line.n) continue;
-    struct span key = trim((struct span){line.p, colon});
-    struct span value = trim((struct span){line.p + colon + 1, line.n - colon - 1});
-    if (section == INFO) {
-      if (span_ieq(key, "playresx")) t->play_res_x = to_int(span_number(value, NULL));
-      else if (span_ieq(key, "playresy")) t->play_res_y = to_int(span_number(value, NULL));
-      else if (span_ieq(key, "layoutresx")) t->layout_res_x = to_int(span_number(value, NULL));
-      else if (span_ieq(key, "layoutresy")) t->layout_res_y = to_int(span_number(value, NULL));
-      else if (span_ieq(key, "wrapstyle")) t->wrap_style = to_int(span_number(value, NULL));
-      else if (span_ieq(key, "scaledborderandshadow")) t->scaled_border_and_shadow = span_iprefix(value, "yes");
-      else if (span_ieq(key, "kerning")) t->kerning = span_iprefix(value, "yes");
-    } else if (section == STYLES) {
-      if (span_ieq(key, "format")) parse_format(value, &fmt, style_keys);
-      else if (span_ieq(key, "style")) parse_style_line(t, value, &fmt, v4plus);
-    } else if (section == EVENTS && event_format && span_ieq(key, "format")) {
-      static const char* const keys[] = {"layer", "start", "end", "style", "name", "marginl",
-                                         "marginr", "marginv", "effect", "text", "marked", NULL};
-      parse_format(value, event_format, keys);
+    } else if (item == WUFFS_SUBTITLE__ITEM_STYLE) {
+      add_parsed_style(t, S, text);
+    } else if (item == WUFFS_SUBTITLE__ITEM_FONT) {
+      add_embedded_font(t,
+          sub_span(text, wuffs_subtitle__ass_script__font_name_start(S), wuffs_subtitle__ass_script__font_name_end(S)),
+          sub_span(text, wuffs_subtitle__ass_script__font_data_start(S), wuffs_subtitle__ass_script__font_data_end(S)));
     }
   }
-  if (section == FONTS && font_name.p)
-    add_embedded_font(t, font_name, (struct span){text.p + font_start, font_end - font_start});
   // VSFilter/libass PlayRes defaults: one given, derive the other; neither: 384x288.
   // to_int saturates at 1e9, so the derived value is computed in 64 bits and
   // clamped with the given one (no signed overflow on a hostile script).
@@ -711,7 +650,7 @@ static void apply_tag(struct builder* b, struct span t, bool* positioned, double
   }
   else if (tag_is(t, "fn", &a)) {
     if (anim) return;
-    if (a.n) utf8_to_wide(trim(a), b->cur.font, sizeof b->cur.font / sizeof *b->cur.font);
+    if (a.n) set_face(trim(a), b->cur.font);
     else memcpy(b->cur.font, b->base->font, sizeof b->cur.font);
   }
   else if (tag_is(t, "fe", &a)) { /* font encoding: Unicode text needs none */ }
@@ -916,7 +855,7 @@ static void font_attributes(struct builder* b, struct span attrs) {
         uint32_t bgr = html_color(val, &ok);
         if (ok) b->cur.colors[0] = (b->cur.colors[0] & 0xFF000000) | bgr;
       } else if (span_ieq(key, "face")) {
-        utf8_to_wide(val, b->cur.font, sizeof b->cur.font / sizeof *b->cur.font);
+        set_face(val, b->cur.font);
       } else if (span_ieq(key, "size")) {
         double v = span_number(val, NULL);
         if (v > 0 && v < 1000) b->cur.size = (float)v;
@@ -1064,23 +1003,42 @@ static const struct sub_style* ensure_style(struct sub_track* t, struct span nam
   return s;
 }
 
-// Matroska ASS: ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text.
-static bool add_ass_event(struct sub_track* t, struct span payload, int64_t start, int64_t end) {
-  struct span f[9];
-  if (split_fields(payload, f, 9) != 9) return false;
-  size_t used;
-  double ro = span_number(f[0], &used);
-  if (!used) return false;
-  const struct sub_style* style = ensure_style(t, f[2]);
+// The fields of a Dialogue line or Matroska block that script.wuffs read.
+static struct span event_field(wuffs_subtitle__ass_script* S, struct span text, uint32_t k) {
+  if (!wuffs_subtitle__ass_script__event_has(S, k)) return (struct span){NULL, 0};
+  return sub_span(text, wuffs_subtitle__ass_script__event_start(S, k), wuffs_subtitle__ass_script__event_end(S, k));
+}
+
+static double event_number(wuffs_subtitle__ass_script* S, uint32_t k) {
+  return fixed_number(wuffs_subtitle__ass_script__event_magnitude(S, k), wuffs_subtitle__ass_script__event_negative(S, k));
+}
+
+// One event from the fields S holds: style, layer, margins and text.
+static bool add_script_event(struct sub_track* t, wuffs_subtitle__ass_script* S, struct span text,
+                             int64_t start, int64_t end, int64_t read_order) {
+  const struct sub_style* style = ensure_style(t, event_field(S, text, WUFFS_SUBTITLE__EVENT_STYLE));
   if (!style) return false;
   struct builder b;
-  builder_init(&b, t, style, start, end, (int64_t)ro, to_int(span_number(f[1], NULL)));
-  int ml = to_int(span_number(f[4], NULL)), mr = to_int(span_number(f[5], NULL)), mv = to_int(span_number(f[6], NULL));
+  builder_init(&b, t, style, start, end, read_order, to_int(event_number(S, WUFFS_SUBTITLE__EVENT_LAYER)));
+  int ml = to_int(event_number(S, WUFFS_SUBTITLE__EVENT_MARGIN_L));
+  int mr = to_int(event_number(S, WUFFS_SUBTITLE__EVENT_MARGIN_R));
+  int mv = to_int(event_number(S, WUFFS_SUBTITLE__EVENT_MARGIN_V));
   if (ml) b.ev.margin_l = ml;
   if (mr) b.ev.margin_r = mr;
   if (mv) b.ev.margin_v = mv;
-  parse_ass_text(&b, f[8]);
-  return commit_builder(&b, f[8]);
+  struct span body = event_field(S, text, WUFFS_SUBTITLE__EVENT_TEXT);
+  parse_ass_text(&b, body);
+  return commit_builder(&b, body);
+}
+
+// Matroska ASS blocks (ReadOrder, Layer, Style, Name, MarginL, MarginR,
+// MarginV, Effect, Text), split by script.wuffs. Each block resets the
+// event fields independently of the script's sidecar column order.
+static bool add_ass_event(struct sub_track* t, struct span payload, int64_t start, int64_t end) {
+  wuffs_subtitle__ass_script* S = state_of(t)->ass;
+  if (!S || wuffs_subtitle__ass_script__block(S, slice_of(payload)) != 1) return false;
+  const double ro = event_number(S, WUFFS_SUBTITLE__EVENT_READ_ORDER);
+  return add_script_event(t, S, payload, start, end, (int64_t)ro);
 }
 
 static bool add_markup_event(struct sub_track* t, struct span payload, int64_t start, int64_t end, bool vtt) {
@@ -1228,10 +1186,14 @@ struct sub_track* sub_track_create(enum sub_codec codec, const uint8_t* codec_pr
   t->codec = codec;
   t->flag_enabled = true;
   t->scaled_border_and_shadow = true;
+  if (codec == SUB_CODEC_ASS) {
+    st->ass = wuffs_subtitle__ass_script__alloc();
+    if (!st->ass) { sub_track_destroy(t); return NULL; }
+  }
   if (codec == SUB_CODEC_ASS && codec_private && private_size) {
     // VSFilter defaults ScaledBorderAndShadow to no when the key is absent.
     t->scaled_border_and_shadow = false;
-    parse_header(t, (struct span){(const char*)codec_private, private_size}, NULL);
+    parse_header(t, (struct span){(const char*)codec_private, private_size}, st->ass);
   } else {
     t->play_res_x = 384;
     t->play_res_y = 288;
@@ -1258,6 +1220,7 @@ void sub_track_destroy(struct sub_track* t) {
   free(t->fonts);
   struct state* st = state_of(t);
   if (st) {
+    free(st->ass);
     free(st->pgs.decoder);
     free(st->pgs.arena);
     free(st);
@@ -1275,7 +1238,8 @@ bool sub_track_add_block(struct sub_track* t, const uint8_t* data, size_t size, 
   } else {
     // A missing BlockDuration: shown for 5 s (text subtitles in Matroska
     // must carry one; this only bounds a damaged file).
-    int64_t end = duration >= 0 && pts <= INT64_MAX - duration ? pts + duration : pts + INT64_C(5000000000);
+    if (duration < 0) duration = INT64_C(5000000000);
+    int64_t end = pts <= INT64_MAX - duration ? pts + duration : INT64_MAX;
     struct span payload = {(const char*)data, size};
     ok = t->codec == SUB_CODEC_ASS ? add_ass_event(t, payload, pts, end)
                                    : add_markup_event(t, payload, pts, end, t->codec == SUB_CODEC_WEBVTT);
@@ -1312,93 +1276,56 @@ uint32_t sub_track_active(const struct sub_track* t, int64_t now, uint32_t* idx,
 
 // ---------------- sidecar files
 
-// "H:MM:SS.cc" (ASS) or "HH:MM:SS,mmm" (SRT), parsed by the lexer.
-static bool parse_clock(struct span s, int64_t* ns) {
-  wuffs_subtitle__text_lexer* L = lexer();
-  if (!L || wuffs_subtitle__text_lexer__clock(L, slice_of(s), 0, s.n).repr) return false;
-  *ns = (int64_t)wuffs_subtitle__text_lexer__clock_ms(L) * 1000000;
-  return true;
-}
-
+// SubRip cue blocks, read by script.wuffs (srt_reader).
 static struct sub_track* parse_srt_file(struct span text) {
   struct sub_track* t = sub_track_create(SUB_CODEC_SRT, NULL, 0);
   if (!t) return NULL;
-  size_t i = 0;
-  while (i < text.n) {
-    size_t j = line_end(text, i);
-    struct span line = trim((struct span){text.p + i, j - i});
-    i = j + 1;
-    // A timing line: start --> end.
-    const char* arrow = NULL;
-    for (size_t k = find_byte(line, 0, '>'); k < line.n; k = find_byte(line, k + 1, '>')) {
-      if (k >= 2 && line.p[k - 1] == '-' && line.p[k - 2] == '-') { arrow = line.p + k - 2; break; }
-    }
-    if (!arrow) continue;
-    int64_t start, end;
-    if (!parse_clock((struct span){line.p, (size_t)(arrow - line.p)}, &start) ||
-        !parse_clock((struct span){arrow + 3, (size_t)(line.p + line.n - arrow - 3)}, &end)) {
+  wuffs_subtitle__srt_reader* R = wuffs_subtitle__srt_reader__alloc();
+  if (!R) { sub_track_destroy(t); return NULL; }
+  const wuffs_base__slice_u8 src = slice_of(text);
+  for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    const uint32_t cue = wuffs_subtitle__srt_reader__next_cue(R, src);
+    if (!cue) break;
+    if (cue != 1) {  // a timing line whose times do not parse
       t->parse_failures++;
       continue;
     }
-    // Text until a blank line.
-    size_t ts = i, te = i;
-    while (i < text.n) {
-      size_t k = line_end(text, i);
-      struct span l = trim((struct span){text.p + i, k - i});
-      if (!l.n) { i = k + 1; break; }
-      te = k;
-      i = k + 1;
-    }
+    const int64_t start = (int64_t)wuffs_subtitle__srt_reader__cue_from_ms(R) * 1000000;
+    const int64_t end = (int64_t)wuffs_subtitle__srt_reader__cue_to_ms(R) * 1000000;
     state_of(t)->arrivals++;
-    if (!add_markup_event(t, (struct span){text.p + ts, te > ts ? te - ts : 0}, start, end > start ? end : start, false)) {
-      t->parse_failures++;
-    }
+    struct span body = sub_span(text, wuffs_subtitle__srt_reader__text_start(R), wuffs_subtitle__srt_reader__text_end(R));
+    if (!add_markup_event(t, body, start, end > start ? end : start, false)) t->parse_failures++;
   }
+  free(R);
   return t;
 }
 
+// An ASS/SSA script: the header, then every Dialogue line (script.wuffs).
 static struct sub_track* parse_ass_file(struct span text) {
   struct sub_track* t = calloc(1, sizeof *t);
   struct state* st = calloc(1, sizeof *st);
-  if (!t || !st) { free(t); free(st); return NULL; }
+  wuffs_subtitle__ass_script* S = wuffs_subtitle__ass_script__alloc();
+  if (!t || !st || !S) { free(t); free(st); free(S); return NULL; }
   t->state = st;
+  st->ass = S;
   st->pgs.open_event = -1;
   t->codec = SUB_CODEC_ASS;
   t->flag_enabled = true;
-  struct format fmt = {{0}, 0};
-  parse_header(t, text, &fmt);
+  parse_header(t, text, S);
   if (!t->style_count) add_style(t, default_style());
-  if (!fmt.count) {
-    static const int standard[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    memcpy(fmt.index, standard, sizeof standard);
-    fmt.count = 10;
-  }
-  size_t i = 0;
-  while (i < text.n) {
-    size_t j = line_end(text, i);
-    struct span line = trim((struct span){text.p + i, j - i});
-    i = j + 1;
-    if (!span_iprefix(line, "dialogue:")) continue;
-    struct span body = {line.p + 9, line.n - 9};
-    struct span f[32];
-    size_t n = split_fields(body, f, fmt.count);
-    if (n != fmt.count) { t->parse_failures++; continue; }
-    struct span field[11] = {{0}};
-    for (size_t k = 0; k < n; ++k) if (fmt.index[k] >= 0 && fmt.index[k] < 11) field[fmt.index[k]] = f[k];
-    int64_t start, end;
-    if (!parse_clock(field[1], &start) || !parse_clock(field[2], &end)) { t->parse_failures++; continue; }
-    // Rebuild the Matroska field order and reuse the block parser.
+  const wuffs_base__slice_u8 src = slice_of(text);
+  wuffs_subtitle__ass_script__start_dialogues(S);
+  for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    const uint32_t line = wuffs_subtitle__ass_script__next_dialogue(S, src);
+    if (!line) break;
+    if (line != 1) {  // too few fields, or a bad Start or End
+      t->parse_failures++;
+      continue;
+    }
+    const int64_t start = (int64_t)wuffs_subtitle__ass_script__event_from_ms(S) * 1000000;
+    const int64_t end = (int64_t)wuffs_subtitle__ass_script__event_to_ms(S) * 1000000;
     st->arrivals++;
-    const struct sub_style* style = ensure_style(t, field[3]);
-    if (!style) { t->parse_failures++; continue; }
-    struct builder b;
-    builder_init(&b, t, style, start, end > start ? end : start, st->arrivals, to_int(span_number(field[0], NULL)));
-    int ml = to_int(span_number(field[5], NULL)), mr = to_int(span_number(field[6], NULL)), mv = to_int(span_number(field[7], NULL));
-    if (ml) b.ev.margin_l = ml;
-    if (mr) b.ev.margin_r = mr;
-    if (mv) b.ev.margin_v = mv;
-    parse_ass_text(&b, field[9]);
-    if (!commit_builder(&b, field[9])) t->parse_failures++;
+    if (!add_script_event(t, S, text, start, end > start ? end : start, st->arrivals)) t->parse_failures++;
   }
   return t;
 }
@@ -1417,7 +1344,7 @@ struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data
     size_t o = (size_t)wuffs_subtitle__text_lexer__utf16_to_utf8(
         L, wuffs_base__make_slice_u8((uint8_t*)utf8, size * 2 + 4), all, bom == 2);
     text = (struct span){utf8, o};
-  } else if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
+  } else if (L && wuffs_subtitle__text_lexer__utf8_bom(L, all) == 3) {
     text = (struct span){(const char*)data + 3, size - 3};
   }
   struct sub_track* t = codec == SUB_CODEC_ASS ? parse_ass_file(text) : parse_srt_file(text);

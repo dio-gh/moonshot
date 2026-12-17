@@ -3,7 +3,7 @@
 
 #include "audio-output.h"
 
-// Recognize an ISO BMFF file type box without changing the caller's position.
+// Recognize ftyp or a QuickTime reference movie prefix without seeking away.
 bool mp4_audio_detect(FILE* source);
 
 // Decode the first supported AAC-LC track into the viewer's 48 kHz S16

@@ -126,7 +126,7 @@ $defines = @('WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'OPUS_WEBM_SHA
 $cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $viewer, '-I', $av1) +
     @($defines | ForEach-Object { "-D$_" })
 $av1Sources = @('vp9/viewer/av1-play.c', 'av1/av1_frame_frontier.c', 'av1/av1_frame_decode_job.c')
-$cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/vp9diagnostics.c',
+$cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/file-picker.c', 'vp9/viewer/vp9diagnostics.c',
     'vp9/viewer/vp9display.c', 'vp9/viewer/vp9seek.c', 'vp9/viewer/video-play.c', 'vp9/viewer/av1-pixels.c',
     'vp9/viewer/audio-output.c', 'vp9/viewer/audio-speed.c', 'vp9/viewer/native-audio.c',
     'vp9/viewer/mp4-audio.c', 'mp4/mp4_index.c', 'vp9/viewer/mkv-audio.c', 'vp9/viewer/flac-audio.c',
@@ -158,4 +158,13 @@ Invoke-Checked 'Linking Moonshot.exe' {
     clang++ @objects $resources -luser32 -lgdi32 -lcomdlg32 -lshell32 -lgdiplus -ldxgi -ldwmapi `
         -lruntimeobject -lole32 -luuid -lavrt '-Wl,/SUBSYSTEM:WINDOWS' '-Wl,/ENTRY:wmainCRTStartup' '-Wl,/MANIFEST:NO' -o $exe
 }
+# Refuse direct network and legacy URL-capable picker imports. This check
+# complements runtime tests because COM can also initiate shell operations.
+$imports = @(& llvm-readobj.exe --coff-imports $exe)
+if ($LASTEXITCODE -ne 0 -or !($imports -match '^\s*Name:\s+KERNEL32\.dll\s*$')) {
+    throw 'Unable to verify viewer imports.'
+}
+$forbidden = @($imports -match '^\s*Name:\s+(?:(?:wininet|winhttp|urlmon|webio|webservices|ws2_32|wsock32|mswsock|dnsapi|wldap32|rasapi32|davclnt|webclnt|bitsproxy|httpapi|mpr|netapi32|libcurl[^.]*)\.dll|(?:api|ext)-ms-win-(?:net-|http-|winhttp-|wininet-|web-))')
+$forbidden += @($imports -match '^\s*Symbol:\s+(?:GetOpenFileName[AW]|GetSaveFileName[AW]|ShellExecute(?:Ex)?[AW])\b')
+if ($forbidden.Count) { throw "Forbidden viewer import $($forbidden -join ', ')" }
 Write-Output $exe

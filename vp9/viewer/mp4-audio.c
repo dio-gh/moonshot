@@ -752,9 +752,10 @@ static enum audio_decode_result run_audio(
     void* context, int64_t* first, int64_t* end, const char** detail) {
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   if (!mp4_audio_detect(source)) return AUDIO_DECODE_NO_TRACK;
-  mp4_index* index = mp4_index_open(source);
+  const char* refusal = NULL;
+  mp4_index* index = mp4_index_open_checked(source, &refusal);
   if (!index) {
-    *detail = "Could not read the MP4 audio index.";
+    *detail = refusal ? refusal : "Could not read the MP4 audio index.";
     return AUDIO_DECODE_ERROR;
   }
   struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};

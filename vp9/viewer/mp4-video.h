@@ -28,7 +28,7 @@ bool mp4_video_supported(const mp4_track_info* track, bool* is_av1);
 // The first supported track in trak order, or SIZE_MAX.
 size_t mp4_video_select(const mp4_index* index, bool* is_av1);
 
-// Recognize the leading ftyp box without changing the file position.
+// Recognize ftyp or a QuickTime reference movie prefix without seeking away.
 bool mp4_video_source(FILE* source);
 
 // The time in viewer nanoseconds of the edit's start: every delivered picture

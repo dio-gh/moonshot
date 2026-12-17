@@ -43,7 +43,7 @@ typedef struct {
 
 // A sample description: its entry type, decoder configuration and colour.
 typedef struct {
-  uint32_t type;
+  uint32_t type, data_reference;
   span config;
   bool colour, full_range;
   uint16_t primaries, transfer, matrix;
@@ -124,6 +124,8 @@ struct mp4_index {
   // item_config.
   bool item;
   uint64_t item_config;
+  // Why the file is refused (mp4_index_open_checked), or NULL.
+  const char* refusal;
   moof_span* moofs;
   size_t num_moofs, moofs_capacity;
   uint8_t* run_bytes;
@@ -427,8 +429,12 @@ sample_entry(movie* m, box b, entry_info* e) {
   span children = b.payload;
   *e = (entry_info){.type = b.type};
   wuffs_mp4__entry_fields reader;
-  if (!entry_fields(&reader) ||
-      !wuffs_mp4__entry_fields__entry_ok(&reader, payload_slice(m->data, children))) {
+  if (!entry_fields(&reader)) {
+    return false;
+  }
+  e->data_reference =
+      wuffs_mp4__entry_fields__data_reference_index(&reader, payload_slice(m->data, children));
+  if (!e->data_reference) {
     return false;
   }
   bool avc = b.type == TAG('a','v','c','1') || b.type == TAG('a','v','c','3');
@@ -611,17 +617,37 @@ edits(movie* m, span edts, track* t) {
   return true;
 }
 
-// The track's single data reference must mark its media as being in this
-// file: an ISO url entry with no location, or a QuickTime alias, whose record
-// is then unused, with the same self-reference flag.
+static const char mp4_refusal_data_reference[] =
+    "An MP4/QuickTime data reference does not identify this file as the source. "
+    "Moonshot plays only self-contained media.";
+static const char mp4_refusal_item_reference[] =
+    "This HEIF item data reference requires a separate data source. "
+    "Moonshot reads only self-contained images.";
+static const char mp4_refusal_reference_movie[] =
+    "Moonshot cannot play a QuickTime reference movie. It never follows movie references.";
+
+// Every sample description must select an entry that marks this file as
+// the data source. No reference payload is handed to the host.
 static bool
-self_contained(movie* m, span minf) {
+self_contained(movie* m, span minf, const track* t) {
   span dinf, dref;
-  wuffs_mp4__header_box reader;
-  return find_box(m, minf, TAG('d','i','n','f'), &dinf) && dinf.start &&
-         find_box(m, dinf, TAG('d','r','e','f'), &dref) && dref.start &&
-         !wuffs_mp4__header_box__initialize(&reader, sizeof(reader), WUFFS_VERSION, 0).repr &&
-         wuffs_mp4__header_box__self_contained(&reader, payload_slice(m->data, dref));
+  wuffs_mp4__reference_table reader;
+  if (!find_box(m, minf, TAG('d','i','n','f'), &dinf) || !dinf.start ||
+      !find_box(m, dinf, TAG('d','r','e','f'), &dref) || !dref.start ||
+      wuffs_mp4__reference_table__initialize(&reader, sizeof(reader), WUFFS_VERSION, 0).repr ||
+      wuffs_mp4__reference_table__read(&reader, payload_slice(m->data, dref)).repr) {
+    return false;
+  }
+  for (uint32_t i = 0; i < t->num_entries; i++) {
+    uint32_t kind = wuffs_mp4__reference_table__lookup(&reader, t->entries[i].data_reference);
+    if (kind == 2) {
+      m->refusal = mp4_refusal_data_reference;
+    }
+    if (kind != 1) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool
@@ -677,10 +703,10 @@ read_track(movie* m, span trak, track* t) {
       !find_box(m, mdia, TAG('m','d','h','d'), &mdhd) ||
       !clock_box(m, mdhd, &t->scale, &t->duration) ||
       !find_box(m, mdia, TAG('m','i','n','f'), &minf) ||
-      !self_contained(m, minf) ||
       !find_box(m, minf, TAG('s','t','b','l'), &stbl) ||
       !find_box(m, stbl, TAG('s','t','s','d'), &stsd) ||
       !description(m, stsd, t) ||
+      !self_contained(m, minf, t) ||
       !find_box(m, stbl, TAG('s','t','t','s'), &t->stts) ||
       !find_box(m, stbl, TAG('c','t','t','s'), &t->ctts) ||
       !find_box(m, stbl, TAG('s','t','s','c'), &t->stsc) ||
@@ -1164,7 +1190,9 @@ load_metadata(movie* m, FILE* f) {
     return item_movie(m, f, meta);
   }
   uint64_t size = moov.end - moov.start;
-  if (!size || size > 64 * 1024 * 1024 || !m->num_mdats ||
+  // Inspect the movie for explicit references even without an mdat.
+  // A playable file must still have local media after parsing the tracks.
+  if (!size || size > 64 * 1024 * 1024 ||
       file_seek(f, (int64_t)moov.start, SEEK_SET)) {
     return false;
   }
@@ -1267,6 +1295,11 @@ item_movie(movie* m, FILE* f, file_span meta) {
   if (wuffs_mp4__item_reader__find_type(&reader, payload_slice(m->data, iinf), id).repr ||
       wuffs_mp4__item_reader__item_type(&reader) != TAG('a','v','0','1') ||
       wuffs_mp4__item_reader__locate(&reader, payload_slice(m->data, iloc), id).repr) {
+    return false;
+  }
+  // An item in another file or at a URL, through the meta box's dref.
+  if (wuffs_mp4__item_reader__data_reference(&reader)) {
+    m->refusal = mp4_refusal_item_reference;
     return false;
   }
   uint64_t offset = wuffs_mp4__item_reader__offset(&reader);
@@ -1530,7 +1563,16 @@ video_entry(uint32_t codec) {
 static bool
 parse_tracks(movie* m) {
   span moov = {0, m->metadata_size};
-  span mvhd, mvex;
+  // A QuickTime reference movie may consist of moov/rmra alone, with no
+  // movie header or local media. Never interpret its descriptors.
+  span rmra, mvhd, mvex;
+  if (!find_box(m, moov, TAG('r','m','r','a'), &rmra)) {
+    return false;
+  }
+  if (rmra.start) {
+    m->refusal = mp4_refusal_reference_movie;
+    return false;
+  }
   if (!find_box(m, moov, TAG('m','v','e','x'), &mvex) ||
       !find_box(m, moov, TAG('m','v','h','d'), &mvhd) ||
       !clock_box(m, mvhd, &m->timescale, NULL)) {
@@ -1594,14 +1636,20 @@ parse_tracks(movie* m) {
     t->handler = handler;
     t->edit_start = -1;
     t->edits_simple = true;
-    if (picture && (!read_track(m, b.payload, t) || !video_entry(t->codec))) {
+    bool parsed = read_track(m, b.payload, t);
+    if (picture && (!parsed || !video_entry(t->codec))) {
+      // Ignore unsupported image tracks as before, but an explicit
+      // external reference on a non-auxiliary track refuses the movie.
+      if (m->refusal) {
+        return false;
+      }
       free(t->entries);
       *t = (track){0};
       continue;
     }
     if (picture) {
       t->handler = TAG('v','i','d','e');
-    } else if (!read_track(m, b.payload, t)) {
+    } else if (!parsed) {
       fprintf(stderr, "unsupported or invalid track at %" PRIu64 "\n",
               m->metadata_start + b.payload.start);
       free(t->entries);
@@ -1881,7 +1929,15 @@ read_fragments(movie* m) {
 
 mp4_index*
 mp4_index_open(FILE* f) {
+  return mp4_index_open_checked(f, NULL);
+}
+
+mp4_index*
+mp4_index_open_checked(FILE* f, const char** refusal) {
   int64_t size = 0;
+  if (refusal) {
+    *refusal = NULL;
+  }
   if (!f || file_seek(f, 0, SEEK_END) || (size = file_tell(f)) <= 0) {
     return NULL;
   }
@@ -1896,7 +1952,10 @@ mp4_index_open(FILE* f) {
   if (!wuffs_base__status__is_ok(&status) ||
       wuffs_mp4__fragment_header__initialize(&m->fragment, sizeof(m->fragment),
                                              WUFFS_VERSION, 0).repr ||
-      !load_metadata(m, f) || !parse_tracks(m) || !read_fragments(m)) {
+      !load_metadata(m, f) || !parse_tracks(m) || !m->num_mdats || !read_fragments(m)) {
+    if (refusal) {
+      *refusal = m->refusal;
+    }
     mp4_index_free(m);
     return NULL;
   }
@@ -2519,8 +2578,18 @@ mp4_file_type_prefix(const uint8_t* bytes, size_t count) {
     return false;
   }
   wuffs_base__io_buffer src = wuffs_base__ptr_u8__reader((uint8_t*)bytes, count, true);
-  if (wuffs_mp4__decoder__read_header(&decoder, &src, UINT64_MAX, false).repr ||
-      wuffs_mp4__decoder__box_type(&decoder) != TAG('f','t','y','p')) {
+  if (wuffs_mp4__decoder__read_header(&decoder, &src, UINT64_MAX, false).repr) {
+    return false;
+  }
+  uint32_t type = wuffs_mp4__decoder__box_type(&decoder);
+  if (type == TAG('m','o','o','v')) {
+    // A legacy QuickTime reference movie can start directly with moov/rmra.
+    // Send it to the index for a specific refusal, even without an ftyp.
+    uint64_t end = wuffs_mp4__decoder__box_end(&decoder);
+    return !wuffs_mp4__decoder__read_header(&decoder, &src, end, false).repr &&
+           wuffs_mp4__decoder__box_type(&decoder) == TAG('r','m','r','a');
+  }
+  if (type != TAG('f','t','y','p')) {
     return false;
   }
   uint64_t header = wuffs_mp4__decoder__payload_offset(&decoder);

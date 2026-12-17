@@ -470,9 +470,10 @@ static const char* probe_picture(struct avc_play_index* idx, FILE* source) {
 
 static enum vp9_video_result build_mp4_index(FILE* source, struct avc_play_index* idx,
     vp9_play_continue keep_going, void* context, bool* cancelled, const char** detail) {
-  mp4_index* mp4 = mp4_index_open(source);
+  const char* refusal = NULL;
+  mp4_index* mp4 = mp4_index_open_checked(source, &refusal);
   if (!mp4) {
-    *detail = "Could not read the MP4 track index.";
+    *detail = refusal ? refusal : "Could not read the MP4 track index.";
     return VP9_VIDEO_ERROR;
   }
   size_t track = find_track(mp4);

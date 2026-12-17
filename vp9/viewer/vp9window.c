@@ -11,6 +11,7 @@
 
 #include "vp9desktop.h"
 #include "vp9diagnostics.h"
+#include "file-picker.h"
 #include "vp9display.h"
 #include "vp9render.h"
 #include "vp9seek.h"
@@ -144,16 +145,16 @@ struct playback {
   int64_t seek_first_pts;
   int64_t seek_end_pts;  // INT64_MIN: unknown.
   int64_t anchor_ns;     // The time of picture PROVISIONAL_BASE.
-  // Seeks by time of this file and where they restarted. When the index
-  // arrives, each is checked against the index's restart; a pass on screen
-  // that restarted elsewhere is replaced by an indexed seek (reseek_index).
+  // Snapshot each provisional plan with its first queued picture. Keep
+  // the newest 64 for diagnostics, including the active pass. Rechecking
+  // is by decoder generation, even for two seeks to the same timestamp.
   struct {
+    LONG generation;
     int64_t anchor_ns;
     struct viewer_seek_info info;
   } seek_log[64];
-  unsigned seek_log_count;
-  unsigned seek_proven, seek_unverified, seek_mismatches;
-  bool reseek_index;
+  unsigned seek_log_count, seek_log_next;
+  bool reseek_index;  // Cleared by every decoder reset.
   unsigned fractional_cadence;
   bool scan_done;
   bool audio_extent_done;
@@ -377,6 +378,9 @@ struct decode_job {
   uint64_t last_reverse_index;
   int64_t last_exit;  // QPC when the previous published picture returned to the decoder.
   bool restart_pending;
+  bool publish_plan;
+  int64_t anchor_ns;
+  struct viewer_seek_info plan;  // Private to this decoder until the first picture.
   double convert_recent[16];  // The latest conversion costs, for their minimum.
   unsigned convert_count;
   double decode_recent[VIDEO_SKIP_WINDOW];  // The latest decode costs, for their mean.
@@ -404,6 +408,7 @@ static bool count_current(void* context) {
   return running(job->play) && InterlockedCompareExchange(
       &job->play->media_generation, 0, 0) == job->generation;
 }
+
 
 #include "video-skip.inc"
 
@@ -558,6 +563,19 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     job->restart_pending = false;
   }
   if (publish) {
+    if (job->publish_plan) {
+      // The scan either sees this complete plan or sees that the active
+      // request hasn't published yet. Never expose a mutable decoder slot.
+      job->publish_plan = false;
+      if (!play->index) {
+        unsigned i = play->seek_log_next;
+        play->seek_log[i].generation = job->generation;
+        play->seek_log[i].anchor_ns = job->anchor_ns;
+        play->seek_log[i].info = job->plan;
+        play->seek_log_next = (i + 1) % (sizeof play->seek_log / sizeof play->seek_log[0]);
+        if (play->seek_log_count == i) ++play->seek_log_count;
+      }
+    }
     bitmap->index = index;
     bitmap->cycle = job->cycle;
     bitmap->presentation_ns = frame->timestamp_ns;
@@ -650,19 +668,10 @@ static unsigned __stdcall decode_thread(void* context) {
         } else
 #endif
         if (provisional) {
-          // The run fills in its slot as soon as it plans the restart.
-          struct viewer_seek_info spare = {0};
-          struct viewer_seek_info* info = &spare;
-          EnterCriticalSection(&play->mutex);
-          if (play->media_generation == media &&
-              play->seek_log_count < sizeof play->seek_log / sizeof play->seek_log[0]) {
-            play->seek_log[play->seek_log_count].anchor_ns = anchor_ns;
-            play->seek_log[play->seek_log_count].info = (struct viewer_seek_info){0};
-            info = (struct viewer_seek_info*)&play->seek_log[play->seek_log_count++].info;
-          }
-          LeaveCriticalSection(&play->mutex);
+          job.publish_plan = true;
+          job.anchor_ns = anchor_ns;
           result = video_seek_time(file, play->threads, seek_table, anchor_ns, PROVISIONAL_BASE,
-              info, enqueue_frame, decode_current, &job, &detail);
+              &job.plan, enqueue_frame, decode_current, &job, &detail);
         } else if (job.reverse) {
           result = video_webm_reverse_cached(file, play->threads, index, job.first_index,
               reverse_loops, &reverse_cache, enqueue_frame, decode_current, &job, &detail);
@@ -797,7 +806,7 @@ static unsigned __stdcall count_thread(void* context) {
     struct video_index* index = NULL;
     const char* detail = NULL;
     bool indexable = file != NULL;
-    int64_t strict_anchor[64];
+    struct { int64_t anchor_ns; LONG generation; } strict[64];
     unsigned strict_count = 0;
     struct video_index* strict_index = NULL;
 #ifdef WUFFS_VIEWER_FLAC_AUDIO
@@ -865,31 +874,41 @@ static unsigned __stdcall count_thread(void* context) {
         if (index) {
           play->index = index;
           index = NULL;
-          // Check every seek by time against the index's own restart.
-          for (unsigned i = 0; i < play->seek_log_count; ++i) {
-            uint64_t restart, planned = play->seek_log[i].info.restart_offset;
-            if (!planned) continue;  // Canceled before planning.
-            play->seek_log[i].info.proven ? ++play->seek_proven : ++play->seek_unverified;
-            // An H.264 strict verdict waits for the index's knowledge of
-            // long-term frames (avc-play.c long_term_before), decided below
-            // outside the lock. One that stepped back is replaced at once.
-            bool strict = play->seek_log[i].info.restart_kind == VIEWER_RESTART_STRICT &&
-                          !play->seek_log[i].info.proven;
-            if (strict && !play->seek_log[i].info.steps_back) {
-              strict_anchor[strict_count++] = play->seek_log[i].anchor_ns;
+          // Check the newest pass first so older diagnostics cannot delay
+          // its correction. No published plan yet? This includes the gap
+          // before the decoder even wakes up. Redirect that request now.
+          unsigned proven = 0, unverified = 0, mismatches = 0;
+          bool active = play->decode_from >= PROVISIONAL_BASE;
+          bool waiting = active;
+          for (unsigned n = 0; n < play->seek_log_count; ++n) {
+            unsigned i = (play->seek_log_next + play->seek_log_count - 1 - n) % play->seek_log_count;
+            const struct viewer_seek_info* info = &play->seek_log[i].info;
+            LONG generation = play->seek_log[i].generation;
+            int64_t anchor = play->seek_log[i].anchor_ns;
+            bool current = active && generation == play->decoder_generation;
+            if (current) waiting = false;
+            info->proven ? ++proven : ++unverified;
+            // An unverified H.264 strict verdict needs slice headers to
+            // check long-term references. Read these outside the mutex.
+            bool check = info->restart_kind == VIEWER_RESTART_STRICT && !info->proven;
+            if (check && !info->steps_back) {
+              strict[strict_count].anchor_ns = anchor;
+              strict[strict_count++].generation = generation;
               continue;
             }
-            if (!strict &&
-                (!video_index_restart_offset(play->index, play->seek_log[i].anchor_ns, &restart) ||
-                 restart == planned)) continue;
-            ++play->seek_mismatches;
-            if (play->seek_log[i].anchor_ns == play->anchor_ns &&
-                play->decode_from >= PROVISIONAL_BASE) play->reseek_index = true;
+            uint64_t restart;
+            if (!check && info->restart_offset &&
+                video_index_restart_offset(play->index, anchor, &restart) &&
+                restart == info->restart_offset) continue;
+            ++mismatches;
+            if (current) play->reseek_index = true;
           }
-          if (play->seek_log_count) {
+          if (waiting) play->reseek_index = true;
+          if (play->seek_log_count || waiting) {
             fprintf(stderr, "vp9viewer: seeks by time: %u proven, %u unverified, %u restarted "
-                    "elsewhere than the index%s.\n", play->seek_proven, play->seek_unverified,
-                    play->seek_mismatches, play->reseek_index ? "; replacing the pass on screen" : "");
+                    "elsewhere than the index%s%s.\n", proven, unverified, mismatches,
+                    waiting ? "; active plan pending" : "",
+                    play->reseek_index ? "; replacing the pass on screen" : "");
             fflush(stderr);
           }
           if (play->reseek_index) PostMessageW(play->window, PLAYBACK_TICK, 0, 0);
@@ -911,27 +930,29 @@ static unsigned __stdcall count_thread(void* context) {
     // Strict seeks by time: re-seek through the index only where its own
     // decision differs, a long-term frame held at the restart (the scan
     // reads slice headers here, off the window thread).
+    // The report keeps its own record of a replacement: the window thread
+    // clears reseek_index as soon as it re-seeks, maybe before the report.
     unsigned strict_differs = 0;
+    bool strict_replacing = false;
     for (unsigned i = 0; i < strict_count && file && count_current(&job); ++i) {
       bool held = true;
-      if (!video_index_restart_held(strict_index, file, strict_anchor[i], &held)) held = true;
+      if (!video_index_restart_held(strict_index, file, strict[i].anchor_ns, &held)) held = true;
       if (!held) continue;
       ++strict_differs;
       EnterCriticalSection(&play->mutex);
-      if (count_current(&job) && strict_anchor[i] == play->anchor_ns &&
-          play->decode_from >= PROVISIONAL_BASE && !play->reseek_index) {
-        play->reseek_index = true;
-        PostMessageW(play->window, PLAYBACK_TICK, 0, 0);
+      if (count_current(&job) && strict[i].generation == play->decoder_generation &&
+          play->decode_from >= PROVISIONAL_BASE) {
+        strict_replacing = true;
+        if (!play->reseek_index) {
+          play->reseek_index = true;
+          PostMessageW(play->window, PLAYBACK_TICK, 0, 0);
+        }
       }
       LeaveCriticalSection(&play->mutex);
     }
-    if (strict_count) {
-      EnterCriticalSection(&play->mutex);
-      play->seek_mismatches += strict_differs;
-      bool reseek = play->reseek_index;
-      LeaveCriticalSection(&play->mutex);
+    if (strict_count && count_current(&job)) {
       fprintf(stderr, "vp9viewer: strict seeks by time: %u of %u restart elsewhere in the index%s.\n",
-              strict_differs, strict_count, reseek && strict_differs ? "; replacing the pass on screen" : "");
+              strict_differs, strict_count, strict_replacing ? "; replacing the pass on screen" : "");
       fflush(stderr);
     }
     video_index_release(strict_index);
@@ -1301,6 +1322,7 @@ static void reset_decoder_locked(struct playback* play, uint64_t index, bool rev
   // A seek must not meet the previous position's clock: republished each tick.
   play->skip_clock_valid = false;
   play->have_decoder_position = false;
+  play->reseek_index = false;
   play->decode_from = index;
   play->decode_reverse = reverse;
   play->decode_reverse_loops = reverse && play->looping;
@@ -1887,8 +1909,7 @@ static bool media_open(struct playback* play, const wchar_t* path) {
   }
   play->total = 0;
   play->count_known = false;
-  play->seek_log_count = play->seek_proven = play->seek_unverified = play->seek_mismatches = 0;
-  play->reseek_index = false;
+  play->seek_log_count = play->seek_log_next = 0;
   play->scan_done = false;
   play->audio_extent_done = false;
   play->have_audio_extent = false;
@@ -2787,18 +2808,30 @@ static void advance(struct playback* play) {
   redraw |= update_routed_audio(play, now);
 #endif
   EnterCriticalSection(&play->mutex);
-  bool reseek = play->reseek_index && !play->pending_step && play->visible.pixels &&
-                play->visible.index >= PROVISIONAL_BASE;
+  bool reseek = play->reseek_index;
   uint64_t reseek_frame = 0;
+  bool audition = false;
   if (reseek) {
     play->reseek_index = false;
-    reseek = video_index_frame_at_time(play->index, play->visible.timestamp_ns, &reseek_frame);
+    if (play->pending_step) {
+      // The provisional decoder may still be planning the seek. Do not
+      // wait for it or use the previous picture's timestamp.
+      reseek_frame = play->step_index;
+      reseek = reseek_frame >= PROVISIONAL_BASE && absolute_frame(play, &reseek_frame);
+      audition = play->audition_step;
+    } else {
+      // Playback may have advanced since the request. Follow the picture
+      // on screen unless it is the anchor itself (use the requested time).
+      reseek = play->visible.pixels && play->visible.index >= PROVISIONAL_BASE &&
+          video_index_frame_at_time(play->index, play->visible.index == PROVISIONAL_BASE ?
+              play->anchor_ns : play->visible.timestamp_ns, &reseek_frame);
+    }
   }
   LeaveCriticalSection(&play->mutex);
   if (reseek) {
-    // The seek by time restarted elsewhere than the index: show the index's
-    // pictures from the one on screen now.
-    go_to_frame(play, reseek_frame, wants_forward_playback(play), false);
+    go_to_frame(play, reseek_frame, wants_forward_playback(play), audition);
+    fprintf(stderr, "vp9viewer: requested indexed replacement.\n");
+    fflush(stderr);
   }
   if (play->display_recheck && !play->sizing && !play->held_playback &&
       !play->pending_step && !play->resume_wait) {
@@ -3539,8 +3572,9 @@ static void open_dialog(struct playback* play) {
   dialog.lpstrFile = file;
   dialog.nMaxFile = MAX_MEDIA_PATH;
   dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-  if (GetOpenFileNameW(&dialog)) media_open(play, file);
-  else if (CommDlgExtendedError()) notice(play, L"Could not open the file picker");
+  int picked = file_picker_show(&dialog, false);
+  if (picked > 0) media_open(play, file);
+  else if (picked < 0) notice(play, L"Could not open the file picker");
 }
 
 static void export_png(struct playback* play) {
@@ -3562,7 +3596,8 @@ static void export_png(struct playback* play) {
   dialog.lpstrFile = file;
   dialog.nMaxFile = MAX_MEDIA_PATH;
   dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_OVERWRITEPROMPT;
-  if (GetSaveFileNameW(&dialog)) {
+  int picked = file_picker_show(&dialog, true);
+  if (picked > 0) {
     const struct bitmap* frame = &play->visible;
     const BYTE* bytes = (const BYTE*)frame->pixels;
 #ifdef VIEWER_HAS_AV1
@@ -3572,7 +3607,7 @@ static void export_png(struct playback* play) {
 #endif
     int status = bytes ? vp9_renderer_save_png(bytes, frame->width, frame->height, file) : 1;
     notice(play, status ? L"Could not save PNG" : L"PNG saved");
-  } else if (CommDlgExtendedError()) {
+  } else if (picked < 0) {
     notice(play, L"Could not open the save dialog");
   }
   if (resume) pause_playback(play, false);
@@ -3888,10 +3923,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
     case WM_DROPFILES: {
       HDROP drop = (HDROP)w;
       wchar_t file[MAX_MEDIA_PATH];
-      if (DragQueryFileW(drop, 0, NULL, 0) < MAX_MEDIA_PATH &&
-          DragQueryFileW(drop, 0, file, MAX_MEDIA_PATH)) {
-        media_open(play, file);
-      }
+      if (file_picker_drop(drop, file, MAX_MEDIA_PATH)) media_open(play, file);
       DragFinish(drop);
       return 0;
     }
