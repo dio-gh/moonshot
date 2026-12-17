@@ -157,6 +157,8 @@ void audio_output_release(struct audio_output* audio);
 void audio_output_destroy(struct audio_output* audio);
 
 struct audio_preview;
+void audio_output_set_volume(struct audio_output* audio, struct audio_preview* preview,
+                             unsigned percent);
 // On an available route, follow changes of the default multimedia endpoint
 // even if Windows kept the old stream valid. Called by the window thread.
 void audio_route_follow(struct audio_route* route, struct audio_output* audio, struct audio_preview* preview);

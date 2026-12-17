@@ -16,6 +16,7 @@ pri const CH_ENABLE : base.u32 = 32
 pri const CH_HAS_CHILD : base.u32 = 64
 pri const CH_DISABLED : base.u32 = 128
 pri const CH_BAD_LINK : base.u32 = 256
+pri const CH_HIDDEN : base.u32 = 512
 
 // SegmentUUID (Info) and ChapterSegmentUUID (ChapterAtom) are the same
 // 128-bit identifier, distinct from the user-visible SegmentFilename.
@@ -59,6 +60,8 @@ pub struct chapter_atom(
         segment_hi : base.u64,
         segment_lo : base.u64,
         edition : base.u64,
+        display_begin : base.u64,
+        display_end : base.u64,
 )
 
 pub struct chapter_decoder?(
@@ -93,6 +96,53 @@ pub func chapter_decoder.ordered() base.u32 {
 
 pub func chapter_decoder.edition_uid() base.u64 {
     return this.selected_uid
+}
+
+// Inspect the selected edition without using its atoms to resolve playback.
+pub func chapter_decoder.marker_count() base.u32 {
+    return this.last ~sat- this.first
+}
+
+pri func chapter_decoder.marker(index: base.u32) base.u32[..= 4096] {
+    var i : base.u32
+    i = (this.first ~sat+ args.index) ~sat+ 1
+    if i <= this.last {
+        return i.min(no_more_than: 4096)
+    }
+    return 0
+}
+
+pub func chapter_decoder.marker_visible(index: base.u32) base.u32 {
+    var i : base.u32[..= 4096]
+    var f : base.u32
+    i = this.marker(index: args.index)
+    f = this.atoms[i].flags
+    if (f & CH_START) == 0 {
+        return 0
+    }
+    while i <> 0 {
+        if (this.atoms[i].flags & (CH_HIDDEN | CH_DISABLED)) <> 0 {
+            return 0
+        }
+        i = this.atoms[i].parent
+    }
+    return 1
+}
+
+pub func chapter_decoder.marker_start(index: base.u32) base.u64 {
+    return this.atoms[this.marker(index: args.index)].start
+}
+
+pub func chapter_decoder.marker_uid(index: base.u32) base.u64 {
+    return this.atoms[this.marker(index: args.index)].uid
+}
+
+pub func chapter_decoder.display_begin(index: base.u32) base.u64 {
+    return this.atoms[this.marker(index: args.index)].display_begin
+}
+
+pub func chapter_decoder.display_end(index: base.u32) base.u64 {
+    return this.atoms[this.marker(index: args.index)].display_end
 }
 
 pub func chapter_decoder.leaf_count() base.u32 {
@@ -209,6 +259,7 @@ pub func chapter_decoder.decode?(src: base.io_reader, limit: base.u64, uid: base
     var preferred : base.bool
     var ordered : base.bool
     var status : base.status
+    var hidden : base.u8
 
     if args.limit < args.src.position() {
         return base."#bad argument"
@@ -318,8 +369,27 @@ pub func chapter_decoder.decode?(src: base.io_reader, limit: base.u64, uid: base
             seen |= field
             continue
         }
-        // Ignore descriptive metadata (including ChapterFlagHidden, which
-        // controls the UI but never silences playback), commands and Void.
+        // Retain display bounds separately from playback. Don't parse the
+        // text or let a malformed display invalidate a playable edition.
+        if depth >= 2 {
+            current = this.stack[depth]
+            if id == 0x80 {
+                if this.atoms[current].display_end == 0 {
+                    this.atoms[current].display_begin = args.src.position()
+                    this.atoms[current].display_end = args.src.position() ~sat+ size
+                }
+                args.src.skip?(n: size)
+                continue
+            }
+            if (id == 0x98) and (size == 1) {
+                hidden = args.src.read_u8?()
+                if hidden <> 0 {
+                    this.atoms[current].flags |= CH_HIDDEN
+                }
+                continue
+            }
+        }
+        // Ignore remaining metadata, commands and Void.
         if (depth < 2) or ((id <> 0x73C4) and (id <> 0x91) and (id <> 0x92) and
                 (id <> 0x6E67) and (id <> 0x6EBC) and (id <> 0x4598)) {
             args.src.skip?(n: size)
@@ -399,4 +469,41 @@ pri func chapter_decoder.clear!(index: base.u32[..= 4096], parent: base.u32[..= 
     this.atoms[args.index].segment_hi = 0
     this.atoms[args.index].segment_lo = 0
     this.atoms[args.index].edition = 0
+    this.atoms[args.index].display_begin = 0
+    this.atoms[args.index].display_end = 0
+}
+
+// Read the first ChapString from a ChapterDisplay payload. Offsets refer
+// to the same reader position space as the input.
+pub struct chapter_display?(
+        start : base.u64,
+        size : base.u64,
+) + (
+        header : decoder,
+)
+
+pub func chapter_display.name_begin() base.u64 {
+    return this.start
+}
+pub func chapter_display.length() base.u64 {
+    return this.size
+}
+
+pub func chapter_display.decode?(src: base.io_reader, limit: base.u64) {
+    var n : base.u64
+    this.start = 0
+    this.size = 0
+    while args.src.position() < args.limit {
+        this.header.read_header?(src: args.src, limit: args.limit)
+        if this.header.unknown_size() <> 0 {
+            return "#invalid chapters"
+        }
+        n = this.header.payload_size()
+        if this.header.element_id() == 0x85 {
+            this.start = args.src.position()
+            this.size = n
+            return ok
+        }
+        args.src.skip?(n: n)
+    }
 }

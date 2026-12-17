@@ -93,7 +93,17 @@ static int speed_trim(void* context, int ppm) {
   return stage->trim_ppm;
 }
 
+static void* create_gain(void) {
+  return wuffs_aac__playback_gain__alloc();
+}
+
+static unsigned apply_gain(void* stage, uint8_t* bytes, size_t length, unsigned channels,
+                           unsigned current, unsigned target) {
+  return wuffs_aac__playback_gain__apply(stage, wuffs_base__make_slice_u8(bytes, length),
+                                       channels, current, target);
+}
+
 const struct audio_speed_ops audio_speed_wuffs = {
     speed_create, speed_destroy, speed_start, speed_push, speed_finish,
-    speed_pull, speed_position, speed_rate, speed_trim,
+    speed_pull, speed_position, speed_rate, speed_trim, create_gain, apply_gain,
 };

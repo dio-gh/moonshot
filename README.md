@@ -47,6 +47,12 @@ Prebuilt alpha builds are on the
 
 ## Usage
 
+The bottom strip contains playback, chapter navigation and volume controls.
+Hover within the scrubber for a timestamp or a Matroska chapter label. In
+fullscreen, hover over the strip area to show it. Click the video once to
+pause or resume, or twice to toggle fullscreen. The status shows time
+remaining followed by elapsed time.
+
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each file opens with its picture at 2/3 of the display, keeping its
 aspect. When a file has Japanese audio and English subtitles, those play by
@@ -57,7 +63,8 @@ there is one. Automatic selection skips signs/songs-only and forced tracks.
 | --- | --- |
 | Space | Pause or resume |
 | `,` / `.` | Step one picture back or forward while paused. Hold to play |
-| Left / Right | Previous or next keyframe |
+| Left / Right | Seek backward or forward five seconds |
+| Ctrl+, / Ctrl+. | Previous or next keyframe |
 | Home / End | First or last picture |
 | 0 to 9 | Jump to 0% to 90% of the duration |
 | G | Go to a position |

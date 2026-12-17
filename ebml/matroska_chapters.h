@@ -3,6 +3,17 @@
 
 #include "matroska_avc_aac.h"
 
+struct matroska_chapter_mark {
+  uint64_t uid;
+  uint64_t time_ns;
+  const uint8_t* name;  // Borrowed from the Chapters payload.
+  size_t name_length;
+  bool visible;
+};
+
+size_t matroska_chapter_marks(const struct matroska_chapter_data* data, uint64_t edition,
+                              struct matroska_chapter_mark* marks, size_t capacity);
+
 // Index zero is the selected Segment. Any further sources must already have
 // been authorized by the caller. This interface cannot discover or open paths.
 // Duration is the exclusive end of the source timeline, in nanoseconds.

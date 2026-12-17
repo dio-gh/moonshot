@@ -5,6 +5,48 @@
 
 #include "wuffs-ebml.c"
 
+size_t matroska_chapter_marks(const struct matroska_chapter_data* data, uint64_t edition,
+                              struct matroska_chapter_mark* marks, size_t capacity) {
+  if (!data || !data->bytes || !data->size || !marks || !capacity) return 0;
+  wuffs_ebml__chapter_decoder* decoder = wuffs_ebml__chapter_decoder__alloc();
+  if (!decoder) return 0;
+  wuffs_base__slice_u8 bytes = wuffs_base__make_slice_u8(data->bytes, data->size);
+  wuffs_base__io_buffer io = wuffs_base__make_io_buffer(
+      bytes, wuffs_base__make_io_buffer_meta(data->size, 0, 0, true));
+  wuffs_base__status status = wuffs_ebml__chapter_decoder__decode(decoder, &io, data->size, edition);
+  size_t count = 0;
+  if (!status.repr) {
+    uint32_t n = wuffs_ebml__chapter_decoder__marker_count(decoder);
+    for (uint32_t i = 0; i < n && count < capacity; ++i) {
+      struct matroska_chapter_mark mark = {
+        .uid = wuffs_ebml__chapter_decoder__marker_uid(decoder, i),
+        .time_ns = wuffs_ebml__chapter_decoder__marker_start(decoder, i),
+        .visible = wuffs_ebml__chapter_decoder__marker_visible(decoder, i) != 0,
+      };
+      uint64_t begin = wuffs_ebml__chapter_decoder__display_begin(decoder, i);
+      uint64_t end = wuffs_ebml__chapter_decoder__display_end(decoder, i);
+      if (mark.visible && begin < end && end <= data->size) {
+        wuffs_ebml__chapter_display* display = wuffs_ebml__chapter_display__alloc();
+        if (display) {
+          io.meta.ri = (size_t)begin;
+          io.meta.wi = (size_t)end;
+          status = wuffs_ebml__chapter_display__decode(display, &io, end);
+          uint64_t position = wuffs_ebml__chapter_display__name_begin(display);
+          uint64_t length = wuffs_ebml__chapter_display__length(display);
+          if (!status.repr && position >= begin && position <= end && length <= end - position) {
+            mark.name = data->bytes + position;
+            mark.name_length = (size_t)length;
+          }
+          free(display);
+        }
+      }
+      marks[count++] = mark;
+    }
+  }
+  free(decoder);
+  return count;
+}
+
 // RFC 9559 sections 17.2 and 20. This host layer consumes only the chapter
 // decoder's validated fields. A linked edition expands in place. Count all
 // visits (even markers) and bytes processed, bounding repeated subgraphs.

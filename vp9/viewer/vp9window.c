@@ -24,6 +24,7 @@
 #ifdef WUFFS_VIEWER_AV1
 #include "chapter-play.h"
 #include "media-prefix.h"
+#include "../../ebml/matroska_chapters.h"
 #endif
 
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
@@ -73,6 +74,7 @@ enum {
   GO_TO_POSITION = 0x1E10,
   MATCH_REFRESH = 0x1E20,
   MOONSHOT_ICON_ID = 101,
+  VIDEO_CLICK_TIMER = 1,
 };
 
 static const GUID session_display_status =
@@ -112,7 +114,27 @@ static void present_note(char kind, int64_t a, int64_t b, int64_t c, int64_t d, 
   event->v[5] = f;
 }
 
+struct control_chapter {
+  uint64_t uid;
+  uint64_t time_ns;
+  wchar_t name[96];
+  bool visible;
+};
+
 struct playback {
+  wchar_t control_status[128];
+  unsigned volume;
+  bool muted;
+  bool controls_hover;
+  bool controls_seek;
+  bool controls_volume;
+  bool video_click_pressed;
+  bool video_click_pending;
+  POINT video_click_origin;
+  int controls_x;
+  int controls_y;
+  unsigned control_chapter_count;
+  struct control_chapter control_chapters[96];
   wchar_t path[MAX_MEDIA_PATH];  // Updated with mutex held.
   HWND window;
   HANDLE stop;
@@ -122,6 +144,7 @@ struct playback {
   struct vp9_renderer* renderer;
   HPOWERNOTIFY display_power_notification;
   HFONT font;
+  HFONT status_font;
   unsigned font_dpi;
   CRITICAL_SECTION mutex;
   CONDITION_VARIABLE changed;
@@ -428,6 +451,36 @@ static bool count_current(void* context) {
   return running(job->play) && InterlockedCompareExchange(
       &job->play->media_generation, 0, 0) == job->generation;
 }
+
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+static void publish_control_chapters(struct count_job* job, const struct matroska_chapter_data* data,
+                                     const struct matroska_program* program) {
+  struct playback* play = job->play;
+  struct matroska_chapter_mark marks[96];
+  struct control_chapter chapters[96] = {0};
+  size_t count = matroska_chapter_marks(data, program ? program->edition_uid : 0,
+                                       marks, sizeof marks / sizeof *marks);
+  for (size_t i = 0; i < count; ++i) {
+    chapters[i].uid = marks[i].uid;
+    chapters[i].time_ns = marks[i].time_ns;
+    chapters[i].visible = marks[i].visible;
+    if (marks[i].name_length && marks[i].name_length <= 384) {
+      int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)marks[i].name,
+                                  (int)marks[i].name_length, chapters[i].name, 95);
+      if (!n) chapters[i].name[0] = 0;
+      for (int j = 0; j < n; ++j) {
+        if (chapters[i].name[j] < 32) chapters[i].name[j] = L' ';
+      }
+    }
+  }
+  EnterCriticalSection(&play->mutex);
+  if (count_current(job)) {
+    memcpy(play->control_chapters, chapters, count * sizeof *chapters);
+    play->control_chapter_count = (unsigned)count;
+  }
+  LeaveCriticalSection(&play->mutex);
+}
+#endif
 
 
 #include "video-skip.inc"
@@ -915,6 +968,7 @@ static unsigned __stdcall count_thread(void* context) {
           choices = (struct audio_choices){0};
         } else if (data.bytes) {
           chapter_error = video_probe_program(file, path, &data, count_current, &job, &program, &roster);
+          if (count_current(&job)) publish_control_chapters(&job, &data, program);
         }
         free(data.bytes);
       }
@@ -1744,6 +1798,8 @@ static void title_update(struct playback* play) {
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (!codec && play->audio_only) codec = audio_codec_label(play);
 #endif
+  swprintf(play->control_status, sizeof play->control_status / sizeof *play->control_status,
+           L"%ls%ls%ls  |  Loop %ls", state, codec ? L"  |  " : L"", codec ? codec : L"", loop);
   if (play->filename) {
     // A Windows filename component is normally at most 255 UTF-16 units.
     // Bound the text even for an invalid path supplied on the command line.
@@ -1752,11 +1808,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot%ls%ls [%ls | Loop %ls] — %.*ls%ls",
-             codec ? L" " : L"", codec ? codec : L"", state, loop,
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (post-0.2.0-alpha preview)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot [%ls | Loop %ls]", state, loop);
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (post-0.2.0-alpha preview)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -1845,6 +1900,8 @@ static RECT window_for_client(SIZE client, LONG_PTR style, LONG_PTR ex_style, UI
 // minimized window keeps its state, and a fullscreen one stays fullscreen:
 // the fit becomes their restored (normal) placement instead. During a
 // user's move or resize the user's size wins and the fit is dropped.
+static int control_height(struct playback* play);
+
 static void fit_to_video(struct playback* play) {
   if (!play->fit_next || !play->visible.pixels) return;
   play->fit_next = false;
@@ -1858,6 +1915,7 @@ static void fit_to_video(struct playback* play) {
                                 monitor.rcMonitor.bottom - monitor.rcMonitor.top,
                                 play->visible.render_width, play->visible.render_height);
   if (!client.cx) return;
+  client.cy += control_height(play);
   // A fullscreen window has dropped WS_OVERLAPPEDWINDOW: its restored
   // frame is the saved windowed style's.
   LONG_PTR style = play->fullscreen ? play->windowed_style : GetWindowLongPtrW(window, GWL_STYLE);
@@ -1946,6 +2004,7 @@ static struct audio_preview* preview_audio(struct playback* play) {
     if (!audio_program(play, &index)) return NULL;
     play->preview = audio_preview_open_program(play->path, vp9_play_native_audio,
                                                rate, play->track_id, index);
+    audio_output_set_volume(NULL, play->preview, play->muted ? 0 : play->volume);
     play->preview_rate = rate;
   }
   return play->preview;
@@ -1973,6 +2032,7 @@ static void replace_audio_session(struct playback* play, int64_t pts, bool seek,
   play->target_stream_rate = play->stream_rate;
   play->audio = audio_output_start_program(play->path, vp9_play_native_audio, pts,
                                            play->stream_rate, play->track_id, index);
+  audio_output_set_volume(play->audio, NULL, play->muted ? 0 : play->volume);
   play->audio_note = NULL;
   play->heard_audio = false;
   play->audio_only = false;
@@ -2204,9 +2264,18 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
 }
 #endif
 
+static void cancel_video_click(struct playback* play) {
+  if (play->video_click_pending) {
+    KillTimer(play->window, VIDEO_CLICK_TIMER);
+    play->video_click_pending = false;
+  }
+  play->video_click_pressed = false;
+}
+
 static bool media_open(struct playback* play, const wchar_t* path) {
   size_t path_length = path ? wcslen(path) : 0;
   if (!path_length || path_length >= MAX_MEDIA_PATH) return false;
+  cancel_video_click(play);
 #ifdef WUFFS_VIEWER_SUBTITLES
   subtitles_close(play);
 #endif
@@ -2254,6 +2323,7 @@ static bool media_open(struct playback* play, const wchar_t* path) {
   play->chapter_error = NULL;
 #endif
   play->audio_extent_done = false;
+  play->control_chapter_count = 0;
   play->have_audio_extent = false;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   play->choices = (struct audio_choices){0};
@@ -2741,6 +2811,31 @@ static int64_t seek_tenth_pts(int64_t first, int64_t end, unsigned tenth) {
   return first + (int64_t)offset;
 }
 
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+static void seek_audio_pts(struct playback* play, int64_t pts, int64_t audio_first, int64_t audio_end) {
+  if (play->ended) pause_playback(play, true);
+  play->ended = false;
+  play->end_wait = 0;
+  play->clock_started = false;
+  play->wait_for_rate = false;
+  play->audio_resume_pts = pts;
+  if (audio_route_state(play->route) == AUDIO_ROUTE_OPEN) {
+    replace_audio_at(play, pts, true);
+    if (play->audio) {
+      audio_output_video_done(play->audio);
+      play->audio_done = true;
+      play->audio_resume_pts = INT64_MIN;
+    }
+  }
+  play->audio_only = true;
+  play->audio_osd_have_position = true;
+  play->audio_osd_pts = pts;
+  update_audio_osd(play, true, true, audio_first, audio_end, false, false);
+  title_update(play);
+  InvalidateRect(play->window, NULL, FALSE);
+}
+#endif
+
 static void seek_tenth(struct playback* play, unsigned tenth) {
   if (!play->path[0]) return;
   release_step_key(play, false);
@@ -2777,27 +2872,7 @@ static void seek_tenth(struct playback* play, unsigned tenth) {
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (audio_only) {
-    int64_t pts = seek_tenth_pts(audio_first, audio_end, tenth);
-    if (play->ended) pause_playback(play, true);
-    play->ended = false;
-    play->end_wait = 0;
-    play->clock_started = false;
-    play->wait_for_rate = false;
-    play->audio_resume_pts = pts;
-    if (audio_route_state(play->route) == AUDIO_ROUTE_OPEN) {
-      replace_audio_at(play, pts, true);
-      if (play->audio) {
-        audio_output_video_done(play->audio);
-        play->audio_done = true;
-        play->audio_resume_pts = INT64_MIN;
-      }
-    }
-    play->audio_only = true;
-    play->audio_osd_have_position = true;
-    play->audio_osd_pts = pts;
-    update_audio_osd(play, true, true, audio_first, audio_end, false, false);
-    title_update(play);
-    InvalidateRect(play->window, NULL, FALSE);
+    seek_audio_pts(play, seek_tenth_pts(audio_first, audio_end, tenth), audio_first, audio_end);
     return;
   }
 #endif
@@ -2812,12 +2887,26 @@ static void seek_keyframe(struct playback* play, bool next) {
   EnterCriticalSection(&play->mutex);
   bool ready = play->index && play->video_timing.count && absolute_frame(play, &current);
   bool found = ready && video_index_adjacent_keyframe(play->index, current, next, &frame);
+  if (found && !next && wants_forward_playback(play) && current) {
+    uint64_t key, previous;
+    bool on_key = video_index_adjacent_keyframe(play->index, current - 1, true, &key) &&
+                  key == current;
+    if (!on_key && video_index_adjacent_keyframe(play->index, frame, false, &previous))
+      frame = previous;
+  }
   // Before the index, the Cues are the keyframe table: a seek by time to the
   // adjacent Cue point, planned and checked as any seek by time.
   int64_t cue = 0;
   bool by_cue = !ready && play->seek_table && !play->no_video && !play->pending_step &&
                 play->visible.pixels &&
                 video_seek_adjacent_cue(play->seek_table, play->visible.timestamp_ns, next, &cue);
+  if (by_cue && !next && wants_forward_playback(play) && play->visible.timestamp_ns > INT64_MIN) {
+    int64_t key, previous;
+    bool on_key = video_seek_adjacent_cue(play->seek_table, play->visible.timestamp_ns - 1,
+                                        true, &key) && key == play->visible.timestamp_ns;
+    if (!on_key && video_seek_adjacent_cue(play->seek_table, cue, false, &previous))
+      cue = previous;
+  }
   bool scan_done = play->scan_done;
   LeaveCriticalSection(&play->mutex);
   if (found) {
@@ -3850,6 +3939,8 @@ static void record_paint(struct playback* play, const struct bitmap* frame,
   vp9_trace_paint(&play->trace, &row);
 }
 
+#include "player-controls.inc"
+
 static void paint(struct playback* play) {
   double start = now_seconds(play);
   bool tracing = play->trace.frames != NULL;
@@ -3880,10 +3971,15 @@ static void paint(struct playback* play) {
   double began = tracing ? now_seconds(play) : start;
   RECT area = {0};
   GetClientRect(play->window, &area);
-  publish_client_size(play, area.right, area.bottom);
+  int client_height = area.bottom;
+  bool controls = !play->fullscreen || play->controls_hover || play->controls_seek ||
+                  play->controls_volume;
+  int view_height = play->fullscreen ? client_height : max(0, client_height - control_height(play));
+  publish_client_size(play, area.right, view_height);
   HDC canvas = vp9_renderer_begin(play->renderer, window, area.right, area.bottom);
   if (!canvas) canvas = window;
   FillRect(canvas, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
+  area.bottom = view_height;
 
   bool subtitles_drawn = false;
   const struct bitmap* frame = &play->visible;
@@ -3943,9 +4039,13 @@ static void paint(struct playback* play) {
   int margin = MulDiv(14, (int)dpi, 96);
   if (dpi != play->font_dpi) {
     if (play->font) DeleteObject(play->font);
+    if (play->status_font) DeleteObject(play->status_font);
     play->font = CreateFontW(-MulDiv(16, (int)dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    play->status_font = CreateFontW(-MulDiv(13, (int)dpi, 96), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_ROMAN, L"Georgia");
     play->font_dpi = dpi;
   }
   HGDIOBJ old_font = play->font ? SelectObject(canvas, play->font) : NULL;
@@ -4034,9 +4134,14 @@ static void paint(struct playback* play) {
     TextOutA(canvas, margin, area.bottom - margin * 2, play->audio_note, lstrlenA(play->audio_note));
   }
 #endif
+  if (controls) {
+    RECT client = area;
+    client.bottom = client_height;
+    draw_controls(play, canvas, client);
+  }
   if (old_font) SelectObject(canvas, old_font);
   // A clean HDR frame can skip reading every pixel of the overlay DIB.
-  if (!subtitles_drawn && !play->notice && !play->info && !error && !missing && frame->pixels
+  if (!controls && !subtitles_drawn && !play->notice && !play->info && !error && !missing && frame->pixels
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
       && !play->audio_note
 #endif
@@ -4279,7 +4384,7 @@ static void reset_fullscreen_cursor(struct playback* play) {
 }
 
 static void update_fullscreen_cursor(struct playback* play) {
-  if (!play->fullscreen || play->fullscreen_cursor_hidden ||
+  if (!play->fullscreen || play->fullscreen_cursor_hidden || play->controls_hover ||
       GetTickCount64() - play->fullscreen_cursor_activity < FULLSCREEN_CURSOR_IDLE_MS ||
       GetForegroundWindow() != play->window || GetCapture()) return;
   POINT position;
@@ -4291,6 +4396,8 @@ static void update_fullscreen_cursor(struct playback* play) {
 
 static void toggle_fullscreen(struct playback* play) {
   HWND window = play->window;
+  cancel_video_click(play);
+  play->controls_hover = false;
   if (!play->fullscreen) {
     if (IsIconic(window)) return;
     WINDOWPLACEMENT placement = {.length = sizeof placement};
@@ -4435,17 +4542,148 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         }
         return 0;
       }
+      if (message == WM_MOUSEMOVE) {
+        RECT area;
+        GetClientRect(window, &area);
+        struct control_layout lyt = control_layout(play, area);
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        bool hover = PtInRect(&lyt.panel, pt);
+        if (hover || play->controls_hover || play->controls_seek || play->controls_volume) {
+          play->controls_x = pt.x;
+          play->controls_y = pt.y;
+          play->controls_hover = hover;
+          repaint_controls(play);
+          TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, window, 0};
+          TrackMouseEvent(&track);
+          if (play->controls_volume) control_set_volume(play, lyt.volume, pt.x);
+        }
+      }
+      break;
+    case WM_MOUSELEAVE:
+      play->controls_hover = false;
+      play->video_click_pressed = false;
+      repaint_controls(play);
+      return 0;
+    case WM_TIMER:
+      if (w == VIDEO_CLICK_TIMER) {
+        if (play->video_click_pending) {
+          cancel_video_click(play);
+          control_toggle_play(play);
+        }
+        return 0;
+      }
       break;
     case WM_LBUTTONDOWN:
+      {
+        RECT area;
+        GetClientRect(window, &area);
+        struct control_layout lyt = control_layout(play, area);
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        cancel_video_click(play);
+        if ((!play->fullscreen || play->controls_hover) && PtInRect(&lyt.panel, pt)) {
+          if (PtInRect(&lyt.seek, pt)) {
+            struct control_timeline t = control_timeline(play);
+            if (t.end > t.first) {
+              SetCapture(window);
+              play->controls_seek = GetCapture() == window;
+            }
+          } else if (PtInRect(&lyt.toggle, pt)) {
+            control_toggle_play(play);
+          } else if (PtInRect(&lyt.previous, pt)) {
+            control_seek_chapter(play, lyt.seek, false);
+          } else if (PtInRect(&lyt.next, pt)) {
+            control_seek_chapter(play, lyt.seek, true);
+          } else if (PtInRect(&lyt.back, pt) || PtInRect(&lyt.ahead, pt)) {
+            seek_seconds(play, PtInRect(&lyt.ahead, pt));
+          } else if (PtInRect(&lyt.mute, pt)) {
+            play->muted = !play->muted;
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+            audio_output_set_volume(play->audio, play->preview, play->muted ? 0 : play->volume);
+#endif
+          } else if (PtInRect(&lyt.volume, pt)) {
+            control_set_volume(play, lyt.volume, pt.x);
+            SetCapture(window);
+            play->controls_volume = GetCapture() == window;
+          }
+          play->controls_x = pt.x;
+          play->controls_y = pt.y;
+          repaint_controls(play);
+          return 0;
+        }
+        if (PtInRect(&area, pt)) {
+          play->video_click_pressed = true;
+          play->video_click_origin = pt;
+          TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, window, 0};
+          TrackMouseEvent(&track);
+        }
+      }
+      if (play->fullscreen) reset_fullscreen_cursor(play);
+      break;
+    case WM_LBUTTONDBLCLK:
+      // Only a completed click on the video can become a fullscreen
+      // gesture. Double-clicking a control keeps it in the controls.
+      if (play->video_click_pending) {
+        RECT area;
+        GetClientRect(window, &area);
+        struct control_layout lyt = control_layout(play, area);
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (PtInRect(&area, pt) && ((play->fullscreen && !play->controls_hover) ||
+                                  !PtInRect(&lyt.panel, pt))) {
+          toggle_fullscreen(play);
+          return 0;
+        }
+      }
+      break;
     case WM_MBUTTONDOWN:
     case WM_RBUTTONDOWN:
     case WM_MOUSEWHEEL:
       if (play->fullscreen) reset_fullscreen_cursor(play);
       break;
     case WM_LBUTTONUP:
+      if (play->controls_seek || play->controls_volume) {
+        RECT area;
+        GetClientRect(window, &area);
+        struct control_layout lyt = control_layout(play, area);
+        int x = GET_X_LPARAM(l);
+        if (play->controls_seek) {
+          struct control_timeline t = control_timeline(play);
+          POINT pt = {x, GET_Y_LPARAM(l)};
+          struct control_marks marks = control_markers(play, t, lyt.seek, pt);
+          if (t.end > t.first)
+            control_seek(play, t, marks.hover_name[0] ? marks.hover_time : control_scrub_time(t, lyt.seek, x));
+        } else {
+          control_set_volume(play, lyt.volume, x);
+        }
+        play->controls_seek = play->controls_volume = false;
+        ReleaseCapture();
+        repaint_controls(play);
+        return 0;
+      }
+      if (play->video_click_pressed) {
+        play->video_click_pressed = false;
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        POINT threshold = caption_drag_threshold(window);
+        RECT area;
+        GetClientRect(window, &area);
+        struct control_layout lyt = control_layout(play, area);
+        if (PtInRect(&area, pt) && ((play->fullscreen && !play->controls_hover) ||
+                                  !PtInRect(&lyt.panel, pt)) &&
+            abs(pt.x - play->video_click_origin.x) < threshold.x &&
+            abs(pt.y - play->video_click_origin.y) < threshold.y) {
+          // Wait for Windows' second-button-down message before pausing.
+          play->video_click_pending = SetTimer(window, VIDEO_CLICK_TIMER, GetDoubleClickTime(), NULL) != 0;
+          if (!play->video_click_pending) control_toggle_play(play);
+        }
+        return 0;
+      }
+      if (play->caption_pressed) release_caption(play);
+      break;
     case WM_NCLBUTTONUP:
     case WM_CANCELMODE:
     case WM_CAPTURECHANGED:
+      cancel_video_click(play);
+      play->controls_seek = play->controls_volume = false;
+      // Fall through to the caption-click cleanup.
     case WM_NCLBUTTONDBLCLK:
       if (play->caption_pressed) release_caption(play);
       break;
@@ -4543,7 +4781,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
     }
     case WM_SIZE:
       ++play->timing.resize_messages;
-      publish_client_size(play, LOWORD(l), HIWORD(l));
+      publish_client_size(play, LOWORD(l),
+          (int)HIWORD(l) - (play->fullscreen ? 0 : control_height(play)));
       InvalidateRect(window, NULL, FALSE);
       return 0;
     case WM_PAINT:
@@ -4572,6 +4811,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       if (w == VK_RETURN) return 0;
       break;
     case WM_KEYDOWN:
+      cancel_video_click(play);
+      if ((w == VK_OEM_COMMA || w == VK_OEM_PERIOD || w == VK_DECIMAL) &&
+          (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (!(HIWORD(l) & KF_REPEAT)) seek_keyframe(play, w != VK_OEM_COMMA);
+        return 0;
+      }
       if (HIWORD(l) & KF_REPEAT) {
         if (play->step_key && play->step_key == w && !play->step_repeating) {
           play->step_repeating = true;
@@ -4622,7 +4867,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         case 'S': cycle_subtitles(play); break;
 #endif
         case VK_LEFT:
-        case VK_RIGHT: seek_keyframe(play, w == VK_RIGHT); break;
+        case VK_RIGHT: seek_seconds(play, w == VK_RIGHT); break;
         case VK_HOME:
         case VK_END: {
           if (!play->path[0]) break;
@@ -4650,10 +4895,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       }
       break;
     case WM_KILLFOCUS:
+      cancel_video_click(play);
       if (play->fullscreen) reset_fullscreen_cursor(play);
       release_step_key(play, false);
       break;
     case WM_DESTROY:
+      cancel_video_click(play);
       if (play->fullscreen_cursor_hidden) reset_fullscreen_cursor(play);
       poll_display_feedback(play);
       if (play->display_power_notification) {
@@ -4711,6 +4958,8 @@ int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
                     const wchar_t* trace_path, bool match_refresh, bool force_gdi, bool uncapped,
                     unsigned ahead, enum vp9_chapter_mode ordered_chapters) {
   struct playback play = {0};
+  play.volume = 100;
+  swprintf(play.control_status, sizeof play.control_status / sizeof *play.control_status, L"No media");
   LARGE_INTEGER frequency;
   if (!QueryPerformanceFrequency(&frequency) || !frequency.QuadPart ||
       !InitializeCriticalSectionEx(&play.mutex, 0, 0)) {
@@ -4883,6 +5132,7 @@ int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
   video_index_release(play.index);
   if (play.stop) CloseHandle(play.stop);
   if (play.font) DeleteObject(play.font);
+  if (play.status_font) DeleteObject(play.status_font);
   bool used_flip_model = vp9_renderer_is_d3d12(play.renderer);
   vp9_renderer_destroy(play.renderer);
   DeleteCriticalSection(&play.mutex);

@@ -641,6 +641,7 @@ static void destroy_preview(struct audio_preview* p) {
   if (out->control) CloseHandle(out->control);
   if (out->stop) CloseHandle(out->stop);
   if (out->speed) speed_ops->destroy(out->speed);
+  free(out->pcm_gain);
   release_audio_program(out);
   free(out->path);
   free(p);
@@ -662,6 +663,10 @@ struct audio_preview* audio_preview_open_program(const wchar_t* path, audio_deco
   struct audio_preview* p = calloc(1, sizeof *p);
   if (!p) return NULL;
   struct audio_output* out = &p->output;
+  if (speed_ops && speed_ops->create_gain) {
+    out->pcm_gain = speed_ops->create_gain();
+    if (!out->pcm_gain) { free(p); return NULL; }
+  }
   out->path = _wcsdup(path);
   out->decode = decode;
   out->track_id = id;

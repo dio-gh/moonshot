@@ -2,6 +2,7 @@
 #define MOONSHOT_VIEWER_AUDIO_SPEED_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Plays the viewer's 48 kHz PCM 1001/1000 faster on a 48 kHz endpoint, with
@@ -35,6 +36,9 @@ struct audio_speed_ops {
   // Set the trim in ppm of speed, clamped to +/- AUDIO_SPEED_MAX_TRIM_PPM.
   // Returns the applied value.
   int (*trim)(void* stage, int ppm);
+  void* (*create_gain)(void);
+  unsigned (*gain)(void* stage, uint8_t* bytes, size_t length, unsigned channels,
+                   unsigned current, unsigned target);
 };
 
 extern const struct audio_speed_ops audio_speed_wuffs;

@@ -149,6 +149,10 @@ void audio_route_destroy(struct audio_route* route) {
 }
 
 struct audio_output {
+  volatile LONG attenuation;
+  void* pcm_gain;
+  unsigned pcm_level;
+  bool pcm_level_set;
   wchar_t* path;
   audio_decode_pcm decode;
   uint64_t track_id;  // Copied before worker creation, immutable across loops.
@@ -630,11 +634,27 @@ static HRESULT submit_pcm(IAudioRenderClient* render, struct audio_output* audio
   BYTE* dest;
   HRESULT result = IAudioRenderClient_GetBuffer(render, count, &dest);
   if (FAILED(result)) return result;
+  unsigned target = 100 - (unsigned)load(&audio->attenuation);
+  if (audio->pcm_gain && !target && (!audio->pcm_level_set || !audio->pcm_level)) {
+    audio->pcm_level = 0;
+    audio->pcm_level_set = true;
+    return IAudioRenderClient_ReleaseBuffer(render, count, AUDCLNT_BUFFERFLAGS_SILENT);
+  }
   const struct endpoint_pcm* out = &audio->endpoint_pcm;
   bool ok = copy_endpoint_pcm(out, audio->channels, dest, samples, first);
   if (ok && first < count) {
-    dest += (size_t)first * out->channels * sizeof *samples;
-    ok = copy_endpoint_pcm(out, audio->channels, dest, tail, count - first);
+    BYTE* second = dest + (size_t)first * out->channels * sizeof *samples;
+    ok = copy_endpoint_pcm(out, audio->channels, second, tail, count - first);
+  }
+  if (ok && audio->pcm_gain) {
+    if (!audio->pcm_level_set) {
+      audio->pcm_level = target;
+      audio->pcm_level_set = true;
+    }
+    if (target != 100 || audio->pcm_level != 100) {
+      audio->pcm_level = speed_ops->gain(audio->pcm_gain, dest,
+          (size_t)count * out->channels * sizeof *samples, out->channels, audio->pcm_level, target);
+    }
   }
   result = IAudioRenderClient_ReleaseBuffer(render, count, ok ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
   return ok ? result : E_FAIL;
@@ -1069,6 +1089,10 @@ struct audio_output* audio_output_start_program(const wchar_t* path, audio_decod
   if (stream_rate != SAMPLE_RATE && stream_rate != AUDIO_OUTPUT_FRACTIONAL_RATE) return NULL;
   struct audio_output* audio = calloc(1, sizeof *audio);
   if (!audio) return NULL;
+  if (speed_ops && speed_ops->create_gain) {
+    audio->pcm_gain = speed_ops->create_gain();
+    if (!audio->pcm_gain) { free(audio); return NULL; }
+  }
   audio->path = _wcsdup(path);
   audio->decode = decode;
   audio->track_id = id;
@@ -1290,6 +1314,7 @@ void audio_output_destroy(struct audio_output* audio) {
   if (audio->timing) CloseHandle(audio->timing);
   if (audio->repeat) CloseHandle(audio->repeat);
   if (audio->speed) speed_ops->destroy(audio->speed);
+  free(audio->pcm_gain);
   release_audio_program(audio);
   free(audio->path);
   free(audio);
@@ -1306,6 +1331,13 @@ void audio_output_release(struct audio_output* audio) {
 }
 
 #include "audio-preview.inc"
+
+void audio_output_set_volume(struct audio_output* audio, struct audio_preview* preview,
+                             unsigned percent) {
+  LONG attenuation = percent > 100 ? 0 : (LONG)(100 - percent);
+  if (audio) InterlockedExchange(&audio->attenuation, attenuation);
+  if (preview) InterlockedExchange(&preview->output.attenuation, attenuation);
+}
 
 static void follow_default(struct audio_route* route, struct audio_output* out) {
   if (!out) return;
