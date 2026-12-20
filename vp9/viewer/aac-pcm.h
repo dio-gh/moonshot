@@ -371,7 +371,7 @@ static inline wuffs_base__status aac_pcm_drain(struct aac_pcm_decoder* d) {
 
 // Survey skipped LC units in the same decoder. Packet syntax and noise
 // generation belong to Wuffs. Only a history hit on this very open file,
-// worker, container, track and packet can omit the syntax pass.
+// container, track and packet can omit the syntax pass.
 static inline wuffs_base__status aac_pcm_advance(struct aac_pcm_decoder* d,
                                                  const uint8_t* src, size_t size,
                                                  uint64_t start_bit, uint64_t end_bit,

@@ -8,21 +8,14 @@
 // conversion and its presentation. The test is O(1) per picture: skip only
 // when the picture's display interval will have ended even if its conversion
 // takes the least time any of the last 16 took, on the presentation clock
-// the window thread last published. The test uses only the picture's own
-// deadline and the clock, no cost prediction, so no picture that could still
-// be shown on time is skipped.
+// the window thread last published. skip_model.py and prove_skip_model.py
+// study this baseline under cost assumptions. A historical minimum is
+// an estimate and may exceed the next conversion's actual cost.
 //
-// Skipping helps only when decoding alone outruns the frame rate: then the
-// skipped conversions let the decoder reach the clock and show pictures on
-// time again. When it cannot (the mean of the last 8 decode times is at least
-// the picture's duration), skipping would only freeze the picture, so
-// late pictures are shown as before. A heavy stretch thus never causes skips
-// that cannot pay off, and skipping resumes as soon as decoding is fast again.
-//
-// This is the "baseline" policy of skip_model.py, whose properties
-// prove_skip_model.py checks with z3: no picture that could be on time is
-// skipped, never fewer pictures on time than showing everything, bounded
-// lateness while skipping pays, and no rut after a heavy stretch.
+// The throughput gate permits skips only while the last eight decode
+// times average less than the picture duration. A lagging decoder may
+// otherwise keep omitting all movement. The large-AV1 exception below
+// can retain an already-late picture during an extended recovery.
 
 #include "video-skip-rule.h"
 
@@ -40,19 +33,123 @@ static void record_cost_locked(struct playback* play, struct decode_job* job, ui
   job->restart_pending = false;
 }
 
-static bool skip_late_picture_locked(struct playback* play, struct decode_job* job, uint64_t index,
-                                     int64_t entered) {
-  if (!play->skip_clock_valid || !play->index) return false;
-  double now = (double)entered / play->counter_frequency;
-  // A clock older than a few refreshes may belong to a pause or a seek.
-  if (now - play->skip_clock_at > 0.1) return false;
-  int64_t pts, end;
-  if (!video_index_frame_interval(play->index, index, &pts, &end)) return false;
-  if (!video_skip_rule(job->decode_recent, job->decode_count, job->convert_recent, job->convert_count,
-                       (double)play->skip_clock_media_ns, play->skip_clock_at, play->skip_clock_speed,
-                       now, pts, end)) {
+#ifdef VIEWER_HAS_AV1
+// A burst of hidden pictures can leave a fast decoder just behind the
+// clock. Dropping every conversion then holds the old picture even as
+// the decoder gains ground. Only veto an existing skip. The decoder
+// still processes every dependency and the audio clock never waits.
+static bool keep_late_av1_locked(struct playback* play, struct decode_job* job,
+                                 const struct vp9_play_frame* frame, double now,
+                                 int64_t pts, int64_t end, bool skip) {
+  struct av1_recovery* r = &job->recovery;
+  double speed = play->skip_clock_speed;
+  if (r->serial != play->seek_serial || r->speed != speed) {
+    *r = (struct av1_recovery){.serial = play->seek_serial, .speed = speed};
+  }
+  if (!skip) {
+    r->omitted = 0;
+    r->first_at = 0;
+  }
+  if (!skip && !r->best_at) return false;
+  if (!video_av1_bursts(frame, play->ahead, job->reverse) ||
+      !job->convert_count || speed <= 0 || end <= pts) {
+    r->omitted = 0;
+    r->first_at = 0;
     return false;
   }
+
+  double ns = 1e9 * speed;
+  double period = (double)end - (double)pts;
+  unsigned count = min(job->convert_count, 16u);
+  double fast = job->convert_recent[0], slow = fast;
+  for (unsigned i = 1; i < count; ++i) {
+    fast = min(fast, job->convert_recent[i]);
+    slow = max(slow, job->convert_recent[i]);
+  }
+  if (!skip) {
+    // Refill only when the producer is back ahead of the picture's start.
+    // A gate closure on a heavy picture is not evidence of recovery.
+    if (play->skip_clock_media_ns + (now + fast - play->skip_clock_at) * ns <= pts)
+      *r = (struct av1_recovery){0};
+    return false;
+  }
+  if (period > 25000000 || slow <= 0) {
+    r->omitted = 0;
+    r->first_at = 0;
+    return false;
+  }
+  if (!r->first_at) {
+    r->first_at = now;
+    r->first_pts = pts;
+  }
+  if (r->omitted < 2) {
+    ++r->omitted;
+    return false;
+  }
+  if (play->ready || play->replay) return false;
+  // Wait four picture periods and limit the estimated work to 1/32
+  // of this gap. Spend at most half the progress during the skip run.
+  double elapsed = (now - r->first_at) * ns;
+  double cost = slow * ns;
+  if (elapsed < 4 * period || elapsed < 32 * cost ||
+      (double)pts - r->first_pts - elapsed < 2 * cost) return false;
+
+  // Keep the best arrival relative to PTS, including prior conversions
+  // and all intervening stalls. A new burst cannot erase accumulated lag.
+  // Allow another half-picture of work for bursts that cannot improve
+  // that mark. A second shock can make it unreachable for seconds. After
+  // 64 periods of continuous omissions, earn at most 1/256 of that gap
+  // towards a conversion. Charge actual cost at the next callback so an
+  // unexpectedly expensive conversion leaves debt.
+  if (!r->best_at || (double)pts - r->best_pts - (now - r->best_at) * ns >= cost) {
+    r->best_at = now;
+    r->best_pts = pts;
+  } else {
+    double reserve = 0.5 * period;
+    if (r->spent_ns + cost > reserve) {
+      double earned = elapsed / 256;
+      if (elapsed < 64 * period || earned < cost ||
+          r->spent_ns + cost > reserve + earned) return false;
+      r->spent_ns = max(0.0, reserve - cost);
+    }
+    r->charge = true;
+  }
+  r->omitted = 0;
+  // Preserve the last rescue's entry time so the next progress test
+  // includes that conversion and the following picture's entire decode.
+  r->first_at = now;
+  r->first_pts = pts;
+  return true;
+}
+#endif
+
+static bool skip_late_picture_locked(struct playback* play, struct decode_job* job,
+                                     const struct vp9_play_frame* frame, int64_t entered) {
+  double now = (double)entered / play->counter_frequency;
+  uint64_t index = frame->index;
+#ifdef VIEWER_HAS_AV1
+  if (job->recovery.charge) {
+    job->recovery.spent_ns += job->convert_recent[(job->convert_count - 1) % 16] *
+                              1e9 * job->recovery.speed;
+    job->recovery.charge = false;
+  }
+#endif
+  int64_t pts, end;
+  if (!play->skip_clock_valid || !play->index || now - play->skip_clock_at > 0.1 ||
+      !video_index_frame_interval(play->index, index, &pts, &end)) {
+#ifdef VIEWER_HAS_AV1
+    job->recovery.omitted = 0;
+    job->recovery.first_at = 0;
+#endif
+    return false;
+  }
+  bool skip = video_skip_rule(job->decode_recent, job->decode_count, job->convert_recent,
+                              job->convert_count, (double)play->skip_clock_media_ns,
+                              play->skip_clock_at, play->skip_clock_speed, now, pts, end);
+#ifdef VIEWER_HAS_AV1
+  if (keep_late_av1_locked(play, job, frame, now, pts, end, skip)) return false;
+#endif
+  if (!skip) return false;
   ++play->skipped_pictures;
   ++play->decoded_frames;
   record_cost_locked(play, job, index, entered, -1);
@@ -74,11 +171,14 @@ static bool skip_nonref_picture(void* context, uint64_t index) {
   bool skip = false;
   int64_t pts, end;
   double now = (double)entered.QuadPart / play->counter_frequency;
-  if (play->skip_clock_valid && play->index && now - play->skip_clock_at <= 0.1 &&
+  if (decode_current(job) && play->skip_clock_valid && play->index && now - play->skip_clock_at <= 0.1 &&
       video_index_frame_interval(play->index, index, &pts, &end) && end > pts) {
     skip = video_skip_nonref_rule(job->convert_recent, job->convert_count,
                                   (double)play->skip_clock_media_ns, play->skip_clock_at,
                                   play->skip_clock_speed, now, end);
+    // The skipped callback arrives in display order, possibly after
+    // another seek. Record the omission when it becomes irreversible.
+    if (skip) play->last_skipped_index = max(play->last_skipped_index, index);
   }
   LeaveCriticalSection(&play->mutex);
   return skip;

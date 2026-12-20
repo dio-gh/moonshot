@@ -15,6 +15,7 @@
 #include "wuffs-mp4.c"
 
 #include "mp4_index.h"
+#include "mp4_time.h"
 #include "../avc/avc_nal.h"
 
 #include <inttypes.h>
@@ -2594,6 +2595,22 @@ mp4_cursor_next(mp4_cursor* cursor, mp4_sample* sample) {
   return result;
 }
 
+int
+mp4_cursor_visit_remaining(const mp4_cursor* cursor,
+                           bool (*visit)(void*, const mp4_sample*), void* context) {
+  if (!cursor || !visit) return -1;
+  // Only the readers and positions advance. Slices into the movie and
+  // the optional expanded edit list are immutable and stay with the
+  // original cursor. This local copy never owns or frees their storage.
+  mp4_cursor scan = *cursor;
+  mp4_sample sample;
+  int status;
+  while ((status = mp4_cursor_next(&scan, &sample)) > 0) {
+    if (!visit(context, &sample)) return 1;
+  }
+  return status;
+}
+
 bool
 mp4_index_read(const mp4_index* index, uint64_t offset, void* dst, size_t size) {
   if (offset > index->file_size || size > index->file_size - offset) {
@@ -2604,6 +2621,144 @@ mp4_index_read(const mp4_index* index, uint64_t offset, void* dst, size_t size) 
   }
   return dst && !file_seek(index->file, (int64_t)offset, SEEK_SET) &&
          fread(dst, 1, size, index->file) == size;
+}
+
+// ---- Optional chapter metadata, read once by the track survey.
+
+static void
+chapter_name(struct mp4_chapter_mark* dst, wuffs_mp4__chapter_reader* reader,
+             const uint8_t* src, size_t size) {
+  uint64_t offset = wuffs_mp4__chapter_reader__name_offset(reader);
+  uint64_t length = wuffs_mp4__chapter_reader__name_size(reader);
+  dst->name_length = 0;
+  if (length <= sizeof dst->name && offset <= size && length <= size - offset) {
+    dst->name_length = (size_t)length;
+    memcpy(dst->name, src + offset, (size_t)length);
+  }
+}
+
+static size_t
+chapter_list(movie* m, wuffs_mp4__chapter_reader* reader,
+             struct mp4_chapter_mark* marks, size_t capacity) {
+  span udta, list;
+  if (!find_box(m, (span){0, m->metadata_size}, TAG('u','d','t','a'), &udta) || !udta.start ||
+      !find_box(m, udta, TAG('c','h','p','l'), &list) || !list.start) return 0;
+  wuffs_base__slice_u8 src = payload_slice(m->data, list);
+  if (wuffs_mp4__chapter_reader__start(reader, src).repr) return 0;
+  uint32_t count = wuffs_mp4__chapter_reader__count(reader);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (wuffs_mp4__chapter_reader__next(reader, src).repr) return 0;
+    if (i < capacity) {
+      marks[i].time_ns = wuffs_mp4__chapter_reader__time_ns(reader);
+      chapter_name(&marks[i], reader, src.ptr, src.len);
+    }
+  }
+  return count < capacity ? count : capacity;
+}
+
+// QuickTime Chapter Lists. A text track is only eligible if explicitly
+// referenced by an enabled track. Resolve the first reference by track ID
+// in this movie, regardless of the order of its track boxes.
+static bool
+chapter_track(movie* m, wuffs_mp4__chapter_reader* reader, span* result) {
+  span moov = {0, m->metadata_size}, boxes = moov;
+  uint32_t id = 0;
+  while (more_boxes(boxes) && !id) {
+    box b;
+    if (!next_box(m, &boxes, &b)) return false;
+    if (b.type != TAG('t','r','a','k')) continue;
+    span tref, chap, tkhd;
+    if (find_box(m, b.payload, TAG('t','r','e','f'), &tref) && tref.start &&
+        find_box(m, tref, TAG('c','h','a','p'), &chap) && chap.start &&
+        find_box(m, b.payload, TAG('t','k','h','d'), &tkhd) && tkhd.start) {
+      id = wuffs_mp4__chapter_reader__reference(reader, payload_slice(m->data, tkhd),
+                                                payload_slice(m->data, chap));
+    }
+  }
+  if (!id) return false;
+  *result = (span){0};
+  while (more_boxes(moov)) {
+    box b;
+    if (!next_box(m, &moov, &b)) return false;
+    if (b.type != TAG('t','r','a','k')) continue;
+    span tkhd;
+    uint32_t target, handler;
+    if (!find_box(m, b.payload, TAG('t','k','h','d'), &tkhd) ||
+        !clock_box(m, tkhd, &target, NULL) || target != id) continue;
+    if (result->start || !track_handler(m, b.payload, &handler) ||
+        (handler != TAG('t','e','x','t') && handler != TAG('s','b','t','l') &&
+         handler != TAG('s','u','b','t'))) return false;
+    *result = b.payload;
+  }
+  return result->start != 0;
+}
+
+static size_t
+chapter_samples(movie* m, track* text, wuffs_mp4__chapter_reader* reader,
+                struct mp4_chapter_mark* marks, size_t capacity, bool (*live)(void*), void* context) {
+  // Only the ordinary local sample table and rate-one edit are supported.
+  // Never send the text track through a video/audio decoder or use it to
+  // discover another file. Reject incomplete timing rather than invent it.
+  mp4_cursor c = {.m = m, .t = text};
+  if ((text->codec != TAG('t','e','x','t') && text->codec != TAG('t','x','3','g')) ||
+      text->num_entries != 1 || !text->edits_simple || !cursor_init(&c) ||
+      c.count > 4096 || c.stts_total != c.count ||
+      (text->ctts.start && c.ctts_total != c.count)) return 0;
+  size_t count = 0;
+  int64_t edit_end = INT64_MAX;
+  if (text->edit_start >= 0 &&
+      (text->edit_duration > INT64_MAX ||
+       !mp4_time_ns((int64_t)text->edit_duration, m->timescale, -1,
+                    text->edit_delay, m->timescale, &edit_end))) return 0;
+  while (count < capacity) {
+    if (live && !live(context)) return 0;
+    mp4_sample sample;
+    bool keep;
+    int step = table_next(&c, &sample, &keep);
+    if (!step) return c.sample_no == c.count ? count : 0;
+    if (step < 0 || !keep || sample.description != 1) return 0;
+    if (text->edit_start >= 0 && sample.pts < text->edit_start) {
+      if (sample.pts <= text->edit_start - (int64_t)sample.duration) continue;
+      sample.pts = text->edit_start;
+    }
+    int64_t ns;
+    if (!mp4_time_ns(sample.pts, text->scale, text->edit_start, text->edit_delay,
+                     m->timescale, &ns)) return 0;
+    if (ns < 0 || ns >= edit_end) continue;
+    // Sample modifiers can be large. Read only the prefix needed to bound
+    // the title, even when the caller supplied a long movie.
+    uint8_t bytes[2 + sizeof marks->name];
+    size_t n = sample.size < sizeof bytes ? sample.size : sizeof bytes;
+    if (!mp4_index_read(m, sample.offset, bytes, n) ||
+        wuffs_mp4__chapter_reader__text(reader, wuffs_base__make_slice_u8(bytes, n),
+                                         sample.size).repr) return 0;
+    marks[count].time_ns = (uint64_t)ns;
+    chapter_name(&marks[count], reader, bytes, n);
+    ++count;
+  }
+  return count;
+}
+
+size_t
+mp4_index_chapters(mp4_index* m, struct mp4_chapter_mark* marks, size_t capacity,
+                   bool (*live)(void*), void* context) {
+  wuffs_mp4__chapter_reader reader;
+  if (!m || m->item || !marks || !capacity || (live && !live(context)) ||
+      wuffs_mp4__chapter_reader__initialize(&reader, sizeof reader, WUFFS_VERSION, 0).repr) return 0;
+  // Prefer the in-memory list when both are present. This avoids seeking
+  // into media data on ordinary MP4 opens.
+  size_t count = chapter_list(m, &reader, marks, capacity);
+  if (count) return count;
+  span trak;
+  if (!chapter_track(m, &reader, &trak)) return 0;
+  track text = {.edit_start = -1, .edits_simple = true};
+  const char* saved = m->refusal;
+  if (read_track(m, trak, &text)) {
+    count = chapter_samples(m, &text, &reader, marks, capacity, live, context);
+  }
+  m->refusal = saved;
+  free(text.entries);
+  return count;
 }
 
 // ---- AVC NAL framing (../avc/avc_nal.h) with the Wuffs NAL framer.

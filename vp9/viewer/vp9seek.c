@@ -80,6 +80,7 @@ static WORD* append_control(WORD* dest, short x, short y, short w, short h,
 
 struct seek_dialog {
   uint64_t current_frame;
+  int64_t audio_elapsed_ns;
   struct vp9_seek_position result;
 };
 
@@ -90,7 +91,11 @@ static INT_PTR CALLBACK seek_dialog_proc(HWND dialog, UINT message, WPARAM w, LP
     SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)seek);
     // UINT64_MAX: the frame number is unknown (no index yet).
     wchar_t current[40] = L"";
-    if (seek->current_frame != UINT64_MAX) {
+    if (seek->audio_elapsed_ns >= 0) {
+      uint64_t ms = (uint64_t)seek->audio_elapsed_ns / 1000000;
+      swprintf(current, sizeof current / sizeof *current, L"%llu:%02u.%03u",
+          (unsigned long long)(ms / 60000), (unsigned)(ms / 1000 % 60), (unsigned)(ms % 1000));
+    } else if (seek->current_frame != UINT64_MAX) {
       swprintf(current, sizeof current / sizeof *current, L"#%llu",
           (unsigned long long)(seek->current_frame + 1));
     }
@@ -109,8 +114,10 @@ static INT_PTR CALLBACK seek_dialog_proc(HWND dialog, UINT message, WPARAM w, LP
     struct seek_dialog* seek = (struct seek_dialog*)GetWindowLongPtrW(dialog, DWLP_USER);
     wchar_t input[64];
     if (!GetDlgItemTextW(dialog, SEEK_INPUT, input, 64) ||
-        !vp9_parse_seek_position(input, &seek->result)) {
-      SetDlgItemTextW(dialog, SEEK_HINT, L"Enter a time such as 1:02.500 or a frame such as #120.");
+        !vp9_parse_seek_position(input, &seek->result) ||
+        (seek->audio_elapsed_ns >= 0 && seek->result.by_frame)) {
+      SetDlgItemTextW(dialog, SEEK_HINT, seek->audio_elapsed_ns >= 0 ? L"Enter a time such as 1:02.500." :
+                      L"Enter a time such as 1:02.500 or a frame such as #120.");
       SetFocus(GetDlgItem(dialog, SEEK_INPUT));
       return TRUE;
     }
@@ -124,7 +131,7 @@ static INT_PTR CALLBACK seek_dialog_proc(HWND dialog, UINT message, WPARAM w, LP
   return FALSE;
 }
 
-bool vp9_choose_seek_position(HWND owner, uint64_t current_frame,
+bool vp9_choose_seek_position(HWND owner, uint64_t current_frame, int64_t audio_elapsed_ns,
                              struct vp9_seek_position* position) {
   union {
     DWORD aligned;
@@ -140,6 +147,7 @@ bool vp9_choose_seek_position(HWND owner, uint64_t current_frame,
   *next++ = 9;
   next = append_text(next, L"Segoe UI");
   next = append_control(next, 8, 8, 199, 13, SEEK_HINT, 0x82, SS_LEFT,
+                        audio_elapsed_ns >= 0 ? L"Enter a time such as 1:02.500." :
                         L"Enter a time such as 1:02.500 or a frame such as #120.");
   next = append_control(next, 8, 24, 199, 14, SEEK_INPUT, 0x81,
                         WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, L"");
@@ -147,7 +155,7 @@ bool vp9_choose_seek_position(HWND owner, uint64_t current_frame,
                         WS_TABSTOP | BS_DEFPUSHBUTTON, L"Go");
   append_control(next, 159, 49, 48, 14, IDCANCEL, 0x80,
                  WS_TABSTOP | BS_PUSHBUTTON, L"Cancel");
-  struct seek_dialog state = {current_frame, {0}};
+  struct seek_dialog state = {current_frame, audio_elapsed_ns, {0}};
   if (DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner, seek_dialog_proc,
                               (LPARAM)&state) != IDOK) return false;
   *position = state.result;

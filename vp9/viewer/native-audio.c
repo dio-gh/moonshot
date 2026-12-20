@@ -1,4 +1,7 @@
 #include "audio-output.h"
+#ifdef WUFFS_VIEWER_AVC
+#include "media-prefix.h"
+#endif
 #include "../../opus/native_opus.h"
 #include "../../opus/opus_pcm_timeline.h"
 #include "../../opus/opus_speaker_layout.h"
@@ -105,6 +108,22 @@ static bool keep_reading(void* context) {
   return !audio->keep_going || audio->keep_going(audio->context);
 }
 
+// Explicit IDs belong to a container. On auto-selection the Wuffs EBML
+// prefix already rules out all standalone audio formats. In particular,
+// avoid allocating and reading the Ogg and raw AAC windows on every seek.
+static bool probe_standalone(FILE* source, uint64_t id) {
+  if (id) return false;
+#ifdef WUFFS_VIEWER_AVC
+  if (source && !ftell(source)) {
+    bool ebml = viewer_read_ebml_prefix(source);
+    if (!fseek(source, 0, SEEK_SET) && ebml) return false;
+  }
+#else
+  (void)source;
+#endif
+  return true;
+}
+
 #ifdef WUFFS_VIEWER_MKV_AUDIO
 // A caller-selected track cannot fall back to the first Opus track when
 // the file has changed or the requested track is no longer available.
@@ -119,11 +138,18 @@ static bool matroska_adapter(FILE* source, uint64_t id, uint64_t* opus_track) {
 #endif
 
 static enum audio_decode_result play_opus_track(
-    FILE* source, uint64_t opus_track, audio_emit_pcm emit, audio_continue keep_going,
+    FILE* source, uint64_t opus_track, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
   struct native_audio audio = {.emit = emit, .keep_going = keep_going, .context = context};
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  enum opus_play_result result = native_opus_decode_webm_seek(
+      source, opus_track, start_ns, aac_history_opus(source), emit_pcm, keep_reading,
+      &audio, &audio.family, detail);
+#else
+  (void)start_ns;
   enum opus_play_result result = native_opus_decode_webm_track(
       source, opus_track, emit_pcm, keep_reading, &audio, &audio.family, detail);
+#endif
   free(audio.ordered);
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   aac_pcm_output_close(&audio.out);
@@ -161,38 +187,38 @@ enum audio_decode_result vp9_play_native_track_from(
     return mp4_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
   }
 #endif
+#ifdef WUFFS_VIEWER_AVC
+  // Only video is currently supported in program streams. Falling
+  // through to WebM would turn "no audio" into an EBML parse error.
+  if (avc_play_program_source(source)) return AUDIO_DECODE_NO_TRACK;
+#endif
+  if (probe_standalone(source, id)) {
 #ifdef WUFFS_VIEWER_FLAC_AUDIO
-  if (!id && flac_audio_detect(source)) {
-    return flac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-  }
+    if (flac_audio_detect(source))
+      return flac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
 #endif
 #ifdef WUFFS_VIEWER_MP3_AUDIO
-  if (!id && mp3_audio_detect(source)) {
-    return mp3_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-  }
+    if (mp3_audio_detect(source))
+      return mp3_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
 #endif
 #ifdef WUFFS_VIEWER_OGG_AUDIO
-  if (!id && ogg_audio_detect(source)) {
-    return ogg_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-  }
+    if (ogg_audio_detect(source))
+      return ogg_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
 #endif
 #ifdef WUFFS_VIEWER_AAC_AUDIO
-  if (!id && aac_audio_detect(source)) {
-    return aac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-  }
+    if (aac_audio_detect(source))
+      return aac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
 #endif
+  }
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   if (matroska_adapter(source, id, &opus_track)) {
     return mkv_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
   }
 #endif
-#if !defined(WUFFS_VIEWER_MP4_AUDIO) && !defined(WUFFS_VIEWER_MKV_AUDIO)
-  (void)start_ns;
-#endif
-  // Opus restores from the file start to preserve prediction and PLC state.
+  // Restore exact prediction and PLC history or replay from the file start.
   if (id && !opus_track) return AUDIO_DECODE_NO_TRACK;
-  return play_opus_track(source, opus_track, emit, keep_going, context, detail);
+  return play_opus_track(source, opus_track, start_ns, emit, keep_going, context, detail);
 }
 
 struct audio_extent {
@@ -248,18 +274,23 @@ bool vp9_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going,
     return mp4_scan_native_track(source, id, keep_going, context, first, end);
   }
 #endif
+#ifdef WUFFS_VIEWER_AVC
+  if (avc_play_program_source(source)) return false;
+#endif
+  if (probe_standalone(source, id)) {
 #ifdef WUFFS_VIEWER_FLAC_AUDIO
-  if (!id && flac_audio_detect(source)) return flac_scan_native_audio(source, keep_going, context, first, end);
+    if (flac_audio_detect(source)) return flac_scan_native_audio(source, keep_going, context, first, end);
 #endif
 #ifdef WUFFS_VIEWER_MP3_AUDIO
-  if (!id && mp3_audio_detect(source)) return mp3_scan_native_audio(source, keep_going, context, first, end);
+    if (mp3_audio_detect(source)) return mp3_scan_native_audio(source, keep_going, context, first, end);
 #endif
 #ifdef WUFFS_VIEWER_OGG_AUDIO
-  if (!id && ogg_audio_detect(source)) return ogg_scan_native_audio(source, keep_going, context, first, end);
+    if (ogg_audio_detect(source)) return ogg_scan_native_audio(source, keep_going, context, first, end);
 #endif
 #ifdef WUFFS_VIEWER_AAC_AUDIO
-  if (!id && aac_audio_detect(source)) return aac_scan_native_audio(source, keep_going, context, first, end);
+    if (aac_audio_detect(source)) return aac_scan_native_audio(source, keep_going, context, first, end);
 #endif
+  }
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   if (matroska_adapter(source, id, &opus_track)) {
@@ -268,9 +299,14 @@ bool vp9_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going,
 #endif
   if (id && !opus_track) return false;
   struct audio_extent scan = {.keep_going = keep_going, .context = context};
-  if (opus_webm_read_track(source, 0, opus_track, &scan, extent_track, extent_packet,
-                           extent_continue) ||
-      !scan.have_samples) return false;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  const char* error = native_opus_history_scan(source, opus_track, aac_history_opus(source),
+                                               &scan, extent_track, extent_packet, extent_continue);
+#else
+  const char* error = opus_webm_read_track(source, 0, opus_track, &scan, extent_track,
+                                           extent_packet, extent_continue);
+#endif
+  if (error || !scan.have_samples) return false;
   *first = scan.first;
   *end = scan.end;
   return true;

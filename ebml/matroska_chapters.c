@@ -5,6 +5,36 @@
 
 #include "wuffs-ebml.c"
 
+static bool display_mark(const struct matroska_chapter_data* data,
+                         wuffs_ebml__chapter_decoder* decoder, uint32_t i,
+                         struct matroska_chapter_mark* mark) {
+  if (!wuffs_ebml__chapter_decoder__marker_visible(decoder, i)) return false;
+  *mark = (struct matroska_chapter_mark){
+    .uid = wuffs_ebml__chapter_decoder__marker_uid(decoder, i),
+    .time_ns = wuffs_ebml__chapter_decoder__marker_start(decoder, i),
+    .visible = true,
+  };
+  uint64_t begin = wuffs_ebml__chapter_decoder__display_begin(decoder, i);
+  uint64_t end = wuffs_ebml__chapter_decoder__display_end(decoder, i);
+  if (begin < end && end <= data->size) {
+    wuffs_ebml__chapter_display* display = wuffs_ebml__chapter_display__alloc();
+    if (display) {
+      wuffs_base__io_buffer io = wuffs_base__make_io_buffer(
+          wuffs_base__make_slice_u8(data->bytes, data->size),
+          wuffs_base__make_io_buffer_meta((size_t)end, (size_t)begin, 0, true));
+      wuffs_base__status status = wuffs_ebml__chapter_display__decode(display, &io, end);
+      uint64_t position = wuffs_ebml__chapter_display__name_begin(display);
+      uint64_t length = wuffs_ebml__chapter_display__length(display);
+      if (!status.repr && position >= begin && position <= end && length <= end - position) {
+        mark->name = data->bytes + position;
+        mark->name_length = (size_t)length;
+      }
+      free(display);
+    }
+  }
+  return true;
+}
+
 size_t matroska_chapter_marks(const struct matroska_chapter_data* data, uint64_t edition,
                               struct matroska_chapter_mark* marks, size_t capacity) {
   if (!data || !data->bytes || !data->size || !marks || !capacity) return 0;
@@ -15,32 +45,10 @@ size_t matroska_chapter_marks(const struct matroska_chapter_data* data, uint64_t
       bytes, wuffs_base__make_io_buffer_meta(data->size, 0, 0, true));
   wuffs_base__status status = wuffs_ebml__chapter_decoder__decode(decoder, &io, data->size, edition);
   size_t count = 0;
-  if (!status.repr) {
+  if (!status.repr && !wuffs_ebml__chapter_decoder__ordered(decoder)) {
     uint32_t n = wuffs_ebml__chapter_decoder__marker_count(decoder);
     for (uint32_t i = 0; i < n && count < capacity; ++i) {
-      struct matroska_chapter_mark mark = {
-        .uid = wuffs_ebml__chapter_decoder__marker_uid(decoder, i),
-        .time_ns = wuffs_ebml__chapter_decoder__marker_start(decoder, i),
-        .visible = wuffs_ebml__chapter_decoder__marker_visible(decoder, i) != 0,
-      };
-      uint64_t begin = wuffs_ebml__chapter_decoder__display_begin(decoder, i);
-      uint64_t end = wuffs_ebml__chapter_decoder__display_end(decoder, i);
-      if (mark.visible && begin < end && end <= data->size) {
-        wuffs_ebml__chapter_display* display = wuffs_ebml__chapter_display__alloc();
-        if (display) {
-          io.meta.ri = (size_t)begin;
-          io.meta.wi = (size_t)end;
-          status = wuffs_ebml__chapter_display__decode(display, &io, end);
-          uint64_t position = wuffs_ebml__chapter_display__name_begin(display);
-          uint64_t length = wuffs_ebml__chapter_display__length(display);
-          if (!status.repr && position >= begin && position <= end && length <= end - position) {
-            mark.name = data->bytes + position;
-            mark.name_length = (size_t)length;
-          }
-          free(display);
-        }
-      }
-      marks[count++] = mark;
+      if (display_mark(data, decoder, i, &marks[count])) ++count;
     }
   }
   free(decoder);
@@ -198,6 +206,9 @@ static const char* expand(struct expansion* work, size_t depth, size_t source,
     }
     uint64_t uid = wuffs_ebml__chapter_decoder__leaf_uid(decoder, i);
     uint64_t linked = wuffs_ebml__chapter_decoder__leaf_edition(decoder, i);
+    struct matroska_program* program = work->program;
+    int64_t begin = program->duration_ns;
+    size_t before = program->mark_count;
     if (linked) {
       // Playback replaces the entire atom. Its local start/end are not an
       // additional cut to apply to the referenced edition (section 17.2.2).
@@ -208,6 +219,22 @@ static const char* expand(struct expansion* work, size_t depth, size_t source,
                      wuffs_ebml__chapter_decoder__leaf_end(decoder, i));
     }
     if (error) break;
+    // Expanded editions provide their own leaf names. For an ordinary
+    // segment link or a plain target edition, preserve the referring
+    // chapter's display. Presentation time always belongs to this visit.
+    if (program->mark_count == before && before < sizeof program->marks / sizeof *program->marks) {
+      struct matroska_chapter_mark mark;
+      uint32_t atom = wuffs_ebml__chapter_decoder__leaf_marker(decoder, i);
+      if (display_mark(&input->data, decoder, atom, &mark)) {
+        struct matroska_program_mark* dest = &program->marks[program->mark_count++];
+        dest->uid = uid;
+        dest->time_ns = (uint64_t)begin;
+        if (mark.name_length && mark.name_length <= sizeof dest->name) {
+          dest->name_length = mark.name_length;
+          memcpy(dest->name, mark.name, mark.name_length);
+        }
+      }
+    }
   }
 done:
   free(decoder);

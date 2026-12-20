@@ -117,11 +117,13 @@ pub func chapter_decoder.marker_visible(index: base.u32) base.u32 {
     var f : base.u32
     i = this.marker(index: args.index)
     f = this.atoms[i].flags
-    if (f & CH_START) == 0 {
+    // RFC 9559 §20.2.5. A hidden parent can contain visible children.
+    // Only the legacy disabled state is inherited.
+    if (f & (CH_START | CH_HIDDEN)) <> CH_START {
         return 0
     }
     while i <> 0 {
-        if (this.atoms[i].flags & (CH_HIDDEN | CH_DISABLED)) <> 0 {
+        if (this.atoms[i].flags & CH_DISABLED) <> 0 {
             return 0
         }
         i = this.atoms[i].parent
@@ -159,6 +161,15 @@ pri func chapter_decoder.leaf(index: base.u32) base.u32[..= 4096] {
 
 pub func chapter_decoder.leaf_uid(index: base.u32) base.u64 {
     return this.atoms[this.leaf(index: args.index)].uid
+}
+
+// Map a playable leaf to its display metadata without an ambiguous UID
+// lookup across different source segments or editions.
+pub func chapter_decoder.leaf_marker(index: base.u32) base.u32 {
+    if args.index >= this.count {
+        return 0xFFFF_FFFF
+    }
+    return this.leaf(index: args.index) ~sat- (this.first ~sat+ 1)
 }
 
 pub func chapter_decoder.leaf_start(index: base.u32) base.u64 {
@@ -259,7 +270,6 @@ pub func chapter_decoder.decode?(src: base.io_reader, limit: base.u64, uid: base
     var preferred : base.bool
     var ordered : base.bool
     var status : base.status
-    var hidden : base.u8
 
     if args.limit < args.src.position() {
         return base."#bad argument"
@@ -381,9 +391,9 @@ pub func chapter_decoder.decode?(src: base.io_reader, limit: base.u64, uid: base
                 args.src.skip?(n: size)
                 continue
             }
-            if (id == 0x98) and (size == 1) {
-                hidden = args.src.read_u8?()
-                if hidden <> 0 {
+            if (id == 0x98) and (size <= 8) {
+                this.number.read_uint?(src: args.src, size: size)
+                if this.number.value() <> 0 {
                     this.atoms[current].flags |= CH_HIDDEN
                 }
                 continue

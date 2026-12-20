@@ -8,10 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <d3d12.h>
+#include <d3d11.h>
 #include <dxgi1_6.h>
+#include <dcomp.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <wrl/client.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,10 +39,27 @@ static void reserve_canvas(UINT* width, UINT* height, UINT old_width, UINT old_h
 class flip_presenter {
  public:
   ~flip_presenter();
-  bool prepare_device();
-  bool bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving);
+  bool prepare_device(bool with_strip);
+  bool bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving,
+                   const RECT* picture, bool hdr_source);
   bool detach_window();
-  HRESULT set_moving(bool moving) { return swap_chain_->SetMaximumFrameLatency(moving ? 2 : 1); }
+  bool composed() const { return visual_ != nullptr; }
+  bool composition_valid() const {
+#ifdef VP9_RENDER_TEST
+    if (simulate_composition_loss) return false;
+#endif
+    BOOL valid = FALSE;
+    return !composition_lost_ && SUCCEEDED(composition_->CheckDeviceState(&valid)) && valid;
+  }
+  bool place(RECT box, RECT strip = {}, HWND restore = nullptr,
+             const BYTE* pixels = nullptr, UINT stride = 0);
+  int64_t present_qpc() const { return present_return_.QuadPart; }
+  bool has_strip() const { return strip_ != nullptr; }
+  void paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride);
+  HRESULT set_moving(bool moving) {
+    return swap_chain_->SetMaximumFrameLatency(moving && !composed() ? 2 : 1);
+  }
+  void set_resizing(HWND window);
   bool ready();
   bool hdr10() const { return format_ == DXGI_FORMAT_R10G10B10A2_UNORM; }
   bool hdr_enabled(HWND window);
@@ -52,7 +74,12 @@ class flip_presenter {
 #ifdef VP9_RENDER_TEST
   void simulate_device_loss() { error_ = DXGI_ERROR_DEVICE_REMOVED; }
   unsigned upload_allocations = 0;
+  unsigned resize_count = 0;
+  bool reject_crop = false;
+  bool cropped() const { return cropped_; }
   bool simulate_hdr = false;
+  bool simulate_sdr = false;
+  bool simulate_composition_loss = false;
   bool reject_hdr = false;
   bool capture = false;
   bool readback(uint32_t* pixels);
@@ -75,10 +102,28 @@ class flip_presenter {
   DXGI_HDR_METADATA_HDR10 metadata_{};
 
   bool get_back_buffers(UINT width, UINT height);
+  bool resize_buffers(UINT width, UINT height);
+  bool crop_buffers(UINT width, UINT height);
   bool prepare_upload(UINT width, UINT height);
+  bool bind_composition(HWND window, IDXGIFactory2* factory, DXGI_SWAP_CHAIN_DESC1 descriptor,
+                        RECT picture);
+  void prepare_strip();
+  bool open_strip(UINT width, UINT height);
+  bool close_strip();
+  bool fit_strip(RECT area);
+  bool upload_strip(RECT area, const BYTE* pixels, UINT stride);
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<IDCompositionDevice> composition_;
+  ComPtr<IDCompositionTarget> target_;
+  ComPtr<IDCompositionVisual> root_, visual_, strip_;
+  ComPtr<IDCompositionVirtualSurface> strip_surface_;
+  ComPtr<ID3D11Device> strip_device_;
+  ComPtr<ID3D11DeviceContext> strip_context_;
+  UINT strip_width_ = 0, strip_height_ = 0;
+  LARGE_INTEGER present_return_{};
+  bool composition_lost_ = false;
   ComPtr<IDXGISwapChain3> swap_chain_;
   ComPtr<ID3D12Resource> back_buffers_[buffer_count];
   ComPtr<ID3D12Resource> upload_;
@@ -93,6 +138,8 @@ class flip_presenter {
   uint64_t fence_value_ = 0;
   UINT flags_ = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
   UINT width_ = 0, height_ = 0;
+  UINT reserve_width_ = 0, reserve_height_ = 0;
+  bool cropped_ = false, declined_crop_ = false;
   UINT last_statistics_ = 0;
   UINT last_preroll_submission_ = 0;
   UINT previous_refresh_ = 0, previous_lag_ = 0;
@@ -121,12 +168,20 @@ bool flip_presenter::detach_window() {
   if (ready_) CloseHandle(ready_);
   ready_ = nullptr;
   for (auto& buffer : back_buffers_) buffer.Reset();
+  target_.Reset();
+  root_.Reset();
+  strip_.Reset();
+  strip_surface_.Reset();
+  strip_context_.Reset();
+  strip_device_.Reset();
+  visual_.Reset();
+  composition_.Reset();
   swap_chain_.Reset();
   factory_.Reset();
   return true;
 }
 
-bool flip_presenter::prepare_device() {
+bool flip_presenter::prepare_device(bool with_strip) {
   // Keep the system module loaded until process exit, including on systems
   // where the required device is unavailable and the window uses GDI.
   static const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -144,12 +199,190 @@ bool flip_presenter::prepare_device() {
       FAILED(copy_->Close()) ||
       FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
   completed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (completed_ && with_strip) prepare_strip();
   return completed_ != nullptr;
 }
 
-bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving) {
+// A flip carries its own transform to a fixed local rectangle. A resize
+// changes only the visual mapping from that rectangle to the new viewport.
+// Thus the old and new pictures fit even if the flip and the layout commit
+// reach DWM in different refreshes. Move the previous strip in the same
+// transaction, until the next regular paint supplies the new layout.
+static constexpr float local_extent = 1024.0f;
+
+bool flip_presenter::place(RECT box, RECT strip, HWND restore, const BYTE* pixels, UINT stride) {
+  D2D_MATRIX_3X2_F m{};
+  m._11 = static_cast<float>(box.right - box.left) / local_extent;
+  m._22 = static_cast<float>(box.bottom - box.top) / local_extent;
+  m._31 = static_cast<float>(box.left);
+  m._32 = static_cast<float>(box.top);
+  if (FAILED(visual_->SetTransform(m))) return false;
+  if (restore && pixels && strip_device_ && !strip_ && !IsRectEmpty(&strip)) {
+    // paint_strip commits this transform with the new strip, or detaches
+    // a failed strip and commits the picture alone for GDI fallback.
+    paint_strip(restore, strip, pixels, stride);
+    return !composition_lost_;
+  }
+  if (strip_) {
+    // Drop the surface across fullscreen. A later exit must not restore
+    // stale controls from an earlier seek, file, or hover state.
+    bool hide = IsRectEmpty(&strip);
+    if (hide || !fit_strip(strip)) {
+      if (!close_strip()) return false;
+      if (!hide) strip_device_.Reset();  // Keep the video visual on failure.
+    }
+  }
+  return SUCCEEDED(composition_->Commit());
+}
+
+// A DComp surface participates in the picture's Commit without generating
+// another Present. Create its optional upload device on the existing device
+// worker and use the same physical adapter even on hybrid systems.
+void flip_presenter::prepare_strip() {
+  static const HMODULE module = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  const auto create = module ? reinterpret_cast<decltype(&D3D11CreateDevice)>(
+      GetProcAddress(module, "D3D11CreateDevice")) : nullptr;
+  ComPtr<IDXGIFactory4> factory;
+  ComPtr<IDXGIAdapter> adapter;
+  if (create && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+      SUCCEEDED(factory->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
+    if (FAILED(create(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                      nullptr, 0, D3D11_SDK_VERSION, &strip_device_, nullptr, nullptr)))
+      strip_device_.Reset();
+  }
+}
+
+bool flip_presenter::open_strip(UINT width, UINT height) {
+  ComPtr<IDXGIDevice> dxgi;
+  ComPtr<IDCompositionDevice2> composition;
+  ComPtr<IDCompositionSurfaceFactory> factory;
+  ComPtr<IDCompositionVisual> strip;
+  if (FAILED(composition_.As(&composition)) || FAILED(strip_device_.As(&dxgi)) ||
+      FAILED(composition->CreateSurfaceFactory(dxgi.Get(), &factory)) ||
+      FAILED(factory->CreateVirtualSurface(width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                           DXGI_ALPHA_MODE_IGNORE, &strip_surface_)) ||
+      FAILED(composition_->CreateVisual(&strip)) ||
+      FAILED(strip->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)) ||
+      FAILED(root_->AddVisual(strip.Get(), TRUE, nullptr))) return false;
+  strip_ = strip;
+  strip_device_->GetImmediateContext(&strip_context_);
+  strip_width_ = width;
+  strip_height_ = height;
+  return true;
+}
+
+bool flip_presenter::close_strip() {
+  if (strip_ && FAILED(root_->RemoveVisual(strip_.Get()))) return false;
+  strip_.Reset();
+  strip_surface_.Reset();
+  strip_context_.Reset();
+  return true;
+}
+
+bool flip_presenter::fit_strip(RECT area) {
+  D2D_MATRIX_3X2_F m{};
+  m._11 = static_cast<float>(area.right) / strip_width_;
+  m._22 = static_cast<float>(area.bottom - area.top) / strip_height_;
+  m._32 = static_cast<float>(area.top);
+  return SUCCEEDED(strip_->SetContent(strip_surface_.Get())) && SUCCEEDED(strip_->SetTransform(m));
+}
+
+bool flip_presenter::upload_strip(RECT area, const BYTE* pixels, UINT stride) {
+  const UINT width = area.right, height = area.bottom - area.top;
+  if (width != strip_width_ || height != strip_height_) {
+    if (FAILED(strip_surface_->Resize(width, height))) return false;
+    strip_width_ = width;
+    strip_height_ = height;
+    if (!fit_strip(area)) return false;
+  }
+  // BeginDraw can return an atlas. Respect its offset and the canvas
+  // pitch, and pair every successful BeginDraw with exactly one EndDraw.
+  POINT origin{};
+  ComPtr<IDXGISurface> surface;
+  if (FAILED(strip_surface_->BeginDraw(nullptr, IID_PPV_ARGS(&surface), &origin))) return false;
+  ComPtr<ID3D11Texture2D> texture;
+  bool ok = SUCCEEDED(surface.As(&texture)) && origin.x >= 0 && origin.y >= 0;
+  if (ok) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    ok = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) &&
+         desc.Usage == D3D11_USAGE_DEFAULT && desc.SampleDesc.Count == 1 &&
+         desc.Width >= width && desc.Height >= height &&
+         static_cast<UINT>(origin.x) <= desc.Width - width &&
+         static_cast<UINT>(origin.y) <= desc.Height - height;
+  }
+  if (ok) {
+    UINT x = origin.x, y = origin.y;
+    D3D11_BOX dst{x, y, 0, x + width, y + height, 1};
+    strip_context_->UpdateSubresource(texture.Get(), 0, &dst,
+                                    pixels + static_cast<size_t>(area.top) * stride, stride, 0);
+  }
+  texture.Reset();
+  surface.Reset();
+  return SUCCEEDED(strip_surface_->EndDraw()) && ok &&
+         SUCCEEDED(strip_device_->GetDeviceRemovedReason()) && SUCCEEDED(composition_->Commit());
+}
+
+void flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride) {
+  if (!strip_device_ || IsRectEmpty(&strip)) return;
+  bool ready = has_strip();
+  if (!ready && open_strip(strip.right, strip.bottom - strip.top)) {
+    // Erase any prior GDI controls even under the current picture. A later
+    // maximize can expose that backing before the WM_SIZE repaint arrives.
+    RECT client{};
+    HDC dc = GetDC(target);
+    if (dc) {
+      ready = GetClientRect(target, &client) &&
+              FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+      GdiFlush();
+      ReleaseDC(target, dc);
+    }
+    ready = ready && fit_strip(strip);
+  }
+  if (ready && upload_strip(strip, pixels, stride)) return;
+  // The video flip already succeeded. Preserve its ID and generation.
+  // Restore GDI controls, or let the next layout or blocked-latency
+  // check recover the tree if the visual cannot be detached.
+  if (!close_strip() || FAILED(composition_->Commit())) composition_lost_ = true;
+  strip_device_.Reset();
+  InvalidateRect(target, nullptr, FALSE);
+}
+
+bool flip_presenter::bind_composition(HWND window, IDXGIFactory2* factory,
+                                      DXGI_SWAP_CHAIN_DESC1 descriptor, RECT picture) {
+  static const HMODULE dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  const auto create = dcomp ? reinterpret_cast<decltype(&DCompositionCreateDevice2)>(
+      GetProcAddress(dcomp, "DCompositionCreateDevice2")) : nullptr;
+  // Use an alpha-composited layer. Switching between independent scanout
+  // and desktop composition during a gesture can hold a flip for a refresh.
+  descriptor.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+  descriptor.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+  descriptor.Width = picture.right - picture.left;
+  descriptor.Height = picture.bottom - picture.top;
+  ComPtr<IDXGISwapChain1> chain;
+  if (create && SUCCEEDED(create(nullptr, IID_PPV_ARGS(&composition_))) &&
+      SUCCEEDED(factory->CreateSwapChainForComposition(queue_.Get(), &descriptor, nullptr, &chain)) &&
+      SUCCEEDED(chain.As(&swap_chain_)) &&
+      SUCCEEDED(composition_->CreateTargetForHwnd(window, TRUE, &target_)) &&
+      SUCCEEDED(composition_->CreateVisual(&visual_)) &&
+      SUCCEEDED(visual_->SetContent(swap_chain_.Get())) &&
+      SUCCEEDED(visual_->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)) &&
+      SUCCEEDED(composition_->CreateVisual(&root_)) &&
+      SUCCEEDED(root_->AddVisual(visual_.Get(), TRUE, nullptr)) &&
+      SUCCEEDED(target_->SetRoot(root_.Get())) && place(picture)) return true;
+  root_.Reset();
+  visual_.Reset();
+  target_.Reset();
+  composition_.Reset();
+  swap_chain_.Reset();
+  return false;
+}
+
+bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool uncapped, bool moving,
+                                 const RECT* picture, bool hdr_source) {
   ComPtr<IDXGIFactory2> factory;
   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  factory_ = factory;
   uncapped_ = uncapped;
   if (uncapped_) {
     ComPtr<IDXGIFactory5> features;
@@ -167,25 +400,36 @@ bool flip_presenter::bind_window(HWND window, UINT width, UINT height, bool unca
   descriptor.SampleDesc.Count = 1;
   descriptor.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
   descriptor.BufferCount = buffer_count;
-  // The CPU has already scaled and letterboxed the image. Keep 1:1 pixels
-  // even when a window resize arrives before the next submission.
-  descriptor.Scaling = DXGI_SCALING_NONE;
+  // Every new surface is already CPU-scaled to the exact client size.
+  // While a resize is ahead of the next flip, preserve the complete
+  // previous client instead of cropping or smearing its right/bottom edges.
+  descriptor.Scaling = DXGI_SCALING_STRETCH;
   descriptor.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   descriptor.Flags = flags_;
-  ComPtr<IDXGISwapChain1> swap_chain;
-  if (FAILED(factory->CreateSwapChainForHwnd(queue_.Get(), window, &descriptor,
-                                             nullptr, nullptr, &swap_chain)) ||
-      FAILED(swap_chain.As(&swap_chain_)) ||
-      FAILED(set_moving(moving))) return false;
+  // An HDR source on an SDR output uses the ordinary tone-mapped SDR
+  // picture. Reserve the native chain for an actual HDR10 output.
+  if (picture && !uncapped && (!hdr_source || !hdr_enabled(window)) &&
+      bind_composition(window, factory.Get(), descriptor, *picture)) {
+    width = picture->right - picture->left;
+    height = picture->bottom - picture->top;
+  } else {
+    strip_device_.Reset();
+    ComPtr<IDXGISwapChain1> swap_chain;
+    if (FAILED(factory->CreateSwapChainForHwnd(queue_.Get(), window, &descriptor,
+                                               nullptr, nullptr, &swap_chain)) ||
+        FAILED(swap_chain.As(&swap_chain_))) return false;
+  }
+  if (FAILED(set_moving(moving))) return false;
   factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES);
-  factory_ = factory;
   ready_ = swap_chain_->GetFrameLatencyWaitableObject();
   if (!ready_) return false;
   UINT support = 0;
   const auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   if (SUCCEEDED(swap_chain_->CheckColorSpaceSupport(sdr, &support)) &&
       (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) swap_chain_->SetColorSpace1(sdr);
-  return get_back_buffers(width, height) && prepare_upload(width, height);
+  if (!get_back_buffers(width, height) || !prepare_upload(width, height)) return false;
+  if (composed()) set_resizing(window);
+  return true;
 }
 
 // Output descriptions belong to the factory that enumerated them. Windows
@@ -201,6 +445,7 @@ bool flip_presenter::stale_output() {
 bool flip_presenter::hdr_enabled(HWND window) {
 #ifdef VP9_RENDER_TEST
   if (simulate_hdr) return true;
+  if (simulate_sdr) return false;
 #endif
   stale_output();
   HMONITOR current = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
@@ -317,14 +562,73 @@ bool flip_presenter::set_output(const vp9_play_frame* frame, UINT width, UINT he
   return true;
 }
 
-bool flip_presenter::get_back_buffers(UINT width, UINT height) {
+void flip_presenter::set_resizing(HWND window) {
+  if (!window) {
+    // Composition can also resize on maximize, restore and style changes.
+    // Keep the reservation through those transitions to retain feedback.
+    if (composed()) return;
+    reserve_width_ = reserve_height_ = 0;
+    return;
+  }
+  if (reserve_width_ || declined_crop_) return;
+  MONITORINFO m{};
+  m.cbSize = sizeof m;
+  if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m)) {
+    // At most 42.2 MiB of raw pixels across the three reserved surfaces.
+    reserve_width_ = min(2560L, m.rcMonitor.right - m.rcMonitor.left);
+    reserve_height_ = min(1440L, m.rcMonitor.bottom - m.rcMonitor.top);
+  }
+}
+
+bool flip_presenter::resize_buffers(UINT width, UINT height) {
   if (width_ || height_) {
     for (auto& buffer : back_buffers_) buffer.Reset();
     if (FAILED(swap_chain_->ResizeBuffers(buffer_count, width, height, format_, flags_))) return false;
+#ifdef VP9_RENDER_TEST
+    ++resize_count;
+#endif
   }
   for (UINT i = 0; i < buffer_count; ++i) {
     if (FAILED(swap_chain_->GetBuffer(i, IID_PPV_ARGS(&back_buffers_[i])))) return false;
   }
+  return true;
+}
+
+bool flip_presenter::crop_buffers(UINT width, UINT height) {
+  // Only for an existing SDR chain with a reservation. Keep format
+  // changes and HDR on the ordinary exact-sized allocation path.
+  if (!width_ || !height_ || declined_crop_ || width > reserve_width_ ||
+      height > reserve_height_ || hdr10()) return false;
+  auto desc = back_buffers_[0]->GetDesc();
+  if (desc.Format != format_) return false;
+  bool fits = desc.Width == reserve_width_ && desc.Height == reserve_height_;
+  if (!fits) fits = resize_buffers(reserve_width_, reserve_height_);
+#ifdef VP9_RENDER_TEST
+  if (reject_crop) fits = false;
+#endif
+  UINT w = 0, h = 0;
+  if (fits && SUCCEEDED(swap_chain_->SetSourceSize(width, height)) &&
+      SUCCEEDED(swap_chain_->GetSourceSize(&w, &h)) && w == width && h == height) return true;
+  declined_crop_ = true;
+  return false;
+}
+
+bool flip_presenter::get_back_buffers(UINT width, UINT height) {
+  // A resize invalidates DXGI frame statistics. Reuse the same buffers
+  // during the gesture so that the display clock keeps receiving feedback.
+  // An unsupported crop or a failed large allocation retries at exact size.
+  const bool reserved = crop_buffers(width, height);
+  if (!reserved && !resize_buffers(width, height)) return false;
+  if (composed()) {
+    // DXGI first stretches the active source crop to the full buffer.
+    // Normalize that extent, including when a larger surface is reused.
+    auto extent = back_buffers_[0]->GetDesc();
+    DXGI_MATRIX_3X2_F m{};
+    m._11 = local_extent / static_cast<float>(extent.Width);
+    m._22 = local_extent / static_cast<float>(extent.Height);
+    if (FAILED(swap_chain_->SetMatrixTransform(&m))) return false;
+  }
+  cropped_ = reserved && (width != reserve_width_ || height != reserve_height_);
   width_ = width;
   height_ = height;
   return true;
@@ -363,6 +667,9 @@ bool flip_presenter::prepare_upload(UINT width, UINT height) {
 }
 
 bool flip_presenter::ready() {
+#ifdef VP9_RENDER_TEST
+  if (simulate_composition_loss) return false;
+#endif
   if (FAILED(error_)) return true;
   const uint64_t completed = fence_->GetCompletedValue();
   if (completed == UINT64_MAX) {
@@ -388,7 +695,7 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
                                 uint32_t* id) {
   if (!ready()) return DXGI_ERROR_WAS_STILL_DRAWING;
   if (FAILED(error_)) return error_;
-  const bool resized = width != width_ || height != height_;
+  const bool resized = width != width_ || height != height_ || (cropped_ && !reserve_width_);
   if (resized && !prepare_upload(width, height)) return E_FAIL;
   HRESULT hr = commands_->Reset();
   if (FAILED(hr)) return hr;
@@ -397,7 +704,16 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
 
   const size_t row_bytes = static_cast<size_t>(width) * 4;
   BYTE* destination = mapped_ + layout_.Offset;
-  if (layout_.Footprint.RowPitch == row_bytes && stride == row_bytes) {
+  if (composed() && !hdr10()) {
+    // GDI may leave the high byte zero. Write opaque premultiplied BGRA
+    // while copying, without reading the write-combined upload buffer.
+    for (UINT y = 0; y < height; ++y) {
+      auto* dst = reinterpret_cast<uint32_t*>(
+          destination + static_cast<size_t>(y) * layout_.Footprint.RowPitch);
+      auto* src = reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * stride);
+      for (UINT x = 0; x < width; ++x) dst[x] = src[x] | 0xFF000000;
+    }
+  } else if (layout_.Footprint.RowPitch == row_bytes && stride == row_bytes) {
     memcpy(destination, pixels, static_cast<size_t>(stride) * height);
   } else {
     for (UINT row = 0; row < height; ++row) {
@@ -406,7 +722,7 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
     }
   }
   // Keep the previous presented surface available while preparing the complete
-  // replacement image. Only the swap buffers depend on the exact client size.
+  // replacement image. The upload covers exactly the presented region.
   if (resized && !get_back_buffers(width, height)) return E_FAIL;
   D3D12_TEXTURE_COPY_LOCATION output{}, input{};
   output.pResource = back_buffers_[swap_chain_->GetCurrentBackBufferIndex()].Get();
@@ -436,7 +752,8 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
     copy_->ResourceBarrier(1, &barrier);
     D3D12_TEXTURE_COPY_LOCATION read = input;
     read.pResource = captured.Get();
-    copy_->CopyTextureRegion(&read, 0, 0, 0, &output, nullptr);
+    D3D12_BOX active{0, 0, 0, width, height, 1};
+    copy_->CopyTextureRegion(&read, 0, 0, 0, &output, &active);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
   }
 #endif
@@ -453,6 +770,8 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
   if (flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) present_flags |= DXGI_PRESENT_ALLOW_TEARING;
   hr = swap_chain_->Present(uncapped_ ? 0 : 1, present_flags);
   if (hr == S_OK) {
+    // Queue observations must exclude the time spent updating controls.
+    QueryPerformanceCounter(&present_return_);
     slot_ = false;
     bool priming = !prerolled();
     if (priming) ++preroll_submissions_;
@@ -523,6 +842,7 @@ struct flip_preparation {
   volatile LONG references;
   volatile LONG ready;
   flip_presenter* presenter;
+  bool with_strip;
 };
 
 struct vp9_renderer {
@@ -533,6 +853,7 @@ struct vp9_renderer {
   BYTE* pixels;
   int width;
   int height;
+  RECT picture, strip;
   UINT canvas_width;
   UINT canvas_height;
   bilinear_scaler scaler;
@@ -552,11 +873,11 @@ struct vp9_renderer {
 
 static constexpr uint64_t device_retry_delay_ms = 1000;
 
-static flip_presenter* prepare_flip() {
+static flip_presenter* prepare_flip(bool with_strip) {
   flip_presenter* presenter = nullptr;
   try {
     presenter = new flip_presenter;
-    if (presenter->prepare_device()) return presenter;
+    if (presenter->prepare_device(with_strip)) return presenter;
   } catch (...) {
   }
   delete presenter;
@@ -578,18 +899,19 @@ static DWORD WINAPI prepare_replacement(void* context) {
     delete work->presenter;
     work->presenter = nullptr;
   } else {
-    work->presenter = prepare_flip();
+    work->presenter = prepare_flip(work->with_strip);
   }
   InterlockedExchange(&work->ready, 1);
   release_preparation(work);
   return 0;
 }
 
-static bool start_device_work(flip_preparation** slot, flip_presenter* retiring) {
+static bool start_device_work(flip_preparation** slot, flip_presenter* retiring, bool with_strip = false) {
   auto* work = static_cast<flip_preparation*>(calloc(1, sizeof(flip_preparation)));
   if (!work) return false;
   work->references = 2;
   work->presenter = retiring;
+  work->with_strip = with_strip;
   if (!QueueUserWorkItem(prepare_replacement, work, WT_EXECUTELONGFUNCTION)) {
     free(work);
     return false;
@@ -603,7 +925,7 @@ static bool start_preparation(vp9_renderer* renderer) {
   // device can make its replacement fail. retry_due waits for retirement.
   release_preparation(renderer->retirement);
   renderer->retirement = nullptr;
-  return start_device_work(&renderer->preparation, nullptr);
+  return start_device_work(&renderer->preparation, nullptr, !renderer->uncapped);
 }
 
 static void release_flip(struct vp9_renderer* renderer) {
@@ -680,6 +1002,10 @@ void vp9_renderer_set_moving(struct vp9_renderer* renderer, bool moving) {
   if (renderer->flip) renderer->flip->set_moving(moving);
 }
 
+void vp9_renderer_set_resizing(struct vp9_renderer* renderer, HWND window) {
+  if (renderer && renderer->flip) renderer->flip->set_resizing(window);
+}
+
 void vp9_renderer_display_changed(struct vp9_renderer* renderer) {
   if (!renderer || renderer->force_gdi) return;
   renderer->used_device_retry = false;
@@ -698,6 +1024,10 @@ bool vp9_renderer_retry_due(const struct vp9_renderer* renderer) {
          InterlockedCompareExchange(&renderer->preparation->ready, 0, 0));
 }
 
+int64_t vp9_renderer_present_qpc(const struct vp9_renderer* renderer) {
+  return renderer && renderer->flip ? renderer->flip->present_qpc() : 0;
+}
+
 uint32_t vp9_renderer_swap_chain_generation(const struct vp9_renderer* renderer) {
   return vp9_renderer_is_d3d12(renderer) ? renderer->swap_chain_generation : 0;
 }
@@ -706,11 +1036,52 @@ bool vp9_renderer_is_d3d12(const struct vp9_renderer* renderer) {
   return renderer && renderer->flip;
 }
 
+bool vp9_renderer_is_composed(const struct vp9_renderer* r) {
+  return r && r->flip && r->flip->composed();
+}
+
+bool vp9_renderer_layout(struct vp9_renderer* r, RECT picture) {
+  return vp9_renderer_layout_controls(r, picture, {});
+}
+
+bool vp9_renderer_controls_composed(const struct vp9_renderer* r) {
+  return vp9_renderer_is_composed(r) && r->flip->has_strip() && !IsRectEmpty(&r->strip);
+}
+
+bool vp9_renderer_layout_controls(struct vp9_renderer* r, RECT picture, RECT strip) {
+  return vp9_renderer_restore_controls(r, nullptr, picture, strip);
+}
+
+bool vp9_renderer_restore_controls(struct vp9_renderer* r, HWND target, RECT picture, RECT strip) {
+  if (!r || r->force_gdi || r->uncapped || picture.left < 0 || picture.top < 0 ||
+      IsRectEmpty(&picture)) return false;
+  bool changed = !EqualRect(&r->picture, &picture) || !EqualRect(&r->strip, &strip);
+  r->picture = picture;
+  r->strip = strip;
+  if (!vp9_renderer_is_composed(r)) return false;
+  const bool valid = r->flip->composition_valid();
+  if (target && (strip.left || strip.top < picture.bottom || strip.right != r->width ||
+                 strip.bottom != r->height || IsRectEmpty(&strip) || !GdiFlush())) target = nullptr;
+  if (!valid || (changed && !r->flip->place(picture, strip, target, r->pixels,
+                                             r->canvas_width * 4))) {
+    // A removal or Commit can fail after CheckDeviceState succeeds.
+    // Retry a failed layout once, even if D3D12 itself remains healthy.
+    stop_flip(r, true);
+    return false;
+  }
+  return true;
+}
+
 static bool startup_pending(const vp9_renderer* renderer);
 
 bool vp9_renderer_ready(struct vp9_renderer* renderer) {
   if (!vp9_renderer_is_d3d12(renderer)) return !startup_pending(renderer);
-  return renderer->flip->ready();
+  if (renderer->flip->ready()) return true;
+  // A lost composition device can strand the latency signal before
+  // WM_PAINT gets to layout. Allow the same single retry as D3D loss.
+  if (!renderer->flip->composed() || renderer->flip->composition_valid()) return false;
+  stop_flip(renderer, true);
+  return true;
 }
 
 int vp9_renderer_wait_reason(const struct vp9_renderer* renderer) {
@@ -815,7 +1186,27 @@ static uint64_t widen_pixel(uint32_t pixel) {
 
 static void filter_row(uint64_t* target, const uint32_t* source,
                        const bilinear_scaler* scaler) {
-  for (int x = 0; x < scaler->target_width; ++x) {
+  int x = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+  // Two pixels at a time. (a << 8) + (b - a) * w is in [0,65280],
+  // so computing it modulo 2^16 gives the complete unsigned Q8 sum.
+  const __m128i zero = _mm_setzero_si128();
+  for (; x + 1 < scaler->target_width; x += 2) {
+    const axis_sample a = scaler->x[x], b = scaler->x[x + 1];
+    auto expand = [&](int i, int j) {
+      __m128i two = _mm_unpacklo_epi32(_mm_cvtsi32_si128(source[i]), _mm_cvtsi32_si128(source[j]));
+      return _mm_unpacklo_epi8(two, zero);
+    };
+    __m128i first = expand(a.first, b.first);
+    __m128i last = expand(a.last, b.last);
+    __m128i weight = _mm_unpacklo_epi64(_mm_set1_epi16(static_cast<short>(a.weight)),
+                                         _mm_set1_epi16(static_cast<short>(b.weight)));
+    __m128i delta = _mm_mullo_epi16(_mm_sub_epi16(last, first), weight);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(target + x),
+                     _mm_add_epi16(_mm_slli_epi16(first, 8), delta));
+  }
+#endif
+  for (; x < scaler->target_width; ++x) {
     const axis_sample sample = scaler->x[x];
     target[x] = widen_pixel(source[sample.first]) * (256 - sample.weight) +
                 widen_pixel(source[sample.last]) * sample.weight;
@@ -827,7 +1218,28 @@ static void blend_rows(uint32_t* target, const uint64_t* first, const uint64_t* 
   constexpr uint64_t pair = UINT64_C(0x0000ffff0000ffff);
   constexpr uint64_t round = UINT64_C(0x0000800000008000);
   const unsigned other = 256 - weight;
-  for (int x = 0; x < width; ++x) {
+  int x = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+  // Pack unsigned Q8 components into signed multiply-add pairs by
+  // subtracting 32768. The weights sum to 256, so restore 32768*256
+  // and add the one rounding bias together, before shifting to bytes.
+  const __m128i sign = _mm_set1_epi16(-32768);
+  const __m128i weights = _mm_set1_epi32(static_cast<int>((weight << 16) | other));
+  const __m128i bias = _mm_set1_epi32(32768 * 256 + 32768);
+  auto pair_of_pixels = [&](int i) {
+    __m128i a = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(first + i)), sign);
+    __m128i b = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(last + i)), sign);
+    auto channels = [&](const __m128i taps) {
+      return _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(taps, weights), bias), 16);
+    };
+    return _mm_packs_epi32(channels(_mm_unpacklo_epi16(a, b)), channels(_mm_unpackhi_epi16(a, b)));
+  };
+  for (; x + 3 < width; x += 4) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(target + x),
+                     _mm_packus_epi16(pair_of_pixels(x), pair_of_pixels(x + 2)));
+  }
+#endif
+  for (; x < width; ++x) {
     uint64_t bgra = first[x], next = last[x];
     uint64_t blue_red = ((bgra & pair) * other + (next & pair) * weight + round) >> 16;
     uint64_t green_alpha = (((bgra >> 16) & pair) * other +
@@ -866,6 +1278,24 @@ static void scale_pixels(const bilinear_scaler* scaler, uint32_t* target, int st
                scaler->target_width, sample.weight);
     target += stride;
   }
+}
+
+bool vp9_scale_bgra(uint32_t* target, int tw, int th,
+                    const uint32_t* source, int sw, int sh) {
+  if (!target || !source || tw <= 0 || th <= 0 || sw <= 0 || sh <= 0 ||
+      static_cast<size_t>(tw) > SIZE_MAX / 4 / th ||
+      static_cast<size_t>(sw) > SIZE_MAX / 4 / sh ||
+      tw > INT_MAX / 2 || static_cast<size_t>(tw) > SIZE_MAX / 16 ||
+      static_cast<size_t>(th) > SIZE_MAX / sizeof(axis_sample)) return false;
+  if (tw == sw && th == sh) {
+    memcpy(target, source, static_cast<size_t>(tw) * th * 4);
+    return true;
+  }
+  bilinear_scaler scaler{};
+  if (!configure_scaler(&scaler, sw, sh, tw, th)) return false;
+  scale_pixels(&scaler, target, tw, source);
+  release_scaler(&scaler);
+  return true;
 }
 
 static void draw_with_gdiplus(HDC destination, const BYTE* bgra, int width, int height,
@@ -965,14 +1395,46 @@ void vp9_renderer_no_overlays(vp9_renderer* r) {
 }
 
 static void compose_hdr10(vp9_renderer* r) {
+  // The control strip has long runs of flat, opaque GDI colors. Reuse
+  // their PQ conversion only when the picture underneath cannot affect it.
+  uint32_t previous = 0, converted = 0;
   for (int y = 0; y < r->height; ++y) {
     auto row = r->pq + static_cast<size_t>(y) * r->width;
     auto layer = reinterpret_cast<const uint32_t*>(r->pixels) +
                  static_cast<size_t>(y) * r->canvas_width;
     for (int x = 0; x < r->width; ++x) {
-      if (layer[x]) row[x] = blend_overlay(row[x], layer[x]);
+      uint32_t color = layer[x];
+      if (!color) continue;
+      if (color == previous) {
+        row[x] = converted;
+      } else {
+        row[x] = blend_overlay(row[x], color);
+        if (!(color >> 24) || (color >> 24) == 255) {
+          previous = color;
+          converted = row[x];
+        }
+      }
     }
   }
+}
+
+// Clear the active canvas outside the rectangle we are about to replace.
+// On a full-size SDR draw that skips an entire extra frame-sized write.
+// Rows can have padding left over from a larger window.
+static void clear_matte(vp9_renderer* r, RECT box) {
+  const size_t stride = r->canvas_width;
+  const size_t right = r->width - box.right;
+  auto row = reinterpret_cast<uint32_t*>(r->pixels);
+  for (int y = 0; y < box.top; ++y, row += stride) memset(row, 0, r->width * 4ULL);
+  if (box.left || right) {
+    for (int y = box.top; y < box.bottom; ++y, row += stride) {
+      if (box.left) memset(row, 0, box.left * 4ULL);
+      if (right) memset(row + box.right, 0, right * 4);
+    }
+  } else {
+    row += (box.bottom - box.top) * stride;
+  }
+  for (int y = box.bottom; y < r->height; ++y, row += stride) memset(row, 0, r->width * 4ULL);
 }
 
 void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
@@ -984,6 +1446,7 @@ void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
   if (renderer && renderer->hdr_pending) {
     // hdr10() already validated the rectangle and reserved all storage.
     GdiFlush();
+    clear_matte(renderer, {});  // HDR stores only overlays in the DIB.
     auto src = reinterpret_cast<const uint32_t*>(bgra);
     uint32_t* dest = renderer->pq + static_cast<size_t>(box.top) * renderer->width + box.left;
     if (same_size) {
@@ -998,16 +1461,21 @@ void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
     renderer->hdr_frame = true;
     return;
   }
-  if (!renderer || destination != renderer->memory || !renderer->pixels ||
-      box.left < 0 || box.top < 0 || box.right > renderer->width ||
-      box.bottom > renderer->height ||
-      (!same_size && !configure_scaler(&renderer->scaler, width, height, tw, th))) {
+  if (!renderer || destination != renderer->memory || !renderer->pixels) {
     draw_with_gdiplus(destination, bgra, width, height, box);
     return;
   }
 
   // Flush pending GDI operations on this DIB before writing its memory.
   GdiFlush();
+  if (box.left < 0 || box.top < 0 || box.right > renderer->width ||
+      box.bottom > renderer->height ||
+      (!same_size && !configure_scaler(&renderer->scaler, width, height, tw, th))) {
+    clear_matte(renderer, {});
+    draw_with_gdiplus(destination, bgra, width, height, box);
+    return;
+  }
+  clear_matte(renderer, box);
   uint32_t* pixels = reinterpret_cast<uint32_t*>(renderer->pixels);
   uint32_t* target = pixels + static_cast<size_t>(box.top) * renderer->canvas_width + box.left;
   if (same_size) {
@@ -1035,12 +1503,12 @@ void vp9_renderer_prepare(struct vp9_renderer* renderer) {
   }
 }
 
-static void open_flip(vp9_renderer* renderer, HWND target) {
+static void open_flip(vp9_renderer* renderer, HWND target, bool hdr_source = false) {
   flip_presenter* presenter = nullptr;
   if (!renderer->retry_at) {
     auto* preparation = renderer->preparation;
     if (!preparation) {
-      presenter = prepare_flip();
+      presenter = prepare_flip(!renderer->uncapped && !IsRectEmpty(&renderer->strip));
     } else {
       if (startup_pending(renderer)) return;
       presenter = preparation->presenter;
@@ -1064,8 +1532,9 @@ static void open_flip(vp9_renderer* renderer, HWND target) {
 
   // DXGI can send synchronous window messages while creating the swap chain.
   // Bind it on the HWND thread and publish the presenter only after success.
+  const RECT* picture = IsRectEmpty(&renderer->picture) ? nullptr : &renderer->picture;
   if (presenter && presenter->bind_window(target, renderer->width, renderer->height,
-                                          renderer->uncapped, renderer->moving)) {
+                                          renderer->uncapped, renderer->moving, picture, hdr_source)) {
     renderer->flip = presenter;
     renderer->retry_at = 0;
     ++renderer->swap_chain_generation;
@@ -1080,8 +1549,15 @@ bool vp9_renderer_hdr10(vp9_renderer* r, HWND target, const vp9_play_frame* f, R
       (f->primaries != 9 && f->primaries != 2) || !f->width || !f->height ||
       box.left < 0 || box.top < 0 || box.right > r->width || box.bottom > r->height ||
       box.left >= box.right || box.top >= box.bottom) return false;
-  if (!r->flip) open_flip(r, target);
+  // Keep the entire HDR10 canvas, including the PQ overlays, together
+  // on the native HWND chain. This also covers a move to an HDR display.
+  if (!r->flip) open_flip(r, target, true);
   if (!r->flip || !r->flip->hdr_enabled(target)) return false;
+  if (r->flip->composed()) {
+    release_flip(r);
+    open_flip(r, target, true);
+    if (!r->flip || !r->flip->hdr_enabled(target)) return false;
+  }
   UINT tw = box.right - box.left, th = box.bottom - box.top;
   if ((tw != f->width || th != f->height) &&
       !configure_scaler(&r->scaler, f->width, f->height, tw, th)) return false;
@@ -1096,8 +1572,8 @@ bool vp9_renderer_hdr10(vp9_renderer* r, HWND target, const vp9_play_frame* f, R
     stop_flip(r, r->flip->device_removed());
     return false;
   }
-  // FillRect(BLACK_BRUSH) cleared the overlay DIB. Letterbox pixels in the
-  // independent R10 layer are opaque black. Never expose R10 pixels to GDI.
+  // Letterbox pixels in the independent R10 layer are opaque black.
+  // Never expose R10 pixels to GDI.
   if (tw != static_cast<UINT>(r->width) || th != static_cast<UINT>(r->height)) {
     for (size_t i = 0; i < count; ++i) r->pq[i] = 0xC0000000;
   }
@@ -1116,9 +1592,38 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
       if (hdr && !renderer->clean_picture) compose_hdr10(renderer);
       const BYTE* pixels = hdr ? reinterpret_cast<BYTE*>(renderer->pq) : renderer->pixels;
       UINT stride = hdr ? static_cast<UINT>(renderer->width) : renderer->canvas_width;
-      HRESULT hr = !hdr && !renderer->flip->set_output(nullptr, renderer->width, renderer->height) ? E_FAIL :
-          renderer->flip->present(pixels, renderer->width, renderer->height, stride * 4, present_id);
-      if (hr == S_OK) return VP9_RENDER_D3D12;
+      const bool composed = renderer->flip->composed();
+      RECT box = composed ? renderer->picture : RECT{0, 0, renderer->width, renderer->height};
+      if (box.left < 0 || box.top < 0 || box.right > renderer->width ||
+          box.bottom > renderer->height || IsRectEmpty(&box)) return VP9_RENDER_BUSY;
+      RECT strip = renderer->strip;
+      if (composed && !IsRectEmpty(&strip) &&
+          (strip.left || strip.top < box.bottom || strip.right != renderer->width ||
+           strip.bottom != renderer->height)) return VP9_RENDER_BUSY;
+      pixels += (static_cast<size_t>(box.top) * stride + box.left) * 4;
+      UINT width = box.right - box.left, height = box.bottom - box.top;
+      HRESULT hr = !hdr && !renderer->flip->set_output(nullptr, width, height) ? E_FAIL :
+          renderer->flip->present(pixels, width, height, stride * 4, present_id);
+      if (hr == S_OK) {
+        // Do not advance the seek rail or status for a busy or occluded
+        // picture. Keep the CPU controls within the same measured paint.
+        if (composed)
+          renderer->flip->paint_strip(target, strip, renderer->pixels, stride * 4);
+        if (composed && (width != static_cast<UINT>(renderer->width) ||
+                         height != static_cast<UINT>(renderer->height))) {
+          // Keep the remaining matte, hints extending beyond the picture
+          // and any GDI fallback controls on the parent.
+          int saved = SaveDC(window);
+          if (saved) {
+            ExcludeClipRect(window, box.left, box.top, box.right, box.bottom);
+            if (vp9_renderer_controls_composed(renderer))
+              ExcludeClipRect(window, strip.left, strip.top, strip.right, strip.bottom);
+            BitBlt(window, 0, 0, renderer->width, renderer->height, renderer->memory, 0, 0, SRCCOPY);
+            RestoreDC(window, saved);
+          }
+        }
+        return VP9_RENDER_D3D12;
+      }
       if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) return VP9_RENDER_BUSY;
       // The window can use GDI again once the flip chain has been released.
       const bool device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||

@@ -51,8 +51,24 @@ pub func inter_motion_field.set_source!(name: base.u32, offset: base.u64, width:
 // descriptors must be staged, and are consumed even on error.
 pub func inter_motion_field.estimate!(dst: slice base.u8, bank: roslice base.u8,
         width: base.u32, height: base.u32, order_hint: base.u32, order_hint_bits: base.u32) base.status {
+    var status : base.status
+    status = this.estimate_rows!(dst: args.dst, bank: args.bank, width: args.width, height: args.height,
+            order_hint: args.order_hint, order_hint_bits: args.order_hint_bits, start: 0, rows: args.height)
+    this.source_mask = 0
+    return status
+}
+
+// Project whole groups of eight grid rows. Section 7.9's vertical scope
+// test in project rejects every write outside the source's group. Thus
+// an aligned subrange has the same collisions in the same raster order.
+// Check reference selection against the COMPLETE frame geometry first.
+// Only the selected reads and writes are relative to the sliced bank.
+pri func inter_motion_field.estimate_rows!(dst: slice base.u8, bank: roslice base.u8,
+        width: base.u32, height: base.u32, order_hint: base.u32, order_hint_bits: base.u32,
+        start: base.u32, rows: base.u32) base.status {
     var status       : base.status
-    var mask         : base.u32
+    var local        : inter_motion_field
+    var skip         : base.u64
     var midpoint     : base.u32[..= 128]
     var modulus      : base.u32[..= 256]
     var role         : base.u32[..= 7]
@@ -65,9 +81,9 @@ pub func inter_motion_field.estimate!(dst: slice base.u8, bank: roslice base.u8,
     var end          : base.u64
     var distance     : base.i32
 
-    mask = this.source_mask
-    this.source_mask = 0
-    if (mask <> 254) or (args.order_hint_bits == 0) or (args.order_hint_bits > 8) {
+    if (this.source_mask <> 254) or (args.order_hint_bits == 0) or (args.order_hint_bits > 8) or
+            ((args.start & 63) <> 0) or (args.rows > (args.height ~sat- args.start)) or
+            (((args.rows & 63) <> 0) and (args.rows <> (args.height ~sat- args.start))) {
         return base."#bad argument"
     }
     midpoint = (1 as base.u32) << ((args.order_hint_bits ~sat- 1) & 7)
@@ -75,13 +91,15 @@ pub func inter_motion_field.estimate!(dst: slice base.u8, bank: roslice base.u8,
     if args.order_hint >= modulus {
         return base."#bad argument"
     }
-    status = this.start!(dst: args.dst, width: args.width, height: args.height)
+    local.reset!()
+    status = local.start!(dst: args.dst, width: args.width, height: args.rows)
     if not status.is_ok() {
         return status
     }
     length = this.workbuf_len(width: args.width, height: args.height)
     cell_count_x = (args.width.min(no_more_than: 65536) + 7) >> 3
     cell_count_y = (args.height.min(no_more_than: 65536) + 7) >> 3
+    skip = ((args.start >> 3) as base.u64) * (4 * (cell_count_x as base.u64))
     remaining = 2
     while pass < 5 {
         role = INTER_MOTION_PROJECTION_ORDER[pass]
@@ -118,8 +136,12 @@ pub func inter_motion_field.estimate!(dst: slice base.u8, bank: roslice base.u8,
         if (offset > end) or (end > args.bank.length()) {
             return "#short AV1 work buffer"
         }
-        status = this.project!(dst: args.dst, src: args.bank[offset .. end], width: args.width,
-                height: args.height, distance: distance, reverse: (role == 1) or (role == 2))
+        offset ~sat+= skip
+        if offset > end {
+            return "#short AV1 work buffer"
+        }
+        status = local.project!(dst: args.dst, src: args.bank[offset .. end], width: args.width,
+                height: args.rows, distance: distance, reverse: (role == 1) or (role == 2))
         if not status.is_ok() {
             return status
         }

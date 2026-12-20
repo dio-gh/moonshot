@@ -2,6 +2,7 @@
 #define MOONSHOT_VIEWER_MP4_AUDIO_H
 
 #include "audio-output.h"
+#include "../../mp4/mp4_index.h"
 
 // Recognize ftyp or a QuickTime reference movie prefix without seeking away.
 bool mp4_audio_detect(FILE* source);
@@ -14,6 +15,11 @@ bool mp4_audio_has_missing(void);
 
 // Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
 void mp4_audio_choices(FILE* source, struct audio_choices* choices);
+// The open-time survey can also collect chapter markers, even on a
+// silent movie. Both lists use the same validated movie index.
+size_t mp4_audio_choices_with_chapters(FILE* source, struct audio_choices* choices,
+                                       struct mp4_chapter_mark* marks, size_t capacity,
+                                       audio_continue live, void* context);
 enum audio_decode_result mp4_play_native_track_from(
     FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
 bool mp4_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
@@ -40,9 +46,10 @@ enum audio_decode_result mp4_play_native_audio(
 
 // Seek variant. Still presents the first access unit with samples, which
 // carries the track origin, then may omit PCM that ends before start_ns:
-// AAC-LC can omit synthesis while still advancing the noise generator,
-// then resumes synthesis ahead of the requested samples. Stateful tools
-// such as SBR instead decode the prefix fully.
+// AAC-LC can skip directly to two complete overlap units when the seek
+// has a verified noise state or the landing is independent of it. A
+// bounded lookahead restores the exact state before later noise use.
+// Stateful tools such as SBR decode the prefix fully.
 enum audio_decode_result mp4_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 

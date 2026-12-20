@@ -3,6 +3,15 @@
 
 #include "vp9play.h"
 
+#ifdef _WIN64
+// Opt in on a forward decoder thread. Only the exact clean samples of
+// its current display callback can be pinned. On success, the samples
+// remain immutable until release(owner), called once from any thread.
+// On failure the ordinary borrowed-frame contract applies.
+void av1_play_enable_loans(void);
+bool av1_play_pin(const uint8_t* samples, void** owner, void (**release)(void*));
+#endif
+
 // AV1 shares the viewer's borrowed-frame and timing contracts. The index
 // and reverse cache hold codec-specific state and remain distinct C types.
 bool av1_play_webm(FILE* source, unsigned threads, vp9_play_display display,

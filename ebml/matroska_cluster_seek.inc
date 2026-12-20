@@ -23,93 +23,152 @@ static bool cluster_advance(struct scan* scanner, uint64_t end) {
   return seek_input(scanner, end);
 }
 
-static struct matroska_cluster_map* read_cluster_map(
-    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered) {
+struct matroska_cluster_walk {
+  struct scan scanner;
+  struct matroska_cluster_map* map;
+  size_t capacity, budget, limit;
+  unsigned headers;
+  uint64_t scale, cluster, end;
+  bool header, segment, need_time, seen_chapters, allow_unordered, done;
+  bool (*live)(void*);
+  void* context;
+  void (*observe)(void*, const struct matroska_cluster_map*);
+  void* observer;
+};
+
+struct matroska_cluster_walk* matroska_cluster_walk_begin(
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    void (*observe)(void*, const struct matroska_cluster_map*), void* observer) {
   if (!input || !scale || (live && !live(context))) return NULL;
-  struct scan* scanner = calloc(1, sizeof(*scanner));
-  if (!scanner) return NULL;
-  struct matroska_cluster_map* map = NULL;
+  struct matroska_cluster_walk* w = calloc(1, sizeof(*w));
+  if (!w) return NULL;
+  struct scan* scanner = &w->scanner;
+  if (!ebml_stream_init(&scanner->stream, input, CLUSTER_READ_SIZE) ||
+      !init_file_size(scanner, input) || !scanner->seekable) {
+    free(w);
+    return NULL;
+  }
+  w->budget = 4u << 20;
+  scanner->stream.read_budget = &w->budget;
+  w->limit = allow_unordered ? HEVC_CLUSTER_MAP_LIMIT : CLUSTER_MAP_LIMIT;
+  w->scale = scale;
+  w->live = live;
+  w->context = context;
+  w->allow_unordered = allow_unordered;
+  w->observe = observe;
+  w->observer = observer;
+  return w;
+}
+
+void matroska_cluster_walk_step(struct matroska_cluster_walk* w, uint64_t through) {
+  if (!w || w->done) return;
+  struct scan* scanner = &w->scanner;
   struct ebml_stream* stream = &scanner->stream;
-  if (!ebml_stream_init(stream, input, CLUSTER_READ_SIZE) ||
-      !init_file_size(scanner, input) || !scanner->seekable) goto fail;
-  size_t budget = 4u << 20;
-  stream->read_budget = &budget;
-  // The cancellable HEVC count worker can retain up to 512 KiB of
-  // entries. The byte and header budgets still apply independently.
-  const size_t limit = allow_unordered ? HEVC_CLUSTER_MAP_LIMIT : CLUSTER_MAP_LIMIT;
-  size_t capacity = 0;
-  bool header = false, segment = false, need_time = false;
-  uint64_t cluster = 0, end = 0;
-  for (unsigned i = 0; i < CLUSTER_HEADER_LIMIT; ++i) {
-    if (live && !live(context)) goto fail;
+  while (w->headers < CLUSTER_HEADER_LIMIT) {
+    // A sequential reader may already have warmed this part of the file.
+    // Always use the next structural boundary, even for a bogus watermark.
+    if (wuffs_base__io_buffer__reader_position(&stream->src) > through) return;
+    if (w->live && !w->live(w->context)) goto fail;
+    ++w->headers;
     struct ebml_element e;
     int next = ebml_stream_next(stream, &e);
-    if (next == 0 && !need_time && map && map->count) {
-      free(scanner);
-      return map;
+    if (next == 0 && !w->need_time && w->map && w->map->count) {
+      w->done = true;
+      return;
     }
     if (next != 1 || e.payload_offset > scanner->file_size ||
         (!e.unknown && e.size > scanner->file_size - e.payload_offset)) goto fail;
-    if (need_time && e.depth != 2) goto fail;
+    if (w->need_time && e.depth != 2) goto fail;
     if (!e.depth) {
-      if (e.id == EBML_ID_HEADER && !header && !segment) {
-        header = true;
-      } else if (e.id == EBML_ID_SEGMENT && header && !segment) {
-        segment = true;
+      if (e.id == EBML_ID_HEADER && !w->header && !w->segment) {
+        w->header = true;
+      } else if (e.id == EBML_ID_SEGMENT && w->header && !w->segment) {
+        w->segment = true;
         if (!ebml_stream_enter(stream, &e)) goto fail;
         continue;
       } else if (e.id != 0xEC && e.id != 0xBF) {
         goto fail;
       }
-    } else if (e.depth == 1 && e.id == EBML_ID_CLUSTER && segment) {
-      if (map && map->count >= limit) goto fail;
-      cluster = e.header_offset;
-      end = e.unknown ? 0 : e.payload_offset + e.size;
-      need_time = true;
+    } else if (e.depth == 1 && e.id == ID_CHAPTERS && w->segment) {
+      // Only a unique, late, structurally located payload can supply
+      // optional labels. Early chapters belong to the initial survey.
+      if (w->map) {
+        w->map->chapters_offset = e.payload_offset;
+        w->map->chapters_size = !w->seen_chapters && !e.unknown && e.size <= MAX_SEEK_METADATA
+                                    ? (size_t)e.size : 0;
+      }
+      w->seen_chapters = true;
+    } else if (e.depth == 1 && e.id == EBML_ID_CLUSTER && w->segment) {
+      if (w->map && w->map->count >= w->limit) goto fail;
+      w->cluster = e.header_offset;
+      w->end = e.unknown ? 0 : e.payload_offset + e.size;
+      w->need_time = true;
       if (!ebml_stream_enter(stream, &e)) goto fail;
       continue;
-    } else if (e.depth == 2 && need_time && e.id == ID_TIMESTAMP) {
+    } else if (e.depth == 2 && w->need_time && e.id == ID_TIMESTAMP) {
       uint64_t ticks;
-      if (!read_uint(scanner, &e, &ticks) || ticks > INT64_MAX / scale) goto fail;
-      int64_t time = (int64_t)(ticks * scale);
-      if (map && time < map->entries[map->count - 1].time_ns) {
-        if (!allow_unordered) goto fail;
-        map->unordered = true;
+      if (!read_uint(scanner, &e, &ticks) || ticks > INT64_MAX / w->scale) goto fail;
+      int64_t time = (int64_t)(ticks * w->scale);
+      if (w->map && time < w->map->entries[w->map->count - 1].time_ns) {
+        w->map->unordered = true;
+        if (!w->allow_unordered) {
+          if (w->observe) w->observe(w->observer, w->map);
+          goto fail;
+        }
       }
-      if (!map || map->count == capacity) {
-        size_t n = capacity ? capacity * 2 : 128;
-        struct matroska_cluster_map* grown = realloc(map, sizeof(*map) + n * sizeof(map->entries[0]));
+      if (!w->map || w->map->count == w->capacity) {
+        size_t n = w->capacity ? w->capacity * 2 : 128;
+        size_t bytes = sizeof(*w->map) + n * sizeof(w->map->entries[0]);
+        struct matroska_cluster_map* grown = realloc(w->map, bytes);
         if (!grown) goto fail;
-        if (!capacity) {
+        if (!w->capacity) {
           grown->count = 0;
+          grown->chapters_offset = 0;
+          grown->chapters_size = 0;
           grown->unordered = false;
         }
-        capacity = n;
-        map = grown;
+        w->capacity = n;
+        w->map = grown;
       }
-      map->entries[map->count++] = (struct matroska_cluster_entry){time, cluster};
-      need_time = false;
+      w->map->entries[w->map->count++] = (struct matroska_cluster_entry){time, w->cluster};
+      if (w->observe) w->observe(w->observer, w->map);
+      w->need_time = false;
       // Only an unsized Cluster needs further child headers to locate
       // its end. ebml_stream_next applies the Matroska schema boundary.
-      if (end && !cluster_advance(scanner, end)) goto fail;
+      if (w->end && !cluster_advance(scanner, w->end)) goto fail;
       continue;
-    } else if (need_time && (e.id == ID_SIMPLE_BLOCK || e.id == ID_BLOCK_GROUP)) {
+    } else if (w->need_time && (e.id == ID_SIMPLE_BLOCK || e.id == ID_BLOCK_GROUP)) {
       goto fail;
     }
     if (e.unknown || !cluster_advance(scanner, e.payload_offset + e.size)) goto fail;
   }
 fail:
-  free(scanner);
-  free(map);
-  return NULL;
+  free(w->map);
+  w->map = NULL;
+  w->done = true;
+}
+
+struct matroska_cluster_map* matroska_cluster_walk_finish(struct matroska_cluster_walk* w) {
+  if (!w) return NULL;
+  matroska_cluster_walk_step(w, UINT64_MAX);
+  struct matroska_cluster_map* map = w->map;
+  free(w);
+  return map;
+}
+
+struct matroska_cluster_map* matroska_cluster_map_observe(
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    void (*observe)(void*, const struct matroska_cluster_map*), void* observer) {
+  return matroska_cluster_walk_finish(matroska_cluster_walk_begin(
+      input, scale, live, context, allow_unordered, observe, observer));
 }
 
 struct matroska_cluster_map* matroska_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context) {
-  return read_cluster_map(input, scale, live, context, false);
+  return matroska_cluster_map_observe(input, scale, live, context, false, NULL, NULL);
 }
 
 struct matroska_cluster_map* matroska_hevc_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context) {
-  return read_cluster_map(input, scale, live, context, true);
+  return matroska_cluster_map_observe(input, scale, live, context, true, NULL, NULL);
 }

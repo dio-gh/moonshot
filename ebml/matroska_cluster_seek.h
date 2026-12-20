@@ -14,11 +14,13 @@ struct matroska_cluster_entry {
 
 struct matroska_cluster_map {
   size_t count;
+  uint64_t chapters_offset;
+  size_t chapters_size;
   bool unordered;
   struct matroska_cluster_entry entries[];
 };
 
-// Reads headers on demand on a seek worker. The caller owns the returned
+// Reads headers on the count worker. The caller owns the returned
 // immutable map (one free). On failure or cancellation use the full index.
 struct matroska_cluster_map* matroska_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context);
@@ -27,5 +29,22 @@ struct matroska_cluster_map* matroska_cluster_map_read(
 // deciding on a restart. Keep entries in physical order even in this case.
 struct matroska_cluster_map* matroska_hevc_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context);
+
+// The observer sees the verified physical prefix at each new Timestamp.
+// Its borrowed pointer expires on return. No Cue positions enter this walk.
+struct matroska_cluster_map* matroska_cluster_map_observe(
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
+
+// Single owner, single logical scan, one immutable budget. The optional
+// watermarks only pause it. They never supply an offset to seek or parse.
+// The walk owns neither the input handle nor the callbacks. Keep those
+// alive and do not reposition the file before finish.
+struct matroska_cluster_walk;
+struct matroska_cluster_walk* matroska_cluster_walk_begin(
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
+void matroska_cluster_walk_step(struct matroska_cluster_walk* walk, uint64_t through);
+struct matroska_cluster_map* matroska_cluster_walk_finish(struct matroska_cluster_walk* walk);
 
 #endif

@@ -1,5 +1,6 @@
-// The control strip is painted with the existing SDR overlay. Fullscreen
-// leaves the video viewport unchanged and overlays controls on mouse entry.
+// Windowed reserves the bottom strip. Fullscreen overlays it on hover.
+// Every rectangle is half-open. Derive drawing and hit-testing from the
+// same cumulative DPI boundaries, including on fractional scales.
 struct control_layout {
   RECT panel, seek, toggle, back, ahead, previous, next, mute, volume, status;
 };
@@ -9,36 +10,166 @@ struct control_timeline {
   bool audio_only;
 };
 
-enum { CONTROL_HEIGHT = 82, CONTROL_SEEK_HEIGHT = 24, CONTROL_BUTTON = 32 };
+enum { CONTROL_HEIGHT = 72, CONTROL_SEEK_HEIGHT = 20, CONTROL_BUTTON = 28 };
 
 static int control_height(struct playback* play) {
   return MulDiv(CONTROL_HEIGHT, window_dpi(play->window), 96);
 }
 
-static struct control_layout control_layout(struct playback* play, RECT client) {
-  int dpi = (int)window_dpi(play->window);
-  int top = max(0, client.bottom - control_height(play));
-  int pad = MulDiv(8, dpi, 96), seek_h = MulDiv(CONTROL_SEEK_HEIGHT, dpi, 96);
-  int unit = MulDiv(CONTROL_BUTTON, dpi, 96), gap = max(1, MulDiv(4, dpi, 96));
-  int row = top + seek_h + 1, step = unit + gap, status_top = row + unit + 1;
-  int right = max(pad, client.right - pad);
-  int mute = right - MulDiv(128, dpi, 96);
-  struct control_layout l = {
-    .panel = {0, top, client.right, client.bottom},
-    .seek = {pad, top, right, top + seek_h},
-    .status = {pad, status_top, right, client.bottom},
-  };
-  RECT* buttons[] = {&l.toggle, &l.back, &l.ahead, &l.previous, &l.next};
-  int x = pad;
-  for (size_t i = 0; i < sizeof buttons / sizeof *buttons && x + unit <= right; ++i) {
-    *buttons[i] = (RECT){x, row, x + unit, row + unit};
-    x += step;
+// Reserve the complete transport and a usable preview area. Audio-only
+// playback needs space for a notice and the clock but has no picture.
+static SIZE control_minimum(UINT dpi, bool audio) {
+  return (SIZE){MulDiv(320, dpi, 96), MulDiv(audio ? 136 : 216, dpi, 96)};
+}
+
+// Padding very narrow or shallow pictures is an opening preference.
+// Manual drags size the frame freely. The picture keeps its own aspect.
+static SIZE control_video_client(SIZE picture, UINT dpi) {
+  SIZE floor = control_minimum(dpi, false);
+  int strip = MulDiv(CONTROL_HEIGHT, dpi, 96);
+  int w = max(floor.cx, picture.cx), h = max(floor.cy, picture.cy + strip);
+  return (SIZE){max(w, (h + 1) / 2), max(h, strip + (w + 2) / 3)};
+}
+
+struct control_bounds {
+  RECT work;
+  SIZE minimum;  // Total minimum track size, including non-client margins.
+};
+
+static struct control_bounds control_bounds(RECT work, SIZE frame, UINT dpi, bool audio) {
+  SIZE floor = control_minimum(dpi, audio);
+  SIZE minimum = {min(work.right - work.left, floor.cx + frame.cx),
+                  min(work.bottom - work.top, floor.cy + frame.cy)};
+  return (struct control_bounds){work, minimum};
+}
+
+static bool control_window_bounds(struct playback* play, HWND window, const RECT* suggested,
+                                   UINT dpi, struct control_bounds* out) {
+  if (play->fullscreen || play->changing_mode) return false;
+  HMONITOR display = suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)
+                               : MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info = {.cbSize = sizeof info};
+  if (!GetMonitorInfoW(display, &info) || IsRectEmpty(&info.rcWork)) return false;
+  LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE) & ~(LONG_PTR)(WS_MINIMIZE | WS_MAXIMIZE);
+  RECT nc = window_for_client((SIZE){0}, style, GetWindowLongPtrW(window, GWL_EXSTYLE), dpi);
+  SIZE frame = {nc.right - nc.left, nc.bottom - nc.top};
+  bool audio = false;
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+  audio = play->audio_only;
+#endif
+  *out = control_bounds(info.rcWork, frame, dpi, audio);
+  return true;
+}
+
+// Clipping width when the height changes can move a corner against the
+// pointer. Keep the two axes independent and the opposite corner fixed,
+// even across a work-area boundary.
+static RECT control_resize(struct control_bounds b, RECT box, UINT edge) {
+  if (box.right - box.left < b.minimum.cx) {
+    if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
+      box.left = box.right - b.minimum.cx;
+    else box.right = box.left + b.minimum.cx;
   }
-  if (mute >= x && mute + step < right) {
-    l.mute = (RECT){mute, row, mute + unit, row + unit};
-    l.volume = (RECT){mute + step, row, right, row + unit};
+  if (box.bottom - box.top < b.minimum.cy) {
+    if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT)
+      box.top = box.bottom - b.minimum.cy;
+    else box.bottom = box.top + b.minimum.cy;
+  }
+  // With no drag in progress, fit a DPI change into its new work area.
+  if (!edge) {
+    int w = min(box.right - box.left, b.work.right - b.work.left);
+    int h = min(box.bottom - box.top, b.work.bottom - b.work.top);
+    box.left = max(b.work.left, min(box.left, b.work.right - w));
+    box.top = max(b.work.top, min(box.top, b.work.bottom - h));
+    box.right = box.left + w;
+    box.bottom = box.top + h;
+  }
+  return box;
+}
+
+// A manual move may cross monitors. Keep a draggable part of the caption
+// reachable without forcing the entire window onto one of those monitors.
+static RECT control_move(RECT work, RECT box, UINT dpi) {
+  // Leave room to the left of the three caption buttons.
+  int grip = min(MulDiv(180, dpi, 96), min(work.right - work.left, box.right - box.left));
+  int caption = min(MulDiv(32, dpi, 96), work.bottom - work.top);
+  int dx = max(work.left + grip - box.right, min(0, work.right - grip - box.left));
+  int dy = max(work.top - box.top, min(0, work.bottom - caption - box.top));
+  OffsetRect(&box, dx, dy);
+  return box;
+}
+
+static HFONT control_font(UINT dpi) {
+  NONCLIENTMETRICSW metrics = {.cbSize = sizeof metrics};
+  LOGFONTW face = {0};
+  if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0)) {
+    face = metrics.lfStatusFont;
+  } else {
+    wmemcpy(face.lfFaceName, L"Segoe UI", 9);
+    face.lfWeight = FW_NORMAL;
+    face.lfCharSet = DEFAULT_CHARSET;
+  }
+  face.lfHeight = -MulDiv(12, (int)dpi, 96);
+  face.lfWidth = 0;
+  face.lfQuality = CLEARTYPE_QUALITY;
+  return CreateFontIndirectW(&face);
+}
+
+static struct control_layout control_geometry(int width, int height, int dpi) {
+  int top = max(0, height - MulDiv(CONTROL_HEIGHT, dpi, 96));
+  int pad = min(width / 2, MulDiv(8, dpi, 96));
+  int unit = MulDiv(CONTROL_BUTTON, dpi, 96);
+  int split = max(2, MulDiv(6, dpi, 96));
+  int row = top + MulDiv(CONTROL_SEEK_HEIGHT + 1, dpi, 96);
+  int right = width - pad;
+  struct control_layout l = {
+    .panel = {0, top, width, height},
+    .seek = {pad, top, right, min(height, top + MulDiv(CONTROL_SEEK_HEIGHT, dpi, 96))},
+    .status = {pad, top + MulDiv(50, dpi, 96), right, height},
+  };
+  if (row + unit > height || pad + unit > right) return l;
+  int x = pad;
+  l.toggle = (RECT){x, row, x + unit, row + unit};
+  x += unit + split;
+  // The normal minimum fits every group. If an unusually small display
+  // cannot accommodate it, keep mute reachable and never squash the gain
+  // slider into a few pixels. Omit chapter and skip pairs as whole groups.
+  int meter = split + MulDiv(48, dpi, 96);
+  int reserve = unit;
+  if (x + 3 * unit + split + meter <= right) reserve += meter;
+  if (x + 2 * unit + split + reserve <= right) {
+    l.back = (RECT){x, row, x + unit, row + unit};
+    x += unit;
+    l.ahead = (RECT){x, row, x + unit, row + unit};
+    x += unit + split;
+  }
+  if (x + 2 * unit + split + reserve <= right) {
+    l.previous = (RECT){x, row, x + unit, row + unit};
+    x += unit;
+    l.next = (RECT){x, row, x + unit, row + unit};
+    x += unit + split;
+  }
+  if (x + unit <= right) {
+    int length = min(right - x - unit, MulDiv(88, dpi, 96));
+    if (length < meter) length = 0;
+    int start = right - length;
+    l.mute = (RECT){start - unit, row, start, row + unit};
+    if (length) l.volume = (RECT){start + split, row, right, row + unit};
   }
   return l;
+}
+
+static struct control_layout control_layout(struct playback* play, RECT client) {
+  return control_geometry(client.right, client.bottom, (int)window_dpi(play->window));
+}
+
+// Physical pixels, using the same DPI margins as drawing and hit testing.
+// Fullscreen still has a seek rectangle while its controls are hidden.
+static unsigned thumbnail_rail_width(struct playback* play) {
+  RECT client;
+  if (!GetClientRect(play->window, &client) || IsRectEmpty(&client)) return 0;
+  RECT seek = control_layout(play, client).seek;
+  return IsRectEmpty(&seek) ? 0 : (unsigned)(seek.right - seek.left);
 }
 
 static struct control_timeline control_timeline(struct playback* play) {
@@ -47,7 +178,7 @@ static struct control_timeline control_timeline(struct playback* play) {
   if (play->video_timing.count) {
     t.first = play->video_timing.first_pts_ns;
     t.end = play->video_timing.end_pts_ns;
-    if (play->pending_step) {
+    if (play->pending_step && play->step_index < PROVISIONAL_BASE) {
       int64_t start, end;
       if (video_index_frame_interval(play->index, play->step_index, &start, &end))
         t.position = start;
@@ -56,22 +187,27 @@ static struct control_timeline control_timeline(struct playback* play) {
     t.first = play->seek_first_pts;
     t.end = play->seek_end_pts;
   }
+  if (play->pending_step && play->step_index >= PROVISIONAL_BASE) t.position = play->anchor_ns;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (play->no_video && play->have_audio_extent) {
     t.audio_only = true;
     t.first = play->audio_first_ns;
     t.end = play->audio_last_ns;
-    t.position = play->audio_osd_have_position ? play->audio_osd_pts : t.first;
+    uint64_t span = pts_interval(t.first, t.end);
+    uint64_t elapsed = pts_interval(t.first, play->audio_osd_pts);
+    t.position = play->audio_osd_have_position && span && span <= INT64_MAX
+        ? t.first + (int64_t)(elapsed % span) : t.first;
   }
 #endif
   LeaveCriticalSection(&play->mutex);
   t.position = max(t.first, t.position);
-  if (t.end > t.first) t.position = min(t.position, t.end - 1);
+  if (t.end > t.first) t.position = play->ended ? t.end : min(t.position, t.end - 1);
   return t;
 }
 
 static void control_seek(struct playback* play, struct control_timeline t, int64_t target) {
   if (!play->path[0]) return;
+  thumbnail_cancel(play);
   target = max(t.first, target);
   if (t.end > t.first) target = min(t.end - 1, target);
   release_step_key(play, false);
@@ -90,6 +226,7 @@ static void control_seek(struct playback* play, struct control_timeline t, int64
 static void seek_seconds(struct playback* play, bool next) {
   const int64_t step = INT64_C(5000000000);
   struct control_timeline t = control_timeline(play);
+  if (t.end <= t.first && defer_relative_seek(play, next)) return;
   int64_t target = next ? min(t.position, INT64_MAX - step) + step
                         : max(t.position, INT64_MIN + step) - step;
   control_seek(play, t, target);
@@ -98,9 +235,9 @@ static void seek_seconds(struct playback* play, bool next) {
 static void repaint_controls(struct playback* play) {
   // A paused or empty viewer may have no further scheduled video paints.
   if (play->paused || play->ended || !play->visible.pixels)
-    InvalidateRect(play->window, NULL, FALSE);
+    request_status_paint(play);
   else
-    play->paint_waiting = true;
+    play->controls_dirty = true;
 }
 
 static void control_toggle_play(struct playback* play) {
@@ -120,15 +257,31 @@ static void control_toggle_play(struct playback* play) {
   repaint_controls(play);
 }
 
-static void control_set_volume(struct playback* play, RECT bar, int x) {
-  unsigned width = (unsigned)(bar.right - bar.left);
-  if (!width) return;
-  unsigned offset = (unsigned)(max(bar.left, min(x, bar.right)) - bar.left);
-  play->volume = (unsigned)((100ULL * offset + width / 2) / width);
-  play->muted = false;
+static void control_gain(struct playback* play, unsigned volume, bool muted) {
+  if (!play->controls_audio || (volume == play->volume && muted == play->muted)) return;
+  play->volume = volume;
+  play->muted = muted;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
-  audio_output_set_volume(play->audio, play->preview, play->volume);
+  audio_output_set_volume(play->audio, play->preview, muted ? 0 : volume);
 #endif
+  repaint_controls(play);
+}
+
+static void control_toggle_mute(struct playback* play) {
+  control_gain(play, play->volume, !play->muted);
+}
+
+static void control_change_volume(struct playback* play, bool up) {
+  int level = (int)play->volume + (up ? 5 : -5);
+  control_gain(play, (unsigned)max(0, min(100, level)), false);
+}
+
+static void control_set_volume(struct playback* play, RECT bar, int x) {
+  if (IsRectEmpty(&bar)) return;
+  unsigned width = (unsigned)(bar.right - bar.left - 1);
+  if (!width) return;
+  unsigned offset = (unsigned)(max(bar.left, min(x, bar.right - 1)) - bar.left);
+  control_gain(play, (unsigned)((100ULL * offset + width / 2) / width), false);
 }
 
 static bool control_fill(HDC canvas, RECT rect, COLORREF color) {
@@ -143,275 +296,545 @@ static void control_text(HDC canvas, RECT box, const wchar_t* text, UINT alignme
 }
 
 enum control_icon_kind {
-  ICON_PLAY, ICON_PAUSE, ICON_PREVIOUS, ICON_NEXT, ICON_SPEAKER, ICON_MUTED,
-  ICON_BACK, ICON_AHEAD,
+  ICON_PLAY, ICON_PAUSE, ICON_PREVIOUS, ICON_NEXT, ICON_BACK, ICON_AHEAD,
+  ICON_MUTED, ICON_SILENT, ICON_LOW, ICON_MEDIUM, ICON_HIGH,
 };
 
-static void control_icon(HDC canvas, RECT box, POINT pointer, int dpi,
-                         enum control_icon_kind icon, bool enabled) {
-  if (IsRectEmpty(&box)) return;
-  if (enabled && PtInRect(&box, pointer)) control_fill(canvas, box, RGB(54, 60, 67));
-  int x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2;
-  int s = max(3, MulDiv(6, dpi, 96));
-  COLORREF color = enabled ? RGB(235, 239, 242) : RGB(94, 103, 111);
-  if (icon == ICON_PAUSE) {
-    control_fill(canvas, (RECT){x - s, y - s, x - 1, y + s}, color);
-    control_fill(canvas, (RECT){x + 1, y - s, x + s, y + s}, color);
-    return;
-  }
-  SetDCBrushColor(canvas, color);
-  HGDIOBJ brush = SelectObject(canvas, GetStockObject(DC_BRUSH));
-  HGDIOBJ pen = SelectObject(canvas, GetStockObject(NULL_PEN));
-  if (icon <= ICON_NEXT) {
-    int direction = icon == ICON_PREVIOUS ? -1 : 1;
-    POINT triangle[] = {{x - direction*s, y - s}, {x + direction*s, y},
-                        {x - direction*s, y + s}};
-    Polygon(canvas, triangle, 3);
-    if (icon >= ICON_PREVIOUS) {
-      int bar = x + direction*(s + 1);
-      control_fill(canvas, (RECT){bar, y - s, bar + 2, y + s}, color);
-    }
-  } else if (icon == ICON_BACK || icon == ICON_AHEAD) {
-    // Circular skip arrows distinguish these from the chapter buttons.
-    int direction = icon == ICON_BACK ? -1 : 1;
-    POINT line[] = {{x - direction*s, y + 3}, {x - direction*s, y},
-                    {x - direction*(s - 2), y - s + 2}, {x, y - s},
-                    {x + direction*(s - 2), y - s + 2}, {x + direction*s, y},
-                    {x + direction*s, y + 3}, {x + direction*(s - 2), y + s},
-                    {x + direction*2, y + s + 1}};
-    SetDCPenColor(canvas, color);
-    SelectObject(canvas, GetStockObject(DC_PEN));
-    Polyline(canvas, line, sizeof line / sizeof *line);
-    SelectObject(canvas, GetStockObject(NULL_PEN));
-    POINT arrow[] = {{x - direction*(s + 1), y + s + 1},
-                     {x - direction*(s + 3), y + 1}, {x - direction*(s - 4), y + 2}};
-    Polygon(canvas, arrow, 3);
-  } else {
-    POINT speaker[] = {{x - s - 3, y - 2}, {x - s, y - 2}, {x, y - s},
-                       {x, y + s}, {x - s, y + 2}, {x - s - 3, y + 2}};
-    Polygon(canvas, speaker, 6);
-    SetDCPenColor(canvas, icon == ICON_SPEAKER ? color : RGB(232, 179, 100));
-    SelectObject(canvas, GetStockObject(DC_PEN));
-    if (icon == ICON_SPEAKER) {
-      SelectObject(canvas, GetStockObject(NULL_BRUSH));
-      Arc(canvas, x - 3, y - s - 1, x + s + 3, y + s + 1,
-          x + s, y + s, x + s, y - s);
-    } else {
-      MoveToEx(canvas, x + 3, y - 3, NULL);
-      LineTo(canvas, x + 9, y + 3);
-      MoveToEx(canvas, x + 3, y + 3, NULL);
-      LineTo(canvas, x + 9, y - 3);
-    }
-  }
-  SelectObject(canvas, pen);
-  SelectObject(canvas, brush);
+static enum control_icon_kind control_speaker(bool audio, bool muted, unsigned volume) {
+  if (!audio || muted) return ICON_MUTED;
+  return !volume ? ICON_SILENT : volume <= 33 ? ICON_LOW : volume <= 66 ? ICON_MEDIUM : ICON_HIGH;
 }
 
-static void control_time(wchar_t* out, int64_t ns) {
-  unsigned long long seconds = (unsigned long long)max(ns, 0) / 1000000000;
+// Signed distance to the edges in a 20-unit square. Positive inside.
+// Work in one half-plane so forwards/backwards and both ends of a wave
+// are exact mirrors, including when a pixel straddles the center.
+static float control_triangle(float x, float y, float width, float height) {
+  float slope = ((width - x) * height - y * width) / sqrtf(width * width + height * height);
+  return min(x, slope);
+}
+
+static float control_icon_edge(enum control_icon_kind icon, float x, float y) {
+  const float diagonal = 0.70710678f;
+  y = fabsf(y);
+  if (icon == ICON_PLAY) return control_triangle(x + 5, y, 13, 7);
+  if (icon == ICON_PAUSE) return min(2 - fabsf(fabsf(x) - 4), 7 - y);
+  if (icon == ICON_PREVIOUS || icon == ICON_NEXT || icon == ICON_BACK || icon == ICON_AHEAD) {
+    if (icon == ICON_PREVIOUS || icon == ICON_BACK) x = -x;
+    bool chapter = icon == ICON_PREVIOUS || icon == ICON_NEXT;
+    float base = x + (chapter ? 9 : 7);
+    float a = control_triangle(base, y, 7, 5.5f);
+    float b = control_triangle(base - 7, y, 7, 5.5f);
+    float bar = min(1 - fabsf(x - 7.5f), 5.5f - y);
+    return chapter ? max(max(a, b), bar) : max(a, b);
+  }
+  float cone = min(min(x + 9, -2 - x), max(3 - y, (x + 9 - y) * diagonal));
+  if (icon == ICON_MUTED) {
+    // Two diagonals with round caps, centered on the right of the cone.
+    float u = fabsf(x - 4);
+    float tip = min(2.75f, (u + y) * 0.5f);
+    float cross = 0.85f - sqrtf((u - tip) * (u - tip) + (y - tip) * (y - tip));
+    return max(cone, cross);
+  }
+  x += 1.5f;
+  float radius = sqrtf(x * x + y * y);
+  for (int wave = 1; wave <= (int)icon - ICON_SILENT; ++wave) {
+    float r = 3.0f * wave;
+    float cap = r * diagonal;
+    float distance = x >= y ? fabsf(radius - r) :
+        sqrtf((x - cap) * (x - cap) + (y - cap) * (y - cap));
+    cone = max(cone, 0.75f - distance);
+  }
+  return cone;
+}
+
+// Draw only on a strip cache miss. Blend the edge over the known gray
+// background, using a one-device-pixel coverage ramp at every scale.
+static void control_icon(HDC canvas, RECT box, bool hot, int dpi,
+                         enum control_icon_kind icon, bool enabled) {
+  if (IsRectEmpty(&box)) return;
+  unsigned bg = 32, fg = enabled ? 247 : 110;
+  if (enabled && hot) {
+    control_fill(canvas, box, RGB(68, 68, 68));
+    InflateRect(&box, -1, -1);
+    control_fill(canvas, box, RGB(51, 51, 51));
+    bg = 51;
+  }
+  enum { LIMIT = 128 };
+  uint32_t pixels[LIMIT * LIMIT];
+  int side = MulDiv(20, dpi, 96);
+  side += (box.right - box.left - side) & 1;
+  side = min(side, LIMIT);
+  if (side <= 0) return;
+  float scale = side / 20.0f;
+  for (int j = 0; j < side; ++j) {
+    float y = (2 * j + 1 - side) * (0.5f / scale);
+    for (int i = 0; i < side; ++i) {
+      float x = (2 * i + 1 - side) * (0.5f / scale);
+      float coverage = 0.5f + scale * control_icon_edge(icon, x, y);
+      unsigned value = bg + (unsigned)(0.5f + (fg - bg) * max(0.0f, min(1.0f, coverage)));
+      pixels[j * side + i] = value * 0x010101u;
+    }
+  }
+  BITMAPINFO dib = {0};
+  dib.bmiHeader.biSize = sizeof dib.bmiHeader;
+  dib.bmiHeader.biWidth = side;
+  dib.bmiHeader.biHeight = -side;
+  dib.bmiHeader.biPlanes = 1;
+  dib.bmiHeader.biBitCount = 32;
+  int left = (box.left + box.right - side) / 2;
+  int top = (box.top + box.bottom - side) / 2;
+  SetDIBitsToDevice(canvas, left, top, side, side, 0, 0, 0, side, pixels, &dib, DIB_RGB_COLORS);
+}
+
+static void control_time(wchar_t* out, unsigned long long seconds) {
   if (seconds >= 3600)
     swprintf(out, 32, L"%llu:%02llu:%02llu", seconds / 3600, seconds / 60 % 60, seconds % 60);
   else
     swprintf(out, 32, L"%02llu:%02llu", seconds / 60, seconds % 60);
 }
 
-static double control_fraction(RECT rect, int x) {
-  return rect.right > rect.left ? (double)(max(rect.left, min(x, rect.right)) - rect.left) /
-                                  (rect.right - rect.left) : 0.0;
-}
-
 static int64_t control_scrub_time(struct control_timeline t, RECT bar, int x) {
+  // A click at either extreme reaches the first or the last sample.
+  int length = bar.right - bar.left - 1;
+  if (length <= 0 || x <= bar.left || t.end <= t.first) return t.first;
+  if (x >= bar.right - 1) return t.end - 1;
   uint64_t span = pts_interval(t.first, t.end);
-  double offset = (double)span * control_fraction(bar, x);
-  if (offset >= (double)span || offset >= (double)INT64_MAX) return t.end;
-  return t.first + (int64_t)offset;
+  uint64_t dx = x - bar.left;
+  uint64_t offset = (span / length) * dx + ((span % length) * dx) / length;
+  return (int64_t)((uint64_t)t.first + offset);
 }
-
-enum { MAX_CONTROL_MARKS = 96 };
 
 struct control_marks {
-  int positions[MAX_CONTROL_MARKS];
-  int count, hover_x;
-  int64_t hover_time, previous, next;
+  int positions[CONTROL_CHAPTER_LIMIT];
+  int count;
+  int64_t previous, next;
   bool have_previous, have_next;
-  wchar_t hover_name[96];
+  wchar_t hover_name[96], previous_name[96], next_name[96];
 };
 
+// One-based indices. Copy names before dropping the metadata lock.
+static void control_chapter_label(struct playback* play, unsigned number, wchar_t* name) {
+  if (!number) return;
+  const struct control_chapter* m = &play->control_chapters[number - 1];
+  if (m->name[0]) wmemcpy(name, m->name, 96);
+  else swprintf(name, 96, L"Chapter %u", number);
+}
+
 static int control_timeline_x(struct control_timeline t, RECT seek, int64_t time) {
+  if (t.end <= t.first || time <= t.first || seek.right <= seek.left) return seek.left;
+  if (time >= t.end) return seek.right - 1;
   double fraction = (double)pts_interval(t.first, time) / pts_interval(t.first, t.end);
   return seek.left + (int)(0.5 + fraction * (seek.right - seek.left - 1));
 }
 
+// Metadata is sorted when published. Chapter labels apply to the entire
+// half-open interval up to the next visible start. They do not snap the
+// cursor, seek position, drag thumb or preview to the start of the chapter.
 static struct control_marks control_markers(struct playback* play, struct control_timeline t,
                                             RECT seek, POINT pointer) {
   struct control_marks marks = {0};
-  if (t.end <= t.first || IsRectEmpty(&seek)) return marks;
-  int nearest = max(1, MulDiv(7, window_dpi(play->window), 96));
+  if (t.end <= t.first) return marks;
+  bool draw = !IsRectEmpty(&seek);
   bool hover = PtInRect(&seek, pointer);
+  int64_t at = hover ? control_scrub_time(t, seek, pointer.x) : t.first;
   int64_t here = t.first;
-  bool have_here = false;
+  unsigned current = 0, previous = 0, next = 0, label = 0;
   EnterCriticalSection(&play->mutex);
-#ifdef WUFFS_VIEWER_AV1
-  const struct matroska_program* program = video_index_program(play->index);
-  size_t available = program ? program->count : play->control_chapter_count;
-#else
-  size_t available = play->control_chapter_count;
-#endif
-  for (size_t i = 0; i < available && i < MAX_CONTROL_MARKS; ++i) {
-    int64_t timestamp;
-    const struct control_chapter* mark = NULL;
-#ifdef WUFFS_VIEWER_AV1
-    if (program) {
-      const struct matroska_span* part = &program->spans[i];
-      timestamp = part->begin_ns;
-      if (!part->source) {
-        for (unsigned j = 0; j < play->control_chapter_count; ++j) {
-          if (part->chapter_uid && play->control_chapters[j].uid == part->chapter_uid) {
-            mark = &play->control_chapters[j];
-            break;
-          }
-        }
-      }
-    } else
-#endif
-    {
-      mark = &play->control_chapters[i];
-      if (mark->time_ns > INT64_MAX) continue;
-      timestamp = (int64_t)mark->time_ns;
-    }
-    if ((mark && !mark->visible) || timestamp < t.first || timestamp >= t.end) continue;
-    if (timestamp <= t.position && (!have_here || timestamp > here)) {
-      if (have_here) {
+  for (unsigned i = 0; i < play->control_chapter_count; ++i) {
+    const struct control_chapter* m = &play->control_chapters[i];
+    if (!m->visible || m->time_ns > INT64_MAX) continue;
+    int64_t timestamp = (int64_t)m->time_ns;
+    if (timestamp >= t.end) break;
+    if (timestamp <= t.position) {
+      if (current && timestamp > here) {
         marks.previous = here;
-        marks.have_previous = true;
+        previous = current;
       }
-      here = timestamp;
-      have_here = true;
-    } else if (have_here && timestamp < here &&
-               (!marks.have_previous || timestamp > marks.previous)) {
-      marks.previous = timestamp;
-      marks.have_previous = true;
-    } else if (timestamp > t.position && (!marks.have_next || timestamp < marks.next)) {
+      here = max(t.first, timestamp);
+      current = i + 1;
+    } else if (!next || timestamp == marks.next) {
       marks.next = timestamp;
-      marks.have_next = true;
+      next = i + 1;
     }
+    if (!draw) continue;
+    if (hover && timestamp <= at) label = i + 1;
     int x = control_timeline_x(t, seek, timestamp);
-    marks.positions[marks.count++] = x;
-    int distance = abs(pointer.x - x);
-    if (hover && distance < nearest) {
-      nearest = distance;
-      marks.hover_x = x;
-      marks.hover_time = timestamp;
-      if (mark && mark->name[0]) {
-        wmemcpy(marks.hover_name, mark->name, sizeof marks.hover_name / sizeof *marks.hover_name);
-      } else {
-        swprintf(marks.hover_name, sizeof marks.hover_name / sizeof *marks.hover_name,
-                 L"Chapter %u", (unsigned)i + 1);
-      }
-    }
+    // First pixel belonging to this chapter. Rounding down by half a
+    // pixel can put the label several seconds before a long chapter.
+    if (x + 1 < seek.right && control_scrub_time(t, seek, x) < timestamp) ++x;
+    if (!marks.count || marks.positions[marks.count - 1] != x)
+      marks.positions[marks.count++] = x;
   }
+  marks.have_previous = previous != 0;
+  marks.have_next = next != 0;
+  control_chapter_label(play, previous, marks.previous_name);
+  control_chapter_label(play, next, marks.next_name);
+  control_chapter_label(play, label, marks.hover_name);
   LeaveCriticalSection(&play->mutex);
   return marks;
 }
 
-static void control_seek_chapter(struct playback* play, RECT seek, bool next) {
+static void control_chapter_key(struct playback* play, bool next) {
   struct control_timeline t = control_timeline(play);
-  struct control_marks marks = control_markers(play, t, seek, (POINT){-1, -1});
+  struct control_marks marks = control_markers(play, t, (RECT){0}, (POINT){-1, -1});
   if (next ? marks.have_next : marks.have_previous)
     control_seek(play, t, next ? marks.next : marks.previous);
 }
 
-static void draw_chapter_marks(HDC canvas, RECT seek, POINT pointer, int dpi,
-                               struct control_timeline t, const struct control_marks* marks) {
-  int middle = (seek.top + seek.bottom) / 2;
-  int half = MulDiv(7, dpi, 96);
-  for (int i = 0; i < marks->count; ++i) {
-    int x = marks->positions[i];
-    control_fill(canvas, (RECT){x, middle - half, x + 1, middle + half}, RGB(232, 179, 100));
-  }
-  int label_height = MulDiv(24, dpi, 96), gap = max(1, MulDiv(3, dpi, 96));
-  if (t.end > t.first && PtInRect(&seek, pointer) && seek.top >= label_height + gap) {
-    wchar_t time[32], label[132];
-    bool chapter = marks->hover_name[0] != 0;
-    int64_t target = chapter ? marks->hover_time : control_scrub_time(t, seek, pointer.x);
-    control_time(time, (int64_t)min(pts_interval(t.first, target), (uint64_t)INT64_MAX));
-    swprintf(label, sizeof label / sizeof *label, L"%ls%ls%ls",
-             time, chapter ? L"  ·  " : L"", marks->hover_name);
-    SIZE size = {0};
-    GetTextExtentPoint32W(canvas, label, (int)wcslen(label), &size);
-    int width = min(seek.right - seek.left, size.cx + MulDiv(16, dpi, 96));
-    int anchor = chapter ? marks->hover_x : pointer.x;
-    int left = max(seek.left, min(anchor - width / 2, seek.right - width));
-    RECT box = {left, seek.top - label_height - gap, left + width, seek.top - gap};
-    control_fill(canvas, box, RGB(41, 47, 53));
-    control_text(canvas, box, label, DT_CENTER);
-  }
+enum control_button {
+  CONTROL_NONE, CONTROL_TOGGLE, CONTROL_BACK, CONTROL_AHEAD,
+  CONTROL_PREVIOUS, CONTROL_NEXT, CONTROL_MUTE, CONTROL_VOLUME, CONTROL_STATUS,
+};
+
+static enum control_button control_hit(const struct control_layout* l, POINT p) {
+  if (PtInRect(&l->toggle, p)) return CONTROL_TOGGLE;
+  if (PtInRect(&l->back, p)) return CONTROL_BACK;
+  if (PtInRect(&l->ahead, p)) return CONTROL_AHEAD;
+  if (PtInRect(&l->previous, p)) return CONTROL_PREVIOUS;
+  if (PtInRect(&l->next, p)) return CONTROL_NEXT;
+  if (PtInRect(&l->mute, p)) return CONTROL_MUTE;
+  if (PtInRect(&l->volume, p)) return CONTROL_VOLUME;
+  return PtInRect(&l->status, p) ? CONTROL_STATUS : CONTROL_NONE;
 }
 
-static void draw_controls(struct playback* play, HDC canvas, RECT area) {
-  struct control_layout l = control_layout(play, area);
-  struct control_timeline t = control_timeline(play);
-  POINT pointer = {play->controls_x, play->controls_y};
-  if (!play->controls_hover && !play->controls_seek && !play->controls_volume)
-    pointer = (POINT){-1, -1};
-  struct control_marks marks = control_markers(play, t, l.seek, pointer);
-  control_fill(canvas, l.panel, RGB(23, 28, 33));
-  SetBkMode(canvas, TRANSPARENT);
-  SetTextColor(canvas, RGB(226, 234, 239));
-  RECT rail = l.seek;
-  int mid = (rail.top + rail.bottom) / 2;
-  rail.top = mid - 2;
-  rail.bottom = mid + 2;
-  control_fill(canvas, rail, RGB(63, 76, 86));
-  if (t.end > t.first && rail.right > rail.left) {
-    int64_t shown = t.position;
-    if (play->controls_seek)
-      shown = marks.hover_name[0] ? marks.hover_time : control_scrub_time(t, l.seek, pointer.x);
-    int x = control_timeline_x(t, rail, shown);
-    control_fill(canvas, (RECT){rail.left, rail.top, x, rail.bottom}, RGB(85, 206, 192));
-    control_fill(canvas, (RECT){max(rail.left, x - 1), mid - 4,
-                                min(rail.right, x + 2), mid + 4}, RGB(226, 251, 247));
+struct strip_key {
+  int width, height, dpi;
+  int previews;
+  unsigned volume;
+  bool audio, muted, loaded, playing, ended, previous, next, known;
+  enum control_button hot;
+  uint64_t elapsed, duration;
+  wchar_t status[sizeof ((struct playback*)0)->control_status / sizeof(wchar_t)];
+};
+
+static void control_button_label(wchar_t* out, size_t count, const struct strip_key* k,
+                                 const struct control_marks* marks) {
+  const wchar_t* action = L"";
+  const wchar_t* detail = k->loaded ? L"" : L"Open media first";
+  wchar_t level[48];
+  switch (k->hot) {
+    case CONTROL_TOGGLE:
+      action = k->ended ? L"Replay (Space)" : k->playing ? L"Pause (Space)" : L"Play (Space)";
+      break;
+    case CONTROL_BACK: action = L"Back 5 s (Left)"; break;
+    case CONTROL_AHEAD: action = L"Forward 5 s (Right)"; break;
+    case CONTROL_PREVIOUS:
+      action = L"Previous chapter (PgUp)";
+      if (k->loaded) detail = k->previous ? marks->previous_name :
+          marks->count ? L"No earlier chapter" : L"No chapters";
+      break;
+    case CONTROL_NEXT:
+      action = L"Next chapter (PgDn)";
+      if (k->loaded) detail = k->next ? marks->next_name :
+          marks->count ? L"No later chapter" : L"No chapters";
+      break;
+    case CONTROL_MUTE:
+      action = k->audio && k->muted ? L"Unmute (M)" : L"Mute (M)";
+      if (k->loaded && !k->audio) detail = L"No audio";
+      break;
+    case CONTROL_VOLUME:
+      action = L"Volume (Up / Down)";
+      if (k->audio) {
+        swprintf(level, 48, L"%u%%%ls", k->volume, k->muted ? L" (muted)" : L"");
+        detail = level;
+      } else if (k->loaded) detail = L"No audio";
+      break;
+    default: out[0] = 0; return;
   }
-  int dpi = (int)window_dpi(play->window);
-  draw_chapter_marks(canvas, l.seek, pointer, dpi, t, &marks);
-  control_icon(canvas, l.toggle, pointer, dpi, play->paused || play->ended ? ICON_PLAY : ICON_PAUSE,
-               play->path[0] != 0);
-  control_icon(canvas, l.back, pointer, dpi, ICON_BACK, play->path[0] != 0);
-  control_icon(canvas, l.ahead, pointer, dpi, ICON_AHEAD, play->path[0] != 0);
-  control_icon(canvas, l.previous, pointer, dpi, ICON_PREVIOUS, marks.have_previous);
-  control_icon(canvas, l.next, pointer, dpi, ICON_NEXT, marks.have_next);
-  control_icon(canvas, l.mute, pointer, dpi, play->muted || !play->volume ? ICON_MUTED : ICON_SPEAKER,
-               true);
-  if (!IsRectEmpty(&l.back)) {
-    int x = l.toggle.right;
-    control_fill(canvas, (RECT){x, l.toggle.top + 5, x + 1, l.toggle.bottom - 5}, RGB(66, 72, 76));
-    x = l.ahead.right;
-    control_fill(canvas, (RECT){x, l.toggle.top + 5, x + 1, l.toggle.bottom - 5}, RGB(66, 72, 76));
+  swprintf(out, count, L"%ls%ls%ls", action, *detail ? L"  ·  " : L"", detail);
+}
+
+// Use a few stable sizes so small resizes and changing chapter names
+// don't invalidate a cached preview. Preserve room above and on both
+// sides, even with a tall thumbnail. Very small clients keep the label.
+static SIZE control_preview_size(RECT seek, int dpi) {
+  static const int widths[] = {192, 160, 128, 96, 72};
+  int gap = max(1, MulDiv(3, dpi, 96));
+  int max_w = (seek.right - seek.left + 1) / 2;
+  int max_h = min((seek.top + 1) / 2, seek.top - MulDiv(22, dpi, 96) - 3 * gap);
+  for (size_t i = 0; i < sizeof widths / sizeof *widths; ++i) {
+    int w = min(384, MulDiv(widths[i], dpi, 96));
+    int h = min(216, MulDiv(widths[i] * 9, dpi, 96 * 16));
+    if (w <= max_w && h <= max_h) return (SIZE){w, h};
   }
-  if (!IsRectEmpty(&l.volume)) {
-    RECT meter = l.volume;
-    mid = (meter.top + meter.bottom) / 2;
-    meter.top = mid - 3;
-    meter.bottom = mid + 3;
-    control_fill(canvas, meter, RGB(63, 76, 86));
-    meter.right = meter.left + MulDiv(meter.right - meter.left, (int)play->volume, 100);
-    control_fill(canvas, meter, play->muted ? RGB(110, 125, 131) : RGB(85, 206, 192));
+  return (SIZE){0};
+}
+
+static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT pointer,
+                         struct control_timeline t, const struct control_marks* marks,
+                         const struct strip_key* k, bool status_clipped) {
+  int dpi = k->dpi;
+  int height = MulDiv(22, dpi, 96), gap = max(1, MulDiv(3, dpi, 96));
+  int bottom = seek.top - gap, limit = seek.right - seek.left;
+  if (bottom < height || limit <= 2 * gap) {
+    thumbnail_cancel(play);
+    return;
   }
-  control_fill(canvas, (RECT){0, l.status.top, area.right, area.bottom}, RGB(15, 19, 23));
-  HGDIOBJ old_font = play->status_font ? SelectObject(canvas, play->status_font) : NULL;
-  wchar_t elapsed[32], remaining[32], time[72];
-  control_time(elapsed, (int64_t)min(pts_interval(t.first, t.position), (uint64_t)INT64_MAX));
-  if (t.end > t.first) {
-    control_time(remaining, (int64_t)min(pts_interval(t.position, t.end), (uint64_t)INT64_MAX));
-    swprintf(time, sizeof time / sizeof *time, L"−%ls  /  %ls", remaining, elapsed);
+  const struct thumbnail_image* image = NULL;
+  wchar_t label[160];
+  const wchar_t* text = label;
+  if (PtInRect(&seek, pointer) && (t.end > t.first ||
+      (play->thumbnail && play->thumbnail->grid.first))) {
+    bool known = t.end > t.first;
+    int64_t target = known ? control_scrub_time(t, seek, pointer.x) : INT64_MIN;
+    SIZE preview = control_preview_size(seek, dpi);
+    image = thumbnail_request(play, target, preview.cx, preview.cy);
+    wchar_t time[32], sample[32];
+    time[0] = 0;
+    if (known) control_time(time, pts_interval(t.first, target) / UINT64_C(1000000000));
+    sample[0] = 0;
+    if (image && image->sampled)
+      control_time(sample, pts_interval(t.first, image->first) / UINT64_C(1000000000));
+    swprintf(label, sizeof label / sizeof *label, L"%ls%ls%ls%ls%ls", time,
+             image && image->draft ? L"  ·  Keyframe" :
+             sample[0] ? (known ? L"  ·  Preview " : L"Preview ") : L"", sample,
+             marks->hover_name[0] ? L"  ·  " : L"", marks->hover_name);
   } else {
-    swprintf(time, sizeof time / sizeof *time, L"--:--  /  %ls", elapsed);
+    thumbnail_cancel(play);
+    if (k->hot == CONTROL_NONE) return;
+    if (k->hot == CONTROL_STATUS) {
+      if (!status_clipped) return;
+      text = k->status;
+    } else {
+      control_button_label(label, sizeof label / sizeof *label, k, marks);
+    }
+  }
+  SIZE size = {0};
+  GetTextExtentPoint32W(canvas, text, (int)wcslen(text), &size);
+  int width = min(limit, size.cx + MulDiv(16, dpi, 96));
+  if (image) width = max(min(width, limit * 4 / 5), image->width + 2*gap);
+  int picture = image ? image->height + gap : 0;
+  // Wrap long chapter names and the expanded status when vertical room
+  // permits. The preview request size stays stable as a draft is replaced.
+  bool wrap = false;
+  if (size.cx > width - 2*gap) {
+    RECT lines = {0, 0, width - 2*gap, 0};
+    DrawTextW(canvas, text, -1, &lines, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    int space = bottom - picture - 2*gap - (image ? seek.top / 8 : 0);
+    if (size.cy > 0 && lines.bottom > size.cy && space >= 2*size.cy) {
+      height = min(lines.bottom, (space / size.cy) * size.cy) + 2*gap;
+      wrap = true;
+    }
+  }
+  int left = max(seek.left, min(pointer.x - width / 2, seek.right - width));
+  RECT box = {left, bottom - height, left + width, bottom};
+  RECT card = box;
+  card.top -= picture;
+  control_fill(canvas, card, RGB(94, 94, 94));
+  InflateRect(&card, -1, -1);
+  control_fill(canvas, card, RGB(32, 32, 32));
+  if (image) {
+    int x = left + (width - image->width) / 2;
+    thumbnail_draw(canvas, image, (RECT){x, box.top - image->height, x + image->width, box.top});
+  }
+  InflateRect(&box, -gap, wrap ? -gap : 0);
+  if (wrap) DrawTextW(canvas, text, -1, &box, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+  else control_text(canvas, box, text, DT_CENTER);
+}
+
+struct strip_cache {
+  HDC dc;
+  HBITMAP buffer;
+  HGDIOBJ original;
+  int width, height;
+  bool valid, status_clipped;
+  struct strip_key key;
+};
+
+static void strip_close(struct strip_cache* strip) {
+  if (!strip) return;
+  if (strip->original) SelectObject(strip->dc, strip->original);
+  if (strip->buffer) DeleteObject(strip->buffer);
+  if (strip->dc) DeleteDC(strip->dc);
+  free(strip);
+}
+
+// Only the rail and preview normally move every picture. Keep buttons and
+// typography in a small software surface until their inputs actually change.
+static struct strip_cache* strip_surface(struct playback* play, HDC canvas, int width, int height) {
+  if (width <= 0 || height <= 0 || width > 32768 || height > 1024) return NULL;
+  if (!play->strip) play->strip = calloc(1, sizeof *play->strip);
+  struct strip_cache* c = play->strip;
+  if (!c) return NULL;
+  if (!c->dc) c->dc = CreateCompatibleDC(canvas);
+  if (!c->dc) return NULL;
+  if (c->width < width || c->height < height) {
+    int cap = (width + 255) & ~255;
+    HBITMAP b = CreateCompatibleBitmap(canvas, cap, height);
+    if (!b) return NULL;
+    HGDIOBJ old = SelectObject(c->dc, b);
+    if (!old || old == HGDI_ERROR) {
+      DeleteObject(b);
+      return NULL;
+    }
+    if (c->buffer) DeleteObject(c->buffer);
+    else c->original = old;
+    c->buffer = b;
+    c->width = cap;
+    c->height = height;
+    c->valid = false;
+  }
+  return c;
+}
+
+static void control_seconds(struct strip_key* key, struct control_timeline t) {
+  // Derive both counters from the same boundary. Independently rounding
+  // the remainder makes it change a fraction of a second before elapsed.
+  uint64_t span = pts_interval(t.first, t.end);
+  key->known = span != 0;
+  key->duration = span / UINT64_C(1000000000);
+  key->elapsed = pts_interval(t.first, t.position) / UINT64_C(1000000000);
+  if (key->known) key->elapsed = min(key->elapsed, key->duration);
+}
+
+static bool control_rows(HDC canvas, const struct control_layout* l,
+                         const struct strip_key* k, HFONT font) {
+  int dpi = k->dpi;
+  control_fill(canvas, (RECT){0, l->seek.bottom, l->panel.right, l->panel.bottom}, RGB(32,32,32));
+  control_icon(canvas, l->toggle, k->hot == CONTROL_TOGGLE, dpi,
+               k->playing ? ICON_PAUSE : ICON_PLAY, k->loaded);
+  control_icon(canvas, l->back, k->hot == CONTROL_BACK, dpi, ICON_BACK, k->loaded);
+  control_icon(canvas, l->ahead, k->hot == CONTROL_AHEAD, dpi, ICON_AHEAD, k->loaded);
+  control_icon(canvas, l->previous, k->hot == CONTROL_PREVIOUS, dpi, ICON_PREVIOUS, k->previous);
+  control_icon(canvas, l->next, k->hot == CONTROL_NEXT, dpi, ICON_NEXT, k->next);
+  control_icon(canvas, l->mute, k->hot == CONTROL_MUTE, dpi,
+               control_speaker(k->audio, k->muted, k->volume), k->audio);
+  const RECT groups[] = {l->back, l->previous};
+  for (int i = 0; i < 2; ++i) {
+    RECT group = groups[i];
+    if (IsRectEmpty(&group)) continue;
+    int x = group.left - MulDiv(3, dpi, 96);
+    int dy = MulDiv(4, dpi, 96);
+    control_fill(canvas, (RECT){x, group.top + dy, x + 1, group.bottom - dy}, RGB(98,98,98));
+  }
+  if (!IsRectEmpty(&l->volume)) {
+    RECT meter = l->volume;
+    int mid = (meter.top + meter.bottom) / 2;
+    meter.top = mid - MulDiv(5, dpi, 96);
+    meter.bottom = mid + MulDiv(5, dpi, 96);
+    control_fill(canvas, meter, RGB(5,5,5));
+    InflateRect(&meter, -1, -1);
+    control_fill(canvas, meter, k->audio ? RGB(55,55,55) : RGB(41,41,41));
+    if (k->audio) {
+      meter.right = meter.left + MulDiv(meter.right - meter.left, (int)k->volume, 100);
+      control_fill(canvas, meter, k->muted ? RGB(79,79,79) :
+          k->hot == CONTROL_VOLUME ? RGB(141,199,222) : RGB(173,184,190));
+    }
+  }
+  control_fill(canvas, (RECT){0, l->status.top, l->panel.right, l->panel.bottom}, RGB(2,2,2));
+  if (IsRectEmpty(&l->status)) return false;
+  HGDIOBJ old = font ? SelectObject(canvas, font) : NULL;
+  SetBkMode(canvas, TRANSPARENT);
+  SetTextColor(canvas, RGB(245,245,245));
+  wchar_t elapsed[32], remaining[32], time[72];
+  control_time(elapsed, k->elapsed);
+  if (k->known) {
+    control_time(remaining, k->duration - k->elapsed);
+    swprintf(time, 72, L"−%ls  /  %ls", remaining, elapsed);
+  } else {
+    swprintf(time, 72, L"--:--  /  %ls", elapsed);
   }
   SIZE length = {0};
   GetTextExtentPoint32W(canvas, time, (int)wcslen(time), &length);
-  RECT text = l.status;
-  text.right = max(text.left, text.right - length.cx - 10);
-  control_text(canvas, text, play->control_status, DT_LEFT);
-  control_text(canvas, l.status, time, DT_RIGHT);
-  if (old_font) SelectObject(canvas, old_font);
+  RECT text = l->status;
+  int reserve = max(length.cx + MulDiv(10, dpi, 96), MulDiv(114, dpi, 96));
+  text.right = max(text.left, text.right - reserve);
+  // Protect the clock and a readable transport state first. Reserve
+  // a stable width for the counter so each digit change leaves the
+  // track labels in place. The status tooltip retains the full labels.
+  if (k->previews >= 0) {
+    int gap = MulDiv(10, dpi, 96);
+    int available = text.right - text.left - gap - MulDiv(72, dpi, 96);
+    const wchar_t* full = L"Previews 100%";
+    GetTextExtentPoint32W(canvas, full, (int)wcslen(full), &length);
+    bool compact = length.cx > available;
+    if (compact) GetTextExtentPoint32W(canvas, L"100%", 4, &length);
+    if (length.cx <= available) {
+      wchar_t progress[24];
+      swprintf(progress, 24, L"%ls%d%%", compact ? L"" : L"Previews ", k->previews);
+      RECT counter = text;
+      counter.left = counter.right - length.cx;
+      control_text(canvas, counter, progress, DT_RIGHT);
+      text.right = counter.left - gap;
+    }
+  }
+  GetTextExtentPoint32W(canvas, k->status, (int)wcslen(k->status), &length);
+  if (text.right > text.left) control_text(canvas, text, k->status, DT_LEFT);
+  control_text(canvas, l->status, time, DT_RIGHT);
+  if (old) SelectObject(canvas, old);
+  return length.cx > text.right - text.left;
+}
+
+static void draw_controls(struct playback* play, HDC canvas, RECT area) {
+  int dpi = (int)window_dpi(play->window);
+  struct control_layout l = control_geometry(area.right, area.bottom, dpi);
+  struct control_timeline t = control_timeline(play);
+  POINT p = {play->controls_x, play->controls_y};
+  if (!play->controls_hover && !play->controls_seek && !play->controls_volume)
+    p = (POINT){-1, -1};
+  if (play->controls_seek && !IsRectEmpty(&l.seek)) {
+    p.x = max(l.seek.left, min(p.x, l.seek.right - 1));
+    p.y = l.seek.top;
+  } else if (play->controls_volume) {
+    p.x = max(l.volume.left, min(p.x, l.volume.right - 1));
+    p.y = l.volume.top;
+  }
+  struct control_marks marks = control_markers(play, t, l.seek, p);
+  struct strip_key k;
+  memset(&k, 0, sizeof k);
+  k.width = area.right;
+  k.height = area.bottom - l.seek.bottom;
+  k.dpi = dpi;
+  k.previews = thumbnail_percent(play->thumbnail ? &play->thumbnail->grid : NULL);
+  k.audio = play->controls_audio;
+  k.volume = play->volume;
+  k.muted = play->muted;
+  k.loaded = play->path[0] != 0;
+  k.playing = k.loaded && wants_forward_playback(play);
+  k.ended = play->ended;
+  k.previous = marks.have_previous;
+  k.next = marks.have_next;
+  k.hot = control_hit(&l, p);
+  control_seconds(&k, t);
+  wmemcpy(k.status, play->control_status, wcslen(play->control_status) + 1);
+  struct strip_cache* cache = strip_surface(play, canvas, k.width, k.height);
+  if (cache && (!cache->valid || memcmp(&cache->key, &k, sizeof k))) {
+    SetViewportOrgEx(cache->dc, 0, -l.seek.bottom, NULL);
+    cache->status_clipped = control_rows(cache->dc, &l, &k, play->status_font);
+    SetViewportOrgEx(cache->dc, 0, 0, NULL);
+    memcpy(&cache->key, &k, sizeof k);
+    cache->valid = true;
+  }
+  bool status_clipped = cache && cache->status_clipped;
+  if (!cache || !BitBlt(canvas, 0, l.seek.bottom, k.width, k.height, cache->dc, 0, 0, SRCCOPY))
+    status_clipped = control_rows(canvas, &l, &k, play->status_font);
+
+  control_fill(canvas, (RECT){0, l.panel.top, area.right, l.seek.bottom}, RGB(32,32,32));
+  if (IsRectEmpty(&l.seek)) {
+    thumbnail_cancel(play);
+    return;
+  }
+  RECT rail = l.seek;
+  InflateRect(&rail, 0, -MulDiv(4, dpi, 96));
+  control_fill(canvas, rail, RGB(3,3,3));
+  InflateRect(&rail, 0, -1);
+  control_fill(canvas, rail, RGB(58,58,58));
+  if (t.end > t.first) {
+    int x = play->controls_seek ? p.x : control_timeline_x(t, rail, t.position);
+    RECT filled = rail;
+    filled.right = x;
+    control_fill(canvas, filled, RGB(46,102,128));
+    for (int i = 0; i < marks.count; ++i) {
+      int mx = marks.positions[i];
+      control_fill(canvas, (RECT){mx, rail.top, mx + 1, rail.bottom}, RGB(186,186,186));
+    }
+    int w = max(1, MulDiv(1, dpi, 96));
+    control_fill(canvas, (RECT){max(rail.left, x - w), rail.top - 1,
+                 min(rail.right, x + w + 1), rail.bottom + 1}, RGB(135,217,255));
+  }
+  SetBkMode(canvas, TRANSPARENT);
+  SetTextColor(canvas, RGB(248,248,248));
+  HGDIOBJ old = play->status_font ? SelectObject(canvas, play->status_font) : NULL;
+  control_hint(play, canvas, l.seek, p, t, &marks, &k, status_clipped);
+  if (old) SelectObject(canvas, old);
 }

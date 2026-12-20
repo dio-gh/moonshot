@@ -210,6 +210,18 @@ size_t mp4_index_track_count(const mp4_index* index);
 bool mp4_index_track(const mp4_index* index, size_t track, mp4_track_info* info);
 // The sound description of a track's primary sample description.
 bool mp4_index_sound(const mp4_index* index, size_t track, mp4_sound* sound);
+// Chapter points in movie presentation time. The name is a counted UTF-8
+// or BOM-prefixed UTF-16 string. Larger names fall back to unnamed marks.
+struct mp4_chapter_mark {
+  uint64_t time_ns;
+  size_t name_length;
+  uint8_t name[384];
+};
+// Optional, for an already opened index. Reuses its bounded metadata and
+// local sample reader. As with mp4_index_read, this can move the input
+// cursor. Absent or unsupported metadata leaves the A/V index intact.
+size_t mp4_index_chapters(mp4_index* index, struct mp4_chapter_mark* marks, size_t capacity,
+                          bool (*live)(void*), void* context);
 // Edit list entry i of a track, i below edit_count.
 bool mp4_index_edit(const mp4_index* index, size_t track, size_t i, mp4_edit* edit);
 // Sample description number (one-based) of a track.
@@ -244,6 +256,11 @@ mp4_cursor* mp4_index_cursor(const mp4_index* index, size_t track);
 mp4_cursor* mp4_index_media_cursor(const mp4_index* index, size_t track);
 void mp4_cursor_free(mp4_cursor* cursor);
 int mp4_cursor_next(mp4_cursor* cursor, mp4_sample* sample);
+// Visit the remaining samples without advancing cursor. The caller keeps
+// the cursor and its index alive throughout. Each sample is borrowed for
+// one call. Return 0 at end, 1 if visit stopped, or -1 on a table error.
+int mp4_cursor_visit_remaining(const mp4_cursor* cursor,
+                               bool (*visit)(void*, const mp4_sample*), void* context);
 
 // Read a sample/config span into a caller-owned buffer. The buffer must have
 // at least size bytes. Bounds are checked against the indexed file size.

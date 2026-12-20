@@ -34,6 +34,76 @@ pub func frame_prefix.prepare_frame_deblock!(workbuf: slice base.u8) base.status
     return status
 }
 
+// On large eight-bit inter frames the filter grids alone can span many
+// MiB. Check them in whole MI rows. Width groups never cross a row. A
+// mismatch in ANY band must disable the fast walk, so invert bit 25 of
+// each band's result before the caller ORs the flags and invert it back
+// after the join. Bit 31 always denotes failure.
+pub func frame_prefix.check_deblock_band!(workbuf: roslice base.u8, band: base.u32) base.u32 {
+    var filters : intra_filters
+    var bands : base.u64[..= 256]
+    var band : base.u64[..= 255]
+    var rows : base.u64[..= 4096]
+    var cols : base.u64[..= 8192]
+    var a : base.u64[..= 8589934592]
+    var b : base.u64[..= 8589934592]
+    var start : base.u64
+    var end : base.u64
+    var grid : base.u32
+    var active : base.u32
+    bands = this.frame_deblock_band_count().min(no_more_than: 256) as base.u64
+    if (bands < 2) or ((args.band as base.u64) >= bands) or this.tile_jobs.deblocked or
+            (this.sequence.bit_depth <> 8) or (not this.coded_inter()) or
+            (this.tile_jobs.complete <> this.expected_frame_tile_mask()) or
+            (args.workbuf.length() <> this.tile_jobs.work_len) {
+        return 0x8000_0000
+    }
+    band = (args.band & 255) as base.u64
+    rows = (((this.frame.height.min(no_more_than: 16384) + 7) >> 3) << 1) as base.u64
+    cols = (((this.frame.width.min(no_more_than: 32768) + 7) >> 3) << 1) as base.u64
+    a = ((rows * band) / bands) * cols
+    b = ((rows * (band + 1)) / bands) * cols
+    if (a >= b) or (b > (this.frame.color_luma_samples() >> 4)) {
+        return 0x8000_0000
+    }
+    start = this.inter_layout.reconstruction_size ~sat+ (2 * a)
+    end = this.inter_layout.reconstruction_size ~sat+ (2 * b)
+    if (start > end) or (end > this.inter_layout.tx_end) or (end > args.workbuf.length()) {
+        return 0x8000_0000
+    }
+    filters.reset!()
+    grid = filters.deblock_grid_flags!(grid: args.workbuf[start .. end],
+            size: b ~sat- a, width: (this.frame.width + 7) & 0xFFFF_FFF8)
+    active = 0xFF_FFFF
+    if this.inter_layout.block_end > this.inter_layout.tx_end {
+        start = this.inter_layout.tx_end ~sat+ (4 * a)
+        end = this.inter_layout.tx_end ~sat+ (4 * b)
+        if (start > end) or (end > this.inter_layout.block_end) or (end > args.workbuf.length()) {
+            return 0x8000_0000
+        }
+        active = filters.block_filter_levels(grid: args.workbuf[start .. end], size: b ~sat- a)
+    }
+    return (grid ^ 0x0200_0000) | active
+}
+
+pub func frame_prefix.commit_deblock_checks!(completed: base.u32, flags: base.u32, cell_len: base.u64) base.status {
+    if (args.completed < 2) or (args.completed <> this.frame_deblock_band_count()) or
+            this.tile_jobs.deblocked or (this.sequence.bit_depth <> 8) or (not this.coded_inter()) or
+            (this.tile_jobs.complete <> this.expected_frame_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    if this.tile_jobs.private_cell and (this.inter_layout.picture_bytes > args.cell_len) {
+        return "#short AV1 output buffer"
+    }
+    if args.flags > 0x03FF_FFFF {
+        return "#bad AV1 filter grid"
+    }
+    this.tile_jobs.deblock_active = args.flags ^ 0x0200_0000
+    this.tile_jobs.deblocked = true
+    this.tile_jobs.deblock_axis = 1
+    return ok
+}
+
 pub func frame_prefix.prepare_frame_deblock_to_cell!(workbuf: slice base.u8, cell: slice base.u8) base.status {
     var pixels : base.u64
     var tx_end : base.u64

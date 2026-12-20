@@ -81,6 +81,14 @@ static void catchup_log(struct playback* play, const char* event, double at, uin
   if (play->avsync.file) fprintf(play->avsync.file, "# %s\n", line);
 }
 
+// Opposite-sign timestamps can be farther apart than INT64_MAX.
+// Do not plan a jump from an unrepresentable signed difference.
+static bool catchup_delta(int64_t a, int64_t b, int64_t* delta) {
+  if ((b > 0 && a < INT64_MIN + b) || (b < 0 && a > INT64_MAX + b)) return false;
+  *delta = a - b;
+  return true;
+}
+
 // Called by advance() with the audio clock running, forward, after
 // presentation. media_ns is the presentation clock at the next refresh.
 static void catch_up_video(struct playback* play, double now, int64_t media_ns) {
@@ -113,8 +121,10 @@ static void catch_up_video(struct playback* play, double now, int64_t media_ns) 
   if (have_newest && play->have_decoder_position && play->decoder_position > newest)
     newest = play->decoder_position;
   struct vp9_video_timing timing = play->video_timing;
-  double fps = timing.count > 1 && timing.end_pts_ns > timing.first_pts_ns ?
-      (double)(timing.count - 1) * 1e9 / (double)(timing.end_pts_ns - timing.first_pts_ns) : 0;
+  int64_t span;
+  double fps = timing.count > 1 && timing.end_pts_ns > timing.first_pts_ns &&
+      catchup_delta(timing.end_pts_ns, timing.first_pts_ns, &span) ?
+      (double)(timing.count - 1) * 1e9 / (double)span : 0;
   // Update the cost model from the decoder's per-picture timings.
   for (unsigned i = 0; i < costs.count && index; ++i) {
     const struct decode_cost* cost = &costs.entries[(costs.first + i) % DECODE_COSTS];
@@ -149,14 +159,15 @@ static void catch_up_video(struct playback* play, double now, int64_t media_ns) 
     c->skip_run = 0;
   }
   catchup_sample(c, now, decoded);
-  int64_t newest_pts, next_pts;
+  int64_t newest_pts, next_pts, late;
   if (c->jumping || waiting || !index || !have_newest || !fps ||
-      !video_index_frame_interval(index, newest, &newest_pts, &next_pts)) {
+      !video_index_frame_interval(index, newest, &newest_pts, &next_pts) ||
+      !catchup_delta(media_ns, next_pts, &late)) {
     c->lag_s = 0;
     LeaveCriticalSection(&play->mutex);
     return;
   }
-  double lag = (double)(media_ns - next_pts) / 1e9;
+  double lag = (double)late / 1e9;
   c->lag_s = lag;
   // The measured rate includes contention. Before a second of samples, use
   // the model.
@@ -173,19 +184,20 @@ static void catch_up_video(struct playback* play, double now, int64_t media_ns) 
   double key = c->key_samples ? c->key_cost : c->inter_samples ? 3 * c->inter_cost : 0.2;
   double ready = key + c->restart_overhead + c->convert_cost + 0.03;
   uint64_t frame = newest, target = 0;
-  int64_t key_pts = 0;
+  int64_t key_pts = 0, to_key = 0;
   bool found = false;
   for (unsigned tries = 0; tries < 64; ++tries) {
     int64_t end;
     if (!video_index_adjacent_keyframe(index, frame, true, &frame) ||
         !video_index_frame_interval(index, frame, &key_pts, &end)) break;
-    if ((double)(key_pts - media_ns) / 1e9 >= ready) {
+    if (!catchup_delta(key_pts, media_ns, &to_key)) break;
+    if ((double)to_key / 1e9 >= ready) {
       target = frame;
       found = true;
       break;
     }
   }
-  double until_key = found ? (double)(key_pts - media_ns) / 1e9 : 0;
+  double until_key = found ? (double)to_key / 1e9 : 0;
   // Restart at the last decision point that still reaches the keyframe: the
   // late pictures keep playing until then. Work in progress: off unless
   // MOONSHOT_CATCHUP_JUMPS=1 until the horizon planner replaces this rule.

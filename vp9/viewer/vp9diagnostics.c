@@ -43,7 +43,12 @@ bool vp9_trace_open(struct vp9_trace* trace, const wchar_t* path) {
 void vp9_trace_paint(struct vp9_trace* trace, const struct vp9_trace_frame* frame) {
   if (trace->count) {
     const struct vp9_trace_frame* previous = &trace->frames[trace->count - 1];
-    if (previous->media_generation == frame->media_generation &&
+    // Distinct seeks before the index is ready reuse a provisional frame
+    // number. A repaint of the old picture can already have the new decoder
+    // generation. Keep the replacement even when it reuses that number.
+    if (previous->source_pts_ns == frame->source_pts_ns &&
+        previous->presentation_pts_ns == frame->presentation_pts_ns &&
+        previous->media_generation == frame->media_generation &&
         previous->decoder_generation == frame->decoder_generation &&
         previous->swap_chain_generation == frame->swap_chain_generation &&
         previous->cycle == frame->cycle && previous->index == frame->index) return;

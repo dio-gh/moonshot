@@ -234,17 +234,7 @@ static unsigned __stdcall cache_preview(void* context) {
       scan.wrap = true;
       scan.generation = c.generation;
     }
-    if (!source) {
-#ifdef WUFFS_VIEWER_AV1
-      struct matroska_roster* roster = video_index_roster(out->chapters);
-      if (roster) source = matroska_roster_open(roster, 0);
-      else
-#endif
-        _wfopen_s(&source, out->path, L"rb");
-#ifdef WUFFS_VIEWER_MP4_AUDIO
-      aac_history_bind(source);
-#endif
-    }
+    if (!source) source = open_audio_source(out);
     if (!source || _fseeki64(source, 0, SEEK_SET)) {
       fail(out, "Cannot open or rewind the native audio preview.");
       break;
@@ -601,7 +591,7 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
       break;
     }
   }
-  if (running) IAudioClient_Stop(client);
+  hr = finish_stream(client, running, hr);
   free(staged);
   return hr;
 }

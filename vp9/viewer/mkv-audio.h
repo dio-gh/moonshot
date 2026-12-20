@@ -5,6 +5,9 @@
 
 // Native TrackNumber (Matroska) or track_ID (MP4). Zero chooses the default.
 void mkv_audio_choices(FILE* source, struct audio_choices* choices);
+// Synchronous on the count worker only. Clear after the extent scan.
+// Progress is a byte offset, never evidence of a valid video Cluster.
+void mkv_audio_scan_progress(void (*progress)(void*, uint64_t), void* context);
 struct matroska_chapter_data;
 // As above, optionally collecting early or SeekHead-indexed Chapters. A
 // successful survey can have no audio. Pass a zeroed chapters result.

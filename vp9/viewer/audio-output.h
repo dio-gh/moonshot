@@ -116,7 +116,16 @@ enum audio_decode_result vp9_play_native_audio_from(
 enum audio_decode_result vp9_play_native_track_from(
     FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
 bool vp9_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
-// Scan native audio packet presentation intervals without synthesizing PCM.
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+// The UI reserves one reference for the extent worker under the media
+// mutex. Pass a NULL path to discard an unclaimed reference.
+struct audio_history;
+void audio_output_prepare_scan(struct audio_history** slot, const wchar_t* path, uint64_t id);
+// Takes ownership of that reference. A NULL history keeps the caller's FILE.
+bool audio_output_scan_track(struct audio_history* history, FILE* file, uint64_t id,
+    audio_continue live, void* context, int64_t* first, int64_t* end);
+#endif
+// Scan native audio packet presentation intervals. No PCM is emitted.
 bool vp9_scan_native_audio(FILE*, audio_continue, void*, int64_t* first, int64_t* end);
 void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns);
 // Optional, once from the UI thread before releasing a paused video start.
@@ -157,6 +166,13 @@ void audio_output_release(struct audio_output* audio);
 void audio_output_destroy(struct audio_output* audio);
 
 struct audio_preview;
+// The window calls this on media replacement and shutdown. Prior workers
+// retain their old per-open history until their asynchronous release ends.
+void audio_output_reset_history(void);
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_MKV_AUDIO)
+struct video_seek_table;
+void audio_output_share_directory(const wchar_t* path, uint64_t id, struct video_seek_table* table);
+#endif
 void audio_output_set_volume(struct audio_output* audio, struct audio_preview* preview,
                              unsigned percent);
 // On an available route, follow changes of the default multimedia endpoint

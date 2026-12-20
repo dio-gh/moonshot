@@ -4,12 +4,18 @@
 #include "opus_pcm.h"
 #include "opuswebm.h"
 
+struct opus_pcm_start {
+  bool initial;
+  int64_t expected_ns, shift_ns;
+};
+
 struct opus_pcm_timeline {
   opus_play_pcm pcm;
   void* context;
   unsigned channels;
   uint32_t pre_skip;
   int64_t codec_delay_ns;
+  struct opus_pcm_start start;
 };
 
 static const uint64_t ns_per_second = UINT64_C(1000000000);
@@ -38,6 +44,8 @@ static const char* opus_pcm_set_track(struct opus_pcm_timeline* timeline,
   timeline->codec_delay_ns = track->has_codec_delay
                                  ? (int64_t)track->codec_delay_ns
                                  : opus_pcm_to_nanoseconds(pre_skip);
+  timeline->start = (struct opus_pcm_start){.initial = track->has_codec_delay && pre_skip &&
+      track->codec_delay_ns * OPUS_PLAY_SAMPLE_RATE == pre_skip * ns_per_second};
   return NULL;
 }
 
@@ -51,6 +59,27 @@ static const char* opus_pcm_select(struct opus_pcm_timeline* timeline,
                                    const struct opus_webm_packet* packet,
                                    struct opus_pcm_slice* slice) {
   uint32_t frames = packet->duration_samples;
+  // Lavf can round PTS and delay separately. For a half-tick delay
+  // and a whole-tick packet, the negative first PTS rounds down and
+  // the positive next PTS rounds up. Their half-tick intervals touch
+  // at the exact sample boundary iff the second PTS is one tick late.
+  // Keep the original timestamps on every other start. A shift applies
+  // once to the whole suffix, preserving all later gaps and overlaps.
+  struct opus_pcm_start* start = &timeline->start;
+  if (start->initial) {
+    start->initial = false;
+    uint64_t tick = packet->rounding_tick_ns;
+    uint64_t duration = (uint64_t)opus_pcm_to_nanoseconds(frames);
+    if (tick && tick < 2500000 && !packet->timestamp_ns && !packet->invisible &&
+        !packet->discard_padding_ns && timeline->pre_skip < frames && !(duration % tick) &&
+        2 * ((uint64_t)timeline->codec_delay_ns % tick) == tick)
+      start->expected_ns = (int64_t)(duration + tick);
+  } else if (start->expected_ns) {
+    if (packet->timestamp_ns == start->expected_ns && !packet->invisible && !packet->discard_padding_ns)
+      start->shift_ns = (int64_t)packet->rounding_tick_ns;
+    start->expected_ns = 0;
+  }
+  int64_t delay = timeline->codec_delay_ns + start->shift_ns;
   uint32_t begin = timeline->pre_skip < frames ? timeline->pre_skip : frames;
   timeline->pre_skip -= begin;
   uint32_t end = frames;
@@ -68,12 +97,12 @@ static const char* opus_pcm_select(struct opus_pcm_timeline* timeline,
   if (begin >= end || packet->invisible) {
     return NULL;
   }
-  if (packet->timestamp_ns < timeline->codec_delay_ns) {
+  if (packet->timestamp_ns < delay) {
     // RFC 9559 §11.2 requires decoding without presenting negative times.
     // Compare the unsigned deficit with the retained packet's duration
     // before converting it, including at the signed timestamp boundary.
     uint64_t before_zero =
-        (uint64_t)timeline->codec_delay_ns - (uint64_t)packet->timestamp_ns;
+        (uint64_t)delay - (uint64_t)packet->timestamp_ns;
     if (before_zero >= (uint64_t)opus_pcm_to_nanoseconds(end)) {
       return NULL;
     }
@@ -88,7 +117,7 @@ static const char* opus_pcm_select(struct opus_pcm_timeline* timeline,
       begin = (uint32_t)first;
     }
   }
-  int64_t timestamp = packet->timestamp_ns - timeline->codec_delay_ns;
+  int64_t timestamp = packet->timestamp_ns - delay;
   int64_t trim_ns = opus_pcm_to_nanoseconds(begin);
   if (timestamp > INT64_MAX - trim_ns) {
     return "Opus timestamp overflow";

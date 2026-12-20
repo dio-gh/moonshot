@@ -3,6 +3,7 @@
 
 pri struct frame_tile_jobs?(
     prepared : base.bool,
+    setup_bands : base.u32,
     private_cell : base.bool,
     deblocked : base.bool,
     deblock_axis : base.u32,
@@ -32,6 +33,15 @@ pub func frame_prefix.frame_tile_count() base.u32 {
         return 0
     }
     return count
+}
+
+// A scheduling hint only. The decoder still validates every tile and
+// selects the entropy context by its original raster index.
+pub func frame_prefix.frame_tile_size(index: base.u32) base.u32 {
+    if not this.tile_jobs.prepared {
+        return 0
+    }
+    return this.copy_decoder.tile_size_at(index: args.index)
 }
 
 pri func frame_prefix.expected_frame_tile_mask() base.u64 {
@@ -87,7 +97,7 @@ pub func frame_prefix.prepare_frame_tiles!(src: roslice base.u8, workbuf: slice 
     var status : base.status
     status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
             reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-            dst_len: 0, motion: args.workbuf[.. 0], private_cell: false)
+            dst_len: 0, motion: args.workbuf[.. 0], private_cell: false, parallel: false)
     return status
 }
 
@@ -102,20 +112,34 @@ pub func frame_prefix.prepare_frame_tiles_to_cell!(src: roslice base.u8, workbuf
     var status : base.status
     status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
             reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-            dst_len: args.dst_len, motion: args.motion, private_cell: true)
+            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: false)
+    return status
+}
+
+// Like prepare_frame_tiles_to_cell. If frame_setup_band_count is nonzero
+// the owner must run each band exactly once, join and commit before cloning
+// the receiver. The workspace and free motion cell stay private throughout.
+pub func frame_prefix.begin_frame_tiles_to_cell!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, motion_bank: roslice base.u8,
+        dst_len: base.u64, motion: slice base.u8) base.status {
+    var status : base.status
+    status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
+            reference_bank: args.reference_bank, motion_bank: args.motion_bank,
+            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: true)
     return status
 }
 
 pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: slice base.u8,
         reference_bank: roslice base.u8, motion_bank: roslice base.u8,
-        dst_len: base.u64, motion: slice base.u8, private_cell: base.bool) base.status {
+        dst_len: base.u64, motion: slice base.u8, private_cell: base.bool, parallel: base.bool) base.status {
     var status : base.status
     var count : base.u32
     var direct : base.bool
+    var bands : base.u32
     var output_len : base.u64
     var motion_len : base.u64
     count = this.frame_tile_count()
-    if (count == 0) or this.tile_jobs.prepared {
+    if (count == 0) or this.tile_jobs.prepared or (this.tile_jobs.setup_bands <> 0) {
         return base."#bad call sequence"
     }
     if this.coded_intra() {
@@ -132,16 +156,21 @@ pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: s
             output_len = args.dst_len
             motion_len = args.motion.length()
         }
+        // A segment map must be loaded into metadata before any tile reads
+        // it. Keep its original initialization order on segmented pictures.
+        if args.parallel and direct and (not this.frame.segments.enabled) {
+            bands = (this.frame.height + 63) >> 6
+        }
         status = this.prepare_inter_frame!(src: args.src, workbuf: args.workbuf,
                 reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-                output_len: output_len, motion_len: motion_len, direct: direct, camera: false)
+                output_len: output_len, motion_len: motion_len, direct: direct, camera: false, setup_bands: bands <> 0)
     }
     if not status.is_ok() {
         return status
     }
     if this.coded_intra() {
         this.copy_decoder.retain_entropy = this.effective_refresh_mask <> 0
-    } else if direct {
+    } else if direct and (bands == 0) {
         // All reads from the motion bank have completed. Every tile writes
         // only its own aligned rectangle of the retained motion field.
         if this.inter_layout.motion_size > args.motion.length() {
@@ -150,7 +179,8 @@ pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: s
         args.motion[.. this.inter_layout.motion_size].bulk_memset!(byte_value: 0)
     }
     this.tile_jobs.private_cell = direct
-    this.tile_jobs.prepared = true
+    this.tile_jobs.setup_bands = bands
+    this.tile_jobs.prepared = bands == 0
     this.tile_jobs.complete = 0
     this.tile_jobs.key_wavefront = false
     this.tile_jobs.deblocked = false
@@ -160,6 +190,77 @@ pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: s
     this.tile_jobs.src_len = args.src.length()
     this.tile_jobs.work_len = args.workbuf.length()
     this.tile_jobs.reference_len = args.reference_bank.length()
+    return ok
+}
+
+pub func frame_prefix.frame_setup_band_count() base.u32 {
+    return this.tile_jobs.setup_bands
+}
+
+// The receiver is immutable until commit. Split metadata and output clears
+// into disjoint slices. The motion projection alone requires row alignment.
+pub func frame_prefix.setup_frame_band!(workbuf: slice base.u8, motion_bank: roslice base.u8,
+        motion: slice base.u8, band: base.u32) base.status {
+    var status : base.status
+    var count : base.u64[..= 1024]
+    var band : base.u64[..= 1023]
+    var start : base.u32[..= 65472]
+    var rows : base.u32
+    var a : base.u64
+    var b : base.u64
+    var length : base.u64
+    var base_offset : base.u64
+    var span : base.u64
+    if (args.band >= this.tile_jobs.setup_bands) or (this.tile_jobs.setup_bands > 1024) or
+            (args.workbuf.length() <> this.tile_jobs.work_len) {
+        return base."#bad call sequence"
+    }
+    count = this.tile_jobs.setup_bands.min(no_more_than: 1024) as base.u64
+    band = (args.band & 1023) as base.u64
+    if count == 0 {
+        return base."#bad call sequence"
+    }
+    base_offset = this.inter_layout.reconstruction_size
+    length = this.inter_layout.restoration_table_end ~sat- base_offset
+    span = length.min(no_more_than: 0xFFFF_FFFF)
+    a = base_offset ~sat+ ((span * band) / count)
+    b = base_offset ~sat+ ((span * (band + 1)) / count)
+    if (span <> length) or (a > b) or (b > args.workbuf.length()) {
+        return "#short AV1 work buffer"
+    }
+    args.workbuf[a .. b].bulk_memset!(byte_value: 0)
+    start = (args.band & 1023) << 6
+    rows = this.frame.height ~sat- start
+    rows = rows.min(no_more_than: 64)
+    a = ((start >> 3) as base.u64) * (4 * (((this.frame.width + 7) >> 3) as base.u64))
+    b = a ~sat+ this.inter_motion.workbuf_len(width: this.frame.width, height: rows)
+    if (a > b) or (b > args.motion.length()) or (b > this.inter_layout.motion_size) {
+        return "#short AV1 work buffer"
+    }
+    args.motion[a .. b].bulk_memset!(byte_value: 0)
+    if this.ref_frame_mvs <> 0 {
+        a ~sat+= this.inter_layout.filter_end
+        b ~sat+= this.inter_layout.filter_end
+        if (a > b) or (b > this.inter_layout.projection_end) or (b > args.workbuf.length()) {
+            return "#short AV1 work buffer"
+        }
+        status = this.inter_motion.estimate_rows!(dst: args.workbuf[a .. b],
+                bank: args.motion_bank, width: this.frame.width, height: this.frame.height,
+                order_hint: this.hint, order_hint_bits: this.sequence.order_hint_bits, start: start, rows: rows)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+pub func frame_prefix.commit_frame_setup!(completed: base.u32) base.status {
+    if (args.completed == 0) or (args.completed <> this.tile_jobs.setup_bands) {
+        return base."#bad call sequence"
+    }
+    this.tile_jobs.setup_bands = 0
+    this.tile_jobs.prepared = true
+    this.inter_motion.source_mask = 0
     return ok
 }
 

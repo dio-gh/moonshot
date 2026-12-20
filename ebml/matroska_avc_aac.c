@@ -529,6 +529,7 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
       // its time base needs a finite one.
       if (!read_float(scanner, e, &t->time_scale)) return false;
       if (t->time_scale < 0.01) t->time_scale = 1.0;
+      t->track.rescaled_time = t->time_scale != 1.0;
       t->unsupported |= !isfinite(t->time_scale);
       return true;
     case ID_CONTENT_ENCODINGS:
@@ -612,6 +613,7 @@ static bool finish_track(struct scan* scanner) {
   // PCM, MP3, AC-3 and TrueHD need none: their frames describe themselves.
   bool packaged = t->type == (is_audio(t->track.codec) ? 2u : 1u) &&
                   (t->track.private_size || t->track.codec == MATROSKA_AAC ||
+                   (scanner->options.allow_inband_avc && t->track.codec == MATROSKA_AVC) ||
                    t->track.codec == MATROSKA_PCM || t->track.codec == MATROSKA_MP3 ||
                    t->track.codec == MATROSKA_AC3 || t->track.codec == MATROSKA_TRUEHD) &&
                   t->track.private_size <= MAX_CODEC_PRIVATE && !t->unsupported;

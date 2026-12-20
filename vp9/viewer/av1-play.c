@@ -121,11 +121,24 @@ struct av1_bridge {
 #ifdef WUFFS_AV1_LEGACY_HOST
 #include "av1_host.inc"
 #else
+#if defined(_WIN64) && defined(WUFFS_VIEWER_AV1) && !defined(WUFFS_AV1_EXTRACT)
+#define AV1_PIXEL_LOANS
+#endif
 #define WUFFS_AV1_PLAYER
 #include "av1_temporal.c"
 #endif
 #ifdef __clang__
 #pragma clang diagnostic pop
+#endif
+
+#if defined(_WIN64) && !defined(AV1_PIXEL_LOANS)
+void av1_play_enable_loans(void) {}
+bool av1_play_pin(const uint8_t* samples, void** owner, void (**release)(void*)) {
+  (void)samples;
+  (void)owner;
+  (void)release;
+  return false;
+}
 #endif
 
 #ifdef WUFFS_AV1_EXTRACT
@@ -184,6 +197,10 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
     return "Viewer requires 8/10/12-bit AV1 up to 8192 x 4320 pixels.";
   }
   bool first = !b->header_seen;
+  // One temporal unit can reconstruct a run of hidden references. Check
+  // cancellation between them so a newer seek need only wait for the
+  // current picture. process_packet already checked the first header.
+  if (!first && !b->scan && !alive(b)) return "AV1 playback stopped.";
   b->header_seen = true;
   if (b->scan && type == FRAME_KEY && !wuffs_av1__frame_prefix__shown(r)) {
     InterlockedIncrement((volatile LONG*)&av1_play_hidden_keys);
@@ -413,7 +430,17 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
     frame.i420 = b->oriented;
     if (orient[1]) video_swap_display_axes(&frame);
   }
-  if (b->display(b->context, &frame)) return true;
+#ifdef AV1_PIXEL_LOANS
+  if (host->pixels.loans && !host->grain[current][0] && !hdr_frame_converts(&frame)) {
+    struct av1_pixel_cell* cell = &host->pixels.loans->cells[host->pixels.physical[current]];
+    if (frame.i420 == cell->samples) av1_offered = cell;
+  }
+#endif
+  bool displayed = b->display(b->context, &frame);
+#ifdef AV1_PIXEL_LOANS
+  av1_offered = NULL;
+#endif
+  if (displayed) return true;
   b->stopped = true;
   return false;
 }
@@ -458,6 +485,8 @@ static bool active_host(void* opaque) {
   return alive(((sequence_host*)opaque)->player);
 }
 
+static bool capture_picture(void* opaque, const struct vp9_play_frame* f);
+
 static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_bridge* b,
                                  const char** detail) {
   *detail = "Could not read the AV1 WebM track.";
@@ -480,6 +509,14 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     return VP9_VIDEO_ERROR;
   }
   for (uint32_t i = 0; i < SEQUENCE_SLOTS; i++) host.slots[i] = -1;
+#ifdef AV1_PIXEL_LOANS
+  // Hide any outer display callback during nested reads. A reverse
+  // capture owns its own copies and never offers a clean reference.
+  struct av1_pixel_cell* outer = av1_offered;
+  bool enabled = av1_loans_enabled;
+  av1_offered = NULL;
+  if (b->display == capture_picture) av1_loans_enabled = false;
+#endif
   uint32_t start = b->seek ? b->seek->points[b->first].anchor : 0;
   enum vp9_video_result result = VP9_VIDEO_ERROR;
   if (start) {
@@ -527,6 +564,10 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
 #endif
   release_picture_bank(&host.pixels);
   release_picture_bank(&host.motion);
+#ifdef AV1_PIXEL_LOANS
+  av1_offered = outer;
+  av1_loans_enabled = enabled;
+#endif
   return result;
 }
 

@@ -105,6 +105,7 @@ struct matroska_codec_track {
   // hearing impaired, visual impaired, text descriptions, original, commentary.
   uint8_t role_flags;
   bool truncated_identity;  // A name or language did not fit the fields above.
+  bool rescaled_time;  // Block deltas are in non-unit TrackTimestampScale ticks.
   // How packets are stored: header stripping, zlib, bzlib, LZO1X or several
   // of them (all but header stripping with allow_zlib only), or none.
   // Packets give the stored bytes; matroska_content.h decodes.
@@ -281,6 +282,9 @@ struct matroska_scan_options {
   // byte by byte after the last element accepted at its level, and treats
   // truncated input as the end. strict fails at the first damaged element.
   bool strict;
+  // Viewer only. Accept an AVC track with no CodecPrivate provisionally.
+  // The consumer must prove in-band Annex B parameter sets and an IDR.
+  bool allow_inband_avc;
   // Optional. Counts the recoveries from damaged data.
   uint64_t* resyncs;
   // Optional. Info's Duration, in TimestampScale ticks, when the scan reads

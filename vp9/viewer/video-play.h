@@ -67,6 +67,27 @@ bool video_index_frame_at_time(const struct video_index* index, int64_t pts, uin
 // Seeking by time before the index exists (avc_play_seek_time). NULL when
 // the file has no exact time seek; the index then serves every seek.
 struct video_seek_table;
+// The count worker may publish the immutable timeline as soon as begin
+// succeeds. It must keep its reference and call finish exactly once, even
+// on cancellation, to release any decode worker waiting on the directory.
+struct video_seek_table* video_seek_begin(FILE* source, vp9_play_continue live, void* context);
+bool video_seek_finish(FILE* source, struct video_seek_table* table, vp9_play_continue live, void* context);
+// Optional, count worker only. Leave source exclusively with this parser
+// until finish. A different reader may signal how far it has read. Any
+// omitted progress calls are covered by the mandatory finish above.
+bool video_seek_interleave(FILE* source, struct video_seek_table* table,
+                           vp9_play_continue live, void* context);
+void video_seek_progress(void* table, uint64_t through);
+struct matroska_cluster_map;
+// Borrowed until the retained seek table is released. Never wait here.
+const struct matroska_cluster_map* video_seek_clusters(FILE* source, struct video_seek_table* table);
+// On a worker: join the count worker's walk if this time needs it. A
+// request in the verified opening can simply run linearly from the start.
+const struct matroska_cluster_map* video_seek_audio_clusters(FILE* source, void* table,
+    int64_t time_ns, vp9_play_continue live, void* context);
+// Optional simple labels only. Pass a zeroed result and release its bytes.
+bool video_seek_late_chapters(FILE* file, struct video_seek_table* table,
+    struct matroska_chapter_data* data, vp9_play_continue live, void* context);
 struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live, void* context);
 void video_seek_retain(struct video_seek_table* table);
 void video_seek_release(struct video_seek_table* table);
@@ -88,9 +109,9 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
 // H.264: whether a long-term frame may be held at the index's restart for
 // the picture at time_ns, so that a strict check from there does not count
 // and the index restarts further back. Scans slice headers (the file
-// session keeps what it scanned). False when not answered.
+// session keeps what it scanned). False when not answered or cancelled.
 bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
-                              bool* held);
+                              bool* held, vp9_play_continue live, void* context);
 enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
     const struct video_index* index, uint64_t first, video_reverse_cache* cache,
     vp9_play_display display, vp9_play_continue live, void* context, const char** detail);
@@ -130,6 +151,12 @@ static inline struct video_seek_table* video_seek_prepare(FILE* source, vp9_play
                                                           void* context) {
   (void)source, (void)live, (void)context;
   return NULL;
+}
+#define video_seek_begin video_seek_prepare
+static inline bool video_seek_finish(FILE* source, struct video_seek_table* table,
+                                    vp9_play_continue live, void* context) {
+  (void)source, (void)table, (void)live, (void)context;
+  return false;
 }
 static inline void video_seek_retain(struct video_seek_table* table) { (void)table; }
 static inline void video_seek_release(struct video_seek_table* table) { (void)table; }

@@ -248,6 +248,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
         result = IAudioClient_Start(client);
         if (FAILED(result)) break;
         running = true;
+        InterlockedExchange64(&audio->resume_floor, (LONG64)played);
         InterlockedIncrement(&audio->device_starts);
         qpc = 0;
       }
@@ -270,7 +271,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
       break;
     }
   }
-  if (running) IAudioClient_Stop(client);
+  result = finish_stream(client, running, result);
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
   free(map);
   free(staged);

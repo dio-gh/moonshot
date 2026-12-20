@@ -1667,8 +1667,13 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
   extractor.metadata = metadata;
   bool okay = initialize_extractor(&extractor, source, EBML_DEFAULT_CHUNK_SIZE);
   if (okay) {
+    // Full VP9/AV1 scans already own a 64 KiB buffer. Use all of it
+    // for regular files and check cancellation before every refill.
+    // Keep probes, bounded Cue windows and pipes on the small reader.
+    bool sequential = located && extractor.regular_file && !read_budget;
+    if (sequential) extractor.stream.chunk_size = EBML_MAX_CHUNK_SIZE;
     extractor.stream.read_budget = read_budget;
-    if (read_budget) {
+    if (read_budget || sequential) {
       extractor.stream.read_live = keep_going;
       extractor.stream.read_context = context;
     }

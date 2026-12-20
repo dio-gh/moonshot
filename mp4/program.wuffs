@@ -1,0 +1,263 @@
+// ITU-T H.222.0 (08/2023), 2.4.3.6 and 2.5.3-4. Program streams
+// with AVC carried in bounded MPEG-2 PES packets. The host supplies
+// a full packet and uses the lengths to read or concatenate payloads.
+// This lives with the other AVC transport readers, outside the H.264
+// decoder. It has no dependency on ISO BMFF box syntax.
+
+// The prefix is a routing hint. A positive result is insufficient to
+// identify the video type until a current program map has been read.
+pub func program_prefix(src: roslice base.u8) base.u32 {
+    if args.src.length() >= 4 {
+        if (args.src.peek_u32be() == 0x000001BA) or (args.src.peek_u32be() == 0x494D4B48) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// An Annex B sample starting with a non-IDR coded slice cannot be used
+// as an independent AVC restart. This common case needs no further scan.
+pub func program_inter_slice(src: roslice base.u8) base.u32 {
+    if args.src.length() >= 5 {
+        if (args.src.peek_u32be() == 1) and ((args.src[4] & 0x9F) == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
+pub struct program_packet?(
+        v_size    : base.u32,
+        v_payload : base.u32,
+        v_id      : base.u32,
+        v_track   : base.u32,
+        v_time    : base.u64,
+) + (
+        fields : field_reader,
+)
+
+pub func program_packet.size() base.u32 {
+    return this.v_size
+}
+
+pub func program_packet.payload() base.u32 {
+    return this.v_payload
+}
+
+pub func program_packet.stream_id() base.u32 {
+    return this.v_id
+}
+
+pub func program_packet.avc_track() base.u32 {
+    return this.v_track
+}
+
+// The 33-bit PTS plus one. Zero for a continuation without a timestamp.
+pub func program_packet.pts_plus_one() base.u64 {
+    return this.v_time
+}
+
+pri func program_packet.byte_at(src: roslice base.u8, at: base.u64) base.u32 {
+    if args.at < args.src.length() {
+        return args.src[args.at] as base.u32
+    }
+    return 0
+}
+
+// An IMKH recorder header precedes the first pack. Search only the
+// bounded prefix the host provides. Never resynchronize inside a PES.
+pub func program_packet.first_pack(src: roslice base.u8) base.u32 {
+    var i : base.u32
+    if this.fields.u32_at(src: args.src, at: 0) == 0x000001BA {
+        return 0
+    }
+    if this.fields.u32_at(src: args.src, at: 0) == 0x494D4B48 {
+        i = 4
+        while (i < 65536) and ((i as base.u64) < args.src.length()) {
+            if this.fields.u32_at(src: args.src, at: i as base.u64) == 0x000001BA {
+                return i
+            }
+            i ~sat+= 1
+        }
+    }
+    return 65536
+}
+
+pri func program_packet.check_crc(src: roslice base.u8) base.bool {
+    var crc : base.u32
+    var i : base.u64
+    var j : base.u32
+    crc = 0xFFFFFFFF
+    while i < args.src.length() {
+        crc ^= (args.src[i] as base.u32) << 24
+        j = 0
+        while j < 8 {
+            if (crc >> 31) <> 0 {
+                crc = (crc ~mod<< 1) ^ 0x04C11DB7
+            } else {
+                crc ~mod<<= 1
+            }
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    return crc == 0
+}
+
+// Require one unambiguous AVC stream. Bounds include the CRC field.
+// IMKH uses private data in stuffing and a non-standard map checksum.
+// Even there the map must match the packet ID and valid in-band SPS,
+// PPS and IDR of the first picture.
+pri func program_packet.read_map!(src: roslice base.u8, recorder: base.bool) base.bool {
+    var end : base.u64
+    var i : base.u64
+    var v : base.u32
+    var id : base.u32
+    var seen : base.u32
+    if (args.src.length() < 16) or (args.src.length() > 1024) {
+        return false
+    }
+    if ((args.src[6] & 0x80) == 0) or ((args.src[7] & 1) == 0) {
+        return false
+    }
+    if (not args.recorder) and (not this.check_crc(src: args.src)) {
+        return false
+    }
+    end = args.src.length() ~sat- 4
+    i = 10 + ((this.fields.u32_at(src: args.src, at: 8) >> 16) as base.u64)
+    if (i ~sat+ 2) > end {
+        return false
+    }
+    v = this.fields.u32_at(src: args.src, at: i) >> 16
+    i ~sat+= 2
+    if (v as base.u64) <> (end ~sat- i) {
+        return false
+    }
+    while i < end {
+        if (end ~sat- i) < 4 {
+            return false
+        }
+        v = this.fields.u32_at(src: args.src, at: i)
+        id = (v >> 16) & 255
+        if (id & 0xF0) == 0xE0 {
+            if (seen & ((1 as base.u32) << (id & 15))) <> 0 {
+                return false
+            }
+            seen |= (1 as base.u32) << (id & 15)
+            if (v >> 24) == 0x1B {
+                if this.v_track <> 0 {
+                    return false
+                }
+                this.v_track = id
+            }
+        }
+        i ~sat+= 4 + ((v & 65535) as base.u64)
+    }
+    return (i == end) and (this.v_track <> 0)
+}
+
+// A zero return always stops this scan. The caller does not search for
+// a new packet header inside a rejected packet.
+pub func program_packet.read!(src: roslice base.u8, recorder: base.bool) base.u32 {
+    var code : base.u32
+    var i : base.u64
+    var flags : base.u32
+    var n : base.u32
+    var stamp : base.u64
+    var valid : base.bool
+
+    this.v_track = 0
+    this.v_payload = 0
+    this.v_time = 0
+    code = this.fields.u32_at(src: args.src, at: 0)
+    if (code < 0x1B9) or (code > 0x1FF) {
+        return 0
+    }
+    this.v_id = code & 255
+    if code == 0x1B9 {
+        this.v_size = 4
+        return 1
+    }
+    if code == 0x1BA {
+        if args.src.length() < 14 {
+            return 0
+        }
+        if ((args.src[4] & 0xC4) <> 0x44) or
+                ((args.src[6] & 4) == 0) or ((args.src[8] & 4) == 0) or
+                ((args.src[9] & 1) == 0) or ((args.src[12] & 3) <> 3) {
+            return 0
+        }
+        this.v_size = 14 + ((args.src[13] & 7) as base.u32)
+        if (this.v_size as base.u64) > args.src.length() {
+            return 0
+        }
+        if not args.recorder {
+            i = 14
+            while i < (this.v_size as base.u64) {
+                if this.byte_at(src: args.src, at: i) <> 255 {
+                    return 0
+                }
+                i ~sat+= 1
+            }
+        }
+        return 1
+    }
+    if args.src.length() < 6 {
+        return 0
+    }
+    n = 6 + (this.fields.u32_at(src: args.src, at: 2) & 65535)
+    this.v_size = n
+    if (n as base.u64) > args.src.length() {
+        return 0
+    }
+    if code == 0x1BC {
+        valid = this.read_map!(src: args.src[.. (n as base.u64)], recorder: args.recorder)
+        if valid {
+            return 1
+        }
+        return 0
+    }
+    if (code & 0xF0) <> 0xE0 {
+        return 1
+    }
+
+    // MPEG-2 video PES. No scrambling. Validate the entire PTS and
+    // optional DTS before taking the sample from PES_header_data_length.
+    if (n < 10) or (args.src.length() < 10) {
+        return 0
+    }
+    if ((args.src[6] & 0xF0) <> 0x80) {
+        return 0
+    }
+    this.v_payload = 9 + (args.src[8] as base.u32)
+    if this.v_payload >= n {
+        return 0
+    }
+    flags = (args.src[7] as base.u32) >> 6
+    if flags == 0 {
+        return 1
+    }
+    if (flags == 1) or (this.v_payload < 14) or (args.src.length() < 14) {
+        return 0
+    }
+    if (((args.src[9] as base.u32) >> 4) <> flags) or
+            (((args.src[9] & args.src[11] & args.src[13]) & 1) == 0) {
+        return 0
+    }
+    if flags == 3 {
+        if (this.v_payload < 19) or (args.src.length() < 19) {
+            return 0
+        }
+        if ((args.src[14] >> 4) <> 1) or
+                (((args.src[14] & args.src[16] & args.src[18]) & 1) == 0) {
+            return 0
+        }
+    }
+    stamp = (((args.src[9] as base.u64) >> 1) & 7) << 30
+    stamp |= (args.src[10] as base.u64) << 22
+    stamp |= ((args.src[11] as base.u64) >> 1) << 15
+    stamp |= (args.src[12] as base.u64) << 7
+    stamp |= (args.src[13] as base.u64) >> 1
+    this.v_time = stamp ~sat+ 1
+    return 1
+}

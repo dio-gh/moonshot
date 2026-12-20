@@ -1,5 +1,7 @@
 #include "mkv-audio.h"
+#include "player-stage.h"
 #include "../../ebml/matroska_avc_aac.h"
+#include "../../ebml/matroska_cluster_seek.h"
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
 #include "../../opus/native_opus.h"
@@ -1019,6 +1021,8 @@ static bool samples_ns(uint64_t samples, uint32_t rate, int64_t* ns) {
 struct cue_list {
   struct matroska_cue* cues;
   size_t count, capacity;
+  const struct matroska_cluster_map* clusters;
+  bool shifted;
 };
 
 struct run {
@@ -1061,6 +1065,10 @@ struct run {
   size_t frame_size;
   bool loaded;  // frame holds the packet that process() is handling.
   struct aac_pcm_decoder aac;
+  struct aac_history_cluster lc;
+  unsigned lc_verify;
+  bool lc_checked;
+  uint64_t lc_scanned, lc_noise;
   struct ac3_pcm_decoder ac3;
   struct truehd_pcm_decoder truehd;
   bool truehd_cold;  // A seek counted TrueHD Blocks without decoding them.
@@ -1223,6 +1231,7 @@ static bool undecodable(struct run* run, const struct matroska_codec_packet* p, 
 
 // Read a packet's stored bytes into run->packet.
 static bool read_packet(struct run* run, const struct matroska_codec_packet* p) {
+  if (p->data) return true;  // hold_payload already copied this frame to packet.
   if (p->size > SIZE_MAX / 2 || p->size > MAX_FLAC_FRAME ||
       (run->track.codec == MKV_AUDIO_AAC && run->track.content.compression ==
        MATROSKA_COMPRESSION_NONE && p->size > AAC_PCM_MAX_PACKET_BYTES) ||
@@ -1386,12 +1395,25 @@ static uint32_t mp3_decode(struct run* run, const uint8_t* frame, size_t frame_s
   return frames;
 }
 
+static wuffs_base__status decode_aac(struct run* run, uint64_t offset,
+                                     const uint8_t* frame, size_t size) {
+  run->aac.key = offset;
+  uint32_t noise = MOONSHOT_STAGE_ENABLED() ? wuffs_aac__decoder__pns_state(run->aac.decoder) : 0;
+  wuffs_base__status status = aac_pcm_decode(&run->aac, &run->track.format, frame, size);
+  if (MOONSHOT_STAGE_ENABLED()) {
+    run->lc_noise += noise != wuffs_aac__decoder__pns_state(run->aac.decoder);
+    if (run->aac.scan && !(++run->lc_scanned & 4095)) {
+      MOONSHOT_STAGE(54, run->emit != NULL, run->lc_scanned, run->lc_noise, run->index, offset);
+    }
+  }
+  return status;
+}
+
 static uint32_t decode_packet(struct run* run, const struct matroska_codec_packet* p) {
   if (!load_packet(run, p)) return 0;
   wuffs_base__status status;
   if (run->track.codec == MKV_AUDIO_AAC) {
-    run->aac.key = p->offset;
-    status = aac_pcm_decode(&run->aac, &run->track.format, run->frame, run->frame_size);
+    status = decode_aac(run, p->offset, run->frame, run->frame_size);
     if (status.repr) {
       return fail_run(run, aac_pcm_unsupported(status) ? aac_pcm_unsupported_detail : status.repr),
              0;
@@ -2308,6 +2330,7 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
       run->cues = NULL;  // A Cue jump would lose the PNS state.
     }
     lead = true;
+    MOONSHOT_STAGE(52, run->emit != NULL, run->origin_ns, run->index, run->prefix_end, p->offset);
   }
   if (run->flac_gap && run->lead_found && !lead) {
     // FFmpeg drops a FLAC frame that fails, and ffplay then times the
@@ -2352,7 +2375,19 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
       !flac_follow_upto(run, FLAC_PIECES, start, position)) {
     return false;
   }
-  if (!run->emit) return true;
+  if (!run->emit) {
+    // The pinned duration walk already visits every packet. Survey LC
+    // on that walk, with the same lead, trims and Wuffs state as a seek.
+    // A failure ends checkpointing only. Playback must still encounter
+    // that packet and report its own error, even on a later distant seek.
+    if (run->aac.token) {
+      run->aac.scan = run->lead_found && !lead;
+      if (!p->data || decode_aac(run, p->offset, p->data, (size_t)p->size).repr) {
+        run->aac.token = 0;
+      }
+    }
+    return true;
+  }
 
   if (run->lead_found && !lead && !last && end_ns <= run->skip_end &&
       (!aac || run->index > run->prefix_end)) {
@@ -2368,6 +2403,7 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
     return true;
   }
   if (run->skipped) {
+    MOONSHOT_STAGE(55, run->skip_end, run->lc_scanned, run->lc_noise, run->index, p->offset);
     // AAC has traversed the skipped spectral syntax to retain its exact
     // generator state. FLAC frames decode independently.
     run->skipped = false;
@@ -2434,6 +2470,65 @@ static bool truehd_refeed(struct run* run, const struct matroska_codec_packet* p
   return detail ? fail_run(run, detail) : true;
 }
 
+// A timestamp-only Cue cannot reproduce the LC noise generator, trims
+// or overlap. Publish a boundary seen in our own walk only after the
+// next two access units have decoded with every channel present. On
+// restart both units fit before the seek threshold and are replayed by
+// aac_pcm_drain. No audio from the target or any later time is skipped.
+static bool lc_boundary(struct run* run, const struct matroska_codec_packet* held) {
+  if (!run->lc_checked) {
+    run->lc_checked = true;
+    struct aac_history_cluster p = {.ready_ns = run->skip_end};
+    if (!run->prefix_end && run->skip_end != INT64_MIN &&
+        aac_history_mkv(run->aac.token, &p, true) && p.offset > run->next.cluster_offset) {
+      run->jump = p.offset;
+      MOONSHOT_STAGE(53, run->skip_end, p.ready_ns, p.index, p.position, p.offset);
+      run->index = p.index;
+      run->position = p.position;
+      run->skip = p.skip;
+      run->aac.pending = 0;
+      wuffs_aac__decoder__restore_pns_state(run->aac.decoder, p.noise);
+      return false;
+    }
+  }
+  if (run->lc_verify) {
+    uint32_t noise;
+    if (!aac_history_step(run->aac.token, held->offset, true, &noise)) run->lc_verify = 0;
+    else if (!--run->lc_verify && time_at(run, run->position, &run->lc.ready_ns))
+      aac_history_mkv(run->aac.token, &run->lc, false);
+  }
+  if (!run->lc_verify && run->next.cluster_offset > held->cluster_offset) {
+    run->lc = (struct aac_history_cluster){
+        run->next.cluster_offset, run->index, run->position, run->skip,
+        wuffs_aac__decoder__pns_state(run->aac.decoder), 0};
+    run->lc_verify = 2;
+  }
+  return true;
+}
+
+// read_payloads only lends bytes for this callback. After processing the
+// preceding packet keep exactly one uncompressed AAC unit for the next
+// callback (or EOF). Oversize packets retain read_packet's usual refusal.
+static void hold_payload(struct run* run) {
+  if (!run->next.data) return;
+  if (run->next.size > run->packet_capacity) {
+    run->next.data = NULL;
+    return;
+  }
+  memcpy(run->packet, run->next.data, (size_t)run->next.size);
+  run->next.data = run->packet;
+}
+
+static __declspec(thread) struct {
+  void (*progress)(void*, uint64_t);
+  void* context;
+} extent_observer;
+
+void mkv_audio_scan_progress(void (*progress)(void*, uint64_t), void* context) {
+  extent_observer.progress = progress;
+  extent_observer.context = context;
+}
+
 static bool run_packet(void* context, const struct matroska_codec_packet* p) {
   struct run* run = context;
   if (run->ignore) {
@@ -2442,20 +2537,29 @@ static bool run_packet(void* context, const struct matroska_codec_packet* p) {
     return continuing(run);
   }
   run->delivered++;
+  if (!run->emit && run->track.codec == MKV_AUDIO_AAC && extent_observer.progress &&
+      (!run->pending || run->next.cluster_offset != p->cluster_offset)) {
+    extent_observer.progress(extent_observer.context, p->offset);
+  }
   if (!run->pending) {
     run->next = *p;
+    hold_payload(run);
     run->pending = true;
     return continuing(run);
   }
   struct matroska_codec_packet held = run->next;
   run->next = *p;
   if (!process(run, &held, false)) return false;
+  if (run->aac.token && run->lead_found &&
+      run->track.content.compression == MATROSKA_COMPRESSION_NONE && !lc_boundary(run, &held))
+    return false;
   // Once the lead is presented, a seek may restart at a later Cluster.
   if (run->cues && run->lead_found &&
       (run->track.codec != MKV_AUDIO_TRUEHD || run->truehd_origin_known) && chosen_jump(run)) {
     run->delivered_at_jump = run->delivered;
     return false;
   }
+  hold_payload(run);
   return true;
 }
 
@@ -2474,17 +2578,19 @@ static bool collect_cue(void* context, const struct matroska_cue* cue) {
 }
 
 static bool any_track(void* context, const struct matroska_codec_track* track) {
-  (void)context;
-  (void)track;
+  struct cue_list* cues = context;
+  if (track->codec_delay_ns || track->rescaled_time) cues->shifted = true;
   return true;
 }
 
 // The file's Cues for any track, when its SeekHead or early metadata has them.
-static void read_cues(FILE* file, uint64_t number, struct cue_list* list) {
+static void read_cues(FILE* file, uint64_t number, struct cue_list* list,
+                      audio_continue live, void* context) {
   int64_t here = _ftelli64(file);
   if (here < 0) return;
   const struct matroska_scan_options options = {
       .chunk_size = SCAN_CHUNK, .metadata_only = true, .on_cue = collect_cue,
+      .read_live = live, .read_context = context,
       .any_track_cues = true, .only_track = number, .map_pcm = true, .map_mp3 = true,
       .map_ac3 = true, .map_truehd = true, .map_vorbis = true, .allow_header_stripping = true,
       .allow_zlib = true};
@@ -2508,8 +2614,21 @@ static bool chosen_jump(struct run* run) {
       best_time = cue->time_ns;
     }
   }
-  run->jump = best;
-  return best != 0;
+  // A Cue can name a valid-looking Cluster inside a Void or packet.
+  // Verify membership in physical order, independent of timestamp order.
+  if (!best || !cues->clusters) return false;
+  size_t lo = 0, hi = cues->clusters->count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    uint64_t position = cues->clusters->entries[mid].offset;
+    if (position == best) {
+      run->jump = best;
+      return true;
+    }
+    if (position < best) lo = mid + 1;
+    else hi = mid;
+  }
+  return false;
 }
 
 static volatile long long cue_jumps, cue_replays, cue_fallbacks;
@@ -2591,7 +2710,9 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
   run->skip_end = INT64_MIN;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
   struct cue_list cues = {0};
+  struct matroska_cluster_map* own_clusters = NULL;
   int64_t here = _ftelli64(source);
+  MOONSHOT_STAGE(50, emit != NULL, skip_before_ns, id, here, 0);
   enum mkv_audio_codec codec = here < 0 ? MKV_AUDIO_NONE : select_track(source, &run->track, id, NULL);
   if (codec == MKV_AUDIO_UNSUPPORTED && run->track.content.unsupported_encoding) {
     // Encryption, for one: the track's frames cannot be read.
@@ -2647,15 +2768,18 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
     *detail = status.repr;
     goto done;
   }
-  if (emit) {
-    const struct aac_pcm_format* format = &run->track.format;
-    if (codec == MKV_AUDIO_AAC) {
-      if (!format->sbr_mode && wuffs_aac__decoder__can_scan_lc(run->aac.decoder)) {
+  bool plain_aac = codec == MKV_AUDIO_AAC &&
+      run->track.content.compression == MATROSKA_COMPRESSION_NONE;
+  const struct aac_pcm_format* format = &run->track.format;
+  if (codec == MKV_AUDIO_AAC) {
+    if (!format->sbr_mode && wuffs_aac__decoder__can_scan_lc(run->aac.decoder)) {
+      if (emit || plain_aac)
         run->aac.token = aac_history_track(source, AAC_HISTORY_MKV, run->track.number);
-      } else {
-        skip_before_ns = INT64_MIN;
-      }
+    } else {
+      skip_before_ns = INT64_MIN;
     }
+  }
+  if (emit) {
     *detail = aac_pcm_output_open(
         &run->out, run->track.rate, run->track.channels,
         format->channels > 1 ? &format->matrix : NULL);
@@ -2676,13 +2800,30 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
     if (codec == MKV_AUDIO_AC3 || codec == MKV_AUDIO_PCM ||
         codec == MKV_AUDIO_MP3 || codec == MKV_AUDIO_VORBIS || codec == MKV_AUDIO_TRUEHD ||
         (codec == MKV_AUDIO_FLAC && run->track.flac_min_block == run->track.flac_max_block)) {
-      read_cues(source, run->track.number, &cues);
-      if (cues.count) run->cues = &cues;
+      if (run->skip_end >= NS) read_cues(source, run->track.number, &cues, keep_going, context);
+      if (cues.count) {
+        cues.clusters = aac_history_clusters(source, &own_clusters);
+        if (!cues.clusters && !aac_history_directory(source,
+            cues.shifted ? INT64_MAX : skip_before_ns,
+            keep_going, context, &cues.clusters)) {
+          // Audio-only and unbound callers lack a video directory. The
+          // offset check ignores timestamp order and units. Reopens of
+          // one pinned file can keep this map, never a pathname lookup.
+          own_clusters = matroska_hevc_cluster_map_read(source, 1, keep_going, context);
+          cues.clusters = aac_history_clusters(source, &own_clusters);
+        }
+        if (cues.clusters) run->cues = &cues;
+      }
+      if (keep_going && !keep_going(context)) {
+        result = AUDIO_DECODE_STOPPED;
+        goto done;
+      }
     }
   }
 
   matroska_frame_decoder_init(&run->content, &run->track.content,
                               frame_limit(&run->track.content));
+  MOONSHOT_STAGE(51, codec, run->track.rate, run->track.number, run->aac.token, run->skip_end);
   struct matroska_scan_options options = {.chunk_size = SCAN_CHUNK,
                                           .only_track = run->track.number,
                                           .map_pcm = codec == MKV_AUDIO_PCM,
@@ -2691,8 +2832,25 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
                                           .map_truehd = codec == MKV_AUDIO_TRUEHD,
                                           .map_vorbis = codec == MKV_AUDIO_VORBIS,
                                           .allow_header_stripping = true, .allow_zlib = true};
+  if (plain_aac && (emit || run->aac.token)) {
+    // Avoid two seeks and a second read for every access unit.
+    run->packet = malloc(AAC_PCM_MAX_PACKET_BYTES);
+    if (run->packet) {
+      run->packet_capacity = AAC_PCM_MAX_PACKET_BYTES;
+      options.read_payloads = true;
+    } else if (!emit) {
+      run->aac.token = 0;
+    }
+  }
   bool scanned = !_fseeki64(source, here, SEEK_SET) &&
                  matroska_scan_with_options(source, &options, run, run_track, run_packet);
+  if (!scanned && !run->aborted && run->jump && codec == MKV_AUDIO_AAC) {
+    options.start_cluster_offset = run->jump;
+    run->jump = 0;
+    run->pending = false;
+    scanned = !_fseeki64(source, here, SEEK_SET) &&
+              matroska_scan_with_options(source, &options, run, run_track, run_packet);
+  }
   if (!scanned && !run->aborted && run->jump) {
     // Resume at the chosen Cluster. The packet held back precedes it.
     _InterlockedIncrement64(&cue_jumps);
@@ -2772,6 +2930,8 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
   if (result != AUDIO_DECODE_COMPLETE) *detail = run->detail;
 
 done:
+  MOONSHOT_STAGE(56, emit != NULL, result, run->delivered, run->lc_scanned, run->lc_noise);
+  free(own_clusters);
   free(cues.cues);
   aac_pcm_output_close(&run->out);
   aac_pcm_close(&run->aac);

@@ -50,10 +50,19 @@ void hevc_host_set_sei_hook(hevc_host* host, hevc_sei_hook hook, void* context);
 // Parameter sets may be supplied outside of access units. Each call borrows
 // one escaped NAL including the two header bytes, with no framing.
 const char* hevc_host_begin_unit(hevc_host* host, int64_t pts, uint64_t tag);
+// Optional after begin_unit, before feeding any NAL. The caller discards
+// this unit if among the next n outputs. Eligible non-reference pictures
+// can then return order and timing only (all plane pointers NULL).
+void hevc_host_preroll(hevc_host* host, uint64_t n);
+// True if a picture still waiting for output has no reconstructed pixels.
+bool hevc_host_preroll_pending(const hevc_host* host);
 const char* hevc_host_nal(hevc_host* host, const uint8_t* nal, size_t size);
 const char* hevc_host_end_unit(hevc_host* host);
 char hevc_host_unit_type(const hevc_host* host);  // K IRAP, I, P, B, or 0
 bool hevc_host_unit_hidden(const hevc_host* host);
+// A picture that would be displayed when decoding through this CRA.
+// Excludes BLA leading pictures and pictures with pic_output_flag zero.
+bool hevc_host_unit_suppressed_rasl(const hevc_host* host);
 // Optional low-latency end of stream. Seal the input, then poll outputs
 // until false. Each poll waits for just the next display-order picture.
 // Always call drain to detect any late errors including hidden pictures.

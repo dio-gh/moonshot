@@ -432,6 +432,10 @@ typedef struct {
 #endif
   size_t stride;
   size_t lengths[AV1_FRAME_SURFACES];
+#ifdef AV1_PIXEL_LOANS
+  struct av1_pixel_loans* loans;
+  uint8_t physical[SEQUENCE_PICTURES];
+#endif
 } picture_bank;
 
 typedef struct {
@@ -622,6 +626,9 @@ static const char* install_sequence(sequence_host* host, wuffs_base__slice_u8 ob
 }
 
 static size_t picture_offset(const picture_bank* bank, int index) {
+#ifdef AV1_PIXEL_LOANS
+  if (bank->loans) index = bank->physical[index];
+#endif
   return (size_t)index * bank->stride;
 }
 
@@ -630,7 +637,17 @@ static wuffs_base__slice_u8 picture_bytes(const picture_bank* bank, int index) {
                                   bank->lengths[index]);
 }
 
+#ifdef AV1_PIXEL_LOANS
+static void av1_retire_loans(struct av1_pixel_loans* loans);
+#endif
+
 static void release_picture_bank(picture_bank* bank) {
+#ifdef AV1_PIXEL_LOANS
+  if (bank->loans) {
+    av1_retire_loans(bank->loans);
+    return;
+  }
+#endif
 #ifdef _WIN64
   if (bank->buffer.data) {
     VirtualFree(bank->buffer.data, 0, MEM_RELEASE);
@@ -712,6 +729,10 @@ static bool reserve_picture(sequence_host* host, picture_bank* bank, int index, 
   bank->lengths[index] = size;
   return true;
 }
+
+#ifdef AV1_PIXEL_LOANS
+#include "av1_pixel_loans.h"
+#endif
 
 static const char* reconstruct_tiles(
     sequence_host* host, uint32_t tiles, wuffs_base__slice_u8 input,
@@ -1029,7 +1050,11 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
       current++;
     }
     if (current == SEQUENCE_PICTURES ||
+#ifdef AV1_PIXEL_LOANS
+        !av1_reserve_clean(host, current, (size_t)size, width, height, depth, layout) ||
+#else
         !reserve_picture(host, &host->pixels, current, (size_t)size) ||
+#endif
         !reserve_picture(host, &host->motion, current, (size_t)motion_size)) {
       return "could not allocate decoded picture";
     }

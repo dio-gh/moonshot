@@ -15,7 +15,8 @@ struct vp9_seek_position {
 // Times are measured from the first presentation. Frame numbers are one-based
 // in the dialog and zero-based in the returned position.
 bool vp9_parse_seek_position(const wchar_t* text, struct vp9_seek_position* position);
-bool vp9_choose_seek_position(HWND owner, uint64_t current_frame,
+// Give audio-only inputs their elapsed time. A negative value selects video.
+bool vp9_choose_seek_position(HWND owner, uint64_t current_frame, int64_t audio_elapsed_ns,
                              struct vp9_seek_position* position);
 
 #endif

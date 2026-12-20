@@ -46,10 +46,24 @@ void vp9_renderer_set_uncapped(struct vp9_renderer* renderer, bool uncapped);
 // the first present creates the device on the calling thread.
 void vp9_renderer_prepare(struct vp9_renderer* renderer);
 void vp9_renderer_set_moving(struct vp9_renderer* renderer, bool moving);
+// Pass the window during WM_SIZING and NULL on leaving the sizing loop.
+void vp9_renderer_set_resizing(struct vp9_renderer* renderer, HWND window);
 void vp9_renderer_display_changed(struct vp9_renderer* renderer);
 bool vp9_renderer_retry_due(const struct vp9_renderer* renderer);
 uint32_t vp9_renderer_swap_chain_generation(const struct vp9_renderer* renderer);
 bool vp9_renderer_is_d3d12(const struct vp9_renderer* renderer);
+// Opt in to a separate picture surface. Call with the new aspect fit on
+// WM_SIZE and before begin. In windowed mode the strip is the dedicated
+// bottom band. Fullscreen overlays are part of the ordinary picture.
+bool vp9_renderer_layout(struct vp9_renderer* renderer, RECT picture);
+bool vp9_renderer_layout_controls(struct vp9_renderer* renderer, RECT picture, RECT strip);
+// Optional fresh strip on return from fullscreen. With a target, draw
+// the complete new strip into the begin() canvas immediately before this
+// call. The layout and strip share a commit without consuming a video flip.
+bool vp9_renderer_restore_controls(struct vp9_renderer* renderer, HWND target,
+                                   RECT picture, RECT strip);
+bool vp9_renderer_controls_composed(const struct vp9_renderer* renderer);
+bool vp9_renderer_is_composed(const struct vp9_renderer* renderer);
 bool vp9_renderer_ready(struct vp9_renderer* renderer);
 // Diagnostics: why the last vp9_renderer_ready() call failed (1: the copy
 // fence, 2: the swap chain's frame latency slot).
@@ -65,8 +79,14 @@ HDC vp9_renderer_begin(struct vp9_renderer* renderer, HDC window,
 bool vp9_renderer_hdr10(struct vp9_renderer* renderer, HWND target,
                         const struct vp9_play_frame* picture, RECT box);
 void vp9_renderer_no_overlays(struct vp9_renderer* renderer);
+// CPU-only, no renderer state. Both BGRA buffers are tightly packed,
+// top-down and disjoint. A worker can use this for thumbnail previews.
+bool vp9_scale_bgra(uint32_t* target, int tw, int th,
+                    const uint32_t* source, int sw, int sh);
 void vp9_renderer_draw(struct vp9_renderer* renderer, HDC destination,
                        const BYTE* bgra, int width, int height, RECT box);
+// Read immediately after VP9_RENDER_D3D12, before submitting the next picture.
+int64_t vp9_renderer_present_qpc(const struct vp9_renderer* renderer);
 enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
     HWND target, HDC window, RECT dirty, bool has_picture, uint32_t* present_id);
 int vp9_renderer_save_png(const BYTE* bgra, int width, int height,

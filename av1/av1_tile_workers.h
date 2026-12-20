@@ -24,7 +24,9 @@ typedef struct {
   byte_buffer scratch;
   const char* error;
   uint32_t failed_job;
+  uint32_t check_flags;
   unsigned index;
+  unsigned first_job;
   unsigned completed_jobs;
 } av1_tile_worker;
 
@@ -45,6 +47,7 @@ typedef struct av1_tile_pool {
   wuffs_base__slice_u8 references;
   wuffs_base__slice_u8 cell;
   wuffs_base__slice_u8 motion;
+  wuffs_base__slice_u8 motion_bank;
   wuffs_av1__frame_prefix* filters;  // Read-only during each band pass.
   size_t scratch_length;
   av1_pool_job run_job;
@@ -108,6 +111,18 @@ static const char* av1_decode_tile_job(av1_tile_worker* worker, uint32_t tile) {
              pool->cell, pool->motion, tile).repr;
 }
 
+static const char* av1_setup_band_job(av1_tile_worker* worker, uint32_t band) {
+  av1_tile_pool* pool = worker->pool;
+  return wuffs_av1__frame_prefix__setup_frame_band(
+             pool->filters, pool->work, pool->motion_bank, pool->motion, band).repr;
+}
+
+static const char* av1_check_band_job(av1_tile_worker* worker, uint32_t band) {
+  worker->check_flags |= wuffs_av1__frame_prefix__check_deblock_band(
+      worker->pool->filters, worker->pool->work, band);
+  return NULL;
+}
+
 static const char* av1_deblock_band_job(av1_tile_worker* worker, uint32_t band) {
   return wuffs_av1__frame_prefix__deblock_frame_band_to_cell(
              worker->pool->filters, worker->pool->work, worker->pool->cell, band).repr;
@@ -131,7 +146,7 @@ static void av1_run_pool_jobs(av1_tile_worker* worker) {
     memcpy(worker->reader, pool->prepared, sizeof *worker->reader);
   }
   // Give each participating worker a job before distributing the rest.
-  uint32_t job = worker->index;
+  uint32_t job = worker->first_job;
   for (;;) {
     const char* error = pool->run_job(worker, job);
     if (error) {
@@ -336,9 +351,29 @@ static const char* av1_tile_pool_run(
     if (!reserve_bytes(&worker->scratch, scratch_length)) {
       return "could not allocate tile scratch";
     }
+    worker->first_job = i;
     worker->completed_jobs = 0;
+    worker->check_flags = 0;
     worker->error = NULL;
     worker->failed_job = UINT32_MAX;
+  }
+  // Give the caller and the first waking lanes the largest compressed
+  // tiles. Let the OS choose cores. Only reorder a single wave, so every
+  // job still runs even on error and the join still reports the lowest
+  // failing raster index. Stable ties preserve the original order.
+  if (reader && run_job == av1_decode_tile_job && active == jobs && active > 1) {
+    uint32_t sizes[AV1_MAX_TILE_THREADS];
+    for (unsigned i = 0; i < active; ++i) {
+      uint32_t size = wuffs_av1__frame_prefix__frame_tile_size(reader, i);
+      unsigned j = i;
+      while (j && sizes[j - 1] < size) {
+        sizes[j] = sizes[j - 1];
+        pool->workers[j].first_job = pool->workers[j - 1].first_job;
+        --j;
+      }
+      sizes[j] = size;
+      pool->workers[j].first_job = i;
+    }
   }
   if (!av1_tile_pool_grow(pool, active)) {
     return "could not start tile worker";
@@ -394,7 +429,16 @@ static const char* av1_tile_pool_filter(av1_tile_pool* pool, unsigned threads,
                   wuffs_av1__frame_prefix__height(reader);
   bool parallel = bands >= 2 && threads >= 2 && area >= 512 * 1024;
   if (parallel) {
-    status = wuffs_av1__frame_prefix__prepare_frame_deblock_to_cell(reader, pool->work, pool->cell);
+    if (area >= 4 * 1024 * 1024 && wuffs_av1__frame_prefix__bit_depth(reader) == 8 &&
+        av1_coded_inter(wuffs_av1__frame_prefix__frame_type(reader))) {
+      const char* error = av1_tile_pool_run(pool, threads, bands, NULL, 0, av1_check_band_job);
+      if (error) return error;
+      uint32_t flags = 0;
+      for (unsigned i = 0; i < pool->active; ++i) flags |= pool->workers[i].check_flags;
+      status = wuffs_av1__frame_prefix__commit_deblock_checks(reader, bands, flags, pool->cell.len);
+    } else {
+      status = wuffs_av1__frame_prefix__prepare_frame_deblock_to_cell(reader, pool->work, pool->cell);
+    }
     // The full-plane high-depth check can reject padding which the serial
     // edge walk never inspects. No writes have occurred on rejection.
     if (status.repr == wuffs_base__error__bad_argument &&
@@ -484,8 +528,12 @@ static const char* av1_tile_pool_decode(
     wuffs_base__slice_u8 references, wuffs_base__slice_u8 reference_motion,
     wuffs_base__slice_u8 motion) {
   // The host publishes the two free cells only after all jobs join.
-  wuffs_base__status status = wuffs_av1__frame_prefix__prepare_frame_tiles_to_cell(
-      reader, input, work, references, reference_motion, dst.len, motion);
+  bool parallel_setup = threads >= 2 && dst.len >= 6 * 1024 * 1024;
+  wuffs_base__status status = parallel_setup
+      ? wuffs_av1__frame_prefix__begin_frame_tiles_to_cell(
+            reader, input, work, references, reference_motion, dst.len, motion)
+      : wuffs_av1__frame_prefix__prepare_frame_tiles_to_cell(
+            reader, input, work, references, reference_motion, dst.len, motion);
   if (status.repr) {
     return status.repr;
   }
@@ -496,6 +544,15 @@ static const char* av1_tile_pool_decode(
   pool->motion = motion;
   av1_key_rows rows = {0};
   const char* error;
+  uint32_t bands = wuffs_av1__frame_prefix__frame_setup_band_count(reader);
+  if (bands) {
+    pool->motion_bank = reference_motion;
+    pool->filters = reader;
+    error = av1_tile_pool_run(pool, threads, bands, NULL, 0, av1_setup_band_job);
+    if (error) return error;
+    status = wuffs_av1__frame_prefix__commit_frame_setup(reader, bands);
+    if (status.repr) return status.repr;
+  }
   if (tiles == 1 && av1_key_rows_reserve(pool, &rows, reader, threads)) {
     error = av1_key_rows_decode(pool, &rows, reader);
   } else {

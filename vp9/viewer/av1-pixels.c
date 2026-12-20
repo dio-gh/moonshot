@@ -42,9 +42,7 @@ unsigned av1_queue_limit(size_t frame_bytes, unsigned ahead) {
   return n > 6 ? 6 : n < 2 ? 2 : (unsigned)n;
 }
 
-bool av1_store(struct bitmap* bitmap, const struct vp9_play_frame* f) {
-  if (!valid(f) || !allocate_bitmap(bitmap, (f->bytes + 3) / 4)) return false;
-  memcpy(bitmap->pixels, f->i420, f->bytes);
+static void stored_frame(struct bitmap* bitmap, const struct vp9_play_frame* f) {
   bitmap->av1 = *f;
   bitmap->av1.i420 = (const uint8_t*)bitmap->pixels;
   bitmap->width = f->width;
@@ -53,6 +51,12 @@ bool av1_store(struct bitmap* bitmap, const struct vp9_play_frame* f) {
   bitmap->render_height = f->render_height ? f->render_height : f->height;
   bitmap->timestamp_ns = f->timestamp_ns;
   bitmap->view_width = bitmap->view_height = 0;
+}
+
+bool av1_store(struct bitmap* bitmap, const struct vp9_play_frame* f) {
+  if (!valid(f) || !allocate_bitmap(bitmap, (f->bytes + 3) / 4)) return false;
+  memcpy(bitmap->pixels, f->i420, f->bytes);
+  stored_frame(bitmap, f);
   return true;
 }
 
@@ -136,6 +140,7 @@ static void convert_full(uint32_t* out, const struct source* s, unsigned start_x
 }
 
 #if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+#include <tmmintrin.h>
 // For each group, eight U/V pairs cover two rows of sixteen Y samples.
 // Keep even and odd luma in separate 32-bit lanes. The largest chroma
 // term is 548*2048, the largest luma term is 298*4095 and green has two
@@ -278,11 +283,45 @@ static AVX2 __m256i average4(__m256i a, __m256i b) {
   return _mm256_srli_epi32(_mm256_add_epi32(total, _mm256_set1_epi32(2)), 2);
 }
 
-static AVX2 void quarter_avx2(uint32_t* out, const struct source* s, unsigned tw, unsigned th) {
-  for (uint32_t j = 0; j < th; ++j) {
+// Six source samples per destination pixel. The two central horizontal
+// taps are at 6i+2 and 6i+3, both in chroma cell 3i+1. Eight output
+// pixels consume 48 bytes of Y and 24 of each chroma plane, with no
+// loads outside that interval, even on the last row.
+static AVX2 __m128i sixth_luma(const uint8_t* p) {
+  __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
+      _mm_setr_epi8(2,3,8,9,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1));
+  __m128i b = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 8)),
+      _mm_setr_epi8(-1,-1,-1,-1,6,7,12,13,-1,-1,-1,-1,-1,-1,-1,-1));
+  return _mm_or_si128(a, b);
+}
+
+static AVX2 __m256i sixth_chroma(const uint8_t* p) {
+  __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
+      _mm_setr_epi8(1,1,4,4,7,7,10,10,-1,-1,-1,-1,-1,-1,-1,-1));
+  __m128i b = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 8)),
+      _mm_setr_epi8(5,5,8,8,11,11,14,14,-1,-1,-1,-1,-1,-1,-1,-1));
+  return _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_unpacklo_epi64(a, b)), _mm256_set1_epi16(128));
+}
+
+static AVX2 __m256i sixth_row(const uint8_t* p) {
+  return _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(sixth_luma(p), sixth_luma(p + 24)));
+}
+
+static AVX2 void integer_rows(uint32_t* out, const struct source* s, unsigned tw, unsigned first,
+                             unsigned end, bool sixth) {
+  for (uint32_t j = first; j < end; ++j) {
     for (uint32_t i = 0; i < tw; i += 8) {
-      tap_row a = taps16(s, i * 4, j * 4 + 1);
-      tap_row b = taps16(s, i * 4, j * 4 + 2);
+      tap_row a, b;
+      if (sixth) {
+        size_t c = s->y + (size_t)(3 * j + 1) * s->cw + 3 * i;
+        const uint8_t* p = s->bytes + (size_t)(6 * j + 2) * s->w + 6 * i;
+        __m256i u = sixth_chroma(s->bytes + c), v = sixth_chroma(s->bytes + c + s->uv);
+        a = colors16(s, sixth_row(p), u, v);
+        b = colors16(s, sixth_row(p + s->w), u, v);
+      } else {
+        a = taps16(s, i * 4, j * 4 + 1);
+        b = taps16(s, i * 4, j * 4 + 2);
+      }
       __m256i blue = average4(a.b, b.b);
       __m256i green = _mm256_slli_epi32(average4(a.g, b.g), 8);
       __m256i red = _mm256_slli_epi32(average4(a.r, b.r), 16);
@@ -313,20 +352,92 @@ static uint64_t horizontal(const struct source* s, unsigned xq, unsigned y) {
   return w ? left * (256 - w) + tap(s, x + 1, y) * w : left * 256;
 }
 
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+// For irregular downscales gather eight pairs of adjacent Y taps per
+// source row. An even X reuses one chroma sample, an odd X needs two.
+// The width check leaves at least four destination columns on the right:
+// with a source step of two or more this leaves >=4 bytes in *each*
+// chroma row for the final 32-bit load. The edge uses the scalar walk.
+static AVX2 __m256i sparse_chroma(const uint8_t* src, __m256i x, __m256i shift) {
+  __m256i pair = _mm256_i32gather_epi32((const int*)src, x, 1);
+  __m256i right = _mm256_srlv_epi32(pair, shift);
+  __m256i mask = _mm256_set1_epi32(255);
+  __m256i taps = _mm256_or_si256(_mm256_and_si256(pair, mask),
+      _mm256_slli_epi32(_mm256_and_si256(right, mask), 16));
+  return _mm256_sub_epi16(taps, _mm256_set1_epi16(128));
+}
+
+static AVX2 tap_row sparse_taps(const struct source* s, unsigned y, __m256i x) {
+  const uint8_t* chroma = s->bytes + s->y + (size_t)(y / 2) * s->cw;
+  __m256i index = _mm256_srli_epi32(x, 1);
+  __m256i shift = _mm256_slli_epi32(_mm256_and_si256(x, _mm256_set1_epi32(1)), 3);
+  __m256i u = sparse_chroma(chroma, index, shift);
+  __m256i v = sparse_chroma(chroma + s->uv, index, shift);
+  __m256i luma = _mm256_i32gather_epi32((const int*)(s->bytes + (size_t)y * s->w), x, 1);
+  luma = _mm256_shuffle_epi8(luma, _mm256_setr_epi8(
+      0,-1,1,-1,4,-1,5,-1,8,-1,9,-1,12,-1,13,-1,0,-1,1,-1,4,-1,5,-1,8,-1,9,-1,12,-1,13,-1));
+  return colors16(s, luma, u, v);
+}
+
+static AVX2 __m256i sparse_blend(__m256i a, __m256i b, __m256i wx, __m256i wy) {
+  a = _mm256_madd_epi16(a, wx);
+  b = _mm256_madd_epi16(b, wx);
+  __m256i vertical = _mm256_mullo_epi32(_mm256_sub_epi32(b, a), wy);
+  __m256i total = _mm256_add_epi32(_mm256_slli_epi32(a, 8), vertical);
+  return _mm256_srli_epi32(_mm256_add_epi32(total, _mm256_set1_epi32(32768)), 16);
+}
+
+static AVX2 unsigned sparse_span(uint32_t* out, const struct source* s, const unsigned* grid,
+                                 unsigned tw, unsigned y, unsigned fraction) {
+  __m256i wy = _mm256_set1_epi32((int)fraction);
+  unsigned i = 0;
+  for (; i + 12 <= tw; i += 8) {
+    __m256i xq = _mm256_loadu_si256((const __m256i*)(grid + i));
+    __m256i x = _mm256_srli_epi32(xq, 8);
+    __m256i w = _mm256_and_si256(xq, _mm256_set1_epi32(255));
+    __m256i wx = _mm256_or_si256(_mm256_sub_epi32(_mm256_set1_epi32(256), w),
+                                _mm256_slli_epi32(w, 16));
+    tap_row a = sparse_taps(s, y, x), b = fraction ? sparse_taps(s, y + 1, x) : a;
+    __m256i blue = sparse_blend(a.b, b.b, wx, wy);
+    __m256i green = _mm256_slli_epi32(sparse_blend(a.g, b.g, wx, wy), 8);
+    __m256i red = _mm256_slli_epi32(sparse_blend(a.r, b.r, wx, wy), 16);
+    __m256i bgra = _mm256_or_si256(_mm256_or_si256(blue, green),
+        _mm256_or_si256(red, _mm256_set1_epi32((int)0xff000000u)));
+    _mm256_storeu_si256((__m256i*)(out + i), bgra);
+  }
+  return i;
+}
+#endif
+
 // Match the renderer's integer Q8 horizontal and Q16 vertical weights,
 // including clamped edges, conversion *before* interpolation and one rounding.
 // Each 16-bit lane reaches at most 65280 horizontally, each vertical pair
 // stays below 2^24 after rounding. Skipping zero-weight taps is exact.
 static void sparse_rows(uint32_t* out, const struct source* s, unsigned tw, unsigned th,
-                        unsigned first, unsigned end) {
+                        unsigned first, unsigned end, unsigned visible_width) {
   const uint64_t pair = UINT64_C(0x0000ffff0000ffff);
   const uint64_t bias = UINT64_C(0x0000800000008000);
   out += (size_t)first * tw;
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+  unsigned grid[4096];
+  bool fast = s->depth == 8 && s->sy && tw >= 12 && tw <= 4096 && tw <= visible_width / 2 &&
+              IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
+  if (fast) {
+    for (unsigned i = 0; i < tw; ++i) grid[i] = q8(i, visible_width, tw);
+  }
+#endif
   for (unsigned j = first; j < end; ++j) {
     unsigned yq = q8(j, s->h, th);
     unsigned y = yq >> 8, w = yq & 255;
-    for (unsigned i = 0; i < tw; ++i) {
-      unsigned xq = q8(i, s->w, tw);
+    unsigned i = 0;
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+    if (fast) {
+      i = sparse_span(out, s, grid, tw, y, w);
+      out += i;
+    }
+#endif
+    for (; i < tw; ++i) {
+      unsigned xq = q8(i, visible_width, tw);
       uint64_t a = horizontal(s, xq, y);
       uint64_t b = w ? horizontal(s, xq, y + 1) : a;
       uint64_t br = ((a & pair) * (256 - w) + (b & pair) * w + bias) >> 16;
@@ -338,7 +449,28 @@ static void sparse_rows(uint32_t* out, const struct source* s, unsigned tw, unsi
 }
 
 static void convert_sparse(uint32_t* out, const struct source* s, unsigned tw, unsigned th) {
-  sparse_rows(out, s, tw, th, 0, th);
+  sparse_rows(out, s, tw, th, 0, th, s->w);
+}
+
+// A VP9 preview can read only the source taps it needs, even from the
+// padded 8-bit decoder surface. Use the actual strides for plane addresses,
+// but clamp sampling to the visible width. Never allocate a full BGRA frame.
+bool vp9_preview_i420(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th) {
+  if (!out || !f || !f->i420 || f->depth || f->layout ||
+      !vp9_play_valid_dimensions(f->width, f->height) ||
+      ((f->width | f->height | f->stride | f->storage_height) & 1) ||
+      f->stride < f->width || f->storage_height < f->height ||
+      f->stride > VP9_PLAY_DIMENSION_LIMIT || f->storage_height > VP9_PLAY_DIMENSION_LIMIT ||
+      tw <= 0 || th <= 0 || !vp9_play_valid_dimensions((uint32_t)tw, (uint32_t)th) ||
+      !allocate_bitmap(out, (size_t)tw * th)) return false;
+  size_t luma = (size_t)f->stride * f->storage_height;
+  struct source s = {.bytes = f->i420, .w = f->stride, .h = f->height, .cw = f->stride / 2,
+                     .y = luma, .uv = luma / 4, .sx = 1, .sy = 1, .depth = 8,
+                     .m = color_matrix(f->color_space, f->color_range != 0)};
+  sparse_rows(out->pixels, &s, tw, th, 0, th, f->width);
+  out->width = (unsigned)tw;
+  out->height = (unsigned)th;
+  return true;
 }
 
 #include "av1-half.inc"
@@ -349,10 +481,13 @@ static void convert_sparse(uint32_t* out, const struct source* s, unsigned tw, u
 #ifdef AV1_PIXELS_POOL
 struct full_job {
   uint32_t* out;
+  uint8_t* copy;
+  bool stream_copy;
   struct source s;
   unsigned avx2_end;  // Columns [0, avx2_end) use the AVX2 path.
   bool half;  // One output pixel per 2x2 source square.
   unsigned sparse_w, sparse_h;  // Nonzero: sparse rows of a tw x th box instead.
+  unsigned sparse_step;         // Exact AVX2 decimation by 4 or 6. Otherwise use Q8.
   const struct hdr_frame* hdr;  // Nonnull: HDR rows instead.
   volatile LONG hdr_failed;
   uint32_t rows, band_rows, bands;
@@ -382,6 +517,41 @@ static void full_band(const struct full_job* job, uint32_t first, uint32_t end) 
   if (job->avx2_end != s.w) convert_full(out, &s, job->avx2_end);
 }
 
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+// At 8K a native backup is nearly 50 MB. The playing view reads the
+// decoder surface, and the backup may never be read unless resized or
+// exported. Stream only complete cache lines within this worker's band.
+static AVX2 void stream_band(uint8_t* dst, const uint8_t* src, size_t n) {
+  size_t i = ((size_t)0 - (uintptr_t)dst) & 63;
+  if (n < i + 128) {
+    memcpy(dst, src, n);
+    return;
+  }
+  if (i) memcpy(dst, src, i);
+  for (; n - i >= 128; i += 128) {
+    for (size_t j = 0; j < 128; j += 32) {
+      _mm256_stream_si256((__m256i*)(dst + i + j), _mm256_loadu_si256((const __m256i*)(src + i + j)));
+    }
+  }
+  // Every worker must order its own streaming writes before publishing
+  // completion, including the producer that participates in the pool.
+  _mm_sfence();
+  if (i != n) memcpy(dst + i, src + i, n - i);
+}
+#endif
+
+static void copy_band(const struct full_job* job, size_t offset, size_t n) {
+  uint8_t* dst = job->copy + offset;
+  const uint8_t* src = job->s.bytes + offset;
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+  if (job->stream_copy) {
+    stream_band(dst, src, n);
+    return;
+  }
+#endif
+  memcpy(dst, src, n);
+}
+
 static void full_bands(struct full_job* job) {
   for (;;) {
     LONG band = InterlockedIncrement(&job->next_band) - 1;
@@ -391,7 +561,27 @@ static void full_bands(struct full_job* job) {
     if (job->hdr) {
       if (!hdr_frame_rows(job->hdr, first, end)) InterlockedExchange(&job->hdr_failed, 1);
     } else if (job->sparse_w) {
-      sparse_rows(job->out, &job->s, job->sparse_w, job->sparse_h, first, end);
+      const struct source* s = &job->s;
+      if (job->copy) {
+        // Every band owns distinct source rows in the queue's native
+        // backup, even at nonintegral scale ratios or odd dimensions.
+        // Convert from the immutable decoder surface, never a neighbor's
+        // possibly unfinished backup. Keep the native copy for PNG/resize.
+        size_t y0 = (size_t)first * s->h / job->sparse_h;
+        size_t y1 = (size_t)end * s->h / job->sparse_h;
+        copy_band(job, y0 * s->w, (y1 - y0) * s->w);
+        size_t uv0 = (y0 + 1) / 2, uv1 = (y1 + 1) / 2;
+        for (size_t p = 0; p < 2; ++p) {
+          size_t i = s->y + p * s->uv + uv0 * s->cw;
+          copy_band(job, i, (uv1 - uv0) * s->cw);
+        }
+      }
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+      if (job->sparse_step)
+        integer_rows(job->out, s, job->sparse_w, first, end, job->sparse_step == 6);
+      else
+#endif
+        sparse_rows(job->out, s, job->sparse_w, job->sparse_h, first, end, s->w);
     } else {
       full_band(job, first, end);
     }
@@ -421,17 +611,18 @@ static bool half_parallel(uint32_t* out, const struct source* s, unsigned avx2_e
 }
 
 // Rows of a sparse box are independent of each other.
-static bool sparse_parallel(uint32_t* out, const struct source* s, unsigned tw, unsigned th) {
-  struct full_job job = {.out = out, .s = *s, .sparse_w = tw, .sparse_h = th, .rows = th};
-  return run_bands(&job, vp9_bitmap_convert_thread_count(), 8);
+static bool sparse_parallel(uint32_t* out, const struct source* s, unsigned tw, unsigned th,
+                            unsigned step, uint8_t* copy, bool stream_copy) {
+  struct full_job job = {.out = out, .s = *s, .sparse_w = tw, .sparse_h = th, .rows = th,
+                         .sparse_step = step, .copy = copy, .stream_copy = stream_copy};
+  return run_bands(&job, vp9_bitmap_convert_thread_count(), copy ? 16 : 8);
 }
 
 // HDR rows (hdr.md section 3), all of them on the pool. Returns false when
 // one thread should do it; *ok reports whether every row converted.
 static bool hdr_parallel(const struct hdr_frame* h, uint32_t rows, bool* ok) {
   struct full_job job = {.hdr = h, .rows = rows};
-  // Every worker: the HDR conversion costs far more per pixel than the SDR
-  // paths, which keep their cap of 8 threads.
+  // Every worker: HDR conversion costs far more per pixel than SDR.
   if (!run_bands(&job, vp9_bitmap_convert_thread_count(), 64)) return false;
   *ok = !job.hdr_failed;
   return true;
@@ -445,6 +636,9 @@ static bool run_bands(struct full_job* job_pointer, uint32_t threads, uint32_t c
   if (bands > 4 * threads) bands = 4 * threads;
   // Even band starts keep 4:2:0 chroma rows aligned for full bands.
   job.band_rows = ((job.rows + bands - 1) / bands + 1) & ~1u;
+  // A 16-row 1080p band reads 64 rows of 8K luma plus its chroma.
+  // Keep the source warm for sampling after the native copy.
+  if (job.stream_copy) job.band_rows = 16;
   job.bands = (job.rows + job.band_rows - 1) / job.band_rows;
   PTP_WORK work = CreateThreadpoolWork(full_work, &job, NULL);
   if (!work) return false;
@@ -470,6 +664,18 @@ bool av1_store_view(struct bitmap* bitmap, const struct vp9_play_frame* f, int t
   return av1_store_output(bitmap, f, tw, th, false);
 }
 
+static unsigned sparse_step(const struct source* s, unsigned w, unsigned h) {
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+  if (s->sy && s->depth == 8 && !(w & 7) && IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
+    if (w * 4 == s->w && h * 4 == s->h) return 4;
+    if (w * 6 == s->w && h * 6 == s->h) return 6;
+  }
+#else
+  (void)s; (void)w; (void)h;
+#endif
+  return 0;
+}
+
 bool av1_store_output(struct bitmap* bitmap, const struct vp9_play_frame* f, int tw, int th,
                       bool hdr10) {
   if (!valid(f)) return false;
@@ -477,8 +683,31 @@ bool av1_store_output(struct bitmap* bitmap, const struct vp9_play_frame* f, int
   uint32_t vw = 0, vh = 0;
   if (tw > 0 && th > 0) av1_view_size(f, tw, th, &vw, &vh);
   size_t view = (size_t)vw * vh;
-  if (!allocate_bitmap(bitmap, native + view) || !av1_store(bitmap, f)) return false;
+  if (!allocate_bitmap(bitmap, native + view)) return false;
   bitmap->view_hdr10 = false;
+#ifdef AV1_PIXELS_POOL
+  size_t luma = (size_t)f->width * f->height;
+  if (f->depth == 8 && !f->layout && view && view <= luma / 8 && luma >= 1920u * 1080 &&
+      !hdr_frame_converts(f)) {
+    struct source s = {.bytes = f->i420, .w = f->width, .h = f->height, .cw = (f->width + 1) / 2,
+                       .sx = 1, .sy = 1, .y = luma, .uv = (f->bytes - luma) / 2, .depth = 8,
+                       .m = color_matrix(f->color_space, f->color_range != 0)};
+    bool stream_copy = false;
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+    stream_copy = f->codec == VP9_PLAY_CODEC_IMPLIED && luma > 4096u * 2160 &&
+                  IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
+#endif
+    if (sparse_parallel(bitmap->pixels + native, &s, vw, vh, sparse_step(&s, vw, vh),
+                        (uint8_t*)bitmap->pixels, stream_copy)) {
+      stored_frame(bitmap, f);
+      bitmap->view_offset = (uint32_t)native;
+      bitmap->view_width = vw;
+      bitmap->view_height = vh;
+      return true;
+    }
+  }
+#endif
+  if (!av1_store(bitmap, f)) return false;
   if (view) {
     hdr10 = hdr10 && hdr_frame_can_output_pq(f);
     // Capacity suffices, so av1_convert writes in place without reallocating.
@@ -500,8 +729,8 @@ bool av1_convert(struct bitmap* out, const struct vp9_play_frame* f, int tw, int
   return av1_convert_output(out, f, tw, th, false);
 }
 
-bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
-                        bool hdr10) {
+static bool convert_view(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
+                         bool hdr10, bool parallel) {
   if (!valid(f) || (hdr10 && !hdr_frame_can_output_pq(f))) return false;
   out->width = out->height = 0;
   out->view_hdr10 = hdr10;
@@ -518,7 +747,7 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
     hdr.hdr10 = hdr10;
     bool ok = false;
 #ifdef AV1_PIXELS_POOL
-    if (!hdr_parallel(&hdr, hdr.height, &ok))
+    if (!parallel || !hdr_parallel(&hdr, hdr.height, &ok))
 #endif
       ok = hdr_frame_rows(&hdr, 0, hdr.height);
     hdr_frame_end(&hdr);
@@ -530,7 +759,7 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
   // No approximation of a picture that needs the exact conversion (FCC and
   // YCgCo have no other path).
   if (hdr_frame_converts(f)) return false;
-  if (half_geometry(f, tw, th)) return half_convert(out, f, (unsigned)tw, (unsigned)th);
+  if (half_geometry(f, tw, th)) return half_convert(out, f, (unsigned)tw, (unsigned)th, parallel);
   bool sparse = tw > 0 && th > 0 && (uint64_t)tw * th <= (uint64_t)f->width * f->height / 8;
   uint32_t w = sparse ? (uint32_t)tw : f->width, h = sparse ? (uint32_t)th : f->height;
   if (!allocate_bitmap(out, (size_t)w * h)) return false;
@@ -545,18 +774,21 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
     .max_full = f->depth > 8 && f->color_range ? (1u << f->depth) - 1 : 0,
   };
   if (sparse) {
-#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
-    if (s.sy && s.depth == 8 && !(w & 7) && (w * 4 == s.w) && (h * 4 == s.h) &&
-        IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
-      quarter_avx2(out->pixels, &s, w, h);
-    } else
-#endif
-    {
+    unsigned step = sparse_step(&s, w, h);
 #ifdef AV1_PIXELS_POOL
-      if (!sparse_parallel(out->pixels, &s, w, h))
-#endif
-        convert_sparse(out->pixels, &s, w, h);
+    if (parallel && sparse_parallel(out->pixels, &s, w, h, step, NULL, false)) {
+      out->width = w;
+      out->height = h;
+      return true;
     }
+#endif
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
+    if (step) integer_rows(out->pixels, &s, w, 0, h, step == 6);
+    else
+#else
+    (void)step;
+#endif
+      convert_sparse(out->pixels, &s, w, h);
   } else {
     unsigned x = 0;
 #if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE) && !defined(WUFFS_CONFIG__AVOID_CPU_ARCH)
@@ -568,7 +800,7 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
 #endif
 #ifdef AV1_PIXELS_POOL
     // Display conversions only: export and --probe stay single-threaded.
-    bool done = tw > 0 && th > 0 && full_parallel(out->pixels, &s, x);
+    bool done = parallel && tw > 0 && th > 0 && full_parallel(out->pixels, &s, x);
 #else
     bool done = false;
 #endif
@@ -585,6 +817,16 @@ bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int 
   out->width = w;
   out->height = h;
   return true;
+}
+
+bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
+                        bool hdr10) {
+  return convert_view(out, f, tw, th, hdr10, true);
+}
+
+// Keep preview work on the calling thread without changing playback's worker limit.
+bool av1_convert_single(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th) {
+  return convert_view(out, f, tw, th, false, false);
 }
 
 #ifdef WUFFS_AV1_EXTRACT

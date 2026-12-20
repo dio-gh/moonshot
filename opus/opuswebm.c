@@ -54,6 +54,7 @@ enum {
   ID_SEEK_POSITION = 0x53AC,
   ID_INFO = 0x1549A966,
   ID_TIMESTAMP_SCALE = 0x2AD7B1,
+  ID_MUXING_APP = 0x4D80,
   ID_TRACKS = 0x1654AE6B,
   ID_TRACK_ENTRY = 0xAE,
   ID_TRACK_NUMBER = 0xD7,
@@ -81,6 +82,9 @@ enum {
   ID_CODEC_STATE = 0xA4,
   TRACK_AUDIO = 2,
   DEFAULT_TIMESTAMP_SCALE = 1000000,
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  INDEXED_CHUNK_SIZE = 32768,
+#endif
   // FFmpeg reads any number of TrackEntries and, by default, up to 1000
   // streams (AVFormatContext.max_streams). The table grows to this many.
   MAX_TRACKS = 65536,
@@ -131,6 +135,11 @@ struct opus_reader {
   opus_webm_track_fn on_track;
   opus_webm_packet_fn on_packet;
   bool (*keep_going)(void*);
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  opus_webm_checkpoint_fn checkpoint;
+  uint64_t file_size, last_skip_end;
+  bool checkpoint_ready;
+#endif
   uint64_t timestamp_scale;
   uint64_t cluster_timestamp;
   uint64_t segment_start;
@@ -141,6 +150,7 @@ struct opus_reader {
   uint64_t seek_id;
   uint64_t seek_position;
   uint64_t selected_track;
+  bool lavf_timestamps;
   uint64_t wanted_track;  // Nonzero: only this TrackNumber may be selected.
   double track_scale;
 #ifdef OPUS_WEBM_CONTENT_ENCODINGS
@@ -193,6 +203,29 @@ static const char* enter(struct opus_reader* reader,
 static const char* consume(struct opus_reader* reader,
                            uint64_t size,
                            uint8_t* capture) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  // Only the pinned viewer file admits jumps. The Wuffs element header
+  // already checked the parent limit. Keep the stream path on truncation.
+  if (!capture && reader->file_size && size >= INDEXED_CHUNK_SIZE) {
+    wuffs_base__io_buffer* src = &reader->stream.src;
+    uint64_t pos = wuffs_base__io_buffer__reader_position(src);
+    if (pos <= reader->file_size && size <= reader->file_size - pos) {
+      if (!continuing(reader)) return opus_webm_stopped;
+      if (_fseeki64(reader->stream.file, (int64_t)(pos + size), SEEK_SET)) return transport_error;
+      // As in the Matroska indexer, adapt to twice the inter-frame gap.
+      // Avoid reading 32 KiB of video per Block while keeping larger
+      // refills for dense runs of audio or closely spaced small frames.
+      uint64_t gap = pos - reader->last_skip_end;
+      reader->stream.chunk_size = gap < INDEXED_CHUNK_SIZE / 2
+          ? 4096 + (((size_t)gap * 2) & ~(size_t)4095) : INDEXED_CHUNK_SIZE;
+      reader->last_skip_end = pos + size;
+      src->meta = (wuffs_base__io_buffer_meta){.pos = pos + size};
+      return NULL;
+    }
+  }
+  if (reader->file_size && size > reader->stream.chunk_size)
+    reader->stream.chunk_size = INDEXED_CHUNK_SIZE;
+#endif
   while (size) {
     if (!continuing(reader)) {
       return opus_webm_stopped;
@@ -636,6 +669,7 @@ static const char* emit_block(struct opus_reader* reader,
         .discard_padding_ns = padding,
         .duration_samples = samples[i],
         .invisible = block->invisible,
+        .rounding_tick_ns = reader->lavf_timestamps ? reader->timestamp_scale : 0,
     };
     const char* error = reader->on_packet(reader->context, &packet);
     if (error) {
@@ -810,6 +844,9 @@ static const char* dispatch_block(struct opus_reader* reader, const struct opus_
     return NULL;
   }
   if (reader->info_ready && reader->tracks_ready && reader->saw_cluster_timestamp) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    reader->checkpoint_ready = true;
+#endif
     return present_block(reader, block, reader->cluster_timestamp);
   }
   if (!reader->pending) {
@@ -953,6 +990,7 @@ static const char* process_element(struct opus_reader* reader,
         }
         if (id == ID_INFO) {
           reader->timestamp_scale = DEFAULT_TIMESTAMP_SCALE;
+          reader->lavf_timestamps = false;
         }
         return enter(reader, element);
       }
@@ -969,6 +1007,9 @@ static const char* process_element(struct opus_reader* reader,
         // matroska_read_header takes the default TimestampScale.
         reader->saw_info = true;
         reader->info_ready = true;
+        // A missing Info already uses Lavf's default Segment clock.
+        // Preserve timing across stream copies that omit this element.
+        reader->lavf_timestamps = true;
       }
       if (!reader->saw_tracks || !reader->saw_info) {
         if (reader->indexed != 3 ||
@@ -1009,6 +1050,13 @@ static const char* process_element(struct opus_reader* reader,
     if (id == ID_SEEK_ID && element->size != 4) return "invalid Matroska SeekID";
     return read_integer(reader, element, id == ID_SEEK_ID ? &reader->seek_id : &reader->seek_position,
                         false);
+  }
+  if (depth == 2 && parent == ID_INFO && id == ID_MUXING_APP) {
+    uint8_t prefix[4];
+    bool fits;
+    const char* error = read_label(reader, element, prefix, sizeof prefix, &fits);
+    reader->lavf_timestamps = memcmp(prefix, "Lavf", 4) == 0;
+    return error;
   }
   if (depth == 2 && parent == ID_INFO && id == ID_TIMESTAMP_SCALE) {
     // As in FFmpeg: a repeated TimestampScale replaces the earlier one, and
@@ -1148,6 +1196,26 @@ static const char* read_stream(struct opus_reader* reader,
       error = replay_pending(reader);
       if (error) return error;
     }
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    if (reader->checkpoint_ready && reader->checkpoint && reader->file_size) {
+      reader->checkpoint_ready = false;
+      struct ebml_parent* cluster = &reader->stream.parents[1];
+      struct opus_webm_boundary point = {position, cluster->end, reader->cluster_timestamp,
+                                         cluster->unknown};
+      if (reader->checkpoint(reader->context, &point)) {
+        // Prefix metadata was selected normally. Only this complete
+        // Block and its containing Cluster change. Later Clusters cannot
+        // change the selected TrackEntry or timestamp scale.
+        if (point.position <= position || point.position > reader->file_size ||
+            point.position > point.cluster_end || point.cluster_end > reader->stream.parents[0].end ||
+            _fseeki64(input, (int64_t)point.position, SEEK_SET)) return transport_error;
+        reader->stream.depth = 2;
+        *cluster = (struct ebml_parent){EBML_ID_CLUSTER, point.unknown, point.cluster_end};
+        reader->cluster_timestamp = point.timestamp;
+        reader->stream.src.meta = (wuffs_base__io_buffer_meta){.pos = point.position};
+      }
+    }
+#endif
   }
 }
 
@@ -1160,12 +1228,15 @@ const char* opus_webm_read(FILE* input,
   return opus_webm_read_track(input, chunk_size, 0, context, on_track, on_packet, keep_going);
 }
 
-const char* opus_webm_read_track(FILE* input,
+static const char* read_selected(FILE* input,
                                  size_t chunk_size,
                                  uint64_t track,
                                  void* context,
                                  opus_webm_track_fn on_track,
                                  opus_webm_packet_fn on_packet,
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+                                 opus_webm_checkpoint_fn checkpoint,
+#endif
                                  bool (*keep_going)(void*)) {
   if (!input || !on_packet || chunk_size > EBML_MAX_CHUNK_SIZE) {
     return "invalid Opus demux arguments";
@@ -1179,6 +1250,15 @@ const char* opus_webm_read_track(FILE* input,
   reader->on_track = on_track;
   reader->on_packet = on_packet;
   reader->keep_going = keep_going;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (checkpoint && !_ftelli64(input)) {
+    int64_t size = _filelengthi64(_fileno(input));
+    if (size > 0) {
+      reader->file_size = (uint64_t)size;
+      reader->checkpoint = checkpoint;
+    }
+  }
+#endif
   reader->timestamp_scale = DEFAULT_TIMESTAMP_SCALE;
   reader->track_scale = 1.0;
   for (size_t i = 0; i < 4; ++i) reader->versions[i] = 1;
@@ -1196,3 +1276,22 @@ const char* opus_webm_read_track(FILE* input,
   free(reader);
   return error;
 }
+
+const char* opus_webm_read_track(FILE* input, size_t chunk_size, uint64_t track, void* context,
+                                 opus_webm_track_fn on_track, opus_webm_packet_fn on_packet,
+                                 bool (*keep_going)(void*)) {
+  return read_selected(input, chunk_size, track, context, on_track, on_packet,
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+                       NULL,
+#endif
+                       keep_going);
+}
+
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+const char* opus_webm_read_indexed(FILE* input, uint64_t track, void* context,
+                                 opus_webm_track_fn on_track, opus_webm_packet_fn on_packet,
+                                 bool (*keep_going)(void*), opus_webm_checkpoint_fn checkpoint) {
+  return read_selected(input, INDEXED_CHUNK_SIZE, track, context, on_track, on_packet,
+                       checkpoint, keep_going);
+}
+#endif

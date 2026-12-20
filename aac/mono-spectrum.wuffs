@@ -13,6 +13,7 @@ pri const LIBFAAC : roarray[8] base.u8 = [0x6C, 0x69, 0x62, 0x66, 0x61, 0x61, 0x
 pub struct lc_mono_spectrum?(
     noise_state : base.u32,
     scan_only : base.bool,
+    scan_table_ready : base.bool,
     allow_intensity : base.u32,
     // Whether this frame's fill elements name libfaac, as FFmpeg reads them.
     libfaac_signature : base.u32,
@@ -36,6 +37,7 @@ pub struct lc_mono_spectrum?(
     band_codebook : array[128] base.u8,
     band_scale : array[128] base.u8,
     tuple : array[16] base.u8,
+    scan_length : array[12] array[1024] base.u8,
     // The Q36 spectrum, and the float32-rounded noise draws per line.
     x : array[1024] base.u64,
     noise_raw : array[1024] base.u64,
@@ -534,6 +536,105 @@ pri func lc_mono_spectrum.read_scales!(src: roslice base.u8, count: base.u32) ba
     return ok
 }
 
+// LC history scans only need the end of each tuple.
+// Expand the short canonical codes once. Each entry includes the number
+// of sign bits. Zero sends long codes and variable-length escapes through
+// the same checked tuple reader used for synthesis.
+pri func lc_mono_spectrum.prepare_scan!() {
+    var book : base.u32[..= 12]
+    var width : base.u32[..= 11]
+    var n : base.u32
+    var at : base.u32
+    var ordinal : base.u32
+    var symbol : base.u32
+    var bits : base.u32
+    var radix : base.u32[..= 17]
+    var k : base.u32
+    var digit : base.u32
+
+    book = 1
+    while book < 12 {
+        ordinal = AAC_HUFFMAN_START[book] as base.u32
+        at = 0
+        width = 1
+        radix = AAC_HUFFMAN_RADICES[book]
+        while width <= 10,
+                inv radix >= 3,
+                inv book < 12, {
+            n = AAC_HUFFMAN_COUNTS[book][width] as base.u32
+            while (n > 0) and (ordinal < 1362),
+                    inv radix >= 3,
+                    inv book < 12,
+                    inv width <= 10, {
+                symbol = AAC_HUFFMAN_SYMBOLS[ordinal] as base.u32
+                bits = width
+                if AAC_HUFFMAN_CENTERS[book] == 0 {
+                    k = AAC_HUFFMAN_TUPLE_LENGTHS[book]
+                    while k > 0,
+                            inv book < 12,
+                            inv n > 0,
+                            inv width <= 10,
+                            inv radix >= 3, {
+                        digit = symbol % radix
+                        if (book == 11) and (digit == 16) {
+                            bits = 0
+                            break
+                        }
+                        if digit <> 0 {
+                            bits ~mod+= 1
+                        }
+                        symbol /= radix
+                        k -= 1
+                    }
+                }
+                k = (1 as base.u32) << (10 - width)
+                while (k > 0) and (at < 1024),
+                        inv n > 0,
+                        inv width <= 10,
+                        inv radix >= 3,
+                        inv book < 12, {
+                    this.scan_length[book][at] = (bits & 255) as base.u8
+                    at += 1
+                    k -= 1
+                }
+                ordinal ~mod+= 1
+                n -= 1
+            }
+            width += 1
+        }
+        while at < 1024,
+                inv book < 12, {
+            this.scan_length[book][at] = 0
+            at += 1
+        }
+        book += 1
+    }
+    this.scan_table_ready = true
+}
+
+pri func lc_mono_spectrum.skip_tuple!(src: roslice base.u8, codebook: base.u32) base.bool {
+    var pos : base.u64
+    var s : roslice base.u8
+    var prefix : base.u32
+    var bits : base.u8
+
+    pos = this.prefix.bits.bit_offset >> 3
+    if (args.codebook > 0) and (args.codebook < 12) and (pos < args.src.length()) {
+        s = args.src[pos ..]
+        // Even at bit offset 7 we have 25 bits, enough for a ten-bit
+        // code followed by all four signs. Use the normal reader at EOF.
+        if s.length() >= 4 {
+            prefix = s.peek_u32be() >> (22 - ((this.prefix.bits.bit_offset & 7) as base.u32))
+            bits = this.scan_length[args.codebook][prefix & 1023]
+            if bits <> 0 {
+                this.prefix.bits.bit_offset ~sat+= bits as base.u64
+                return true
+            }
+        }
+    }
+    return false
+}
+
 pri func lc_mono_spectrum.read_spectrum!(src: roslice base.u8,
         group_count: base.u32, max_sfb: base.u32) base.status {
     var status : base.status
@@ -553,7 +654,11 @@ pri func lc_mono_spectrum.read_spectrum!(src: roslice base.u8,
     var scale : base.u8
     var offset : base.u32
     var tuple_offset : base.u32
+    var skipped : base.bool
 
+    if this.scan_only and (not this.scan_table_ready) {
+        this.prepare_scan!()
+    }
     window_length = this.bands.window_length(short: this.prefix.saved_window_sequence == 2)
     while group < args.group_count {
         windows = this.window_group_length[group & 7] as base.u32
@@ -572,6 +677,13 @@ pri func lc_mono_spectrum.read_spectrum!(src: roslice base.u8,
                 while window < windows {
                     position = begin
                     while position < end {
+                        if this.scan_only {
+                            skipped = this.skip_tuple!(src: args.src, codebook: codebook)
+                            if skipped {
+                                position ~sat+= tuple_length
+                                continue
+                            }
+                        }
                         status = this.prefix.bits.read_spectral_tuple!(
                                 src: args.src, codebook: codebook, dst: this.tuple[..])
                         if not status.is_ok() {

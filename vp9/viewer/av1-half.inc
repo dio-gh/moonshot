@@ -128,7 +128,7 @@ static bool half_parallel(uint32_t* out, const struct source* s, unsigned avx2_e
 #endif
 
 static bool half_convert(struct bitmap* out, const struct vp9_play_frame* f,
-                         unsigned w, unsigned h) {
+                         unsigned w, unsigned h, bool parallel) {
   if (!allocate_bitmap(out, (size_t)w * h)) return false;
   struct source s = {
     .bytes = f->i420, .w = f->width, .h = f->height, .cw = w, .sx = 1, .sy = 1,
@@ -145,7 +145,9 @@ static bool half_convert(struct bitmap* out, const struct vp9_play_frame* f,
   }
 #endif
 #ifdef AV1_PIXELS_POOL
-  if (!half_parallel(out->pixels, &s, x))
+  if (!parallel || !half_parallel(out->pixels, &s, x))
+#else
+  (void)parallel;
 #endif
     half_rows(out->pixels, &s, x);
   out->width = w;

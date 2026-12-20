@@ -137,6 +137,12 @@ const char* h264_marking_scan_nal(h264_marking_scan* scan, const uint8_t* nal, s
 // Feed one access unit: begin, every NAL unit (with its header byte and
 // without a start code or length prefix), then end.
 const char* h264_host_begin_unit(h264_host* host, int64_t pts, uint64_t tag);
+// Optional after begin_unit, before feeding any NAL. The caller discards
+// this unit if among the next n outputs. Eligible non-reference frames can
+// then return order and timing only (all plane pointers NULL).
+void h264_host_preroll(h264_host* host, uint64_t n);
+// True if a picture still waiting for output has no reconstructed pixels.
+bool h264_host_preroll_pending(const h264_host* host);
 const char* h264_host_nal(h264_host* host, const uint8_t* nal, size_t size);
 const char* h264_host_end_unit(h264_host* host);
 

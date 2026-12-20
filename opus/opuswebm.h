@@ -31,6 +31,9 @@ struct opus_webm_packet {
   int64_t discard_padding_ns;
   uint32_t duration_samples;  // 48 kHz, before trimming.
   bool invisible;  // Decode for history and suppress presentation.
+  // Quantization grid for a possible double-rounded start. Zero for
+  // other muxers. The original Block timestamp above stays intact.
+  uint64_t rounding_tick_ns;
 };
 
 typedef const char* (*opus_webm_track_fn)(void*, const struct opus_webm_track*);
@@ -69,6 +72,20 @@ const char* opus_webm_read_track(FILE* input,
                                  opus_webm_track_fn on_track,
                                  opus_webm_packet_fn on_packet,
                                  bool (*keep_going)(void*));
+
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+// Decoder and demux checkpoints are paired only at complete Block boundaries.
+// The caller owns an immutable, seekable file positioned at byte zero. A
+// restore must return a boundary observed on that very file and track.
+struct opus_webm_boundary {
+  uint64_t position, cluster_end, timestamp;
+  bool unknown;
+};
+typedef bool (*opus_webm_checkpoint_fn)(void*, struct opus_webm_boundary*);
+const char* opus_webm_read_indexed(FILE* input, uint64_t track, void* context,
+                                 opus_webm_track_fn on_track, opus_webm_packet_fn on_packet,
+                                 bool (*keep_going)(void*), opus_webm_checkpoint_fn checkpoint);
+#endif
 
 #ifdef __cplusplus
 }

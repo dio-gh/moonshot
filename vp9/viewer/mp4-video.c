@@ -1,6 +1,6 @@
 // AV1 and VP9 packets from MP4 sample tables. See mp4-video.h. Each call opens
-// the MP4 index of its own handle. Sample-table walks read no payload: one
-// finds where an edited track ends, and a resumption walks to its bookmark.
+// the MP4 index of its own handle. At resume, walk to the bookmark and
+// survey only the remaining table for the edit end. Neither reads payload.
 #include "mp4-video.h"
 #include "video-orient.h"
 
@@ -148,7 +148,6 @@ struct track_source {
   mp4_index* index;
   mp4_cursor* cursor;
   mp4_track_info info;
-  size_t track;
   uint32_t movie_scale;
   bool is_av1;
   int64_t start_ns;  // mp4_video_presentation_start.
@@ -188,7 +187,6 @@ static enum vp9_video_result open_track(FILE* source, bool want_av1,
     if (s->is_av1 != want_av1) return VP9_VIDEO_NO_TRACK;
     mp4_index_track(s->index, track, &s->info);
   }
-  s->track = track;
   s->movie_scale = mp4_index_timescale(s->index);
   s->start_ns = mp4_video_presentation_start(&s->info, s->movie_scale);
   s->end = UINT64_MAX;
@@ -247,7 +245,33 @@ static enum vp9_video_result describe(struct track_source* s, struct vp9_track_m
   return VP9_VIDEO_COMPLETE;
 }
 
-// Walk the sample table once. Delivery ends after the last sample inside the
+struct sample_survey {
+  struct track_source* source;
+  vp9_play_continue keep_going;
+  void* context;
+  int64_t last, previous;
+  uint32_t duration;
+  uint64_t end;
+};
+
+static bool survey_sample(void* context, const mp4_sample* sample) {
+  struct sample_survey* q = context;
+  const struct track_source* s = q->source;
+  // Keep the same cancellation cadence across the prefix and suffix.
+  if (!((sample->ordinal + 1) % CHECK_INTERVAL) && q->keep_going && !q->keep_going(q->context)) {
+    return false;
+  }
+  if (sample->discard || !inside_edit(&s->info, s->movie_scale, sample->pts)) return true;
+  q->end = (uint64_t)sample->ordinal + 1;
+  if (sample->pts >= q->last) {
+    q->previous = q->last;
+    q->last = sample->pts;
+    q->duration = sample->duration;
+  }
+  return true;
+}
+
+// Walk the remaining table. Delivery ends after the last sample inside the
 // edit, or the last one not marked discard of a track timed by several
 // edits, so samples after it are never decoded. With metadata, report as
 // DefaultDuration the last presented sample's duration, clipped to the edit,
@@ -257,30 +281,15 @@ static enum vp9_video_result describe(struct track_source* s, struct vp9_track_m
 static enum vp9_video_result survey(struct track_source* s, vp9_play_continue keep_going,
     void* context, struct vp9_track_metadata* metadata) {
   const mp4_track_info* info = &s->info;
-  mp4_cursor* cursor = mp4_index_cursor(s->index, s->track);
-  if (!cursor) return fail("cannot read the MP4 video sample table");
-  int64_t last = INT64_MIN, previous = INT64_MIN;
-  uint32_t duration = 0;
-  uint64_t count = 0, end = 0;
-  mp4_sample sample;
-  int status;
-  while ((status = mp4_cursor_next(cursor, &sample)) > 0) {
-    if (++count % CHECK_INTERVAL == 0 && keep_going && !keep_going(context)) {
-      mp4_cursor_free(cursor);
-      return VP9_VIDEO_ERROR;
-    }
-    if (sample.discard || !inside_edit(info, s->movie_scale, sample.pts)) continue;
-    end = (uint64_t)sample.ordinal + 1;
-    if (sample.pts >= last) {
-      previous = last;
-      last = sample.pts;
-      duration = sample.duration;
-    }
-  }
-  mp4_cursor_free(cursor);
+  struct sample_survey q = {.source = s, .keep_going = keep_going, .context = context,
+                            .last = INT64_MIN, .previous = INT64_MIN};
+  int status = mp4_cursor_visit_remaining(s->cursor, survey_sample, &q);
   if (status < 0) return fail("invalid MP4 video sample table");
-  if (!end) return fail("no video sample lies inside the MP4 edit");
-  s->end = end;
+  if (status > 0) return VP9_VIDEO_ERROR;
+  if (!q.end) return fail("no remaining video sample lies inside the MP4 edit");
+  s->end = q.end;
+  int64_t last = q.last, previous = q.previous;
+  uint32_t duration = q.duration;
   int64_t start, stop, edit_end, before;
   if (metadata &&
       mp4_time_ns(last, info->timescale, info->edit_start, info->edit_delay, s->movie_scale, &start)) {
@@ -403,14 +412,19 @@ enum vp9_video_result mp4_video_extract_from(FILE* source, bool want_av1,
 #endif
   struct track_source s = {0};
   enum vp9_video_result result = open_track(source, want_av1, location, &s);
-  if (result == VP9_VIDEO_COMPLETE && (s.info.edit_start >= 0 || !s.info.edits_simple)) {
-    result = survey(&s, keep_going, context, NULL);
-  }
-  if (result == VP9_VIDEO_COMPLETE && location->sample >= s.end) {
-    result = fail("video bookmark points past available packets");
-  }
   mp4_sample sample = {0};
   for (uint64_t skipped = 0; result == VP9_VIDEO_COMPLETE; ++skipped) {
+    // The skipped prefix was already validated by this cursor. The
+    // bookmark is deliverable only if some sample at or after it is
+    // presented. Even an out-of-edit bookmark can start decoder preroll.
+    if (skipped == location->sample && (s.info.edit_start >= 0 || !s.info.edits_simple)) {
+      result = survey(&s, keep_going, context, NULL);
+      if (result != VP9_VIDEO_COMPLETE) break;
+      if (location->sample >= s.end) {
+        result = fail("video bookmark points past available packets");
+        break;
+      }
+    }
     int status = mp4_cursor_next(s.cursor, &sample);
     if (status <= 0) {
       result = fail(status ? "invalid MP4 video sample table"

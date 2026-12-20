@@ -738,7 +738,7 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
       int64_t at = timing.first_pts_ns + (int64_t)(_wtof(argv[first_time + i]) * 1e9);
       bool held = false;
       long before = avc_play_marking_reads;
-      bool answered = video_index_restart_held(index, file, at, &held);
+      bool answered = video_index_restart_held(index, file, at, &held, NULL, NULL);
       printf("redecide t=%ls %s marking_reads=%ld\n", argv[first_time + i],
              !answered ? "unanswered" : held ? "reseek" : "keep", avc_play_marking_reads - before);
     }

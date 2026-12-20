@@ -11,6 +11,8 @@ struct matroska_chapter_mark {
   bool visible;
 };
 
+// Visible markers of a simple edition. Ordered markers need the compiled
+// presentation times and are returned in matroska_program instead.
 size_t matroska_chapter_marks(const struct matroska_chapter_data* data, uint64_t edition,
                               struct matroska_chapter_mark* marks, size_t capacity);
 
@@ -31,10 +33,21 @@ struct matroska_span {
   int64_t begin_ns, finish_ns;        // Presentation timestamps.
 };
 
+// A linked chapter's text belongs to the segment defining the chapter,
+// which need not be the one containing its media. Preserve a bounded copy
+// before releasing the segment metadata, with no pointer into another file.
+struct matroska_program_mark {
+  uint64_t uid, time_ns;
+  size_t name_length;
+  uint8_t name[384];
+};
+
 struct matroska_program {
   bool ordered;
   uint64_t edition_uid;
   int64_t duration_ns;
+  size_t mark_count;
+  struct matroska_program_mark marks[256];
   size_t count;
   struct matroska_span spans[];
 };

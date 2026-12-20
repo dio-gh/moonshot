@@ -50,6 +50,26 @@ enum opus_play_result native_opus_decode_webm_track(
     unsigned* mapping_family,
     const char** detail);
 
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+#include "opuswebm.h"
+// Optional exact decoder checkpoints scoped to a single immutable file
+// and track. Ownership stays with the viewer's audio session. The first
+// callback still establishes the presentation origin on every seek.
+struct native_opus_history;
+struct native_opus_history* native_opus_history_create(void);
+void native_opus_history_free(struct native_opus_history* history);
+// On the pinned file, collect a bounded prefix of exact mono/stereo
+// checkpoints during the viewer's normal packet extent scan. No PCM is
+// emitted. The scan's callbacks still see the complete track.
+const char* native_opus_history_scan(FILE* source, uint64_t track,
+    struct native_opus_history* history, void* context, opus_webm_track_fn on_track,
+    opus_webm_packet_fn on_packet, opus_play_continue keep_going);
+enum opus_play_result native_opus_decode_webm_seek(
+    FILE* source, uint64_t track, int64_t start_ns, struct native_opus_history* history,
+    opus_play_pcm pcm, opus_play_continue keep_going, void* context,
+    unsigned* mapping_family, const char** detail);
+#endif
+
 // A track's packets decoded one at a time, for containers other than WebM
 // and Matroska, which time and trim the samples themselves. head is an
 // OpusHead identification header. Decoding uses the same Wuffs decoders and

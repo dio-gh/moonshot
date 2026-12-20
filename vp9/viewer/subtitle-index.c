@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "subtitle-index.h"
+#include "player-stage.h"
 #include "media-prefix.h"
 #include "../../ebml/matroska_avc_aac.h"
 #include "../../ebml/matroska_content.h"
@@ -73,6 +74,9 @@ struct sub_index {
   FILE* side;  // second handle for attachment data
   uint8_t* block;
   size_t block_capacity;
+  // Optional numeric trace, owned exclusively by the index thread.
+  uint64_t scanned_packets;
+  size_t read_remaining;
 };
 
 // The indexer thread runs below normal priority, but the paint thread waits
@@ -253,6 +257,12 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
   struct sub_index* index = context;
   if (index->cancel) return false;
   if (!packet->data || !packet->has_pts) return true;
+  if (MOONSHOT_STAGE_ENABLED()) {
+    ++index->scanned_packets;
+    if (index->scanned_packets == 1 || !(index->scanned_packets % 256))
+      MOONSHOT_STAGE(103, index->source, index->scanned_packets, packet->pts_ns,
+                     packet->offset, SIZE_MAX - index->read_remaining);
+  }
   indexer_lock(index);
   struct sub_track* track = NULL;
   uint32_t slot = 0;
@@ -302,6 +312,8 @@ static bool on_attachment(void* context, const struct matroska_attachment* a) {
   if (!room) return true;
   void* data = malloc((size_t)a->data_size);
   if (!data) return true;
+  LARGE_INTEGER began = {0};
+  if (MOONSHOT_STAGE_ENABLED()) QueryPerformanceCounter(&began);
   if (a->data_offset > INT64_MAX || _fseeki64(index->side, (long long)a->data_offset, SEEK_SET) ||
       fread(data, 1, (size_t)a->data_size, index->side) != a->data_size) {
     free(data);
@@ -311,6 +323,12 @@ static bool on_attachment(void* context, const struct matroska_attachment* a) {
   index->fonts[index->font_count++] = (struct sub_font){data, (size_t)a->data_size};
   index->font_total += (size_t)a->data_size;
   indexer_unlock(index);
+  if (MOONSHOT_STAGE_ENABLED()) {
+    LARGE_INTEGER end;
+    QueryPerformanceCounter(&end);
+    MOONSHOT_STAGE(106, index->source, index->font_count, a->data_size,
+                   index->font_total, end.QuadPart - began.QuadPart);
+  }
   return true;
 }
 
@@ -332,11 +350,19 @@ static void index_matroska(struct sub_index* index) {
     fclose(file);
     return;
   }
+  // Count scanner refill bytes on diagnostic x64 builds only. This
+  // excludes CodecPrivate and the separate font attachment reads.
+  size_t* count = MOONSHOT_STAGE_ENABLED() && sizeof(size_t) == 8 ? &index->read_remaining : NULL;
+  index->read_remaining = SIZE_MAX;
+  MOONSHOT_STAGE(100, index->source, index->roster != NULL, 0, 0, 0);
   const struct matroska_scan_options survey = {
+      .read_budget = count,
       .chunk_size = SCAN_CHUNK, .metadata_only = true, .survey = true, .subtitles = true,
       .allow_header_stripping = true, .allow_zlib = true, .cancel = &index->cancel};
   if (!matroska_scan_with_options(file, &survey, index, survey_track, NULL) && index->roster)
     index->discard = true;
+  MOONSHOT_STAGE(101, index->source, index->pending_count, SIZE_MAX - index->read_remaining,
+                 index->unsupported, index->cancel);
   uint32_t created = 0;
   for (uint32_t i = 0; i < index->pending_count && !index->cancel && !index->discard; ++i) {
     const struct pending_track* p = &index->pending[i];
@@ -391,14 +417,18 @@ static void index_matroska(struct sub_index* index) {
     indexer_unlock(index);
   }
   if (created && !index->cancel && !index->discard && !fseek(file, 0, SEEK_SET)) {
-    // The whole file is read sequentially once; video blocks are skipped.
+    // Scan the blocks once. Large unmapped payloads can be skipped by seeking.
+    index->read_remaining = SIZE_MAX;
+    MOONSHOT_STAGE(102, index->source, created, index->track_count, index->font_count, index->font_total);
     index->side = open_segment(index);
     const struct matroska_scan_options blocks = {
-        .chunk_size = SCAN_CHUNK, .codec_mask = UINT32_C(1) << MATROSKA_SUBTITLE,
+        .read_budget = count, .chunk_size = SCAN_CHUNK, .codec_mask = UINT32_C(1) << MATROSKA_SUBTITLE,
         .read_payloads = true, .subtitles = true, .allow_header_stripping = true, .allow_zlib = true,
         .on_attachment = on_attachment, .cancel = &index->cancel};
-    if (!matroska_scan_with_options(file, &blocks, index, ignore_track, on_block) && index->roster)
-      index->discard = true;
+    bool ok = matroska_scan_with_options(file, &blocks, index, ignore_track, on_block);
+    MOONSHOT_STAGE(104, index->source, index->scanned_packets, SIZE_MAX - index->read_remaining,
+                   ok, index->cancel);
+    if (!ok && index->roster) index->discard = true;
     if (index->side) fclose(index->side);
     index->side = NULL;
   } else if (created && index->roster) index->discard = true;
@@ -438,6 +468,11 @@ static unsigned __stdcall index_thread(void* context) {
   }
   bool any = index->track_count != 0;
   indexer_unlock(index);
+  if (MOONSHOT_STAGE_ENABLED()) {
+    uint64_t events = 0;
+    for (uint32_t i = 0; i < index->track_count; ++i) events += index->tracks[i]->event_count;
+    MOONSHOT_STAGE(105, index->source, index->track_count, events, index->font_count, index->font_total);
+  }
   if (any && index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
   return 0;
 }

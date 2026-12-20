@@ -54,6 +54,7 @@ typedef struct {
   bool pairing;         // A first field whose second field may follow.
   bool unpaired;        // A field without its second field, for output.
   bool waiting;         // Needed for output.
+  bool metadata_only;   // Discarded before a seek target.
   unsigned decoding;    // Jobs that write the slot.
   bool non_existing;
   unsigned held;        // Output pictures the caller has not released.
@@ -144,14 +145,14 @@ typedef struct {
 
 typedef struct h264_host h264_host;
 
-static double host_ns_per_tick = 1.0;
-
 // A monotonic clock in nanoseconds.
 static int64_t host_now_ns(void) {
 #ifdef _WIN32
-  LARGE_INTEGER c;
-  QueryPerformanceCounter(&c);
-  return (int64_t)((double)c.QuadPart * host_ns_per_tick);
+  // Playback, reverse prefetch and preview can create hosts concurrently.
+  // Never publish a process-global conversion factor at host creation.
+  LARGE_INTEGER c, f;
+  if (!QueryPerformanceFrequency(&f) || !QueryPerformanceCounter(&c) || f.QuadPart <= 0) return 0;
+  return (int64_t)((double)c.QuadPart * (1e9 / (double)f.QuadPart));
 #else
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -301,6 +302,7 @@ struct h264_host {
   char unit_type;  // First parsed slice of this access unit, for diagnostics.
   int64_t unit_pts;
   uint64_t unit_tag;
+  uint64_t preroll;
   uint32_t unit_recovery;  // The access unit's recovery point SEI (sei.wuffs), or 0.
 
   // Strict mode (h264_host_set_strict) after a start at a non-IDR I picture.
@@ -334,6 +336,7 @@ struct h264_host {
   int32_t cur_field_poc;
   int pending;
   bool pending_ref;
+  bool workers_ready, workers_failed;
 
   // Output queue in output order.
   int queue[SLOTS_MAX];
@@ -2288,6 +2291,8 @@ static int allocate_slot(h264_host* h) {
   return s;
 }
 
+static bool start_workers(h264_host* h);
+
 static const char* start_picture(h264_host* h, unsigned nal_type, unsigned nal_ref_idc) {
   wuffs_h264__decoder* d = h->dec;
   unsigned sps = wuffs_h264__decoder__slice_sps_id(d);
@@ -2314,6 +2319,15 @@ static const char* start_picture(h264_host* h, unsigned nal_type, unsigned nal_r
   bool recovery = !idr && !h->have_sequence;
   if (recovery && wuffs_h264__decoder__slice_type(d) != 2) {
     return "H.264 decoding must start at an IDR or I picture.";
+  }
+  // An IDR or exact recovery-point check stops before its first coded
+  // picture. Only a host doing reconstruction needs the worker pool.
+  if (!h->workers_ready) {
+    if (h->workers_failed || !start_workers(h)) {
+      h->workers_failed = true;
+      return "Cannot start H.264 decoder workers.";
+    }
+    h->workers_ready = true;
   }
   if (idr || recovery) {
     if (!wuffs_h264__decoder__slice_no_output_of_prior_pics(d)) {
@@ -2520,11 +2534,28 @@ static const char* finish_picture(h264_host* h) {
     cur->waiting = true;
   }
   h->cur = NO_SLOT;
-  const char* error = dispatch(h);
+  bool candidate = h->preroll && !h->strict && !h->cur_nal_ref_idc && !h->cur_idr &&
+                   !cur->interlaced && h->planes == 1;
+  const char* error = candidate ? NULL : dispatch(h);
   while (!first_field && (count_waiting(h) > h->reorder || count_stored(h) > h->dpb_frames)) {
     if (!bump(h)) break;
   }
-  return error;
+  // H.264 7.4.1 and 8.2.5. Preserve every slice header, parameter
+  // change, POC update and bump. A finite output bound requires an
+  // immediate bump. UINT64_MAX discards this unit wherever it emerges.
+  if (!candidate) return error;
+  if (h->preroll == UINT64_MAX || (cur->held && h->queue_count + h->rq_count <= h->preroll)) {
+    for (unsigned i = 0; i < h->job->nslices; ++i)
+      if (h->job->slices[i].nal_ref_idc) return dispatch(h);
+    cur->metadata_only = true;
+    LOCK(&h->lock);
+    --cur->decoding;
+    h->job->state = JOB_FREE;
+    h->job = NULL;
+    UNLOCK(&h->lock);
+    return NULL;
+  }
+  return dispatch(h);
 }
 
 static const char* add_slice(h264_host* h, const uint8_t* nal, size_t size) {
@@ -2658,12 +2689,6 @@ void h264_host_set_allow_422(h264_host* h, bool allow) {
 h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
   h264_host* h = calloc(1, sizeof(*h));
   if (!h) return NULL;
-#ifdef _WIN32
-  LARGE_INTEGER frequency;
-  if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart) {
-    host_ns_per_tick = 1e9 / (double)frequency.QuadPart;
-  }
-#endif
   if (threads < 1) threads = 1;
   if (threads > THREADS_MAX) threads = THREADS_MAX;
   h->threads = threads;
@@ -2722,14 +2747,18 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
     h264_host_free(h);
     return NULL;
   }
+  return h;
+}
+
+static bool start_workers(h264_host* h) {
+  size_t bytes = sizeof__wuffs_h264__decoder();
   for (unsigned i = 0; i < h->nworkers; ++i) {
     worker* w = &h->workers[i];
     w->host = h;
     w->dec = calloc(1, bytes);
     if (!w->dec || wuffs_h264__decoder__initialize(w->dec, bytes, WUFFS_VERSION,
                                                    WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
-      h264_host_free(h);
-      return NULL;
+      return false;
     }
     if (h->split) {
       deblocker* db = calloc(1, sizeof(*db));
@@ -2741,8 +2770,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       }
       if (!db || !db->dec ||
           wuffs_h264__decoder__initialize(db->dec, bytes, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
 #ifdef _WIN32
       db->thread = CreateThread(NULL, 0, deblocker_main, w, 0, NULL);
@@ -2751,8 +2779,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       db->started = pthread_create(&db->thread, NULL, deblocker_main, w) == 0;
 #endif
       if (!db->started) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
     }
     if (h->rsplit) {
@@ -2765,8 +2792,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       }
       if (!rc || !rc->dec ||
           wuffs_h264__decoder__initialize(rc->dec, bytes, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
 #ifdef _WIN32
       rc->thread = CreateThread(NULL, 0, reconstructor_main, w, 0, NULL);
@@ -2775,8 +2801,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       rc->started = pthread_create(&rc->thread, NULL, reconstructor_main, w) == 0;
 #endif
       if (!rc->started) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
     }
     if (h->nworkers > 1) {
@@ -2787,8 +2812,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       w->started = pthread_create(&w->thread, NULL, worker_main, w) == 0;
 #endif
       if (!w->started) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
     }
   }
@@ -2796,12 +2820,10 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
   if (h->groups > 1 && h->nworkers > 1) {
     unsigned count = (h->groups - 1) * (h->threads / (h->groups + 1) ? h->threads / (h->groups + 1) : 1);
     if (count > SLICERS_MAX) count = SLICERS_MAX;
-    size_t bytes = sizeof__wuffs_h264__decoder();
     for (unsigned g = 0; g < count; ++g) {
       slicer* s = calloc(1, sizeof(*s));
       if (!s) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
       h->slicers[h->nslicers++] = s;
       LOCK_INIT(&s->lock);
@@ -2809,8 +2831,7 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       s->dec = calloc(1, bytes);
       if (!s->dec ||
           wuffs_h264__decoder__initialize(s->dec, bytes, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
 #ifdef _WIN32
       s->thread = CreateThread(NULL, 0, slicer_main, s, 0, NULL);
@@ -2819,18 +2840,17 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
       s->started = pthread_create(&s->thread, NULL, slicer_main, s) == 0;
 #endif
       if (!s->started) {
-        h264_host_free(h);
-        return NULL;
+        return false;
       }
     }
   }
   PROF(prof_create(h);)
-  return h;
+  return true;
 }
 
 void h264_host_free(h264_host* h) {
   if (!h) return;
-  PROF(prof_free(h);)
+  PROF(if (h->workers_ready) prof_free(h);)
   LOCK(&h->lock);
   h->quit = true;
   COND_BROADCAST(&h->work_cond);
@@ -2922,8 +2942,24 @@ const char* h264_host_begin_unit(h264_host* h, int64_t pts, uint64_t tag) {
   h->unit_type = 0;
   h->unit_pts = pts;
   h->unit_tag = tag;
+  h->preroll = 0;
   h->unit_recovery = 0;
   return NULL;
+}
+
+void h264_host_preroll(h264_host* h, uint64_t n) { h->preroll = n; }
+
+bool h264_host_preroll_pending(const h264_host* h) {
+  for (unsigned i = 0; i < h->nslots; ++i) {
+    if (h->slot[i].metadata_only && h->slot[i].waiting) return true;
+  }
+  for (unsigned i = 0; i < h->queue_count; ++i) {
+    if (h->slot[h->queue[(h->queue_head + i) % SLOTS_MAX]].metadata_only) return true;
+  }
+  for (unsigned i = 0; i < h->rq_count; ++i) {
+    if (!h->rq[(h->rq_head + i) % SLOTS_MAX].plane[0]) return true;
+  }
+  return false;
 }
 
 void h264_host_set_strict(h264_host* h, bool strict) { h->strict = strict; }
@@ -3154,9 +3190,11 @@ static void describe(h264_host* h, int s, h264_picture* p) {
   p->stride[0] = ys;
   p->stride[1] = p->stride[2] = cs;
   // Crop offsets are in luma samples and even where chroma is subsampled.
-  p->plane[0] = base + (size_t)top * ys + left * bps;
-  p->plane[1] = base + h->y_size + (size_t)(top >> sub_y) * cs + (left >> sub) * bps;
-  p->plane[2] = base + h->y_size + h->c_size + (size_t)(top >> sub_y) * cs + (left >> sub) * bps;
+  if (!info->metadata_only) {
+    p->plane[0] = base + (size_t)top * ys + left * bps;
+    p->plane[1] = base + h->y_size + (size_t)(top >> sub_y) * cs + (left >> sub) * bps;
+    p->plane[2] = base + h->y_size + h->c_size + (size_t)(top >> sub_y) * cs + (left >> sub) * bps;
+  }
   p->bit_depth = h->bit_depth;
   p->chroma_format = h->chroma_format;
   p->width = 16 * h->wmbs - (left + right);

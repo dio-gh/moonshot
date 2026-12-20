@@ -2,6 +2,7 @@
 // video track on its own handle. Indexed seeks reuse the codec carried by
 // that index. There is deliberately no process-global "current decoder".
 #include "video-play.h"
+#include "player-stage.h"
 #include "chapter-play.h"
 #include "media-prefix.h"
 #ifdef WUFFS_VIEWER_MP4_AUDIO
@@ -127,6 +128,10 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
   }
 #endif
 #ifdef WUFFS_VIEWER_AVC
+  if (avc_play_program_source(source)) {
+    *codec = CODEC_NAL;
+    return VP9_VIDEO_COMPLETE;
+  }
   // Matroska AVC and HEVC compete with VP9 and AV1 under one selection rule.
   struct viewer_video_choice choice;
   enum vp9_video_result result = viewer_detect_video(source, &choice, live, context);
@@ -233,8 +238,15 @@ static enum vp9_video_result hide_before(struct video_index* index, int64_t star
 // The decoder picture of presented picture frame.
 static uint64_t decoder_frame(const struct video_index* index, uint64_t frame) {
   uint64_t d = frame + index->hidden;
-  for (size_t i = 0; i < index->discards.count && index->discards.frames[i] <= d; ++i) ++d;
-  return d;
+  // Discard i precedes presented ordinal d iff its decoder ordinal is at
+  // most d+i. This predicate is a prefix even for runs of adjacent drops.
+  size_t lo = 0, hi = index->discards.count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (index->discards.frames[mid] <= d + mid) lo = mid + 1;
+    else hi = mid;
+  }
+  return d + lo;
 }
 
 // The presented picture of decoder picture d, which is not hidden.
@@ -249,6 +261,7 @@ enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
 
 enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index** out,
     uint32_t limit, vp9_play_continue live, void* context, const char** detail) {
+  MOONSHOT_STAGE(80, limit, 0, 0, 0, 0);
   *out = NULL;
   if (!limit) {
     *detail = "Linked chapter video index limit exceeded.";
@@ -258,6 +271,7 @@ enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index
   int64_t start;
   struct hidden_set discards;
   enum vp9_video_result result = detect(source, &codec, &start, &discards, live, context, detail);
+  MOONSHOT_STAGE(81, result, codec, limit, 0, 0);
   if (result != VP9_VIDEO_COMPLETE) return result;
   struct video_index* index = calloc(1, sizeof(*index));
   if (!index) {
@@ -294,6 +308,7 @@ enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index
   }
   if (result == VP9_VIDEO_COMPLETE) *out = index;
   else video_index_release(index);
+  MOONSHOT_STAGE(82, result, codec, limit, 0, 0);
   return result;
 }
 
@@ -396,7 +411,7 @@ bool video_index_frame_interval(const struct video_index* index, uint64_t frame,
   if (!index || frame >= UINT64_MAX - index->hidden - index->discards.count) return false;
   uint64_t d = decoder_frame(index, frame), last = d;
   int64_t ignored;
-  while (hidden_contains(&index->discards, last + 1)) ++last;
+  if (index->discards.count) last = decoder_frame(index, frame + 1) - 1;
   return decoder_frame_interval(index, d, pts, end) &&
          (last == d || decoder_frame_interval(index, last, &ignored, end));
 }
@@ -424,8 +439,15 @@ bool video_index_frame_at_time(const struct video_index* index, int64_t pts, uin
   if (index && index->chapters) return chapter_frame_at(index->chapters, pts, frame);
   if (!index || !frame || !decoder_frame_at_time(index, pts, &found)) return false;
   // A discarded picture shares the time of the presented one before it.
-  while (found > index->hidden && hidden_contains(&index->discards, found)) --found;
-  *frame = found < index->hidden ? 0 : presented_frame(index, found);
+  if (found <= index->hidden) {
+    *frame = 0;
+  } else {
+    // Include the picture itself when counting discards. Before the
+    // first visible picture there is no predecessor, so clamp to zero.
+    uint64_t dropped = hidden_below(&index->discards, found + 1);
+    uint64_t n = found - index->hidden;
+    *frame = n > dropped ? n - dropped : 0;
+  }
   return true;
 }
 
@@ -496,6 +518,7 @@ bool video_reverse_cache_active(const video_reverse_cache* cache) {
 enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
     const struct video_index* index, uint64_t first, video_reverse_cache* cache,
     vp9_play_display display, vp9_play_continue live, void* context, const char** detail) {
+  MOONSHOT_STAGE(83, first, threads, index != NULL, cache != NULL, index && index->chapters);
   if (index && index->chapters) {
     return chapter_play_video(source, threads, index->chapters, first, CHAPTER_FORWARD, false,
                               cache, display, live, context, detail);
@@ -512,10 +535,23 @@ enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
     *detail = "Video seek is outside the presentation index.";
     return VP9_VIDEO_ERROR;
   } else {
+    // Keep the original display callback. Decoder optimizations depend
+    // on its identity. The time lookup reports the nominal restart,
+    // before decoder-specific validation and any reference fallback.
+    if (MOONSHOT_STAGE_ENABLED()) {
+      int64_t pts, end;
+      uint64_t offset;
+      if (video_index_frame_interval(index, first, &pts, &end)) {
+        // A nonmonotone VP9 timeline can require a full scan.
+        bool known = codec != CODEC_VP9 && video_index_restart_offset(index, pts, &offset);
+        MOONSHOT_STAGE(94, first, pts, end, known, known ? offset : 0);
+      }
+    }
     first = decoder_frame(index, first);
   }
   present_through(&p, &display, &live, &context);
   enum vp9_video_result result;
+  MOONSHOT_STAGE(84, first, threads, index != NULL, cache != NULL, codec);
   switch (codec) {
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL:
@@ -533,6 +569,7 @@ enum vp9_video_result video_webm_remember(FILE* source, unsigned threads,
       break;
   }
   free(discards.frames);
+  MOONSHOT_STAGE(85, result, first, threads, cache != NULL, codec);
   return result;
 }
 
@@ -599,13 +636,26 @@ enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
 #include "video-file.h"
 #include "../../ebml/matroska_cluster_seek.h"
 
+enum { DEMAND_PREFIX_LIMIT = 4 };
+
 struct video_seek_table {
   LONG references;
   struct video_file_stamp stamp;
   uint64_t scale;
   SRWLOCK lock;
+  CONDITION_VARIABLE ready;
   struct matroska_cluster_map* clusters;
-  bool unavailable;
+  struct matroska_cluster_walk* walk;  // Private to the count worker.
+  // Immutable snapshots for simultaneous audio, seek and preview readers.
+  struct matroska_cluster_map* prefixes[24 + DEMAND_PREFIX_LIMIT];
+  size_t snapshots;
+  unsigned demand_attempts;
+  bool requested;
+  int64_t requested_ns;
+  const struct matroska_cluster_map* latest;
+  bool warming;
+  bool hevc;
+  bool nominal_clock;
 #ifdef WUFFS_VIEWER_AVC
   struct avc_cue_table* avc;
 #endif
@@ -704,7 +754,8 @@ static bool add_cue(void* opaque, const struct matroska_cue* cue) {
 }
 
 static bool any_track(void* opaque, const struct matroska_codec_track* track) {
-  (void)opaque, (void)track;
+  struct video_seek_table* t = opaque;
+  if (track->number == t->track) t->nominal_clock = !track->rescaled_time && !track->codec_delay_ns;
   return true;
 }
 
@@ -744,14 +795,20 @@ static struct video_seek_table* vp9_seek_table(FILE* source, bool av1, vp9_play_
     return NULL;
   }
   InitializeSRWLock(&t->lock);
+  InitializeConditionVariable(&t->ready);
+  t->warming = true;
   t->scale = scale;
   if (t->cue_count > 1) qsort(t->cues, t->cue_count, sizeof(*t->cues), compare_cue);
   if (duration > 0 && duration * (double)scale < 9.2e18) t->end_pts = (int64_t)(duration * (double)scale);
   return t;
 }
 
-struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live, void* context) {
+struct video_seek_table* video_seek_begin(FILE* source, vp9_play_continue live, void* context) {
 #ifdef WUFFS_VIEWER_AVC
+  // Only Matroska has a provisional seek table. In particular do not open
+  // an MP4 index and enumerate its discard samples just to reject it here.
+  if (!source || (live && !live(context)) || !matroska_file(source)) return NULL;
+  MOONSHOT_STAGE(86, 0, 0, 0, 0, 0);
   enum codec codec;
   int64_t start;
   struct hidden_set discards;
@@ -762,16 +819,16 @@ struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live
   free(discards.frames);
   _fseeki64(source, 0, SEEK_SET);
   if (start != INT64_MIN || discards.count) return NULL;
-  // Matroska only: an MP4 index comes from its sample tables at once.
   if (codec == CODEC_VP9 || codec == CODEC_AV1) {
-    return matroska_file(source) ? vp9_seek_table(source, codec == CODEC_AV1, live, context) : NULL;
+    return vp9_seek_table(source, codec == CODEC_AV1, live, context);
   }
   // Edit lists, which hide pictures, are MP4 alone.
   struct avc_cue_table* avc = NULL;
   uint64_t scale = 0;
-  bool hevc = false;
-  if (codec != CODEC_NAL || start != INT64_MIN || discards.count ||
-      avc_play_cue_table(source, &avc, &scale, &hevc, live, context, &detail) != VP9_VIDEO_COMPLETE) {
+  bool hevc = false, nominal_clock = false;
+  if (codec != CODEC_NAL ||
+      avc_play_cue_table(source, &avc, &scale, &hevc, &nominal_clock, live, context,
+                         &detail) != VP9_VIDEO_COMPLETE) {
     _fseeki64(source, 0, SEEK_SET);
     return NULL;
   }
@@ -782,28 +839,158 @@ struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live
     return NULL;
   }
   InitializeSRWLock(&table->lock);
+  InitializeConditionVariable(&table->ready);
   table->scale = scale;
   table->references = 1;
   table->avc = avc;
-  if (hevc) {
-    // The count worker is already about to walk the entire file. Find
-    // structural Cluster boundaries first, off the decode worker. Large
-    // HDD-backed files can take more than an interactive seek's deadline.
-    // The map still has hard read, header and allocation limits. Never
-    // publish a partial walk or substitute positions claimed by Cues.
-    table->clusters = matroska_hevc_cluster_map_read(source, scale, live, context);
-    table->unavailable = !table->clusters;
-    if ((live && !live(context)) || !same_file(source, &table->stamp) ||
-        _fseeki64(source, 0, SEEK_SET)) {
-      video_seek_release(table);
-      return NULL;
-    }
-  }
+  table->warming = true;
+  table->hevc = hevc;
+  table->nominal_clock = nominal_clock;
+  MOONSHOT_STAGE(87, scale, hevc, nominal_clock, 0, 0);
   return table;
 #else
   (void)source, (void)live, (void)context;
   return NULL;
 #endif
+}
+
+// A signed 16-bit BlockTimestamp may precede its Cluster by 32768
+// ticks. Require the complete interval before admitting a provisional
+// window on the observed ordered prefix. The ordinary planner still
+// reads and checks the actual GOPs. The final index remains authoritative.
+static bool map_covers(const struct matroska_cluster_map* map, uint64_t scale, int64_t time_ns) {
+  return map && scale <= INT64_MAX / 32768 &&
+      map->entries[map->count - 1].time_ns - (int64_t)(32768 * scale) > time_ns;
+}
+
+static void verified_prefix(void* opaque, const struct matroska_cluster_map* map) {
+  struct video_seek_table* t = opaque;
+  if (map->unordered) {
+    // Keep outstanding loans alive. New requests require the complete
+    // walk and the normal overlap checks from the first observed reversal.
+    if (t->latest) {
+      AcquireSRWLockExclusive(&t->lock);
+      t->latest = NULL;
+      ReleaseSRWLockExclusive(&t->lock);
+    }
+    return;
+  }
+  // The regular snapshots at 8, 12, 16, 24, ... 12288, 16384
+  // copy fewer than 57344 entries. For a waiting foreground seek
+  // allow four extra copies of at most 16384 entries each. Keep
+  // all loans alive and reserve every regular slot even on failure.
+  size_t n = map->count;
+  if (n < 8 || n > 16384 || t->snapshots == sizeof(t->prefixes) / sizeof(*t->prefixes)) return;
+  size_t factor = n & (0 - n);
+  bool extra = n != factor && n != 3 * factor;
+  if (extra) {
+    if (t->demand_attempts >= DEMAND_PREFIX_LIMIT) return;
+    AcquireSRWLockShared(&t->lock);
+    bool needed = t->requested && !map_covers(t->latest, t->scale, t->requested_ns) &&
+                  map_covers(map, t->scale, t->requested_ns);
+    ReleaseSRWLockShared(&t->lock);
+    if (!needed) return;
+    ++t->demand_attempts;
+  }
+  size_t bytes = sizeof(*map) + n * sizeof(map->entries[0]);
+  struct matroska_cluster_map* snapshot = malloc(bytes);
+  if (!snapshot) return;
+  memcpy(snapshot, map, bytes);
+  AcquireSRWLockExclusive(&t->lock);
+  t->prefixes[t->snapshots++] = snapshot;
+  t->latest = snapshot;
+  WakeAllConditionVariable(&t->ready);
+  ReleaseSRWLockExclusive(&t->lock);
+  MOONSHOT_STAGE(96, n, snapshot->entries[n - 1].time_ns, t->walk != NULL, extra, 0);
+}
+
+bool video_seek_interleave(FILE* source, struct video_seek_table* t,
+                           vp9_play_continue live, void* context) {
+#ifdef WUFFS_VIEWER_AVC
+  if (t && t->avc && !t->hevc && t->nominal_clock && !t->walk &&
+      same_file(source, &t->stamp)) {
+    t->walk = matroska_cluster_walk_begin(source, t->scale, live, context, false,
+                                          verified_prefix, t);
+    if (t->walk) {
+      MOONSHOT_STAGE(95, t->scale, 0, 0, 0, 0);
+      return true;
+    }
+  }
+#endif
+  (void)source, (void)t, (void)live, (void)context;
+  return false;
+}
+
+void video_seek_progress(void* table, uint64_t through) {
+  struct video_seek_table* t = table;
+  if (t) matroska_cluster_walk_step(t->walk, through);
+}
+
+bool video_seek_finish(FILE* source, struct video_seek_table* t, vp9_play_continue live, void* context) {
+  if (!t) return false;
+  MOONSHOT_STAGE(88, t->scale, t->hevc, t->nominal_clock, 0, 0);
+  // One bounded, cancellable structural walk belongs to the count worker.
+  // No later seek can restart it or lose the directory to a wall-clock
+  // timeout. The UI can use the timeline as soon as the metadata is ready.
+  struct matroska_cluster_map* map = t->walk
+      ? matroska_cluster_walk_finish(t->walk)
+      : matroska_cluster_map_observe(source, t->scale, live, context, t->hevc,
+                                     t->nominal_clock ? verified_prefix : NULL, t);
+  t->walk = NULL;
+  bool valid = (!live || live(context)) && same_file(source, &t->stamp) &&
+               !_fseeki64(source, 0, SEEK_SET);
+  if (!valid) {
+    free(map);
+    map = NULL;
+  }
+  AcquireSRWLockExclusive(&t->lock);
+  t->clusters = map;
+  t->latest = NULL;
+  t->warming = false;
+  WakeAllConditionVariable(&t->ready);
+  ReleaseSRWLockExclusive(&t->lock);
+  MOONSHOT_STAGE(89, valid, map ? map->count : 0, map && map->unordered, t->snapshots, 0);
+  return valid;
+}
+
+struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live, void* context) {
+  struct video_seek_table* t = video_seek_begin(source, live, context);
+  if (t && !video_seek_finish(source, t, live, context)) {
+    video_seek_release(t);
+    return NULL;
+  }
+  return t;
+}
+
+const struct matroska_cluster_map* video_seek_clusters(FILE* source, struct video_seek_table* table) {
+  if (!table || !table->stamp.file || !same_file(source, &table->stamp)) return NULL;
+  AcquireSRWLockShared(&table->lock);
+  const struct matroska_cluster_map* map = table->clusters;
+  ReleaseSRWLockShared(&table->lock);
+  return map;
+}
+
+bool video_seek_late_chapters(FILE* file, struct video_seek_table* table,
+    struct matroska_chapter_data* data, vp9_play_continue live, void* context) {
+  const struct matroska_cluster_map* map = video_seek_clusters(file, table);
+  if (!map || !map->chapters_size || !data || data->bytes || (live && !live(context))) return false;
+  int64_t here = _ftelli64(file);
+  if (here < 0) return false;
+  uint8_t* bytes = malloc(map->chapters_size);
+  if (!bytes) return false;
+  bool ok = !_fseeki64(file, (int64_t)map->chapters_offset, SEEK_SET);
+  for (size_t pos = 0; ok && pos < map->chapters_size;) {
+    size_t n = min(map->chapters_size - pos, 65536u);
+    ok = (!live || live(context)) && fread(bytes + pos, 1, n, file) == n;
+    pos += n;
+  }
+  if (_fseeki64(file, here, SEEK_SET) || !ok || !same_file(file, &table->stamp)) {
+    free(bytes);
+    return false;
+  }
+  data->bytes = bytes;
+  data->size = map->chapters_size;
+  return true;
 }
 
 void video_seek_retain(struct video_seek_table* table) {
@@ -816,6 +1003,7 @@ void video_seek_release(struct video_seek_table* table) {
   avc_cue_table_release(table->avc);
 #endif
   free(table->cues);
+  for (size_t i = 0; i < table->snapshots; ++i) free(table->prefixes[i]);
   free(table->clusters);
   free(table);
 }
@@ -826,15 +1014,16 @@ bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts, 
 #ifdef WUFFS_VIEWER_AVC
   if (table->avc) return avc_cue_table_adjacent(table->avc, pts, next, time_ns);
 #endif
-  bool found = false;
-  for (size_t i = 0; i < table->cue_count; ++i) {
-    int64_t t = table->cues[i].time_ns;
-    if (next ? t > pts && (!found || t < *time_ns) : t < pts && (!found || t > *time_ns)) {
-      *time_ns = t;
-      found = true;
-    }
+  size_t lo = 0, hi = table->cue_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    int64_t t = table->cues[mid].time_ns;
+    if (t < pts || (next && t == pts)) lo = mid + 1;
+    else hi = mid;
   }
-  return found;
+  if (next ? lo == table->cue_count : !lo) return false;
+  *time_ns = table->cues[next ? lo : lo - 1].time_ns;
+  return true;
 }
 
 void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, int64_t* end_pts) {
@@ -847,7 +1036,7 @@ void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, i
 }
 
 bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
-                              bool* held) {
+                              bool* held, vp9_play_continue live, void* context) {
 #ifdef WUFFS_VIEWER_AVC
   if (index && index->chapters) {
     // A linked occurrence has no meaningful byte offset in the root file.
@@ -856,10 +1045,10 @@ bool video_index_restart_held(const struct video_index* index, FILE* source, int
     index = index->raw;
   }
   if (index && index_codec(index) == CODEC_NAL) {
-    return avc_play_index_long_term_held(index->avc, source, time_ns, held);
+    return avc_play_index_long_term_held(index->avc, source, time_ns, held, live, context);
   }
 #endif
-  (void)index, (void)source, (void)time_ns, (void)held;
+  (void)index, (void)source, (void)time_ns, (void)held, (void)live, (void)context;
   return false;
 }
 
@@ -880,44 +1069,6 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
     case CODEC_AV1: return av1_play_index_restart_offset(index->av1, time_ns, offset);
     default: return false;
   }
-}
-
-struct directory_job {
-  vp9_play_continue live;
-  void* context;
-  ULONGLONG start;
-  bool cancelled;
-};
-
-static bool directory_live(void* opaque) {
-  struct directory_job* job = opaque;
-  job->cancelled = job->live && !job->live(job->context);
-  return !job->cancelled && GetTickCount64() - job->start < 500;
-}
-
-// Build lazily if the count worker did not prepare a map. SeekHead and
-// Cue positions are untrusted: even a plausible Cluster at a claimed byte
-// position can be embedded inside a packet. Keep authored Cue *times* for
-// key navigation, but only jump to structural Segment-child boundaries.
-static const struct matroska_cluster_map* directory(FILE* source, struct video_seek_table* t,
-                                                    vp9_play_continue live, void* context) {
-  if (!t || (live && !live(context)) || !same_file(source, &t->stamp) ||
-      !TryAcquireSRWLockExclusive(&t->lock)) return NULL;
-  if (!t->clusters && !t->unavailable) {
-    struct directory_job job = {live, context, GetTickCount64(), false};
-    t->clusters = matroska_cluster_map_read(source, t->scale, directory_live, &job);
-    // Let a superseding generation retry a cancelled walk. Never repeat a
-    // walk that exceeded a resource limit or found unsuitable structure.
-    t->unavailable = !t->clusters && !job.cancelled;
-    if (t->clusters && !same_file(source, &t->stamp)) {
-      free(t->clusters);
-      t->clusters = NULL;
-      t->unavailable = true;
-    }
-  }
-  const struct matroska_cluster_map* map = t->clusters;
-  ReleaseSRWLockExclusive(&t->lock);
-  return map;
 }
 
 enum { SEEK_WINDOWS = 9 };
@@ -961,19 +1112,84 @@ static size_t seek_windows(const struct matroska_cluster_map* map, int64_t time_
   return count;
 }
 
+static bool prefix_covers(const struct video_seek_table* table, int64_t time_ns) {
+  return map_covers(table->latest, table->scale, time_ns);
+}
+
+static const struct matroska_cluster_map* wait_for_clusters(FILE* source,
+    struct video_seek_table* table, int64_t time_ns, vp9_play_continue live, void* context,
+    bool* opening) {
+  if (!table || (live && !live(context)) || !same_file(source, &table->stamp)) return NULL;
+  // Only decoder workers wait. A seek through the verified opening
+  // needs neither the rest of the map nor any offsets claimed by Cues.
+  AcquireSRWLockShared(&table->lock);
+  bool early = table->warming && table->track && time_ns <= table->first_pts;
+#ifdef WUFFS_VIEWER_AVC
+  if (table->warming && table->avc) early = avc_cue_table_opening(table->avc, time_ns);
+#endif
+  bool waited = false;
+  while (table->warming && !early && !prefix_covers(table, time_ns)) {
+    ReleaseSRWLockShared(&table->lock);
+    if (live && !live(context)) return NULL;
+    AcquireSRWLockShared(&table->lock);
+    if (!table->warming || prefix_covers(table, time_ns)) break;
+    waited = true;
+    if (!SleepConditionVariableSRW(&table->ready, &table->lock, 16, CONDITION_VARIABLE_LOCKMODE_SHARED) &&
+        GetLastError() != ERROR_TIMEOUT) break;
+  }
+  const struct matroska_cluster_map* map = table->clusters ? table->clusters :
+      (prefix_covers(table, time_ns) ? table->latest : NULL);
+  ReleaseSRWLockShared(&table->lock);
+  if ((live && !live(context)) || (waited && !same_file(source, &table->stamp))) return NULL;
+  *opening = early;
+  return map;
+}
+
+const struct matroska_cluster_map* video_seek_audio_clusters(FILE* source, void* opaque,
+    int64_t time_ns, vp9_play_continue live, void* context) {
+  struct video_seek_table* table = opaque;
+  bool opening = false;
+  return table && table->stamp.file
+      ? wait_for_clusters(source, table, time_ns, live, context, &opening) : NULL;
+}
+
 enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
     struct video_seek_table* table, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue live,
     void* context, const char** detail) {
-  const struct matroska_cluster_map* map = directory(source, table, live, context);
-  if (!map || (live && !live(context))) {
+  bool opening = false;
+  MOONSHOT_STAGE(90, time_ns, threads, number_base, 0, 0);
+  // Only the window decoder uses PROVISIONAL_BASE (vp9window.c).
+  // A hover or an audio lookup cannot spend the foreground reserve.
+  bool registered = false;
+  if (table && table->nominal_clock && number_base == (UINT64_C(1) << 48)) {
+    AcquireSRWLockExclusive(&table->lock);
+    if (table->warming && !table->requested && !prefix_covers(table, time_ns)) {
+      table->requested = registered = true;
+      table->requested_ns = time_ns;
+    }
+    ReleaseSRWLockExclusive(&table->lock);
+  }
+  const struct matroska_cluster_map* map =
+      wait_for_clusters(source, table, time_ns, live, context, &opening);
+  if (registered) {
+    AcquireSRWLockExclusive(&table->lock);
+    table->requested = false;
+    ReleaseSRWLockExclusive(&table->lock);
+  }
+  MOONSHOT_STAGE(91, time_ns, threads, opening, map ? map->count : 0, map && map->unordered);
+  if (!map && !opening) {
     *detail = "This seek needs the video index.";
     return VP9_VIDEO_ERROR;
   }
   struct viewer_cue windows[SEEK_WINDOWS];
   uint64_t through = 0;
-  size_t count = seek_windows(map, time_ns, windows, &through);
+  size_t count = 1;
+  if (map) count = seek_windows(map, time_ns, windows, &through);
+  else windows[SEEK_WINDOWS - 1] = (struct viewer_cue){INT64_MIN, 0};
   const struct viewer_cue* starts = windows + SEEK_WINDOWS - count;
+  MOONSHOT_STAGE(92, time_ns, count, through, count ? starts[0].cluster : 0,
+                 count ? starts[count - 1].cluster : 0);
   if (table->av1) {
     return av1_play_seek_time(source, threads, starts, count, time_ns,
                               number_base, info, display, live, context, detail);
@@ -984,8 +1200,10 @@ enum vp9_video_result video_seek_time(FILE* source, unsigned threads,
   }
 #ifdef WUFFS_VIEWER_AVC
   if (table && table->avc) {
-    return avc_play_seek_time(source, threads, table->avc, starts, count, through, time_ns,
-                              number_base, info, display, live, context, detail);
+    enum vp9_video_result result = avc_play_seek_time(source, threads, table->avc, starts, count,
+        through, time_ns, number_base, info, display, live, context, detail);
+    MOONSHOT_STAGE(93, result, time_ns, threads, count, through);
+    return result;
   }
 #endif
   (void)source, (void)threads, (void)time_ns, (void)number_base, (void)display, (void)live;

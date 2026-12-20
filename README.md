@@ -9,12 +9,20 @@ some container and codec logic, scheduling, rendering and Windows integration.
 The default video renderer uses Direct3D 12 for presentation.
 
 **This is an alpha.** Expect bugs, missing features and rough edges.
+A first seek on a large file can be slow while the player verifies container
+boundaries, reconstructs predicted pictures or builds audio history. Later
+seeks reuse work from this open file. Very high resolution playback may miss
+frames. Resizing or switching display modes during playback
+can briefly disturb frame cadence or stretch the previous picture.
 
 ## Formats
 
 - **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4 and QuickTime
   (`.mp4`, `.m4a`, `.mov`), Ogg Vorbis (`.ogg`, `.oga`), and raw FLAC, MP3, AAC
-  (`.aac`) and LOAS/LATM streams.
+  (`.aac`) and LOAS/LATM streams. A limited MPEG program stream reader also
+  handles some video-only AVC recordings with an explicit stream map,
+  in-band random access and presentation timestamps. Seeking in this subset
+  requires a complete index.
 - **Video** includes VP9, AV1, H.264 (AVC) and H.265 (HEVC). Moonshot
   decodes HEVC in Matroska, MP4 and MOV on the CPU. Supported BT.2020 PQ and
   HLG video can use 10-bit HDR output through Direct3D 12 when HDR is enabled
@@ -48,10 +56,31 @@ Prebuilt alpha builds are on the
 ## Usage
 
 The bottom strip contains playback, chapter navigation and volume controls.
-Hover within the scrubber for a timestamp or a Matroska chapter label. In
-fullscreen, hover over the strip area to show it. Click the video once to
-pause or resume, or twice to toggle fullscreen. The status shows time
-remaining followed by elapsed time.
+Click the scrubber or drag and release to seek. Hover anywhere in a chapter
+to see its name alongside the time at the pointer. The player reads supported
+Matroska and MP4 chapter markers. Hover to see a nearby picture while
+Moonshot prepares a closer preview. The **Previews** percentage counts
+positions with a picture at the current timeline width. It can change
+when you resize the window. Preview generation gives playback priority
+and may stop short of 100% on demanding files or when memory is limited.
+A nearby picture can cover several positions without counting them all.
+On demanding AV1 seeks, a still labeled **Keyframe** may appear first.
+It shows an earlier picture until the requested frame is ready. Some
+files show only a time and chapter name.
+
+In fullscreen, move into the bottom strip to reveal the controls. Click the
+video once to pause or resume, or twice to toggle fullscreen. The first
+release toggles playback immediately. A double-click restores the prior
+playback state. On paused video, the picture and sound can advance briefly
+between clicks. Use **Alt+Enter** to switch modes without changing playback.
+
+The usual minimum client size is 320 × 216 logical pixels for video and
+320 × 136 for audio. Small work areas take priority. If space is tight,
+the strip omits secondary controls and reduces the preview size.
+
+Hover over a button for its shortcut and chapter destination. The status
+line shows the selected tracks and their counts, then remaining and
+elapsed time. Volume controls are disabled when no audio is available.
 
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each file opens with its picture at 2/3 of the display, keeping its
@@ -62,10 +91,13 @@ there is one. Automatic selection skips signs/songs-only and forced tracks.
 | Key | Action |
 | --- | --- |
 | Space | Pause or resume |
+| Page Up / Page Down | Previous or next chapter |
+| M | Mute or unmute |
+| Up / Down | Raise or lower volume by five percentage points |
 | `,` / `.` | Step one picture back or forward while paused. Hold to play |
 | Left / Right | Seek backward or forward five seconds |
 | Ctrl+, / Ctrl+. | Previous or next keyframe |
-| Home / End | First or last picture |
+| Home / End | Beginning or end of the current file |
 | 0 to 9 | Jump to 0% to 90% of the duration |
 | G | Go to a position |
 | L | Toggle looping |
@@ -90,7 +122,8 @@ You can seek by time in supported MKV and WebM files while indexing
 continues. Moonshot can search Cluster timestamps when Cues are missing or
 sparse. The player checks the provisional picture against the completed
 index and corrects it if needed. Some jumps and keyframe commands still
-have to wait for the index.
+have to wait for the index. The player may also need to reconstruct reference
+pictures or earlier audio before it can resume at the exact position.
 
 Choose a file on a local disk, network share or cloud-backed drive. Windows
 may download the file while reading it. Moonshot also looks for matching
@@ -147,9 +180,11 @@ verification. High-detail HLG video can be expensive to convert to SDR.
 Changing or losing an output device can briefly interrupt playback.
 The first picture can appear as a still preview during device startup.
 Refresh matching targets the display cadence once the playback clock runs.
-On one 60 Hz system, Windows discarded pictures during desktop
-composition when other windows covered the player. The same clips
-played at full rate with the player visible and using independent flip.
+On supported SDR displays the player uses DirectComposition to keep
+the picture fitted during window changes. The previous picture can
+briefly be rescaled while the next one is drawn. Switching display
+modes can leave part of the old control strip visible for a refresh.
+When other windows cover the player, Windows can discard pictures.
 A decoder frame count alone cannot show whether every picture reached
 the display.
 

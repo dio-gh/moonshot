@@ -1307,3 +1307,109 @@ pub func entry_fields.zero_sample(src: roslice base.u8) base.u32 {
     }
     return 1
 }
+
+// ---- Chapter metadata. The host supplies only boxes from this movie.
+
+pub struct chapter_reader?(
+        remaining : base.u32,
+        pos       : base.u64,
+        when      : base.u64,
+        offset    : base.u64,
+        size      : base.u64,
+) + (
+        fields : field_reader,
+)
+
+// Nero moov/udta/chpl. Version 0 uses a byte count. In version 1 a
+// reserved byte and a 32-bit count follow the FullBox header.
+pub func chapter_reader.start!(src: roslice base.u8) base.status {
+    this.when = 0
+    this.remaining = 0
+    if args.src.length() < 5 {
+        return "#invalid box payload"
+    }
+    if args.src.peek_u32be() == 0 {
+        this.pos = 5
+        this.remaining = args.src[4] as base.u32
+    } else if (args.src.peek_u32be() == 0x0100_0000) and (args.src.length() >= 9) and
+            (args.src[4] == 0) {
+        this.pos = 9
+        this.remaining = this.fields.u32_at(src: args.src, at: 5)
+    } else {
+        return "#invalid box payload"
+    }
+    if this.remaining > 4096 {
+        return "#invalid box payload"
+    }
+    return ok
+}
+
+pub func chapter_reader.count() base.u32 {
+    return this.remaining
+}
+
+// 100 ns units followed by a byte-counted UTF-8 name. Reject an invalid
+// list as a whole, even if the display budget ends before the bad entry.
+pub func chapter_reader.next!(src: roslice base.u8) base.status {
+    var s : roslice base.u8
+    var ticks : base.u64
+    if (this.remaining == 0) or (this.pos > args.src.length()) {
+        return "#invalid box payload"
+    }
+    s = args.src[this.pos ..]
+    if s.length() < 9 {
+        return "#invalid box payload"
+    }
+    ticks = s.peek_u64be()
+    if (ticks > (0x7FFF_FFFF_FFFF_FFFF / 100)) or (ticks < this.when) {
+        return "#invalid box payload"
+    }
+    this.when = ticks
+    this.offset = this.pos ~sat+ 9
+    this.size = s[8] as base.u64
+    this.pos = this.offset ~sat+ this.size
+    this.remaining ~sat-= 1
+    if (this.pos > args.src.length()) or
+            ((this.remaining == 0) and (this.pos <> args.src.length())) {
+        return "#invalid box payload"
+    }
+    return ok
+}
+
+pub func chapter_reader.time_ns() base.u64 {
+    return this.when ~mod* 100
+}
+
+// QuickTime File Format, Chapter Lists. Only an enabled track can name
+// a chapter list. The chapter text track itself can be disabled.
+pub func chapter_reader.reference(tkhd: roslice base.u8, chap: roslice base.u8) base.u32 {
+    if (args.tkhd.length() < 4) or (args.chap.length() < 4) {
+        return 0
+    }
+    if ((args.tkhd.peek_u32be() & 1) <> 0) and ((args.chap.length() & 3) == 0) {
+        return args.chap.peek_u32be()
+    }
+    return 0
+}
+
+// Apple TN2174. The text count excludes the length field and any
+// following modifiers. Never pass the latter to the text renderer.
+pub func chapter_reader.text!(src: roslice base.u8, sample_size: base.u32) base.status {
+    if (args.src.length() < 2) or (args.src.length() > (args.sample_size as base.u64)) {
+        return "#invalid box payload"
+    }
+    this.offset = 2
+    this.size = args.src.peek_u16be() as base.u64
+    if (2 ~sat+ this.size) > (args.sample_size as base.u64) {
+        return "#invalid box payload"
+    }
+    return ok
+}
+
+pub func chapter_reader.name_offset() base.u64 {
+    return this.offset
+}
+
+pub func chapter_reader.name_size() base.u64 {
+    return this.size
+}

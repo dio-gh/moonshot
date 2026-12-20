@@ -119,6 +119,8 @@ struct hevc_host {
   void* sei_context;
   int64_t pts, started;
   uint64_t tag;
+  uint64_t preroll;
+  bool metadata_only;
   bool unit, picture, skip, hidden, eos, sealed, drained;
   char type;
   const char* error;
@@ -1195,6 +1197,37 @@ static const char* hv_flush_pending(hevc_host* h) {
 }
 #endif
 
+// An SLNR may still be referenced from a higher temporal sub-layer. Only
+// elide reconstruction at the highest one. H.265 8.3 and C.5 still run,
+// including all slice headers, RPS changes, decoding order and bumping.
+static bool hv_preroll(hevc_host* h, const hevc_params* p) {
+  if (!h->preroll || !p->pic_output_flag || p->nal_type >= 10 || (p->nal_type & 1) ||
+      p->temporal_id + 1 != p->sub_layers || !hv_dimensions(p)) return false;
+  for (unsigned i = 0; i < h->slots; ++i) {
+    hv_store* s = &h->store[i];
+    if (!hv_available(h, s)) continue;
+    memset(&s->frame, 0, sizeof s->frame);
+    s->frame.poc = h->dpb.poc;
+    // Both the sample timestamp and its decoded output ordinal must
+    // precede the target. An immediate bump proves the latter. With
+    // timestamp-only seeking there is no ordinal constraint.
+    if (h->preroll != UINT64_MAX) {
+      hevc_dpb trial = h->dpb;
+      if (hevc_dpb_end(&trial, &s->frame) || trial.queue_size > h->preroll ||
+          !trial.queue_size || trial.queue[(trial.queue_head + trial.queue_size - 1) % 64] !=
+                                  &s->frame) return false;
+    }
+    memset(&s->picture, 0, sizeof s->picture);
+    s->picture.pts = h->pts;
+    s->picture.poc = s->frame.poc;
+    s->picture.tag = h->tag;
+    s->picture.handle = i;
+    h->current = s;
+    return true;
+  }
+  return false;
+}
+
 static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
   const hevc_params* p = &h->params;
   if (!h->unit || (!!p->first_slice == h->picture) ||
@@ -1212,7 +1245,14 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
     }
     h->hidden = h->skip || !p->pic_output_flag;
     if (!h->skip) {
-      if ((err = hv_reserve(h, p)) || (err = hv_grid(h, p))) {
+      // Even if a stream changes the SPS temporal limit in-place, never
+      // let a placeholder reach motion prediction.
+      for (unsigned i = 0; i < h->dpb.total; ++i) {
+        if (!((const hv_store*)h->dpb.current[i])->picture.plane[0])
+          return "HEVC invalid temporal reference";
+      }
+      h->metadata_only = hv_preroll(h, p);
+      if (!h->metadata_only && ((err = hv_reserve(h, p)) || (err = hv_grid(h, p)))) {
         return err;
       }
     }
@@ -1233,6 +1273,7 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
   if ((err = hevc_dpb_refs(&h->dpb, p, &h->refs))) {
     return err;
   }
+  if (h->metadata_only) return NULL;
 #ifdef _WIN32
   if (hv_keep(h, nal, size)) {
     return NULL;
@@ -1383,12 +1424,27 @@ const char* hevc_host_begin_unit(hevc_host* h, int64_t pts, uint64_t tag) {
     return "HEVC invalid begin";
   }
   h->unit = true;
+  h->preroll = 0;
+  h->metadata_only = false;
   h->pts = pts;
   h->tag = tag;
   h->current = NULL;
   h->picture = h->skip = h->hidden = h->eos = false;
   h->type = 0;
   return NULL;
+}
+
+void hevc_host_preroll(hevc_host* h, uint64_t n) { h->preroll = n; }
+
+bool hevc_host_preroll_pending(const hevc_host* h) {
+  const hevc_dpb* d = &h->dpb;
+  for (unsigned i = 0; i < d->size; ++i) {
+    if (d->slot[i].output && !((const hv_store*)d->slot[i].frame)->picture.plane[0]) return true;
+  }
+  for (unsigned i = 0; i < d->queue_size; ++i) {
+    if (!((const hv_store*)d->queue[(d->queue_head + i) % 64])->picture.plane[0]) return true;
+  }
+  return false;
 }
 
 static const char* hv_input(hevc_host* h, const uint8_t* nal, size_t size) {
@@ -1452,6 +1508,10 @@ const char* hevc_host_end_unit(hevc_host* h) {
     return "HEVC invalid end";
   }
   h->unit = false;
+  if (h->metadata_only) {
+    h->error = hevc_dpb_end(&h->dpb, &h->current->frame);
+    h->current = NULL;
+  }
 #ifdef _WIN32
   h->handed_off = false;
   if (h->pending && !hv_can_interleave(h)) {
@@ -1523,6 +1583,9 @@ const char* hevc_host_drain(hevc_host* h) {
 }
 
 bool hevc_host_unit_hidden(const hevc_host* h) { return h->hidden; }
+bool hevc_host_unit_suppressed_rasl(const hevc_host* h) {
+  return h->skip && h->first.pic_output_flag && h->dpb.irap_type == 21;
+}
 char hevc_host_unit_type(const hevc_host* h) { return h->type; }
 bool hevc_host_output_pending(hevc_host* h) { return h->dpb.queue_size != 0; }
 
@@ -1562,7 +1625,7 @@ bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
   }
   hv_store* s = (hv_store*)f;
 #ifdef _WIN32
-  h->handed_off = true;
+  h->handed_off = s->picture.plane[0] != NULL;
 #endif
   s->leased = true;
   *pic = s->picture;

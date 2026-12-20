@@ -80,12 +80,14 @@ struct avc_cue_table;
 // VP9_VIDEO_UNSUPPORTED: not Matroska AVC or HEVC, invalid timestamp scale, or a
 // track whose blocks may fail to decode.
 enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out, uint64_t* scale,
-    bool* hevc, vp9_play_continue keep_going, void* context, const char** detail);
+    bool* hevc, bool* nominal_clock, vp9_play_continue keep_going, void* context, const char** detail);
 void avc_cue_table_retain(struct avc_cue_table* table);
 void avc_cue_table_release(struct avc_cue_table* table);
 // The first picture's time and, from Info's Duration, the end (INT64_MIN
 // when the file has no Duration).
 void avc_cue_table_span(const struct avc_cue_table* table, int64_t* first_pts, int64_t* end_pts);
+// True if the existing opening scan supplies the complete plan from byte zero.
+bool avc_cue_table_opening(const struct avc_cue_table* table, int64_t time_ns);
 // The nearest Cue time strictly after (next) or before pts.
 bool avc_cue_table_adjacent(const struct avc_cue_table* table, int64_t pts, bool next,
                             int64_t* time_ns);
@@ -96,7 +98,7 @@ bool avc_play_index_restart_offset(const struct avc_play_index* index, int64_t t
 // Whether a long-term frame may be held at that restart (video-play.h
 // video_index_restart_held).
 bool avc_play_index_long_term_held(const struct avc_play_index* index, FILE* source,
-                                   int64_t time_ns, bool* held);
+                                   int64_t time_ns, bool* held, vp9_play_continue live, void* context);
 // Samples the long-term scan has read so far (--seek-test).
 extern volatile long avc_play_marking_reads;
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
