@@ -5,6 +5,9 @@
 #include "matroska_avc_aac.h"
 #include "matroska_content.h"
 
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+#include <windows.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,6 +180,12 @@ struct scan {
   uint64_t cluster_offset;
   uint64_t file_size;
   uint64_t last_skip_end;
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  uint64_t sample_end;
+  size_t sample_blocks;
+  LARGE_INTEGER sample_begin;
+  uint8_t* bulk;
+#endif
   bool seekable;
   struct matroska_scan_options options;
   bool stopped;
@@ -744,6 +753,40 @@ static bool emit_packets(struct scan* scanner, struct block_group* group) {
   return true;
 }
 
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+// Measure one interval only. In cache, skipping unmapped video payloads
+// usually wins. With slow refills, one larger read can cover many small
+// interleaved audio packets. The clock only chooses a buffer size.
+static void consider_bulk(struct scan* s, uint64_t offset) {
+  enum { SAMPLE = 8 * 1024 * 1024, WINDOW = 1024 * 1024 };
+  if (!s->sample_end) {
+    if (offset > s->file_size || s->file_size - offset < 2 * SAMPLE ||
+        !QueryPerformanceCounter(&s->sample_begin)) {
+      s->options.bulk_survey = false;
+      return;
+    }
+    s->sample_end = offset + SAMPLE;
+    return;
+  }
+  ++s->sample_blocks;
+  if (offset < s->sample_end) return;
+  s->options.bulk_survey = false;
+  LARGE_INTEGER now, hz;
+  if (s->sample_blocks < 64 || !QueryPerformanceCounter(&now) ||
+      !QueryPerformanceFrequency(&hz) ||
+      now.QuadPart - s->sample_begin.QuadPart < hz.QuadPart / 250) return;
+
+  // Upgrade between completed header calls. Keep the stream address,
+  // logical position, unread bytes and all parser state unchanged.
+  s->bulk = malloc(WINDOW);
+  if (!s->bulk) return;
+  memcpy(s->bulk, s->stream.src.data.ptr, s->stream.src.meta.wi);
+  s->stream.src.data.ptr = s->bulk;
+  s->stream.src.data.len = WINDOW;
+  s->stream.chunk_size = WINDOW;
+}
+#endif
+
 static bool read_block(struct scan* scanner, const struct ebml_element* e,
                         struct block_group* group) {
   // FFmpeg keeps a BlockGroup's last Block (ebml_parse_elem replaces a
@@ -767,7 +810,19 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
   uint64_t number = wuffs_ebml__block_decoder__track_number(&scanner->block);
   const struct track_entry* t = find_track(scanner, number);
   if (!t) return damage(scanner, "Block references unknown TrackNumber");
-  if (!t->mapped) return skip_bytes(scanner, size);
+  if (!t->mapped) {
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+    if (t->type == 1) {
+      if (scanner->options.bulk_survey) consider_bulk(scanner, offset);
+      if (scanner->bulk && size > EBML_MAX_CHUNK_SIZE && size <= scanner->stream.chunk_size) {
+        if (offset > scanner->file_size || size > scanner->file_size - offset)
+          return damage(scanner, "truncated payload");
+        return ebml_stream_consume(&scanner->stream, size, NULL, NULL);
+      }
+    }
+#endif
+    return skip_bytes(scanner, size);
+  }
   uint32_t flags = wuffs_ebml__block_decoder__flags(&scanner->block);
   uint32_t lacing = (flags >> 1) & 3;
   if (t->track.codec == MATROSKA_SUBTITLE && (lacing || !size || size > MAX_BLOCK)) {
@@ -1680,6 +1735,10 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
   bool ok = ebml_stream_init(&scanner->stream, input, options->chunk_size) &&
             init_file_size(scanner, input);
   if (ok) {
+    scanner->options.bulk_survey = options->bulk_survey && options->read_payloads &&
+        scanner->seekable && options->only_track && !options->sparse_blocks &&
+        !options->read_budget && !options->start_cluster_offset &&
+        options->chunk_size == EBML_MAX_CHUNK_SIZE;
     scanner->stream.read_budget = options->read_budget;
     scanner->stream.read_live = options->read_live;
     scanner->stream.read_context = options->read_context;
@@ -1745,6 +1804,9 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
     free(scanner->chapters.bytes);
   }
   free(scanner->data);
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  free(scanner->bulk);
+#endif
   free(scanner);
   return ok;
 }

@@ -2838,6 +2838,7 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
     if (run->packet) {
       run->packet_capacity = AAC_PCM_MAX_PACKET_BYTES;
       options.read_payloads = true;
+      options.bulk_survey = !emit && run->aac.token && extent_observer.progress;
     } else if (!emit) {
       run->aac.token = 0;
     }

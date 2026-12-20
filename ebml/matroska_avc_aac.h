@@ -251,6 +251,9 @@ struct matroska_scan_options {
   // Read each selected packet through the scanner's sequential input and
   // lend it to on_packet, so no second file handle or seek is needed.
   bool read_payloads;
+  // Sequential background audio survey. Permit larger reads after
+  // observing the density and throughput of the first video Blocks.
+  bool bulk_survey;
   // Accept ContentEncodings that strip a header of up to 255 bytes from
   // every frame, and report them in the track. Other encodings stay
   // unsupported unless allow_zlib.
