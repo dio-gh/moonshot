@@ -18,7 +18,10 @@ static bool transport_frame(void* opaque, const struct vp9_play_frame* f) {
       start != f->timestamp_ns || end < start ||
       !video_index_frame_at_time(t->index, start, &hit) ||
       hit < f->index || (end > start && hit != f->index) ||
-      (video_index_is_av1(t->index) != (f->depth && f->codec == VP9_PLAY_CODEC_IMPLIED))) {
+      // Packed VP9 (higher profiles, HDR or odd dimensions) also carries
+      // an explicit depth. Only AV1 requires it on every implied-codec frame.
+      (video_index_is_av1(t->index) && (!f->depth || f->codec != VP9_PLAY_CODEC_IMPLIED)) ||
+      (f->codec != VP9_PLAY_CODEC_IMPLIED && !f->depth)) {
     t->probe.failed = true;
     return false;
   }

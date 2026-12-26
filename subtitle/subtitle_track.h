@@ -102,6 +102,7 @@ enum { SUB_CLIP_NONE, SUB_CLIP_RECT, SUB_CLIP_VECTOR };
 
 struct sub_event {
   int64_t start_ns, end_ns;  // end_ns == INT64_MAX: until the next event (PGS)
+  uint64_t source_offset;   // Matroska ASS tie-breaker when ReadOrder is duplicated.
   int64_t read_order;        // ASS ReadOrder, else the arrival index
   int32_t layer;
   // Text layout (all in script coordinates, PlayResX x PlayResY).
@@ -207,17 +208,44 @@ bool sub_track_bind_storage(struct sub_track* track, struct sub_storage_budget* 
 bool sub_track_add_block(struct sub_track* track, const uint8_t* data, size_t size,
                          int64_t pts_ns, int64_t duration_ns);
 
+// Split form of add_block for a single indexing thread. Prepare decodes
+// into private storage while the paint thread can still use the published
+// events. Commit under the owner's lock, exactly once (even after a parse
+// error), before preparing another block. Commit consumes the event.
+struct sub_pending_block {
+  struct sub_event event;
+  int64_t previous_start_ns;  // PGS only, filled by commit, INT64_MAX if none
+  bool replace_pgs;
+  bool ok;
+};
+void sub_track_prepare_block(struct sub_track* track, const uint8_t* data, size_t size,
+                             int64_t pts_ns, int64_t duration_ns, struct sub_pending_block* block);
+bool sub_track_commit_block(struct sub_track* track, struct sub_pending_block* block);
+// Under the same lock as commit. Drop provisional ASS packets that
+// the authoritative scan did not confirm at these physical offsets.
+void sub_track_retract_ass(struct sub_track* track, const uint64_t* offsets, uint32_t count);
+
 // Parse a whole sidecar file (.srt or .ass/.ssa, UTF-8 with optional BOM,
 // or UTF-16 with BOM). Returns NULL when nothing parses.
 struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data, size_t size);
+// Check cancel between script items and cues. A cancelled sidecar is
+// discarded as a unit.
+struct sub_track* sub_track_parse_file_cancellable(enum sub_codec codec, const uint8_t* data,
+                                                   size_t size, const volatile long* cancel);
 
-// Finish: sort events and close open-ended PGS display sets.
+// Mark an embedded track complete. A final PGS display set can stay open.
 void sub_track_finish(struct sub_track* track);
 
 // Indices of events active at time t (start <= t < end), in layer then
 // read_order order. Returns the number written (at most capacity).
 uint32_t sub_track_active(const struct sub_track* track, int64_t t_ns,
                           uint32_t* indices, uint32_t capacity);
+
+// Start an uncapped reverse walk at the first event starting after t_ns
+// (also the start of renderer lookahead). Each previous_active returns an
+// active index plus one, or zero. Pass that index as the next upper bound.
+uint32_t sub_track_after(const struct sub_track* track, int64_t t_ns);
+uint32_t sub_track_previous_active(const struct sub_track* track, int64_t t_ns, uint32_t before);
 
 // The state of an animated event (\t, karaoke) at time t_ns: a new event
 // that owns its runs and paths, to be freed with sub_event_free. NULL when

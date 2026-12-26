@@ -127,8 +127,7 @@ static bool probe_standalone(FILE* source, uint64_t id) {
 #ifdef WUFFS_VIEWER_MKV_AUDIO
 // A caller-selected track cannot fall back to the first Opus track when
 // the file has changed or the requested track is no longer available.
-static bool matroska_adapter(FILE* source, uint64_t id, uint64_t* opus_track) {
-  enum mkv_audio_codec codec = mkv_audio_detect_track(source, id, opus_track);
+static bool matroska_adapter(enum mkv_audio_codec codec, uint64_t id) {
   if (id && codec == MKV_AUDIO_NONE) return true;
   return codec == MKV_AUDIO_AAC || codec == MKV_AUDIO_FLAC || codec == MKV_AUDIO_PCM ||
          codec == MKV_AUDIO_MP3 || codec == MKV_AUDIO_AC3 || codec == MKV_AUDIO_TRUEHD ||
@@ -212,7 +211,12 @@ enum audio_decode_result vp9_play_native_track_from(
   }
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
-  if (matroska_adapter(source, id, &opus_track)) {
+  enum mkv_audio_codec codec;
+  if (!mkv_audio_detect_track_live(source, id, &opus_track, &codec, keep_going, context)) {
+    if (detail) *detail = NULL;
+    return AUDIO_DECODE_STOPPED;
+  }
+  if (matroska_adapter(codec, id)) {
     return mkv_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
   }
 #endif
@@ -293,7 +297,10 @@ bool vp9_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going,
   }
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
-  if (matroska_adapter(source, id, &opus_track)) {
+  enum mkv_audio_codec codec;
+  if (!mkv_audio_detect_track_live(source, id, &opus_track, &codec, keep_going, context))
+    return false;
+  if (matroska_adapter(codec, id)) {
     return mkv_scan_native_track(source, id, keep_going, context, first, end);
   }
 #endif

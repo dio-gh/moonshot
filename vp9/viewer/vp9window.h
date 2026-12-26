@@ -56,6 +56,8 @@ bool av1_store(struct bitmap*, const struct vp9_play_frame*);
 bool av1_store_view(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
 bool av1_convert(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
 bool av1_convert_single(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
+// Single-worker SDR. Always fuses the scale if both axes shrink at least 2:1.
+bool av1_preview_view(struct bitmap*, const struct vp9_play_frame*, int tw, int th);
 bool av1_store_output(struct bitmap*, const struct vp9_play_frame*, int tw, int th, bool hdr10);
 bool av1_convert_output(struct bitmap*, const struct vp9_play_frame*, int tw, int th, bool hdr10);
 // The size av1_convert produces for this viewport box.

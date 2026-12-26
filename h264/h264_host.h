@@ -119,6 +119,8 @@ uint32_t h264_host_unit_recovery(const h264_host* host);
 // order. K for IDR, I, P (including SP), B, lowercase for non-reference
 // pictures, or zero if none. Cleared by begin_unit and reset.
 char h264_host_unit_type(const h264_host* host);
+// After end_unit: a complete IDR with no pending field or colour plane.
+bool h264_host_unit_closed_idr(const h264_host* host);
 
 // Long-term marking in a stretch of the stream, without decoding pictures:
 // feed parameter sets and slices in decode order. Each slice sets

@@ -25,6 +25,14 @@
 #include "../../ebml/viewer_select.h"
 #include "hdr-video.h"
 #include "player-stage.h"
+#ifdef WUFFS_VIEWER_SUBTITLES
+// Keep the demuxer usable without a renderer or a subtitle index.
+static __declspec(thread) avc_text_source text_source;
+
+void avc_bind_text_source(avc_text_source source) {
+  text_source = source;
+}
+#endif
 
 #define NO_DISPLAY UINT32_MAX
 
@@ -1021,6 +1029,10 @@ static const char* profile_name(unsigned profile, bool hevc) {
   }
 }
 
+bool avc_play_index_is_h264(const struct avc_play_index* idx) {
+  return idx && !idx->hevc;
+}
+
 bool avc_play_index_describe(const struct avc_play_index* idx, char* text, size_t capacity) {
   if (!idx || !text || !capacity) return false;
   const char* profile = profile_name(idx->sps.profile, idx->hevc);
@@ -1090,8 +1102,73 @@ bool avc_play_index_frame_interval(const struct avc_play_index* idx, uint64_t fr
 
 // ---------------- Decoding
 
+// A single indexed operation owns this window. A nested restart check
+// can lend its last sample to playback, without caching across files,
+// seeks, or changes of generation. Only raw file bytes may be reused.
+struct sample_input {
+  uint8_t* data;
+  size_t capacity, valid;
+  uint64_t offset;
+};
+
+static const char* read_sample(FILE* source, const struct avc_play_index* idx, uint32_t i,
+                               uint32_t end, struct sample_input* input, uint8_t** sample) {
+  const sample_entry* s = &idx->samples[i];
+  if (!s->size || s->size > SAMPLE_LIMIT) return "AVC/HEVC sample exceeds the packet budget.";
+  if (s->offset > idx->stamp.size || s->size > idx->stamp.size - s->offset)
+    return "Cannot read an AVC/HEVC sample.";
+  if (s->offset >= input->offset && s->size <= input->valid &&
+      s->offset - input->offset <= input->valid - s->size) {
+    *sample = input->data + (size_t)(s->offset - input->offset);
+    return NULL;
+  }
+  // Keep the scanner's read granularity on dense runs. Limit both the
+  // number of entries examined and intervening bytes read. Never widen
+  // across a large gap or a backwards jump, or beyond the indexed file.
+  size_t span = s->size, gaps = 0;
+  if (idx->container != AVC_PROGRAM) {
+    for (uint32_t j = i + 1; j < end && j - i < 16 && span < SCAN_CHUNK; ++j) {
+      const sample_entry* next = &idx->samples[j];
+      uint64_t pos = s->offset + span;
+      if (next->offset < pos || next->offset - pos > 4096 - gaps ||
+          !next->size || next->offset > idx->stamp.size ||
+          next->size > idx->stamp.size - next->offset) break;
+      size_t gap = (size_t)(next->offset - pos);
+      if (gap > SCAN_CHUNK - span || next->size > SCAN_CHUNK - span - gap) break;
+      gaps += gap;
+      span += gap + next->size;
+    }
+  }
+  if (span > input->capacity) {
+    uint8_t* data = realloc(input->data, span);
+    if (!data && span > s->size) {
+      span = s->size;
+      data = input->capacity >= span ? input->data : realloc(input->data, span);
+    }
+    if (!data) return "Cannot allocate an AVC/HEVC sample buffer.";
+    input->data = data;
+    input->capacity = span;
+  }
+  input->valid = 0;
+  if (_fseeki64(source, (int64_t)s->offset, SEEK_SET)) return "Cannot read an AVC/HEVC sample.";
+  size_t n = fread(input->data, 1, span, source);
+  if (n < s->size && span > s->size) {
+    // An intervening page could be unreadable. Retry the requested
+    // sample alone, as if we had not attempted read-ahead.
+    clearerr(source);
+    if (_fseeki64(source, (int64_t)s->offset, SEEK_SET)) return "Cannot read an AVC/HEVC sample.";
+    n = fread(input->data, 1, s->size, source);
+  }
+  if (n < s->size) return "Cannot read an AVC/HEVC sample.";
+  // The program stream reader compacts PES payloads in place.
+  if (idx->container != AVC_PROGRAM) input->offset = s->offset, input->valid = n;
+  *sample = input->data;
+  return NULL;
+}
+
 struct avc_run {
   const struct avc_play_index* idx;
+  struct sample_input* check_input;
   h264_host* host;
   hevc_host* hevc;
   bool is_hevc;  // Also true for HEVC restart checks, which need no decoder.
@@ -1113,6 +1190,7 @@ struct avc_run {
   bool by_output;
   bool shown;
   bool reordered_preroll, retry_preroll;
+  bool single_picture;
   uint32_t last_render_width, last_render_height;
   bool started;
   bool stopped;
@@ -1129,6 +1207,7 @@ struct avc_run {
   bool seeking;
   uint64_t selected_track;
   size_t* window_budget;
+  const struct viewer_cue* local_cue;
   uint64_t start_cluster;
   uint64_t skip_before;
   int64_t from_pts;
@@ -1438,6 +1517,10 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
         ++r->dropped;
         return true;
       }
+      if (r->local_cue && p->pts != r->from_pts) {
+        r->error = "Local AVC/HEVC restart missed its target picture.";
+        return false;
+      }
       r->seeking = false;
     }
     // A run without an index numbers pictures as they leave the decoder. That
@@ -1520,9 +1603,9 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
   bool turned = orient[1] != 0;
   if (turned && layout == 1) orient = upright, turned = false;
   size_t row = (size_t)w * cell, chroma_row = (size_t)cw * cell;
-  // HEVC returns all uniform-depth planes in a single leased allocation.
-  // Borrow it through the synchronous callback if the visible subimage is
-  // already tight. av1_store_output still owns the copy kept in the queue.
+  // Both hosts lease a single allocation through the synchronous callback.
+  // Borrow it only for a tight visible subimage. HEVC depth promotion can
+  // place planes in separate allocations. The queue still owns its copy.
   bool identity = orient[0] == 1 && orient[3] == 1;
   bool borrow = shared_storage && identity && p->stride[0] == row &&
       p->stride[1] == chroma_row && p->stride[2] == chroma_row &&
@@ -1579,6 +1662,12 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
                                      color_space(p->matrix, turned ? w : h, p->bit_depth, primaries) ||
                                  (!p->range_present && r->colour.range == 2 && !p->full_range)),
   };
+  if (r->local_cue && !d) {
+    // Keep the entire speculative pass bounded. Only normal playback
+    // beyond the first confirmed picture can read to the end of the file.
+    if (!alive(r)) return false;
+    *r->window_budget = SIZE_MAX;
+  }
   if (r->display(r->context, &frame)) return true;
   r->stopped = true;
   return false;
@@ -1652,7 +1741,7 @@ static bool take_outputs(struct avc_run* r) {
   }
   h264_picture p;
   while (h264_host_output(r->host, &p)) {
-    bool more = emit(r, &p, false);
+    bool more = emit(r, &p, true);
     h264_host_release(r->host, &p);
     if (!more) return false;
   }
@@ -1848,6 +1937,7 @@ static const char* feed_sample(struct avc_run* r, int64_t pts, uint64_t tag,
   unit_begin(r);
   if (r->is_hevc) {
     if (!r->checking) error = hevc_host_begin_unit(r->hevc, pts, tag);
+    if (!error && r->single_picture) hevc_host_single_picture(r->hevc);
     if (!error && preroll) hevc_host_preroll(r->hevc, preroll);
     if (!error) error = visit_sample(true, !r->idx || r->idx->container == AVC_MATROSKA,
                                      data, size, width, feed_nal, r);
@@ -1887,6 +1977,15 @@ static uint32_t previous_sync(const struct avc_play_index* idx, uint32_t restart
     else hi = mid;
   }
   return lo ? idx->sync_samples[lo - 1] : 0;
+}
+
+// A following random access point can signal no_output_of_prior_pics
+// while the picture still waits in the DPB. Exclude edited-out units
+// and any other sync within the maximum 16-picture reorder window.
+static bool isolated_restart(const struct avc_play_index* idx, uint32_t restart) {
+  if (idx->sample_count != idx->timing.count) return false;
+  uint32_t end = idx->sample_count - restart > 17 ? restart + 17 : idx->sample_count;
+  return previous_sync(idx, end) <= restart;
 }
 
 static uint32_t shown_before(const struct avc_play_index* idx, uint32_t restart) {
@@ -1949,7 +2048,7 @@ static uint32_t list_last_below(const struct sample_list* l, uint32_t limit) {
 // sets first when they change), through the Wuffs slice header parser.
 static const char* marking_flags(struct marking_state* m, FILE* source,
     const struct avc_play_index* idx, struct matroska_frame_decoder* content, uint32_t i,
-    uint8_t** sample, size_t* capacity, unsigned* flags) {
+    uint32_t end, struct sample_input* input, unsigned* flags) {
   const sample_entry* s = &idx->samples[i];
   struct marking_visit v = {.scan = m->scan};
   const struct avc_description* active = sample_description(idx, s->description);
@@ -1963,20 +2062,13 @@ static const char* marking_flags(struct marking_state* m, FILE* source,
                                   NULL, marking_nal, &v);
     if (error) return error;
   }
-  if (!s->size || s->size > SAMPLE_LIMIT) return "AVC/HEVC sample exceeds the packet budget.";
-  if (s->size > *capacity) {
-    uint8_t* data = realloc(*sample, s->size);
-    if (!data) return "Cannot allocate an AVC/HEVC sample buffer.";
-    *sample = data;
-    *capacity = s->size;
-  }
   const uint8_t* frame;
   size_t total;
+  uint8_t* sample;
   InterlockedIncrement((volatile LONG*)&avc_play_marking_reads);
-  if (_fseeki64(source, (int64_t)s->offset, SEEK_SET) || fread(*sample, 1, s->size, source) != s->size) {
-    return "Cannot read an AVC/HEVC sample.";
-  }
-  error = sample_payload(idx, content, *sample, s->size, &frame, &total);
+  error = read_sample(source, idx, i, end, input, &sample);
+  if (error) return error;
+  error = sample_payload(idx, content, sample, s->size, &frame, &total);
   if (error) return error;
   v.flags = 0;
   error = visit_sample(false, false, (uint8_t*)frame, total, width, marking_nal, &v);
@@ -2000,8 +2092,7 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
   AcquireSRWLockExclusive(&m->lock);
   struct matroska_frame_decoder content;
   matroska_frame_decoder_init(&content, &idx->content, SAMPLE_LIMIT);
-  uint8_t* sample = NULL;
-  size_t capacity = 0;
+  struct sample_input input = {0};
   const char* error = NULL;
   if (!m->scan && !(m->scan = h264_marking_scan_create())) error = "Cannot allocate the AVC/HEVC scan.";
   // The latest IDR before the restart: known within the scanned range,
@@ -2024,7 +2115,7 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
       continue;
     }
     unsigned flags = 0;
-    error = marking_flags(m, source, idx, &content, s, &sample, &capacity, &flags);
+    error = marking_flags(m, source, idx, &content, s, s + 1, &input, &flags);
     if (!error && (flags & H264_MARK_IDR)) {
       found = s;
       break;
@@ -2040,7 +2131,7 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
   while (!error && m->hi < restart) {
     if (run && !alive(run)) break;
     unsigned flags = 0;
-    error = marking_flags(m, source, idx, &content, m->hi, &sample, &capacity, &flags);
+    error = marking_flags(m, source, idx, &content, m->hi, restart, &input, &flags);
     if (error) break;
     bool okay = (!(flags & H264_MARK_IDR) || list_push(&m->idrs, m->hi)) &&
                 (!(flags & (H264_MARK_IDR | H264_MARK_RESET)) || list_push(&m->resets, m->hi)) &&
@@ -2056,7 +2147,7 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
     uint32_t mark = list_last_below(&m->marks, restart);
     held = mark != UINT32_MAX && mark >= found && (reset == UINT32_MAX || mark >= reset);
   }
-  free(sample);
+  free(input.data);
   matroska_frame_decoder_free(&content);
   ReleaseSRWLockExclusive(&m->lock);
   MOONSHOT_STAGE(38, run ? run->first : 0, restart, found, held, error != NULL);
@@ -2074,7 +2165,8 @@ bool avc_play_index_long_term_held(const struct avc_play_index* idx, FILE* sourc
   return !scan.stopped;
 }
 
-static uint32_t checked_restart(FILE* source, unsigned threads, struct avc_run* r, uint32_t restart) {
+static uint32_t checked_restart(FILE* source, unsigned threads, struct avc_run* r, uint32_t restart,
+                                struct sample_input* input) {
   const struct avc_play_index* idx = r->idx;
   struct verdict_cache* cache = (struct verdict_cache*)&idx->verdicts;  // Mutable, locked.
   int64_t shown = idx->samples[idx->display[r->first]].pts;
@@ -2090,7 +2182,7 @@ static uint32_t checked_restart(FILE* source, unsigned threads, struct avc_run* 
       restart = previous_sync(idx, restart);
       continue;
     }
-    struct avc_run c = {.idx = idx, .display = r->display, .keep_going = r->keep_going,
+    struct avc_run c = {.idx = idx, .check_input = input, .display = r->display, .keep_going = r->keep_going,
                         .context = r->context, .first = r->first, .checking = true,
                         .check_restart = restart, .check_pts = shown, .check_tainted = INT64_MIN};
     const char* ignored;
@@ -2136,12 +2228,13 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
   }
   r->colour = idx->colour;
   r->container_hdr = idx->container_hdr;
-  uint8_t* sample = NULL;
-  size_t capacity = 0;
+  struct sample_input own = {0};
+  struct sample_input* input = r->check_input ? r->check_input : &own;
   struct matroska_frame_decoder content;
   matroska_frame_decoder_init(&content, &idx->content, SAMPLE_LIMIT);
   uint32_t restart = r->checking ? r->check_restart : idx->restart[r->first];
-  if (restart && !r->checking && avc_play_restart_checks) restart = checked_restart(source, threads, r, restart);
+  if (restart && !r->checking && avc_play_restart_checks)
+    restart = checked_restart(source, threads, r, restart, input);
   if (restart && !r->checking && InterlockedCompareExchange((volatile LONG*)&idx->by_output, 0, 0)) {
     // The sync sample before the restart: the latest whose display index
     // in the restart table is lower.
@@ -2154,13 +2247,18 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     restart = lo ? idx->restart[lo - 1] : 0;
     // The check above established only the original restart. The
     // preceding sync label can itself require an earlier fallback.
-    if (restart && avc_play_restart_checks) restart = checked_restart(source, threads, r, restart);
+    if (restart && avc_play_restart_checks) restart = checked_restart(source, threads, r, restart, input);
     r->by_output = true;
   }
   // A restart check never numbers output. All Matroska blocks and all
   // samples of an untrimmed movie have a display number. Counting those
   // before a distant restart need not walk the entire index on every seek.
   if (!r->checking) r->base = shown_before(idx, restart);
+  // Only an exact, visible restart can supply a one-picture sample. All
+  // early restarts, reordered timelines and recovery passes run normally.
+  r->single_picture = r->single_picture && !r->by_output && r->base == r->first &&
+                      idx->samples[restart].display == r->first && isolated_restart(idx, restart) &&
+                      !InterlockedCompareExchange((volatile LONG*)&idx->by_output, 0, 0);
   MOONSHOT_STAGE(31, r->base, r->first, restart, r->by_output, r->checking);
   if (r->by_output) {
     r->reordered_preroll = false;
@@ -2187,24 +2285,10 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
         if (error) break;
       }
     }
-    if (!s->size || s->size > SAMPLE_LIMIT) {
-      error = "AVC/HEVC sample exceeds the packet budget.";
-      break;
-    }
-    if (s->size > capacity) {
-      uint8_t* data = realloc(sample, s->size);
-      if (!data) {
-        error = "Cannot allocate an AVC/HEVC sample buffer.";
-        break;
-      }
-      sample = data;
-      capacity = s->size;
-    }
-    if (_fseeki64(source, (int64_t)s->offset, SEEK_SET) ||
-        fread(sample, 1, s->size, source) != s->size) {
-      error = "Cannot read an AVC/HEVC sample.";
-      break;
-    }
+    uint8_t* sample;
+    uint32_t end = r->checking || recover || i == restart ? i + 1 : idx->sample_count;
+    error = read_sample(source, idx, i, end, input, &sample);
+    if (error) break;
     // Matroska ContentEncodings: header stripping, zlib, bzlib, LZO1X.
     const uint8_t* frame;
     size_t total;
@@ -2287,6 +2371,18 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
       if (!cost_type[0]) cost_type[0] = '-';
       picture_costs_note(r->hevc ? 'H' : 'h', cost_type, total, picture_costs_now() - cost_begin);
     }
+    // At a complete IDR (H.264 8.2.1) or a no-leading-pictures IRAP
+    // (H.265 7.4.2.4) the first picture cannot be overtaken. End input
+    // here and let finish_decoder join the workers, drain the DPB and
+    // surface errors as usual. CRA, RADL-capable IDR, recovery points
+    // and incomplete field pairs still use normal output ordering.
+    if (!error && r->single_picture) {
+      r->single_picture = false;
+      if (r->hevc ? hevc_host_unit_closed_irap(r->hevc) : h264_host_unit_closed_idr(r->host)) {
+        alive(r);
+        break;
+      }
+    }
     if (!error && !take_outputs(r)) break;
     if (!error && !check_after_unit(r)) break;
   }
@@ -2297,7 +2393,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     if (!error && !r->error && !r->stopped && r->skipped_count) pass_skipped(r, UINT64_MAX);
   }
   close_decoder(r);
-  free(sample);
+  free(own.data);
   free(r->packed);
   r->packed = NULL;
   r->packed_capacity = 0;
@@ -2347,9 +2443,22 @@ struct stream_state {
 
 static bool stream_track(void* opaque, const struct matroska_codec_track* track) {
   struct stream_state* s = opaque;
+  if (s->run->local_cue && (track->number != s->run->selected_track ||
+      track->rescaled_time || track->codec_delay_ns || matroska_frame_may_drop(track))) {
+    s->error = "Incompatible local AVC/HEVC track.";
+    return false;
+  }
   if (s->have_track) {
     s->error = "Duplicate Matroska AVC/HEVC track.";
     return false;
+  }
+  if (s->run->local_cue && !track->private_data) {
+    // read_matroska_config reads CodecPrivate outside the scanner.
+    if (track->private_size > *s->run->window_budget) {
+      s->error = "Local AVC/HEVC configuration exceeds the read budget.";
+      return false;
+    }
+    *s->run->window_budget -= (size_t)track->private_size;
   }
   s->have_track = true;
   matroska_colour(&s->run->colour, &s->run->container_hdr, track);
@@ -2370,6 +2479,13 @@ static bool stream_block(void* opaque, const struct matroska_codec_packet* p) {
   struct avc_run* r = s->run;
   if (!alive(r)) return false;
   if (p->offset < r->skip_before) return true;
+  if (r->local_cue && !s->blocks && (p->offset != r->skip_before ||
+      p->cluster_offset != r->start_cluster || p->track != r->selected_track ||
+      !p->random_access || !p->has_pts || p->pts_ns != r->local_cue->time_ns ||
+      p->lace_count != 1)) {
+    s->error = "Local AVC/HEVC Cue misses its random-access block.";
+    return false;
+  }
   int64_t pts;
   if (!block_pts(p, &s->previous_pts, &s->have_pts, &pts) || !p->size || p->size > SAMPLE_LIMIT ||
       !p->data) {
@@ -2392,6 +2508,10 @@ static bool stream_block(void* opaque, const struct matroska_codec_packet* p) {
   uint8_t* data = (uint8_t*)frame;  // The NAL visitors leave it unchanged.
   error = visit_sample(r->is_hevc, true, data, size, s->length_width, NULL, NULL);
   if (!error) error = feed_sample(r, pts, s->blocks, data, size, s->length_width);
+  if (r->local_cue && r->checking && !s->blocks && (error || r->check_state != CHECK_SAFE)) {
+    // A later VCL unit cannot validate the Block named by this Cue.
+    check_done(r, CHECK_UNSAFE);
+  }
   ++s->blocks;
   if (error) {
     s->error = error;
@@ -2460,7 +2580,15 @@ static enum vp9_video_result run_stream(FILE* source, unsigned threads, struct a
                                           .read_context = r->context,
                                           .strict = r->window_budget != NULL,
                                           .start_cluster_offset = r->start_cluster};
-  bool okay = matroska_scan_with_options(source, &options, &s, stream_track, stream_block);
+  struct matroska_observer* text = NULL;
+#ifdef WUFFS_VIEWER_SUBTITLES
+  // Only a bound foreground decoder lends packets. Exclude the dry run,
+  // preview and index construction. Neither reader waits for the other.
+  if (text_source && r->seeking && !r->checking && r->start_cluster && r->number_base)
+    text = text_source(source);
+#endif
+  bool okay = matroska_scan_with_observers(source, &options, &s, stream_track, stream_block,
+                                           NULL, text);
   const char* error = s.error;
   if (!error && !r->error && !r->stopped && (!okay || !s.have_track)) {
     error = "Cannot read the Matroska AVC/HEVC blocks.";
@@ -2506,7 +2634,7 @@ static enum vp9_video_result run_stream(FILE* source, unsigned threads, struct a
   return VP9_VIDEO_COMPLETE;
 }
 
-enum vp9_video_result avc_play_from(FILE* source, unsigned threads,
+static enum vp9_video_result play_from(FILE* source, unsigned threads, bool single_picture,
     const struct avc_play_index* idx, uint64_t first, vp9_play_display display,
     vp9_play_continue keep_going, void* context, const char** detail) {
   struct avc_play_index* own = NULL;
@@ -2528,7 +2656,8 @@ enum vp9_video_result avc_play_from(FILE* source, unsigned threads,
     idx = own;
   }
   struct avc_run r = {.idx = idx, .display = display, .keep_going = keep_going,
-                      .context = context, .first = first, .reordered_preroll = first != 0};
+                      .context = context, .first = first, .reordered_preroll = first != 0,
+                      .single_picture = single_picture};
   enum vp9_video_result result = run(source, threads, &r, detail);
   if (r.retry_preroll && (!keep_going || keep_going(context))) {
     r = (struct avc_run){.idx = idx, .display = display, .keep_going = keep_going,
@@ -2538,6 +2667,18 @@ enum vp9_video_result avc_play_from(FILE* source, unsigned threads,
   }
   avc_play_index_release(own);
   return result;
+}
+
+enum vp9_video_result avc_play_from(FILE* source, unsigned threads,
+    const struct avc_play_index* idx, uint64_t first, vp9_play_display display,
+    vp9_play_continue keep_going, void* context, const char** detail) {
+  return play_from(source, threads, false, idx, first, display, keep_going, context, detail);
+}
+
+enum vp9_video_result avc_play_sample(FILE* source, unsigned threads,
+    const struct avc_play_index* idx, uint64_t first, vp9_play_display display,
+    vp9_play_continue keep_going, void* context, const char** detail) {
+  return play_from(source, threads, true, idx, first, display, keep_going, context, detail);
 }
 
 // ---------------- Seeking by time without an index
@@ -2551,10 +2692,23 @@ typedef struct {
   bool sync;
 } plan_packet;
 
+// Like the restart verdicts, a window belongs to a single selected track
+// of the file session. video_seek_time checks the source stamp and passes
+// only verified Cluster starts. No bytes or decoder state are retained.
+struct plan_cache {
+  SRWLOCK lock;
+  uint64_t cluster;
+  plan_packet* packets;
+  size_t count;
+  bool eof;
+};
+
 struct avc_cue_table {
   LONG references;
   struct verdict_cache verdicts;
+  struct plan_cache recent;
   uint64_t track;
+  bool nominal_clock;
   struct matroska_cue* cues;  // The track's Cues by time.
   size_t count;
   int64_t first_pts;
@@ -2567,7 +2721,66 @@ struct avc_cue_table {
   bool opening_eof;
 };
 
+// A pinned AAC reader already traverses every video Block. For plain
+// AVC, feed its Wuffs-decoded headers to the ordinary packet builder.
+// The builder has an independent handle for configuration and SPS reads.
+struct avc_survey {
+  struct matroska_observer observer;
+  struct packet_build build;
+};
+
+static bool survey_track(void* opaque, const struct matroska_codec_track* t) {
+  struct packet_build* b = opaque;
+  return t->number == b->idx->track && t->codec == MATROSKA_AVC && !t->rescaled_time &&
+         !t->codec_delay_ns && !matroska_frame_may_drop(t) && index_track(b, t);
+}
+
+struct matroska_observer* avc_play_survey(FILE* source, const struct avc_cue_table* table,
+                                           vp9_play_continue live, void* context) {
+  if (!table || !table->nominal_clock || !table->track) return NULL;
+  struct avc_survey* s = calloc(1, sizeof(*s));
+  if (!s) return NULL;
+  struct avc_play_index* idx = calloc(1, sizeof(*idx));
+  if (!idx || !file_stamp(source, &idx->stamp) || !idx->stamp.file) {
+    free(idx);
+    free(s);
+    return NULL;
+  }
+  idx->references = 1;
+  idx->track = table->track;
+  idx->container = AVC_MATROSKA;
+  idx->orient[0] = idx->orient[3] = 1;
+  // Bound speculative storage independently of the ordinary index limit.
+  s->build = (struct packet_build){.idx = idx, .source = source, .keep_going = live,
+                                   .context = context, .sample_limit = 1u << 18};
+  s->observer = (struct matroska_observer){.source = source, .number = table->track,
+      .context = &s->build, .on_track = survey_track, .on_packet = index_packet};
+  MOONSHOT_STAGE(130, table->track, idx->stamp.size, 0, 0, 0);
+  return &s->observer;
+}
+
+struct avc_play_index* avc_play_survey_finish(struct matroska_observer* observer) {
+  if (!observer) return NULL;
+  struct avc_survey* s = (struct avc_survey*)observer;
+  struct packet_build* b = &s->build;
+  struct avc_play_index* idx = b->idx;
+  bool okay = observer->complete && b->have_track && !b->cancelled && !b->error &&
+              (!b->keep_going || b->keep_going(b->context)) && same_file(b->source, &idx->stamp) &&
+              !finish_packet_index(b, b->source) && same_file(b->source, &idx->stamp) &&
+              (!b->keep_going || b->keep_going(b->context));
+  MOONSHOT_STAGE(131, okay, idx->sample_count, observer->complete, b->have_track, b->cancelled);
+  if (b->have_track) matroska_frame_decoder_free(&b->content);
+  free(b->stored);
+  free(b->syncs);
+  free(s);
+  if (okay) return idx;
+  avc_play_index_release(idx);
+  return NULL;
+}
+
 struct plan_scan {
+  uint64_t local_track;
+  uint64_t cluster;
   uint64_t through;  // Last overlapping Cluster to include before lookahead.
   size_t* budget;
   int64_t time;
@@ -2597,6 +2810,11 @@ static bool plan_packet_seen(void* opaque, const struct matroska_codec_packet* p
     return false;
   }
   int64_t pts;
+  if (scan->local_track && (p->track != scan->local_track || !p->has_pts ||
+      p->lace_count != 1 || p->block_offset <= p->cluster_offset || p->offset <= p->block_offset)) {
+    scan->bad = true;
+    return false;
+  }
   if (!block_pts(p, &scan->previous_pts, &scan->have_pts, &pts) || !p->size ||
       p->size > SAMPLE_LIMIT || scan->count >= PLAN_PACKET_LIMIT ||
       (scan->count && p->offset - scan->packets[0].offset > (128u << 20))) {
@@ -2627,7 +2845,9 @@ static bool plan_packet_seen(void* opaque, const struct matroska_codec_packet* p
 // through the syncs_wanted-th random-access block after time, or the end.
 static bool plan_window(FILE* source, uint64_t track, uint64_t cluster, int64_t time,
                         unsigned syncs_wanted, struct plan_scan* scan) {
-  *scan = (struct plan_scan){.through = scan->through, .time = time, .syncs_wanted = syncs_wanted, .budget = scan->budget,
+  *scan = (struct plan_scan){.local_track = scan->local_track, .cluster = cluster,
+                             .through = scan->through, .time = time,
+                             .syncs_wanted = syncs_wanted, .budget = scan->budget,
                              .keep_going = scan->keep_going, .context = scan->context,
                              .packets = scan->packets, .capacity = scan->capacity};
   if (_fseeki64(source, 0, SEEK_SET)) return false;
@@ -2658,6 +2878,7 @@ struct cue_collect {
   size_t capacity;
   bool may_drop;
   bool nominal_clock;
+  bool expanded_clock;
   bool hevc;
   bool failed;
 };
@@ -2667,6 +2888,7 @@ static bool collect_track(void* opaque, const struct matroska_codec_track* track
   if (track->number == c->track) {
     c->may_drop = matroska_frame_may_drop(track);
     c->nominal_clock = !track->rescaled_time && !track->codec_delay_ns;
+    c->expanded_clock = track->expanded_time;
     c->hevc = track->codec == MATROSKA_HEVC;
   }
   return true;
@@ -2700,6 +2922,7 @@ void avc_cue_table_release(struct avc_cue_table* table) {
   if (!table || InterlockedDecrement(&table->references)) return;
   free(table->cues);
   free(table->opening);
+  free(table->recent.packets);
   free(table->verdicts.items);
   free(table);
 }
@@ -2726,8 +2949,40 @@ bool avc_cue_table_adjacent(const struct avc_cue_table* table, int64_t pts, bool
   return true;
 }
 
+// Use the last authored video Cue and, when available, the one before
+// it. Parsing forward from the predecessor checks that the two proposed
+// Cluster positions actually connect. Never reinterpret an invalid hint
+// as a request to scan from zero.
+bool avc_cue_local_windows(const struct avc_cue_table* table, int64_t time_ns, uint64_t size,
+                           struct viewer_cue* starts, size_t capacity, size_t* count) {
+  if (!count) return false;
+  *count = 0;
+  if (!table || !starts || !capacity || !table->track || !table->nominal_clock ||
+      time_ns < 0 || time_ns < table->first_pts ||
+      (table->end_pts != INT64_MIN && time_ns >= table->end_pts)) return false;
+  size_t lo = 0, hi = table->count;
+  while (lo < hi) {
+    size_t m = lo + (hi - lo) / 2;
+    if (table->cues[m].time_ns <= (uint64_t)time_ns) lo = m + 1;
+    else hi = m;
+  }
+  if (!lo) return false;
+  size_t n = lo > 1 ? 2 : 1;
+  if (n > capacity) return false;
+  for (size_t i = lo - n; i < lo; ++i) {
+    const struct matroska_cue* c = &table->cues[i];
+    if (c->track != table->track || !c->cluster_offset || c->cluster_offset >= size ||
+        c->cluster_offset > INT64_MAX || (i && table->cues[i - 1].time_ns >= c->time_ns) ||
+        (i + 1 < table->count && c->cluster_offset >= table->cues[i + 1].cluster_offset)) return false;
+    starts[i - (lo - n)] = (struct viewer_cue){(int64_t)c->time_ns, c->cluster_offset};
+  }
+  *count = n;
+  return true;
+}
+
 enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out, uint64_t* tick,
-    bool* hevc, bool* nominal_clock, vp9_play_continue keep_going, void* context, const char** detail) {
+    bool* hevc, bool* nominal_clock, bool* expanded_clock, vp9_play_continue keep_going,
+    void* context, const char** detail) {
   *out = NULL;
   if (!matroska_source(source)) return VP9_VIDEO_UNSUPPORTED;
   uint64_t track = 0;
@@ -2758,6 +3013,8 @@ enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** ou
     *tick = scale;
     *hevc = c.hevc;
     *nominal_clock = c.nominal_clock;
+    *expanded_clock = c.expanded_clock;
+    t->nominal_clock = c.nominal_clock;
     if (t->count > 1) qsort(t->cues, t->count, sizeof(*t->cues), compare_cue_time);
     // The first picture is the earliest of the first GOPs (order_samples).
     struct plan_scan scan = {.keep_going = keep_going, .context = context, .budget = &budget};
@@ -2788,13 +3045,18 @@ enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** ou
 
 // Match plan_packet_seen's ordinary stopping rule exactly. A prefix cut
 // short at the probe's packet limit is not evidence of end of input.
-static size_t opening_window(const struct avc_cue_table* table, int64_t time_ns, uint64_t through) {
+static size_t complete_window(const plan_packet* packets, size_t count, bool eof,
+                              int64_t time_ns, uint64_t through) {
   unsigned after = 0;
-  for (size_t i = 0; i < table->opening_count; ++i) {
-    const plan_packet* p = &table->opening[i];
+  for (size_t i = 0; i < count; ++i) {
+    const plan_packet* p = &packets[i];
     if (p->sync && p->pts > time_ns && p->cluster > through && ++after == 2) return i + 1;
   }
-  return table->opening_eof ? table->opening_count : 0;
+  return eof ? count : 0;
+}
+
+static size_t opening_window(const struct avc_cue_table* table, int64_t time_ns, uint64_t through) {
+  return complete_window(table->opening, table->opening_count, table->opening_eof, time_ns, through);
 }
 
 bool avc_cue_table_opening(const struct avc_cue_table* table, int64_t time_ns) {
@@ -2875,6 +3137,37 @@ static bool plan_restart(const struct plan_scan* w, int64_t time, bool from_star
   return true;
 }
 
+// A hit reproduces the precise prefix the scanner would have returned
+// for this request, including its overlap boundary. A prefix can still
+// lack an earlier sync, in which case the caller widens as usual.
+static bool cached_plan(struct plan_cache* cache, uint64_t cluster, uint64_t through,
+                        int64_t time, unsigned step, struct seek_start* start, bool* planned) {
+  // INT64_MIN selects the opening probe's extra 256-packet stop.
+  if (time == INT64_MIN || !TryAcquireSRWLockShared(&cache->lock)) return false;
+  size_t n = cluster == cache->cluster
+      ? complete_window(cache->packets, cache->count, cache->eof, time, through) : 0;
+  if (n) {
+    struct plan_scan w = {.packets = cache->packets, .count = n};
+    *planned = plan_restart(&w, time, !cluster, step, start);
+  }
+  ReleaseSRWLockShared(&cache->lock);
+  return n != 0;
+}
+
+// Keep at most one successful scan, at most PLAN_PACKET_LIMIT entries.
+// Neither path waits for the lock or holds it over I/O or callbacks.
+static void remember_plan(struct plan_cache* cache, struct plan_scan* scan) {
+  if (!scan->count || scan->count > PLAN_PACKET_LIMIT || scan->bad || scan->cancelled) return;
+  if (!TryAcquireSRWLockExclusive(&cache->lock)) return;
+  plan_packet* old = cache->packets;
+  cache->cluster = scan->cluster;
+  cache->packets = scan->packets;
+  cache->count = scan->count;
+  cache->eof = !scan->done;
+  scan->packets = old;
+  ReleaseSRWLockExclusive(&cache->lock);
+}
+
 bool avc_play_index_restart_offset(const struct avc_play_index* idx, int64_t time_ns,
                                    uint64_t* offset) {
   uint64_t d;
@@ -2886,7 +3179,8 @@ bool avc_play_index_restart_offset(const struct avc_play_index* idx, int64_t tim
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
     uint64_t through, int64_t time_ns, uint64_t number_base,
-    struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail) {
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
+    vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail) {
   if (!table || !starts || !count || !display) {
     *detail = "Invalid AVC/HEVC seek request.";
     return VP9_VIDEO_ERROR;
@@ -2897,11 +3191,15 @@ enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
   size_t budget = VIEWER_SEEK_PLAN_BYTES;
   struct plan_scan scan = {.keep_going = keep_going, .context = context,
                            .budget = &budget, .through = through};
+  struct plan_cache* recent = (struct plan_cache*)&table->recent;  // Mutable, locked.
   struct seek_start start, first_start;
   bool planned = false, checked = false;
+  size_t back = count > 1 ? 2 : 1;
   for (unsigned step = 0; step <= CHECK_STEPS; ++step) {
+    // Stepping back only asks for more preceding syncs. Try the same
+    // verified window again in memory, then widen if it is too short.
     planned = false;
-    for (size_t back = count > 1 ? 2 : 1; !planned && back <= count; ++back) {
+    for (; back <= count; ++back) {
       if (!budget || (keep_going && !keep_going(context))) break;
       uint64_t cluster = starts[count - back].cluster;
       bool from_start = !cluster;
@@ -2911,9 +3209,12 @@ enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
         planned = plan_restart(&opening, time_ns, true, step, &start);
         break;
       }
-      if (!plan_window(source, table->track, cluster, time_ns, 2, &scan)) break;
-      planned = plan_restart(&scan, time_ns, from_start, step, &start);
-      if (from_start) break;
+      bool local = scan.count && scan.cluster == cluster;
+      if (local || !cached_plan(recent, cluster, through, time_ns, step, &start, &planned)) {
+        if (!local && !plan_window(source, table->track, cluster, time_ns, 2, &scan)) break;
+        planned = plan_restart(&scan, time_ns, from_start, step, &start);
+      }
+      if (planned || from_start) break;
     }
     if (!planned) break;
     if (!step) first_start = start;
@@ -2960,6 +3261,12 @@ enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     }
     if (info) ++info->steps_back;
   }
+  if (planned && keep_going && !keep_going(context)) {
+    scan.cancelled = true;
+    planned = false;
+  }
+  if (planned && budget && scan.count && scan.cluster == starts[count - back].cluster)
+    remember_plan(recent, &scan);
   bool cancelled = scan.cancelled;
   free(scan.packets);
   if (!planned) {
@@ -2984,6 +3291,89 @@ enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     info->proven = info->restart_kind == VIEWER_RESTART_STRICT ? false : start.proven || checked;
     info->restart_offset = first_start.restart_offset;
   }
+  // The target PTS is available before decoding the pictures from the
+  // restart. The receiver must still check it against the delivered frame.
+  if (notify_target) notify_target(context, start.from_pts);
+  return run_stream(source, threads, &r, detail);
+}
+
+// The strict sparse scan walked forward from the first proposed Cluster.
+// Match the exact track clock and containing Cluster of each proposed
+// random-access Block. Require an unambiguous target bounded by a later
+// picture, with the selected Cue itself supplying the planned restart.
+static bool local_restart(const struct plan_scan* scan, const struct viewer_cue* starts,
+                          size_t count, int64_t time_ns, struct seek_start* start) {
+  if (!plan_restart(scan, time_ns, false, 0, start) || start->skip_equal) return false;
+  size_t next = 0;
+  bool target = false, later = false;
+  for (size_t i = 0; i < scan->count; ++i) {
+    const plan_packet* p = &scan->packets[i];
+    if (p->pts == start->from_pts) {
+      if (target) return false;
+      target = true;
+    }
+    if (p->pts > time_ns) later = true;
+    for (size_t k = 0; k < count; ++k) {
+      if (p->pts != starts[k].time_ns) continue;
+      if (k != next || !p->sync || p->cluster != starts[k].cluster) return false;
+      if (++next == count && p->offset != start->skip_before) return false;
+    }
+  }
+  return next == count && target && later;
+}
+
+enum vp9_video_result avc_play_seek_local(FILE* source, unsigned threads,
+    const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
+    uint64_t through, int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
+    vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail) {
+  // Treat hints separately from verified windows. A locally valid Cluster
+  // may still lie inside an earlier Void. Neither plans nor verdicts from
+  // this path can populate caches used by a verified seek.
+  struct viewer_cue expected[2];
+  size_t n;
+  *detail = "Cannot validate the local AVC/HEVC Cue.";
+  if (!source || !starts || !display || through ||
+      !avc_cue_local_windows(table, time_ns, UINT64_MAX, expected, 2, &n) ||
+      count != n || (keep_going && !keep_going(context))) return VP9_VIDEO_ERROR;
+  for (size_t i = 0; i < n; ++i) {
+    if (starts[i].time_ns != expected[i].time_ns || starts[i].cluster != expected[i].cluster)
+      return VP9_VIDEO_ERROR;
+  }
+  size_t budget = VIEWER_SEEK_PLAN_BYTES;
+  struct plan_scan scan = {.local_track = table->track, .keep_going = keep_going,
+                           .context = context, .budget = &budget};
+  struct seek_start start;
+  bool planned = plan_window(source, table->track, starts[0].cluster, time_ns, 2, &scan) &&
+                 local_restart(&scan, starts, count, time_ns, &start);
+  free(scan.packets);
+  if (!planned || !budget || (keep_going && !keep_going(context))) return VP9_VIDEO_ERROR;
+
+  // Reuse the production bitstream check. No later sync can authorize
+  // this specific Cue. Let the verified path handle any wider fallback.
+  struct avc_run check = {.display = display, .keep_going = keep_going, .context = context,
+                          .selected_track = table->track, .window_budget = &budget,
+                          .local_cue = &expected[n - 1], .seeking = true, .start_cluster = start.cluster,
+                          .skip_before = start.skip_before, .from_pts = start.from_pts,
+                          .checking = true, .check_pts = start.from_pts, .check_tainted = INT64_MIN};
+  InterlockedIncrement((volatile LONG*)&avc_play_check_passes);
+  if (run_stream(source, threads, &check, detail) != VP9_VIDEO_COMPLETE ||
+      check.check_state != CHECK_SAFE || (check.check_kind != VIEWER_RESTART_IDR &&
+      check.check_kind != VIEWER_RESTART_IRAP && check.check_kind != VIEWER_RESTART_RECOVERY_SEI) ||
+      !budget || (keep_going && !keep_going(context))) return VP9_VIDEO_ERROR;
+  struct avc_run r = {.display = display, .keep_going = keep_going, .context = context,
+                      .selected_track = table->track, .window_budget = &budget,
+                      .local_cue = &expected[n - 1], .seeking = true, .start_cluster = start.cluster,
+                      .skip_before = start.skip_before, .from_pts = start.from_pts,
+                      .number_base = number_base};
+  if (info) {
+    info->proven = true;
+    info->restart_kind = check.check_kind;
+    info->recovery_sei = check.check_sei;
+    info->restart_offset = start.restart_offset;
+  }
+  *detail = NULL;
+  if (notify_target) notify_target(context, start.from_pts);
   return run_stream(source, threads, &r, detail);
 }
 

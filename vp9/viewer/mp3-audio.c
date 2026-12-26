@@ -2,6 +2,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 
 // Declarations only. mp4-audio.c holds the Wuffs MP3 and AAC
 // implementations, which the MP4 and Matroska adapters share, and the video
@@ -37,12 +40,28 @@ enum {
   INFO_BYTES = 2048,
   RESYNC_SPAN = 64 * 1024,
   WINDOW = 1 << 20,
+  SEEK_WINDOW = 256 * 1024,
   MAX_FRAME = 4096,
   WARM_FRAMES = 8,
   MAX_SAMPLES = 1152,
+  SEEK_INTERVAL = 128,
+  SEEK_POINTS = 4096,
 };
 
 static const int64_t NS = INT64_C(1000000000);
+
+// State immediately before packet index, once the leading skip is spent.
+// These are header-walk counts. A seek still decodes its origin and all
+// eight reservoir and synthesis warm-up packets.
+struct header_point {
+  uint64_t index, pos, pts, presented;
+};
+
+struct mp3_seek_table {
+  SRWLOCK lock;
+  unsigned count;
+  struct header_point points[SEEK_POINTS];
+};
 
 struct stream {
   FILE* file;
@@ -54,6 +73,8 @@ struct stream {
   uint8_t* window;
   uint64_t window_base;
   size_t window_length;
+  struct mp3_seek_table* table;
+  bool tried_table, read_failed, short_read;
 };
 
 // One packet as FFmpeg's parser cuts it.
@@ -83,9 +104,16 @@ static const uint8_t* window_at(struct stream* s, uint64_t pos, size_t* availabl
   uint64_t rest = s->size - pos;
   uint64_t want = rest < MAX_FRAME ? rest : MAX_FRAME;
   if (pos < s->window_base || pos + want > s->window_base + s->window_length) {
-    size_t n = rest < WINDOW ? (size_t)rest : WINDOW;
+    // At probes and jumps read a smaller first window. A long header
+    // walk or ordinary playback then uses the full sequential window.
+    size_t limit = s->short_read && s->size > WINDOW ? SEEK_WINDOW : WINDOW;
+    s->short_read = false;
+    size_t n = rest < limit ? (size_t)rest : limit;
     s->window_length = 0;
-    if (!read_at(s->file, pos, s->window, n)) return NULL;
+    if (!read_at(s->file, pos, s->window, n)) {
+      s->read_failed = true;
+      return NULL;
+    }
     s->window_base = pos;
     s->window_length = n;
   }
@@ -111,7 +139,9 @@ static uint64_t skip_id3v2(struct stream* s) {
   uint64_t at = 0;
   for (;;) {
     uint8_t head[ID3_HEADER];
-    if (at > s->size || s->size - at < ID3_HEADER || !read_at(s->file, at, head, sizeof head)) {
+    if (at > s->size || s->size - at < ID3_HEADER) return at;
+    if (!read_at(s->file, at, head, sizeof head)) {
+      s->read_failed = true;
       return at;
     }
     uint64_t length = wuffs_mp3__decoder__id3v2_size(s->decoder, slice(head, sizeof head));
@@ -153,6 +183,7 @@ static const char* stream_open(struct stream* s, FILE* file, bool* mp3) {
   }
   wuffs_mp3__decoder__set_ffmpeg_rounding(s->decoder, mp3_audio_ffmpeg_rounding);
   uint64_t at = skip_id3v2(s);
+  s->short_read = true;
   size_t available;
   const uint8_t* p = window_at(s, at, &available);
   if (available >= 4) {
@@ -243,6 +274,45 @@ static bool next_packet(struct stream* s, uint64_t pos, struct packet* k) {
 static uint64_t packet_end(const struct stream* s, const struct packet* k) {
   uint64_t end = k->frame + k->size;
   return end < s->size ? end : s->size;
+}
+
+// Only the viewer's pinned open file can retain points across workers.
+// Keep a bounded prefix (over three hours at 48 kHz). When full, continue
+// walking from its last covered point. No I/O under the publication lock.
+static void remember(struct stream* s, struct header_point point) {
+  if (!point.presented || point.pos >= s->size || s->read_failed) return;
+  if (!s->table && !s->tried_table) {
+    s->tried_table = true;
+    struct mp3_seek_table* own = calloc(1, sizeof *own);
+    s->table = aac_history_mp3(s->file, &own);
+    free(own);
+  }
+  struct mp3_seek_table* table = s->table;
+  if (!table) return;
+  AcquireSRWLockExclusive(&table->lock);
+  unsigned n = table->count;
+  if (n < SEEK_POINTS && (!n || (table->points[n - 1].index < point.index &&
+                                 table->points[n - 1].presented <= point.presented))) {
+    table->points[table->count++] = point;
+  }
+  ReleaseSRWLockExclusive(&table->lock);
+}
+
+static struct header_point prior_point(struct stream* s, uint64_t limit) {
+  struct header_point point = {0};
+  if (!limit || s->read_failed) return point;
+  struct mp3_seek_table* table = s->table = aac_history_mp3(s->file, NULL);
+  if (!table) return point;
+  AcquireSRWLockShared(&table->lock);
+  unsigned lo = 0, hi = table->count;
+  while (lo < hi) {
+    unsigned mid = lo + (hi - lo) / 2;
+    if (table->points[mid].presented <= limit) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo) point = table->points[lo - 1];
+  ReleaseSRWLockShared(&table->lock);
+  return point;
 }
 
 // ---------------- Presentation
@@ -356,6 +426,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   // Seeking: the packet index of the first frame to present, from a walk of
   // the headers that counts the samples each would present.
   uint64_t target = 0, present_from = 0;
+  struct header_point origin = {0}, jump = {0};
   if (start_ns != INT64_MIN && start_ns > 0) {
     struct packet k;
     uint32_t header;
@@ -367,6 +438,9 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
       target = sample > AAC_PCM_SEEK_PREROLL_SAMPLES ? sample - AAC_PCM_SEEK_PREROLL_SAMPLES : 0;
     }
     uint64_t pos = s->audio, presented = 0, skip = s->start_skip, pts = 0, index = 0;
+    // At most MAX_SAMPLES kept samples per packet. Reserving this much
+    // distance guarantees at least WARM_FRAMES packets before the target.
+    uint64_t limit = target > WARM_FRAMES * MAX_SAMPLES ? target - WARM_FRAMES * MAX_SAMPLES : 0;
     while (target && next_packet(s, pos, &k)) {
       if (keep_going && !keep_going(context)) {
         result = AUDIO_DECODE_STOPPED;
@@ -382,10 +456,26 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
       pts += k.samples;
       pos = packet_end(s, &k);
       index++;
+      if (!origin.index && presented) {
+        origin = (struct header_point){index, pos, pts, presented};
+        jump = prior_point(s, limit);
+        if (jump.index > index) {
+          s->short_read = true;
+          index = jump.index;
+          pos = jump.pos;
+          pts = jump.pts;
+          presented = jump.presented;
+        }
+      } else if (!(index % SEEK_INTERVAL) && presented) {
+        struct header_point point = {index, pos, pts, presented};
+        remember(s, point);
+        if (presented <= limit) jump = point;
+      }
     }
   }
 
   uint64_t pos = s->audio, position = 0, skip = s->start_skip, pts = 0, index = 0;
+  s->short_read = present_from != 0;
   bool first = true, skipped = false, gap = false;
   struct packet k;
   while (next_packet(s, pos, &k)) {
@@ -438,6 +528,20 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
     first = false;
     position += to - from;
+    // Do not walk the skipped headers twice. A damaged leading frame may
+    // decode differently from its header. In that case retain the ordinary
+    // second walk with the decoder's actual skip and sample counts.
+    if (index == origin.index && pos == origin.pos && pts == origin.pts &&
+        position == origin.presented && !skip && !s->read_failed &&
+        jump.index > index && jump.index + WARM_FRAMES <= present_from) {
+      gap = true;
+      skipped = jump.presented > position;
+      s->short_read = true;
+      pos = jump.pos;
+      pts = jump.pts;
+      index = jump.index;
+      position = jump.presented;
+    }
   }
   if (first) {
     *detail = "No MP3 frame decodes.";
@@ -482,20 +586,29 @@ bool mp3_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
   uint32_t rate = 0;
   uint64_t presented = 0;
   if (!stream_open(s, source, &mp3)) {
-    uint64_t pos = s->audio, skip = s->start_skip, pts = 0;
+    uint64_t pos = s->audio, skip = s->start_skip, pts = 0, index = 0;
+    bool compatible = true;
     struct packet k;
     while (next_packet(s, pos, &k)) {
       if (keep_going && !keep_going(context)) break;
       uint32_t from = 0, to = 0;
-      if (k.decodable && !k.tag && k.size &&
-          wuffs_mp3__decoder__header_layer(s->decoder, k.header) == 3) {
+      if (k.decodable && !k.tag && k.size) {
         uint32_t r = wuffs_mp3__decoder__header_sample_rate(s->decoder, k.header);
-        if (!rate) rate = r;
-        if (r == rate) kept(run, &skip, pts, k.samples, &from, &to);
+        if (wuffs_mp3__decoder__header_layer(s->decoder, k.header) == 3) {
+          if (!rate) rate = r;
+          if (r == rate) kept(run, &skip, pts, k.samples, &from, &to);
+          else compatible = false;
+        } else compatible = false;
       }
       presented += to - from;
       pts += k.samples;
       pos = packet_end(s, &k);
+      // The extent ignores other layers/rates, while the seek pass counts
+      // their headers. Only share the prefix where the two walks agree.
+      ++index;
+      if (compatible && !(index % SEEK_INTERVAL)) {
+        remember(s, (struct header_point){index, pos, pts, presented});
+      }
     }
     found = rate && presented && (!keep_going || keep_going(context)) &&
             time_at(presented, rate, end);

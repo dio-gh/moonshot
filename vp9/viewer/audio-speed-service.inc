@@ -134,7 +134,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
     // Keep the normal prefill requirement even though the endpoint can
     // start on silence before the Wuffs stage has produced a full block.
     UINT32 prefill = capacity < SPEED_STAGE_FRAMES ? capacity : SPEED_STAGE_FRAMES;
-    if (!paused && !device_origin && !device_total && (available || staged_frames) &&
+    if (!paused && !device_origin && !device_total && active(audio) && (available || staged_frames) &&
         (available + staged_frames >= prefill || ended || prime.frames)) {
       result = prime_video(audio, client, render, &prime, &running, SAMPLE_RATE, capacity, &padding,
                            raw, positioned ? qpc : 0);
@@ -162,6 +162,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
       trailing_silence = 0;
       run_started = false;
     }
+    if (!active(audio)) break;
     if (!paused && can_resume) {
       UINT32 space = capacity - padding;
       if (space > SPEED_STAGE_FRAMES) space = SPEED_STAGE_FRAMES;
@@ -244,7 +245,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
           trailing_silence += silence;
         }
       }
-      if (!running && (count || padding)) {
+      if (!running && (count || padding) && active(audio) && !load(&audio->paused)) {
         result = IAudioClient_Start(client);
         if (FAILED(result)) break;
         running = true;

@@ -130,7 +130,7 @@ static bool av1_frame_run_tiles(av1_frame_sequence* sequence, unsigned index,
   bool intra = av1_coded_intra(wuffs_av1__frame_prefix__frame_type(reader));
   const char* error = intra ? wuffs_av1__frame_prefix__prepare_key(reader, job->input).repr : NULL;
   if (!error) {
-    uint64_t n = intra ? wuffs_av1__frame_prefix__key_workbuf_len(reader)
+    uint64_t n = intra ? wuffs_av1__frame_prefix__key_tile_workbuf_len(reader)
                        : wuffs_av1__frame_prefix__inter_tile_workbuf_len(reader);
     if (n > SIZE_MAX || !reserve_bytes(work, (size_t)n)) {
       if (pool->borrowed) {

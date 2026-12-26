@@ -38,6 +38,10 @@ enum {
   // Bisection stops once the interval is this small, then decodes forward.
   BISECT_SPAN = 1 << 16,
   MAX_BISECT_STEPS = 64,
+  // Limit speculative work even if a large maximum frame size covers
+  // thousands of tiny constant frames. Give up the jump on exhaustion.
+  MAX_PARENT_SYNCS = 512,
+  MAX_PARENT_VALUES = 1 << 21,
 };
 
 static const int64_t NS = INT64_C(1000000000);
@@ -78,6 +82,7 @@ struct stream {
   uint64_t window_base;
   size_t window_length;
   size_t frame_bound;    // No valid frame is longer.
+  size_t probe_span;     // Bound reads during the search and its short preroll.
   uint32_t fixed_block;  // Samples per frame number in a fixed-blocking stream.
   bool first_decoded;
   // A stream from before the blocking strategy bit (RFC 9639 appendix B.1)
@@ -341,6 +346,7 @@ static const uint8_t* window_at(struct stream* s, uint64_t pos, size_t* availabl
   uint64_t want = rest < s->frame_bound ? rest : s->frame_bound;
   if (pos < s->window_base || pos + want > s->window_base + s->window_length) {
     size_t n = rest < s->window_capacity ? (size_t)rest : s->window_capacity;
+    if (s->probe_span && n > s->probe_span) n = s->probe_span;
     s->window_length = 0;
     if (!read_at(s->file, pos, s->window, n)) return NULL;
     s->window_base = pos;
@@ -458,25 +464,48 @@ static bool seek_frame(struct run* run, uint64_t pos, uint64_t position, uint64_
                        struct frame* found) {
   struct stream* s = &run->s;
   struct frame f;
-  // The seek table, checked against the frame header there.
-  for (size_t i = s->point_count; i-- > 0;) {
-    const struct seek_point* p = &s->points[i];
-    if (p->sample > target) continue;
-    if (p->sample < position || p->offset > s->size - s->audio) break;
-    if (!decode_at(s, s->audio + p->offset, &f) && f.start == p->sample) {
-      *found = f;
-      return true;
+  // The opening read already contains compressed frames beyond the two
+  // decoded for format and origin. Check their header numbers before
+  // trusting a jump. A missing frame in this span shifts every later
+  // timestamp. A target in the span needs no file bisection.
+  uint64_t end = s->window_base + s->window_length;
+  if (s->window_base <= pos && pos < end) {
+    size_t n = (size_t)(end - pos);
+    if (n > MIN_WINDOW) n = MIN_WINDOW;
+    uint64_t offset = wuffs_flac__stream_parser__seek_prefix(
+        s->parser, slice(s->window + (pos - s->window_base), n), position + s->origin,
+        target + s->origin, s->rate, s->channels, s->sample_numbered ? 0 : s->fixed_block);
+    if (offset == UINT64_MAX) return false;
+    if (offset < n) {
+      return !decode_at(s, pos + offset, found) && found->start >= position &&
+             found->start <= target && target - found->start <= found->samples;
     }
-    break;
   }
-  // Bisection on frame headers.
+  // The seek table, checked against the frame header there.
+  size_t begin = 0, limit = s->point_count;
+  while (begin < limit) {
+    size_t mid = begin + (limit - begin) / 2;
+    if (s->points[mid].sample <= target) begin = mid + 1;
+    else limit = mid;
+  }
+  if (begin && s->points[begin - 1].sample >= position) {
+    const struct seek_point* p = &s->points[begin - 1];
+    // A shifted table can indicate lost frames outside the opening read.
+    // Continue in order on contradiction, even if a bisection could find
+    // a later header with an apparently usable absolute number.
+    return p->offset <= s->size - s->audio && !decode_at(s, s->audio + p->offset, found) &&
+           found->start == p->sample;
+  }
+  // Bisection on frame headers. From inside one frame, its successor
+  // must start within frame_bound bytes. A damaged interval with no
+  // such header need not cause an unbounded forward search per step.
   bool any = false;
   uint64_t low = pos, high = s->size;
-  uint64_t span = 2 * (uint64_t)s->frame_bound > BISECT_SPAN ? 2 * (uint64_t)s->frame_bound
-                                                             : BISECT_SPAN;
+  uint64_t span = s->probe_span;
   for (unsigned step = 0; step < MAX_BISECT_STEPS && high > low && high - low > span; ++step) {
     uint64_t middle = low + (high - low) / 2;
-    if (!find_frame(s, middle, high, &f, run->keep_going, run->context)) {
+    uint64_t stop = high - middle > s->frame_bound ? middle + s->frame_bound : high;
+    if (!find_frame(s, middle, stop, &f, run->keep_going, run->context)) {
       if (run->keep_going && !run->keep_going(run->context)) return false;
       high = middle;
     } else if (f.start <= target && f.start > position) {
@@ -489,6 +518,69 @@ static bool seek_frame(struct run* run, uint64_t pos, uint64_t position, uint64_
     }
   }
   return any;
+}
+
+// A frame with valid checksums, even a sequence of them, can be stored as
+// samples inside a verbatim subframe. On a continuous stream a real frame
+// either ends at the proposed boundary or straddles it. Its start must be
+// in the preceding maximum frame length. Test every sync there, including
+// ones inside earlier matches. A single decoded predecessor is insufficient.
+static bool seek_boundary(struct stream* s, uint64_t pos, const struct frame* jump,
+                          audio_continue keep_going, void* context) {
+  uint64_t at = jump->offset;
+  if (at < pos) return false;
+  if (at == pos) return true;  // The preceding frame was decoded in order.
+  size_t bound = wuffs_flac__decoder__config_max_frame_size(s->decoder);
+  // With no usable STREAMINFO maximum, cover every frame the adapter
+  // could supply to the decoder. Never allocate from an unchecked hint.
+  if (!bound || bound > s->window_capacity) bound = s->window_capacity;
+  if (jump->size > bound) return false;
+  size_t before = at - pos < bound ? (size_t)(at - pos) : bound;
+  size_t after = s->size - at < bound ? (size_t)(s->size - at) : bound;
+  uint64_t start = at - before;
+  uint8_t* copy = NULL;
+  const uint8_t* data;
+  if (start >= s->window_base && at + after <= s->window_base + s->window_length) {
+    data = s->window + (start - s->window_base);
+  } else {
+    copy = malloc(before + after);
+    if (!copy || !read_at(s->file, start, copy, before + after)) {
+      free(copy);
+      return false;
+    }
+    data = copy;
+  }
+  bool predecessor = false;
+  unsigned attempts = 0;
+  uint64_t values = 0;
+  wuffs_flac__decoder__set_options(s->decoder, 1, 1);
+  for (size_t i = 0; i < before; ++i) {
+    if (keep_going && !keep_going(context)) {
+      predecessor = false;
+      break;
+    }
+    // Include the second sync byte when the first immediately precedes at.
+    uint64_t skip = wuffs_flac__stream_parser__find_sync(
+        s->parser, slice(data + i, before - i + 1));
+    if (skip >= before - i) break;
+    i += (size_t)skip;
+    if (attempts++ >= MAX_PARENT_SYNCS || values >= MAX_PARENT_VALUES) {
+      predecessor = false;
+      break;
+    }
+    if (wuffs_flac__decoder__decode(s->decoder, slice(data + i, before + after - i),
+                                    slice(s->cells, s->cells_size)).repr) continue;
+    values += (uint64_t)wuffs_flac__decoder__samples_per_channel(s->decoder) *
+              wuffs_flac__decoder__channel_count(s->decoder);
+    uint64_t size = wuffs_flac__decoder__frame_size(s->decoder);
+    if (size > before - i) {
+      predecessor = false;
+      break;
+    }
+    if (size == before - i) predecessor = true;
+  }
+  free(copy);
+  return predecessor;
 }
 
 // start_ns is INT64_MIN to present every frame.
@@ -535,6 +627,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
     if (decode_chained(s, pos, &f, !first)) {
       // Skip to the next frame that decodes, as FFmpeg's parser does.
+      target = 0;
       if (!find_frame(s, pos + 1, s->size, &f, keep_going, context)) {
         if (keep_going && !keep_going(context)) {
           result = AUDIO_DECODE_STOPPED;
@@ -546,6 +639,14 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
         }
         break;
       }
+    }
+    // Native playback closes gaps left by discarded frames. A header's
+    // sample number can then disagree with the actual output position.
+    // The target also assumes the initial sample rate. After observing
+    // a discrepancy keep decoding in order. A sparse seek cannot detect
+    // a gap or a format change entirely inside its unseen prefix.
+    if (target && (f.start != position || f.rate != s->rate || f.channels != s->channels)) {
+      target = 0;
     }
     if (!first && target > position + f.samples) {
       // Seeking: frames that end before the resumption are not presented,
@@ -563,13 +664,16 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
         // A jump is taken only to a frame in the segment's format: one in
         // another shows a change before it, whose position only decoding
         // on finds.
-        if (seek_frame(run, f.offset + f.size, position + f.samples, target, &jump) &&
-            jump.rate == run->follow.rate && jump.channels == run->follow.channels) {
+        s->probe_span = 2 * s->frame_bound > BISECT_SPAN ? 2 * s->frame_bound : BISECT_SPAN;
+        bool hit = seek_frame(run, f.offset + f.size, position + f.samples, target, &jump);
+        if (hit && jump.rate == run->follow.rate && jump.channels == run->follow.channels &&
+            seek_boundary(s, f.offset + f.size, &jump, keep_going, context)) {
           // Decode the frame found there again, as the search went on.
           pos = jump.offset;
           position = jump.start;
           continue;
         }
+        s->probe_span = 0;
       }
       held = f;
       pending = true;
@@ -595,6 +699,11 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     if (result != AUDIO_DECODE_COMPLETE) {
       *detail = run->detail;
       goto done;
+    }
+    // Keep probes small through the requested sample, then restore
+    // sequential read-ahead for sustained playback.
+    if (s->probe_span && (!target || position + f.samples > target + AAC_PCM_SEEK_PREROLL_SAMPLES)) {
+      s->probe_span = 0;
     }
     first = false;
     pos = f.offset + f.size;
@@ -659,11 +768,23 @@ bool flac_scan_native_audio(FILE* source, audio_continue keep_going, void* conte
                  find_frame(&s, s.audio + 1, s.size, &f, keep_going, context))) {
     last = f;
     found = true;
-    // The last frame: chain from the first that decodes near the end.
+    // The first apparent frame near the end can itself be nested. Check
+    // one boundary, then chain forward. On ambiguity use the declared
+    // duration when available, otherwise continue from the known start.
+    // Never repeat the whole lookback at each possible nested sync.
     uint64_t tail = 2 * (uint64_t)s.frame_bound + BISECT_SPAN;
     uint64_t from = s.size - s.audio > tail ? s.size - tail : s.audio;
     uint64_t pos = from;
+    bool anchored = from == s.audio;
     while (find_frame(&s, pos, s.size, &f, keep_going, context)) {
+      if (!anchored) {
+        anchored = true;
+        if (!seek_boundary(&s, s.audio, &f, keep_going, context)) {
+          if (s.total) break;
+          pos = last.offset + last.size;
+          continue;
+        }
+      }
       if (f.start >= last.start) last = f;
       pos = f.offset + f.size;
     }

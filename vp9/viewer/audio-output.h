@@ -100,6 +100,9 @@ struct audio_output* audio_output_start_track(const wchar_t* path, audio_decode_
 // index as the video worker. A NULL index keeps ordinary linear playback.
 struct audio_output* audio_output_start_program(const wchar_t* path, audio_decode_pcm decode,
     int64_t min_pts_ns, unsigned stream_rate, uint64_t id, struct video_index* index);
+// Check a paused preparation again before reusing or releasing it for
+// playback. A superseded or withdrawn local video plan requires replacement.
+bool audio_output_seek_current(struct audio_output* audio);
 // Zero until negotiation succeeds. The fractional request can fall back to 48000.
 unsigned audio_output_stream_rate(struct audio_output* audio);
 enum audio_decode_result vp9_play_native_audio(

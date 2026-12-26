@@ -17,9 +17,12 @@ enum audio_decode_result flac_play_native_audio(
 
 // Seek variant. Still presents the first frame, which carries the track
 // origin, then may omit PCM that ends before start_ns. Decoding resumes at a
-// frame that starts at least 4,096 samples before start_ns, found from the
-// SEEKTABLE when it names one and otherwise by bisecting the file on frame
-// headers. Output from start_ns matches continuous decoding.
+// frame that starts at least 4,096 samples before start_ns. Check buffered
+// headers, then use a matching SEEKTABLE entry or bisect on frame headers.
+// A jump assumes continuous, constant-format audio across unread frames.
+// Observed gaps and format changes require ordered decoding. Damage or a
+// temporary format change hidden inside a gap in coverage can still shift
+// the output relative to continuous decoding.
 enum audio_decode_result flac_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 

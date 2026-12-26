@@ -7,6 +7,8 @@
 
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 #endif
 #include <math.h>
 #include <stdlib.h>
@@ -55,6 +57,7 @@ enum {
   ID_CUE_TRACK_POSITIONS = 0xB7,
   ID_CUE_TRACK = 0xF7,
   ID_CUE_CLUSTER_POSITION = 0xF1,
+  ID_CUE_DURATION = 0xB2,
   ID_CUE_CODEC_STATE = 0xEA,
   ID_INFO = 0x1549A966,
   ID_SEGMENT_UUID = 0x73A4,
@@ -114,7 +117,7 @@ enum {
   TRACK_TYPE_SUBTITLE = 17,
   // FFmpeg reads any number of TrackEntries and, by default, up to 1000
   // streams (AVFormatContext.max_streams). The tables grow to this many.
-  MAX_TRACKS = 65536,
+  MAX_TRACKS = EBML_MAX_TRACKS,
   MAX_BLOCK = 16 * 1024 * 1024,
   MAX_CODEC_PRIVATE = 1024 * 1024,
   // ASS headers may carry fonts and graphics ([Fonts], [Graphics]).
@@ -143,6 +146,7 @@ struct track_entry {
 
 struct block_group {
   bool damaged;
+  bool observed_video, observed_subtitle;
   bool has_block;
   bool has_reference;
   bool unsupported;
@@ -160,12 +164,151 @@ struct block_group {
   uint64_t lace_count;
 };
 
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+// At most one extra operation, only within a refill already requested.
+// Reopen the original file, never its path. Only the worker reads other.
+// Wait for completion before returning, even on cancellation or short read.
+struct refill_pair {
+  PTP_WORK work;
+  FILE* other;
+  uint64_t size;
+  int64_t hz, serial, paired, start;
+  uint32_t samples;
+  bool qualified;
+  uint8_t* dst;
+  size_t need;
+  size_t done;
+};
+
+static VOID CALLBACK refill_suffix(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
+  (void)instance;
+  (void)work;
+  struct refill_pair* p = context;
+  p->done = 0;
+  if (!file_seek(p->other, p->start, SEEK_SET)) {
+    size_t n = fread(p->dst, 1, p->need, p->other);
+    if (!ferror(p->other)) p->done = n;
+  }
+}
+
+static void refill_close(struct refill_pair* p) {
+  if (p->work) CloseThreadpoolWork(p->work);
+  if (p->other) fclose(p->other);
+  p->samples = UINT32_MAX;
+  p->work = NULL;
+  p->other = NULL;
+}
+
+static bool refill_open(struct refill_pair* p, FILE* f) {
+  HANDLE file = (HANDLE)_get_osfhandle(_fileno(f));
+  if (file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK) return false;
+  HANDLE other = ReOpenFile(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+  if (other == INVALID_HANDLE_VALUE) return false;
+  int fd = _open_osfhandle((intptr_t)other, _O_BINARY | _O_RDONLY | _O_NOINHERIT);
+  if (fd < 0) {
+    CloseHandle(other);
+    return false;
+  }
+  p->other = _fdopen(fd, "rb");
+  if (!p->other) {
+    _close(fd);
+    return false;
+  }
+  p->work = CreateThreadpoolWork(refill_suffix, p, NULL);
+  if (p->work) return true;
+  refill_close(p);
+  return false;
+}
+
+// Read an ordinary prefix and a disjoint suffix on separate handles.
+// Join before reading the result or returning control to the scanner.
+static bool refill_both(struct refill_pair* p, int64_t start, FILE* f, uint8_t* dst,
+                        size_t count, size_t* got) {
+  size_t prefix = (count / 2) - (size_t)((start + count / 2) & 4095);
+  p->dst = dst + prefix;
+  p->start = start + prefix;
+  p->need = count - prefix;
+  p->done = SIZE_MAX;
+  SubmitThreadpoolWork(p->work);
+  *got = fread(dst, 1, prefix, f);
+  // If the pool is too busy to start in this interval, cancel the pending
+  // suffix. An already running read must finish before the buffer is reused.
+  WaitForThreadpoolWorkCallbacks(p->work, TRUE);
+  if (*got != prefix || ferror(f)) return true;
+  if (p->done == p->need) {
+    if (!file_seek(f, start + count, SEEK_SET)) {
+      *got = count;
+      return true;
+    }
+    if (file_seek(f, start + prefix, SEEK_SET)) return false;
+  }
+  // Recover a failed suffix once from the original reader. Keep its
+  // error visible if even this reader cannot complete the operation.
+  if (p->done != SIZE_MAX) refill_close(p);
+  *got += fread(dst + prefix, 1, count - prefix, f);
+  return true;
+}
+
+// Calibrate once on actual refill time. Capping the trial protects
+// cache hits, rotational media and busy drives from sustained overhead.
+static bool refill_read(void* context, FILE* f, uint8_t* dst, size_t count, size_t* got) {
+  enum { SAMPLE = 8 };
+  struct refill_pair* p = context;
+  if (p->samples == UINT32_MAX || count < 1000 * 1024) {
+    *got = fread(dst, 1, count, f);
+    return true;
+  }
+  LARGE_INTEGER a, b;
+  bool timed = QueryPerformanceCounter(&a);
+  if (p->work) {
+    int64_t start = file_tell(f);
+    if (start < 0 || (uint64_t)start > p->size || count > p->size - start) {
+      *got = fread(dst, 1, count, f);
+      return true;
+    }
+    if (!refill_both(p, start, f, dst, count, got)) return false;
+    if (!p->work) return true;
+  } else {
+    *got = fread(dst, 1, count, f);
+  }
+  if (!timed || !QueryPerformanceCounter(&b) || *got != count || b.QuadPart < a.QuadPart ||
+      b.QuadPart - a.QuadPart > p->hz) {
+    refill_close(p);
+    return true;
+  }
+  if (!p->work) {
+    p->serial += b.QuadPart - a.QuadPart;
+    if (++p->samples == SAMPLE && (p->serial < p->hz / 100 || !refill_open(p, f))) {
+      refill_close(p);
+    }
+  } else {
+    p->paired += b.QuadPart - a.QuadPart;
+    // Once qualified, average over a longer interval so a single late
+    // completion (e.g. a foreground seek) does not determine throughput.
+    uint32_t windows = p->qualified ? 4 : 1;
+    if (++p->samples == (windows + 1) * SAMPLE) {
+      int64_t average = p->paired / windows;
+      if (average >= p->serial - p->serial / 10 || average < p->hz / 200) {
+        refill_close(p);
+      } else {
+        p->qualified = true;
+        p->paired = 0;
+        p->samples = SAMPLE;
+      }
+    }
+  }
+  return true;
+}
+#endif
+
 struct scan {
   struct ebml_stream stream;
   wuffs_ebml__block_decoder block;
   void* context;
   matroska_track_callback on_track;
   matroska_packet_callback on_packet;
+  struct matroska_observer* video;
+  struct matroska_observer* subtitles;
   bool header;
   bool doc_type;
   bool segment;
@@ -185,6 +328,7 @@ struct scan {
   size_t sample_blocks;
   LARGE_INTEGER sample_begin;
   uint8_t* bulk;
+  struct refill_pair pair;
 #endif
   bool seekable;
   struct matroska_scan_options options;
@@ -216,7 +360,7 @@ struct scan {
   bool seek_has_position;
   struct track_entry current;
   struct track_entry* tracks_by_number;
-  size_t track_count;
+  struct ebml_tracks numbers;
   size_t track_capacity;
   // A CuePoint's CueTrackPositions.
   struct matroska_cue* cue_positions;
@@ -253,6 +397,7 @@ static bool fail(const char* message) {
 // A failure caused by damaged input, from which the scan recovers.
 static bool damage(struct scan* scanner, const char* message) {
   scanner->damaged = true;
+  scanner->video = scanner->subtitles = NULL;
   return fail(message);
 }
 
@@ -284,7 +429,9 @@ static bool skip_bytes(struct scan* scanner, uint64_t count) {
   // a structural jump, the next refill usually only needs a few headers
   // before skipping another large packet. A full-size refill at every
   // jump can exhaust a seek probe's byte limit on video payload alone.
-  bool sparse = scanner->options.sparse_blocks && !scanner->options.read_payloads;
+  // Subtitle scans also read their selected blocks in-line. The skips
+  // here still concern only bytes the scanner has decided to ignore.
+  bool sparse = scanner->options.sparse_blocks;
   size_t chunk = sparse ? scanner->options.chunk_size : EBML_MAX_CHUNK_SIZE;
   if (scanner->seekable && count > chunk) {
     uint64_t pos = wuffs_base__io_buffer__reader_position(&scanner->stream.src);
@@ -539,6 +686,7 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
       if (!read_float(scanner, e, &t->time_scale)) return false;
       if (t->time_scale < 0.01) t->time_scale = 1.0;
       t->track.rescaled_time = t->time_scale != 1.0;
+      t->track.expanded_time = t->time_scale > 1.0;
       t->unsupported |= !isfinite(t->time_scale);
       return true;
     case ID_CONTENT_ENCODINGS:
@@ -554,10 +702,8 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
 }
 
 static const struct track_entry* find_track(const struct scan* scanner, uint64_t n) {
-  for (size_t i = 0; i < scanner->track_count; ++i) {
-    if (scanner->tracks_by_number[i].track.number == n) return &scanner->tracks_by_number[i];
-  }
-  return NULL;
+  uint32_t ordinal = ebml_track_find(&scanner->numbers, n);
+  return ordinal ? &scanner->tracks_by_number[ordinal - 1] : NULL;
 }
 
 static bool is_audio(enum matroska_avc_aac_codec codec) {
@@ -579,7 +725,7 @@ static bool finish_track(struct scan* scanner) {
   scanner->in_track = false;
   bool invalid = !t->type || !t->has_codec_id || !t->track.number ||
       t->track.number > UINT64_C(0x00FFFFFFFFFFFFFF) ||
-      scanner->track_count == MAX_TRACKS || find_track(scanner, t->track.number);
+      scanner->numbers.count == MAX_TRACKS || find_track(scanner, t->track.number);
   if (!invalid && !matroska_content_setup(&t->content, scanner->options.allow_header_stripping,
                                            scanner->options.allow_zlib, t->private_stored,
                                            &t->track)) {
@@ -593,6 +739,7 @@ static bool finish_track(struct scan* scanner) {
     return false;
   }
   if (invalid) {
+    scanner->video = scanner->subtitles = NULL;
     // FFmpeg's Blocks go to the first TrackEntry of a number; it makes no
     // stream of an entry without a CodecID or TrackNumber.
     release_entry(t);
@@ -627,6 +774,21 @@ static bool finish_track(struct scan* scanner) {
                    t->track.codec == MATROSKA_AC3 || t->track.codec == MATROSKA_TRUEHD) &&
                   t->track.private_size <= MAX_CODEC_PRIVATE && !t->unsupported;
   if (scanner->options.map_all) packaged = !t->unsupported;
+  if (scanner->video && t->track.number == scanner->video->number) {
+    struct matroska_observer* v = scanner->video;
+    if (t->mapped || !packaged || t->track.codec != MATROSKA_AVC ||
+        !v->on_track(v->context, &t->track)) scanner->video = NULL;
+  }
+  if (scanner->subtitles && t->type == TRACK_TYPE_SUBTITLE) {
+    // The primary reader does not map subtitles. Report the same
+    // declaration as a subtitle survey without changing track selection.
+    struct matroska_observer* s = scanner->subtitles;
+    struct matroska_codec_track info = t->track;
+    if (is_subtitle_codec_id(info.codec_id)) info.codec = MATROSKA_SUBTITLE;
+    info.supported = info.codec == MATROSKA_SUBTITLE && info.private_size <= MAX_SUBTITLE_PRIVATE &&
+                     !t->unsupported;
+    if (!s->on_track(s->context, &info) || !info.supported || t->mapped) scanner->subtitles = NULL;
+  }
   if (t->track.codec == MATROSKA_SUBTITLE) {
     // Subtitle CodecPrivate is optional (none for S_TEXT/UTF8 and PGS).
     packaged = t->type == TRACK_TYPE_SUBTITLE && t->track.private_size <= MAX_SUBTITLE_PRIVATE &&
@@ -651,7 +813,7 @@ static bool finish_track(struct scan* scanner) {
     if (!scanner->on_track(scanner->context, &t->track)) return false;
     ++scanner->mapped_count;
   }
-  if (scanner->track_count == scanner->track_capacity) {
+  if (scanner->numbers.count == scanner->track_capacity) {
     size_t capacity = scanner->track_capacity ? 2 * scanner->track_capacity : 16;
     struct track_entry* tracks = realloc(scanner->tracks_by_number, capacity * sizeof *tracks);
     if (!tracks) {
@@ -661,8 +823,12 @@ static bool finish_track(struct scan* scanner) {
     scanner->tracks_by_number = tracks;
     scanner->track_capacity = capacity;
   }
+  if (!ebml_track_append(&scanner->numbers, t->track.number)) {
+    release_entry(t);
+    return fail("allocating TrackEntry numbers failed");
+  }
   // The scan's copy owns the heap data now.
-  scanner->tracks_by_number[scanner->track_count++] = *t;
+  scanner->tracks_by_number[scanner->numbers.count - 1] = *t;
   t->track.header_strip = NULL;
   t->track.private_data = NULL;
   return true;
@@ -743,6 +909,11 @@ static bool time_laces(const struct scan* scanner, const struct track_entry* t,
 }
 
 static bool emit_packets(struct scan* scanner, struct block_group* group) {
+  if (group->observed_video || group->observed_subtitle) {
+    struct matroska_observer** slot = group->observed_video ? &scanner->video : &scanner->subtitles;
+    if (*slot && group->count && !(*slot)->on_packet((*slot)->context, group->packets)) *slot = NULL;
+    return true;
+  }
   for (size_t i = 0; i < group->count; ++i) {
     if (!scanner->on_packet(scanner->context, &group->packets[i])) return false;
     if (scanner->options.max_packets && !--scanner->options.max_packets) {
@@ -784,14 +955,61 @@ static void consider_bulk(struct scan* s, uint64_t offset) {
   s->stream.src.data.ptr = s->bulk;
   s->stream.src.data.len = WINDOW;
   s->stream.chunk_size = WINDOW;
+  if (offset <= s->file_size && now.QuadPart - s->sample_begin.QuadPart > hz.QuadPart / 40 &&
+      s->file_size - offset >= 64 * 1024 * 1024) {
+    s->pair.hz = hz.QuadPart;
+    s->pair.size = s->file_size;
+    s->stream.read_large = refill_read;
+    s->stream.large_context = &s->pair;
+  }
 }
 #endif
+
+// The same Wuffs header and timestamp conversion as a dedicated scan.
+// Only an ordinary, unlaced packet qualifies. The primary reader still
+// decides how to skip each video payload and retains its bulk-read policy.
+static void observe_block(struct scan* scanner, const struct track_entry* t,
+                          const struct ebml_element* e, uint64_t offset, uint64_t size,
+                          struct block_group* group, bool subtitle) {
+  struct matroska_observer** slot = subtitle ? &scanner->subtitles : &scanner->video;
+  uint32_t flags = wuffs_ebml__block_decoder__flags(&scanner->block);
+  uint64_t tick;
+  int64_t pts;
+  // The subtitle reader drops malformed, empty and laced blocks.
+  if (subtitle && (!size || size > MAX_BLOCK || (flags & 6))) return;
+  if (!size || size > (subtitle ? EBML_MAX_CHUNK_SIZE : MAX_BLOCK) || (flags & 6) ||
+      !track_tick(scanner, t, &tick) ||
+      !block_pts(scanner, t, tick, wuffs_ebml__block_decoder__timestamp_delta(&scanner->block), &pts)) {
+    *slot = NULL;
+    return;
+  }
+  struct matroska_codec_packet p = {
+      .track = t->track.number, .offset = offset, .size = size, .pts_ns = pts, .has_pts = true,
+      .random_access = (flags & 0x80) != 0, .lace_count = 1, .duration_ns = -1,
+      .cluster_offset = scanner->cluster_offset, .block_offset = e->header_offset};
+  // The next Block already invalidates the previously lent payload.
+  if (subtitle && size > scanner->capacity) {
+    uint8_t* data = realloc(scanner->data, (size_t)size);
+    if (!data) {
+      *slot = NULL;
+      return;
+    }
+    scanner->data = data;
+    scanner->capacity = (size_t)size;
+  }
+  if (subtitle) p.data = scanner->data;
+  group->packets[0] = p;
+  group->count = 1;
+  group->observed_subtitle = subtitle;
+  group->observed_video = !subtitle;
+}
 
 static bool read_block(struct scan* scanner, const struct ebml_element* e,
                         struct block_group* group) {
   // FFmpeg keeps a BlockGroup's last Block (ebml_parse_elem replaces a
   // repeated binary element), whatever its track.
   group->has_block = true;
+  group->observed_video = group->observed_subtitle = false;
   group->count = 0;
   group->video_laces = false;
   wuffs_base__io_buffer* src = &scanner->stream.src;
@@ -811,6 +1029,13 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
   const struct track_entry* t = find_track(scanner, number);
   if (!t) return damage(scanner, "Block references unknown TrackNumber");
   if (!t->mapped) {
+    if (scanner->video && scanner->video->number == number)
+      observe_block(scanner, t, e, offset, size, group, false);
+    if (scanner->subtitles && t->type == TRACK_TYPE_SUBTITLE) {
+      observe_block(scanner, t, e, offset, size, group, true);
+      if (group->observed_subtitle)
+        return ebml_stream_consume(&scanner->stream, size, scanner->data, NULL);
+    }
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
     if (t->type == 1) {
       if (scanner->options.bulk_survey) consider_bulk(scanner, offset);
@@ -866,6 +1091,10 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
     scanner->capacity = (size_t)size;
   }
   if (scanner->options.read_payloads) {
+    // A selected payload (e.g. PGS) can span many reduced header reads.
+    // Restore full refills for it, keeping the already buffered prefix.
+    if (scanner->options.sparse_blocks && size > scanner->stream.chunk_size)
+      scanner->stream.chunk_size = scanner->options.chunk_size;
     if (!ebml_stream_consume(&scanner->stream, size, scanner->data, NULL)) return false;
   } else if (!skip_bytes(scanner, size)) {
     return false;
@@ -921,10 +1150,14 @@ static bool finish_group(struct scan* scanner) {
   bool subtitle = false;
   if (group->count) {
     const struct track_entry* t = find_track(scanner, group->packets[0].track);
-    subtitle = t && t->track.codec == MATROSKA_SUBTITLE;
+    subtitle = group->observed_subtitle || (t && t->track.codec == MATROSKA_SUBTITLE);
   }
   // WebVTT stores cue settings and comments in BlockAdditions: ignored.
   if (group->count && group->unsupported && !subtitle) {
+    if (group->observed_video) {
+      scanner->video = NULL;
+      return true;
+    }
     return fail("unsupported selected BlockGroup fields");
   }
   // BlockDuration counts the track's ticks, as FFmpeg times it.
@@ -1008,6 +1241,7 @@ static bool read_cue_position(struct scan* scanner, const struct ebml_element* e
   struct ebml_stream* stream = &scanner->stream;
   uint64_t end = element->payload_offset + element->size;
   bool has_cluster = false;
+  bool has_duration = false;
   bool has_state = false;
   uint64_t state = 0;
   if (!ebml_stream_enter(stream, element)) return false;
@@ -1026,6 +1260,19 @@ static bool read_cue_position(struct scan* scanner, const struct ebml_element* e
         }
         has_cluster = true;
         break;
+      case ID_CUE_DURATION: {
+        // An unusable optional duration must not invalidate video Cues.
+        uint64_t ticks = 0;
+        if (has_duration || e.size > 8) {
+          if (!skip(scanner, &e)) return false;
+          cue->duration_ns = 0;
+        } else {
+          if (!read_uint(scanner, &e, &ticks)) return false;
+          if (ticks <= INT64_MAX / scanner->scale) cue->duration_ns = ticks * scanner->scale;
+        }
+        has_duration = true;
+        break;
+      }
       case ID_CUE_CODEC_STATE:
         if (has_state || !read_uint(scanner, &e, &state)) return damage(scanner, "invalid CueCodecState");
         has_state = true;
@@ -1250,7 +1497,7 @@ static bool start_clusters(struct scan* scanner, const struct ebml_element* firs
   }
   // Fonts before subtitles: Attachments after the Clusters (as muxers such
   // as FFmpeg write them) are read now when the SeekHead points at them.
-  bool need_attachments = scanner->options.on_attachment && !scanner->options.metadata_only &&
+  bool need_attachments = scanner->options.on_attachment &&
                           !scanner->loaded_attachments && scanner->attachments_offset > first->header_offset;
   if (need_attachments) {
     struct ebml_element attachments;
@@ -1307,10 +1554,11 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
   }
   if (depth == 1 && parent == EBML_ID_HEADER) {
     if (id == EBML_ID_DOC_TYPE) {
-      // A survey also lists a WebM file's tracks, and WebM Vorbis tracks
-      // also play.
+      // The WebM survey can select both Vorbis and WebVTT. Admit the
+      // corresponding subtitle-only block scan as well.
       uint8_t doc_type[8];
-      bool webm = (scanner->options.survey || scanner->options.map_vorbis) && e->size == 4;
+      bool webm = e->size == 4 && (scanner->options.survey || scanner->options.map_vorbis ||
+          (scanner->options.subtitles && scanner->options.codec_mask == (UINT32_C(1) << MATROSKA_SUBTITLE)));
       if (scanner->doc_type || (e->size != sizeof doc_type && !webm) ||
           !ebml_stream_consume(&scanner->stream, e->size, doc_type, NULL) ||
           memcmp(doc_type, webm ? "webm" : "matroska", (size_t)e->size)) {
@@ -1368,6 +1616,8 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
         if (!scanner->options.chapters) return skip(scanner, e);
         return read_chapters(scanner, e);
       case ID_ATTACHMENTS:
+        if (scanner->clusters && e->header_offset != scanner->attachments_offset)
+          scanner->subtitles = NULL;  // Missed by a metadata-only font survey.
         if (!scanner->options.on_attachment || e->unknown) break;
         if (scanner->loaded_attachments && e->header_offset == scanner->read_attachments_offset) return skip(scanner, e);
         if (!scanner->clusters) {
@@ -1602,6 +1852,7 @@ static void note_element(struct scan* scanner, const struct ebml_element* e) {
 // recovery point for a Top-Level Element ID and continue there inside a
 // Segment of unknown size. The end of the input ends the scan cleanly.
 static bool recover(struct scan* scanner) {
+  scanner->video = scanner->subtitles = NULL;
   struct ebml_stream* stream = &scanner->stream;
   uint64_t from = (scanner->clusters ? scanner->resync_pos : scanner->header_resync_pos) + 1;
   uint64_t position = wuffs_base__io_buffer__reader_position(&stream->src);
@@ -1720,6 +1971,14 @@ bool matroska_probe_limited(FILE* input, struct matroska_chapter_data* result,
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,
                                 void* context, matroska_track_callback on_track,
                                 matroska_packet_callback on_packet) {
+  return matroska_scan_with_observers(input, options, context, on_track, on_packet, NULL, NULL);
+}
+
+bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_options* options,
+    void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
+    struct matroska_observer* video, struct matroska_observer* subtitles) {
+  if (video) video->complete = false;
+  if (subtitles) subtitles->complete = false;
   if (!options || !on_track || (!on_packet && !options->metadata_only) ||
       (options->survey && !options->metadata_only) ||
       (options->chapters && options->chapters->bytes)) {
@@ -1739,6 +1998,19 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
         scanner->seekable && options->only_track && !options->sparse_blocks &&
         !options->read_budget && !options->start_cluster_offset &&
         options->chunk_size == EBML_MAX_CHUNK_SIZE;
+    if (scanner->options.bulk_survey && !options->max_packets && !options->metadata_only &&
+        options->allow_header_stripping && options->allow_zlib) {
+      if (video && video->number && video->on_track && video->on_packet) scanner->video = video;
+      if (subtitles && subtitles->on_track && subtitles->on_packet) scanner->subtitles = subtitles;
+    }
+    // A selected video restart may lend packets in the range it already
+    // consumes. skip_bytes reads every such payload in full (up to
+    // EBML_MAX_CHUNK_SIZE). An observer cannot induce extra I/O.
+    if (!video && subtitles && subtitles->source == input &&
+        subtitles->on_track && subtitles->on_packet && options->start_cluster_offset &&
+        options->only_track && options->read_payloads && options->allow_inband_avc &&
+        !options->metadata_only && !options->sparse_blocks && scanner->seekable)
+      scanner->subtitles = subtitles;
     scanner->stream.read_budget = options->read_budget;
     scanner->stream.read_live = options->read_live;
     scanner->stream.read_context = options->read_context;
@@ -1792,10 +2064,16 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
       ok = false;
     }
   }
+  if (ok && !scanner->stopped && !scanner->ended && scanner->clusters &&
+      !scanner->damaged && !scanner->stream.damaged && !scanner->stream.io_error) {
+    if (scanner->video) scanner->video->complete = true;
+    if (scanner->subtitles && !options->start_cluster_offset) scanner->subtitles->complete = true;
+  }
   release_entry(&scanner->current);
-  for (size_t i = 0; i < scanner->track_count; ++i) {
+  for (size_t i = 0; i < scanner->numbers.count; ++i) {
     matroska_codec_track_free(&scanner->tracks_by_number[i].track);
   }
+  free(scanner->numbers.data);
   free(scanner->tracks_by_number);
   free(scanner->cue_positions);
   if (ok && options->chapters) {
@@ -1805,6 +2083,7 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
   }
   free(scanner->data);
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  refill_close(&scanner->pair);
   free(scanner->bulk);
 #endif
   free(scanner);

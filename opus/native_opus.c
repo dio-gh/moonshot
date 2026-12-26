@@ -26,7 +26,7 @@ struct playback {
   struct native_opus_history* history;
   uint64_t track;
   int64_t seek_ns, prefix_end;
-  bool tried_restore;
+  bool tried_restore, caught_up;
 #endif
   int16_t samples[2 * OPUS_PLAY_MAX_PACKET_FRAMES];
 };
@@ -39,6 +39,8 @@ struct playback {
 enum { OPUS_HISTORY_SLOTS = 512, OPUS_HISTORY_BYTES = 48 * 1024 * 1024 };
 struct opus_snapshot {
   struct opus_webm_boundary boundary;
+  uint64_t next_packet;
+  int64_t decoded;
   int64_t end;
   uint32_t pre_skip;
   struct opus_pcm_start start;
@@ -48,6 +50,7 @@ struct opus_snapshot {
 struct native_opus_history {
   SRWLOCK lock;
   uint64_t track;
+  bool mp4;
   unsigned streams, count;
   int64_t high, spacing;
   struct opus_snapshot points[OPUS_HISTORY_SLOTS];
@@ -65,12 +68,43 @@ void native_opus_history_free(struct native_opus_history* h) {
   free(h);
 }
 
-static void checkpoint_copy(struct playback* play, struct opus_snapshot* s, bool restore) {
-  for (unsigned i = 0; i < play->history->streams; ++i) {
-    wuffs_opus__decoder* d = play->multistream ? play->multistream->streams[i] : &play->decoder;
+static void checkpoint_copy(wuffs_opus__decoder* decoder, struct native_multistream* multi,
+                            unsigned streams, struct opus_snapshot* s, bool restore) {
+  for (unsigned i = 0; i < streams; ++i) {
+    wuffs_opus__decoder* d = multi ? multi->streams[i] : decoder;
     if (restore) memcpy(d, s->decoders + i, sizeof *d);
     else memcpy(s->decoders + i, d, sizeof *d);
   }
+}
+
+// Shared by the two packet readers. The caller holds the history lock
+// through copying all substreams and the matching container position.
+static struct opus_snapshot* checkpoint_append(struct native_opus_history* h, int64_t end) {
+  if (h->count) {
+    int64_t previous = h->points[h->count - 1].end;
+    if (end <= previous || (uint64_t)end - (uint64_t)previous < (uint64_t)h->spacing) return NULL;
+  }
+  size_t bytes = sizeof(wuffs_opus__decoder) * h->streams;
+  size_t limit = OPUS_HISTORY_BYTES / bytes;
+  if (limit > OPUS_HISTORY_SLOTS) limit = OPUS_HISTORY_SLOTS;
+  if (limit < 2) return NULL;
+  if (h->count == limit) {
+    // Recycle discarded storage without freeing decoder objects under the lock.
+    unsigned kept = 0;
+    for (unsigned i = 1; i < h->count; i += 2) {
+      wuffs_opus__decoder* spare = h->points[kept].decoders;
+      h->points[kept++] = h->points[i];
+      h->points[i].decoders = spare;
+    }
+    h->count = kept;
+    if (h->spacing <= INT64_MAX / 2) h->spacing *= 2;
+  }
+  struct opus_snapshot* s = &h->points[h->count];
+  if (!s->decoders) s->decoders = malloc(bytes);
+  if (!s->decoders) return NULL;
+  s->end = end;
+  ++h->count;
+  return s;
 }
 
 static bool checkpoint_block(void* context, struct opus_webm_boundary* boundary) {
@@ -78,7 +112,8 @@ static bool checkpoint_block(void* context, struct opus_webm_boundary* boundary)
   struct native_opus_history* h = play->history;
   if (!h || !play->prefix_end) return false;
   AcquireSRWLockExclusive(&h->lock);
-  if (!play->tried_restore) {
+  bool first = !play->tried_restore;
+  if (first) {
     play->tried_restore = true;
     unsigned streams = play->multistream
         ? wuffs_opus__multistream__streams(&play->multistream->layout) : 1;
@@ -86,21 +121,33 @@ static bool checkpoint_block(void* context, struct opus_webm_boundary* boundary)
       h->track = play->track;
       h->streams = streams;
     }
-    if (!streams || streams != h->streams || play->track != h->track) {
+    if (h->mp4 || !streams || streams != h->streams || play->track != h->track) {
       play->history = NULL;
       ReleaseSRWLockExclusive(&h->lock);
       return false;
     }
+  }
+  // Another worker can publish a verified state during a long prefix
+  // decode. Permit one more forward jump, saving at least a second of
+  // timeline. Never wait for a producer or copy an in-progress Block.
+  if (!play->caught_up && play->seek_ns > play->prefix_end && h->high > play->prefix_end &&
+      h->count && h->points[h->count - 1].boundary.position > boundary->position) {
     // The origin was emitted normally. Even for a seek past EOF, keep
     // the final packet establishing the presentation extent. Use the
     // maximum end of the entire prefix, not just the last Block's PTS.
     // Two samples of guard cover both endpoints' grid rounding.
     int64_t limit = play->seek_ns < h->high ? play->seek_ns : h->high;
-    for (unsigned i = h->count; i; --i) {
-      struct opus_snapshot* s = &h->points[i - 1];
-      if (limit <= s->end || limit - s->end < 41667 ||
-          s->boundary.position <= boundary->position) continue;
-      checkpoint_copy(play, s, true);
+    unsigned lo = 0, hi = h->count;
+    while (lo < hi) {
+      unsigned mid = lo + (hi - lo) / 2;
+      if (limit > h->points[mid].end && limit - h->points[mid].end >= 41667) lo = mid + 1;
+      else hi = mid;
+    }
+    struct opus_snapshot* s = lo ? &h->points[lo - 1] : NULL;
+    if (s && s->boundary.position > boundary->position &&
+        (first || s->end - play->prefix_end >= INT64_C(1000000000))) {
+      checkpoint_copy(&play->decoder, play->multistream, h->streams, s, true);
+      play->caught_up = !first;
       play->timeline.pre_skip = s->pre_skip;
       play->timeline.start = s->start;
       play->prefix_end = s->end;
@@ -110,34 +157,13 @@ static bool checkpoint_block(void* context, struct opus_webm_boundary* boundary)
     }
   }
   if (play->prefix_end > h->high) h->high = play->prefix_end;
-  int64_t previous = h->count ? h->points[h->count - 1].end : 0;
-  size_t bytes = sizeof play->decoder * h->streams;
-  size_t limit = OPUS_HISTORY_BYTES / bytes;
-  if (limit > OPUS_HISTORY_SLOTS) limit = OPUS_HISTORY_SLOTS;
-  if (limit >= 2 && play->prefix_end - previous >= h->spacing) {
-    if (h->count == limit) {
-      // Thin old snapshots geometrically. Swap the discarded allocations
-      // to the unused tail for reuse. Freeing hundreds of decoder objects
-      // under this lock would also stall concurrent playback and previews.
-      unsigned kept = 0;
-      for (unsigned i = 1; i < h->count; i += 2) {
-        wuffs_opus__decoder* spare = h->points[kept].decoders;
-        h->points[kept++] = h->points[i];
-        h->points[i].decoders = spare;
-      }
-      h->count = kept;
-      if (h->spacing <= INT64_MAX / 2) h->spacing *= 2;
-    }
-    struct opus_snapshot* s = &h->points[h->count];
-    if (!s->decoders) s->decoders = malloc(bytes);
-    if (s->decoders) {
-      s->boundary = *boundary;
-      s->pre_skip = play->timeline.pre_skip;
-      s->start = play->timeline.start;
-      s->end = play->prefix_end;
-      checkpoint_copy(play, s, false);
-      ++h->count;
-    }
+  struct opus_snapshot* s = play->prefix_end >= h->spacing
+                                ? checkpoint_append(h, play->prefix_end) : NULL;
+  if (s) {
+    s->boundary = *boundary;
+    s->pre_skip = play->timeline.pre_skip;
+    s->start = play->timeline.start;
+    checkpoint_copy(&play->decoder, play->multistream, h->streams, s, false);
   }
   ReleaseSRWLockExclusive(&h->lock);
   return false;
@@ -480,6 +506,48 @@ struct native_opus_stream {
   uint32_t pre_skip;
   int16_t samples[2 * OPUS_PLAY_MAX_PACKET_FRAMES];
 };
+
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+bool native_opus_stream_checkpoint(struct native_opus_stream* stream,
+    struct native_opus_history* h, uint64_t track,
+    struct native_opus_position* point, int64_t skip_end) {
+  unsigned streams = stream->multistream
+      ? wuffs_opus__multistream__streams(&stream->multistream->layout) : 1;
+  if (!h || !streams) return false;
+  AcquireSRWLockExclusive(&h->lock);
+  if (!h->streams) {
+    h->mp4 = true;
+    h->track = track;
+    h->streams = streams;
+  }
+  if (!h->mp4 || h->track != track || h->streams != streams) {
+    ReleaseSRWLockExclusive(&h->lock);
+    return false;
+  }
+  unsigned lo = 0, hi = h->count;
+  if (skip_end > point->ready_ns) {
+    while (lo < hi) {
+      unsigned mid = lo + (hi - lo) / 2;
+      if (h->points[mid].end <= skip_end) lo = mid + 1;
+      else hi = mid;
+    }
+  }
+  struct opus_snapshot* s = lo ? &h->points[lo - 1] : NULL;
+  bool restore = s && s->next_packet > point->next_packet;
+  if (restore) {
+    *point = (struct native_opus_position){s->next_packet, s->decoded, s->end};
+  } else {
+    s = checkpoint_append(h, point->ready_ns);
+    if (s) {
+      s->next_packet = point->next_packet;
+      s->decoded = point->decoded;
+    }
+  }
+  if (s) checkpoint_copy(&stream->decoder, stream->multistream, streams, s, restore);
+  ReleaseSRWLockExclusive(&h->lock);
+  return restore;
+}
+#endif
 
 void native_opus_stream_close(struct native_opus_stream* stream) {
   if (!stream) return;

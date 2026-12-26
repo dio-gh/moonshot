@@ -87,7 +87,7 @@ enum {
 #endif
   // FFmpeg reads any number of TrackEntries and, by default, up to 1000
   // streams (AVFormatContext.max_streams). The table grows to this many.
-  MAX_TRACKS = 65536,
+  MAX_TRACKS = EBML_MAX_TRACKS,
   // RFC 8486 permits an OpusHead demixing matrix up to this page budget.
   MAX_CODEC_PRIVATE = 65025,
   MAX_BLOCK = 16 * 1024 * 1024,
@@ -159,9 +159,7 @@ struct opus_reader {
   uint8_t* decoded;
   size_t decoded_capacity;
 #endif
-  uint64_t* track_numbers;
-  size_t num_tracks;
-  size_t track_capacity;
+  struct ebml_tracks numbers;
   bool saw_header;
   bool saw_doctype;
   unsigned seen_versions;
@@ -494,24 +492,11 @@ static const char* finish_track(struct opus_reader* reader) {
   }
   // FFmpeg's Blocks go to the first TrackEntry of a number: a later one
   // gets none, so it is never selected.
-  for (size_t i = 0; i < reader->num_tracks; ++i) {
-    if (reader->track_numbers[i] == number) {
-      return NULL;
-    }
+  if (ebml_track_find(&reader->numbers, number)) return NULL;
+  if (reader->numbers.count == MAX_TRACKS) return "too many Matroska tracks";
+  if (!ebml_track_append(&reader->numbers, number)) {
+    return "cannot allocate Matroska track numbers";
   }
-  if (reader->num_tracks == MAX_TRACKS) {
-    return "too many Matroska tracks";
-  }
-  if (reader->num_tracks == reader->track_capacity) {
-    size_t capacity = reader->track_capacity ? 2 * reader->track_capacity : 16;
-    uint64_t* numbers = realloc(reader->track_numbers, capacity * sizeof *numbers);
-    if (!numbers) {
-      return "cannot allocate Matroska track numbers";
-    }
-    reader->track_numbers = numbers;
-    reader->track_capacity = capacity;
-  }
-  reader->track_numbers[reader->num_tracks++] = number;
   // Nor of one without a CodecID or of an unknown type.
   bool has_codec = entry->seen & track_field_bit(EBML_ID_CODEC_ID);
   if (entry->type == TRACK_AUDIO && has_codec && !entry->disabled) {
@@ -1272,7 +1257,7 @@ static const char* read_selected(FILE* input,
   free(reader->decoded);
 #endif
   free(reader->block_data);
-  free(reader->track_numbers);
+  free(reader->numbers.data);
   free(reader);
   return error;
 }

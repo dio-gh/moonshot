@@ -2,6 +2,7 @@
 #define MOONSHOT_VIDEO_QUEUE_H
 
 #include "vp9window.h"
+#include "av1-play.h"
 #include <stdlib.h>
 
 enum {
@@ -11,6 +12,9 @@ enum {
   VIDEO_DEFAULT_QUEUE_BYTES = 192u * 1024 * 1024,
   VIDEO_BURST_QUEUE_BYTES = 768u * 1024 * 1024,
 };
+
+// Above INT_MAX. Keep this a byte count outside the enum.
+#define VIDEO_AV1_RESERVE_BYTES (2560u * 1024u * 1024u)
 
 // Only published or producer-owned slots may own a native picture.
 // A spare retains its renderer allocation, never a decoder reference.
@@ -76,7 +80,75 @@ static inline unsigned video_av1_burst_limit(size_t frame_bytes, size_t budget, 
   if (budget <= VIDEO_DEFAULT_QUEUE_BYTES || !frame_bytes) return normal;
   size_t n = budget / frame_bytes;
   unsigned cap = budget > VIDEO_BURST_QUEUE_BYTES ? VIDEO_AV1_SEEK_SLOTS : VIDEO_MAX_QUEUE_SLOTS;
+  if (budget > VIDEO_AV1_SEEK_BYTES) cap = AV1_PLAY_QUEUE_SLOTS;
   return n > cap ? cap : n > normal ? (unsigned)n : normal;
+}
+
+
+// A first, non-seeking pass can also run out of queued pictures during
+// long runs of hidden references. Wait for actual native pinning and two
+// short consecutive intervals. Hold the queue lock through the grant.
+// The old ready prefix and current destination must all be linear. Then
+// increasing the divisor cannot change any occupied physical slot.
+static inline size_t video_av1_startup_budget(uint64_t physical, uint64_t commit) {
+  uint64_t available = physical < commit ? physical : commit;
+  if (available < (UINT64_C(8) << 30)) return 0;
+  available /= 8;
+  return available < VIDEO_AV1_SEEK_BYTES ? (size_t)available : VIDEO_AV1_SEEK_BYTES;
+}
+
+// A fast opening pass can demonstrate a second need for space by draining
+// over half a previously full FIFO. Recheck both memory limits at that
+// point. Unlike the opening grant the old ring can already be 28 deep.
+static inline size_t video_av1_reserve_budget(uint64_t physical, uint64_t commit) {
+  uint64_t available = (physical < commit ? physical : commit) / 8;
+  if (available <= VIDEO_AV1_SEEK_BYTES) return 0;
+  return available < VIDEO_AV1_RESERVE_BYTES ? (size_t)available : VIDEO_AV1_RESERVE_BYTES;
+}
+
+// The total cannot exceed one eighth of opening availability. At the
+// second decision require over 12 GiB free and charge at most one eighth
+// of that free space in additional bytes. Credit existing allocations
+// once, even when several show-existing commands share a native surface.
+static inline size_t video_av1_reserve_grant(uint64_t physical, uint64_t commit,
+    size_t opening, const struct bitmap* queue, unsigned slots) {
+  size_t grant = video_av1_reserve_budget(physical, commit);
+  if (!grant || !opening || opening > VIDEO_AV1_RESERVE_BYTES || !queue ||
+      slots > VIDEO_AV1_SEEK_SLOTS) return 0;
+  if (grant >= opening) return opening;
+  for (unsigned i = 0; i < slots; ++i) {
+    const struct bitmap* b = queue + i;
+    if (b->capacity >= (opening - grant + 3) / 4) return opening;
+    grant += b->capacity * 4;
+    if (!b->release_native) continue;
+    unsigned j = 0;
+    while (j < i && queue[j].native_owner != b->native_owner) ++j;
+    if (j != i) continue;
+    if (b->av1.bytes >= opening - grant) return opening;
+    grant += b->av1.bytes;
+  }
+  return grant;
+}
+
+static inline unsigned video_av1_startup_limit(const struct bitmap* queue, unsigned slots,
+    unsigned first, unsigned ready, uint64_t index, int64_t pts, size_t frame_bytes, size_t budget) {
+  unsigned cap = budget > VIDEO_AV1_SEEK_BYTES ? VIDEO_AV1_SEEK_SLOTS : VIDEO_MAX_QUEUE_SLOTS;
+  if (!queue || !frame_bytes || ready < 2 || first >= slots || slots > cap ||
+      ready >= slots - first || index < 2 || budget <= VIDEO_BURST_QUEUE_BYTES ||
+      budget > VIDEO_AV1_RESERVE_BYTES || !queue[first + ready].release_native) return slots;
+  for (unsigned k = 1; k <= 2; ++k) {
+    const struct bitmap* previous = &queue[first + ready - k];
+    if (previous->cycle || previous->index != index - k || pts <= previous->timestamp_ns ||
+        (uint64_t)pts - (uint64_t)previous->timestamp_ns > 25000000) return slots;
+    pts = previous->timestamp_ns;
+  }
+  // Existing charged capacities need not match the current viewport.
+  // Limit by the largest retained charge, including the current writer.
+  for (unsigned i = 0; i < slots; ++i) {
+    size_t size = video_bitmap_bytes(&queue[i]);
+    if (size > frame_bytes) frame_bytes = size;
+  }
+  return video_av1_burst_limit(frame_bytes, budget, slots);
 }
 
 // A slow indexed restart on a fast stream can precede a series of
@@ -115,7 +187,7 @@ static inline bool video_av1_seek_priming(int64_t pts, int64_t next, unsigned re
 // picture in every slot even when only two pictures can be ready at once.
 static inline void video_shrink_queue(struct bitmap* queue, unsigned slots,
                                       unsigned first, unsigned ready) {
-  struct bitmap saved[VIDEO_AV1_SEEK_SLOTS];
+  struct bitmap saved[AV1_PLAY_QUEUE_SLOTS];
   for (unsigned i = 0; i < ready; ++i) {
     unsigned src = (first + i) % slots;
     saved[i] = queue[src];

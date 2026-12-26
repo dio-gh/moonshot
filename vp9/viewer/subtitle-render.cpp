@@ -32,7 +32,7 @@
 // event's family, and the newest one shows until the next is ready.
 // Steps 1-4 run on the renderer's worker thread, on a private copy of the
 // event (a job). Per paint: select the active events and the lookahead
-// (events starting within kLookaheadNs), queue a job for each one without a
+// (nearby starts forward, ends backward), queue a job for each without a
 // raster, position each ready raster (alignment, margins, \pos, \move,
 // collision stacking per layer) and composite it with GdiAlphaBlend; fades
 // are its constant alpha.
@@ -87,6 +87,7 @@ constexpr double kItalicShear = 0x5700 / 65536.0;
 constexpr double kPathEm = 256;              // em of the GDI+ outline paths
 constexpr int64_t kLookaheadNs = 2000000000; // render events starting this soon
 constexpr uint32_t kMaxLookahead = 48;       // upcoming events wanted per draw
+constexpr uint32_t kSeekEvents = 8;          // speculative snapshots per seek
 constexpr size_t kLookaheadCopyBytes = 2u << 20;   // lookahead copies per draw
 constexpr uint64_t kMaxSnapshotPixels = 64ull << 20;  // PGS bytes copied per event
 constexpr uint64_t kRetryEpochs = 30;        // a failed raster is retried after this many draws
@@ -193,6 +194,7 @@ struct pgs_piece {
 struct event_key {
   const sub_track* track;
   uint32_t index;
+  uint64_t source_offset;
   int64_t start_ns, end_ns, read_order;
   int32_t layer;
   uint32_t run_count, bitmap_count;
@@ -203,12 +205,14 @@ struct event_key {
 };
 
 bool same_event(const event_key& a, const event_key& b, bool same_index = true) {
+  // Physical ASS packets keep their identity when earlier events arrive.
+  if (a.source_offset != b.source_offset) return false;
   if (!same_index) {
     // Fallback: any raster of the same event, at any box size or time state.
     return a.track == b.track && a.start_ns == b.start_ns && a.end_ns == b.end_ns &&
            a.read_order == b.read_order && a.layer == b.layer && a.family == b.family;
   }
-  return a.track == b.track && a.index == b.index && a.start_ns == b.start_ns &&
+  return a.track == b.track && (a.source_offset || a.index == b.index) && a.start_ns == b.start_ns &&
          a.end_ns == b.end_ns && a.read_order == b.read_order && a.layer == b.layer &&
          a.run_count == b.run_count && a.bitmap_count == b.bitmap_count && a.hash == b.hash;
 }
@@ -231,6 +235,7 @@ struct cache_entry {
   raster_key rk{};
   uint64_t epoch = 0;       // last draw that wanted it
   bool failed = false;      // over budget or out of memory: retried later
+  bool speculative = false; // never substitute a guessed animation state
   uint64_t fail_epoch = 0;
   uint64_t serial = 0;      // worker_total when it was inserted
   // Value.
@@ -409,15 +414,14 @@ struct sub_renderer {
   uint64_t fonts_queued = 0;   // fonts queued since the last clear
   HWND notify = nullptr;
   uint64_t worker_total = 0;
+  const sub_track* last_track = nullptr;
+  int64_t last_time = 0;
+  raster_key last_raster{};
+  event_key seek[kSeekEvents]{};
+  uint32_t seek_count = 0;
   // Paint thread only.
   HDC blit_dc = nullptr;
   HGDIOBJ blit_original = nullptr;
-  // Selection: the longest finite event duration of the scanned track.
-  const sub_track* scan_track = nullptr;
-  const sub_event* scan_events = nullptr;
-  uint32_t scan_count = 0;
-  int64_t max_duration = 0;
-  bool has_open_end = false;
   sub_renderer_stats stats{};
   uint64_t seen_total = 0;
   // Worker only.
@@ -433,6 +437,8 @@ void restore_blit(sub_renderer* r) {
 // Requires the lock. Moves every raster and job to the trash (the worker
 // frees them) and cancels the raster in progress.
 void drop_all_locked(sub_renderer* r) {
+  r->last_track = nullptr;
+  r->seek_count = 0;
   for (size_t i = 0; i < r->cache.size(); i++) {
     if (!r->trash_entries.push(r->cache[i])) delete r->cache[i];
   }
@@ -2157,8 +2163,8 @@ struct placed {
 };
 
 struct active_key {
-  int32_t layer;
   int64_t read_order;
+  int32_t layer;
   uint32_t index;
 };
 
@@ -2170,44 +2176,37 @@ int compare_active(const void* pa, const void* pb) {
   return a->index < b->index ? -1 : a->index > b->index ? 1 : 0;
 }
 
-// Returns the index of the first event with start > t.
-uint32_t select_active(sub_renderer* r, const sub_track* track, int64_t t, vec<active_key>& out) {
+// Preserve the first kMaxActive in paint order even for extremely dense
+// overlaps. The largest retained key heads a fixed-size max heap. Every
+// match counts, including those outside the compositing limit.
+uint32_t select_active(const sub_track* track, int64_t t, active_key* out, sub_renderer_stats& stats) {
   const sub_event* ev = track->events;
-  const uint32_t n = track->event_count;
-  if (r->scan_track != track || r->scan_events != ev || r->scan_count != n) {
-    r->scan_track = track;
-    r->scan_events = ev;
-    r->scan_count = n;
-    r->max_duration = 0;
-    r->has_open_end = false;
-    for (uint32_t i = 0; i < n; i++) {
-      if (ev[i].end_ns == INT64_MAX) {
-        r->has_open_end = true;
-      } else if (ev[i].end_ns > ev[i].start_ns) {
-        const uint64_t d = (uint64_t)ev[i].end_ns - (uint64_t)ev[i].start_ns;
-        if (d >= (uint64_t)INT64_MAX) r->max_duration = INT64_MAX;
-        else r->max_duration = mx(r->max_duration, (int64_t)d);
+  const uint32_t next = sub_track_after(track, t);
+  for (uint32_t before = next; (before = sub_track_previous_active(track, t, before)) != 0;) {
+    const uint32_t i = --before;
+    const active_key key{ev[i].read_order, ev[i].layer, i};
+    ++stats.active_total;
+    uint32_t pos = 0;
+    if (stats.active < kMaxActive) {
+      pos = stats.active++;
+      while (pos && compare_active(&out[(pos - 1) / 2], &key) < 0) {
+        out[pos] = out[(pos - 1) / 2];
+        pos = (pos - 1) / 2;
+      }
+    } else {
+      if (compare_active(&key, &out[0]) >= 0) continue;
+      while (2 * pos + 1 < kMaxActive) {
+        uint32_t child = 2 * pos + 1;
+        if (child + 1 < kMaxActive && compare_active(&out[child], &out[child + 1]) < 0) ++child;
+        if (compare_active(&key, &out[child]) >= 0) break;
+        out[pos] = out[child];
+        pos = child;
       }
     }
+    out[pos] = key;
   }
-  // First event with start > t.
-  uint32_t lo = 0, hi = n;
-  while (lo < hi) {
-    const uint32_t mid = lo + (hi - lo) / 2;
-    if (ev[mid].start_ns <= t) lo = mid + 1;
-    else hi = mid;
-  }
-  int64_t floor_start = INT64_MIN;
-  if (!r->has_open_end && t > INT64_MIN + r->max_duration) floor_start = t - r->max_duration;
-  for (uint32_t i = lo; i-- > 0;) {
-    if (ev[i].start_ns < floor_start) break;
-    if (ev[i].start_ns <= t && t < ev[i].end_ns) {
-      if (!out.push(active_key{ev[i].layer, ev[i].read_order, i})) break;
-    }
-  }
-  if (out.size() > 1) qsort(out.p, out.size(), sizeof(active_key), compare_active);
-  if (out.size() > kMaxActive) out.n = kMaxActive;
-  return lo;
+  if (stats.active > 1) qsort(out, stats.active, sizeof(active_key), compare_active);
+  return next;
 }
 
 template <typename T>
@@ -2226,6 +2225,7 @@ event_key make_key(const sub_track* track, uint32_t index, const sub_event* e) {
   event_key k;
   k.track = track;
   k.index = index;
+  k.source_offset = e->source_offset;
   k.start_ns = e->start_ns;
   k.end_ns = e->end_ns;
   k.read_order = e->read_order;
@@ -2355,7 +2355,7 @@ cache_entry* find_fallback(sub_renderer* r, const event_key& ev, const raster_ke
   double best_d = 1e300;
   for (size_t i = 0; i < r->cache.size(); i++) {
     cache_entry* c = r->cache[i];
-    if (c->failed || c->rk.play_x != rk.play_x || c->rk.play_y != rk.play_y ||
+    if (c->failed || c->speculative || c->rk.play_x != rk.play_x || c->rk.play_y != rk.play_y ||
         c->rk.layout_x != rk.layout_x || c->rk.layout_y != rk.layout_y ||
         c->rk.box_w <= 0 || c->rk.box_h <= 0 || !same_event(c->ev, ev, false))
       continue;
@@ -2589,6 +2589,7 @@ DWORD WINAPI worker_main(void* param) {
       if (!dead_entries.push(c)) delete c;
     } else {
       c->epoch = best->epoch;
+      c->speculative = best->prio < 0;
       c->fail_epoch = r->epoch;
       r->cache_bytes += c->bytes;
       r->worker_total++;
@@ -2718,9 +2719,6 @@ extern "C" void sub_renderer_reset(struct sub_renderer* r) {
   EnterCriticalSection(&r->lock);
   drop_all_locked(r);
   LeaveCriticalSection(&r->lock);
-  r->scan_track = nullptr;
-  r->scan_events = nullptr;
-  r->scan_count = 0;
 }
 
 extern "C" void sub_renderer_flush(struct sub_renderer* r) {
@@ -2747,14 +2745,98 @@ extern "C" void sub_renderer_get_stats(const struct sub_renderer* r,
   *stats = r->stats;
 }
 
+static bool prepare_seek(sub_renderer* r, const sub_track* track, int64_t t, const sub_event* draft) {
+  if (!r || !track) return true;
+  if (!TryEnterCriticalSection(&r->lock)) return false;
+  const raster_key& rk = r->last_raster;
+  // Supersede only snapshots made by a previous hint. The worker owns
+  // any in-flight copy and will discard it in the usual eviction pass.
+  for (uint32_t i = 0; i < r->seek_count; i++) {
+    if (cache_entry* c = find_entry(r, r->seek[i], rk)) c->epoch = 0;
+  }
+  if (r->current && r->current->prio < 0) r->current->epoch = 0;
+  for (size_t i = 0; i < r->jobs.size();) {
+    job* j = r->jobs[i];
+    if (j->prio < 0) {
+      r->jobs[i] = r->jobs.back();
+      r->jobs.n--;
+      delete j;
+    } else i++;
+  }
+  const bool cleanup = r->seek_count != 0;
+  r->seek_count = 0;
+  if (track == r->last_track && (draft || t != r->last_time) && rk.font_gen == r->font_gen) {
+    size_t budget = 64u << 10;
+    uint32_t before = draft ? UINT32_MAX : sub_track_after(track, t);
+    for (uint32_t n = 0; n < (draft ? 1u : kSeekEvents) && budget; n++) {
+      const sub_event* e = draft;
+      if (!draft) {
+        before = sub_track_previous_active(track, t, before);
+        if (!before) break;
+        e = &track->events[--before];
+      }
+      // Reuse the draw path's animation resolver only for small scripts.
+      // Never speculate on an unconfirmed open-ended bitmap. make_job
+      // charges every rectangle, path op and run against the same hard cap.
+      if (e->run_count > 32 || e->path_count > 256 || e->bitmap_count > 64 ||
+          (e->bitmap_count && !track->complete && e->end_ns == INT64_MAX) ||
+          (e->animated && (draft || e->source_len > 512 || track->style_count > 64))) continue;
+      resolved_event resolved{e->animated ? sub_event_at(track, e, t) : nullptr};
+      if (e->animated && !resolved.p) continue;
+      const sub_event* state = resolved.p ? resolved.p : e;
+      event_key key = make_key(track, before, state);
+      if (resolved.p) {
+        key.family = make_key(track, before, e).hash;
+        key.source_offset = e->source_offset;
+      }
+      if (cache_entry* c = find_entry(r, key, rk)) {
+        if (!c->epoch) {
+          c->epoch = r->epoch;
+          r->seek[r->seek_count++] = key;
+        }
+        continue;
+      }
+      job* j = find_job(r, key, rk);
+      if (!j) {
+        j = make_job(key, rk, state, &budget);
+        if (!j) continue;
+        if (!r->jobs.push(j)) {
+          delete j;
+          continue;
+        }
+        j->prio = -1;  // After visible text, before ordinary lookahead.
+      }
+      if (j->prio < 0) {
+        j->epoch = r->epoch;
+        r->seek[r->seek_count++] = key;
+      }
+    }
+  }
+  if (cleanup || r->seek_count) {
+    r->idle = false;
+    WakeConditionVariable(&r->wake);
+  }
+  LeaveCriticalSection(&r->lock);
+  return true;
+}
+
+extern "C" bool sub_renderer_prepare_seek(struct sub_renderer* r, const sub_track* track, int64_t t) {
+  return !track || !track->events || prepare_seek(r, track, t, nullptr);
+}
+
+extern "C" void sub_renderer_prepare_draft(struct sub_renderer* r, const sub_track* track,
+                                            const sub_event* draft) {
+  if (draft && draft->source_offset) prepare_seek(r, track, draft->start_ns, draft);
+}
+
 extern "C" int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT box,
                                  const struct sub_track* track, int64_t t) {
-  return sub_renderer_draw_video(r, canvas, box, track, t, 0, 0);
+  return sub_renderer_draw_video(r, canvas, box, track, t, 0, 0, 0);
 }
 
 extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT box,
                                        const struct sub_track* track, int64_t t,
-                                       uint32_t storage_w, uint32_t storage_h) {
+                                       uint32_t storage_w, uint32_t storage_h, int reverse) {
   if (!r) return 0;
   r->stats = sub_renderer_stats{};
   const int64_t box_w64 = (int64_t)box.right - box.left, box_h64 = (int64_t)box.bottom - box.top;
@@ -2770,9 +2852,8 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
   int px, py;
   play_res(track, &px, &py);
 
-  vec<active_key> active;
-  const uint32_t next = select_active(r, track, t, active);
-  r->stats.active = (uint32_t)active.size();
+  active_key active[kMaxActive];
+  const uint32_t next = select_active(track, t, active, r->stats);
   const sub_event* events = track->events;
   const uint32_t event_count = track->event_count;
 
@@ -2787,9 +2868,20 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
   EnterCriticalSection(&r->lock);
   const uint64_t epoch = ++r->epoch;
   const raster_key rk = {box_w, box_h, px, py, r->font_gen, lx, ly};
+  // A status repaint of the old picture must not evict the seek hint.
+  // The actual landing always goes through normal selection below.
+  if (r->last_track != track || r->last_time != t || !same_raster(r->last_raster, rk))
+    r->seek_count = 0;
+  r->last_track = track;
+  r->last_time = t;
+  r->last_raster = rk;
+  for (uint32_t i = 0; i < r->seek_count; i++) {
+    if (cache_entry* c = find_entry(r, r->seek[i], rk)) c->epoch = epoch;
+    else if (job* j = find_job(r, r->seek[i], rk)) j->epoch = epoch;
+  }
   bool work = false;
   vec<placed> list;
-  for (size_t ai = 0; ai < active.size(); ai++) {
+  for (uint32_t ai = 0; ai < r->stats.active; ai++) {
     const uint32_t index = active[ai].index;
     const sub_event* e = &events[index];
     // \t and karaoke: the event's state at t (parsed again, cheap); its
@@ -2798,11 +2890,15 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
     resolved_event resolved{e->animated ? sub_event_at(track, e, t) : nullptr};
     const sub_event* state = resolved.p ? resolved.p : e;
     event_key key = make_key(track, index, state);
-    if (resolved.p) key.family = make_key(track, index, e).hash;
+    if (resolved.p) {
+      key.family = make_key(track, index, e).hash;
+      key.source_offset = e->source_offset;
+    }
     cache_entry* c = find_entry(r, key, rk);
     double kx = 1, ky = 1;
     if (c) {
       c->epoch = epoch;
+      c->speculative = false;
       r->stats.active_serial = mx(r->stats.active_serial, c->serial);
     } else {
       // Not ready: queue (or re-prioritize) its job, draw a stretched raster
@@ -2836,7 +2932,7 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
     if (c->empty) continue;
 
     placed p = {c, e, 0, 0, c->block_w * kx, c->block_h * ky, kx, ky, false, -1, 255};
-    const double now = (double)(t - e->start_ns) / 1e6;
+    const double now = (double)((uint64_t)t - (uint64_t)e->start_ns) / 1e6;
     const double duration =
         e->end_ns == INT64_MAX ? 1e300 : ((double)e->end_ns - (double)e->start_ns) / 1e6;
     if (c->pgs.size()) {
@@ -2882,14 +2978,21 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
     list.push(p);
   }
 
-  // Lookahead: events starting within kLookaheadNs, rendered ahead of time
-  // in start order (after every active event).
+  // A reverse traversal enters [start,end) just below end. Only starts
+  // are sorted, so an old end cannot terminate the search. Bound the
+  // number inspected as well as the bytes copied. Active selection above
+  // stays exact even if a very long overlapping cue misses this hint.
   size_t budget = kLookaheadCopyBytes;
   const int64_t horizon = t > INT64_MAX - kLookaheadNs ? INT64_MAX : t + kLookaheadNs;
+  const int64_t lower = t < INT64_MIN + kLookaheadNs ? INT64_MIN : t - kLookaheadNs;
+  const uint32_t available = reverse ? next : event_count - next;
   uint32_t ahead = 0;
-  for (uint32_t i = next; i < event_count && ahead < kMaxLookahead; i++) {
+  for (uint32_t n = 0; n < available && n < kMaxLookahead; n++) {
+    const uint32_t i = reverse ? next - 1 - n : next + n;
     const sub_event* e = &events[i];
-    if (e->start_ns > horizon) break;
+    if (reverse) {
+      if (e->end_ns > t || e->end_ns < lower) continue;
+    } else if (e->start_ns > horizon) break;
     if (!(e->end_ns > e->start_ns)) continue;  // never active
     ahead++;
     const event_key key = make_key(track, i, e);
@@ -2912,7 +3015,7 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
     j->epoch = epoch;
     if (j->active_epoch != epoch) {
       j->prio_class = 1;
-      j->prio = e->start_ns - t;
+      j->prio = reverse ? t - e->end_ns : e->start_ns - t;
     }
   }
   r->stats.lookahead = ahead;

@@ -161,11 +161,29 @@ struct reverse_history {
   struct reverse_checkpoint* checkpoints[REVERSE_CHECKPOINT_COUNT];
   unsigned count;
   size_t bytes;
+#ifdef _WIN32
+  bool preview;
+  struct reverse_checkpoint* borrowed;
+#endif
 };
+
+#ifdef _WIN32
+// The display decoder owns its rolling history. A speculative decoder
+// can offer immutable packet boundaries without touching that history.
+// The exchange belongs to exactly one retained, file-stamped index.
+enum { PREVIEW_CHECKPOINTS = 4, PREVIEW_BYTES = 48 * 1024 * 1024 };
+struct preview_exchange {
+  SRWLOCK lock;
+  struct reverse_checkpoint* slots[PREVIEW_CHECKPOINTS];
+  unsigned count;
+  size_t bytes;
+};
+#endif
 
 struct vp9_play_index {
 #ifdef _WIN32
   volatile LONG refs;
+  struct preview_exchange previews;
 #else
   unsigned refs;
 #endif
@@ -564,6 +582,7 @@ static const char* decode_coded_frame(struct sequence* sequence,
     return "invalid picture or work buffer size";
   }
   target->length = (size_t)length;
+  bool recycled = target->storage.capacity >= target->length;
   if (!ensure_capacity(&target->storage, target->length) ||
       !ensure_capacity(&sequence->work, (size_t)work_length)) {
     return "allocating picture or work buffer failed";
@@ -572,7 +591,9 @@ static const char* decode_coded_frame(struct sequence* sequence,
       wuffs_base__make_slice_u8(target->storage.data, target->length);
   wuffs_base__slice_u8 work =
       wuffs_base__make_slice_u8(sequence->work.data, (size_t)work_length);
-  memset(pixels.ptr, 0, pixels.len);
+  if (!recycled || !wuffs_vp9first__lossy_decoder__clear_recycled_padding(decoder, pixels)) {
+    memset(pixels.ptr, 0, pixels.len);
+  }
   wuffs_base__slice_u8 views[3] = {0};
   if (inter && !intra_only) {
     for (unsigned i = 0; i < 3; ++i) {
@@ -720,14 +741,71 @@ static void release_sequence(struct sequence* sequence) {
 }
 
 #ifdef WUFFS_VP9_VIEWER
-static void discard_oldest_checkpoint(struct reverse_history* history) {
+static struct reverse_checkpoint* remove_oldest_checkpoint(struct reverse_history* history) {
   struct reverse_checkpoint* oldest = history->checkpoints[0];
   history->bytes -= oldest->size;
-  free(oldest);
   --history->count;
   memmove(history->checkpoints, history->checkpoints + 1,
           history->count * sizeof history->checkpoints[0]);
+  return oldest;
 }
+
+static void discard_oldest_checkpoint(struct reverse_history* history) {
+  free(remove_oldest_checkpoint(history));
+}
+
+#ifdef _WIN32
+// Ownership passes in one direction. No lock is held when allocating,
+// copying or freeing a payload, reading from disk, or calling the decoder.
+static void offer_preview(const struct vp9_play_index* index, struct reverse_checkpoint* saved) {
+  struct preview_exchange* e = (struct preview_exchange*)&index->previews;
+  struct reverse_checkpoint* retired[PREVIEW_CHECKPOINTS];
+  unsigned n = 0;
+  if (TryAcquireSRWLockExclusive(&e->lock)) {
+    bool duplicate = false;
+    for (unsigned i = 0; i < e->count; ++i) {
+      if (e->slots[i]->point.packet == saved->point.packet) duplicate = true;
+    }
+    if (!duplicate) {
+      while (e->count == PREVIEW_CHECKPOINTS || e->bytes > PREVIEW_BYTES - saved->size) {
+        retired[n++] = e->slots[0];
+        e->bytes -= e->slots[0]->size;
+        --e->count;
+        memmove(e->slots, e->slots + 1, e->count * sizeof e->slots[0]);
+      }
+      e->slots[e->count++] = saved;
+      e->bytes += saved->size;
+      saved = NULL;
+    }
+    ReleaseSRWLockExclusive(&e->lock);
+  }
+  while (n) free(retired[--n]);
+  free(saved);
+}
+
+static struct reverse_checkpoint* take_preview(const struct vp9_play_index* index,
+                                               uint64_t after, uint64_t through) {
+  struct preview_exchange* e = (struct preview_exchange*)&index->previews;
+  if (after >= through || !TryAcquireSRWLockExclusive(&e->lock)) return NULL;
+  unsigned pos = e->count;
+  struct reverse_checkpoint* saved = NULL;
+  for (unsigned i = 0; i < e->count; ++i) {
+    uint64_t at = e->slots[i]->point.picture;
+    if (at > after && at <= through) {
+      after = at;
+      pos = i;
+    }
+  }
+  if (pos < e->count) {
+    saved = e->slots[pos];
+    e->bytes -= saved->size;
+    --e->count;
+    memmove(e->slots + pos, e->slots + pos + 1, (e->count - pos) * sizeof e->slots[0]);
+  }
+  ReleaseSRWLockExclusive(&e->lock);
+  return saved;
+}
+#endif
 
 static void remember_checkpoint(struct sequence* sequence, const struct vp9_packet_location* location,
                                uint64_t packet, const uint8_t* input, size_t length) {
@@ -742,15 +820,29 @@ static void remember_checkpoint(struct sequence* sequence, const struct vp9_pack
   }
   size_t work_size = (size_t)wuffs_vp9first__lossy_decoder__workbuf_len(&sequence->decoder);
   if (work_size > sequence->work.capacity || work_size > REVERSE_CHECKPOINT_BYTES) return;
+  size_t prefix = (size_t)wuffs_vp9first__lossy_decoder__checkpoint_scratch_prefix(&sequence->decoder);
+  if (prefix > work_size) return;
+  work_size -= prefix;
   size_t bytes = sizeof(struct reverse_checkpoint) + work_size;
   for (unsigned i = 0; i < PICTURE_BUFFERS; ++i) {
     if (live[i]) bytes += sequence->pictures[i].length;
   }
   if (bytes > REVERSE_CHECKPOINT_BYTES) return;
+#ifdef _WIN32
+  if (history->preview && bytes > PREVIEW_BYTES) return;
+#endif
+  // Recycle an evicted payload only on an exact size match. The owner
+  // has finished restoring it before the first located packet arrives.
+  struct reverse_checkpoint* saved = NULL;
   while (history->count == REVERSE_CHECKPOINT_COUNT || history->bytes > REVERSE_CHECKPOINT_BYTES - bytes) {
-    discard_oldest_checkpoint(history);
+    struct reverse_checkpoint* retired = remove_oldest_checkpoint(history);
+    if (retired->size == bytes) {
+      saved = retired;
+      break;
+    }
+    free(retired);
   }
-  struct reverse_checkpoint* saved = malloc(bytes);
+  if (!saved) saved = malloc(bytes);
   if (!saved) return;
   *saved = (struct reverse_checkpoint){0};
   uint64_t surface = picture_surface_bytes(sequence->reference_width, sequence->reference_height,
@@ -768,7 +860,7 @@ static void remember_checkpoint(struct sequence* sequence, const struct vp9_pack
   saved->work_size = work_size;
   saved->size = bytes;
   uint8_t* dest = saved->payload;
-  if (work_size) memcpy(dest, sequence->work.data, work_size);
+  if (work_size) memcpy(dest, sequence->work.data + prefix, work_size);
   dest += work_size;
   for (unsigned i = 0; i < PICTURE_BUFFERS; ++i) {
     if (!live[i]) continue;
@@ -778,14 +870,23 @@ static void remember_checkpoint(struct sequence* sequence, const struct vp9_pack
     memcpy(dest, picture->storage.data, picture->length);
     dest += picture->length;
   }
+#ifdef _WIN32
+  if (history->preview) {
+    offer_preview(sequence->index, saved);
+    return;
+  }
+#endif
   history->checkpoints[history->count++] = saved;
   history->bytes += bytes;
 }
 
 static bool restore_checkpoint(struct sequence* sequence, const struct reverse_checkpoint* saved) {
-  if (!ensure_capacity(&sequence->work, saved->work_size)) return false;
+  size_t prefix = (size_t)wuffs_vp9first__lossy_decoder__checkpoint_scratch_prefix(&saved->decoder);
+  if (prefix > REVERSE_CHECKPOINT_BYTES - saved->work_size ||
+      !ensure_capacity(&sequence->work, prefix + saved->work_size)) return false;
   const uint8_t* data = saved->payload;
-  if (saved->work_size) memcpy(sequence->work.data, data, saved->work_size);
+  if (prefix) memset(sequence->work.data, 0, prefix);
+  if (saved->work_size) memcpy(sequence->work.data + prefix, data, saved->work_size);
   data += saved->work_size;
   for (unsigned i = 0; i < PICTURE_BUFFERS; ++i) {
     if (!saved->pictures[i].length) continue;
@@ -1072,6 +1173,7 @@ void vp9_play_index_release(struct vp9_play_index* index) {
   if (!index) return;
 #ifdef _WIN32
   if (InterlockedDecrement(&index->refs)) return;
+  while (index->previews.count) free(index->previews.slots[--index->previews.count]);
 #else
   if (__atomic_sub_fetch(&index->refs, 1, __ATOMIC_ACQ_REL)) return;
 #endif
@@ -1100,6 +1202,9 @@ enum vp9_video_result vp9_play_build_index(FILE* source, struct vp9_play_index**
     return VP9_VIDEO_ERROR;
   }
   index->refs = 1;
+#ifdef _WIN32
+  InitializeSRWLock(&index->previews.lock);
+#endif
   index->stamp = stamp;
   enum vp9_video_result result = scan_video(source, &index->timing, index, keep_going, context, detail);
   if (result == VP9_VIDEO_COMPLETE && (!index->timing.count || !index->point_count ||
@@ -1222,6 +1327,16 @@ static enum vp9_video_result play_indexed_range(FILE* source, unsigned threads,
     *detail = checkpoint_restore_error;
     return VP9_VIDEO_ERROR;
   }
+#ifdef _WIN32
+  if (sequence->history && sequence->history->borrowed) {
+    // play_forward_from copied the seek point. Restore has now copied
+    // all decoder state too, so playback can reclaim this checkpoint
+    // without waiting for any packet or presentation callback.
+    struct reverse_checkpoint* returned = sequence->history->borrowed;
+    sequence->history->borrowed = NULL;
+    offer_preview(index, returned);
+  }
+#endif
   enum vp9_video_result result = sequence->history
       ? vp9_play_extract_from_located(source, &point->location, point->packet,
           play_located_packet, keep_playing, sequence)
@@ -1303,7 +1418,8 @@ static void window_free(struct vp9_play_index* index) {
 }
 
 static bool window(FILE* source, uint64_t cluster, int64_t until, struct vp9_play_index* index,
-                   struct window_scan* w, vp9_play_continue keep_going, void* context, size_t* budget) {
+                   struct window_scan* w, vp9_play_continue keep_going, void* context, size_t* budget,
+                   bool cue_only) {
   window_free(index);
   memset(w, 0, sizeof *w);
   w->until = until;
@@ -1313,8 +1429,9 @@ static bool window(FILE* source, uint64_t cluster, int64_t until, struct vp9_pla
   if (wuffs_vp9first__superframe__initialize(&w->scan.packet, sizeof w->scan.packet,
                                               WUFFS_VERSION, 0).repr ||
       fseek(source, 0, SEEK_SET)) return false;
-  enum vp9_video_result result = viewer_extract_located_from_cluster(source, false, cluster,
-      window_packet, count_continues, w, &w->scan.metadata, budget);
+  enum vp9_video_result result = (cue_only ? viewer_extract_located_in_cluster
+                                          : viewer_extract_located_from_cluster)(
+      source, false, cluster, window_packet, count_continues, w, &w->scan.metadata, budget);
   index->timing.count = w->scan.count;
   return (result == VP9_VIDEO_COMPLETE || w->stopped) && !w->scan.error && w->scan.count &&
          index->point_count;
@@ -1333,7 +1450,7 @@ bool vp9_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
   struct vp9_play_index index = {0};
   struct window_scan w;
   size_t budget = VIEWER_SEEK_PROBE_BYTES;
-  bool okay = window(source, 0, INT64_MIN, &index, &w, keep_going, context, &budget);
+  bool okay = window(source, 0, INT64_MIN, &index, &w, keep_going, context, &budget, false);
   if (okay) {
     *track = w.track;
     *first_pts = index.pts[0];
@@ -1342,10 +1459,33 @@ bool vp9_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
   return okay && *track;
 }
 
+bool vp9_play_validate_cue(FILE* source, uint64_t track, const struct viewer_cue* cue,
+                           vp9_play_continue keep_going, void* context) {
+  if (!source || !track || !cue || !cue->cluster || cue->time_ns < 0 ||
+      (keep_going && !keep_going(context))) return false;
+  struct vp9_play_index index = {0};
+  struct window_scan w;
+  size_t budget = VIEWER_SEEK_PROBE_BYTES;
+  // Stop at the first displayed packet reaching CueTime. Only a Wuffs
+  // key header at that ordinal qualifies, never an older point followed
+  // by a show-existing command or a container key flag alone.
+  bool okay = window(source, cue->cluster, cue->time_ns - 1, &index, &w,
+                     keep_going, context, &budget, true);
+  if (okay) {
+    uint64_t n = index.timing.count - 1;
+    const struct vp9_seek_point* p = &index.points[index.point_count - 1];
+    okay = !index.nonmonotone && w.track == track && index.pts[n] == cue->time_ns &&
+           p->picture == n && p->location.track == track;
+  }
+  window_free(&index);
+  return okay && (!keep_going || keep_going(context));
+}
+
 enum vp9_video_result vp9_play_seek_time(FILE* source, unsigned threads,
     const struct viewer_cue* cues, size_t cue_count, int64_t time_ns, uint64_t number_base,
     struct viewer_seek_info* info, vp9_play_display display, vp9_play_continue keep_going,
     void* context, const char** detail) {
+  if (info) *info = (struct viewer_seek_info){0};
   if (!cues || !cue_count || !display) {
     *detail = "Invalid VP9 seek request.";
     return VP9_VIDEO_ERROR;
@@ -1365,11 +1505,11 @@ enum vp9_video_result vp9_play_seek_time(FILE* source, unsigned threads,
   const struct vp9_seek_point* point = NULL;
   uint64_t target = 0;
   size_t budget = VIEWER_SEEK_PLAN_BYTES;
-  for (size_t back = 1; !point && back <= 9; ++back) {
+  for (size_t back = 1; !point && back <= VIEWER_SEEK_WINDOWS; ++back) {
     if (!budget || lo < back || (keep_going && !keep_going(context))) break;
     bool from_start = !cues[lo - back].cluster;
     if (!window(source, from_start ? 0 : cues[lo - back].cluster, time_ns, &index, &w,
-                keep_going, context, &budget)) {
+                keep_going, context, &budget, false)) {
       if (from_start) break;
       continue;
     }
@@ -1383,13 +1523,14 @@ enum vp9_video_result vp9_play_seek_time(FILE* source, unsigned threads,
     if (candidate->picture <= target) point = candidate;
     if (from_start) break;
   }
-  struct vp9_seek_point start = point ? *point : (struct vp9_seek_point){0};
-  window_free(&index);
-  if (info) *info = (struct viewer_seek_info){.restart_offset = start.location.offset, .proven = true};
   if (!point) {
+    window_free(&index);
     *detail = "Cannot plan a VP9 seek from the Cues.";
     return VP9_VIDEO_ERROR;
   }
+  struct vp9_seek_point start = *point;
+  window_free(&index);
+  if (info) *info = (struct viewer_seek_info){.restart_offset = start.location.offset, .proven = true};
   struct sequence* sequence = calloc(1, sizeof *sequence);
   if (!sequence) {
     *detail = "allocating decoder failed";
@@ -1583,6 +1724,7 @@ struct reverse_prepare {
   enum vp9_video_result result;
   const char* detail;
 #ifdef _WIN32
+  bool initial;
   volatile LONG cancelled;
 #endif
 };
@@ -1665,6 +1807,32 @@ static const struct reverse_checkpoint* latest_checkpoint(const struct reverse_h
   return best;
 }
 
+static const struct reverse_checkpoint* forward_checkpoint(FILE* source,
+    const struct vp9_play_index* index, struct reverse_history* history,
+    const struct vp9_seek_point* key, uint64_t through) {
+  const struct reverse_checkpoint* best = latest_checkpoint(history, key, through);
+#ifdef _WIN32
+  if (!history || !index->stamp.file || through <= key->picture || !same_file(source, &index->stamp))
+    return best;
+  struct reverse_checkpoint* preview = take_preview(index,
+      best ? best->point.picture : key->picture, through);
+  if (preview) {
+    // Move the payload into the ordinary byte budget. A repeat seek can
+    // reuse it, and an uninterrupted decode does not pin an extra snapshot.
+    while (history->count == REVERSE_CHECKPOINT_COUNT ||
+           history->bytes > REVERSE_CHECKPOINT_BYTES - preview->size)
+      discard_oldest_checkpoint(history);
+    history->checkpoints[history->count++] = preview;
+    history->bytes += preview->size;
+    return preview;
+  }
+#else
+  (void)source;
+  (void)index;
+#endif
+  return best;
+}
+
 enum vp9_video_result vp9_play_webm_remember(FILE* source, unsigned threads,
     const struct vp9_play_index* index, uint64_t first_index, struct vp9_reverse_cache** cache,
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail) {
@@ -1678,9 +1846,27 @@ enum vp9_video_result vp9_play_webm_remember(FILE* source, unsigned threads,
     return VP9_VIDEO_ERROR;
   }
   const struct vp9_seek_point* key = seek_point(index, first_index);
-  return play_forward_from(source, threads, index, key, latest_checkpoint(history, key, first_index), first_index,
-      display, keep_going, context, history, detail);
+  const struct reverse_checkpoint* best = forward_checkpoint(source, index, history, key, first_index);
+  return play_forward_from(source, threads, index, key, best,
+      first_index, display, keep_going, context, history, detail);
 }
+
+#ifdef _WIN32
+enum vp9_video_result vp9_play_webm_preview(FILE* source, unsigned threads, const struct vp9_play_index* index,
+    uint64_t first_index, vp9_play_display display, vp9_play_continue keep_going,
+    void* context, const char** detail) {
+  if (!index || !index->stamp.file || first_index >= index->timing.count || !display)
+    return vp9_play_webm_from(source, threads, index, first_index, display, keep_going, context, detail);
+  const struct vp9_seek_point* key = seek_point(index, first_index);
+  struct reverse_history delivery = {.preview = true};
+  if (first_index > key->picture && same_file(source, &index->stamp))
+    delivery.borrowed = take_preview(index, key->picture, first_index);
+  enum vp9_video_result result = play_forward_from(source, threads, index, key, delivery.borrowed,
+      first_index, display, keep_going, context, &delivery, detail);
+  if (delivery.borrowed) offer_preview(index, delivery.borrowed);
+  return result;
+}
+#endif
 
 struct reverse_seek_capture {
   struct vp9_reverse_cache* cache;
@@ -1719,7 +1905,16 @@ enum vp9_video_result vp9_play_webm_seek_for_reverse(FILE* source, unsigned thre
   (*cache)->target = first_index;
   uint64_t start = configure_reverse_batch(&(*cache)->batch, point, first_index + 1);
   struct reverse_seek_capture capture = {*cache, display, keep_going, context, false, false};
-  enum vp9_video_result result = play_forward_from(source, threads, index, point, NULL, start,
+  // Keep the immediate reverse runway, but avoid decoding the entire
+  // group just because it would fit on disk. A batch longer than the
+  // in-memory window can overlap reconstruction of its predecessor.
+  uint64_t through = start;
+  if (first_index - start > REVERSE_FRAME_LIMIT)
+    through = first_index - REVERSE_FRAME_LIMIT;
+  const struct reverse_checkpoint* best =
+      forward_checkpoint(source, index, &(*cache)->history, point, through);
+  if (best && best->point.picture > start) start = best->point.picture;
+  enum vp9_video_result result = play_forward_from(source, threads, index, point, best, start,
       capture_reverse_seek, seek_reverse_continues, &capture, &(*cache)->history, detail);
   if (!capture.ready) {
     release_reverse_batch(&(*cache)->batch);
@@ -1732,9 +1927,25 @@ enum vp9_video_result vp9_play_webm_seek_for_reverse(FILE* source, unsigned thre
 
 static const struct reverse_checkpoint* find_checkpoint(const struct reverse_history* history,
     const struct vp9_seek_point* key, uint64_t end) {
-  return end > key->picture + REVERSE_CHECKPOINT_INTERVAL ?
+  return end > key->picture && end - key->picture > REVERSE_CHECKPOINT_INTERVAL ?
       latest_checkpoint(history, key, end - REVERSE_CHECKPOINT_INTERVAL) : NULL;
 }
+
+#ifdef _WIN32
+// A direction change can arrive with several checkpoints from indexed
+// forward playback. Use a shorter first batch only when its predecessor
+// also has a restart within one interval. Subsequent batches stay full.
+static const struct reverse_checkpoint* short_reverse_start(
+    const struct reverse_history* history, const struct vp9_seek_point* key, uint64_t end) {
+  const uint64_t runway = REVERSE_CHECKPOINT_INTERVAL / 2;
+  if (!history || end <= key->picture || end - key->picture <= runway) return NULL;
+  const struct reverse_checkpoint* latest = latest_checkpoint(history, key, end - runway);
+  if (!latest || end - latest->point.picture >= REVERSE_CHECKPOINT_INTERVAL) return NULL;
+  const struct reverse_checkpoint* previous = find_checkpoint(history, key, latest->point.picture);
+  uint64_t from = previous ? previous->point.picture : key->picture;
+  return latest->point.picture - from <= REVERSE_CHECKPOINT_INTERVAL ? latest : NULL;
+}
+#endif
 
 static void prepare_reverse_batch(struct reverse_prepare* prep) {
   struct reverse_batch* batch = prep->batch;
@@ -1743,9 +1954,29 @@ static void prepare_reverse_batch(struct reverse_prepare* prep) {
   batch->cancelled = false;
   const struct vp9_seek_point* key = seek_point(prep->index, prep->end - 1);
   const struct reverse_checkpoint* checkpoint = find_checkpoint(prep->history, key, prep->end);
+  struct reverse_checkpoint* borrowed = NULL;
+#ifdef _WIN32
+  if (prep->initial) {
+    const struct reverse_checkpoint* shorter = short_reverse_start(prep->history, key, prep->end);
+    if (shorter) checkpoint = shorter;
+  }
+  // A paused seek can start late in a long GOP. While its pictures play,
+  // borrow an earlier preview checkpoint for the preceding window. Prefer
+  // two intervals so the following reconstruction has time to overlap it.
+  if (!checkpoint && prep->history && prep->index->stamp.file && prep->end > key->picture &&
+      prep->end - key->picture > 2 * REVERSE_CHECKPOINT_INTERVAL &&
+      same_file(prep->source, &prep->index->stamp)) {
+    borrowed = take_preview(prep->index, key->picture, prep->end - 2 * REVERSE_CHECKPOINT_INTERVAL);
+    if (!borrowed)
+      borrowed = take_preview(prep->index, key->picture, prep->end - REVERSE_CHECKPOINT_INTERVAL);
+    checkpoint = borrowed;
+  }
+#endif
   for (;;) {
     const struct vp9_seek_point* point = checkpoint ? &checkpoint->point : key;
-    uint64_t first = configure_reverse_batch(batch, point, prep->end);
+    // Keep the original spool policy even for a short borrowed window.
+    uint64_t first = configure_reverse_batch(batch, borrowed ? key : point, prep->end);
+    if (first < point->picture) first = point->picture;
     prep->result = play_indexed_range(prep->source, prep->threads, prep->sequence, prep->index,
         point, checkpoint, first, prep->end, capture_reverse_picture, reverse_continues, batch, &prep->detail);
     if (checkpoint && prep->detail == checkpoint_restore_error) {
@@ -1764,6 +1995,10 @@ static void prepare_reverse_batch(struct reverse_prepare* prep) {
     }
     if (batch->error) prep->detail = batch->error;
     if (batch->cancelled) prep->detail = "display stopped";
+#ifdef _WIN32
+    // Both restore and spool retries may still need the same seek point.
+    if (borrowed) offer_preview(prep->index, borrowed);
+#endif
     return;
   }
 }
@@ -1851,6 +2086,9 @@ enum vp9_video_result vp9_play_webm_reverse_cached(FILE* source, unsigned thread
     if (!ready) {
       struct reverse_prepare prep = {.source = source, .sequence = sequence, .index = index,
           .history = history, .threads = threads, .batch = batch, .end = end};
+#ifdef _WIN32
+      prep.initial = starting;
+#endif
       batch->keep_going = keep_going;
       batch->context = context;
       prepare_reverse_batch(&prep);
@@ -1868,6 +2106,11 @@ enum vp9_video_result vp9_play_webm_reverse_cached(FILE* source, unsigned thread
     const struct vp9_seek_point* next = starting && after && reverse_count(batch) <= REVERSE_FRAME_LIMIT &&
         !batch->spool.unavailable ? seek_point(index, after - 1) : NULL;
     bool preroll = next && after - next->picture > reverse_memory_frames(next);
+    if (preroll && reverse_count(batch) >= REVERSE_CHECKPOINT_INTERVAL / 2) {
+      const struct reverse_checkpoint* earlier = find_checkpoint(history, next, after);
+      if (earlier && after - earlier->point.picture <= REVERSE_CHECKPOINT_INTERVAL)
+        preroll = false;
+    }
     starting = false;
     if (preroll) {
       // A small first GOP tail leaves little overlap for a larger dependency

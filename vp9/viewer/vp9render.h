@@ -63,6 +63,13 @@ bool vp9_renderer_layout_controls(struct vp9_renderer* renderer, RECT picture, R
 bool vp9_renderer_restore_controls(struct vp9_renderer* renderer, HWND target,
                                    RECT picture, RECT strip);
 bool vp9_renderer_controls_composed(const struct vp9_renderer* renderer);
+// With a video canvas, prepare controls for the same successful Present.
+// With NULL, draw the controls independently and finish with update_controls.
+// Uses client coordinates in both cases. NULL requests the ordinary fallback.
+HDC vp9_renderer_control_canvas(struct vp9_renderer* renderer, HDC video,
+                                RECT client, RECT panel, bool fullscreen);
+HDC vp9_renderer_hint_canvas(struct vp9_renderer* renderer, HDC panel, RECT hint);
+bool vp9_renderer_update_controls(struct vp9_renderer* renderer, HWND target);
 bool vp9_renderer_is_composed(const struct vp9_renderer* renderer);
 bool vp9_renderer_ready(struct vp9_renderer* renderer);
 // Diagnostics: why the last vp9_renderer_ready() call failed (1: the copy

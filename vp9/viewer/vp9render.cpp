@@ -36,6 +36,53 @@ static void reserve_canvas(UINT* width, UINT* height, UINT old_width, UINT old_h
   }
 }
 
+// A small opaque layer. The panel and the floating card are separate so a
+// pointer move never needs a copy of the picture behind the previous card.
+struct control_layer {
+  ComPtr<IDCompositionVisual> visual;
+  ComPtr<IDCompositionVirtualSurface> surface;
+  UINT width = 0, height = 0;
+  RECT area{};
+  BYTE* previous = nullptr;
+  size_t capacity = 0;
+  control_layer() = default;
+  control_layer(const control_layer&) = delete;
+  control_layer& operator=(const control_layer&) = delete;
+  ~control_layer() { free(previous); }
+  void reset() {
+    visual.Reset();
+    surface.Reset();
+    width = height = 0;
+    area = {};
+    free(previous);
+    previous = nullptr;
+    capacity = 0;
+  }
+};
+
+// Compare the active rows only. These DIBs have spare columns and
+// Win32 may have batched the text and thumbnail writes up to GdiFlush.
+static RECT control_damage(const BYTE* old, const BYTE* pixels, UINT stride,
+                           UINT width, UINT height) {
+  const size_t row = static_cast<size_t>(width) * 4;
+  UINT top = 0, bottom = height;
+  if (old) {
+    auto equal = [&](size_t i) { return !memcmp(old + i * row, pixels + i * stride, row); };
+    while (top < bottom && equal(top)) ++top;
+    while (bottom > top && equal(bottom - 1)) --bottom;
+  }
+  return {0, static_cast<LONG>(top), static_cast<LONG>(width), static_cast<LONG>(bottom)};
+}
+
+struct control_bitmap {
+  HDC dc;
+  HGDIOBJ original;
+  HBITMAP buffer;
+  BYTE* pixels;
+  UINT width, height;
+  RECT area;
+};
+
 class flip_presenter {
  public:
   ~flip_presenter();
@@ -54,8 +101,10 @@ class flip_presenter {
   bool place(RECT box, RECT strip = {}, HWND restore = nullptr,
              const BYTE* pixels = nullptr, UINT stride = 0);
   int64_t present_qpc() const { return present_return_.QuadPart; }
-  bool has_strip() const { return strip_ != nullptr; }
-  void paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride);
+  bool has_strip() const { return strip_.visual != nullptr; }
+  bool can_update() const { return strip_device_ && !composition_lost_; }
+  bool paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride,
+                   const control_bitmap* hint = nullptr);
   HRESULT set_moving(bool moving) {
     return swap_chain_->SetMaximumFrameLatency(moving && !composed() ? 2 : 1);
   }
@@ -108,20 +157,19 @@ class flip_presenter {
   bool bind_composition(HWND window, IDXGIFactory2* factory, DXGI_SWAP_CHAIN_DESC1 descriptor,
                         RECT picture);
   void prepare_strip();
-  bool open_strip(UINT width, UINT height);
-  bool close_strip();
-  bool fit_strip(RECT area);
-  bool upload_strip(RECT area, const BYTE* pixels, UINT stride);
+  bool open_layer(control_layer& layer, UINT width, UINT height);
+  bool close_layer(control_layer& layer);
+  bool fit_layer(control_layer& layer, RECT area);
+  bool upload_layer(control_layer& layer, RECT area, const BYTE* pixels, UINT stride, bool& changed);
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDCompositionDevice> composition_;
   ComPtr<IDCompositionTarget> target_;
-  ComPtr<IDCompositionVisual> root_, visual_, strip_;
-  ComPtr<IDCompositionVirtualSurface> strip_surface_;
+  ComPtr<IDCompositionVisual> root_, visual_;
+  control_layer strip_, hint_;
   ComPtr<ID3D11Device> strip_device_;
   ComPtr<ID3D11DeviceContext> strip_context_;
-  UINT strip_width_ = 0, strip_height_ = 0;
   LARGE_INTEGER present_return_{};
   bool composition_lost_ = false;
   ComPtr<IDXGISwapChain3> swap_chain_;
@@ -170,8 +218,8 @@ bool flip_presenter::detach_window() {
   for (auto& buffer : back_buffers_) buffer.Reset();
   target_.Reset();
   root_.Reset();
-  strip_.Reset();
-  strip_surface_.Reset();
+  strip_.reset();
+  hint_.reset();
   strip_context_.Reset();
   strip_device_.Reset();
   visual_.Reset();
@@ -217,18 +265,19 @@ bool flip_presenter::place(RECT box, RECT strip, HWND restore, const BYTE* pixel
   m._31 = static_cast<float>(box.left);
   m._32 = static_cast<float>(box.top);
   if (FAILED(visual_->SetTransform(m))) return false;
-  if (restore && pixels && strip_device_ && !strip_ && !IsRectEmpty(&strip)) {
+  if (!close_layer(hint_)) return false;
+  if (restore && pixels && strip_device_ && !IsRectEmpty(&strip)) {
     // paint_strip commits this transform with the new strip, or detaches
     // a failed strip and commits the picture alone for GDI fallback.
-    paint_strip(restore, strip, pixels, stride);
+    paint_strip(restore, strip, pixels + static_cast<size_t>(strip.top) * stride, stride);
     return !composition_lost_;
   }
-  if (strip_) {
+  if (has_strip()) {
     // Drop the surface across fullscreen. A later exit must not restore
     // stale controls from an earlier seek, file, or hover state.
     bool hide = IsRectEmpty(&strip);
-    if (hide || !fit_strip(strip)) {
-      if (!close_strip()) return false;
+    if (hide || !fit_layer(strip_, strip)) {
+      if (!close_layer(strip_)) return false;
       if (!hide) strip_device_.Reset();  // Keep the video visual on failure.
     }
   }
@@ -252,7 +301,7 @@ void flip_presenter::prepare_strip() {
   }
 }
 
-bool flip_presenter::open_strip(UINT width, UINT height) {
+bool flip_presenter::open_layer(control_layer& layer, UINT width, UINT height) {
   ComPtr<IDXGIDevice> dxgi;
   ComPtr<IDCompositionDevice2> composition;
   ComPtr<IDCompositionSurfaceFactory> factory;
@@ -260,46 +309,63 @@ bool flip_presenter::open_strip(UINT width, UINT height) {
   if (FAILED(composition_.As(&composition)) || FAILED(strip_device_.As(&dxgi)) ||
       FAILED(composition->CreateSurfaceFactory(dxgi.Get(), &factory)) ||
       FAILED(factory->CreateVirtualSurface(width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                           DXGI_ALPHA_MODE_IGNORE, &strip_surface_)) ||
+                                           DXGI_ALPHA_MODE_IGNORE, &layer.surface)) ||
       FAILED(composition_->CreateVisual(&strip)) ||
       FAILED(strip->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)) ||
-      FAILED(root_->AddVisual(strip.Get(), TRUE, nullptr))) return false;
-  strip_ = strip;
-  strip_device_->GetImmediateContext(&strip_context_);
-  strip_width_ = width;
-  strip_height_ = height;
+      // With a null reference TRUE inserts *behind* all siblings. Both
+      // the floating card and the fullscreen panel overlap the video.
+      FAILED(root_->AddVisual(strip.Get(), TRUE, visual_.Get()))) return false;
+  layer.visual = strip;
+  if (!strip_context_) strip_device_->GetImmediateContext(&strip_context_);
+  layer.width = width;
+  layer.height = height;
   return true;
 }
 
-bool flip_presenter::close_strip() {
-  if (strip_ && FAILED(root_->RemoveVisual(strip_.Get()))) return false;
-  strip_.Reset();
-  strip_surface_.Reset();
-  strip_context_.Reset();
+bool flip_presenter::close_layer(control_layer& layer) {
+  if (layer.visual && FAILED(root_->RemoveVisual(layer.visual.Get()))) return false;
+  layer.reset();
   return true;
 }
 
-bool flip_presenter::fit_strip(RECT area) {
+bool flip_presenter::fit_layer(control_layer& layer, RECT area) {
   D2D_MATRIX_3X2_F m{};
-  m._11 = static_cast<float>(area.right) / strip_width_;
-  m._22 = static_cast<float>(area.bottom - area.top) / strip_height_;
+  m._11 = static_cast<float>(area.right - area.left) / layer.width;
+  m._22 = static_cast<float>(area.bottom - area.top) / layer.height;
+  m._31 = static_cast<float>(area.left);
   m._32 = static_cast<float>(area.top);
-  return SUCCEEDED(strip_->SetContent(strip_surface_.Get())) && SUCCEEDED(strip_->SetTransform(m));
+  layer.area = area;
+  return SUCCEEDED(layer.visual->SetContent(layer.surface.Get())) &&
+         SUCCEEDED(layer.visual->SetTransform(m));
 }
 
-bool flip_presenter::upload_strip(RECT area, const BYTE* pixels, UINT stride) {
-  const UINT width = area.right, height = area.bottom - area.top;
-  if (width != strip_width_ || height != strip_height_) {
-    if (FAILED(strip_surface_->Resize(width, height))) return false;
-    strip_width_ = width;
-    strip_height_ = height;
-    if (!fit_strip(area)) return false;
+bool flip_presenter::upload_layer(control_layer& layer, RECT area, const BYTE* pixels, UINT stride,
+                                  bool& changed) {
+  const UINT width = area.right - area.left, height = area.bottom - area.top;
+  if (!layer.visual && !open_layer(layer, width, height)) return false;
+  bool resize = width != layer.width || height != layer.height;
+  if (resize) {
+    if (FAILED(layer.surface->Resize(width, height))) return false;
+    layer.width = width;
+    layer.height = height;
   }
+  if (resize || !EqualRect(&layer.area, &area)) {
+    if (!fit_layer(layer, area)) return false;
+    changed = true;
+  }
+  // A static rail can survive hundreds of video pictures. Moving the
+  // same thumbnail needs a transform only. Cache loss or resize always
+  // uploads the whole layer and never depends on old atlas contents.
+  RECT dirty = control_damage(resize ? nullptr : layer.previous, pixels, stride, width, height);
+  if (IsRectEmpty(&dirty)) return true;
+  changed = true;
   // BeginDraw can return an atlas. Respect its offset and the canvas
   // pitch, and pair every successful BeginDraw with exactly one EndDraw.
   POINT origin{};
   ComPtr<IDXGISurface> surface;
-  if (FAILED(strip_surface_->BeginDraw(nullptr, IID_PPV_ARGS(&surface), &origin))) return false;
+  if (FAILED(layer.surface->BeginDraw(&dirty, IID_PPV_ARGS(&surface), &origin))) return false;
+  const UINT rows = dirty.bottom - dirty.top;
+  pixels += static_cast<size_t>(dirty.top) * stride;
   ComPtr<ID3D11Texture2D> texture;
   bool ok = SUCCEEDED(surface.As(&texture)) && origin.x >= 0 && origin.y >= 0;
   if (ok) {
@@ -307,26 +373,43 @@ bool flip_presenter::upload_strip(RECT area, const BYTE* pixels, UINT stride) {
     texture->GetDesc(&desc);
     ok = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) &&
          desc.Usage == D3D11_USAGE_DEFAULT && desc.SampleDesc.Count == 1 &&
-         desc.Width >= width && desc.Height >= height &&
+         desc.Width >= width && desc.Height >= rows &&
          static_cast<UINT>(origin.x) <= desc.Width - width &&
-         static_cast<UINT>(origin.y) <= desc.Height - height;
+         static_cast<UINT>(origin.y) <= desc.Height - rows;
   }
   if (ok) {
     UINT x = origin.x, y = origin.y;
-    D3D11_BOX dst{x, y, 0, x + width, y + height, 1};
-    strip_context_->UpdateSubresource(texture.Get(), 0, &dst,
-                                    pixels + static_cast<size_t>(area.top) * stride, stride, 0);
+    D3D11_BOX dst{x, y, 0, x + width, y + rows, 1};
+    strip_context_->UpdateSubresource(texture.Get(), 0, &dst, pixels, stride, 0);
   }
   texture.Reset();
   surface.Reset();
-  return SUCCEEDED(strip_surface_->EndDraw()) && ok &&
-         SUCCEEDED(strip_device_->GetDeviceRemovedReason()) && SUCCEEDED(composition_->Commit());
+  if (FAILED(layer.surface->EndDraw()) || !ok) return false;
+  const size_t row = static_cast<size_t>(width) * 4;
+  const size_t size = row * height;
+  if (size > layer.capacity) {
+    const size_t cap = (size + 65535) & ~size_t{65535};
+    free(layer.previous);
+    layer.previous = cap <= 4 * 1024 * 1024 ? static_cast<BYTE*>(malloc(cap)) : nullptr;
+    layer.capacity = layer.previous ? cap : 0;
+  }
+  if (layer.previous) {
+    BYTE* p = layer.previous + static_cast<size_t>(dirty.top) * row;
+    for (size_t y = 0; y < rows; ++y) memcpy(p + y * row, pixels + y * stride, row);
+  }
+  return true;
 }
 
-void flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride) {
-  if (!strip_device_ || IsRectEmpty(&strip)) return;
-  bool ready = has_strip();
-  if (!ready && open_strip(strip.right, strip.bottom - strip.top)) {
+bool flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride,
+                                 const control_bitmap* hint) {
+  if (!can_update()) return false;
+  bool ready = true;
+  bool changed = !hint;  // A restore must also commit the video transform.
+  if (IsRectEmpty(&strip)) {
+    if (!has_strip() && !hint_.visual) return true;
+    changed = true;
+    ready = close_layer(strip_);
+  } else if (!has_strip()) {
     // Erase any prior GDI controls even under the current picture. A later
     // maximize can expose that backing before the WM_SIZE repaint arrives.
     RECT client{};
@@ -336,16 +419,28 @@ void flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UI
               FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
       GdiFlush();
       ReleaseDC(target, dc);
-    }
-    ready = ready && fit_strip(strip);
+    } else ready = false;
   }
-  if (ready && upload_strip(strip, pixels, stride)) return;
-  // The video flip already succeeded. Preserve its ID and generation.
+  if (ready && !IsRectEmpty(&strip)) ready = upload_layer(strip_, strip, pixels, stride, changed);
+  if (ready) {
+    if (hint && !IsRectEmpty(&hint->area)) {
+      ready = upload_layer(hint_, hint->area, hint->pixels, hint->width * 4, changed);
+    } else if (hint_.visual) {
+      ready = close_layer(hint_);
+      changed = true;
+    }
+  }
+  if (ready && !changed) return true;
+  if (ready && SUCCEEDED(strip_device_->GetDeviceRemovedReason()) &&
+      SUCCEEDED(composition_->Commit())) return true;
+  // Preserve the ID and generation of any successful video flip.
   // Restore GDI controls, or let the next layout or blocked-latency
   // check recover the tree if the visual cannot be detached.
-  if (!close_strip() || FAILED(composition_->Commit())) composition_lost_ = true;
+  if (!close_layer(hint_) || !close_layer(strip_) || FAILED(composition_->Commit()))
+    composition_lost_ = true;
   strip_device_.Reset();
   InvalidateRect(target, nullptr, FALSE);
+  return false;
 }
 
 bool flip_presenter::bind_composition(HWND window, IDXGIFactory2* factory,
@@ -869,7 +964,55 @@ struct vp9_renderer {
   uint32_t* pq;
   size_t pq_capacity;
   bool hdr_pending, hdr_frame, clean_picture;
+  control_bitmap overlay, hint;
+  HDC panel_dc;
+  bool controls_live, controls_baked;
 };
+
+static void release_control_bitmap(control_bitmap& b) {
+  if (b.original) SelectObject(b.dc, b.original);
+  if (b.buffer) DeleteObject(b.buffer);
+  if (b.dc) DeleteDC(b.dc);
+  b = {};
+}
+
+// Keep client coordinates even when the backing DIB holds only a small
+// rectangle. Horizontal movement normally changes the origin alone.
+static HDC control_canvas(control_bitmap& b, HDC source, RECT box) {
+  if (box.left < 0 || box.top < 0 || IsRectEmpty(&box)) return nullptr;
+  const UINT width = box.right - box.left, height = box.bottom - box.top;
+  if (width > 32768 || height > 2048) return nullptr;
+  if (!b.dc) b.dc = CreateCompatibleDC(source);
+  if (!b.dc) return nullptr;
+  if (width > b.width || height > b.height) {
+    UINT w = (width + 63) & ~63U;
+    UINT h = (height + 15) & ~15U;
+    if (static_cast<uint64_t>(w) * h > 8 * 1024 * 1024) return nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = static_cast<LONG>(w);
+    info.bmiHeader.biHeight = -static_cast<LONG>(h);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP buffer = CreateDIBSection(source, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!buffer) return nullptr;
+    HGDIOBJ old = SelectObject(b.dc, buffer);
+    if (!old || old == HGDI_ERROR) {
+      DeleteObject(buffer);
+      return nullptr;
+    }
+    if (b.buffer) DeleteObject(b.buffer);
+    else b.original = old;
+    b.buffer = buffer;
+    b.pixels = static_cast<BYTE*>(bits);
+    b.width = w;
+    b.height = h;
+  }
+  if (!SetViewportOrgEx(b.dc, -box.left, -box.top, nullptr)) return nullptr;
+  b.area = box;
+  return b.dc;
+}
 
 static constexpr uint64_t device_retry_delay_ms = 1000;
 
@@ -978,6 +1121,8 @@ void vp9_renderer_destroy(struct vp9_renderer* renderer) {
   if (renderer->memory) {
     DeleteDC(renderer->memory);
   }
+  release_control_bitmap(renderer->overlay);
+  release_control_bitmap(renderer->hint);
   free(renderer->pq);
   release_scaler(&renderer->scaler);
   release_flip(renderer);
@@ -1048,6 +1193,55 @@ bool vp9_renderer_controls_composed(const struct vp9_renderer* r) {
   return vp9_renderer_is_composed(r) && r->flip->has_strip() && !IsRectEmpty(&r->strip);
 }
 
+// Only an already presented, clean picture may receive independent updates.
+// In particular, never drag a second tip over one baked into the first frame
+// while the device started up. No swap-chain calls or decoder work here.
+HDC vp9_renderer_control_canvas(vp9_renderer* r, HDC video, RECT client, RECT panel,
+                                bool fullscreen) {
+  if (!r || (video && video != r->memory)) return nullptr;
+  if (video) r->controls_baked = true;
+  if ((!video && !r->controls_live) || !vp9_renderer_is_composed(r) || !r->flip->can_update() ||
+      r->uncapped || r->force_gdi || r->hdr_frame || !r->memory || !r->pixels ||
+      client.left || client.top || client.right != r->width || client.bottom != r->height ||
+      fullscreen != !!IsRectEmpty(&r->strip) || (!fullscreen && !EqualRect(&panel, &r->strip)))
+    return nullptr;
+  r->overlay.area = r->hint.area = {};
+  HDC dc = r->memory;
+  if (fullscreen && !IsRectEmpty(&panel)) {
+    if (panel.top < 0 || panel.left || panel.right != client.right || panel.bottom != client.bottom)
+      return nullptr;
+    dc = control_canvas(r->overlay, r->memory, panel);
+    if (!dc) return nullptr;
+  }
+  r->panel_dc = dc;
+  r->controls_baked = false;
+  return dc;
+}
+
+HDC vp9_renderer_hint_canvas(vp9_renderer* r, HDC panel, RECT hint) {
+  if (!r || panel != r->panel_dc || r->controls_baked) return nullptr;
+  if (hint.right > r->width || hint.bottom > r->height) return nullptr;
+  HDC dc = control_canvas(r->hint, panel, hint);
+  if (!dc) r->controls_baked = true;
+  return dc;
+}
+
+static bool submit_controls(vp9_renderer* r, HWND target) {
+  if (!IsRectEmpty(&r->overlay.area))
+    return r->flip->paint_strip(target, r->overlay.area, r->overlay.pixels, r->overlay.width * 4,
+                                &r->hint);
+  UINT pitch = r->canvas_width * 4;
+  const BYTE* panel = IsRectEmpty(&r->strip) ? nullptr :
+      r->pixels + static_cast<size_t>(r->strip.top) * pitch;
+  return r->flip->paint_strip(target, r->strip, panel, pitch, &r->hint);
+}
+
+bool vp9_renderer_update_controls(vp9_renderer* r, HWND target) {
+  if (!r || !r->controls_live || !r->panel_dc || r->controls_baked ||
+      !vp9_renderer_is_composed(r) || !GdiFlush()) return false;
+  return submit_controls(r, target);
+}
+
 bool vp9_renderer_layout_controls(struct vp9_renderer* r, RECT picture, RECT strip) {
   return vp9_renderer_restore_controls(r, nullptr, picture, strip);
 }
@@ -1056,6 +1250,7 @@ bool vp9_renderer_restore_controls(struct vp9_renderer* r, HWND target, RECT pic
   if (!r || r->force_gdi || r->uncapped || picture.left < 0 || picture.top < 0 ||
       IsRectEmpty(&picture)) return false;
   bool changed = !EqualRect(&r->picture, &picture) || !EqualRect(&r->strip, &strip);
+  if (changed) r->controls_live = false;
   r->picture = picture;
   r->strip = strip;
   if (!vp9_renderer_is_composed(r)) return false;
@@ -1101,6 +1296,9 @@ bool vp9_renderer_statistics(struct vp9_renderer* renderer, vp9_present_statisti
 HDC vp9_renderer_begin(struct vp9_renderer* renderer, HDC window,
                        int width, int height) {
   if (!renderer || !window || width <= 0 || height <= 0) return nullptr;
+  renderer->overlay.area = renderer->hint.area = {};
+  renderer->panel_dc = nullptr;
+  renderer->controls_baked = false;
   renderer->hdr_pending = renderer->hdr_frame = renderer->clean_picture = false;
   const auto draw_direct = [renderer]() -> HDC {
     if (renderer->flip || vp9_renderer_retry_due(renderer)) stop_flip(renderer, false);
@@ -1607,8 +1805,8 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
       if (hr == S_OK) {
         // Do not advance the seek rail or status for a busy or occluded
         // picture. Keep the CPU controls within the same measured paint.
-        if (composed)
-          renderer->flip->paint_strip(target, strip, renderer->pixels, stride * 4);
+        renderer->controls_live = composed && submit_controls(renderer, target) &&
+                                  !renderer->controls_baked;
         if (composed && (width != static_cast<UINT>(renderer->width) ||
                          height != static_cast<UINT>(renderer->height))) {
           // Keep the remaining matte, hints extending beyond the picture
@@ -1635,6 +1833,15 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
       if (hdr) return VP9_RENDER_BUSY;
       dirty = {0, 0, renderer->width, renderer->height};
     }
+  }
+  // A device can disappear between drawing and Present. Restore detached
+  // controls to the CPU canvas before the fallback copies that canvas.
+  const control_bitmap* layers[] = {&renderer->overlay, &renderer->hint};
+  for (const control_bitmap* b : layers) {
+    RECT a = b->area;
+    if (!IsRectEmpty(&a))
+      BitBlt(renderer->memory, a.left, a.top, a.right - a.left, a.bottom - a.top,
+             b->dc, a.left, a.top, SRCCOPY);
   }
   BitBlt(window, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
          renderer->memory, dirty.left, dirty.top, SRCCOPY);

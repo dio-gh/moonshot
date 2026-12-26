@@ -206,6 +206,7 @@ typedef struct {
   host_lock lock;
   host_cond cond;
   bool quit, posted, done;
+  bool low_priority;
   const picture_job* job;
   unsigned first, end;  // Slice indices [first, end) of the job.
   wuffs_base__slice_u8 arena, motion;
@@ -266,6 +267,7 @@ struct h264_host {
   unsigned max_bit_depth;  // h264_host_set_max_bit_depth.
   bool allow_444;  // h264_host_set_allow_444.
   bool allow_422;  // h264_host_set_allow_422.
+  bool low_priority;
   // The x264 build named by the stream's SEI version string, or 0. It stays
   // across resets: x264 writes it once, before the first picture.
   unsigned x264_build;
@@ -336,7 +338,8 @@ struct h264_host {
   int32_t cur_field_poc;
   int pending;
   bool pending_ref;
-  bool workers_ready, workers_failed;
+  unsigned workers_ready;  // Pool entries initialized by the parsing thread.
+  bool workers_failed;
 
   // Output queue in output order.
   int queue[SLOTS_MAX];
@@ -1421,6 +1424,16 @@ static const char* replay_parameter_sets(worker* w) {
 static void refresh_progress(h264_host* h, wuffs_h264__decoder* d, uint64_t refs);
 static void apply_slice(wuffs_h264__decoder* d, const picture_job* j, const slice_job* s);
 
+// Windows starts child threads at normal priority. Keep helpers for a
+// low-priority preview at the caller's level before taking any work.
+static void helper_priority(bool low) {
+#ifdef _WIN32
+  if (low) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#else
+  (void)low;
+#endif
+}
+
 #ifdef _WIN32
 static DWORD WINAPI deblocker_main(LPVOID argument)
 #else
@@ -1430,6 +1443,7 @@ static void* deblocker_main(void* argument)
   worker* w = argument;
   deblocker* db = w->db;
   h264_host* h = w->host;
+  helper_priority(h->low_priority);
   LOCK(&db->lock);
   for (;;) {
     bool ready = false;
@@ -1635,6 +1649,7 @@ static void* reconstructor_main(void* argument)
 {
   worker* w = argument;
   reconstructor* rc = w->rc;
+  helper_priority(w->host->low_priority);
   LOCK(&rc->lock);
   for (;;) {
     while (!rc->quit && !(rc->active && rc->built < rc->parsed)) COND_WAIT(&rc->cond, &rc->lock);
@@ -1721,6 +1736,7 @@ static void* slicer_main(void* argument)
 #endif
 {
   slicer* g = argument;
+  helper_priority(g->low_priority);
   LOCK(&g->lock);
   for (;;) {
     while (!g->quit && !g->posted) COND_WAIT(&g->cond, &g->lock);
@@ -2188,6 +2204,14 @@ static const char* run_job(worker* w, picture_job* j) {
   return error;
 }
 
+// Called with the host lock held. The parser can add workers up to this
+// limit and the workers observe the same limit when taking jobs.
+static unsigned worker_limit(const h264_host* h) {
+  if (h->split_last <= 1) return h->nworkers;
+  unsigned n = h->split_workers ? h->split_workers : h->threads / h->split_last;
+  return n > h->nworkers ? h->nworkers : n ? n : 1;
+}
+
 static void finish_job(h264_host* h, picture_job* j, const char* error) {
   int64_t now = host_now_ns();
   LOCK(&h->lock);
@@ -2215,16 +2239,12 @@ static void* worker_main(void* argument)
 {
   worker* w = argument;
   h264_host* h = w->host;
+  helper_priority(h->low_priority);
   for (;;) {
     LOCK(&h->lock);
     picture_job* j = NULL;
     while (!h->quit) {
-      unsigned limit = h->nworkers;
-      if (h->split_last > 1) {
-        limit = h->split_workers ? h->split_workers : h->threads / h->split_last;
-        if (limit < 1) limit = 1;
-      }
-      if (h->running < limit) {
+      if (h->running < worker_limit(h)) {
         for (unsigned i = 0; i < JOBS_MAX; ++i) {
           if (h->jobs[i].state == JOB_QUEUED && h->jobs[i].sequence == h->next_run) {
             j = &h->jobs[i];
@@ -2291,7 +2311,7 @@ static int allocate_slot(h264_host* h) {
   return s;
 }
 
-static bool start_workers(h264_host* h);
+static bool start_workers(h264_host* h, bool mbaff);
 
 static const char* start_picture(h264_host* h, unsigned nal_type, unsigned nal_ref_idc) {
   wuffs_h264__decoder* d = h->dec;
@@ -2322,12 +2342,11 @@ static const char* start_picture(h264_host* h, unsigned nal_type, unsigned nal_r
   }
   // An IDR or exact recovery-point check stops before its first coded
   // picture. Only a host doing reconstruction needs the worker pool.
-  if (!h->workers_ready) {
-    if (h->workers_failed || !start_workers(h)) {
-      h->workers_failed = true;
-      return "Cannot start H.264 decoder workers.";
-    }
-    h->workers_ready = true;
+  bool mbaff = h->groups > 1 && h->nworkers > 1 && wuffs_h264__decoder__slice_mbaff(d);
+  bool grow_pool = h->workers_ready < h->nworkers || (mbaff && !h->nslicers);
+  if (h->workers_failed || (grow_pool && !start_workers(h, mbaff))) {
+    h->workers_failed = true;
+    return "Cannot start H.264 decoder workers.";
   }
   if (idr || recovery) {
     if (!wuffs_h264__decoder__slice_no_output_of_prior_pics(d)) {
@@ -2689,6 +2708,10 @@ void h264_host_set_allow_422(h264_host* h, bool allow) {
 h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
   h264_host* h = calloc(1, sizeof(*h));
   if (!h) return NULL;
+#ifdef _WIN32
+  // THREAD_MODE_BACKGROUND_BEGIN can lower a preview thread below LOWEST.
+  h->low_priority = GetThreadPriority(GetCurrentThread()) <= THREAD_PRIORITY_LOWEST;
+#endif
   if (threads < 1) threads = 1;
   if (threads > THREADS_MAX) threads = THREADS_MAX;
   h->threads = threads;
@@ -2728,7 +2751,9 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
 #endif
   // While pictures are split, about "threads" threads stay busy.
   h->split_workers = 0;
-  h->split_last = 1;
+  // Start with just the workers a split picture can use. If Wuffs does
+  // not split (e.g. high bit depth), the next submissions grow the pool.
+  h->split_last = h->rsplit ? 3 : h->split ? 2 : 1;
 #ifdef H264_HOST_TUNING
   {
     const char* e = getenv("H264_HOST_SPLIT_WORKERS");
@@ -2750,9 +2775,16 @@ h264_host* h264_host_create(unsigned threads, unsigned extra_outputs) {
   return h;
 }
 
-static bool start_workers(h264_host* h) {
+static bool start_workers(h264_host* h, bool mbaff) {
+  LOCK(&h->lock);
+  unsigned limit = worker_limit(h);
+  UNLOCK(&h->lock);
+  // The test profiler samples a fixed array of thread handles.
+  PROF(limit = h->nworkers;)
+  if (limit < h->workers_ready) limit = h->workers_ready;
+  if (limit == h->workers_ready && (!mbaff || h->nslicers)) return true;
   size_t bytes = sizeof__wuffs_h264__decoder();
-  for (unsigned i = 0; i < h->nworkers; ++i) {
+  for (unsigned i = h->workers_ready; i < limit; ++i) {
     worker* w = &h->workers[i];
     w->host = h;
     w->dec = calloc(1, bytes);
@@ -2816,8 +2848,9 @@ static bool start_workers(h264_host* h) {
       }
     }
   }
-  // Enough slicers for the split MBAFF pictures that run at once.
-  if (h->groups > 1 && h->nworkers > 1) {
+  // Only an MBAFF picture uses the extra slicers. Publish each one
+  // under the same lock post_slice_groups uses to take it.
+  if (mbaff && !h->nslicers) {
     unsigned count = (h->groups - 1) * (h->threads / (h->groups + 1) ? h->threads / (h->groups + 1) : 1);
     if (count > SLICERS_MAX) count = SLICERS_MAX;
     for (unsigned g = 0; g < count; ++g) {
@@ -2825,12 +2858,14 @@ static bool start_workers(h264_host* h) {
       if (!s) {
         return false;
       }
-      h->slicers[h->nslicers++] = s;
+      s->low_priority = h->low_priority;
       LOCK_INIT(&s->lock);
       COND_INIT(&s->cond);
       s->dec = calloc(1, bytes);
       if (!s->dec ||
           wuffs_h264__decoder__initialize(s->dec, bytes, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
+        free(s->dec);
+        free(s);
         return false;
       }
 #ifdef _WIN32
@@ -2840,11 +2875,17 @@ static bool start_workers(h264_host* h) {
       s->started = pthread_create(&s->thread, NULL, slicer_main, s) == 0;
 #endif
       if (!s->started) {
+        free(s->dec);
+        free(s);
         return false;
       }
+      LOCK(&h->lock);
+      h->slicers[h->nslicers++] = s;
+      UNLOCK(&h->lock);
     }
   }
-  PROF(prof_create(h);)
+  PROF(if (!h->workers_ready) prof_create(h);)
+  h->workers_ready = limit;
   return true;
 }
 
@@ -3032,6 +3073,9 @@ const char* h264_marking_scan_nal(h264_marking_scan* m, const uint8_t* nal, size
 
 uint32_t h264_host_unit_recovery(const h264_host* h) { return h->unit_recovery; }
 char h264_host_unit_type(const h264_host* h) { return h->unit_type; }
+bool h264_host_unit_closed_idr(const h264_host* h) {
+  return !h->unit_open && h->unit_type == 'K' && h->cur == NO_SLOT && h->pending == NO_SLOT;
+}
 
 int h264_host_strict_state(const h264_host* h) {
   if (h->strict_unsafe) return H264_STRICT_UNSAFE;

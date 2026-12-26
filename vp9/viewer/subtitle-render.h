@@ -38,6 +38,7 @@ extern "C" {
 #endif
 
 struct sub_track;
+struct sub_event;
 struct sub_renderer;
 
 // Starts the worker thread (which starts GDI+ for the renderer's lifetime).
@@ -48,6 +49,14 @@ void sub_renderer_destroy(struct sub_renderer* r);
 // Drop every cached raster and queued job (track switched or freed). Does
 // not wait for the worker.
 void sub_renderer_reset(struct sub_renderer* r);
+// Optional paint-thread hint at seek acceptance. Hold the track lock as
+// for draw. Queues a small batch using the last painted layout.
+// Never waits for the worker or changes which events the paint displays.
+// False only if the renderer lock was busy. True does not promise a raster.
+bool sub_renderer_prepare_seek(struct sub_renderer* r, const struct sub_track* track,
+                               int64_t t_ns);
+void sub_renderer_prepare_draft(struct sub_renderer* r, const struct sub_track* track,
+                                const struct sub_event* event);
 // Draw the events of `track` active at t_ns (start <= t < end) over canvas;
 // video_box is the video rectangle in canvas pixels. Returns the number of
 // events drawn. track may be NULL (draws nothing and drops the caches).
@@ -59,9 +68,10 @@ int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT video_box,
 // For anamorphic video, supply the decoded picture dimensions before
 // display-aspect correction. Zeroes mean square pixels, as above. Native
 // ASS/SSA uses this aspect only when the script omits LayoutRes.
+// Reverse changes only which inactive events the worker prepares next.
 int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT video_box,
                             const struct sub_track* track, int64_t t_ns,
-                            uint32_t storage_w, uint32_t storage_h);
+                            uint32_t storage_w, uint32_t storage_h, int reverse);
 // Block until the worker has rendered every job the last draw queued (and
 // processed queued fonts). For tests and diagnostics.
 void sub_renderer_flush(struct sub_renderer* r);
@@ -74,6 +84,7 @@ void sub_renderer_set_notify(struct sub_renderer* r, HWND window);
 // Statistics of the last draw call, for tests and diagnostics.
 struct sub_renderer_stats {
   uint32_t active;          // events active at t (capped)
+  uint32_t active_total;    // matches before the per-paint limit
   uint32_t drawn;           // events composited
   uint32_t rendered;        // rasters the worker finished since the previous draw
   uint32_t pending;         // active events without a raster for this box (not ready)

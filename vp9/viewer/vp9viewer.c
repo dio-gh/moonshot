@@ -10,6 +10,9 @@
 
 #include "vp9window.h"
 #include "video-play.h"
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+#include "mkv-audio.h"
+#endif
 #include "wuffs-sha256.c"
 
 #include "picture-costs.h"
@@ -473,12 +476,25 @@ static int usage(FILE* output, int status) {
         L"G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         L"A cycles audio tracks. S cycles subtitles.\n"
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
-        L"Command-line options: --threads N, --ahead 2..12, --probe N, --count, --diagnose, --trace FILE, --match-refresh, --ordered-chapters, --no-ordered-chapters, --gdi, --uncapped.",
+#ifdef WUFFS_VIEWER_AVC
+        L"--strict-seek verifies Matroska Cluster boundaries before jumping.\n"
+#endif
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+        L"--exact-aac-seek uses full Matroska AAC history. Default local restarts can change samples and timing.\n"
+#endif
+        L"Other options: --threads N, --ahead 2..12, --probe N, --count, --diagnose, --trace FILE, --match-refresh, --ordered-chapters, --no-ordered-chapters, --gdi, --uncapped.",
         status ? L"Unrecognized or incomplete Moonshot arguments" : L"Moonshot",
         MB_OK | (status ? MB_ICONERROR : MB_ICONINFORMATION));
     return status;
   }
-  fputs("Usage: Moonshot [--threads 1..64] [--ahead 2..12] [--match-refresh | --uncapped] [--ordered-chapters | --no-ordered-chapters] [--probe FRAME_COUNT | --count] [INPUT]\n"
+  fputs("Usage: Moonshot [--threads 1..64] [--ahead 2..12] [--match-refresh | --uncapped] [--ordered-chapters | --no-ordered-chapters] "
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+        "[--local-aac-seek | --exact-aac-seek] "
+#endif
+#ifdef WUFFS_VIEWER_AVC
+        "[--strict-seek] "
+#endif
+        "[--probe FRAME_COUNT | --count] [INPUT]\n"
         "Press O to open a video or audio file, or drop one onto the window.\n"
         "Space pauses or resumes. Tap , or . to step while paused, or hold to play.\n"
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
@@ -491,6 +507,12 @@ static int usage(FILE* output, int status) {
         "Matroska playback automatically checks for an indexed default ordered edition.\n"
         "--ordered-chapters requires a complete chapter scan and refuses invalid or unavailable links.\n"
         "--no-ordered-chapters plays the original file alone.\n"
+#ifdef WUFFS_VIEWER_AVC
+        "--strict-seek verifies Matroska Cluster boundaries before jumping.\n"
+#endif
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+        "--exact-aac-seek uses full Matroska AAC history. Default local restarts can change samples and timing.\n"
+#endif
         "--gdi uses the compatibility renderer.\n"
         "--uncapped benchmarks video without media pacing or audio.\n"
         "--test-index-delay MS holds the frame index back (tests of seeking before it).\n"
@@ -901,6 +923,9 @@ int wmain(int argc, wchar_t** argv) {
   bool force_gdi = false;
   enum vp9_chapter_mode ordered_chapters = CHAPTERS_AUTO;
   bool uncapped = false;
+  bool local_aac_seek = false;
+  bool exact_aac_seek = false;
+  bool strict_seek = false;
   const wchar_t* trace_path = NULL;
   const wchar_t* path = NULL;
   for (int i = 1; i < argc; ++i) {
@@ -926,6 +951,16 @@ int wmain(int argc, wchar_t** argv) {
       diagnose = true;
     } else if (!match_refresh && !wcscmp(argv[i], L"--match-refresh")) {
       match_refresh = true;
+#ifdef WUFFS_VIEWER_AVC
+    } else if (!strict_seek && !wcscmp(argv[i], L"--strict-seek")) {
+      strict_seek = true;
+#endif
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+    } else if (!exact_aac_seek && !local_aac_seek && !wcscmp(argv[i], L"--local-aac-seek")) {
+      local_aac_seek = true;
+    } else if (!exact_aac_seek && !local_aac_seek && !wcscmp(argv[i], L"--exact-aac-seek")) {
+      exact_aac_seek = true;
+#endif
 #ifdef WUFFS_VIEWER_AV1
     } else if (ordered_chapters == CHAPTERS_AUTO && !wcscmp(argv[i], L"--ordered-chapters")) {
       ordered_chapters = CHAPTERS_STRICT;
@@ -948,7 +983,8 @@ int wmain(int argc, wchar_t** argv) {
       return usage(stderr, 2);
     }
   }
-  if ((ahead && (uncapped || probe || count)) || (uncapped && match_refresh) || (probe && count) || ((probe || count) &&
+  if (((local_aac_seek || exact_aac_seek || strict_seek) && (uncapped || probe || count)) ||
+      (ahead && (uncapped || probe || count)) || (uncapped && match_refresh) || (probe && count) || ((probe || count) &&
         (!path || diagnose || trace_path || match_refresh || force_gdi || uncapped || ordered_chapters != CHAPTERS_AUTO))) {
     return usage(stderr, 2);
   }
@@ -975,6 +1011,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     return printf("%" PRIu64 "\n", presentations) < 0 || fflush(stdout) != 0;
   }
+#ifdef WUFFS_VIEWER_MKV_AUDIO
+  // Interactive Matroska playback can restart eligible AAC-LC near the
+  // requested time. Keep probes and non-player callers exact by default.
+  mkv_audio_set_local_aac_seek(!probe && !uncapped && !exact_aac_seek);
+#endif
+#ifdef WUFFS_VIEWER_AVC
+  video_seek_set_strict(strict_seek);
+#endif
   return probe ? run_probe(path, threads, probe) :
       vp9_show_window(path, threads, diagnose, trace_path, match_refresh, force_gdi, uncapped, ahead, ordered_chapters);
 }

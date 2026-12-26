@@ -45,6 +45,11 @@ struct matroska_cluster_walk* matroska_cluster_walk_begin(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
 void matroska_cluster_walk_step(struct matroska_cluster_walk* walk, uint64_t through);
+// Advance the same walk past the watermark of another reader. Unlike
+// the lifetime callback, yielding at a header leaves the walk resumable.
+// Returns true only at EOF or permanent refusal. Finish still owns cleanup.
+bool matroska_cluster_walk_ahead(struct matroska_cluster_walk* walk,
+    bool (*keep_going)(void*), void* context);
 struct matroska_cluster_map* matroska_cluster_walk_finish(struct matroska_cluster_walk* walk);
 
 #endif

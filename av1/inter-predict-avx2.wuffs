@@ -1,6 +1,6 @@
 // Interior stripes of sixteen columns or a pair of them. The caller has
 // checked the entire tap window, including inactive taps. Byte predictors
-// with zero horizontal phase or paired four- or six-tap stripes come first.
+// with a zero phase or paired four- or six-tap stripes come first.
 // The remaining paths center Q4 intermediates at the sample midpoint.
 pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_stride: base.u32,
         dst: slice base.u8, dst_stride: base.u32, columns: base.u32[..= 128],
@@ -52,6 +52,7 @@ pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_strid
     var col : base.u32[..= 128]
     var limit : base.u32[..= 135]
     var two : base.bool
+    var skip : base.u32[..= 1]
     var even : base.x86_m256i
     var odd : base.x86_m256i
     var s0 : base.x86_m256i
@@ -199,7 +200,7 @@ pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_strid
     // in [-1785, 5865]. Even the extreme vertical sums fit i32 and
     // adding the compound bias before the shift still packs to i16.
     if bytes and ((args.columns & 31) == 0) and (args.phase_x <> 0) and
-            (args.kernel_x <> 2) and ((args.phase_y == 0) or (args.kernel_y <> 2)) {
+            ((args.phase_y == 0) or ((args.kernel_x <> 2) and (args.kernel_y <> 2))) {
         // The middle four taps alone suffice for smooth phases 2..6
         // and 10..14, plus all bilinear and small-block filters. Four
         // rows instead of six also reduce vector register pressure.
@@ -315,12 +316,20 @@ pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_strid
             }
             return true
         }
+        // The middle six taps suffice unless the horizontal kernel
+        // is sharp. Offset both the coefficients and source together.
+        skip = 1
+        if args.kernel_x == 2 {
+            skip = 0
+            wx3 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
+                    kernel: args.kernel_x, phase: args.phase_x, tap: 6))
+        }
         wx0 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
-                kernel: args.kernel_x, phase: args.phase_x, tap: 1))
+                kernel: args.kernel_x, phase: args.phase_x, tap: skip))
         wx1 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
-                kernel: args.kernel_x, phase: args.phase_x, tap: 3))
+                kernel: args.kernel_x, phase: args.phase_x, tap: skip + 2))
         wx2 = util.make_m256i_repeat_u32(a: this.filter_half_pair(
-                kernel: args.kernel_x, phase: args.phase_x, tap: 5))
+                kernel: args.kernel_x, phase: args.phase_x, tap: skip + 4))
         if args.phase_y == 0 {
             // Collapse two rounds. floor((floor((S + 2) / 4) + 8) / 16)
             // equals floor((S + 34) / 64), even for negative S.
@@ -329,7 +338,7 @@ pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_strid
                 horizontal_round = util.make_m256i_repeat_u16(a: 24578)
             }
             while (col <= 96) and (col < args.columns) {
-                off = col as base.u64
+                off = (col + skip) as base.u64
                 row = 0
                 out = col as base.u64
                 if compound {
@@ -342,17 +351,26 @@ pri func inter_predictor.convolve_wide_x86_avx2!(src: roslice base.u8, src_strid
                     }
                     src = args.src[off ..]
                     off ~mod+= args.src_stride as base.u64
-                    if src.length() < 38 {
+                    if src.length() < 37 {
                         return false
                     }
+                    a = util.make_m256i_slice256(a: src[0 .. 32])._mm256_maddubs_epi16(b: wx0)
+                    b = util.make_m256i_slice256(a: src[2 .. 34])._mm256_maddubs_epi16(b: wx1)
+                    c = util.make_m256i_slice256(a: src[4 .. 36])._mm256_maddubs_epi16(b: wx2)
+                    even = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
                     a = util.make_m256i_slice256(a: src[1 .. 33])._mm256_maddubs_epi16(b: wx0)
                     b = util.make_m256i_slice256(a: src[3 .. 35])._mm256_maddubs_epi16(b: wx1)
                     c = util.make_m256i_slice256(a: src[5 .. 37])._mm256_maddubs_epi16(b: wx2)
-                    even = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
-                    a = util.make_m256i_slice256(a: src[2 .. 34])._mm256_maddubs_epi16(b: wx0)
-                    b = util.make_m256i_slice256(a: src[4 .. 36])._mm256_maddubs_epi16(b: wx1)
-                    c = util.make_m256i_slice256(a: src[6 .. 38])._mm256_maddubs_epi16(b: wx2)
                     odd = a._mm256_add_epi16(b: b)._mm256_add_epi16(b: c._mm256_add_epi16(b: horizontal_round))
+                    if skip == 0 {
+                        if src.length() < 39 {
+                            return false
+                        }
+                        a = util.make_m256i_slice256(a: src[6 .. 38])._mm256_maddubs_epi16(b: wx3)
+                        b = util.make_m256i_slice256(a: src[7 .. 39])._mm256_maddubs_epi16(b: wx3)
+                        even = even._mm256_add_epi16(b: a)
+                        odd = odd._mm256_add_epi16(b: b)
+                    }
                     if compound {
                         even = even._mm256_srli_epi16(imm8: 2)
                         odd = odd._mm256_srli_epi16(imm8: 2)

@@ -360,3 +360,135 @@ pub func block_decoder.read_frames?(src: base.io_reader, limit: base.u64, lacing
     this.frame_sizes[n] = remaining - total
     this.frames = count
 }
+
+// Map the TrackNumber from a Block or Cue to its original declaration.
+// Return one plus its ordinal or zero for an unknown number. Keep the
+// entire unsigned field so even declarations wider than a Block VINT
+// have distinct identities during duplicate detection.
+//
+// Compressed binary trie, one 24-byte record per declaration. At byte 0
+// is the u64 leaf key. Record 0 stores the root link at byte 16. Each
+// later insertion additionally supplies one branch, its split bit at
+// byte 8 and two u32 child links at 16 and 20. A link is a record index
+// tagged with 0x10000 for leaves. All words are little endian. The caller
+// preserves this private workspace between calls and can grow it.
+pub func track_find(data: roslice base.u8, number: base.u64) base.u32 {
+    var link   : base.u32
+    var offset : base.u64[..= 0x18_0000]
+    var mask   : base.u64
+    var node   : roslice base.u8
+    var steps  : base.u32
+
+    if args.data.length() < 24 {
+        return 0
+    }
+    link = args.data[16 .. 20].peek_u32le()
+    while steps <= 64 {
+        offset = ((link & 0xFFFF) as base.u64) * 24
+        if offset > args.data.length() {
+            return 0
+        }
+        node = args.data[offset ..]
+        if node.length() < 24 {
+            return 0
+        }
+        if link >= 0x1_0000 {
+            if node.peek_u64le() == args.number {
+                return (link & 0xFFFF) + 1
+            }
+            return 0
+        }
+        mask = node[8 .. 16].peek_u64le()
+        if (args.number & mask) == 0 {
+            link = node[16 .. 20].peek_u32le()
+        } else {
+            link = node[20 .. 24].peek_u32le()
+        }
+        steps += 1
+    }
+    return 0
+}
+
+// Supply the previous declaration count. All descendants of a branch
+// agree above its split bit. Its own key is a representative. Insert
+// above the first branch that differs at a higher bit, or at a leaf.
+// Split bits strictly decrease, bounding the path to 64 branches.
+// A duplicate, full table or short workspace leaves data unchanged.
+pub func track_insert!(data: slice base.u8, count: base.u32, number: base.u64) base.bool {
+    var fresh  : slice base.u8
+    var parent : slice base.u8
+    var node   : slice base.u8
+    var link   : base.u32
+    var offset : base.u64[..= 0x18_0000]
+    var mask   : base.u64
+    var diff   : base.u64
+    var steps  : base.u32
+
+    if args.count >= 0x1_0000 {
+        return false
+    }
+    offset = (args.count as base.u64) * 24
+    if (args.data.length() < 24) or (offset > args.data.length()) {
+        return false
+    }
+    fresh = args.data[offset ..]
+    if fresh.length() < 24 {
+        return false
+    }
+    parent = args.data[16 .. 20]
+    if args.count == 0 {
+        fresh[.. 8].poke_u64le!(a: args.number)
+        fresh[8 .. 16].poke_u64le!(a: 0)
+        parent.poke_u32le!(a: 0x1_0000)
+        return true
+    }
+    while steps <= 64 {
+        if parent.length() < 4 {
+            return false
+        }
+        link = parent.peek_u32le()
+        offset = ((link & 0xFFFF) as base.u64) * 24
+        if offset > args.data.length() {
+            return false
+        }
+        node = args.data[offset ..]
+        if node.length() < 24 {
+            return false
+        }
+        diff = args.number ^ node.peek_u64le()
+        if diff == 0 {
+            return false
+        }
+        mask = node[8 .. 16].peek_u64le()
+        if (link >= 0x1_0000) or (diff > (mask | (mask ~sat- 1))) {
+            mask = 0x8000_0000_0000_0000
+            while (diff & mask) == 0 {
+                if mask <= 1 {
+                    return false
+                }
+                mask >>= 1
+            }
+            if (fresh.length() < 24) or (parent.length() < 4) {
+                return false
+            }
+            fresh[.. 8].poke_u64le!(a: args.number)
+            fresh[8 .. 16].poke_u64le!(a: mask)
+            if (args.number & mask) == 0 {
+                fresh[16 .. 20].poke_u32le!(a: 0x1_0000 | args.count)
+                fresh[20 .. 24].poke_u32le!(a: link)
+            } else {
+                fresh[16 .. 20].poke_u32le!(a: link)
+                fresh[20 .. 24].poke_u32le!(a: 0x1_0000 | args.count)
+            }
+            parent.poke_u32le!(a: args.count)
+            return true
+        }
+        if (args.number & mask) == 0 {
+            parent = node[16 .. 20]
+        } else {
+            parent = node[20 .. 24]
+        }
+        steps += 1
+    }
+    return false
+}

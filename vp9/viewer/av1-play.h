@@ -3,6 +3,12 @@
 
 #include "vp9play.h"
 
+struct viewer_cue;
+struct viewer_seek_info;
+
+// Shared by the viewer's physical ring and the ordered decoder's pin bank.
+enum { AV1_PLAY_QUEUE_SLOTS = 48 };
+
 #ifdef _WIN64
 // Opt in on a forward decoder thread. Only the exact clean samples of
 // its current display callback can be pinned. On success, the samples
@@ -63,6 +69,10 @@ enum vp9_video_result av1_play_webm_reverse_cached(FILE* source, unsigned thread
 // time, and a seek through the track's Cues.
 bool av1_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context);
+// Local evidence only. Require a shown KEY_FRAME with an in-band
+// sequence header, leaving ambiguous and delayed anchors to the index.
+bool av1_play_validate_cue(FILE* source, uint64_t track, const struct viewer_cue* cue,
+                           vp9_play_continue keep_going, void* context);
 bool av1_play_index_restart_offset(const struct av1_play_index* index, int64_t time_ns,
                                    uint64_t* offset);
 enum vp9_video_result av1_play_seek_time(FILE* source, unsigned threads,

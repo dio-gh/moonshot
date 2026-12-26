@@ -76,6 +76,18 @@ enum opus_play_result native_opus_decode_webm_seek(
 // multistream layouts as the WebM reader. Returns NULL with *error set on
 // failure.
 struct native_opus_stream;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+// Position immediately after a complete MP4 packet. ready_ns is the end
+// of the last presentation block touched by that packet, rounded up to
+// the block grid. Restore only if that whole block may be skipped.
+struct native_opus_position {
+  uint64_t next_packet;
+  int64_t decoded, ready_ns;
+};
+bool native_opus_stream_checkpoint(struct native_opus_stream* stream,
+    struct native_opus_history* history, uint64_t track,
+    struct native_opus_position* point, int64_t skip_end);
+#endif
 // The channel count, mapping family and pre-skip of an OpusHead of any
 // mapping family, read by opus/head.wuffs (head.decode_prefix). False for a
 // header under 19 bytes.

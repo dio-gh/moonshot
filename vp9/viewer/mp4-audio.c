@@ -352,24 +352,64 @@ struct layout {
   uint64_t last;        // The last unit read.
   uint32_t lead_skip;   // Decoded samples of the lead unit before the presentation.
   uint32_t last_count;  // Presented samples of the last unit.
-  uint32_t packet_bytes;  // Largest payload in the optional LC directory.
+  uint32_t packet_bytes;  // Largest payload in the optional packet directory.
   uint64_t frames;      // Presented samples in all.
 };
 
 struct mp4_cached_plan {
   size_t number;
+  uint64_t selection;
+  int64_t file_size;
+  bool hevc;
   struct mp4_audio_track track;
   struct layout layout;
+  // For a simple Opus presentation, keep the exact sample-table totals.
+  // Decoded frames still come from the packets, not stts durations.
+  mp4_sound sound;
+  uint64_t samples, total_ticks;
+  int64_t origin;
   uint8_t config[MAX_CONFIG_BYTES];
 };
 
-// Compact directory for direct access to a dense, unfragmented AAC track.
+struct mp4_audio_session {
+  FILE* source;
+  uint64_t selection;
+  struct aac_history_pool* pool;
+  const struct mp4_cached_plan* cached;
+};
+
+// Compact directory for direct access to dense, unfragmented tracks.
 // The ordinary validation pass already has these spans. Do not retain an
 // index cursor (it borrows metadata and a FILE specific to this worker).
-struct lc_packet {
+struct mp4_audio_packet {
   uint64_t offset;
   uint32_t size, duration;
 };
+
+// One immutable directory per pinned session, at most 8 MiB. A racing
+// planner can finish with its own directory, but never replaces the winner.
+typedef char mp4_directory_budget[
+    sizeof(struct mp4_audio_packet) * AAC_HISTORY_SHARED <= 8 * 1024 * 1024 ? 1 : -1];
+static void publish_audio_plan(const struct mp4_audio_session* session,
+                               struct mp4_cached_plan* copy, struct mp4_audio_packet** own) {
+  struct aac_history_pool* pool = session->pool;
+  copy->selection = session->selection;
+  if (*own && !_fseeki64(session->source, 0, SEEK_END)) {
+    copy->file_size = _ftelli64(session->source);
+  }
+  AcquireSRWLockExclusive(&pool->lock);
+  if (!pool->plan) {
+    pool->plan = copy;
+    pool->packets = *own;
+    *own = NULL;
+  } else free(copy);
+  ReleaseSRWLockExclusive(&pool->lock);
+}
+
+static bool dense_audio_packet(const mp4_sample* sample, uint64_t ordinal) {
+  return sample->size && !sample->discard && sample->media_ordinal == ordinal &&
+         sample->description == 1;
+}
 
 struct mp4_plan_progress {
   audio_continue keep_going;
@@ -377,7 +417,7 @@ struct mp4_plan_progress {
   unsigned units;
   bool stopped;
   bool directory;
-  struct lc_packet* packets;
+  struct mp4_audio_packet* packets;
 };
 
 static int plan_next(struct mp4_plan_progress* progress, mp4_cursor* cursor, mp4_sample* sample) {
@@ -738,18 +778,18 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
   }
   // Keep the memory bound independent of media length. A directory is
   // optional, including on allocation failure, like the PNS checkpoints.
-  if (progress->directory && !track->ac3 && !track->truehd && !track->format.sbr_mode &&
+  if (progress->directory && !track->format.sbr_mode &&
       !info->fragmented && info->descriptions == 1 && layout->last >= 2 * AAC_PCM_SEEK_PREFIX_UNITS &&
       layout->last < AAC_HISTORY_SHARED) {
     progress->packets = malloc((size_t)(layout->last + 1) * sizeof *progress->packets);
   }
   for (uint64_t i = 0; i <= layout->last && (next = plan_next(progress, cursor, &sample)) > 0; ++i) {
     if (progress->packets) {
-      if (!sample.size || sample.discard || sample.media_ordinal != i || sample.description != 1) {
+      if (!dense_audio_packet(&sample, i)) {
         free(progress->packets);
         progress->packets = NULL;
       } else {
-        progress->packets[i] = (struct lc_packet){sample.offset, sample.size, sample.duration};
+        progress->packets[i] = (struct mp4_audio_packet){sample.offset, sample.size, sample.duration};
         if (sample.size > layout->packet_bytes) layout->packet_bytes = sample.size;
       }
     }
@@ -824,8 +864,6 @@ static bool plan_track(const mp4_index* index, size_t number, struct mp4_audio_t
   return true;
 }
 
-#include "mp4-sound.inc"
-
 // The same initial format checks feed automatic selection, the track
 // catalog and explicit-track playback. Track IDs survive index rebuilds.
 static const wchar_t* choose_format(mp4_index* index, size_t number, struct mp4_audio_track* track,
@@ -855,10 +893,12 @@ size_t mp4_audio_choices_with_chapters(FILE* file, struct audio_choices* choices
                                        audio_continue live, void* context) {
   *choices = (struct audio_choices){0};
   int64_t here = _ftelli64(file);
-  mp4_index* index = here >= 0 && mp4_audio_detect(file) ? mp4_index_open(file) : NULL;
+  mp4_index* index = here >= 0 && mp4_audio_detect(file) ?
+      mp4_index_open_live(file, NULL, live, context, NULL) : NULL;
   uint8_t config[MAX_CONFIG_BYTES];
   for (size_t n = 0; index && n < mp4_index_track_count(index) &&
        choices->count < AUDIO_CHOICE_LIMIT; ++n) {
+    if (live && !live(context)) break;
     struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};
     mp4_sound sound = {0};
     bool recognized = false;
@@ -913,7 +953,7 @@ static void defer_lc(struct lc_prefix* prefix, struct aac_pcm_decoder* d,
 // frame. Find the first non-skipped packet on the same integer grid as
 // playback, even for an edit that cuts through an access unit. The final
 // packet is never skipped, including a request beyond EOF.
-static uint64_t lc_resume(const struct mp4_audio_track* track, const struct layout* layout,
+static uint64_t fixed_frame_resume(const struct mp4_audio_track* track, const struct layout* layout,
                           int64_t skip_end) {
   uint64_t lo = layout->lead + 1, hi = layout->last;
   while (lo < hi) {
@@ -926,34 +966,51 @@ static uint64_t lc_resume(const struct mp4_audio_track* track, const struct layo
   return lo;
 }
 
-static mp4_sample lc_sample(const struct lc_packet* packets, uint64_t i) {
+static mp4_sample audio_packet_sample(const struct mp4_audio_packet* packets, uint64_t i) {
   return (mp4_sample){.offset = packets[i].offset, .size = packets[i].size,
                       .duration = packets[i].duration, .description = 1,
                       .media_ordinal = (uint32_t)i};
 }
 
-// Batch adjacent AAC payloads in the existing packet buffer. Never read
+// Batch adjacent payloads in the existing packet buffer. Never read
 // an interleaved video span to reach the next audio chunk. A failed
 // lookahead still permits the current packet if its own read succeeds.
-struct lc_window {
+struct mp4_audio_window {
   uint64_t offset;
   size_t size;
+  FILE* file;
+  uint64_t file_size;
 };
 
-static uint8_t* lc_read(const mp4_index* index, const struct lc_packet* packets,
-                        uint64_t last, const mp4_sample* sample, struct lc_window* window,
+// An indexed read or its equivalent on the current worker's pinned handle.
+// The directory owns no FILE or cursor from the worker that validated it.
+static bool read_audio_span(const mp4_index* index, const struct mp4_audio_window* window, uint64_t offset,
+                    uint8_t* buffer, size_t size) {
+  if (index) return mp4_index_read(index, offset, buffer, size);
+  return offset <= window->file_size && size <= window->file_size - offset &&
+         !_fseeki64(window->file, (int64_t)offset, SEEK_SET) &&
+         fread(buffer, 1, size, window->file) == size;
+}
+
+typedef char audio_lookahead_budget[
+    MAX_PACKET_BYTES <= (int)AC3_PCM_MAX_PACKET_BYTES &&
+    MAX_PACKET_BYTES <= (int)TRUEHD_PCM_MAX_PACKET_BYTES ? 1 : -1];
+static uint8_t* read_audio_packet(const mp4_index* index, const struct mp4_audio_packet* packets,
+                        uint64_t last, const mp4_sample* sample, struct mp4_audio_window* window,
                         uint8_t* buffer) {
   if (!packets) return mp4_index_read(index, sample->offset, buffer, sample->size) ? buffer : NULL;
   uint64_t delta = sample->offset - window->offset;
   if (delta <= window->size && sample->size <= window->size - delta) return buffer + delta;
   size_t size = sample->size;
-  for (uint64_t i = sample->media_ordinal; i < last; ++i) {
-    const struct lc_packet* next = &packets[i + 1];
+  // Other codecs admit larger packets. Bound lookahead by the smallest
+  // packet buffer and always permit a single validated larger payload.
+  for (uint64_t i = sample->media_ordinal; size < MAX_PACKET_BYTES && i < last; ++i) {
+    const struct mp4_audio_packet* next = &packets[i + 1];
     if (next->offset != sample->offset + size || next->size > MAX_PACKET_BYTES - size) break;
     size += next->size;
   }
-  if (!mp4_index_read(index, sample->offset, buffer, size)) {
-    if (size == sample->size || !mp4_index_read(index, sample->offset, buffer, sample->size))
+  if (!read_audio_span(index, window, sample->offset, buffer, size)) {
+    if (size == sample->size || !read_audio_span(index, window, sample->offset, buffer, sample->size))
       return NULL;
     size = sample->size;
   }
@@ -961,6 +1018,8 @@ static uint8_t* lc_read(const mp4_index* index, const struct lc_packet* packets,
   window->size = size;
   return buffer;
 }
+
+#include "mp4-sound.inc"
 
 // A noise-free landing does not imply a noise-free suffix. Keep enough
 // compressed units ahead to rebuild a skipped prefix in bounded slices
@@ -985,7 +1044,7 @@ enum lc_check { LC_INDEPENDENT, LC_EXACT, LC_REPLAY, LC_STOPPED };
 
 static enum lc_check lc_guard_step(struct lc_guard* g, struct aac_pcm_decoder* d, uint64_t token,
     const mp4_index* index, const struct mp4_audio_track* track, const uint8_t* config,
-    const struct lc_packet* packets, const struct layout* layout, uint64_t i, struct lc_window* window,
+    const struct mp4_audio_packet* packets, const struct layout* layout, uint64_t i, struct mp4_audio_window* window,
     uint8_t* packet, audio_continue live, void* context) {
   struct aac_pcm_decoder* scout = &g->scout;
   const uint64_t last = layout->last;
@@ -998,16 +1057,16 @@ static enum lc_check lc_guard_step(struct lc_guard* g, struct aac_pcm_decoder* d
         !(g->bytes = malloc(g->stride * g->depth)) ||
         open_decoder(track, config, scout).repr) return LC_REPLAY;
     // Settle implicit SBR with the same first packet as the real decoder.
-    mp4_sample first = lc_sample(packets, 0);
-    uint8_t* raw = lc_read(index, packets, last, &first, window, packet);
+    mp4_sample first = audio_packet_sample(packets, 0);
+    uint8_t* raw = read_audio_packet(index, packets, last, &first, window, packet);
     if (!raw || aac_pcm_decode(scout, &track->format, raw, first.size).repr) return LC_REPLAY;
     g->initial = wuffs_aac__decoder__pns_state(scout->decoder);
     wuffs_aac__decoder__scan_lc(scout->decoder, true);
   }
   while (!g->history && g->next <= last && g->next < i + g->depth) {
     if (live && !live(context)) return LC_STOPPED;
-    mp4_sample s = lc_sample(packets, g->next);
-    uint8_t* raw = lc_read(index, packets, last, &s, window, packet);
+    mp4_sample s = audio_packet_sample(packets, g->next);
+    uint8_t* raw = read_audio_packet(index, packets, last, &s, window, packet);
     if (!raw || s.size > g->stride || aac_pcm_decode(scout, &track->format, raw, s.size).repr)
       return LC_REPLAY;
     if (g->initial != wuffs_aac__decoder__pns_state(scout->decoder) ||
@@ -1030,8 +1089,8 @@ static enum lc_check lc_guard_step(struct lc_guard* g, struct aac_pcm_decoder* d
         wuffs_aac__decoder__restore_pns_state(scout->decoder, state);
         continue;
       }
-      mp4_sample s = lc_sample(packets, g->history);
-      uint8_t* raw = lc_read(index, packets, last, &s, window, packet);
+      mp4_sample s = audio_packet_sample(packets, g->history);
+      uint8_t* raw = read_audio_packet(index, packets, last, &s, window, packet);
       if (!raw || aac_pcm_decode(scout, &track->format, raw, s.size).repr) return LC_REPLAY;
       if (token && wuffs_aac__decoder__all_channels_present(scout->decoder)) {
         state = wuffs_aac__decoder__pns_state(scout->decoder);
@@ -1058,12 +1117,9 @@ static enum audio_decode_result run_audio(
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   if (!mp4_audio_detect(source)) return AUDIO_DECODE_NO_TRACK;
   const char* refusal = NULL;
-  mp4_index* index = mp4_index_open_checked(source, &refusal);
-  if (!index) {
-    *detail = refusal ? refusal : "Could not read the MP4 audio index.";
-    return AUDIO_DECODE_ERROR;
-  }
-  struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};
+  mp4_index* index = NULL;
+  struct mp4_audio_track track;
+  struct mp4_audio_window window = {0};
   mp4_cursor* cursor = NULL;
   mp4_cursor* media = NULL;
   struct aac_pcm_decoder decoder = {0};
@@ -1072,11 +1128,11 @@ static enum audio_decode_result run_audio(
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
   struct aac_pcm_output resampled = {0};
   uint8_t* packet = NULL;
-  struct lc_packet* own_packets = NULL;
-  const struct lc_packet* packets = NULL;
+  struct mp4_audio_packet* own_packets = NULL;
+  const struct mp4_audio_packet* packets = NULL;
   struct lc_guard guard = {0};
   struct layout layout;
-  bool aac_present = false, edited = false;
+  bool aac_present = false, edited = false, stopped = false;
   int16_t* silence = NULL;
   size_t number = 0;
   uint8_t config[MAX_CONFIG_BYTES];
@@ -1089,21 +1145,50 @@ static enum audio_decode_result run_audio(
     cached = pool->plan;
     ReleaseSRWLockShared(&pool->lock);
   }
+  struct mp4_audio_session session = {source, id, pool, cached};
+  // The dense directory covers the complete, validated presentation.
+  // Only reuse it directly for the identical selection on a pinned file.
+  // Changing between automatic and explicit selection still goes through
+  // the index, even if the cached track has the requested ID.
+  if (cached && pool->packets && cached->selection == id && cached->file_size > 0) {
+    if (_fseeki64(source, 0, SEEK_END) || _ftelli64(source) != cached->file_size) {
+      *detail = "Could not verify the MP4 audio file size.";
+      return AUDIO_DECODE_ERROR;
+    }
+    window.file = source;
+    window.file_size = (uint64_t)cached->file_size;
+    number = cached->number;
+    track = cached->track;
+    if (cached->sound.format == MP4_SOUND_OPUS) {
+      return run_sound(&session, NULL, number, &track, &cached->sound, skip_before_ns, emit,
+                       keep_going, context, first, end, detail);
+    }
+    layout = cached->layout;
+    packets = pool->packets;
+    if (!track.ac3 && !track.truehd) memcpy(config, cached->config, track.info.config_size);
+    goto planned;
+  }
+  index = mp4_index_open_live(source, &refusal, keep_going, context, &stopped);
+  if (!index) {
+    if (stopped) return AUDIO_DECODE_STOPPED;
+    *detail = refusal ? refusal : "Could not read the MP4 audio index.";
+    return AUDIO_DECODE_ERROR;
+  }
   for (; number < mp4_index_track_count(index); ++number) {
     track = (struct mp4_audio_track){.movie_scale = mp4_index_timescale(index)};
     if (!mp4_index_track(index, number, &track.info) || (id && track.info.id != id)) continue;
     mp4_sound sound = {0};
-    if (cached && cached->number == number && pool->packets) {
-      // Avoid two temporary Wuffs decoders on each subsequent AAC seek.
+    if (cached && cached->number == number && pool->packets && !cached->sound.format) {
+      // Avoid temporary Wuffs decoders on each subsequent seek.
       // The playback decoder still checks the first actual unit.
       track = cached->track;
-      memcpy(config, cached->config, track.info.config_size);
+      if (!track.ac3 && !track.truehd) memcpy(config, cached->config, track.info.config_size);
     } else if (!choose_format(index, number, &track, &sound, config, &aac_present)) {
       continue;
     }
     if (!track.max_packet) {
-      result = run_sound(index, number, &track, &sound, skip_before_ns, emit, keep_going, context,
-                         first, end, detail);
+      result = run_sound(&session, index, number, &track, &sound, skip_before_ns, emit,
+                         keep_going, context, first, end, detail);
       goto done;
     }
     track.low = track.info.edit_start < 0 ? 0 : track.info.edit_start;
@@ -1129,14 +1214,11 @@ static enum audio_decode_result run_audio(
         struct mp4_cached_plan* copy = malloc(sizeof *copy);
         if (copy) {
           *copy = (struct mp4_cached_plan){.number = number, .track = track, .layout = layout};
-          if (own_packets) memcpy(copy->config, config, track.info.config_size);
-          AcquireSRWLockExclusive(&pool->lock);
-          if (!pool->plan) {
-            pool->plan = copy;
-            pool->packets = own_packets;
-            own_packets = NULL;
-          } else free(copy);
-          ReleaseSRWLockExclusive(&pool->lock);
+          if (own_packets) {
+            if (!track.ac3 && !track.truehd) memcpy(copy->config, config, track.info.config_size);
+            copy->hevc = hevc_movie(index);
+          }
+          publish_audio_plan(&session, copy, &own_packets);
         }
       }
     }
@@ -1156,6 +1238,7 @@ static enum audio_decode_result run_audio(
     }
     goto done;
   }
+planned:
   if (!layout.frames) {
     result = AUDIO_DECODE_NO_TRACK;
     goto done;
@@ -1210,7 +1293,11 @@ static enum audio_decode_result run_audio(
                        track.info.descriptions == 1 && track.ticks == 1 &&
                        track.rate == AAC_PCM_SAMPLE_RATE && frame_samples == 1024 &&
                        format->core_rate == track.rate && format->core_channels == format->channels &&
-                       !aac_pcm_resampling(&resampled) && hevc_movie(index);
+                       !aac_pcm_resampling(&resampled) && (index ? hevc_movie(index) : cached->hevc);
+  struct audio_seek_history* ac3_history = track.ac3 && !edited
+      ? audio_seek_history_open(source, AUDIO_POINT_AC3_MP4, number, sizeof__wuffs_ac3__decoder())
+      : NULL;
+  uint64_t ac3_resume = 0;
   bool in_gap = false;
   struct lc_prefix prefix = {0};
   if (scan) decoder.token = aac_history_track(source, AAC_HISTORY_MP4, number);
@@ -1218,10 +1305,9 @@ static enum audio_decode_result run_audio(
   uint64_t next_media = 0;
   bool keep_prefix = !track.ac3 && !track.truehd &&
                      aac_pcm_seek_prefix(format, resampled.origin_ns, skip_end);
-  if (!scan) packets = NULL;
   const uint64_t token = decoder.token;
-  struct lc_window window = {0};
-  uint64_t resume = packets && !keep_prefix ? lc_resume(&track, &layout, skip_end) : 0;
+  uint64_t resume = packets && !keep_prefix && skip_end != INT64_MIN
+                        ? fixed_frame_resume(&track, &layout, skip_end) : 0;
   uint64_t overlap_end = 0;
   bool unknown_noise = false;
   bool skipped = false;
@@ -1239,7 +1325,7 @@ static enum audio_decode_result run_audio(
     // the first presented packet (including a mid-frame edit). Skip only
     // the interior of a long run, with two whole packets for LC overlap.
     uint64_t to = i == layout.lead + 1 ? resume : i == 1 ? layout.lead : 0;
-    if (packets && to > i + AAC_PCM_SEEK_PREFIX_UNITS && decoder.units && !in_gap) {
+    if (scan && packets && to > i + AAC_PCM_SEEK_PREFIX_UNITS && decoder.units && !in_gap) {
       lc_guard_close(&guard);
       i = to - 2;
       if (i > layout.lead) presented = (i - layout.lead) * frame_samples - layout.lead_skip;
@@ -1251,13 +1337,34 @@ static enum audio_decode_result run_audio(
       decoder.token = unknown_noise ? 0 : token;
       overlap_end = to;
     }
+    // Keep the actual first presentation and its format checks. A saved
+    // decoder includes the dither generator and overlap after the last
+    // complete packet. Only a dense directory can skip cursor traversal.
+    if (ac3_history && i == layout.lead + 1 && skip_end != INT64_MIN) {
+      struct audio_seek_point point = {.offset = i, .ready_ns = skip_end};
+      if (audio_seek_resume(ac3_history, &point, ac3.decoder)) {
+        ac3_resume = point.index;
+        if (packets) i = ac3_resume;
+        presented = point.position;
+        resampled.active = false;
+        skipped = true;
+      }
+    }
+    // TrueHD's skip threshold already includes the full major-sync
+    // preroll. Restore the exact sample grid at its first warm-up unit.
+    if (track.truehd && packets && i == layout.lead + 1 && resume > i) {
+      i = resume;
+      presented = (i - layout.lead) * frame_samples - layout.lead_skip;
+      resampled.active = false;
+      skipped = true;
+    }
     if (packets) {
-      sample = lc_sample(packets, i);
+      sample = audio_packet_sample(packets, i);
     } else if (mp4_cursor_next(cursor, &sample) <= 0) {
       *detail = "Malformed MP4 audio sample table.";
       goto done;
     }
-    if (i < layout.first && !aac) continue;
+    if ((i < layout.first && !aac) || i < ac3_resume) continue;
     // The unit's presented samples, and their position in the presentation.
     bool last = i == layout.last;
     uint32_t start = 0, frames = 0;
@@ -1371,7 +1478,7 @@ static enum audio_decode_result run_audio(
             result = AUDIO_DECODE_STOPPED;
             goto done;
           }
-          raw = lc_sample(packets, replay);
+          raw = audio_packet_sample(packets, replay);
         }
         ++replay;
         if (!raw.size) continue;
@@ -1383,7 +1490,7 @@ static enum audio_decode_result run_audio(
         }
         for (unsigned j = 0; j < prefix.count; ++j) {
           const mp4_sample* held = &prefix.samples[j];
-          uint8_t* bytes = lc_read(index, packets, layout.last, held, &window, packet);
+          uint8_t* bytes = read_audio_packet(index, packets, layout.last, held, &window, packet);
           if (!bytes) {
             *detail = "Could not read an MP4 AAC packet.";
             goto done;
@@ -1398,7 +1505,7 @@ static enum audio_decode_result run_audio(
         }
         prefix.count = 0;
         uint8_t* bytes = guard.depth ? guard.bytes + i % guard.depth * guard.stride
-                                     : lc_read(index, packets, layout.last, &raw, &window, packet);
+                                     : read_audio_packet(index, packets, layout.last, &raw, &window, packet);
         if (!bytes) {
           *detail = "Could not read an MP4 AAC packet.";
           goto done;
@@ -1466,6 +1573,29 @@ static enum audio_decode_result run_audio(
         }
       } while (replay <= i || (media && next_media <= sample.media_ordinal));
     }
+    if (track.ac3) {
+      // Even a packet outside the presented range can consume dither.
+      // Follow the same Wuffs state as uninterrupted decoding.
+      // Avoid reading across a possible checkpoint jump. After it,
+      // batch only to the end of the seek's preroll before streaming.
+      uint64_t last_read = i == layout.lead && resume > i ? i : layout.last;
+      uint64_t preroll_units = AAC_PCM_SEEK_PREROLL_SAMPLES / frame_samples + 2;
+      if (i > layout.lead && i <= resume && layout.last - resume >= preroll_units)
+        last_read = resume + preroll_units;
+      uint8_t* bytes = read_audio_packet(index, packets, last_read, &sample, &window, packet);
+      if (!bytes) {
+        *detail = "Could not read an MP4 audio packet.";
+        goto done;
+      }
+      *detail = ac3_pcm_decode(&ac3, bytes, sample.size);
+      if (!*detail && ac3.samples != frame_samples)
+        *detail = "An AC-3 sample's length departs from the first sample's.";
+      if (*detail) goto done;
+      if (ac3_history && !last && i >= layout.lead) {
+        struct audio_seek_point point = {i + 1, i + 1, presented, 0, end_ns};
+        audio_seek_save(ac3_history, point, ac3.decoder);
+      }
+    }
     if (skip) {
       // Abandon the resampled run so far. Its pending output precedes the
       // seek, so it would only be trimmed.
@@ -1476,29 +1606,26 @@ static enum audio_decode_result run_audio(
     if (skipped) {
       // The AAC decoder has retained its generator and final two blocks.
       skipped = false;
-      status = track.ac3      ? wuffs_base__make_status(ac3_pcm_open(&ac3))
-               : track.truehd ? wuffs_base__make_status(open_truehd(&truehd, &track))
-                              : wuffs_base__make_status(NULL);
+      status = track.truehd ? wuffs_base__make_status(open_truehd(&truehd, &track))
+                            : wuffs_base__make_status(NULL);
       if (status.repr) {
         *detail = status.repr;
         goto done;
       }
       // A restarted TrueHD decoder drops units until its next major sync.
-      warmup = track.truehd ? TRUEHD_WARM_UNITS : AAC_PCM_SEEK_WARMUP_UNITS;
+      // AC-3 has already decoded every skipped packet. A grouped packet
+      // can span the whole preroll and must be presented immediately.
+      warmup = track.truehd ? TRUEHD_WARM_UNITS : aac ? AAC_PCM_SEEK_WARMUP_UNITS : 0;
       resampled.restarted = true;
     }
-    if (!aac && !mp4_index_read(index, sample.offset, packet, sample.size)) {
-      *detail = "Could not read an MP4 audio packet.";
-      goto done;
-    }
-    if (track.ac3) {
-      *detail = ac3_pcm_decode(&ac3, packet, sample.size);
-      if (!*detail && ac3.samples != frame_samples) {
-        *detail = "An AC-3 sample's length departs from the first sample's.";
+    if (track.truehd) {
+      uint64_t last_read = i == layout.lead && resume > i ? i : layout.last;
+      uint8_t* bytes = read_audio_packet(index, packets, last_read, &sample, &window, packet);
+      if (!bytes) {
+        *detail = "Could not read an MP4 audio packet.";
+        goto done;
       }
-      if (*detail) goto done;
-    } else if (track.truehd) {
-      *detail = truehd_pcm_decode_sample(&truehd, packet, sample.size);
+      *detail = truehd_pcm_decode_sample(&truehd, bytes, sample.size);
       if (*detail) goto done;
     }
     // A warm-up unit is presented only when it is the last one. It then

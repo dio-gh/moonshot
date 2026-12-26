@@ -1,14 +1,25 @@
-// Constant weights, eight Q4 or Q2 samples per vector. The caller has validated
-// every plane and requires a width divisible by eight.
-pri func inter_predictor.blend_constant_x86_sse42!(src0: roslice base.u8, stride0: base.u32,
+// Constant or masked weights, eight Q4 or Q2 samples per vector. The
+// caller has validated every plane and requires a width divisible by eight.
+pri func inter_predictor.blend_stripes_x86_sse42!(src0: roslice base.u8, stride0: base.u32,
         src1: roslice base.u8, stride1: base.u32, dst: slice base.u8, dst_stride: base.u32,
         width: base.u32[..= 128], height: base.u32[..= 128], weight: base.u32[..= 64],
-        sample_shift: base.u32[..= 1], twelve: base.bool) base.bool,
+        sample_shift: base.u32[..= 1], twelve: base.bool,
+        mask: roslice base.u8, mask_stride: base.u32,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.bool,
         choose cpu_arch >= x86_sse42,
 {
     var util : base.x86_sse42_utility
+    var ones16 : base.x86_m128i
     var flip : base.x86_m128i
     var weights : base.x86_m128i
+    var upper : base.x86_m128i
+    var ones : base.x86_m128i
+    var cap : base.x86_m128i
+    var wa : base.x86_m128i
+    var wb : base.x86_m128i
+    var left : base.u64
+    var below : base.u64
+    var row : roslice base.u8
     var round : base.x86_m128i
     var pack : base.x86_m128i
     var zero : base.x86_m128i
@@ -32,6 +43,7 @@ pri func inter_predictor.blend_constant_x86_sse42!(src0: roslice base.u8, stride
     // PMADDWD takes signed words. Convert every u16 input to its value
     // minus 32768, then cancel the resulting offset (weights sum to 64)
     // together with the compound bias and the final rounding step.
+    ones16 = util.make_m128i_repeat_u16(a: 65535)
     flip = util.make_m128i_repeat_u16(a: 32768)
     weights = util.make_m128i_repeat_u32(a: args.weight | ((64 - args.weight) << 16))
     bias = this.compound_bias(sample_shift: args.sample_shift)
@@ -47,11 +59,15 @@ pri func inter_predictor.blend_constant_x86_sse42!(src0: roslice base.u8, stride
         round = util.make_m128i_repeat_u32(a: ((32768 - bias) << 8) + 512)
         limit = util.make_m128i_repeat_u16(a: 4095)
     }
+    upper = weights
+    ones = util.make_m128i_repeat_u8(a: 1)
+    cap = util.make_m128i_repeat_u8(a: 64)
     n = (args.width * 2) as base.u64
     while (y < 128) and (y < args.height) {
         i0 = (y as base.u64) * (args.stride0 as base.u64)
         i1 = (y as base.u64) * (args.stride1 as base.u64)
         id = (y as base.u64) * (args.dst_stride as base.u64)
+        left = ((y << args.sub_y) as base.u64) * (args.mask_stride as base.u64)
         y += 1
         if (i0 > args.src0.length()) or (i1 > args.src1.length()) or (id > args.dst.length()) {
             return false
@@ -63,13 +79,83 @@ pri func inter_predictor.blend_constant_x86_sse42!(src0: roslice base.u8, stride
             return false
         }
         iterate (src0 = src0[.. n], src1 = src1[.. n])(length: 16, advance: 16, unroll: 1) {
-            a = util.make_m128i_slice128(a: src0)._mm_xor_si128(b: flip)
-            b = util.make_m128i_slice128(a: src1)._mm_xor_si128(b: flip)
-            lo = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: weights)._mm_add_epi32(b: round)
-            hi = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: weights)._mm_add_epi32(b: round)
-            lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
-            hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
-            pixels = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+            if args.mask.length() <> 0 {
+                // Clamp each luma weight before any chroma subsampling.
+                // With two rows of horizontal sums, round only once.
+                if left > args.mask.length() {
+                    return false
+                }
+                row = args.mask[left ..]
+                if args.sub_x <> 0 {
+                    if row.length() < 16 {
+                        return false
+                    }
+                    wa = util.make_m128i_slice128(a: row)._mm_min_epu8(b: cap)._mm_maddubs_epi16(b: ones)
+                } else {
+                    if row.length() < 8 {
+                        return false
+                    }
+                    wa = util.make_m128i_single_u64(a: row.peek_u64le())._mm_min_epu8(b: cap)
+                    wa = wa._mm_unpacklo_epi8(b: zero)
+                }
+                if args.sub_y <> 0 {
+                    below = left ~sat+ (args.mask_stride as base.u64)
+                    if below > args.mask.length() {
+                        return false
+                    }
+                    row = args.mask[below ..]
+                    if args.sub_x <> 0 {
+                        if row.length() < 16 {
+                            return false
+                        }
+                        wb = util.make_m128i_slice128(a: row)._mm_min_epu8(b: cap)._mm_maddubs_epi16(b: ones)
+                        wa = wa._mm_add_epi16(b: wb)._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 2))
+                        wa = wa._mm_srli_epi16(imm8: 2)
+                    } else {
+                        if row.length() < 8 {
+                            return false
+                        }
+                        wb = util.make_m128i_single_u64(a: row.peek_u64le())._mm_min_epu8(b: cap)
+                        wa = wa._mm_avg_epu16(b: wb._mm_unpacklo_epi8(b: zero))
+                    }
+                } else if args.sub_x <> 0 {
+                    wa = wa._mm_avg_epu16(b: zero)
+                }
+                left ~sat+= (8 as base.u64) << args.sub_x
+                wb = util.make_m128i_repeat_u16(a: 64)._mm_sub_epi16(b: wa)
+                weights = wa._mm_unpacklo_epi16(b: wb)
+                upper = wa._mm_unpackhi_epi16(b: wb)
+                if args.twelve {
+                    weights = weights._mm_slli_epi16(imm8: 2)
+                    upper = upper._mm_slli_epi16(imm8: 2)
+                }
+            }
+            if (args.mask.length() == 0) and (args.weight == 32) {
+                // PAVGW rounds upwards. Complement its inputs and its
+                // result to get floor((a + b) / 2) without overflow.
+                // All depths saturate well before the last eight
+                // possible input words, so cap before adding the round.
+                a = util.make_m128i_slice128(a: src0)._mm_xor_si128(b: ones16)
+                b = util.make_m128i_slice128(a: src1)._mm_xor_si128(b: ones16)
+                pixels = a._mm_avg_epu16(b: b)._mm_xor_si128(b: ones16)
+                pixels = pixels._mm_min_epu16(b: util.make_m128i_repeat_u16(a: 65527))
+                if args.twelve {
+                    pixels = pixels._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 2))._mm_srli_epi16(imm8: 2)
+                    pixels = pixels._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 6144))
+                } else {
+                    pixels = pixels._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 8))._mm_srli_epi16(imm8: 4)
+                    pixels = pixels._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: (bias >> 4) as base.u16))
+                }
+                pixels = pixels._mm_max_epi16(b: zero)
+            } else {
+                a = util.make_m128i_slice128(a: src0)._mm_xor_si128(b: flip)
+                b = util.make_m128i_slice128(a: src1)._mm_xor_si128(b: flip)
+                lo = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: weights)._mm_add_epi32(b: round)
+                hi = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: upper)._mm_add_epi32(b: round)
+                lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
+                hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 10)
+                pixels = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+            }
             if args.sample_shift == 0 {
                 if dst.length() < 8 {
                     return false

@@ -60,7 +60,8 @@ struct matroska_cluster_walk* matroska_cluster_walk_begin(
   return w;
 }
 
-void matroska_cluster_walk_step(struct matroska_cluster_walk* w, uint64_t through) {
+static void cluster_step(struct matroska_cluster_walk* w, uint64_t through,
+                         bool (*keep_going)(void*), void* context) {
   if (!w || w->done) return;
   struct scan* scanner = &w->scanner;
   struct ebml_stream* stream = &scanner->stream;
@@ -68,6 +69,9 @@ void matroska_cluster_walk_step(struct matroska_cluster_walk* w, uint64_t throug
     // A sequential reader may already have warmed this part of the file.
     // Always use the next structural boundary, even for a bogus watermark.
     if (wuffs_base__io_buffer__reader_position(&stream->src) > through) return;
+    // A superseded seek gives the parser back at a complete element
+    // boundary. Neither the header nor read budget restarts on handoff.
+    if (keep_going && !keep_going(context)) return;
     if (w->live && !w->live(w->context)) goto fail;
     ++w->headers;
     struct ebml_element e;
@@ -146,6 +150,16 @@ fail:
   free(w->map);
   w->map = NULL;
   w->done = true;
+}
+
+void matroska_cluster_walk_step(struct matroska_cluster_walk* w, uint64_t through) {
+  cluster_step(w, through, NULL, NULL);
+}
+
+bool matroska_cluster_walk_ahead(struct matroska_cluster_walk* w,
+    bool (*keep_going)(void*), void* context) {
+  cluster_step(w, UINT64_MAX, keep_going, context);
+  return w && w->done;
 }
 
 struct matroska_cluster_map* matroska_cluster_walk_finish(struct matroska_cluster_walk* w) {

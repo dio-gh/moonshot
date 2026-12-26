@@ -14,7 +14,8 @@ pub struct stream_parser?(
     f_offset : base.u64,
     f_frames : base.u32,
 ) + (
-    bits : bit_reader,
+    bits   : bit_reader,
+    header : frame_header,
 )
 
 // The size of the ID3v2 tag (ID3v2.2 to 2.4) at the front of src, including
@@ -200,15 +201,69 @@ pub func stream_parser.point_is_placeholder() base.u32 {
 // candidate.
 pub func stream_parser.find_sync(src: roslice base.u8) base.u64 {
     var i : base.u64
-    var previous : base.u32
-    var c : base.u32
+    var tail : roslice base.u8
+    var word : base.u64
     while i < args.src.length() {
-        c = args.src[i] as base.u32
-        if (previous == 0xFF) and ((c & 0xFE) == 0xF8) and (i > 0) {
-            return i - 1
+        tail = args.src[i ..]
+        if tail.length() >= 8 {
+            // Invert the word and test for a zero byte. Borrowing out of
+            // a zero byte sets its high bit. Only skip the word if none
+            // can be 0xFF, including the byte just before the next word.
+            word = tail.peek_u64le()
+            if (((word ^ 0xFFFF_FFFF_FFFF_FFFF) ~mod- 0x0101_0101_0101_0101) &
+                    word & 0x8080_8080_8080_8080) == 0 {
+                i ~sat+= 8
+                continue
+            }
         }
-        previous = c
+        if tail.length() >= 2 {
+            if (tail[0] == 0xFF) and ((tail[1] & 0xFE) == 0xF8) {
+                return i
+            }
+        }
         i ~sat+= 1
+    }
+    return args.src.length()
+}
+
+// Inspect the resident bytes after a decoded frame. Return the offset
+// of the header spanning target, src.length() for a longer search, or
+// UINT64_MAX for a discontinuity requiring ordered decoding. Even a
+// CRC-8 match can be a false sync. Only the decoder may confirm a jump.
+// The sample positions here include the stream origin. fixed_block is
+// zero for old sample-numbered streams with the strategy bit unset.
+pub func stream_parser.seek_prefix!(src: roslice base.u8, position: base.u64, target: base.u64,
+        rate: base.u32, channels: base.u32, fixed_block: base.u32) base.u64 {
+    var at : base.u64
+    var pos : base.u64
+    var number : base.u64
+    var parsed : base.u32
+
+    pos = args.position
+    while at < args.src.length() {
+        at ~sat+= this.find_sync(src: args.src[at ..])
+        if at >= args.src.length() {
+            break
+        }
+        parsed = this.header.parse!(src: args.src[at ..], stream_rate: args.rate)
+        if parsed <> 0 {
+            number = this.header.number()
+            if (this.header.variable_blocking() == 0) and (args.fixed_block <> 0) {
+                if number >= 0x8000_0000 {
+                    return 0xFFFF_FFFF_FFFF_FFFF
+                }
+                number = number * (args.fixed_block as base.u64)
+            }
+            if (number <> pos) or (this.header.rate() <> args.rate) or
+                    (this.header.channels() <> args.channels) {
+                return 0xFFFF_FFFF_FFFF_FFFF
+            }
+            pos ~sat+= this.header.block() as base.u64
+            if pos >= args.target {
+                return at
+            }
+        }
+        at ~sat+= 1
     }
     return args.src.length()
 }

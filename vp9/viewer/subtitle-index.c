@@ -9,6 +9,7 @@
 #include "subtitle-index.h"
 #include "player-stage.h"
 #include "media-prefix.h"
+#include "video-file.h"
 #include "../../ebml/matroska_avc_aac.h"
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
@@ -43,6 +44,298 @@ struct sub_font {
   size_t size;
 };
 
+// A producer may outlive the window's subtitle index. It owns no track,
+// renderer or window pointer, and never waits for the subtitle parser.
+// If the private queue fills, detach and let that parser resume on its
+// own handle. Charge the node as well as the payload for very small cues.
+enum { SURVEY_BYTES = 4 << 20, SURVEY_PACKETS = 65536, SURVEY_START_MS = 250 };
+struct sub_packet {
+  struct sub_packet* next;
+  struct matroska_codec_packet packet;
+  bool local;
+};
+
+struct sub_survey {
+  volatile LONG references;
+  SRWLOCK lock;
+  CONDITION_VARIABLE changed;
+  struct video_file_stamp stamp;
+  HANDLE pin;
+  uint64_t track, last_offset;
+  enum sub_codec codec;
+  struct sub_packet *first, *last;
+  size_t bytes;
+  uint32_t packets, local_count;
+  unsigned request_serial;
+  int64_t request_pts;
+  volatile LONG accepted_serial;
+  bool stopped, done, complete;
+};
+
+struct sub_survey* sub_survey_create(void) {
+  struct sub_survey* s = calloc(1, sizeof *s);
+  if (s) s->references = 1;
+  return s;
+}
+
+struct sub_survey* sub_survey_retain(struct sub_survey* s) {
+  if (s) InterlockedIncrement(&s->references);
+  return s;
+}
+
+static void free_packets(struct sub_packet* p) {
+  while (p) {
+    struct sub_packet* next = p->next;
+    free(p);
+    p = next;
+  }
+}
+
+void sub_survey_release(struct sub_survey* s) {
+  if (!s || InterlockedDecrement(&s->references)) return;
+  if (s->pin) CloseHandle(s->pin);
+  free_packets(s->first);
+  free(s);
+}
+
+static void stop_survey(struct sub_survey* s) {
+  if (!s) return;
+  AcquireSRWLockExclusive(&s->lock);
+  s->stopped = true;
+  WakeConditionVariable(&s->changed);
+  ReleaseSRWLockExclusive(&s->lock);
+}
+
+static bool lend_track(void* context, const struct matroska_codec_track* t) {
+  struct sub_survey* s = context;
+  enum sub_codec codec = sub_codec_from_matroska(t->codec_id);
+  AcquireSRWLockExclusive(&s->lock);
+  bool ok = !s->stopped && !s->track && t->number && t->type == 17 && t->supported &&
+            t->enabled && !t->encoding_count && !t->unsupported_encoding &&
+            (codec == SUB_CODEC_ASS || codec == SUB_CODEC_SRT);
+  if (ok) {
+    s->track = t->number;
+    s->codec = codec;
+  } else s->stopped = true;
+  WakeConditionVariable(&s->changed);
+  ReleaseSRWLockExclusive(&s->lock);
+  return ok;
+}
+
+static struct sub_packet* copy_packet(const struct matroska_codec_packet* p, bool local) {
+  size_t bytes = sizeof(struct sub_packet) + (size_t)p->size;
+  struct sub_packet* q = malloc(bytes);
+  if (q) {
+    q->next = NULL;
+    q->local = local;
+    q->packet = *p;
+    memcpy(q + 1, p->data, (size_t)p->size);
+    q->packet.data = (const uint8_t*)(q + 1);
+  }
+  return q;
+}
+
+// The foreground AVC decoder already consumes small text packets while
+// looking for the requested picture. Keep the first few private until a
+// real picture is accepted. A failed Cue or cancelled restart never lends
+// its tentative packets. No renderer or track pointer crosses threads.
+enum { LOCAL_LIMIT = 64, LOCAL_BATCH = 16, LOCAL_PACKET = 4096 };
+static __declspec(thread) struct {
+  struct sub_survey* survey;
+  struct matroska_observer observer;
+  struct sub_packet *first, *last;
+  unsigned count;
+  unsigned serial;
+  bool published, verified_source;
+} local_text;
+
+void sub_local_bind(struct sub_survey* survey) {
+  free_packets(local_text.first);
+  sub_survey_release(local_text.survey);
+  memset(&local_text, 0, sizeof local_text);
+  local_text.survey = survey;
+}
+
+// Never wait for the subtitle reader. A newer target replaces the
+// outstanding one, including during a speculative Cluster read.
+void sub_local_target(int64_t pts, unsigned serial) {
+  struct sub_survey* s = local_text.survey;
+  if (!s || !serial || pts < 0 || !TryAcquireSRWLockExclusive(&s->lock)) return;
+  if (!s->stopped && !s->done && s->track && s->codec == SUB_CODEC_ASS &&
+      s->local_count < LOCAL_LIMIT) {
+    local_text.serial = serial;
+    s->request_serial = serial;
+    s->request_pts = pts;
+    WakeConditionVariable(&s->changed);
+  }
+  ReleaseSRWLockExclusive(&s->lock);
+}
+
+static bool local_track(void* context, const struct matroska_codec_track* t) {
+  const struct sub_survey* s = context;
+  return t->number == s->track && t->type == 17 && t->enabled && t->supported &&
+         !t->encoding_count && !t->unsupported_encoding &&
+         sub_codec_from_matroska(t->codec_id) == SUB_CODEC_ASS;
+}
+
+// A paused window can paint exactly once after the decoder wakes it.
+// Make a verified draft eligible before the wake. Keep the queue lock
+// and all allocation or disposal outside the playback mutex.
+void sub_local_accept(void) {
+  if (local_text.serial && local_text.verified_source && !local_text.published)
+    InterlockedExchange(&local_text.survey->accepted_serial, (LONG)local_text.serial);
+}
+
+void sub_local_publish(void) {
+  local_text.published = true;
+  if (!local_text.first) return;
+  struct sub_survey* s = local_text.survey;
+  struct sub_packet* discarded = NULL;
+  if (TryAcquireSRWLockExclusive(&s->lock)) {
+    while (local_text.first) {
+      struct sub_packet* q = local_text.first;
+      local_text.first = q->next;
+      if (!s->stopped && !s->done && q->packet.offset > s->last_offset &&
+          s->local_count < LOCAL_LIMIT) {
+        q->next = NULL;
+        if (s->last) s->last->next = q;
+        else s->first = q;
+        s->last = q;
+        ++s->local_count;
+      } else {
+        q->next = discarded;
+        discarded = q;
+      }
+    }
+    WakeConditionVariable(&s->changed);
+    ReleaseSRWLockExclusive(&s->lock);
+  } else discarded = local_text.first;
+  local_text.first = local_text.last = NULL;
+  local_text.count = 0;
+  free_packets(discarded);
+}
+
+static bool local_packet(void* context, const struct matroska_codec_packet* p) {
+  struct sub_survey* s = context;
+  if (!p->has_pts || !p->data || !p->size || p->track != s->track || p->lace_count != 1)
+    return false;
+  if (p->size > LOCAL_PACKET || p->duration_ns <= 0 || local_text.count >= LOCAL_BATCH)
+    return true;
+  if (!TryAcquireSRWLockShared(&s->lock)) return true;
+  bool done = s->stopped || s->done || s->local_count == LOCAL_LIMIT;
+  bool useful = p->offset > s->last_offset;
+  ReleaseSRWLockShared(&s->lock);
+  if (done || !useful) return !done;
+  struct sub_packet* q = copy_packet(p, true);
+  if (!q) return false;
+  if (local_text.last) local_text.last->next = q;
+  else local_text.first = q;
+  local_text.last = q;
+  ++local_text.count;
+  if (local_text.published) sub_local_publish();
+  return true;
+}
+
+struct matroska_observer* sub_local_observer(FILE* input) {
+  struct sub_survey* s = local_text.survey;
+  if (!s) return NULL;
+  free_packets(local_text.first);
+  local_text.first = local_text.last = NULL;
+  local_text.count = 0;
+  local_text.published = false;
+  local_text.verified_source = false;
+  if (!TryAcquireSRWLockShared(&s->lock)) return NULL;
+  // Matroska ASS/SSA carries explicit ReadOrder. Other codecs depend
+  // on sequential arrival order or previous display state.
+  bool ok = !s->stopped && !s->done && s->track && s->codec == SUB_CODEC_ASS &&
+            s->local_count < LOCAL_LIMIT;
+  struct video_file_stamp stamp = s->stamp;
+  ReleaseSRWLockShared(&s->lock);
+  if (!ok || !same_file(input, &stamp)) return NULL;
+  local_text.verified_source = true;
+  local_text.observer = (struct matroska_observer){.source = input, .context = s,
+                                                  .on_track = local_track, .on_packet = local_packet};
+  return &local_text.observer;
+}
+
+static bool lend_packet(void* context, const struct matroska_codec_packet* p) {
+  struct sub_survey* s = context;
+  if (!p->has_pts || !p->data || !p->size || p->size > SCAN_CHUNK || p->lace_count != 1) {
+    stop_survey(s);
+    return false;
+  }
+  size_t bytes = sizeof(struct sub_packet) + (size_t)p->size;
+  struct sub_packet* q = copy_packet(p, false);
+  AcquireSRWLockExclusive(&s->lock);
+  bool ok = !s->stopped && q && s->track && p->track == s->track &&
+            p->offset > s->last_offset && s->packets < SURVEY_PACKETS &&
+            bytes <= SURVEY_BYTES - s->bytes;
+  if (ok) {
+    if (s->last) s->last->next = q;
+    else s->first = q;
+    s->last = q;
+    s->bytes += bytes;
+    s->last_offset = p->offset;
+    ++s->packets;
+  } else s->stopped = true;
+  WakeConditionVariable(&s->changed);
+  ReleaseSRWLockExclusive(&s->lock);
+  if (!ok) free(q);
+  return ok;
+}
+
+bool sub_survey_start(struct sub_survey* s, FILE* source, struct matroska_observer* observer) {
+  struct video_file_stamp stamp;
+  if (!s || !observer) return false;
+  AcquireSRWLockShared(&s->lock);
+  bool needed = !s->stopped && !s->done && !s->pin;
+  ReleaseSRWLockShared(&s->lock);
+  if (!needed || !file_stamp(source, &stamp) || !stamp.file) return false;
+  HANDLE pin = ReOpenFile((HANDLE)_get_osfhandle(_fileno(source)), GENERIC_READ, FILE_SHARE_READ, 0);
+  if (pin == INVALID_HANDLE_VALUE) return false;
+  AcquireSRWLockExclusive(&s->lock);
+  bool ok = !s->stopped && !s->done && !s->pin;
+  if (ok) {
+    s->stamp = stamp;
+    s->pin = pin;
+    *observer = (struct matroska_observer){.source = source, .context = s,
+                                          .on_track = lend_track, .on_packet = lend_packet};
+  }
+  ReleaseSRWLockExclusive(&s->lock);
+  if (!ok) CloseHandle(pin);
+  return ok;
+}
+
+void sub_survey_finish(struct sub_survey* s, bool complete) {
+  if (!s) return;
+  AcquireSRWLockExclusive(&s->lock);
+  s->done = true;
+  s->complete = complete;
+  WakeConditionVariable(&s->changed);
+  ReleaseSRWLockExclusive(&s->lock);
+  sub_survey_release(s);
+}
+
+// A pinned byte range identifies the text, but a different enclosing
+// Cluster or BlockGroup can assign the same bytes a different interval.
+// Retain the timing and physical identity, never the borrowed payload.
+struct sub_packet_id {
+  uint64_t track, offset, size, cluster, block;
+  int64_t pts, duration;
+};
+
+static struct sub_packet_id packet_id(const struct matroska_codec_packet* p) {
+  return (struct sub_packet_id){p->track, p->offset, p->size, p->cluster_offset, p->block_offset,
+                                p->pts_ns, p->duration_ns};
+}
+
+static bool confirms_packet(const struct sub_packet_id* id, const struct matroska_codec_packet* p) {
+  return p->has_pts && p->data && p->lace_count == 1 && !p->lace_index &&
+         p->track == id->track && p->offset == id->offset && p->size == id->size &&
+         p->cluster_offset == id->cluster && p->block_offset == id->block &&
+         p->pts_ns == id->pts && p->duration_ns == id->duration;
+}
+
 struct sub_index {
   CRITICAL_SECTION lock;
   HANDLE thread;
@@ -61,6 +354,14 @@ struct sub_index {
   bool has_decoder[MAX_SUB_TRACKS];
   uint32_t track_count;
   bool tracks_known;
+  bool watch_tracks;
+  const struct sub_track* watch_track;
+  int64_t watch_pts;
+  struct sub_event* draft;
+  struct sub_packet_id draft_id, tentative[LOCAL_LIMIT];
+  uint32_t tentative_count;
+  unsigned draft_serial;
+  bool draft_hinted;
   int default_track, japanese_track;
   struct sub_font fonts[MAX_FONTS];
   uint32_t font_count;
@@ -72,6 +373,11 @@ struct sub_index {
   struct pending_track pending[MAX_SUB_TRACKS];
   uint32_t pending_count;
   FILE* side;  // second handle for attachment data
+  struct sub_survey* survey;
+  bool has_aac, has_avc;
+  uint64_t attachment_offsets[MAX_FONTS];
+  uint64_t* seen;
+  size_t seen_count;
   uint8_t* block;
   size_t block_capacity;
   // Optional numeric trace, owned exclusively by the index thread.
@@ -93,6 +399,21 @@ static void indexer_unlock(struct sub_index* index) {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 }
 
+void sub_index_watch(struct sub_index* index, const struct sub_track* track, int64_t pts, bool paused) {
+  index->watch_tracks = paused && !index->tracks_known;
+  index->watch_track = paused ? track : NULL;
+  index->watch_pts = pts;
+}
+
+// Coalesce arrivals until the next paint. Consume under the index lock,
+// invalidate outside it. A paint may rearm for the very same PTS because
+// a later packet can still overlap an already visible event.
+static bool consume_watch(struct sub_index* index) {
+  index->watch_tracks = false;
+  index->watch_track = NULL;
+  return index->window && !index->cancel;
+}
+
 static FILE* open_read(const wchar_t* path) {
   FILE* file = NULL;
   if (_wfopen_s(&file, path, L"rb")) return NULL;
@@ -107,6 +428,16 @@ static FILE* open_read(const wchar_t* path) {
 
 static FILE* open_segment(const struct sub_index* index) {
   return index->roster ? matroska_roster_open(index->roster, index->source) : open_read(index->path);
+}
+
+static bool read_bytes(const struct sub_index* index, FILE* file, uint8_t* data, size_t size) {
+  while (size && !index->cancel) {
+    size_t n = size > (1u << 20) ? (1u << 20) : size;
+    if (fread(data, 1, n, file) != n) return false;
+    data += n;
+    size -= n;
+  }
+  return !size && !index->cancel;
 }
 
 static void append_track(struct sub_index* index, struct sub_track* track,
@@ -181,14 +512,15 @@ static void load_sidecars(struct sub_index* index) {
     if (!_fseeki64(file, 0, SEEK_END)) size = _ftelli64(file);
     if (size > 0 && size <= MAX_SIDECAR_BYTES && !_fseeki64(file, 0, SEEK_SET)) {
       data = malloc((size_t)size);
-      if (data && fread(data, 1, (size_t)size, file) != (size_t)size) {
+      if (data && !read_bytes(index, file, data, (size_t)size)) {
         free(data);
         data = NULL;
       }
     }
     fclose(file);
     if (!data) continue;
-    struct sub_track* track = sub_track_parse_file(kinds[k].codec, data, (size_t)size);
+    struct sub_track* track = sub_track_parse_file_cancellable(kinds[k].codec, data, (size_t)size,
+                                                               &index->cancel);
     free(data);
     if (!track) continue;
     snprintf(track->name, sizeof track->name, "%s", kinds[k].name);
@@ -202,6 +534,9 @@ static void load_sidecars(struct sub_index* index) {
 static bool survey_track(void* context, const struct matroska_codec_track* t) {
   struct sub_index* index = context;
   if (index->cancel) return false;
+  if (t->codec == MATROSKA_AAC && t->supported) index->has_aac = true;
+  if (t->codec == MATROSKA_AVC && t->supported && !t->codec_delay_ns && !t->rescaled_time)
+    index->has_avc = true;
   if (t->codec != MATROSKA_SUBTITLE || t->type != 17) return true;
   // FFmpeg ignores FlagEnabled: disabled tracks are listed only when no
   // enabled subtitle track exists (index_matroska).
@@ -263,7 +598,9 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
       MOONSHOT_STAGE(103, index->source, index->scanned_packets, packet->pts_ns,
                      packet->offset, SIZE_MAX - index->read_remaining);
   }
-  indexer_lock(index);
+  // This thread owns the decoders and has finished appending tracks.
+  // Readers only examine immutable labels and published events. Keep
+  // inflation, text parsing and PGS pixel conversion off the paint lock.
   struct sub_track* track = NULL;
   uint32_t slot = 0;
   for (uint32_t i = 0; i < index->track_count; ++i) {
@@ -277,7 +614,9 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
   const uint8_t* data = packet->data;
   size_t size = (size_t)packet->size;
   struct matroska_frame_decoder scratch = {0};
-  if (track && index->has_decoder[slot]) {
+  if (!track) return true;
+  bool failed = false;
+  if (index->has_decoder[slot]) {
     // Header stripping and zlib (Wuffs std/zlib) through the shared decoder.
     struct matroska_frame_decoder* decoder = &index->decoders[slot];
     if (index->roster) {
@@ -286,26 +625,42 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
       scratch = *decoder;
       decoder = &scratch;
     }
-    if (matroska_frame_decode(decoder, packet->data, (size_t)packet->size, &data, &size)) {
-      track->parse_failures++;
-      if (index->roster) index->discard = true;
-      track = NULL;
-    }
+    failed = matroska_frame_decode(decoder, packet->data, (size_t)packet->size, &data, &size) != NULL;
   }
-  if (track && !sub_track_add_block(track, data, size, packet->pts_ns, packet->duration_ns) &&
-      index->roster) index->discard = true;
+  struct sub_pending_block block = {0};
+  if (!failed)
+    sub_track_prepare_block(track, data, size, packet->pts_ns, packet->duration_ns, &block);
+  if (track->codec == SUB_CODEC_ASS) block.event.source_offset = packet->offset;
   if (index->roster) {
     scratch.strip = NULL;
     matroska_frame_decoder_free(&scratch);
+    // Linked tracks stay private until the entire scan succeeds.
+    if (!sub_track_commit_block(track, &block)) index->discard = true;
+    return !index->discard;
   }
+  indexer_lock(index);
+  const struct sub_event* ev = &block.event;
+  const int64_t pts = index->watch_pts;
+  bool affects = ev->run_count && ev->start_ns <= pts && pts < ev->end_ns;
+  sub_track_commit_block(track, &block);
+  // PGS display sets are initially open-ended. Don't repeatedly repaint
+  // old bitmaps en route to a late seek. Wake on a confirmed interval
+  // containing the target, an explicit clear, or the final EOF paint.
+  if (block.replace_pgs && block.previous_start_ns <= pts && pts != INT64_MAX)
+    affects = ev->start_ns > pts || !ev->bitmap_count;
+  bool repaint = affects && track == index->watch_track && consume_watch(index);
   indexer_unlock(index);
-  return !index->discard;
+  if (repaint) InvalidateRect(index->window, NULL, FALSE);
+  return !index->cancel;
 }
 
 static bool on_attachment(void* context, const struct matroska_attachment* a) {
   struct sub_index* index = context;
   if (index->cancel) return false;
   if (!a->font || !a->data_size || a->data_size > MAX_FONT_BYTES || !index->side) return true;
+  // A fallback after the early attachment survey can visit the same blob.
+  for (uint32_t i = 0; i < index->font_count; ++i)
+    if (a->data_offset && index->attachment_offsets[i] == a->data_offset) return true;
   indexer_lock(index);
   bool room = index->font_count < MAX_FONTS && a->data_size <= index->font_limit - index->font_total;
   indexer_unlock(index);
@@ -315,14 +670,17 @@ static bool on_attachment(void* context, const struct matroska_attachment* a) {
   LARGE_INTEGER began = {0};
   if (MOONSHOT_STAGE_ENABLED()) QueryPerformanceCounter(&began);
   if (a->data_offset > INT64_MAX || _fseeki64(index->side, (long long)a->data_offset, SEEK_SET) ||
-      fread(data, 1, (size_t)a->data_size, index->side) != a->data_size) {
+      !read_bytes(index, index->side, data, (size_t)a->data_size)) {
     free(data);
     return true;
   }
   indexer_lock(index);
+  index->attachment_offsets[index->font_count] = a->data_offset;
   index->fonts[index->font_count++] = (struct sub_font){data, (size_t)a->data_size};
   index->font_total += (size_t)a->data_size;
+  bool repaint = index->watch_track && consume_watch(index);
   indexer_unlock(index);
+  if (repaint) InvalidateRect(index->window, NULL, FALSE);
   if (MOONSHOT_STAGE_ENABLED()) {
     LARGE_INTEGER end;
     QueryPerformanceCounter(&end);
@@ -330,6 +688,243 @@ static bool on_attachment(void* context, const struct matroska_attachment* a) {
                    index->font_total, end.QuadPart - began.QuadPart);
   }
   return true;
+}
+
+// The parser owns the draft until a matching video landing. These two
+// operations share the index lock with the consumer of the serial queue.
+static void discard_draft(struct sub_index* index) {
+  sub_event_free(index->draft);
+  index->draft = NULL;
+}
+
+const struct sub_event* sub_index_seek_draft(struct sub_index* index, const struct sub_track* track,
+                                             unsigned serial, bool pending, int64_t pts) {
+  struct sub_event* e = index->draft;
+  if (!e || serial != index->draft_serial || track != index->tracks[0]) return NULL;
+  if (pending) {
+    if (index->draft_hinted) return NULL;
+    index->draft_hinted = true;
+    return e;
+  }
+  if ((unsigned)InterlockedCompareExchange(&index->survey->accepted_serial, 0, 0) != serial)
+    return NULL;
+  // No resizing or sorted insertion on the paint thread. The indexer
+  // may have caught up since the probe. In that case defer to it.
+  if (e->start_ns <= pts && pts < e->end_ns && track->event_count < track->event_capacity &&
+      (!track->event_count || track->events[track->event_count - 1].start_ns < e->start_ns) &&
+      index->tentative_count < LOCAL_LIMIT) {
+    struct sub_pending_block b = {.event = *e, .ok = true};
+    if (sub_track_commit_block(index->tracks[0], &b))
+      index->tentative[index->tentative_count++] = index->draft_id;
+    free(e);
+    index->draft = NULL;
+  } else discard_draft(index);
+  return NULL;
+}
+
+// At most LOCAL_LIMIT extra packets over the entire index lifetime.
+// A duplicate local packet proves nothing. Only a matching serial
+// packet can confirm an event. Retract a contradicted event before
+// passing the serial packet to the normal parser, even on fallback.
+static bool tentative_packet(struct sub_index* index, const struct matroska_codec_packet* p, bool local) {
+  EnterCriticalSection(&index->lock);
+  if (index->draft && index->draft->source_offset == p->offset) discard_draft(index);
+  for (uint32_t i = 0; i < index->tentative_count; i++) {
+    if (index->tentative[i].offset != p->offset) continue;
+    bool keep = local || confirms_packet(&index->tentative[i], p);
+    if (!local) index->tentative[i] = index->tentative[--index->tentative_count];
+    if (!keep) sub_track_retract_ass(index->tracks[0], &p->offset, 1);
+    LeaveCriticalSection(&index->lock);
+    if (!keep && index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
+    return keep;
+  }
+  if (local) index->tentative[index->tentative_count++] = packet_id(p);
+  LeaveCriticalSection(&index->lock);
+  return false;
+}
+
+// On the shared indexer's pinned handle, find an advertised subtitle
+// interval spanning the target. Reparse from the actual Cluster header
+// (never a raw byte search or a CueRelativePosition shortcut). Both passes
+// use the Wuffs EBML reader with recovery disabled and one shared I/O cap.
+enum { PROBE_BYTES = 2 << 20, PROBE_STEPS = 16384, PROBE_REQUESTS = 8 };
+struct text_probe {
+  struct sub_survey* survey;
+  unsigned serial, steps;
+  uint64_t pts;
+  struct matroska_cue cue;
+  struct sub_packet* match;
+};
+
+static bool probe_live(void* context) {
+  struct text_probe* q = context;
+  struct sub_survey* s = q->survey;
+  // The reader checks both refills and element boundaries, including
+  // nested metadata. Sample cancellation without contending per element.
+  if (++q->steps > PROBE_STEPS) return false;
+  if ((q->steps & 63) != 1) return true;
+  AcquireSRWLockShared(&s->lock);
+  bool live = !s->stopped && !s->done && s->request_serial == q->serial;
+  ReleaseSRWLockShared(&s->lock);
+  return live;
+}
+
+static bool probe_track(void* context, const struct matroska_codec_track* t) {
+  const struct text_probe* q = context;
+  return local_track(q->survey, t) && !t->codec_delay_ns && !t->rescaled_time;
+}
+
+static bool probe_cue(void* context, const struct matroska_cue* cue) {
+  struct text_probe* q = context;
+  if (cue->track == q->survey->track && cue->time_ns <= q->pts &&
+      q->pts - cue->time_ns < cue->duration_ns && cue->time_ns >= q->cue.time_ns)
+    q->cue = *cue;
+  return true;
+}
+
+static bool probe_packet(void* context, const struct matroska_codec_packet* p) {
+  struct text_probe* q = context;
+  if (p->cluster_offset != q->cue.cluster_offset || p->track != q->cue.track) return false;
+  if (!p->has_pts || p->pts_ns != (int64_t)q->cue.time_ns ||
+      p->duration_ns != (int64_t)q->cue.duration_ns) return true;
+  if (p->data && p->size && p->size <= LOCAL_PACKET && p->lace_count == 1)
+    q->match = copy_packet(p, true);
+  return false;  // stop immediately after the complete, matching BlockGroup
+}
+
+static void probe_text(struct sub_index* index, FILE* file, unsigned serial, int64_t pts) {
+  struct sub_survey* s = index->survey;
+  struct text_probe q = {.survey = s, .serial = serial, .pts = (uint64_t)pts};
+  size_t remaining = PROBE_BYTES;
+  struct matroska_scan_options scan = {
+      .chunk_size = SCAN_CHUNK, .only_track = s->track, .subtitles = true,
+      .strict = true, .metadata_only = true, .on_cue = probe_cue,
+      .cancel = &index->cancel, .read_budget = &remaining, .read_live = probe_live, .read_context = &q};
+  if (fseek(file, 0, SEEK_SET) ||
+      !matroska_scan_with_options(file, &scan, &q, probe_track, NULL) ||
+      !q.cue.cluster_offset || fseek(file, 0, SEEK_SET)) return;
+  scan.metadata_only = false;
+  scan.on_cue = NULL;
+  scan.start_cluster_offset = q.cue.cluster_offset;
+  scan.sparse_blocks = scan.read_payloads = true;
+  scan.max_packets = LOCAL_BATCH;
+  matroska_scan_with_options(file, &scan, &q, probe_track, probe_packet);
+  if (!q.match) return;
+  const struct matroska_codec_packet* p = &q.match->packet;
+  AcquireSRWLockExclusive(&s->lock);
+  bool active = !s->stopped && !s->done && s->request_serial == serial &&
+                p->offset > s->last_offset && s->local_count < LOCAL_LIMIT;
+  if (active) ++s->local_count;  // Reserve before publication, including discarded drafts.
+  ReleaseSRWLockExclusive(&s->lock);
+  for (uint32_t i = 0; active && i < index->tentative_count; i++)
+    if (index->tentative[i].offset == p->offset) active = false;
+  if (active && !index->cancel && same_file(file, &s->stamp)) {
+    struct sub_event* draft = malloc(sizeof *draft);
+    if (draft) {
+      struct sub_pending_block block;
+      sub_track_prepare_block(index->tracks[0], p->data, (size_t)p->size, p->pts_ns,
+                              p->duration_ns, &block);
+      *draft = block.event;
+      draft->source_offset = p->offset;
+      if (block.ok && draft->run_count) {
+        indexer_lock(index);
+        index->draft = draft;
+        index->draft_id = packet_id(p);
+        index->draft_serial = serial;
+        index->draft_hinted = false;
+        indexer_unlock(index);
+        MOONSHOT_STAGE(117, serial, p->pts_ns, p->duration_ns, PROBE_BYTES - remaining, q.steps);
+        if (index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
+      } else sub_event_free(draft);
+    }
+  }
+  free(q.match);
+}
+
+// On a partial transfer the ordinary parser rechecks the structure. Skip
+// only packets actually delivered, never a timestamp range or a Cluster.
+static bool resume_block(void* context, const struct matroska_codec_packet* p) {
+  struct sub_index* index = context;
+  if (index->cancel) return false;
+  size_t lo = 0, hi = index->seen_count;
+  while (lo < hi) {
+    size_t i = lo + (hi - lo) / 2;
+    if (index->seen[i] == p->offset) return true;
+    if (index->seen[i] < p->offset) lo = i + 1;
+    else hi = i;
+  }
+  return tentative_packet(index, p, false) || on_block(context, p);
+}
+
+static bool shared_blocks(struct sub_index* index, FILE* file,
+                          const struct matroska_scan_options* blocks) {
+  struct sub_survey* s = index->survey;
+  if (!s || !index->has_aac || !index->side || index->pending_count != 1 ||
+      !index->enabled_subtitles || index->unsupported || !index->track_count) return false;
+  const struct sub_track* track = index->tracks[0];
+  if (track->codec != SUB_CODEC_ASS && track->codec != SUB_CODEC_SRT) return false;
+  // Only an AVC seek directory on the original clock can initiate a
+  // shared scan. Skip the rendezvous for every other video codec.
+  AcquireSRWLockExclusive(&s->lock);
+  if (index->has_avc && !s->stopped && !s->done && !s->track)
+    SleepConditionVariableSRW(&s->changed, &s->lock, SURVEY_START_MS, 0);
+  bool joined = !s->stopped && s->track && s->track == track->track_number && s->codec == track->codec;
+  struct video_file_stamp stamp = s->stamp;
+  ReleaseSRWLockExclusive(&s->lock);
+  if (!joined || !same_file(file, &stamp) || !same_file(index->side, &stamp)) return false;
+
+  // The shared scan lends only selected Blocks. Keep font delivery on
+  // this thread and use the exact same attachment rules as a full scan.
+  struct matroska_scan_options headers = *blocks;
+  headers.metadata_only = true;
+  if (!matroska_scan_with_options(file, &headers, index, ignore_track, NULL)) return false;
+  size_t capacity = 0;
+  unsigned serial = 0, probes = 0;
+  for (;;) {
+    AcquireSRWLockExclusive(&s->lock);
+    while (!s->first && !s->done && !s->stopped && serial == s->request_serial)
+      SleepConditionVariableSRW(&s->changed, &s->lock, INFINITE, 0);
+    if (!s->stopped && !s->done && serial != s->request_serial) {
+      serial = s->request_serial;
+      int64_t pts = s->request_pts;
+      ReleaseSRWLockExclusive(&s->lock);
+      indexer_lock(index);
+      discard_draft(index);
+      indexer_unlock(index);
+      if (probes++ < PROBE_REQUESTS) probe_text(index, file, serial, pts);
+      continue;
+    }
+    struct sub_packet* q = s->first;
+    if (q) {
+      s->first = q->next;
+      if (!s->first) s->last = NULL;
+      if (!q->local) s->bytes -= sizeof *q + (size_t)q->packet.size;
+    }
+    bool complete = s->done && s->complete && !s->stopped;
+    ReleaseSRWLockExclusive(&s->lock);
+    if (!q) return complete;
+    if (q->local) {
+      bool ok = true;
+      if (!tentative_packet(index, &q->packet, true)) {
+        ok = on_block(index, &q->packet);
+        MOONSHOT_STAGE(115, index->source, q->packet.track, q->packet.pts_ns,
+                       q->packet.offset, q->packet.duration_ns);
+      }
+      free(q);
+      if (!ok) return false;
+      continue;
+    }
+    if (index->seen_count == capacity) {
+      capacity = capacity ? 2 * capacity : 256;
+      uint64_t* seen = realloc(index->seen, capacity * sizeof *seen);
+      if (!seen) { free(q); return false; }
+      index->seen = seen;
+    }
+    bool ok = tentative_packet(index, &q->packet, false) || on_block(index, &q->packet);
+    index->seen[index->seen_count++] = q->packet.offset;
+    free(q);
+    if (!ok) return false;
+  }
 }
 
 static void choose_default(struct sub_index* index) {
@@ -376,7 +971,7 @@ static void index_matroska(struct sub_index* index) {
         memcpy(private_data, p->info.private_data, (size_t)p->private_size);
       } else if (private_data &&
                  (_fseeki64(file, (long long)p->private_offset, SEEK_SET) ||
-                  fread(private_data, 1, (size_t)p->private_size, file) != p->private_size)) {
+                  !read_bytes(index, file, private_data, (size_t)p->private_size))) {
         free(private_data);
         private_data = NULL;
       }
@@ -414,7 +1009,9 @@ static void index_matroska(struct sub_index* index) {
     indexer_lock(index);
     choose_default(index);
     index->tracks_known = true;
+    bool repaint = index->watch_tracks && created && consume_watch(index);
     indexer_unlock(index);
+    if (repaint) InvalidateRect(index->window, NULL, FALSE);
   }
   if (created && !index->cancel && !index->discard && !fseek(file, 0, SEEK_SET)) {
     // Scan the blocks once. Large unmapped payloads can be skipped by seeking.
@@ -423,9 +1020,36 @@ static void index_matroska(struct sub_index* index) {
     index->side = open_segment(index);
     const struct matroska_scan_options blocks = {
         .read_budget = count, .chunk_size = SCAN_CHUNK, .codec_mask = UINT32_C(1) << MATROSKA_SUBTITLE,
-        .read_payloads = true, .subtitles = true, .allow_header_stripping = true, .allow_zlib = true,
+        // Match the survey's fallback when every subtitle track is disabled.
+        .map_disabled = !index->enabled_subtitles,
+        // Keep the 64 KiB skip threshold. Shrink refills only when the
+        // gaps between large ignored blocks have proved small.
+        .sparse_blocks = true, .read_payloads = true, .subtitles = true,
+        .allow_header_stripping = true, .allow_zlib = true,
         .on_attachment = on_attachment, .cancel = &index->cancel};
-    bool ok = matroska_scan_with_options(file, &blocks, index, ignore_track, on_block);
+    bool ok = shared_blocks(index, file, &blocks);
+    if (index->survey) {
+      stop_survey(index->survey);
+      indexer_lock(index);
+      discard_draft(index);
+      indexer_unlock(index);
+      MOONSHOT_STAGE(114, index->source, index->tracks[0]->track_number,
+                     index->seen_count, ok, index->cancel);
+    }
+    if (!ok && !index->cancel && !fseek(file, 0, SEEK_SET))
+      ok = matroska_scan_with_options(file, &blocks, index, ignore_track,
+                                      (index->seen_count || index->tentative_count) ? resume_block : on_block);
+    if (index->tentative_count && !index->cancel) {
+      uint64_t offsets[LOCAL_LIMIT];
+      for (uint32_t i = 0; i < index->tentative_count; ++i) offsets[i] = index->tentative[i].offset;
+      indexer_lock(index);
+      sub_track_retract_ass(index->tracks[0], offsets, index->tentative_count);
+      indexer_unlock(index);
+      MOONSHOT_STAGE(116, index->source, index->tentative_count, ok, 0, 0);
+    }
+    free(index->seen);
+    index->seen = NULL;
+    index->seen_count = 0;
     MOONSHOT_STAGE(104, index->source, index->scanned_packets, SIZE_MAX - index->read_remaining,
                    ok, index->cancel);
     if (!ok && index->roster) index->discard = true;
@@ -449,9 +1073,26 @@ static unsigned __stdcall index_thread(void* context) {
   struct sub_index* index = context;
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   index_matroska(index);
+  if (index->survey) {
+    struct sub_survey* s = index->survey;
+    AcquireSRWLockExclusive(&s->lock);
+    s->stopped = true;
+    struct sub_packet* packets = s->first;
+    HANDLE pin = s->pin;
+    s->first = s->last = NULL;
+    s->pin = NULL;
+    ReleaseSRWLockExclusive(&s->lock);
+    // Release on this worker even if the viewer stays open for hours.
+    free_packets(packets);
+    if (pin) CloseHandle(pin);
+  }
   // Sibling tracks and font bytes remain private until the complete scan
   // succeeds. No renderer job can hold a pointer to a discarded index.
-  if (index->roster && (index->discard || index->cancel)) release_contents(index);
+  if (index->roster) {
+    for (uint32_t i = 0; i < index->track_count && !index->discard && !index->cancel; ++i)
+      sub_track_finish(index->tracks[i]);
+    if (index->discard || index->cancel) release_contents(index);
+  }
   indexer_lock(index);
   if (!index->tracks_known) {
     indexer_unlock(index);
@@ -461,10 +1102,7 @@ static unsigned __stdcall index_thread(void* context) {
     index->tracks_known = true;
   }
   for (uint32_t i = 0; i < index->track_count; ++i) {
-    if (!index->tracks[i]->complete) {
-      sub_track_finish(index->tracks[i]);
-      index->tracks[i]->complete = true;
-    }
+    if (!index->tracks[i]->complete) sub_track_finish(index->tracks[i]);
   }
   bool any = index->track_count != 0;
   indexer_unlock(index);
@@ -478,7 +1116,8 @@ static unsigned __stdcall index_thread(void* context) {
 }
 
 static struct sub_index* open_index(const wchar_t* path, struct matroska_roster* roster,
-                                    size_t source, void* window, size_t linked_storage) {
+                                    size_t source, void* window, size_t linked_storage,
+                                    struct sub_survey* survey) {
   struct sub_index* index = calloc(1, sizeof *index);
   if (!index) return NULL;
   if (path) index->path = _wcsdup(path);
@@ -497,8 +1136,10 @@ static struct sub_index* open_index(const wchar_t* path, struct matroska_roster*
     free(index);
     return NULL;
   }
+  index->survey = sub_survey_retain(survey);
   index->thread = (HANDLE)_beginthreadex(NULL, 0, index_thread, index, 0, NULL);
   if (!index->thread) {
+    sub_survey_release(index->survey);
     DeleteCriticalSection(&index->lock);
     matroska_roster_release(index->roster);
     free(index->path);
@@ -510,16 +1151,19 @@ static struct sub_index* open_index(const wchar_t* path, struct matroska_roster*
 
 struct sub_index* sub_index_open(const wchar_t* path, void* window) {
   if (!path || !*path) return NULL;
-  return open_index(path, NULL, 0, window, 0);
+  return open_index(path, NULL, 0, window, 0, NULL);
 }
 
 struct sub_index* sub_index_open_linked(struct matroska_roster* roster, size_t source, void* window) {
   if (!source || source >= matroska_roster_count(roster)) return NULL;
-  return open_index(NULL, roster, source, window, MAX_LINKED_STORAGE);
+  return open_index(NULL, roster, source, window, MAX_LINKED_STORAGE, NULL);
 }
 
 void sub_index_cancel(struct sub_index* index) {
-  if (index) InterlockedExchange(&index->cancel, 1);
+  if (index) {
+    InterlockedExchange(&index->cancel, 1);
+    stop_survey(index->survey);
+  }
 }
 
 void sub_index_close(struct sub_index* index) {
@@ -527,6 +1171,7 @@ void sub_index_close(struct sub_index* index) {
   sub_index_cancel(index);
   WaitForSingleObject(index->thread, INFINITE);
   CloseHandle(index->thread);
+  sub_survey_release(index->survey);
   release_contents(index);
   DeleteCriticalSection(&index->lock);
   matroska_roster_release(index->roster);
@@ -536,6 +1181,16 @@ void sub_index_close(struct sub_index* index) {
 }
 
 void sub_index_lock(struct sub_index* index) { EnterCriticalSection(&index->lock); }
+bool sub_index_try_lock(struct sub_index* index) { return TryEnterCriticalSection(&index->lock) != 0; }
+bool sub_index_pgs_pending(const struct sub_track* track, int64_t pts, int64_t landing) {
+  if (!track || track->codec != SUB_CODEC_PGS || track->complete || landing == INT64_MIN) return false;
+  uint32_t active = sub_track_previous_active(track, pts, sub_track_after(track, pts));
+  if (!active) return false;
+  const struct sub_event* e = &track->events[active - 1];
+  // An exact onset, ordinary playback and later onsets stay immediate.
+  // A following set (even a clear) or EOF confirms the entire interval.
+  return e->end_ns == INT64_MAX && e->start_ns < landing && e->start_ns < pts;
+}
 void sub_index_unlock(struct sub_index* index) { LeaveCriticalSection(&index->lock); }
 static bool published(const struct sub_index* index) { return !index->roster || index->tracks_known; }
 uint32_t sub_index_track_count(const struct sub_index* index) {
@@ -578,9 +1233,15 @@ const void* sub_index_font(const struct sub_index* index, uint32_t i, size_t* si
 uint32_t sub_index_unsupported_tracks(const struct sub_index* index) { return index->unsupported; }
 
 void sub_sources_open(struct sub_sources* sources, const wchar_t* path, void* window) {
+  sub_sources_open_survey(sources, path, window, NULL);
+}
+
+void sub_sources_open_survey(struct sub_sources* sources, const wchar_t* path, void* window,
+                             struct sub_survey* survey) {
   memset(sources, 0, sizeof *sources);
   sources->window = window;
-  sources->indexes[0] = sub_index_open(path, window);
+  if (path && *path) sources->indexes[0] = open_index(path, NULL, 0, window, 0, survey);
+  if (!sources->indexes[0]) stop_survey(survey);
   sources->attempted[0] = true;
 }
 

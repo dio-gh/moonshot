@@ -138,6 +138,7 @@ pri func decoder.set_neutral_chroma!(picture: slice base.u8, luma_samples: base.
 }
 
 pri struct color_frame_layout?(
+    private_filter : base.bool,
     width_mi : base.u32[..= 16384],
     height_mi : base.u32[..= 16384],
     sb_log2 : base.u32[..= 5],
@@ -153,11 +154,26 @@ pri struct color_frame_layout?(
     restoration_start : base.u64,
 )
 
+// On an eight-sample boundary the padded luma dimensions are the visible
+// dimensions. Every supported chroma divisor divides both dimensions, so
+// the same holds for chroma regardless of sample depth. Superres changes
+// the output stride even when the coded width is aligned.
+pri func frame_header.tight_color_planes() base.bool {
+    return (this.width == this.output_width()) and (((this.width | this.height) & 7) == 0)
+}
+
 // An aligned, unfiltered key has no metadata or padding in its workspace.
 // Its private output can serve as the entire reconstruction buffer.
 pri func decoder.key_fits_cell() base.bool {
-    return this.frame.is_420() and (not this.frame.twelve) and (this.frame.width == this.frame.output_width()) and this.frame.no_filter and (((this.frame.width | this.frame.height) & 7) == 0) and
-            ((this.yuv420_workbuf_len() as base.u64) == this.frame.color_picture_bytes(bit_depth: this.sequence.bit_depth))
+    return this.frame.tight_color_planes() and this.frame.no_filter and
+            ((this.yuv_workbuf_len() as base.u64) == this.frame.color_picture_bytes(bit_depth: this.sequence.bit_depth))
+}
+
+// Only the final out-of-place filter may target the unpublished cell.
+// Restoration still needs both deblocked and CDEF samples as input.
+pri func decoder.key_filter_fits_cell() base.bool {
+    return this.frame.tight_color_planes() and (this.frame.restoration_active or
+            ((this.frame.cdef_y_strengths | this.frame.cdef_uv_strengths) <> 0))
 }
 
 pri func decoder.decode_color!(dst: slice base.u8, workbuf: slice base.u8,
@@ -180,7 +196,8 @@ pri func decoder.decode_color!(dst: slice base.u8, workbuf: slice base.u8,
     if direct {
         work = args.dst
     }
-    status = this.prepare_color_frame!(workbuf: work, output_len: args.dst.length(), spatial: args.spatial)
+    status = this.prepare_color_frame!(workbuf: work, output_len: args.dst.length(), spatial: args.spatial,
+            private_filter: args.private_cell and args.spatial and this.key_filter_fits_cell())
     if not status.is_ok() {
         return status
     }
@@ -215,7 +232,7 @@ pri func decoder.decode_color!(dst: slice base.u8, workbuf: slice base.u8,
 }
 
 pri func decoder.prepare_color_frame!(workbuf: slice base.u8, output_len: base.u64,
-        spatial: base.bool) base.status {
+        spatial: base.bool, private_filter: base.bool) base.status {
     var width : base.u32[..= 65536]
     var height : base.u32[..= 65536]
     var active_filters : base.bool
@@ -281,6 +298,12 @@ pri func decoder.prepare_color_frame!(workbuf: slice base.u8, output_len: base.u
         if work_size == 0 {
             return "#unsupported AV1 feature"
         }
+        if args.private_filter {
+            if (total <> picture_size) or (not this.key_filter_fits_cell()) {
+                return base."#bad call sequence"
+            }
+            work_size ~sat-= picture_size
+        }
         if (picture_size > grid_end) or (grid_end > metadata_end) or (metadata_end > work_size) or
                 (work_size > args.workbuf.length()) or (grid_end > args.workbuf.length()) or
                 (metadata_end > args.workbuf.length()) {
@@ -328,6 +351,7 @@ pri func decoder.prepare_color_frame!(workbuf: slice base.u8, output_len: base.u
         this.tile.general_inter.filter_offset = grid_end
     }
     this.tile.lossy.monochrome = this.sequence.monochrome <> 0
+    this.color_layout.private_filter = args.private_filter
     this.color_layout.width_mi = width_mi
     this.color_layout.height_mi = height_mi
     this.color_layout.sb_log2 = sb_log2
@@ -455,6 +479,9 @@ pri func decoder.finish_color_frame!(dst: slice base.u8, workbuf: slice base.u8,
         return "#short AV1 output buffer"
     }
     cdef_end = metadata_end ~sat+ this.frame.color_cdef_bytes(bit_depth: this.sequence.bit_depth)
+    if this.color_layout.private_filter and (not this.frame.restoration_active) {
+        cdef_end = metadata_end
+    }
     if (pixels > tx_end) or (tx_end > block_end) or (block_end > indices_end) or
             (block_end > args.workbuf.length()) or (indices_end > metadata_end) or
             (metadata_end > cdef_end) or (cdef_end > work_size) or (work_size > args.workbuf.length()) or
@@ -465,6 +492,9 @@ pri func decoder.finish_color_frame!(dst: slice base.u8, workbuf: slice base.u8,
     }
     deblocked = args.workbuf[.. pixels]
     cdef_picture = args.workbuf[metadata_end .. cdef_end]
+    if this.color_layout.private_filter and (not this.frame.restoration_active) {
+        cdef_picture = args.dst[.. total]
+    }
     picture = deblocked
     if (not this.frame.no_filter) and (not args.filtered) {
         status = this.apply_color_filters!(picture: deblocked, tx_grid: args.workbuf[pixels .. tx_end],
@@ -492,6 +522,9 @@ pri func decoder.finish_color_frame!(dst: slice base.u8, workbuf: slice base.u8,
     }
     if this.frame.restoration_active {
         restored = args.workbuf[cdef_end .. work_size]
+        if this.color_layout.private_filter {
+            restored = args.dst[.. total]
+        }
         if not args.restored {
             status = this.tile.restoration.restore_color!(dst: restored, deblocked: deblocked,
                     cdef: picture, metadata: args.workbuf[.. metadata_end])
@@ -500,6 +533,9 @@ pri func decoder.finish_color_frame!(dst: slice base.u8, workbuf: slice base.u8,
             }
         }
         picture = restored
+    }
+    if this.color_layout.private_filter {
+        return ok
     }
     status = this.copy_color_planes!(dst: args.dst[.. total], work: picture,
             width: this.frame.width, height: this.frame.height, stride: this.color_layout.width_mi << 2,

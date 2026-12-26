@@ -51,6 +51,7 @@
 #endif
 #ifdef WUFFS_VIEWER_SUBTITLES
 #include "subtitle-index.h"
+#include "../../ebml/matroska_avc_aac.h"
 #include "subtitle-render.h"
 #include "../../subtitle/subtitle_track.h"
 #include "wuffs-subtitle.c"
@@ -58,7 +59,7 @@
 
 enum {
   DEFAULT_QUEUE_SIZE = 6,
-  QUEUE_SIZE = VIDEO_AV1_SEEK_SLOTS,
+  QUEUE_SIZE = AV1_PLAY_QUEUE_SLOTS,
   HISTORY_SIZE = 8,
   HISTORY_BYTES = 64 * 1024 * 1024,
   MAX_MEDIA_PATH = 32768,
@@ -70,7 +71,6 @@ enum {
   MATCHED_AUDIO_RATE = 48048,
   PLAYBACK_TICK = WM_APP + 1,
   QUERY_STALL_COUNTERS = WM_APP + 3,
-  ACTIVATE_FROM_CAPTION = WM_APP + 4,
   OPEN_DIAGNOSTICS = 0x1E00,
   GO_TO_POSITION = 0x1E10,
   MATCH_REFRESH = 0x1E20,
@@ -146,6 +146,7 @@ struct deferred_seek {
 
 struct playback {
   struct thumbnail_worker* thumbnail;
+  struct thumbnail_feed* thumbnail_feed;
   struct strip_cache* strip;
   HWND status_label, track_label;
   // Retain the compact transport mirror used by external automation.
@@ -158,6 +159,7 @@ struct playback {
   bool controls_hover;
   bool controls_dirty;
   double controls_painted_at;
+  double controls_composed_at;
   double seek_feedback_until;
   bool controls_seek;
   bool controls_volume;
@@ -169,6 +171,9 @@ struct playback {
   int controls_y;
   unsigned control_chapter_count;
   struct control_chapter control_chapters[CONTROL_CHAPTER_LIMIT];
+  // Window thread only. A chapter can start partway through its picture.
+  bool chapter_selected;
+  int64_t chapter_position;
   wchar_t path[MAX_MEDIA_PATH];  // Updated with mutex held.
   HWND window;
   HANDLE stop;
@@ -198,24 +203,34 @@ struct playback {
   uint64_t decode_from;
   uint64_t forward_target;  // Live forward decoder, discard output until here.
   unsigned seek_serial;     // Presentation log request ID, window thread writes.
+  unsigned opening_seek_serial;  // Request ID at this open or restart after EOF.
   uint64_t total;
   uint64_t completed_cycles;
   bool count_known;
   bool decode_reverse;
   bool decode_reverse_loops;
-  bool decode_prime_reverse;
   struct vp9_video_timing video_timing;
   struct video_index* index;
   struct video_seek_table* seek_table;  // Seeks by time before the index.
   int64_t seek_first_pts;
   int64_t seek_end_pts;  // INT64_MIN: unknown.
   int64_t anchor_ns;     // The time of picture PROVISIONAL_BASE.
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+  // Single-use prediction, protected by mutex. Never carries a file or
+  // decoder reference from the worker into a later request.
+  struct {
+    bool pending;
+    LONG generation;
+    unsigned serial;
+    int64_t pts;
+  } audio_plan;
+#endif
   // Snapshot each provisional plan with its first queued picture. Keep
   // the newest 64 for diagnostics, including the active pass. Rechecking
   // is by decoder generation, even for two seeks to the same timestamp.
   struct {
     LONG generation;
-    int64_t anchor_ns;
+    int64_t anchor_ns, first_pts;
     struct viewer_seek_info info;
   } seek_log[64];
   unsigned seek_log_count, seek_log_next;
@@ -401,8 +416,19 @@ struct playback {
   // The index's tracks are read on this (the window) thread under its lock.
   struct sub_sources sub_sources;
   struct sub_index* subs;  // borrowed active source
+  struct sub_survey* sub_survey;  // Retain under mutex before the count pass.
   const struct sub_track* sub_explicit;
   bool sub_prefetched;
+  bool sub_landing_pending;
+  int64_t sub_landing_pts;
+  // Window thread only. No borrowed track, decoder or file survives a failed hint.
+  struct {
+    bool pending;
+    unsigned serial;
+    LONG generation, media;
+    uint64_t frame;
+    int64_t pts;
+  } sub_retry;
   struct sub_renderer* sub_renderer;
   int sub_choice;  // SUB_CHOICE_AUTO, SUB_CHOICE_OFF or a track index
   uint32_t sub_fonts_loaded;
@@ -481,7 +507,24 @@ struct av1_recovery {
 };
 #endif
 
+// One unpublished destination. The coordinator enters at most one
+// callback before synchronizing with the preceding conversion. It alone
+// obtains native pins, and the worker owns its pin through publication.
+struct pending_view {
+  struct vp9_play_frame frame;
+  struct bitmap* bitmap;
+  LARGE_INTEGER entered;
+  int width, height;
+  size_t cells, seek_budget;
+  double sample_seconds;
+  bool offer, trace, hdr, ok;
+  PTP_WORK work;
+};
+
 struct decode_job {
+  struct pending_view pending;
+  PTP_WORK view_work;  // Created lazily, joined before every reuse.
+  bool view_attempted;
   struct playback* play;
   LONG generation;
   uint64_t first_index;
@@ -496,6 +539,9 @@ struct decode_job {
   bool publish_plan;
   int64_t anchor_ns;
   size_t queue_budget;
+  bool startup_checked;
+  bool startup_full;
+  size_t opening_reserve;
   struct viewer_seek_info plan;  // Private to this decoder until the first picture.
   double convert_recent[16];  // The latest conversion costs, for their minimum.
   unsigned convert_count;
@@ -521,6 +567,24 @@ static bool decode_current(void* context) {
       &job->play->decoder_generation, 0, 0) == job->generation &&
       InterlockedCompareExchange(&job->play->canceled_decoder_generation, 0, 0) != job->generation;
 }
+
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+static void planned_audio_pts(void* context, int64_t pts) {
+  struct decode_job* job = context;
+  struct playback* play = job->play;
+  if (pts == INT64_MIN) return;
+  EnterCriticalSection(&play->mutex);
+  bool send = decode_current(job) && job->seek_serial == play->seek_serial;
+  if (send) {
+    play->audio_plan.pending = true;
+    play->audio_plan.generation = job->generation;
+    play->audio_plan.serial = job->seek_serial;
+    play->audio_plan.pts = pts;
+  }
+  LeaveCriticalSection(&play->mutex);
+  if (send) request_playback_tick(play);
+}
+#endif
 
 static bool count_current(void* context) {
   struct count_job* job = context;
@@ -661,13 +725,13 @@ static void publish_client_size(struct playback* play, int width, int height) {
 
 #ifdef VIEWER_HAS_AV1
 static bool store_video(struct bitmap* b, const struct vp9_play_frame* f, int w, int h,
-                        bool hdr10, bool forward) {
+                        bool hdr10, bool forward, bool pinned) {
 #ifdef _WIN64
   // Only an eligible clean AV1 display callback can grant a loan. Pin
   // before conversion. View and native samples then travel as one owner.
-  if (forward && w > 0 && h > 0 && !hdr10 && f->depth == 8 && !f->missing &&
+  if (pinned || (forward && w > 0 && h > 0 && !hdr10 && f->depth == 8 && !f->missing &&
       video_av1_bursts(f, 0, false) &&
-      av1_play_pin(f->i420, &b->native_owner, &b->release_native)) {
+      av1_play_pin(f->i420, &b->native_owner, &b->release_native))) {
     if (b->capacity >= (f->bytes + 3) / 4) {
       uint32_t vw, vh;
       av1_view_size(f, w, h, &vw, &vh);
@@ -694,13 +758,49 @@ static bool store_video(struct bitmap* b, const struct vp9_play_frame* f, int w,
   }
 #else
   (void)forward;
+  (void)pinned;
 #endif
   return av1_store_output(b, f, w, h, hdr10);
 }
 #endif
 
+#ifdef WUFFS_VIEWER_AV1
+static void thumbnail_confirm_locked(struct playback* play, LONG generation, int64_t anchor,
+    int64_t first_pts, const struct viewer_seek_info* info, uint64_t count);
+#endif
+static void thumbnail_defer_locked(struct playback* play, uint64_t frame, int64_t pts);
+#ifdef VIEWER_HAS_AV1
+static bool thumbnail_decoded_source(struct playback* play, LONG generation,
+    const struct vp9_play_frame* f, const struct bitmap* view, bool late);
+static void thumbnail_decoded(struct playback* play, LONG generation,
+                              const struct vp9_play_frame* frame);
+#endif
+static bool thumbnail_decoded_view(struct playback* play, LONG generation,
+                                   const struct vp9_play_frame* frame, const struct bitmap* view);
+
+static bool publish_view(struct decode_job* job);
+
+#if defined(VIEWER_HAS_AV1) && defined(_WIN64)
+static void CALLBACK scheduled_view(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
+  (void)instance;
+  (void)work;
+  struct decode_job* job = context;
+  job->pending.ok = publish_view(job);
+}
+#endif
+
+// Do not hold the queue lock across this join. A cancelled worker
+// must reacquire it to retire its unpublished destination and pin.
+static bool finish_view(struct decode_job* job) {
+  if (!job->pending.work) return true;
+  WaitForThreadpoolWorkCallbacks(job->pending.work, FALSE);
+  job->pending.work = NULL;
+  return job->pending.ok;
+}
+
 static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
   struct decode_job* job = context;
+  if (!finish_view(job)) return false;
   struct playback* play = job->play;
   if (!decode_current(job)) {
     return false;
@@ -768,13 +868,14 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     limit = av1_queue_limit(cells * 4, play->ahead);
     if (video_av1_bursts(frame, play->ahead, job->reverse)) {
       if (!play->slots && !job->queue_budget && decode_current(job)) {
-        // One snapshot at generation start. The ring may subsequently
-        // shrink on larger pictures, but never grows while playing.
+        // The initial snapshot caps any later grant. Each extension also
+        // needs fresh memory evidence and a safe physical ring layout.
         MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
         job->queue_budget = GlobalMemoryStatusEx(&memory)
             ? video_av1_budget(memory.ullAvailPhys, memory.ullAvailPageFile, play->queue)
             : VIDEO_DEFAULT_QUEUE_BYTES;
 #ifdef _WIN64
+        job->opening_reserve = video_av1_reserve_budget(memory.ullAvailPhys, memory.ullAvailPageFile);
         if (job->seek_serial && job->seek_serial == play->playing_seek && job->restart_pending &&
             job->last_exit && job->first_index == index && frame->depth == 8 &&
             frame->bytes > (32u << 20) && play->index) {
@@ -833,6 +934,7 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     // Decode dependencies on this pass without converting unwanted views.
     if (index < play->forward_target) {
       play->decoder_position = index;
+      play->have_decoder_position = true;
       ++play->decoded_frames;
       LeaveCriticalSection(&play->mutex);
       return true;
@@ -865,6 +967,13 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
       LARGE_INTEGER left;
       QueryPerformanceCounter(&left);
       job->last_exit = left.QuadPart;
+#ifdef VIEWER_HAS_AV1
+      // The decoded picture is about to disappear. Account a bounded
+      // sample in the next decode interval without publishing this slot.
+      if (!play->uncapped && !job->restart_pending && frame->depth == 8 &&
+          (uint64_t)frame->width * frame->height > 3840 * 2160)
+        thumbnail_decoded_source(play, job->generation, frame, NULL, true);
+#endif
       return true;
     }
   }
@@ -877,6 +986,18 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
   }
   unsigned slots = play->slots;
   struct bitmap* bitmap = &play->queue[(play->first + play->ready) % slots];
+  // Only an unpublished slot is safe to borrow. Never make a first
+  // picture or an empty queue wait for a preview.
+  bool offer_view = !play->uncapped && !job->reverse && !job->restart_pending &&
+      !play->forward_target && play->ready &&
+      play->ready >= min(play->prime_count, slots - 1);
+#if defined(VIEWER_HAS_AV1) && defined(_WIN64)
+  bool schedule = play->threads >= 8 && slots >= 24 && play->ready + 1 < slots &&
+      !job->restart_pending && !job->publish_plan && !job->first_index && !job->cycle &&
+      !play->uncapped && !play->forward_target && !play->replay && index >= 32 &&
+      job->startup_checked && !job->reverse && job->seek_serial == play->opening_seek_serial &&
+      video_av1_bursts(frame, play->ahead, job->reverse);
+#endif
   LeaveCriticalSection(&play->mutex);
   if (!decode_current(job)) {
     return false;
@@ -894,15 +1015,57 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     *bitmap = (struct bitmap){0};
   }
 #endif
+  struct pending_view* task = &job->pending;
+  *task = (struct pending_view){.frame = *frame, .bitmap = bitmap, .entered = entered,
+      .width = view_w, .height = view_h, .cells = cells, .sample_seconds = sample_seconds,
+      .trace = trace_output, .offer = offer_view,
+      .hdr = InterlockedCompareExchange(&play->view_hdr10, 0, 0) != 0};
+#if defined(VIEWER_HAS_AV1) && defined(_WIN64)
+  task->seek_budget = seek_budget;
+  if (schedule && (!job->view_attempted || job->view_work) &&
+      view_w > 0 && view_h > 0 && !task->hdr && frame->depth == 8 &&
+      !frame->missing && av1_play_pin(frame->i420, &bitmap->native_owner, &bitmap->release_native)) {
+    if (!job->view_attempted) {
+      job->view_attempted = true;
+      job->view_work = CreateThreadpoolWork(scheduled_view, job, NULL);
+    }
+    task->work = job->view_work;
+    if (task->work) {
+      SubmitThreadpoolWork(task->work);
+      return true;
+    }
+    video_unpin(bitmap);
+  }
+#endif
+  return publish_view(job);
+}
+
+static bool publish_view(struct decode_job* job) {
+  struct pending_view* task = &job->pending;
+  struct playback* play = job->play;
+  const struct vp9_play_frame* frame = &task->frame;
+  uint64_t index = frame->index;
+  struct bitmap* bitmap = task->bitmap;
+  bool offer_view = task->offer, trace_output = task->trace;
+  LARGE_INTEGER entered = task->entered;
+#if defined(VIEWER_HAS_AV1) && defined(_WIN64)
+  size_t cells = task->cells, seek_budget = task->seek_budget;
+  double sample_seconds = task->sample_seconds;
+#endif
   bool converted;
   LARGE_INTEGER convert_begin, convert_end;
   QueryPerformanceCounter(&convert_begin);
 #ifdef VIEWER_HAS_AV1
-  if (frame->depth) converted = store_video(bitmap, frame, view_w, view_h,
-      InterlockedCompareExchange(&play->view_hdr10, 0, 0) != 0, !job->reverse);
+  if (frame->depth) converted = store_video(bitmap, frame, task->width, task->height,
+      task->hdr, !job->reverse, task->work != NULL);
   else
 #endif
     converted = vp9_bitmap_convert(bitmap, frame);
+  bool seeded = converted && offer_view && thumbnail_decoded_view(play, job->generation, frame, bitmap);
+#ifdef VIEWER_HAS_AV1
+  // A loan processed on another thread lasts only until publication.
+  if (task->work && converted && offer_view && !seeded) thumbnail_decoded(play, job->generation, frame);
+#endif
   QueryPerformanceCounter(&convert_end);
   double convert_seconds = (double)(convert_end.QuadPart - convert_begin.QuadPart) / play->counter_frequency;
   job->convert_recent[job->convert_count++ % 16] = convert_seconds;
@@ -918,6 +1081,8 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     return true;
   }
   bool first_output = publish && job->restart_pending && !job->reverse;
+  if (publish && !offer_view && !play->uncapped)
+    thumbnail_defer_locked(play, frame->index, frame->timestamp_ns);
   if (publish && job->last_exit && !job->reverse) {
     struct decode_costs* costs = &play->decode_costs;
     if (costs->count == DECODE_COSTS) {
@@ -942,8 +1107,41 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
         play->seek_restart_seconds = sample_seconds;
       }
     }
+    // Admission never changes the priming threshold or presentation clocks.
+    // Only a previously full, extended opening FIFO can get a second grant.
+    // Wait until it has actually lost more than half of its queued pictures.
+    bool opening = !job->startup_checked && play->slots <= VIDEO_MAX_QUEUE_SLOTS && index < 32;
+    bool burst = job->startup_full && job->opening_reserve &&
+        play->slots >= 24 && play->slots <= VIDEO_AV1_SEEK_SLOTS &&
+        play->ready * 2 < play->slots && job->queue_budget == VIDEO_AV1_SEEK_BYTES;
+    if ((opening || burst) && !job->cycle && !job->first_index &&
+        job->seek_serial == play->opening_seek_serial &&
+        play->seek_serial == play->opening_seek_serial && !play->uncapped &&
+        !play->forward_target && !play->replay && index >= 2 &&
+        frame->depth == 8 && frame->bytes > (32u << 20) &&
+        video_av1_bursts(frame, play->ahead, job->reverse) &&
+        play->ready >= 2 &&
+        play->first + play->ready < play->slots && bitmap->release_native &&
+        bitmap == &play->queue[play->first + play->ready]) {
+      job->startup_checked = true;
+      job->startup_full = false;
+      MEMORYSTATUSEX available = {.dwLength = sizeof available};
+      if (GlobalMemoryStatusEx(&available)) {
+        size_t grant = burst
+            ? video_av1_reserve_grant(available.ullAvailPhys, available.ullAvailPageFile,
+                                      job->opening_reserve, play->queue, play->slots)
+            : video_av1_startup_budget(available.ullAvailPhys, available.ullAvailPageFile);
+        unsigned depth = video_av1_startup_limit(play->queue, play->slots, play->first, play->ready,
+                                                 index, frame->timestamp_ns, cells * 4, grant);
+        if (depth > play->slots) {
+          play->slots = depth;
+          job->queue_budget = grant;
+        }
+      }
+    }
     if (job->queue_budget > VIDEO_BURST_QUEUE_BYTES && !bitmap->release_native)
       job->queue_budget = VIDEO_BURST_QUEUE_BYTES;
+    if (job->startup_checked && play->ready + 1 == play->slots) job->startup_full = true;
 #endif
     if (frame->missing) play->missing_video = true;
     if (job->publish_plan) {
@@ -954,6 +1152,8 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
         unsigned i = play->seek_log_next;
         play->seek_log[i].generation = job->generation;
         play->seek_log[i].anchor_ns = job->anchor_ns;
+        play->seek_log[i].first_pts = index == PROVISIONAL_BASE && !frame->missing && !frame->skipped
+            ? frame->timestamp_ns : INT64_MIN;
         play->seek_log[i].info = job->plan;
         play->seek_log_next = (i + 1) % (sizeof play->seek_log / sizeof play->seek_log[0]);
         if (play->seek_log_count == i) ++play->seek_log_count;
@@ -968,6 +1168,11 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
       present_note('m', job->seek_serial, job->generation, index, frame->timestamp_ns,
                    play->ready, play->slots);
     if (first_output) {
+#ifdef WUFFS_VIEWER_SUBTITLES
+      // Mark the accepted request before the UI can consume its picture.
+      // Publication of the collected events still runs outside the mutex.
+      if (!frame->missing && !frame->skipped) sub_local_accept();
+#endif
       present_note('M', job->seek_serial, job->generation, index, frame->timestamp_ns, 0, 0);
       // The window can paint a selected seek immediately, without spending
       // up to another ticker period asleep or starting a polling loop.
@@ -977,9 +1182,20 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
     play->error = "Cannot allocate or convert a decoded picture.";
   }
   LeaveCriticalSection(&play->mutex);
+#ifdef WUFFS_VIEWER_SUBTITLES
+  if (first_output && !frame->missing && !frame->skipped) sub_local_publish();
+#endif
   LARGE_INTEGER left;
   QueryPerformanceCounter(&left);
-  job->last_exit = left.QuadPart;
+  job->last_exit = task->work ? task->entered.QuadPart : left.QuadPart;
+#ifdef VIEWER_HAS_AV1
+  // The input view lasts through the callback. Charge work here to the
+  // next measured decode interval so the scheduler sees its cost.
+  if (!task->work && publish && offer_view && !seeded && frame->depth)
+    thumbnail_decoded(play, job->generation, frame);
+#else
+  (void)seeded;
+#endif
   return publish;
 }
 
@@ -1016,7 +1232,6 @@ static unsigned __stdcall decode_thread(void* context) {
     job.seek_serial = play->seek_serial;
     present_note('J', job.seek_serial, previous, job.first_index, job.reverse, 0, 0);
     bool reverse_loops = play->decode_reverse_loops;
-    bool prime_reverse = play->decode_prime_reverse;
     struct video_index* index = play->index;
     struct vp9_video_timing indexed_timing = {0};
     if (index) {
@@ -1024,12 +1239,25 @@ static unsigned __stdcall decode_thread(void* context) {
       video_index_timing(index, &indexed_timing);
     }
     bool provisional = job.first_index >= PROVISIONAL_BASE && !job.reverse;
+#ifdef WUFFS_VIEWER_SUBTITLES
+    struct sub_survey* local_subs = provisional ? sub_survey_retain(play->sub_survey) : NULL;
+#endif
     struct video_seek_table* seek_table = provisional ? play->seek_table : NULL;
     int64_t anchor_ns = play->anchor_ns;
     video_seek_retain(seek_table);
     wmemcpy(path, play->path, wcslen(play->path) + 1);
     LeaveCriticalSection(&play->mutex);
 
+#ifdef WUFFS_VIEWER_SUBTITLES
+    sub_local_bind(local_subs);
+#ifdef WUFFS_VIEWER_AVC
+#ifdef WUFFS_VIEWER_AV1
+    if (local_subs && video_seek_allows_local(seek_table))
+      sub_local_target(anchor_ns, job.seek_serial);
+#endif
+    avc_bind_text_source(local_subs ? sub_local_observer : NULL);
+#endif
+#endif
     if (cache_generation != media) {
       video_reverse_cache_clear(&reverse_cache);
       if (retained) fclose(retained);
@@ -1094,15 +1322,20 @@ static unsigned __stdcall decode_thread(void* context) {
         if (provisional) {
           job.publish_plan = true;
           job.anchor_ns = anchor_ns;
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+          result = video_seek_time_notify(file, play->threads, seek_table, anchor_ns, PROVISIONAL_BASE,
+              &job.plan, planned_audio_pts, enqueue_frame, decode_current, &job, &detail);
+#else
           result = video_seek_time(file, play->threads, seek_table, anchor_ns, PROVISIONAL_BASE,
               &job.plan, enqueue_frame, decode_current, &job, &detail);
+#endif
         } else if (job.reverse) {
           result = video_webm_reverse_cached(file, play->threads, index, job.first_index,
               reverse_loops, &reverse_cache, enqueue_frame, decode_current, &job, &detail);
-        } else if (prime_reverse && index && job.first_index < indexed_timing.count) {
-          result = video_webm_seek_for_reverse(file, play->threads, index, job.first_index,
-              &reverse_cache, enqueue_frame, decode_current, &job, &detail);
         } else if (index) {
+          // A paused seek has the same target as a playing one. Preserve
+          // forward checkpoints and let an explicit reverse command pay
+          // for capturing its predecessors, possibly including disk I/O.
           // A jump to frame zero and the next loop need the same index.
           // Reopening without it rebuilds MP4 sample tables and detection.
           result = job.first_index < indexed_timing.count ?
@@ -1113,6 +1346,7 @@ static unsigned __stdcall decode_thread(void* context) {
               decode_current, &job, &detail);
         }
       }
+      if (!finish_view(&job)) result = VP9_VIDEO_ERROR;
       if (file && ordinary && !ferror(file) &&
           media == InterlockedCompareExchange(&play->media_generation, 0, 0) &&
           (result == VP9_VIDEO_COMPLETE ||
@@ -1164,9 +1398,17 @@ static unsigned __stdcall decode_thread(void* context) {
       ++job.cycle;
       job.first_index = 0;
       job.count = 0;
-      prime_reverse = false;
       provisional = false;
     }
+    // Every dispatch joins before examining the result, including
+    // cancellation and failure. No worker can outlive the stack job.
+    if (job.view_work) CloseThreadpoolWork(job.view_work);
+#ifdef WUFFS_VIEWER_SUBTITLES
+#ifdef WUFFS_VIEWER_AVC
+    avc_bind_text_source(NULL);
+#endif
+    sub_local_bind(NULL);
+#endif
     video_index_release(index);
     video_seek_release(seek_table);
   }
@@ -1219,7 +1461,12 @@ static void count_audio(FILE* file, struct count_job job, bool early) {
   bool scan = !play->uncapped && extent_current(&extent);
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   struct audio_history* history = NULL;
-  if (scan && !ordered_end && (early || play->video_timing.count)) {
+  bool use_history = early || play->video_timing.count;
+#ifdef WUFFS_VIEWER_MP3_AUDIO
+  // The audio-only extent walk also knows exact MP3 frame boundaries.
+  use_history = use_history || play->mp3_container;
+#endif
+  if (scan && !ordered_end && use_history) {
     history = play->extent_history;
     play->extent_history = NULL;
   }
@@ -1296,6 +1543,10 @@ static unsigned __stdcall count_thread(void* context) {
     bool same_file = previous == play->media_generation;
     previous = play->media_generation;
     struct count_job job = {play, previous};
+#ifdef WUFFS_VIEWER_SUBTITLES
+    // Exactly one initial count pass can lend subtitle packets.
+    struct sub_survey* survey = same_file ? NULL : sub_survey_retain(play->sub_survey);
+#endif
     bool need_file = true;
 #if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
     // An ordered track switch reuses the already validated duration.
@@ -1352,6 +1603,9 @@ static unsigned __stdcall count_thread(void* context) {
     }
 #endif
     if ((chapter_error && play->ordered_chapters == CHAPTERS_STRICT) || !count_current(&job)) {
+#ifdef WUFFS_VIEWER_SUBTITLES
+      sub_survey_finish(survey, false);
+#endif
       finish_chapter_probe(&job, chapter_error);
       matroska_roster_release(roster);
       free(program);
@@ -1456,6 +1710,13 @@ static unsigned __stdcall count_thread(void* context) {
 #ifdef WUFFS_VIEWER_AAC_AUDIO
     indexable = indexable && !adts_container;
 #endif
+#if defined(WUFFS_VIEWER_SUBTITLES) && defined(WUFFS_VIEWER_MKV_AUDIO) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+    if (ordered || choices.selected >= choices.count ||
+        strcmp(choices.tracks[choices.selected].matroska_codec, "A_AAC")) {
+      sub_survey_finish(survey, false);
+      survey = NULL;
+    }
+#endif
     // Seeks by time work from here on, while the index builds.
     // Source Cues cannot provisionally address repeated chapter intervals.
     struct video_seek_table* seek_table = indexable && !ordered && count_current(&job) ?
@@ -1464,7 +1725,10 @@ static unsigned __stdcall count_thread(void* context) {
       int64_t first_pts, end_pts;
       video_seek_span(seek_table, &first_pts, &end_pts);
       EnterCriticalSection(&play->mutex);
-      if (count_current(&job) && !play->seek_table) {
+      // Expanded block timestamps can cross the next Cluster's sync point.
+      // Let the display index settle their order. The count worker still
+      // uses the directory for the extent scan and late chapter labels.
+      if (count_current(&job) && !play->seek_table && !video_seek_needs_index(seek_table)) {
         video_seek_retain(seek_table);
         play->seek_table = seek_table;
         play->seek_first_pts = first_pts;
@@ -1484,14 +1748,41 @@ static unsigned __stdcall count_thread(void* context) {
         if (alternate) {
           if (video_seek_interleave(file, seek_table, count_current, &job)) {
             mkv_audio_scan_progress(video_seek_progress, seek_table);
+            struct matroska_observer* video =
+                video_seek_survey(alternate, seek_table, count_current, &job);
+            mkv_audio_scan_video(video);
+#ifdef WUFFS_VIEWER_SUBTITLES
+            struct matroska_observer subtitles = {0};
+            if (sub_survey_start(survey, alternate, &subtitles)) mkv_audio_scan_subtitles(&subtitles);
+            else {
+              sub_survey_finish(survey, false);
+              survey = NULL;
+            }
+#endif
             count_audio(alternate, job, true);
+#ifdef WUFFS_VIEWER_SUBTITLES
+            mkv_audio_scan_subtitles(NULL);
+            sub_survey_finish(survey, subtitles.complete);
+            survey = NULL;
+#endif
+            mkv_audio_scan_video(NULL);
             mkv_audio_scan_progress(NULL, NULL);
+            index = video_seek_survey_finish(video);
           }
           fclose(alternate);
         }
       }
 #endif
-      video_seek_finish(file, seek_table, count_current, &job);
+    }
+#ifdef WUFFS_VIEWER_SUBTITLES
+    // Signal a declined directory or observer before a standalone walk.
+    sub_survey_finish(survey, false);
+#endif
+    if (seek_table) {
+      if (!video_seek_finish(file, seek_table, count_current, &job) && index) {
+        video_index_release(index);
+        index = NULL;
+      }
 #ifdef WUFFS_VIEWER_AV1
       // The completed cluster directory can locate one unindexed Chapters
       // after the first Cluster. Use only simple labels here. Never apply
@@ -1513,7 +1804,8 @@ static unsigned __stdcall count_thread(void* context) {
          delay -= min(delay, 50u)) {
       Sleep(50);
     }
-    enum vp9_video_result result = indexable ? video_build_index(file, &index,
+    if (index) MOONSHOT_STAGE(132, 1, 0, 0, 0, 0);
+    enum vp9_video_result result = index ? VP9_VIDEO_COMPLETE : indexable ? video_build_index(file, &index,
         count_current, &job, &detail) : VP9_VIDEO_ERROR;
 #ifdef WUFFS_VIEWER_AV1
     if (ordered) {
@@ -1594,7 +1886,14 @@ static unsigned __stdcall count_thread(void* context) {
             uint64_t restart;
             if (!check && info->restart_offset &&
                 video_index_restart_offset(play->index, anchor, &restart) &&
-                restart == info->restart_offset) continue;
+                restart == info->restart_offset) {
+#ifdef WUFFS_VIEWER_AV1
+              if (current && !ordered)
+                thumbnail_confirm_locked(play, generation, anchor, play->seek_log[i].first_pts,
+                                         info, timing.count);
+#endif
+              continue;
+            }
             ++mismatches;
             if (current) play->reseek_index = true;
           }
@@ -2150,7 +2449,6 @@ static void reset_decoder_locked(struct playback* play, uint64_t index, bool rev
   play->forward_target = 0;
   play->decode_reverse = reverse;
   play->decode_reverse_loops = reverse && play->looping;
-  play->decode_prime_reverse = false;
   play->completed_cycles = 0;
   play->stop_cycle = play->looping ? 0 : 1;
   video_unpin_range(play->queue, play->slots, play->first, play->ready);
@@ -2166,6 +2464,14 @@ static void reset_decoder_locked(struct playback* play, uint64_t index, bool rev
   play->no_video = false;
   InterlockedIncrement(&play->decoder_generation);
   WakeAllConditionVariable(&play->changed);
+}
+
+// An earlier file may already have used seek IDs in this window. Mark
+// the opening pass without resetting or reusing its request sequence.
+static void reset_opening_decoder_locked(struct playback* play) {
+  play->chapter_selected = false;
+  play->opening_seek_serial = play->seek_serial;
+  reset_decoder_locked(play, 0, false);
 }
 
 static struct bitmap take_cached(struct playback* play, unsigned slot) {
@@ -2199,6 +2505,8 @@ static struct bitmap keep_previous(struct playback* play, struct bitmap bitmap) 
 }
 
 static void show_frame(struct playback* play, struct bitmap* next) {
+  // Preserve the requested chapter through its landing only.
+  if (!play->pending_step) play->chapter_selected = false;
   struct bitmap old = play->visible;
   play->visible = *next;
   play->picture_unpainted = true;
@@ -2229,13 +2537,12 @@ static void show_cached(struct playback* play, unsigned slot) {
   video_dispose(next);
 }
 
-// A small backward step may leave a complete run between the selected
-// picture and the live producer. Keep the FIFO and its writer untouched.
-// Put those successors at the head of history in playback order. Each
-// removal makes room for its same-sized predecessor, so keep_previous
-// cannot evict an upcoming picture. A gap requires an ordinary restart.
-static bool resume_history_locked(struct playback* play) {
+// A run ends at the decoder's known position. Inspect only published
+// slots, never an in-flight writer. A direct handoff requires zero gap.
+// Only ordinary playback can bridge a small gap with cached pictures.
+static bool forward_queue_gap_locked(const struct playback* play, unsigned* gap) {
   if (!play->index || !play->ready || !play->have_decoder_position ||
+      play->ready > play->slots || play->slots > QUEUE_SIZE || play->first >= play->slots ||
       play->decode_reverse || play->decode_from >= PROVISIONAL_BASE ||
       play->last_skipped_index > play->decoder_position ||
       play->canceled_decoder_generation == play->decoder_generation ||
@@ -2243,15 +2550,26 @@ static bool resume_history_locked(struct playback* play) {
       play->visible.cycle || play->visible.index >= PROVISIONAL_BASE) return false;
   uint64_t first = play->queue[play->first].index;
   uint64_t next = play->visible.index + 1;
-  if (first < next || first - next > play->cached ||
+  if (first < next || first - next > play->cached || play->cached > HISTORY_SIZE ||
       first + play->ready - 1 != play->decoder_position) return false;
   for (unsigned i = 0; i < play->ready; ++i) {
     const struct bitmap* b = &play->queue[(play->first + i) % play->slots];
     if (b->cycle || b->index != first + i) return false;
   }
+  *gap = (unsigned)(first - next);
+  return true;
+}
+
+// Put successors at the head of history in playback order. Each removal
+// makes room for its same-sized predecessor, so keep_previous cannot
+// evict an upcoming picture. Keep the FIFO and its writer untouched.
+static bool resume_history_locked(struct playback* play) {
+  unsigned gap;
+  if (!forward_queue_gap_locked(play, &gap)) return false;
+  uint64_t next = play->visible.index + 1;
   struct bitmap sorted[HISTORY_SIZE];
   memcpy(sorted, play->history, play->cached * sizeof *sorted);
-  for (unsigned i = 0; i < first - next; ++i) {
+  for (unsigned i = 0; i < gap; ++i) {
     unsigned j = i;
     while (j < play->cached && sorted[j].index != next + i) ++j;
     if (j == play->cached || sorted[j].cycle ||
@@ -2262,7 +2580,7 @@ static bool resume_history_locked(struct playback* play) {
     sorted[j] = tmp;
   }
   memcpy(play->history, sorted, play->cached * sizeof *sorted);
-  play->replay = (unsigned)(first - next);
+  play->replay = gap;
   return true;
 }
 
@@ -2323,6 +2641,27 @@ static void request_status_paint(struct playback* play) {
   else InvalidateRect(play->window, NULL, FALSE);
 }
 
+static bool redraw_composed_controls(struct playback* play);
+
+// The compositor can update a panel without occupying the next video flip.
+// Coalesce successive input and decoder notifications within one timer tick.
+// On a missed deadline leave the dirty bit set, even on a paused picture.
+static bool update_control_layer(struct playback* play, double now,
+                                 bool (*commit)(struct playback*)) {
+  if (!play->controls_dirty || play->sizing || play->changing_mode ||
+      play->picture_unpainted || play->uncapped || !play->visible.pixels ||
+      play->painting_tick || (!play->controls_seek && !play->controls_volume &&
+      play->seek_feedback_until && now < play->seek_feedback_until))
+    return false;
+  double last = play->controls_composed_at;
+  if (last > 0 && now - last < 0.001 * (TICK_INTERVAL_MS - 1)) return true;
+  if (!commit(play)) return false;
+  play->controls_composed_at = now;
+  play->controls_dirty = false;
+  if (now >= play->seek_feedback_until) play->seek_feedback_until = 0;
+  return true;
+}
+
 static bool control_paint_due(struct playback* play, double now) {
   if (play->seek_feedback_until && now < play->seek_feedback_until) return false;
   play->seek_feedback_until = 0;
@@ -2379,10 +2718,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.3-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.4-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.3-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.4-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -2658,7 +2997,8 @@ static void replace_audio(struct playback* play, bool seek) {
 
 static bool seek_audio_matches(struct playback* play, int64_t pts) {
   return play->seek_audio_prepared && play->audio && play->seek_audio_target == pts &&
-         play->target_stream_rate == preferred_stream_rate(play);
+         play->target_stream_rate == preferred_stream_rate(play) &&
+         audio_output_seek_current(play->audio);
 }
 
 // Inspect the same successor as advance, under the queue lock. If its
@@ -2689,17 +3029,29 @@ static void arm_seek_grid(struct playback* play, double now, bool align) {
       !vp9_renderer_is_composed(play->renderer) ||
       play->feedback_chain != vp9_renderer_swap_chain_generation(play->renderer) ||
       !next_native_refresh(play, now).valid) return;
+  // The paused status repaint and seek target can both arrive late on
+  // an empty chain. Pairing them can promote a two-slot lead just as
+  // the new clock starts and skip its first successor. With only the
+  // target outstanding, require fresh confirmation of an increase.
+  if (!play->fresh_queue && play->submitted_present - play->displayed_present == 1 &&
+      play->observed_queue_delay > play->display_queue_delay)
+    play->matching_delay_samples = 0;
   audio_output_start_grid(play->audio, (double)play->display_sync_qpc * 1e7 / play->counter_frequency,
                           1e7 * play->display_rate.denominator / play->display_rate.numerator);
 }
 
-// Called only while paused. An index can predict the exact destination
-// before decode. Cached and provisional pictures supply their own PTS.
-// Either can prepare PCM before the first successor or display slot.
+// Called only while paused. Both indexed and planned restarts can prime
+// audio before decoding the target. Its actual PTS is checked on selection
+// and again at the clock handoff. No unmatched prediction may play.
 static void prepare_seek_audio(struct playback* play, int64_t pts) {
-  if (!play->audio_seek || play->first_picture_pending || play->wait_for_rate ||
-      play->uncapped || audio_route_state(play->route) != AUDIO_ROUTE_OPEN ||
-      seek_audio_matches(play, pts)) return;
+  // An early click can land during display preroll. Prime its paused
+  // audio concurrently with decoding, even while the old flip drains.
+  // Resume still checks the exact selected PTS, generation and rate.
+  enum audio_route_state route = audio_route_state(play->route);
+  MOONSHOT_STAGE(136, play->seek_serial, play->first_picture_pending, play->wait_for_rate,
+                 route, play->paused);
+  if (!play->audio_seek || !play->paused || play->wait_for_rate ||
+      play->uncapped || route != AUDIO_ROUTE_OPEN || seek_audio_matches(play, pts)) return;
   replace_audio_at(play, pts, true);
   play->seek_audio_prepared = play->audio && !play->audio_seek;
   play->seek_audio_target = pts;
@@ -2711,6 +3063,11 @@ static void prepare_seek_audio(struct playback* play, int64_t pts) {
 enum { SUB_CHOICE_AUTO = -2, SUB_CHOICE_OFF = -1 };
 
 static void subtitles_close(struct playback* play) {
+  EnterCriticalSection(&play->mutex);
+  struct sub_survey* survey = play->sub_survey;
+  play->sub_survey = NULL;
+  LeaveCriticalSection(&play->mutex);
+  sub_survey_release(survey);
   // The renderer borrows the index's font bytes: release them (this waits
   // for the renderer's worker) before the index frees them.
   if (play->sub_renderer) {
@@ -2722,6 +3079,9 @@ static void subtitles_close(struct playback* play) {
   play->subs = NULL;
   play->sub_explicit = NULL;
   play->sub_prefetched = false;
+  play->sub_landing_pending = false;
+  play->sub_landing_pts = INT64_MIN;
+  play->sub_retry.pending = false;
   play->sub_fonts_loaded = 0;
   play->sub_choice = SUB_CHOICE_AUTO;
 }
@@ -2845,6 +3205,59 @@ static void select_subtitle_source(struct playback* play, int64_t* pts) {
 }
 #endif
 
+// Caller holds the subtitle index lock. Both preparation and painting
+// resolve an explicit selection by identity after a source change.
+static int selected_subtitle(struct playback* play) {
+  int choice = play->sub_choice;
+  if (choice == SUB_CHOICE_AUTO && sub_index_tracks_known(play->subs)) choice = automatic_subtitle(play);
+  else if (choice >= 0) choice = sub_index_match_track(play->subs, play->sub_explicit);
+  return choice;
+}
+
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+// False only on contention. Never repeat an admitted hint: doing so
+// could cancel the very raster that is being prepared for the landing.
+static bool prepare_seek_subtitles(struct playback* play, int64_t pts) {
+  if (!play->sub_renderer || !play->subs) return true;
+  if (!sub_index_try_lock(play->subs)) return false;
+  if (!TryEnterCriticalSection(&play->mutex)) {
+    sub_index_unlock(play->subs);
+    return false;
+  }
+  int choice = selected_subtitle(play);
+#ifdef WUFFS_VIEWER_AV1
+  // Linked chapter timestamps need source remapping at the landing.
+  if (play->ordered_chapters && video_index_program(play->index)) choice = SUB_CHOICE_OFF;
+#endif
+  LeaveCriticalSection(&play->mutex);
+  bool done = choice < 0 ||
+      sub_renderer_prepare_seek(play->sub_renderer, sub_index_track(play->subs, (uint32_t)choice), pts);
+  sub_index_unlock(play->subs);
+  return done;
+}
+
+// Both helpers run under the existing playback mutex. A missed indexed
+// hint gets just one more opportunity on the next ordinary playback tick.
+static void remember_subtitle_seek_locked(struct playback* play, uint64_t frame, int64_t pts) {
+  play->sub_retry.serial = play->seek_serial;
+  play->sub_retry.generation = play->decoder_generation;
+  play->sub_retry.media = play->media_generation;
+  play->sub_retry.frame = frame;
+  play->sub_retry.pts = pts;
+}
+
+static bool take_subtitle_retry_locked(struct playback* play) {
+  if (!play->sub_retry.pending) return false;
+  play->sub_retry.pending = false;
+  return play->pending_step && !play->audition_step && !play->ready && play->index &&
+         !play->reseek_index && play->deferred.kind == SEEK_IDLE && !play->error &&
+         play->sub_retry.serial == play->seek_serial && play->sub_retry.frame == play->step_index &&
+         play->sub_retry.media == play->media_generation &&
+         play->sub_retry.generation == play->decoder_generation &&
+         play->sub_retry.generation != play->canceled_decoder_generation;
+}
+#endif
+
 // Paint thread: draw the selected track's events at the visible frame's PTS.
 // Matroska block timestamps and the video frames' timestamps are both the
 // container's raw presentation times (video tracks carry no CodecDelay).
@@ -2857,6 +3270,10 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
 #ifdef WUFFS_VIEWER_AV1
   if (play->ordered_chapters) select_subtitle_source(play, &pts);
 #endif
+  if (play->sub_landing_pending && !play->pending_step) {
+    play->sub_landing_pending = false;
+    play->sub_landing_pts = pts;
+  }
   if (!play->subs) return false;
   MOONSHOT_STAGE(7, play->seek_serial, frame->index, pts, 0, 0);
   sub_index_lock(play->subs);
@@ -2867,6 +3284,7 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
     play->sub_renderer = sub_renderer_create();
   }
   if (!play->sub_renderer) {
+    sub_index_watch(play->subs, NULL, pts, !wants_forward_playback(play));
     sub_index_unlock(play->subs);
     MOONSHOT_STAGE(9, play->seek_serial, frame->index, pts, -1, 0);
     return false;
@@ -2882,17 +3300,21 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
   }
   sub_renderer_set_notify(play->sub_renderer,
                           wants_forward_playback(play) ? NULL : play->window);
-  int choice = play->sub_choice;
-  if (choice == SUB_CHOICE_AUTO && sub_index_tracks_known(play->subs)) choice = automatic_subtitle(play);
-  else if (choice >= 0) choice = sub_index_match_track(play->subs, play->sub_explicit);
+  int choice = selected_subtitle(play);
   const struct sub_track* track = choice >= 0 ? sub_index_track(play->subs, (uint32_t)choice) : NULL;
+  sub_index_watch(play->subs, track, pts, !wants_forward_playback(play));
   // Use the decoded picture, never a scaled preview or HDR overlay. Do
   // not infer non-square pixels from a rounded window size during resize.
   const bool anamorphic = !(frame->av1.i420 && frame->av1.missing) &&
       frame->render_width && frame->render_height &&
       (uint64_t)frame->width * frame->render_height != (uint64_t)frame->height * frame->render_width;
-  bool drawn = track && sub_renderer_draw_video(play->sub_renderer, canvas, box, track, pts,
-      anamorphic ? frame->width : 0, anamorphic ? frame->height : 0) > 0;
+  const struct sub_event* draft = track ? sub_index_seek_draft(
+      play->subs, track, play->seek_serial, play->pending_step, pts) : NULL;
+  if (draft) sub_renderer_prepare_draft(play->sub_renderer, track, draft);
+  bool drawn = track && !sub_index_pgs_pending(track, pts, play->sub_landing_pts) &&
+      sub_renderer_draw_video(play->sub_renderer, canvas, box, track, pts,
+      anamorphic ? frame->width : 0, anamorphic ? frame->height : 0,
+      play->held_playback && play->step_direction < 0) > 0;
   sub_index_unlock(play->subs);
   MOONSHOT_STAGE(9, play->seek_serial, frame->index, pts, choice, drawn);
   return drawn;
@@ -2973,6 +3395,7 @@ static void cancel_video_click(struct playback* play) {
 }
 
 static void thumbnail_reset(struct playback* play);
+static void thumbnail_begin(struct playback* play);
 static void thumbnail_interrupt(struct playback* play);
 static void thumbnail_cancel(struct playback* play);
 
@@ -3063,8 +3486,13 @@ static bool media_open(struct playback* play, const wchar_t* path) {
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   mp4_audio_reset_missing();
 #endif
+#if defined(WUFFS_VIEWER_SUBTITLES) && defined(WUFFS_VIEWER_AV1) && \
+    defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_MKV_AUDIO)
+  if (!play->uncapped) play->sub_survey = sub_survey_create();
+#endif
   InterlockedIncrement(&play->media_generation);
-  reset_decoder_locked(play, 0, false);
+  if (!play->uncapped) thumbnail_begin(play);
+  reset_opening_decoder_locked(play);
   LeaveCriticalSection(&play->mutex);
   video_index_release(old_index);
   video_seek_release(old_seek_table);
@@ -3107,7 +3535,7 @@ static bool media_open(struct playback* play, const wchar_t* path) {
   play->frame_ms = 0;
   play->notice = NULL;
 #ifdef WUFFS_VIEWER_SUBTITLES
-  sub_sources_open(&play->sub_sources, play->path, play->window);
+  sub_sources_open_survey(&play->sub_sources, play->path, play->window, play->sub_survey);
   play->subs = play->sub_sources.indexes[0];
 #endif
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
@@ -3164,26 +3592,38 @@ static bool select_queued_locked(struct playback* play, uint64_t target) {
   return false;
 }
 
-// Continue from an already decoded prefix within the same GOP. The last
-// handled picture includes any in-flight conversion. Drain only published
-// slots, leaving the writer in place. Never run past another entry point.
+// Retarget within the same GOP, even during preroll before the decoder
+// has called us back. Its first eligible output then bounds the walk.
+// Once output begins the position includes any in-flight conversion.
 static bool continue_seek_locked(struct playback* play, uint64_t target) {
+  bool preroll = play->pending_step && play->step_index < PROVISIONAL_BASE &&
+                 !play->slots && !play->ready && !play->have_decoder_position;
+  uint64_t position = preroll ? play->decode_from : play->decoder_position;
   uint64_t next;
-  if (play->reposition || play->decode_reverse || play->decode_prime_reverse ||
-      !play->index || !play->slots || !play->have_decoder_position ||
+  if (play->reposition || play->decode_reverse ||
+      !play->index || (!preroll && (!play->slots || !play->have_decoder_position)) ||
       play->canceled_decoder_generation == play->decoder_generation ||
       play->completed_cycles || play->finished || play->error || play->new_anchor ||
-      target <= play->decoder_position || target >= play->video_timing.count ||
-      play->decode_from >= PROVISIONAL_BASE ||
-      (video_index_adjacent_keyframe(play->index, play->decoder_position, true, &next) &&
-       next <= target)) return false;
+      target <= position || target >= play->video_timing.count ||
+      play->decode_from >= PROVISIONAL_BASE) return false;
+#ifdef WUFFS_VIEWER_AV1
+  // Two neighboring chapter cuts may each start in the middle of a
+  // different GOP and expose no navigable keys. Jump to the destination
+  // occurrence before consulting its decoder, even during preroll.
+  if (play->ordered_chapters && video_index_program(play->index)) return false;
+#endif
+  if (video_index_adjacent_keyframe(play->index, position, true, &next) && next <= target)
+    return false;
 #ifdef WUFFS_VIEWER_AVC
   // The optional non-reference policy can already have omitted this AU.
   if (avc_play_skip_display) return false;
 #endif
   play->forward_target = target;
-  video_unpin_range(play->queue, play->slots, play->first, play->ready);
-  play->first = (play->first + play->ready) % play->slots;
+  // Drain only published slots. The writer may own the next one.
+  if (play->ready) {
+    video_unpin_range(play->queue, play->slots, play->first, play->ready);
+    play->first = (play->first + play->ready) % play->slots;
+  }
   play->replay = 0;
   play->ready = 0;
   play->skip_clock_valid = false;
@@ -3194,6 +3634,7 @@ static bool continue_seek_locked(struct playback* play, uint64_t target) {
 }
 
 static void go_to_frame(struct playback* play, uint64_t target, bool resume, bool audition) {
+  play->chapter_selected = false;
   MOONSHOT_STAGE(1, play->seek_serial + 1, target, resume, audition, play->paused);
   thumbnail_interrupt(play);
   MOONSHOT_STAGE(2, play->seek_serial + 1, target, 0, 0, 0);
@@ -3204,8 +3645,6 @@ static void go_to_frame(struct playback* play, uint64_t target, bool resume, boo
   if (play->preview) audio_preview_stop(play->preview);
 #endif
   play->deferred.kind = SEEK_IDLE;
-  bool pending = play->pending_step;
-  play->pending_step = false;
   play->resume_after_step = resume;
   play->audition_step = audition;
   MOONSHOT_STAGE(3, play->seek_serial + 1, target, 0, 0, 0);
@@ -3218,29 +3657,31 @@ static void go_to_frame(struct playback* play, uint64_t target, bool resume, boo
     play->recheck_rate_after_scan = true;
   }
   ++play->seek_serial;
+#ifdef WUFFS_VIEWER_SUBTITLES
+  play->sub_landing_pending = !audition;
+  play->sub_retry.pending = false;
+#endif
   present_note('K', play->seek_serial, play->decoder_generation, target,
                target >= PROVISIONAL_BASE ? play->anchor_ns : 0, resume, audition);
   play->skip_clock_valid = false;
-  bool current = !pending && !play->new_anchor && !play->reposition && !play->ended &&
+  bool current = !play->pending_step && !play->new_anchor && !play->reposition && !play->ended &&
                  play->visible.pixels && !play->visible.cycle && play->visible.index == target;
-  if (!current && !select_queued_locked(play, target)) {
+  if (current || select_queued_locked(play, target)) {
+    play->pending_step = false;
+  } else {
     unsigned slot = 0;
     while (slot < play->cached && play->history[slot].index != target) ++slot;
     if (slot < play->cached) {
+      play->pending_step = false;
       play->replay = 0;
       show_cached(play, slot);
       play->reposition = true;
     } else {
-      bool same_request = pending && !play->new_anchor && play->step_index == target;
+      bool same_request = play->pending_step && !play->new_anchor && play->step_index == target;
+      if (!same_request && !continue_seek_locked(play, target))
+        reset_decoder_locked(play, target, false);
       play->step_index = target;
       play->pending_step = true;
-      if (!same_request && !continue_seek_locked(play, target)) {
-        reset_decoder_locked(play, target, false);
-        // Packing every predecessor on ordinary NAL seeks spends the whole
-        // GOP's reverse-cache cost before even showing the requested picture.
-        play->decode_prime_reverse = !resume && !audition && target != 0 &&
-                                     !play->visible.av1.codec;
-      }
       play->reposition = false;
     }
   }
@@ -3256,8 +3697,12 @@ static void go_to_frame(struct playback* play, uint64_t target, bool resume, boo
                  play->visible.timestamp_ns, 1, 0);
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   int64_t seek_pts = 0, end;
-  bool prepare = resume && play->pending_step && play->index &&
-                 video_index_frame_interval(play->index, target, &seek_pts, &end);
+  bool have_pts = !audition && play->pending_step && play->index && target < PROVISIONAL_BASE &&
+                  video_index_frame_interval(play->index, target, &seek_pts, &end);
+  bool prepare = resume && have_pts;
+#ifdef WUFFS_VIEWER_SUBTITLES
+  if (have_pts) remember_subtitle_seek_locked(play, target, seek_pts);
+#endif
 #endif
   LeaveCriticalSection(&play->mutex);
 
@@ -3267,7 +3712,15 @@ static void go_to_frame(struct playback* play, uint64_t target, bool resume, boo
   play->fps = 0;
   play->last_update = 0;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+  // A new request can have the same timestamp and a different Cue plan.
+  if (play->seek_audio_prepared && play->audio) audio_output_stop(play->audio);
+  play->seek_audio_prepared = false;
   play->audio_seek = true;
+#ifdef WUFFS_VIEWER_SUBTITLES
+  if (have_pts) play->sub_retry.pending = !prepare_seek_subtitles(play, seek_pts);
+  else if (play->pending_step && target == PROVISIONAL_BASE)
+    prepare_seek_subtitles(play, play->anchor_ns);
+#endif
   MOONSHOT_STAGE(4, play->seek_serial, target, prepare, play->pending_step, 0);
   if (prepare) prepare_seek_audio(play, seek_pts);
   MOONSHOT_STAGE(5, play->seek_serial, target, 0, 0, 0);
@@ -3395,6 +3848,20 @@ static void pause_playback(struct playback* play, bool paused) {
   title_update(play);
 }
 
+// A forward hold changes clocks, but the next decoded pictures may
+// already be waiting. Require a live, gap-free run on both transitions.
+// In particular, never carry a late-picture decision across this change.
+static bool retain_forward_queue_locked(struct playback* play) {
+  unsigned gap;
+  if (play->reposition || play->replay || play->new_anchor || play->finished ||
+      play->last_skipped_index > play->visible.index ||
+      !forward_queue_gap_locked(play, &gap) || gap) return false;
+  play->skip_clock_valid = false;
+  play->catchup.jumping = false;
+  play->catchup.sample_count = 0;
+  return true;
+}
+
 static void release_step_key(struct playback* play, bool tap) {
   if (!play->step_key) return;
   play->step_key = 0;
@@ -3410,13 +3877,17 @@ static void release_step_key(struct playback* play, bool tap) {
 #endif
   play->held_playback = false;
   EnterCriticalSection(&play->mutex);
-  InterlockedExchange(&play->canceled_decoder_generation, play->decoder_generation);
-  WakeAllConditionVariable(&play->changed);
+  play->reposition = !retain_forward_queue_locked(play);
+  if (play->reposition) {
+    InterlockedExchange(&play->canceled_decoder_generation, play->decoder_generation);
+    WakeAllConditionVariable(&play->changed);
+  } else {
+    play->visible.presentation_ns = play->visible.timestamp_ns;
+  }
   LeaveCriticalSection(&play->mutex);
   play->paused = true;
   play->pause_time = now_seconds(play);
   play->stepped = true;
-  play->reposition = true;
   play->clock_started = false;
   play->fps = 0;
   play->last_update = 0;
@@ -3454,7 +3925,9 @@ static void begin_held_playback(struct playback* play) {
   }
   bool reverse = play->step_direction < 0;
   play->held_cursor_ns = reverse ? end : first;
-  reset_decoder_locked(play, held_from, reverse);
+  if (reverse || !retain_forward_queue_locked(play))
+    reset_decoder_locked(play, held_from, reverse);
+  play->reposition = false;
   LeaveCriticalSection(&play->mutex);
   play->held_playback = true;
   play->held_started = false;
@@ -3479,7 +3952,9 @@ static void advance_held_playback(struct playback* play, double now, bool can_pr
   bool clock_was_set = play->held_clock_set;
   if (!play->held_started) {
     EnterCriticalSection(&play->mutex);
-    bool ready = play->ready >= 2 || play->finished;
+    // A large BGRA picture can fill the queue by itself. A larger
+    // successor can also block the producer before it shrinks the ring.
+    bool ready = play->ready >= 2 || play->finished || (play->ready && play->producer_waiting);
     bool failed = play->error != NULL;
     LeaveCriticalSection(&play->mutex);
     if (failed) {
@@ -3498,6 +3973,9 @@ static void advance_held_playback(struct playback* play, double now, bool can_pr
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (play->preview) {
     struct audio_preview_clock clock = audio_preview_clock(play->preview);
+    if (present_log)
+      present_note('Y', play->step_direction, clock.state, clock.elapsed_ns,
+                   clock.timestamp_ns, clock.stream_rate, clock.start_qpc_100ns);
     if (clock.state == AUDIO_WAITING) {
       if (!clock.start_qpc_100ns) {
         play->resync_after_clock_change |= play->held_clock_set;
@@ -3576,6 +4054,14 @@ static void advance_held_playback(struct playback* play, double now, bool can_pr
 
 static bool wants_forward_playback(const struct playback* play) {
   return play->resume_after_step || (!play->paused && !play->ended);
+}
+
+// Correcting a provisional picture or switching display clocks keeps
+// the same user selection, even if it needs a different decoder pass.
+static void reselect_frame(struct playback* play, uint64_t target, bool audition) {
+  bool chapter = play->chapter_selected;
+  go_to_frame(play, target, wants_forward_playback(play), audition);
+  play->chapter_selected = chapter;
 }
 
 // Before the index exists: show the picture at time and play on from it, as
@@ -3906,7 +4392,7 @@ static void toggle_refresh_match(struct playback* play) {
     play->stream_rate = rate;
     play->target_stream_rate = rate;
 #endif
-    go_to_frame(play, play->visible.index, wants_forward_playback(play), false);
+    reselect_frame(play, play->visible.index, false);
   }
   notice(play, !play->match_refresh ? L"Source speed" :
       rate == MATCHED_AUDIO_RATE ? L"Refresh matching enabled · 1001/1000 speed" :
@@ -3916,7 +4402,7 @@ static void toggle_refresh_match(struct playback* play) {
 static void replay_media(struct playback* play) {
   play->deferred.kind = SEEK_IDLE;
   EnterCriticalSection(&play->mutex);
-  reset_decoder_locked(play, 0, false);
+  reset_opening_decoder_locked(play);
   LeaveCriticalSection(&play->mutex);
   video_dispose(play->visible);
   play->bgra.width = 0;
@@ -3980,7 +4466,9 @@ static void finish_first_picture(struct playback* play, double now) {
     play->start_time = now;
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
-  if (play->audio && !play->paused && play->audio_origin) {
+  // A seek's prepared session belongs to its selected picture. Completing
+  // display preroll may not release it before the ordinary seek handoff.
+  if (play->audio && !play->paused && play->audio_origin && !play->audio_seek) {
     // At a cold start the endpoint clock may stay at zero for an entire
     // engine period. Give it the measured refresh grid before releasing it.
     if (play->first_picture_submitted_at > 0 && next_native_refresh(play, now).valid) {
@@ -4009,6 +4497,15 @@ static void finish_first_picture(struct playback* play, double now) {
 }
 
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+// A route transition or late chapter publication may finish opening audio
+// while an explicit jump is still selecting video. Never let a start from
+// the old picture supersede the destination or clear its paused handoff.
+static bool seek_owns_audio(const struct playback* play) {
+  return play->audio_seek && !play->audio_only && !play->held_playback &&
+         (play->pending_step || play->stepped || play->resume_wait ||
+          play->seek_picture_pending);
+}
+
 static bool update_routed_audio(struct playback* play, double now) {
   if (play->uncapped) return false;
   enum audio_route_state route = audio_route_state(play->route);
@@ -4067,7 +4564,7 @@ static bool update_routed_audio(struct playback* play, double now) {
     return true;
   }
 
-  if (play->wait_for_rate || play->ended || play->audio) return true;
+  if (play->wait_for_rate || play->ended || play->audio || seek_owns_audio(play)) return true;
   if (play->held_playback) {
     // Re-prime from the picture currently held on screen, preserving direction.
     play->paused = true;
@@ -4477,10 +4974,10 @@ static void advance(struct playback* play) {
   // of the current GDI frame that would occupy the next refresh.
   if (needs_display && play->visible.pixels && vp9_renderer_retry_due(play->renderer) &&
       (vp9_renderer_is_d3d12(play->renderer) || play->paused || play->ended)) redraw = true;
-  // Reserve the ordinary picture slot for advancing video. Coalesce
-  // pointer motion and completed previews into the next picture. Very
-  // slow or stalled video still gets interactive controls at up to 30 Hz.
-  if (can_present && needs_display && control_paint_due(play, now)) redraw = true;
+  // A full video queue must not hold up pointer motion or a finished preview.
+  // Reserve a video flip for UI-only work only on the fallback paths.
+  bool composed = needs_display && update_control_layer(play, now, redraw_composed_controls);
+  bool controls_due = !composed && can_present && needs_display && control_paint_due(play, now);
   if (play->paint_waiting && can_present && needs_display) {
     play->paint_waiting = false;
     redraw = true;
@@ -4490,7 +4987,7 @@ static void advance(struct playback* play) {
     redraw = true;
   }
   if (!play->path[0]) {
-    if (redraw) InvalidateRect(play->window, NULL, FALSE);
+    if (redraw || controls_due) InvalidateRect(play->window, NULL, FALSE);
     return;
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
@@ -4498,6 +4995,19 @@ static void advance(struct playback* play) {
 #endif
   EnterCriticalSection(&play->mutex);
   bool reseek = play->reseek_index;
+#if defined(WUFFS_VIEWER_SUBTITLES) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+  bool retry_subtitles = take_subtitle_retry_locked(play);
+#endif
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+  bool prime_plan = play->audio_plan.pending && !reseek && play->paused &&
+      play->pending_step && play->resume_after_step && !play->ready &&
+      play->step_index == PROVISIONAL_BASE && !play->held_playback &&
+      play->audio_plan.generation == play->decoder_generation &&
+      play->audio_plan.generation != play->canceled_decoder_generation &&
+      play->audio_plan.serial == play->seek_serial;
+  int64_t plan_pts = play->audio_plan.pts;
+  play->audio_plan.pending = false;
+#endif
   if (play->recheck_rate_after_scan && play->scan_done) {
     play->recheck_rate_after_scan = false;
     play->display_recheck = true;
@@ -4521,15 +5031,25 @@ static void advance(struct playback* play) {
     }
   }
   LeaveCriticalSection(&play->mutex);
+#if defined(WUFFS_VIEWER_SUBTITLES) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+  if (retry_subtitles) prepare_seek_subtitles(play, play->sub_retry.pts);
+#endif
   // A deferred command (e.g. G #frame) issued after a provisional seek
   // wins when the index also asks to correct the old anchor on this tick.
   unsigned prior_request = play->seek_serial;
   dispatch_deferred_seek(play);
   if (reseek && play->seek_serial == prior_request) {
-    go_to_frame(play, reseek_frame, wants_forward_playback(play), audition);
+    reselect_frame(play, reseek_frame, audition);
     fprintf(stderr, "vp9viewer: requested indexed replacement.\n");
     fflush(stderr);
   }
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
+  if (prime_plan && play->seek_serial == prior_request && play->paused &&
+      play->pending_step && play->resume_after_step) {
+    MOONSHOT_STAGE(58, prior_request, play->decoder_generation, plan_pts, 0, 0);
+    prepare_seek_audio(play, plan_pts);
+  }
+#endif
   if (play->display_recheck && !play->sizing && !play->held_playback &&
       !play->pending_step && !play->resume_wait) {
     play->display_recheck = false;
@@ -4545,7 +5065,7 @@ static void advance(struct playback* play) {
         play->stream_rate = rate;
         play->target_stream_rate = rate;
 #endif
-        go_to_frame(play, play->visible.index, wants_forward_playback(play), false);
+        reselect_frame(play, play->visible.index, false);
       }
     }
   }
@@ -4553,7 +5073,7 @@ static void advance(struct playback* play) {
     begin_held_playback(play);
   if (play->held_playback) {
     advance_held_playback(play, now, can_present, display_queue);
-    if (redraw) InvalidateRect(play->window, NULL, FALSE);
+    if (redraw || controls_due) InvalidateRect(play->window, NULL, FALSE);
     return;
   }
 
@@ -4580,6 +5100,7 @@ static void advance(struct playback* play) {
     redraw = true;
   }
   if (play->pending_step && (play->completed_cycles || (play->finished && !play->ready))) {
+    play->chapter_selected = false;
     play->pending_step = false;
     play->audition_step = false;
     redraw = true;
@@ -4636,7 +5157,8 @@ static void advance(struct playback* play) {
 #endif
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
-  if (play->initial_audio_pending && chapter_ready) replace_audio(play, false);
+  if (play->initial_audio_pending && chapter_ready && !seek_owns_audio(play) && !resume)
+    replace_audio(play, play->audio_seek && play->visible.pixels);
 #endif
   finish_frame_selection(play);
   if (!needs_display) {
@@ -4880,6 +5402,22 @@ static void advance(struct playback* play) {
     }
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+  // Clearing a hover card can push the first moving picture a refresh
+  // late for the rest of a 60 Hz pass. If the scheduled audio origin
+  // puts that picture on the next refresh, let it carry the clear.
+  // Never defer live input or unrelated paints. Bound even a stalled
+  // restart to one extra 60 Hz interval beyond the 30 Hz fallback.
+  if (controls_due && !redraw && !presented && scheduled_origin && deadline.valid &&
+      !play->controls_hover && !play->controls_seek && !play->controls_volume &&
+      play->seek_serial && !play->last_update && play->visible.index && !play->visible.cycle &&
+      !play->paused && !play->ended && !play->resume_wait && !play->sizing && !play->uncapped &&
+      play->ready && play->display_queue_delay && now - play->controls_painted_at < 1.0 / 20 &&
+      vp9_renderer_is_composed(play->renderer)) {
+    const struct bitmap* next = play->replay ? &play->history[0] : &play->queue[play->first];
+    double until = (deadline.time - scheduled_origin) * 1e9 * play->stream_rate / SOURCE_AUDIO_RATE;
+    if (!next->cycle && pts_interval(audio_pts, next->timestamp_ns) <= until + 3 * half)
+      controls_due = false;
+  }
   if (presented && audio_clock && !resync && deadline.valid && play->match_refresh && play->audio &&
       play->stream_rate == MATCHED_AUDIO_RATE && audio_output_speed_stage(play->audio)) {
     refresh_lock_update(play, now, (double)video_pts + lead_ns + half, play->visible.presentation_ns);
@@ -4904,6 +5442,7 @@ static void advance(struct playback* play) {
   // before declaring EOF, or a pending route can miss audio-only startup.
   bool finished = exhausted && !queued && no_video == play->no_video;
   LeaveCriticalSection(&play->mutex);
+  redraw |= controls_due;
   if (audio_clock && !play->paused && !play->resume_wait && !play->pending_step && !play->uncapped &&
       !play->ended && play->visible.pixels && !waiting_for_picture && !held_resume) {
     catch_up_video(play, now, video_pts + lead_ns);
@@ -5268,7 +5807,10 @@ static void paint(struct playback* play) {
       play->submitted_present = present_id;
       play->submitted_chain = vp9_renderer_swap_chain_generation(play->renderer);
       play->submit_id[present_id % RECENT_PRESENTS] = present_id;
-      play->submit_qpc[present_id % RECENT_PRESENTS] = vp9_renderer_present_qpc(play->renderer);
+      int64_t submit = vp9_renderer_present_qpc(play->renderer);
+      play->submit_qpc[present_id % RECENT_PRESENTS] = submit;
+      if (present_log && submit)
+        present_note('L', play->seek_serial, play->media_generation, -1, -1, submit, 3);
     }
     if (result == VP9_RENDER_D3D12 && present_id && first_refresh.valid &&
         (play->submitted_chain == 1 || vp9_renderer_prerolled(play->renderer))) {
@@ -5658,32 +6200,16 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
             !IsIconic(window) && play->clock_started && play->visible.pixels)
                ? UINT32_C(0x80000000) : 0) |
           ((play->timing.distinct_paints & 0x7fff) << 15) | (play->timing.ticks & 0x7fff));
-    case ACTIVATE_FROM_CAPTION:
-      if (GetForegroundWindow() != window) SetForegroundWindow(window);
-      return 0;
     case WM_NCLBUTTONDOWN:
       if (w == HTCAPTION) {
         // Windows leaves activation on a caption press to DefWindowProc
         // (WM_MOUSEACTIVATE answers MA_NOACTIVATE there). This branch replaces
         // DefWindowProc, so it activates the window itself; this thread
         // received the press, so Windows allows it.
-        // Windows 11 can enter the native move loop at the original press.
-        // Replaying the press after movement starts makes the window trail
-        // the cursor while Windows starts its move loop.
-        typedef BOOL (WINAPI* enter_move_loop)(HWND, POINT, int);
-        enter_move_loop enter_move = (enter_move_loop)GetProcAddress(
-            GetModuleHandleW(L"user32.dll"), "EnterMoveSizeLoop");
+        // A stationary caption press must not enter the move loop.
+        // Capture the press and let actual pointer motion cross the
+        // DPI-aware drag threshold before beginning a native drag.
         POINT down = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        if (enter_move) {
-          // Activating before the loop delays its start, and the window then
-          // trails the cursor. Let the loop's message pump activate instead,
-          // and activate when it ends in case that did not happen.
-          if (GetForegroundWindow() != window) PostMessageW(window, ACTIVATE_FROM_CAPTION, 0, 0);
-          if (enter_move(window, down, 9 /* MSO_MOVE */)) {
-            if (GetForegroundWindow() != window) SetForegroundWindow(window);
-            return 0;
-          }
-        }
         if (GetForegroundWindow() != window) SetForegroundWindow(window);
         play->caption_origin = down;
         play->caption_down = l;
@@ -5718,6 +6244,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         POINT threshold = caption_drag_threshold(window);
         if (llabs(dx) >= threshold.x || llabs(dy) >= threshold.y) {
           release_caption(play);
+          // Anchor the native drag at the original press, not the
+          // later move which crossed the drag threshold.
+          typedef BOOL (WINAPI* enter_move_loop)(HWND, POINT, int);
+          enter_move_loop enter_move = (enter_move_loop)GetProcAddress(
+              GetModuleHandleW(L"user32.dll"), "EnterMoveSizeLoop");
+          if (enter_move && enter_move(window, play->caption_origin, 9 /* MSO_MOVE */)) return 0;
           return DefWindowProcW(window, WM_NCLBUTTONDOWN, HTCAPTION, play->caption_down);
         }
         return 0;
@@ -5741,8 +6273,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       break;
     case WM_MOUSELEAVE:
       if (!play->controls_seek) thumbnail_cancel(play);
-      if (play->controls_hover) repaint_controls(play);
-      play->controls_hover = false;
+      if (play->controls_hover) {
+        play->controls_hover = false;
+        repaint_controls(play);
+      }
       play->video_click_pressed = false;
       return 0;
     case THUMBNAIL_READY:
@@ -5881,6 +6415,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       if (play->caption_pressed) release_caption(play);
       break;
     case WM_ENTERSIZEMOVE:
+      thumbnail_interrupt(play);
       play->sizing = true;
       play->timing.previous_sizing_tick = 0;
       return 0;
@@ -6015,7 +6550,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       // selected. Use the same synchronous paint as the native size
       // loop for advancing playback and for an exact seek destination.
       bool advanced = play->last_update && play->last_update != previous_update;
-      if (play->sizing || play->uncapped || advanced || play->seek_picture_pending) {
+      // Posted messages can also starve a fallback control repaint. Never
+      // force an extra invalidation or a video flip for a composed update.
+      // Held stepping advances without changing last_update. A continuously
+      // busy message queue must still show those selected pictures.
+      if (play->sizing || play->uncapped || advanced || play->seek_picture_pending ||
+          (play->picture_unpainted && !play->paint_waiting) ||
+          (play->controls_dirty && !play->paint_waiting && !play->display_power_off &&
+           !play->changing_mode && GetUpdateRect(window, NULL, FALSE))) {
         play->painting_tick = true;
         UpdateWindow(window);
         play->painting_tick = false;
@@ -6024,10 +6566,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       if (!play->sizing && !play->uncapped) {
         thumbnail_maintain(play);
         // Running video carries progress with its next picture. Paused
-        // playback needs an explicit paint, only on whole percent changes.
+        // playback needs an explicit paint, only when the displayed label changes.
         if (play->thumbnail) {
           struct thumbnail_grid* grid = &play->thumbnail->grid;
-          int progress = thumbnail_percent(grid);
+          int progress = control_preview_progress(play, grid);
           if (grid->reported != progress) {
             grid->reported = progress;
             if ((play->paused || play->ended) && (!play->fullscreen || play->controls_hover))
@@ -6070,6 +6612,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
     }
     case WM_SYSKEYDOWN:
       if (w == VK_RETURN && (l & (1L << 29))) {
+        if (play->caption_pressed) release_caption(play);
         if (!(l & (1L << 30))) toggle_fullscreen(play);
         return 0;
       }
@@ -6105,6 +6648,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       }
       switch (w) {
         case VK_ESCAPE:
+          if (play->caption_pressed) {
+            release_caption(play);
+            return 0;
+          }
+          // Fall through.
         case 'Q':
           finish_trace_feedback(play);
           DestroyWindow(window);

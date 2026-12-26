@@ -101,6 +101,7 @@ struct av1_bridge {
   // goes on past the window's end.
   bool from_cluster;
   uint64_t start_cluster;
+  bool cue_only;
   bool windowed;
   size_t* window_budget;
   int64_t until;
@@ -253,7 +254,8 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
     idx->capacity = count;
     idx->points = data;
   }
-  if (type == FRAME_KEY) {
+  // A temporary time-seek window needs anchors, never the navigation list.
+  if (type == FRAME_KEY && !b->windowed) {
     // A shown coded key can be a navigation target even if we must replay
     // earlier packets to restore the sequence header or packet state.
     if (idx->keyframe_count == idx->keyframe_capacity) {
@@ -265,7 +267,7 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
     }
     idx->keyframes[idx->keyframe_count++] = (uint32_t)n;
   }
-  bool private_sequence = b->track.private_size > 4 &&
+  bool private_sequence = first && type == FRAME_KEY && !b->inband && b->track.private_size > 4 &&
       host->sequence_size == b->track.private_size - 4 &&
       !memcmp(host->sequence.data, b->track.private_data + 4, host->sequence_size);
   if (first && (b->inband || private_sequence) && type == FRAME_KEY &&
@@ -326,7 +328,9 @@ static struct hdr_snapshot* unit_colour(struct av1_bridge* b, wuffs_av1__frame_p
 }
 
 static void on_unit_colour(sequence_host* host, int64_t pts) {
-  unit_colour(host->player, host->reader, pts);
+  // Index scans still parse metadata OBUs, but have no display callback.
+  // Actual preroll must latch every update, including on hidden pictures.
+  if (!host->scan) unit_colour(host->player, host->reader, pts);
 }
 
 static bool on_display(sequence_host* host, int current, int64_t pts) {
@@ -532,8 +536,9 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     result = av1_play_extract_from_located(source, &a->location, a->packet, process_packet,
                                            active_host, &host);
   } else if (b->from_cluster && !b->seek) {
-    result = viewer_extract_located_from_cluster(source, true, b->start_cluster, process_packet,
-                                                 active_host, &host, &b->track, b->window_budget);
+    result = (b->cue_only ? viewer_extract_located_in_cluster
+                          : viewer_extract_located_from_cluster)(
+        source, true, b->start_cluster, process_packet, active_host, &host, &b->track, b->window_budget);
   } else if (!b->seek || !_fseeki64(source, 0, SEEK_SET)) {
     result = av1_play_extract_located(source, process_packet, active_host, &host, &b->track);
   }
@@ -697,13 +702,14 @@ static void window_free(struct av1_play_index* idx) {
 // frame of their packet and INTRA_ONLY frames never become restarts here
 // either.
 static bool window(FILE* source, uint64_t cluster, int64_t until, struct av1_play_index* idx,
-                   uint64_t* track, vp9_play_continue keep_going, void* context, size_t* budget) {
+                   uint64_t* track, vp9_play_continue keep_going, void* context, size_t* budget,
+                   bool cue_only) {
   window_free(idx);
   idx->references = 1;
   if (_fseeki64(source, 0, SEEK_SET) || !file_stamp(source, &idx->stamp)) return false;
   struct av1_bridge b = {.scan = idx, .keep_going = keep_going, .context = context,
                          .from_cluster = true, .start_cluster = cluster, .windowed = true,
-                         .until = until, .window_budget = budget};
+                         .until = until, .window_budget = budget, .cue_only = cue_only};
   const char* detail;
   enum vp9_video_result result = run(source, 1, &b, &detail);
   idx->track = b.track;
@@ -715,10 +721,31 @@ bool av1_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context) {
   struct av1_play_index idx = {0};
   size_t budget = VIEWER_SEEK_PROBE_BYTES;
-  bool okay = window(source, 0, INT64_MIN, &idx, track, keep_going, context, &budget);
+  bool okay = window(source, 0, INT64_MIN, &idx, track, keep_going, context, &budget, false);
   if (okay) *first_pts = idx.points[0].pts;
   window_free(&idx);
   return okay && *track;
+}
+
+bool av1_play_validate_cue(FILE* source, uint64_t track, const struct viewer_cue* cue,
+                           vp9_play_continue keep_going, void* context) {
+  if (!source || !track || !cue || !cue->cluster || cue->time_ns < 0 ||
+      (keep_going && !keep_going(context))) return false;
+  struct av1_play_index idx = {0};
+  size_t budget = VIEWER_SEEK_PROBE_BYTES;
+  bool okay = window(source, cue->cluster, cue->time_ns - 1, &idx, NULL,
+                     keep_going, context, &budget, true);
+  if (okay) {
+    uint64_t n = idx.timing.count - 1;
+    const anchor* a = idx.anchor_count ? &idx.anchors[idx.anchor_count - 1] : NULL;
+    // The restart must be the nominated display itself. A CodecPrivate
+    // sequence can have changed since the beginning, and a forward key
+    // requires an independently established recovery interval.
+    okay = idx.points[n].pts == cue->time_ns && a && a->display == n &&
+           a->inband && !a->recovery && a->location.track == track;
+  }
+  window_free(&idx);
+  return okay && (!keep_going || keep_going(context));
 }
 
 bool av1_play_index_restart_offset(const struct av1_play_index* idx, int64_t time_ns,
@@ -754,11 +781,11 @@ enum vp9_video_result av1_play_seek_time(FILE* source, unsigned threads,
   uint64_t target = 0;
   bool found = false, proven = false;
   size_t budget = VIEWER_SEEK_PLAN_BYTES;
-  for (size_t back = 1; !found && back <= 9; ++back) {
+  for (size_t back = 1; !found && back <= VIEWER_SEEK_WINDOWS; ++back) {
     if (!budget || lo < back || (keep_going && !keep_going(context))) break;
     bool from_start = !cues[lo - back].cluster;
     if (!window(source, from_start ? 0 : cues[lo - back].cluster, time_ns, &idx, NULL,
-                keep_going, context, &budget)) {
+                keep_going, context, &budget, false)) {
       if (from_start) break;
       continue;
     }

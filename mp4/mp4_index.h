@@ -204,6 +204,10 @@ mp4_index* mp4_index_open(FILE* f);
 // diagnostic for an unsupported data reference or QuickTime reference
 // movie, otherwise NULL. Moonshot never follows such references.
 mp4_index* mp4_index_open_checked(FILE* f, const char** refusal);
+// The callback is borrowed only while opening. False cancels the metadata
+// walk and sets *stopped if supplied, with no partially usable index.
+mp4_index* mp4_index_open_live(FILE* f, const char** refusal, bool (*live)(void*), void* context,
+                               bool* stopped);
 void mp4_index_free(mp4_index* index);
 uint32_t mp4_index_timescale(const mp4_index* index);
 size_t mp4_index_track_count(const mp4_index* index);

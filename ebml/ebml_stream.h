@@ -4,6 +4,7 @@
 // Include after the generated wuffs-ebml.c with WUFFS_IMPLEMENTATION defined.
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef EBML_STREAM_TOOL_NAME
@@ -20,6 +21,58 @@ enum {
   EBML_ID_DOC_TYPE = 0x4282,
   EBML_ID_CODEC_ID = 0x86,
 };
+
+// Preserve declaration order in all three readers. Ordinary files need
+// no allocation. Beyond eight numbers, Wuffs handles duplicate detection
+// and per-Block/Cue lookups without rescanning the entire track list.
+enum { EBML_INLINE_TRACKS = 8, EBML_MAX_TRACKS = 65536, EBML_TRACK_BYTES = 24 };
+
+struct ebml_tracks {
+  uint64_t first[EBML_INLINE_TRACKS];
+  uint8_t* data;
+  uint32_t count, capacity;
+};
+
+// One-based ordinal, zero for absent.
+static inline uint32_t ebml_track_find(const struct ebml_tracks* tracks, uint64_t number) {
+  if (tracks->count <= EBML_INLINE_TRACKS) {
+    for (uint32_t i = 0; i < tracks->count; ++i) {
+      if (tracks->first[i] == number) return i + 1;
+    }
+    return 0;
+  }
+  wuffs_base__slice_u8 data = wuffs_base__make_slice_u8(
+      tracks->data, tracks->count * EBML_TRACK_BYTES);
+  uint32_t index = wuffs_ebml__track_find(data, number);
+  return index <= tracks->count ? index : 0;
+}
+
+// Append an already checked unique number. The C host owns storage.
+// Growth is geometric and the largest workspace is 1.5 MiB.
+static inline bool ebml_track_append(struct ebml_tracks* tracks, uint64_t number) {
+  if (tracks->count < EBML_INLINE_TRACKS) {
+    tracks->first[tracks->count++] = number;
+    return true;
+  }
+  if (tracks->count >= EBML_MAX_TRACKS) return false;
+  if (tracks->count >= tracks->capacity) {
+    uint32_t capacity = tracks->capacity ? 2 * tracks->capacity : 2 * EBML_INLINE_TRACKS;
+    uint8_t* data = realloc(tracks->data, capacity * EBML_TRACK_BYTES);
+    if (!data) return false;
+    tracks->data = data;
+    tracks->capacity = capacity;
+  }
+  wuffs_base__slice_u8 data = wuffs_base__make_slice_u8(
+      tracks->data, (tracks->count + 1) * EBML_TRACK_BYTES);
+  if (tracks->count == EBML_INLINE_TRACKS) {
+    for (uint32_t i = 0; i < EBML_INLINE_TRACKS; ++i) {
+      if (!wuffs_ebml__track_insert(data, i, tracks->first[i])) return false;
+    }
+  }
+  if (!wuffs_ebml__track_insert(data, tracks->count, number)) return false;
+  ++tracks->count;
+  return true;
+}
 
 enum ebml_element_kind { EBML_LEAF, EBML_MASTER, EBML_SEGMENT_CHILD };
 
@@ -141,6 +194,11 @@ struct ebml_stream {
   // Read this buffer directly when passing a bounded payload to Wuffs.
   wuffs_base__io_buffer src;
   FILE* file;
+  // Optional synchronous refill. Return the number of bytes consumed
+  // through the output parameter and preserve the original FILE position
+  // and EOF semantics of fread. Failure of the reader itself aborts.
+  bool (*read_large)(void*, FILE*, uint8_t*, size_t, size_t*);
+  void* large_context;
   size_t chunk_size;
   // Optional shared refill cap for discovery and speculative seek windows.
   size_t* read_budget;
@@ -167,6 +225,8 @@ static bool ebml_stream_init(struct ebml_stream* stream, FILE* file,
     return false;
   }
   stream->file = file;
+  stream->read_large = NULL;
+  stream->large_context = NULL;
   stream->chunk_size = chunk_size;
   stream->read_budget = NULL;
   stream->read_live = NULL;
@@ -213,7 +273,16 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
       return false;
     }
   }
-  size_t n = fread(wuffs_base__io_buffer__writer_pointer(src), 1, available, stream->file);
+  size_t n;
+  uint8_t* dst = wuffs_base__io_buffer__writer_pointer(src);
+  if (stream->read_large) {
+    if (!stream->read_large(stream->large_context, stream->file, dst, available, &n)) {
+      stream->io_error = true;
+      return false;
+    }
+  } else {
+    n = fread(dst, 1, available, stream->file);
+  }
   if (stream->read_budget) *stream->read_budget -= n;
   src->meta.wi += n;
   if (ferror(stream->file)) {

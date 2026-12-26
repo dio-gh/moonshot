@@ -22,6 +22,9 @@
 #include <io.h>
 #include "aac-history.h"
 #include "../../opus/native_opus.h"
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+#include "mkv-audio.h"
+#endif
 #endif
 #ifdef WUFFS_VIEWER_AV1
 #include "chapter-play.h"
@@ -312,6 +315,7 @@ void audio_output_reset_history(void) {
 struct audio_output {
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   struct audio_history* history;
+  uint64_t local_serial;  // Optional video plan captured before worker creation.
 #endif
   volatile LONG attenuation;
   void* pcm_gain;
@@ -329,7 +333,7 @@ struct audio_output {
   volatile LONG switch_endpoint;
   LONG observed_poll;  // Window thread only.
   void* volatile failure;
-  volatile LONG source_done, paused, video_known, start_grid;
+  volatile LONG source_done, paused, video_known, start_grid, stopped;
   volatile LONG seek_layout_ready;
   volatile LONG64 resume_floor;  // Confirmed samples at the most recent unprimed Start.
   double sync_100ns, period_100ns;
@@ -380,12 +384,14 @@ static uint64_t load64(volatile LONG64* value) {
 
 static bool active(void* context) {
   struct audio_output* audio = context;
-  return WaitForSingleObject(audio->stop, 0) == WAIT_TIMEOUT;
+  // Polled on every access unit, including long exact seek prefixes.
+  // The event wakes blocked workers. A poll only needs the same flag.
+  return !load(&audio->stopped);
 }
 
 static void fail(struct audio_output* audio, const char* message) {
   InterlockedCompareExchangePointer(&audio->failure, (void*)message, NULL);
-  SetEvent(audio->stop);
+  audio_output_stop(audio);
 }
 
 // Convert a nonnegative difference without overflowing at signed PTS limits.
@@ -579,7 +585,14 @@ static FILE* open_audio_source(struct audio_output* audio) {
   FILE* source = NULL;
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   source = history_source(audio->history);
-  if (source) return source;
+  if (source) {
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+    if (audio->local_serial)
+      aac_history_bind_local_cue(source, audio->track_id, audio->minimum_pts,
+                                 audio->local_serial, video_seek_local_cue);
+#endif
+    return source;
+  }
 #endif
 #ifdef WUFFS_VIEWER_AV1
   struct matroska_roster* roster = video_index_roster(audio->chapters);
@@ -756,20 +769,21 @@ static HRESULT init_client(struct audio_output* audio, IMMDevice* device, IAudio
   WAVEFORMATEX* format = &spec.Format;
   DWORD event_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
   *period = 0;
+  if (!active(audio)) return E_ABORT;
   HRESULT result;
   // The fractional rate uses the shared engine's automatic format conversion.
   if (stream_rate == SAMPLE_RATE) {
     IAudioClient3* low_latency = NULL;
     result = IMMDevice_Activate(device, &client3_iid, CLSCTX_ALL, NULL, (void**)&low_latency);
     if (SUCCEEDED(result)) {
-      if (!endpoint_format(audio, (IAudioClient*)low_latency, &spec, stream_rate)) {
+      if (!active(audio) || !endpoint_format(audio, (IAudioClient*)low_latency, &spec, stream_rate)) {
         IAudioClient3_Release(low_latency);
         return E_FAIL;
       }
       UINT32 standard, fundamental, minimum, maximum;
       result = IAudioClient3_GetSharedModeEnginePeriod(low_latency, format, &standard,
                                                        &fundamental, &minimum, &maximum);
-      if (SUCCEEDED(result)) {
+      if (SUCCEEDED(result) && active(audio)) {
         result = IAudioClient3_InitializeSharedAudioStream(low_latency, event_flag,
                                                            minimum, format, NULL);
         if (SUCCEEDED(result)) {
@@ -781,13 +795,18 @@ static HRESULT init_client(struct audio_output* audio, IMMDevice* device, IAudio
       IAudioClient3_Release(low_latency);
     }
   }
+  // A low-latency activation or format probe can block across several
+  // seeks. The same worker must serve the newest request next.
+  if (!active(audio)) return E_ABORT;
   result = IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void**)client);
   if (FAILED(result)) return result;
+  if (!active(audio)) return E_ABORT;
   if (!endpoint_format(audio, *client, &spec, stream_rate)) return E_FAIL;
   REFERENCE_TIME engine_period = 0;
   if (SUCCEEDED(IAudioClient_GetDevicePeriod(*client, &engine_period, NULL)) && engine_period > 0) {
     *period = (unsigned)(((uint64_t)engine_period * stream_rate + 5000000) / 10000000);
   }
+  if (!active(audio)) return E_ABORT;
   return IAudioClient_Initialize(*client, AUDCLNT_SHAREMODE_SHARED,
       event_flag | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
       0, 0, format, NULL);
@@ -825,6 +844,10 @@ static HRESULT submit_pcm(IAudioRenderClient* render, struct audio_output* audio
   BYTE* dest;
   HRESULT result = IAudioRenderClient_GetBuffer(render, count, &dest);
   if (FAILED(result)) return result;
+  // The endpoint may have stalled with an outstanding buffer while the
+  // window replaced us. Pair the calls without submitting stale media.
+  if (!active(audio))
+    return IAudioRenderClient_ReleaseBuffer(render, count, AUDCLNT_BUFFERFLAGS_SILENT);
   unsigned target = 100 - (unsigned)load(&audio->attenuation);
   if (audio->pcm_gain && !target && (!audio->pcm_level_set || !audio->pcm_level)) {
     audio->pcm_level = 0;
@@ -954,7 +977,7 @@ static HRESULT prime_video(struct audio_output* audio, IAudioClient* client,
     prime->frames += count;
     *padding += count;
   }
-  if (!*running && *padding) {
+  if (!*running && *padding && active(audio) && !load(&audio->paused)) {
     MOONSHOT_STAGE(17, audio->minimum_pts, *padding, 0, 0, 0);
     HRESULT result = IAudioClient_Start(client);
     MOONSHOT_STAGE(18, audio->minimum_pts, *padding, result, 0, 0);
@@ -1047,7 +1070,7 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
     if (FAILED(result)) break;
     bool positioned = result == S_OK;
     uint64_t raw = (uint64_t)((double)position * stream_rate / (double)frequency);
-    if (!paused && !written && (available >= prefill || (ended && available))) {
+    if (!paused && !written && active(audio) && (available >= prefill || (ended && available))) {
       result = prime_video(audio, client, render, &prime, &running, stream_rate, capacity, &padding,
                            raw, positioned ? qpc : 0);
       if (FAILED(result)) break;
@@ -1075,6 +1098,7 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
       rebuffer_offset += trailing_silence;
       trailing_silence = 0;
     }
+    if (!active(audio)) break;
     if (!paused && can_resume && (running || available >= prefill || (ended && available) || padding)) {
       uint32_t count = capacity - padding;
       if (count > available) count = available;
@@ -1108,7 +1132,9 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
           trailing_silence += silence;
         }
       }
-      if (!running && (count || padding)) {
+      // A seek can retire this output during GetBuffer or ReleaseBuffer.
+      // Do not start a retired stream when that call returns.
+      if (!running && (count || padding) && active(audio) && !load(&audio->paused)) {
         MOONSHOT_STAGE(19, audio->minimum_pts, padding, count, 0, 0);
         result = IAudioClient_Start(client);
         MOONSHOT_STAGE(20, audio->minimum_pts, padding, count, result, 0);
@@ -1399,6 +1425,26 @@ struct audio_output* audio_output_start_track(const wchar_t* path, audio_decode_
   return audio_output_start_program(path, decode, min_pts_ns, stream_rate, id, NULL);
 }
 
+#if defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+// The retained history owns this table for the entire worker lifetime.
+// The window thread only checks the published plan. The decoder also
+// checks the reopened file when it requests the exact same serial.
+static uint64_t audio_local_serial(struct audio_output* out) {
+  if (!out->history || out->minimum_pts <= 0 || !mkv_audio_local_aac_seek_enabled()) return 0;
+  struct video_seek_table* table =
+      InterlockedCompareExchangePointer((void* volatile*)&out->history->directory, NULL, NULL);
+  return video_seek_local_serial(table, out->minimum_pts);
+}
+#endif
+
+bool audio_output_seek_current(struct audio_output* audio) {
+  if (!audio) return false;
+#if defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+  if (audio->local_serial) return audio->local_serial == audio_local_serial(audio);
+#endif
+  return true;
+}
+
 static void bind_audio_program(struct audio_output* out, struct video_index* index) {
 #ifdef WUFFS_VIEWER_AV1
   if (video_index_program(index)) {
@@ -1411,6 +1457,11 @@ static void bind_audio_program(struct audio_output* out, struct video_index* ind
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (!out->chapters && out->decode == vp9_play_native_audio)
     out->history = retain_history(out->path, out->track_id);
+#if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VIEWER_MKV_AUDIO)
+  // An ordinary index has no chapter program but still supersedes any
+  // early local plan for the same presentation time.
+  out->local_serial = index ? 0 : audio_local_serial(out);
+#endif
 #endif
 }
 
@@ -1437,9 +1488,9 @@ struct audio_output* audio_output_start_program(const wchar_t* path, audio_decod
   audio->path = _wcsdup(path);
   audio->decode = decode;
   audio->track_id = id;
+  audio->minimum_pts = min_pts_ns;
   bind_audio_program(audio, index);
   if (decode == vp9_play_native_audio) audio->decode_from = vp9_play_native_audio_from;
-  audio->minimum_pts = min_pts_ns;
   MOONSHOT_STAGE(21, min_pts_ns, id, stream_rate, index != NULL, 0);
   audio->requested_rate = stream_rate;
   if (stream_rate == AUDIO_OUTPUT_FRACTIONAL_RATE && speed_ops) {
@@ -1644,6 +1695,7 @@ check_status:
 }
 
 void audio_output_stop(struct audio_output* audio) {
+  InterlockedExchange(&audio->stopped, 1);
   if (audio->stop) SetEvent(audio->stop);
 }
 

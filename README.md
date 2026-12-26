@@ -119,11 +119,18 @@ format fails its initial check. A damaged packet later in playback does
 not trigger a track change.
 
 You can seek by time in supported MKV and WebM files while indexing
-continues. Moonshot can search Cluster timestamps when Cues are missing or
-sparse. The player checks the provisional picture against the completed
-index and corrects it if needed. Some jumps and keyframe commands still
-have to wait for the index. The player may also need to reconstruct reference
-pictures or earlier audio before it can resume at the exact position.
+continues. Moonshot can use a Cue to find a nearby keyframe. It checks
+the destination and uses the completed index to correct the position
+if needed. In a malformed file, a Cue can point to video that should
+have been skipped. Use `--strict-seek` to verify the container
+structure before jumping or generating previews. This can take longer.
+
+For supported AAC tracks in MKV files, the player can restart audio
+near the target while indexing continues. Earlier trimming or generated
+noise can affect which samples you hear and when they play. Use
+`--exact-aac-seek` to reconstruct the audio history. For both checks,
+use `--strict-seek --exact-aac-seek` together. The explicit
+`--local-aac-seek` option selects the default audio behavior.
 
 Choose a file on a local disk, network share or cloud-backed drive. Windows
 may download the file while reading it. Moonshot also looks for matching
@@ -188,10 +195,17 @@ When other windows cover the player, Windows can discard pictures.
 A decoder frame count alone cannot show whether every picture reached
 the display.
 
-AAC seeking preserves decoder history. A distant seek in an HE-AAC track
-can take time because the player may have to replay earlier packets.
-960-sample HE-AAC is unsupported. Some subtitle layouts differ from other
-players. Windows handles font shaping and glyph rendering.
+Even when the player is visible, an occasional frame can be dropped.
+Resizing or switching to fullscreen can cause a brief flash. During
+rapid seeks, a picture already sent to the display can still appear
+after the next click. Some videos require hundreds of earlier pictures
+to reconstruct a seek target, so these jumps can take longer.
+
+A distant seek in an HE-AAC track can take time because the player may
+have to replay earlier packets. 960-sample HE-AAC is unsupported.
+Subtitles that started before a jump can appear late. Some subtitle
+layouts differ from other players. Windows handles font shaping and
+glyph rendering.
 
 ## License and provenance
 

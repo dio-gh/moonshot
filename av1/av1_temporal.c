@@ -748,17 +748,27 @@ static const char* reconstruct_tiles(
                               dst, work, references, reference_motion, motion);
 }
 
-static const char* reconstruct_key(sequence_host* host, wuffs_base__slice_u8 frame, int current) {
-  size_t size = host->sequence_size + frame.len;
-  if (!host->sequence_size) {
+static const char* reconstruct_key(sequence_host* host, wuffs_base__slice_u8 packet,
+                                   size_t start, size_t end, int current) {
+  size_t prefix = host->sequence_size;
+  if (!prefix || start >= end || end > packet.len || prefix > SIZE_MAX - (end - start)) {
     return wuffs_av1__error__bad_av1_bitstream;
   }
-  if (!reserve_bytes(&host->key_input, size)) {
-    return "could not allocate key packet";
+  // The ordered host joins all workers before this packet is reused.
+  // An adjacent, byte-identical sized sequence OBU already gives us the
+  // isolated key input. Keep staging for CodecPrivate or intervening OBUs.
+  size_t size = prefix + (end - start);
+  wuffs_base__slice_u8 input;
+  if (start >= prefix && !memcmp(packet.ptr + (start - prefix), host->sequence.data, prefix)) {
+    input = wuffs_base__make_slice_u8(packet.ptr + (start - prefix), size);
+  } else {
+    if (!reserve_bytes(&host->key_input, size)) {
+      return "could not allocate key packet";
+    }
+    memcpy(host->key_input.data, host->sequence.data, prefix);
+    memcpy(host->key_input.data + prefix, packet.ptr + start, end - start);
+    input = wuffs_base__make_slice_u8(host->key_input.data, size);
   }
-  memcpy(host->key_input.data, host->sequence.data, host->sequence_size);
-  memcpy(host->key_input.data + host->sequence_size, frame.ptr, frame.len);
-  wuffs_base__slice_u8 input = wuffs_base__make_slice_u8(host->key_input.data, size);
   wuffs_av1__frame_prefix* reader = host->reader;
   wuffs_base__status status = wuffs_av1__frame_prefix__prepare_key(reader, input);
   if (status.repr) {
@@ -766,8 +776,20 @@ static const char* reconstruct_key(sequence_host* host, wuffs_base__slice_u8 fra
   }
   uint32_t tiles = host->threads > 1
                        ? wuffs_av1__frame_prefix__frame_tile_count(reader) : 0;
-  size_t work_size = tiles ? wuffs_av1__frame_prefix__key_workbuf_len(reader)
+  size_t work_size = tiles ? wuffs_av1__frame_prefix__key_tile_workbuf_len(reader)
                            : wuffs_av1__frame_prefix__key_cell_workbuf_len(reader);
+  // An inter frame can need a per-block filter grid and a projected
+  // motion field beyond the compact key layout. Avoid relocating the whole
+  // key scratch on that first dependency. Limit spare capacity to 25% and
+  // never exceed the original staged key size. Retry at the exact minimum.
+  if (work_size > host->work.capacity && work_size >= 1024 * 1024) {
+    size_t staged = wuffs_av1__frame_prefix__key_workbuf_len(reader);
+    if (staged > work_size) {
+      size_t spare = staged - work_size;
+      if (spare > work_size / 4) spare = work_size / 4;
+      reserve_bytes(&host->work, work_size + spare);
+    }
+  }
   if (!reserve_bytes(&host->work, work_size)) {
     return "could not allocate key workspace";
   }
@@ -1062,8 +1084,7 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
     wuffs_av1__frame_prefix__export_grain(
         reader, wuffs_base__make_slice_u8(host->grain[current], sizeof host->grain[current]));
     const char* error = av1_coded_intra(type)
-                            ? reconstruct_key(host, wuffs_base__make_slice_u8(
-                                                        packet.ptr + start, *end - start), current)
+                            ? reconstruct_key(host, packet, start, *end, current)
                             : reconstruct_inter(host, packet, current);
     if (error) {
       return error;

@@ -78,11 +78,15 @@ struct row_job {
   uint32_t tile_index;
   uint32_t row;
   uint32_t column;
+  uint32_t count;
   bool parse;
   bool filter;
 };
 
 struct tile_pool {
+#ifdef _WIN32
+  bool low_priority;
+#endif
   tile_mutex mutex;
   tile_condition jobs_ready;
   tile_condition all_done;
@@ -93,6 +97,7 @@ struct tile_pool {
   struct row_tile* row_tiles;
   struct row_command* row_commands;
   wuffs_vp9first__lossy_decoder* row_caller;
+  const wuffs_vp9first__lossy_decoder* row_owner;
   struct buffer row_result;
   size_t row_tile_capacity;
   size_t row_command_capacity;
@@ -356,6 +361,9 @@ static bool row_filter_job(struct tile_pool* pool, struct row_job* job) {
 // A row's next reconstruction may run after its left and above neighbors.
 // All scheduler metadata and command publication are protected by the mutex.
 static bool tile_pool_next_row_job(struct tile_pool* pool, struct row_job* job) {
+  // Wide pictures have enough independent parsers to publish adjacent
+  // commands together. Never span a tile row or a command-ring wrap.
+  const uint32_t run = pool->batch.job_count >= 4 ? 4 : 1;
   for (uint32_t i = 0; i < pool->batch.job_count; ++i) {
     struct row_tile* tile = &pool->row_tiles[i];
     uint32_t row = tile->parsed / tile->columns;
@@ -364,7 +372,8 @@ static bool tile_pool_next_row_job(struct tile_pool* pool, struct row_job* job) 
       uint32_t column = tile->parsed % tile->columns;
       tile->parsing = true;
       *job = (struct row_job){.tile = tile, .command = row_command_at(pool, tile, row, column),
-          .tile_index = i, .row = row, .column = column, .parse = true};
+          .tile_index = i, .row = row, .column = column, .parse = true,
+          .count = tile->columns - column < run ? tile->columns - column : run};
       return true;
     }
   }
@@ -378,13 +387,15 @@ static bool tile_pool_next_row_job(struct tile_pool* pool, struct row_job* job) 
       if (progress->running || index >= tile->parsed || !row_precedes_error(pool, i, index)) {
         continue;
       }
-      if ((row != tile->first_row) &&
-          (tile->rows[(row - 1) % pool->row_window].completed <= column)) {
-        continue;
-      }
+      uint32_t above = row == tile->first_row ? tile->columns :
+          tile->rows[(row - 1) % pool->row_window].completed;
+      if (above <= column) continue;
+      uint32_t count = above - column;
+      if (count > tile->parsed - index) count = tile->parsed - index;
+      if (count > run) count = run;
       progress->running = true;
       *job = (struct row_job){.tile = tile, .command = row_command_at(pool, tile, row, column),
-          .tile_index = i, .row = row, .column = column};
+          .tile_index = i, .row = row, .column = column, .count = count};
       return true;
     }
   }
@@ -394,6 +405,9 @@ static bool tile_pool_next_row_job(struct tile_pool* pool, struct row_job* job) 
 static void tile_pool_run_rows(struct tile_pool* pool,
     wuffs_vp9first__lossy_decoder* decoder) {
   const struct tile_batch* batch = &pool->batch;
+  // Unlike tile mode the prepared owner does no jobs. It stays immutable
+  // until the join, so worker and parser copies can proceed concurrently.
+  *decoder = *pool->row_owner;
   tile_pool_lock(pool);
   while (pool->row_remaining || pool->filter_remaining) {
     struct row_job job;
@@ -426,52 +440,60 @@ static void tile_pool_run_rows(struct tile_pool* pool,
       tile_condition_broadcast(&pool->row_ready);
       continue;
     }
-    uint32_t column = job.tile->start + job.column;
-    if (job.parse) {
-      status = wuffs_vp9first__lossy_decoder__parse_frame_superblock(
-          &job.tile->parser, batch->input, batch->work, job.command->words,
-          job.tile_index, job.row, column);
-      if (!status.repr) {
-        uint32_t words = wuffs_vp9first__lossy_decoder__row_command_words(&job.tile->parser);
-        if (!words || words > WUFFS_VP9FIRST__ROW_COMMAND_CAPACITY) {
-          error = "invalid VP9 superblock command length";
-        } else {
-          job.command->length = words;
+    if (job.parse && !job.row && !job.column) job.tile->parser = *pool->row_owner;
+    uint32_t done = 0;
+    for (; done < job.count; ++done) {
+      uint32_t column = job.tile->start + job.column + done;
+      struct row_command* command = job.command + done;
+      if (job.parse) {
+        status = wuffs_vp9first__lossy_decoder__parse_frame_superblock(
+            &job.tile->parser, batch->input, batch->work, command->words,
+            job.tile_index, job.row, column);
+        if (!status.repr) {
+          uint32_t words = wuffs_vp9first__lossy_decoder__row_command_words(&job.tile->parser);
+          if (!words || words > WUFFS_VP9FIRST__ROW_COMMAND_CAPACITY) {
+            error = "invalid VP9 superblock command length";
+            break;
+          }
+          command->length = words;
         }
+      } else {
+        status = wuffs_vp9first__lossy_decoder__reconstruct_frame_superblock(
+            decoder, batch->references[0], batch->references[1], batch->references[2],
+            batch->pixels, command->words, command->length,
+            job.tile_index, job.row, column);
       }
-    } else {
-      status = wuffs_vp9first__lossy_decoder__reconstruct_frame_superblock(
-          decoder, batch->references[0], batch->references[1], batch->references[2],
-          batch->pixels, job.command->words, job.command->length,
-          job.tile_index, job.row, column);
-    }
-    if (status.repr) {
-      error = wuffs_base__status__message(&status);
+      if (status.repr) {
+        error = wuffs_base__status__message(&status);
+        break;
+      }
     }
     tile_pool_lock(pool);
     --pool->row_inflight;
+    // Even on an error, publish the valid prefix for earlier raster jobs.
+    if (job.parse) job.tile->parsed += done;
     if (error) {
       // Lower tile and raster indices can still reveal an earlier error.
       // Their commands and predecessor pixels only depend on earlier jobs.
-      uint32_t index = job.row * job.tile->columns + job.column;
+      uint32_t index = job.row * job.tile->columns + job.column + done;
       if (row_precedes_error(pool, job.tile_index, index)) {
         pool->row_error = error;
         pool->row_failed_tile = job.tile_index;
         pool->row_failed_index = index;
       }
     } else if (job.parse) {
-      ++job.tile->parsed;
       job.tile->parsing = false;
     } else {
       struct row_progress* progress = &job.tile->rows[job.row % pool->row_window];
       progress->running = false;
-      if (++progress->completed == job.tile->columns) {
+      progress->completed += done;
+      if (progress->completed == job.tile->columns) {
         // Finishing the last column also requires the entire row above.
         // Retire this row before the parser can reuse its command slots.
         progress->completed = 0;
         ++job.tile->first_row;
       }
-      --pool->row_remaining;
+      pool->row_remaining -= done;
     }
     tile_condition_broadcast(&pool->row_ready);
   }
@@ -524,6 +546,9 @@ static void* tile_worker_main(void* opaque) {
 #endif
   struct tile_worker* worker = opaque;
   struct tile_pool* pool = worker->pool;
+#ifdef _WIN32
+  if (pool->low_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
   uint64_t generation = 0;
   tile_pool_lock(pool);
   for (;;) {
@@ -572,6 +597,8 @@ static struct tile_pool* tile_pool_create(unsigned capacity) {
     return NULL;
   }
 #ifdef _WIN32
+  // Keep the preview's helpers below playback too.
+  pool->low_priority = GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_LOWEST;
   if (!InitializeCriticalSectionEx(&pool->mutex, 0, 0)) {
     free(pool->workers);
     free(pool);
@@ -696,7 +723,7 @@ static bool tile_pool_grow(struct tile_pool* pool, unsigned active) {
 static void tile_pool_start_batch(struct tile_pool* pool, unsigned active,
     const wuffs_vp9first__lossy_decoder* decoder, const struct tile_batch* batch,
     bool row_mode) {
-  for (unsigned i = 0; i < active; ++i) {
+  for (unsigned i = 0; !row_mode && i < active; ++i) {
     struct tile_worker* worker = &pool->workers[i];
     // Take all snapshots before any receiver begins writing this batch.
     worker->decoder = *decoder;
@@ -826,13 +853,11 @@ static const char* tile_pool_decode_rows(struct tile_pool* pool, unsigned active
   if (!ensure_capacity(&pool->row_result, batch->result_length)) {
     return "allocating tile parser result failed";
   }
-  for (uint32_t i = 0; i < batch->job_count; ++i) {
-    pool->row_tiles[i].parser = *decoder;
-  }
-  *pool->row_caller = *decoder;
+  pool->row_owner = decoder;
   tile_pool_start_batch(pool, active, decoder, batch, true);
   tile_pool_run_rows(pool, pool->row_caller);
   tile_pool_join_batch(pool, active);
+  pool->row_owner = NULL;
   if (pool->row_error) {
     return pool->row_error;
   }

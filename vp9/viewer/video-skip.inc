@@ -78,6 +78,19 @@ static bool keep_late_av1_locked(struct playback* play, struct decode_job* job,
     r->first_at = 0;
     return false;
   }
+  // A run of cheap, late AV1 pictures can leave a much older picture
+  // on screen while the decoder catches up. With no successor queued,
+  // keep one if the slowest of the last 16 conversions would fit within
+  // 1/16 of both this decode interval and this picture's wall duration.
+  // The next sample includes any cost overrun in the conversion history.
+  if (!play->ready && !play->replay && play->slots >= 24 && frame->depth == 8 &&
+      job->last_exit && job->startup_checked && !job->restart_pending && count == 16 &&
+      slow * ns * 16 <= period &&
+      (now - (double)job->last_exit / play->counter_frequency) >= slow * 16) {
+    r->omitted = 0;
+    r->first_at = 0;
+    return true;
+  }
   if (!r->first_at) {
     r->first_at = now;
     r->first_pts = pts;

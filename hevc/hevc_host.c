@@ -121,6 +121,7 @@ struct hevc_host {
   uint64_t tag;
   uint64_t preroll;
   bool metadata_only;
+  bool single_picture;
   bool unit, picture, skip, hidden, eos, sealed, drained;
   char type;
   const char* error;
@@ -154,7 +155,7 @@ struct hevc_host {
   hv_segment *pending, *pending_tail;
   unsigned pending_count;
   size_t pending_size;
-  bool cancel, stop, handed_off;
+  bool cancel, stop, handed_off, low_priority;
   unsigned running, started_workers, epoch;
 #endif
 };
@@ -428,6 +429,7 @@ static void hv_wake_all(hevc_host* h) {
 static DWORD WINAPI hv_frame_loop(void* arg) {
   hv_lane* lane = (hv_lane*)arg;
   hevc_host* h = lane->host;
+  if (h->low_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
   AcquireSRWLockExclusive(&h->lock);
   for (;;) {
     while (!h->stop && !lane->target) {
@@ -1012,6 +1014,7 @@ static void hv_work(hevc_host* h, hevc_tree_worker* w) {
 static DWORD WINAPI hv_worker_loop(void* arg) {
   hv_worker* w = (hv_worker*)arg;
   hevc_host* h = w->host;
+  if (h->low_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
   AcquireSRWLockExclusive(&h->lock);
   for (;;) {
     while (!h->stop && w->epoch == h->epoch) {
@@ -1093,7 +1096,14 @@ bool he_workers_run(void* pool, unsigned jobs,
 // mixed or irregular segment arrangements retain the tile-scan path.
 static bool hv_keep(hevc_host* h, const uint8_t* nal, size_t size) {
   const hevc_params* p = &h->params;
-  if (h->limit <= 1 || p->dependent_slice ||
+  // At a fresh restart the first reference is on every worker's critical
+  // path. For large WPP pictures use the row workers on that reference
+  // and any leading preroll. Once the first frame worker starts, keep
+  // pipelining across pictures, including subsequent IRAPs. Switching
+  // back mid-stream would serialize the entire pipeline at each key.
+  if (!h->lanes && p->wpp && p->coded_height >= 720 && h->threads >= 4 &&
+      (p->nal_type >= 16 || h->preroll)) return false;
+  if (h->single_picture || h->limit <= 1 || p->dependent_slice ||
       (p->wpp && (p->tiles_enabled || !p->first_slice ||
                   p->num_entry_points + 1 != h->current->frame.ctu_rows)) ||
       p->slice_data_byte >= size || p->slice_address >= h->ctu_count ||
@@ -1315,6 +1325,7 @@ hevc_host* hevc_host_create(unsigned threads, unsigned extra_outputs) {
   InitializeConditionVariable(&h->work);
   InitializeConditionVariable(&h->idle);
   InitializeConditionVariable(&h->changed);
+  h->low_priority = GetThreadPriority(GetCurrentThread()) <= THREAD_PRIORITY_LOWEST;
 #endif
   h->threads = threads;
   h->slots = 17 + extra_outputs;
@@ -1425,6 +1436,7 @@ const char* hevc_host_begin_unit(hevc_host* h, int64_t pts, uint64_t tag) {
   }
   h->unit = true;
   h->preroll = 0;
+  h->single_picture = false;
   h->metadata_only = false;
   h->pts = pts;
   h->tag = tag;
@@ -1435,6 +1447,7 @@ const char* hevc_host_begin_unit(hevc_host* h, int64_t pts, uint64_t tag) {
 }
 
 void hevc_host_preroll(hevc_host* h, uint64_t n) { h->preroll = n; }
+void hevc_host_single_picture(hevc_host* h) { h->single_picture = true; }
 
 bool hevc_host_preroll_pending(const hevc_host* h) {
   const hevc_dpb* d = &h->dpb;
@@ -1583,6 +1596,9 @@ const char* hevc_host_drain(hevc_host* h) {
 }
 
 bool hevc_host_unit_hidden(const hevc_host* h) { return h->hidden; }
+bool hevc_host_unit_closed_irap(const hevc_host* h) {
+  return !h->unit && h->picture && !h->hidden && (h->first.nal_type == 18 || h->first.nal_type == 20);
+}
 bool hevc_host_unit_suppressed_rasl(const hevc_host* h) {
   return h->skip && h->first.pic_output_flag && h->dpb.irap_type == 21;
 }
@@ -1630,6 +1646,27 @@ bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
   s->leased = true;
   *pic = s->picture;
   pic->tainted = f->tainted;
+  // One synchronous preview, input already sealed. No frame worker or
+  // later reference can still read this store. For high-depth 4:2:0
+  // padded only at the bottom, close the two gaps in place so the viewer
+  // can borrow all three planes instead of allocating and copying Y too.
+  // The destinations precede their sources within the same allocation.
+  if (h->single_picture && h->sealed &&
+#ifdef _WIN32
+      !h->lanes &&
+#endif
+      pic->plane[0] && pic->chroma_format == 1 && pic->bit_depth > 8 &&
+      pic->bit_depth == pic->chroma_bit_depth && !(pic->height & 1) &&
+      pic->stride[0] == 2u * pic->width && pic->stride[1] == pic->width &&
+      pic->stride[2] == pic->width) {
+    size_t area = (size_t)pic->width * pic->height;
+    uint8_t* cb = (uint8_t*)pic->plane[0] + 2 * area;
+    uint8_t* cr = cb + area / 2;
+    memmove(cb, pic->plane[1], area / 2);
+    memmove(cr, pic->plane[2], area / 2);
+    pic->plane[1] = cb;
+    pic->plane[2] = cr;
+  }
   return true;
 }
 

@@ -644,7 +644,10 @@ static bool run_bands(struct full_job* job_pointer, uint32_t threads, uint32_t c
   if (!work) return false;
   for (uint32_t i = 1; i < threads && i < job.bands; ++i) SubmitThreadpoolWork(work);
   full_bands(&job);
-  WaitForThreadpoolWorkCallbacks(work, FALSE);
+  // full_bands returns only after every band has been claimed. Join
+  // active helpers but cancel the unstarted calls, which can do no work.
+  // A conversion scheduled on this same pool can be its only worker.
+  WaitForThreadpoolWorkCallbacks(work, TRUE);
   CloseThreadpoolWork(work);
   job_pointer->hdr_failed = job.hdr_failed;
   return true;
@@ -730,15 +733,22 @@ bool av1_convert(struct bitmap* out, const struct vp9_play_frame* f, int tw, int
 }
 
 static bool convert_view(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
-                         bool hdr10, bool parallel) {
+                         bool hdr10, bool parallel, bool preview) {
   if (!valid(f) || (hdr10 && !hdr_frame_can_output_pq(f))) return false;
+  // A small preview can afford four taps per output pixel. Keep its
+  // intermediate bounded even when that is no cheaper than a full view.
+  bool sample_view = preview && tw > 0 && th > 0 &&
+                     (unsigned)tw <= f->width / 2 && (unsigned)th <= f->height / 2;
   out->width = out->height = 0;
   out->view_hdr10 = hdr10;
   // PQ, HLG and BT.2020 pictures use the exact conversion of hdr.md
   // section 3. Small viewports require only nonzero interpolation taps.
   struct hdr_frame hdr;
   if (hdr_frame_begin(&hdr, f, NULL)) {
-    av1_view_size(f, tw, th, &hdr.width, &hdr.height);
+    if (sample_view) {
+      hdr.width = (unsigned)tw;
+      hdr.height = (unsigned)th;
+    } else av1_view_size(f, tw, th, &hdr.width, &hdr.height);
     if (!allocate_bitmap(out, (size_t)hdr.width * hdr.height)) {
       hdr_frame_end(&hdr);
       return false;
@@ -760,7 +770,8 @@ static bool convert_view(struct bitmap* out, const struct vp9_play_frame* f, int
   // YCgCo have no other path).
   if (hdr_frame_converts(f)) return false;
   if (half_geometry(f, tw, th)) return half_convert(out, f, (unsigned)tw, (unsigned)th, parallel);
-  bool sparse = tw > 0 && th > 0 && (uint64_t)tw * th <= (uint64_t)f->width * f->height / 8;
+  bool sparse = sample_view ||
+      (tw > 0 && th > 0 && (uint64_t)tw * th <= (uint64_t)f->width * f->height / 8);
   uint32_t w = sparse ? (uint32_t)tw : f->width, h = sparse ? (uint32_t)th : f->height;
   if (!allocate_bitmap(out, (size_t)w * h)) return false;
   unsigned sx = f->layout != 2, sy = f->layout == 0;
@@ -821,12 +832,16 @@ static bool convert_view(struct bitmap* out, const struct vp9_play_frame* f, int
 
 bool av1_convert_output(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th,
                         bool hdr10) {
-  return convert_view(out, f, tw, th, hdr10, true);
+  return convert_view(out, f, tw, th, hdr10, true, false);
 }
 
 // Keep preview work on the calling thread without changing playback's worker limit.
 bool av1_convert_single(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th) {
-  return convert_view(out, f, tw, th, false, false);
+  return convert_view(out, f, tw, th, false, false, false);
+}
+
+bool av1_preview_view(struct bitmap* out, const struct vp9_play_frame* f, int tw, int th) {
+  return convert_view(out, f, tw, th, false, false, true);
 }
 
 #ifdef WUFFS_AV1_EXTRACT

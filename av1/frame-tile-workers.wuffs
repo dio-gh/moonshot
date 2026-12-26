@@ -97,7 +97,7 @@ pub func frame_prefix.prepare_frame_tiles!(src: roslice base.u8, workbuf: slice 
     var status : base.status
     status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
             reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-            dst_len: 0, motion: args.workbuf[.. 0], private_cell: false, parallel: false)
+            dst_len: 0, motion: args.workbuf[.. 0], private_cell: false, parallel: false, key_filter: false)
     return status
 }
 
@@ -112,7 +112,7 @@ pub func frame_prefix.prepare_frame_tiles_to_cell!(src: roslice base.u8, workbuf
     var status : base.status
     status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
             reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: false)
+            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: false, key_filter: false)
     return status
 }
 
@@ -125,13 +125,29 @@ pub func frame_prefix.begin_frame_tiles_to_cell!(src: roslice base.u8, workbuf: 
     var status : base.status
     status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
             reference_bank: args.reference_bank, motion_bank: args.motion_bank,
-            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: true)
+            dst_len: args.dst_len, motion: args.motion, private_cell: true, parallel: true, key_filter: false)
+    return status
+}
+
+// Explicit opt-in for private key output. Use key_tile_workbuf_len after
+// prepare_key and supply the same disjoint, unpublished cell to all bands
+// and finish_frame_tiles. Discard the cell on any error.
+pub func frame_prefix.prepare_key_tiles_to_cell!(src: roslice base.u8, workbuf: slice base.u8,
+        dst_len: base.u64) base.status {
+    var status : base.status
+    if not this.coded_intra() {
+        return base."#bad call sequence"
+    }
+    status = this.prepare_frame_tiles_impl!(src: args.src, workbuf: args.workbuf,
+            reference_bank: args.src[.. 0], motion_bank: args.src[.. 0],
+            dst_len: args.dst_len, motion: args.workbuf[.. 0], private_cell: false, parallel: false, key_filter: true)
     return status
 }
 
 pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: slice base.u8,
         reference_bank: roslice base.u8, motion_bank: roslice base.u8,
-        dst_len: base.u64, motion: slice base.u8, private_cell: base.bool, parallel: base.bool) base.status {
+        dst_len: base.u64, motion: slice base.u8, private_cell: base.bool, parallel: base.bool,
+        key_filter: base.bool) base.status {
     var status : base.status
     var count : base.u32
     var direct : base.bool
@@ -146,13 +162,24 @@ pri func frame_prefix.prepare_frame_tiles_impl!(src: roslice base.u8, workbuf: s
         if (not this.key_entropy_prepared) or (count <> this.copy_decoder.tiles_parsed) {
             return base."#bad call sequence"
         }
+        output_len = 0xFFFF_FFFF_FFFF_FFFF
+        if args.key_filter {
+            output_len = args.dst_len
+            if (this.frame.restoration_active and (not this.copy_decoder.frame.restoration_active)) or
+                    (this.copy_decoder.frame.restoration_active and (not this.frame.restoration_active)) or
+                    (this.frame.cdef_y_strengths <> this.copy_decoder.frame.cdef_y_strengths) or
+                    (this.frame.cdef_uv_strengths <> this.copy_decoder.frame.cdef_uv_strengths) {
+                return "#bad AV1 bitstream"
+            }
+        }
         status = this.copy_decoder.prepare_color_frame!(workbuf: args.workbuf,
-                output_len: 0xFFFF_FFFF_FFFF_FFFF, spatial: true)
+                output_len: output_len, spatial: true,
+                private_filter: args.key_filter and this.copy_decoder.key_filter_fits_cell())
     } else {
         output_len = 0xFFFF_FFFF_FFFF_FFFF
         motion_len = 0xFFFF_FFFF_FFFF_FFFF
         if args.private_cell {
-            direct = (this.sequence.monochrome == 0) and this.can_decode_into_cell()
+            direct = (this.sequence.monochrome == 0) and this.frame.tight_color_planes()
             output_len = args.dst_len
             motion_len = args.motion.length()
         }
@@ -392,6 +419,9 @@ pub func frame_prefix.finish_frame_tiles!(dst: slice base.u8, workbuf: slice bas
         return base."#bad call sequence"
     }
     if this.coded_intra() {
+        if this.copy_decoder.color_layout.private_filter and (not this.tile_jobs.restored) {
+            return base."#bad call sequence"
+        }
         status = this.copy_decoder.finish_color_frame!(dst: args.dst, workbuf: args.workbuf,
                 filtered: this.tile_jobs.filtered, restored: this.tile_jobs.restored)
         this.copy_decoder.retain_entropy = false

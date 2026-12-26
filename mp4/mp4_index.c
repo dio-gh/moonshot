@@ -128,6 +128,7 @@ struct mp4_index {
   uint32_t item_width, item_height;
   // Why the file is refused (mp4_index_open_checked), or NULL.
   const char* refusal;
+  struct open_progress* opening;
   moof_span* moofs;
   size_t num_moofs, moofs_capacity;
   uint8_t* run_bytes;
@@ -138,6 +139,35 @@ struct mp4_index {
   wuffs_mp4__fragment_header fragment;
 };
 typedef struct mp4_index movie;
+
+// An optional callback borrowed only during construction. A canceled
+// probe stays canceled even in optional metadata or an ignored track.
+struct open_progress {
+  bool (*live)(void*);
+  void* context;
+  unsigned boxes;
+  bool stopped;
+};
+
+static bool
+opening_live(const movie* m) {
+  struct open_progress* p = m->opening;
+  if (!p) return true;
+  if (!p->stopped && !p->live(p->context)) p->stopped = true;
+  return !p->stopped;
+}
+
+static bool
+read_data(const movie* m, uint8_t* dst, size_t size) {
+  if (!m->opening) return fread(dst, 1, size, m->file) == size;
+  while (size) {
+    size_t n = size > 262144 ? 262144 : size;
+    if (!opening_live(m) || fread(dst, 1, n, m->file) != n) return false;
+    dst += n;
+    size -= n;
+  }
+  return true;
+}
 
 // Bounds on retained fragment metadata: one moof, and the track runs kept.
 enum {
@@ -191,6 +221,8 @@ more_boxes(span children) {
 // tolerate an irregular box.
 static bool
 next_box_in(movie* m, const uint8_t* data, uint64_t base, span* children, box* b) {
+  if (m->opening && (m->opening->stopped ||
+                     (!(++m->opening->boxes % 256) && !opening_live(m)))) return false;
   wuffs_base__io_buffer io = wuffs_base__ptr_u8__reader(
       (uint8_t*)data + children->start, length(*children), true);
   io.meta.pos = children->start;
@@ -593,6 +625,7 @@ edits(movie* m, span edts, track* t) {
   bool media = false, simple = true;
   uint64_t delay = 0;
   for (uint32_t i = 0; i < count; i++) {
+    if (!(i % 1024) && !opening_live(m)) return false;
     if (wuffs_mp4__edit_reader__next(&reader, src).repr) {
       return false;
     }
@@ -1116,6 +1149,7 @@ load_metadata(movie* m, FILE* f) {
   file_span moov = {0}, meta = {0};
   uint64_t offset = 0;
   while (offset < m->file_size) {
+    if (!opening_live(m)) return false;
     uint8_t bytes[32];
     uint64_t remaining = m->file_size - offset;
     size_t count = remaining < sizeof(bytes) ? (size_t)remaining : sizeof(bytes);
@@ -1215,7 +1249,7 @@ load_metadata(movie* m, FILE* f) {
   m->metadata_size = (size_t)size;
   m->metadata_start = moov.start;
   m->data = (uint8_t*)malloc(m->metadata_size);
-  return m->data && fread(m->data, 1, m->metadata_size, f) == size;
+  return m->data && read_data(m, m->data, m->metadata_size);
 }
 
 // ---- Still images (HEIF, ISO/IEC 23008-12)
@@ -1291,7 +1325,7 @@ item_movie(movie* m, FILE* f, file_span meta) {
   m->metadata_size = (size_t)size;
   m->metadata_start = meta.start;
   m->data = (uint8_t*)malloc(m->metadata_size);
-  if (!m->data || fread(m->data, 1, m->metadata_size, f) != size) {
+  if (!m->data || !read_data(m, m->data, m->metadata_size)) {
     return false;
   }
   span children = {4, m->metadata_size};
@@ -1672,8 +1706,10 @@ parse_tracks(movie* m) {
     if (picture) {
       t->handler = TAG('v','i','d','e');
     } else if (!parsed) {
-      fprintf(stderr, "unsupported or invalid track at %" PRIu64 "\n",
-              m->metadata_start + b.payload.start);
+      if (!m->opening || !m->opening->stopped) {
+        fprintf(stderr, "unsupported or invalid track at %" PRIu64 "\n",
+                m->metadata_start + b.payload.start);
+      }
       free(t->entries);
       *t = (track){0};
       return false;
@@ -1775,6 +1811,7 @@ read_trun(movie* m, const uint8_t* data, span payload, track* t, uint64_t* next_
   int64_t dts = r.dts, end = t ? t->fragment_end : 0;
   uint32_t kept = count;
   for (uint32_t i = 0; i < count; i++) {
+    if (!(i % 1024) && !opening_live(m)) return false;
     if (wuffs_mp4__run_reader__next(&reader, src).repr) {
       return false;
     }
@@ -1924,7 +1961,7 @@ read_fragments(movie* m) {
   }
   free(buffer);
   if (!ok) {
-    fprintf(stderr, "invalid movie fragment\n");
+    if (!m->opening || !m->opening->stopped) fprintf(stderr, "invalid movie fragment\n");
     return false;
   }
   // An edit of zero length lasts to the end of the media: report the
@@ -1956,6 +1993,14 @@ mp4_index_open(FILE* f) {
 
 mp4_index*
 mp4_index_open_checked(FILE* f, const char** refusal) {
+  return mp4_index_open_live(f, refusal, NULL, NULL, NULL);
+}
+
+mp4_index*
+mp4_index_open_live(FILE* f, const char** refusal, bool (*live)(void*), void* context,
+                    bool* stopped) {
+  struct open_progress progress = {.live = live, .context = context};
+  if (stopped) *stopped = false;
   int64_t size = 0;
   if (refusal) {
     *refusal = NULL;
@@ -1967,6 +2012,7 @@ mp4_index_open_checked(FILE* f, const char** refusal) {
   if (!m) {
     return NULL;
   }
+  m->opening = live ? &progress : NULL;
   m->file = f;
   m->file_size = (uint64_t)size;
   wuffs_base__status status = wuffs_mp4__decoder__initialize(
@@ -1974,13 +2020,16 @@ mp4_index_open_checked(FILE* f, const char** refusal) {
   if (!wuffs_base__status__is_ok(&status) ||
       wuffs_mp4__fragment_header__initialize(&m->fragment, sizeof(m->fragment),
                                              WUFFS_VERSION, 0).repr ||
-      !load_metadata(m, f) || !parse_tracks(m) || !m->num_mdats || !read_fragments(m)) {
-    if (refusal) {
+      !load_metadata(m, f) || !opening_live(m) || !parse_tracks(m) || !m->num_mdats ||
+      !read_fragments(m) || !opening_live(m)) {
+    if (stopped) *stopped = progress.stopped;
+    if (refusal && !progress.stopped) {
       *refusal = m->refusal;
     }
     mp4_index_free(m);
     return NULL;
   }
+  m->opening = NULL;
   // The fragments' payloads are kept in run_bytes.
   free(m->moofs);
   m->moofs = NULL;
@@ -2620,7 +2669,7 @@ mp4_index_read(const mp4_index* index, uint64_t offset, void* dst, size_t size) 
     return true;
   }
   return dst && !file_seek(index->file, (int64_t)offset, SEEK_SET) &&
-         fread(dst, 1, size, index->file) == size;
+         read_data(index, dst, size);
 }
 
 // ---- Optional chapter metadata, read once by the track survey.

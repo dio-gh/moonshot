@@ -188,6 +188,12 @@ void vp9_reverse_cache_clear(struct vp9_reverse_cache** cache);
 // Capture sparse seek checkpoints during ordinary forward playback. Pass an
 // index when starting from a nonzero presentation. The cache is optional and
 // does not change forward decode or output when an allocation fails.
+#ifdef _WIN32
+// A single speculative reader can offer checkpoints to later indexed seeks.
+enum vp9_video_result vp9_play_webm_preview(FILE* source, unsigned threads, const struct vp9_play_index* index,
+    uint64_t first_index, vp9_play_display display, vp9_play_continue keep_going,
+    void* context, const char** detail);
+#endif
 enum vp9_video_result vp9_play_webm_remember(FILE* source, unsigned threads,
     const struct vp9_play_index* index, uint64_t first_index, struct vp9_reverse_cache** cache,
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail);
@@ -254,7 +260,11 @@ enum vp9_video_result vp9_play_extract_from_located(FILE* source, const struct v
 #ifdef WUFFS_VIEWER_AV1
 // Shared refill limits. Opening probes and all retries of one provisional
 // seek are bounded independently. Indexed playback is uncapped.
-enum { VIEWER_SEEK_PROBE_BYTES = 16u << 20, VIEWER_SEEK_PLAN_BYTES = 128u << 20 };
+enum {
+  VIEWER_SEEK_PROBE_BYTES = 16u << 20,
+  VIEWER_SEEK_PLAN_BYTES = 128u << 20,
+  VIEWER_SEEK_WINDOWS = 10,  // Nine geometric attempts, one sparse fallback.
+};
 // Authored Cue times for navigation or verified windows for decoding.
 struct viewer_cue {
   int64_t time_ns;
@@ -281,6 +291,10 @@ enum { VIEWER_RESTART_UNCHECKED, VIEWER_RESTART_IDR, VIEWER_RESTART_RECOVERY_SEI
 // The selected VP9 track and its first picture's time.
 bool vp9_play_seek_probe(FILE* source, uint64_t* track, int64_t* first_pts,
                          vp9_play_continue keep_going, void* context);
+// Local evidence only. A matching shown key in this Cluster does not
+// establish Segment ancestry. The caller pins and checks the source.
+bool vp9_play_validate_cue(FILE* source, uint64_t track, const struct viewer_cue* cue,
+                           vp9_play_continue keep_going, void* context);
 // Shows the pictures an indexed run shows from the picture at time_ns,
 // numbered from number_base.
 enum vp9_video_result vp9_play_seek_time(FILE* source, unsigned threads,
@@ -299,6 +313,11 @@ enum vp9_video_result viewer_detect_codec(FILE* source, bool* is_av1,
 enum vp9_video_result av1_play_extract_located(FILE* source, vp9_play_located_packet packet,
     vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata);
 enum vp9_video_result viewer_extract_located_from_cluster(FILE* source, bool want_av1,
+    uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
+    void* context, struct vp9_track_metadata* metadata, size_t* read_budget);
+// Bounded local Cue check. Stop at this Cluster's boundary and require
+// its own Timestamp. The packet callback stops at the nominated picture.
+enum vp9_video_result viewer_extract_located_in_cluster(FILE* source, bool want_av1,
     uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
     void* context, struct vp9_track_metadata* metadata, size_t* read_budget);
 enum vp9_video_result av1_play_extract_from_located(FILE* source, const struct vp9_packet_location* location,

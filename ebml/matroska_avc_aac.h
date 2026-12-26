@@ -84,6 +84,7 @@ struct matroska_codec_track {
   // Survey only: the codec is mapped and its packaging is supported, so a
   // scan with only_track set to this number delivers its packets.
   bool supported;
+  bool expanded_time;  // TrackTimestampScale greater than one.
   // DefaultDuration in nanoseconds, zero when absent.
   uint64_t default_duration_ns;
   // Header stripping (ContentCompAlgo 3), with allow_header_stripping only:
@@ -169,6 +170,7 @@ struct matroska_cue {
   uint64_t track;
   uint64_t time_ns;
   uint64_t cluster_offset;
+  uint64_t duration_ns;  // Optional Segment-clock hint. Verify against BlockDuration.
 };
 
 typedef bool (*matroska_cue_callback)(void*, const struct matroska_cue*);
@@ -264,8 +266,9 @@ struct matroska_scan_options {
   // BlockAdditions are allowed on subtitle blocks (content ignored); a laced
   // or empty subtitle block is skipped alone.
   bool subtitles;
-  // Structural index and seek planning only. Use smaller reads after
-  // skipping large payloads, and seek across skips larger than chunk_size.
+  // Use smaller reads after skipping large payloads, and seek across
+  // skips larger than chunk_size. Compatible with read_payloads: selected
+  // frames are still read in full.
   bool sparse_blocks;
   // Optional. Reports every AttachedFile of an Attachments element: before
   // the first Cluster, or, when the SeekHead names a later one, before the
@@ -317,6 +320,28 @@ struct matroska_scan_options {
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,
                                 void* context, matroska_track_callback on_track,
                                 matroska_packet_callback on_packet);
+
+// Optional, synchronous consumers of the primary reader's otherwise skipped
+// Blocks. Supply a fresh observer per scan. Returning false detaches that
+// observer only. A complete index requires clean EOF. A streaming consumer
+// may use each validated prefix packet and resume independently on failure.
+// The caller checks source identity before and after the scan.
+struct matroska_observer {
+  FILE* source;
+  uint64_t number;  // Selected AVC TrackNumber. Ignored for subtitles.
+  void* context;
+  matroska_track_callback on_track;
+  matroska_packet_callback on_packet;
+  bool complete;
+};
+
+// The selected AAC extent reader can also report ordinary AVC Block
+// headers and lend text subtitle packets. Neither consumer can stop audio.
+// A foreground video restart can lend the text packets it encounters
+// when subtitles->source is input. Such a partial scan never sets complete.
+bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_options* options,
+    void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
+    struct matroska_observer* video, struct matroska_observer* subtitles);
 
 // The caller owns a binary FILE at byte zero. Callbacks receive source-file
 // regions synchronously in file order and can abort by returning false.

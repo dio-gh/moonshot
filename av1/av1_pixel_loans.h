@@ -3,7 +3,7 @@
 // keep individual cells alive across retirement without retaining the
 // decoder, its motion bank, or any of the unpinned picture pages.
 enum {
-  AV1_MAX_PINS = 31,  // 28 queued views, current, previous and one spare.
+  AV1_MAX_PINS = AV1_PLAY_QUEUE_SLOTS + 3,  // Current, previous and one spare.
   AV1_LOAN_CELLS = SEQUENCE_PICTURES + AV1_MAX_PINS,
 };
 
@@ -19,6 +19,7 @@ struct av1_pixel_loans {
   uint32_t width, height;
   size_t stride;
   unsigned committed;
+  unsigned low_use;
   unsigned pins;
   bool retired;
 };
@@ -166,10 +167,26 @@ static bool av1_reserve_clean(sequence_host* host, int index, size_t size,
     if (host->pictures[i].bindings) busy |= UINT64_C(1) << bank->physical[i];
   }
   AcquireSRWLockShared(&loans->lock);
+  unsigned pins = loans->pins;
   for (unsigned i = 0; i < loans->committed; ++i) {
     if (loans->cells[i].pins) busy |= UINT64_C(1) << i;
   }
   ReleaseSRWLockShared(&loans->lock);
+  // After sustained contraction return the unused high pages, outside
+  // the lock. Only this coordinator can add pins. All tile jobs have
+  // joined, and a live high reference or pin keeps its entire prefix.
+  // Preserve all reference cells and a writer even for duplicate pins.
+  if (pins > 16 || loans->committed <= SEQUENCE_PICTURES + 24) {
+    loans->low_use = 0;
+  } else if (++loans->low_use >= 256) {
+    unsigned keep = loans->committed;
+    while (keep > SEQUENCE_PICTURES + 20 && !(busy & (UINT64_C(1) << (keep - 1)))) --keep;
+    if (keep < loans->committed && VirtualFree(loans->cells[keep].samples,
+        (loans->committed - keep) * loans->stride, MEM_DECOMMIT)) {
+      loans->committed = keep;
+    }
+    loans->low_use = 0;
+  }
   unsigned physical = 0;
   while (busy & (UINT64_C(1) << physical)) ++physical;
   if (size > bank->stride || !av1_commit_cells(loans, physical + 1)) return false;

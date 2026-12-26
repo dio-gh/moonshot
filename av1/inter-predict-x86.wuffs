@@ -252,6 +252,90 @@ pri func inter_predictor.convolve_stripes_x86_sse42!(src: roslice base.u8, src_s
         }
     }
 
+    // A single interior byte stripe with a sharp axis needs all eight
+    // taps, but no coordinate clamping or per-row edge handling.
+    // Cursors advance at most 135 u32 strides from a visible origin.
+    if byte_input and (args.columns <= 8) and (args.phase_x <> 0) and (args.phase_y <> 0) and
+            (x >= 0) and ((x + 15) <= (args.max_x as base.i64)) and (args.start_y >= 0) and
+            ((args.start_y + (args.rows as base.i64)) <= ((args.max_y as base.i64) + 1)) {
+        stripe_bytes = args.columns
+        if word_output {
+            stripe_bytes = args.columns * 2
+        }
+        // A byte tap contributes at most 126 * 255 per pair. Bias the
+        // horizontal sum by 16384, round once and keep that bias in
+        // the seven previous rows. The vertical taps sum to 128, so
+        // subtract 2048 * 128 once from the vertical rounding constant.
+        round = round._mm_sub_epi32(b: util.make_m128i_repeat_u32(a: 262144))
+        pos = ((args.start_y as base.u64) * (args.src_stride as base.u64)) + (x as base.u64)
+        while (row < 135) and (row < args.rows) {
+            if pos > args.src.length() {
+                return false
+            }
+            src = args.src[pos ..]
+            pos ~mod+= args.src_stride as base.u64
+            if src.length() < 16 {
+                return false
+            }
+            a = util.make_m128i_slice128(a: src)
+            b = a._mm_shuffle_epi8(b: gather1)._mm_maddubs_epi16(b: wx1)
+            c = a._mm_shuffle_epi8(b: gather2)._mm_maddubs_epi16(b: wx2)
+            d = a._mm_shuffle_epi8(b: gather3)._mm_maddubs_epi16(b: wx3)
+            a = a._mm_shuffle_epi8(b: gather0)._mm_maddubs_epi16(b: wx0)
+            a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+            a = a._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 16388))
+            r7 = a._mm_srli_epi16(imm8: 3)
+            if row >= 7 {
+                a = r0._mm_unpacklo_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                b = r2._mm_unpacklo_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                c = r4._mm_unpacklo_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                d = r6._mm_unpacklo_epi16(b: r7)._mm_madd_epi16(b: wy3)
+                lo = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))._mm_add_epi32(b: round)
+                a = r0._mm_unpackhi_epi16(b: r1)._mm_madd_epi16(b: wy0)
+                b = r2._mm_unpackhi_epi16(b: r3)._mm_madd_epi16(b: wy1)
+                c = r4._mm_unpackhi_epi16(b: r5)._mm_madd_epi16(b: wy2)
+                d = r6._mm_unpackhi_epi16(b: r7)._mm_madd_epi16(b: wy3)
+                hi = a._mm_add_epi32(b: b)._mm_add_epi32(b: c._mm_add_epi32(b: d))._mm_add_epi32(b: round)
+                if args.compound_bias <> 0 {
+                    lo = lo._mm_srli_epi32(imm8: 7)
+                    hi = hi._mm_srli_epi32(imm8: 7)
+                } else {
+                    lo = lo._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                    hi = hi._mm_max_epi32(b: zero)._mm_srli_epi32(imm8: 11)
+                }
+                result = lo._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: hi._mm_shuffle_epi8(b: pack))
+                if dst_pos > args.dst.length() {
+                    return false
+                }
+                dst = args.dst[dst_pos ..]
+                dst_pos ~mod+= args.dst_stride as base.u64
+                if not word_output {
+                    result = result._mm_packus_epi16(b: result)
+                }
+                if (stripe_bytes == 2) and (dst.length() >= 2) {
+                    dst.poke_u16le!(a: (result.truncate_u32() & 65535) as base.u16)
+                } else if (stripe_bytes == 4) and (dst.length() >= 4) {
+                    dst.poke_u32le!(a: result.truncate_u32())
+                } else if (stripe_bytes == 8) and (dst.length() >= 8) {
+                    result.store_slice64!(a: dst)
+                } else if dst.length() >= 16 {
+                    result.store_slice128!(a: dst)
+                } else {
+                    return false
+                }
+            }
+            r0 = r1
+            r1 = r2
+            r2 = r3
+            r3 = r4
+            r4 = r5
+            r5 = r6
+            r6 = r7
+            row += 1
+        }
+        return true
+    }
+
     while (column < 128) and (column < args.columns) {
         start = x + (column as base.i64)
         edge = (start < 0) or ((start + 15) > (args.max_x as base.i64))

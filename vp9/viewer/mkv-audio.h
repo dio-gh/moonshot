@@ -8,6 +8,16 @@ void mkv_audio_choices(FILE* source, struct audio_choices* choices);
 // Synchronous on the count worker only. Clear after the extent scan.
 // Progress is a byte offset, never evidence of a valid video Cluster.
 void mkv_audio_scan_progress(void (*progress)(void*, uint64_t), void* context);
+struct matroska_observer;
+void mkv_audio_scan_video(struct matroska_observer* observer);
+void mkv_audio_scan_subtitles(struct matroska_observer* observer);
+// Allow local AAC-LC seeking. The caller sets this policy before playback.
+// An eligible video
+// plan can supply its locally checked Cue before directory verification.
+// Neither path proves prior trims, validity or noise state. No inferred
+// state is cached.
+void mkv_audio_set_local_aac_seek(bool enabled);
+bool mkv_audio_local_aac_seek_enabled(void);
 struct matroska_chapter_data;
 // As above, optionally collecting early or SeekHead-indexed Chapters. A
 // successful survey can have no audio. Pass a zeroed chapters result.
@@ -47,6 +57,10 @@ enum mkv_audio_codec {
 enum mkv_audio_codec mkv_audio_detect(FILE* source);
 // A selected Opus track always supplies its own TrackNumber to the reader.
 enum mkv_audio_codec mkv_audio_detect_track(FILE* source, uint64_t id, uint64_t* opus_track);
+// The first packet needed to choose a codec can be far from the header.
+// False means the caller canceled the survey. Do not try another decoder.
+bool mkv_audio_detect_track_live(FILE* source, uint64_t id, uint64_t* opus_track,
+                                 enum mkv_audio_codec* codec, audio_continue live, void* context);
 
 // Decode the selected AAC, FLAC or AC-3 track into the viewer's 48 kHz S16
 // callback, presenting the samples FFmpeg 9.0.1 presents, except where it
@@ -59,11 +73,12 @@ enum audio_decode_result mkv_play_native_audio(
     FILE*, audio_emit_pcm, audio_continue, void*, const char**);
 
 // Seek variant. Still presents the first frame with samples, which carries
-// the track origin, then may omit PCM that ends before start_ns. AAC-LC
-// can omit synthesis but still advances the noise generator. No AAC Cue
-// jump can supply that history. Other codecs can resume at a Cluster
-// named by Cues, with preroll. For PCM whose Blocks vary in size, each
-// Block's timestamp places it to the nearest sample. TrueHD units
+// the track origin, then may omit PCM that ends before start_ns. In exact
+// mode AAC-LC can omit synthesis but still advances the noise generator.
+// mkv_audio_set_local_aac_seek allows a local approximation instead.
+// No AAC Cue supplies that history. AC-3 advances its dither and overlap
+// by decoding or restores a saved decoder. PCM resumes from a verified
+// retained-sample position, including earlier trimming. TrueHD units
 // after a Cue jump are placed by Block timestamps, or else replayed.
 enum audio_decode_result mkv_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);

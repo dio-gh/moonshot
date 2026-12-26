@@ -233,8 +233,10 @@ static void seek_seconds(struct playback* play, bool next) {
 }
 
 static void repaint_controls(struct playback* play) {
-  // A paused or empty viewer may have no further scheduled video paints.
-  if (play->paused || play->ended || !play->visible.pixels)
+  // A composed strip can update even while a paused picture remains in
+  // the swap chain. An empty or direct window still needs WM_PAINT.
+  if (!play->visible.pixels ||
+      ((play->paused || play->ended) && !vp9_renderer_is_composed(play->renderer)))
     request_status_paint(play);
   else
     play->controls_dirty = true;
@@ -242,6 +244,8 @@ static void repaint_controls(struct playback* play) {
 
 static void control_toggle_play(struct playback* play) {
   if (!play->path[0]) return;
+  MOONSHOT_STAGE(113, play->seek_serial, play->paused, play->pending_step,
+                 play->resume_after_step, play->ended);
   bool held = play->held_playback;
   release_step_key(play, false);
   if (held) return;
@@ -437,6 +441,10 @@ static struct control_marks control_markers(struct playback* play, struct contro
   bool draw = !IsRectEmpty(&seek);
   bool hover = PtInRect(&seek, pointer);
   int64_t at = hover ? control_scrub_time(t, seek, pointer.x) : t.first;
+  // The frame containing the selected start may have an earlier PTS.
+  // Use the requested time for chapter navigation and its tooltips only.
+  int64_t position = play->chapter_selected && !t.audio_only && !play->ended
+      ? play->chapter_position : t.position;
   int64_t here = t.first;
   unsigned current = 0, previous = 0, next = 0, label = 0;
   EnterCriticalSection(&play->mutex);
@@ -445,7 +453,7 @@ static struct control_marks control_markers(struct playback* play, struct contro
     if (!m->visible || m->time_ns > INT64_MAX) continue;
     int64_t timestamp = (int64_t)m->time_ns;
     if (timestamp >= t.end) break;
-    if (timestamp <= t.position) {
+    if (timestamp <= position) {
       if (current && timestamp > here) {
         marks.previous = here;
         previous = current;
@@ -477,8 +485,14 @@ static struct control_marks control_markers(struct playback* play, struct contro
 static void control_chapter_key(struct playback* play, bool next) {
   struct control_timeline t = control_timeline(play);
   struct control_marks marks = control_markers(play, t, (RECT){0}, (POINT){-1, -1});
-  if (next ? marks.have_next : marks.have_previous)
-    control_seek(play, t, next ? marks.next : marks.previous);
+  if (!(next ? marks.have_next : marks.have_previous)) return;
+  int64_t target = next ? marks.next : marks.previous;
+  unsigned prior = play->seek_serial;
+  control_seek(play, t, target);
+  if (!t.audio_only && play->seek_serial != prior) {
+    play->chapter_selected = true;
+    play->chapter_position = target;
+  }
 }
 
 enum control_button {
@@ -495,6 +509,32 @@ static enum control_button control_hit(const struct control_layout* l, POINT p) 
   if (PtInRect(&l->mute, p)) return CONTROL_MUTE;
   if (PtInRect(&l->volume, p)) return CONTROL_VOLUME;
   return PtInRect(&l->status, p) ? CONTROL_STATUS : CONTROL_NONE;
+}
+
+// Keep the pre-index and sub-percent states distinct from a measured
+// zero. Only the UI thread manages the feed's lifetime and the grid.
+enum { PREVIEWS_INDEXING = -2, PREVIEWS_STARTED = -3, PREVIEWS_SCAN = -4 };
+
+static int control_preview_progress(const struct playback* play, const struct thumbnail_grid* grid) {
+  if (!grid) return -1;
+  if (!grid->map.count) {
+    if (!grid->first || !play->thumbnail_feed) return -1;
+    return grid->scan ? PREVIEWS_SCAN - (int)(grid->scan - 1) : PREVIEWS_INDEXING;
+  }
+  int percent = thumbnail_percent(grid);
+  return !percent && grid->covered ? PREVIEWS_STARTED : percent;
+}
+
+static void control_progress_text(wchar_t text[24], int state, bool compact) {
+  const wchar_t* prefix = compact ? L"" : L"Previews ";
+  if (state <= PREVIEWS_SCAN)
+    swprintf(text, 24, compact ? L"I%d%%" : L"Indexing %d%%", PREVIEWS_SCAN - state);
+  else if (state == PREVIEWS_INDEXING)
+    swprintf(text, 24, L"%ls", compact ? L"..." : L"Indexing...");
+  else if (state == PREVIEWS_STARTED)
+    swprintf(text, 24, L"%ls<1%%", prefix);
+  else
+    swprintf(text, 24, L"%ls%d%%", prefix, state);
 }
 
 struct strip_key {
@@ -620,6 +660,14 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   RECT box = {left, bottom - height, left + width, bottom};
   RECT card = box;
   card.top -= picture;
+  HDC detached = vp9_renderer_hint_canvas(play->renderer, canvas, card);
+  HGDIOBJ previous = NULL;
+  if (detached) {
+    canvas = detached;
+    SetBkMode(canvas, TRANSPARENT);
+    SetTextColor(canvas, RGB(248,248,248));
+    if (play->status_font) previous = SelectObject(canvas, play->status_font);
+  }
   control_fill(canvas, card, RGB(94, 94, 94));
   InflateRect(&card, -1, -1);
   control_fill(canvas, card, RGB(32, 32, 32));
@@ -630,6 +678,7 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   InflateRect(&box, -gap, wrap ? -gap : 0);
   if (wrap) DrawTextW(canvas, text, -1, &box, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
   else control_text(canvas, box, text, DT_CENTER);
+  if (previous) SelectObject(canvas, previous);
 }
 
 struct strip_cache {
@@ -638,6 +687,7 @@ struct strip_cache {
   HGDIOBJ original;
   int width, height;
   bool valid, status_clipped;
+  int scan_drawn;
   struct strip_key key;
 };
 
@@ -660,7 +710,11 @@ static struct strip_cache* strip_surface(struct playback* play, HDC canvas, int 
   if (!c->dc) return NULL;
   if (c->width < width || c->height < height) {
     int cap = (width + 255) & ~255;
-    HBITMAP b = CreateCompatibleBitmap(canvas, cap, height);
+    BITMAPINFO dib = {0};
+    dib.bmiHeader = (BITMAPINFOHEADER){.biSize = sizeof dib.bmiHeader,
+        .biWidth = cap, .biHeight = -height, .biPlanes = 1, .biBitCount = 32};
+    void* bits = NULL;
+    HBITMAP b = CreateDIBSection(canvas, &dib, DIB_RGB_COLORS, &bits, NULL, 0);
     if (!b) return NULL;
     HGDIOBJ old = SelectObject(c->dc, b);
     if (!old || old == HGDI_ERROR) {
@@ -687,8 +741,8 @@ static void control_seconds(struct strip_key* key, struct control_timeline t) {
   if (key->known) key->elapsed = min(key->elapsed, key->duration);
 }
 
-static bool control_rows(HDC canvas, const struct control_layout* l,
-                         const struct strip_key* k, HFONT font) {
+static void control_buttons(HDC canvas, const struct control_layout* l,
+                            const struct strip_key* k) {
   int dpi = k->dpi;
   control_fill(canvas, (RECT){0, l->seek.bottom, l->panel.right, l->panel.bottom}, RGB(32,32,32));
   control_icon(canvas, l->toggle, k->hot == CONTROL_TOGGLE, dpi,
@@ -721,6 +775,12 @@ static bool control_rows(HDC canvas, const struct control_layout* l,
           k->hot == CONTROL_VOLUME ? RGB(141,199,222) : RGB(173,184,190));
     }
   }
+}
+
+static bool control_status(HDC canvas, const struct control_layout* l,
+                           const struct strip_key* k, HFONT font, int* scan) {
+  *scan = -1;
+  int dpi = k->dpi;
   control_fill(canvas, (RECT){0, l->status.top, l->panel.right, l->panel.bottom}, RGB(2,2,2));
   if (IsRectEmpty(&l->status)) return false;
   HGDIOBJ old = font ? SelectObject(canvas, font) : NULL;
@@ -742,19 +802,27 @@ static bool control_rows(HDC canvas, const struct control_layout* l,
   // Protect the clock and a readable transport state first. Reserve
   // a stable width for the counter so each digit change leaves the
   // track labels in place. The status tooltip retains the full labels.
-  if (k->previews >= 0) {
+  if (k->previews != -1) {
     int gap = MulDiv(10, dpi, 96);
     int available = text.right - text.left - gap - MulDiv(72, dpi, 96);
     const wchar_t* full = L"Previews 100%";
     GetTextExtentPoint32W(canvas, full, (int)wcslen(full), &length);
+    SIZE scan_width;
+    if (GetTextExtentPoint32W(canvas, L"Indexing 99%", 12, &scan_width))
+      length.cx = max(length.cx, scan_width.cx);
     bool compact = length.cx > available;
-    if (compact) GetTextExtentPoint32W(canvas, L"100%", 4, &length);
+    if (compact) {
+      GetTextExtentPoint32W(canvas, L"100%", 4, &length);
+      if (GetTextExtentPoint32W(canvas, L"I99%", 4, &scan_width))
+        length.cx = max(length.cx, scan_width.cx);
+    }
     if (length.cx <= available) {
       wchar_t progress[24];
-      swprintf(progress, 24, L"%ls%d%%", compact ? L"" : L"Previews ", k->previews);
+      control_progress_text(progress, k->previews, compact);
       RECT counter = text;
       counter.left = counter.right - length.cx;
       control_text(canvas, counter, progress, DT_RIGHT);
+      if (k->previews <= PREVIEWS_SCAN) *scan = PREVIEWS_SCAN - k->previews;
       text.right = counter.left - gap;
     }
   }
@@ -765,9 +833,35 @@ static bool control_rows(HDC canvas, const struct control_layout* l,
   return length.cx > text.right - text.left;
 }
 
-static void draw_controls(struct playback* play, HDC canvas, RECT area) {
-  int dpi = (int)window_dpi(play->window);
-  struct control_layout l = control_geometry(area.right, area.bottom, dpi);
+static void control_ticks(HDC canvas, RECT rail, const struct control_marks* marks) {
+  // A chapter tick is a one-pixel vertical line. Batch dense chapter
+  // tables in one call. A cosmetic line excludes the bottom endpoint.
+  COLORREF color = RGB(186,186,186);
+  if (marks->count >= 8) {
+    POINT points[CONTROL_CHAPTER_LIMIT * 2];
+    DWORD lengths[CONTROL_CHAPTER_LIMIT];
+    for (int i = 0; i < marks->count; ++i) {
+      points[2*i] = (POINT){marks->positions[i], rail.top};
+      points[2*i+1] = (POINT){marks->positions[i], rail.bottom};
+      lengths[i] = 2;
+    }
+    HGDIOBJ old = SelectObject(canvas, GetStockObject(DC_PEN));
+    if (old && old != HGDI_ERROR) {
+      COLORREF prior = SetDCPenColor(canvas, color);
+      bool ok = prior != CLR_INVALID && PolyPolyline(canvas, points, lengths, marks->count);
+      if (prior != CLR_INVALID) SetDCPenColor(canvas, prior);
+      SelectObject(canvas, old);
+      if (ok) return;
+    }
+  }
+  for (int i = 0; i < marks->count; ++i) {
+    int x = marks->positions[i];
+    control_fill(canvas, (RECT){x, rail.top, x + 1, rail.bottom}, color);
+  }
+}
+
+static int draw_strip(struct playback* play, HDC canvas, RECT area, int dpi,
+                      struct control_layout l, int* scan) {
   struct control_timeline t = control_timeline(play);
   POINT p = {play->controls_x, play->controls_y};
   if (!play->controls_hover && !play->controls_seek && !play->controls_volume)
@@ -785,7 +879,7 @@ static void draw_controls(struct playback* play, HDC canvas, RECT area) {
   k.width = area.right;
   k.height = area.bottom - l.seek.bottom;
   k.dpi = dpi;
-  k.previews = thumbnail_percent(play->thumbnail ? &play->thumbnail->grid : NULL);
+  k.previews = control_preview_progress(play, play->thumbnail ? &play->thumbnail->grid : NULL);
   k.audio = play->controls_audio;
   k.volume = play->volume;
   k.muted = play->muted;
@@ -800,34 +894,41 @@ static void draw_controls(struct playback* play, HDC canvas, RECT area) {
   struct strip_cache* cache = strip_surface(play, canvas, k.width, k.height);
   if (cache && (!cache->valid || memcmp(&cache->key, &k, sizeof k))) {
     SetViewportOrgEx(cache->dc, 0, -l.seek.bottom, NULL);
-    cache->status_clipped = control_rows(cache->dc, &l, &k, play->status_font);
+    // Clock and progress changes never alter the transport icons.
+    const struct strip_key* b = &cache->key;
+    if (!cache->valid || b->width != k.width || b->height != k.height || b->dpi != k.dpi ||
+        b->volume != k.volume || b->audio != k.audio || b->muted != k.muted ||
+        b->loaded != k.loaded || b->playing != k.playing || b->previous != k.previous ||
+        b->next != k.next || b->hot != k.hot) control_buttons(cache->dc, &l, &k);
+    cache->status_clipped = control_status(cache->dc, &l, &k, play->status_font, &cache->scan_drawn);
     SetViewportOrgEx(cache->dc, 0, 0, NULL);
     memcpy(&cache->key, &k, sizeof k);
     cache->valid = true;
   }
   bool status_clipped = cache && cache->status_clipped;
-  if (!cache || !BitBlt(canvas, 0, l.seek.bottom, k.width, k.height, cache->dc, 0, 0, SRCCOPY))
-    status_clipped = control_rows(canvas, &l, &k, play->status_font);
+  if (cache) *scan = cache->scan_drawn;
+  if (!cache || !BitBlt(canvas, 0, l.seek.bottom, k.width, k.height, cache->dc, 0, 0, SRCCOPY)) {
+    control_buttons(canvas, &l, &k);
+    status_clipped = control_status(canvas, &l, &k, play->status_font, scan);
+  }
 
   control_fill(canvas, (RECT){0, l.panel.top, area.right, l.seek.bottom}, RGB(32,32,32));
   if (IsRectEmpty(&l.seek)) {
     thumbnail_cancel(play);
-    return;
+    return -1;
   }
+  int x = -1;
   RECT rail = l.seek;
   InflateRect(&rail, 0, -MulDiv(4, dpi, 96));
   control_fill(canvas, rail, RGB(3,3,3));
   InflateRect(&rail, 0, -1);
   control_fill(canvas, rail, RGB(58,58,58));
   if (t.end > t.first) {
-    int x = play->controls_seek ? p.x : control_timeline_x(t, rail, t.position);
+    x = play->controls_seek ? p.x : control_timeline_x(t, rail, t.position);
     RECT filled = rail;
     filled.right = x;
     control_fill(canvas, filled, RGB(46,102,128));
-    for (int i = 0; i < marks.count; ++i) {
-      int mx = marks.positions[i];
-      control_fill(canvas, (RECT){mx, rail.top, mx + 1, rail.bottom}, RGB(186,186,186));
-    }
+    control_ticks(canvas, rail, &marks);
     int w = max(1, MulDiv(1, dpi, 96));
     control_fill(canvas, (RECT){max(rail.left, x - w), rail.top - 1,
                  min(rail.right, x + w + 1), rail.bottom + 1}, RGB(135,217,255));
@@ -837,4 +938,43 @@ static void draw_controls(struct playback* play, HDC canvas, RECT area) {
   HGDIOBJ old = play->status_font ? SelectObject(canvas, play->status_font) : NULL;
   control_hint(play, canvas, l.seek, p, t, &marks, &k, status_clipped);
   if (old) SelectObject(canvas, old);
+  return x;
+}
+
+// Pointer and thumbnail events should not replay a video picture or wait
+// for a free flip slot. Keep regular paints synchronized with Present, and
+// permit a controls-only commit only over a known clean composed picture.
+static bool update_strip(struct playback* play, HDC video, RECT area) {
+  LARGE_INTEGER start = {0};
+  if (present_log) QueryPerformanceCounter(&start);
+  int dpi = (int)window_dpi(play->window);
+  struct control_layout l = control_geometry(area.right, area.bottom, dpi);
+  bool show = !play->fullscreen || play->controls_hover || play->controls_seek || play->controls_volume;
+  RECT panel = show ? l.panel : (RECT){0};
+  HDC canvas = vp9_renderer_control_canvas(play->renderer, video, area, panel, play->fullscreen);
+  if (!canvas) canvas = video;
+  int position = -1, status = 0;
+  if (canvas) {
+    int scan = -1;
+    if (show) position = draw_strip(play, canvas, area, dpi, l, &scan);
+    else thumbnail_cancel(play);
+    if (present_log && scan >= 0)
+      present_note('j', play->media_generation, scan, start.QuadPart, 0, 0, 0);
+    status = video ? 2 : vp9_renderer_update_controls(play->renderer, play->window) ? 1 : -1;
+  }
+  if (present_log)
+    present_note('L', play->seek_serial, play->media_generation,
+                 play->controls_hover || play->controls_seek ? play->controls_x : -1,
+                 position, start.QuadPart, status);
+  return status > 0;
+}
+
+static void draw_controls(struct playback* play, HDC canvas, RECT area) {
+  update_strip(play, canvas, area);
+}
+
+static bool redraw_composed_controls(struct playback* play) {
+  RECT area;
+  return GetClientRect(play->window, &area) && !IsRectEmpty(&area) &&
+         update_strip(play, NULL, area);
 }

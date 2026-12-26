@@ -37,7 +37,7 @@ struct state {
   struct sub_storage_budget* storage;
   wuffs_subtitle__ass_script* ass;  // Matroska header and blocks, track-owned.
   int64_t arrivals;
-  bool sorted;
+  int64_t* end_groups;
 };
 
 static struct state* state_of(struct sub_track* t) { return (struct state*)t->state; }
@@ -301,9 +301,11 @@ static void add_embedded_font(struct sub_track* t, struct span name, struct span
 // and [Fonts] entries (S records the Dialogue column order on the way).
 // Other sections ([Graphics], [Aegisub Project Garbage], ...) are skipped
 // by the reader.
-static void parse_header(struct sub_track* t, struct span text, wuffs_subtitle__ass_script* S) {
+static void parse_header(struct sub_track* t, struct span text, wuffs_subtitle__ass_script* S,
+                         const volatile long* cancel) {
   const wuffs_base__slice_u8 src = slice_of(text);
   for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    if (cancel && *cancel) break;
     const uint32_t item = wuffs_subtitle__ass_script__next_header_item(S, src);
     if (item == WUFFS_SUBTITLE__ITEM_END) break;
     if (item == WUFFS_SUBTITLE__ITEM_INFO) {
@@ -939,27 +941,65 @@ static int cmp_events(const void* x, const void* y) {
   const struct sub_event* b = y;
   if (a->start_ns != b->start_ns) return a->start_ns < b->start_ns ? -1 : 1;
   if (a->read_order != b->read_order) return a->read_order < b->read_order ? -1 : 1;
+  if (a->source_offset != b->source_offset) return a->source_offset < b->source_offset ? -1 : 1;
   return 0;
 }
 
-static bool append_event(struct sub_track* t, const struct sub_event* ev) {
+// A Fenwick tree of maximum end times, one slot per complete group of
+// events. Group g (one-based) covers the last lowbit(g) groups through g.
+// No bound on duration, overlap or arrival order is assumed. The tree
+// costs at most 256 KiB for MAX_EVENTS and lives under the event lock.
+enum { END_GROUP = 32 };
+
+static void update_ends(struct sub_track* t, uint32_t first) {
+  int64_t* ends = state_of(t)->end_groups;
+  if (!ends) return;
+  for (uint32_t g = first / END_GROUP + 1; g <= t->event_count / END_GROUP; ++g) {
+    int64_t last = INT64_MIN;
+    for (uint32_t i = (g - 1) * END_GROUP; i < g * END_GROUP; ++i)
+      if (t->events[i].end_ns > last) last = t->events[i].end_ns;
+    for (uint32_t p = g - 1; p > (g & (g - 1)); p &= p - 1)
+      if (ends[p - 1] > last) last = ends[p - 1];
+    ends[g - 1] = last;
+  }
+}
+
+static bool append_event(struct sub_track* t, const struct sub_event* ev, bool sidecar) {
   if (t->event_count >= MAX_EVENTS) return false;
+  struct state* st = state_of(t);
   if (t->event_count == t->event_capacity) {
     uint32_t cap = t->event_capacity ? t->event_capacity * 2 : 256;
     if (!charge(t, (cap - t->event_capacity) * sizeof *t->events)) return false;
     struct sub_event* grown = realloc(t->events, cap * sizeof *grown);
     if (!grown) return false;
     t->events = grown;
+    // Optional. Preserve the exact linked-source storage allowance. A
+    // missing summary always falls back to testing individual end times.
+    if (st->storage) {
+      free(st->end_groups);
+      st->end_groups = NULL;
+    } else if (!t->event_capacity || st->end_groups) {
+      int64_t* ends = realloc(st->end_groups, (cap / END_GROUP) * sizeof *ends);
+      if (!ends) free(st->end_groups);
+      st->end_groups = ends;
+    }
     t->event_capacity = cap;
   }
-  struct state* st = state_of(t);
-  // Keep the array sorted: insertion from the back (blocks mostly arrive in order).
+  // Sidecars remain private until EOF. Sort once there, avoiding quadratic
+  // insertion cost for scripts arranged by layer rather than by time.
+  if (sidecar) {
+    t->events[t->event_count++] = *ev;
+    return true;
+  }
+  // Embedded events remain searchable after each packet.
   uint32_t i = t->event_count;
   while (i > 0 && cmp_events(&t->events[i - 1], ev) > 0) --i;
   memmove(&t->events[i + 1], &t->events[i], (t->event_count - i) * sizeof *ev);
   t->events[i] = *ev;
   t->event_count++;
+  update_ends(t, i);
   if (st->pgs.open_event >= (int64_t)i) st->pgs.open_event++;
+  if (ev->bitmap_count) st->pgs.open_event = i;
   return true;
 }
 
@@ -994,8 +1034,8 @@ static void free_built(struct builder* b) {
   free(b->ev.source);
 }
 
-// finish_builder, then add the event to the track (owned by it).
-static bool commit_builder(struct builder* b, struct span source) {
+// A sidecar owns its event immediately. A Matroska block waits for commit.
+static bool commit_builder(struct builder* b, struct span source, struct sub_pending_block* block) {
   if (!finish_builder(b)) { free_built(b); return false; }
   if (b->truncated && state_of(b->track)->storage) { free_built(b); return false; }
   if (!b->ev.runs) return true;  // empty: dropped
@@ -1015,7 +1055,8 @@ static bool commit_builder(struct builder* b, struct span source) {
     else b->ev.animated = false;
     b->ev.style_index = (int32_t)(b->base - b->track->styles);
   }
-  if (!append_event(b->track, &b->ev)) { free_built(b); return false; }
+  if (block) block->event = b->ev;
+  else if (!append_event(b->track, &b->ev, true)) { free_built(b); return false; }
   return true;
 }
 
@@ -1056,7 +1097,7 @@ static double event_number(wuffs_subtitle__ass_script* S, uint32_t k) {
 
 // One event from the fields S holds: style, layer, margins and text.
 static bool add_script_event(struct sub_track* t, wuffs_subtitle__ass_script* S, struct span text,
-                             int64_t start, int64_t end, int64_t read_order) {
+                             int64_t start, int64_t end, int64_t read_order, struct sub_pending_block* block) {
   const struct sub_style* style = ensure_style(t, event_field(S, text, WUFFS_SUBTITLE__EVENT_STYLE));
   if (!style) return false;
   struct builder b;
@@ -1069,32 +1110,35 @@ static bool add_script_event(struct sub_track* t, wuffs_subtitle__ass_script* S,
   if (mv) b.ev.margin_v = mv;
   struct span body = event_field(S, text, WUFFS_SUBTITLE__EVENT_TEXT);
   parse_ass_text(&b, body);
-  return commit_builder(&b, body);
+  return commit_builder(&b, body, block);
 }
 
 // Matroska ASS blocks (ReadOrder, Layer, Style, Name, MarginL, MarginR,
 // MarginV, Effect, Text), split by script.wuffs. Each block resets the
 // event fields independently of the script's sidecar column order.
-static bool add_ass_event(struct sub_track* t, struct span payload, int64_t start, int64_t end) {
+static bool add_ass_event(struct sub_track* t, struct span payload, int64_t start, int64_t end,
+                          struct sub_pending_block* block) {
   wuffs_subtitle__ass_script* S = state_of(t)->ass;
   if (!S || wuffs_subtitle__ass_script__block(S, slice_of(payload)) != 1) return false;
   const double ro = event_number(S, WUFFS_SUBTITLE__EVENT_READ_ORDER);
-  return add_script_event(t, S, payload, start, end, (int64_t)ro);
+  return add_script_event(t, S, payload, start, end, (int64_t)ro, block);
 }
 
-static bool add_markup_event(struct sub_track* t, struct span payload, int64_t start, int64_t end, bool vtt) {
+static bool add_markup_event(struct sub_track* t, struct span payload, int64_t start, int64_t end,
+                             bool vtt, struct sub_pending_block* block) {
   struct state* st = state_of(t);
   const struct sub_style* style = ensure_style(t, (struct span){"Default", 7});
   if (!style) return false;
   struct builder b;
   builder_init(&b, t, style, start, end, st->arrivals, 0);
   parse_markup_text(&b, trim(payload), vtt);
-  return commit_builder(&b, (struct span){NULL, 0});
+  return commit_builder(&b, (struct span){NULL, 0}, block);
 }
 
 // ---------------- PGS (Wuffs)
 
-static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts) {
+static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts,
+                          struct sub_pending_block* block) {
   struct pgs_state* p = &state_of(t)->pgs;
   if (!p->decoder) {
     if (!charge(t, sizeof__wuffs_subtitle__pgs_decoder() + WUFFS_SUBTITLE__PGS_DECODER_ARENA_SIZE))
@@ -1113,12 +1157,10 @@ static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size,
       p->decoder, wuffs_base__make_slice_u8((uint8_t*)data, size), arena);
   bool ok = !status.repr;
   if (!wuffs_subtitle__pgs_decoder__display_set_ready(p->decoder)) return ok;
-  // A display set replaces whatever was showing.
-  if (p->open_event >= 0 && p->open_event < t->event_count) {
-    struct sub_event* open = &t->events[p->open_event];
-    if (open->end_ns > pts) open->end_ns = pts > open->start_ns ? pts : open->start_ns;
-  }
-  p->open_event = -1;
+  // Even an empty display set replaces whatever was showing. Commit the
+  // close and any new rectangles atomically after decoding all pixels.
+  block->replace_pgs = true;
+  block->event.start_ns = pts;
   uint32_t n = wuffs_subtitle__pgs_decoder__rect_count(p->decoder);
   if (!n) return ok;
   struct sub_event ev;
@@ -1168,15 +1210,12 @@ static bool add_pgs_block(struct sub_track* t, const uint8_t* data, size_t size,
     ev.forced |= wuffs_subtitle__pgs_decoder__rect_forced(p->decoder, i) != 0;
   }
   if (!ev.bitmap_count) { free(ev.bitmaps); return ok; }
-  if ((!ok && state_of(t)->storage) || !append_event(t, &ev)) {
+  if (!ok && state_of(t)->storage) {
     for (uint32_t i = 0; i < ev.bitmap_count; ++i) free(ev.bitmaps[i].bgra);
     free(ev.bitmaps);
     return false;
   }
-  // Find it again (insertion may not be at the end).
-  for (int64_t i = (int64_t)t->event_count - 1; i >= 0; --i) {
-    if (t->events[i].bitmaps == ev.bitmaps) { p->open_event = i; break; }
-  }
+  block->event = ev;
   return ok;
 }
 
@@ -1249,12 +1288,14 @@ struct sub_track* sub_track_create(enum sub_codec codec, const uint8_t* codec_pr
   if (codec == SUB_CODEC_ASS && codec_private && private_size) {
     // VSFilter defaults ScaledBorderAndShadow to no when the key is absent.
     t->scaled_border_and_shadow = false;
-    parse_header(t, (struct span){(const char*)codec_private, private_size}, st->ass);
+    parse_header(t, (struct span){(const char*)codec_private, private_size}, st->ass, NULL);
   } else {
     t->play_res_x = 384;
     t->play_res_y = 288;
   }
   if (!t->style_count) add_style(t, default_style());
+  // The style table must be immutable once the track has been published.
+  if (!t->style_count) { sub_track_destroy(t); return NULL; }
   return t;
 }
 
@@ -1267,6 +1308,25 @@ static void free_event(struct sub_event* e) {
   free(e->bitmaps);
 }
 
+void sub_track_retract_ass(struct sub_track* t, const uint64_t* offsets, uint32_t count) {
+  if (!t || t->codec != SUB_CODEC_ASS || !count) return;
+  uint32_t kept = 0, first = t->event_count;
+  for (uint32_t i = 0; i < t->event_count; i++) {
+    struct sub_event* ev = &t->events[i];
+    uint32_t j = 0;
+    while (j < count && offsets[j] != ev->source_offset) ++j;
+    if (j < count) {
+      if (first > i) first = i;
+      free_event(ev);
+      continue;
+    }
+    if (kept != i) t->events[kept] = *ev;
+    ++kept;
+  }
+  t->event_count = kept;
+  update_ends(t, first);
+}
+
 void sub_track_destroy(struct sub_track* t) {
   if (!t) return;
   for (uint32_t i = 0; i < t->event_count; ++i) free_event(&t->events[i]);
@@ -1276,6 +1336,7 @@ void sub_track_destroy(struct sub_track* t) {
   free(t->fonts);
   struct state* st = state_of(t);
   if (st) {
+    free(st->end_groups);
     free(st->ass);
     free(st->pgs.decoder);
     free(st->pgs.arena);
@@ -1284,30 +1345,101 @@ void sub_track_destroy(struct sub_track* t) {
   free(t);
 }
 
-bool sub_track_add_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts, int64_t duration) {
-  if (!t || !data) return false;
+void sub_track_prepare_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts,
+                             int64_t duration, struct sub_pending_block* block) {
+  memset(block, 0, sizeof *block);
   struct state* st = state_of(t);
-  if (st->storage && st->storage->exhausted) return false;
+  if (st->storage && st->storage->exhausted) return;
   st->arrivals++;
-  bool ok;
   if (t->codec == SUB_CODEC_PGS) {
-    ok = add_pgs_block(t, data, size, pts);
+    block->ok = add_pgs_block(t, data, size, pts, block);
   } else {
     // A missing BlockDuration: shown for 5 s (text subtitles in Matroska
     // must carry one; this only bounds a damaged file).
     if (duration < 0) duration = INT64_C(5000000000);
     int64_t end = pts <= INT64_MAX - duration ? pts + duration : INT64_MAX;
     struct span payload = {(const char*)data, size};
-    ok = t->codec == SUB_CODEC_ASS ? add_ass_event(t, payload, pts, end)
-                                   : add_markup_event(t, payload, pts, end, t->codec == SUB_CODEC_WEBVTT);
+    block->ok = t->codec == SUB_CODEC_ASS ? add_ass_event(t, payload, pts, end, block)
+        : add_markup_event(t, payload, pts, end, t->codec == SUB_CODEC_WEBVTT, block);
+  }
+}
+
+bool sub_track_commit_block(struct sub_track* t, struct sub_pending_block* block) {
+  struct sub_event* ev = &block->event;
+  if (block->replace_pgs) {
+    struct pgs_state* p = &state_of(t)->pgs;
+    block->previous_start_ns = INT64_MAX;
+    if (p->open_event >= 0 && p->open_event < t->event_count) {
+      struct sub_event* open = &t->events[p->open_event];
+      block->previous_start_ns = open->start_ns;
+      if (open->end_ns > ev->start_ns) {
+        open->end_ns = ev->start_ns > open->start_ns ? ev->start_ns : open->start_ns;
+        update_ends(t, (uint32_t)p->open_event);
+      }
+    }
+    p->open_event = -1;
+  }
+  bool ok = block->ok;
+  if ((ev->bitmap_count || ev->run_count) && !append_event(t, ev, false)) {
+    free_event(ev);
+    ok = false;
   }
   if (!ok) t->parse_failures++;
   return ok;
 }
 
+bool sub_track_add_block(struct sub_track* t, const uint8_t* data, size_t size, int64_t pts, int64_t duration) {
+  if (!t || !data) return false;
+  struct sub_pending_block block;
+  sub_track_prepare_block(t, data, size, pts, duration, &block);
+  return sub_track_commit_block(t, &block);
+}
+
 void sub_track_finish(struct sub_track* t) {
   if (!t) return;
+  // Sibling tracks share a strict byte limit. Use only space left after
+  // indexing every track, so the optional lookup cannot evict cues.
+  struct state* st = state_of(t);
+  if (st && st->storage && !st->end_groups && t->event_count >= END_GROUP) {
+    size_t bytes = (t->event_capacity / END_GROUP) * sizeof *st->end_groups;
+    if (st->storage->remaining >= bytes) {
+      st->end_groups = malloc(bytes);
+      if (st->end_groups) {
+        st->storage->remaining -= bytes;
+        update_ends(t, 0);
+      }
+    }
+  }
   t->complete = true;
+}
+
+uint32_t sub_track_after(const struct sub_track* t, int64_t now) {
+  uint32_t lo = 0, hi = t ? t->event_count : 0;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (t->events[mid].start_ns <= now) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+uint32_t sub_track_previous_active(const struct sub_track* t, int64_t now, uint32_t before) {
+  if (!t || before > t->event_count) return 0;
+  const struct state* st = t->state;
+  const int64_t* ends = st ? st->end_groups : NULL;
+  while (before) {
+    if (ends && !(before % END_GROUP)) {
+      uint32_t g = before / END_GROUP;
+      if (ends[g - 1] <= now) {
+        before = (g & (g - 1)) * END_GROUP;
+        continue;
+      }
+    }
+    const struct sub_event* ev = &t->events[before - 1];
+    if (ev->start_ns <= now && now < ev->end_ns) return before;
+    --before;
+  }
+  return 0;
 }
 
 uint32_t sub_track_active(const struct sub_track* t, int64_t now, uint32_t* idx, uint32_t cap) {
@@ -1334,13 +1466,14 @@ uint32_t sub_track_active(const struct sub_track* t, int64_t now, uint32_t* idx,
 // ---------------- sidecar files
 
 // SubRip cue blocks, read by script.wuffs (srt_reader).
-static struct sub_track* parse_srt_file(struct span text) {
+static struct sub_track* parse_srt_file(struct span text, const volatile long* cancel) {
   struct sub_track* t = sub_track_create(SUB_CODEC_SRT, NULL, 0);
   if (!t) return NULL;
   wuffs_subtitle__srt_reader* R = wuffs_subtitle__srt_reader__alloc();
   if (!R) { sub_track_destroy(t); return NULL; }
   const wuffs_base__slice_u8 src = slice_of(text);
   for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    if (cancel && *cancel) break;
     const uint32_t cue = wuffs_subtitle__srt_reader__next_cue(R, src);
     if (!cue) break;
     if (cue != 1) {  // a timing line whose times do not parse
@@ -1351,14 +1484,14 @@ static struct sub_track* parse_srt_file(struct span text) {
     const int64_t end = (int64_t)wuffs_subtitle__srt_reader__cue_to_ms(R) * 1000000;
     state_of(t)->arrivals++;
     struct span body = sub_span(text, wuffs_subtitle__srt_reader__text_start(R), wuffs_subtitle__srt_reader__text_end(R));
-    if (!add_markup_event(t, body, start, end > start ? end : start, false)) t->parse_failures++;
+    if (!add_markup_event(t, body, start, end > start ? end : start, false, NULL)) t->parse_failures++;
   }
   free(R);
   return t;
 }
 
 // An ASS/SSA script: the header, then every Dialogue line (script.wuffs).
-static struct sub_track* parse_ass_file(struct span text) {
+static struct sub_track* parse_ass_file(struct span text, const volatile long* cancel) {
   struct sub_track* t = calloc(1, sizeof *t);
   struct state* st = calloc(1, sizeof *st);
   wuffs_subtitle__ass_script* S = wuffs_subtitle__ass_script__alloc();
@@ -1368,11 +1501,12 @@ static struct sub_track* parse_ass_file(struct span text) {
   st->pgs.open_event = -1;
   t->codec = SUB_CODEC_ASS;
   t->flag_enabled = true;
-  parse_header(t, text, S);
+  parse_header(t, text, S, cancel);
   if (!t->style_count) add_style(t, default_style());
   const wuffs_base__slice_u8 src = slice_of(text);
   wuffs_subtitle__ass_script__start_dialogues(S);
   for (size_t guard = 0; guard <= text.n + 1; ++guard) {
+    if (cancel && *cancel) break;
     const uint32_t line = wuffs_subtitle__ass_script__next_dialogue(S, src);
     if (!line) break;
     if (line != 1) {  // too few fields, or a bad Start or End
@@ -1382,13 +1516,18 @@ static struct sub_track* parse_ass_file(struct span text) {
     const int64_t start = (int64_t)wuffs_subtitle__ass_script__event_from_ms(S) * 1000000;
     const int64_t end = (int64_t)wuffs_subtitle__ass_script__event_to_ms(S) * 1000000;
     st->arrivals++;
-    if (!add_script_event(t, S, text, start, end > start ? end : start, st->arrivals)) t->parse_failures++;
+    if (!add_script_event(t, S, text, start, end > start ? end : start, st->arrivals, NULL)) t->parse_failures++;
   }
   return t;
 }
 
 struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data, size_t size) {
-  if (!data || size > (64u << 20)) return NULL;
+  return sub_track_parse_file_cancellable(codec, data, size, NULL);
+}
+
+struct sub_track* sub_track_parse_file_cancellable(enum sub_codec codec, const uint8_t* data,
+                                                   size_t size, const volatile long* cancel) {
+  if (!data || size > (64u << 20) || (cancel && *cancel)) return NULL;
   char* utf8 = NULL;
   struct span text = {(const char*)data, size};
   wuffs_subtitle__text_lexer* L = lexer();
@@ -1404,10 +1543,21 @@ struct sub_track* sub_track_parse_file(enum sub_codec codec, const uint8_t* data
   } else if (L && wuffs_subtitle__text_lexer__utf8_bom(L, all) == 3) {
     text = (struct span){(const char*)data + 3, size - 3};
   }
-  struct sub_track* t = codec == SUB_CODEC_ASS ? parse_ass_file(text) : parse_srt_file(text);
+  struct sub_track* t = codec == SUB_CODEC_ASS ? parse_ass_file(text, cancel) : parse_srt_file(text, cancel);
   free(utf8);
-  if (t && !t->event_count) { sub_track_destroy(t); t = NULL; }
-  if (t) t->complete = true;
+  if (!t) return NULL;
+  if (!t->event_count || (cancel && *cancel)) { sub_track_destroy(t); return NULL; }
+  // Sidecar read_order is the unique arrival number, so ties in start
+  // time stay in script order even with an unstable sort.
+  for (uint32_t i = 1; i < t->event_count; ++i) {
+    if (t->events[i - 1].start_ns > t->events[i].start_ns) {
+      qsort(t->events, t->event_count, sizeof *t->events, cmp_events);
+      break;
+    }
+  }
+  update_ends(t, 0);
+  if (cancel && *cancel) { sub_track_destroy(t); return NULL; }
+  t->complete = true;
   return t;
 }
 

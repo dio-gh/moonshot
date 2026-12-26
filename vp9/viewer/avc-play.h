@@ -3,6 +3,14 @@
 
 #include "vp9play.h"
 
+#ifdef WUFFS_VIEWER_SUBTITLES
+// Optional callback for the calling decoder thread only. Bind for one
+// foreground decode and clear before returning to the worker loop.
+struct matroska_observer;
+typedef struct matroska_observer* (*avc_text_source)(FILE* input);
+void avc_bind_text_source(avc_text_source source);
+#endif
+
 // AVC or HEVC from an MP4 or Matroska track through its Wuffs decoder. It
 // shares the viewer's borrowed-frame, index and reverse-cache contracts with
 // VP9 and AV1. Display indices count the pictures inside the movie edit in
@@ -32,6 +40,7 @@ bool avc_play_index_frame_interval(const struct avc_play_index* index,
 enum vp9_video_result avc_play_scan_video(FILE* source, struct vp9_video_timing* timing,
     vp9_play_continue keep_going, void* context, const char** detail);
 // A short ASCII description such as "H.264 High, 1920x1080, Matroska track 1".
+bool avc_play_index_is_h264(const struct avc_play_index* index);
 bool avc_play_index_describe(const struct avc_play_index* index, char* text, size_t capacity);
 
 // The AVC or HEVC TrackNumber that plays from a Matroska file: viewer_detect_video's
@@ -46,6 +55,10 @@ enum vp9_video_result avc_play_matroska_track(FILE* source, uint64_t* track,
 // an index streams the blocks in file order from the start and numbers the
 // pictures as they leave the decoder, which must be the index's order.
 enum vp9_video_result avc_play_from(FILE* source, unsigned threads,
+    const struct avc_play_index* index, uint64_t first_index, vp9_play_display display,
+    vp9_play_continue keep_going, void* context, const char** detail);
+// Indexed one-picture preview. The display callback must stop after this picture.
+enum vp9_video_result avc_play_sample(FILE* source, unsigned threads,
     const struct avc_play_index* index, uint64_t first_index, vp9_play_display display,
     vp9_play_continue keep_going, void* context, const char** detail);
 
@@ -77,10 +90,16 @@ enum { AVC_SKIPPED_PENDING = 64 };
 // window are taken to be shown before it. Shown pictures are those an indexed
 // run shows from the picture at time_ns, numbered from number_base.
 struct avc_cue_table;
+struct matroska_observer;
+// Optional, synchronous collection during a pinned AAC extent scan.
+struct matroska_observer* avc_play_survey(FILE* source, const struct avc_cue_table* table,
+                                           vp9_play_continue live, void* context);
+struct avc_play_index* avc_play_survey_finish(struct matroska_observer* observer);
 // VP9_VIDEO_UNSUPPORTED: not Matroska AVC or HEVC, invalid timestamp scale, or a
 // track whose blocks may fail to decode.
 enum vp9_video_result avc_play_cue_table(FILE* source, struct avc_cue_table** out, uint64_t* scale,
-    bool* hevc, bool* nominal_clock, vp9_play_continue keep_going, void* context, const char** detail);
+    bool* hevc, bool* nominal_clock, bool* expanded_clock, vp9_play_continue keep_going,
+    void* context, const char** detail);
 void avc_cue_table_retain(struct avc_cue_table* table);
 void avc_cue_table_release(struct avc_cue_table* table);
 // The first picture's time and, from Info's Duration, the end (INT64_MIN
@@ -91,6 +110,11 @@ bool avc_cue_table_opening(const struct avc_cue_table* table, int64_t time_ns);
 // The nearest Cue time strictly after (next) or before pts.
 bool avc_cue_table_adjacent(const struct avc_cue_table* table, int64_t pts, bool next,
                             int64_t* time_ns);
+// Bounded local hints in ascending order, ending at the last video Cue at
+// or before time_ns. The caller checks file identity and directory conflicts.
+// A local check alone cannot establish ancestry from the Segment start.
+bool avc_cue_local_windows(const struct avc_cue_table* table, int64_t time_ns, uint64_t size,
+                           struct viewer_cue* starts, size_t capacity, size_t* count);
 // The file offset of the block where the index restarts for the picture at
 // time_ns.
 bool avc_play_index_restart_offset(const struct avc_play_index* index, int64_t time_ns,
@@ -104,7 +128,14 @@ extern volatile long avc_play_marking_reads;
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
     uint64_t through, int64_t time_ns, uint64_t number_base,
-    struct viewer_seek_info* info,
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
+    vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail);
+// Use only with avc_cue_local_windows, through = 0. If rejected before
+// display, the caller can retry from verified Cluster windows.
+enum vp9_video_result avc_play_seek_local(FILE* source, unsigned threads,
+    const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
+    uint64_t through, int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail);
 
 struct avc_reverse_cache;

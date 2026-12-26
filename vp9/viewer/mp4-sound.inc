@@ -83,8 +83,8 @@
 // through aac-pcm.h's resampler and speaker presentation. A seek skips the
 // blocks that end AAC_PCM_SEEK_PREROLL_SAMPLES before the requested instant,
 // keeping the first block, which carries the track origin, and the last.
-// PCM skips reading them; Opus and MP3 still decode them, since its packets depend
-// on earlier ones, without presenting them.
+// PCM can skip reading them. MP3 retains a reservoir warm-up. Opus can
+// resume only from complete decoder state on the same pinned track.
 
 #include "pcm-s16.h"
 #include "mp3-audio.h"
@@ -788,7 +788,28 @@ done:
   return result;
 }
 
-static enum audio_decode_result run_sound(mp4_index* index, size_t number,
+typedef char sound_lookahead_budget[SOUND_MAX_PACKET_BYTES >= (int)MAX_PACKET_BYTES ? 1 : -1];
+
+// The table pass does not know the length in advance. Grow only for
+// observed spans, with the same cap and eligibility as fixed-frame tracks.
+static bool append_sound_packet(struct mp4_audio_packet** own, size_t* capacity,
+                                uint64_t ordinal, const mp4_sample* sample) {
+  if (ordinal >= AAC_HISTORY_SHARED || sample->size > SOUND_MAX_PACKET_BYTES ||
+      !dense_audio_packet(sample, ordinal)) return false;
+  if (ordinal == *capacity) {
+    size_t count = *capacity ? *capacity * 2 : 256;
+    if (count > AAC_HISTORY_SHARED) count = AAC_HISTORY_SHARED;
+    struct mp4_audio_packet* larger = realloc(*own, count * sizeof **own);
+    if (!larger) return false;
+    *capacity = count;
+    *own = larger;
+  }
+  (*own)[ordinal] = (struct mp4_audio_packet){sample->offset, sample->size, sample->duration};
+  return true;
+}
+
+static enum audio_decode_result run_sound(const struct mp4_audio_session* session,
+                                          mp4_index* index, size_t number,
                                           struct mp4_audio_track* track, const mp4_sound* sound,
                                           int64_t skip_before_ns, audio_emit_pcm emit,
                                           audio_continue keep_going, void* context,
@@ -813,6 +834,12 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
   struct sound_run r = {.track = track, .emit = emit, .context = context, .detail = detail,
                         .skip_end = INT64_MIN};
   struct sound_source src = {.index = index, .sound = sound};
+  // Only an identical selection on a pinned handle can bypass the index.
+  const struct mp4_cached_plan* direct = index ? NULL : session->cached;
+  struct mp4_audio_window window = {.file = session->source};
+  const struct mp4_audio_packet* packets = NULL;
+  struct mp4_audio_packet* own = NULL;
+  uint8_t dops[11 + 2 + 255];
   mp4_cursor* cursor = NULL;
   uint8_t* packet = NULL;
   int16_t* ordered = NULL;
@@ -821,10 +848,19 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
   uint64_t mask = 0;
   struct aac_downmix_matrix matrix;
   if (opus) {
-    uint8_t dops[11 + 2 + 255], head[19 + 2 + 255];
+    uint8_t head[19 + 2 + 255];
     size_t head_size = 0;
+    if (direct) {
+      if (info->config_size > sizeof direct->config || info->config_size > sizeof dops) {
+        *detail = "Invalid cached MP4 Opus configuration.";
+        goto done;
+      }
+      memcpy(dops, direct->config, info->config_size);
+      window.file_size = (uint64_t)direct->file_size;
+      packets = session->pool->packets;
+    }
     if (info->config_size <= sizeof dops &&
-        mp4_index_read(index, info->config_offset, dops, info->config_size)) {
+        (direct || mp4_index_read(index, info->config_offset, dops, info->config_size))) {
       head_size = mp4_opus_head_from_dops(dops, info->config_size, head, sizeof head);
     }
     const char* error = "Invalid MP4 Opus configuration.";
@@ -1013,18 +1049,29 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     *detail = "Could not allocate MP4 audio buffers.";
     goto done;
   }
-  cursor = mp4_index_cursor(index, number);
-  if (!cursor) {
+  if (!direct && !(cursor = mp4_index_cursor(index, number))) {
     *detail = "Could not initialize the MP4 audio cursor.";
     goto done;
   }
   bool chunked = !decoded || adpcm;
   uint64_t samples = 0, total_ticks = 0, pcm_frames = 0;
   int64_t composition = 0, origin = 0;
+  bool collect = opus && session->pool && !session->cached && !info->fragmented &&
+                 info->descriptions == 1 && info->config_size <= MAX_CONFIG_BYTES;
+  size_t capacity = 0;
+  if (direct) {
+    samples = direct->samples;
+    total_ticks = direct->total_ticks;
+    origin = direct->origin;
+  }
   mp4_sample sample;
-  int next;
+  int next = 0;
   bool flac_changes = false;  // A FLAC sample's header changes the format.
-  while ((next = mp4_cursor_next(cursor, &sample)) > 0) {
+  while (cursor && (next = mp4_cursor_next(cursor, &sample)) > 0) {
+    if (!(samples & 1023) && keep_going && !keep_going(context)) {
+      result = AUDIO_DECODE_STOPPED;
+      goto done;
+    }
     // This planner counts samples from the first packet, so its zero
     // is the first PTS (including a fragment's initial decode time).
     // A changing offset cannot be represented by one continuous run.
@@ -1037,6 +1084,11 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     }
     if (sample.duration != 1) chunked = false;
     if (sample.chunk == UINT32_MAX) chunked = false;
+    if (collect && !append_sound_packet(&own, &capacity, samples, &sample)) {
+      free(own);
+      own = NULL;
+      collect = false;
+    }
     total_ticks += sample.duration;
     ++samples;
     if (flac_changes || sample.discard || !sample.size) continue;
@@ -1227,6 +1279,16 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     result = AUDIO_DECODE_NO_TRACK;
     goto done;
   }
+  if (own) {
+    packets = own;
+    struct mp4_cached_plan* copy = malloc(sizeof *copy);
+    if (copy) {
+      *copy = (struct mp4_cached_plan){.number = number, .track = *track, .sound = *sound,
+                                     .samples = samples, .total_ticks = total_ticks, .origin = origin};
+      memcpy(copy->config, dops, info->config_size);
+      publish_audio_plan(session, copy, &own);
+    }
+  }
   if (!emit) {
     if (!timestamp(track, 0, first) || !timestamp(track, r.frames, end)) goto timing;
     result = AUDIO_DECODE_COMPLETE;
@@ -1255,12 +1317,15 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
     goto done;
   }
 
-  cursor = mp4_index_cursor(index, number);
-  if (!cursor) {
+  if (!packets && !(cursor = mp4_index_cursor(index, number))) {
     *detail = "Could not initialize the MP4 audio cursor.";
     goto done;
   }
   int64_t f = 0;  // Decoded media frames before the packet.
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  struct native_opus_history* history = opus ? aac_history_opus(session->source) : NULL;
+#endif
+  uint64_t ordinal = 0, resume = 0;
   bool pending = false;
   uint64_t chunk_offset = 0, chunk_frames = 0, chunk_sample_size = 0;
   uint32_t chunk = 0;
@@ -1269,10 +1334,20 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
       result = AUDIO_DECODE_STOPPED;
       goto done;
     }
-    next = mp4_cursor_next(cursor, &sample);
+    if (packets) {
+      if (ordinal < resume) ordinal = resume;
+      next = ordinal < samples;
+      if (next) sample = audio_packet_sample(packets, ordinal);
+    } else {
+      next = mp4_cursor_next(cursor, &sample);
+    }
     if (next < 0) {
       *detail = "Malformed MP4 audio sample table.";
       goto done;
+    }
+    if (opus && next) {
+      ++ordinal;
+      if (ordinal <= resume) continue;
     }
     if (f >= stop) break;
     if (next && !chunked && !sample.size) continue;
@@ -1412,14 +1487,25 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
         f += n;
       }
     } else if (next) {
-      if (sample.size > SOUND_MAX_PACKET_BYTES ||
-          !mp4_index_read(index, sample.offset, packet, sample.size)) {
+      // Keep origin reads small before a possible jump. Subsequent
+      // lookahead never crosses an intervening video or metadata span.
+      uint64_t last = samples - 1;
+      if (r.skip_end != INT64_MIN && f - m < SOUND_BLOCK) last = ordinal - 1;
+      // Short reads around a restored position avoid speculative work
+      // on a preview that may stop after only one block at its target.
+      if (resume && last >= ordinal + 15) {
+        int64_t at;
+        if (timestamp(track, (uint64_t)(f - m), &at) && at < skip_before_ns) last = ordinal + 15;
+      }
+      uint8_t* bytes = sample.size <= SOUND_MAX_PACKET_BYTES
+          ? read_audio_packet(index, packets, last, &sample, &window, packet) : NULL;
+      if (!bytes) {
         *detail = "Could not read an MP4 Opus packet.";
         goto done;
       }
       const int16_t* pcm;
       uint32_t n;
-      *detail = native_opus_stream_decode(stream, packet, sample.size, &pcm, &n);
+      *detail = native_opus_stream_decode(stream, bytes, sample.size, &pcm, &n);
       if (*detail) goto done;
       if (ordered && n) {
         const uint8_t* order = opus_speaker_layouts[channels].wave_to_vorbis;
@@ -1431,6 +1517,23 @@ static enum audio_decode_result run_sound(mp4_index* index, size_t number,
       if (!drop) {
         step = sound_packet(&r, &src, m, f, n, pcm, 0);
         f += n;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+        // The packet and presentation grids need not align. Keep the
+        // origin and final blocks. A restored packet can end mid-block
+        // only if the entire block lies inside the skipped interval.
+        if (history && step == AUDIO_DECODE_COMPLETE && f - m >= SOUND_BLOCK &&
+            (uint64_t)(f - m) <= (r.blocks - 1) * SOUND_BLOCK) {
+          uint64_t after = ((uint64_t)(f - m) + SOUND_BLOCK - 1) / SOUND_BLOCK;
+          struct native_opus_position point = {.next_packet = ordinal, .decoded = f};
+          if (timestamp(track, after * SOUND_BLOCK, &point.ready_ns) &&
+              native_opus_stream_checkpoint(stream, history, number, &point,
+                                             r.filled ? INT64_MIN : r.skip_end)) {
+            resume = point.next_packet;
+            f = point.decoded;
+            sound_skip(&r);
+          }
+        }
+#endif
       }
     }
     if (step != AUDIO_DECODE_COMPLETE) {
@@ -1460,6 +1563,7 @@ timing:
   *detail = "Unsupported MP4 audio timing.";
 done:
   mp4_cursor_free(cursor);
+  free(own);
   free(packet);
   free(ordered);
   free(src.converted);

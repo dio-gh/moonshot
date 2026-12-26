@@ -123,7 +123,7 @@ enum {
 #endif
   // FFmpeg reads any number of TrackEntries and, by default, up to 1000
   // streams (AVFormatContext.max_streams). The table grows to this many.
-  MAX_TRACKS = 65536,
+  MAX_TRACKS = EBML_MAX_TRACKS,
   // The largest Info or Tracks read through the SeekHead, as in the scanner.
   MAX_SEEK_METADATA = 16 * 1024 * 1024,
   // The largest frame, stored or decoded, that is read into memory: a
@@ -234,6 +234,9 @@ struct extractor {
   void* context;
   bool regular_file;
   uint64_t file_size;
+  // Only for the local Cue probe. Ordinary windows can span Clusters.
+  bool cue_only;
+  bool cue_timestamp;
   enum vp9_video_result selection_failure;
   struct vp9_track_metadata* metadata;
   bool want_av1;
@@ -273,9 +276,7 @@ struct extractor {
   uint64_t cluster_timestamp;
   struct track_entry track;
   bool in_track;
-  uint64_t* track_numbers;
-  size_t track_count;
-  size_t track_capacity;
+  struct ebml_tracks numbers;
 #ifdef WUFFS_AV1_EXTRACT
   size_t skip_av1_tracks;
 #endif
@@ -591,20 +592,13 @@ static bool finish_track(struct extractor* extractor) {
   // or a CodecID, and its Blocks go to the first TrackEntry of a number: so
   // such an entry, or a later one of a number, is never selected.
   if (track->number == 0 || track->number > UINT64_C(0x00ffffffffffffff)) return true;
-  for (size_t i = 0; i < extractor->track_count; i++) {
-    if (extractor->track_numbers[i] == track->number) return true;
-  }
-  if (extractor->track_count == MAX_TRACKS) {
+  if (ebml_track_find(&extractor->numbers, track->number)) return true;
+  if (extractor->numbers.count == MAX_TRACKS) {
     return fail("too many TrackEntry elements (limit is 65536)");
   }
-  if (extractor->track_count == extractor->track_capacity) {
-    size_t capacity = extractor->track_capacity ? 2 * extractor->track_capacity : 16;
-    uint64_t* numbers = realloc(extractor->track_numbers, capacity * sizeof *numbers);
-    if (!numbers) return fail("allocating TrackEntry numbers failed");
-    extractor->track_numbers = numbers;
-    extractor->track_capacity = capacity;
+  if (!ebml_track_append(&extractor->numbers, track->number)) {
+    return fail("allocating TrackEntry numbers failed");
   }
-  extractor->track_numbers[extractor->track_count++] = track->number;
   if (track->type == 0 || !(track->seen & TRACK_CODEC)) return true;
 
   // In the combined player, prefer the first enabled supported default.
@@ -993,12 +987,10 @@ static bool read_block(struct extractor* extractor,
   // from the group's last element.
   const char* damage = status.repr ? wuffs_base__status__message(&status) : NULL;
   uint64_t number = wuffs_ebml__block_decoder__track_number(block);
-  bool known = false;
-  for (size_t i = 0; !damage && i < extractor->track_count; i++) {
-    known |= extractor->track_numbers[i] == number;
-  }
   // A bookmark resumes after the Tracks, which are then unknown here.
-  if (!damage && !known && extractor->track_count) damage = "Block references unknown TrackNumber";
+  if (!damage && extractor->numbers.count && !ebml_track_find(&extractor->numbers, number)) {
+    damage = "Block references unknown TrackNumber";
+  }
   if (damage && grouped && !extractor->checking_bookmark) {
     fail_at(element, damage);
     extractor->group_damaged = true;
@@ -1145,6 +1137,11 @@ static bool process_element(struct extractor* extractor,
   uint32_t parent = depth ? stream->parents[depth - 1].id : 0;
   uint32_t id = element->id;
 
+#ifdef WUFFS_VP9_VIEWER
+  // No later Cluster can establish the nominated Cluster's restart. A
+  // pending BlockGroup has already been delivered by extract_started.
+  if (extractor->cue_only && extractor->saw_cluster && depth < 2) return false;
+#endif
   if (extractor->in_track && depth <= 2 && !finish_track(extractor)) {
     return false;
   }
@@ -1344,6 +1341,18 @@ static bool process_element(struct extractor* extractor,
   }
 #endif
   if (depth == 2 && parent == EBML_ID_CLUSTER) {
+#ifdef WUFFS_VP9_VIEWER
+    if (extractor->cue_only) {
+      if (!extractor->regular_file || stream->parents[1].unknown ||
+          stream->parents[1].end > extractor->file_size) return false;
+      if (id == ID_TIMESTAMP) {
+        if (extractor->cue_timestamp || !element->size) return false;
+        extractor->cue_timestamp = true;
+      } else if (!extractor->cue_timestamp && (id == ID_SIMPLE_BLOCK || id == ID_BLOCK_GROUP)) {
+        return false;
+      }
+    }
+#endif
     switch (id) {
       case ID_TIMESTAMP:
         // A repeated one replaces the earlier one for the Blocks after it,
@@ -1572,9 +1581,8 @@ static bool extract(struct extractor* extractor, FILE* input, size_t chunk_size)
 }
 
 static void release_extractor(struct extractor* extractor) {
-  free(extractor->track_numbers);
-  extractor->track_numbers = NULL;
-  extractor->track_count = extractor->track_capacity = 0;
+  free(extractor->numbers.data);
+  extractor->numbers = (struct ebml_tracks){0};
   free(extractor->packet);
   extractor->packet = NULL;
   extractor->packet_capacity = 0;
@@ -1649,7 +1657,7 @@ enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choi
 static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint64_t cluster,
     vp9_play_packet packet, vp9_play_located_packet located,
     vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata,
-    size_t* read_budget) {
+    size_t* read_budget, bool cue_only) {
   if (!source || (!packet && !located)) return VP9_VIDEO_ERROR;
 #ifdef WUFFS_VIEWER_MP4_VIDEO
   if (cluster && mp4_video_source(source)) return VP9_VIDEO_ERROR;
@@ -1660,6 +1668,7 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
   struct extractor extractor = {0};
   extractor.want_av1 = want_av1;
   extractor.start_cluster = cluster;
+  extractor.cue_only = cue_only;
   extractor.emit = packet;
   extractor.emit_located = located;
   extractor.keep_going = keep_going;
@@ -1687,7 +1696,7 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
 static enum vp9_video_result extract_video(FILE* source, bool want_av1,
     vp9_play_packet packet, vp9_play_located_packet located,
     vp9_play_continue keep_going, void* context, struct vp9_track_metadata* metadata) {
-  return extract_video_at(source, want_av1, 0, packet, located, keep_going, context, metadata, NULL);
+  return extract_video_at(source, want_av1, 0, packet, located, keep_going, context, metadata, NULL, false);
 }
 
 #ifdef WUFFS_VIEWER_AV1
@@ -1697,7 +1706,15 @@ enum vp9_video_result viewer_extract_located_from_cluster(FILE* source, bool wan
     uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
     void* context, struct vp9_track_metadata* metadata, size_t* read_budget) {
   return extract_video_at(source, want_av1, cluster, NULL, packet, keep_going, context, metadata,
-                          read_budget);
+                          read_budget, false);
+}
+
+enum vp9_video_result viewer_extract_located_in_cluster(FILE* source, bool want_av1,
+    uint64_t cluster, vp9_play_located_packet packet, vp9_play_continue keep_going,
+    void* context, struct vp9_track_metadata* metadata, size_t* read_budget) {
+  if (!cluster || !read_budget) return VP9_VIDEO_ERROR;
+  return extract_video_at(source, want_av1, cluster, NULL, packet, keep_going, context, metadata,
+                          read_budget, true);
 }
 #endif
 
@@ -1754,10 +1771,8 @@ static enum vp9_video_result extract_from(FILE* source, bool want_av1, const str
     extractor.content = probe.content;
     extractor.encoded = found;
     // The TrackEntry numbers move too.
-    extractor.track_numbers = probe.track_numbers;
-    extractor.track_count = probe.track_count;
-    extractor.track_capacity = probe.track_capacity;
-    probe.track_numbers = NULL;
+    extractor.numbers = probe.numbers;
+    probe.numbers = (struct ebml_tracks){0};
     memset(&probe.content, 0, sizeof probe.content);
     release_extractor(&probe);
     if (!found) {

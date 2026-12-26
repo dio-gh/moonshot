@@ -8,9 +8,9 @@
 //      their CodecPrivate), then one sequential scan of every block that
 //      feeds the subtitle blocks to sub_track_add_block, and the font
 //      attachments (bytes kept for the renderer).
-// Tracks are appended under the index lock; the paint thread reads them
-// under the same lock (the indexer holds it at above-normal priority, so the
-// paint never waits on a preempted below-normal thread). sub_index_close
+// Blocks are decoded privately, then published under the index lock. The
+// paint thread reads under the same lock (held at above-normal priority
+// by the indexer to avoid priority inversion). sub_index_close
 // cancels the scan, joins the thread and frees everything, font bytes
 // included: release borrowed fonts first.
 #ifndef MOONSHOT_SUBTITLE_INDEX_H
@@ -19,11 +19,34 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <wchar.h>
 #include "../../ebml/matroska_resolver.h"
 
 struct sub_track;
+struct sub_event;
 struct sub_index;
+struct sub_survey;
+struct matroska_observer;
+
+// A count pass can lend embedded subtitle packets to the root index.
+// The producer holds its own reference until finish, even on cancellation.
+struct sub_survey* sub_survey_create(void);
+struct sub_survey* sub_survey_retain(struct sub_survey* survey);
+void sub_survey_release(struct sub_survey* survey);
+bool sub_survey_start(struct sub_survey* survey, FILE* source, struct matroska_observer* observer);
+void sub_survey_finish(struct sub_survey* survey, bool complete);
+
+// Decoder thread only. Bind consumes a retained reference. Bind NULL
+// after every provisional restart, including failed or cancelled ones.
+void sub_local_bind(struct sub_survey* survey);
+// Only for local (non-strict) provisional video requests.
+void sub_local_target(int64_t pts, unsigned serial);
+// On the first real picture, record acceptance before waking the window
+// under the playback mutex. Queue the copied packets only after unlocking.
+void sub_local_accept(void);
+void sub_local_publish(void);
+struct matroska_observer* sub_local_observer(FILE* input);
 
 // window (optional) is invalidated when the scan finishes, so a paused
 // picture gets the subtitles that arrived after its paint.
@@ -37,9 +60,21 @@ void sub_index_cancel(struct sub_index* index);
 void sub_index_close(struct sub_index* index);
 
 void sub_index_lock(struct sub_index* index);
+bool sub_index_try_lock(struct sub_index* index);
+// At an actual seek landing, a bitmap starting earlier may already
+// have been cleared by a display set the indexer has not reached yet.
+bool sub_index_pgs_pending(const struct sub_track* track, int64_t pts, int64_t landing);
 void sub_index_unlock(struct sub_index* index);
 
 // The functions below require the lock.
+// While the picture is pending, return a private raster hint. Only an
+// actual matching landing can commit its still-active ASS packet.
+const struct sub_event* sub_index_seek_draft(struct sub_index* index, const struct sub_track* track,
+                                             unsigned serial, bool pending, int64_t pts);
+// A paused paint requests one new paint when metadata, a new font or
+// another event affecting this source-local PTS arrives. Pass NULL if
+// the track is not known yet. A playing paint disarms this request.
+void sub_index_watch(struct sub_index* index, const struct sub_track* track, int64_t pts, bool paused);
 uint32_t sub_index_track_count(const struct sub_index* index);
 struct sub_track* sub_index_track(const struct sub_index* index, uint32_t i);
 // True once every track is known (root blocks may still be arriving).
@@ -63,6 +98,8 @@ struct sub_sources {
   void* window;
 };
 void sub_sources_open(struct sub_sources* sources, const wchar_t* path, void* window);
+void sub_sources_open_survey(struct sub_sources* sources, const wchar_t* path, void* window,
+                             struct sub_survey* survey);
 void sub_sources_close(struct sub_sources* sources);
 // Maps a presentation PTS to a source-local PTS. NULL means no usable
 // index for this source. In particular it never substitutes root cues.

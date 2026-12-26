@@ -529,7 +529,10 @@ static const char* av1_tile_pool_decode(
     wuffs_base__slice_u8 motion) {
   // The host publishes the two free cells only after all jobs join.
   bool parallel_setup = threads >= 2 && dst.len >= 6 * 1024 * 1024;
-  wuffs_base__status status = parallel_setup
+  bool intra = av1_coded_intra(wuffs_av1__frame_prefix__frame_type(reader));
+  wuffs_base__status status = intra
+      ? wuffs_av1__frame_prefix__prepare_key_tiles_to_cell(reader, input, work, dst.len)
+      : parallel_setup
       ? wuffs_av1__frame_prefix__begin_frame_tiles_to_cell(
             reader, input, work, references, reference_motion, dst.len, motion)
       : wuffs_av1__frame_prefix__prepare_frame_tiles_to_cell(

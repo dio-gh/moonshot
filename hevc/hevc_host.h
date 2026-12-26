@@ -54,12 +54,16 @@ const char* hevc_host_begin_unit(hevc_host* host, int64_t pts, uint64_t tag);
 // this unit if among the next n outputs. Eligible non-reference pictures
 // can then return order and timing only (all plane pointers NULL).
 void hevc_host_preroll(hevc_host* host, uint64_t n);
+// After begin_unit: prefer parallelism within this picture over frame pipelining.
+void hevc_host_single_picture(hevc_host* host);
 // True if a picture still waiting for output has no reconstructed pixels.
 bool hevc_host_preroll_pending(const hevc_host* host);
 const char* hevc_host_nal(hevc_host* host, const uint8_t* nal, size_t size);
 const char* hevc_host_end_unit(hevc_host* host);
 char hevc_host_unit_type(const hevc_host* host);  // K IRAP, I, P, B, or 0
 bool hevc_host_unit_hidden(const hevc_host* host);
+// After end_unit: a visible BLA_N_LP or IDR_N_LP, with no possible leading pictures.
+bool hevc_host_unit_closed_irap(const hevc_host* host);
 // A picture that would be displayed when decoding through this CRA.
 // Excludes BLA leading pictures and pictures with pic_output_flag zero.
 bool hevc_host_unit_suppressed_rasl(const hevc_host* host);
