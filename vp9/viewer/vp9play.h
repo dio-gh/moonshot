@@ -23,6 +23,13 @@ static inline bool vp9_play_valid_dimensions(uint32_t width, uint32_t height) {
       (uint64_t)width * height <= VP9_PLAY_PIXEL_LIMIT;
 }
 
+// VP8 has 14-bit dimensions and stores complete 16x16 macroblocks.
+// Only its narrow or short pictures can cross the usual axis limit.
+static inline bool vp8_play_valid_dimensions(uint32_t width, uint32_t height) {
+  return width && height && width <= 0x3FFF && height <= 0x3FFF &&
+      (uint64_t)width * height <= VP9_PLAY_PIXEL_LIMIT;
+}
+
 // The decoder's dimension limit guarantees that at least one BGRA slot fits.
 static inline unsigned vp9_play_bgra_queue_limit(size_t pixels, unsigned requested) {
   if (pixels <= VP9_PLAY_LEGACY_PIXEL_LIMIT) return requested;
@@ -87,7 +94,26 @@ enum {
   VP9_PLAY_CODEC_IMPLIED = 0,
   VP9_PLAY_CODEC_H264 = 1,
   VP9_PLAY_CODEC_HEVC = 2,
+  VP9_PLAY_CODEC_VP8 = 3,
+  VP9_PLAY_CODEC_MPEG4 = 4,
+  VP9_PLAY_CODEC_H263 = 5,
+  VP9_PLAY_CODEC_MJPEG = 6,
+  VP9_PLAY_CODEC_MPEG2 = 7,
+  VP9_PLAY_CODEC_UTVIDEO = 8,
+  VP9_PLAY_CODEC_VP6 = 9,
+  VP9_PLAY_CODEC_VC1 = 10,
+  VP9_PLAY_CODEC_BINK = 11,
+  VP9_PLAY_CODEC_RV20 = 12,
+  VP9_PLAY_CODEC_WMV1 = 13,
+  VP9_PLAY_CODEC_WMV2 = 14,
+  VP9_PLAY_CODEC_WMV3 = 15,
 };
+
+static inline bool vp9_play_valid_frame_dimensions(const struct vp9_play_frame* f) {
+  if (f->codec == VP9_PLAY_CODEC_VP8 && f->depth == 8 && !f->layout)
+    return vp8_play_valid_dimensions(f->width, f->height);
+  return vp9_play_valid_dimensions(f->width, f->height);
+}
 
 // The frame and its pixels are borrowed only for this call. Returning false
 // stops playback. A displayed show-existing frame borrows its original pixels

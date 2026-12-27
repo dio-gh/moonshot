@@ -1,0 +1,323 @@
+// AMR narrowband, TS 26.090, TS 26.073 and TS 26.101.
+// Octet-aligned single-channel storage format (RFC 4867 section 5).
+pub struct decoder?(
+        util : base.utility,
+        ready : base.bool,
+        missing : base.u64,
+        mode : base.u64,
+        pair_gain : base.u64,
+        mid_lsp : array[16] base.u64,
+        hist_log : array[4] base.u64,
+        bits : array[256] base.u64,
+        residual : array[16] base.u64,
+        lsf : array[16] base.u64,
+        prev_lsf : array[16] base.u64,
+        avg_lsf : array[16] base.u64,
+        lsp : array[16] base.u64,
+        prev_lsp : array[16] base.u64,
+        // SID and speech history. LSF vectors occupy ten cells
+        // in each 16-cell row of the circular eight-frame window.
+        noise_lsf : array[128] base.u64,
+        noise_delta : array[128] base.u64,
+        noise_energy : array[8] base.u64,
+        noise_pos : base.u64,
+        noise_seed : base.u64,
+        noise_gain : base.u64,
+        noise_adjust : base.u64,
+        noise_mean : base.u64,
+        noise_inv : base.u64,
+        noise_prev : base.u64,
+        noise_old : array[16] base.u64,
+        noise_new : array[16] base.u64,
+        elapsed : base.u64,
+        hangover : base.u64,
+        since_sid : base.u64,
+        silent : base.bool,
+        muted : base.bool,
+        have_sid : base.bool,
+        a : array[16] base.u64,
+        lag : base.u64,
+        old_lag : base.u64,
+        pitch : base.u64,
+        fixed : base.u64,
+        sharp : base.u64,
+        history : array[4] base.u64,
+        exc : array[256] base.u64,
+        code : array[64] base.u64,
+        exc_ltp : array[64] base.u64,
+        mixed : array[64] base.u64,
+        gain_mem : array[8] base.u64,
+        hang : base.u64,
+        stable : base.u64,
+        pitch_mem : array[8] base.u64,
+        dispersion : base.u64,
+        onset : base.u64,
+        last_fixed : base.u64,
+        speech : array[64] base.u64,
+        filtered : array[64] base.u64,
+        tilt_mem : base.u64,
+        agc : base.u64,
+        x1 : base.u64,
+        x2 : base.u64,
+        y1 : base.u64,
+        y2 : base.u64,
+        pcm : array[256] base.u64,
+)
+
+pri func decoder.get(i: base.u64, n: base.u64) base.u64 {
+    var k : base.u64
+    var v : base.u64
+    while k < args.n {
+        v = (v ~mod<< 1) | this.bits[(args.i ~mod+ k) & 255]
+        k ~mod+= 1
+    }
+    return v
+}
+
+pri func decoder.size(tag: base.u8) base.u64 {
+    if (args.tag & 0x7C) == 68 {
+        return 6
+    }
+    if (args.tag & 0x78) == 120 {
+        return 1
+    }
+    if (args.tag & 0x44) <> 4 {
+        return 0
+    }
+    return ((MODE[(args.tag >> 3) & 7] & 65535) ~mod+ 15) >> 3
+}
+
+// Single-channel frame. Do not attempt to conceal missing speech.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var v : base.u64
+    var offset : base.u64
+    var sf : base.u64
+    var p : base.u64
+    var width : base.u64
+    var n : base.u64
+    var home : base.u64
+    var first : base.u64
+    var energy : base.u64
+    var count : base.u32
+    var buffer : slice base.u8
+    if (args.src.length() == 0) or (args.dst.length() < 320) {
+        return 0
+    }
+    if args.src.length() <> this.size(tag: args.src[0]) {
+        return 0
+    }
+    if (args.src[0] & 64) <> 0 {
+        if not this.ready {
+            this.init_noise!()
+            this.agc = 4096
+            this.mode = 0
+            this.ready = true
+        }
+        if args.src.length() == 6 {
+            i = 0
+            while i < 39 {
+                v = (i >> 3) ~mod+ 1
+                if v >= args.src.length() {
+                    return 0
+                }
+                this.bits[i & 255] = ((args.src[v] as base.u64) >> ((7 ~mod- (i & 7)) & 7)) & 1
+                i ~mod+= 1
+            }
+            this.mode = (this.get(i: 36, n: 1) ~mod+ (2 ~mod* this.get(i: 37, n: 1))) ~mod+ (4 ~mod* this.get(i: 38, n: 1))
+            this.comfort!(kind: 1 ~mod+ this.get(i: 35, n: 1))
+        } else if this.silent {
+            this.comfort!(kind: 0)
+        } else {
+            return 0
+        }
+        count = this.deliver!(dst: args.dst)
+        return count
+    }
+    this.mode = ((args.src[0] as base.u64) >> 3) & 7
+    n = MODE[this.mode & 7] & 65535
+    first = (MODE[this.mode & 7] >> 16) & 65535
+    while i < n {
+        offset = OFFSET[((this.mode ~mod* 256) ~mod+ i) & 2047] as base.u64
+        v = (offset >> 3) ~mod+ 1
+        if v >= args.src.length() {
+            return 0
+        }
+        this.bits[i & 255] = ((args.src[v] as base.u64) >> ((7 ~mod- (offset & 7)) & 7)) & 1
+        if home == i {
+            v = HOME[((this.mode ~mod* 4) ~mod+ (i >> 6)) & 31]
+            if ((v >> ((63 ~mod- i) & 63)) & 1) == this.bits[i & 255] {
+                home ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    // TS 26.090 section 8 and TS 26.073 Tables 9a-h. The first
+    // homing frame resets the decoder. Additional ones yield EHF.
+    if not this.ready {
+        if home >= first {
+            buffer = args.dst
+            i = 0
+            while (i < 160) and (buffer.length() >= 2) {
+                buffer[.. 2].poke_u16le!(a: 8)
+                buffer = buffer[2 ..]
+                i ~mod+= 1
+            }
+            return 160
+        }
+        this.init_noise!()
+        this.agc = 4096
+        this.lag = 40
+        i = 0
+        while i < 10 {
+            this.prev_lsf[i & 15] = INITIAL[i & 15] >> 48
+            this.avg_lsf[i & 15] = INITIAL[i & 15] >> 48
+            this.prev_lsp[i & 15] = this.extend(v: INITIAL[i & 15] >> 32)
+            i ~mod+= 1
+        }
+        i = 0
+        while i < 4 {
+            this.history[i & 3] = 0xFFFFFFFFFFFFC800
+            this.hist_log[i & 3] = 0xFFFFFFFFFFFFF6B3
+            i ~mod+= 1
+        }
+        this.ready = true
+    }
+    if home == n {
+        this.ready = false
+    }
+    this.silent = false
+    if this.mode == 7 {
+        this.pairs!()
+    } else {
+        this.frequencies!()
+    }
+    p = (MODE[this.mode & 7] >> 32) & 65535
+    while sf < 4 {
+        this.predictor!(sf: sf)
+        this.old_lag = this.lag
+        if (sf == 0) or ((sf == 2) and (this.mode >= 2)) {
+            width = 8
+            if this.mode == 7 {
+                width = 9
+            }
+            this.adaptive!(index: this.get(i: p, n: width), relative: false)
+        } else {
+            width = MODE[this.mode & 7] >> 48
+            this.adaptive!(index: this.get(i: p, n: width), relative: true)
+        }
+        p ~mod+= width
+        p = this.innovation!(p: p, sf: sf)
+        p = this.gains!(p: p, sf: sf)
+        this.excite!(sf: sf)
+        this.synthesize!()
+        i = 10
+        while i < 50 {
+            v = this.speech[i & 63]
+            energy = this.clip32(v: energy ~mod+ ((v ~mod* v) ~mod* 2))
+            i ~mod+= 1
+        }
+        this.formants!()
+        this.finish!(sf: sf)
+        sf ~mod+= 1
+    }
+    this.remember!(energy: (this.logarithm(v: energy) >> 5) ~mod- 8521)
+    count = this.deliver!(dst: args.dst)
+    return count
+}
+
+pri func decoder.deliver!(dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var v : base.u64
+    var buffer : slice base.u8
+    while i < 10 {
+        v = this.lsf[i & 15]
+        this.prev_lsf[i & 15] = v
+        this.prev_lsp[i & 15] = this.lsp[i & 15]
+        this.avg_lsf[i & 15] ~mod+= this.nearest(v: (v ~mod- this.avg_lsf[i & 15]) ~mod* 5243, n: 15)
+        i ~mod+= 1
+    }
+    buffer = args.dst
+    i = 0
+    while (i < 160) and (buffer.length() >= 2) {
+        buffer[.. 2].poke_u16le!(a: (this.pcm[i & 255] & 65535) as base.u16)
+        buffer = buffer[2 ..]
+        i ~mod+= 1
+    }
+    if not this.ready {
+        this.sharp = 0
+        this.last_fixed = 0
+        this.hang = 0
+        this.stable = 0
+        this.dispersion = 0
+        this.onset = 0
+        this.tilt_mem = 0
+        this.x1 = 0
+        this.x2 = 0
+        this.y1 = 0
+        this.y2 = 0
+        i = 0
+        while i < 160 {
+            this.exc[i & 255] = 0
+            this.pitch_mem[i & 7] = 0
+            this.gain_mem[i & 7] = 0
+            this.residual[i & 15] = 0
+            this.speech[i & 63] = 0
+            this.filtered[i & 63] = 0
+            i ~mod+= 1
+        }
+    }
+    return 160
+}
+
+// Validate a whole ISO BMFF 'samr' sample before mutating prediction
+// state. Empty output asks for the frame count only.
+pub func decoder.packet!(src: roslice base.u8, dst: slice base.u8, limit: base.u32) base.u32 {
+    var s : roslice base.u8
+    var d : slice base.u8
+    var n : base.u32
+    var size : base.u64
+    var count : base.u32
+    var quiet : base.bool
+    if (args.limit == 0) or (args.limit > 15) {
+        return 0
+    }
+    s = args.src
+    quiet = this.silent or (not this.ready)
+    while s.length() > 0 {
+        size = this.size(tag: s[0])
+        if (count >= args.limit) or (size == 0) {
+            return 0
+        }
+        if (size == 1) and (not quiet) and (args.dst.length() > 0) {
+            return 0
+        }
+        quiet = size <= 6
+        if size > s.length() {
+            return 0
+        }
+        s = s[size ..]
+        count ~mod+= 1
+    }
+    if args.dst.length() == 0 {
+        return count ~mod* 160
+    }
+    if args.dst.length() < ((count as base.u64) ~mod* 320) {
+        return 0
+    }
+    s = args.src
+    d = args.dst
+    while (s.length() > 0) and (d.length() >= 320) {
+        size = this.size(tag: s[0])
+        if size > s.length() {
+            return 0
+        }
+        n = this.decode!(src: s[.. size], dst: d[.. 320])
+        if n <> 160 {
+            return 0
+        }
+        s = s[size ..]
+        d = d[320 ..]
+    }
+    return count ~mod* 160
+}

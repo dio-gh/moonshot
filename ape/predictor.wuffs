@@ -1,0 +1,209 @@
+// Inverse prediction for Monkey's Audio 3.98 and 3.99.
+// All signed arithmetic is expressed in two's complement words.
+
+pri struct math?()
+
+pri func math.asr(v: base.u32, n: base.u32[..= 31]) base.u32 {
+    return ((args.v ^ 0x8000_0000) >> args.n) ~mod- ((0x8000_0000 as base.u32) >> args.n)
+}
+
+pri func math.sign(v: base.u32) base.u32 {
+    if args.v == 0 {
+        return 0
+    }
+    return 1 ~mod- ((args.v >> 31) << 1)
+}
+
+// The two histories are sliding windows. Mirror each write to make
+// the dot product contiguous even when the window wraps.
+pri struct adaptive?(
+    length : base.u32[..= 1280],
+    phase : base.u32[..= 1279],
+    shift : base.u32[..= 15],
+    util : base.utility,
+    average : base.u32,
+) + (
+    op : math,
+    history : array[2560] base.u16,
+    update : array[2560] base.u16,
+    weights : array[1280] base.u16,
+)
+
+pri func adaptive.clear!(order: base.u32[..= 1280], shift: base.u32[..= 15]) {
+    var i : base.u32
+    this.phase = 0
+    this.average = 0
+    this.length = args.order
+    this.shift = args.shift
+    while (i < args.order) and (i < 1280) {
+        this.history[i] = 0
+        this.update[i] = 0
+        this.weights[i] = 0
+        i += 1
+    }
+}
+
+pri func adaptive.halve!(age: base.u32[..= 8]) {
+    var i : base.u32[..= 1279]
+    var step : base.u16
+    var prev : base.u32
+
+    prev = (this.phase + this.length) ~sat- args.age
+    i = prev.min(no_more_than: 1279)
+    if this.phase >= args.age {
+        i = this.phase ~sat- args.age
+    }
+    step = this.update[i]
+    step = (step >> 1) | (step & 0x8000)
+    this.update[i] = step
+    this.update[i + this.length] = step
+}
+
+pri func adaptive.restore!(v: base.u32) base.u32 {
+    var i : base.u32
+    var dot : base.u32
+    var p : base.u32[..= 1279]
+    var x : base.u32
+    var w : base.u32
+    var direction : base.u16
+    var out : base.u32
+    var abs : base.u32
+    var step : base.u32
+    var clip : base.u16
+
+    p = this.phase
+    direction = (this.op.sign(v: args.v) & 0xFFFF) as base.u16
+    while (i < this.length) and (i < 1280) {
+        x = this.util.sign_extend_convert_u16_u32(a: this.history[p + i])
+        w = this.util.sign_extend_convert_u16_u32(a: this.weights[i])
+        dot ~mod+= x ~mod* w
+        this.weights[i] ~mod+= direction ~mod* this.update[p + i]
+        i += 1
+    }
+    dot ~mod+= ((1 as base.u32) << this.shift) >> 1
+    out = args.v ~mod+ this.op.asr(v: dot, n: this.shift)
+
+    // Adapt in one of three bands of the smoothed absolute magnitude.
+    abs = out ~mod* this.op.sign(v: out)
+    step = 8
+    if abs > (this.average ~mod* 3) {
+        step = 32
+    } else if abs > ((this.average ~mod* 4) / 3) {
+        step = 16
+    }
+    if abs >= this.average {
+        this.average ~mod+= (abs ~sat- this.average) >> 4
+    } else {
+        this.average ~mod-= (this.average ~sat- abs) >> 4
+    }
+    this.halve!(age: 1)
+    this.halve!(age: 2)
+    this.halve!(age: 8)
+    this.update[p] = ((step ~mod* this.op.sign(v: out)) & 0xFFFF) as base.u16
+    this.update[p + this.length] = this.update[p]
+    clip = (out & 0xFFFF) as base.u16
+    if abs > 32767 {
+        clip = (32767 + (out >> 31)) as base.u16
+    }
+    this.history[p] = clip
+    this.history[p + this.length] = clip
+    if (p + 1) >= this.length {
+        this.phase = 0
+    } else {
+        i = p + 1
+        this.phase = i.min(no_more_than: 1279)
+    }
+    return out
+}
+
+pri struct predictor?(
+    stages : base.u32,
+    last : base.u32,
+    other : base.u32,
+) + (
+    op : math,
+    first : adaptive,
+    second : adaptive,
+    third : adaptive,
+    weight : array[9] base.u32,
+    tap : array[9] base.u32,
+)
+
+pri func predictor.clear!(level: base.u32) {
+    var i : base.u32
+
+    this.last = 0
+    this.other = 0
+    while i < 9 {
+        this.weight[i] = 0
+        this.tap[i] = 0
+        i += 1
+    }
+    this.weight[0] = 360
+    this.weight[1] = 317
+    this.weight[2] = (0 as base.u32) ~mod- 109
+    this.weight[3] = 98
+    this.stages = 0
+    if args.level == 2000 {
+        this.stages = 1
+        this.first.clear!(order: 16, shift: 11)
+    } else if args.level == 3000 {
+        this.stages = 1
+        this.first.clear!(order: 64, shift: 11)
+    } else if args.level == 4000 {
+        this.stages = 2
+        this.first.clear!(order: 32, shift: 10)
+        this.second.clear!(order: 256, shift: 13)
+    } else if args.level == 5000 {
+        this.stages = 3
+        this.first.clear!(order: 16, shift: 11)
+        this.second.clear!(order: 256, shift: 13)
+        this.third.clear!(order: 1280, shift: 15)
+    }
+}
+
+pri func predictor.sample!(v: base.u32, other: base.u32) base.u32 {
+    var x : base.u32
+    var delta : base.u32
+    var cross : base.u32
+    var a : base.u32
+    var b : base.u32
+    var i : base.u32
+
+    x = args.v
+    if this.stages >= 1 {
+        x = this.first.restore!(v: x)
+        if this.stages >= 2 {
+            x = this.second.restore!(v: x)
+        }
+        if this.stages >= 3 {
+            x = this.third.restore!(v: x)
+        }
+    }
+
+    // The side channel sees the preceding mid, and the mid sees the
+    // current side. Use a first-order residual and four differences.
+    cross = args.other ~mod- this.op.asr(v: this.other ~mod* 31, n: 5)
+    this.other = args.other
+    this.tap[8] = this.tap[7]
+    this.tap[7] = this.tap[6]
+    this.tap[6] = this.tap[5]
+    this.tap[5] = cross ~mod- this.tap[4]
+    this.tap[4] = cross
+    while i < 9 {
+        if i < 4 {
+            a ~mod+= this.weight[i] ~mod* this.tap[i]
+        } else {
+            b ~mod+= this.weight[i] ~mod* this.tap[i]
+        }
+        this.weight[i] ~mod+= this.op.sign(v: this.tap[i]) ~mod* this.op.sign(v: x)
+        i += 1
+    }
+    delta = x ~mod+ this.op.asr(v: a ~mod+ this.op.asr(v: b, n: 1), n: 10)
+    this.tap[3] = this.tap[2]
+    this.tap[2] = this.tap[1]
+    this.tap[1] = delta ~mod- this.tap[0]
+    this.tap[0] = delta
+    this.last = delta ~mod+ this.op.asr(v: this.last ~mod* 31, n: 5)
+    return this.last
+}

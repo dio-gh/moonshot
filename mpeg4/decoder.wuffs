@@ -1,0 +1,187 @@
+// ISO/IEC 14496-2 rectangular, eight-bit, 4:2:0 visual objects.
+// Coordinates use the coded macroblock grid. Motion and transform values
+// are signed quantities stored in two's complement base.u32 words.
+pub status "#invalid MPEG-4 Visual header"
+pub status "#unsupported MPEG-4 Visual tool"
+pub status "#invalid MPEG-4 Visual macroblock"
+pub status "#short MPEG-4 Visual work buffer"
+
+pub struct decoder?(
+        pos : base.u32,
+        limit : base.u32,
+        bad : base.bool,
+        consumed : base.u32,
+        found : base.bool,
+        coded : base.bool,
+        inline_vol : base.bool,
+        width : base.u32,
+        height : base.u32,
+        display_width : base.u32,
+        signal : base.u32,
+        cols : base.u32,
+        rows : base.u32,
+        low_delay : base.bool,
+        interlaced : base.bool,
+        qpel : base.bool,
+        matrix_quant : base.bool,
+        resync : base.bool,
+        partitioned : base.bool,
+        dc_pos : base.u32,
+        time_bits : base.u32,
+        time_res : base.u32,
+        last_time : base.u32,
+        prev_time : base.u32,
+        anchor_delta : base.u32,
+        b_delta : base.u32,
+        kind : base.u32,
+        rounding : base.bool,
+        alternate : base.bool,
+        scale : base.u32,
+        threshold : base.u32,
+        fwd : base.u32,
+        bwd : base.u32,
+        packet_start : base.u32,
+        mb : base.u32,
+        field_dct : base.bool,
+        top_first : base.bool,
+        field_motion : base.bool,
+        field_select : base.u32,
+        xvid : base.u32,
+        packed : base.bool,
+        gmc_layer : base.bool,
+        gmc_picture : base.bool,
+        warp_count : base.u32,
+        warp_accuracy : base.u32,
+        rv_version : base.u32,
+        rv_res_bits : base.u32,
+        rv_tr : base.u32,
+) + (
+        tables : vlc,
+        pixels : dsp,
+        matrix : array[128] base.u8,
+        coeff : array[64] base.u32,
+        // Per axis, an offset and two gradients in 1/131072 luma units.
+        warp : array[6] base.u64,
+        // Per block DC, top edge, left edge and quantizer for two MB rows.
+        edge : array[98304] base.u32,
+        // Four vectors per reference. B-VOP predictors restart every row.
+        vectors : array[16] base.u32,
+        b_pred : array[8] base.u32,
+)
+
+pub func decoder.get_width() base.u32 {
+    return this.width
+}
+
+pub func decoder.get_height() base.u32 {
+    return this.height
+}
+
+pub func decoder.render_width() base.u32 {
+    return this.display_width
+}
+
+pub func decoder.color_signal() base.u32 {
+    return this.signal
+}
+
+pub func decoder.get_consumed() base.u32 {
+    return this.consumed
+}
+
+pub func decoder.flags() base.u32 {
+    var v : base.u32
+    if this.found {
+        v |= 1
+    }
+    if this.inline_vol {
+        v |= 2
+    }
+    if this.coded {
+        v |= 4
+    }
+    if not this.low_delay {
+        v |= 8
+    }
+    if this.packed {
+        v |= 16
+    }
+    return v | (this.kind ~mod<< 8)
+}
+
+// Look ahead at up to 25 bits. Zero extension at the boundary is only
+// used for selecting a prefix. skip checks the length of the chosen code.
+pri func decoder.peek(src: slice base.u8) base.u32 {
+    var p : base.u64
+    var s : roslice base.u8
+    var bits : base.u32
+    p = (this.pos >> 3) as base.u64
+    if p >= args.src.length() {
+        return 0
+    }
+    s = args.src[p ..]
+    if s.length() >= 4 {
+        bits = s.peek_u32be()
+    } else if s.length() == 3 {
+        bits = ((s.peek_u16be() as base.u32) << 16) | ((s[2] as base.u32) << 8)
+    } else if s.length() == 2 {
+        bits = (s.peek_u16be() as base.u32) << 16
+    } else if s.length() == 1 {
+        bits = (s[0] as base.u32) << 24
+    }
+    return bits ~mod<< (this.pos & 7)
+}
+
+pri func decoder.skip!(n: base.u32) {
+    this.pos ~sat+= args.n
+    if this.pos > this.limit {
+        this.bad = true
+    }
+}
+
+pri func decoder.read!(src: slice base.u8, n: base.u32) base.u32 {
+    var bits : base.u32
+    bits = this.peek(src: args.src)
+    this.skip!(n: args.n)
+    return bits >> ((32 ~sat- args.n) & 31)
+}
+
+pri func decoder.bit!(src: slice base.u8) base.bool {
+    var b : base.u32
+    b = this.read!(src: args.src, n: 1)
+    return b <> 0
+}
+
+pri func decoder.marker!(src: slice base.u8) {
+    var b : base.bool
+    b = this.bit!(src: args.src)
+    if not b {
+        this.bad = true
+    }
+}
+
+pri func decoder.width_for(maximum: base.u32) base.u32 {
+    var n : base.u32
+    var hi : base.u32
+    n = 1
+    hi = args.maximum
+    while hi > 1 {
+        hi >>= 1
+        n ~sat+= 1
+    }
+    return n
+}
+
+pri func decoder.abs(x: base.u32) base.u32 {
+    if args.x >= 0x80000000 {
+        return 0 ~mod- args.x
+    }
+    return args.x
+}
+
+pri func decoder.clip12(x: base.u32) base.u32 {
+    if args.x >= 0x80000000 {
+        return args.x.max(no_less_than: 0xFFFFF800)
+    }
+    return args.x.min(no_more_than: 2047)
+}

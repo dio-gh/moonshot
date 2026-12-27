@@ -766,7 +766,7 @@ static inline const char* aac_pcm_output_for_speakers(struct aac_pcm_output* out
   out->bytes = (uint8_t*)(out->mixed + stereo);
   out->staging = out->bytes + frame * 2;
   if (!wuffs_aac__resampler_has_bank(rate)) {
-    if (!rate || rate > 0xFFFFF || out->groups != 1) return "Unsupported resampling format.";
+    if (!rate || rate > 0x200000 || out->groups != 1) return "Unsupported resampling format.";
     // The filter rows are written on demand. A short segment should not
     // have to clear the entire cache at every format change.
     size_t size = sizeof__wuffs_aac__fractional_resampler();
@@ -887,8 +887,8 @@ static inline enum audio_decode_result aac_pcm_resample(struct aac_pcm_output* o
                                                         const char** detail) {
   unsigned channels = out->channels;
   // The longest fractional filters need more history. Each call carries at
-  // most 1024 frames, so a single split fits the same 2048-frame ring.
-  if (out->fractional && frames > 512 && frames != SIZE_MAX) {
+  // most 1024 audio frames or 1442 silent frames of restart history.
+  while (out->fractional && frames > 512 && frames != SIZE_MAX) {
     enum audio_decode_result step = aac_pcm_resample(out, pcm, 512, emit, context, detail);
     if (step != AUDIO_DECODE_COMPLETE) return step;
     if (pcm) pcm += 512 * channels;

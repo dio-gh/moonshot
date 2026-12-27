@@ -1,0 +1,421 @@
+// SMPTE 421M §§6 and 7. Advanced Profile, progressive pictures.
+// Header syntax and emulation prevention stay in the decoder. The packet
+// host supplies storage for one unescaped frame payload.
+
+pub func decoder.adv_config!(extra: roslice base.u8) base.u32 {
+    var empty : slice base.u8
+    var result : base.u32
+    this.adv_max = 0
+    this.adv_seq = 0
+    this.adv_hrd = 0
+    this.adv_pan = false
+    this.profile = 12
+    this.pixels.main = false
+    result = this.adv_units!(src: args.extra, dst: empty, config: true)
+    return result
+}
+
+pub func decoder.unescape!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var length : base.u32
+    length = this.adv_units!(src: args.src, dst: args.dst, config: false)
+    return length
+}
+
+// Annex E. Locate unit boundaries before removing the prevention bytes.
+pri func decoder.adv_start(src: roslice base.u8, at: base.u64) base.u64 {
+    var i    : base.u64
+    var word : base.u32
+    i = args.at
+    word = 0xFFFF_FFFF
+    while i < args.src.length() {
+        word = (word ~mod<< 8) | (args.src[i] as base.u32)
+        if (word & 0xFF_FFFF) == 1 {
+            return i ~sat- 2
+        }
+        i ~mod+= 1
+    }
+    return args.src.length()
+}
+
+pri func decoder.adv_copy!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var i     : base.u64
+    var out   : base.u64
+    var c     : base.u8
+    var zeros : base.u32
+    while i < args.src.length() {
+        c = args.src[i]
+        i ~mod+= 1
+        if (zeros >= 2) and (c == 3) {
+            if i >= args.src.length() {
+                return 0
+            }
+            if args.src[i] > 3 {
+                return 0
+            }
+            zeros = 0
+            continue
+        }
+        if out >= args.dst.length() {
+            return 0
+        }
+        args.dst[out] = c
+        out ~mod+= 1
+        if c == 0 {
+            zeros ~mod+= 1
+        } else {
+            zeros = 0
+        }
+    }
+    return (out & 0x1FFF_FFFF) as base.u32
+}
+
+pri func decoder.adv_units!(src: roslice base.u8, dst: slice base.u8, config: base.bool) base.u32 {
+    var header : array[256] base.u8
+    var pos    : base.u64
+    var next   : base.u64
+    var code   : base.u8
+    var n      : base.u32
+    var frame  : base.u32
+    var seq    : base.bool
+    var entry  : base.bool
+    var data   : roslice base.u8
+
+    this.bad = false
+    if args.src.length() > 0x1FFF_FFFF {
+        return 0
+    }
+    pos = this.adv_start(src: args.src, at: 0)
+    if (pos == args.src.length()) and (not args.config) {
+        // Some packetized formats omit the frame start code.
+        n = this.adv_copy!(src: args.src, dst: args.dst)
+        return n
+    }
+    // A packetized picture can omit 00 00 01 0D but still carry
+    // the end-of-sequence unit after the last picture payload.
+    if (not args.config) and (pos > 0) and (pos < args.src.length()) {
+        data = args.src[pos ..]
+        if data.length() >= 4 {
+            if data.peek_u32be() == 0x10A {
+                frame = this.adv_copy!(src: args.src[.. pos], dst: args.dst)
+            }
+        }
+    }
+    while pos < args.src.length() {
+        pos ~sat+= 3
+        if pos >= args.src.length() {
+            return 0
+        }
+        code = args.src[pos]
+        pos ~sat+= 1
+        next = this.adv_start(src: args.src, at: pos)
+        if (pos > next) or (next > args.src.length()) {
+            return 0
+        }
+        data = args.src[pos .. next]
+        if (code == 0x0F) or (code == 0x0E) {
+            if frame <> 0 {
+                return 0
+            }
+            n = this.adv_copy!(src: data, dst: header[..])
+            if (n == 0) or (n > 256) {
+                return 0
+            }
+            this.bitpos = 0
+            if code == 0x0F {
+                this.adv_sequence!(src: header[.. n])
+                seq = true
+                entry = false
+            } else {
+                this.adv_entry!(src: header[.. n])
+                entry = true
+            }
+            if this.bad {
+                return 0
+            }
+        } else if code == 0x0D {
+            if (frame <> 0) or args.config {
+                return 0
+            }
+            frame = this.adv_copy!(src: data, dst: args.dst)
+            if frame == 0 {
+                return 0
+            }
+        } else if (code <> 0x0A) and ((code < 0x1B) or (code > 0x1F)) {
+            // Separate fields and independently coded slices require a
+            // different macroblock traversal.
+            return 0
+        }
+        pos = next
+    }
+    if seq and (not entry) {
+        return 0
+    }
+    if args.config and seq and entry {
+        return 1
+    }
+    return frame
+}
+
+// Tables 3 and 13. Keep the maximum coded dimensions in their 12-bit
+// representations until the entry point selects a coded size.
+pri func decoder.adv_sequence!(src: roslice base.u8) {
+    var h : base.u32
+    var f : base.u32
+    var b : base.u32
+    var i : base.u32
+    h = this.bits!(src: args.src, n: 16)
+    if ((h & 0xC600) <> 0xC200) or (((h >> 11) & 7) > 4) {
+        this.bad = true
+        return nothing
+    }
+    this.adv_max = this.bits!(src: args.src, n: 24)
+    f = this.bits!(src: args.src, n: 6)
+    this.adv_seq = ((h & 1) << 6) | f
+    b = this.bit!(src: args.src)
+    if b <> 0 {
+        this.bits!(src: args.src, n: 14)
+        this.bits!(src: args.src, n: 14)
+        b = this.bit!(src: args.src)
+        if b <> 0 {
+            b = this.bits!(src: args.src, n: 4)
+            if b == 15 {
+                this.bits!(src: args.src, n: 16)
+            }
+        }
+        b = this.bit!(src: args.src)
+        if b <> 0 {
+            b = this.bit!(src: args.src)
+            if b == 0 {
+                this.bits!(src: args.src, n: 12)
+            } else {
+                this.bits!(src: args.src, n: 16)
+            }
+        }
+        b = this.bit!(src: args.src)
+        if b <> 0 {
+            this.bits!(src: args.src, n: 24)
+        }
+    }
+    this.adv_hrd = 0
+    b = this.bit!(src: args.src)
+    if b <> 0 {
+        b = this.bits!(src: args.src, n: 5)
+        this.adv_hrd = b & 31
+        this.bits!(src: args.src, n: 8)
+        while i < this.adv_hrd {
+            this.bits!(src: args.src, n: 16)
+            this.bits!(src: args.src, n: 16)
+            i ~mod+= 1
+        }
+    }
+}
+
+// Table 14. Translate the coding tools into the same flag positions used
+// by the common macroblock and transform code in Simple and Main.
+pri func decoder.adv_entry!(src: roslice base.u8) {
+    var f    : base.u32
+    var dims : base.u32
+    var b    : base.u32
+    var i    : base.u32
+
+    f = this.bits!(src: args.src, n: 13)
+    this.adv_pan = (f & 0x400) <> 0
+    this.loopfilter = (f & 0x100) <> 0
+    this.overlap = (f & 4) <> 0
+    this.flags = ((f & 0x100) << 11) | ((f & 0xF8) << 8) | ((f & 4) << 7) | ((f & 3) << 2)
+    while i < this.adv_hrd {
+        this.bits!(src: args.src, n: 8)
+        i ~mod+= 1
+    }
+    dims = this.adv_max
+    b = this.bit!(src: args.src)
+    if b <> 0 {
+        dims = this.bits!(src: args.src, n: 24)
+    }
+    if ((dims >> 12) > (this.adv_max >> 12)) or ((dims & 4095) > (this.adv_max & 4095)) or
+            (((((dims >> 12) & 4095) + 1) * 2) <> this.width) or
+            ((((dims & 4095) + 1) * 2) <> this.height) {
+        this.bad = true
+        return nothing
+    }
+    if (f & 0x40) <> 0 {
+        this.bit!(src: args.src)
+    }
+    // Range mapping changes output samples after reference storage.
+    b = this.bits!(src: args.src, n: 2)
+    if b <> 0 {
+        this.bad = true
+    }
+}
+
+// Tables 18, 20, 22 and 35. Packet inspection stops at the quantizer.
+pri func decoder.adv_inspect!(src: roslice base.u8) base.u32 {
+    var f       : base.u32
+    var t       : base.u32
+    var b       : base.u32
+    var repeat  : base.u32
+    var windows : base.u32
+    var result  : base.u32
+    this.bitpos = 0
+    this.bad = false
+    this.repeat = false
+    f = this.adv_seq
+    if (f & 16) <> 0 {
+        b = this.bit!(src: args.src)
+        if b <> 0 {
+            return 0
+        }
+    }
+    result = 24
+    t = this.ones!(src: args.src, limit: 4)
+    if t == 0 {
+        this.ptype = 1
+    } else if t == 1 {
+        this.ptype = 2
+        result |= 2
+    } else if t == 2 {
+        this.ptype = 0
+        result |= 1
+    } else if t == 3 {
+        this.ptype = 3
+        result |= 2
+    } else {
+        if this.bad {
+            return 0
+        }
+        this.ptype = 1
+        this.repeat = true
+        return result
+    }
+    if (f & 8) <> 0 {
+        this.bits!(src: args.src, n: 8)
+    }
+    if (f & 32) <> 0 {
+        repeat = this.bits!(src: args.src, n: 2)
+    }
+    if this.adv_pan {
+        b = this.bit!(src: args.src)
+        if b <> 0 {
+            windows = 1 + (repeat & 3)
+            if (f & 17) == 16 {
+                windows = 2 + (repeat & 1)
+            }
+            while windows > 0 {
+                this.bits!(src: args.src, n: 18)
+                this.bits!(src: args.src, n: 18)
+                this.bits!(src: args.src, n: 14)
+                this.bits!(src: args.src, n: 14)
+                windows -= 1
+            }
+        }
+    }
+    b = this.bit!(src: args.src)
+    this.round_down = b <> 0
+    if (f & 16) <> 0 {
+        this.bit!(src: args.src)
+    }
+    if (f & 4) <> 0 {
+        this.bit!(src: args.src)
+    }
+    if this.ptype == 2 {
+        b = this.bits!(src: args.src, n: 3)
+        if b == 7 {
+            b = this.bits!(src: args.src, n: 4)
+            b = 7 + (b & 15)
+        }
+        if b >= 21 {
+            return 0
+        }
+        this.fraction = FRACTIONS[b] as base.u32
+    }
+    if this.bad {
+        return 0
+    }
+    return result
+}
+
+pri func decoder.adv_header!(src: roslice base.u8) {
+    var q    : base.u32
+    var mode : base.u32
+    var v    : base.u32
+    var ac   : base.u32
+    var image : base.bool
+
+    this.escape_level = 0
+    this.dqmask = 0
+    // B pictures can refer back to the last intensity-compensated
+    // anchor. Only a new anchor supersedes that mapping.
+    if this.ptype <> 2 {
+        this.intensity = false
+        this.pixels.remap = false
+    }
+    this.adv_over = 0
+    image = (this.ptype == 0) or (this.ptype == 3)
+    q = this.bits!(src: args.src, n: 5)
+    if q == 0 {
+        this.bad = true
+        return nothing
+    }
+    this.pqindex = q & 31
+    this.half = 0
+    if q <= 8 {
+        this.half = this.bit!(src: args.src)
+    }
+    mode = (this.flags >> 2) & 3
+    if mode == 0 {
+        this.uniform = q <= 8
+        if q >= 29 {
+            q = (q ~mod* 2) ~mod- 31
+        } else if q > 8 {
+            q -= 3
+        }
+    } else if mode == 1 {
+        v = this.bit!(src: args.src)
+        this.uniform = v <> 0
+    } else {
+        this.uniform = mode == 3
+    }
+    this.quant = q & 31
+    this.tt_set = 0
+    if q >= 13 {
+        this.tt_set = 2
+    } else if q >= 5 {
+        this.tt_set = 1
+    }
+    if (this.adv_seq & 64) <> 0 {
+        this.bits!(src: args.src, n: 2)
+    }
+    this.mv_range = 0
+    if image {
+        this.bitplane!(src: args.src, id: 0)
+        if this.overlap {
+            this.adv_over = 1
+            if q <= 8 {
+                v = this.ones!(src: args.src, limit: 2)
+                if v <= 2 {
+                    this.adv_over = v
+                }
+                if v == 2 {
+                    this.bitplane!(src: args.src, id: 1)
+                }
+            }
+        }
+    } else {
+        if (this.flags & 0x4000) <> 0 {
+            v = this.ones!(src: args.src, limit: 3)
+            this.mv_range = v & 3
+        }
+        this.inter_header!(src: args.src)
+    }
+    ac = this.ones!(src: args.src, limit: 2)
+    this.ac_uv = this.coding_set(index: ac) + 7
+    if image {
+        ac = this.ones!(src: args.src, limit: 2)
+    }
+    this.ac_y = this.coding_set(index: ac)
+    v = this.bit!(src: args.src)
+    this.dc_table = 173 + ((v & 1) * 2)
+    if image and ((this.flags & 0x3000) <> 0) {
+        this.vop_quant!(src: args.src)
+    }
+}

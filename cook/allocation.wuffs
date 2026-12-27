@@ -1,0 +1,122 @@
+// Bit allocation, ITU-T G.722.1 (2005) section 3.4. The number
+// of candidate allocations here is 32 and a region spans twenty
+// coefficients. Categories 0 through 7 go from finest to coarsest.
+pri const COST : roarray[8] base.u64 = [
+        52, 47, 43, 37, 29, 22, 16, 0,
+]
+
+pri func decoder.category(i: base.u64, offset: base.u64) base.u64 {
+    var p : base.u64
+    p = this.power[args.i & 63]
+    if p >= args.offset {
+        return 0
+    }
+    p = (args.offset ~mod- p) >> 1
+    return p.min(no_more_than: 7)
+}
+
+pri func decoder.allocate!(bits: base.u64, selector: base.u64) {
+    var budget : base.u64
+    var offset : base.u64
+    var step : base.u64
+    var cost : base.u64
+    var trial : base.u64
+    var i : base.u64
+    var high : base.u64
+    var low : base.u64
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var score : base.u64
+    var best : base.u64
+    var j : base.u64
+    var size : base.u64
+    var k : base.u64
+    var finer : base.bool
+    budget = args.bits
+    if budget > this.length {
+        budget = this.length ~mod+ (((budget ~mod- this.length) ~mod* 5) >> 3)
+    }
+
+    // Search for a common offset on the same biased scale as
+    // the powers. Keep 32 bits of slack for variable code lengths.
+    offset = 32
+    step = 32
+    while step > 0 {
+        trial = offset ~mod+ step
+        cost = 0
+        i = 0
+        while i < this.bands {
+            cost ~mod+= COST[this.category(i: i, offset: trial) & 7]
+            i ~mod+= 1
+        }
+        if (cost ~mod+ 32) >= budget {
+            offset = trial
+        }
+        step = step >> 1
+    }
+    i = 0
+    while i < this.bands {
+        c = this.category(i: i, offset: offset)
+        this.fine[i & 63] = c
+        this.coarse[i & 63] = c
+        high ~mod+= COST[c & 7]
+        i ~mod+= 1
+    }
+    low = high
+
+    // Extend either end of the range one region at a time. Store
+    // the transitions in order from high to low bit count, so
+    // the selector gives the number to apply to the fine endpoint.
+    a = 32
+    b = 32
+    while (b ~mod- a) < 31 {
+        finer = (high ~mod+ low) <= (budget ~mod* 2)
+        i = 0
+        j = 64
+        best = 0
+        if not finer {
+            best = 256
+        }
+        while i < this.bands {
+            if finer {
+                c = this.fine[i & 63]
+                score = this.power[i & 63] ~mod+ (2 ~mod* c)
+                if (c > 0) and (score > best) {
+                    best = score
+                    j = i
+                }
+            } else {
+                c = this.coarse[i & 63]
+                score = this.power[i & 63] ~mod+ (2 ~mod* c)
+                if (c < 7) and (score <= best) {
+                    best = score
+                    j = i
+                }
+            }
+            i ~mod+= 1
+        }
+        if j >= 64 {
+            break
+        }
+        if finer {
+            c = this.fine[j]
+            this.fine[j] = c ~mod- 1
+            high ~mod+= COST[(c ~mod- 1) & 7] ~mod- COST[c & 7]
+            a ~mod-= 1
+            this.changes[a & 63] = j
+        } else {
+            c = this.coarse[j]
+            this.coarse[j] = c ~mod+ 1
+            low ~mod-= COST[c & 7] ~mod- COST[(c ~mod+ 1) & 7]
+            this.changes[b & 63] = j
+            b ~mod+= 1
+        }
+    }
+    size = args.selector.min(no_more_than: b ~mod- a)
+    while k < size {
+        j = this.changes[(a ~mod+ k) & 63]
+        this.fine[j & 63] ~mod+= 1
+        k ~mod+= 1
+    }
+}

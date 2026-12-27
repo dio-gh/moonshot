@@ -41,6 +41,7 @@ enum {
   MAX_THREADS = 12,
   WINDOW_BYTES = 192 * 1024 * 1024,
   WINDOW_PICTURES = 120,
+  OPENING_PACKETS = 256,
   RANK_STRIDE = 256,
   SCAN_CHUNK = 64 * 1024,  // The scanner's largest sequential read.
 };
@@ -61,7 +62,7 @@ struct avc_description {
   unsigned length_width;
 };
 
-enum avc_container { AVC_MP4, AVC_MATROSKA, AVC_PROGRAM };
+enum avc_container { AVC_MP4, AVC_MATROSKA, AVC_PROGRAM, AVC_FLV };
 
 // Restart check verdicts for a file session (checked_restart and the Cue
 // path), keyed by restart sample (indexed) or block offset (Cues). A
@@ -133,6 +134,7 @@ struct avc_play_index {
   h264_sps_info sps;  // Common sizing and profile fields used by the index.
   size_t frame_bytes;
   enum avc_container container;
+  unsigned transport_stride;  // 0 for PS, otherwise the physical TS packet size.
   uint64_t track;       // MP4 track ID or Matroska TrackNumber.
   // The MP4 track's presentation transform, axis-aligned: a picture point
   // (p, q) is shown at (a p + c q, b p + d q) with each of a, b, c, d being
@@ -927,6 +929,47 @@ static const char* finish_packet_index(struct packet_build* b, FILE* source) {
 
 #include "avc-program.inc"
 
+#ifdef WUFFS_VIEWER_FLV
+#include "../../classic/flv.h"
+
+static const char* flv_config(uint8_t** config, size_t* length, unsigned* width,
+                              uint8_t* bytes, size_t size) {
+  if (*config) {
+    return size == *length && !memcmp(*config, bytes, size) ? NULL :
+        "FLV stream changed its AVC configuration.";
+  }
+  const char* error = visit_config(false, false, bytes, size, width, NULL, NULL);
+  if (error) return error;
+  *config = malloc(size);
+  if (!*config) return "Cannot allocate FLV AVC configuration.";
+  memcpy(*config, bytes, size);
+  *length = size;
+  return NULL;
+}
+
+static const char* flv_index_picture(void* context, bool configuration, bool key,
+    uint64_t offset, int64_t pts, uint8_t* bytes, size_t size) {
+  struct packet_build* b = context;
+  struct avc_play_index* idx = b->idx;
+  if (configuration)
+    return flv_config(&idx->config, &idx->config_size, &idx->length_width, bytes, size);
+  if (!idx->config) return "Missing FLV AVC configuration.";
+  return append_packet(b, offset, pts, (uint32_t)size, key) ? NULL : b->error;
+}
+
+static enum vp9_video_result build_flv_index(FILE* source, struct avc_play_index* idx,
+    uint32_t limit, vp9_play_continue live, void* context, const char** detail) {
+  idx->container = AVC_FLV;
+  idx->track = 1;
+  struct packet_build b = {.idx = idx, .sample_limit = limit < (1u << 22) ? limit : (1u << 22)};
+  const char* error = classic_flv_video(source, flv_index_picture, &b, live, context);
+  if (!error) error = finish_packet_index(&b, source);
+  free(b.syncs);
+  if (error) *detail = error;
+  return error ? VP9_VIDEO_ERROR : VP9_VIDEO_COMPLETE;
+}
+#endif
+
 // Block timestamps are presentation times, as FFmpeg's matroskadec reads
 // them: (Cluster Timestamp + signed Block delta) x TimestampScale. Every block
 // of the track is one picture, presented in timestamp order. The last one
@@ -990,8 +1033,12 @@ enum vp9_video_result avc_play_build_bounded_index(FILE* source, struct avc_play
   const char* error = NULL;
   enum vp9_video_result result = matroska_source(source)
       ? build_matroska_index(source, idx, matroska_limit, keep_going, context, &cancelled, &error)
-      : avc_play_program_source(source)
+      : avc_system_source(source)
       ? build_program_index(source, idx, matroska_limit, keep_going, context, &error)
+#ifdef WUFFS_VIEWER_FLV
+      : classic_flv_source(source)
+      ? build_flv_index(source, idx, matroska_limit, keep_going, context, &error)
+#endif
       : build_mp4_index(source, idx, keep_going, context, &cancelled, &error);
   if (result == VP9_VIDEO_COMPLETE && !cancelled && !same_file(source, &idx->stamp)) {
     error = "The file changed while building the AVC/HEVC index.";
@@ -1044,7 +1091,8 @@ bool avc_play_index_describe(const struct avc_play_index* idx, char* text, size_
   int n = snprintf(text, capacity, "%s %s, %ux%u, %s track %llu", idx->hevc ? "HEVC" : "H.264", profile,
                    idx->sps.width, idx->sps.height,
                    idx->container == AVC_MATROSKA ? "Matroska" :
-                   idx->container == AVC_PROGRAM ? "MPEG-PS" : "MP4",
+                   idx->container == AVC_FLV ? "FLV" :
+                   idx->transport_stride ? "MPEG-TS" : idx->container == AVC_PROGRAM ? "MPEG-PS" : "MP4",
                    (unsigned long long)idx->track);
   return n > 0 && (size_t)n < capacity;
 }
@@ -1187,6 +1235,7 @@ struct avc_run {
   // that playback from that restart cannot produce.
   uint64_t base;
   uint64_t outputs;
+  bool from_origin;
   bool by_output;
   bool shown;
   bool reordered_preroll, retry_preroll;
@@ -1495,7 +1544,11 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
     // Pictures whose decode was skipped are reported in their place later.
     uint64_t next = r->expect;
     for (int64_t ignored; r->started && next < d && skipped_at(r, next, &ignored);) ++next;
-    bool in_step = r->started ? d == next : d <= r->first;
+    // At the origin, the first visible decoder output is display 0,
+    // even during seek preroll. If its composition rank is nonzero
+    // we must make the same switch to output order as linear playback.
+    // A later random-access cut may lack earlier leading pictures.
+    bool in_step = r->started ? d == next : r->from_origin ? d == 0 : d <= r->first;
     if (!r->by_output && !r->skipped_any && !in_step &&
         (r->shown ? r->expect == r->base + r->outputs : r->base + r->outputs <= r->first)) {
       InterlockedExchange((volatile LONG*)&idx->by_output, 1);
@@ -2254,6 +2307,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
   // samples of an untrimmed movie have a display number. Counting those
   // before a distant restart need not walk the entire index on every seek.
   if (!r->checking) r->base = shown_before(idx, restart);
+  r->from_origin = !restart;
   // Only an exact, visible restart can supply a one-picture sample. All
   // early restarts, reordered timelines and recovery passes run normally.
   r->single_picture = r->single_picture && !r->by_output && r->base == r->first &&
@@ -2520,12 +2574,59 @@ static bool stream_block(void* opaque, const struct matroska_codec_packet* p) {
   return take_outputs(r) && check_after_unit(r);
 }
 
+#ifdef WUFFS_VIEWER_FLV
+// Present directly from a bounded tag reader while a seek index is built.
+static const char* flv_stream_picture(void* context, bool configuration, bool key,
+    uint64_t offset, int64_t pts, uint8_t* bytes, size_t size) {
+  (void)key;
+  (void)offset;
+  struct stream_state* s = context;
+  struct avc_run* r = s->run;
+  if (!alive(r)) return "FLV playback stopped.";
+  if (configuration) {
+    bool first = !s->config;
+    const char* error = flv_config(&s->config, &s->config_size, &s->length_width, bytes, size);
+    return error || !first ? error : configure(r, false, bytes, size);
+  }
+  if (!s->config) return "Missing FLV AVC configuration.";
+  if (s->blocks >= (1u << 22)) return "Too many FLV samples.";
+  const char* error = feed_sample(r, pts, s->blocks++, bytes, size, s->length_width);
+  if (error) return error;
+  return take_outputs(r) ? NULL : "FLV playback stopped.";
+}
+
+static enum vp9_video_result run_flv(FILE* source, unsigned threads, struct avc_run* r,
+                                     const char** detail) {
+  struct stream_state s = {.run = r};
+  if (!r->display || !open_decoder(r, threads, false)) {
+    *detail = "Cannot start FLV AVC playback.";
+    return VP9_VIDEO_ERROR;
+  }
+  const char* error = classic_flv_video(source, flv_stream_picture, &s, r->keep_going, r->context);
+  if (!error && !r->error && !r->stopped) error = finish_decoder(r);
+  close_decoder(r);
+  free(r->packed);
+  free(s.config);
+  if (r->error) error = r->error;
+  if (!error && (r->stopped || !r->started || r->expect != s.blocks)) {
+    error = "FLV stream ended before all pictures were presented.";
+  }
+  if (error) *detail = error;
+  return error ? VP9_VIDEO_ERROR : VP9_VIDEO_COMPLETE;
+}
+#endif
+
 // Begin playback before the background scan reaches the final PES.
 static const char* program_stream_picture(void* context, const struct program_picture* pic) {
   struct stream_state* s = context;
   struct avc_run* r = s->run;
   if (!alive(r)) return "Program stream playback stopped.";
   if (s->blocks >= (1u << 22)) return "Too many program stream samples.";
+  if (!s->blocks && r->info) {
+    r->info->restart_offset = pic->offset;
+    r->info->restart_kind = VIEWER_RESTART_FIRST_BLOCK;
+    r->info->proven = true;
+  }
   const char* error = feed_sample(r, pic->pts, s->blocks++, pic->bytes, pic->size, 0);
   if (error) return error;
   return take_outputs(r) ? NULL : "Program stream playback stopped.";
@@ -2550,6 +2651,97 @@ static enum vp9_video_result run_program(FILE* source, unsigned threads, struct 
   if (error) *detail = error;
   return error ? VP9_VIDEO_ERROR : VP9_VIDEO_COMPLETE;
 }
+
+// For short seeks from the true beginning of a stream, keep the last
+// picture at or before the request until its successor proves the
+// display interval. This also handles
+// reordering, variable durations and equal timestamps without guessing a
+// frame rate, GOP size or byte position. Later seeks wait for the index.
+struct opening_seek {
+  FILE* file;
+  size_t* read_budget;  // Matroska counts actual reads, not skipped bytes.
+  int64_t target;
+  uint64_t next;
+  vp9_play_display display;
+  vp9_play_continue live;
+  void (*notify)(void*, int64_t);
+  void* context;
+  struct vp9_play_frame candidate;
+  uint8_t* copy;
+  size_t capacity;
+  bool started;
+};
+
+static bool opening_live(void* opaque) {
+  struct opening_seek* s = opaque;
+  if (s->live && !s->live(s->context)) return false;
+  if (s->started) return true;
+  if (s->read_budget) return *s->read_budget != 0;
+  int64_t position = _ftelli64(s->file);
+  return position >= 0 && position <= (16 << 20);
+}
+
+static bool opening_deliver(struct opening_seek* s, struct vp9_play_frame frame) {
+  if (!s->started && s->read_budget) *s->read_budget = SIZE_MAX;
+  if (!s->started && s->notify) s->notify(s->context, frame.timestamp_ns);
+  s->started = true;
+  frame.index = s->next++;
+  return s->display(s->context, &frame);
+}
+
+static bool opening_display(void* opaque, const struct vp9_play_frame* f) {
+  struct opening_seek* s = opaque;
+  if (s->started) return opening_deliver(s, *f);
+  if (!opening_live(s) || f->index >= OPENING_PACKETS || !f->i420 || !f->bytes) return false;
+  if (f->timestamp_ns <= s->target) {
+    if ((uint64_t)s->target - (uint64_t)f->timestamp_ns > UINT64_C(5000000000)) return false;
+    if (s->capacity < f->bytes) {
+      uint8_t* p = realloc(s->copy, f->bytes);
+      if (!p) return false;
+      s->copy = p;
+      s->capacity = f->bytes;
+    }
+    memcpy(s->copy, f->i420, f->bytes);
+    s->candidate = *f;
+    s->candidate.i420 = s->copy;
+    return true;
+  }
+  if (s->copy && !opening_deliver(s, s->candidate)) return false;
+  free(s->copy);
+  s->copy = NULL;
+  return opening_deliver(s, *f);
+}
+
+static enum vp9_video_result opening_finish(struct opening_seek* s, enum vp9_video_result result,
+                                           const char** detail) {
+  if (result == VP9_VIDEO_COMPLETE && !s->started && s->copy && opening_live(s)) {
+    if (!opening_deliver(s, s->candidate)) result = VP9_VIDEO_ERROR;
+  }
+  free(s->copy);
+  if (!s->started) {
+    *detail = "This seek needs the video index.";
+    return VP9_VIDEO_ERROR;
+  }
+  return result;
+}
+
+#ifdef WUFFS_VIEWER_TS
+enum vp9_video_result avc_play_transport_seek(FILE* source, unsigned threads,
+    int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
+    vp9_play_display display, vp9_play_continue live, void* context, const char** detail) {
+  if (!display || !classic_transport_source(source)) {
+    *detail = "Invalid transport seek request.";
+    return VP9_VIDEO_ERROR;
+  }
+  struct opening_seek s = {.file = source, .target = time_ns, .next = number_base,
+      .display = display, .live = live, .context = context, .notify = notify_target};
+  struct avc_run r = {.display = opening_display, .keep_going = opening_live,
+                      .context = &s, .info = info};
+  enum vp9_video_result result = run_program(source, threads, &r, detail);
+  return opening_finish(&s, result, detail);
+}
+#endif
 
 static enum vp9_video_result run_stream(FILE* source, unsigned threads, struct avc_run* r,
                                         const char** detail) {
@@ -2643,10 +2835,16 @@ static enum vp9_video_result play_from(FILE* source, unsigned threads, bool sing
       *detail = "Invalid AVC/HEVC playback range.";
       return VP9_VIDEO_ERROR;
     }
-    if (avc_play_program_source(source)) {
+    if (avc_system_source(source)) {
       struct avc_run r = {.display = display, .keep_going = keep_going, .context = context};
       return run_program(source, threads, &r, detail);
     }
+#ifdef WUFFS_VIEWER_FLV
+    if (classic_flv_source(source)) {
+      struct avc_run r = {.display = display, .keep_going = keep_going, .context = context};
+      return run_flv(source, threads, &r, detail);
+    }
+#endif
     if (matroska_source(source)) {
       struct avc_run r = {.display = display, .keep_going = keep_going, .context = context};
       return run_stream(source, threads, &r, detail);
@@ -2832,7 +3030,7 @@ static bool plan_packet_seen(void* opaque, const struct matroska_codec_packet* p
     scan->capacity = n;
   }
   scan->packets[scan->count++] = (plan_packet){p->offset, p->cluster_offset, pts, p->random_access};
-  if ((scan->time == INT64_MIN && scan->count == 256) ||
+  if ((scan->time == INT64_MIN && scan->count == OPENING_PACKETS) ||
       (p->random_access && pts > scan->time && p->cluster_offset > scan->through &&
        ++scan->syncs_after == scan->syncs_wanted)) {
     scan->done = true;
@@ -2853,7 +3051,7 @@ static bool plan_window(FILE* source, uint64_t track, uint64_t cluster, int64_t 
   if (_fseeki64(source, 0, SEEK_SET)) return false;
   // Reserve half the opening read budget for metadata and other
   // tracks, even when every one of the first 256 packets needs a refill.
-  struct matroska_scan_options options = {.chunk_size = VIEWER_SEEK_PROBE_BYTES / (2 * 256),
+  struct matroska_scan_options options = {.chunk_size = VIEWER_SEEK_PROBE_BYTES / (2 * OPENING_PACKETS),
                                           .allow_inband_avc = true,
                                           .only_track = track, .sparse_blocks = true,
                                           .allow_header_stripping = true, .allow_zlib = true,
@@ -3059,8 +3257,23 @@ static size_t opening_window(const struct avc_cue_table* table, int64_t time_ns,
   return complete_window(table->opening, table->opening_count, table->opening_eof, time_ns, through);
 }
 
+// On long GOPs, the probe can hit its packet cap before two later
+// syncs. Even a sparse search for those syncs can exceed the seek span.
+// For the first second, decode from the verified origin instead. Don't
+// treat an incomplete probe as EOF or bypass another known restart.
+static bool decode_opening(const struct avc_cue_table* table, int64_t time_ns) {
+  if (!table->nominal_clock || table->opening_count != OPENING_PACKETS || table->opening_eof ||
+      time_ns < table->first_pts ||
+      (uint64_t)time_ns - (uint64_t)table->first_pts > UINT64_C(1000000000) ||
+      opening_window(table, time_ns, 0)) return false;
+  for (size_t i = 1; i < table->opening_count; ++i) {
+    if (table->opening[i].sync && table->opening[i].pts <= time_ns) return false;
+  }
+  return true;
+}
+
 bool avc_cue_table_opening(const struct avc_cue_table* table, int64_t time_ns) {
-  return table && opening_window(table, time_ns, 0) != 0;
+  return table && (opening_window(table, time_ns, 0) || decode_opening(table, time_ns));
 }
 
 struct seek_start {
@@ -3186,6 +3399,21 @@ enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     return VP9_VIDEO_ERROR;
   }
   MOONSHOT_STAGE(39, number_base, time_ns, count, through, threads);
+  if (!through && !starts[0].cluster && decode_opening(table, time_ns)) {
+    size_t remaining = VIEWER_SEEK_PLAN_BYTES;
+    struct opening_seek s = {.file = source, .read_budget = &remaining, .target = time_ns,
+        .next = number_base, .display = display, .live = keep_going,
+        .context = context, .notify = notify_target};
+    struct avc_run r = {.display = opening_display, .keep_going = opening_live,
+        .context = &s, .selected_track = table->track, .window_budget = &remaining};
+    if (info) {
+      info->restart_kind = VIEWER_RESTART_FIRST_BLOCK;
+      info->restart_offset = table->opening[0].offset;
+      info->proven = true;
+    }
+    enum vp9_video_result result = run_stream(source, threads, &r, detail);
+    return opening_finish(&s, result, detail);
+  }
   // Include the previous Cluster for B pictures reordered across the
   // boundary. Widen only within the caller's verified search windows.
   size_t budget = VIEWER_SEEK_PLAN_BYTES;

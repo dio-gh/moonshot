@@ -1,0 +1,254 @@
+// The separate Huffman stream uses the same transmitted probability
+// trees. Expand the branch weights before merging the least frequent
+// symbols. Leaves occupy 0..11 and internal nodes 12..22.
+pri const VALUE_TREE : roarray[22] base.u8 = [
+        13, 14, 11, 0, 1, 15, 16, 18, 2, 17, 3, 4,
+        19, 20, 5, 6, 21, 22, 7, 8, 9, 10,
+]
+
+pri const RUN_TREE : roarray[16] base.u8 = [
+        13, 16, 14, 15, 0, 1, 2, 3, 17, 8, 18, 19, 4, 5, 6, 7,
+]
+
+pri func decoder.tree!(idx: base.u32[..= 39], model: base.u32[..= 435], run: base.bool) {
+    var weight : array[32] base.u32
+    var i : base.u32
+    var j : base.u32
+    var n : base.u32[..= 11]
+    var child : base.u32
+    var w : base.u32
+    var p : base.u32
+    var low : base.u32
+    var high : base.u32
+    var a : base.u32[..= 31]
+    var b : base.u32[..= 31]
+
+    n = 11
+    if args.run {
+        n = 8
+    }
+    weight[12] = 256
+    while (i < n) and (i < 11) {
+        p = this.model[args.model + i] as base.u32
+        j = i * 2
+        w = weight[12 + i] & 511
+        if args.run and (j < 16) {
+            child = RUN_TREE[j] as base.u32
+        } else {
+            child = VALUE_TREE[j] as base.u32
+        }
+        weight[child & 31] = (w * (p & 255)) >> 8
+        j += 1
+        if args.run and (j < 16) {
+            child = RUN_TREE[j] as base.u32
+        } else {
+            child = VALUE_TREE[j] as base.u32
+        }
+        weight[child & 31] = (w * (255 ~sat- (p & 255))) >> 8
+        weight[12 + i] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while (i <= n) and (i <= 11) {
+        if weight[i] == 0 {
+            weight[i] = 1
+        }
+        i ~mod+= 1
+    }
+    // A tie gives priority to the higher ordinal. Newly formed pairs
+    // are numbered after all leaves, in order of creation.
+    i = 0
+    while (i < n) and (i < 11) {
+        low = 0xFFFF_FFFF
+        high = 0xFFFF_FFFF
+        j = 0
+        while (j < (12 + i)) and (j < 32),
+                inv i < 11, {
+            w = weight[j]
+            if w <> 0 {
+                if w <= low {
+                    high = low
+                    b = a
+                    low = w
+                    a = j & 31
+                } else if w <= high {
+                    high = w
+                    b = j & 31
+                }
+            }
+            j += 1
+        }
+        this.codes[args.idx][i][0] = a as base.u8
+        this.codes[args.idx][i][1] = b as base.u8
+        weight[a] = 0
+        weight[b] = 0
+        weight[12 + i] = low ~mod+ high
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.init_codes!() {
+    var i : base.u32
+
+    this.offset = (this.split as base.u64) << 3
+    while i < 2 {
+        this.skip[i][0] = 0
+        this.skip[i][1] = 0
+        this.tree!(idx: i, model: i * 11, run: false)
+        this.tree!(idx: i + 2, model: 22 + (i * 14), run: true)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 36 {
+        this.tree!(idx: i + 4, model: 50 + (i * 11), run: false)
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.literal!(src: roslice base.u8, n: base.u32[..= 11]) base.u32 {
+    var v : base.u32
+    var i : base.u32
+    var p : base.u64
+
+    while i < args.n {
+        p = this.offset >> 3
+        if p >= args.src.length() {
+            this.bad = true
+            return 0
+        }
+        v = (v ~mod<< 1) | (((args.src[p] as base.u32) >> ((7 - (this.offset & 7)) as base.u32)) & 1)
+        this.offset ~sat+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+pri func decoder.symbol!(src: roslice base.u8, idx: base.u32[..= 39]) base.u32 {
+    var i : base.u32
+    var code : base.u32
+    var bit : base.u32
+
+    code = 22
+    if (args.idx == 2) or (args.idx == 3) {
+        code = 19
+    }
+    while (i < 11) and (code >= 12) and (code <= 22) {
+        bit = this.literal!(src: args.src, n: 1)
+        code = this.codes[args.idx][code - 12][bit & 1] as base.u32
+        i ~mod+= 1
+    }
+    if code >= 12 {
+        this.bad = true
+        return 11
+    }
+    return code
+}
+
+pri func decoder.skip_count!(src: roslice base.u8) base.u32 {
+    var v : base.u32
+
+    v = this.literal!(src: args.src, n: 2)
+    if v < 2 {
+        return v
+    } else if v == 2 {
+        v = this.literal!(src: args.src, n: 2)
+        return 2 ~mod+ v
+    }
+    v = this.literal!(src: args.src, n: 1)
+    if v == 0 {
+        v = this.literal!(src: args.src, n: 2)
+        return 6 ~mod+ v
+    }
+    v = this.literal!(src: args.src, n: 6)
+    return 10 ~mod+ v
+}
+
+pri func decoder.signed_level!(src: roslice base.u8, token: base.u32) base.u32 {
+    var v : base.u32
+    var n : base.u32[..= 11]
+    var sign : base.u32
+
+    v = args.token
+    if (args.token >= 5) and (args.token <= 10) {
+        n = args.token - 4
+        if n == 6 {
+            n = 11
+        }
+        v = this.literal!(src: args.src, n: n)
+        v ~mod+= 3 + ((2 as base.u32) << (args.token - 5))
+    }
+    sign = this.literal!(src: args.src, n: 1)
+    if sign <> 0 {
+        return 0 ~mod- v
+    }
+    return v
+}
+
+pri func decoder.huffman_block!(src: roslice base.u8, uv: base.u32[..= 1]) base.u32 {
+    var delta : base.u32
+    var token : base.u32
+    var k : base.u32
+    var level : base.u32
+    var group : base.u32[..= 2]
+    var band : base.u32
+    var idx : base.u32[..= 39]
+    var run : base.u32
+    var q : base.u32
+
+    if this.skip[args.uv][0] <> 0 {
+        this.skip[args.uv][0] ~sat-= 1
+    } else {
+        token = this.symbol!(src: args.src, idx: args.uv)
+        if token == 11 {
+            return 0
+        } else if token == 0 {
+            this.skip[args.uv][0] = this.skip_count!(src: args.src)
+        } else {
+            delta = this.signed_level!(src: args.src, token: token)
+        }
+    }
+    if this.skip[args.uv][1] <> 0 {
+        this.skip[args.uv][1] ~sat-= 1
+        return delta
+    }
+    k = 1
+    level = delta
+    q = (QUANT[this.quant + 64] as base.u32) * 4
+    while k < 64 {
+        group = 2
+        if level == 0 {
+            group = 0
+        } else if (level == 1) or (level == 0xFFFF_FFFF) {
+            group = 1
+        }
+        band = CONTEXT[k] as base.u32
+        if band > 3 {
+            band = 3
+        }
+        idx = 4 + (12 * group) + (6 * args.uv) + (band & 3)
+        token = this.symbol!(src: args.src, idx: idx)
+        if token == 11 {
+            if k == 1 {
+                this.skip[args.uv][1] = this.skip_count!(src: args.src)
+            }
+            break
+        } else if token == 0 {
+            idx = 2
+            if k > 5 {
+                idx = 3
+            }
+            run = this.symbol!(src: args.src, idx: idx)
+            if run == 8 {
+                token = this.literal!(src: args.src, n: 6)
+                run ~mod+= token
+            }
+            k ~mod+= run ~mod+ 1
+            level = 0
+        } else {
+            level = this.signed_level!(src: args.src, token: token)
+            this.pixels.coeff[this.order[k] & 63] = level ~mod* q
+            k += 1
+        }
+    }
+    return delta
+}

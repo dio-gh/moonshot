@@ -34,6 +34,8 @@ enum matroska_avc_aac_codec {
   // A_VORBIS, mapped only with the map_vorbis option. CodecPrivate holds the
   // three Vorbis headers, Xiph-laced.
   MATROSKA_VORBIS,
+  // With map_classic only. See matroska_classic.h for the CodecIDs.
+  MATROSKA_CLASSIC,
 };
 
 // A track's frame-scope ContentEncoding (RFC 9559 section 5.1.4.1.31), as
@@ -125,6 +127,9 @@ struct matroska_codec_track {
   // unknown algorithm, ...), or NULL. The scan fails with it when such a
   // track is selected; a survey reports the track unsupported.
   const char* unsupported_encoding;
+  // Video geometry when map_classic is enabled. Zero if absent, DisplayUnit
+  // defaults to pixels (0).
+  uint64_t pixel_width, pixel_height, display_width, display_height, display_unit;
 };
 
 // A copy of a track with its own heap data (header_strip, private_data).
@@ -315,6 +320,10 @@ struct matroska_scan_options {
   // Sizes include decoded CodecPrivate and header stripping where present.
   bool (*charge_track)(void* read_context, uint64_t type, uint64_t private_size,
                        size_t header_size);
+  // Include classic video tracks and WebM. With only_track, read_payloads
+  // and allow_zlib, also lend the selected track's unencoded CodecPrivate
+  // in private_data for the duration of its callback.
+  bool map_classic;
 };
 
 bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options* options,

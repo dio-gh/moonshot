@@ -4,6 +4,7 @@
 #endif
 #include "matroska_avc_aac.h"
 #include "matroska_content.h"
+#include "matroska_classic.h"
 
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
 #include <windows.h>
@@ -75,6 +76,11 @@ enum {
   ID_OUTPUT_SAMPLING_FREQUENCY = 0x78B5,
   ID_CHANNELS = 0x9F,
   ID_BIT_DEPTH = 0x6264,
+  ID_PIXEL_WIDTH = 0xB0,
+  ID_PIXEL_HEIGHT = 0xBA,
+  ID_DISPLAY_WIDTH = 0x54B0,
+  ID_DISPLAY_HEIGHT = 0x54BA,
+  ID_DISPLAY_UNIT = 0x54B2,
   ID_FLAG_LACING = 0x9C,
   ID_CODEC_PRIVATE = 0x63A2,
   ID_CODEC_DELAY = 0x56AA,
@@ -150,6 +156,7 @@ struct block_group {
   bool has_block;
   bool has_reference;
   bool unsupported;
+  bool has_codec_state;
   bool has_padding;
   int64_t padding;
   bool has_duration;
@@ -463,6 +470,15 @@ static bool skip(struct scan* scanner, const struct ebml_element* e);
 static bool colour_field(struct scan* scanner, const struct ebml_element* e,
                          uint32_t parent) {
   struct matroska_codec_track* t = &scanner->current.track;
+  if (parent == HDR_MKV_ID_VIDEO && scanner->options.map_classic) {
+    switch (e->id) {
+      case ID_PIXEL_WIDTH: return read_uint(scanner, e, &t->pixel_width);
+      case ID_PIXEL_HEIGHT: return read_uint(scanner, e, &t->pixel_height);
+      case ID_DISPLAY_WIDTH: return read_uint(scanner, e, &t->display_width);
+      case ID_DISPLAY_HEIGHT: return read_uint(scanner, e, &t->display_height);
+      case ID_DISPLAY_UNIT: return read_uint(scanner, e, &t->display_unit);
+    }
+  }
   if (parent == HDR_MKV_ID_VIDEO || (parent == HDR_MKV_ID_COLOUR && e->id == HDR_MKV_ID_MASTERING)) {
     if (e->id != HDR_MKV_ID_COLOUR && e->id != HDR_MKV_ID_MASTERING) return skip(scanner, e);
     if (e->unknown) return fail("unknown-size Colour element");
@@ -597,6 +613,9 @@ static bool track_field(struct scan* scanner, const struct ebml_element* e) {
       } else if (e->size == 8 && !memcmp(id, "A_VORBIS", 8)) {
         t->track.codec = MATROSKA_VORBIS;
         t->mapped = scanner->options.map_vorbis;
+      } else if (scanner->options.map_classic && matroska_classic_id(t->track.codec_id)) {
+        t->track.codec = MATROSKA_CLASSIC;
+        t->mapped = true;
       } else if (scanner->options.subtitles && is_subtitle_codec_id(t->track.codec_id)) {
         t->track.codec = MATROSKA_SUBTITLE;
         t->mapped = true;
@@ -747,6 +766,13 @@ static bool finish_track(struct scan* scanner) {
     return fail("invalid, duplicate or excessive TrackEntry");
   }
   matroska_content_encodings_free(&t->content);
+  if (t->track.codec == MATROSKA_CLASSIC && t->track.number == scanner->options.only_track &&
+      scanner->options.read_payloads && t->track.private_size && !t->track.private_data) {
+    // Keep a selected track's bytes for the sequential consumer. It cannot
+    // seek away from the scanner to retrieve them in its callback.
+    t->track.private_data = t->private_stored;
+    t->private_stored = NULL;
+  }
   free(t->private_stored);
   t->private_stored = NULL;
   t->track.type = t->type;
@@ -769,6 +795,7 @@ static bool finish_track(struct scan* scanner) {
   // PCM, MP3, AC-3 and TrueHD need none: their frames describe themselves.
   bool packaged = t->type == (is_audio(t->track.codec) ? 2u : 1u) &&
                   (t->track.private_size || t->track.codec == MATROSKA_AAC ||
+                   t->track.codec == MATROSKA_CLASSIC ||
                    (scanner->options.allow_inband_avc && t->track.codec == MATROSKA_AVC) ||
                    t->track.codec == MATROSKA_PCM || t->track.codec == MATROSKA_MP3 ||
                    t->track.codec == MATROSKA_AC3 || t->track.codec == MATROSKA_TRUEHD) &&
@@ -1124,7 +1151,8 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
         .has_pts = !i || t->duration != 0,
         // FFmpeg's H.264 parser marks a key frame by its NAL units; in a
         // laced Block, only the first frame keeps the Block's flag here.
-        .random_access = (flags & 0x80) != 0 && (!i || (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC)),
+        .random_access = (flags & 0x80) != 0 && (!i || (t->track.codec != MATROSKA_AVC &&
+            t->track.codec != MATROSKA_HEVC && t->track.codec != MATROSKA_CLASSIC)),
         .lace_index = (uint32_t)i,
         .lace_count = (uint32_t)count,
         .cluster_offset = scanner->cluster_offset,
@@ -1147,10 +1175,18 @@ static bool finish_group(struct scan* scanner) {
   if (group->damaged) return damage(scanner, "damaged Block in BlockGroup");
   // FFmpeg ignores a BlockGroup without a Block.
   if (!group->has_block) return true;
-  bool subtitle = false;
-  if (group->count) {
-    const struct track_entry* t = find_track(scanner, group->packets[0].track);
-    subtitle = group->observed_subtitle || (t && t->track.codec == MATROSKA_SUBTITLE);
+  const struct track_entry* t = group->count ? find_track(scanner, group->packets[0].track) : NULL;
+  bool subtitle = group->observed_subtitle || (t && t->track.codec == MATROSKA_SUBTITLE);
+  if (group->has_codec_state && group->count) {
+    // A sequence header at the start of the packet supersedes any
+    // initialization in CodecState. Other changes remain unsupported.
+    const struct matroska_codec_packet* p = group->packets;
+    if (!t || t->track.codec != MATROSKA_CLASSIC || t->track.encoding_count ||
+        matroska_classic_id(t->track.codec_id) != MKV_MPEG12 || !p->data ||
+        !wuffs_ebml__block_decoder__mpeg_sequence(
+            &scanner->block, wuffs_base__make_slice_u8((uint8_t*)p->data, (size_t)p->size))) {
+      group->unsupported = true;
+    }
   }
   // WebVTT stores cue settings and comments in BlockAdditions: ignored.
   if (group->count && group->unsupported && !subtitle) {
@@ -1162,7 +1198,6 @@ static bool finish_group(struct scan* scanner) {
   }
   // BlockDuration counts the track's ticks, as FFmpeg times it.
   int64_t duration_ns = -1;
-  const struct track_entry* t = group->count ? find_track(scanner, group->packets[0].track) : NULL;
   uint64_t tick;
   if (group->has_duration && t && track_tick(scanner, t, &tick) &&
       group->duration <= (uint64_t)INT64_MAX / tick) {
@@ -1172,7 +1207,8 @@ static bool finish_group(struct scan* scanner) {
     group->packets[i].discard_padding_ns = group->padding;
     group->packets[i].random_access = !group->has_reference &&
         (!group->packets[i].lace_index ||
-         (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC));
+         (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC &&
+          t->track.codec != MATROSKA_CLASSIC));
     group->packets[i].duration_ns = duration_ns;
   }
   // A nonzero BlockDuration, wherever it is in the BlockGroup, times the
@@ -1558,6 +1594,7 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
       // corresponding subtitle-only block scan as well.
       uint8_t doc_type[8];
       bool webm = e->size == 4 && (scanner->options.survey || scanner->options.map_vorbis ||
+          scanner->options.map_classic ||
           (scanner->options.subtitles && scanner->options.codec_mask == (UINT32_C(1) << MATROSKA_SUBTITLE)));
       if (scanner->doc_type || (e->size != sizeof doc_type && !webm) ||
           !ebml_stream_consume(&scanner->stream, e->size, doc_type, NULL) ||
@@ -1757,6 +1794,7 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
         scanner->group.video_laces = false;
         scanner->group.has_reference = false;
         scanner->group.unsupported = false;
+        scanner->group.has_codec_state = false;
         scanner->group.has_padding = false;
         scanner->group.padding = 0;
         scanner->group.has_duration = false;
@@ -1792,9 +1830,10 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
       scanner->group.has_padding = true;
       return true;
     }
-    if (id == ID_BLOCK_ADDITIONS || id == ID_CODEC_STATE) {
+    if (id == ID_BLOCK_ADDITIONS) {
       scanner->group.unsupported = true;
     }
+    if (id == ID_CODEC_STATE) scanner->group.has_codec_state = true;
     if (id == ID_BLOCK_DURATION) {
       // FFmpeg keeps the last BlockDuration.
       if ((scanner->group.has_duration && scanner->options.strict) ||

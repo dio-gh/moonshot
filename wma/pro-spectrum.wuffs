@@ -1,0 +1,168 @@
+// An escaped magnitude has 8, 16, 24 or 31 explicit bits.
+// Scalar escapes within vectors add the size of the scalar alphabet.
+pri func pro.magnitude!(src: roslice base.u8) base.u32 {
+    var bit : base.u32
+    var value : base.u32
+    var high : base.u32
+
+    bit = this.take!(src: args.src, n: 1)
+    if bit == 0 {
+        value = this.take!(src: args.src, n: 8)
+    } else {
+        bit = this.take!(src: args.src, n: 1)
+        if bit == 0 {
+            value = this.take!(src: args.src, n: 16)
+        } else {
+            bit = this.take!(src: args.src, n: 1)
+            if bit == 0 {
+                value = this.take!(src: args.src, n: 24)
+            } else {
+                high = this.take!(src: args.src, n: 15)
+                value = this.take!(src: args.src, n: 16)
+                value |= high ~mod<< 16
+            }
+        }
+    }
+    return value
+}
+
+// Pairs split into scalars, quads into pairs. Signs for a complete
+// four-tuple follow all of its magnitudes, in ascending frequency order.
+pri func pro.pair!(src: roslice base.u8, index: base.u32[..= 2]) {
+    var word : base.u32
+    var value : base.u32
+    var j : base.u32
+
+    word = this.event!(src: args.src, bank: 5)
+    if word == 65535 {
+        while j < 2 {
+            value = this.event!(src: args.src, bank: 6)
+            if value == 65535 {
+                value = this.magnitude!(src: args.src)
+                value ~sat+= 100
+            }
+            this.quad[args.index + j] = value
+            j += 1
+        }
+    } else {
+        this.quad[args.index] = word & 15
+        this.quad[args.index + 1] = (word >> 4) & 15
+    }
+}
+
+pri func pro.spectrum!(src: roslice base.u8, channel: base.u32[..= 1],
+        shift: base.u32[..= 4], vectors: base.u32) base.status {
+    var count : base.u32
+    var size : base.u32
+    var threshold : base.u32
+    var zeros : base.u32
+    var offset : base.u32
+    var pos : base.u32
+    var i : base.u32
+    var word : base.u32
+    var level : base.u32
+    var run : base.u32
+    var bit : base.u32
+    var bank : base.u32[..= 3]
+
+    size = (2048 as base.u32) >> args.shift
+    offset = args.channel << 11
+    count = args.vectors
+    threshold = size >> 8
+    if count == 65535 {
+        count = size >> 2
+    } else if count > (size >> 2) {
+        return "#invalid WMA Pro frame"
+    }
+    bit = this.take!(src: args.src, n: 1)
+    bank = 2 + (bit & 1)
+    while count > 0 {
+        count -= 1
+        word = this.event!(src: args.src, bank: 4)
+        if word == 65535 {
+            this.pair!(src: args.src, index: 0)
+            this.pair!(src: args.src, index: 2)
+        } else {
+            this.quad[0] = word & 15
+            this.quad[1] = (word >> 4) & 15
+            this.quad[2] = (word >> 8) & 15
+            this.quad[3] = (word >> 12) & 15
+        }
+        i = 0
+        while i < 4 {
+            level = this.quad[i]
+            if level == 0 {
+                zeros ~sat+= 1
+                // Implicit vector counts switch to the sparse alphabet
+                // after this quad, even if its final levels are nonzero.
+                if (args.vectors == 65535) and (zeros > threshold) {
+                    count = 0
+                }
+            } else {
+                zeros = 0
+                if level > 0x7FFF_FFFF {
+                    return "#invalid WMA Pro frame"
+                }
+                bit = this.take!(src: args.src, n: 1)
+                if bit <> 0 {
+                    level = 0 ~mod- level
+                }
+            }
+            this.coefs[(offset ~mod+ pos) & 4095] = level
+            pos ~sat+= 1
+            i += 1
+        }
+        if this.pos > this.limit {
+            return "#invalid WMA Pro frame"
+        }
+    }
+    // A sparse symbol carries the distance to the next nonzero bin.
+    // The all-zero symbol terminates the current channel's spectrum.
+    i = pos
+    while (i < size) and (i < 2048) {
+        this.coefs[(args.channel << 11) + i] = 0
+        i += 1
+    }
+    while (pos < size) and (pos < 2048) {
+        word = this.event!(src: args.src, bank: bank)
+        if word == 0 {
+            break
+        }
+        if word == 65535 {
+            level = this.magnitude!(src: args.src)
+            bit = this.take!(src: args.src, n: 1)
+            run = 0
+            if bit <> 0 {
+                bit = this.take!(src: args.src, n: 1)
+                if bit == 0 {
+                    run = this.take!(src: args.src, n: 2)
+                    run ~mod+= 1
+                } else {
+                    bit = this.take!(src: args.src, n: 1)
+                    if bit <> 0 {
+                        return "#invalid WMA Pro frame"
+                    }
+                    run = this.take!(src: args.src, n: 11 - args.shift)
+                    run ~mod+= 4
+                }
+            }
+        } else {
+            level = word & 255
+            run = word >> 8
+        }
+        bit = this.take!(src: args.src, n: 1)
+        if bit <> 0 {
+            level = 0 ~mod- level
+        }
+        pos ~sat+= run
+        if (pos >= size) or (pos >= 2048) or (this.pos > this.limit) {
+            return "#invalid WMA Pro frame"
+        }
+        this.coefs[(args.channel << 11) + pos] = level
+        pos += 1
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA Pro frame"
+    }
+    return ok
+}

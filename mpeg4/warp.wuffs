@@ -1,0 +1,256 @@
+// MPEG-4 global motion compensation. A sprite point displaces a corner
+// by an integral number of half samples. Normalize the projected virtual
+// reference points to a common denominator of 16 * 8192, where 8192 is
+// the largest power-of-two extent of a rectangular visual object.
+pri func decoder.warp_value!(src: slice base.u8) base.u32 {
+    var n : base.u32
+    var v : base.u32
+    var flag : base.bool
+    n = this.peek(src: args.src) >> 29
+    if n < 2 {
+        this.skip!(n: 2)
+        this.marker!(src: args.src)
+        return 0
+    }
+    n ~sat-= 1
+    this.skip!(n: 3)
+    if n == 6 {
+        flag = this.bit!(src: args.src)
+        while flag {
+            n ~sat+= 1
+            if n > 14 {
+                this.bad = true
+                return 0
+            }
+            flag = this.bit!(src: args.src)
+        }
+    }
+    v = this.read!(src: args.src, n: n)
+    this.marker!(src: args.src)
+    if v < ((1 as base.u32) ~mod<< ((n ~sat- 1) & 15)) {
+        v ~mod-= ((1 as base.u32) << (n & 15)) - 1
+    }
+    return v
+}
+
+pri func decoder.warp_signed(x: base.u32) base.u64 {
+    if args.x >= 0x80000000 {
+        return 0xFFFFFFFF00000000 | (args.x as base.u64)
+    }
+    return args.x as base.u64
+}
+
+pri func decoder.gradient(delta: base.u32, size: base.u32) base.u64 {
+    var extent : base.u32
+    var v : base.u64
+    extent = 1
+    while (extent < args.size) and (extent < 8192) {
+        extent ~mod*= 2
+    }
+    v = (this.abs(x: args.delta) as base.u64) * (extent as base.u64)
+    v = ((v ~mod* 8) ~mod+ ((args.size >> 1) as base.u64)) / (args.size.max(no_less_than: 1) as base.u64)
+    v ~mod*= 8192 / (extent.max(no_less_than: 1) as base.u64)
+    if args.delta >= 0x80000000 {
+        return 0 ~mod- v
+    }
+    return v
+}
+
+pri func decoder.trajectory!(src: slice base.u8) {
+    var i : base.u32
+    var d : array[6] base.u32
+    while (i < 6) and (i < (this.warp_count ~mod* 2)) {
+        d[i] = this.warp_value!(src: args.src)
+        i += 1
+    }
+    this.warp[0] = this.warp_signed(x: d[0]) ~mod* 65536
+    this.warp[1] = this.warp_signed(x: d[1]) ~mod* 65536
+    this.warp[2] = this.gradient(delta: d[2], size: this.width)
+    this.warp[3] = this.gradient(delta: d[3], size: this.width)
+    if this.warp_count == 2 {
+        // A two-point sprite describes rotation and uniform scaling.
+        this.warp[4] = 0 ~mod- this.warp[3]
+        this.warp[5] = this.warp[2]
+    } else {
+        this.warp[4] = this.gradient(delta: d[4], size: this.height)
+        this.warp[5] = this.gradient(delta: d[5], size: this.height)
+    }
+}
+
+// Average the quantized displacement field over the luma macroblock to
+// obtain predictors for adjacent local motion and co-located direct mode.
+pri func decoder.warp_vector(sum: base.u64) base.u32 {
+    var n : base.u32
+    var half : base.u64
+    var v : base.u64
+    n = 8 ~sat+ this.warp_accuracy
+    if this.qpel {
+        n ~sat-= 1
+    }
+    half = (16 as base.u64) << (this.fwd & 7)
+    v = args.sum
+    if args.sum >= 0x8000000000000000 {
+        v = 0 ~mod- v
+    }
+    v = (v ~sat+ ((1 as base.u64) << ((n ~sat- 1) & 15))) >> (n & 15)
+    if args.sum >= 0x8000000000000000 {
+        v = v.min(no_more_than: half)
+        return 0 ~mod- ((v & 0xFFFFFFFF) as base.u32)
+    }
+    v = v.min(no_more_than: half ~sat- 1)
+    return (v & 0xFFFFFFFF) as base.u32
+}
+
+pri func decoder.warp_clip(x: base.u32, high: base.u32) base.u32 {
+    if args.x >= 0x80000000 {
+        return 0
+    }
+    return args.x.min(no_more_than: args.high)
+}
+
+pri func decoder.warp_plane!(dst: slice base.u8, ref: slice base.u8, x: base.u32,
+        y: base.u32, chroma: base.bool) {
+    var size : base.u32
+    var pitch : base.u32
+    var rows : base.u32
+    var bits : base.u32[..= 4]
+    var q : base.u32
+    var shift : base.u32
+    var bias : base.u64
+    var round : base.u32
+    var i : base.u32
+    var j : base.u32
+    var dx : base.u64
+    var dy : base.u64
+    var ax : base.u64
+    var ay : base.u64
+    var bx : base.u64
+    var by : base.u64
+    var u : base.u64
+    var v : base.u64
+    var ex : base.u32
+    var ey : base.u32
+    var sumx : base.u64
+    var sumy : base.u64
+    var fx : base.u32
+    var fy : base.u32
+    var x : base.u32
+    var y : base.u32
+    var right : base.u32
+    var below : base.u32
+    var top : base.u32
+    var bot : base.u32
+    var value : base.u32
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+    var at : base.u64
+    size = 16
+    bits = 1 + (this.warp_accuracy & 3)
+    q = (1 as base.u32) << bits
+    shift = 17 - bits
+    dx = this.warp[0]
+    dy = this.warp[1]
+    ax = this.warp[2]
+    ay = this.warp[3]
+    bx = this.warp[4]
+    by = this.warp[5]
+    if args.chroma {
+        // Chroma samples are centered between their four luma samples.
+        size = 8
+        shift ~sat+= 2
+        dx = ((dx ~mod* 2) ~mod+ ax) ~mod+ bx
+        dy = ((dy ~mod* 2) ~mod+ ay) ~mod+ by
+        ax ~mod*= 4
+        ay ~mod*= 4
+        bx ~mod*= 4
+        by ~mod*= 4
+        if (this.warp_count == 1) and (bits == 1) {
+            ex = this.pixels.chroma(mv: ((this.warp[0] >> 16) & 0xFFFFFFFF) as base.u32, four: false)
+            ey = this.pixels.chroma(mv: ((this.warp[1] >> 16) & 0xFFFFFFFF) as base.u32, four: false)
+            dx = this.warp_signed(x: ex) ~mod<< 18
+            dy = this.warp_signed(x: ey) ~mod<< 18
+        }
+    }
+    bias = (1 as base.u64) << ((shift ~sat- 1) & 31)
+    round = (q ~mod* q) >> 1
+    if this.rounding {
+        round ~sat-= 1
+    }
+    pitch = this.cols ~mod* size
+    rows = this.rows ~mod* size
+    dx ~mod+= ((ax ~mod* (args.x as base.u64)) ~mod+ (bx ~mod* (args.y as base.u64))) ~mod+ bias
+    dy ~mod+= ((ay ~mod* (args.x as base.u64)) ~mod+ (by ~mod* (args.y as base.u64))) ~mod+ bias
+    while j < size {
+        at = (((args.y ~mod+ j) as base.u64) * (pitch as base.u64)) ~mod+ (args.x as base.u64)
+        u = dx
+        v = dy
+        i = 0
+        while i < size {
+            ex = ((u >> (shift & 31)) & 0xFFFFFFFF) as base.u32
+            ey = ((v >> (shift & 31)) & 0xFFFFFFFF) as base.u32
+            sumx ~mod+= this.warp_signed(x: ex)
+            sumy ~mod+= this.warp_signed(x: ey)
+            x = this.warp_clip(x: ((args.x ~mod+ i) ~mod* q) ~mod+ ex, high: (pitch ~sat- 1) ~mod* q)
+            y = this.warp_clip(x: ((args.y ~mod+ j) ~mod* q) ~mod+ ey, high: (rows ~sat- 1) ~mod* q)
+            fx = x & (q ~sat- 1)
+            fy = y & (q ~sat- 1)
+            x >>= bits
+            y >>= bits
+            right = x ~sat+ 1
+            right = right.min(no_more_than: pitch ~sat- 1)
+            below = y ~sat+ 1
+            below = below.min(no_more_than: rows ~sat- 1)
+            a = ((y as base.u64) * (pitch as base.u64)) ~mod+ (x as base.u64)
+            b = ((y as base.u64) * (pitch as base.u64)) ~mod+ (right as base.u64)
+            c = ((below as base.u64) * (pitch as base.u64)) ~mod+ (x as base.u64)
+            d = ((below as base.u64) * (pitch as base.u64)) ~mod+ (right as base.u64)
+            if (a >= args.ref.length()) or (b >= args.ref.length()) or (c >= args.ref.length()) or
+                    (d >= args.ref.length()) or (at >= args.dst.length()) {
+                this.bad = true
+                return nothing
+            }
+            top = ((args.ref[a] as base.u32) ~mod* (q ~mod- fx)) ~mod+ ((args.ref[b] as base.u32) ~mod* fx)
+            bot = ((args.ref[c] as base.u32) ~mod* (q ~mod- fx)) ~mod+ ((args.ref[d] as base.u32) ~mod* fx)
+            value = ((top ~mod* (q ~mod- fy)) ~mod+ (bot ~mod* fy)) ~mod+ round
+            args.dst[at] = ((value >> (bits * 2)) & 255) as base.u8
+            i ~sat+= 1
+            at ~sat+= 1
+            u ~mod+= ax
+            v ~mod+= ay
+        }
+        j ~sat+= 1
+        dx ~mod+= bx
+        dy ~mod+= by
+    }
+    if not args.chroma {
+        this.vectors[0] = this.warp_vector(sum: sumx)
+        this.vectors[1] = this.warp_vector(sum: sumy)
+    }
+}
+
+pri func decoder.warp_block!(dst: slice base.u8, ref: slice base.u8, x: base.u32, y: base.u32) {
+    var i : base.u32
+    var off : base.u64
+    var count : base.u64
+    count = (this.cols as base.u64) * (this.rows as base.u64)
+    this.warp_plane!(dst: args.dst, ref: args.ref, x: args.x, y: args.y, chroma: false)
+    i = 2
+    while i < 8 {
+        this.vectors[i] = this.vectors[i & 1]
+        i += 1
+    }
+    off = count ~mod* 256
+    i = 0
+    while i < 2 {
+        if (off >= args.dst.length()) or (off >= args.ref.length()) {
+            this.bad = true
+            return nothing
+        }
+        this.warp_plane!(dst: args.dst[off ..], ref: args.ref[off ..],
+                x: args.x >> 1, y: args.y >> 1, chroma: true)
+        off ~sat+= count ~mod* 64
+        i += 1
+    }
+}

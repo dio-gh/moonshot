@@ -1,0 +1,295 @@
+// ISO/IEC 11172-2 and ITU-T H.262, non-scalable video. The caller supplies
+// three padded slots for reconstruction and reference storage. A picture
+// starts with headers, followed by one or more complete slices.
+pub struct decoder?(
+    util : base.utility,
+    bit : base.u64,
+    failed : base.bool,
+
+    // Sequence headers and quantization matrices. Even matrices hold
+    // intra weights. The last two apply to 4:2:2 and 4:4:4 chroma.
+    mpeg2 : base.bool,
+    progressive : base.bool,
+    width : base.u32,
+    height : base.u32,
+    format : base.u32[..= 3],
+    aspect : base.u32,
+    display_w : base.u32,
+    display_h : base.u32,
+    primaries : base.u32,
+    transfer : base.u32,
+    matrix : base.u32,
+    weights : array[4] array[64] base.u32,
+
+    // Picture coding state.
+    kind : base.u32[..= 3],
+    precision : base.u32[..= 3],
+    structure : base.u32[..= 3],
+    top_first : base.bool,
+    frame_only : base.bool,
+    conceal : base.bool,
+    nonlinear : base.bool,
+    intra_vlc : base.bool,
+    alternate : base.bool,
+    fullpel : array[2] base.bool,
+    f_code : array[4] base.u32[..= 15],
+    second : base.bool,
+
+    // Slot geometry and reference availability.
+    cols : base.u32,
+    rows : base.u32,
+    stride : array[3] base.u32,
+    plane : array[3] base.u32,
+    bytes : base.u32,
+    slot : base.u32,
+    refs : array[2] base.u32,
+    present : array[2] base.bool,
+
+    // Row-parallel decoding state. Destination limits are byte offsets
+    // within the arena. Reference slots are never writable in this mode.
+    offsets : array[513] base.u32,
+    planned : base.u32,
+    write_lo : array[3] base.u64,
+    write_hi : array[3] base.u64,
+
+    // Slice/macroblock state. PMVs are kept in frame units in frame
+    // pictures. Signed quantities use two's complement bit patterns.
+    address : base.u32,
+    x : base.u32,
+    y : base.u32,
+    scale : base.u32,
+    dc : array[3] base.u32,
+    block : array[64] base.u16,
+    dirs : base.u32,
+    pmv : array[2] array[4] base.u32,
+    dm : array[2] base.u32,
+) + (
+    transform : dsp,
+    scanner : framer,
+)
+
+// Up to 25 bits of lookahead, zero-extended near the slice end.
+// Each run of coefficients must end with an in-bounds EOB code.
+pri func decoder.window(src: roslice base.u8) base.u32 {
+    var p : roslice base.u8
+    var i : base.u64
+    var v : base.u32
+    i = this.bit >> 3
+    if (i + 4) <= args.src.length() {
+        assert i <= (i + 4) via "a <= (a + b): 0 <= b"()
+        v = args.src[i .. i + 4].peek_u32be()
+    } else if i < args.src.length() {
+        p = args.src[i ..]
+        if p.length() >= 1 {
+            v = (p[0] as base.u32) << 24
+        }
+        if p.length() >= 2 {
+            v |= (p[1] as base.u32) << 16
+        }
+        if p.length() >= 3 {
+            v |= (p[2] as base.u32) << 8
+        }
+    }
+    return v ~mod<< (this.bit & 7)
+}
+
+pri func decoder.get!(src: roslice base.u8, n: base.u32[..= 25]) base.u32 {
+    var v : base.u32
+    v = this.window(src: args.src)
+    this.bit ~mod+= args.n as base.u64
+    if this.bit > (args.src.length() ~mod* 8) {
+        this.failed = true
+        return 0
+    }
+    return (v >> 1) >> (31 - args.n)
+}
+
+// Lookup without consuming the codeword. A coefficient's sign bit
+// follows its code and can be taken from this same lookahead word.
+pri func decoder.lookup(w: base.u32, group: base.u32[..= 9]) base.u32 {
+    var i : base.u32
+    var e : base.u32
+    var n : base.u32[..= 31]
+    i = ORIGIN[args.group] + (args.w >> 24)
+    e = VLC[i]
+    if (e >> 31) <> 0 {
+        n = e & 31
+        i = ((e >> 5) & 4095) ~mod+ (((args.w ~mod<< 8) >> 1) >> (31 - n))
+        e = VLC[i.min(no_more_than: LAST_VLC)]
+    }
+    return e
+}
+
+pri func decoder.vlc!(src: roslice base.u8, group: base.u32[..= 9]) base.u32 {
+    var e : base.u32
+    e = this.lookup(w: this.window(src: args.src), group: args.group)
+    this.bit ~mod+= (e & 31) as base.u64
+    if (e == 0) or (this.bit > (args.src.length() ~mod* 8)) {
+        this.failed = true
+        return 0
+    }
+    return e >> 5
+}
+
+// H.262 Figures 7-2, 7-3 and 7-5. Coordinates in raster order.
+pri const ZIG : roarray[64] base.u32[..= 63] = [
+     0, 1, 8,16, 9, 2, 3,10, 17,24,32,25,18,11, 4, 5,
+    12,19,26,33,40,48,41,34, 27,20,13, 6, 7,14,21,28,
+    35,42,49,56,57,50,43,36, 29,22,15,23,30,37,44,51,
+    58,59,52,45,38,31,39,46, 53,60,61,54,47,55,62,63,
+]
+pri const ALT : roarray[64] base.u32[..= 63] = [
+     0, 8,16,24, 1, 9, 2,10, 17,25,32,40,48,56,57,49,
+    41,33,26,18, 3,11, 4,12, 19,27,34,42,50,58,35,43,
+    51,59,20,28, 5,13, 6,14, 21,29,36,44,52,60,37,45,
+    53,61,22,30, 7,15,23,31, 38,46,54,62,39,47,55,63,
+]
+pri const INTRA : roarray[64] base.u32 = [
+     8,16,19,22,26,27,29,34, 16,16,22,24,27,29,34,37,
+    19,22,26,27,29,34,34,38, 22,22,26,27,29,34,37,40,
+    22,26,27,29,32,35,40,48, 26,27,29,32,35,40,48,58,
+    26,27,29,34,38,46,56,69, 27,29,35,38,46,56,69,83,
+]
+pri const SCALE : roarray[32] base.u32 = [
+    0,1,2,3,4,5,6,7, 8,10,12,14,16,18,20,22,
+    24,28,32,36,40,44,48,52, 56,64,72,80,88,96,104,112,
+]
+
+pri func decoder.matrices!(src: roslice base.u8, count: base.u32) {
+    var i : base.u32
+    var j : base.u32
+    var v : base.u32
+    while (i < args.count) and (i < 4) {
+        v = this.get!(src: args.src, n: 1)
+        if v <> 0 {
+            j = 0
+            while j < 64, inv i < 4, {
+                v = this.get!(src: args.src, n: 8)
+                if v == 0 {
+                    this.failed = true
+                    return nothing
+                }
+                this.weights[i][ZIG[j]] = v
+                if i < 2 {
+                    this.weights[i+2][ZIG[j]] = v
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+pri func decoder.sequence!(src: roslice base.u8) {
+    var j : base.u32
+    var v : base.u32
+    this.width = this.get!(src: args.src, n: 12)
+    this.height = this.get!(src: args.src, n: 12)
+    this.aspect = this.get!(src: args.src, n: 4)
+    this.display_w = 0
+    this.display_h = 0
+    v = this.get!(src: args.src, n: 22)
+    v = this.get!(src: args.src, n: 12)
+    if (v & 2048) == 0 {
+        this.failed = true
+        return nothing
+    }
+    this.mpeg2 = false
+    this.format = 1
+    this.progressive = true
+    this.primaries = 0
+    this.transfer = 0
+    this.matrix = 0
+    while j < 64 {
+        this.weights[0][j] = INTRA[j]
+        this.weights[1][j] = 16
+        this.weights[2][j] = INTRA[j]
+        this.weights[3][j] = 16
+        j += 1
+    }
+    this.matrices!(src: args.src, count: 2)
+}
+
+pri func decoder.picture!(src: roslice base.u8) {
+    var v : base.u32
+    var i : base.u32
+    v = this.get!(src: args.src, n: 13)
+    if ((v & 7) == 0) or ((v & 7) > 3) {
+        this.failed = true
+        return nothing
+    }
+    this.kind = v & 3
+    v = this.get!(src: args.src, n: 16)
+    this.precision = 0
+    this.structure = 3
+    this.frame_only = true
+    this.conceal = false
+    this.nonlinear = false
+    this.intra_vlc = false
+    this.alternate = false
+    while (i < 2) and ((i + 1) < this.kind) {
+        v = this.get!(src: args.src, n: 4)
+        this.fullpel[i] = (not this.mpeg2) and ((v & 8) <> 0)
+        this.f_code[2*i] = v & 7
+        this.f_code[(2*i)+1] = v & 7
+        i += 1
+    }
+    while true {
+        v = this.get!(src: args.src, n: 1)
+        if v == 0 {
+            break
+        }
+        v = this.get!(src: args.src, n: 8)
+    }
+}
+
+pri func decoder.extension!(src: roslice base.u8) {
+    var id : base.u32
+    var v : base.u32
+    var i : base.u32
+    id = this.get!(src: args.src, n: 4)
+    if id == 1 {
+        this.mpeg2 = true
+        v = this.get!(src: args.src, n: 15)
+        this.progressive = (v & 64) <> 0
+        this.format = (v >> 4) & 3
+        this.width |= ((v >> 2) & 3) << 12
+        this.height |= (v & 3) << 12
+        if (this.format == 0) or (args.src.length() < 6) {
+            this.failed = true
+        }
+    } else if id == 2 {
+        v = this.get!(src: args.src, n: 4)
+        if (v & 1) <> 0 {
+            this.primaries = this.get!(src: args.src, n: 8)
+            this.transfer = this.get!(src: args.src, n: 8)
+            this.matrix = this.get!(src: args.src, n: 8)
+        }
+        v = this.get!(src: args.src, n: 15)
+        this.display_w = v >> 1
+        this.display_h = this.get!(src: args.src, n: 14)
+    } else if id == 3 {
+        this.matrices!(src: args.src, count: 4)
+    } else if id == 8 {
+        while i < 4 {
+            v = this.get!(src: args.src, n: 4)
+            this.f_code[i] = v & 15
+            i += 1
+        }
+        v = this.get!(src: args.src, n: 4)
+        this.precision = (v >> 2) & 3
+        this.structure = v & 3
+        v = this.get!(src: args.src, n: 10)
+        this.top_first = (v & 512) <> 0
+        this.frame_only = (v & 256) <> 0
+        this.conceal = (v & 128) <> 0
+        this.nonlinear = (v & 64) <> 0
+        this.intra_vlc = (v & 32) <> 0
+        this.alternate = (v & 16) <> 0
+        if (this.structure == 0) or (this.progressive and (this.structure <> 3)) {
+            this.failed = true
+        }
+    } else if (id == 5) or (id == 9) or (id == 10) {
+        this.failed = true
+    }
+}

@@ -30,9 +30,16 @@ struct native_opus_history* aac_history_opus(FILE* file);
 // A standalone MP3 table belongs to the pinned file. A successful first
 // publication transfers *own to the pool. Pass NULL for lookup only.
 struct mp3_seek_table* aac_history_mp3(FILE* file, struct mp3_seek_table** own);
-// Exact positions before Matroska Clusters or MP4 packets. AC-3 and
+// Exact positions before Matroska Clusters, MP4 packets or AVI audio
+// frames (including their offset within a chunk). AC-3 and
 // predictive ADPCM also save the pointer-free Wuffs decoder at that point.
-enum { AUDIO_POINT_PCM = 1, AUDIO_POINT_AC3_MKV, AUDIO_POINT_AC3_MP4 };
+enum {
+  AUDIO_POINT_PCM = 1,
+  AUDIO_POINT_AC3_MKV,
+  AUDIO_POINT_AC3_MP4,
+  AUDIO_POINT_AC3_RAW,
+  AUDIO_POINT_AVI_MPEG,
+};
 struct audio_seek_point {
   uint64_t offset, index, position, skip;
   int64_t ready_ns;

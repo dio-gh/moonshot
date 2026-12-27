@@ -21,6 +21,15 @@
 #include "wuffs-alac.c"
 #include "wuffs-flac.c"
 #include "wuffs-truehd.c"
+#ifdef WUFFS_VIEWER_CLASSIC
+#define WUFFS_CONFIG__MODULE__AMR
+#include "wuffs-amr.c"
+#ifdef WUFFS_VIEWER_AMR_WB
+#define WUFFS_CONFIG__MODULE__AMRWB
+#include "wuffs-amrwb.c"
+#endif
+#include "../../amr/amr.inc"
+#endif
 // This unit holds the viewer's Wuffs AAC, AAC transport (aacframe, included
 // by aac-pcm.h), MP3, AC-3, ADPCM (G.711), ALAC, FLAC and TrueHD
 // implementations. The Matroska adapter shares them, the decode helpers below
@@ -874,6 +883,12 @@ static const wchar_t* choose_format(mp4_index* index, size_t number, struct mp4_
     if (sound->format == MP4_SOUND_OPUS) return L"Opus";
     if (sound->format == MP4_SOUND_MP3) return L"MP3";
     if (sound->format == MP4_SOUND_FLAC) return L"FLAC";
+#ifdef WUFFS_VIEWER_CLASSIC
+    if (sound->format == MP4_SOUND_AMR_NB && sound->amr_frames_per_sample) return L"AMR-NB";
+#ifdef WUFFS_VIEWER_AMR_WB
+    if (sound->format == MP4_SOUND_AMR_WB && sound->amr_frames_per_sample) return L"AMR-WB";
+#endif
+#endif
     if (pcm_s16_known(sound->format)) return L"PCM";
     track->truehd = sound->format == MP4_SOUND_TRUEHD;
   }

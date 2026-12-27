@@ -1,0 +1,172 @@
+// Each block row draws from nine independent queues. Length fields
+// accommodate a whole row of symbols plus a 511-symbol lookahead.
+pri func video.length_bits(row: base.u32[..= 65536]) base.u32[..= 17] {
+    var width : base.u32
+    var n : base.u32
+    n = args.row + 511
+    while (n <> 0) and (width < 17) {
+        width += 1
+        n >>= 1
+    }
+    return width.min(no_more_than: 17)
+}
+
+pri func video.reset_plane!(columns: base.u32[..= 1024]) {
+    var i : base.u32
+    this.word = 0
+    this.pos = 0
+    this.buffered = 0
+    this.failed = false
+    this.high = 0
+    while i < 9 {
+        this.open[i] = true
+        this.ri[i] = 0
+        this.wi[i] = 0
+        this.width_bits[i] = this.length_bits(row: args.columns)
+        i += 1
+    }
+    this.width_bits[1] = this.length_bits(row: args.columns / 2)
+    this.width_bits[2] = this.length_bits(row: 64 * args.columns)
+    this.width_bits[3] = this.length_bits(row: 8 * args.columns)
+    this.width_bits[8] = this.length_bits(row: 48 * args.columns)
+}
+
+pri func video.take!(channel: base.u32[..= 8]) base.u32[..= 65535] {
+    var i : base.u32
+    i = this.ri[args.channel]
+    if (i >= this.wi[args.channel]) or (i >= 131072) {
+        this.failed = true
+        return 0
+    }
+    this.ri[args.channel] = i + 1
+    return this.values[args.channel][i] as base.u32
+}
+
+pri func video.dc!(src: roslice base.u8, channel: base.u32[..= 8], count: base.u32) base.bool {
+    var n : base.u32
+    var sign : base.u32
+    var d : base.u32
+    var i : base.u32
+    var accumulator : base.u32
+    if args.channel == 6 {
+        accumulator = this.read!(src: args.src, n: 11)
+    } else {
+        accumulator = this.read!(src: args.src, n: 10)
+        if accumulator <> 0 {
+            sign = this.read!(src: args.src, n: 1)
+            if sign <> 0 {
+                accumulator = 0 ~mod- accumulator
+            }
+        }
+    }
+    this.values[args.channel][0] = (accumulator & 65535) as base.u16
+    i = 1
+    while (i < args.count) and (i < 131072) {
+        if (i & 7) == 1 {
+            n = this.read!(src: args.src, n: 4)
+        }
+        if n <> 0 {
+            d = this.read!(src: args.src, n: n & 15)
+            if d <> 0 {
+                sign = this.read!(src: args.src, n: 1)
+                if sign <> 0 {
+                    accumulator ~mod-= d
+                } else {
+                    accumulator ~mod+= d
+                }
+            }
+        }
+        this.values[args.channel][i] = (accumulator & 65535) as base.u16
+        i += 1
+    }
+    return not this.failed
+}
+
+pri func video.bundle!(src: roslice base.u8, channel: base.u32[..= 8]) base.bool {
+    var n : base.u32
+    var one : base.u32
+    var run : base.u32
+    var v : base.u32
+    var h : base.u32
+    var sign : base.u32
+    var i : base.u32
+    var last : base.u32
+    var valid : base.bool
+    if (not this.open[args.channel]) or (this.ri[args.channel] < this.wi[args.channel]) {
+        return true
+    }
+    n = this.read!(src: args.src, n: this.width_bits[args.channel])
+    if n > 131071 {
+        return false
+    }
+    this.ri[args.channel] = 0
+    this.wi[args.channel] = n
+    if n == 0 {
+        this.open[args.channel] = false
+        return not this.failed
+    }
+    if (args.channel == 6) or (args.channel == 7) {
+        valid = this.dc!(src: args.src, channel: args.channel, count: n)
+        return valid
+    }
+    if args.channel <> 3 {
+        one = this.read!(src: args.src, n: 1)
+    }
+    while i < n {
+        run = 1
+        if args.channel == 2 {
+            // The previous high nibble selects the next high alphabet.
+            h = this.nibble!(src: args.src, slot: 2 + this.high)
+            this.high = h
+            v = this.nibble!(src: args.src, slot: 18)
+            v |= h << 4
+        } else if args.channel == 3 {
+            v = this.nibble!(src: args.src, slot: 19)
+            h = this.nibble!(src: args.src, slot: 19)
+            v |= h << 4
+        } else if (args.channel == 4) or (args.channel == 5) {
+            if one <> 0 {
+                v = this.read!(src: args.src, n: 4)
+            } else {
+                v = this.nibble!(src: args.src, slot: 20 + (args.channel & 1))
+            }
+            if v <> 0 {
+                sign = this.read!(src: args.src, n: 1)
+                if sign <> 0 {
+                    v = 0 ~mod- v
+                }
+            }
+        } else if one <> 0 {
+            v = this.read!(src: args.src, n: 4)
+        } else if args.channel == 8 {
+            v = this.nibble!(src: args.src, slot: 22)
+        } else {
+            v = this.nibble!(src: args.src, slot: args.channel & 1)
+            if v >= 12 {
+                if v == 15 {
+                    run = 32
+                } else {
+                    run = (v - 11) * 4
+                }
+                v = last
+            } else {
+                last = v
+            }
+        }
+        if one <> 0 {
+            run = n
+        }
+        if (run > (n ~sat- i)) or this.failed {
+            return false
+        }
+        while run > 0 {
+            if i >= 131072 {
+                return false
+            }
+            this.values[args.channel][i] = (v & 65535) as base.u16
+            i += 1
+            run -= 1
+        }
+    }
+    return true
+}

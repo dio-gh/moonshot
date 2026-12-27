@@ -41,6 +41,10 @@ typedef char command_char;
 // The probe also selects AVC and HEVC tracks, which play through avc-play.c.
 #define VIEWER_SELECTS_AVC 1
 #include "viewer_select.h"
+#ifdef WUFFS_VIEWER_CLASSIC
+#include "matroska_classic.h"
+#include "../avi/avi.h"
+#endif
 #endif
 #else
 #define WUFFS_CONFIG__MODULE__BASE__CORE
@@ -140,6 +144,9 @@ struct track_entry {
 #ifdef VIEWER_SELECTS_AVC
   bool is_avc;
   bool is_hevc;
+#ifdef WUFFS_VIEWER_CLASSIC
+  enum matroska_classic_id classic;
+#endif
 #endif
   bool disabled;
   bool nondefault;
@@ -247,6 +254,7 @@ struct extractor {
   bool consider_avc;
   bool selected_avc;
   bool selected_hevc;
+  bool selected_classic;
 #endif
   bool saw_unknown_video;
   const char* unsupported;
@@ -440,6 +448,10 @@ static bool read_track_field(struct extractor* extractor,
       track->is_avc = extractor->consider_avc && !strcmp(id, "V_MPEG4/ISO/AVC");
       track->is_hevc = extractor->consider_avc && element->size == 16 && !strcmp(id, "V_MPEGH/ISO/HEVC");
       track->supported_codec |= track->is_avc || track->is_hevc;
+#ifdef WUFFS_VIEWER_CLASSIC
+      track->classic = extractor->consider_avc ? matroska_classic_id(id) : MKV_UNKNOWN;
+      track->supported_codec |= track->classic != MKV_UNKNOWN;
+#endif
 #endif
 #else
       track->supported_codec = !strcmp(id, VIDEO_CODEC_ID);
@@ -639,6 +651,15 @@ static bool finish_track(struct extractor* extractor) {
   }
   matroska_content_encodings_free(&track->content);
 #endif
+#if defined(VIEWER_SELECTS_AVC) && defined(WUFFS_VIEWER_CLASSIC)
+  // A default VfW track with an unsupported compression code must not
+  // displace another playable track. Inspect after private decompression.
+  if (!reason && track->classic == MKV_VFW) {
+    avi_track vfw = {0};
+    if (!avi_vfw_header(&vfw, track->metadata.private_data, (size_t)track->codec_private_size) ||
+        !vfw.codec) reason = "unsupported Video for Windows track";
+  }
+#endif
   if (reason) {
 #ifdef WUFFS_VIEWER_AV1
     // Signal a packaging error if every matching track fails these checks.
@@ -664,6 +685,9 @@ static bool finish_track(struct extractor* extractor) {
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = track->is_avc;
   extractor->selected_hevc = track->is_hevc;
+#ifdef WUFFS_VIEWER_CLASSIC
+  extractor->selected_classic = track->classic != MKV_UNKNOWN;
+#endif
 #endif
 #endif
 #ifdef WUFFS_VP9_VIEWER
@@ -695,6 +719,7 @@ static void drop_disabled_selection(struct extractor* extractor) {
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = false;
   extractor->selected_hevc = false;
+  extractor->selected_classic = false;
 #endif
 #endif
 }
@@ -1647,6 +1672,7 @@ enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choi
   if (!okay) return VP9_VIDEO_ERROR;
   choice->codec = extractor.selected_hevc ? VIEWER_VIDEO_HEVC :
                   extractor.selected_avc ? VIEWER_VIDEO_AVC :
+                  extractor.selected_classic ? VIEWER_VIDEO_CLASSIC :
                   extractor.selected_av1 ? VIEWER_VIDEO_AV1 : VIEWER_VIDEO_VP9;
   choice->track = extractor.selected_track;
   return VP9_VIDEO_COMPLETE;

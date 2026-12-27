@@ -1,0 +1,437 @@
+// Host storage for MPEG-4 Part 2 and RealVideo 2.0. The two anchor surfaces remain in coded
+// dimensions. A third surface receives both reference pictures and B-VOPs.
+#include "../classic/codec.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define WUFFS_IMPLEMENTATION
+#define WUFFS_CONFIG__MODULES
+#define WUFFS_CONFIG__MODULE__MPEG4
+#ifndef WUFFS_VIEWER_CLASSIC
+#define WUFFS_CONFIG__MODULE__BASE
+#endif
+// Clang on Windows omits AVX2 declarations at the portable target.
+// Wuffs enables the relevant function only after a CPU feature check.
+#if defined(__clang__) && defined(_MSC_VER) && defined(_M_X64) && \
+    !defined(WUFFS_CONFIG__AVOID_CPU_ARCH) && !defined(__AVX2__)
+#include <immintrin.h>
+#include <avxintrin.h>
+#include <avx2intrin.h>
+#endif
+#include "wuffs-mpeg4.c"
+
+enum {
+  M4_PICTURE = 1, M4_LAYER = 2, M4_CODED = 4,
+  M4_REORDER = 8, M4_PACKED = 16, M4_TYPE_SHIFT = 8,
+};
+
+struct m4_state {
+  wuffs_mpeg4__decoder* decoder;
+  bool use_extra;
+#ifdef WUFFS_VIEWER_RV20
+  bool rv20;
+#endif
+  unsigned refs;
+  uint32_t width, height;
+  size_t surface_size, visible_size, map_size;
+  uint8_t* older;
+  uint8_t* newer;
+  uint8_t* work;
+  uint8_t* map;
+  uint8_t* visible;
+};
+
+static const char* m4_scan(struct m4_state* s, const uint8_t* data, size_t length) {
+  if (!data || !length || length > VP9_PLAY_PACKET_LIMIT) {
+    return "Invalid MPEG-4 Visual packet size";
+  }
+  wuffs_base__slice_u8 src = wuffs_base__make_slice_u8((uint8_t*)data, length);
+#ifdef WUFFS_VIEWER_RV20
+  if (s->rv20) return wuffs_mpeg4__decoder__rv_scan(s->decoder, src).repr;
+#endif
+  return wuffs_mpeg4__decoder__scan(s->decoder, src).repr;
+}
+
+static void m4_close(void* state) {
+  struct m4_state* s = state;
+  if (!s) return;
+  free(s->decoder);
+  free(s->older);
+  free(s->newer);
+  free(s->work);
+  free(s->map);
+  free(s->visible);
+  free(s);
+}
+
+static const char* m4_open(void** state, const struct classic_config* config) {
+  *state = NULL;
+  struct m4_state* s = calloc(1, sizeof(*s));
+  if (!s || !(s->decoder = wuffs_mpeg4__decoder__alloc())) {
+    m4_close(s);
+    return "Cannot allocate MPEG-4 Visual decoder";
+  }
+  if (config->extra_len) {
+    const char* error = m4_scan(s, config->extra, config->extra_len);
+    if (error) {
+      m4_close(s);
+      return error;
+    }
+    s->use_extra = (wuffs_mpeg4__decoder__flags(s->decoder) & M4_LAYER) != 0;
+  }
+  *state = s;
+  return NULL;
+}
+
+static const char* m4_inspect(void* state, const uint8_t* data, size_t length,
+                              struct classic_packet* packet) {
+  struct m4_state* s = state;
+  *packet = (struct classic_packet){0};
+  if ((!data && length) || length > VP9_PLAY_PACKET_LIMIT) {
+    return "Invalid MPEG-4 Visual packet size";
+  }
+  size_t pos = 0;
+  while (pos < length) {
+    const char* error = m4_scan(s, data + pos, length - pos);
+    if (error) return error;
+    size_t n = wuffs_mpeg4__decoder__get_consumed(s->decoder);
+    if (!n || n > length - pos) return "Invalid MPEG-4 Visual start code";
+    uint32_t flags = wuffs_mpeg4__decoder__flags(s->decoder);
+    if (flags & M4_LAYER) s->use_extra = false;
+    if (flags & M4_PICTURE) {
+      if (packet->count >= CLASSIC_MAX_UNITS) return "Too many MPEG-4 Visual pictures";
+      struct classic_unit* u = &packet->unit[packet->count++];
+      u->offset = pos;
+      u->length = n;
+      u->repeat = !(flags & M4_CODED);
+      u->key = ((flags >> M4_TYPE_SHIFT) == 0) && !u->repeat &&
+               ((flags & M4_LAYER) || s->use_extra);
+      u->b_picture = (flags >> M4_TYPE_SHIFT) == 2;
+      u->reorder = (flags & M4_REORDER) != 0;
+      u->packed = (flags & M4_PACKED) != 0;
+    }
+    pos += n;
+  }
+  return NULL;
+}
+
+static const char* m4_alloc(struct m4_state* s) {
+  uint32_t w = wuffs_mpeg4__decoder__get_width(s->decoder);
+  uint32_t h = wuffs_mpeg4__decoder__get_height(s->decoder);
+  if (!vp9_play_valid_dimensions(w, h)) return "Invalid MPEG-4 Visual dimensions";
+  if (s->width) {
+    if (s->width != w || s->height != h) return "MPEG-4 Visual resize unsupported";
+    return NULL;
+  }
+  s->width = w;
+  s->height = h;
+  size_t blocks = (size_t)((w + 15) / 16) * ((h + 15) / 16);
+  s->surface_size = blocks * 384;
+  s->map_size = blocks * 40;
+#ifdef WUFFS_VIEWER_RV20
+  // RV20 keeps a second motion map for bidirectional prediction.
+  if (s->rv20) s->map_size = blocks * 72;
+#endif
+  s->visible_size = (size_t)w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2);
+  s->work = malloc(s->surface_size);
+  s->older = malloc(s->surface_size);
+  s->newer = malloc(s->surface_size);
+  s->map = malloc(s->map_size);
+  if (s->surface_size != s->visible_size) s->visible = malloc(s->visible_size);
+  if (!s->work || !s->older || !s->newer || !s->map ||
+      ((s->surface_size != s->visible_size) && !s->visible)) {
+    return "Cannot allocate MPEG-4 Visual pictures";
+  }
+  return NULL;
+}
+
+static void m4_output(struct m4_state* s, uint8_t* pic, struct vp9_play_frame* f) {
+  *f = (struct vp9_play_frame){0};
+  f->width = f->stride = s->width;
+  f->render_width = wuffs_mpeg4__decoder__render_width(s->decoder);
+  uint32_t signal = wuffs_mpeg4__decoder__color_signal(s->decoder);
+  f->color_range = signal >> 24;
+  f->primaries = (signal >> 16) & 255;
+  f->transfer = (signal >> 8) & 255;
+  f->matrix = signal & 255;
+  switch (f->matrix) {
+    case 1: f->color_space = 2; break;
+    case 4: f->color_space = 8; break;
+    case 5: case 6: f->color_space = 1; break;
+    case 7: f->color_space = 4; break;
+    case 9: f->color_space = 5; break;
+    default: f->color_space = s->height >= 720 ? 2 : 1; break;
+  }
+  f->height = f->render_height = f->storage_height = s->height;
+  f->bytes = s->visible_size;
+  f->depth = 8;
+  f->i420 = pic;
+  if (!s->visible) return;
+  uint8_t* out = s->visible;
+  for (int c = 0; c < 3; c++) {
+    size_t w = (s->width + !!c) >> !!c;
+    size_t h = (s->height + !!c) >> !!c;
+    size_t stride = ((s->width + 15) & ~15u) >> !!c;
+    size_t rows = ((s->height + 15) & ~15u) >> !!c;
+    for (size_t y = 0; y < h; y++) {
+      memcpy(out, pic + y * stride, w);
+      out += w;
+    }
+    pic += rows * stride;
+  }
+  f->i420 = s->visible;
+}
+
+static const char* m4_picture(struct m4_state* s, const uint8_t* data, size_t length,
+                              struct vp9_play_frame* frame) {
+  const char* error;
+  uint32_t flags = wuffs_mpeg4__decoder__flags(s->decoder);
+  if (!(flags & M4_PICTURE)) return "MPEG-4 Visual picture missing";
+  if (!(flags & M4_CODED)) {
+    if (!s->refs) return "Uncoded MPEG-4 Visual picture lacks reference";
+    m4_output(s, s->newer, frame);
+    return NULL;
+  }
+  uint32_t kind = flags >> M4_TYPE_SHIFT;
+  if (s->refs < kind) return "MPEG-4 Visual reference missing";
+  if ((error = m4_alloc(s))) return error;
+  uint8_t* previous = kind == 2 ? s->older : s->newer;
+#ifdef WUFFS_VIEWER_RV20
+  error = (s->rv20 ? wuffs_mpeg4__decoder__rv_picture : wuffs_mpeg4__decoder__picture)(
+#else
+  error = wuffs_mpeg4__decoder__picture(
+#endif
+      s->decoder,
+      wuffs_base__make_slice_u8((uint8_t*)data, length),
+      wuffs_base__make_slice_u8(s->work, s->surface_size),
+      wuffs_base__make_slice_u8(previous, kind ? s->surface_size : 0),
+      wuffs_base__make_slice_u8(s->newer, kind == 2 ? s->surface_size : 0),
+      wuffs_base__make_slice_u8(s->map, s->map_size)).repr;
+  if (error) return error;
+  m4_output(s, s->work, frame);
+  if (kind != 2) {
+    uint8_t* swap = s->older;
+    s->older = s->newer;
+    s->newer = s->work;
+    s->work = swap;
+    if (s->refs < 2) s->refs++;
+  }
+  return NULL;
+}
+
+static const char* m4_decode(void* state, const uint8_t* data, size_t length,
+                             struct vp9_play_frame* frame) {
+  const char* error = m4_scan(state, data, length);
+  return error ? error : m4_picture(state, data, length, frame);
+}
+
+const struct classic_codec classic_mpeg4 = {m4_open, m4_inspect, m4_decode, m4_close};
+
+#ifdef WUFFS_VIEWER_RV20
+static const char* rv20_open(void** state, const struct classic_config* config) {
+  *state = NULL;
+  if (!config->extra || !config->extra_len) return "Missing RealVideo configuration";
+  struct classic_config empty = {0};
+  const char* error = m4_open(state, &empty);
+  if (error) return error;
+  struct m4_state* s = *state;
+  s->rv20 = true;
+  error = wuffs_mpeg4__decoder__rv_config(s->decoder,
+      wuffs_base__make_slice_u8((uint8_t*)config->extra, config->extra_len),
+      config->width, config->height).repr;
+  if (error) {
+    m4_close(s);
+    *state = NULL;
+  }
+  return error;
+}
+
+static const char* rv20_inspect(void* state, const uint8_t* data, size_t length,
+                                 struct classic_packet* packet) {
+  struct m4_state* s = state;
+  *packet = (struct classic_packet){0};
+  const char* error = m4_scan(s, data, length);
+  if (error) return error;
+  uint32_t flags = wuffs_mpeg4__decoder__flags(s->decoder);
+  struct classic_unit* u = &packet->unit[0];
+  u->length = length;
+  u->key = (flags >> M4_TYPE_SHIFT) == 0;
+  u->b_picture = (flags >> M4_TYPE_SHIFT) == 2;
+  u->reorder = (flags & M4_REORDER) != 0;
+  packet->count = 1;
+  return NULL;
+}
+
+const struct classic_codec classic_rv20 = {rv20_open, rv20_inspect, m4_decode, m4_close};
+#endif
+
+#ifdef WUFFS_VIEWER_CLASSIC
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "group.h"
+
+enum { M4_INPUT_LIMIT = 4 * 1024 * 1024, M4_GROUP_LIMIT = 36 * 1024 * 1024 };
+
+struct m4_job {
+  struct m4_state* state;
+  uint8_t* input;
+  size_t size;
+  PTP_WORK token;
+  // Borrowed only for the duration of a run.
+  uint8_t* past;
+  uint8_t* future;
+  uint8_t* map;
+  struct m4_result* out;
+};
+
+struct m4_group {
+  struct m4_state* primary;
+  struct m4_job jobs[M4_B_SLOTS];
+  uint8_t* spare;
+  bool indexed, disable;
+};
+
+// Each worker owns a Wuffs decoder, including predictor storage. These
+// decoders see the same headers as the primary, irrespective of which
+// bodies they reconstruct. scan_unit follows an inspector-split packet.
+static const char* m4_header(struct m4_state* s, const uint8_t* data, size_t size,
+                             bool b, bool verify) {
+  const char* err = verify ? m4_scan(s, data, size) : wuffs_mpeg4__decoder__scan_unit(s->decoder,
+      wuffs_base__make_slice_u8((uint8_t*)data, size)).repr;
+  if (err) return err;
+  uint32_t f = wuffs_mpeg4__decoder__flags(s->decoder);
+  if ((f & (M4_PICTURE | M4_CODED | M4_PACKED)) != (M4_PICTURE | M4_CODED) ||
+      b != ((f >> M4_TYPE_SHIFT) == 2) ||
+      wuffs_mpeg4__decoder__get_consumed(s->decoder) != size)
+    return "Invalid MPEG-4 Visual picture";
+  if (wuffs_mpeg4__decoder__get_width(s->decoder) != s->width ||
+      wuffs_mpeg4__decoder__get_height(s->decoder) != s->height)
+    return "MPEG-4 Visual resize unsupported";
+  return NULL;
+}
+
+static VOID CALLBACK m4_b_decode(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
+  (void)instance;
+  (void)work;
+  struct m4_job* j = context;
+  struct m4_state* s = j->state;
+  j->out->error = wuffs_mpeg4__decoder__picture(s->decoder,
+      wuffs_base__make_slice_u8(j->input, j->size),
+      wuffs_base__make_slice_u8(s->work, s->surface_size),
+      wuffs_base__make_slice_u8(j->past, s->surface_size),
+      wuffs_base__make_slice_u8(j->future, s->surface_size),
+      wuffs_base__make_slice_u8(j->map, s->map_size)).repr;
+  if (!j->out->error) m4_output(s, s->work, &j->out->frame);
+}
+
+void m4_group_close(struct m4_group* g) {
+  if (!g) return;
+  for (unsigned i = 0; i < M4_B_SLOTS; ++i) {
+    struct m4_job* j = &g->jobs[i];
+    if (j->token) CloseThreadpoolWork(j->token);
+    free(j->input);
+    m4_close(j->state);
+  }
+  free(g->spare);
+  free(g);
+}
+
+struct m4_group* m4_group_open(void* decoder, const struct classic_config* config, bool indexed) {
+  struct m4_state* s = decoder;
+  if (!s->width || (uint64_t)s->width * s->height > 3840 * 2160) return NULL;
+  uint64_t lane = (uint64_t)sizeof__wuffs_mpeg4__decoder() + sizeof(*s) + s->surface_size +
+      (s->visible ? s->visible_size : 0) + M4_INPUT_LIMIT;
+  if (sizeof(struct m4_group) + s->map_size + M4_B_SLOTS * lane > M4_GROUP_LIMIT) return NULL;
+  struct m4_group* g = calloc(1, sizeof(*g));
+  if (!g) return NULL;
+  g->primary = s;
+  g->indexed = indexed;
+  for (unsigned i = 0; i < M4_B_SLOTS; ++i) {
+    void* state = NULL;
+    if (m4_open(&state, config)) {
+      m4_group_close(g);
+      return NULL;
+    }
+    struct m4_state* w = state;
+    g->jobs[i].state = w;
+    w->width = s->width;
+    w->height = s->height;
+    w->visible_size = s->visible_size;
+    w->surface_size = s->surface_size;
+    w->map_size = s->map_size;
+  }
+  return g;
+}
+
+bool m4_group_follow(struct m4_group* g, const uint8_t* src, size_t size) {
+  if (g->disable || wuffs_mpeg4__decoder__get_consumed(g->primary->decoder) != size)
+    return false;
+  for (unsigned i = 0; i < M4_B_SLOTS; ++i)
+    if (m4_header(g->jobs[i].state, src, size, false, false)) return false;
+  return true;
+}
+
+bool m4_group_retain(struct m4_group* g, unsigned slot, const uint8_t* src, size_t size) {
+  struct m4_state* s = g->primary;
+  if (g->disable || s->refs < 2 || size > M4_INPUT_LIMIT || slot >= M4_B_SLOTS) return false;
+  // Delay all picture and thread pool allocations until the first B.
+  if (!g->spare) {
+    g->spare = malloc(s->map_size);
+    if (!g->spare) return false;
+    for (unsigned i = 0; i < M4_B_SLOTS; ++i) {
+      struct m4_job* j = &g->jobs[i];
+      j->state->work = malloc(s->surface_size);
+      if (s->visible) j->state->visible = malloc(s->visible_size);
+      j->input = malloc(M4_INPUT_LIMIT);
+      j->token = CreateThreadpoolWork(m4_b_decode, j, NULL);
+      if (!j->state->work || (s->visible && !j->state->visible) || !j->input || !j->token)
+        return false;
+    }
+  }
+  memcpy(g->jobs[slot].input, src, size);
+  g->jobs[slot].size = size;
+  return true;
+}
+
+void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
+                  const uint8_t* src, size_t size, struct m4_result* anchor) {
+  struct m4_state* s = g->primary;
+  unsigned active = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    struct m4_job* j = &g->jobs[i];
+    b[i].error = m4_header(s, j->input, j->size, true, g->indexed);
+    for (unsigned k = i; !b[i].error && k < M4_B_SLOTS; ++k)
+      b[i].error = m4_header(g->jobs[k].state, j->input, j->size, true, false);
+    if (b[i].error) break;
+    j->past = s->older;
+    j->future = s->newer;
+    j->map = s->map;
+    j->out = &b[i];
+    SubmitThreadpoolWork(j->token);
+    ++active;
+  }
+  if (active == count && anchor) {
+    // All B pictures only read the two references and the future
+    // motion map. The next anchor writes a different surface and map.
+    // Rotating the primary's pointers cannot affect captured pointers.
+    // An indexed file may have changed since inspection. Verify
+    // picture kind and span before giving it the fresh motion map.
+    anchor->error = m4_header(s, src, size, false, g->indexed);
+    if (!anchor->error) {
+      uint8_t* prior = s->map;
+      s->map = g->spare;
+      g->spare = prior;
+      anchor->error = m4_picture(s, src, size, &anchor->frame);
+    }
+  }
+  for (unsigned i = 0; i < active; ++i)
+    WaitForThreadpoolWorkCallbacks(g->jobs[i].token, FALSE);
+  // Earlier lanes still need the headers for later B pictures.
+  for (unsigned i = 0; i < active; ++i) {
+    if (b[i].error) return;
+    for (unsigned k = 0; k < i; ++k)
+      if (m4_header(g->jobs[k].state, g->jobs[i].input, g->jobs[i].size, true, false))
+        g->disable = true;
+  }
+}
+#endif

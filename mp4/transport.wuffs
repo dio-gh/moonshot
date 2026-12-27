@@ -1,0 +1,337 @@
+// ITU-T H.222.0 (08/2023), 2.4.3–2.4.4. Select the first program
+// described by a current PAT and its first AVC and MPEG audio streams.
+// The host supplies individual packets. A positive sync probe is only a
+// routing hint, never a substitute for validating the tables and PES.
+
+pub func transport_prefix(src: roslice base.u8) base.u32 {
+    if args.src.length() >= 752 {
+        if (args.src[0] == 71) and (args.src[188] == 71) and (args.src[376] == 71) and (args.src[564] == 71) {
+            return 188
+        }
+        if (args.src.length() >= 768) and (args.src[4] == 71) and (args.src[196] == 71) and
+                (args.src[388] == 71) and (args.src[580] == 71) {
+            return 192
+        }
+        if (args.src.length() >= 816) and (args.src[0] == 71) and (args.src[204] == 71) and
+                (args.src[408] == 71) and (args.src[612] == 71) {
+            return 204
+        }
+    }
+    return 0
+}
+
+pub struct transport?(
+    program : base.u32,
+    map_pid : base.u32,
+    video : base.u32,
+    motion : base.u32,
+    sound : base.u32,
+    audio_type : base.u32,
+    mapped : base.bool,
+    used : array[2] base.u32,
+    stamp : base.u64,
+) + (
+    tables : array[2] array[1024] base.u8,
+    pes : program_packet,
+)
+
+pub func transport.have_map() base.u32 {
+    if this.mapped {
+        return 1
+    }
+    return 0
+}
+
+pub func transport.video_pid() base.u32 {
+    return this.video
+}
+
+// Keep AVC selection stable if the program has both kinds of video.
+pub func transport.mpeg_video_pid() base.u32 {
+    if this.video <> 0 {
+        return 0
+    }
+    return this.motion
+}
+
+pub func transport.audio_pid() base.u32 {
+    return this.sound
+}
+
+pub func transport.sound_type() base.u32 {
+    return this.audio_type
+}
+
+pub func transport.pts_plus_one() base.u64 {
+    return this.stamp
+}
+
+// Return a packed header: low byte is the payload offset (188 if none),
+// bits 8..20 PID, bit 21 start, bits 22..25 continuity, bit 26 clock
+// discontinuity, bit 27 unusable payload (scrambling or a transport error).
+pub func transport_packet(src: roslice base.u8) base.u32 {
+    var n : base.u32
+    var word : base.u32
+    var code : base.u32
+    if args.src.length() < 188 {
+        return 0
+    }
+    word = args.src.peek_u32be()
+    if ((word >> 24) <> 71) or ((word & 48) == 0) {
+        return 0
+    }
+    code = (word & 0x001F_FF00) | ((word & 15) << 22)
+    if (word & 0x0040_0000) <> 0 {
+        code |= 0x0020_0000
+    }
+    if (word & 0x0080_00C0) <> 0 {
+        code |= 0x0800_0000
+    }
+    n = 4
+    if (word & 32) <> 0 {
+        n = 5 + (args.src[4] as base.u32)
+        if (n > 5) and ((args.src[5] & 128) <> 0) {
+            code |= 0x0400_0000
+        }
+    }
+    if (word & 16) <> 0 {
+        if n >= 188 {
+            return 0
+        }
+    } else if n <> 188 {
+        return 0
+    }
+    return code | n
+}
+
+pri func transport.section!(src: roslice base.u8, kind: base.u32[..= 1]) base.bool {
+    var p : roslice base.u8
+    var id : base.u32
+    var pid : base.u32
+    var fmt : base.u32
+    var skip : base.u64
+    var video : base.u32
+    var motion : base.u32
+    var sound : base.u32
+    var audio_type : base.u32
+    if args.src.length() < 12 {
+        return false
+    }
+    if ((args.src[1] & 0xF0) <> 0xB0) or (not this.pes.check_crc(src: args.src)) {
+        return false
+    }
+    if ((args.src[5] & 1) == 0) or (args.src[6] <> 0) {
+        return true
+    }
+    if args.kind == 0 {
+        if args.src[0] <> 0 {
+            return false
+        }
+        p = args.src[8 ..]
+        while p.length() >= 8 {
+            id = p.peek_u16be() as base.u32
+            pid = p.peek_u32be() & 8191
+            if id <> 0 {
+                if (pid < 16) or (pid == 8191) {
+                    return false
+                }
+                if (this.program <> 0) and ((this.map_pid <> pid) or (this.program <> id)) {
+                    return false
+                }
+                this.map_pid = pid
+                this.program = id
+                return true
+            }
+            p = p[4 ..]
+        }
+        return p.length() == 4
+    }
+    if (args.src[0] <> 2) or (args.src[7] <> 0) {
+        return false
+    }
+    id = args.src[3 .. 5].peek_u16be() as base.u32
+    if id <> this.program {
+        return true
+    }
+    skip = 12 + ((args.src[10 .. 12].peek_u16be() as base.u64) & 4095)
+    if skip > args.src.length() {
+        return false
+    }
+    p = args.src[skip ..]
+    while p.length() >= 9 {
+        fmt = p[0] as base.u32
+        pid = (p[1 .. 3].peek_u16be() as base.u32) & 8191
+        skip = 5 + ((p[3 .. 5].peek_u16be() as base.u64) & 4095)
+        if (skip > p.length()) or (pid < 16) or (pid == 8191) or (pid == this.map_pid) {
+            return false
+        }
+        if (fmt == 27) and (video == 0) {
+            video = pid
+        }
+        if ((fmt == 1) or (fmt == 2)) and (motion == 0) {
+            motion = pid
+        }
+        if ((fmt == 3) or (fmt == 4) or (fmt == 15)) and (sound == 0) {
+            sound = pid
+            audio_type = fmt
+        }
+        p = p[skip ..]
+    }
+    if (p.length() <> 4) or ((video <> 0) and (video == sound)) {
+        return false
+    }
+    if (motion <> 0) and ((motion == video) or (motion == sound)) {
+        return false
+    }
+    if this.mapped and ((this.video <> video) or (this.motion <> motion) or (this.sound <> sound) or (this.audio_type <> audio_type)) {
+        return false
+    }
+    this.mapped = true
+    this.video = video
+    this.motion = motion
+    this.sound = sound
+    this.audio_type = audio_type
+    return true
+}
+
+// Assemble sections split across TS packets. Only the current section's
+// declared bytes are presented to the CRC and table reader.
+pub func transport.observe!(header: base.u32, src: roslice base.u8) base.u32 {
+    var p : roslice base.u8
+    var k : base.u32[..= 1]
+    var off : base.u64
+    var pid : base.u32
+    var status_code : base.u32
+    pid = (args.header >> 8) & 8191
+    if pid <> 0 {
+        if pid <> this.map_pid {
+            return 1
+        }
+        k = 1
+    }
+    off = (args.header & 255) as base.u64
+    if ((args.header & 0x0800_0000) <> 0) or (off > args.src.length()) {
+        return 0
+    }
+    p = args.src[off ..]
+    if (args.header & 0x0020_0000) <> 0 {
+        if p.length() < 1 {
+            return 0
+        }
+        off = 1 + (p[0] as base.u64)
+        if off > p.length() {
+            return 0
+        }
+        // A pointer field can introduce the last bytes of the previous
+        // section before the first byte of a new section in this packet.
+        if this.used[k] <> 0 {
+            status_code = this.append_section!(src: p[1 .. off], kind: k)
+            if (status_code == 0) or (this.used[k] <> 0) {
+                return 0
+            }
+        }
+        p = p[off ..]
+    } else if this.used[k] == 0 {
+        return 1
+    }
+    status_code = this.append_section!(src: p, kind: k)
+    return status_code
+}
+
+pri func transport.append_section!(src: roslice base.u8, kind: base.u32[..= 1]) base.u32 {
+    var p : roslice base.u8
+    var i : base.u32
+    var n : base.u32
+    var k : base.u32[..= 1]
+    var good : base.bool
+
+    k = args.kind
+    i = this.used[k]
+    p = args.src
+    while p.length() > 0 {
+        if i >= 1024 {
+            return 0
+        }
+        this.tables[k][i] = p[0]
+        p = p[1 ..]
+        i += 1
+        if i >= 3 {
+            n = 3 + ((this.tables[k][1 .. 3].peek_u16be() as base.u32) & 4095)
+            if n > 1024 {
+                return 0
+            }
+            if i == n {
+                good = this.section!(src: this.tables[k][.. i], kind: k)
+                if not good {
+                    return 0
+                }
+                i = 0
+                break
+            }
+        }
+    }
+    this.used[k] = i
+    return 1
+}
+
+// Audio PES packets have a finite length. Dispatch as soon as the last
+// payload byte arrives, even if the next audio packet is distant.
+pub func transport_audio_extent(src: roslice base.u8) base.u32 {
+    if args.src.length() < 6 {
+        return 0
+    }
+    return 6 + (args.src[4 .. 6].peek_u16be() as base.u32)
+}
+
+// PES length zero is legal only for video in a transport stream.
+// A nonzero length must account for the entire collected packet.
+pub func transport.pes_header!(src: roslice base.u8, audio: base.bool) base.u32 {
+    var id : base.u32
+    var n : base.u64
+    var end : base.u64
+    var tag : base.u32
+    var dts : base.u64
+    this.stamp = 0
+    if args.src.length() < 9 {
+        return 0
+    }
+    if (args.src.peek_u24be_as_u32() <> 1) or ((args.src[6] & 0xF0) <> 0x80) {
+        return 0
+    }
+    id = args.src[3] as base.u32
+    n = args.src[4 .. 6].peek_u16be() as base.u64
+    if args.audio {
+        if ((id & 0xE0) <> 0xC0) or (n == 0) {
+            return 0
+        }
+    } else if (id & 0xF0) <> 0xE0 {
+        return 0
+    }
+    if (n <> 0) and ((n + 6) <> args.src.length()) {
+        return 0
+    }
+    end = 9 + (args.src[8] as base.u64)
+    tag = (args.src[7] as base.u32) >> 6
+    if (end >= args.src.length()) or (tag == 1) {
+        return 0
+    }
+    if tag >= 2 {
+        if end < 14 {
+            return 0
+        }
+        this.stamp = this.pes.time_value(src: args.src[9 ..], tag: tag)
+        if this.stamp == 0 {
+            return 0
+        }
+        if tag == 3 {
+            if (end < 19) or (args.src.length() < 19) {
+                return 0
+            }
+            dts = this.pes.time_value(src: args.src[14 ..], tag: 1)
+            if dts == 0 {
+                return 0
+            }
+        }
+    }
+    return end as base.u32
+}

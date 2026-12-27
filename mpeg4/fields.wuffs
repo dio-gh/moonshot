@@ -1,0 +1,234 @@
+// Interlaced prediction. Field vectors are kept in field-line units.
+// Predictors for frame-coded neighbors use the average of both vectors,
+// with the vertical scale doubled before the average.
+pri func decoder.halve(value: base.u32) base.u32 {
+    if args.value >= 0x80000000 {
+        return 0 ~mod- ((0 ~mod- args.value) >> 1)
+    }
+    return args.value >> 1
+}
+
+pri func decoder.neighbor(map: roslice base.u8, mb: base.u32, index: base.u32) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    var flags : base.u32
+    var sum : base.u32
+    if this.interlaced {
+        flags = this.map_word(map: args.map, mb: args.mb, index: 0)
+        if (flags & 4) <> 0 {
+            if (args.index & 1) == 0 {
+                a = this.map_word(map: args.map, mb: args.mb, index: 2)
+                b = this.map_word(map: args.map, mb: args.mb, index: 4)
+                return a ~mod+ b
+            }
+            a = this.map_word(map: args.map, mb: args.mb, index: 1)
+            b = this.map_word(map: args.map, mb: args.mb, index: 3)
+            sum = a ~mod+ b
+            return ((sum >> 1) | (sum & 0x80000000)) | (sum & 1)
+        }
+    }
+    return this.map_word(map: args.map, mb: args.mb, index: args.index)
+}
+
+pri func decoder.select_fields!(src: slice base.u8, forward: base.bool, backward: base.bool) {
+    var pair : base.u32
+    this.field_motion = true
+    if args.forward {
+        pair = this.read!(src: args.src, n: 2)
+        this.field_select = pair
+    }
+    if args.backward {
+        pair = this.read!(src: args.src, n: 2)
+        this.field_select |= pair ~mod<< 2
+    }
+}
+
+pri func decoder.p_fields!(src: slice base.u8, map: slice base.u8, col: base.u32) {
+    var x : base.u32
+    var y : base.u32
+    x = this.predict_vector(map: args.map, block: 0, axis: 0, col: args.col)
+    y = this.halve(value: this.predict_vector(map: args.map, block: 0, axis: 1, col: args.col))
+    this.vectors[0] = this.motion!(src: args.src, pred: x, code: this.fwd)
+    this.vectors[1] = this.motion!(src: args.src, pred: y, code: this.fwd)
+    this.vectors[2] = this.motion!(src: args.src, pred: x, code: this.fwd)
+    this.vectors[3] = this.motion!(src: args.src, pred: y, code: this.fwd)
+}
+
+pri func decoder.b_fields!(src: slice base.u8, back: base.bool) {
+    var code : base.u32
+    var i : base.u32
+    var j : base.u32
+    var p : base.u32
+    var x : base.u32
+    var y : base.u32
+    code = this.fwd
+    if args.back {
+        code = this.bwd
+        p = 2
+        j = 8
+    }
+    while i < 2 {
+        x = this.b_pred[p & 7]
+        y = this.halve(value: this.b_pred[(p ~mod+ 1) & 7])
+        x = this.motion!(src: args.src, pred: x, code: code)
+        y = this.motion!(src: args.src, pred: y, code: code)
+        this.vectors[j & 15] = x
+        this.vectors[(j ~mod+ 1) & 15] = y
+        this.b_pred[p & 7] = x
+        this.b_pred[(p ~mod+ 1) & 7] = y ~mod* 2
+        p ~sat+= 4
+        j ~sat+= 2
+        i += 1
+    }
+}
+
+// Direct prediction references the same field of the past picture as the
+// co-located vector. The future picture contributes the matching parity.
+pri func decoder.direct_fields!(src: slice base.u8, map: slice base.u8, flags: base.u32, diff: base.bool) {
+    var i : base.u32
+    var delta : array[2] base.u32
+    var mv : base.u32
+    var f : base.u32
+    var b : base.u32
+    var adjust : base.u32
+    var interval : base.u32
+    var ticks : base.u32
+    var field : base.u32
+    this.field_motion = true
+    this.field_select = ((args.flags >> 3) & 3) | 4
+    if args.diff {
+        delta[0] = this.motion!(src: args.src, pred: 0, code: 1)
+        delta[1] = this.motion!(src: args.src, pred: 0, code: 1)
+    }
+    interval = this.anchor_delta
+    while i < 4 {
+        field = i >> 1
+        adjust = field ~mod- ((this.field_select >> (1 - (field & 1))) & 1)
+        if not this.top_first {
+            adjust = 0 ~mod- adjust
+        }
+        this.anchor_delta = (interval ~mod* 2) ~mod+ adjust
+        ticks = (this.b_delta ~mod* 2) ~mod+ adjust
+        mv = this.map_word(map: args.map, mb: this.mb, index: i + 1)
+        f = this.scale_vector(value: mv, time: ticks) ~mod+ delta[i & 1]
+        b = f ~mod- mv
+        if delta[i & 1] == 0 {
+            b = 0 ~mod- this.scale_vector(value: mv, time: this.anchor_delta ~sat- ticks)
+        }
+        this.vectors[i] = f
+        this.vectors[i + 8] = b
+        i += 1
+    }
+    this.anchor_delta = interval
+}
+
+pri func decoder.field_predict!(dst: slice base.u8, ref: slice base.u8,
+        x: base.u32, y: base.u32, back: base.bool, avg: base.bool) {
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var x : base.u32
+    var y : base.u32
+    var dx : base.u32
+    var dy : base.u32
+    var stride : base.u32
+    var h : base.u32
+    var rows : base.u32
+    var plane : base.u64
+    var off : base.u64
+    var parity : base.u32
+    var ref_parity : base.u32
+    var pair : base.u32
+    var base_index : base.u32
+    pair = this.field_select
+    if args.back {
+        pair >>= 2
+        base_index = 8
+    }
+    while i < 8 {
+        parity = i & 1
+        ref_parity = (pair >> (1 - (i & 1))) & 1
+        j = base_index ~mod+ (parity ~mod* 2)
+        dx = this.vectors[j & 15]
+        dy = this.vectors[(j ~mod+ 1) & 15]
+        if i < 4 {
+            stride = this.cols ~mod* 16
+            h = this.rows ~mod* 8
+            rows = 8
+            x = args.x ~mod+ ((i & 2) << 2)
+            y = args.y >> 1
+        } else {
+            stride = this.cols ~mod* 8
+            h = this.rows ~mod* 4
+            rows = 4
+            x = args.x >> 1
+            y = args.y >> 2
+            plane = (this.cols as base.u64) * (this.rows as base.u64)
+            if i < 6 {
+                plane ~mod*= 256
+            } else {
+                plane ~mod*= 320
+            }
+            dx = this.chroma_motion(index: j, four: false)
+            if this.qpel {
+                dy = (dy >> 1) | (dy & 0x80000000)
+                dy = this.pixels.chroma(mv: dy, four: false)
+            } else {
+                dy = this.chroma_motion(index: j ~mod+ 1, four: false)
+            }
+        }
+        k = (y ~mod* 2) ~mod+ parity
+        off = (plane ~sat+ (x as base.u64)) ~sat+ ((k as base.u64) * (stride as base.u64))
+        if (off >= args.dst.length()) or (plane >= args.ref.length()) {
+            this.bad = true
+            return nothing
+        }
+        if (i < 4) and this.qpel {
+            x = (x ~mod* 4) ~mod+ dx
+            y = (y ~mod* 4) ~mod+ dy
+            this.field_edges!(ref: args.ref[plane ..], stride: stride, height: h ~mod* 2,
+                    x: (x >> 2) | ((0 ~mod- (x >> 31)) & 0xC0000000), y: ((y >> 1) & 0x7FFFFFFE) | (ref_parity & 1) | (y & 0x80000000))
+            this.pixels.q_filter!(dst: args.dst[off ..], stride: stride ~mod* 2, x4: x, y4: y,
+                    size: 8, round_down: this.rounding, avg: args.avg)
+        } else {
+            x = (x ~mod* 2) ~mod+ dx
+            y = (y ~mod* 2) ~mod+ dy
+            this.field_edges!(ref: args.ref[plane ..], stride: stride, height: h ~mod* 2,
+                    x: (x >> 1) | (x & 0x80000000), y: (y & 0xFFFFFFFE) | (ref_parity & 1))
+            this.pixels.half!(dst: args.dst[off ..], step: stride ~mod* 2, src: this.pixels.edges[..],
+                    pitch: 17, phase: (x & 1) | ((y & 1) << 1), size: 8, rows: rows,
+                    round_down: this.rounding, avg: args.avg)
+        }
+        i += 1
+    }
+}
+
+pri func decoder.field_edges!(ref: slice base.u8, stride: base.u32, height: base.u32, x: base.u32, y: base.u32) {
+    var i : base.u32
+    var j : base.u32
+    var x : base.u32
+    var y : base.u32
+    var p : base.u64
+    while j <= 8 {
+        y = args.y ~mod+ (j * 2)
+        if y >= 0x80000000 {
+            y = 0
+        }
+        y = y.min(no_more_than: args.height ~sat- 1)
+        i = 0
+        while i <= 8,
+                inv j <= 8, {
+            x = args.x ~mod+ i
+            if x >= 0x80000000 {
+                x = 0
+            }
+            x = x.min(no_more_than: args.stride ~sat- 1)
+            p = ((y as base.u64) * (args.stride as base.u64)) ~sat+ (x as base.u64)
+            if p < args.ref.length() {
+                this.pixels.edges[(j * 17) + i] = args.ref[p]
+            }
+            i += 1
+        }
+        j += 1
+    }
+}

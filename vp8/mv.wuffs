@@ -1,0 +1,337 @@
+// RFC 6386 §§16–17. Store a motion vector in eighths of a luma sample.
+// The low 16 bits hold the signed column and the high 16 the signed row.
+// The adjacent block's reference occupies bits 0–1 of its info word, with
+// bit 2 indicating split prediction. Intra blocks and missing neighbors
+// have zero info and zero vectors, distinct from an inter-coded ZEROMV.
+
+pri func decoder.motion!(workbuf: slice base.u8,
+        mbx: base.u32[..= 0x3FF], mby: base.u32[..= 0x3FF],
+        ref: base.u32[..= 3]) base.u32[..= 3] {
+    var mode : base.u32[..= 3]
+    var info : base.u32[..= 7]
+    var i    : base.u32
+
+    if args.mbx == 0 {
+        this.mv_info_left = 0
+        this.mv_info_ul = 0
+        this.mv_ul = 0
+        while i < 4 {
+            this.mv_left[i] = 0
+            i += 1
+        }
+    }
+    if args.mby == 0 {
+        this.mv_info_above[args.mbx] = 0
+        i = 0
+        while i < 4 {
+            this.mv_above[args.mbx][i] = 0
+            i += 1
+        }
+    }
+    info = args.ref
+    if info == 0 {
+        this.mv_blocks[0] = 0
+    } else {
+        mode = this.mv_mode!(workbuf: args.workbuf, mbx: args.mbx, mby: args.mby, ref: args.ref)
+        if mode == 3 {
+            info |= 4
+        }
+    }
+
+    // The bottom right subblock represents the whole macroblock during
+    // the next census. Split prediction also needs the other edge vectors.
+    this.mv_info_ul = this.mv_info_above[args.mbx]
+    this.mv_ul = this.mv_above[args.mbx][3]
+    this.mv_info_left = info
+    this.mv_info_above[args.mbx] = info
+    i = 0
+    while i < 4 {
+        if mode == 3 {
+            this.mv_left[i] = this.mv_blocks[(4 * i) + 3]
+            this.mv_above[args.mbx][i] = this.mv_blocks[12 + i]
+        } else {
+            this.mv_left[i] = this.mv_blocks[0]
+            this.mv_above[args.mbx][i] = this.mv_blocks[0]
+        }
+        i += 1
+    }
+    return mode
+}
+
+// §16.3, decision probabilities indexed by branch, then weighted count.
+pri const MV_BRANCH : roarray[4] roarray[6] base.u8 = [
+        [7, 14, 135, 60, 159, 234],
+        [1, 18, 64, 56, 134, 188],
+        [1, 14, 57, 128, 128, 128],
+        [143, 107, 68, 65, 34, 28],
+]
+
+pri func decoder.mv_mode!(workbuf: roslice base.u8,
+        mbx: base.u32[..= 0x3FF], mby: base.u32[..= 0x3FF],
+        ref: base.u32[..= 3]) base.u32[..= 3] {
+    var i       : base.u32
+    var votes   : base.u32[..= 2]
+    var info    : base.u32
+    var mv      : base.u32
+    var first   : base.u32
+    var second  : base.u32
+    var zero    : base.u32
+    var n_first : base.u32
+    var n_sec   : base.u32
+    var split   : base.u32
+    var bit     : base.u32[..= 1]
+
+    // Visit above, left, diagonal, retaining the first two distinct
+    // non-zero vectors. A third unique vector cannot outscore either.
+    while i < 3 {
+        votes = 2
+        if i == 0 {
+            info = this.mv_info_above[args.mbx]
+            mv = this.mv_above[args.mbx][3]
+        } else if i == 1 {
+            info = this.mv_info_left
+            mv = this.mv_left[3]
+        } else {
+            info = this.mv_info_ul
+            mv = this.mv_ul
+            votes = 1
+        }
+        i += 1
+        if info == 0 {
+            continue
+        }
+        if info >= 4 {
+            split ~mod+= votes
+        }
+        if mv == 0 {
+            zero ~mod+= votes
+            continue
+        }
+        if this.sign_bias[info & 3] <> this.sign_bias[args.ref] {
+            mv = ((0 ~mod- mv) & 0xFFFF) | ((0 ~mod- (mv >> 16)) ~mod<< 16)
+        }
+        if (first == 0) or (mv == first) {
+            first = mv
+            n_first ~mod+= votes
+        } else if (second == 0) or (mv == second) {
+            second = mv
+            n_sec ~mod+= votes
+        }
+    }
+    if (zero > 5) or (n_first > 5) or (n_sec > 5) or (split > 5) {
+        return 0
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_BRANCH[0][zero] as base.u32)
+    if bit == 0 {
+        this.mv_blocks[0] = 0
+        return 1
+    }
+    if n_first < n_sec {
+        mv = first
+        first = second
+        second = mv
+        i = n_first
+        n_first = n_sec
+        n_sec = i
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_BRANCH[1][n_first] as base.u32)
+    if bit == 0 {
+        this.mv_blocks[0] = this.mv_limit(mv: first, x: args.mbx, y: args.mby)
+        return 2
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_BRANCH[2][n_sec] as base.u32)
+    if bit == 0 {
+        this.mv_blocks[0] = this.mv_limit(mv: second, x: args.mbx, y: args.mby)
+        return 2
+    }
+    mv = 0
+    if n_first >= zero {
+        mv = this.mv_limit(mv: first, x: args.mbx, y: args.mby)
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_BRANCH[3][split] as base.u32)
+    if bit == 0 {
+        // §20.11 retains the decoded difference plus the limited predictor
+        // for the next census. Reference samples are extended at the edges.
+        this.mv_blocks[0] = this.mv_new!(workbuf: args.workbuf, predictor: mv)
+        return 2
+    }
+    this.mv_split!(workbuf: args.workbuf, mbx: args.mbx, predictor: mv)
+    return 3
+}
+
+// Clip the predictor to the frame plus a one-macroblock margin. Flip
+// the sign bit to compare 16-bit components in unsigned arithmetic.
+pri func decoder.mv_limit(mv: base.u32, x: base.u32[..= 0x3FF], y: base.u32[..= 0x3FF]) base.u32 {
+    var x : base.u32
+    var y : base.u32
+    x = this.mv_limit_axis(value: args.mv & 0xFFFF, pos: args.x, extent: this.mbw)
+    y = this.mv_limit_axis(value: args.mv >> 16, pos: args.y, extent: this.mbh)
+    return (y ~mod<< 16) | x
+}
+
+pri func decoder.mv_limit_axis(value: base.u32[..= 65535], pos: base.u32[..= 1023],
+        extent: base.u32[..= 1024]) base.u32 {
+    var biased : base.u32
+    biased = (args.value ^ 32768) + (128 * args.pos)
+    if biased < (32768 - 128) {
+        return (0 ~mod- (128 * (args.pos + 1))) & 65535
+    }
+    if biased > (32768 + (128 * args.extent)) {
+        return ((128 * args.extent) ~mod- (128 * args.pos)) & 65535
+    }
+    return args.value
+}
+
+// §16.4. The partition tree yields a step in units of 4×4 luma blocks.
+pri func decoder.mv_split!(workbuf: roslice base.u8, mbx: base.u32[..= 0x3FF], predictor: base.u32) {
+    var w     : base.u32[..= 4]
+    var h     : base.u32[..= 4]
+    var x     : base.u32
+    var y     : base.u32
+    var u     : base.u32
+    var v     : base.u32
+    var left  : base.u32
+    var above : base.u32
+    var mv    : base.u32
+    var bit   : base.u32[..= 1]
+
+    w = 1
+    h = 1
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 110)
+    if bit <> 0 {
+        w = 2
+        h = 2
+        bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 111)
+        if bit <> 0 {
+            bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 150)
+            if bit == 0 {
+                w = 4
+            } else {
+                h = 4
+            }
+        }
+    }
+    while y < 4 {
+        x = 0
+        while x < 4,
+                inv y < 4, {
+            left = this.mv_left[y]
+            above = this.mv_above[args.mbx][x]
+            if x <> 0 {
+                left = this.mv_blocks[(4 * y) + (x - 1)]
+            }
+            if y <> 0 {
+                above = this.mv_blocks[(4 * (y - 1)) + x]
+            }
+            mv = this.mv_part!(workbuf: args.workbuf, left: left, above: above, predictor: args.predictor)
+            v = y
+            while (v < 4) and (v < (y + h)),
+                    inv y < 4,
+                    inv x < 4, {
+                u = x
+                while (u < 4) and (u < (x + w)),
+                        inv v < 4,
+                        inv y < 4,
+                        inv x < 4, {
+                    this.mv_blocks[(4 * v) + u] = mv
+                    u += 1
+                }
+                v += 1
+            }
+            x += w
+        }
+        y += h
+    }
+}
+
+// Context order is both zero, equal nonzero, left zero, above zero, other.
+pri const MV_PART_BRANCH : roarray[3] roarray[5] base.u8 = [
+        [208, 223, 106, 179, 147],
+        [1, 1, 145, 121, 136],
+        [1, 34, 1, 1, 18],
+]
+
+pri func decoder.mv_part!(workbuf: roslice base.u8,
+        left: base.u32, above: base.u32, predictor: base.u32) base.u32 {
+    var context : base.u32[..= 4]
+    var bit     : base.u32[..= 1]
+    var mv      : base.u32
+    if args.left == args.above {
+        if args.left <> 0 {
+            context = 1
+        }
+    } else if args.left == 0 {
+        context = 2
+    } else if args.above == 0 {
+        context = 3
+    } else {
+        context = 4
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_PART_BRANCH[0][context] as base.u32)
+    if bit == 0 {
+        return args.left
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_PART_BRANCH[1][context] as base.u32)
+    if bit == 0 {
+        return args.above
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_PART_BRANCH[2][context] as base.u32)
+    if bit <> 0 {
+        mv = this.mv_new!(workbuf: args.workbuf, predictor: args.predictor)
+    }
+    return mv
+}
+
+pri func decoder.mv_new!(workbuf: roslice base.u8, predictor: base.u32) base.u32 {
+    var y : base.u32
+    var x : base.u32
+    y = this.mv_delta!(workbuf: args.workbuf, axis: 0)
+    x = this.mv_delta!(workbuf: args.workbuf, axis: 1)
+    return ((args.predictor ~mod+ x) & 0xFFFF) |
+            ((args.predictor ~mod+ (y ~mod<< 16)) & 0xFFFF_0000)
+}
+
+// §17.1. Decode quarter-sample deltas, then convert to eighths.
+pri func decoder.mv_delta!(workbuf: roslice base.u8, axis: base.u32[..= 1]) base.u32 {
+    var a   : base.u32[..= 1]
+    var b   : base.u32[..= 1]
+    var bit : base.u32[..= 1]
+    var i   : base.u32
+    var n   : base.u32
+
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][0] as base.u32)
+    if bit == 0 {
+        a = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][2] as base.u32)
+        b = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][3 + (3 * a)] as base.u32)
+        bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][4 + (3 * a) + b] as base.u32)
+        n = (4 * a) + (2 * b) + bit
+        if n == 0 {
+            return 0
+        }
+    } else {
+        // The long form sends 0,1,2 then 9 through 4. Bit 3 is implied
+        // when no high bit was set, since a long value is at least eight.
+        while i < 3 {
+            bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][9 + i] as base.u32)
+            n |= bit << i
+            i += 1
+        }
+        i = 10
+        while i > 4,
+                inv i <= 10, {
+            i -= 1
+            bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][9 + i] as base.u32)
+            n |= bit << i
+        }
+        bit = 1
+        if n >= 16 {
+            bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][12] as base.u32)
+        }
+        n |= bit << 3
+    }
+    bit = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mv_probs[args.axis][1] as base.u32)
+    if bit <> 0 {
+        return 0 ~mod- (n ~mod<< 1)
+    }
+    return n ~mod<< 1
+}

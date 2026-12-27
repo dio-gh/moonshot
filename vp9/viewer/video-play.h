@@ -42,6 +42,8 @@ typedef struct {
 #ifdef WUFFS_VIEWER_AVC
   struct avc_reverse_cache* avc;
 #endif
+  // Keep the worker's layout stable for tools linking a combined build.
+  struct classic_reverse* classic;
 } video_reverse_cache;
 
 bool video_reverse_cache_active(const video_reverse_cache* cache);
@@ -81,12 +83,20 @@ struct video_seek_table* video_seek_begin(FILE* source, vp9_play_continue live, 
 bool video_seek_finish(FILE* source, struct video_seek_table* table, vp9_play_continue live, void* context);
 // Optional, count worker only. Until finish returns, leave source exclusively
 // with this parser and keep live/context callable from the foreground decoder.
-// An AAC reader on its own handle may signal progress. A foreground seek can
+// A sequential reader on its own handle may signal progress. A foreground seek can
 // advance the same walk independently. Finish covers any omitted progress.
 bool video_seek_interleave(FILE* source, struct video_seek_table* table,
                            vp9_play_continue live, void* context);
 void video_seek_progress(void* table, uint64_t through);
-// Snapshot of the last AAC Cluster scan position and total source size.
+#ifdef WUFFS_VIEWER_CLASSIC
+// Use the classic MKV index pass as the sequential reader. Finish the
+// directory on the original handle even when the alternate open fails.
+bool video_seek_classic_interleave(FILE* source, struct video_seek_table* table,
+                                   vp9_play_continue live, void* context);
+struct video_index* video_seek_classic_index(FILE* alternate, struct video_seek_table* table,
+                                            vp9_play_continue live, void* context);
+#endif
+// Snapshot of the last sequential scan position and total source size.
 // This says nothing about how many previews have been decoded.
 bool video_seek_scan_position(struct video_seek_table* table, uint64_t* through, uint64_t* size);
 struct matroska_observer;

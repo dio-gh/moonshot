@@ -1,0 +1,330 @@
+// WMA Professional. Fixed-size WAVE packets contain length-prefixed
+// transform frames. Packet and frame headers are MSB first. A packet
+// may finish a frame whose length prefix is itself split across packets.
+pub status "#unsupported WMA Pro configuration"
+pub status "#invalid WMA Pro packet"
+pub status "#invalid WMA Pro frame"
+pub status "#short WMA Pro PCM buffer"
+
+pub struct pro?(
+    util : base.utility,
+    channels : base.u32[..= 2],
+    depth : base.u32,
+    flags : base.u32,
+    align : base.u32[..= 8191],
+    width : base.u32[..= 16],
+    sequence : base.u32,
+    configured : base.bool,
+    started : base.bool,
+    finished : base.bool,
+    primed : base.bool,
+    synthesizing : base.bool,
+    pos : base.u32,
+    limit : base.u32,
+    produced : base.u32,
+    packet_frames : base.u32,
+    first_sample : base.u32[..= 2048],
+    end_sample : base.u32[..= 2048],
+    carry : base.u32[..= 65535],
+    active : array[2] base.bool,
+    have_scale : array[2] base.bool,
+    quad : array[4] base.u32,
+    scales_seen : array[2] base.bool,
+    preceding : array[2] base.u32,
+) + (
+    scale : array[4096] base.u32,
+    coefs : array[4096] base.u32,
+    scale_shift : array[2] base.u32,
+    scale_step : array[2] base.u32,
+    scale_history : array[2] array[26] base.u32,
+    tile_order : array[32] base.u8,
+    dsp : decoder,
+    bits : array[8192] base.u8,
+)
+
+pub func pro.configure!(rate: base.u32, channels: base.u32, average_bytes: base.u32,
+        block_align: base.u32, extra: roslice base.u8) base.status {
+    var depth : base.u32
+    var flags : base.u32
+    var mask : base.u32
+    var size : base.u32
+    var w : base.u32
+
+    if this.configured or (args.extra.length() <> 18) or (args.rate <> 44100) or
+            (args.channels < 1) or (args.channels > 2) or (args.block_align < 8) or
+            (args.block_align > 8191) or (args.average_bytes == 0) {
+        return "#unsupported WMA Pro configuration"
+    }
+    depth = args.extra.peek_u16le() as base.u32
+    mask = (args.extra[2] as base.u32) | ((args.extra[3] as base.u32) << 8) |
+            ((args.extra[4] as base.u32) << 16) | ((args.extra[5] as base.u32) << 24)
+    flags = (args.extra[14] as base.u32) | ((args.extra[15] as base.u32) << 8)
+    if ((depth <> 16) and (depth <> 24)) or
+            ((mask <> 0) and (mask <> (5 - args.channels))) or
+            ((flags <> 0x40) and (flags <> 0xE0)) {
+        return "#unsupported WMA Pro configuration"
+    }
+    this.channels = args.channels
+    this.align = args.block_align
+    size = args.block_align * 8
+    while (size > 0) and (w < 16) {
+        size = size >> 1
+        w += 1
+    }
+    if (size <> 0) or (w > 16) {
+        return "#unsupported WMA Pro configuration"
+    }
+    this.width = w
+    this.depth = depth
+    this.flags = flags
+    this.configured = true
+    return ok
+}
+
+pub func pro.sample_count() base.u32 {
+    return this.produced
+}
+
+pub func pro.priming_samples() base.u32 {
+    if this.primed {
+        return 0
+    }
+    return 2048
+}
+
+// Same 24-bit lookahead contract as WMA Standard. Check consumed bits
+// against the shorter logical frame limit before committing its output.
+pri func pro.peek(src: roslice base.u8) base.u32 {
+    var at : base.u64
+    var v : base.u32
+    var s : roslice base.u8
+
+    at = (this.pos >> 3) as base.u64
+    if at >= args.src.length() {
+        return 0
+    }
+    s = args.src[at ..]
+    if s.length() >= 4 {
+        v = s.peek_u32be()
+    } else if s.length() >= 3 {
+        v = ((s.peek_u16be() as base.u32) << 16) | ((s[2] as base.u32) << 8)
+    } else if s.length() >= 2 {
+        v = (s.peek_u16be() as base.u32) << 16
+    } else if s.length() >= 1 {
+        v = (s[0] as base.u32) << 24
+    }
+    return (v ~mod<< (this.pos & 7)) >> 8
+}
+
+pri func pro.take!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var v : base.u32
+
+    v = this.peek(src: args.src) >> (24 - args.n)
+    this.pos ~sat+= args.n
+    return v
+}
+
+// Called after the channel tile layout and dynamic range field. Trims
+// remove samples from the output only. They do not truncate the overlap.
+pri func pro.trim!(src: roslice base.u8) base.status {
+    var bit : base.u32
+    var a : base.u32
+    var b : base.u32
+
+    bit = this.take!(src: args.src, n: 1)
+    if bit <> 0 {
+        bit = this.take!(src: args.src, n: 1)
+        if bit <> 0 {
+            a = this.take!(src: args.src, n: 12)
+        }
+        bit = this.take!(src: args.src, n: 1)
+        if bit <> 0 {
+            b = this.take!(src: args.src, n: 12)
+        }
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA Pro frame"
+    }
+    this.first_sample = 0
+    this.end_sample = 0
+    if this.primed and (a < 2048) and (b < 2048) and ((a ~sat+ b) < 2048) {
+        this.first_sample = a
+        this.end_sample = 2048 - b
+    }
+    return ok
+}
+
+pri func pro.append!(src: roslice base.u8, stop: base.u32) base.status {
+    var i : base.u32
+    var room : base.u32
+    var n : base.u32
+    var part : base.u32
+    var byte : base.u32
+
+    i = this.carry
+    while (this.pos < args.stop) and (i < 65535) {
+        room = 8 - (i & 7)
+        n = room.min(no_more_than: args.stop ~sat- this.pos)
+        if (n > 8) or (n > room) or (n > (65535 - i)) {
+            return "#invalid WMA Pro packet"
+        }
+        byte = 0
+        if room < 8 {
+            byte = this.bits[(i >> 3) & 8191] as base.u32
+        }
+        part = this.take!(src: args.src, n: n)
+        byte |= part ~mod<< ((room ~sat- n) & 7)
+        this.bits[(i >> 3) & 8191] = (byte & 255) as base.u8
+        i ~sat+= n
+    }
+    if (this.pos <> args.stop) or (i > 65535) {
+        return "#invalid WMA Pro packet"
+    }
+    this.carry = i
+    return ok
+}
+
+pri func pro.complete!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var status : base.status
+    var n : base.u32
+
+    if this.packet_frames >= 32 {
+        return "#invalid WMA Pro packet"
+    }
+    this.packet_frames += 1
+    status = this.frame!(src: args.src, dst: args.dst)
+    if not status.is_ok() {
+        return status
+    }
+    if this.pos <> this.limit {
+        return "#invalid WMA Pro frame"
+    }
+    n = this.end_sample ~sat- this.first_sample
+    this.produced ~sat+= n
+    this.primed = true
+    return ok
+}
+
+pub func pro.packet!(src: roslice base.u8, dst: slice base.u8, synthesize: base.bool) base.status {
+    var status : base.status
+    var packet_end : base.u32
+    var seq : base.u32
+    var n : base.u32
+    var fresh : base.u32
+    var start : base.u32
+    var more : base.u32
+    var length : base.u32
+    var total : base.u32
+    var carried : base.bool
+    var tail : base.bool
+
+    this.produced = 0
+    this.packet_frames = 0
+    this.synthesizing = args.synthesize
+    if (not this.configured) or this.finished or (args.src.length() <> (this.align as base.u64)) {
+        return "#invalid WMA Pro packet"
+    }
+    packet_end = this.align * 8
+    this.pos = 0
+    seq = this.take!(src: args.src, n: 4)
+    if this.started and (seq <> this.sequence) {
+        return "#invalid WMA Pro packet"
+    }
+    this.sequence = (seq ~mod+ 1) & 15
+    this.pos = 6
+    n = this.take!(src: args.src, n: this.width)
+    // A final packet can mark its entire block as a continuation, even
+    // counting its own header. Copy only the bits required to finish the
+    // carried frame. A split prefix must be completed before using it.
+    tail = (n == packet_end) or ((this.pos ~sat+ n) == packet_end)
+    if tail and (this.carry <> 0) {
+        if this.carry < this.width {
+            start = this.pos ~sat+ (this.width ~sat- this.carry)
+            if start > packet_end {
+                return "#invalid WMA Pro packet"
+            }
+            status = this.append!(src: args.src, stop: start)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        start = this.pos
+        this.pos = 0
+        length = this.take!(src: this.bits[..], n: this.width)
+        this.pos = start
+        n = length ~sat- this.carry
+        n = n.min(no_more_than: packet_end ~sat- start)
+    }
+    fresh = this.pos ~sat+ n
+    if (fresh > packet_end) or ((this.carry <> 0) and (n == 0)) or
+            (this.started and (this.carry == 0) and (n <> 0)) {
+        return "#invalid WMA Pro packet"
+    }
+    this.started = true
+    if this.carry <> 0 {
+        status = this.append!(src: args.src, stop: fresh)
+        if not status.is_ok() {
+            return status
+        }
+        total = this.carry
+        this.pos = 0
+        length = this.take!(src: this.bits[..], n: this.width)
+        if (total < this.width) or (length > total) {
+            if fresh == packet_end {
+                return ok
+            }
+            return "#invalid WMA Pro packet"
+        }
+        if (length <> total) or (length <= (this.width + 1)) {
+            return "#invalid WMA Pro packet"
+        }
+        this.limit = length ~sat- 1
+        status = this.complete!(src: this.bits[.. (((total & 65535) + 7) >> 3)], dst: args.dst)
+        if not status.is_ok() {
+            return status
+        }
+        this.carry = 0
+        if tail {
+            return ok
+        }
+        carried = true
+    }
+    this.pos = fresh
+    while this.pos < packet_end {
+        start = this.pos
+        length = this.take!(src: args.src, n: this.width)
+        if (this.pos > packet_end) or (length > (packet_end ~sat- start)) {
+            this.pos = start
+            status = this.append!(src: args.src, stop: packet_end)
+            return status
+        }
+        if carried and (length == 0) {
+            break
+        }
+        carried = false
+        if length <= (this.width + 1) {
+            return "#invalid WMA Pro packet"
+        }
+        this.limit = (start ~sat+ length) ~sat- 1
+        status = this.complete!(src: args.src, dst: args.dst)
+        if not status.is_ok() {
+            return status
+        }
+        more = this.take!(src: args.src, n: 1)
+        if more == 0 {
+            break
+        }
+    }
+    return ok
+}
+
+// The first complete transform primes the overlap. There is no
+// additional transform after the last complete frame.
+pub func pro.finish!(dst: slice base.u8, synthesize: base.bool) base.status {
+    this.produced = 0
+    if (not this.configured) or this.finished or (this.carry <> 0) {
+        return "#invalid WMA Pro packet"
+    }
+    this.finished = true
+    return ok
+}

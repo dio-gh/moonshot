@@ -1,0 +1,115 @@
+// VP6F, one picture per packet. Variant 0 carries a separate token
+// stream. Full-profile pictures may share the same arithmetic interval
+// between mode syntax and transform coefficients.
+pub struct decoder?(
+        util : base.utility,
+        width : base.u32[..= 4080],
+        height : base.u32[..= 4080],
+        key : base.bool,
+        golden : base.bool,
+        version : base.u32[..= 31],
+        profile : base.u32[..= 3],
+        quant : base.u32[..= 63],
+        split : base.u32,
+        dual : base.bool,
+        bad : base.bool,
+        huffman : base.bool,
+        offset : base.u64,
+        skip : array[2] array[2] base.u32,
+        codes : array[40] array[11] array[2] base.u8,
+        previous : array[3] array[3] base.u32,
+        left : array[4] base.u32,
+        above : array[1024] base.u32,
+        model : array[512] base.u8,
+        band : array[64] base.u8,
+        order : array[64] base.u8,
+) + (
+        control : entropy,
+        tokens : entropy,
+        motion : motion,
+        pixels : dsp,
+)
+
+pri struct entropy?(
+        pos : base.u32,
+        end : base.u32,
+        unit : base.u32,
+        code : base.u32,
+        buffered : base.u32[..= 7],
+        bad : base.bool,
+)
+
+pri func entropy.start!(src: roslice base.u8, begin: base.u32, end: base.u32) {
+    var p : base.u64
+
+    p = args.begin as base.u64
+    this.end = args.end
+    this.pos = args.begin ~sat+ 1
+    this.buffered = 0
+    this.bad = (p >= args.src.length()) or (args.begin >= args.end)
+    this.unit = 255
+    this.code = 0
+    if p < args.src.length() {
+        this.code = (args.src[p] as base.u32) << 8
+    }
+}
+
+// Code is positioned in the most significant eight bits of a 16-bit
+// window. The low bits are the unread suffix of the last byte.
+pri func entropy.read!(src: roslice base.u8, p: base.u32[..= 255]) base.u32[..= 1] {
+    var off : base.u64
+    var split : base.u32
+
+    if this.unit == 0 {
+        this.bad = true
+        return 0
+    }
+    while this.unit < 128 {
+        if this.buffered == 0 {
+            off = this.pos as base.u64
+            if (off < args.src.length()) and (this.pos < this.end) {
+                this.code |= args.src[off] as base.u32
+            } else {
+                this.bad = true
+            }
+            this.pos ~sat+= 1
+            this.buffered = 7
+        } else {
+            this.buffered -= 1
+        }
+        this.code ~mod<<= 1
+        this.unit ~mod<<= 1
+    }
+    split = 1 ~mod+ (((this.unit ~mod- 1) ~mod* args.p) >> 8)
+    if (this.code >> 8) < split {
+        this.unit = split
+        return 0
+    }
+    this.unit ~mod-= split
+    this.code ~mod-= split ~mod<< 8
+    return 1
+}
+
+pri func decoder.bit!(src: roslice base.u8, p: base.u32[..= 255]) base.u32[..= 1] {
+    var b : base.u32[..= 1]
+
+    if this.dual {
+        b = this.control.read!(src: args.src, p: args.p)
+    } else {
+        b = this.tokens.read!(src: args.src, p: args.p)
+    }
+    return b
+}
+
+pri func decoder.bits!(src: roslice base.u8, n: base.u32[..= 16]) base.u32 {
+    var j : base.u32
+    var v : base.u32
+    var b : base.u32
+
+    while j < args.n {
+        b = this.bit!(src: args.src, p: 128)
+        v = (v ~mod<< 1) | b
+        j ~mod+= 1
+    }
+    return v
+}

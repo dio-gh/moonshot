@@ -1,0 +1,166 @@
+// ISO/IEC 11172-2 and ITU-T H.262 elementary stream framing. A frame
+// comprises one frame picture or two consecutive field pictures. Keep
+// configuration and group headers with the picture they describe.
+pub struct framer?(
+    num : base.u32,
+    den : base.u32,
+    width : base.u32,
+    height : base.u32,
+    aspect : base.u32,
+    temporal : base.u32,
+    kind : base.u32,
+    low_delay : base.bool,
+    closed : base.bool,
+)
+
+pri const NUM : roarray[16] base.u32 = [
+    0, 24000, 24, 25, 30000, 30, 50, 60000, 60, 0, 0, 0, 0, 0, 0, 0,
+]
+pri const DEN : roarray[16] base.u32 = [
+    0, 1001, 1, 1, 1001, 1, 1, 1001, 1, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Return the offset of the next complete start code or the slice length.
+pri func framer.next_code(src: roslice base.u8) base.u64 {
+    var p : roslice base.u8
+    var i : base.u64
+    var word : base.u64
+    p = args.src
+    while p.length() >= 4 {
+        // A start code at offsets 0 through 7 requires a byte 01 at
+        // offsets 2 through 9. Test all eight lanes with one subtraction.
+        // Borrow between lanes can add candidates but cannot hide one.
+        if p.length() >= 10 {
+            word = p[2 .. 10].peek_u64le() ^ 0x0101_0101_0101_0101
+            if (((word ~mod- 0x0101_0101_0101_0101) & (word ^ 0xFFFF_FFFF_FFFF_FFFF)) & 0x8080_8080_8080_8080) == 0 {
+                i ~mod+= 8
+                p = p[8 ..]
+                continue
+            }
+        }
+        if p[2] > 1 {
+            i ~mod+= 3
+            p = p[3 ..]
+        } else {
+            if p.peek_u24be_as_u32() == 1 {
+                return i
+            }
+            i ~mod+= 1
+            p = p[1 ..]
+        }
+    }
+    return args.src.length()
+}
+
+pub func framer.config_size(src: roslice base.u8) base.u64 {
+    var p : roslice base.u8
+    var i : base.u64
+    var found : base.bool
+    p = args.src
+    while true {
+        i = this.next_code(src: p)
+        if i >= p.length() {
+            break
+        }
+        p = p[i ..]
+        if p.length() < 4 {
+            break
+        }
+        if (p[3] == 0) or (p[3] == 0xB8) {
+            if found {
+                return args.src.length() ~mod- p.length()
+            }
+            break
+        }
+        if p[3] == 0xB3 {
+            found = true
+        }
+        p = p[4 ..]
+    }
+    return 0
+}
+
+pub func framer.split!(src: roslice base.u8, eof: base.bool) base.u64 {
+    var p : roslice base.u8
+    var i : base.u64
+    var k : base.u64
+    var code : base.u8
+    var val : base.u32
+    var field : base.bool
+    var second : base.bool
+    this.kind = 0
+    this.width = 0
+    p = args.src
+    while true {
+        k = this.next_code(src: p)
+        if k >= p.length() {
+            break
+        }
+        i ~mod+= k
+        p = p[k ..]
+        if p.length() < 4 {
+            break
+        }
+        code = p[3]
+        p = p[4 ..]
+        if (this.kind <> 0) and ((code == 0xB3) or (code == 0xB8) or ((code == 0) and ((not field) or second))) {
+            return i
+        }
+        i ~mod+= 4
+        if code == 0 {
+            if p.length() < 2 {
+                return 0
+            }
+            val = p.peek_u16be() as base.u32
+            if this.kind == 0 {
+                this.temporal = val >> 6
+                this.kind = (val >> 3) & 7
+                if (this.kind < 1) or (this.kind > 3) {
+                    return 0xFFFF_FFFF_FFFF_FFFF
+                }
+            } else {
+                second = true
+            }
+        } else if code == 0xB3 {
+            if p.length() < 4 {
+                return 0
+            }
+            val = p.peek_u32be()
+            this.width = val >> 20
+            this.height = (val >> 8) & 4095
+            this.aspect = (val >> 4) & 15
+            this.num = NUM[val & 15]
+            this.den = DEN[val & 15]
+            this.low_delay = false
+            this.closed = false
+        } else if code == 0xB8 {
+            if p.length() < 4 {
+                return 0
+            }
+            this.closed = (p[3] & 64) <> 0
+        } else if (code == 0xB5) and (p.length() >= 1) {
+            if ((p[0] >> 4) == 1) and (this.width <> 0) {
+                if p.length() < 6 {
+                    return 0
+                }
+                val = p.peek_u32be()
+                this.width |= ((val >> 15) & 3) << 12
+                this.height |= ((val >> 13) & 3) << 12
+                this.aspect |= 16
+                val = p[5] as base.u32
+                this.low_delay = (val & 128) <> 0
+                this.num ~mod*= 1 + ((val >> 5) & 3)
+                this.den ~mod*= 1 + (val & 31)
+            } else if ((p[0] >> 4) == 8) and (this.kind <> 0) {
+                if p.length() < 3 {
+                    return 0
+                }
+                field = (p[2] & 3) <> 3
+            }
+        }
+    }
+    if args.eof {
+        return args.src.length()
+    }
+    return 0
+}

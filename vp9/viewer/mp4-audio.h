@@ -54,7 +54,7 @@ enum audio_decode_result mp4_play_native_audio_from(
     FILE*, int64_t start_ns, audio_emit_pcm, audio_continue, void*, const char**);
 
 // The caption name of the codec that mp4_play_native_audio plays: L"PCM",
-// L"Opus", L"MP3" or L"FLAC" for those tracks, L"AC-3", else L"AAC". Does
+// L"Opus", L"MP3", L"AMR-NB", L"AMR-WB" or L"FLAC" for those tracks, L"AC-3", else L"AAC". Does
 // not change the caller's position.
 const wchar_t* mp4_audio_label(FILE* source);
 

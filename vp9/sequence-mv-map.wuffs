@@ -50,10 +50,16 @@ pri func lossy_decoder.motion_map_base() base.u64[..= 1_048576] {
 }
 
 // For N MI cells the inter workspace holds N mode bytes, N reference label
-// bytes, 32N spatial vector bytes, two 9N temporal banks, and N filter bytes.
-// A label encodes the two named references in bits 0..1 and 2..3. Zero
-// denotes intra or an absent reference. Temporal cells use only the last
-// subblock's vectors, the same vectors as a whole-cell spatial lookup.
+// bytes, 32N bytes reserved for split vectors, two 9N temporal banks, and
+// N filter bytes. A label encodes the two named references in bits 0..1 and
+// 2..3. Zero denotes intra or an absent reference. Only the transient label
+// plane uses bit 4, to mark a sub-8x8 partition.
+//
+// The temporal bank being written holds the last subblock's vectors. A
+// whole-cell spatial lookup needs exactly those vectors. For an unsplit
+// neighbor all four subblock choices also give those same vectors. Only a
+// split neighbor can need extra spatial storage. Leave the workspace size
+// and both temporal bank offsets unchanged across pictures.
 pri func lossy_decoder.motion_filter_offset() base.u64 {
     return this.motion_map_base() * 52
 }
@@ -96,8 +102,23 @@ pri func lossy_decoder.motion_ref_labels(map: roslice base.u8, cell: base.u64) b
 pri func lossy_decoder.spatial_motion_vector(map: roslice base.u8, cell: base.u64[..= 1_048575],
         sub: base.u32[..= 3], position: base.u32[..= 1]) base.u32 {
     var offset : base.u64
+    var label  : base.u64
     var vector : roslice base.u8
-    offset = (this.motion_map_base() * 2) + (args.cell * 32) + (((args.position * 16) + (args.sub * 4)) as base.u64)
+
+    // The caller checked the current-picture mode bit and named reference.
+    // This tile owns the cell until all parser results have been merged.
+    offset = this.temporal_motion_offset(cell: args.cell, bank: this.motion_previous_slot ^ 1) ~sat+
+            ((1 + (args.position * 4)) as base.u64)
+    if args.sub <> 3 {
+        label = this.motion_map_base() + args.cell
+        if label >= args.map.length() {
+            return 0
+        }
+        if (args.map[label] & 16) <> 0 {
+            offset = (this.motion_map_base() * 2) + (args.cell * 32) +
+                    (((args.position * 16) + (args.sub * 4)) as base.u64)
+        }
+    }
     if offset > args.map.length() {
         return 0
     }
@@ -342,16 +363,20 @@ pri func lossy_decoder.record_motion_vectors!(map: slice base.u8, cell: base.u64
         return ok
     }
     temporal_data[1 .. 5].poke_u32le!(a: this.block_mvs[3])
+    if this.secondary_ref <> 0 {
+        temporal_data[5 .. 9].poke_u32le!(a: this.block_mvs2[3])
+    }
+    if this.block_size >= 3 {
+        return ok
+    }
+    args.map[label_offset] = labels | 16
     spatial_data[.. 4].poke_u32le!(a: this.block_mvs[0])
     spatial_data[4 .. 8].poke_u32le!(a: this.block_mvs[1])
     spatial_data[8 .. 12].poke_u32le!(a: this.block_mvs[2])
-    spatial_data[12 .. 16].poke_u32le!(a: this.block_mvs[3])
     if this.secondary_ref <> 0 {
-        temporal_data[5 .. 9].poke_u32le!(a: this.block_mvs2[3])
         spatial_data[16 .. 20].poke_u32le!(a: this.block_mvs2[0])
         spatial_data[20 .. 24].poke_u32le!(a: this.block_mvs2[1])
         spatial_data[24 .. 28].poke_u32le!(a: this.block_mvs2[2])
-        spatial_data[28 .. 32].poke_u32le!(a: this.block_mvs2[3])
     }
     return ok
 }

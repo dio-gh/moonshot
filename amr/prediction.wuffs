@@ -1,0 +1,237 @@
+// TS 26.090, 5.2. Quantizer residual plus first order moving
+// average prediction in the frequency domain (4000 Hz = 16384).
+pri func decoder.frequencies!() {
+    var i : base.u64
+    var v : base.u64
+    var pred : base.u64
+    var minimum : base.u64
+    var second : base.u64
+    var third : base.u64
+    var start : base.u64
+    minimum = 205
+    if this.mode < 2 {
+        second = RESIDUAL_2[(this.get(i: 8, n: 8) ~mod* 2) & 511]
+        third = TAIL[this.get(i: 16, n: 7) & 127]
+    } else {
+        start = 8
+        if this.mode == 5 {
+            start = 9
+        }
+        second = RESIDUAL_2[this.get(i: start, n: 9) & 511]
+        third = RESIDUAL_3[this.get(i: start ~mod+ 9, n: 9) & 511]
+    }
+    while i < 10 {
+        if i < 3 {
+            v = RESIDUAL_1[this.get(i: 0, n: 8) & 255]
+            if this.mode == 5 {
+                v = HEAD[this.get(i: 0, n: 9) & 511]
+            }
+            v = v >> ((i ~mod* 16) & 63)
+        } else if i < 6 {
+            v = second
+            v = v >> (((i ~mod- 3) ~mod* 16) & 63)
+        } else {
+            v = third
+            v = v >> (((i ~mod- 6) ~mod* 16) & 63)
+        }
+        v = this.extend(v: v)
+        pred = this.mul15(a: this.extend(v: INITIAL[i & 15] >> 16), b: this.residual[i & 15])
+        this.residual[i & 15] = v
+        v = ((INITIAL[i & 15] & 65535) ~mod+ pred) ~mod+ v
+        if ((v >> 63) <> 0) or (v < minimum) {
+            v = minimum
+        }
+        minimum = v ~mod+ 205
+        this.lsf[i & 15] = v
+        this.lsp[i & 15] = this.cosine(v: v.min(no_more_than: 16383))
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.interpolate(u: base.u64, v: base.u64, sf: base.u64) base.u64 {
+    if args.sf == 0 {
+        return (args.u ~mod- this.shift(v: args.u, n: 2)) ~mod+ this.shift(v: args.v, n: 2)
+    }
+    if args.sf == 1 {
+        return this.shift(v: args.u, n: 1) ~mod+ this.shift(v: args.v, n: 1)
+    }
+    if args.sf == 2 {
+        return (args.v ~mod- this.shift(v: args.v, n: 2)) ~mod+ this.shift(v: args.u, n: 2)
+    }
+    return args.v
+}
+
+// Build the sum and difference polynomials as products of
+// conjugate root pairs. Only the leading half needs storing.
+pri func decoder.predictor!(sf: base.u64) {
+    var poly : array[16] base.u64
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var base_idx : base.u64
+    var v : base.u64
+    var p : base.u64
+    var q : base.u64
+    while i < 10 {
+        if this.mode == 7 {
+            v = this.mid_lsp[i & 15]
+            if args.sf == 0 {
+                v = this.shift(v: this.prev_lsp[i & 15], n: 1) ~mod+ this.shift(v: v, n: 1)
+            } else if args.sf == 2 {
+                v = this.shift(v: v, n: 1) ~mod+ this.shift(v: this.lsp[i & 15], n: 1)
+            } else if args.sf == 3 {
+                v = this.lsp[i & 15]
+            }
+        } else {
+            v = this.interpolate(u: this.prev_lsp[i & 15], v: this.lsp[i & 15], sf: args.sf)
+        }
+        base_idx = (i & 1) ~mod<< 3
+        poly[base_idx & 15] = 0x1000000
+        j = 1 ~mod+ (i >> 1)
+        if j > 1 {
+            poly[(base_idx ~mod+ j) & 15] = poly[((base_idx ~mod+ j) ~mod- 2) & 15]
+        }
+        while j > 0 {
+            k = base_idx ~mod+ j
+            p = this.dp(a: poly[(k ~mod- 1) & 15], b: v)
+            q = poly[k & 15]
+            if j > 1 {
+                q = this.clip32(v: q ~mod+ poly[(k ~mod- 2) & 15])
+            }
+            poly[k & 15] = this.clip32(v: q ~mod- (p ~mod* 2))
+            j ~mod-= 1
+        }
+        i ~mod+= 1
+    }
+    this.a[0] = 4096
+    i = 1
+    while i <= 5 {
+        p = this.clip32(v: poly[i & 15] ~mod+ poly[(i ~mod- 1) & 15])
+        q = this.clip32(v: poly[(i ~mod+ 8) & 15] ~mod- poly[(i ~mod+ 7) & 15])
+        this.a[i & 15] = this.clip16(v: this.nearest(v: this.clip32(v: p ~mod+ q), n: 13))
+        this.a[(11 ~mod- i) & 15] = this.clip16(v: this.nearest(v: this.clip32(v: p ~mod- q), n: 13))
+        i ~mod+= 1
+    }
+}
+
+// 5.6. Decoding the pitch lag directly in thirds or sixths keeps the
+// integer-only and fractional ranges contiguous.
+pri func decoder.adaptive!(index: base.u64, relative: base.bool) {
+    var d : base.u64
+    var t : base.u64
+    var f : base.u64
+    var i : base.u64
+    var j : base.u64
+    var c : base.u64
+    var z : base.u64
+    var base_idx : base.u64
+    var phase : base.u64
+    if this.mode == 7 {
+        if args.relative {
+            t = this.lag.max(no_less_than: 23).min(no_more_than: 139) ~mod- 5
+            d = ((t ~mod* 6) ~mod- 3) ~mod+ args.index
+            if args.index >= 61 {
+                d = this.lag ~mod* 6
+            }
+        } else if args.index < 463 {
+            d = args.index ~mod+ 105
+        } else {
+            d = (args.index ~mod- 368) ~mod* 6
+        }
+    } else if args.relative and (this.mode >= 4) {
+        if this.mode == 5 {
+            t = this.lag.max(no_less_than: 30).min(no_more_than: 134) ~mod- 10
+        } else {
+            t = this.lag.max(no_less_than: 25).min(no_more_than: 139) ~mod- 5
+        }
+        d = ((t ~mod* 3) ~mod- 2) ~mod+ args.index
+    } else if args.relative {
+        t = this.lag.max(no_less_than: 25).min(no_more_than: 139)
+        d = (t ~mod* 3) ~mod- 9
+        if args.index < 4 {
+            d = (d ~mod- 6) ~mod+ (args.index ~mod* 3)
+        } else if args.index < 12 {
+            d ~mod+= args.index
+        } else {
+            d ~mod+= (args.index ~mod- 8) ~mod* 3
+        }
+    } else if args.index < 197 {
+        d = args.index ~mod+ 58
+    } else {
+        d = (args.index ~mod- 112) ~mod* 3
+    }
+    if this.mode <> 7 {
+        d ~mod*= 2
+    }
+    this.lag = (d ~mod+ 2) / 6
+    f = d ~mod- (this.lag ~mod* 6)
+    phase = f
+    base_idx = 151 ~mod- this.lag
+    if (f >> 63) <> 0 {
+        phase = 0 ~mod- f
+    } else if f > 0 {
+        base_idx ~mod-= 1
+    }
+    while i < 40 {
+        z = 0
+        j = 0
+        while j < 20 {
+            if (f > 0) and ((f >> 63) == 0) {
+                c = PITCH_TAPS[(19 ~mod- j) & 31]
+            } else {
+                c = PITCH_TAPS[j & 31]
+            }
+            c = c >> ((phase ~mod* 16) & 63)
+            z = this.clip32(v: z ~mod+ ((this.extend(v: c) ~mod* this.exc[((base_idx ~mod+ i) ~mod+ j) & 255]) ~mod* 2))
+            j ~mod+= 1
+        }
+        this.exc[(160 ~mod+ i) & 255] = this.clip16(v: this.nearest(v: z, n: 16))
+        i ~mod+= 1
+    }
+}
+
+// The 12.2 kb/s mode codes two LSF vectors jointly.
+pri func decoder.pairs!() {
+    var pair : array[8] base.u64
+    var x : base.u64
+    var y : base.u64
+    var v : base.u64
+    var sign : base.u64
+    var pred : base.u64
+    var i : base.u64
+    var lo : base.u64
+    var hi : base.u64
+    pair[0] = PAIR_1[this.get(i: 0, n: 7) & 127]
+    pair[1] = PAIR_2[this.get(i: 7, n: 8) & 255]
+    pair[2] = PAIR_3[this.get(i: 15, n: 8) & 255]
+    pair[3] = PAIR_4[this.get(i: 24, n: 8) & 255]
+    pair[4] = PAIR_5[this.get(i: 32, n: 6) & 63]
+    sign = this.get(i: 23, n: 1)
+    lo = 205
+    hi = 205
+    while i < 10 {
+        v = pair[(i >> 1) & 7] >> (((i & 1) ~mod* 16) & 63)
+        x = this.extend(v: v)
+        y = this.extend(v: v >> 32)
+        if ((i >> 1) == 2) and (sign <> 0) {
+            x = 0 ~mod- x
+            y = 0 ~mod- y
+        }
+        pred = (INITIAL[i & 15] >> 48) ~mod+ this.mul15(a: this.residual[i & 15], b: 21299)
+        this.residual[i & 15] = y
+        x ~mod+= pred
+        y ~mod+= pred
+        if ((x >> 63) <> 0) or (x < lo) {
+            x = lo
+        }
+        if ((y >> 63) <> 0) or (y < hi) {
+            y = hi
+        }
+        lo = x ~mod+ 205
+        hi = y ~mod+ 205
+        this.lsf[i & 15] = y
+        this.lsp[i & 15] = this.cosine(v: y.min(no_more_than: 16383))
+        this.mid_lsp[i & 15] = this.cosine(v: x.min(no_more_than: 16383))
+        i ~mod+= 1
+    }
+}

@@ -1,0 +1,588 @@
+// RealVideo 2.0 packet headers and macroblocks. The texture layer uses
+// the advanced intra and modified quantization tools of ITU-T H.263.
+pub status "#invalid RealVideo 2.0 packet"
+pub status "#unsupported RealVideo 2.0 coding mode"
+
+pri const RV_CHROMA_Q : roarray[32] base.u32 = [
+    0, 1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 10, 11, 11,
+    12, 12, 12, 13, 13, 13, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15,
+]
+
+pri func decoder.rv_size_code() base.u32 {
+    var count : base.u32
+    count = this.cols ~mod* this.rows
+    if count <= 48 {
+        return 6
+    } else if count <= 99 {
+        return 7
+    } else if count <= 396 {
+        return 9
+    } else if count <= 1584 {
+        return 11
+    } else if count <= 6336 {
+        return 13
+    }
+    return 14
+}
+
+pub func decoder.rv_config!(extra: slice base.u8, width: base.u32, height: base.u32) base.status {
+    var resolutions : base.u32
+    if (args.width == 0) or (args.height == 0) or (args.width > 2048) or (args.height > 2048) or
+            (args.extra.length() < 8) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    this.rv_version = (args.extra.peek_u64be() & 0xFFFFFFFF) as base.u32
+    if (this.rv_version <> 0x20103001) and (this.rv_version <> 0x20200002) {
+        return "#unsupported RealVideo 2.0 coding mode"
+    }
+    resolutions = (args.extra[1] as base.u32) & 7
+    this.rv_res_bits = 0
+    if resolutions > 0 {
+        this.rv_res_bits = this.width_for(maximum: resolutions)
+    }
+    this.width = args.width
+    this.display_width = args.width
+    this.height = args.height
+    this.cols = (args.width + 15) >> 4
+    this.rows = (args.height + 15) >> 4
+    this.fwd = 1
+    this.low_delay = this.rv_version == 0x20103001
+    return ok
+}
+
+pri func decoder.rv_offset(src: slice base.u8, count: base.u32, index: base.u32) base.u32 {
+    var pos : base.u64
+    var t : roslice base.u8
+    var base_offset : base.u32
+    base_offset = 1 ~sat+ (args.count ~mod* 8)
+    if args.index == args.count {
+        return (args.src.length() & 0xFFFFFFFF) as base.u32
+    }
+    pos = 1 + ((args.index as base.u64) * 8)
+    if pos < args.src.length() {
+        t = args.src[pos ..]
+        if t.length() >= 8 {
+            if (t.peek_u32le() == 1) or (t.peek_u32be() == 1) {
+                return base_offset ~sat+ ((t.peek_u64le() >> 32) as base.u32)
+            }
+        }
+    }
+    return 0
+}
+
+pri func decoder.rv_header!(src: slice base.u8, start: base.u32, end: base.u32) base.status {
+    var v : base.u32
+    var res : base.u32
+    var skip : base.bool
+    if (args.end <= args.start) or ((args.end as base.u64) > args.src.length()) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    this.pos = args.start ~mod* 8
+    this.limit = args.end ~mod* 8
+    v = this.read!(src: args.src, n: 2)
+    if v < 2 {
+        this.kind = 0
+    } else {
+        this.kind = v ~sat- 1
+    }
+    skip = this.bit!(src: args.src)
+    if skip {
+        return "#unsupported RealVideo 2.0 coding mode"
+    }
+    this.scale = this.read!(src: args.src, n: 5)
+    if this.rv_version == 0x20103001 {
+        this.rv_tr = this.read!(src: args.src, n: 8)
+    } else {
+        this.skip!(n: 1)
+        this.rv_tr = this.read!(src: args.src, n: 13)
+        if this.rv_res_bits <> 0 {
+            res = this.read!(src: args.src, n: this.rv_res_bits)
+            if res <> 0 {
+                return "#unsupported RealVideo 2.0 coding mode"
+            }
+        }
+    }
+    this.packet_start = this.read!(src: args.src, n: this.rv_size_code())
+    this.rounding = this.bit!(src: args.src)
+    if this.kind == 2 {
+        // B pictures always use rounded motion interpolation.
+        this.rounding = false
+    }
+    if this.bad or (this.scale == 0) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    return ok
+}
+
+pub func decoder.rv_scan!(src: slice base.u8) base.status {
+    var n : base.u32
+    var start : base.u32
+    var end : base.u32
+    var st : base.status
+    this.found = false
+    this.coded = false
+    this.bad = false
+    if (this.width == 0) or (args.src.length() < 12) or (args.src.length() > 0x01000000) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    n = (args.src[0] as base.u32) + 1
+    start = this.rv_offset(src: args.src, count: n, index: 0)
+    end = this.rv_offset(src: args.src, count: n, index: 1)
+    if start <> (1 + (n * 8)) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    st = this.rv_header!(src: args.src, start: start, end: end)
+    if st.is_error() {
+        return st
+    }
+    if this.packet_start <> 0 {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    this.found = true
+    this.coded = true
+    return ok
+}
+
+pri func decoder.rv_delta!(src: slice base.u8) {
+    var update : base.bool
+    var plus : base.bool
+    var amount : base.u32
+    update = this.bit!(src: args.src)
+    if not update {
+        this.scale = this.read!(src: args.src, n: 5)
+        if this.scale == 0 {
+            this.bad = true
+        }
+        return nothing
+    }
+    plus = this.bit!(src: args.src)
+    amount = 1
+    if this.scale >= 21 {
+        amount = 3
+    } else if this.scale >= 11 {
+        amount = 2
+    }
+    if plus {
+        if this.scale == 31 {
+            this.scale = 26
+        } else {
+            this.scale ~sat+= amount
+            this.scale = this.scale.min(no_more_than: 31)
+        }
+    } else if this.scale == 1 {
+        this.scale = 3
+    } else {
+        this.scale ~sat-= amount
+    }
+}
+
+pri func decoder.rv_aic(run: base.u32, level: base.u32, last: base.u32) base.u32 {
+    var idx : base.u32
+    if args.level == 1 {
+        idx = args.run
+    } else if args.level == 2 {
+        idx = 48 ~sat+ args.run
+    } else if args.level == 3 {
+        idx = 64 ~sat+ args.run
+    } else {
+        idx = (80 ~sat+ (16 ~mod* args.run)) ~sat+ args.level
+    }
+    return RV_AIC[((args.last & 1) << 7) | (idx & 127)]
+}
+
+pri func decoder.rv_events!(src: slice base.u8, intra: base.bool, scan: base.u32, scale: base.u32) {
+    var pos : base.u32
+    var code : base.u32
+    var last : base.u32
+    var run : base.u32
+    var level : base.u32
+    var ext : base.u32
+    var sign : base.bool
+    var j : base.u32
+    if args.intra and (this.kind <> 0) {
+        pos = 1
+    }
+    while true {
+        code = this.tables.tcoef(bits: this.peek(src: args.src) >> 16)
+        if code == 0 {
+            this.bad = true
+            return nothing
+        }
+        this.skip!(n: code >> 24)
+        last = (code >> 16) & 1
+        run = (code >> 8) & 63
+        level = code & 255
+        if level == 0 {
+            last = this.read!(src: args.src, n: 1)
+            run = this.read!(src: args.src, n: 6)
+            level = this.read!(src: args.src, n: 8)
+            if level == 128 {
+                ext = this.read!(src: args.src, n: 11)
+                level = ((ext & 63) << 5) | (ext >> 6)
+                if level >= 1024 {
+                    level ~mod-= 2048
+                }
+            } else if level >= 128 {
+                level ~mod-= 256
+            }
+        } else {
+            if args.intra and (this.kind == 0) {
+                code = this.rv_aic(run: run, level: level, last: last)
+                run = code >> 8
+                level = code & 255
+            }
+            sign = this.bit!(src: args.src)
+            if sign {
+                level = 0 ~mod- level
+            }
+        }
+        pos ~sat+= run
+        if this.bad or (pos >= 64) or (level == 0) {
+            this.bad = true
+            return nothing
+        }
+        if args.scan == 1 {
+            j = SCAN_ROW[pos] as base.u32
+        } else if args.scan == 2 {
+            j = SCAN_COL[pos] as base.u32
+        } else {
+            j = ZIGZAG[pos] as base.u32
+        }
+        if args.intra and (this.kind == 0) {
+            level ~mod*= args.scale ~mod* 2
+        } else {
+            level = this.pixels.dequant(level: level, scale: args.scale)
+        }
+        this.coeff[j & 63] = level
+        if last <> 0 {
+            break
+        }
+        pos ~sat+= 1
+    }
+}
+
+pri func decoder.rv_predict!(block: base.u32, mode: base.u32) {
+    var slot : base.u32
+    var left : base.u32
+    var above : base.u32
+    var pred : base.u32
+    var dc : base.u32
+    var n : base.u32
+    var i : base.u32
+    var k : base.u32
+    var p : base.u32
+    left = this.slot(block: args.block, left: true, top: false)
+    above = this.slot(block: args.block, left: false, top: true)
+    slot = this.slot(block: args.block, left: false, top: false)
+    pred = 98304
+    if (left <= 98288) and (args.mode <> 1) {
+        if this.edge[left + 15] <> 0 {
+            pred = left
+            dc = this.edge[left]
+            n = 1
+        }
+    }
+    if (above <= 98288) and (args.mode <> 2) {
+        if this.edge[above + 15] <> 0 {
+            pred = above
+            dc ~mod+= this.edge[above]
+            n ~sat+= 1
+        }
+    }
+    if n == 0 {
+        dc = 1024
+    } else if n == 2 {
+        dc >>= 1
+    }
+    dc = (dc ~mod+ this.coeff[0]) | 1
+    if dc >= 0x80000000 {
+        dc = 0
+    }
+    this.coeff[0] = dc.min(no_more_than: 2047)
+    i = 1
+    while i < 64 {
+        this.coeff[i] = this.clip12(x: this.coeff[i])
+        i += 1
+    }
+    if slot > 98288 {
+        this.bad = true
+        return nothing
+    }
+    this.edge[slot] = this.coeff[0]
+    this.edge[slot + 15] = 1
+    i = 1
+    while i < 8,
+            inv slot <= 98288, {
+        k = i
+        p = pred ~sat+ i
+        if args.mode == 2 {
+            k = i << 3
+            p ~sat+= 7
+        }
+        if (p < 98304) and (args.mode <> 0) {
+            this.coeff[k & 63] = this.clip12(x: this.coeff[k & 63] ~mod+ this.edge[p])
+        }
+        this.edge[slot + i] = this.coeff[i]
+        this.edge[slot + i + 7] = this.coeff[i << 3]
+        i += 1
+    }
+}
+
+pri func decoder.rv_mb!(src: slice base.u8, dst: slice base.u8, past: slice base.u8,
+        future: slice base.u8, anchor: slice base.u8, map: slice base.u8, col: base.u32, row: base.u32) base.status {
+    var skip : base.bool
+    var intra : base.bool
+    var four : base.bool
+    var mode : base.u32
+    var prediction : base.u32
+    var c : base.u32
+    var cbp : base.u32
+    var x : base.u32
+    var y : base.u32
+    var i : base.u32
+    var j : base.u32
+    var sc : base.u32
+    var flags : base.u32
+    var coded : base.bool
+    var texture : base.bool
+    var delta : base.bool
+    x = args.col ~mod* 16
+    y = args.row ~mod* 16
+    while i < 8 {
+        this.vectors[i] = 0
+        i += 1
+    }
+    while true {
+        if this.kind == 2 {
+            mode = this.rv_b_type!(src: args.src)
+            intra = (mode == 11) or (mode == 12)
+            texture = (mode <> 2) and (mode <> 5) and (mode <> 8) and (mode <> 14)
+            delta = (mode == 1) or (mode == 4) or (mode == 7) or (mode == 10) or (mode == 12)
+            if this.bad {
+                return "#invalid RealVideo 2.0 packet"
+            }
+            if texture {
+                cbp = this.rv_cbpc!(src: args.src)
+            }
+            break
+        }
+        if this.kind == 1 {
+            skip = this.bit!(src: args.src)
+            if skip {
+                break
+            }
+        }
+        c = this.tables.mcbpc(bits: this.peek(src: args.src) >> 16, intra: this.kind == 0)
+        if (c == 0) or this.bad {
+            return "#invalid RealVideo 2.0 packet"
+        }
+        this.skip!(n: c >> 24)
+        mode = (c >> 2) & 7
+        if mode <> 6 {
+            texture = true
+            cbp = c & 3
+            intra = (mode == 3) or (mode == 4)
+            four = (mode == 2) or (mode == 5)
+            delta = (mode == 1) or (mode >= 4)
+            break
+        }
+    }
+    if texture {
+        if intra and (this.kind == 0) {
+            prediction = this.read!(src: args.src, n: 1)
+            if prediction <> 0 {
+                prediction = this.read!(src: args.src, n: 1)
+                prediction ~sat+= 1
+            }
+        }
+        c = this.tables.cbpy(bits: this.peek(src: args.src) >> 16)
+        if c == 0 {
+            return "#invalid RealVideo 2.0 packet"
+        }
+        this.skip!(n: c >> 24)
+        cbp |= (c & 15) << 2
+        if not intra {
+            cbp ^= 60
+        }
+        if delta {
+            this.rv_delta!(src: args.src)
+        }
+        if (not intra) and (this.kind == 1) {
+            this.p_vectors!(src: args.src, map: args.map, col: args.col, four: four)
+        }
+        flags = this.scale
+        if four {
+            flags |= 32
+        }
+    }
+    if (this.kind == 2) and (not intra) {
+        this.rv_b!(src: args.src, dst: args.dst, past: args.past, future: args.future,
+                anchor: args.anchor, map: args.map, mode: mode, col: args.col, x: x, y: y)
+    } else {
+        if not intra {
+            this.compensate!(dst: args.dst, ref: args.past, x: x, y: y, four: four, back: false, avg: false)
+        }
+        this.save_vectors!(map: args.map, flags: flags)
+    }
+    i = 0
+    while i < 6 {
+        if not intra {
+            this.edge[(((this.mb & 1023) * 96) + (i * 16)) + 15] = 0
+        }
+        coded = (cbp & ((32 as base.u32) >> i)) <> 0
+        if coded or intra {
+            j = 0
+            while j < 64,
+                    inv i < 6, {
+                this.coeff[j] = 0
+                j += 1
+            }
+            sc = this.scale
+            if i >= 4 {
+                sc = RV_CHROMA_Q[sc & 31]
+            }
+            if intra and (this.kind <> 0) {
+                c = this.read!(src: args.src, n: 8)
+                if c == 255 {
+                    c = 128
+                }
+                this.coeff[0] = c ~mod* 8
+            }
+            if coded {
+                this.rv_events!(src: args.src, intra: intra, scan: prediction, scale: sc)
+            }
+            if intra and (this.kind == 0) {
+                this.rv_predict!(block: i, mode: prediction)
+            }
+            if this.bad {
+                return "#invalid RealVideo 2.0 packet"
+            }
+            this.put_block!(dst: args.dst, block: i, x: x, y: y, inter: not intra, dc_only: false)
+        }
+        i += 1
+    }
+    if this.bad {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    return ok
+}
+
+// The per-packet slice table gives byte ranges. Parse the headers first so
+// that both a bit limit and an exact macroblock limit apply to every slice.
+pub func decoder.rv_picture!(src: slice base.u8, dst: slice base.u8, past: slice base.u8,
+        future: slice base.u8, map: slice base.u8) base.status {
+    var count : base.u64
+    var size : base.u64
+    var map_len : base.u64
+    var x : base.u32
+    var y : base.u32
+    var st : base.status
+    var slices : base.u32
+    var bounds : array[257] base.u32
+    var offsets : array[257] base.u32
+    var i : base.u32
+    var kind : base.u32
+    var tr : base.u32
+    var mask : base.u32
+    var work : slice base.u8
+    var tail : base.bool
+    st = this.rv_scan!(src: args.src)
+    if st.is_error() {
+        return st
+    }
+    count = (this.cols as base.u64) * (this.rows as base.u64)
+    size = count ~mod* 384
+    map_len = count ~mod* 36
+    if (count == 0) or (args.src.length() < 12) or (args.dst.length() < size) or
+            (args.map.length() < (map_len ~mod* 2)) or
+            ((this.kind <> 0) and (args.past.length() < size)) or
+            ((this.kind == 2) and (args.future.length() < size)) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    work = args.map
+    if this.kind == 2 {
+        if map_len >= args.map.length() {
+            return "#invalid RealVideo 2.0 packet"
+        }
+        work = args.map[map_len ..]
+    }
+    kind = this.kind
+    tr = this.rv_tr
+    slices = (args.src[0] as base.u32) + 1
+    offsets[0] = 1 + (slices * 8)
+    bounds[slices] = (count & 0xFFFFFFFF) as base.u32
+    while (i < 256) and (i < slices) {
+        offsets[i + 1] = this.rv_offset(src: args.src, count: slices, index: i + 1)
+        st = this.rv_header!(src: args.src, start: offsets[i], end: offsets[i + 1])
+        if (i > 0) and ((i + 1) == slices) and (offsets[i] < offsets[i + 1]) and
+                ((offsets[i + 1] ~sat- offsets[i]) <= 16) and ((kind <> this.kind) or (tr <> this.rv_tr)) {
+            // A short final transport fragment can split the payload of
+            // the last slice. A different picture time/type cannot start
+            // a new slice. Decode that tail as part of the preceding one.
+            offsets[i] = offsets[i + 1]
+            bounds[i] = (count & 0xFFFFFFFF) as base.u32
+            slices = i
+            tail = true
+            this.bad = false
+            break
+        }
+        if st.is_error() {
+            return st
+        }
+        if slices > 256 {
+            return "#invalid RealVideo 2.0 packet"
+        }
+        if (kind <> this.kind) or (tr <> this.rv_tr) or (this.packet_start >= bounds[slices]) {
+            return "#invalid RealVideo 2.0 packet"
+        }
+        if i > 0 {
+            if this.packet_start <= bounds[i - 1] {
+                return "#invalid RealVideo 2.0 packet"
+            }
+        }
+        bounds[i] = this.packet_start
+        i += 1
+    }
+    mask = 8191
+    if this.rv_version == 0x20103001 {
+        mask = 255
+    }
+    if kind == 2 {
+        this.b_delta = (tr ~mod- this.prev_time) & mask
+    } else {
+        this.prev_time = this.last_time
+        this.last_time = tr
+        this.anchor_delta = (tr ~mod- this.prev_time) & mask
+    }
+    this.mb = 0
+    i = 0
+    while (i < 256) and (i < slices) {
+        st = this.rv_header!(src: args.src, start: offsets[i], end: offsets[i + 1])
+        if st.is_error() {
+            return st
+        }
+        while this.mb < bounds[i + 1],
+                inv i < 256, {
+            st = this.rv_mb!(src: args.src, dst: args.dst, past: args.past, future: args.future,
+                    anchor: args.map, map: work, col: x, row: y)
+            if st.is_error() {
+                return st
+            }
+            x ~sat+= 1
+            if x == this.cols {
+                x = 0
+                y ~sat+= 1
+            }
+            this.mb ~sat+= 1
+        }
+        i += 1
+    }
+    if tail and ((this.limit ~sat- this.pos) > 7) {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    this.rv_filter!(dst: args.dst, map: work)
+    if this.bad {
+        return "#invalid RealVideo 2.0 packet"
+    }
+    return ok
+}

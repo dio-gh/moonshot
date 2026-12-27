@@ -1,0 +1,97 @@
+// Digits per vector and bits per packed digit. See G.722.1
+// section 4.3 for vector reconstruction. Category 7 has no
+// transmitted coefficients.
+pri const DIGITS : roarray[8] base.u64 = [
+        2, 2, 2, 4, 4, 5, 5, 0,
+]
+pri const WIDTH : roarray[8] base.u64 = [
+        4, 4, 3, 3, 2, 2, 1, 0,
+]
+
+// Xorshift32 gives independently reproducible signs for uncoded
+// coefficients. G.722.1 section 4 allows implementation-specific
+// random signs. Magnitudes are fixed by category and region.
+pri func decoder.noise!() base.u64 {
+    var r : base.u64
+    r = this.random
+    r ^= (r ~mod<< 13) & 0xFFFFFFFF
+    r ^= r >> 17
+    r ^= (r ~mod<< 5) & 0xFFFFFFFF
+    this.random = r
+    return (r >> 31) & 1
+}
+
+pri func decoder.spectrum!(src: roslice base.u8) {
+    var region : base.u64
+    var i : base.u64
+    var j : base.u64
+    var pos : base.u64
+    var c : base.u64
+    var width : base.u64
+    var mask : base.u64
+    var digits : base.u64
+    var x : base.u64
+    var value : base.u64
+    var shift : base.u64
+    var index : base.u64
+    var p : base.u64
+    var minus : base.u64
+    var symbols : array[20] base.u64
+    while region < this.bands {
+        c = this.fine[region & 63]
+        if (c < 7) and (not this.short) {
+            width = WIDTH[c & 7]
+            mask = ((1 as base.u64) ~mod<< (width & 63)) ~mod- 1
+            digits = DIGITS[c & 7]
+            i = 0
+            while (i < 20) and (not this.short) and (digits > 0) {
+                x = this.symbol!(s: args.src, alphabet: 13 ~mod+ c)
+                j = 0
+                while (j < digits) and (i < 20) {
+                    value = x & mask
+                    if value <> 0 {
+                        minus = this.take!(s: args.src, n: 1)
+                        value |= minus ~mod<< 4
+                    }
+                    symbols[i] = value
+                    x = x >> (width & 63)
+                    i ~mod+= 1
+                    j ~mod+= 1
+                }
+            }
+        }
+
+        // If a frame's bit budget is exhausted inside a region,
+        // replace it and the remaining regions by noise fill.
+        if this.short {
+            c = 7
+        }
+        p = (this.power[region & 63] ~mod+ 64) ~mod- (7 ~mod+ this.size_class)
+        shift = ((44 ~mod- this.fraction) ~mod+ 64) ~mod- (p >> 1)
+        index = (c ~mod<< 4) ~mod+ ((p & 1) ~mod<< 7)
+        i = 0
+        while i < 20 {
+            value = 0
+            if c < 7 {
+                value = symbols[i]
+            }
+            minus = value >> 4
+            if (value == 0) and (c >= 5) {
+                minus = this.noise!()
+            }
+            x = AMPLITUDE[(index ~mod+ (value & 15)) & 255]
+            x = this.nearest(v: x, n: shift)
+            if minus <> 0 {
+                x = 0 ~mod- x
+            }
+            this.values[pos & 1023] = x
+            pos ~mod+= 1
+            i ~mod+= 1
+        }
+        region ~mod+= 1
+    }
+    while pos < this.length {
+        this.values[pos & 1023] = 0
+        pos ~mod+= 1
+    }
+}

@@ -3,6 +3,13 @@
 
 #include "audio-output.h"
 
+#ifdef WUFFS_VIEWER_TS
+struct transport_sound;
+enum audio_decode_result aac_audio_transport(struct transport_sound* reader,
+    int64_t start, audio_emit_pcm emit, audio_continue live, void* context,
+    int64_t* first, int64_t* end, const char** detail);
+#endif
+
 // Raw AAC streams in the ADTS transport (ISO/IEC 14496-3 1.A.2), read as
 // FFmpeg 9.0.1 reads a .aac file, and ADIF files, which FFmpeg cannot read,
 // as their MP4 copies play; decoded by the Wuffs AAC decoder (aac-pcm.h

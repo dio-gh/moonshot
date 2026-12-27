@@ -1,0 +1,172 @@
+// TS 26.190 section 6.1. The raw pitch history and the enhanced
+// output are distinct linear combinations of the two codebooks.
+pri func decoder.combine(pos: base.u64, value: base.u64, gain: base.u64) base.u64 {
+    var x : base.u64
+    x = this.clip32(v: (args.value ~mod* args.gain) ~mod* 64)
+    x = this.clip32(v: x ~mod+ ((this.adaptive[args.pos & 63] ~mod* this.pitch) ~mod* 2))
+    return this.clip16(v: this.nearest(v: x, n: 15))
+}
+
+// Select one of two circular smoothing kernels at low rates.
+pri func decoder.spread!() {
+    var i : base.u64
+    var count : base.u64
+    var state : base.u64
+    var x : base.u64
+    if this.pitch >= 14746 {
+        state = 2
+    } else if this.pitch >= 9830 {
+        state = 1
+    }
+    i = 5
+    while i > 0 {
+        this.hist[i & 7] = this.hist[(i ~mod- 1) & 7]
+        i ~mod-= 1
+    }
+    this.hist[0] = this.pitch
+    while i < 6 {
+        if this.hist[i] < 9830 {
+            count ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    x = this.fixed >> 16
+    if x > (this.last ~mod* 3) {
+        if state < 2 {
+            state ~mod+= 1
+        }
+    } else {
+        if count >= 3 {
+            state = 0
+        }
+        if state > (this.phase ~mod+ 1) {
+            state ~mod-= 1
+        }
+    }
+    this.phase = state
+    this.last = x
+    if (state ~mod+ this.mode) == 0 {
+        this.convolve!(offset: WEAK)
+    } else if (state ~mod+ this.mode) == 1 {
+        this.convolve!(offset: MEDIUM)
+    }
+}
+
+pri func decoder.convolve!(offset: base.u64) {
+    var temp : array[64] base.u64
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var sum : base.u64
+    while i < 64 {
+        x = this.pulse[i]
+        if x <> 0 {
+            j = 0
+            while j < 64 {
+                sum = temp[(i ~mod+ j) & 63] ~mod+ this.nearest(v: x ~mod* this.word(i: args.offset ~mod+ j), n: 15)
+                temp[(i ~mod+ j) & 63] = this.clip16(v: sum)
+                j ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 64 {
+        this.pulse[i] = temp[i]
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.level!(before: base.u64, after: base.u64) {
+    var i : base.u64
+    var x : base.u64
+    var y : base.u64
+    var a : base.u64
+    var b : base.u64
+    var r : base.u64
+    var gain : base.u64
+    if args.before <> 0 {
+        x = this.norm(v: args.before)
+        y = this.norm(v: args.after) ~mod- 1
+        a = this.clip16(v: this.nearest(v: this.scale(v: args.before, n: x), n: 16))
+        b = this.clip16(v: this.nearest(v: this.scale(v: args.after, n: y), n: 16))
+        r = this.scale(v: this.div(a: b, b: a) ~mod<< 7, n: x ~mod- y)
+        x = this.norm(v: r)
+        r = this.reciprocal(v: r ~mod<< (x & 31), e: 31 ~mod- x, p: 0)
+        gain = this.clip16(v: this.nearest(v: this.clip32(v: r ~mod<< 9), n: 16))
+    }
+    while i < 64 {
+        this.signal[i] = this.clip16(v: this.shift(v: this.signal[i] ~mod* gain, n: 13))
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.excite!() {
+    var i : base.u64
+    var x : base.u64
+    var y : base.u64
+    var limit : base.u64
+    var a : base.u64
+    var b : base.u64
+    var tilt : base.u64
+    var gain : base.u64
+    var amount : base.u64
+    var temporary : base.u64
+    var maxval : base.u64
+    maxval = 1
+    while i < 64 {
+        x = this.combine(pos: i, value: this.pulse[i], gain: this.weight)
+        this.excitation[(248 ~mod+ i) & 511] = x
+        maxval = maxval.max(no_less_than: this.absolute(v: x))
+        i ~mod+= 1
+    }
+    this.memory[3] = this.memory[2]
+    this.memory[2] = this.memory[1]
+    this.memory[1] = this.memory[0]
+    this.memory[0] = (this.norm(v: this.clip16(v: maxval) ~mod<< 16) ~mod+ this.exponent) ~mod- 1
+    i = 0
+    while i < 248 {
+        this.excitation[i] = this.excitation[(i ~mod+ 64) & 511]
+        i ~mod+= 1
+    }
+
+    this.spread!()
+    // Limit changes in the innovation gain for steady noise.
+    amount = this.mul15(a: this.stability, b: this.clip16(v: 16384 ~mod- this.shift(v: this.voiced, n: 1)))
+    if this.fixed < this.mix {
+        x = this.fixed ~mod+ this.dp(a: this.fixed, b: 6226)
+        this.mix = x.min(no_more_than: this.mix)
+    } else {
+        x = this.dp(a: this.fixed, b: 27536)
+        this.mix = x.max(no_less_than: this.mix)
+    }
+    x = this.dp(a: this.fixed, b: 32767 ~mod- amount) ~mod+ this.dp(a: this.mix, b: amount)
+    gain = this.clip16(v: this.nearest(v: this.scale(v: this.clip32(v: x), n: this.exponent), n: 16))
+    tilt = 4096 ~mod+ this.shift(v: this.voiced, n: 3)
+    limit = this.clip16(v: this.pitch ~mod* 2)
+    i = 0
+    while i < 64 {
+        x = 0
+        if i > 0 {
+            x = this.pulse[(i ~mod- 1) & 63]
+        }
+        if i < 63 {
+            x ~mod+= this.pulse[(i ~mod+ 1) & 63]
+        }
+        y = this.pulse[i] ~mod+ this.nearest(v: 0 ~mod- (x ~mod* tilt), n: 15)
+        x = this.combine(pos: i, value: y, gain: gain)
+        if (this.mode < 2) and (limit > 16384) {
+            temporary = this.shift(v: x, n: 2)
+            a = this.clip32(v: a ~mod+ ((temporary ~mod* temporary) ~mod* 2))
+            y = this.mul15(a: this.nearest(v: this.adaptive[i], n: 3), b: limit)
+            x = this.clip16(v: x ~mod+ this.nearest(v: y ~mod* this.pitch, n: 16))
+            temporary = this.shift(v: x, n: 2)
+            b = this.clip32(v: b ~mod+ ((temporary ~mod* temporary) ~mod* 2))
+        }
+        this.signal[i] = x
+        i ~mod+= 1
+    }
+    if b > 0 {
+        this.level!(before: a, after: b)
+    }
+}

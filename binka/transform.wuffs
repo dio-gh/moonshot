@@ -1,0 +1,221 @@
+// Inverse DCT via a complex FFT with a quarter-sample shift.
+//
+// For even sample numbers 2j, the cosine term has argument
+//   2*pi*j*k/N + pi*k/(2N).
+// The same expression at N-1-j gives the odd sample 2j+1 by
+// periodicity and reflection. Rotate each coefficient by pi*k/(2N)
+// before the FFT, then read the even and odd halves in opposite
+// directions. The positive-exponent FFT is unnormalized.
+//
+// Arithmetic uses two's-complement u64s. A shared binary point
+// per channel and block gives the sum of absolute coefficients
+// a 59-bit bound, including on full-scale, high-index input.
+
+pri func decoder.shift(v: base.u64, n: base.u64) base.u64 {
+    var mask : base.u64
+    mask = 0 ~mod- (args.v >> 63)
+    return ((args.v ^ mask) >> (args.n & 63)) ^ mask
+}
+
+pri func decoder.nearest(v: base.u64, n: base.u64) base.u64 {
+    if args.n == 0 {
+        return args.v
+    }
+    return this.shift(v: args.v ~mod+ ((1 as base.u64) ~mod<< ((args.n ~mod- 1) & 63)), n: args.n)
+}
+
+// Multiply by a Q52 rotation component. Split both operands at
+// bit 26 so the high part and both cross products fit in 64 bits.
+pri func decoder.multiply(a: base.u64, b: base.u64) base.u64 {
+    var ah : base.u64
+    var al : base.u64
+    var bh : base.u64
+    var bl : base.u64
+    var cross : base.u64
+    ah = this.shift(v: args.a, n: 26)
+    al = args.a & 0x3FFFFFF
+    bh = this.shift(v: args.b, n: 26)
+    bl = args.b & 0x3FFFFFF
+    cross = ((ah ~mod* bl) ~mod+ (al ~mod* bh)) ~mod+ ((al ~mod* bl) >> 26)
+    return (ah ~mod* bh) ~mod+ this.nearest(v: cross, n: 26)
+}
+
+pri func decoder.cosine(t: base.u64) base.u64 {
+    var j : base.u64
+    j = args.t & 8191
+    if j > 4096 {
+        j = 8192 ~mod- j
+    }
+    if j == 2048 {
+        return 0
+    }
+    if j > 2048 {
+        return 0 ~mod- COS[(4096 ~mod- j) & 2047]
+    }
+    return COS[j & 2047]
+}
+
+pri func decoder.inverse!() {
+    var bound : base.u64
+    var i : base.u64
+    var j : base.u64
+    var n : base.u64
+    var x : base.u64
+    var exp : base.u64
+    var step : base.u64
+    var size : base.u64
+    var half : base.u64
+    var k : base.u64
+    var t : base.u64
+    var c : base.u64
+    var s : base.u64
+    var a : base.u64
+    var b : base.u64
+    var u : base.u64
+    var v : base.u64
+    var mask : base.u64
+    n = this.length
+    while i < n {
+        x = this.real[i & 2047]
+        if (x >> 63) <> 0 {
+            x = 0 ~mod- x
+        }
+        bound ~mod+= (x >> ((this.fract[i & 2047] ~mod- 16) & 63)) ~mod+ 1
+        i ~mod+= 1
+    }
+    exp = 43
+    while bound >= 0x100000000 {
+        bound = bound >> 1
+        exp ~mod-= 1
+    }
+    this.precision = exp
+    step = 4
+    step = step >> (this.size_class & 3)
+    i = 0
+    while i < n {
+        x = this.real[i & 2047]
+        t = this.fract[i & 2047]
+        if t < exp {
+            x = x ~mod<< ((exp ~mod- t) & 63)
+        } else {
+            x = this.nearest(v: x, n: t ~mod- exp)
+        }
+        this.real[i & 2047] = this.multiply(a: x, b: this.cosine(t: i ~mod* step))
+        this.imag[i & 2047] = this.multiply(a: x, b: this.cosine(t: 2048 ~mod- (i ~mod* step)))
+        i ~mod+= 1
+    }
+    i = 0
+    j = 0
+    while i < n {
+        if i < j {
+            x = this.real[i & 2047]
+            this.real[i & 2047] = this.real[j & 2047]
+            this.real[j & 2047] = x
+            x = this.imag[i & 2047]
+            this.imag[i & 2047] = this.imag[j & 2047]
+            this.imag[j & 2047] = x
+        }
+        mask = n >> 1
+        while (mask & j) <> 0 {
+            j ^= mask
+            mask = mask >> 1
+        }
+        j |= mask
+        i ~mod+= 1
+    }
+    size = 2
+    step = 4096
+    while size <= n {
+        half = size >> 1
+        k = 0
+        while k < half {
+            t = k ~mod* step
+            c = this.cosine(t: t)
+            s = this.cosine(t: 2048 ~mod- t)
+            i = k
+            while i < n {
+                j = i ~mod+ half
+                a = this.real[j & 2047]
+                b = this.imag[j & 2047]
+                u = this.multiply(a: a, b: c) ~mod- this.multiply(a: b, b: s)
+                v = this.multiply(a: a, b: s) ~mod+ this.multiply(a: b, b: c)
+                this.real[j & 2047] = this.real[i & 2047] ~mod- u
+                this.imag[j & 2047] = this.imag[i & 2047] ~mod- v
+                this.real[i & 2047] ~mod+= u
+                this.imag[i & 2047] ~mod+= v
+                i ~mod+= size
+            }
+            k ~mod+= 1
+        }
+        step = step >> 1
+        size ~mod*= 2
+    }
+}
+
+// Convert the full-precision signal to signed PCM, nearest even.
+pri func decoder.pcm(v: base.u64, n: base.u64) base.u16 {
+    var a : base.u64
+    var half : base.u64
+    a = this.shift(v: args.v, n: args.n)
+    half = (1 as base.u64) ~mod<< ((args.n ~mod- 1) & 63)
+    a = this.shift(v: ((args.v ~mod+ half) ~mod- 1) ~mod+ (a & 1), n: args.n)
+    if (a ~mod+ 32768) > 65535 {
+        if (a >> 63) <> 0 {
+            return 32768
+        }
+        return 32767
+    }
+    return (a & 65535) as base.u16
+}
+
+// The fade advances in interleaved sample order. In stereo the
+// right channel is half a frame further along the ramp.
+pri func decoder.window!(ch: base.u64, dst: slice base.u8) {
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var p : base.u64
+    var x : base.u64
+    var y : base.u64
+    var d : base.u64
+    var bits : base.u64
+    var span : base.u64
+    var factor : base.u64
+    var common : base.u64
+    var buffer : slice base.u8
+    var word : base.u16
+    bits = (this.size_class ~mod+ 4) ~mod+ this.channels
+    span = this.length >> 4
+    while i < this.length {
+        j = i >> 1
+        if (i & 1) <> 0 {
+            j = (this.length ~mod- 1) ~mod- j
+        }
+        x = this.real[j & 2047]
+        k = (i ~mod* this.channels) ~mod+ args.ch
+        if i >= (this.length ~mod- span) {
+            this.tail[k & 255] = x
+        } else {
+            common = this.precision
+            if (i < span) and this.warm {
+                common = common.min(no_more_than: this.old_precision[args.ch & 1])
+                y = this.nearest(v: this.tail[(((i ~mod+ (this.length ~mod- span)) ~mod* this.channels) ~mod+ args.ch) & 255], n: this.old_precision[args.ch & 1] ~mod- common)
+                x = this.nearest(v: x, n: this.precision ~mod- common)
+                d = x ~mod- y
+                factor = (1 as base.u64) ~mod<< (bits & 63)
+                x = y ~mod+ (this.shift(v: d, n: bits) ~mod* k)
+                x ~mod+= ((d & (factor ~mod- 1)) ~mod* k) >> (bits & 63)
+            }
+            word = this.pcm(v: x, n: common)
+            p = k ~mod* 2
+            if p < args.dst.length() {
+                buffer = args.dst[p ..]
+                if buffer.length() >= 2 {
+                    buffer[.. 2].poke_u16le!(a: word)
+                }
+            }
+        }
+        i ~mod+= 1
+    }
+    this.old_precision[args.ch & 1] = this.precision
+}

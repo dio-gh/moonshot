@@ -1,0 +1,262 @@
+// TS 26.192 sections 5-6. Retain the eight most recent frames
+// of speech parameters and use the latest seven, with the last
+// counted twice, at a transition through hangover to silence.
+pri func decoder.init_noise!() {
+    var i : base.u64
+    var x : base.u64
+    this.noise_index = 0
+    this.comfort = false
+    this.stale = false
+    this.refreshed = false
+    this.dither = false
+    this.noise_rng = 21845
+    this.dither_rng = 21845
+    this.period = 8192
+    this.since = 0
+    this.hang = 7
+    this.age = 32767
+    this.prev_level = 3500
+    this.next_level = 3500
+    this.quiet = false
+    while i < 128 {
+        x = this.word(i: INITIAL ~mod+ (i & 15))
+        this.noise_history[i] = x
+        if i < 16 {
+            this.previous[i] = x
+            this.target[i] = x
+        }
+        if i < 8 {
+            this.log_history[i] = 437
+        }
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.sum_energy(start: base.u64, length: base.u64, initial: base.u64) base.u64 {
+    var i : base.u64
+    var e : base.u64
+    var x : base.u64
+    e = args.initial
+    while i < args.length {
+        x = this.nearest(v: this.excitation[(args.start ~mod+ i) & 255], n: this.exponent)
+        e = this.clip32(v: e ~mod+ ((x ~mod* x) ~mod* 2))
+        i ~mod+= 1
+    }
+    return e
+}
+
+pri func decoder.remember!(initial: base.u64) {
+    var i : base.u64
+    var e : base.u64
+    var p : base.u64
+    p = (this.noise_index ~mod+ 1) & 7
+    this.noise_index = p
+    while i < 16 {
+        this.noise_history[((p ~mod* 16) ~mod+ i) & 127] = this.isf[i]
+        i ~mod+= 1
+    }
+    e = this.sum_energy(start: 0, length: 248, initial: args.initial)
+    this.log_history[p & 7] = (this.logarithm(v: e >> 1) >> 8) ~mod- 1024
+}
+
+pri func decoder.average!() {
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var sum : base.u64
+    while i < 8 {
+        x = i
+        if i == ((this.noise_index ~mod+ 1) & 7) {
+            x = this.noise_index
+        }
+        sum ~mod+= this.log_history[x & 7]
+        i ~mod+= 1
+    }
+    sum = 1024 ~mod+ this.shift(v: sum, n: 1)
+    if (sum >> 63) <> 0 {
+        sum = 0
+    }
+    this.next_level = sum
+    i = 0
+    while i < 16 {
+        j = 0
+        sum = 0
+        while j < 8 {
+            x = j
+            if j == ((this.noise_index ~mod+ 1) & 7) {
+                x = this.noise_index
+            }
+            sum ~mod+= this.noise_history[((x ~mod* 16) ~mod+ i) & 127]
+            j ~mod+= 1
+        }
+        this.target[i & 15] = this.shift(v: sum, n: 3)
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.save_sid!() {
+    var i : base.u64
+    this.prev_level = this.next_level
+    while i < 16 {
+        this.previous[i] = this.target[i]
+        i ~mod+= 1
+    }
+}
+
+// Five split ISF codewords, logarithmic energy and a dither flag.
+pri func decoder.sid!() {
+    var i : base.u64
+    var low : base.u64
+    var x : base.u64
+    this.position = 0
+    while i < 16 {
+        this.isf[i] = this.word(i: NOISE_MEAN ~mod+ i)
+        i ~mod+= 1
+    }
+    this.vector!(start: 0, width: 2, data: C0, bits: 6)
+    this.vector!(start: 2, width: 3, data: C1, bits: 6)
+    this.vector!(start: 5, width: 3, data: C2, bits: 6)
+    this.vector!(start: 8, width: 4, data: C3, bits: 5)
+    this.vector!(start: 12, width: 4, data: C4, bits: 5)
+    x = this.take!(n: 6)
+    this.next_level = (x ~mod* 12483) >> 6
+    x = this.take!(n: 1)
+    this.dither = x <> 0
+    i = 0
+    low = 128
+    while i < 16 {
+        x = this.isf[i]
+        if i < 15 {
+            if (x < low) or ((x >> 63) <> 0) {
+                x = low
+            }
+            low = x ~mod+ 128
+        }
+        this.target[i] = x
+        i ~mod+= 1
+    }
+}
+
+// Sum of two independent uniform variates.
+pri func decoder.jitter!() base.u64 {
+    var x : base.u64
+    this.dither_rng = ((this.dither_rng ~mod* 31821) ~mod+ 13849) & 65535
+    x = this.shift(v: this.extend(v: this.dither_rng), n: 1)
+    this.dither_rng = ((this.dither_rng ~mod* 31821) ~mod+ 13849) & 65535
+    return x ~mod+ this.shift(v: this.extend(v: this.dither_rng), n: 1)
+}
+
+pri func decoder.make_noise!() {
+    var f : base.u64
+    var g : base.u64
+    var i : base.u64
+    var x : base.u64
+    var low : base.u64
+    var delta : base.u64
+    var e : base.u64
+    var p : base.u64
+    var q : base.u64
+    var c : base.u64
+    var level : base.u64
+    var n : base.u64
+    var gain : base.u64
+    var sf : base.u64
+    f = this.mul15(a: this.clip16(v: this.since ~mod* 1024), b: this.period).min(no_more_than: 1024) ~mod* 16
+    g = 16384 ~mod- f
+    e = ((this.prev_level ~mod* g) ~mod+ (this.next_level ~mod* f)) ~mod* 2
+    if this.dither {
+        delta = this.jitter!()
+        e ~mod+= 150 ~mod* delta
+    }
+    if (e >> 63) <> 0 {
+        e = 0
+    }
+    low = 128
+    while i < 16 {
+        x = (this.mul15(a: this.previous[i], b: g) ~mod+ this.mul15(a: this.target[i], b: f)) ~mod* 2
+        if i == 15 {
+            this.roots[i] = this.cosine(v: x ~mod* 2)
+        } else {
+            if this.dither {
+                delta = this.jitter!()
+                x ~mod+= this.nearest(v: delta ~mod* (256 ~mod+ (2 ~mod* i)), n: 15)
+                if (x < low) or ((x >> 63) <> 0) {
+                    x = low
+                }
+                low = x ~mod+ 448
+                if i == 14 {
+                    x = x.min(no_more_than: 16384)
+                }
+            }
+            this.roots[i] = this.cosine(v: x)
+        }
+        this.old_isf[i] = x
+        i ~mod+= 1
+    }
+    this.polynomial!(order: 16)
+    i = 0
+    while i <= 16 {
+        this.a[i] = this.filter[i]
+        i ~mod+= 1
+    }
+    // Linear level and reciprocal RMS. Keep mantissas and
+    // exponents separate until after both multiplications.
+    c = EXP[(e >> 20) & 31]
+    level = ((c & 65535) ~mod<< 16) ~mod+ (((c >> 16) ~mod* 64) ~mod* ((e >> 10) & 1023))
+    level = this.nearest(v: level, n: 15 ~mod- (e >> 25))
+    p = this.norm(v: level)
+    level = (level ~mod<< (p & 31)) >> 16
+    e = 1
+    i = 0
+    while i < 256 {
+        this.noise_rng = ((this.noise_rng ~mod* 31821) ~mod+ 13849) & 65535
+        x = this.shift(v: this.extend(v: this.noise_rng), n: 4)
+        this.excitation[i] = x
+        e = this.clip32(v: e ~mod+ ((x ~mod* x) ~mod* 2))
+        i ~mod+= 1
+    }
+    n = this.norm(v: e)
+    q = (29 ~mod- n) >> 1
+    gain = this.reciprocal(v: e ~mod<< (n & 31), e: 30 ~mod- n, p: q) >> 16
+    gain = this.mul15(a: level, b: gain)
+    this.exponent = 0
+    while sf < 4 {
+        i = 0
+        while i < 64 {
+            x = this.mul15(a: this.excitation[((sf ~mod* 64) ~mod+ i) & 255], b: gain)
+            this.signal[i] = this.clip16(v: this.scale(v: x, n: (19 ~mod- p) ~mod- q))
+            if i <= 16 {
+                this.filter[i] = this.a[i]
+            }
+            i ~mod+= 1
+        }
+        this.synthesize!(sf: sf, corr: 1)
+        sf ~mod+= 1
+    }
+    // Speech prediction restarts on exit. The synthesis and
+    // logarithmic gain histories are continuous across SID frames.
+    this.restart_speech!()
+}
+
+pri func decoder.restart_speech!() {
+    var i : base.u64
+    while i < 256 {
+        this.excitation[i] = 0
+        if i < 16 {
+            this.residual[i] = 0
+        }
+        if i < 8 {
+            this.hist[i] = 0
+        }
+        if i < 4 {
+            this.memory[i] = 8
+        }
+        i ~mod+= 1
+    }
+    this.first = true
+    this.sharp = 0
+    this.phase = 0
+    this.last = 0
+    this.mix = 0
+    this.exponent = 8
+}

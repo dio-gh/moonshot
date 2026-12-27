@@ -90,19 +90,6 @@ mp4_avc_config(mp4_avc_reader* reader, avc_nal_visitor visit, void* context) {
   return avc_visit_config(reader->config, reader->track.config_size, NULL, visit, context);
 }
 
-static bool
-inside_edit(const mp4_track_info* track, uint32_t movie_scale, int64_t pts) {
-  if (track->edit_start < 0) return true;
-  if (pts < track->edit_start) return false;
-  uint64_t ticks = (uint64_t)(pts - track->edit_start);
-  uint64_t media_seconds = ticks / track->timescale;
-  uint64_t edit_seconds = track->edit_duration / movie_scale;
-  if (media_seconds != edit_seconds) return media_seconds < edit_seconds;
-  // Each cross product consists of two values no wider than 32 bits.
-  return (ticks % track->timescale) * movie_scale <
-         (track->edit_duration % movie_scale) * track->timescale;
-}
-
 int
 mp4_avc_next(mp4_avc_reader* reader, mp4_avc_packet* packet, const char** error) {
   if (error) *error = NULL;
@@ -146,7 +133,7 @@ mp4_nal_timing_next(mp4_cursor* cursor, const mp4_track_info* track, uint32_t mo
   }
   // A sample marked discard (overlapping track fragments) is decoded and
   // not shown, as FFmpeg's decoder drops its picture.
-  next.in_edit = !next.sample.discard && inside_edit(track, movie_scale, next.sample.pts);
+  next.in_edit = !next.sample.discard && mp4_inside_edit(track, movie_scale, next.sample.pts);
   *packet = next;
   return 1;
 }

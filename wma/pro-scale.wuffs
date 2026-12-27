@@ -1,0 +1,149 @@
+// WMA Professional at 44.1 kHz. A one-step spectral change on each
+// successive band of a synthetic flat spectrum locates these exclusive
+// upper edges, ordered by transform length from 2048 down to 128.
+pri const PRO_BAND_COUNTS : roarray[5] base.u32 = [26, 26, 23, 19, 14]
+
+pri const PRO_BAND_ENDS : roarray[130] base.u32 = [
+    8, 20, 28, 36, 48, 60, 72, 84, 100, 116, 136, 160, 184,
+    216, 252, 292, 344, 408, 492, 596, 716, 884, 1116, 1440, 1920, 2048,
+    4, 8, 12, 20, 24, 28, 36, 44, 52, 60, 68, 80, 92,
+    108, 124, 148, 172, 204, 248, 296, 356, 440, 556, 720, 960, 1024,
+    4, 8, 12, 16, 20, 24, 28, 36, 40, 48, 52, 64, 72,
+    84, 104, 124, 148, 180, 220, 280, 360, 480, 512, 0, 0, 0,
+    4, 8, 12, 16, 20, 24, 28, 32, 36, 44, 52, 60, 76,
+    88, 112, 140, 180, 240, 256, 0, 0, 0, 0, 0, 0, 0,
+    4, 8, 12, 16, 20, 24, 32, 36, 44, 56, 68, 88, 120,
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pri func pro.band_count(shift: base.u32[..= 4]) base.u32 {
+    return PRO_BAND_COUNTS[args.shift]
+}
+
+pri func pro.band_end(shift: base.u32[..= 4], band: base.u32) base.u32 {
+    if args.band < 26 {
+        return PRO_BAND_ENDS[(26 * args.shift) + args.band]
+    }
+    return 0
+}
+
+// A channel's first transmitted factors are frequency differences.
+// Subsequent updates start with a prediction from the last transmitted
+// factors, even if intervening tiles borrowed a different band layout.
+// Keep a bias of 16384 steps while comparing gains. Even 26 initial
+// differences and 15 maximum temporal corrections stay above zero.
+pri func pro.scales!(src: roslice base.u8, channel: base.u32[..= 1], shift: base.u32[..= 4]) base.status {
+    var values : array[26] base.u32
+    var old : base.u32[..= 4]
+    var update : base.u32
+    var count : base.u32
+    var step : base.u32
+    var peak : base.u32
+    var i : base.u32
+    var j : base.u32
+    var end : base.u32
+    var pos : base.u32
+    var code : base.u32
+    var level : base.u32
+    var run : base.u32
+    var sign : base.u32
+    var at : base.u32
+    var gain : base.u32
+
+    update = 1
+    if this.scales_seen[args.channel] {
+        update = this.take!(src: args.src, n: 1)
+    }
+    count = this.band_count(shift: args.shift)
+    if count > 26 {
+        return "#invalid WMA Pro frame"
+    }
+    if this.have_scale[args.channel] {
+        // Use the lower of the two central bins. Coordinates below are
+        // in units of one bin of the longest transform.
+        old = this.scale_shift[args.channel].min(no_more_than: 4)
+        step = this.scale_step[args.channel]
+        while (i < count) and (i < 26) {
+            end = this.band_end(shift: args.shift, band: i)
+            pos = (((at ~sat+ end) >> 1) ~sat- 1) ~mod<< args.shift
+            while j < 26 {
+                if pos < (this.band_end(shift: old, band: j) ~mod<< old) {
+                    break
+                }
+                j += 1
+            }
+            if (i >= 26) or (j >= 26) {
+                return "#invalid WMA Pro frame"
+            }
+            values[i] = this.scale_history[args.channel][j]
+            at = end
+            i += 1
+        }
+        if update <> 0 {
+            i = 0
+            while (i < count) and (i < 26) {
+                code = this.event!(src: args.src, bank: 1)
+                if code == 0 {
+                    break
+                } else if code == 65535 {
+                    level = this.take!(src: args.src, n: 8)
+                    run = this.take!(src: args.src, n: 5)
+                } else {
+                    level = code & 255
+                    run = code >> 8
+                }
+                i ~sat+= run
+                if (i >= count) or (i >= 26) {
+                    return "#invalid WMA Pro frame"
+                }
+                sign = this.take!(src: args.src, n: 1)
+                if sign == 0 {
+                    values[i] ~sat-= level
+                } else {
+                    values[i] ~sat+= level
+                }
+                i += 1
+            }
+        }
+    } else if update <> 0 {
+        step = this.take!(src: args.src, n: 2)
+        step ~sat+= 1
+        gain = 16384
+        while (i < count) and (i < 26) {
+            code = this.event!(src: args.src, bank: 0)
+            gain = (gain ~sat+ code) ~sat- 64
+            values[i] = gain
+            i += 1
+        }
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA Pro frame"
+    }
+
+    // Only an explicit update replaces the prediction reference.
+    if update <> 0 {
+        this.have_scale[args.channel] = true
+        this.scale_shift[args.channel] = args.shift
+        this.scale_step[args.channel] = step
+    }
+    i = 0
+    while (i < count) and (i < 26) {
+        if update <> 0 {
+            this.scale_history[args.channel][i] = values[i]
+        }
+        peak = peak.max(no_less_than: values[i])
+        i += 1
+    }
+    i = 0
+    j = 0
+    while (i < count) and (i < 26) {
+        gain = (peak ~sat- values[i]) ~mod* step
+        end = this.band_end(shift: args.shift, band: i)
+        while (j < end) and (j < 2048) {
+            this.scale[(args.channel << 11) + j] = gain
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}

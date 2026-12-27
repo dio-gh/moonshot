@@ -1,0 +1,490 @@
+// RIFF WAVE, RF64/BW64 and NeXT/Sun AU. References: Microsoft
+// WAVEFORMATEX and WAVEFORMATEXTENSIBLE, RFC 2361, EBU Tech 3306
+// and the AU format summary from McGill's MMSP laboratory.
+//
+// The host presents up to the first 64 bytes at each requested offset.
+// Headers and metadata are never loaded according to their claimed size.
+// Only a contiguous data area is played.
+
+pub const MORE : base.u32 = 1
+pub const READY : base.u32 = 2
+
+// Shared numbers with pcm_s16_format (pcm-s16.h).
+pub const U8 : base.u32 = 1
+pub const S8 : base.u32 = 2
+pub const S16LE : base.u32 = 3
+pub const S16BE : base.u32 = 4
+pub const S24LE : base.u32 = 5
+pub const S24BE : base.u32 = 6
+pub const S32LE : base.u32 = 7
+pub const S32BE : base.u32 = 8
+pub const F32LE : base.u32 = 15
+pub const F32BE : base.u32 = 16
+pub const F64LE : base.u32 = 17
+pub const F64BE : base.u32 = 18
+pub const ULAW : base.u32 = 19
+pub const ALAW : base.u32 = 20
+pub const S64LE : base.u32 = 27
+pub const MS_ADPCM : base.u32 = 29
+pub const IMA_ADPCM : base.u32 = 30
+
+// 1 for the WAVE family, 2 for either byte order of AU.
+pub func signature(src: roslice base.u8) base.u32 {
+    var tag : base.u32
+
+    if args.src.length() < 4 {
+        return 0
+    }
+    tag = args.src.peek_u32be()
+    if (tag == '.snd'be) or (tag == '.snd'le) {
+        return 2
+    }
+    if ((tag == 'RIFF'be) or (tag == 'RF64'be) or (tag == 'BW64'be)) and (args.src.length() >= 12) {
+        if args.src[8 .. 12].peek_u32be() == 'WAVE'be {
+            return 1
+        }
+    }
+    return 0
+}
+
+pub struct decoder?(
+        v_position : base.u64,
+        v_limit    : base.u64,
+        v_length   : base.u64,
+        v_align    : base.u32,
+        v_rate     : base.u32,
+        v_bits     : base.u32,
+        v_channels : base.u32,
+        v_mask     : base.u32,
+        v_format   : base.u32,
+        v_wide     : base.bool,
+        v_ds64     : base.bool,
+        v_sentinel : base.bool,
+        v_data64   : base.u64,
+)
+
+pub func decoder.position() base.u64 {
+    return this.v_position
+}
+pub func decoder.length() base.u64 {
+    return this.v_length
+}
+pub func decoder.block_align() base.u32 {
+    return this.v_align
+}
+pub func decoder.rate() base.u32 {
+    return this.v_rate
+}
+pub func decoder.bits() base.u32 {
+    return this.v_bits
+}
+pub func decoder.channels() base.u32 {
+    return this.v_channels
+}
+pub func decoder.channel_mask() base.u32 {
+    return this.v_mask
+}
+pub func decoder.format() base.u32 {
+    return this.v_format
+}
+
+pri func decoder.supported() base.bool {
+    return (this.v_format <> 0) and (this.v_channels >= 1) and (this.v_channels <= 8) and
+            (this.v_rate >= 1) and (this.v_rate <= 0x20_0000) and (this.v_align >= 1)
+}
+
+pri func decoder.au!(src: roslice base.u8, size: base.u64) base.u32 {
+    var coding : base.u32
+    var offset : base.u64
+    var length : base.u64
+    var width : base.u32[..= 8]
+    var little : base.bool
+
+    if args.src.length() < 24 {
+        return 0
+    }
+    offset = args.src[4 .. 8].peek_u32be() as base.u64
+    length = args.src[8 .. 12].peek_u32be() as base.u64
+    coding = args.src[12 .. 16].peek_u32be()
+    this.v_rate = args.src[16 .. 20].peek_u32be()
+    this.v_channels = args.src[20 .. 24].peek_u32be()
+    // Audio editors also use native little-endian AU blocks. Both magic
+    // and numeric fields are reversed, including the sample words.
+    little = args.src.peek_u32le() == '.snd'be
+    if little {
+        offset = args.src[4 .. 8].peek_u32le() as base.u64
+        length = args.src[8 .. 12].peek_u32le() as base.u64
+        coding = args.src[12 .. 16].peek_u32le()
+        this.v_rate = args.src[16 .. 20].peek_u32le()
+        this.v_channels = args.src[20 .. 24].peek_u32le()
+    }
+    if (offset < 24) or (offset > args.size) or (this.v_channels > 8) {
+        return 0
+    }
+    if length == 0xFFFF_FFFF {
+        length = args.size ~sat- offset
+    }
+    if length > (args.size ~sat- offset) {
+        return 0
+    }
+    if coding == 1 {
+        this.v_format = ULAW
+        width = 1
+    } else if coding == 2 {
+        this.v_format = S8
+        width = 1
+    } else if coding == 3 {
+        this.v_format = S16BE
+        width = 2
+    } else if coding == 4 {
+        this.v_format = S24BE
+        width = 3
+    } else if coding == 5 {
+        this.v_format = S32BE
+        width = 4
+    } else if coding == 6 {
+        this.v_format = F32BE
+        width = 4
+    } else if coding == 7 {
+        this.v_format = F64BE
+        width = 8
+    } else if coding == 27 {
+        this.v_format = ALAW
+        width = 1
+    } else {
+        return 0
+    }
+    this.v_bits = width * 8
+    if little and (width > 1) {
+        // Each multibyte format's LE number immediately precedes BE.
+        this.v_format ~sat-= 1
+    }
+    this.v_align = width * this.v_channels
+    this.v_position = offset
+    this.v_length = length
+    if this.supported() {
+        return READY
+    }
+    return 0
+}
+
+pub func decoder.begin!(src: roslice base.u8, size: base.u64) base.u32 {
+    var tag : base.u32
+    var n : base.u64
+    var status : base.u32
+
+    this.v_format = 0
+    this.v_mask = 0
+    this.v_ds64 = false
+    this.v_position = 0
+    this.v_length = 0
+    if (args.src.length() < 12) or (args.src.length() > args.size) {
+        return 0
+    }
+    tag = args.src.peek_u32be()
+    if (tag == '.snd'be) or (tag == '.snd'le) {
+        status = this.au!(src: args.src, size: args.size)
+        return status
+    }
+    if ((tag <> 'RIFF'be) and (tag <> 'RF64'be) and (tag <> 'BW64'be)) or
+            (args.src[8 .. 12].peek_u32be() <> 'WAVE'be) {
+        return 0
+    }
+    n = args.src[4 .. 8].peek_u32le() as base.u64
+    this.v_wide = tag <> 'RIFF'be
+    this.v_sentinel = n == 0xFFFF_FFFF
+    this.v_limit = args.size
+    if not this.v_sentinel {
+        if (n < 4) or (n > (args.size ~sat- 8)) {
+            return 0
+        }
+        this.v_limit = n + 8
+    }
+    this.v_position = 12
+    return MORE
+}
+
+// PCM uses the container width even when an extensible header specifies
+// fewer valid bits. Those bits are left aligned in the container.
+pri func decoder.fmt!(src: roslice base.u8, size: base.u64) base.bool {
+    var tag : base.u32
+    var bits : base.u32
+    var valid : base.u32
+    var width : base.u32
+    var cb : base.u64
+    var ch : base.u32
+
+    if (args.src.length() < 14) or (args.size < 14) or (this.v_format <> 0) {
+        return false
+    }
+    tag = args.src.peek_u16le() as base.u32
+    ch = args.src[2 .. 4].peek_u16le() as base.u32
+    this.v_channels = ch
+    this.v_rate = args.src[4 .. 8].peek_u32le()
+    this.v_align = args.src[12 .. 14].peek_u16le() as base.u32
+    bits = 8
+    if (args.size >= 16) and (args.src.length() >= 16) {
+        bits = args.src[14 .. 16].peek_u16le() as base.u32
+    } else if args.size <> 14 {
+        return false
+    }
+    if tag == 0xFFFE {
+        if (args.src.length() < 40) or (args.size < 40) {
+            return false
+        }
+        cb = args.src[16 .. 18].peek_u16le() as base.u64
+        if (cb < 22) or (cb > (args.size - 18)) or (args.src[28 .. 32].peek_u32le() <> 0x0010_0000) or
+                (args.src[32 .. 40].peek_u64be() <> 0x8000_00AA_0038_9B71) {
+            return false
+        }
+        valid = args.src[18 .. 20].peek_u16le() as base.u32
+        this.v_mask = args.src[20 .. 24].peek_u32le()
+        tag = args.src[24 .. 28].peek_u32le()
+        if (tag == 1) and (valid > bits) {
+            return false
+        }
+    }
+    this.v_bits = bits
+    if (ch == 0) or (ch > 8) {
+        return false
+    }
+    if tag == 1 {
+        if bits == 8 {
+            this.v_format = U8
+        } else if bits == 16 {
+            this.v_format = S16LE
+        } else if bits == 24 {
+            this.v_format = S24LE
+        } else if bits == 32 {
+            this.v_format = S32LE
+        } else if bits == 64 {
+            this.v_format = S64LE
+        }
+    } else if tag == 3 {
+        if bits == 32 {
+            this.v_format = F32LE
+        } else if bits == 64 {
+            this.v_format = F64LE
+        }
+    } else if (tag == 6) and (bits == 8) {
+        this.v_format = ALAW
+    } else if (tag == 7) and (bits == 8) {
+        this.v_format = ULAW
+    } else if (tag == 2) and (bits == 4) and (ch <= 6) and (this.v_align >= (7 * ch)) {
+        this.v_format = MS_ADPCM
+        return this.supported()
+    } else if (tag == 17) and (bits >= 2) and (bits <= 5) and (ch <= 2) and (this.v_align >= (4 * ch)) {
+        this.v_format = IMA_ADPCM
+        return this.supported()
+    }
+    width = bits / 8
+    return this.supported() and (this.v_align == (width ~mod* ch))
+}
+
+pub func decoder.next!(src: roslice base.u8) base.u32 {
+    var tag : base.u32
+    var size : base.u64
+    var start : base.u64
+    var limit : base.u64
+    var valid : base.bool
+
+    if (args.src.length() < 8) or (this.v_position > this.v_limit) or
+            ((this.v_limit ~sat- this.v_position) < 8) {
+        return 0
+    }
+    start = this.v_position ~sat+ 8
+    tag = args.src.peek_u32be()
+    size = args.src[4 .. 8].peek_u32le() as base.u64
+    if this.v_wide and (not this.v_ds64) {
+        if (tag <> 'ds64'be) or (args.src.length() < 36) or (size < 28) {
+            return 0
+        }
+        if this.v_sentinel {
+            limit = args.src[8 .. 16].peek_u64le()
+            if limit > (this.v_limit ~sat- 8) {
+                return 0
+            }
+            this.v_limit = limit ~sat+ 8
+        }
+        this.v_data64 = args.src[16 .. 24].peek_u64le()
+        this.v_ds64 = true
+    } else if tag == 'data'be {
+        if this.v_format == 0 {
+            return 0
+        }
+        if size == 0xFFFF_FFFF {
+            if this.v_wide {
+                size = this.v_data64
+            } else if this.v_sentinel {
+                size = this.v_limit ~sat- start
+            }
+        }
+        if size > (this.v_limit ~sat- start) {
+            return 0
+        }
+        this.v_position = start
+        this.v_length = size
+        return READY
+    } else if tag == 'fmt 'be {
+        valid = this.fmt!(src: args.src[8 ..], size: size)
+        if not valid {
+            return 0
+        }
+    }
+    size ~sat+= size & 1
+    if (start > this.v_limit) or (size > (this.v_limit ~sat- start)) {
+        return 0
+    }
+    this.v_position = start ~sat+ size
+    return MORE
+}
+
+// Frames in a single ADPCM block (including a short last block) or in
+// any whole number of uncompressed frames. Match the grouping of the
+// Wuffs ADPCM decoder. Only complete groups of all channels contribute.
+pub func decoder.frames(size: base.u64) base.u64 {
+    var ch : base.u64
+    var word : base.u64
+    var count : base.u64
+    var size : base.u64
+
+    ch = this.v_channels as base.u64
+    if (ch == 0) or (ch > 8) or (this.v_align == 0) {
+        return 0
+    }
+    size = args.size.min(no_more_than: this.v_align as base.u64)
+    if this.v_format == MS_ADPCM {
+        if size < (7 * ch) {
+            return 0
+        }
+        return ((size ~sat- (6 * ch)) ~mod* 2) / ch
+    } else if this.v_format == IMA_ADPCM {
+        if size < (4 * ch) {
+            return 0
+        }
+        word = 4
+        count = 8
+        if this.v_bits == 2 {
+            count = 16
+        } else if this.v_bits == 3 {
+            word = 12
+            count = 32
+        } else if this.v_bits == 5 {
+            word = 20
+            count = 32
+        }
+        word ~mod*= ch
+        if word == 0 {
+            return 0
+        }
+        return 1 ~mod+ (((size ~sat- (4 * ch)) / word) ~mod* count)
+    }
+    return args.size / (this.v_align as base.u64)
+}
+
+// Integer conversion of an IEEE binary32 or binary64 word to S16. Move
+// the binary32 sign, biased exponent and fraction to the binary64 bit
+// positions, without doing any host floating-point operations. Subnormals
+// in either format are below half an S16 step. As in pcm-s16.h, round
+// half to even and map invalid signed-32 conversion results to INT16_MIN.
+pri func decoder.floating(raw: base.u64, single: base.bool) base.u16 {
+    var bits : base.u64
+    var sign : base.u64
+    var exponent : base.u32
+    var shift : base.u32[..= 63]
+    var mantissa : base.u64
+    var magnitude : base.u64
+    var halfway : base.u64
+
+    bits = args.raw
+    if args.single {
+        sign = bits >> 31
+        bits = ((((bits >> 23) & 255) + 896) << 52) | ((bits & 0x7F_FFFF) << 29)
+    } else {
+        sign = bits >> 63
+        bits &= 0x7FFF_FFFF_FFFF_FFFF
+    }
+    if bits >= 0x40EF_FFFF_FFE0_0000 {
+        return 0x8000
+    }
+    exponent = ((bits >> 52) & 2047) as base.u32
+    if exponent < 1007 {
+        return 0
+    }
+    magnitude = 32768
+    if exponent <= 1022 {
+        shift = 1060 - exponent
+        mantissa = (bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+        magnitude = mantissa >> shift
+        halfway = (1 as base.u64) ~mod<< ((shift ~sat- 1) & 63)
+        magnitude = (mantissa ~mod+ ((halfway ~sat- 1) ~mod+ (magnitude & 1))) >> shift
+    }
+    if sign <> 0 {
+        return ((0 ~mod- magnitude) & 0xFFFF) as base.u16
+    }
+    return magnitude.min(no_more_than: 32767) as base.u16
+}
+
+// Uncompressed PCM. Preserve the high 16 bits of signed integer words.
+// WAVE's eight-bit samples alone are unsigned.
+pub func decoder.pcm!(src: roslice base.u8, dst: slice base.u8) base.u64 {
+    var s : roslice base.u8
+    var d : slice base.u8
+    var cell : slice base.u8
+    var word : base.u16
+    var count : base.u64
+    var fmt : base.u32
+
+    fmt = this.v_format
+    s = args.src
+    d = args.dst
+    while d.length() >= 2 {
+        if ((fmt == S8) or (fmt == U8)) and (s.length() >= 1) {
+            word = (s[0] as base.u16) << 8
+            if fmt == U8 {
+                word ^= 0x8000
+            }
+            s = s[1 ..]
+        } else if ((fmt == S16LE) or (fmt == S16BE)) and (s.length() >= 2) {
+            word = s.peek_u16le()
+            if fmt == S16BE {
+                word = s.peek_u16be()
+            }
+            s = s[2 ..]
+        } else if ((fmt == S24LE) or (fmt == S24BE)) and (s.length() >= 3) {
+            word = s[1 .. 3].peek_u16le()
+            if fmt == S24BE {
+                word = s.peek_u16be()
+            }
+            s = s[3 ..]
+        } else if ((fmt == S32LE) or (fmt == S32BE)) and (s.length() >= 4) {
+            word = s[2 .. 4].peek_u16le()
+            if fmt == S32BE {
+                word = s.peek_u16be()
+            }
+            s = s[4 ..]
+        } else if (fmt == S64LE) and (s.length() >= 8) {
+            word = s[6 .. 8].peek_u16le()
+            s = s[8 ..]
+        } else if (fmt == F32LE) and (s.length() >= 4) {
+            word = this.floating(raw: s.peek_u32le() as base.u64, single: true)
+            s = s[4 ..]
+        } else if (fmt == F32BE) and (s.length() >= 4) {
+            word = this.floating(raw: s.peek_u32be() as base.u64, single: true)
+            s = s[4 ..]
+        } else if (fmt == F64LE) and (s.length() >= 8) {
+            word = this.floating(raw: s.peek_u64le(), single: false)
+            s = s[8 ..]
+        } else if (fmt == F64BE) and (s.length() >= 8) {
+            word = this.floating(raw: s.peek_u64be(), single: false)
+            s = s[8 ..]
+        } else {
+            break
+        }
+        cell = d[.. 2]
+        cell.poke_u16le!(a: word)
+        d = d[2 ..]
+        count ~mod+= 1
+    }
+    return count
+}

@@ -1,0 +1,217 @@
+// H.262 clauses 7.2–7.5. Predict intra DC before inverse quantization.
+// Non-intra blocks use table zero, including the shortened first code.
+pri func decoder.reset_dc!() {
+    var v : base.u32
+    v = (128 as base.u32) << this.precision
+    this.dc[0] = v
+    this.dc[1] = v
+    this.dc[2] = v
+}
+
+pri func decoder.intra_dc!(src: roslice base.u8, c: base.u32[..= 2]) base.u32 {
+    var n : base.u32
+    var a : base.u32
+    var v : base.u32
+    if args.c == 0 {
+        n = this.vlc!(src: args.src, group: 6)
+    } else {
+        n = this.vlc!(src: args.src, group: 7)
+    }
+    if (n > 0) and (n <= 11) {
+        v = this.get!(src: args.src, n: n)
+        a = (1 as base.u32) << n
+        if v < (a >> 1) {
+            v ~mod-= a ~mod- 1
+        }
+        this.dc[args.c] ~mod+= v
+    }
+    v = this.dc[args.c] ~mod<< (3 - this.precision)
+    if v > 2047 {
+        this.failed = true
+    }
+    return v
+}
+
+pri func decoder.coefficients!(src: roslice base.u8, c: base.u32[..= 2], intra: base.bool) {
+    var n : base.u32
+    var j : base.u32[..= 63]
+    var t : base.u32[..= 9]
+    var m : base.u32[..= 3]
+    var w : base.u32
+    var e : base.u32
+    var symbol : base.u32
+    var sign : base.u32
+    var v : base.u32
+    var parity : base.u32
+    var bias : base.u32
+
+    while n < 64 {
+        this.block[n] = 0
+        n += 1
+    }
+    n = 0
+    t = 8
+    if args.intra {
+        v = this.intra_dc!(src: args.src, c: args.c)
+        this.block[0] = (v & 65535) as base.u16
+        parity = v
+        n = 1
+        if this.intra_vlc {
+            t = 9
+        }
+    } else {
+        bias = 1
+        m = 1
+    }
+    if (args.c <> 0) and (this.format <> 1) {
+        m |= 2
+    }
+    while not this.failed {
+        w = this.window(src: args.src)
+        if (n == 0) and ((w >> 31) <> 0) {
+            e = (1 << 5) | 1
+        } else {
+            e = this.lookup(w: w, group: t)
+        }
+        symbol = e >> 5
+        this.bit ~mod+= (e & 31) as base.u64
+        if symbol == 0 {
+            if (e == 0) or (this.bit > (args.src.length() ~mod* 8)) {
+                break
+            }
+            if this.mpeg2 {
+                this.block[63] ^= ((parity ^ 1) & 1) as base.u16
+            }
+            return nothing
+        }
+        if symbol == 63 {
+            // The six-bit escape, six-bit run and first signed level
+            // all fit the window. Only MPEG-1 can need a continuation.
+            n ~mod+= (w >> 20) & 63
+            if this.mpeg2 {
+                this.bit ~mod+= 18
+                v = (w >> 8) & 4095
+                if (v == 0) or (v == 2048) {
+                    break
+                }
+                sign = (v >> 11) & 1
+                if sign <> 0 {
+                    v = 4096 ~mod- v
+                }
+            } else {
+                this.bit ~mod+= 14
+                v = (w >> 12) & 255
+                sign = (v >> 7) & 1
+                if (v & 127) == 0 {
+                    v = this.get!(src: args.src, n: 8)
+                }
+                if sign <> 0 {
+                    v = 256 ~mod- v
+                }
+            }
+        } else {
+            n ~mod+= symbol >> 6
+            v = symbol & 63
+            sign = (w ~mod<< (e & 31)) >> 31
+            this.bit ~mod+= 1
+        }
+        if n >= 64 {
+            break
+        }
+        j = ZIG[n]
+        if this.alternate {
+            j = ALT[n]
+        }
+        v = ((((v ~mod* 2) ~mod+ bias) ~mod* this.weights[m][j]) ~mod* this.scale) >> 5
+        if not this.mpeg2 {
+            v = (v ~sat- 1) | 1
+        }
+        v = v.min(no_more_than: 2047 ~mod+ sign)
+        if sign <> 0 {
+            v = 0 ~mod- v
+        }
+        this.block[PAIR[j]] = (v & 65535) as base.u16
+        parity ^= v
+        n += 1
+    }
+    this.failed = true
+}
+
+// Blocks 0..3 are luma, then Cb/Cr alternate. Chroma at full vertical
+// resolution follows the field DCT flag, as does luma.
+pri func decoder.residual!(src: roslice base.u8, arena: slice base.u8,
+        intra: base.bool, pattern: base.bool, fields: base.bool) {
+    var i : base.u32
+    var c : base.u32[..= 2]
+    var n : base.u32
+    var cbp : base.u32
+    var t : base.u32
+    var x : base.u32
+    var y : base.u32
+    var stride : base.u32
+    var at : base.u32
+    var pos : base.u64
+    var end : base.u64
+    var row : base.u32
+    var k : base.u32
+
+    n = (4 as base.u32) + ((1 as base.u32) << this.format)
+    if args.pattern {
+        cbp = this.vlc!(src: args.src, group: 4)
+        if (n >= 6) and (n <= 12) {
+            t = this.get!(src: args.src, n: n - 6)
+            cbp = (cbp ~mod<< (n - 6)) | t
+        }
+        if cbp == 0 {
+            this.failed = true
+            return nothing
+        }
+    }
+    while (i < n) and (i < 12) and (n <= 12) {
+        i += 1
+        if (not args.intra) and (((cbp >> ((n ~mod- i) & 15)) & 1) == 0) {
+            continue
+        }
+        k = i ~mod- 1
+        x = this.x ~mod* 16
+        y = this.y ~mod* 16
+        c = 0
+        if k >= 4 {
+            c = 1 + (k & 1)
+            if this.format <> 3 {
+                x >>= 1
+            }
+            if this.format == 1 {
+                y >>= 1
+            }
+            x ~mod+= ((k - 4) >> 2) ~mod* 8
+            row = (k >> 1) & 1
+        } else {
+            x ~mod+= (k & 1) << 3
+            row = k >> 1
+        }
+        stride = this.stride[c]
+        if this.structure <> 3 {
+            y = (y ~mod* 2) ~mod+ (this.structure ~mod- 1)
+        }
+        at = (this.slot ~mod+ this.plane[c]) ~mod+ (y ~mod* stride)
+        at ~mod+= x
+        if this.structure <> 3 {
+            stride ~mod*= 2
+        }
+        if args.fields and ((c == 0) or (this.format <> 1)) {
+            at ~mod+= row ~mod* stride
+            stride ~mod*= 2
+        } else {
+            at ~mod+= row ~mod* (8 ~mod* stride)
+        }
+        this.coefficients!(src: args.src, c: c, intra: args.intra)
+        pos = at as base.u64
+        end = this.write_hi[c]
+        if this.failed or (pos < this.write_lo[c]) or (pos >= end) or (end > args.arena.length()) {
+            this.failed = true
+            return nothing
+        }
+        this.reconstruct!(dst: args.arena[pos .. end], stride: stride, inter: not args.intra)
+    }
+}

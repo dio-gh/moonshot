@@ -1,0 +1,216 @@
+// Classic 8-bit Ut Video (UL series). The frame contains a code-length
+// vector and a directory of cumulative slice sizes for each channel.
+// Prepare those once, then reconstruct independent row bands in parallel.
+
+pub status "#invalid Ut Video dimensions"
+pub status "#unsupported Ut Video format"
+pub status "#unsupported Ut Video coding"
+pub status "#invalid Ut Video frame"
+pub status "#invalid Ut Video code lengths"
+
+pub struct decoder?(
+        w : base.u32[..= 8192],
+        h : base.u32[..= 8192],
+        layout : base.u32[..= 2],
+        color : base.u32,
+        planes : base.u32[..= 4],
+        bands : base.u32[..= 256],
+        prediction : base.u32[..= 3],
+        total : base.u32,
+        visible : base.u32,
+        pitch : array[4] base.u32[..= 8192],
+        begin : array[4] array[257] base.u32,
+        dest : array[4] array[257] base.u32,
+        single : array[4] base.bool,
+        repeated : array[4] base.u8,
+) + (
+        // A 10-bit lookahead handles short codes directly. Longer codes
+        // use the bounds for their length and an ordered symbol list.
+        quick : array[4] array[1024] base.u16,
+        symbols : array[4] array[256] base.u8,
+        first : array[4] array[33] base.u64,
+        count : array[4] array[33] base.u32,
+        base_index : array[4] array[33] base.u32,
+)
+
+pub func decoder.configure!(width: base.u32, height: base.u32, tag: base.u32, extra: roslice base.u8) base.status {
+    var flags : base.u32
+    var chroma : base.u32
+    if (args.width == 0) or (args.height == 0) or (args.width > 8192) or (args.height > 8192) {
+        return "#invalid Ut Video dimensions"
+    }
+    this.w = args.width
+    this.h = args.height
+    this.planes = 3
+    this.layout = 2
+    if (args.tag == 'ULRA'be) or (args.tag == 'ULRG'be) {
+        this.color = 7  // GBR
+        if args.tag == 'ULRA'be {
+            this.planes = 4
+        }
+    } else {
+        if (args.tag >> 8) == 0x554C59 {  // ULY
+            this.color = 1  // BT.601
+        } else if (args.tag >> 8) == 0x554C48 {  // ULH
+            this.color = 2  // BT.709
+        } else {
+            return "#unsupported Ut Video format"
+        }
+        if (args.tag & 255) == '0' {
+            this.layout = 0
+        } else if (args.tag & 255) == '2' {
+            this.layout = 1
+        } else if (args.tag & 255) <> '4' {
+            return "#unsupported Ut Video format"
+        }
+        if ((this.layout < 2) and ((this.w & 1) <> 0)) or
+                ((this.layout == 0) and ((this.h & 1) <> 0)) {
+            return "#invalid Ut Video dimensions"
+        }
+    }
+    if args.extra.length() < 16 {
+        return "#unsupported Ut Video coding"
+    }
+    flags = args.extra[12 .. 16].peek_u32le()
+    if (args.extra[8 .. 12].peek_u32le() <> 4) or ((flags & 0x801) <> 1) {
+        // One frame-info word, Huffman coding, progressive source.
+        return "#unsupported Ut Video coding"
+    }
+    this.bands = 1 + (flags >> 24)
+    if (this.bands > this.h) or ((this.layout == 0) and (this.bands > (this.h / 2))) {
+        return "#invalid Ut Video dimensions"
+    }
+    this.pitch[0] = this.w
+    this.pitch[3] = this.w
+    chroma = this.w * this.h
+    if this.layout < 2 {
+        this.pitch[1] = this.w / 2
+        chroma /= 2
+    } else {
+        this.pitch[1] = this.w
+    }
+    if this.layout == 0 {
+        chroma /= 2
+    }
+    this.pitch[2] = this.pitch[1]
+    this.visible = (this.w * this.h) ~mod+ (2 ~mod* chroma)
+    this.total = this.visible
+    if this.planes == 4 {
+        this.total ~mod+= this.w * this.h
+    }
+    return ok
+}
+
+pub func decoder.get_layout() base.u32 {
+    return this.layout
+}
+
+pub func decoder.get_color() base.u32 {
+    return this.color
+}
+
+pub func decoder.get_bands() base.u32 {
+    return this.bands
+}
+
+pub func decoder.get_total() base.u32 {
+    return this.total
+}
+
+pub func decoder.get_visible() base.u32 {
+    return this.visible
+}
+
+pub func decoder.prepare!(src: roslice base.u8) base.status {
+    var p : base.u32
+    var i : base.u32
+    var end : base.u64
+    var offset : base.u64
+    var plane_start : base.u32
+    var bottom : base.u32
+    var row : base.u32
+    var directory : base.u64
+    var data : base.u64
+    var size : base.u64
+    var value : base.u32
+    var last : base.u32
+    var tail : roslice base.u8
+    var valid : base.bool
+
+    if (this.bands == 0) or (args.src.length() < 4) or (args.src.length() > 0xFFFF_FFFF) {
+        return "#invalid Ut Video frame"
+    }
+    end = args.src.length() - 4
+    size = 256 + (4 * (this.bands as base.u64))
+    while p < this.planes {
+        if (p >= 4) or (offset > end) or (this.bands == 0) {
+            return "#invalid Ut Video frame"
+        }
+        if size > (end ~sat- offset) {
+            return "#invalid Ut Video frame"
+        }
+        if offset > args.src.length() {
+            return "#invalid Ut Video frame"
+        }
+        valid = this.codebook!(p: p, src: args.src[offset ..])
+        if not valid {
+            return "#invalid Ut Video code lengths"
+        }
+        directory = offset ~mod+ 256
+        data = offset ~mod+ size
+        this.begin[p][0] = (data & 0xFFFF_FFFF) as base.u32
+        this.dest[p][0] = plane_start
+        i = 1
+        last = 0
+        while i <= this.bands,
+                inv p < 4,
+        {
+            if (i > 256) or (directory > args.src.length()) or (this.bands == 0) {
+                return "#invalid Ut Video frame"
+            }
+            tail = args.src[directory ..]
+            if tail.length() < 4 {
+                return "#invalid Ut Video frame"
+            }
+            value = tail.peek_u32le()
+            if ((value & 3) <> 0) or (last > value) or (data > end) {
+                return "#invalid Ut Video frame"
+            }
+            if (value as base.u64) > (end ~sat- data) {
+                return "#invalid Ut Video frame"
+            }
+            last = value
+            this.begin[p][i] = ((data & 0xFFFF_FFFF) as base.u32) ~mod+ value
+            directory ~mod+= 4
+            // 4:2:0 must put each pair of luma rows in the same band.
+            row = (this.h * i) / this.bands
+            if this.layout == 0 {
+                if p == 0 {
+                    row &= 0xFFFF_FFFE
+                } else {
+                    row /= 2
+                }
+            }
+            bottom = plane_start ~mod+ (this.pitch[p] ~mod* row)
+            this.dest[p][i] = bottom
+            i += 1
+        }
+        plane_start = bottom
+        offset = data ~mod+ (last as base.u64)
+        p += 1
+    }
+    // The info word follows the final slice, even in an AVI chunk
+    // padded out to the capacity of a capture buffer.
+    if (offset > args.src.length()) or (plane_start <> this.total) {
+        return "#invalid Ut Video frame"
+    }
+    tail = args.src[offset ..]
+    if tail.length() < 4 {
+        return "#invalid Ut Video frame"
+    }
+    this.prediction = (tail.peek_u32le() >> 8) & 3
+    if this.prediction == 2 {
+        return "#unsupported Ut Video coding"
+    }
+    return ok
+}

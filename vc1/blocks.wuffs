@@ -1,0 +1,338 @@
+// SMPTE ST 421M §§7.1.4 and 8.3.6. TTMB combines the shape of the
+// first inter transform and the choice of macroblock or block signaling.
+pri func decoder.inter_block!(src: roslice base.u8, dst: slice base.u8, stride: base.u32) base.u32 {
+    var kind : base.u32
+    var pattern : base.u32
+    var variable : base.bool
+    var mask : base.u32
+    var shape : base.u32
+    var order : base.u32
+    var w : base.u32
+    var h : base.u32
+    var pos : base.u64
+    var bit : base.u32
+    var i : base.u32
+
+    kind = this.tt & 7
+    if this.transform <> 16 {
+        variable = true
+    } else if not this.first {
+        if this.tt < 8 {
+            kind = this.vlc!(src: args.src, tab: 62 ~mod+ this.tt_set)
+        } else {
+            variable = true
+        }
+    }
+    this.first = false
+    w = 8
+    h = 8
+    mask = 15
+    if kind == 7 {
+        shape = 3
+        pattern = this.vlc!(src: args.src, tab: 65 ~mod+ this.tt_set)
+        mask = ((pattern & 1) << 3) | ((pattern & 2) << 1) |
+                ((pattern & 4) >> 1) | ((pattern & 8) >> 3)
+        w = 4
+        h = 4
+        order = 5
+    } else if kind <> 0 {
+        if variable {
+            pattern = this.ones!(src: args.src, limit: 2)
+        } else if kind <= 3 {
+            pattern = kind
+        } else {
+            pattern = kind ~mod- 3
+        }
+        if kind <= 3 {
+            shape = 1
+            h = 4
+            order = 3
+            if pattern == 1 {
+                mask = 12
+            } else if pattern == 2 {
+                mask = 3
+            }
+        } else {
+            shape = 2
+            w = 4
+            order = 4
+            if pattern == 1 {
+                mask = 10
+            } else if pattern == 2 {
+                mask = 5
+            }
+        }
+        if this.profile == 12 {
+            order ~mod+= 4
+        }
+    }
+    // Visit each top-left corner once. Bits 0 to 3 in mask describe
+    // residuals on the four 4x4 quadrants, independent of shape.
+    while i < 4 {
+        bit = 1 & (mask >> i)
+        if (bit <> 0) and (((i & 1) == 0) or (w == 4)) and
+                (((i & 2) == 0) or (h == 4)) {
+            this.clear_block!()
+            this.ac!(src: args.src, tab: this.ac_uv, order: order, intra: false, count: w ~mod* h)
+            this.dequant!(intra: false)
+            pos = (((i & 1) * 4) as base.u64) + ((((i & 2) * 2) as base.u64) * (args.stride as base.u64))
+            if pos <= args.dst.length() {
+                this.pixels.reconstruct!(dst: args.dst[pos ..], stride: args.stride,
+                        coeffs: this.coeffs[..] as ptr array[64] base.u32,
+                        w: w, h: h, inter: true)
+            }
+        }
+        i += 1
+    }
+    return (shape ~mod<< 5) | (mask ~mod<< 1)
+}
+
+pri func decoder.block!(src: roslice base.u8, b: base.u32[..= 5],
+        dst: slice base.u8, high: slice base.u8, past: slice base.u8, future: slice base.u8) {
+    var off : base.u64
+    var start : base.u64
+    var x : base.u32
+    var y : base.u32
+    var stride : base.u32
+    var w : base.u32
+    var h : base.u32
+    var mv : base.u32
+    var info : base.u32
+    var coded : base.u32
+    var part : base.u32
+    var dst : slice base.u8
+
+    stride = this.mbwidth * 16
+    h = this.mbheight * 16
+    if args.b < 4 {
+        x = (this.mx * 16) + ((args.b & 1) * 8)
+        y = (this.my * 16) + ((args.b >> 1) * 8)
+    } else {
+        start = (this.mbcount * 256) as base.u64
+        if args.b == 5 {
+            start ~mod+= (this.mbcount * 64) as base.u64
+        }
+        stride >>= 1
+        h >>= 1
+        x = this.mx * 8
+        y = this.my * 8
+    }
+    off = start ~mod+ (((y ~mod* stride) ~mod+ x) as base.u64)
+    if off >= args.dst.length() {
+        this.bad = true
+        return nothing
+    }
+    dst = args.dst[off ..]
+    info = this.mq << 8
+    coded = 1 & (this.coded >> (5 - args.b))
+    if this.four {
+        info |= 0x8000
+    }
+
+    if ((this.intra >> (5 - args.b)) & 1) <> 0 {
+        this.clear_block!()
+        this.intra_block!(src: args.src, b: args.b, coded: coded)
+        info |= 1
+        // §8.6.4.1 (2). The Main Profile filter checks block 1
+        // for AC data even if it is intra and block 2 is inter.
+        if coded <> 0 {
+            info |= 30
+        }
+        if this.legacy {
+            this.pixels.wmv_idct!(dst: dst, stride: stride,
+                    coeffs: this.coeffs[..] as ptr array[64] base.u32,
+                    w: 8, h: 8, inter: false, wmv2: this.wmv2)
+        } else if this.wide_mb {
+            info |= 128
+            if off >= args.high.length() {
+                this.bad = true
+                return nothing
+            }
+            this.pixels.wide!(dst: dst, high: args.high[off ..], stride: stride,
+                    coeffs: this.coeffs[..] as ptr array[64] base.u32)
+        } else {
+            this.pixels.reconstruct!(dst: dst, stride: stride,
+                    coeffs: this.coeffs[..] as ptr array[64] base.u32, w: 8, h: 8, inter: false)
+        }
+    } else if this.legacy {
+        if start >= args.past.length() {
+            this.bad = true
+            return nothing
+        }
+        mv = this.mv0[this.mb][args.b]
+        this.pixels.wmv_predict!(dst: dst, stride: stride, src: args.past[start ..],
+                width: stride, height: h,
+                x4: (x ~mod* 4) ~mod+ this.mvx(v: mv),
+                y4: (y ~mod* 4) ~mod+ this.mvy(v: mv),
+                round_down: this.round_down, mspel: this.mspel, chroma: args.b >= 4)
+        if coded <> 0 {
+            this.wmv_residual!(src: args.src, dst: dst, stride: stride)
+        }
+        this.inter_edge!(b: args.b)
+        if this.wmv_small {
+            this.wmv_edge!(b: args.b, dst: dst, stride: stride)
+        }
+    } else {
+        this.inter_edge!(b: args.b)
+        // §8.3.2. Advanced Profile extends the actual coded edge.
+        // Simple and Main extend the edge of the macroblock grid.
+        w = stride
+        if this.profile == 12 {
+            w = this.width
+            h = this.height
+            if args.b >= 4 {
+                w >>= 1
+                h >>= 1
+            }
+        }
+        if this.fwd {
+            info |= 0x2000
+            mv = this.mv0[this.mb][args.b]
+            if start >= args.past.length() {
+                this.bad = true
+                return nothing
+            }
+            this.pixels.remap = this.intensity
+            this.pixels.predict!(dst: dst, stride: stride, src: args.past[start ..],
+                    width: w, height: h,
+                    x4: (x ~mod* 4) ~mod+ this.util.sign_extend_convert_u16_u32(a: (mv & 0xFFFF) as base.u16),
+                    y4: (y ~mod* 4) ~mod+ this.util.sign_extend_convert_u16_u32(a: (mv >> 16) as base.u16),
+                    size: 8, round_down: this.round_down, avg: false,
+                    mspel: this.mspel, chroma: args.b >= 4)
+        }
+        if this.bwd {
+            info |= 0x4000
+            mv = this.mv1[this.mb][args.b]
+            if start >= args.future.length() {
+                this.bad = true
+                return nothing
+            }
+            this.pixels.remap = false
+            this.pixels.predict!(dst: dst, stride: stride, src: args.future[start ..],
+                    width: w, height: h,
+                    x4: (x ~mod* 4) ~mod+ this.util.sign_extend_convert_u16_u32(a: (mv & 0xFFFF) as base.u16),
+                    y4: (y ~mod* 4) ~mod+ this.util.sign_extend_convert_u16_u32(a: (mv >> 16) as base.u16),
+                    size: 8, round_down: this.round_down, avg: this.fwd,
+                    mspel: this.mspel, chroma: args.b >= 4)
+        }
+        if coded <> 0 {
+            part = this.inter_block!(src: args.src, dst: dst, stride: stride)
+            info |= part
+        }
+    }
+    this.block_info[this.mb][args.b] = info
+}
+
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8, high: slice base.u8,
+        past: slice base.u8, future: slice base.u8) base.u32 {
+    var x : base.u32
+    var y : base.u32
+    var index : base.u32
+    var b : base.u32
+    var flag : base.u32
+
+    if (this.mbcount == 0) or (args.dst.length() < ((this.mbcount * 384) as base.u64)) {
+        return 0
+    }
+    if this.repeat {
+        // §§8.3.1 and 8.4.1. A skipped P picture is an anchor.
+        // The next B picture uses identical references and zero MVs.
+        if args.future.length() < ((this.mbcount * 384) as base.u64) {
+            return 0
+        }
+        args.dst.copy_from_slice!(s: args.future)
+        this.intensity = false
+        this.pixels.remap = false
+        while (index < this.mbcount) and (index < 0x4000) {
+            this.anchor_mv[index][0] = 0
+            index += 1
+        }
+        return 1
+    }
+    if this.legacy {
+        this.wmv_header!(src: args.src)
+    } else {
+        this.picture_header!(src: args.src)
+    }
+    if this.bad or this.reduced {
+        return 0
+    }
+    if this.x8 {
+        this.x8_picture!(src: args.src, dst: args.dst)
+        if this.bad {
+            return 0
+        }
+        return 1
+    }
+    this.pixels.center = (this.profile == 12) or (this.ptype == 1) or (this.ptype == 2)
+    while (y < this.mbheight) and (y < 256) {
+        this.my = y
+        x = 0
+        while (x < this.mbwidth) and (x < 256) {
+            if index >= 0x4000 {
+                return 0
+            }
+            this.mx = x
+            this.mb = index
+            this.mq = this.quant
+            this.acpred = false
+            this.four = false
+            this.fwd = false
+            this.bwd = false
+            this.coded = 0
+            this.intra = 0
+            this.first = true
+            this.tt = this.transform
+            this.wide_mb = this.overlap and (this.quant >= 9) and (this.ptype <> 2)
+            if this.legacy {
+                this.wmv_mb!(src: args.src)
+            } else if (this.ptype == 0) or (this.ptype == 3) {
+                this.intra = 63
+                this.coded = this.vlc!(src: args.src, tab: 168)
+                if this.profile == 12 {
+                    flag = this.plane_bit!(src: args.src, id: 0)
+                    this.acpred = flag <> 0
+                    if this.adv_over == 1 {
+                        this.wide_mb = true
+                    } else if this.adv_over == 2 {
+                        flag = this.plane_bit!(src: args.src, id: 1)
+                        this.wide_mb = flag <> 0
+                    }
+                    this.mb_quant!(src: args.src)
+                } else {
+                    flag = this.bit!(src: args.src)
+                    this.acpred = flag <> 0
+                }
+                b = 0
+                while b < 6 {
+                    this.mv0[this.mb][b] = 0
+                    this.mv1[this.mb][b] = 0
+                    if this.ptype == 0 {
+                        this.anchor_mv[this.mb][b] = 0
+                    }
+                    b += 1
+                }
+            } else {
+                this.inter_mb!(src: args.src)
+            }
+            b = 0
+            while b < 6 {
+                this.block!(src: args.src, b: b, dst: args.dst, high: args.high,
+                        past: args.past, future: args.future)
+                if this.bad {
+                    return 0
+                }
+                b += 1
+            }
+            x ~mod+= 1
+            index ~mod+= 1
+        }
+        y ~mod+= 1
+    }
+    if this.wmv2 and ((this.flags & 0x4000) <> 0) {
+        this.wmv_finish!(dst: args.dst)
+    } else {
+        this.finish_planes!(dst: args.dst, high: args.high)
+    }
+    return 1
+}

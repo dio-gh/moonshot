@@ -1,0 +1,176 @@
+// Plane lengths include the four-byte length field. Alpha, when present,
+// is independent and can be skipped for an opaque video surface.
+pub func luma_offset(src: roslice base.u8, flags: roslice base.u8) base.u32 {
+    var pos : base.u64
+    var n : base.u32
+    var rest : roslice base.u8
+    if (args.src.length() < 4) or (args.flags.length() < 4) {
+        return 0
+    }
+    if (args.flags.peek_u32le() & 0x0010_0000) <> 0 {
+        pos = args.src.peek_u32le() as base.u64
+        if (pos <= 4) or ((pos & 3) <> 0) or (pos > args.src.length()) {
+            return 0
+        }
+    }
+    if pos > args.src.length() {
+        return 0
+    }
+    rest = args.src[pos ..]
+    if rest.length() < 4 {
+        return 0
+    }
+    n = rest.peek_u32le()
+    if (n <= 4) or ((n & 3) <> 0) or ((n as base.u64) > rest.length()) {
+        return 0
+    }
+    return ((pos & 0xFFFF_FFFF) as base.u32) ~mod+ 4
+}
+
+pub func luma_size(src: roslice base.u8) base.u32 {
+    if args.src.length() >= 4 {
+        return args.src.peek_u32le() ~sat- 4
+    }
+    return 0
+}
+
+pub func video.consumed() base.u64 {
+    // Discard any fetched whole words after this plane, then round up.
+    return ((this.pos ~sat- ((this.buffered / 8) as base.u64)) ~mod+ 3) & 0xFFFF_FFFF_FFFF_FFFC
+}
+
+pri func video.put!(dst: slice base.u8, prior: roslice base.u8, stride: base.u32, x: base.u32, y: base.u32, scaled: base.bool, skip: base.bool) base.bool {
+    var offset : base.u64
+    var end : base.u64
+    var i : base.u32
+    var j : base.u32
+    var n : base.u32
+    var w : base.u32
+    var row : slice base.u8
+
+    w = 8
+    if args.scaled {
+        w = 16
+    }
+    offset = ((args.y as base.u64) * (args.stride as base.u64)) ~mod+ (args.x as base.u64)
+    while i < w {
+        end = offset ~mod+ (w as base.u64)
+        if (offset > end) or (end > args.dst.length()) or (i >= 16) {
+            return false
+        }
+        row = args.dst[offset .. end]
+        if args.skip {
+            if end > args.prior.length() {
+                return false
+            }
+            row.copy_from_slice!(s: args.prior[offset .. end])
+        } else if args.scaled {
+            if row.length() < 16 {
+                return false
+            }
+            j = 0
+            while j < 16,
+                    inv row.length() >= 16,
+                    inv i < 16,
+            {
+                n = ((i / 2) * 8) + (j / 2)
+                row[j] = this.pixels[n]
+                j += 1
+            }
+        } else {
+            if i >= 8 {
+                return false
+            }
+            row.copy_from_slice!(s: this.pixels[(8 * i) ..])
+        }
+        offset ~mod+= args.stride as base.u64
+        i += 1
+    }
+    return true
+}
+
+pub func video.plane!(src: roslice base.u8, prior: roslice base.u8, dst: slice base.u8, stride: base.u32, rows: base.u32) base.status {
+    var columns : base.u32
+    var i : base.u32
+    var x : base.u32
+    var y : base.u32
+    var kind : base.u32
+    var valid : base.bool
+    var scaled : base.bool
+    if (args.stride == 0) or (args.stride > 8192) or ((args.stride & 7) <> 0) or
+            (args.rows == 0) or (args.rows > 8192) or ((args.rows & 7) <> 0) {
+        return "#invalid Bink plane"
+    }
+    columns = args.stride / 8
+    this.reset_plane!(columns: columns)
+    while i < 23 {
+        valid = this.permutation!(src: args.src, slot: i)
+        if (not valid) or this.failed {
+            return "#invalid Bink tree"
+        }
+        i += 1
+    }
+    while y < args.rows {
+        i = 0
+        while i < 9 {
+            valid = this.bundle!(src: args.src, channel: i)
+            if (not valid) or this.failed {
+                return "#invalid Bink bundle"
+            }
+            i += 1
+        }
+        x = 0
+        while x < args.stride {
+            kind = this.take!(channel: 0)
+            if this.failed {
+                return "#invalid Bink bundle"
+            }
+            scaled = kind == 1
+            // Both rows of a 16x16 block must carry the same marker.
+            if (y & 8) == 0 {
+                this.expanded[(x >> 3) & 1023] = scaled
+            } else if (scaled and (not this.expanded[(x >> 3) & 1023])) or
+                    ((not scaled) and this.expanded[(x >> 3) & 1023]) {
+                return "#invalid Bink block"
+            }
+            if scaled {
+                if (y & 8) <> 0 {
+                    // This block was written by the preceding row.
+                    x ~mod+= 16
+                    continue
+                }
+                kind = this.take!(channel: 1)
+                if (kind < 3) or ((x ~mod+ 16) > args.stride) {
+                    return "#invalid Bink block"
+                }
+            }
+            if kind <> 0 {
+                valid = this.block!(kind: kind, x: x, y: y, stride: args.stride, prior: args.prior, src: args.src)
+                if not valid {
+                    return "#invalid Bink block"
+                }
+            }
+            valid = this.put!(dst: args.dst, prior: args.prior, stride: args.stride, x: x, y: y, scaled: scaled, skip: kind == 0)
+            if not valid {
+                return "#invalid Bink plane"
+            }
+            if scaled {
+                x ~mod+= 16
+            } else {
+                x ~mod+= 8
+            }
+        }
+        y ~mod+= 8
+    }
+    if this.failed {
+        return "#truncated Bink bitstream"
+    }
+    i = 0
+    while i < 9 {
+        if this.ri[i] <> this.wi[i] {
+            return "#invalid Bink bundle"
+        }
+        i += 1
+    }
+    return ok
+}

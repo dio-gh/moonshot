@@ -1,0 +1,181 @@
+// Reconstruct one unscaled 8x8 block. Motion and additive blocks are
+// relative to the preceding picture. Component values wrap modulo 256.
+pri func video.vector!(x: base.u32, y: base.u32, stride: base.u32, prior: roslice base.u8) base.bool {
+    var dx : base.u32
+    var dy : base.u32
+    var x : base.u32
+    var y : base.u32
+    var i : base.u32
+    var offset : base.u64
+    dx = this.take!(channel: 4)
+    dy = this.take!(channel: 5)
+    x = args.x ~mod+ ((dx ^ 0x8000) ~mod- 0x8000)
+    y = args.y ~mod+ ((dy ^ 0x8000) ~mod- 0x8000)
+    if (x > (args.stride ~sat- 8)) or (y > 8192) {
+        return false
+    }
+    offset = ((y as base.u64) * (args.stride as base.u64)) ~mod+ (x as base.u64)
+    while i < 64 {
+        if offset > args.prior.length() {
+            return false
+        }
+        if (args.prior.length() ~sat- offset) < 8 {
+            return false
+        }
+        if i > 56 {
+            return false
+        }
+        assert i <= (i + 8) via "a <= (a + b): 0 <= b"()
+        this.pixels[i .. (i + 8)].copy_from_slice!(s: args.prior[offset ..])
+        offset ~mod+= args.stride as base.u64
+        i += 8
+    }
+    return not this.failed
+}
+
+pri func video.runs!(src: roslice base.u8) base.bool {
+    var pattern : base.u32
+    var i : base.u32
+    var k : base.u32
+    var n : base.u32
+    var v : base.u32
+    var repeat : base.u32
+    pattern = this.read!(src: args.src, n: 4)
+    while i < 63 {
+        n = this.take!(channel: 8)
+        n ~mod+= 1
+        if n > (64 - i) {
+            return false
+        }
+        repeat = this.read!(src: args.src, n: 1)
+        if repeat <> 0 {
+            v = this.take!(channel: 2)
+        }
+        while n > 0 {
+            if i >= 64 {
+                return false
+            }
+            if repeat == 0 {
+                v = this.take!(channel: 2)
+            }
+            k = BIK_RUN[((pattern & 15) * 64) + i] as base.u32
+            this.pixels[k & 63] = (v & 255) as base.u8
+            n -= 1
+            i += 1
+        }
+    }
+    if i == 63 {
+        v = this.take!(channel: 2)
+        k = BIK_RUN[((pattern & 15) * 64) + 63] as base.u32
+        this.pixels[k & 63] = (v & 255) as base.u8
+    }
+    return not this.failed
+}
+
+pri func video.transform!(src: roslice base.u8, kind: base.u32) base.bool {
+    var q : base.u32
+    var dc : base.u32
+    var i : base.u32
+    var k : base.u32
+    var v : base.u32
+    var valid : base.bool
+
+    valid = this.coefficients!(src: args.src, residual: args.kind == 4)
+    if not valid {
+        return false
+    }
+    if args.kind == 4 {
+        while i < 64 {
+            k = BIK_SCAN[i] as base.u32
+            this.pixels[k & 63] ~mod+= (this.coeff[i] & 255) as base.u8
+            i += 1
+        }
+        return true
+    }
+
+    q = this.read!(src: args.src, n: 4)
+    if args.kind == 5 {
+        dc = this.take!(channel: 6)
+    } else {
+        dc = this.take!(channel: 7)
+        q |= 16
+    }
+    this.coeff[0] = (dc ^ 0x8000) ~mod- 0x8000
+    while i < 64 {
+        k = BIK_SCAN[i] as base.u32
+        this.spatial[k & 63] = this.down(x: this.coeff[i] ~mod* BIK_QUANT[((q & 31) * 64) + i])
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        this.inverse!(start: i, step: 8)
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        this.inverse!(start: i * 8, step: 1)
+        i += 1
+    }
+    i = 0
+    while i < 64 {
+        v = ((this.spatial[i] ~mod+ 127) >> 8) & 255
+        if args.kind == 5 {
+            this.pixels[i] = v as base.u8
+        } else {
+            this.pixels[i] ~mod+= v as base.u8
+        }
+        i += 1
+    }
+    return not this.failed
+}
+
+pri func video.block!(kind: base.u32, x: base.u32, y: base.u32, stride: base.u32, prior: roslice base.u8, src: roslice base.u8) base.bool {
+    var i : base.u32
+    var a : base.u32
+    var b : base.u32
+    var v : base.u32
+    var valid : base.bool
+    if (args.kind == 2) or (args.kind == 4) or (args.kind == 7) {
+        valid = this.vector!(x: args.x, y: args.y, stride: args.stride, prior: args.prior)
+        if (not valid) or (args.kind == 2) {
+            return valid
+        }
+    }
+    if args.kind == 3 {
+        valid = this.runs!(src: args.src)
+        return valid
+    } else if (args.kind == 4) or (args.kind == 5) or (args.kind == 7) {
+        valid = this.transform!(src: args.src, kind: args.kind)
+        return valid
+    } else if args.kind == 6 {
+        v = this.take!(channel: 2)
+        while i < 64 {
+            this.pixels[i] = (v & 255) as base.u8
+            i += 1
+        }
+    } else if args.kind == 8 {
+        a = this.take!(channel: 2)
+        b = this.take!(channel: 2)
+        while i < 64 {
+            if (i & 7) == 0 {
+                v = this.take!(channel: 3)
+            }
+            if (v & 1) == 0 {
+                this.pixels[i] = (a & 255) as base.u8
+            } else {
+                this.pixels[i] = (b & 255) as base.u8
+            }
+            v >>= 1
+            i += 1
+        }
+    } else if args.kind == 9 {
+        while i < 64 {
+            v = this.take!(channel: 2)
+            this.pixels[i] = (v & 255) as base.u8
+            i += 1
+        }
+    } else {
+        return false
+    }
+    return not this.failed
+}

@@ -1,0 +1,211 @@
+// Range-coded signed residuals. The cumulative interval boundaries can
+// be measured by sweeping the first 16 coded bits of a mono frame and
+// looking at the quotient of the first unsigned error by 512. The upper
+// part of each distribution consists of consecutive unit intervals.
+pri const START_399 : roarray[18] base.u32 = [
+    0, 19578, 36160, 48417, 56323, 60899, 63265, 64435, 64971,
+    65232, 65351, 65416, 65447, 65466, 65476, 65482, 65485, 65488,
+]
+pri const START_398 : roarray[21] base.u32 = [
+    0, 14824, 28224, 39348, 47855, 53994, 58171, 60926, 62682, 63786,
+    64463, 64878, 65126, 65276, 65365, 65419, 65450, 65469, 65480, 65487, 65491,
+]
+
+pri struct coder?(
+    index : base.u64,
+    code : base.u32,
+    width : base.u32,
+    bit : base.u32,
+    old : base.bool,
+    bad : base.bool,
+    mean : array[2] base.u32,
+    power : array[2] base.u32,
+)
+
+// File order is little-endian 32-bit words. Frame starts may lie
+// inside a word. Read through a logical byte cursor in MSB order.
+pri func coder.octet!(src: roslice base.u8) base.u32 {
+    var i : base.u64
+    i = this.index ^ 3
+    if i >= args.src.length() {
+        this.bad = true
+        return 0
+    }
+    this.index ~sat+= 1
+    return args.src[i] as base.u32
+}
+
+pri func coder.word!(src: roslice base.u8) base.u32 {
+    var v : base.u32
+    var i : base.u32
+    var b : base.u32
+    while i < 4 {
+        b = this.octet!(src: args.src)
+        v = (v ~mod<< 8) | b
+        i += 1
+    }
+    return v
+}
+
+pri func coder.begin!(src: roslice base.u8, version: base.u32) {
+    var v : base.u32
+    this.old = args.version == 3980
+    this.mean[0] = 16384
+    this.mean[1] = 16384
+    this.power[0] = 10
+    this.power[1] = 10
+    this.index ~sat+= 1
+    v = this.word!(src: args.src)
+    this.code = v >> 1
+    this.bit = v & 1
+    this.width = 0x8000_0000
+}
+
+// Partition into equally wide units. The caller retains the selected
+// interval, which for a uniform alphabet is exactly one such unit.
+pri func coder.partition!(src: roslice base.u8, total: base.u32) base.u32 {
+    var b : base.u32
+    if (args.total == 0) or (this.width == 0) or this.bad {
+        this.bad = true
+        return 0
+    }
+    while (this.width > 0) and (this.width <= 0x80_0000) {
+        b = this.octet!(src: args.src)
+        this.code = (this.code ~mod<< 8) | (this.bit ~mod<< 7) | (b >> 1)
+        this.bit = b & 1
+        this.width ~mod<<= 8
+    }
+    if args.total == 0 {
+        return 0
+    }
+    this.width = this.width / args.total
+    if this.width == 0 {
+        this.bad = true
+        return 0
+    }
+    b = this.code / this.width
+    if b >= args.total {
+        this.bad = true
+        return 0
+    }
+    return b
+}
+
+pri func coder.uniform!(src: roslice base.u8, total: base.u32) base.u32 {
+    var x : base.u32
+    x = this.partition!(src: args.src, total: args.total)
+    this.code ~mod-= x ~mod* this.width
+    return x
+}
+
+pri func coder.quotient!(src: roslice base.u8) base.u32 {
+    var slot : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var q : base.u32
+
+    slot = this.partition!(src: args.src, total: 65536)
+    if slot >= 65493 {
+        lo = slot
+        hi = slot ~mod+ 1
+        q = slot ~mod- 65472
+    } else if this.old {
+        while (q < 21) and (START_398[q] <= slot) {
+            lo = START_398[q]
+            q += 1
+        }
+        hi = 65493
+        if q < 21 {
+            hi = START_398[q]
+        }
+        q ~sat-= 1
+    } else if slot >= 65490 {
+        lo = slot
+        hi = slot + 1
+        q = slot - 65472
+    } else {
+        while (q < 18) and (START_399[q] <= slot) {
+            lo = START_399[q]
+            q += 1
+        }
+        hi = 65490
+        if q < 18 {
+            hi = START_399[q]
+        }
+        q ~sat-= 1
+    }
+    this.code ~mod-= lo ~mod* this.width
+    this.width ~mod*= hi ~mod- lo
+    return q
+}
+
+pri func coder.residual!(src: roslice base.u8, ch: base.u32[..= 1]) base.u32 {
+    var q : base.u32
+    var r : base.u32
+    var p : base.u32
+    var x : base.u32
+    var a : base.u32
+    var b : base.u32
+    var scale : base.u32
+    var k : base.u32
+    var m : base.u32
+    var n : base.u32
+
+    q = this.quotient!(src: args.src)
+    k = this.power[args.ch]
+    m = this.mean[args.ch]
+    if this.old {
+        n = k ~sat- 1
+        if q == 63 {
+            q = 0
+            n = this.uniform!(src: args.src, total: 32)
+        }
+        p = (1 as base.u32) ~mod<< (n & 31)
+        if p > 65536 {
+            a = this.uniform!(src: args.src, total: 65536)
+            b = this.uniform!(src: args.src, total: p >> 16)
+            r = a | (b ~mod<< 16)
+        } else {
+            r = this.uniform!(src: args.src, total: p)
+        }
+    } else {
+        if q == 63 {
+            a = this.uniform!(src: args.src, total: 65536)
+            b = this.uniform!(src: args.src, total: 65536)
+            q = (a ~mod<< 16) | b
+        }
+        p = m >> 5
+        if p == 0 {
+            p = 1
+        }
+        if p >= 65536 {
+            scale = 1
+            n = p
+            while n >= 65536 {
+                scale ~mod<<= 1
+                n >>= 1
+            }
+            a = this.uniform!(src: args.src, total: n ~mod+ 1)
+            b = this.uniform!(src: args.src, total: scale)
+            r = (a ~mod* scale) ~mod+ b
+        } else {
+            r = this.uniform!(src: args.src, total: p)
+        }
+    }
+    x = (p ~mod* q) ~mod+ r
+    m ~mod-= (m ~mod+ 16) >> 5
+    m ~mod+= (x ~mod+ 1) >> 1
+    this.mean[args.ch] = m
+    if this.old {
+        if (k > 0) and (m < ((16 as base.u32) ~mod<< (k & 31))) {
+            k ~sat-= 1
+        } else if (k < 26) and (m >= ((32 as base.u32) ~mod<< (k & 31))) {
+            k += 1
+        }
+        this.power[args.ch] = k
+    }
+    if (x & 1) <> 0 {
+        return (x >> 1) + 1
+    }
+    return 0 ~mod- (x >> 1)
+}

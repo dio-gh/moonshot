@@ -3,6 +3,22 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "mp4_index.h"
+
+// Video displays a sample when its composition time lies inside the single
+// movie edit. Compare in media and movie ticks, before nanosecond rounding.
+static inline bool
+mp4_inside_edit(const mp4_track_info* track, uint32_t movie_scale, int64_t pts) {
+  if (track->edit_start < 0) return true;
+  if (pts < track->edit_start) return false;
+  uint64_t ticks = (uint64_t)(pts - track->edit_start);
+  uint64_t media_seconds = ticks / track->timescale;
+  uint64_t edit_seconds = track->edit_duration / movie_scale;
+  if (media_seconds != edit_seconds) return media_seconds < edit_seconds;
+  // Each cross product consists of two values no wider than 32 bits.
+  return (ticks % track->timescale) * movie_scale <
+         (track->edit_duration % movie_scale) * track->timescale;
+}
 
 // Map media ticks onto the movie clock after a single rate-one edit.
 // edit_start is -1 when there is no edit. movie_delay is the optional

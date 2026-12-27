@@ -1,0 +1,79 @@
+// RFC 4867 section 5. The low byte is the channel count. The
+// next byte counts header octets. Ignore reserved bits on input.
+pub func storage_header(src: roslice base.u8) base.u32 {
+    var count : base.u32
+    if args.src.length() < 6 {
+        return 0
+    }
+    if args.src[.. 4].peek_u32be() <> 0x2321414D {
+        return 0
+    }
+    if args.src[4 .. 6].peek_u16be() == 0x520A {
+        return 0x0601
+    }
+    if args.src.length() >= 16 {
+        if args.src[4 .. 12].peek_u64be() == 0x525F4D43312E300A {
+            count = (args.src[15] & 15) as base.u32
+            if (count > 0) and (count <= 6) {
+                return 0x1000 | count
+            }
+        }
+    }
+    return 0
+}
+
+// In a storage file bad-quality speech still occupies the number
+// of octets determined by its frame type.
+pub func decoder.stored_length(tag: base.u8) base.u32 {
+    return (this.size(tag: args.tag | 4) & 63) as base.u32
+}
+
+// TS 26.091 section 5 permits repetition with a decaying gain
+// across a run of erasures. Fade the last good speech to silence
+// over 64 ms, leaving the prediction state intact. During DTX,
+// synthesize noise using the previous valid SID parameters.
+pub func decoder.stored!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var v : base.u64
+    var weight : base.u64
+    var buffer : slice base.u8
+    var count : base.u32
+    var tag : base.u8
+    if (args.src.length() == 0) or (args.dst.length() < 320) {
+        return 0
+    }
+    tag = args.src[0]
+    if args.src.length() <> (this.stored_length(tag: tag) as base.u64) {
+        return 0
+    }
+    if ((tag & 4) <> 0) and ((tag & 120) <> 120) {
+        this.missing = 0
+        count = this.decode!(src: args.src, dst: args.dst)
+        return count
+    }
+    if ((tag & 120) == 64) or (((tag & 120) == 120) and (this.silent or (not this.ready))) {
+        if not this.ready {
+            this.init_noise!()
+            this.agc = 4096
+            this.mode = 0
+            this.ready = true
+        }
+        this.missing = 0
+        this.comfort!(kind: 0)
+        count = this.deliver!(dst: args.dst)
+        return count
+    }
+    buffer = args.dst
+    while (i < 160) and (buffer.length() >= 2) {
+        v = 0
+        if this.ready and (this.missing < 512) {
+            weight = 512 ~mod- this.missing
+            v = this.nearest(v: this.extend(v: this.pcm[i & 255]) ~mod* weight, n: 9)
+            this.missing ~mod+= 1
+        }
+        buffer[.. 2].poke_u16le!(a: (v & 65528) as base.u16)
+        buffer = buffer[2 ..]
+        i ~mod+= 1
+    }
+    return 160
+}

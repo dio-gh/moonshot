@@ -1,0 +1,221 @@
+// AGC gain ratio in Q12. Normalize the two energies independently
+// to leave one guard bit for division before inverse square root.
+pri func decoder.scale(u: base.u64, v: base.u64) base.u64 {
+    var a : base.u64
+    var b : base.u64
+    var i : base.u64
+    var j : base.u64
+    var ratio : base.u64
+    var n : base.u64
+    var coeff : base.u64
+    var x : base.u64
+    if (args.u == 0) or (args.v == 0) {
+        return 0
+    }
+    i = this.norm(v: args.u)
+    j = this.norm(v: args.v)
+    a = this.clip16(v: this.nearest(v: args.u ~mod<< (i & 63), n: 16))
+    b = this.clip16(v: this.nearest(v: args.v ~mod<< (j & 63), n: 17))
+    i ~mod+= 1
+    ratio = this.div(a: b, b: a) ~mod<< 7
+    if j >= i {
+        ratio = ratio >> ((j ~mod- i) & 63)
+    } else {
+        ratio = this.clip32(v: ratio ~mod<< ((i ~mod- j) & 63))
+    }
+    if ratio == 0 {
+        return 32767
+    }
+    n = this.norm(v: ratio)
+    x = (ratio ~mod<< (n & 63)) >> ((10 ~mod+ ((n & 1) ^ 1)) & 63)
+    coeff = INV[((x >> 15) ~mod- 16) & 63]
+    x = ((coeff & 65535) ~mod<< 16) ~mod+ ((this.extend(v: coeff >> 16) ~mod* (x & 32767)) ~mod* 2)
+    x = x >> ((((30 ~mod- n) >> 1) ~mod+ 1) & 63)
+    return this.clip16(v: this.nearest(v: x, n: 7))
+}
+
+// Apply 1/A(z). If the accumulator overflows, scale the entire
+// feedback buffer by 1/4 and retry without pitch enhancement.
+pri func decoder.synthesize!() {
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var v : base.u64
+    var retry : base.bool
+    var replay : base.bool
+    while true {
+        i = 0
+        while i < 40 {
+            x = this.mixed[i & 63] ~mod* 8192
+            j = 1
+            while j <= 10 {
+                v = x ~mod- ((this.a[j & 15] ~mod* this.speech[((i ~mod+ 10) ~mod- j) & 63]) ~mod* 2)
+                x = this.clip32(v: v)
+                if v <> x {
+                    retry = true
+                }
+                j ~mod+= 1
+            }
+            v = this.nearest(v: x, n: 13)
+            this.speech[(i ~mod+ 10) & 63] = this.clip16(v: v)
+            if this.clip16(v: v) <> v {
+                retry = true
+            }
+            i ~mod+= 1
+        }
+        if (not retry) or replay or this.silent {
+            break
+        }
+        i = 0
+        while i < 200 {
+            this.exc[i & 255] = this.shift(v: this.exc[i & 255], n: 2)
+            i ~mod+= 1
+        }
+        i = 0
+        while i < 40 {
+            this.mixed[i & 63] = this.exc[(160 ~mod+ i) & 255]
+            i ~mod+= 1
+        }
+        replay = true
+    }
+    i = 0
+    while i < 160 {
+        this.exc[i & 255] = this.exc[(i ~mod+ 40) & 255]
+        i ~mod+= 1
+    }
+}
+
+// 6.2.1, formant postfilter. Derive a one-tap tilt compensator
+// from the first 22 samples of its impulse response.
+pri func decoder.formants!() {
+    var num : array[16] base.u64
+    var den : array[16] base.u64
+    var h : array[32] base.u64
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var y : base.u64
+    var e0 : base.u64
+    var e1 : base.u64
+    var tilt : base.u64
+    var mem : base.u64
+    var weight : base.u64
+    num[0] = 4096
+    i = 1
+    while i <= 10 {
+        weight = WEIGHT[i & 15]
+        if this.mode >= 6 {
+            weight = weight >> 32
+        }
+        num[i & 15] = this.nearest(v: this.a[i & 15] ~mod* this.extend(v: weight), n: 15)
+        den[i & 15] = this.nearest(v: this.a[i & 15] ~mod* this.extend(v: weight >> 16), n: 15)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 22 {
+        x = 0
+        if i <= 10 {
+            x = num[i & 15] ~mod* 8192
+        }
+        j = 1
+        while (j <= 10) and (j <= i) {
+            x = this.clip32(v: x ~mod- ((den[j & 15] ~mod* h[(i ~mod- j) & 31]) ~mod* 2))
+            j ~mod+= 1
+        }
+        y = this.clip16(v: this.nearest(v: x, n: 13))
+        h[i & 31] = y
+        e0 = this.clip32(v: e0 ~mod+ ((y ~mod* y) ~mod* 2))
+        if i > 0 {
+            e1 = this.clip32(v: e1 ~mod+ ((y ~mod* h[(i ~mod- 1) & 31]) ~mod* 2))
+        }
+        i ~mod+= 1
+    }
+    if (e1 >> 63) == 0 {
+        tilt = this.div(a: this.mul15(a: e1 >> 16, b: 26214), b: e0 >> 16)
+    }
+    i = 0
+    mem = this.tilt_mem
+    while i < 40 {
+        x = this.speech[(i ~mod+ 10) & 63] ~mod* 8192
+        j = 1
+        while j <= 10 {
+            x = this.clip32(v: x ~mod+ ((num[j & 15] ~mod* this.speech[((i ~mod+ 10) ~mod- j) & 63]) ~mod* 2))
+            j ~mod+= 1
+        }
+        y = this.clip16(v: this.nearest(v: x, n: 13))
+        x = this.clip16(v: y ~mod- this.mul15(a: tilt, b: mem)) ~mod* 8192
+        mem = y
+        j = 1
+        while j <= 10 {
+            x = this.clip32(v: x ~mod- ((den[j & 15] ~mod* this.filtered[((i ~mod+ 10) ~mod- j) & 63]) ~mod* 2))
+            j ~mod+= 1
+        }
+        this.filtered[(i ~mod+ 10) & 63] = this.clip16(v: this.nearest(v: x, n: 13))
+        i ~mod+= 1
+    }
+    this.tilt_mem = mem
+}
+
+// Energy divided by 16, switching to prescaling if necessary.
+pri func decoder.energy(before: base.bool) base.u64 {
+    var i : base.u64
+    var x : base.u64
+    var y : base.u64
+    var lo : base.u64
+    var hi : base.u64
+    while i < 40 {
+        if args.before {
+            x = this.speech[(i ~mod+ 10) & 63]
+        } else {
+            x = this.filtered[(i ~mod+ 10) & 63]
+        }
+        y = this.shift(v: x, n: 2)
+        lo = this.clip32(v: lo ~mod+ ((y ~mod* y) ~mod* 2))
+        hi = this.clip32(v: hi ~mod+ ((x ~mod* x) ~mod* 2))
+        i ~mod+= 1
+    }
+    if hi == 0x7FFFFFFF {
+        return lo
+    }
+    return hi >> 4
+}
+
+// AGC, 60 Hz high pass and final 13-bit output.
+pri func decoder.finish!(sf: base.u64) {
+    var i : base.u64
+    var x : base.u64
+    var y : base.u64
+    var a : base.u64
+    var b : base.u64
+    var g : base.u64
+    a = this.energy(before: true)
+    b = this.energy(before: false)
+    g = this.mul15(a: this.scale(u: a, v: b), b: 3276)
+    if b == 0 {
+        this.agc = 0
+    }
+    while i < 40 {
+        this.agc = this.clip16(v: this.mul15(a: this.agc, b: 29491) ~mod+ g)
+        x = this.filtered[(i ~mod+ 10) & 63]
+        if b <> 0 {
+            x = this.clip16(v: this.shift(v: x ~mod* this.agc, n: 12))
+        }
+        y = this.clip32(v: this.dp(a: this.y1, b: 15836) ~mod+ this.dp(a: this.y2, b: 0xFFFFFFFFFFFFE20D))
+        y = this.clip32(v: y ~mod+ (x ~mod* 15398))
+        y = this.clip32(v: y ~mod- (this.x1 ~mod* 30796))
+        y = this.clip32(v: y ~mod+ (this.x2 ~mod* 15398))
+        y = this.clip32(v: y ~mod* 4)
+        this.x2 = this.x1
+        this.x1 = x
+        this.y2 = this.y1
+        this.y1 = y
+        this.pcm[((args.sf ~mod* 40) ~mod+ i) & 255] = this.clip16(v: this.nearest(v: y, n: 15)) & 65528
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 10 {
+        this.speech[i & 63] = this.speech[(i ~mod+ 40) & 63]
+        this.filtered[i & 63] = this.filtered[(i ~mod+ 40) & 63]
+        i ~mod+= 1
+    }
+}

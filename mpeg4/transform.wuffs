@@ -1,0 +1,204 @@
+// Ordinary Q14 IDCT shared between MPEG-4 Part 2 and H.263.
+// XviD and RV20 remain on the pre-existing scalar paths.
+pri func dsp.raster_block!(dst: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32, inter: base.bool) {
+    if not this.idct_ready {
+        choose raster = [raster_avx2, raster]
+        this.idct_ready = true
+    }
+    this.raster!(dst: args.dst, stride: args.stride, coeffs: args.coeffs, inter: args.inter)
+}
+
+pri func dsp.raster!(dst: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32, inter: base.bool),
+        choosy,
+{
+    this.reconstruct!(dst: args.dst, stride: args.stride, coeffs: args.coeffs, inter: args.inter)
+}
+
+pri func dsp.paired(a: base.i32[-32768 ..= 32767], b: base.i32[-32768 ..= 32767]) base.u32 {
+    return (((args.a + 32768) as base.u32) | (((args.b + 32768) as base.u32) << 16)) ^ 0x8000_8000
+}
+
+// Eight independent transforms per pass. The Q14 basis, intermediate
+// 16-bit saturation and rounding are the same as in dsp.reconstruct.
+// Products fit in signed 32 bits. Sums deliberately wrap at 32 bits.
+pri func dsp.raster_avx2!(dst: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32, inter: base.bool),
+        choose cpu_arch >= x86_avx2,
+{
+    var u : base.x86_avx2_utility
+    var s : base.x86_sse42_utility
+    var p04 : base.x86_m256i
+    var p26 : base.x86_m256i
+    var p13 : base.x86_m256i
+    var p57 : base.x86_m256i
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var c : base.x86_m256i
+    var d : base.x86_m256i
+    var bias : base.x86_m256i
+    var odd : base.x86_m256i
+    var outvec : array[8] base.x86_m256i
+    var v : base.x86_m128i
+    var w : base.x86_m128i
+    var row : slice base.u8
+    var step : base.u64
+    var y : base.u32
+    var column : base.bool
+
+    if args.stride < 8 {
+        return nothing
+    }
+
+    // Transpose the raster to paired frequencies. Each pack places
+    // columns 0..3 and 4..7 in the two halves. The 16-bit interleaves
+    // then order rows as 0,4,2,6,1,3,5,7 within each column.
+    outvec[0] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[0], a01: args.coeffs[1], a02: args.coeffs[2], a03: args.coeffs[3],
+            a04: args.coeffs[4], a05: args.coeffs[5], a06: args.coeffs[6], a07: args.coeffs[7])
+    outvec[1] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[8], a01: args.coeffs[9], a02: args.coeffs[10], a03: args.coeffs[11],
+            a04: args.coeffs[12], a05: args.coeffs[13], a06: args.coeffs[14], a07: args.coeffs[15])
+    outvec[2] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[16], a01: args.coeffs[17], a02: args.coeffs[18], a03: args.coeffs[19],
+            a04: args.coeffs[20], a05: args.coeffs[21], a06: args.coeffs[22], a07: args.coeffs[23])
+    outvec[3] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[24], a01: args.coeffs[25], a02: args.coeffs[26], a03: args.coeffs[27],
+            a04: args.coeffs[28], a05: args.coeffs[29], a06: args.coeffs[30], a07: args.coeffs[31])
+    outvec[4] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[32], a01: args.coeffs[33], a02: args.coeffs[34], a03: args.coeffs[35],
+            a04: args.coeffs[36], a05: args.coeffs[37], a06: args.coeffs[38], a07: args.coeffs[39])
+    outvec[5] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[40], a01: args.coeffs[41], a02: args.coeffs[42], a03: args.coeffs[43],
+            a04: args.coeffs[44], a05: args.coeffs[45], a06: args.coeffs[46], a07: args.coeffs[47])
+    outvec[6] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[48], a01: args.coeffs[49], a02: args.coeffs[50], a03: args.coeffs[51],
+            a04: args.coeffs[52], a05: args.coeffs[53], a06: args.coeffs[54], a07: args.coeffs[55])
+    outvec[7] = u.make_m256i_multiple_u32(
+            a00: args.coeffs[56], a01: args.coeffs[57], a02: args.coeffs[58], a03: args.coeffs[59],
+            a04: args.coeffs[60], a05: args.coeffs[61], a06: args.coeffs[62], a07: args.coeffs[63])
+    a = outvec[0]._mm256_packs_epi32(b: outvec[4])
+    b = outvec[2]._mm256_packs_epi32(b: outvec[6])
+    c = outvec[1]._mm256_packs_epi32(b: outvec[3])
+    d = outvec[5]._mm256_packs_epi32(b: outvec[7])
+    p04 = a._mm256_unpacklo_epi16(b: b)
+    p26 = a._mm256_unpackhi_epi16(b: b)
+    p13 = c._mm256_unpacklo_epi16(b: d)
+    p57 = c._mm256_unpackhi_epi16(b: d)
+    a = p04._mm256_unpacklo_epi16(b: p26)
+    b = p04._mm256_unpackhi_epi16(b: p26)
+    c = p13._mm256_unpacklo_epi16(b: p57)
+    d = p13._mm256_unpackhi_epi16(b: p57)
+    p04 = a._mm256_unpacklo_epi64(b: c)
+    p26 = b._mm256_unpacklo_epi64(b: d)
+    p13 = a._mm256_unpackhi_epi64(b: c)
+    p57 = b._mm256_unpackhi_epi64(b: d)
+    a = p04._mm256_permute2x128_si256(b: p26, imm8: 0x20)
+    b = p04._mm256_permute2x128_si256(b: p26, imm8: 0x31)
+    c = p13._mm256_unpacklo_epi16(b: p57)
+    d = p13._mm256_unpackhi_epi16(b: p57)
+    outvec[0] = a._mm256_unpacklo_epi16(b: b)
+    outvec[1] = a._mm256_unpackhi_epi16(b: b)
+    p04 = outvec[0]._mm256_permute2x128_si256(b: outvec[1], imm8: 0x20)
+    p26 = outvec[0]._mm256_permute2x128_si256(b: outvec[1], imm8: 0x31)
+    p13 = c._mm256_permute2x128_si256(b: d, imm8: 0x20)
+    p57 = c._mm256_permute2x128_si256(b: d, imm8: 0x31)
+
+    // Constant rows use exact unity. Add their signed first coefficient
+    // to the row bias, changing its multiplier from 16383 to 16384.
+    a = p04._mm256_srli_epi32(imm8: 16)._mm256_or_si256(b: p26)
+    a = a._mm256_or_si256(b: p13._mm256_or_si256(b: p57))
+    b = u.make_m256i_zeroes()._mm256_sub_epi32(b: a)
+    a = a._mm256_or_si256(b: b)._mm256_srli_epi32(imm8: 31)
+    a = a._mm256_sub_epi32(b: u.make_m256i_repeat_u32(a: 1))
+    b = p04._mm256_slli_epi32(imm8: 16)._mm256_srai_epi32(imm8: 16)
+    bias = a._mm256_and_si256(b: b)._mm256_add_epi32(b: u.make_m256i_repeat_u32(a: 1024))
+
+    while true {
+        a = p04._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 16383, b: 16383)))
+        b = p04._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 16383, b: -16383)))
+        c = p26._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 21407, b: 8867)))
+        d = p26._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 8867, b: -21407)))
+        a = a._mm256_add_epi32(b: bias)
+        b = b._mm256_add_epi32(b: bias)
+        p04 = a._mm256_sub_epi32(b: c)
+        p26 = b._mm256_sub_epi32(b: d)
+        a = a._mm256_add_epi32(b: c)
+        b = b._mm256_add_epi32(b: d)
+
+        odd = p13._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 22725, b: 19266)))
+        odd = odd._mm256_add_epi32(b: p57._mm256_madd_epi16(
+                b: u.make_m256i_repeat_u32(a: this.paired(a: 12873, b: 4520))))
+        outvec[0] = a._mm256_add_epi32(b: odd)
+        outvec[7] = a._mm256_sub_epi32(b: odd)
+        odd = p13._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 19266, b: -4520)))
+        odd = odd._mm256_add_epi32(b: p57._mm256_madd_epi16(
+                b: u.make_m256i_repeat_u32(a: this.paired(a: -22725, b: -12873))))
+        outvec[1] = b._mm256_add_epi32(b: odd)
+        outvec[6] = b._mm256_sub_epi32(b: odd)
+        odd = p13._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 12873, b: -22725)))
+        odd = odd._mm256_add_epi32(b: p57._mm256_madd_epi16(
+                b: u.make_m256i_repeat_u32(a: this.paired(a: 4520, b: 19266))))
+        outvec[2] = p26._mm256_add_epi32(b: odd)
+        outvec[5] = p26._mm256_sub_epi32(b: odd)
+        odd = p13._mm256_madd_epi16(b: u.make_m256i_repeat_u32(a: this.paired(a: 4520, b: -12873)))
+        odd = odd._mm256_add_epi32(b: p57._mm256_madd_epi16(
+                b: u.make_m256i_repeat_u32(a: this.paired(a: 19266, b: -22725))))
+        outvec[3] = p04._mm256_add_epi32(b: odd)
+        outvec[4] = p04._mm256_sub_epi32(b: odd)
+        if column {
+            break
+        }
+        column = true
+        bias = u.make_m256i_zeroes()
+
+        // Each 128-bit half contains two adjacent frequency pairs.
+        // Transpose the eight column results by interleaving 32-bit
+        // pairs, then 64-bit groups, and finally the two halves.
+        a = outvec[0]._mm256_srai_epi32(imm8: 11)._mm256_packs_epi32(
+                b: outvec[4]._mm256_srai_epi32(imm8: 11))
+        b = outvec[1]._mm256_srai_epi32(imm8: 11)._mm256_packs_epi32(
+                b: outvec[5]._mm256_srai_epi32(imm8: 11))
+        c = outvec[2]._mm256_srai_epi32(imm8: 11)._mm256_packs_epi32(
+                b: outvec[6]._mm256_srai_epi32(imm8: 11))
+        d = outvec[3]._mm256_srai_epi32(imm8: 11)._mm256_packs_epi32(
+                b: outvec[7]._mm256_srai_epi32(imm8: 11))
+        p04 = a._mm256_unpacklo_epi32(b: b)
+        p26 = a._mm256_unpackhi_epi32(b: b)
+        p13 = c._mm256_unpacklo_epi32(b: d)
+        p57 = c._mm256_unpackhi_epi32(b: d)
+        a = p04._mm256_unpacklo_epi64(b: p13)
+        b = p26._mm256_unpacklo_epi64(b: p57)
+        c = p04._mm256_unpackhi_epi64(b: p13)
+        d = p26._mm256_unpackhi_epi64(b: p57)
+        p04 = a._mm256_permute2x128_si256(b: b, imm8: 0x20)
+        p26 = c._mm256_permute2x128_si256(b: d, imm8: 0x20)
+        p13 = a._mm256_permute2x128_si256(b: b, imm8: 0x31)
+        p57 = c._mm256_permute2x128_si256(b: d, imm8: 0x31)
+
+        // Add the half-sample rounding term in the 16-bit DC lanes.
+        p04 = p04._mm256_add_epi16(b: u.make_m256i_repeat_u32(a: 32))
+    }
+    row = args.dst
+    step = args.stride as base.u64
+    while y < 8 {
+        if row.length() < 8 {
+            return nothing
+        }
+        a = outvec[y]._mm256_srai_epi32(imm8: 20)
+        a = a._mm256_packs_epi32(b: a)._mm256_permute4x64_epi64(imm8: 0xD8)
+        v = a._mm256_castsi256_si128()
+        if args.inter {
+            w = s.make_m128i_single_u64(a: row.peek_u64le())
+            v = v._mm_add_epi16(b: w._mm_unpacklo_epi8(b: s.make_m128i_zeroes()))
+        }
+        v = v._mm_packus_epi16(b: v)
+        v.store_slice64!(a: row)
+        y += 1
+        if step > row.length() {
+            return nothing
+        }
+        row = row[step ..]
+    }
+}

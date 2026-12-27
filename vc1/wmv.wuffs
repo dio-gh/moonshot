@@ -1,0 +1,256 @@
+// Windows Media Video 7 and 8. These formats predate VC-1 but
+// share enough of the coefficient syntax to use its VLC machinery.
+pub func decoder.configure_wmv!(extra: roslice base.u8, width: base.u32,
+        height: base.u32, wmv2: base.bool) base.u32 {
+    var count : base.u32
+    var slices : base.u32
+    if (args.width == 0) or (args.height == 0) or
+            (args.width > 4096) or (args.height > 4096) {
+        return 0
+    }
+    this.width = args.width
+    this.height = args.height
+    this.mbwidth = (this.width + 15) / 16
+    this.mbheight = (this.height + 15) / 16
+    count = this.mbwidth * this.mbheight
+    if count > 0x4000 {
+        return 0
+    }
+    this.mbcount = count
+    this.legacy = true
+    this.wmv2 = args.wmv2
+    if this.wmv2 {
+        if args.extra.length() < 4 {
+            return 0
+        }
+        this.flags = args.extra.peek_u32be()
+        this.wmv_flip = true
+        slices = (this.flags >> 7) & 7
+        if slices == 0 {
+            return 0
+        }
+        this.wmv_rows = this.mbheight / slices
+        if this.wmv_rows == 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
+pri func decoder.wmv_inspect!(src: roslice base.u8) base.u32 {
+    var t : base.u32
+    this.bitpos = 0
+    this.bad = false
+    this.repeat = args.src.length() <= 1
+    if this.repeat {
+        return 4
+    }
+    if this.wmv2 {
+        t = this.bit!(src: args.src)
+    } else {
+        t = this.bits!(src: args.src, n: 2)
+    }
+    if t >= 2 {
+        return 0
+    }
+    this.ptype = t & 1
+    return 17 - this.ptype
+}
+
+pri func decoder.wmv_ac_table!(src: roslice base.u8) base.u32 {
+    var index : base.u32
+    index = this.ones!(src: args.src, limit: 2)
+    return this.coding_set(index: index)
+}
+
+pri func decoder.wmv_header!(src: roslice base.u8) {
+    var t : base.u32
+    var index : base.u32
+    var rate : base.u32
+    var ac : base.u32
+
+    this.escape_level = 0
+    this.x8 = false
+    this.wmv_abt = false
+    this.transform = 0
+    this.pqindex = 9  // Selector zero always uses the same pair of tables.
+    this.mspel = false
+    this.wmv_skip = false
+    this.mode = 0
+    if this.wmv2 and (this.ptype == 0) {
+        this.bits!(src: args.src, n: 7)
+    }
+    t = this.bits!(src: args.src, n: 5)
+    this.quant = t & 31
+    if this.quant == 0 {
+        this.bad = true
+        return nothing
+    }
+    if this.ptype == 0 {
+        this.round_down = true
+        if not this.wmv2 {
+            t = this.bits!(src: args.src, n: 5)
+            if t <= 22 {
+                this.bad = true
+                return nothing
+            }
+            this.wmv_rows = this.mbheight / (t - 22)
+            if this.wmv_rows == 0 {
+                this.bad = true
+                return nothing
+            }
+            this.bits!(src: args.src, n: 5)
+            rate = this.bits!(src: args.src, n: 11)
+            t = this.bit!(src: args.src)
+            this.wmv_flip = t <> 0
+            this.wmv_small = ((this.width * this.height) < 76800) and (rate <= 128)
+            this.flags = 0
+            if rate > 50 {
+                this.flags = 0x400
+            }
+        } else if (this.flags & 0x1000) <> 0 {
+            t = this.bit!(src: args.src)
+            if t <> 0 {
+                this.x8 = true
+                t = this.bit!(src: args.src)
+                this.x8_weight = t <> 0
+                return nothing
+            }
+        }
+    } else {
+        if this.wmv_flip {
+            this.round_down = not this.round_down
+        } else {
+            this.round_down = false
+        }
+        if not this.wmv2 {
+            t = this.bit!(src: args.src)
+            this.wmv_skip = t <> 0
+            this.cbp_table = 252
+        } else {
+            this.wmv_skip_plane!(src: args.src)
+            t = this.ones!(src: args.src, limit: 2)
+            if this.quant > 20 {
+                index = 2
+            } else if this.quant > 10 {
+                index = 1
+            }
+            this.cbp_table = 253 + (((index ~mod+ 3) ~mod- t) % 3)
+            if (this.flags & 0x8000) <> 0 {
+                t = this.bit!(src: args.src)
+                this.mspel = t <> 0
+            }
+            if (this.flags & 0x2000) <> 0 {
+                t = this.bit!(src: args.src)
+                this.wmv_abt = t == 0
+                if not this.wmv_abt {
+                    this.transform = this.ones!(src: args.src, limit: 2)
+                }
+            }
+        }
+    }
+    this.wmv_per = false
+    if (this.flags & 0x400) <> 0 {
+        t = this.bit!(src: args.src)
+        this.wmv_per = t <> 0
+    }
+    if not this.wmv_per {
+        ac = this.wmv_ac_table!(src: args.src)
+        this.ac_uv = ac ~mod+ 7
+        if this.ptype == 0 {
+            ac = this.wmv_ac_table!(src: args.src)
+        }
+        this.ac_y = ac
+    }
+    t = this.bit!(src: args.src)
+    this.dc_table = 173 + ((t & 1) * 2)
+    if this.ptype <> 0 {
+        t = this.bit!(src: args.src)
+        this.mv_table = 250 + (t & 1)
+    }
+}
+
+// WMV8 skip flags are either flat or run over whole rows / columns.
+pri func decoder.wmv_skip_plane!(src: roslice base.u8) {
+    var mode : base.u32
+    var w : base.u32
+    var h : base.u32
+    var x : base.u32
+    var y : base.u32
+    var flag : base.u32
+    var all : base.u32
+    var k : base.u32
+
+    mode = this.bits!(src: args.src, n: 2)
+    w = this.mbwidth
+    h = this.mbheight
+    if mode == 3 {
+        w = this.mbheight
+        h = this.mbwidth
+    }
+    while y < h {
+        if mode >= 2 {
+            all = this.bit!(src: args.src)
+        }
+        x = 0
+        while x < w {
+            if mode == 3 {
+                k = (x ~mod* this.mbwidth) ~mod+ y
+            } else {
+                k = (y ~mod* this.mbwidth) ~mod+ x
+            }
+            flag = all
+            if (mode <> 0) and (all == 0) {
+                flag = this.bit!(src: args.src)
+            }
+            this.plane[0][k & 0x3FFF] = (flag & 1) as base.u8
+            x ~mod+= 1
+        }
+        y ~mod+= 1
+    }
+}
+
+// Intra picture CBP must be predicted before reading a per-MB AC index.
+pri func decoder.wmv_pattern(pattern: base.u32) base.u32 {
+    var row : base.u32
+    var col : base.u32
+    var nz : base.u32
+    var i : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var coded : base.u32
+
+    row = ((this.my * 2) ~mod- 1) & 3
+    col = this.mx * 2
+    nz = args.pattern
+    while i < 4 {
+        a = 0
+        b = 0
+        c = 0
+        if i >= 2 {
+            a = (nz >> (7 - i)) & 1
+        } else if this.my > 0 {
+            a = (this.edges[row & 3][(col ~mod+ i) & 511][15] >> 8) & 1
+        }
+        if (i & 1) <> 0 {
+            c = (nz >> (6 - i)) & 1
+        } else if this.mx > 0 {
+            c = (this.edges[((this.my * 2) + (i >> 1)) & 3][(col ~mod- 1) & 511][15] >> 8) & 1
+        }
+        if i == 3 {
+            b = (nz >> 5) & 1
+        } else if (i == 2) and (this.mx > 0) {
+            b = (this.edges[(this.my * 2) & 3][(col ~mod- 1) & 511][15] >> 8) & 1
+        } else if (i < 2) and (this.my > 0) and ((i <> 0) or (this.mx > 0)) {
+            b = (this.edges[row & 3][((col ~mod+ i) ~mod- 1) & 511][15] >> 8) & 1
+        }
+        coded = a
+        if a == b {
+            coded = c
+        }
+        nz ^= coded ~mod<< (5 - i)
+        i += 1
+    }
+    return nz
+}

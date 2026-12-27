@@ -1,0 +1,108 @@
+// A key frame reconstructs each tree from the preceding tree's
+// corresponding nodes. An inter frame starts with the previous frame's
+// trees. Scan bands and the two zero-run trees have their own defaults.
+
+pri func decoder.set_order!(src: roslice base.u8) {
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var b : base.u32
+    var v : base.u32
+
+    b = this.bit!(src: args.src, p: 128)
+    if (b == 0) and (not this.key) {
+        return nothing
+    }
+    i = 1
+    while i < 64 {
+        if this.key {
+            this.band[i] = BAND[i]
+        }
+        if b <> 0 {
+            v = this.bit!(src: args.src, p: REORDER[i] as base.u32)
+            if v <> 0 {
+                v = this.bits!(src: args.src, n: 4)
+                this.band[i] = (v & 15) as base.u8
+            }
+        }
+        i ~mod+= 1
+    }
+    k = 1
+    while j < 16 {
+        i = 1
+        while i < 64 {
+            if ((this.band[i] as base.u32) == j) and (k < 64) {
+                this.order[k] = ZIGZAG[i]
+                k ~mod+= 1
+            }
+            i ~mod+= 1
+        }
+        j ~mod+= 1
+    }
+}
+
+pri func decoder.update!(src: roslice base.u8) {
+    var last : array[11] base.u8
+    var i : base.u32
+    var j : base.u32
+    var node : base.u32
+    var v : base.u32
+    var u : base.u32
+    var p : base.u32
+    var m : base.u32[..= 11]
+
+    while i < 11 {
+        last[i] = 128
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 446 {
+        if i == 22 {
+            this.set_order!(src: args.src)
+        }
+        v = this.bit!(src: args.src, p: UPDATE[i] as base.u32)
+        if v <> 0 {
+            u = this.bits!(src: args.src, n: 7)
+            u ~mod*= 2
+            if u == 0 {
+                u = 1
+            }
+            this.model[i] = (u & 255) as base.u8
+        }
+        if (i >= 22) and (i < 50) {
+            if this.key and (v == 0) {
+                this.model[i] = RUN[i - 22]
+            }
+        } else {
+            if this.key {
+                if v == 0 {
+                    this.model[i] = last[node % 11]
+                } else {
+                    last[node % 11] = this.model[i]
+                }
+            }
+            node ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    // DC uses the number of neighbours with coded DC differences to
+    // adapt the first four branch probabilities. OFFSET includes 32
+    // so the entire calculation before clamping is unsigned.
+    i = 0
+    while i < 66 {
+        j = i % 11
+        p = this.model[i % 22] as base.u32
+        if (j < 5) and (j <> 1) {
+            m = ((i / 22) * 4) + (j ~sat- 1)
+            p = ((((MULT[m] as base.u32) ~mod* p) ~mod+ 128) >> 8) + (OFFSET[m] as base.u32)
+            if p < 33 {
+                p = 33
+            } else if p > 287 {
+                p = 287
+            }
+            p ~mod-= 32
+        }
+        this.model[446 + i] = (p & 255) as base.u8
+        i ~mod+= 1
+    }
+}

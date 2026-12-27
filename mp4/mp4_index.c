@@ -45,6 +45,7 @@ typedef struct {
 // A sample description: its entry type, decoder configuration and colour.
 typedef struct {
   uint32_t type, data_reference;
+  uint32_t width, height, sar_num, sar_den, object_type;
   span config;
   bool colour, full_range;
   uint16_t primaries, transfer, matrix;
@@ -54,6 +55,7 @@ typedef struct {
 
 typedef struct {
   uint32_t id, scale, codec, handler;
+  uint32_t width, height, sar_num, sar_den, object_type;
   span config, stts, ctts, stsc, stsz, offsets, stss, stps, elst;
   uint32_t offset_width;
   bool compact_sizes;
@@ -338,7 +340,13 @@ visual_extras(movie* m, span children, entry_info* e) {
     const uint8_t* p = m->data + b.payload.start;
     uint64_t n = length(b.payload);
     mp4_hdr_boxes* h = &e->hdr;
-    if (b.type == TAG('c','o','l','r') && !e->colour &&
+    if (b.type == TAG('p','a','s','p') && !e->sar_num) {
+      uint64_t spacing = wuffs_mp4__entry_fields__pixel_spacing(&colour, payload_slice(m->data, b.payload));
+      if ((spacing >> 32) && (uint32_t)spacing) {
+        e->sar_num = (uint32_t)(spacing >> 32);
+        e->sar_den = (uint32_t)spacing;
+      }
+    } else if (b.type == TAG('c','o','l','r') && !e->colour &&
         !wuffs_mp4__entry_fields__colour(&colour, payload_slice(m->data, b.payload)).repr) {
       e->colour = true;
       e->primaries = (uint16_t)wuffs_mp4__entry_fields__primaries(&colour);
@@ -421,11 +429,11 @@ _Static_assert(MP4_SOUND_PCM_U8 == WUFFS_MP4__SOUND_PCM_U8 &&
                MP4_SOUND_PCM_S64BE == WUFFS_MP4__SOUND_PCM_S64BE &&
                MP4_SOUND_ADPCM_MS == WUFFS_MP4__SOUND_ADPCM_MS &&
                MP4_SOUND_ADPCM_IMA_QT == WUFFS_MP4__SOUND_ADPCM_IMA_QT &&
-               MP4_SOUND_ALAC == WUFFS_MP4__SOUND_ALAC,
+               MP4_SOUND_ALAC == WUFFS_MP4__SOUND_ALAC && MP4_SOUND_AMR_WB == WUFFS_MP4__SOUND_AMR_WB,
                "The sound formats are the Wuffs reader's.");
 
-// The sound description of a PCM, Opus, MP3, FLAC, AMR-NB, TrueHD or ALAC
-// entry, read by the Wuffs sound_entry reader. Opus, FLAC, AMR-NB, TrueHD
+// The sound description of a PCM, Opus, MP3, FLAC, AMR-NB/WB, TrueHD or ALAC
+// entry, read by the Wuffs sound_entry reader. Opus, FLAC, AMR-NB/WB, TrueHD
 // and ALAC entries take their codec box payload as configuration.
 static void
 sound_entry(movie* m, box b, entry_info* e) {
@@ -440,7 +448,7 @@ sound_entry(movie* m, box b, entry_info* e) {
   }
   uint32_t format = wuffs_mp4__sound_entry__format(&reader);
   if (format == MP4_SOUND_OPUS || format == MP4_SOUND_FLAC || format == MP4_SOUND_AMR_NB ||
-      format == MP4_SOUND_TRUEHD || format == MP4_SOUND_ALAC) {
+      format == MP4_SOUND_AMR_WB || format == MP4_SOUND_TRUEHD || format == MP4_SOUND_ALAC) {
     uint64_t at = wuffs_mp4__sound_entry__dops_offset(&reader);
     uint64_t size = wuffs_mp4__sound_entry__dops_length(&reader);
     if (!at || at > length(b.payload) || size > length(b.payload) - at) {
@@ -456,18 +464,18 @@ sound_entry(movie* m, box b, entry_info* e) {
       .frame_bytes = wuffs_mp4__sound_entry__frame_bytes(&reader),
       .frame_samples = wuffs_mp4__sound_entry__frame_samples(&reader),
       .block_bytes = wuffs_mp4__sound_entry__block_bytes(&reader),
+      .amr_frames_per_sample = wuffs_mp4__sound_entry__amr_frames_per_sample(&reader),
   };
 }
 
-// Fail for a malformed sample entry. An entry outside the AVC, HEVC, AV1, VP9
-// and AAC set keeps an empty configuration, and so does an entry of the set
-// with irregular child boxes, an mp4a entry without an AAC decoder
+// Fail for a malformed sample entry. Unrecognized entries keep an empty
+// configuration, as do an mp4a entry without an AAC decoder
 // descriptor, an AVC or HEVC entry whose avcC or hvcC is not a version 1
 // record of at least 7 or 23 bytes (or an hev1 byte-stream VPS prefix),
 // and an av01 or vp09 entry without a valid
 // av1C or vpcC: the track stays indexed but is not decodable.
 static bool
-sample_entry(movie* m, box b, entry_info* e) {
+sample_entry(movie* m, box b, entry_info* e, bool video) {
   span children = b.payload;
   *e = (entry_info){.type = b.type};
   wuffs_mp4__entry_fields reader;
@@ -478,6 +486,11 @@ sample_entry(movie* m, box b, entry_info* e) {
       wuffs_mp4__entry_fields__data_reference_index(&reader, payload_slice(m->data, children));
   if (!e->data_reference) {
     return false;
+  }
+  if (video) {
+    uint32_t size = wuffs_mp4__entry_fields__visual_size(&reader, payload_slice(m->data, children));
+    e->width = size >> 16;
+    e->height = size & 0xFFFF;
   }
   bool avc = b.type == TAG('a','v','c','1') || b.type == TAG('a','v','c','3');
   bool hevc = b.type == TAG('h','v','c','1') || b.type == TAG('h','e','v','1');
@@ -502,10 +515,24 @@ sample_entry(movie* m, box b, entry_info* e) {
     return true;
   }
   bool av1 = b.type == TAG('a','v','0','1');
-  if ((av1 || b.type == TAG('v','p','0','9')) && length(children) >= 78) {
+  if (video && length(children) >= 78) {
     children.start += 78;
-    av1_vp9_entry(m, children, av1, e);
+    if (av1 || b.type == TAG('v','p','0','9') || b.type == TAG('v','p','0','8')) {
+      av1_vp9_entry(m, children, av1, e);
+    } else if (b.type == TAG('m','p','4','v')) {
+      span esds;
+      if (find_box(m, children, TAG('e','s','d','s'), &esds) && esds.start &&
+          !wuffs_mp4__entry_fields__esds_video(&reader, payload_slice(m->data, esds)).repr) {
+        e->object_type = wuffs_mp4__entry_fields__object_type(&reader);
+        size_t size = (size_t)wuffs_mp4__entry_fields__length(&reader);
+        if (size) {
+          size_t at = esds.start + (size_t)wuffs_mp4__entry_fields__start(&reader);
+          e->config = (span){at, at + size};
+        }
+      }
+    }
     visual_extras(m, children, e);
+    return true;
   }
   if (b.type == TAG('m','p','4','a') && !aac_entry(m, children, &e->config)) {
     e->config = (span){0};
@@ -538,7 +565,8 @@ description(movie* m, span stsd, track* t) {
   for (uint32_t i = 0; i < count; i++) {
     box b;
     if (!more_boxes(stsd) || !next_box(m, &stsd, &b) ||
-        !sample_entry(m, b, &t->entries[i])) {
+        !sample_entry(m, b, &t->entries[i],
+                      t->handler == TAG('v','i','d','e') || t->handler == TAG('p','i','c','t'))) {
       return false;
     }
     if (i && t->entries[i].type == t->entries[0].type) {
@@ -795,6 +823,11 @@ read_track(movie* m, span trak, track* t) {
   const entry_info* e = &t->entries[primary];
   t->codec = t->entries[0].type;
   t->config = e->config;
+  t->width = e->width;
+  t->height = e->height;
+  t->sar_num = e->sar_num;
+  t->sar_den = e->sar_den;
+  t->object_type = e->object_type;
   t->sound = e->sound;
   t->colour = e->colour;
   t->hdr = e->hdr;
@@ -895,6 +928,7 @@ struct mp4_cursor {
   uint32_t last_duration;
   uint32_t sample_no, map_no, sync_no, partial_no, per_chunk, description;
   uint32_t chunk, chunk_remaining;
+  uint32_t pcm_bytes;  // A fixed-width, one-tick PCM table read by chunks.
   int64_t dts;
   uint64_t position;
   uint32_t emitted;
@@ -970,6 +1004,35 @@ cursor_chunk(mp4_cursor* c) {
   return true;
 }
 
+// A 48 kHz PCM hour can describe 172,800,000 samples in one stts
+// entry. If every sample is exactly one PCM frame and one tick we can
+// validate an entire chunk at once. No timing, sync or description
+// boundary may be lost by doing so.
+static bool
+pcm_chunks(mp4_cursor* c) {
+  const track* t = c->t;
+  uint32_t format = t->sound.format;
+  if ((format < MP4_SOUND_PCM_U8 || format > MP4_SOUND_PCM_S32BE) &&
+      (format < MP4_SOUND_PCM_F32LE || format > MP4_SOUND_PCM_S64BE)) return false;
+  uint32_t bytes = wuffs_mp4__sample_sizes__fixed(&c->sizes);
+  uint32_t frame = t->sound.frame_bytes;
+  // QuickTime can use a nominal size of one for PCM. In chunk mode
+  // the sound entry supplies the actual frame width. Preserve the
+  // nominal size for cursor callers while checking the actual extent.
+  if (!frame || (bytes != 1 && bytes != frame) || t->handler != TAG('s','o','u','n') ||
+      c->m->cut || c->m->fragmented || t->ctts.start || t->stss.start || t->stps.start ||
+      c->decode.t.count != 1 || c->stts_total != c->count || entry(&c->decode.t, 0, 1) != 1)
+    return false;
+  // The byte length of each returned unit must fit mp4_sample.size.
+  if (c->count > UINT32_MAX / frame) {
+    for (uint32_t i = 0; i < c->mapping.count; ++i) {
+      if (entry(&c->mapping, i, 1) > UINT32_MAX / frame) return false;
+    }
+  }
+  c->pcm_bytes = bytes;
+  return true;
+}
+
 // The next sample of the sample table. *keep is false for the sample of a
 // description whose samples FFmpeg skips.
 static int
@@ -983,6 +1046,19 @@ table_next(mp4_cursor* c, mp4_sample* sample, bool* keep) {
     }
   }
 
+  if (c->pcm_bytes) {
+    uint32_t n = c->chunk_remaining;
+    uint32_t bytes = n * c->pcm_bytes;
+    if (!inside_mdat(c->m, c->position, n * c->t->sound.frame_bytes)) return -1;
+    *keep = c->t->selected < 0 || c->description == (uint32_t)c->t->selected + 1;
+    *sample = (mp4_sample){.offset = c->position, .size = bytes, .ordinal = c->emitted,
+        .dts = c->dts, .pts = c->dts, .duration = n, .description = c->description,
+        .chunk = c->chunk - 1, .chunk_unit = true, .sync = true};
+    c->sample_no += n;
+    c->chunk_remaining = 0;
+    c->dts += n;
+    return 1;
+  }
   uint32_t size = wuffs_mp4__sample_sizes__size(&c->sizes, c->size_table, c->sample_no);
   // FFmpeg reads ADPCM in chunk mode (a sample a tick of one byte) as frames
   // of the description's size from each chunk's offset (mov_build_index), so
@@ -2083,6 +2159,11 @@ mp4_index_track(const mp4_index* index, size_t i, mp4_track_info* info) {
       .config_size = config_size,
       .item_width = index->item_width,
       .item_height = index->item_height,
+      .width = t->width,
+      .height = t->height,
+      .sar_num = t->sar_num,
+      .sar_den = t->sar_den,
+      .object_type = t->object_type,
       // A track with several edits is timed by its cursor (edited_samples).
       .edit_start = edited_track(index, t) ? -1 : t->edit_start,
       .edit_duration = edited_track(index, t) ? 0 : t->edit_duration,
@@ -2323,7 +2404,8 @@ edited_samples(mp4_cursor* c) {
   // Read every sample of the table, a chunk at a time when its samples are
   // PCM frames.
   bool audio = t->handler == TAG('s','o','u','n');
-  bool chunks = audio && chunk_units(c);
+  bool chunks = audio && ((t->sound.format <= MP4_SOUND_PCM_S32BE && pcm_chunks(c)) ||
+                           chunk_units(c));
   bool adpcm = audio && t->sound.format >= MP4_SOUND_ADPCM_MS &&
                t->sound.format <= MP4_SOUND_ADPCM_IMA_QT;
   bool ima_qt = audio && t->sound.format == MP4_SOUND_ADPCM_IMA_QT;
@@ -2618,6 +2700,13 @@ mp4_index_cursor(const mp4_index* index, size_t i) {
   return c;
 }
 
+mp4_cursor*
+mp4_index_pcm_cursor(const mp4_index* index, size_t i) {
+  mp4_cursor* c = mp4_index_cursor(index, i);
+  if (c && !c->edited) pcm_chunks(c);
+  return c;
+}
+
 void
 mp4_cursor_free(mp4_cursor* cursor) {
   if (cursor) {
@@ -2903,11 +2992,25 @@ mp4_file_type_prefix(const uint8_t* bytes, size_t count) {
   }
   uint32_t type = wuffs_mp4__decoder__box_type(&decoder);
   if (type == TAG('m','o','o','v')) {
-    // A legacy QuickTime reference movie can start directly with moov/rmra.
-    // Send it to the index for a specific refusal, even without an ftyp.
+    // Older QuickTime movies have no ftyp. Keep recognizing rmra here
+    // so the index can explicitly refuse a reference movie.
     uint64_t end = wuffs_mp4__decoder__box_end(&decoder);
-    return !wuffs_mp4__decoder__read_header(&decoder, &src, end, false).repr &&
-           wuffs_mp4__decoder__box_type(&decoder) == TAG('r','m','r','a');
+    if (wuffs_mp4__decoder__read_header(&decoder, &src, end, false).repr) return false;
+    type = wuffs_mp4__decoder__box_type(&decoder);
+    return type == TAG('r','m','r','a') || type == TAG('m','v','h','d');
+  }
+  if (type == TAG('w','i','d','e')) {
+    // The eight-byte wide placeholder lets a writer expand an mdat
+    // header later, without rewriting offsets into the media.
+    if (wuffs_mp4__decoder__box_end(&decoder) != 8 ||
+        wuffs_mp4__decoder__read_header(&decoder, &src, UINT64_MAX, false).repr) return false;
+    type = wuffs_mp4__decoder__box_type(&decoder);
+    if (type != TAG('m','d','a','t')) return false;
+  }
+  if (type == TAG('m','d','a','t')) {
+    // A movie atom must still follow. The index checks that and the
+    // actual extent before publishing any tracks.
+    return wuffs_mp4__decoder__box_end(&decoder) > wuffs_mp4__decoder__payload_offset(&decoder);
   }
   if (type != TAG('f','t','y','p')) {
     return false;

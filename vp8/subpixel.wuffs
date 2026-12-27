@@ -1,0 +1,329 @@
+// RFC 6386 §18. Predict into the Y, U and V regions of yuv_cache. Whole
+// macroblocks use one vector. In split mode each chroma vector covers the
+// same picture area as a group of four adjacent luma vectors.
+
+pri func decoder.predict_motion!(picture: roslice base.u8,
+        mbx: base.u32[..= 0x3FF], mby: base.u32[..= 0x3FF], split: base.bool) {
+    var i    : base.u32
+    var b    : base.u32[..= 10]
+    var x    : base.u32[..= 4]
+    var y    : base.u32[..= 4]
+    var size : base.u32[..= 8]
+    var mv   : base.u32
+
+    mv = this.mv_blocks[0]
+    if not args.split {
+        this.mv_square!(pic: args.picture, start: 0, stride: this.workbuf_yuv_y_stride, height: this.mbh * 16,
+                x: args.mbx * 16, y: args.mby * 16, cx: 8, cy: 1, size: 16, mv: mv)
+        // The luma vector is always even. Shift each signed component
+        // separately, preserving its sign bit.
+        mv = ((mv >> 1) & 0x7FFF_7FFF) | (mv & 0x8000_8000)
+        size = 8
+    } else {
+        while i < 16 {
+            this.mv_square!(pic: args.picture, start: 0, stride: this.workbuf_yuv_y_stride, height: this.mbh * 16,
+                    x: (args.mbx * 16) + ((i & 3) * 4), y: (args.mby * 16) + (i & 12),
+                    cx: 8 + ((i & 3) * 4), cy: 1 + (i & 12), size: 4, mv: this.mv_blocks[i])
+            i += 1
+        }
+        size = 4
+    }
+
+    i = 0
+    while i < 4 {
+        if args.split {
+            x = (i & 1) * 4
+            y = (i & 2) * 2
+            b = ((i & 1) * 2) + ((i & 2) * 4)
+            mv = this.mv_chroma(a: this.mv_blocks[b], b: this.mv_blocks[b + 1],
+                    c: this.mv_blocks[b + 4], d: this.mv_blocks[b + 5])
+        }
+        if this.version == 3 {
+            mv &= 0xFFF8_FFF8
+        }
+        this.mv_square!(pic: args.picture, start: this.workbuf_yuv_y_end,
+                stride: this.workbuf_yuv_uv_stride, height: this.mbh * 8,
+                x: (args.mbx * 8) + x, y: (args.mby * 8) + y, cx: 8 + x, cy: 18 + y, size: size, mv: mv)
+        this.mv_square!(pic: args.picture, start: this.workbuf_yuv_u_end,
+                stride: this.workbuf_yuv_uv_stride, height: this.mbh * 8,
+                x: (args.mbx * 8) + x, y: (args.mby * 8) + y, cx: 24 + x, cy: 18 + y, size: size, mv: mv)
+        if not args.split {
+            break
+        }
+        i += 1
+    }
+}
+
+// Bias each component by 32768 before summing. Divide by eight to
+// average and subsample, with exact half steps rounded away from zero.
+pri func decoder.mv_chroma(a: base.u32, b: base.u32, c: base.u32, d: base.u32) base.u32 {
+    var x : base.u32[..= 262144]
+    var y : base.u32[..= 262144]
+    x = ((args.a & 65535) ^ 32768) + ((args.b & 65535) ^ 32768) +
+            ((args.c & 65535) ^ 32768) + ((args.d & 65535) ^ 32768)
+    y = ((args.a >> 16) ^ 32768) + ((args.b >> 16) ^ 32768) +
+            ((args.c >> 16) ^ 32768) + ((args.d >> 16) ^ 32768)
+    return (((((x + 3 + (x >> 17)) >> 3) ~mod- 16384) & 65535) |
+            ((((y + 3 + (y >> 17)) >> 3) ~mod- 16384) ~mod<< 16))
+}
+
+// Interior whole-pixel predictions need no interpolation or edge
+// extension. A fixed length for each row keeps the copies inline.
+pri func decoder.mv_copy!(pic: roslice base.u8, offset: base.u64, stride: base.u32[..= 16384],
+        cx: base.u32[..= 28], cy: base.u32[..= 22], size: base.u32[..= 16]) {
+    var pos : base.u64
+    var dst : slice base.u8
+    var src : roslice base.u8
+    var r   : base.u32
+
+    pos = args.offset
+    if (args.size == 16) and (args.cy <= 10) and (args.cx <= 16) {
+        while r < 16,
+                inv args.cy <= 10,
+                inv args.cx <= 16,
+        {
+            if pos > args.pic.length() {
+                return nothing
+            }
+            src = args.pic[pos ..]
+            if src.length() < 16 {
+                return nothing
+            }
+            dst = this.yuv_cache[args.cy + r][args.cx ..]
+            if dst.length() < 16 {
+                return nothing
+            }
+            dst[.. 16].copy_from_slice!(s: src[.. 16])
+            pos ~mod+= args.stride as base.u64
+            r += 1
+        }
+        return nothing
+    }
+    if (args.size == 8) and (args.cy <= 18) and (args.cx <= 24) {
+        while r < 8,
+                inv args.cy <= 18,
+                inv args.cx <= 24,
+        {
+            if pos > args.pic.length() {
+                return nothing
+            }
+            src = args.pic[pos ..]
+            if src.length() < 8 {
+                return nothing
+            }
+            dst = this.yuv_cache[args.cy + r][args.cx ..]
+            if dst.length() < 8 {
+                return nothing
+            }
+            dst[.. 8].copy_from_slice!(s: src[.. 8])
+            pos ~mod+= args.stride as base.u64
+            r += 1
+        }
+        return nothing
+    }
+    if (args.size == 4) and (args.cy <= 22) and (args.cx <= 28) {
+        while r < 4,
+                inv args.cy <= 22,
+                inv args.cx <= 28,
+        {
+            if pos > args.pic.length() {
+                return nothing
+            }
+            src = args.pic[pos ..]
+            if src.length() < 4 {
+                return nothing
+            }
+            dst = this.yuv_cache[args.cy + r][args.cx ..]
+            if dst.length() < 4 {
+                return nothing
+            }
+            dst[.. 4].copy_from_slice!(s: src[.. 4])
+            pos ~mod+= args.stride as base.u64
+            r += 1
+        }
+        return nothing
+    }
+}
+
+// Coordinate arithmetic uses a 4096-pixel bias (32768 eighths) to
+// implement floor division for negative motion. The reference extends
+// its outermost samples beyond the whole-macroblock plane boundaries.
+pri func decoder.mv_square!(pic: roslice base.u8, start: base.u64[..= 0x1400_0000],
+        stride: base.u32[..= 16384], height: base.u32[..= 16384],
+        x: base.u32[..= 16383], y: base.u32[..= 16383],
+        cx: base.u32[..= 28], cy: base.u32[..= 22], size: base.u32[..= 16], mv: base.u32) {
+    var fx   : base.u32[..= 7]
+    var fy   : base.u32[..= 7]
+    var x    : base.u32[..= 24576]
+    var y    : base.u32[..= 24576]
+    var rows : base.u32[..= 21]
+    var r    : base.u32
+    var c    : base.u32
+    var line : base.u32[..= 16383]
+    var pos  : base.u64[..= 0x2400_0000]
+    var end  : base.u64
+    var off  : base.u64
+    var src  : roslice base.u8
+    var dst  : slice base.u8
+
+    if (args.stride == 0) or (args.height == 0) {
+        return nothing
+    }
+    fx = args.mv & 7
+    fy = (args.mv >> 16) & 7
+    x = args.x + (((args.mv >> 3) & 8191) ^ 4096)
+    y = args.y + ((args.mv >> 19) ^ 4096)
+    if ((fx | fy) == 0) and (x >= 4096) and (y >= 4096) and
+            ((x + args.size) <= (4096 + args.stride)) and
+            ((y + args.size) <= (4096 + args.height)) {
+        off = args.start + ((((y - 4096) * args.stride) + (x - 4096)) as base.u64)
+        this.mv_copy!(pic: args.pic, offset: off, stride: args.stride,
+                cx: args.cx, cy: args.cy, size: args.size)
+        return nothing
+    }
+    rows = args.size
+    if fy <> 0 {
+        rows += 5
+    }
+    while (r < rows) and (r < 21),
+            inv args.height > 0, {
+        if fy == 0 {
+            if (args.cy + r) > 25 {
+                return nothing
+            }
+            dst = this.yuv_cache[args.cy + r][args.cx ..]
+            line = this.mv_edge(coord: y + r, bias: 4096, last: args.height - 1)
+        } else {
+            dst = this.mv_rows[r][..]
+            line = this.mv_edge(coord: y + r, bias: 4098, last: args.height - 1)
+        }
+        pos = args.start + ((line * args.stride) as base.u64)
+        end = pos + (args.stride as base.u64)
+        if (pos > end) or (end > args.pic.length()) {
+            return nothing
+        }
+        src = args.pic[pos .. end]
+        this.mv_horizontal!(src: src, dst: dst, x: x, size: args.size, phase: fx)
+        r += 1
+    }
+    if fy == 0 {
+        return nothing
+    }
+    r = 0
+    while (r < args.size) and (r < 16) {
+        if (args.cy + r) > 25 {
+            return nothing
+        }
+        dst = this.yuv_cache[args.cy + r][args.cx ..]
+        c = 0
+        while (c < args.size) and (c < 16),
+                inv r < 16, {
+            if (c as base.u64) >= dst.length() {
+                return nothing
+            }
+            dst[c as base.u64] = this.mv_sample(phase: fy, a: this.mv_rows[r][c], b: this.mv_rows[r + 1][c],
+                    c: this.mv_rows[r + 2][c], d: this.mv_rows[r + 3][c],
+                    e: this.mv_rows[r + 4][c], f: this.mv_rows[r + 5][c])
+            c += 1
+        }
+        r += 1
+    }
+}
+
+pri func decoder.mv_edge(coord: base.u32[..= 24600], bias: base.u32[..= 4098],
+        last: base.u32[..= 16383]) base.u32[..= 16383] {
+    if args.coord <= args.bias {
+        return 0
+    }
+    if (args.coord - args.bias) < args.last {
+        return (args.coord - args.bias) & 16383
+    }
+    return args.last
+}
+
+pri func decoder.mv_horizontal!(src: roslice base.u8, dst: slice base.u8,
+        x: base.u32[..= 24576], size: base.u32[..= 16], phase: base.u32[..= 7]) {
+    var bias : base.u32[..= 4098]
+    var n    : base.u32[..= 21]
+    var last : base.u32[..= 16383]
+    var i    : base.u32
+    var j    : base.u32
+    var col  : base.u64
+    var src  : roslice base.u8
+    var edge : array[21] base.u8
+    var tail : roslice base.u8
+
+    if (args.src.length() == 0) or (args.src.length() > 16384) {
+        return nothing
+    }
+    bias = 4096
+    n = args.size
+    if args.phase <> 0 {
+        bias = 4098
+        n += 5
+    }
+    if (args.x >= bias) and (((args.x + n) as base.u64) <= (args.src.length() + (bias as base.u64))) {
+        j = args.x - bias
+        if (j as base.u64) > args.src.length() {
+            return nothing
+        }
+        src = args.src[(j as base.u64) ..]
+    } else {
+        last = (args.src.length() - 1) as base.u32
+        while (i < n) and (i < 21) {
+            j = this.mv_edge(coord: args.x + i, bias: bias, last: last)
+            if (j as base.u64) >= args.src.length() {
+                return nothing
+            }
+            edge[i] = args.src[j as base.u64]
+            i += 1
+        }
+        src = edge[..]
+    }
+    if args.phase == 0 {
+        if (args.size as base.u64) <= src.length() {
+            args.dst.copy_from_slice!(s: src[.. (args.size as base.u64)])
+        }
+        return nothing
+    }
+    while (col < (args.size as base.u64)) and (col < 16) {
+        if (col >= args.dst.length()) or (col >= src.length()) {
+            return nothing
+        }
+        tail = src[col ..]
+        if tail.length() < 6 {
+            return nothing
+        }
+        args.dst[col] = this.mv_sample(phase: args.phase, a: tail[0], b: tail[1], c: tail[2],
+                d: tail[3], e: tail[4], f: tail[5])
+        col += 1
+    }
+}
+
+// §18.3 specifies mirror-symmetric phase pairs. Store magnitudes for the
+// left three taps only. The middle of these three has a negative sign.
+pri const MV_OUTER  : roarray[9] base.u8 = [0, 0, 2, 0, 3, 0, 1, 0, 0]
+pri const MV_LOBE   : roarray[9] base.u8 = [0, 6, 11, 9, 16, 6, 8, 1, 0]
+pri const MV_CENTER : roarray[9] base.u8 = [128, 123, 108, 93, 77, 50, 36, 12, 0]
+
+pri func decoder.mv_sample(phase: base.u32[..= 7], a: base.u8, b: base.u8,
+        c: base.u8, d: base.u8, e: base.u8, f: base.u8) base.u8 {
+    var p   : base.u32[..= 7]
+    var q   : base.u32[..= 8]
+    var sum : base.u32
+    p = args.phase
+    q = 8 - p
+    if this.version <> 0 {
+        return ((((q * (args.c as base.u32)) + (p * (args.d as base.u32)) + 4) >> 3) & 255) as base.u8
+    }
+    sum = 64 + ((MV_OUTER[p] as base.u32) * (args.a as base.u32)) +
+            ((MV_CENTER[p] as base.u32) * (args.c as base.u32)) +
+            ((MV_CENTER[q] as base.u32) * (args.d as base.u32)) +
+            ((MV_OUTER[q] as base.u32) * (args.f as base.u32))
+    sum ~sat-= ((MV_LOBE[p] as base.u32) * (args.b as base.u32)) +
+            ((MV_LOBE[q] as base.u32) * (args.e as base.u32))
+    if sum >= 32768 {
+        return 255
+    }
+    return (sum >> 7) as base.u8
+}

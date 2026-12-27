@@ -1,0 +1,199 @@
+// RealAudio Cook, mono. Stream type, gain and power fields follow
+// MultimediaWiki, "RealAudio cook" (revision 14119). The core
+// quantization and transform model is ITU-T G.722.1 (2005).
+//
+// Each source block is already deinterleaved by the demultiplexer.
+// Success writes one block of 16-bit little-endian PCM. Suppress the
+// first two blocks at stream start. A seek needs the preceding block
+// to restore overlap and gain. Pass the original block number so
+// that noise fill also agrees with continuous decoding.
+
+pub struct decoder?(
+        length : base.u64,
+        size_class : base.u64,
+        bands : base.u64,
+        warm : base.bool,
+        short : base.bool,
+        old_gain : array[9] base.u64,
+        old_fraction : base.u64,
+        tail : array[1024] base.u64,
+) + (
+        bit : base.u64,
+        gain : array[9] base.u64,
+        power : array[64] base.u64,
+        fine : array[64] base.u64,
+        coarse : array[64] base.u64,
+        changes : array[64] base.u64,
+        fraction : base.u64,
+        random : base.u64,
+        real : array[512] base.u64,
+        imag : array[512] base.u64,
+        values : array[1024] base.u64,
+)
+
+pub func decoder.configure!(extra: roslice base.u8) base.u32 {
+    var n : base.u64
+    var count : base.u64
+    this.warm = false
+    this.length = 0
+    if args.extra.length() <> 8 {
+        return 0
+    }
+    if args.extra[.. 4].peek_u32be() <> 0x01000001 {
+        return 0
+    }
+    n = args.extra[4 .. 6].peek_u16be() as base.u64
+    count = args.extra[6 .. 8].peek_u16be() as base.u64
+    if (count < 1) or (count > 50) or ((count ~mod* 20) > n) {
+        return 0
+    }
+    if n == 256 {
+        this.size_class = 0
+    } else if n == 512 {
+        this.size_class = 1
+    } else if n == 1024 {
+        this.size_class = 2
+    } else {
+        return 0
+    }
+    this.length = n
+    this.bands = count
+    return n as base.u32
+}
+
+pri func decoder.take!(s: roslice base.u8, n: base.u64) base.u64 {
+    var i : base.u64
+    var v : base.u64
+    var offset : base.u64
+    var x : base.u64
+    while i < args.n {
+        offset = this.bit >> 3
+        if offset >= args.s.length() {
+            this.short = true
+            return 0
+        }
+        // The format applies a repeating four-byte mask.
+        x = (args.s[offset] as base.u64) ^ ((0xF211C537 as base.u64) >> ((this.bit & 24) & 63))
+        v = (v ~mod<< 1) | ((x >> ((this.bit ^ 7) & 7)) & 1)
+        this.bit ~mod+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+pri func decoder.symbol!(s: roslice base.u8, alphabet: base.u64) base.u64 {
+    var node : base.u64
+    var branches : base.u64
+    var select : base.u64
+    var count : base.u64
+    node = ROOT[args.alphabet & 31]
+    while count < 16 {
+        branches = TREE[node & 2047]
+        select = this.take!(s: args.s, n: 1)
+        node = (branches >> ((select ~mod<< 4) & 16)) & 65535
+        if node >= 32768 {
+            return node & 32767
+        }
+        count ~mod+= 1
+    }
+    this.short = true
+    return 0
+}
+
+pri func decoder.header!(src: roslice base.u8) base.bool {
+    var runs : base.u64
+    var i : base.u64
+    var end : base.u64
+    var v : base.u64
+    var highest : base.u64
+    var p : base.u64
+    var alphabet : base.u64
+    var selector : base.u64
+    // Store gain exponents biased by 7. A section includes the end
+    // index. The ninth entry is the neutral interpolation endpoint.
+    v = this.take!(s: args.src, n: 1)
+    while v <> 0 {
+        runs ~mod+= 1
+        if runs > 8 {
+            return false
+        }
+        v = this.take!(s: args.src, n: 1)
+    }
+    while runs > 0 {
+        end = this.take!(s: args.src, n: 3)
+        v = this.take!(s: args.src, n: 1)
+        if v <> 0 {
+            v = this.take!(s: args.src, n: 4)
+        } else {
+            v = 6
+        }
+        if end < i {
+            return false
+        }
+        while i <= end {
+            this.gain[i & 7] = v
+            i ~mod+= 1
+        }
+        runs ~mod-= 1
+    }
+    while i < 9 {
+        this.gain[i] = 7
+        i ~mod+= 1
+    }
+
+    // Region powers are biased by 64 and represent a scale of
+    // 2^(power/2). The transform also scales by sqrt(2/N).
+    p = this.take!(s: args.src, n: 6)
+    p ~mod+= 58
+    highest = p
+    this.power[0] = p
+    i = 1
+    while i < this.bands {
+        alphabet = i ~mod- 1
+        alphabet = alphabet.min(no_more_than: 12)
+        v = this.symbol!(s: args.src, alphabet: alphabet)
+        p = (p ~mod+ v) ~mod- 12
+        if (p == 0) or (p > 127) {
+            return false
+        }
+        highest = highest.max(no_less_than: p)
+        this.power[i & 63] = p
+        i ~mod+= 1
+    }
+    // Keep at most 44 fractional places. All coefficients in this
+    // block have the same binary point before the transform.
+    this.fraction = 44
+    if highest > (71 ~mod+ this.size_class) {
+        this.fraction ~mod-= (highest ~mod- (71 ~mod+ this.size_class)) >> 1
+    }
+    selector = this.take!(s: args.src, n: 5)
+    if this.short {
+        return false
+    }
+    this.allocate!(bits: (args.src.length() ~mod* 8) ~mod- this.bit, selector: selector)
+    return true
+}
+
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8, index: base.u64) base.u32 {
+    var valid : base.bool
+    if (this.length == 0) or (args.src.length() == 0) or (args.src.length() > 65535) or (args.dst.length() < (this.length ~mod* 2)) {
+        return 0
+    }
+    this.bit = 0
+    this.short = false
+    valid = this.header!(src: args.src)
+    if not valid {
+        return 0
+    }
+    // A nonzero seed derived from the block number and the
+    // fractional part of the golden ratio in Q32.
+    this.random = ((args.index ~mod+ 1) ~mod* 0x9E3779B9) & 0xFFFFFFFF
+    if this.random == 0 {
+        this.random = 1
+    }
+    this.spectrum!(src: args.src)
+    this.inverse!()
+    this.overlap!(dst: args.dst)
+    this.warm = true
+    return (this.length & 2047) as base.u32
+}

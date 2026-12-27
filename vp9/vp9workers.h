@@ -49,6 +49,7 @@ struct tile_batch {
   size_t result_length;
   uint32_t job_count;
   bool filter_rows;
+  bool preroll;
 };
 
 struct row_command {
@@ -61,6 +62,11 @@ struct row_progress {
   bool running;
 };
 
+// When at least one other worker per tile can consume commands, keep the
+// parser on its tile for up to four rows. Publish at most three adjacent
+// superblocks at once so replay can overlap the rest of the same tile row.
+enum { ROW_PARSE_ROWS = 4, ROW_PUBLISH_COLUMNS = 3 };
+
 struct row_tile {
   wuffs_vp9first__lossy_decoder parser;
   struct row_progress rows[MAX_TILE_THREADS];
@@ -68,6 +74,7 @@ struct row_tile {
   uint32_t start;
   uint32_t columns;
   uint32_t parsed;
+  uint32_t published;  // Atomic prefix within an active parser claim.
   uint32_t first_row;
   bool parsing;
 };
@@ -107,6 +114,10 @@ struct tile_pool {
   uint32_t row_failed_tile;
   uint32_t row_failed_index;
   unsigned row_inflight;
+  bool row_leases;
+  uint32_t row_waiting;  // Atomic hint checked by an active parser.
+  unsigned row_sleepers;  // Exact count under the mutex.
+  uint32_t row_cursor;  // Rotate replay claims so later tiles can release filter rows.
   const char* row_error;
   // Loop-filter wavefront: superblock rows and columns, the libvpx sync
   // range, finished columns per row, and the first error. In row mode
@@ -123,6 +134,7 @@ struct tile_pool {
   uint32_t filter_waiting[MAX_FILTER_ROWS];
   const char* filter_error;
   bool filter_overlap;
+  bool filter_stagger;
   uint64_t generation;
   uint32_t next_job;
   unsigned created;
@@ -286,6 +298,12 @@ static void filter_run_row(struct tile_pool* pool, wuffs_vp9first__lossy_decoder
   const struct tile_batch* batch = &pool->batch;
   for (uint32_t column = 0; column < pool->filter_columns;) {
     uint32_t end = column + pool->filter_sync;
+    // Stagger the first endpoint one column behind the preceding row.
+    // The usual above-right test still governs every step, including when
+    // this offset wraps back to zero.
+    if (pool->filter_stagger && !column) {
+      end -= row % pool->filter_sync;
+    }
     if (end > pool->filter_columns) {
       end = pool->filter_columns;
     }
@@ -359,47 +377,96 @@ static bool row_filter_job(struct tile_pool* pool, struct row_job* job) {
 
 // Each parser owns a tile's entropy state and emits commands in raster order.
 // A row's next reconstruction may run after its left and above neighbors.
-// All scheduler metadata and command publication are protected by the mutex.
+// Only the active parser can write its tile's published command prefix.
+// The shared mutex protects all scheduling decisions and ring retirement.
 static bool tile_pool_next_row_job(struct tile_pool* pool, struct row_job* job) {
-  // Wide pictures have enough independent parsers to publish adjacent
-  // commands together. Never span a tile row or a command-ring wrap.
-  const uint32_t run = pool->batch.job_count >= 4 ? 4 : 1;
+  const uint32_t run = pool->row_leases ? ROW_PUBLISH_COLUMNS :
+      (pool->batch.job_count >= 4 ? 4 : 1);
   for (uint32_t i = 0; i < pool->batch.job_count; ++i) {
     struct row_tile* tile = &pool->row_tiles[i];
+    if (tile->parsing) continue;
     uint32_t row = tile->parsed / tile->columns;
-    if (!tile->parsing && row < pool->row_count &&
-        row < tile->first_row + pool->row_window && row_precedes_error(pool, i, tile->parsed)) {
+    if (row < pool->row_count && row < tile->first_row + pool->row_window &&
+        row_precedes_error(pool, i, tile->parsed)) {
       uint32_t column = tile->parsed % tile->columns;
+      uint32_t count = tile->columns - column;
+      if (pool->row_leases) {
+        // Claim only rows whose slots are already free. The first claim
+        // starts at column zero and each successful claim ends a row.
+        uint32_t limit = tile->first_row + pool->row_window;
+        if (limit > pool->row_count) limit = pool->row_count;
+        if (limit > row + ROW_PARSE_ROWS) limit = row + ROW_PARSE_ROWS;
+        count = (limit - row) * tile->columns;
+      } else if (count > run) {
+        count = run;
+      }
       tile->parsing = true;
       *job = (struct row_job){.tile = tile, .command = row_command_at(pool, tile, row, column),
-          .tile_index = i, .row = row, .column = column, .parse = true,
-          .count = tile->columns - column < run ? tile->columns - column : run};
+          .tile_index = i, .row = row, .column = column, .count = count, .parse = true};
       return true;
     }
   }
-  for (uint32_t i = 0; i < pool->batch.job_count; ++i) {
+  // Start a ready filter as soon as the predecessor has advanced enough
+  // for a first step. Keep stalled filters below runnable reconstruction.
+  if (pool->row_leases && pool->filter_overlap &&
+      pool->filter_next_row < pool->filter_rows &&
+      filter_step_ready(pool, pool->filter_next_row, pool->filter_sync) &&
+      row_filter_job(pool, job)) {
+    return true;
+  }
+  for (uint32_t k = 0; k < pool->batch.job_count; ++k) {
+    uint32_t i = k + pool->row_cursor;
+    if (i >= pool->batch.job_count) i -= pool->batch.job_count;
     struct row_tile* tile = &pool->row_tiles[i];
+    uint32_t parsed = pool->row_leases && tile->parsing ?
+        atomic_load_u32(&tile->published) : tile->parsed;
     for (uint32_t row = tile->first_row;
          row < pool->row_count && row < tile->first_row + pool->row_window; ++row) {
       struct row_progress* progress = &tile->rows[row % pool->row_window];
       uint32_t column = progress->completed;
       uint32_t index = row * tile->columns + column;
-      if (progress->running || index >= tile->parsed || !row_precedes_error(pool, i, index)) {
+      // No later row can have commands or pixels beyond this frontier.
+      if (index >= parsed || !row_precedes_error(pool, i, index)) break;
+      if (progress->running) {
+        if (!column) break;
         continue;
       }
       uint32_t above = row == tile->first_row ? tile->columns :
           tile->rows[(row - 1) % pool->row_window].completed;
-      if (above <= column) continue;
+      if (above <= column) {
+        if (!above) break;
+        continue;
+      }
       uint32_t count = above - column;
-      if (count > tile->parsed - index) count = tile->parsed - index;
+      if (count > parsed - index) count = parsed - index;
       if (count > run) count = run;
       progress->running = true;
+      if (pool->row_leases) pool->row_cursor = i + 1;
       *job = (struct row_job){.tile = tile, .command = row_command_at(pool, tile, row, column),
           .tile_index = i, .row = row, .column = column, .count = count};
       return true;
     }
   }
   return row_filter_job(pool, job);
+}
+
+// Call with the mutex held. In lease mode, sleepers arm the flag before
+// checking the queue a second time. Publication and the flag are seq_cst.
+// Either that check sees the new prefix or the producer sees the flag
+// and takes the mutex before waking the sleepers.
+static void row_wake(struct tile_pool* pool) {
+  if (pool->row_leases) {
+    if (!atomic_load_u32(&pool->row_waiting)) return;
+    // A normal publication enables another job. Wake all on errors or
+    // when the last running job exits, including a stalled schedule.
+    if (pool->row_sleepers && pool->row_inflight &&
+        !pool->row_error && (pool->row_remaining || pool->filter_remaining)) {
+      tile_condition_signal(&pool->row_ready);
+      return;
+    }
+    atomic_store_u32(&pool->row_waiting, 0);
+  }
+  tile_condition_broadcast(&pool->row_ready);
 }
 
 static void tile_pool_run_rows(struct tile_pool* pool,
@@ -420,7 +487,15 @@ static void tile_pool_run_rows(struct tile_pool* pool,
         }
         break;
       }
+      if (pool->row_leases && !atomic_load_u32(&pool->row_waiting)) {
+        atomic_store_u32(&pool->row_waiting, 1);
+        continue;
+      }
+      if (pool->row_leases) ++pool->row_sleepers;
       tile_condition_wait(&pool->row_ready, &pool->mutex);
+      if (pool->row_leases && (--pool->row_sleepers == 0)) {
+        atomic_store_u32(&pool->row_waiting, 0);
+      }
       continue;
     }
     ++pool->row_inflight;
@@ -437,18 +512,20 @@ static void tile_pool_run_rows(struct tile_pool* pool,
       if (atomic_load_u32(&pool->filter_abort)) {
         pool->filter_remaining = 0;
       }
-      tile_condition_broadcast(&pool->row_ready);
+      row_wake(pool);
       continue;
     }
     if (job.parse && !job.row && !job.column) job.tile->parser = *pool->row_owner;
     uint32_t done = 0;
+    uint32_t row = job.row;
+    uint32_t local = job.column;
+    struct row_command* command = job.command;
     for (; done < job.count; ++done) {
-      uint32_t column = job.tile->start + job.column + done;
-      struct row_command* command = job.command + done;
+      uint32_t column = job.tile->start + local;
       if (job.parse) {
         status = wuffs_vp9first__lossy_decoder__parse_frame_superblock(
             &job.tile->parser, batch->input, batch->work, command->words,
-            job.tile_index, job.row, column);
+            job.tile_index, row, column);
         if (!status.repr) {
           uint32_t words = wuffs_vp9first__lossy_decoder__row_command_words(&job.tile->parser);
           if (!words || words > WUFFS_VP9FIRST__ROW_COMMAND_CAPACITY) {
@@ -467,11 +544,33 @@ static void tile_pool_run_rows(struct tile_pool* pool,
         error = wuffs_base__status__message(&status);
         break;
       }
+      ++local;
+      ++command;
+      if (pool->row_leases && job.parse && (done + 1 < job.count)) {
+        // A claim begins at column zero and never overwrites a slot it
+        // published. Replay sees the validated length and command words
+        // before any further claim can retire and reuse this ring slot.
+        if (local == job.tile->columns || (local % ROW_PUBLISH_COLUMNS) == 0) {
+          atomic_store_u32(&job.tile->published, job.row * job.tile->columns + done + 1);
+          if (atomic_load_u32(&pool->row_waiting)) {
+            tile_pool_lock(pool);
+            row_wake(pool);
+            tile_pool_unlock(pool);
+          }
+        }
+        if (local == job.tile->columns) {
+          local = 0;
+          command = row_command_at(pool, job.tile, ++row, 0);
+        }
+      }
     }
     tile_pool_lock(pool);
     --pool->row_inflight;
     // Even on an error, publish the valid prefix for earlier raster jobs.
-    if (job.parse) job.tile->parsed += done;
+    if (job.parse) {
+      job.tile->parsed += done;
+      if (pool->row_leases) atomic_store_u32(&job.tile->published, job.tile->parsed);
+    }
     if (error) {
       // Lower tile and raster indices can still reveal an earlier error.
       // Their commands and predecessor pixels only depend on earlier jobs.
@@ -495,7 +594,7 @@ static void tile_pool_run_rows(struct tile_pool* pool,
       }
       pool->row_remaining -= done;
     }
-    tile_condition_broadcast(&pool->row_ready);
+    row_wake(pool);
   }
   tile_pool_unlock(pool);
 }
@@ -515,7 +614,9 @@ static wuffs_base__status tile_pool_run_jobs(
       return wuffs_base__make_status(NULL);
     }
     const struct tile_batch* batch = &pool->batch;
-    wuffs_base__status status = wuffs_vp9first__lossy_decoder__decode_frame_tile(
+    wuffs_base__status status = batch->preroll ?
+        wuffs_vp9first__lossy_decoder__preroll_tile(decoder, batch->input, batch->work, job) :
+        wuffs_vp9first__lossy_decoder__decode_frame_tile(
         decoder, batch->input, batch->references[0], batch->references[1],
         batch->references[2], batch->pixels, batch->work, job);
     if (status.repr) {
@@ -836,10 +937,17 @@ static unsigned tile_pool_reserve_rows(struct tile_pool* pool, unsigned active,
     tile->start = boundaries[i];
     tile->columns = boundaries[i + 1] - boundaries[i];
     tile->parsed = 0;
+    tile->published = 0;
     tile->first_row = 0;
     tile->parsing = false;
     jobs += (tile->columns < window) ? tile->columns : window;
   }
+  // Include the caller. Smaller worker pools keep short parser jobs so
+  // reconstruction and filtering cannot be starved by long parser runs.
+  pool->row_leases = tile_count >= 4 && active + 1 >= 2 * tile_count;
+  pool->row_waiting = 0;
+  pool->row_sleepers = 0;
+  pool->row_cursor = 0;
   pool->row_count = rows;
   pool->row_window = window;
   pool->row_remaining = (size_t)rows * columns;
@@ -900,7 +1008,7 @@ static double vp9_stage_now(void) {
 
 static const char* tile_pool_decode_picture(
     struct tile_pool* pool, unsigned active, wuffs_vp9first__lossy_decoder* decoder,
-    uint32_t tile_count, bool try_rows, wuffs_base__slice_u8 input,
+    uint32_t tile_count, bool try_rows, bool preroll, wuffs_base__slice_u8 input,
     const wuffs_base__slice_u8 references[3], wuffs_base__slice_u8 pixels,
     wuffs_base__slice_u8 work) {
   unsigned requested = active;
@@ -933,17 +1041,24 @@ static const char* tile_pool_decode_picture(
   }
   struct tile_batch batch = {
       input, {references[0], references[1], references[2]}, pixels, work,
-      (size_t)result_length, tile_count, false,
+      (size_t)result_length, tile_count, false, preroll,
   };
   // Superblock rows of a filtered picture form a wavefront. In row mode the
   // row workers filter rows behind reconstruction; otherwise all threads
   // filter after the tiles join. Without a wavefront, filter serially.
-  bool filtered = wuffs_vp9first__lossy_decoder__filter_level(decoder) != 0;
+  bool filtered = !preroll && wuffs_vp9first__lossy_decoder__filter_level(decoder) != 0;
   bool wavefront = filtered && filter_reset(pool,
       wuffs_vp9first__lossy_decoder__row_frame_sb_rows(decoder),
       (wuffs_vp9first__lossy_decoder__width(decoder) + 63) / 64,
       wuffs_vp9first__lossy_decoder__width(decoder));
   pool->filter_overlap = wavefront && row_active;
+  pool->filter_stagger = pool->filter_overlap && pool->row_leases;
+  // On wide pictures shorten the wavefront even when tile parsers need
+  // short claims or when all tiles join before filtering starts.
+  if (wavefront && tile_count >= 4 && requested >= 7 && pool->filter_sync == 4) {
+    pool->filter_sync = 2;
+    pool->filter_stagger = true;
+  }
   if (!pool->filter_overlap) {
     pool->filter_remaining = 0;
   }
@@ -978,6 +1093,10 @@ static const char* tile_pool_decode_picture(
 
   TIMING_JOINED();
   VP9_STAGE_ADD(0, stage_start);
+  if (preroll) {
+    status = wuffs_vp9first__lossy_decoder__finish_preroll_tiles(decoder);
+    return status.repr ? wuffs_base__status__message(&status) : NULL;
+  }
   VP9_STAGE_MARK(filter_start);
   if (!wavefront) {
     // Unfiltered pictures, and the fallback: filter all planes in order.
@@ -1030,14 +1149,14 @@ static const char* tile_pool_decode_picture(
 
 static const char* tile_pool_decode(
     struct tile_pool* pool, unsigned active, wuffs_vp9first__lossy_decoder* decoder,
-    uint32_t tile_count, bool try_rows, wuffs_base__slice_u8 input,
+    uint32_t tile_count, bool try_rows, bool preroll, wuffs_base__slice_u8 input,
     const wuffs_base__slice_u8 references[3], wuffs_base__slice_u8 pixels,
     wuffs_base__slice_u8 work) {
 #ifdef VP9_FILTER_TIMING
   uint64_t begin = timer_ticks();
   timing_join = 0;
 #endif
-  const char* error = tile_pool_decode_picture(pool, active, decoder, tile_count, try_rows,
+  const char* error = tile_pool_decode_picture(pool, active, decoder, tile_count, try_rows, preroll,
       input, references, pixels, work);
 #ifdef VP9_FILTER_TIMING
   uint64_t end = timer_ticks();

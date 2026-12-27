@@ -30,6 +30,10 @@
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
 #include "audio-output.h"
 #include "audio-speed.h"
+#ifdef WUFFS_VIEWER_CLASSIC
+#include "avi-audio.h"
+#include "../../classic/container.h"
+#endif
 #endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
 #include "mp4-audio.h"
@@ -37,18 +41,7 @@
 #ifdef WUFFS_VIEWER_MKV_AUDIO
 #include "mkv-audio.h"
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-#include "flac-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-#include "mp3-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-#include "ogg-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-#include "aac-audio.h"
-#endif
+#include "standalone-audio.h"
 #ifdef WUFFS_VIEWER_SUBTITLES
 #include "subtitle-index.h"
 #include "../../ebml/matroska_avc_aac.h"
@@ -255,18 +248,7 @@ struct playback {
 #endif
   wchar_t audio_notice[144];
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-  bool flac_container;
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-  bool mp3_container;
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-  bool ogg_container;
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-  bool adts_container;
-#endif
+  const struct standalone_audio* solo;
   int64_t audio_first_ns;
   int64_t audio_last_ns;
   bool finished;
@@ -1290,36 +1272,10 @@ static unsigned __stdcall decode_thread(void* context) {
       if (file) {
         // An existing index or seek table already identifies a video track.
         bool probe = !index && !provisional;
-        (void)probe;
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-        // A native FLAC file plays audio only.
-        if (probe && flac_audio_detect(file)) {
+        if (probe && standalone_audio_probe(file)) {
           result = VP9_VIDEO_NO_TRACK;
-          detail = "No video track in this FLAC file.";
-        } else
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-        // A standalone MP3 file plays audio only.
-        if (probe && mp3_audio_detect(file)) {
-          result = VP9_VIDEO_NO_TRACK;
-          detail = "No video track in this MP3 file.";
-        } else
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-        // An Ogg Vorbis file plays audio only.
-        if (probe && ogg_audio_detect(file)) {
-          result = VP9_VIDEO_NO_TRACK;
-          detail = "No video track in this Ogg file.";
-        } else
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-        // A raw ADTS AAC file plays audio only.
-        if (probe && aac_audio_detect(file)) {
-          result = VP9_VIDEO_NO_TRACK;
-          detail = "No video track in this AAC file.";
-        } else
-#endif
-        if (provisional) {
+          detail = "Audio-only input.";
+        } else if (provisional) {
           job.publish_plan = true;
           job.anchor_ns = anchor_ns;
 #if defined(WUFFS_VIEWER_AV1) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
@@ -1462,9 +1418,14 @@ static void count_audio(FILE* file, struct count_job job, bool early) {
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   struct audio_history* history = NULL;
   bool use_history = early || play->video_timing.count;
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-  // The audio-only extent walk also knows exact MP3 frame boundaries.
-  use_history = use_history || play->mp3_container;
+  use_history = use_history || (play->solo && play->solo->share_history);
+#ifdef WUFFS_VIEWER_CLASSIC
+  // An AVI may have only an audio track or no video timing yet. Share
+  // validated MPEG frame boundaries with the decoder even in that case.
+  if (!use_history && play->choices.selected < play->choices.count) {
+    const wchar_t* name = play->choices.tracks[play->choices.selected].codec;
+    use_history = name && (!wcscmp(name, L"MP3") || !wcscmp(name, L"MP2"));
+  }
 #endif
   if (scan && !ordered_end && use_history) {
     history = play->extent_history;
@@ -1620,6 +1581,14 @@ static unsigned __stdcall count_thread(void* context) {
     bool aac_container = file && mp4_audio_detect(file);
     if (aac_container) survey_mp4(&job, file, &choices);
 #endif
+#ifdef WUFFS_VIEWER_CLASSIC
+    if (file && avi_source(file)) avi_audio_choices(file, &choices, count_current, &job);
+    sound_select_fn* choose = file ? fragmented_audio_source(file) : NULL;
+    if (choose) {
+      const char* error = NULL;
+      choose(file, 0, NULL, &choices, count_current, &job, &error);
+    }
+#endif
 #ifdef WUFFS_VIEWER_MKV_AUDIO
     if (file && !choices.count && !surveyed) {
       // In strict mode a failed root survey is not evidence that the
@@ -1655,42 +1624,12 @@ static unsigned __stdcall count_thread(void* context) {
 #else
     (void)same_file;
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-    // A native FLAC file has no video to scan for.
-    bool flac_container = file && flac_audio_detect(file);
-    if (flac_container) {
+    const struct standalone_audio* solo = standalone_audio_probe(file);
+    if (solo) {
       EnterCriticalSection(&play->mutex);
-      if (count_current(&job)) play->flac_container = true;
+      if (count_current(&job)) play->solo = solo;
       LeaveCriticalSection(&play->mutex);
     }
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-    // Nor has a standalone MP3 file.
-    bool mp3_container = file && mp3_audio_detect(file);
-    if (mp3_container) {
-      EnterCriticalSection(&play->mutex);
-      if (count_current(&job)) play->mp3_container = true;
-      LeaveCriticalSection(&play->mutex);
-    }
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-    // Nor has an Ogg Vorbis file.
-    bool ogg_container = file && ogg_audio_detect(file);
-    if (ogg_container) {
-      EnterCriticalSection(&play->mutex);
-      if (count_current(&job)) play->ogg_container = true;
-      LeaveCriticalSection(&play->mutex);
-    }
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-    // Nor has a raw ADTS AAC file.
-    bool adts_container = file && aac_audio_detect(file);
-    if (adts_container) {
-      EnterCriticalSection(&play->mutex);
-      if (count_current(&job)) play->adts_container = true;
-      LeaveCriticalSection(&play->mutex);
-    }
-#endif
     struct vp9_video_timing timing = {0};
     struct video_index* index = NULL;
     const char* detail = NULL;
@@ -1698,18 +1637,7 @@ static unsigned __stdcall count_thread(void* context) {
     struct { int64_t anchor_ns; LONG generation; } strict[64];
     unsigned strict_count = 0;
     struct video_index* strict_index = NULL;
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-    indexable = indexable && !flac_container;
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-    indexable = indexable && !mp3_container;
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-    indexable = indexable && !ogg_container;
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-    indexable = indexable && !adts_container;
-#endif
+    indexable = indexable && !solo;
 #if defined(WUFFS_VIEWER_SUBTITLES) && defined(WUFFS_VIEWER_MKV_AUDIO) && defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO)
     if (ordered || choices.selected >= choices.count ||
         strcmp(choices.tracks[choices.selected].matroska_codec, "A_AAC")) {
@@ -1769,6 +1697,19 @@ static unsigned __stdcall count_thread(void* context) {
             mkv_audio_scan_progress(NULL, NULL);
             index = video_seek_survey_finish(video);
           }
+          fclose(alternate);
+        }
+      }
+#endif
+#if defined(WUFFS_VIEWER_CLASSIC) && defined(WUFFS_VIEWER_AVC) && defined(WUFFS_VIEWER_AV1)
+      // On rotating storage, a standalone directory walk can seek once per
+      // Cluster before the sequential video pass reads the same bytes. Follow
+      // that pass on a separate handle while preserving foreground handoff.
+      if (!play->uncapped && !index && !vp9_test_index_delay_ms && count_current(&job) &&
+          video_seek_classic_interleave(file, seek_table, count_current, &job)) {
+        FILE* alternate = vp9_open_source(path);
+        if (alternate) {
+          index = video_seek_classic_index(alternate, seek_table, count_current, &job);
           fclose(alternate);
         }
       }
@@ -1834,18 +1775,7 @@ static unsigned __stdcall count_thread(void* context) {
 #ifdef WUFFS_VIEWER_MP4_AUDIO
                !aac_container &&
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-               !flac_container &&
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-               !mp3_container &&
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-               !ogg_container &&
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-               !adts_container &&
-#endif
+               !solo &&
                count_current(&job) && !_fseeki64(file, 0, SEEK_SET)) {
       result = video_scan_video(file, &timing, count_current, &job, &detail);
     }
@@ -2592,6 +2522,23 @@ static const wchar_t* codec_label(const struct bitmap* bitmap) {
   if (!bitmap->pixels) return L"WebM";
   if (bitmap->av1.i420 && bitmap->av1.codec == VP9_PLAY_CODEC_HEVC) return L"HEVC";
   if (bitmap->av1.i420 && bitmap->av1.codec == VP9_PLAY_CODEC_H264) return L"H.264";
+  if (bitmap->av1.i420) {
+    switch (bitmap->av1.codec) {
+      case VP9_PLAY_CODEC_VP8: return L"VP8";
+      case VP9_PLAY_CODEC_MPEG4: return L"MPEG-4 Visual";
+      case VP9_PLAY_CODEC_H263: return L"H.263";
+      case VP9_PLAY_CODEC_MJPEG: return L"MJPEG";
+      case VP9_PLAY_CODEC_MPEG2: return L"MPEG-1/2";
+      case VP9_PLAY_CODEC_UTVIDEO: return L"Ut Video";
+      case VP9_PLAY_CODEC_VP6: return L"VP6";
+      case VP9_PLAY_CODEC_RV20: return L"RealVideo 2";
+      case VP9_PLAY_CODEC_VC1: return L"VC-1";
+      case VP9_PLAY_CODEC_WMV1: return L"WMV 7";
+      case VP9_PLAY_CODEC_WMV2: return L"WMV 8";
+      case VP9_PLAY_CODEC_WMV3: return L"WMV 9";
+      case VP9_PLAY_CODEC_BINK: return L"Bink";
+    }
+  }
   return bitmap->av1.i420 ? L"AV1" : L"VP9";
 #endif
 }
@@ -2600,35 +2547,9 @@ static const wchar_t* codec_label(const struct bitmap* bitmap) {
 static const wchar_t* audio_codec_label(struct playback* play) {
   EnterCriticalSection(&play->mutex);
   const wchar_t* label = play->choices.count ? play->choices.tracks[play->choices.selected].codec : NULL;
+  if (!label && play->solo) label = play->solo->name;
   LeaveCriticalSection(&play->mutex);
   if (label) return label;
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-  EnterCriticalSection(&play->mutex);
-  bool flac_container = play->flac_container;
-  LeaveCriticalSection(&play->mutex);
-  if (flac_container) return L"FLAC";
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-  EnterCriticalSection(&play->mutex);
-  bool mp3_container = play->mp3_container;
-  LeaveCriticalSection(&play->mutex);
-  if (mp3_container) return L"MP3";
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-  EnterCriticalSection(&play->mutex);
-  bool ogg_container = play->ogg_container;
-  LeaveCriticalSection(&play->mutex);
-  if (ogg_container) return L"Vorbis";
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-  EnterCriticalSection(&play->mutex);
-  bool adts_container = play->adts_container;
-  LeaveCriticalSection(&play->mutex);
-  if (adts_container) return L"AAC";
-#endif
-#if !defined(WUFFS_VIEWER_MP4_AUDIO) && !defined(WUFFS_VIEWER_MKV_AUDIO)
-  (void)play;
-#endif
   return L"Opus";
 }
 #endif
@@ -2718,10 +2639,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.4-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.5-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.4-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.5-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -3468,18 +3389,7 @@ static bool media_open(struct playback* play, const wchar_t* path) {
   audio_output_prepare_scan(&play->extent_history, play->uncapped ? NULL : play->path, 0);
 #endif
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-  play->flac_container = false;
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-  play->mp3_container = false;
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-  play->ogg_container = false;
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-  play->adts_container = false;
-#endif
+  play->solo = NULL;
   play->fractional_cadence = 0;
   play->video_timing = (struct vp9_video_timing){0};
   play->missing_video = false;
@@ -5946,7 +5856,12 @@ static void open_dialog(struct playback* play) {
   dialog.lStructSize = sizeof dialog;
   dialog.hwndOwner = play->window;
   dialog.lpstrFilter =
-#if defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_FLAC_AUDIO)
+#if defined(WUFFS_VIEWER_CLASSIC)
+      L"Video and audio files\0"
+      L"*.webm;*.mkv;*.mka;*.mp4;*.m4a;*.mov;*.3gp;*.3g2;*.avi;*.mpg;*.mpeg;*.vob;"
+      L"*.ts;*.m2ts;*.mts;*.asf;*.wmv;*.wma;*.flv;*.bik;*.rm;*.rmvb;*.wav;*.wave;*.au;*.snd;*.ac3;*.eac3;*.ec3;"
+      L"*.flac;*.ape;*.amr;*.awb;*.mp2;*.mp3;*.ogg;*.oga;*.aac;*.loas;*.latm\0"
+#elif defined(WUFFS_VIEWER_MP4_AUDIO) && defined(WUFFS_VIEWER_FLAC_AUDIO)
       L"Media (*.webm, *.mkv, *.mka, *.mp4, *.m4a, *.mov, *.flac, *.mp3, *.ogg, *.oga, *.aac, *.loas, *.latm)\0"
       L"*.webm;*.mkv;*.mka;*.mp4;*.m4a;*.mov;*.flac;*.mp3;*.ogg;*.oga;*.aac;*.loas;*.latm\0"
 #elif defined(WUFFS_VIEWER_MP4_AUDIO)

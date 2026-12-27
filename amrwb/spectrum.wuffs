@@ -1,0 +1,174 @@
+// Split vector quantization, TS 26.190 section 5.2.5. Level one
+// partitions the spectrum at index 9. Level two has three or
+// five independently selected subvectors.
+pri func decoder.vector!(start: base.u64, width: base.u64, data: base.u64, bits: base.u64) {
+    var i : base.u64
+    var k : base.u64
+    var p : base.u64
+    k = this.take!(n: args.bits)
+    p = args.data ~mod+ (k ~mod* args.width)
+    while i < args.width {
+        this.isf[(args.start ~mod+ i) & 15] ~mod+= this.word(i: p ~mod+ i)
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.spectrum!() {
+    var i : base.u64
+    var low : base.u64
+    var x : base.u64
+    var d : base.u64
+    var variation : base.u64
+    while i < 16 {
+        this.isf[i] = 0
+        i ~mod+= 1
+    }
+    this.vector!(start: 0, width: 9, data: STAGE_A, bits: 8)
+    this.vector!(start: 9, width: 7, data: STAGE_B, bits: 8)
+    if this.mode == 0 {
+        this.vector!(start: 0, width: 5, data: R0, bits: 7)
+        this.vector!(start: 5, width: 4, data: R1, bits: 7)
+        this.vector!(start: 9, width: 7, data: R2, bits: 6)
+    } else {
+        this.vector!(start: 0, width: 3, data: F0, bits: 6)
+        this.vector!(start: 3, width: 3, data: F1, bits: 7)
+        this.vector!(start: 6, width: 3, data: F2, bits: 7)
+        this.vector!(start: 9, width: 3, data: F3, bits: 5)
+        this.vector!(start: 12, width: 4, data: F4, bits: 5)
+    }
+    i = 0
+    low = 128
+    while i < 16 {
+        x = (this.isf[i] ~mod+ this.word(i: MEAN ~mod+ i)) ~mod+ this.mul15(a: this.residual[i], b: 10923)
+        this.residual[i] = this.isf[i]
+        if i < 15 {
+            if (x < low) or ((x >> 63) <> 0) {
+                x = low
+            }
+            low = x ~mod+ 128
+            d = x ~mod- this.old_isf[i]
+            variation = this.clip32(v: variation ~mod+ ((d ~mod* d) ~mod* 2))
+            this.isp[i] = this.cosine(v: x)
+        } else {
+            this.isp[i] = this.cosine(v: x ~mod* 2)
+        }
+        this.isf[i] = x
+        if this.first {
+            this.old_isp[i] = this.isp[i]
+        }
+        i ~mod+= 1
+    }
+    this.first = false
+    x = this.mul15(a: this.clip32(v: variation ~mod<< 8) >> 16, b: 26214)
+    this.stability = 0
+    if x < 20480 {
+        this.stability = this.clip16(v: (20480 ~mod- x) ~mod* 2)
+    }
+}
+
+// Build the even and odd polynomials in a shared scratch array.
+// Each conjugate root pair contributes 1 - 2*cos(w) z^-1 + z^-2.
+// Only the first half is needed by symmetry. For order 20 use
+// two extra guard bits while multiplying.
+pri func decoder.polynomial!(order: base.u64) {
+    var poly : array[32] base.u64
+    var half : base.u64
+    var side : base.u64
+    var degree : base.u64
+    var k : base.u64
+    var j : base.u64
+    var i : base.u64
+    var x : base.u64
+    var root : base.u64
+    var scale : base.u64
+    var lead : base.u64
+    var p : base.u64
+    var q : base.u64
+    var peak : base.u64
+    var shift : base.u64
+    half = args.order >> 1
+    scale = 23
+    if args.order == 20 {
+        scale = 21
+    }
+    lead = (1 as base.u64) ~mod<< (scale & 63)
+    while side < 2 {
+        i = side ~mod* 16
+        degree = half ~mod- side
+        poly[i & 31] = lead
+        k = 1
+        while k <= degree {
+            root = this.roots[(((k ~mod- 1) ~mod* 2) ~mod+ side) & 31]
+            if k > 1 {
+                j = i ~mod+ k
+                poly[j & 31] = poly[(j ~mod- 2) & 31]
+                while j > (i ~mod+ 1) {
+                    x = this.clip32(v: this.dp(a: poly[(j ~mod- 1) & 31], b: root) ~mod* 2)
+                    poly[j & 31] = this.clip32(v: this.clip32(v: poly[j & 31] ~mod- x) ~mod+ poly[(j ~mod- 2) & 31])
+                    j ~mod-= 1
+                }
+            }
+            poly[(i ~mod+ 1) & 31] ~mod-= this.shift(v: lead ~mod* root, n: 14)
+            k ~mod+= 1
+        }
+        if args.order == 20 {
+            j = 0
+            while j <= degree {
+                poly[(i ~mod+ j) & 31] = this.clip32(v: poly[(i ~mod+ j) & 31] ~mod* 4)
+                j ~mod+= 1
+            }
+        }
+        side ~mod+= 1
+    }
+    root = this.roots[(args.order ~mod- 1) & 31]
+    peak = 1
+    i = 1
+    while i <= half {
+        x = poly[i & 31]
+        p = this.clip32(v: x ~mod+ this.dp(a: x, b: root))
+        q = 0
+        if i < half {
+            x = poly[(16 ~mod+ i) & 31]
+            if i > 1 {
+                x = this.clip32(v: x ~mod- poly[(14 ~mod+ i) & 31])
+            }
+            q = this.clip32(v: x ~mod- this.dp(a: x, b: root))
+            x = this.clip32(v: p ~mod- q)
+            this.filter[(args.order ~mod- i) & 31] = x
+            peak |= this.absolute(v: x) | this.absolute(v: this.clip32(v: p ~mod+ q))
+        }
+        this.filter[i & 31] = this.clip32(v: p ~mod+ q)
+        i ~mod+= 1
+    }
+    // Comfort noise uses adaptive scaling to keep a large
+    // filter coefficient representable in signed 16 bits.
+    if this.comfort and (this.norm(v: peak) < 4) {
+        shift = 4 ~mod- this.norm(v: peak)
+    }
+    this.filter[0] = (4096 as base.u64) >> (shift & 7)
+    this.filter[args.order & 31] = this.nearest(v: root, n: 3 ~mod+ shift)
+    i = 1
+    while i < args.order {
+        this.filter[i & 31] = this.extend(v: this.nearest(v: this.filter[i & 31], n: 12 ~mod+ shift))
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.interpolate!(sf: base.u64) {
+    var i : base.u64
+    var f : base.u64
+    f = this.word(i: WINDOW ~mod+ args.sf)
+    while i < 16 {
+        this.roots[i] = this.isp[i]
+        if args.sf < 3 {
+            this.roots[i] = this.old_isp[i] ~mod+ this.nearest(v: (this.isp[i] ~mod- this.old_isp[i]) ~mod* f, n: 15)
+        }
+        i ~mod+= 1
+    }
+    this.polynomial!(order: 16)
+    i = 0
+    while i <= 16 {
+        this.a[i] = this.filter[i]
+        i ~mod+= 1
+    }
+}

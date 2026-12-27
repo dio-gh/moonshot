@@ -1,0 +1,238 @@
+// AMR wideband. The wire order is TS 26.201 Annex B. The decoder
+// follows TS 26.190 section 6 with TS 26.173 fixed-point arithmetic.
+pub struct decoder?(
+        ready : base.bool,
+        first : base.bool,
+        comfort : base.bool,
+        stale : base.bool,
+        no_data : base.bool,
+        refreshed : base.bool,
+        dither : base.bool,
+        period : base.u64,
+        since : base.u64,
+        age : base.u64,
+        hang : base.u64,
+        noise_index : base.u64,
+        noise_rng : base.u64,
+        dither_rng : base.u64,
+        noise_history : array[128] base.u64,
+        log_history : array[8] base.u64,
+        previous : array[16] base.u64,
+        target : array[16] base.u64,
+        prev_level : base.u64,
+        next_level : base.u64,
+        missing : base.u64,
+        bits : array[512] base.u64,
+        mode : base.u64,
+        position : base.u64,
+        quiet : base.bool,
+        old_isf : array[16] base.u64,
+        old_isp : array[16] base.u64,
+        residual : array[16] base.u64,
+        isf : array[32] base.u64,
+        isp : array[32] base.u64,
+        roots : array[32] base.u64,
+        filter : array[32] base.u64,
+        a : array[32] base.u64,
+        stability : base.u64,
+        energy : array[4] base.u64,
+        sharp : base.u64,
+        lag : base.u64,
+        start : base.u64,
+        pitch : base.u64,
+        fixed : base.u64,
+        weight : base.u64,
+        memory : array[4] base.u64,
+        exponent : base.u64,
+        excitation : array[512] base.u64,
+        adaptive : array[128] base.u64,
+        pulse : array[64] base.u64,
+        signal : array[64] base.u64,
+        voiced : base.u64,
+        mix : base.u64,
+        last : base.u64,
+        hist : array[8] base.u64,
+        phase : base.u64,
+        low : array[128] base.u64,
+        high : array[128] base.u64,
+        seed : base.u64,
+        deemph : base.u64,
+        hp : array[8] base.u64,
+        up : array[128] base.u64,
+        bp : array[128] base.u64,
+        lp : array[128] base.u64,
+        out : array[128] base.u64,
+        pcm : array[512] base.u64,
+)
+
+pri func decoder.take!(n: base.u64) base.u64 {
+    var i : base.u64
+    var v : base.u64
+    while i < args.n {
+        v = (v ~mod<< 1) | this.bits[this.position & 511]
+        this.position ~mod+= 1
+        i ~mod+= 1
+    }
+    return v
+}
+
+pri func decoder.prime!() {
+    var i : base.u64
+    this.seed = 21845
+    this.init_noise!()
+    this.deemph = 0
+    this.restart_speech!()
+    while i < 32 {
+        this.low[i] = 0
+        this.high[i] = 0
+        this.up[i] = 0
+        this.bp[i] = 0
+        this.lp[i] = 0
+        if i < 16 {
+            this.old_isf[i] = this.word(i: INITIAL ~mod+ i)
+            this.old_isp[i] = this.word(i: INITIAL_PAIR ~mod+ i)
+        }
+        if i < 8 {
+            this.hp[i] = 0
+        }
+        if i < 4 {
+            this.energy[i] = (0 as base.u64) ~mod- 14336
+        }
+        i ~mod+= 1
+    }
+}
+
+// Number of octets including the frame header, or zero for a reserved type.
+pub func decoder.stored_length(tag: base.u8) base.u32 {
+    var m : base.u64
+    m = ((args.tag as base.u64) >> 3) & 15
+    if m <= 8 {
+        return ((((MODE[m & 15] & 65535) ~mod+ 15) >> 3) & 63) as base.u32
+    }
+    if m == 9 {
+        return 6
+    }
+    if m >= 14 {
+        return 1
+    }
+    return 0
+}
+
+// Consume one RFC 4867 stored frame and write 320 little-endian S16
+// samples at 16 kHz. Return the sample count, or zero for invalid input.
+pub func decoder.stored!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var j : base.u64
+    var m : base.u64
+    var n : base.u64
+    var v : base.u64
+    var bit : base.u64
+    var home : base.u64
+    var sf : base.u64
+    var corr : base.u64
+    var pos : base.u64
+    var first_energy : base.u64
+    var count : base.u32
+    var buffer : slice base.u8
+    if (args.src.length() == 0) or (args.dst.length() < 640) {
+        return 0
+    }
+    if args.src.length() <> (this.stored_length(tag: args.src[0]) as base.u64) {
+        return 0
+    }
+    m = ((args.src[0] as base.u64) >> 3) & 15
+    if (m > 8) or ((args.src[0] & 4) == 0) {
+        count = this.inactive!(kind: m, src: args.src, dst: args.dst)
+        return count
+    }
+    this.mode = m
+    this.missing = 0
+    m = MODE[this.mode & 15]
+    n = m & 65535
+    j = (m >> 16) & 65535
+    while i < n {
+        v = WIRE[(j / 6) & 511] >> (((j % 6) ~mod* 10) & 63)
+        pos = ((v & 511) >> 3) ~mod+ 1
+        if pos >= args.src.length() {
+            return 0
+        }
+        bit = ((args.src[pos] as base.u64) >> ((v ^ 7) & 7)) & 1
+        this.bits[i & 511] = bit
+        if home == i {
+            // The high-band gain is excluded from mode 8 homing.
+            if bit == ((v >> 9) & 1) {
+                home ~mod+= 1
+            } else if this.mode == 8 {
+                if ((i ~mod- 152) < 4) or ((i ~mod- 258) < 4) or ((i ~mod- 367) < 4) or ((i ~mod- 473) < 4) {
+                    home ~mod+= 1
+                }
+            }
+        }
+        j ~mod+= 1
+        i ~mod+= 1
+    }
+    buffer = args.dst
+    if not this.ready {
+        if home >= (m >> 32) {
+            i = 0
+            while (i < 320) and (buffer.length() >= 2) {
+                buffer[.. 2].poke_u16le!(a: 8)
+                buffer = buffer[2 ..]
+                i ~mod+= 1
+            }
+            return 320
+        }
+        this.prime!()
+    }
+    this.ready = home <> n
+    this.comfort = false
+    this.stale = false
+    this.age ~mod+= 1
+    this.age = this.age.min(no_more_than: 32767)
+    this.hang = 7
+    this.since = 0
+    this.position = 1
+    this.quiet = this.bits[0] == 0
+    this.spectrum!()
+    while sf < 4 {
+        this.interpolate!(sf: sf)
+        this.adaptive_vector!(sf: sf)
+        this.pulses!()
+        this.gains!()
+        if sf == 3 {
+            // The final slide drops samples 0 to 7 of the full
+            // excitation. Include their energy before sliding.
+            first_energy = this.sum_energy(start: 56, length: 8, initial: 0)
+        }
+        this.excite!()
+        if this.mode == 8 {
+            corr = this.take!(n: 4)
+        }
+        this.synthesize!(sf: sf, corr: corr)
+        sf ~mod+= 1
+    }
+    this.remember!(initial: first_energy)
+    if this.position <> n {
+        return 0
+    }
+    i = 0
+    while i < 16 {
+        this.old_isf[i] = this.isf[i]
+        this.old_isp[i] = this.isp[i]
+        i ~mod+= 1
+    }
+    count = this.deliver!(dst: args.dst)
+    return count
+}
+
+pri func decoder.deliver!(dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var buffer : slice base.u8
+    buffer = args.dst
+    while (i < 320) and (buffer.length() >= 2) {
+        buffer[.. 2].poke_u16le!(a: (this.pcm[i & 511] & 65532) as base.u16)
+        buffer = buffer[2 ..]
+        i ~mod+= 1
+    }
+    return 320
+}

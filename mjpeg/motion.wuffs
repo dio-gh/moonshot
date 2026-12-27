@@ -1,0 +1,236 @@
+// Built in the jpeg package alongside Wuffs std/jpeg. A motion sample is
+// one JPEG picture, or two JPEG fields which share a presentation time.
+// Keep the planes in their original sample domain. In particular, a round
+// trip through BGR would clip YCbCr values outside the RGB gamut.
+
+pub status "#invalid motion JPEG field"
+pub status "#invalid motion JPEG tables"
+
+pub func motion_signature(src: roslice base.u8) base.bool {
+    if args.src.length() < 3 {
+        return false
+    }
+    return (args.src.peek_u16be() == 0xFFD8) and (args.src[2] == 0xFF)
+}
+
+// JPEG DIB for AVI places an AVI1 APP0 segment immediately after SOI.
+// The byte following the signature numbers lines starting at one. Some
+// cameras also use a zero-polarity AVI1 segment for a complete picture.
+pub func motion_polarity(src: roslice base.u8) base.u32 {
+    if args.src.length() < 11 {
+        return 0
+    }
+    if (args.src.peek_u32be() == 0xFFD8_FFE0) and
+            (args.src[4 .. 6].peek_u16be() >= 7) and (args.src[6 .. 10].peek_u32be() == 'AVI1'be) {
+        return args.src[10] as base.u32
+    }
+    return 0
+}
+
+// Called only after std/jpeg has consumed an EOI. Skip fill between fields,
+// never search an APP segment or entropy-coded data for a marker pattern.
+pub func motion_padding(src: roslice base.u8, packet_length: base.u64) base.u64 {
+    var n : base.u64
+    // Capture devices can leave arbitrary bytes in the last partial
+    // 64-bit word of an AVI chunk. A second field cannot fit there.
+    if (args.src.length() < 8) and ((args.packet_length & 7) == 0) {
+        return args.src.length()
+    }
+    while n < args.src.length() {
+        if (args.src[n] <> 0) and (args.src[n] <> 0xFF) {
+            break
+        }
+        if args.src[n ..].length() >= 2 {
+            if args.src[n ..].peek_u16be() == 0xFFD8 {
+                break
+            }
+        }
+        n ~mod+= 1
+    }
+    return n
+}
+
+// Optional table-only initialization (T.81 B.5), also accepting bare DQT
+// and DHT segments. Image-local tables override the supplied definitions.
+// AVI packets without DHT already get the std/jpeg Annex K defaults.
+pub func decoder.motion_tables?(src: base.io_reader) {
+    var tag : base.u16
+    if args.src.length() < 2 {
+        return ok
+    }
+    tag = args.src.peek_u16be()
+    if tag == 0xFFD8 {
+        args.src.skip_u32?(n: 2)
+    } else if (tag <> 0xFFDB) and (tag <> 0xFFC4) {
+        // Other container-specific initialization data is opaque.
+        return ok
+    }
+    while args.src.length() > 0 {
+        tag = args.src.read_u16be?()
+        if tag == 0xFFD9 {
+            return ok
+        }
+        this.payload_length = args.src.read_u16be_as_u32?()
+        if this.payload_length < 2 {
+            return "#invalid motion JPEG tables"
+        }
+        this.payload_length -= 2
+        if tag == 0xFFDB {
+            this.decode_dqt?(src: args.src)
+        } else if tag == 0xFFC4 {
+            this.decode_dht?(src: args.src)
+        } else if ((0xFFE0 <= tag) and (tag <= 0xFFEF)) or (tag == 0xFFFE) {
+            args.src.skip_u32?(n: this.payload_length)
+            this.payload_length = 0
+        } else {
+            return "#invalid motion JPEG tables"
+        }
+    }
+}
+
+// std/jpeg decodes into MCU-padded planes when given the maximum work
+// buffer. Stop before the normal swizzle to the destination pixel format.
+pub func decoder.motion_decode?(dst: ptr base.pixel_buffer, src: base.io_reader, blend: base.pixel_blend, workbuf: slice base.u8) {
+    if (this.call_sequence <> 0x20) or (args.workbuf.length() < this.components_workbuf_offsets[8]) {
+        return base."#bad call sequence"
+    }
+    this.do_decode_frame?(dst: args.dst, src: args.src, blend: args.blend, workbuf: args.workbuf, opts: nullptr)
+    if this.scan_count == 0 {
+        return "#bad scan count"
+    }
+    if this.sof_marker == 0xC2 {
+        this.apply_progressive_idct!(workbuf: args.workbuf)
+    }
+}
+
+pub const MOTION_420 : base.u32 = 0
+pub const MOTION_422 : base.u32 = 1
+pub const MOTION_444 : base.u32 = 2
+pub const MOTION_GBR : base.u32 = 3
+pub const MOTION_UNSUPPORTED : base.u32 = 4
+
+// Odd-height fields can each have an extra chroma line. Expand vertically
+// within each field before weaving so no sample straddles the two fields.
+pub func decoder.motion_mode(fields: base.bool) base.u32 {
+    if this.num_components == 1 {
+        if args.fields {
+            return MOTION_422
+        }
+        return MOTION_420
+    }
+    if this.num_components <> 3 {
+        return MOTION_UNSUPPORTED
+    }
+    if this.ycc_model == (base.YCC_MODEL__RGB as base.u8) {
+        return MOTION_GBR
+    }
+    if (this.components_h[0] == this.max_incl_components_h) and
+            (this.components_v[0] == this.max_incl_components_v) and
+            (this.components_h[0] == (2 * this.components_h[1])) and
+            (this.components_h[1] == this.components_h[2]) and
+            (this.components_v[1] == this.components_v[2]) {
+        if this.components_v[0] == this.components_v[1] {
+            return MOTION_422
+        }
+        if this.components_v[0] == (2 * this.components_v[1]) {
+            if args.fields {
+                return MOTION_422
+            }
+            return MOTION_420
+        }
+    }
+    // Other integral sampling factors, e.g. 4:4:0, expand to 4:4:4.
+    return MOTION_444
+}
+
+// Copy one plane, cropping partial MCUs. The destination starts at its
+// first output line and the host doubles its stride for interlaced fields.
+pub func decoder.motion_plane!(dst: slice base.u8, stride: base.u32, rows: base.u32, plane: base.u32, mode: base.u32, workbuf: roslice base.u8) base.status {
+    var c : base.u32[..= 2]
+    var sx : base.u32
+    var sy : base.u32
+    var x : base.u64
+    var y : base.u32
+    var w : base.u64[..= 0xFFFF]
+    var stride : base.u64
+    var i : base.u64
+    var j : base.u64
+    var source : roslice base.u8
+    var target : slice base.u8
+
+    if (args.plane > 2) or (args.rows > this.height) {
+        return "#invalid motion JPEG field"
+    }
+    c = args.plane
+    if args.mode == MOTION_GBR {
+        c = (c + 1) % 3
+    }
+    w = this.width as base.u64
+    stride = args.stride as base.u64
+    if (args.plane <> 0) and (args.mode <= MOTION_422) {
+        w = (w + 1) / 2
+    }
+    sx = 1
+    sy = 1
+    if c < this.num_components {
+        if (this.components_h[c] == 0) or (this.components_v[c] == 0) {
+            return "#invalid motion JPEG field"
+        }
+        sx = (this.max_incl_components_h as base.u32) / (this.components_h[c] as base.u32)
+        sy = (this.max_incl_components_v as base.u32) / (this.components_v[c] as base.u32)
+        if (args.plane <> 0) and (args.mode <= MOTION_422) {
+            sx = 1
+            if args.mode == MOTION_420 {
+                sy = 1
+            }
+        }
+    }
+    if (sx == 0) or (sy == 0) {
+        return "#invalid motion JPEG field"
+    }
+    while y < args.rows,
+            inv sy > 0,
+            inv sx > 0,
+    {
+        if w > args.dst.length() {
+            return "#invalid motion JPEG field"
+        }
+        target = args.dst[.. w]
+        if c >= this.num_components {
+            args.dst[.. w].bulk_memset!(byte_value: 128)
+        } else {
+            i = this.components_workbuf_offsets[c] + (((y / sy) as base.u64) * (this.components_workbuf_widths[c] as base.u64))
+            if i > args.workbuf.length() {
+                return base."#bad workbuf length"
+            }
+            source = args.workbuf[i ..]
+            if sx == 1 {
+                if w > source.length() {
+                    return base."#bad workbuf length"
+                }
+                target.copy_from_slice!(s: source[.. w])
+            } else {
+                x = 0
+                while x < target.length(),
+                        inv sy > 0,
+                        inv sx > 0,
+                {
+                    j = x / (sx as base.u64)
+                    if j >= source.length() {
+                        return base."#bad workbuf length"
+                    }
+                    target[x] = source[j]
+                    x ~mod+= 1
+                }
+            }
+        }
+        y ~mod+= 1
+        if y < args.rows {
+            if stride > args.dst.length() {
+                return "#invalid motion JPEG field"
+            }
+            args.dst = args.dst[stride ..]
+        }
+    }
+    return ok
+}

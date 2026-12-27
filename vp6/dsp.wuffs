@@ -1,0 +1,384 @@
+// VP6 uses the integer Chen transform described by Theora 7.9.3,
+// applied to rows first. Coefficients and motion vectors here are
+// two's-complement values in natural block order. The VP6 extension
+// for large coefficients keeps the inputs to each 1-D pass at 16 bits
+// and the operations within the pass at 32 bits.
+pri struct dsp?(
+        coeff : array[64] base.u32,
+        filter : base.u32,
+        variance : base.u32,
+        distance : base.u32,
+        taps : base.u32,
+        quant : base.u32,
+        loop : base.bool,
+        // 8x8 source block plus two pixels on every side. The two
+        // filtering stages use pitch 16 to keep the indices simple.
+        patch : array[256] base.u8,
+        horizontal : array[256] base.u8,
+)
+
+pri func dsp.narrow(x: base.u32) base.u32 {
+    return ((args.x & 65535) ^ 32768) ~mod- 32768
+}
+
+// Keep the signed high half of the 16-bit by Q16 product. Cosine
+// constants are round(65536 * cos(k * pi / 16)), k = 1 through 7.
+pri func dsp.times(x: base.u32, c: base.u32) base.u32 {
+    return this.narrow(x: (args.x ~mod* args.c) >> 16)
+}
+
+pri func dsp.inverse!(base_index: base.u32[..= 56], step: base.u32[..= 8]) {
+    var u : array[8] base.u32
+    var p : base.u32
+    var q : base.u32
+    var r : base.u32
+    var s : base.u32
+    var j : base.u32
+    var k : base.u32
+    var l : base.u32
+    var m : base.u32
+    var a : base.u32
+    var b : base.u32
+    var even : array[4] base.u32
+    var odd : array[4] base.u32
+    var i : base.u32
+
+    while i < 8 {
+        u[i] = this.narrow(x: this.coeff[(args.base_index + (i * args.step)) & 63])
+        i += 1
+    }
+
+    p = this.times(x: u[0] ~mod+ u[4], c: 46341)
+    q = this.times(x: u[0] ~mod- u[4], c: 46341)
+    r = this.times(x: u[2], c: 25080) ~mod- this.times(x: u[6], c: 60547)
+    s = this.times(x: u[2], c: 60547) ~mod+ this.times(x: u[6], c: 25080)
+    even[0] = p ~mod+ s
+    even[1] = q ~mod+ r
+    even[2] = q ~mod- r
+    even[3] = p ~mod- s
+
+    j = this.times(x: u[1], c: 12785) ~mod- this.times(x: u[7], c: 64277)
+    k = this.times(x: u[5], c: 54491) ~mod- this.times(x: u[3], c: 36410)
+    l = this.times(x: u[5], c: 36410) ~mod+ this.times(x: u[3], c: 54491)
+    m = this.times(x: u[1], c: 64277) ~mod+ this.times(x: u[7], c: 12785)
+    a = this.times(x: m ~mod- l, c: 46341)
+    b = this.times(x: j ~mod- k, c: 46341)
+    odd[0] = m ~mod+ l
+    odd[1] = a ~mod+ b
+    odd[2] = a ~mod- b
+    odd[3] = j ~mod+ k
+
+    i = 0
+    while i < 4 {
+        this.coeff[(args.base_index + (i * args.step)) & 63] = even[i] ~mod+ odd[i]
+        this.coeff[(args.base_index + ((7 - i) * args.step)) & 63] = even[i] ~mod- odd[i]
+        i += 1
+    }
+}
+
+pri func dsp.clip(x: base.u32) base.u8 {
+    if args.x >= 0x8000_0000 {
+        return 0
+    }
+    return args.x.min(no_more_than: 255) as base.u8
+}
+
+pri func dsp.reconstruct!(dst: slice base.u8, stride: base.u32, inter: base.bool) {
+    var i : base.u32
+    var j : base.u32
+    var off : base.u64
+    var v : base.u32
+    var predictor : base.u32
+    var row : slice base.u8
+
+    while i < 8 {
+        this.inverse!(base_index: i * 8, step: 1)
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        this.inverse!(base_index: i, step: 8)
+        i += 1
+    }
+    i = 0
+    predictor = 128
+    while i < 8 {
+        off = (i as base.u64) * (args.stride as base.u64)
+        if off > args.dst.length() {
+            break
+        }
+        row = args.dst[off ..]
+        if row.length() < 8 {
+            break
+        }
+        j = 0
+        while j < 8,
+                inv row.length() >= 8,
+                inv i < 8,
+        {
+            if args.inter {
+                predictor = row[j] as base.u32
+            }
+            v = this.coeff[(i * 8) + j]
+            v = (((v ~mod+ 8) ^ 0x8000_0000) >> 4) ~mod- 0x0800_0000
+            row[j] = this.clip(x: predictor ~mod+ v)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func dsp.abs(x: base.u32) base.u32 {
+    if args.x >= 0x8000_0000 {
+        return 0 ~mod- args.x
+    }
+    return args.x
+}
+
+pri func dsp.whole(v: base.u32, shift: base.u32[..= 3]) base.u32 {
+    if args.v >= 0x8000_0000 {
+        return 0 ~mod- ((0 ~mod- args.v) >> args.shift)
+    }
+    return args.v >> args.shift
+}
+
+pri func dsp.edge(x: base.u32, n: base.u32) base.u32 {
+    if args.x >= 0x8000_0000 {
+        return 0
+    }
+    return args.x.min(no_more_than: args.n ~sat- 1)
+}
+
+// Extend the reference by replicating its edges. The starting coordinate
+// here is the integer part of the displacement rounded towards zero.
+pri func dsp.fetch!(src: roslice base.u8, width: base.u32, height: base.u32, x: base.u32, y: base.u32) base.bool {
+    var i : base.u32
+    var j : base.u32
+    var off : base.u64
+    var k : base.u64
+    var y : base.u32
+    var column : array[12] base.u32
+    while j < 12 {
+        column[j] = this.edge(x: (args.x ~mod+ j) ~mod- 2, n: args.width)
+        j += 1
+    }
+    while i < 12 {
+        y = this.edge(x: (args.y ~mod+ i) ~mod- 2, n: args.height)
+        off = (y as base.u64) * (args.width as base.u64)
+        j = 0
+        while j < 12,
+                inv i < 12,
+        {
+            k = off ~mod+ (column[j] as base.u64)
+            if k >= args.src.length() {
+                return false
+            }
+            this.patch[(16 * i) + j] = args.src[k]
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+// Filter the internal 8x8 boundary of the translated reference before
+// subpixel interpolation. The edge response follows Theora 7.10.
+pri func dsp.smooth!(origin: base.u32, step: base.u32[..= 16], advance: base.u32[..= 16]) {
+    var i : base.u32
+    var k : base.u32
+    var limit : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var r : base.u32
+    var m : base.u32
+    limit = VP6_LIMITS[this.quant & 63] as base.u32
+    if (args.origin & 7) <> 0 {
+        k = (8 - (args.origin & 7)) * args.step
+        while i < 12 {
+            a = this.patch[k & 255] as base.u32
+            b = this.patch[(k ~mod+ args.step) & 255] as base.u32
+            c = this.patch[(k ~mod+ (2 * args.step)) & 255] as base.u32
+            d = this.patch[(k ~mod+ (3 * args.step)) & 255] as base.u32
+            r = ((a + 4) ~mod- d) ~mod+ (3 ~mod* (c ~mod- b))
+            r = ((r ^ 0x8000_0000) >> 3) ~mod- 0x1000_0000
+            m = this.abs(x: r)
+            m = m.min(no_more_than: (2 ~mod* limit) ~sat- m)
+            if r >= 0x8000_0000 {
+                m = 0 ~mod- m
+            }
+            this.patch[(k ~mod+ args.step) & 255] = this.clip(x: b ~mod+ m)
+            this.patch[(k ~mod+ (2 * args.step)) & 255] = this.clip(x: c ~mod- m)
+            k ~mod+= args.advance
+            i += 1
+        }
+    }
+}
+
+pri func dsp.sharp(dx: base.u32, dy: base.u32) base.bool {
+    var limit : base.u32
+    var i : base.u32
+    var v : base.u32
+    var sum : base.u32
+    var squares : base.u32
+    var threshold : base.u32
+    if this.filter <> 2 {
+        return this.filter == 1
+    }
+    limit = (2 as base.u32) << (this.distance & 7)
+    if (this.abs(x: args.dx) > limit) or (this.abs(x: args.dy) > limit) {
+        return false
+    }
+    // Sample one 4x4 grid in the reference block. Use the variance
+    // numerator directly to avoid dividing by 256.
+    while i < 16 {
+        v = this.patch[34 + ((i >> 2) * 32) + ((i & 3) * 2)] as base.u32
+        sum ~mod+= v
+        squares ~mod+= v ~mod* v
+        i += 1
+    }
+    threshold = (this.variance & 31) << 8
+    if this.taps == 16 {
+        threshold <<= 5
+    }
+    return ((squares ~mod* 16) ~mod- (sum ~mod* sum)) >= threshold
+}
+
+// Phase is always expressed in eighths of a pixel. Four-tap prediction
+// is restricted to the three non-integer luma phases.
+pri func dsp.sample(a: base.u8, b: base.u8, c: base.u8, d: base.u8, phase: base.u32[..= 7], sharp: base.bool) base.u8 {
+    var n : base.u32
+    var z : base.u32
+    if args.phase == 0 {
+        return args.b
+    }
+    if args.sharp and (args.phase >= 2) {
+        n = (12 * this.taps.min(no_more_than: 16)) + (4 * ((args.phase >> 1) - 1))
+        if n <= 200 {
+            z = 64 + ((args.b as base.u32) * (VP6_WEIGHTS[n + 1] as base.u32)) +
+                    ((args.c as base.u32) * (VP6_WEIGHTS[n + 2] as base.u32))
+            z ~mod-= (args.a as base.u32) * (VP6_WEIGHTS[n] as base.u32)
+            z ~mod-= (args.d as base.u32) * (VP6_WEIGHTS[n + 3] as base.u32)
+            if z >= 0x8000_0000 {
+                return 0
+            }
+            z >>= 7
+            return z.min(no_more_than: 255) as base.u8
+        }
+    }
+    z = ((8 - args.phase) * (args.b as base.u32)) + (args.phase * (args.c as base.u32))
+    z = (z + 4) >> 3
+    return z.min(no_more_than: 255) as base.u8
+}
+
+pri func dsp.predict!(dst: slice base.u8, src: roslice base.u8, width: base.u32, height: base.u32, x: base.u32, y: base.u32, dx: base.u32, dy: base.u32, chroma: base.bool) {
+    var shift : base.u32[..= 3]
+    var x : base.u32
+    var y : base.u32
+    var fx : base.u32[..= 7]
+    var fy : base.u32[..= 7]
+    var left : base.u32
+    var top : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var off : base.u64
+    var valid : base.bool
+    var sharp : base.bool
+    var row : slice base.u8
+    shift = 2
+    if args.chroma {
+        shift = 3
+    }
+    x = args.x ~mod+ this.whole(v: args.dx, shift: shift)
+    y = args.y ~mod+ this.whole(v: args.dy, shift: shift)
+    fx = (args.dx ~mod<< (3 - shift)) & 7
+    fy = (args.dy ~mod<< (3 - shift)) & 7
+    left = 2
+    top = 2
+    if (fx <> 0) and (args.dx >= 0x8000_0000) {
+        left = 1
+    }
+    if (fy <> 0) and (args.dy >= 0x8000_0000) {
+        top = 1
+    }
+    valid = this.fetch!(src: args.src, width: args.width, height: args.height, x: x, y: y)
+    if valid {
+        if this.loop {
+            this.smooth!(origin: x, step: 1, advance: 16)
+            this.smooth!(origin: y, step: 16, advance: 1)
+        }
+        if not args.chroma {
+            sharp = this.sharp(dx: args.dx, dy: args.dy)
+        }
+        while i < 12 {
+            j = 0
+            while j < 8,
+                    inv i < 12,
+            {
+                k = ((16 * i) + j) ~mod+ left
+                this.horizontal[(i * 16) + j] = this.sample(a: this.patch[(k ~mod- 1) & 255],
+                        b: this.patch[k & 255], c: this.patch[(k ~mod+ 1) & 255],
+                        d: this.patch[(k ~mod+ 2) & 255], phase: fx, sharp: sharp)
+                j += 1
+            }
+            i += 1
+        }
+        i = 0
+        while i < 8 {
+            off = (i as base.u64) * (args.width as base.u64)
+            if off > args.dst.length() {
+                break
+            }
+            row = args.dst[off ..]
+            if row.length() < 8 {
+                break
+            }
+            j = 0
+            while j < 8,
+                    inv i < 8,
+                    inv row.length() >= 8,
+            {
+                k = ((i ~mod+ top) ~mod* 16) ~mod+ j
+                row[j] = this.sample(a: this.horizontal[(k ~mod- 16) & 255],
+                        b: this.horizontal[k & 255], c: this.horizontal[(k ~mod+ 16) & 255],
+                        d: this.horizontal[(k ~mod+ 32) & 255], phase: fy, sharp: sharp)
+                j += 1
+            }
+            i += 1
+        }
+    }
+}
+
+// Measured from artificial VP6F moving blocks at each quarter-pixel
+// phase. Input and output samples give integer coefficients in Q7.
+// The outer taps are negative. The last row is used before version 8.
+pri const VP6_WEIGHTS : roarray[204] base.u8 = [
+        4, 109, 24, 1, 4, 68, 68, 4, 1, 24, 109, 4,
+        5, 110, 25, 2, 5, 69, 69, 5, 2, 25, 110, 5,
+        6, 110, 26, 2, 6, 70, 70, 6, 2, 26, 110, 6,
+        7, 110, 27, 2, 6, 70, 70, 6, 2, 27, 110, 7,
+        8, 111, 28, 3, 7, 71, 71, 7, 3, 28, 111, 8,
+        9, 111, 29, 3, 8, 72, 72, 8, 3, 29, 111, 9,
+        10, 111, 30, 3, 9, 73, 73, 9, 3, 30, 111, 10,
+        11, 112, 31, 4, 10, 74, 74, 10, 4, 31, 112, 11,
+        12, 112, 32, 4, 10, 74, 74, 10, 4, 32, 112, 12,
+        13, 112, 33, 4, 11, 75, 75, 11, 4, 33, 112, 13,
+        14, 113, 34, 5, 12, 76, 76, 12, 5, 34, 112, 13,
+        14, 113, 34, 5, 13, 77, 77, 13, 5, 34, 113, 14,
+        15, 113, 35, 5, 14, 78, 78, 14, 5, 35, 113, 15,
+        16, 113, 36, 5, 14, 78, 78, 14, 5, 36, 113, 16,
+        17, 114, 37, 6, 15, 79, 79, 15, 6, 37, 114, 17,
+        18, 114, 38, 6, 16, 80, 80, 16, 6, 38, 114, 18,
+        7, 106, 34, 5, 8, 72, 72, 8, 5, 34, 106, 7,
+]
+
+// Each quantizer was probed with the same set of translated edges.
+// The limit is the peak of the triangular edge response.
+pri const VP6_LIMITS : roarray[64] base.u8 = [
+        14, 14, 13, 13, 12, 12, 10, 10, 10, 10, 8, 8, 8, 8, 8, 8,
+        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+        8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6,
+        5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 2,
+]

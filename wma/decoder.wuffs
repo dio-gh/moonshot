@@ -1,0 +1,365 @@
+// Windows Media Audio Standard v1 and v2, WAVE tags 0x0160 and 0x0161. The high-rate
+// modes use differential log-scale bands and run/level spectra. Two
+// low-rate profiles use noise substitution and one also uses LSPs.
+// Each superframe may begin by finishing one frame from its predecessor.
+// All offsets and lengths in the bit reader count bits, MSB first.
+pub status "#unsupported WMA Standard configuration"
+pub status "#invalid WMA packet"
+pub status "#invalid WMA transform block"
+pub status "#invalid WMA scale factors"
+pub status "#invalid WMA spectral data"
+pub status "#WMA synthesis out of range"
+pub status "#short WMA PCM buffer"
+
+pub struct decoder?(
+    util : base.utility,
+    channels : base.u32[..= 2],
+    band_base : base.u32,
+    align : base.u32[..= 65535],
+    offset_bits : base.u32[..= 24],
+    saved : base.u32[..= 65535],
+    start_bit : base.u32,
+    restart_pending : base.bool,
+    pos : base.u32,
+    limit : base.u32,
+    previous : base.u32,
+    current : base.u32,
+    following : base.u32,
+    priming : base.u32,
+    produced : base.u32,
+    synthesizing : base.bool,
+    configured : base.bool,
+    finished : base.bool,
+    last_size : array[2] base.u32,
+    last_max : array[2] base.u32,
+    fraction : base.u32,
+    frame_size : base.u32[..= 2048],
+    base_size : base.u32[..= 2],
+    size_bits : base.u32[..= 3],
+    run_bits : base.u32[..= 11],
+    version_one : base.bool,
+    noise_bands : base.u32[..= 4],
+    noise_seed : base.u32,
+    noise_pos : base.u32,
+    noise_gain : array[8] base.u32,
+    coded_count : array[2] base.u32,
+) + (
+    reservoir : array[131072] base.u8,
+    exponents : array[4096] base.u32,
+    levels : array[4096] base.u64,
+    raw : array[2048] base.u32,
+    envelope : array[4096] base.u64,
+    overlap : array[8192] base.u64,
+    real : array[4096] base.u64,
+    imag : array[4096] base.u64,
+)
+
+// Fixed-size V1 blocks include a five-bit starting scale and leave
+// the lowest three bins uncoded. Stereo spectra end at byte boundaries.
+pub func decoder.configure_v1!(rate: base.u32, channels: base.u32, average_bytes: base.u32,
+        block_align: base.u32, extra: roslice base.u8) base.status {
+    if this.configured or (args.extra.length() < 4) or (args.channels < 1) or
+            (args.channels > 2) or (args.block_align == 0) or (args.block_align > 65535) or
+            (args.average_bytes < 8000) or (args.average_bytes > 128000) {
+        return "#unsupported WMA Standard configuration"
+    }
+    if (args.extra[2] <> 1) or (args.extra[3] <> 0) {
+        return "#unsupported WMA Standard configuration"
+    }
+    this.frame_size = 2048
+    this.run_bits = 11
+    if args.rate == 44100 {
+        this.band_base = 448
+    } else if args.rate == 48000 {
+        if (args.channels == 2) and (args.average_bytes < 8700) {
+            return "#unsupported WMA Standard configuration"
+        }
+        this.band_base = 480
+        this.noise_bands = 1
+    } else if args.rate == 32000 {
+        this.band_base = 480
+        this.noise_bands = 1
+        this.frame_size = 1024
+        this.base_size = 1
+        this.previous = 1
+        this.current = 1
+        this.following = 1
+        this.run_bits = 10
+    } else {
+        return "#unsupported WMA Standard configuration"
+    }
+    this.version_one = true
+    this.noise_seed = 1
+    this.channels = args.channels
+    this.align = args.block_align
+    this.priming = 2
+    this.configured = true
+    return ok
+}
+
+pub func decoder.configure!(rate: base.u32, channels: base.u32, average_bytes: base.u32,
+        block_align: base.u32, extra: roslice base.u8) base.status {
+    var flags : base.u32
+    var expected : base.u32
+    var divisor : base.u32
+
+    if this.configured or (args.extra.length() < 6) or
+            (args.channels < 1) or (args.channels > 2) or
+            (args.block_align == 0) or (args.block_align > 65535) or
+            (args.average_bytes > 128000) {
+        return "#unsupported WMA Standard configuration"
+    }
+    flags = (args.extra[4] as base.u32) | ((args.extra[5] as base.u32) << 8)
+    this.frame_size = 2048
+    this.size_bits = 3
+    this.run_bits = 11
+    // At lower rates the coder switches spectral alphabets and can use
+    // noise substitution. These thresholds are in bytes per second.
+    if (args.rate == 44100) or (args.rate == 48000) {
+        if (flags <> 1) and (flags <> 15) {
+            return "#unsupported WMA Standard configuration"
+        }
+        if args.rate == 44100 {
+            if (args.average_bytes < 6395) or ((args.channels == 2) and (args.average_bytes < 7994)) {
+                return "#unsupported WMA Standard configuration"
+            }
+        } else {
+            if (args.average_bytes < 6961) or ((args.channels == 2) and (args.average_bytes < 8700)) {
+                return "#unsupported WMA Standard configuration"
+            }
+            this.band_base = 160
+        }
+    } else if (args.rate == 32000) and (args.average_bytes == 4000) and
+            (args.channels == 2) and ((flags == 1) or (flags == 23)) {
+        this.band_base = 320
+        this.noise_bands = 2
+        this.size_bits = 2
+    } else if (args.rate == 16000) and (args.average_bytes == 2000) and
+            (args.channels == 1) and ((flags == 0) or (flags == 46)) {
+        this.frame_size = 512
+        this.base_size = 2
+        this.noise_bands = 4
+        this.size_bits = 2
+        this.run_bits = 9
+        this.previous = 2
+        this.current = 2
+        this.following = 2
+    } else {
+        return "#unsupported WMA Standard configuration"
+    }
+    this.noise_seed = 1
+    this.channels = args.channels
+    this.align = args.block_align
+    if (flags & 2) <> 0 {
+        // The size of the bit offset follows the packet's average payload
+        // per channel, in bytes per frame, plus five bits.
+        divisor = args.rate ~mod* args.channels
+        expected = ((args.average_bytes * this.frame_size) ~sat+ (divisor >> 1)) / divisor.max(no_less_than: 1)
+        this.offset_bits = 5
+        while (expected >= 2) and (this.offset_bits < 24) {
+            expected >>= 1
+            this.offset_bits += 1
+        }
+    }
+    this.priming = 2
+    this.configured = true
+    return ok
+}
+
+pub func decoder.sample_count() base.u32 {
+    return this.produced
+}
+
+pub func decoder.priming_samples() base.u32 {
+    return this.priming ~mod* this.frame_size
+}
+
+// The reader may look ahead at most 24 bits. Check the actual number
+// consumed at each block boundary, including silent blocks.
+pri func decoder.peek(src: roslice base.u8) base.u32 {
+    var at : base.u64
+    var word : base.u32
+    var rest : roslice base.u8
+
+    at = (this.pos >> 3) as base.u64
+    if at >= args.src.length() {
+        return 0
+    }
+    rest = args.src[at ..]
+    if rest.length() >= 4 {
+        word = rest.peek_u32be()
+    } else if rest.length() >= 3 {
+        word = ((rest.peek_u16be() as base.u32) << 16) | ((rest[2] as base.u32) << 8)
+    } else if rest.length() >= 2 {
+        word = (rest.peek_u16be() as base.u32) << 16
+    } else if rest.length() >= 1 {
+        word = (rest[0] as base.u32) << 24
+    }
+    return (word ~mod<< (this.pos & 7)) >> 8
+}
+
+pri func decoder.take!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var value : base.u32
+
+    value = this.peek(src: args.src) >> (24 - args.n)
+    this.pos ~sat+= args.n
+    return value
+}
+
+pri func decoder.event!(src: roslice base.u8, bank: base.u32[..= 5]) base.u32 {
+    var bits : base.u32
+    var value : base.u32
+    var n : base.u32
+
+    bits = this.peek(src: args.src)
+    value = EVENTS[(args.bank << 8) | ((bits >> 16) & 255)]
+    n = 8
+    while (value < 7913) and (n < 22) {
+        value = EVENTS[value + ((bits >> (23 - n)) & 1)]
+        n += 1
+    }
+    this.pos ~sat+= (value >> 24) & 127
+    return value & 0x7F_FFFF
+}
+
+// Store one band's exponent at each frequency bin of the most recent
+// update. Reuse across block-size changes by mapping the bin coordinates.
+pri func decoder.scales!(src: roslice base.u8, channel: base.u32[..= 1]) base.status {
+    var band : base.u32
+    var end : base.u32
+    var pos : base.u32
+    var exponent : base.u32
+    var delta : base.u32
+    var peak : base.u32
+    var base_index : base.u32
+
+    base_index = this.band_base ~mod+ (this.current ~mod* 32)
+    exponent = 1536  // Unsigned bias, cancels in the ratio to the peak.
+    while band < 25 {
+        end = BAND_ENDS[(base_index ~mod+ band) % 544] as base.u32
+        if end == 0 {
+            break
+        }
+        if this.version_one and (band == 0) {
+            delta = this.take!(src: args.src, n: 5)
+            delta ~mod+= 64
+        } else {
+            delta = this.event!(src: args.src, bank: 0)
+        }
+        exponent = (exponent ~mod+ delta) ~mod- 64
+        peak = peak.max(no_less_than: exponent)
+        while (pos < end) and (pos < 2048),
+                inv band < 25, {
+            this.exponents[(args.channel << 11) + pos] = exponent
+            pos += 1
+        }
+        band += 1
+    }
+    // A longer block can reuse one extra bin of the last band.
+    while pos < 2048 {
+        this.exponents[(args.channel << 11) + pos] = exponent
+        pos += 1
+    }
+    this.last_size[args.channel] = this.current
+    this.last_max[args.channel] = peak
+    if this.pos > this.limit {
+        return "#invalid WMA scale factors"
+    }
+    return ok
+}
+
+pri func decoder.spectrum!(src: roslice base.u8, channel: base.u32[..= 1],
+        side: base.bool, gain: base.u32[..= 160]) base.status {
+    var bank : base.u32[..= 5]
+    var width : base.u32[..= 13]
+    var pos : base.u32
+    var end : base.u32
+    var code : base.u32
+    var run : base.u32
+    var level : base.u32
+    var sign : base.u32
+    var idx : base.u32
+    var atten : base.u32
+    var magnitude : base.u64
+    var prev : base.u32
+    var status : base.status
+
+    if this.last_max[args.channel] == 0 {
+        return "#invalid WMA scale factors"
+    }
+    prev = this.last_size[args.channel] & 7
+    bank = 1
+    if args.side {
+        bank = 2
+    }
+    width = 13
+    if args.gain >= 45 {
+        width = 9
+    } else if args.gain >= 40 {
+        width = 10
+    } else if args.gain >= 32 {
+        width = 11
+    } else if args.gain >= 15 {
+        width = 12
+    }
+    end = (1864 as base.u32) >> (this.current & 7)
+    if this.noise_bands <> 0 {
+        if this.noise_bands == 2 {
+            bank = 3
+            if args.side {
+                bank = 4
+            }
+        }
+        end = this.coded_count[args.channel]
+        if this.synthesizing {
+            while (pos < end) and (pos < 2048) {
+                this.raw[pos] = 0
+                pos += 1
+            }
+            pos = 0
+        }
+    } else if this.version_one {
+        pos = 3
+    }
+    while (pos < end) and (pos < 2048) {
+        code = this.event!(src: args.src, bank: bank)
+        if code == 0x7F_FFFE {
+            break
+        }
+        if code == 0x7F_FFFF {
+            level = this.take!(src: args.src, n: width)
+            run = this.take!(src: args.src, n: this.run_bits)
+        } else {
+            level = code & 511
+            run = code >> 9
+        }
+        sign = this.take!(src: args.src, n: 1)
+        pos ~sat+= run
+        if (pos >= end) or (pos >= 2048) {
+            return "#invalid WMA spectral data"
+        }
+        if this.synthesizing and (this.noise_bands <> 0) {
+            this.raw[pos] = level | (sign ~mod<< 31)
+        } else if this.synthesizing {
+            idx = ((pos << (this.current & 7)) >> (prev & 7)) & 2047
+            atten = this.last_max[args.channel] ~sat- this.exponents[(args.channel << 11) + idx]
+            if atten < 304 {
+                magnitude = GAIN[args.gain] ~mod* (level as base.u64)
+                magnitude = this.product(x: magnitude, y: ATTENUATION[atten])
+                if sign <> 0 {
+                    magnitude = 0 ~mod- magnitude
+                }
+                this.levels[(args.channel << 11) + pos] = magnitude
+            }
+        }
+        pos += 1
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA spectral data"
+    }
+    if this.noise_bands <> 0 {
+        status = this.low_spectrum!(channel: args.channel, gain: args.gain)
+        return status
+    }
+    return ok
+}

@@ -353,6 +353,9 @@ static enum audio_decode_result sound_packet(struct sound_run* r, struct sound_s
   int64_t hi = f + (int64_t)n;
   if (hi > m + (int64_t)r->frames) hi = m + (int64_t)r->frames;
   while (lo < hi) {
+    // A single uncompressed chunk can cover the entire track.
+    if (!pcm && r->out.keep_going && !r->out.keep_going(r->out.keep_context))
+      return AUDIO_DECODE_STOPPED;
     uint64_t p = (uint64_t)(lo - m);
     uint64_t block = p / SOUND_BLOCK;
     uint64_t block_end = (block + 1) * SOUND_BLOCK;
@@ -398,6 +401,7 @@ struct sound_decoders {
   uint8_t* mp3_bytes;
   struct sound_flac* flac;
   struct sound_adpcm* adpcm;
+  struct amr_stream* amr;
   wuffs_alac__decoder* alac;
   struct pcm_s16_alac_buffers* alac_buffers;
   size_t max_packet;  // The largest unit read, at least SOUND_MAX_PACKET_BYTES.
@@ -412,7 +416,7 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
   struct mp4_audio_track* track = r->track;
   const mp4_track_info* info = &track->info;
   const unsigned channels = r->channels;
-  const bool decoded = d->opus || d->mp3 || d->flac || d->adpcm || d->alac;
+  const bool decoded = d->opus || d->mp3 || d->flac || d->adpcm || d->alac || d->amr;
   const size_t max_packet = d->max_packet > SOUND_MAX_PACKET_BYTES ? d->max_packet
                                                                    : SOUND_MAX_PACKET_BYTES;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
@@ -516,6 +520,14 @@ static enum audio_decode_result sound_edited(mp4_index* index, size_t number,
         n = sound_flac_decode(d->flac, src->bytes, sample.size, r->detail);
         if (n == UINT32_MAX) goto done;
         pcm = d->flac->pcm;
+#ifdef WUFFS_VIEWER_CLASSIC
+      } else if (d->amr) {
+        n = amr_packet(d->amr, src->bytes, sample.size, &pcm);
+        if (!n) {
+          *r->detail = "Malformed or unsupported AMR sample.";
+          goto done;
+        }
+#endif
       } else if (d->alac) {
         n = pcm_s16_alac_packet(d->alac, d->alac_buffers, src->bytes, sample.size);
         pcm = d->alac_buffers->pcm;
@@ -820,7 +832,9 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
   const bool adpcm = pcm_s16_adpcm(sound->format);
   const bool flac = sound->format == MP4_SOUND_FLAC;
   const bool alac = sound->format == MP4_SOUND_ALAC;
-  const bool decoded = opus || mp3 || adpcm || flac || alac;  // Packets go through a decoder.
+  const bool amr = sound->format == MP4_SOUND_AMR_NB || sound->format == MP4_SOUND_AMR_WB;
+  const bool decoded = opus || mp3 || adpcm || flac || alac || amr;
+  struct amr_stream* speech = NULL;
   struct sound_adpcm adpcm_state = {0};
   wuffs_alac__decoder* alac_decoder = NULL;
   struct pcm_s16_alac_buffers alac_buffers = {0};
@@ -908,6 +922,19 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
       *detail = "MPEG audio Layer I and II are not supported.";
       goto done;
     }
+#ifdef WUFFS_VIEWER_CLASSIC
+  } else if (amr) {
+    // ISO base media audio sample entries may have placeholder
+    // values. Both 'samr' and 'sawb' use 20 ms mono frames.
+    const bool wide = sound->format == MP4_SOUND_AMR_WB;
+    channels = 1;
+    rate = wide ? 16000 : 8000;
+    speech = amr_open(sound->amr_frames_per_sample, wide);
+    if (!speech) {
+      *detail = "Could not initialize the AMR decoder.";
+      goto done;
+    }
+#endif
   } else if (adpcm) {
     channels = sound->channels;
     rate = sound->rate;
@@ -1031,7 +1058,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
   if (edited_sound(info)) {
     struct sound_decoders decoders = {.opus = stream, .mp3 = mp3_decoder, .mp3_bytes = mp3_bytes,
                                       .adpcm = adpcm ? &adpcm_state : NULL, .alac = alac_decoder,
-                                      .alac_buffers = &alac_buffers,
+                                      .alac_buffers = &alac_buffers, .amr = speech,
                                       .flac = flac ? &flac_state : NULL, .max_packet = max_packet};
     r.channels = channels;
     result = sound_edited(index, number, &r, &src, &decoders, rate, channels > 1 ? &matrix : NULL,
@@ -1049,7 +1076,9 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
     *detail = "Could not allocate MP4 audio buffers.";
     goto done;
   }
-  if (!direct && !(cursor = mp4_index_cursor(index, number))) {
+  if (!direct) cursor = decoded ? mp4_index_cursor(index, number)
+                                : mp4_index_pcm_cursor(index, number);
+  if (!direct && !cursor) {
     *detail = "Could not initialize the MP4 audio cursor.";
     goto done;
   }
@@ -1068,7 +1097,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
   int next = 0;
   bool flac_changes = false;  // A FLAC sample's header changes the format.
   while (cursor && (next = mp4_cursor_next(cursor, &sample)) > 0) {
-    if (!(samples & 1023) && keep_going && !keep_going(context)) {
+    if ((sample.chunk_unit || !(samples & 1023)) && keep_going && !keep_going(context)) {
       result = AUDIO_DECODE_STOPPED;
       goto done;
     }
@@ -1082,7 +1111,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
       *detail = "Changing composition offsets in an MP4 audio track.";
       goto done;
     }
-    if (sample.duration != 1) chunked = false;
+    if (!sample.chunk_unit && sample.duration != 1) chunked = false;
     if (sample.chunk == UINT32_MAX) chunked = false;
     if (collect && !append_sound_packet(&own, &capacity, samples, &sample)) {
       free(own);
@@ -1090,7 +1119,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
       collect = false;
     }
     total_ticks += sample.duration;
-    ++samples;
+    samples += sample.chunk_unit ? sample.duration : 1;
     if (flac_changes || sample.discard || !sample.size) continue;
     if (flac) {
       uint8_t head[16];
@@ -1122,6 +1151,15 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
         uint32_t n = sound_flac_decode(&flac_state, packet, sample.size, detail);
         if (n == UINT32_MAX) goto done;
         pcm_frames += n;
+#ifdef WUFFS_VIEWER_CLASSIC
+      } else if (amr) {
+        uint32_t n = amr_packet(speech, packet, sample.size, NULL);
+        if (!n) {
+          *detail = "Malformed or unsupported AMR sample.";
+          goto done;
+        }
+        pcm_frames += n;
+#endif
       } else if (alac) {
         pcm_frames += pcm_s16_alac_packet(alac_decoder, &alac_buffers, packet, sample.size);
       } else {
@@ -1317,7 +1355,9 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
     goto done;
   }
 
-  if (!packets && !(cursor = mp4_index_cursor(index, number))) {
+  if (!packets) cursor = decoded ? mp4_index_cursor(index, number)
+                                 : mp4_index_pcm_cursor(index, number);
+  if (!packets && !cursor) {
     *detail = "Could not initialize the MP4 audio cursor.";
     goto done;
   }
@@ -1388,7 +1428,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
         chunk_sample_size = sample.size;
         chunk_frames = 0;
       }
-      if (next) ++chunk_frames;
+      if (next) chunk_frames += sample.chunk_unit ? sample.duration : 1;
     } else if (next && !decoded) {
       uint64_t n = sample.size / frame_bytes;
       if (!drop) {
@@ -1463,6 +1503,25 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
         step = sound_packet(&r, &src, m, f, n, flac_state.pcm, 0);
         f += n;
       }
+#ifdef WUFFS_VIEWER_CLASSIC
+    } else if (next && amr) {
+      if (sample.size > speech->max_bytes ||
+          !mp4_index_read(index, sample.offset, packet, sample.size)) {
+        *detail = "Could not read the AMR sample.";
+        goto done;
+      }
+      // A seek still needs the entire predictor and postfilter history.
+      const int16_t* pcm = NULL;
+      uint32_t n = amr_packet(speech, packet, sample.size, &pcm);
+      if (!n) {
+        *detail = "Malformed or unsupported AMR sample.";
+        goto done;
+      }
+      if (!drop) {
+        step = sound_packet(&r, &src, m, f, n, pcm, 0);
+        f += n;
+      }
+#endif
     } else if (next && alac) {
       if (sample.size > max_packet || !mp4_index_read(index, sample.offset, packet, sample.size)) {
         *detail = "Could not read an MP4 ALAC sample.";
@@ -1576,6 +1635,9 @@ done:
   free(flac_state.decoder);
   free(flac_state.cells);
   free(flac_state.pcm);
+#ifdef WUFFS_VIEWER_CLASSIC
+  amr_close(speech);
+#endif
   free(alac_decoder);
   pcm_s16_alac_free(&alac_buffers);
   return result;

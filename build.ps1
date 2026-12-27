@@ -84,8 +84,17 @@ try {
     Write-Generated 'wuffs-vp9first.c' 'vp9first' (@($vp9First | ForEach-Object { Join-Path $PSScriptRoot "vp9\$_" }) +
         (Get-WuffsSources 'vp9' { $_.Name -match '^(lossy|sequence)-.*\.wuffs$' }))
     Write-Generated 'wuffs-av1.c' 'av1' (Get-WuffsSources 'av1')
-    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'hevc', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff')) {
-        $sources = Get-WuffsSources $package
+    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'hevc', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff',
+                           'avi', 'mpeg4', 'mpeg2', 'mv8', 'jpeg', 'amr', 'amrwb', 'utvideo', 'wave', 'asf', 'vc1', 'wma', 'bink', 'binka', 'ape', 'real', 'cook', 'vp6')) {
+        if ($package -eq 'mv8') {
+            $sources = Get-WuffsSources 'vp8'
+        } elseif ($package -eq 'jpeg') {
+            $sources = @(Get-ChildItem -LiteralPath (Join-Path $wuffs 'std\jpeg') -Filter '*.wuffs' -File |
+                Sort-Object Name | ForEach-Object FullName) + @(Get-WuffsSources 'mjpeg')
+        } else {
+            $sources = @(Get-WuffsSources $package)
+        }
+        if ($package -eq 'mpeg2') { $sources += (Join-Path $PSScriptRoot 'mpeg4\dsp.wuffs') }
         # Vorbis shares the AAC package's wide_math.
         if ($package -eq 'vorbis') { $sources += (Join-Path $PSScriptRoot 'aac\wide.wuffs') }
         Write-Generated "wuffs-$package.c" $package $sources
@@ -122,7 +131,9 @@ $av1 = Join-Path $PSScriptRoot 'av1'
 $defines = @('WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'OPUS_WEBM_SHARED_WUFFS', 'WUFFS_VIEWER_AV1',
     'WUFFS_VIEWER_MP4_AUDIO', 'WUFFS_VIEWER_MKV_AUDIO', 'WUFFS_VIEWER_FLAC_AUDIO', 'WUFFS_VIEWER_MP3_AUDIO',
     'WUFFS_VIEWER_AAC_AUDIO', 'WUFFS_VIEWER_OGG_AUDIO', 'WUFFS_VIEWER_MP4_VIDEO', 'WUFFS_VIEWER_AVC',
-    'H264_HOST_SHARED_WUFFS', 'WUFFS_VIEWER_SUBTITLES', 'VIDEO_CONTENT_ENCODINGS', 'OPUS_WEBM_CONTENT_ENCODINGS')
+    'H264_HOST_SHARED_WUFFS', 'WUFFS_VIEWER_SUBTITLES', 'VIDEO_CONTENT_ENCODINGS', 'OPUS_WEBM_CONTENT_ENCODINGS', 'WUFFS_VIEWER_CLASSIC',
+        'WUFFS_VIEWER_PS', 'WUFFS_VIEWER_UTVIDEO', 'WUFFS_VIEWER_WAVE_AUDIO', 'WUFFS_VIEWER_ASF',
+        'WUFFS_VIEWER_TS', 'WUFFS_VIEWER_VC1', 'WUFFS_VIEWER_AC3_AUDIO', 'WUFFS_VIEWER_WMA', 'WUFFS_VIEWER_WMA_PRO', 'WUFFS_VIEWER_FLV', 'WUFFS_VIEWER_BINK', 'WUFFS_VIEWER_APE_AUDIO', 'WUFFS_VIEWER_REAL', 'WUFFS_VIEWER_COOK', 'WUFFS_VIEWER_RV20', 'WUFFS_VIEWER_VP6', 'WUFFS_VIEWER_AMR_AUDIO', 'WUFFS_VIEWER_AMR_WB')
 $cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $viewer, '-I', $av1) +
     @($defines | ForEach-Object { "-D$_" })
 $av1Sources = @('vp9/viewer/av1-play.c', 'av1/av1_frame_frontier.c', 'av1/av1_frame_decode_job.c')
@@ -134,16 +145,22 @@ $cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/fi
     'vp9/viewer/mp3-audio.c', 'vp9/viewer/aac-audio.c', 'vp9/viewer/ogg-audio.c',
     'ebml/matroska_avc_aac.c', 'ebml/matroska_content.c', 'vp9/viewer/mp4-video.c', 'vp9/vp9sequence.c',
     'ebml/vp9extract.c', 'opus/native_opus.c', 'opus/opuswebm.c', 'vp9/viewer/avc-play.c', 'mp4/mp4_avc.c',
-    'h264/h264_host.c', 'vp9/viewer/hdr-video.c', 'hevc/hevc_host.c', 'hevc/hevc_framing.c', 'vp9/viewer/subtitle-index.c', 'subtitle/subtitle_track.c') + $av1Sources
+    'h264/h264_host.c', 'vp9/viewer/hdr-video.c', 'hevc/hevc_host.c', 'hevc/hevc_framing.c', 'vp9/viewer/subtitle-index.c', 'subtitle/subtitle_track.c',
+    'classic/play.c', 'classic/iso.c', 'classic/mkv.c', 'classic/program.c',
+    'avi/avi.c', 'vp9/viewer/avi-audio.c', 'vp9/viewer/wave-audio.c', 'utvideo/utvideo.c',
+    'bink/bink.c', 'bink/bink_demux.c', 'bink/bink_audio.c', 'vp9/viewer/ape-audio.c', 'vp9/viewer/amr-audio.c',
+    'classic/real.c', 'cook/cook_audio.c',
+    'classic/flv.c', 'classic/asf.c', 'classic/transport.c', 'vc1/vc1.c', 'vp9/viewer/ac3-audio.c', 'vp9/viewer/wma-audio.c',
+    'mpeg4/mpeg4.c', 'mpeg4/h263.c', 'mpeg2/mpeg2.c', 'vp8/vp8.c', 'vp6/vp6.c', 'mjpeg/mjpeg.c') + $av1Sources
 
 $objects = @()
 foreach ($source in $cSources) {
     $object = Join-Path $out "viewer-$([IO.Path]::GetFileNameWithoutExtension($source)).obj"
-    # AV1 uses target-specific intrinsics behind runtime dispatch. Never
+    # AV1, HEVC and MPEG video use intrinsics behind runtime dispatch. Never
     # raise the minimum instruction set for the whole viewer.
     $arch = @()
     if ($source -in $av1Sources) { $arch = @('-O3', '-include', (Join-Path $av1 'av1_arch.h')) }
-    elseif ($source -eq 'hevc/hevc_host.c') { $arch = @('-O3') }
+    elseif ($source -in @('hevc/hevc_host.c', 'mpeg2/mpeg2.c', 'mpeg4/mpeg4.c')) { $arch = @('-O3') }
     Invoke-Checked "Compiling $source" { clang @cOptions @arch -c (Join-Path $PSScriptRoot $source) -o $object }
     $objects += $object
 }

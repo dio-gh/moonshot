@@ -1,0 +1,153 @@
+// TS 26.090, 5.7. Map the Gray coded three-bit slot
+// to the corresponding location on an eight-position track.
+pri func decoder.slot(v: base.u64) base.u64 {
+    return ((0x74652310 as base.u64) >> (((args.v & 7) ~mod* 4) & 63)) & 7
+}
+
+// The 10.2 kb/s mode groups eight positions as 3 + 3 + 2.
+// Decode their mixed-radix high fields separately from parity.
+pri func decoder.octet!(p: base.u64) {
+    var pos : array[8] base.u64
+    var x : base.u64
+    var i : base.u64
+    var q : base.u64
+    var r : base.u64
+    var g : base.u64
+    var h : base.u64
+    var a : base.u64
+    var b : base.u64
+    var sign : base.u64
+    while i < 2 {
+        x = this.get(i: (args.p ~mod+ 4) ~mod+ (10 ~mod* i), n: 10)
+        q = x >> 3
+        q = q.min(no_more_than: 124)
+        r = 2 ~mod* i
+        pos[r & 7] = ((q % 5) ~mod* 2) ~mod+ (x & 1)
+        pos[(4 ~mod+ r) & 7] = (((q / 5) % 5) ~mod* 2) ~mod+ ((x >> 1) & 1)
+        pos[(1 ~mod+ (4 ~mod* i)) & 7] = ((q / 25) ~mod* 2) ~mod+ ((x >> 2) & 1)
+        i ~mod+= 1
+    }
+    x = this.get(i: args.p ~mod+ 24, n: 7)
+    q = (((x >> 2) ~mod* 25) ~mod+ 12) >> 5
+    h = q / 5
+    g = q % 5
+    if (h & 1) <> 0 {
+        g = 4 ~mod- g
+    }
+    pos[3] = (2 ~mod* g) ~mod+ (x & 1)
+    pos[7] = (2 ~mod* h) ~mod+ ((x >> 1) & 1)
+    i = 0
+    while i < 4 {
+        a = (4 ~mod* pos[i & 7]) ~mod+ i
+        b = (4 ~mod* pos[(4 ~mod+ i) & 7]) ~mod+ i
+        sign = 8191 ~mod- (this.get(i: args.p ~mod+ i, n: 1) ~mod* 16382)
+        this.code[a & 63] = sign
+        if b < a {
+            sign = 0 ~mod- sign
+        }
+        this.code[b & 63] ~mod+= sign
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.innovation!(p: base.u64, sf: base.u64) base.u64 {
+    var i : base.u64
+    var t : base.u64
+    var a : base.u64
+    var b : base.u64
+    var x : base.u64
+    var y : base.u64
+    var sign : base.u64
+    var n : base.u64
+    var idx : base.u64
+    var signs : base.u64
+    var sharpen : base.u64
+    var end : base.u64
+    while i < 40 {
+        this.code[i & 63] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    sharpen = this.sharp ~mod* 2
+    if this.mode == 7 {
+        x = this.get(i: args.p, n: 4)
+        this.pitch = this.extend(v: PITCH_GAIN[(x >> 2) & 3] >> (((x & 3) ~mod* 16) & 63)) & 65532
+        sharpen = this.clip16(v: this.pitch ~mod* 2)
+        while i < 5 {
+            x = this.get(i: (args.p ~mod+ 4) ~mod+ (4 ~mod* i), n: 4)
+            y = this.get(i: (args.p ~mod+ 24) ~mod+ (3 ~mod* i), n: 3)
+            a = (5 ~mod* this.slot(v: x)) ~mod+ i
+            b = (5 ~mod* this.slot(v: y)) ~mod+ i
+            sign = 4096 ~mod- ((x & 8) ~mod* 1024)
+            this.code[a & 63] = sign
+            if b < a {
+                sign = 0 ~mod- sign
+            }
+            this.code[b & 63] ~mod+= sign
+            i ~mod+= 1
+        }
+        end = args.p ~mod+ 39
+    } else if this.mode == 6 {
+        this.octet!(p: args.p)
+        end = args.p ~mod+ 31
+    } else {
+        if this.mode < 2 {
+            n = 2
+            idx = this.get(i: args.p, n: 7)
+            signs = this.get(i: args.p ~mod+ 7, n: 2)
+            end = args.p ~mod+ 9
+        } else if this.mode == 2 {
+            n = 2
+            idx = this.get(i: args.p, n: 9)
+            signs = this.get(i: args.p ~mod+ 9, n: 2)
+            end = args.p ~mod+ 11
+        } else if this.mode == 3 {
+            n = 3
+            idx = this.get(i: args.p, n: 11)
+            signs = this.get(i: args.p ~mod+ 11, n: 3)
+            end = args.p ~mod+ 14
+        } else {
+            n = 4
+            idx = this.get(i: args.p, n: 13)
+            signs = this.get(i: args.p ~mod+ 13, n: 4)
+            end = args.p ~mod+ 17
+        }
+        while i < n {
+            if this.mode < 2 {
+                t = (0x4141423130203020 as base.u64) >> ((((args.sf ~mod* 8) ~mod+ (i ~mod* 4)) ~mod+ ((idx >> 6) ~mod* 32)) & 63)
+                a = (t & 15) ~mod+ (((idx >> ((3 ~mod* i) & 63)) & 7) ~mod* 5)
+            } else if this.mode == 2 {
+                if i == 0 {
+                    a = (1 ~mod+ ((idx & 1) ~mod* 2)) ~mod+ (((idx >> 1) & 7) ~mod* 5)
+                } else {
+                    t = (idx >> 4) & 3
+                    if t == 3 {
+                        t = 4
+                    }
+                    a = t ~mod+ ((idx >> 6) ~mod* 5)
+                }
+            } else if this.mode == 3 {
+                if i == 0 {
+                    a = (idx & 7) ~mod* 5
+                } else {
+                    x = idx >> (((4 ~mod* i) ~mod- 1) & 63)
+                    a = (i ~mod+ ((x & 1) ~mod* 2)) ~mod+ (((x >> 1) & 7) ~mod* 5)
+                }
+            } else {
+                if i == 3 {
+                    a = (3 ~mod+ ((idx >> 9) & 1)) ~mod+ (this.slot(v: idx >> 10) ~mod* 5)
+                } else {
+                    a = i ~mod+ (this.slot(v: idx >> ((3 ~mod* i) & 63)) ~mod* 5)
+                }
+            }
+            this.code[a & 63] = (((signs >> (i & 3)) & 1) ~mod* 16383) ~mod- 8192
+            i ~mod+= 1
+        }
+    }
+    i = this.lag
+    while i < 40 {
+        this.code[i & 63] = this.clip16(v: this.code[i & 63] ~mod+ this.mul15(a: this.code[(i ~mod- this.lag) & 63], b: sharpen))
+        i ~mod+= 1
+    }
+    return end
+}

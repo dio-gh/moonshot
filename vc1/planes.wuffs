@@ -1,0 +1,163 @@
+// SMPTE ST 421M §8.7. Decode a full macroblock bitplane or flag
+// individual bits to be read later in macroblock syntax.
+pri func decoder.bitplane!(src: roslice base.u8, id: base.u32[..= 1]) {
+    var invbit : base.u32
+    var mode : base.u32
+    var bit : base.u32
+    var cols : base.u32
+    var rows : base.u32
+    var tw : base.u32
+    var th : base.u32
+    var w : base.u32
+    var h : base.u32
+    var i : base.u32
+    var x : base.u32
+    var y : base.u32
+    var k : base.u32
+    var value : base.u32
+    var pos : base.u32
+    var pred : base.u32
+    var left : base.u32
+    var top : base.u32
+
+    w = this.mbwidth
+    h = this.mbheight
+    if (w == 0) or (h == 0) {
+        this.bad = true
+        return nothing
+    }
+    invbit = this.bit!(src: args.src)
+    mode = this.bits!(src: args.src, n: 2)
+    if mode == 0 {
+        bit = this.bit!(src: args.src)
+        if bit == 0 {
+            bit = this.bit!(src: args.src)
+            if bit == 0 {
+                this.raw[args.id] = true
+                return nothing
+            }
+            mode = 5  // Diff-6.
+        } else {
+            mode = 4  // Diff-2.
+        }
+    } else if mode == 1 {
+        bit = this.bit!(src: args.src)
+        if bit == 0 {
+            mode = 0  // Row-skip.
+        }
+    }
+    this.raw[args.id] = false
+    if mode == 0 {
+        rows = h
+    } else if mode == 1 {
+        cols = w
+    } else if (mode == 2) or (mode == 4) {
+        if (this.mbcount & 1) <> 0 {
+            value = this.bit!(src: args.src)
+            this.plane[args.id][0] = (value & 1) as base.u8
+            i = 1
+        }
+        while i < this.mbcount {
+            value = this.vlc!(src: args.src, tab: 2)
+            this.plane[args.id][i & 0x3FFF] = (value & 1) as base.u8
+            this.plane[args.id][(i ~mod+ 1) & 0x3FFF] = ((value >> 1) & 1) as base.u8
+            i ~mod+= 2
+        }
+    } else {
+        tw = 3
+        th = 2
+        cols = w % 3
+        rows = h & 1
+        if ((h % 3) == 0) and (cols <> 0) {
+            tw = 2
+            th = 3
+            cols = w & 1
+            rows = 0
+        }
+        y = rows
+        while y < h {
+            x = cols
+            while x < w {
+                value = this.vlc!(src: args.src, tab: 6)
+                pos = (y ~mod* w) ~mod+ x
+                k = 0
+                while k < 6 {
+                    this.plane[args.id][pos & 0x3FFF] = (value & 1) as base.u8
+                    value >>= 1
+                    pos ~mod+= 1
+                    k += 1
+                    if (k % tw.max(no_less_than: 1)) == 0 {
+                        pos ~mod+= w ~mod- tw
+                    }
+                }
+                x ~mod+= tw
+            }
+            y ~mod+= th
+        }
+    }
+
+    // Column leftovers precede row leftovers, excluding their overlap.
+    x = 0
+    while x < cols {
+        bit = this.bit!(src: args.src)
+        y = 0
+        while y < h {
+            value = 0
+            if bit <> 0 {
+                value = this.bit!(src: args.src)
+            }
+            this.plane[args.id][((y ~mod* w) ~mod+ x) & 0x3FFF] = (value & 1) as base.u8
+            y ~mod+= 1
+        }
+        x ~mod+= 1
+    }
+    y = 0
+    while y < rows {
+        bit = this.bit!(src: args.src)
+        x = cols
+        while x < w {
+            value = 0
+            if bit <> 0 {
+                value = this.bit!(src: args.src)
+            }
+            this.plane[args.id][((y ~mod* w) ~mod+ x) & 0x3FFF] = (value & 1) as base.u8
+            x ~mod+= 1
+        }
+        y ~mod+= 1
+    }
+
+    if (mode < 4) and (invbit == 0) {
+        return nothing
+    }
+    i = 0
+    x = 0
+    while i < this.mbcount {
+        pred = invbit
+        if mode >= 4 {
+            left = this.plane[args.id][(i ~mod- 1) & 0x3FFF] as base.u32
+            top = this.plane[args.id][(i ~mod- w) & 0x3FFF] as base.u32
+            if x == 0 {
+                if i > 0 {
+                    pred = top
+                }
+            } else if (i < w) or (left == top) {
+                pred = left
+            }
+        }
+        this.plane[args.id][i & 0x3FFF] ^= (pred & 1) as base.u8
+        i ~mod+= 1
+        x ~mod+= 1
+        if x == w {
+            x = 0
+        }
+    }
+}
+
+pri func decoder.plane_bit!(src: roslice base.u8, id: base.u32[..= 1]) base.u32[..= 1] {
+    var bit : base.u32[..= 1]
+    if this.raw[args.id] {
+        bit = this.bit!(src: args.src)
+        return bit
+    }
+    return (this.plane[args.id][this.mb] as base.u32) & 1
+}

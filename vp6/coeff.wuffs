@@ -1,0 +1,190 @@
+// The first two zero-run groups form balanced trees for lengths one
+// through four and five through eight. Longer runs have a little-endian
+// six-bit extension after the escape symbol.
+pri func decoder.zero_run!(src: roslice base.u8, k: base.u32) base.u32 {
+    var m : base.u32[..= 40]
+    var b : base.u32[..= 1]
+    var v : base.u32
+    var i : base.u32
+
+    m = 22
+    if args.k > 5 {
+        m = 36
+    }
+    b = this.tokens.read!(src: args.src, p: this.model[m] as base.u32)
+    if b <> 0 {
+        b = this.tokens.read!(src: args.src, p: this.model[m + 4] as base.u32)
+        if b <> 0 {
+            while i < 6 {
+                b = this.tokens.read!(src: args.src, p: this.model[m + 8 + i] as base.u32)
+                v |= b << i
+                i ~mod+= 1
+            }
+            return 9 ~mod+ v
+        }
+        m = 26
+        if args.k > 5 {
+            m = 40
+        }
+        v = 4
+    }
+    b = this.tokens.read!(src: args.src, p: this.model[m + 1] as base.u32)
+    v ~mod+= 1 + (b * 2)
+    b = this.tokens.read!(src: args.src, p: this.model[m + 2 + b] as base.u32)
+    return v ~mod+ b
+}
+
+pri func decoder.value!(src: roslice base.u8, m: base.u32[..= 501]) base.u32 {
+    var b : base.u32[..= 1]
+    var c : base.u32[..= 5]
+    var start : base.u32
+    var end : base.u32
+    var n : base.u32
+    var v : base.u32
+
+    v = 1
+    b = this.tokens.read!(src: args.src, p: this.model[args.m + 2] as base.u32)
+    if b <> 0 {
+        b = this.tokens.read!(src: args.src, p: this.model[args.m + 3] as base.u32)
+        if b == 0 {
+            v = 2
+            b = this.tokens.read!(src: args.src, p: this.model[args.m + 4] as base.u32)
+            if b <> 0 {
+                b = this.tokens.read!(src: args.src, p: this.model[args.m + 5] as base.u32)
+                v = 3 + b
+            }
+        } else {
+            b = this.tokens.read!(src: args.src, p: this.model[args.m + 6] as base.u32)
+            if b == 0 {
+                b = this.tokens.read!(src: args.src, p: this.model[args.m + 7] as base.u32)
+                c = b
+            } else {
+                b = this.tokens.read!(src: args.src, p: this.model[args.m + 8] as base.u32)
+                c = b * 2
+                b = this.tokens.read!(src: args.src, p: this.model[args.m + 9 + b] as base.u32)
+                c = 2 + (c & 2) + b
+            }
+            start = (c * (c + 1)) / 2
+            end = start ~mod+ (c + 1)
+            if c == 5 {
+                end = 26
+            }
+            while (start < end) and (start < 26) {
+                b = this.tokens.read!(src: args.src, p: EXTRA[start] as base.u32)
+                n = (n ~mod<< 1) | b
+                start ~mod+= 1
+            }
+            v = (3 + ((2 as base.u32) << c)) ~mod+ n
+        }
+    }
+    b = this.tokens.read!(src: args.src, p: 128)
+    if b <> 0 {
+        return 0 ~mod- v
+    }
+    return v
+}
+
+// Previous DC differences select a probability tree. DC prediction
+// itself uses reconstructed values only from matching reference frames.
+// Context entries hold reference+1 and a nonzero flag below the DC.
+pri func decoder.coefficients!(src: roslice base.u8, mbx: base.u32,
+        block: base.u32[..= 5], ref: base.u32[..= 2]) {
+    var i : base.u32
+    var row : base.u32[..= 3]
+    var col : base.u32[..= 1023]
+    var plane : base.u32[..= 2]
+    var uv : base.u32[..= 1]
+    var a : base.u32
+    var l : base.u32
+    var dc : base.u32
+    var delta : base.u32
+    var ctx : base.u32[..= 2]
+    var m : base.u32[..= 501]
+    var b : base.u32[..= 1]
+    var v : base.u32
+    var run : base.u32
+    var k : base.u32
+    var q : base.u32
+
+    while i < 64 {
+        this.pixels.coeff[i] = 0
+        i ~mod+= 1
+    }
+    if args.block < 4 {
+        row = args.block >> 1
+        col = ((args.mbx & 255) * 2) + (args.block & 1)
+    } else {
+        row = args.block - 2
+        plane = args.block - 3
+        uv = 1
+        col = (row * 256) + (args.mbx & 255)
+    }
+    a = this.above[col]
+    l = this.left[row]
+    ctx = (a & 1) + (l & 1)
+    m = 446 + (22 * ctx) + (11 * uv)
+    if this.huffman {
+        delta = this.huffman_block!(src: args.src, uv: uv)
+        if delta <> 0 {
+            b = 1
+        }
+    } else {
+        b = this.tokens.read!(src: args.src, p: this.model[m] as base.u32)
+        if b <> 0 {
+            delta = this.value!(src: args.src, m: m)
+        }
+    }
+    if ((a >> 1) & 3) == (args.ref + 1) {
+        dc = ((a >> 3) ^ 0x1000_0000) ~mod- 0x1000_0000
+        if ((l >> 1) & 3) == (args.ref + 1) {
+            dc ~mod+= ((l >> 3) ^ 0x1000_0000) ~mod- 0x1000_0000
+            dc = ((dc ~mod+ (dc >> 31)) >> 1) | (dc & 0x8000_0000)
+        }
+    } else if ((l >> 1) & 3) == (args.ref + 1) {
+        dc = ((l >> 3) ^ 0x1000_0000) ~mod- 0x1000_0000
+    } else {
+        dc = this.previous[plane][args.ref]
+    }
+    dc ~mod+= delta
+    this.previous[plane][args.ref] = dc
+    v = (dc ~mod<< 3) | ((args.ref + 1) << 1) | b
+    this.left[row] = v
+    this.above[col] = v
+    this.pixels.coeff[0] = dc ~mod* ((QUANT[this.quant] as base.u32) * 4)
+
+    if this.huffman {
+        return nothing
+    }
+    ctx = 0
+    if delta <> 0 {
+        ctx = 2
+        if (delta == 1) or (delta == 0xFFFF_FFFF) {
+            ctx = 1
+        }
+    }
+    q = (QUANT[this.quant + 64] as base.u32) * 4
+    k = 1
+    while k < 64 {
+        m = 50 + (132 * ctx) + (66 * uv) + (11 * ((CONTEXT[k] as base.u32) & 7))
+        if (k == 1) or (ctx <> 0) {
+            b = this.tokens.read!(src: args.src, p: this.model[m] as base.u32)
+            if b == 0 {
+                b = this.tokens.read!(src: args.src, p: this.model[m + 1] as base.u32)
+                if b == 0 {
+                    break
+                }
+                run = this.zero_run!(src: args.src, k: k)
+                k ~mod+= run
+                ctx = 0
+                continue
+            }
+        }
+        v = this.value!(src: args.src, m: m)
+        this.pixels.coeff[this.order[k] & 63] = v ~mod* q
+        ctx = 2
+        if (v == 1) or (v == 0xFFFF_FFFF) {
+            ctx = 1
+        }
+        k ~mod+= 1
+    }
+}

@@ -1,0 +1,132 @@
+// H.262, 7.6.4 and 7.6.7. Both references and destination have
+// the same pitch, doubled when working in field coordinates.
+pri func decoder.interpolate!(dst: slice base.u8, src: slice base.u8, pitch: base.u32,
+        phase: base.u32, size: base.u32, rows: base.u32, avg: base.bool),
+        choosy,
+{
+    this.transform.half!(dst: args.dst, step: args.pitch, src: args.src,
+            pitch: args.pitch, phase: args.phase, size: args.size, rows: args.rows,
+            round_down: false, avg: args.avg)
+}
+
+pri func decoder.interpolate_sse42!(dst: slice base.u8, src: slice base.u8, pitch: base.u32,
+        phase: base.u32, size: base.u32, rows: base.u32, avg: base.bool),
+        choose cpu_arch >= x86_sse42,
+{
+    var s : base.x86_sse42_utility
+    var prev : base.x86_m128i
+    var odd : base.x86_m128i
+    var parity : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var p : base.x86_m128i
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var step : base.u64
+    var y : base.u32
+    var warmup : base.bool
+
+    if (args.rows > 16) or ((args.size <> 8) and (args.size <> 16)) {
+        return nothing
+    }
+    src = args.src
+    dst = args.dst
+    step = args.pitch as base.u64
+    // Integral positions without a second predictor are plain copies.
+    if (args.phase == 0) and (not args.avg) {
+        while y < args.rows {
+            if args.size == 16 {
+                if (src.length() < 16) or (dst.length() < 16) {
+                    return nothing
+                }
+                a = s.make_m128i_slice128(a: src)
+                a.store_slice128!(a: dst)
+            } else {
+                if (src.length() < 8) or (dst.length() < 8) {
+                    return nothing
+                }
+                dst.poke_u64le!(a: src.peek_u64le())
+            }
+            if (step > dst.length()) or (step > src.length()) {
+                return nothing
+            }
+            dst = dst[step ..]
+            src = src[step ..]
+            y ~mod+= 1
+        }
+        return nothing
+    }
+    warmup = args.phase >= 2
+    while y < args.rows {
+        if args.size == 16 {
+            if src.length() < 16 {
+                return nothing
+            }
+            a = s.make_m128i_slice128(a: src)
+            if (args.phase & 1) <> 0 {
+                if src.length() < 17 {
+                    return nothing
+                }
+                b = s.make_m128i_slice128(a: src[1 .. 17])
+            }
+        } else {
+            if src.length() < 8 {
+                return nothing
+            }
+            a = s.make_m128i_single_u64(a: src.peek_u64le())
+            if (args.phase & 1) <> 0 {
+                if src.length() < 9 {
+                    return nothing
+                }
+                b = s.make_m128i_single_u64(a: src[1 .. 9].peek_u64le())
+            }
+        }
+        if (args.phase & 1) <> 0 {
+            parity = a._mm_xor_si128(b: b)
+            a = a._mm_avg_epu8(b: b)
+        }
+        p = a
+        if args.phase >= 2 {
+            p = a._mm_avg_epu8(b: prev)
+            if args.phase == 3 {
+                // Three rounded averages overshoot (A+B+C+D+2)/4 by
+                // one exactly when the two horizontal means sum to
+                // an odd value and at least one had been rounded up.
+                b = a._mm_xor_si128(b: prev)._mm_and_si128(b: parity._mm_or_si128(b: odd))
+                p = p._mm_sub_epi8(b: b._mm_and_si128(b: s.make_m128i_repeat_u8(a: 1)))
+                odd = parity
+            }
+            prev = a
+        }
+        if warmup {
+            warmup = false
+        } else {
+            if args.size == 16 {
+                if dst.length() < 16 {
+                    return nothing
+                }
+                if args.avg {
+                    p = p._mm_avg_epu8(b: s.make_m128i_slice128(a: dst))
+                }
+                p.store_slice128!(a: dst)
+            } else {
+                if dst.length() < 8 {
+                    return nothing
+                }
+                if args.avg {
+                    p = p._mm_avg_epu8(b: s.make_m128i_single_u64(a: dst.peek_u64le()))
+                }
+                p.store_slice64!(a: dst)
+            }
+            y ~mod+= 1
+            if step > dst.length() {
+                return nothing
+            }
+            dst = dst[step ..]
+        }
+        if step > src.length() {
+            return nothing
+        }
+        src = src[step ..]
+    }
+}

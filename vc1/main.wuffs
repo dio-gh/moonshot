@@ -1,0 +1,262 @@
+// SMPTE ST 421M. Progressive VC-1 syntax, with one access unit per
+// packet. References are supplied by the packet host. Picture storage
+// uses full 16x16 macroblocks in each dimension and planar 4:2:0.
+pub struct decoder?(
+        util : base.utility,
+        width : base.u32[..= 4096],
+        height : base.u32[..= 4096],
+        mbwidth : base.u32[..= 256],
+        mbheight : base.u32[..= 256],
+        mbcount : base.u32[..= 0x4000],
+        profile : base.u32,
+        flags : base.u32,
+        loopfilter : base.bool,
+        overlap : base.bool,
+        ptype : base.u32[..= 3],  // I=0 P=1 B=2 BI=3
+        repeat : base.bool,
+        fraction : base.u32,
+        round_down : base.bool,
+        reduced : base.bool,
+        mv_range : base.u32[..= 3],
+        mode : base.u32,
+        mixed : base.bool,
+        halfpel : base.bool,
+        mspel : base.bool,
+        intensity : base.bool,
+        mv_table : base.u32,
+        cbp_table : base.u32,
+        quant : base.u32[..= 31],
+        half : base.u32[..= 1],
+        uniform : base.bool,
+        pqindex : base.u32[..= 31],
+        alt_quant : base.u32[..= 31],
+        dqmask : base.u32,
+        transform : base.u32,
+        tt_set : base.u32,
+        ac_y : base.u32,
+        ac_uv : base.u32,
+        dc_table : base.u32,
+        escape_run : base.u32[..= 6],
+        escape_level : base.u32[..= 12],
+        bitpos : base.u32,
+        bad : base.bool,
+
+        // Macroblock workspace.
+        mb : base.u32[..= 0x3FFF],
+        mx : base.u32[..= 255],
+        my : base.u32[..= 255],
+        mq : base.u32[..= 31],
+        coeffs : array[64] base.u32,
+        tt : base.u32,
+        acpred : base.bool,
+        coded : base.u32,
+        intra : base.u32,
+        four : base.bool,
+        first : base.bool,
+        fwd : base.bool,
+        bwd : base.bool,
+        raw : array[2] base.bool,
+        wide_mb : base.bool,
+        adv_seq : base.u32,
+        adv_max : base.u32,
+        adv_hrd : base.u32[..= 31],
+        adv_pan : base.bool,
+        adv_over : base.u32[..= 2],
+
+        // Earlier Windows Media formats with related VLC alphabets.
+        legacy : base.bool,
+        wmv2 : base.bool,
+        wmv_rows : base.u32[..= 256],
+        wmv_flip : base.bool,
+        wmv_small : base.bool,
+        wmv_per : base.bool,
+        wmv_dc : base.u32,
+        wmv_skip : base.bool,
+        wmv_abt : base.bool,
+        wmv_split : base.bool,
+        x8 : base.bool,
+        x8_weight : base.bool,
+        x8_books : array[8] base.u16,
+) + (
+        pixels : dsp,
+        xsp : xsp,
+        x8_counts : array[2] array[512] base.u8,
+        plane : array[2] array[0x4000] base.u8,
+
+        // Per-8x8 prediction and filter contexts.
+        block_info : array[0x4000] array[6] base.u32,
+        mv0 : array[0x4000] array[6] base.u32,
+        mv1 : array[0x4000] array[6] base.u32,
+        anchor_mv : array[0x4000] array[6] base.u32,
+        // Two macroblock rows of intra predictor data. A luma
+        // macroblock occupies two rows and chroma occupies one.
+        edges : array[8] array[512] array[16] base.u32,
+)
+
+pri func decoder.peek(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var i : base.u64
+    var word : base.u32
+    var tail : roslice base.u8
+
+    i = (this.bitpos >> 3) as base.u64
+    if (args.n == 0) or (i >= args.src.length()) {
+        return 0
+    }
+    tail = args.src[i ..]
+    if tail.length() >= 4 {
+        word = tail.peek_u32be()
+    } else {
+        if tail.length() >= 1 {
+            word = (tail[0] as base.u32) << 24
+        }
+        if tail.length() >= 2 {
+            word |= (tail[1] as base.u32) << 16
+        }
+        if tail.length() >= 3 {
+            word |= (tail[2] as base.u32) << 8
+        }
+    }
+    return (word ~mod<< (this.bitpos & 7)) >> ((32 - args.n) & 31)
+}
+
+pri func decoder.bits!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var v : base.u32
+    v = this.peek(src: args.src, n: args.n)
+    this.bitpos ~sat+= args.n
+    if (((this.bitpos as base.u64) + 7) / 8) > args.src.length() {
+        this.bad = true
+    }
+    return v
+}
+
+pri func decoder.bit!(src: roslice base.u8) base.u32[..= 1] {
+    var v : base.u32
+    v = this.bits!(src: args.src, n: 1)
+    return v & 1
+}
+
+pri func decoder.ones!(src: roslice base.u8, limit: base.u32[..= 8]) base.u32 {
+    var i : base.u32
+    var b : base.u32
+    while i < args.limit {
+        b = this.bit!(src: args.src)
+        if b == 0 {
+            break
+        }
+        i ~mod+= 1
+    }
+    return i
+}
+
+pub func decoder.configure!(extra: roslice base.u8, width: base.u32, height: base.u32) base.u32 {
+    var f : base.u32
+    var count : base.u32
+
+    if (args.width == 0) or (args.height == 0) or (args.width > 4096) or
+            (args.height > 4096) or (args.extra.length() < 4) {
+        return 0
+    }
+    this.width = args.width
+    this.height = args.height
+    this.mbwidth = (this.width + 15) / 16
+    this.mbheight = (this.height + 15) / 16
+    count = this.mbwidth * this.mbheight
+    if count > 0x4000 {
+        return 0
+    }
+    this.mbcount = count
+    // Advanced Profile carries start-code prefixed EBDUs, optionally
+    // following the one-byte ASF binding.
+    if args.extra.length() >= 8 {
+        if (args.extra.peek_u32be() == 0x10F) or
+                (((args.extra.peek_u32be() & 0xFF_FFFF) == 1) and (args.extra[4] == 15)) {
+            f = this.adv_config!(extra: args.extra)
+            if f <> 0 {
+                return 2
+            }
+            return 0
+        }
+    }
+    // Annex J, Table 263 (STRUCT_C is serialized MSB first).
+    f = args.extra.peek_u32be()
+    this.profile = f >> 28
+    if (this.profile <> 0) and (this.profile <> 4) {
+        return 0
+    }
+    this.flags = f
+    this.loopfilter = (f & 0x0008_0000) <> 0
+    this.overlap = (f & 0x200) <> 0
+    this.round_down = true
+    this.pixels.main = this.profile == 4
+    return 1
+}
+
+// Table 40 fractions scaled to 256, in code order.
+pri const FRACTIONS : roarray[23] base.u8 = [
+    128, 85, 170, 64, 192, 51, 102, 153, 204, 43, 215, 37, 74, 111, 148, 185, 222, 32, 96, 160, 224, 0, 0,
+]
+
+pub func decoder.inspect!(src: roslice base.u8) base.u32 {
+    var f : base.u32
+    var t : base.u32
+    var result : base.u32
+
+    if this.legacy {
+        result = this.wmv_inspect!(src: args.src)
+        return result
+    }
+    if this.profile == 12 {
+        result = this.adv_inspect!(src: args.src)
+        return result
+    }
+    this.bitpos = 0
+    this.bad = false
+    this.repeat = args.src.length() <= 1
+    this.ptype = 1
+    f = this.flags
+    if (f & 0x70) <> 0 {
+        result = 8  // Reordering.
+    }
+    if this.repeat {
+        return 16 | result
+    }
+    if (f & 2) <> 0 {
+        this.bit!(src: args.src)
+    }
+    this.bits!(src: args.src, n: 2)
+    if (f & 128) <> 0 {
+        t = this.bit!(src: args.src)
+        this.reduced = t <> 0
+    }
+    t = this.bit!(src: args.src)
+    if t == 0 {
+        this.ptype = 0
+        if (f & 0x70) <> 0 {
+            t = this.bit!(src: args.src)
+            if t == 0 {
+                this.ptype = 2
+                t = this.bits!(src: args.src, n: 3)
+                if t == 7 {
+                    t = this.bits!(src: args.src, n: 4)
+                    t = (t & 15) + 7
+                }
+                if t == 22 {
+                    this.ptype = 3
+                } else if t < 21 {
+                    this.fraction = FRACTIONS[t] as base.u32
+                } else {
+                    return 0
+                }
+            }
+        }
+        if this.ptype == 0 {
+            result |= 1
+        } else {
+            result |= 2
+        }
+    }
+    if this.bad {
+        return 0
+    }
+    return 16 | result
+}

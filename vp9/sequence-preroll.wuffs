@@ -1,0 +1,104 @@
+// A caller that will not display this picture may consume only its tile
+// syntax when no reference slot can acquire its samples. Even with zero
+// refresh, commit entropy counts and previous-frame motion vectors
+// exactly as for a reconstructed picture.
+//
+// The row parser checks the complete tile, including partitions, motion,
+// residuals, trailing bits and command sizes. Restrict its use here to the
+// fixed-size 8-bit 4:2:0 case with whole MI cells, no segmentation or
+// scaling and no lossless transform. On this path the omitted operations
+// (prediction, inverse transforms and loop filtering) read no syntax.
+// All three reference views and the padded destination and maps still
+// pass prepare_frame_tiles before any parser can run.
+pub func lossy_decoder.preroll_eligible() base.u32[..= 1] {
+    if ((this.tile_frame_phase <> 1) and (this.tile_frame_phase <> 2)) or
+            (this.header.inter_frame() == 0) or (this.header.show_frame() == 0) or
+            (this.header.refresh_frame_flags() <> 0) or
+            (this.sample_shift <> 0) or (this.sub_x <> 1) or (this.sub_y <> 1) or
+            (((this.coded_width | this.coded_height) & 7) <> 0) or
+            (this.header.seg_enabled <> 0) or (this.header.tile_rows_log2() <> 0) or
+            (this.inverse.lossless <> 0) or
+            ((this.ref_scaled[0] | this.ref_scaled[1] | this.ref_scaled[2]) <> 0) {
+        return 0
+    }
+    return 1
+}
+
+// Each parser owns a single superblock of reusable scratch, independent
+// of picture area. A successful parse marks the tile complete only after
+// its final superblock and Boolean decoder finish. Use the usual worker
+// count export and merge protocol, then finish_preroll_tiles on the owner.
+pub func lossy_decoder.preroll_tile!(src: roslice base.u8, workbuf: slice base.u8, index: base.u32) base.status {
+    var status   : base.status
+    var commands : array[8192] base.u32
+    var row      : base.u32
+    var left     : base.u32[..= 128]
+    var right    : base.u32[..= 128]
+    var col      : base.u32
+
+    if (this.tile_frame_phase <> 2) or (this.preroll_eligible() == 0) {
+        return base."#bad call sequence"
+    }
+    if (args.index >= this.tile_count()) or (args.index >= 64) {
+        return base."#bad argument"
+    }
+    left = this.row_tile_sb_start(tile: args.index)
+    right = this.row_tile_sb_end(tile: args.index)
+    if left >= right {
+        return "#invalid lossy tile"
+    }
+    while (row < this.row_frame_sb_rows()) and (row < 128) {
+        col = left
+        while (col < right) and (col < 128),
+                inv row < 128, {
+            status = this.parse_frame_superblock!(src: args.src, workbuf: args.workbuf,
+                    commands: commands[..] as ptr array[8192] base.u32,
+                    tile: args.index, row: row, column: col)
+            if not status.is_ok() {
+                return status
+            }
+            if this.row_command_pos == 0 {
+                return base."#bad argument"
+            }
+            col += 1
+        }
+        row += 1
+    }
+    return ok
+}
+
+pub func lossy_decoder.finish_preroll_tiles!() base.status {
+    if (this.tile_frame_phase <> 2) or (this.preroll_eligible() == 0) or
+            (this.tile_complete_mask <> this.expected_tile_mask()) {
+        return base."#bad call sequence"
+    }
+    this.commit_tiled_frame!()
+    return ok
+}
+
+// Serial entry point. The destination is validated but never published.
+pub func lossy_decoder.decode_preroll_frame!(src: roslice base.u8, reference: roslice base.u8,
+        golden: roslice base.u8, altref: roslice base.u8, dst: slice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var i      : base.u32
+    var count  : base.u32
+
+    if this.preroll_eligible() == 0 {
+        return base."#bad call sequence"
+    }
+    status = this.prepare_frame_tiles!(src: args.src, reference: args.reference, golden: args.golden,
+            altref: args.altref, dst: args.dst, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    count = this.tile_count()
+    while (i < count) and (i < 64) {
+        status = this.preroll_tile!(src: args.src, workbuf: args.workbuf, index: i)
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    status = this.finish_preroll_tiles!()
+    return status
+}

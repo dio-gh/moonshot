@@ -1,0 +1,166 @@
+// Adobe Flash Video File Format 10.1 Annex E. No metadata scripts or
+// filters are evaluated. The tag data and trailing size are read together.
+pub func flv_header(src: roslice base.u8) base.u32 {
+    var n : base.u32
+    if args.src.length() >= 9 {
+        if (args.src.peek_u32be() == 0x464C5601) and ((args.src[4] & 0xFA) == 0) {
+            n = args.src[5 .. 9].peek_u32be()
+            if n >= 9 {
+                return n
+            }
+        }
+    }
+    return 0
+}
+
+pub func flv_first(src: roslice base.u8) base.u32 {
+    if args.src.length() >= 4 {
+        if args.src.peek_u32be() == 0 {
+            return 1
+        }
+    }
+    return 0
+}
+
+pub struct flv_tag?(
+    length : base.u32,
+    kind : base.u32,
+    stamp : base.u32,
+    cts : base.u32,
+    flags : base.u32,
+    format : base.u32,
+    adjustment : base.u32,
+)
+
+// Number of bytes to read, including PreviousTagSize. The reserved and
+// filter bits are necessarily zero for the three accepted type values.
+pub func flv_tag.header!(src: roslice base.u8) base.u32 {
+    var v : base.u32
+    if args.src.length() < 11 {
+        return 0
+    }
+    v = args.src.peek_u32be()
+    this.kind = v >> 24
+    this.length = v & 0xFFFFFF
+    if (this.kind <> 8) and (this.kind <> 9) and (this.kind <> 18) {
+        return 0
+    }
+    if args.src[8 .. 11].peek_u24be_as_u32() <> 0 {
+        return 0
+    }
+    v = args.src[4 .. 8].peek_u32be()
+    this.stamp = (v >> 8) | ((v & 255) << 24)
+    this.cts = 0
+    this.flags = 0
+    this.format = 0
+    this.adjustment = 0
+    return this.length ~mod+ 4
+}
+
+pub const FLV_KEY : base.u32 = 1
+pub const FLV_CONFIG : base.u32 = 2
+pub const FLV_IGNORE : base.u32 = 4
+
+// Return the number of bytes before the coded payload, plus one. Zero
+// means an invalid packet. Nonmedia tags are consumed without delivery.
+pub func flv_tag.body!(src: roslice base.u8) base.u32 {
+    var data : roslice base.u8
+    var i : base.u64
+    var frame : base.u32
+    var v : base.u32
+    i = this.length as base.u64
+    if (i > args.src.length()) or ((i + 4) <> args.src.length()) {
+        return 0
+    }
+    data = args.src[i ..]
+    if data.length() <> 4 {
+        return 0
+    }
+    if data.peek_u32be() <> (this.length ~mod+ 11) {
+        return 0
+    }
+    if (this.kind == 18) or (this.length == 0) {
+        this.flags = FLV_IGNORE
+        return 1
+    }
+    data = args.src[.. i]
+    if data.length() < 1 {
+        return 0
+    }
+    if this.kind == 8 {
+        this.format = (data[0] as base.u32) >> 4
+        if this.format == 10 {
+            if data.length() < 2 {
+                return 0
+            }
+            if data[1] == 0 {
+                this.flags = FLV_CONFIG
+            } else if data[1] <> 1 {
+                return 0
+            }
+            return 3
+        }
+        return 2
+    }
+    frame = (data[0] as base.u32) >> 4
+    this.format = (data[0] as base.u32) & 15
+    if frame == 5 {
+        this.flags = FLV_IGNORE
+        return 1
+    }
+    if frame == 1 {
+        this.flags = FLV_KEY
+    }
+    if this.format == 7 {
+        if data.length() < 5 {
+            return 0
+        }
+        if data[1] == 0 {
+            this.flags |= FLV_CONFIG
+        } else if data[1] == 1 {
+            v = data[2 .. 5].peek_u24be_as_u32()
+            if (v & 0x800000) <> 0 {
+                v |= 0xFF000000
+            }
+            this.cts = v
+        } else if data[1] == 2 {
+            this.flags = FLV_IGNORE
+        } else {
+            return 0
+        }
+        return 6
+    }
+    if this.format == 4 {
+        if data.length() < 2 {
+            return 0
+        }
+        // SWF VP6FLVVIDEOPACKET: horizontal and vertical crop nibbles.
+        this.adjustment = data[1] as base.u32
+        return 3
+    }
+    return 2
+}
+
+pub func flv_tag.tag_type() base.u32 {
+    return this.kind
+}
+
+pub func flv_tag.codec() base.u32 {
+    return this.format
+}
+
+pub func flv_tag.mode() base.u32 {
+    return this.flags
+}
+
+pub func flv_tag.adjust() base.u32 {
+    return this.adjustment
+}
+
+pub func flv_tag.dts() base.u32 {
+    return this.stamp
+}
+
+pub func flv_tag.offset_ms() base.u32 {
+    return this.cts
+}

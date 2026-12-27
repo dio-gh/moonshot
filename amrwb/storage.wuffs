@@ -1,0 +1,126 @@
+// RFC 4867 section 5. Each frame has one header octet.
+// Return the file header length in the high byte.
+pub func storage_header(src: roslice base.u8) base.u32 {
+    var count : base.u32
+    if args.src.length() < 9 {
+        return 0
+    }
+    if args.src[.. 8].peek_u64be() <> 0x2321414D522D5742 {
+        return 0
+    }
+    if args.src[8] == 10 {
+        return 0x0901
+    }
+    if args.src.length() >= 19 {
+        if (args.src[8 .. 12].peek_u32be() == 0x5F4D4331) and (args.src[12 .. 15].peek_u24be_as_u32() == 0x2E300A) {
+            count = (args.src[18] & 15) as base.u32
+            if (count > 0) and (count <= 6) {
+                return 0x1300 | count
+            }
+        }
+    }
+    return 0
+}
+
+// TS 26.191 section 5 allows repetition with gradual attenuation.
+// Fade stored speech over 64 ms and retain the predictor state.
+pri func decoder.conceal!(dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var v : base.u64
+    var buffer : slice base.u8
+    buffer = args.dst
+    while (i < 320) and (buffer.length() >= 2) {
+        v = 0
+        if this.ready and (this.missing < 1024) {
+            v = this.extend(v: this.pcm[i & 511] & 65532)
+            v = this.nearest(v: v ~mod* (1024 ~mod- this.missing), n: 10)
+            this.missing ~mod+= 1
+        }
+        buffer[.. 2].poke_u16le!(a: (v & 65532) as base.u16)
+        buffer = buffer[2 ..]
+        i ~mod+= 1
+    }
+    return 320
+}
+
+pri func decoder.inactive!(kind: base.u64, src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var i : base.u64
+    var x : base.u64
+    var count : base.u32
+    var sid : base.bool
+    var update : base.bool
+    var average : base.bool
+    if (args.kind <> 9) and ((not this.ready) or (not this.comfort)) {
+        count = this.conceal!(dst: args.dst)
+        return count
+    }
+    if not this.ready {
+        this.prime!()
+        this.mode = 0
+        this.ready = true
+    }
+    this.missing = 0
+    if (args.kind == 9) and (args.src.length() == 6) {
+        sid = (args.src[0] & 4) <> 0
+        update = sid and ((args.src[5] & 16) <> 0)
+        if sid and ((args.src[5] & 15) <= 8) {
+            this.mode = (args.src[5] & 15) as base.u64
+        }
+        while (i < 35) and (args.src.length() >= 6) {
+            this.bits[i] = ((args.src[(i >> 3)+1] as base.u64) >> ((i ^ 7) & 7)) & 1
+            i ~mod+= 1
+        }
+    }
+    // TS 26.193. Infer whether the preceding speech included
+    // hangover, then establish the actual SID interpolation period.
+    this.since ~mod+= 1
+    if update and (not this.refreshed) {
+        this.age = 0
+    }
+    this.age ~mod+= 1
+    if this.age > 30 {
+        this.age = 0
+        this.hang = 0
+        average = sid
+    } else if this.hang == 0 {
+        this.age = 0
+    } else {
+        this.hang ~mod-= 1
+    }
+    if average {
+        this.average!()
+    }
+    if args.kind == 9 {
+        this.save_sid!()
+    }
+    if update {
+        this.period = this.div(a: 1024, b: this.clip16(v: this.since.max(no_less_than: 2) ~mod* 1024))
+        this.since = 0
+        this.sid!()
+        if (not this.comfort) or (not this.refreshed) {
+            this.save_sid!()
+        }
+        this.stale = false
+    } else if this.since > 50 {
+        this.stale = true
+    }
+    this.comfort = true
+    this.no_data = args.kind <> 9
+    this.make_noise!()
+    if this.stale {
+        x = this.since
+        if x == 0 {
+            x = 8
+        }
+        this.period = this.div(a: 1024, b: this.clip16(v: x ~mod* 1024))
+        this.since = 0
+        this.prev_level = this.next_level
+        this.next_level = this.clip16(v: this.next_level ~mod- 64)
+    }
+    if average or update {
+        this.since = 0
+        this.refreshed = true
+    }
+    count = this.deliver!(dst: args.dst)
+    return count
+}

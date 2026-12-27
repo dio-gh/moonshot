@@ -17,7 +17,7 @@ static bool valid(const struct vp9_play_frame* f) {
   if (!f || !f->i420 || !f->width || !f->height ||
       f->stride != f->width || f->storage_height != f->height ||
       (uint64_t)f->width * f->height > AV1_PLAY_PIXEL_LIMIT ||
-      f->width > 8192 || f->height > 8192 || f->layout > 2 || f->color_range > 1 ||
+      !vp9_play_valid_frame_dimensions(f) || f->layout > 2 || f->color_range > 1 ||
       (f->color_space == 7 && (f->layout != 2 || !f->color_range)) ||
       f->depth < 8 || f->depth > 14) return false;
   size_t luma = (size_t)f->width * f->height;

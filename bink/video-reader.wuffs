@@ -1,0 +1,187 @@
+// BIKi video uses word-aligned, independently coded planes. The code
+// lengths are fixed, but each alphabet gets a new permutation per plane.
+pub status "#invalid Bink plane"
+pub status "#invalid Bink block"
+pub status "#invalid Bink bundle"
+pub status "#invalid Bink tree"
+pub status "#truncated Bink bitstream"
+
+pub struct video?(
+        word : base.u64,
+        buffered : base.u32[..= 63],
+        pos : base.u64,
+        failed : base.bool,
+        tree : array[23] base.u32[..= 15],
+        alphabet : array[23] array[16] base.u8[..= 15],
+        high : base.u32[..= 15],
+        // A channel is inactive after a zero length. Until then the
+        // decoder requests another run only at a block-row boundary.
+        open : array[9] base.bool,
+        ri : array[9] base.u32,
+        wi : array[9] base.u32,
+        width_bits : array[9] base.u32[..= 24],
+        expanded : array[1024] base.bool,
+        coeff : array[64] base.u32,
+        spatial : array[64] base.u32,
+        pixels : array[64] base.u8,
+) + (
+        // An 8192-wide image has 1024 blocks per row. At 64 values
+        // per block the largest count field is 17 bits.
+        values : array[9] array[131072] base.u16,
+)
+
+pri func video.refill!(src: roslice base.u8) base.bool {
+    var rest : roslice base.u8
+    if (this.pos > args.src.length()) or (this.buffered > 31) {
+        this.failed = true
+        return false
+    }
+    rest = args.src[this.pos ..]
+    if rest.length() >= 4 {
+        this.word |= (rest.peek_u32le() as base.u64) ~mod<< this.buffered
+        this.buffered += 32
+        this.pos ~mod+= 4
+    } else {
+        while (rest.length() > 0) and (this.buffered <= 55) {
+            this.word |= (rest[0] as base.u64) ~mod<< this.buffered
+            this.buffered += 8
+            this.pos ~mod+= 1
+            rest = rest[1 ..]
+        }
+    }
+    return true
+}
+
+pri func video.read!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var v : base.u32
+    if this.buffered < args.n {
+        this.refill!(src: args.src)
+        if this.buffered < args.n {
+            this.failed = true
+            return 0
+        }
+    }
+    v = (this.word & 0xFFFF_FFFF) as base.u32
+    this.word >>= args.n
+    this.buffered ~sat-= args.n
+    return v & (((1 as base.u32) << args.n) - 1)
+}
+
+pri func video.nibble!(src: roslice base.u8, slot: base.u32[..= 22]) base.u32[..= 15] {
+    var entry : base.u32
+    var n : base.u32
+    if this.buffered < 7 {
+        this.refill!(src: args.src)
+    }
+    entry = BIK_LOOKUP[(128 * this.tree[args.slot]) + ((this.word & 127) as base.u32)] as base.u32
+    n = entry >> 4
+    if this.buffered < n {
+        this.failed = true
+        return 0
+    }
+    this.word >>= n
+    this.buffered ~sat-= n
+    return this.alphabet[args.slot][entry & 15] as base.u32
+}
+
+pri func video.permutation!(src: roslice base.u8, slot: base.u32[..= 22]) base.bool {
+    var temp : array[16] base.u8[..= 15]
+    var used : array[16] base.bool
+    var v : base.u32
+    var n : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var a : base.u32
+    var b : base.u32
+    var middle : base.u32
+    var stop : base.u32
+    var step : base.u32
+
+    v = this.read!(src: args.src, n: 4)
+    this.tree[args.slot] = v & 15
+    while i < 16 {
+        this.alphabet[args.slot][i] = i as base.u8
+        i += 1
+    }
+    if v == 0 {
+        return true
+    }
+    v = this.read!(src: args.src, n: 1)
+    if v <> 0 {
+        // Explicit prefix, then the remaining symbols in ascending order.
+        n = this.read!(src: args.src, n: 3)
+        i = 0
+        while (i <= n) and (i < 16) {
+            v = this.read!(src: args.src, n: 4)
+            v &= 15
+            if used[v] {
+                return false
+            }
+            used[v] = true
+            this.alphabet[args.slot][i] = v as base.u8
+            i += 1
+        }
+        j = 0
+        while (i < 16) and (j < 16) {
+            if not used[j] {
+                this.alphabet[args.slot][i] = j as base.u8
+                i += 1
+            }
+            j += 1
+        }
+        return i == 16
+    }
+
+    // At level d interleave the neighboring lists of size 2^d. A bit is
+    // needed only while both lists still contain an unconsumed symbol.
+    n = this.read!(src: args.src, n: 2)
+    step = 1
+    while step <= 8 {
+        i = 0
+        while i < 16 {
+            a = i
+            middle = i ~mod+ step
+            b = middle
+            stop = middle ~mod+ step
+            k = i
+            while k < stop {
+                if k >= 16 {
+                    return false
+                }
+                v = 0
+                if a >= middle {
+                    v = 1
+                } else if b < stop {
+                    v = this.read!(src: args.src, n: 1)
+                }
+                if v == 0 {
+                    if a >= 16 {
+                        return false
+                    }
+                    temp[k] = this.alphabet[args.slot][a]
+                    a += 1
+                } else {
+                    if b >= 16 {
+                        return false
+                    }
+                    temp[k] = this.alphabet[args.slot][b]
+                    b += 1
+                }
+                k += 1
+            }
+            i = stop
+        }
+        i = 0
+        while i < 16 {
+            this.alphabet[args.slot][i] = temp[i]
+            i += 1
+        }
+        if n == 0 {
+            break
+        }
+        n -= 1
+        step ~mod*= 2
+    }
+    return true
+}

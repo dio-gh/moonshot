@@ -102,19 +102,24 @@ typedef struct {
   // AVIF still image extents before rotation. Both zero if unspecified
   // or if this is a movie track, including an AVIF image sequence.
   uint32_t item_width, item_height;
+  // VisualSampleEntry dimensions, optional pasp spacing and the object
+  // type of an mp4v DecoderConfigDescriptor. Zero denotes absence. For
+  // mp4v, config names the DecoderSpecificInfo payload, if present.
+  uint32_t width, height, sar_num, sar_den;
+  uint32_t object_type;
 } mp4_track_info;
 
-// The sound description of a PCM, Opus, MP3, FLAC, AMR-NB or TrueHD entry,
+// The sound description of a PCM, Opus, MP3, FLAC, AMR-NB/WB or TrueHD entry,
 // which the Wuffs sound_entry reader (sound.wuffs) parses as FFmpeg's
 // mov_parse_stsd_audio does. format is one of MP4_SOUND_*, MP4_SOUND_NONE for
-// other entries. channels, bits and rate are the entry's (for FLAC, AMR-NB
+// other entries. channels, bits and rate are the entry's (for FLAC, AMR-NB/WB
 // and TrueHD as written, unchecked). frame_bytes is FFmpeg's PCM
 // sample_size: bits / 8 times the channels, and 0 for compressed formats.
 // frame_samples is a QuickTime version 1 or 2 description's samples per
 // packet, else 0, and block_bytes its bytes per frame (as FFmpeg reads them:
 // 64 samples in 34 bytes a channel for most IMA ADPCM, sound.wuffs). The configuration (config_offset and config_size in
-// mp4_track_info and mp4_description) of an Opus, FLAC ('fLaC'), AMR-NB
-// ('samr') or TrueHD ('mlpa') entry is the whole payload of its dOps, dfLa,
+// mp4_track_info and mp4_description) of an Opus, FLAC ('fLaC'), AMR-NB/WB
+// ('samr'/'sawb') or TrueHD ('mlpa') entry is the whole payload of its dOps, dfLa,
 // damr or dmlp box, after the box header: dfLa's starts with its version and
 // flags. Without that box the entry's format is MP4_SOUND_NONE.
 enum {
@@ -132,11 +137,12 @@ enum {
   // ADPCM ('ima4').
   MP4_SOUND_ADPCM_MS = 29, MP4_SOUND_ADPCM_IMA_WAV, MP4_SOUND_ADPCM_IMA_QT,
   // Apple Lossless ('alac'), whose configuration is its alac box payload.
-  MP4_SOUND_ALAC = 33,
+  MP4_SOUND_ALAC = 33, MP4_SOUND_AMR_WB,
 };
 typedef struct {
   uint32_t format;
   uint32_t channels, bits, rate, frame_bytes, frame_samples, block_bytes;
+  uint32_t amr_frames_per_sample;  // 1..15 in damr, else 0.
 } mp4_sound;
 
 // In ADPCM chunk mode the sample table counts ticks. Both the edited
@@ -256,6 +262,10 @@ bool mp4_index_description(const mp4_index* index, size_t track, uint32_t number
 // backward cut to reproduce its predictor. An empty edit or a dwell after
 // the first media edit leaves a gap in the times, which presents silence.
 mp4_cursor* mp4_index_cursor(const mp4_index* index, size_t track);
+// For PCM playback only. On a regular fixed-width, one-tick PCM track
+// this returns one chunk_unit per chunk. Otherwise identical to
+// mp4_index_cursor. Callers must also handle individual samples.
+mp4_cursor* mp4_index_pcm_cursor(const mp4_index* index, size_t track);
 // Original packet sequence for decoders whose history can outlive an edit.
 mp4_cursor* mp4_index_media_cursor(const mp4_index* index, size_t track);
 void mp4_cursor_free(mp4_cursor* cursor);
@@ -277,8 +287,9 @@ bool mp4_vpcc_colour(const uint8_t* record, size_t size, uint16_t* primaries,
 
 // Whether the first count bytes of a file (count >= 16, or >= 24 for a
 // 64-bit size) start with an ftyp box of at least 8 payload bytes, read by
-// the Wuffs box header reader (decoder.wuffs). Also recognize a leading
-// moov/rmra for an explicit QuickTime reference movie refusal.
+// the Wuffs box header reader (decoder.wuffs). Also recognize QuickTime
+// moov/mvhd, mdat, wide followed by mdat, and moov/rmra for an explicit
+// reference movie refusal. The index checks the complete box extents.
 bool mp4_file_type_prefix(const uint8_t* bytes, size_t count);
 
 // The OpusHead that a dOps payload describes, written to head (capacity of

@@ -443,6 +443,27 @@ pri func lossy_decoder.predict_fractional_plane!(
         row_shift: base.i64[-268_435456 ..= 268_435456],
         col_shift: base.i64[-268_435456 ..= 268_435456],
         row_phase: base.u32[..= 15], col_phase: base.u32[..= 15],
+        filter: base.u32[..= 3], average: base.bool) base.status,
+        choosy,
+{
+    var status : base.status
+    status = this.predict_fractional_buffered!(reference: args.reference, dst: args.dst,
+            stride: args.stride, x: args.x, y: args.y, last_col: args.last_col, last_row: args.last_row,
+            width: args.width, height: args.height, row_shift: args.row_shift, col_shift: args.col_shift,
+            row_phase: args.row_phase, col_phase: args.col_phase, filter: args.filter, average: args.average)
+    return status
+}
+
+// Preserve the buffered scalar or row-wise SIMD implementation at
+// borders, for partial stripes and when no full-block kernel is available.
+pri func lossy_decoder.predict_fractional_buffered!(
+        reference: roslice base.u8, dst: slice base.u8, stride: base.u32[..= 8192],
+        x: base.u32[..= 8188], y: base.u32[..= 8188],
+        last_col: base.u32[..= 8191], last_row: base.u32[..= 8191],
+        width: base.u32[..= 64], height: base.u32[..= 64],
+        row_shift: base.i64[-268_435456 ..= 268_435456],
+        col_shift: base.i64[-268_435456 ..= 268_435456],
+        row_phase: base.u32[..= 15], col_phase: base.u32[..= 15],
         filter: base.u32[..= 3], average: base.bool) base.status {
     var horizontal : array[71] array[64] base.u8
     var edge_row   : array[71] base.u8
@@ -609,6 +630,7 @@ pri func lossy_decoder.filter_prediction_row!(dst: slice base.u8, src: roslice b
 }
 
 pri func lossy_decoder.configure_motion_prediction!() {
+    choose predict_fractional_plane = [predict_fractional_plane_x86_sse42]
     choose filter_prediction_row = [filter_prediction_row_x86_sse42]
     choose filter_prediction_columns = [filter_prediction_columns_x86_sse42]
 }
@@ -674,4 +696,15 @@ pri func lossy_decoder.motion_clip(sum: base.u32) base.u8 {
     }
     rounded >>= 7
     return rounded.min(no_more_than: 255) as base.u8
+}
+
+// Pack one signed pair from a nonzero phase for byte multiply-add.
+// Use the existing VP9 tap table for both portable and SIMD prediction.
+pri func lossy_decoder.motion_pair(filter: base.u32[..= 3], phase: base.u32[..= 15],
+        tap: base.u32[..= 6]) base.u16 {
+    var lo : base.u32
+    var hi : base.u32
+    lo = this.motion_weight(filter: args.filter, phase: args.phase, tap: args.tap)
+    hi = this.motion_weight(filter: args.filter, phase: args.phase, tap: args.tap + 1)
+    return ((lo & 255) | ((hi & 255) << 8)) as base.u16
 }

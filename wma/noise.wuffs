@@ -1,0 +1,383 @@
+// Noise substitution in the 32 and 16 kHz profiles. All flags come
+// first, followed by each active channel's gains. Unmarked bands carry
+// run/level coefficients. Marked bands contribute only shaped noise.
+pri func decoder.band(index: base.u32[..= 4]) base.u32 {
+    var row : base.u32
+
+    row = this.current
+    if this.version_one {
+        row ~mod+= 7
+    } else if this.noise_bands == 4 {
+        row ~mod+= 2
+    }
+    return NOISE_BANDS[((row ~mod* 8) ~mod+ args.index) % 72] as base.u32
+}
+
+pri func decoder.noise_header!(src: roslice base.u8, left: base.bool, right: base.bool) base.status {
+    var c : base.u32
+    var i : base.u32
+    var at : base.u32
+    var value : base.u32
+    var gain : base.u32
+    var width : base.u32
+
+    while c < 2 {
+        i = 0
+        while (i < this.noise_bands) and (i < 4),
+                inv c < 2, {
+            value = 0
+            if (args.left and (c == 0)) or (args.right and (c == 1)) {
+                value = this.take!(src: args.src, n: 1)
+            }
+            this.noise_gain[(c * 4) + i] = value
+            i += 1
+        }
+        c += 1
+    }
+    c = 0
+    while c < 2 {
+        gain = 0
+        this.coded_count[c] = this.band(index: this.noise_bands)
+        if this.version_one {
+            this.coded_count[c] ~sat-= 3
+        }
+        i = 0
+        while (i < this.noise_bands) and (i < 4),
+                inv c < 2, {
+            at = (c * 4) + i
+            if this.noise_gain[at] <> 0 {
+                // Bias gains by 128. The first band uses a seven-bit
+                // value minus 19. Later bands send signed differences.
+                if gain == 0 {
+                    value = this.take!(src: args.src, n: 7)
+                    gain = value ~mod+ 109
+                } else {
+                    value = this.event!(src: args.src, bank: 5)
+                    gain = (gain ~mod+ value) ~mod- 64
+                }
+                this.noise_gain[at] = gain
+                width = this.band(index: i + 1) ~sat- this.band(index: i)
+                this.coded_count[c] ~sat-= width
+            }
+            i += 1
+        }
+        c += 1
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA spectral data"
+    }
+    return ok
+}
+
+// Binary logarithm of a positive integer in Q46. Each square emits
+// one bit by testing whether the mantissa has reached two.
+pri func decoder.logarithm(value: base.u64) base.u64 {
+    var x : base.u64
+    var exponent : base.u64
+    var i : base.u32
+
+    x = args.value.max(no_less_than: 1)
+    exponent = 60
+    while (x < 0x1000_0000_0000_0000) and (exponent > 0) {
+        x ~mod<<= 1
+        exponent -= 1
+    }
+    while x >= 0x2000_0000_0000_0000 {
+        x >>= 1
+        exponent ~mod+= 1
+    }
+    while i < 46 {
+        x = this.product(x: x, y: x) ~mod<< 2
+        exponent ~mod<<= 1
+        if x >= 0x2000_0000_0000_0000 {
+            x >>= 1
+            exponent |= 1
+        }
+        i += 1
+    }
+    return exponent
+}
+
+// Q62 weight 2^(-delta), for a nonnegative Q46 attenuation.
+pri func decoder.weight(delta: base.u64) base.u64 {
+    var x : base.u64
+    var i : base.u32
+    var fraction : base.u64
+
+    if (args.delta >> 46) >= 63 {
+        return 0
+    }
+    x = 0x4000_0000_0000_0000
+    fraction = args.delta & 0x3FFF_FFFF_FFFF
+    while (i < 46) and (fraction <> 0) {
+        if (fraction & 0x2000_0000_0000) <> 0 {
+            x = this.product(x: EXP2[i], y: x)
+        }
+        fraction = (fraction ~mod<< 1) & 0x3FFF_FFFF_FFFF
+        i += 1
+    }
+    return x >> ((args.delta >> 46) & 63)
+}
+
+// An LSP envelope is proportional to the inverse fourth root of
+// (2+w)*P(w)^2 + (2-w)*Q(w)^2, with w = 2*cos(pi*k/512). P and Q
+// contain the even and odd roots. Normalize before squaring to retain
+// small values close to a root. Only differences of logs are used.
+pri func decoder.lsp_scales!(src: roslice base.u8) base.status {
+    var levels : array[10] base.u64
+    var i : base.u32
+    var k : base.u32
+    var size : base.u32
+    var width : base.u32[..= 4]
+    var offset : base.u32
+    var index : base.u32
+    var w : base.u64
+    var p : base.u64
+    var q : base.u64
+    var a : base.u64
+    var b : base.u64
+    var bias : base.u64
+    var e : base.u64
+    var minimum : base.u64
+
+    while i < 10 {
+        width = 4
+        if (i == 0) or (i >= 8) {
+            width = 3
+        }
+        index = this.take!(src: args.src, n: width)
+        levels[i] = LSP[(offset ~mod+ index) % 136]
+        offset ~mod+= (1 as base.u32) << width
+        i += 1
+    }
+    if this.pos > this.limit {
+        return "#invalid WMA scale factors"
+    }
+    size = (2048 as base.u32) >> (this.current & 7)
+    minimum = 0xFFFF_FFFF_FFFF_FFFF
+    while (k < size) and (k < 512) {
+        w = this.util.sign_extend_rshift_u64(a: this.cosine(phase: k << 4), n: 1)
+        p = 0x1000_0000_0000_0000
+        q = p
+        i = 0
+        while i < 10,
+                inv k < 512, {
+            if (i & 1) == 0 {
+                p = this.product(x: p, y: w ~mod- levels[i])
+            } else {
+                q = this.product(x: q, y: w ~mod- levels[i])
+            }
+            i += 1
+        }
+        if (p >> 63) <> 0 {
+            p = 0 ~mod- p
+        }
+        if (q >> 63) <> 0 {
+            q = 0 ~mod- q
+        }
+        bias = 128
+        while ((p | q) < 0x1000_0000_0000_0000) and (bias >= 2),
+                inv k < 512, {
+            p ~mod<<= 1
+            q ~mod<<= 1
+            bias -= 2
+        }
+        a = this.product(x: this.product(x: p, y: p), y: 0x2000_0000_0000_0000 ~mod+ w)
+        b = this.product(x: this.product(x: q, y: q), y: 0x2000_0000_0000_0000 ~mod- w)
+        e = this.logarithm(value: a ~mod+ b) ~mod+ (bias ~mod<< 46)
+        this.envelope[k] = e
+        minimum = minimum.min(no_more_than: e)
+        k += 1
+    }
+    k = 0
+    while (k < size) and (k < 512) {
+        this.envelope[k] = this.weight(delta: (this.envelope[k] ~sat- minimum) >> 2)
+        k += 1
+    }
+    this.last_size[0] = this.current
+    this.last_max[0] = 1
+    return ok
+}
+
+pri func decoder.low_weight(channel: base.u32[..= 1], bin: base.u32) base.u64 {
+    var index : base.u32
+    var delta : base.u32
+    var i : base.u32
+    var begin : base.u32
+    var end : base.u32
+    var d : base.u32
+    var last : base.u32
+
+    // When expanding a previous envelope, advance by the mapped length
+    // of each individual band. Adjacent odd widths truncate separately.
+    d = this.current & 7
+    last = this.last_size[args.channel] & 7
+    while (i <= this.noise_bands) and (i <= 4) {
+        end = this.band(index: i)
+        if args.bin < end {
+            index ~mod+= ((args.bin ~sat- begin) ~mod<< (d & 7)) >> (last & 7)
+            break
+        }
+        index ~mod+= ((end ~sat- begin) ~mod<< (d & 7)) >> (last & 7)
+        begin = end
+        i += 1
+    }
+    if i > this.noise_bands {
+        index ~sat-= 1
+    }
+    index &= 2047
+    if this.noise_bands == 4 {
+        return this.envelope[index]
+    }
+    delta = this.last_max[args.channel] ~sat- this.exponents[(args.channel << 11) + index]
+    if delta >= 304 {
+        return 0
+    }
+    return ATTENUATION[delta]
+}
+
+// Lower-rate transform bins combine explicit levels, additive dither,
+// and shaped noise. Use a common Q32 point for both stereo channels.
+pri func decoder.low_spectrum!(channel: base.u32[..= 1], gain: base.u32[..= 160]) base.status {
+    var weights : array[4] base.u64
+    var peak : base.u64
+    var shift : base.u32
+    var power : base.u64
+    var reference : base.u64
+    var gain : base.u64
+    var fraction : base.u32
+    var dither : base.u64
+    var size : base.u32
+    var active : base.u32
+    var end : base.u32
+    var band : base.u32
+    var begin : base.u32
+    var i : base.u32
+    var pos : base.u32
+    var raw : base.u32
+    var level : base.u64
+    var h : base.u32
+    var u : base.u64
+    var scale : base.u64
+    var value : base.u64
+
+    size = (2048 as base.u32) >> (this.current & 7)
+    active = this.band(index: this.noise_bands)
+    if this.synthesizing {
+        gain = GAIN[args.gain]
+        fraction = FRACTION[args.gain] as base.u32
+        if fraction > 32 {
+            gain >>= (fraction ~sat- 32) & 63
+        } else {
+            gain ~mod<<= (32 ~sat- fraction) & 63
+        }
+        // Dither is uniform, with standard deviation 0.02 or 0.04.
+        dither = 159753489849425150
+        if this.noise_bands == 4 {
+            dither = 319506979698850300
+        }
+        // Normalize the RMS of each noise band's envelope to that of
+        // the last such band, working with log2 of mean square.
+        while (band < this.noise_bands) and (band < 4) {
+            if this.noise_gain[(args.channel * 4) + band] <> 0 {
+                begin = this.band(index: band)
+                end = this.band(index: band + 1)
+                peak = 0
+                i = begin
+                while (i < end) and (i < 2048),
+                        inv band < 4, {
+                    u = this.low_weight(channel: args.channel, bin: i)
+                    this.levels[(args.channel << 11) + i] = u
+                    peak |= u
+                    i += 1
+                }
+                // A quiet band can lose all its precision if squared
+                // directly. Normalize the peak before computing power.
+                shift = 0
+                while (peak < 0x2000_0000_0000_0000) and (shift < 61),
+                        inv band < 4, {
+                    peak ~mod<<= 1
+                    shift += 1
+                }
+                power = 0
+                i = begin
+                while (i < end) and (i < 2048),
+                        inv band < 4, {
+                    u = this.levels[(args.channel << 11) + i] ~mod<< (shift & 63)
+                    power ~mod+= this.product(x: u, y: u) >> 10
+                    i += 1
+                }
+                u = (end ~sat- begin) as base.u64
+                power /= u.max(no_less_than: 1)
+                reference = this.logarithm(value: power)
+                reference ~mod+= ((128 ~sat- ((shift as base.u64) ~mod* 2)) ~mod<< 46)
+                weights[band] = reference
+            }
+            band += 1
+        }
+        band = 0
+        while (band < this.noise_bands) and (band < 4) {
+            h = this.noise_gain[(args.channel * 4) + band]
+            if h <> 0 {
+                // In Q46 log2 units, add log2(sqrt(3)) and the band's
+                // gain in dB. The bias of 64 keeps the differences unsigned.
+                u = (((128 as base.u64) << 46) ~mod+ weights[band]) ~sat- reference
+                u = (u >> 1) ~mod+ 55765910372219
+                u ~mod+= (h as base.u64) ~mod* 11687995414286
+                u ~sat-= 128 * 11687995414286
+                if u >= ((92 as base.u64) << 46) {
+                    return "#WMA synthesis out of range"
+                }
+                weights[band] = this.weight(delta: ((94 as base.u64) << 46) ~sat- u)
+            }
+            band += 1
+        }
+    }
+    i = 0
+    band = 0
+    end = this.band(index: 0)
+    while (i < size) and (i < 2048) {
+        // The deterministic dither repeats after 8192 active bins.
+        // Advance it during parse-only seeks as well.
+        if this.noise_pos == 8192 {
+            this.noise_seed = 1
+            this.noise_pos = 0
+        }
+        this.noise_seed = (this.noise_seed ~mod* 314159) ~mod+ 1
+        this.noise_pos ~mod+= 1
+        if this.synthesizing {
+            u = 0 ~mod- this.util.sign_extend_rshift_u64(a: (this.noise_seed as base.u64) << 32, n: 1)
+            if (i == end) and (band < this.noise_bands) and (band < 4) {
+                band += 1
+                end = this.band(index: band)
+            }
+            scale = this.low_weight(channel: args.channel, bin: i)
+            if (i < active) and (band > 0) and (band <= 4) and (this.noise_gain[(args.channel * 4) + ((band ~sat- 1) & 3)] <> 0) {
+                value = this.product(x: weights[band - 1], y: u)
+                value = this.product(x: value, y: scale)
+            } else {
+                scale = this.product(x: gain, y: scale)
+                value = this.product(x: scale, y: this.product(x: dither, y: u))
+                if (i < active) and ((i >= 3) or (not this.version_one)) {
+                    if (pos >= 2048) or (pos >= this.coded_count[args.channel]) {
+                        return "#invalid WMA spectral data"
+                    }
+                    raw = this.raw[pos]
+                    pos += 1
+                    level = (raw & 0x7FFF_FFFF) as base.u64
+                    if level > (0x0FFF_FFFF_FFFF_FFFF / scale.max(no_less_than: 1)) {
+                        return "#WMA synthesis out of range"
+                    }
+                    if (raw >> 31) <> 0 {
+                        value ~mod-= level ~mod* scale
+                    } else {
+                        value ~mod+= level ~mod* scale
+                    }
+                }
+            }
+            this.levels[(args.channel << 11) + i] = value
+        }
+        i += 1
+    }
+    return ok
+}

@@ -41,6 +41,7 @@ pub const SOUND_ADPCM_IMA_WAV : base.u32 = 30
 pub const SOUND_ADPCM_IMA_QT : base.u32 = 31
 // 32 is unused (the viewer's ADPCM_ZORK).
 pub const SOUND_ALAC : base.u32 = 33
+pub const SOUND_AMR_WB : base.u32 = 34
 
 pub struct sound_entry?(
         v_format       : base.u32,
@@ -54,6 +55,7 @@ pub struct sound_entry?(
         child_offset : base.u64,
         v_dops_offset  : base.u64,
         v_dops_length  : base.u64,
+        v_amr_frames   : base.u32,
         little_endian : base.bool,
 ) + (
         fields : field_reader,
@@ -97,7 +99,13 @@ pub func sound_entry.block_bytes() base.u32 {
     return this.v_block_bytes
 }
 
-// The codec box payload of an Opus, FLAC, AMR-NB, TrueHD or ALAC entry
+// TS 26.244 section 6.7. The last sample may contain fewer frames.
+// Zero means the damr box did not carry a valid count.
+pub func sound_entry.amr_frames_per_sample() base.u32 {
+    return this.v_amr_frames
+}
+
+// The codec box payload of an Opus, FLAC, AMR-NB/WB, TrueHD or ALAC entry
 // (dOps, dfLa, damr, dmlp or alac, in a wave box for QuickTime's ALAC), as
 // an offset into the entry payload.
 pub func sound_entry.dops_offset() base.u64 {
@@ -253,6 +261,7 @@ pub func sound_entry.parse!(src: roslice base.u8, type: base.u32) base.status {
     this.v_format = SOUND_NONE
     this.v_dops_offset = 0
     this.v_dops_length = 0
+    this.v_amr_frames = 0
     this.v_frame_samples = 0
     this.v_block_bytes = 0
     this.little_endian = false
@@ -490,14 +499,23 @@ pub func sound_entry.parse!(src: roslice base.u8, type: base.u32) base.status {
             this.v_dops_length = 0
         }
         return ok
-    } else if (args.type == 0x664C_6143) or (args.type == 0x7361_6D72) or (args.type == 0x6D6C_7061) {
-        // fLaC, samr and mlpa, with their dfLa, damr and dmlp boxes.
+    } else if (args.type == 0x664C_6143) or (args.type == 0x7361_6D72) or (args.type == 0x7361_7762) or (args.type == 0x6D6C_7061) {
+        // fLaC, samr/sawb and mlpa, with their dfLa, damr and dmlp boxes.
         if args.type == 0x664C_6143 {
             this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x6466_4C61)
             this.v_format = SOUND_FLAC
-        } else if args.type == 0x7361_6D72 {
+        } else if (args.type == 0x7361_6D72) or (args.type == 0x7361_7762) {
             this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x6461_6D72)
             this.v_format = SOUND_AMR_NB
+            if args.type == 0x7361_7762 {
+                this.v_format = SOUND_AMR_WB
+            }
+            if (this.v_dops_offset <> 0) and (this.v_dops_length >= 9) {
+                this.v_amr_frames = this.u16_at(src: args.src, at: this.v_dops_offset ~sat+ 7) & 0xFF
+                if this.v_amr_frames > 15 {
+                    this.v_amr_frames = 0
+                }
+            }
         } else {
             this.v_dops_offset = this.find_child!(src: args.src, start: this.child_offset, end: args.src.length(), type: 0x646D_6C70)
             this.v_format = SOUND_TRUEHD

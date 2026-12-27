@@ -1,0 +1,191 @@
+// BIKi DCT audio. Little-endian, low bit first. See the format
+// descriptions "Bink Audio" and "Bink Container" on MultimediaWiki
+// and K. Shishkov, "Encoding Bink Audio" (2023). Block lengths
+// below count coefficients per channel, not allocation bytes.
+
+pub struct decoder?(
+        length : base.u64,
+        size_class : base.u64,
+        channels : base.u64,
+        bands : base.u64,
+        edge : array[32] base.u64,
+        steps : array[32] base.u64,
+        bit : base.u64,
+        failed : base.bool,
+        warm : base.bool,
+        precision : base.u64,
+        old_precision : array[2] base.u64,
+        tail : array[256] base.u64,
+) + (
+        real : array[2048] base.u64,
+        imag : array[2048] base.u64,
+        fract : array[2048] base.u64,
+)
+
+// Critical band limits in Hz. Convert to even-numbered coefficients.
+pri const HZ : roarray[32] base.u64 = [
+        100, 200, 300, 400, 510, 630, 770, 920,
+        1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150,
+        3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500,
+        24500, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Return the number of sample frames produced per transform.
+pub func decoder.configure!(rate: base.u32, channels: base.u32) base.u32 {
+    var half : base.u64
+    var i : base.u64
+    this.warm = false
+    this.length = 0
+    if (args.channels < 1) or (args.channels > 2) or (args.rate < 4000) or (args.rate > 65535) {
+        return 0
+    }
+    this.channels = args.channels as base.u64
+    this.size_class = 0
+    if args.rate >= 44100 {
+        this.size_class = 2
+    } else if args.rate >= 22050 {
+        this.size_class = 1
+    }
+    this.length = (512 as base.u64) ~mod<< (this.size_class & 3)
+    half = ((args.rate as base.u64) ~mod+ 1) >> 1
+    if half == 0 {
+        return 0
+    }
+    while (i < 24) and (HZ[i & 31] < half) and (half > 0) {
+        this.edge[i & 31] = ((HZ[i & 31] ~mod* (this.length >> 1)) / half) ~mod* 2
+        i ~mod+= 1
+    }
+    this.edge[i & 31] = this.length
+    this.bands = i ~mod+ 1
+    return ((this.length ~mod- (this.length >> 4)) & 2047) as base.u32
+}
+
+pri func decoder.take!(s: roslice base.u8, n: base.u64) base.u64 {
+    var i : base.u64
+    var v : base.u64
+    var offset : base.u64
+    i = this.bit >> 3
+    offset = this.bit & 7
+    this.bit ~mod+= args.n
+    if this.bit > (args.s.length() ~mod* 8) {
+        this.failed = true
+        return 0
+    }
+    if i < args.s.length() {
+        v = args.s[i] as base.u64
+    }
+    if (i ~mod+ 1) < args.s.length() {
+        v |= (args.s[i ~mod+ 1] as base.u64) ~mod<< 8
+    }
+    if (i ~mod+ 2) < args.s.length() {
+        v |= (args.s[i ~mod+ 2] as base.u64) ~mod<< 16
+    }
+    if (i ~mod+ 3) < args.s.length() {
+        v |= (args.s[i ~mod+ 3] as base.u64) ~mod<< 24
+    }
+    return (v >> (offset & 7)) & (((1 as base.u64) ~mod<< (args.n & 63)) ~mod- 1)
+}
+
+// The first two coefficients have 5 exponent bits, 23 mantissa
+// bits and a separate sign. Other coefficients use group widths
+// and one scale factor per critical band. Nonzero magnitudes alone
+// carry a sign bit.
+pri func decoder.spectrum!(src: roslice base.u8) {
+    var i : base.u64
+    var j : base.u64
+    var e : base.u64
+    var x : base.u64
+    var s : base.u64
+    var run : base.u64
+    var width : base.u64
+    var band : base.u64
+    var q : base.u64
+    var k : base.u64
+    var stop : base.u64
+    while i < 2 {
+        e = this.take!(s: args.src, n: 5)
+        x = this.take!(s: args.src, n: 23)
+        s = this.take!(s: args.src, n: 1)
+        x ~mod*= NORM[this.size_class & 3]
+        if s <> 0 {
+            x = 0 ~mod- x
+        }
+        this.real[i & 2047] = x
+        this.fract[i & 2047] = 66 ~mod- e
+        i ~mod+= 1
+    }
+    while j < this.bands {
+        q = this.take!(s: args.src, n: 8)
+        k = (this.size_class ~mod* 96) ~mod+ q.min(no_more_than: 95)
+        this.steps[j & 31] = STEP[k & 511]
+        j ~mod+= 1
+    }
+    while (i < this.length) and (not this.failed) {
+        run = this.take!(s: args.src, n: 1)
+        if run <> 0 {
+            k = this.take!(s: args.src, n: 4)
+            if k < 5 {
+                run = k ~mod+ 2
+            } else if k < 14 {
+                run = k ~mod+ 3
+            } else {
+                run = (32 as base.u64) ~mod<< (k & 1)
+            }
+        } else {
+            run = 1
+        }
+        width = this.take!(s: args.src, n: 4)
+        stop = i ~mod+ (run ~mod* 8)
+        while (i < stop) and (i < this.length) {
+            while ((band ~mod+ 1) < this.bands) and (i >= this.edge[band & 31]) {
+                band ~mod+= 1
+            }
+            x = 0
+            if width > 0 {
+                x = this.take!(s: args.src, n: width)
+            }
+            if x <> 0 {
+                s = this.take!(s: args.src, n: 1)
+                x ~mod*= this.steps[band & 31] & 0xFFFFFFFFFFFF
+                if s <> 0 {
+                    x = 0 ~mod- x
+                }
+            }
+            this.real[i & 2047] = x
+            this.fract[i & 2047] = this.steps[band & 31] >> 48
+            i ~mod+= 1
+        }
+    }
+}
+
+// One complete transform, without the packet's length field.
+// Return the exact number of bytes consumed, including alignment.
+// An error invalidates this stream. A fresh decoder may be used
+// at a packet boundary with one transform of preroll.
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var ch : base.u64
+    var consumed : base.u64
+    if (this.length == 0) or (args.src.length() < 4) or (args.src.length() > 0x1000000) {
+        return 0
+    }
+    if args.dst.length() < (((this.length ~mod- (this.length >> 4)) ~mod* this.channels) ~mod* 2) {
+        return 0
+    }
+    this.bit = 2
+    this.failed = false
+    while ch < this.channels {
+        this.spectrum!(src: args.src)
+        if this.failed {
+            return 0
+        }
+        this.inverse!()
+        this.window!(ch: ch, dst: args.dst)
+        ch ~mod+= 1
+    }
+    consumed = ((this.bit ~mod+ 31) >> 5) ~mod* 4
+    if consumed > args.src.length() {
+        return 0
+    }
+    this.warm = true
+    return (consumed & 0xFFFFFFFF) as base.u32
+}

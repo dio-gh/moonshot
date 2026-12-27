@@ -1,0 +1,136 @@
+// H.263 Annex J deblocking, horizontal edges before vertical edges.
+pri const RV_STRENGTH : roarray[32] base.u32 = [
+    0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 7,
+    7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12,
+]
+
+pri func decoder.rv_line!(dst: slice base.u8, start: base.u64, step: base.u64, along: base.u64,
+        strength: base.u32) {
+    var p : base.u64
+    var u : base.u64
+    var v : base.u64
+    var w : base.u64
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var ramp : base.u32
+    var delta : base.u32
+    var mag : base.u32
+    var outer : base.u32
+    var i : base.u32
+    p = args.start
+    while i < 8 {
+        u = p ~sat+ args.step
+        v = u ~sat+ args.step
+        w = v ~sat+ args.step
+        if (p >= args.dst.length()) or (u >= args.dst.length()) or
+                (v >= args.dst.length()) or (w >= args.dst.length()) {
+            this.bad = true
+            return nothing
+        }
+        a = args.dst[p] as base.u32
+        b = args.dst[u] as base.u32
+        c = args.dst[v] as base.u32
+        d = args.dst[w] as base.u32
+        delta = (a ~mod- d) ~mod+ ((c ~mod- b) ~mod* 4)
+        mag = this.abs(x: delta) >> 3
+        ramp = mag ~sat- ((mag ~sat- args.strength) ~mod* 2)
+        if ramp <> 0 {
+            outer = this.abs(x: a ~mod- d) >> 2
+            outer = outer.min(no_more_than: ramp >> 1)
+            if a < d {
+                outer = 0 ~mod- outer
+            }
+            if delta >= 0x80000000 {
+                ramp = 0 ~mod- ramp
+            }
+            args.dst[p] = this.pixels.pixel(x: a ~mod- outer)
+            args.dst[u] = this.pixels.pixel(x: b ~mod+ ramp)
+            args.dst[v] = this.pixels.pixel(x: c ~mod- ramp)
+            args.dst[w] = this.pixels.pixel(x: d ~mod+ outer)
+        }
+        p ~sat+= args.along
+        i += 1
+    }
+}
+
+pri func decoder.rv_grid!(dst: slice base.u8, map: slice base.u8, plane: base.u64,
+        chroma: base.bool, vertical: base.bool) {
+    var w : base.u32
+    var h : base.u32
+    var x : base.u32
+    var y : base.u32
+    var shift : base.u32[..= 1]
+    var mb : base.u32
+    var other : base.u32
+    var q : base.u32
+    var start : base.u64
+    var stride : base.u64
+    var step : base.u64
+    var along : base.u64
+    shift = 1
+    if args.chroma {
+        shift = 0
+    }
+    w = this.cols ~mod<< shift
+    h = this.rows ~mod<< shift
+    stride = (w as base.u64) * 8
+    if args.vertical {
+        step = 1
+        along = stride
+    } else {
+        step = stride
+        along = 1
+        y = 1
+    }
+    while y < h {
+        x = 0
+        if args.vertical {
+            x = 1
+        }
+        while x < w {
+            mb = ((y >> shift) ~mod* this.cols) ~mod+ (x >> shift)
+            q = this.map_word(map: args.map, mb: mb, index: 0)
+            if q == 0 {
+                other = mb
+                if args.vertical {
+                    if args.chroma or ((x & 1) == 0) {
+                        other ~sat-= 1
+                    }
+                } else if args.chroma or ((y & 1) == 0) {
+                    other ~sat-= this.cols
+                }
+                q = this.map_word(map: args.map, mb: other, index: 0)
+            }
+            if q <> 0 {
+                if args.chroma {
+                    q = RV_CHROMA_Q[q & 31]
+                }
+                start = args.plane ~sat+ ((stride ~mod* (y as base.u64)) ~mod* 8)
+                start ~sat+= (x as base.u64) * 8
+                start ~sat-= step ~mod* 2
+                this.rv_line!(dst: args.dst, start: start, step: step, along: along, strength: RV_STRENGTH[q & 31])
+            }
+            x ~sat+= 1
+        }
+        y ~sat+= 1
+    }
+}
+
+pri func decoder.rv_filter!(dst: slice base.u8, map: slice base.u8) {
+    var p : base.u32
+    var offset : base.u64
+    var count : base.u64
+    count = (this.cols as base.u64) * (this.rows as base.u64)
+    while p < 3 {
+        if p == 1 {
+            offset = count ~mod* 256
+        } else if p == 2 {
+            offset = count ~mod* 320
+        }
+        this.rv_grid!(dst: args.dst, map: args.map, plane: offset, chroma: p <> 0, vertical: false)
+        this.rv_grid!(dst: args.dst, map: args.map, plane: offset, chroma: p <> 0, vertical: true)
+        p += 1
+    }
+}

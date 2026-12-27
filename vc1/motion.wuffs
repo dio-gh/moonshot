@@ -1,0 +1,545 @@
+// SMPTE ST 421:2006 progressive P and B pictures, 8.3.5 and 8.4.5.
+// One word holds two signed quarter-pixel displacements, x in bits
+// 0..15 and y in bits 16..31. An intra block contributes (0,0).
+pri func decoder.mvx(v: base.u32) base.u32 {
+    return this.util.sign_extend_rshift_u32(a: args.v ~mod<< 16, n: 16)
+}
+
+pri func decoder.mvy(v: base.u32) base.u32 {
+    return this.util.sign_extend_rshift_u32(a: args.v, n: 16)
+}
+
+pri func decoder.vector(x: base.u32, y: base.u32) base.u32 {
+    return (args.x & 65535) | (args.y ~mod<< 16)
+}
+
+pri func decoder.mv_bits_x() base.u32[..= 13] {
+    if this.mv_range < 2 {
+        return 9 + (this.mv_range & 1)
+    }
+    return 12 + (this.mv_range & 1)
+}
+
+// Each nonzero class starts at 2^class - 1. Its least significant
+// payload bit specifies the sign. Only the last class shortens in
+// half-sample mode.
+pri func decoder.difference!(src: roslice base.u8, group: base.u32[..= 5]) base.u32 {
+    var n    : base.u32[..= 8]
+    var bits : base.u32
+    var mag  : base.u32
+
+    if args.group == 0 {
+        return 0
+    }
+    n = args.group + 1
+    if args.group == 5 {
+        n = 8
+        if this.halfpel {
+            n = 7
+        }
+    }
+    bits = this.bits!(src: args.src, n: n)
+    mag = (bits >> 1) + (((1 as base.u32) << args.group) - 1)
+    if (bits & 1) <> 0 {
+        return (0 as base.u32) ~mod- mag
+    }
+    return mag
+}
+
+// Table 75 and Figure 50. Return the packed differential in the low
+// word, the continuation flag in bit 32 and the intra flag in bit 33.
+pri func decoder.motion_data!(src: roslice base.u8) base.u64 {
+    var index : base.u32
+    var flags : base.u64
+    var x     : base.u32
+    var y     : base.u32
+    var half  : base.u32[..= 1]
+
+    index = this.vlc!(src: args.src, tab: this.mv_table)
+    if index >= 73 {
+        this.bad = true
+        return 0
+    }
+    index += 1
+    if index >= 37 {
+        flags = 0x1_0000_0000
+        index -= 37
+    }
+    if index == 36 {
+        return flags | 0x2_0000_0000
+    }
+    if this.halfpel {
+        half = 1
+    }
+    if index == 35 {
+        x = this.bits!(src: args.src, n: this.mv_bits_x() ~sat- half)
+        y = this.bits!(src: args.src, n: (8 + this.mv_range) - half)
+    } else if index < 35 {
+        x = this.difference!(src: args.src, group: index % 6)
+        y = this.difference!(src: args.src, group: index / 6)
+    }
+    return flags | (this.vector(x: x ~mod<< half, y: y ~mod<< half) as base.u64)
+}
+
+// Bias signed comparisons into unsigned order. Median4 discards the
+// two extremes and takes the mean of the other two, truncating to zero.
+pri func decoder.mv_middle(a: base.u32, b: base.u32, c: base.u32, d: base.u32,
+        count: base.u32) base.u32 {
+    var x   : base.u32
+    var y   : base.u32
+    var lo  : base.u32
+    var hi  : base.u32
+    var sum : base.u32
+
+    x = args.a ^ 0x8000_0000
+    y = args.b ^ 0x8000_0000
+    sum = args.a ~mod+ args.b
+    if args.count >= 3 {
+        lo = x.min(no_more_than: y)
+        hi = x.max(no_less_than: y)
+        x = args.c ^ 0x8000_0000
+        lo = lo.min(no_more_than: x)
+        hi = hi.max(no_less_than: x)
+        sum ~mod+= args.c
+        if args.count == 4 {
+            x = args.d ^ 0x8000_0000
+            lo = lo.min(no_more_than: x)
+            hi = hi.max(no_less_than: x)
+            sum ~mod+= args.d
+        }
+        sum ~mod-= lo ~mod+ hi
+        if args.count == 3 {
+            return sum
+        }
+    }
+    return this.util.sign_extend_rshift_u32(a: sum ~mod+ (sum >> 31), n: 1)
+}
+
+pri func decoder.middle_vector(a: base.u32, b: base.u32, c: base.u32, d: base.u32,
+        count: base.u32) base.u32 {
+    return this.vector(
+            x: this.mv_middle(a: this.mvx(v: args.a), b: this.mvx(v: args.b),
+            c: this.mvx(v: args.c), d: this.mvx(v: args.d), count: args.count),
+            y: this.mv_middle(a: this.mvy(v: args.a), b: this.mvy(v: args.b),
+            c: this.mvy(v: args.c), d: this.mvy(v: args.d), count: args.count))
+}
+
+// Permit the reference block to extend beyond the picture while keeping
+// one sample on the grid. 'margin' is (block size - 1) in quarter pixels.
+pri func decoder.pullback(v: base.u32, pos: base.u32, span: base.u32, margin: base.u32) base.u32 {
+    var biased : base.u32
+    biased = (args.v ~mod+ args.pos) ~mod+ args.margin
+    if (biased >> 31) <> 0 {
+        biased = 0
+    }
+    biased = biased.min(no_more_than: (args.span ~mod+ args.margin) ~sat- 4)
+    return (biased ~mod- args.pos) ~mod- args.margin
+}
+
+pri func decoder.mv_context(mb: base.u32, block: base.u32, back: base.bool) base.u32 {
+    if (args.mb >= 0x4000) or (args.block >= 4) {
+        return 0
+    }
+    if args.back {
+        return this.mv1[args.mb][args.block]
+    }
+    return this.mv0[args.mb][args.block]
+}
+
+pri func decoder.mv_distance(v: base.u32, x: base.u32, y: base.u32) base.u32 {
+    return this.pixels.magnitude(x: this.mvx(v: args.v) ~mod- args.x) ~mod+
+            this.pixels.magnitude(x: this.mvy(v: args.v) ~mod- args.y)
+}
+
+pri func decoder.mv_wrap(x: base.u32, bits: base.u32[..= 13]) base.u32 {
+    var r : base.u32
+    r = ((1 as base.u32) << args.bits) >> 1
+    return ((args.x ~mod+ r) & ((r ~mod* 2) ~mod- 1)) ~mod- r
+}
+
+// Figures 51-55. A is above, C is to the left. The diagonal candidate
+// B depends on which subblock is being predicted and on the frame edges.
+pri func decoder.predict_mv!(src: roslice base.u8, block: base.u32[..= 3],
+        back: base.bool, delta: base.u32) base.u32 {
+    var above  : base.bool
+    var left   : base.bool
+    var a      : base.u32
+    var b      : base.u32
+    var c      : base.u32
+    var top    : base.u32
+    var p      : base.u32
+    var x      : base.u32
+    var y      : base.u32
+    var unit   : base.u32
+    var margin : base.u32
+    var flag   : base.u32
+
+    above = (this.my <> 0) or (args.block >= 2)
+    left = (this.mx <> 0) or ((args.block & 1) <> 0)
+    if left {
+        if (args.block & 1) <> 0 {
+            c = this.mv_context(mb: this.mb, block: args.block ^ 1, back: args.back)
+        } else {
+            c = this.mv_context(mb: this.mb ~sat- 1, block: args.block + 1, back: args.back)
+        }
+    }
+    p = c
+    if above {
+        top = this.mb ~sat- this.mbwidth
+        if args.block >= 2 {
+            a = this.mv_context(mb: this.mb, block: args.block - 2, back: args.back)
+            b = this.mv_context(mb: this.mb, block: args.block ^ 3, back: args.back)
+        } else {
+            a = this.mv_context(mb: top, block: args.block + 2, back: args.back)
+            if this.four and (args.block == 0) {
+                if this.mx <> 0 {
+                    top = top ~sat- 1
+                }
+                b = this.mv_context(mb: top, block: 3, back: args.back)
+            } else if (this.mx + 1) < this.mbwidth {
+                b = this.mv_context(mb: top ~mod+ 1, block: 2, back: args.back)
+            } else if this.four {
+                b = this.mv_context(mb: top, block: 2, back: args.back)
+            } else {
+                b = this.mv_context(mb: top ~sat- 1, block: 3, back: args.back)
+            }
+        }
+        p = a
+        if this.mbwidth > 1 {
+            p = this.middle_vector(a: a, b: b, c: c, d: 0, count: 3)
+        }
+    }
+    unit = 64
+    margin = 60
+    if this.four {
+        margin = 28
+    } else if (this.ptype == 2) and (this.profile == 4) {
+        unit = 32
+        margin = 28
+    }
+    x = this.pullback(v: this.mvx(v: p),
+            pos: (this.mx ~mod* unit) ~mod+ ((args.block & 1) * 32),
+            span: this.mbwidth ~mod* unit, margin: margin)
+    y = this.pullback(v: this.mvy(v: p),
+            pos: (this.my ~mod* unit) ~mod+ ((args.block >> 1) * 32),
+            span: this.mbheight ~mod* unit, margin: margin)
+    if (this.ptype == 1) and above and left and
+            ((this.mv_distance(v: a, x: x, y: y) > 32) or (this.mv_distance(v: c, x: x, y: y) > 32)) {
+        flag = this.bit!(src: args.src)
+        p = c
+        if flag <> 0 {
+            p = a
+        }
+        x = this.mvx(v: p)
+        y = this.mvy(v: p)
+    }
+    return this.vector(x: this.mv_wrap(x: x ~mod+ this.mvx(v: args.delta), bits: this.mv_bits_x()),
+            y: this.mv_wrap(x: y ~mod+ this.mvy(v: args.delta), bits: 8 + this.mv_range))
+}
+
+// 8.3.5.4.3-5. Prefer even quarter-pixel displacements when halving
+// the luma vector. FASTUVMC additionally removes odd phases toward zero.
+pri func decoder.uv_component(v: base.u32) base.u32 {
+    var u : base.u32
+    u = args.v
+    if (u & 3) == 3 {
+        u ~mod+= 1
+    }
+    u = this.util.sign_extend_rshift_u32(a: u, n: 1)
+    if (this.flags & 0x8000) <> 0 {
+        u = (u ~mod+ (u >> 31)) & 0xFFFF_FFFE
+    }
+    return u
+}
+
+pri func decoder.uv_vector(v: base.u32) base.u32 {
+    return this.vector(x: this.uv_component(v: this.mvx(v: args.v)),
+            y: this.uv_component(v: this.mvy(v: args.v)))
+}
+
+// Main profile stores a pulled-back version of the representative luma
+// vector for direct prediction. The limit here is on whole pixels only.
+pri func decoder.buffered(v: base.u32, pos: base.u32, span: base.u32) base.u32 {
+    var x : base.u32
+    x = this.pullback(v: args.v & 0xFFFF_FFFC, pos: args.pos ~mod* 32,
+            span: (args.span ~mod* 32) ~mod+ 4, margin: 32)
+    return x | (args.v & 3)
+}
+
+pri func decoder.save_vector!(v: base.u32) {
+    var chroma : base.u32
+    var anchor : base.u32
+
+    chroma = this.uv_vector(v: args.v)
+    this.mv0[this.mb][4] = chroma
+    this.mv0[this.mb][5] = chroma
+    anchor = args.v
+    if this.profile == 4 {
+        anchor = this.vector(
+                x: this.buffered(v: this.mvx(v: args.v), pos: this.mx, span: this.mbwidth),
+                y: this.buffered(v: this.mvy(v: args.v), pos: this.my, span: this.mbheight))
+    }
+    this.anchor_mv[this.mb][0] = anchor
+}
+
+// In four-vector macroblocks ACPRED is present only if at least one
+// intra block has an intra neighbor above or to its left.
+pri func decoder.can_predict_ac() base.bool {
+    var i    : base.u32
+    var j    : base.u32[..= 5]
+    var mask : base.u32
+    var mb   : base.u32
+
+    mask = 32
+    while i < 6 {
+        if (this.intra & mask) <> 0 {
+            if (i == 1) or (i == 3) {
+                if (this.intra & (mask ~mod<< 1)) <> 0 {
+                    return true
+                }
+            } else if this.mx <> 0 {
+                j = i
+                if i < 4 {
+                    j = i + 1
+                }
+                if (this.block_info[this.mb ~sat- 1][j] & 1) <> 0 {
+                    return true
+                }
+            }
+            if (i == 2) or (i == 3) {
+                if (this.intra & (mask ~mod<< 2)) <> 0 {
+                    return true
+                }
+            } else if this.my <> 0 {
+                j = i
+                if i < 2 {
+                    j = i + 2
+                }
+                mb = this.mb ~sat- this.mbwidth
+                if (this.block_info[mb & 0x3FFF][j] & 1) <> 0 {
+                    return true
+                }
+            }
+        }
+        mask >>= 1
+        i += 1
+    }
+    return false
+}
+
+pri func decoder.four_vectors!(src: roslice base.u8, skip: base.bool) {
+    var vectors : array[4] base.u32
+    var count   : base.u32
+    var cbp     : base.u32
+    var i       : base.u32
+    var mask    : base.u32
+    var data    : base.u64
+    var v       : base.u32
+    var bit     : base.u32
+
+    if not args.skip {
+        cbp = this.vlc!(src: args.src, tab: this.cbp_table)
+    }
+    // Chroma bits signal residuals. The four luma bits signal the
+    // presence of per-block motion data, which carries its own flag.
+    this.coded = cbp & 3
+    mask = 32
+    while i < 4 {
+        data = 0
+        if (cbp & mask) <> 0 {
+            data = this.motion_data!(src: args.src)
+        }
+        if (data & 0x1_0000_0000) <> 0 {
+            this.coded |= mask
+        }
+        if (data & 0x2_0000_0000) <> 0 {
+            this.intra |= mask
+        } else {
+            v = this.predict_mv!(src: args.src, block: i, back: false,
+                    delta: (data & 0xFFFF_FFFF) as base.u32)
+            this.mv0[this.mb][i] = v
+            vectors[count & 3] = v
+            count ~mod+= 1
+        }
+        mask >>= 1
+        i += 1
+    }
+    if count < 2 {
+        this.intra |= 3
+        v = 0
+    } else {
+        v = this.middle_vector(a: vectors[0], b: vectors[1], c: vectors[2], d: vectors[3], count: count)
+    }
+    this.save_vector!(v: v)
+    if (this.intra | this.coded) <> 0 {
+        this.mb_quant!(src: args.src)
+        if (this.intra <> 0) and this.can_predict_ac() {
+            bit = this.bit!(src: args.src)
+            this.acpred = bit <> 0
+        }
+    }
+}
+
+pri func decoder.direct_component(v: base.u32, factor: base.u32, pos: base.u32,
+        span: base.u32) base.u32 {
+    var x : base.u32
+
+    x = args.factor ~mod* args.v
+    if this.halfpel {
+        x = this.util.sign_extend_rshift_u32(a: x ~mod+ 255, n: 9) ~mod<< 1
+    } else {
+        x = this.util.sign_extend_rshift_u32(a: x ~mod+ 128, n: 8)
+    }
+    return this.pullback(v: x, pos: args.pos ~mod* 64, span: args.span ~mod* 64, margin: 60)
+}
+
+pri func decoder.direct_vector(factor: base.u32) base.u32 {
+    var v : base.u32
+    v = this.anchor_mv[this.mb][0]
+    return this.vector(
+            x: this.direct_component(v: this.mvx(v: v), factor: args.factor, pos: this.mx, span: this.mbwidth),
+            y: this.direct_component(v: this.mvy(v: v), factor: args.factor, pos: this.my, span: this.mbheight))
+}
+
+// Tables 29 and 30. For intra macroblocks with DC only, the quantizer
+// precedes ACPRED. With residual syntax it comes after the pattern.
+pri func decoder.inter_pattern!(src: roslice base.u8, more: base.bool) {
+    var bit : base.u32
+    if not args.more {
+        if this.intra <> 0 {
+            this.mb_quant!(src: args.src)
+            bit = this.bit!(src: args.src)
+            this.acpred = bit <> 0
+        }
+        return nothing
+    }
+    if this.intra <> 0 {
+        bit = this.bit!(src: args.src)
+        this.acpred = bit <> 0
+    }
+    this.coded = this.vlc!(src: args.src, tab: this.cbp_table)
+    this.mb_quant!(src: args.src)
+}
+
+pri func decoder.p_vector!(src: roslice base.u8, skip: base.bool) {
+    var data : base.u64
+    var i    : base.u32
+    var v    : base.u32
+
+    if not args.skip {
+        data = this.motion_data!(src: args.src)
+    }
+    if (data & 0x2_0000_0000) <> 0 {
+        this.intra = 63
+    } else {
+        v = this.predict_mv!(src: args.src, block: 0, back: false,
+                delta: (data & 0xFFFF_FFFF) as base.u32)
+        while i < 4 {
+            this.mv0[this.mb][i] = v
+            i += 1
+        }
+    }
+    this.save_vector!(v: v)
+    this.inter_pattern!(src: args.src, more: (data & 0x1_0000_0000) <> 0)
+}
+
+// B pictures maintain both contexts even for unidirectional prediction.
+// The unused direction receives its direct-mode vector.
+pri func decoder.b_vectors!(src: roslice base.u8, skip: base.bool, direct: base.bool) {
+    var data   : base.u64
+    var i      : base.u32
+    var mode   : base.u32
+    var first  : base.u32
+    var second : base.u32
+    var f      : base.u32
+    var b      : base.u32
+    var more   : base.bool
+
+    if args.direct {
+        this.fwd = true
+        this.bwd = true
+        more = not args.skip
+    } else {
+        if not args.skip {
+            data = this.motion_data!(src: args.src)
+            more = (data & 0x1_0000_0000) <> 0
+            if (data & 0x2_0000_0000) <> 0 {
+                this.intra = 63
+                this.inter_pattern!(src: args.src, more: more)
+                return nothing
+            }
+            first = (data & 0xFFFF_FFFF) as base.u32
+        }
+        mode = this.ones!(src: args.src, limit: 2)
+        if mode == 2 {
+            this.fwd = true
+            this.bwd = true
+            if more {
+                data = this.motion_data!(src: args.src)
+                if (data & 0x2_0000_0000) <> 0 {
+                    this.bad = true
+                    return nothing
+                }
+                second = (data & 0xFFFF_FFFF) as base.u32
+                more = (data & 0x1_0000_0000) <> 0
+            }
+        } else {
+            this.fwd = (this.fraction < 128) and (mode == 0)
+            if this.fraction >= 128 {
+                this.fwd = mode == 1
+            }
+            this.bwd = not this.fwd
+            second = first
+        }
+    }
+    if this.fwd and (not args.direct) {
+        f = this.predict_mv!(src: args.src, block: 0, back: false, delta: second)
+    } else {
+        f = this.direct_vector(factor: this.fraction)
+    }
+    if this.bwd and (not args.direct) {
+        b = this.predict_mv!(src: args.src, block: 0, back: true, delta: first)
+    } else {
+        b = this.direct_vector(factor: this.fraction ~mod- 256)
+    }
+    while i < 6 {
+        if i == 4 {
+            f = this.uv_vector(v: f)
+            b = this.uv_vector(v: b)
+        }
+        this.mv0[this.mb][i] = f
+        this.mv1[this.mb][i] = b
+        i += 1
+    }
+    this.inter_pattern!(src: args.src, more: more)
+}
+
+pri func decoder.inter_mb!(src: roslice base.u8) {
+    var i    : base.u32
+    var mode : base.u32
+    var skip : base.u32
+
+    while i < 6 {
+        this.mv0[this.mb][i] = 0
+        this.mv1[this.mb][i] = 0
+        i += 1
+    }
+    if this.mixed or (this.ptype == 2) {
+        mode = this.plane_bit!(src: args.src, id: 0)
+    }
+    skip = this.plane_bit!(src: args.src, id: 1)
+    if this.ptype == 2 {
+        this.b_vectors!(src: args.src, skip: skip <> 0, direct: mode <> 0)
+    } else {
+        this.fwd = true
+        this.four = mode <> 0
+        if this.four {
+            this.four_vectors!(src: args.src, skip: skip <> 0)
+        } else {
+            this.p_vector!(src: args.src, skip: skip <> 0)
+        }
+    }
+    if (this.tt == 16) and ((this.coded & (this.intra ^ 63)) <> 0) {
+        this.tt = this.vlc!(src: args.src, tab: 54 ~mod+ this.tt_set)
+    }
+}

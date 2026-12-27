@@ -1,0 +1,417 @@
+// Video packets and macroblocks, ISO/IEC 14496-2. The layer and picture
+// headers must have been accepted by scan on the same input buffer.
+pri func decoder.skip_padding!(src: slice base.u8) {
+    var n : base.u32
+    var marker : base.u32
+    var prefix : base.u32
+    var old : base.u32
+    var v : base.u32
+    var flag : base.bool
+    if (not this.resync) or (this.mb == 0) {
+        return nothing
+    }
+    n = 8 - (this.pos & 7)
+    prefix = this.peek(src: args.src) >> ((32 ~sat- n) & 31)
+    if prefix <> (((1 as base.u32) ~mod<< ((n ~sat- 1) & 7)) ~sat- 1) {
+        return nothing
+    }
+    marker = this.fwd
+    if this.kind == 2 {
+        marker = marker.max(no_less_than: this.bwd).max(no_less_than: 2)
+    }
+    marker ~sat+= 16
+    old = this.pos
+    this.pos ~sat+= n
+    prefix = this.peek(src: args.src) >> ((32 ~sat- marker) & 31)
+    if prefix <> 1 {
+        this.pos = old
+        return nothing
+    }
+    this.skip!(n: marker)
+    n = this.width_for(maximum: (this.cols ~mod* this.rows) ~sat- 1)
+    v = this.read!(src: args.src, n: n)
+    if (v > this.mb) and (this.kind == 2) {
+        // B macroblocks co-located with skipped P macroblocks use no bits.
+        this.pos = old
+        return nothing
+    }
+    if v <> this.mb {
+        this.bad = true
+        return nothing
+    }
+    this.packet_start = this.mb
+    v = this.read!(src: args.src, n: 5)
+    if v <> 0 {
+        this.scale = v
+    }
+    flag = this.bit!(src: args.src)
+    if flag {
+        flag = this.bit!(src: args.src)
+        while flag and (not this.bad) {
+            flag = this.bit!(src: args.src)
+        }
+        this.marker!(src: args.src)
+        this.skip!(n: this.time_bits)
+        this.marker!(src: args.src)
+        v = this.read!(src: args.src, n: 2)
+        if this.gmc_picture and (v == 3) {
+            v = 1
+        }
+        if v <> this.kind {
+            this.bad = true
+        }
+        v = this.read!(src: args.src, n: 3)
+        this.threshold = INTRA_THRESHOLD[v & 7]
+        if this.kind <> 0 {
+            this.fwd = this.read!(src: args.src, n: 3)
+            if this.kind == 2 {
+                this.bwd = this.read!(src: args.src, n: 3)
+            }
+        }
+        if (this.fwd == 0) or (this.bwd == 0) {
+            this.bad = true
+        }
+    }
+}
+
+pri func decoder.change_scale!(diff: base.u32) {
+    if args.diff < 2 {
+        this.scale ~sat-= (args.diff & 1) + 1
+        this.scale = this.scale.max(no_less_than: 1)
+    } else {
+        this.scale ~sat+= (args.diff & 1) + 1
+        this.scale = this.scale.min(no_more_than: 31)
+    }
+}
+
+pri func decoder.put_block!(dst: slice base.u8, block: base.u32,
+        x: base.u32, y: base.u32, inter: base.bool, dc_only: base.bool) {
+    var x : base.u32
+    var y : base.u32
+    var offset : base.u64
+    var stride : base.u32
+    var base_offset : base.u64
+    if args.block < 4 {
+        x = args.x ~mod+ ((args.block & 1) << 3)
+        y = args.y
+        if this.field_dct {
+            y ~mod+= (args.block & 2) >> 1
+        } else {
+            y ~mod+= (args.block & 2) << 2
+        }
+        stride = this.cols ~mod* 16
+    } else {
+        x = args.x >> 1
+        y = args.y >> 1
+        stride = this.cols ~mod* 8
+        base_offset = (this.cols as base.u64) * (this.rows as base.u64)
+        if args.block == 4 {
+            base_offset ~mod*= 256
+        } else {
+            base_offset ~mod*= 320
+        }
+    }
+    offset = (base_offset ~sat+ (x as base.u64)) ~sat+ ((stride as base.u64) * (y as base.u64))
+    if this.field_dct and (args.block < 4) {
+        stride ~mod*= 2
+    }
+    if offset >= args.dst.length() {
+        this.bad = true
+        return nothing
+    }
+    // An uncoded intra block without AC prediction has only the clipped
+    // DC term. For DC in 0..2047 this is exactly the integer IDCT's
+    // (((DC * 8) + 32) * 16383) >> 20. XviD has its own rounding.
+    if args.dc_only and (not this.pixels.xvid) {
+        this.pixels.constant_block!(dst: args.dst[offset ..], stride: stride,
+                inter: false, value: (this.coeff[0] ~mod+ 3) >> 3)
+        return nothing
+    }
+    if this.pixels.xvid or (this.rv_version <> 0) {
+        this.pixels.reconstruct!(dst: args.dst[offset ..], stride: stride,
+                coeffs: this.coeff[..] as ptr array[64] base.u32, inter: args.inter)
+        return nothing
+    }
+    this.pixels.raster_block!(dst: args.dst[offset ..], stride: stride,
+            coeffs: this.coeff[..] as ptr array[64] base.u32, inter: args.inter)
+}
+
+pri func decoder.macroblock!(src: slice base.u8, dst: slice base.u8,
+        past: slice base.u8, future: slice base.u8, map: slice base.u8,
+        col: base.u32, row: base.u32) base.status {
+    var i : base.u32
+    var cbp : base.u32
+    var mode : base.u32
+    var c : base.u32
+    var flags : base.u32
+    var skip : base.bool
+    var ac : base.bool
+    var split : base.bool
+    var intra : base.bool
+    var separate_dc : base.bool
+    var flag : base.bool
+    var forward : base.bool
+    var backward : base.bool
+    var coded : base.bool
+    var global : base.bool
+    var x : base.u32
+    var y : base.u32
+    var slot : base.u32
+    x = args.col ~mod* 16
+    y = args.row ~mod* 16
+    this.field_dct = false
+    this.field_motion = false
+    this.field_select = 0
+    if (not this.partitioned) or (this.kind == 2) {
+        this.skip_padding!(src: args.src)
+    }
+    separate_dc = this.scale < this.threshold
+    while i < 16 {
+        this.vectors[i] = 0
+        i += 1
+    }
+    if this.kind == 2 {
+        if (args.col == 0) or (this.mb == this.packet_start) {
+            this.b_pred[0] = 0
+            this.b_pred[1] = 0
+            this.b_pred[2] = 0
+            this.b_pred[3] = 0
+            this.b_pred[4] = 0
+            this.b_pred[5] = 0
+            this.b_pred[6] = 0
+            this.b_pred[7] = 0
+        }
+        flags = this.map_word(map: args.map, mb: this.mb, index: 0)
+        if (flags & 1) <> 0 {
+            forward = true
+        } else {
+            skip = this.bit!(src: args.src)
+            if not skip {
+                flag = this.bit!(src: args.src)
+                while mode < 4 {
+                    c = this.read!(src: args.src, n: 1)
+                    if c <> 0 {
+                        break
+                    }
+                    mode += 1
+                }
+                if mode >= 4 {
+                    return "#invalid MPEG-4 Visual macroblock"
+                }
+                if not flag {
+                    cbp = this.read!(src: args.src, n: 6)
+                }
+                if (cbp <> 0) and (mode <> 0) {
+                    flag = this.bit!(src: args.src)
+                    if flag {
+                        c = this.read!(src: args.src, n: 1)
+                        this.change_scale!(diff: 1 + ((c & 1) << 1))
+                    }
+                }
+                if this.interlaced {
+                    if cbp <> 0 {
+                        this.field_dct = this.bit!(src: args.src)
+                    }
+                    if mode <> 0 {
+                        flag = this.bit!(src: args.src)
+                        if flag {
+                            this.select_fields!(src: args.src, forward: mode <> 2, backward: mode <> 3)
+                        }
+                    }
+                }
+            }
+            forward = mode <> 2
+            backward = mode <> 3
+            if mode == 0 {
+                split = this.qpel or ((flags & 2) <> 0)
+                if this.interlaced and ((flags & 4) <> 0) {
+                    this.direct_fields!(src: args.src, map: args.map, flags: flags, diff: not skip)
+                } else {
+                    this.direct!(src: args.src, map: args.map, diff: not skip)
+                }
+            } else {
+                if forward {
+                    if this.field_motion {
+                        this.b_fields!(src: args.src, back: false)
+                    } else {
+                        this.b_vectors!(src: args.src, back: false)
+                    }
+                }
+                if backward {
+                    if this.field_motion {
+                        this.b_fields!(src: args.src, back: true)
+                    } else {
+                        this.b_vectors!(src: args.src, back: true)
+                    }
+                }
+            }
+        }
+    } else if this.partitioned {
+        flags = this.map_word(map: args.map, mb: this.mb, index: 0)
+        split = (flags & 2) <> 0
+        intra = (flags & 4) <> 0
+        ac = (flags & 8) <> 0
+        separate_dc = (flags & 16) <> 0
+        cbp = (flags >> 5) & 63
+        this.scale = (flags >> 11) & 31
+        forward = not intra
+        if separate_dc {
+            this.dc_pos = this.map_word(map: args.map, mb: this.cols ~mod* this.rows, index: this.mb)
+        }
+        i = 0
+        while i < 8 {
+            this.vectors[i] = this.map_word(map: args.map, mb: this.mb, index: i + 1)
+            i += 1
+        }
+    } else {
+        while true {
+            if this.kind == 1 {
+                skip = this.bit!(src: args.src)
+                if skip {
+                    global = this.gmc_picture
+                    if not global {
+                        flags = 1
+                    }
+                    break
+                }
+            }
+            c = this.tables.mcbpc(bits: this.peek(src: args.src) >> 16, intra: this.kind == 0)
+            if (c == 0) or this.bad {
+                return "#invalid MPEG-4 Visual macroblock"
+            }
+            this.skip!(n: c >> 24)
+            mode = (c >> 2) & 7
+            if mode <> 6 {
+                break
+            }
+        }
+        if not skip {
+            cbp = c & 3
+            intra = (mode == 3) or (mode == 4)
+            split = (mode == 2) or (mode == 5)
+            if intra {
+                ac = this.bit!(src: args.src)
+            } else if this.gmc_picture and (not split) {
+                global = this.bit!(src: args.src)
+            }
+            c = this.tables.cbpy(bits: this.peek(src: args.src) >> 16)
+            if c == 0 {
+                return "#invalid MPEG-4 Visual macroblock"
+            }
+            this.skip!(n: c >> 24)
+            cbp |= (c & 15) << 2
+            if not intra {
+                cbp ^= 60
+            }
+            if (mode == 1) or (mode >= 4) {
+                c = this.read!(src: args.src, n: 2)
+                this.change_scale!(diff: c)
+            }
+            if this.interlaced {
+                if intra or (cbp <> 0) {
+                    this.field_dct = this.bit!(src: args.src)
+                }
+                if (not intra) and (not split) {
+                    flag = this.bit!(src: args.src)
+                    if flag {
+                        this.select_fields!(src: args.src, forward: true, backward: false)
+                    }
+                }
+            }
+            if (not intra) and (not global) {
+                if this.field_motion {
+                    this.p_fields!(src: args.src, map: args.map, col: args.col)
+                    flags = 4 | (this.field_select ~mod<< 3)
+                } else {
+                    this.p_vectors!(src: args.src, map: args.map, col: args.col, four: split)
+                }
+                if split {
+                    flags = 2
+                }
+            }
+        }
+        forward = (not intra) and (not global)
+        if global {
+            this.warp_block!(dst: args.dst, ref: args.past, x: x, y: y)
+        }
+        this.save_vectors!(map: args.map, flags: flags)
+    }
+    if this.bad {
+        return "#invalid MPEG-4 Visual macroblock"
+    }
+    if forward {
+        this.compensate!(dst: args.dst, ref: args.past, x: x, y: y, four: split, back: false, avg: false)
+    }
+    if backward {
+        this.compensate!(dst: args.dst, ref: args.future, x: x, y: y, four: split, back: true, avg: forward)
+    }
+    i = 0
+    while i < 6 {
+        if (not intra) and (this.kind <> 2) {
+            slot = ((this.mb & 1023) * 96) + (i * 16)
+            this.edge[slot + 15] = 0
+        }
+        coded = (cbp & ((32 as base.u32) >> i)) <> 0
+        if intra or coded {
+            this.texture!(src: args.src, block: i, intra: intra, separate_dc: separate_dc,
+                    ac: ac, coded: coded)
+            if this.bad {
+                return "#invalid MPEG-4 Visual macroblock"
+            }
+            this.put_block!(dst: args.dst, block: i, x: x, y: y, inter: not intra,
+                    dc_only: intra and (not coded) and (not ac))
+        }
+        i += 1
+    }
+    if this.bad {
+        return "#invalid MPEG-4 Visual macroblock"
+    }
+    return ok
+}
+
+pub func decoder.picture!(src: slice base.u8, dst: slice base.u8,
+        past: slice base.u8, future: slice base.u8, map: slice base.u8) base.status {
+    var count : base.u64
+    var end : base.u32
+    var size : base.u64
+    var col : base.u32
+    var row : base.u32
+    var st : base.status
+    if (not this.found) or (not this.coded) or ((this.consumed as base.u64) > args.src.length()) {
+        return "#invalid MPEG-4 Visual header"
+    }
+    count = (this.cols as base.u64) * (this.rows as base.u64)
+    size = count ~mod* 384
+    if (args.dst.length() < size) or (args.map.length() < (count ~mod* 36)) or
+            ((this.kind <> 0) and (args.past.length() < size)) or
+            ((this.kind == 2) and (args.future.length() < size)) {
+        return "#short MPEG-4 Visual work buffer"
+    }
+    if this.partitioned and (args.map.length() < (count ~mod* 40)) {
+        return "#short MPEG-4 Visual work buffer"
+    }
+    this.packet_start = 0
+    this.mb = 0
+    while row < this.rows {
+        col = 0
+        while col < this.cols {
+            if this.partitioned and (this.kind <> 2) and (this.mb == end) {
+                this.skip_padding!(src: args.src)
+                end = this.partitions!(src: args.src, map: args.map)
+                if this.bad or (end <= this.mb) {
+                    return "#invalid MPEG-4 Visual macroblock"
+                }
+            }
+            st = this.macroblock!(src: args.src, dst: args.dst, past: args.past, future: args.future,
+                    map: args.map, col: col, row: row)
+            if st.is_error() {
+                return st
+            }
+            this.mb ~sat+= 1
+            col ~sat+= 1
+        }
+        row ~sat+= 1
+    }
+    this.found = false
+    return ok
+}

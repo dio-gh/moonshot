@@ -1,0 +1,526 @@
+// Advanced Systems Format, sections 3, 4, 5, 9 and 10. Only local,
+// unencrypted media streams. Ignore descriptive and script objects.
+pub const AUDIO : base.u32 = 1
+pub const VIDEO : base.u32 = 2
+pub const PAYLOAD : base.u32 = 1
+pub const END : base.u32 = 2
+
+pub func decoder.header_size(src: roslice base.u8) base.u64 {
+    if args.src.length() < 30 {
+        return 0
+    }
+    if (args.src.peek_u64be() <> 0x3026_B275_8E66_CF11) or
+            (args.src[8 .. 16].peek_u64be() <> 0xA6D9_00AA_0062_CE6C) {
+        return 0
+    }
+    return args.src[16 .. 24].peek_u64le()
+}
+
+pub struct decoder?(
+        v_packet_size : base.u32,
+        v_preroll     : base.u64,
+        v_data_size   : base.u64,
+        v_broadcast   : base.bool,
+        count         : base.u32,
+        order         : array[128] base.u32,
+        kinds         : array[128] base.u32,
+        offsets       : array[128] base.u64,
+        lengths       : array[128] base.u32,
+        time_offsets  : array[128] base.u64,
+        frame_times   : array[128] base.u64,
+        spreads       : array[128] base.u8,
+        packet_bytes  : array[128] base.u16,
+        chunk_bytes   : array[128] base.u16,
+        // Packet cursor. limit excludes padding. packed_end bounds
+        // sub-payloads in a compressed payload.
+        pos           : base.u64,
+        limit         : base.u64,
+        packed_end    : base.u64,
+        packed_delta  : base.u32,
+        properties    : base.u32,
+        payload_type  : base.u32,
+        remaining     : base.u32,
+        invalid       : base.bool,
+        send_time     : base.u32,
+        v_time        : base.u32,
+        v_stream      : base.u32,
+        v_key         : base.u32,
+        v_object      : base.u32,
+        v_offset      : base.u32,
+        v_size        : base.u32,
+        v_position    : base.u64,
+        v_length      : base.u32,
+)
+
+pub func decoder.packet_size() base.u32 {
+    return this.v_packet_size
+}
+
+pub func decoder.preroll() base.u64 {
+    return this.v_preroll
+}
+
+pub func decoder.data_size() base.u64 {
+    return this.v_data_size
+}
+
+pub func decoder.stream_count() base.u32 {
+    return this.count
+}
+
+pub func decoder.stream_number(index: base.u32) base.u32 {
+    return this.order[args.index & 127]
+}
+
+pub func decoder.kind(id: base.u32) base.u32 {
+    return this.kinds[args.id & 127]
+}
+
+pub func decoder.format_offset(id: base.u32) base.u64 {
+    return this.offsets[args.id & 127]
+}
+
+pub func decoder.format_size(id: base.u32) base.u32 {
+    return this.lengths[args.id & 127]
+}
+
+pub func decoder.time_offset(id: base.u32) base.u64 {
+    return this.time_offsets[args.id & 127]
+}
+
+pub func decoder.frame_time(id: base.u32) base.u64 {
+    return this.frame_times[args.id & 127]
+}
+
+pub func decoder.spread(id: base.u32) base.u32 {
+    return this.spreads[args.id & 127] as base.u32
+}
+
+pub func decoder.virtual_packet(id: base.u32) base.u32 {
+    return this.packet_bytes[args.id & 127] as base.u32
+}
+
+pub func decoder.virtual_chunk(id: base.u32) base.u32 {
+    return this.chunk_bytes[args.id & 127] as base.u32
+}
+
+pri func decoder.stream_properties!(src: roslice base.u8, start: base.u64) base.bool {
+    var id : base.u32[..= 127]
+    var flags : base.u32
+    var n : base.u64
+    var ec : base.u64
+    var guid : base.u64
+    var size : base.u32
+    var tail : roslice base.u8
+
+    if args.src.length() < 78 {
+        return false
+    }
+    flags = args.src[72 .. 74].peek_u16le() as base.u32
+    id = flags & 127
+    if (id == 0) or ((flags & 0x8000) <> 0) or (this.kinds[id] <> 0) or (this.count >= 127) {
+        return false
+    }
+    n = args.src[64 .. 68].peek_u32le() as base.u64
+    ec = args.src[68 .. 72].peek_u32le() as base.u64
+    if (n ~sat+ ec) > (args.src.length() - 78) {
+        return false
+    }
+    if args.src[32 .. 40].peek_u64be() <> 0xA8FD_0080_5F5C_442B {
+        return true
+    }
+    guid = args.src[24 .. 32].peek_u64be()
+    if guid == 0xC0EF_19BC_4D5B_CF11 {
+        // The stream's video format is a BITMAPINFOHEADER after an
+        // 11-byte prefix. The AVI reader checks the format itself.
+        if (n < 51) or (args.src.length() < 129) {
+            return false
+        }
+        size = args.src[87 .. 89].peek_u16le() as base.u32
+        if (size < 40) or ((size as base.u64) > (n - 11)) {
+            return false
+        }
+        this.kinds[id] = VIDEO
+        this.offsets[id] = args.start ~sat+ 89
+        this.lengths[id] = size
+    } else if guid == 0x409E_69F8_4D5B_CF11 {
+        if (n < 16) or (n > 0x1_0000) {
+            return false
+        }
+        this.kinds[id] = AUDIO
+        this.offsets[id] = args.start ~sat+ 78
+        this.lengths[id] = n as base.u32
+        if (ec >= 7) and (args.src[40 .. 48].peek_u64be() == 0x50CD_C3BF_8F61_CF11) and
+                (args.src[48 .. 56].peek_u64be() == 0x8BB2_00AA_00B4_E220) {
+            n ~sat+= 78
+            if n > args.src.length() {
+                return false
+            }
+            tail = args.src[n ..]
+            if tail.length() < 7 {
+                return false
+            }
+            this.spreads[id] = tail[0]
+            this.packet_bytes[id] = tail[1 .. 3].peek_u16le()
+            this.chunk_bytes[id] = tail[3 .. 5].peek_u16le()
+        }
+    } else {
+        return true
+    }
+    this.time_offsets[id] = args.src[56 .. 64].peek_u64le()
+    this.order[this.count & 127] = id
+    this.count ~sat+= 1
+    return true
+}
+
+// Extended Stream Properties. Skip the counted UTF-16 names and payload
+// extensions before looking for an embedded Stream Properties object.
+pri func decoder.extended!(src: roslice base.u8, start: base.u64) base.bool {
+    var id : base.u32
+    var names : base.u32
+    var extensions : base.u32
+    var pos : base.u64
+    var s : roslice base.u8
+    var ok_stream : base.bool
+
+    if args.src.length() < 88 {
+        return false
+    }
+    id = args.src[72 .. 74].peek_u16le() as base.u32
+    if (id == 0) or (id > 127) {
+        return false
+    }
+    this.frame_times[id & 127] = args.src[76 .. 84].peek_u64le()
+    names = args.src[84 .. 86].peek_u16le() as base.u32
+    extensions = args.src[86 .. 88].peek_u16le() as base.u32
+    pos = 88
+    while names > 0 {
+        if pos > args.src.length() {
+            return false
+        }
+        s = args.src[pos ..]
+        if s.length() < 4 {
+            return false
+        }
+        pos ~sat+= 4 + (s[2 .. 4].peek_u16le() as base.u64)
+        names -= 1
+    }
+    while extensions > 0 {
+        if pos > args.src.length() {
+            return false
+        }
+        s = args.src[pos ..]
+        if s.length() < 22 {
+            return false
+        }
+        pos ~sat+= 22 + (s[18 .. 22].peek_u32le() as base.u64)
+        extensions -= 1
+    }
+    if pos == args.src.length() {
+        return true
+    }
+    if pos > args.src.length() {
+        return false
+    }
+    s = args.src[pos ..]
+    if s.length() < 24 {
+        return false
+    }
+    if (s.peek_u64be() <> 0x9107_DCB7_B7A9_CF11) or
+            (s[8 .. 16].peek_u64be() <> 0x8EE6_00C0_0C20_5365) or
+            (s[16 .. 24].peek_u64le() <> s.length()) {
+        return false
+    }
+    ok_stream = this.stream_properties!(src: s, start: args.start ~sat+ pos)
+    return ok_stream
+}
+
+// One fresh decoder per file. Supply the entire Header and exactly the
+// first 50 bytes of the Data Object. Each child is bounded by its parent.
+pub func decoder.open!(src: roslice base.u8) base.u32 {
+    var head : base.u64
+    var end : base.u64
+    var resume : base.u64
+    var pos : base.u64
+    var s : roslice base.u8
+    var n : base.u64
+    var a : base.u64
+    var b : base.u64
+    var valid : base.bool
+
+    head = this.header_size(src: args.src)
+    if (args.src.length() < 80) or (head <> (args.src.length() ~sat- 50)) {
+        return 0
+    }
+    pos = 30
+    end = head
+    while (pos < end) or (resume <> 0) {
+        if pos == end {
+            pos = resume
+            resume = 0
+            end = head
+            continue
+        }
+        if pos > args.src.length() {
+            return 0
+        }
+        s = args.src[pos ..]
+        if s.length() < 24 {
+            return 0
+        }
+        n = s[16 .. 24].peek_u64le()
+        if (n < 24) or (n > (end ~sat- pos)) or (n > s.length()) {
+            return 0
+        }
+        s = s[.. n]
+        if s.length() < 24 {
+            return 0
+        }
+        a = s.peek_u64be()
+        b = s[8 .. 16].peek_u64be()
+        if (a == 0xA1DC_AB8C_47A9_CF11) and (b == 0x8EE4_00C0_0C20_5365) {
+            if (s.length() < 104) or (this.v_packet_size <> 0) {
+                return 0
+            }
+            this.v_preroll = s[80 .. 88].peek_u64le()
+            this.v_broadcast = (s[88] & 1) <> 0
+            this.v_packet_size = s[96 .. 100].peek_u32le()
+            if (this.v_packet_size < 8) or (s[92 .. 96].peek_u32le() <> this.v_packet_size) {
+                return 0
+            }
+        } else if (a == 0x9107_DCB7_B7A9_CF11) and (b == 0x8EE6_00C0_0C20_5365) {
+            valid = this.stream_properties!(src: s, start: pos)
+            if not valid {
+                return 0
+            }
+        } else if (a == 0xB503_BF5F_2EA9_CF11) and (b == 0x8EE3_00C0_0C20_5365) {
+            if (resume <> 0) or (s.length() < 46) {
+                return 0
+            }
+            if (s[42 .. 46].peek_u32le() as base.u64) <> (s.length() - 46) {
+                return 0
+            }
+            resume = pos ~sat+ n
+            end = resume
+            pos ~sat+= 46
+            continue
+        } else if (a == 0xCBA5_E614_72C6_3243) and (b == 0x8399_A969_5206_5B5A) {
+            valid = this.extended!(src: s, start: pos)
+            if not valid {
+                return 0
+            }
+        } else if ((a == 0xFBB3_1122_23BD_D211) and (b == 0xB4B7_00A0_C955_FC6E)) or
+                ((a == 0x14E6_8A29_2226_174C) and (b == 0xB935_DAE0_7EE9_289C)) or
+                ((a == 0x3385_0543_8169_E649) and (b == 0x9B74_AD12_CB86_D58C)) {
+            return 0
+        }
+        pos ~sat+= n
+    }
+    if (head > args.src.length()) or (this.v_packet_size == 0) {
+        return 0
+    }
+    s = args.src[head ..]
+    if s.length() < 50 {
+        return 0
+    }
+    if (s.peek_u64be() <> 0x3626_B275_8E66_CF11) or
+            (s[8 .. 16].peek_u64be() <> 0xA6D9_00AA_0062_CE6C) {
+        return 0
+    }
+    n = s[16 .. 24].peek_u64le()
+    if this.v_broadcast {
+        this.v_data_size = 0xFFFF_FFFF_FFFF_FFFF
+    } else if n < 50 {
+        return 0
+    } else {
+        this.v_data_size = n - 50
+    }
+    return 1
+}
+
+// ASF Data Packet, sections 5.2.1 to 5.2.4. The two-bit field type
+// selects zero, one, two or four bytes. A short field poisons this
+// packet until the next call to packet.
+pri func decoder.take!(src: roslice base.u8, type: base.u32) base.u32 {
+    var s : roslice base.u8
+    var t : base.u32
+
+    t = args.type & 3
+    if t == 0 {
+        return 0
+    }
+    if this.pos <= args.src.length() {
+        s = args.src[this.pos ..]
+        if (t == 1) and (s.length() >= 1) {
+            this.pos ~sat+= 1
+            return s[0] as base.u32
+        } else if (t == 2) and (s.length() >= 2) {
+            this.pos ~sat+= 2
+            return s.peek_u16le() as base.u32
+        } else if (t == 3) and (s.length() >= 4) {
+            this.pos ~sat+= 4
+            return s.peek_u32le()
+        }
+    }
+    this.invalid = true
+    return 0
+}
+
+pub func decoder.packet!(src: roslice base.u8) base.u32 {
+    var flags : base.u32
+    var ignored : base.u32
+    var length : base.u32
+    var padding : base.u32
+
+    this.pos = 0
+    this.packed_end = 0
+    this.invalid = false
+    if args.src.length() <> (this.v_packet_size as base.u64) {
+        return 0
+    }
+    flags = this.take!(src: args.src, type: 1)
+    if (flags & 0x80) <> 0 {
+        if (flags & 0x70) <> 0 {
+            return 0
+        }
+        this.pos ~sat+= (flags & 15) as base.u64
+        flags = this.take!(src: args.src, type: 1)
+    }
+    this.properties = this.take!(src: args.src, type: 1)
+    length = this.take!(src: args.src, type: flags >> 5)
+    ignored = this.take!(src: args.src, type: flags >> 1)
+    padding = this.take!(src: args.src, type: flags >> 3)
+    this.send_time = this.take!(src: args.src, type: 3)
+    ignored = this.take!(src: args.src, type: 2)
+    if (flags & 0x60) == 0 {
+        length = this.v_packet_size
+    }
+    if (length > this.v_packet_size) or (padding >= length) or ((this.properties >> 6) <> 1) {
+        return 0
+    }
+    this.limit = (length ~sat- padding) as base.u64
+    if (flags & 1) <> 0 {
+        flags = this.take!(src: args.src, type: 1)
+        this.remaining = flags & 63
+        this.payload_type = flags >> 6
+        if (this.remaining == 0) or (this.payload_type == 0) {
+            return 0
+        }
+    } else {
+        this.remaining = 1
+        this.payload_type = 0
+    }
+    if this.invalid or (this.pos >= this.limit) {
+        return 0
+    }
+    return 1
+}
+
+// A compressed payload consists of individual, byte-counted media objects.
+// The first timestamp occupies the usual fragment offset field.
+pri func decoder.sub_payload!(src: roslice base.u8) base.u32 {
+    var n : base.u32
+
+    n = this.take!(src: args.src, type: 1)
+    if this.invalid or (n == 0) or ((n as base.u64) > (this.packed_end ~sat- this.pos)) {
+        return 0
+    }
+    this.v_size = n
+    this.v_length = n
+    this.v_position = this.pos
+    this.pos ~sat+= n as base.u64
+    this.v_offset = 0
+    return PAYLOAD
+}
+
+// Return PAYLOAD with an independently bounded file span, END when all
+// payloads are exhausted, or zero for malformed packet data.
+pub func decoder.next_payload!(src: roslice base.u8) base.u32 {
+    var channel : base.u32
+    var replicated : base.u32
+    var length : base.u32
+    var result : base.u32
+    var end : base.u64
+
+    if args.src.length() < this.limit {
+        return 0
+    }
+    if this.pos < this.packed_end {
+        this.v_object ~mod+= 1
+        this.v_time ~mod+= this.packed_delta
+        result = this.sub_payload!(src: args.src)
+        return result
+    }
+    if this.remaining == 0 {
+        return END
+    }
+    this.remaining ~sat-= 1
+    channel = this.take!(src: args.src, type: 1)
+    this.v_stream = channel & 127
+    this.v_key = channel >> 7
+    this.v_object = this.take!(src: args.src, type: this.properties >> 4)
+    this.v_offset = this.take!(src: args.src, type: this.properties >> 2)
+    replicated = this.take!(src: args.src, type: this.properties)
+    if this.invalid or (this.v_stream == 0) or ((replicated as base.u64) > (this.limit ~sat- this.pos)) {
+        return 0
+    }
+    if replicated >= 8 {
+        end = this.pos ~sat+ (replicated as base.u64)
+        this.v_size = this.take!(src: args.src, type: 3)
+        this.v_time = this.take!(src: args.src, type: 3)
+        this.pos = end
+    } else if replicated == 1 {
+        this.v_time = this.v_offset
+        this.packed_delta = this.take!(src: args.src, type: 1)
+    } else if replicated == 0 {
+        this.v_size = 0
+        this.v_time = this.send_time
+    } else {
+        return 0
+    }
+    if this.payload_type <> 0 {
+        length = this.take!(src: args.src, type: this.payload_type)
+    } else {
+        length = ((this.limit ~sat- this.pos) & 0xFFFF_FFFF) as base.u32
+    }
+    if this.invalid or (length == 0) or ((length as base.u64) > (this.limit ~sat- this.pos)) {
+        return 0
+    }
+    if replicated == 1 {
+        this.packed_end = this.pos ~sat+ (length as base.u64)
+        result = this.sub_payload!(src: args.src)
+        return result
+    }
+    if (replicated == 0) and (this.v_offset == 0) {
+        this.v_size = length
+    }
+    this.v_position = this.pos
+    this.v_length = length
+    this.pos ~sat+= length as base.u64
+    return PAYLOAD
+}
+
+pub func decoder.timestamp() base.u32 {
+    return this.v_time
+}
+pub func decoder.stream() base.u32 {
+    return this.v_stream
+}
+pub func decoder.key() base.u32 {
+    return this.v_key
+}
+pub func decoder.object_number() base.u32 {
+    return this.v_object
+}
+pub func decoder.fragment_offset() base.u32 {
+    return this.v_offset
+}
+pub func decoder.object_size() base.u32 {
+    return this.v_size
+}
+pub func decoder.position() base.u64 {
+    return this.v_position
+}
+pub func decoder.length() base.u32 {
+    return this.v_length
+}

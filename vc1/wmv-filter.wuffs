@@ -1,0 +1,136 @@
+// WMV8 loop filtering. ITU-T H.263 Annex J.3. The four samples are
+// ordered A B | C D across a boundary. Both divisions truncate towards
+// zero. Updating horizontal edges first preserves the prescribed order.
+pri func dsp.wmv_filter!(dst: slice base.u8, stride: base.u32, vertical: base.bool,
+        strength: base.u32) {
+    var i : base.u32
+    var step : base.u64
+    var next : base.u64
+    var at : base.u64
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var inner : base.u32
+    var outer : base.u32
+    var delta : base.u32
+    var mag : base.u32
+
+    step = args.stride as base.u64
+    next = 1
+    if args.vertical {
+        next = step
+        step = 1
+    }
+    while i < 8 {
+        if at >= args.dst.length() {
+            return nothing
+        }
+        a = args.dst[at] as base.u32
+        if (at ~mod+ step) >= args.dst.length() {
+            return nothing
+        }
+        b = args.dst[at ~mod+ step] as base.u32
+        if (at ~mod+ (step ~mod* 2)) >= args.dst.length() {
+            return nothing
+        }
+        c = args.dst[at ~mod+ (step ~mod* 2)] as base.u32
+        if (at ~mod+ (step ~mod* 3)) >= args.dst.length() {
+            return nothing
+        }
+        d = args.dst[at ~mod+ (step ~mod* 3)] as base.u32
+        delta = (a ~mod- d) ~mod+ ((c ~mod- b) ~mod* 4)
+        mag = this.magnitude(x: delta) >> 3
+        inner = mag ~sat- ((mag ~sat- args.strength) ~mod* 2)
+        if inner <> 0 {
+            outer = this.magnitude(x: a ~mod- d) >> 2
+            outer = outer.min(no_more_than: inner >> 1)
+            if a < d {
+                outer = 0 ~mod- outer
+            }
+            if (delta >> 31) <> 0 {
+                inner = 0 ~mod- inner
+            }
+            args.dst[at] = ((a ~mod- outer) & 255) as base.u8
+            args.dst[at ~mod+ step] = this.pixel(x: b ~mod+ inner)
+            args.dst[at ~mod+ (step ~mod* 2)] = this.pixel(x: c ~mod- inner)
+            args.dst[at ~mod+ (step ~mod* 3)] = ((d ~mod+ outer) & 255) as base.u8
+        }
+        at ~mod+= next
+        i += 1
+    }
+}
+
+// Table J.2 and the rule that at least one of the macroblocks on
+// opposite sides of the edge must have been coded.
+pri func decoder.wmv_finish!(dst: slice base.u8) {
+    var strength : base.u32
+    var off : base.u64
+    var at : base.u64
+    var stride : base.u32
+    var height : base.u32
+    var plane : base.u32
+    var pass : base.u32
+    var size : base.u32
+    var x : base.u32
+    var y : base.u32
+    var mb : base.u32
+    var side : base.u32
+
+    strength = (this.quant + 1) >> 1
+    if this.quant >= 14 {
+        strength = 7 + ((this.quant - 14) / 3)
+    } else if this.quant >= 8 {
+        strength = this.quant >> 1
+    }
+    while plane < 3 {
+        size = 16
+        if plane <> 0 {
+            size = 8
+        }
+        stride = this.mbwidth ~mod* size
+        height = this.mbheight ~mod* size
+        pass = 0
+        while pass < 2 {
+            y = 0
+            if pass == 0 {
+                y = 8
+            }
+            while y < height {
+                x = 0
+                if pass == 1 {
+                    x = 8
+                }
+                while x < stride {
+                    mb = ((y / size.max(no_less_than: 1)) ~mod* this.mbwidth) ~mod+
+                            (x / size.max(no_less_than: 1))
+                    side = mb
+                    at = off ~mod+ (((y ~mod* stride) ~mod+ x) as base.u64)
+                    if pass == 0 {
+                        if (y % size.max(no_less_than: 1)) == 0 {
+                            side ~sat-= this.mbwidth
+                        }
+                        at ~sat-= (stride as base.u64) * 2
+                    } else {
+                        if (x % size.max(no_less_than: 1)) == 0 {
+                            side ~sat-= 1
+                        }
+                        at ~sat-= 2
+                    }
+                    if (this.ptype == 0) or (this.plane[0][mb & 0x3FFF] == 0) or
+                            (this.plane[0][side & 0x3FFF] == 0) {
+                        if at < args.dst.length() {
+                            this.pixels.wmv_filter!(dst: args.dst[at ..], stride: stride,
+                                    vertical: pass == 1, strength: strength)
+                        }
+                    }
+                    x ~mod+= 8
+                }
+                y ~mod+= 8
+            }
+            pass ~mod+= 1
+        }
+        off ~mod+= (stride ~mod* height) as base.u64
+        plane ~mod+= 1
+    }
+}

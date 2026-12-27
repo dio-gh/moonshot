@@ -1090,7 +1090,7 @@ struct run {
   struct aac_history_pool* survey;
   struct aac_history_cluster lc;
   unsigned lc_verify;
-  bool lc_checked, lc_caught_up;
+  bool lc_checked, lc_caught_up, lc_primed;
   int64_t lc_target;
   uint64_t lc_requested, lc_scanned, lc_noise;
   struct ac3_pcm_decoder ac3;
@@ -2562,17 +2562,34 @@ static bool lc_unit(const struct run* run, const struct matroska_codec_packet* p
   return true;
 }
 
+// One whole LC unit was decoded and discarded for CodecDelay. Require
+// the exact rounded duration and a simple, complete, unpadded first
+// Block. Confirm the timestamp grid against the actual tick at the probe.
+static bool lc_priming(const struct run* run, const struct matroska_codec_packet* p) {
+  uint64_t ns = (uint64_t)NS * run->track.format.frame;
+  uint64_t duration = run->track.content.default_duration_ns;
+  uint32_t rate = run->track.rate;
+  return rate && run->track.format.frame == 1024 && !run->lead_found && !run->skip && !run->track.seek_preroll_ns &&
+         run->first_ns >= -500000 && run->first_ns <= 500000 &&
+         run->elapsed == run->track.format.frame &&
+         run->track.codec_delay_ns == (ns + rate / 2) / rate &&
+         (!duration || duration == ns / rate || duration == (ns + rate - 1) / rate) &&
+         p->lace_count == 1 && lc_unit(run, NULL, p, 1000000) &&
+         wuffs_aac__decoder__all_channels_present(run->aac.decoder);
+}
+
 static bool lc_probe_track(void* context, const struct matroska_codec_track* t) {
   struct lc_probe* q = context;
   return t->number == q->run->track.number && t->codec == MATROSKA_AAC &&
-         !t->rescaled_time && !t->codec_delay_ns && t->compression == MATROSKA_COMPRESSION_NONE;
+         !t->rescaled_time && t->codec_delay_ns == q->run->track.codec_delay_ns &&
+         t->compression == MATROSKA_COMPRESSION_NONE;
 }
 
 static bool lc_probe_packet(void* context, const struct matroska_codec_packet* p) {
   struct lc_probe* q = context;
   struct run* run = q->run;
   const struct aac_pcm_format* f = &run->track.format;
-  if (!run_live(run) || !q->scale || q->scale > 1000000 || run->first_ns < 0 || !p->data ||
+  if (!run_live(run) || !q->scale || q->scale > 1000000 || run->origin_ns < 0 || !p->data ||
       !lc_unit(run, q->count ? &q->previous : NULL, p, q->scale)) return false;
   if (!q->count) {
     if (q->cue && p->cluster_offset != q->cue) return false;
@@ -2580,8 +2597,9 @@ static bool lc_probe_packet(void* context, const struct matroska_codec_packet* p
       if (p->offset != q->lead_offset || p->pts_ns != run->first_ns) return false;
     } else {
       int64_t ordinal;
-      if (p->pts_ns <= run->first_ns ||
-          !rescale(p->pts_ns - run->first_ns, f->rate, (uint64_t)NS * f->frame,
+      // Index the presented units. CodecDelay has already shifted p->pts_ns.
+      if (p->pts_ns <= run->origin_ns ||
+          !rescale(p->pts_ns - run->origin_ns, f->rate, (uint64_t)NS * f->frame,
                    &ordinal) || ordinal <= AAC_PCM_SEEK_PREFIX_UNITS ||
           (uint64_t)ordinal > UINT64_MAX / f->frame - 1024) return false;
       q->index = (uint64_t)ordinal;
@@ -2631,8 +2649,17 @@ static void lc_probe_at(struct lc_probe* q, uint64_t offset, size_t* budget, uns
 // the lead's PNS state and consumes the checked local units again.
 static bool lc_local(struct run* run, const struct matroska_codec_packet* held,
                      struct aac_history_cluster* exact) {
-  if (!local_aac_seek || !run->emit || run->index != 1 || run->elapsed ||
-      run->first_ns < 0 || run->track.codec_delay_ns || run->track.content.rescaled_time ||
+  if (!local_aac_seek || !run->emit) return false;
+  bool primed = run->lc_primed;
+  if (primed) {
+    if (run->index != 2 || run->skip || run->elapsed != run->track.format.frame ||
+        run->position != run->track.format.frame || held->lace_count != 1 ||
+        run->next.lace_count != 1 || !wuffs_aac__decoder__all_channels_present(run->aac.decoder))
+      return false;
+  } else if (run->index != 1 || run->elapsed || run->first_ns < 0 || run->track.codec_delay_ns) {
+    return false;
+  }
+  if (run->track.content.rescaled_time ||
       (run->track.rate != SAMPLE_RATE && run->track.rate != CD_RATE) ||
       run->track.channels > 2 || run->track.seek_preroll_ns > (uint64_t)NS ||
       !lc_unit(run, NULL, held, 1000000) || !lc_unit(run, held, &run->next, 1000000) ||
@@ -2645,6 +2672,9 @@ static bool lc_local(struct run* run, const struct matroska_codec_packet* held,
   uint64_t offset = 0, serial = 0;
   bool cue = aac_history_local_cue(run->file, run->aac.token, run->lc_requested,
                                     run->lc_target, latest, &offset, &serial);
+  // A track with CodecDelay cannot use a partial directory. Without a
+  // validated Cue keep the normal exact walk and checkpoint fallback.
+  if (primed && !cue) return false;
   if (!cue) {
     const struct matroska_cluster_map* map = NULL;
     if (!aac_history_directory(run->file, run->lc_target, run_live, run, &map) ||
@@ -2675,6 +2705,12 @@ static bool lc_local(struct run* run, const struct matroska_codec_packet* held,
   if ((!lead.lead_units || lead.accepted) && budget && run_live(run))
     lc_probe_at(&q, offset, &budget, 1024 - lead.count);
   if (_fseeki64(run->file, here, SEEK_SET)) return fail_run(run, "Could not restore audio input.");
+  if (primed && q.accepted) {
+    int64_t half = (int64_t)(q.scale / 2);
+    q.accepted = run->first_ns >= -half && run->first_ns <= half &&
+                 lc_regular_time(run, held, 0, q.scale) &&
+                 lc_regular_time(run, &run->next, run->position, q.scale);
+  }
   // A failed video restart, a contrary directory entry or a new plan
   // (even at the same timestamp) revokes this loan. Check again before
   // changing decoder state. Never publish the inferred packet index.
@@ -2689,10 +2725,12 @@ static bool lc_local(struct run* run, const struct matroska_codec_packet* held,
                (exact->offset >= offset || lc_near(exact, run->skip_end));
   bool use = q.accepted && !known && run_live(run) && aac_history_mkv_local(run->aac.token, false);
   if (cue) MOONSHOT_STAGE(111, use, run->lc_target, run->track.number, serial, offset);
-  MOONSHOT_STAGE(57, use, q.index, q.count + lead.count, q.skipped, offset);
+  // Only the packet count includes the discarded priming unit.
+  uint64_t index = q.index + (primed && q.index ? 1 : 0);
+  MOONSHOT_STAGE(57, use, index, q.count + lead.count, q.skipped, offset);
   if (!use) return false;
   run->jump = offset;
-  run->index = q.index;
+  run->index = index;
   run->position = q.index * run->track.format.frame;
   run->aac.token = 0;
   return true;
@@ -2850,6 +2888,8 @@ static bool run_packet(void* context, const struct matroska_codec_packet* p) {
   struct matroska_codec_packet held = run->next;
   run->next = *p;
   if (!process(run, &held, false)) return false;
+  if (local_aac_seek && run->emit && run->aac.token && run->index == 1 && !run->lead_found)
+    run->lc_primed = lc_priming(run, &held);
   if (run->aac.token && run->lead_found &&
       run->track.content.compression == MATROSKA_COMPRESSION_NONE && !lc_boundary(run, &held))
     return false;
@@ -2907,15 +2947,22 @@ static void read_cues(FILE* file, uint64_t number, struct cue_list* list,
 struct pcm_prefix {
   struct run scan;
   uint64_t stop;
+  int64_t skip_end;
   bool reached;
 };
 
 static bool prefix_packet(void* context, const struct matroska_codec_packet* p) {
   struct pcm_prefix* prefix = context;
   if (p->cluster_offset >= prefix->stop) {
-    prefix->reached = true;
+    // A strict walk from the start must reach the exact Cue-named
+    // Cluster. A later one cannot prove that the Cue named a boundary.
+    prefix->reached = p->cluster_offset == prefix->stop;
     return false;
   }
+  // A misleading Cue must not make an early seek scan a distant tail.
+  int64_t ready;
+  if (prefix->scan.lead_found && (!time_at(&prefix->scan, prefix->scan.position, &ready) ||
+                                  ready > prefix->skip_end)) return false;
   return process(&prefix->scan, p, false);
 }
 
@@ -2930,9 +2977,11 @@ static bool verify_pcm_prefix(struct run* run, uint64_t cluster) {
   scan->context = run->context;
   scan->skip_end = INT64_MIN;
   prefix->stop = cluster;
+  prefix->skip_end = run->skip_end;
   matroska_frame_decoder_init(&scan->content, &scan->track.content, frame_limit(&scan->track.content));
   const struct matroska_scan_options options = {
       .chunk_size = SCAN_CHUNK, .only_track = scan->track.number, .map_pcm = true,
+      .strict = true,
       .allow_header_stripping = true, .allow_zlib = true, .read_live = run_live, .read_context = scan};
   if (!open_decoder(scan).repr && !_fseeki64(scan->file, 0, SEEK_SET))
     matroska_scan_with_options(scan->file, &options, prefix, run_track, prefix_packet);
@@ -2979,13 +3028,18 @@ static bool chosen_jump(struct run* run) {
   }
   // A Cue can name a valid-looking Cluster inside a Void or packet.
   // Verify membership in physical order, independent of timestamp order.
-  if (!best || !cues->clusters) return false;
+  if (!best) return false;
+  if (run->track.codec == MKV_AUDIO_PCM) {
+    if (!verify_pcm_prefix(run, best)) return false;
+    run->jump = best;
+    return true;
+  }
+  if (!cues->clusters) return false;
   size_t lo = 0, hi = cues->clusters->count;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
     uint64_t position = cues->clusters->entries[mid].offset;
     if (position == best) {
-      if (run->track.codec == MKV_AUDIO_PCM && !verify_pcm_prefix(run, best)) return false;
       run->jump = best;
       return true;
     }
@@ -3177,7 +3231,11 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
         codec == MKV_AUDIO_MP3 || codec == MKV_AUDIO_VORBIS || codec == MKV_AUDIO_TRUEHD ||
         (codec == MKV_AUDIO_FLAC && run->track.flac_min_block == run->track.flac_max_block)) {
       if (run->skip_end >= NS) read_cues(source, run->track.number, &cues, run_live, run);
-      if (cues.count) {
+      if (cues.count && codec == MKV_AUDIO_PCM) {
+        // The required sample count walk already visits the restart
+        // Cluster. Use it instead of mapping every Cluster through EOF.
+        run->cues = &cues;
+      } else if (cues.count) {
         cues.clusters = aac_history_clusters(source, &own_clusters);
         if (!cues.clusters && !aac_history_directory(source,
             cues.shifted ? INT64_MAX : skip_before_ns,

@@ -1,0 +1,154 @@
+// ISO/IEC 11172-1 section 2.4 and H.222.0 sections 2.4.3.6 and 2.5.
+// The AVC recorder path has its own program-map requirements. This reader
+// identifies ordinary MPEG video by the first sequence header and retains
+// both audio and video PES timestamps, including those on split pictures.
+
+pub func program_packet.mpeg_video(src: roslice base.u8) base.u32 {
+    if this.fields.u32_at(src: args.src, at: 0) == 0x000001B3 {
+        return 1
+    }
+    return 0
+}
+
+pri func program_packet.time_value(src: roslice base.u8, tag: base.u32) base.u64 {
+    var v : base.u64
+
+    if args.src.length() < 5 {
+        return 0
+    }
+    if (((args.src[0] as base.u32) >> 4) <> args.tag) or
+            ((args.src[0] & args.src[2] & args.src[4] & 1) == 0) {
+        return 0
+    }
+    v = (((args.src[0] as base.u64) >> 1) & 7) << 30
+    v |= (args.src[1] as base.u64) << 22
+    v |= ((args.src[2] as base.u64) >> 1) << 15
+    v |= (args.src[3] as base.u64) << 7
+    v |= (args.src[4] as base.u64) >> 1
+    return v ~sat+ 1
+}
+
+pub func program_packet.read_system!(src: roslice base.u8) base.u32 {
+    var code : base.u32
+    var i : base.u64
+    var n : base.u64
+    var tag : base.u32
+    var end : base.u64
+    var valid : base.u32
+
+    this.v_payload = 0
+    this.v_time = 0
+    this.v_track = 0
+    this.v_size = 0
+    code = this.fields.u32_at(src: args.src, at: 0)
+    if (code < 0x1B9) or (code > 0x1FF) {
+        return 0
+    }
+    this.v_id = code & 255
+    if code == 0x1B9 {
+        this.v_size = 4
+        return 1
+    }
+    if args.src.length() < 6 {
+        return 0
+    }
+    if code == 0x1BA {
+        if (args.src[4] >> 4) <> 2 {
+            valid = this.read!(src: args.src, recorder: false)
+            return valid
+        }
+        // MPEG-1 pack. Check the SCR and mux-rate marker bits.
+        if args.src.length() < 12 {
+            return 0
+        }
+        if ((args.src[4] & args.src[6] & args.src[8] & args.src[11] & 1) == 0) or
+                ((args.src[9] & 0x80) == 0) {
+            return 0
+        }
+        this.v_size = 12
+        return 1
+    }
+
+    n = 6 + (args.src[4 .. 6].peek_u16be() as base.u64)
+    if n > args.src.length() {
+        return 0
+    }
+    this.v_size = n as base.u32
+    if (this.v_id < 0xC0) or (this.v_id >= 0xF0) {
+        return 1
+    }
+    if (n <= 6) or (args.src.length() <= 6) {
+        return 0
+    }
+
+    if (args.src[6] >> 6) == 2 {
+        // MPEG-2. Do not interpret a scrambled packet as elementary data.
+        if (n < 9) or (args.src.length() < 9) or ((args.src[6] & 0x30) <> 0) {
+            return 0
+        }
+        tag = (args.src[7] as base.u32) >> 6
+        if tag == 1 {
+            return 0
+        }
+        i = 9
+        end = 9 + (args.src[8] as base.u64)
+        if end > n {
+            return 0
+        }
+    } else {
+        // MPEG-1. Up to 16 stuffing bytes and an optional STD buffer bound.
+        i = 6
+        while (i < n) and (this.byte_at(src: args.src, at: i) == 255) {
+            if i >= 22 {
+                return 0
+            }
+            i ~sat+= 1
+        }
+        if (this.byte_at(src: args.src, at: i) >> 6) == 1 {
+            i ~sat+= 2
+        }
+        if i >= n {
+            return 0
+        }
+        tag = this.byte_at(src: args.src, at: i)
+        if tag == 15 {
+            end = i ~sat+ 1
+            tag = 0
+        } else {
+            tag >>= 4
+            if (tag <> 2) and (tag <> 3) {
+                return 0
+            }
+            end = i ~sat+ 5
+            if tag == 3 {
+                end ~sat+= 5
+            }
+        }
+        if end > n {
+            return 0
+        }
+    }
+    if tag >= 2 {
+        if (i > end) or (end > args.src.length()) {
+            return 0
+        }
+        this.v_time = this.time_value(src: args.src[i .. end], tag: tag)
+        if this.v_time == 0 {
+            return 0
+        }
+        if tag == 3 {
+            i ~sat+= 5
+            if (i > end) or (end > args.src.length()) {
+                return 0
+            }
+            if this.time_value(src: args.src[i .. end], tag: 1) == 0 {
+                return 0
+            }
+        }
+    }
+    if end >= n {
+        return 0
+    }
+    this.v_payload = (end & 0xFFFF_FFFF) as base.u32
+    return 1
+}

@@ -1,0 +1,305 @@
+// TS 26.090, 5.8 and 6.1. The energy prediction is in dB Q24.
+// Quantized correction factors maintain the four-tap MA history.
+pri func decoder.gains!(p: base.u64, sf: base.u64) base.u64 {
+    var i : base.u64
+    var energy : base.u64
+    var y : base.u64
+    var g : base.u64
+    var p : base.u64
+    var k : base.u64
+    var scale : base.u64
+    var factor : base.u64
+    var end : base.u64
+    var db : base.u64
+    var lg : base.u64
+    var x : base.u64
+    while i < 40 {
+        y = this.code[i & 63]
+        energy = this.clip32(v: energy ~mod+ ((y ~mod* y) ~mod* 2))
+        i ~mod+= 1
+    }
+    end = args.p
+    scale = 25
+    if this.mode == 0 {
+        // One eight-bit index selects the gains of two subframes.
+        if (args.sf & 1) == 0 {
+            this.pair_gain = COUPLED[this.get(i: args.p, n: 8) & 255]
+            end ~mod+= 8
+        }
+        g = this.pair_gain
+        this.pair_gain = g >> 32
+        this.pitch = g & 65535
+        factor = (g >> 16) & 65535
+        x = this.logarithm(v: factor) ~mod- 393216
+        lg = this.nearest(v: x, n: 5)
+        db = this.nearest(v: this.shift(v: x ~mod* 24660, n: 15), n: 2)
+    } else if (this.mode == 5) or (this.mode == 7) {
+        if this.mode == 5 {
+            x = this.get(i: args.p, n: 4)
+            this.pitch = this.extend(v: PITCH_GAIN[(x >> 2) & 3] >> (((x & 3) ~mod* 16) & 63))
+            end ~mod+= 4
+        }
+        g = SCALAR[this.get(i: end, n: 5) & 31]
+        end ~mod+= 5
+        factor = g & 65535
+        db = this.extend(v: g >> 16)
+        lg = this.extend(v: g >> 32)
+        scale = 24
+    } else {
+        if this.mode < 3 {
+            g = GAIN[this.get(i: args.p, n: 6) & 63]
+            end ~mod+= 6
+        } else {
+            g = JOINT[this.get(i: args.p, n: 7) & 127]
+            end ~mod+= 7
+        }
+        this.pitch = g & 65535
+        factor = (g >> 16) & 65535
+        db = this.extend(v: g >> 32)
+        lg = this.extend(v: g >> 48)
+    }
+    if this.mode == 7 {
+        y = this.logarithm(v: this.clip16(v: this.nearest(v: energy, n: 16)) ~mod* 52428) ~mod- 983040
+        p = 783741 ~mod+ (this.hist_log[0] ~mod* 88)
+        p ~mod+= this.hist_log[1] ~mod* 74
+        p ~mod+= this.hist_log[2] ~mod* 44
+        p ~mod+= this.hist_log[3] ~mod* 24
+        p = this.shift(v: p ~mod- (y ~mod* 2), n: 2)
+        k = EXP[(p >> 10) & 31]
+        x = ((k & 65535) ~mod<< 10) ~mod+ ((k >> 16) ~mod* (p & 1023))
+        x = this.nearest(v: x, n: 24 ~mod- this.shift(v: p, n: 15))
+        this.fixed = this.clip16(v: this.mul15(a: this.clip16(v: x ~mod* 16), b: factor) ~mod* 2)
+    } else {
+        y = this.logarithm(v: energy)
+        k = 2134784
+        x = 5443
+        if this.mode == 3 {
+            k = 2065152
+        } else if this.mode == 4 {
+            k = 2085632
+            x = 5439
+        } else if this.mode == 5 {
+            k = 2183936
+        }
+        p = k ~mod+ (this.shift(v: y ~mod* 0xFFFFFFFFFFFF9FAC, n: 15) ~mod* 2)
+        p = this.clip32(v: p ~mod* 1024)
+        p = this.clip32(v: p ~mod+ (this.history[0] ~mod* 11142))
+        p = this.clip32(v: p ~mod+ (this.history[1] ~mod* 9502))
+        p = this.clip32(v: p ~mod+ (this.history[2] ~mod* 5570))
+        p = this.clip32(v: p ~mod+ (this.history[3] ~mod* 3112))
+        p = this.shift(v: this.shift(v: p, n: 16) ~mod* x, n: 8)
+        this.fixed = this.clip16(v: this.shift(v: factor ~mod* this.power(v: p), n: scale ~mod- this.shift(v: p, n: 15)))
+    }
+    this.hist_log[3] = this.hist_log[2]
+    this.hist_log[2] = this.hist_log[1]
+    this.hist_log[1] = this.hist_log[0]
+    this.hist_log[0] = lg
+    this.history[3] = this.history[2]
+    this.history[2] = this.history[1]
+    this.history[1] = this.history[0]
+    this.history[0] = db
+    if (this.mode <> 0) or ((args.sf & 1) <> 0) {
+        this.sharp = this.pitch.min(no_more_than: 13017)
+    }
+    return end
+}
+
+// Stationarity in line spectral frequency space controls the
+// fraction of the current code gain mixed with the five-point mean.
+pri func decoder.smooth!(sf: base.u64) base.u64 {
+    var i : base.u64
+    var diff : base.u64
+    var d : base.u64
+    var x : base.u64
+    var y : base.u64
+    var mix : base.u64
+    var total : base.u64
+    while i < 10 {
+        x = this.interpolate(u: this.prev_lsf[i & 15], v: this.lsf[i & 15], sf: args.sf)
+        y = this.avg_lsf[i & 15]
+        d = x ~mod- y
+        if x < y {
+            d = y ~mod- x
+        }
+        if y > 0 {
+            diff ~mod+= (d ~mod<< 13) / y
+        }
+        i ~mod+= 1
+    }
+    if diff > 5325 {
+        this.hang ~mod+= 1
+    } else {
+        this.hang = 0
+    }
+    if this.hang > 10 {
+        this.stable = 0
+    }
+    this.stable ~mod+= 1
+    i = 4
+    while i > 0 {
+        this.gain_mem[i & 7] = this.gain_mem[(i ~mod- 1) & 7]
+        total ~mod+= this.gain_mem[i & 7]
+        i ~mod-= 1
+    }
+    this.gain_mem[0] = this.fixed
+    if (this.stable <= 40) or (diff >= 5325) or (this.mode == 4) or (this.mode == 5) or (this.mode == 7) {
+        return this.fixed
+    }
+    total = this.nearest(v: (total ~mod+ this.fixed) ~mod* 6554, n: 15)
+    mix = (diff.max(no_less_than: 3277) ~mod- 3277) ~mod* 4
+    return total ~mod+ this.nearest(v: mix ~mod* (this.fixed ~mod- total), n: 13)
+}
+
+// Circular dispersion. Use a short history of the adaptive gain,
+// with two subframes of hangover for a sudden energy increase.
+pri func decoder.spread!(gain: base.u64) base.bool {
+    var i : base.u64
+    var j : base.u64
+    var z : base.u64
+    var p : base.u64
+    var count : base.u64
+    var phase : base.u64
+    var c : base.u64
+    if this.pitch >= 14746 {
+        phase = 2
+    } else if this.pitch > 9830 {
+        phase = 1
+    }
+    if args.gain > (this.last_fixed ~mod* 2) {
+        this.onset = 2
+    } else if this.onset > 0 {
+        this.onset ~mod-= 1
+    }
+    this.last_fixed = args.gain
+    i = 4
+    while i > 0 {
+        this.pitch_mem[i & 7] = this.pitch_mem[(i ~mod- 1) & 7]
+        i ~mod-= 1
+    }
+    this.pitch_mem[0] = this.pitch
+    while i < 5 {
+        if this.pitch_mem[i & 7] < 9830 {
+            count ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    if this.onset <> 0 {
+        phase ~mod+= 1
+        phase = phase.min(no_more_than: 2)
+    } else if count >= 3 {
+        phase = 0
+    } else if phase > (this.dispersion ~mod+ 1) {
+        phase ~mod-= 1
+    }
+    if args.gain < 10 {
+        phase = 2
+    }
+    this.dispersion = phase
+    if (phase == 2) or (this.mode == 4) or (this.mode >= 6) {
+        return false
+    }
+    if this.mode == 5 {
+        phase ~mod+= 2
+    }
+    i = 0
+    while i < 40 {
+        this.mixed[i & 63] = 0
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 40 {
+        z = this.code[i & 63]
+        if z <> 0 {
+            j = 0
+            while j < 40 {
+                p = (i ~mod+ j) % 40
+                c = this.extend(v: PHASE[j & 63] >> ((phase ~mod* 16) & 63))
+                this.mixed[p & 63] = this.clip16(v: this.mixed[p & 63] ~mod+ this.mul15(a: c, b: z))
+                j ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 40 {
+        this.code[i & 63] = this.mixed[i & 63]
+        i ~mod+= 1
+    }
+    return true
+}
+
+// Excitation memory uses the unmodified pulses and gain. Speech
+// uses the dispersed pulses, smoothing and optional pitch emphasis.
+pri func decoder.excite!(sf: base.u64) {
+    var emphasis : array[64] base.u64
+    var adaptive : array[64] base.u64
+    var i : base.u64
+    var x : base.u64
+    var y : base.u64
+    var v : base.u64
+    var g : base.u64
+    var t : base.u64
+    var gain : base.u64
+    var ei : base.u64
+    var eo : base.u64
+    var low_i : base.u64
+    var low_o : base.u64
+    var pitch : base.u64
+    var sharp : base.u64
+    var shift : base.u64
+    g = this.smooth!(sf: args.sf)
+    pitch = this.pitch
+    sharp = this.pitch.min(no_more_than: 13017) ~mod* 2
+    shift = 14
+    if (this.mode == 6) and (this.old_lag > 45) {
+        sharp = sharp >> 2
+    } else if this.mode == 7 {
+        sharp = this.clip16(v: this.pitch ~mod* 2)
+        pitch = this.pitch >> 1
+        shift = 13
+    }
+    while i < 40 {
+        x = this.exc[(160 ~mod+ i) & 255]
+        y = x ~mod* pitch
+        adaptive[i & 63] = y
+        this.exc_ltp[i & 63] = x
+        this.exc[(160 ~mod+ i) & 255] = this.clip16(v: this.nearest(v: y ~mod+ (this.fixed ~mod* this.code[i & 63]), n: shift))
+        i ~mod+= 1
+    }
+    this.spread!(gain: g)
+    i = 0
+    while i < 40 {
+        v = adaptive[i & 63]
+        x = this.clip16(v: this.nearest(v: v ~mod+ (g ~mod* this.code[i & 63]), n: shift))
+        this.mixed[i & 63] = x
+        if sharp > 16384 {
+            t = this.mul15(a: this.exc_ltp[i & 63], b: sharp)
+            y = this.clip16(v: x ~mod+ this.nearest(v: t ~mod* this.pitch, n: 29 ~mod- shift))
+            emphasis[i & 63] = y
+            ei = this.clip32(v: ei ~mod+ ((x ~mod* x) ~mod* 2))
+            eo = this.clip32(v: eo ~mod+ ((y ~mod* y) ~mod* 2))
+            x = this.shift(v: x, n: 2)
+            y = this.shift(v: y, n: 2)
+            low_i = this.clip32(v: low_i ~mod+ ((x ~mod* x) ~mod* 2))
+            low_o = this.clip32(v: low_o ~mod+ ((y ~mod* y) ~mod* 2))
+        }
+        i ~mod+= 1
+    }
+    if sharp > 16384 {
+        if ei <> 0x7FFFFFFF {
+            low_i = ei >> 4
+        }
+        if eo <> 0x7FFFFFFF {
+            low_o = eo >> 4
+        }
+        gain = this.scale(u: low_i, v: low_o)
+        if low_o == 0 {
+            gain = 4096
+        }
+        i = 0
+        while i < 40 {
+            this.mixed[i & 63] = this.clip16(v: this.shift(v: emphasis[i & 63] ~mod* gain, n: 12))
+            i ~mod+= 1
+        }
+    }
+}

@@ -1,0 +1,373 @@
+// MPEG Audio Layer II (ISO/IEC 11172-3 §§2.4.2.3 and 2.4.3.3).
+//
+// A frame consists of 12 groups of three samples in each of 32 subbands.
+// Layer II feeds those samples directly to the polyphase synthesis bank.
+// The header queries, output convention and synthesis settings are the
+// same as for Layer III. Call flush when starting a new stream.
+
+pub status "#invalid Layer II frame"
+
+pub func decoder.decode_layer2!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var header : base.u32
+    var bytes  : base.u64
+    var limit  : base.u32[..= 30]
+    var bound  : base.u32[..= 30]
+    var group  : base.u32
+    var sb     : base.u32
+    var ch     : base.u32
+    var n      : base.u32[..= 4095]
+    var i      : base.u32
+    var valid  : base.bool
+
+    if args.src.length() < 4 {
+        return "#invalid Layer II frame"
+    }
+    header = args.src.peek_u32be()
+    if ((header >> 17) & 3) <> 2 {
+        return "#unsupported MPEG audio layer"
+    }
+    this.v_frame_size = this.header_frame_size(header: header)
+    bytes = this.v_frame_size as base.u64
+    if (bytes < 4) or (bytes > 4096) or (bytes > args.src.length()) {
+        return "#invalid Layer II frame"
+    }
+    this.v_sample_rate = this.header_sample_rate(header: header)
+    this.mode = (header >> 6) & 3
+    this.mode_ext = (header >> 4) & 3
+    this.v_channels = 2
+    if this.mode == 3 {
+        this.v_channels = 1
+    }
+    if args.dst.length() < ((this.v_channels * 2304) as base.u64) {
+        return base."#bad argument"
+    }
+    this.granule_count = 2
+    this.error_protection = ((header >> 16) & 1) ^ 1
+    this.lsf = 0
+    if (header & 0x18_0000) <> 0x18_0000 {
+        this.lsf = 1
+    }
+    this.data[..].copy_from_slice!(s: args.src[.. bytes])
+    this.data_length = this.v_frame_size
+    this.pos = 32 + (16 * this.error_protection)
+
+    limit = this.layer2_limit(index: (header >> 12) & 15)
+    bound = limit
+    if (this.mode == 1) and (((this.mode_ext + 1) * 4) < limit) {
+        bound = (this.mode_ext + 1) * 4
+    }
+    this.layer2_side!(limit: limit, bound: bound)
+
+    // Reuse the two channels' subband buffers. Muted subbands include
+    // those beyond the selected allocation table's last subband.
+    while (ch < this.v_channels) and (ch < 2) {
+        i = 0
+        while i < 1152,
+                inv ch < 2, {
+            n = (ch * 2048) + i
+            if this.ffmpeg_rounding {
+                this.sb_samples[n] = 0
+            } else {
+                this.sbs_hi[n] = 0
+                this.sbs_lo[n] = 0
+            }
+            i += 1
+        }
+        ch += 1
+    }
+    while group < 12 {
+        sb = 0
+        while (sb < limit) and (sb < 30),
+                inv group < 12, {
+            ch = 0
+            while (ch < this.v_channels) and (ch < 2),
+                    inv group < 12,
+                    inv sb < 30, {
+                n = this.scratch[(2 * sb) + ch] & 31
+                if (n > 0) and (n <= 17) {
+                    valid = this.layer2_triplet!(group: group, sb: sb, ch: ch, kind: n, joint: sb >= bound)
+                    if not valid {
+                        return "#invalid Layer II frame"
+                    }
+                }
+                if sb >= bound {
+                    break
+                }
+                ch += 1
+            }
+            sb += 1
+        }
+        group += 1
+    }
+    // Ancillary data follows these samples. Validate the entire frame
+    // before advancing the persistent synthesis state.
+    if this.pos > (this.data_length ~mod* 8) {
+        return "#invalid Layer II frame"
+    }
+    ch = 0
+    while ch < this.v_channels {
+        i = 0
+        while i < 36 {
+            if this.ffmpeg_rounding {
+                this.synth_filter!(dst: args.dst, ch: ch, t: i)
+            } else {
+                this.synth_wide!(dst: args.dst, ch: ch, t: i)
+            }
+            i += 1
+        }
+        ch ~mod+= 1
+    }
+    return ok
+}
+
+// The table selection for MPEG-1 depends on the bit rate per channel
+// and the sampling rate (11172-3 Tables B.2a–d). Low sampling frequencies
+// use the separate 30-band table in ISO/IEC 13818-3 Annex B.
+pri func decoder.layer2_limit(index: base.u32[..= 15]) base.u32[..= 30] {
+    var rate : base.u32
+    if this.lsf <> 0 {
+        return 30
+    }
+    rate = MP3_BITRATE_TAB[15 + args.index] as base.u32
+    if this.v_channels == 2 {
+        rate >>= 1
+    }
+    if rate <= 48 {
+        if this.v_sample_rate == 32000 {
+            return 12
+        }
+        return 8
+    }
+    if (rate <= 80) or (this.v_sample_rate == 48000) {
+        return 27
+    }
+    return 30
+}
+
+// Map each allocation directly to a 1-based class in Table B.4.
+// Zero means the subband is absent. The compact allocation alphabets
+// skip particular classes, or reserve the last code for 16-bit samples.
+pri func decoder.layer2_alloc!(limit: base.u32[..= 30], sb: base.u32[..= 29]) base.u32 {
+    var width : base.u32[..= 4]
+    var code  : base.u32
+    if this.lsf <> 0 {
+        width = 2
+        if args.sb < 4 {
+            width = 4
+        } else if args.sb < 11 {
+            width = 3
+        }
+    } else if args.limit <= 12 {
+        width = 3
+        if args.sb < 2 {
+            width = 4
+        }
+    } else {
+        width = 2
+        if args.sb < 11 {
+            width = 4
+        } else if args.sb < 23 {
+            width = 3
+        }
+    }
+    code = this.get_bits!(n: width)
+    if code <= 1 {
+        return code
+    }
+    if (this.lsf <> 0) and (width == 4) {
+        return code
+    }
+    if (this.lsf <> 0) or (args.limit <= 12) {
+        if code > 2 {
+            return code ~mod+ 1
+        }
+    } else if args.sb < 3 {
+        if code == 2 {
+            return 3
+        }
+        return code ~mod+ 2
+    } else if code == (((1 as base.u32) << width) - 1) {
+        return 17
+    }
+    return code
+}
+
+// Scratch slot 2*subband + channel stores the quantization class, and
+// slot 64 + that index stores the scale factor selection information.
+// The scale factors for the three 12-sample runs are 64 entries apart.
+pri func decoder.layer2_side!(limit: base.u32[..= 30], bound: base.u32[..= 30]) {
+    var sb     : base.u32
+    var i      : base.u32[..= 60]
+    var right  : base.u32
+    var scfsi  : base.u32
+    var first  : base.u32
+    var middle : base.u32
+    var last   : base.u32
+    while (sb < args.limit) and (sb < 30) {
+        i = sb * 2
+        this.scratch[i] = this.layer2_alloc!(limit: args.limit, sb: sb)
+        right = 0
+        if this.v_channels == 2 {
+            right = this.scratch[i]
+            if sb < args.bound {
+                right = this.layer2_alloc!(limit: args.limit, sb: sb)
+            }
+        }
+        this.scratch[i + 1] = right
+        sb += 1
+    }
+    i = 0
+    while (i < (args.limit * 2)) and (i < 60) {
+        if this.scratch[i] <> 0 {
+            this.scratch[64 + i] = this.get_bits!(n: 2)
+        }
+        i += 1
+    }
+    i = 0
+    while (i < (args.limit * 2)) and (i < 60) {
+        if this.scratch[i] <> 0 {
+            scfsi = this.scratch[64 + i]
+            first = this.get_bits!(n: 6)
+            middle = first
+            last = first
+            if scfsi == 0 {
+                middle = this.get_bits!(n: 6)
+            }
+            if scfsi <> 2 {
+                last = this.get_bits!(n: 6)
+            }
+            if scfsi == 3 {
+                middle = last
+            }
+            this.scale_factors[i] = first
+            this.scale_factors[i + 64] = middle
+            this.scale_factors[i + 128] = last
+        }
+        i += 1
+    }
+}
+
+// The 3, 5 and 9-level classes pack three digits in one code word, low
+// digit first. Other classes have one binary word per sample. Joint stereo
+// reuses the same digits with separate left and right scale factors.
+pri func decoder.layer2_triplet!(group: base.u32[..= 11], sb: base.u32[..= 29],
+        ch: base.u32[..= 1], kind: base.u32[..= 17], joint: base.bool) base.bool {
+    var packed : base.u32
+    var bits   : base.u32[..= 16]
+    var levels : base.u32[..= 65535]
+    var i      : base.u32
+    var value  : base.u32
+    var at     : base.u32[..= 1151]
+    var sf     : base.u32[..= 191]
+
+    if (args.kind == 1) or (args.kind == 2) or (args.kind == 4) {
+        if args.kind == 1 {
+            levels = 3
+            packed = this.get_bits!(n: 5)
+        } else if args.kind == 2 {
+            levels = 5
+            packed = this.get_bits!(n: 7)
+        } else {
+            levels = 9
+            packed = this.get_bits!(n: 10)
+        }
+    } else {
+        bits = 3
+        if args.kind >= 5 {
+            bits = args.kind - 1
+        }
+        levels = ((1 as base.u32) << bits) ~sat- 1
+    }
+    sf = ((args.group >> 2) * 64) + (args.sb * 2) + args.ch
+    while i < 3 {
+        if bits == 0 {
+            if levels == 0 {
+                return false
+            }
+            value = packed % levels
+            packed = packed / levels
+        } else {
+            value = this.get_bits!(n: bits)
+        }
+        if value >= levels {
+            return false
+        }
+        at = (((args.group * 3) + i) * 32) + args.sb
+        this.layer2_store!(at: (args.ch * 2048) + at, digit: value & 65535, levels: levels, bits: bits,
+                sf: this.scale_factors[sf] & 63)
+        if args.joint {
+            this.layer2_store!(at: 2048 + at, digit: value & 65535, levels: levels, bits: bits,
+                    sf: this.scale_factors[sf + 1] & 63)
+        }
+        i += 1
+    }
+    return packed == 0
+}
+
+// Table B.4's affine reconstruction simplifies to
+// (digit - floor(levels / 2)) * (2 / levels) * 2^(1 - sf / 3).
+// The constants below are round(2^(57 - r / 3)) for r = 0, 1, 2.
+pri const LAYER2_SCALE : roarray[3] base.u64 = [
+        144115188075855872, 114384300578104264, 90786879533164718,
+]
+
+pri func decoder.layer2_store!(at: base.u32[..= 4095], digit: base.u32[..= 65535],
+        levels: base.u32[..= 65535], bits: base.u32[..= 16], sf: base.u32[..= 63]) {
+    var shift  : base.u32[..= 37]
+    var factor : base.u64
+    var den    : base.u64
+    var mag    : base.u64
+    var value  : base.u64
+    var neg    : base.bool
+    var util   : base.utility
+    if args.levels == 0 {
+        return nothing
+    }
+    neg = args.digit < (args.levels >> 1)
+    if neg {
+        mag = ((args.levels >> 1) ~sat- args.digit) as base.u64
+    } else {
+        mag = (args.digit ~sat- (args.levels >> 1)) as base.u64
+    }
+    den = args.levels as base.u64
+    factor = LAYER2_SCALE[args.sf % 3]
+    shift = args.sf / 3
+    if this.ffmpeg_rounding {
+        if den == 0 {
+            return nothing
+        }
+        if args.bits <> 0 {
+            // In fixed compatibility mode, round the scale to Q23,
+            // then truncate both the normalized reciprocal and the
+            // product in Q23. Keep bits-1 extra places until output.
+            shift += args.bits - 1
+            factor = (factor ~mod+ 0x1_0000_0000) >> 33
+            factor = (factor ~mod* (((1 as base.u64) << (23 + args.bits)) / den)) >> 23
+        } else {
+            // Grouped classes round the combined coefficient once.
+            factor = ((factor / den) ~mod+ 0x8000_0000) >> 32
+        }
+        value = mag ~mod* factor
+        if neg {
+            value = 0 ~mod- value
+        }
+        if shift <> 0 {
+            value ~mod+= (1 as base.u64) << (shift - 1)
+        }
+        this.sb_samples[args.at] = (util.sign_extend_rshift_u64(a: value, n: shift) & 0xFFFF_FFFF) as base.u32
+        return nothing
+    }
+    // Q40 S16 steps (Q55 normalized). Divide before multiplying and
+    // preserve the remainder so no intermediate exceeds a 64-bit word.
+    factor >>= shift
+    if den == 0 {
+        return nothing
+    }
+    value = (mag ~mod* (factor / den)) ~mod+ (((mag ~mod* (factor % den)) ~mod+ (den >> 1)) / den)
+    this.sbs_hi[args.at] = 0
+    if neg and (value <> 0) {
+        this.sbs_hi[args.at] = 0xFFFF_FFFF_FFFF_FFFF
+        value = 0 ~mod- value
+    }
+    this.sbs_lo[args.at] = value
+}

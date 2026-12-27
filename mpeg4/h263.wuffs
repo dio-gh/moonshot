@@ -1,0 +1,576 @@
+// ITU-T Rec. H.263 (01/2005), clauses 5 and 6. One complete short-header
+// I- or P-picture per packet, as carried by the s263 sample entry in 3GP.
+// Motion vectors use signed half-sample units. Only the predictor row is
+// biased by 8192 so that ordinary unsigned comparisons give the signed median.
+pub status "#invalid H.263 picture header"
+pub status "#unsupported H.263 coding mode"
+pub status "#invalid H.263 group header"
+pub status "#invalid H.263 macroblock"
+pub status "#invalid H.263 block"
+pub status "#invalid H.263 picture boundary"
+pub status "#short H.263 picture buffer"
+
+pub struct h263_decoder?(
+    pos : base.u32,
+    limit : base.u32,
+    w : base.u32[..= 2048],
+    h : base.u32[..= 1152],
+    visible_w : base.u32[..= 2048],
+    visible_h : base.u32[..= 1152],
+    par_w : base.u32[..= 255],
+    par_h : base.u32[..= 255],
+    rows_per_group : base.u32,
+    plus : base.bool,
+    custom_clock : base.bool,
+    round_down : base.bool,
+    structured : base.bool,
+    extra_marker : base.bool,
+    slice_start : base.u32,
+    mb : base.u32,
+    plus_one : base.bool,
+    intra : base.bool,
+    unrestricted : base.bool,
+    quant : base.u32,
+) + (
+    vectors_x : array[128] base.u32,
+    vectors_y : array[128] base.u32,
+    coeffs : array[64] base.u32,
+    codes : vlc,
+    transform : dsp,
+)
+
+pub func h263_decoder.width() base.u32 {
+    return this.visible_w
+}
+
+pub func h263_decoder.height() base.u32 {
+    return this.visible_h
+}
+
+pub func h263_decoder.render_width() base.u32 {
+    return ((this.visible_w * this.par_w) + (this.par_h >> 1)) / this.par_h.max(no_less_than: 1)
+}
+
+pub func h263_decoder.key() base.u32 {
+    if this.intra {
+        return 1
+    }
+    return 0
+}
+
+// Look ahead at up to 24 bits. The final partial word is zero-padded
+// for VLC lookup. Every parse checks the number of bits actually used.
+pri func h263_decoder.peek(src: roslice base.u8) base.u32 {
+    var p : base.u64
+    var word : base.u32
+    var s : roslice base.u8
+
+    p = (this.pos >> 3) as base.u64
+    if p >= args.src.length() {
+        return 0
+    }
+    s = args.src[p ..]
+    if s.length() >= 4 {
+        word = s.peek_u32be()
+    } else if s.length() >= 3 {
+        word = ((s.peek_u16be() as base.u32) << 16) | ((s[2] as base.u32) << 8)
+    } else if s.length() >= 2 {
+        word = (s.peek_u16be() as base.u32) << 16
+    } else if s.length() >= 1 {
+        word = (s[0] as base.u32) << 24
+    }
+    return (word ~mod<< (this.pos & 7)) >> 8
+}
+
+pri func h263_decoder.take!(src: roslice base.u8, n: base.u32[..= 24]) base.u32 {
+    var value : base.u32
+
+    value = this.peek(src: args.src) >> (24 - args.n)
+    this.pos ~sat+= args.n
+    return value
+}
+
+// Sections 5.1.1-5.1.3 and 5.1.24-5.1.25. PTYPE's source format
+// determines the exact coded dimensions and the GOB height (Tables 2, 4).
+pub func h263_decoder.inspect!(src: roslice base.u8) base.status {
+    var t : base.u32
+    var format : base.u32
+    var status : base.status
+
+    if (args.src.length() < 7) or (args.src.length() > 0x0100_0000) {
+        return "#invalid H.263 picture header"
+    }
+    this.pos = 0
+    this.limit = (args.src.length() as base.u32) * 8
+    t = this.take!(src: args.src, n: 22)
+    if t <> 32 {
+        return "#invalid H.263 picture header"
+    }
+    this.pos = 30  // Skip the temporal reference. The container supplies timestamps.
+    t = this.take!(src: args.src, n: 8)
+    if (t >> 6) <> 2 {
+        return "#invalid H.263 picture header"
+    }
+    format = t & 7
+    if format == 7 {
+        status = this.plus_header!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        if (format == 0) or (format > 5) {
+            return "#invalid H.263 picture header"
+        }
+        this.standard!(format: format)
+        this.plus = false
+        this.structured = false
+        this.round_down = false
+        t = this.take!(src: args.src, n: 5)
+        if (t & 7) <> 0 {
+            return "#unsupported H.263 coding mode"
+        }
+        this.intra = (t & 16) == 0
+        this.unrestricted = (t & 8) <> 0
+    }
+    this.w = ((this.visible_w + 15) >> 4) << 4
+    this.h = ((this.visible_h + 15) >> 4) << 4
+    this.rows_per_group = 1
+    if this.visible_h > 800 {
+        this.rows_per_group = 4
+    } else if this.visible_h > 400 {
+        this.rows_per_group = 2
+    }
+    this.quant = this.take!(src: args.src, n: 5)
+    if this.quant == 0 {
+        return "#invalid H.263 picture header"
+    }
+    if not this.plus {
+        t = this.take!(src: args.src, n: 1)
+        if t <> 0 {  // Continuous presence multipoint mode.
+            return "#unsupported H.263 coding mode"
+        }
+    }
+    while true {
+        t = this.take!(src: args.src, n: 1)
+        if t == 0 {
+            break
+        }
+        this.pos ~sat+= 8
+    }
+    if this.pos > this.limit {
+        return "#invalid H.263 picture header"
+    }
+    return ok
+}
+
+// Predict one component of an MB and reconstruct its four Y blocks or
+// single Cb/Cr block. Offsets and strides here refer to tight I420 planes.
+pri func h263_decoder.plane!(src: roslice base.u8, dst: slice base.u8, ref: slice base.u8,
+        x: base.u32[..= 127], y: base.u32[..= 71], plane: base.u32[..= 2],
+        intra: base.bool, pattern: base.u32, dx: base.u32, dy: base.u32) base.status {
+    var stride : base.u32[..= 2048]
+    var rows : base.u32
+    var size : base.u32[..= 16]
+    var start : base.u32
+    var offset : base.u32
+    var at : base.u32
+    var dx : base.u32
+    var dy : base.u32
+    var mask : base.u32
+    var i : base.u32
+    var count : base.u32
+    var coded : base.bool
+    var status : base.status
+
+    stride = this.w
+    rows = this.h
+    size = 16
+    dx = args.dx
+    dy = args.dy
+    mask = 32
+    count = 4
+    if args.plane <> 0 {
+        stride = this.w >> 1
+        rows = this.h >> 1
+        size = 8
+        start = this.w * this.h
+        if args.plane == 2 {
+            start ~sat+= start >> 2
+        }
+        dx = this.transform.chroma(mv: dx, four: false)
+        dy = this.transform.chroma(mv: dy, four: false)
+        mask = (4 as base.u32) >> args.plane
+        count = 1
+    }
+    offset = start ~sat+ (((args.y * stride) + args.x) * size)
+    if not args.intra {
+        if ((offset as base.u64) >= args.dst.length()) or ((start as base.u64) >= args.ref.length()) {
+            return "#short H.263 picture buffer"
+        }
+        this.transform.predict!(dst: args.dst[offset as base.u64 ..], stride: stride, src: args.ref[start as base.u64 ..],
+                width: stride, height: rows, x2: ((2 * args.x) * size) ~mod+ dx,
+                y2: ((2 * args.y) * size) ~mod+ dy, size: size, round_down: this.round_down, avg: false)
+    }
+    while (i < count) and (i < 4) {
+        coded = (args.pattern & mask) <> 0
+        if args.intra or coded {
+            status = this.block!(src: args.src, intra: args.intra, coded: coded)
+            if not status.is_ok() {
+                return status
+            }
+            at = offset ~sat+ ((((i >> 1) * stride) + (i & 1)) * 8)
+            if (at as base.u64) >= args.dst.length() {
+                return "#short H.263 picture buffer"
+            }
+            if args.intra and (not coded) {
+                this.transform.constant_block!(dst: args.dst[at as base.u64 ..], stride: stride,
+                        inter: false, value: this.coeffs[0] >> 3)
+            } else {
+                this.transform.raster_block!(dst: args.dst[at as base.u64 ..], stride: stride,
+                        coeffs: this.coeffs[..] as ptr array[64] base.u32, inter: not args.intra)
+            }
+        }
+        mask >>= 1
+        i += 1
+    }
+    return ok
+}
+
+// Section 5.3. A skipped MB is equivalent to INTER with zero movement
+// and no residuals. Its zero vector also participates in prediction.
+pri func h263_decoder.macroblock!(src: roslice base.u8, dst: slice base.u8, ref: slice base.u8,
+        x: base.u32[..= 127], y: base.u32[..= 71]) base.status {
+    var skip : base.u32
+    var code : base.u32
+    var kind : base.u32
+    var pattern : base.u32
+    var intra : base.bool
+    var dx : base.u32
+    var dy : base.u32
+    var pred : base.u32
+    var first_one : base.bool
+    var plane : base.u32
+    var status : base.status
+
+    dx = 8192
+    dy = 8192
+    if not this.intra {
+        skip = this.take!(src: args.src, n: 1)
+    }
+    if skip == 0 {
+        code = this.codes.mcbpc(bits: this.peek(src: args.src) >> 8, intra: this.intra)
+        kind = (code >> 2) & 7
+        if (code == 0) or (kind == 2) or (kind > 4) {
+            return "#invalid H.263 macroblock"
+        }
+        this.pos ~sat+= code >> 24
+        pattern = code & 3
+        intra = kind >= 3
+        code = this.codes.cbpy(bits: this.peek(src: args.src) >> 8)
+        if code == 0 {
+            return "#invalid H.263 macroblock"
+        }
+        this.pos ~sat+= code >> 24
+        pattern |= (code & 15) << 2
+        if not intra {
+            pattern ^= 60
+        }
+        if (kind == 1) or (kind == 4) {
+            code = this.take!(src: args.src, n: 2)
+            if code < 2 {
+                this.quant = this.quant ~sat- (code + 1)
+                this.quant = this.quant.max(no_less_than: 1)
+            } else {
+                this.quant = this.quant ~sat+ (code - 1)
+                this.quant = this.quant.min(no_more_than: 31)
+            }
+        }
+        if not intra {
+            pred = this.predictor(row: this.vectors_x[..] as ptr array[128] base.u32, x: args.x)
+            dx = this.vector!(src: args.src, predictor: pred)
+            first_one = this.plus_one
+            pred = this.predictor(row: this.vectors_y[..] as ptr array[128] base.u32, x: args.x)
+            dy = this.vector!(src: args.src, predictor: pred)
+            if this.plus and this.unrestricted and first_one and this.plus_one {
+                code = this.take!(src: args.src, n: 1)
+                if code <> 1 {
+                    return "#invalid H.263 macroblock"
+                }
+            }
+            if (dx == 0) or (dy == 0) {
+                return "#invalid H.263 macroblock"
+            }
+        }
+    }
+    if this.pos > this.limit {
+        return "#invalid H.263 macroblock"
+    }
+    this.vectors_x[args.x] = dx
+    this.vectors_y[args.x] = dy
+    while plane < 3 {
+        status = this.plane!(src: args.src, dst: args.dst, ref: args.ref,
+                x: args.x, y: args.y, plane: plane, intra: intra,
+                pattern: pattern, dx: dx ~mod- 8192, dy: dy ~mod- 8192)
+        if not status.is_ok() {
+            return status
+        }
+        plane += 1
+    }
+    return ok
+}
+
+pub func h263_decoder.decode!(src: roslice base.u8, dst: slice base.u8, ref: slice base.u8) base.status {
+    var status : base.status
+    this.extra_marker = false
+    status = this.picture!(src: args.src, dst: args.dst, ref: args.ref)
+    // Some encoders also insert Annex K's SEPB2 at exactly 1584 MBs,
+    // where Table K.2 still uses an 11-bit MBA. Retry only after the
+    // normal syntax failed, and only at that boundary.
+    if (not status.is_ok()) and this.structured and (((this.w >> 4) * (this.h >> 4)) == 1584) {
+        this.extra_marker = true
+        status = this.picture!(src: args.src, dst: args.dst, ref: args.ref)
+    }
+    return status
+}
+
+pri func h263_decoder.picture!(src: roslice base.u8, dst: slice base.u8, ref: slice base.u8) base.status {
+    var status : base.status
+    var needed : base.u64
+    var x : base.u32
+    var y : base.u32
+    var code : base.u32
+    var group : base.u32
+
+    status = this.inspect!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    needed = ((this.w * this.h) * 3) as base.u64
+    needed >>= 1
+    if (args.dst.length() < needed) or ((not this.intra) and (args.ref.length() < needed)) {
+        return "#short H.263 picture buffer"
+    }
+    this.mb = 0
+    this.slice_start = 0
+    if this.structured {
+        status = this.slice_header!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    while (y < (this.h >> 4)) and (y < 72) {
+        this.skip_stuffing!(src: args.src)
+        if (not this.structured) and (y <> 0) and ((y % this.rows_per_group.max(no_less_than: 1)) == 0) {
+            group ~sat+= 1
+            if (this.peek(src: args.src) >> 8) == 0 {
+                code = this.start_code!(src: args.src)
+                if code <> (32 | group) {
+                    return "#invalid H.263 group header"
+                }
+                this.pos ~sat+= 2  // GFID
+                this.quant = this.take!(src: args.src, n: 5)
+                if this.quant == 0 {
+                    return "#invalid H.263 group header"
+                }
+                this.slice_start = this.mb
+            }
+        }
+        x = 0
+        while (x < (this.w >> 4)) and (x < 128),
+                inv y < 72,
+        {
+            this.skip_stuffing!(src: args.src)
+            if this.structured and (this.mb <> 0) and ((this.peek(src: args.src) >> 8) == 0) {
+                status = this.slice_header!(src: args.src)
+                if not status.is_ok() {
+                    return status
+                }
+                this.skip_stuffing!(src: args.src)
+            }
+            status = this.macroblock!(src: args.src, dst: args.dst, ref: args.ref, x: x, y: y)
+            if not status.is_ok() {
+                return status
+            }
+            this.mb ~sat+= 1
+            x += 1
+        }
+        y += 1
+    }
+    this.skip_stuffing!(src: args.src)
+    if (this.limit ~sat- this.pos) >= 22 {
+        code = this.start_code!(src: args.src)
+        if code <> 63 {
+            return "#invalid H.263 picture boundary"
+        }
+    }
+    if (this.pos > this.limit) or ((this.limit ~sat- this.pos) > 7) or (this.peek(src: args.src) <> 0) {
+        return "#invalid H.263 picture boundary"
+    }
+    return ok
+}
+
+// Section 5.3.2 permits stuffing before a start code as well as an MB.
+// In a P-picture the nine-bit stuffing word has a preceding COD of zero.
+pri func h263_decoder.skip_stuffing!(src: roslice base.u8) {
+    var n : base.u32[..= 10]
+
+    n = 10
+    if this.intra {
+        n = 9
+    }
+    while (this.peek(src: args.src) >> (24 - n)) == 1 {
+        this.pos ~sat+= n
+    }
+}
+
+// Read GBSC or EOS, possibly preceded by zero bits up to a byte boundary.
+pri func h263_decoder.start_code!(src: roslice base.u8) base.u32 {
+    var bits : base.u32
+
+    bits = this.peek(src: args.src)
+    if (bits >> 8) <> 0 {
+        return 0
+    }
+    if (bits >> 7) == 0 {
+        this.pos ~sat+= (0 ~mod- this.pos) & 7
+    }
+    bits = this.take!(src: args.src, n: 22)
+    return bits
+}
+
+// Section 6.1.1. Read the left candidate from the updated row and the
+// above and above-right candidates from its as yet untouched suffix.
+pri func h263_decoder.predictor(row: ptr array[128] base.u32, x: base.u32[..= 127]) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+
+    a = 8192
+    if (args.x > 0) and (this.mb <> this.slice_start) {
+        a = args.row[args.x - 1]
+    }
+    if (this.mb ~sat- this.slice_start) < (this.w >> 4) {
+        return a
+    }
+    b = args.row[args.x]
+    c = 8192
+    if (args.x < 127) and ((args.x + 1) < (this.w >> 4)) {
+        c = args.row[args.x + 1]
+    }
+    return a.min(no_more_than: b).max(no_less_than: a.max(no_less_than: b).min(no_more_than: c))
+}
+
+// Return the biased vector component, or zero on an invalid MVD.
+// The normal range spans 64 half-sample positions around zero. For
+// Annex D without PLUSPTYPE this interval follows the predictor.
+pri func h263_decoder.vector!(src: roslice base.u8, predictor: base.u32) base.u32 {
+    var code : base.u32
+    var delta : base.u32
+    var sign : base.u32
+    var value : base.u32
+
+    if this.unrestricted and this.plus {
+        value = this.plus_vector!(src: args.src, predictor: args.predictor)
+        return value
+    }
+    code = this.codes.mvd(bits: this.peek(src: args.src) >> 8)
+    if code == 0 {
+        return 0
+    }
+    this.pos ~sat+= code >> 24
+    delta = code & 0xFF
+    if delta <> 0 {
+        sign = this.take!(src: args.src, n: 1)
+        if sign <> 0 {
+            delta = 0 ~mod- delta
+        } else if delta == 32 {
+            return 0
+        }
+    }
+    value = args.predictor ~mod+ delta
+    if not this.unrestricted {
+        return ((value ~mod- 8160) & 63) + 8160
+    }
+    if args.predictor <= 8160 {
+        return ((value ~mod- 8129) & 63) + 8129
+    }
+    if args.predictor > 8224 {
+        return (value & 63) + 8192
+    }
+    return value
+}
+
+// Sections 5.4 and 6.2. INTRA DC is always present, even when the
+// coded block pattern indicates no AC coefficients.
+pri func h263_decoder.block!(src: roslice base.u8, intra: base.bool, coded: base.bool) base.status {
+    var i : base.u32
+    var code : base.u32
+    var level : base.u32
+    var word : base.u32
+    var n : base.u32
+    var sign : base.u32
+    var last : base.bool
+
+    while i < 64 {
+        this.coeffs[i] = 0
+        i += 1
+    }
+    i = 0
+    if args.intra {
+        level = this.take!(src: args.src, n: 8)
+        if (level & 127) == 0 {
+            return "#invalid H.263 block"
+        }
+        if level == 255 {
+            level = 128
+        }
+        this.coeffs[0] = level ~mod<< 3
+        i = 1
+    }
+    if args.coded {
+        while true {
+            // Twenty-four visible bits cover one complete signed symbol,
+            // including the seven-bit escape + fifteen explicit bits.
+            word = this.peek(src: args.src)
+            code = EVENT_P[(word >> 12) & 4095] as base.u32
+            level = code & 31
+            if level == 0 {
+                if code == 0 {
+                    return "#invalid H.263 block"
+                }
+                this.pos ~sat+= 22
+                code = (word >> 2) & 0x7FFF
+                last = (code & 0x4000) <> 0
+                level = code & 255
+                if (level & 127) == 0 {
+                    return "#invalid H.263 block"
+                }
+                level = (level ^ 128) ~mod- 128
+                level = this.transform.dequant(level: level, scale: this.quant)
+                code = code >> 3
+            } else {
+                n = code >> 12
+                this.pos ~sat+= n ~mod+ 1
+                last = (code & 0x800) <> 0
+                sign = (0 as base.u32) ~mod- (((word ~mod<< (n & 31)) >> 23) & 1)
+                // A direct symbol has magnitude <=12. Even at Q=31 the
+                // reconstructed magnitude is <=775, below either clip.
+                level = (level ~mod* (this.quant ~mod* 2)) ~mod+ ((this.quant ~sat- 1) | 1)
+                level = (level ^ sign) ~mod- sign
+            }
+            i ~sat+= (code >> 5) & 63
+            if i >= 64 {
+                return "#invalid H.263 block"
+            }
+            this.coeffs[ZIGZAG[i] & 63] = level
+            i += 1
+            if last {
+                break
+            }
+        }
+    }
+    if this.pos > this.limit {
+        return "#invalid H.263 block"
+    }
+    return ok
+}

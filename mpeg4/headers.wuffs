@@ -1,0 +1,426 @@
+// ISO/IEC 14496-2, visual object layer and VOP syntax.
+pri const INTRA_THRESHOLD : roarray[8] base.u32 = [32, 13, 15, 17, 19, 21, 23, 0,]
+
+pri const DEFAULT_MATRIX : roarray[128] base.u8 = [
+    8, 17, 18, 19, 21, 23, 25, 27,
+    17, 18, 19, 21, 23, 25, 27, 28,
+    20, 21, 22, 23, 24, 26, 28, 30,
+    21, 22, 23, 24, 26, 28, 30, 32,
+    22, 23, 24, 26, 28, 30, 32, 35,
+    23, 24, 26, 28, 30, 32, 35, 38,
+    25, 26, 28, 30, 32, 35, 38, 41,
+    27, 28, 30, 32, 35, 38, 41, 45,
+    16, 17, 18, 19, 20, 21, 22, 23,
+    17, 18, 19, 20, 21, 22, 23, 24,
+    18, 19, 20, 21, 22, 23, 24, 25,
+    19, 20, 21, 22, 23, 24, 26, 27,
+    20, 21, 22, 23, 25, 26, 27, 28,
+    21, 22, 23, 24, 26, 27, 28, 30,
+    22, 23, 24, 26, 27, 28, 30, 31,
+    23, 24, 25, 27, 28, 30, 31, 33,
+]
+
+pri func decoder.load_matrix!(src: slice base.u8, offset: base.u32) {
+    var custom : base.bool
+    var i : base.u32
+    var at : base.u32
+    var v : base.u32
+    var prev : base.u32
+    custom = this.bit!(src: args.src)
+    if not custom {
+        while i < 64 {
+            at = (args.offset ~mod+ i) & 127
+            this.matrix[at & 127] = DEFAULT_MATRIX[at & 127]
+            i += 1
+        }
+        return nothing
+    }
+    while i < 64 {
+        if custom {
+            v = this.read!(src: args.src, n: 8)
+            if v == 0 {
+                if i == 0 {
+                    this.bad = true
+                    return nothing
+                }
+                custom = false
+            } else {
+                prev = v
+            }
+        }
+        at = (ZIGZAG[i] as base.u32) ~mod+ args.offset
+        this.matrix[at & 127] = (prev & 255) as base.u8
+        i += 1
+    }
+}
+
+// Visual object colour description, expressed as ISO colour indication
+// octets. Container colour signalling is applied by the presentation host.
+pri func decoder.visual_object!(src: slice base.u8) {
+    var v : base.u32
+    var flag : base.bool
+    this.signal = 0
+    flag = this.bit!(src: args.src)
+    if flag {
+        this.skip!(n: 7)
+    }
+    v = this.read!(src: args.src, n: 4)
+    if v == 1 {
+        flag = this.bit!(src: args.src)
+        if flag {
+            this.skip!(n: 3)
+            flag = this.bit!(src: args.src)
+            if flag {
+                this.signal = 0x01000000
+            }
+            flag = this.bit!(src: args.src)
+            if flag {
+                v = this.read!(src: args.src, n: 24)
+                this.signal |= v
+            }
+        }
+    }
+}
+
+pri const SAMPLE_ASPECT : roarray[16] base.u32 = [
+    0, 0x0101, 0x0C0B, 0x0A0B, 0x100B, 0x2821, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pri func decoder.layer!(src: slice base.u8) base.status {
+    var version : base.u32
+    var sar : base.u32
+    var den : base.u32
+    var v : base.u32
+    var flag : base.bool
+    this.inline_vol = true
+    this.skip!(n: 1)
+    v = this.read!(src: args.src, n: 8)
+    this.low_delay = v == 1
+    version = 1
+    flag = this.bit!(src: args.src)
+    if flag {
+        version = this.read!(src: args.src, n: 4)
+        this.skip!(n: 3)
+    }
+    v = this.read!(src: args.src, n: 4)
+    if v == 15 {
+        sar = this.read!(src: args.src, n: 16)
+    } else {
+        sar = SAMPLE_ASPECT[v & 15]
+    }
+    flag = this.bit!(src: args.src)
+    if flag {
+        v = this.read!(src: args.src, n: 2)
+        if v <> 1 {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+        this.low_delay = this.bit!(src: args.src)
+        flag = this.bit!(src: args.src)
+        if flag {
+            this.skip!(n: 79)  // vbv_parameters
+        }
+    }
+    v = this.read!(src: args.src, n: 2)
+    if v <> 0 {
+        return "#unsupported MPEG-4 Visual tool"
+    }
+    this.marker!(src: args.src)
+    this.time_res = this.read!(src: args.src, n: 16)
+    this.time_bits = this.width_for(maximum: this.time_res ~sat- 1)
+    this.marker!(src: args.src)
+    flag = this.bit!(src: args.src)
+    if flag {
+        this.skip!(n: this.time_bits)
+    }
+    this.marker!(src: args.src)
+    this.width = this.read!(src: args.src, n: 13)
+    this.marker!(src: args.src)
+    this.height = this.read!(src: args.src, n: 13)
+    this.marker!(src: args.src)
+    if this.bad or (this.width == 0) or (this.height == 0) or (this.time_res == 0) {
+        return "#invalid MPEG-4 Visual header"
+    }
+    this.display_width = this.width
+    den = sar & 255
+    if (den > 0) and (sar > 255) {
+        this.display_width = ((this.width ~mod* (sar >> 8)) ~sat+ (den >> 1)) / den
+    }
+    this.cols = (this.width ~sat+ 15) >> 4
+    this.rows = (this.height ~sat+ 15) >> 4
+    this.interlaced = this.bit!(src: args.src)
+    flag = this.bit!(src: args.src)  // obmc_disable
+    if not flag {
+        return "#unsupported MPEG-4 Visual tool"
+    }
+    if version == 1 {
+        v = this.read!(src: args.src, n: 1)
+    } else {
+        v = this.read!(src: args.src, n: 2)
+    }
+    this.gmc_layer = v == 2
+    if this.gmc_layer {
+        this.warp_count = this.read!(src: args.src, n: 6)
+        this.warp_accuracy = this.read!(src: args.src, n: 2)
+        flag = this.bit!(src: args.src)  // sprite_brightness_change
+        if flag or (this.warp_count > 3) {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+    } else if v <> 0 {
+        return "#unsupported MPEG-4 Visual tool"
+    }
+    flag = this.bit!(src: args.src)
+    if flag {
+        v = this.read!(src: args.src, n: 8)
+        if v <> 0x58 {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+    }
+    this.matrix_quant = this.bit!(src: args.src)
+    if this.matrix_quant {
+        this.load_matrix!(src: args.src, offset: 0)
+        this.load_matrix!(src: args.src, offset: 64)
+    }
+    this.qpel = false
+    if version <> 1 {
+        this.qpel = this.bit!(src: args.src)
+    }
+    flag = this.bit!(src: args.src)
+    if not flag {
+        return "#unsupported MPEG-4 Visual tool"
+    }
+    flag = this.bit!(src: args.src)
+    this.resync = not flag
+    this.partitioned = this.bit!(src: args.src)
+    if this.partitioned {
+        flag = this.bit!(src: args.src)
+        if flag or this.interlaced {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+    }
+    if version <> 1 {
+        v = this.read!(src: args.src, n: 2)
+        if v <> 0 {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+    }
+    flag = this.bit!(src: args.src)
+    if flag {
+        return "#unsupported MPEG-4 Visual tool"
+    }
+    if this.bad {
+        return "#invalid MPEG-4 Visual header"
+    }
+    return ok
+}
+
+// Times are measured relative to the preceding anchor's integer second,
+// so a long movie or an arbitrary seek does not require a large counter.
+pri func decoder.vop!(src: slice base.u8) base.status {
+    var seconds : base.u32
+    var flag : base.bool
+    var tick : base.u32
+    var v : base.u32
+    if this.time_res == 0 {
+        return "#invalid MPEG-4 Visual header"
+    }
+    this.found = true
+    this.kind = this.read!(src: args.src, n: 2)
+    this.gmc_picture = this.kind == 3
+    if this.gmc_picture {
+        if (not this.gmc_layer) or this.partitioned or this.interlaced {
+            return "#unsupported MPEG-4 Visual tool"
+        }
+        // A GMC S-VOP is an anchor with P syntax and optional global
+        // motion at each unsplit inter macroblock.
+        this.kind = 1
+    }
+    flag = this.bit!(src: args.src)
+    while flag {
+        seconds ~sat+= 1
+        if seconds > 4096 {
+            return "#invalid MPEG-4 Visual header"
+        }
+        flag = this.bit!(src: args.src)
+    }
+    this.marker!(src: args.src)
+    tick = this.read!(src: args.src, n: this.time_bits)
+    this.marker!(src: args.src)
+    this.coded = this.bit!(src: args.src)
+    if this.bad {
+        return "#invalid MPEG-4 Visual header"
+    }
+    if not this.coded {
+        return ok
+    }
+    v = (seconds ~mod* this.time_res) ~mod+ tick
+    if this.kind == 2 {
+        this.b_delta = v ~mod- this.prev_time
+        this.low_delay = false
+    } else {
+        this.prev_time = this.last_time
+        this.anchor_delta = v ~mod- this.prev_time
+        this.last_time = tick
+    }
+    this.rounding = false
+    if this.kind == 1 {
+        this.rounding = this.bit!(src: args.src)
+    }
+    v = this.read!(src: args.src, n: 3)
+    this.threshold = INTRA_THRESHOLD[v & 7]
+    this.alternate = false
+    if this.interlaced {
+        this.top_first = this.bit!(src: args.src)
+        this.alternate = this.bit!(src: args.src)
+    }
+    if this.gmc_picture {
+        this.trajectory!(src: args.src)
+    }
+    this.scale = this.read!(src: args.src, n: 5)
+    this.fwd = 1
+    this.bwd = 1
+    if this.kind <> 0 {
+        this.fwd = this.read!(src: args.src, n: 3)
+        if this.kind == 2 {
+            this.bwd = this.read!(src: args.src, n: 3)
+        }
+    }
+    if this.bad or (this.scale == 0) or (this.fwd == 0) or (this.bwd == 0) {
+        return "#invalid MPEG-4 Visual header"
+    }
+    return ok
+}
+
+pri func decoder.user_data!(src: slice base.u8) {
+    var tag : base.u32
+    var i : base.u64
+    var c : base.u8
+    if args.src.length() < 5 {
+        return nothing
+    }
+    tag = args.src.peek_u32be()
+    i = 4
+    if tag == 0x44697658 {  // DivX packed bitstream flag.
+        while (i < args.src.length()) and (i < 40) {
+            if args.src[i] == 112 {
+                this.packed = true
+                return nothing
+            }
+            i ~sat+= 1
+        }
+    } else if tag == 0x58766944 {  // XviD build number.
+        this.xvid = 0
+        while (i < args.src.length()) and (i < 9) {
+            c = args.src[i]
+            if (c < 48) or (c > 57) {
+                break
+            }
+            this.pixels.xvid = true
+            this.xvid = (this.xvid ~mod* 10) ~mod+ ((c as base.u32) - 48)
+            i ~sat+= 1
+        }
+    }
+}
+
+pri func decoder.start_code(src: slice base.u8, from: base.u32) base.u32 {
+    var p : base.u64
+    var s : roslice base.u8
+    var word : base.u64
+    var test : base.u64
+    p = args.from as base.u64
+    while p < args.src.length() {
+        s = args.src[p ..]
+        if s.length() < 4 {
+            break
+        }
+        if s.length() >= 8 {
+            // No candidate can start at any nonzero byte. Check a whole
+            // word including the two possible cross-word prefixes.
+            word = s.peek_u64le()
+            test = (word ~mod- 0x0101010101010101) & (word ^ 0xFFFFFFFFFFFFFFFF)
+            if (test & 0x8080808080808080) == 0 {
+                p ~sat+= 8
+                continue
+            }
+        }
+        if s[2] > 1 {
+            p ~sat+= 3
+        } else if (s.peek_u32be() >> 8) == 1 {
+            return (p & 0xFFFFFFFF) as base.u32
+        } else {
+            p ~sat+= 1
+        }
+    }
+    return (args.src.length() & 0xFFFFFFFF) as base.u32
+}
+
+// Consume layer metadata and at most one VOP. The next start code may
+// begin another picture within the same container packet.
+pub func decoder.scan!(src: slice base.u8) base.status {
+    var st : base.status
+    st = this.scan_impl!(src: args.src, one: false)
+    return st
+}
+
+// The producer has already called scan! and split the packet at the
+// returned byte boundary. Only a VOP payload may bypass the end search.
+// Keep parsing any preceding layer, timing and user-data state normally.
+pub func decoder.scan_unit!(src: slice base.u8) base.status {
+    var st : base.status
+    st = this.scan_impl!(src: args.src, one: true)
+    return st
+}
+
+pri func decoder.scan_impl!(src: slice base.u8, one: base.bool) base.status {
+    var p : base.u32
+    var end : base.u32
+    var code : base.u8
+    var st : base.status
+    var off : base.u64
+    if args.src.length() > 0x01000000 {
+        return "#invalid MPEG-4 Visual header"
+    }
+    this.bad = false
+    this.coded = false
+    this.found = false
+    this.inline_vol = false
+    this.kind = 0
+    p = this.start_code(src: args.src, from: 0)
+    this.consumed = p
+    while (p as base.u64) < args.src.length() {
+        off = (p as base.u64) + 3
+        if off >= args.src.length() {
+            return "#invalid MPEG-4 Visual header"
+        }
+        code = args.src[off]
+        p ~sat+= 4
+        if args.one and (code == 0xB6) {
+            end = (args.src.length() & 0xFFFFFFFF) as base.u32
+        } else {
+            end = this.start_code(src: args.src, from: p)
+        }
+        this.pos = p ~mod<< 3
+        this.limit = end ~mod<< 3
+        this.consumed = end
+        if (code >= 0x20) and (code < 0x30) {
+            st = this.layer!(src: args.src)
+            if st.is_error() {
+                return st
+            }
+        } else if code == 0xB5 {
+            this.visual_object!(src: args.src)
+            if this.bad {
+                return "#invalid MPEG-4 Visual header"
+            }
+        } else if code == 0xB6 {
+            st = this.vop!(src: args.src)
+            return st
+        } else if code == 0xB2 {
+            if ((p as base.u64) <= (end as base.u64)) and ((end as base.u64) <= args.src.length()) {
+                this.user_data!(src: args.src[(p as base.u64) .. (end as base.u64)])
+            }
+        }
+        p = end
+    }
+    return ok
+}

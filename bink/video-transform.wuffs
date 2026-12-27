@@ -1,0 +1,210 @@
+// The scan tree can refine a coefficient, a group of four, four such
+// groups, or a run of twenty. Each depth has a work list. Delayed leaves
+// go before the current list, so they are not visited until the next pass.
+// The upper two bits of a node describe its size (1, 4, 16, 20).
+pri func video.coefficients!(src: roslice base.u8, residual: base.bool) base.bool {
+    var nodes : array[80] base.u8
+    var order : array[64] base.u8
+    var head : base.u32
+    var tail : base.u32
+    var depth : base.u32
+    var mask : base.u32
+    var remaining : base.u32
+    var found : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var n : base.u32
+    var first : base.u32
+    var flag : base.u32
+    var v : base.u32
+    var group : base.u32
+    var again : base.bool
+
+    while i < 64 {
+        this.coeff[i] = 0
+        i += 1
+    }
+    head = 64
+    nodes[64] = 0xC0 | 4
+    nodes[65] = 0xC0 | 24
+    nodes[66] = 0xC0 | 44
+    if args.residual {
+        nodes[67] = 0x40
+        tail = 68
+        remaining = this.read!(src: args.src, n: 7)
+        remaining ~mod+= 1
+        depth = this.read!(src: args.src, n: 3)
+        depth ~mod+= 1
+    } else {
+        nodes[67] = 1
+        nodes[68] = 2
+        nodes[69] = 3
+        tail = 70
+        depth = this.read!(src: args.src, n: 4)
+    }
+
+    while depth > 0 {
+        depth -= 1
+        mask = (1 as base.u32) << (depth & 15)
+        if args.residual {
+            // Refinement of already-present magnitudes precedes new leaves.
+            i = 0
+            while (i < found) and (i < 64) {
+                flag = this.read!(src: args.src, n: 1)
+                if flag <> 0 {
+                    k = order[i] as base.u32
+                    k &= 63
+                    if this.coeff[k] >= 0x8000_0000 {
+                        this.coeff[k] ~mod-= mask
+                    } else {
+                        this.coeff[k] ~mod+= mask
+                    }
+                    remaining ~sat-= 1
+                    if remaining == 0 {
+                        return not this.failed
+                    }
+                }
+                i += 1
+            }
+        }
+        i = head
+        while i < tail {
+            if (i >= 80) or this.failed {
+                return false
+            }
+            v = nodes[i] as base.u32
+            if v == 255 {
+                i += 1
+                continue
+            }
+            flag = this.read!(src: args.src, n: 1)
+            if flag == 0 {
+                i += 1
+                continue
+            }
+            first = v & 63
+            group = v >> 6
+            if group == 2 {
+                // Visit the first quartet here. The other three go to
+                // the end of the current level.
+                if (tail > 77) or (first > 48) {
+                    return false
+                }
+                nodes[i] = (64 + first) as base.u8
+                nodes[tail] = (68 + first) as base.u8
+                nodes[tail + 1] = (72 + first) as base.u8
+                nodes[tail + 2] = (76 + first) as base.u8
+                tail += 3
+                continue
+            }
+            again = group == 3
+            if again {
+                nodes[i] = (132 + first) as base.u8
+            } else {
+                nodes[i] = 255
+            }
+            n = 4
+            if group == 0 {
+                n = 1
+            }
+            j = 0
+            while j < n {
+                if j >= 4 {
+                    return false
+                }
+                k = first ~mod+ j
+                if k >= 64 {
+                    return false
+                }
+                flag = 0
+                if n == 4 {
+                    flag = this.read!(src: args.src, n: 1)
+                }
+                if flag <> 0 {
+                    if (head == 0) or (head > 64) {
+                        return false
+                    }
+                    head -= 1
+                    nodes[head] = k as base.u8
+                } else {
+                    v = 0
+                    if args.residual {
+                        if found >= 64 {
+                            return false
+                        }
+                        order[found] = k as base.u8
+                        found += 1
+                    } else if depth > 0 {
+                        v = this.read!(src: args.src, n: depth & 15)
+                    }
+                    v |= mask
+                    flag = this.read!(src: args.src, n: 1)
+                    if flag <> 0 {
+                        v = 0 ~mod- v
+                    }
+                    this.coeff[k] = v
+                    if args.residual {
+                        remaining ~sat-= 1
+                        if remaining == 0 {
+                            return not this.failed
+                        }
+                    }
+                }
+                j += 1
+            }
+            if not again {
+                i ~mod+= 1
+            }
+        }
+    }
+    return not this.failed
+}
+
+// Fixed-point scaled AAN inverse. Biasing the sign bit implements
+// floor(x / 2048) in unsigned arithmetic for two's-complement values.
+pri func video.down(x: base.u32) base.u32 {
+    return ((args.x ^ 0x8000_0000) >> 11) ~mod- 0x0010_0000
+}
+
+pri func video.inverse!(start: base.u32[..= 56], step: base.u32[..= 8]) {
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var e : base.u32
+    var f : base.u32
+    var g : base.u32
+    var h : base.u32
+    var even : array[4] base.u32
+    var odd : array[4] base.u32
+    var t : base.u32
+    var r : base.u32
+
+    a = this.spatial[args.start]
+    b = this.spatial[(args.start + args.step) & 63]
+    c = this.spatial[(args.start + (2 * args.step)) & 63]
+    d = this.spatial[(args.start + (3 * args.step)) & 63]
+    e = this.spatial[(args.start + (4 * args.step)) & 63]
+    f = this.spatial[(args.start + (5 * args.step)) & 63]
+    g = this.spatial[(args.start + (6 * args.step)) & 63]
+    h = this.spatial[(args.start + (7 * args.step)) & 63]
+    t = this.down(x: 2896 ~mod* (c ~mod- g)) ~mod- (c ~mod+ g)
+    even[0] = (a ~mod+ e) ~mod+ (c ~mod+ g)
+    even[1] = (a ~mod- e) ~mod+ t
+    even[2] = (a ~mod- e) ~mod- t
+    even[3] = (a ~mod+ e) ~mod- (c ~mod+ g)
+    r = this.down(x: 3784 ~mod* ((b ~mod- h) ~mod+ (f ~mod- d)))
+    odd[0] = (b ~mod+ d) ~mod+ (f ~mod+ h)
+    odd[1] = (r ~mod+ this.down(x: 5352 ~mod* (d ~mod- f))) ~mod- odd[0]
+    odd[2] = this.down(x: 2896 ~mod* ((b ~mod+ h) ~mod- (d ~mod+ f))) ~mod- odd[1]
+    odd[3] = (r ~mod- this.down(x: 2217 ~mod* (b ~mod- h))) ~mod- odd[2]
+    this.spatial[args.start] = even[0] ~mod+ odd[0]
+    this.spatial[(args.start + args.step) & 63] = even[1] ~mod+ odd[1]
+    this.spatial[(args.start + (2 * args.step)) & 63] = even[2] ~mod+ odd[2]
+    this.spatial[(args.start + (3 * args.step)) & 63] = even[3] ~mod+ odd[3]
+    this.spatial[(args.start + (4 * args.step)) & 63] = even[3] ~mod- odd[3]
+    this.spatial[(args.start + (5 * args.step)) & 63] = even[2] ~mod- odd[2]
+    this.spatial[(args.start + (6 * args.step)) & 63] = even[1] ~mod- odd[1]
+    this.spatial[(args.start + (7 * args.step)) & 63] = even[0] ~mod- odd[0]
+}

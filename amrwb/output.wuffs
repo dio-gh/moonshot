@@ -1,0 +1,240 @@
+// Two second-order high passes. The feedback states keep all
+// fractional bits except the low bit, as specified by TS 26.173.
+pri func decoder.highpass!(input: base.u64, slot: base.u64) base.u64 {
+    var k : base.u64
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var shift : base.u64
+    var u : base.u64
+    var v : base.u64
+    var x : base.u64
+    var p : base.u64
+    k = args.slot
+    a = 16211
+    b = 8021
+    c = 4053
+    shift = 2
+    if k <> 0 {
+        a = 29280
+        b = 14160
+        c = 915
+        shift = 1
+    }
+    u = this.hp[k & 7]
+    v = this.hp[(k ~mod+ 1) & 7]
+    x = this.nearest(v: ((u & 65534) ~mod* a) ~mod- ((v & 65534) ~mod* b), n: 15)
+    x ~mod+= 2 ~mod* ((this.shift(v: u, n: 16) ~mod* a) ~mod- (this.shift(v: v, n: 16) ~mod* b))
+    p = args.input ~mod- (2 ~mod* this.hp[(k ~mod+ 2) & 7])
+    p ~mod+= this.hp[(k ~mod+ 3) & 7]
+    x = this.clip32(v: (x ~mod+ ((2 ~mod* c) ~mod* p)) ~mod<< (shift & 3))
+    this.hp[(k ~mod+ 3) & 7] = this.hp[(k ~mod+ 2) & 7]
+    this.hp[(k ~mod+ 2) & 7] = args.input
+    this.hp[(k ~mod+ 1) & 7] = u
+    this.hp[k & 7] = x
+    if k == 0 {
+        return this.clip16(v: this.nearest(v: x, n: 15))
+    }
+    return this.clip16(v: this.nearest(v: x, n: 16))
+}
+
+// All-pole low band, then de-emphasis and interpolation 5:4.
+// Keep each synthesis sample as a single signed Q12 quantity.
+pri func decoder.lowband!() base.u64 {
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var v : base.u64
+    var y : base.u64
+    var low : base.u64
+    var high : base.u64
+    var a0 : base.u64
+    var phase : base.u64
+    var start : base.u64
+    var sum : base.u64
+    var last : base.u64
+    var energy : base.u64
+    var cross : base.u64
+    var gain : base.u64
+    var shift : base.u64
+    shift = this.norm(v: this.a[0] ~mod<< 16) ~mod+ 1
+    a0 = this.a[0] >> ((4 ~mod+ this.exponent) & 31)
+    energy = 1
+    cross = 1
+    while i < 64 {
+        low = 0
+        high = 0
+        j = 1
+        while j <= 16 {
+            x = this.low[((16 ~mod+ i) ~mod- j) & 127]
+            low ~mod-= (this.a[j] ~mod* (x & 4095)) ~mod* 2
+            high ~mod-= (this.a[j] ~mod* this.shift(v: x, n: 12)) ~mod* 2
+            j ~mod+= 1
+        }
+        v = (this.shift(v: low, n: 12) ~mod+ high) ~mod+ ((this.signal[i & 63] ~mod* a0) ~mod* 2)
+        y = this.shift(v: this.clip32(v: v ~mod<< (shift & 7)), n: 4)
+        this.low[(i ~mod+ 16) & 127] = y
+        this.deemph = this.clip16(v: this.nearest(v: this.clip32(v: y ~mod<< 7) ~mod+ (this.deemph ~mod* 22282), n: 15))
+        x = this.highpass!(input: this.deemph, slot: 0)
+        this.up[(i ~mod+ 24) & 127] = x
+        x = this.highpass!(input: x, slot: 4)
+        energy = this.clip32(v: energy ~mod+ ((x ~mod* x) ~mod* 2))
+        cross = this.clip32(v: cross ~mod+ ((x ~mod* last) ~mod* 2))
+        last = x
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 80 {
+        start = ((4 ~mod* i) / 5) ~mod+ 1
+        phase = 4 ~mod- ((4 ~mod* i) % 5)
+        j = 0
+        sum = 0
+        while j < 24 {
+            x = this.word(i: (UP ~mod+ phase) ~mod+ (5 ~mod* j))
+            sum = this.clip32(v: sum ~mod+ ((this.up[(start ~mod+ j) & 127] ~mod* x) ~mod* 2))
+            j ~mod+= 1
+        }
+        this.out[i & 127] = this.clip16(v: this.nearest(v: sum, n: 15))
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 24 {
+        this.up[i] = this.up[(i ~mod+ 64) & 127]
+        this.low[i] = this.low[(i ~mod+ 64) & 127]
+        i ~mod+= 1
+    }
+    x = this.norm(v: energy)
+    v = this.shift(v: this.scale(v: cross, n: x), n: 16)
+    gain = 32767
+    if (v >> 63) == 0 {
+        gain ~mod-= this.div(a: v, b: (energy ~mod<< (x & 31)) >> 16)
+    }
+    if this.quiet {
+        gain = this.clip16(v: this.mul15(a: gain, b: 20480) ~mod* 2)
+    }
+    return gain.max(no_less_than: 3277)
+}
+
+// Match white noise to the energy of the downscaled innovation
+// and pitch excitation before applying the high-band gain.
+pri func decoder.highband!(gain: base.u64, corr: base.u64) {
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var v : base.u64
+    var a : base.u64
+    var b : base.u64
+    var p : base.u64
+    var q : base.u64
+    var e : base.u64
+    var f : base.u64
+    var gamma : base.u64
+    var weight : base.u64
+    var order : base.u64
+    var shift : base.u64
+    shift = 14 ~mod- this.norm(v: this.filter[0] ~mod<< 16)
+    a = 1
+    b = 1
+    while i < 80 {
+        if i < 64 {
+            x = this.nearest(v: this.signal[i & 63], n: 3)
+            a = this.clip32(v: a ~mod+ ((x ~mod* x) ~mod* 2))
+        }
+        this.seed = ((this.seed ~mod* 31821) ~mod+ 13849) & 65535
+        x = this.shift(v: this.extend(v: this.seed), n: 3)
+        this.high[(i ~mod+ 20) & 127] = x
+        b = this.clip32(v: b ~mod+ ((x ~mod* x) ~mod* 2))
+        i ~mod+= 1
+    }
+    p = this.norm(v: a)
+    q = this.norm(v: b)
+    e = ((p ~mod- q) ~mod+ (2 ~mod* this.exponent)) ~mod- 6
+    a = (a ~mod<< (p & 31)) >> 16
+    b = (b ~mod<< (q & 31)) >> 16
+    if b > a {
+        e ~mod+= 1
+        b = b >> 1
+    }
+    f = this.reciprocal(v: this.div(a: b, b: a) ~mod<< 16, e: e, p: 1) >> 16
+    order = 16
+    gamma = 19661
+    if (this.mode == 0) and (not this.comfort) {
+        order = 20
+        gamma = 29491
+    }
+    weight = gamma
+    i = 1
+    while i <= order {
+        this.filter[i & 31] = this.clip16(v: this.nearest(v: this.filter[i & 31] ~mod* weight, n: 15))
+        weight = this.nearest(v: weight ~mod* gamma, n: 15)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 80 {
+        x = this.mul15(a: this.high[(i ~mod+ 20) & 127], b: f)
+        if (this.mode == 8) and ((not this.comfort) or (not this.no_data)) {
+            x = this.clip16(v: 2 ~mod* this.mul15(a: x, b: this.word(i: HIGH_GAIN ~mod+ args.corr)))
+        } else {
+            x = this.mul15(a: x, b: args.gain)
+        }
+        v = x ~mod* (this.filter[0] >> 1)
+        j = 1
+        while j <= order {
+            v ~mod-= this.filter[j & 31] ~mod* this.high[((20 ~mod+ i) ~mod- j) & 127]
+            j ~mod+= 1
+        }
+        x = this.clip16(v: this.nearest(v: v, n: shift))
+        this.high[(i ~mod+ 20) & 127] = x
+        this.bp[(i ~mod+ 30) & 127] = this.shift(v: x, n: 2)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 20 {
+        this.high[i] = this.high[(i ~mod+ 80) & 127]
+        if (order == 16) and (i < 4) {
+            this.high[i] = 0
+        }
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.synthesize!(sf: base.u64, corr: base.u64) {
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var gain : base.u64
+    gain = this.lowband!()
+    if (this.mode == 0) and (not this.comfort) {
+        this.extrapolate!(sf: args.sf)
+    }
+    this.highband!(gain: gain, corr: args.corr)
+    while i < 80 {
+        x = 0
+        j = 0
+        while j < 31 {
+            x = this.clip32(v: x ~mod+ ((this.word(i: BP ~mod+ j) ~mod* this.bp[(i ~mod+ j) & 127]) ~mod* 2))
+            j ~mod+= 1
+        }
+        x = this.clip16(v: this.nearest(v: x, n: 16))
+        if this.mode == 8 {
+            this.lp[(i ~mod+ 30) & 127] = x
+            x = 0
+            j = 0
+            while j < 31 {
+                x = this.clip32(v: x ~mod+ ((this.word(i: LP ~mod+ j) ~mod* this.lp[(i ~mod+ j) & 127]) ~mod* 2))
+                j ~mod+= 1
+            }
+            x = this.clip16(v: this.nearest(v: x, n: 16))
+        }
+        this.pcm[((args.sf ~mod* 80) ~mod+ i) & 511] = this.clip16(v: this.out[i & 127] ~mod+ x)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 30 {
+        this.bp[i] = this.bp[(i ~mod+ 80) & 127]
+        if this.mode == 8 {
+            this.lp[i] = this.lp[(i ~mod+ 80) & 127]
+        }
+        i ~mod+= 1
+    }
+}

@@ -1,0 +1,165 @@
+// MPEG-4 Visual data partitioning. A video packet separates motion, DC
+// and texture with a marker between the first two partitions. Keep only
+// the offset of each set of DC codes. The last partition then shares the
+// normal block decoder and its predictor history.
+pri func decoder.set_word!(map: slice base.u8, mb: base.u32, index: base.u32, value: base.u32) {
+    var p : base.u64
+    var t : slice base.u8
+    p = ((args.mb as base.u64) * 36) + ((args.index as base.u64) * 4)
+    if p < args.map.length() {
+        t = args.map[p ..]
+        if t.length() >= 4 {
+            t.poke_u32le!(a: args.value)
+            return nothing
+        }
+    }
+    this.bad = true
+}
+
+pri func decoder.partition_dc!(src: slice base.u8, map: slice base.u8) {
+    var i : base.u32
+    var value : base.u32
+    this.set_word!(map: args.map, mb: this.cols ~mod* this.rows, index: this.mb, value: this.pos)
+    while i < 6 {
+        value = this.dc!(src: args.src, chroma: i >= 4)
+        i += 1
+    }
+}
+
+// Save a macroblock mode and chroma pattern, followed by any vectors.
+// For I-VOPs the first partition carries the DC coefficients instead.
+pri func decoder.first_partition!(src: slice base.u8, map: slice base.u8) {
+    var code : base.u32
+    var mode : base.u32
+    var flags : base.u32
+    var skip : base.bool
+    var count : base.u32
+    var marker : base.u32
+    var n : base.u32
+    var i : base.u32
+    var col : base.u32
+    var value : base.u32
+    count = this.cols ~mod* this.rows
+    n = 17
+    marker = 0x1F001
+    if this.kind == 0 {
+        n = 19
+        marker = 0x6B001
+    }
+    while not this.bad {
+        value = this.peek(src: args.src) >> ((32 ~sat- n) & 31)
+        if value == marker {
+            this.skip!(n: n)
+            return nothing
+        }
+        flags = 0
+        skip = false
+        if this.kind == 1 {
+            skip = this.bit!(src: args.src)
+        }
+        if not skip {
+            code = this.tables.mcbpc(bits: this.peek(src: args.src) >> 16, intra: this.kind == 0)
+            if code == 0 {
+                this.bad = true
+                return nothing
+            }
+            this.skip!(n: code >> 24)
+            mode = (code >> 2) & 7
+            if mode == 6 {
+                continue
+            }
+        }
+        if this.mb >= count {
+            this.bad = true
+            return nothing
+        }
+        i = 0
+        while i < 8 {
+            this.vectors[i] = 0
+            i += 1
+        }
+        if skip {
+            flags = 1
+        } else {
+            flags = ((code & 3) << 5) | ((mode & 7) << 16)
+            if (mode == 3) or (mode == 4) {
+                flags |= 4
+            } else if (mode == 2) or (mode == 5) {
+                flags |= 2
+            }
+            if this.kind == 0 {
+                if this.scale < this.threshold {
+                    flags |= 16
+                }
+                if mode == 4 {
+                    value = this.read!(src: args.src, n: 2)
+                    this.change_scale!(diff: value)
+                }
+                flags |= (this.scale & 31) << 11
+                if (flags & 16) <> 0 {
+                    this.partition_dc!(src: args.src, map: args.map)
+                }
+            } else if (flags & 4) == 0 {
+                col = this.mb % this.cols.max(no_less_than: 1)
+                this.p_vectors!(src: args.src, map: args.map, col: col, four: (flags & 2) <> 0)
+            }
+        }
+        this.save_vectors!(map: args.map, flags: flags)
+        this.mb ~sat+= 1
+    }
+}
+
+pri func decoder.partitions!(src: slice base.u8, map: slice base.u8) base.u32 {
+    var start : base.u32
+    var end : base.u32
+    var code : base.u32
+    var mode : base.u32
+    var flags : base.u32
+    var ac : base.bool
+    var value : base.u32
+    start = this.mb
+    this.first_partition!(src: args.src, map: args.map)
+    end = this.mb
+    this.mb = start
+    while (this.mb < end) and (not this.bad) {
+        flags = this.map_word(map: args.map, mb: this.mb, index: 0)
+        if (flags & 1) == 0 {
+            if (flags & 4) <> 0 {
+                ac = this.bit!(src: args.src)
+                if ac {
+                    flags |= 8
+                }
+            }
+            code = this.tables.cbpy(bits: this.peek(src: args.src) >> 16)
+            if code == 0 {
+                this.bad = true
+                break
+            }
+            this.skip!(n: code >> 24)
+            if (flags & 4) == 0 {
+                code ^= 15
+            }
+            flags |= (code & 15) << 7
+            if this.kind == 1 {
+                mode = (flags >> 16) & 7
+                if ((flags & 4) <> 0) and (this.scale < this.threshold) {
+                    flags |= 16
+                }
+                if (mode == 1) or (mode >= 4) {
+                    value = this.read!(src: args.src, n: 2)
+                    this.change_scale!(diff: value)
+                }
+                if (flags & 16) <> 0 {
+                    this.partition_dc!(src: args.src, map: args.map)
+                }
+            }
+        }
+        if this.kind == 1 {
+            flags |= (this.scale & 31) << 11
+        }
+        this.set_word!(map: args.map, mb: this.mb, index: 0, value: flags)
+        this.mb ~sat+= 1
+    }
+    this.mb = start
+    return end
+}

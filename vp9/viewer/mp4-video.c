@@ -55,21 +55,6 @@ int64_t mp4_video_presentation_start(const mp4_track_info* track, uint32_t movie
   return start;
 }
 
-// The rule of the H.264 reader (mp4_avc.c): a sample is presented when its
-// composition time lies inside the single movie edit, compared exactly in
-// media and movie ticks.
-static bool inside_edit(const mp4_track_info* track, uint32_t movie_scale, int64_t pts) {
-  if (track->edit_start < 0) return true;
-  if (pts < track->edit_start) return false;
-  uint64_t ticks = (uint64_t)(pts - track->edit_start);
-  uint64_t media_seconds = ticks / track->timescale;
-  uint64_t edit_seconds = track->edit_duration / movie_scale;
-  if (media_seconds != edit_seconds) return media_seconds < edit_seconds;
-  // Each cross product consists of two values no wider than 32 bits.
-  return (ticks % track->timescale) * movie_scale <
-         (track->edit_duration % movie_scale) * track->timescale;
-}
-
 bool mp4_video_discarded(mp4_index* index, size_t track, uint64_t** ordinals, size_t* count) {
   *ordinals = NULL;
   *count = 0;
@@ -96,7 +81,7 @@ bool mp4_video_discarded(mp4_index* index, size_t track, uint64_t** ordinals, si
         capacity = grown;
       }
       list[n++] = sample.ordinal;
-    } else if (inside_edit(&info, movie_scale, sample.pts)) {
+    } else if (mp4_inside_edit(&info, movie_scale, sample.pts)) {
       end = (uint64_t)sample.ordinal + 1;
     }
   }
@@ -261,7 +246,7 @@ static bool survey_sample(void* context, const mp4_sample* sample) {
   if (!((sample->ordinal + 1) % CHECK_INTERVAL) && q->keep_going && !q->keep_going(q->context)) {
     return false;
   }
-  if (sample->discard || !inside_edit(&s->info, s->movie_scale, sample->pts)) return true;
+  if (sample->discard || !mp4_inside_edit(&s->info, s->movie_scale, sample->pts)) return true;
   q->end = (uint64_t)sample->ordinal + 1;
   if (sample->pts >= q->last) {
     q->previous = q->last;

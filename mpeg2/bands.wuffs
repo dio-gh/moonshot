@@ -1,0 +1,127 @@
+// H.262, 6.2.4. The common frame picture has one self-contained slice per
+// macroblock row. A field pair may depend on the first field while decoding
+// the second. The serial path handles field pairs and other layouts.
+pri func decoder.begin_picture!(slot: base.u32, past: base.u32, future: base.u32) {
+    var c : base.u32
+    choose reconstruct = [reconstruct_avx2]
+    choose interpolate = [interpolate_sse42]
+    this.slot = args.slot ~mod* this.bytes
+    this.present[0] = args.past < 3
+    this.present[1] = args.future < 3
+    this.refs[0] = args.past ~mod* this.bytes
+    this.refs[1] = args.future ~mod* this.bytes
+    this.second = false
+    this.address = 0
+    this.planned = 0
+    while c < 3 {
+        this.write_lo[c] = this.slot as base.u64
+        this.write_hi[c] = this.write_lo[c] ~mod+ (this.bytes as base.u64)
+        c += 1
+    }
+}
+
+// Return zero to use the serial path. Scanning boundaries is not enough
+// to validate the payload. Each worker checks the actual address range.
+pub func decoder.prepare_rows!(src: roslice base.u8, slot: base.u32,
+        past: base.u32, future: base.u32) base.u32 {
+    var i : base.u32
+    var number : base.u32
+    var n : base.u64
+    var p : roslice base.u8
+
+    this.planned = 0
+    if (args.src.length() > 0x100_0000) or (args.slot > 2) or
+            (args.slot == args.past) or (args.slot == args.future) or
+            (this.structure <> 3) or this.failed or (this.bytes == 0) or
+            (this.rows < 2) or (this.rows > 512) {
+        return 0
+    }
+    p = args.src
+    while (i < this.rows) and (i < 512) {
+        if p.length() < 5 {
+            return 0
+        }
+        if (p.peek_u24be_as_u32() <> 1) or (p[3] == 0) or (p[3] >= 0xB0) {
+            return 0
+        }
+        number = p[3] as base.u32
+        if this.height > 2800 {
+            number ~mod+= ((p[4] as base.u32) >> 5) << 7
+        }
+        if number <> (i + 1) {
+            return 0
+        }
+        this.offsets[i] = ((args.src.length() ~mod- p.length()) & 0xFFFF_FFFF) as base.u32
+        p = p[4 ..]
+        n = this.scanner.next_code(src: p)
+        if n > p.length() {
+            return 0
+        }
+        p = p[n ..]
+        i += 1
+    }
+    if (i <> this.rows) or (i > 512) {
+        return 0
+    }
+    this.offsets[i] = ((args.src.length() ~mod- p.length()) & 0xFFFF_FFFF) as base.u32
+    if p.length() <> 0 {
+        if p.length() <> 4 {
+            return 0
+        }
+        if p.peek_u32be() <> 0x0000_01B7 {
+            return 0
+        }
+    }
+    this.begin_picture!(slot: args.slot, past: args.past, future: args.future)
+    this.planned = i
+    return i
+}
+
+// The host gives each worker a private decoder snapshot. Limit both the
+// macroblock cursor and the actual writable slices. Even a bad increment
+// or vector cannot give this row access to another worker's destination.
+// Motion reads are bounded separately to a non-destination reference slot.
+pub func decoder.decode_row!(src: roslice base.u8, arena: slice base.u8,
+        index: base.u32) base.u32 {
+    var c : base.u32
+    var span : base.u64[..= 0xF_FFFF_FFFF]
+    var start : base.u64
+    var lo : base.u64[..= 0xFFFF_FFFF]
+    var hi : base.u64[..= 0xFFFF_FFFF]
+    var n : base.u32
+    var limit : base.u32
+
+    if (args.index >= this.planned) or (args.index >= 512) or
+            (this.structure <> 3) or this.second or this.failed or
+            (((this.bytes as base.u64) * 3) > args.arena.length()) {
+        return 0
+    }
+    while c < 3,
+            inv args.index < 512, {
+        span = (this.stride[c] as base.u64) * 16
+        if (c <> 0) and (this.format == 1) {
+            span >>= 1
+        }
+        start = (this.slot as base.u64) + (this.plane[c] as base.u64)
+        start += (args.index as base.u64) * span
+        if (start + span) > ((this.slot as base.u64) + (this.bytes as base.u64)) {
+            return 0
+        }
+        this.write_lo[c] = start
+        this.write_hi[c] = start + span
+        c += 1
+    }
+    this.address = args.index ~mod* this.cols
+    limit = this.address ~mod+ this.cols
+    lo = this.offsets[args.index] as base.u64
+    hi = this.offsets[args.index + 1] as base.u64
+    if ((lo + 3) >= args.src.length()) or ((lo + 4) > hi) or (hi > args.src.length()) {
+        return 0
+    }
+    n = args.src[lo + 3] as base.u32
+    this.row!(src: args.src[lo + 4 .. hi], arena: args.arena, number: n, limit: limit)
+    if this.failed or (this.address <> limit) {
+        return 0
+    }
+    return 1
+}

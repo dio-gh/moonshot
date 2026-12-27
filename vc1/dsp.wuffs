@@ -1,0 +1,539 @@
+// SMPTE ST 421:2006 progressive block reconstruction. Signed motion,
+// transform and filter values are represented by two's-complement u32s.
+pri struct dsp?(
+        util   : base.utility,
+        center : base.bool,
+        remap  : base.bool,
+        main   : base.bool,
+        lut_y  : array[256] base.u8,
+        lut_uv : array[256] base.u8,
+        block  : array[64] base.u32,
+        taps   : array[19] array[19] base.u32,
+)
+
+pri func dsp.pixel(x: base.u32) base.u8 {
+    if (args.x >> 31) <> 0 {
+        return 0
+    }
+    return args.x.min(no_more_than: 255) as base.u8
+}
+
+// Annex A.1. Pair samples symmetric about the center. Each pair shares
+// one contribution from even frequencies and differs only in the sign
+// of the contribution from odd frequencies.
+pri func dsp.transform!(src: ptr array[8] base.u32, dst: ptr array[8] base.u32,
+        short: base.bool) {
+    var u : base.u32
+    var v : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+
+    if args.short {
+        u = (args.src[0] ~mod+ args.src[2]) ~mod* 17
+        v = (args.src[0] ~mod- args.src[2]) ~mod* 17
+        a = (args.src[1] ~mod* 22) ~mod+ (args.src[3] ~mod* 10)
+        b = (args.src[1] ~mod* 10) ~mod- (args.src[3] ~mod* 22)
+        args.dst[0] = u ~mod+ a
+        args.dst[3] = u ~mod- a
+        args.dst[1] = v ~mod+ b
+        args.dst[2] = v ~mod- b
+        return nothing
+    }
+    u = (args.src[0] ~mod+ args.src[4]) ~mod* 12
+    v = (args.src[0] ~mod- args.src[4]) ~mod* 12
+    a = (args.src[2] ~mod* 16) ~mod+ (args.src[6] ~mod* 6)
+    b = (args.src[2] ~mod* 6) ~mod- (args.src[6] ~mod* 16)
+    c = v ~mod- b
+    d = u ~mod- a
+    a = u ~mod+ a
+    b = v ~mod+ b
+    u = ((args.src[1] ~mod* 16) ~mod+ (args.src[3] ~mod* 15)) ~mod+
+            ((args.src[5] ~mod* 9) ~mod+ (args.src[7] ~mod* 4))
+    v = ((args.src[1] ~mod* 15) ~mod- (args.src[3] ~mod* 4)) ~mod-
+            ((args.src[5] ~mod* 16) ~mod+ (args.src[7] ~mod* 9))
+    args.dst[0] = a ~mod+ u
+    args.dst[7] = a ~mod- u
+    args.dst[1] = b ~mod+ v
+    args.dst[6] = b ~mod- v
+    u = ((args.src[1] ~mod* 9) ~mod- (args.src[3] ~mod* 16)) ~mod+
+            ((args.src[5] ~mod* 4) ~mod+ (args.src[7] ~mod* 15))
+    v = ((args.src[1] ~mod* 4) ~mod- (args.src[3] ~mod* 9)) ~mod+
+            ((args.src[5] ~mod* 15) ~mod- (args.src[7] ~mod* 16))
+    args.dst[2] = c ~mod+ u
+    args.dst[5] = c ~mod- u
+    args.dst[3] = d ~mod+ v
+    args.dst[4] = d ~mod- v
+}
+
+// Each coefficient row starts eight words after the preceding one for
+// every block shape. Transpose the intermediate for the vertical pass.
+pri func dsp.inverse!(coeffs: ptr array[64] base.u32, w: base.u32, h: base.u32) {
+    var tmp : array[8] array[8] base.u32
+    var row : array[8] base.u32
+    var vec : array[8] base.u32
+    var x   : base.u32
+    var y   : base.u32
+
+    while (y < args.h) and (y < 8) {
+        x = 0
+        while x < 8,
+                inv y < 8, {
+            row[x] = args.coeffs[(8 * y) + x]
+            x += 1
+        }
+        this.transform!(src: row[..] as ptr array[8] base.u32,
+                dst: vec[..] as ptr array[8] base.u32, short: args.w == 4)
+        x = 0
+        while (x < args.w) and (x < 8),
+                inv y < 8, {
+            tmp[x][y] = this.util.sign_extend_rshift_u32(a: vec[x] ~mod+ 4, n: 3)
+            x += 1
+        }
+        y += 1
+    }
+    x = 0
+    while (x < args.w) and (x < 8) {
+        this.transform!(src: tmp[x][..] as ptr array[8] base.u32,
+                dst: vec[..] as ptr array[8] base.u32, short: args.h == 4)
+        y = 0
+        while (y < args.h) and (y < 8),
+                inv x < 8, {
+            // Only the bottom four outputs of an eight-point vertical
+            // transform receive the additional unit of rounding bias.
+            this.block[(8 * y) + x] = this.util.sign_extend_rshift_u32(
+                    a: vec[y] ~mod+ (64 + (y >> 2)), n: 7)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+pri func dsp.reconstruct!(dst: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32, w: base.u32, h: base.u32, inter: base.bool) {
+    var x    : base.u32
+    var y    : base.u32
+    var pred : base.u32
+    var at   : base.u64
+
+    this.inverse!(coeffs: args.coeffs, w: args.w, h: args.h)
+    if this.center {
+        pred = 128
+    }
+    while (y < args.h) and (y < 8) {
+        x = 0
+        at = (args.stride as base.u64) * (y as base.u64)
+        while (x < args.w) and (x < 8),
+                inv y < 8, {
+            if at >= args.dst.length() {
+                return nothing
+            }
+            if args.inter {
+                pred = args.dst[at] as base.u32
+            }
+            args.dst[at] = this.pixel(x: this.block[(8 * y) + x] ~mod+ pred)
+            at ~mod+= 1
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// 8.5 overlap smoothing takes place before adding 128 or clipping.
+// Retain the high byte separately to avoid expanding inter blocks.
+pri func dsp.wide!(dst: slice base.u8, high: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32) {
+    var x  : base.u32
+    var y  : base.u32
+    var v  : base.u32
+    var at : base.u64
+
+    this.inverse!(coeffs: args.coeffs, w: 8, h: 8)
+    while y < 8 {
+        x = 0
+        at = (args.stride as base.u64) * (y as base.u64)
+        while x < 8,
+                inv y < 8, {
+            if (at >= args.dst.length()) or (at >= args.high.length()) {
+                return nothing
+            }
+            v = this.block[(8 * y) + x]
+            args.dst[at] = (v & 255) as base.u8
+            args.high[at] = ((v >> 8) & 255) as base.u8
+            at ~mod+= 1
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pri func dsp.sample(lo: base.u8, hi: base.u8) base.u32 {
+    return this.util.sign_extend_rshift_u32(
+            a: ((args.hi as base.u32) << 24) | ((args.lo as base.u32) << 16), n: 16)
+}
+
+pri func dsp.pack!(dst: slice base.u8, high: slice base.u8, stride: base.u32) {
+    var x  : base.u32
+    var y  : base.u32
+    var at : base.u64
+
+    while y < 8 {
+        x = 0
+        at = (args.stride as base.u64) * (y as base.u64)
+        while x < 8,
+                inv y < 8, {
+            if (at >= args.dst.length()) or (at >= args.high.length()) {
+                return nothing
+            }
+            args.dst[at] = this.pixel(x: this.sample(lo: args.dst[at], hi: args.high[at]) ~mod+ 128)
+            at ~mod+= 1
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// dst and high begin two pixels before the common edge. Alternating
+// complementary biases allow each symmetric pair to share one delta.
+pri func dsp.overlap!(dst: slice base.u8, high: slice base.u8, stride: base.u32,
+        vertical: base.bool) {
+    var i    : base.u32
+    var j    : base.u32
+    var at   : base.u64
+    var step : base.u64
+    var line : base.u64
+    var v    : array[4] base.u32
+    var a    : base.u32
+    var b    : base.u32
+
+    step = args.stride as base.u64
+    line = 1
+    if args.vertical {
+        step = 1
+        line = args.stride as base.u64
+    }
+    while i < 8 {
+        at = (i as base.u64) ~mod* line
+        j = 0
+        while j < 4,
+                inv i < 8, {
+            if (at >= args.dst.length()) or (at >= args.high.length()) {
+                return nothing
+            }
+            v[j] = this.sample(lo: args.dst[at], hi: args.high[at])
+            at ~mod+= step
+            j += 1
+        }
+        a = v[3] ~mod- v[0]
+        b = (v[2] ~mod- v[1]) ~mod+ a
+        a = this.util.sign_extend_rshift_u32(a: a ~mod+ (4 - (i & 1)), n: 3)
+        b = this.util.sign_extend_rshift_u32(a: b ~mod+ (3 + (i & 1)), n: 3)
+        v[0] ~mod+= a
+        v[3] ~mod-= a
+        v[1] ~mod+= b
+        v[2] ~mod-= b
+        at = (i as base.u64) ~mod* line
+        j = 0
+        while j < 4,
+                inv i < 8, {
+            if (at >= args.dst.length()) or (at >= args.high.length()) {
+                return nothing
+            }
+            args.dst[at] = (v[j] & 255) as base.u8
+            args.high[at] = ((v[j] >> 8) & 255) as base.u8
+            at ~mod+= step
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func dsp.magnitude(x: base.u32) base.u32 {
+    var sign : base.u32
+    sign = (0 as base.u32) ~mod- (args.x >> 31)
+    return (args.x ^ sign) ~mod- sign
+}
+
+pri func dsp.activity(a: base.u32, b: base.u32, c: base.u32, d: base.u32) base.u32 {
+    var outside : base.u32
+    var inside  : base.u32
+    outside = (args.a ~mod- args.d) ~mod* 2
+    inside = (args.b ~mod- args.c) ~mod* 5
+    return this.util.sign_extend_rshift_u32(a: (outside ~mod- inside) ~mod+ 4, n: 3)
+}
+
+// 8.6.4. A segment begins four samples before a transform boundary.
+// Test the third pair first. Its activity and clipping tests decide
+// whether to attempt filtering the other three pairs in this segment.
+pri func dsp.filter!(dst: slice base.u8, stride: base.u32, vertical: base.bool, quant: base.u32) {
+    var i     : base.u32
+    var j     : base.u32
+    var step  : base.u64
+    var line  : base.u64
+    var at    : base.u64
+    var edge  : base.u64
+    var v     : array[8] base.u32
+    var a     : base.u32
+    var b     : base.u32
+    var c     : base.u32
+    var gap   : base.u32
+    var limit : base.u32
+    var delta : base.u32
+
+    step = args.stride as base.u64
+    line = 1
+    if args.vertical {
+        step = 1
+        line = args.stride as base.u64
+    }
+    while i < 4 {
+        at = ((i ^ 2) as base.u64) ~mod* line
+        edge = at ~mod+ (step ~mod* 3)
+        j = 0
+        while j < 8,
+                inv i < 4, {
+            if at >= args.dst.length() {
+                return nothing
+            }
+            v[j] = args.dst[at] as base.u32
+            at ~mod+= step
+            j += 1
+        }
+        gap = v[3] ~mod- v[4]
+        limit = this.magnitude(x: gap) >> 1
+        a = this.activity(a: v[2], b: v[3], c: v[4], d: v[5])
+        b = this.magnitude(x: a)
+        c = this.magnitude(x: this.activity(a: v[0], b: v[1], c: v[2], d: v[3]))
+        c = c.min(no_more_than: this.magnitude(x: this.activity(a: v[4], b: v[5], c: v[6], d: v[7])))
+        if (b >= args.quant) or (limit == 0) or (b <= c) {
+            if i == 0 {
+                return nothing
+            }
+        } else if ((gap ^ a) >> 31) <> 0 {
+            // Exchange at most half the gap. Taking the magnitude
+            // before division gives truncation toward zero.
+            delta = ((b - c) ~mod* 5) >> 3
+            delta = delta.min(no_more_than: limit)
+            if (gap >> 31) <> 0 {
+                delta = (0 as base.u32) ~mod- delta
+            }
+            if edge >= args.dst.length() {
+                return nothing
+            }
+            args.dst[edge] = ((v[3] ~mod- delta) & 255) as base.u8
+            edge ~mod+= step
+            if edge >= args.dst.length() {
+                return nothing
+            }
+            args.dst[edge] = ((v[4] ~mod+ delta) & 255) as base.u8
+        }
+        i += 1
+    }
+}
+
+// 8.3.8. The remap tables are retained for subsequent B pictures.
+pri func dsp.intensity!(scale: base.u32, shift: base.u32) {
+    var gain   : base.u32
+    var offset : base.u32
+    var y      : base.u32
+    var uv     : base.u32
+    var i      : base.u32
+
+    gain = (args.scale & 63) + 32
+    offset = this.util.sign_extend_rshift_u32(a: args.shift ~mod<< 26, n: 26)
+    if args.scale == 0 {
+        gain = 0xFFFF_FFC0
+        offset = (255 as base.u32) ~mod- (offset ~mod* 2)
+    }
+    y = (offset ~mod* 64) ~mod+ 32
+    uv = (8224 as base.u32) ~mod- (gain ~mod* 128)
+    while i < 256 {
+        this.lut_y[i] = this.pixel(x: this.util.sign_extend_rshift_u32(a: y, n: 6))
+        this.lut_uv[i] = this.pixel(x: this.util.sign_extend_rshift_u32(a: uv, n: 6))
+        y ~mod+= gain
+        uv ~mod+= gain
+        i += 1
+    }
+    this.remap = true
+}
+
+// 8.3.6.5.2. The half-sample kernel has gain 16. Both quarter phases
+// have gain 64 and mirror one another.
+pri func dsp.cubic(a: base.u32, b: base.u32, c: base.u32,
+        d: base.u32, phase: base.u32) base.u32 {
+    if args.phase == 2 {
+        return ((args.b ~mod+ args.c) ~mod* 9) ~mod- (args.a ~mod+ args.d)
+    }
+    if args.phase == 1 {
+        return ((args.b ~mod* 53) ~mod+ (args.c ~mod* 18)) ~mod-
+                ((args.a ~mod* 4) ~mod+ (args.d ~mod* 3))
+    }
+    return ((args.c ~mod* 53) ~mod+ (args.b ~mod* 18)) ~mod-
+            ((args.d ~mod* 4) ~mod+ (args.a ~mod* 3))
+}
+
+// Work on the padded reference grid. x4 and y4 are absolute locations
+// in quarter-sample units. Stage one extra sample before the block and
+// two after it for the cubic kernel, applying intensity compensation
+// before interpolation. The remap is enabled for the affected anchor only.
+pri func dsp.predict!(dst: slice base.u8, stride: base.u32, src: slice base.u8,
+        width: base.u32, height: base.u32, x4: base.u32, y4: base.u32,
+        size: base.u32, round_down: base.bool, avg: base.bool, mspel: base.bool,
+        chroma: base.bool) {
+    var x      : base.u32
+    var y      : base.u32
+    var fx     : base.u32[..= 3]
+    var fy     : base.u32[..= 3]
+    var sx     : base.u32
+    var sy     : base.u32
+    var i      : base.u32
+    var j      : base.u32
+    var at     : base.u64
+    var line   : base.u64
+    var sample : base.u8
+    var cubic  : base.bool
+    var n      : base.u32[..= 16]
+    var rnd    : base.u32[..= 1]
+    var vx     : base.u32[..= 7]
+    var vy     : base.u32[..= 7]
+    var hx     : base.u32
+    var hy     : base.u32
+    var a      : base.u32
+    var b      : base.u32
+
+    if (args.width == 0) or (args.height == 0) or (args.width > args.stride) or
+            (args.size > args.stride) or (args.size > 16) {
+        return nothing
+    }
+    n = args.size
+    x = this.util.sign_extend_rshift_u32(a: args.x4, n: 2)
+    y = this.util.sign_extend_rshift_u32(a: args.y4, n: 2)
+    fx = args.x4 & 3
+    fy = args.y4 & 3
+    cubic = args.mspel and (not args.chroma)
+    if args.round_down {
+        rnd = 1
+    }
+    if ((fx | fy) == 0) and (not this.remap) and (not args.avg) and
+            ((x ~sat+ n) <= args.width) and ((y ~sat+ n) <= args.height) {
+        line = ((y as base.u64) ~mod* (args.stride as base.u64)) ~mod+ (x as base.u64)
+        this.blit!(dst: args.dst, src: args.src, off: line, stride: args.stride, size: n)
+        return nothing
+    }
+    while (j < (n + 3)) and (j < 19) {
+        sy = (y ~mod+ j) ~mod- 1
+        if (sy >> 31) <> 0 {
+            sy = 0
+        }
+        sy = sy.min(no_more_than: args.height ~sat- 1)
+        line = (sy as base.u64) ~mod* (args.stride as base.u64)
+        i = 0
+        while (i < (n + 3)) and (i < 19),
+                inv j < 19, {
+            sx = (x ~mod+ i) ~mod- 1
+            if (sx >> 31) <> 0 {
+                sx = 0
+            }
+            sx = sx.min(no_more_than: args.width ~sat- 1)
+            at = line ~mod+ (sx as base.u64)
+            if at >= args.src.length() {
+                return nothing
+            }
+            sample = args.src[at]
+            if this.remap {
+                if args.chroma {
+                    sample = this.lut_uv[sample]
+                } else {
+                    sample = this.lut_y[sample]
+                }
+            }
+            this.taps[j][i] = sample as base.u32
+            i += 1
+        }
+        j += 1
+    }
+
+    // In two dimensions the last pass removes seven fractional bits.
+    // Divide out the remaining gain after the vertical filter, retaining
+    // the signed intermediate without clipping.
+    if cubic {
+        vx = 4 + ((fx & 1) << 1)
+        vy = 4 + ((fy & 1) << 1)
+        if (fy <> 0) and (fx <> 0) {
+            vy = (1 + ((fy & 1) << 1)) + ((fx & 1) << 1)
+            vx = 7
+        }
+        hy = (((1 as base.u32) << vy) >> 1) ~mod- (1 - rnd)
+        hx = (((1 as base.u32) << vx) >> 1) ~mod- rnd
+    }
+    j = 0
+    while (j < n) and (j < 16) {
+        i = 0
+        while (i < (n + 3)) and (i < 19),
+                inv j < 16, {
+            a = this.taps[j + 1][i]
+            b = this.taps[j + 2][i]
+            if not cubic {
+                a = (a ~mod* (4 - fy)) ~mod+ (b ~mod* fy)
+            } else if fy <> 0 {
+                a = this.cubic(a: this.taps[j][i], b: a, c: b,
+                        d: this.taps[j + 3][i], phase: fy)
+                a = this.util.sign_extend_rshift_u32(a: a ~mod+ hy, n: vy)
+            }
+            this.taps[j][i] = a
+            i += 1
+        }
+        at = (j as base.u64) * (args.stride as base.u64)
+        i = 0
+        while (i < n) and (i < 16),
+                inv j < 16, {
+            if at >= args.dst.length() {
+                return nothing
+            }
+            a = this.taps[j][i + 1]
+            b = this.taps[j][i + 2]
+            if not cubic {
+                a = (a ~mod* (4 - fx)) ~mod+ (b ~mod* fx)
+                a = (a ~mod+ (8 - rnd)) >> 4
+            } else if fx <> 0 {
+                a = this.cubic(a: this.taps[j][i], b: a, c: b,
+                        d: this.taps[j][i + 3], phase: fx)
+                a = this.util.sign_extend_rshift_u32(a: a ~mod+ hx, n: vx)
+            }
+            sample = this.pixel(x: a)
+            if args.avg {
+                sample = (((sample as base.u32) + (args.dst[at] as base.u32) + 1) >> 1) as base.u8
+            }
+            args.dst[at] = sample
+            at ~mod+= 1
+            i += 1
+        }
+        j += 1
+    }
+}
+
+pri func dsp.blit!(dst: slice base.u8, src: slice base.u8, off: base.u64,
+        stride: base.u32, size: base.u32[..= 16]) {
+    var i   : base.u32
+    var a   : base.u64
+    var b   : base.u64
+    var n   : base.u64
+    var row : slice base.u8
+
+    a = args.off
+    n = args.size as base.u64
+    while (i < args.size) and (i < 16) {
+        if (a > args.src.length()) or (b > args.dst.length()) {
+            return nothing
+        }
+        row = args.src[a ..]
+        if n > row.length() {
+            return nothing
+        }
+        args.dst[b ..].copy_from_slice!(s: row[.. n])
+        a ~mod+= args.stride as base.u64
+        b ~mod+= args.stride as base.u64
+        i += 1
+    }
+}

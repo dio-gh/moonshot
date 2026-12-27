@@ -8,9 +8,20 @@
 // The same scanner feeds initial playback and the background index. Each
 // restart point must supply fresh parameter sets and its own IDR.
 #include "wuffs-mp4.c"
+#ifdef WUFFS_VIEWER_TS
+#include "../../classic/transport.h"
+#endif
+
+static bool avc_system_source(FILE* source) {
+#ifdef WUFFS_VIEWER_TS
+  if (classic_transport_source(source)) return true;
+#endif
+  return avc_play_program_source(source);
+}
 
 struct program_picture {
   unsigned track;
+  unsigned stride;   // Physical packet size for TS, zero for PS.
   uint64_t offset;   // First PES start.
   uint32_t span;     // Includes the PES headers.
   int64_t pts;
@@ -123,8 +134,30 @@ static const char* program_read(struct program_reader* scan, FILE* source, progr
   return pic->size ? emit(opaque, pic) : NULL;
 }
 
+#ifdef WUFFS_VIEWER_TS
+struct ts_receiver {
+  program_emit emit;
+  void* opaque;
+};
+
+static const char* transport_picture(void* context, unsigned pid, unsigned stride,
+    uint64_t offset, uint32_t span, int64_t pts, uint8_t* bytes, size_t size) {
+  struct ts_receiver* r = context;
+  struct program_picture pic = {
+      .track = pid, .stride = stride, .offset = offset, .span = span,
+      .pts = pts, .bytes = bytes, .size = size};
+  return r->emit(r->opaque, &pic);
+}
+#endif
+
 static const char* program_scan(FILE* source, program_emit emit, void* opaque,
                                 vp9_play_continue live, void* context) {
+#ifdef WUFFS_VIEWER_TS
+  if (classic_transport_source(source)) {
+    struct ts_receiver r = {emit, opaque};
+    return classic_transport_video(source, transport_picture, &r, live, context);
+  }
+#endif
   struct program_reader scan = {.packet = wuffs_mp4__program_packet__alloc()};
   const char* error = program_read(&scan, source, emit, opaque, live, context);
   free(scan.buffer);
@@ -141,6 +174,13 @@ static const char* sample_payload(const struct avc_play_index* idx,
   if (idx->container != AVC_PROGRAM) {
     return matroska_frame_decode(content, sample, span, frame, total);
   }
+#ifdef WUFFS_VIEWER_TS
+  if (idx->transport_stride) {
+    *total = classic_transport_sample(sample, span, (unsigned)idx->track, idx->transport_stride);
+    *frame = sample;
+    return *total ? NULL : "Invalid transport stream AVC access unit.";
+  }
+#endif
   wuffs_mp4__program_packet* p = wuffs_mp4__program_packet__alloc();
   if (!p) return "Cannot allocate a program packet reader.";
   size_t pos = 0, bytes = 0;
@@ -166,6 +206,7 @@ static const char* sample_payload(const struct avc_play_index* idx,
 static const char* program_index_picture(void* context, const struct program_picture* pic) {
   struct packet_build* b = context;
   b->idx->track = pic->track;
+  b->idx->transport_stride = pic->stride;
   // A non-IDR picture is never a random-access point. Skip its payload
   // scan while indexing. The decoder still validates every NAL on use.
   bool sync = false;

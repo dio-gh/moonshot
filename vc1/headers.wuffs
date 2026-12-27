@@ -1,0 +1,248 @@
+// SMPTE ST 421M §§7.1.1 and 8.3.4.
+pri func decoder.picture_header!(src: roslice base.u8) {
+    var f : base.u32
+    var i : base.u32
+    var value : base.u32
+    var ac : base.u32
+    var q : base.u32
+    var qmode : base.u32
+
+    if this.profile == 12 {
+        this.adv_header!(src: args.src)
+        return nothing
+    }
+    f = this.flags
+    this.escape_level = 0
+    this.dqmask = 0
+    if this.ptype <> 2 {
+        this.intensity = false
+    }
+    this.pixels.remap = false
+    if this.ptype == 0 {
+        this.bits!(src: args.src, n: 7)  // Buffer fullness.
+        this.round_down = true
+    } else if this.ptype == 3 {
+        this.round_down = true
+    } else if this.ptype == 1 {
+        this.round_down = not this.round_down
+    }
+    i = this.bits!(src: args.src, n: 5)
+    if i == 0 {
+        this.bad = true
+        return nothing
+    }
+    this.pqindex = i & 31
+    this.half = 0
+    if i <= 8 {
+        this.half = this.bit!(src: args.src)
+    }
+    q = i
+    qmode = (f >> 2) & 3
+    if qmode == 0 {
+        this.uniform = i <= 8
+        if i >= 29 {
+            q = (i ~mod* 2) ~mod- 31
+        } else if i > 8 {
+            q = i - 3
+        }
+    } else if qmode == 1 {
+        value = this.bit!(src: args.src)
+        this.uniform = value <> 0
+    } else {
+        this.uniform = qmode == 3
+    }
+    this.quant = q & 31
+    this.tt_set = 0
+    if q >= 13 {
+        this.tt_set = 2
+    } else if q >= 5 {
+        this.tt_set = 1
+    }
+    this.mv_range = 0
+    if (f & 0x4000) <> 0 {
+        value = this.ones!(src: args.src, limit: 3)
+        this.mv_range = value & 3
+    }
+    if ((f & 0x2_0000) <> 0) and (this.ptype <= 1) {
+        value = this.bits!(src: args.src, n: 2)
+        if value <> 0 {
+            this.bad = true
+            return nothing
+        }
+    }
+    if (this.ptype == 1) or (this.ptype == 2) {
+        this.inter_header!(src: args.src)
+    }
+    ac = this.ones!(src: args.src, limit: 2)
+    this.ac_uv = this.coding_set(index: ac) + 7
+    if (this.ptype == 0) or (this.ptype == 3) {
+        ac = this.ones!(src: args.src, limit: 2)
+    }
+    this.ac_y = this.coding_set(index: ac)
+    value = this.bit!(src: args.src)
+    this.dc_table = 173 + ((value & 1) * 2)
+}
+
+pri func decoder.coding_set(index: base.u32) base.u32[..= 219] {
+    if args.index == 1 {
+        return 177
+    } else if args.index == 2 {
+        return 205
+    } else if this.pqindex <= 8 {
+        return 219
+    }
+    return 191
+}
+
+// 0 = full quarter-sample, 1 = mixed, 2 = half-sample, 3 = bilinear.
+pri const MV_MODES : roarray[2] roarray[4] base.u8 = [
+    [0, 1, 2, 3],
+    [3, 0, 2, 1],
+]
+
+pri func decoder.inter_header!(src: roslice base.u8) {
+    var set : base.u32[..= 1]
+    var t : base.u32
+    var n : base.u32
+    var scale : base.u32
+    var shift : base.u32
+
+    if this.ptype == 2 {
+        t = this.bit!(src: args.src)
+        this.mode = 0
+        if t == 0 {
+            this.mode = 3
+        }
+    } else {
+        if this.quant > 12 {
+            set = 1
+        }
+        while n < 4 {
+            t = this.bit!(src: args.src)
+            if t <> 0 {
+                break
+            }
+            n += 1
+        }
+        if n == 3 {
+            this.intensity = true
+            n = 0
+            while n < 3 {
+                t = this.bit!(src: args.src)
+                if t <> 0 {
+                    break
+                }
+                n += 1
+            }
+            scale = this.bits!(src: args.src, n: 6)
+            shift = this.bits!(src: args.src, n: 6)
+            this.pixels.intensity!(scale: scale, shift: shift)
+            this.pixels.remap = true
+        } else if n == 4 {
+            n = 3
+        }
+        this.mode = MV_MODES[set][n & 3] as base.u32
+    }
+    this.mixed = this.mode == 1
+    this.halfpel = this.mode >= 2
+    this.mspel = this.mode <> 3
+    if this.mixed or (this.ptype == 2) {
+        this.bitplane!(src: args.src, id: 0)
+    }
+    this.bitplane!(src: args.src, id: 1)
+    t = this.bits!(src: args.src, n: 2)
+    this.mv_table = 246 + (t & 3)
+    t = this.bits!(src: args.src, n: 2)
+    this.cbp_table = 169 + (t & 3)
+
+    if (this.flags & 0x3000) <> 0 {
+        this.vop_quant!(src: args.src)
+    }
+    this.transform = 8
+    if (this.flags & 0x800) <> 0 {
+        t = this.bit!(src: args.src)
+        if t == 0 {
+            this.transform = 16  // Per-MB signaling.
+        } else {
+            t = this.bits!(src: args.src, n: 2)
+            if t == 1 {
+                this.transform = 11
+            } else if t == 2 {
+                this.transform = 14
+            } else if t == 3 {
+                this.transform = 15
+            }
+        }
+    }
+}
+
+// dqmask selects edges (L,T,R,B) or macroblock quantizer syntax.
+pri func decoder.vop_quant!(src: roslice base.u8) {
+    var t : base.u32
+    var edge : base.u32
+
+    this.dqmask = 15
+    if (this.flags & 0x3000) <> 0x2000 {
+        t = this.bit!(src: args.src)
+        if t == 0 {
+            this.dqmask = 0
+            return nothing
+        }
+        t = this.bits!(src: args.src, n: 2)
+        if t == 3 {
+            t = this.bit!(src: args.src)
+            if t == 0 {
+                this.dqmask = 32
+                this.half = 0
+                return nothing
+            }
+            this.dqmask = 16
+        } else if t <> 0 {
+            edge = this.bits!(src: args.src, n: 2)
+            this.dqmask = (1 as base.u32) << (edge & 3)
+            if t == 1 {
+                this.dqmask |= (1 as base.u32) << ((edge ~mod+ 1) & 3)
+            }
+        }
+    }
+    t = this.bits!(src: args.src, n: 3)
+    if t == 7 {
+        t = this.bits!(src: args.src, n: 5)
+    } else {
+        t = (t ~mod+ 1) ~mod+ this.quant
+    }
+    if (t > 31) or (t == 0) {
+        this.bad = true
+    }
+    this.alt_quant = t & 31
+}
+
+pri func decoder.mb_quant!(src: roslice base.u8) {
+    var m : base.u32
+    var t : base.u32
+    m = this.dqmask
+    if m == 0 {
+        return nothing
+    } else if m == 32 {
+        t = this.bits!(src: args.src, n: 3)
+        if t == 7 {
+            t = this.bits!(src: args.src, n: 5)
+        } else {
+            t ~mod+= this.quant
+        }
+        if (t > 31) or (t == 0) {
+            this.bad = true
+        }
+        this.mq = t & 31
+    } else if m == 16 {
+        t = this.bit!(src: args.src)
+        if t <> 0 {
+            this.mq = this.alt_quant
+        }
+    } else if (((m & 1) <> 0) and (this.mx == 0)) or
+            (((m & 2) <> 0) and (this.my == 0)) or
+            (((m & 4) <> 0) and ((this.mx + 1) == this.mbwidth)) or
+            (((m & 8) <> 0) and ((this.my + 1) == this.mbheight)) {
+        this.mq = this.alt_quant
+    }
+}

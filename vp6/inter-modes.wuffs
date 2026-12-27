@@ -1,0 +1,207 @@
+// Each context supplies a frequency pair for each prediction mode. The
+// first decision uses the previous mode's pair. The other decisions use
+// only non-repeat counts, excluding the previous mode from the alphabet.
+pri func motion.split(left: base.u32, right: base.u32) base.u8 {
+    var total : base.u32
+    var v : base.u32
+    total = ((args.left ~mod+ args.right) ~mod* 100) ~sat+ 1
+    v = (args.left ~mod* 25500) / total
+    return ((v ~mod+ 1) & 255) as base.u8
+}
+
+pri func motion.prepare!() {
+    var ctx : base.u32
+    var i : base.u32
+    var j : base.u32
+    var w : array[10] base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var e : base.u32
+
+    while ctx < 3 {
+        i = 0
+        while i < 10,
+                inv ctx < 3, {
+            j = 0
+            while j < 10,
+                    inv ctx < 3,
+                    inv i < 10, {
+                w[j] = this.counts[ctx][(j * 2) + 1] as base.u32
+                j += 1
+            }
+            a = this.counts[ctx][i * 2] as base.u32
+            b = w[i] & 255
+            this.probs[ctx][i][0] = (255 ~sat- ((255 * a) / (a + b + 1))) as base.u8
+            w[i] = 0
+            a = w[0] ~mod+ w[2]
+            b = w[3] ~mod+ w[4]
+            c = w[1] ~mod+ w[7]
+            d = w[5] ~mod+ w[6]
+            e = w[8] ~mod+ w[9]
+            this.probs[ctx][i][1] = this.split(left: a ~mod+ b, right: c ~mod+ (d ~mod+ e))
+            this.probs[ctx][i][2] = this.split(left: a, right: b)
+            this.probs[ctx][i][3] = this.split(left: w[0], right: w[2])
+            this.probs[ctx][i][4] = this.split(left: w[3], right: w[4])
+            this.probs[ctx][i][5] = this.split(left: c, right: d ~mod+ e)
+            this.probs[ctx][i][6] = this.split(left: w[1], right: w[7])
+            this.probs[ctx][i][7] = this.split(left: d, right: e)
+            this.probs[ctx][i][8] = this.split(left: w[5], right: w[6])
+            this.probs[ctx][i][9] = this.split(left: w[8], right: w[9])
+            i += 1
+        }
+        ctx += 1
+    }
+}
+
+pri func decoder.mode!(src: roslice base.u8, ctx: base.u32[..= 2]) base.u32[..= 9] {
+    var prev : base.u32[..= 9]
+    var bit : base.u32[..= 1]
+
+    prev = this.motion.previous
+    bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][0] as base.u32)
+    if bit <> 0 {
+        return prev
+    }
+    bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][1] as base.u32)
+    if bit == 0 {
+        bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][2] as base.u32)
+        if bit == 0 {
+            bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][3] as base.u32)
+            return bit * 2
+        }
+        bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][4] as base.u32)
+        return 3 + bit
+    }
+    bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][5] as base.u32)
+    if bit == 0 {
+        bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][6] as base.u32)
+        return 1 + (bit * 6)
+    }
+    bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][7] as base.u32)
+    if bit == 0 {
+        bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][8] as base.u32)
+        return 5 + bit
+    }
+    bit = this.bit!(src: args.src, p: this.motion.probs[args.ctx][prev][9] as base.u32)
+    return 8 + bit
+}
+
+// Probe the two most recent rows and the decoded portion of this row.
+// The first two different, nonzero vectors from the selected reference
+// define the context and the two predictor choices.
+pri const NEIGHBOR_X : roarray[12] base.u32 = [2, 1, 1, 3, 2, 0, 0, 1, 3, 4, 0, 4]
+pri const NEIGHBOR_Y : roarray[12] base.u32 = [1, 0, 1, 1, 2, 0, 1, 2, 2, 1, 2, 2]
+
+pri func motion.find!(mbx: base.u32, mby: base.u32,
+        width: base.u32, ref: base.u32) base.u32[..= 2] {
+    var i : base.u32
+    var n : base.u32[..= 2]
+    var x : base.u32
+    var y : base.u32
+    var a : base.u32
+    var b : base.u32
+
+    while i < 4 {
+        this.vectors[i][0] = 0
+        this.vectors[i][1] = 0
+        i += 1
+    }
+    i = 0
+    while (i < 12) and (n < 2) {
+        x = (args.mbx ~mod+ NEIGHBOR_X[i]) ~mod- 2
+        y = args.mby ~mod- NEIGHBOR_Y[i]
+        if (x < args.width) and (x < 256) and (y <= args.mby) {
+            y = y % 3
+            if this.neighbors[y][x][2] == args.ref {
+                a = this.neighbors[y][x][0]
+                b = this.neighbors[y][x][1]
+                if (a <> this.vectors[2][0]) or (b <> this.vectors[2][1]) {
+                    if (a | b) <> 0 {
+                        this.vectors[2 + n][0] = a
+                        this.vectors[2 + n][1] = b
+                        if (n == 0) and (i < 2) {
+                            this.vectors[1][0] = a
+                            this.vectors[1][1] = b
+                        }
+                        n += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if n == 2 {
+        return 0
+    }
+    return n + 1
+}
+
+pri func decoder.inter_mb!(src: roslice base.u8, mbx: base.u32, mby: base.u32,
+        width: base.u32) base.u32 {
+    var ctx : base.u32[..= 2]
+    var mode : base.u32[..= 9]
+    var ref : base.u32
+    var sub : array[4] base.u32[..= 3]
+    var choice : base.u32[..= 3]
+    var i : base.u32
+    var j : base.u32
+    var delta : base.u32
+    var v : base.u32
+    var total : array[2] base.u32
+
+    ctx = this.motion.find!(mbx: args.mbx, mby: args.mby, width: args.width, ref: 1)
+    mode = this.mode!(src: args.src, ctx: ctx)
+    this.motion.previous = mode
+    ref = 1
+    if mode == 1 {
+        ref = 0
+    } else if (mode >= 5) and (mode <> 7) {
+        ref = 2
+        ctx = this.motion.find!(mbx: args.mbx, mby: args.mby, width: args.width, ref: 2)
+    }
+    if mode == 7 {
+        while i < 4 {
+            v = this.bits!(src: args.src, n: 2)
+            sub[i] = v & 3
+            i += 1
+        }
+    } else if (mode == 2) or (mode == 6) {
+        sub[0] = 1
+    } else if (mode == 3) or (mode == 8) {
+        sub[0] = 2
+    } else if (mode == 4) or (mode == 9) {
+        sub[0] = 3
+    }
+    i = 0
+    while i < 4 {
+        choice = sub[i]
+        j = 0
+        while j < 2,
+                inv i < 4, {
+            v = this.motion.vectors[choice][j]
+            if (i <> 0) and (mode <> 7) {
+                v = this.motion.xy[0][j]
+            } else if choice == 1 {
+                delta = this.motion_delta!(src: args.src, axis: j)
+                v ~mod+= delta
+            }
+            this.motion.xy[i][j] = v
+            total[j] ~mod+= v
+            j += 1
+        }
+        i += 1
+    }
+    j = 0
+    while j < 2 {
+        v = total[j]
+        v = this.util.sign_extend_rshift_u32(a: (v ~mod+ 2) ~mod- (v >> 31), n: 2)
+        this.motion.xy[4][j] = v
+        this.motion.xy[5][j] = v
+        this.motion.neighbors[args.mby % 3][args.mbx & 255][j] = this.motion.xy[3][j]
+        j += 1
+    }
+    this.motion.neighbors[args.mby % 3][args.mbx & 255][2] = ref
+    return ref
+}

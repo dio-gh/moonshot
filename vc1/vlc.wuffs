@@ -1,0 +1,72 @@
+// VC-1, WMV7 and WMV8 VLC decoding. VC-1 alphabet numbers follow the
+// SMPTE 421M tables except 2 and 6, the corresponding bitplane tile sizes.
+// For WMV7/8, alphabets 250 and 251 give (dx + 32) * 64 + (dy + 32)
+// or the escape 4096. Alphabets 252 (WMV7) and 253–255 (WMV8) return
+// the coded block pattern in bits 0–5, and bit 6 set for inter.
+//
+// The low nibble of a lookup page descriptor specifies the lookahead.
+// The remaining bits give the base index. Zero-extended lookahead permits
+// decoding short words at packet boundaries. bits! checks the actual
+// number of bits consumed. Long words can span several lookup pages.
+pri func decoder.vlc!(src: roslice base.u8, tab: base.u32) base.u32 {
+    var page : base.u32
+    var n    : base.u32[..= 15]
+    var code : base.u32
+    var pos  : base.u32
+    var item : base.u32
+    var used : base.u32
+
+    if args.tab >= 256 {
+        this.bad = true
+        return 0
+    }
+    page = VLC_ROOT[args.tab]
+    while page <> 0 {
+        n = page & 15
+        code = this.peek(src: args.src, n: n)
+        pos = (page >> 4) ~mod+ code
+        if pos >= VLC_SIZE {
+            break
+        }
+        item = VLC_PAGES[pos]
+        used = item >> 24
+        if (used > 0) and (used <= 15) {
+            this.bits!(src: args.src, n: used)
+            return item & 0x1_FFFF
+        }
+        if item <= page {
+            // Unassigned prefix. All valid links point forward.
+            break
+        }
+        this.bits!(src: args.src, n: n)
+        page = item
+    }
+    this.bad = true
+    return 0
+}
+
+// Each of the eight AC alphabets occupies seven consecutive tables in
+// the specification. A terminal is (last << 16) | (run << 8) | level,
+// except that zero denotes an escape. The run delta excludes the +1
+// performed when reconstructing the second escape form.
+pri func decoder.delta_level(tab: base.u32, last: base.u32, run: base.u32) base.u32 {
+    var slot : base.u32[..= 7]
+    slot = ((args.tab ~sat- 177) / 7) & 7
+    return VLC_LEVEL[(slot * 128) + ((args.last & 1) * 64) + (args.run & 63)] as base.u32
+}
+
+pri func decoder.delta_run(tab: base.u32, last: base.u32, level: base.u32) base.u32 {
+    var slot : base.u32[..= 7]
+    slot = ((args.tab ~sat- 177) / 7) & 7
+    return VLC_RUN[(slot * 128) + ((args.last & 1) * 64) + (args.level & 63)] as base.u32
+}
+
+// Orders 0..6: inter, horizontal, vertical, 8x4, 4x8, 4x4, normal intra.
+// Orders 7..8: Advanced progressive 8x4 and 4x8. Orders 9..12: interlaced
+// 8x8, 8x4, 4x8, 4x4. Every result indexes an 8-wide coefficient grid.
+pri func decoder.reorder(order: base.u32, i: base.u32) base.u32[..= 63] {
+    if args.order > 12 {
+        return 0
+    }
+    return (VLC_SCAN[(args.order * 64) + (args.i & 63)] as base.u32) & 63
+}

@@ -1,0 +1,223 @@
+// RFC 6386 §§9.7-9.11, 16.1 and 17.2. The initial probabilities and
+// individual update probabilities below are values defined by the format.
+// Intra prediction in interframes uses independent Y and UV mode trees.
+pri const MODE_DEFAULT : roarray[7] base.u8 = [112, 86, 140, 37, 162, 101, 204]
+pri const UV_KEY : roarray[3] base.u8 = [142, 114, 183]
+pri const BLOCK_INTER : roarray[9] base.u8 = [120, 90, 79, 133, 87, 85, 80, 111, 151]
+pri const MV_DEFAULT : roarray[2] roarray[19] base.u8 = [
+    [162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254],
+    [164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254],
+]
+pri const MV_UPDATE : roarray[2] roarray[19] base.u8 = [
+    [237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254],
+    [231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254],
+]
+
+pri func decoder.decode_references!(workbuf: roslice base.u8) base.bool {
+    var g : base.u32[..= 1]
+    var a : base.u32[..= 1]
+    var f : base.u32[..= 1]
+    var copy : base.u32
+
+    this.next_last = 0
+    this.next_gold = 0
+    this.next_alt = 0
+    if not this.is_key_frame {
+        g = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+        a = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+        if g == 0 {
+            copy = this.read_unsigned!(workbuf: args.workbuf, part: 0, n: 2)
+            if copy == 0 {
+                this.next_gold = 2
+            } else if copy == 1 {
+                this.next_gold = 1
+            } else if copy == 2 {
+                this.next_gold = 3
+            } else {
+                return false
+            }
+        }
+        if a == 0 {
+            copy = this.read_unsigned!(workbuf: args.workbuf, part: 0, n: 2)
+            if copy == 0 {
+                this.next_alt = 3
+            } else if copy <= 2 {
+                this.next_alt = copy
+            } else {
+                return false
+            }
+        }
+        this.sign_bias[2] = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+        this.sign_bias[3] = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+    }
+    f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+    this.refresh_entropy = f <> 0
+    if not this.is_key_frame {
+        f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+        this.next_last = f ^ 1
+    }
+    return true
+}
+
+pri func decoder.decode_reference!(workbuf: roslice base.u8) base.u32[..= 3] {
+    var f : base.u32[..= 1]
+
+    f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.ref_probs[0] as base.u32)
+    if f == 0 {
+        return 0
+    }
+    f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.ref_probs[1] as base.u32)
+    if f == 0 {
+        return 1
+    }
+    f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.ref_probs[2] as base.u32)
+    return 2 + f
+}
+
+// A keyframe unconditionally restores the defaults for ensuing
+// interframes. refresh_entropy only governs the subsequent updates.
+pri func decoder.start_entropy!() {
+    var i : base.u32
+    var c : base.u32
+
+    if this.is_key_frame {
+        this.saved_coeff_probs[..].copy_from_slice!(s: DEFAULT_COEFF_PROBS[..])
+        this.saved_mode_probs[..].copy_from_slice!(s: MODE_DEFAULT[..])
+        this.saved_mv_probs[0][..].copy_from_slice!(s: MV_DEFAULT[0][..])
+        this.saved_mv_probs[1][..].copy_from_slice!(s: MV_DEFAULT[1][..])
+    }
+    this.coeff_probs[..].copy_from_slice!(s: this.saved_coeff_probs[..])
+    this.mode_probs[..].copy_from_slice!(s: this.saved_mode_probs[..])
+    c = 0
+    while c < 2 {
+        this.mv_probs[c][..].copy_from_slice!(s: this.saved_mv_probs[c][..])
+        c += 1
+    }
+    if this.is_key_frame {
+        i = 0
+        while i < 3 {
+            this.mode_probs[4 + i] = UV_KEY[i]
+            i += 1
+        }
+    }
+}
+
+pri func decoder.save_entropy!() {
+    if this.refresh_entropy {
+        this.saved_coeff_probs[..].copy_from_slice!(s: this.coeff_probs[..])
+        if not this.is_key_frame {
+            this.saved_mode_probs[..].copy_from_slice!(s: this.mode_probs[..])
+            this.saved_mv_probs[0][..].copy_from_slice!(s: this.mv_probs[0][..])
+            this.saved_mv_probs[1][..].copy_from_slice!(s: this.mv_probs[1][..])
+        }
+    }
+}
+
+pri func decoder.decode_mode_probs!(workbuf: roslice base.u8) {
+    var i : base.u32
+    var c : base.u32
+    var f : base.u32[..= 1]
+    var p : base.u32
+
+    i = 0
+    while i < 3 {
+        p = this.read_unsigned!(workbuf: args.workbuf, part: 0, n: 8)
+        this.ref_probs[i] = (p & 255) as base.u8
+        i += 1
+    }
+    i = 0
+    while i < 7 {
+        if (i == 0) or (i == 4) {
+            f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+        }
+        if f <> 0 {
+            p = this.read_unsigned!(workbuf: args.workbuf, part: 0, n: 8)
+            this.mode_probs[i] = (p & 255) as base.u8
+        }
+        i += 1
+    }
+    c = 0
+    while c < 2 {
+        i = 0
+        while i < 19,
+                inv c < 2,
+        {
+            f = this.read_bit!(workbuf: args.workbuf, part: 0, prob: MV_UPDATE[c][i] as base.u32)
+            if f <> 0 {
+                p = this.read_unsigned!(workbuf: args.workbuf, part: 0, n: 7)
+                if p == 0 {
+                    this.mv_probs[c][i] = 1
+                } else {
+                    this.mv_probs[c][i] = ((p & 127) * 2) as base.u8
+                }
+            }
+            i += 1
+        }
+        c += 1
+    }
+}
+
+pri func decoder.submode_prob(tm: base.u8[..= 9], lm: base.u8[..= 9], node: base.u32[..= 8]) base.u32[..= 255] {
+    if this.is_key_frame {
+        return SUBBLOCK_MODE_PROBS[args.tm][args.lm][args.node] as base.u32
+    }
+    return BLOCK_INTER[args.node] as base.u32
+}
+
+// RFC 6386 §§9.4 and 15.4. Segment adjustments and reference/mode
+// adjustments each have their own saturation step. Mode zero is applied
+// for B_PRED, never for a 16x16 intra macroblock.
+pri func decoder.filter_parameters(
+        seg: base.u32[..= 3],
+        ref: base.u32[..= 3],
+        mode: base.u32[..= 3],
+        no_y2: base.bool,
+        skip: base.bool) base.u32 {
+    var level : base.u32
+    var inner : base.u32
+    var hev : base.u32
+    var bits : base.u32
+
+    level = this.filt_level as base.u32
+    if this.seg_enabled {
+        if this.seg_absolute {
+            level = 0
+        }
+        level ~mod+= this.util.sign_extend_convert_u8_u32(a: this.seg_strengths[args.seg])
+        level = this.clip_127(a: level).min(no_more_than: 63)
+    }
+    if this.filt_deltas_enabled {
+        level ~mod+= this.util.sign_extend_convert_u8_u32(a: this.filt_deltas[0][args.ref])
+        if args.no_y2 or (args.ref <> 0) {
+            level ~mod+= this.util.sign_extend_convert_u8_u32(a: this.filt_deltas[1][args.mode])
+        }
+        level = this.clip_127(a: level).min(no_more_than: 63)
+    }
+    if level == 0 {
+        return 0
+    }
+    inner = level
+    if this.filt_sharpness > 0 {
+        inner >>= 1
+        if this.filt_sharpness > 4 {
+            inner >>= 1
+        }
+        inner = inner.min(no_more_than: (9 - this.filt_sharpness) as base.u32)
+        inner = inner.max(no_less_than: 1)
+    }
+    if level >= 40 {
+        hev = 2
+        if not this.is_key_frame {
+            hev = 3
+        }
+    } else if (level >= 20) and (not this.is_key_frame) {
+        hev = 2
+    } else if level >= 15 {
+        hev = 1
+    }
+    bits = ((2 ~mod* level) ~mod+ inner) | (inner ~mod<< 8) | (hev ~mod<< 16)
+    if args.no_y2 or (not args.skip) {
+        bits |= 0x8000_0000
+    }
+    return bits
+}

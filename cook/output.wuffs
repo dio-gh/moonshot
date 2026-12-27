@@ -1,0 +1,84 @@
+// Nearest-even rounding and clipping to signed 16-bit PCM.
+pri func decoder.pcm(v: base.u64, n: base.u64) base.u16 {
+    var a : base.u64
+    var half : base.u64
+    a = this.shift(v: args.v, n: args.n)
+    if args.n > 0 {
+        half = (1 as base.u64) ~mod<< ((args.n ~mod- 1) & 63)
+        a = this.shift(v: ((args.v ~mod+ half) ~mod- 1) ~mod+ (a & 1), n: args.n)
+    }
+    if (a ~mod+ 32768) > 65535 {
+        if (a >> 63) <> 0 {
+            return 32768
+        }
+        return 32767
+    }
+    return (a & 65535) as base.u16
+}
+
+// Read the DCT at n-N/2, by reflection at both ends. The sine
+// window covers 2N samples and steps by N. Apply the current
+// initial gain only to the new contribution. The previous
+// block's envelope controls the sum, linearly interpolating
+// its log2 gain across eight intervals.
+pri func decoder.overlap!(dst: slice base.u8) {
+    var i : base.u64
+    var j : base.u64
+    var t : base.u64
+    var n : base.u64
+    var half : base.u64
+    var x : base.u64
+    var y : base.u64
+    var now : base.u64
+    var common : base.u64
+    var g : base.u64
+    var scale : base.u64
+    var z : base.u64
+    var h : base.u64
+    var sample : base.u64
+    var buffer : slice base.u8
+    var word : base.u16
+    n = this.length
+    half = n >> 1
+    now = (this.fraction ~mod+ 7) ~mod- this.gain[0]
+    common = now
+    if this.warm {
+        common = common.min(no_more_than: this.old_fraction)
+    }
+    while i < n {
+        if i < half {
+            x = this.values[((half ~mod- 1) ~mod- i) & 1023]
+            y = this.values[(half ~mod+ i) & 1023]
+        } else {
+            x = this.values[(i ~mod- half) & 1023]
+            y = 0 ~mod- this.values[(((n ~mod+ half) ~mod- 1) ~mod- i) & 1023]
+        }
+        t = ((2 ~mod* i) ~mod+ 1) ~mod<< ((2 ~mod- this.size_class) & 3)
+        sample = this.nearest(v: this.multiply(a: x, b: this.cosine(t: 2048 ~mod- t)), n: now ~mod- common)
+        scale = common
+        if this.warm {
+            sample ~mod+= this.nearest(v: this.tail[i & 1023], n: this.old_fraction ~mod- common)
+            z = i ~mod<< ((2 ~mod- this.size_class) & 3)
+            j = (z >> 7) & 7
+            h = z & 127
+            g = (this.old_gain[j] ~mod* (128 ~mod- h)) ~mod+ (this.old_gain[j+1] ~mod* h)
+            scale = (scale ~mod+ 7) ~mod- (g >> 7)
+            sample = this.multiply(a: sample, b: EXP[g & 127])
+        }
+        this.tail[i & 1023] = this.multiply(a: y, b: this.cosine(t: t))
+        word = this.pcm(v: sample, n: scale)
+        if (2 ~mod* i) < args.dst.length() {
+            buffer = args.dst[2 ~mod* i ..]
+            if buffer.length() >= 2 {
+                buffer[.. 2].poke_u16le!(a: word)
+            }
+        }
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 9 {
+        this.old_gain[i] = this.gain[i]
+        i ~mod+= 1
+    }
+    this.old_fraction = this.fraction
+}

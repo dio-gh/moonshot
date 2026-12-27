@@ -217,3 +217,215 @@ pri func lossy_decoder.filter_prediction_columns_x86_sse42!(dst: slice base.u8, 
     }
     return ok
 }
+
+// For interior 8-bit references the two clipped passes can share a
+// rolling stripe. Keep seven horizontal results and compute one new row
+// per step. No scratch plane, per-row dispatch or reference padding.
+// The edge path still replicates the nearest visible sample.
+pri func lossy_decoder.predict_fractional_plane_x86_sse42!(
+        reference: roslice base.u8, dst: slice base.u8, stride: base.u32[..= 8192],
+        x: base.u32[..= 8188], y: base.u32[..= 8188],
+        last_col: base.u32[..= 8191], last_row: base.u32[..= 8191],
+        width: base.u32[..= 64], height: base.u32[..= 64],
+        row_shift: base.i64[-268_435456 ..= 268_435456],
+        col_shift: base.i64[-268_435456 ..= 268_435456],
+        row_phase: base.u32[..= 15], col_phase: base.u32[..= 15],
+        filter: base.u32[..= 3], average: base.bool) base.status,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var g0 : base.x86_m128i
+    var g1 : base.x86_m128i
+    var g2 : base.x86_m128i
+    var g3 : base.x86_m128i
+    var wx0 : base.x86_m128i
+    var wx1 : base.x86_m128i
+    var wx2 : base.x86_m128i
+    var wx3 : base.x86_m128i
+    var wy0 : base.x86_m128i
+    var wy1 : base.x86_m128i
+    var wy2 : base.x86_m128i
+    var wy3 : base.x86_m128i
+    var round : base.x86_m128i
+    var bias : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var r7 : base.x86_m128i
+    var pixels : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var source_x : base.i64[-268_500000 ..= 268_500000]
+    var source_y : base.i64[-268_500000 ..= 268_500000]
+    var span : base.u32[..= 71]
+    var rows : base.u32[..= 71]
+    var row : base.u32[..= 71]
+    var col : base.u32[..= 71]
+    var start : base.u64[..= 67_108864]
+    var target : base.u64[..= 67_108864]
+    var read_pos : base.u64
+    var write_pos : base.u64
+    var status : base.status
+
+    source_x = (args.x as base.i64) + args.col_shift
+    source_y = (args.y as base.i64) + args.row_shift
+    span = args.width
+    rows = args.height
+    if args.col_phase <> 0 {
+        source_x -= 3
+        span += 7
+    }
+    if args.row_phase <> 0 {
+        source_y -= 3
+        rows += 7
+    }
+    start = ((this.motion_edge(position: source_y, last: args.last_row) as base.u64) *
+            (args.stride as base.u64)) + (this.motion_edge(position: source_x, last: args.last_col) as base.u64)
+    target = ((args.y as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)
+    // Let the original path handle all short slices. This also preserves
+    // which output bytes have been written when such a call fails.
+    if ((args.width <> 4) and ((args.width & 7) <> 0)) or
+            (source_x < 0) or (source_y < 0) or
+            ((source_x + (span as base.i64)) > ((args.last_col as base.i64) + 1)) or
+            ((source_y + (rows as base.i64)) > ((args.last_row as base.i64) + 1)) or
+            ((start + (((rows ~sat- 1) as base.u64) * (args.stride as base.u64)) +
+                    (span as base.u64)) > args.reference.length()) or
+            ((target + (((args.height ~sat- 1) as base.u64) * (args.stride as base.u64)) +
+                    (args.width as base.u64)) > args.dst.length()) {
+        status = this.predict_fractional_buffered!(reference: args.reference, dst: args.dst,
+                stride: args.stride, x: args.x, y: args.y, last_col: args.last_col, last_row: args.last_row,
+                width: args.width, height: args.height, row_shift: args.row_shift, col_shift: args.col_shift,
+                row_phase: args.row_phase, col_phase: args.col_phase, filter: args.filter, average: args.average)
+        return status
+    }
+
+    // Every nonzero phase fits signed bytes. Any one PMADDUBSW
+    // pair lies in [-6120, 32385]. The complete sum plus 16448
+    // lies in [2678, 62858], so modular word additions are exact.
+    // Shifting before subtracting 128 gives floor((sum + 64)/128).
+    // PACKUSWB then clips the signed result before the next pass.
+    round = util.make_m128i_repeat_u16(a: 16448)
+    bias = util.make_m128i_repeat_u16(a: 128)
+    if args.col_phase <> 0 {
+        g0 = util.make_m128i_multiple_u64(a00: 0x0403_0302_0201_0100, a01: 0x0807_0706_0605_0504)
+        g1 = g0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 2))
+        g2 = g0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 4))
+        g3 = g0._mm_add_epi8(b: util.make_m128i_repeat_u8(a: 6))
+        wx0 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.col_phase, tap: 0))
+        wx1 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.col_phase, tap: 2))
+        wx2 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.col_phase, tap: 4))
+        wx3 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.col_phase, tap: 6))
+    }
+    if args.row_phase <> 0 {
+        wy0 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.row_phase, tap: 0))
+        wy1 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.row_phase, tap: 2))
+        wy2 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.row_phase, tap: 4))
+        wy3 = util.make_m128i_repeat_u16(a: this.motion_pair(
+                filter: args.filter, phase: args.row_phase, tap: 6))
+    }
+
+    // A visible origin and fewer than 72 strides of at most 8192
+    // bytes fit in u64, including the final post-increment.
+    while (col < 64) and (col < args.width) {
+        read_pos = start ~mod+ (col as base.u64)
+        write_pos = target ~mod+ (col as base.u64)
+        col += 8
+        row = 0
+        while (row < 71) and (row < rows) {
+            if read_pos > args.reference.length() {
+                return base."#bad argument"
+            }
+            src = args.reference[read_pos ..]
+            read_pos ~mod+= args.stride as base.u64
+            if args.col_phase <> 0 {
+                // A full vector consumes at most fifteen samples.
+                // At the end of a plane load exactly the active span.
+                if src.length() >= 16 {
+                    pixels = util.make_m128i_slice128(a: src)
+                } else if src.length() >= 15 {
+                    pixels = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[7 .. 15].peek_u64le() >> 8)
+                } else if (args.width == 4) and (src.length() >= 11) {
+                    pixels = util.make_m128i_multiple_u64(a00: src.peek_u64le(), a01: src[3 .. 11].peek_u64le() >> 40)
+                } else {
+                    return base."#bad argument"
+                }
+                a = pixels._mm_shuffle_epi8(b: g0)._mm_maddubs_epi16(b: wx0)
+                b = pixels._mm_shuffle_epi8(b: g1)._mm_maddubs_epi16(b: wx1)
+                c = pixels._mm_shuffle_epi8(b: g2)._mm_maddubs_epi16(b: wx2)
+                d = pixels._mm_shuffle_epi8(b: g3)._mm_maddubs_epi16(b: wx3)
+                a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                a = a._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 7)._mm_sub_epi16(b: bias)
+                r7 = a._mm_packus_epi16(b: a)
+            } else if src.length() >= 8 {
+                r7 = util.make_m128i_single_u64(a: src.peek_u64le())
+            } else if (args.width == 4) and (src.length() >= 4) {
+                r7 = util.make_m128i_single_u32(a: src.peek_u32le())
+            } else {
+                return base."#bad argument"
+            }
+
+            pixels = r7
+            if args.row_phase <> 0 {
+                if row >= 7 {
+                    a = r0._mm_unpacklo_epi8(b: r1)._mm_maddubs_epi16(b: wy0)
+                    b = r2._mm_unpacklo_epi8(b: r3)._mm_maddubs_epi16(b: wy1)
+                    c = r4._mm_unpacklo_epi8(b: r5)._mm_maddubs_epi16(b: wy2)
+                    d = r6._mm_unpacklo_epi8(b: r7)._mm_maddubs_epi16(b: wy3)
+                    a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                    a = a._mm_add_epi16(b: round)._mm_srli_epi16(imm8: 7)._mm_sub_epi16(b: bias)
+                    pixels = a._mm_packus_epi16(b: a)
+                }
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = r7
+                if row < 7 {
+                    row += 1
+                    continue
+                }
+            }
+
+            if write_pos > args.dst.length() {
+                return base."#bad argument"
+            }
+            dst = args.dst[write_pos ..]
+            write_pos ~mod+= args.stride as base.u64
+            if args.width == 4 {
+                if dst.length() < 4 {
+                    return base."#bad argument"
+                }
+                if args.average {
+                    pixels = pixels._mm_avg_epu8(b: util.make_m128i_single_u32(a: dst.peek_u32le()))
+                }
+                dst.poke_u32le!(a: pixels.truncate_u32())
+            } else if dst.length() >= 8 {
+                if args.average {
+                    pixels = pixels._mm_avg_epu8(b: util.make_m128i_single_u64(a: dst.peek_u64le()))
+                }
+                pixels.store_slice64!(a: dst)
+            } else {
+                return base."#bad argument"
+            }
+            row += 1
+        }
+    }
+    return ok
+}

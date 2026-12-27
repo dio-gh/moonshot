@@ -1,0 +1,858 @@
+// Common 8-bit block operations for the DCT-based video codecs. Signed
+// coefficients, sample deltas and motion coordinates use u32 bit patterns.
+pri struct dsp?(
+        util  : base.utility,
+        xvid  : base.bool,
+        q_ready : base.bool,
+        idct_ready : base.bool,
+        edges : array[289] base.u8,
+        trans : array[16] array[17] base.u8,
+        line  : array[23] base.u8,
+)
+
+// H.263 6.2.1-2, excluding INTRADC. The odd offset below is Q for odd Q
+// and Q-1 for even Q. Saturation is asymmetric after applying the sign.
+pri func dsp.dequant(level: base.u32, scale: base.u32) base.u32 {
+    var sign : base.u32
+    var mag  : base.u32
+
+    if args.level == 0 {
+        return 0
+    }
+    sign = (0 as base.u32) ~mod- (args.level >> 31)
+    mag = (args.level ^ sign) ~mod- sign
+    mag = (mag ~mod* (args.scale ~mod* 2)) ~mod+ ((args.scale ~sat- 1) | 1)
+    mag = mag.min(no_more_than: 2047 + (args.level >> 31))
+    return (mag ^ sign) ~mod- sign
+}
+
+// H.263 6.1 and F.2. Keep integral chroma positions. For a single
+// vector both quarter phases map to the half phase. With four vectors
+// the sum is in sixteenths and phases 3 through 13 map to half.
+pri func dsp.chroma(mv: base.u32, four: base.bool) base.u32 {
+    var whole : base.u32
+    var phase : base.u32
+
+    if not args.four {
+        return this.util.sign_extend_rshift_u32(a: args.mv, n: 1) | (args.mv & 1)
+    }
+    whole = this.util.sign_extend_rshift_u32(a: args.mv, n: 3) & 0xFFFF_FFFE
+    phase = args.mv & 15
+    if phase < 3 {
+        return whole
+    }
+    if phase < 14 {
+        return whole | 1
+    }
+    return whole ~mod+ 2
+}
+
+// Q14 weights. The first row is for the regular transform. In the
+// alternate transform the horizontal pass absorbs each vertical pair's
+// larger cosine before rounding. Let B(0)=1 and B(k)=sqrt(2)*cos(k*pi/16).
+// Rows 1..4 are round(16384 * B(row-1) * B(column)).
+pri const DSP_WEIGHT : roarray[5] roarray[8] base.u32 = [
+    [16383, 22725, 21407, 19266, 16383, 12873, 8867, 4520],
+    [16384, 22725, 21407, 19266, 16384, 12873, 8867, 4520],
+    [22725, 31521, 29692, 26722, 22725, 17855, 12299, 6270],
+    [21407, 29692, 27969, 25172, 21407, 16819, 11585, 5906],
+    [19266, 26722, 25172, 22654, 19266, 15137, 10426, 5315],
+]
+
+// Rounding offsets for streams marked XviD. Identified by probing the
+// output transitions of isolated frequency rows with known coefficients.
+// The first offset accounts for the final half-sample rounding (32<<11).
+pri const DSP_ROW_BIAS : roarray[8] base.u32 = [65536, 3597, 2260, 1203, 0, 120, 512, 512]
+
+// H.263 6.2.4 specifies the real transform and accuracy, leaving fixed
+// point precision open. Use Q14 basis weights round(2^14 * sqrt(2) *
+// cos(k*pi/16)) with the unity weight represented by 2^14-1. Fold
+// frequencies above 8 by cosine symmetry. Outputs x and 7-x share the
+// even part and have opposite odd parts. Row and column shifts total
+// 14+14+3, absorbing both basis scales and the 1/8 normalization.
+pri func dsp.cosine!(src: ptr array[8] base.u32, dst: ptr array[8] base.u32,
+        basis: base.u32[..= 4]) {
+    var u : base.u32
+    var v : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+
+    var w1 : base.u32
+    var w2 : base.u32
+    var w3 : base.u32
+    var w4 : base.u32
+    var w5 : base.u32
+    var w6 : base.u32
+    var w7 : base.u32
+
+    w1 = DSP_WEIGHT[args.basis][1]
+    w2 = DSP_WEIGHT[args.basis][2]
+    w3 = DSP_WEIGHT[args.basis][3]
+    w4 = DSP_WEIGHT[args.basis][4]
+    w5 = DSP_WEIGHT[args.basis][5]
+    w6 = DSP_WEIGHT[args.basis][6]
+    w7 = DSP_WEIGHT[args.basis][7]
+    u = (args.src[0] ~mod+ args.src[4]) ~mod* w4
+    v = (args.src[0] ~mod- args.src[4]) ~mod* w4
+    a = (args.src[2] ~mod* w2) ~mod+ (args.src[6] ~mod* w6)
+    b = (args.src[2] ~mod* w6) ~mod- (args.src[6] ~mod* w2)
+    c = u ~mod- a
+    d = v ~mod- b
+    a = u ~mod+ a
+    b = v ~mod+ b
+
+    u = ((args.src[1] ~mod* w1) ~mod+ (args.src[3] ~mod* w3)) ~mod+
+            ((args.src[5] ~mod* w5) ~mod+ (args.src[7] ~mod* w7))
+    v = ((args.src[1] ~mod* w3) ~mod- (args.src[3] ~mod* w7)) ~mod-
+            ((args.src[5] ~mod* w1) ~mod+ (args.src[7] ~mod* w5))
+    args.dst[0] = a ~mod+ u
+    args.dst[7] = a ~mod- u
+    args.dst[1] = b ~mod+ v
+    args.dst[6] = b ~mod- v
+
+    u = ((args.src[1] ~mod* w5) ~mod- (args.src[3] ~mod* w1)) ~mod+
+            ((args.src[5] ~mod* w7) ~mod+ (args.src[7] ~mod* w3))
+    v = ((args.src[1] ~mod* w7) ~mod- (args.src[3] ~mod* w5)) ~mod+
+            ((args.src[5] ~mod* w3) ~mod- (args.src[7] ~mod* w1))
+    args.dst[2] = d ~mod+ u
+    args.dst[5] = d ~mod- u
+    args.dst[3] = c ~mod+ v
+    args.dst[4] = c ~mod- v
+}
+
+pri func dsp.sat16(x: base.u32) base.u32 {
+    var biased : base.u32
+    biased = args.x ~mod+ 32768
+    if (biased >> 31) <> 0 {
+        return 0xFFFF_8000
+    }
+    return biased.min(no_more_than: 65535) ~mod- 32768
+}
+
+// Vertical rotations for the scaled basis. Frequencies k and 8-k now
+// have a weight ratio tan(k*pi/16). Use Q16 tangent weights, truncating
+// after each product. The inner odd outputs need a further pi/4 turn,
+// computed at half scale before doubling. Retain signed 16-bit saturation
+// between stages. The output has six fractional bits.
+pri func dsp.rotate!(src: ptr array[8] base.u32, dst: ptr array[8] base.u32) {
+    var u : base.u32
+    var v : base.u32
+    var m : base.u32
+    var n : base.u32
+    var p : base.u32
+    var q : base.u32
+    var r : base.u32
+    var s : base.u32
+    var a : base.u32
+    var b : base.u32
+
+    u = this.sat16(x: args.src[0] ~mod+ args.src[4])
+    v = this.sat16(x: args.src[0] ~mod- args.src[4])
+    m = this.sat16(x: args.src[2] ~mod+ this.util.sign_extend_rshift_u32(a: args.src[6] ~mod* 27146, n: 16))
+    n = this.sat16(x: this.util.sign_extend_rshift_u32(a: args.src[2] ~mod* 27146, n: 16) ~mod- args.src[6])
+    p = this.sat16(x: args.src[1] ~mod+ this.util.sign_extend_rshift_u32(a: args.src[7] ~mod* 13036, n: 16))
+    q = this.sat16(x: this.util.sign_extend_rshift_u32(a: args.src[1] ~mod* 13036, n: 16) ~mod- args.src[7])
+    r = this.sat16(x: args.src[3] ~mod+ this.util.sign_extend_rshift_u32(a: args.src[5] ~mod* 43790, n: 16))
+    s = this.sat16(x: this.util.sign_extend_rshift_u32(a: args.src[3] ~mod* 43790, n: 16) ~mod- args.src[5])
+
+    // At the last butterfly the 8-bit pixel clamp already subsumes
+    // signed 16-bit saturation, even after adding an 8-bit prediction.
+    a = this.sat16(x: u ~mod+ m)
+    b = this.sat16(x: p ~mod+ r)
+    args.dst[0] = a ~mod+ b
+    args.dst[7] = a ~mod- b
+    a = this.sat16(x: u ~mod- m)
+    b = this.sat16(x: q ~mod- s)
+    args.dst[3] = a ~mod+ b
+    args.dst[4] = a ~mod- b
+
+    p = this.sat16(x: p ~mod- r)
+    q = this.sat16(x: q ~mod+ s)
+    a = this.sat16(x: v ~mod+ n)
+    b = this.sat16(x: p ~mod+ q)
+    b = this.util.sign_extend_rshift_u32(a: b ~mod* 23170, n: 16) ~mod<< 1
+    args.dst[1] = a ~mod+ b
+    args.dst[6] = a ~mod- b
+    a = this.sat16(x: v ~mod- n)
+    b = this.sat16(x: p ~mod- q)
+    b = this.util.sign_extend_rshift_u32(a: b ~mod* 23170, n: 16) ~mod<< 1
+    args.dst[2] = a ~mod+ b
+    args.dst[5] = a ~mod- b
+}
+
+pri func dsp.pixel(x: base.u32) base.u8 {
+    if (args.x >> 31) <> 0 {
+        return 0
+    }
+    return args.x.min(no_more_than: 255) as base.u8
+}
+
+// dst starts at the top left of an 8x8 block. The input is dequantized
+// and in raster order. Transpose while storing the horizontal result, so
+// the second pass also reads contiguous rows.
+pri func dsp.reconstruct!(dst: slice base.u8, stride: base.u32,
+        coeffs: ptr array[64] base.u32, inter: base.bool) {
+    var tmp    : array[8] array[8] base.u32
+    var outvec : array[8] base.u32
+    var src    : array[8] base.u32
+    var x      : base.u32
+    var y      : base.u32
+    var a      : base.u32
+    var at     : base.u64
+    var dc     : base.bool
+    var basis  : base.u32[..= 4]
+    var bias   : base.u32
+    var shift  : base.u32[..= 20]
+
+    if (args.stride < 8) or (args.dst.length() < (((args.stride as base.u64) * 7) + 8)) {
+        return nothing
+    }
+    dc = true
+    bias = 1024
+    shift = 20
+    while y < 8 {
+        if this.xvid {
+            basis = (y & 3) + 1
+            if y > 4 {
+                basis = 9 - y
+            }
+            bias = DSP_ROW_BIAS[y]
+            shift = 6
+        }
+        x = 0
+        while x < 8,
+                inv y < 8, {
+            src[x] = args.coeffs[(y * 8) + x]
+            x += 1
+        }
+        x = 0
+        if (src[1] | src[2] | src[3] | src[4] | src[5] | src[6] | src[7]) == 0 {
+            // A constant row can use exact unity at this stage.
+            a = src[0] ~mod<< 3
+            if this.xvid {
+                a = this.util.sign_extend_rshift_u32(
+                        a: (src[0] ~mod* DSP_WEIGHT[basis][0]) ~mod+ bias, n: 11)
+            }
+            if (src[0] <> 0) and (y <> 0) {
+                dc = false
+            }
+            while x < 8,
+                    inv y < 8, {
+                tmp[x][y] = a
+                x += 1
+            }
+        } else {
+            dc = false
+            this.cosine!(src: src[..] as ptr array[8] base.u32,
+                    dst: outvec[..] as ptr array[8] base.u32, basis: basis)
+            while x < 8,
+                    inv y < 8, {
+                a = this.util.sign_extend_rshift_u32(a: outvec[x] ~mod+ bias, n: 11)
+                tmp[x][y] = this.sat16(x: a)
+                x += 1
+            }
+        }
+        y += 1
+    }
+    if dc and (not this.xvid) {
+        this.constant_block!(dst: args.dst, stride: args.stride, inter: args.inter,
+                value: this.util.sign_extend_rshift_u32(
+                a: (tmp[0][0] ~mod+ 32) ~mod* 16383, n: 20))
+        return nothing
+    }
+    x = 0
+    while x < 8 {
+        if this.xvid {
+            this.rotate!(src: tmp[x][..] as ptr array[8] base.u32,
+                    dst: outvec[..] as ptr array[8] base.u32)
+        } else {
+            // Round by adding 1/2 in the DC lane of the 16-bit intermediate
+            // (32 * 16383, not 2^19). Keep all products and sums modulo 2^32.
+            tmp[x][0] = this.util.sign_extend_rshift_u32(
+                    a: (tmp[x][0] ~mod+ 32) ~mod<< 16, n: 16)
+            this.cosine!(src: tmp[x][..] as ptr array[8] base.u32,
+                    dst: outvec[..] as ptr array[8] base.u32, basis: 0)
+        }
+        y = 0
+        at = x as base.u64
+        while y < 8,
+                inv x < 8, {
+            if at >= args.dst.length() {
+                return nothing
+            }
+            a = this.util.sign_extend_rshift_u32(a: outvec[y], n: shift)
+            if args.inter {
+                a ~mod+= args.dst[at] as base.u32
+            }
+            args.dst[at] = this.pixel(x: a)
+            at ~mod+= args.stride as base.u64
+            y += 1
+        }
+        x += 1
+    }
+}
+
+pri func dsp.constant_block!(dst: slice base.u8, stride: base.u32,
+        inter: base.bool, value: base.u32) {
+    var row  : slice base.u8
+    var fill : base.u64
+    var x    : base.u32
+    var y    : base.u32
+    var at   : base.u64
+
+    if args.inter and (args.value == 0) {
+        return nothing
+    }
+    fill = (this.pixel(x: args.value) as base.u64) ~mod* 0x0101_0101_0101_0101
+    while y < 8 {
+        if at > args.dst.length() {
+            return nothing
+        }
+        row = args.dst[at ..]
+        if row.length() < 8 {
+            return nothing
+        }
+        if args.inter {
+            x = 0
+            while x < 8,
+                    inv row.length() >= 8, inv y < 8, {
+                row[x] = this.pixel(x: (row[x] as base.u32) ~mod+ args.value)
+                x += 1
+            }
+        } else {
+            row.poke_u64le!(a: fill)
+        }
+        at ~mod+= args.stride as base.u64
+        y += 1
+    }
+}
+
+// H.263 6.1.2. Coordinates are absolute half samples in the reference
+// plane. A full-pel vector only needs the block itself. At most one extra
+// row or column is read, and out-of-frame positions replicate edge samples.
+pri func dsp.predict!(dst: slice base.u8, stride: base.u32, src: slice base.u8,
+        width: base.u32, height: base.u32, x2: base.u32, y2: base.u32,
+        size: base.u32, round_down: base.bool, avg: base.bool) {
+    var x     : base.u32
+    var y     : base.u32
+    var off   : base.u64
+    var phase : base.u32
+
+    if ((args.size <> 8) and (args.size <> 16)) or (args.stride < args.size) or
+            (args.stride < args.width) or (args.width == 0) or (args.height == 0) {
+        return nothing
+    }
+    x = this.util.sign_extend_rshift_u32(a: args.x2, n: 1)
+    y = this.util.sign_extend_rshift_u32(a: args.y2, n: 1)
+    phase = (args.x2 & 1) | ((args.y2 & 1) << 1)
+    if (((x ~sat+ args.size) ~sat+ (args.x2 & 1)) <= args.width) and
+            (((y ~sat+ args.size) ~sat+ (args.y2 & 1)) <= args.height) {
+        off = ((y as base.u64) ~mod* (args.stride as base.u64)) ~mod+ (x as base.u64)
+        if off <= args.src.length() {
+            this.half!(dst: args.dst, step: args.stride, src: args.src[off ..],
+                    pitch: args.stride, phase: phase, size: args.size, rows: args.size,
+                    round_down: args.round_down, avg: args.avg)
+        }
+    } else {
+        this.extend!(buf: this.edges[..], src: args.src, stride: args.stride,
+                width: args.width, height: args.height, x: x, y: y, size: args.size)
+        this.half!(dst: args.dst, step: args.stride, src: this.edges[..],
+                pitch: 17, phase: phase, size: args.size, rows: args.size,
+                round_down: args.round_down, avg: args.avg)
+    }
+}
+
+pri func dsp.extend!(buf: slice base.u8, src: slice base.u8, stride: base.u32,
+        width: base.u32, height: base.u32, x: base.u32, y: base.u32, size: base.u32) {
+    var i   : base.u32
+    var j   : base.u32
+    var x   : base.u32
+    var y   : base.u32
+    var row : base.u64
+    var off : base.u64
+
+    if args.buf.length() < 289 {
+        return nothing
+    }
+    while (j <= args.size) and (j <= 16),
+            inv args.buf.length() >= 289, {
+        y = args.y ~mod+ j
+        if (y >> 31) <> 0 {
+            y = 0
+        }
+        y = y.min(no_more_than: args.height ~sat- 1)
+        row = (y as base.u64) ~mod* (args.stride as base.u64)
+        i = 0
+        while (i <= args.size) and (i <= 16),
+                inv j <= 16, inv args.buf.length() >= 289, {
+            x = args.x ~mod+ i
+            if (x >> 31) <> 0 {
+                x = 0
+            }
+            x = x.min(no_more_than: args.width ~sat- 1)
+            off = row ~mod+ (x as base.u64)
+            if off >= args.src.length() {
+                return nothing
+            }
+            args.buf[(17 * j) + i] = args.src[off]
+            i += 1
+        }
+        j += 1
+    }
+}
+
+// Packed arithmetic on eight independent byte lanes. For diagonal
+// interpolation first sum the top six bits of each operand, then add
+// the carry from the rounded sum of the four pairs of low bits.
+pri func dsp.mid(a: base.u64, b: base.u64, down: base.bool) base.u64 {
+    var difference : base.u64
+    difference = ((args.a ^ args.b) >> 1) & 0x7F7F_7F7F_7F7F_7F7F
+    if args.down {
+        return (args.a & args.b) ~mod+ difference
+    }
+    return (args.a | args.b) ~mod- difference
+}
+
+pri func dsp.diagonal(a: base.u64, b: base.u64, c: base.u64,
+        d: base.u64, down: base.bool) base.u64 {
+    var hi : base.u64
+    var lo : base.u64
+
+    hi = ((args.a >> 2) & 0x3F3F_3F3F_3F3F_3F3F) ~mod+ ((args.b >> 2) & 0x3F3F_3F3F_3F3F_3F3F)
+    hi ~mod+= ((args.c >> 2) & 0x3F3F_3F3F_3F3F_3F3F) ~mod+ ((args.d >> 2) & 0x3F3F_3F3F_3F3F_3F3F)
+    lo = (args.a & 0x0303_0303_0303_0303) ~mod+ (args.b & 0x0303_0303_0303_0303)
+    lo ~mod+= (args.c & 0x0303_0303_0303_0303) ~mod+ (args.d & 0x0303_0303_0303_0303)
+    if args.down {
+        lo ~mod+= 0x0101_0101_0101_0101
+    } else {
+        lo ~mod+= 0x0202_0202_0202_0202
+    }
+    return hi ~mod+ ((lo >> 2) & 0x0303_0303_0303_0303)
+}
+
+pri func dsp.half!(dst: slice base.u8, step: base.u32, src: slice base.u8,
+        pitch: base.u32, phase: base.u32, size: base.u32, rows: base.u32,
+        round_down: base.bool, avg: base.bool) {
+    var x   : base.u32
+    var y   : base.u32
+    var i   : base.u64
+    var j   : base.u64
+    var src : slice base.u8
+    var dst : slice base.u8
+    var p   : base.u64
+    var q   : base.u64
+
+    while (x < args.size) and (x <= 8) {
+        i = x as base.u64
+        j = i
+        y = 0
+        while (y < args.rows) and (y < 16),
+                inv x <= 8, {
+            if (i > args.src.length()) or (j > args.dst.length()) {
+                return nothing
+            }
+            src = args.src[i ..]
+            dst = args.dst[j ..]
+            if (src.length() < 8) or (dst.length() < 8) {
+                return nothing
+            }
+            p = src.peek_u64le()
+            if (args.phase & 1) <> 0 {
+                if src.length() < 9 {
+                    return nothing
+                }
+                q = (p >> 8) | ((src[8] as base.u64) << 56)
+            }
+            i ~mod+= args.pitch as base.u64
+            if args.phase == 1 {
+                p = this.mid(a: p, b: q, down: args.round_down)
+            } else if args.phase >= 2 {
+                if i > args.src.length() {
+                    return nothing
+                }
+                src = args.src[i ..]
+                if args.phase == 2 {
+                    if src.length() < 8 {
+                        return nothing
+                    }
+                    p = this.mid(a: p, b: src.peek_u64le(), down: args.round_down)
+                } else {
+                    if src.length() < 9 {
+                        return nothing
+                    }
+                    p = this.diagonal(a: p, b: q, c: src.peek_u64le(),
+                            d: (src.peek_u64le() >> 8) | ((src[8] as base.u64) << 56), down: args.round_down)
+                }
+            }
+            if args.avg {
+                p = this.mid(a: p, b: dst.peek_u64le(), down: false)
+            }
+            dst.poke_u64le!(a: p)
+            j ~mod+= args.step as base.u64
+            y += 1
+        }
+        x += 8
+    }
+}
+
+// MPEG-4 Visual quarter sample interpolation. Along each axis use the
+// size+1 integer samples spanning this prediction block. Reflect at each
+// end of that interval, independently of reference-picture extension.
+pri func dsp.predict_q!(dst: slice base.u8, stride: base.u32, src: slice base.u8,
+        width: base.u32, height: base.u32, x4: base.u32, y4: base.u32,
+        size: base.u32, round_down: base.bool, avg: base.bool) {
+    if ((args.x4 | args.y4) & 3) == 0 {
+        this.predict!(dst: args.dst, stride: args.stride, src: args.src, width: args.width,
+                height: args.height, x2: this.util.sign_extend_rshift_u32(a: args.x4, n: 1),
+                y2: this.util.sign_extend_rshift_u32(a: args.y4, n: 1),
+                size: args.size, round_down: args.round_down, avg: args.avg)
+        return nothing
+    }
+    if ((args.size <> 8) and (args.size <> 16)) or (args.size > 16) or
+            (args.stride < args.size) or (args.stride < args.width) or
+            (args.width == 0) or (args.height == 0) {
+        return nothing
+    }
+    this.stage_q!(src: args.src, stride: args.stride, width: args.width,
+            height: args.height, x: this.util.sign_extend_rshift_u32(a: args.x4, n: 2),
+            y: this.util.sign_extend_rshift_u32(a: args.y4, n: 2), size: args.size)
+    this.q_filter!(dst: args.dst, stride: args.stride, x4: args.x4, y4: args.y4,
+            size: args.size, round_down: args.round_down, avg: args.avg)
+}
+
+// For field prediction the caller can stage samples in field order,
+// after extending at the frame boundary. The staging pitch is 17.
+pri func dsp.q_filter!(dst: slice base.u8, stride: base.u32, x4: base.u32, y4: base.u32,
+        size: base.u32[..= 16], round_down: base.bool, avg: base.bool) {
+    var i     : base.u32
+    var j     : base.u32
+    var n     : base.u32[..= 16]
+    var at    : base.u64
+    var value : base.u32
+    var up    : base.u32[..= 1]
+    var done  : base.bool
+
+    if not this.q_ready {
+        choose q_eight = [q_eight_x86_sse42, q_eight]
+        this.q_ready = true
+    }
+    done = this.q_eight!(dst: args.dst, stride: args.stride, x4: args.x4, y4: args.y4,
+            size: args.size, round_down: args.round_down, avg: args.avg)
+    if done {
+        return nothing
+    }
+    n = args.size
+    if not args.round_down {
+        up = 1
+    }
+    while (j <= n) and (j <= 16) {
+        i = 0
+        while (i <= n) and (i <= 16),
+                inv j <= 16, {
+            this.line[3 + i] = this.edges[(17 * j) + i]
+            i += 1
+        }
+        this.reflect!(n: n)
+        i = 0
+        while (i < n) and (i < 16),
+                inv j <= 16, {
+            this.trans[i][j] = this.quarter(i: i, phase: args.x4 & 3, up: up)
+            i += 1
+        }
+        j += 1
+    }
+    j = 0
+    while (j < n) and (j < 16) {
+        i = 0
+        while (i <= n) and (i <= 16),
+                inv j < 16, {
+            this.line[3 + i] = this.trans[j][i]
+            i += 1
+        }
+        this.reflect!(n: n)
+        i = 0
+        at = j as base.u64
+        while (i < n) and (i < 16),
+                inv j < 16, {
+            if at >= args.dst.length() {
+                return nothing
+            }
+            value = this.quarter(i: i, phase: args.y4 & 3, up: up) as base.u32
+            if args.avg {
+                value = ((value ~mod+ (args.dst[at] as base.u32)) ~mod+ 1) >> 1
+            }
+            args.dst[at] = (value & 255) as base.u8
+            at ~mod+= args.stride as base.u64
+            i += 1
+        }
+        j += 1
+    }
+}
+
+pri func dsp.reflect!(n: base.u32[..= 16]) {
+    this.line[0] = this.line[5]
+    this.line[1] = this.line[4]
+    this.line[2] = this.line[3]
+    this.line[args.n + 4] = this.line[args.n + 3]
+    this.line[args.n + 5] = this.line[args.n + 2]
+    this.line[args.n + 6] = this.line[args.n + 1]
+}
+
+pri func dsp.quarter(i: base.u32[..= 15], phase: base.u32[..= 3], up: base.u32[..= 1]) base.u8 {
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var d : base.u32
+    var h : base.u32
+
+    if args.phase == 0 {
+        return this.line[args.i + 3]
+    }
+    a = (this.line[args.i + 3] as base.u32) + (this.line[args.i + 4] as base.u32)
+    b = (this.line[args.i + 2] as base.u32) + (this.line[args.i + 5] as base.u32)
+    c = (this.line[args.i + 1] as base.u32) + (this.line[args.i + 6] as base.u32)
+    d = (this.line[args.i] as base.u32) + (this.line[args.i + 7] as base.u32)
+    h = ((a ~mod* 20) ~mod+ (c ~mod* 3)) ~mod+ (15 + args.up)
+    h = (h ~sat- ((b ~mod* 6) ~mod+ d)) >> 5
+    h = h.min(no_more_than: 255)
+    if args.phase == 2 {
+        return h as base.u8
+    }
+    a = this.line[(args.i + 3) + (args.phase >> 1)] as base.u32
+    return ((((h ~mod+ a) ~mod+ args.up) >> 1) & 255) as base.u8
+}
+
+// Copy interior quarter-pel rows a word at a time. Only predictions
+// crossing a plane boundary need per-pixel edge replication.
+pri func dsp.stage_q!(src: slice base.u8, stride: base.u32, width: base.u32,
+        height: base.u32, x: base.u32, y: base.u32, size: base.u32[..= 16]) {
+    var i : base.u32
+    var at : base.u64
+    var src : slice base.u8
+    var dst : slice base.u8
+    if ((args.x ~sat+ args.size) >= args.width) or ((args.y ~sat+ args.size) >= args.height) {
+        this.extend!(buf: this.edges[..], src: args.src, stride: args.stride, width: args.width,
+                height: args.height, x: args.x, y: args.y, size: args.size)
+        return nothing
+    }
+    at = ((args.y as base.u64) * (args.stride as base.u64)) ~mod+ (args.x as base.u64)
+    while (i <= args.size) and (i <= 16) {
+        if at >= args.src.length() {
+            return nothing
+        }
+        src = args.src[at ..]
+        dst = this.edges[(17 * i) ..]
+        if (src.length() < 9) or (dst.length() < 17) {
+            return nothing
+        }
+        dst.poke_u64le!(a: src.peek_u64le())
+        if args.size == 16 {
+            if (src.length() < 17) or (dst.length() < 17) {
+                return nothing
+            }
+            dst[16] = src[16]
+            src = src[8 ..]
+            dst = dst[8 ..]
+            if (src.length() < 8) or (dst.length() < 8) {
+                return nothing
+            }
+            dst.poke_u64le!(a: src.peek_u64le())
+        } else {
+            if dst.length() < 9 {
+                return nothing
+            }
+            dst[8] = src[8]
+        }
+        at ~sat+= args.stride as base.u64
+        i += 1
+    }
+}
+
+pri func dsp.q_eight!(dst: slice base.u8, stride: base.u32, x4: base.u32, y4: base.u32,
+        size: base.u32[..= 16], round_down: base.bool, avg: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+// Process eight adjacent luma samples per vector. The gather masks
+// reflect the four pairs of taps at the subblock boundaries, including
+// the right-hand half of a 16-wide block. Clipping is between passes.
+// XOR with all ones converts the unsigned rounded average into floor.
+pri func dsp.q_eight_x86_sse42!(dst: slice base.u8, stride: base.u32, x4: base.u32, y4: base.u32,
+        size: base.u32[..= 16], round_down: base.bool, avg: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var util : base.x86_sse42_utility
+    var g0 : base.x86_m128i
+    var g1 : base.x86_m128i
+    var g2 : base.x86_m128i
+    var g3 : base.x86_m128i
+    var w0 : base.x86_m128i
+    var w1 : base.x86_m128i
+    var w2 : base.x86_m128i
+    var w3 : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var row : base.x86_m128i
+    var val : base.x86_m128i
+    var tap : base.x86_m128i
+    var zero : base.x86_m128i
+    var inv_mask : base.x86_m128i
+    var round : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var r7 : base.x86_m128i
+    var tmp : array[23] base.u64
+    var src : slice base.u8
+    var dst : slice base.u8
+    var x : base.u32
+    var i : base.u32
+    var h : base.u32
+    var at : base.u64
+    var qx : base.u32
+    var qy : base.u32
+    var from : base.u32[..= 1]
+
+    if (args.size <> 8) and (args.size <> 16) {
+        return false
+    }
+    w0 = util.make_m128i_repeat_u16(a: 0x03FF)
+    w1 = util.make_m128i_repeat_u16(a: 0x14FA)
+    w2 = util.make_m128i_repeat_u16(a: 0xFA14)
+    w3 = util.make_m128i_repeat_u16(a: 0xFF03)
+    zero = util.make_m128i_zeroes()
+    round = util.make_m128i_repeat_u16(a: 16)
+    inv_mask = zero
+    if args.round_down {
+        round = util.make_m128i_repeat_u16(a: 15)
+        inv_mask = util.make_m128i_repeat_u8(a: 255)
+    }
+    qx = args.x4 & 3
+    qy = args.y4 & 3
+    h = args.size
+    if qy <> 0 {
+        h ~sat+= 1
+    }
+    while (x < args.size) and (x <= 8) {
+        if args.size == 8 {
+            g0 = util.make_m128i_multiple_u64(a00: 0x0100_0000_0001_0102, a01: 0x0504_0403_0302_0201)
+            g1 = util.make_m128i_multiple_u64(a00: 0x0302_0201_0100_0000, a01: 0x0706_0605_0504_0403)
+            g2 = util.make_m128i_multiple_u64(a00: 0x0504_0403_0302_0201, a01: 0x0808_0807_0706_0605)
+            g3 = util.make_m128i_multiple_u64(a00: 0x0706_0605_0504_0403, a01: 0x0607_0708_0808_0807)
+        } else if x == 0 {
+            g0 = util.make_m128i_multiple_u64(a00: 0x0100_0000_0001_0102, a01: 0x0504_0403_0302_0201)
+            g1 = util.make_m128i_multiple_u64(a00: 0x0302_0201_0100_0000, a01: 0x0706_0605_0504_0403)
+            g2 = util.make_m128i_multiple_u64(a00: 0x0504_0403_0302_0201, a01: 0x0908_0807_0706_0605)
+            g3 = util.make_m128i_multiple_u64(a00: 0x0706_0605_0504_0403, a01: 0x0B0A_0A09_0908_0807)
+        } else {
+            from = 1
+            g0 = util.make_m128i_multiple_u64(a00: 0x0807_0706_0605_0504, a01: 0x0C0B_0B0A_0A09_0908)
+            g1 = util.make_m128i_multiple_u64(a00: 0x0A09_0908_0807_0706, a01: 0x0E0D_0D0C_0C0B_0B0A)
+            g2 = util.make_m128i_multiple_u64(a00: 0x0C0B_0B0A_0A09_0908, a01: 0x0F0F_0F0E_0E0D_0D0C)
+            g3 = util.make_m128i_multiple_u64(a00: 0x0E0D_0D0C_0C0B_0B0A, a01: 0x0D0E_0E0F_0F0F_0F0E)
+        }
+        i = 0
+        while (i < h) and (i <= 16) {
+            src = this.edges[((17 * i) + from) ..]
+            if src.length() < 16 {
+                return true
+            }
+            row = util.make_m128i_slice128(a: src)
+            val = row
+            if from <> 0 {
+                val = row._mm_srli_si128(imm8: 7)
+            }
+            if qx <> 0 {
+                a = row._mm_shuffle_epi8(b: g0)._mm_maddubs_epi16(b: w0)
+                b = row._mm_shuffle_epi8(b: g1)._mm_maddubs_epi16(b: w1)
+                c = row._mm_shuffle_epi8(b: g2)._mm_maddubs_epi16(b: w2)
+                d = row._mm_shuffle_epi8(b: g3)._mm_maddubs_epi16(b: w3)
+                a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                a = a._mm_add_epi16(b: round)._mm_max_epi16(b: zero)._mm_srli_epi16(imm8: 5)
+                tap = a._mm_packus_epi16(b: a)
+                if qx == 2 {
+                    val = tap
+                } else {
+                    if qx == 3 {
+                        val = val._mm_srli_si128(imm8: 1)
+                    }
+                    val = val._mm_xor_si128(b: inv_mask)._mm_avg_epu8(
+                            b: tap._mm_xor_si128(b: inv_mask))._mm_xor_si128(b: inv_mask)
+                }
+            }
+            tmp[i + 3] = val._mm_extract_epi64(imm8: 0)
+            i += 1
+        }
+        if qy <> 0 {
+            tmp[0] = tmp[5]
+            tmp[1] = tmp[4]
+            tmp[2] = tmp[3]
+            tmp[args.size + 4] = tmp[args.size + 3]
+            tmp[args.size + 5] = tmp[args.size + 2]
+            tmp[args.size + 6] = tmp[args.size + 1]
+            r1 = util.make_m128i_single_u64(a: tmp[0])
+            r2 = util.make_m128i_single_u64(a: tmp[1])
+            r3 = util.make_m128i_single_u64(a: tmp[2])
+            r4 = util.make_m128i_single_u64(a: tmp[3])
+            r5 = util.make_m128i_single_u64(a: tmp[4])
+            r6 = util.make_m128i_single_u64(a: tmp[5])
+            r7 = util.make_m128i_single_u64(a: tmp[6])
+        }
+        i = 0
+        at = x as base.u64
+        while (i < args.size) and (i < 16) {
+            if at >= args.dst.length() {
+                return true
+            }
+            dst = args.dst[at ..]
+            if dst.length() < 8 {
+                return true
+            }
+            if qy == 0 {
+                val = util.make_m128i_single_u64(a: tmp[i + 3])
+            } else {
+                r0 = r1
+                r1 = r2
+                r2 = r3
+                r3 = r4
+                r4 = r5
+                r5 = r6
+                r6 = r7
+                r7 = util.make_m128i_single_u64(a: tmp[i + 7])
+                a = r0._mm_unpacklo_epi8(b: r1)._mm_maddubs_epi16(b: w0)
+                b = r2._mm_unpacklo_epi8(b: r3)._mm_maddubs_epi16(b: w1)
+                c = r4._mm_unpacklo_epi8(b: r5)._mm_maddubs_epi16(b: w2)
+                d = r6._mm_unpacklo_epi8(b: r7)._mm_maddubs_epi16(b: w3)
+                a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                a = a._mm_add_epi16(b: round)._mm_max_epi16(b: zero)._mm_srli_epi16(imm8: 5)
+                val = a._mm_packus_epi16(b: a)
+                if qy <> 2 {
+                    tap = r3
+                    if qy == 3 {
+                        tap = r4
+                    }
+                    val = val._mm_xor_si128(b: inv_mask)._mm_avg_epu8(
+                            b: tap._mm_xor_si128(b: inv_mask))._mm_xor_si128(b: inv_mask)
+                }
+            }
+            if args.avg {
+                val = val._mm_avg_epu8(b: util.make_m128i_single_u64(a: dst.peek_u64le()))
+            }
+            val.store_slice64!(a: dst)
+            i += 1
+            at ~sat+= args.stride as base.u64
+        }
+        x ~sat+= 8
+    }
+    return true
+}

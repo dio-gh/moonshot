@@ -1,0 +1,239 @@
+// H.262 clauses 6.2.4-6.2.6. Maintain a contiguous macroblock cursor
+// across slices, rejecting gaps, overlaps and incomplete pictures.
+pri func decoder.quantizer!(src: roslice base.u8) {
+    var q : base.u32
+    q = this.get!(src: args.src, n: 5)
+    if q == 0 {
+        this.failed = true
+    }
+    if this.nonlinear {
+        this.scale = SCALE[q & 31]
+    } else {
+        this.scale = q ~mod* 2
+    }
+}
+
+pri func decoder.macroblock!(src: roslice base.u8, arena: slice base.u8, skip: base.bool) {
+    var flags : base.u32
+    var mode : base.u32
+    var intra : base.bool
+    var pattern : base.bool
+    var fields : base.bool
+    var v : base.u32
+
+    if args.skip {
+        if this.kind == 2 {
+            this.dirs = 8
+            this.reset_mv!()
+        } else if (this.kind <> 3) or (this.dirs == 0) {
+            this.failed = true
+            return nothing
+        }
+    } else {
+        flags = this.vlc!(src: args.src, group: this.kind)
+        this.dirs = flags & 12
+        intra = (flags & 1) <> 0
+        pattern = (flags & 2) <> 0
+        if this.dirs <> 0 {
+            mode = 2
+            if (this.structure <> 3) or (not this.frame_only) {
+                mode = this.get!(src: args.src, n: 2)
+                if (mode == 0) or ((mode == 3) and (this.kind <> 2)) {
+                    this.failed = true
+                    return nothing
+                }
+            }
+        }
+        if (this.structure == 3) and (not this.frame_only) and (intra or pattern) {
+            v = this.get!(src: args.src, n: 1)
+            fields = v <> 0
+        }
+        if (flags & 16) <> 0 {
+            this.quantizer!(src: args.src)
+        }
+    }
+    if intra {
+        if this.conceal {
+            mode = 2
+            if this.structure <> 3 {
+                mode = 1
+            }
+            this.motion!(src: args.src, arena: args.arena, mode: mode,
+                    dir: 0, avg: false, conceal: true)
+            v = this.get!(src: args.src, n: 1)
+            if v <> 1 {
+                this.failed = true
+            }
+        } else {
+            this.reset_mv!()
+        }
+    } else {
+        this.reset_dc!()
+        if this.dirs == 0 {
+            this.dirs = 8
+            this.reset_mv!()
+        }
+        if (this.dirs & 8) <> 0 {
+            this.motion!(src: args.src, arena: args.arena, mode: mode,
+                    dir: 0, avg: false, conceal: false)
+        }
+        if (this.dirs & 4) <> 0 {
+            this.motion!(src: args.src, arena: args.arena, mode: mode,
+                    dir: 1, avg: (this.dirs & 8) <> 0, conceal: false)
+        }
+    }
+    if (intra or pattern) and (not this.failed) {
+        this.residual!(src: args.src, arena: args.arena, intra: intra, pattern: pattern, fields: fields)
+    }
+}
+
+pri func decoder.row!(src: roslice base.u8, arena: slice base.u8, number: base.u32, limit: base.u32) {
+    var v : base.u32
+    var row : base.u32
+    var count : base.u32
+    var first : base.bool
+    var start : base.u32
+
+    this.bit = 0
+    row = args.number ~mod- 1
+    if this.height > 2800 {
+        v = this.get!(src: args.src, n: 3)
+        row ~mod+= v ~mod* 128
+    }
+    this.quantizer!(src: args.src)
+    while not this.failed {
+        v = this.get!(src: args.src, n: 1)
+        if v == 0 {
+            break
+        }
+        v = this.get!(src: args.src, n: 8)
+    }
+    this.reset_mv!()
+    this.reset_dc!()
+    this.dirs = 0
+    first = true
+    while not this.failed {
+        if (this.window(src: args.src) >> 9) == 0 {
+            if first {
+                break
+            }
+            while this.bit < (args.src.length() ~mod* 8) {
+                if this.window(src: args.src) <> 0 {
+                    this.failed = true
+                    return nothing
+                }
+                this.bit ~mod+= 24
+            }
+            return nothing
+        }
+        count = 0
+        while not this.failed {
+            v = this.vlc!(src: args.src, group: 0)
+            if v == 0 {
+                if this.mpeg2 {
+                    this.failed = true
+                }
+                continue
+            }
+            if v <= 33 {
+                count ~sat+= v
+                break
+            }
+            count ~sat+= 33
+        }
+        if this.failed or (count == 0) or (this.cols == 0) {
+            break
+        }
+        if first {
+            start = (row ~mod* this.cols) ~mod+ (count ~mod- 1)
+            if (count > this.cols) or (start <> this.address) {
+                break
+            }
+            first = false
+            count = 1
+        }
+        if (this.address ~sat+ count) > args.limit {
+            break
+        }
+        while count > 0 {
+            count -= 1
+            if this.cols == 0 {
+                this.failed = true
+                return nothing
+            }
+            this.x = this.address % this.cols
+            this.y = this.address / this.cols
+            this.macroblock!(src: args.src, arena: args.arena, skip: count <> 0)
+            if this.failed {
+                return nothing
+            }
+            this.address ~mod+= 1
+        }
+    }
+    this.failed = true
+}
+
+pub func decoder.decode!(src: roslice base.u8, arena: slice base.u8,
+        slot: base.u32, past: base.u32, future: base.u32) base.u32 {
+    var p : roslice base.u8
+    var n : base.u64
+    var code : base.u32
+    var limit : base.u32
+    var structure : base.u32
+    var kind : base.u32
+    var w : base.u32
+    var h : base.u32
+    var fmt : base.u32
+    var bytes : base.u32
+
+    if (args.slot > 2) or (args.src.length() > 0x100_0000) or (this.bytes == 0) or
+            (((this.bytes as base.u64) * 3) > args.arena.length()) {
+        return 1
+    }
+    this.begin_picture!(slot: args.slot, past: args.past, future: args.future)
+    p = args.src
+    limit = this.cols ~mod* this.rows
+    if this.structure <> 3 {
+        limit >>= 1
+    }
+    while p.length() >= 4 {
+        code = p[3] as base.u32
+        if code == 0 {
+            if this.second or (this.structure == 3) or (this.address <> limit) {
+                return 2
+            }
+            structure = this.structure
+            kind = this.kind
+            w = this.width
+            h = this.height
+            fmt = this.format
+            bytes = this.bytes
+            n = this.headers!(src: p)
+            if (n >= p.length()) or ((this.structure ~mod+ structure) <> 3) or
+                    (this.width <> w) or (this.height <> h) or (this.format <> fmt) or
+                    (this.bytes <> bytes) or ((this.kind <> kind) and ((kind <> 1) or (this.kind <> 2))) {
+                return 3
+            }
+            this.second = true
+            this.address = 0
+            p = p[n ..]
+            continue
+        }
+        p = p[4 ..]
+        n = this.scanner.next_code(src: p)
+        if n > p.length() {
+            return 4
+        }
+        if code < 0xB0 {
+            this.row!(src: p[.. n], arena: args.arena, number: code, limit: limit)
+            if this.failed {
+                return this.address ~mod+ 16
+            }
+        }
+        p = p[n ..]
+    }
+    if (this.address <> limit) or ((this.structure <> 3) and (not this.second)) {
+        return 5
+    }
+    return 0
+}

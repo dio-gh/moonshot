@@ -1,0 +1,185 @@
+// Inter-frame probability updates. The byte counts and arithmetic
+// thresholds were measured with synthetic frames. A split token stream
+// allows testing each motion decision independently of the residual.
+pri struct motion?(
+        xy : array[6] array[2] base.u32,
+        mv : array[34] base.u8,
+        counts : array[3] array[20] base.u8,
+        probs : array[3] array[10] array[10] base.u8,
+        previous : base.u32[..= 9],
+        neighbors : array[3] array[256] array[3] base.u32,
+        vectors : array[4] array[2] base.u32,
+)
+
+pri const MOTION_FLAGS : roarray[34] base.u8 = [
+        237, 246, 231, 243, 253, 253, 254, 254, 254, 254, 254, 245,
+        253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250,
+        250, 252, 254, 254, 254, 254, 254, 251, 251, 254,
+]
+
+pri const MOTION_DEFAULT : roarray[34] base.u8 = [
+        162, 128, 164, 128, 225, 146, 172, 147, 214, 39, 156, 204,
+        170, 119, 235, 140, 230, 228, 247, 210, 135, 68, 138, 220,
+        239, 246, 244, 184, 201, 44, 173, 221, 239, 253,
+]
+
+// Each signed change is in units of four. The transmitted leaf order
+// is 2, 1, 6, 5, 4, 3, then the explicit seven-bit magnitude.
+pri func decoder.mode_change!(src: roslice base.u8) base.u32 {
+    var bit : base.u32
+    var neg : base.u32
+    var val : base.u32
+
+    bit = this.bit!(src: args.src, p: 205)
+    if bit == 0 {
+        return 0
+    }
+    neg = this.bit!(src: args.src, p: 128)
+    bit = this.bit!(src: args.src, p: 171)
+    if bit == 0 {
+        bit = this.bit!(src: args.src, p: 83)
+        val = 2 - bit
+    } else {
+        bit = this.bit!(src: args.src, p: 199)
+        if bit <> 0 {
+            val = this.bits!(src: args.src, n: 7)
+        } else {
+            bit = this.bit!(src: args.src, p: 140)
+            if bit <> 0 {
+                val = 3
+            } else {
+                bit = this.bit!(src: args.src, p: 125)
+                if bit <> 0 {
+                    val = 4
+                } else {
+                    bit = this.bit!(src: args.src, p: 104)
+                    val = 6 - bit
+                }
+            }
+        }
+    }
+    if neg <> 0 {
+        val = 0 ~mod- val
+    }
+    return val ~mod* 4
+}
+
+pri func decoder.inter_reset!() {
+    var i : base.u32
+    var j : base.u32
+
+    while i < 34 {
+        this.motion.mv[i] = MOTION_DEFAULT[i]
+        i += 1
+    }
+    i = 0
+    while i < 3 {
+        j = 0
+        while j < 20,
+                inv i < 3, {
+            this.motion.counts[i][j] = MODE_WEIGHTS[i][16][j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pri func decoder.inter_setup!(src: roslice base.u8) {
+    var i : base.u32
+    var j : base.u32
+    var preset : base.u32
+    var bit : base.u32
+    var v : base.u32
+
+    this.motion.previous = 0
+    while i < 3 {
+        bit = this.bit!(src: args.src, p: 174)
+        if bit <> 0 {
+            preset = this.bits!(src: args.src, n: 4)
+            j = 0
+            while j < 20,
+                    inv i < 3, {
+                this.motion.counts[i][j] = MODE_WEIGHTS[i][preset & 15][j]
+                j += 1
+            }
+        }
+        bit = this.bit!(src: args.src, p: 254)
+        if bit <> 0 {
+            j = 0
+            while j < 20,
+                    inv i < 3, {
+                v = this.mode_change!(src: args.src)
+                v ~mod+= this.motion.counts[i][j] as base.u32
+                this.motion.counts[i][j] = (v & 255) as base.u8
+                j += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < 34 {
+        bit = this.bit!(src: args.src, p: MOTION_FLAGS[i] as base.u32)
+        if bit <> 0 {
+            v = this.bits!(src: args.src, n: 7)
+            v = (v & 127) * 2
+            if v == 0 {
+                v = 1
+            }
+            this.motion.mv[i] = (v & 255) as base.u8
+        }
+        i += 1
+    }
+    this.motion.prepare!()
+}
+
+pri const HIGH_BITS : roarray[7] base.u32[..= 7] = [0, 1, 2, 7, 6, 5, 4]
+
+// Long magnitudes transmit bit 3 only when a higher bit was set. In
+// the other case the magnitude is at least eight so that bit is known.
+pri func decoder.motion_delta!(src: roslice base.u8, axis: base.u32[..= 1]) base.u32 {
+    var n : base.u32[..= 15]
+    var i : base.u32
+    var j : base.u32[..= 7]
+    var b : base.u32
+    var bit : base.u32
+    var val : base.u32
+
+    bit = this.bit!(src: args.src, p: this.motion.mv[2 * args.axis] as base.u32)
+    if bit == 0 {
+        n = 4 + (7 * args.axis)
+        bit = this.bit!(src: args.src, p: this.motion.mv[n] as base.u32)
+        if bit <> 0 {
+            val = 4
+            n += 3
+        }
+        bit = this.bit!(src: args.src, p: this.motion.mv[n + 1] as base.u32)
+        if bit <> 0 {
+            val ~mod+= 2
+            n = (n + 1) & 15
+        }
+        bit = this.bit!(src: args.src, p: this.motion.mv[n + 2] as base.u32)
+        val ~mod+= bit
+    } else {
+        b = 18 + (8 * args.axis)
+        while i < 7,
+                inv b <= 26, {
+            j = HIGH_BITS[i]
+            bit = this.bit!(src: args.src, p: this.motion.mv[b + j] as base.u32)
+            val |= bit ~mod<< j
+            i += 1
+        }
+        if val < 16 {
+            val |= 8
+        } else {
+            bit = this.bit!(src: args.src, p: this.motion.mv[b + 3] as base.u32)
+            val |= bit ~mod<< 3
+        }
+    }
+    if val <> 0 {
+        bit = this.bit!(src: args.src, p: this.motion.mv[1 + (2 * args.axis)] as base.u32)
+        if bit <> 0 {
+            val = 0 ~mod- val
+        }
+    }
+    return val
+}

@@ -1,0 +1,304 @@
+// Monkey's Audio 3.98 and 3.99. The container describes independent
+// frames. The host supplies the descriptor, the used seek entries and
+// one frame at a time. Return interleaved S16 only after verifying the
+// CRC of the reconstructed source words, before any precision reduction.
+
+pub func signature(src: roslice base.u8) base.bool {
+    if args.src.length() < 4 {
+        return false
+    }
+    return args.src.peek_u32be() == 'MAC 'be
+}
+
+pub struct decoder?(
+    version : base.u32,
+    level : base.u32,
+    bits : base.u32,
+    v_channels : base.u32,
+    v_rate : base.u32,
+    count : base.u32,
+    block : base.u32,
+    final : base.u32,
+    v_seek : base.u64,
+    data : base.u64,
+    limit : base.u64,
+    crc : base.u32,
+    expected : base.u32,
+    special : base.u32,
+    remaining : base.u32,
+    input : base.u64,
+    skip : base.u64,
+    v_offset : base.u64,
+    v_size : base.u64,
+) + (
+    op : math,
+    range : coder,
+    side : predictor,
+    mid : predictor,
+    crc_table : array[256] base.u32,
+)
+
+pub func decoder.channels() base.u32 {
+    return this.v_channels
+}
+pub func decoder.rate() base.u32 {
+    return this.v_rate
+}
+pub func decoder.seek_table() base.u64 {
+    return this.v_seek
+}
+pub func decoder.frames() base.u32 {
+    return this.count
+}
+pub func decoder.blocks() base.u32 {
+    return this.block
+}
+pub func decoder.duration() base.u64 {
+    return (((this.count ~sat- 1) as base.u64) * (this.block as base.u64)) ~sat+ (this.final as base.u64)
+}
+pub func decoder.offset() base.u64 {
+    return this.v_offset
+}
+pub func decoder.size() base.u64 {
+    return this.v_size
+}
+pub func decoder.left() base.u32 {
+    return this.remaining
+}
+
+pub func decoder.header!(src: roslice base.u8, size: base.u64) base.u32 {
+    var desc : base.u64
+    var hdr : base.u64
+    var index_size : base.u64
+    var wave : base.u64
+    var bytes : base.u64
+    var flags : base.u32
+    var h : roslice base.u8
+    var i : base.u32
+    var j : base.u32
+    var x : base.u32
+
+    this.count = 0
+    if args.src.length() < 52 {
+        return 0
+    }
+    if args.src.peek_u32be() <> 'MAC 'be {
+        return 0
+    }
+    this.version = args.src[4 .. 6].peek_u16le() as base.u32
+    if (this.version <> 3980) and (this.version <> 3990) {
+        return 0
+    }
+    desc = args.src[8 .. 12].peek_u32le() as base.u64
+    hdr = args.src[12 .. 16].peek_u32le() as base.u64
+    index_size = args.src[16 .. 20].peek_u32le() as base.u64
+    wave = args.src[20 .. 24].peek_u32le() as base.u64
+    bytes = args.src[24 .. 32].peek_u64le()
+    if (desc < 52) or (hdr < 24) or (bytes < 8) or (bytes > 0xFFFF_FFFF) or
+            (desc > args.src.length()) {
+        return 0
+    }
+    this.v_seek = desc ~sat+ hdr
+    this.data = (this.v_seek ~sat+ index_size) ~sat+ wave
+    this.limit = this.data ~sat+ bytes
+    if (this.limit > args.size) or (this.limit > 0xFFFF_FFFF) or ((bytes & 3) <> 0) {
+        return 0
+    }
+    h = args.src[desc ..]
+    if h.length() < 24 {
+        return 0
+    }
+    this.level = h.peek_u16le() as base.u32
+    flags = h[2 .. 4].peek_u16le() as base.u32
+    this.block = h[4 .. 8].peek_u32le()
+    this.final = h[8 .. 12].peek_u32le()
+    this.count = h[12 .. 16].peek_u32le()
+    this.bits = h[16 .. 18].peek_u16le() as base.u32
+    this.v_channels = h[18 .. 20].peek_u16le() as base.u32
+    this.v_rate = h[20 .. 24].peek_u32le()
+    if (this.level < 1000) or (this.level > 5000) or ((this.level % 1000) <> 0) or
+            ((flags & 0xFFDF) <> 0) or (this.count == 0) or (this.count > 0x10_0000) or
+            ((4 * (this.count as base.u64)) > index_size) or
+            (this.block == 0) or (this.block > 294912) or
+            (this.final == 0) or (this.final > this.block) or
+            ((this.bits <> 8) and (this.bits <> 16) and (this.bits <> 24)) or
+            (this.v_channels < 1) or (this.v_channels > 2) or
+            (this.v_rate == 0) or (this.v_rate > 0x20_0000) {
+        this.count = 0
+        return 0
+    }
+    // Reflected CRC-32 of native little-endian PCM.
+    while i < 256 {
+        j = 0
+        x = i
+        while j < 8 {
+            if (x & 1) <> 0 {
+                x = (x >> 1) ^ 0xEDB8_8320
+            } else {
+                x >>= 1
+            }
+            j += 1
+        }
+        this.crc_table[i & 255] = x
+        i ~mod+= 1
+    }
+    return 1
+}
+
+pub func decoder.select_frame!(entries: roslice base.u8, frame: base.u32) base.u32 {
+    var p : base.u64
+    var end : base.u64
+    var q : base.u64
+    var n : base.u64
+
+    this.remaining = 0
+    if (args.frame >= this.count) or (args.entries.length() < 4) {
+        return 0
+    }
+    p = args.entries.peek_u32le() as base.u64
+    end = this.limit
+    if args.frame < (this.count ~sat- 1) {
+        if args.entries.length() < 8 {
+            return 0
+        }
+        end = args.entries[4 .. 8].peek_u32le() as base.u64
+    }
+    if ((args.frame == 0) and (p <> this.data)) or (p < this.data) or
+            (end > this.limit) or (p >= end) {
+        return 0
+    }
+    this.input = end ~sat- p
+    if (this.input < 8) or (this.input > 0x40_0000) {
+        return 0
+    }
+    // Seek entries are byte positions in the logical bitstream, prior
+    // to the reversal of each 32-bit word. Keep one lookahead word.
+    this.skip = (p ~sat- this.data) & 3
+    this.v_offset = p ~sat- this.skip
+    q = (end ~sat- this.data) ~sat+ 7
+    n = this.data ~sat+ (q & 0xFFFF_FFFF_FFFF_FFFC)
+    this.v_size = n.min(no_more_than: this.limit) ~sat- this.v_offset
+    this.remaining = this.block
+    if args.frame == (this.count ~sat- 1) {
+        this.remaining = this.final
+    }
+    return 1
+}
+
+pub func decoder.begin!(src: roslice base.u8) base.u32 {
+    var crc : base.u32
+    var flags : base.u32
+
+    if (args.src.length() <> this.v_size) or (this.remaining == 0) {
+        return 0
+    }
+    this.range.index = this.skip
+    this.range.bad = false
+    crc = this.range.word!(src: args.src)
+    if crc >= 0x8000_0000 {
+        flags = this.range.word!(src: args.src)
+        if this.v_channels == 1 {
+            if flags > 1 {
+                return 0
+            }
+        } else if flags > 7 {
+            return 0
+        }
+    }
+    this.expected = crc & 0x7FFF_FFFF
+    this.special = flags
+    this.crc = 0xFFFF_FFFF
+    this.side.clear!(level: this.level)
+    this.mid.clear!(level: this.level)
+    this.range.begin!(src: args.src, version: this.version)
+    if this.range.bad {
+        return 0
+    }
+    return 1
+}
+
+pri func decoder.fold!(sample: base.u32) base.u16 {
+    var crc : base.u32
+    var v : base.u32
+
+    v = args.sample
+    if this.bits == 8 {
+        v ~mod+= 128
+    }
+    crc = (this.crc >> 8) ^ this.crc_table[(this.crc ^ v) & 255]
+    if this.bits > 8 {
+        crc = (crc >> 8) ^ this.crc_table[(crc ^ (v >> 8)) & 255]
+        if this.bits > 16 {
+            crc = (crc >> 8) ^ this.crc_table[(crc ^ (v >> 16)) & 255]
+            v >>= 8
+        }
+    } else {
+        v = args.sample ~mod<< 8
+    }
+    this.crc = crc
+    return (v & 0xFFFF) as base.u16
+}
+
+pub func decoder.decode!(src: roslice base.u8, dst: slice base.u8, frames: base.u32) base.u32 {
+    var out : slice base.u8
+    var cell : slice base.u8
+    var n : base.u32
+    var one : base.bool
+    var silent : base.bool
+    var x : base.u32
+    var y : base.u32
+    var l : base.u32
+    var a : base.u16
+    var b : base.u16
+
+    if (args.frames == 0) or (args.frames > this.remaining) or (args.src.length() <> this.v_size) {
+        return 0
+    }
+    one = (this.v_channels == 1) or ((this.special & 4) <> 0)
+    silent = ((this.special & 3) == 3) or ((this.v_channels == 1) and ((this.special & 1) <> 0))
+    out = args.dst
+    n = args.frames
+    while n > 0 {
+        if not silent {
+            y = this.range.residual!(src: args.src, ch: 0)
+            if one {
+                x = this.mid.sample!(v: y, other: 0)
+                y = 0
+            } else {
+                x = this.range.residual!(src: args.src, ch: 1)
+                y = this.side.sample!(v: y, other: this.mid.last)
+                x = this.mid.sample!(v: x, other: y)
+            }
+        }
+        if this.range.bad {
+            return 0
+        }
+        // Division of a signed odd side value rounds towards zero.
+        l = x ~mod- this.op.asr(v: y ~mod+ (y >> 31), n: 1)
+        a = this.fold!(sample: l)
+        if out.length() < 2 {
+            return 0
+        }
+        cell = out[.. 2]
+        out = out[2 ..]
+        cell.poke_u16le!(a: a)
+        if this.v_channels == 2 {
+            b = this.fold!(sample: l ~mod+ y)
+            if out.length() < 2 {
+                return 0
+            }
+            cell = out[.. 2]
+            out = out[2 ..]
+            cell.poke_u16le!(a: b)
+        }
+        n -= 1
+    }
+    this.remaining ~sat-= args.frames
+    if this.range.index > ((this.skip ~sat+ this.input) ~sat+ 4) {
+        return 0
+    }
+    if (this.remaining == 0) and (((this.crc ^ 0xFFFF_FFFF) >> 1) <> this.expected) {
+        return 0
+    }
+    return 1
+}

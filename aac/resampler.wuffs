@@ -264,13 +264,12 @@ pub struct resampler?(
         passthrough : base.bool,
         phases      : base.u32[..= 1000],
         step        : base.u32[..= 1001],
-        length      : base.u32[..= 722],  // Includes the fractional resampler's longer filters.
+        length      : base.u32[..= 1442],  // Includes the fractional resampler's longer filters.
         offset      : base.u32[..= 131071],
         stride      : base.u32[..= 640],
         phase       : base.u32[..= 999],
-        // The most input frames that may be pending: 1,983, or 2,049 - L
-        // when that is less, so that the ring holds the frames from the
-        // next output frame's first tap to the end of the reflected tail.
+        // The ordinary banks retain their limit of min(1983, 2049 - L).
+        // The fractional run can use the full 1,983 pending frames.
         capacity    : base.u32[..= 1983],
         next_left   : base.u64,
         next_frame  : base.u64,
@@ -285,8 +284,10 @@ pub struct resampler?(
         adjust_slower      : base.bool,
 ) + (
         // Input samples, eight slots per frame, in a ring indexed by input
-        // frame modulo 2048, including the mirrored frames before the run.
-        history : array[16384] base.u16,
+        // frame modulo 4096. Even a 1,442-tap filter can hold 1,983
+        // pending frames plus both mirrored ends without wrapping over
+        // the next output frame's first tap.
+        history : array[32768] base.u16,
 )
 
 // Start a run at one of the input sampling frequencies above, of 1 to 8
@@ -332,7 +333,7 @@ pub func resampler.start!(rate: base.u32, channels: base.u32, position: base.u64
         return base."#bad argument"
     }
     position = args.position & 0x000F_FFFF_FFFF_FFFF
-    this.history[.. 16384].bulk_memset!(byte_value: 0)
+    this.history[.. 32768].bulk_memset!(byte_value: 0)
     phases = this.phases as base.u64
     step = this.step as base.u64
     if step == 0 {
@@ -437,9 +438,9 @@ pub func resampler.push!(src: roslice base.u8) base.status {
         c = 0
         while (c < 8) and (c < this.channels) and (input.length() >= 2) {
             sample = input.peek_u16le()
-            this.history[((position & 2047) * 8) + (c as base.u64)] = sample
+            this.history[((position & 4095) * 8) + (c as base.u64)] = sample
             if (distance >= 1) and (distance <= mirror) {
-                this.history[(((this.run_start ~mod- distance) & 2047) * 8) + (c as base.u64)] = sample
+                this.history[(((this.run_start ~mod- distance) & 4095) * 8) + (c as base.u64)] = sample
             }
             input = input[2 ..]
             c += 1
@@ -524,12 +525,12 @@ pri func resampler.reflect!(remaining: base.u64) {
         this.writable = true
     }
     i = 0
-    while (i < reflect) and (i < 361) {
-        from = ((this.end ~mod- 1) ~mod- i) & 2047
-        to = (this.end ~mod+ i) & 2047
+    while (i < reflect) and (i < 721) {
+        from = ((this.end ~mod- 1) ~mod- i) & 4095
+        to = (this.end ~mod+ i) & 4095
         c = 0
         while (c < 8) and (c < (this.channels as base.u64)) {
-            this.history[((to & 2047) * 8) + c] = this.history[((from & 2047) * 8) + c]
+            this.history[((to & 4095) * 8) + c] = this.history[((from & 4095) * 8) + c]
             c ~mod+= 1
         }
         i ~mod+= 1
@@ -576,7 +577,7 @@ pub func resampler.pull!(dst: slice base.u8) base.u64 {
         c = 0
         while (c < 8) and (c < this.channels) and (output.length() >= 2) {
             if this.passthrough {
-                value = this.history[((left & 2047) * 8) + (c as base.u64)] as base.u64
+                value = this.history[((left & 4095) * 8) + (c as base.u64)] as base.u64
             } else {
                 sum = 0x4000
                 i = 0
@@ -584,7 +585,7 @@ pub func resampler.pull!(dst: slice base.u8) base.u64 {
                         inv c < 8,
                         inv output.length() >= 2,
                 {
-                    at = ((left ~mod- mirror) ~mod+ (i as base.u64)) & 2047
+                    at = ((left ~mod- mirror) ~mod+ (i as base.u64)) & 4095
                     sum ~mod+= this.util.sign_extend_convert_u16_u64(a: this.history[(at * 8) + (c as base.u64)]) ~mod*
                             this.util.sign_extend_convert_u16_u64(a: AAC_RESAMPLE_BANK[(row ~mod+ i) & 131071])
                     i += 1

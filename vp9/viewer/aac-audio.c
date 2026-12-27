@@ -1,4 +1,7 @@
 #include "aac-audio.h"
+#ifdef WUFFS_VIEWER_TS
+#include "../../classic/transport-sound.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +82,9 @@ static wuffs_base__slice_u8 slice(const void* p, size_t n) {
 
 struct stream {
   FILE* file;
+#ifdef WUFFS_VIEWER_TS
+  struct transport_sound* reader;
+#endif
   const uint8_t* bytes;  // The whole stream, or NULL for file.
   uint64_t size;
   uint8_t* window;
@@ -106,7 +112,8 @@ struct stream {
   uint64_t pos;
 };
 
-static bool read_at(FILE* file, uint64_t offset, void* buffer, size_t size) {
+static bool read_at(struct stream* s, uint64_t offset, void* buffer, size_t size) {
+  FILE* file = s->file;
   return offset <= (uint64_t)INT64_MAX && !_fseeki64(file, (int64_t)offset, SEEK_SET) &&
          fread(buffer, 1, size, file) == size;
 }
@@ -127,7 +134,31 @@ static const uint8_t* bytes_from(struct stream* s, uint64_t pos, size_t want_byt
   if (pos < s->window_base || pos + want > s->window_base + s->window_length) {
     size_t n = rest < WINDOW ? (size_t)rest : WINDOW;
     s->window_length = 0;
-    if (!read_at(s->file, pos, s->window, n)) return NULL;
+#ifdef WUFFS_VIEWER_TS
+    if (s->reader) {
+      // Retain every unconsumed byte at a window boundary. The initial
+      // probe can rewind once after trying the first decoder configuration.
+      struct transport_sound* r = s->reader;
+      size_t retained = 0;
+      if (pos >= s->window_base && pos <= r->position &&
+          r->position - s->window_base <= WINDOW) {
+        retained = (size_t)(r->position - pos);
+        memmove(s->window, s->window + (pos - s->window_base), retained);
+      } else {
+        if (pos < r->position && !transport_sound_rewind(r)) return NULL;
+        uint64_t skip = pos - r->position;
+        if (skip > SIZE_MAX || transport_sound_take(r, NULL, (size_t)skip) != skip) return NULL;
+      }
+      if (n > 16384) n = 16384;
+      if (n > retained) {
+        size_t got = retained + transport_sound_take(r, s->window + retained, n - retained);
+        if (got < n) s->size = pos + got;
+        n = got;
+      }
+      if (!n) return NULL;
+    } else
+#endif
+    if (!read_at(s, pos, s->window, n)) return NULL;
     s->window_base = pos;
     s->window_length = n;
   }
@@ -201,6 +232,9 @@ enum transport { TRANSPORT_NONE, TRANSPORT_ADTS, TRANSPORT_LOAS, TRANSPORT_ADIF 
 // score above 25 (FFmpeg would try other formats for lower scores), and
 // ADIF by its magic (no FFmpeg demuxer reads it).
 static enum transport transport(struct stream* s) {
+#ifdef WUFFS_VIEWER_TS
+  if (s->reader) return TRANSPORT_ADTS;
+#endif
   size_t available;
   const uint8_t* p = bytes_at(s, 0, &available);
   uint32_t flags = wuffs_sniff__prefix(slice(p, available));
@@ -214,7 +248,7 @@ static enum transport transport(struct stream* s) {
   uint8_t* probe = NULL;
   if (!s->bytes) {
     probe = malloc(n ? n : 1);
-    if (!probe || !read_at(s->file, at, probe, n)) {
+    if (!probe || !read_at(s, at, probe, n)) {
       free(probe);
       return TRANSPORT_NONE;
     }
@@ -540,6 +574,23 @@ static enum audio_decode_result run_adif(struct stream* s,
                                          audio_emit_pcm emit, audio_continue keep_going,
                                          void* context, const char** detail);
 
+// A seek must keep the last access unit and its synthesis history. On
+// interleaved transports, counting all units first also reads the entire
+// video. Instead keep just enough ADTS units to prove the current one is
+// outside the protected tail. A non-counting header in this window only
+// causes extra synthesis. Each buffered packet keeps its own history key.
+enum { LOOKAHEAD = AAC_PCM_SEEK_WARMUP_UNITS + 2 };
+struct adts_buffer {
+  struct {
+    uint8_t bytes[MAX_FRAME];
+    size_t size;
+    uint64_t key;
+    bool counts;
+  } queue[LOOKAHEAD];
+  unsigned head, held, frames;
+  bool eof;
+};
+
 static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_ns,
                                           audio_emit_pcm emit, audio_continue keep_going,
                                           void* context, const char** detail) {
@@ -548,6 +599,7 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   struct track t;
   struct aac_pcm_decoder decoder = {0};
   struct aac_pcm_output out = {0};
+  struct adts_buffer* look = NULL;
   enum transport kind = transport(s);
   if (kind == TRANSPORT_ADIF) {
     return run_adif(s, emit, keep_going, context, detail);
@@ -586,12 +638,16 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
     skip_end = 0;  // SBR, PS, LTP and coupling require continuous synthesis.
   }
   if (skip_end <= AAC_PCM_SEEK_PREFIX_UNITS * frame) skip_end = 0;
-  // A seek never skips the stream's last frame, which carries the end
-  // (MP4 presents its last unit likewise), nor the warm-up frames before it,
-  // so it counts the frames first.
+  // LATM may update its configuration between units. Preserve the existing
+  // two-pass scan there. ADTS uses the bounded lookahead during preroll.
   uint64_t frames = 0, counted = 0;
   struct unit u;
-  if (skip_end) {
+  if (skip_end && !s->loas) {
+    if (!(look = calloc(1, sizeof *look))) {
+      *detail = aac_pcm_memory_detail;
+      goto done;
+    }
+  } else if (skip_end) {
     while (unit_next(s, &u)) {
       if (keep_going && !keep_going(context)) {
         result = AUDIO_DECODE_STOPPED;
@@ -604,18 +660,47 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   bool first = true, skipped = false;
   unsigned warmup = 0;
   uint64_t position = 0;
-  while (unit_next(s, &u)) {
+  for (;;) {
     if (keep_going && !keep_going(context)) {
       result = AUDIO_DECODE_STOPPED;
       goto done;
     }
-    bool counts = skip_end && unit_counts(s, &t, &u);
-    bool last = counts && counted + 1 == frames;
-    // The warm-up frames before the last are never skipped either, so that
-    // a seek near or past the end still decodes the last frame exactly.
-    bool near_end = counts && counted + 1 + AAC_PCM_SEEK_WARMUP_UNITS >= frames;
-    counted += counts;
-    decoder.key = s->pos;
+    bool last, near_end;
+    if (look && (look->held || position < skip_end || warmup)) {
+      while (look->held < LOOKAHEAD && !look->eof && (position < skip_end || warmup)) {
+        if (!unit_next(s, &u)) {
+          look->eof = true;
+          break;
+        }
+        unsigned slot = (look->head + look->held) % LOOKAHEAD;
+        if (u.size > sizeof look->queue[slot].bytes) {
+          *detail = "Oversized ADTS access unit.";
+          goto done;
+        }
+        memcpy(look->queue[slot].bytes, u.data, u.size);
+        look->queue[slot].size = u.size;
+        look->queue[slot].key = s->pos;
+        look->queue[slot].counts = unit_counts(s, &t, &u);
+        look->frames += look->queue[slot].counts;
+        ++look->held;
+      }
+      if (!look->held) break;
+      unsigned slot = look->head;
+      look->head = (slot + 1) % LOOKAHEAD;
+      --look->held;
+      look->frames -= look->queue[slot].counts;
+      last = look->eof && !look->frames && look->queue[slot].counts;
+      near_end = look->frames <= AAC_PCM_SEEK_WARMUP_UNITS;
+      decoder.key = look->queue[slot].key;
+      u = (struct unit){.data = look->queue[slot].bytes, .size = look->queue[slot].size};
+    } else {
+      if (!unit_next(s, &u)) break;
+      bool counts = !look && skip_end && unit_counts(s, &t, &u);
+      last = counts && counted + 1 == frames;
+      near_end = counts && counted + 1 + AAC_PCM_SEEK_WARMUP_UNITS >= frames;
+      counted += counts;
+      decoder.key = s->pos;
+    }
     decoder.scan = !first && !near_end && position + frame <= skip_end;
     status = unit_decode(s, &t, &decoder, &u);
     if (status.repr) {
@@ -669,6 +754,7 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   result = aac_pcm_finish(&out, emit, context, detail);
 
 done:
+  free(look);
   aac_pcm_output_close(&out);
   aac_pcm_close(&decoder);
   return result;
@@ -843,6 +929,60 @@ static bool scan(struct stream* s, audio_continue keep_going, void* context, int
 }
 
 // ---------------- Entry points
+
+#ifdef WUFFS_VIEWER_TS
+struct transport_audio {
+  audio_emit_pcm emit;
+  audio_continue live;
+  void* context;
+  int64_t origin;
+  bool overflow;
+};
+
+static bool transport_emit_pcm(void* opaque, const int16_t* pcm, size_t frames, unsigned layout,
+                               int64_t pts) {
+  struct transport_audio* a = opaque;
+  if (pts > INT64_MAX - a->origin) {
+    a->overflow = true;
+    return false;
+  }
+  return a->emit(a->context, pcm, frames, layout, a->origin + pts);
+}
+
+static bool transport_live(void* opaque) {
+  struct transport_audio* a = opaque;
+  return !a->live || a->live(a->context);
+}
+
+enum audio_decode_result aac_audio_transport(struct transport_sound* reader,
+    int64_t start, audio_emit_pcm emit, audio_continue live, void* context,
+    int64_t* first, int64_t* end, const char** detail) {
+  struct transport_audio a = {.emit = emit, .live = live, .context = context};
+  a.origin = reader->origin;
+  struct stream s;
+  enum audio_decode_result result = AUDIO_DECODE_ERROR;
+  *detail = NULL;
+  // Leave the standalone file identity unset. Different PIDs must never
+  // share an AAC decoder checkpoint simply because they use the same file.
+  if (stream_init(&s, NULL, NULL, 0) && (s.window = malloc(WINDOW))) {
+    s.reader = reader;
+    s.size = INT64_MAX;  // A short refill discovers the actual end.
+    if (emit) {
+      int64_t from = start > a.origin ? start - a.origin : INT64_MIN;
+      result = run_audio(&s, from, transport_emit_pcm, transport_live, &a, detail);
+    } else if (scan(&s, live, context, first, end) && *end <= INT64_MAX - a.origin) {
+      *first += a.origin;
+      *end += a.origin;
+      result = AUDIO_DECODE_COMPLETE;
+    }
+    if (a.overflow || reader->status == AUDIO_DECODE_ERROR) result = AUDIO_DECODE_ERROR;
+  }
+  if (live && !live(context)) result = AUDIO_DECODE_STOPPED;
+  if (result == AUDIO_DECODE_ERROR && !*detail) *detail = "Could not read the transport audio.";
+  stream_close(&s);
+  return result;
+}
+#endif
 
 static enum audio_decode_result play(FILE* file, const uint8_t* bytes, size_t size,
                                      int64_t start_ns, audio_emit_pcm emit,

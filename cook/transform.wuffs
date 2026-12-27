@@ -1,0 +1,145 @@
+// Fixed-point inverse modulated lapped transform. Operands
+// represent signed integers in two's complement. The spectrum
+// is normalized to at most 44 fractional places. The largest
+// centroid is less than 5, so a sum of 1024 coefficients with
+// a further factor sqrt(2) fits below 2^57.
+
+pri func decoder.shift(v: base.u64, n: base.u64) base.u64 {
+    var mask : base.u64
+    mask = 0 ~mod- (args.v >> 63)
+    return ((args.v ^ mask) >> (args.n & 63)) ^ mask
+}
+
+pri func decoder.nearest(v: base.u64, n: base.u64) base.u64 {
+    if args.n == 0 {
+        return args.v
+    }
+    return this.shift(v: args.v ~mod+ ((1 as base.u64) ~mod<< ((args.n ~mod- 1) & 63)), n: args.n)
+}
+
+// Multiply by a Q40 rotation component. Split both operands at
+// bit 20 so the high part and both cross products fit in 64 bits.
+pri func decoder.multiply(a: base.u64, b: base.u64) base.u64 {
+    var ah : base.u64
+    var al : base.u64
+    var bh : base.u64
+    var bl : base.u64
+    var cross : base.u64
+    ah = this.shift(v: args.a, n: 20)
+    al = args.a & 0xFFFFF
+    bh = this.shift(v: args.b, n: 20)
+    bl = args.b & 0xFFFFF
+    cross = ((ah ~mod* bl) ~mod+ (al ~mod* bh)) ~mod+ ((al ~mod* bl) >> 20)
+    return (ah ~mod* bh) ~mod+ this.nearest(v: cross, n: 20)
+}
+
+pri func decoder.cosine(t: base.u64) base.u64 {
+    var j : base.u64
+    j = args.t & 8191
+    if j > 4096 {
+        j = 8192 ~mod- j
+    }
+    if j == 2048 {
+        return 0
+    }
+    if j > 2048 {
+        return 0 ~mod- COS[(4096 ~mod- j) & 2047]
+    }
+    return COS[j & 2047]
+}
+
+// Type IV DCT, y[j] = sum_k x[k] cos(pi*(j+1/2)*(k+1/2)/N).
+// Pair x[2k] with x[N-1-2k]. For even output 2j, the angle
+// separates as 2*pi*j*k/(N/2) + pi*k/N + pi*(j+1/4)/N.
+// Thus two rotations and a positive-exponent FFT of half
+// length yield y[2j] and y[N-1-2j] in the real and imaginary
+// components. The caller reads the DCT in window order.
+pri func decoder.inverse!() {
+    var n : base.u64
+    var stride : base.u64
+    var i : base.u64
+    var j : base.u64
+    var x : base.u64
+    var t : base.u64
+    var step : base.u64
+    var size : base.u64
+    var half : base.u64
+    var k : base.u64
+    var c : base.u64
+    var s : base.u64
+    var a : base.u64
+    var b : base.u64
+    var u : base.u64
+    var v : base.u64
+    var mask : base.u64
+    n = this.length >> 1
+    stride = 16
+    stride = stride >> (this.size_class & 3)
+    while i < n {
+        t = i ~mod* stride
+        c = this.cosine(t: t)
+        s = this.cosine(t: 2048 ~mod- t)
+        a = this.values[(2 ~mod* i) & 1023]
+        b = this.values[((this.length ~mod- 1) ~mod- (2 ~mod* i)) & 1023]
+        this.real[i & 511] = this.multiply(a: a, b: c) ~mod+ this.multiply(a: b, b: s)
+        this.imag[i & 511] = this.multiply(a: a, b: s) ~mod- this.multiply(a: b, b: c)
+        i ~mod+= 1
+    }
+    i = 0
+    j = 0
+    while i < n {
+        if i < j {
+            x = this.real[i & 511]
+            this.real[i & 511] = this.real[j & 511]
+            this.real[j & 511] = x
+            x = this.imag[i & 511]
+            this.imag[i & 511] = this.imag[j & 511]
+            this.imag[j & 511] = x
+        }
+        mask = n >> 1
+        while (mask & j) <> 0 {
+            j ^= mask
+            mask = mask >> 1
+        }
+        j |= mask
+        i ~mod+= 1
+    }
+    size = 2
+    step = 4096
+    while size <= n {
+        half = size >> 1
+        k = 0
+        while k < half {
+            t = k ~mod* step
+            c = this.cosine(t: t)
+            s = this.cosine(t: 2048 ~mod- t)
+            i = k
+            while i < n {
+                j = i ~mod+ half
+                a = this.real[j & 511]
+                b = this.imag[j & 511]
+                u = this.multiply(a: a, b: c) ~mod- this.multiply(a: b, b: s)
+                v = this.multiply(a: a, b: s) ~mod+ this.multiply(a: b, b: c)
+                this.real[j & 511] = this.real[i & 511] ~mod- u
+                this.imag[j & 511] = this.imag[i & 511] ~mod- v
+                this.real[i & 511] ~mod+= u
+                this.imag[i & 511] ~mod+= v
+                i ~mod+= size
+            }
+            k ~mod+= 1
+        }
+        step = step >> 1
+        size ~mod*= 2
+    }
+    i = 0
+    while i < n {
+        t = (i ~mod* stride) ~mod+ (stride >> 2)
+        c = this.cosine(t: t)
+        s = this.cosine(t: 2048 ~mod- t)
+        a = this.real[i & 511]
+        b = this.imag[i & 511]
+        this.values[(2 ~mod* i) & 1023] = this.multiply(a: a, b: c) ~mod- this.multiply(a: b, b: s)
+        this.values[((this.length ~mod- 1) ~mod- (2 ~mod* i)) & 1023] = this.multiply(a: a, b: s) ~mod+ this.multiply(a: b, b: c)
+        i ~mod+= 1
+    }
+}

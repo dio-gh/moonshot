@@ -5,6 +5,16 @@
 #include "player-stage.h"
 #include "chapter-play.h"
 #include "media-prefix.h"
+#ifdef WUFFS_VIEWER_TS
+#include "../../classic/transport.h"
+#endif
+#ifdef WUFFS_VIEWER_FLV
+#include "../../classic/flv.h"
+#endif
+#ifdef WUFFS_VIEWER_CLASSIC
+#include "../../classic/play.h"
+#include "../../avi/avi.h"
+#endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
 #include "mp4-audio.h"
 #include "../../mp4/mp4_index.h"
@@ -23,7 +33,33 @@
 #include <windows.h>
 
 // AVC and HEVC share a NAL transport. The selected track chooses the decoder.
-enum codec { CODEC_VP9, CODEC_AV1, CODEC_NAL };
+enum codec { CODEC_VP9, CODEC_AV1, CODEC_NAL, CODEC_CLASSIC };
+
+#ifdef WUFFS_VIEWER_CLASSIC
+static classic_extract_fn* classic_source(FILE* file) {
+  if (avi_source(file)) return classic_avi_extract;
+  if (mp4_video_source(file)) return classic_iso_extract;
+#ifdef WUFFS_VIEWER_FLV
+  if (classic_flv_source(file)) return classic_flv_extract;
+#endif
+#ifdef WUFFS_VIEWER_BINK
+  if (classic_bink_source(file)) return classic_bink_extract;
+#endif
+#ifdef WUFFS_VIEWER_REAL
+  if (classic_real_source(file)) return classic_real_extract;
+#endif
+#ifdef WUFFS_VIEWER_ASF
+  if (classic_asf_source(file)) return classic_asf_extract;
+#endif
+#ifdef WUFFS_VIEWER_PS
+  if (classic_program_source(file)) return classic_program_extract;
+#ifdef WUFFS_VIEWER_TS
+  if (classic_transport_mpeg_source(file)) return classic_program_extract;
+#endif
+#endif
+  return classic_mkv_extract;
+}
+#endif
 
 // Decoder pictures hidden after the leading ones: an ascending list.
 struct hidden_set {
@@ -61,6 +97,9 @@ struct video_index {
   struct video_index* raw;
   struct vp9_play_index* vp9;
   struct av1_play_index* av1;
+#ifdef WUFFS_VIEWER_CLASSIC
+  struct classic_index* classic;
+#endif
 #ifdef WUFFS_VIEWER_AVC
   struct avc_play_index* avc;
 #endif
@@ -96,6 +135,12 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
       mp4_track_info track;
       if (!mp4_index_track(mp4, i, &track) || track.handler != MP4_TAG('v','i','d','e')) continue;
       video = true;
+#ifdef WUFFS_VIEWER_CLASSIC
+      if (classic_iso_codec(&track)) {
+        *codec = CODEC_CLASSIC;
+        decodable = true;
+      }
+#endif
 #ifdef WUFFS_VIEWER_AVC
       if (avc_play_supported_mp4(track.codec)) {
         *codec = CODEC_NAL;
@@ -127,8 +172,44 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
     return VP9_VIDEO_NO_TRACK;
   }
 #endif
+#ifdef WUFFS_VIEWER_CLASSIC
+#ifdef WUFFS_VIEWER_FLV
+  if (classic_flv_source(source)) {
 #ifdef WUFFS_VIEWER_AVC
-  if (avc_play_program_source(source)) {
+    *codec = classic_flv_avc(source) ? CODEC_NAL : CODEC_CLASSIC;
+#else
+    *codec = CODEC_CLASSIC;
+#endif
+    return VP9_VIDEO_COMPLETE;
+  }
+#endif
+  if (avi_source(source)
+#ifdef WUFFS_VIEWER_BINK
+      || classic_bink_source(source)
+#endif
+#ifdef WUFFS_VIEWER_REAL
+      || classic_real_source(source)
+#endif
+#ifdef WUFFS_VIEWER_ASF
+      || classic_asf_source(source)
+#endif
+#ifdef WUFFS_VIEWER_PS
+      || classic_program_source(source)
+#ifdef WUFFS_VIEWER_TS
+      || classic_transport_mpeg_source(source)
+#endif
+#endif
+  ) {
+    *codec = CODEC_CLASSIC;
+    return VP9_VIDEO_COMPLETE;
+  }
+#endif
+#ifdef WUFFS_VIEWER_AVC
+  if (avc_play_program_source(source)
+#ifdef WUFFS_VIEWER_TS
+      || classic_transport_source(source)
+#endif
+  ) {
     *codec = CODEC_NAL;
     return VP9_VIDEO_COMPLETE;
   }
@@ -138,6 +219,9 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
   if (result == VP9_VIDEO_COMPLETE) {
     if (choice.codec == VIEWER_VIDEO_AVC || choice.codec == VIEWER_VIDEO_HEVC) *codec = CODEC_NAL;
     if (choice.codec == VIEWER_VIDEO_AV1) *codec = CODEC_AV1;
+#ifdef WUFFS_VIEWER_CLASSIC
+    if (choice.codec == VIEWER_VIDEO_CLASSIC) *codec = CODEC_CLASSIC;
+#endif
     return result;
   }
   if (result == VP9_VIDEO_ERROR) {
@@ -149,8 +233,13 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
       return VP9_VIDEO_COMPLETE;
     }
   }
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (result == VP9_VIDEO_NO_TRACK) *detail = "No enabled video track.";
+  if (result == VP9_VIDEO_UNSUPPORTED) *detail = "Unsupported video codec. Supported audio tracks can still play.";
+#else
   if (result == VP9_VIDEO_NO_TRACK) *detail = "No enabled VP9, AV1, H.264 or HEVC track.";
   if (result == VP9_VIDEO_UNSUPPORTED) *detail = "Unsupported video codec. Moonshot plays VP9, AV1, H.264 and HEVC video.";
+#endif
 #else
   bool av1 = false;
   enum vp9_video_result result = viewer_detect_codec(source, &av1, live, context);
@@ -163,6 +252,9 @@ static enum vp9_video_result detect(FILE* source, enum codec* codec, int64_t* st
 }
 
 static enum codec index_codec(const struct video_index* index) {
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (index->classic) return CODEC_CLASSIC;
+#endif
 #ifdef WUFFS_VIEWER_AVC
   if (index->avc) return CODEC_NAL;
 #endif
@@ -177,6 +269,9 @@ void video_index_release(struct video_index* index) {
   if (index && !InterlockedDecrement(&index->references)) {
     vp9_play_index_release(index->vp9);
     av1_play_index_release(index->av1);
+#ifdef WUFFS_VIEWER_CLASSIC
+    classic_index_release(index->classic);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     avc_play_index_release(index->avc);
 #endif
@@ -202,6 +297,9 @@ bool video_index_nal_preview(const struct video_index* index) {
 bool video_index_fast_preview(const struct video_index* index) {
   if (!index) return false;
   if (index->raw) index = index->raw;
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (index->classic) return true;
+#endif
 #ifdef WUFFS_VIEWER_AVC
   if (index->avc) return avc_play_index_is_h264(index->avc);
 #endif
@@ -212,6 +310,9 @@ bool video_index_describe(const struct video_index* index, char* text, size_t ca
   if (!index || !text || !capacity) return false;
   if (index->raw) index = index->raw;
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_describe(index->classic, text, capacity);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_describe(index->avc, text, capacity);
 #endif
@@ -277,8 +378,10 @@ enum vp9_video_result video_build_index(FILE* source, struct video_index** out,
   return video_build_bounded_index(source, out, UINT32_MAX, live, context, detail);
 }
 
-enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index** out,
-    uint32_t limit, vp9_play_continue live, void* context, const char** detail) {
+static enum vp9_video_result build_index(FILE* source, struct video_index** out,
+    uint32_t limit, vp9_play_continue live, void* context, const char** detail,
+    struct video_seek_table* progress) {
+  (void)progress;
   MOONSHOT_STAGE(80, limit, 0, 0, 0, 0);
   *out = NULL;
   if (!limit) {
@@ -300,6 +403,13 @@ enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index
   index->references = 1;
   index->discards = discards;
   switch (codec) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC:
+      result = classic_index_observe(source, classic_source(source), &index->classic,
+                                     limit, live, context, detail,
+                                     progress ? video_seek_progress : NULL, progress);
+      break;
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL:
       result = avc_play_build_bounded_index(source, &index->avc, limit, live, context, detail);
@@ -330,6 +440,11 @@ enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index
   return result;
 }
 
+enum vp9_video_result video_build_bounded_index(FILE* source, struct video_index** out,
+    uint32_t limit, vp9_play_continue live, void* context, const char** detail) {
+  return build_index(source, out, limit, live, context, detail, NULL);
+}
+
 enum vp9_video_result video_scan_video(FILE* source, struct vp9_video_timing* timing,
     vp9_play_continue live, void* context, const char** detail) {
   enum codec codec;
@@ -338,7 +453,7 @@ enum vp9_video_result video_scan_video(FILE* source, struct vp9_video_timing* ti
   enum vp9_video_result result = detect(source, &codec, &start, &discards, live, context, detail);
   if (result != VP9_VIDEO_COMPLETE) return result;
   free(discards.frames);
-  if (start != INT64_MIN || discards.count) {
+  if (start != INT64_MIN || discards.count || codec == CODEC_CLASSIC) {
     // Only an index tells which decoded pictures the edit hides.
     struct video_index* index = NULL;
     result = video_build_index(source, &index, live, context, detail);
@@ -366,6 +481,9 @@ enum vp9_video_result video_count_video(FILE* source, uint64_t* count,
 static bool decoder_timing(const struct video_index* index, struct vp9_video_timing* timing) {
   if (!index) return false;
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_timing(index->classic, timing);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_timing(index->avc, timing);
 #endif
@@ -378,6 +496,9 @@ static bool decoder_frame_interval(const struct video_index* index, uint64_t fra
     int64_t* pts, int64_t* end) {
   if (!index) return false;
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_frame_interval(index->classic, frame, pts, end);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_frame_interval(index->avc, frame, pts, end);
 #endif
@@ -390,6 +511,9 @@ static bool decoder_adjacent_keyframe(const struct video_index* index,
     uint64_t current_frame, bool next, uint64_t* frame) {
   if (!index) return false;
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_adjacent_keyframe(index->classic, current_frame, next, frame);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_adjacent_keyframe(index->avc, current_frame, next, frame);
 #endif
@@ -401,6 +525,9 @@ static bool decoder_adjacent_keyframe(const struct video_index* index,
 static bool decoder_frame_at_time(const struct video_index* index, int64_t pts, uint64_t* frame) {
   if (!index) return false;
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_frame_at_time(index->classic, pts, frame);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_frame_at_time(index->avc, pts, frame);
 #endif
@@ -521,12 +648,18 @@ void video_reverse_cache_clear(video_reverse_cache* cache) {
   cache->chapter_source = 0;
   vp9_reverse_cache_clear(&cache->vp9);
   av1_reverse_cache_clear(&cache->av1);
+#ifdef WUFFS_VIEWER_CLASSIC
+  classic_reverse_clear(&cache->classic);
+#endif
 #ifdef WUFFS_VIEWER_AVC
   avc_reverse_cache_clear(&cache->avc);
 #endif
 }
 
 bool video_reverse_cache_active(const video_reverse_cache* cache) {
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (cache && cache->classic) return true;
+#endif
 #ifdef WUFFS_VIEWER_AVC
   if (cache && cache->avc) return true;
 #endif
@@ -573,6 +706,14 @@ static enum vp9_video_result indexed_forward(FILE* source, unsigned threads, enu
   enum vp9_video_result result;
   MOONSHOT_STAGE(84, first, threads, index != NULL, cache != NULL, codec);
   switch (codec) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC:
+      if (cache) classic_reverse_clear(&cache->classic);
+      result = (mode == FORWARD_PLAY ? classic_play_forward : classic_play)(
+          source, threads, index ? NULL : classic_source(source),
+          index ? index->classic : NULL, first, display, live, context, detail);
+      break;
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL:
       if (mode == FORWARD_SAMPLE && index)
@@ -630,6 +771,11 @@ enum vp9_video_result video_webm_seek_for_reverse(FILE* source, unsigned threads
   first = decoder_frame(index, first);
   present_through(&p, &display, &live, &context);
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC:
+      return classic_prime_reverse(source, threads, index->classic, first, &cache->classic,
+          display, live, context, detail);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL:
       return avc_play_seek_for_reverse(source, threads, index->avc, first, &cache->avc,
@@ -659,6 +805,11 @@ enum vp9_video_result video_webm_reverse_cached(FILE* source, unsigned threads,
   first = decoder_frame(index, first);
   present_through(&p, &display, &live, &context);
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC:
+      return classic_play_reverse(source, threads, index->classic, first, loop, &cache->classic,
+          display, live, context, detail);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL:
       return avc_play_reverse_cached(source, threads, index->avc, first, loop, &cache->avc,
@@ -692,7 +843,7 @@ struct video_seek_table {
   uint64_t scale;
   SRWLOCK lock;
   CONDITION_VARIABLE ready;
-  // During AAC counting the caller lends the count handle exclusively
+  // During interleaved counting the caller lends the count handle exclusively
   // to this walk. Its owner may take lock to publish, never the reverse.
   SRWLOCK writer;
   FILE* walk_source;
@@ -720,8 +871,10 @@ struct video_seek_table {
 #ifdef WUFFS_VIEWER_AVC
   struct avc_cue_table* avc;
 #endif
-  // VP9 and AV1: the track's Cues by time.
+  // Packet video tracks' Cues by time.
   bool av1;
+  bool classic;
+  bool transport;
   struct viewer_cue* cues;
   size_t cue_count, cue_capacity;
   uint64_t track;
@@ -830,22 +983,34 @@ static int compare_cue(const void* a, const void* b) {
   return (x->cluster > y->cluster) - (x->cluster < y->cluster);
 }
 
-// The VP9 or AV1 track's Cues, read by the Matroska scanner (its SeekHead
+// The selected track's Cues, read by the Matroska scanner (its SeekHead
 // and Cues support), and the Duration.
-static struct video_seek_table* vp9_seek_table(FILE* source, bool av1, vp9_play_continue live,
-                                               void* context) {
+static struct video_seek_table* packet_seek_table(FILE* source, enum codec codec,
+                                                  vp9_play_continue live, void* context) {
   struct video_seek_table* t = calloc(1, sizeof(*t));
   if (!t) return NULL;
   t->references = 1;
   t->end_pts = INT64_MIN;
   double duration = -1;
   uint64_t scale = 1000000;
-  t->av1 = av1;
-  bool okay = av1 ? av1_play_seek_probe(source, &t->track, &t->first_pts, live, context)
-                  : vp9_play_seek_probe(source, &t->track, &t->first_pts, live, context);
+  t->av1 = codec == CODEC_AV1;
+  bool okay;
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (codec == CODEC_CLASSIC) {
+    struct viewer_video_choice choice;
+    t->classic = true;
+    okay = viewer_detect_video(source, &choice, live, context) == VP9_VIDEO_COMPLETE &&
+           choice.codec == VIEWER_VIDEO_CLASSIC && choice.track &&
+           classic_seek_probe(source, choice.track, &t->first_pts, NULL, live, context);
+    if (okay) t->track = choice.track;
+  } else
+#endif
+  okay = t->av1 ? av1_play_seek_probe(source, &t->track, &t->first_pts, live, context)
+                : vp9_play_seek_probe(source, &t->track, &t->first_pts, live, context);
   size_t budget = VIEWER_SEEK_PROBE_BYTES;
   struct matroska_scan_options options = {.chunk_size = 64 * 1024, .metadata_only = true,
       .on_cue = add_cue, .any_track_cues = true, .map_all = true, .map_disabled = true,
+      .allow_header_stripping = t->classic, .allow_zlib = t->classic,
       .read_budget = &budget, .read_live = live, .read_context = context,
       .map_vorbis = true,  // Also accepts the webm DocType.
       .info_duration = &duration, .timestamp_scale = &scale};
@@ -871,9 +1036,45 @@ static struct video_seek_table* vp9_seek_table(FILE* source, bool av1, vp9_play_
 
 struct video_seek_table* video_seek_begin(FILE* source, vp9_play_continue live, void* context) {
 #ifdef WUFFS_VIEWER_AVC
-  // Only Matroska has a provisional seek table. In particular do not open
-  // an MP4 index and enumerate its discard samples just to reject it here.
-  if (!source || (live && !live(context)) || !matroska_file(source)) return NULL;
+  if (!source || (live && !live(context))) return NULL;
+#if defined(WUFFS_VIEWER_TS) || defined(WUFFS_VIEWER_CLASSIC)
+  bool transport = false, movie = false;
+#ifdef WUFFS_VIEWER_TS
+  transport = classic_transport_source(source);
+#ifdef WUFFS_VIEWER_PS
+  if (transport && classic_transport_mpeg_source(source)) return NULL;
+#endif
+#endif
+#ifdef WUFFS_VIEWER_CLASSIC
+  movie = !transport && mp4_video_source(source);
+#endif
+  if (transport || movie) {
+    struct video_seek_table* t = calloc(1, sizeof(*t));
+    if (!t || !file_stamp(source, &t->stamp)) {
+      free(t);
+      return NULL;
+    }
+    InitializeSRWLock(&t->lock);
+    InitializeSRWLock(&t->writer);
+    InitializeConditionVariable(&t->ready);
+    t->references = 1;
+    t->strict = true;
+    t->classic = movie;
+    t->transport = transport;
+    t->end_pts = INT64_MIN;
+#ifdef WUFFS_VIEWER_CLASSIC
+    if (movie) {
+      bool okay = classic_seek_probe(source, 0, &t->first_pts, &t->end_pts, live, context);
+      if (_fseeki64(source, 0, SEEK_SET) || !okay) {
+        free(t);
+        return NULL;
+      }
+    }
+#endif
+    return t;
+  }
+#endif
+  if (!matroska_file(source)) return NULL;
   MOONSHOT_STAGE(86, 0, 0, 0, 0, 0);
   enum codec codec;
   int64_t start;
@@ -885,8 +1086,8 @@ struct video_seek_table* video_seek_begin(FILE* source, vp9_play_continue live, 
   free(discards.frames);
   _fseeki64(source, 0, SEEK_SET);
   if (start != INT64_MIN || discards.count) return NULL;
-  if (codec == CODEC_VP9 || codec == CODEC_AV1) {
-    return vp9_seek_table(source, codec == CODEC_AV1, live, context);
+  if (codec == CODEC_VP9 || codec == CODEC_AV1 || codec == CODEC_CLASSIC) {
+    return packet_seek_table(source, codec, live, context);
   }
   // Edit lists, which hide pictures, are MP4 alone.
   struct avc_cue_table* avc = NULL;
@@ -972,10 +1173,10 @@ static void verified_prefix(void* opaque, const struct matroska_cluster_map* map
   MOONSHOT_STAGE(96, n, snapshot->entries[n - 1].time_ns, t->walk != NULL, extra, 0);
 }
 
-bool video_seek_interleave(FILE* source, struct video_seek_table* t,
-                           vp9_play_continue live, void* context) {
-#ifdef WUFFS_VIEWER_AVC
-  if (t && t->avc && !t->hevc && t->nominal_clock && same_file(source, &t->stamp)) {
+#if defined(WUFFS_VIEWER_AVC) || defined(WUFFS_VIEWER_CLASSIC)
+static bool start_directory(FILE* source, struct video_seek_table* t,
+                            vp9_play_continue live, void* context) {
+  if (t->nominal_clock && same_file(source, &t->stamp)) {
     AcquireSRWLockExclusive(&t->writer);
     bool started = false;
     if (!t->walk && t->warming) {
@@ -993,10 +1194,37 @@ bool video_seek_interleave(FILE* source, struct video_seek_table* t,
       return true;
     }
   }
+  return false;
+}
+#endif
+
+bool video_seek_interleave(FILE* source, struct video_seek_table* t,
+                           vp9_play_continue live, void* context) {
+#ifdef WUFFS_VIEWER_AVC
+  if (t && t->avc && !t->hevc) return start_directory(source, t, live, context);
 #endif
   (void)source, (void)t, (void)live, (void)context;
   return false;
 }
+
+#ifdef WUFFS_VIEWER_CLASSIC
+bool video_seek_classic_interleave(FILE* source, struct video_seek_table* t,
+                                   vp9_play_continue live, void* context) {
+  return t && t->classic && t->track && t->stamp.file && start_directory(source, t, live, context);
+}
+
+struct video_index* video_seek_classic_index(FILE* alternate, struct video_seek_table* t,
+                                            vp9_play_continue live, void* context) {
+  if (!alternate || !t || !t->classic || !t->track || !t->nominal_clock ||
+      !t->stamp.file || !same_file(alternate, &t->stamp))
+    return NULL;
+  const char* detail = NULL;
+  struct video_index* index = NULL;
+  if (build_index(alternate, &index, UINT32_MAX, live, context, &detail, t) != VP9_VIDEO_COMPLETE)
+    return NULL;
+  return index;
+}
+#endif
 
 struct matroska_observer* video_seek_survey(FILE* source, const struct video_seek_table* t,
                                             vp9_play_continue live, void* context) {
@@ -1029,7 +1257,7 @@ struct video_index* video_seek_survey_finish(struct matroska_observer* observer)
 
 void video_seek_progress(void* table, uint64_t through) {
   struct video_seek_table* t = table;
-  // This is a hint, never a barrier on the AAC reader. The next
+  // This is a hint, never a barrier on the sequential reader. The next
   // watermark or finish covers any missed work.
   if (!t) return;
   if (through <= t->stamp.size) InterlockedExchange64(&t->count_watermark, (LONG64)through);
@@ -1164,7 +1392,8 @@ void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, i
 #ifdef WUFFS_VIEWER_AVC
   if (table && table->avc) avc_cue_table_span(table->avc, first_pts, end_pts);
 #endif
-  if (table && table->track) *first_pts = table->first_pts, *end_pts = table->end_pts;
+  if (table && (table->track || table->classic))
+    *first_pts = table->first_pts, *end_pts = table->end_pts;
 }
 
 bool video_index_restart_held(const struct video_index* index, FILE* source, int64_t time_ns,
@@ -1194,6 +1423,9 @@ bool video_index_restart_offset(const struct video_index* index, int64_t time_ns
     index = index->raw;
   }
   switch (index_codec(index)) {
+#ifdef WUFFS_VIEWER_CLASSIC
+    case CODEC_CLASSIC: return classic_index_restart_offset(index->classic, time_ns, offset);
+#endif
 #ifdef WUFFS_VIEWER_AVC
     case CODEC_NAL: return avc_play_index_restart_offset(index->avc, time_ns, offset);
 #endif
@@ -1390,6 +1622,8 @@ static const struct matroska_cluster_map* wait_for_clusters(FILE* source,
   // needs neither the rest of the map nor any offsets claimed by Cues.
   AcquireSRWLockShared(&table->lock);
   bool early = table->warming && table->track && time_ns <= table->first_pts;
+  if (table->warming && table->classic && table->first_pts <= INT64_MAX - 2000000000 &&
+      time_ns <= table->first_pts + 2000000000) early = true;
 #ifdef WUFFS_VIEWER_AVC
   if (table->warming && table->avc) early = avc_cue_table_opening(table->avc, time_ns);
 #endif
@@ -1528,6 +1762,9 @@ static bool try_local_seek(struct local_seek* s, unsigned threads, uint64_t base
       s->target <= 0 || !local_continue(s)) return false;
   AcquireSRWLockShared(&t->lock);
   bool attempt = t->warming && !t->reversed_time && !prefix_covers(t, s->target);
+  // A classic preview scout may try just its own Cue, and only after
+  // the directory proves that this is a top-level Cluster boundary.
+  if (t->classic) attempt = !s->serial && !t->warming && t->latest && !t->latest->unordered;
   ReleaseSRWLockShared(&t->lock);
   if (!attempt || !same_file(s->file, &t->stamp)) return false;
   if (t->avc) {
@@ -1535,12 +1772,18 @@ static bool try_local_seek(struct local_seek* s, unsigned threads, uint64_t base
         !avc_cue_local_windows(t->avc, s->target, t->stamp.size, s->starts,
                                SEEK_WINDOWS, &s->count)) return false;
   } else if (!t->track || s->target <= t->first_pts || !local_video_cue(s)) return false;
+  if (t->classic && s->starts[0].time_ns != s->target) return false;
   if (!s->count || !supported_local_window(s)) return false;
   MOONSHOT_STAGE(108, s->target, threads, base, s->count, s->starts[s->count - 1].cluster);
   const char* error = NULL;
   if (t->avc) {
     *result = avc_play_seek_local(s->file, threads, t->avc, s->starts, s->count, 0,
         s->target, base, info, local_planned, local_display, local_continue, s, &error);
+#ifdef WUFFS_VIEWER_CLASSIC
+  } else if (t->classic) {
+    *result = classic_seek_time(s->file, threads, t->track, s->starts, 1, s->target, base,
+                                info, NULL, local_display, local_continue, s, &error);
+#endif
   } else if (t->av1) {
     if (av1_play_validate_cue(s->file, t->track, s->starts, local_continue, s))
       *result = av1_play_seek_time(s->file, threads, s->starts, 1, s->target, base,
@@ -1626,6 +1869,20 @@ enum vp9_video_result video_seek_time_notify(FILE* source, unsigned threads,
   bool opening = false;
   MOONSHOT_STAGE(90, time_ns, threads, number_base, 0, 0);
 #ifdef WUFFS_VIEWER_AVC
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (table && table->classic && !table->track) {
+    if (!same_file(source, &table->stamp)) return VP9_VIDEO_ERROR;
+    return classic_seek_time(source, threads, 0, NULL, 0, time_ns, number_base,
+                             info, planned, display, live, context, detail);
+  }
+#endif
+#ifdef WUFFS_VIEWER_TS
+  if (table && table->transport) {
+    if (!same_file(source, &table->stamp)) return VP9_VIDEO_ERROR;
+    return avc_play_transport_seek(source, threads, time_ns, number_base, info, planned,
+                                   display, live, context, detail);
+  }
+#endif
   if (table && number_base == (UINT64_C(1) << 48)) {
     struct local_seek s = {.file = source, .table = table, .target = time_ns,
         .planned = planned, .display = display, .live = live, .context = context};
@@ -1672,6 +1929,19 @@ enum vp9_video_result video_seek_time_notify(FILE* source, unsigned threads,
   const struct viewer_cue* starts = windows + SEEK_WINDOWS - count;
   MOONSHOT_STAGE(92, time_ns, count, through, count ? starts[0].cluster : 0,
                  count ? starts[count - 1].cluster : 0);
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (table->classic) {
+    // Overlapping Cluster clocks cannot establish a local restart.
+    // The full index remains authoritative outside the bounded origin.
+    struct viewer_cue origin = {INT64_MIN, 0};
+    if (map && map->unordered) {
+      starts = &origin;
+      count = 1;
+    }
+    return classic_seek_time(source, threads, table->track, starts, count, time_ns,
+                             number_base, info, planned, display, live, context, detail);
+  }
+#endif
   if (table->av1) {
     return av1_play_seek_time(source, threads, starts, count, time_ns,
                               number_base, info, display, live, context, detail);

@@ -1,0 +1,439 @@
+// Discontinuous transmission (TS 26.092 section 6, TS 26.093).
+// Old and new spectral vectors delimit a ramp between descriptors.
+// Only active speech contributes to the sliding analysis window.
+pri func decoder.init_noise!() {
+    var i : base.u64
+    var j : base.u64
+    this.silent = true
+    this.muted = false
+    this.have_sid = false
+    this.noise_pos = 0
+    this.noise_seed = 0x70816958
+    this.noise_gain = 3500
+    this.noise_prev = 3500
+    this.noise_mean = 0
+    this.noise_adjust = 0
+    this.noise_inv = 8192
+    this.since_sid = 0
+    this.elapsed = 31
+    this.hangover = 7
+    while i < 10 {
+        this.avg_lsf[i & 15] = INITIAL[i & 15] >> 48
+        this.noise_new[i & 15] = this.extend(v: INITIAL[i & 15] >> 32)
+        this.noise_old[i & 15] = this.noise_new[i & 15]
+        j = i
+        while j < 128 {
+            this.noise_lsf[j & 127] = this.avg_lsf[i & 15]
+            this.noise_delta[j & 127] = 0
+            j ~mod+= 16
+        }
+        this.noise_energy[i & 7] = 3500
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.remember!(energy: base.u64) {
+    var i : base.u64
+    this.silent = false
+    this.muted = false
+    this.elapsed ~mod+= 1
+    this.hangover = 7
+    this.since_sid = 0
+    this.noise_pos = (this.noise_pos ~mod+ 1) & 7
+    this.noise_energy[this.noise_pos & 7] = args.energy
+    while i < 10 {
+        this.noise_lsf[((this.noise_pos ~mod* 16) ~mod+ i) & 127] = this.lsf[i & 15]
+        i ~mod+= 1
+    }
+}
+
+// Seven most recent frames, counting the last twice. Keep
+// deviations in cyclic order for the random perturbation.
+pri func decoder.analyse!() {
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var sum : base.u64
+    var mean : base.u64
+    var scale : base.u64
+    var d : base.u64
+    var a : base.u64
+    this.noise_gain = 0 ~mod- this.noise_adjust
+    while i < 8 {
+        if i == ((this.noise_pos ~mod+ 1) & 7) {
+            this.noise_energy[i & 7] = this.noise_energy[this.noise_pos & 7]
+        }
+        this.noise_gain ~mod+= this.shift(v: this.noise_energy[i & 7], n: 3)
+        i ~mod+= 1
+    }
+    i = 0
+    while i < 10 {
+        k = (this.noise_pos ~mod* 16) ~mod+ i
+        this.noise_lsf[(k ~mod+ 16) & 127] = this.noise_lsf[k & 127]
+        j = i
+        sum = 0
+        while j < 128 {
+            sum ~mod+= this.noise_lsf[j & 127]
+            j ~mod+= 16
+        }
+        mean = sum >> 3
+        this.noise_new[i & 15] = this.cosine(v: mean.min(no_more_than: 16383))
+        scale = 20000
+        if i == 5 {
+            scale = 18000
+        } else if i > 5 {
+            scale = (16384 as base.u64) >> ((i ~mod- 6) & 63)
+        }
+        if i >= 8 {
+            scale = 0
+        }
+        j = i
+        while j < 128 {
+            d = this.mul15(a: scale, b: this.noise_lsf[j & 127] ~mod- mean)
+            a = d
+            if (d >> 63) <> 0 {
+                a = 0 ~mod- d
+            }
+            if a > 655 {
+                a = 655 ~mod+ ((a ~mod- 655) >> 2)
+            }
+            a = a.min(no_more_than: 1310)
+            if (d >> 63) <> 0 {
+                a = 0 ~mod- a
+            }
+            this.noise_delta[j & 127] = a
+            j ~mod+= 16
+        }
+        i ~mod+= 1
+    }
+}
+
+pri func decoder.snapshot!() {
+    var i : base.u64
+    this.noise_prev = this.noise_gain
+    while i < 10 {
+        this.noise_old[i & 15] = this.noise_new[i & 15]
+        i ~mod+= 1
+    }
+}
+
+// SID_UPDATE uses the speech split VQ with its own predictor index.
+pri func decoder.descriptor!() {
+    var i : base.u64
+    var k : base.u64
+    var v : base.u64
+    var r : base.u64
+    var minimum : base.u64
+    minimum = 205
+    while i < 10 {
+        k = (this.get(i: 0, n: 3) ~mod* 10) ~mod+ i
+        v = this.extend(v: SID_BASE[(k >> 2) & 31] >> (((k & 3) ~mod* 16) & 63))
+        if i < 3 {
+            r = RESIDUAL_1[this.get(i: 3, n: 8) & 255] >> ((i ~mod* 16) & 63)
+        } else if i < 6 {
+            r = RESIDUAL_2[this.get(i: 11, n: 9) & 511] >> (((i ~mod- 3) ~mod* 16) & 63)
+        } else {
+            r = RESIDUAL_3[this.get(i: 20, n: 9) & 511] >> (((i ~mod- 6) ~mod* 16) & 63)
+        }
+        v ~mod+= this.extend(v: r)
+        if ((v >> 63) <> 0) or (v < minimum) {
+            v = minimum
+        }
+        minimum = v ~mod+ 205
+        this.noise_new[i & 15] = this.cosine(v: v.min(no_more_than: 16383))
+        i ~mod+= 1
+    }
+    v = this.get(i: 29, n: 6)
+    this.noise_gain = (v ~mod* 512) ~mod- 5120
+    if v == 0 {
+        this.noise_gain = 0xFFFFFFFFFFFF8000
+    }
+    if (not this.have_sid) or (not this.silent) {
+        this.snapshot!()
+    }
+}
+
+// A frame with no transmitted SID still advances the ramp. Prolonged
+// absence of updates after entering DTX starts a gradual fade.
+pri func decoder.update!(kind: base.u64) {
+    var i : base.u64
+    var adjust : base.u64
+    var value : base.u64
+    var backward : base.bool
+    if this.mode <> 7 {
+        adjust = (this.mode ~mod* 146) ~mod- 1024
+        if this.mode == 0 {
+            adjust = adjust ~mod+ 1
+        }
+    }
+    this.since_sid ~mod+= 1
+    if args.kind == 2 {
+        this.muted = false
+        if not this.have_sid {
+            this.elapsed = 0
+        }
+    } else if this.since_sid > 50 {
+        this.muted = true
+    }
+    this.elapsed ~mod+= 1
+    if this.elapsed > 30 {
+        this.hangover = 0
+        this.elapsed = 0
+        backward = args.kind <> 0
+    } else if this.hangover == 0 {
+        this.elapsed = 0
+    } else {
+        this.hangover ~mod-= 1
+    }
+    if backward {
+        this.noise_adjust = adjust
+        this.analyse!()
+    }
+    if args.kind <> 0 {
+        this.snapshot!()
+        if args.kind == 2 {
+            this.noise_inv = this.div(a: 1024, b: this.clip16(v: this.since_sid ~mod* 1024))
+            if this.since_sid < 2 {
+                this.noise_inv = 16384
+            }
+            this.since_sid = 0
+            this.descriptor!()
+        }
+        value = this.shift(v: this.noise_gain, n: 1) ~mod- 9000
+        if (value >> 63) == 0 {
+            value = 0
+        } else if value < 0xFFFFFFFFFFFFC79C {
+            value = 0xFFFFFFFFFFFFC79C
+        }
+        while i < 4 {
+            this.history[i & 3] = value
+            this.hist_log[i & 3] = this.mul15(a: value, b: 5443)
+            i ~mod+= 1
+        }
+    }
+    this.noise_adjust = this.mul15(a: this.noise_adjust, b: 29491) ~mod+ this.shift(v: this.mul15(a: adjust ~mod* 32, b: 3277), n: 5)
+    this.silent = true
+    if backward or (args.kind == 2) {
+        this.have_sid = true
+    }
+}
+
+// The 31-bit register advances once per generated bit.
+pri func decoder.random_bits!(count: base.u64) base.u64 {
+    var i : base.u64
+    var bit : base.u64
+    var value : base.u64
+    while i < args.count {
+        bit = this.noise_seed & 1
+        value = (value ~mod* 2) ~mod+ bit
+        bit ^= (this.noise_seed >> 28) & 1
+        this.noise_seed = (this.noise_seed >> 1) | (bit ~mod<< 30)
+        i ~mod+= 1
+    }
+    return value
+}
+
+// Inverse of the cosine interpolation in arithmetic.wuffs.
+pri func decoder.frequency(x: base.u64) base.u64 {
+    var k : base.u64
+    var c : base.u64
+    var slope : base.u64
+    var v : base.u64
+    k = 63
+    while k > 0 {
+        c = this.extend(v: COS[k & 63])
+        if ((args.x ~mod- c) >> 63) <> 0 {
+            break
+        }
+        k ~mod-= 1
+    }
+    c = this.extend(v: COS[k & 63])
+    slope = this.extend(v: TILT[(k >> 2) & 15] >> (((k & 3) ~mod* 16) & 63))
+    v = (k ~mod* 256) ~mod+ this.nearest(v: (args.x ~mod- c) ~mod* slope, n: 12)
+    if (v >> 63) <> 0 {
+        return 0
+    }
+    return v
+}
+
+// A lattice step-down determines the prediction gain. For an
+// unstable polynomial use the energy of the identity filter.
+pri func decoder.predict_error() base.u64 {
+    var a : array[16] base.u64
+    var b : array[16] base.u64
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var err : base.u64
+    var d : base.u64
+    var n : base.u64
+    var factor : base.u64
+    var r : base.u64
+    var z : base.u64
+    while i < 10 {
+        a[i & 15] = this.a[(i ~mod+ 1) & 15]
+        i ~mod+= 1
+    }
+    err = 32767
+    while i > 0 {
+        i ~mod-= 1
+        k = a[i & 15]
+        if (k ~mod+ 4095) > 8190 {
+            return 32767
+        }
+        k ~mod*= 8
+        b[i & 15] = k
+        d = 0x7FFFFFFF ~mod- ((k ~mod* k) ~mod* 2)
+        n = this.norm(v: d)
+        factor = this.div(a: 16384, b: this.clip16(v: this.nearest(v: d ~mod<< (n & 63), n: 16)))
+        j = 0
+        while j < i {
+            z = this.clip16(v: this.nearest(v: (a[j & 15] ~mod* 32768) ~mod- (k ~mod* a[((i ~mod- j) ~mod- 1) & 15]), n: 15))
+            r = this.nearest(v: (factor ~mod* z) ~mod* 2, n: 15 ~mod- n)
+            if (r ~mod+ 32767) > 65534 {
+                return 32767
+            }
+            b[j & 15] = r
+            j ~mod+= 1
+        }
+        while j > 0 {
+            j ~mod-= 1
+            a[j & 15] = b[j & 15]
+        }
+    }
+    while i < 10 {
+        k = b[i & 15]
+        err = this.mul15(a: err, b: 32767 ~mod- this.mul15(a: k, b: k))
+        i ~mod+= 1
+    }
+    return err
+}
+
+// Calculate a shared set of prediction coefficients and a second,
+// slightly perturbed filter for the noise excitation.
+pri func decoder.noise_filters!() base.u64 {
+    var i : base.u64
+    var u : base.u64
+    var v : base.u64
+    var w : base.u64
+    var offset : base.u64
+    var spread : base.u64
+    var lo : base.u64
+    var hi : base.u64
+    var x : base.u64
+    var y : base.u64
+    var l : base.u64
+    var k : base.u64
+    var gain : base.u64
+    var power : base.u64
+    offset = this.random_bits!(count: 3)
+    spread = 4096 ~mod- this.mul15(a: this.noise_mean ~mod- 2457, b: 9830)
+    if (spread >> 63) <> 0 {
+        spread = 0
+    }
+    spread = this.clip16(v: spread.min(no_more_than: 4096) ~mod* 8)
+    u = this.mul15(a: this.clip16(v: (this.since_sid ~mod+ 1) ~mod* 1024), b: this.noise_inv)
+    u = u.min(no_more_than: 1024) ~mod* 16
+    v = 16384 ~mod- u
+    lo = 205
+    hi = 205
+    while i < 10 {
+        w = this.mul15(a: u, b: this.noise_new[i & 15]) ~mod+ this.mul15(a: v, b: this.noise_old[i & 15])
+        x = this.frequency(x: this.clip16(v: w ~mod* 2))
+        y = x ~mod+ this.mul15(a: spread, b: this.noise_delta[((offset ~mod* 16) ~mod+ i) & 127])
+        if (y >> 63) <> 0 {
+            y = 0
+        }
+        x = x.max(no_less_than: lo).min(no_more_than: 16383)
+        y = y.max(no_less_than: hi).min(no_more_than: 16383)
+        lo = x ~mod+ 205
+        hi = y ~mod+ 205
+        this.lsf[i & 15] = x
+        this.lsp[i & 15] = this.cosine(v: x)
+        this.mid_lsp[i & 15] = this.cosine(v: y)
+        i ~mod+= 1
+    }
+    this.predictor!(sf: 3)
+    l = this.logarithm(v: this.predict_error())
+    gain = this.clip16(v: ((l >> 15) ~mod- 15) ~mod* 4096) ~mod+ ((l & 32767) >> 3)
+    gain = this.shift(v: this.clip16(v: 0 ~mod- gain), n: 1)
+    this.noise_mean = this.mul15(a: this.noise_mean, b: 29491) ~mod+ this.mul15(a: gain, b: 3277)
+    power = this.shift(v: (u ~mod* this.noise_gain) ~mod+ (v ~mod* this.noise_prev), n: 10)
+    power = ((power ~mod+ 131072) ~mod- (gain ~mod* 8)) ~mod+ (this.noise_adjust ~mod* 16)
+    k = EXP[(power >> 10) & 31]
+    x = ((k & 65535) ~mod<< 10) ~mod+ ((k >> 16) ~mod* (power & 1023))
+    return this.extend(v: this.nearest(v: x, n: 24 ~mod- this.shift(v: power, n: 15)))
+}
+
+pri func decoder.comfort!(kind: base.u64) {
+    var normal : array[16] base.u64
+    var jitter : array[16] base.u64
+    var i : base.u64
+    var sf : base.u64
+    var level : base.u64
+    var pos : base.u64
+    var sign : base.u64
+    this.update!(kind: args.kind)
+    level = this.noise_filters!()
+    while i < 11 {
+        normal[i & 15] = this.a[i & 15]
+        this.prev_lsp[i & 15] = this.lsp[i & 15]
+        this.lsp[i & 15] = this.mid_lsp[i & 15]
+        i ~mod+= 1
+    }
+    this.predictor!(sf: 3)
+    i = 0
+    while i < 11 {
+        jitter[i & 15] = this.a[i & 15]
+        this.lsp[i & 15] = this.prev_lsp[i & 15]
+        i ~mod+= 1
+    }
+    while sf < 4 {
+        i = 0
+        while i < 40 {
+            this.mixed[i & 63] = 0
+            this.a[i & 15] = jitter[i & 15]
+            i ~mod+= 1
+        }
+        i = 0
+        while i < 10 {
+            pos = this.random_bits!(count: 2)
+            sign = this.random_bits!(count: 1)
+            this.mixed[((pos ~mod* 10) ~mod+ i) & 63] = this.mul15(a: level, b: (sign ~mod* 8192) ~mod- 4096)
+            i ~mod+= 1
+        }
+        this.synthesize!()
+        i = 0
+        while i < 11 {
+            this.a[i & 15] = normal[i & 15]
+            i ~mod+= 1
+        }
+        this.formants!()
+        this.finish!(sf: sf)
+        sf ~mod+= 1
+    }
+    this.sharp = 0
+    this.lag = 40
+    this.hang = 20
+    this.stable = 0
+    this.onset = 0
+    this.dispersion = 0
+    this.last_fixed = 0
+    i = 0
+    while i < 200 {
+        this.exc[i & 255] = 0
+        this.residual[i & 15] = 0
+        this.pitch_mem[i & 7] = 0
+        this.gain_mem[i & 7] = 0
+        i ~mod+= 1
+    }
+    if this.muted {
+        this.noise_inv = this.div(a: 1024, b: this.clip16(v: this.since_sid ~mod* 1024))
+        this.snapshot!()
+        this.noise_gain = this.clip16(v: this.noise_gain ~mod- 256)
+        this.since_sid = 0
+    }
+    if (args.kind == 2) or ((args.kind == 1) and (this.elapsed == 0) and (this.hangover == 0)) {
+        this.since_sid = 0
+    }
+}

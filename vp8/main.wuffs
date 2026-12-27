@@ -1,0 +1,197 @@
+// Copyright 2024 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// Modified for VP8 video in Moonshot. Derived from Wuffs std/vp8.
+
+pub status "#bad header"
+pub status "#truncated input"
+pub status "#unsupported VP8 file"
+
+pub struct decoder?(
+        width  : base.u32[..= 0x3FFF],
+        height : base.u32[..= 0x3FFF],
+
+        // Width and height again, but this time measured in 16×16 macroblocks.
+        mbw : base.u32[..= 0x400],
+        mbh : base.u32[..= 0x400],
+
+        is_key_frame : base.bool,
+        show_frame : base.bool,
+        version : base.u32[..= 3],
+        horizontal_scale : base.u32[..= 3],
+        vertical_scale : base.u32[..= 3],
+
+        // Map each next reference to today's output (0), last (1),
+        // golden (2) or alternate (3). The host aliases picture slots.
+        next_last : base.u32[..= 3],
+        next_gold : base.u32[..= 3],
+        next_alt : base.u32[..= 3],
+
+        sign_bias : array[4] base.u32[..= 1],
+        ref_probs : array[3] base.u8,
+        mode_probs : array[7] base.u8,
+        mv_probs : array[2] array[19] base.u8,
+        refresh_entropy : base.bool,
+
+        // Just under 144 MiB, for 9 partitions each up to 0xFF_FFFF bytes.
+        partitioned_data_length : base.u32[..= 0x08FF_FFF7],
+
+        // args.workbuf strides and offsets.
+        //
+        // The workbuf holds untrimmed I420 samples in whole macroblocks,
+        // followed by the entropy-coded partitions.
+        workbuf_yuv_y_stride  : base.u32[..= 0x4000],
+        workbuf_yuv_uv_stride : base.u32[..= 0x2000],
+        workbuf_yuv_y_end     : base.u64[..= 0x1000_0000],
+        workbuf_yuv_u_end     : base.u64[..= 0x1400_0000],
+        workbuf_yuv_v_end     : base.u64[..= 0x1800_0000],
+
+        // Partition lengths and per-partition entropy decoder state.
+        //
+        // On naming: "foobar_m1" is "foobar minus 1" and "foobar_m1s" is the
+        // plural, "an array of (foobar - 1) values".
+        part_workbuf_ris : array[9] base.u64,
+        part_end         : array[9] base.u64,
+        exhausted        : base.bool,
+        part_range_m1s   : array[9] base.u32[..= 0xFF],
+        part_bits        : array[9] base.u32,
+        part_n_bits      : array[9] base.u32,
+        part_lens        : array[9] base.u32[..= 0xFF_FFFF],
+
+        // The number of other partitions (other than the first one), minus 1.
+        num_other_partitions_m1 : base.u32[..= 7],
+
+        // Segmentation parameters.
+        seg_enabled    : base.bool,
+        seg_update_map : base.bool,
+        seg_absolute   : base.bool,
+        seg_quants     : array[4] base.u8,
+        seg_strengths  : array[4] base.u8,
+        seg_probs      : array[3] base.u8,
+
+        // Loop filter parameters.
+        filt_simple         : base.bool,
+        filt_level          : base.u8[..= 63],
+        filt_sharpness      : base.u8[..= 7],
+        filt_deltas_enabled : base.bool,
+        filt_deltas         : array[2] array[4] base.u8,
+
+        // Dequantization parameters.
+        quant_yac_qi     : base.u32[..= 127],
+        quant_ydc_delta  : base.u32,
+        quant_y2dc_delta : base.u32,
+        quant_y2ac_delta : base.u32,
+        quant_uvdc_delta : base.u32,
+        quant_uvac_delta : base.u32,
+
+        // Look-up tables derived from the dequantization parameters.
+        //
+        // The first index is the segment. The second index is Y/Y2/UV. The
+        // third index is DC/AC.
+        dequants : array[4] array[3] array[2] base.u16,
+
+        // These 9 bits combine what RFC 6386 calls mb_no_skip_coeff (which we
+        // hold in the 0x100 bit) and prob_skip_false (in the low 8 bits).
+        prob_skip : base.u32[..= 0x1FF],
+
+        // 4×4 luma subblock prediction modes.
+        mb_subblock_modes : array[16] base.u8[..= 9],
+
+        // Two u32 values whose bits are packed like this:
+        //
+        //  - 24 ..= 31 are unused.
+        //  - 20 ..= 23 are chroma (V) HZNC bits.
+        //  - 16 ..= 19 are chroma (U) HZNC bits.
+        //  -  0 ..= 15 are luma   (Y) HNZC bits.
+        //
+        // HNZC stands for has-non-zero-coefficients.
+        mb_dc_nz : base.u32,
+        mb_ac_nz : base.u32,
+
+        // The workspace for the reconstruction-in-progress macroblock,
+        // containing the predicted and then fully decoded (prediction plus
+        // post-IDCT residuals) YUV samples to copy out to the workbuf. Its
+        // edges also hold samples from previous (left and top) macroblocks
+        // that are used in calculating this macroblock's predictions.
+        //
+        // See the comments near decoder.reconstruct for the layout.
+        yuv_cache : array[26] array[32] base.u8,
+
+        util : base.utility,
+) + (
+        saved_coeff_probs : array[1056] base.u8,
+        saved_mode_probs : array[7] base.u8,
+        saved_mv_probs : array[2] array[19] base.u8,
+        segments : array[0x10_0000] base.u8,
+
+        // Inter prediction keeps only the touching edges of the adjacent blocks.
+        mv_above : array[0x400] array[4] base.u32,
+        mv_left  : array[4] base.u32,
+        mv_ul    : base.u32,
+        mv_info_above : array[0x400] base.u32,
+        mv_info_left  : base.u32,
+        mv_info_ul    : base.u32,
+        mv_blocks : array[16] base.u32,
+        mv_rows   : array[21] array[16] base.u8,
+
+        // 1056 is (4 planes, 8 bands, 3 contexts, 11 tokens) flattened.
+        coeff_probs : array[1056] base.u8,
+
+        // Macroblock coefficients. Per this.decode_one_macroblock:
+        //
+        // this.decode_coefficients decodes these macroblock coefficients from
+        // the bitstream and dequantizes them, writing them to this.mb_coeffs.
+        // At this point, these are pre-IDCT residuals.
+        //
+        // this.reconstruct calculates the predictions (writing them to
+        // this.yuv_cache, not this.mb_coeffs) and then applies the inverse WHT
+        // (if applicable) and the inverse DCT to the pre-IDCT residuals, by
+        // calling this.inverse_dct_etc.
+        //
+        // this.inverse_dct_etc reads the pre-IDCT residuals from
+        // this.mb_coeffs and writes fully decoded samples (predictions plus
+        // post-IDCT residuals) to this.yuv_cache.
+        mb_coeffs : array[25] array[16] base.u16,
+
+        // Macroblock states are a u32 whose bits are packed like this:
+        //
+        //  - 28 ..= 31 are Chroma (UV)  HNZC bits.
+        //  - 24 ..= 27 are Luma4  (Y4)  HNZC bits.
+        //  - 23        is  Luma16 (Y16) HNZC bit.
+        //  - 16 ..= 22 are unused.
+        //  - 12 ..= 15 are the 3rd predictor mode.
+        //  -  8 ..= 12 are the 2nd predictor mode.
+        //  -  4 ..=  7 are the 1st predictor mode.
+        //  -  0 ..=  3 are the 0th predictor mode.
+        //
+        // HNZC stands for has-non-zero-coefficients.
+        //
+        // The mb_states_top array is indexed by mbx.
+        mb_states_left : base.u32,
+        mb_states_top  : array[0x400] base.u32,
+
+        // Deblocking lags reconstruction by one row. Packed thresholds
+        // are indexed by row parity and column (see filter_parameters).
+        mb_filters : array[2] array[0x400] base.u32,
+)
+
+pri func decoder.calculate_mbw_mbh!() {
+    this.mbw = (this.width + 15) / 16
+    this.mbh = (this.height + 15) / 16
+
+    this.workbuf_yuv_y_stride = this.mbw * 16
+    this.workbuf_yuv_uv_stride = this.mbw * 8
+    this.workbuf_yuv_y_end =
+            ((this.workbuf_yuv_y_stride as base.u64) * ((this.mbh * 16) as base.u64))
+    this.workbuf_yuv_u_end = this.workbuf_yuv_y_end +
+            ((this.workbuf_yuv_uv_stride as base.u64) * ((this.mbh * 8) as base.u64))
+    this.workbuf_yuv_v_end = this.workbuf_yuv_u_end +
+            ((this.workbuf_yuv_uv_stride as base.u64) * ((this.mbh * 8) as base.u64))
+}

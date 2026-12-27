@@ -1,0 +1,272 @@
+// RFC 6386 §15.3. Eight lanes along an edge. Expand the samples to
+// 16 bits before computing any differences so that all threshold tests
+// have the full unsigned range. Vertical edges use two 8x8 transposes.
+pri func decoder.filter_246_x86_sse42!(
+        workbuf: slice base.u8,
+        w: base.u64,
+        filter_bits: base.u32,
+        i_step: base.u32,
+        j_step: base.u32,
+        n: base.u32,
+        inner: base.bool),
+        choose cpu_arch >= x86_sse42,
+{
+    var util   : base.x86_sse42_utility
+    var pos    : base.u64
+    var stride : base.u64
+    var row0 : slice base.u8
+    var row1 : slice base.u8
+    var row2 : slice base.u8
+    var row3 : slice base.u8
+    var row4 : slice base.u8
+    var row5 : slice base.u8
+    var row6 : slice base.u8
+    var row7 : slice base.u8
+    var p3 : base.x86_m128i
+    var p2 : base.x86_m128i
+    var p1 : base.x86_m128i
+    var p0 : base.x86_m128i
+    var q0 : base.x86_m128i
+    var q1 : base.x86_m128i
+    var q2 : base.x86_m128i
+    var q3 : base.x86_m128i
+    var a0 : base.x86_m128i
+    var a1 : base.x86_m128i
+    var a2 : base.x86_m128i
+    var a3 : base.x86_m128i
+    var b0 : base.x86_m128i
+    var b1 : base.x86_m128i
+    var b2 : base.x86_m128i
+    var b3 : base.x86_m128i
+    var zero : base.x86_m128i
+    var level : base.x86_m128i
+    var ilevel : base.x86_m128i
+    var hlevel : base.x86_m128i
+    var near : base.x86_m128i
+    var span : base.x86_m128i
+    var score : base.x86_m128i
+    var valid : base.x86_m128i
+    var smooth : base.x86_m128i
+    var delta : base.x86_m128i
+    var adjust : base.x86_m128i
+    var f0 : base.x86_m128i
+    var f1 : base.x86_m128i
+    var f2 : base.x86_m128i
+    var wide : base.x86_m128i
+
+    zero = util.make_m128i_zeroes()
+    level = util.make_m128i_repeat_u16(a: (args.filter_bits & 255) as base.u16)
+    ilevel = util.make_m128i_repeat_u16(a: ((args.filter_bits >> 8) & 255) as base.u16)
+    hlevel = util.make_m128i_repeat_u16(a: ((args.filter_bits >> 16) & 255) as base.u16)
+
+    stride = args.j_step as base.u64
+    if args.j_step == 1 {
+        stride = args.i_step as base.u64
+    }
+    while args.n >= 8 {
+        pos = args.w ~mod- (4 * (args.j_step as base.u64))
+        args.w ~mod+= 8 * (args.i_step as base.u64)
+        args.n -= 8
+
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row0 = args.workbuf[pos ..]
+        if row0.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row1 = args.workbuf[pos ..]
+        if row1.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row2 = args.workbuf[pos ..]
+        if row2.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row3 = args.workbuf[pos ..]
+        if row3.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row4 = args.workbuf[pos ..]
+        if row4.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row5 = args.workbuf[pos ..]
+        if row5.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row6 = args.workbuf[pos ..]
+        if row6.length() < 8 {
+            return nothing
+        }
+        pos ~mod+= stride
+        if pos > args.workbuf.length() {
+            return nothing
+        }
+        row7 = args.workbuf[pos ..]
+        if row7.length() < 8 {
+            return nothing
+        }
+
+        // Gather samples from four pixels before to three after the edge.
+        p3 = util.make_m128i_single_u64(a: row0.peek_u64le())
+        p2 = util.make_m128i_single_u64(a: row1.peek_u64le())
+        p1 = util.make_m128i_single_u64(a: row2.peek_u64le())
+        p0 = util.make_m128i_single_u64(a: row3.peek_u64le())
+        q0 = util.make_m128i_single_u64(a: row4.peek_u64le())
+        q1 = util.make_m128i_single_u64(a: row5.peek_u64le())
+        q2 = util.make_m128i_single_u64(a: row6.peek_u64le())
+        q3 = util.make_m128i_single_u64(a: row7.peek_u64le())
+        if args.j_step == 1 {
+            a0 = p3._mm_unpacklo_epi8(b: p2)
+            a1 = p1._mm_unpacklo_epi8(b: p0)
+            a2 = q0._mm_unpacklo_epi8(b: q1)
+            a3 = q2._mm_unpacklo_epi8(b: q3)
+            b0 = a0._mm_unpacklo_epi16(b: a1)
+            b1 = a0._mm_unpackhi_epi16(b: a1)
+            b2 = a2._mm_unpacklo_epi16(b: a3)
+            b3 = a2._mm_unpackhi_epi16(b: a3)
+            a0 = b0._mm_unpacklo_epi32(b: b2)
+            a1 = b0._mm_unpackhi_epi32(b: b2)
+            a2 = b1._mm_unpacklo_epi32(b: b3)
+            a3 = b1._mm_unpackhi_epi32(b: b3)
+            p3 = a0._mm_unpacklo_epi8(b: zero)
+            p2 = a0._mm_unpackhi_epi8(b: zero)
+            p1 = a1._mm_unpacklo_epi8(b: zero)
+            p0 = a1._mm_unpackhi_epi8(b: zero)
+            q0 = a2._mm_unpacklo_epi8(b: zero)
+            q1 = a2._mm_unpackhi_epi8(b: zero)
+            q2 = a3._mm_unpacklo_epi8(b: zero)
+            q3 = a3._mm_unpackhi_epi8(b: zero)
+        } else {
+            p3 = p3._mm_unpacklo_epi8(b: zero)
+            p2 = p2._mm_unpacklo_epi8(b: zero)
+            p1 = p1._mm_unpacklo_epi8(b: zero)
+            p0 = p0._mm_unpacklo_epi8(b: zero)
+            q0 = q0._mm_unpacklo_epi8(b: zero)
+            q1 = q1._mm_unpacklo_epi8(b: zero)
+            q2 = q2._mm_unpacklo_epi8(b: zero)
+            q3 = q3._mm_unpacklo_epi8(b: zero)
+        }
+
+        // Maximum gradient across each side. The two nearest
+        // differences also determine the high edge variance mask.
+        near = p1._mm_sub_epi16(b: p0)._mm_abs_epi16()
+        near = near._mm_max_epi16(b: q1._mm_sub_epi16(b: q0)._mm_abs_epi16())
+        span = near._mm_max_epi16(b: p3._mm_sub_epi16(b: p2)._mm_abs_epi16())
+        span = span._mm_max_epi16(b: p2._mm_sub_epi16(b: p1)._mm_abs_epi16())
+        span = span._mm_max_epi16(b: q2._mm_sub_epi16(b: q1)._mm_abs_epi16())
+        span = span._mm_max_epi16(b: q3._mm_sub_epi16(b: q2)._mm_abs_epi16())
+        smooth = near._mm_max_epi16(b: hlevel)._mm_cmpeq_epi16(b: hlevel)
+        delta = q0._mm_sub_epi16(b: p0)
+        adjust = p1._mm_sub_epi16(b: q1)
+        score = delta._mm_abs_epi16()._mm_slli_epi16(imm8: 1)
+        score = score._mm_add_epi16(b: adjust._mm_abs_epi16()._mm_srli_epi16(imm8: 1))
+        valid = span._mm_max_epi16(b: ilevel)._mm_cmpeq_epi16(b: ilevel)
+        valid = valid._mm_and_si128(b: score._mm_max_epi16(b: level)._mm_cmpeq_epi16(b: level))
+        if valid._mm_or_si128(b: valid._mm_srli_si128(imm8: 8)).truncate_u64() == 0 {
+            continue
+        }
+
+        // On smooth interior boundaries the adjacent-pixel term is zero.
+        adjust = adjust._mm_max_epi16(b: util.make_m128i_repeat_u16(a: 0xFF80))
+        adjust = adjust._mm_min_epi16(b: util.make_m128i_repeat_u16(a: 127))
+        if args.inner {
+            adjust = adjust._mm_blendv_epi8(b: zero, mask: smooth)
+        }
+        delta = delta._mm_add_epi16(b: delta._mm_slli_epi16(imm8: 1))
+        delta = delta._mm_add_epi16(b: adjust)._mm_and_si128(b: valid)
+        delta = delta._mm_max_epi16(b: util.make_m128i_repeat_u16(a: 0xFF80))
+        delta = delta._mm_min_epi16(b: util.make_m128i_repeat_u16(a: 127))
+
+        // Add an aligned positive bias before unsigned shifts, then
+        // remove it afterwards to reproduce the signed floor division.
+        f0 = delta._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 132))
+        f1 = delta._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 131))
+        f0 = f0._mm_min_epi16(b: util.make_m128i_repeat_u16(a: 255))._mm_srli_epi16(imm8: 3)
+        f1 = f1._mm_min_epi16(b: util.make_m128i_repeat_u16(a: 255))._mm_srli_epi16(imm8: 3)
+        f2 = f0._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 1))._mm_srli_epi16(imm8: 1)
+        f0 = f0._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 16))
+        f1 = f1._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 16))
+        f2 = f2._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 8))
+        if not args.inner {
+            // The six-tap update uses 27, 18 and 9 times the delta.
+            wide = delta._mm_add_epi16(b: delta._mm_slli_epi16(imm8: 3))
+            a0 = wide._mm_add_epi16(b: util.make_m128i_repeat_u16(a: 4159))
+            a1 = a0._mm_add_epi16(b: wide)
+            a2 = a1._mm_add_epi16(b: wide)
+            a0 = a0._mm_srli_epi16(imm8: 7)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 32))
+            a1 = a1._mm_srli_epi16(imm8: 7)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 32))
+            a2 = a2._mm_srli_epi16(imm8: 7)._mm_sub_epi16(b: util.make_m128i_repeat_u16(a: 32))
+            f0 = f0._mm_blendv_epi8(b: a2, mask: smooth)
+            f1 = f1._mm_blendv_epi8(b: a2, mask: smooth)
+            f2 = a1
+            a0 = a0._mm_and_si128(b: smooth)
+            p2 = p2._mm_add_epi16(b: a0)
+            q2 = q2._mm_sub_epi16(b: a0)
+        }
+        f2 = f2._mm_and_si128(b: smooth)
+        p0 = p0._mm_add_epi16(b: f1)
+        q0 = q0._mm_sub_epi16(b: f0)
+        p1 = p1._mm_add_epi16(b: f2)
+        q1 = q1._mm_sub_epi16(b: f2)
+
+        if args.j_step == 1 {
+            a0 = p3._mm_unpacklo_epi16(b: p2)
+            a0 = a0._mm_packus_epi16(b: p3._mm_unpackhi_epi16(b: p2))
+            a1 = p1._mm_unpacklo_epi16(b: p0)
+            a1 = a1._mm_packus_epi16(b: p1._mm_unpackhi_epi16(b: p0))
+            a2 = q0._mm_unpacklo_epi16(b: q1)
+            a2 = a2._mm_packus_epi16(b: q0._mm_unpackhi_epi16(b: q1))
+            a3 = q2._mm_unpacklo_epi16(b: q3)
+            a3 = a3._mm_packus_epi16(b: q2._mm_unpackhi_epi16(b: q3))
+            b0 = a0._mm_unpacklo_epi16(b: a1)
+            b1 = a0._mm_unpackhi_epi16(b: a1)
+            b2 = a2._mm_unpacklo_epi16(b: a3)
+            b3 = a2._mm_unpackhi_epi16(b: a3)
+            a0 = b0._mm_unpacklo_epi32(b: b2)
+            a1 = b0._mm_unpackhi_epi32(b: b2)
+            a2 = b1._mm_unpacklo_epi32(b: b3)
+            a3 = b1._mm_unpackhi_epi32(b: b3)
+            a0.store_slice64!(a: row0)
+            a0._mm_srli_si128(imm8: 8).store_slice64!(a: row1)
+            a1.store_slice64!(a: row2)
+            a1._mm_srli_si128(imm8: 8).store_slice64!(a: row3)
+            a2.store_slice64!(a: row4)
+            a2._mm_srli_si128(imm8: 8).store_slice64!(a: row5)
+            a3.store_slice64!(a: row6)
+            a3._mm_srli_si128(imm8: 8).store_slice64!(a: row7)
+        } else {
+            p2._mm_packus_epi16(b: zero).store_slice64!(a: row1)
+            p1._mm_packus_epi16(b: zero).store_slice64!(a: row2)
+            p0._mm_packus_epi16(b: zero).store_slice64!(a: row3)
+            q0._mm_packus_epi16(b: zero).store_slice64!(a: row4)
+            q1._mm_packus_epi16(b: zero).store_slice64!(a: row5)
+            q2._mm_packus_epi16(b: zero).store_slice64!(a: row6)
+        }
+    }
+}

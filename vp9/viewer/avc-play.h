@@ -125,6 +125,13 @@ bool avc_play_index_long_term_held(const struct avc_play_index* index, FILE* sou
                                    int64_t time_ns, bool* held, vp9_play_continue live, void* context);
 // Samples the long-term scan has read so far (--seek-test).
 extern volatile long avc_play_marking_reads;
+#ifdef WUFFS_VIEWER_TS
+// Bounded opening seek from the first TS packet, before the index is ready.
+enum vp9_video_result avc_play_transport_seek(FILE* source, unsigned threads,
+    int64_t time_ns, uint64_t number_base,
+    struct viewer_seek_info* info, void (*notify_target)(void*, int64_t),
+    vp9_play_display display, vp9_play_continue live, void* context, const char** detail);
+#endif
 enum vp9_video_result avc_play_seek_time(FILE* source, unsigned threads,
     const struct avc_cue_table* table, const struct viewer_cue* starts, size_t count,
     uint64_t through, int64_t time_ns, uint64_t number_base,

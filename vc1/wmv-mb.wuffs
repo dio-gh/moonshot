@@ -1,0 +1,248 @@
+// WMV7 / WMV8 macroblock syntax and half-pixel predictor arithmetic.
+pri func decoder.wmv_mb!(src: roslice base.u8) {
+    var p : base.u32
+    var skip : base.u32
+    var t : base.u32
+    var ac : base.u32
+    var pred : base.u32
+
+    this.wmv_split = false
+    this.anchor_mv[this.mb][0] = 0
+    if this.ptype == 0 {
+        this.intra = 63
+        t = this.vlc!(src: args.src, tab: 168)
+        this.coded = this.wmv_pattern(pattern: t)
+    } else {
+        if this.wmv2 {
+            skip = this.plane[0][this.mb] as base.u32
+        } else if this.wmv_skip {
+            skip = this.bit!(src: args.src)
+        }
+        if skip <> 0 {
+            this.wmv_vectors!(x: 0, y: 0, shift: 0)
+            return nothing
+        }
+        p = this.vlc!(src: args.src, tab: this.cbp_table)
+        this.coded = p & 63
+        if p < 64 {
+            this.intra = 63
+        }
+    }
+    if this.intra <> 0 {
+        t = this.bit!(src: args.src)
+        this.acpred = t <> 0
+        if this.wmv_small and (this.ptype == 1) {
+            this.mode = this.ones!(src: args.src, limit: 3)
+        }
+    } else {
+        pred = this.wmv_predictor!(src: args.src)
+    }
+    if this.wmv_per and (this.coded <> 0) {
+        ac = this.wmv_ac_table!(src: args.src)
+        this.ac_y = ac
+        this.ac_uv = ac ~mod+ 7
+    }
+    if this.intra == 0 {
+        if this.wmv_abt and (this.coded <> 0) {
+            t = this.bit!(src: args.src)
+            this.wmv_split = t <> 0
+            if not this.wmv_split {
+                this.tt = this.ones!(src: args.src, limit: 2)
+            }
+        }
+        this.wmv_motion!(src: args.src, pred: pred)
+    }
+}
+
+pri func decoder.wmv_predictor!(src: roslice base.u8) base.u32 {
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    var index : base.u32
+    var t : base.u32
+
+    if this.mx <> 0 {
+        a = this.anchor_mv[(this.mb ~sat- 1) & 0x3FFF][0]
+    }
+    if (this.my % this.wmv_rows.max(no_less_than: 1)) == 0 {
+        return a
+    }
+    index = this.mb ~sat- this.mbwidth
+    b = this.anchor_mv[index & 0x3FFF][0]
+    if (this.mx + 1) < this.mbwidth {
+        c = this.anchor_mv[(index ~mod+ 1) & 0x3FFF][0]
+    }
+    if this.wmv2 and (not this.mspel) and ((this.flags & 0x800) <> 0) and (this.mx <> 0) and
+            ((this.distance(a: this.mvx(v: a), b: this.mvx(v: b)) >= 16) or
+            (this.distance(a: this.mvy(v: a), b: this.mvy(v: b)) >= 16)) {
+        t = this.bit!(src: args.src)
+        if t == 0 {
+            return a
+        }
+        return b
+    }
+    return this.middle_vector(a: a, b: b, c: c, d: 0, count: 3)
+}
+
+pri func decoder.wmv_motion!(src: roslice base.u8, pred: base.u32) {
+    var symbol : base.u32
+    var x : base.u32
+    var y : base.u32
+    var shift : base.u32
+
+    symbol = this.vlc!(src: args.src, tab: this.mv_table)
+    if symbol == 4096 {
+        symbol = this.bits!(src: args.src, n: 12)
+    }
+    x = this.wmv_add(pred: this.mvx(v: args.pred), code: symbol >> 6)
+    y = this.wmv_add(pred: this.mvy(v: args.pred), code: symbol & 63)
+    if this.mspel and (((x | y) & 1) <> 0) {
+        shift = this.bit!(src: args.src)
+    }
+    this.wmv_vectors!(x: x, y: y, shift: shift)
+}
+
+// The predictor is stored in quarter pixels, excluding horizontal
+// refinement. Half-pixel vector components wrap once at +/-64.
+pri func decoder.wmv_add(pred: base.u32, code: base.u32) base.u32 {
+    var value : base.u32
+    value = (this.util.sign_extend_rshift_u32(a: args.pred, n: 1) ~mod+ args.code) ~mod- 32
+    if ((value ~mod+ 63) >> 31) <> 0 {
+        return value ~mod+ 64
+    }
+    if (value ~mod+ 63) >= 127 {
+        return value ~mod- 64
+    }
+    return value
+}
+
+pri func decoder.wmv_vectors!(x: base.u32, y: base.u32, shift: base.u32) {
+    var v : base.u32
+    var cx : base.u32
+    var cy : base.u32
+    var i : base.u32
+    var x4 : base.u32
+    var y4 : base.u32
+    x4 = (args.x ~mod* 2) ~mod+ args.shift
+    y4 = args.y ~mod* 2
+    // At the outermost permitted macroblock, discard the fractional
+    // phase before adding the individual block offset.
+    if ((x4 ~mod+ (this.mx * 64)) ~mod+ 64) < 4 {
+        x4 &= 0xFFFF_FFFC
+    }
+    if ((y4 ~mod+ (this.my * 64)) ~mod+ 64) < 4 {
+        y4 &= 0xFFFF_FFFC
+    }
+    v = this.vector(x: x4, y: y4)
+    while i < 4 {
+        this.mv0[this.mb][i] = v
+        i += 1
+    }
+    cx = this.util.sign_extend_rshift_u32(a: args.x, n: 1) | (args.x & 1)
+    cy = this.util.sign_extend_rshift_u32(a: args.y, n: 1) | (args.y & 1)
+    v = this.vector(x: cx ~mod* 2, y: cy ~mod* 2)
+    this.anchor_mv[this.mb][0] = this.vector(x: args.x ~mod* 2, y: args.y ~mod* 2)
+    this.mv0[this.mb][4] = v
+    this.mv0[this.mb][5] = v
+}
+
+pri func decoder.wmv_residual!(src: roslice base.u8, dst: slice base.u8, stride: base.u32) {
+    var tt : base.u32
+    var sub : base.u32
+    var w : base.u32
+    var h : base.u32
+    var order : base.u32
+    var pos : base.u64
+    var step : base.u64
+    var i : base.u32
+
+    tt = this.tt
+    if this.wmv_split {
+        tt = this.ones!(src: args.src, limit: 2)
+    }
+    w = 8
+    h = 8
+    sub = 1
+    if tt <> 0 {
+        sub = this.ones!(src: args.src, limit: 2)
+        if sub == 0 {
+            sub = 2
+        } else if sub == 1 {
+            sub = 3
+        } else {
+            sub = 1
+        }
+        if tt == 1 {
+            h = 4
+            order = 3
+            step = 4 * (args.stride as base.u64)
+        } else {
+            w = 4
+            order = 4
+            step = 4
+        }
+    }
+    while i < 2 {
+        if ((sub >> i) & 1) <> 0 {
+            this.clear_block!()
+            this.ac!(src: args.src, tab: this.ac_uv, order: order, intra: false, count: w ~mod* h)
+            this.dequant!(intra: false)
+            if pos <= args.dst.length() {
+                this.pixels.wmv_idct!(dst: args.dst[pos ..], stride: args.stride,
+                        coeffs: this.coeffs[..] as ptr array[64] base.u32,
+                        w: w, h: h, inter: true, wmv2: this.wmv2)
+            }
+        }
+        pos ~mod+= step
+        i += 1
+    }
+}
+
+// Small low-rate windows allow intra blocks to use neighboring
+// inter DC values. The sum divided by eight is in DCT units.
+pri func decoder.wmv_edge!(b: base.u32[..= 5], dst: slice base.u8, stride: base.u32) {
+    var row : base.u32[..= 7]
+    var col : base.u32[..= 511]
+    var i : base.u32
+    var x : base.u32
+    var y : base.u32
+    var z : base.u32
+    var sum : base.u32
+    var line : slice base.u8
+    var off : base.u64
+
+    if args.b < 4 {
+        col = (2 * this.mx) + (args.b & 1)
+        row = (2 * (this.my & 1)) + (args.b >> 1)
+        z = (this.mq >> 1) + 6
+        z = z.max(no_less_than: 8)
+    } else {
+        col = this.mx
+        row = 4 + ((args.b & 1) * 2) + (this.my & 1)
+        z = ((this.mq + 1) >> 1) + 6
+        z = z.max(no_less_than: 8)
+    }
+    while y < 8 {
+        if off > args.dst.length() {
+            return nothing
+        }
+        line = args.dst[off ..]
+        if line.length() < 8 {
+            return nothing
+        }
+        x = 0
+        while x < 8, inv line.length() >= 8, {
+            sum ~mod+= line[x] as base.u32
+            x += 1
+        }
+        y ~mod+= 1
+        off ~mod+= args.stride as base.u64
+    }
+    this.edges[row][col][0] = ((sum ~mod+ (4 ~mod* z)) >> 3) / z.max(no_less_than: 1)
+    i = 1
+    while i < 15 {
+        this.edges[row][col][i] = 0
+        i += 1
+    }
+    this.edges[row][col][15] = this.mq
+}

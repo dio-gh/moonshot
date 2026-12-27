@@ -1,0 +1,217 @@
+// Header pass for a complete access unit. This determines arena size
+// before reading any slice data. No slice is expected in codec private data.
+pub func decoder.headers!(src: roslice base.u8) base.u64 {
+    var p : roslice base.u8
+    var u : roslice base.u8
+    var pos : base.u64
+    var next : base.u64
+    var code : base.u8
+    var extended : base.bool
+    this.planned = 0
+    this.kind = 0
+    p = args.src
+    if args.src.length() > 0x100_0000 {
+        this.failed = true
+    }
+    while not this.failed {
+        pos = this.scanner.next_code(src: p)
+        if pos >= p.length() {
+            break
+        }
+        p = p[pos ..]
+        if p.length() < 4 {
+            break
+        }
+        code = p[3]
+        if (code > 0) and (code < 0xB0) {
+            if (this.kind == 0) or (this.mpeg2 and (not extended)) {
+                break
+            }
+            if (this.width == 0) or (this.height == 0) or (this.width > 8192) or (this.height > 8192) {
+                break
+            }
+            this.geometry!()
+            if this.bytes > (3 * 8192 * 4320) {
+                break
+            }
+            return args.src.length() ~mod- p.length()
+        }
+        p = p[4 ..]
+        next = this.scanner.next_code(src: p)
+        if next > p.length() {
+            break
+        }
+        u = p[.. next]
+        this.bit = 0
+        if code == 0xB3 {
+            this.sequence!(src: u)
+        } else if code == 0 {
+            if this.kind <> 0 {
+                break
+            }
+            this.picture!(src: u)
+        } else if code == 0xB5 {
+            this.extension!(src: u)
+            if u.length() > 0 {
+                if ((u[0] >> 4) == 8) and (this.kind <> 0) {
+                    extended = true
+                }
+            }
+        }
+        p = p[next ..]
+    }
+    if this.failed or (this.kind <> 0) {
+        this.failed = true
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return args.src.length()
+}
+
+pri func decoder.geometry!() {
+    var h : base.u32
+    var ch : base.u32
+    var cw : base.u32
+    this.cols = (this.width ~mod+ 15) >> 4
+    this.rows = (this.height ~mod+ 15) >> 4
+    if not this.progressive {
+        this.rows = (this.rows ~mod+ 1) & 0xFFFF_FFFE
+    }
+    h = this.rows ~mod* 16
+    this.stride[0] = this.cols ~mod* 16
+    ch = h
+    cw = this.stride[0]
+    if this.format <> 3 {
+        cw >>= 1
+    }
+    if this.format == 1 {
+        ch >>= 1
+    }
+    this.stride[1] = cw
+    this.stride[2] = cw
+    this.plane[1] = this.stride[0] ~mod* h
+    this.plane[2] = this.plane[1] ~mod+ (cw ~mod* ch)
+    this.bytes = this.plane[2] ~mod+ (cw ~mod* ch)
+}
+
+pub func framer.get_num() base.u32 {
+    return this.num
+}
+
+pub func framer.get_den() base.u32 {
+    return this.den
+}
+
+pub func framer.get_width() base.u32 {
+    return this.width
+}
+
+pub func framer.get_height() base.u32 {
+    return this.height
+}
+
+pub func framer.get_aspect() base.u32 {
+    return this.aspect
+}
+
+pub func framer.get_temporal() base.u32 {
+    return this.temporal
+}
+
+pub func framer.get_kind() base.u32 {
+    return this.kind
+}
+
+pub func framer.get_closed() base.u32 {
+    if this.closed {
+        return 1
+    }
+    return 0
+}
+
+pub func framer.get_low_delay() base.u32 {
+    if this.low_delay {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.get_width() base.u32 {
+    return this.width
+}
+
+pub func decoder.get_height() base.u32 {
+    return this.height
+}
+
+// ISO/IEC 11172-2 section 2.4.3.2 expresses sample height/width to
+// four decimal places. H.262 section 6.3.3 signals either square samples
+// or a display ratio, applied to the sequence display extent when present.
+pri const PEL : roarray[16] base.u32 = [
+    10000, 10000, 6735, 7031, 7615, 8055, 8437, 8935,
+    9157, 9815, 10255, 10695, 10950, 11575, 12015, 10000,
+]
+
+pub func decoder.render_width() base.u32 {
+    var num : base.u64
+    var den : base.u64
+    var dw : base.u64
+    var dh : base.u64
+    if not this.mpeg2 {
+        num = 10000
+        den = PEL[this.aspect & 15] as base.u64
+    } else {
+        dw = this.width as base.u64
+        dh = this.height as base.u64
+        if (this.display_w <> 0) and (this.display_h <> 0) {
+            dw = this.display_w as base.u64
+            dh = this.display_h as base.u64
+        }
+        if this.aspect == 2 {
+            num = dh ~mod* 4
+            den = dw ~mod* 3
+        } else if this.aspect == 3 {
+            num = dh ~mod* 16
+            den = dw ~mod* 9
+        } else if this.aspect == 4 {
+            num = dh ~mod* 221
+            den = dw ~mod* 100
+        }
+    }
+    if den == 0 {
+        return this.width
+    }
+    num ~mod*= this.width as base.u64
+    num = (num ~mod+ (den >> 1)) / den
+    if (num == 0) or (num > 32768) {
+        return this.width
+    }
+    return num as base.u32
+}
+
+pub func decoder.get_kind() base.u32 {
+    return this.kind
+}
+
+pub func decoder.get_bytes() base.u32 {
+    return this.bytes
+}
+
+pub func decoder.get_format() base.u32 {
+    return this.format
+}
+
+pub func decoder.get_matrix() base.u32 {
+    return this.matrix
+}
+
+pub func decoder.get_transfer() base.u32 {
+    return this.transfer
+}
+
+pub func decoder.get_primaries() base.u32 {
+    return this.primaries
+}
+
+pub func decoder.padded_height() base.u32 {
+    return this.rows ~mod* 16
+}

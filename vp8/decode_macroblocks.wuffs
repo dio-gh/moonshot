@@ -1,0 +1,434 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// Modified for VP8 video in Moonshot. Derived from Wuffs std/vp8.
+
+pri func decoder.decode_macroblocks!(
+        workbuf: slice base.u8,
+        last: roslice base.u8,
+        gold: roslice base.u8,
+        alt: roslice base.u8) base.status {
+    var mby : base.u32
+    var mbx : base.u32
+    var modes : base.u32
+
+    mbx = 0
+    while mbx < this.mbw {
+        assert mbx < 0x400 via "a < b: a < c; c <= b"(c: this.mbw)
+
+        this.mb_states_top[mbx] = 0
+
+        mbx += 1
+    }
+
+    mby = 0
+    while mby < this.mbh {
+        assert mby < 0x400 via "a < b: a < c; c <= b"(c: this.mbh)
+
+        this.mb_states_left = 0
+
+        // Decode this row, using this.mb_coeffs and this.yuv_cache before
+        // ultimately writing to args.workbuf.
+        mbx = 0
+        while mbx < this.mbw,
+                inv mby < 0x400,
+        {
+            assert mbx < 0x400 via "a < b: a < c; c <= b"(c: this.mbw)
+
+            modes = this.decode_modes!(workbuf: args.workbuf, mbx: mbx, mby: mby)
+            this.decode_pixels!(workbuf: args.workbuf, mbx: mbx, mby: mby, modes: modes,
+                    last: args.last, gold: args.gold, alt: args.alt)
+            if this.exhausted {
+                return "#truncated input"
+            }
+
+            mbx += 1
+        }
+
+        // Filter the previous row, already in args.workbuf.
+        if mby > 0 {
+            this.deblock!(workbuf: args.workbuf, mby: mby - 1, beg: 0, end: this.mbw)
+        }
+
+        mby += 1
+    }
+
+    // Filter the final row, already in args.workbuf.
+    if this.mbh > 0 {
+        this.deblock!(workbuf: args.workbuf, mby: this.mbh - 1, beg: 0, end: this.mbw)
+    }
+
+    return ok
+}
+
+// Partition zero carries the prediction modes and motion vectors. Return
+// the scalar fields in a single word for both serial and row decoding.
+// The 16 B_PRED modes or SPLITMV vectors remain in the decoder.
+pri func decoder.decode_modes!(
+        workbuf: slice base.u8,
+        mbx: base.u32[..= 0x3FF],
+        mby: base.u32[..= 0x3FF]) base.u32 {
+    var v1 : base.u32[..= 1]
+
+    var seg         : base.u32[..= 3]
+    var skip        : base.u32[..= 1]
+
+    var luma_mode   : base.u32[..= 4]
+    var chroma_mode : base.u32[..= 3]
+
+    var ref : base.u32[..= 3]
+    var filter_mode : base.u32[..= 3]
+
+    var index : base.u32[..= 0xF_FFFF]
+
+    index = (args.mby * this.mbw) + args.mbx
+    // RFC 6386 Section 10. Segment-Based Feature Adjustments.
+    seg = 0
+    if this.seg_update_map {
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.seg_probs[0] as base.u32)
+        if v1 == 0 {
+            v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.seg_probs[1] as base.u32)
+            seg = v1
+        } else {
+            v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.seg_probs[2] as base.u32)
+            seg = v1 + 2
+        }
+        this.segments[index] = seg as base.u8
+    } else if this.is_key_frame {
+        this.segments[index] = 0
+    } else if this.seg_enabled {
+        seg = (this.segments[index] as base.u32) & 3
+    }
+
+    skip = 0
+    if (this.prob_skip & 0x100) <> 0 {
+        skip = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.prob_skip & 0xFF)
+    }
+
+    if not this.is_key_frame {
+        ref = this.decode_reference!(workbuf: args.workbuf)
+        filter_mode = this.motion!(workbuf: args.workbuf, mbx: args.mbx, mby: args.mby,
+                ref: ref)
+    }
+    if ref == 0 {
+
+        luma_mode = this.decode_luma_mode!(workbuf: args.workbuf)
+        this.decode_subblock_modes!(workbuf: args.workbuf, mbx: args.mbx, luma_mode: luma_mode)
+        chroma_mode = this.decode_chroma_mode!(workbuf: args.workbuf)
+    } else if filter_mode == 3 {
+        luma_mode = 4  // SPLITMV omits the Y2 block, as does B_PRED.
+    }
+
+    return seg | (skip << 2) | (ref << 3) | (filter_mode << 5) |
+            (luma_mode << 7) | (chroma_mode << 10)
+}
+
+pri func decoder.decode_pixels!(
+        workbuf: slice base.u8,
+        mbx: base.u32[..= 0x3FF],
+        mby: base.u32[..= 0x3FF],
+        modes: base.u32,
+        last: roslice base.u8,
+        gold: roslice base.u8,
+        alt: roslice base.u8) {
+    var head : base.u32
+
+    var seg         : base.u32[..= 3]
+    var skip        : base.u32[..= 1]
+    var mask        : base.u32
+    var luma_mode   : base.u32[..= 4]
+    var chroma_mode : base.u32[..= 3]
+
+    var ref : base.u32[..= 3]
+    var filter_mode : base.u32[..= 3]
+    var picture : roslice base.u8
+
+    head = args.modes
+    seg = head & 3
+    skip = (head >> 2) & 1
+    ref = (head >> 3) & 3
+    filter_mode = (head >> 5) & 3
+    chroma_mode = (head >> 10) & 3
+    head = (head >> 7) & 7
+    luma_mode = head.min(no_more_than: 4)
+    if ref == 0 {
+        this.prepare_yuv_cache!(workbuf: args.workbuf, mbx: args.mbx, mby: args.mby)
+    } else {
+        picture = args.last
+        if ref == 2 {
+            picture = args.gold
+        } else if ref == 3 {
+            picture = args.alt
+        }
+
+        this.predict_motion!(picture: picture, mbx: args.mbx, mby: args.mby, split: filter_mode == 3)
+    }
+    if skip <> 0 {
+        // Clear the HNZC bits.
+        mask = 0x0000_FFFF
+        if luma_mode >= 4 {
+            mask = 0x0080_FFFF
+        }
+        this.mb_states_left &= mask
+        this.mb_states_top[args.mbx] &= mask
+        this.mb_dc_nz = 0
+        this.mb_ac_nz = 0
+
+    } else {
+        skip = this.decode_coefficients!(
+                workbuf: args.workbuf, mbx: args.mbx, mby: args.mby,
+                seg: seg, luma_mode: luma_mode)
+    }
+
+    // Motion prediction already filled the cache. Use the final masks,
+    // including the per-block DCs recovered by the inverse Y2 transform.
+    if (ref == 0) or ((this.mb_dc_nz | this.mb_ac_nz) <> 0) {
+        this.reconstruct!(
+                workbuf: args.workbuf, mbx: args.mbx, mby: args.mby,
+                luma_mode: luma_mode, chroma_mode: chroma_mode, intra: ref == 0)
+    }
+
+    this.copy_from_yuv_cache!(
+            workbuf: args.workbuf, mbx: args.mbx, mby: args.mby)
+
+    this.mb_filters[args.mby & 1][args.mbx] = this.filter_parameters(
+            seg: seg, ref: ref, mode: filter_mode, no_y2: luma_mode == 4, skip: skip == 1)
+}
+
+// RFC 6386 Section 11.2. Luma Modes.
+//
+// 0 = B_DC_PRED = predict DC using row above and column to the left.
+// 1 = B_TM_PRED = propagate second differences a la "True Motion".
+// 2 = B_VE_PRED = predict rows using row above.
+// 3 = B_HE_PRED = predict columns using column to the left.
+// 4 = B_PRED    = each Y subblock is independently predicted.
+//
+// Returning (as luma_mode) at least 4 (equivalently, returning B_PRED) means
+// that we use "intra4x4 prediction" (as opposed to "intra16x16 prediction").
+// (luma_mode >= 4) here is equivalent to libwebp's "is_i4x4 == true" and
+// golang.org/x/image/vp8's "usePredY16 == false".
+//
+// The RFC gives an enum in (DC_PRED, V_PRED, H_PRED, TM_PRED, B_PRED) order
+// but the libwebp implementation uses a different one, (B_DC_PRED, B_TM_PRED,
+// B_VE_PRED, B_HE_PRED, B_PRED). Modulo the B_ prefixes, it's DC,V,H,TM versus
+// DC,TM,VE,HE. At some point, the internal enum values were re-assigned after
+// the RFC was written.
+//
+// libwebp also uses B_PRED=10 instead of the RFC's B_PRED=4. We use 4.
+pri func decoder.decode_luma_mode!(workbuf: slice base.u8) base.u32[..= 4] {
+    var v1 : base.u32[..= 1]
+
+    if not this.is_key_frame {
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[0] as base.u32)
+        if v1 == 0 {
+            return 0
+        }
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[1] as base.u32)
+        if v1 == 0 {
+            v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[2] as base.u32)
+            return 2 + v1
+        }
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[3] as base.u32)
+        return 1 + (3 * v1)
+    }
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 145)
+    if v1 == 0 {
+        return 4  // 4=B_PRED. is_i4x4 == true. usePredY16 == false.
+    }
+
+    // Otherwise, is_i4x4 == false. usePredY16 == true.
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 156)
+    if v1 == 0 {
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 163)
+        return 2 * v1  // 0=B_DC_PRED or 2=B_VE_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: 128)
+    return 3 - (2 * v1)  // 3=B_HE_PRED or 1=B_TM_PRED.
+}
+
+// RFC 6386 Section 11.4. Chroma Modes.
+//
+// 0 = B_DC_PRED, etc, the same as the Luma Modes, except there's no B_PRED.
+pri func decoder.decode_chroma_mode!(workbuf: slice base.u8) base.u32[..= 3] {
+    var v1 : base.u32[..= 1]
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[4] as base.u32)
+    if v1 == 0 {
+        return 0  // 0=B_DC_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[5] as base.u32)
+    if v1 == 0 {
+        return 2  // 2=B_VE_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.mode_probs[6] as base.u32)
+    return 3 - (2 * v1)  // 3=B_HE_PRED or 1=B_TM_PRED.
+}
+
+// RFC 6386 Section 11.2. Luma Modes.
+pri func decoder.decode_subblock_modes!(
+        workbuf: slice base.u8,
+        mbx: base.u32[..= 0x3FF],
+        luma_mode: base.u32[..= 4]) {
+    var i         : base.u32
+    var top_mode  : base.u8[..= 9]
+    var left_mode : base.u8[..= 9]
+    var mode      : base.u8[..= 9]
+
+    if args.luma_mode < 4 {
+        this.mb_states_top[args.mbx] = (this.mb_states_top[args.mbx] & 0xFFFF_0000) |
+                ((args.luma_mode as base.u32) * 0x1111)
+        this.mb_states_left = (this.mb_states_left & 0xFFFF_0000) |
+                ((args.luma_mode as base.u32) * 0x1111)
+        return nothing
+    }
+
+    i = 0
+    while i < 16 {
+        if i < 4 {
+            top_mode = CLAMP_NO_MORE_THAN_9[15 & (this.mb_states_top[args.mbx] >> (i * 4))]
+        } else {
+            top_mode = this.mb_subblock_modes[i - 4]
+        }
+
+        if (i & 3) == 0 {
+            left_mode = CLAMP_NO_MORE_THAN_9[15 & (this.mb_states_left >> (i & 12))]
+        } else {
+            left_mode = this.mb_subblock_modes[(i ~mod+ 15) & 15]
+        }
+
+        mode = this.decode_one_subblock_mode!(workbuf: args.workbuf, top_mode: top_mode, left_mode: left_mode)
+        this.mb_subblock_modes[i] = mode
+
+        i += 1
+    }
+
+    this.mb_states_top[args.mbx] = (this.mb_states_top[args.mbx] & 0xFFFF_0000) |
+            ((this.mb_subblock_modes[0xC] as base.u32) << 0x0) |
+            ((this.mb_subblock_modes[0xD] as base.u32) << 0x4) |
+            ((this.mb_subblock_modes[0xE] as base.u32) << 0x8) |
+            ((this.mb_subblock_modes[0xF] as base.u32) << 0xC)
+    this.mb_states_left = (this.mb_states_left & 0xFFFF_0000) |
+            ((this.mb_subblock_modes[0x3] as base.u32) << 0x0) |
+            ((this.mb_subblock_modes[0x7] as base.u32) << 0x4) |
+            ((this.mb_subblock_modes[0xB] as base.u32) << 0x8) |
+            ((this.mb_subblock_modes[0xF] as base.u32) << 0xC)
+}
+
+// RFC 6386 Section 11.3. Subblock Mode Contexts.
+pri func decoder.decode_one_subblock_mode!(
+        workbuf: slice base.u8,
+        top_mode: base.u8[..= 9],
+        left_mode: base.u8[..= 9]) base.u8[..= 9] {
+    var v1 : base.u32[..= 1]
+    var tm : base.u8[..= 9]
+    var lm : base.u8[..= 9]
+
+    tm = args.top_mode
+    lm = args.left_mode
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 0))
+    if v1 == 0 {
+        return 0  // 0=B_DC_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 1))
+    if v1 == 0 {
+        return 1  // 1=B_TM_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 2))
+    if v1 == 0 {
+        return 2  // 2=B_VE_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 3))
+    if v1 == 0 {
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 4))
+        if v1 == 0 {
+            return 3  // 3=B_HE_PRED.
+        }
+
+        v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 5))
+        if v1 == 0 {
+            return 4  // 4=B_RD_PRED.
+        }
+
+        return 5  // 5=B_VR_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 6))
+    if v1 == 0 {
+        return 6  // 6=B_LD_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 7))
+    if v1 == 0 {
+        return 7  // 7=B_VL_PRED.
+    }
+
+    v1 = this.read_bit!(workbuf: args.workbuf, part: 0, prob: this.submode_prob(tm: tm, lm: lm, node: 8))
+    if v1 == 0 {
+        return 8  // 8=B_HD_PRED.
+    }
+
+    return 9  // 9=B_HU_PRED.
+}
+
+pri func decoder.copy_from_yuv_cache!(
+        workbuf: slice base.u8,
+        mbx: base.u32[..= 0x3FF],
+        mby: base.u32[..= 0x3FF]) {
+    var w   : base.u64
+    var i   : base.u32
+    var dst : slice base.u8
+
+    w = ((((args.mby * this.workbuf_yuv_y_stride) + args.mbx) * 16) as base.u64) + 0
+    i = 0
+    while i < 16 {
+        if w < args.workbuf.length() {
+            dst = args.workbuf[w ..]
+            if dst.length() >= 16 {
+                dst[.. 16].copy_from_slice!(s: this.yuv_cache[i + 0x01][0x08 .. 0x18])
+            }
+        }
+        w ~mod+= this.workbuf_yuv_y_stride as base.u64
+        i += 1
+    }
+
+    w = ((((args.mby * this.workbuf_yuv_uv_stride) + args.mbx) * 8) as base.u64) + this.workbuf_yuv_y_end
+    i = 0
+    while i < 8 {
+        if w < args.workbuf.length() {
+            dst = args.workbuf[w ..]
+            if dst.length() >= 8 {
+                dst[.. 8].copy_from_slice!(s: this.yuv_cache[i + 0x12][0x08 .. 0x10])
+            }
+        }
+        w ~mod+= this.workbuf_yuv_uv_stride as base.u64
+        i += 1
+    }
+
+    w = ((((args.mby * this.workbuf_yuv_uv_stride) + args.mbx) * 8) as base.u64) + this.workbuf_yuv_u_end
+    i = 0
+    while i < 8 {
+        if w < args.workbuf.length() {
+            dst = args.workbuf[w ..]
+            if dst.length() >= 8 {
+                dst[.. 8].copy_from_slice!(s: this.yuv_cache[i + 0x12][0x18 .. 0x20])
+            }
+        }
+        w ~mod+= this.workbuf_yuv_uv_stride as base.u64
+        i += 1
+    }
+}

@@ -52,7 +52,7 @@ static const int64_t NS = INT64_C(1000000000);
 
 // State immediately before packet index, once the leading skip is spent.
 // These are header-walk counts. A seek still decodes its origin and all
-// eight reservoir and synthesis warm-up packets.
+// required reservoir and synthesis warm-up packets.
 struct header_point {
   uint64_t index, pos, pts, presented;
 };
@@ -65,6 +65,7 @@ struct mp3_seek_table {
 
 struct stream {
   FILE* file;
+  uint32_t layer, rate, channels;
   uint64_t size;
   uint64_t audio;  // The parser's first byte.
   uint32_t start_skip;
@@ -164,22 +165,20 @@ static uint64_t resync(struct stream* s, uint64_t from) {
   return from;
 }
 
-// Open the stream. Returns NULL or an error; *mp3 reports whether the file
-// is an MPEG audio stream at all.
-static const char* stream_open(struct stream* s, FILE* file, bool* mp3) {
+// A nonzero layer identifies MPEG audio, including unsupported Layer I.
+static const char* stream_open(struct stream* s, FILE* file) {
   memset(s, 0, sizeof *s);
-  *mp3 = false;
   s->file = file;
-  if (_fseeki64(file, 0, SEEK_END)) return "Could not read the MP3 file.";
+  if (_fseeki64(file, 0, SEEK_END)) return "Could not read the MPEG audio file.";
   int64_t size = _ftelli64(file);
-  if (size < 0) return "Could not read the MP3 file.";
+  if (size < 0) return "Could not read the MPEG audio file.";
   s->size = (uint64_t)size;
   s->decoder = malloc(sizeof__wuffs_mp3__decoder());
   s->window = malloc(WINDOW);
   if (!s->decoder || !s->window ||
       wuffs_mp3__decoder__initialize(s->decoder, sizeof__wuffs_mp3__decoder(), WUFFS_VERSION, 0)
           .repr) {
-    return "Could not allocate the MP3 decoder.";
+    return "Could not allocate the MPEG audio decoder.";
   }
   wuffs_mp3__decoder__set_ffmpeg_rounding(s->decoder, mp3_audio_ffmpeg_rounding);
   uint64_t at = skip_id3v2(s);
@@ -207,31 +206,39 @@ static const char* stream_open(struct stream* s, FILE* file, bool* mp3) {
   uint32_t first = header_at(s, s->audio, &header);
   if (!first || !header_at(s, s->audio + first, &next) ||
       !wuffs_mp3__decoder__same_stream(s->decoder, header, next)) {
-    return "This is not an MP3 file.";
+    return "Could not identify an MPEG audio stream.";
   }
-  *mp3 = true;
-  if (wuffs_mp3__decoder__header_layer(s->decoder, header) != 3) {
-    return "MPEG audio Layer I and II are not supported.";
-  }
+  s->layer = wuffs_mp3__decoder__header_layer(s->decoder, header);
+  if (s->layer != 2 && s->layer != 3) return "MPEG audio Layer I is unsupported.";
+  s->rate = wuffs_mp3__decoder__header_sample_rate(s->decoder, header);
+  s->channels = wuffs_mp3__decoder__header_channels(s->decoder, header);
   return NULL;
 }
 
-bool mp3_audio_detect(FILE* source) {
+static unsigned detect_layer(FILE* source) {
   int64_t here = _ftelli64(source);
-  if (here < 0) return false;
+  if (here < 0) return 0;
   uint8_t prefix[WUFFS_SNIFF__MAX_PREFIX];
-  bool found = false;
-  // A container can itself hold consecutive MP3 frames near the start.
+  unsigned layer = 0;
+  // A container can itself hold consecutive MPEG audio frames near the start.
   size_t n = _fseeki64(source, 0, SEEK_SET) ? 0 : fread(prefix, 1, sizeof prefix, source);
   if (n >= 8 && !(wuffs_sniff__prefix(slice(prefix, n)) & WUFFS_SNIFF__SKIP_MP3_AAC)) {
     struct stream s;
-    bool mp3;
-    stream_open(&s, source, &mp3);
-    found = mp3;
+    stream_open(&s, source);
+    layer = s.layer;
     stream_close(&s);
   }
-  if (_fseeki64(source, here, SEEK_SET)) return false;
-  return found;
+  if (_fseeki64(source, here, SEEK_SET)) return 0;
+  return layer;
+}
+
+unsigned mpeg_audio_layer(FILE* source) {
+  unsigned layer = detect_layer(source);
+  return layer == 2 || layer == 3 ? layer : 0;
+}
+
+bool mp3_audio_detect(FILE* source) {
+  return detect_layer(source) != 0;
 }
 
 // The packet that starts at pos, as mpegaudio_parser.c cuts it. False at the
@@ -265,6 +272,15 @@ static bool next_packet(struct stream* s, uint64_t pos, struct packet* k) {
       k->size = wuffs_mp3__decoder__header_frame_size(s->decoder, header);
       k->header = header;
       k->samples = wuffs_mp3__decoder__header_samples(s->decoder, header);
+      // Layer II requires a complete frame. Use one decision for duration,
+      // seeking and playback, before the decoder touches synthesis history.
+      if (s->layer == 2 &&
+          (k->size > s->size - k->frame ||
+           wuffs_mp3__decoder__header_layer(s->decoder, header) != 2 ||
+           wuffs_mp3__decoder__header_sample_rate(s->decoder, header) != s->rate ||
+           wuffs_mp3__decoder__header_channels(s->decoder, header) != s->channels)) {
+        k->decodable = false;
+      }
       return true;
     }
     at += offset;
@@ -346,8 +362,10 @@ static uint32_t decode_packet(struct run* run, const struct packet* k) {
   const uint8_t* p = window_at(s, k->frame, &available);
   if (available < 4) return 0;
   size_t n = available < k->size ? available : k->size;
-  wuffs_base__status status = wuffs_mp3__decoder__decode(s->decoder, slice(p, n),
-                                                         slice(run->pcm, sizeof run->pcm));
+  wuffs_base__slice_u8 dst = slice(run->pcm, sizeof run->pcm);
+  wuffs_base__status status = s->layer == 2
+      ? wuffs_mp3__decoder__decode_layer2(s->decoder, slice(p, n), dst)
+      : wuffs_mp3__decoder__decode(s->decoder, slice(p, n), dst);
   if (status.repr) return 0;
   uint32_t rate = wuffs_mp3__decoder__sample_rate(s->decoder);
   unsigned channels = wuffs_mp3__decoder__channels(s->decoder);
@@ -366,7 +384,7 @@ static enum audio_decode_result present(struct run* run, uint32_t from, uint32_t
     uint32_t n = to - done < CHUNK ? to - done : CHUNK;
     int64_t begin_ns;
     if (!time_at(position, run->rate, &begin_ns)) {
-      run->detail = "MP3 audio exceeds the playback clock range.";
+      run->detail = "MPEG audio exceeds the playback clock range.";
       return AUDIO_DECODE_ERROR;
     }
     enum audio_decode_result step = aac_pcm_present_s16(
@@ -407,7 +425,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   struct run* run = calloc(1, sizeof *run);
   if (!run) {
-    *detail = "Could not allocate the MP3 audio state.";
+    *detail = "Could not allocate the MPEG audio state.";
     return AUDIO_DECODE_ERROR;
   }
   run->emit = emit;
@@ -415,23 +433,20 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   run->context = context;
   struct stream* s = &run->s;
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
-  bool mp3;
-  const char* error = stream_open(s, source, &mp3);
+  const char* error = stream_open(s, source);
   if (error) {
     *detail = error;
-    if (!mp3) result = AUDIO_DECODE_NO_TRACK;
+    if (!s->layer) result = AUDIO_DECODE_NO_TRACK;
     goto done;
   }
 
   // Seeking: the packet index of the first frame to present, from a walk of
   // the headers that counts the samples each would present.
-  uint64_t target = 0, present_from = 0;
+  uint64_t target = 0, present_from = 0, warm_from = 0;
   struct header_point origin = {0}, jump = {0};
   if (start_ns != INT64_MIN && start_ns > 0) {
     struct packet k;
-    uint32_t header;
-    uint32_t rate = header_at(s, s->audio, &header)
-                        ? wuffs_mp3__decoder__header_sample_rate(s->decoder, header) : 0;
+    uint32_t rate = s->rate;
     if (rate) {
       uint64_t sample = (uint64_t)(start_ns / NS) * rate +
                         (uint64_t)(start_ns % NS) * rate / (uint64_t)NS;
@@ -452,6 +467,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
         present_from = index;
         break;
       }
+      if (to > from) warm_from = index;
       presented += to - from;
       pts += k.samples;
       pos = packet_end(s, &k);
@@ -474,6 +490,15 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
   }
 
+  // Layer II needs the last complete frame to refill all 16 synthesis
+  // slots. The optional fixed-point oracle carries a rounding remainder
+  // across frames, so it must run from the beginning for an exact seek.
+  if (s->layer == 3) {
+    warm_from = present_from > WARM_FRAMES ? present_from - WARM_FRAMES : 0;
+  } else if (mp3_audio_ffmpeg_rounding) {
+    warm_from = 0;
+  }
+
   uint64_t pos = s->audio, position = 0, skip = s->start_skip, pts = 0, index = 0;
   s->short_read = present_from != 0;
   bool first = true, skipped = false, gap = false;
@@ -489,7 +514,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     // seek are skipped without decoding, except the last few, which restore
     // the bit reservoir, IMDCT overlap and synthesis window.
     bool show = first || current >= present_from;
-    bool warm = !show && current + WARM_FRAMES >= present_from;
+    bool warm = !show && current >= warm_from;
     uint32_t samples = 0, from = 0, to = 0;
     if (show || warm) {
       if (gap) wuffs_mp3__decoder__flush(s->decoder);
@@ -533,7 +558,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     // second walk with the decoder's actual skip and sample counts.
     if (index == origin.index && pos == origin.pos && pts == origin.pts &&
         position == origin.presented && !skip && !s->read_failed &&
-        jump.index > index && jump.index + WARM_FRAMES <= present_from) {
+        jump.index > index && jump.index <= warm_from) {
       gap = true;
       skipped = jump.presented > position;
       s->short_read = true;
@@ -544,7 +569,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
   }
   if (first) {
-    *detail = "No MP3 frame decodes.";
+    *detail = "No MPEG audio frame decodes.";
     result = AUDIO_DECODE_ERROR;
     goto done;
   }
@@ -582,10 +607,10 @@ bool mp3_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
   struct run* run = calloc(1, sizeof *run);
   if (!run) return false;
   struct stream* s = &run->s;
-  bool mp3, found = false;
+  bool found = false;
   uint32_t rate = 0;
   uint64_t presented = 0;
-  if (!stream_open(s, source, &mp3)) {
+  if (!stream_open(s, source)) {
     uint64_t pos = s->audio, skip = s->start_skip, pts = 0, index = 0;
     bool compatible = true;
     struct packet k;
@@ -594,7 +619,7 @@ bool mp3_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
       uint32_t from = 0, to = 0;
       if (k.decodable && !k.tag && k.size) {
         uint32_t r = wuffs_mp3__decoder__header_sample_rate(s->decoder, k.header);
-        if (wuffs_mp3__decoder__header_layer(s->decoder, k.header) == 3) {
+        if (wuffs_mp3__decoder__header_layer(s->decoder, k.header) == s->layer) {
           if (!rate) rate = r;
           if (r == rate) kept(run, &skip, pts, k.samples, &from, &to);
           else compatible = false;

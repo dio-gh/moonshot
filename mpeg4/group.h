@@ -1,0 +1,30 @@
+// Optional parallel B output for inspected single-unit MPEG-4 packets.
+// The caller owns the serial decoder and always decodes anchors on it.
+#ifndef MOONSHOT_MPEG4_GROUP_H
+#define MOONSHOT_MPEG4_GROUP_H
+
+#include "../classic/codec.h"
+
+enum { M4_B_SLOTS = 2 };
+struct m4_group;
+struct m4_result {
+  struct vp9_play_frame frame;
+  const char* error;
+};
+
+// Begin after decoding the first anchor. Follow every decoded anchor,
+// including the first. Any resource failure permits falling back to
+// serial decode after running the retained B pictures, if any.
+struct m4_group* m4_group_open(void* decoder, const struct classic_config* config, bool indexed);
+void m4_group_close(struct m4_group* g);
+bool m4_group_follow(struct m4_group* g, const uint8_t* src, size_t size);
+bool m4_group_retain(struct m4_group* g, unsigned slot, const uint8_t* src, size_t size);
+
+// Decode 1..M4_B_SLOTS retained B pictures in parallel with an optional
+// next anchor. Returns only after joining all workers. The caller must
+// honor output and error order. Each B is borrowed until the next run
+// or close. The anchor follows the normal serial decoder borrowing rule.
+void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
+                  const uint8_t* src, size_t size, struct m4_result* anchor);
+
+#endif

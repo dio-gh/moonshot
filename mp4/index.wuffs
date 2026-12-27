@@ -311,6 +311,7 @@ pub struct entry_fields?(
         v_transfer   : base.u32,
         v_matrix     : base.u32,
         v_full_range : base.bool,
+        v_object_type : base.u32,
 ) + (
         fields : field_reader,
 )
@@ -400,6 +401,22 @@ pub func entry_fields.data_reference_index(src: roslice base.u8) base.u32 {
         return 0
     }
     return ((args.src[6] as base.u32) << 8) | (args.src[7] as base.u32)
+}
+
+// ISO/IEC 14496-12 VisualSampleEntry. Width and height are consecutive
+// 16-bit integers. A pasp box specifies the relative pixel spacing.
+pub func entry_fields.visual_size(src: roslice base.u8) base.u32 {
+    if args.src.length() < 78 {
+        return 0
+    }
+    return this.fields.u32_at(src: args.src, at: 24)
+}
+
+pub func entry_fields.pixel_spacing(src: roslice base.u8) base.u64 {
+    if args.src.length() < 8 {
+        return 0
+    }
+    return this.fields.u64_at(src: args.src, at: 0)
 }
 
 // An avcC or hvcC of configuration version 1 and at least 7 or 23 bytes.
@@ -575,13 +592,33 @@ pri func entry_fields.descriptor!(src: roslice base.u8, pos: base.u64, end: base
 // stream, holding a decoder specific descriptor of at least 2 bytes. Its
 // span is start and length.
 pub func entry_fields.esds_config!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.esds!(src: args.src, visual: false)
+    return status
+}
+
+// For mp4v, objectTypeIndication distinguishes Visual, MPEG-1, MPEG-2
+// and JPEG. Some streams initialize entirely from in-band headers.
+pub func entry_fields.esds_video!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.esds!(src: args.src, visual: true)
+    return status
+}
+
+pub func entry_fields.object_type() base.u32 {
+    return this.v_object_type
+}
+
+pri func entry_fields.esds!(src: roslice base.u8, visual: base.bool) base.status {
     var end : base.u64
     var at : base.u64
     var es_end : base.u64
     var decoder_end : base.u64
+    var stream_type : base.u32
 
     this.v_start = 0
     this.v_length = 0
+    this.v_object_type = 0
     end = args.src.length()
     if (end < 4) or (this.fields.u32_at(src: args.src, at: 0) <> 0) {
         return "#invalid box payload"
@@ -591,19 +628,30 @@ pub func entry_fields.esds_config!(src: roslice base.u8) base.status {
         return "#invalid box payload"
     }
     es_end = at ~sat+ this.v_length
-    // Dependencies, URLs and OCR need semantics outside a self-contained AAC
-    // track.
+    // Dependencies, URLs and OCR require more than a self-contained track.
     if (this.byte_at(src: args.src, at: at ~sat+ 2) & 0xE0) <> 0 {
         return "#invalid box payload"
     }
     at = this.descriptor!(src: args.src, pos: at ~sat+ 3, end: es_end, tag: 4)
-    if (at == 0) or (this.v_length < 13) or (this.byte_at(src: args.src, at: at) <> 0x40) or
-            ((this.byte_at(src: args.src, at: at ~sat+ 1) >> 2) <> 5) {
+    if (at == 0) or (this.v_length < 13) {
+        return "#invalid box payload"
+    }
+    this.v_object_type = this.byte_at(src: args.src, at: at)
+    stream_type = this.byte_at(src: args.src, at: at ~sat+ 1) >> 2
+    if args.visual {
+        if stream_type <> 4 {
+            return "#invalid box payload"
+        }
+        if this.v_length == 13 {
+            this.v_length = 0
+            return ok
+        }
+    } else if (this.v_object_type <> 0x40) or (stream_type <> 5) {
         return "#invalid box payload"
     }
     decoder_end = at ~sat+ this.v_length
     at = this.descriptor!(src: args.src, pos: at ~sat+ 13, end: decoder_end, tag: 5)
-    if (at == 0) or (this.v_length < 2) {
+    if (at == 0) or ((not args.visual) and (this.v_length < 2)) {
         this.v_length = 0
         return "#invalid box payload"
     }

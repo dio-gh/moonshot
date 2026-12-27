@@ -1,0 +1,222 @@
+// Synthesis in integer arithmetic. A transform covers K frequency bins and
+// 2K time samples (K = 2048 down to 128). Each channel has one complex FFT;
+// the two half-bin shifts become rotations on the input and the output.
+// Preserve 40 fractional PCM bits across complementary sine windows.
+
+// Multiply a signed word by a signed Q62 weight. With radix 2^31, the
+// high product is already in output units. The cross terms and the top
+// half of the low product fit in a signed word (|x| < 2^62, |y| <= 2^62).
+pri func decoder.product(x: base.u64, y: base.u64) base.u64 {
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+    var mid : base.u64
+
+    a = this.util.sign_extend_rshift_u64(a: args.x, n: 31)
+    b = args.x & 0x7FFF_FFFF
+    c = this.util.sign_extend_rshift_u64(a: args.y, n: 31)
+    d = args.y & 0x7FFF_FFFF
+    mid = (a ~mod* d) ~mod+ (b ~mod* c)
+    mid ~mod+= ((b * d) >> 31) + 0x4000_0000
+    return (a ~mod* c) ~mod+ this.util.sign_extend_rshift_u64(a: mid, n: 31)
+}
+
+pri func decoder.cosine(phase: base.u32) base.u64 {
+    var pos : base.u32[..= 4096]
+    var v : base.u64
+
+    pos = args.phase & 4095
+    if (args.phase & 4096) <> 0 {
+        pos = 4096 - pos
+    }
+    v = COSINE[pos]
+    if ((args.phase ~mod+ 4096) & 8192) <> 0 {
+        return 0 ~mod- v
+    }
+    return v
+}
+
+// A complex radix-two butterfly. After each stage, reserve room for the
+// next rotation and sum. Adjust the binary point only when necessary.
+pri func decoder.fft!(length: base.u32[..= 4096]) {
+    var half : base.u32
+    var phase_step : base.u32
+    var group : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var phase : base.u32
+    var cosine : base.u64
+    var sine : base.u64
+    var a : base.u64
+    var b : base.u64
+    var u : base.u64
+    var v : base.u64
+    var peak : base.u64
+
+    half = 1
+    phase_step = 8192
+    while (half < args.length) and (half <= 2048) {
+        group = 0
+        peak = 0
+        while group < args.length {
+            phase = 0
+            k = 0
+            while (k < half) and (k < 2048) {
+                i = (group ~mod+ k) & 4095
+                j = (i ~mod+ half) & 4095
+                a = this.real[j]
+                b = this.imag[j]
+                u = a
+                v = b
+                if phase <> 0 {
+                    cosine = this.cosine(phase: phase)
+                    sine = this.cosine(phase: 4096 ~mod- phase)
+                    u = this.product(x: a, y: cosine) ~mod- this.product(x: b, y: sine)
+                    v = this.product(x: b, y: cosine) ~mod+ this.product(x: a, y: sine)
+                }
+                a = this.real[i]
+                b = this.imag[i]
+                this.real[i] = a ~mod+ u
+                this.imag[i] = b ~mod+ v
+                this.real[j] = a ~mod- u
+                this.imag[j] = b ~mod- v
+                peak |= (this.real[i] ~mod+ 0x2000_0000_0000_0000) | (this.imag[i] ~mod+ 0x2000_0000_0000_0000)
+                peak |= (this.real[j] ~mod+ 0x2000_0000_0000_0000) | (this.imag[j] ~mod+ 0x2000_0000_0000_0000)
+                phase ~mod+= phase_step
+                k += 1
+            }
+            group ~sat+= half ~mod* 2
+        }
+        if (peak >> 62) <> 0 {
+            this.fraction ~sat-= 2
+            i = 0
+            while (i < args.length) and (i < 4096) {
+                this.real[i] = this.util.sign_extend_rshift_u64(a: this.real[i] ~mod+ 2, n: 2)
+                this.imag[i] = this.util.sign_extend_rshift_u64(a: this.imag[i] ~mod+ 2, n: 2)
+                i += 1
+            }
+        }
+        phase_step >>= 1
+        half ~mod<<= 1
+    }
+}
+
+// Weight of one half-window, indexed from the outside edge towards the
+// centre. A shorter neighbour leaves a zero wing and a unit plateau.
+pri func decoder.window(i: base.u32, size: base.u32, other: base.u32) base.u64 {
+    var n : base.u32
+    var offset : base.u32
+    var phase : base.u32
+
+    n = args.size.min(no_more_than: args.other)
+    offset = (args.size ~sat- n) >> 1
+    if args.i < offset {
+        return 0
+    }
+    if (args.i ~sat- offset) >= n {
+        return 0x4000_0000_0000_0000
+    }
+    phase = ((((args.i ~mod- offset) ~mod* 2) ~mod+ 1) ~mod* 2048) / n.max(no_less_than: 1)
+    return this.cosine(phase: 4096 ~mod- phase)
+}
+
+pri func decoder.synthesize!(channel: base.u32[..= 1], start: base.u32, gain: base.u32[..= 160],
+        stereo: base.bool) base.status {
+    var size : base.u32[..= 2048]
+    var d : base.u32[..= 4]
+    var k : base.u32
+    var j : base.u32
+    var t : base.u32
+    var step : base.u32
+    var phase : base.u32
+    var other : base.u32
+    var offset : base.u32
+    var value : base.u64
+    var scale : base.u64
+    var bits : base.u32
+    var shift : base.u32[..= 63]
+    var any : base.u64
+
+    d = this.current.min(no_more_than: 4)
+    size = (2048 as base.u32) >> d
+    step = (1 as base.u32) << d
+    this.fraction = FRACTION[args.gain] as base.u32
+    if this.noise_bands <> 0 {
+        this.fraction = 32
+    }
+    // V1 scales the spectrum by sqrt(K/2). Multiply by 32 through
+    // the binary point, with a further factor 1/sqrt(2) for 1024 bins.
+    if this.version_one {
+        this.fraction ~sat-= 5
+    }
+    while (k < size) and (k < 2048) {
+        value = this.levels[(args.channel << 11) + k]
+        if args.stereo {
+            if args.channel == 0 {
+                value ~mod+= this.levels[2048 + k]
+            } else {
+                value = this.levels[k] ~mod- value
+            }
+        }
+        if this.version_one and (size == 1024) {
+            value = this.product(x: value, y: 3260954456333195553)
+        }
+        any |= value
+        // The zero-padded upper half occupies the odd positions in
+        // bit-reversed order, leaving one even position per coefficient.
+        t = k
+        t = ((t & 0x0555) << 1) | ((t & 0x0AAA) >> 1)
+        t = ((t & 0x0333) << 2) | ((t & 0x0CCC) >> 2)
+        t = ((t & 15) << 8) | (t & 240) | ((t >> 8) & 15)
+        j = (t >> d) & 4094
+        phase = (((k * 2) + 1) * (size + 1)) ~mod* step
+        this.real[j] = this.product(x: value, y: this.cosine(phase: phase))
+        this.imag[j] = this.product(x: value, y: this.cosine(phase: 4096 ~mod- phase))
+        this.real[j + 1] = 0
+        this.imag[j + 1] = 0
+        k += 1
+    }
+    if any == 0 {
+        return ok
+    }
+    this.fft!(length: size * 2)
+    // The IMDCT is 2/K times the real part of the rotated FFT.
+    bits = (this.fraction ~sat+ 10) ~sat- d
+    offset = (args.start ~mod+ (this.frame_size >> 1)) ~mod- (size >> 1)
+    other = (2048 as base.u32) >> (this.previous & 7)
+    t = 0
+    while (t < (size * 2)) and (t < 4096) {
+        if t == size {
+            other = (2048 as base.u32) >> (this.following & 7)
+        }
+        j = t
+        if t >= size {
+            j = ((size * 2) ~sat- 1) ~sat- t
+        }
+        scale = this.window(i: j, size: size, other: other)
+        phase = t ~mod* (step ~mod* 2)
+        value = this.product(x: this.real[t], y: this.cosine(phase: phase)) ~mod-
+                this.product(x: this.imag[t], y: this.cosine(phase: 4096 ~mod- phase))
+        value = this.product(x: value, y: scale)
+        if bits > 40 {
+            shift = (bits ~sat- 40) & 63
+            value ~mod+= (1 as base.u64) << ((shift ~sat- 1) & 63)
+            value = this.util.sign_extend_rshift_u64(a: value, n: shift)
+        } else if bits < 40 {
+            shift = (40 ~sat- bits) & 63
+            if ((value ~mod+ ((1 as base.u64) << (60 ~sat- shift))) >> (61 ~sat- shift)) <> 0 {
+                return "#WMA synthesis out of range"
+            }
+            value ~mod<<= shift
+        }
+        j = ((offset ~mod+ t) ~mod* 2) ~mod+ args.channel
+        if j >= 8192 {
+            return "#invalid WMA transform block"
+        }
+        this.overlap[j] ~mod+= value
+        t += 1
+    }
+    return ok
+}

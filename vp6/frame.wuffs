@@ -1,0 +1,248 @@
+// The uncompressed packet prefix gives the coded (macroblock-aligned)
+// extent on a key frame and optionally locates a second arithmetic
+// stream. The FLV crop is applied separately by the host.
+pub func decoder.header!(src: roslice base.u8) base.u32 {
+    var p : base.u64
+    var tail : roslice base.u8
+    var split : base.bool
+
+    if (args.src.length() < 2) or (args.src.length() > 0x7FFF_FFFF) {
+        return 0
+    }
+    this.key = (args.src[0] & 128) == 0
+    this.quant = ((args.src[0] as base.u32) >> 1) & 63
+    p = 1
+    if this.key {
+        this.version = (args.src[1] as base.u32) >> 3
+        this.profile = ((args.src[1] as base.u32) >> 1) & 3
+        if ((args.src[1] & 1) <> 0) or (this.version < 6) or
+                (this.version > 8) or ((this.profile <> 0) and (this.profile <> 3)) {
+            return 0
+        }
+        p = 2
+    }
+    split = ((args.src[0] & 1) <> 0) or (this.profile == 0)
+    this.split = args.src.length() as base.u32
+    if split {
+        if p > args.src.length() {
+            return 0
+        }
+        tail = args.src[p ..]
+        if tail.length() < 2 {
+            return 0
+        }
+        this.split = tail.peek_u16be() as base.u32
+        if (this.split as base.u64) >= args.src.length() {
+            return 0
+        }
+        p ~mod+= 2
+    }
+    if this.key {
+        if p > args.src.length() {
+            return 0
+        }
+        tail = args.src[p ..]
+        if tail.length() < 4 {
+            return 0
+        }
+        this.height = (tail[0] as base.u32) * 16
+        this.width = (tail[1] as base.u32) * 16
+        p ~mod+= 4
+    }
+    if (this.width == 0) or (this.height == 0) or (p >= (this.split as base.u64)) {
+        return 0
+    }
+    this.dual = split
+    this.bad = false
+    this.control.bad = false
+    if split {
+        this.control.start!(src: args.src, begin: (p & 15) as base.u32, end: this.split)
+        this.tokens.start!(src: args.src, begin: this.split, end: (args.src.length() & 0x7FFF_FFFF) as base.u32)
+    } else {
+        this.tokens.start!(src: args.src, begin: (p & 15) as base.u32, end: this.split)
+    }
+    if this.key {
+        return 1
+    }
+    return 2
+}
+
+pub func decoder.dimensions() base.u32 {
+    return (this.width << 16) | this.height
+}
+
+pri func decoder.picture_controls!(src: roslice base.u8) base.bool {
+    var v : base.u32
+    var change : base.bool
+
+    this.pixels.quant = this.quant
+    this.pixels.loop = false
+    if this.key {
+        this.inter_reset!()
+        this.golden = true
+        this.pixels.filter = 0
+        v = this.bits!(src: args.src, n: 2)
+        change = this.profile <> 0
+    } else {
+        v = this.bit!(src: args.src, p: 128)
+        this.golden = v <> 0
+        if this.profile <> 0 {
+            v = this.bit!(src: args.src, p: 128)
+            if v <> 0 {
+                this.pixels.loop = true
+                v = this.bit!(src: args.src, p: 128)
+            }
+            if this.version == 8 {
+                v = this.bit!(src: args.src, p: 128)
+                change = v <> 0
+            }
+        }
+    }
+    if change {
+        v = this.bit!(src: args.src, p: 128)
+        if v <> 0 {
+            this.pixels.filter = 2
+            this.pixels.variance = this.bits!(src: args.src, n: 5)
+            this.pixels.distance = this.bits!(src: args.src, n: 3)
+        } else {
+            this.pixels.filter = this.bit!(src: args.src, p: 128)
+        }
+        this.pixels.taps = 16
+        if this.version == 8 {
+            this.pixels.taps = this.bits!(src: args.src, n: 4)
+        }
+    }
+    // Huffman token streams require a different coefficient reader.
+    v = this.bit!(src: args.src, p: 128)
+    this.huffman = v <> 0
+    if this.huffman and (not this.dual) {
+        return false
+    }
+    if not this.key {
+        this.inter_setup!(src: args.src)
+    }
+    this.update!(src: args.src)
+    if this.huffman {
+        this.init_codes!()
+    }
+    return (not this.control.bad) and (not this.tokens.bad) and (not this.bad)
+}
+
+// An entire padded planar 4:2:0 picture is kept as a prediction source,
+// including samples outside the display crop. Result 2 refreshes both
+// last-picture and golden-picture references.
+pub func decoder.picture!(src: roslice base.u8, dst: slice base.u8,
+        last: roslice base.u8, anchor: roslice base.u8) base.u32 {
+    var area : base.u32
+    var size : base.u64
+    var i : base.u32
+    var j : base.u32
+    var mx : base.u32
+    var my : base.u32
+    var b : base.u32
+    var ref : base.u32[..= 2]
+    var mode : base.u32
+    var w : base.u32
+    var h : base.u32
+    var x : base.u32
+    var y : base.u32
+    var pos : base.u64
+    var plane : base.u64
+    var valid : base.bool
+    var out : slice base.u8
+    var prev : roslice base.u8
+
+    area = this.width * this.height
+    size = (area as base.u64) + ((area as base.u64) >> 1)
+    if (area == 0) or (size > args.dst.length()) or (size > args.last.length()) or
+            (size > args.anchor.length()) {
+        return 0
+    }
+    valid = this.picture_controls!(src: args.src)
+    if not valid {
+        return 0
+    }
+    while i < 3 {
+        j = 0
+        while j < 3,
+                inv i < 3, {
+            this.previous[i][j] = 0
+            j ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    this.previous[1][0] = 128
+    this.previous[2][0] = 128
+    i = 0
+    while i < 1024 {
+        this.above[i] = 0
+        i ~mod+= 1
+    }
+    while my < (this.height >> 4) {
+        i = 0
+        while i < 4 {
+            this.left[i] = 0
+            i ~mod+= 1
+        }
+        mx = 0
+        while mx < (this.width >> 4) {
+            ref = 0
+            if not this.key {
+                mode = this.inter_mb!(src: args.src, mbx: mx, mby: my, width: this.width >> 4)
+                if mode > 2 {
+                    return 0
+                }
+                ref = mode
+            }
+            b = 0
+            while b < 6 {
+                if b < 4 {
+                    w = this.width
+                    h = this.height
+                    x = (mx ~mod* 16) ~mod+ ((b & 1) * 8)
+                    y = (my ~mod* 16) ~mod+ ((b >> 1) * 8)
+                    plane = 0
+                } else {
+                    w = this.width >> 1
+                    h = this.height >> 1
+                    x = mx ~mod* 8
+                    y = my ~mod* 8
+                    plane = area as base.u64
+                    if b == 5 {
+                        plane ~mod+= (area >> 2) as base.u64
+                    }
+                }
+                pos = plane ~mod+ (((y ~mod* w) ~mod+ x) as base.u64)
+                if pos > args.dst.length() {
+                    return 0
+                }
+                out = args.dst[pos ..]
+                if ref <> 0 {
+                    if (plane > args.last.length()) or (plane > args.anchor.length()) {
+                        return 0
+                    }
+                    if ref == 1 {
+                        prev = args.last[plane ..]
+                    } else {
+                        prev = args.anchor[plane ..]
+                    }
+                    this.pixels.predict!(dst: out, src: prev, width: w, height: h,
+                            x: x, y: y, dx: this.motion.xy[b][0], dy: this.motion.xy[b][1],
+                            chroma: b >= 4)
+                }
+                this.coefficients!(src: args.src, mbx: mx, block: b, ref: ref)
+                if this.tokens.bad or this.control.bad or this.bad {
+                    return 0
+                }
+                this.pixels.reconstruct!(dst: out, stride: w, inter: ref <> 0)
+                b ~mod+= 1
+            }
+            mx ~mod+= 1
+        }
+        my ~mod+= 1
+    }
+    if this.golden {
+        return 2
+    }
+    return 1
+}

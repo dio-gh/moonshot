@@ -104,7 +104,7 @@ void hdr_frame_end(struct hdr_frame* h) {
 // picture. Convert those with exactly the same Wuffs operation as the full
 // row. Center coordinates and the single Q16 rounding match vp9render.cpp.
 static unsigned position_q8(unsigned i, unsigned extent, unsigned target) {
-  // At 8192 source pixels the numerator can require 33 bits.
+  // At 16383 source pixels the numerator can require 35 bits.
   return (unsigned)(((2ULL * i + 1) * extent * 128 + target / 2) / target - 128);
 }
 
@@ -130,10 +130,9 @@ static uint32_t hdr_tap(const struct hdr_frame* h, unsigned x, unsigned y) {
 static bool hdr_sampled_rows(const struct hdr_frame* h, uint32_t first, uint32_t end) {
   const struct vp9_play_frame* f = h->f;
   // At least 2:1 on both axes ensures both taps are inside the frame,
-  // even when an endpoint has zero weight. Samples are native viewer
-  // planes, limited to 8192 on each axis.
+  // even when an endpoint has zero weight.
   if (!h->width || !h->height || h->width > f->width / 2 || h->height > f->height / 2 ||
-      f->width > 8192 || f->height > 8192) return false;
+      !vp9_play_valid_frame_dimensions(f)) return false;
   unsigned bits = h->hdr10 ? 10 : 8, mask = (1u << bits) - 1;
   for (uint32_t j = first; j < end && j < h->height; ++j) {
     unsigned yq = position_q8(j, f->height, h->height);

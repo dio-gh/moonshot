@@ -8,9 +8,8 @@
 
 #include "mp4_index.h"
 
-// Recognize the common ISO BMFF entry point by ftyp or a leading QuickTime
-// moov/rmra (for explicit refusal). mp4_file_type_prefix uses Wuffs to
-// read both headers.
+// Recognize ftyp or a legacy QuickTime movie prefix. mp4_file_type_prefix
+// uses the Wuffs box header reader for both.
 // A successful match only selects a parser. mp4_index_open validates it.
 // The FILE's position is preserved. The caller excludes concurrent access.
 static inline bool

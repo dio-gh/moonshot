@@ -1,0 +1,253 @@
+// Position-dependent inverse quantization from US7263232B2, Fig. 24.
+// The index is the position in scan order, including DC.
+pri const X8_SCALE : roarray[64] base.u16 = [
+    256, 256, 256, 256, 256, 256, 259, 262,
+    265, 269, 272, 275, 278, 282, 285, 288,
+    292, 295, 299, 303, 306, 310, 314, 317,
+    321, 325, 329, 333, 337, 341, 345, 349,
+    353, 358, 362, 366, 371, 375, 379, 384,
+    389, 393, 398, 403, 408, 413, 417, 422,
+    428, 433, 438, 443, 448, 454, 459, 465,
+    470, 476, 482, 488, 493, 499, 505, 511,
+]
+
+// WMV8 spatially predicted key pictures. Entropy tables are selected
+// lazily on the first occurrence of each context in raster order.
+pri func decoder.x8_word!(src: roslice base.u8, slot: base.u32[..= 7]) base.u32 {
+    var pos : base.u32
+    var t : base.u32
+    var id : base.u32
+
+    pos = this.x8_books[args.slot] as base.u32
+    if pos == 0 {
+        if args.slot == 0 {
+            if this.quant <= 12 {
+                t = this.bits!(src: args.src, n: 2)
+                id = 48 + (t & 3)
+            } else {
+                t = this.bit!(src: args.src)
+                id = 52 + (t & 1)
+            }
+        } else {
+            t = this.bits!(src: args.src, n: 3)
+            id = t & 7
+            if this.quant > 12 {
+                id ~mod+= 8
+            }
+            if args.slot >= 6 {
+                id ~mod+= 32
+            } else if args.slot >= 4 {
+                id ~mod+= 16
+            }
+        }
+        if id >= 54 {
+            this.bad = true
+            return 0
+        }
+        pos = X8_ROOT[id] as base.u32
+        this.x8_books[args.slot] = pos as base.u16
+    }
+    // Internal links point strictly backwards in the array.
+    while (pos <> 0) and (pos < 2161) {
+        t = this.bit!(src: args.src)
+        id = X8_NODES[(pos * 2) + (t & 1)] as base.u32
+        if id >= 32768 {
+            return id & 32767
+        }
+        if id >= pos {
+            break
+        }
+        pos = id
+    }
+    this.bad = true
+    return 0
+}
+
+pri func decoder.x8_coefficients!(src: roslice base.u8, chroma: base.bool, count: base.u32,
+        direction: base.u32, rank: base.u32) base.u32 {
+    var t : base.u32
+    var slot : base.u32[..= 7]
+    var symbol : base.u32
+    var dc : base.u32
+    var q : base.u32
+    var pos : base.u32
+    var run : base.u32
+    var level : base.u32
+    var nz : base.u32
+    var terminal : base.bool
+    var order : base.u32
+
+    this.clear_block!()
+    q = this.quant
+    slot = 1
+    if args.chroma {
+        slot = 3
+        q = ((this.quant * 9) + 3) >> 3
+    } else if args.count <> 0 {
+        slot = 2
+    }
+    symbol = this.x8_word!(src: args.src, slot: slot)
+    t = this.bits!(src: args.src, n: (symbol >> 8) & 7)
+    dc = ((symbol & 255) ~mod+ t) ~mod* q
+    if dc <> 0 {
+        t = this.bit!(src: args.src)
+        if t <> 0 {
+            dc = 0 ~mod- dc
+        }
+    }
+    this.coeffs[0] = dc
+    if (symbol & 2048) == 0 {
+        return 0
+    }
+
+    // Modes advancing horizontally or vertically prefer one of the
+    // asymmetric scans. Other modes use the ordinary inter scan.
+    if (args.direction == 1) or (args.direction == 7) or
+            (args.direction == 8) or (args.direction == 11) {
+        order = 2
+    } else if (args.direction == 3) or (args.direction == 4) or
+            (args.direction == 5) or (args.direction == 10) {
+        order = 1
+    }
+    while nz < 63 {
+        if args.chroma {
+            slot = 7
+        } else if args.rank > 4 {
+            slot = 6
+        } else if (nz + 1) < args.count {
+            slot = 4
+        } else {
+            slot = 5
+        }
+        symbol = this.x8_word!(src: args.src, slot: slot)
+        if symbol <= 7 {
+            t = this.bits!(src: args.src, n: symbol & 7)
+            level = t ~mod+ 1
+            run = this.bits!(src: args.src, n: 6)
+            t = this.bit!(src: args.src)
+            terminal = t <> 0
+        } else {
+            level = (symbol >> 6) & 63
+            run = symbol & 63
+            terminal = (symbol & 4096) <> 0
+        }
+        pos ~sat+= run ~mod+ 1
+        if this.bad or (pos > 63) {
+            this.bad = true
+            return 0
+        }
+        level = (level ~mod* (this.quant * 2)) ~mod+ ((this.quant ~sat- 1) | 1)
+        t = this.bit!(src: args.src)
+        if t <> 0 {
+            level = 0 ~mod- level
+        }
+        if this.x8_weight and (args.chroma or (args.rank > 2)) {
+            level = this.util.sign_extend_rshift_u32(a: level ~mod* (X8_SCALE[pos & 63] as base.u32), n: 8)
+        }
+        this.coeffs[this.reorder(order: order, i: pos)] = level
+        nz += 1
+        if terminal {
+            return nz
+        }
+    }
+    this.bad = true
+    return 0
+}
+
+pri func decoder.x8_block!(src: roslice base.u8, dst: slice base.u8, plane: base.u32[..= 2],
+        x: base.u32[..= 511], y: base.u32[..= 511], count: base.u32) base.u32 {
+    var width : base.u32
+    var height : base.u32
+    var off : base.u64
+    var at : base.u64
+    var buf : slice base.u8
+    var need : base.bool
+    var rank : base.u32
+    var nz : base.u32
+
+    width = this.mbwidth * 16
+    height = this.mbheight * 16
+    if args.plane <> 0 {
+        width >>= 1
+        height >>= 1
+        off = (this.mbcount * 256) as base.u64
+        if args.plane == 2 {
+            off += (this.mbcount * 64) as base.u64
+        }
+    }
+    if off >= args.dst.length() {
+        this.bad = true
+        return 0
+    }
+    buf = args.dst[off ..]
+    at = (((args.y * 8) ~mod* width) ~mod+ (args.x * 8)) as base.u64
+    if at >= buf.length() {
+        this.bad = true
+        return 0
+    }
+    need = this.xsp.context!(dst: buf, width: width, height: height,
+            x: args.x * 8, y: args.y * 8, q: this.quant, chroma: args.plane <> 0)
+    if need {
+        rank = this.x8_word!(src: args.src, slot: 0)
+    }
+    this.xsp.predict!(dst: buf, rank: rank)
+    nz = this.x8_coefficients!(src: args.src, chroma: args.plane <> 0,
+            count: args.count, direction: this.xsp.mode, rank: rank)
+    this.xsp.lift!(coeffs: this.coeffs[..] as ptr array[64] base.u32, nz: nz)
+    if at >= buf.length() {
+        this.bad = true
+        return 0
+    }
+    this.pixels.wmv_idct!(dst: buf[at ..], stride: width, coeffs: this.coeffs[..] as ptr array[64] base.u32,
+            w: 8, h: 8, inter: true, wmv2: true)
+    this.xsp.filter!(dst: buf, nz: nz, enabled: (this.flags & 0x4000) <> 0)
+    return nz
+}
+
+pri func decoder.x8_picture!(src: roslice base.u8, dst: slice base.u8) {
+    var i : base.u32
+    var x : base.u32
+    var y : base.u32
+    var count : base.u32
+    var n : base.u32
+    var row : base.u32[..= 1]
+    var above : base.u32[..= 1]
+
+    while i < 8 {
+        this.x8_books[i] = 0
+        i += 1
+    }
+    while (y < (this.mbheight * 2)) and (y < 512) {
+        row = y & 1
+        above = 1 - row
+        x = 0
+        while (x < (this.mbwidth * 2)) and (x < 512),
+                inv y < 512, {
+            count = 16
+            if y > 0 {
+                count = this.x8_counts[above][x] as base.u32
+                if x > 0 {
+                    count = count.min(no_more_than: this.x8_counts[row][x - 1] as base.u32)
+                    // The format uses the upper-left count only when
+                    // the two block coordinates share a set bit.
+                    if (x & y) <> 0 {
+                        count = count.min(no_more_than: this.x8_counts[above][x - 1] as base.u32)
+                    }
+                }
+            } else if x > 0 {
+                count = this.x8_counts[row][x - 1] as base.u32
+            }
+            n = this.x8_block!(src: args.src, dst: args.dst, plane: 0, x: x, y: y, count: count)
+            this.x8_counts[row][x] = (n & 63) as base.u8
+            if ((x & y) & 1) <> 0 {
+                this.x8_block!(src: args.src, dst: args.dst, plane: 1, x: x >> 1, y: y >> 1, count: 0)
+                this.x8_block!(src: args.src, dst: args.dst, plane: 2, x: x >> 1, y: y >> 1, count: 0)
+            }
+            if this.bad {
+                return nothing
+            }
+            x += 1
+        }
+        y ~mod+= 1
+    }
+}

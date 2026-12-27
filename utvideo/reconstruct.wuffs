@@ -1,0 +1,190 @@
+// Input consists of little-endian 32-bit words with the high bit first.
+// The low 'have' bits are the unread suffix. A final short lookahead is
+// padded only for indexing, and the result must fit the actual bit count.
+pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice base.u8) base.bool {
+    var window : base.u64
+    var have : base.u32
+    var bits : base.u64
+    var prefix : base.u64
+    var ordinal : base.u64
+    var entry : base.u32
+    var length : base.u32
+    var j : base.u64
+    var value : base.u8
+    var previous : base.u8
+
+    if this.single[args.p] {
+        if args.src.length() <> 0 {
+            return false
+        }
+        value = this.repeated[args.p]
+        while j < args.dst.length() {
+            args.dst[j] = value
+            j ~mod+= 1
+        }
+        return true
+    }
+
+    previous = 128
+    while j < args.dst.length() {
+        if (have < 32) and (args.src.length() >= 4) {
+            window = (window ~mod<< 32) | ((args.src.peek_u32le() ^ 0xFFFF_FFFF) as base.u64)
+            args.src = args.src[4 ..]
+            have += 32
+        }
+        if have == 0 {
+            return false
+        }
+        bits = window ~mod<< ((64 ~mod- have) & 63)
+        entry = this.quick[args.p][bits >> 54] as base.u32
+        length = entry >> 8
+        value = (entry & 255) as base.u8
+        if length == 0 {
+            length = 11
+            while true,
+                    inv j < args.dst.length(),
+            {
+                if length > 32 {
+                    return false
+                }
+                prefix = bits >> ((64 - length) & 63)
+                ordinal = prefix ~mod- this.first[args.p][length]
+                if ordinal < (this.count[args.p][length] as base.u64) {
+                    ordinal ~mod+= this.base_index[args.p][length] as base.u64
+                    if ordinal >= 256 {
+                        return false
+                    }
+                    value = this.symbols[args.p][ordinal]
+                    break
+                }
+                length += 1
+            }
+        }
+        if length > have {
+            return false
+        }
+        have ~mod-= length
+        if this.prediction == 1 {
+            value ~mod+= previous
+            previous = value
+        }
+        args.dst[j] = value
+        j ~mod+= 1
+    }
+    return (args.src.length() == 0) and (have < 32)
+}
+
+// Prediction resets at slice boundaries, not row boundaries. Start each
+// slice at 128. The median becomes available after the first row and the
+// first sample in row two, whose predictor is the sample just above it.
+pri func decoder.predict!(p: base.u32[..= 3], dst: slice base.u8) base.bool {
+    var width : base.u64
+    var i : base.u64
+    var north : base.u64
+    var left : base.u8
+    var top : base.u8
+    var diagonal : base.u8
+    var estimate : base.u8
+
+    if (this.prediction == 0) or ((this.prediction == 1) and not this.single[args.p]) {
+        return true
+    }
+    width = this.pitch[args.p] as base.u64
+    if (width == 0) or (width > args.dst.length()) {
+        return false
+    }
+    left = 128
+    while i < args.dst.length() {
+        if (this.prediction == 3) and (i >= width) {
+            north = i ~mod- width
+            if north >= args.dst.length() {
+                return false
+            }
+            top = args.dst[north]
+            if north == 0 {
+                left = top
+            } else {
+                estimate = (left ~mod+ top) ~mod- diagonal
+                left = estimate.max(no_less_than: left.min(no_more_than: top)).min(no_more_than: left.max(no_less_than: top))
+            }
+            diagonal = top
+        }
+        left ~mod+= args.dst[i]
+        args.dst[i] = left
+        i ~mod+= 1
+    }
+    return true
+}
+
+// Restoring the two color differences is independent of the alpha plane.
+pri func decoder.restore!(green: roslice base.u8, blue: slice base.u8, red: slice base.u8) base.bool {
+    var i : base.u64
+    var g : base.u8
+    if (args.green.length() <> args.blue.length()) or (args.green.length() <> args.red.length()) {
+        return false
+    }
+    while (i < args.green.length()) and (i < args.blue.length()) and (i < args.red.length()) {
+        g = args.green[i] ~mod- 128
+        args.blue[i] ~mod+= g
+        args.red[i] ~mod+= g
+        i ~mod+= 1
+    }
+    return true
+}
+
+// prepare has already checked the complete directory. During this phase
+// the decoder is read-only. Distinct indices write disjoint output bands.
+pub func decoder.decode_band!(band: base.u32, src: roslice base.u8, dst: slice base.u8) base.u32 {
+    var p : base.u32
+    var i : base.u32[..= 255]
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+    var e : base.u64
+    var f : base.u64
+    var valid : base.bool
+
+    if (args.band >= this.bands) or (args.band > 255) {
+        return 0
+    }
+    i = args.band
+    while p < this.planes {
+        if p >= 4 {
+            return 0
+        }
+        a = this.begin[p][i] as base.u64
+        b = this.begin[p][i + 1] as base.u64
+        c = this.dest[p][i] as base.u64
+        d = this.dest[p][i + 1] as base.u64
+        if (a > b) or (b > args.src.length()) or (c > d) or (d > args.dst.length()) {
+            return 0
+        }
+        valid = this.unpack!(p: p, src: args.src[a .. b], dst: args.dst[c .. d])
+        if not valid {
+            return 0
+        }
+        valid = this.predict!(p: p, dst: args.dst[c .. d])
+        if not valid {
+            return 0
+        }
+        p += 1
+    }
+    if this.color == 7 {
+        a = this.dest[0][i] as base.u64
+        b = this.dest[0][i + 1] as base.u64
+        c = this.dest[1][i] as base.u64
+        d = this.dest[1][i + 1] as base.u64
+        e = this.dest[2][i] as base.u64
+        f = this.dest[2][i + 1] as base.u64
+        if (a > b) or (b > args.dst.length()) or (c > d) or (d > args.dst.length()) or
+                (e > f) or (f > args.dst.length()) {
+            return 0
+        }
+        valid = this.restore!(green: args.dst[a .. b], blue: args.dst[c .. d], red: args.dst[e .. f])
+        if not valid {
+            return 0
+        }
+    }
+    return 1
+}

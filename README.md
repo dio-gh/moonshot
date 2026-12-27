@@ -17,19 +17,22 @@ can briefly disturb frame cadence or stretch the previous picture.
 
 ## Formats
 
-- **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4 and QuickTime
-  (`.mp4`, `.m4a`, `.mov`), Ogg Vorbis (`.ogg`, `.oga`), and raw FLAC, MP3, AAC
-  (`.aac`) and LOAS/LATM streams. A limited MPEG program stream reader also
-  handles some video-only AVC recordings with an explicit stream map,
-  in-band random access and presentation timestamps. Seeking in this subset
-  requires a complete index.
-- **Video** includes VP9, AV1, H.264 (AVC) and H.265 (HEVC). Moonshot
+- **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4,
+  QuickTime, 3GP, AVI, MPEG program and transport streams, ASF (including
+  WMV and WMA), FLV, RealMedia and Bink 1 (BIKi).
+- **Audio files** include Ogg Vorbis, WAV, AU, FLAC, Monkey's Audio (APE),
+  MP2, MP3, AAC (ADTS and LOAS/LATM), AMR-NB, AMR-WB, AC-3 and E-AC-3.
+- **Video** includes VP6F, VP8, VP9, AV1, H.264 (AVC), H.265 (HEVC), MPEG-4
+  Part 2, H.263, Motion JPEG, MPEG-1 and MPEG-2 video, Ut Video, WMV7,
+  WMV8, selected VC-1 / WMV9 streams, RealVideo 2.0 and Bink 1. Moonshot
   decodes HEVC in Matroska, MP4 and MOV on the CPU. Supported BT.2020 PQ and
   HLG video can use 10-bit HDR output through Direct3D 12 when HDR is enabled
   on the display. HLG is converted to PQ. On SDR displays and with the GDI
   renderer, Moonshot tone-maps these pictures to SDR.
 - **Audio** includes Opus, Vorbis, AAC (LC, HE-AAC with SBR and PS), MP3, FLAC,
-  AC-3, E-AC-3, TrueHD/MLP, ALAC, PCM and ADPCM/G.711. Moonshot can send up
+  AC-3, E-AC-3, TrueHD/MLP, ALAC, PCM, ADPCM/G.711, MP2, AMR-NB, AMR-WB,
+  selected WMA Standard and WMA Pro streams, Bink DCT audio and mono Cook
+  audio. Moonshot can send up
   to eight channels to a matching output device. It mixes supported layouts
   down to stereo when needed.
 - **Subtitles** include SRT/UTF-8, SSA/ASS, WebVTT and PGS.
@@ -101,7 +104,7 @@ there is one. Automatic selection skips signs/songs-only and forced tracks.
 | 0 to 9 | Jump to 0% to 90% of the duration |
 | G | Go to a position |
 | L | Toggle looping |
-| A | Cycle audio tracks in Matroska, WebM and MP4-family files |
+| A | Cycle audio tracks when alternatives are available |
 | S | Cycle subtitle tracks |
 | I | Toggle frame information |
 | D | Open diagnostics |
@@ -146,6 +149,14 @@ Command-line options: `--threads 1..64`, `--ahead 2..12`, `--match-refresh`,
 or audio), `--diagnose`, `--trace FILE`. Run `Moonshot --help` from a console
 for the full list.
 
+The thread setting is a limit. How much work the player can share across
+cores depends on the codec and how the file was encoded. Motion JPEG can
+decode several pictures at once. Some MPEG-4 Part 2 recordings can decode
+two predicted pictures alongside their next reference picture during
+forward playback. Large VP8 pictures with multiple token partitions can
+use up to four workers. Single-partition VP8 and low-priority previews
+use one worker. Seeking and reverse playback can take a different path.
+
 ### Ordered chapters
 
 Moonshot automatically looks for a default ordered edition in supported
@@ -172,6 +183,24 @@ original timeline for fractional refresh matching. The `--count` and
 `--probe` commands operate on the original file.
 
 ## Alpha limitations
+
+The new readers handle selected combinations of tracks. A file can play
+without sound if the audio format is unsupported. WMA Voice is unsupported.
+WMA Standard support varies by configuration. WMA Pro currently targets
+selected 44.1 kHz mono and stereo streams in ASF. RealMedia
+support targets RealVideo 2.0 and mono Cook. The Bink decoder targets
+BIKi with DCT audio and displays the colour image without alpha.
+
+The VC-1 decoder targets progressive video. VP6F support targets
+progressive Flash video without alpha. H.263 extensions, MPEG-4 Part 2
+global motion compensation and older camera formats have partial coverage.
+Static sprites and scalability are unsupported. Monkey's Audio support
+covers versions 3.98 and 3.99 with mono or stereo audio.
+
+Some audio, video and colour conversion paths can saturate a single CPU
+core. Seeking in long recordings can
+require an index of the whole file. MPEG program streams containing AVC
+need an explicit stream map, in-band random access and timestamps.
 
 The HEVC decoder targets Main and Main 10, with support for some 4:4:4
 streams. It decodes the base layer. Enhancement layers, screen content
@@ -209,19 +238,26 @@ glyph rendering.
 
 ## License and provenance
 
-Moonshot runs without external media libraries or system codecs. Its own
-Wuffs, C and C++ sources build into one executable that uses Windows system
-libraries. Some of these sources adapt code and data from other projects.
+Audio and video playback requires no external media libraries or Windows
+media codecs. The Wuffs, C and C++ sources build into one executable that
+uses Windows system libraries. Some of these sources adapt code and data
+from other projects.
 
 Moonshot's original code is under the MIT license (see LICENSE). The
-decoders implement parts of the VP9 and AV1 bitstream specifications,
-ITU-T H.264 and H.265, ISO/IEC 14496-3 (AAC), ATSC A/52 (AC-3 and E-AC-3), ISO/IEC
-11172-3 (MP3), RFC 6716 (Opus), RFC 9639 (FLAC), the Vorbis I specification,
+decoders implement parts of RFC 6386 (VP8), the VP9 and AV1 bitstream
+specifications, ITU-T H.263, H.264 and H.265, ISO/IEC 14496-2 (MPEG-4
+Visual), SMPTE ST 421 (VC-1), ISO/IEC 14496-3 (AAC), ATSC A/52 (AC-3
+and E-AC-3), ISO/IEC 11172-3 (MP2 and MP3), 3GPP TS 26.073 (AMR-NB) and TS 26.173 (AMR-WB),
+RFC 6716 (Opus), RFC 9639 (FLAC), the Vorbis I specification,
 RFC 9559 (Matroska) and ISO/IEC 14496-12 (MP4). Tests compare decoded pictures
-and PCM samples with reference outputs, including FFmpeg's.
+and PCM samples with reference outputs, including FFmpeg's. For formats
+with incomplete public descriptions, synthetic test streams and independent
+decoders also helped establish how encoded values map to pictures and sound.
 
 The following components retain their upstream notices.
 
+- `vp8/` extends the Wuffs VP8 intra decoder to handle video. Motion JPEG
+  uses the Wuffs JPEG decoder with extra handling for video frames.
 - `opus/`: adapted from libopus 1.6.1, the maintained RFC 6716 reference
   decoder (BSD license, `opus/LICENSE-libopus`).
 - `vp9/` and `av1/`: some tables and transform code adapted from libvpx

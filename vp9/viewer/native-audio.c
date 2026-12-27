@@ -1,4 +1,8 @@
 #include "audio-output.h"
+#ifdef WUFFS_VIEWER_CLASSIC
+#include "avi-audio.h"
+#include "../../classic/container.h"
+#endif
 #ifdef WUFFS_VIEWER_AVC
 #include "media-prefix.h"
 #endif
@@ -11,18 +15,7 @@
 #ifdef WUFFS_VIEWER_MKV_AUDIO
 #include "mkv-audio.h"
 #endif
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-#include "flac-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-#include "mp3-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-#include "aac-audio.h"
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-#include "ogg-audio.h"
-#endif
+#include "standalone-audio.h"
 
 #include <stdlib.h>
 #ifdef WUFFS_VIEWER_MP4_AUDIO
@@ -181,34 +174,29 @@ enum audio_decode_result vp9_play_native_audio_from(
 enum audio_decode_result vp9_play_native_track_from(
     FILE* source, uint64_t id, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
+  if (!source || !emit || !detail) return AUDIO_DECODE_ERROR;
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (avi_source(source))
+    return avi_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
+#endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (mp4_audio_detect(source)) {
     return mp4_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
   }
 #endif
+#ifdef WUFFS_VIEWER_CLASSIC
+  sound_select_fn* select_audio = fragmented_audio_source(source);
+  if (select_audio)
+    return fragmented_audio(source, select_audio, id, start_ns, emit, keep_going,
+                            context, NULL, NULL, detail);
+#endif
 #ifdef WUFFS_VIEWER_AVC
-  // Only video is currently supported in program streams. Falling
-  // through to WebM would turn "no audio" into an EBML parse error.
+  // The recorder variant only has video.
   if (avc_play_program_source(source)) return AUDIO_DECODE_NO_TRACK;
 #endif
-  if (probe_standalone(source, id)) {
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-    if (flac_audio_detect(source))
-      return flac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-    if (mp3_audio_detect(source))
-      return mp3_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-    if (ogg_audio_detect(source))
-      return ogg_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-    if (aac_audio_detect(source))
-      return aac_play_native_audio_from(source, start_ns, emit, keep_going, context, detail);
-#endif
-  }
+  const struct standalone_audio* solo =
+      probe_standalone(source, id) ? standalone_audio_probe(source) : NULL;
+  if (solo) return solo->play(source, start_ns, emit, keep_going, context, detail);
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   enum mkv_audio_codec codec;
@@ -273,28 +261,29 @@ bool vp9_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
 
 bool vp9_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going, void* context,
                            int64_t* first, int64_t* end) {
+  if (!source || !first || !end) return false;
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (avi_source(source)) return avi_scan_native_track(source, id, keep_going, context, first, end);
+#endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (mp4_audio_detect(source)) {
     return mp4_scan_native_track(source, id, keep_going, context, first, end);
   }
 #endif
+#ifdef WUFFS_VIEWER_CLASSIC
+  sound_select_fn* select_audio = fragmented_audio_source(source);
+  if (select_audio) {
+    const char* detail;
+    return fragmented_audio(source, select_audio, id, INT64_MIN, NULL, keep_going,
+                            context, first, end, &detail) == AUDIO_DECODE_COMPLETE;
+  }
+#endif
 #ifdef WUFFS_VIEWER_AVC
   if (avc_play_program_source(source)) return false;
 #endif
-  if (probe_standalone(source, id)) {
-#ifdef WUFFS_VIEWER_FLAC_AUDIO
-    if (flac_audio_detect(source)) return flac_scan_native_audio(source, keep_going, context, first, end);
-#endif
-#ifdef WUFFS_VIEWER_MP3_AUDIO
-    if (mp3_audio_detect(source)) return mp3_scan_native_audio(source, keep_going, context, first, end);
-#endif
-#ifdef WUFFS_VIEWER_OGG_AUDIO
-    if (ogg_audio_detect(source)) return ogg_scan_native_audio(source, keep_going, context, first, end);
-#endif
-#ifdef WUFFS_VIEWER_AAC_AUDIO
-    if (aac_audio_detect(source)) return aac_scan_native_audio(source, keep_going, context, first, end);
-#endif
-  }
+  const struct standalone_audio* solo =
+      probe_standalone(source, id) ? standalone_audio_probe(source) : NULL;
+  if (solo) return solo->scan(source, keep_going, context, first, end);
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   enum mkv_audio_codec codec;
