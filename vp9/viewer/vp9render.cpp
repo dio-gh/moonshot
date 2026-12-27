@@ -358,6 +358,10 @@ bool flip_presenter::upload_layer(control_layer& layer, RECT area, const BYTE* p
   // uploads the whole layer and never depends on old atlas contents.
   RECT dirty = control_damage(resize ? nullptr : layer.previous, pixels, stride, width, height);
   if (IsRectEmpty(&dirty)) return true;
+  // Partial writes to the virtual surface can make unchanged glyphs
+  // flicker after composition. Keep the unchanged-layer fast path, but
+  // submit one complete bitmap whenever any row changes.
+  dirty = RECT{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
   changed = true;
   // BeginDraw can return an atlas. Respect its offset and the canvas
   // pitch, and pair every successful BeginDraw with exactly one EndDraw.

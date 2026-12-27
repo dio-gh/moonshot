@@ -5977,11 +5977,11 @@ static void layout_client(struct playback* play, HWND window, int width, int hei
                           play->visible.render_width, play->visible.render_height);
     RECT reserved = {0, client.bottom - strip, client.right, client.bottom};
     if (!strip) SetRectEmpty(&reserved);
-    // A fullscreen transition drops the old strip. Restore fresh controls
-    // together with the picture, even when the next flip slot is busy.
+    // Commit controls at the new client size together with the picture.
+    // Stretching the previous strip moves text anchored to the far edge.
     HWND restore = NULL;
-    if (play->changing_mode && strip && vp9_renderer_is_composed(play->renderer) &&
-        !vp9_renderer_controls_composed(play->renderer)) {
+    if (strip && vp9_renderer_is_composed(play->renderer) &&
+        (!play->changing_mode || !vp9_renderer_controls_composed(play->renderer))) {
       HDC dc = GetDC(window);
       if (dc) {
         HDC canvas = vp9_renderer_begin(play->renderer, dc, width, height);
