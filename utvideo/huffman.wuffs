@@ -13,6 +13,10 @@ pri func decoder.codebook!(p: base.u32[..= 3], src: roslice base.u8) base.bool {
     var ordinal : base.u32
     var code : base.u32
     var length : base.u32
+    var entry : base.u32
+    var symbol : base.u32
+    var used : base.u32
+    var size : base.u32
 
     if args.src.length() < 256 {
         return false
@@ -47,6 +51,10 @@ pri func decoder.codebook!(p: base.u32[..= 3], src: roslice base.u8) base.bool {
     if this.single[args.p] {
         return n == 0
     }
+    // A complete 8-bit alphabet is the identity after complementing.
+    if this.count[args.p][8] == 256 {
+        return true
+    }
     k = 1
     while k <= 32,
             inv args.src.length() >= 256,
@@ -68,7 +76,7 @@ pri func decoder.codebook!(p: base.u32[..= 3], src: roslice base.u8) base.bool {
     // A long-code prefix uses the ordered symbol list. Zero is distinct
     // from every direct entry because those carry a nonzero length.
     i = 0
-    while i < 1024,
+    while i < 4096,
             inv args.src.length() >= 256,
     {
         this.quick[args.p][i] = 0
@@ -87,21 +95,53 @@ pri func decoder.codebook!(p: base.u32[..= 3], src: roslice base.u8) base.bool {
             }
             this.symbols[args.p][ordinal] = i as base.u8
             cursor[length] = ordinal + 1
-            if length <= 10 {
+            if length <= 12 {
                 code = ((this.first[args.p][length] & 0xFFFF_FFFF) as base.u32) ~mod+ (ordinal ~mod- this.base_index[args.p][length])
-                j = code ~mod<< (10 - length)
-                limit = j ~mod+ ((1 as base.u32) << (10 - length))
+                j = code ~mod<< (12 - length)
+                limit = j ~mod+ ((1 as base.u32) << (12 - length))
                 while j < limit,
                         inv i < 256,
                         inv args.src.length() >= 256,
                 {
-                    if j >= 1024 {
+                    if j >= 4096 {
                         return false
                     }
-                    this.quick[args.p][j] = (((length ~mod<< 8) | i) & 0xFFFF) as base.u16
+                    this.quick[args.p][j] = (i << 8) | 16 | length
                     j += 1
                 }
             }
+        }
+        i += 1
+    }
+    // The first symbol stays fixed as entries grow. Every appended code
+    // must fit entirely inside the original twelve bits. In particular
+    // shifts that would read across the prefix can never add a symbol.
+    i = 0
+    while i < 4096,
+            inv args.src.length() >= 256,
+    {
+        entry = this.quick[args.p][i]
+        if entry <> 0 {
+            size = 1
+            used = entry & 15
+            while size < 3,
+                    inv i < 4096,
+                    inv args.src.length() >= 256,
+            {
+                j = this.quick[args.p][(i ~mod<< (used & 31)) & 4095]
+                if j == 0 {
+                    break
+                }
+                symbol = (j >> 8) & 255
+                length = args.src[symbol] as base.u32
+                if (used ~mod+ length) > 12 {
+                    break
+                }
+                used ~mod+= length
+                size += 1
+                entry |= symbol ~mod<< ((size ~mod* 8) & 31)
+            }
+            this.quick[args.p][i] = (entry & 0xFFFF_FF00) | (size ~mod<< 4) | used
         }
         i += 1
     }

@@ -89,7 +89,9 @@ Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each file opens with its picture at 2/3 of the display, keeping its
 aspect. When a file has Japanese audio and English subtitles, those play by
 default, preferring an honorific English track (language code `enm`) when
-there is one. Automatic selection skips signs/songs-only and forced tracks.
+there is one. Within a language, a full English track takes priority over
+forced or signs-and-songs tracks. When there is no preferred English track,
+Moonshot uses the file's default flags, then the first available subtitle.
 
 | Key | Action |
 | --- | --- |

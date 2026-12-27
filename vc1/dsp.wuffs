@@ -421,6 +421,13 @@ pri func dsp.predict!(dst: slice base.u8, stride: base.u32, src: slice base.u8,
         this.blit!(dst: args.dst, src: args.src, off: line, stride: args.stride, size: n)
         return nothing
     }
+    if (not cubic) and (not this.remap) and ((n == 8) or (n == 16)) and
+            ((x ~sat+ n) < args.width) and ((y ~sat+ n) < args.height) {
+        line = ((y as base.u64) ~mod* (args.stride as base.u64)) ~mod+ (x as base.u64)
+        this.linear!(dst: args.dst, src: args.src, off: line, stride: args.stride,
+                size: n, fx: fx, fy: fy, round_down: args.round_down, avg: args.avg)
+        return nothing
+    }
     while (j < (n + 3)) and (j < 19) {
         sy = (y ~mod+ j) ~mod- 1
         if (sy >> 31) <> 0 {
@@ -510,6 +517,87 @@ pri func dsp.predict!(dst: slice base.u8, stride: base.u32, src: slice base.u8,
             i += 1
         }
         j += 1
+    }
+}
+
+// In-bounds, unremapped bilinear predictions.
+// Apply all four weights before rounding. Even and odd sample bytes
+// occupy independent 16-bit lanes. Maximum value is 16*255+8.
+pri func dsp.linear!(dst: slice base.u8, src: slice base.u8, off: base.u64,
+        stride: base.u32, size: base.u32[..= 16], fx: base.u32[..= 3], fy: base.u32[..= 3],
+        round_down: base.bool, avg: base.bool) {
+    var p : base.u64
+    var q : base.u64
+    var r : base.u64
+    var s : base.u64
+    var e : base.u64
+    var o : base.u64
+    var m : base.u64
+    var bias : base.u64
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+    var at : base.u64
+    var to : base.u64
+    var x : base.u32
+    var y : base.u32
+    var row : slice base.u8
+    var dst : slice base.u8
+
+    a = ((4 - args.fx) * (4 - args.fy)) as base.u64
+    b = (args.fx * (4 - args.fy)) as base.u64
+    c = ((4 - args.fx) * args.fy) as base.u64
+    d = (args.fx * args.fy) as base.u64
+    bias = 0x0008_0008_0008_0008
+    if args.round_down {
+        bias = 0x0007_0007_0007_0007
+    }
+    m = 0x00FF_00FF_00FF_00FF
+    while (x < args.size) and (x < 16) {
+        at = args.off ~mod+ (x as base.u64)
+        to = x as base.u64
+        if at > args.src.length() {
+            return nothing
+        }
+        row = args.src[at ..]
+        if row.length() < 9 {
+            return nothing
+        }
+        p = row.peek_u64le()
+        q = (p >> 8) | ((row[8] as base.u64) << 56)
+        y = 0
+        while (y < args.size) and (y < 16),
+                inv x < 16, {
+            at ~mod+= args.stride as base.u64
+            if (at > args.src.length()) or (to > args.dst.length()) {
+                return nothing
+            }
+            row = args.src[at ..]
+            dst = args.dst[to ..]
+            if (row.length() < 9) or (dst.length() < 8) {
+                return nothing
+            }
+            r = row.peek_u64le()
+            s = (r >> 8) | ((row[8] as base.u64) << 56)
+            e = ((p & m) ~mod* a) ~mod+ ((q & m) ~mod* b)
+            e ~mod+= ((r & m) ~mod* c) ~mod+ ((s & m) ~mod* d)
+            e = ((e ~mod+ bias) >> 4) & m
+            o = (((p >> 8) & m) ~mod* a) ~mod+ (((q >> 8) & m) ~mod* b)
+            o ~mod+= (((r >> 8) & m) ~mod* c) ~mod+ (((s >> 8) & m) ~mod* d)
+            o = (((o ~mod+ bias) >> 4) & m) ~mod<< 8
+            e |= o
+            if args.avg {
+                o = dst.peek_u64le()
+                e = (e | o) ~mod- (((e ^ o) >> 1) & 0x7F7F_7F7F_7F7F_7F7F)
+            }
+            dst.poke_u64le!(a: e)
+            to ~mod+= args.stride as base.u64
+            p = r
+            q = s
+            y += 1
+        }
+        x += 8
     }
 }
 

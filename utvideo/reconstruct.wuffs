@@ -10,8 +10,9 @@ pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice ba
     var entry : base.u32
     var length : base.u32
     var j : base.u64
+    var take : base.u64[..= 3]
     var value : base.u8
-    var previous : base.u8
+    var word : base.u32
 
     if this.single[args.p] {
         if args.src.length() <> 0 {
@@ -24,9 +25,29 @@ pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice ba
         }
         return true
     }
+    if this.count[args.p][8] == 256 {
+        while (args.src.length() >= 4) and (args.dst.length() >= 4) {
+            word = args.src.peek_u32le() ^ 0xFFFF_FFFF
+            args.dst[.. 4].poke_u32be!(a: word)
+            args.src = args.src[4 ..]
+            args.dst = args.dst[4 ..]
+        }
+        if args.dst.length() == 0 {
+            return args.src.length() == 0
+        }
+        if (args.src.length() <> 4) or (args.dst.length() >= 4) {
+            return false
+        }
+        word = args.src.peek_u32le() ^ 0xFFFF_FFFF
+        while j < args.dst.length() {
+            args.dst[j] = (word >> 24) as base.u8
+            word ~mod<<= 8
+            j ~mod+= 1
+        }
+        return true
+    }
 
-    previous = 128
-    while j < args.dst.length() {
+    while args.dst.length() > 0 {
         if (have < 32) and (args.src.length() >= 4) {
             window = (window ~mod<< 32) | ((args.src.peek_u32le() ^ 0xFFFF_FFFF) as base.u64)
             args.src = args.src[4 ..]
@@ -36,42 +57,88 @@ pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice ba
             return false
         }
         bits = window ~mod<< ((64 ~mod- have) & 63)
-        entry = this.quick[args.p][bits >> 54] as base.u32
-        length = entry >> 8
-        value = (entry & 255) as base.u8
-        if length == 0 {
-            length = 11
-            while true,
-                    inv j < args.dst.length(),
-            {
-                if length > 32 {
+        entry = this.quick[args.p][bits >> 52]
+        // The extra store bytes are inside this slice and always
+        // overwritten before success. Decode short tails one at a time.
+        if (entry <> 0) and (have >= 12) and (args.dst.length() >= 4) {
+            args.dst[.. 4].poke_u32le!(a: entry >> 8)
+            take = ((entry >> 4) & 3) as base.u64
+            if (take == 0) or (take > args.dst.length()) {
+                return false
+            }
+            args.dst = args.dst[take ..]
+            have ~mod-= entry & 15
+            continue
+        }
+        length = 1
+        if entry == 0 {
+            length = 13
+        }
+        while true,
+                inv args.dst.length() > 0,
+        {
+            if (length > 32) or (length > have) {
+                return false
+            }
+            prefix = bits >> ((64 - length) & 63)
+            ordinal = prefix ~mod- this.first[args.p][length]
+            if ordinal < (this.count[args.p][length] as base.u64) {
+                ordinal ~mod+= this.base_index[args.p][length] as base.u64
+                if ordinal >= 256 {
                     return false
                 }
-                prefix = bits >> ((64 - length) & 63)
-                ordinal = prefix ~mod- this.first[args.p][length]
-                if ordinal < (this.count[args.p][length] as base.u64) {
-                    ordinal ~mod+= this.base_index[args.p][length] as base.u64
-                    if ordinal >= 256 {
-                        return false
-                    }
-                    value = this.symbols[args.p][ordinal]
-                    break
-                }
-                length += 1
+                args.dst[0] = this.symbols[args.p][ordinal]
+                break
             }
-        }
-        if length > have {
-            return false
+            length += 1
         }
         have ~mod-= length
-        if this.prediction == 1 {
-            value ~mod+= previous
-            previous = value
-        }
-        args.dst[j] = value
-        j ~mod+= 1
+        args.dst = args.dst[1 ..]
     }
     return (args.src.length() == 0) and (have < 32)
+}
+
+pri func decoder.left_predict!(dst: slice base.u8),
+        choosy,
+{
+    var left : base.u8
+    var i : base.u64
+    left = 128
+    while i < args.dst.length() {
+        left ~mod+= args.dst[i]
+        args.dst[i] = left
+        i ~mod+= 1
+    }
+}
+
+// Each doubling step extends a byte's inclusive sum by 1, 2, 4 and
+// finally 8 predecessors. Carry the last sample into all next lanes.
+pri func decoder.left_predict_x86_sse42!(dst: slice base.u8),
+        choose cpu_arch >= x86_sse42,
+{
+    var u : base.x86_sse42_utility
+    var v : base.x86_m128i
+    var carry : base.x86_m128i
+    var left : base.u8
+    var i : base.u64
+    carry = u.make_m128i_repeat_u8(a: 128)
+    while args.dst.length() >= 16 {
+        v = u.make_m128i_slice128(a: args.dst)
+        v = v._mm_add_epi8(b: v._mm_slli_si128(imm8: 1))
+        v = v._mm_add_epi8(b: v._mm_slli_si128(imm8: 2))
+        v = v._mm_add_epi8(b: v._mm_slli_si128(imm8: 4))
+        v = v._mm_add_epi8(b: v._mm_slli_si128(imm8: 8))
+        v = v._mm_add_epi8(b: carry)
+        v.store_slice128!(a: args.dst[.. 16])
+        carry = v._mm_shuffle_epi8(b: u.make_m128i_repeat_u8(a: 15))
+        args.dst = args.dst[16 ..]
+    }
+    left = carry._mm_extract_epi8(imm8: 0)
+    while i < args.dst.length() {
+        left ~mod+= args.dst[i]
+        args.dst[i] = left
+        i ~mod+= 1
+    }
 }
 
 // Prediction resets at slice boundaries, not row boundaries. Start each
@@ -86,7 +153,7 @@ pri func decoder.predict!(p: base.u32[..= 3], dst: slice base.u8) base.bool {
     var diagonal : base.u8
     var estimate : base.u8
 
-    if (this.prediction == 0) or ((this.prediction == 1) and not this.single[args.p]) {
+    if this.prediction == 0 {
         return true
     }
     width = this.pitch[args.p] as base.u64
@@ -94,6 +161,10 @@ pri func decoder.predict!(p: base.u32[..= 3], dst: slice base.u8) base.bool {
         return false
     }
     left = 128
+    if this.prediction == 1 {
+        this.left_predict!(dst: args.dst)
+        return true
+    }
     while i < args.dst.length() {
         if (this.prediction == 3) and (i >= width) {
             north = i ~mod- width
@@ -136,6 +207,7 @@ pri func decoder.restore!(green: roslice base.u8, blue: slice base.u8, red: slic
 // the decoder is read-only. Distinct indices write disjoint output bands.
 pub func decoder.decode_band!(band: base.u32, src: roslice base.u8, dst: slice base.u8) base.u32 {
     var p : base.u32
+    var limit : base.u32
     var i : base.u32[..= 255]
     var a : base.u64
     var b : base.u64
@@ -145,11 +217,21 @@ pub func decoder.decode_band!(band: base.u32, src: roslice base.u8, dst: slice b
     var f : base.u64
     var valid : base.bool
 
-    if (args.band >= this.bands) or (args.band > 255) {
-        return 0
+    if this.color == 7 {
+        if (args.band >= this.bands) or (args.band > 255) {
+            return 0
+        }
+        i = args.band
+        limit = this.planes
+    } else {
+        if (this.bands == 0) or (args.band >= (this.bands * this.planes)) {
+            return 0
+        }
+        p = args.band / this.bands
+        i = (args.band % this.bands) & 255
+        limit = p ~mod+ 1
     }
-    i = args.band
-    while p < this.planes {
+    while p < limit {
         if p >= 4 {
             return 0
         }
