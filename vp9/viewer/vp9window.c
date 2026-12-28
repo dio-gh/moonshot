@@ -59,6 +59,9 @@ enum {
   DEFAULT_QUEUE_SIZE = 6,
   QUEUE_SIZE = AV1_PLAY_QUEUE_SLOTS,
   HISTORY_SIZE = 8,
+  REPEAT_FRAMES = 48,
+  REPEAT_BYTES = 3 * 1024 * 1024,
+  REPEAT_SLOTS = VIDEO_MAX_QUEUE_SLOTS + 2,
   HISTORY_BYTES = 64 * 1024 * 1024,
   MAX_MEDIA_PATH = 32768,
   TICK_INTERVAL_MS = 4,
@@ -276,11 +279,15 @@ struct playback {
   double seek_restart_seconds;
   bool producer_waiting;
   struct bitmap queue[QUEUE_SIZE];
+  // Only for a repeated indexed seek. Copies waiting for window retirement,
+  // never pointers into live decoder storage. Protected by the queue mutex.
+  struct bitmap compact[REPEAT_SLOTS];
+  bool repeat_seek, repeat_ready;
 
   // Window thread only.
   struct bitmap visible;
   struct bitmap bgra;  // Window thread only. AV1 queued frames remain packed.
-  struct bitmap history[HISTORY_SIZE];
+  struct bitmap history[REPEAT_FRAMES];
   size_t cached_bytes;
   unsigned cached;
   unsigned replay;  // Ordered history pictures before the live FIFO.
@@ -535,6 +542,7 @@ struct decode_job {
   uint64_t count;
   uint64_t cycle;
   bool reverse;
+  bool repeat_seek, repeat_checked;
   bool have_reverse_index;
   uint64_t last_reverse_index;
   int64_t last_exit;  // QPC when the previous published picture returned to the decoder.
@@ -1046,6 +1054,35 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
   return publish_view(job);
 }
 
+// The ordinary cache holds about five 1080p pictures with converted views.
+// On a repeated restart, preserve a short native run instead. The producer
+// copies outside the lock. Only the displayed picture joins history, where
+// the normal checks must still prove a contiguous path to the live FIFO.
+static struct bitmap repeat_copy(struct decode_job* job, const struct vp9_play_frame* f) {
+  struct bitmap copy = {0};
+#if defined(VIEWER_HAS_AV1) && defined(_WIN64)
+  if (!job->repeat_seek || job->cycle || f->index - job->first_index >= REPEAT_FRAMES)
+    return copy;
+  if (!job->repeat_checked) {
+    job->repeat_checked = true;
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    uint64_t reserve = UINT64_C(8) * (REPEAT_FRAMES + REPEAT_SLOTS) * REPEAT_BYTES;
+    if (!GlobalMemoryStatusEx(&m) || m.ullAvailPhys < reserve || m.ullAvailPageFile < reserve)
+      job->repeat_seek = false;
+  }
+  if (job->repeat_seek && !f->missing && !f->skipped && f->depth == 8 &&
+      f->bytes <= REPEAT_BYTES && av1_store(&copy, f)) {
+    copy.index = f->index;
+  } else {
+    job->repeat_seek = false;
+  }
+#else
+  (void)job;
+  (void)f;
+#endif
+  return copy;
+}
+
 static bool publish_view(struct decode_job* job) {
   struct pending_view* task = &job->pending;
   struct playback* play = job->play;
@@ -1067,6 +1104,8 @@ static bool publish_view(struct decode_job* job) {
   else
 #endif
     converted = vp9_bitmap_convert(bitmap, frame);
+  struct bitmap compact = {0};
+  if (converted && job->repeat_seek) compact = repeat_copy(job, frame);
   bool seeded = converted && offer_view && thumbnail_decoded_view(play, job->generation, frame, bitmap);
 #ifdef VIEWER_HAS_AV1
   // A loan processed on another thread lasts only until publication.
@@ -1078,6 +1117,18 @@ static bool publish_view(struct decode_job* job) {
   EnterCriticalSection(&play->mutex);
   bool publish = decode_current(job) && converted;
   if (!publish) video_unpin(bitmap);
+  if (compact.pixels) {
+    if (publish && play->repeat_seek && index >= play->forward_target) {
+      if (!play->repeat_ready)
+        MS_TRACE(REPEAT_RETAIN, job->generation, index, frame->bytes, REPEAT_FRAMES);
+      play->repeat_ready = true;
+      struct bitmap* slot = &play->compact[index % REPEAT_SLOTS];
+      video_dispose(*slot);
+      *slot = compact;
+    } else {
+      video_dispose(compact);
+    }
+  }
   // A forward seek can arrive while this slot is being converted. It
   // drained the ring up to (but not including) the writer's slot.
   if (publish && !job->cycle && index < play->forward_target) {
@@ -1236,6 +1287,7 @@ static unsigned __stdcall decode_thread(void* context) {
     // The first picture's cost then includes opening and seeking: a restart.
     struct decode_job job = {.play = play, .generation = previous,
         .first_index = play->decode_from, .reverse = play->decode_reverse,
+        .repeat_seek = play->repeat_seek,
         .last_exit = started.QuadPart, .restart_pending = true};
     job.seek_serial = play->seek_serial;
     MS_TRACE(DECODE_START, job.seek_serial, previous, job.first_index, job.reverse);
@@ -2406,7 +2458,17 @@ static bool absolute_frame(const struct playback* play, uint64_t* frame) {
   return true;
 }
 
+static void release_repeat(struct playback* play) {
+  if (!play->repeat_seek) return;
+  play->repeat_seek = play->repeat_ready = false;
+  for (unsigned i = 0; i < REPEAT_SLOTS; ++i) {
+    video_dispose(play->compact[i]);
+    play->compact[i] = (struct bitmap){0};
+  }
+}
+
 static void reset_decoder_locked(struct playback* play, uint64_t index, bool reverse) {
+  release_repeat(play);
   absolute_frame(play, &index);
   // A catch-up restart marks itself again after this call.
   play->catchup.jumping = false;
@@ -2457,20 +2519,40 @@ static struct bitmap take_cached(struct playback* play, unsigned slot) {
 }
 
 static struct bitmap keep_previous(struct playback* play, struct bitmap bitmap) {
-  size_t size = video_bitmap_bytes(&bitmap);
-  if (!bitmap.pixels || size > HISTORY_BYTES) {
-    return bitmap;
-  }
+  if (!bitmap.pixels) return bitmap;
   struct bitmap spare = {0};
+  bool compact = false;
+  if (play->repeat_ready && !bitmap.cycle && bitmap.index - play->decode_from < REPEAT_FRAMES) {
+    struct bitmap* slot = &play->compact[bitmap.index % REPEAT_SLOTS];
+    if (slot->pixels && slot->index == bitmap.index &&
+        slot->timestamp_ns == bitmap.timestamp_ns) {
+      spare = bitmap;
+      bitmap = *slot;
+      *slot = (struct bitmap){0};
+    }
+    compact = bitmap.av1.i420 && !bitmap.view_width && !bitmap.release_native &&
+              video_bitmap_bytes(&bitmap) <= REPEAT_BYTES;
+  } else if (play->repeat_ready && !play->replay &&
+             (play->visible.cycle || play->visible.index >= play->decode_from + REPEAT_FRAMES)) {
+    release_repeat(play);
+  }
+  size_t size = video_bitmap_bytes(&bitmap);
+  if (size > HISTORY_BYTES) return bitmap;
+  // Never evict a promised successor during replay. Return to the ordinary
+  // slot count gradually so leaving this interval does not free it at once.
+  unsigned limit = (compact || play->replay) ? REPEAT_FRAMES :
+      (play->cached > HISTORY_SIZE + 1 ? play->cached - 1 : HISTORY_SIZE);
+  size_t bytes = limit > HISTORY_SIZE ? REPEAT_FRAMES * REPEAT_BYTES : HISTORY_BYTES;
   for (unsigned i = 0; i < play->cached; ++i) {
     if (play->history[i].index == bitmap.index) {
-      spare = take_cached(play, i);
+      if (spare.pixels) video_dispose(take_cached(play, i));
+      else spare = take_cached(play, i);
       break;
     }
   }
-  while (play->cached == HISTORY_SIZE || play->cached_bytes > HISTORY_BYTES - size) {
-    video_dispose(spare);
-    spare = take_cached(play, 0);
+  while (play->cached >= limit || play->cached_bytes > bytes - size) {
+    if (spare.pixels) video_dispose(take_cached(play, 0));
+    else spare = take_cached(play, 0);
   }
   play->history[play->cached++] = bitmap;
   play->cached_bytes += size;
@@ -2525,7 +2607,7 @@ static bool forward_queue_gap_locked(const struct playback* play, unsigned* gap)
       play->visible.cycle || play->visible.index >= PROVISIONAL_BASE) return false;
   uint64_t first = play->queue[play->first].index;
   uint64_t next = play->visible.index + 1;
-  if (first < next || first - next > play->cached || play->cached > HISTORY_SIZE ||
+  if (first < next || first - next > play->cached || play->cached > REPEAT_FRAMES ||
       first + play->ready - 1 != play->decoder_position) return false;
   for (unsigned i = 0; i < play->ready; ++i) {
     const struct bitmap* b = &play->queue[(play->first + i) % play->slots];
@@ -2542,7 +2624,7 @@ static bool resume_history_locked(struct playback* play) {
   unsigned gap;
   if (!forward_queue_gap_locked(play, &gap)) return false;
   uint64_t next = play->visible.index + 1;
-  struct bitmap sorted[HISTORY_SIZE];
+  struct bitmap sorted[REPEAT_FRAMES];
   memcpy(sorted, play->history, play->cached * sizeof *sorted);
   for (unsigned i = 0; i < gap; ++i) {
     unsigned j = i;
@@ -2556,6 +2638,7 @@ static bool resume_history_locked(struct playback* play) {
   }
   memcpy(play->history, sorted, play->cached * sizeof *sorted);
   play->replay = gap;
+  MS_TRACE(SEEK_REPLAY, play->seek_serial, play->visible.index, gap, play->ready);
   return true;
 }
 
@@ -2698,10 +2781,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.9-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.10-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.9-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.10-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -3801,8 +3884,13 @@ static void go_to_frame(struct playback* play, uint64_t target, bool resume, boo
       play->reposition = true;
     } else {
       bool same_request = play->pending_step && !play->new_anchor && play->step_index == target;
-      if (!same_request && !continue_seek_locked(play, target))
+      if (!same_request && !continue_seek_locked(play, target)) {
+        bool repeated = resume && !audition && !play->uncapped && play->index &&
+                        target && target < PROVISIONAL_BASE && target == play->decode_from &&
+                        !play->decode_reverse && !play->completed_cycles;
         reset_decoder_locked(play, target, false);
+        play->repeat_seek = repeated;
+      }
       MS_TRACE(SEEK_TARGET, play->seek_serial, play->decoder_generation, target, play->forward_target);
       play->step_index = target;
       play->pending_step = true;
@@ -7426,6 +7514,7 @@ int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
   vp9_renderer_destroy(play.renderer);
   DeleteCriticalSection(&play.mutex);
   for (unsigned i = 0; i < QUEUE_SIZE; ++i) video_dispose(play.queue[i]);
+  release_repeat(&play);
   while (play.cached) video_dispose(take_cached(&play, 0));
   video_dispose(play.visible);
   video_dispose(play.bgra);

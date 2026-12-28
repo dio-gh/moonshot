@@ -1618,7 +1618,7 @@ planned:
         *detail = "Could not read an MP4 audio packet.";
         goto done;
       }
-      *detail = ac3_pcm_decode(&ac3, bytes, sample.size);
+      *detail = ac3_pcm_packet(&ac3, bytes, sample.size, skip);
       if (!*detail && ac3.samples != frame_samples)
         *detail = "An AC-3 sample's length departs from the first sample's.";
       if (*detail) goto done;

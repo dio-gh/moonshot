@@ -32,8 +32,16 @@ struct matroska_cluster_map* matroska_hevc_cluster_map_read(
 
 // The observer sees the verified physical prefix at each new Timestamp.
 // Its borrowed pointer expires on return. No Cue positions enter this walk.
+enum matroska_walk_mode {
+  MATROSKA_WALK_ORDERED,
+  MATROSKA_WALK_HEVC,
+  // Keep the ordinary size limit. Only physical membership is usable
+  // after a reversal, never an ordered search over Cluster clocks.
+  MATROSKA_WALK_PHYSICAL,
+};
+enum { MATROSKA_WALK_MAX_CLUSTERS = 32768 };
 struct matroska_cluster_map* matroska_cluster_map_observe(
-    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, enum matroska_walk_mode mode,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
 
 // Single owner, single logical scan, one immutable budget. The optional
@@ -42,7 +50,7 @@ struct matroska_cluster_map* matroska_cluster_map_observe(
 // alive and do not reposition the file before finish.
 struct matroska_cluster_walk;
 struct matroska_cluster_walk* matroska_cluster_walk_begin(
-    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, enum matroska_walk_mode mode,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
 void matroska_cluster_walk_step(struct matroska_cluster_walk* walk, uint64_t through);
 // Advance the same walk past the watermark of another reader. Unlike

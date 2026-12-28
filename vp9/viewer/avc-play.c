@@ -2238,6 +2238,12 @@ static const char* marking_flags(struct marking_state* m, FILE* source,
   return error;
 }
 
+static __declspec(thread) bool marking_locked;
+
+bool avc_play_marking_locked(void) {
+  return marking_locked;
+}
+
 // Whether a long-term frame may be held when decoding reaches sample
 // restart: one was marked (long_term_reference_flag of an IDR, MMCO 3 or 6)
 // at or after the latest IDR or MMCO 5 before it. *idr is the latest IDR
@@ -2253,6 +2259,8 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
   MOONSHOT_STAGE(37, run ? run->first : 0, restart, 0, 0, 0);
   MS_TRACE(AVC_MARK_WAIT, restart, run != NULL, 0, 0);
   AcquireSRWLockExclusive(&m->lock);
+  bool outer = marking_locked;
+  marking_locked = true;
   MS_TRACE(AVC_MARK_LOCKED, restart, m->active, m->lo, m->hi);
   struct matroska_frame_decoder content;
   matroska_frame_decoder_init(&content, &idx->content, SAMPLE_LIMIT);
@@ -2313,6 +2321,7 @@ static bool long_term_before(FILE* source, const struct avc_play_index* idx, uin
   }
   free(input.data);
   matroska_frame_decoder_free(&content);
+  marking_locked = outer;
   ReleaseSRWLockExclusive(&m->lock);
   MS_TRACE(AVC_MARK_DONE, restart, found, held, error != NULL);
   MOONSHOT_STAGE(38, run ? run->first : 0, restart, found, held, error != NULL);

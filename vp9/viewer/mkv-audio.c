@@ -1450,6 +1450,14 @@ static wuffs_base__status decode_aac(struct run* run, uint64_t offset,
   return status;
 }
 
+static uint32_t decode_ac3(struct run* run, bool discard) {
+  const char* detail = ac3_pcm_packet(&run->ac3, run->frame, run->frame_size, discard);
+  if (!detail && run->ac3.samples != run->track.format.frame) {
+    detail = "An AC-3 packet's sample count departs from the first packet's.";
+  }
+  return detail ? (fail_run(run, detail), 0) : run->ac3.samples;
+}
+
 static uint32_t decode_packet(struct run* run, const struct matroska_codec_packet* p) {
   if (!load_packet(run, p)) return 0;
   wuffs_base__status status;
@@ -1461,13 +1469,7 @@ static uint32_t decode_packet(struct run* run, const struct matroska_codec_packe
     }
     return run->track.format.frame;
   }
-  if (run->track.codec == MKV_AUDIO_AC3) {
-    const char* detail = ac3_pcm_decode(&run->ac3, run->frame, run->frame_size);
-    if (!detail && run->ac3.samples != run->track.format.frame) {
-      detail = "An AC-3 packet's sample count departs from the first packet's.";
-    }
-    return detail ? (fail_run(run, detail), 0) : run->ac3.samples;
-  }
+  if (run->track.codec == MKV_AUDIO_AC3) return decode_ac3(run, false);
   if (run->track.codec == MKV_AUDIO_TRUEHD) {
     const char* detail = truehd_pcm_decode(&run->truehd, run->frame, run->frame_size);
     return detail ? (fail_run(run, detail), 0) : run->truehd.samples;
@@ -2431,8 +2433,9 @@ static bool process(struct run* run, const struct matroska_codec_packet* p, bool
       run->aac.scan = false;
     } else if (framed) {
       // Zero-bit mantissas consume a variable number of dither draws.
-      // Keep advancing the actual AC-3 decoder, including its overlap.
-      if (!decode_packet(run, p)) return false;
+      // Scan them exactly. Wuffs defers the final overlap transform
+      // until the next unit whose samples are needed.
+      if (!load_packet(run, p) || !decode_ac3(run, true)) return false;
     }
     // Abandon the resampled run so far. Its pending output precedes the
     // seek, so it would only be trimmed.

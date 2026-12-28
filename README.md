@@ -64,8 +64,9 @@ to see its name alongside the time at the pointer. The player reads supported
 Matroska and MP4 chapter markers. Hover to see a nearby picture while
 Moonshot prepares a closer preview. The **Previews** percentage counts
 positions with a picture at the current timeline width. It can change
-when you resize the window. Preview generation gives playback priority
-and may stop short of 100% on demanding files or when memory is limited.
+when you resize the window. If playback runs low on buffered pictures,
+Moonshot can pause preview work and resume it when playback catches up.
+The counter may stop short of 100% on demanding files or when memory is limited.
 A nearby picture can cover several positions without counting them all.
 On demanding AV1 seeks, a still labeled **Keyframe** may appear first.
 It shows an earlier picture until the requested frame is ready. Some
@@ -177,9 +178,10 @@ Recording is off by default. It writes a compressed file of up to
 256 MiB. Recording a large index can slow down opening a file. If the
 writer falls behind, the player can skip log entries to keep playing.
 
-The log contains timings, playback actions and technical details such
-as packet sizes and timestamps. It omits filenames, subtitle text and
-audio and video content. Media structure can still identify a file.
+The log contains timings, playback actions, window dimensions,
+and technical details such as packet sizes and timestamps. It omits
+filenames, subtitle text and audio and video content. Media structure
+can still identify a file.
 Share the log only with someone you trust. Moonshot never uploads it.
 
 The thread setting is a limit. How much work the player can share across
@@ -268,6 +270,10 @@ Resizing or switching to fullscreen can cause a brief flash. During
 rapid seeks, a picture already sent to the display can still appear
 after the next click. Some videos require hundreds of earlier pictures
 to reconstruct a seek target, so these jumps can take longer.
+
+On some videos, Moonshot can keep a short sequence of recently displayed
+pictures in memory to replay the same section faster. A first jump can
+still take time, especially with a long AC-3 or E-AC-3 audio track.
 
 A distant seek in an HE-AAC track can take time because the player may
 have to replay earlier packets. 960-sample HE-AAC is unsupported.

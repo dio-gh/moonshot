@@ -82,6 +82,8 @@ pub struct decoder?(
         b4_code       : base.u32,
 
         lfg_index     : base.u32,
+        scanning      : base.bool,
+        pending_slots : base.u32,
 
         // The last unit's output.
         out_channels  : base.u32,
@@ -93,6 +95,8 @@ pub struct decoder?(
 ) + (
         wide          : wide_math,
         transform     : block_transform,
+        pending_short : array[16] base.u8,
+        pending       : array[4096] base.u64,
         allocator     : bit_allocator,
         expdec        : exponent_decoder,
         lfg           : array[64] base.u32,
@@ -125,7 +129,9 @@ pub struct decoder?(
         cur_blk       : base.u32,
         gaq           : array[256] base.u8,
         aht_x         : array[8] base.u64,
-        aht_pre       : array[16384] base.u64,
+        // 2048 bins times six blocks. Use the former power-of-two
+        // padding for pending spectra so seek history keeps its density.
+        aht_pre       : array[12288] base.u64,
         // Spectral extension. Per channel and band (ch * 32 + bnd): the
         // blend factors sqrt(1 - nratio) and sqrt(3 nratio) at Q61, the
         // coordinate mantissa and its exponent e + master (coordinate
@@ -167,6 +173,8 @@ pub func decoder.flush!() {
         c += 1
     }
     this.spx_in_use = 0
+    this.pending_slots = 0
+    this.scanning = false
     this.transform.clear_delay!()
     while i < 64 {
         this.lfg[i & 63] = AC3_LFG_INIT[i]
@@ -1533,7 +1541,12 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
     var skipl    : base.u32
     var b        : base.u32
     var es       : base.u32
+    var same_allocation : base.bool
 
+    // Only reuse an entire preceding allocation inside the same frame.
+    // Each syntax field that can replace an input to allocate below
+    // invalidates this, even if it happens to signal the same value.
+    same_allocation = (args.blk > 0) and (not this.eac3)
     es = args.blk * 8
     // Block switch and dither flags.
     if this.blksw_syntax <> 0 {
@@ -1616,6 +1629,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
         present = this.bits!(src: args.src, n: 1)
     }
     if present <> 0 {
+        same_allocation = false
         status = this.coupling_strategy!(src: args.src, blk: args.blk)
         if not status.is_ok() {
             return status
@@ -1710,6 +1724,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
         c = ch.min(no_more_than: 6)
         strat = this.exp_strategy[(es ~mod+ (ch & 7)) & 63] as base.u32
         if strat <> 0 {
+            same_allocation = false
             status = this.read_exponents!(src: args.src, ch: c, strat: strat)
             if not status.is_ok() {
                 return status
@@ -1724,6 +1739,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
     if this.ba_syntax <> 0 {
         this.tmp = this.bits!(src: args.src, n: 1)
         if this.tmp <> 0 {
+            same_allocation = false
             this.sdcycod = this.bits!(src: args.src, n: 2)
             this.fdcycod = this.bits!(src: args.src, n: 2)
             this.sgaincod = this.bits!(src: args.src, n: 2)
@@ -1739,6 +1755,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
             present = this.bits!(src: args.src, n: 1)
         }
         if present <> 0 {
+            same_allocation = false
             csnr = this.bits!(src: args.src, n: 6)
             ch = first
             while (ch <= this.nch) and (ch < 8) {
@@ -1758,6 +1775,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
     }
     present = 0
     if this.fgain_syntax <> 0 {
+        same_allocation = false
         present = this.bits!(src: args.src, n: 1)
     }
     if present <> 0 {
@@ -1785,6 +1803,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
             present = this.bits!(src: args.src, n: 1)
         }
         if present <> 0 {
+            same_allocation = false
             this.cpl_fleak = this.bits!(src: args.src, n: 3)
             this.cpl_sleak = this.bits!(src: args.src, n: 3)
         } else if (not this.eac3) and (args.blk == 0) {
@@ -1798,6 +1817,7 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
         present = this.bits!(src: args.src, n: 1)
     }
     if present <> 0 {
+        same_allocation = false
         ch = first
         while (ch <= this.fbw) and (ch < 8) {
             mode = this.bits!(src: args.src, n: 2)
@@ -1836,15 +1856,18 @@ pri func decoder.decode_block!(src: roslice base.u8, blk: base.u32[..= 5], slot:
     if this.overrun {
         return "#truncated AC-3 frame"
     }
-    // Bit allocation.
-    ch = first
-    while (ch <= this.nch) and (ch < 7) {
-        c = ch.min(no_more_than: 6)
-        status = this.allocate!(ch: c)
-        if not status.is_ok() {
-            return status
+    // Bit allocation. With the AC-3 reuse syntax the coupling strategy,
+    // bandwidths, exponents, SNR, gain, leaks and deltas are all unchanged.
+    if not same_allocation {
+        ch = first
+        while (ch <= this.nch) and (ch < 7) {
+            c = ch.min(no_more_than: 6)
+            status = this.allocate!(ch: c)
+            if not status.is_ok() {
+                return status
+            }
+            ch ~mod+= 1
         }
-        ch ~mod+= 1
     }
     // Skip field.
     present = 0
@@ -1953,7 +1976,7 @@ pri func decoder.decode_mantissas!(src: roslice base.u8, ch: base.u32[..= 6]) {
         while k < end {
             b8 = this.dexps[(lo ~mod+ k) & 2047].min(no_more_than: 24)
             e = b8 as base.u32
-            v = this.aht_pre[((((lo ~mod+ k) & 2047) ~mod* 6) ~mod+ this.cur_blk) & 16383]
+            v = this.aht_pre[(((lo ~mod+ k) & 2047) * 6) + this.cur_blk.min(no_more_than: 5)]
             this.coef[(lo ~mod+ k) & 2047] = this.util.sign_extend_rshift_u64(a: v, n: e)
             k ~mod+= 1
         }
@@ -2200,7 +2223,7 @@ pri func decoder.decode_aht!(src: roslice base.u8, ch: base.u32[..= 6]) {
             } else if ((acc >> 63) <> 0) and (acc < 0xC000_0000_0000_0000) {
                 acc = 0xC000_0000_0000_0000
             }
-            this.aht_pre[((((lo ~mod+ k) & 2047) ~mod* 6) ~mod+ blk) & 16383] = acc
+            this.aht_pre[(((lo ~mod+ k) & 2047) * 6) + blk.min(no_more_than: 5)] = acc
             blk ~mod+= 1
         }
         k ~mod+= 1
@@ -2312,6 +2335,8 @@ pri func decoder.synthesize_block!(blk: base.u32[..= 5], slot: base.u32) {
     var gm    : base.u64
     var shift : base.u32[..= 64]
     var gv    : base.u32
+    var slot  : base.u32[..= 15]
+    var off   : base.u64[..= 3840]
 
     if this.acmod == 2 {
         end = this.end_freq[1].min(no_more_than: this.end_freq[2])
@@ -2333,6 +2358,11 @@ pri func decoder.synthesize_block!(blk: base.u32[..= 5], slot: base.u32) {
     if this.spx_in_use <> 0 {
         this.apply_spx!()
     }
+    // All dither and spectral extension draws have already happened.
+    // Within a frame only its final block can affect the next frame.
+    if this.scanning and ((args.blk + 1) < this.nblocks) {
+        return nothing
+    }
     ch = 1
     while (ch <= this.nch) and (ch < 7) {
         // Dual mono: channel 1 takes dynrng (stored in 1), the rest dynrng2.
@@ -2350,9 +2380,20 @@ pri func decoder.synthesize_block!(blk: base.u32[..= 5], slot: base.u32) {
             this.transform.spectrum[k] = this.wide.mul_shift(a: this.coef[(lo ~mod+ k) & 2047], b: gm, shift: shift)
             k ~mod+= 1
         }
-        this.transform.synthesize!(slot: (args.slot ~mod+ ch) ~mod- 1,
-                short: this.block_switch[ch & 7] <> 0,
-                base: ((((args.slot ~mod+ ch) ~mod- 1) & 15) << 11) | (args.blk << 8))
+        slot = ((args.slot ~mod+ ch) ~mod- 1) & 15
+        if this.scanning {
+            off = (slot as base.u64) * 256
+            k = 0
+            while k < 256 {
+                this.pending[off + (k as base.u64)] = this.transform.spectrum[k]
+                k += 1
+            }
+            this.pending_short[slot] = this.block_switch[ch & 7]
+            this.pending_slots |= (1 as base.u32) << slot
+        } else {
+            this.transform.synthesize!(slot: slot, short: this.block_switch[ch & 7] <> 0,
+                    base: (slot << 11) | (args.blk << 8))
+        }
         ch ~mod+= 1
     }
 }
@@ -2395,6 +2436,48 @@ pri func decoder.decode_frame!(src: roslice base.u8, slot: base.u32) base.status
 // following frame whose header fails) gives zero samples. Errors leave the
 // state partly updated, as FFmpeg's does.
 pub func decoder.decode_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var slot : base.u32
+    var off  : base.u64[..= 3840]
+    var status : base.status
+    var k : base.u32
+
+    // The overlap written by synthesize depends only on this block's
+    // spectrum and switch flag (A/52 7.9). Its old delay affects only
+    // discarded PCM. Materialize the last update of each slot, including
+    // dependent channels absent from a later skipped unit.
+    while (this.pending_slots <> 0) and (slot < 16) {
+        if (this.pending_slots & 1) <> 0 {
+            off = (slot as base.u64) * 256
+            k = 0
+            while k < 256 {
+                this.transform.spectrum[k] = this.pending[off + (k as base.u64)]
+                k += 1
+            }
+            this.transform.synthesize!(slot: slot, short: this.pending_short[slot & 15] <> 0,
+                    base: (slot & 15) << 11)
+        }
+        this.pending_slots >>= 1
+        slot ~mod+= 1
+    }
+    this.scanning = false
+    status = this.process_unit!(src: args.src, dst: args.dst)
+    return status
+}
+
+// Advance through an unpresented unit. On success, preserve the same
+// metadata, dither and future output as decode_unit, including on resume
+// from a checkpoint. On error, discard the partially advanced state and
+// restart from a known good point before relying on subsequent output.
+pub func decoder.scan_unit!(src: roslice base.u8) base.status {
+    var empty : slice base.u8
+    var status : base.status
+
+    this.scanning = true
+    status = this.process_unit!(src: args.src, dst: empty)
+    return status
+}
+
+pri func decoder.process_unit!(src: roslice base.u8, dst: slice base.u8) base.status {
     var status   : base.status
     var rest     : roslice base.u8
     var pos      : base.u64
@@ -2472,6 +2555,10 @@ pub func decoder.decode_unit!(src: roslice base.u8, dst: slice base.u8) base.sta
     this.assemble!(i_acmod: i_acmod, i_lfeon: i_lfeon, has_dep: has_dep, d_acmod: d_acmod,
             d_lfeon: d_lfeon, d_nch: d_nch, d_chmap: d_chmap, d_has: d_has)
     this.out_rate = i_rate
+    if this.scanning {
+        this.out_samples = this.blocks_samples(blocks: i_blocks)
+        return ok
+    }
     status = this.write_output!(dst: args.dst, blocks: i_blocks)
     return status
 }

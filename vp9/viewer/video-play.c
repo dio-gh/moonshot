@@ -888,10 +888,18 @@ struct video_seek_table {
   const struct matroska_cluster_map* latest;  // Published prefix or completed map.
   bool warming;
   bool strict, reversed_time;
+  // Physical Cluster boundaries survive clock inversions. Never lend
+  // this storage to a reader or use its entries for a timestamp lookup.
+  uint64_t* physical;
+  size_t physical_count;
+  struct { int64_t high, low; } drops[16];
+  size_t drop_count;
+  int64_t overflow_peak;
+  bool physical_complete;
   // Only an actual foreground decoder publishes locally checked Cues.
   // These must never enter a directory or decoder checkpoint table.
   uint64_t local_serial;
-  int64_t local_pts;
+  int64_t local_pts, local_request_ns;
   size_t local_count;
   struct viewer_cue local_starts[2];
   bool hevc;
@@ -1166,15 +1174,53 @@ static bool map_covers(const struct matroska_cluster_map* map, uint64_t scale, i
       map->entries[map->count - 1].time_ns - (int64_t)(32768 * scale) > time_ns;
 }
 
+static bool physical_cues(const struct video_seek_table* t) {
+#ifdef WUFFS_VIEWER_AVC
+  if (t->nominal_clock && !t->strict && !t->classic) {
+    if (!t->avc) return t->cue_count != 0;
+    int64_t first, second;
+    return avc_cue_table_adjacent(t->avc, INT64_MIN, true, &first) &&
+           avc_cue_table_adjacent(t->avc, first, true, &second);
+  }
+#else
+  (void)t;
+#endif
+  return false;
+}
+
+static enum matroska_walk_mode directory_mode(const struct video_seek_table* t) {
+  if (t->hevc) return MATROSKA_WALK_HEVC;
+  return physical_cues(t) ? MATROSKA_WALK_PHYSICAL : MATROSKA_WALK_ORDERED;
+}
+
 static void verified_prefix(void* opaque, const struct matroska_cluster_map* map) {
   struct video_seek_table* t = opaque;
   if (map->unordered) {
-    // Keep outstanding loans alive. New requests require the complete
-    // walk and the normal overlap checks from the first observed reversal.
+    // Revoke ordered lookup once, keeping outstanding loans alive. The
+    // observer is the only writer during a walk. Its borrowed map can
+    // move or disappear, so copy offsets once and append under the lock.
     AcquireSRWLockExclusive(&t->lock);
-    MS_TRACE(VIDEO_PREFIX_REVOKED, map->count, t->snapshots, 0, 0);
-    t->reversed_time = true;
-    t->latest = NULL;
+    if (!t->reversed_time) {
+      MS_TRACE(VIDEO_PREFIX_REVOKED, map->count, t->snapshots, 0, 0);
+      t->reversed_time = true;
+      t->latest = NULL;
+      if (physical_cues(t))
+        t->physical = malloc(MATROSKA_WALK_MAX_CLUSTERS * sizeof(*t->physical));
+    }
+    if (t->physical && map->count <= MATROSKA_WALK_MAX_CLUSTERS) {
+      while (t->physical_count < map->count) {
+        size_t i = t->physical_count++;
+        t->physical[i] = map->entries[i].offset;
+        if (i && map->entries[i].time_ns < map->entries[i - 1].time_ns) {
+          int64_t high = map->entries[i - 1].time_ns;
+          if (t->drop_count < sizeof(t->drops) / sizeof(*t->drops)) {
+            size_t j = t->drop_count++;
+            t->drops[j].high = high;
+            t->drops[j].low = map->entries[i].time_ns;
+          } else if (t->overflow_peak < high) t->overflow_peak = high;
+        }
+      }
+    }
     ReleaseSRWLockExclusive(&t->lock);
     return;
   }
@@ -1215,7 +1261,7 @@ static bool start_directory(FILE* source, struct video_seek_table* t,
     AcquireSRWLockExclusive(&t->writer);
     bool started = false;
     if (!t->walk && t->warming) {
-      t->walk = matroska_cluster_walk_begin(source, t->scale, live, context, t->hevc,
+      t->walk = matroska_cluster_walk_begin(source, t->scale, live, context, directory_mode(t),
                                             verified_prefix, t);
       if (t->walk) {
         started = true;
@@ -1386,7 +1432,9 @@ static void publish_directory(struct video_seek_table* t, struct matroska_cluste
   // A foreground request may already have reached EOF and lent the
   // completed map. Even if finish revokes it, all existing loans survive.
   t->clusters = map;
-  t->latest = valid ? map : NULL;
+  // Only HEVC's structural planner consumes the final overlap bound.
+  t->latest = valid && map && (!map->unordered || t->hevc) ? map : NULL;
+  t->physical_complete = valid && map && map->unordered && map->count == t->physical_count;
   t->warming = false;
   MS_TRACE(VIDEO_PUBLISH, valid, map ? map->count : 0, map && map->unordered, 0);
   WakeAllConditionVariable(&t->ready);
@@ -1408,7 +1456,7 @@ bool video_seek_finish(FILE* source, struct video_seek_table* t, vp9_play_contin
   struct matroska_cluster_map* map = t->clusters;
   if (t->warming) {
     map = walk ? matroska_cluster_walk_finish(walk)
-               : matroska_cluster_map_observe(source, t->scale, live, context, t->hevc,
+               : matroska_cluster_map_observe(source, t->scale, live, context, directory_mode(t),
                                               t->nominal_clock ? verified_prefix : NULL, t);
   }
   bool valid = (!live || live(context)) && same_file(source, &t->stamp) &&
@@ -1468,6 +1516,7 @@ void video_seek_release(struct video_seek_table* table) {
   avc_cue_table_release(table->avc);
 #endif
   free(table->cues);
+  free(table->physical);
   for (size_t i = 0; i < table->snapshots; ++i) free(table->prefixes[i]);
   free(table->clusters);
   free(table);
@@ -1635,6 +1684,7 @@ static bool prefix_covers(const struct video_seek_table* table, int64_t time_ns)
 
 struct foreground_walk {
   struct video_seek_table* table;
+  uint64_t witness;
   int64_t time_ns;
   vp9_play_continue live;
   void* context;
@@ -1660,10 +1710,17 @@ bool video_seek_scan_position(struct video_seek_table* t, uint64_t* through, uin
   return true;
 }
 
+// A Cue can pause the ordinary forward walk, never move its file cursor.
+// Call under the table lock or from the exclusive directory writer.
+static bool reached_witness(const struct video_seek_table* t, uint64_t offset) {
+  return offset && t->physical_count && t->physical[t->physical_count - 1] >= offset;
+}
+
 static bool seek_needs_headers(void* opaque) {
   struct foreground_walk* r = opaque;
   // Only this owner can change the published prefix until handoff.
-  if (prefix_covers(r->table, r->time_ns) || (r->live && !r->live(r->context))) return false;
+  if (prefix_covers(r->table, r->time_ns) || reached_witness(r->table, r->witness) ||
+      (r->live && !r->live(r->context))) return false;
   // Two streams seeking across a spindle can be slower than letting the
   // extent reader warm each Cluster. Require two slow windows and observed
   // progress from that reader. Timing can only change who does the work.
@@ -1736,10 +1793,10 @@ static void advance_for_seek(struct foreground_walk* r) {
 
 static const struct matroska_cluster_map* wait_for_clusters(FILE* source,
     struct video_seek_table* table, int64_t time_ns, vp9_play_continue live, void* context,
-    bool foreground, bool* opening) {
+    bool foreground, bool* opening, uint64_t witness) {
   MS_TRACE(VIDEO_MAP_QUERY, time_ns, foreground, table != NULL, 0);
   if (!table || (live && !live(context)) || !same_file(source, &table->stamp)) return NULL;
-  struct foreground_walk request = {.table = table, .time_ns = time_ns,
+  struct foreground_walk request = {.table = table, .time_ns = time_ns, .witness = witness,
                                      .live = live, .context = context};
   // Only decoder workers wait. A seek through the verified opening
   // needs neither the rest of the map nor any offsets claimed by Cues.
@@ -1751,7 +1808,8 @@ static const struct matroska_cluster_map* wait_for_clusters(FILE* source,
   if (table->warming && table->avc) early = avc_cue_table_opening(table->avc, time_ns);
 #endif
   bool waited = false;
-  while (table->warming && !early && !prefix_covers(table, time_ns)) {
+  while (table->warming && !early && !prefix_covers(table, time_ns) &&
+         !reached_witness(table, witness)) {
     ReleaseSRWLockShared(&table->lock);
     if (live && !live(context)) return NULL;
     waited = true;
@@ -1760,7 +1818,7 @@ static const struct matroska_cluster_map* wait_for_clusters(FILE* source,
       if (live && !live(context)) return NULL;
     }
     AcquireSRWLockShared(&table->lock);
-    if (!table->warming || prefix_covers(table, time_ns)) break;
+    if (!table->warming || prefix_covers(table, time_ns) || reached_witness(table, witness)) break;
     MS_TRACE(VIDEO_MAP_WAIT, time_ns, table->latest ? table->latest->count : 0,
              request.yielded, request.resumed);
     if (!SleepConditionVariableSRW(&table->ready, &table->lock, 16, CONDITION_VARIABLE_LOCKMODE_SHARED) &&
@@ -1781,7 +1839,7 @@ const struct matroska_cluster_map* video_seek_audio_clusters(FILE* source, void*
   struct video_seek_table* table = opaque;
   bool opening = false;
   return table && table->stamp.file
-      ? wait_for_clusters(source, table, time_ns, live, context, false, &opening) : NULL;
+      ? wait_for_clusters(source, table, time_ns, live, context, false, &opening, 0) : NULL;
 }
 
 #ifdef WUFFS_VIEWER_AVC
@@ -1802,24 +1860,58 @@ struct local_seek {
   bool sent, refused, audio, priority;
 };
 
-static bool supported_local_window(const struct local_seek* s) {
+// Ignore a drop above the selected Cue only when even the earliest
+// possible Block at its lower end is later than the request. An adjacent
+// drop necessarily witnesses a crossing back through either boundary.
+// After 16 drops conservatively require the Cue past all remaining peaks.
+static bool clear_of_drops(const struct local_seek* s) {
+  const struct video_seek_table* t = s->table;
+  int64_t cue = s->starts[s->count - 1].time_ns;
+  int64_t target = s->audio ? t->local_request_ns : s->target;
+  if (cue < t->overflow_peak || t->scale > INT64_MAX / 32768) return false;
+  int64_t margin = (int64_t)(32768 * t->scale);
+  for (size_t i = 0; i < t->drop_count; ++i) {
+    if (t->drops[i].high > cue && t->drops[i].low - margin <= target) return false;
+  }
+  return true;
+}
+
+// A backward Cluster clock invalidates binary search on timestamps, not
+// physical order. Require every restart boundary in the actual walk.
+// The usual codec checks still establish the local picture.
+static bool supported_local_locked(const struct local_seek* s) {
   struct video_seek_table* t = s->table;
-  AcquireSRWLockShared(&t->lock);
   const struct matroska_cluster_map* known = t->latest;
-  bool ok = !t->reversed_time && (t->warming || known) && (!known || !known->unordered);
-  if (s->serial && s->serial != t->local_serial) ok = false;
-  if (s->audio && (!t->local_count || t->local_pts != s->target)) ok = false;
-  for (size_t i = 0; ok && known && i < s->count; ++i) {
+  if (s->serial && s->serial != t->local_serial) return false;
+  if (s->audio && (!t->local_count || t->local_pts != s->target)) return false;
+  bool physical = t->reversed_time;
+  if (physical) {
+    if (t->strict || t->classic || !t->physical_count || (!t->warming && !t->physical_complete) ||
+        s->count != (t->avc ? 2u : 1u) || !clear_of_drops(s))
+      return false;
+  } else if ((!t->warming && !known) || (known && known->unordered)) return false;
+  size_t count = physical ? t->physical_count : known ? known->count : 0;
+  for (size_t i = 0; i < s->count; ++i) {
     uint64_t pos = s->starts[i].cluster;
-    size_t lo = 0, hi = known->count;
+    size_t lo = 0, hi = count;
     while (lo < hi) {
       size_t mid = lo + (hi - lo) / 2;
-      if (known->entries[mid].offset < pos) lo = mid + 1;
+      uint64_t offset = physical ? t->physical[mid] : known->entries[mid].offset;
+      if (offset < pos) lo = mid + 1;
       else hi = mid;
     }
     // Reject a contradicted hint even if it passed the local codec probe.
-    ok = lo < known->count ? known->entries[lo].offset == pos : t->warming;
+    if (lo == count) {
+      if (physical || !t->warming) return false;
+    } else if ((physical ? t->physical[lo] : known->entries[lo].offset) != pos) return false;
   }
+  return true;
+}
+
+static bool supported_local_window(const struct local_seek* s) {
+  struct video_seek_table* t = s->table;
+  AcquireSRWLockShared(&t->lock);
+  bool ok = supported_local_locked(s);
   ReleaseSRWLockShared(&t->lock);
   return ok;
 }
@@ -1845,8 +1937,9 @@ static void local_planned(void* opaque, int64_t pts) {
   struct video_seek_table* t = s->table;
   if (s->serial && s->count <= sizeof(t->local_starts) / sizeof(*t->local_starts)) {
     AcquireSRWLockExclusive(&t->lock);
-    if (t->local_serial == s->serial && t->warming && !t->reversed_time) {
+    if ((t->warming || t->physical_complete) && supported_local_locked(s)) {
       t->local_pts = pts;
+      t->local_request_ns = s->target;
       t->local_count = s->count;
       memcpy(t->local_starts, s->starts, s->count * sizeof(*s->starts));
     }
@@ -1902,7 +1995,8 @@ static bool try_local_seek(struct local_seek* s, unsigned threads, uint64_t base
   if (!t || t->strict || !t->nominal_clock || !t->stamp.file || !s->display ||
       s->target <= 0 || !local_continue(s)) return false;
   AcquireSRWLockShared(&t->lock);
-  bool attempt = t->warming && !t->reversed_time && !prefix_covers(t, s->target);
+  bool attempt = (t->warming && !prefix_covers(t, s->target)) ||
+                 (!t->hevc && t->physical_complete);
   // A classic preview scout may try just its own Cue, and only after
   // the directory proves that this is a top-level Cluster boundary.
   if (t->classic) attempt = !s->serial && !t->warming && t->latest && !t->latest->unordered;
@@ -1914,7 +2008,31 @@ static bool try_local_seek(struct local_seek* s, unsigned threads, uint64_t base
                                SEEK_WINDOWS, &s->count)) return false;
   } else if (!t->track || s->target <= t->first_pts || !local_video_cue(s)) return false;
   if (t->classic && s->starts[0].time_ns != s->target) return false;
-  if (!s->count || !supported_local_window(s)) return false;
+  if (!s->count) return false;
+  if (!supported_local_window(s)) {
+    // At most one pause, only on the foreground route that would otherwise
+    // have to walk to EOF. A missing or contradicted offset cannot qualify
+    // by this test alone. Recheck the entire window before any codec I/O.
+    if (!s->serial || s->count != (t->avc ? 2u : 1u)) return false;
+    uint64_t witness = s->starts[s->count - 1].cluster;
+    AcquireSRWLockExclusive(&t->lock);
+    bool resume = t->warming && t->physical_count && t->local_serial == s->serial &&
+                  !t->requested && !reached_witness(t, witness) && clear_of_drops(s);
+    if (resume) {
+      t->requested = true;
+      t->requested_ns = s->target;
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+    if (resume) {
+      bool opening = false;
+      wait_for_clusters(s->file, t, s->target, s->live, s->context, true, &opening, witness);
+      AcquireSRWLockExclusive(&t->lock);
+      t->requested = false;
+      ReleaseSRWLockExclusive(&t->lock);
+    }
+    if (!supported_local_window(s) || !local_continue(s) || !same_file(s->file, &t->stamp))
+      return false;
+  }
   if (t->hevc && s->serial) {
     AcquireSRWLockExclusive(&t->lock);
     if (t->local_serial == s->serial && !t->priority_cancelled && t->warming) {
@@ -2069,7 +2187,7 @@ enum vp9_video_result video_seek_time_notify(FILE* source, unsigned threads,
     ReleaseSRWLockExclusive(&table->lock);
   }
   const struct matroska_cluster_map* map =
-      wait_for_clusters(source, table, time_ns, live, context, registered, &opening);
+      wait_for_clusters(source, table, time_ns, live, context, registered, &opening, 0);
   if (registered) {
     AcquireSRWLockExclusive(&table->lock);
     table->requested = false;

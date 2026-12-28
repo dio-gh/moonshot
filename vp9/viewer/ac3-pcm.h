@@ -55,9 +55,10 @@ static inline const char* ac3_pcm_open(struct ac3_pcm_decoder* d) {
   return NULL;
 }
 
-// Decode every unit of one packet into d->words. Returns NULL or an error.
-static inline const char* ac3_pcm_decode(struct ac3_pcm_decoder* d, const uint8_t* data,
-                                         size_t size) {
+// Decode every unit of one packet. A seek may discard the words, while
+// preserving sample counts, layout checks and exact future decoder state.
+static inline const char* ac3_pcm_packet(struct ac3_pcm_decoder* d, const uint8_t* data,
+                                        size_t size, bool discard) {
   d->samples = 0;
   size_t pos = 0;
   while (pos < size) {
@@ -66,9 +67,11 @@ static inline const char* ac3_pcm_decode(struct ac3_pcm_decoder* d, const uint8_
     uint64_t offset = wuffs_ac3__decoder__unit_offset(d->decoder);
     uint64_t length = wuffs_ac3__decoder__unit_length(d->decoder);
     if (!length) break;
-    wuffs_base__status status = wuffs_ac3__decoder__decode_unit(
-        d->decoder, wuffs_base__make_slice_u8((uint8_t*)data + pos + offset, (size_t)length),
-        wuffs_base__make_slice_u8(d->unit, (size_t)AC3_PCM_UNIT_SAMPLES * AC3_PCM_MAX_CHANNELS * 4));
+    wuffs_base__slice_u8 src = wuffs_base__make_slice_u8((uint8_t*)data + pos + offset, (size_t)length);
+    wuffs_base__status status = discard
+        ? wuffs_ac3__decoder__scan_unit(d->decoder, src)
+        : wuffs_ac3__decoder__decode_unit(d->decoder, src, wuffs_base__make_slice_u8(
+            d->unit, (size_t)AC3_PCM_UNIT_SAMPLES * AC3_PCM_MAX_CHANNELS * 4));
     pos += (size_t)(offset + length);
     if (status.repr == wuffs_ac3__error__unsupported_e_ac_3_feature) {
       return ac3_pcm_unsupported_detail;
@@ -89,10 +92,16 @@ static inline const char* ac3_pcm_decode(struct ac3_pcm_decoder* d, const uint8_
     if (d->samples + n > (uint32_t)AC3_PCM_UNIT_SAMPLES * AC3_PCM_MAX_UNITS) {
       return "Too many AC-3 frames in one packet.";
     }
-    memcpy(d->words + (size_t)d->samples * channels * 4, d->unit, (size_t)n * channels * 4);
+    if (!discard)
+      memcpy(d->words + (size_t)d->samples * channels * 4, d->unit, (size_t)n * channels * 4);
     d->samples += n;
   }
   return NULL;
+}
+
+static inline const char* ac3_pcm_decode(struct ac3_pcm_decoder* d, const uint8_t* data,
+                                        size_t size) {
+  return ac3_pcm_packet(d, data, size, false);
 }
 
 // The format of a track whose first packet is given, decoded by a fresh

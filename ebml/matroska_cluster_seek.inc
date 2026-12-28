@@ -5,7 +5,6 @@
 
 enum {
   CLUSTER_MAP_LIMIT = 16384,
-  HEVC_CLUSTER_MAP_LIMIT = 32768,
   CLUSTER_HEADER_LIMIT = 65536,
   CLUSTER_READ_SIZE = 128,
 };
@@ -37,7 +36,7 @@ struct matroska_cluster_walk {
 };
 
 struct matroska_cluster_walk* matroska_cluster_walk_begin(
-    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, enum matroska_walk_mode mode,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer) {
   if (!input || !scale || (live && !live(context))) return NULL;
   struct matroska_cluster_walk* w = calloc(1, sizeof(*w));
@@ -50,11 +49,11 @@ struct matroska_cluster_walk* matroska_cluster_walk_begin(
   }
   w->budget = 4u << 20;
   scanner->stream.read_budget = &w->budget;
-  w->limit = allow_unordered ? HEVC_CLUSTER_MAP_LIMIT : CLUSTER_MAP_LIMIT;
+  w->limit = mode == MATROSKA_WALK_HEVC ? MATROSKA_WALK_MAX_CLUSTERS : CLUSTER_MAP_LIMIT;
   w->scale = scale;
   w->live = live;
   w->context = context;
-  w->allow_unordered = allow_unordered;
+  w->allow_unordered = mode == MATROSKA_WALK_HEVC || mode == MATROSKA_WALK_PHYSICAL;
   w->observe = observe;
   w->observer = observer;
   return w;
@@ -174,18 +173,18 @@ struct matroska_cluster_map* matroska_cluster_walk_finish(struct matroska_cluste
 }
 
 struct matroska_cluster_map* matroska_cluster_map_observe(
-    FILE* input, uint64_t scale, bool (*live)(void*), void* context, bool allow_unordered,
+    FILE* input, uint64_t scale, bool (*live)(void*), void* context, enum matroska_walk_mode mode,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer) {
   return matroska_cluster_walk_finish(matroska_cluster_walk_begin(
-      input, scale, live, context, allow_unordered, observe, observer));
+      input, scale, live, context, mode, observe, observer));
 }
 
 struct matroska_cluster_map* matroska_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context) {
-  return matroska_cluster_map_observe(input, scale, live, context, false, NULL, NULL);
+  return matroska_cluster_map_observe(input, scale, live, context, MATROSKA_WALK_ORDERED, NULL, NULL);
 }
 
 struct matroska_cluster_map* matroska_hevc_cluster_map_read(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context) {
-  return matroska_cluster_map_observe(input, scale, live, context, true, NULL, NULL);
+  return matroska_cluster_map_observe(input, scale, live, context, MATROSKA_WALK_HEVC, NULL, NULL);
 }

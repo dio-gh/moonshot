@@ -19,6 +19,8 @@ void avc_bind_text_source(avc_text_source source);
 // with block timestamps as presentation times and keyframe flags as syncs.
 // NAL-based codecs that share this indexer and presenter.
 bool avc_play_supported_mp4(uint32_t codec);
+// A continuation polled inside the shared marking scan must not wait.
+bool avc_play_marking_locked(void);
 // Strict by default. Only the interactive player opts into timeline
 // markers for independently verified missing MP4 video samples.
 extern bool avc_play_recover_zeros;

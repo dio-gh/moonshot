@@ -134,7 +134,8 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
       return AUDIO_DECODE_ERROR;
     }
     if (emit) {
-      *detail = ac3_pcm_decode(&s->audio, data, length);
+      bool discard = !first && s->position + frames <= threshold;
+      *detail = ac3_pcm_packet(&s->audio, data, length, discard);
       if (*detail) return AUDIO_DECODE_ERROR;
       if (s->audio.samples != frames || s->audio.rate != rate) {
         *detail = "The AC-3 decoder and syncframe header disagree.";
@@ -155,7 +156,7 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
           if (sample > AAC_PCM_SEEK_PREROLL_SAMPLES) threshold = sample - AAC_PCM_SEEK_PREROLL_SAMPLES;
         }
       }
-      if (first || s->position + frames > threshold) {
+      if (!discard) {
         if (skipped) {
           s->out.active = false;
           s->out.restarted = true;

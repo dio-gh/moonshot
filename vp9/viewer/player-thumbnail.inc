@@ -50,7 +50,7 @@ struct thumbnail_map {
   int64_t start;
   uint64_t span;
   uint64_t occupied[THUMBNAIL_GRID / 64];
-  bool coarse, final_pass, stream, sparse, tail, survey;
+  bool coarse, final_pass, stream, sparse, tail, survey, points;
 };
 
 struct thumbnail_cell {
@@ -129,6 +129,7 @@ struct thumbnail_grid {
   uint64_t seeded;
   LONG media;
   bool hover, paused_pass, dense, have_seed, starved;
+  bool hinted;  // A moving drag borrowed the most recent dense dispatch.
   int kind;
   int64_t target, source;
 };
@@ -138,6 +139,7 @@ struct thumbnail_worker {
   HANDLE thread, changed;
   CONDITION_VARIABLE lead;
   ULONGLONG hold_until;  // Protected by play->mutex. Zero when not yielding.
+  ULONGLONG park_until;  // Seek in progress. Resume this walk when playback has lead.
   PTP_WORK cancel_read;
   bool reading, cancelling;  // Protected by play->mutex.
   volatile LONG64 serial;
@@ -168,6 +170,7 @@ struct thumbnail_worker {
   // Window thread only. Bound retries per target, independent of the
   // automatic job currently occupying the worker.
   struct thumbnail_key failed_key;
+  ULONGLONG failed_at;
   unsigned failures;
   bool retry, pressure;
 };
@@ -176,7 +179,7 @@ struct thumbnail_job {
   struct thumbnail_worker* worker;
   LONG64 serial;
   struct thumbnail_key key;
-  ULONGLONG deadline, finish_by, hard_stop;
+  ULONGLONG deadline, finish_by, hard_stop, park_limit;
   uint64_t frame;
   int64_t timestamp;
   struct thumbnail_image* image;
@@ -332,6 +335,14 @@ static unsigned thumbnail_frame_slot(const struct thumbnail_map* map, int64_t fi
 }
 
 static int64_t thumbnail_center(const struct thumbnail_map* map, unsigned slot) {
+  // On dense walks we already traverse the pictures at the actual mouse
+  // positions. Use the same endpoint-inclusive division as control_rail_time.
+  if (map->points) {
+    unsigned last = map->count - 1;
+    if (slot == last) return map->start + (int64_t)map->span - 1;
+    uint64_t delta = map->span / last * slot + (map->span % last) * slot / last;
+    return map->start + (int64_t)delta;
+  }
   uint64_t twice = 2 * map->count, center = 2 * slot + 1;
   uint64_t offset = map->span / twice * center + (map->span % twice) * center / twice;
   // With less than two ticks per cell the rounded midpoint can fall
@@ -343,6 +354,16 @@ static int64_t thumbnail_center(const struct thumbnail_map* map, unsigned slot) 
 
 struct thumbnail_range { unsigned begin, end; };
 
+// Lower bound among the physical pointer positions. For a clipped offset
+// x < span, ceil(x * (count - 1) / span) equals floor(x * count / span)
+// or its successor. One timestamp comparison resolves both cases and
+// includes the special last point at end - 1 without a wide product.
+static unsigned thumbnail_column(const struct thumbnail_map* map, int64_t pts) {
+  unsigned slot = thumbnail_slot(map, pts);
+  if (slot >= map->count) return map->count;
+  return slot + (thumbnail_center(map, slot) < pts);
+}
+
 // A long-held picture can supply several seek positions. Credit exactly
 // the centers in its clipped [first,end) interval. A shorter picture still
 // supplies one sample to the cell containing its display midpoint.
@@ -351,6 +372,8 @@ static struct thumbnail_range thumbnail_cells(const struct thumbnail_map* map,
   first = max(first, map->start);
   end = min(end, map->start + (int64_t)map->span);
   if (!map->count || end <= first) return (struct thumbnail_range){0};
+  if (map->points)
+    return (struct thumbnail_range){thumbnail_column(map, first), thumbnail_column(map, end)};
   unsigned lo = thumbnail_slot(map, first);
   unsigned hi = thumbnail_slot(map, end - 1);
   if (lo != hi) {
@@ -920,13 +943,13 @@ static bool thumbnail_capture(void* opaque, const struct vp9_play_frame* f) {
   return false;
 }
 
-// Linear AV1 and HEVC indexes have nondecreasing display timestamps.
+// Linear AV1 and indexed NAL streams have nondecreasing display timestamps.
 // Avoid navigating across ordered cuts, or paying to decode an earlier
 // group when the requested picture has its own restart.
 static void thumbnail_plan(struct thumbnail_job* job, uint64_t source_pixels) {
   struct video_index* index = job->index;
   if (!job->frame || !(video_index_is_av1(index) ||
-      (job->plan.count && thumbnail_hevc(index)))) return;
+      (job->plan.count && video_index_nal_preview(index)))) return;
 #ifdef WUFFS_VIEWER_AV1
   if (video_index_program(index)) return;
 #endif
@@ -951,9 +974,9 @@ static void thumbnail_plan(struct thumbnail_job* job, uint64_t source_pixels) {
 #endif
   job->deadline = GetTickCount64() + THUMBNAIL_REFINE_MS;
   job->anchor = job->next = key;
-  if (thumbnail_hevc(index)) {
+  if (video_index_nal_preview(index)) {
     if (!job->plan.room) return;
-    // On a long walk, asking for every output disables HEVC's fast
+    // On a long walk, asking for every output disables the decoder's fast
     // reference-only preroll. Give an immediate verified draft, then
     // collect just the nearest predecessors at the end of the walk.
     if (job->frame - key >= 64) {
@@ -1078,9 +1101,68 @@ static bool thumbnail_hold(struct thumbnail_worker* worker, const struct video_i
 }
 
 static void thumbnail_release_hold(struct thumbnail_worker* worker) {
-  if (!worker->hold_until) return;
-  worker->hold_until = 0;
+  if (!worker->hold_until && !worker->park_until) return;
+  worker->hold_until = worker->park_until = 0;
   WakeConditionVariable(&worker->lead);
+}
+
+// The indexed AVC and HEVC packet loops poll their continuation even
+// before the first output. Preserve those decoder references across a
+// foreground seek. An unindexed probe, an idle pool, or a request for a
+// particular hover must still be cancellable immediately. Lock held.
+static bool thumbnail_park_locked(struct thumbnail_worker* worker, ULONGLONG now) {
+  if (!worker->automatic || worker->idle || !worker->reading || worker->completed ||
+      worker->plan.coarse || !worker->plan.count || worker->source_pixels > 3840 * 2160 ||
+      !video_index_nal_preview(worker->play->index) || now >= worker->expires) return false;
+  if (!worker->park_until) worker->park_until = now + THUMBNAIL_BUDGET_MS;
+  return now < worker->park_until;
+}
+
+// Only called on the speculative decoder thread outside the queue lock.
+// Charge a walk for its work, not for time actually spent suspended. Bound
+// each wait and the total lifetime, even across a stream of repeated seeks.
+static bool thumbnail_continue(void* opaque) {
+  struct thumbnail_job* job = opaque;
+  if (!job->park_limit) return thumbnail_live(job);
+  struct thumbnail_worker* worker = job->worker;
+  struct playback* play = worker->play;
+#ifdef WUFFS_VIEWER_AVC
+  // The foreground may need this same marking scan. Never sleep or
+  // block acquiring the queue while holding its exclusive index lock.
+  if (avc_play_marking_locked()) {
+    if (!TryEnterCriticalSection(&play->mutex)) return thumbnail_live(job);
+    bool cancel = worker->serial == job->serial && worker->park_until;
+    if (cancel) worker->plan.count = 0;
+    LeaveCriticalSection(&play->mutex);
+    return !cancel && thumbnail_live(job);
+  }
+#endif
+  EnterCriticalSection(&play->mutex);
+  if (worker->park_until && thumbnail_live(job)) {
+    ULONGLONG start = GetTickCount64(), now = start;
+    ULONGLONG until = min(worker->park_until, job->park_limit);
+    worker->expires = max(worker->expires, until);
+    MS_TRACE(THUMB_PARK, job->serial, play->ready, play->slots, until > now ? until - now : 0);
+    while (now < until && worker->park_until && worker->serial == job->serial &&
+           running(play) && worker->key.media == play->media_generation) {
+      BOOL woke = SleepConditionVariableCS(&worker->lead, &play->mutex, (DWORD)(until - now));
+      now = GetTickCount64();
+      if (!woke) break;
+    }
+    if (worker->serial == job->serial) {
+      if (worker->park_until || now >= until) {
+        // A bounded wait expired. Do not spend the cursor on this cell.
+        worker->plan.count = 0;
+        worker->expires = job->deadline = 0;
+      } else {
+        job->finish_by = min(job->finish_by + (now - start), job->park_limit);
+        worker->expires = job->deadline = min(job->deadline + (now - start), job->park_limit);
+      }
+    }
+    MS_TRACE(THUMB_RESUME, job->serial, play->ready, play->slots, now - start);
+  }
+  LeaveCriticalSection(&play->mutex);
+  return thumbnail_live(job);
 }
 
 // Adjacent-key queries exclude their starting frame. For the last
@@ -1108,6 +1190,20 @@ static bool thumbnail_plan_sample(struct thumbnail_job* job, uint64_t pixels) {
     if (!thumbnail_sparse_target(job, &anchor)) return false;
   } else if (job->plan.coarse || job->frame - anchor > allowance) {
     job->frame = anchor;
+    // On a dense rail a restart may fall between two targets. Walk only
+    // a few pictures forward to the first selectable time in this group.
+    if (job->plan.points) {
+      int64_t first, end;
+      if (!video_index_frame_interval(job->index, anchor, &first, &end)) return false;
+      unsigned col = thumbnail_column(&job->plan, first);
+      if (col < job->plan.count) {
+        int64_t point = thumbnail_center(&job->plan, col);
+        uint64_t frame;
+        if (point >= end && video_index_frame_at_time(job->index, point, &frame) &&
+            frame > anchor && frame - anchor <= min(allowance, THUMBNAIL_DENSITY))
+          job->frame = frame;
+      }
+    }
   }
   job->anchor = anchor;
   if (!video_index_frame_interval(job->index, job->frame, &job->timestamp, &job->end)) return false;
@@ -1139,7 +1235,9 @@ static bool thumbnail_plan_sample(struct thumbnail_job* job, uint64_t pixels) {
   for (uint64_t i = job->frame; i > anchor && job->frame - i < back && room; ) {
     int64_t first, end;
     if (!video_index_frame_interval(job->index, --i, &first, &end)) break;
-    unsigned slot = thumbnail_frame_slot(&job->plan, first, end);
+    unsigned slot = job->plan.points ?
+        thumbnail_hole(&job->plan, thumbnail_cells(&job->plan, first, end)) :
+        thumbnail_frame_slot(&job->plan, first, end);
     if (slot != previous && slot != target && !thumbnail_occupied(&job->plan, slot)) {
       previous = slot;
       job->next = i;
@@ -1156,7 +1254,9 @@ static bool thumbnail_plan_sample(struct thumbnail_job* job, uint64_t pixels) {
        i - anchor <= allowance && room; ++i) {
     int64_t first, end;
     if (!video_index_frame_interval(job->index, i, &first, &end)) break;
-    unsigned slot = thumbnail_frame_slot(&job->plan, first, end);
+    unsigned slot = job->plan.points ?
+        thumbnail_hole(&job->plan, thumbnail_cells(&job->plan, first, end)) :
+        thumbnail_frame_slot(&job->plan, first, end);
     if (thumbnail_likely(&job->plan, slot)) break;
     if (slot != previous && slot != target && !thumbnail_occupied(&job->plan, slot)) {
       previous = slot;
@@ -1199,7 +1299,7 @@ static void thumbnail_progress(struct thumbnail_job* job) {
 static bool thumbnail_sample(void* opaque, const struct vp9_play_frame* f) {
   struct thumbnail_job* job = opaque;
   int64_t first, end;
-  if (!thumbnail_live(job) || !job->plan.room || job->batch.count >= THUMBNAIL_BATCH ||
+  if (!thumbnail_continue(job) || !job->plan.room || job->batch.count >= THUMBNAIL_BATCH ||
       f->index != job->next++ || f->index > job->last ||
       !video_index_frame_interval(job->index, f->index, &first, &end) ||
       first != f->timestamp_ns || end < first) return false;
@@ -1251,7 +1351,9 @@ static bool thumbnail_sample(void* opaque, const struct vp9_play_frame* f) {
   if (job->idle) return true;
   struct playback* play = job->worker->play;
   EnterCriticalSection(&play->mutex);
-  bool full = thumbnail_headroom(play) || thumbnail_keep_walk(play, job->index);
+  // A seek that raced this output parks at the next packet boundary.
+  bool full = job->worker->park_until || thumbnail_headroom(play) ||
+              thumbnail_keep_walk(play, job->index);
   if (!full && thumbnail_live(job)) {
     struct thumbnail_worker* worker = job->worker;
     ULONGLONG now = GetTickCount64();
@@ -1259,7 +1361,8 @@ static bool thumbnail_sample(void* opaque, const struct vp9_play_frame* f) {
       DWORD ms = (DWORD)(worker->hold_until - now);
       MS_TRACE(THUMB_HOLD, job->serial, play->ready, play->slots, ms);
       SleepConditionVariableCS(&worker->lead, &play->mutex, ms);
-      full = thumbnail_live(job) && (thumbnail_headroom(play) || thumbnail_keep_walk(play, job->index));
+      full = thumbnail_live(job) && (worker->park_until || thumbnail_headroom(play) ||
+                                     thumbnail_keep_walk(play, job->index));
       MS_TRACE(THUMB_WAKE, job->serial, play->ready, play->slots, full);
     }
   }
@@ -1339,10 +1442,14 @@ static unsigned thumbnail_automatic_threads(const struct thumbnail_job* job, uin
   if (job->idle && play->threads >= 12 && job->last >= job->anchor &&
       job->last - job->anchor >= 24 && thumbnail_idle_vp9(job->index, pixels))
     return THUMBNAIL_IDLE_THREADS;
-  if (!job->plan.sparse || pixels <= 1280 * 720 || pixels > 1920 * 1080 ||
+  // Dense AVC walks can traverse the entire restart interval. Use the
+  // same bounded helper budget as sparse seeks once it can be amortized.
+  bool walk = job->plan.points && job->last >= job->anchor &&
+              job->last - job->anchor >= 24 && video_index_nal_preview(job->index);
+  if ((!job->plan.sparse && !walk) || pixels <= 1280 * 720 || pixels > 1920 * 1080 ||
       play->threads < 12) return 1;
   if (job->idle) return 4;
-  if (!job->plan.final_pass || play->threads < 16 || job->frame < job->anchor + 4) return 2;
+  if (play->threads < 16 || (!walk && (!job->plan.final_pass || job->frame < job->anchor + 4))) return 2;
   EnterCriticalSection(&play->mutex);
   bool full = play->slots && play->ready == play->slots;
   LeaveCriticalSection(&play->mutex);
@@ -1364,9 +1471,9 @@ static void thumbnail_automatic(struct thumbnail_job* job, FILE* file, uint64_t 
     MS_TRACE(THUMB_WALK, job->serial, job->anchor, job->next, job->last);
     MS_TRACE(THUMB_DECODE, job->serial, job->frame, threads, job->plan.room);
     if (job->next == job->last)
-      video_webm_sample(file, threads, job->index, job->next, thumbnail_sample, thumbnail_live, job, &detail);
+      video_webm_sample(file, threads, job->index, job->next, thumbnail_sample, thumbnail_continue, job, &detail);
     else
-      video_webm_preview(file, threads, job->index, job->next, thumbnail_sample, thumbnail_live, job, &detail);
+      video_webm_preview(file, threads, job->index, job->next, thumbnail_sample, thumbnail_continue, job, &detail);
     MS_TRACE(THUMB_DECODE_END, job->serial, job->next, room - job->plan.room, detail != NULL);
     if (!job->plan.sparse || !job->plan.room || job->plan.room == room ||
         !thumbnail_live(job) || GetTickCount64() >= job->finish_by || ferror(file)) return;
@@ -1490,13 +1597,16 @@ static unsigned __stdcall thumbnail_thread(void* opaque) {
     if (job.automatic) {
       job.plan = worker->plan;
       job.deadline = worker->expires;
+      if (!worker->idle && !job.plan.coarse && worker->source_pixels <= 3840 * 2160 &&
+          video_index_nal_preview(job.index))
+        job.park_limit = now + THUMBNAIL_REFINE_MS;
       if ((job.plan.stream || (job.plan.sparse && job.plan.final_pass)) &&
           worker->source_pixels <= 3840 * 2160 && thumbnail_hevc(job.index))
         job.hard_stop = job.deadline + (THUMBNAIL_REFINE_MS - THUMBNAIL_BUDGET_MS);
       // Stop extending a useful run early enough to close and publish.
       job.finish_by = now < job.deadline ? job.deadline - (job.deadline - now) / 4 : now;
       job.idle = worker->idle;
-    } else if (job.key.indexed && thumbnail_hevc(job.index)) {
+    } else if (job.key.indexed && video_index_nal_preview(job.index)) {
       job.plan = worker->plan;
     }
     uint64_t source_pixels = worker->source_pixels;
@@ -1625,6 +1735,7 @@ static void thumbnail_cancel(struct playback* play) {
   if (worker && worker->grid.hover) {
     present_note('C', play->media_generation, 0, 0, 0, 0, 0);
     worker->grid.hover = false;
+    worker->grid.hinted = false;
     worker->grid.posted = false;
     worker->grid.watch_queue = false;
     worker->pressure = false;
@@ -1654,7 +1765,8 @@ static void thumbnail_stop_sample(struct thumbnail_worker* worker) {
   // candidate, in contrast, stays at the head of the queue.
   bool expired = GetTickCount64() >= worker->expires;
   MS_TRACE(THUMB_STOP, worker->serial, worker->plan.cursor, worker->generated.count, expired);
-  if (expired && worker->grid.map.count == worker->plan.count)
+  if (expired && !worker->park_until && worker->grid.map.count == worker->plan.count &&
+      worker->grid.map.points == worker->plan.points)
     worker->grid.map.cursor = worker->plan.cursor;
   InterlockedIncrement64(&worker->serial);
   struct thumbnail_batch old = worker->generated;
@@ -1668,7 +1780,12 @@ static void thumbnail_interrupt(struct playback* play) {
   thumbnail_cancel(play);
   if (!play->thumbnail) return;
   struct thumbnail_worker* worker = play->thumbnail;
-  thumbnail_stop_sample(worker);
+  if (worker->automatic) {
+    EnterCriticalSection(&play->mutex);
+    bool parked = thumbnail_park_locked(worker, GetTickCount64());
+    LeaveCriticalSection(&play->mutex);
+    if (!parked) thumbnail_stop_sample(worker);
+  }
   worker->grid.measure = 0;
 }
 
@@ -1676,7 +1793,8 @@ static void thumbnail_reset(struct playback* play) {
   thumbnail_end(play);
   struct thumbnail_worker* worker = play->thumbnail;
   if (!worker) return;
-  thumbnail_interrupt(play);
+  thumbnail_cancel(play);
+  thumbnail_stop_sample(worker);
   thumbnail_discard(&worker->generated);
   // An obsolete job cannot publish after cancellation. Clear images even
   // when the next file is audio-only and never requests another preview.
@@ -1722,6 +1840,7 @@ static void thumbnail_retire_failure(struct thumbnail_worker* worker) {
   if (worker->active && worker->serial == worker->failed_serial) {
     worker->active = false;
     worker->failed_key = worker->key;
+    worker->failed_at = GetTickCount64();
     worker->retry = ++worker->failures < 3;
     MS_TRACE(THUMB_RETRY, worker->serial, worker->key.pts, worker->failures, worker->retry);
   }
@@ -2042,8 +2161,13 @@ static void thumbnail_resize(struct thumbnail_grid* grid, unsigned rail) {
   unsigned count = (unsigned)min(grid->frames, min(rail, THUMBNAIL_GRID));
   // Duplicate timestamps must not create cells with no seekable instant.
   if (count > grid->map.span) count = (unsigned)grid->map.span;
-  if (grid->map.count != count) {
+  // Use pointer positions only when the rail itself limits resolution
+  // and a bounded walk can gather all the selected pictures.
+  bool points = count > 64 && count == rail && count < grid->frames &&
+                grid->frames <= THUMBNAIL_DENSITY * count;
+  if (grid->map.count != count || grid->map.points != points) {
     grid->map.count = count;
+    grid->map.points = points;
     grid->covered = grid->map.cursor = grid->revisit = 0;
     grid->have_seed = false;
     grid->map.final_pass = false;
@@ -2230,7 +2354,8 @@ static struct thumbnail_batch thumbnail_collect(struct thumbnail_worker* worker,
   // Commit the cursor only on completion. A cancelled read gets another
   // chance. On resize retain its pictures but never its old schedule.
   struct thumbnail_grid* grid = &worker->grid;
-  if (worker->plan.count == grid->map.count) grid->map.cursor = worker->plan.cursor;
+  if (worker->plan.count == grid->map.count && worker->plan.points == grid->map.points)
+    grid->map.cursor = worker->plan.cursor;
   return batch;
 }
 
@@ -2484,18 +2609,18 @@ static void thumbnail_maintain(struct playback* play) {
   if (worker && (blocked || !full || play->controls_seek || worker->pressure))
     MS_TRACE(THUMB_PRESSURE, worker->serial, play->ready, play->slots,
              blocked | (!full << 1) | (play->controls_seek << 2) | (worker->pressure << 3));
-  if (blocked || (play->controls_seek && (!worker || !worker->settle))) {
+  // Mouse capture is not a seek. Keep consuming playback donations and
+  // filling other positions even after the hovered image is exact.
+  if (blocked) {
     bool attach = index && worker && !worker->grid.rail && worker->grid.first;
+    bool parked = worker && worker->park_until && thumbnail_park_locked(worker, GetTickCount64());
     if (worker && worker->active && worker->parallel) {
       thumbnail_withdraw_locked(worker);
       worker->grid.waiting = worker->grid.hover;
     }
     LeaveCriticalSection(&play->mutex);
-    if (worker && worker->automatic) thumbnail_stop_sample(worker);
+    if (worker && worker->automatic && !parked) thumbnail_stop_sample(worker);
     if (refresh) thumbnail_refresh(play, &worker->grid);
-    if (!blocked && worker && (worker->retry || worker->pressure))
-      thumbnail_retry(play, worker, full, (uint64_t)play->visible.width * play->visible.height,
-                      GetTickCount64());
     if (attach && thumbnail_attach(play, &worker->grid, index,
         (uint64_t)play->visible.width * play->visible.height, GetTickCount64()))
       thumbnail_drain(play, &worker->grid, index);
@@ -2514,7 +2639,11 @@ static void thumbnail_maintain(struct playback* play) {
                  (worker->plan.survey && thumbnail_survey_lead(play, true)) :
                  thumbnail_keep_walk(play, index));
   if (worker && worker->automatic) {
-    if (full || retain) thumbnail_release_hold(worker);
+    if (worker->park_until) {
+      retain = now < worker->park_until;
+      if (!retain) worker->plan.count = 0;
+      else if (full) thumbnail_release_hold(worker);
+    } else if (full || retain) thumbnail_release_hold(worker);
     else retain = thumbnail_hold(worker, index, now);
   }
   bool survey = playing && !play->finished && thumbnail_survey_lead(play, false);
@@ -2531,6 +2660,7 @@ static void thumbnail_maintain(struct playback* play) {
   struct thumbnail_image* scout;
   struct thumbnail_batch batch = thumbnail_collect(worker, &scout);
   ULONGLONG expires = worker ? worker->expires : 0;
+  int64_t focus = worker && worker->focused ? worker->focus : INT64_MIN;
   LeaveCriticalSection(&play->mutex);
   thumbnail_offer_scout(worker, scout);
   if (refresh) thumbnail_refresh(play, &worker->grid);
@@ -2605,7 +2735,10 @@ static void thumbnail_maintain(struct playback* play) {
 #ifdef WUFFS_VIEWER_AV1
   if (survey && video_index_program(index)) survey = false;
 #endif
+  // Give an already posted retry first use of the worker. Holding an
+  // impossible target must not indefinitely veto every other position.
   if ((!full && !survey) || pending || retry || grid->starved || worker->active || worker->automatic ||
+      (play->controls_seek && worker->failures && now - worker->failed_at < THUMBNAIL_SETTLE_MS) ||
       grid->filled >= grid->limit || grid->covered >= grid->map.count) return;
   if (grid->revisit) {
     grid->map.cursor = min(grid->map.cursor, grid->revisit - 1);
@@ -2633,6 +2766,17 @@ static void thumbnail_maintain(struct playback* play) {
   unsigned ceiling = plan.stream || (hevc && plan.sparse && plan.final_pass) ? THUMBNAIL_RUN :
                      large ? (playing ? 2u : 4u) : (playing ? 8u : THUMBNAIL_BATCH);
   plan.room = min(plan.room, ceiling);
+  // During a drag, spend the next dense walk on a gap near the pointer.
+  // Do not interrupt a running walk or advance the ordinary sweep cursor.
+  // Alternate with that sweep even if the pointer stays over a bad group.
+  bool hint = !survey && play->controls_seek && focus != INT64_MIN && !grid->hinted &&
+              plan.points && plan.stream && !plan.final_pass && pixels <= 3840 * 2160 &&
+              video_index_nal_preview(index);
+  if (hint) {
+    unsigned slot = thumbnail_column(&plan, focus);
+    hint = !thumbnail_occupied(&plan, slot) && !thumbnail_likely(&plan, slot);
+    if (hint) key.pts = thumbnail_center(&plan, slot);
+  }
   if (survey) {
     // Request one sample per quarter. Its decoder may need preroll.
     // No neighboring requests or helpers. Keep the regular cursor.
@@ -2641,7 +2785,7 @@ static void thumbnail_maintain(struct playback* play) {
     plan.survey = plan.coarse = true;
     plan.stream = false;
     plan.room = 1;
-  } else if (!thumbnail_next(&plan, &key.pts)) {
+  } else if (!hint && !thumbnail_next(&plan, &key.pts)) {
     grid->map.cursor = THUMBNAIL_ORDER;
     return;
   }
@@ -2661,10 +2805,11 @@ static void thumbnail_maintain(struct playback* play) {
     return;
   }
   key.indexed = false;
+  grid->hinted = hint;
   worker->key = key;
   worker->source_pixels = pixels;
   worker->plan = plan;
-  worker->hold_until = 0;
+  worker->hold_until = worker->park_until = 0;
   worker->automatic = true;
   worker->idle = !playing;
   worker->completed = false;
@@ -2932,10 +3077,11 @@ static const struct thumbnail_image* thumbnail_request(struct playback* play, in
       worker->from = worker->until = 0;
       worker->source_pixels = pixels;
       worker->hover_threads = thumbnail_hover_budget(play, worker, now);
-      if (key.indexed && thumbnail_hevc(index)) {
+      if (key.indexed && video_index_nal_preview(index)) {
         worker->plan = grid->map;
         // A failed attempt falls back to the original target-only read.
-        if (worker->failures || play->controls_seek) worker->plan.count = 0;
+        if (worker->failures || play->controls_seek ||
+            (!worker->plan.points && video_index_fast_preview(index))) worker->plan.count = 0;
         worker->plan.room = grid->filled < grid->limit ?
             min(grid->limit - grid->filled, grid->map.count - grid->covered) : 0;
       }
