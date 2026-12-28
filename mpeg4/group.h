@@ -1,4 +1,5 @@
-// Optional parallel B output for inspected single-unit MPEG-4 packets.
+// Optional parallel B output for inspected MPEG-4 picture spans.
+// Packed AVI can supply two disjoint spans from the same packet.
 // The caller owns the serial decoder and always decodes anchors on it.
 #ifndef MOONSHOT_MPEG4_GROUP_H
 #define MOONSHOT_MPEG4_GROUP_H

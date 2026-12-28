@@ -409,7 +409,7 @@ static const char* display_frame(struct sequence* sequence,
       picture->render_height,
       effective_color_space(sequence->metadata.color.matrix, picture->color_space),
       effective_color_range(sequence->metadata.color.range, picture->color_range),
-      timestamp, index + sequence->number_offset, 0, 0, 0, VP9_PLAY_CODEC_IMPLIED, false, 0, 0, 0, {0}, false, false,
+      timestamp, index + sequence->number_offset, 0, 0, 0, VP9_PLAY_CODEC_IMPLIED, false, 0, 0, 0, {0}, false, false, 0,
   };
   // Colour (hdr.md section 2): VP9 codes only the matrix and range, so the
   // transfer, primaries and HDR metadata come from the container (WebM

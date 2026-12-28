@@ -1980,7 +1980,7 @@ static bool missing_edge(FILE* source, const sample_entry* next, struct avc_run*
 // unit. H.265 7.1 leaves recovery from non-conforming input unspecified.
 // The GUI keeps an explicit hole in the presentation timeline. A marker
 // is not a decoded picture and the tiny surface is never a reference.
-static bool missing_video(struct avc_run* r, const sample_entry* s) {
+static bool missing_video(struct avc_run* r, const sample_entry* s, uint8_t reason) {
   const struct avc_play_index* idx = r->idx;
   if (!r->started && r->base == s->display && r->first >= s->display) {
     r->started = true;
@@ -2004,7 +2004,8 @@ static bool missing_video(struct avc_run* r, const sample_entry* s) {
     r->last_render_height = turned ? sps->width : sps->height;
   }
   const struct vp9_play_frame marker = {
-    .missing = true, .timestamp_ns = s->pts, .index = s->display + r->number_base,
+    .missing = true, .missing_reason = reason,
+    .timestamp_ns = s->pts, .index = s->display + r->number_base,
     .i420 = black, .width = 2, .height = 2, .stride = 2, .storage_height = 2,
     .bytes = sizeof black, .depth = 8, .codec = VP9_PLAY_CODEC_HEVC,
     .render_width = r->last_render_width, .render_height = r->last_render_height,
@@ -2500,8 +2501,13 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     if (error) break;
     uint8_t* data = (uint8_t*)frame;  // The NAL visitors leave it unchanged.
     if (recover && i) {
-      bool absent = mp4_zero_sample(data, total);
-      if (!gap && !absent && i + 1 < idx->sample_count) {
+      const bool sync = idx->restart[i] == i;
+      const bool zero = mp4_zero_sample(data, total);
+      bool absent = zero;
+      // Check a possible restart even inside a gap. Otherwise a torn
+      // sync sample fails on a walk from the previous GOP but becomes
+      // a confirmed edge on a direct seek to that very sample.
+      if ((!gap || sync) && !absent && i + 1 < idx->sample_count) {
         absent = missing_edge(source, s + 1, r, data, total);
         if (r->stopped) break;
       }
@@ -2519,8 +2525,10 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
       if (gap) {
         // The entire run up to the next indexed sync point lacks
         // usable references. No scan or buffering across the hole.
-        if (absent || idx->restart[i] != i) {
-          if (!missing_video(r, s)) break;
+        if (absent || !sync) {
+          uint8_t reason = zero ? VP9_PLAY_GAP_ZERO : absent ? VP9_PLAY_GAP_EDGE : VP9_PLAY_GAP_DEPENDENT;
+          MS_TRACE(NAL_MISSING, i, s->pts, reason, idx->restart[i]);
+          if (!missing_video(r, s, reason)) break;
           continue;
         }
         MS_TRACE(NAL_RECOVER, i, s->pts, s->offset, s->size);

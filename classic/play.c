@@ -45,7 +45,7 @@ struct bink_history {
 
 struct classic_index {
   LONG references;
-  bool m4_has_b, m4_serial;
+  bool m4_has_b, m4_serial, m4_packed;
   struct video_file_stamp stamp;
   classic_extract_fn* extract;
   struct classic_track track;
@@ -195,10 +195,12 @@ static bool reserve(struct buffer* b, size_t n) {
   return true;
 }
 
-// Motion JPEG has no inter-picture references. The caller retains the file,
+// Motion JPEG and Ut Video have no inter-picture references. The caller retains the file,
 // presentation and stop callbacks. Each in-flight job owns its input, decoder
 // and output until it reaches the head of the queue.
-struct jpeg_job {
+struct intra_job {
+  const struct classic_codec* codec;
+  volatile LONG done;
   PTP_WORK work;
   void* decoder;
   struct buffer packet;
@@ -209,10 +211,10 @@ struct jpeg_job {
   int64_t pts;
 };
 
-enum { JPEG_WORKERS = 4 };
+enum { INTRA_WORKERS = 12 };
 
-struct jpeg_pipeline {
-  struct jpeg_job jobs[JPEG_WORKERS];
+struct intra_pipeline {
+  struct intra_job jobs[INTRA_WORKERS];
   unsigned head, pending, slots;
   bool started;
 };
@@ -231,7 +233,8 @@ struct player {
   vp9_play_continue live;
   void* context;
   const char* error;
-  struct jpeg_pipeline jpeg;
+  struct intra_pipeline intra;
+  bool forward_play;
   unsigned b_count;
   struct m4_group* forward;
 #ifdef WUFFS_VIEWER_PS
@@ -247,7 +250,7 @@ static bool fail(struct player* p, const char* message) {
 static bool playing(struct player* p) {
   if (p->error) return false;
   if (!p->live || p->live(p->context)) return true;
-  p->jpeg.pending = p->b_count = 0;
+  p->intra.pending = p->b_count = 0;
   return fail(p, "Video playback stopped.");
 }
 
@@ -292,20 +295,24 @@ static bool configure(struct player* p, void** inspector) {
   return !p->error;
 }
 
+static void release_intra(struct intra_pipeline* q) {
+  for (unsigned i = 0; i < INTRA_WORKERS; ++i) {
+    struct intra_job* j = &q->jobs[i];
+    if (j->work) {
+      WaitForThreadpoolWorkCallbacks(j->work, TRUE);
+      CloseThreadpoolWork(j->work);
+    }
+    if (j->decoder) j->codec->close(j->decoder);
+    free(j->packet.bytes);
+  }
+}
+
 static void release_player(struct player* p) {
   m4_group_close(p->forward);
 #ifdef WUFFS_VIEWER_PS
   free(p->program.bytes);
 #endif
-  for (unsigned i = 0; i < JPEG_WORKERS; ++i) {
-    struct jpeg_job* j = &p->jpeg.jobs[i];
-    if (j->work) {
-      WaitForThreadpoolWorkCallbacks(j->work, TRUE);
-      CloseThreadpoolWork(j->work);
-    }
-    if (j->decoder) classic_mjpeg.close(j->decoder);
-    free(j->packet.bytes);
-  }
+  release_intra(&p->intra);
   if (p->decoder) p->codec->close(p->decoder);
   if (p->reader) classic_mkv_reader_free(p->reader);
   free(p->headers.bytes);
@@ -417,21 +424,22 @@ static bool show(struct player* p, struct vp9_play_frame f, uint64_t ordinal, in
   return p->display(p->context, &f) || fail(p, "Video playback stopped.");
 }
 
-static VOID CALLBACK jpeg_decode(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
+static VOID CALLBACK intra_decode(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
   (void)instance;
   (void)work;
-  struct jpeg_job* j = context;
+  struct intra_job* j = context;
   j->frame = (struct vp9_play_frame){0};
-  MS_TRACE(JPEG_DECODE, j->ordinal, j->pts, j->size, 0);
-  j->error = classic_mjpeg.decode(j->decoder, j->packet.bytes, j->size, &j->frame);
+  MS_TRACE(CLASSIC_INTRA_DECODE, j->ordinal, j->pts, j->size, 0);
+  j->error = j->codec->decode(j->decoder, j->packet.bytes, j->size, &j->frame);
+  InterlockedExchange(&j->done, 1);
 }
 
-static bool jpeg_retire(struct player* p) {
-  struct jpeg_pipeline* q = &p->jpeg;
-  struct jpeg_job* j = &q->jobs[q->head];
-  MS_TRACE(JPEG_WAIT, q->head, q->pending, q->slots, 0);
+static bool intra_retire(struct player* p) {
+  struct intra_pipeline* q = &p->intra;
+  struct intra_job* j = &q->jobs[q->head];
+  MS_TRACE(CLASSIC_INTRA_WAIT, q->head, q->pending, q->slots, 0);
   WaitForThreadpoolWorkCallbacks(j->work, FALSE);
-  MS_TRACE(JPEG_JOIN, q->head, j->ordinal, j->pts, j->error != NULL);
+  MS_TRACE(CLASSIC_INTRA_JOIN, q->head, j->ordinal, j->pts, j->error != NULL);
   q->head = (q->head + 1) % q->slots;
   --q->pending;
   if (!j->error && show(p, j->frame, j->ordinal, j->pts)) return true;
@@ -439,9 +447,9 @@ static bool jpeg_retire(struct player* p) {
   return j->error ? fail(p, j->error) : false;
 }
 
-static bool jpeg_drain(struct player* p) {
-  while (p->jpeg.pending) {
-    if (!jpeg_retire(p)) return false;
+static bool intra_drain(struct player* p) {
+  while (p->intra.pending) {
+    if (!intra_retire(p)) return false;
   }
   return true;
 }
@@ -449,46 +457,78 @@ static bool jpeg_drain(struct player* p) {
 // A read or packet-inspection error can arrive ahead of the decoder.
 // Present the earlier valid prefix first. The earliest failure wins.
 // Cancelled or failed callbacks have already abandoned their pending jobs.
-static void jpeg_finish_prefix(struct player* p) {
-  if (!p->jpeg.pending) return;
+static void intra_finish_prefix(struct player* p) {
+  if (!p->intra.pending) return;
   const char* later = p->error;
   p->error = NULL;
-  if (jpeg_drain(p)) p->error = later;
+  if (intra_drain(p)) p->error = later;
 }
 
-static bool jpeg_play(struct player* p, const uint8_t* data, size_t size,
-                      uint64_t ordinal, int64_t pts) {
-  struct jpeg_pipeline* q = &p->jpeg;
+static bool intra_pipeline_enabled(const struct player* p) {
+  return p->track->codec == CLASSIC_MJPEG ||
+         (p->track->codec == CLASSIC_UTVIDEO && p->forward_play && p->threads > 4);
+}
+
+static bool intra_play(struct player* p, const uint8_t* data, size_t size,
+                       uint64_t ordinal, int64_t pts, struct buffer* owned) {
+  struct intra_pipeline* q = &p->intra;
   const struct classic_track* t = p->track;
   // Do not look ahead for the initial picture, a one-picture seek or
   // an unbounded allocation. Both dimensions are checked by the decoder.
   if (!q->started) {
     q->started = true;
     if (p->threads > 1 && t->width && t->height &&
-        (uint64_t)t->width * t->height <= 2560 * 1440)
-      q->slots = p->threads < JPEG_WORKERS ? p->threads : JPEG_WORKERS;
+        (uint64_t)t->width * t->height <= 2560 * 1440) {
+      unsigned cap = 4;
+      if (t->codec == CLASSIC_UTVIDEO) {
+        // Budget decoder tables, four full-size planes, and packets
+        // grown geometrically from <= 4 MiB. Include the whole FIFO.
+        size_t bytes = CLASSIC_UTVIDEO_STATE_BYTES +
+            4 * (size_t)t->width * t->height + 8 * 1024 * 1024;
+        cap = (unsigned)(((128 * 1024 * 1024) - sizeof(*q)) / bytes);
+        if (cap > INTRA_WORKERS) cap = INTRA_WORKERS;
+      }
+      q->slots = p->threads < cap ? p->threads : cap;
+    }
   } else if (q->slots && size <= 4 * 1024 * 1024 && !p->prefix) {
-    struct jpeg_job* j = &q->jobs[(q->head + q->pending) % q->slots];
+    struct intra_job* j = &q->jobs[(q->head + q->pending) % q->slots];
     if (!j->decoder) {
       struct classic_config c = {t->width, t->height, t->extra, t->extra_len, 1, t->fourcc};
-      if (!classic_mjpeg.open(&j->decoder, &c))
-        j->work = CreateThreadpoolWork(jpeg_decode, j, NULL);
+      j->codec = p->codec;
+      if (!j->codec->open(&j->decoder, &c))
+        j->work = CreateThreadpoolWork(intra_decode, j, NULL);
     }
-    if (j->work && reserve(&j->packet, size)) {
-      memcpy(j->packet.bytes, data, size);
+    if (j->work && (owned || reserve(&j->packet, size))) {
+      if (owned) {
+        struct buffer spare = j->packet;
+        j->packet = *owned;
+        *owned = spare;
+      } else {
+        memcpy(j->packet.bytes, data, size);
+      }
+      j->done = 0;
       j->size = size;
       j->ordinal = ordinal;
       j->pts = pts;
-      MS_TRACE(JPEG_SUBMIT, ordinal, pts, size, q->pending);
+      MS_TRACE(CLASSIC_INTRA_SUBMIT, ordinal, pts, size, q->pending);
       SubmitThreadpoolWork(j->work);
-      return ++q->pending < q->slots || jpeg_retire(p);
+      ++q->pending;
+      if (q->pending == q->slots && !intra_retire(p)) return false;
+      // Before another potentially blocking read, deliver every Ut Video
+      // picture ready in order. The join still owns synchronization.
+      while (t->codec == CLASSIC_UTVIDEO && q->pending &&
+             InterlockedCompareExchange(&q->jobs[q->head].done, 0, 0)) {
+        if (!intra_retire(p)) return false;
+      }
+      return true;
     }
     // A worker allocation is optional. Drain in order before falling back.
-    if (!jpeg_drain(p)) return false;
-    q->slots = 0;
+    if (!intra_drain(p)) return false;
+    release_intra(q);
+    *q = (struct intra_pipeline){.started = true};
   }
   struct vp9_play_frame frame = {0};
-  return jpeg_drain(p) && decode(p, data, size, &frame) && show(p, frame, ordinal, pts);
+  return intra_drain(p) && decode(p, data, size, &frame) && show(p, frame, ordinal, pts);
 }
 
 static bool encoded_packet(const struct classic_track* t) {
@@ -548,9 +588,12 @@ struct scan {
   uint32_t limit, restart, prior_restart, prefix_start;
   uint64_t shown;
   int64_t last, gap_end;
-  bool pending, previous, saved, packed, extra_slot;
+  bool pending, previous, saved, packed;
+  struct classic_avi_slot slot;
+  bool packed_clock;
+  uint64_t padding_due, holds;
   struct picture anchor;
-  bool group_allowed;
+  bool group_allowed, try_avi;
   struct m4_group* group;
   struct picture retained[M4_B_SLOTS];
 #ifdef WUFFS_VIEWER_AV1
@@ -632,10 +675,26 @@ static bool seek_present(struct scan* s, const struct picture* pic) {
 }
 #endif
 
-static bool present(struct scan* s, const struct picture* pic) {
+static bool present(struct scan* s, struct picture* pic) {
   if (!pic->visible) return true;
   struct player* p = &s->player;
   struct classic_index* idx = s->index;
+  if (s->packed_clock) {
+    // One AVI tick per *displayed* picture. A packed pair produces two
+    // pictures even if the encoder omits its final padding packet.
+    struct classic_avi_slot* c = &s->slot;
+    uint64_t start = c->time_ns(c->tick, c->scale, c->rate);
+    uint64_t holds = pic == &s->anchor ? s->holds : 0;
+    if (holds >= UINT64_MAX - c->tick)
+      return fail(p, "Packed AVI slot overflow.");
+    c->tick += 1 + holds;
+    uint64_t end = c->time_ns(c->tick, c->scale, c->rate);
+    if (start >= end || end > INT64_MAX)
+      return fail(p, "Invalid packed AVI presentation clock.");
+    pic->pts = (int64_t)start;
+    pic->duration = end - start;
+    s->holds -= holds;
+  }
   if (pic->pts == INT64_MIN || (s->shown && pic->pts < s->last))
     return fail(p, "Invalid or decreasing video presentation time.");
   s->last = pic->pts;
@@ -674,22 +733,68 @@ static bool present(struct scan* s, const struct picture* pic) {
 // MPEG-1/2, MPEG-4 Part 2, VC-1 and RV20 decode the future reference before
 // intervening B pictures. Keep a single anchor, borrowing it until a B
 // actually requires the decoder again. Other codecs present immediately.
-static bool flush_anchor(struct scan* s) {
+static bool flush_anchor(struct scan* s, bool terminal) {
   if (!s->pending) return true;
-  // DivX-style packing is outside MPEG-4 Part 2. A recording can end
-  // after a complete pair but without the final padding VOP. Keep both
-  // coded pictures in the delayed display slot that would otherwise
-  // hold only the final anchor. No earlier timestamps or end time move.
-  if (s->extra_slot && s->shown && s->anchor.duration >= 2 && s->anchor.visible) {
+  // Only an ambiguous, unpadded interior pair has to fit before a
+  // following timestamp. At EOF there is room for the full anchor.
+  if (!terminal && !s->packed_clock && s->padding_due && s->shown &&
+      s->anchor.duration >= 2 && s->anchor.visible) {
     uint64_t half = s->anchor.duration / 2;
     s->anchor.pts = end_time(s->last, half);
     s->anchor.duration -= half;
   }
-  s->pending = s->saved = s->extra_slot = false;
+  // An omitted pad cannot consume a real hold after a later reference.
+  s->padding_due = 0;
+  s->pending = s->saved = false;
   return present(s, &s->anchor);
 }
 
-// During ordinary sequential ISO playback, retain at most two B units
+static void empty_slot(struct scan* s, const struct classic_sample* sample, uint64_t duration) {
+  if (s->padding_due && s->pending) {
+    s->anchor.pts = end_time(sample->pts_ns, duration);
+    --s->padding_due;
+  } else if (s->packed_clock) {
+    ++s->holds;
+  }
+  if (!s->packed_clock && !sample->discard) s->gap_end = end_time(sample->pts_ns, duration);
+}
+
+// Some AVI muxers write empty decode slots between the initial I-VOP
+// and the first packed reference/B pair. Recognize this only at startup,
+// with an explicit packed flag and two independently matching clocks.
+// The B follows the I by one AVI tick. The reference distance must match
+// the physical span exactly. Preserve dwStart and any empty slots before
+// the first I. Neither Matroska VfW nor unpacked AVI takes this path.
+static void packed_opening(struct scan* s, const struct classic_sample* sample,
+                           const struct classic_packet* packet) {
+  if (s->shown || s->packed_clock || s->player.track->codec != CLASSIC_MPEG4 ||
+      !s->player.track->decode_times || !sample->avi) return;
+  const struct classic_unit* u = packet->unit;
+  if (!s->pending) {
+    if (packet->count == 1 && u->key && u->packed && u->reorder && !sample->discard) {
+      s->slot = *sample->avi;
+      s->group_allowed = s->try_avi;
+    }
+    return;
+  }
+  struct classic_avi_slot* c = &s->slot;
+  if (!c->time_ns) return;
+  uint32_t step = packet->m4_b_delta;
+  uint32_t span = packet->m4_anchor_delta;
+  if (packet->count != 2 || !u[0].packed || u[0].repeat || u[0].b_picture ||
+      !u[1].packed || !u[1].b_picture || u[1].repeat || sample->discard ||
+      !step || span <= step || span % step || sample->avi->tick <= c->tick ||
+      sample->avi->tick - c->tick != span / step ||
+      (uint64_t)step * c->rate != (uint64_t)c->scale * packet->m4_resolution) {
+    c->time_ns = NULL;
+    return;
+  }
+  s->packed_clock = true;
+  if (s->index) s->index->m4_packed = true;
+  s->gap_end = INT64_MIN;
+}
+
+// During sequential ISO or verified packed AVI, retain at most two Bs
 // after saving the delayed anchor. Decode them and optionally the next
 // anchor together. All callbacks, timestamps and errors remain ordered.
 static bool finish_b(struct scan* s, const uint8_t* src, size_t size,
@@ -743,11 +848,8 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
   if (u->repeat) {
     // An uncoded VOP holds the previous picture. Packed streams use it
     // to pay back the extra coded picture in an earlier packet.
-    if (s->extra_slot && s->pending) {
-      s->anchor.pts = end_time(sample->pts_ns, duration);
-      s->extra_slot = false;
-    }
-    if (!sample->discard) s->gap_end = end_time(sample->pts_ns, duration);
+    if (!s->padding_due && p->b_count && !finish_b(s, NULL, 0, NULL)) return false;
+    empty_slot(s, sample, duration);
     return true;
   }
   if (u->b_picture) {
@@ -771,10 +873,10 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     }
     // AVI timestamps the decode slot. With reordering the anchor
     // appears on the next anchor's clock tick, even across empty chunks.
-    if (s->pending && s->anchor.delayed && !s->extra_slot)
+    if (s->pending && s->anchor.delayed && !s->padding_due)
       s->anchor.pts = sample->pts_ns;
     s->previous = s->pending;
-    if (!flush_anchor(s)) return false;
+    if (!flush_anchor(s, false)) return false;
     s->prior_restart = s->restart;
     if (u->key) s->restart = s->prefix_start;
   }
@@ -800,7 +902,7 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     q->header = 0;
   }
 #endif
-  if (t->codec == CLASSIC_MJPEG && p->display && !s->index && pic.visible
+  if (intra_pipeline_enabled(p) && p->display && !s->index && pic.visible
 #ifdef WUFFS_VIEWER_AV1
       && !s->seek
 #endif
@@ -808,7 +910,7 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     if (pic.pts == INT64_MIN || (s->shown && pic.pts < s->last))
       return fail(p, "Invalid or decreasing video presentation time.");
     s->last = pic.pts;
-    return jpeg_play(p, data + u->offset, u->length, s->shown++, pic.pts);
+    return intra_play(p, data + u->offset, u->length, s->shown++, pic.pts, NULL);
   }
   if (s->group_allowed && u->b_picture) {
     if (p->b_count == M4_B_SLOTS && !finish_b(s, NULL, 0, NULL)) return false;
@@ -832,7 +934,7 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
   if (u->b_picture) {
     // In a packed AVI the first B shares a packet with the future
     // anchor. Each B consequently belongs on the following clock tick.
-    if (s->extra_slot) pic.pts = end_time(pic.pts, duration);
+    if (s->padding_due) pic.pts = end_time(pic.pts, duration);
     if (t->decode_times) s->anchor.pts = end_time(pic.pts, duration);
     return present(s, &pic);
   }
@@ -855,6 +957,7 @@ static bool process_packet(struct scan* s, const struct classic_sample* sample,
   p->error = p->codec->inspect(s->inspector, data, size, &packet);
   if (p->error) return false;
   if (packet.count > CLASSIC_MAX_UNITS) return fail(p, "Too many pictures in one video packet.");
+  packed_opening(s, sample, &packet);
 #ifdef WUFFS_VIEWER_BINK
   if (p->track->codec == CLASSIC_BINK) {
     // The restart flag is stored in the container's frame offset.
@@ -864,13 +967,20 @@ static bool process_packet(struct scan* s, const struct classic_sample* sample,
 #endif
   if (s->group_allowed || (s->index && p->track->codec == CLASSIC_MPEG4)) {
     const struct classic_unit* u = &packet.unit[0];
+    // Keep the first packed I in the worker histories. Only after
+    // packed_opening validates the first pair may it dispatch a B.
+    bool avi = sample->avi && s->slot.time_ns && !p->prefix && !sample->discard &&
+        u->packed && !u->hidden && !u->offset &&
+        ((packet.count == 1 && u->length == size) ||
+         (s->packed_clock && packet.count == 2 && !u->b_picture && !u->repeat &&
+          u[1].b_picture && !u[1].hidden && !u[1].repeat && u[1].packed));
     bool eligible = p->track->codec == CLASSIC_MPEG4 && !p->track->decode_times &&
         !p->prefix && !sample->discard && packet.count == 1 && !u->offset &&
         u->length == size && !u->repeat && !u->hidden && !u->packed;
     if (s->index) {
-      if (!eligible) s->index->m4_serial = true;
-      if (u->b_picture) s->index->m4_has_b = true;
-    } else if ((!eligible || !u->reorder) && !serial_only(s)) {
+      if (!eligible && !avi) s->index->m4_serial = true;
+      if (u->b_picture || (avi && packet.count == 2)) s->index->m4_has_b = true;
+    } else if (((!eligible && !avi) || !u->reorder) && !serial_only(s)) {
       return false;
     }
   }
@@ -890,8 +1000,10 @@ static bool process_packet(struct scan* s, const struct classic_sample* sample,
     if (u->packed || (p->track->codec == CLASSIC_MPEG4 && i && u->b_picture)) s->packed = true;
   }
   for (unsigned i = 0; i < packet.count; ++i) {
-    if (i && packet.unit[i].b_picture && s->packed && p->track->decode_times)
-      s->extra_slot = true;
+    if (i && packet.unit[i].b_picture && !packet.unit[i].repeat &&
+        s->packed && p->track->decode_times) {
+      ++s->padding_due;
+    }
     if (!process_unit(s, sample, &packet.unit[i], data, duration)) return false;
   }
   return true;
@@ -911,13 +1023,13 @@ static bool on_packet(void* opaque, const struct classic_sample* sample) {
   }
   uint64_t duration = sample->duration_ns ? sample->duration_ns : p->track->default_duration_ns;
   if (!sample->size && !encoded_packet(p->track)) {
-    if (s->index && p->track->codec == CLASSIC_MPEG4) s->index->m4_serial = true;
-    if (s->group_allowed && !serial_only(s)) return false;
-    if (s->extra_slot && s->pending) {
-      s->anchor.pts = end_time(sample->pts_ns, duration);
-      s->extra_slot = false;
+    if (!sample->avi || !s->slot.time_ns) {
+      if (s->index && p->track->codec == CLASSIC_MPEG4) s->index->m4_serial = true;
+      if (s->group_allowed && !serial_only(s)) return false;
+    } else if (!s->padding_due && p->b_count && !finish_b(s, NULL, 0, NULL)) {
+      return false;
     }
-    if (!sample->discard) s->gap_end = end_time(sample->pts_ns, duration);
+    empty_slot(s, sample, duration);
     return true;
   }
   if ((!sample->data && sample->size) || sample->size > VP9_PLAY_PACKET_LIMIT)
@@ -1000,7 +1112,7 @@ static enum vp9_video_result walk(FILE* file, classic_extract_fn* extract, struc
       result = extract(file, t, on_packet, scan_live, s, detail);
     }
   }
-  jpeg_finish_prefix(p);
+  intra_finish_prefix(p);
   if (p->b_count) {
     // A later inspection or read error cannot eclipse an earlier
     // retained B. A cancellation already abandoned pending outputs.
@@ -1009,7 +1121,7 @@ static enum vp9_video_result walk(FILE* file, classic_extract_fn* extract, struc
     if (finish_b(s, NULL, 0, NULL)) p->error = later;
   }
   m4_group_close(s->group);
-  if (result == VP9_VIDEO_COMPLETE && playing(p) && flush_anchor(s)) {
+  if (result == VP9_VIDEO_COMPLETE && playing(p) && flush_anchor(s, true)) {
     if (!s->shown) fail(p, "No displayable picture in the video track.");
 #ifdef WUFFS_VIEWER_AV1
     else if (s->seek && !s->seek->sent) seek_present(s, NULL);
@@ -1160,8 +1272,10 @@ struct m4_range {
   uint32_t first, end;
 };
 
-static bool m4_whole(const struct unit_position* u) {
-  return !u->offset && u->length && u->length == u->size && u->display != UINT32_MAX;
+static bool m4_span(const struct classic_index* idx, const struct unit_position* u) {
+  if (!u->length || u->display == UINT32_MAX) return false;
+  if (!idx->m4_packed) return !u->offset && u->length == u->size;
+  return u->offset <= u->size && u->length <= u->size - u->offset;
 }
 
 static bool m4_read_ahead(struct player* p, FILE* file, const struct classic_index* idx,
@@ -1170,9 +1284,11 @@ static bool m4_read_ahead(struct player* p, FILE* file, const struct classic_ind
   r->end = i + 1;
   unsigned count = 1;
   struct m4_result* anchor = NULL;
+  const uint8_t* src = NULL;
+  size_t size = 0;
   while (r->end < idx->count) {
     const struct unit_position* u = &idx->units[r->end];
-    if (!m4_whole(u) || u->length > 4 * 1024 * 1024 ||
+    if (!m4_span(idx, u) || u->length > 4 * 1024 * 1024 ||
         (u->b_picture && count == M4_B_SLOTS)) break;
     if (!playing(p)) return false;
     if (!read_packet(p, file, u, packet)) {
@@ -1181,19 +1297,25 @@ static bool m4_read_ahead(struct player* p, FILE* file, const struct classic_ind
       ++r->end;
       break;
     }
-    if (!u->b_picture) {
-      anchor = &r->result[count];
+    if (u->offset > packet->expanded_size || u->length > packet->expanded_size - u->offset) {
+      r->result[count].error = "Changed picture span in an indexed video packet.";
       ++r->end;
       break;
     }
-    if (!m4_group_retain(p->forward, count, packet->data, packet->expanded_size)) break;
+    if (!u->b_picture) {
+      anchor = &r->result[count];
+      src = packet->data + u->offset;
+      size = u->length;
+      ++r->end;
+      break;
+    }
+    if (!m4_group_retain(p->forward, count, packet->data + u->offset, u->length)) break;
     ++r->end;
     ++count;
   }
   if (!playing(p)) return false;
   MS_TRACE(CLASSIC_M4_BATCH, i, count, r->end, anchor != NULL);
-  m4_group_run(p->forward, count, r->result, anchor ? packet->data : NULL,
-               anchor ? packet->expanded_size : 0, anchor);
+  m4_group_run(p->forward, count, r->result, src, size, anchor);
   return true;
 }
 
@@ -1224,7 +1346,7 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     // precede it in presentation order. They require the earlier GOP,
     // and are never references for the requested interval.
     bool visible = u->display != UINT32_MAX && u->display >= next;
-    if (p->forward && i >= r.end && (!visible || !m4_whole(u))) stop_forward(p);
+    if (p->forward && i >= r.end && (!visible || !m4_span(idx, u))) stop_forward(p);
     if (u->b_picture && !visible && !p->prefix) continue;
     if (i >= r.end && !read_packet(p, file, u, packet)) return false;
     if (!u->length) {
@@ -1234,15 +1356,24 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     if (i >= r.end && (u->offset > packet->expanded_size ||
         u->length > packet->expanded_size - u->offset))
       return fail(p, "Changed picture span in an indexed video packet.");
-    if (p->track->codec == CLASSIC_MJPEG && visible) {
-      if (u->display != next) return fail(p, "Invalid Motion JPEG display order.");
-      if (!jpeg_play(p, packet->data + u->offset, u->length, next, idx->points[next].pts)) return false;
-      if (++next == idx->timing.count) return jpeg_drain(p);
+    if (intra_pipeline_enabled(p) && visible) {
+      if (u->display != next) return fail(p, "Invalid intra-frame display order.");
+      const uint8_t* data = packet->data + u->offset;
+      struct buffer* owned = NULL;
+      // Only a whole, unexpanded Ut Video packet can move into a job.
+      // Clear the raw cache so the reader cannot reuse the worker's input.
+      if (p->track->codec == CLASSIC_UTVIDEO && !u->offset && u->length == packet->size &&
+          data == packet->raw.bytes && packet->raw.capacity <= 8 * 1024 * 1024) {
+        owned = &packet->raw;
+        packet->data = NULL;
+      }
+      if (!intra_play(p, data, u->length, next, idx->points[next].pts, owned)) return false;
+      if (++next == idx->timing.count) return intra_drain(p);
       continue;
     }
     struct vp9_play_frame frame = {0};
     if (p->forward && i >= r.end && u->b_picture) {
-      if (m4_group_retain(p->forward, 0, packet->data, u->length)) {
+      if (m4_group_retain(p->forward, 0, packet->data + u->offset, u->length)) {
         if (!m4_read_ahead(p, file, idx, i, packet, &r)) return false;
       } else {
         stop_forward(p);
@@ -1256,7 +1387,7 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
       return false;
     }
     if (p->forward && !u->b_picture &&
-        !m4_group_follow(p->forward, packet->data, u->length)) stop_forward(p);
+        !m4_group_follow(p->forward, packet->data + u->offset, u->length)) stop_forward(p);
 #ifdef WUFFS_VIEWER_BINK
     if (idx->history && i+1 < idx->count && idx->points[i+1].restart <= i)
       remember_bink(idx->history, p->decoder, i+1);
@@ -1273,13 +1404,14 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     // Never prefetch during the first display, a direct seek, reverse
     // fill or a preview. Loops from the origin may use the same path
     // as initial playback after the first callback accepts the frame.
-    if (forward && !i && !next && p->threads >= 3 && idx->extract == classic_iso_extract &&
+    if (forward && !i && !next && p->threads >= 3 &&
+        (idx->extract == classic_iso_extract || idx->m4_packed) &&
         idx->track.codec == CLASSIC_MPEG4 && idx->m4_has_b && !idx->m4_serial &&
-        !u->b_picture && m4_whole(u)) {
+        !u->b_picture && m4_span(idx, u)) {
       const struct classic_track* t = p->track;
       struct classic_config c = {t->width, t->height, t->extra, t->extra_len, 1, t->fourcc};
       p->forward = m4_group_open(p->decoder, &c, true);
-      if (p->forward && !m4_group_follow(p->forward, packet->data, u->length)) stop_forward(p);
+      if (p->forward && !m4_group_follow(p->forward, packet->data + u->offset, u->length)) stop_forward(p);
     }
     if (++next == saved) {
       if (!show(p, anchor, next, idx->points[next].pts)) return false;
@@ -1298,15 +1430,15 @@ static enum vp9_video_result classic_run(bool forward, FILE* file, unsigned thre
     *detail = "Invalid video playback range.";
     return VP9_VIDEO_ERROR;
   }
-  struct player p = {.threads = threads, .display = display, .live = live, .context = context};
+  struct player p = {.threads = threads, .forward_play = forward, .display = display, .live = live, .context = context};
   if (!idx) {
-    struct scan s = {.player = p,
+    struct scan s = {.player = p, .try_avi = forward && threads >= 3,
         .group_allowed = forward && threads >= 3 && extract == classic_iso_extract};
     return walk(file, extract, &s, detail);
   }
   struct indexed_packet packet = {0};
   bool ok = play_index(&p, file, idx, first, &packet, forward);
-  jpeg_finish_prefix(&p);
+  intra_finish_prefix(&p);
   if (!ok) *detail = p.error;
   free(packet.raw.bytes);
   release_player(&p);

@@ -518,7 +518,9 @@ static bool deliver(reader* r, const avi_track* t, chunk c, bool key) {
   uint64_t start = wuffs_avi__time_ns(tick, t->scale, t->rate);
   uint64_t end = wuffs_avi__time_ns(tick + 1, t->scale, t->rate);
   if (end > INT64_MAX || start >= end) return false;
+  const struct classic_avi_slot slot = {tick, t->scale, t->rate, wuffs_avi__time_ns};
   struct classic_sample s = {0};
+  s.avi = &slot;
   s.offset = c.data;
   s.size = c.size;
   s.pts_ns = (int64_t)start;

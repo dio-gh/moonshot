@@ -88,6 +88,13 @@ struct vp9_play_frame {
   // A transport marker for missing MP4 video. The tiny black surface
   // carries an explicit warning in the player and is never exportable.
   bool missing;
+  uint8_t missing_reason;  // VP9_PLAY_GAP_* only when missing.
+};
+
+enum {
+  VP9_PLAY_GAP_DEPENDENT = 0,  // No usable restart yet. Payload not validated.
+  VP9_PLAY_GAP_ZERO = 1,       // The entire indexed sample was zero.
+  VP9_PLAY_GAP_EDGE = 2,       // Illegal zero suffix just before a zero sample.
 };
 
 enum {

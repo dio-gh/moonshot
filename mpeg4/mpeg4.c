@@ -109,6 +109,11 @@ static const char* m4_inspect(void* state, const uint8_t* data, size_t length,
       u->b_picture = (flags >> M4_TYPE_SHIFT) == 2;
       u->reorder = (flags & M4_REORDER) != 0;
       u->packed = (flags & M4_PACKED) != 0;
+      if (u->packed && u->b_picture && !u->repeat) {
+        packet->m4_resolution = wuffs_mpeg4__decoder__time_resolution(s->decoder);
+        packet->m4_b_delta = wuffs_mpeg4__decoder__b_distance(s->decoder);
+        packet->m4_anchor_delta = wuffs_mpeg4__decoder__anchor_distance(s->decoder);
+      }
     }
     pos += n;
   }
@@ -288,19 +293,20 @@ struct m4_group {
   struct m4_state* primary;
   struct m4_job jobs[M4_B_SLOTS];
   uint8_t* spare;
+  uint32_t expected;
   bool indexed, disable;
 };
 
 // Each worker owns a Wuffs decoder, including predictor storage. These
 // decoders see the same headers as the primary, irrespective of which
 // bodies they reconstruct. scan_unit follows an inspector-split packet.
-static const char* m4_header(struct m4_state* s, const uint8_t* data, size_t size,
+static const char* m4_header(struct m4_group* g, struct m4_state* s, const uint8_t* data, size_t size,
                              bool b, bool verify) {
   const char* err = verify ? m4_scan(s, data, size) : wuffs_mpeg4__decoder__scan_unit(s->decoder,
       wuffs_base__make_slice_u8((uint8_t*)data, size)).repr;
   if (err) return err;
   uint32_t f = wuffs_mpeg4__decoder__flags(s->decoder);
-  if ((f & (M4_PICTURE | M4_CODED | M4_PACKED)) != (M4_PICTURE | M4_CODED) ||
+  if ((f & (M4_PICTURE | M4_CODED | M4_PACKED)) != g->expected ||
       b != ((f >> M4_TYPE_SHIFT) == 2) ||
       wuffs_mpeg4__decoder__get_consumed(s->decoder) != size)
     return "Invalid MPEG-4 Visual picture";
@@ -345,6 +351,7 @@ struct m4_group* m4_group_open(void* decoder, const struct classic_config* confi
   struct m4_group* g = calloc(1, sizeof(*g));
   if (!g) return NULL;
   g->primary = s;
+  g->expected = M4_PICTURE | M4_CODED | (wuffs_mpeg4__decoder__flags(s->decoder) & M4_PACKED);
   g->indexed = indexed;
   for (unsigned i = 0; i < M4_B_SLOTS; ++i) {
     void* state = NULL;
@@ -367,7 +374,7 @@ bool m4_group_follow(struct m4_group* g, const uint8_t* src, size_t size) {
   if (g->disable || wuffs_mpeg4__decoder__get_consumed(g->primary->decoder) != size)
     return false;
   for (unsigned i = 0; i < M4_B_SLOTS; ++i)
-    if (m4_header(g->jobs[i].state, src, size, false, false)) return false;
+    if (m4_header(g, g->jobs[i].state, src, size, false, false)) return false;
   return true;
 }
 
@@ -399,9 +406,9 @@ void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
   unsigned active = 0;
   for (unsigned i = 0; i < count; ++i) {
     struct m4_job* j = &g->jobs[i];
-    b[i].error = m4_header(s, j->input, j->size, true, g->indexed);
+    b[i].error = m4_header(g, s, j->input, j->size, true, g->indexed);
     for (unsigned k = i; !b[i].error && k < M4_B_SLOTS; ++k)
-      b[i].error = m4_header(g->jobs[k].state, j->input, j->size, true, false);
+      b[i].error = m4_header(g, g->jobs[k].state, j->input, j->size, true, false);
     if (b[i].error) break;
     j->past = s->older;
     j->future = s->newer;
@@ -416,7 +423,7 @@ void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
     // Rotating the primary's pointers cannot affect captured pointers.
     // An indexed file may have changed since inspection. Verify
     // picture kind and span before giving it the fresh motion map.
-    anchor->error = m4_header(s, src, size, false, g->indexed);
+    anchor->error = m4_header(g, s, src, size, false, g->indexed);
     if (!anchor->error) {
       uint8_t* prior = s->map;
       s->map = g->spare;
@@ -430,7 +437,7 @@ void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
   for (unsigned i = 0; i < active; ++i) {
     if (b[i].error) return;
     for (unsigned k = 0; k < i; ++k)
-      if (m4_header(g->jobs[k].state, g->jobs[i].input, g->jobs[i].size, true, false))
+      if (m4_header(g, g->jobs[k].state, g->jobs[i].input, g->jobs[i].size, true, false))
         g->disable = true;
   }
 }

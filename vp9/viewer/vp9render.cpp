@@ -190,7 +190,11 @@ class flip_presenter {
   UINT reserve_width_ = 0, reserve_height_ = 0;
   bool cropped_ = false, declined_crop_ = false;
   UINT last_statistics_ = 0;
+  // Only touched by an active numeric trace. Count repeated/empty reports
+  // separately from API failures, without writing a record at every poll.
+  UINT stale_polls_ = 0, failed_polls_ = 0;
   UINT last_preroll_submission_ = 0;
+  int64_t prior_return_ = 0, latest_call_ = 0, confirmed_sync_ = 0;
   UINT previous_refresh_ = 0, previous_lag_ = 0;
   UINT consecutive_flips_ = 0, preroll_submissions_ = 0;
   HRESULT error_ = S_OK;
@@ -843,6 +847,24 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
                         D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
   copy_->ResourceBarrier(1, &barrier);
   copy_->CopyTextureRegion(&output, 0, 0, 0, &input, nullptr);
+  if (cropped_ && composed() && width && height) {
+    // During a resize DWM can magnify the old picture before the next
+    // flip. Bilinear taps then reach one texel past the active crop into
+    // the larger SDR buffer. Extend the edges from the same upload.
+    // crop_buffers verified the reservation and source dimensions.
+    if (width < reserve_width_) {
+      D3D12_BOX right{width - 1, 0, 0, width, height, 1};
+      copy_->CopyTextureRegion(&output, width, 0, 0, &input, &right);
+    }
+    if (height < reserve_height_) {
+      D3D12_BOX bottom{0, height - 1, 0, width, height, 1};
+      copy_->CopyTextureRegion(&output, 0, height, 0, &input, &bottom);
+    }
+    if (width < reserve_width_ && height < reserve_height_) {
+      D3D12_BOX corner{width - 1, height - 1, 0, width, height, 1};
+      copy_->CopyTextureRegion(&output, width, height, 0, &input, &corner);
+    }
+  }
   barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
 #ifdef VP9_RENDER_TEST
   if (capture) {
@@ -875,17 +897,26 @@ HRESULT flip_presenter::present(const BYTE* pixels, UINT width, UINT height, UIN
   if (FAILED(hr)) return hr;
   UINT present_flags = DXGI_PRESENT_DO_NOT_WAIT;
   if (flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) present_flags |= DXGI_PRESENT_ALLOW_TEARING;
+  const bool priming = !prerolled();
+  LARGE_INTEGER entering{};
+  if (priming && composed()) QueryPerformanceCounter(&entering);
+  const int64_t prior = present_return_.QuadPart;
   hr = swap_chain_->Present(uncapped_ ? 0 : 1, present_flags);
   if (hr == S_OK) {
     // Queue observations must exclude the time spent updating controls.
     QueryPerformanceCounter(&present_return_);
     slot_ = false;
-    bool priming = !prerolled();
     if (priming) ++preroll_submissions_;
     UINT count = 0;
     if ((id || priming) && SUCCEEDED(swap_chain_->GetLastPresentCount(&count))) {
       if (id) *id = count;
-      if (priming) last_preroll_submission_ = count;
+      if (priming) {
+        prior_return_ = count - last_preroll_submission_ == 1 ? prior : 0;
+        latest_call_ = entering.QuadPart;
+        last_preroll_submission_ = count;
+      }
+    } else if (priming) {
+      confirmed_sync_ = latest_call_ = 0;
     }
   }
   return hr;
@@ -914,12 +945,47 @@ bool flip_presenter::prerolled() const {
 
 bool flip_presenter::statistics(vp9_present_statistics* stats) {
   DXGI_FRAME_STATISTICS sample{};
-  if (FAILED(swap_chain_->GetFrameStatistics(&sample)) || !sample.PresentCount ||
-      sample.PresentCount == last_statistics_ || !sample.SyncQPCTime.QuadPart) return false;
+  const HRESULT hr = swap_chain_->GetFrameStatistics(&sample);
+  if (FAILED(hr) || !sample.PresentCount || sample.PresentCount == last_statistics_ ||
+      !sample.SyncQPCTime.QuadPart) {
+    if (ms_trace_enabled()) {
+      if (FAILED(hr)) {
+        if (!failed_polls_) MS_TRACE(DXGI_STATS_ERROR, hr, last_statistics_, stale_polls_, 0);
+        if (failed_polls_ != UINT_MAX) ++failed_polls_;
+      } else if (stale_polls_ != UINT_MAX) {
+        ++stale_polls_;
+      }
+    }
+    return false;
+  }
+  if (ms_trace_enabled()) {
+    // Missing IDs are observation gaps, not evidence that a flip was
+    // dropped. Report the unfiltered interval, even during sparse tests.
+    if (sample.PresentCount - last_statistics_ != 1 || failed_polls_)
+      MS_TRACE(DXGI_STATS_GAP, last_statistics_, sample.PresentCount, stale_polls_, failed_polls_);
+    stale_polls_ = failed_polls_ = 0;
+  }
   if (!prerolled()) {
-    const UINT lag = last_preroll_submission_ - sample.PresentCount;
-    consecutive_flips_ = vp9_preroll_streak(consecutive_flips_, lag, previous_lag_,
-        sample.PresentCount - last_statistics_, sample.PresentRefreshCount - previous_refresh_);
+    const UINT raw = last_preroll_submission_ - sample.PresentCount;
+    const UINT presents = sample.PresentCount - last_statistics_;
+    const UINT refreshes = sample.PresentRefreshCount - previous_refresh_;
+    // SyncQPCTime dates the presented frame only when both counters agree.
+    // Count depth at that refresh. Never infer a missing frame or count a
+    // call which had already started but might have straddled the vblank.
+    const int64_t sync = sample.PresentRefreshCount == sample.SyncRefreshCount ?
+        sample.SyncQPCTime.QuadPart : 0;
+    UINT lag = raw;
+    if (raw == 2 && confirmed_sync_ && sync) {
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      if (vp9_preroll_late_report(raw, presents, refreshes, confirmed_sync_, prior_return_,
+                                  sync, latest_call_, now.QuadPart)) lag = 1;
+    }
+    confirmed_sync_ = lag == 1 && latest_call_ > 0 &&
+        (raw == 2 || (latest_call_ < present_return_.QuadPart &&
+                      present_return_.QuadPart < sync)) ? sync : 0;
+    consecutive_flips_ = vp9_preroll_streak(consecutive_flips_, lag, previous_lag_, presents, refreshes);
+    MS_TRACE(DISPLAY_PREROLL, sample.PresentCount, raw, lag, consecutive_flips_);
     previous_lag_ = lag;
     previous_refresh_ = sample.PresentRefreshCount;
   }

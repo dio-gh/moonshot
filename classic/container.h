@@ -21,6 +21,14 @@ struct classic_track {
   bool indirect;                         // Packet needs fragment reassembly.
 };
 
+// Physical AVI slot, including dwStart. The same checked conversion gives
+// the boundaries of reconstructed display slots without rounding drift.
+struct classic_avi_slot {
+  uint64_t tick;
+  uint32_t scale, rate;
+  uint64_t (*time_ns)(uint64_t, uint32_t, uint32_t);
+};
+
 struct classic_sample {
   const uint8_t* data;  // Borrowed raw bytes at offset. NULL for a gap.
   size_t size;
@@ -30,6 +38,7 @@ struct classic_sample {
   bool key;             // Container hint.
   bool discard;         // Decode only (edit or overlapping fragment).
   uint64_t bookmark;    // For the container reader when track.indirect.
+  const struct classic_avi_slot* avi;  // Borrowed for this callback only.
 };
 
 // Set track before the first callback. Deliver samples in decoding order,

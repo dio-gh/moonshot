@@ -293,9 +293,15 @@ struct playback {
   bool resize_settling;
   bool painting_tick;
   bool picture_unpainted;
+  bool moving_selection;  // Ordinary playback selected this picture for display.
   bool display_power_off;
   bool fullscreen;
   bool changing_mode;
+  bool destroying;
+  unsigned paint_depth;
+  bool mode_pending;
+  double mode_deadline;
+  uint64_t mode_after_present;
   bool fullscreen_cursor_hidden;
   ULONGLONG fullscreen_cursor_activity;
   POINT fullscreen_cursor_position;
@@ -335,6 +341,7 @@ struct playback {
   bool dxgi_refresh_used;
   bool paint_waiting;
   bool show_on_first_media;
+  bool revealing_media;
   bool first_picture_pending;
   double first_picture_submitted_at;
   int64_t display_sync_qpc;
@@ -2476,6 +2483,7 @@ static void show_frame(struct playback* play, struct bitmap* next) {
   play->visible = *next;
   MS_TRACE(VIEW_SELECT, play->seek_serial, next->index, next->timestamp_ns, next->cycle);
   play->picture_unpainted = true;
+  play->moving_selection = false;
   play->bgra.width = 0;
   // A relative index is meaningful only within one anchor. After a
   // second time seek, keeping the visible picture would reinsert stale
@@ -2628,6 +2636,16 @@ static bool control_paint_due(struct playback* play, double now) {
 
 static const wchar_t queued_scrub_status[] = L"Seek queued";
 
+// Decode can select a frame long before a renderer or even a visible
+// window exists. Prepare the real strip for the first paint, but keep the
+// external transport mirror at Loading until show_viewer has returned.
+static void publish_control_text(struct playback* play, HWND label, const wchar_t* text) {
+  if (!label || !text[0] || play->revealing_media ||
+      (play->show_on_first_media && play->visible.pixels))
+    return;
+  SetWindowTextW(label, text);
+}
+
 static void title_update(struct playback* play) {
   const wchar_t* state = L"Playing";
   if (!play->path[0]) {
@@ -2667,7 +2685,7 @@ static void title_update(struct playback* play) {
            L"%ls%ls%ls  |  Loop %ls", state, codec ? L"  |  " : L"", codec ? codec : L"", loop);
   if (wcscmp(play->transport_status, status)) {
     wmemcpy(play->transport_status, status, wcslen(status) + 1);
-    if (play->status_label) SetWindowTextW(play->status_label, status);
+    publish_control_text(play, play->status_label, play->transport_status);
     if (play->paused || play->ended || !play->visible.pixels)
       request_status_paint(play);
   }
@@ -2679,10 +2697,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.7-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.8-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.7-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.8-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -3470,7 +3488,7 @@ static void refresh_track_status(struct playback* play) {
                      play->looping ? L"on" : L"off");
   if (len >= 0 && (size_t)len < sizeof text / sizeof *text && wcscmp(text, play->control_status)) {
     wmemcpy(play->control_status, text, (size_t)len + 1);
-    if (play->track_label) SetWindowTextW(play->track_label, text);
+    publish_control_text(play, play->track_label, play->control_status);
   }
 }
 
@@ -4587,6 +4605,8 @@ static void finish_first_picture(struct playback* play, double now) {
     return;
 #endif
   play->first_picture_pending = false;
+  present_note('r', play->seek_serial, play->visible.index, play->submitted_present,
+               play->resume_wait, play->seek_picture_pending, play->visible.timestamp_ns);
   if (!play->clock_started) {
     play->clock_started = true;
     play->start_pts = play->visible.timestamp_ns;
@@ -4865,7 +4885,8 @@ static void handoff_audio_at(struct playback* play, int64_t pts, double now, uin
 // Bring in audio for a route that opened after the first picture, without
 // touching the decoder or the paint schedule.
 static void route_handoff_step(struct playback* play, double now, const struct vp9_video_timing* timing,
-                               uint64_t span_ns) {
+                               const struct vp9_video_timing* video) {
+  uint64_t span_ns = pts_interval(timing->first_pts_ns, timing->end_pts_ns);
   int64_t offset;
   if (play->route_handoff_wanted) {
     play->route_handoff_wanted = false;
@@ -4880,11 +4901,34 @@ static void route_handoff_step(struct playback* play, double now, const struct v
       return;
     }
     if (play->paused || !play->clock_started) {
-      // Prepared at the picture on screen: paused, resuming starts both;
-      // otherwise video waits for this clock as it does after a seek.
-      handoff_audio_at(play, play->visible.timestamp_ns, now, span_ns);
+      // Start at the paused picture, except when the clock stopped in
+      // audio beyond the last picture or before the next pass's first.
+      int64_t pts = play->visible.timestamp_ns;
+      uint64_t cycle = play->visible.cycle;
+      if (play->clock_started && !play->stepped && !play->pending_step &&
+          (video->end_pts_ns < timing->end_pts_ns || timing->first_pts_ns < video->first_pts_ns)) {
+        double held = (double)play->start_pts + (play->pause_time - play->start_time) *
+            1e9 * play->stream_rate / SOURCE_AUDIO_RATE;
+        if (held >= (double)INT64_MIN && held < -(double)INT64_MIN &&
+            (int64_t)held >= INT64_MIN + offset) {
+          int64_t local = (int64_t)held - offset;
+          if (local >= video->end_pts_ns && local < timing->end_pts_ns) {
+            pts = local;
+          } else if (local >= timing->end_pts_ns && play->looping) {
+            uint64_t pass;
+            int64_t start;
+            if (vp9_loop_locate(timing->first_pts_ns, (int64_t)held, play->audio_loop_frames,
+                                span_ns, &pass, &start) && (int64_t)held - start < video->first_pts_ns) {
+              pts = (int64_t)held - start;
+              offset = start;
+              cycle = pass;
+            }
+          }
+        }
+      }
+      handoff_audio_at(play, pts, now, span_ns);
       play->audio_offset_ns = offset;
-      play->audio_offset_cycles = play->visible.cycle;
+      play->audio_offset_cycles = cycle;
       return;
     }
     play->route_handoff = true;
@@ -4946,10 +4990,15 @@ static void route_handoff_step(struct playback* play, double now, const struct v
     // waking endpoint can raise that lead to four seconds. Locate the
     // target directly instead of retrying the next pass on every tick.
     if (!play->looping) {
-      // There is no future pass. Start at the current picture as on
-      // resume, keeping the decoder and the user's final cycle intact.
+      // No time to schedule a future pass. The final picture can be
+      // held throughout a long audio tail. Do not replay that tail from
+      // the picture's PTS, or restart an already completed pass.
       play->route_handoff = false;
-      handoff_audio_at(play, play->visible.timestamp_ns, now, span_ns);
+      int64_t current = play->visible.timestamp_ns;
+      if (media >= (double)INT64_MIN && (int64_t)media >= INT64_MIN + offset)
+        current = max(current, (int64_t)media - offset);
+      if (current >= timing->end_pts_ns) return;
+      handoff_audio_at(play, current, now, span_ns);
       play->audio_offset_ns = offset;
       play->audio_offset_cycles = cycle;
       return;
@@ -4961,7 +5010,7 @@ static void route_handoff_step(struct playback* play, double now, const struct v
       return;
     }
     pts = target - offset;
-    if (pts >= timing->end_pts_ns) return;  // Between video passes.
+    if (pts >= timing->end_pts_ns) return;  // Fractional sample at the boundary.
   }
   double lead = play->route_handoff_lead;
   handoff_audio_at(play, pts, now, span_ns);
@@ -4972,6 +5021,26 @@ static void route_handoff_step(struct playback* play, double now, const struct v
   play->route_handoff_lead = lead;
   play->audio_offset_ns = offset;
   play->audio_offset_cycles = cycle;
+}
+
+static void route_handoff_media(struct playback* play, double now, struct vp9_video_timing video,
+                                bool have_audio, int64_t first_audio_pts, int64_t last_audio_pts) {
+  if (!play->route_handoff_wanted && !play->route_handoff) return;
+  // Keep the pass origin and end consistent with its period. In particular,
+  // audio can begin before the first picture or outlive the last one.
+  struct vp9_video_timing timing = video;
+  if (have_audio && timing.end_pts_ns > timing.first_pts_ns) {
+    timing.first_pts_ns = min(timing.first_pts_ns, first_audio_pts);
+    timing.end_pts_ns = max(timing.end_pts_ns, last_audio_pts);
+  }
+  route_handoff_step(play, now, &timing, &video);
+}
+
+static bool wall_audio_extent(const struct playback* play) {
+  // An endpoint prepared for a future handoff does not yet drive the
+  // clock. The wall clock must still hold the last picture until EOF.
+  return !play->uncapped && (play->route_handoff ||
+      (!play->audio && play->routed_audio != AUDIO_ROUTE_OPEN));
 }
 #endif
 
@@ -5035,26 +5104,33 @@ static bool bridge_audio_preroll(struct playback* play, double now,
 // had a paint. A posted playback tick can beat WM_PAINT, and a busy swap
 // chain can defer even a synchronous paint. Hidden playback has no such
 // obligation. Keep the primed audio paused until the same boundary.
+static bool seek_display_expired(const struct playback* play, double now) {
+  return play->seek_picture_wait_since > 0 &&
+      vp9_preroll_complete(false, false, now - play->seek_picture_wait_since);
+}
+
 static bool resume_after_selection_locked(struct playback* play, double now,
                                           bool needs_display, bool can_present, bool* redraw) {
   if (play->resume_wait)
     MS_TRACE(RESUME_GATE, play->seek_serial, play->seek_picture_pending, play->ready, can_present);
   if (!needs_display) play->seek_picture_pending = false;
-  if (play->seek_picture_pending && play->resume_wait) {
-    // A persistently busy or occluded display must not hold audio forever.
-    // Use the startup bound, measured only from when playback wants to run.
-    if (!play->seek_picture_wait_since) play->seek_picture_wait_since = now;
-    if (vp9_preroll_complete(false, false, now - play->seek_picture_wait_since)) {
-      MS_TRACE(RESUME_TIMEOUT, play->seek_serial, play->visible.index, play->ready, can_present);
-      play->seek_picture_pending = false;
-      if (play->diagnose) fputs("vp9viewer: seek display wait expired.\n", stderr);
-    }
+  // A persistently busy or occluded display must not hold audio forever.
+  // One deadline covers both the target submission and any startup copies.
+  bool startup = play->first_picture_pending && play->visible.pixels;
+  if (play->resume_wait && (play->seek_picture_pending || startup) &&
+      !play->seek_picture_wait_since)
+    play->seek_picture_wait_since = now;
+  if (play->seek_picture_pending && play->resume_wait && seek_display_expired(play, now)) {
+    MS_TRACE(RESUME_TIMEOUT, play->seek_serial, play->visible.index, play->ready, can_present);
+    play->seek_picture_pending = false;
+    if (play->diagnose) fputs("vp9viewer: seek display wait expired.\n", stderr);
   }
   if (play->seek_picture_pending) {
     if (can_present) *redraw = true;
     return false;
   }
-  if (!play->resume_wait || play->paused || play->pending_step || (!play->ready && !play->finished))
+  if (startup || !play->resume_wait || play->paused || play->pending_step ||
+      (!play->ready && !play->finished))
     return false;
   // The target has already been painted. Give large AV1 bursts the same
   // chance to get ahead as at startup before either clock begins moving.
@@ -5288,8 +5364,14 @@ static void advance(struct playback* play) {
   if (play->show_on_first_media && (play->visible.pixels ? renderer_ready : decoder_finished)) {
     fit_to_video(play);
     title_update(play);
+    // ShowWindow and UpdateWindow may synchronously enter the window
+    // procedure. Commit both text mirrors only after the reveal.
+    play->revealing_media = true;
     play->show_on_first_media = false;
     show_viewer(play->window);
+    play->revealing_media = false;
+    publish_control_text(play, play->status_label, play->transport_status);
+    publish_control_text(play, play->track_label, play->control_status);
     now = now_seconds(play);
   }
   if (play->wait_for_rate) {
@@ -5306,7 +5388,11 @@ static void advance(struct playback* play) {
     replace_audio(play, play->audio_seek && play->visible.pixels);
 #endif
   finish_frame_selection(play);
-  if (!needs_display) {
+  // A submitted target can still be held for display startup. Release
+  // that hold before committing the seek clock, including on timeout.
+  bool startup_resume = play->first_picture_pending && play->resume_wait &&
+                        !play->seek_picture_pending && play->visible.pixels;
+  if (!needs_display || (startup_resume && seek_display_expired(play, now))) {
     finish_first_picture(play, now);
   } else if (play->first_picture_pending && play->first_picture_submitted_at > 0) {
     // Keep the first picture on screen while the driver establishes regular
@@ -5319,6 +5405,16 @@ static void advance(struct playback* play) {
     }
   }
   bool waiting_for_picture = play->first_picture_pending && play->visible.pixels;
+  if (startup_resume && !waiting_for_picture) {
+    // Recheck the live successor queue on this very tick. Display and
+    // endpoint initialization above must stay outside the decoder lock.
+    EnterCriticalSection(&play->mutex);
+    resume = resume_after_selection_locked(play, now, needs_display, can_present, &redraw);
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+    align_seek = resume && needs_display && seek_inside_lookahead_locked(play);
+#endif
+    LeaveCriticalSection(&play->mutex);
+  }
 
   bool waiting_for_audio = false;
   bool audio_clock = false;
@@ -5328,13 +5424,7 @@ static void advance(struct playback* play) {
   uint64_t audio_frames_per_cycle = 0;
   uint64_t stop_cycle = play->stop_cycle;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
-  {
-    // The loop period the silent clock places pictures with (as below).
-    uint64_t span_ns = pts_interval(timing.first_pts_ns, timing.end_pts_ns);
-    if (have_audio_extent && span_ns)
-      span_ns = pts_interval(min(first_audio_pts, timing.first_pts_ns), max(last_audio_pts, timing.end_pts_ns));
-    route_handoff_step(play, now, &timing, span_ns);
-  }
+  route_handoff_media(play, now, timing, have_audio_extent, first_audio_pts, last_audio_pts);
   if (resume && play->audio_seek) {
     if (seek_audio_matches(play, play->visible.timestamp_ns)) {
       play->seek_audio_prepared = false;
@@ -5437,7 +5527,7 @@ static void advance(struct playback* play) {
   uint64_t video_ns_per_cycle = pts_interval(timing.first_pts_ns, timing.end_pts_ns);
   bool silent_audio_tail = false;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
-  if (!play->uncapped && !play->audio && play->routed_audio != AUDIO_ROUTE_OPEN) {
+  if (wall_audio_extent(play)) {
     if (have_audio_extent) {
       if (video_ns_per_cycle) {
         audio_frames_per_cycle = play->audio_loop_frames;
@@ -5531,17 +5621,26 @@ static void advance(struct playback* play) {
             !source_above_display_rate(play, next->index)) break;
       }
       next->presentation_ns = presentation;
+      // A nonblocking Present can still return busy after a ready tick.
+      // Count its unsubmitted picture only if normal playback overtakes it.
+      // A later successful retry, seek, step or hidden tick is not a drop.
+      bool replaced = presented ||
+          (needs_display && play->picture_unpainted && play->moving_selection);
+      if (replaced && !presented)
+        MS_TRACE(VIDEO_UNSUBMITTED, play->seek_serial, play->visible.index,
+                 play->visible.cycle, next->index);
       if (play->avsync.file || !play->avsync.checked)
         avsync_note_present(play, now, presentation, audio_clock ? (double)audio_pts + lead_ns :
             (double)play->start_pts + (deadline.time - play->start_time) * 1e9 * play->stream_rate / SOURCE_AUDIO_RATE,
-            presented, next->index, audio_clock, (double)lead_ns);
-      if (presented && !play->uncapped) ++play->catchup.dropped;
+            replaced, next->index, audio_clock, (double)lead_ns);
+      if (replaced && !play->uncapped) ++play->catchup.dropped;
       if (play->replay) {
         --play->replay;
         show_cached(play, 0);
       } else {
         show_queued(play);
       }
+      play->moving_selection = needs_display;
       presented = true;
       if (play->uncapped) break;
     }
@@ -5899,7 +5998,7 @@ static void paint(struct playback* play) {
       text = MultiByteToWideChar(CP_UTF8, 0, error, -1, diagnostic,
           sizeof(diagnostic) / sizeof(*diagnostic)) ? diagnostic : L"Playback failed. Press D for diagnostics.";
     } else if (missing) {
-      text = L"Missing video data. Press D for diagnostics.";
+      text = L"Video data is missing from this file. Press D for details.";
     } else if (preparing) {
       text = L"Preparing display…";
     } else if (!play->path[0]) {
@@ -6029,12 +6128,27 @@ static void describe_status(wchar_t* dest, int capacity, const char* text) {
   }
 }
 
+static const char* video_gap_status(const struct playback* play) {
+  const struct bitmap* frame = &play->visible;
+  if (frame->pixels && frame->av1.i420 && frame->av1.missing) {
+    switch (frame->av1.missing_reason) {
+      case VP9_PLAY_GAP_ZERO:
+        return "The file contains only zero bytes for this video sample.";
+      case VP9_PLAY_GAP_EDGE:
+        return "The file contains an incomplete video sample before a gap.";
+      default:
+        return "Missing HEVC reference data. Video can resume at an intact keyframe.";
+    }
+  }
+  return play->missing_video ? "Missing HEVC data was detected elsewhere in this file." : NULL;
+}
+
 static void diagnostics(struct playback* play, bool show) {
   wchar_t error[512], audio[512], device[240], monitor[120] = L"Display refresh unavailable";
   wchar_t track[160] = L"Not indexed yet";
   EnterCriticalSection(&play->mutex);
   const char* problem = play->error ? play->error : play->video_warning;
-  if (!problem && play->missing_video) problem = "Missing HEVC samples. Video resumes at the next intact IDR.";
+  if (!problem) problem = video_gap_status(play);
 #ifdef WUFFS_VIEWER_AV1
   char described[160];
   if (play->index && video_index_describe(play->index, described, sizeof described)) {
@@ -6339,8 +6453,26 @@ static bool change_window_mode(struct playback* play) {
   return true;
 }
 
-static void toggle_fullscreen(struct playback* play) {
-  if (play->changing_mode) return;
+static bool waiting_for_mode_flip(const struct playback* play, double now) {
+  return play->dxgi_presents == play->mode_after_present && now < play->mode_deadline &&
+         !play->paused && !play->ended && !play->resume_wait && !play->display_power_off &&
+         vp9_renderer_is_composed(play->renderer);
+}
+
+// Restoring the frame and placement can consume most of a refresh.
+// On active composed playback give the next flip first use of the UI
+// thread. A stopped clock, busy renderer or low frame rate cannot hold
+// the request beyond the first playback tick after one display interval.
+static void service_fullscreen(struct playback* play) {
+  if (!play->mode_pending || play->paint_depth || play->changing_mode) return;
+  if (play->destroying || (play->window && !IsWindowVisible(play->window))) {
+    play->mode_pending = false;
+    return;
+  }
+  if (play->mode_deadline && waiting_for_mode_flip(play, now_seconds(play))) return;
+  play->mode_pending = false;
+  play->changing_mode = true;
+  MS_TRACE(MODE_BEGIN, play->fullscreen, play->dxgi_presents, play->visible.index, 0);
   HWND window = play->window;
   cancel_video_click(play);
   if (play->controls_seek || play->controls_volume) {
@@ -6352,8 +6484,9 @@ static void toggle_fullscreen(struct playback* play) {
   // Removing the frame can synchronously size a maximized client to its
   // old outer bounds before the fullscreen placement. Publish only the
   // final layout, even if the last placement sends no additional WM_SIZE.
-  play->changing_mode = true;
   bool changed = change_window_mode(play);
+  MS_TRACE(MODE_PLACED, play->fullscreen, play->dxgi_presents, play->visible.index, changed);
+  if (play->destroying) return;
   RECT client;
   if (GetClientRect(window, &client))
     layout_client(play, window, client.right, client.bottom);
@@ -6365,6 +6498,29 @@ static void toggle_fullscreen(struct playback* play) {
     advance(play);
   }
   InvalidateRect(window, NULL, FALSE);
+  MS_TRACE(MODE_END, play->fullscreen, play->dxgi_presents, play->visible.index, changed);
+  if (play->mode_pending && !play->ticker) request_playback_tick(play);
+}
+
+static void toggle_fullscreen(struct playback* play) {
+  if (play->destroying) return;
+  // Two toggles before the first change cancel. A toggle received inside
+  // paint or placement belongs to the next dispatch, never a nested layout.
+  play->mode_pending = !play->mode_pending;
+  MS_TRACE(MODE_REQUEST, play->fullscreen, play->dxgi_presents, play->visible.index,
+           play->mode_pending);
+  if (!play->mode_pending) return;
+  play->mode_deadline = 0;
+  if (play->fullscreen && play->ticker && play->visible.pixels &&
+      !play->first_picture_pending && !play->seek_picture_pending &&
+      !play->uncapped && !play->sizing && play->display_rate.numerator &&
+      play->display_rate.denominator && !IsIconic(play->window)) {
+    play->mode_after_present = play->dxgi_presents;
+    play->mode_deadline = now_seconds(play) +
+        (double)play->display_rate.denominator / play->display_rate.numerator;
+  }
+  service_fullscreen(play);
+  if (play->mode_pending) request_playback_tick(play);
 }
 
 static POINT caption_drag_threshold(HWND window) {
@@ -6387,6 +6543,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
   if (!play) return DefWindowProcW(window, message, w, l);
   // Message ID only. Raw parameters may contain addresses, names or input text.
   MS_TRACE(WINDOW_MESSAGE, message, play->seek_serial, play->pending_step, play->resume_wait);
+  if (message == WM_ACTIVATE && LOWORD(w) <= WA_CLICKACTIVE)
+    MS_TRACE(WINDOW_ACTIVATE, LOWORD(w), HIWORD(w) != 0, play->fullscreen, play->dxgi_presents);
   switch (message) {
     case WM_CREATE:
     case WM_SETTINGCHANGE:
@@ -6794,6 +6952,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         UpdateWindow(window);
         play->painting_tick = false;
       }
+      service_fullscreen(play);
       if (yield_to_input) InterlockedExchange(&play->tick_queued, 0);
       if (!play->sizing && !play->uncapped) {
         thumbnail_maintain(play);
@@ -6830,9 +6989,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       }
       // WM_SIZE can trigger its own paint inside the modal loop. A synchronous
       // tick paint already selected its picture for this flip.
+      ++play->paint_depth;
       if (play->sizing && !play->uncapped && !play->painting_tick) advance(play);
       present_note('B', play->visible.index, 0, 0, 0, 0, 0);
       paint(play);
+      --play->paint_depth;
+      if (play->mode_pending && !play->ticker) request_playback_tick(play);
       return 0;
     case WM_ERASEBKGND:
       return 1;
@@ -6956,6 +7118,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       finish_trace_feedback(play);
       break;
     case WM_DESTROY:
+      play->destroying = true;
+      play->mode_pending = false;
       KillTimer(window, IDLE_TIMER);
       control_end_drag(play);
       RemovePropW(window, L"Moonshot.ControlsHeight");

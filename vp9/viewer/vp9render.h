@@ -26,6 +26,18 @@ struct vp9_present_statistics {
   uint32_t swap_chain_generation;
 };
 
+// A late report can arrive just after another Present. Only continue a
+// confirmed one-deep sequence when the two submissions strictly bracket
+// this refresh. Counts alone can't tell a late report from an extra flip.
+static inline bool vp9_preroll_late_report(uint32_t lag, uint32_t presents, uint32_t refreshes,
+                                           int64_t previous, int64_t earlier_return,
+                                           int64_t sync, int64_t later_call, int64_t observed) {
+  return lag == 2 && presents == 1 && refreshes == 1 && previous > 0 &&
+         previous < earlier_return && earlier_return < sync &&
+         sync < later_call && later_call < observed &&
+         observed - sync < (sync - previous) / 2;
+}
+
 // A composed swap chain can consistently report the previous present.
 // Count it as settled only while both counters advance together at
 // constant depth. Any depth change must establish a new sequence.

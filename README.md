@@ -239,9 +239,13 @@ The HEVC decoder targets Main and Main 10, with support for some 4:4:4
 streams. It decodes the base layer. Enhancement layers, screen content
 coding and separate colour planes are unsupported. High-bitrate material
 can exceed the available CPU throughput.
+If an HEVC recording has missing data, press **D** to check the current
+picture. Moonshot can resume when it reaches a usable restart point.
+It cannot reconstruct missing sections of a damaged file.
 Opening large files, seeking across long intervals between keyframes and
 starting reverse playback without cached pictures can take time. Switching
-fullscreen with Alt+Enter can skip a picture during the transition.
+fullscreen with Alt+Enter can skip a picture during the transition. A quick
+resize can briefly show a cropped or softer picture.
 
 The renderer leaves the Windows HDR setting unchanged. Physical HDR displays,
 moves between unlike displays and discrete speaker routing need hardware

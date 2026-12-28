@@ -13,6 +13,9 @@ pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice ba
     var take : base.u64[..= 3]
     var value : base.u8
     var word : base.u32
+    var other : base.u32
+    var both : base.u64
+    var tail : slice base.u8
 
     if this.single[args.p] {
         if args.src.length() <> 0 {
@@ -58,6 +61,31 @@ pri func decoder.unpack!(p: base.u32[..= 3], src: roslice base.u8, dst: slice ba
         }
         bits = window ~mod<< ((64 ~mod- have) & 63)
         entry = this.quick[args.p][bits >> 52]
+        // Two consecutive direct entries consume at most 24 bits and
+        // produce at most six bytes. The second store can start at +3.
+        // A missing second prefix or a short tail uses the scalar path.
+        if (have >= 24) and (args.dst.length() >= 7) {
+            other = this.quick[args.p][(bits ~mod<< (entry & 15)) >> 52]
+            if (entry <> 0) and (other <> 0) {
+                take = ((entry >> 4) & 3) as base.u64
+                args.dst[.. 4].poke_u32le!(a: entry >> 8)
+                if take > args.dst.length() {
+                    return false
+                }
+                tail = args.dst[take ..]
+                if tail.length() < 4 {
+                    return false
+                }
+                tail[.. 4].poke_u32le!(a: other >> 8)
+                both = take + (((other >> 4) & 3) as base.u64)
+                if (both == 0) or (both > args.dst.length()) {
+                    return false
+                }
+                args.dst = args.dst[both ..]
+                have ~mod-= (entry & 15) + (other & 15)
+                continue
+            }
+        }
         // The extra store bytes are inside this slice and always
         // overwritten before success. Decode short tails one at a time.
         if (entry <> 0) and (have >= 12) and (args.dst.length() >= 4) {

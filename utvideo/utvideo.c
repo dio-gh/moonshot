@@ -26,6 +26,7 @@ struct utvideo {
   volatile LONG next, failed;
 #endif
 };
+_Static_assert(sizeof(struct utvideo) <= CLASSIC_UTVIDEO_STATE_BYTES, "Ut Video worker budget");
 
 #ifdef _WIN32
 static void reconstruct(struct utvideo* u) {

@@ -44,6 +44,9 @@ enum { CLASSIC_MAX_UNITS = 16 };
 struct classic_packet {
   unsigned count;
   struct classic_unit unit[CLASSIC_MAX_UNITS];
+  // Packed MPEG-4: distances to the B and future anchor from the
+  // preceding reference, in ticks of the visual object's clock.
+  uint32_t m4_resolution, m4_b_delta, m4_anchor_delta;
 };
 
 // NULL status means success. On failure discard the instance. Use a fresh
@@ -67,6 +70,8 @@ extern const struct classic_codec classic_mpeg4;
 extern const struct classic_codec classic_h263;
 extern const struct classic_codec classic_mjpeg;
 extern const struct classic_codec classic_mpeg2;
+// Includes the Ut Video decoder's lookup tables, excluding frame storage.
+enum { CLASSIC_UTVIDEO_STATE_BYTES = 80 * 1024 };
 extern const struct classic_codec classic_utvideo;
 extern const struct classic_codec classic_vp6;
 extern const struct classic_codec classic_vc1;
