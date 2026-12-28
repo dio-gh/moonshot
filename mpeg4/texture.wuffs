@@ -167,13 +167,68 @@ pri func decoder.events!(src: slice base.u8, intra: base.bool,
     var ext : base.u32
     var parity : base.u32
 
+    var factor : base.u32
+    var bias : base.u32
+    pos = args.first
+    if (args.scan == 0) and (not this.matrix_quant) {
+        factor = 1
+        if not args.intra {
+            factor = this.scale ~mod* 2
+            bias = (this.scale ~sat- 1) | 1
+        }
+        while true {
+            bits = this.peek(src: args.src)
+            if args.intra {
+                code = EVENT_I[bits >> 20]
+            } else {
+                code = EVENT_P_PAIR[bits >> 20]
+            }
+            if (code & 31) <> 0 {
+                // Store the initial coefficient before interpreting the
+                // cumulative code. Singletons rewrite the same value.
+                idx = pos ~mod+ ((code >> 5) & 63)
+                sign = (0 as base.u32) ~mod- ((bits ~mod<< ((code >> 12) & 15)) >> 31)
+                level = ((code & 31) ~mod* factor) ~mod+ bias
+                this.coeff[ZIGZAG[idx & 63] & 63] = (level ^ sign) ~mod- sign
+                code = code >> 16
+                n = code >> 12
+                this.pos ~sat+= n ~mod+ 1
+                last = code & 0x800
+                run = (code >> 5) & 63
+                sign = (0 as base.u32) ~mod- ((bits ~mod<< (n & 31)) >> 31)
+                level = ((code & 31) ~mod* factor) ~mod+ bias
+                level = (level ^ sign) ~mod- sign
+            } else if code == 0 {
+                this.bad = true
+                return nothing
+            } else {
+                ext = this.extended_event!(src: args.src, bits: bits, intra: args.intra)
+                last = ext >> 20
+                run = (ext >> 12) & 255
+                level = ((ext & 4095) ^ 2048) ~mod- 2048
+                if not args.intra {
+                    level = this.pixels.dequant(level: level, scale: this.scale)
+                }
+            }
+            pos ~sat+= run
+            if this.bad or (this.pos > this.limit) or (pos >= 64) {
+                this.bad = true
+                return nothing
+            }
+            this.coeff[ZIGZAG[pos] & 63] = level
+            if last <> 0 {
+                return nothing
+            }
+            pos += 1
+        }
+    }
     pos = args.first
     while true {
         bits = this.peek(src: args.src)
         if args.intra {
-            code = EVENT_I[bits >> 20] as base.u32
+            code = EVENT_I[bits >> 20] & 0xFFFF
         } else {
-            code = EVENT_P[bits >> 20] as base.u32
+            code = EVENT_P_PAIR[bits >> 20] & 0xFFFF
         }
         level = code & 31
         if level <> 0 {
@@ -372,6 +427,12 @@ pri func decoder.texture!(src: slice base.u8, block: base.u32, intra: base.bool,
     var pred : base.u32
     var saved : base.u32
     var top : base.bool
+    var value : base.u32
+    var sign : base.u32
+    var mag : base.u32
+    var mask : base.u32
+    var bias : base.u32
+    var scale2 : base.u32
     while i < 64 {
         this.coeff[i] = 0
         i += 1
@@ -414,12 +475,33 @@ pri func decoder.texture!(src: slice base.u8, block: base.u32, intra: base.bool,
     if args.intra {
         this.intra_predict!(block: args.block, pred: pred, top: top, ac: args.ac)
         if args.coded or args.ac {
-            i = 1
-            while i < 64 {
-                if this.coeff[i] <> 0 {
-                    this.coeff[i] = this.inverse_level(value: this.coeff[i], index: i, intra: true)
+            if this.matrix_quant {
+                i = 1
+                while i < 64 {
+                    if this.coeff[i] <> 0 {
+                        this.coeff[i] = this.inverse_level(value: this.coeff[i], index: i, intra: true)
+                    }
+                    i += 1
                 }
-                i += 1
+            } else {
+                // Inverse quantize AC only after the predictor edges are saved.
+                // The zero mask keeps uncoded positions exactly zero. A full
+                // 64-lane loop lets the C compiler vectorize across each row.
+                saved = this.coeff[0]
+                bias = (this.scale ~sat- 1) | 1
+                scale2 = this.scale ~mod* 2
+                i = 0
+                while i < 64 {
+                    value = this.coeff[i]
+                    sign = (0 as base.u32) ~mod- (value >> 31)
+                    mag = (value ^ sign) ~mod- sign
+                    mask = (0 as base.u32) ~mod- ((value | ((0 as base.u32) ~mod- value)) >> 31)
+                    mag = (mag ~mod* scale2) ~mod+ (bias & mask)
+                    mag = mag.min(no_more_than: 2047 + (value >> 31))
+                    this.coeff[i] = (mag ^ sign) ~mod- sign
+                    i += 1
+                }
+                this.coeff[0] = saved
             }
         }
     }

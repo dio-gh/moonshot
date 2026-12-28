@@ -186,7 +186,9 @@ The thread setting is a limit. How much work the player can share across
 cores depends on the codec and how the file was encoded. Motion JPEG can
 decode several pictures at once. Some MPEG-4 Part 2 recordings can decode
 two predicted pictures alongside their next reference picture during
-forward playback. Large VP8 pictures with multiple token partitions can
+forward playback. For some high-resolution MPEG-4 Part 2 videos in MP4
+files, Moonshot can work farther ahead when at least eight threads and
+enough memory are available. Large VP8 pictures with multiple token partitions can
 use up to four workers. Single-partition VP8 and low-priority previews
 use one worker. Seeking and reverse playback can take a different path.
 

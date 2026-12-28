@@ -28,4 +28,14 @@ bool m4_group_retain(struct m4_group* g, unsigned slot, const uint8_t* src, size
 void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
                   const uint8_t* src, size_t size, struct m4_result* anchor);
 
+// Whole coded VOPs in indexed or sequential ISO playback. The caller
+// owns all I/O, display order, completion checks and cancellation.
+struct m4_wave;
+struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed);
+const char* m4_wave_decode(struct m4_wave* q, const uint8_t* src, size_t size, bool b,
+                           struct vp9_play_frame* f);
+bool m4_wave_order(struct m4_wave* q, const struct vp9_play_frame* f, uint64_t ordinal, int64_t pts);
+bool m4_wave_take(struct m4_wave* q, bool drain, struct m4_result* out);
+const char* m4_wave_close(struct m4_wave* q, bool cancel);
+
 #endif

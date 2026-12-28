@@ -237,6 +237,8 @@ struct player {
   bool forward_play;
   unsigned b_count;
   struct m4_group* forward;
+  struct m4_wave* wave;
+  bool wave_stopped;
 #ifdef WUFFS_VIEWER_PS
   struct classic_program_buffer program;
 #endif
@@ -250,6 +252,7 @@ static bool fail(struct player* p, const char* message) {
 static bool playing(struct player* p) {
   if (p->error) return false;
   if (!p->live || p->live(p->context)) return true;
+  p->wave_stopped = true;
   p->intra.pending = p->b_count = 0;
   return fail(p, "Video playback stopped.");
 }
@@ -400,7 +403,7 @@ static void apply_track(const struct classic_track* t, struct vp9_play_frame* f)
   }
 }
 
-static bool show(struct player* p, struct vp9_play_frame f, uint64_t ordinal, int64_t pts) {
+static bool show_now(struct player* p, struct vp9_play_frame f, uint64_t ordinal, int64_t pts) {
   if (!playing(p)) return false;
   if (!valid(p, &f)) return fail(p, "Invalid decoded video surface.");
   apply_track(p->track, &f);
@@ -422,6 +425,43 @@ static bool show(struct player* p, struct vp9_play_frame f, uint64_t ordinal, in
   f.timestamp_ns = pts;
   MS_TRACE(CLASSIC_DISPLAY, ordinal, pts, f.width, f.height);
   return p->display(p->context, &f) || fail(p, "Video playback stopped.");
+}
+
+static bool wave_present(struct player* p, bool drain) {
+  struct m4_result r;
+  while (m4_wave_take(p->wave, drain, &r)) {
+    if (r.error || !show_now(p, r.frame, r.frame.index, r.frame.timestamp_ns)) {
+      p->wave_stopped = true;
+      return r.error ? fail(p, r.error) : false;
+    }
+  }
+  return true;
+}
+
+static bool show(struct player* p, struct vp9_play_frame f, uint64_t ordinal, int64_t pts) {
+  if (!p->wave) return show_now(p, f, ordinal, pts);
+  if (!m4_wave_order(p->wave, &f, ordinal, pts)) return fail(p, "Invalid MPEG-4 display order.");
+  return wave_present(p, false);
+}
+
+static bool wave_end(struct player* p) {
+  if (!p->wave) return true;
+  const char* later = p->error;
+  p->error = NULL;
+  bool ok = !p->wave_stopped && wave_present(p, true);
+  const char* err = m4_wave_close(p->wave, !ok);
+  p->wave = NULL;
+  if (err) return fail(p, err);
+  if (!p->error) p->error = later;
+  return ok && !p->error;
+}
+
+static bool wave_decode(struct player* p, const uint8_t* src, size_t length,
+                        bool b, struct vp9_play_frame* f) {
+  if (!wave_present(p, false) || !playing(p)) return false;
+  p->error = m4_wave_decode(p->wave, src, length, b, f);
+  MS_TRACE(CLASSIC_M4_SUBMIT, length, b, p->threads, p->error != NULL);
+  return !p->error;
 }
 
 static VOID CALLBACK intra_decode(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
@@ -593,7 +633,7 @@ struct scan {
   bool packed_clock;
   uint64_t padding_due, holds;
   struct picture anchor;
-  bool group_allowed, try_avi;
+  bool group_allowed, try_avi, wave_tried;
   struct m4_group* group;
   struct picture retained[M4_B_SLOTS];
 #ifdef WUFFS_VIEWER_AV1
@@ -815,6 +855,7 @@ static bool finish_b(struct scan* s, const uint8_t* src, size_t size,
 }
 
 static bool serial_only(struct scan* s) {
+  if (!wave_end(&s->player)) return false;
   s->group_allowed = false;
   if (!finish_b(s, NULL, 0, NULL)) return false;
   m4_group_close(s->group);
@@ -862,7 +903,19 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
       return true;
     }
     if (!s->pending) return fail(p, "B picture without a future reference.");
-    if (p->display && s->anchor.visible && !s->saved) {
+    if (!s->wave_tried && p->display && s->anchor.visible && !s->saved && s->shown &&
+        s->group_allowed && !t->decode_times && !u->packed && p->threads >= 8 &&
+        u->length <= 4 * 1024 * 1024 && !p->b_count) {
+      // The reorder flag alone does not guarantee a single B picture.
+      // Wait until one actually arrives and adopt the two live references.
+      s->wave_tried = true;
+      p->wave = m4_wave_open(p->decoder, &s->anchor.frame);
+      if (p->wave) {
+        m4_group_close(s->group);
+        s->group = NULL;
+      }
+    }
+    if (!p->wave && p->display && s->anchor.visible && !s->saved) {
       if (!save_frame(p, &s->anchor.frame)) return false;
       s->saved = true;
     }
@@ -912,7 +965,8 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     s->last = pic.pts;
     return intra_play(p, data + u->offset, u->length, s->shown++, pic.pts, NULL);
   }
-  if (s->group_allowed && u->b_picture) {
+  if (p->wave && u->length > 4 * 1024 * 1024 && !serial_only(s)) return false;
+  if (!p->wave && s->group_allowed && u->b_picture) {
     if (p->b_count == M4_B_SLOTS && !finish_b(s, NULL, 0, NULL)) return false;
     if (s->group && s->shown &&
         m4_group_retain(s->group, p->b_count, data + u->offset, u->length)) {
@@ -922,13 +976,15 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     if (!serial_only(s)) return false;
   }
   if (!record_unit(s, sample, u)) return false;
-  if (prefetched) {
+  if (p->wave) {
+    if (!wave_decode(p, data + u->offset, u->length, u->b_picture, &pic.frame)) return false;
+  } else if (prefetched) {
     if (next.error) return fail(p, next.error);
     pic.frame = next.frame;
   } else if (!decode(p, data + u->offset, u->length, &pic.frame)) {
     return false;
   }
-  if (s->group_allowed) follow_anchor(s, data + u->offset, u->length);
+  if (!p->wave && s->group_allowed) follow_anchor(s, data + u->offset, u->length);
   s->prefix_start = pic.unit + 1;
   if (!reordered) return present(s, &pic);
   if (u->b_picture) {
@@ -1134,6 +1190,7 @@ static enum vp9_video_result walk(FILE* file, classic_extract_fn* extract, struc
 #endif
     }
   }
+  wave_end(p);
   if (p->error) {
     *detail = p->error;
     result = VP9_VIDEO_ERROR;
@@ -1346,6 +1403,8 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     // precede it in presentation order. They require the earlier GOP,
     // and are never references for the requested interval.
     bool visible = u->display != UINT32_MAX && u->display >= next;
+    if (p->wave && (!visible || !m4_span(idx, u) || u->length > 4 * 1024 * 1024) &&
+        !wave_end(p)) return false;
     if (p->forward && i >= r.end && (!visible || !m4_span(idx, u))) stop_forward(p);
     if (u->b_picture && !visible && !p->prefix) continue;
     if (i >= r.end && !read_packet(p, file, u, packet)) return false;
@@ -1379,7 +1438,9 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
         stop_forward(p);
       }
     }
-    if (i < r.end) {
+    if (p->wave) {
+      if (!wave_decode(p, packet->data, u->length, u->b_picture, &frame)) return false;
+    } else if (i < r.end) {
       struct m4_result* done = &r.result[i - r.first];
       if (done->error) return fail(p, done->error);
       frame = done->frame;
@@ -1395,7 +1456,7 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     if (!visible) continue;
     if (u->display > next) {
       if (saved != UINT32_MAX) return fail(p, "Invalid indexed video picture order.");
-      if (!save_frame(p, &frame)) return false;
+      if (!p->wave && !save_frame(p, &frame)) return false;
       saved = u->display;
       anchor = frame;
       continue;
@@ -1410,7 +1471,8 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
         !u->b_picture && m4_span(idx, u)) {
       const struct classic_track* t = p->track;
       struct classic_config c = {t->width, t->height, t->extra, t->extra_len, 1, t->fourcc};
-      p->forward = m4_group_open(p->decoder, &c, true);
+      if (!idx->m4_packed && p->threads >= 8) p->wave = m4_wave_open(p->decoder, NULL);
+      if (!p->wave) p->forward = m4_group_open(p->decoder, &c, true);
       if (p->forward && !m4_group_follow(p->forward, packet->data + u->offset, u->length)) stop_forward(p);
     }
     if (++next == saved) {
@@ -1439,6 +1501,7 @@ static enum vp9_video_result classic_run(bool forward, FILE* file, unsigned thre
   struct indexed_packet packet = {0};
   bool ok = play_index(&p, file, idx, first, &packet, forward);
   intra_finish_prefix(&p);
+  if (!wave_end(&p)) ok = false;
   if (!ok) *detail = p.error;
   free(packet.raw.bytes);
   release_player(&p);

@@ -441,4 +441,256 @@ void m4_group_run(struct m4_group* g, unsigned count, struct m4_result* b,
         g->disable = true;
   }
 }
+
+// Immutable headers and references permit independent I anchors and any
+// intervening B pictures to overlap. Never make one worker wait on another.
+// The producer alone owns the queue, dependency edges and surface leases.
+enum { M4_WAVE = 8, M4_WAVE_BYTES = 144 * 1024 * 1024 };
+
+struct m4_lane {
+  wuffs_mpeg4__decoder* state;
+  uint8_t *input, *image, *map;
+  size_t size;
+  PTP_WORK token;
+  HANDLE wake;
+  volatile LONG done;
+  bool pending, issued, awaiting;
+  unsigned holds;  // queued output, last two anchors and outstanding reads
+  struct m4_lane *past, *future;
+  struct m4_result out;
+};
+
+struct m4_wave {
+  struct m4_state* s;
+  struct m4_lane lanes[M4_WAVE];
+  struct m4_lane *order[M4_WAVE], *older, *newer;
+  unsigned head, count;
+  HANDLE wake;
+  bool indexed;
+};
+
+static VOID CALLBACK m4_lane_decode(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work) {
+  (void)instance;
+  (void)work;
+  struct m4_lane* j = context;
+  size_t size = j->out.frame.bytes;
+  j->out.error = wuffs_mpeg4__decoder__picture(j->state,
+      wuffs_base__make_slice_u8(j->input, j->size),
+      wuffs_base__make_slice_u8(j->image, size),
+      wuffs_base__make_slice_u8(j->past ? j->past->image : NULL, j->past ? size : 0),
+      wuffs_base__make_slice_u8(j->future ? j->future->image : NULL, j->future ? size : 0),
+      wuffs_base__make_slice_u8(j->future ? j->future->map : j->map, (size / 384) * 40)).repr;
+  InterlockedExchange(&j->done, 1);
+  SetEvent(j->wake);
+}
+
+static void m4_lane_finish(struct m4_lane* j) {
+  if (j->past) --j->past->holds;
+  if (j->future) --j->future->holds;
+  j->pending = j->issued = false;
+}
+
+static struct m4_lane* m4_idle(struct m4_wave* q) {
+  for (unsigned i = 0; i < M4_WAVE; i++)
+    if (!q->lanes[i].holds) return &q->lanes[i];
+  return NULL;
+}
+
+// A manual retry is only needed when errors propagate across several
+// dependency edges without any worker completing.
+static void m4_dispatch(struct m4_wave* q) {
+  for (unsigned i = 0; i < M4_WAVE; i++) {
+    struct m4_lane* j = &q->lanes[i];
+    if (j->issued && InterlockedCompareExchange(&j->done, 0, 0)) {
+      WaitForThreadpoolWorkCallbacks(j->token, FALSE);
+      m4_lane_finish(j);
+    }
+  }
+  bool retry;
+  do {
+    retry = false;
+    for (unsigned i = 0; i < M4_WAVE; i++) {
+      struct m4_lane* j = &q->lanes[i];
+      if (!j->pending || j->issued || (j->past && j->past->pending) ||
+          (j->future && j->future->pending)) continue;
+      if (j->past) j->out.error = j->past->out.error;
+      if (!j->out.error && j->future) j->out.error = j->future->out.error;
+      if (j->out.error) {
+        m4_lane_finish(j);
+        retry = true;
+      } else {
+        j->issued = true;
+        InterlockedExchange(&j->done, 0);
+        SubmitThreadpoolWork(j->token);
+      }
+    }
+  } while (retry);
+}
+
+static void m4_lane_wait(struct m4_wave* q, struct m4_lane* j) {
+  m4_dispatch(q);
+  while (j->pending) {
+    WaitForSingleObject(q->wake, INFINITE);
+    m4_dispatch(q);
+  }
+}
+
+static uint8_t* m4_lane_move(uint8_t** p) {
+  uint8_t* data = *p;
+  *p = NULL;
+  return data;
+}
+
+const char* m4_wave_close(struct m4_wave* q, bool cancel) {
+  if (!q) return NULL;
+  const char* error = NULL;
+  if (q->s && !cancel) {
+    if (q->older) m4_lane_wait(q, q->older);
+    m4_lane_wait(q, q->newer);
+  }
+  // No pointer handoff or destruction while any job may still borrow it.
+  for (unsigned i = 0; i < M4_WAVE; ++i)
+    if (q->lanes[i].issued) WaitForThreadpoolWorkCallbacks(q->lanes[i].token, TRUE);
+  if (q->s && !cancel) {
+    // A later unsupported packet can return to the ordinary serial path.
+    // The pending delayed anchor remains valid across the transfer.
+    struct m4_state* s = q->s;
+    if (q->older) error = q->older->out.error;
+    if (!error) error = q->newer->out.error;
+    s->newer = m4_lane_move(&q->newer->image);
+    s->map = m4_lane_move(&q->newer->map);
+    if (q->older) s->older = m4_lane_move(&q->older->image);
+    for (unsigned i = 0; i < M4_WAVE && !s->work; ++i) {
+      if (!q->lanes[i].image) continue;
+      if (!s->older) s->older = m4_lane_move(&q->lanes[i].image);
+      else s->work = m4_lane_move(&q->lanes[i].image);
+    }
+  }
+  for (unsigned i = 0; i < M4_WAVE; ++i) {
+    struct m4_lane* j = &q->lanes[i];
+    if (j->token) CloseThreadpoolWork(j->token);
+    free(j->state);
+    free(j->input);
+    free(j->image);
+    free(j->map);
+  }
+  if (q->wake) CloseHandle(q->wake);
+  free(q);
+  return error;
+}
+
+struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed) {
+  struct m4_state* s = decoder;
+  if (s->visible || s->surface_size < 3 * 1024 * 1024) return NULL;
+  if (delayed ? (s->refs != 2 || delayed->i420 != s->newer) : s->refs != 1) return NULL;
+  uint64_t lane = (uint64_t)sizeof__wuffs_mpeg4__decoder() + M4_INPUT_LIMIT +
+      s->surface_size + s->map_size;
+  if (lane * M4_WAVE + sizeof(struct m4_wave) > M4_WAVE_BYTES) return NULL;
+  struct m4_wave* q = calloc(1, sizeof(*q));
+  if (!q) return NULL;
+  q->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+  q->indexed = !delayed;
+  for (unsigned i = 0; i < M4_WAVE; i++) {
+    struct m4_lane* j = &q->lanes[i];
+    j->wake = q->wake;
+    j->state = wuffs_mpeg4__decoder__alloc();
+    j->input = malloc(M4_INPUT_LIMIT);
+    if (i >= 3) j->image = malloc(s->surface_size);
+    if (i) j->map = malloc(s->map_size);
+    j->token = CreateThreadpoolWork(m4_lane_decode, j, NULL);
+    if (!j->wake || !j->state || !j->input || (i >= 3 && !j->image) ||
+        (i && !j->map) || !j->token) {
+      m4_wave_close(q, true);
+      return NULL;
+    }
+  }
+  q->s = s;
+  q->newer = &q->lanes[0];
+  q->newer->holds = 1;
+  q->newer->image = m4_lane_move(&s->newer);
+  q->newer->map = m4_lane_move(&s->map);
+  q->lanes[1].image = m4_lane_move(&s->older);
+  q->lanes[2].image = m4_lane_move(&s->work);
+  if (delayed) {
+    // The stream already owns the two references for its first B.
+    // The future one has not yet been delivered in presentation order.
+    q->older = &q->lanes[1];
+    q->older->holds = 1;
+    q->newer->out.frame = *delayed;
+    q->newer->awaiting = true;
+    ++q->newer->holds;
+  }
+  return q;
+}
+
+const char* m4_wave_decode(struct m4_wave* q, const uint8_t* src, size_t size, bool b,
+                           struct vp9_play_frame* f) {
+  struct m4_state* s = q->s;
+  struct m4_lane* j = m4_idle(q);
+  if (!j || !size || size > M4_INPUT_LIMIT) return "Invalid MPEG-4 decode window";
+  const char* err = q->indexed ? m4_scan(s, src, size)
+      : wuffs_mpeg4__decoder__scan_unit(s->decoder,
+          wuffs_base__make_slice_u8((uint8_t*)src, size)).repr;
+  if (err) return err;
+  uint32_t flags = wuffs_mpeg4__decoder__flags(s->decoder);
+  uint32_t kind = flags >> M4_TYPE_SHIFT;
+  if ((flags & (M4_PICTURE | M4_CODED | M4_PACKED)) != (M4_PICTURE | M4_CODED) ||
+      kind > 2 || b != (kind == 2) || (b && !q->older) ||
+      wuffs_mpeg4__decoder__get_consumed(s->decoder) != size ||
+      wuffs_mpeg4__decoder__get_width(s->decoder) != s->width ||
+      wuffs_mpeg4__decoder__get_height(s->decoder) != s->height)
+    return "Invalid MPEG-4 Visual picture";
+  // Exactly one serial scan follows the coded headers, including time
+  // deltas, user data and any replacement layers. The complete Wuffs
+  // snapshot contains no borrowed packet or surface.
+  memcpy(j->state, s->decoder, sizeof__wuffs_mpeg4__decoder());
+  memcpy(j->input, src, size);
+  j->size = size;
+  j->pending = j->awaiting = true;
+  j->holds = 1;
+  j->past = b ? q->older : kind ? q->newer : NULL;
+  j->future = b ? q->newer : NULL;
+  if (j->past) ++j->past->holds;
+  if (j->future) ++j->future->holds;
+  if (!b) {
+    if (q->older) --q->older->holds;
+    q->older = q->newer;
+    q->newer = j;
+    ++j->holds;
+    s->refs = 2;
+  }
+  m4_output(s, j->image, f);
+  j->out = (struct m4_result){.frame = *f};
+  m4_dispatch(q);
+  return NULL;
+}
+
+bool m4_wave_order(struct m4_wave* q, const struct vp9_play_frame* f, uint64_t ordinal, int64_t pts) {
+  if (q->count == M4_WAVE) return false;
+  for (unsigned i = 0; i < M4_WAVE; ++i) {
+    struct m4_lane* j = &q->lanes[i];
+    if (j->image == f->i420 && j->awaiting) {
+      j->awaiting = false;
+      j->out.frame.index = ordinal;
+      j->out.frame.timestamp_ns = pts;
+      q->order[(q->head + q->count++) % M4_WAVE] = j;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool m4_wave_take(struct m4_wave* q, bool drain, struct m4_result* out) {
+  if (!q->count) return false;
+  struct m4_lane* j = q->order[q->head];
+  m4_dispatch(q);
+  if (j->pending && !drain && m4_idle(q)) return false;
+  if (j->pending) m4_lane_wait(q, j);
+  *out = j->out;
+  --j->holds;
+  q->head = (q->head + 1) % M4_WAVE;
+  --q->count;
+  return true;
+}
+
 #endif

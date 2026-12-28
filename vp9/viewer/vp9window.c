@@ -292,6 +292,7 @@ struct playback {
   bool sizing;
   bool resize_settling;
   bool painting_tick;
+  uint64_t painted_resize;  // WM_SIZE serial of the last successful paint.
   bool picture_unpainted;
   bool moving_selection;  // Ordinary playback selected this picture for display.
   bool display_power_off;
@@ -2697,10 +2698,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.8-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.2.9-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.8-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.2.9-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -5818,7 +5819,7 @@ static void record_paint(struct playback* play, const struct bitmap* frame,
 // WM_PAINT can arrive between release of a flip slot and the next tick,
 // even before WM_SIZE. Leave that slot for the next picture. Use the same
 // 30 Hz fallback as pointer motion during slow or stalled playback.
-static bool defer_repaint(const struct playback* play, double now) {
+static bool repeated_picture(const struct playback* play) {
   if (!play->visible.pixels || play->picture_unpainted || play->uncapped ||
       play->first_picture_pending || play->seek_picture_pending || play->replacement_pending ||
       play->ended || (play->paused && !play->held_playback)) return false;
@@ -5829,10 +5830,25 @@ static bool defer_repaint(const struct playback* play, double now) {
   if (!play->held_playback && play->audio_origin && !play->heard_audio && !play->silent_clock)
     return false;
 #endif
-  return now - play->controls_painted_at < 1.0 / 30 && vp9_renderer_is_d3d12(play->renderer);
+  return vp9_renderer_is_d3d12(play->renderer);
+}
+
+// Let the tick select any due picture before repeating an old one.
+// Sizing paints already advance the clock. Never delay a new fit.
+static bool tick_repaint(const struct playback* play) {
+  return play->ticker && !play->sizing && !play->painting_tick && play->moving_selection &&
+         !play->held_playback && !play->pending_step && !play->resume_wait && !play->destroying &&
+         !play->changing_mode && !play->resize_settling &&
+         play->painted_resize == play->timing.resize_messages;
+}
+
+static bool defer_repaint(const struct playback* play, double now) {
+  return repeated_picture(play) &&
+         (now - play->controls_painted_at < 1.0 / 30 || tick_repaint(play));
 }
 
 static void paint(struct playback* play) {
+  uint64_t resize = play->timing.resize_messages;
   double start = now_seconds(play);
   bool tracing = play->trace.frames != NULL;
   PAINTSTRUCT ps;
@@ -6109,6 +6125,7 @@ static void paint(struct playback* play) {
     }
     play->controls_dirty = false;
     play->controls_painted_at = end;
+    play->painted_resize = resize;
     play->picture_unpainted = false;
     if (frame->pixels && play->first_picture_pending && !play->first_picture_submitted_at) {
       play->first_picture_submitted_at = end;
@@ -6932,6 +6949,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
           ++play->timing.sizing_ticks;
         }
       }
+      // A stalled producer still gets the 30 Hz fallback.
+      bool retry = !play->paint_depth && play->paint_waiting && tick_repaint(play) &&
+          repeated_picture(play) &&
+          play->timing.previous_tick - play->controls_painted_at >= 1.0 / 30;
       double previous_update = play->last_update;
       advance(play);
       MS_TRACE(TICK_DONE, play->seek_serial, play->visible.index, play->paused, play->resume_wait);
@@ -6944,6 +6965,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
       // Held stepping advances without changing last_update. A continuously
       // busy message queue must still show those selected pictures.
       if (play->sizing || play->uncapped || advanced || play->seek_picture_pending ||
+          (retry && !play->paint_waiting) ||
           (play->picture_unpainted && !play->paint_waiting) ||
           (play->controls_dirty && (!play->paint_waiting || !vp9_renderer_is_d3d12(play->renderer)) &&
            !play->display_power_off &&
