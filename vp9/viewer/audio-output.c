@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "audio-output.h"
+#include "moon-trace.h"
 #include "player-stage.h"
 #include "audio-speed.h"
 #ifdef WUFFS_VIEWER_MP4_AUDIO
@@ -120,6 +121,7 @@ static void publish_route(struct audio_route* route, enum audio_route_state stat
   InterlockedExchange(&route->state, state);
   InterlockedIncrement(&route->poll);
   ReleaseSRWLockExclusive(&route->lock);
+  MS_TRACE(AUDIO_ROUTE, state, changed, identity != NULL, 0);
   if (changed) free(old);
 }
 
@@ -129,6 +131,7 @@ static unsigned __stdcall watch_route(void* context) {
   IMMDeviceEnumerator* devices = NULL;
   struct route_controls controls = {0};
   do {
+    MS_TRACE(AUDIO_ROUTE_POLL, initialized, devices != NULL, 0, 0);
     if (SUCCEEDED(initialized) && !devices)
       CoCreateInstance(&device_enumerator, NULL, CLSCTX_ALL, &device_enumerator_iid, (void**)&devices);
     enum audio_route_state state = devices ? read_route(devices, &controls) : AUDIO_ROUTE_OPEN;
@@ -158,7 +161,9 @@ enum audio_route_state audio_route_state(struct audio_route* route) {
 void audio_route_destroy(struct audio_route* route) {
   if (!route) return;
   SetEvent(route->stop);
+  MS_TRACE(AUDIO_ROUTE_JOIN, 0, 0, 0, 0);
   WaitForSingleObject(route->worker, INFINITE);
+  MS_TRACE(AUDIO_ROUTE_CLOSED, 0, 0, 0, 0);
   CloseHandle(route->worker);
   CloseHandle(route->stop);
   free(route->identity);
@@ -283,9 +288,11 @@ bool audio_output_scan_track(struct audio_history* history, FILE* file, uint64_t
     audio_continue live, void* context, int64_t* first, int64_t* end) {
   // Only a new handle from this session's anchor may populate shared
   // decoder state. Never bind a separate pathname open to that history.
+  MS_TRACE(AUDIO_SCAN, id, history != NULL, file != NULL, 0);
   FILE* pinned = history && history->id == id && file && (!live || live(context))
       ? history_source(history) : NULL;
   MOONSHOT_STAGE(10, id, history != NULL, pinned != NULL, 0, 0);
+  MS_TRACE(AUDIO_SCAN_SOURCE, id, pinned != NULL, 0, 0);
   int priority = GetThreadPriority(GetCurrentThread());
   bool lowered = pinned && priority == THREAD_PRIORITY_NORMAL &&
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -298,6 +305,7 @@ bool audio_output_scan_track(struct audio_history* history, FILE* file, uint64_t
     fclose(pinned);
   }
   MOONSHOT_STAGE(11, id, have, have ? *first : 0, have ? *end : 0, 0);
+  MS_TRACE(AUDIO_SCAN_END, id, have, have ? *first : 0, have ? *end : 0);
   release_history(history);
   return have;
 }
@@ -365,7 +373,13 @@ struct audio_output {
   volatile LONG64 consumed, consumed_qpc;  // Diagnostics: stream frames the engine accepted.
   void* speed;  // The 1001/1000 speed stage, when the forward stream plays matched.
   volatile LONG trim_ppm, applied_trim_ppm;
+  LONG trace_id;  // A generation, never a pointer. Immutable after worker creation.
 };
+
+static void trace_audio_start(struct audio_output* out) {
+  static volatile LONG generation;
+  if (ms_trace_enabled()) out->trace_id = InterlockedIncrement(&generation);
+}
 
 // Registered by the viewer. Without it, the fractional rate uses Windows SRC.
 static const struct audio_speed_ops* speed_ops;
@@ -390,6 +404,7 @@ static bool active(void* context) {
 }
 
 static void fail(struct audio_output* audio, const char* message) {
+  MS_TRACE(AUDIO_FAILURE, audio->trace_id, audio->track_id, 0, 0);
   InterlockedCompareExchangePointer(&audio->failure, (void*)message, NULL);
   audio_output_stop(audio);
 }
@@ -426,6 +441,7 @@ static uint64_t stop_frame(const struct audio_output* audio) {
 
 static bool put_pcm(struct audio_output* audio, const int16_t* samples, uint64_t frames) {
   HANDLE waits[] = {audio->stop, audio->room};
+  MS_TRACE(AUDIO_QUEUE, audio->trace_id, audio->queued, frames, samples != NULL);
   if (!audio->queued && frames)
     MOONSHOT_STAGE(12, audio->minimum_pts, frames, samples != NULL, audio->track_id, 0);
   while (frames && active(audio)) {
@@ -433,8 +449,10 @@ static bool put_pcm(struct audio_output* audio, const int16_t* samples, uint64_t
     uint32_t read = (uint32_t)load(&audio->read_pos);
     uint32_t space = RING_FRAMES - (write - read);
     if (!space) {
-      if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
-        return false;
+      MS_TRACE(AUDIO_ROOM_WAIT, audio->trace_id, write, read, frames);
+      DWORD wake = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+      MS_TRACE(AUDIO_ROOM_WAKE, audio->trace_id, wake, 0, 0);
+      if (wake != WAIT_OBJECT_0 + 1) return false;
       continue;
     }
     uint32_t index = write % RING_FRAMES;
@@ -470,6 +488,7 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
                       unsigned layout, int64_t timestamp) {
   struct audio_output* audio = context;
   unsigned channels = audio_pcm_channels(layout);
+  MS_TRACE(AUDIO_PCM, audio->trace_id, timestamp, frames, layout);
   uint32_t mask = audio_pcm_mask(layout);
   if (!layout_valid(channels, mask) || frames > MAX_PACKET ||
       (audio->channels && (audio->channels != channels || audio->mask != mask))) {
@@ -480,8 +499,10 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
   if (!audio->channels) {
     MOONSHOT_STAGE(13, audio->minimum_pts, timestamp, frames, channels, audio->track_id);
     HANDLE waits[] = {audio->stop, audio->video};
-    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
-      return false;
+    MS_TRACE(AUDIO_VIDEO_WAIT, audio->trace_id, audio->minimum_pts, timestamp, frames);
+    DWORD wake = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    MS_TRACE(AUDIO_VIDEO_WAKE, audio->trace_id, wake, 0, 0);
+    if (wake != WAIT_OBJECT_0 + 1) return false;
     MOONSHOT_STAGE(14, audio->minimum_pts, timestamp, frames, channels, audio->track_id);
     audio->first_audio_pts = audio->chapters ? 0 : timestamp;
     audio->end_audio_pts = timestamp;
@@ -493,6 +514,7 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
     if (audio->origin_pts < audio->minimum_pts) audio->origin_pts = audio->minimum_pts;
     audio->channels = channels;
     audio->mask = mask;
+    MS_TRACE(AUDIO_ORIGIN, audio->trace_id, audio->origin_pts, audio->minimum_pts, timestamp);
     // The origin callback may precede a distant seek by many minutes.
     // Negotiate a paused stream as soon as its final layout is known.
     // The endpoint still waits for real PCM, prefill and release.
@@ -520,6 +542,7 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
                                      UINT64_C(1000000000) - SAMPLE_RATE / 2);
     uint64_t chunk = (uint64_t)sample_position(anchor, timestamp);
     uint64_t skip = target > chunk ? target - chunk : 0;
+    MS_TRACE(AUDIO_PREROLL_TRIM, audio->trace_id, chunk, skip, frames);
     if (skip >= frames) return active(audio);
     samples += (size_t)skip * channels;
     frames -= (size_t)skip;
@@ -554,6 +577,7 @@ static uint64_t file_frames(const struct audio_output* audio, int64_t origin) {
 
 static bool finish_first_pass(struct audio_output* audio) {
   HANDLE waits[] = {audio->stop, audio->timing};
+  MS_TRACE(AUDIO_EXTENT_WAIT, audio->trace_id, audio->queued, 0, 0);
   if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return false;
   audio->cycle_origin_pts = audio->first_audio_pts;
   if (audio->have_video_extent && audio->first_video_pts < audio->cycle_origin_pts)
@@ -567,6 +591,7 @@ static bool finish_first_pass(struct audio_output* audio) {
   audio->period = period;
   audio->first_boundary = boundary;
   ReleaseSRWLockExclusive(&audio->schedule);
+  MS_TRACE(AUDIO_CYCLE, audio->trace_id, period, boundary, audio->cycle_origin_pts);
   SetEvent(audio->control);
   return period != 0;
 }
@@ -576,6 +601,7 @@ static bool may_repeat(struct audio_output* audio, uint64_t completed) {
   while (active(audio)) {
     uint64_t last = audio_output_stop_cycle(audio);
     if (!last || completed < last) return true;
+    MS_TRACE(AUDIO_REPEAT_WAIT, audio->trace_id, completed, last, 0);
     if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
   }
   return false;
@@ -608,6 +634,7 @@ static FILE* open_audio_source(struct audio_output* audio) {
 
 static unsigned __stdcall decode_audio(void* context) {
   struct audio_output* audio = context;
+  MS_TRACE(AUDIO_PRODUCER, audio->trace_id, audio->track_id, audio->minimum_pts, 0);
   // A newer seek can cancel this producer before it runs or while the
   // scheduler is registering it. Skip even the file open in either case.
   if (!active(audio)) return 0;
@@ -623,7 +650,9 @@ static unsigned __stdcall decode_audio(void* context) {
   HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &task_index);
   if (!mmcss) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
   MOONSHOT_STAGE(15, audio->minimum_pts, audio->track_id, 0, 0, 0);
+  MS_TRACE(AUDIO_SOURCE, audio->trace_id, mmcss != NULL, audio->chapters != NULL, 0);
   FILE* source = active(audio) ? open_audio_source(audio) : NULL;
+  MS_TRACE(AUDIO_SOURCE_OPEN, audio->trace_id, source != NULL, 0, 0);
   MOONSHOT_STAGE(16, audio->minimum_pts, audio->track_id, source != NULL, 0, 0);
   const char* detail = "Opening audio input failed.";
   enum audio_decode_result result = AUDIO_DECODE_ERROR;
@@ -633,6 +662,7 @@ static unsigned __stdcall decode_audio(void* context) {
     if (short_cycle) {
       if (!put_pcm(audio, short_cycle, audio->period)) break;
     } else {
+      MS_TRACE(AUDIO_DECODE, audio->trace_id, cycle, audio->minimum_pts, audio->track_id);
 #ifdef WUFFS_VIEWER_AV1
       if (audio->chapters) {
         const struct matroska_program* program = video_index_program(audio->chapters);
@@ -670,6 +700,7 @@ static unsigned __stdcall decode_audio(void* context) {
             ? audio->decode_from(source, audio->minimum_pts, queue_pcm, active, audio, &detail)
             : audio->decode(source, queue_pcm, active, audio, &detail);
       }
+      MS_TRACE(AUDIO_DECODE_END, audio->trace_id, cycle, result, audio->queued);
       if (result != AUDIO_DECODE_COMPLETE || !audio->channels) break;
       if (!cycle) {
         if (!finish_first_pass(audio)) break;
@@ -719,6 +750,7 @@ static unsigned __stdcall decode_audio(void* context) {
       result == AUDIO_DECODE_NO_TRACK && !audio->channels ? SOURCE_NO_TRACK : SOURCE_FINISHED);
   SetEvent(audio->control);
   if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+  MS_TRACE(AUDIO_PRODUCER_END, audio->trace_id, cycle, result, audio->queued);
   return 0;
 }
 
@@ -842,16 +874,21 @@ static HRESULT init_routed_client(struct audio_output* audio, IMMDevice* device,
 static HRESULT submit_pcm(IAudioRenderClient* render, struct audio_output* audio,
                           const int16_t* samples, UINT32 first, const int16_t* tail, UINT32 count) {
   BYTE* dest;
+  MS_TRACE(AUDIO_BUFFER, audio->trace_id, count, audio->channels, audio->endpoint_pcm.channels);
   HRESULT result = IAudioRenderClient_GetBuffer(render, count, &dest);
+  MS_TRACE(AUDIO_BUFFER_READY, audio->trace_id, count, result, 0);
   if (FAILED(result)) return result;
   // The endpoint may have stalled with an outstanding buffer while the
   // window replaced us. Pair the calls without submitting stale media.
-  if (!active(audio))
+  if (!active(audio)) {
+    MS_TRACE(AUDIO_BUFFER_SILENT, audio->trace_id, count, 1, 0);
     return IAudioRenderClient_ReleaseBuffer(render, count, AUDCLNT_BUFFERFLAGS_SILENT);
+  }
   unsigned target = 100 - (unsigned)load(&audio->attenuation);
   if (audio->pcm_gain && !target && (!audio->pcm_level_set || !audio->pcm_level)) {
     audio->pcm_level = 0;
     audio->pcm_level_set = true;
+    MS_TRACE(AUDIO_BUFFER_SILENT, audio->trace_id, count, 0, 0);
     return IAudioRenderClient_ReleaseBuffer(render, count, AUDCLNT_BUFFERFLAGS_SILENT);
   }
   const struct endpoint_pcm* out = &audio->endpoint_pcm;
@@ -871,6 +908,7 @@ static HRESULT submit_pcm(IAudioRenderClient* render, struct audio_output* audio
     }
   }
   result = IAudioRenderClient_ReleaseBuffer(render, count, ok ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+  MS_TRACE(AUDIO_SUBMIT, audio->trace_id, count, result, ok);
   return ok ? result : E_FAIL;
 }
 
@@ -891,6 +929,7 @@ static void publish(struct audio_output* audio, uint64_t played,
   InterlockedExchange64(&audio->submitted, (LONG64)submitted);
   InterlockedExchange(&audio->state, state);
   InterlockedIncrement(&audio->clock_seq);
+  MS_TRACE(AUDIO_CLOCK_SAMPLE, audio->trace_id, played, qpc, submitted);
 }
 
 static void note_consumed(struct audio_output* audio, uint64_t consumed) {
@@ -968,6 +1007,7 @@ static HRESULT prime_video(struct audio_output* audio, IAudioClient* client,
   UINT32 count = capacity - *padding;
   if (prime->target && count > prime->target - prime->frames)
     count = (UINT32)(prime->target - prime->frames);
+  MS_TRACE(AUDIO_PRIME, audio->trace_id, prime->frames, prime->target, count);
   if (count) {
     BYTE* silence;
     HRESULT result = IAudioRenderClient_GetBuffer(render, count, &silence);
@@ -979,7 +1019,9 @@ static HRESULT prime_video(struct audio_output* audio, IAudioClient* client,
   }
   if (!*running && *padding && active(audio) && !load(&audio->paused)) {
     MOONSHOT_STAGE(17, audio->minimum_pts, *padding, 0, 0, 0);
+    MS_TRACE(AUDIO_PRIME_START, audio->trace_id, *padding, position, qpc);
     HRESULT result = IAudioClient_Start(client);
+    MS_TRACE(AUDIO_PRIME_RESULT, audio->trace_id, result, 0, 0);
     MOONSHOT_STAGE(18, audio->minimum_pts, *padding, result, 0, 0);
     if (FAILED(result)) return result;
     InterlockedIncrement(&audio->device_starts);
@@ -1001,10 +1043,20 @@ static HRESULT finish_stream(IAudioClient* client, bool running, HRESULT result)
   // Preserve the original recovery reason. A failure during an ordinary
   // stop must discard the session too, even if the request was canceled.
   if (running) {
+    MS_TRACE(AUDIO_STOP_CLIENT, result, 0, 0, 0);
     HRESULT stopped = IAudioClient_Stop(client);
+    MS_TRACE(AUDIO_STOP_RESULT, result, stopped, 0, 0);
     if (SUCCEEDED(result) && FAILED(stopped)) return stopped;
   }
   return result;
+}
+
+static DWORD wait_for_audio(struct audio_output* out, HANDLE* waits, bool running) {
+  (void)out;
+  MS_TRACE(AUDIO_EVENT_WAIT, out->trace_id, running, 0, 0);
+  DWORD wait = WaitForMultipleObjects(3, waits, FALSE, running ? 2000 : INFINITE);
+  MS_TRACE(AUDIO_EVENT_WAKE, out->trace_id, wait, 0, 0);
+  return wait;
 }
 
 static HRESULT service(struct audio_output* audio, IAudioClient* client,
@@ -1061,6 +1113,7 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
 
     bool underrun = running && !ended && !paused && !available && !padding;
     if (running && (paused || underrun)) {
+      MS_TRACE(AUDIO_HOLD, audio->trace_id, paused, underrun, padding);
       result = IAudioClient_Stop(client);
       if (FAILED(result)) break;
       running = false;
@@ -1136,7 +1189,9 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
       // Do not start a retired stream when that call returns.
       if (!running && (count || padding) && active(audio) && !load(&audio->paused)) {
         MOONSHOT_STAGE(19, audio->minimum_pts, padding, count, 0, 0);
+        MS_TRACE(AUDIO_START, audio->trace_id, padding, count, played);
         result = IAudioClient_Start(client);
+        MS_TRACE(AUDIO_START_RESULT, audio->trace_id, result, 0, 0);
         MOONSHOT_STAGE(20, audio->minimum_pts, padding, count, result, 0);
         if (FAILED(result)) break;
         running = true;
@@ -1147,6 +1202,7 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
     }
     enum audio_state state = ended && !available && played == written ? AUDIO_DRAINED :
                              (written > device_origin ? AUDIO_CLOCK : AUDIO_WAITING);
+    MS_TRACE(AUDIO_SERVICE, audio->trace_id, state, available, padding);
     publish(audio, played, running ? qpc : 0, written, state);
 #ifdef MOONSHOT_AUDIO_TEST_LOSS
     if (running && MOONSHOT_AUDIO_TEST_LOSS(audio)) {
@@ -1154,7 +1210,7 @@ static HRESULT service(struct audio_output* audio, IAudioClient* client,
       break;
     }
 #endif
-    DWORD wait = WaitForMultipleObjects(3, waits, FALSE, running ? 2000 : INFINITE);
+    DWORD wait = wait_for_audio(audio, waits, running);
     if (wait == WAIT_FAILED || wait == WAIT_TIMEOUT) {
       result = wait == WAIT_TIMEOUT ? IAudioClient_GetCurrentPadding(client, &padding) : E_FAIL;
       if (SUCCEEDED(result)) result = E_FAIL;
@@ -1229,10 +1285,13 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
   if (SUCCEEDED(result))
     result = IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eMultimedia, &device);
   if (SUCCEEDED(result) && FAILED(IMMDevice_GetId(device, &identity))) identity = NULL;
+  MS_TRACE(AUDIO_DEFAULT, audio->trace_id, result, s->client != NULL, device_rate);
   if (SUCCEEDED(result) && reset_session(s, audio, identity, stream_rate)) {
+    MS_TRACE(AUDIO_REUSE, audio->trace_id, stream_rate, s->capacity, s->period);
     audio->endpoint_pcm = s->pcm;
     s->pcm = (struct endpoint_pcm){0};
   } else if (SUCCEEDED(result)) {
+    MS_TRACE(AUDIO_NEGOTIATE, audio->trace_id, stream_rate, audio->channels, audio->mask);
     close_session(s);
     s->event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!s->event) result = E_FAIL;
@@ -1256,6 +1315,7 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
   if (SUCCEEDED(result)) {
     REFERENCE_TIME latency = 0;
     if (FAILED(IAudioClient_GetStreamLatency(s->client, &latency)) || latency < 0) latency = 0;
+    MS_TRACE(AUDIO_ENDPOINT_READY, audio->trace_id, s->capacity, s->period, latency);
     InterlockedExchange64(&audio->stream_latency_100ns, latency);
     InterlockedExchange(&audio->min_period_frames, (LONG)s->period);
     InterlockedExchange(&audio->stream_rate, (LONG)stream_rate);
@@ -1266,6 +1326,7 @@ static HRESULT open_and_serve_endpoint(struct audio_output* audio, render_servic
     ULONGLONG started = GetTickCount64();
     result = serve(audio, s->client, s->render, s->clock, s->event, s->capacity);
     *stable = GetTickCount64() - started >= 1000;
+    MS_TRACE(AUDIO_SERVICE_END, audio->trace_id, result, *stable, 0);
     // Stop extrapolating immediately. Releasing a failed client can block
     // while Windows tears down the old graph.
     if (FAILED(result) && active(audio)) rebind(audio);
@@ -1302,9 +1363,12 @@ static unsigned run_endpoint(struct audio_output* audio, render_service serve, r
   unsigned attempts = 0;
   while (active(audio)) {
     bool stable = false;
+    MS_TRACE(AUDIO_CONNECT, audio->trace_id, attempts, audio->requested_rate, audio->speed != NULL);
     HRESULT result = open_and_serve_endpoint(audio, serve, rebind, &stable);
+    MS_TRACE(AUDIO_DISCONNECT, audio->trace_id, attempts, result, stable);
     if (SUCCEEDED(result) || !active(audio)) break;
     DWORD delay = endpoint_retry_ms(result, stable, &attempts);
+    MS_TRACE(AUDIO_RETRY, audio->trace_id, delay, attempts, 0);
     if (delay == INFINITE) {
       fail(audio, attempts ? "Windows could not reopen the audio endpoint." :
                            "Windows Core Audio could not render this stream.");
@@ -1321,6 +1385,7 @@ static void rebind_forward(struct audio_output* audio) {
 
 static unsigned __stdcall render_audio(void* context) {
   struct audio_output* audio = context;
+  MS_TRACE(AUDIO_RENDERER, audio->trace_id, audio->track_id, 0, 0);
   HANDLE wake[] = {audio->stop, audio->control};
   for (;;) {
     bool ended = load(&audio->source_done) != 0;
@@ -1330,6 +1395,7 @@ static unsigned __stdcall render_audio(void* context) {
     bool empty_seek = stop_frame(audio) == 0;
     ReleaseSRWLockShared(&audio->schedule);
     if (empty_seek) publish(audio, 0, 0, 0, AUDIO_DRAINED);
+    MS_TRACE(AUDIO_PREFILL, audio->trace_id, empty_seek, ended, 0);
     if (ended ||
         WaitForMultipleObjects(2, wake, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return 0;
   }
@@ -1374,6 +1440,7 @@ static unsigned __stdcall forward_worker(void* context) {
     ReleaseSRWLockExclusive(&q->lock);
     if (audio) {
       if (active(audio)) render_audio(audio);
+      MS_TRACE(AUDIO_RENDERED, audio->trace_id, retire, 0, 0);
       SetEvent(audio->renderer);
     }
     if (retire) break;
@@ -1407,6 +1474,7 @@ static bool queue_forward(struct audio_output* audio) {
   audio->renderer = CreateEventW(NULL, TRUE, FALSE, NULL);
   if (!audio->renderer) return false;
   AcquireSRWLockExclusive(&q->lock);
+  MS_TRACE(AUDIO_ENQUEUE, audio->trace_id, q->pending ? q->pending->trace_id : 0, 0, 0);
   if (q->pending) SetEvent(q->pending->renderer);
   q->pending = audio;
   SetEvent(q->wake);
@@ -1461,6 +1529,7 @@ static void bind_audio_program(struct audio_output* out, struct video_index* ind
   // An ordinary index has no chapter program but still supersedes any
   // early local plan for the same presentation time.
   out->local_serial = index ? 0 : audio_local_serial(out);
+  MS_TRACE(AUDIO_PLAN, out->trace_id, out->local_serial, out->history != NULL, out->chapters != NULL);
 #endif
 #endif
 }
@@ -1489,6 +1558,8 @@ struct audio_output* audio_output_start_program(const wchar_t* path, audio_decod
   audio->decode = decode;
   audio->track_id = id;
   audio->minimum_pts = min_pts_ns;
+  trace_audio_start(audio);
+  MS_TRACE(AUDIO_OPEN, audio->trace_id, min_pts_ns, id, stream_rate);
   bind_audio_program(audio, index);
   if (decode == vp9_play_native_audio) audio->decode_from = vp9_play_native_audio_from;
   MOONSHOT_STAGE(21, min_pts_ns, id, stream_rate, index != NULL, 0);
@@ -1535,18 +1606,21 @@ unsigned audio_output_stream_rate(struct audio_output* audio) {
 }
 
 void audio_output_video_start(struct audio_output* audio, int64_t timestamp_ns) {
+  MS_TRACE(AUDIO_VIDEO_START, audio->trace_id, timestamp_ns, 0, 0);
   audio->video_pts = timestamp_ns;
   InterlockedExchange(&audio->video_known, 1);
   SetEvent(audio->video);
 }
 
 void audio_output_video_done(struct audio_output* audio) {
+  MS_TRACE(AUDIO_VIDEO_DONE, audio->trace_id, 0, 0, 0);
   SetEvent(audio->video);
   SetEvent(audio->timing);
 }
 
 void audio_output_video_timing(struct audio_output* audio, int64_t first_pts_ns, int64_t end_pts_ns) {
   if (WaitForSingleObject(audio->timing, 0) == WAIT_OBJECT_0) return;
+  MS_TRACE(AUDIO_VIDEO_TIMING, audio->trace_id, first_pts_ns, end_pts_ns, 0);
   if (end_pts_ns > first_pts_ns) {
     audio->first_video_pts = first_pts_ns;
     audio->end_video_pts = end_pts_ns;
@@ -1585,6 +1659,7 @@ void audio_output_set_loop(struct audio_output* audio, bool enabled) {
 }
 
 void audio_output_pause(struct audio_output* audio, bool paused) {
+  MS_TRACE(AUDIO_PAUSE, audio->trace_id, paused, 0, 0);
   if (!paused && load(&audio->paused))
     InterlockedExchange64(&audio->resume_floor, (LONG64)load64(&audio->played));
   InterlockedExchange(&audio->paused, paused);
@@ -1695,6 +1770,7 @@ check_status:
 }
 
 void audio_output_stop(struct audio_output* audio) {
+  MS_TRACE(AUDIO_CANCEL, audio->trace_id, 0, 0, 0);
   InterlockedExchange(&audio->stopped, 1);
   if (audio->stop) SetEvent(audio->stop);
 }
@@ -1716,10 +1792,12 @@ bool audio_output_metrics(struct audio_output* audio, struct audio_metrics* metr
 void audio_output_destroy(struct audio_output* audio) {
   audio_output_stop(audio);
   if (audio->producer) {
+    MS_TRACE(AUDIO_JOIN_PRODUCER, audio->trace_id, 0, 0, 0);
     WaitForSingleObject(audio->producer, INFINITE);
     CloseHandle(audio->producer);
   }
   if (audio->renderer) {
+    MS_TRACE(AUDIO_JOIN_RENDERER, audio->trace_id, 0, 0, 0);
     WaitForSingleObject(audio->renderer, INFINITE);
     CloseHandle(audio->renderer);
   }
@@ -1733,6 +1811,7 @@ void audio_output_destroy(struct audio_output* audio) {
   free(audio->pcm_gain);
   release_audio_program(audio);
   free(audio->path);
+  MS_TRACE(AUDIO_DESTROY, audio->trace_id, 0, 0, 0);
   free(audio);
 }
 
@@ -1743,7 +1822,10 @@ static DWORD WINAPI finish_audio(void* context) {
 
 void audio_output_release(struct audio_output* audio) {
   audio_output_stop(audio);
-  if (!QueueUserWorkItem(finish_audio, audio, WT_EXECUTELONGFUNCTION)) audio_output_destroy(audio);
+  if (!QueueUserWorkItem(finish_audio, audio, WT_EXECUTELONGFUNCTION)) {
+    MS_TRACE(AUDIO_SYNC_RELEASE, audio->trace_id, 0, 0, 0);
+    audio_output_destroy(audio);
+  }
 }
 
 #include "audio-preview.inc"

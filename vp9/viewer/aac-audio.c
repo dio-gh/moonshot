@@ -1,4 +1,5 @@
 #include "aac-audio.h"
+#include "moon-trace.h"
 #ifdef WUFFS_VIEWER_TS
 #include "../../classic/transport-sound.h"
 #endif
@@ -638,6 +639,8 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
     skip_end = 0;  // SBR, PS, LTP and coupling require continuous synthesis.
   }
   if (skip_end <= AAC_PCM_SEEK_PREFIX_UNITS * frame) skip_end = 0;
+  MS_TRACE(AUDIO_AAC_RAW, kind, format->rate, format->channels, frame);
+  MS_TRACE(AUDIO_AAC_SEEK, skip_before_ns, skip_end, format->sbr_mode, decoder.token != 0);
   // LATM may update its configuration between units. Preserve the existing
   // two-pass scan there. ADTS uses the bounded lookahead during preroll.
   uint64_t frames = 0, counted = 0;
@@ -702,6 +705,7 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
       decoder.key = s->pos;
     }
     decoder.scan = !first && !near_end && position + frame <= skip_end;
+    MS_TRACE(AUDIO_AAC_PACKET, position, u.size, decoder.scan, near_end);
     status = unit_decode(s, &t, &decoder, &u);
     if (status.repr) {
       if (aac_pcm_unsupported(status)) {
@@ -754,6 +758,7 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   result = aac_pcm_finish(&out, emit, context, detail);
 
 done:
+  MS_TRACE(AUDIO_AAC_END, result, kind, skip_before_ns, 0);
   free(look);
   aac_pcm_output_close(&out);
   aac_pcm_close(&decoder);

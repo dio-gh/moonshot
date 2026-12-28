@@ -2,6 +2,7 @@
 // and seek table, restores each independent frame and checks its CRC.
 // Only complete, validated frames reach the shared presentation path.
 #include "ape-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,7 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
   s->count = D(frames)(d);
   s->block = D(blocks)(d);
   uint64_t duration = D(duration)(d);
+  MS_TRACE(AUDIO_APE_TRACK, s->rate, s->channels, s->count, duration);
   if (!s->rate || duration / s->rate >= (uint64_t)(INT64_MAX / NS)) goto invalid;
   s->entries_size = 4 * (size_t)s->count;
   s->entries = malloc(s->entries_size);
@@ -103,10 +105,12 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
       resume = (uint32_t)((at - AAC_PCM_SEEK_PREROLL_SAMPLES) / s->block);
     }
   }
+  MS_TRACE(AUDIO_APE_SEEK, start_ns, resume, s->block, 0);
   for (uint32_t i = 0; i < s->count;) {
     if (live && !live(context)) return AUDIO_DECODE_STOPPED;
     if (!select_frame(s, i)) goto invalid;
     size_t bytes = (size_t)D(size)(d);
+    MS_TRACE(AUDIO_APE_PACKET, i, bytes, 0, 0);
     if (bytes > s->capacity) {
       uint8_t* larger = realloc(s->data, bytes);
       if (!larger) goto allocation;

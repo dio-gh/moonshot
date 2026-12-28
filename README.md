@@ -86,8 +86,11 @@ line shows the selected tracks and their counts, then remaining and
 elapsed time. Volume controls are disabled when no audio is available.
 
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
-window. Each file opens with its picture at 2/3 of the display, keeping its
-aspect. When a file has Japanese audio and English subtitles, those play by
+window. Each picture fits within two thirds of the display, keeping its
+aspect. When an untouched empty window grows to show its first video, it
+keeps its upper-left corner if there is room.
+
+When a file has Japanese audio and English subtitles, those play by
 default, preferring an honorific English track (language code `enm`) when
 there is one. Within a language, a full English track takes priority over
 forced or signs-and-songs tracks. When there is no preferred English track,
@@ -115,6 +118,12 @@ Moonshot uses the file's default flags, then the first available subtitle.
 | Alt+Enter | Toggle full screen |
 | O | Open a file |
 | Esc or Q | Close |
+
+Moonshot remembers your volume, mute and loop settings. It starts at
+100% volume, unmuted and looping on the first launch. Changing the
+volume also unmutes the player. Use `--no-settings` to ignore the saved
+choices for one launch and leave them unchanged. Each window saves only
+the settings you change.
 
 Audio switching can pause playback briefly. Automatic subtitle selection
 follows the audio track when language information is available. If you
@@ -150,6 +159,28 @@ Command-line options: `--threads 1..64`, `--ahead 2..12`, `--match-refresh`,
 `--gdi` (compatibility renderer), `--uncapped` (benchmark video without pacing
 or audio), `--diagnose`, `--trace FILE`. Run `Moonshot --help` from a console
 for the full list.
+
+### Reporting a playback problem
+
+To collect a diagnostic log, choose a new file in a writable folder.
+For example, from PowerShell in the folder containing Moonshot, run
+
+```powershell
+.\Moonshot.exe --flight-log "$HOME\Moonshot-test.msl"
+```
+
+Open the video, repeat the action that caused the problem and close the
+player. If it hangs, completed blocks of the log are still useful.
+Include the approximate time of the problem and what you did.
+
+Recording is off by default. It writes a compressed file of up to
+256 MiB. Recording a large index can slow down opening a file. If the
+writer falls behind, the player can skip log entries to keep playing.
+
+The log contains timings, playback actions and technical details such
+as packet sizes and timestamps. It omits filenames, subtitle text and
+audio and video content. Media structure can still identify a file.
+Share the log only with someone you trust. Moonshot never uploads it.
 
 The thread setting is a limit. How much work the player can share across
 cores depends on the codec and how the file was encoded. Motion JPEG can

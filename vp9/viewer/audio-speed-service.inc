@@ -122,6 +122,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
 
     bool underrun = running && !ended && !paused && !available && !staged_frames && !padding;
     if (running && (paused || underrun)) {
+      MS_TRACE(AUDIO_HOLD, audio->trace_id, paused, underrun, padding);
       result = IAudioClient_Stop(client);
       if (FAILED(result)) break;
       running = false;
@@ -246,7 +247,9 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
         }
       }
       if (!running && (count || padding) && active(audio) && !load(&audio->paused)) {
+        MS_TRACE(AUDIO_START, audio->trace_id, padding, count, played);
         result = IAudioClient_Start(client);
+        MS_TRACE(AUDIO_START_RESULT, audio->trace_id, result, 0, 0);
         if (FAILED(result)) break;
         running = true;
         InterlockedExchange64(&audio->resume_floor, (LONG64)played);
@@ -258,6 +261,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
     if (submitted > written || (run_finished && !staged_frames)) submitted = written;
     enum audio_state state = ended && !available && played == written ? AUDIO_DRAINED :
                              (device_total ? AUDIO_CLOCK : AUDIO_WAITING);
+    MS_TRACE(AUDIO_SERVICE, audio->trace_id, state, available, padding);
     publish(audio, played, running ? qpc : 0, submitted, state);
 #ifdef MOONSHOT_AUDIO_TEST_LOSS
     if (running && MOONSHOT_AUDIO_TEST_LOSS(audio)) {
@@ -265,7 +269,7 @@ static HRESULT service_speed(struct audio_output* audio, IAudioClient* client,
       break;
     }
 #endif
-    DWORD wait = WaitForMultipleObjects(3, waits, FALSE, running ? 2000 : INFINITE);
+    DWORD wait = wait_for_audio(audio, waits, running);
     if (wait == WAIT_FAILED || wait == WAIT_TIMEOUT) {
       result = wait == WAIT_TIMEOUT ? IAudioClient_GetCurrentPadding(client, &padding) : E_FAIL;
       if (SUCCEEDED(result)) result = E_FAIL;

@@ -204,6 +204,7 @@ static unsigned __stdcall cache_preview(void* context) {
   while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
     int64_t focus;
     struct preview_command c = get_preview_command(p, &focus);
+    MS_TRACE(AUDIO_PREVIEW_FOCUS, out->trace_id, c.generation, focus, c.direction);
     if (!c.direction) continue;
     bool slice = c.action == PREVIEW_SLICE;
     int64_t next = focus + (slice ? 1 : 12) * c.direction;
@@ -234,6 +235,7 @@ static unsigned __stdcall cache_preview(void* context) {
       scan.wrap = true;
       scan.generation = c.generation;
     }
+    MS_TRACE(AUDIO_PREVIEW_FILL, out->trace_id, c.generation, scan.first_page, scan.end_page);
     if (!source) source = open_audio_source(out);
     if (!source || _fseeki64(source, 0, SEEK_SET)) {
       fail(out, "Cannot open or rewind the native audio preview.");
@@ -268,6 +270,7 @@ static unsigned __stdcall cache_preview(void* context) {
     } else {
       result = out->decode(source, preview_collect, scan_needed, &scan, &detail);
     }
+    MS_TRACE(AUDIO_PREVIEW_FILLED, out->trace_id, c.generation, result, scan.next_page);
     if (result == AUDIO_DECODE_COMPLETE && out->channels) {
       if (scan.pending && scan.next_page < scan.end_page &&
           scan.next_page * PREVIEW_PAGE < scan.end_frame) publish_page(&scan);
@@ -371,6 +374,7 @@ static size_t preview_pcm(struct audio_preview* p, const struct preview_command*
 
 static void preview_progress(struct audio_preview* p, uint64_t generation, enum audio_state state,
                              uint64_t played, uint64_t qpc, uint64_t sent) {
+  MS_TRACE(AUDIO_PREVIEW_STATE, p->output.trace_id, generation, state, played);
   AcquireSRWLockExclusive(&p->commands);
   if (p->command.generation == generation) {
     p->clock.state = state;
@@ -573,6 +577,7 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
       preview_progress(p, current.generation, AUDIO_WAITING, 0, start, sent);
     }
     if (count && !running) {
+      MS_TRACE(AUDIO_PREVIEW_START, out->trace_id, current.generation, count, padding);
       if (FAILED(hr = IAudioClient_Start(client))) break;
       running = true;
       InterlockedIncrement(&out->device_starts);
@@ -584,7 +589,7 @@ static HRESULT preview_service(struct audio_output* out, IAudioClient* client, I
       break;
     }
 #endif
-    DWORD wait = WaitForMultipleObjects(3, waits, FALSE, running ? 2000 : INFINITE);
+    DWORD wait = wait_for_audio(out, waits, running);
     if (wait == WAIT_FAILED || wait == WAIT_TIMEOUT) {
       hr = wait == WAIT_TIMEOUT ? IAudioClient_GetCurrentPadding(client, &padding) : E_FAIL;
       if (SUCCEEDED(hr)) hr = E_FAIL;
@@ -660,6 +665,8 @@ struct audio_preview* audio_preview_open_program(const wchar_t* path, audio_deco
   out->path = _wcsdup(path);
   out->decode = decode;
   out->track_id = id;
+  trace_audio_start(out);
+  MS_TRACE(AUDIO_PREVIEW_OPEN, out->trace_id, id, stream_rate, index != NULL);
   bind_audio_program(out, index);
   if (decode == vp9_play_native_audio) out->decode_from = vp9_play_native_audio_from;
   out->requested_rate = stream_rate;
@@ -701,6 +708,8 @@ static void request_preview(struct audio_preview* p, int64_t start, int64_t end,
   p->output.played = p->output.clock_qpc = p->output.submitted = 0;
   p->latest_elapsed = 0;
   ReleaseSRWLockExclusive(&p->commands);
+  MS_TRACE(AUDIO_PREVIEW_REQUEST, p->output.trace_id, c.generation, c.action, c.direction);
+  MS_TRACE(AUDIO_PREVIEW_RANGE, p->output.trace_id, start, end, cursor);
   SetEvent(p->demand);
   SetEvent(p->output.control);
 }

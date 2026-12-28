@@ -2,6 +2,7 @@
 #define MOONSHOT_VIDEO_QUEUE_H
 
 #include "vp9window.h"
+#include "moon-trace.h"
 #include "av1-play.h"
 #include <stdlib.h>
 
@@ -187,6 +188,7 @@ static inline bool video_av1_seek_priming(int64_t pts, int64_t next, unsigned re
 // picture in every slot even when only two pictures can be ready at once.
 static inline void video_shrink_queue(struct bitmap* queue, unsigned slots,
                                       unsigned first, unsigned ready) {
+  MS_TRACE(VIDEO_QUEUE_SHRINK, slots, first, ready, 0);
   struct bitmap saved[AV1_PLAY_QUEUE_SLOTS];
   for (unsigned i = 0; i < ready; ++i) {
     unsigned src = (first + i) % slots;
@@ -207,6 +209,7 @@ static inline void video_trim_slot_budget(struct bitmap* slot, size_t needed_cel
                                           size_t budget) {
   size_t budget_cells = budget / sizeof(*slot->pixels);
   if (slot->capacity > needed_cells && slot->capacity > budget_cells / slots) {
+    MS_TRACE(VIDEO_QUEUE_TRIM, slot->capacity, needed_cells, slots, budget);
     video_dispose(*slot);
     *slot = (struct bitmap){0};
   }

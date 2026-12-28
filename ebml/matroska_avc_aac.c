@@ -192,6 +192,7 @@ static VOID CALLBACK refill_suffix(PTP_CALLBACK_INSTANCE instance, void* context
   (void)work;
   struct refill_pair* p = context;
   p->done = 0;
+  MS_TRACE(MKV_BULK_SUFFIX, p->start, p->need, 0, 0);
   if (!file_seek(p->other, p->start, SEEK_SET)) {
     size_t n = fread(p->dst, 1, p->need, p->other);
     if (!ferror(p->other)) p->done = n;
@@ -236,11 +237,14 @@ static bool refill_both(struct refill_pair* p, int64_t start, FILE* f, uint8_t* 
   p->start = start + prefix;
   p->need = count - prefix;
   p->done = SIZE_MAX;
+  MS_TRACE(MKV_BULK_SUBMIT, start, count, prefix, p->need);
   SubmitThreadpoolWork(p->work);
   *got = fread(dst, 1, prefix, f);
   // If the pool is too busy to start in this interval, cancel the pending
   // suffix. An already running read must finish before the buffer is reused.
+  MS_TRACE(MKV_BULK_WAIT, start, count, prefix, *got);
   WaitForThreadpoolWorkCallbacks(p->work, TRUE);
+  MS_TRACE(MKV_BULK_JOIN, start, count, p->done, *got);
   if (*got != prefix || ferror(f)) return true;
   if (p->done == p->need) {
     if (!file_seek(f, start + count, SEEK_SET)) {
@@ -423,11 +427,13 @@ static bool read_float(struct scan* scanner, const struct ebml_element* e, doubl
 }
 
 static bool seek_input(struct scan* scanner, uint64_t offset) {
+  MS_TRACE(MKV_SEEK, offset, scanner->file_size, scanner->stream.chunk_size, scanner->seekable);
   if (!scanner->seekable || offset > scanner->file_size ||
       offset > INT64_MAX || file_seek(scanner->stream.file, (file_offset_t)offset, SEEK_SET)) {
     return fail("cannot seek to bounded Matroska offset");
   }
   scanner->stream.src.meta = wuffs_base__make_io_buffer_meta(0, 0, offset, false);
+  MS_TRACE(MKV_SEEK_DONE, offset, 0, 0, 0);
   return true;
 }
 
@@ -777,6 +783,7 @@ static bool finish_track(struct scan* scanner) {
   t->private_stored = NULL;
   t->track.type = t->type;
   t->track.enabled = t->enabled;
+  MS_TRACE(MKV_TRACK, t->track.number, t->type, t->track.codec, t->enabled);
   if (!t->has_output_frequency) t->track.output_sampling_frequency = t->track.sampling_frequency;
   if (!t->mapped) t->track.codec = MATROSKA_UNMAPPED;
   if (!scanner->options.map_disabled && !scanner->options.only_track && !scanner->options.survey) {
@@ -938,10 +945,14 @@ static bool time_laces(const struct scan* scanner, const struct track_entry* t,
 static bool emit_packets(struct scan* scanner, struct block_group* group) {
   if (group->observed_video || group->observed_subtitle) {
     struct matroska_observer** slot = group->observed_video ? &scanner->video : &scanner->subtitles;
+    if (*slot && group->count) MS_TRACE(MKV_LOAN, group->packets[0].track,
+        group->packets[0].offset, group->packets[0].size, group->observed_video);
     if (*slot && group->count && !(*slot)->on_packet((*slot)->context, group->packets)) *slot = NULL;
     return true;
   }
   for (size_t i = 0; i < group->count; ++i) {
+    MS_TRACE(MKV_PACKET, group->packets[i].track, group->packets[i].offset,
+             group->packets[i].size, group->packets[i].has_pts ? group->packets[i].pts_ns : INT64_MIN);
     if (!scanner->on_packet(scanner->context, &group->packets[i])) return false;
     if (scanner->options.max_packets && !--scanner->options.max_packets) {
       scanner->stopped = true;
@@ -1126,6 +1137,7 @@ static bool read_block(struct scan* scanner, const struct ebml_element* e,
   } else if (!skip_bytes(scanner, size)) {
     return false;
   }
+  MS_TRACE(MKV_BLOCK, number, e->header_offset, flags, count);
   const uint64_t loaded_offset = offset;
   size_t kept = 0;
   bool audio = is_audio(t->track.codec);
@@ -1362,6 +1374,7 @@ static bool read_cue_point(struct scan* scanner, const struct ebml_element* elem
     }
     cue->cluster_offset += scanner->segment_payload_offset;
     cue->time_ns = time * scanner->scale;
+    MS_TRACE(MKV_CUE, cue->track, cue->time_ns, cue->cluster_offset, scanner->scale);
     if (!scanner->options.on_cue(scanner->context, cue)) return false;
   }
   return true;
@@ -1779,6 +1792,7 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
       case ID_TIMESTAMP:
         // As in FFmpeg, a repeated Timestamp replaces the first.
         if (!read_uint(scanner, e, &scanner->cluster_timestamp)) return false;
+        MS_TRACE(MKV_TIMESTAMP, scanner->cluster_offset, scanner->cluster_timestamp, scanner->scale, 0);
         return true;
       case ID_SIMPLE_BLOCK:
         scanner->group.has_block = false;
@@ -2030,6 +2044,9 @@ bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_option
   scanner->on_packet = on_packet;
   scanner->scale = 1000000;
   scanner->options = *options;
+  MS_TRACE(MKV_SCAN, options->only_track, options->start_cluster_offset,
+           options->chunk_size, options->read_payloads);
+  MS_TRACE(MKV_SCAN_FLAGS, options->metadata_only, options->survey, options->strict, options->sparse_blocks);
   bool ok = ebml_stream_init(&scanner->stream, input, options->chunk_size) &&
             init_file_size(scanner, input);
   if (ok) {
@@ -2108,6 +2125,7 @@ bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_option
     if (scanner->video) scanner->video->complete = true;
     if (scanner->subtitles && !options->start_cluster_offset) scanner->subtitles->complete = true;
   }
+  MS_TRACE(MKV_SCAN_END, ok, scanner->stopped, scanner->damaged, scanner->stream.io_error);
   release_entry(&scanner->current);
   for (size_t i = 0; i < scanner->numbers.count; ++i) {
     matroska_codec_track_free(&scanner->tracks_by_number[i].track);

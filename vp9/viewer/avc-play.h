@@ -27,10 +27,13 @@ enum vp9_video_result avc_play_build_index(FILE* source, struct avc_play_index**
     vp9_play_continue keep_going, void* context, const char** detail);
 // Limit Matroska sample growth while indexing an additional linked source.
 enum vp9_video_result avc_play_build_bounded_index(FILE* source, struct avc_play_index** index,
-    uint32_t matroska_limit, vp9_play_continue keep_going, void* context, const char** detail);
+    uint32_t matroska_limit, vp9_play_continue keep_going, void* context, const char** detail,
+    void (*progress)(void*, uint64_t), void* observer);
 void avc_play_index_retain(struct avc_play_index* index);
 void avc_play_index_release(struct avc_play_index* index);
 bool avc_play_index_timing(const struct avc_play_index* index, struct vp9_video_timing* timing);
+bool avc_play_index_prefers_restart(const struct avc_play_index* index, uint64_t position,
+                                    uint64_t target);
 bool avc_play_index_adjacent_keyframe(const struct avc_play_index* index,
     uint64_t current_frame, bool next, uint64_t* frame);
 bool avc_play_index_frame_at_time(const struct avc_play_index* index,

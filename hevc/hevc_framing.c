@@ -3,7 +3,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Expose the small stack framer. hevc_host.c owns the implementation.
+#define WUFFS_IMPLEMENTATION
+#define WUFFS_CONFIG__MODULES
+#define WUFFS_NONMONOLITHIC
 #include "wuffs-hevc.c"
+
+typedef char hevc_framer_stack_bound[sizeof(wuffs_hevc__framer) <= 512 ? 1 : -1];
+
+static bool frame_init(wuffs_hevc__framer* f) {
+  return !wuffs_hevc__framer__initialize(f, sizeof *f, WUFFS_VERSION, 0).repr;
+}
 
 static bool frame_visit(wuffs_hevc__framer* f, uint8_t* src, size_t length, unsigned width, bool compat,
                         unsigned* sample_prefix, hevc_nal_visit visit, void* context) {
@@ -29,13 +39,9 @@ static bool frame_visit(wuffs_hevc__framer* f, uint8_t* src, size_t length, unsi
 
 static bool frame_units(uint8_t* src, size_t length, unsigned width, bool compat,
                         unsigned* sample_prefix, hevc_nal_visit visit, void* context) {
-  wuffs_hevc__framer* f = wuffs_hevc__framer__alloc();
-  if (!f) {
-    return false;
-  }
-  bool result = frame_visit(f, src, length, width, compat, sample_prefix, visit, context);
-  free(f);
-  return result;
+  wuffs_hevc__framer f;
+  return frame_init(&f) &&
+         frame_visit(&f, src, length, width, compat, sample_prefix, visit, context);
 }
 
 bool hevc_read_hvcc(uint8_t* config, size_t length, bool matroska_compat,
@@ -57,12 +63,11 @@ const char* hevc_probe_nal(const uint8_t* nal, size_t size, unsigned* type, bool
   if (!nal || !type || !first_slice) {
     return "bad HEVC NAL probe";
   }
-  wuffs_hevc__framer* f = wuffs_hevc__framer__alloc();
-  if (!f) {
-    return "HEVC probe allocation failed";
+  wuffs_hevc__framer f;
+  if (!frame_init(&f)) {
+    return "HEVC probe initialization failed";
   }
-  unsigned g = wuffs_hevc__framer__probe(f, wuffs_base__make_slice_u8((uint8_t*)nal, size));
-  free(f);
+  unsigned g = wuffs_hevc__framer__probe(&f, wuffs_base__make_slice_u8((uint8_t*)nal, size));
   if (g > 127) {
     return g == UINT32_MAX ? "invalid HEVC NAL header" : "unsupported HEVC layer";
   }
@@ -76,15 +81,15 @@ bool hevc_read_annex_b_sample(uint8_t* src, size_t length,
   if (!src || !visit || length < 6) {
     return false;
   }
-  wuffs_hevc__framer* f = wuffs_hevc__framer__alloc();
-  if (!f) {
+  wuffs_hevc__framer f;
+  if (!frame_init(&f)) {
     return false;
   }
   bool ok = false;
   for (size_t i = 0; i < length;) {
-    unsigned code = wuffs_hevc__framer__scan(f, wuffs_base__make_slice_u8(src + i, length - i));
-    size_t used = (size_t)wuffs_hevc__framer__consumed(f);
-    size_t bytes = (size_t)wuffs_hevc__framer__size(f);
+    unsigned code = wuffs_hevc__framer__scan(&f, wuffs_base__make_slice_u8(src + i, length - i));
+    size_t used = (size_t)wuffs_hevc__framer__consumed(&f);
+    size_t bytes = (size_t)wuffs_hevc__framer__size(&f);
     if (!code || !used || used > length - i || bytes > used) {
       break;
     }
@@ -102,7 +107,6 @@ bool hevc_read_annex_b_sample(uint8_t* src, size_t length,
       break;
     }
   }
-  free(f);
   return ok;
 }
 
@@ -110,8 +114,8 @@ bool hevc_read_annex_b(FILE* file, size_t max_nal, hevc_nal_visit visit, void* c
   if (!file || !visit || max_nal < 2) {
     return false;
   }
-  wuffs_hevc__framer* f = wuffs_hevc__framer__alloc();
-  if (!f) {
+  wuffs_hevc__framer f;
+  if (!frame_init(&f)) {
     return false;
   }
   uint8_t buffer[65536];
@@ -121,10 +125,10 @@ bool hevc_read_annex_b(FILE* file, size_t max_nal, hevc_nal_visit visit, void* c
   while ((count = fread(buffer, 1, sizeof buffer, file)) != 0) {
     for (size_t i = 0; i < count;) {
       wuffs_base__slice_u8 input = wuffs_base__make_slice_u8(buffer + i, count - i);
-      unsigned result = wuffs_hevc__framer__scan(f, input);
-      size_t used = (size_t)wuffs_hevc__framer__consumed(f);
-      uint64_t zeros = wuffs_hevc__framer__prepend(f);
-      size_t bytes = (size_t)wuffs_hevc__framer__size(f);
+      unsigned result = wuffs_hevc__framer__scan(&f, input);
+      size_t used = (size_t)wuffs_hevc__framer__consumed(&f);
+      uint64_t zeros = wuffs_hevc__framer__prepend(&f);
+      size_t bytes = (size_t)wuffs_hevc__framer__size(&f);
       if (!result || !used || used > count - i || bytes > used ||
           zeros > max_nal - size || bytes > max_nal - size - zeros) {
         goto done;
@@ -159,7 +163,6 @@ bool hevc_read_annex_b(FILE* file, size_t max_nal, hevc_nal_visit visit, void* c
   }
   ok = !ferror(file) && have_start && size >= 2 && visit(context, nal, size);
 done:
-  free(f);
   free(nal);
   return ok;
 }

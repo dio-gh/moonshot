@@ -1,4 +1,5 @@
 #include "mp4-audio.h"
+#include "moon-trace.h"
 #include "../../mp4/mp4_input.h"
 #include "../../mp4/mp4_time.h"
 
@@ -435,7 +436,10 @@ static int plan_next(struct mp4_plan_progress* progress, mp4_cursor* cursor, mp4
     progress->stopped = true;
     return -1;
   }
-  return mp4_cursor_next(cursor, sample);
+  int next = mp4_cursor_next(cursor, sample);
+  if (next > 0 && !((progress->units - 1) & 1023))
+    MS_TRACE(AUDIO_MP4_WALK, progress->units, sample->offset, sample->size, sample->duration);
+  return next;
 }
 
 static bool checked_add(int64_t a, int64_t b, int64_t* sum) {
@@ -1001,6 +1005,7 @@ struct mp4_audio_window {
 // The directory owns no FILE or cursor from the worker that validated it.
 static bool read_audio_span(const mp4_index* index, const struct mp4_audio_window* window, uint64_t offset,
                     uint8_t* buffer, size_t size) {
+  MS_TRACE(AUDIO_MP4_SPAN, offset, size, index != NULL, 0);
   if (index) return mp4_index_read(index, offset, buffer, size);
   return offset <= window->file_size && size <= window->file_size - offset &&
          !_fseeki64(window->file, (int64_t)offset, SEEK_SET) &&
@@ -1161,11 +1166,13 @@ static enum audio_decode_result run_audio(
     ReleaseSRWLockShared(&pool->lock);
   }
   struct mp4_audio_session session = {source, id, pool, cached};
+  MS_TRACE(AUDIO_MP4_OPEN, id, skip_before_ns, emit != NULL, cached != NULL);
   // The dense directory covers the complete, validated presentation.
   // Only reuse it directly for the identical selection on a pinned file.
   // Changing between automatic and explicit selection still goes through
   // the index, even if the cached track has the requested ID.
   if (cached && pool->packets && cached->selection == id && cached->file_size > 0) {
+    MS_TRACE(AUDIO_MP4_CACHE, id, cached->number, cached->file_size, cached->sound.format);
     if (_fseeki64(source, 0, SEEK_END) || _ftelli64(source) != cached->file_size) {
       *detail = "Could not verify the MP4 audio file size.";
       return AUDIO_DECODE_ERROR;
@@ -1184,6 +1191,7 @@ static enum audio_decode_result run_audio(
     goto planned;
   }
   index = mp4_index_open_live(source, &refusal, keep_going, context, &stopped);
+  MS_TRACE(AUDIO_MP4_INDEX, id, index != NULL, stopped, 0);
   if (!index) {
     if (stopped) return AUDIO_DECODE_STOPPED;
     *detail = refusal ? refusal : "Could not read the MP4 audio index.";
@@ -1215,6 +1223,7 @@ static enum audio_decode_result run_audio(
     } else {
       struct mp4_plan_progress progress = {.keep_going = keep_going, .context = context,
           .directory = (pool && !cached) || (emit && skip_before_ns != INT64_MIN)};
+      MS_TRACE(AUDIO_MP4_PLAN, number, edited, track.info.fragmented, progress.directory);
       if (!(edited ? plan_edited(index, number, &track, &layout, &progress, detail)
                    : plan_track(index, number, &track, config, &layout, &progress, detail))) {
         free(progress.packets);
@@ -1254,6 +1263,7 @@ static enum audio_decode_result run_audio(
     goto done;
   }
 planned:
+  MS_TRACE(AUDIO_MP4_LAYOUT, number, track.rate, layout.frames, packets != NULL);
   if (!layout.frames) {
     result = AUDIO_DECODE_NO_TRACK;
     goto done;
@@ -1323,6 +1333,7 @@ planned:
   const uint64_t token = decoder.token;
   uint64_t resume = packets && !keep_prefix && skip_end != INT64_MIN
                         ? fixed_frame_resume(&track, &layout, skip_end) : 0;
+  MS_TRACE(AUDIO_MP4_SEEK, skip_end, resume, scan, keep_prefix);
   uint64_t overlap_end = 0;
   bool unknown_noise = false;
   bool skipped = false;
@@ -1351,6 +1362,7 @@ planned:
       // Never publish speculative noise states to another seek.
       decoder.token = unknown_noise ? 0 : token;
       overlap_end = to;
+      MS_TRACE(AUDIO_MP4_LC_JUMP, i, to, presented, unknown_noise);
     }
     // Keep the actual first presentation and its format checks. A saved
     // decoder includes the dither generator and overlap after the last
@@ -1359,6 +1371,7 @@ planned:
       struct audio_seek_point point = {.offset = i, .ready_ns = skip_end};
       if (audio_seek_resume(ac3_history, &point, ac3.decoder)) {
         ac3_resume = point.index;
+        MS_TRACE(AUDIO_MP4_AC3_JUMP, ac3_resume, point.position, point.ready_ns, packets != NULL);
         if (packets) i = ac3_resume;
         presented = point.position;
         resampled.active = false;
@@ -1368,6 +1381,7 @@ planned:
     // TrueHD's skip threshold already includes the full major-sync
     // preroll. Restore the exact sample grid at its first warm-up unit.
     if (track.truehd && packets && i == layout.lead + 1 && resume > i) {
+      MS_TRACE(AUDIO_MP4_TRUEHD_JUMP, i, resume, skip_end, 0);
       i = resume;
       presented = (i - layout.lead) * frame_samples - layout.lead_skip;
       resampled.active = false;
@@ -1379,6 +1393,7 @@ planned:
       *detail = "Malformed MP4 audio sample table.";
       goto done;
     }
+    MS_TRACE(AUDIO_MP4_PACKET, i, sample.offset, sample.size, sample.duration);
     if ((i < layout.first && !aac) || i < ac3_resume) continue;
     // The unit's presented samples, and their position in the presentation.
     bool last = i == layout.last;
@@ -1456,6 +1471,7 @@ planned:
         enum lc_check step = lc_guard_step(&guard, &decoder, token, index, &track, config,
                                             packets, &layout, i, &window, packet,
                                             keep_going, context);
+        MS_TRACE(AUDIO_MP4_LC_GUARD, i, step, guard.next, guard.history);
         if (step == LC_STOPPED) {
           result = AUDIO_DECODE_STOPPED;
           goto done;
@@ -1702,6 +1718,7 @@ planned:
   result = AUDIO_DECODE_COMPLETE;
 
 done:
+  MS_TRACE(AUDIO_MP4_END, id, number, result, edited);
   lc_guard_close(&guard);
   free(own_packets);
   free(packet);

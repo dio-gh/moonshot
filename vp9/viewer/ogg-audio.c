@@ -1,4 +1,5 @@
 #include "ogg-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -171,6 +172,7 @@ static bool read_page(struct stream* s, uint64_t at, struct page* p) {
   p->segments = wuffs_ogg__decoder__segment_count(s->ogg);
   p->header = wuffs_ogg__decoder__header_size(s->ogg);
   p->size = wuffs_ogg__decoder__page_size(s->ogg);
+  MS_TRACE(AUDIO_OGG_PAGE, p->offset, p->size, p->granule, p->sequence);
   for (uint32_t i = 0; i < p->segments; ++i) {
     p->lacing[i] = (uint8_t)wuffs_ogg__decoder__lacing(s->ogg, i);
   }
@@ -750,6 +752,7 @@ static enum audio_decode_result resync(struct run* run, const struct packet* p) 
 
 // Decode a packet, or resynchronize after lost pages.
 static enum audio_decode_result next_step(struct run* run, const struct packet* p) {
+  MS_TRACE(AUDIO_OGG_PACKET, p->length, p->page_granule, p->final, p->after_loss);
   if (p->after_loss) return resync(run, p);
   return decode_packet(run, p->data, p->length, p->final, p->page_granule);
 }
@@ -905,6 +908,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   }
   struct page last;
   bool single = last_page(&run->s, &last) && last.serial == run->link.serial;
+  MS_TRACE(AUDIO_OGG_SEEK, start_ns, run->target, run->rate, single);
   for (bool first_link = true;; first_link = false) {
     if (first_link) {
       // The first timed batch sets the origin; a seek in a single stream
@@ -936,6 +940,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
       struct page jump;
       if (run->target && single && run->position > 0 && limit > (uint64_t)run->position &&
           jump_page(run, &run->c.page, &last, limit, &jump) && jump.granule > (uint64_t)run->position) {
+        MS_TRACE(AUDIO_OGG_JUMP, run->target, jump.offset, jump.size, jump.granule);
         cursor_start(&run->c, run->link.serial, jump.offset + jump.size);
         run->out.active = false;
       } else {

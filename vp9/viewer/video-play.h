@@ -64,6 +64,9 @@ void video_index_release(struct video_index* index);
 bool video_index_timing(const struct video_index* index, struct vp9_video_timing* timing);
 bool video_index_frame_interval(const struct video_index* index, uint64_t frame,
     int64_t* pts, int64_t* end);
+// A cost hint for a forward seek within the current GOP. Never authorizes a restart.
+bool video_index_prefers_restart(const struct video_index* index, uint64_t position,
+                                 uint64_t target);
 // Find an actual shown keyframe strictly on the requested side of current_frame.
 bool video_index_adjacent_keyframe(const struct video_index* index,
     uint64_t current_frame, bool next, uint64_t* frame);
@@ -89,12 +92,12 @@ bool video_seek_interleave(FILE* source, struct video_seek_table* table,
                            vp9_play_continue live, void* context);
 void video_seek_progress(void* table, uint64_t through);
 #ifdef WUFFS_VIEWER_CLASSIC
-// Use the classic MKV index pass as the sequential reader. Finish the
+// Use the classic or HEVC MKV index pass as the sequential reader. Finish the
 // directory on the original handle even when the alternate open fails.
-bool video_seek_classic_interleave(FILE* source, struct video_seek_table* table,
-                                   vp9_play_continue live, void* context);
-struct video_index* video_seek_classic_index(FILE* alternate, struct video_seek_table* table,
-                                            vp9_play_continue live, void* context);
+bool video_seek_index_interleave(FILE* source, struct video_seek_table* table,
+                                  vp9_play_continue live, void* context);
+struct video_index* video_seek_interleaved_index(FILE* alternate, struct video_seek_table* table,
+                                                 vp9_play_continue live, void* context);
 #endif
 // Snapshot of the last sequential scan position and total source size.
 // This says nothing about how many previews have been decoded.
@@ -122,6 +125,8 @@ bool video_seek_late_chapters(FILE* file, struct video_seek_table* table,
 struct video_seek_table* video_seek_prepare(FILE* source, vp9_play_continue live, void* context);
 void video_seek_retain(struct video_seek_table* table);
 void video_seek_release(struct video_seek_table* table);
+// Called when the foreground decoder is cancelled, superseded or closed.
+void video_seek_resume_index(struct video_seek_table* table);
 // The first picture's time, and the end time (INT64_MIN when unknown).
 void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, int64_t* end_pts);
 // Before the index, the Cues are the keyframe table: the time of the nearest
@@ -211,6 +216,7 @@ static inline bool video_seek_finish(FILE* source, struct video_seek_table* tabl
 }
 static inline void video_seek_retain(struct video_seek_table* table) { (void)table; }
 static inline void video_seek_release(struct video_seek_table* table) { (void)table; }
+static inline void video_seek_resume_index(struct video_seek_table* table) { (void)table; }
 static inline bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts,
                                            bool next, int64_t* time_ns) {
   (void)table, (void)pts, (void)next, (void)time_ns;

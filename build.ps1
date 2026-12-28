@@ -128,7 +128,7 @@ try {
 $vp9 = Join-Path $PSScriptRoot 'vp9'
 $viewer = Join-Path $vp9 'viewer'
 $av1 = Join-Path $PSScriptRoot 'av1'
-$defines = @('WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'OPUS_WEBM_SHARED_WUFFS', 'WUFFS_VIEWER_AV1',
+$defines = @('MOONSHOT_TRACE', 'WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'OPUS_WEBM_SHARED_WUFFS', 'WUFFS_VIEWER_AV1',
     'WUFFS_VIEWER_MP4_AUDIO', 'WUFFS_VIEWER_MKV_AUDIO', 'WUFFS_VIEWER_FLAC_AUDIO', 'WUFFS_VIEWER_MP3_AUDIO',
     'WUFFS_VIEWER_AAC_AUDIO', 'WUFFS_VIEWER_OGG_AUDIO', 'WUFFS_VIEWER_MP4_VIDEO', 'WUFFS_VIEWER_AVC',
     'H264_HOST_SHARED_WUFFS', 'WUFFS_VIEWER_SUBTITLES', 'VIDEO_CONTENT_ENCODINGS', 'OPUS_WEBM_CONTENT_ENCODINGS', 'WUFFS_VIEWER_CLASSIC',
@@ -167,7 +167,7 @@ foreach ($source in $cSources) {
 foreach ($source in @('vp9render', 'vp9desktop', 'subtitle-render')) {
     $object = Join-Path $out "viewer-$source.obj"
     Invoke-Checked "Compiling $source.cpp" {
-        clang++ -std=c++17 -O2 -Wall -Wextra -DWUFFS_VIEWER_AV1 -c (Join-Path $viewer "$source.cpp") -o $object }
+        clang++ -std=c++17 -O2 -Wall -Wextra -DWUFFS_VIEWER_AV1 -DMOONSHOT_TRACE -c (Join-Path $viewer "$source.cpp") -o $object }
     $objects += $object
 }
 $resources = Join-Path $out 'viewer-vp9viewer.res'

@@ -1,4 +1,5 @@
 #include "avi-audio.h"
+#include "moon-trace.h"
 #include "mp3-audio.h"
 #include "../../classic/container.h"
 #ifdef WUFFS_VIEWER_TS
@@ -152,6 +153,7 @@ static size_t read_bytes(struct input* in, uint8_t* dst, size_t count) {
     uint32_t size = span ? span->size : in->track->packets[in->packet].size;
     if (size) {
       if (!in->offset) {
+        MS_TRACE(AUDIO_RIFF_PACKET, in->packet, span ? span->offset : in->track->packets[in->packet].offset, size, span != NULL);
         bool ok = span ? span->offset <= INT64_MAX &&
                          !_fseeki64(in->file, (int64_t)span->offset, SEEK_SET)
                        : avi_seek_packet(in->file, in->index, in->stream, in->packet);
@@ -252,6 +254,7 @@ static void seek_packet(struct state* s, uint64_t target, struct audio_seek_hist
     return;
   }
   if (s->mp3) wuffs_mp3__decoder__flush(s->mp3);
+  MS_TRACE(AUDIO_AVI_JUMP, target, position, packet, skip);
   s->in.packet = packet;
   s->in.offset = skip;
   s->position = position;
@@ -343,6 +346,8 @@ static enum audio_decode_result run(struct state* s, int64_t start_ns, audio_emi
   struct audio_seek_history* history = !s->in.stream_data && s->mp3
       ? audio_seek_history_open(s->in.file, AUDIO_POINT_AVI_MPEG, s->in.stream, 0) : NULL;
   bool started = false, skipped = false;
+  MS_TRACE(AUDIO_RIFF_TRACK, t->wave_tag, t->channels, rate, t->count);
+  MS_TRACE(AUDIO_RIFF_SEEK, start_ns, origin, target, warm);
   for (;;) {
     if (s->in.live && !s->in.live(s->in.ctx)) return AUDIO_DECODE_STOPPED;
     size_t n = next_audio(s, emit && (!started || s->position >= warm), detail);
@@ -424,6 +429,7 @@ static enum audio_decode_result packet_aac(FILE* file, const struct sound_stream
   bool skipped = false;
   for (size_t i = 0; i < stream->count; ++i) {
     const struct sound_span* span = &stream->spans[i];
+    MS_TRACE(AUDIO_AAC_SPAN, i, span->offset, span->size, span->pts_ns);
     if (live && !live(context)) {
       ret = AUDIO_DECODE_STOPPED;
       goto done;
@@ -547,6 +553,7 @@ enum audio_decode_result fragmented_audio(FILE* file, sound_select_fn* select, u
   avi_track t = {.channels = stream.channels, .wave_tag = stream.wave_tag,
                  .bits = stream.bits, .block_align = stream.block_align,
                  .sample_rate = stream.sample_rate, .scale = 1, .rate = 1, .count = stream.count};
+  MS_TRACE(AUDIO_FRAGMENT_TRACK, t.wave_tag, t.channels, t.sample_rate, t.count);
 #ifdef WUFFS_VIEWER_TS
   if (reader.cursor && t.wave_tag == 0x1600) {
     result = aac_audio_transport(&reader, start, emit, live, context, first, end, detail);
@@ -597,6 +604,7 @@ enum audio_decode_result fragmented_audio(FILE* file, sound_select_fn* select, u
 #ifdef WUFFS_VIEWER_TS
   if (reader.cursor) classic_transport_end(reader.cursor);
 #endif
+  MS_TRACE(AUDIO_FRAGMENT_END, id, result, start, 0);
   return result;
 }
 
@@ -611,6 +619,7 @@ static enum audio_decode_result with_track(FILE* file, uint64_t id, int64_t star
     return AUDIO_DECODE_ERROR;
   }
   size_t stream = select_audio(index, id);
+  MS_TRACE(AUDIO_AVI_INDEX, id, stream, start, emit != NULL);
   enum audio_decode_result ret = AUDIO_DECODE_NO_TRACK;
   if (stream != SIZE_MAX) {
     struct state* s = calloc(1, sizeof *s);
@@ -627,6 +636,7 @@ static enum audio_decode_result with_track(FILE* file, uint64_t id, int64_t star
     }
   }
   avi_close(index);
+  MS_TRACE(AUDIO_AVI_END, id, stream, ret, 0);
   return ret;
 }
 

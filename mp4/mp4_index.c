@@ -15,6 +15,7 @@
 #include "wuffs-mp4.c"
 
 #include "mp4_index.h"
+#include "../vp9/viewer/moon-trace.h"
 #include "mp4_time.h"
 #include "../avc/avc_nal.h"
 
@@ -1229,6 +1230,7 @@ load_metadata(movie* m, FILE* f) {
     uint8_t bytes[32];
     uint64_t remaining = m->file_size - offset;
     size_t count = remaining < sizeof(bytes) ? (size_t)remaining : sizeof(bytes);
+    MS_TRACE(ISO_BOX_READ, offset, count, m->file_size, 0);
     if (file_seek(f, (int64_t)offset, SEEK_SET) ||
         fread(bytes, 1, count, f) != count) {
       return false;
@@ -1279,6 +1281,7 @@ load_metadata(movie* m, FILE* f) {
     }
     file_span payload = {wuffs_mp4__decoder__payload_offset(&m->decoder),
                          wuffs_mp4__decoder__box_end(&m->decoder)};
+    MS_TRACE(ISO_BOX, wuffs_mp4__decoder__box_type(&m->decoder), offset, payload.start, payload.end);
     switch (wuffs_mp4__decoder__box_type(&m->decoder)) {
       case TAG('m','o','o','v'):
         if (moov.start) {
@@ -1325,6 +1328,7 @@ load_metadata(movie* m, FILE* f) {
   m->metadata_size = (size_t)size;
   m->metadata_start = moov.start;
   m->data = (uint8_t*)malloc(m->metadata_size);
+  MS_TRACE(ISO_MOVIE, m->metadata_start, m->metadata_size, m->num_mdats, m->num_moofs);
   return m->data && read_data(m, m->data, m->metadata_size);
 }
 
@@ -1801,6 +1805,8 @@ parse_tracks(movie* m) {
         return false;
       }
     }
+    MS_TRACE(ISO_TRACK, t->id, t->handler, t->codec, t->scale);
+    MS_TRACE(ISO_EDIT, t->id, t->edit_start, t->edit_delay, t->edit_duration);
     m->num_tracks++;
     latest = t;
   }
@@ -2084,6 +2090,7 @@ mp4_index_open_live(FILE* f, const char** refusal, bool (*live)(void*), void* co
   if (!f || file_seek(f, 0, SEEK_END) || (size = file_tell(f)) <= 0) {
     return NULL;
   }
+  MS_TRACE(ISO_BEGIN, size, live != NULL, 0, 0);
   movie* m = calloc(1, sizeof(*m));
   if (!m) {
     return NULL;
@@ -2102,9 +2109,11 @@ mp4_index_open_live(FILE* f, const char** refusal, bool (*live)(void*), void* co
     if (refusal && !progress.stopped) {
       *refusal = m->refusal;
     }
+    MS_TRACE(ISO_FAILED, progress.stopped, m->num_tracks, m->num_mdats, m->num_moofs);
     mp4_index_free(m);
     return NULL;
   }
+  MS_TRACE(ISO_READY, m->num_tracks, m->timescale, m->num_runs, m->cut);
   m->opening = NULL;
   // The fragments' payloads are kept in run_bytes.
   free(m->moofs);
@@ -2757,8 +2766,11 @@ mp4_index_read(const mp4_index* index, uint64_t offset, void* dst, size_t size) 
   if (!size) {
     return true;
   }
-  return dst && !file_seek(index->file, (int64_t)offset, SEEK_SET) &&
-         read_data(index, dst, size);
+  MS_TRACE(ISO_READ, offset, size, index->opening != NULL, 0);
+  bool ok = dst && !file_seek(index->file, (int64_t)offset, SEEK_SET) &&
+            read_data(index, dst, size);
+  MS_TRACE(ISO_READ_DONE, offset, size, ok, 0);
+  return ok;
 }
 
 // ---- Optional chapter metadata, read once by the track survey.

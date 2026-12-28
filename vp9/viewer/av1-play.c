@@ -1,6 +1,7 @@
 // Connect the ordered AV1 host to the viewer's borrowed-picture callback.
 // The VP9 decoder has its own reference state, index and reverse cache.
 #include "av1-play.h"
+#include "moon-trace.h"
 #include "video-orient.h"
 #ifdef WUFFS_AV1_EXTRACT
 // The standalone AV1-only extractor uses the original callback names.
@@ -187,6 +188,8 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
   uint32_t w = wuffs_av1__frame_prefix__width(r);
   uint32_t h = wuffs_av1__frame_prefix__height(r);
   uint32_t depth = wuffs_av1__frame_prefix__bit_depth(r);
+  MS_TRACE(AV1_HEADER, packet, pts, type, wuffs_av1__frame_prefix__shown(r));
+  MS_TRACE(AV1_FORMAT, w, h, depth, b->scan != NULL);
 #ifdef BRIDGE_LAYOUT
   uint32_t sx = wuffs_av1__frame_prefix__subsampling_x(r);
   uint32_t sy = wuffs_av1__frame_prefix__subsampling_y(r);
@@ -349,6 +352,7 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
     b->error = "AV1 source changed since it was indexed.";
     return false;
   }
+  MS_TRACE(AV1_OUTPUT, index, pts, pixels.len, b->first);
   if (index < b->first) return true;
   wuffs_av1__frame_prefix* reader = host->reader;
 #ifdef BRIDGE_LAYOUT
@@ -440,6 +444,7 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
     if (frame.i420 == cell->samples) av1_offered = cell;
   }
 #endif
+  MS_TRACE(AV1_DISPLAY, frame.index, pts, frame.width, frame.height);
   bool displayed = b->display(b->context, &frame);
 #ifdef AV1_PIXEL_LOANS
   av1_offered = NULL;
@@ -468,6 +473,7 @@ static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t pa
             b->track.private_data + 4, n - 4), 0, 0, true)) return false;
     b->configured = true;
   }
+  MS_TRACE(AV1_PACKET, packet, pts, size, b->dropping);
   if (b->dropping) {
     if (packet > b->drop_from && packet < b->drop_until) return true;
     if (packet >= b->drop_until) b->dropping = false;
@@ -522,9 +528,11 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
   if (b->display == capture_picture) av1_loans_enabled = false;
 #endif
   uint32_t start = b->seek ? b->seek->points[b->first].anchor : 0;
+  MS_TRACE(AV1_BEGIN, b->first, threads, start, b->scan != NULL);
   enum vp9_video_result result = VP9_VIDEO_ERROR;
   if (start) {
     const anchor* a = &b->seek->anchors[start - 1];
+    MS_TRACE(AV1_RESTART, a->display, a->packet, a->location.offset, a->recovery);
     b->next = a->display;
     b->track = b->seek->track;
     if (a->recovery) {
@@ -536,6 +544,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     result = av1_play_extract_from_located(source, &a->location, a->packet, process_packet,
                                            active_host, &host);
   } else if (b->from_cluster && !b->seek) {
+    MS_TRACE(AV1_CLUSTER, b->start_cluster, b->cue_only, b->first, 0);
     result = (b->cue_only ? viewer_extract_located_in_cluster
                           : viewer_extract_located_from_cluster)(
         source, true, b->start_cluster, process_packet, active_host, &host, &b->track, b->window_budget);
@@ -555,6 +564,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     result = VP9_VIDEO_ERROR;
     *detail = "AV1 source ended before the indexed display count.";
   }
+  MS_TRACE(AV1_END, result, b->next, b->stopped, b->error != NULL);
   av1_tile_pool_destroy(host.tile_pool);
   free(b->oriented);
   b->oriented = NULL;
@@ -783,6 +793,7 @@ enum vp9_video_result av1_play_seek_time(FILE* source, unsigned threads,
   size_t budget = VIEWER_SEEK_PLAN_BYTES;
   for (size_t back = 1; !found && back <= VIEWER_SEEK_WINDOWS; ++back) {
     if (!budget || lo < back || (keep_going && !keep_going(context))) break;
+    MS_TRACE(AV1_WINDOW, time_ns, cues[lo - back].cluster, budget, back);
     bool from_start = !cues[lo - back].cluster;
     if (!window(source, from_start ? 0 : cues[lo - back].cluster, time_ns, &idx, NULL,
                 keep_going, context, &budget, false)) {
@@ -798,6 +809,7 @@ enum vp9_video_result av1_play_seek_time(FILE* source, unsigned threads,
     }
     if (from_start) break;
   }
+  MS_TRACE(AV1_WINDOW_RESULT, time_ns, target, found, proven);
   if (info) {
     uint32_t a = found ? idx.points[target].anchor : 0;
     info->restart_offset = a ? idx.anchors[a - 1].location.offset : 0;

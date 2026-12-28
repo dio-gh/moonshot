@@ -1,4 +1,5 @@
 #include "flac-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -618,6 +619,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     target = sample > AAC_PCM_SEEK_PREROLL_SAMPLES ? sample - AAC_PCM_SEEK_PREROLL_SAMPLES : 0;
   }
   uint64_t pos = s->audio, position = 0;
+  MS_TRACE(AUDIO_FLAC_SEEK, start_ns, target, s->rate, s->channels);
   bool first = true, skipped = false, pending = false;
   struct frame f, held = {0};
   while (pos < s->size) {
@@ -627,6 +629,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
     if (decode_chained(s, pos, &f, !first)) {
       // Skip to the next frame that decodes, as FFmpeg's parser does.
+      MS_TRACE(AUDIO_FLAC_RESYNC, pos, position, first, 0);
       target = 0;
       if (!find_frame(s, pos + 1, s->size, &f, keep_going, context)) {
         if (keep_going && !keep_going(context)) {
@@ -640,6 +643,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
         break;
       }
     }
+    MS_TRACE(AUDIO_FLAC_FRAME, f.offset, f.size, f.samples, position);
     // Native playback closes gaps left by discarded frames. A header's
     // sample number can then disagree with the actual output position.
     // The target also assumes the initial sample rate. After observing
@@ -665,10 +669,12 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
         // another shows a change before it, whose position only decoding
         // on finds.
         s->probe_span = 2 * s->frame_bound > BISECT_SPAN ? 2 * s->frame_bound : BISECT_SPAN;
+        MS_TRACE(AUDIO_FLAC_SEARCH, f.offset, position, target, s->probe_span);
         bool hit = seek_frame(run, f.offset + f.size, position + f.samples, target, &jump);
         if (hit && jump.rate == run->follow.rate && jump.channels == run->follow.channels &&
             seek_boundary(s, f.offset + f.size, &jump, keep_going, context)) {
           // Decode the frame found there again, as the search went on.
+          MS_TRACE(AUDIO_FLAC_JUMP, f.offset, jump.offset, jump.start, target);
           pos = jump.offset;
           position = jump.start;
           continue;

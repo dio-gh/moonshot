@@ -101,7 +101,7 @@ extern unsigned vp9_test_index_delay_ms;
 enum vp9_chapter_mode { CHAPTERS_OFF, CHAPTERS_STRICT, CHAPTERS_AUTO };
 int vp9_show_window(const wchar_t* path, unsigned threads, bool diagnose,
                     const wchar_t* trace_path, bool match_refresh, bool force_gdi, bool uncapped,
-                    unsigned ahead, enum vp9_chapter_mode ordered_chapters);
+                    unsigned ahead, enum vp9_chapter_mode ordered_chapters, bool no_settings);
 void vp9_startup_error(const wchar_t* message);
 
 #endif

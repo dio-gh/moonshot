@@ -3,6 +3,7 @@
 // any, and each display the restart that supplies both of its references.
 #include "play.h"
 #include "../mpeg4/group.h"
+#include "../vp9/viewer/moon-trace.h"
 #include "../vp9/viewer/video-orient.h"
 #ifdef WUFFS_VIEWER_BINK
 #include "../bink/bink.h"
@@ -252,6 +253,7 @@ static bool playing(struct player* p) {
 
 static bool configure(struct player* p, void** inspector) {
   const struct classic_track* t = p->track;
+  MS_TRACE(CLASSIC_CONFIG, t->codec, t->width, t->height, p->threads);
   switch (t->codec) {
     case CLASSIC_VP8: p->codec = &classic_vp8; p->kind = VP9_PLAY_CODEC_VP8; break;
     case CLASSIC_MPEG4: p->codec = &classic_mpeg4; p->kind = VP9_PLAY_CODEC_MPEG4; break;
@@ -328,7 +330,9 @@ static bool decode(struct player* p, const uint8_t* data, size_t size, struct vp
     size = p->prefix;
     p->prefix = 0;
   }
+  MS_TRACE(CLASSIC_DECODE, p->kind, size, p->display != NULL, 0);
   if (p->display) p->error = p->codec->decode(p->decoder, data, size, f);
+  MS_TRACE(CLASSIC_DECODE_END, p->kind, size, p->error != NULL, 0);
   return !p->error;
 }
 
@@ -409,6 +413,7 @@ static bool show(struct player* p, struct vp9_play_frame f, uint64_t ordinal, in
   }
   f.index = ordinal;
   f.timestamp_ns = pts;
+  MS_TRACE(CLASSIC_DISPLAY, ordinal, pts, f.width, f.height);
   return p->display(p->context, &f) || fail(p, "Video playback stopped.");
 }
 
@@ -417,13 +422,16 @@ static VOID CALLBACK jpeg_decode(PTP_CALLBACK_INSTANCE instance, void* context, 
   (void)work;
   struct jpeg_job* j = context;
   j->frame = (struct vp9_play_frame){0};
+  MS_TRACE(JPEG_DECODE, j->ordinal, j->pts, j->size, 0);
   j->error = classic_mjpeg.decode(j->decoder, j->packet.bytes, j->size, &j->frame);
 }
 
 static bool jpeg_retire(struct player* p) {
   struct jpeg_pipeline* q = &p->jpeg;
   struct jpeg_job* j = &q->jobs[q->head];
+  MS_TRACE(JPEG_WAIT, q->head, q->pending, q->slots, 0);
   WaitForThreadpoolWorkCallbacks(j->work, FALSE);
+  MS_TRACE(JPEG_JOIN, q->head, j->ordinal, j->pts, j->error != NULL);
   q->head = (q->head + 1) % q->slots;
   --q->pending;
   if (!j->error && show(p, j->frame, j->ordinal, j->pts)) return true;
@@ -471,6 +479,7 @@ static bool jpeg_play(struct player* p, const uint8_t* data, size_t size,
       j->size = size;
       j->ordinal = ordinal;
       j->pts = pts;
+      MS_TRACE(JPEG_SUBMIT, ordinal, pts, size, q->pending);
       SubmitThreadpoolWork(j->work);
       return ++q->pending < q->slots || jpeg_retire(p);
     }
@@ -877,6 +886,7 @@ static bool process_packet(struct scan* s, const struct classic_sample* sample,
     if (u->offset < end || u->offset >= size || !u->length || u->length > size - u->offset)
       return fail(p, "Invalid video picture span.");
     end = u->offset + u->length;
+    MS_TRACE(CLASSIC_UNIT, u->offset, u->length, u->key, u->b_picture);
     if (u->packed || (p->track->codec == CLASSIC_MPEG4 && i && u->b_picture)) s->packed = true;
   }
   for (unsigned i = 0; i < packet.count; ++i) {
@@ -891,6 +901,7 @@ static bool on_packet(void* opaque, const struct classic_sample* sample) {
   struct scan* s = opaque;
   struct player* p = &s->player;
   if (!playing(p)) return false;
+  MS_TRACE(CLASSIC_PACKET, p->track->codec, sample->offset, sample->size, sample->pts_ns);
   // The MKV reader has already reached this payload. Give the independent
   // directory walker a chance once per input chunk, even for long GOPs.
   if (s->progress && sample->offset > s->watermark &&
@@ -1053,7 +1064,9 @@ enum vp9_video_result classic_seek_time(FILE* file, unsigned threads, uint64_t n
     q.movie.origin = !count;
     struct scan s = {.seek = &q, .player = {.threads = threads, .display = display,
                                              .live = live, .context = context}};
+    MS_TRACE(CLASSIC_SEEK, time_ns, number, cluster, budget);
     enum vp9_video_result result = walk(file, extract, &s, detail);
+    MS_TRACE(CLASSIC_SEEK_END, result, q.sent, time_ns, budget);
     free(q.storage.bytes);
     if (q.sent || !same_file(file, &stamp)) return result;
     if (seek_from_start(&q)) break;
@@ -1113,6 +1126,7 @@ static bool read_packet(struct player* p, FILE* file, const struct unit_position
   if (packet->data && packet->size == u->size && packet->address == u->address) return true;
   if (!reserve(&packet->raw, u->size ? u->size : 1)) return fail(p, "Cannot allocate a video packet.");
   bool ok = false;
+  MS_TRACE(CLASSIC_READ, p->track->indirect, u->address, u->size, u->display);
   if (p->track->indirect) {
 #ifdef WUFFS_VIEWER_REAL
     if (p->extract == classic_real_extract)
@@ -1130,6 +1144,7 @@ static bool read_packet(struct player* p, FILE* file, const struct unit_position
     ok = u->address <= INT64_MAX && !_fseeki64(file, (int64_t)u->address, SEEK_SET) &&
          fread(packet->raw.bytes, 1, u->size, file) == u->size;
   }
+  MS_TRACE(CLASSIC_READ_DONE, ok, u->address, u->size, u->display);
   if (!ok) return fail(p, "Cannot read an indexed video packet.");
   packet->address = u->address;
   packet->size = packet->expanded_size = u->size;
@@ -1176,6 +1191,7 @@ static bool m4_read_ahead(struct player* p, FILE* file, const struct classic_ind
     ++count;
   }
   if (!playing(p)) return false;
+  MS_TRACE(CLASSIC_M4_BATCH, i, count, r->end, anchor != NULL);
   m4_group_run(p->forward, count, r->result, anchor ? packet->data : NULL,
                anchor ? packet->expanded_size : 0, anchor);
   return true;
@@ -1200,6 +1216,7 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
   if (idx->history && !restore_bink(idx->history, p->decoder, (uint32_t)next, &start))
     return fail(p, "Cannot restore the preceding Bink picture.");
 #endif
+  MS_TRACE(CLASSIC_RESTART, next, start, idx->count, forward);
   for (uint32_t i = start; i < idx->count; ++i) {
     if (!playing(p)) return false;
     const struct unit_position* u = &idx->units[i];

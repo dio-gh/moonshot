@@ -29,6 +29,12 @@
 #include "hevc_filters.h"
 #include "hevc_intra.h"
 #include "hevc_inter.h"
+#ifdef MOONSHOT_TRACE
+#include "../vp9/viewer/moon-trace.h"
+#else
+// The standalone decoder is built from just the HEVC package.
+#define MS_TRACE(name, a, b, c, d) ((void)0)
+#endif
 
 #include "hevc_params.inc"
 #include "entropy.inc"
@@ -51,7 +57,7 @@ typedef struct {
   hevc_picture picture;
   uint8_t* storage;
   size_t capacity;
-  bool leased;
+  bool leased, planned;
   unsigned crop_left, crop_top;
 #ifdef _WIN32
   hevc_host* owner;
@@ -59,6 +65,17 @@ typedef struct {
   CONDITION_VARIABLE advanced;
 #endif
 } hv_store;
+
+// Scratch for a bounded, header-only lookahead between access units.
+// The cloned decoder and trial DPB never publish changes to the stream.
+typedef struct {
+  wuffs_hevc__header_decoder header;
+  wuffs_hevc__preroll_graph graph;
+  hevc_frame frame[64];
+  hevc_params params;
+  hevc_dpb dpb;
+  hevc_refs refs;
+} hv_lookahead;
 
 // One CABAC subset in 7.3.8.1. Ranges of tile scan addresses and escaped
 // byte positions both exclude their end. Only the last subset of the segment
@@ -122,6 +139,9 @@ struct hevc_host {
   uint64_t preroll;
   bool metadata_only;
   bool single_picture;
+  hevc_frame* preview;
+  hv_lookahead* ahead;
+  uint64_t plan_first, discard;
   bool unit, picture, skip, hidden, eos, sealed, drained;
   char type;
   const char* error;
@@ -232,7 +252,9 @@ static bool hv_await(const hevc_frame* ref, unsigned row) {
   hevc_host* h = s->owner;
   AcquireSRWLockExclusive(&h->lock);
   while (hv_load(&s->ready) <= (LONG)row && !h->frame_fault && !h->cancel) {
+    MS_TRACE(HEVC_REF_WAIT, ref->tag, row, hv_load(&s->ready), ref->height);
     SleepConditionVariableSRW(&s->advanced, &h->lock, INFINITE, 0);
+    MS_TRACE(HEVC_REF_WAKE, ref->tag, row, hv_load(&s->ready), h->frame_fault != NULL);
   }
   bool result = !h->frame_fault && !h->cancel;
   ReleaseSRWLockExclusive(&h->lock);
@@ -440,6 +462,7 @@ static DWORD WINAPI hv_frame_loop(void* arg) {
     }
     hv_store* s = lane->target;
     ReleaseSRWLockExclusive(&h->lock);
+    MS_TRACE(HEVC_LANE, s->frame.tag, lane - h->lane, s->frame.poc, s->frame.ctu_rows);
     he_filter_stream* process = he_filters_begin(&s->frame, &lane->segment->params);
     const char* err = hv_run_frame(lane, process);
     he_filters_destroy(process);
@@ -447,6 +470,7 @@ static DWORD WINAPI hv_frame_loop(void* arg) {
     s->frame.refs = NULL;
     s->picture.decode_ns = now - lane->started;
     s->picture.submit_ns = now - s->picture.submit_ns;
+    MS_TRACE(HEVC_LANE_END, s->frame.tag, s->picture.decode_ns, s->picture.submit_ns, err != NULL);
     AcquireSRWLockExclusive(&h->lock);
     if (!h->frame_fault && err) {
       h->frame_fault = err;
@@ -472,6 +496,7 @@ static DWORD WINAPI hv_frame_loop(void* arg) {
 // Never wait with the scheduling lock held by a worker that needs it.
 static const char* hv_join(hevc_host* h, bool cancel) {
   AcquireSRWLockExclusive(&h->lock);
+  MS_TRACE(HEVC_JOIN, h->tag, cancel, h->lanes, h->busy);
   if (cancel) {
     h->cancel = true;
     hv_wake_all(h);
@@ -486,6 +511,7 @@ static const char* hv_join(hevc_host* h, bool cancel) {
     hv_drop_segments(h->pending);
     h->pending = NULL;
   }
+  MS_TRACE(HEVC_JOIN_END, h->tag, cancel, h->lanes, err != NULL);
   ReleaseSRWLockExclusive(&h->lock);
   return err;
 }
@@ -493,6 +519,7 @@ static const char* hv_join(hevc_host* h, bool cancel) {
 static const char* hv_submit(hevc_host* h) {
   AcquireSRWLockExclusive(&h->lock);
   while (h->busy >= h->limit && !h->frame_fault) {
+    MS_TRACE(HEVC_SUBMIT_WAIT, h->tag, h->busy, h->limit, h->dpb.queue_size);
     SleepConditionVariableSRW(&h->idle, &h->lock, INFINITE, 0);
   }
   const char* err = h->frame_fault;
@@ -531,6 +558,7 @@ static const char* hv_submit(hevc_host* h) {
   InterlockedExchange(&s->ready, 0);
   h->pending = NULL;
   ++h->busy;
+  MS_TRACE(HEVC_SUBMIT, h->tag, i, h->busy, h->limit);
   WakeConditionVariable(&lane->start);
   ReleaseSRWLockExclusive(&h->lock);
   return NULL;
@@ -657,6 +685,7 @@ static const char* hv_reserve(hevc_host* h, const hevc_params* p) {
     if (h->allocated + needed > budget) {
       return "HEVC frame storage limit";
     }
+    MS_TRACE(HEVC_ALLOC, h->tag, needed, h->allocated, s - h->store);
     s->storage = malloc((size_t)needed);
     if (!s->storage) {
       return "HEVC frame allocation";
@@ -665,6 +694,7 @@ static const char* hv_reserve(hevc_host* h, const hevc_params* p) {
     h->allocated += needed;
   }
   hevc_frame* f = &s->frame;
+  s->planned = false;
   memset(f, 0, sizeof *f);
   f->pts = h->pts;
   f->tag = h->tag;
@@ -679,7 +709,11 @@ static const char* hv_reserve(hevc_host* h, const hevc_params* p) {
   f->ctu_rows = rows;
   uintptr_t align = (0u - (uintptr_t)s->storage) & 63;
   uint8_t* mem = s->storage + align;
-  memset(mem, 0, (size_t)map_bytes);
+  // het_unit writes the complete 4x4 map of each coding unit (including
+  // PCM and skip) before prediction. Neighbour access is restricted to
+  // this CU or earlier ones, filters to the finished coded picture. Leave
+  // that first touch to the decoding workers. Only CTUs need defaults.
+  memset(mem, 0, (size_t)count * sizeof(hevc_ctu));
   f->ctu = (hevc_ctu*)mem;
   f->block = (hevc_block*)(mem + count * sizeof(hevc_ctu));
   mem += map_bytes;
@@ -1056,6 +1090,7 @@ static const char* hv_dispatch(hevc_host* h) {
     h->fault = NULL;
     h->running = h->started_workers;
     ++h->epoch;
+    MS_TRACE(HEVC_BATCH, h->tag, h->job_count, h->running, h->task != NULL);
     WakeAllConditionVariable(&h->work);
     ReleaseSRWLockExclusive(&h->lock);
     hv_work(h, &h->workers[0].tree);
@@ -1063,6 +1098,7 @@ static const char* hv_dispatch(hevc_host* h) {
     while (h->running) {
       SleepConditionVariableSRW(&h->idle, &h->lock, INFINITE, 0);
     }
+    MS_TRACE(HEVC_BATCH_END, h->tag, h->next_job, h->job_count, h->fault != NULL);
     ReleaseSRWLockExclusive(&h->lock);
     return h->fault;
   }
@@ -1207,23 +1243,90 @@ static const char* hv_flush_pending(hevc_host* h) {
 }
 #endif
 
-// An SLNR may still be referenced from a higher temporal sub-layer. Only
-// elide reconstruction at the highest one. H.265 8.3 and C.5 still run,
-// including all slice headers, RPS changes, decoding order and bumping.
-static bool hv_preroll(hevc_host* h, const hevc_params* p) {
-  if (!h->preroll || !p->pic_output_flag || p->nal_type >= 10 || (p->nal_type & 1) ||
-      p->temporal_id + 1 != p->sub_layers || !hv_dimensions(p)) return false;
+// A frame outside this window was already submitted. Only the identity
+// of a frame introduced inside the window contributes a dependency bit.
+static uint64_t hv_plan_bit(const hv_lookahead* a, const hevc_frame* f, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) {
+    if (f == &a->frame[i]) return UINT64_C(1) << i;
+  }
+  return 0;
+}
+
+bool hevc_host_plan_preroll(hevc_host* h, uint64_t tag,
+                           const uint8_t* const* samples, const uint32_t* sizes,
+                           unsigned count, unsigned prefix, bool matroska) {
+  h->discard = 0;
+  if (!samples || !sizes || !prefix || !count || count > 64 || h->unit ||
+      h->error || h->sealed || h->preview || !h->dpb.active) return false;
+  if (!h->ahead) h->ahead = calloc(1, sizeof *h->ahead);
+  hv_lookahead* a = h->ahead;
+  wuffs_hevc__framer parser;
+  if (!a || wuffs_hevc__framer__initialize(&parser, sizeof parser, WUFFS_VERSION, 0).repr ||
+      wuffs_hevc__preroll_graph__initialize(&a->graph, sizeof a->graph, WUFFS_VERSION, 0).repr)
+    return false;
+  memcpy(&a->header, h->header, sizeof a->header);
+  a->dpb = h->dpb;
+  uint64_t roots = 0, candidates = 0;
+  hevc_params* p = &a->params;
+  for (unsigned i = 0; i < count; ++i) {
+    // Exactly one first-slice NAL. Parameter changes, additional slices,
+    // IRAPs, leading pictures and unrecognised layouts use normal decode.
+    if (!samples[i] || !sizes[i] || sizes[i] > HV_MAX_NAL) return false;
+    wuffs_base__slice_u8 input = wuffs_base__make_slice_u8((uint8_t*)samples[i], sizes[i]);
+    if (!wuffs_hevc__framer__start(&parser, input, prefix, matroska) ||
+        wuffs_hevc__framer__next(&parser, input) != 2) return false;
+    uint64_t at = wuffs_hevc__framer__offset(&parser);
+    uint64_t n = wuffs_hevc__framer__size(&parser);
+    if (at > sizes[i] || n > sizes[i] - at ||
+        wuffs_hevc__framer__next(&parser, input) != 1 ||
+        !hevc_params_parse(&a->header, p, samples[i] + at, (size_t)n) ||
+        p->nal_type > 5 || !p->first_slice || p->dependent_slice ||
+        !p->pic_output_flag || !hv_dimensions(p)) return false;
+    // Bumping and marking are independent of output consumption. Discard
+    // only the trial queue. The real decoder still checks every ordinal.
+    a->dpb.queue_size = 0;
+    bool skip = false;
+    if (hevc_dpb_begin(&a->dpb, p, &skip) || skip ||
+        hevc_dpb_refs(&a->dpb, p, &a->refs)) return false;
+    uint64_t refs = 0;
+    for (unsigned l = 0; l < 2; ++l) {
+      for (unsigned j = 0; j < a->refs.count[l]; ++j)
+        refs |= hv_plan_bit(a, a->refs.list[l][j], i);
+    }
+    if (!wuffs_hevc__preroll_graph__record(&a->graph, i, refs)) return false;
+    a->frame[i].poc = a->dpb.poc;
+    if (hevc_dpb_end(&a->dpb, &a->frame[i])) return false;
+    if (p->nal_type == 1 && p->slice_type == 0) candidates |= UINT64_C(1) << i;
+    else if ((p->nal_type & 1) || p->temporal_id + 1 != p->sub_layers)
+      roots |= UINT64_C(1) << i;
+  }
+  // Every still-marked reference is a root, even if its next use is in
+  // another GOP or after the seek target. Include long-term references.
+  for (unsigned j = 0; j < a->dpb.size; ++j) {
+    if (a->dpb.slot[j].reference)
+      roots |= hv_plan_bit(a, a->dpb.slot[j].frame, count);
+  }
+  h->plan_first = tag;
+  h->discard = wuffs_hevc__preroll_graph__discard(&a->graph, count, roots, candidates);
+  MS_TRACE(HEVC_PREROLL_PLAN, tag, count, candidates, h->discard);
+  return h->discard != 0;
+}
+
+// H.265 8.3 and C.5 still run, including all slice headers, RPS changes,
+// decoding order and bumping. No prediction may read these placeholders.
+static bool hv_order_only(hevc_host* h, uint64_t limit) {
   for (unsigned i = 0; i < h->slots; ++i) {
     hv_store* s = &h->store[i];
     if (!hv_available(h, s)) continue;
+    s->planned = false;
     memset(&s->frame, 0, sizeof s->frame);
     s->frame.poc = h->dpb.poc;
     // Both the sample timestamp and its decoded output ordinal must
     // precede the target. An immediate bump proves the latter. With
     // timestamp-only seeking there is no ordinal constraint.
-    if (h->preroll != UINT64_MAX) {
+    if (limit != UINT64_MAX) {
       hevc_dpb trial = h->dpb;
-      if (hevc_dpb_end(&trial, &s->frame) || trial.queue_size > h->preroll ||
+      if (hevc_dpb_end(&trial, &s->frame) || trial.queue_size > limit ||
           !trial.queue_size || trial.queue[(trial.queue_head + trial.queue_size - 1) % 64] !=
                                   &s->frame) return false;
     }
@@ -1238,6 +1341,21 @@ static bool hv_preroll(hevc_host* h, const hevc_params* p) {
   return false;
 }
 
+// An SLNR may still be referenced from a higher temporal sub-layer.
+// Only elide reconstruction at the highest one.
+static bool hv_preroll(hevc_host* h, const hevc_params* p) {
+  uint64_t index = h->tag - h->plan_first;
+  if (h->preroll == UINT64_MAX && index < 64 && ((h->discard >> index) & 1) &&
+      p->nal_type == 1 && p->slice_type == 0 && p->pic_output_flag && hv_dimensions(p) &&
+      hv_order_only(h, UINT64_MAX)) {
+    h->current->planned = true;
+    return true;
+  }
+  return h->preroll && p->pic_output_flag && p->nal_type < 10 && !(p->nal_type & 1) &&
+         p->temporal_id + 1 == p->sub_layers && hv_dimensions(p) &&
+         hv_order_only(h, h->preroll);
+}
+
 static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
   const hevc_params* p = &h->params;
   if (!h->unit || (!!p->first_slice == h->picture) ||
@@ -1246,6 +1364,9 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
   }
   const char* err;
   if (p->first_slice) {
+    MS_TRACE(HEVC_PICTURE, h->tag, p->coded_width, p->coded_height, p->luma_depth);
+    MS_TRACE(HEVC_LAYOUT, p->chroma, p->tiles_enabled, p->wpp, p->num_entry_points);
+    MS_TRACE(HEVC_PREROLL, h->tag, h->preroll, h->single_picture, p->slice_type);
     h->picture = true;
     h->first = *p;
     h->type = p->nal_type >= 16 ? 'K' : "BPI"[p->slice_type];
@@ -1254,14 +1375,24 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
       return err;
     }
     h->hidden = h->skip || !p->pic_output_flag;
-    if (!h->skip) {
+    MS_TRACE(HEVC_ORDER, h->tag, h->dpb.poc, h->dpb.reorder, h->hidden);
+    if (h->preview && !h->skip) {
+      // Only trailing pictures after the restart. An earlier RADL or
+      // a new IRAP could change which picture should be shown first.
+      if (p->nal_type > 5 || !p->pic_output_flag || !hv_dimensions(p) ||
+          !hv_order_only(h, UINT64_MAX)) return "HEVC preview needs ordinary ordering";
+      h->metadata_only = true;
+    } else if (!h->skip) {
       // Even if a stream changes the SPS temporal limit in-place, never
       // let a placeholder reach motion prediction.
       for (unsigned i = 0; i < h->dpb.total; ++i) {
-        if (!((const hv_store*)h->dpb.current[i])->picture.plane[0])
+        const hv_store* s = (const hv_store*)h->dpb.current[i];
+        if (!s->picture.plane[0] && !s->planned)
           return "HEVC invalid temporal reference";
       }
       h->metadata_only = hv_preroll(h, p);
+      if (h->metadata_only)
+        MS_TRACE(HEVC_PREROLL_ELIDE, h->tag, p->nal_type, h->current->planned, h->dpb.poc);
       if (!h->metadata_only && ((err = hv_reserve(h, p)) || (err = hv_grid(h, p)))) {
         return err;
       }
@@ -1284,6 +1415,13 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
     return err;
   }
   if (h->metadata_only) return NULL;
+  // The RPS can include an order-only B picture that neither active
+  // list selects. Check every active list again before using any pixels.
+  for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned j = 0; j < h->refs.count[l]; ++j)
+      if (!((const hv_store*)h->refs.list[l][j])->picture.plane[0])
+        return "HEVC unavailable preroll reference";
+  }
 #ifdef _WIN32
   if (hv_keep(h, nal, size)) {
     return NULL;
@@ -1307,6 +1445,7 @@ static const char* hv_slice(hevc_host* h, const uint8_t* nal, size_t size) {
 }
 
 hevc_host* hevc_host_create(unsigned threads, unsigned extra_outputs) {
+  MS_TRACE(HEVC_CREATE, threads, extra_outputs, sizeof(hevc_host), sizeof(hv_worker));
   if (!threads) {
     threads = 1;
   }
@@ -1351,6 +1490,7 @@ hevc_host* hevc_host_create(unsigned threads, unsigned extra_outputs) {
       return NULL;
     }
   }
+  MS_TRACE(HEVC_CREATED, h->threads, h->slots, sizeof(*h->header), 0);
   return h;
 }
 
@@ -1358,6 +1498,7 @@ void hevc_host_free(hevc_host* h) {
   if (!h) {
     return;
   }
+  MS_TRACE(HEVC_CLOSE, h->tag, h->allocated, h->dpb.queue_size, h->threads);
 #ifdef _WIN32
   hv_join(h, true);
   AcquireSRWLockExclusive(&h->lock);
@@ -1381,13 +1522,16 @@ void hevc_host_free(hevc_host* h) {
     free(h->store[i].storage);
   }
   free(h->header);
+  free(h->ahead);
   free(h->order);
   free(h->wave);
   free(h->workers);
   free(h);
+  MS_TRACE(HEVC_CLOSED, 0, 0, 0, 0);
 }
 
 void hevc_host_reset(hevc_host* h) {
+  MS_TRACE(HEVC_RESET, h->tag, h->allocated, h->dpb.queue_size, h->threads);
 #ifdef _WIN32
   hv_join(h, true);
 #endif
@@ -1396,6 +1540,8 @@ void hevc_host_reset(hevc_host* h) {
     h->store[i].leased = false;
   }
   h->unit = h->picture = h->skip = h->hidden = h->eos = h->sealed = h->drained = false;
+  h->preview = NULL;
+  h->discard = 0;
   h->error = NULL;
   h->current = NULL;
   h->type = 0;
@@ -1428,6 +1574,7 @@ const char* hevc_probe_sps(const uint8_t* nal, size_t size, hevc_sps_info* info)
 }
 
 const char* hevc_host_begin_unit(hevc_host* h, int64_t pts, uint64_t tag) {
+  MS_TRACE(HEVC_UNIT, tag, pts, h->dpb.size, h->dpb.queue_size);
   if (h->error) {
     return h->error;
   }
@@ -1449,10 +1596,23 @@ const char* hevc_host_begin_unit(hevc_host* h, int64_t pts, uint64_t tag) {
 void hevc_host_preroll(hevc_host* h, uint64_t n) { h->preroll = n; }
 void hevc_host_single_picture(hevc_host* h) { h->single_picture = true; }
 
+bool hevc_host_preview_tail(hevc_host* h) {
+  const hevc_dpb* d = &h->dpb;
+  if (!h->single_picture || !h->picture || h->unit || h->error || h->hidden ||
+      h->eos || h->sealed || (h->first.nal_type != 19 && h->first.nal_type != 21) ||
+      !d->active || !d->no_rasl || d->size != 1 || !d->slot[0].output || d->queue_size)
+    return false;
+  h->preview = d->slot[0].frame;
+  MS_TRACE(HEVC_PREVIEW_TAIL, h->tag, h->first.nal_type, d->reorder, d->capacity);
+  return true;
+}
+
 bool hevc_host_preroll_pending(const hevc_host* h) {
   const hevc_dpb* d = &h->dpb;
   for (unsigned i = 0; i < d->size; ++i) {
-    if (d->slot[i].output && !((const hv_store*)d->slot[i].frame)->picture.plane[0]) return true;
+    const hv_store* s = (const hv_store*)d->slot[i].frame;
+    if ((d->slot[i].output && !s->picture.plane[0]) || (d->slot[i].reference && s->planned))
+      return true;
   }
   for (unsigned i = 0; i < d->queue_size; ++i) {
     if (!((const hv_store*)d->queue[(d->queue_head + i) % 64])->picture.plane[0]) return true;
@@ -1466,6 +1626,7 @@ static const char* hv_input(hevc_host* h, const uint8_t* nal, size_t size) {
   }
   wuffs_base__slice_u8 input = wuffs_base__make_slice_u8((uint8_t*)nal, size);
   unsigned g = wuffs_hevc__framer__probe(&h->framer, input);
+  MS_TRACE(HEVC_NAL, h->tag, size, g & 63, g >> 6);
   if (g > 127) {
     return g == UINT32_MAX ? "invalid HEVC NAL" : "unsupported HEVC layer";
   }
@@ -1510,6 +1671,7 @@ const char* hevc_host_nal(hevc_host* h, const uint8_t* nal, size_t size) {
   if (!h->error) {
     h->error = hv_input(h, nal, size);
   }
+  MS_TRACE(HEVC_NAL_END, h->tag, size, h->metadata_only, h->error != NULL);
   return h->error;
 }
 
@@ -1521,6 +1683,7 @@ const char* hevc_host_end_unit(hevc_host* h) {
     return "HEVC invalid end";
   }
   h->unit = false;
+  if (h->preview && !h->picture) return h->error = "HEVC missing preview picture";
   if (h->metadata_only) {
     h->error = hevc_dpb_end(&h->dpb, &h->current->frame);
     h->current = NULL;
@@ -1564,6 +1727,7 @@ const char* hevc_host_end_unit(hevc_host* h) {
   if (h->eos && !h->error) {
     hevc_dpb_eos(&h->dpb);
   }
+  MS_TRACE(HEVC_UNIT_END, h->tag, h->type, h->dpb.queue_size, h->error != NULL);
   return h->error;
 }
 
@@ -1577,7 +1741,17 @@ const char* hevc_host_finish_input(hevc_host* h) {
       return "HEVC drain with open unit";
     }
     h->error = hevc_dpb_drain(&h->dpb);
+    if (!h->error && h->preview) {
+      // Never expose order-only stores, even when several pictures
+      // bumped together. The original, fully decoded IRAP must be first.
+      if (!h->dpb.queue_size || h->dpb.queue[h->dpb.queue_head] != h->preview)
+        return h->error = "HEVC unexpected preview order";
+      h->dpb.queue_size = 1;
+      h->dpb.size = 0;
+      h->single_picture = true;
+    }
     h->sealed = true;
+    MS_TRACE(HEVC_SEAL, h->tag, h->dpb.queue_size, h->dpb.size, h->error != NULL);
   }
   return h->error;
 }
@@ -1606,7 +1780,7 @@ char hevc_host_unit_type(const hevc_host* h) { return h->type; }
 bool hevc_host_output_pending(hevc_host* h) { return h->dpb.queue_size != 0; }
 
 bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
-  if (!pic || h->error || h->unit) {
+  if (!pic || h->error || h->unit || (h->preview && !h->sealed)) {
     return false;
   }
 #ifdef _WIN32
@@ -1616,6 +1790,7 @@ bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
     // Replace a delivered picture with new input first unless under output
     // pressure. Drain always delivers all remaining pictures.
     if (!h->sealed && h->handed_off && h->dpb.queue_size < h->limit) {
+      MS_TRACE(HEVC_DEFER, h->tag, h->dpb.queue_size, h->limit, 1);
       return false;
     }
     hevc_frame* first = h->dpb.queue[h->dpb.queue_head];
@@ -1623,10 +1798,13 @@ bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
     AcquireSRWLockExclusive(&h->lock);
     while (!h->frame_fault && first->wait_row && hv_load(&target->ready) < (LONG)first->height) {
       if (!h->sealed && h->dpb.queue_size < h->limit) {
+        MS_TRACE(HEVC_DEFER, h->tag, h->dpb.queue_size, h->limit, 2);
         ReleaseSRWLockExclusive(&h->lock);
         return false;
       }
+      MS_TRACE(HEVC_OUTPUT_WAIT, first->tag, first->height, hv_load(&target->ready), h->busy);
       SleepConditionVariableSRW(&target->advanced, &h->lock, INFINITE, 0);
+      MS_TRACE(HEVC_OUTPUT_WAKE, first->tag, first->height, hv_load(&target->ready), h->busy);
     }
     h->error = h->frame_fault;
     ReleaseSRWLockExclusive(&h->lock);
@@ -1646,6 +1824,7 @@ bool hevc_host_output(hevc_host* h, hevc_picture* pic) {
   s->leased = true;
   *pic = s->picture;
   pic->tainted = f->tainted;
+  MS_TRACE(HEVC_OUTPUT, pic->tag, pic->pts, pic->poc, pic->plane[0] != NULL);
   // One synchronous preview, input already sealed. No frame worker or
   // later reference can still read this store. For high-depth 4:2:0
   // padded only at the bottom, close the two gaps in place so the viewer

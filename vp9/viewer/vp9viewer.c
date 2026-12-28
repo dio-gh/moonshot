@@ -9,6 +9,8 @@
 #include <wchar.h>
 
 #include "vp9window.h"
+#include "moon-trace.h"
+#include "moon-trace.inc"
 #include "video-play.h"
 #ifdef WUFFS_VIEWER_MKV_AUDIO
 #include "mkv-audio.h"
@@ -160,12 +162,15 @@ bool vp9_bitmap_convert(struct bitmap* bitmap, const struct vp9_play_frame* fram
 #endif
 
 FILE* vp9_open_source(const wchar_t* path) {
+  MS_TRACE(INPUT_OPEN, 0, 0, 0, 0);
 #ifdef _MSC_VER
   FILE* file = NULL;
-  return _wfopen_s(&file, path, L"rb") == 0 ? file : NULL;
+  if (_wfopen_s(&file, path, L"rb")) file = NULL;
 #else
-  return _wfopen(path, L"rb");
+  FILE* file = _wfopen(path, L"rb");
 #endif
+  MS_TRACE(INPUT_OPENED, file != NULL, 0, 0, 0);
+  return file;
 }
 
 struct probe {
@@ -184,6 +189,7 @@ static void print_hash(wuffs_sha256__hasher* hasher) {
 }
 
 static bool probe_frame(void* context, const struct vp9_play_frame* frame) {
+  MS_TRACE(PROBE_FRAME, frame->index, frame->timestamp_ns, frame->width, frame->height);
   struct probe* probe = context;
   probe->failed = true;
 #ifdef VIEWER_HAS_AV1
@@ -475,7 +481,9 @@ static int usage(FILE* output, int status) {
         L"Space pauses. Tap comma or period to step, or hold to play.\n"
         L"G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         L"A cycles audio tracks. S cycles subtitles.\n"
+        L"M toggles mute. --no-settings skips loading and saving mute, volume and loop.\n"
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
+        L"--flight-log FILE records timing and media structure to a new compressed file.\n"
 #ifdef WUFFS_VIEWER_AVC
         L"--strict-seek verifies Matroska Cluster boundaries before jumping.\n"
 #endif
@@ -494,16 +502,18 @@ static int usage(FILE* output, int status) {
 #ifdef WUFFS_VIEWER_AVC
         "[--strict-seek] "
 #endif
-        "[--probe FRAME_COUNT | --count] [INPUT]\n"
+        "[--flight-log FILE] [--no-settings] [--probe FRAME_COUNT | --count] [INPUT]\n"
         "Press O to open a video or audio file, or drop one onto the window.\n"
         "Space pauses or resumes. Tap , or . to step while paused, or hold to play.\n"
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         "A cycles audio tracks. S cycles subtitles.\n"
+        "M toggles mute. --no-settings skips loading and saving mute, volume and loop.\n"
         "I toggles frame information. D opens diagnostics. E exports PNG. Escape or Q closes the window.\n"
         "--probe prints hashes for up to FRAME_COUNT frames without opening a window.\n"
         "--count prints the track's declared visible frame count.\n"
         "--diagnose writes a summary when stderr is redirected.\n"
         "--trace FILE saves frame timing and available DXGI feedback when the viewer closes.\n"
+        "--flight-log FILE streams compressed timing and media structure to a new file.\n"
         "Matroska playback automatically checks for an indexed default ordered edition.\n"
         "--ordered-chapters requires a complete chapter scan and refuses invalid or unavailable links.\n"
         "--no-ordered-chapters plays the original file alone.\n"
@@ -905,6 +915,23 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
   return status || fflush(stdout) != 0;
 }
 
+static int count_video(const wchar_t* path) {
+  FILE* file = vp9_open_source(path);
+  if (!file) {
+    fputs("vp9viewer: opening input failed.\n", stderr);
+    return 1;
+  }
+  uint64_t presentations = 0;
+  const char* message = NULL;
+  enum vp9_video_result result = video_count_video(file, &presentations, NULL, NULL, &message);
+  fclose(file);
+  if (result != VP9_VIDEO_COMPLETE) {
+    fprintf(stderr, "vp9viewer: %s\n", message ? message : "Count failed.");
+    return 1;
+  }
+  return printf("%" PRIu64 "\n", presentations) < 0 || fflush(stdout) != 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
   if (argc > 1 && !wcscmp(argv[1], L"--seek-test")) {
     vp9_bitmap_convert_threads(1);
@@ -919,6 +946,7 @@ int wmain(int argc, wchar_t** argv) {
   unsigned probe = 0;
   bool count = false;
   bool diagnose = false;
+  bool no_settings = false;
   bool match_refresh = false;
   bool force_gdi = false;
   enum vp9_chapter_mode ordered_chapters = CHAPTERS_AUTO;
@@ -927,6 +955,7 @@ int wmain(int argc, wchar_t** argv) {
   bool exact_aac_seek = false;
   bool strict_seek = false;
   const wchar_t* trace_path = NULL;
+  const wchar_t* flight_path = NULL;
   const wchar_t* path = NULL;
   for (int i = 1; i < argc; ++i) {
     if (!wcscmp(argv[i], L"--help")) {
@@ -949,6 +978,8 @@ int wmain(int argc, wchar_t** argv) {
       count = true;
     } else if (!diagnose && !wcscmp(argv[i], L"--diagnose")) {
       diagnose = true;
+    } else if (!no_settings && !wcscmp(argv[i], L"--no-settings")) {
+      no_settings = true;
     } else if (!match_refresh && !wcscmp(argv[i], L"--match-refresh")) {
       match_refresh = true;
 #ifdef WUFFS_VIEWER_AVC
@@ -977,6 +1008,9 @@ int wmain(int argc, wchar_t** argv) {
     } else if (!trace_path && !wcscmp(argv[i], L"--trace") &&
                i + 1 < argc && argv[i + 1][0] != L'-' && argv[i + 1][0]) {
       trace_path = argv[++i];
+    } else if (!flight_path && !wcscmp(argv[i], L"--flight-log") &&
+               i + 1 < argc && argv[i + 1][0] != L'-' && argv[i + 1][0]) {
+      flight_path = argv[++i];
     } else if (!path && argv[i][0] != L'-') {
       path = argv[i];
     } else {
@@ -995,30 +1029,37 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (!threads) threads = 1;
   }
-  if (count) {
-    FILE* file = vp9_open_source(path);
-    if (!file) {
-      fputs("vp9viewer: opening input failed.\n", stderr);
-      return 1;
-    }
-    uint64_t presentations = 0;
-    const char* message = NULL;
-    enum vp9_video_result result = video_count_video(file, &presentations, NULL, NULL, &message);
-    fclose(file);
-    if (result != VP9_VIDEO_COMPLETE) {
-      fprintf(stderr, "vp9viewer: %s\n", message ? message : "Count failed.");
-      return 1;
-    }
-    return printf("%" PRIu64 "\n", presentations) < 0 || fflush(stdout) != 0;
+  if (flight_path && !ms_trace_open(flight_path)) {
+    if (count || probe) fputs("Moonshot could not create the flight log.\n", stderr);
+    else vp9_startup_error(L"Could not create the flight log. Choose a new writable file.");
+    return 1;
   }
+  MS_TRACE(PLAYER_START, threads, ahead, count, probe);
+#if defined(__clang__)
+  MS_TRACE(BUILD_CLANG, 0, 2, 7, __clang_major__);
+#elif defined(_MSC_VER)
+  MS_TRACE(BUILD_MSVC, 0, 2, 7, _MSC_VER);
+#endif
+  MS_TRACE(PLAYER_OPTIONS, strict_seek, exact_aac_seek, force_gdi, match_refresh);
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   // Interactive Matroska playback can restart eligible AAC-LC near the
   // requested time. Keep probes and non-player callers exact by default.
-  mkv_audio_set_local_aac_seek(!probe && !uncapped && !exact_aac_seek);
+  mkv_audio_set_local_aac_seek(!count && !probe && !uncapped && !exact_aac_seek);
 #endif
 #ifdef WUFFS_VIEWER_AVC
   video_seek_set_strict(strict_seek);
 #endif
-  return probe ? run_probe(path, threads, probe) :
-      vp9_show_window(path, threads, diagnose, trace_path, match_refresh, force_gdi, uncapped, ahead, ordered_chapters);
+  int result = count ? count_video(path) : probe ? run_probe(path, threads, probe) :
+      vp9_show_window(path, threads, diagnose, trace_path, match_refresh, force_gdi, uncapped,
+                      ahead, ordered_chapters, no_settings);
+  if (flight_path) {
+    MS_TRACE(PLAYER_EXIT, result, ms_trace_dropped(), 0, 0);
+    ms_trace_close();
+    if (ms_trace_status() != MS_TRACE_COMPLETE || ms_trace_dropped()) {
+      fprintf(stderr, "Moonshot flight log incomplete (status %u, %" PRIu64 " events lost).\n",
+              (unsigned)ms_trace_status(), ms_trace_dropped());
+      if (!result) result = 1;
+    }
+  }
+  return result;
 }

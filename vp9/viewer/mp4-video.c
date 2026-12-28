@@ -2,6 +2,7 @@
 // the MP4 index of its own handle. At resume, walk to the bookmark and
 // survey only the remaining table for the edit end. Neither reads payload.
 #include "mp4-video.h"
+#include "moon-trace.h"
 #include "video-orient.h"
 
 #include <stdlib.h>
@@ -268,7 +269,9 @@ static enum vp9_video_result survey(struct track_source* s, vp9_play_continue ke
   const mp4_track_info* info = &s->info;
   struct sample_survey q = {.source = s, .keep_going = keep_going, .context = context,
                             .last = INT64_MIN, .previous = INT64_MIN};
+  MS_TRACE(VIDEO_ISO_SURVEY, info->id, metadata != NULL, info->edit_start, info->edits_simple);
   int status = mp4_cursor_visit_remaining(s->cursor, survey_sample, &q);
+  MS_TRACE(VIDEO_ISO_SURVEY_END, info->id, status, q.end, q.last);
   if (status < 0) return fail("invalid MP4 video sample table");
   if (status > 0) return VP9_VIDEO_ERROR;
   if (!q.end) return fail("no remaining video sample lies inside the MP4 edit");
@@ -355,6 +358,7 @@ static enum vp9_video_result deliver(struct track_source* s, const mp4_sample* p
     if (!sample_time(s, &sample, &pts)) {
       return fail("selected packet timestamp overflows signed nanoseconds");
     }
+    MS_TRACE(VIDEO_ISO_PACKET, sample.ordinal, sample.offset, sample.size, pts);
     bool more;
     if (located) {
       const struct vp9_packet_location location = {
@@ -396,6 +400,7 @@ enum vp9_video_result mp4_video_extract_from(FILE* source, bool want_av1,
   if (location->is_av1 != want_av1) return VP9_VIDEO_ERROR;
 #endif
   struct track_source s = {0};
+  MS_TRACE(VIDEO_ISO_BOOKMARK, location->track, location->sample, location->offset, packet_number);
   enum vp9_video_result result = open_track(source, want_av1, location, &s);
   mp4_sample sample = {0};
   for (uint64_t skipped = 0; result == VP9_VIDEO_COMPLETE; ++skipped) {
@@ -430,6 +435,7 @@ enum vp9_video_result mp4_video_extract_from(FILE* source, bool want_av1,
     result = fail("video bookmark no longer points to its sample");
   }
   if (result == VP9_VIDEO_COMPLETE) {
+    MS_TRACE(VIDEO_ISO_RESTART, sample.ordinal, sample.offset, sample.size, packet_number);
     result = deliver(&s, &sample, packet_number, packet, located, keep_going, context);
   }
   close_source(&s);

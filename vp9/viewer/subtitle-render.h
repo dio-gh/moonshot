@@ -49,12 +49,17 @@ void sub_renderer_destroy(struct sub_renderer* r);
 // Drop every cached raster and queued job (track switched or freed). Does
 // not wait for the worker.
 void sub_renderer_reset(struct sub_renderer* r);
+// Before the first paint, use the fitted picture size for the same bounded
+// hint. The normal draw still checks the exact track, event and layout.
+void sub_renderer_prepare_opening(struct sub_renderer* r, const struct sub_track* track,
+                                  int64_t t_ns, int width, int height);
 // Optional paint-thread hint at seek acceptance. Hold the track lock as
-// for draw. Queues a small batch using the last painted layout.
+// for draw. Queues a small batch using the last painted layout. selected_ns
+// is the PTS of the currently selected picture, even if it has yet to paint.
 // Never waits for the worker or changes which events the paint displays.
 // False only if the renderer lock was busy. True does not promise a raster.
 bool sub_renderer_prepare_seek(struct sub_renderer* r, const struct sub_track* track,
-                               int64_t t_ns);
+                               int64_t t_ns, int64_t selected_ns);
 void sub_renderer_prepare_draft(struct sub_renderer* r, const struct sub_track* track,
                                 const struct sub_event* event);
 // Draw the events of `track` active at t_ns (start <= t < end) over canvas;

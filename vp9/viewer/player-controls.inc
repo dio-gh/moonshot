@@ -8,6 +8,8 @@ struct control_layout {
 struct control_timeline {
   int64_t first, end, position;
   bool audio_only;
+  bool pending;
+  bool failed;
 };
 
 enum { CONTROL_HEIGHT = 72, CONTROL_SEEK_HEIGHT = 20, CONTROL_BUTTON = 28 };
@@ -175,6 +177,8 @@ static unsigned thumbnail_rail_width(struct playback* play) {
 static struct control_timeline control_timeline(struct playback* play) {
   struct control_timeline t = {.position = play->visible.timestamp_ns};
   EnterCriticalSection(&play->mutex);
+  t.pending = !play->scan_done;
+  t.failed = play->error != NULL;
   if (play->video_timing.count) {
     t.first = play->video_timing.first_pts_ns;
     t.end = play->video_timing.end_pts_ns;
@@ -189,6 +193,9 @@ static struct control_timeline control_timeline(struct playback* play) {
   }
   if (play->pending_step && play->step_index >= PROVISIONAL_BASE) t.position = play->anchor_ns;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+  // The audio scan and the decoder's no-video decision can finish in either order.
+  t.pending |= !play->audio_extent_done ||
+      (play->have_audio_extent && !play->no_video && !play->finished && !play->visible.pixels);
   if (play->no_video && play->have_audio_extent) {
     t.audio_only = true;
     t.first = play->audio_first_ns;
@@ -261,13 +268,34 @@ static void control_toggle_play(struct playback* play) {
   repaint_controls(play);
 }
 
+// A drag changes live gain continuously. Persist only its final change,
+// saving the level before an implicit unmute. Never save a stale snapshot.
+static void control_save_gain(struct playback* play, unsigned previous, bool was_muted) {
+  bool saved = previous == play->volume ||
+               player_setting_save(play->remember_settings, player_volume_key, play->volume);
+  if (was_muted != play->muted && (saved || play->muted) &&
+      !player_setting_save(play->remember_settings, player_mute_key, play->muted))
+    saved = false;
+  if (!saved) notice(play, L"Could not save audio setting");
+}
+
+static void control_end_drag(struct playback* play) {
+  play->controls_seek = false;
+  if (!play->controls_volume) return;
+  play->controls_volume = false;
+  control_save_gain(play, play->drag_volume, play->drag_muted);
+}
+
 static void control_gain(struct playback* play, unsigned volume, bool muted) {
   if (!play->controls_audio || (volume == play->volume && muted == play->muted)) return;
+  unsigned previous = play->volume;
+  bool was_muted = play->muted;
   play->volume = volume;
   play->muted = muted;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   audio_output_set_volume(play->audio, play->preview, muted ? 0 : volume);
 #endif
+  if (!play->controls_volume) control_save_gain(play, previous, was_muted);
   repaint_controls(play);
 }
 
@@ -397,15 +425,45 @@ static void control_time(wchar_t* out, unsigned long long seconds) {
     swprintf(out, 32, L"%02llu:%02llu", seconds / 60, seconds % 60);
 }
 
-static int64_t control_scrub_time(struct control_timeline t, RECT bar, int x) {
+static int64_t control_rail_time(struct control_timeline t, unsigned dx, unsigned length) {
   // A click at either extreme reaches the first or the last sample.
-  int length = bar.right - bar.left - 1;
-  if (length <= 0 || x <= bar.left || t.end <= t.first) return t.first;
-  if (x >= bar.right - 1) return t.end - 1;
+  if (!length || !dx || t.end <= t.first) return t.first;
+  if (dx >= length) return t.end - 1;
   uint64_t span = pts_interval(t.first, t.end);
-  uint64_t dx = x - bar.left;
   uint64_t offset = (span / length) * dx + ((span % length) * dx) / length;
   return (int64_t)((uint64_t)t.first + offset);
+}
+
+static int64_t control_scrub_time(struct control_timeline t, RECT bar, int x) {
+  return control_rail_time(t, x <= bar.left ? 0u : (unsigned)x - (unsigned)bar.left,
+                           (unsigned)max(0, bar.right - bar.left - 1));
+}
+
+// Keep the fraction at button-up. The client can resize before the duration
+// arrives. Resolve against exactly the same timeline as hover and direct clicks.
+static void dispatch_rail_seek(struct playback* play) {
+  struct deferred_seek q = play->deferred;
+  struct control_timeline t = control_timeline(play);
+  if (t.end <= t.first && t.pending && !t.failed) return;
+  play->deferred.kind = SEEK_IDLE;
+  MS_TRACE(SEEK_RAIL_SPAN, q.value, q.rail_last, t.first, t.end);
+  if (t.end > t.first) control_seek(play, t, control_rail_time(t, q.value, q.rail_last));
+  else if (!t.failed && !play->notice) notice(play, L"Seeking is unavailable for this file");
+  if (play->control_state == queued_scrub_status) title_update(play);
+}
+
+static void control_scrub(struct playback* play, RECT bar, int x) {
+  unsigned last = (unsigned)(bar.right - bar.left - 1);
+  unsigned dx = x <= bar.left ? 0u : min(last, (unsigned)x - (unsigned)bar.left);
+  play->deferred = (struct deferred_seek){.kind = SEEK_RAIL, .value = dx, .rail_last = last};
+  dispatch_rail_seek(play);
+  if (play->deferred.kind == SEEK_RAIL) {
+    // A held frame-step would otherwise supersede the click on the next tick.
+    release_step_key(play, false);
+    MS_TRACE(SEEK_RAIL_DEFER, dx, last, play->seek_serial, play->paused);
+    title_update(play);
+    repaint_controls(play);
+  }
 }
 
 struct control_marks {

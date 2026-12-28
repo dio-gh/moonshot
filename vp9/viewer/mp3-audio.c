@@ -1,4 +1,5 @@
 #include "mp3-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -443,6 +444,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
   // Seeking: the packet index of the first frame to present, from a walk of
   // the headers that counts the samples each would present.
   uint64_t target = 0, present_from = 0, warm_from = 0;
+  MS_TRACE(AUDIO_MPEG_RAW, start_ns, s->layer, s->rate, s->audio);
   struct header_point origin = {0}, jump = {0};
   if (start_ns != INT64_MIN && start_ns > 0) {
     struct packet k;
@@ -457,6 +459,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     // distance guarantees at least WARM_FRAMES packets before the target.
     uint64_t limit = target > WARM_FRAMES * MAX_SAMPLES ? target - WARM_FRAMES * MAX_SAMPLES : 0;
     while (target && next_packet(s, pos, &k)) {
+      if (!(index & 1023)) MS_TRACE(AUDIO_MPEG_SCAN, index, pos, presented, target);
       if (keep_going && !keep_going(context)) {
         result = AUDIO_DECODE_STOPPED;
         goto done;
@@ -501,6 +504,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
 
   uint64_t pos = s->audio, position = 0, skip = s->start_skip, pts = 0, index = 0;
   s->short_read = present_from != 0;
+  MS_TRACE(AUDIO_MPEG_SEEK, target, present_from, warm_from, jump.index);
   bool first = true, skipped = false, gap = false;
   struct packet k;
   while (next_packet(s, pos, &k)) {
@@ -510,6 +514,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     }
     pos = packet_end(s, &k);
     uint64_t current = index++;
+    MS_TRACE(AUDIO_MPEG_FRAME, current, k.frame, k.size, k.decodable);
     // The first presented frame carries the track origin. Frames before the
     // seek are skipped without decoding, except the last few, which restore
     // the bit reservoir, IMDCT overlap and synthesis window.
@@ -559,6 +564,7 @@ static enum audio_decode_result run_audio(FILE* source, int64_t start_ns, audio_
     if (index == origin.index && pos == origin.pos && pts == origin.pts &&
         position == origin.presented && !skip && !s->read_failed &&
         jump.index > index && jump.index <= warm_from) {
+      MS_TRACE(AUDIO_MPEG_JUMP, index, jump.index, jump.pos, jump.presented);
       gap = true;
       skipped = jump.presented > position;
       s->short_read = true;

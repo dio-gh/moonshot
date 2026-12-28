@@ -45,6 +45,7 @@ static const char* program_read(struct program_reader* scan, FILE* source, progr
   if (fseek(source, 0, SEEK_SET)) return "Cannot rewind the program stream.";
   uint8_t* buf = scan->buffer = malloc(CHUNK);
   if (!packet || !buf) return "Cannot allocate the program stream scanner.";
+  MS_TRACE(NAL_PS_READ, 0, CHUNK, 0, 0);
   size_t end = fread(buf, 1, CHUNK, source);
   size_t pos = wuffs_mp4__program_packet__first_pack(packet, wuffs_base__make_slice_u8(buf, end));
   if (pos >= 65536 || pos >= end) return "Missing program stream pack.";
@@ -60,6 +61,7 @@ static const char* program_read(struct program_reader* scan, FILE* source, progr
       end -= pos;
       memmove(buf, buf + pos, end);
       pos = 0;
+      MS_TRACE(NAL_PS_READ, base + end, CHUNK - end, 0, 0);
       end += fread(buf + end, 1, CHUNK - end, source);
     }
     if (ferror(source)) return "Cannot read the program stream.";
@@ -74,6 +76,7 @@ static const char* program_read(struct program_reader* scan, FILE* source, progr
     uint32_t payload = wuffs_mp4__program_packet__payload(packet);
     uint64_t stamp = wuffs_mp4__program_packet__pts_plus_one(packet);
     if (!n || n > left) return "Invalid program stream length.";
+    MS_TRACE(NAL_PS_PACKET, id, n, base + pos, stamp);
     if (pic->size && (id != pic->track || stamp)) {
       const char* error = emit(opaque, pic);
       if (error) return error;
@@ -146,6 +149,7 @@ static const char* transport_picture(void* context, unsigned pid, unsigned strid
   struct program_picture pic = {
       .track = pid, .stride = stride, .offset = offset, .span = span,
       .pts = pts, .bytes = bytes, .size = size};
+  MS_TRACE(NAL_TS_PACKET, pid, span, offset, pts);
   return r->emit(r->opaque, &pic);
 }
 #endif

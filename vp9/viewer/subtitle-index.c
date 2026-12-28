@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "subtitle-index.h"
+#include "moon-trace.h"
 #include "player-stage.h"
 #include "media-prefix.h"
 #include "video-file.h"
@@ -160,14 +161,19 @@ void sub_local_bind(struct sub_survey* survey) {
 // outstanding one, including during a speculative Cluster read.
 void sub_local_target(int64_t pts, unsigned serial) {
   struct sub_survey* s = local_text.survey;
-  if (!s || !serial || pts < 0 || !TryAcquireSRWLockExclusive(&s->lock)) return;
+  if (!s || !serial || pts < 0) return;
+  if (!TryAcquireSRWLockExclusive(&s->lock)) {
+    MS_TRACE(SUB_TARGET_BUSY, serial, pts, 0, 0);
+    return;
+  }
   if (!s->stopped && !s->done && s->track && s->codec == SUB_CODEC_ASS &&
       s->local_count < LOCAL_LIMIT) {
     local_text.serial = serial;
     s->request_serial = serial;
     s->request_pts = pts;
+    MS_TRACE(SUB_TARGET, serial, pts, s->local_count, s->track);
     WakeConditionVariable(&s->changed);
-  }
+  } else MS_TRACE(SUB_TARGET_SKIPPED, serial, pts, s->local_count, s->done || s->stopped);
   ReleaseSRWLockExclusive(&s->lock);
 }
 
@@ -182,8 +188,10 @@ static bool local_track(void* context, const struct matroska_codec_track* t) {
 // Make a verified draft eligible before the wake. Keep the queue lock
 // and all allocation or disposal outside the playback mutex.
 void sub_local_accept(void) {
-  if (local_text.serial && local_text.verified_source && !local_text.published)
+  if (local_text.serial && local_text.verified_source && !local_text.published) {
+    MS_TRACE(SUB_ACCEPT, local_text.serial, local_text.count, 0, 0);
     InterlockedExchange(&local_text.survey->accepted_serial, (LONG)local_text.serial);
+  }
 }
 
 void sub_local_publish(void) {
@@ -210,6 +218,7 @@ void sub_local_publish(void) {
     WakeConditionVariable(&s->changed);
     ReleaseSRWLockExclusive(&s->lock);
   } else discarded = local_text.first;
+  MS_TRACE(SUB_PUBLISH, local_text.serial, local_text.count, discarded != NULL, 0);
   local_text.first = local_text.last = NULL;
   local_text.count = 0;
   free_packets(discarded);
@@ -226,6 +235,7 @@ static bool local_packet(void* context, const struct matroska_codec_packet* p) {
   bool useful = p->offset > s->last_offset;
   ReleaseSRWLockShared(&s->lock);
   if (done || !useful) return !done;
+  MS_TRACE(SUB_LOCAL, local_text.serial, p->offset, p->pts_ns, p->duration_ns);
   struct sub_packet* q = copy_packet(p, true);
   if (!q) return false;
   if (local_text.last) local_text.last->next = q;
@@ -281,6 +291,7 @@ static bool lend_packet(void* context, const struct matroska_codec_packet* p) {
   WakeConditionVariable(&s->changed);
   ReleaseSRWLockExclusive(&s->lock);
   if (!ok) free(q);
+  MS_TRACE(SUB_LEND, p->offset, p->pts_ns, p->duration_ns, ok);
   return ok;
 }
 
@@ -308,6 +319,7 @@ bool sub_survey_start(struct sub_survey* s, FILE* source, struct matroska_observ
 
 void sub_survey_finish(struct sub_survey* s, bool complete) {
   if (!s) return;
+  MS_TRACE(SUB_SURVEY_END, complete, 0, 0, 0);
   AcquireSRWLockExclusive(&s->lock);
   s->done = true;
   s->complete = complete;
@@ -466,6 +478,7 @@ static void append_track(struct sub_index* index, struct sub_track* track,
   if (index->track_count < MAX_SUB_TRACKS) {
     uint32_t i = index->track_count++;
     index->tracks[i] = track;
+    MS_TRACE(SUB_TRACK, index->source, i, track->track_number, track->codec);
     if (info) {
       matroska_frame_decoder_init(&index->decoders[i], info, MAX_FRAME_BYTES);
       index->has_decoder[i] = true;
@@ -505,7 +518,9 @@ static void load_sidecars(struct sub_index* index) {
     wmemcpy(candidate, index->path, base);
     wmemcpy(candidate + base, kinds[k].extension, wcslen(kinds[k].extension) + 1);
     if (!_wcsicmp(candidate, index->path)) continue;
+    MS_TRACE(SUB_SIDECAR_LOOKUP, k, 0, 0, 0);
     FILE* file = open_read(candidate);
+    MS_TRACE(SUB_SIDECAR_OPEN, k, file != NULL, 0, 0);
     if (!file) continue;
     uint8_t* data = NULL;
     long long size = -1;
@@ -521,6 +536,7 @@ static void load_sidecars(struct sub_index* index) {
     if (!data) continue;
     struct sub_track* track = sub_track_parse_file_cancellable(kinds[k].codec, data, (size_t)size,
                                                                &index->cancel);
+    MS_TRACE(SUB_SIDECAR_PARSE, k, size, track != NULL, track ? track->event_count : 0);
     free(data);
     if (!track) continue;
     snprintf(track->name, sizeof track->name, "%s", kinds[k].name);
@@ -592,7 +608,8 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
   struct sub_index* index = context;
   if (index->cancel) return false;
   if (!packet->data || !packet->has_pts) return true;
-  if (MOONSHOT_STAGE_ENABLED()) {
+  MS_TRACE(SUB_PACKET, packet->track, packet->offset, packet->pts_ns, packet->duration_ns);
+  if (MOONSHOT_STAGE_ENABLED() || ms_trace_enabled()) {
     ++index->scanned_packets;
     if (index->scanned_packets == 1 || !(index->scanned_packets % 256))
       MOONSHOT_STAGE(103, index->source, index->scanned_packets, packet->pts_ns,
@@ -650,6 +667,7 @@ static bool on_block(void* context, const struct matroska_codec_packet* packet) 
     affects = ev->start_ns > pts || !ev->bitmap_count;
   bool repaint = affects && track == index->watch_track && consume_watch(index);
   indexer_unlock(index);
+  MS_TRACE(SUB_PACKET_END, packet->offset, size, failed, repaint);
   if (repaint) InvalidateRect(index->window, NULL, FALSE);
   return !index->cancel;
 }
@@ -704,21 +722,30 @@ const struct sub_event* sub_index_seek_draft(struct sub_index* index, const stru
   if (pending) {
     if (index->draft_hinted) return NULL;
     index->draft_hinted = true;
+    MS_TRACE(SUB_DRAFT_HINT, serial, pts, e->start_ns, e->end_ns);
     return e;
   }
   if ((unsigned)InterlockedCompareExchange(&index->survey->accepted_serial, 0, 0) != serial)
     return NULL;
-  // No resizing or sorted insertion on the paint thread. The indexer
-  // may have caught up since the probe. In that case defer to it.
+  // An earlier seek can have published a later caption already. Permit
+  // insertion into the bounded tail, with no allocation on the paint thread.
+  // The last event outside that tail must sort before the draft even on
+  // ReadOrder ties. The serial reader handles deeper disorder or a full array.
+  uint32_t n = track->event_count;
+  bool near_tail = n <= LOCAL_LIMIT || track->events[n - LOCAL_LIMIT - 1].start_ns < e->start_ns;
   if (e->start_ns <= pts && pts < e->end_ns && track->event_count < track->event_capacity &&
-      (!track->event_count || track->events[track->event_count - 1].start_ns < e->start_ns) &&
-      index->tentative_count < LOCAL_LIMIT) {
+      near_tail && index->tentative_count < LOCAL_LIMIT) {
     struct sub_pending_block b = {.event = *e, .ok = true};
-    if (sub_track_commit_block(index->tracks[0], &b))
+    if (sub_track_commit_block(index->tracks[0], &b)) {
       index->tentative[index->tentative_count++] = index->draft_id;
+      MS_TRACE(SUB_DRAFT_COMMIT, serial, pts, index->draft_id.offset, index->tentative_count);
+    }
     free(e);
     index->draft = NULL;
-  } else discard_draft(index);
+  } else {
+    MS_TRACE(SUB_DRAFT_DISCARD, serial, pts, e->start_ns, e->end_ns);
+    discard_draft(index);
+  }
   return NULL;
 }
 
@@ -735,6 +762,7 @@ static bool tentative_packet(struct sub_index* index, const struct matroska_code
     if (!local) index->tentative[i] = index->tentative[--index->tentative_count];
     if (!keep) sub_track_retract_ass(index->tracks[0], &p->offset, 1);
     LeaveCriticalSection(&index->lock);
+    MS_TRACE(SUB_TENTATIVE, p->offset, p->pts_ns, local, keep);
     if (!keep && index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
     return keep;
   }
@@ -806,6 +834,7 @@ static void probe_text(struct sub_index* index, FILE* file, unsigned serial, int
   scan.metadata_only = false;
   scan.on_cue = NULL;
   scan.start_cluster_offset = q.cue.cluster_offset;
+  MS_TRACE(SUB_PROBE_CLUSTER, serial, pts, q.cue.cluster_offset, remaining);
   scan.sparse_blocks = scan.read_payloads = true;
   scan.max_packets = LOCAL_BATCH;
   matroska_scan_with_options(file, &scan, &q, probe_track, probe_packet);
@@ -834,6 +863,7 @@ static void probe_text(struct sub_index* index, FILE* file, unsigned serial, int
         index->draft_hinted = false;
         indexer_unlock(index);
         MOONSHOT_STAGE(117, serial, p->pts_ns, p->duration_ns, PROBE_BYTES - remaining, q.steps);
+        MS_TRACE(SUB_DRAFT, serial, p->offset, p->pts_ns, p->duration_ns);
         if (index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
       } else sub_event_free(draft);
     }
@@ -866,11 +896,14 @@ static bool shared_blocks(struct sub_index* index, FILE* file,
   // Only an AVC seek directory on the original clock can initiate a
   // shared scan. Skip the rendezvous for every other video codec.
   AcquireSRWLockExclusive(&s->lock);
-  if (index->has_avc && !s->stopped && !s->done && !s->track)
+  if (index->has_avc && !s->stopped && !s->done && !s->track) {
+    MS_TRACE(SUB_RENDEZVOUS, index->source, SURVEY_START_MS, track->track_number, 0);
     SleepConditionVariableSRW(&s->changed, &s->lock, SURVEY_START_MS, 0);
+  }
   bool joined = !s->stopped && s->track && s->track == track->track_number && s->codec == track->codec;
   struct video_file_stamp stamp = s->stamp;
   ReleaseSRWLockExclusive(&s->lock);
+  MS_TRACE(SUB_RENDEZVOUS_END, index->source, joined, track->track_number, 0);
   if (!joined || !same_file(file, &stamp) || !same_file(index->side, &stamp)) return false;
 
   // The shared scan lends only selected Blocks. Keep font delivery on
@@ -882,8 +915,11 @@ static bool shared_blocks(struct sub_index* index, FILE* file,
   unsigned serial = 0, probes = 0;
   for (;;) {
     AcquireSRWLockExclusive(&s->lock);
-    while (!s->first && !s->done && !s->stopped && serial == s->request_serial)
+    while (!s->first && !s->done && !s->stopped && serial == s->request_serial) {
+      MS_TRACE(SUB_WAIT, serial, s->packets, s->local_count, 0);
       SleepConditionVariableSRW(&s->changed, &s->lock, INFINITE, 0);
+      MS_TRACE(SUB_WAKE, serial, s->request_serial, s->done, s->stopped);
+    }
     if (!s->stopped && !s->done && serial != s->request_serial) {
       serial = s->request_serial;
       int64_t pts = s->request_pts;
@@ -891,7 +927,9 @@ static bool shared_blocks(struct sub_index* index, FILE* file,
       indexer_lock(index);
       discard_draft(index);
       indexer_unlock(index);
+      MS_TRACE(SUB_PROBE, serial, pts, probes, PROBE_REQUESTS);
       if (probes++ < PROBE_REQUESTS) probe_text(index, file, serial, pts);
+      MS_TRACE(SUB_PROBE_END, serial, pts, probes, 0);
       continue;
     }
     struct sub_packet* q = s->first;
@@ -950,6 +988,7 @@ static void index_matroska(struct sub_index* index) {
   size_t* count = MOONSHOT_STAGE_ENABLED() && sizeof(size_t) == 8 ? &index->read_remaining : NULL;
   index->read_remaining = SIZE_MAX;
   MOONSHOT_STAGE(100, index->source, index->roster != NULL, 0, 0, 0);
+  MS_TRACE(SUB_MKV, index->source, index->roster != NULL, 0, 0);
   const struct matroska_scan_options survey = {
       .read_budget = count,
       .chunk_size = SCAN_CHUNK, .metadata_only = true, .survey = true, .subtitles = true,
@@ -958,6 +997,7 @@ static void index_matroska(struct sub_index* index) {
     index->discard = true;
   MOONSHOT_STAGE(101, index->source, index->pending_count, SIZE_MAX - index->read_remaining,
                  index->unsupported, index->cancel);
+  MS_TRACE(SUB_METADATA, index->source, index->pending_count, index->unsupported, index->cancel);
   uint32_t created = 0;
   for (uint32_t i = 0; i < index->pending_count && !index->cancel && !index->discard; ++i) {
     const struct pending_track* p = &index->pending[i];
@@ -1017,6 +1057,7 @@ static void index_matroska(struct sub_index* index) {
     // Scan the blocks once. Large unmapped payloads can be skipped by seeking.
     index->read_remaining = SIZE_MAX;
     MOONSHOT_STAGE(102, index->source, created, index->track_count, index->font_count, index->font_total);
+    MS_TRACE(SUB_SCAN, index->source, created, index->track_count, index->font_count);
     index->side = open_segment(index);
     const struct matroska_scan_options blocks = {
         .read_budget = count, .chunk_size = SCAN_CHUNK, .codec_mask = UINT32_C(1) << MATROSKA_SUBTITLE,
@@ -1036,6 +1077,7 @@ static void index_matroska(struct sub_index* index) {
       MOONSHOT_STAGE(114, index->source, index->tracks[0]->track_number,
                      index->seen_count, ok, index->cancel);
     }
+    MS_TRACE(SUB_SHARED_END, index->source, ok, index->seen_count, index->tentative_count);
     if (!ok && !index->cancel && !fseek(file, 0, SEEK_SET))
       ok = matroska_scan_with_options(file, &blocks, index, ignore_track,
                                       (index->seen_count || index->tentative_count) ? resume_block : on_block);
@@ -1052,6 +1094,7 @@ static void index_matroska(struct sub_index* index) {
     index->seen_count = 0;
     MOONSHOT_STAGE(104, index->source, index->scanned_packets, SIZE_MAX - index->read_remaining,
                    ok, index->cancel);
+    MS_TRACE(SUB_SCAN_END, index->source, index->scanned_packets, ok, index->cancel);
     if (!ok && index->roster) index->discard = true;
     if (index->side) fclose(index->side);
     index->side = NULL;
@@ -1071,6 +1114,7 @@ static void release_contents(struct sub_index* index) {
 
 static unsigned __stdcall index_thread(void* context) {
   struct sub_index* index = context;
+  MS_TRACE(SUB_OPEN, index->source, index->survey != NULL, index->roster != NULL, 0);
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   index_matroska(index);
   if (index->survey) {
@@ -1106,10 +1150,11 @@ static unsigned __stdcall index_thread(void* context) {
   }
   bool any = index->track_count != 0;
   indexer_unlock(index);
-  if (MOONSHOT_STAGE_ENABLED()) {
+  if (MOONSHOT_STAGE_ENABLED() || ms_trace_enabled()) {
     uint64_t events = 0;
     for (uint32_t i = 0; i < index->track_count; ++i) events += index->tracks[i]->event_count;
     MOONSHOT_STAGE(105, index->source, index->track_count, events, index->font_count, index->font_total);
+    MS_TRACE(SUB_END, index->source, index->track_count, events, index->cancel);
   }
   if (any && index->window && !index->cancel) InvalidateRect(index->window, NULL, FALSE);
   return 0;
@@ -1169,7 +1214,9 @@ void sub_index_cancel(struct sub_index* index) {
 void sub_index_close(struct sub_index* index) {
   if (!index) return;
   sub_index_cancel(index);
+  MS_TRACE(SUB_JOIN, index->source, 0, 0, 0);
   WaitForSingleObject(index->thread, INFINITE);
+  MS_TRACE(SUB_JOIN_END, index->source, 0, 0, 0);
   CloseHandle(index->thread);
   sub_survey_release(index->survey);
   release_contents(index);
@@ -1180,8 +1227,16 @@ void sub_index_close(struct sub_index* index) {
   free(index);
 }
 
-void sub_index_lock(struct sub_index* index) { EnterCriticalSection(&index->lock); }
-bool sub_index_try_lock(struct sub_index* index) { return TryEnterCriticalSection(&index->lock) != 0; }
+void sub_index_lock(struct sub_index* index) {
+  MS_TRACE(SUB_LOCK, index->source, 0, 0, 0);
+  EnterCriticalSection(&index->lock);
+  MS_TRACE(SUB_LOCKED, index->source, 0, 0, 0);
+}
+bool sub_index_try_lock(struct sub_index* index) {
+  bool ok = TryEnterCriticalSection(&index->lock) != 0;
+  if (!ok) MS_TRACE(SUB_LOCK_BUSY, index->source, 0, 0, 0);
+  return ok;
+}
 bool sub_index_pgs_pending(const struct sub_track* track, int64_t pts, int64_t landing) {
   if (!track || track->codec != SUB_CODEC_PGS || track->complete || landing == INT64_MIN) return false;
   uint32_t active = sub_track_previous_active(track, pts, sub_track_after(track, pts));
@@ -1191,7 +1246,10 @@ bool sub_index_pgs_pending(const struct sub_track* track, int64_t pts, int64_t l
   // A following set (even a clear) or EOF confirms the entire interval.
   return e->end_ns == INT64_MAX && e->start_ns < landing && e->start_ns < pts;
 }
-void sub_index_unlock(struct sub_index* index) { LeaveCriticalSection(&index->lock); }
+void sub_index_unlock(struct sub_index* index) {
+  MS_TRACE(SUB_UNLOCK, index->source, 0, 0, 0);
+  LeaveCriticalSection(&index->lock);
+}
 static bool published(const struct sub_index* index) { return !index->roster || index->tracks_known; }
 uint32_t sub_index_track_count(const struct sub_index* index) {
   return published(index) ? index->track_count : 0;

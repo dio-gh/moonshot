@@ -1,4 +1,5 @@
 #include "audio-output.h"
+#include "moon-trace.h"
 #ifdef WUFFS_VIEWER_CLASSIC
 #include "avi-audio.h"
 #include "../../classic/container.h"
@@ -133,6 +134,7 @@ static enum audio_decode_result play_opus_track(
     FILE* source, uint64_t opus_track, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
   struct native_audio audio = {.emit = emit, .keep_going = keep_going, .context = context};
+  MS_TRACE(AUDIO_OPUS, opus_track, start_ns, 0, 0);
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   enum opus_play_result result = native_opus_decode_webm_seek(
       source, opus_track, start_ns, aac_history_opus(source), emit_pcm, keep_reading,
@@ -142,6 +144,7 @@ static enum audio_decode_result play_opus_track(
   enum opus_play_result result = native_opus_decode_webm_track(
       source, opus_track, emit_pcm, keep_reading, &audio, &audio.family, detail);
 #endif
+  MS_TRACE(AUDIO_OPUS_END, opus_track, result, audio.family, audio.error != NULL);
   free(audio.ordered);
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   aac_pcm_output_close(&audio.out);
@@ -175,9 +178,12 @@ enum audio_decode_result vp9_play_native_track_from(
     FILE* source, uint64_t id, int64_t start_ns, audio_emit_pcm emit, audio_continue keep_going,
     void* context, const char** detail) {
   if (!source || !emit || !detail) return AUDIO_DECODE_ERROR;
+  MS_TRACE(AUDIO_PROBE, id, start_ns, 0, 0);
 #ifdef WUFFS_VIEWER_CLASSIC
-  if (avi_source(source))
+  if (avi_source(source)) {
+    MS_TRACE(AUDIO_AVI, id, start_ns, 0, 0);
     return avi_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
+  }
 #endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (mp4_audio_detect(source)) {
@@ -186,9 +192,11 @@ enum audio_decode_result vp9_play_native_track_from(
 #endif
 #ifdef WUFFS_VIEWER_CLASSIC
   sound_select_fn* select_audio = fragmented_audio_source(source);
-  if (select_audio)
+  if (select_audio) {
+    MS_TRACE(AUDIO_FRAGMENTED, id, start_ns, 0, 0);
     return fragmented_audio(source, select_audio, id, start_ns, emit, keep_going,
                             context, NULL, NULL, detail);
+  }
 #endif
 #ifdef WUFFS_VIEWER_AVC
   // The recorder variant only has video.
@@ -196,7 +204,10 @@ enum audio_decode_result vp9_play_native_track_from(
 #endif
   const struct standalone_audio* solo =
       probe_standalone(source, id) ? standalone_audio_probe(source) : NULL;
-  if (solo) return solo->play(source, start_ns, emit, keep_going, context, detail);
+  if (solo) {
+    MS_TRACE(AUDIO_STANDALONE, id, start_ns, solo->share_history, 0);
+    return solo->play(source, start_ns, emit, keep_going, context, detail);
+  }
   uint64_t opus_track = 0;
 #ifdef WUFFS_VIEWER_MKV_AUDIO
   enum mkv_audio_codec codec;
@@ -204,6 +215,7 @@ enum audio_decode_result vp9_play_native_track_from(
     if (detail) *detail = NULL;
     return AUDIO_DECODE_STOPPED;
   }
+  MS_TRACE(AUDIO_MKV_SELECT, id, start_ns, opus_track, codec);
   if (matroska_adapter(codec, id)) {
     return mkv_play_native_track_from(source, id, start_ns, emit, keep_going, context, detail);
   }
@@ -240,6 +252,7 @@ static const char* extent_packet(void* context, const struct opus_webm_packet* p
   struct opus_pcm_slice slice = {0};
   const char* error = opus_pcm_select(&scan->timeline, packet, &slice);
   if (error || !slice.frames) return error;
+  MS_TRACE(AUDIO_OPUS_EXTENT, slice.timestamp_ns, slice.frames, 0, 0);
   int64_t duration = opus_pcm_to_nanoseconds(slice.frames);
   if (slice.timestamp_ns > INT64_MAX - duration) return "Opus audio extent overflows.";
   int64_t end = slice.timestamp_ns + duration;
@@ -262,6 +275,7 @@ bool vp9_scan_native_audio(FILE* source, audio_continue keep_going, void* contex
 bool vp9_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going, void* context,
                            int64_t* first, int64_t* end) {
   if (!source || !first || !end) return false;
+  MS_TRACE(AUDIO_PROBE_EXTENT, id, 0, 0, 0);
 #ifdef WUFFS_VIEWER_CLASSIC
   if (avi_source(source)) return avi_scan_native_track(source, id, keep_going, context, first, end);
 #endif

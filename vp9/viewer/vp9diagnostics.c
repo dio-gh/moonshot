@@ -12,32 +12,37 @@
 
 enum { TRACE_CAPACITY = 32768, REPORT = 101, COPY = 102, REFRESH = 103 };
 
+// All diagnostic outputs are new files, including optional side streams.
+static FILE* trace_create(const wchar_t* path) {
+  HANDLE handle = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+  if (handle == INVALID_HANDLE_VALUE) return NULL;
+  int descriptor = _open_osfhandle((intptr_t)handle, _O_BINARY | _O_WRONLY);
+  if (descriptor < 0) {
+    CloseHandle(handle);
+    return NULL;
+  }
+  FILE* file = _fdopen(descriptor, "wb");
+  if (!file) _close(descriptor);
+  return file;
+}
+
 bool vp9_trace_open(struct vp9_trace* trace, const wchar_t* path) {
   trace->frames = calloc(TRACE_CAPACITY, sizeof *trace->frames);
   if (!trace->frames) return false;
-  HANDLE handle = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-  if (handle != INVALID_HANDLE_VALUE) {
-    int descriptor = _open_osfhandle((intptr_t)handle, _O_BINARY | _O_WRONLY);
-    if (descriptor >= 0) {
-      trace->file = _fdopen(descriptor, "wb");
-      if (trace->file) {
-        size_t length = wcslen(path);
-        trace->events_path = malloc((length + 16) * sizeof *trace->events_path);
-        if (trace->events_path) {
-          wmemcpy(trace->events_path, path, length);
-          wmemcpy(trace->events_path + length, L".catchup.tsv", 13);
-        }
-        return true;
-      }
-      _close(descriptor);
-    } else {
-      CloseHandle(handle);
-    }
+  trace->file = trace_create(path);
+  if (!trace->file) {
+    free(trace->frames);
+    trace->frames = NULL;
+    return false;
   }
-  free(trace->frames);
-  trace->frames = NULL;
-  return false;
+  size_t length = wcslen(path);
+  trace->events_path = malloc((length + 16) * sizeof *trace->events_path);
+  if (trace->events_path) {
+    wmemcpy(trace->events_path, path, length);
+    wmemcpy(trace->events_path + length, L".catchup.tsv", 13);
+  }
+  return true;
 }
 
 void vp9_trace_paint(struct vp9_trace* trace, const struct vp9_trace_frame* frame) {
@@ -63,7 +68,8 @@ void vp9_trace_paint(struct vp9_trace* trace, const struct vp9_trace_frame* fram
 void vp9_trace_event(struct vp9_trace* trace, const char* header, const char* line) {
   if (!trace->file || !trace->events_path) return;
   if (!trace->events) {
-    if (_wfopen_s(&trace->events, trace->events_path, L"wb") || !trace->events) {
+    trace->events = trace_create(trace->events_path);
+    if (!trace->events) {
       free(trace->events_path);
       trace->events_path = NULL;
       return;

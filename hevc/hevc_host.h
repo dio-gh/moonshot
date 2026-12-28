@@ -51,12 +51,23 @@ void hevc_host_set_sei_hook(hevc_host* host, hevc_sei_hook hook, void* context);
 // one escaped NAL including the two header bytes, with no framing.
 const char* hevc_host_begin_unit(hevc_host* host, int64_t pts, uint64_t tag);
 // Optional after begin_unit, before feeding any NAL. The caller discards
-// this unit if among the next n outputs. Eligible non-reference pictures
-// can then return order and timing only (all plane pointers NULL).
+// this unit if among the next n outputs. Disposable pictures, including
+// proven-unused references, may return only order and timing (NULL planes).
 void hevc_host_preroll(hevc_host* host, uint64_t n);
+// Optional between units. Prove which reference B pictures can be elided
+// in this buffered preroll. The actual input and consecutive tags must
+// match the plan. On an error before first output retry without preroll.
+bool hevc_host_plan_preroll(hevc_host* host, uint64_t tag,
+                           const uint8_t* const* samples, const uint32_t* sizes,
+                           unsigned count, unsigned prefix, bool matroska);
 // After begin_unit: prefer parallelism within this picture over frame pipelining.
 void hevc_host_single_picture(hevc_host* host);
-// True if a picture still waiting for output has no reconstructed pixels.
+// After the first synchronous IRAP, opt into a terminal one-output run.
+// Later units contribute only headers and DPB order. Stop at output_pending
+// or EOF, then finish_input before polling. On error retry a normal run.
+bool hevc_host_preview_tail(hevc_host* host);
+// True if an order-only output is pending or a planned omission is still
+// marked as a reference. Check this before publishing the seek target.
 bool hevc_host_preroll_pending(const hevc_host* host);
 const char* hevc_host_nal(hevc_host* host, const uint8_t* nal, size_t size);
 const char* hevc_host_end_unit(hevc_host* host);

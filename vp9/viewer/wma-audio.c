@@ -1,6 +1,7 @@
 // WMA carried in fragmented audio packets. The container owns
 // the checked extents. Wuffs owns packet syntax, bit carry and synthesis.
 #include "wma-audio.h"
+#include "moon-trace.h"
 #include <stdlib.h>
 
 #define WUFFS_IMPLEMENTATION
@@ -145,8 +146,10 @@ static enum audio_decode_result wma_run(struct wma_reader* s, FILE* file,
   }
   size_t fill = 0;
   int64_t pts = INT64_MIN;
+  MS_TRACE(AUDIO_WMA_SEEK, start_ns, t->wave_tag == 0x162, t->count, t->block_align);
   for (size_t i = 0; i < t->count; i++) {
     const struct sound_span* span = &t->spans[i];
+    MS_TRACE(AUDIO_WMA_SPAN, i, span->offset, span->size, span->pts_ns);
     if (live && !live(context)) return AUDIO_DECODE_STOPPED;
     if (span->offset > INT64_MAX || _fseeki64(file, (int64_t)span->offset, SEEK_SET)) {
       *detail = "Cannot seek to WMA packet.";

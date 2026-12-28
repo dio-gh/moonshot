@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include "vp9render.h"
 #include "vp9play.h"
+#include "moon-trace.h"
 #include <math.h>
 
 #include <limits.h>
@@ -230,13 +231,16 @@ bool flip_presenter::detach_window() {
 }
 
 bool flip_presenter::prepare_device(bool with_strip) {
+  MS_TRACE(START_DEVICE, with_strip, 0, 0, 0);
   // Keep the system module loaded until process exit, including on systems
   // where the required device is unavailable and the window uses GDI.
   static const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  MS_TRACE(START_D3D12_LOADED, d3d12 != nullptr, 0, 0, 0);
   const auto create_device = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(
       GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
   if (!create_device || FAILED(create_device(nullptr, D3D_FEATURE_LEVEL_11_0,
                                               IID_PPV_ARGS(&device_)))) return false;
+  MS_TRACE(START_D3D12, with_strip, 0, 0, 0);
 
   D3D12_COMMAND_QUEUE_DESC queue{};
   queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -247,7 +251,9 @@ bool flip_presenter::prepare_device(bool with_strip) {
       FAILED(copy_->Close()) ||
       FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
   completed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  MS_TRACE(START_D3D_QUEUE, with_strip, completed_ != nullptr, 0, 0);
   if (completed_ && with_strip) prepare_strip();
+  MS_TRACE(START_STRIP, with_strip, strip_device_.Get() != nullptr, 0, 0);
   return completed_ != nullptr;
 }
 
@@ -289,6 +295,7 @@ bool flip_presenter::place(RECT box, RECT strip, HWND restore, const BYTE* pixel
 // worker and use the same physical adapter even on hybrid systems.
 void flip_presenter::prepare_strip() {
   static const HMODULE module = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  MS_TRACE(START_D3D11_LOADED, module != nullptr, 0, 0, 0);
   const auto create = module ? reinterpret_cast<decltype(&D3D11CreateDevice)>(
       GetProcAddress(module, "D3D11CreateDevice")) : nullptr;
   ComPtr<IDXGIFactory4> factory;
@@ -450,6 +457,7 @@ bool flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UI
 bool flip_presenter::bind_composition(HWND window, IDXGIFactory2* factory,
                                       DXGI_SWAP_CHAIN_DESC1 descriptor, RECT picture) {
   static const HMODULE dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  MS_TRACE(START_COMPOSITION_LOADED, dcomp != nullptr, 0, 0, 0);
   const auto create = dcomp ? reinterpret_cast<decltype(&DCompositionCreateDevice2)>(
       GetProcAddress(dcomp, "DCompositionCreateDevice2")) : nullptr;
   // Use an alpha-composited layer. Switching between independent scanout
@@ -940,6 +948,7 @@ struct bilinear_scaler {
 struct flip_preparation {
   volatile LONG references;
   volatile LONG ready;
+  uint64_t started;
   flip_presenter* presenter;
   bool with_strip;
 };
@@ -1047,6 +1056,7 @@ static DWORD WINAPI prepare_replacement(void* context) {
     work->presenter = nullptr;
   } else {
     work->presenter = prepare_flip(work->with_strip);
+    MS_TRACE(START_PREPARED, work->with_strip, work->presenter != nullptr, 0, 0);
   }
   InterlockedExchange(&work->ready, 1);
   release_preparation(work);
@@ -1057,6 +1067,7 @@ static bool start_device_work(flip_preparation** slot, flip_presenter* retiring,
   auto* work = static_cast<flip_preparation*>(calloc(1, sizeof(flip_preparation)));
   if (!work) return false;
   work->references = 2;
+  work->started = GetTickCount64();
   work->presenter = retiring;
   work->with_strip = with_strip;
   if (!QueueUserWorkItem(prepare_replacement, work, WT_EXECUTELONGFUNCTION)) {
@@ -1111,6 +1122,7 @@ struct vp9_renderer* vp9_renderer_create(void) {
     free(renderer);
     return nullptr;
   }
+  MS_TRACE(START_GDIPLUS, 0, 0, 0, 0);
   return renderer;
 }
 
@@ -1157,6 +1169,7 @@ void vp9_renderer_set_resizing(struct vp9_renderer* renderer, HWND window) {
 
 void vp9_renderer_display_changed(struct vp9_renderer* renderer) {
   if (!renderer || renderer->force_gdi) return;
+  if (!renderer->flip && !renderer->preparation && !renderer->retry_at) return;
   renderer->used_device_retry = false;
   if (renderer->flip) renderer->flip->invalidate_display();
   if (!renderer->flip) {
@@ -1274,7 +1287,16 @@ bool vp9_renderer_restore_controls(struct vp9_renderer* r, HWND target, RECT pic
 static bool startup_pending(const vp9_renderer* renderer);
 
 bool vp9_renderer_ready(struct vp9_renderer* renderer) {
-  if (!vp9_renderer_is_d3d12(renderer)) return !startup_pending(renderer);
+  if (!vp9_renderer_is_d3d12(renderer)) {
+    if (!startup_pending(renderer)) return true;
+    // The initial media window stays hidden until its first paint can
+    // finish. A stalled driver must not hide it indefinitely. The worker
+    // has its own reference and no access to the window or renderer.
+    if (GetTickCount64() - renderer->preparation->started < device_retry_delay_ms) return false;
+    MS_TRACE(START_DEVICE_TIMEOUT, device_retry_delay_ms, 0, 0, 0);
+    stop_flip(renderer, false);
+    return true;
+  }
   if (renderer->flip->ready()) return true;
   // A lost composition device can strand the latency signal before
   // WM_PAINT gets to layout. Allow the same single retry as D3D loss.
@@ -1701,7 +1723,10 @@ static bool startup_pending(const vp9_renderer* renderer) {
 void vp9_renderer_prepare(struct vp9_renderer* renderer) {
   if (renderer && !renderer->force_gdi && !renderer->flip && !renderer->preparation &&
       !renderer->retry_at) {
-    start_preparation(renderer);
+    MS_TRACE(START_PREPARE, renderer->uncapped, 0, 0, 0);
+    // A worker allocation failure must not turn a first paint into
+    // synchronous device creation on the window thread.
+    if (!start_preparation(renderer)) stop_flip(renderer, false);
   }
 }
 
@@ -1735,6 +1760,7 @@ static void open_flip(vp9_renderer* renderer, HWND target, bool hdr_source = fal
   // DXGI can send synchronous window messages while creating the swap chain.
   // Bind it on the HWND thread and publish the presenter only after success.
   const RECT* picture = IsRectEmpty(&renderer->picture) ? nullptr : &renderer->picture;
+  MS_TRACE(START_BIND, renderer->width, renderer->height, hdr_source, presenter != nullptr);
   if (presenter && presenter->bind_window(target, renderer->width, renderer->height,
                                           renderer->uncapped, renderer->moving, picture, hdr_source)) {
     renderer->flip = presenter;
@@ -1744,6 +1770,8 @@ static void open_flip(vp9_renderer* renderer, HWND target, bool hdr_source = fal
     delete presenter;
     stop_flip(renderer, false);
   }
+  MS_TRACE(START_BOUND, renderer->flip != nullptr, vp9_renderer_is_composed(renderer),
+           renderer->swap_chain_generation, 0);
 }
 
 bool vp9_renderer_hdr10(vp9_renderer* r, HWND target, const vp9_play_frame* f, RECT box) {

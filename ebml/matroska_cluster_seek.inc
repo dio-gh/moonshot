@@ -77,6 +77,7 @@ static void cluster_step(struct matroska_cluster_walk* w, uint64_t through,
     struct ebml_element e;
     int next = ebml_stream_next(stream, &e);
     if (next == 0 && !w->need_time && w->map && w->map->count) {
+      MS_TRACE(MKV_DIRECTORY_END, w->headers, w->map->count, w->budget, w->map->unordered);
       w->done = true;
       return;
     }
@@ -134,6 +135,7 @@ static void cluster_step(struct matroska_cluster_walk* w, uint64_t through,
         w->capacity = n;
         w->map = grown;
       }
+      MS_TRACE(MKV_DIRECTORY_ENTRY, w->map->count, w->cluster, time, w->budget);
       w->map->entries[w->map->count++] = (struct matroska_cluster_entry){time, w->cluster};
       if (w->observe) w->observe(w->observer, w->map);
       w->need_time = false;
@@ -147,6 +149,7 @@ static void cluster_step(struct matroska_cluster_walk* w, uint64_t through,
     if (e.unknown || !cluster_advance(scanner, e.payload_offset + e.size)) goto fail;
   }
 fail:
+  MS_TRACE(MKV_DIRECTORY_FAILED, w->headers, w->map ? w->map->count : 0, w->budget, w->need_time);
   free(w->map);
   w->map = NULL;
   w->done = true;

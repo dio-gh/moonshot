@@ -828,6 +828,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
                                           int64_t* first, int64_t* end, const char** detail) {
   const mp4_track_info* info = &track->info;
   const bool opus = sound->format == MP4_SOUND_OPUS;
+  MS_TRACE(AUDIO_MP4_SOUND, info->id, sound->format, skip_before_ns, index == NULL);
   const bool mp3 = sound->format == MP4_SOUND_MP3;
   const bool adpcm = pcm_s16_adpcm(sound->format);
   const bool flac = sound->format == MP4_SOUND_FLAC;
@@ -1097,6 +1098,8 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
   int next = 0;
   bool flac_changes = false;  // A FLAC sample's header changes the format.
   while (cursor && (next = mp4_cursor_next(cursor, &sample)) > 0) {
+    if (sample.chunk_unit || !(samples & 1023))
+      MS_TRACE(AUDIO_MP4_SOUND_WALK, samples, sample.offset, sample.size, sample.duration);
     if ((sample.chunk_unit || !(samples & 1023)) && keep_going && !keep_going(context)) {
       result = AUDIO_DECODE_STOPPED;
       goto done;
@@ -1311,6 +1314,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
     if (length < stop - m) stop = m + length;
   }
   r.frames = stop > m ? (uint64_t)(stop - m) : 0;
+  MS_TRACE(AUDIO_MP4_SOUND_PLAN, samples, r.frames, rate, channels);
   r.blocks = (r.frames + SOUND_BLOCK - 1) / SOUND_BLOCK;
   r.channels = channels;
   if (!r.frames) {
@@ -1385,6 +1389,10 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
       *detail = "Malformed MP4 audio sample table.";
       goto done;
     }
+    // A chunk may have one sample table entry per PCM frame (including
+    // chunked ADPCM). Trace packets, not every frame of a long prefix.
+    if (next && ((decoded && !chunked) || sample.chunk_unit || !(sample.media_ordinal & 1023)))
+      MS_TRACE(AUDIO_MP4_SOUND_PACKET, sample.media_ordinal, sample.offset, sample.size, sample.duration);
     if (opus && next) {
       ++ordinal;
       if (ordinal <= resume) continue;
@@ -1397,10 +1405,12 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
     if (chunked) {
       // A chunk is one packet of frames at its first sample's offset.
       if (pending && (!next || sample.chunk != chunk) && adpcm) {
+        MS_TRACE(AUDIO_MP4_SOUND_CHUNK, chunk, chunk_offset, chunk_frames, adpcm);
         // The chunk's packets as FFmpeg cuts them, each decoded in turn.
         uint64_t left = chunk_frames, at = chunk_offset, cut, bytes;
         while (step == AUDIO_DECODE_COMPLETE && f < stop &&
                mp4_adpcm_cut(sound, chunk_sample_size, left, &cut, &bytes)) {
+          MS_TRACE(AUDIO_MP4_ADPCM_CUT, at, bytes, cut, left);
           uint32_t n = 0;
           if (bytes > SOUND_MAX_PACKET_BYTES || !mp4_index_read(index, at, packet, bytes)) {
             *detail = "Could not read an MP4 ADPCM packet.";
@@ -1417,6 +1427,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
         }
         pending = false;
       } else if (pending && (!next || sample.chunk != chunk)) {
+        MS_TRACE(AUDIO_MP4_SOUND_CHUNK, chunk, chunk_offset, chunk_frames, adpcm);
         step = sound_packet(&r, &src, m, f, chunk_frames, NULL, chunk_offset);
         f += (int64_t)chunk_frames;
         pending = false;
@@ -1588,6 +1599,7 @@ static enum audio_decode_result run_sound(const struct mp4_audio_session* sessio
               native_opus_stream_checkpoint(stream, history, number, &point,
                                              r.filled ? INT64_MIN : r.skip_end)) {
             resume = point.next_packet;
+            MS_TRACE(AUDIO_MP4_OPUS_JUMP, ordinal, resume, point.decoded, point.ready_ns);
             f = point.decoded;
             sound_skip(&r);
           }
@@ -1622,6 +1634,7 @@ timing:
   *detail = "Unsupported MP4 audio timing.";
 done:
   mp4_cursor_free(cursor);
+  MS_TRACE(AUDIO_MP4_SOUND_END, number, sound->format, result, r.frames);
   free(own);
   free(packet);
   free(ordered);

@@ -1,6 +1,7 @@
 // Standalone RFC 4867 storage. Both decoders and the 48 kHz
 // resampler are the same modules linked by mp4-audio.c.
 #include "amr-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 
@@ -129,6 +130,7 @@ static enum audio_decode_result read_stream(FILE* file, int64_t start_ns,
     skip = start_ns / PERIOD_NS - lead;
   }
   int64_t blocks = 0;
+  MS_TRACE(AUDIO_AMR_RAW, start_ns, channels, wide, skip);
   for (;;) {
     if (live && !live(context)) {
       result = AUDIO_DECODE_STOPPED;
@@ -145,6 +147,7 @@ static enum audio_decode_result read_stream(FILE* file, int64_t start_ns,
       if (!length || length > sizeof frame || fread(frame + 1, 1, length - 1, file) != length - 1) {
         goto invalid;
       }
+      MS_TRACE(AUDIO_AMR_BLOCK, blocks, ch, length, emit != NULL);
       if (!emit) continue;
       if (decode(&states[ch], view(frame, length), view(mono, sizeof mono)) != samples) {
         goto invalid;

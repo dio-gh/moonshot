@@ -789,6 +789,8 @@ static bool emit_frame(struct extractor* extractor, const uint8_t* frame, size_t
   (void)keyframe;
   (void)source_offset;
   (void)stored_size;
+  MS_TRACE(WEBM_PACKET, extractor->packet_index, timestamp, source_offset, size);
+  MS_TRACE(WEBM_FLAGS, extractor->selected_track, keyframe, timed, stored_size);
   if (frame != extractor->packet) {
     // A decoded frame: the callbacks take the packet buffer.
     if (!reserve_packet(extractor, size)) return fail("allocating packet buffer failed");

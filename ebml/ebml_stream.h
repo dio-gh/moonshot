@@ -2,6 +2,7 @@
 #define MOONSHOT_EBML_STREAM_H
 
 // Include after the generated wuffs-ebml.c with WUFFS_IMPLEMENTATION defined.
+#include "../vp9/viewer/moon-trace.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -263,20 +264,25 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
     available = stream->chunk_size;
   }
   if (stream->read_live && !stream->read_live(stream->read_context)) {
+    MS_TRACE(EBML_CANCEL, src->meta.pos, src->meta.wi, available, 0);
     stream->io_error = true;
     return false;
   }
   if (stream->read_budget && available > *stream->read_budget) {
     available = *stream->read_budget;
     if (!available) {
+      MS_TRACE(EBML_BUDGET, src->meta.pos, src->meta.wi, stream->chunk_size, 0);
       stream->io_error = true;
       return false;
     }
   }
   size_t n;
   uint8_t* dst = wuffs_base__io_buffer__writer_pointer(src);
+  MS_TRACE(EBML_READ, src->meta.pos + src->meta.wi, available, stream->read_large != NULL,
+           stream->read_budget ? *stream->read_budget : UINT64_MAX);
   if (stream->read_large) {
     if (!stream->read_large(stream->large_context, stream->file, dst, available, &n)) {
+      MS_TRACE(EBML_READ_FAILED, src->meta.pos + src->meta.wi, available, 1, 0);
       stream->io_error = true;
       return false;
     }
@@ -287,10 +293,12 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
   src->meta.wi += n;
   if (ferror(stream->file)) {
     perror(EBML_STREAM_TOOL_NAME ": read input");
+    MS_TRACE(EBML_READ_FAILED, src->meta.pos + src->meta.wi - n, available, 0, n);
     stream->io_error = true;
     return false;
   }
   src->meta.closed = feof(stream->file) != 0;
+  MS_TRACE(EBML_READ_DONE, src->meta.pos + src->meta.wi - n, n, available, src->meta.closed);
   return true;
 }
 
@@ -476,6 +484,7 @@ static int ebml_stream_next(struct ebml_stream* stream,
       .master = info->kind != EBML_LEAF,
       .name = info->name,
   };
+  MS_TRACE(EBML_ELEMENT, element->id, header_offset, element->size, depth);
   return 1;
 }
 

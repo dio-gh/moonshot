@@ -2,6 +2,7 @@
 // sample words. ADPCM and G.711 share the decoder linked by mp4-audio.c.
 // Feed the same 48 kHz resampler and speaker matrix as the other adapters.
 #include "wave-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,8 @@ static enum audio_decode_result play(struct source* s, FILE* file, int64_t start
   }
   if (_fseeki64(file, (int64_t)s->offset, SEEK_SET)) goto read_error;
   uint64_t pos = 0, at = 0;
+  MS_TRACE(AUDIO_WAVE_TRACK, s->rate, s->channels, s->frames, s->block_size);
+  MS_TRACE(AUDIO_WAVE_SEEK, start_ns, resume, s->offset, s->block_frames);
   while (pos < s->frames) {
     if (live && !live(context)) {
       result = AUDIO_DECODE_STOPPED;
@@ -162,6 +165,7 @@ static enum audio_decode_result play(struct source* s, FILE* file, int64_t start
     }
     size_t size = s->size - at < s->block_size ? (size_t)(s->size - at) : s->block_size;
     size_t frames = (size_t)D(frames)(&s->header, size);
+    MS_TRACE(AUDIO_WAVE_BLOCK, pos, at, size, frames);
     if (fread(data, 1, size, file) != size) goto read_error;
     if (!frames || frames > s->block_frames || !decode_block(s, adpcm, data, size, pcm, frames)) {
       *detail = "Invalid WAVE or AU audio block.";

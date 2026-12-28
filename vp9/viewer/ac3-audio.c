@@ -2,6 +2,7 @@
 // dependent substreams and supplies the access unit's size and duration.
 // Decoding and presentation use the same path as AC-3 in Matroska and MP4.
 #include "ac3-audio.h"
+#include "moon-trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -113,6 +114,7 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
     history = audio_seek_history_open(file, AUDIO_POINT_AC3_RAW, 0, sizeof__wuffs_ac3__decoder());
   }
   uint64_t threshold = 0;
+  MS_TRACE(AUDIO_AC3_RAW, start_ns, size, emit != NULL, history != NULL);
   bool skipped = false;
   int64_t duration = 0;
   while (s->offset < s->size) {
@@ -124,6 +126,7 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
       return AUDIO_DECODE_ERROR;
     }
     uint32_t rate = H(sample_rate)(s->header), frames = H(blocks)(s->header) * 256;
+    MS_TRACE(AUDIO_AC3_FRAME, s->offset, length, rate, frames);
     bool first = !s->position;
     if (first) s->rate = rate;
     if (!rate || s->rate != rate || !frames || !time_at(s->position + frames, rate, &duration)) {
@@ -174,6 +177,7 @@ static enum audio_decode_result run(struct source* s, FILE* file, int64_t start_
       audio_seek_save(history, p, s->audio.decoder);
       if (first && threshold && time_at(threshold, rate, &p.ready_ns) &&
           audio_seek_resume(history, &p, s->audio.decoder)) {
+        MS_TRACE(AUDIO_AC3_JUMP, s->offset, p.offset, p.position, p.ready_ns);
         s->position = p.position;
         s->offset = p.offset;
         skipped = true;

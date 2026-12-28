@@ -51,6 +51,7 @@
 // MSVC STL headers, so containers here are small malloc-backed arrays.
 #define WIN32_LEAN_AND_MEAN
 #include "subtitle-render.h"
+#include "moon-trace.h"
 #include "../../subtitle/subtitle_track.h"
 
 #include <math.h>
@@ -230,12 +231,24 @@ bool same_raster(const raster_key& a, const raster_key& b) {
          a.layout_y == b.layout_y;
 }
 
+// A queued seek and the currently selected picture can share one raster.
+// Retargeting the queued seek need not supersede that selection as well.
+struct hint_target {
+  int64_t requested = 0;
+  bool selected = false;
+  bool superseded(int64_t previous, int64_t current) {
+    selected = requested == current || (selected && previous == current);
+    return !selected;
+  }
+};
+
 struct cache_entry {
   event_key ev{};
   raster_key rk{};
   uint64_t epoch = 0;       // last draw that wanted it
   bool failed = false;      // over budget or out of memory: retried later
   bool speculative = false; // never substitute a guessed animation state
+  hint_target hint;
   uint64_t fail_epoch = 0;
   uint64_t serial = 0;      // worker_total when it was inserted
   // Value.
@@ -387,6 +400,7 @@ struct job {
   uint64_t active_epoch = 0;  // last draw that found the event active
   int prio_class = 1;         // 0 active, 1 lookahead
   int64_t prio = 0;           // active: layer order; lookahead: start - t
+  hint_target hint;           // target of a speculative job (prio < 0)
   ~job() { free(block); }
 };
 
@@ -400,7 +414,7 @@ struct sub_renderer {
   // Guarded by lock.
   bool quit = false;
   bool idle = false;           // the worker found nothing to do
-  uint64_t epoch = 0;          // draw count
+  uint64_t epoch = 1;          // zero retires a hint, even before the first draw
   uint32_t font_gen = 0;
   vec<cache_entry*> cache;
   uint64_t cache_bytes = 0;
@@ -2486,7 +2500,9 @@ cache_entry* render_job(worker_ctx* w, const job* j) {
 DWORD WINAPI worker_main(void* param) {
   auto* r = static_cast<sub_renderer*>(param);
   worker_ctx* w = &r->w;
+  MS_TRACE(SUB_WORKER, 0, 0, 0, 0);
   worker_start(w);
+  MS_TRACE(SUB_WORKER_READY, w->ok, 0, 0, 0);
   vec<cache_entry*> dead_entries;
   vec<job*> dead_jobs;
   auto free_dead = [&] {
@@ -2504,11 +2520,13 @@ DWORD WINAPI worker_main(void* param) {
       vec<pending_font> adds;
       swap_vec(adds, r->pending_fonts);
       LeaveCriticalSection(&r->lock);
+      MS_TRACE(SUB_FONTS, request, clear, adds.size(), 0);
       if (clear) worker_clear_fonts(w);
       bool changed = clear;
       for (size_t i = 0; i < adds.size(); i++) changed |= worker_add_font(w, adds[i]);
       // Families resolved before may now resolve to the new fonts.
       if (changed) drop_font_entries(w);
+      MS_TRACE(SUB_FONTS_END, request, clear, adds.size(), changed);
       EnterCriticalSection(&r->lock);
       if (!changed) continue;  // leave valid rasters in place on rejection
       r->clear_done = request;
@@ -2582,7 +2600,9 @@ DWORD WINAPI worker_main(void* param) {
     w->cache_bytes = r->cache_bytes;
     LeaveCriticalSection(&r->lock);
     free_dead();
+    MS_TRACE(SUB_RASTER, best->e.start_ns, best->e.end_ns, best->rk.box_w, best->rk.box_h);
     cache_entry* c = render_job(w, best);
+    MS_TRACE(SUB_RASTER_END, best->e.start_ns, best->e.end_ns, c->failed, c->bytes);
     EnterCriticalSection(&r->lock);
     HWND notify = nullptr;
     if (r->current_cancelled || r->quit || !r->cache.push(c)) {
@@ -2590,6 +2610,7 @@ DWORD WINAPI worker_main(void* param) {
     } else {
       c->epoch = best->epoch;
       c->speculative = best->prio < 0;
+      c->hint = best->hint;
       c->fail_epoch = r->epoch;
       r->cache_bytes += c->bytes;
       r->worker_total++;
@@ -2662,6 +2683,7 @@ extern "C" bool sub_renderer_add_font_borrowed(struct sub_renderer* r, const voi
 
 static void clear_fonts(struct sub_renderer* r, bool wait) {
   if (!r) return;
+  MS_TRACE(SUB_CLEAR_FONTS, wait, 0, 0, 0);
   EnterCriticalSection(&r->lock);
   // Fonts not yet registered are simply dropped.
   for (size_t i = 0; i < r->pending_fonts.size(); i++) {
@@ -2679,6 +2701,7 @@ static void clear_fonts(struct sub_renderer* r, bool wait) {
   while (wait && r->clear_done != r->clear_request && !r->quit)
     SleepConditionVariableCS(&r->settled, &r->lock, INFINITE);
   LeaveCriticalSection(&r->lock);
+  MS_TRACE(SUB_CLEAR_FONTS_END, wait, 0, 0, 0);
 }
 
 extern "C" void sub_renderer_clear_fonts(struct sub_renderer* r) {
@@ -2699,7 +2722,9 @@ extern "C" void sub_renderer_destroy(struct sub_renderer* r) {
   LeaveCriticalSection(&r->lock);
   // The worker finishes the raster in progress, then releases its fonts and
   // GDI+.
+  MS_TRACE(SUB_WORKER_JOIN, 0, 0, 0, 0);
   WaitForSingleObject(r->thread, INFINITE);
+  MS_TRACE(SUB_WORKER_JOIN_END, 0, 0, 0, 0);
   CloseHandle(r->thread);
   restore_blit(r);
   for (size_t i = 0; i < r->cache.size(); i++) delete r->cache[i];
@@ -2745,27 +2770,55 @@ extern "C" void sub_renderer_get_stats(const struct sub_renderer* r,
   *stats = r->stats;
 }
 
-static bool prepare_seek(sub_renderer* r, const sub_track* track, int64_t t, const sub_event* draft) {
+static bool prepare_seek(sub_renderer* r, const sub_track* track, int64_t t, int64_t selected,
+                         const sub_event* draft,
+                         const raster_key* opening = nullptr) {
   if (!r || !track) return true;
-  if (!TryEnterCriticalSection(&r->lock)) return false;
-  const raster_key& rk = r->last_raster;
-  // Supersede only snapshots made by a previous hint. The worker owns
-  // any in-flight copy and will discard it in the usual eviction pass.
-  for (uint32_t i = 0; i < r->seek_count; i++) {
-    if (cache_entry* c = find_entry(r, r->seek[i], rk)) c->epoch = 0;
+  if (!TryEnterCriticalSection(&r->lock)) {
+    MS_TRACE(SUB_PREPARE_BUSY, t, draft != nullptr, 0, 0);
+    return false;
   }
-  if (r->current && r->current->prio < 0) r->current->epoch = 0;
+  const int64_t previous = r->last_time;
+  if (opening) {
+    // A real paint, if already serviced, wins over the startup hint.
+    if (r->last_track) {
+      LeaveCriticalSection(&r->lock);
+      return true;
+    }
+    r->last_track = track;
+    r->last_time = t;
+    r->last_raster = *opening;
+    r->last_raster.font_gen = r->font_gen;
+    MS_TRACE(SUB_OPENING, t, opening->box_w, opening->box_h, track->event_count);
+  } else if (!draft && track == r->last_track) {
+    // The decoder can select A, then receive a request for B before A's
+    // paint. Keep A until painted and let its repaint carry B's hint.
+    r->last_time = selected;
+  }
+  const raster_key& rk = r->last_raster;
+  // Supersede only speculative work outside the selected picture.
+  // Never authorize a fallback from a hint. Only an exact draw can
+  // promote it, even if a series of seeks never allows a paint.
+  bool cleanup = false;
+  for (size_t i = 0; i < r->cache.size(); i++) {
+    cache_entry* c = r->cache[i];
+    if (c->speculative && c->hint.superseded(previous, r->last_time)) {
+      c->epoch = 0;
+      cleanup = true;
+    }
+  }
+  if (r->current && r->current->prio < 0 && r->current->hint.superseded(previous, r->last_time))
+    r->current->epoch = 0;
   for (size_t i = 0; i < r->jobs.size();) {
     job* j = r->jobs[i];
-    if (j->prio < 0) {
+    if (j->prio < 0 && j->hint.superseded(previous, r->last_time)) {
       r->jobs[i] = r->jobs.back();
       r->jobs.n--;
       delete j;
     } else i++;
   }
-  const bool cleanup = r->seek_count != 0;
   r->seek_count = 0;
-  if (track == r->last_track && (draft || t != r->last_time) && rk.font_gen == r->font_gen) {
+  if (track == r->last_track && (opening || draft || t != r->last_time) && rk.font_gen == r->font_gen) {
     size_t budget = 64u << 10;
     uint32_t before = draft ? UINT32_MAX : sub_track_after(track, t);
     for (uint32_t n = 0; n < (draft ? 1u : kSeekEvents) && budget; n++) {
@@ -2790,10 +2843,9 @@ static bool prepare_seek(sub_renderer* r, const sub_track* track, int64_t t, con
         key.source_offset = e->source_offset;
       }
       if (cache_entry* c = find_entry(r, key, rk)) {
-        if (!c->epoch) {
-          c->epoch = r->epoch;
-          r->seek[r->seek_count++] = key;
-        }
+        c->epoch = r->epoch;
+        if (c->speculative) c->hint.requested = t;
+        r->seek[r->seek_count++] = key;
         continue;
       }
       job* j = find_job(r, key, rk);
@@ -2806,27 +2858,37 @@ static bool prepare_seek(sub_renderer* r, const sub_track* track, int64_t t, con
         }
         j->prio = -1;  // After visible text, before ordinary lookahead.
       }
-      if (j->prio < 0) {
-        j->epoch = r->epoch;
-        r->seek[r->seek_count++] = key;
-      }
+      j->epoch = r->epoch;
+      if (j->prio < 0) j->hint.requested = t;
+      r->seek[r->seek_count++] = key;
     }
   }
   if (cleanup || r->seek_count) {
     r->idle = false;
     WakeConditionVariable(&r->wake);
   }
+  MS_TRACE(SUB_PREPARE, t, draft != nullptr, r->seek_count, r->jobs.size());
   LeaveCriticalSection(&r->lock);
   return true;
 }
 
-extern "C" bool sub_renderer_prepare_seek(struct sub_renderer* r, const sub_track* track, int64_t t) {
-  return !track || !track->events || prepare_seek(r, track, t, nullptr);
+extern "C" void sub_renderer_prepare_opening(struct sub_renderer* r, const sub_track* track,
+                                               int64_t t, int width, int height) {
+  if (!r || !track || width <= 0 || height <= 0 || width > 32768 || height > 32768) return;
+  int px, py;
+  play_res(track, &px, &py);
+  const raster_key opening = {width, height, px, py, 0, track->layout_res_x, track->layout_res_y};
+  prepare_seek(r, track, t, t, nullptr, &opening);
+}
+
+extern "C" bool sub_renderer_prepare_seek(struct sub_renderer* r, const sub_track* track,
+                                           int64_t t, int64_t selected) {
+  return !track || !track->events || prepare_seek(r, track, t, selected, nullptr);
 }
 
 extern "C" void sub_renderer_prepare_draft(struct sub_renderer* r, const sub_track* track,
                                             const sub_event* draft) {
-  if (draft && draft->source_offset) prepare_seek(r, track, draft->start_ns, draft);
+  if (draft && draft->source_offset) prepare_seek(r, track, draft->start_ns, 0, draft);
 }
 
 extern "C" int sub_renderer_draw(struct sub_renderer* r, HDC canvas, RECT box,
@@ -2838,6 +2900,7 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
                                        const struct sub_track* track, int64_t t,
                                        uint32_t storage_w, uint32_t storage_h, int reverse) {
   if (!r) return 0;
+  MS_TRACE(SUB_DRAW, t, track ? track->track_number : 0, track ? track->event_count : 0, reverse);
   r->stats = sub_renderer_stats{};
   const int64_t box_w64 = (int64_t)box.right - box.left, box_h64 = (int64_t)box.bottom - box.top;
   if (!track || !track->events || !track->event_count) {
@@ -2845,6 +2908,7 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
     if (r->cache.size() || r->jobs.size() || r->current) drop_all_locked(r);
     fill_stats_locked(r);
     LeaveCriticalSection(&r->lock);
+    MS_TRACE(SUB_DRAW_END, t, 0, 0, 0);
     return 0;
   }
   if (box_w64 <= 0 || box_h64 <= 0 || box_w64 > 32768 || box_h64 > 32768) return 0;
@@ -2867,6 +2931,7 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
   }
   EnterCriticalSection(&r->lock);
   const uint64_t epoch = ++r->epoch;
+  MS_TRACE(SUB_DRAW_LAYOUT, t, epoch, r->stats.active, r->stats.active_total);
   const raster_key rk = {box_w, box_h, px, py, r->font_gen, lx, ly};
   // A status repaint of the old picture must not evict the seek hint.
   // The actual landing always goes through normal selection below.
@@ -3120,5 +3185,6 @@ extern "C" int sub_renderer_draw_video(struct sub_renderer* r, HDC canvas, RECT 
   fill_stats_locked(r);
   LeaveCriticalSection(&r->lock);
   r->stats.drawn = (uint32_t)drawn;
+  MS_TRACE(SUB_DRAW_END, t, drawn, r->stats.pending, r->stats.fallback);
   return drawn;
 }
