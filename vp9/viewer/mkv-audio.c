@@ -3267,6 +3267,8 @@ static enum audio_decode_result run_audio(FILE* source, uint64_t id, int64_t ski
         &run->out, run->track.rate, run->track.channels,
         format->channels > 1 ? &format->matrix : NULL);
     if (*detail) goto done;
+    run->out.keep_going = keep_going;
+    run->out.keep_context = context;
   }
   if (skip_before_ns != INT64_MIN) {
     run->lc_requested = id;

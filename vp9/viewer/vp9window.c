@@ -157,8 +157,8 @@ struct playback {
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
   struct wave* wave;
   struct wave_scan* wave_worker;
-  bool wave_tried, wave_interested;
-  uint64_t wave_drawn;
+  bool wave_tried, wave_subtitles;
+  uint64_t wave_drawn, wave_due;
 #endif
   struct thumbnail_worker* thumbnail;
   struct thumbnail_feed* thumbnail_feed;
@@ -2830,10 +2830,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.3.0-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.3.1-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.3.0-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.3.1-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -3601,6 +3601,9 @@ static bool draw_subtitles(struct playback* play, HDC canvas, RECT box, const st
 // video stream is selectable today. Do not count disabled/unsupported tracks.
 // No window calls while holding a media or subtitle lock.
 static void refresh_track_status(struct playback* play) {
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  play->wave_subtitles = false;
+#endif
   struct selected_names names = {0};
   wchar_t audio[48] = {0}, subtitles[72] = {0};
   const wchar_t* video = play->visible.pixels ? codec_label(&play->visible) : NULL;
@@ -3643,6 +3646,9 @@ static void refresh_track_status(struct playback* play) {
       }
     }
     viewer_selected_subtitle(track, &names);
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+    play->wave_subtitles = track != NULL;
+#endif
     sub_index_unlock(play->subs);
     if (label) {
       swprintf(subtitles, sizeof subtitles / sizeof *subtitles,
@@ -6281,16 +6287,24 @@ static void paint(struct playback* play) {
                    area.right - margin, area.bottom};
     DrawTextW(canvas, text, -1, &status, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
   }
+  refresh_track_status(play);
+  int message_bottom = area.bottom;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  if (controls && (play->notice || play->audio_note)) {
+    int top = play->fullscreen ? max(0, area.bottom - control_height(play)) : area.bottom;
+    int waveform_height = control_wave_extent(play, top, (int)dpi);
+    if (waveform_height) message_bottom = max(3 * margin, top - waveform_height);
+  }
+#endif
   if (play->notice) {
-    RECT box = {margin, area.bottom - margin * 3, area.right - margin, area.bottom - margin};
+    RECT box = {margin, message_bottom - margin * 3, area.right - margin, message_bottom - margin};
     DrawTextW(canvas, play->notice, -1, &box, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
   }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (play->audio_note) {
-    TextOutA(canvas, margin, area.bottom - margin * 2, play->audio_note, lstrlenA(play->audio_note));
+    TextOutA(canvas, margin, message_bottom - margin * 2, play->audio_note, lstrlenA(play->audio_note));
   }
 #endif
-  refresh_track_status(play);
   if (controls) {
     RECT client = area;
     client.bottom = client_height;

@@ -863,6 +863,10 @@ static inline enum audio_decode_result aac_pcm_emit(struct aac_pcm_output* out,
     }
     pcm = out->mixed;
   }
+  // One decoded block can yield several PCM callbacks. Fractional
+  // resampling already polls before every pull, including the final drain.
+  if (out->keep_going && !out->fractional && !out->keep_going(out->keep_context))
+    return AUDIO_DECODE_STOPPED;
   return emit(context, pcm, frames, out->layout, pts) ? AUDIO_DECODE_COMPLETE
                                                          : AUDIO_DECODE_STOPPED;
 }

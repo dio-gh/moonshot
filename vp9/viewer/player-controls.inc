@@ -663,12 +663,20 @@ static SIZE control_preview_size(RECT seek, int dpi) {
   return (SIZE){0};
 }
 
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+#include "player-wave.inc"
+#endif
+
 static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT pointer,
                          struct control_timeline t, const struct control_marks* marks,
                          const struct strip_key* k, bool status_clipped) {
   int dpi = k->dpi;
   int height = MulDiv(22, dpi, 96), gap = max(1, MulDiv(3, dpi, 96));
-  int bottom = seek.top - gap, limit = seek.right - seek.left;
+  RECT space = seek;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  space.top -= control_wave_extent(play, seek.top, dpi);
+#endif
+  int bottom = space.top - gap, limit = seek.right - seek.left;
   if (bottom < height || limit <= 2 * gap) {
     thumbnail_cancel(play);
     return;
@@ -680,7 +688,7 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
       (play->thumbnail && play->thumbnail->grid.first))) {
     bool known = t.end > t.first;
     int64_t target = known ? control_scrub_time(t, seek, pointer.x) : INT64_MIN;
-    SIZE preview = control_preview_size(seek, dpi);
+    SIZE preview = control_preview_size(space, dpi);
     image = thumbnail_request(play, target, preview.cx, preview.cy);
     wchar_t time[32], sample[32];
     time[0] = 0;
@@ -713,9 +721,9 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   if (size.cx > width - 2*gap) {
     RECT lines = {0, 0, width - 2*gap, 0};
     DrawTextW(canvas, text, -1, &lines, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    int space = bottom - picture - 2*gap - (image ? seek.top / 8 : 0);
-    if (size.cy > 0 && lines.bottom > size.cy && space >= 2*size.cy) {
-      height = min(lines.bottom, (space / size.cy) * size.cy) + 2*gap;
+    int room = bottom - picture - 2*gap - (image ? space.top / 8 : 0);
+    if (size.cy > 0 && lines.bottom > size.cy && room >= 2*size.cy) {
+      height = min(lines.bottom, (room / size.cy) * size.cy) + 2*gap;
       wrap = true;
     }
   }
@@ -744,10 +752,6 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   if (previous) SelectObject(canvas, previous);
 }
 
-#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-#include "player-wave.inc"
-#endif
-
 struct strip_cache {
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
   struct control_wave wave;
@@ -764,7 +768,7 @@ struct strip_cache {
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
 static bool control_wave_animating(struct playback* play) {
   const struct control_wave* w = play->strip ? &play->strip->wave : NULL;
-  return w && w->visible && play->controls_hover && !play->controls_volume &&
+  return w && w->visible &&
          ((w->valid && w->reference != w->target) ||
           (w->retry && GetTickCount64() >= w->retry));
 }
@@ -1008,8 +1012,7 @@ static int draw_strip(struct playback* play, HDC canvas, RECT area, int dpi,
   int x = -1;
   RECT rail = l.seek;
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-  // Raw pointer tests keep a captured, clamped seek outside the rail
-  // from reactivating the graph. The hint overlays the graph.
+  // The graph follows panel visibility, independent of the current hit.
   RECT graph = control_wave_box(play, &l, dpi);
   if (cache) cache->wave.visible = !IsRectEmpty(&graph);
   if (cache && cache->wave.visible) control_wave_draw(play, canvas, graph, t, &cache->wave);

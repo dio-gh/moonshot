@@ -1298,6 +1298,8 @@ planned:
   *detail = aac_pcm_output_open(&resampled, track.rate, format->channels,
                                 format->channels > 1 ? &format->matrix : NULL);
   if (*detail) goto done;
+  resampled.keep_going = keep_going;
+  resampled.keep_context = context;
   if (!timestamp(&track, 0, &resampled.origin_ns)) {
     *detail = "MP4 audio timestamp exceeds the playback clock range.";
     goto done;

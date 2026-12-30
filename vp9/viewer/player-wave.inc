@@ -37,24 +37,34 @@ static void control_wave_close(struct control_wave* w) {
   memset(w, 0, sizeof *w);
 }
 
-// Draw inside the picture. The hit rectangle, chapter ticks, image size
-// and strip allocation stay unchanged. Draw the preview card over this
-// layer without moving either the card or the normal scrubber.
+// The graph belongs to the panel, but uses its own transparent layer.
+// Reserve its height even while the worker is preparing the first bins,
+// so the preview card doesn't jump when data arrives. The seek hit area
+// and picture aspect fit are independent of this reservation.
+static int control_wave_extent(const struct playback* play, int top, int dpi) {
+  if (!vp9_wave_requested || !play->controls_audio || (play->wave_tried && !play->wave) ||
+      (play->fullscreen && !play->controls_hover && !play->controls_seek && !play->controls_volume))
+    return 0;
+  // Keep the entire label even in a short client. The card can drop its
+  // image before giving up the time. Never change height per subtitle cue.
+  int label = MulDiv(22, dpi, 96) + max(1, MulDiv(3, dpi, 96));
+  int height = min(min(96, MulDiv(48, dpi, 96)), min(top / 3, top - label));
+  if (play->wave_subtitles) height = min(height, max(8, min(MulDiv(18, dpi, 96), top / 40)));
+  return height >= 8 ? height : 0;
+}
+
 static RECT control_wave_box(struct playback* play, const struct control_layout* l, int dpi) {
-  POINT pointer = {play->controls_x, play->controls_y};
-  if (!play->wave || !play->controls_audio || !play->controls_hover || play->controls_volume ||
-      !PtInRect(&l->seek, pointer) || l->seek.right - l->seek.left <= 2) return (RECT){0};
-  int height = min(96, min(MulDiv(48, dpi, 96), l->seek.top / 3));
-  if (height < max(8, MulDiv(12, dpi, 96))) return (RECT){0};
+  int height = control_wave_extent(play, l->seek.top, dpi);
+  if (!height || !play->wave || l->seek.right - l->seek.left <= 2) return (RECT){0};
   return (RECT){l->seek.left + 1, l->seek.top - height, l->seek.right - 1, l->seek.top};
 }
 
 static void control_wave_palette(struct control_wave* w) {
   static const uint32_t ink[8][3] = {
-      {0x3183A1u, 0x66BDD6u, 0xADE7F7u}, {0xA9592Du, 0xEDA571u, 0xFFDCB8u},
-      {0x618D3Eu, 0xA6CD7Du, 0xDAF6BAu}, {0x7E59B2u, 0xC0A2EFu, 0xEAD9FFu},
-      {0xAD415Au, 0xE28B9Du, 0xFFD8E1u}, {0x30896Eu, 0x6ECAAAu, 0xBFF7E4u},
-      {0xA2842Cu, 0xDFC571u, 0xFFF0B7u}, {0x4768ACu, 0x8FA8EEu, 0xD4DEFFu}};
+      {0x299ACA, 0x61D3FA, 0xB8F2FF}, {0xDA733C, 0xFFAD67, 0xFFE0AE},
+      {0x78AB42, 0xABE36A, 0xDDFFAC}, {0x976BDA, 0xC69DFF, 0xEAD8FF},
+      {0xD85077, 0xFF94A9, 0xFFD9E2}, {0x24AA86, 0x64E8BF, 0xC0FFF1},
+      {0xC29B2B, 0xFFDC61, 0xFFF4AE}, {0x577FDE, 0x92B2FF, 0xD6E4FF}};
   for (unsigned c = 0; c < 8; ++c) {
     for (unsigned i = 0; i <= 256; ++i) {
       unsigned half = i > 128;
@@ -155,7 +165,7 @@ static void control_wave_raster(struct control_wave* w) {
     for (unsigned c = 0; c < w->channels; ++c) total += curves[c].activity;
     unsigned extent = control_wave_height(total, w->reference, height);
     if (!extent) continue;
-    unsigned opacity = 79 + (coverage * 79 + 127) / 255;
+    unsigned opacity = 144 + (coverage * 88 + 127) / 255;
     unsigned r = 0, g = 0, b = 0, alpha = 0;
     unsigned sum = 0, from = 0;
     for (unsigned c = 0; c < w->channels; ++c) {
@@ -198,7 +208,7 @@ static bool control_wave_room(struct control_wave* w, unsigned width, unsigned h
   if (!width || !height || width > 32768 || height > 96) return false;
   if (width <= w->columns && height <= w->rows) return true;
   unsigned cols = max(w->columns, (width + 255) & ~255u);
-  unsigned rows = max(w->rows, height);
+  unsigned rows = max(w->rows, (height + 31) & ~31u);
   struct wave_bin* bins = malloc(cols * sizeof *bins);
   struct control_curve* curves = malloc(cols * 8 * sizeof *curves);
   uint32_t* pixels = malloc(cols * rows * sizeof *pixels);
@@ -217,6 +227,8 @@ static bool control_wave_room(struct control_wave* w, unsigned width, unsigned h
   w->pixels = pixels;
   w->columns = cols;
   w->rows = rows;
+  w->next_view = w->retry = 0;
+  w->delay = 0;
   w->valid = false;
   return true;
 }
@@ -244,16 +256,16 @@ static bool control_wave_draw(struct playback* play, HDC canvas, RECT box,
     w->end = t.end;
     w->visible = true;
   }
-  if (w->width != width || w->height != height) {
+  bool dirty = w->height != height;
+  w->height = height;
+  if (w->width != width) {
     w->width = width;
-    w->height = height;
     w->valid = false;
     w->next_view = 0;
     w->delay = 0;
   }
   uint64_t now = GetTickCount64();
   unsigned target = w->target;
-  bool dirty = false;
   if (!w->valid || w->epoch != epoch) {
     // Coalesce updates while indexing. Never wait for the PCM worker.
     // A final skipped or contended update must retry even when paused.

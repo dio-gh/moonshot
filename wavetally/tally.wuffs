@@ -8,11 +8,54 @@ pub func add_s16!(dst: slice base.u8, src: roslice base.u8, channels: base.u32) 
     var peak : base.u64
     var sum : base.u64
     var n : base.u32
+    var stride : base.u64[..= 16]
+    var pos : base.u32
     if (args.channels < 1) or (args.channels > 8) {
         return false
     }
     if args.dst.length() < ((args.channels as base.u64) * 10) {
         return false
+    }
+    // The viewer accumulates separate, non-overlapping PCM and level
+    // buffers. For complete groups keep one channel in registers, avoiding
+    // a load/store of its running totals on every sample. The local sum
+    // is bounded by 2^33 samples times 2^30. Saturate once on publication.
+    stride = (args.channels as base.u64) * 2
+    if (stride > 0) and (args.src.length() >= 16) and
+            (args.src.length() <= 0x4_0000_0000) and ((args.src.length() % stride) == 0) {
+        rec = args.dst
+        while n < args.channels {
+            if (rec.length() < 10) or (n >= 8) or (args.src.length() < 16) {
+                return false
+            }
+            pos = n * 2
+            if (pos as base.u64) > args.src.length() {
+                return false
+            }
+            pcm = args.src[(pos as base.u64) ..]
+            peak = rec[8 .. 10].peek_u16le() as base.u64
+            sum = 0
+            while pcm.length() >= 2 {
+                mag = pcm[.. 2].peek_u16le() as base.u64
+                if (mag >= 32768) and (mag <= 65535) {
+                    mag = 65536 - mag
+                }
+                sum ~mod+= mag ~mod* mag
+                peak = peak.max(no_less_than: mag)
+                if stride > pcm.length() {
+                    break
+                }
+                pcm = pcm[stride ..]
+            }
+            if rec.length() < 10 {
+                return false
+            }
+            rec[.. 8].poke_u64le!(a: sum ~sat+ rec[.. 8].peek_u64le())
+            rec[8 .. 10].poke_u16le!(a: (peak & 65535) as base.u16)
+            rec = rec[10 ..]
+            n ~mod+= 1
+        }
+        return true
     }
     pcm = args.src
     while pcm.length() > 0 {

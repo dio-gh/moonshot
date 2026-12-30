@@ -622,6 +622,8 @@ static enum audio_decode_result run_audio(struct stream* s, int64_t skip_before_
   *detail = aac_pcm_output_open(&out, format->rate, format->channels,
                                 format->channels > 1 ? &format->matrix : NULL);
   if (*detail) goto done;
+  out.keep_going = keep_going;
+  out.keep_context = context;
   out.origin_ns = 0;
 
   // The skip threshold, in samples.
@@ -831,6 +833,8 @@ static enum audio_decode_result run_adif(struct stream* s,
   *detail = aac_pcm_output_open(&out, format.rate, format.channels,
                                 format.channels > 1 ? &format.matrix : NULL);
   if (*detail) goto done;
+  out.keep_going = keep_going;
+  out.keep_context = context;
   out.origin_ns = 0;
   // ADIF has no cheap restart points. The old seek decoded the entire
   // stream to build a temporary block index and decoded the suffix again.

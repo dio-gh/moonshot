@@ -6,6 +6,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 enum {
   WF_HOP = 1024,
@@ -213,14 +216,37 @@ static void wf_transform(wf_plan* p, unsigned ch, unsigned off, unsigned n, doub
   const float* y = ch + 1 < p->channels ? p->stream[ch + 1].x + off : NULL;
   const float* w = p->window + off;
   unsigned stride = WF_N / n;
-  for (unsigned j = 0; j < n; ++j) {
-    unsigned k = p->reversed[j * stride];
-    re[j] = x[k] * w[k];
-    im[j] = y ? y[k] * w[k] : 0;
+  // The reverse-order neighbors for the first, unity butterfly are
+  // separated by n/2 in the input. Read one permutation index per pair
+  // and consume the two windowed values before storing either result.
+  for (unsigned j = 0; j < n; j += 2) {
+    unsigned k = p->reversed[j * stride], h = k + n / 2;
+    float a = x[k] * w[k], b = x[h] * w[h];
+    float c = y ? y[k] * w[k] : 0, d = y ? y[h] * w[h] : 0;
+    re[j] = a + b; im[j] = c + d;
+    re[j+1] = a - b; im[j+1] = c - d;
   }
-  for (unsigned half = 1; half < n; half *= 2) {
+  for (unsigned half = 2; half < n; half *= 2) {
     for (unsigned a = 0; a < n; a += 2 * half) {
-      for (unsigned j = 0; j < half; ++j) {
+      unsigned j = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+      // Four independent butterflies per SSE2 vector. Keep the scalar
+      // operation order, including separate multiplies before each sum.
+      for (; j + 4 <= half; j += 4) {
+        unsigned b = a + j, c = b + half;
+        __m128 wr = _mm_loadu_ps(p->cosines + half + j);
+        __m128 wi = _mm_loadu_ps(p->sines + half + j);
+        __m128 cr = _mm_loadu_ps(re + c), ci = _mm_loadu_ps(im + c);
+        __m128 br = _mm_loadu_ps(re + b), bi = _mm_loadu_ps(im + b);
+        __m128 r = _mm_sub_ps(_mm_mul_ps(cr, wr), _mm_mul_ps(ci, wi));
+        __m128 i = _mm_add_ps(_mm_mul_ps(cr, wi), _mm_mul_ps(ci, wr));
+        _mm_storeu_ps(re + c, _mm_sub_ps(br, r));
+        _mm_storeu_ps(im + c, _mm_sub_ps(bi, i));
+        _mm_storeu_ps(re + b, _mm_add_ps(br, r));
+        _mm_storeu_ps(im + b, _mm_add_ps(bi, i));
+      }
+#endif
+      for (; j < half; ++j) {
         unsigned b = a + j, c = b + half;
         float wr = p->cosines[half + j], wi = p->sines[half + j];
         float r = re[c] * wr - im[c] * wi;

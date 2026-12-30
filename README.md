@@ -89,9 +89,10 @@ line shows the selected tracks, names when available, track counts and
 remaining and elapsed time. The mouse wheel adjusts the volume. Volume
 controls are disabled when no audio is available.
 
-Hover over the timeline to see audio levels. The waveform fills in as
-Moonshot reads and decodes audio in the background. Use `--no-waveform`
-to skip that extra work.
+Audio levels appear above the timeline whenever the controls are visible.
+Move the pointer over the timeline to see a preview above the waveform.
+Moonshot fills in the graph in the background. Use `--no-waveform` to skip
+that extra work.
 
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each picture fits within two thirds of the display, keeping its

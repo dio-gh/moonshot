@@ -145,6 +145,30 @@ pri func long_synthesis.transform!(long: base.bool, start: base.u32[..= 896]) {
     }
 }
 
+// Normalized butterflies and post-rotation have |a| <= 2^61,
+// |b| <= 2^62. Split each signed word into an unsigned low half and
+// signed high half. The middle sum including carry and 2^61 rounding
+// bias has magnitude < (2^29+2^30)*2^32 + 2^33 < 2^63. Thus one signed
+// shift suffices. Discarding the bottom 32 bits cannot change rounding
+// since the remaining divisor and bias are both multiples of 2^32.
+// Preserve generic mul_shift for the unnormalized pre-rotation.
+pri func long_synthesis.rotated(a: base.u64, b: base.u64) base.u64 {
+    var a0 : base.u64
+    var a1 : base.u64
+    var b0 : base.u64
+    var b1 : base.u64
+    var mid : base.u64
+
+    a0 = args.a & 0xFFFF_FFFF
+    b0 = args.b & 0xFFFF_FFFF
+    a1 = this.util.sign_extend_rshift_u64(a: args.a, n: 32)
+    b1 = this.util.sign_extend_rshift_u64(a: args.b, n: 32)
+    mid = ((a0 ~mod* b0) >> 32) ~mod+ 0x2000_0000
+    mid ~mod+= a0 ~mod* b1
+    mid ~mod+= a1 ~mod* b0
+    return ((a1 ~mod* b1) ~mod<< 2) ~mod+ this.util.sign_extend_rshift_u64(a: mid, n: 30)
+}
+
 pri func long_synthesis.transform_core!(long: base.bool, start: base.u32[..= 896], peak: base.u64) {
     var n2     : base.u32[..= 1024]
     var n4     : base.u32[..= 512]
@@ -222,10 +246,19 @@ pri func long_synthesis.transform_core!(long: base.bool, start: base.u32[..= 896
                 o = (e ~mod+ half) & 511
                 a = this.re[o]
                 b = this.im[o]
-                tr = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
-                        this.wide.mul_shift(a: b, b: s, shift: 62)
-                ti = this.wide.mul_shift(a: a, b: s, shift: 62) ~mod+
-                        this.wide.mul_shift(a: b, b: c, shift: 62)
+                // Unit and quarter-turn twiddles are exact in Q62.
+                if phase == 0 {
+                    tr = a
+                    ti = b
+                } else if phase == 2048 {
+                    tr = (0 as base.u64) ~mod- b
+                    ti = a
+                } else {
+                    tr = this.rotated(a: a, b: c) ~mod-
+                            this.rotated(a: b, b: s)
+                    ti = this.rotated(a: a, b: s) ~mod+
+                            this.rotated(a: b, b: c)
+                }
                 er = this.re[e]
                 ei = this.im[e]
                 this.re[e] = er ~mod+ tr
@@ -257,10 +290,10 @@ pri func long_synthesis.transform_core!(long: base.bool, start: base.u32[..= 896
         a = this.re[j]
         b = this.im[j]
         // Element 2j is the real part and element 2j+1 the imaginary part.
-        this.samples[(n4 ~mod+ (2 * j)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
-                this.wide.mul_shift(a: b, b: s, shift: 62)
-        tr = ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
-                this.wide.mul_shift(a: a, b: s, shift: 62)
+        this.samples[(n4 ~mod+ (2 * j)) & 2047] = this.rotated(a: a, b: c) ~mod-
+                this.rotated(a: b, b: s)
+        tr = ((0 as base.u64) ~mod- this.rotated(a: b, b: c)) ~mod-
+                this.rotated(a: a, b: s)
 
         o = (n8 ~mod+ k) & 511
         if args.long {
@@ -272,11 +305,11 @@ pri func long_synthesis.transform_core!(long: base.bool, start: base.u32[..= 896
         }
         a = this.re[o]
         b = this.im[o]
-        this.samples[(n4 ~mod+ (2 * o)) & 2047] = this.wide.mul_shift(a: a, b: c, shift: 62) ~mod-
-                this.wide.mul_shift(a: b, b: s, shift: 62)
+        this.samples[(n4 ~mod+ (2 * o)) & 2047] = this.rotated(a: a, b: c) ~mod-
+                this.rotated(a: b, b: s)
         this.samples[(n4 ~mod+ ((2 * j) + 1)) & 2047] =
-                ((0 as base.u64) ~mod- this.wide.mul_shift(a: b, b: c, shift: 62)) ~mod-
-                this.wide.mul_shift(a: a, b: s, shift: 62)
+                ((0 as base.u64) ~mod- this.rotated(a: b, b: c)) ~mod-
+                this.rotated(a: a, b: s)
         this.samples[(n4 ~mod+ ((2 * o) + 1)) & 2047] = tr
         k += 1
     }

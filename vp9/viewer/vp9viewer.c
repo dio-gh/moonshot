@@ -485,7 +485,7 @@ static int usage(FILE* output, int status) {
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
         L"--flight-log FILE records timing and media structure to a new compressed file.\n"
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-        L"Hover over the timeline to see audio levels. --no-waveform disables this feature.\n"
+        L"Audio levels appear above the timeline. --no-waveform hides them.\n"
 #endif
 #ifdef WUFFS_VIEWER_AVC
         L"--strict-seek verifies Matroska Cluster boundaries before jumping.\n"
@@ -514,7 +514,7 @@ static int usage(FILE* output, int status) {
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         "A cycles audio tracks. S cycles subtitles.\n"
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-        "Hover over the timeline to see audio levels. --no-waveform disables this feature.\n"
+        "Audio levels appear above the timeline. --no-waveform hides them.\n"
 #endif
         "Up, Down or the mouse wheel adjust volume. M toggles mute.\n--no-settings skips loading and saving mute, volume and loop.\n"
         "I toggles frame information. D opens diagnostics. E exports PNG. Escape or Q closes the window.\n"
@@ -1059,9 +1059,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   MS_TRACE(PLAYER_START, threads, ahead, count, probe);
 #if defined(__clang__)
-  MS_TRACE(BUILD_CLANG, 0, 3, 0, __clang_major__);
+  MS_TRACE(BUILD_CLANG, 0, 3, 1, __clang_major__);
 #elif defined(_MSC_VER)
-  MS_TRACE(BUILD_MSVC, 0, 3, 0, _MSC_VER);
+  MS_TRACE(BUILD_MSVC, 0, 3, 1, _MSC_VER);
 #endif
   MS_TRACE(PLAYER_OPTIONS, strict_seek, exact_aac_seek, force_gdi, match_refresh);
 #ifdef WUFFS_VIEWER_MKV_AUDIO

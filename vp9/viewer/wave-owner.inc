@@ -9,24 +9,19 @@ static void wave_reset(struct playback* play) {
     wave_release(play->wave);
     play->wave = NULL;
   }
-  play->wave_tried = play->wave_interested = false;
-  play->wave_drawn = 0;
+  play->wave_tried = play->wave_subtitles = false;
+  play->wave_drawn = play->wave_due = 0;
 }
 
-// The first actual rail hover enrolls one background scan for this media
-// and track. After intent, allow greedy work even away from the rail when
-// both queues have headroom. There is no speculative open on startup.
-static void wave_service(struct playback* play, bool hover, bool visible) {
+// Once the selected track is known, scan whenever both playback queues
+// have headroom. A hidden fullscreen panel does not suspend decoding.
+static void wave_service(struct playback* play, bool show, bool visible) {
   if (!vp9_wave_requested || !play->path[0] || play->uncapped ||
       (play->wave_tried && !play->wave_worker)) return;
-  if (hover && visible) play->wave_interested = true;
-  if (!play->wave_interested) return;
   if (!visible || play->display_power_off || play->sizing || play->changing_mode) {
     wave_scan_gate(play->wave_worker, false);
     return;
   }
-  if (!hover && play->wave_worker &&
-      InterlockedCompareExchange(&play->wave_worker->done, 0, 0)) return;
   EnterCriticalSection(&play->mutex);
   bool ready = play->scan_done && play->audio_extent_done && play->have_audio_extent &&
                !play->chapter_pending && !play->chapter_error && !play->error;
@@ -37,12 +32,18 @@ static void wave_service(struct playback* play, bool hover, bool visible) {
   unsigned selected = play->choices.selected;
   unsigned channels = selected < play->choices.count ? play->choices.tracks[selected].channels : 0;
   bool stationary = play->paused || play->ended || play->no_video;
-  // No dependence on preview generation, its own queue or slot coverage.
-  // Leave the last quarter of the picture ring to the active decoder.
-  bool pictures = stationary || play->finished ||
-                  (play->slots && play->ready >= play->prime_count &&
-                   play->ready >= play->slots - play->slots / 4);
-  bool allow = ready && pictures && channels <= 8 && !play->pending_step && !play->controls_seek &&
+  // This tick follows consumption. After startup one picture of the
+  // original prime can already be on screen. Keep three quarters queued
+  // even then, so a four-slot ring may run at three but never two.
+  unsigned prime = play->prime_count;
+  if (prime && play->visible.pixels && play->clock_started && !play->first_picture_pending) --prime;
+  bool buffered = play->slots && play->ready >= prime &&
+                  play->ready >= play->slots - play->slots / 4;
+  // Capture only previews a position until release. Keep an existing
+  // scan running with real headroom, but never start one during a drag.
+  bool pictures = play->controls_seek ? play->wave_worker && (play->no_video || buffered)
+                                       : stationary || play->finished || buffered;
+  bool allow = ready && pictures && channels <= 8 && !play->pending_step && !play->forward_target &&
       !play->resume_wait && !play->seek_picture_pending && !play->step_repeating &&
       !play->initial_audio_pending && !play->route_handoff && !play->route_handoff_wanted &&
       play->deferred.kind == SEEK_IDLE && !video_seek_priority_pending(play->seek_table);
@@ -65,10 +66,10 @@ static void wave_service(struct playback* play, bool hover, bool visible) {
   struct wave_scan* scan = play->wave_worker;
   if (!scan) return;
   wave_scan_gate(scan, allow);
-  if (allow && hover && scan->track == track &&
+  if (allow && scan->track == track &&
       !InterlockedCompareExchange(&scan->done, 0, 0))
     audio_output_wave_bind(play->audio, scan->feed, track);
-  if (!hover) return;
+  if (!show) return;
   uint64_t epoch = wave_epoch(play->wave);
   // A paused picture has no next video sample to carry a newer result.
   // Coalesce producer updates with normalization and failed view retries.
@@ -83,18 +84,18 @@ static void wave_service(struct playback* play, bool hover, bool visible) {
 }
 
 static void wave_maintain(struct playback* play) {
-  if (!vp9_wave_requested || !play->path[0] || play->uncapped) return;
-  bool hover = false;
-  RECT area;
-  if (play->controls_hover && play->controls_audio && !play->controls_volume &&
-      GetClientRect(play->window, &area)) {
-    struct control_layout layout = control_layout(play, area);
-    POINT pointer = {play->controls_x, play->controls_y};
-    hover = PtInRect(&layout.seek, pointer);
-  }
-  if (!hover && (!play->wave_interested ||
-                 (play->wave_worker && InterlockedCompareExchange(&play->wave_worker->done, 0, 0))))
+  if (!vp9_wave_requested || !play->path[0] || play->uncapped ||
+      (!play->controls_audio && !play->wave_worker) ||
+      (play->wave_tried && !play->wave_worker)) return;
+  bool show = !play->fullscreen || play->controls_hover || play->controls_seek || play->controls_volume;
+  // Ticks can arrive far faster than the rail can redraw. Stop polling
+  // window state and the playback lock when the last update has landed.
+  uint64_t now = GetTickCount64();
+  if (now < play->wave_due) return;
+  play->wave_due = now + 16;
+  if (play->wave_worker && InterlockedCompareExchange(&play->wave_worker->done, 0, 0) &&
+      (!show || (wave_epoch(play->wave) == play->wave_drawn && !control_wave_animating(play))))
     return;
   bool visible = !play->display_power_off && IsWindowVisible(play->window) && !IsIconic(play->window);
-  wave_service(play, hover, visible);
+  wave_service(play, show, visible);
 }
