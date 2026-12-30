@@ -32,6 +32,9 @@
 #endif
 #include "../../opus/opus_speaker_layout.h"
 #include "endpoint-pcm.h"
+#ifdef WUFFS_VIEWER_WAVE
+#include "wave-feed.h"
+#endif
 
 enum { SAMPLE_RATE = 48000, MAX_PACKET = 5760, RING_FRAMES = 8192 };
 enum { SOURCE_FINISHED = 1, SOURCE_NO_TRACK = 2 };  // Both set source_done.
@@ -332,6 +335,9 @@ struct audio_output {
   wchar_t* path;
   audio_decode_pcm decode;
   uint64_t track_id;  // Copied before worker creation, immutable across loops.
+#ifdef WUFFS_VIEWER_WAVE
+  void* volatile wave_feed;  // Bound once on hover, released after producer exit.
+#endif
   struct video_index* chapters;  // Retained until both audio workers exit.
   audio_decode_pcm_from decode_from;  // Optional, for a first pass after a seek.
   HANDLE producer, renderer;
@@ -402,6 +408,25 @@ static bool active(void* context) {
   // The event wakes blocked workers. A poll only needs the same flag.
   return !load(&audio->stopped);
 }
+
+#ifdef WUFFS_VIEWER_WAVE
+bool audio_output_wave_ready(struct audio_output* audio) {
+  if (!audio || !active(audio) || load(&audio->source_done)) return true;
+  // The decoder may be reading its seek prefix or waiting for the
+  // first picture. Prioritize a supply of real PCM over a new reader.
+  uint32_t write = (uint32_t)load(&audio->write_pos);
+  uint32_t available = write - (uint32_t)load(&audio->read_pos);
+  return available <= RING_FRAMES && available >= RING_FRAMES / 4;
+}
+
+void audio_output_wave_bind(struct audio_output* audio, struct wave_feed* feed, uint64_t id) {
+  if (!audio || !feed || audio->track_id != id || audio->chapters ||
+      audio->decode != vp9_play_native_audio || !active(audio) ||
+      InterlockedCompareExchangePointer(&audio->wave_feed, NULL, NULL)) return;
+  InterlockedIncrement(&feed->references);
+  if (InterlockedCompareExchangePointer(&audio->wave_feed, feed, NULL)) wave_feed_drop(feed);
+}
+#endif
 
 static void fail(struct audio_output* audio, const char* message) {
   MS_TRACE(AUDIO_FAILURE, audio->trace_id, audio->track_id, 0, 0);
@@ -562,7 +587,18 @@ static bool queue_pcm(void* context, const int16_t* samples, size_t frames,
     if (skip >= frames) return active(audio);
     samples += (size_t)skip * channels;
     frames -= (size_t)skip;
+#ifdef WUFFS_VIEWER_WAVE
+    timestamp = frames_at(timestamp, skip);
+#endif
   }
+#ifdef WUFFS_VIEWER_WAVE
+  // Use only post-trim source packets. Do not copy a repeated cycle or
+  // synthesized padding. Gain and playback-rate conversion run later.
+  if (!audio->repeating) {
+    struct wave_feed* feed = InterlockedCompareExchangePointer(&audio->wave_feed, NULL, NULL);
+    if (feed) wave_feed_offer(feed, timestamp, layout, samples, frames);
+  }
+#endif
   return put_pcm(audio, samples, frames);
 }
 
@@ -1796,6 +1832,9 @@ void audio_output_destroy(struct audio_output* audio) {
     WaitForSingleObject(audio->producer, INFINITE);
     CloseHandle(audio->producer);
   }
+#ifdef WUFFS_VIEWER_WAVE
+  wave_feed_drop(audio->wave_feed);
+#endif
   if (audio->renderer) {
     MS_TRACE(AUDIO_JOIN_RENDERER, audio->trace_id, 0, 0, 0);
     WaitForSingleObject(audio->renderer, INFINITE);

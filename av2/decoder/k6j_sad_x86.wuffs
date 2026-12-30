@@ -1,0 +1,61 @@
+// AV2 §7.13.3.6. Shared by the ordered RefineMVs candidates and the TIP
+// optical-flow decision. Predictions are complete at this point, including
+// clipping of reference coordinates, scaling and filter rounding.
+pri func refine_ctx.get_sad!(p0: roslice base.u8, p1: roslice base.u8, stride: base.u32[..= 0x100_0000],
+        w: base.u32[..= 256], h: base.u32[..= 256], ds: base.u32[..= 1]) base.u64,
+        choosy,
+{
+    return this.get_sad_scalar(p0: args.p0, p1: args.p1, stride: args.stride, w: args.w, h: args.h, ds: args.ds)
+}
+
+pri func refine_ctx.get_sad_sse42!(p0: roslice base.u8, p1: roslice base.u8, stride: base.u32[..= 0x100_0000],
+        w: base.u32[..= 256], h: base.u32[..= 256], ds: base.u32[..= 1]) base.u64,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var acc : base.x86_m128i
+    var zero : base.x86_m128i
+    var maxv : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var i : base.u32[..= 257]
+    var j : base.u32[..= 256]
+    var row : base.u64[..= 0x4_0000_0000]
+    var x : roslice base.u8
+    var y : roslice base.u8
+
+    if (args.w & 3) <> 0 {
+        return this.get_sad_scalar(p0: args.p0, p1: args.p1, stride: args.stride, w: args.w, h: args.h, ds: args.ds)
+    }
+    zero = v.make_m128i_zeroes()
+    maxv = v.make_m128i_repeat_u32(a: this.max_sample)
+    acc = zero
+    while (i < args.h) and (i < 256) {
+        row = (i as base.u64) * (args.stride as base.u64) * 4
+        if (row > args.p0.length()) or (row > args.p1.length()) {
+            return this.get_sad_scalar(p0: args.p0, p1: args.p1, stride: args.stride, w: args.w, h: args.h, ds: args.ds)
+        }
+        x = args.p0[row ..]
+        y = args.p1[row ..]
+        j = 0
+        while (j < args.w) and (j <= 252), inv i < 256, {
+            if (x.length() < 16) or (y.length() < 16) {
+                return this.get_sad_scalar(p0: args.p0, p1: args.p1, stride: args.stride, w: args.w, h: args.h, ds: args.ds)
+            }
+            // Clip the signed 32-bit predictions before subtracting. Each
+            // low word fits in 12 bits. Subtracting in 16-bit lanes leaves
+            // the four high words zero even when a low word is negative.
+            a = v.make_m128i_slice128(a: x)._mm_max_epi32(b: zero)._mm_min_epi32(b: maxv)
+            b = v.make_m128i_slice128(a: y)._mm_max_epi32(b: zero)._mm_min_epi32(b: maxv)
+            acc = acc._mm_add_epi32(b: a._mm_sub_epi16(b: b)._mm_abs_epi16())
+            x = x[16 ..]
+            y = y[16 ..]
+            j += 4
+        }
+        i += 1 + args.ds
+    }
+    // Even the complete sum fits in 28 bits (256 * 256 * 4095).
+    acc = acc._mm_add_epi32(b: acc._mm_srli_si128(imm8: 8))
+    acc = acc._mm_add_epi32(b: acc._mm_srli_si128(imm8: 4))
+    return acc.truncate_u32() as base.u64
+}

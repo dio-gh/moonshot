@@ -1,0 +1,756 @@
+// AV2 1.0 §5.20.7.22, §7.13.3.1, §7.13.3.7 and §7.13.3.14.
+// One reusable pair of predictors per active reconstruction context.
+// A compound predictor retains four fractional bits up to the final blend.
+pri struct inter_prediction(
+    start_x : array[2] base.u32,
+    start_y : array[2] base.u32,
+    scaled : base.bool,
+    bawp_alpha : base.i64[-511 ..= 511],
+) + (
+    pixels : array[2] array[262144] base.u8,
+    mask : array[65536] base.u8,
+    warp : inter_warp,
+)
+
+pri func decoder.mc_one!(store: roslice base.u8, plane: base.u32[..= 2],
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32, ref: base.u32,
+        mv_row: base.i32, mv_col: base.i32, list: base.u32[..= 1],
+        interp: base.u32, compound: base.bool) base.status {
+    var slot : base.u32[..= 15]
+    var cell : base.u32[..= 16]
+    var off : base.u64
+    var stride : base.u32[..= 65536]
+    var ref_w : base.u32[..= 65536]
+    var ref_h : base.u32[..= 65536]
+    var padded_w : base.u32[..= 65536]
+    var padded_h : base.u32[..= 65536]
+    var start_x : base.i32
+    var start_y : base.i32
+    var step_x : base.u32
+    var step_y : base.u32
+    var status : base.status
+    var local : base.bool
+    var global : base.bool
+    // TIP is resolved to the real reference(s) before mc_one, including
+    // TIP as output. §5.20.7 disallows TIP on split chroma origins.
+    if (args.ref >= 7) or (args.ref >= this.fh.num_total_refs) or (args.x > 65535) or (args.y > 65535) {
+        return "#bad AV2 bitstream"
+    }
+    slot = this.fh.ref_frame_idx[args.ref]
+    cell = this.fs.ref_cell[slot]
+    if (cell == this.fs.cur_cell) or (((this.fs.valid_slots >> slot) & 1) == 0) or (this.fh.ref_valid[slot] == 0) {
+        return "#bad AV2 bitstream"
+    }
+    ref_w = this.fh.ref_frame_width[slot]
+    ref_h = this.fh.ref_frame_height[slot]
+    padded_w = (this.fh.ref_mi_cols[slot] * MI_SIZE) >> args.sub_x
+    padded_h = (this.fh.ref_mi_rows[slot] * MI_SIZE) >> args.sub_y
+    stride = this.fs.stride[args.plane]
+    if (padded_w == 0) or (padded_h == 0) or (padded_w > stride) or (padded_h > this.fs.rows[args.plane]) {
+        return "#bad AV2 bitstream"
+    }
+    off = this.fs.offset(cell: cell, plane: args.plane, x: 0, y: 0)
+    if off > args.store.length() {
+        return "#bad AV2 call sequence"
+    }
+    if (this.fh.frame_width == 0) or (this.fh.frame_height == 0) {
+        return "#bad AV2 bitstream"
+    }
+    // M3: when ref_w == frame_width and ref_h == frame_height, both
+    // quotients are exactly 16384 (e * 16384 <= e * 16384 + (e >> 1) <
+    // e * 16384 + e), so the test cannot set scaled and is skipped. The
+    // divisions have no other effect. Revert: drop the outer if.
+    if (ref_w <> this.fh.frame_width) or (ref_h <> this.fh.frame_height) {
+        if ((((ref_w << 14) + (this.fh.frame_width >> 1)) / this.fh.frame_width) <> 16384) or
+                ((((ref_h << 14) + (this.fh.frame_height >> 1)) / this.fh.frame_height) <> 16384) {
+            this.mc_pred.scaled = true
+        }
+    }
+    status = this.mc.scale_axis!(ref_extent: ref_w, extent: this.fh.frame_width, position: args.x as base.i32,
+            mv: args.mv_col, subsampled: args.sub_x <> 0, prescaled: false)
+    if not status.is_ok() {
+        return status
+    }
+    start_x = this.mc.origin()
+    step_x = this.mc.step()
+    status = this.mc.scale_axis!(ref_extent: ref_h, extent: this.fh.frame_height, position: args.y as base.i32,
+            mv: args.mv_row, subsampled: args.sub_y <> 0, prescaled: false)
+    if not status.is_ok() {
+        return status
+    }
+    start_y = this.mc.origin()
+    step_y = this.mc.step()
+    // RefStart = start >> SCALE_SUBPEL_BITS, modulo 2^32. Thus a single
+    // unsigned comparison catches both left and right out-of-frame values.
+    this.mc_pred.start_x[args.list] = ((((start_x as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+    this.mc_pred.start_y[args.list] = ((((start_y as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+    local = this.mv.motion_mode >= LOCALWARP
+    global = ((this.mv.y_mode == GLOBALMV) or (this.mv.y_mode == GLOBAL_GLOBALMV)) and
+            (this.fh.gm_type[args.ref] > IDENTITY) and
+            (NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] >= 2) and (NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] >= 2)
+    if (local or global) and (not this.fh.force_integer_mv) and
+            (not this.mv.use_refinemv) and (not this.mv.use_optflow) {
+        if local {
+            if not this.mv.local_warp_valid[args.list] {
+                return "#bad AV2 bitstream"
+            }
+            status = this.mc_pred.warp.set_model!(tx: this.mv.local_warp_params[args.list][0],
+                    ty: this.mv.local_warp_params[args.list][1], xx: this.mv.local_warp_params[args.list][2],
+                    xy: this.mv.local_warp_params[args.list][3], yx: this.mv.local_warp_params[args.list][4],
+                    yy: this.mv.local_warp_params[args.list][5])
+        } else {
+            status = this.mc_pred.warp.set_model!(tx: this.fh.gm_params[args.ref][0],
+                    ty: this.fh.gm_params[args.ref][1], xx: this.fh.gm_params[args.ref][2],
+                    xy: this.fh.gm_params[args.ref][3], yx: this.fh.gm_params[args.ref][4],
+                    yy: this.fh.gm_params[args.ref][5])
+        }
+        if not status.is_ok() {
+            return status
+        }
+        status = this.mc_pred.warp.set_geometry!(width: this.fh.frame_width, height: this.fh.frame_height,
+                ref_width: ref_w, ref_height: ref_h, sub_x: args.sub_x, sub_y: args.sub_y,
+                mi_col: this.tile.mi_col, mi_row: this.tile.mi_row,
+                mi_w: NUM_4X4_BLOCKS_WIDE[this.tile.mi_size], mi_h: NUM_4X4_BLOCKS_HIGH[this.tile.mi_size])
+        if not status.is_ok() {
+            return status
+        }
+        status = this.mc_pred.warp.predict_block!(src: args.store[off ..], stride: stride * 2, x: args.x,
+                y: args.y, w: args.w, h: args.h, compound: args.compound, dst: this.mc_pred.pixels[args.list][..])
+        return status
+    }
+    status = this.mc.predict!(src: args.store[off ..], stride: stride * 2, first_x: 0, first_y: 0,
+            last_x: padded_w - 1, last_y: padded_h - 1, x: start_x, y: start_y,
+            step_x: step_x, step_y: step_y, w: args.w, h: args.h, interp: args.interp,
+            compound: args.compound, dst: this.mc_pred.pixels[args.list][..])
+    return status
+}
+
+// MC6: the value that one of the three M2 compute loops of mc_write! stores
+// into mcw_row[jj], for k = ab + 4 * jj (kb == ka whenever compound, see
+// MC6 (b) there). Not compound: the first loop's body. Compound: the wt ==
+// 8 loop's body or the other loop's body, chosen by the same wt test. Same
+// reads, same wrapping arithmetic, same clip and & 65535. Pure: it only
+// reads pixels.
+pri func inter_prediction.m2_sample(k: base.u32[..= 262140], compound: base.bool,
+        wt: base.u32, hi: base.u32) base.u32 {
+    var va : base.u32
+    var vb : base.u32
+    va = (((this.pixels[0][args.k] as base.u32) |
+            ((this.pixels[0][args.k + 1] as base.u32) << 8)) |
+            ((this.pixels[0][args.k + 2] as base.u32) << 16)) |
+            ((this.pixels[0][args.k + 3] as base.u32) << 24)
+    if not args.compound {
+        if va >= 0x8000_0000 {
+            va = 0
+        }
+        return va.min(no_more_than: args.hi) & 65535
+    }
+    vb = (((this.pixels[1][args.k] as base.u32) |
+            ((this.pixels[1][args.k + 1] as base.u32) << 8)) |
+            ((this.pixels[1][args.k + 2] as base.u32) << 16)) |
+            ((this.pixels[1][args.k + 3] as base.u32) << 24)
+    if args.wt == 8 {
+        va = ((va ~mod+ vb) ~mod<< 3) ~mod+ 128
+    } else {
+        va = ((args.wt ~mod* (va ~mod- vb)) ~mod+ (vb ~mod<< 4)) ~mod+ 128
+    }
+    if va >= 0x8000_0000 {
+        va = 0
+    }
+    va >>= 8
+    return va.min(no_more_than: args.hi) & 65535
+}
+
+pri func decoder.mc_write!(store: slice base.u8, plane: base.u32[..= 2],
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32, compound: base.bool) base.status {
+    var off : base.u64
+    var p : slice base.u8
+    var a : roslice base.u8
+    var b : roslice base.u8
+    var mask : base.bool
+    var masked : base.bool
+    var blend : base.bool
+    var in0 : base.bool
+    var in1 : base.bool
+    var sx : base.u32
+    var sy : base.u32
+    var weight : base.u32
+    var v : base.u32
+    var hi : base.u32
+    var i : base.u32
+    var j : base.u32
+    var wc : base.u32
+    var wn : base.u32[..= 256]
+    var fastw : base.bool
+    var uni : base.bool
+    var wt : base.u32
+    var n4 : base.u64
+    var nb : base.u64
+    var n2 : base.u64
+    var ta : base.u64
+    var tb : base.u64
+    var ab : base.u32[..= 261120]
+    var bb : base.u32[..= 261120]
+    var ka : base.u32[..= 262140]
+    var kb : base.u32[..= 262140]
+    var jj : base.u32[..= 256]
+    var va : base.u32
+    var vb : base.u32
+    var nq : base.u32[..= 64]
+    var qi : base.u32[..= 64]
+    var x4 : base.u32[..= 252]
+    var quad : base.u64
+    var nxt : slice base.u8
+    var off0 : base.u64
+    var rstep : base.u64[..= 131072]
+    var blk : base.bool
+    var lastoff : base.u64
+    var kq : base.u32[..= 262128]
+    if ((args.x ~sat+ args.w) > this.fs.stride[args.plane]) or ((args.y ~sat+ args.h) > this.fs.rows[args.plane]) {
+        return "#bad AV2 bitstream"
+    }
+    hi = ((1 as base.u32) << this.tile.bit_depth) - 1
+    sx = (this.fh.mi_cols * MI_SIZE) >> args.sub_x
+    sy = (this.fh.mi_rows * MI_SIZE) >> args.sub_y
+    weight = (((this.mv.cwp_idx as base.i64) + 4) as base.u32) ~mod- 4
+    mask = this.seq.enable_imp_msk_bld and (weight == CWP_EQUAL) and
+            (this.mv.y_mode <> GLOBAL_GLOBALMV) and (not this.mc_pred.scaled) and
+            ((this.mv.y_mode <> NEW_NEWMV) or (this.mv.motion_mode <> LOCALWARP))
+    masked = this.mv.compound_type <> COMPOUND_AVERAGE
+    blend = this.mv.inter_intra and ((args.plane == 0) or (this.tile.mi_size == this.tile.chroma_mi_size))
+    a = this.mc_pred.pixels[0][..]
+    b = this.mc_pred.pixels[1][..]
+    // M2 setup. wc is the cwp weight, which the loops below never change
+    // while masked, mask and blend are all false. Kill switch for M2:
+    // replace the fastw line with fastw = false.
+    wc = weight
+    wn = args.w.min(no_more_than: 256)
+    fastw = (not blend) and ((not args.compound) or (not masked)) and (args.w <= 256)
+    // MC5: row offsets by addition instead of one fs.offset call per row.
+    // fs.offset (z20:250) is pure. Its tests of configured, plane, cell, x
+    // and the cell class do not depend on y, and the check above gives y +
+    // h <= rows[plane] <= 65536, so y ~sat+ i == y + i < rows[plane] for
+    // every row i < h. Hence either off0 is the error value 0xFFFF_FFFF_
+    // FFFF_FFFF, every row's offset is too, and so is off0 ~sat+ anything;
+    // or every row's offset is off0 + i * 2 * stride[plane] exactly (its
+    // terms are exact in z20, and the result is a u64, so ~sat+ does not
+    // saturate; i * rstep < 2^49 does not wrap). This is the same off for
+    // every row, so the same checks, statuses and writes. fs is not
+    // written in this function.
+    off0 = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane, x: args.x, y: args.y)
+    rstep = (this.fs.stride[args.plane] as base.u64) * 2
+    // In-bounds blocks with uniform blending can pack directly from prediction.
+    blk = fastw and (args.h <= 256)
+    wt = wc
+    if blk and args.compound and mask {
+        wt = 8
+        blk = (this.mc_pred.start_y[0] < sy) and ((this.mc_pred.start_y[0] ~mod+ (args.h ~mod- 1)) < sy) and
+                (this.mc_pred.start_y[1] < sy) and ((this.mc_pred.start_y[1] ~mod+ (args.h ~mod- 1)) < sy) and
+                ((this.mc_pred.start_x[0] ~sat+ (wn ~sat- 1)) < sx) and
+                ((this.mc_pred.start_x[1] ~sat+ (wn ~sat- 1)) < sx)
+    }
+    n2 = (wn as base.u64) * 2
+    n4 = (wn as base.u64) * 4
+    lastoff = off0 ~sat+ (((args.h ~sat- 1) as base.u64) ~mod* rstep)
+    if blk and (lastoff <= args.store.length()) and (n2 <= (args.store.length() ~sat- lastoff)) {
+        nq = wn >> 2
+        ta = 0
+        while i < args.h {
+            off = off0 ~sat+ ((i as base.u64) ~mod* rstep)
+            if off > args.store.length() {
+                return "#bad AV2 call sequence"
+            }
+            p = args.store[off ..]
+            if ta > 261120 {
+                return "#bad AV2 call sequence"
+            }
+            ab = ta as base.u32
+            qi = 0
+            while (qi < nq) and (qi < 64) {
+                x4 = qi * 4
+                kq = ab + (x4 * 4)
+                quad = ((((this.mc_pred.m2_sample(k: kq, compound: args.compound, wt: wt, hi: hi) & 0xFFFF) as base.u64) |
+                        (((this.mc_pred.m2_sample(k: kq + 4, compound: args.compound, wt: wt, hi: hi) & 0xFFFF) as base.u64) << 16)) |
+                        (((this.mc_pred.m2_sample(k: kq + 8, compound: args.compound, wt: wt, hi: hi) & 0xFFFF) as base.u64) << 32)) |
+                        (((this.mc_pred.m2_sample(k: kq + 12, compound: args.compound, wt: wt, hi: hi) & 0xFFFF) as base.u64) << 48)
+                if p.length() < 8 {
+                    return "#bad AV2 call sequence"
+                }
+                nxt = p[8 ..]
+                p.poke_u64le!(a: quad)
+                p = nxt
+                qi += 1
+            }
+            jj = nq * 4
+            while (jj < wn) and (jj < 256) {
+                ka = ab + (jj * 4)
+                va = this.mc_pred.m2_sample(k: ka, compound: args.compound, wt: wt, hi: hi)
+                if p.length() < 2 {
+                    return "#bad AV2 call sequence"
+                }
+                nxt = p[2 ..]
+                p.poke_u16le!(a: (va & 65535) as base.u16)
+                p = nxt
+                jj += 1
+            }
+            ta ~sat+= n4
+            i ~sat+= 1
+        }
+        return ok
+    }
+    while i < args.h {
+        off = off0 ~sat+ ((i as base.u64) ~mod* rstep)
+        if off > args.store.length() {
+            return "#bad AV2 call sequence"
+        }
+        p = args.store[off ..]
+        in0 = (this.mc_pred.start_y[0] ~mod+ i) < sy
+        in1 = (this.mc_pred.start_y[1] ~mod+ i) < sy
+        j = 0
+        // M2: whole-row path for single prediction and compound averaging
+        // without blend. It runs only when the row lies wholly inside a, b
+        // (compound only) and p, so no per-sample check below could fail
+        // for this row. It computes the values of the loops below: a single
+        // sample is clipped at 0 below and hi above. A compound pair uses
+        // W * v + (16 - W) * b == W * (v - b) + 16 * b mod 2^32, which is
+        // 8 * (v + b) for W == 8. W is wc when mask is false. When mask is
+        // true, W is 8 only if in0, in1 and both start_x tests hold for
+        // every j < w, as then the weight is 16 - 8 each time. a and b
+        // advance by 4 * w and p by 2 * w, as there. A poke_u64le! of four
+        // u16 values writes the bytes of four poke_u16le! calls. j = w then
+        // skips both loops below. The loops' weight and v carry nothing
+        // into later rows that is read before being set again.
+        // Z2: the row buffer is the decoder field mcw_row, not a local
+        // array, so it is not zeroed on every call. It is used only inside
+        // the M2 block below, within one row: jj = 0, then one of the three
+        // compute loops writes elements 0 .. wn - 1. Only after that do the
+        // reads come: the quad loop reads 4 * qi ..= 4 * qi + 3 for
+        // qi < wn >> 2 (all below wn), the tail loop 4 * (wn >> 2) .. wn - 1.
+        // So no stale element (from an earlier row, call or caller, or
+        // uninitialized) is ever read, and p gets the same bytes. Only
+        // mc_write! uses mcw_row, on the serial decode path. Revert Z2:
+        // restore the local "var wv : array[256] base.u32" and replace
+        // "this.mcw_row[" by "wv[" in mc_write!.
+        if fastw {
+            uni = true
+            wt = wc
+            if args.compound and mask {
+                uni = in0 and in1 and ((this.mc_pred.start_x[0] ~sat+ (wn ~sat- 1)) < sx) and
+                        ((this.mc_pred.start_x[1] ~sat+ (wn ~sat- 1)) < sx)
+                wt = 8
+            }
+            n4 = (wn as base.u64) * 4
+            n2 = (wn as base.u64) * 2
+            nb = 0
+            if args.compound {
+                nb = n4
+            }
+            // a and b start as all of pixels[0] and pixels[1] (262144 bytes)
+            // and are only ever advanced, so a[k] == pixels[0][ta + k] and
+            // b[k] == pixels[1][tb + k] for the offsets ta and tb below.
+            ta = 262144 ~sat- a.length()
+            tb = 262144 ~sat- b.length()
+            if uni and (ta <= 261120) and (tb <= 261120) and (n4 <= a.length()) and
+                    (nb <= b.length()) and (n2 <= p.length()) {
+                ab = ta as base.u32
+                bb = tb as base.u32
+                a = a[n4 ..]
+                b = b[nb ..]
+                jj = 0
+                if not args.compound {
+                    while (jj < wn) and (jj < 256) {
+                        ka = ab + (jj * 4)
+                        va = (((this.mc_pred.pixels[0][ka] as base.u32) |
+                                ((this.mc_pred.pixels[0][ka + 1] as base.u32) << 8)) |
+                                ((this.mc_pred.pixels[0][ka + 2] as base.u32) << 16)) |
+                                ((this.mc_pred.pixels[0][ka + 3] as base.u32) << 24)
+                        if va >= 0x8000_0000 {
+                            va = 0
+                        }
+                        this.mcw_row[jj] = va.min(no_more_than: hi) & 65535
+                        jj += 1
+                    }
+                } else if wt == 8 {
+                    while (jj < wn) and (jj < 256) {
+                        ka = ab + (jj * 4)
+                        kb = bb + (jj * 4)
+                        va = (((this.mc_pred.pixels[0][ka] as base.u32) |
+                                ((this.mc_pred.pixels[0][ka + 1] as base.u32) << 8)) |
+                                ((this.mc_pred.pixels[0][ka + 2] as base.u32) << 16)) |
+                                ((this.mc_pred.pixels[0][ka + 3] as base.u32) << 24)
+                        vb = (((this.mc_pred.pixels[1][kb] as base.u32) |
+                                ((this.mc_pred.pixels[1][kb + 1] as base.u32) << 8)) |
+                                ((this.mc_pred.pixels[1][kb + 2] as base.u32) << 16)) |
+                                ((this.mc_pred.pixels[1][kb + 3] as base.u32) << 24)
+                        va = ((va ~mod+ vb) ~mod<< 3) ~mod+ 128
+                        if va >= 0x8000_0000 {
+                            va = 0
+                        }
+                        va >>= 8
+                        this.mcw_row[jj] = va.min(no_more_than: hi) & 65535
+                        jj += 1
+                    }
+                } else {
+                    while (jj < wn) and (jj < 256) {
+                        ka = ab + (jj * 4)
+                        kb = bb + (jj * 4)
+                        va = (((this.mc_pred.pixels[0][ka] as base.u32) |
+                                ((this.mc_pred.pixels[0][ka + 1] as base.u32) << 8)) |
+                                ((this.mc_pred.pixels[0][ka + 2] as base.u32) << 16)) |
+                                ((this.mc_pred.pixels[0][ka + 3] as base.u32) << 24)
+                        vb = (((this.mc_pred.pixels[1][kb] as base.u32) |
+                                ((this.mc_pred.pixels[1][kb + 1] as base.u32) << 8)) |
+                                ((this.mc_pred.pixels[1][kb + 2] as base.u32) << 16)) |
+                                ((this.mc_pred.pixels[1][kb + 3] as base.u32) << 24)
+                        va = ((wt ~mod* (va ~mod- vb)) ~mod+ (vb ~mod<< 4)) ~mod+ 128
+                        if va >= 0x8000_0000 {
+                            va = 0
+                        }
+                        va >>= 8
+                        this.mcw_row[jj] = va.min(no_more_than: hi) & 65535
+                        jj += 1
+                    }
+                }
+                nq = wn >> 2
+                qi = 0
+                while (qi < nq) and (qi < 64) {
+                    x4 = qi * 4
+                    quad = ((((this.mcw_row[x4] & 0xFFFF) as base.u64) |
+                            (((this.mcw_row[x4 + 1] & 0xFFFF) as base.u64) << 16)) |
+                            (((this.mcw_row[x4 + 2] & 0xFFFF) as base.u64) << 32)) |
+                            (((this.mcw_row[x4 + 3] & 0xFFFF) as base.u64) << 48)
+                    if p.length() < 8 {
+                        return "#bad AV2 call sequence"
+                    }
+                    nxt = p[8 ..]
+                    p.poke_u64le!(a: quad)
+                    p = nxt
+                    qi += 1
+                }
+                jj = nq * 4
+                while (jj < wn) and (jj < 256) {
+                    if p.length() < 2 {
+                        return "#bad AV2 call sequence"
+                    }
+                    nxt = p[2 ..]
+                    p.poke_u16le!(a: (this.mcw_row[jj] & 65535) as base.u16)
+                    p = nxt
+                    jj += 1
+                }
+                j = args.w
+            }
+        }
+        if (not args.compound) and (not blend) {
+            // The general loop below with both flags false: the same
+            // checks in the same order, the same clip, and no weight use.
+            while j < args.w {
+                if (a.length() < 4) or (p.length() < 2) {
+                    return "#bad AV2 call sequence"
+                }
+                v = a.peek_u32le()
+                a = a[4 ..]
+                if v >= 0x8000_0000 {
+                    v = 0
+                }
+                if p.length() < 2 {
+                    return "#bad AV2 call sequence"
+                }
+                p.poke_u16le!(a: (v.min(no_more_than: hi) & 65535) as base.u16)
+                if p.length() < 2 {
+                    return "#bad AV2 call sequence"
+                }
+                p = p[2 ..]
+                j ~sat+= 1
+            }
+        }
+        while j < args.w {
+            if (a.length() < 4) or (p.length() < 2) {
+                return "#bad AV2 call sequence"
+            }
+            v = a.peek_u32le()
+            a = a[4 ..]
+            if args.compound {
+                if b.length() < 4 {
+                    return "#bad AV2 call sequence"
+                }
+                if masked {
+                    weight = this.mc_pred.mask_at(x: j, y: i, w: args.w,
+                            sub_x: args.sub_x, sub_y: args.sub_y)
+                } else if mask {
+                    // get_mask is 2, 1 or 0. Multiplying it by eight
+                    // puts it on the same denominator as CwpIdx.
+                    weight = 8
+                    if in0 and ((this.mc_pred.start_x[0] ~mod+ j) < sx) {
+                        weight = 16
+                    }
+                    if in1 and ((this.mc_pred.start_x[1] ~mod+ j) < sx) {
+                        weight ~mod-= 8
+                    }
+                }
+                // Signed blend modulo 2^32. The bounded filter results
+                // times weights in [-4,20] fit i32. Clip negative results
+                // before the logical right shift, after rounding.
+                if masked {
+                    v = ((weight ~mod* v) ~mod+ ((64 ~mod- weight) ~mod* b.peek_u32le())) ~mod+ 512
+                } else {
+                    v = ((weight ~mod* v) ~mod+ ((16 ~mod- weight) ~mod* b.peek_u32le())) ~mod+ 128
+                }
+                b = b[4 ..]
+                if v >= 0x8000_0000 {
+                    v = 0
+                }
+                if masked {
+                    v >>= 10
+                } else {
+                    v >>= 8
+                }
+            } else if v >= 0x8000_0000 {
+                v = 0
+            }
+            if blend {
+                if this.mv.wedge_interintra {
+                    weight = this.mc_pred.mask_at(x: j, y: i, w: args.w,
+                            sub_x: args.sub_x, sub_y: args.sub_y)
+                } else {
+                    weight = this.mc_pred.mask_at(x: j, y: i, w: args.w, sub_x: 0, sub_y: 0)
+                }
+                if p.length() < 2 {
+                    return "#bad AV2 call sequence"
+                }
+                v = v.min(no_more_than: hi)
+                v = ((weight ~mod* (p.peek_u16le() as base.u32)) ~mod+ ((64 ~mod- weight) ~mod* v)) ~mod+ 32
+                v >>= 6
+            }
+            if p.length() < 2 {
+                return "#bad AV2 call sequence"
+            }
+            p.poke_u16le!(a: (v.min(no_more_than: hi) & 65535) as base.u16)
+            if p.length() < 2 {
+                return "#bad AV2 call sequence"
+            }
+            p = p[2 ..]
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.mc_predict_block!(store: slice base.u8, wb: roslice base.u8, mv_wb: roslice base.u8,
+        plane: base.u32[..= 2], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        row: base.u32[..= 16448], col: base.u32[..= 16448], x: base.u32, y: base.u32,
+        sz: base.u32[..= 29], split: base.bool) base.status {
+    var w : base.u32
+    var h : base.u32
+    var compound : base.bool
+    var list : base.u32
+    var ref : base.u32
+    var interp : base.u32
+    var mv_row : base.i32
+    var mv_col : base.i32
+    var r : base.i32
+    var c : base.i32
+    var status : base.status
+    if args.sz >= BLOCK_SIZES {
+        return "#bad AV2 bitstream"
+    }
+    w = NUM_4X4_BLOCKS_WIDE[args.sz] * MI_SIZE
+    h = NUM_4X4_BLOCKS_HIGH[args.sz] * MI_SIZE
+    compound = (not args.split) and (this.mv.ref_frame[1] < TIP_FRAME)
+    if (args.plane > 0) and (((w == 4) and (h >= 16)) or ((h == 4) and (w >= 16))) {
+        compound = false
+    }
+    w >>= args.sub_x
+    h >>= args.sub_y
+    r = args.row as base.i32
+    c = args.col as base.i32
+    this.mc_pred.scaled = false
+    while list < 2 {
+        if (list == 1) and (not compound) {
+            break
+        }
+        if args.split {
+            ref = this.mv.mi_ref(wb: args.mv_wb, row: r, col: c, list: list)
+            mv_row = this.mv.mi_mv(wb: args.mv_wb, row: r, col: c, field: MVS_MVS, list: list, comp: 0)
+            mv_col = this.mv.mi_mv(wb: args.mv_wb, row: r, col: c, field: MVS_MVS, list: list, comp: 1)
+            interp = this.mv.mi_byte(wb: args.mv_wb, row: r, col: c, field: MVS_INTERP)
+            if ref == INTRA_FRAME {
+                if (not this.mv.mi_is_inter(wb: args.mv_wb, row: r, col: c)) or
+                        (args.x > 65792) or (args.y > 65792) or (w == 0) or (w > 64) or (h == 0) or (h > 64) {
+                    return "#bad AV2 bitstream"
+                }
+                status = this.ibc_plane!(store: args.store, wb: args.wb, plane: args.plane,
+                        x: args.x, y: args.y, w: w, h: h, sx: args.sub_x, sy: args.sub_y,
+                        mv_row: mv_row, mv_col: mv_col)
+                return status
+            }
+        } else {
+            ref = this.mv.ref_frame[list]
+            mv_row = this.mv.block_mvs[list][0]
+            mv_col = this.mv.block_mvs[list][1]
+            interp = this.mv.interp_filter
+        }
+        status = this.mc_one!(store: args.store, plane: args.plane, sub_x: args.sub_x, sub_y: args.sub_y,
+                x: args.x, y: args.y, w: w, h: h, ref: ref, mv_row: mv_row, mv_col: mv_col,
+                list: list, interp: interp, compound: compound)
+        if not status.is_ok() {
+            return status
+        }
+        list += 1
+    }
+    if (compound or (this.mv.inter_intra and (not args.split))) and (this.mv.compound_type <> COMPOUND_AVERAGE) {
+        if (w > 256) or (h > 256) or (this.tile.plane_start <> 0) {
+            return "#bad AV2 bitstream"
+        }
+        if (args.plane == 0) or (this.mv.compound_type == COMPOUND_INTRA) {
+            status = this.mc_mask!(w: w, h: h, sz: args.sz)
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    status = this.mc_write!(store: args.store, plane: args.plane, sub_x: args.sub_x, sub_y: args.sub_y,
+            x: args.x, y: args.y, w: w, h: h, compound: compound)
+    if status.is_ok() and this.mv.use_bawp and ((args.plane == 0) or this.mv.use_bawp_chroma) {
+        if (args.x > 65792) or (args.y > 65792) or (w == 0) or (w > 256) or (h == 0) or (h > 256) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.mc_adapt!(store: args.store, wb: args.wb, plane: args.plane, x: args.x, y: args.y,
+                w: w, h: h, sx: args.sub_x, sy: args.sub_y, morph: false)
+    }
+    return status
+}
+
+// Subsampled planes can include more than one luma block. Each distinct
+// origin in the covered area has its own vector and interpolation filter.
+pri func decoder.mc_split!(store: slice base.u8, wb: roslice base.u8, plane: base.u32[..= 2],
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1], x: base.u32, y: base.u32) base.status {
+    var pw : base.u32
+    var ph : base.u32
+    var sz : base.u32[..= 29]
+    var r : base.u32
+    var c : base.u32
+    var row : base.u32
+    var col : base.u32
+    var mr : base.i32
+    var mc : base.i32
+    var status : base.status
+    var start : base.u64
+    var end : base.u64
+    var mv_wb : roslice base.u8
+    start = this.drv.off_mv
+    end = start ~sat+ this.drv.len_mv
+    if (start > end) or (end > args.wb.length()) or (this.drv.len_mv < this.mv_workbuf_len()) {
+        return "#bad AV2 call sequence"
+    }
+    mv_wb = args.wb[start .. end]
+    sz = this.coeff.get_plane_residual_size(subsize: this.tile.chroma_mi_size, plane: args.plane)
+    if sz >= BLOCK_SIZES {
+        return "#bad AV2 bitstream"
+    }
+    pw = NUM_4X4_BLOCKS_WIDE[sz] << args.sub_x
+    ph = NUM_4X4_BLOCKS_HIGH[sz] << args.sub_y
+    while r < 128 {
+        row = this.tile.chroma_mi_row + r
+        if (r >= ph) or (row >= this.fh.mi_rows) or (row >= 16384) {
+            break
+        }
+        mr = row as base.i32
+        c = 0
+        while c < 128 {
+            col = this.tile.chroma_mi_col + c
+            if (c >= pw) or (col >= this.fh.mi_cols) or (col >= 16384) or (r >= 128) or (row >= 16384) {
+                break
+            }
+            mc = col as base.i32
+            if (this.mv.mi_row_base(wb: mv_wb, row: mr, col: mc) == row) and
+                    (this.mv.mi_col_base(wb: mv_wb, row: mr, col: mc) == col) {
+                sz = this.mv.mi_size_at(wb: mv_wb, row: mr, col: mc)
+                status = this.mc_predict_block!(store: args.store, wb: args.wb, mv_wb: mv_wb, plane: args.plane,
+                        sub_x: args.sub_x, sub_y: args.sub_y, row: row, col: col,
+                        x: args.x ~sat+ ((c * MI_SIZE) >> args.sub_x), y: args.y ~sat+ ((r * MI_SIZE) >> args.sub_y),
+                        sz: sz, split: true)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            c += 1
+        }
+        r ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.make_inter_prediction!(work: slice base.u8, store: slice base.u8) base.status {
+    var plane : base.u32
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var row : base.u32[..= 16448]
+    var col : base.u32[..= 16448]
+    var x : base.u32
+    var y : base.u32
+    var status : base.status
+    if (not this.fs.writing) or (not this.tile.is_inter) {
+        return "#bad AV2 call sequence"
+    }
+    if this.mv.ref_frame[0] == TIP_FRAME {
+        status = this.mc_tip!(work: args.work, store: args.store)
+        return status
+    }
+    if this.mv.use_refinemv or (this.mv.use_optflow and
+            this.mv.mf_opfl_allowed_for_refs(r0: this.mv.ref_frame[0], r1: this.mv.ref_frame[1])) {
+        status = this.mc_refined!(work: args.work, store: args.store)
+        return status
+    }
+    if this.tile.use_intrabc {
+        return "#bad AV2 call sequence"
+    }
+    if (this.mv.ref_frame[1] >= TIP_FRAME) and (this.mv.ref_frame[1] <> NONE_REF) and (not this.mv.inter_intra) {
+        return "#bad AV2 bitstream"
+    }
+    if this.mv.inter_intra and ((this.mv.ref_frame[1] <> INTRA_FRAME) or
+            ((this.mv.compound_type <> COMPOUND_WEDGE) and (this.mv.compound_type <> COMPOUND_INTRA))) {
+        return "#bad AV2 bitstream"
+    }
+    plane = this.tile.plane_start
+    while plane < 3 {
+        if (plane > 0) and (not this.tile.has_chroma) {
+            break
+        }
+        if plane >= this.seq.num_planes {
+            return "#bad AV2 bitstream"
+        }
+        if plane == 0 {
+            row = this.tile.mi_row
+            col = this.tile.mi_col
+        } else {
+            sub_x = this.tile.subsampling_x
+            sub_y = this.tile.subsampling_y
+            row = this.tile.chroma_mi_row
+            col = this.tile.chroma_mi_col
+        }
+        x = (col >> sub_x) * MI_SIZE
+        y = (row >> sub_y) * MI_SIZE
+        if (plane > 0) and (this.tile.mi_size <> this.tile.chroma_mi_size) {
+            status = this.mc_split!(store: args.store, wb: args.work,
+                    plane: plane, sub_x: sub_x, sub_y: sub_y, x: x, y: y)
+        } else {
+            if this.mv.inter_intra {
+                status = this.mc_intra!(store: args.store, work: args.work, plane: plane, row: row, col: col,
+                        x: x, y: y, sub_x: sub_x, sub_y: sub_y)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            status = this.mc_predict_block!(store: args.store, wb: args.work, mv_wb: args.work[.. 0], plane: plane,
+                    sub_x: sub_x, sub_y: sub_y, row: row, col: col, x: x, y: y, sz: this.tile.mi_size, split: false)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        plane += 1
+    }
+    return ok
+}

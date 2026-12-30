@@ -1,0 +1,1022 @@
+// AV2 Annex E decoder model (E.3 to E.7), lane 1. A verifier that runs
+// beside the decoding process for one extended layer or one selected
+// operating point. It never changes decoded output. Bitstream
+// non-conformance is recorded (first code, frame and count) and the
+// functions still return ok, so applying the model is an application
+// choice. Errors are returned only for call order and parameter limits.
+//
+// Time unit: 1 / (time_scale * 90000) second, so DispCT, DecCT and the
+// 1/90000 second delays are exact. A decode fraction has denominator
+// MaxDecodeRate. An arrival retains that fraction of its latest start
+// plus a further fraction with denominator BitRate. Keeping them apart
+// avoids overflowing the product of those two rates. Integer timestamp
+// getters round down, except scheduled_offset (integer lower bound).
+//
+// Call order per frame:
+//   add_bits! for every OBU of the model's layer / operating point,
+//   start_frame! at the start of the Â§7.2 wrapup,
+//   output_frame! at the end of every Â§7.21.1 output,
+//   update_refs! at the end of Â§7.23, then after_refresh!.
+
+// Recorded non-conformance codes. 1 ..= 3 are Table E.1.
+pri const DM_DECODE_FRAME_BUF_UNAVAILABLE : base.u32 = 1
+pri const DM_DECODE_EXISTING_FRAME_BUF_EMPTY : base.u32 = 2
+pri const DM_DISPLAY_FRAME_LATE : base.u32 = 3
+// E.7.4 (and E.7.1 first constraint).
+pri const DM_SMOOTHING_BUFFER_UNDERFLOW : base.u32 = 4
+// E.7.3.
+pri const DM_SMOOTHING_BUFFER_OVERFLOW : base.u32 = 5
+// E.7.5.
+pri const DM_MIN_DECODE_TIME : base.u32 = 6
+// E.7.1 non-decreasing PresentationTime between random access points.
+pri const DM_PRESENTATION_DECREASING : base.u32 = 7
+// E.7.6.
+pri const DM_MIN_PRESENTATION_INTERVAL : base.u32 = 8
+// E.7.2 and E.7.8.
+pri const DM_DECODER_BUFFER_DELAY : base.u32 = 9
+// E.4.2: BufferRemovalTime or frame_presentation_time missing.
+pri const DM_MISSING_TIMING : base.u32 = 10
+// The model cannot conclude (saturated time, more than 32 pending DFGs,
+// presentation anchor not available). Not a bitstream verdict.
+pri const DM_UNTRACKED : base.u32 = 11
+// R3 O3, E.7.1 l.35447-35449: the signaled BufferRemovalTime gives a
+// ScheduledRemoval offset (from PrevRap) below the one an independent
+// resource availability run assigns.
+pri const DM_BRT_BELOW_RESOURCE : base.u32 = 12
+
+// Frame classes for E.5.7 PrevPresent selection.
+pri const DM_KIND_ORDINARY : base.u32 = 0
+pri const DM_KIND_LEADING : base.u32 = 1
+pri const DM_KIND_RAP : base.u32 = 2
+
+// L0.4 (lead): private like every other decoder sub-struct, so no new
+// public names. Expose through decoder methods once hooks H1-H6 land.
+pri struct decoder_model(
+    residue : base.u64,
+    arrival_equal : base.bool,
+    time_frac : base.u64,
+    removal_frac : base.u64,
+    rap_frac : base.u64,
+    ipd_frac : base.u64,
+    arrival_decode_frac : base.u64,
+    arrival_bit_frac : base.u64,
+    fifo_frac : array[32] base.u64,
+    configured : base.bool,
+    leveled : base.bool,
+    // UsingResourceAvailabilityMode of E.6.2.
+    resource_mode : base.bool,
+    low_delay : base.bool,
+    equal_interval : base.bool,
+    time_scale : base.u64,
+    // Time units per second (time_scale * 90000).
+    units : base.u64,
+    disp_ct : base.u64,
+    dec_ct : base.u64,
+    ticks_per_picture : base.u64,
+    decoder_delay_90k : base.u64,
+    decoder_delay : base.u64,
+    encoder_delay : base.u64,
+    num_refs : base.u32[..= 16],
+    pool : base.u32[..= 18],
+    initial_display_delay : base.u32[..= 18],
+
+    // Level derived parameters (E.3, E.7.5, E.7.6).
+    bit_rate : base.u64,
+    buffer_size : base.u64,
+    max_decode_rate : base.u64,
+    max_display_rate : base.u64,
+    max_luma : base.u64,
+    min_header_interval : base.u64,
+    min_frame_time : base.u64,
+
+    // E.3 BufferPool, VBI and E.6.2 variables. 0xFF is -1.
+    decoder_ref_count : array[18] base.u32,
+    player_ref_count : array[18] base.u32,
+    // PresentationTimes[ i ] minus InitialPresentationDelay.
+    presentation_rel : array[18] base.u64,
+    buf_epoch : array[18] base.u32,
+    buf_kind : array[18] base.u8,
+    vbi : array[16] base.u8,
+    cfbi : base.u32,
+    time : base.u64,
+    // FrameNum + 1, DfgNum + 1 and ShownFrameNum + 1.
+    frame_count : base.u64,
+    dfg_count : base.u64,
+    shown_count : base.u64,
+    ipd_known : base.bool,
+    initial_presentation_delay : base.u64,
+
+    // E.5.1 to E.5.4 smoothing buffer.
+    pending_bits : base.u64,
+    last_bit_arrival : base.u64,
+    sr_last_rap : base.u64,
+    prev_removal : base.u64,
+    prev_time_to_decode : base.u64,
+    removal : base.u64,
+    buffered : base.u64,
+    fifo_removal : array[32] base.u64,
+    fifo_bits : array[32] base.u64,
+    // fifo_head is used modulo 32; fifo_count is at most 32.
+    fifo_head : base.u32,
+    fifo_count : base.u32,
+
+    // E.5.7 presentation. epoch counts random access points in decoding
+    // order; anchor_rel is the presentation offset of the point itself.
+    epoch : base.u32,
+    anchor_rel : array[16] base.u64,
+    anchor_known : array[16] base.bool,
+    have_output : base.bool,
+    last_rel : base.u64,
+    last_epoch : base.u32,
+    last_kind : base.u32,
+    tu_outputs : base.u64,
+
+    // Recorded result.
+    first_violation : base.u32,
+    first_violation_frame : base.u64,
+    violation_total : base.u64,
+    saturated : base.bool,
+
+    // R3 O3. ScheduledRemoval[ i ] - ScheduledRemoval[ PrevRap ] of the
+    // latest decoded DFG (0 for the first DFG).
+    sched_offset : base.u64,
+    // Set when a code changes or invalidates the model's own timeline
+    // (1, 2, 10, 11): its later times are then not usable as references.
+    timeline_broken : base.bool,
+)
+
+// E.4.3 mode selection from signaled (or externally supplied) inputs.
+// Returns 2 for decoding schedule mode, 1 for resource availability mode,
+// 0 when conformance cannot be established (E.4.4).
+pri func decoder_model.select_mode(timing_info: base.bool, equal_picture_interval: base.bool,
+        decoder_model_info: base.bool, model_params: base.bool) base.u32 {
+    if args.timing_info and args.decoder_model_info and args.model_params {
+        return 2
+    }
+    if args.timing_info and args.equal_picture_interval and (not args.model_params) {
+        return 1
+    }
+    return 0
+}
+
+// E.5.6 lumaSamples of time_to_decode_frame( ).
+pri func decoder_model.luma_samples(show_existing: base.bool, intra: base.bool, intrabc_and_inloop: base.bool,
+        width: base.u32, height: base.u32, max_width: base.u32, max_height: base.u32) base.u64 {
+    var w : base.u64[..= 0x1_0000]
+    var h : base.u64[..= 0x1_0000]
+    if args.show_existing {
+        return 0
+    }
+    if args.intra {
+        w = args.width.min(no_more_than: 0x1_0000) as base.u64
+        h = args.height.min(no_more_than: 0x1_0000) as base.u64
+        if args.intrabc_and_inloop {
+            return 2 * w * h
+        }
+        return w * h
+    }
+    w = args.max_width.min(no_more_than: 0x1_0000) as base.u64
+    h = args.max_height.min(no_more_than: 0x1_0000) as base.u64
+    return w * h
+}
+
+// Stream parameters, E.2 / E.4 / Â§6.4.12 / Â§6.4.13. For resource
+// availability mode pass the E.4.1 defaults (20000, 70000, false) and
+// decoding_tick 0. Calls reset!.
+pri func decoder_model.configure!(resource_mode: base.bool, time_scale: base.u32,
+        display_tick: base.u32, decoding_tick: base.u32,
+        equal_picture_interval: base.bool, ticks_per_picture_minus_1: base.u32,
+        decoder_buffer_delay: base.u32, encoder_buffer_delay: base.u32, low_delay: base.bool,
+        num_ref_frames: base.u32, initial_display_delay: base.u32) base.status {
+    var ts : base.u64[..= 0xFFFF_FFFF]
+    var tick : base.u64[..= 0xFFFF_FFFF]
+    var dd : base.u64[..= 0xFF_FFFF]
+    var ed : base.u64[..= 0xFF_FFFF]
+    var n : base.u64
+
+    this.configured = false
+    this.saturated = false
+    this.first_violation = 0
+    this.first_violation_frame = 0
+    this.violation_total = 0
+    this.timeline_broken = false
+    if (args.time_scale == 0) or (args.display_tick == 0) or
+            (args.num_ref_frames == 0) or (args.num_ref_frames > 16) or
+            (args.initial_display_delay == 0) or (args.initial_display_delay > 18) {
+        return "#bad AV2 call sequence"
+    }
+    if (not args.resource_mode) and (args.decoding_tick == 0) {
+        return "#bad AV2 call sequence"
+    }
+    if (args.decoder_buffer_delay > 0xFF_FFFF) or (args.encoder_buffer_delay > 0xFF_FFFF) {
+        return "#AV2 limit exceeded"
+    }
+    ts = args.time_scale as base.u64
+    this.time_scale = ts
+    this.units = ts * 90000
+    tick = args.display_tick as base.u64
+    this.disp_ct = tick * 90000
+    tick = args.decoding_tick as base.u64
+    this.dec_ct = tick * 90000
+    dd = args.decoder_buffer_delay.min(no_more_than: 0xFF_FFFF) as base.u64
+    ed = args.encoder_buffer_delay.min(no_more_than: 0xFF_FFFF) as base.u64
+    this.decoder_delay_90k = dd
+    this.decoder_delay = dd * ts
+    this.encoder_delay = ed * ts
+    this.resource_mode = args.resource_mode
+    // E.4.1: LowDelayMode is 0 in resource availability mode.
+    this.low_delay = args.low_delay and (not args.resource_mode)
+    this.equal_interval = args.equal_picture_interval
+    n = (args.ticks_per_picture_minus_1 as base.u64) + 1
+    this.ticks_per_picture = this.mul_div!(a: n, b: this.disp_ct, d: 1)
+    this.num_refs = args.num_ref_frames.min(no_more_than: 16)
+    this.pool = this.num_refs + 2
+    this.initial_display_delay = args.initial_display_delay.min(no_more_than: 18)
+    this.leveled = false
+    this.configured = true
+    this.reset_model!()
+    if this.saturated {
+        return "#AV2 limit exceeded"
+    }
+    return ok
+}
+
+// Level parameters, E.3 and Annex A.4: bit_rate = MaxBitrate *
+// BitrateProfileFactor (bits/s), buffer_size = MaxBufferSize *
+// BitrateProfileFactor (bits), MaxDecodeRate and MaxDisplayRate
+// (samples/s), MaxNumFrameHeadersPerSec, and (max_frame_width_minus_1 + 1)
+// * (max_frame_height_minus_1 + 1). Checks E.7.8.
+pri func decoder_model.set_level!(bit_rate: base.u64, buffer_size: base.u64, max_decode_rate: base.u64,
+        max_display_rate: base.u64, max_headers_per_sec: base.u64, max_luma: base.u64) base.status {
+    var hd : base.u64
+    var limit : base.u64
+
+    if not this.configured {
+        return "#bad AV2 call sequence"
+    }
+    if (args.bit_rate == 0) or (args.buffer_size == 0) or (args.max_decode_rate == 0) or
+            (args.max_display_rate == 0) or (args.max_headers_per_sec == 0) {
+        return "#bad AV2 call sequence"
+    }
+    this.bit_rate = args.bit_rate
+    this.buffer_size = args.buffer_size
+    this.max_decode_rate = args.max_decode_rate
+    this.max_display_rate = args.max_display_rate
+    this.max_luma = args.max_luma
+    this.min_header_interval = this.upper!(a: 1, b: this.units, d: args.max_headers_per_sec)
+    hd = this.mul_div!(a: args.max_headers_per_sec, b: args.max_display_rate, d: 1)
+    this.min_frame_time = this.upper!(a: args.max_decode_rate, b: this.units, d: hd)
+    if this.saturated {
+        return "#AV2 limit exceeded"
+    }
+    this.leveled = true
+    if not this.resource_mode {
+        // E.7.8: 0 < DecoderBufferDelay <= 90000 * ( BufferSize / BitRate ).
+        limit = this.mul_div!(a: 90000, b: args.buffer_size, d: args.bit_rate)
+        if (this.decoder_delay_90k == 0) or (this.decoder_delay_90k > limit) {
+            this.flag!(code: DM_DECODER_BUFFER_DELAY)
+        }
+    }
+    return ok
+}
+
+// E.6.2 initialize_decoder_model( ). Also at random access (E.7.1).
+pri func decoder_model.reset_model!() {
+    var i : base.u32
+
+    while i < 18 {
+        this.decoder_ref_count[i] = 0
+        this.player_ref_count[i] = 0
+        this.presentation_rel[i] = 0xFFFF_FFFF_FFFF_FFFF
+        this.buf_epoch[i] = 0
+        this.buf_kind[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        this.vbi[i] = 0xFF
+        this.anchor_rel[i] = 0
+        this.anchor_known[i] = false
+        i += 1
+    }
+    this.cfbi = 0xFF
+    this.time_frac = 0
+    this.removal_frac = 0
+    this.rap_frac = 0
+    this.ipd_frac = 0
+    this.arrival_decode_frac = 0
+    this.arrival_bit_frac = 0
+    this.time = 0
+    this.frame_count = 0
+    this.dfg_count = 0
+    this.shown_count = 0
+    this.ipd_known = false
+    this.initial_presentation_delay = 0
+    this.pending_bits = 0
+    this.last_bit_arrival = 0
+    this.sr_last_rap = 0
+    this.prev_removal = 0
+    this.prev_time_to_decode = 0
+    this.removal = 0
+    this.sched_offset = 0
+    this.buffered = 0
+    this.fifo_head = 0
+    this.fifo_count = 0
+    this.epoch = 0
+    this.have_output = false
+    this.last_rel = 0
+    this.last_epoch = 0
+    this.last_kind = 0
+    this.tu_outputs = 0
+}
+
+// Every OBU of the model's extended layer / operating point, including
+// OBU header and size field, in bytes (E.3 CodedBits of the DFG).
+pri func decoder_model.add_bytes!(n: base.u64) {
+    var bits : base.u64
+
+    bits = this.mul_div!(a: args.n, b: 8, d: 1)
+    this.pending_bits ~sat+= bits
+}
+
+// E.6.2 start_frame_decode( ) with E.5.1 to E.5.5, E.7.2 to E.7.5.
+// kind is DM_KIND_* of the frame. brt is BufferRemovalTime (br_time or
+// br_time_op) and brt_present whether it was signaled for this frame.
+// luma is luma_samples( ) of the frame.
+pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
+        brt: base.u32, brt_present: base.bool, luma: base.u64) base.status {
+    var i : base.u32
+    var t : base.u64
+    var sr : base.u64
+    var fba : base.u64
+    var lba : base.u64
+    var latest : base.u64
+    var removal : base.u64
+    var bits : base.u64
+    var span : base.u64
+    var need : base.u64
+    var ttd : base.u64
+    var pt : base.u64
+    var buf_free : base.u64
+    var found : base.bool
+    var avail : base.bool
+    var c : base.u32
+    var first : base.bool
+    var frac : base.u64
+    var late_frac : base.u64
+    var later : base.bool
+    var accumulated : base.u64
+
+    if (not this.configured) or (not this.leveled) or (args.kind > 2) {
+        return "#bad AV2 call sequence"
+    }
+    this.frame_count ~sat+= 1
+    if args.show_existing {
+        // Zero decode time; its OBUs stay in the pending DFG.
+        return ok
+    }
+    first = (this.dfg_count == 0)
+    this.dfg_count ~sat+= 1
+    bits = this.pending_bits
+    this.pending_bits = 0
+
+    // E.5.3 to E.5.5 ScheduledRemoval[ i ].
+    if this.resource_mode {
+        // E.5.5 time_next_buffer_is_free( i, Time ).
+        t = this.time
+        if first {
+            t = this.decoder_delay
+        }
+        i = 0
+        while i < 18 {
+            if i >= this.pool {
+                break
+            }
+            if this.decoder_ref_count[i] == 0 {
+                if this.player_ref_count[i] == 0 {
+                    avail = true
+                    break
+                }
+                if this.ipd_known {
+                    pt = this.initial_presentation_delay ~sat+ this.presentation_rel[i]
+                    if (not found) or (pt < buf_free) {
+                        buf_free = pt
+                        found = true
+                    }
+                }
+            }
+            i += 1
+        }
+        sr = t
+        frac = this.time_frac
+        // E.4.1: the later of decode completion and buffer availability.
+        if (not avail) and found and
+                ((buf_free > t) or ((buf_free == t) and (this.ipd_frac > frac))) {
+            frac = this.ipd_frac
+            sr = buf_free
+        }
+    } else {
+        if not args.brt_present {
+            this.flag!(code: DM_MISSING_TIMING)
+        }
+        if first {
+            sr = this.decoder_delay
+        } else {
+            // E.5.4: PrevRap is the last random access point before i.
+            span = this.mul_div!(a: args.brt as base.u64, b: this.dec_ct, d: 1)
+            sr = this.sr_last_rap ~sat+ span
+        }
+    }
+
+    if (not this.resource_mode) and (not first) {
+        // E.7.5 against the previous DFG.
+        need = this.prev_time_to_decode
+        if need < this.min_header_interval {
+            need = this.min_header_interval
+        }
+        if (sr < this.prev_removal) or ((sr ~sat- this.prev_removal) < need) {
+            this.flag!(code: DM_MIN_DECODE_TIME)
+        }
+        // E.7.2 at a random access point: DecoderBufferDelay <=
+        // ceil( ( ScheduledRemoval[ i ] - LastBitArrival[ i - 1 ] ) * 90000 ).
+        if args.kind == DM_KIND_RAP {
+            span = sr ~sat- this.last_bit_arrival
+            if (span ~sat+ this.time_scale) <= this.decoder_delay {
+                this.flag!(code: DM_DECODER_BUFFER_DELAY)
+            }
+        }
+    }
+    // R3 O3: offset from PrevRap (E.5.4 l.35124-35129) in both modes,
+    // before sr_last_rap moves to this frame.
+    if first {
+        this.sched_offset = 0
+    } else {
+        this.sched_offset = sr ~sat- this.sr_last_rap
+        if frac > this.rap_frac {
+            this.sched_offset ~sat+= 1
+        }
+    }
+    if first or (args.kind == DM_KIND_RAP) {
+        this.sr_last_rap = sr
+        this.rap_frac = frac
+    }
+
+    // E.5.1 / E.5.2.
+    latest = sr ~sat- (this.encoder_delay ~sat+ this.decoder_delay)
+    fba = this.last_bit_arrival
+    if sr >= (this.encoder_delay ~sat+ this.decoder_delay) {
+        late_frac = frac
+    }
+    later = this.after_arrival!(at: latest, fraction: late_frac, origin: fba, whole: 0,
+            residual: this.arrival_bit_frac)
+    if later {
+        fba = latest
+        this.arrival_decode_frac = late_frac
+        this.arrival_bit_frac = 0
+    }
+    span = this.mul_div!(a: bits, b: this.units, d: this.bit_rate)
+    accumulated = this.residue ~sat+ this.arrival_bit_frac
+    if accumulated >= this.bit_rate {
+        span ~sat+= 1
+        accumulated ~sat-= this.bit_rate
+    }
+    lba = fba ~sat+ span
+
+    // E.5.4 Removal[ i ]; E.7.4.
+    removal = sr
+    this.removal_frac = frac
+    later = this.after_arrival!(at: sr, fraction: frac, origin: lba, whole: 0,
+            residual: accumulated)
+    if (not later) and
+            (not this.arrival_equal) {
+        if this.low_delay {
+            // Scheduled mode has integral starts. Ceil *before* rounding
+            // to DecCT so any positive remainder advances a tick.
+            if accumulated <> 0 {
+                lba ~sat+= 1
+            }
+            removal = this.ceil_to!(x: lba, m: this.dec_ct)
+            lba = fba ~sat+ span
+        } else {
+            this.flag!(code: DM_SMOOTHING_BUFFER_UNDERFLOW)
+        }
+    }
+
+    // E.7.3 at every removal inside the arrival of DFG i and at its end.
+    this.check_overflow!(fba: fba, lba: lba, fraction: accumulated, bits: bits)
+    this.arrival_bit_frac = accumulated
+    this.push_dfg!(removal: removal, bits: bits)
+    this.last_bit_arrival = lba
+    this.removal = removal
+
+    // E.6.2 start_decode_at_removal_time( Removal[ DfgNum ] ).
+    this.release!(removal: removal)
+    this.time = removal
+
+    // get_free_buffer( ).
+    c = 0xFF
+    i = 0
+    while i < 18 {
+        if i >= this.pool {
+            break
+        }
+        if (this.decoder_ref_count[i] == 0) and (this.player_ref_count[i] == 0) {
+            c = i
+            break
+        }
+        i += 1
+    }
+    this.cfbi = c
+    if c < 18 {
+        this.buf_kind[c] = (args.kind & 3) as base.u8
+    } else {
+        this.flag!(code: DM_DECODE_FRAME_BUF_UNAVAILABLE)
+    }
+
+    // A random access point opens a new presentation epoch.
+    if args.kind == DM_KIND_RAP {
+        this.epoch ~mod+= 1
+        this.anchor_known[this.epoch & 15] = false
+    }
+    if c < 18 {
+        this.buf_epoch[c] = this.epoch
+    }
+
+    // E.5.6 TimeToDecode[ i ].
+    ttd = this.mul_div!(a: args.luma, b: this.units, d: this.max_decode_rate)
+    this.time ~sat+= ttd
+    this.prev_removal = removal
+    this.prev_time_to_decode = ttd
+    if this.residue <> 0 {
+        this.prev_time_to_decode ~sat+= 1
+    }
+    this.time_frac = this.removal_frac ~sat+ this.residue
+    if this.time_frac >= this.max_decode_rate {
+        this.time_frac ~sat-= this.max_decode_rate
+        this.time ~sat+= 1
+    }
+    if this.time == 0xFFFF_FFFF_FFFF_FFFF {
+        this.saturated = true
+    }
+    return ok
+}
+
+// E.6.2 update_ref_buffers( ) at the end of Â§7.23. ref_valid bit i is
+// RefValid[ i ] after the update.
+pri func decoder_model.update_refs!(refresh_frame_flags: base.u32, ref_valid: base.u32) base.status {
+    var i : base.u32
+    var v : base.u32
+    var c : base.u32
+
+    if not this.configured {
+        return "#bad AV2 call sequence"
+    }
+    c = this.cfbi
+    while i < 16 {
+        if i >= this.num_refs {
+            break
+        }
+        if ((args.refresh_frame_flags >> i) & 1) <> 0 {
+            v = this.vbi[i] as base.u32
+            if v < 18 {
+                this.decoder_ref_count[v] ~sat-= 1
+            }
+            this.vbi[i] = 0xFF
+            if ((args.ref_valid >> i) & 1) <> 0 {
+                if c < 18 {
+                    this.vbi[i] = (c & 0x1F) as base.u8
+                    this.decoder_ref_count[c] ~sat+= 1
+                }
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+// E.6.2 set_initial_presentation_delay( ), right after Â§7.23.
+pri func decoder_model.after_refresh!(show_existing: base.bool) {
+    var i : base.u32
+    var n : base.u32
+
+    if args.show_existing or this.ipd_known or (not this.configured) {
+        return nothing
+    }
+    while i < 18 {
+        if i >= this.pool {
+            break
+        }
+        if (this.decoder_ref_count[i] <> 0) or (this.player_ref_count[i] <> 0) {
+            n ~mod+= 1
+        }
+        i += 1
+    }
+    if n >= this.initial_display_delay {
+        this.initial_presentation_delay = this.time
+        this.ipd_frac = this.time_frac
+        this.ipd_known = true
+    }
+}
+
+// E.5.7 PresentationTime[ j ] and E.6.2 check_output_frame( ) with E.7.1
+// and E.7.6. map_idx is frameToShowMapIdx (16 for the current frame, -1
+// in the spec). ref_valid is RefValid[ map_idx ]. implicit selects the
+// kind and epoch recorded when the shown buffer was decoded (Â§7.21
+// implicit output); otherwise kind applies with the current epoch.
+// same_tu: output j - 1 belongs to the same temporal unit. fpt is
+// frame_presentation_time (needed when equal_picture_interval is 0).
+pri func decoder_model.output_frame!(map_idx: base.u32, ref_valid: base.bool, implicit: base.bool,
+        kind: base.u32, same_tu: base.bool, fpt: base.u64, fpt_present: base.bool) base.status {
+    var slot : base.u32[..= 15]
+    var b : base.u32
+    var k : base.u32
+    var e : base.u32
+    var base_e : base.u32
+    var rel : base.u64
+    var span : base.u64
+    var need : base.u64
+    var frames : base.u64
+    var same_period : base.bool
+    var pt : base.u64
+
+    if (not this.configured) or (not this.leveled) or (args.map_idx > 16) or (args.kind > 2) {
+        return "#bad AV2 call sequence"
+    }
+    b = this.cfbi
+    if args.map_idx < 16 {
+        slot = args.map_idx & 15
+        b = this.vbi[slot] as base.u32
+        if not args.ref_valid {
+            b = 0xFF
+        }
+    }
+    if b >= 18 {
+        this.flag!(code: DM_DECODE_EXISTING_FRAME_BUF_EMPTY)
+        return ok
+    }
+    k = args.kind
+    e = this.epoch
+    if args.implicit {
+        k = this.buf_kind[b].min(no_more_than: 2) as base.u32
+        e = this.buf_epoch[b]
+        if (this.epoch ~mod- e) >= 15 {
+            this.flag!(code: DM_UNTRACKED)
+        }
+    }
+
+    // E.5.7.
+    rel = this.last_rel
+    if not this.have_output {
+        rel = 0
+    } else if this.equal_interval {
+        if not args.same_tu {
+            rel = this.last_rel ~sat+ this.ticks_per_picture
+        }
+    } else if not args.fpt_present {
+        this.flag!(code: DM_MISSING_TIMING)
+    } else {
+        base_e = e
+        if k <> DM_KIND_ORDINARY {
+            // Leading frame or random access point: PrevPresent is the
+            // previous random access point.
+            base_e = e ~mod- 1
+        }
+        if this.anchor_known[base_e & 15] {
+            span = this.mul_div!(a: args.fpt, b: this.disp_ct, d: 1)
+            rel = this.anchor_rel[base_e & 15] ~sat+ span
+        } else {
+            this.flag!(code: DM_UNTRACKED)
+        }
+    }
+    if (k == DM_KIND_RAP) or (not this.have_output) {
+        this.anchor_rel[e & 15] = rel
+        this.anchor_known[e & 15] = true
+    }
+
+    if this.have_output {
+        same_period = (e == this.last_epoch) and (k == DM_KIND_ORDINARY) and
+                (this.last_kind <> DM_KIND_LEADING)
+        // E.7.1.
+        if same_period and (rel < this.last_rel) {
+            this.flag!(code: DM_PRESENTATION_DECREASING)
+        }
+        // E.7.6 between groups of different temporal units.
+        if not args.same_tu {
+            if rel >= this.last_rel {
+                frames = this.tu_outputs
+                span = this.mul_div!(a: this.max_luma, b: frames, d: 1)
+                need = this.upper!(a: span, b: this.units, d: this.max_display_rate)
+                if need < this.min_frame_time {
+                    need = this.min_frame_time
+                }
+                if (rel ~sat- this.last_rel) < need {
+                    this.flag!(code: DM_MIN_PRESENTATION_INTERVAL)
+                }
+            }
+            this.tu_outputs = 0
+        }
+    }
+    // E.7.6 counts the outputs at j's presentation time, not other
+    // presentation groups from the same temporal unit.
+    if rel <> this.last_rel {
+        this.tu_outputs = 0
+    }
+    this.tu_outputs ~sat+= 1
+
+    // E.6.2 check_output_frame( ).
+    this.shown_count ~sat+= 1
+    if b < 18 {
+        this.presentation_rel[b] = rel
+        this.player_ref_count[b] ~sat+= 1
+    }
+    pt = this.initial_presentation_delay ~sat+ rel
+    if this.ipd_known and ((this.time > pt) or ((this.time == pt) and (this.time_frac > this.ipd_frac))) {
+        this.flag!(code: DM_DISPLAY_FRAME_LATE)
+    }
+    this.have_output = true
+    this.last_rel = rel
+    this.last_epoch = e
+    this.last_kind = k
+    return ok
+}
+
+// ---- getters (all times in units of 1 / units_per_second( ) second) ----
+
+pri func decoder_model.units_per_second() base.u64 {
+    return this.units
+}
+
+// 0 or a DM_* code of the first recorded violation.
+pri func decoder_model.violation() base.u32 {
+    return this.first_violation
+}
+
+// FrameNum + 1 at the first recorded violation.
+pri func decoder_model.violation_frame() base.u64 {
+    return this.first_violation_frame
+}
+
+pri func decoder_model.violation_count() base.u64 {
+    return this.violation_total
+}
+
+// Removal[ DfgNum ] of the most recent decoded frame.
+pri func decoder_model.removal_time() base.u64 {
+    return this.removal
+}
+
+// Time after the most recent start_frame! (decode completion).
+pri func decoder_model.decode_end_time() base.u64 {
+    return this.time
+}
+
+// True once InitialPresentationDelay is known (E.6.2).
+pri func decoder_model.presentation_known() base.bool {
+    return this.ipd_known
+}
+
+// PresentationTime[ ShownFrameNum ] - InitialPresentationDelay.
+pri func decoder_model.presentation_offset() base.u64 {
+    return this.last_rel
+}
+
+// PresentationTime[ ShownFrameNum ], valid when presentation_known( ).
+pri func decoder_model.presentation_time() base.u64 {
+    return this.initial_presentation_delay ~sat+ this.last_rel
+}
+
+pri func decoder_model.initial_delay() base.u64 {
+    return this.initial_presentation_delay
+}
+
+// Smoothing buffer fullness (bits) at LastBitArrival of the latest DFG.
+pri func decoder_model.buffered_bits() base.u64 {
+    return this.buffered
+}
+
+// R3 O3: ScheduledRemoval[ i ] - ScheduledRemoval[ PrevRap ] of the latest
+// decoded DFG.
+pri func decoder_model.scheduled_offset() base.u64 {
+    return this.sched_offset
+}
+
+// R3 O3: the model is configured and leveled and its timeline was neither
+// saturated nor invalidated (see timeline_broken).
+pri func decoder_model.timeline_valid() base.bool {
+    return this.configured and this.leveled and (not this.saturated) and (not this.timeline_broken)
+}
+
+// R3 O3, E.7.1 l.35447-35449. Call right after start_frame! of a frame with
+// ShowExistingFrame 0 whose BufferRemovalTime was signaled. res_offset is
+// scheduled_offset( ) of an independent resource availability run over the
+// same DFGs (E.5.5 l.35153-35188); res_valid is false when that run is not
+// usable, which records DM_UNTRACKED (never compliance). No check for the
+// first DFG (both offsets are 0, E.5.4 l.35123) or in resource mode.
+pri func decoder_model.check_brt_resource!(res_offset: base.u64, res_valid: base.bool) {
+    if (not this.configured) or this.resource_mode or (this.dfg_count <= 1) {
+        return nothing
+    }
+    // FL.7 (lead, C review V-m3): a saturated BRTÂ·DecCT is no verdict.
+    if (not args.res_valid) or this.saturated {
+        this.flag!(code: DM_UNTRACKED)
+        return nothing
+    }
+    if this.sched_offset < args.res_offset {
+        this.flag!(code: DM_BRT_BELOW_RESOURCE)
+    }
+}
+
+// ---- private helpers ----
+
+pri func decoder_model.flag!(code: base.u32) {
+    if this.first_violation == 0 {
+        this.first_violation = args.code
+        this.first_violation_frame = this.frame_count
+    }
+    this.violation_total ~sat+= 1
+    if (args.code == DM_DECODE_FRAME_BUF_UNAVAILABLE) or (args.code == DM_DECODE_EXISTING_FRAME_BUF_EMPTY) or
+            (args.code == DM_MISSING_TIMING) or (args.code == DM_UNTRACKED) {
+        this.timeline_broken = true
+    }
+}
+
+// floor( a * b / d ), saturating at 0xFFFF_FFFF_FFFF_FFFF (then
+// saturated is set). d must be in 1 ..= 1 << 62.
+pri func decoder_model.mul_div!(a: base.u64, b: base.u64, d: base.u64) base.u64 {
+    var dv : base.u64
+    var q : base.u64
+    var r : base.u64
+    var aq : base.u64
+    var ar : base.u64
+    var bb : base.u64
+    var i : base.u32
+
+    this.residue = 0
+    dv = args.d
+    if dv == 0 {
+        this.saturated = true
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    if dv > 0x4000_0000_0000_0000 {
+        this.saturated = true
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    aq = args.a / dv
+    ar = args.a % dv
+    bb = args.b
+    // Invariant: q * dv + r == a * (bits of b consumed so far), r < dv.
+    while i < 64 {
+        q = q ~sat+ q
+        r = r ~mod+ r
+        if r >= dv {
+            r = r ~mod- dv
+            q = q ~sat+ 1
+        }
+        if (bb >> 63) <> 0 {
+            q = q ~sat+ aq
+            r = r ~mod+ ar
+            if r >= dv {
+                r = r ~mod- dv
+                q = q ~sat+ 1
+            }
+        }
+        bb = bb ~mod<< 1
+        i += 1
+    }
+    if q == 0xFFFF_FFFF_FFFF_FFFF {
+        this.saturated = true
+    }
+    this.residue = r
+    return q
+}
+
+pri func decoder_model.upper!(a: base.u64, b: base.u64, d: base.u64) base.u64 {
+    var v : base.u64
+    v = this.mul_div!(a: args.a, b: args.b, d: args.d)
+    if this.residue <> 0 {
+        v ~sat+= 1
+    }
+    return v
+}
+
+// Compare at + fraction/D to origin + whole + arrival_decode_frac/D
+// + residual/B, using quotient and residue rather than D*B. For the
+// interior occupancy test residual can contain two B fractions.
+pri func decoder_model.after_arrival!(at: base.u64, fraction: base.u64,
+        origin: base.u64, whole: base.u64, residual: base.u64) base.bool {
+    var v : base.u64
+    var d : base.u64
+    var i : base.u32
+    d = this.mul_div!(a: args.residual, b: this.max_decode_rate, d: this.bit_rate)
+    d ~sat+= this.arrival_decode_frac
+    v = args.origin ~sat+ args.whole
+    while i < 2 {
+        if d < this.max_decode_rate {
+            break
+        }
+        d ~sat-= this.max_decode_rate
+        v ~sat+= 1
+        i += 1
+    }
+    this.arrival_equal = (args.at == v) and (args.fraction == d) and (this.residue == 0)
+    return (args.at > v) or ((args.at == v) and (args.fraction > d))
+}
+
+// ceil( x / m ) * m for m > 0 (E.5.4 low-delay removal).
+pri func decoder_model.ceil_to!(x: base.u64, m: base.u64) base.u64 {
+    var mv : base.u64
+    var rem : base.u64
+
+    mv = args.m
+    if mv == 0 {
+        return args.x
+    }
+    rem = args.x % mv
+    if rem == 0 {
+        return args.x
+    }
+    return args.x ~sat+ (mv ~mod- rem)
+}
+
+// E.7.3. Removals of earlier DFGs that occur before DFG i starts to arrive
+// only lower the level. A removal at r inside ( fba, lba ) is checked just
+// before it happens, then the level at lba (the arrival end of DFG i).
+pri func decoder_model.check_overflow!(fba: base.u64, lba: base.u64, fraction: base.u64, bits: base.u64) {
+    var n : base.u32
+    var h : base.u32[..= 31]
+    var r : base.u64
+    var part : base.u64
+    var tail : base.u64
+    var later : base.bool
+
+    while n < 32 {
+        if this.fifo_count == 0 {
+            break
+        }
+        h = this.fifo_head & 31
+        r = this.fifo_removal[h]
+        later = this.after_arrival!(at: r, fraction: this.fifo_frac[h], origin: args.lba,
+                whole: 0, residual: args.fraction)
+        if later or this.arrival_equal {
+            break
+        }
+        if this.buffered <= this.buffer_size {
+            part = this.mul_div!(a: this.buffer_size ~sat- this.buffered, b: this.units, d: this.bit_rate)
+            tail = this.residue ~sat+ this.arrival_bit_frac
+            later = this.after_arrival!(at: r, fraction: this.fifo_frac[h], origin: args.fba,
+                    whole: part, residual: tail)
+            if later {
+                this.flag!(code: DM_SMOOTHING_BUFFER_OVERFLOW)
+            }
+        }
+        h = this.fifo_head & 31
+        this.buffered ~sat-= this.fifo_bits[h]
+        this.fifo_head = (this.fifo_head ~mod+ 1) & 31
+        this.fifo_count ~sat-= 1
+        n ~mod+= 1
+    }
+    this.buffered ~sat+= args.bits
+    if this.buffered > this.buffer_size {
+        this.flag!(code: DM_SMOOTHING_BUFFER_OVERFLOW)
+    }
+}
+
+pri func decoder_model.push_dfg!(removal: base.u64, bits: base.u64) {
+    var t : base.u32[..= 31]
+
+    if this.fifo_count >= 32 {
+        this.flag!(code: DM_UNTRACKED)
+        return nothing
+    }
+    t = (this.fifo_head ~mod+ this.fifo_count) & 31
+    this.fifo_removal[t] = args.removal
+    this.fifo_frac[t] = this.removal_frac
+    this.fifo_bits[t] = args.bits
+    this.fifo_count ~sat+= 1
+}
+
+// E.6.2 start_decode_at_removal_time( removal ). Before the initial
+// presentation delay is known no frame has been presented.
+pri func decoder_model.release!(removal: base.u64) {
+    var i : base.u32
+    var pt : base.u64
+
+    if not this.ipd_known {
+        return nothing
+    }
+    while i < 18 {
+        if i >= this.pool {
+            break
+        }
+        if this.player_ref_count[i] > 0 {
+            pt = this.initial_presentation_delay ~sat+ this.presentation_rel[i]
+            if (pt < args.removal) or ((pt == args.removal) and (this.ipd_frac <= this.removal_frac)) {
+                this.player_ref_count[i] = 0
+                if this.decoder_ref_count[i] == 0 {
+                    this.presentation_rel[i] = 0xFFFF_FFFF_FFFF_FFFF
+                }
+            }
+        }
+        i += 1
+    }
+}

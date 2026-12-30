@@ -1,0 +1,913 @@
+// Owner: TP. §5.20.5 mode information: mode_info (§5.20.5.1), the intra
+// frame mode info (§5.20.5.3), intra_segment_id / read_segment_id
+// (§5.20.5.7-8), read_skip (§5.20.5.10), read_delta_qindex (§5.20.5.11),
+// seg_feature_active (§5.20.5.12), read_intra_y_mode (§5.20.5.5),
+// read_intra_uv_mode (§5.20.5.6), plus the intra-only helpers that the
+// intra frame syntax calls from §5.20.7: dip_mode_info (§5.20.7.9),
+// read_cfl_alphas (§5.20.7.32) and is_directional_mode (§5.20.7.31); §6.19.5
+// semantics and the §8.3.2 contexts of their syntax elements.
+//
+// See e29 for BRU, e37 for intra block copy and e38
+// for the inter-frame syntax that delegates intra blocks to this file.
+
+// §5.20.5.5 Reordered_Y_Mode[ INTRA_MODES ] (spec.txt line 12223).
+pri const REORDERED_Y_MODE : roarray[13] base.u32[..= 12] = [
+    0, 9, 10, 11, 12, 3, 8, 1, 5, 4, 6, 2, 7,
+]
+
+// §5.20.5.5 Default_Mode_List_Y[ DIRECTIONAL_MODES_COUNT ] (spec.txt line 12228).
+pri const DEFAULT_MODE_LIST_Y : roarray[56] base.u32[..= 55] = [
+    17, 45, 3, 10, 24, 31, 38, 52,
+    15, 19, 43, 47, 1, 5, 8, 12, 22, 26, 29, 33, 36, 40, 50, 54,
+    16, 18, 44, 46, 2, 4, 9, 11, 23, 25, 30, 32, 37, 39, 51, 53,
+    14, 20, 42, 48, 0, 6, 7, 13, 21, 27, 28, 34, 35, 41, 49, 55,
+]
+
+// §5.20.5.6 Default_Mode_List_Uv[ UV_INTRA_MODES_CFL_NOT_ALLOWED ] (spec.txt
+// line 12419): DC, SMOOTH, SMOOTH_V, SMOOTH_H, PAETH, V, H, D45, D135, D67,
+// D113, D157, D203.
+pri const DEFAULT_MODE_LIST_UV : roarray[13] base.u32[..= 12] = [
+    0, 9, 10, 11, 12, 1, 2, 3, 4, 8, 5, 6, 7,
+]
+
+// §8.3.2 Fsc_Bsize_Groups[ BLOCK_SIZES ] (spec.txt line 32380), plus a
+// BLOCK_INVALID entry (6).
+pri const FSC_BSIZE_GROUPS : roarray[30] base.u32[..= 6] = [
+    0, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 3, 3, 4, 4, 6, 6, 4, 4, 6, 6, 6,
+]
+
+// Neighbour counts of §8.3.2 over NPos (kinds 0-4, 6) or NPosBuf (kind 5).
+pri const TP_NCOUNT_INTRABC : base.u32 = 0     // RefFrames[..][0] == INTRA_FRAME && IsInters
+pri const TP_NCOUNT_FSC : base.u32 = 1         // FscModes
+pri const TP_NCOUNT_MRL : base.u32 = 2         // UsesMrls > 0
+pri const TP_NCOUNT_MRL_SEC : base.u32 = 3     // UsesMrls == 2
+pri const TP_NCOUNT_DIP : base.u32 = 4         // UseDip
+pri const TP_NCOUNT_SKIP : base.u32 = 5        // Skips (NPosBuf)
+pri const TP_NCOUNT_MORPH : base.u32 = 6       // MorphPreds
+
+pri func decoder.tp_count_npos(workbuf: roslice base.u8, kind: base.u32) base.u32[..= 2] {
+    var num : base.u32[..= 2]
+    var n : base.u32
+    var cnt : base.u32
+    var pr : base.u32
+    var pc : base.u32
+    var f0 : base.u32
+    var f1 : base.u32
+    var v : base.u32
+    var hit : base.bool
+
+    num = this.tile.n_num
+    if args.kind == TP_NCOUNT_SKIP {
+        num = this.tile.n_num_buf
+    }
+    n = 0
+    while n < 2 {
+        if n >= num {
+            break
+        }
+        if args.kind == TP_NCOUNT_SKIP {
+            pr = this.tile.n_pos_buf[n][0]
+            pc = this.tile.n_pos_buf[n][1]
+        } else {
+            pr = this.tile.n_pos[n][0]
+            pc = this.tile.n_pos[n][1]
+        }
+        f0 = this.tile.mi_get(wb: args.workbuf, row: pr, col: pc, field: MI_OFF_FLAGS0)
+        f1 = this.tile.mi_get(wb: args.workbuf, row: pr, col: pc, field: MI_OFF_FLAGS1)
+        hit = false
+        if args.kind == TP_NCOUNT_INTRABC {
+            v = this.tile.mi_get(wb: args.workbuf, row: pr, col: pc, field: MI_OFF_REF_FRAME_0)
+            hit = (v == INTRA_FRAME) and ((f0 & MI_F0_IS_INTER) <> 0)
+        } else if args.kind == TP_NCOUNT_FSC {
+            v = this.tile.mi_get(wb: args.workbuf, row: pr, col: pc, field: MI_OFF_FSC_MODE)
+            hit = v <> 0
+        } else if args.kind == TP_NCOUNT_MRL {
+            hit = ((f1 >> MI_F1_USES_MRL_SHIFT) & 3) > 0
+        } else if args.kind == TP_NCOUNT_MRL_SEC {
+            hit = ((f1 >> MI_F1_USES_MRL_SHIFT) & 3) == 2
+        } else if args.kind == TP_NCOUNT_DIP {
+            hit = (f1 & MI_F1_USE_DIP) <> 0
+        } else if args.kind == TP_NCOUNT_SKIP {
+            hit = (f0 & MI_F0_SKIP) <> 0
+        } else if args.kind == TP_NCOUNT_MORPH {
+            hit = (f1 & MI_F1_MORPH_PRED) <> 0
+        }
+        if hit {
+            cnt ~sat+= 1
+        }
+        n += 1
+    }
+    return cnt.min(no_more_than: 2)
+}
+
+// §5.20.7.31 is_directional_mode( mode ).
+pri func tile_state.is_directional_mode(mode: base.u32) base.bool {
+    return (args.mode >= V_PRED) and (args.mode <= D67_PRED)
+}
+
+// §5.20.5.12 seg_feature_active( feature ) for the current segment_id.
+pri func tile_state.seg_feature_active(feature: base.u32[..= 2]) base.bool {
+    return this.segmentation_enabled and (this.feature_enabled[this.segment_id][args.feature] <> 0)
+}
+
+// §5.20.5.1 mode_info( ).
+pri func decoder.tp_mode_info!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    if this.tile.bru_mode <> BRU_ACTIVE {
+        status = this.tp_bru_mode_info!(src: args.src, workbuf: args.workbuf)
+        return status
+    }
+    if not this.tile.frame_is_intra {
+        status = this.tp_inter_frame_mode_info!(src: args.src, workbuf: args.workbuf)
+        return status
+    }
+    status = this.tp_intra_frame_mode_info!(src: args.src, workbuf: args.workbuf)
+    return status
+}
+
+// §5.20.5.3 intra_frame_mode_info( ).
+pri func decoder.tp_intra_frame_mode_info!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var ctx : base.u32[..= 2]
+    var v : base.u32
+
+    bw = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * 4
+    this.tile.skip_flag = false
+    if this.tile.seg_id_pre_skip {
+        status = this.tp_intra_segment_id!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.tile.skip_mode = false
+    this.tile.use_most_probable_precision = false
+    this.tile.mv_precision = this.tile.frame_mv_precision
+    this.tile.motion_mode = SIMPLE
+    this.tile.use_intrabc = false
+    if this.tile.allow_intrabc and (this.tile.tree_type <> CHROMA_PART) and
+            (bw <= 64) and (bh <= 64) and (this.tile.mi_size <> BLOCK_64X64) {
+        ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_INTRABC)
+        v = this.tp_s!(src: args.src, row: CDF_INTRABC + ctx, n: CDF_INTRABC_N)
+        this.tile.use_intrabc = v <> 0
+    }
+    if this.tile.use_intrabc {
+        this.tp_read_skip!(src: args.src, workbuf: args.workbuf)
+    } else {
+        this.tile.skip_flag = false
+    }
+    if not this.tile.seg_id_pre_skip {
+        status = this.tp_intra_segment_id!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.tile.tree_type <> CHROMA_PART {
+        status = this.tp_read_block_filters!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+        this.tp_read_delta_qindex!(src: args.src)
+    }
+    this.tile.read_deltas = false
+    this.tile.ref_frame[0] = INTRA_FRAME
+    this.tile.ref_frame[1] = NONE_REF
+    this.tile.fsc_mode = 0
+    if this.tile.use_intrabc {
+        this.tile.is_inter = true
+        this.tile.mrl_index = 0
+        status = this.tp_intrabc_mode_info!(src: args.src, workbuf: args.workbuf)
+        return status
+    }
+    status = this.tp_intra_block_mode_info!(src: args.src, workbuf: args.workbuf)
+    return status
+}
+
+// §5.20.7.5. Also used for §5.20.5.3 once the intra-only
+// segmentation, skip, filter and delta-Q syntax has been consumed.
+pri func decoder.tp_intra_block_mode_info!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var v : base.u32
+    var t6 : base.u32[..= 6]
+    bw = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * 4
+    this.tile.ref_frame[0] = INTRA_FRAME
+    this.tile.ref_frame[1] = NONE_REF
+    this.tile.motion_mode = SIMPLE
+    this.tile.fsc_mode = 0
+    this.tile.use_most_probable_precision = false
+    this.tile.mv_precision = this.tile.frame_mv_precision
+    this.tile.use_amvd = false
+    this.tile.morph_pred = false
+    this.tile.is_inter = false
+    this.tile.palette_size_y = 0
+    if this.tile.tree_type <> CHROMA_PART {
+        status = this.tp_read_intra_y_mode!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: this.tile.mi_col, field: MI_OFF_Y_MODE)
+        this.tile.y_mode = v.min(no_more_than: 12)
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: this.tile.mi_col, field: MI_OFF_ANGLE_DELTA_Y)
+        t6 = v.min(no_more_than: 6)
+        this.tile.angle_delta_y = (t6 as base.i32) - (3 as base.i32)
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: this.tile.mi_col, field: MI_OFF_PALETTE_SIZE)
+        this.tile.palette_size_y = v.min(no_more_than: 8)
+    }
+    if this.tile.has_chroma {
+        status = this.tp_read_intra_uv_mode!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+        if this.tile.uv_mode == UV_CFL_PRED {
+            this.tp_read_cfl_alphas!(src: args.src)
+        }
+    }
+    if (this.tile.mi_size >= BLOCK_8X8) and (bw <= 64) and (bh <= 64) and
+            this.tile.allow_screen_content_tools {
+        status = this.tp_palette_mode_info!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.tile.tree_type <> CHROMA_PART {
+        this.tp_dip_mode_info!(src: args.src, workbuf: args.workbuf)
+    }
+    if this.tile.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// §5.20.5.7 intra_segment_id( ).
+pri func decoder.tp_intra_segment_id!(src: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+
+    if this.tile.tree_type == CHROMA_PART {
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: this.tile.mi_col, field: MI_OFF_SEGMENT_ID)
+        this.tile.segment_id = v.min(no_more_than: 15)
+    } else if this.tile.segmentation_enabled {
+        status = this.tp_read_segment_id!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        this.tile.segment_id = 0
+    }
+    this.tile.lossless = this.tile.lossless_array[this.tile.segment_id] <> 0
+    return ok
+}
+
+// §5.20.5.8 neg_deinterleave( diff, ref, max ).
+pri func tile_state.neg_deinterleave(diff: base.u32[..= 15], refv: base.u32[..= 15],
+        maxv: base.u32[1 ..= 16]) base.i32[-32 ..= 32] {
+    var d : base.i32[0 ..= 15]
+    var rr : base.i32[0 ..= 15]
+    var m : base.i32[0 ..= 16]
+    var lim : base.u32
+
+    d = args.diff as base.i32
+    rr = args.refv as base.i32
+    m = args.maxv as base.i32
+    if args.refv == 0 {
+        return d
+    }
+    if args.refv >= (args.maxv - 1) {
+        return (m - d) - (1 as base.i32)
+    }
+    if (2 * args.refv) < args.maxv {
+        lim = 2 * args.refv
+    } else {
+        lim = 2 * ((args.maxv - 1) ~sat- args.refv)
+    }
+    if args.diff <= lim {
+        if (args.diff & 1) <> 0 {
+            return rr + (((args.diff + 1) >> 1) as base.i32)
+        }
+        return rr - ((args.diff >> 1) as base.i32)
+    }
+    if (2 * args.refv) < args.maxv {
+        return d
+    }
+    return m - (d + (1 as base.i32))
+}
+
+// §5.20.5.8 read_segment_id( ).
+pri func decoder.tp_read_segment_id!(src: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var prev_ul : base.u32[..= 15]
+    var prev_u : base.u32[..= 15]
+    var prev_l : base.u32[..= 15]
+    var pred : base.u32[..= 15]
+    var t : base.u32[..= 15]
+    var v : base.u32
+    var rm1 : base.u32
+    var cm1 : base.u32
+    var ctx : base.u32[..= 2]
+    var ext : base.u32
+    var sid : base.u32[..= 15]
+    var seg : base.i32[-32 ..= 32]
+    var maxv : base.u32[..= 16]
+
+    rm1 = this.tile.mi_row ~sat- 1
+    cm1 = this.tile.mi_col ~sat- 1
+    if this.tile.avail_u and this.tile.avail_l {
+        v = this.tile.mi_get(wb: args.workbuf, row: rm1, col: cm1, field: MI_OFF_SEGMENT_ID)
+        t = v.min(no_more_than: 15)
+        prev_ul = t
+    }
+    if this.tile.avail_u {
+        v = this.tile.mi_get(wb: args.workbuf, row: rm1, col: this.tile.mi_col, field: MI_OFF_SEGMENT_ID)
+        t = v.min(no_more_than: 15)
+        prev_u = t
+    }
+    if this.tile.avail_l {
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: cm1, field: MI_OFF_SEGMENT_ID)
+        t = v.min(no_more_than: 15)
+        prev_l = t
+    }
+    if not this.tile.avail_u {
+        pred = prev_l
+    } else if not this.tile.avail_l {
+        pred = prev_u
+    } else if prev_ul == prev_u {
+        pred = prev_u
+    } else {
+        pred = prev_l
+    }
+    if this.tile.skip_flag and (not this.tile.has_lossless_segment) {
+        this.tile.segment_id = pred
+        return ok
+    }
+    // §8.3.2 ctx of seg_id_ext_flag and segment_id.
+    ctx = 0
+    if (not this.tile.avail_u) or (not this.tile.avail_l) {
+        ctx = 0
+    } else if (prev_ul == prev_u) and (prev_ul == prev_l) {
+        ctx = 2
+    } else if (prev_ul == prev_u) or (prev_ul == prev_l) or (prev_u == prev_l) {
+        ctx = 1
+    }
+    ext = 0
+    if this.tile.enable_ext_seg {
+        ext = this.tp_s!(src: args.src, row: CDF_SEG_ID_EXT_FLAG + ctx, n: CDF_SEG_ID_EXT_FLAG_N)
+    }
+    if ext <> 0 {
+        v = this.tp_s!(src: args.src, row: CDF_SEGMENT_ID_EXT + ctx, n: CDF_SEGMENT_ID_EXT_N)
+        sid = (v & 7) + 8
+    } else {
+        v = this.tp_s!(src: args.src, row: CDF_SEGMENT_ID + ctx, n: CDF_SEGMENT_ID_N)
+        sid = v & 7
+    }
+    maxv = this.tile.last_active_seg_id + 1
+    seg = this.tile.neg_deinterleave(diff: sid, refv: pred, maxv: maxv)
+    // §6.19.5.8: the result must be in 0 ..= LastActiveSegId.
+    if ((seg as base.i64) < 0) or (seg > (this.tile.last_active_seg_id as base.i32)) {
+        return "#bad AV2 bitstream"
+    }
+    // (lead: (expr).min is a parse error; seg is in 0 ..= 15 here.)
+    this.tile.segment_id = ((((seg as base.i64) + 32) as base.u32) & 15)
+    return ok
+}
+
+// §5.20.5.10 read_skip( ).
+pri func decoder.tp_read_skip!(src: roslice base.u8, workbuf: roslice base.u8) {
+    var ctx : base.u32[..= 5]
+    var v : base.u32
+
+    if this.tile.seg_id_pre_skip and this.tile.seg_feature_active(feature: SEG_LVL_SKIP) {
+        this.tile.skip_flag = true
+        return nothing
+    }
+    ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_SKIP)
+    if this.tile.skip_mode {
+        ctx += SKIP_CONTEXTS >> 1
+    }
+    v = this.tp_s!(src: args.src, row: CDF_SKIP + ctx, n: CDF_SKIP_N)
+    this.tile.skip_flag = v <> 0
+}
+
+// §5.20.5.11 read_delta_qindex( ).
+pri func decoder.tp_read_delta_qindex!(src: roslice base.u8) {
+    var v : base.u32
+    var abs : base.u32[..= 520]
+    var rem : base.u32[..= 8]
+    var bits : base.u32[..= 255]
+    var sign : base.u32
+    var delta : base.u32[..= 4160]
+    var cur : base.u32[..= 351]
+    var q : base.u32
+    var max_q : base.u32[..= 351]
+
+    max_q = this.tile.max_q
+    cur = this.tile.current_q_index
+    if (not ((this.tile.mi_size == this.tile.sb_size) and this.tile.skip_flag)) and this.tile.read_deltas {
+        v = this.tp_s!(src: args.src, row: CDF_DELTA_Q, n: CDF_DELTA_Q_N)
+        abs = v
+        if v == DELTA_Q_SMALL {
+            v = this.tp_l!(src: args.src, n: 3)
+            rem = (v & 7) + 1
+            v = this.tp_l!(src: args.src, n: rem)
+            bits = v & 0xFF
+            abs = (bits + ((1 as base.u32) << rem) + DELTA_Q_SMALL) - 2
+        }
+        if abs <> 0 {
+            sign = this.tp_l!(src: args.src, n: 1)
+            delta = abs << this.tile.delta_q_res
+            // CurrentQIndex = Clip3( 1, MaxQ, CurrentQIndex + reducedDeltaQIndex << delta_q_res ).
+            if sign <> 0 {
+                if delta >= cur {
+                    q = 1
+                } else {
+                    // (lead: (expr).max is a parse error; delta < cur here.)
+                    q = cur ~sat- delta
+                }
+            } else {
+                q = cur + delta
+            }
+            if q > max_q {
+                q = max_q
+            }
+            cur = q.min(no_more_than: 351)
+        }
+    }
+    if this.tile.delta_q_present {
+        if cur < 1 {
+            cur = 1
+        } else if cur > max_q {
+            cur = max_q
+        }
+    }
+    this.tile.current_q_index = cur
+}
+
+// get_joint_mode( dir ) of §5.20.5.5.
+pri func decoder.tp_get_joint_mode(workbuf: roslice base.u8, dir: base.u32[..= 1]) base.u32[..= 60] {
+    var r : base.u32
+    var c : base.u32
+    var v : base.u32
+
+    if args.dir <> 0 {
+        if this.tile.mi_row < 1 {
+            return DC_PRED
+        }
+        r = this.tile.mi_row - 1
+        c = (this.tile.mi_col + NUM_4X4_BLOCKS_WIDE[this.tile.mi_size]) ~sat- 1
+    } else {
+        if this.tile.mi_col < 1 {
+            return DC_PRED
+        }
+        c = this.tile.mi_col - 1
+        r = (this.tile.mi_row + NUM_4X4_BLOCKS_HIGH[this.tile.mi_size]) ~sat- 1
+    }
+    if not this.tile.is_inside(r: r, c: c) {
+        return DC_PRED
+    }
+    v = this.tile.mi_get(wb: args.workbuf, row: r, col: c, field: MI_OFF_INTRA_JOINT_MODE)
+    return v.min(no_more_than: 60)
+}
+
+// get_intra_y_mode_set( modeIdx ) of §5.20.5.5.
+pri func decoder.tp_get_intra_y_mode_set!(workbuf: roslice base.u8, mode_idx: base.u32[..= 60]) base.u32[..= 60] {
+    var m : base.u32[..= 60]
+    var i : base.u32
+    var j : base.u32
+    var count : base.u32[..= 2]
+    var dir : base.u32
+    var mode : base.u32[..= 60]
+    var md : base.u32[..= 55]
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var sgn : base.u32
+
+    if args.mode_idx < NON_DIRECTIONAL_MODES_COUNT {
+        return args.mode_idx
+    }
+    m = args.mode_idx - NON_DIRECTIONAL_MODES_COUNT
+    i = 0
+    while i < 56 {
+        this.tile.dir_selected[i] = 0
+        i += 1
+    }
+    if this.tile.mi_size >= BLOCK_8X8 {
+        count = 0
+        dir = 0
+        while dir < 2 {
+            mode = this.tp_get_joint_mode(workbuf: args.workbuf, dir: dir)
+            if mode >= NON_DIRECTIONAL_MODES_COUNT {
+                md = mode - NON_DIRECTIONAL_MODES_COUNT
+                if (count == 0) or (md <> this.tile.dir_modes[0]) {
+                    if m == 0 {
+                        return md + NON_DIRECTIONAL_MODES_COUNT
+                    }
+                    m ~sat-= 1
+                    this.tile.dir_selected[md] = 1
+                    if count < 2 {
+                        this.tile.dir_modes[count] = md
+                        count += 1
+                    }
+                }
+            }
+            dir += 1
+        }
+        bw = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * 4
+        bh = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * 4
+        if (bw * bh) > 64 {
+            i = 1
+            while i <= 4 {
+                j = 0
+                while j < 2,
+                        inv i <= 4,
+                {
+                    if j >= count {
+                        break
+                    }
+                    sgn = 0
+                    while sgn < 2,
+                            inv i <= 4,
+                            inv j < 2,
+                    {
+                        // mode = dirModes[ j ] + i * sgn, wrapped into
+                        // 0 .. DIRECTIONAL_MODES_COUNT - 1 (sgn = -1 first).
+                        if sgn == 0 {
+                            md = ((this.tile.dir_modes[j] + 56) - i) % 56
+                        } else {
+                            md = (this.tile.dir_modes[j] + i) % 56
+                        }
+                        if this.tile.dir_selected[md] == 0 {
+                            if m == 0 {
+                                return md + NON_DIRECTIONAL_MODES_COUNT
+                            }
+                            m ~sat-= 1
+                            this.tile.dir_selected[md] = 1
+                        }
+                        sgn += 1
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+        }
+    }
+    i = 0
+    while i < 56 {
+        md = DEFAULT_MODE_LIST_Y[i]
+        if this.tile.dir_selected[md] == 0 {
+            if m == 0 {
+                return md + NON_DIRECTIONAL_MODES_COUNT
+            }
+            m ~sat-= 1
+        }
+        i += 1
+    }
+    // Unreachable: the 56 directional modes are all candidates.
+    this.tile.internal_error = true
+    return 0
+}
+
+// allow_fsc_intra( ) of §5.20.5.5.
+pri func tile_state.allow_fsc_intra() base.bool {
+    return this.enable_idtx_intra and
+            ((NUM_4X4_BLOCKS_WIDE[this.mi_size] * 4) <= FSC_MAX) and
+            ((NUM_4X4_BLOCKS_HIGH[this.mi_size] * 4) <= FSC_MAX)
+}
+
+// fsc_mode with its §8.3.2 context.
+pri func decoder.tp_read_fsc_mode!(src: roslice base.u8, workbuf: roslice base.u8) {
+    var ctx : base.u32[..= 3]
+    var grp : base.u32[..= 6]
+    var v : base.u32
+
+    if this.tile.frame_is_intra or (this.tile.region_type == INTRA_REGION) {
+        ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_FSC)
+    } else {
+        ctx = 3
+    }
+    grp = FSC_BSIZE_GROUPS[this.tile.mi_size]
+    if grp >= FSC_BSIZE_CONTEXTS {
+        // Only blocks wider or taller than FSC_MAX are in group 6.
+        this.tile.internal_error = true
+        return nothing
+    }
+    v = this.tp_s!(src: args.src, row: CDF_FSC_MODE + (ctx * FSC_BSIZE_CONTEXTS) + grp, n: CDF_FSC_MODE_N)
+    this.tile.fsc_mode = v & 1
+}
+
+// §5.20.5.5 read_intra_y_mode( ).
+pri func decoder.tp_read_intra_y_mode!(src: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var v : base.u32
+    var set : base.u32[..= 3]
+    var ctx : base.u32[..= 2]
+    var idx : base.u32[..= 7]
+    var off : base.u32[..= 5]
+    var mode_idx : base.u32[..= 60]
+    var mode_delta : base.u32[..= 60]
+    var d : base.u32[..= 55]
+    var j0 : base.u32[..= 60]
+    var j1 : base.u32[..= 60]
+
+    this.tile.use_dpcm_y = false
+    if this.tile.lossless {
+        v = this.tp_s!(src: args.src, row: CDF_USE_DPCM_Y, n: CDF_USE_DPCM_Y_N)
+        this.tile.use_dpcm_y = v <> 0
+    }
+    if this.tile.use_dpcm_y {
+        v = this.tp_s!(src: args.src, row: CDF_DPCM_MODE_Y, n: CDF_DPCM_MODE_Y_N)
+        this.tile.dpcm_mode_y = v & 1
+        this.tile.angle_delta_y = 0
+        this.tile.mrl_index = 0
+        if this.tile.dpcm_mode_y <> 0 {
+            this.tile.y_mode = H_PRED
+            this.tile.intra_joint_mode = 50
+        } else {
+            this.tile.y_mode = V_PRED
+            this.tile.intra_joint_mode = 22
+        }
+        if this.tile.allow_fsc_intra() {
+            this.tp_read_fsc_mode!(src: args.src, workbuf: args.workbuf)
+        }
+        return ok
+    }
+    v = this.tp_s!(src: args.src, row: CDF_Y_MODE_SET, n: CDF_Y_MODE_SET_N)
+    set = v.min(no_more_than: 3)
+    if set == 0 {
+        // §8.3.2: ctx = (get_joint_mode( 0 ) >= NON_DIRECTIONAL_MODES_COUNT) +
+        // (get_joint_mode( 1 ) >= NON_DIRECTIONAL_MODES_COUNT).
+        j0 = this.tp_get_joint_mode(workbuf: args.workbuf, dir: 0)
+        j1 = this.tp_get_joint_mode(workbuf: args.workbuf, dir: 1)
+        ctx = 0
+        if j0 >= NON_DIRECTIONAL_MODES_COUNT {
+            ctx += 1
+        }
+        if (j1 >= NON_DIRECTIONAL_MODES_COUNT) and (ctx < 2) {
+            ctx += 1
+        }
+        v = this.tp_s!(src: args.src, row: CDF_Y_MODE_INDEX + ctx, n: CDF_Y_MODE_INDEX_N)
+        idx = v
+        mode_idx = idx
+        if idx == (MODE_INDEX_COUNT - 1) {
+            v = this.tp_s!(src: args.src, row: CDF_Y_MODE_OFFSET + ctx, n: CDF_Y_MODE_OFFSET_N)
+            off = v.min(no_more_than: 5)
+            mode_idx = idx + off
+        }
+    } else {
+        v = this.tp_l!(src: args.src, n: 4)
+        mode_idx = FIRST_MODE_COUNT + ((set - 1) * SECOND_MODE_COUNT) + (v & 15)
+    }
+    mode_delta = this.tp_get_intra_y_mode_set!(workbuf: args.workbuf, mode_idx: mode_idx)
+    this.tile.intra_joint_mode = mode_delta
+    if mode_delta < NON_DIRECTIONAL_MODES_COUNT {
+        this.tile.y_mode = REORDERED_Y_MODE[mode_delta]
+        this.tile.angle_delta_y = 0
+    } else {
+        d = mode_delta - NON_DIRECTIONAL_MODES_COUNT
+        this.tile.y_mode = REORDERED_Y_MODE[(d / TOTAL_ANGLE_DELTA_COUNT) + NON_DIRECTIONAL_MODES_COUNT]
+        this.tile.angle_delta_y = ((d % TOTAL_ANGLE_DELTA_COUNT) as base.i32) - (3 as base.i32)
+    }
+    if (this.tile.tree_type <> CHROMA_PART) and this.tile.allow_fsc_intra() {
+        this.tp_read_fsc_mode!(src: args.src, workbuf: args.workbuf)
+    }
+    if this.tile.enable_mrls and this.tile.is_directional_mode(mode: this.tile.y_mode) {
+        ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_MRL)
+        v = this.tp_s!(src: args.src, row: CDF_MRL_INDEX + ctx, n: CDF_MRL_INDEX_N)
+        this.tile.mrl_index = v.min(no_more_than: 3)
+        if this.tile.mrl_index > 0 {
+            ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_MRL_SEC)
+            v = this.tp_s!(src: args.src, row: CDF_MRL_SEC_INDEX + ctx, n: CDF_MRL_SEC_INDEX_N)
+            this.tile.mrl_sec_index = v & 1
+        }
+    } else {
+        this.tile.mrl_index = 0
+    }
+    return ok
+}
+
+// is_mhccp_allowed( ) of §5.20.5.6.
+pri func tile_state.is_mhccp_allowed() base.bool {
+    var plane_sz : base.u32[..= 29]
+    var w : base.u32[..= 256]
+    var h : base.u32[..= 256]
+
+    plane_sz = this.chroma_residual_size(bsize: this.chroma_mi_size)
+    if not this.enable_mhccp {
+        return false
+    }
+    if (this.tree_type == CHROMA_PART) and this.frame_is_intra and (not this.cfl_allowed_in_sdp) {
+        return false
+    }
+    if this.lossless {
+        return plane_sz == BLOCK_4X4
+    }
+    w = NUM_4X4_BLOCKS_WIDE[plane_sz] * 4
+    h = NUM_4X4_BLOCKS_HIGH[plane_sz] * 4
+    return ((w > 4) or (h > 4)) and (w <= 32) and (h <= 32)
+}
+
+// get_intra_uv_mode_set( modeIdx ) of §5.20.5.6; 0xFF when out of range
+// (§6.19.5.6 requires uv_mode_idx <= 5).
+pri func tile_state.get_intra_uv_mode_set(mode_idx: base.u32) base.u32 {
+    var m : base.u32
+    var dir : base.bool
+    var i : base.u32
+    var mode : base.u32
+
+    m = args.mode_idx
+    dir = this.is_directional_mode(mode: this.y_mode)
+    if dir {
+        if m == 0 {
+            return this.y_mode
+        }
+        m -= 1
+    }
+    i = 0
+    while i < 13 {
+        mode = DEFAULT_MODE_LIST_UV[i]
+        if (mode <> this.y_mode) or (not dir) {
+            if m == 0 {
+                return mode
+            }
+            m -= 1
+        }
+        i += 1
+    }
+    return 0xFF
+}
+
+// §5.20.5.6 read_intra_uv_mode( ).
+pri func decoder.tp_read_intra_uv_mode!(src: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var v : base.u32
+    var plane_sz : base.u32[..= 29]
+    var cfl_allowed : base.bool
+    var ctx : base.u32[..= 2]
+    var f : base.u32
+    var uvm : base.u32[..= 14]
+    var mode : base.u32
+
+    this.tile.use_dpcm_uv = false
+    if this.tile.lossless {
+        v = this.tp_s!(src: args.src, row: CDF_USE_DPCM_UV, n: CDF_USE_DPCM_UV_N)
+        this.tile.use_dpcm_uv = v <> 0
+    }
+    if this.tile.use_dpcm_uv {
+        v = this.tp_s!(src: args.src, row: CDF_DPCM_MODE_UV, n: CDF_DPCM_MODE_UV_N)
+        this.tile.dpcm_mode_uv = v & 1
+        if this.tile.dpcm_mode_uv <> 0 {
+            this.tile.uv_mode = H_PRED
+        } else {
+            this.tile.uv_mode = V_PRED
+        }
+        if this.tile.uv_mode == this.tile.y_mode {
+            this.tile.angle_delta_uv = this.tile.angle_delta_y
+        } else {
+            this.tile.angle_delta_uv = 0
+        }
+        return ok
+    }
+    plane_sz = this.tile.chroma_residual_size(bsize: this.tile.chroma_mi_size)
+    if not this.tile.enable_cfl_intra {
+        cfl_allowed = false
+    } else if (this.tile.tree_type == CHROMA_PART) and this.tile.frame_is_intra and
+            (not this.tile.cfl_allowed_in_sdp) {
+        cfl_allowed = false
+    } else if this.tile.lossless {
+        cfl_allowed = plane_sz == BLOCK_4X4
+    } else {
+        cfl_allowed = ((NUM_4X4_BLOCKS_WIDE[plane_sz] * 4) <= 64) and
+                ((NUM_4X4_BLOCKS_HIGH[plane_sz] * 4) <= 64)
+    }
+    if cfl_allowed or this.tile.is_mhccp_allowed() {
+        // §8.3.2 is_cfl ctx.
+        ctx = 0
+        if this.tile.avail_u_chroma {
+            f = this.tile.mi_get(wb: args.workbuf, row: this.tile.chroma_mi_row ~sat- 1,
+                    col: this.tile.chroma_mi_col, field: MI_OFF_FLAGS0)
+            if ((f & MI_F0_UV_CFL) <> 0) and (ctx < 2) {
+                ctx += 1
+            }
+        }
+        if this.tile.avail_l_chroma {
+            f = this.tile.mi_get(wb: args.workbuf, row: this.tile.chroma_mi_row,
+                    col: this.tile.chroma_mi_col ~sat- 1, field: MI_OFF_FLAGS0)
+            if ((f & MI_F0_UV_CFL) <> 0) and (ctx < 2) {
+                ctx += 1
+            }
+        }
+        v = this.tp_s!(src: args.src, row: CDF_IS_CFL + ctx, n: CDF_IS_CFL_N)
+        if v <> 0 {
+            this.tile.angle_delta_uv = 0
+            this.tile.uv_mode = UV_CFL_PRED
+            return ok
+        }
+    }
+    ctx = 0
+    if this.tile.is_directional_mode(mode: this.tile.y_mode) {
+        ctx = 1
+    }
+    v = this.tp_s!(src: args.src, row: CDF_UV_MODE_CFL_NOT_ALLOWED + ctx, n: CDF_UV_MODE_CFL_NOT_ALLOWED_N)
+    uvm = v
+    if v == (CHROMA_MODE_COUNT - 1) {
+        v = this.tp_l!(src: args.src, n: 3)
+        uvm = uvm + (v & 7)
+    }
+    mode = this.tile.get_intra_uv_mode_set(mode_idx: uvm)
+    if mode > 12 {
+        return "#bad AV2 bitstream"
+    }
+    this.tile.uv_mode = mode
+    if this.tile.uv_mode == this.tile.y_mode {
+        this.tile.angle_delta_uv = this.tile.angle_delta_y
+    } else {
+        this.tile.angle_delta_uv = 0
+    }
+    return ok
+}
+
+// §5.20.7.32 read_cfl_alphas( ).
+pri func decoder.tp_read_cfl_alphas!(src: roslice base.u8) {
+    var v : base.u32
+    var signs : base.u32[..= 7]
+    var sign_u : base.u32[..= 2]
+    var sign_v : base.u32[..= 2]
+    var a : base.i32[0 ..= 8]
+
+    if not this.tile.enable_cfl_intra {
+        this.tile.cfl_mhccp = true
+    } else if this.tile.is_mhccp_allowed() {
+        v = this.tp_s!(src: args.src, row: CDF_CFL_MHCCP, n: CDF_CFL_MHCCP_N)
+        this.tile.cfl_mhccp = v <> 0
+    } else {
+        this.tile.cfl_mhccp = false
+    }
+    if this.tile.cfl_mhccp {
+        this.tile.cfl_index = CFL_MULTI
+    } else {
+        v = this.tp_s!(src: args.src, row: CDF_CFL_INDEX, n: CDF_CFL_INDEX_N)
+        this.tile.cfl_index = v & 1
+    }
+    if this.tile.cfl_index == CFL_MULTI {
+        v = this.tp_s!(src: args.src, row: CDF_CFL_MH_DIR + SIZE_GROUP[this.tile.mi_size], n: CDF_CFL_MH_DIR_N)
+        this.tile.cfl_mh_dir = v
+    }
+    if this.tile.cfl_index <> CFL_EXPLICIT {
+        return nothing
+    }
+    v = this.tp_s!(src: args.src, row: CDF_CFL_SIGN, n: CDF_CFL_SIGN_N)
+    signs = v
+    // signU = (cfl_alpha_signs + 1) / 3, signV = (cfl_alpha_signs + 1) % 3;
+    // 0 is CFL_SIGN_ZERO, 1 CFL_SIGN_NEG, 2 CFL_SIGN_POS (§6.19.7.25).
+    sign_u = (signs + 1) / 3
+    sign_v = (signs + 1) % 3
+    if sign_u <> 0 {
+        v = this.tp_s!(src: args.src, row: CDF_CFL_ALPHA + (((sign_u - 1) * 3) + sign_v), n: CDF_CFL_ALPHA_N)
+        a = ((v & 7) + 1) as base.i32
+        if sign_u == 1 {
+            this.tile.cfl_alpha_u = (0 as base.i32) - a
+        } else {
+            this.tile.cfl_alpha_u = a
+        }
+    } else {
+        this.tile.cfl_alpha_u = 0
+    }
+    if sign_v <> 0 {
+        v = this.tp_s!(src: args.src, row: CDF_CFL_ALPHA + (((sign_v - 1) * 3) + sign_u), n: CDF_CFL_ALPHA_N)
+        a = ((v & 7) + 1) as base.i32
+        if sign_v == 1 {
+            this.tile.cfl_alpha_v = (0 as base.i32) - a
+        } else {
+            this.tile.cfl_alpha_v = a
+        }
+    } else {
+        this.tile.cfl_alpha_v = 0
+    }
+}
+
+// §5.20.7.9 dip_mode_info( ).
+pri func decoder.tp_dip_mode_info!(src: roslice base.u8, workbuf: roslice base.u8) {
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var ctx : base.u32[..= 2]
+    var v : base.u32
+
+    this.tile.use_dip = false
+    bw = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * 4
+    if this.tile.enable_dip and (this.tile.y_mode == DC_PRED) and (this.tile.palette_size_y == 0) and
+            (bw > 4) and (bh > 4) and ((bw * bh) >= 128) {
+        ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_DIP)
+        v = this.tp_s!(src: args.src, row: CDF_USE_DIP + ctx, n: CDF_USE_DIP_N)
+        this.tile.use_dip = v <> 0
+        if this.tile.use_dip {
+            v = this.tp_l!(src: args.src, n: 1)
+            this.tile.dip_transpose = v & 1
+            v = this.tp_s!(src: args.src, row: CDF_DIP_MODE, n: CDF_DIP_MODE_N)
+            this.tile.dip_mode = v
+        }
+    }
+}

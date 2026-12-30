@@ -1,0 +1,1174 @@
+// AV2 intra prediction: §7.13.5 Predict chroma from luma, §7.13.6 MHCCP,
+// §7.13.7 Derive multi param, §7.13.8 Gaussian elimination, the CflRef
+// capture of §7.13.2.1 and §7.13.4 Palette prediction.
+
+// §7.13.5 predict_chroma_from_luma( plane, startX, startY, txSz ), called
+// after predict! has written the DC prediction of the same block. dst is
+// CurrFrame[ plane ] and luma is CurrFrame[ 0 ] (both little-endian u16
+// samples, strides in samples). log2w and log2h are Tx_Width_Log2[ txSz ]
+// and Tx_Height_Log2[ txSz ].
+pri func intra_predictor.predict_cfl!(
+        dst: slice base.u8,
+        stride: base.u32,
+        luma: roslice base.u8,
+        luma_stride: base.u32,
+        plane: base.u32,
+        x: base.u32,
+        y: base.u32,
+        log2w: base.u32,
+        log2h: base.u32) base.bool {
+    var st : base.u32[..= 0x10_0000]
+    var lst : base.u32[..= 0x10_0000]
+    var px : base.u32[..= 0xFFFF]
+    var py : base.u32[..= 0xFFFF]
+    var lw : base.u32[..= 6]
+    var lh : base.u32[..= 6]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var done : base.bool
+
+    if (this.bit_depth == 0) or (this.mi_cols == 0) or (this.mi_rows == 0) {
+        return false
+    }
+    if (args.plane < 1) or (args.plane > 2) {
+        return false
+    }
+    if (args.log2w < 2) or (args.log2h < 2) or (args.log2w > 6) or (args.log2h > 6) {
+        return false
+    }
+    if (args.x > 0xFFFF) or (args.y > 0xFFFF) {
+        return false
+    }
+    if (args.stride > 0x10_0000) or (args.luma_stride > 0x10_0000) {
+        return false
+    }
+    st = args.stride
+    lst = args.luma_stride
+    px = args.x
+    py = args.y
+    lw = args.log2w
+    lh = args.log2h
+    w = (1 as base.u32) << lw
+    h = (1 as base.u32) << lh
+    if not this.fits(buf_len: args.dst.length(), stride: st, x: px, y: py, w: w, h: h) {
+        return false
+    }
+
+    // Neighbour taps need the active planes. The final transform can
+    // extend into the reconstructed padding past the frame boundary.
+    if not this.plane_fits(buf_len: args.dst.length(), stride: st,
+            width: (this.mi_cols * MI_SIZE) >> this.sub_x, height: (this.mi_rows * MI_SIZE) >> this.sub_y) {
+        return false
+    }
+    if not this.plane_fits(buf_len: args.luma.length(), stride: lst,
+            width: this.mi_cols * MI_SIZE, height: this.mi_rows * MI_SIZE) {
+        return false
+    }
+    if not this.plane_fits(buf_len: args.luma.length(), stride: lst,
+            width: (px + w) << this.sub_x, height: (py + h) << this.sub_y) {
+        return false
+    }
+
+    if this.cfl_index == INTRA_CFL_MULTI {
+        // The CflRef capture belongs to the predict_intra call of this block.
+        if (not this.saved_valid) or (this.saved_plane <> args.plane) or
+                (this.saved_x <> px) or (this.saved_y <> py) or
+                (this.saved_log2w <> lw) or (this.saved_log2h <> lh) {
+            return false
+        }
+        this.cfl_capture!(src: args.dst, stride: st, luma: args.luma, ls: lst, x: px, y: py, w: w, h: h)
+        this.derive_multi!()
+        done = this.mhccp_predict!(dst: args.dst, stride: st, x: px, y: py, w: w, h: h)
+        return done
+    }
+    done = this.cfl_predict!(dst: args.dst, stride: st, luma: args.luma, ls: lst, plane: args.plane, x: px, y: py, w: w, h: h)
+    return done
+}
+
+// max( 0, x ) as an unsigned coordinate.
+pri func intra_predictor.nz(x: base.i32) base.u32 {
+    if args.x <= -1 {
+        return 0
+    }
+    return args.x as base.u32
+}
+
+pri func intra_predictor.max_i32(a: base.i32, b: base.i32) base.i32 {
+    if args.a >= args.b {
+        return args.a
+    }
+    return args.b
+}
+
+// The CfL down-sampling filter of §7.13.5 / §7.13.2.1 around one chroma
+// position: rm, r0, rp are the luma rows used for dy = -1, 0, +1 and cm, c0,
+// cp the luma columns for dx = -1, 0, +1 (already clamped by the caller as
+// the spec prescribes). Returns t (three fractional bits).
+pri func intra_predictor.cfl_tap(
+        luma: roslice base.u8,
+        ls: base.u32[..= 0x10_0000],
+        rm: base.u32,
+        r0: base.u32,
+        rp: base.u32,
+        cm: base.u32,
+        c0: base.u32,
+        cp: base.u32) base.u32[..= 0x7_FFF8] {
+    var t : base.u32
+    var b : base.u32[..= 18]
+    var wt : base.u32[..= 255]
+
+    if (this.sub_x == 1) and (this.sub_y == 1) {
+        // Cfl_Filters_420[ filterIdx ][ dy + 1 ][ dx + 1 ].
+        b = this.cfl_filter * 9
+        wt = INTRA_CFL_FILTERS_420[b] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cm, y: args.rm)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 1] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.c0, y: args.rm)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 2] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cp, y: args.rm)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 3] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cm, y: args.r0)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 4] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.c0, y: args.r0)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 5] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cp, y: args.r0)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 6] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cm, y: args.rp)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 7] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.c0, y: args.rp)
+        }
+        wt = INTRA_CFL_FILTERS_420[b + 8] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cp, y: args.rp)
+        }
+    } else if this.sub_x == 1 {
+        // Cfl_Filters_422[ filterIdx ][ dx + 1 ].
+        b = this.cfl_filter * 3
+        wt = INTRA_CFL_FILTERS_422[b] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cm, y: args.r0)
+        }
+        wt = INTRA_CFL_FILTERS_422[b + 1] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.c0, y: args.r0)
+        }
+        wt = INTRA_CFL_FILTERS_422[b + 2] as base.u32
+        if wt <> 0 {
+            t ~mod+= wt * this.ld(buf: args.luma, stride: args.ls, x: args.cp, y: args.r0)
+        }
+    } else {
+        t = 8 * this.ld(buf: args.luma, stride: args.ls, x: args.c0, y: args.r0)
+    }
+    return t.min(no_more_than: 0x7_FFF8)
+}
+
+// §7.13.5 for cfl_index CFL_EXPLICIT and CFL_DERIVED_ALPHA.
+pri func intra_predictor.cfl_predict!(
+        dst: slice base.u8,
+        stride: base.u32[..= 0x10_0000],
+        luma: roslice base.u8,
+        ls: base.u32[..= 0x10_0000],
+        plane: base.u32[..= 2],
+        x: base.u32[..= 0xFFFF],
+        y: base.u32[..= 0xFFFF],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64]) base.bool {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var step_w : base.u32[..= 2]
+    var step_h : base.u32[..= 2]
+    var lx : base.u32[..= 0x1_FFFE]
+    var ly : base.u32[..= 0x1_FFFE]
+    var i : base.u32[..= 128]
+    var ni : base.u32[..= 64]
+    var j : base.u32[..= 128]
+    var t : base.u32[..= 0x7_FFF8]
+    var prev : base.u32[..= 0x7_FFF8]
+    var lim : base.u32
+    var sb_top : base.u32
+    var rr : base.i32
+    var ry : base.i32
+    var rm : base.u32
+    var r0 : base.u32
+    var rp : base.u32
+    var cm : base.u32
+    var c0 : base.u32
+    var cp : base.u32
+    var luma_sum : base.u32
+    var luma_count : base.u32[..= 128]
+    var luma_avg : base.u32[..= 0x7_FFFF]
+    var avg : base.u64
+    var alpha : base.i64[-512 ..= 512]
+    var luma_y : base.u32
+    var luma_x : base.u32
+    var k : base.u64
+    var row : slice base.u8
+    var tail : slice base.u8
+    var dc : base.i64
+    var sc : base.i64
+    var v : base.u32[..= 4095]
+
+    sx = this.sub_x
+    sy = this.sub_y
+    step_w = 1
+    if args.w > 32 {
+        step_w = 2
+    }
+    step_h = 1
+    if args.h > 32 {
+        step_h = 2
+    }
+    lx = args.x << sx
+    ly = args.y << sy
+    while i < 64 {
+        this.cfl_above[i] = 0
+        this.cfl_left[i] = 0
+        i += 1
+    }
+
+    // lumaAbove.
+    if this.avail_u_chroma {
+        prev = this.half_sample
+        // sbTop = ( MiRow >> log2SbH ) << ( log2SbH + MI_SIZE_LOG2 ).
+        sb_top = (this.mi_row >> (this.sb_log2 ~sat- MI_SIZE_LOG2)) << this.sb_log2
+        rr = (sb_top as base.i32) - (1 as base.i32)
+        ry = ((ly as base.i32) - (1 as base.i32)) - (sy as base.i32)
+        // Rows Max( sbTop - 1, y - 1 - subY + dy ) for dy = -1, 0, +1.
+        rm = this.nz(x: this.max_i32(a: rr, b: ry - (1 as base.i32)))
+        r0 = this.nz(x: this.max_i32(a: rr, b: ry))
+        rp = this.nz(x: this.max_i32(a: rr, b: ry + (1 as base.i32)))
+        lim = ((this.mi_cols * MI_SIZE) ~sat- lx) >> sx
+        i = 0
+        while (i < args.w) and (i < 64) {
+            if i >= lim {
+                t = prev
+            } else {
+                // Columns x + Max( 0, ( i << subX ) + dx ).
+                c0 = lx + (i << sx)
+                cm = c0
+                if i > 0 {
+                    cm = c0 ~sat- 1
+                }
+                cp = c0 + 1
+                t = this.cfl_tap(luma: args.luma, ls: args.ls, rm: rm, r0: r0, rp: rp, cm: cm, c0: c0, cp: cp)
+            }
+            if (step_w == 1) or ((i & 1) == 0) {
+                luma_sum ~mod+= t
+                this.cfl_above[i] = (t >> 3) as base.u16
+            }
+            prev = t
+            i += 1
+        }
+        luma_count = args.w >> (step_w ~sat- 1)
+    }
+
+    // lumaLeft.
+    if this.avail_l_chroma {
+        prev = this.half_sample
+        // Columns x - 1 - subX + dx for dx = -1, 0, +1.
+        c0 = (lx ~sat- 1) ~sat- sx
+        cm = c0 ~sat- 1
+        cp = c0 + 1
+        lim = ((this.mi_rows * MI_SIZE) ~sat- ly) >> sy
+        j = 0
+        while (j < args.h) and (j < 64) {
+            if j >= lim {
+                t = prev
+            } else {
+                // Rows y + Max( 0, ( j << subY ) + dy ).
+                r0 = ly + (j << sy)
+                rm = r0
+                if j > 0 {
+                    rm = r0 ~sat- 1
+                }
+                rp = r0 + 1
+                t = this.cfl_tap(luma: args.luma, ls: args.ls, rm: rm, r0: r0, rp: rp, cm: cm, c0: c0, cp: cp)
+            }
+            if (step_h == 1) or ((j & 1) == 0) {
+                luma_sum ~mod+= t
+                this.cfl_left[j] = (t >> 3) as base.u16
+            }
+            prev = t
+            j += 1
+        }
+        lim = luma_count + (args.h >> (step_h ~sat- 1))
+        luma_count = lim.min(no_more_than: 128)
+    }
+
+    // lumaAvg = 8 << ( BitDepth - 1 ), or
+    // Min( ( 8 << BitDepth ) - 1, approx_divide( lumaSum, lumaCount ) ).
+    luma_avg = this.half_sample * 8
+    if luma_count > 0 {
+        avg = this.approx_divide!(num: luma_sum, den: luma_count)
+        avg = avg.min(no_more_than: ((this.max_sample * 8) + 7) as base.u64)
+        luma_avg = avg as base.u32
+    }
+
+    // alpha.
+    if this.cfl_index == INTRA_CFL_DERIVED_ALPHA {
+        alpha = this.implicit_alpha!(src: args.dst, stride: args.stride, plane: args.plane, x: args.x, y: args.y, w: args.w, h: args.h)
+    } else if args.plane == 1 {
+        alpha = ((this.cfl_alpha_u as base.i64) - 16) * 32
+    } else {
+        alpha = ((this.cfl_alpha_v as base.i64) - 16) * 32
+    }
+
+    // L[ i ][ j ] and the chroma update, one row at a time.
+    i = 0
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        luma_y = (args.y + i) << sy
+        // clampY = i == 0 || lumaY % 64 == 0.
+        r0 = luma_y
+        rm = luma_y
+        if (i > 0) and ((luma_y & 63) <> 0) {
+            rm = luma_y ~sat- 1
+        }
+        rp = luma_y + 1
+        k = ((((args.y + i) as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) * 2
+        if k > args.dst.length() {
+            return false
+        }
+        row = args.dst[k ..]
+        j = 0
+        while (j < args.w) and (j < 64) {
+            luma_x = (args.x + j) << sx
+            c0 = luma_x
+            cm = luma_x
+            if (j > 0) and ((luma_x & 63) <> 0) {
+                cm = luma_x ~sat- 1
+            }
+            cp = luma_x + 1
+            t = this.cfl_tap(luma: args.luma, ls: args.ls, rm: rm, r0: r0, rp: rp, cm: cm, c0: c0, cp: cp)
+            if row.length() < 2 {
+                return false
+            }
+            dc = row.peek_u16le() as base.i64
+            // scaledLuma = Round2Signed( alpha * ( L[ i ][ j ] - lumaAvg ), 11 ).
+            sc = this.round2_signed(x: alpha * ((t as base.i64) - (luma_avg as base.i64)), n: 11)
+            v = this.clip1(x: dc + sc)
+            tail = row[2 ..]
+            row.poke_u16le!(a: v as base.u16)
+            row = tail
+            j += 1
+        }
+        i = ni
+    }
+    return true
+}
+
+// implicitAlpha of §7.13.5 (cfl_index == CFL_DERIVED_ALPHA). src is
+// CurrFrame[ plane ].
+pri func intra_predictor.implicit_alpha!(
+        src: roslice base.u8,
+        stride: base.u32[..= 0x10_0000],
+        plane: base.u32[..= 2],
+        x: base.u32[..= 0xFFFF],
+        y: base.u32[..= 0xFFFF],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64]) base.i64[-511 ..= 511] {
+    var num_above : base.u32[..= 8]
+    var num_left : base.u32[..= 8]
+    var plane_w : base.u32
+    var plane_h : base.u32
+    var step : base.u32[..= 64]
+    var i : base.u32[..= 128]
+    var prev : base.u32[..= 0xFFFF]
+    var sample : base.u32[..= 0xFFFF]
+    var a : base.u64[..= 0xFFFF]
+    var s : base.u64[..= 0xFFFF]
+    var count : base.u64
+    var sum_x : base.u64
+    var sum_y : base.u64
+    var sum_xy : base.u64
+    var sum_xx : base.u64
+    var der : base.u64
+    var nor_a : base.u64
+    var nor_b : base.u64
+    var nor : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var q : base.u32
+
+    if this.avail_u_chroma and this.avail_l_chroma {
+        if args.w > (args.h * 2) {
+            num_left = 0
+            num_above = NUM_REF_SAM_CFL
+        } else if args.h > (args.w * 2) {
+            num_above = 0
+            num_left = NUM_REF_SAM_CFL
+        } else {
+            num_above = NUM_REF_SAM_CFL >> 1
+            num_left = NUM_REF_SAM_CFL >> 1
+        }
+    } else {
+        if this.avail_u_chroma {
+            num_above = NUM_REF_SAM_CFL
+        }
+        if this.avail_l_chroma {
+            num_left = NUM_REF_SAM_CFL
+        }
+    }
+    num_above = num_above.min(no_more_than: args.w)
+    num_left = num_left.min(no_more_than: args.h)
+    plane_w = (this.mi_cols * MI_SIZE) >> this.sub_x
+    plane_h = (this.mi_rows * MI_SIZE) >> this.sub_y
+
+    if num_above > 0 {
+        q = args.w / num_above
+        step = q.min(no_more_than: 64)
+        prev = this.half_sample
+        i = 0
+        while (i < args.w) and (i < 64) {
+            sample = prev
+            if (args.x + i) < plane_w {
+                sample = this.ld(buf: args.src, stride: args.stride, x: args.x + i, y: args.y ~sat- 1)
+            }
+            this.cfl_samples[i] = sample as base.u16
+            prev = sample
+            i += 1
+        }
+        i = step >> 1
+        while (i < args.w) and (i < 64) {
+            s = this.cfl_samples[i] as base.u64
+            a = this.cfl_above[i] as base.u64
+            sum_x ~mod+= a
+            sum_y ~mod+= s
+            sum_xy ~mod+= a * s
+            sum_xx ~mod+= a * a
+            count ~mod+= 1
+            i += step.max(no_less_than: 1)
+        }
+    }
+    if num_left > 0 {
+        q = args.h / num_left
+        step = q.min(no_more_than: 64)
+        prev = this.half_sample
+        i = 0
+        while (i < args.h) and (i < 64) {
+            sample = prev
+            if (args.y + i) < plane_h {
+                sample = this.ld(buf: args.src, stride: args.stride, x: args.x ~sat- 1, y: args.y + i)
+            }
+            this.cfl_samples[i] = sample as base.u16
+            prev = sample
+            i += 1
+        }
+        i = step >> 1
+        while (i < args.h) and (i < 64) {
+            s = this.cfl_samples[i] as base.u64
+            a = this.cfl_left[i] as base.u64
+            sum_x ~mod+= a
+            sum_y ~mod+= s
+            sum_xy ~mod+= a * s
+            sum_xx ~mod+= a * a
+            count ~mod+= 1
+            i += step.max(no_less_than: 1)
+        }
+    }
+    if count == 0 {
+        return 0
+    }
+    // der = sumXX - ( sumX * sumX ) / count is non-negative (Cauchy-Schwarz),
+    // nor = sumXY - ( sumX * sumY ) / count may be negative.
+    der = sum_xx ~sat- ((sum_x ~mod* sum_x) / count)
+    nor_a = sum_xy.min(no_more_than: 0x1000_0000_0000_0000)
+    nor_b = (sum_x ~mod* sum_y) / count
+    nor_b = nor_b.min(no_more_than: 0x1000_0000_0000_0000)
+    nor = (nor_a as base.i64) - (nor_b as base.i64)
+    if (der == 0) or (nor == 0) {
+        return 0
+    }
+    return this.resolve_division(n: nor, d: der)
+}
+
+// resolve_division( N, D, shift ) of §7.13.3.25 with shift = 8, for D > 0.
+pri func intra_predictor.resolve_division(n: base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000], d: base.u64) base.i64[-511 ..= 511] {
+    var neg : base.bool
+    var nn : base.u64
+    var sn : base.u32[..= 63]
+    var sd : base.u32[..= 63]
+    var e : base.u64
+    var f : base.u64
+    var fd : base.u64[..= 128]
+    var fnn : base.u64[..= 256]
+    var shift_add : base.i64[-80 ..= 80]
+    var shift0 : base.i64[-80 ..= 100]
+    var ret : base.u64
+
+    if args.d == 0 {
+        return 0
+    }
+    neg = args.n < 0
+    if args.n < 0 {
+        nn = (0 - args.n) as base.u64
+    } else {
+        nn = args.n as base.u64
+    }
+    sn = this.msb(x: nn)
+    sd = this.msb(x: args.d)
+    e = args.d ~mod- ((1 as base.u64) << sd)
+    if sd > DIV_LUT_BITS {
+        f = this.round2(x: e, n: sd - DIV_LUT_BITS)
+    } else {
+        f = e ~mod<< (DIV_LUT_BITS - sd)
+    }
+    fd = f.min(no_more_than: 128)
+    if sn > DIV_LUT_BITS {
+        f = this.round2(x: nn, n: sn - DIV_LUT_BITS)
+    } else {
+        f = nn ~mod<< (DIV_LUT_BITS - sn)
+    }
+    fnn = f.min(no_more_than: 256)
+    shift_add = ((sd as base.i64) - (sn as base.i64)) - 8
+    ret = 0
+    if shift_add <= 1 {
+        shift0 = ((DIV_LUT_PREC_BITS + DIV_LUT_BITS) as base.i64) + shift_add
+        if shift0 >= 0 {
+            ret = ((INTRA_DIV_LUT[fd] as base.u64) * fnn) >> (shift0 as base.u32)
+        } else {
+            ret = 511
+        }
+    }
+    // ret = Min( ( 2 << shift ) - 1, ret ).
+    ret = ret.min(no_more_than: 511)
+    if neg {
+        return 0 - (ret as base.i64)
+    }
+    return ret as base.i64
+}
+
+// The CflRef capture of §7.13.2.1 for the block saved by predict!. src is
+// CurrFrame[ plane ] and luma is CurrFrame[ 0 ].
+pri func intra_predictor.cfl_capture!(
+        src: roslice base.u8,
+        stride: base.u32[..= 0x10_0000],
+        luma: roslice base.u8,
+        ls: base.u32[..= 0x10_0000],
+        x: base.u32[..= 0xFFFF],
+        y: base.u32[..= 0xFFFF],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64]) {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var ca : base.u32[..= 2]
+    var cl : base.u32[..= 2]
+    var px_tr : base.u32[..= 256]
+    var px_bl : base.u32[..= 256]
+    var t : base.u32
+    var rlx : base.u32
+    var bly : base.u32
+    var sb_row : base.u32[..= 0x4000]
+    var sb_cy : base.u32[..= 0x40_0000]
+    var ref_w : base.u32[..= 128]
+    var ref_h : base.u32[..= 128]
+    var rw : base.u32[..= 128]
+    var rh : base.u32[..= 128]
+    var zw : base.u32[..= 128]
+    var zh : base.u32[..= 128]
+    var i : base.u32[..= 128]
+    var ni : base.u32[..= 128]
+    var ib : base.u32[..= 16256]
+    var j : base.u32[..= 128]
+    var limit_y : base.i32[-0x100_0000 ..= 0x100_0000]
+    var cy : base.i32[-0x10_0000 ..= 0x10_0000]
+    var cyc : base.u32
+    var lyy : base.i32[-0x20_0000 ..= 0x20_0000]
+    var rm : base.u32
+    var r0 : base.u32
+    var rp : base.u32
+    var cx : base.i32[-0x10_0000 ..= 0x10_0000]
+    var lxx : base.i32[-0x20_0000 ..= 0x20_0000]
+    var cm : base.u32
+    var c0 : base.u32
+    var cp : base.u32
+    var tap : base.u32[..= 0x7_FFF8]
+
+    sx = this.sub_x
+    sy = this.sub_y
+    ca = 0
+    if this.saved_have_above {
+        ca = 2
+    }
+    cl = 0
+    if this.saved_have_left {
+        cl = 2
+    }
+    px_tr = this.saved_px_top_right
+    px_bl = this.saved_px_bot_left
+    if ((args.w << sx) <= 4) or (not this.saved_have_above) {
+        px_tr = 0
+    }
+    if ((args.h << sy) <= 4) or (not this.saved_have_left) {
+        px_bl = 0
+    }
+    // rightLumaX and bottomLumaY.
+    rlx = ((args.x + args.w) + px_tr) << sx
+    rlx = rlx.min(no_more_than: this.mi_col_end * MI_SIZE)
+    bly = ((args.y + args.h) + px_bl) << sy
+    bly = bly.min(no_more_than: this.mi_row_end * MI_SIZE)
+    sb_row = this.mi_row >> (this.sb_log2 ~sat- MI_SIZE_LOG2)
+    sb_cy = (sb_row << this.sb_log2) >> sy
+    // CflRefWidth and CflRefHeight (luma units).
+    t = (cl << sx) + (rlx ~sat- (args.x << sx))
+    ref_w = t.min(no_more_than: 128)
+    t = (ca << sy) + (bly ~sat- (args.y << sy))
+    ref_h = t.min(no_more_than: 128)
+    this.mh_ca = ca
+    this.mh_cl = cl
+    this.mh_ref_w = ref_w
+    this.mh_ref_h = ref_h
+    // Round2( CflRefWidth, subX ) and Round2( CflRefHeight, subY ).
+    t = (ref_w + sx) >> sx
+    rw = t.min(no_more_than: 128)
+    t = (ref_h + sy) >> sy
+    rh = t.min(no_more_than: 128)
+
+    // CflRef[ 0 ][ i ][ j ] = 0 for i < h + CflAbove, j < w + CflLeft (and
+    // over the capture rectangle, which the spec overwrites or never reads).
+    t = args.h + ca
+    zh = t.max(no_less_than: rh).min(no_more_than: 128)
+    t = args.w + cl
+    zw = t.max(no_less_than: rw).min(no_more_than: 128)
+    while (i < zh) and (i < 128) {
+        ni = i + 1
+        ib = i * 128
+        j = 0
+        while (j < zw) and (j < 128) {
+            this.cfl_ref0[ib + j] = 0
+            j += 1
+        }
+        i = ni
+    }
+
+    // limitLumaY = sbRow * Block_Height[ SbSize ] - 1.
+    limit_y = ((sb_row << this.sb_log2) as base.i32) - (1 as base.i32)
+    i = 0
+    while (i < rh) and (i < 128) {
+        ni = i + 1
+        ib = i * 128
+        cy = ((args.y + i) as base.i32) - (ca as base.i32)
+        cyc = this.nz(x: this.max_i32(a: cy, b: (sb_cy as base.i32) - (1 as base.i32)))
+        // get_cfl_luma_sample rows Max( limitLumaY, lumaY + ( clampY ?
+        // Max( 0, dy ) : dy ) ) with clampY = ( i == 0 ).
+        lyy = cy
+        if sy == 1 {
+            lyy = cy * (2 as base.i32)
+        }
+        r0 = this.nz(x: this.max_i32(a: limit_y, b: lyy))
+        rm = r0
+        if i > 0 {
+            rm = this.nz(x: this.max_i32(a: limit_y, b: lyy - (1 as base.i32)))
+        }
+        rp = this.nz(x: this.max_i32(a: limit_y, b: lyy + (1 as base.i32)))
+        j = 0
+        while (j < rw) and (j < 128) {
+            cx = ((args.x + j) as base.i32) - (cl as base.i32)
+            if (i < ca) or (j < cl) {
+                this.cfl_ref1[ib + j] = this.ld(buf: args.src, stride: args.stride, x: this.nz(x: cx), y: cyc) as base.u16
+            }
+            // cfl_ref_luma_avail( i, j, w, h ).
+            if ((i < ca) or (j < (cl + args.w))) and ((i < (ca + args.h)) or (j < cl)) {
+                lxx = cx
+                if sx == 1 {
+                    lxx = cx * (2 as base.i32)
+                }
+                c0 = this.nz(x: lxx)
+                cm = c0
+                if j > 0 {
+                    cm = this.nz(x: lxx - (1 as base.i32))
+                }
+                cp = this.nz(x: lxx + (1 as base.i32))
+                tap = this.cfl_tap(luma: args.luma, ls: args.ls, rm: rm, r0: r0, rp: rp, cm: cm, c0: c0, cp: cp)
+                this.cfl_ref0[ib + j] = (tap >> 3) as base.u16
+            }
+            j += 1
+        }
+        i = ni
+    }
+}
+
+// §7.13.7 Derive multi param process, leaving the parameters in gp.
+pri func intra_predictor.derive_multi!() {
+    var ca : base.u32[..= 2]
+    var cl : base.u32[..= 2]
+    var rh : base.u32[..= 128]
+    var rw : base.u32[..= 128]
+    var i : base.u32[..= 128]
+    var ni : base.u32[..= 128]
+    var ib : base.u32[..= 16256]
+    var ibm : base.u32[..= 16256]
+    var j : base.u32[..= 128]
+    var a : base.u64[..= 0xFFFF]
+    var v0 : base.u64[..= 0xFFFF]
+    var v1 : base.u64[..= 0xFFFF]
+    var v2 : base.u64[..= 0xFFFF]
+    var tg : base.u64[..= 0xFFFF]
+    var t : base.u64
+    var count : base.u64
+    var a00 : base.u64
+    var a01 : base.u64
+    var a02 : base.u64
+    var a11 : base.u64
+    var a12 : base.u64
+    var a22 : base.u64
+    var b0 : base.u64
+    var b1 : base.u64
+    var b2 : base.u64
+    var ms : base.i64[-100 ..= 100]
+    var lsh : base.u32[..= 63]
+    var rsh : base.u32[..= 63]
+    var reg : base.i64[..= 0x1000]
+
+    ca = this.mh_ca
+    cl = this.mh_cl
+    rh = this.mh_ref_h >> this.sub_y
+    rw = this.mh_ref_w >> this.sub_x
+    v2 = this.half_sample as base.u64
+    i = 1
+    while (i < (rh ~sat- 1)) and (i < 128) {
+        ni = i + 1
+        ib = i * 128
+        ibm = (i ~sat- 1) * 128
+        j = 1
+        while (j < (rw ~sat- 1)) and (j < 128) {
+            if (i < ca) or (j < cl) {
+                a = this.cfl_ref0[ib + j] as base.u64
+                if this.cfl_mh_dir == 0 {
+                    v0 = a
+                } else if this.cfl_mh_dir == 1 {
+                    v0 = this.cfl_ref0[ibm + j] as base.u64
+                } else {
+                    v0 = this.cfl_ref0[ib + (j ~sat- 1)] as base.u64
+                }
+                t = this.round2(x: a * a, n: this.bit_depth)
+                v1 = t.min(no_more_than: 0xFFFF)
+                tg = this.cfl_ref1[ib + j] as base.u64
+                a00 ~mod+= v0 * v0
+                a01 ~mod+= v0 * v1
+                a02 ~mod+= v0 * v2
+                a11 ~mod+= v1 * v1
+                a12 ~mod+= v1 * v2
+                a22 ~mod+= v2 * v2
+                b0 ~mod+= v0 * tg
+                b1 ~mod+= v1 * tg
+                b2 ~mod+= v2 * tg
+                count ~mod+= 1
+            }
+            j += 1
+        }
+        i = ni
+    }
+
+    if count == 0 {
+        this.gp[0] = 0
+        this.gp[1] = 0
+        // newParams[ 2 ] = 1 << MHCCP_BITS.
+        this.gp[2] = ((1 as base.u32) << MHCCP_BITS) as base.i64
+    } else {
+        // matrixShift = MHCCP_BITS + 6 - 2 * BitDepth - CeilLog2( count ).
+        ms = (((MHCCP_BITS + 6) as base.i64) - ((2 * this.bit_depth) as base.i64)) -
+            (this.ceil_log2(x: count) as base.i64)
+        lsh = 0
+        rsh = 0
+        if ms > 0 {
+            lsh = ms as base.u32
+        } else if ms < -63 {
+            rsh = 63
+        } else if ms < 0 {
+            rsh = (0 - ms) as base.u32
+        }
+        // c[ i ][ j ] = ata (symmetric), c[ i ][ 3 ] = b, diagonal + reg.
+        reg = ((2 as base.u32) << (this.bit_depth ~sat- 8)) as base.i64
+        this.gc[0] = this.cl61(x: this.norm(x: a00, lsh: lsh, rsh: rsh) + reg)
+        this.gc[1] = this.norm(x: a01, lsh: lsh, rsh: rsh)
+        this.gc[2] = this.norm(x: a02, lsh: lsh, rsh: rsh)
+        this.gc[3] = this.norm(x: b0, lsh: lsh, rsh: rsh)
+        this.gc[4] = this.gc[1]
+        this.gc[5] = this.cl61(x: this.norm(x: a11, lsh: lsh, rsh: rsh) + reg)
+        this.gc[6] = this.norm(x: a12, lsh: lsh, rsh: rsh)
+        this.gc[7] = this.norm(x: b1, lsh: lsh, rsh: rsh)
+        this.gc[8] = this.gc[2]
+        this.gc[9] = this.gc[6]
+        this.gc[10] = this.cl61(x: this.norm(x: a22, lsh: lsh, rsh: rsh) + reg)
+        this.gc[11] = this.norm(x: b2, lsh: lsh, rsh: rsh)
+        this.gaussian!()
+    }
+}
+
+// ( x << leftShift ) >> rightShift for the non-negative statistics of
+// §7.13.7, as a signed value.
+pri func intra_predictor.norm(x: base.u64, lsh: base.u32[..= 63], rsh: base.u32[..= 63]) base.i64[..= 0x1000_0000_0000_0000] {
+    var t : base.u64
+    t = (args.x ~mod<< args.lsh) >> args.rsh
+    t = t.min(no_more_than: 0x1000_0000_0000_0000)
+    return t as base.i64
+}
+
+// Clamp to +-2**30, used by mul_fixed only where it is provably a no-op.
+pri func intra_predictor.cl30(x: base.i64) base.i64[-0x4000_0000 ..= 0x4000_0000] {
+    if args.x < -0x4000_0000 {
+        return -0x4000_0000
+    } else if args.x > 0x4000_0000 {
+        return 0x4000_0000
+    }
+    return args.x
+}
+
+// mul_fixed32_adapt( a, b, shift ) of §7.13.6.
+pri func intra_predictor.mul_fixed(
+        a: base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000],
+        b: base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000],
+        shift: base.u32[..= 63]) base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000] {
+    var ua : base.u64
+    var ub : base.u64
+    var bits : base.u32[..= 128]
+    var need : base.u32[..= 128]
+    var s1 : base.u32[..= 64]
+    var s2 : base.u32[..= 128]
+    var am : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var bm : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var prod : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var adj : base.i64[-200 ..= 200]
+
+    if args.a < 0 {
+        ua = (0 - args.a) as base.u64
+    } else {
+        ua = args.a as base.u64
+    }
+    if args.b < 0 {
+        ub = (0 - args.b) as base.u64
+    } else {
+        ub = args.b as base.u64
+    }
+    // bitsA + bitsB with bitsA = GetMsb( Abs( a ) ) + 1.
+    bits = (this.msb(x: ua) + 1) + (this.msb(x: ub) + 1)
+    need = bits ~sat- 29
+    s1 = need >> 1
+    s2 = need ~sat- s1
+    am = this.asr(x: args.a, n: s1.min(no_more_than: 63))
+    bm = this.asr(x: args.b, n: s2.min(no_more_than: 63))
+    // prod = ( a >> s1 ) * ( b >> s2 ), exactly. With |a| < 2**bitsA,
+    // |a >> s1| <= 2**Max( 0, bitsA - s1 ) (and likewise for b). If both
+    // factors have magnitude >= 2, both exponents are positive and the
+    // product is at most 2**( bitsA + bitsB - need ) <= 2**29, so each factor
+    // is at most 2**28 and the clamps below do not change them. Otherwise one
+    // factor is -1, 0 or 1 and the product is bounded by the other one.
+    if (bm >= -1) and (bm <= 1) {
+        prod = am * bm
+    } else if (am >= -1) and (am <= 1) {
+        prod = am * bm
+    } else {
+        prod = this.cl30(x: am) * this.cl30(x: bm)
+    }
+    adj = (args.shift as base.i64) - (need as base.i64)
+    if adj <= 0 {
+        return prod
+    } else if adj > 29 {
+        return 0
+    }
+    return this.round2_signed(x: prod, n: adj as base.u32)
+}
+
+// get_division_scale_shift( denom ) of §7.13.8 for denom >= 1: sets
+// ds_scale and ds_shift.
+pri func intra_predictor.division_scale_shift!(d: base.u64) {
+    var shift : base.u32[..= 63]
+    var r : base.u64
+    var nd : base.u64[..= 16383]
+    var index : base.u64[..= 7]
+    var nd2 : base.i64[-0x1_0000 ..= 0x4000]
+    var ad : base.u64[..= 0x1_0000]
+    var sq : base.u64
+    var t1 : base.u64
+    var half : base.i64[-0x8000 ..= 0x8000]
+    var scale : base.i64[-0x1000_0000 ..= 0x1000_0000]
+
+    shift = this.msb(x: args.d)
+    // Round2( denom << DIV_PREC_BITS, shift ) without overflow.
+    if shift >= DIV_PREC_BITS {
+        r = this.round2(x: args.d, n: shift - DIV_PREC_BITS)
+    } else {
+        r = args.d ~mod<< (DIV_PREC_BITS - shift)
+    }
+    nd = r.max(no_less_than: 1).min(no_more_than: 32767) & 16383
+    index = nd >> (DIV_PREC_BITS - DIV_SLOT_BITS)
+    nd2 = (nd as base.i64) - (INTRA_DIVISION_POW2_O[index] as base.i64)
+    if nd2 < 0 {
+        ad = (0 - nd2) as base.u64
+    } else {
+        ad = nd2 as base.u64
+    }
+    sq = (ad * ad) >> DIV_PREC_BITS
+    sq = sq.min(no_more_than: 0x1_0000_0000)
+    t1 = ((INTRA_DIVISION_POW2_W[index] as base.u64) * sq) >> DIV_PREC_BITS_POW2
+    t1 = t1.min(no_more_than: 0x1_0000_0000)
+    // normDiff2 >> 1 with sign extension.
+    if nd2 >= 0 {
+        half = ((nd2 as base.u64) >> 1) as base.i64
+    } else {
+        half = -1 - ((((-1 - nd2) as base.u64) >> 1) as base.i64)
+    }
+    scale = ((t1 as base.i64) - half) + (INTRA_DIVISION_POW2_B[index] as base.i64)
+    // scale = scale << ( MHCCP_BITS - DIV_PREC_BITS ).
+    this.ds_scale = this.cl61(x: scale * 4)
+    this.ds_shift = shift
+}
+
+// §7.13.8 Gaussian elimination process on gc, writing params to gp.
+pri func intra_predictor.gaussian!() {
+    var i : base.u32[..= 3]
+    var ni : base.u32[..= 3]
+    var ib : base.u32[..= 8]
+    var j : base.u32[..= 4]
+    var nj : base.u32[..= 4]
+    var jb : base.u32[..= 8]
+    var k : base.u32[..= 4]
+    var dg : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var ad : base.u64
+    var sc : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var sh : base.u32[..= 63]
+    var sf : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var m : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var p : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var r : base.u32[..= 3]
+    var nr : base.u32[..= 3]
+    var ic : base.u32[..= 2]
+
+    while i < 3 {
+        ni = i + 1
+        ib = i * 4
+        // diag = Max( 1, Abs( c[ i ][ i ] ) ).
+        dg = this.cl61(x: this.gc[ib + i])
+        if dg < 0 {
+            ad = (0 - dg) as base.u64
+        } else {
+            ad = dg as base.u64
+        }
+        this.division_scale_shift!(d: ad.max(no_less_than: 1))
+        sc = this.ds_scale
+        sh = this.ds_shift
+        j = i + 1
+        while j < 4 {
+            this.gc[ib + j] = this.mul_fixed(a: this.cl61(x: this.gc[ib + j]), b: sc, shift: sh)
+            j += 1
+        }
+        j = i + 1
+        while j < 3 {
+            nj = j + 1
+            jb = j * 4
+            sf = this.cl61(x: this.gc[jb + i])
+            k = i + 1
+            while k < 4 {
+                m = this.mul_fixed(a: sf, b: this.cl61(x: this.gc[ib + k]), shift: MHCCP_BITS)
+                this.gc[jb + k] = this.cl61(x: this.cl61(x: this.gc[jb + k]) - m)
+                k += 1
+            }
+            j = nj
+        }
+        i = ni
+    }
+
+    // Back substitution, i = 2, 1, 0.
+    while r < 3 {
+        nr = r + 1
+        ic = 2 - r
+        ib = ic * 4
+        p = this.cl61(x: this.gc[ib + 3])
+        j = ic + 1
+        while j < 3 {
+            m = this.mul_fixed(a: this.cl61(x: this.gc[ib + j]), b: this.cl61(x: this.gp[j]), shift: MHCCP_BITS)
+            p = this.cl61(x: p - m)
+            j += 1
+        }
+        this.gp[ic] = p
+        r = nr
+    }
+}
+
+// The prediction loop of §7.13.6 using CflRef and gp.
+pri func intra_predictor.mhccp_predict!(
+        dst: slice base.u8,
+        stride: base.u32[..= 0x10_0000],
+        x: base.u32[..= 0xFFFF],
+        y: base.u32[..= 0xFFFF],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64]) base.bool {
+    var ca : base.u32[..= 2]
+    var cl : base.u32[..= 2]
+    var p0 : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var p1 : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var p2 : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000]
+    var v2 : base.i64[0 ..= 0xFFFF]
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var ri : base.u32[..= 8448]
+    var rim : base.u32[..= 8448]
+    var j : base.u32[..= 64]
+    var cj : base.u32[..= 66]
+    var a : base.u64[..= 0xFFFF]
+    var v0 : base.i64[0 ..= 0xFFFF]
+    var t : base.u64
+    var v1 : base.i64[0 ..= 0xFFFF]
+    var s : base.i64
+    var v : base.u32[..= 4095]
+    var k : base.u64
+    var row : slice base.u8
+    var tail : slice base.u8
+
+    ca = this.mh_ca
+    cl = this.mh_cl
+    p0 = this.cl61(x: this.gp[0])
+    p1 = this.cl61(x: this.gp[1])
+    p2 = this.cl61(x: this.gp[2])
+    v2 = this.half_sample as base.i64
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        ri = (ca + i) * 128
+        rim = ((ca + i) ~sat- 1) * 128
+        k = ((((args.y + i) as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) * 2
+        if k > args.dst.length() {
+            return false
+        }
+        row = args.dst[k ..]
+        j = 0
+        while (j < args.w) and (j < 64) {
+            cj = cl + j
+            a = this.cfl_ref0[ri + cj] as base.u64
+            if this.cfl_mh_dir == 0 {
+                v0 = a as base.i64
+            } else if this.cfl_mh_dir == 1 {
+                v0 = this.cfl_ref0[rim + cj] as base.i64
+            } else {
+                v0 = this.cfl_ref0[ri + (cj ~sat- 1)] as base.i64
+            }
+            // vec[ 1 ] = Round2( a * a, BitDepth ).
+            t = this.round2(x: a * a, n: this.bit_depth)
+            v1 = t.min(no_more_than: 0xFFFF) as base.i64
+            s = this.mul_fixed(a: p0, b: v0, shift: MHCCP_BITS) +
+                this.mul_fixed(a: p1, b: v1, shift: MHCCP_BITS) +
+                this.mul_fixed(a: p2, b: v2, shift: MHCCP_BITS)
+            v = this.clip1(x: s)
+            if row.length() < 2 {
+                return false
+            }
+            tail = row[2 ..]
+            row.poke_u16le!(a: v as base.u16)
+            row = tail
+            j += 1
+        }
+        i = ni
+    }
+    return true
+}
+
+// §7.13.4 Palette prediction process for one transform block:
+// CurrFrame[ 0 ][ startY + i ][ startX + j ] = palette_colors_y[ ColorMapY[
+// map_y + i ][ map_x + j ] ] where map_x = x * 4 and map_y = y * 4 in the
+// spec's notation. palette holds n_colors little-endian u16 colours and
+// color_map is one byte per entry with row stride map_stride.
+pri func intra_predictor.predict_palette!(
+        dst: slice base.u8,
+        stride: base.u32,
+        x: base.u32,
+        y: base.u32,
+        log2w: base.u32,
+        log2h: base.u32,
+        palette: roslice base.u8,
+        n_colors: base.u32,
+        color_map: roslice base.u8,
+        map_stride: base.u32,
+        map_x: base.u32,
+        map_y: base.u32) base.bool {
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var j : base.u32[..= 64]
+    var px : base.u32[..= 0xFFFF]
+    var py : base.u32[..= 0xFFFF]
+    var st : base.u32[..= 0x10_0000]
+    var mx : base.u32[..= 0xFFFF]
+    var my : base.u32[..= 0xFFFF]
+    var mst : base.u32[..= 0x10_0000]
+    var mk : base.u64[..= 0x1_0000_0000_0000]
+    var rb : base.u32[..= 4032]
+    var ci : base.u32
+    var color : base.u32[..= 0xFFFF]
+    var stored : base.bool
+    var pc : roslice base.u8
+
+    if (args.log2w < 2) or (args.log2h < 2) or (args.log2w > 6) or (args.log2h > 6) {
+        return false
+    }
+    if (args.x > 0xFFFF) or (args.y > 0xFFFF) or (args.stride > 0x10_0000) {
+        return false
+    }
+    if (args.map_stride > 0x10_0000) or (args.map_x > 0xFFFF) or (args.map_y > 0xFFFF) {
+        return false
+    }
+    if (args.n_colors < 2) or (args.n_colors > PALETTE_COLORS) or
+            (((args.n_colors as base.u64) * 2) > args.palette.length()) {
+        return false
+    }
+    w = (1 as base.u32) << args.log2w
+    h = (1 as base.u32) << args.log2h
+    px = args.x
+    py = args.y
+    st = args.stride
+    mx = args.map_x
+    my = args.map_y
+    mst = args.map_stride
+    if (mx + w) > mst {
+        return false
+    }
+    if not this.fits(buf_len: args.dst.length(), stride: st, x: px, y: py, w: w, h: h) {
+        return false
+    }
+    // Stage the full window before committing it. A late invalid
+    // index, color or map truncation leaves the destination intact.
+    while (i < h) and (i < 64) {
+        ni = i + 1
+        rb = i * 64
+        mk = (((my + i) as base.u64) * (mst as base.u64)) + (mx as base.u64)
+        j = 0
+        while (j < w) and (j < 64) {
+            if (mk + (j as base.u64)) >= args.color_map.length() {
+                return false
+            }
+            ci = args.color_map[mk + (j as base.u64)] as base.u32
+            if ci >= args.n_colors {
+                return false
+            }
+            if ((ci as base.u64) * 2) > args.palette.length() {
+                return false
+            }
+            pc = args.palette[(ci as base.u64) * 2 ..]
+            if pc.length() < 2 {
+                return false
+            }
+            color = pc.peek_u16le() as base.u32
+            if color > this.max_sample {
+                return false
+            }
+            this.pred[rb + j] = color as base.u16
+            j += 1
+        }
+        i = ni
+    }
+    stored = this.store!(dst: args.dst, stride: st, x: px, y: py, w: w, h: h, src: 0)
+    return stored
+}

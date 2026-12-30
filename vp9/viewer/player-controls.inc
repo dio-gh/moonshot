@@ -303,9 +303,13 @@ static void control_toggle_mute(struct playback* play) {
   control_gain(play, play->volume, !play->muted);
 }
 
-static void control_change_volume(struct playback* play, bool up) {
-  int level = (int)play->volume + (up ? 5 : -5);
+static void control_adjust_volume(struct playback* play, int steps) {
+  int level = (int)play->volume + 5 * steps;
   control_gain(play, (unsigned)max(0, min(100, level)), false);
+}
+
+static void control_change_volume(struct playback* play, bool up) {
+  control_adjust_volume(play, up ? 1 : -1);
 }
 
 static void control_set_volume(struct playback* play, RECT bar, int x) {
@@ -603,6 +607,7 @@ struct strip_key {
   enum control_button hot;
   uint64_t elapsed, duration;
   wchar_t status[sizeof ((struct playback*)0)->control_status / sizeof(wchar_t)];
+  wchar_t detail[sizeof ((struct playback*)0)->control_detail / sizeof(wchar_t)];
 };
 
 static void control_button_label(wchar_t* out, size_t count, const struct strip_key* k,
@@ -692,7 +697,7 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
     if (k->hot == CONTROL_NONE) return;
     if (k->hot == CONTROL_STATUS) {
       if (!status_clipped) return;
-      text = k->status;
+      text = k->detail[0] ? k->detail : k->status;
     } else {
       control_button_label(label, sizeof label / sizeof *label, k, marks);
     }
@@ -739,7 +744,14 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   if (previous) SelectObject(canvas, previous);
 }
 
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+#include "player-wave.inc"
+#endif
+
 struct strip_cache {
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  struct control_wave wave;
+#endif
   HDC dc;
   HBITMAP buffer;
   HGDIOBJ original;
@@ -749,8 +761,20 @@ struct strip_cache {
   struct strip_key key;
 };
 
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+static bool control_wave_animating(struct playback* play) {
+  const struct control_wave* w = play->strip ? &play->strip->wave : NULL;
+  return w && w->visible && play->controls_hover && !play->controls_volume &&
+         ((w->valid && w->reference != w->target) ||
+          (w->retry && GetTickCount64() >= w->retry));
+}
+#endif
+
 static void strip_close(struct strip_cache* strip) {
   if (!strip) return;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  control_wave_close(&strip->wave);
+#endif
   if (strip->original) SelectObject(strip->dc, strip->original);
   if (strip->buffer) DeleteObject(strip->buffer);
   if (strip->dc) DeleteDC(strip->dc);
@@ -884,11 +908,16 @@ static bool control_status(HDC canvas, const struct control_layout* l,
       text.right = counter.left - gap;
     }
   }
-  GetTextExtentPoint32W(canvas, k->status, (int)wcslen(k->status), &length);
-  if (text.right > text.left) control_text(canvas, text, k->status, DT_LEFT);
+  const wchar_t* caption = k->status;
+  if (k->detail[0] &&
+      GetTextExtentPoint32W(canvas, k->detail, (int)wcslen(k->detail), &length) &&
+      length.cx <= text.right - text.left)
+    caption = k->detail;
+  GetTextExtentPoint32W(canvas, caption, (int)wcslen(caption), &length);
+  if (text.right > text.left) control_text(canvas, text, caption, DT_LEFT);
   control_text(canvas, l->status, time, DT_RIGHT);
   if (old) SelectObject(canvas, old);
-  return length.cx > text.right - text.left;
+  return k->detail[0] || length.cx > text.right - text.left;
 }
 
 static void control_ticks(HDC canvas, RECT rail, const struct control_marks* marks) {
@@ -949,6 +978,7 @@ static int draw_strip(struct playback* play, HDC canvas, RECT area, int dpi,
   k.hot = control_hit(&l, p);
   control_seconds(&k, t);
   wmemcpy(k.status, play->control_status, wcslen(play->control_status) + 1);
+  wmemcpy(k.detail, play->control_detail, wcslen(play->control_detail) + 1);
   struct strip_cache* cache = strip_surface(play, canvas, k.width, k.height);
   if (cache && (!cache->valid || memcmp(&cache->key, &k, sizeof k))) {
     SetViewportOrgEx(cache->dc, 0, -l.seek.bottom, NULL);
@@ -977,6 +1007,13 @@ static int draw_strip(struct playback* play, HDC canvas, RECT area, int dpi,
   }
   int x = -1;
   RECT rail = l.seek;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  // Raw pointer tests keep a captured, clamped seek outside the rail
+  // from reactivating the graph. The hint overlays the graph.
+  RECT graph = control_wave_box(play, &l, dpi);
+  if (cache) cache->wave.visible = !IsRectEmpty(&graph);
+  if (cache && cache->wave.visible) control_wave_draw(play, canvas, graph, t, &cache->wave);
+#endif
   InflateRect(&rail, 0, -MulDiv(4, dpi, 96));
   control_fill(canvas, rail, RGB(3,3,3));
   InflateRect(&rail, 0, -1);

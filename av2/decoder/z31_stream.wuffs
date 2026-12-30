@@ -1,0 +1,422 @@
+// §5.2, §7.2, §7.21, §7.23. Private Annex B stream driver.
+// The caller passes the same immutable src, store and workspace on each
+// call. When fs.pending_output is positive, drain it before resuming.
+// Each successful step consumes an OBU or advances a bounded refresh
+// phase. Errors after input consumption invalidate this decoder.
+pri const DRV_FETCH : base.u32 = 0
+pri const DRV_FIRST : base.u32 = 1
+pri const DRV_BEFORE_SLOT : base.u32 = 2
+pri const DRV_COMMIT_SLOT : base.u32 = 3
+pri const DRV_EOF : base.u32 = 4
+pri const DRV_RESTRICT : base.u32 = 5
+pri const DRV_MARK : base.u32 = 6
+
+pri func decoder.decode_step!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+    var closed : base.status
+    if this.drv.failed or this.pf.pending or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    if not this.drv.stream {
+        if this.drv.used or this.drv.layout_valid or this.fs.writing {
+            return "#bad AV2 call sequence"
+        }
+        this.drv.used = true
+        this.drv.stream = true
+        this.drv.input_len = args.src.length()
+        this.drv.stream_store_len = args.store.length()
+        this.drv.stream_work_len = args.workbuf.length()
+        this.rewind_obus!()
+        this.begin_temporal_unit!()
+    } else if (this.drv.input_len <> args.src.length()) or
+            (this.drv.stream_store_len <> args.store.length()) or
+            (this.drv.stream_work_len <> args.workbuf.length()) {
+        return "#bad AV2 call sequence"
+    }
+    status = this.drv_step!(src: args.src, store: args.store, workbuf: args.workbuf)
+    if (not status.is_ok()) and (status <> "@end of AV2 OBUs") and
+            (status <> "@AV2 postfilter pending") and (status <> "@AV2 expand buffers") {
+        if this.drv.ra_prefix and (status == "#missing AV2 reference frame") {
+            status = "#AV2 needs earlier random access"
+        }
+        this.drv.failed = true
+        if this.fs.writing {
+            closed = this.fs.finish_cell!(complete: false)
+            if not closed.is_ok() {
+                return closed
+            }
+        }
+    }
+    return status
+}
+
+pri func decoder.drv_step!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+    var hint : base.u64
+    var payload : roslice base.u8
+    if this.drv.phase == DRV_EOF {
+        return "@end of AV2 OBUs"
+    }
+    if (this.drv.phase == DRV_BEFORE_SLOT) or (this.drv.phase == DRV_COMMIT_SLOT) {
+        status = this.drv_slots!(workbuf: args.workbuf)
+        return status
+    }
+    if (this.drv.phase == DRV_RESTRICT) or (this.drv.phase == DRV_MARK) {
+        status = this.drv_restrict!()
+        return status
+    }
+    if this.drv.phase == DRV_FETCH {
+        if this.dm_enabled {
+            // F1 H3 (F3 F1-M1): start of this OBU incl. its obu_length
+            // field. Packets rewind the cursor (z41), so never reuse the
+            // previous OBU's end.
+            this.dm_last_end = this.obu.cursor
+        }
+        status = this.next_obu!(src: args.src)
+        if status == "@end of AV2 OBUs" {
+            if this.drv.frame_open or this.obu.seen_frame_header {
+                return "#truncated AV2 bitstream"
+            }
+            if this.drv.ra_request and (not this.drv.ra_seen) {
+                return "#AV2 needs earlier random access"
+            }
+            this.drv.phase = DRV_EOF
+            if this.order.refs == 0 {
+                return "@end of AV2 OBUs"
+            }
+            status = this.drv_output_flush!(limit: false, olk_order_hint: 0)
+            return status
+        }
+        if not status.is_ok() {
+            return status
+        }
+        if this.dm_enabled {
+            // F1 H3 (opt-in Annex E verifier, z51).
+            this.dm_frame_obu!()
+        }
+        if this.drv.frame_open and (this.obu.obu_type == OBU_TEMPORAL_DELIMITER) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.hl_process_obu!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.obu.hl_kind == HL_KIND_DROPPED {
+            if not this.obu.extract_xlayer {
+                return "#unsupported AV2 feature"
+            }
+            return ok
+        }
+        if this.drv.ra_request or this.drv.ra_discard {
+            status = this.ra_obu!()
+            if status == "@AV2 discard leading" {
+                return ok
+            }
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if this.dm_enabled {
+            // F1 H3: count only OBUs that stay in the decoded sub-bitstream.
+            this.dm_count_obu!()
+        }
+        if (this.obu.hl_kind == HL_KIND_HANDLED) or (this.obu.hl_kind == HL_KIND_IGNORED) {
+            return ok
+        }
+        a = this.obu.payload_start
+        b = this.obu.payload_end
+        if (a > b) or (b > args.src.length()) {
+            return "#bad AV2 call sequence"
+        }
+        status = this.parse_frame_header!(src: args.src[a .. b])
+        if not status.is_ok() {
+            return status
+        }
+        if this.fh.is_first_tile_group {
+            if this.drv.frame_open {
+                return "#bad AV2 bitstream"
+            }
+            status = this.drv_activate_layers!()
+            if not status.is_ok() {
+                return status
+            }
+            // Header state has recorded deferred actions. The output
+            // controller still owns the preceding reference layout.
+            this.drv.phase = DRV_FIRST
+            if this.fh.pending_restrict_mask <> 0 {
+                this.drv.refresh_slot = 0
+                this.drv.phase = DRV_RESTRICT
+            }
+            if (this.fh.pending_flush <> 0) and (this.order.refs <> 0) {
+                if this.fh.pending_flush == 2 {
+                    if (this.fh.pending_flush_olk_tu_order_hint as base.i64) < 0 {
+                        return "#unsupported AV2 feature"
+                    }
+                    hint = ((this.fh.pending_flush_olk_tu_order_hint as base.i64) & 0x7FFF_FFFF) as base.u64
+                }
+                status = this.drv_output_flush!(limit: this.fh.pending_flush == 2, olk_order_hint: hint)
+                return status
+            }
+            if this.drv.phase == DRV_RESTRICT {
+                return ok
+            }
+        } else if (not this.drv.frame_open) or (this.fh.header_action <> FH_ACTION_COPY) {
+            return "#bad AV2 bitstream"
+        }
+    }
+    a = this.obu.payload_start
+    b = this.obu.payload_end
+    if (a > b) or (b > args.src.length()) {
+        return "#bad AV2 call sequence"
+    }
+    payload = args.src[a .. b]
+    if this.drv.phase == DRV_FIRST {
+        this.drv.phase = DRV_FETCH
+        if this.fh.show_existing_frame {
+            if (this.fh.refresh_frame_flags <> 0) or (this.fh.header_action <> FH_ACTION_WRAPUP) {
+                return "#unsupported AV2 feature"
+            }
+            status = this.fs.use_slot_as_cur!(slot: this.fh.frame_to_show_map_idx)
+            if not status.is_ok() {
+                return status
+            }
+            status = this.drv_complete_frame!()
+            return status
+        }
+        // Never reinterpret saved pixel, CDF or motion data at a new
+        // geometry. Only a fresh random entry may initialize an empty
+        // store here. A preloaded LTR always requires matching geometry.
+        if (not this.fh.start_cvs) and
+                (this.drv.stores_configured or (not this.drv.ra_request) or
+                ((not this.drv.ra_prefix) and (this.fh.obu_type <> OBU_OPEN_LOOP_KEY) and
+                (this.fh.obu_type <> OBU_RAS_FRAME))) and
+                ((not this.drv.stores_configured) or
+                (this.fs.pool_refs <> this.seq.num_ref_frames) or
+                (this.drv.layout_width <> (this.seq.max_frame_width_minus_1 + 1)) or
+                (this.drv.layout_height <> (this.seq.max_frame_height_minus_1 + 1)) or
+                (this.drv.layout_ss_x <> this.seq.subsampling_x) or
+                (this.drv.layout_ss_y <> this.seq.subsampling_y)) {
+            return "#missing AV2 reference frame"
+        }
+        status = this.drv_open_key!(workbuf: args.workbuf, store: args.store)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if not this.drv.frame_open {
+        return "#bad AV2 call sequence"
+    }
+    if this.fh.bru_inactive {
+        // No tile data, writable current picture or filtering in §7.2.
+        if (this.fh.header_action <> FH_ACTION_WRAPUP) or this.fs.writing or
+                (not this.fs.current_valid) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.drv_complete_frame!()
+        return status
+    }
+    if this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT {
+        // §7.2 generated the entire current picture, including any
+        // TIP-only deblocking. Ordinary postfilters do not apply here.
+        if this.fh.header_action <> FH_ACTION_WRAPUP {
+            return "#bad AV2 bitstream"
+        }
+        status = this.fs.finish_cell!(complete: true)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.drv_complete_frame!()
+        return status
+    }
+    status = this.decode_tile_group!(src: payload, workbuf: args.workbuf, frame: args.store)
+    if not status.is_ok() {
+        return status
+    }
+    if not this.tile.frame_tiles_done {
+        return ok
+    }
+    status = this.drv_postfilter_frame!(store: args.store, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.drv_finish_filtered_frame!(workbuf: args.workbuf)
+    return status
+}
+
+// Both the immediate path and the final postfilter join arrive here.
+// Filters need each block's predicted segment. Only the reference map
+// reverts to the previous per-MI ids after filtering (section 7.2).
+pri func decoder.drv_finish_filtered_frame!(workbuf: slice base.u8) base.status {
+    var status : base.status
+    if this.fh.segmentation_enabled and (not this.fh.segmentation_update_map) {
+        this.drv_fill_segment_ids!(workbuf: args.workbuf, from_prev: true)
+    }
+    status = this.fs.finish_cell!(complete: true)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.drv_complete_frame!()
+    return status
+}
+
+pri func decoder.drv_complete_frame!() base.status {
+    var status : base.status
+    if this.dm_enabled {
+        // F1 H4: start of the §7.2 wrapup (E.6.2 start_frame_decode).
+        this.dm_start_frame!()
+    }
+    this.fh_end_of_frame!()
+    this.drv.frame_open = false
+    this.fh.save_grain_params!(slot: 16)
+    this.fh_begin_ref_update!()
+    status = this.drv_output_begin!()
+    if not status.is_ok() {
+        return status
+    }
+    this.drv.first_refresh = true
+    this.drv.seg_copy_slot = 16
+    this.drv.refresh_slot = 0
+    this.drv.phase = DRV_BEFORE_SLOT
+    if this.drv.ra_prefix and this.drv.ra_seen {
+        status = this.ra_publish!()
+        return status
+    }
+    return ok
+}
+
+pri func decoder.drv_restrict!() base.status {
+    var status : base.status
+    var slot : base.u32[..= 16]
+    slot = this.drv.refresh_slot
+    if this.drv.phase == DRV_MARK {
+        if slot >= 16 {
+            return "#bad AV2 call sequence"
+        }
+        status = this.order.mark_restricted!(slot: slot)
+        if not status.is_ok() {
+            return status
+        }
+        slot += 1
+    }
+    while slot < 16 {
+        if ((this.fh.pending_restrict_mask >> slot) & 1) <> 0 {
+            this.drv.refresh_slot = slot
+            this.drv.phase = DRV_MARK
+            status = this.drv_output_before_refresh!(slot: slot & 15)
+            return status
+        }
+        slot += 1
+    }
+    this.drv.phase = DRV_FIRST
+    return ok
+}
+
+// Output before replacing an old slot (§7.23). Split into two phases so
+// that a short output write can always be retried without losing pixels.
+pri func decoder.drv_slots!(workbuf: slice base.u8) base.status {
+    var status : base.status
+    var slot : base.u32[..= 16]
+    slot = this.drv.refresh_slot
+    if this.drv.phase == DRV_COMMIT_SLOT {
+        if slot >= 16 {
+            return "#bad AV2 call sequence"
+        }
+        this.fh_save_ref_slot!(slot: slot & 15, first: this.drv.first_refresh)
+        this.drv.first_refresh = false
+        status = this.drv_save_slot!(workbuf: args.workbuf, slot: slot & 15)
+        if not status.is_ok() {
+            return status
+        }
+        this.drv.seg_copy_slot = slot
+        status = this.drv_output_refresh!(slot: slot & 15)
+        if not status.is_ok() {
+            return status
+        }
+        slot += 1
+    }
+    while slot < 16 {
+        if ((this.fh.refresh_frame_flags >> slot) & 1) <> 0 {
+            this.drv.phase = DRV_COMMIT_SLOT
+            this.drv.refresh_slot = slot
+            status = this.drv_output_before_refresh!(slot: slot & 15)
+            return status
+        }
+        slot += 1
+    }
+    if this.dm_enabled {
+        // F1 H6: end of §7.23, once per frame (refresh is resumable, but
+        // this transition to DRV_FETCH happens exactly once).
+        this.dm_after_refresh!()
+    }
+    this.drv.phase = DRV_FETCH
+    status = this.drv_output_show!()
+    return status
+}
+
+pri func decoder.drv_save_slot!(workbuf: slice base.u8, slot: base.u32[..= 15]) base.status {
+    var fast_grid : base.bool
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+    var rows : base.u32[..= 16384]
+    var cols : base.u32[..= 16384]
+    var r : base.u32
+    var c : base.u32
+    var o : base.u64
+    var v : base.u32
+    if this.fh.show_existing_frame {
+        return "#unsupported AV2 feature"
+    }
+    a = this.drv.off_cdf
+    b = a ~sat+ this.cdf.ctx_store_len()
+    if (a > b) or (b > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    status = this.cdf.save_slot!(ctx_store: args.workbuf[a .. b], slot: args.slot)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.post_save_ccso!(wb: args.workbuf, slot: args.slot)
+    if not status.is_ok() {
+        return status
+    }
+    rows = this.fh.mi_rows
+    cols = this.fh.mi_cols
+    fast_grid = this.drv_save_grid!(wb: args.workbuf, slot: args.slot)
+    if not fast_grid {
+        r = 0
+        while r < 16384 {
+            if r >= rows {
+                break
+            }
+            c = 0
+            while c < 16384,
+                    inv r < 16384,
+            {
+                if c >= cols {
+                    break
+                }
+                v = this.tile.mi_get(wb: args.workbuf, row: r, col: c, field: MI_OFF_SEGMENT_ID)
+                o = (this.drv.off_segids ~sat+
+                        ((args.slot as base.u64) * this.drv.segids_slot_bytes)) ~sat+
+                        (((r as base.u64) * (cols as base.u64)) + (c as base.u64))
+                if o >= args.workbuf.length() {
+                    return "#short AV2 output buffer"
+                }
+                args.workbuf[o] = (v & 0xFF) as base.u8
+                c += 1
+            }
+            r += 1
+        }
+    }
+    this.drv.saved_seg_rows[args.slot] = rows
+    this.drv.saved_seg_cols[args.slot] = cols
+    this.drv.saved_seg_valid[args.slot] = true
+    this.mv.save_reference!(slot: args.slot)
+    status = this.fs.commit_slot!(slot: args.slot)
+    return status
+}

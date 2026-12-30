@@ -1,0 +1,1076 @@
+// Include after the Wuffs AV2 implementation. A reader borrows an
+// immutable directory, never a shared FILE cursor or mutable parser.
+#include "carrier.h"
+#include "video-file.h"
+#include "mp4_time.h"
+#include "matroska_content.h"
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  AC_CAP = 1u << 21,                // 19 h at 30 Hz.
+  AC_PACKET = VP9_PLAY_PACKET_LIMIT,
+  AC_WINDOW = 65536,
+  AC_CONFIG = 1u << 20,
+  AC_CONFIG_TOTAL = 8u << 20,
+  AC_DESC = 256,
+};
+
+struct ac_desc {
+  wuffs_av2__entry metadata;
+  uint8_t* config;
+  size_t len;
+  uint32_t sar_num, sar_den;
+  bool in_band;
+};
+
+struct ac_slot {
+  uint32_t size;
+  uint16_t desc;
+  bool shifted;  // Composition time differs from decode time.
+};
+
+struct ac_index {
+  struct av2_carrier pub;
+  struct video_file_stamp stamp;
+  struct av2_event* events;
+  struct ac_slot* samples;
+  uint32_t* display;
+  uint32_t capacity;
+  uint32_t descriptions;
+  size_t max_input;
+  struct ac_desc* desc;
+  struct matroska_codec_track mkv;
+  uint8_t* brand;
+  size_t brand_len;
+  wuffs_av2__carrier_timing first;
+  bool have_first;
+  // Exact sequence for the optional parallel path, bounded as in b10.
+  uint8_t group_sequence[1024];
+  size_t group_length;
+};
+
+struct av2_carrier_reader {
+  const struct ac_index* index;
+  FILE* file;
+  struct matroska_frame_decoder frame;
+  wuffs_av2__transport transport;
+  wuffs_av2__carrier_timing timing;
+  uint8_t* input;
+  uint8_t* packet;
+  uint32_t next;
+  uint64_t position;
+  uint32_t max_width, max_height;
+  bool failed;
+};
+
+typedef enum vp9_video_result ac_status;
+static bool ac_live(vp9_play_continue live, void* context) {
+  return !live || live(context);
+}
+static ac_status ac_fail(const char** detail, const char* text) {
+  *detail = text;
+  return VP9_VIDEO_ERROR;
+}
+static ac_status ac_limit(const char** detail, const char* text) {
+  *detail = text;
+  return VP9_VIDEO_UNSUPPORTED;
+}
+static ac_status ac_syntax(const char** detail, wuffs_base__status st) {
+  if (!st.repr) return VP9_VIDEO_COMPLETE;
+  *detail = st.repr;
+  if (st.repr == wuffs_av2__error__unsupported_av2_feature ||
+      st.repr == wuffs_av2__error__unsupported_av2_sample_description ||
+      st.repr == wuffs_av2__error__av2_limit_exceeded) return VP9_VIDEO_UNSUPPORTED;
+  return VP9_VIDEO_ERROR;
+}
+#define AC_PARSE(expr) do { wuffs_base__status ac_st_ = (expr); \
+  if (ac_st_.repr) return ac_syntax(detail, ac_st_); } while (0)
+#define AC_INIT(tag, obj) AC_PARSE(wuffs_av2__##tag##__initialize((obj), sizeof *(obj), WUFFS_VERSION, 0))
+#define AC_U8(ptr, n) wuffs_base__make_slice_u8((uint8_t*)(ptr), (size_t)(n))
+#define AC_POLL() do { if (!ac_live(live, context)) return ac_fail(detail, "AV2 request superseded."); } while (0)
+
+static bool ac_seek(FILE* fp, uint64_t pos) {
+  if (pos > INT64_MAX) return false;
+#ifdef _WIN32
+  return !_fseeki64(fp, (int64_t)pos, SEEK_SET);
+#else
+  return !fseeko(fp, (off_t)pos, SEEK_SET);
+#endif
+}
+
+bool av2_carrier_same_file(FILE* file, const struct av2_carrier* index) {
+  return index && same_file(file, &((const struct ac_index*)index)->stamp);
+}
+
+void av2_carrier_free(struct av2_carrier* index) {
+  struct ac_index* ix = (struct ac_index*)index;
+  if (!ix) return;
+  free(ix->events);
+  free(ix->samples);
+  free(ix->display);
+  for (uint32_t j = 0; j < ix->descriptions; j++) free(ix->desc[j].config);
+  free(ix->desc);
+  free(ix->brand);
+  matroska_codec_track_free(&ix->mkv);
+  free(ix);
+}
+
+static ac_status ac_add(struct ac_index* ix, uint64_t pos, uint64_t size,
+                        int64_t pts, int64_t end, bool sync, uint16_t desc,
+                        bool shifted, const char** detail) {
+  uint32_t n = ix->pub.count;
+  if (n >= AC_CAP) return ac_limit(detail, "AV2 sample directory limit.");
+  if (!size || pos > ix->stamp.size || size > ix->stamp.size - pos)
+    return ac_fail(detail, "AV2 sample outside file.");
+  size_t extra = ix->pub.kind == AV2_ISO ? ix->desc[desc].len : 0;
+  if (size > AC_PACKET || extra > AC_PACKET - size)
+    return ac_limit(detail, "AV2 temporal unit exceeds the packet budget.");
+  if (n == ix->capacity) {
+    uint32_t cap = n ? n * 2 : 128;
+    struct av2_event* rows = realloc(ix->events, cap * sizeof *rows);
+    if (!rows) return ac_fail(detail, "Cannot allocate AV2 event directory.");
+    ix->events = rows;
+    struct ac_slot* slots = realloc(ix->samples, cap * sizeof *slots);
+    if (!slots) return ac_fail(detail, "Cannot allocate AV2 packet directory.");
+    ix->samples = slots;
+    ix->capacity = cap;
+  }
+  if (n && ix->events[n-1].pts >= pts) ix->pub.reordered = true;
+  if (size > ix->max_input) ix->max_input = (size_t)size;
+  if (size + extra > ix->pub.packet_bytes) ix->pub.packet_bytes = (size_t)size + extra;
+  ix->events[n] = (struct av2_event){.pos=pos,.pts=pts,.limit=end,.decode_ordinal=n,.sync=sync};
+  ix->samples[n] = (struct ac_slot){(uint32_t)size,desc,shifted};
+  ix->pub.count++;
+  return VP9_VIDEO_COMPLETE;
+}
+
+// Keep the normal increasing-PTS path linear and allocation-free beyond
+// the directories themselves. The cancellation checks also bound the
+// work between liveness edges on deliberately shuffled inputs.
+static ac_status ac_order(struct ac_index* ix, vp9_play_continue live, void* context,
+                          const char** detail) {
+  uint32_t n = ix->pub.count;
+  if (!n) return ac_fail(detail, "No AV2 temporal units.");
+  if (!ix->events[0].sync) return ac_limit(detail, "AV2 requires a closed initial reset.");
+  uint32_t* display = malloc(n * sizeof *display);
+  if (!display) return ac_fail(detail, "Cannot allocate AV2 times.");
+  ix->display = display;
+  if (ix->pub.reordered) {
+    struct av2_event* tmp = malloc(n * sizeof *tmp);
+    if (!tmp) return ac_fail(detail, "Cannot sort AV2 times.");
+    for (uint32_t span = 1; span < n; span *= 2) {
+      struct av2_event* rows = ix->events;
+      for (uint32_t a = 0; a < n; a += 2 * span) {
+        uint32_t middle = a + span < n ? a + span : n;
+        uint32_t end = middle + span < n ? middle + span : n;
+        uint32_t i = a, j = middle;
+        for (uint32_t k = a; k < end; k++) {
+          if (!(k & 1023) && !ac_live(live, context)) {
+            free(tmp);
+            return ac_fail(detail, "AV2 request superseded.");
+          }
+          tmp[k] = (i < middle && (j >= end || rows[i].pts <= rows[j].pts)) ?
+                   rows[i++] : rows[j++];
+        }
+      }
+      ix->events = tmp;
+      tmp = rows;
+    }
+    free(tmp);
+  }
+  uint32_t anchor = 0, highest = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (!(i & 1023)) AC_POLL();
+    struct av2_event* row = &ix->events[i];
+    uint32_t d = row->decode_ordinal;
+    if (row->sync) {
+      if (i != d || (i && highest >= i)) return ac_limit(detail, "AV2 time crosses a reset.");
+      anchor = i;
+    }
+    if (d < anchor) return ac_limit(detail, "AV2 leading pictures require earlier access.");
+    if (d > highest) highest = d;
+    row->anchor = anchor;
+    display[d] = i;
+    if (i + 1 < n) row->limit = ix->events[i + 1].pts;
+    else if (row->limit <= row->pts && i) {
+      int64_t prev = ix->events[i-1].pts;
+      if (prev < 0 && row->pts > INT64_MAX + prev) return ac_fail(detail, "AV2 PTS overflow.");
+      int64_t step = row->pts - prev;
+      if (step > 0 && row->pts <= INT64_MAX - step) row->limit = row->pts + step;
+    }
+    if (row->limit <= row->pts ||
+        (ix->events[0].pts < 0 && row->limit > INT64_MAX + ix->events[0].pts))
+      return ac_limit(detail, "AV2 requires distinct, representable display times.");
+  }
+  ix->pub.rows = ix->events;
+  ix->pub.display_ordinal = ix->display;
+  return VP9_VIDEO_COMPLETE;
+}
+
+// The raw scanner uses one bounded lookahead and seeks across large
+// payloads. Limit, header and length facts come from Wuffs.
+struct ac_window {
+  wuffs_av2__decoder* metadata;
+  FILE* file;
+  uint64_t start, size;
+  size_t used;
+  uint8_t bytes[AC_WINDOW];
+};
+static wuffs_base__slice_u8 ac_peek(struct ac_window* w, uint64_t pos, size_t n) {
+  if (pos >= w->size) return AC_U8(NULL, 0);
+  if (n > w->size - pos) n = (size_t)(w->size - pos);
+  if (pos < w->start || pos - w->start > w->used || n > w->used - (pos - w->start)) {
+    size_t take = w->size - pos > AC_WINDOW ? AC_WINDOW : (size_t)(w->size - pos);
+    if (!ac_seek(w->file, pos) || fread(w->bytes, 1, take, w->file) != take)
+      return AC_U8(NULL, 0);
+    w->start = pos;
+    w->used = take;
+  }
+  return AC_U8(w->bytes + (size_t)(pos - w->start), n);
+}
+
+// A closed key alone does not reproduce persistent header state. Keep
+// the sequence only for the restricted single-layer group profile.
+static wuffs_base__slice_u8 ac_group_header(wuffs_base__slice_u8 src) {
+  wuffs_av2__transport t;
+  if (wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr ||
+      wuffs_av2__transport__next(&t,src,0).repr || t.private_impl.f_kind != 2 ||
+      wuffs_av2__transport__next(&t,src,t.private_impl.f_end).repr ||
+      t.private_impl.f_kind != 1 || t.private_impl.f_end > src.len ||
+      t.private_impl.f_payload >= t.private_impl.f_end) return AC_U8(NULL,0);
+  return AC_U8(src.ptr + t.private_impl.f_payload,t.private_impl.f_end - t.private_impl.f_payload);
+}
+
+static void ac_group_setup(struct ac_index* ix, wuffs_base__slice_u8 first) {
+  wuffs_av2__transport t;
+  wuffs_av2__sequence_header seq = {0};
+  if (wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr ||
+      !wuffs_av2__transport__group_unit(&t,first,true)) return;
+  wuffs_base__slice_u8 header = ac_group_header(first);
+  if (!header.len || header.len > sizeof ix->group_sequence ||
+      wuffs_av2__sequence_header__parse(&seq,header).repr || !seq.private_impl.f_valid ||
+      seq.private_impl.f_seq_max_mlayer_cnt != 1 || seq.private_impl.f_seq_lcr_id) return;
+  memcpy(ix->group_sequence,header.ptr,header.len);
+  ix->group_length = header.len;
+}
+
+static bool ac_raw_start(wuffs_base__slice_u8 packet, uint64_t remaining) {
+  wuffs_av2__transport t;
+  if (wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr ||
+      wuffs_av2__transport__prefix(&t,packet,remaining).repr || t.private_impl.f_kind != 2)
+    return false;
+  uint64_t end = t.private_impl.f_end;
+  if (end >= packet.len || wuffs_av2__transport__next(&t,packet,0).repr) return false;
+  return !wuffs_av2__transport__prefix(&t,AC_U8(packet.ptr+end,packet.len-end),remaining-end).repr &&
+         t.private_impl.f_kind == 1;
+}
+
+enum av2_carrier_kind av2_carrier_probe(FILE* file) {
+  fpos_t old;
+  struct video_file_stamp stamp;
+  if (!file || fgetpos(file,&old) || !file_stamp(file,&stamp) || !ac_seek(file,0)) return AV2_NONE;
+  uint8_t head[96];
+  size_t n = stamp.size < sizeof head ? (size_t)stamp.size : sizeof head;
+  bool okay = fread(head,1,n,file) == n;
+  if (fsetpos(file,&old) || !okay) return AV2_NONE;
+  wuffs_av2__transport t;
+  if (!wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
+      !wuffs_av2__transport__ivf(&t,AC_U8(head,n)).repr) return AV2_IVF;
+  if (ac_raw_start(AC_U8(head,n),stamp.size)) return AV2_OBU;
+  if (n > 4 && !wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
+      !wuffs_av2__transport__record(&t,AC_U8(head,4),stamp.size,false).repr &&
+      ac_raw_start(AC_U8(head+4,n-4),t.private_impl.f_end-4)) return AV2_LE32;
+  return AV2_NONE;
+}
+
+static bool ac_timestamp(uint64_t index, uint32_t scale, uint32_t rate, int64_t* out) {
+  if (!scale || index > (uint64_t)INT64_MAX / scale) return false;
+  return mp4_time_ns((int64_t)(index * scale), rate, -1, 0, 1, out);
+}
+
+// Time raw single-layer streams without interpreting compressed pictures.
+// Â§6.3.4 and Annex E define DispCT and the constant-picture period.
+// Â§6.16.11 offsets are relative to a random access point, not deltas.
+// Keep the original display clock until converting an absolute span.
+// This retains fractional ns, including for e.g. 24000/1001 fps.
+struct ac_clock {
+  uint32_t rate, tick, span_rate;
+  uint64_t span_step;
+  uint64_t period, elapsed, offset;
+  int64_t base, rap, earlier;
+  bool timed;
+};
+
+static ac_status ac_metadata(struct ac_window* w, uint64_t pos, uint64_t n, uint32_t kind,
+                             struct ac_clock* clock, bool* ci, bool* point, const char** detail) {
+  // A temporal point is a small metadata_short OBU. Large unrelated
+  // payloads (e.g. ICC profiles) remain for normal decode validation.
+  if (n > AC_WINDOW) {
+    if (kind == 8) return VP9_VIDEO_COMPLETE;
+    return ac_limit(detail,"AV2 content interpretation exceeds the scan window.");
+  }
+  wuffs_base__slice_u8 src = ac_peek(w,pos,(size_t)n);
+  if (src.len != n) return ac_fail(detail,"Cannot read AV2 timing.");
+  wuffs_av2__transport t;
+  AC_INIT(transport,&t);
+  AC_PARSE(wuffs_av2__transport__next(&t,src,0));
+  if (t.private_impl.f_payload >= n || t.private_impl.f_end != n)
+    return ac_fail(detail,"Invalid AV2 timing payload.");
+  // Reuse the decoder's Wuffs syntax readers. Allocate their zero-state
+  // context once per scan, only when raw metadata actually exists.
+  if (!w->metadata) {
+    w->metadata = calloc(1,sizeof *w->metadata);
+    if (!w->metadata) return ac_fail(detail,"Cannot allocate AV2 timing parser.");
+    wuffs_av2__decoder__set_strict_obu_order(w->metadata,true);
+  }
+  wuffs_av2__decoder* d = w->metadata;
+  size_t start = (size_t)t.private_impl.f_payload;
+  wuffs_base__slice_u8 payload = AC_U8(src.ptr+start,n-start);
+  if (kind == 8) {
+    uint64_t previous = d->private_data.f_obu.private_data.f_md.private_impl.f_temporal_point_count;
+    AC_PARSE(wuffs_av2__decoder__parse_metadata_short_obu(d,payload,start));
+    if (previous != d->private_data.f_obu.private_data.f_md.private_impl.f_temporal_point_count) {
+      if (*point) return ac_limit(detail,"Multiple AV2 presentation points in one temporal unit.");
+      *point = true;
+      clock->offset = d->private_data.f_obu.private_data.f_md.private_impl.f_frame_presentation_time;
+    }
+  } else {
+    AC_PARSE(wuffs_av2__decoder__parse_ci_obu(d,payload));
+#define AC_CI(field) d->private_data.f_obu.private_data.f_ci.private_impl.f_##field[0]
+    *ci = true;
+    clock->rate = AC_CI(time_scale);
+    clock->tick = AC_CI(num_units_in_display_tick);
+    clock->period = AC_CI(equal_picture_interval) ?
+      (AC_CI(num_ticks_per_picture_minus_1) + UINT64_C(1)) * clock->tick : 0;
+#undef AC_CI
+  }
+  return VP9_VIDEO_COMPLETE;
+}
+
+static bool ac_schedule(struct ac_clock* c, struct ac_index* ix, bool ci,
+                        bool rap, bool leading, bool point, int64_t* pts, int64_t* end) {
+  const struct av2_event* prev = ix->pub.count ? &ix->events[ix->pub.count-1] : NULL;
+  // Â§7.3.8.11 resets the interpretation at a closed or open loop key.
+  if (rap && !ci) c->rate = 0;
+  bool variable = c->rate && !c->period && point;
+  uint32_t rate = c->rate;
+  uint64_t step = c->period;
+  if (!variable && (!rate || !step)) {
+    rate = 30;
+    step = 1;
+    ix->pub.assumed_rate = true;
+  }
+  if (variable) {
+    int64_t offset;
+    if (!ac_timestamp(c->offset,c->tick,rate,&offset)) return false;
+    int64_t origin = leading ? c->earlier : c->rap;
+    if (offset > INT64_MAX-origin) return false;
+    *pts = prev ? origin+offset : 0;
+    if (prev && *pts <= prev->pts) return false;
+    // The following timestamp determines the actual limit in ac_order.
+    int64_t width = prev ? *pts-prev->pts : INT64_C(1000000000)/30;
+    *end = width <= INT64_MAX-*pts ? *pts+width : *pts;
+    c->timed = false;
+  } else {
+    *pts = prev ? prev->limit : 0;
+    if (!c->timed || c->span_rate != rate || c->span_step != step) {
+      c->base = *pts;
+      c->span_rate = rate;
+      c->span_step = step;
+      c->elapsed = 0;
+      c->timed = true;
+    }
+    int64_t span;
+    if (step > (uint64_t)INT64_MAX-c->elapsed) return false;
+    c->elapsed += step;
+    if (!mp4_time_ns((int64_t)c->elapsed,rate,-1,0,1,&span) || span > INT64_MAX-c->base)
+      return false;
+    *end = c->base+span;
+    if (*end <= *pts) return false;
+  }
+  if (rap) {
+    c->earlier = c->rap;
+    c->rap = *pts;
+  }
+  return true;
+}
+
+// IVF packetization is independent of temporal units. Certain writers
+// put several temporal delimiters in a single IVF record, using timestamps
+// that do not identify the intervening display instants. For those files
+// only, require the advertised timebase to describe the entire sample span
+// and use it to reconstruct a constant cadence. Do not infer this for VFR.
+static ac_status ac_raw(struct ac_window* window, struct ac_index* ix,
+                        vp9_play_continue live, void* context, const char** detail) {
+  wuffs_av2__transport tp;
+  AC_INIT(transport,&tp);
+  uint64_t cursor = 0, origin = 0, last = 0;
+  uint32_t scale = 1, rate = 30;
+  bool ivf = ix->pub.kind == AV2_IVF;
+  bool framed = ivf || ix->pub.kind == AV2_LE32;
+  struct ac_clock clock = {0};
+  bool aggregate = false, irregular = false;
+  if (ivf) {
+    AC_PARSE(wuffs_av2__transport__ivf(&tp,ac_peek(window,0,32)));
+    ix->pub.width = tp.private_impl.f_width;
+    ix->pub.height = tp.private_impl.f_height;
+    scale = tp.private_impl.f_scale;
+    rate = tp.private_impl.f_rate;
+    if (!rate || !scale) return ac_limit(detail,"IVF has an invalid time base.");
+    cursor = 32;
+  }
+  while (cursor < window->size) {
+    AC_POLL();
+    uint64_t record_end = window->size;
+    uint64_t stamp = ix->pub.count;
+    uint32_t before = ix->pub.count;
+    if (framed) {
+      AC_PARSE(wuffs_av2__transport__record(&tp,ac_peek(window,cursor,ivf?12:4),
+                                           window->size - cursor,ivf));
+      record_end = cursor + tp.private_impl.f_end;
+      cursor += tp.private_impl.f_payload;
+      if (ivf) {
+        stamp = tp.private_impl.f_timestamp;
+        if (!before) origin = stamp;
+        else if (stamp <= last) irregular = true;
+        last = stamp;
+      }
+    }
+    while (cursor < record_end) {
+      uint64_t begin = cursor;
+      uint32_t first = 0;
+      bool header = false;
+      bool ci = false, rap = false, leading = false, point = false;
+      while (cursor < record_end) {
+        AC_POLL();
+        AC_PARSE(wuffs_av2__transport__prefix(&tp,ac_peek(window,cursor,10),record_end-cursor));
+        if (tp.private_impl.f_kind == 2) {
+          if (cursor != begin) break;
+        } else if (cursor == begin) return ac_fail(detail,"Missing AV2 temporal delimiter.");
+        if (!ivf) {
+          uint32_t k = tp.private_impl.f_kind;
+          rap |= k == 4 || k == 5;
+          leading |= k == 6 || k == 11 || k == 13;
+          if (k == 24 || k == 8) {
+            ac_status m = ac_metadata(window,cursor,tp.private_impl.f_end,k,
+                                      &clock,&ci,&point,detail);
+            if (m != VP9_VIDEO_COMPLETE) return m;
+          }
+        }
+        if (!first) {
+          if (tp.private_impl.f_kind == 1) header = true;
+          first = wuffs_av2__transport__coded_type(&tp);
+        }
+        cursor += tp.private_impl.f_end;
+        if (cursor - begin > AC_PACKET) return ac_limit(detail,"AV2 temporal unit too large.");
+      }
+      if (!first) return ac_limit(detail,"No supported coded AV2 frame in temporal unit.");
+      int64_t pts, end;
+      if (!ivf) {
+        if (!ac_schedule(&clock,ix,ci,rap,leading,point,&pts,&end))
+          return ac_limit(detail,"Ambiguous or out-of-range AV2 presentation time.");
+      } else if (!ac_timestamp(stamp,scale,rate,&pts) || !ac_timestamp(stamp+1,scale,rate,&end))
+        return ac_limit(detail,"AV2 timestamp overflow.");
+      ac_status s = ac_add(ix,begin,cursor-begin,pts,end,header && first==1,0,false,detail);
+      if (s != VP9_VIDEO_COMPLETE) return s;
+      ++stamp;
+    }
+    aggregate |= ix->pub.count - before > 1;
+  }
+  if (!ivf && ix->pub.count == 1 && !clock.timed) {
+    // A single variable-rate picture defines an instant, not its duration.
+    ix->pub.assumed_rate = true;
+  }
+  if (ivf && aggregate) {
+    if (irregular || last < origin || last - origin != ix->pub.count-1)
+      return ac_limit(detail,"Ambiguous multi-unit IVF time base.");
+    ix->pub.reordered = false;
+    ix->pub.assumed_rate = true;
+    for (uint32_t i = 0; i < ix->pub.count; ++i) {
+      if (!(i & 1023)) AC_POLL();
+      if (!ac_timestamp(origin+i,scale,rate,&ix->events[i].pts) ||
+          !ac_timestamp(origin+i+1,scale,rate,&ix->events[i].limit))
+        return ac_limit(detail,"AV2 timestamp overflow.");
+    }
+  }
+  return VP9_VIDEO_COMPLETE;
+}
+
+struct ac_mkv {
+  struct ac_index* ix;
+  uint64_t requested, selected;
+  uint64_t lace_block;
+  int64_t lace_start;
+  uint32_t lace_next, lace_count;
+  bool found_video, enabled;
+  unsigned rank;
+  ac_status state;
+  const char** detail;
+  vp9_play_continue live;
+  void* context;
+};
+
+static bool ac_mkv_select(void* ctx, const struct matroska_codec_track* t) {
+  struct ac_mkv* m = ctx;
+  if (t->type != 1) return true;
+  m->found_video = true;
+  m->enabled |= t->enabled;
+  if ((m->requested && m->requested != t->number) || strcmp(t->codec_id,"V_AV2") ||
+      t->unsupported_encoding || !t->supported) return true;
+  unsigned rank = 2u * !t->enabled + !t->flag_default;
+  if (!m->selected || rank < m->rank) {
+    m->selected = t->number;
+    m->rank = rank;
+  }
+  return true;
+}
+
+static bool ac_mkv_bind(void* ctx, const struct matroska_codec_track* t) {
+  struct ac_mkv* m = ctx;
+  struct av2_carrier* result = &m->ix->pub;
+  if (t->type != 1 || t->number != m->selected || strcmp(t->codec_id,"V_AV2") ||
+      t->unsupported_encoding || result->track) return false;
+  if (t->pixel_width > UINT32_MAX || t->pixel_height > UINT32_MAX ||
+      t->display_width > UINT32_MAX || t->display_height > UINT32_MAX ||
+      t->private_size > AC_CONFIG || t->codec_delay_ns || t->seek_preroll_ns) {
+    m->state = ac_limit(m->detail,"Unsupported AV2 Matroska track metadata.");
+    return false;
+  }
+  if (!matroska_codec_track_copy(&m->ix->mkv,t)) return false;
+  result->track = t->number;
+  result->width = (uint32_t)t->pixel_width;
+  result->height = (uint32_t)t->pixel_height;
+  if (t->display_width && t->display_height && t->pixel_width && t->pixel_height) {
+    uint64_t num = t->display_width * t->pixel_height;
+    uint64_t den = t->display_height * t->pixel_width;
+    if (num > UINT32_MAX || den > UINT32_MAX) {
+      m->state = ac_limit(m->detail,"AV2 display ratio exceeds limits.");
+      return false;
+    }
+    result->sar_num = (uint32_t)num;
+    result->sar_den = (uint32_t)den;
+  }
+  if (t->colour_matrix > UINT16_MAX || t->colour_transfer > UINT16_MAX ||
+      t->colour_primaries > UINT16_MAX || t->colour_range > 2) {
+    m->state = ac_limit(m->detail,"Unsupported AV2 Matroska colour metadata.");
+    return false;
+  }
+  result->primaries = (uint32_t)t->colour_primaries;
+  result->transfer = (uint32_t)t->colour_transfer;
+  result->matrix = (uint32_t)t->colour_matrix;
+  result->full_range = t->colour_range == 2;
+  memcpy(result->name,t->name,sizeof result->name);
+  return true;
+}
+
+static bool ac_mkv_packet(void* ctx, const struct matroska_codec_packet* p) {
+  struct ac_mkv* m = ctx;
+  struct ac_index* ix = m->ix;
+  if (p->track != m->selected || !ac_live(m->live,m->context)) return false;
+  if ((!p->has_pts && !p->lace_index) || p->discard_padding_ns || !p->lace_count ||
+      p->lace_index >= p->lace_count || ix->mkv.default_duration_ns > INT64_MAX) {
+    m->state = ac_limit(m->detail,"Unsupported AV2 Matroska time or padding.");
+    return false;
+  }
+  int64_t start = p->pts_ns;
+  int64_t ns = p->duration_ns > 0 ? p->duration_ns : (int64_t)ix->mkv.default_duration_ns;
+  if (p->lace_index != m->lace_next || (m->lace_next &&
+      (p->block_offset != m->lace_block || p->lace_count != m->lace_count))) {
+    m->state = ac_fail(m->detail,"Incomplete AV2 lace.");
+    return false;
+  }
+  if (p->lace_count > 1) {
+    // RFC 9559 10.3.5. Intermediate times are underdetermined but
+    // contiguous. Partition in ns to keep the exact final BlockDuration
+    // without rounding through Track Ticks or multiplying the duration.
+    int64_t i = p->lace_index, count = p->lace_count;
+    if (!i) {
+      m->lace_start = start;
+      m->lace_block = p->block_offset;
+      m->lace_count = p->lace_count;
+    }
+    if (count > 256 || ns <= 0 ||
+        (p->duration_ns <= 0 && ns > INT64_MAX / count)) {
+      m->state = ac_limit(m->detail,"AV2 lace requires representable durations.");
+      return false;
+    }
+    if (p->duration_ns <= 0) ns *= count;
+    if (ns < count || m->lace_start > INT64_MAX - ns) {
+      m->state = ac_fail(m->detail,"AV2 lace timestamp overflow.");
+      return false;
+    }
+    int64_t whole = ns / count, rem = ns % count;
+    start = m->lace_start + i*whole + i*rem/count;
+    ns = whole + (i+1)*rem/count - i*rem/count;
+    m->lace_next = i+1 == count ? 0 : p->lace_index+1;
+  }
+  if (ns > 0 && start > INT64_MAX - ns) {
+    m->state = ac_fail(m->detail,"AV2 Matroska timestamp overflow.");
+    return false;
+  }
+  // Only the first frame in a lace can inherit the block's access flag.
+  m->state = ac_add(ix,p->offset,p->size,start,start+ns,
+                    p->random_access && !p->lace_index,0,false,m->detail);
+  return m->state == VP9_VIDEO_COMPLETE;
+}
+
+static ac_status ac_ebml(FILE* file, struct ac_index* ix, uint64_t track,
+                         vp9_play_continue live, void* context, const char** detail) {
+  struct ac_mkv m = {.ix=ix,.requested=track,.live=live,.context=context,.detail=detail};
+  struct matroska_scan_options o = {
+    .chunk_size=AC_WINDOW,.read_live=live,.read_context=context,.map_all=true,
+    .metadata_only=true,.survey=true,.map_classic=true,.strict=true,.sparse_blocks=true,
+    .allow_header_stripping=true,.allow_zlib=true,
+  };
+  if (!matroska_scan_with_options(file,&o,&m,ac_mkv_select,NULL)) {
+    AC_POLL();
+    return ac_fail(detail,"Cannot read AV2 Matroska metadata.");
+  }
+  if (!m.found_video) {
+    *detail = "No video track.";
+    return VP9_VIDEO_NO_TRACK;
+  }
+  if (!m.selected || (m.rank >= 2 && m.enabled))
+    return ac_limit(detail,"No playable AV2 Matroska track.");
+  o.only_track = m.selected;
+  o.survey = o.metadata_only = false;
+  if (!ac_seek(file,0) || !matroska_scan_with_options(file,&o,&m,ac_mkv_bind,ac_mkv_packet)) {
+    AC_POLL();
+    if (m.state != VP9_VIDEO_COMPLETE) return m.state;
+    return ac_fail(detail,"Invalid AV2 Matroska packet directory.");
+  }
+  if (m.lace_next) return ac_fail(detail,"Incomplete final AV2 lace.");
+  if (ix->mkv.encoding_count) ix->pub.packet_bytes = AC_PACKET;
+  return VP9_VIDEO_COMPLETE;
+}
+
+struct ac_visit {
+  struct ac_desc* desc;
+  bool spacing;
+  wuffs_base__status status;
+};
+
+bool av2_carrier_colour(const struct av2_carrier* index, uint32_t presentation_rank,
+                        uint32_t packed_colour, uint32_t layer_tag, uint32_t out[4]) {
+  if (!index || !out || presentation_rank >= index->count) return false;
+  if (index->kind != AV2_ISO) return true;
+  // Direct ISO children apply to the first texture. This route selects
+  // X0/M0 only. Reject an absent output, an auxiliary plane or another
+  // layer instead of borrowing the base layer's colour information.
+  if ((layer_tag & ~0x300u) || packed_colour > 0x01FFFFFFu) return false;
+  const struct ac_index* ix = (const struct ac_index*)index;
+  uint32_t rank = ix->events[presentation_rank].decode_ordinal;
+  const wuffs_av2__entry* e = &ix->desc[ix->samples[rank].desc].metadata;
+  uint32_t p = packed_colour & 255, t = (packed_colour>>8)&255;
+  uint32_t m = (packed_colour>>16)&255, f = packed_colour>>24;
+  if (e->private_impl.f_has_nclx) {
+    // Draft 3.2.3.1: unspecified (2) permits the container to supply
+    // a value, while full range has no such unspecified exception.
+    if (wuffs_av2__entry__check_colour(e,p,t,m,f).repr) return false;
+    p = e->private_impl.f_primaries;
+    t = e->private_impl.f_transfer;
+    m = e->private_impl.f_matrix;
+    f = e->private_impl.f_full_range;
+  }
+  out[0] = p;
+  out[1] = t;
+  out[2] = m;
+  out[3] = f;
+  return true;
+}
+
+bool av2_carrier_aspect(const struct av2_carrier* index, uint32_t presentation_rank,
+                        uint32_t* num, uint32_t* den) {
+  if (!index || !num || !den || presentation_rank >= index->count ||
+      ((!*num) != (!*den))) return false;
+  if (index->kind != AV2_ISO) {
+    if (!*num) {
+      *num = index->sar_num;
+      *den = index->sar_den;
+    }
+    return true;
+  }
+  // The direct pasp applies only to this sample description. Never use
+  // the primary description when the active one specifies no spacing.
+  const struct ac_index* ix = (const struct ac_index*)index;
+  uint32_t rank = ix->events[presentation_rank].decode_ordinal;
+  const struct ac_desc* d = &ix->desc[ix->samples[rank].desc];
+  if (d->sar_num) {
+    if (*num && ((uint64_t)*num * d->sar_den != (uint64_t)*den * d->sar_num)) return false;
+    *num = d->sar_num;
+    *den = d->sar_den;
+  } else if (!*num) {
+    *num = 1;
+    *den = 1;
+  }
+  return true;
+}
+
+static bool ac_child(void* p, uint32_t type, const uint8_t* data, size_t size) {
+  struct ac_visit* v = p;
+  v->status = wuffs_av2__entry__child(&v->desc->metadata,type,AC_U8(data,size));
+  if (v->status.repr) return false;
+  if (type == MP4_TAG('p','a','s','p')) {
+    if (v->spacing || size != 8) return false;
+    v->spacing = true;
+  }
+  if (type == MP4_TAG('a','v','2','C') || type == MP4_TAG('a','u','2','C')) {
+    if (v->desc->len != size || v->desc->config) return false;
+    v->desc->config = malloc(size);
+    if (!v->desc->config) return false;
+    memcpy(v->desc->config,data,size);
+  }
+  return true;
+}
+
+static ac_status ac_iso_description(mp4_index* movie, size_t track, struct ac_index* ix,
+                                    vp9_play_continue live, void* context, const char** detail) {
+  wuffs_av2__transport tp;
+  AC_INIT(transport,&tp);
+  size_t total = 0;
+  for (uint32_t j = 0; j < ix->descriptions; j++) {
+    AC_POLL();
+    mp4_description desc;
+    if (!mp4_index_description(movie,track,j+1,&desc) || desc.config_size < 2)
+      return ac_fail(detail,"Missing AV2 codec configuration.");
+    if (desc.config_size > AC_CONFIG || desc.config_size > AC_CONFIG_TOTAL - total)
+      return ac_limit(detail,"AV2 codec configuration exceeds budget.");
+    total += desc.config_size;
+    struct ac_desc* d = &ix->desc[j];
+    d->len = desc.config_size;
+    d->in_band = desc.codec == MP4_TAG('a','u','0','2');
+    if (!d->in_band && desc.codec != MP4_TAG('a','v','0','2'))
+      return ac_limit(detail,"Mixed video formats on an AV2 track.");
+    AC_INIT(entry,&d->metadata);
+    struct ac_visit visit = {.desc=d};
+    if (!mp4_index_av2_boxes(movie,track,j+1,ac_child,&visit) || !d->config) {
+      if (visit.status.repr) return ac_syntax(detail,visit.status);
+      return ac_fail(detail,"Invalid AV2 visual sample entry.");
+    }
+    if (visit.spacing && !mp4_index_av2_spacing(movie,track,j+1,&d->sar_num,&d->sar_den))
+      return ac_fail(detail,"Invalid AV2 pixel spacing.");
+    AC_PARSE(wuffs_av2__entry__check(&d->metadata,d->in_band));
+    AC_PARSE(wuffs_av2__transport__configuration(&tp,AC_U8(d->config,d->len),d->in_band));
+    // Keep an initial summary only. Presentation must use the exact
+    // description associated with each output via av2_carrier_colour.
+    if (!j && d->metadata.private_impl.f_has_nclx) {
+      ix->pub.primaries = d->metadata.private_impl.f_primaries;
+      ix->pub.transfer = d->metadata.private_impl.f_transfer;
+      ix->pub.matrix = d->metadata.private_impl.f_matrix;
+      ix->pub.full_range = d->metadata.private_impl.f_full_range;
+    }
+  }
+  return VP9_VIDEO_COMPLETE;
+}
+
+static ac_status ac_iso_packets(mp4_cursor* cur, const mp4_track_info* t, uint32_t scale,
+                                struct ac_index* ix, vp9_play_continue live, void* context,
+                                const char** detail) {
+  if (!cur) return ac_fail(detail,"Missing AV2 sample cursor.");
+  for (;;) {
+    AC_POLL();
+    mp4_sample sample;
+    int step = mp4_cursor_next(cur,&sample);
+    if (step < 0) return ac_fail(detail,"Invalid AV2 sample table.");
+    if (!step) return VP9_VIDEO_COMPLETE;
+    if (!sample.description || sample.description > ix->descriptions ||
+        !sample.duration || sample.pts > INT64_MAX - sample.duration)
+      return ac_fail(detail,"Invalid AV2 sample timing or description.");
+    if (sample.discard || !mp4_inside_edit(t,scale,sample.pts))
+      return ac_limit(detail,"AV2 edit needs hidden preroll.");
+    int64_t pts, end;
+    if (!mp4_time_ns(sample.pts,t->timescale,t->edit_start,t->edit_delay,scale,&pts) ||
+        !mp4_time_ns(sample.pts+sample.duration,t->timescale,t->edit_start,t->edit_delay,scale,&end))
+      return ac_fail(detail,"AV2 MP4 timestamp overflow.");
+    ac_status status = ac_add(ix,sample.offset,sample.size,pts,end,sample.sync,
+        (uint16_t)(sample.description-1),sample.dts!=sample.pts,detail);
+    if (status != VP9_VIDEO_COMPLETE) return status;
+  }
+}
+
+static ac_status ac_iso(mp4_index* movie, struct ac_index* ix, uint64_t id,
+                        vp9_play_continue live, void* context, const char** detail) {
+  mp4_track_info t = {0};
+  bool video = false;
+  size_t chosen = SIZE_MAX;
+  for (size_t j = 0; j < mp4_index_track_count(movie); j++) {
+    AC_POLL();
+    if (!mp4_index_track(movie,j,&t)) return ac_fail(detail,"Invalid MP4 track.");
+    if (t.handler != MP4_TAG('v','i','d','e')) continue;
+    video = true;
+    if (id && t.id != id) continue;
+    if (t.codec == MP4_TAG('a','v','0','2') || t.codec == MP4_TAG('a','u','0','2')) {
+      chosen = j;
+      break;
+    }
+  }
+  if (!video) {
+    *detail = "No video track.";
+    return VP9_VIDEO_NO_TRACK;
+  }
+  if (chosen == SIZE_MAX) return ac_limit(detail,"No supported AV2 MP4 track.");
+  uint32_t scale = mp4_index_timescale(movie);
+  if (!t.descriptions || !t.timescale || !scale) return ac_fail(detail,"Incomplete AV2 MP4 track.");
+  if (t.descriptions > AC_DESC || (t.edit_count && !t.edits_simple))
+    return ac_limit(detail,"Unsupported AV2 sample description count or edit list.");
+  uint64_t off,len;
+  if (!mp4_index_file_type(movie,&off,&len) || !len) return ac_fail(detail,"Missing AV2 file type.");
+  if (len > AC_CONFIG) return ac_limit(detail,"AV2 file type too large.");
+  ix->brand_len = (size_t)len;
+  ix->brand = malloc((size_t)len);
+  if (!ix->brand || !mp4_index_read(movie,off,ix->brand,len)) return ac_fail(detail,"Cannot read AV2 file type.");
+  wuffs_av2__transport tp;
+  AC_INIT(transport,&tp);
+  if (!wuffs_av2__transport__has_brand(&tp,AC_U8(ix->brand,len)))
+    return ac_limit(detail,"Missing av02 file brand.");
+  ix->desc = calloc(t.descriptions,sizeof *ix->desc);
+  if (!ix->desc) return ac_fail(detail,"Cannot allocate AV2 descriptions.");
+  ix->descriptions = t.descriptions;
+  ix->pub.track = t.id;
+  ix->pub.width = t.width;
+  ix->pub.height = t.height;
+  ix->pub.sar_num = t.sar_num;
+  ix->pub.sar_den = t.sar_den;
+  memcpy(ix->pub.display,t.display,sizeof t.display);
+  memcpy(ix->pub.name,t.name,sizeof t.name);
+  ac_status status = ac_iso_description(movie,chosen,ix,live,context,detail);
+  if (status != VP9_VIDEO_COMPLETE) return status;
+  mp4_cursor* cur = mp4_index_media_cursor(movie,chosen);
+  status = ac_iso_packets(cur,&t,scale,ix,live,context,detail);
+  mp4_cursor_free(cur);
+  return status;
+}
+
+static ac_status ac_sequence(struct av2_carrier_reader* r, const struct ac_slot* slot,
+                             wuffs_base__slice_u8 payload, const char** detail) {
+  const struct ac_index* ix = r->index;
+  wuffs_av2__sequence_header seq = {0};
+  AC_PARSE(wuffs_av2__sequence_header__parse(&seq,payload));
+#define AC_H(name) seq.private_impl.f_##name
+  if (!AC_H(valid)) return ac_fail(detail,"Invalid AV2 sequence header.");
+  if (AC_H(seq_max_mlayer_cnt) != 1) return ac_limit(detail,"Multiple AV2 embedded layers.");
+  r->max_width = 1u + AC_H(max_frame_width_minus_1);
+  r->max_height = 1u + AC_H(max_frame_height_minus_1);
+  if (ix->pub.kind == AV2_ISO) {
+    const wuffs_av2__entry* e = &ix->desc[slot->desc].metadata;
+    AC_PARSE(wuffs_av2__entry__check_sequence(e,AC_H(seq_profile_idc),AC_H(seq_level_idx),
+        AC_H(seq_tier),AC_H(num_planes),AC_H(bit_depth)));
+    // Colour comes from the effective output, including any activated
+    // LCR/OPS. It cannot be inferred from this sequence header alone.
+    AC_PARSE(wuffs_av2__carrier_timing__sequence(&r->timing,slot->desc+1,AC_H(seq_profile_idc),
+        AC_H(single_picture_header_flag),AC_H(seq_level_idx),AC_H(seq_tier),
+        AC_H(chroma_format_idc),AC_H(bit_depth_idc),AC_H(seq_initial_display_delay_minus_1),
+        AC_H(monotonic_output_order_flag)));
+  }
+#undef AC_H
+  return VP9_VIDEO_COMPLETE;
+}
+
+static ac_status ac_unit(struct av2_carrier_reader* r, const struct av2_event* row,
+                         const struct ac_slot* slot, const uint8_t* body, size_t n,
+                         vp9_play_continue live, void* context, const char** detail) {
+  wuffs_av2__transport* t = &r->transport;
+  uint32_t first = 0;
+  bool header = false;
+  for (size_t pos = 0; pos < n; ) {
+    AC_POLL();
+    AC_PARSE(wuffs_av2__transport__next(t,AC_U8(body,n),pos));
+    uint64_t end = t->private_impl.f_end;
+    uint64_t start = t->private_impl.f_payload;
+    unsigned k = t->private_impl.f_kind;
+    if (end <= pos || end > n || start > end) return ac_fail(detail,"Invalid AV2 OBU extent.");
+    if ((!pos) != (k == 2)) return ac_limit(detail,"Expected a single delimited AV2 unit.");
+    if (t->private_impl.f_xlayer != 0 && t->private_impl.f_xlayer != 31)
+      return ac_limit(detail,"Multiple AV2 extended layers.");
+    if (k == 1) {
+      if (header || first) return ac_limit(detail,"Multiple active AV2 sequence headers.");
+      ac_status s = ac_sequence(r,slot,AC_U8(body+start,end-start),detail);
+      if (s != VP9_VIDEO_COMPLETE) return s;
+      header = true;
+    }
+    if (!first) first = wuffs_av2__transport__coded_type(t);
+    pos = (size_t)end;
+  }
+  if (!first) return ac_limit(detail,"No supported coded AV2 frame in temporal unit.");
+  if (row->sync && first != 1) return ac_fail(detail,"AV2 restart does not start with a closed key.");
+  if (row->sync && !header && !r->max_width)
+    return ac_limit(detail,"AV2 restart requires earlier sequence metadata.");
+  if (r->index->pub.kind == AV2_ISO) {
+    AC_PARSE(wuffs_av2__carrier_timing__accept(&r->timing,slot->desc+1,row->sync,!slot->shifted));
+  }
+  return VP9_VIDEO_COMPLETE;
+}
+
+void av2_carrier_end(struct av2_carrier_reader* r) {
+  if (!r) return;
+  matroska_frame_decoder_free(&r->frame);
+  free(r->packet);
+  free(r->input);
+  free(r);
+}
+
+static ac_status ac_reader_init(struct av2_carrier_reader* r, const struct ac_index* ix,
+                                FILE* file, uint32_t first, const char** detail) {
+  r->index = ix;
+  r->file = file;
+  r->next = first;
+  r->position = UINT64_MAX;
+  r->input = malloc(ix->max_input);
+  if (!r->input) return ac_fail(detail,"Cannot allocate AV2 input.");
+  AC_INIT(transport,&r->transport);
+  if (ix->pub.kind == AV2_ISO) {
+    r->packet = malloc(ix->pub.packet_bytes);
+    if (!r->packet) return ac_fail(detail,"Cannot allocate AV2 packet.");
+    if (ix->have_first) r->timing = ix->first;
+    else {
+      AC_INIT(carrier_timing,&r->timing);
+      AC_PARSE(wuffs_av2__carrier_timing__start(&r->timing,AC_U8(ix->brand,ix->brand_len),ix->descriptions));
+    }
+  } else if (ix->pub.kind == AV2_MKV) {
+    matroska_frame_decoder_init(&r->frame,&ix->mkv,AC_PACKET);
+    if (r->frame.error) return ac_fail(detail,r->frame.error);
+  }
+  return VP9_VIDEO_COMPLETE;
+}
+
+ac_status av2_carrier_begin(FILE* file, const struct av2_carrier* index,
+                             uint32_t first_decode, struct av2_carrier_reader** out,
+                             const char** detail) {
+  if (!detail || !out) return VP9_VIDEO_ERROR;
+  *out = NULL;
+  *detail = NULL;
+  if (!index || first_decode >= index->count ||
+      !index->rows[index->display_ordinal[first_decode]].sync)
+    return ac_fail(detail,"Invalid AV2 restart position.");
+  if (!av2_carrier_same_file(file,index)) return ac_fail(detail,"AV2 source changed.");
+  struct av2_carrier_reader* r = calloc(1,sizeof *r);
+  if (!r) return ac_fail(detail,"Cannot allocate AV2 reader.");
+  ac_status s = ac_reader_init(r,(const struct ac_index*)index,file,first_decode,detail);
+  if (s != VP9_VIDEO_COMPLETE) av2_carrier_end(r);
+  else *out = r;
+  return s;
+}
+
+ac_status av2_carrier_read(struct av2_carrier_reader* r, uint32_t decode, const uint8_t** bytes,
+                            size_t* size, vp9_play_continue live, void* context,
+                            const char** detail) {
+  if (!detail || !bytes || !size) return VP9_VIDEO_ERROR;
+  *bytes = NULL;
+  *size = 0;
+  *detail = NULL;
+  if (!r || r->failed || decode != r->next || decode >= r->index->pub.count)
+    return ac_fail(detail,"Invalid AV2 decode cursor.");
+  r->failed = true;
+  AC_POLL();
+  const struct ac_index* ix = r->index;
+  const struct ac_slot* slot = &ix->samples[decode];
+  const struct av2_event* row = &ix->events[ix->display[decode]];
+  if (r->position != row->pos && !ac_seek(r->file,row->pos))
+    return ac_fail(detail,"Cannot seek to AV2 packet.");
+  for (size_t at = 0; at < slot->size; ) {
+    size_t take = slot->size - at;
+    if (take > 262144) take = 262144;
+    AC_POLL();
+    if (fread(r->input+at,1,take,r->file) != take) return ac_fail(detail,"Truncated AV2 packet.");
+    at += take;
+  }
+  r->position = row->pos + slot->size;
+  const uint8_t* body = r->input;
+  size_t len = slot->size;
+  if (ix->pub.kind == AV2_ISO) {
+    const struct ac_desc* d = &ix->desc[slot->desc];
+    AC_PARSE(wuffs_av2__transport__sample(&r->transport,AC_U8(r->packet,ix->pub.packet_bytes),
+        AC_U8(d->config,d->len),AC_U8(r->input,len),d->in_band));
+    if (!wuffs_av2__transport__sync_flags_ok(&r->transport,row->sync))
+      return ac_fail(detail,"AV2 sample contradicts its sync declaration.");
+    body = r->packet;
+    len = (size_t)r->transport.private_impl.f_written;
+  } else if (ix->pub.kind == AV2_MKV && ix->mkv.encoding_count) {
+    const char* err = matroska_frame_decode(&r->frame,r->input,len,&body,&len);
+    if (err) return ac_fail(detail,err);
+  }
+  if (!body || !len || len > ix->pub.packet_bytes) return ac_fail(detail,"Invalid AV2 packet size.");
+  ac_status status = ac_unit(r,row,slot,body,len,live,context,detail);
+  if (status != VP9_VIDEO_COMPLETE) return status;
+  AC_POLL();
+  *bytes = body;
+  *size = len;
+  r->next++;
+  r->failed = false;
+  return VP9_VIDEO_COMPLETE;
+}
+
+ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t track,
+                            struct av2_carrier** out, vp9_play_continue live, void* context,
+                            const char** detail) {
+  if (!out || !detail) return VP9_VIDEO_ERROR;
+  *out = NULL;
+  *detail = NULL;
+  AC_POLL();
+  if (kind < AV2_ISO || kind > AV2_LE32 || (kind >= AV2_IVF && track))
+    return ac_limit(detail,"Unsupported AV2 carrier or track.");
+  struct ac_index* ix = calloc(1,sizeof *ix);
+  if (!ix) return ac_fail(detail,"Cannot allocate AV2 index.");
+  ix->pub.kind = kind;
+  ix->pub.primaries = ix->pub.transfer = ix->pub.matrix = 2;
+  ix->pub.sar_num = ix->pub.sar_den = 1;
+  ix->pub.display[0] = ix->pub.display[4] = 65536;
+  ix->pub.display[8] = 1073741824;
+  ac_status status = VP9_VIDEO_ERROR;
+  if (!file_stamp(file,&ix->stamp) || ix->stamp.size > INT64_MAX || !ac_seek(file,0)) {
+    *detail = "AV2 requires a stable seekable source.";
+  } else if (kind == AV2_ISO) {
+    bool stopped = false;
+    const char* reason = NULL;
+    mp4_index* mp = mp4_index_open_live(file,&reason,live,context,&stopped);
+    if (mp) status = ac_iso(mp,ix,track,live,context,detail);
+    else if (stopped) *detail = "AV2 request superseded.";
+    else if (reason) status = ac_limit(detail,reason);
+    else *detail = "Invalid AV2 MP4.";
+    mp4_index_free(mp);
+  } else if (kind == AV2_MKV) {
+    status = ac_ebml(file,ix,track,live,context,detail);
+  } else {
+    struct ac_window* window = calloc(1,sizeof *window);
+    if (!window) *detail = "Cannot allocate AV2 scan buffer.";
+    else {
+      window->file = file;
+      window->size = ix->stamp.size;
+      status = ac_raw(window,ix,live,context,detail);
+      free(window->metadata);
+      free(window);
+    }
+  }
+  if (status == VP9_VIDEO_COMPLETE) status = ac_order(ix,live,context,detail);
+  if (status == VP9_VIDEO_COMPLETE) {
+    struct av2_carrier_reader* r = NULL;
+    status = av2_carrier_begin(file,&ix->pub,0,&r,detail);
+    if (status == VP9_VIDEO_COMPLETE) {
+      const uint8_t* packet = NULL;
+      size_t size = 0;
+      status = av2_carrier_read(r,0,&packet,&size,live,context,detail);
+      if (status == VP9_VIDEO_COMPLETE) {
+        ac_group_setup(ix,AC_U8(packet,size));
+        ix->pub.max_width = r->max_width;
+        ix->pub.max_height = r->max_height;
+        if (!ix->pub.width) ix->pub.width = r->max_width;
+        if (!ix->pub.height) ix->pub.height = r->max_height;
+        if (kind == AV2_ISO) {
+          ix->first = r->timing;
+          ix->have_first = true;
+        }
+      }
+    }
+    av2_carrier_end(r);
+  }
+  if (status == VP9_VIDEO_COMPLETE && (!same_file(file,&ix->stamp) || !ac_live(live,context)))
+    status = ac_fail(detail,"AV2 request superseded or source changed.");
+  if (status == VP9_VIDEO_COMPLETE) *out = &ix->pub;
+  else av2_carrier_free(&ix->pub);
+  return status;
+}
+#undef AC_PARSE
+#undef AC_INIT
+#undef AC_U8
+#undef AC_POLL

@@ -1308,8 +1308,9 @@ static void free_event(struct sub_event* e) {
   free(e->bitmaps);
 }
 
-void sub_track_retract_ass(struct sub_track* t, const uint64_t* offsets, uint32_t count) {
-  if (!t || t->codec != SUB_CODEC_ASS || !count) return;
+void sub_track_retract_text(struct sub_track* t, const uint64_t* offsets, uint32_t count) {
+  if (!t || !count || (t->codec != SUB_CODEC_ASS &&
+      t->codec != SUB_CODEC_SRT && t->codec != SUB_CODEC_WEBVTT)) return;
   uint32_t kept = 0, first = t->event_count;
   for (uint32_t i = 0; i < t->event_count; i++) {
     struct sub_event* ev = &t->events[i];

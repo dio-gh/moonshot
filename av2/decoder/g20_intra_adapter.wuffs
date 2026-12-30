@@ -1,0 +1,234 @@
+// AV2 §5.20.7.24 make_intra_prediction to §7.13.2, §7.13.4 and §7.13.5.
+// The enclosing decoder owns ip : intra_predictor, fs : frame_store,
+// seq : sequence_header and tile : tile_state. Strides are in samples.
+
+pri func tile_state.ip_smooth(work: roslice base.u8, chroma: base.bool, above: base.bool) base.bool {
+    var row : base.u32
+    var col : base.u32
+    var v : base.u32
+
+    row = this.mi_row
+    col = this.mi_col
+    if args.chroma and (this.tree_type == SHARED_PART) {
+        row = this.chroma_mi_row
+        col = this.chroma_mi_col
+    }
+    if args.above {
+        if (row == 0) or (args.chroma and (not this.avail_u_chroma)) or
+                ((not args.chroma) and (not this.avail_u)) {
+            return false
+        }
+        row -= 1
+    } else {
+        if (col == 0) or (args.chroma and (not this.avail_l_chroma)) or
+                ((not args.chroma) and (not this.avail_l)) {
+            return false
+        }
+        col -= 1
+    }
+    if args.chroma {
+        v = this.mi_get(wb: args.work, row: row, col: col, field: MI_OFF_FLAGS0)
+        return (v & MI_F0_UV_SMOOTH) <> 0
+    }
+    v = this.mi_get(wb: args.work, row: row, col: col, field: MI_OFF_Y_MODE)
+    return (v == INTRA_SMOOTH_PRED) or (v == INTRA_SMOOTH_V_PRED) or (v == INTRA_SMOOTH_H_PRED)
+}
+
+pri func decoder.make_intra_prediction!(store: slice base.u8, work: slice base.u8,
+        plane: base.u32[..= 2], start_x: base.u32, start_y: base.u32,
+        tx_sz: base.u32[..= 24], x: base.u32, y: base.u32,
+        allow_corners: base.bool) base.status {
+    var row : base.u32
+    var col : base.u32
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var left : base.bool
+    var above : base.bool
+    var nr : base.u32
+    var nb : base.u32
+    var step : base.u32
+    var lw : base.u32
+    var lh : base.u32
+    var good : base.bool
+    var mode : base.u32
+    var cfl : base.bool
+    var k : base.u32
+    var pitch : base.u32
+    var palette : array[16] base.u8
+    var base_y : base.u64
+    var end_y : base.u64
+    var begin : base.u64
+    var end : base.u64
+    var dst : slice base.u8
+    var lazy_ft : base.bool
+    var fa_y : base.bool
+    var fl_y : base.bool
+    var fa_uv : base.bool
+    var fl_uv : base.bool
+
+    if this.tile.is_inter {
+        return ok
+    }
+    if (args.plane >= this.tile.num_planes) or (not this.fs.writing) or
+            (this.tile.wb_len == 0) or (args.work.length() < this.tile.wb_len) or
+            (args.store.length() < this.fs.store_len()) or (this.tile.sb_size4 < 16) {
+        return "#bad AV2 call sequence"
+    }
+    if (this.tile.bit_depth <> 8) and (this.tile.bit_depth <> 10) {
+        return "#unsupported AV2 feature"
+    }
+    if (this.tile.subsampling_x <> this.fs.subsampling_x) or
+            (this.tile.subsampling_y <> this.fs.subsampling_y) or
+            ((this.tile.mi_cols * 4) > this.fs.alloc_width) or
+            ((this.tile.mi_rows * 4) > this.fs.alloc_height) {
+        return "#bad AV2 call sequence"
+    }
+    base_y = this.fs.offset(cell: this.fs.cur_cell, plane: 0, x: 0, y: 0)
+    end_y = this.fs.offset(cell: this.fs.cur_cell, plane: 1, x: 0, y: 0)
+    begin = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane, x: 0, y: 0)
+    end = base_y ~mod+ this.fs.cell_bytes
+    if args.plane < 2 {
+        end = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane + 1, x: 0, y: 0)
+    }
+    pitch = this.fs.stride[args.plane]
+    lw = TX_WIDTH_LOG2[args.tx_sz]
+    lh = TX_HEIGHT_LOG2[args.tx_sz]
+    if (begin > end) or (end > args.store.length()) or
+            (TX_WIDTH[args.tx_sz] > (pitch ~sat- args.start_x)) or
+            (TX_HEIGHT[args.tx_sz] > (this.fs.rows[args.plane] ~sat- args.start_y)) {
+        return "#bad AV2 bitstream"
+    }
+    dst = args.store[begin .. end]
+    good = this.ip.set_sequence!(bit_depth: this.tile.bit_depth, subsampling_x: this.tile.subsampling_x,
+            subsampling_y: this.tile.subsampling_y, sb_size_log2: this.tile.sb_log2 + 2,
+            enable_ibp: this.seq.enable_ibp, enable_intra_edge_filter: this.seq.enable_intra_edge_filter,
+            cfl_ds_filter_index: this.seq.cfl_ds_filter_index)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    good = this.ip.set_frame!(mi_cols: this.tile.mi_cols, mi_rows: this.tile.mi_rows)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    good = this.ip.set_tile!(mi_col_end: this.tile.mi_col_end, mi_row_end: this.tile.mi_row_end)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    if (args.plane == 0) and (this.tile.palette_size_y <> 0) {
+        if (args.x > 15) or (args.y > 15) or
+                (TX_WIDTH[args.tx_sz] > (64 ~sat- (args.x ~mod* 4))) or
+                (TX_HEIGHT[args.tx_sz] > (64 ~sat- (args.y ~mod* 4))) {
+            return "#bad AV2 bitstream"
+        }
+        while k < 8 {
+            palette[k * 2] = (this.tile.palette_colors_y[k] & 255) as base.u8
+            palette[(k * 2) + 1] = (this.tile.palette_colors_y[k] >> 8) as base.u8
+            k += 1
+        }
+        good = this.ip.predict_palette!(dst: dst, stride: pitch,
+                x: args.start_x, y: args.start_y, log2w: lw, log2h: lh,
+                palette: palette[..], n_colors: this.tile.palette_size_y,
+                color_map: this.tile.color_map_y[..], map_stride: 64,
+                map_x: args.x ~mod* 4, map_y: args.y ~mod* 4)
+        if not good {
+            return "#bad AV2 bitstream"
+        }
+        return ok
+    }
+
+    // G3: the four filter types are read only by intra_predictor.directional!
+    // (g13, the fta / ftl assignments), only when enable_edge_filter (set
+    // just above by set_sequence! from seq.enable_intra_edge_filter), and
+    // only the pair of the predicted plane: _y for plane 0, _uv otherwise.
+    // directional! runs only from predict! with a directional mode, which
+    // here is tile.y_mode for plane 0 and, for chroma, tile.uv_mode (UV_CFL
+    // becomes DC_PRED, and 13 is not in V_PRED ..= D67_PRED either). Both
+    // callers of predict! (this one and mc_intra!) call set_block! before
+    // it, so a pair left false here is never read: not by this call's
+    // predict!, and every later predict! follows its own set_block!.
+    // ip_smooth is pure, so skipping it changes nothing else. Kill switch:
+    // lazy_ft = false (then all four are computed as before).
+    lazy_ft = true
+    if (not lazy_ft) or ((args.plane == 0) and this.seq.enable_intra_edge_filter and
+            (this.tile.y_mode >= INTRA_V_PRED) and (this.tile.y_mode <= INTRA_D67_PRED)) {
+        fa_y = this.tile.ip_smooth(work: args.work, chroma: false, above: true)
+        fl_y = this.tile.ip_smooth(work: args.work, chroma: false, above: false)
+    }
+    if (not lazy_ft) or ((args.plane > 0) and this.seq.enable_intra_edge_filter and
+            (this.tile.uv_mode >= INTRA_V_PRED) and (this.tile.uv_mode <= INTRA_D67_PRED)) {
+        fa_uv = this.tile.ip_smooth(work: args.work, chroma: true, above: true)
+        fl_uv = this.tile.ip_smooth(work: args.work, chroma: true, above: false)
+    }
+    good = this.ip.set_block!(is_inter: false, mi_row: this.tile.mi_row,
+            filter_type_above_y: fa_y, filter_type_left_y: fl_y,
+            filter_type_above_uv: fa_uv, filter_type_left_uv: fl_uv)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    if args.plane == 0 {
+        left = this.tile.avail_l
+        above = this.tile.avail_u
+        mode = this.tile.y_mode
+        good = this.ip.set_luma_mode_info!(angle_delta_y: this.tile.angle_delta_y,
+                mrl_index: this.tile.mrl_index, mrl_sec_index: this.tile.mrl_sec_index <> 0,
+                use_dip: this.tile.use_dip, dip_mode: this.tile.dip_mode,
+                dip_transpose: this.tile.dip_transpose <> 0)
+    } else {
+        sx = this.tile.subsampling_x
+        sy = this.tile.subsampling_y
+        left = this.tile.avail_l_chroma
+        above = this.tile.avail_u_chroma
+        mode = this.tile.uv_mode
+        cfl = mode == INTRA_UV_CFL_PRED
+        if cfl {
+            mode = INTRA_DC_PRED
+        }
+        good = this.ip.set_chroma_mode_info!(uv_mode: this.tile.uv_mode,
+                angle_delta_uv: this.tile.angle_delta_uv, cfl_index: this.tile.cfl_index,
+                cfl_alpha_u: this.tile.cfl_alpha_u, cfl_alpha_v: this.tile.cfl_alpha_v,
+                cfl_mh_dir: this.tile.cfl_mh_dir,
+                avail_u_chroma: this.tile.avail_u_chroma, avail_l_chroma: this.tile.avail_l_chroma)
+    }
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+
+    if args.allow_corners {
+        row = (((args.start_y ~mod<< sy) >> 2) & (this.tile.sb_size4 ~sat- 1)) >> sy
+        col = (((args.start_x ~mod<< sx) >> 2) & (this.tile.sb_size4 ~sat- 1)) >> sx
+        step = TX_WIDTH[args.tx_sz] >> 2
+        while nr < step {
+            if not this.tile.block_decoded_at(plane: args.plane, y1: row,
+                    x1: ((col ~mod+ step) ~mod+ nr) ~mod+ 1) {
+                break
+            }
+            nr ~mod+= 1
+        }
+        step = TX_HEIGHT[args.tx_sz] >> 2
+        while nb < step {
+            if not this.tile.block_decoded_at(plane: args.plane,
+                    y1: ((row ~mod+ step) ~mod+ nb) ~mod+ 1, x1: col) {
+                break
+            }
+            nb ~mod+= 1
+        }
+    }
+    good = this.ip.predict!(dst: dst, stride: pitch, plane: args.plane, x: args.start_x, y: args.start_y,
+            have_left: left or (args.x > 0), have_above: above or (args.y > 0),
+            num4_above_right: nr, num4_below_left: nb, mode: mode, log2w: lw, log2h: lh)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    if cfl {
+        if (base_y > end_y) or (end_y > args.store.length()) {
+            return "#bad AV2 call sequence"
+        }
+        good = this.ip.predict_cfl!(dst: dst, stride: pitch,
+                luma: args.store[base_y .. end_y], luma_stride: this.fs.stride[0],
+                plane: args.plane, x: args.start_x, y: args.start_y, log2w: lw, log2h: lh)
+        if not good {
+            return "#bad AV2 bitstream"
+        }
+    }
+    return ok
+}

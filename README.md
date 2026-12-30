@@ -37,7 +37,9 @@ can briefly disturb frame cadence or stretch the previous picture.
   down to stereo when needed.
 - **Subtitles** include SRT/UTF-8, SSA/ASS, WebVTT and PGS.
 
-Support varies by container, profile and track configuration.
+AV2 playback is experimental. It supports selected single-layer videos in
+Matroska and MP4. Complex streams may exceed the available CPU time even
+with multiple cores. Support varies by container, profile and track configuration.
 
 ## Build
 
@@ -83,8 +85,13 @@ The usual minimum client size is 320 × 216 logical pixels for video and
 the strip omits secondary controls and reduces the preview size.
 
 Hover over a button for its shortcut and chapter destination. The status
-line shows the selected tracks and their counts, then remaining and
-elapsed time. Volume controls are disabled when no audio is available.
+line shows the selected tracks, names when available, track counts and
+remaining and elapsed time. The mouse wheel adjusts the volume. Volume
+controls are disabled when no audio is available.
+
+Hover over the timeline to see audio levels. The waveform fills in as
+Moonshot reads and decodes audio in the background. Use `--no-waveform`
+to skip that extra work.
 
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each picture fits within two thirds of the display, keeping its
@@ -289,7 +296,7 @@ uses Windows system libraries. Some of these sources adapt code and data
 from other projects.
 
 Moonshot's original code is under the MIT license (see LICENSE). The
-decoders implement parts of RFC 6386 (VP8), the VP9 and AV1 bitstream
+decoders implement parts of RFC 6386 (VP8), the VP9, AV1 and AV2 bitstream
 specifications, ITU-T H.263, H.264 and H.265, ISO/IEC 14496-2 (MPEG-4
 Visual), SMPTE ST 421 (VC-1), ISO/IEC 14496-3 (AAC), ATSC A/52 (AC-3
 and E-AC-3), ISO/IEC 11172-3 (MP2 and MP3), 3GPP TS 26.073 (AMR-NB) and TS 26.173 (AMR-WB),

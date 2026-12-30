@@ -1,0 +1,524 @@
+// AV2 1.0 §7.19 CCSO process.
+//
+// ccso_plane? reads CurrFrame[ 0 ] (deblocked luma, before CDEF) and
+// modifies CdefFrame[ plane ] in place. Run it after cdef_frame? for each
+// plane with ccso_planes[ plane ] equal to 1 (§7.19: plane = 0 ..
+// NumPlanes - 1); it does nothing for planes whose CCSO is disabled.
+//
+// The traversal follows the §7.19.1 loops (CCSO unit, then superblock,
+// then sample). Inside a superblock, samples are handled in runs that share
+// one luma MI position, so the segment / lossless and tile-bound lookups are
+// made once per MI instead of once per sample.
+
+// set_ccso_params? records CcsoLumaSizeLog2 (6 ..= 8, §5.18.7.12).
+pub func filt_loop_filter.set_ccso_params?(ccso_luma_size_log2: base.u32) {
+    var status : base.status
+    status = this.set_ccso_params_sync!(ccso_luma_size_log2: args.ccso_luma_size_log2)
+    return status
+}
+
+pri func filt_loop_filter.set_ccso_params_sync!(ccso_luma_size_log2: base.u32) base.status {
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if (args.ccso_luma_size_log2 < 6) or (args.ccso_luma_size_log2 > 8) {
+        return "#filt bad argument"
+    }
+    this.ccso_luma_size_log2 = args.ccso_luma_size_log2.min(no_more_than: 8)
+    return ok
+}
+
+// set_ccso_plane? records the §5.18.7.12 values for one plane:
+// ccso_planes[ plane ] (enabled), ccso_bo_only, ccso_scale_idx (0 ..= 3),
+// ccso_quant_idx (0 ..= 3), ccso_ext_filter (0 ..= 6), ccso_edge_clf
+// (0 or 1) and ccso_max_band_log2 (0 ..= 6, since 1 << ccso_max_band_log2
+// must not exceed CCSO_BAND_NUM). All CcsoFilterOffset[ plane ] entries are
+// reset to 0; set them with set_ccso_offset_idx? or set_ccso_offset_value?.
+pub func filt_loop_filter.set_ccso_plane?(plane: base.u32, enabled: base.bool, bo_only: base.bool,
+        scale_idx: base.u32, quant_idx: base.u32, ext_filter: base.u32, edge_clf: base.u32,
+        max_band_log2: base.u32) {
+    var status : base.status
+    status = this.set_ccso_plane_sync!(plane: args.plane, enabled: args.enabled,
+            bo_only: args.bo_only, scale_idx: args.scale_idx, quant_idx: args.quant_idx,
+            ext_filter: args.ext_filter, edge_clf: args.edge_clf,
+            max_band_log2: args.max_band_log2)
+    return status
+}
+
+pri func filt_loop_filter.set_ccso_plane_sync!(plane: base.u32, enabled: base.bool, bo_only: base.bool,
+        scale_idx: base.u32, quant_idx: base.u32, ext_filter: base.u32, edge_clf: base.u32,
+        max_band_log2: base.u32) base.status {
+    var i : base.u32
+    var base_i : base.u32[..= 1152]
+
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    if (args.scale_idx > 3) or (args.quant_idx > 3) or (args.ext_filter > 6) or
+            (args.edge_clf > 1) or (args.max_band_log2 > 6) {
+        return "#filt bad argument"
+    }
+    this.ccso_enabled[args.plane] = 0
+    if args.enabled {
+        this.ccso_enabled[args.plane] = 1
+    }
+    this.ccso_bo_only[args.plane] = 0
+    if args.bo_only {
+        this.ccso_bo_only[args.plane] = 1
+    }
+    this.ccso_scale_idx[args.plane] = (args.scale_idx & 3) as base.u8
+    this.ccso_quant_idx[args.plane] = (args.quant_idx & 3) as base.u8
+    this.ccso_ext_filter[args.plane] = (args.ext_filter & 7) as base.u8
+    this.ccso_edge_clf[args.plane] = (args.edge_clf & 1) as base.u8
+    this.ccso_max_band_log2[args.plane] = (args.max_band_log2 & 7) as base.u8
+    base_i = args.plane * 576
+    i = 0
+    while i < 576 {
+        this.ccso_offsets[base_i + i] = FILT_CCSO_OFFSET_BIAS as base.u16
+        i += 1
+    }
+    return ok
+}
+
+// set_ccso_offset_idx? sets CcsoFilterOffset[ plane ][ band ][ d0 ][ d1 ] =
+// Ccso_Offset[ ccso_offset_idx ] * (ccso_scale_idx[ plane ] + 1), as in
+// §5.18.7.12. band < 64, d0 < 3, d1 < 3, ccso_offset_idx < 8.
+pub func filt_loop_filter.set_ccso_offset_idx?(plane: base.u32, band: base.u32, d0: base.u32, d1: base.u32,
+        ccso_offset_idx: base.u32) {
+    var status : base.status
+    status = this.set_ccso_offset_idx_sync!(plane: args.plane, band: args.band, d0: args.d0,
+            d1: args.d1, ccso_offset_idx: args.ccso_offset_idx)
+    return status
+}
+
+pri func filt_loop_filter.set_ccso_offset_idx_sync!(plane: base.u32, band: base.u32, d0: base.u32, d1: base.u32,
+        ccso_offset_idx: base.u32) base.status {
+    var scale : base.u32[..= 4]
+    var off : base.i64[-1024 ..= 1023]
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    if (args.band >= 64) or (args.d0 >= 3) or (args.d1 >= 3) or (args.ccso_offset_idx >= 8) {
+        return "#filt bad argument"
+    }
+    scale = ((this.ccso_scale_idx[args.plane] as base.u32) & 3) + 1
+    off = (FILT_CCSO_OFFSET[args.ccso_offset_idx & 7] as base.i64) * (scale as base.i64)
+    this.ccso_offsets[(args.plane * 576) + ((args.band & 63) * 9) + ((args.d0 & 3) * 3) + (args.d1 & 3)] =
+            (off + 1024) as base.u16
+    return ok
+}
+
+// set_ccso_offset_value? sets CcsoFilterOffset[ plane ][ band ][ d0 ][ d1 ]
+// = offset directly (for parameters restored by load_ccso_params( )),
+// with offset in [-1024, 1023].
+pub func filt_loop_filter.set_ccso_offset_value?(plane: base.u32, band: base.u32, d0: base.u32, d1: base.u32,
+        offset: base.i64) {
+    var status : base.status
+    status = this.set_ccso_offset_value_sync!(plane: args.plane, band: args.band, d0: args.d0,
+            d1: args.d1, offset: args.offset)
+    return status
+}
+
+pri func filt_loop_filter.set_ccso_offset_value_sync!(plane: base.u32, band: base.u32, d0: base.u32, d1: base.u32,
+        offset: base.i64) base.status {
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    if (args.band >= 64) or (args.d0 >= 3) or (args.d1 >= 3) {
+        return "#filt bad argument"
+    }
+    if args.offset < -1024 {
+        return "#filt bad argument"
+    }
+    if args.offset > 1023 {
+        return "#filt bad argument"
+    }
+    this.ccso_offsets[(args.plane * 576) + ((args.band & 63) * 9) + ((args.d0 & 3) * 3) + (args.d1 & 3)] =
+            (args.offset + 1024) as base.u16
+    return ok
+}
+
+// ccso_plane? is §7.19.1 for one plane.
+//  - cur_luma, cur_luma_stride: CurrFrame[ 0 ] (deblocked, not CDEF'd).
+//  - dst, dst_stride: CdefFrame[ plane ] (modified in place).
+//  - ccso_blks: CcsoBlks[ plane ], u8 per CCSO unit, element stride
+//    ccso_blks_stride, covering ceil(MiRows * 4 / (1 << CcsoLumaSizeLog2))
+//    rows and ceil(MiCols * 4 / (1 << CcsoLumaSizeLog2)) columns.
+//  - seg_ids: SegmentIds (plane 0) or ChromaSegmentIds (plane > 0), u8 MI
+//    grid with element stride mi_stride.
+//  - bru_modes: BruModes, u8 MI grid (read only when use_bru; when use_bru
+//    is 0 every superblock is BRU_ACTIVE, §5.20.2).
+pub func filt_loop_filter.ccso_plane?(plane: base.u32,
+        cur_luma: roslice base.u8, cur_luma_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32,
+        ccso_blks: roslice base.u8, ccso_blks_stride: base.u32,
+        seg_ids: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32) {
+    var status : base.status
+    status = this.ccso_plane_sync!(plane: args.plane, cur_luma: args.cur_luma,
+            cur_luma_stride: args.cur_luma_stride, dst: args.dst, dst_stride: args.dst_stride,
+            ccso_blks: args.ccso_blks, ccso_blks_stride: args.ccso_blks_stride,
+            seg_ids: args.seg_ids, bru_modes: args.bru_modes, mi_stride: args.mi_stride)
+    return status
+}
+
+pri func filt_loop_filter.ccso_plane_sync!(plane: base.u32,
+        cur_luma: roslice base.u8, cur_luma_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32,
+        ccso_blks: roslice base.u8, ccso_blks_stride: base.u32,
+        seg_ids: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32) base.status {
+    var status : base.status
+
+    // CC1 (post-night): the frame entry point is the span entry point over
+    // all plane rows. Proof: same validation in the same order, and the
+    // ccso_plane_rows! call gets row_lo = 0 and row_hi = Min( 0xFFFF_FFFF,
+    // ph ) = ph, the old arguments.
+    status = this.ccso_plane_span_sync!(plane: args.plane, row_lo: 0, row_hi: 0xFFFF_FFFF,
+            cur_luma: args.cur_luma, cur_luma_stride: args.cur_luma_stride,
+            dst: args.dst, dst_stride: args.dst_stride,
+            ccso_blks: args.ccso_blks, ccso_blks_stride: args.ccso_blks_stride,
+            seg_ids: args.seg_ids, bru_modes: args.bru_modes, mi_stride: args.mi_stride)
+    return status
+}
+
+// ccso_plane_span_sync! (CC1) validates exactly like ccso_plane? and then
+// runs ccso_plane_rows! for the plane rows [ row_lo, Min( row_hi, ph ) ).
+// An empty span only validates. The receiver is only read, so row spans
+// of one plane may run concurrently (see ccso_plane_rows!).
+pri func filt_loop_filter.ccso_plane_span_sync!(plane: base.u32, row_lo: base.u32, row_hi: base.u32,
+        cur_luma: roslice base.u8, cur_luma_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32,
+        ccso_blks: roslice base.u8, ccso_blks_stride: base.u32,
+        seg_ids: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32) base.status {
+    var pl : base.u32[..= 2]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var lsz : base.u32[..= 8]
+    var pw : base.u32[..= 0x1_0000]
+    var ph : base.u32[..= 0x1_0000]
+    var lw : base.u32[..= 0x1_0000]
+    var lh : base.u32[..= 0x1_0000]
+    var units : base.u32[..= 0x1_0100]
+    var units_w : base.u32[..= 0x1_0000]
+    var units_h : base.u32[..= 0x1_0000]
+
+    if (not this.have_geometry) or (not this.have_tiles) {
+        return "#filt not configured"
+    }
+    if args.plane >= this.num_planes {
+        return "#filt bad argument"
+    }
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    pl = args.plane
+    if this.ccso_enabled[pl] == 0 {
+        return ok
+    }
+    if this.ccso_luma_size_log2 < 6 {
+        return "#filt not configured"
+    }
+    if (args.cur_luma_stride > 0x10_0000) or (args.dst_stride > 0x10_0000) or
+            (args.ccso_blks_stride > 0x10_0000) or (args.mi_stride > 0x10_0000) {
+        return "#filt bad argument"
+    }
+    if pl > 0 {
+        sub_x = this.sub_x
+        sub_y = this.sub_y
+    }
+    lsz = this.ccso_luma_size_log2
+    lw = this.mi_cols * 4
+    lh = this.mi_rows * 4
+    pw = lw >> sub_x
+    ph = lh >> sub_y
+    units = (lw + (((1 as base.u32) << lsz) - 1)) >> lsz
+    units_w = units.min(no_more_than: 0x1_0000)
+    units = (lh + (((1 as base.u32) << lsz) - 1)) >> lsz
+    units_h = units.min(no_more_than: 0x1_0000)
+
+    if (not this.plane_size_ok(n: args.cur_luma.length(), stride: args.cur_luma_stride, w: lw, h: lh)) or
+            (not this.plane_size_ok(n: args.dst.length(), stride: args.dst_stride, w: pw, h: ph)) {
+        return "#filt buffer too small"
+    }
+    if (not this.grid_size_ok(n: args.ccso_blks.length(), stride: args.ccso_blks_stride, rows: units_h, cols: units_w, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.seg_ids.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) {
+        return "#filt buffer too small"
+    }
+    if this.use_bru and (not this.grid_size_ok(n: args.bru_modes.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) {
+        return "#filt buffer too small"
+    }
+
+    this.ccso_plane_rows!(pl: pl, sub_x: sub_x, sub_y: sub_y,
+            row_lo: args.row_lo, row_hi: args.row_hi.min(no_more_than: ph),
+            cur_luma: args.cur_luma, cur_luma_stride: args.cur_luma_stride,
+            dst: args.dst, dst_stride: args.dst_stride,
+            ccso_blks: args.ccso_blks, ccso_blks_stride: args.ccso_blks_stride,
+            seg_ids: args.seg_ids, bru_modes: args.bru_modes, mi_stride: args.mi_stride)
+    return ok
+}
+
+// ccso_plane_rows! runs the §7.19.1 loops of ccso_plane_sync! (after its
+// validation) restricted to the plane rows y with row_lo <= y < row_hi.
+// ccso_plane_sync! passes 0 and the plane height, which is the whole loop.
+//
+// Row-range contract (for a future scheduler; the frame entry point is
+// unchanged): every output sample is computed from CurrFrame luma (read
+// only) and its own CdefFrame sample, so calling this for any partition of
+// the plane rows, in any order or concurrently, gives the same result as
+// one call for the whole plane. A range may run as soon as CDEF has written
+// its CdefFrame rows and CurrFrame luma is final for the luma rows
+// [ (row_lo << subY) - 1, (row_hi << subY) + 1 ] (clamped to the frame).
+pri func filt_loop_filter.ccso_plane_rows!(pl: base.u32[..= 2], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        row_lo: base.u32, row_hi: base.u32,
+        cur_luma: roslice base.u8, cur_luma_stride: base.u32,
+        dst: slice base.u8, dst_stride: base.u32,
+        ccso_blks: roslice base.u8, ccso_blks_stride: base.u32,
+        seg_ids: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32) {
+    var lsz : base.u32[..= 8]
+    var shift_x : base.u32[..= 8]
+    var shift_y : base.u32[..= 8]
+    var blk_w : base.u32[..= 256]
+    var blk_h : base.u32[..= 256]
+    var sb_w : base.u32[..= 256]
+    var sb_h : base.u32[..= 256]
+    var pw : base.u32[..= 0x1_0000]
+    var ph : base.u32[..= 0x1_0000]
+    var x : base.u32
+    var y : base.u32
+    var x2 : base.u32
+    var y2 : base.u32
+    var x_lim : base.u32
+    var y_lim : base.u32
+    var ys : base.u32
+    var ye : base.u32
+    var v : base.u32[..= 0xFF]
+
+    lsz = this.ccso_luma_size_log2
+    shift_x = lsz ~sat- args.sub_x
+    shift_y = lsz ~sat- args.sub_y
+    blk_w = (1 as base.u32) << shift_x
+    blk_h = (1 as base.u32) << shift_y
+    sb_w = ((1 as base.u32) << (this.sb_mi_log2 + 2)) >> args.sub_x
+    sb_h = ((1 as base.u32) << (this.sb_mi_log2 + 2)) >> args.sub_y
+    pw = (this.mi_cols * 4) >> args.sub_x
+    ph = (this.mi_rows * 4) >> args.sub_y
+
+    y = 0
+    while y < ph {
+        x = 0
+        while x < pw {
+            // useCcso = CcsoBlks[ plane ][ unitRow ][ unitCol ].
+            v = this.rd8(s: args.ccso_blks,
+                    i: (((y >> shift_y) as base.u64) ~mod* (args.ccso_blks_stride as base.u64)) ~mod+ ((x >> shift_x) as base.u64))
+            if v <> 0 {
+                y_lim = ph.min(no_more_than: y ~mod+ blk_h)
+                x_lim = pw.min(no_more_than: x ~mod+ blk_w)
+                y2 = y
+                while y2 < y_lim {
+                    x2 = x
+                    while x2 < x_lim {
+                        v = FILT_BRU_ACTIVE
+                        if this.use_bru {
+                            v = this.rd8(s: args.bru_modes,
+                                    i: (((y2 >> (2 - args.sub_y)) as base.u64) ~mod* (args.mi_stride as base.u64)) ~mod+
+                                    ((x2 >> (2 - args.sub_x)) as base.u64))
+                        }
+                        // The superblock rows [ y2, Min( ph, y2 + sb_h ) )
+                        // intersected with [ row_lo, row_hi ). For the
+                        // whole-plane call (0, ph) this is the full range,
+                        // which is never empty because y2 < y_lim <= ph.
+                        ys = y2.max(no_less_than: args.row_lo)
+                        ye = ph.min(no_more_than: y2 ~mod+ sb_h)
+                        ye = ye.min(no_more_than: args.row_hi)
+                        if (v == FILT_BRU_ACTIVE) and (ys < ye) {
+                            this.ccso_region!(pl: args.pl, sub_x: args.sub_x, sub_y: args.sub_y,
+                                    y_start: ys, y_end: ye,
+                                    x_start: x2, x_end: pw.min(no_more_than: x2 ~mod+ sb_w),
+                                    cur_luma: args.cur_luma, cur_luma_stride: args.cur_luma_stride as base.u64,
+                                    dst: args.dst, dst_stride: args.dst_stride as base.u64,
+                                    seg_ids: args.seg_ids, mi_stride: args.mi_stride as base.u64)
+                        }
+                        x2 ~mod+= sb_w
+                    }
+                    y2 ~mod+= sb_h
+                }
+            }
+            x ~mod+= blk_w
+        }
+        y ~mod+= blk_h
+    }
+}
+
+// clip3u returns Clip3( lo, hi, v ).
+pri func filt_loop_filter.clip3u(lo: base.u32, hi: base.u32, v: base.u32) base.u32 {
+    if args.v < args.lo {
+        return args.lo
+    }
+    if args.v > args.hi {
+        return args.hi
+    }
+    return args.v
+}
+
+// ccso_score returns ccso_score( a - c, quantStep, edgeClassifier ) of
+// §7.19.1 for luma samples a and c.
+pri func filt_loop_filter.ccso_score(a: base.u32[..= 0xFFFF], c: base.u32[..= 0xFFFF],
+        q: base.u32[..= 0xFFFF], edge_clf: base.u32[..= 1]) base.u32[..= 2] {
+    if (args.a > (args.c + args.q)) and (args.edge_clf == 0) {
+        return 2
+    }
+    if (args.a + args.q) < args.c {
+        return 0
+    }
+    return 1
+}
+
+// ccso_region! applies the §7.19.1 per-sample filter to the plane samples
+// [x_start, x_end) x [y_start, y_end) of one superblock.
+pri func filt_loop_filter.ccso_region!(pl: base.u32[..= 2], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        y_start: base.u32, y_end: base.u32, x_start: base.u32, x_end: base.u32,
+        cur_luma: roslice base.u8, cur_luma_stride: base.u64,
+        dst: slice base.u8, dst_stride: base.u64,
+        seg_ids: roslice base.u8, mi_stride: base.u64) {
+    var bo_only : base.bool
+    var edge_clf : base.u32[..= 1]
+    var t : base.u32[..= 0xFFFF]
+    var qsi : base.u32[..= 12]
+    var quant_step : base.u32[..= 0xFFFF]
+    var ext : base.u32[..= 6]
+    var dyo : base.u32[..= 4]
+    var dxo : base.u32[..= 4]
+    var band_shift : base.u32[..= 12]
+    var mbl : base.u32[..= 6]
+    var max_val : base.u32[..= 0xFFFF]
+    var off_base : base.u32[..= 1152]
+
+    var y3 : base.u32
+    var x3 : base.u32
+    var y_l : base.u32
+    var x_l : base.u32
+    var row : base.u32
+    var col : base.u32
+    var run_end : base.u32
+    var s : base.u32[..= 0xFF]
+    var lsx : base.u32
+    var lex : base.u32
+    var lsy : base.u32
+    var ley : base.u32
+    var drow : base.u64
+    var lrow_c : base.u64
+    var lrow_a : base.u64
+    var lrow_b : base.u64
+    var c : base.u32[..= 0xFFFF]
+    var a : base.u32[..= 0xFFFF]
+    var band : base.u32[..= 63]
+    var b6 : base.u32[..= 0xFFFF]
+    var cls0 : base.u32[..= 2]
+    var cls1 : base.u32[..= 2]
+    var yy : base.u32
+    var xx : base.u32
+    var cur : base.u32[..= 0xFFFF]
+    var ob : base.u32[..= 0xFFFF]
+    var sum : base.u32[..= 0x2_0000]
+
+    bo_only = this.ccso_bo_only[args.pl] <> 0
+    t = this.ccso_edge_clf[args.pl] as base.u32
+    edge_clf = t & 1
+    qsi = ((this.ccso_scale_idx[args.pl] as base.u32) & 3) * 4
+    t = FILT_CCSO_QUANT_SZ[qsi + ((this.ccso_quant_idx[args.pl] as base.u32) & 3)] as base.u32
+    quant_step = t
+    t = this.ccso_ext_filter[args.pl] as base.u32
+    ext = t.min(no_more_than: 6)
+    t = FILT_CCSO_POS_OFF[ext * 2] as base.u32
+    dyo = t.min(no_more_than: 4)
+    t = FILT_CCSO_POS_OFF[(ext * 2) + 1] as base.u32
+    dxo = t.min(no_more_than: 4)
+    t = this.ccso_max_band_log2[args.pl] as base.u32
+    mbl = t.min(no_more_than: 6)
+    // shift = BitDepth - maxBandLog2.
+    band_shift = (this.bd8 + 8) - mbl
+    max_val = ((1 as base.u32) << (this.bd8 + 8)) - 1
+    off_base = args.pl * 576
+
+    y3 = args.y_start
+    while y3 < args.y_end {
+        y_l = y3 ~mod<< args.sub_y
+        row = y_l >> 2
+        drow = (y3 as base.u64) ~mod* args.dst_stride
+        // LumaStartY / LumaEndY depend only on the MI row, so the vertical
+        // clipping of get_ccso_luma( ) and the three luma row offsets are
+        // the same for every sample of this plane row.
+        if this.no_lf_across_tiles {
+            lsy = (this.row_start_of[row & 16383] as base.u32) * 4
+            ley = ((this.row_end_of[row & 16383] as base.u32) * 4) ~mod- 1
+        } else {
+            lsy = 0
+            ley = (this.mi_rows * 4) ~mod- 1
+        }
+        yy = this.clip3u(lo: lsy, hi: ley, v: y_l)
+        lrow_c = (yy as base.u64) ~mod* args.cur_luma_stride
+        yy = this.clip3u(lo: lsy ~mod+ 2, hi: ley ~mod+ 2, v: y_l ~mod+ dyo) ~mod- 2
+        lrow_a = (yy as base.u64) ~mod* args.cur_luma_stride
+        yy = this.clip3u(lo: lsy ~mod+ 2, hi: ley ~mod+ 2, v: (y_l ~mod+ 4) ~mod- dyo) ~mod- 2
+        lrow_b = (yy as base.u64) ~mod* args.cur_luma_stride
+        x3 = args.x_start
+        while x3 < args.x_end {
+            x_l = x3 ~mod<< args.sub_x
+            col = x_l >> 2
+            // Samples x3 .. run_end - 1 share the luma MI (row, col).
+            run_end = args.x_end.min(no_more_than: ((col ~mod+ 1) ~mod* 4) >> args.sub_x)
+            if run_end <= x3 {
+                run_end = x3 ~mod+ 1
+            }
+            s = this.rd8(s: args.seg_ids, i: ((row as base.u64) ~mod* args.mi_stride) ~mod+ (col as base.u64))
+            if this.is_lossless(s: s) {
+                x3 = run_end
+                continue
+            }
+            // LumaStartX / LumaEndX (LumaStartY / LumaEndY are per row).
+            if this.no_lf_across_tiles {
+                lsx = (this.col_start_of[col & 16383] as base.u32) * 4
+                lex = ((this.col_end_of[col & 16383] as base.u32) * 4) ~mod- 1
+            } else {
+                lsx = 0
+                lex = (this.mi_cols * 4) ~mod- 1
+            }
+            while x3 < run_end {
+                x_l = x3 ~mod<< args.sub_x
+                // c = get_ccso_luma( xLuma, yLuma ).
+                xx = this.clip3u(lo: lsx, hi: lex, v: x_l)
+                c = this.rd16(s: args.cur_luma, i: lrow_c ~mod+ (xx as base.u64))
+                b6 = c >> band_shift
+                band = b6.min(no_more_than: 63)
+                cls0 = 0
+                cls1 = 0
+                if not bo_only {
+                    // get_ccso_luma( xLuma + dx, yLuma + dy ), with the
+                    // offsets biased by 2.
+                    xx = this.clip3u(lo: lsx ~mod+ 2, hi: lex ~mod+ 2, v: x_l ~mod+ dxo) ~mod- 2
+                    a = this.rd16(s: args.cur_luma, i: lrow_a ~mod+ (xx as base.u64))
+                    cls0 = this.ccso_score(a: a, c: c, q: quant_step, edge_clf: edge_clf)
+                    // get_ccso_luma( xLuma - dx, yLuma - dy ).
+                    xx = this.clip3u(lo: lsx ~mod+ 2, hi: lex ~mod+ 2, v: (x_l ~mod+ 4) ~mod- dxo) ~mod- 2
+                    a = this.rd16(s: args.cur_luma, i: lrow_b ~mod+ (xx as base.u64))
+                    cls1 = this.ccso_score(a: a, c: c, q: quant_step, edge_clf: edge_clf)
+                }
+                // Clip1( CdefFrame + CcsoFilterOffset[ plane ][ band ][ cls0 ][ cls1 ] ).
+                ob = this.ccso_offsets[off_base + (band * 9) + (cls0 * 3) + cls1] as base.u32
+                cur = this.px_get!(s: args.dst, i: drow ~mod+ (x3 as base.u64))
+                sum = cur + ob
+                if sum >= FILT_CCSO_OFFSET_BIAS {
+                    sum = sum - FILT_CCSO_OFFSET_BIAS
+                    cur = sum.min(no_more_than: max_val)
+                } else {
+                    cur = 0
+                }
+                this.px_put!(s: args.dst, i: drow ~mod+ (x3 as base.u64), v: cur)
+                x3 ~mod+= 1
+            }
+        }
+        y3 ~mod+= 1
+    }
+}

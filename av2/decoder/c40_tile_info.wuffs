@@ -1,0 +1,401 @@
+// Owner: FH. §5.18.7.2 tile_info, §5.18.7.3 tile_params, §5.18.7.4
+// reuse_tile_params, §5.18.7.5 uniform_spacing, §5.18.7.7 tile_log2 and
+// uniform_eligible, with the §6.17.7.2 / §6.17.7.3 conformance checks.
+//
+// Tile_Width_Scaling_Factor / Tile_Area_Scaling_Factor (Annex A,
+// all_tables.h) are TILE_WIDTH_SCALING_FACTOR / TILE_AREA_SCALING_FACTOR
+// in a30 (HL section).
+
+// tile_log2( blkSize, target ), §5.18.7.7 (capped at 32; blkSize 0, which
+// a conforming stream never produces, gives 0).
+pri func frame_header.tile_log2(blk_size: base.u32, target: base.u32) base.u32[..= 32] {
+    var k : base.u32[..= 32]
+
+    if args.blk_size == 0 {
+        return 0
+    }
+    while k < 32 {
+        if ((args.blk_size as base.u64) << k) >= (args.target as base.u64) {
+            break
+        }
+        k += 1
+    }
+    return k
+}
+
+// uniform_eligible( tileLog2, sbNum ), §5.18.7.2.
+pri func frame_header.uniform_eligible(tile_log2: base.u32[..= 6], sb_num: base.u32) base.bool {
+    var tile_num : base.u64[..= 64]
+    var tile_width : base.u64
+    var used : base.u64
+
+    tile_num = (1 as base.u64) << args.tile_log2
+    tile_width = (((args.sb_num as base.u64) + tile_num) ~sat- 1) >> args.tile_log2
+    used = (tile_num ~sat- 1) * tile_width.min(no_more_than: 0xFFFF_FFFF)
+    // lastTileWidth = sbNum - (tileNum - 1) * tileWidth >= 1.
+    return (tile_width >= 1) and ((args.sb_num as base.u64) > used)
+}
+
+// uniform_spacing( tileLog2, mis, sbSize ), §5.18.7.5, into sb_row_starts
+// (rows) or sb_col_starts. Returns the tile count, or 0xFFFF_FFFF if it
+// would exceed MAX_TILE_COLS / MAX_TILE_ROWS (64) (§6.17.7.2).
+pri func frame_header.uniform_spacing!(tile_log2: base.u32[..= 32], mis: base.u32[..= 16384],
+        sb_size: base.u32[..= 18], rows: base.bool) base.u32 {
+    var sb4x4 : base.u32[..= 64]
+    var sb_shift : base.u32[..= 6]
+    var sbs : base.u32[..= 16448]
+    var full_sbs : base.u32[..= 16384]
+    var tile_sb : base.u32[..= 16384]
+    var extra_sbs : base.u32
+    var start_sb : base.u32
+    var i : base.u32[..= 64]
+    var limit : base.u64
+
+    sb4x4 = NUM_4X4_BLOCKS_WIDE[args.sb_size]
+    sb_shift = MI_WIDTH_LOG2[args.sb_size]
+    sbs = ((args.mis + sb4x4) ~sat- 1) >> sb_shift
+    full_sbs = args.mis >> sb_shift
+    tile_sb = 0
+    if args.tile_log2 < 32 {
+        tile_sb = full_sbs >> args.tile_log2
+    }
+    if tile_sb == 0 {
+        extra_sbs = sbs
+    } else {
+        extra_sbs = full_sbs ~mod- (tile_sb ~mod<< (args.tile_log2 & 31))
+    }
+    limit = (1 as base.u64) << args.tile_log2
+    start_sb = 0
+    while i < 64 {
+        if ((i as base.u64) >= limit) or (start_sb >= sbs) {
+            return i
+        }
+        if args.rows {
+            this.sb_row_starts[i] = start_sb.min(no_more_than: 16384)
+        } else {
+            this.sb_col_starts[i] = start_sb.min(no_more_than: 16384)
+        }
+        start_sb ~sat+= tile_sb
+        if i < extra_sbs {
+            start_sb ~sat+= 1
+        }
+        i += 1
+    }
+    if ((i as base.u64) >= limit) or (start_sb >= sbs) {
+        return 64
+    }
+    return 0xFFFF_FFFF
+}
+
+// tile_info( ), §5.18.7.2.
+pri func decoder.fh_tile_info!(src: roslice base.u8) base.status {
+    var status : base.status
+    var sb4x4 : base.u32[..= 64]
+    var sb_shift : base.u32[..= 6]
+    var sb_shift2 : base.u32[..= 6]
+    var sb_cols : base.u32[..= 16448]
+    var sb_rows : base.u32[..= 16448]
+    var have : base.bool
+    var cond : base.bool
+    var cond2 : base.bool
+    var v : base.u32
+    var i : base.u32[..= 64]
+    var n : base.u32[..= 12]
+    var cols : base.u32
+    var rows : base.u32
+    var ncols : base.u32[..= 64]
+    var nrows : base.u32[..= 64]
+    var x : base.u32
+    var prev : base.u32
+
+    sb4x4 = NUM_4X4_BLOCKS_WIDE[this.fh.sb_size]
+    sb_shift = MI_WIDTH_LOG2[this.fh.sb_size]
+    sb_cols = ((this.fh.mi_cols + sb4x4) ~sat- 1) >> sb_shift
+    sb_rows = ((this.fh.mi_rows + sb4x4) ~sat- 1) >> sb_shift
+    this.fh.sb_cols = sb_cols
+    this.fh.sb_rows = sb_rows
+    have = (not this.fh.is_bridge) and this.seq.seq_tile_info_present_flag
+    if this.seq.seq_uniform_tile_spacing_flag {
+        cond = this.fh.uniform_eligible(tile_log2: this.seq.seq_tile_rows_log2, sb_num: sb_rows)
+        cond2 = this.fh.uniform_eligible(tile_log2: this.seq.seq_tile_cols_log2, sb_num: sb_cols)
+        cond = cond and cond2
+    } else {
+        cond = (this.seq.seq_sb_cols == sb_cols) and (this.seq.seq_sb_rows == sb_rows)
+    }
+    if have and cond {
+        if this.seq.allow_tile_info_change {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.reuse_tile_info = v <> 0
+        } else {
+            this.fh.reuse_tile_info = true
+        }
+    } else {
+        this.fh.reuse_tile_info = false
+    }
+
+    if this.fh.reuse_tile_info {
+        // reuse_tile_params( ), §5.18.7.4.
+        if this.seq.seq_uniform_tile_spacing_flag {
+            sb_shift2 = MI_WIDTH_LOG2[this.seq.seq_sb_size]
+            cols = this.fh.uniform_spacing!(tile_log2: this.seq.seq_tile_cols_log2,
+                    mis: this.fh.mi_cols, sb_size: this.seq.seq_sb_size, rows: false)
+            rows = this.fh.uniform_spacing!(tile_log2: this.seq.seq_tile_rows_log2,
+                    mis: this.fh.mi_rows, sb_size: this.seq.seq_sb_size, rows: true)
+        } else {
+            sb_shift2 = MI_WIDTH_LOG2[this.fh.sb_size]
+            cols = this.seq.seq_tile_cols
+            rows = this.seq.seq_tile_rows
+            i = 0
+            while i < 64 {
+                x = this.seq.seq_sb_col_starts[i]
+                this.fh.sb_col_starts[i] = x.min(no_more_than: 16384)
+                x = this.seq.seq_sb_row_starts[i]
+                this.fh.sb_row_starts[i] = x.min(no_more_than: 16384)
+                i += 1
+            }
+        }
+        this.fh.uniform_tile_spacing_flag = this.seq.seq_uniform_tile_spacing_flag
+    } else {
+        status = this.fh_tile_params!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        sb_shift2 = this.fh.tile_sb_shift
+        cols = this.fh.tile_cols
+        rows = this.fh.tile_rows
+    }
+    // §6.17.7.2: 1 <= TileCols <= MAX_TILE_COLS, 1 <= TileRows <= MAX_TILE_ROWS.
+    if (cols < 1) or (cols > 64) or (rows < 1) or (rows > 64) {
+        return "#bad AV2 bitstream"
+    }
+    ncols = cols.min(no_more_than: 64)
+    nrows = rows.min(no_more_than: 64)
+    this.fh.tile_cols = ncols
+    this.fh.tile_rows = nrows
+    v = this.fh.tile_log2(blk_size: 1, target: ncols)
+    this.fh.tile_cols_log2 = v.min(no_more_than: 6)
+    v = this.fh.tile_log2(blk_size: 1, target: nrows)
+    this.fh.tile_rows_log2 = v.min(no_more_than: 6)
+    // MiColStarts / MiRowStarts. Every tile must be non-empty.
+    prev = 0
+    i = 0
+    while i < 64 {
+        if i >= ncols {
+            break
+        }
+        x = this.fh.sb_col_starts[i] << sb_shift2
+        if (x >= this.fh.mi_cols) or ((i > 0) and (x <= prev)) {
+            return "#bad AV2 bitstream"
+        }
+        prev = x
+        this.fh.mi_col_starts[i] = x.min(no_more_than: 16384)
+        i += 1
+    }
+    this.fh.mi_col_starts[ncols] = this.fh.mi_cols
+    prev = 0
+    i = 0
+    while i < 64 {
+        if i >= nrows {
+            break
+        }
+        x = this.fh.sb_row_starts[i] << sb_shift2
+        if (x >= this.fh.mi_rows) or ((i > 0) and (x <= prev)) {
+            return "#bad AV2 bitstream"
+        }
+        prev = x
+        this.fh.mi_row_starts[i] = x.min(no_more_than: 16384)
+        i += 1
+    }
+    this.fh.mi_row_starts[nrows] = this.fh.mi_rows
+
+    this.fh.context_update_tile_id = 0
+    if ((ncols > 1) or (nrows > 1)) and (not this.fh.is_bridge) and
+            (this.fh.tip_frame_mode <> TIP_FRAME_AS_OUTPUT) {
+        if (not this.seq.enable_avg_cdf) or (this.seq.avg_cdf_type == 0) {
+            n = this.fh.tile_rows_log2 + this.fh.tile_cols_log2
+            v = this.bits.f!(src: args.src, n: n)
+            // §6.17.7.2: context_update_tile_id < TileCols * TileRows.
+            if v >= (ncols * nrows) {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.context_update_tile_id = v.min(no_more_than: 4095)
+        }
+        v = this.bits.f!(src: args.src, n: 2)
+        this.fh.tile_size_bytes = (v & 3) + 1
+    }
+    return ok
+}
+
+// tile_params( FrameWidth, FrameHeight, get_seq_sb_size( ), SbSize,
+// IsBridge ), §5.18.7.3, for the current frame (miCols / miRows of the
+// syntax are MiCols / MiRows). Writes sb_col_starts, sb_row_starts,
+// tile_cols, tile_rows, uniform_tile_spacing_flag and tile_sb_shift.
+pri func decoder.fh_tile_params!(src: roslice base.u8) base.status {
+    var mi_cols : base.u32[..= 16384]
+    var mi_rows : base.u32[..= 16384]
+    var sb_size : base.u32[..= 18]
+    var uniform_sb_size : base.u32[..= 18]
+    var sb4x4 : base.u32[..= 64]
+    var sb_shift : base.u32[..= 6]
+    var sb_cols : base.u32[..= 16448]
+    var sb_rows : base.u32[..= 16448]
+    var area : base.u32
+    var max_tile_width_sb : base.u32
+    var max_tile_area_sb : base.u32
+    var min_log2_tile_cols : base.u32[..= 32]
+    var max_log2_tile_cols : base.u32[..= 32]
+    var max_log2_tile_rows : base.u32[..= 32]
+    var min_log2_tiles : base.u32[..= 32]
+    var t2 : base.u32[..= 32]
+    var tile_cols_log2 : base.u32[..= 32]
+    var tile_rows_log2 : base.u32[..= 32]
+    var min_log2_tile_rows : base.u32[..= 32]
+    var v : base.u32
+    var tier : base.u32[..= 1]
+    var lvl : base.u32[..= 31]
+    var twsf : base.u32[..= 16]
+    var tasf : base.u32[..= 32]
+    var cols : base.u32
+    var rows : base.u32
+    var widest : base.u32
+    var start_sb : base.u32
+    var size_sb : base.u32
+    var lim : base.u32
+    var max_tile_height_sb : base.u32
+    var q : base.u64
+    var sh : base.u32[..= 33]
+    var i : base.u32[..= 64]
+
+    mi_cols = this.fh.mi_cols
+    mi_rows = this.fh.mi_rows
+    sb_size = this.fh.sb_size
+    uniform_sb_size = this.seq.seq_sb_size
+    sb4x4 = NUM_4X4_BLOCKS_WIDE[sb_size]
+    sb_shift = MI_WIDTH_LOG2[sb_size]
+    sb_cols = ((mi_cols + sb4x4) ~sat- 1) >> sb_shift
+    sb_rows = ((mi_rows + sb4x4) ~sat- 1) >> sb_shift
+    area = sb_cols * sb_rows
+    lvl = this.seq.seq_level_idx
+    tier = this.seq.seq_tier
+    if lvl < 31 {
+        twsf = TILE_WIDTH_SCALING_FACTOR[tier][lvl]
+        tasf = TILE_AREA_SCALING_FACTOR[tier][lvl]
+        if (twsf == 0) or (tasf == 0) {
+            // Reserved levels (rejected by HL already).
+            return "#unsupported AV2 feature"
+        }
+        max_tile_width_sb = (twsf * MAX_TILE_WIDTH) >> (sb_shift + 4)
+        max_tile_area_sb = (tasf * MAX_TILE_AREA) >> ((2 * (sb_shift + 2)) + 2)
+    } else {
+        max_tile_width_sb = sb_cols
+        max_tile_area_sb = area
+    }
+    min_log2_tile_cols = this.fh.tile_log2(blk_size: max_tile_width_sb, target: sb_cols)
+    max_log2_tile_cols = this.fh.tile_log2(blk_size: 1, target: sb_cols.min(no_more_than: MAX_TILE_COLS))
+    max_log2_tile_rows = this.fh.tile_log2(blk_size: 1, target: sb_rows.min(no_more_than: MAX_TILE_ROWS))
+    t2 = this.fh.tile_log2(blk_size: max_tile_area_sb, target: area)
+    min_log2_tiles = min_log2_tile_cols.max(no_less_than: t2)
+    if this.fh.is_bridge {
+        this.fh.uniform_tile_spacing_flag = true
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.uniform_tile_spacing_flag = v <> 0
+    }
+    if this.fh.uniform_tile_spacing_flag {
+        sb_shift = MI_WIDTH_LOG2[uniform_sb_size]
+        tile_cols_log2 = min_log2_tile_cols
+        if not this.fh.is_bridge {
+            while tile_cols_log2 < 32 {
+                if tile_cols_log2 >= max_log2_tile_cols {
+                    break
+                }
+                v = this.bits.f!(src: args.src, n: 1)
+                if v == 0 {
+                    break
+                }
+                tile_cols_log2 += 1
+            }
+        }
+        cols = this.fh.uniform_spacing!(tile_log2: tile_cols_log2, mis: mi_cols,
+                sb_size: uniform_sb_size, rows: false)
+        if (cols < 1) or (cols > 64) {
+            return "#bad AV2 bitstream"
+        }
+        tile_cols_log2 = this.fh.tile_log2(blk_size: 1, target: cols)
+        min_log2_tile_rows = min_log2_tiles ~sat- tile_cols_log2
+        tile_rows_log2 = min_log2_tile_rows
+        if not this.fh.is_bridge {
+            while tile_rows_log2 < 32 {
+                if tile_rows_log2 >= max_log2_tile_rows {
+                    break
+                }
+                v = this.bits.f!(src: args.src, n: 1)
+                if v == 0 {
+                    break
+                }
+                tile_rows_log2 += 1
+            }
+        }
+        rows = this.fh.uniform_spacing!(tile_log2: tile_rows_log2, mis: mi_rows,
+                sb_size: uniform_sb_size, rows: true)
+    } else {
+        widest = 1
+        start_sb = 0
+        i = 0
+        while start_sb < sb_cols {
+            if i >= 64 {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.sb_col_starts[i] = start_sb.min(no_more_than: 16384)
+            lim = sb_cols ~mod- start_sb
+            lim = lim.min(no_more_than: max_tile_width_sb)
+            v = this.bits.ns!(src: args.src, n: lim)
+            size_sb = v ~sat+ 1
+            widest = widest.max(no_less_than: size_sb)
+            start_sb ~sat+= size_sb
+            i += 1
+        }
+        // §6.17.7.3: startSb == sbCols when the loop exits.
+        if start_sb <> sb_cols {
+            return "#bad AV2 bitstream"
+        }
+        cols = i
+        q = area as base.u64
+        if min_log2_tiles > 0 {
+            sh = min_log2_tiles + 1
+            q = (area as base.u64) >> sh
+        }
+        if widest == 0 {
+            return "#bad AV2 bitstream"
+        }
+        q = q / (widest as base.u64)
+        max_tile_height_sb = (q.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+        max_tile_height_sb = max_tile_height_sb.max(no_less_than: 1)
+        start_sb = 0
+        i = 0
+        while start_sb < sb_rows {
+            if i >= 64 {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.sb_row_starts[i] = start_sb.min(no_more_than: 16384)
+            lim = sb_rows ~mod- start_sb
+            lim = lim.min(no_more_than: max_tile_height_sb)
+            v = this.bits.ns!(src: args.src, n: lim)
+            size_sb = v ~sat+ 1
+            start_sb ~sat+= size_sb
+            i += 1
+        }
+        // §6.17.7.3: startSb == sbRows when the loop exits.
+        if start_sb <> sb_rows {
+            return "#bad AV2 bitstream"
+        }
+        rows = i
+    }
+    if (rows < 1) or (rows > 64) or (cols < 1) or (cols > 64) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.tile_cols = cols.min(no_more_than: 64)
+    this.fh.tile_rows = rows.min(no_more_than: 64)
+    this.fh.tile_sb_shift = sb_shift
+    return ok
+}

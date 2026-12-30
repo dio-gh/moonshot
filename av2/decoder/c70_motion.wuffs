@@ -1,0 +1,296 @@
+// AV2 1.0 §5.18.8.2 and §§5.18.9.1–6. The skip pair compares
+// distances from the original slots. OrderHints gates restricted
+// references separately from that comparison.
+pri func decoder.fh_skip_mode_params!(src: roslice base.u8) {
+    var d0 : base.i64[-0x8000_0000 ..= 127]
+    var d1 : base.i64[-0x8000_0000 ..= 127]
+    var cur : base.i32
+    this.fh.skip_mode_frame[0] = 0
+    this.fh.skip_mode_frame[1] = 0
+    this.fh.skip_mode_present = false
+    if (not this.fh.frame_is_intra) and (this.fh.frame_type <> SWITCH_FRAME) {
+        if this.fh.num_total_refs > 1 {
+            cur = this.fh.cur_order_hint()
+            if this.fh.order_hints[0] <> RESTRICTED_OH {
+                d0 = this.fh.abs_relative_dist(a: cur, b: this.fh.ref_order_hint[this.fh.ref_frame_idx[0]]) as base.i64
+            }
+            if this.fh.order_hints[1] <> RESTRICTED_OH {
+                d1 = this.fh.abs_relative_dist(a: cur, b: this.fh.ref_order_hint[this.fh.ref_frame_idx[1]]) as base.i64
+            }
+            if ((d0 - d1) <= 1) and ((d1 - d0) <= 1) {
+                this.fh.skip_mode_frame[1] = 1
+            }
+        }
+        this.fh.skip_mode_present = this.bits.flag!(src: args.src)
+    }
+}
+
+// §5.18.9.1 scale_warp_model. Return the predictor offset from the
+// default, in syntax units. The two signed rounding steps are distinct.
+// For distances 1..127 the normalized denominator is exactly 128+f,
+// so rounding 65536/(128+f) gives §7.13.3.22 Div_Lut[f] exactly.
+pri func frame_header.gm_scaled(v: base.i32, center: base.i32[0 ..= 65536],
+        base_dist: base.i64[-127 ..= 127], dist: base.i64[-127 ..= 127],
+        shift: base.u32[6 ..= 13], limit: base.u32[..= 16383]) base.i32[-16383 ..= 16383] {
+    var negative : base.bool
+    var d : base.u32[..= 127]
+    var t : base.u32[..= 127]
+    var n : base.u32[..= 6]
+    var den : base.u32
+    var factor : base.u32
+    var input : base.i64
+    var v : base.u64[..= 0x3F_FFFF]
+    var scaled : base.u64
+    var output : base.u64
+    var offset : base.u32[..= 16383]
+    if (args.base_dist == 0) or (args.dist == 0) {
+        return 0
+    }
+    negative = args.dist < 0
+    if args.base_dist < 0 {
+        negative = not negative
+        d = (0 - args.base_dist) as base.u32
+    } else {
+        d = args.base_dist as base.u32
+    }
+    if args.dist < 0 {
+        t = (0 - args.dist) as base.u32
+    } else {
+        t = args.dist as base.u32
+    }
+    input = (args.v as base.i64) - (args.center as base.i64)
+    if input < 0 {
+        input = 0 - input
+        negative = not negative
+    }
+    if input > 0x3F_FFFF {
+        v = 0x3F_FFFF
+    } else if input >= 0 {
+        v = input as base.u64
+    }
+    while n < 6 {
+        if (d >> n) <= 1 {
+            break
+        }
+        n += 1
+    }
+    den = d << (7 - n)
+    if den < 128 {
+        return 0
+    }
+    factor = (65536 + (den >> 1)) / den
+    scaled = ((v * (factor as base.u64)) + ((1 as base.u64) << (n + 8))) >> (n + 9)
+    output = ((scaled * (t as base.u64)) + ((1 as base.u64) << (args.shift - 1))) >> args.shift
+    if output >= (args.limit as base.u64) {
+        offset = args.limit
+    } else {
+        offset = (output & 16383) as base.u32
+    }
+    if negative {
+        return (0 - (offset as base.i64)) as base.i32
+    }
+    return offset as base.i32
+}
+
+// k=3. The first two buckets both have width 8. The terminal
+// ns(n) consumes no bits for n=1. All legal ranges fit in 15 bits.
+pri func decoder.fh_gm_subexp!(src: roslice base.u8, symbols: base.u32[1 ..= 32767]) base.u32 {
+    var bucket : base.u32[..= 15]
+    var width : base.u32[..= 32768]
+    var base_v : base.u32[..= 32767]
+    var v : base.u32
+    var more : base.bool
+    bucket = 3
+    while bucket < 15 {
+        width = (1 as base.u32) << bucket
+        if base_v >= args.symbols {
+            break
+        }
+        if args.symbols <= (base_v + (3 * width)) {
+            v = this.bits.ns!(src: args.src, n: args.symbols ~sat- base_v)
+            return v ~sat+ base_v
+        }
+        more = this.bits.flag!(src: args.src)
+        if not more {
+            v = this.bits.f!(src: args.src, n: bucket)
+            return v ~sat+ base_v
+        }
+        if base_v <> 0 {
+            bucket += 1
+        }
+        base_v = (base_v + width) & 32767
+    }
+    this.bits.malformed = true
+    return 0
+}
+
+pri func frame_header.gm_inverse(r: base.u32[..= 32766], v: base.u32[..= 32766]) base.u32 {
+    if args.v > (2 * args.r) {
+        return args.v
+    }
+    if (args.v & 1) <> 0 {
+        return args.r ~sat- ((args.v + 1) >> 1)
+    }
+    return args.r + (args.v >> 1)
+}
+
+// Signed subexp with predictor, using a reflected recentering interval
+// when the predictor is above its midpoint.
+pri func decoder.fh_gm_param!(src: roslice base.u8, ref: base.u32[..= 6],
+        idx: base.u32[..= 5]) base.i32[-0x800_0000 ..= 0x800_0000] {
+    var center : base.i32[0 ..= 65536]
+    var step : base.i64[0 ..= 8192]
+    var limit : base.u32[..= 16383]
+    var r : base.i64
+    var pivot : base.u32[..= 32766]
+    var v : base.u32
+    var unit : base.i64
+    if args.idx < 2 {
+        limit = 16383
+        step = 8192
+    } else {
+        limit = 511
+        step = 64
+        if (args.idx == 2) or (args.idx == 5) {
+            center = 65536
+        }
+    }
+    r = ((this.fh.prev_gm_params[args.ref][args.idx] as base.i64) -
+            (center as base.i64)) + ((step as base.i64) * (limit as base.i64))
+    if (r < 0) or (step <= 0) {
+        this.bits.malformed = true
+        return 0
+    }
+    r = r / (step as base.i64)
+    if (r < 0) or (r > 32766) or (r > ((2 * limit) as base.i64)) {
+        this.bits.malformed = true
+        return 0
+    }
+    pivot = r as base.u32
+    v = this.fh_gm_subexp!(src: args.src, symbols: (limit * 2) + 1)
+    if (v > 32766) or (v > (2 * limit)) {
+        this.bits.malformed = true
+        return 0
+    }
+    if pivot <= limit {
+        v = this.fh.gm_inverse(r: pivot, v: v)
+    } else {
+        v = (2 * limit) ~sat- this.fh.gm_inverse(r: (2 * limit) ~sat- pivot, v: v)
+    }
+    unit = (v as base.i64) - (limit as base.i64)
+    unit = (unit * (step as base.i64)) + (center as base.i64)
+    if (unit < (0 - 0x800_0000)) or (unit > 0x800_0000) {
+        this.bits.malformed = true
+        return 0
+    }
+    return unit as base.i32
+}
+
+// Populate PrevGmParams in Q16. If the base model is absent then all
+// six offsets are zero, including for SWITCH_FRAME.
+pri func frame_header.gm_predict!(ref: base.u32[..= 6], slot: base.u32[..= 15],
+        their: base.u32[..= 6], base_dist: base.i32[-127 ..= 127], dist: base.i32[-127 ..= 127]) {
+    var i : base.u32[..= 6]
+    var center : base.i32[0 ..= 65536]
+    var offset : base.i32[-16383 ..= 16383]
+    while i < 6 {
+        center = 0
+        if (i == 2) or (i == 5) {
+            center = 65536
+        }
+        if args.base_dist == 0 {
+            this.prev_gm_params[args.ref][i] = center
+        } else if i < 2 {
+            offset = this.gm_scaled(v: this.saved_gm_params[args.slot][args.their][i],
+                    center: center, base_dist: args.base_dist as base.i64, dist: args.dist as base.i64, shift: 13, limit: 16383)
+            this.prev_gm_params[args.ref][i] = ((offset as base.i64) * 8192) as base.i32
+        } else {
+            offset = this.gm_scaled(v: this.saved_gm_params[args.slot][args.their][i],
+                    center: center, base_dist: args.base_dist as base.i64, dist: args.dist as base.i64, shift: 6, limit: 511)
+            this.prev_gm_params[args.ref][i] = center + (((offset as base.i64) * 64) as base.i32)
+        }
+        i += 1
+    }
+}
+
+pri func decoder.fh_global_motion_params!(src: roslice base.u8) base.status {
+    var pick : base.u32
+    var slot : base.u32[..= 15]
+    var their : base.u32[..= 6]
+    var count : base.u32[..= 7]
+    var ref : base.u32[..= 7]
+    var dist : base.i32[-127 ..= 127]
+    var base_dist : base.i32[-127 ..= 127]
+    var active : base.bool
+    var rotation : base.bool
+    var v : base.i32[-0x800_0000 ..= 0x800_0000]
+    this.fh.set_default_gm_params!()
+    this.fh.use_global_motion = false
+    if this.fh.frame_is_intra or (not this.seq.enable_global_motion) {
+        return ok
+    }
+    active = this.bits.flag!(src: args.src)
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    if not active {
+        return ok
+    }
+    this.fh.use_global_motion = true
+    if this.fh.frame_type <> SWITCH_FRAME {
+        pick = this.bits.ns!(src: args.src, n: this.fh.num_total_refs + 1)
+        if (pick < this.fh.num_total_refs) and (pick < 7) {
+            slot = this.fh.ref_frame_idx[pick]
+            count = this.fh.ref_num_total_refs[slot]
+            if count > 0 {
+                ref = pick
+                pick = this.bits.ns!(src: args.src, n: count)
+                if (pick >= count) or (pick >= 7) {
+                    return "#bad AV2 bitstream"
+                }
+                their = pick
+                base_dist = this.fh.get_relative_dist(a: this.fh.order_hints[ref],
+                        b: this.fh.saved_order_hints[slot][their])
+            }
+        }
+    }
+    ref = 0
+    while ref < 7 {
+        if ref >= this.fh.num_total_refs {
+            break
+        }
+        dist = this.fh.get_relative_dist(a: this.fh.cur_order_hint(), b: this.fh.order_hints[ref])
+        if (dist <> 0) and (this.fh.order_hints[ref] <> RESTRICTED_OH) {
+            this.fh.gm_predict!(ref: ref, slot: slot, their: their, base_dist: base_dist, dist: dist)
+            active = this.bits.flag!(src: args.src)
+            if active {
+                rotation = this.bits.flag!(src: args.src)
+                this.fh.gm_params[ref][2] = this.fh_gm_param!(src: args.src, ref: ref, idx: 2)
+                v = this.fh_gm_param!(src: args.src, ref: ref, idx: 3)
+                this.fh.gm_params[ref][3] = v
+                if rotation {
+                    this.fh.gm_type[ref] = ROTZOOM
+                    this.fh.gm_params[ref][4] = (0 - (v as base.i64)) as base.i32
+                    this.fh.gm_params[ref][5] = this.fh.gm_params[ref][2]
+                } else {
+                    this.fh.gm_type[ref] = AFFINE
+                    this.fh.gm_params[ref][4] = this.fh_gm_param!(src: args.src, ref: ref, idx: 4)
+                    this.fh.gm_params[ref][5] = this.fh_gm_param!(src: args.src, ref: ref, idx: 5)
+                }
+                this.fh.gm_params[ref][0] = this.fh_gm_param!(src: args.src, ref: ref, idx: 0)
+                this.fh.gm_params[ref][1] = this.fh_gm_param!(src: args.src, ref: ref, idx: 1)
+            }
+        }
+        ref += 1
+    }
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

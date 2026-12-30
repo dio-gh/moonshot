@@ -1,0 +1,975 @@
+// Owner: MV. Configuration, buffer-size queries, per-frame / per-tile /
+// per-block setup and the accessors of the caller-owned MV stores described
+// at the top of h10_inter_state.wuffs.
+
+// ------------------------------------------------------------------------
+// Configuration and sizes.
+// ------------------------------------------------------------------------
+
+// Configure the MV storage geometry from the active sequence header
+// (max_frame_width_minus_1 / max_frame_height_minus_1) and copy the
+// sequence-level MV tool flags. Call after load_sequence_header.
+pri func decoder.mv_configure!() base.status {
+    var w : base.u64[..= 0x1_0000]
+    var h : base.u64[..= 0x1_0000]
+    var t : base.u64
+    var rows : base.u32[..= 16384]
+    var cols : base.u32[..= 16384]
+    var i : base.u32
+
+    w = (this.seq.max_frame_width_minus_1 as base.u64) + 1
+    h = (this.seq.max_frame_height_minus_1 as base.u64) + 1
+    // MiCols = 2 * ( ( FrameWidth + 7 ) >> 3 ) (§7.21 compute_image_size).
+    t = ((w + 7) >> 3) * 2
+    cols = (t.min(no_more_than: 16384)) as base.u32
+    t = ((h + 7) >> 3) * 2
+    rows = (t.min(no_more_than: 16384)) as base.u32
+    this.mv.max_mi_rows = rows
+    this.mv.max_mi_cols = cols
+    this.mv.ref_cell_bytes = ((rows >> 1) as base.u64) * ((cols >> 1) as base.u64) * MVS_SAVED_BYTES
+    i = 0
+    while i < 16 {
+        this.mv.ref_cell[i] = i
+        this.mv.ref_cell_valid[i] = false
+        i += 1
+    }
+    this.mv.cur_cell = 16
+    this.mv_refresh_options!()
+    this.mv.configured = true
+    return ok
+}
+
+// Keep live slot mappings when a re-signalled sequence fits the
+// existing layout. Only mv_configure! may reset the geometry.
+pri func decoder.mv_refresh_options!() {
+    this.mv.sb_size = this.seq.seq_sb_size
+    this.mv.enable_ref_frame_mvs = this.seq.enable_ref_frame_mvs
+    this.mv.reduced_ref_frame_mvs_mode = this.seq.reduced_ref_frame_mvs_mode
+    this.mv.enable_mv_traj = this.seq.enable_mv_traj
+    this.mv.enable_tip = this.seq.enable_tip
+    this.mv.enable_tip_refinemv = this.seq.enable_tip_refinemv
+    this.mv.enable_refmvbank = this.seq.enable_refmvbank
+    this.mv.drl_reorder = this.seq.drl_reorder
+    this.mv.enable_six_param_warp_delta = this.seq.enable_six_param_warp_delta
+    this.mv.enable_masked_compound = this.seq.enable_masked_compound
+    this.mv.enable_cwp = this.seq.enable_cwp
+    this.mv.enable_refinemv = this.seq.enable_refinemv
+    this.mv.enable_adaptive_mvd = this.seq.enable_adaptive_mvd
+    this.mv.enable_mvd_sign_derive = this.seq.enable_mvd_sign_derive
+    this.mv.enable_flex_mvres = this.seq.enable_flex_mvres
+    this.mv.enable_bawp = this.seq.enable_bawp
+}
+
+// Bytes of the caller-owned MV work buffer (regions A and B, h10).
+pri func decoder.mv_workbuf_len() base.u64 {
+    var a : base.u64
+    var b : base.u64
+    if not this.mv.configured {
+        return 0
+    }
+    a = (this.mv.max_mi_rows as base.u64) * (this.mv.max_mi_cols as base.u64) * MVS_REC_BYTES
+    b = ((this.mv.max_mi_rows >> 1) as base.u64) * ((this.mv.max_mi_cols >> 1) as base.u64) * MVS_MF_BYTES
+    return a + b
+}
+
+// Bytes of one MV reference store cell (SavedRefFrames / SavedMvs of one
+// frame, §7.23).
+pri func decoder.mv_ref_store_len() base.u64 {
+    if not this.mv.configured {
+        return 0
+    }
+    return this.mv.ref_cell_bytes
+}
+
+// Bytes of the caller-owned MV reference stores buffer (17 cells).
+pri func decoder.mv_ref_stores_len() base.u64 {
+    if not this.mv.configured {
+        return 0
+    }
+    return this.mv.ref_cell_bytes * (MVS_NUM_CELLS as base.u64)
+}
+
+// ------------------------------------------------------------------------
+// Per-frame setup.
+// ------------------------------------------------------------------------
+
+// Start a frame of mi_rows x mi_cols 4x4 units. Validates the buffers,
+// marks every RefFrames entry as "not written for this frame", picks the
+// reference store cell that will receive this frame's MfRefFrames/MfMvs and
+// resets the per-frame MV bookkeeping. The frame inputs listed in h10 must be
+// set by the caller (frame header integration) before tile decoding;
+// ClosestPast/ClosestFuture must be set before mv_motion_field_estimation.
+pri func mv_state.begin_frame!(wb: slice base.u8, rs: roslice base.u8,
+        mi_rows: base.u32, mi_cols: base.u32) base.status {
+    var need : base.u64
+    var off : base.u64
+    var n : base.u64
+    var i : base.u32
+    var c : base.u32
+    var used : base.bool
+    var rows : base.u32[..= 16384]
+    var cols : base.u32[..= 16384]
+    var base_len : base.u64
+
+    if not this.configured {
+        return "#bad AV2 call sequence"
+    }
+    if (((args.mi_rows | args.mi_cols) & 1) <> 0) or (args.mi_rows < 2) or (args.mi_cols < 2) or
+            (args.mi_rows > this.max_mi_rows) or (args.mi_cols > this.max_mi_cols) {
+        return "#bad AV2 bitstream"
+    }
+    rows = args.mi_rows.min(no_more_than: 16384)
+    cols = args.mi_cols.min(no_more_than: 16384)
+    base_len = (rows as base.u64) * (cols as base.u64) * MVS_REC_BYTES
+    need = base_len + (((rows >> 1) as base.u64) * ((cols >> 1) as base.u64) * MVS_MF_BYTES)
+    if need > args.wb.length() {
+        return "#short AV2 output buffer"
+    }
+    if (this.ref_cell_bytes * (MVS_NUM_CELLS as base.u64)) > args.rs.length() {
+        return "#short AV2 output buffer"
+    }
+    // Publish the new geometry only after both buffers fit.
+    this.mi_rows = rows
+    this.mi_cols = cols
+    this.mf_base = base_len
+    this.internal_error = false
+    // RefFrames[ ][ ][ 0 ] = "not written".
+    n = (this.mi_rows as base.u64) * (this.mi_cols as base.u64)
+    off = 0
+    while off < n {
+        this.poke8!(wb: args.wb, off: off ~mod* MVS_REC_BYTES, v: MV_REF_UNWRITTEN)
+        off ~sat+= 1
+    }
+    // Choose a store cell not referenced by any valid reference slot.
+    c = 0
+    while c < MVS_NUM_CELLS {
+        used = false
+        i = 0
+        while i < 16 {
+            if this.ref_cell_valid[i] and (this.ref_cell[i] == c) {
+                used = true
+                break
+            }
+            i += 1
+        }
+        if not used {
+            this.cur_cell = c.min(no_more_than: 16)
+            break
+        }
+        c ~sat+= 1
+    }
+    return ok
+}
+
+// §7.23 (MV part): reference slot `slot` takes this frame's saved motion
+// field and the per-slot values used by §7.9. Call for every refreshed slot.
+pri func mv_state.save_reference!(slot: base.u32[..= 15]) {
+    var j : base.u32
+    this.ref_cell[args.slot] = this.cur_cell
+    this.ref_cell_valid[args.slot] = true
+    this.ref_frame_width[args.slot] = this.frame_width
+    this.ref_frame_height[args.slot] = this.frame_height
+    this.ref_frame_type[args.slot] = this.frame_type
+    this.ref_order_hint[args.slot] = this.order_hint
+    this.ref_num_total_refs[args.slot] = this.num_total_refs
+    this.ref_mi_rows[args.slot] = this.mi_rows
+    this.ref_mi_cols[args.slot] = this.mi_cols
+    j = 0
+    while j < 8 {
+        if j < 7 {
+            this.saved_order_hints[args.slot][j] = this.order_hints[j]
+        } else {
+            this.saved_order_hints[args.slot][j] = -1
+        }
+        j += 1
+    }
+}
+
+// §7.2 bru_inactive wrapup: MfRefFrames = bru_ref and MfMvs = 0 for the
+// whole frame.
+pri func mv_state.bru_inactive_wrapup!(rs: slice base.u8) {
+    var n : base.u64
+    var i : base.u64
+    var o : base.u64
+    var base_off : base.u64
+    n = ((this.mi_rows >> 1) as base.u64) * ((this.mi_cols >> 1) as base.u64)
+    base_off = (this.cur_cell as base.u64) * this.ref_cell_bytes
+    i = 0
+    while i < n {
+        o = base_off ~mod+ (i ~mod* 6)
+        this.poke8!(wb: args.rs, off: o, v: this.bru_ref)
+        this.poke8!(wb: args.rs, off: o ~sat+ 1, v: this.bru_ref)
+        this.poke8!(wb: args.rs, off: o ~sat+ 2, v: 0)
+        this.poke8!(wb: args.rs, off: o ~sat+ 3, v: 0)
+        this.poke8!(wb: args.rs, off: o ~sat+ 4, v: 0)
+        this.poke8!(wb: args.rs, off: o ~sat+ 5, v: 0)
+        i ~sat+= 1
+    }
+}
+
+// Start a tile (MiRowStart, MiRowEnd, MiColStart, MiColEnd).
+pri func mv_state.begin_tile!(mi_row_start: base.u32, mi_row_end: base.u32,
+        mi_col_start: base.u32, mi_col_end: base.u32) {
+    this.mi_row_start = args.mi_row_start.min(no_more_than: 16384)
+    this.mi_row_end = args.mi_row_end.min(no_more_than: 16384)
+    this.mi_col_start = args.mi_col_start.min(no_more_than: 16384)
+    this.mi_col_end = args.mi_col_end.min(no_more_than: 16384)
+}
+
+// The bank part of clear_left_context( ) (§6.19.2.1): call at the start of
+// every superblock row of a tile.
+pri func mv_state.clear_banks!() {
+    var i : base.u32
+    i = 0
+    while i < 7 {
+        this.warp_bank_size[i] = 0
+        this.warp_bank_start[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 9 {
+        this.ref_mv_bank_size[i] = 0
+        this.ref_mv_bank_start[i] = 0
+        i += 1
+    }
+}
+
+// ------------------------------------------------------------------------
+// Raw little-endian accessors (out-of-range reads return 0, writes are
+// dropped; begin_frame validates the buffer sizes up front).
+// ------------------------------------------------------------------------
+
+pri func mv_state.peek8(wb: roslice base.u8, off: base.u64) base.u32[..= 255] {
+    if args.off >= args.wb.length() {
+        return 0
+    }
+    return args.wb[args.off] as base.u32
+}
+
+pri func mv_state.peek_s8(wb: roslice base.u8, off: base.u64) base.i32[-128 ..= 127] {
+    var b : base.u32[..= 255]
+    if args.off >= args.wb.length() {
+        return 0
+    }
+    b = args.wb[args.off] as base.u32
+    if b >= 128 {
+        return ((b as base.i64) - 256) as base.i32
+    }
+    return b as base.i32
+}
+
+pri func mv_state.peek16(wb: roslice base.u8, off: base.u64) base.u32[..= 0xFFFF] {
+    var s : roslice base.u8
+    if args.off >= args.wb.length() {
+        return 0
+    }
+    s = args.wb[args.off ..]
+    if s.length() < 2 {
+        return 0
+    }
+    return s.peek_u16le() as base.u32
+}
+
+pri func mv_state.peek_s16(wb: roslice base.u8, off: base.u64) base.i32[-0x8000 ..= 0x7FFF] {
+    var u : base.u32[..= 0xFFFF]
+    u = this.peek16(wb: args.wb, off: args.off)
+    if u >= 0x8000 {
+        return ((u as base.i64) - 0x1_0000) as base.i32
+    }
+    return u as base.i32
+}
+
+pri func mv_state.peek_i32(wb: roslice base.u8, off: base.u64) base.i32 {
+    var s : roslice base.u8
+    var u : base.u32
+    if args.off >= args.wb.length() {
+        return 0
+    }
+    s = args.wb[args.off ..]
+    if s.length() < 4 {
+        return 0
+    }
+    u = s.peek_u32le()
+    return (((u ^ 0x8000_0000) as base.i64) - 0x8000_0000) as base.i32
+}
+
+pri func mv_state.poke8!(wb: slice base.u8, off: base.u64, v: base.u32) {
+    if args.off < args.wb.length() {
+        args.wb[args.off] = (args.v & 0xFF) as base.u8
+    }
+}
+
+pri func mv_state.poke16!(wb: slice base.u8, off: base.u64, v: base.u32) {
+    var s : slice base.u8
+    if args.off >= args.wb.length() {
+        return nothing
+    }
+    s = args.wb[args.off ..]
+    if s.length() >= 2 {
+        s.poke_u16le!(a: (args.v & 0xFFFF) as base.u16)
+    }
+}
+
+pri func mv_state.poke_i32!(wb: slice base.u8, off: base.u64, v: base.i32) {
+    var s : slice base.u8
+    var u : base.u32
+    if args.off >= args.wb.length() {
+        return nothing
+    }
+    s = args.wb[args.off ..]
+    if s.length() >= 4 {
+        u = (((args.v as base.i64) + 0x8000_0000) as base.u32) ^ 0x8000_0000
+        s.poke_u32le!(a: u)
+    }
+}
+
+// ------------------------------------------------------------------------
+// Region A (per 4x4) accessors.
+// ------------------------------------------------------------------------
+
+// Byte offset of the record of (row, col), or 0xFFFF_FFFF_FFFF_FFFF (always
+// out of range) when outside the frame.
+pri func mv_state.rec(row: base.i32, col: base.i32) base.u64 {
+    var r : base.u32[..= 16383]
+    var c : base.u32[..= 16383]
+    if (args.row as base.i64) < 0 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    if (args.col as base.i64) < 0 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    if ((args.row as base.i64) >= (this.mi_rows as base.i64)) or ((args.col as base.i64) >= (this.mi_cols as base.i64)) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    r = this.limit_pos(v: args.row as base.i64) as base.u32
+    c = this.limit_pos(v: args.col as base.i64) as base.u32
+    return (((r as base.u64) * (this.mi_cols as base.u64)) + (c as base.u64)) * MVS_REC_BYTES
+}
+
+// is_inside( candidateR, candidateC ) of §5.20.9.1.
+pri func mv_state.is_inside(r: base.i32, c: base.i32) base.bool {
+    return (args.c >= (this.mi_col_start as base.i32)) and (args.c < (this.mi_col_end as base.i32)) and
+            (args.r >= (this.mi_row_start as base.i32)) and (args.r < (this.mi_row_end as base.i32))
+}
+
+// RefFrames[ row ][ col ][ list ] (MV_REF_UNWRITTEN for list 0 when not
+// written for this frame).
+pri func mv_state.mi_ref(wb: roslice base.u8, row: base.i32, col: base.i32, list: base.u32) base.u32[..= 255] {
+    var o : base.u64
+    o = this.rec(row: args.row, col: args.col)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return MV_REF_UNWRITTEN
+    }
+    return this.peek8(wb: args.wb, off: o ~sat+ ((args.list & 1) as base.u64))
+}
+
+pri func mv_state.mi_byte(wb: roslice base.u8, row: base.i32, col: base.i32, field: base.u64) base.u32[..= 255] {
+    var o : base.u64
+    o = this.rec(row: args.row, col: args.col)
+    return this.peek8(wb: args.wb, off: o ~sat+ args.field)
+}
+
+pri func mv_state.mi_flag(wb: roslice base.u8, row: base.i32, col: base.i32, mask: base.u32) base.bool {
+    var o : base.u64
+    var b : base.u32[..= 255]
+    o = this.rec(row: args.row, col: args.col)
+    b = this.peek8(wb: args.wb, off: o ~sat+ MVS_FLAGS)
+    return (b & args.mask) <> 0
+}
+
+// IsInters[ row ][ col ].
+pri func mv_state.mi_is_inter(wb: roslice base.u8, row: base.i32, col: base.i32) base.bool {
+    return this.mi_flag(wb: args.wb, row: args.row, col: args.col, mask: MVS_FLAG_IS_INTER)
+}
+
+// MiSizes[ 0 ][ row ][ col ] (BLOCK_* value, clamped to 28).
+pri func mv_state.mi_size_at(wb: roslice base.u8, row: base.i32, col: base.i32) base.u32[..= 28] {
+    var b : base.u32[..= 255]
+    b = this.mi_byte(wb: args.wb, row: args.row, col: args.col, field: MVS_MISIZE)
+    return b.min(no_more_than: 28)
+}
+
+// MiRowBase[ 0 ] / MiColBase[ 0 ].
+pri func mv_state.mi_row_base(wb: roslice base.u8, row: base.i32, col: base.i32) base.u32[..= 0xFFFF] {
+    var o : base.u64
+    o = this.rec(row: args.row, col: args.col)
+    return this.peek16(wb: args.wb, off: o ~sat+ MVS_ROW_BASE)
+}
+
+pri func mv_state.mi_col_base(wb: roslice base.u8, row: base.i32, col: base.i32) base.u32[..= 0xFFFF] {
+    var o : base.u64
+    o = this.rec(row: args.row, col: args.col)
+    return this.peek16(wb: args.wb, off: o ~sat+ MVS_COL_BASE)
+}
+
+// CwpIdxs[ row ][ col ].
+pri func mv_state.mi_cwp(wb: roslice base.u8, row: base.i32, col: base.i32) base.i32[-4 ..= 20] {
+    var b : base.u32[..= 255]
+    b = this.mi_byte(wb: args.wb, row: args.row, col: args.col, field: MVS_CWP)
+    return (((b.max(no_less_than: 12).min(no_more_than: 36)) as base.i64) - 16) as base.i32
+}
+
+// Mvs (field MVS_MVS) or SubMvs (field MVS_SUB_MVS) [ row ][ col ][ list ][ comp ].
+pri func mv_state.mi_mv(wb: roslice base.u8, row: base.i32, col: base.i32, field: base.u64,
+        list: base.u32, comp: base.u32) base.i32 {
+    var o : base.u64
+    var d : base.u64[..= 12]
+    o = this.rec(row: args.row, col: args.col)
+    d = (((args.list & 1) as base.u64) * 8) + (((args.comp & 1) as base.u64) * 4)
+    return this.peek_i32(wb: args.wb, off: o ~sat+ (args.field ~sat+ d))
+}
+
+// WarpParams[ row ][ col ][ 0 ] -> this.t_params.
+pri func mv_state.load_warp_params!(wb: roslice base.u8, row: base.i32, col: base.i32) {
+    var o : base.u64
+    var i : base.u32
+    o = this.rec(row: args.row, col: args.col)
+    i = 0
+    while i < 6 {
+        this.t_params[i] = this.peek_i32(wb: args.wb, off: o ~sat+ (MVS_WARP + ((i as base.u64) * 4)))
+        i += 1
+    }
+}
+
+// Writes SubMvs[ row ][ col ][ list ] (used by PRED if it refines SubMvs).
+pri func mv_state.set_sub_mv!(wb: slice base.u8, row: base.i32, col: base.i32, list: base.u32,
+        mv_row: base.i32, mv_col: base.i32) {
+    var o : base.u64
+    var d : base.u64[..= 48]
+    o = this.rec(row: args.row, col: args.col)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return nothing
+    }
+    d = MVS_SUB_MVS + (((args.list & 1) as base.u64) * 8)
+    this.poke_i32!(wb: args.wb, off: o ~sat+ d, v: args.mv_row)
+    this.poke_i32!(wb: args.wb, off: o ~sat+ (d + 4), v: args.mv_col)
+}
+
+// ------------------------------------------------------------------------
+// Region B (per 8x8 motion field) accessors.
+// ------------------------------------------------------------------------
+
+pri func mv_state.mf(y8: base.u32, x8: base.u32) base.u64 {
+    var w8 : base.u32[..= 8192]
+    var y : base.u32[..= 8191]
+    var x : base.u32[..= 8191]
+    w8 = this.mi_cols >> 1
+    if (args.y8 >= (this.mi_rows >> 1)) or (args.x8 >= w8) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    y = args.y8.min(no_more_than: 8191)
+    x = args.x8.min(no_more_than: 8191)
+    return this.mf_base + ((((y as base.u64) * (w8 as base.u64)) + (x as base.u64)) * MVS_MF_BYTES)
+}
+
+pri func mv_state.mf_valid(wb: roslice base.u8, y8: base.u32, x8: base.u32) base.bool {
+    var o : base.u64
+    o = this.mf(y8: args.y8, x8: args.x8)
+    return this.peek8(wb: args.wb, off: o ~sat+ MVS_MF_VALID) <> 0
+}
+
+pri func mv_state.mf_offset(wb: roslice base.u8, y8: base.u32, x8: base.u32) base.i32[-128 ..= 127] {
+    var o : base.u64
+    var b : base.u32[..= 255]
+    o = this.mf(y8: args.y8, x8: args.x8)
+    b = this.peek8(wb: args.wb, off: o ~sat+ MVS_MF_OFFSET)
+    return ((b as base.i64) - 128) as base.i32
+}
+
+pri func mv_state.mf_mv(wb: roslice base.u8, y8: base.u32, x8: base.u32, comp: base.u32) base.i32 {
+    var o : base.u64
+    o = this.mf(y8: args.y8, x8: args.x8)
+    return this.peek_i32(wb: args.wb, off: o ~sat+ (MVS_MF_MV + (((args.comp & 1) as base.u64) * 4)))
+}
+
+pri func mv_state.set_mf!(wb: slice base.u8, y8: base.u32, x8: base.u32, valid: base.bool,
+        offset: base.i32, mv0: base.i32, mv1: base.i32) {
+    var o : base.u64
+    var v : base.u32
+    o = this.mf(y8: args.y8, x8: args.x8)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return nothing
+    }
+    v = 0
+    if args.valid {
+        v = 1
+    }
+    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MF_VALID, v: v)
+    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MF_OFFSET,
+            v: (((this.limit_byte(v: args.offset as base.i64) as base.i64) + 128) as base.u32))
+    this.poke_i32!(wb: args.wb, off: o ~sat+ MVS_MF_MV, v: args.mv0)
+    this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_MF_MV + 4), v: args.mv1)
+}
+
+pri func mv_state.set_mf_valid!(wb: slice base.u8, y8: base.u32, x8: base.u32, valid: base.bool) {
+    var o : base.u64
+    var v : base.u32
+    o = this.mf(y8: args.y8, x8: args.x8)
+    v = 0
+    if args.valid {
+        v = 1
+    }
+    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MF_VALID, v: v)
+}
+
+pri func mv_state.set_mf_offset!(wb: slice base.u8, y8: base.u32, x8: base.u32, offset: base.i32) {
+    var o : base.u64
+    o = this.mf(y8: args.y8, x8: args.x8)
+    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MF_OFFSET,
+            v: (((this.limit_byte(v: args.offset as base.i64) as base.i64) + 128) as base.u32))
+}
+
+// TrajValid[ src ][ y8 ][ x8 ].
+pri func mv_state.traj_valid(wb: roslice base.u8, src: base.u32, y8: base.u32, x8: base.u32) base.bool {
+    var o : base.u64
+    if args.src >= 7 {
+        return false
+    }
+    o = this.mf(y8: args.y8, x8: args.x8)
+    return this.peek8(wb: args.wb, off: o ~sat+ (MVS_MF_TRAJ + ((args.src as base.u64) * 6))) <> 0
+}
+
+// TrajMv[ src ][ y8 ][ x8 ][ comp ].
+pri func mv_state.traj_mv(wb: roslice base.u8, src: base.u32, y8: base.u32, x8: base.u32, comp: base.u32) base.i32 {
+    var o : base.u64
+    if args.src >= 7 {
+        return 0
+    }
+    o = this.mf(y8: args.y8, x8: args.x8)
+    return this.peek_s16(wb: args.wb,
+            off: o ~sat+ (MVS_MF_TRAJ + ((args.src as base.u64) * 6) + 2 + (((args.comp & 1) as base.u64) * 2)))
+}
+
+// TrajMv[ src ][ y8 ][ x8 ] = Clip3( -REFMVS_LIMIT, REFMVS_LIMIT, (mv0, mv1) ),
+// TrajValid[ src ][ y8 ][ x8 ] = 1.
+pri func mv_state.set_traj!(wb: slice base.u8, src: base.u32, y8: base.u32, x8: base.u32,
+        mv0: base.i64, mv1: base.i64) {
+    var o : base.u64
+    var c : base.i64[-2047 ..= 2047]
+    if args.src >= 7 {
+        return nothing
+    }
+    o = this.mf(y8: args.y8, x8: args.x8)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return nothing
+    }
+    o = o ~sat+ (MVS_MF_TRAJ + ((args.src as base.u64) * 6))
+    this.poke8!(wb: args.wb, off: o, v: 1)
+    c = this.limit_component(v: args.mv0 as base.i64) as base.i64
+    this.poke16!(wb: args.wb, off: o ~sat+ 2, v: (((c as base.i64) + 0x1_0000) as base.u32) & 0xFFFF)
+    c = this.limit_component(v: args.mv1 as base.i64) as base.i64
+    this.poke16!(wb: args.wb, off: o ~sat+ 4, v: (((c as base.i64) + 0x1_0000) as base.u32) & 0xFFFF)
+}
+
+// TrajPosValid[ k ][ src ][ y8 ][ x8 ] and TrajPos[ k ][ src ][ y8 ][ x8 ].
+pri func mv_state.traj_pos_off(k: base.u32, src: base.u32, y8: base.u32, x8: base.u32) base.u64 {
+    var o : base.u64
+    if (args.k >= 3) or (args.src >= 7) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    o = this.mf(y8: args.y8, x8: args.x8)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return o
+    }
+    return o ~sat+ (MVS_MF_TRAJ_POS + ((((args.k as base.u64) * 7) + (args.src as base.u64)) * 6))
+}
+
+pri func mv_state.set_traj_pos!(wb: slice base.u8, k: base.u32, src: base.u32, y8: base.u32, x8: base.u32,
+        pos_y8: base.u32, pos_x8: base.u32) {
+    var o : base.u64
+    o = this.traj_pos_off(k: args.k, src: args.src, y8: args.y8, x8: args.x8)
+    if o == 0xFFFF_FFFF_FFFF_FFFF {
+        return nothing
+    }
+    this.poke8!(wb: args.wb, off: o, v: 1)
+    this.poke16!(wb: args.wb, off: o ~sat+ 2, v: args.pos_y8)
+    this.poke16!(wb: args.wb, off: o ~sat+ 4, v: args.pos_x8)
+}
+
+// ------------------------------------------------------------------------
+// Reference store cells.
+// ------------------------------------------------------------------------
+
+// Offset of the (y8, x8) entry of reference slot `slot` (srcIdx) or of the
+// current frame (slot 16).
+pri func mv_state.saved_off(slot: base.u32, y8: base.u32, x8: base.u32) base.u64 {
+    var cell : base.u32[..= 16]
+    var w8 : base.u32[..= 8192]
+    var y : base.u32[..= 8191]
+    var x : base.u32[..= 8191]
+    if args.slot > 16 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    } else if args.slot == 16 {
+        cell = this.cur_cell
+    } else {
+        if (not this.ref_cell_valid[args.slot]) or
+                (this.ref_mi_cols[args.slot] <> this.mi_cols) or
+                (this.ref_mi_rows[args.slot] <> this.mi_rows) {
+            return 0xFFFF_FFFF_FFFF_FFFF
+        }
+        cell = this.ref_cell[args.slot]
+    }
+    w8 = this.mi_cols >> 1
+    if (args.y8 >= (this.mi_rows >> 1)) or (args.x8 >= w8) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    y = args.y8.min(no_more_than: 8191)
+    x = args.x8.min(no_more_than: 8191)
+    return ((cell as base.u64) * this.ref_cell_bytes) +
+            ((((y as base.u64) * (w8 as base.u64)) + (x as base.u64)) * MVS_SAVED_BYTES)
+}
+
+// ------------------------------------------------------------------------
+// Per-block setup and the mode-info store write of decode_block (§5.20.4.1).
+// ------------------------------------------------------------------------
+
+// Start a block: MiRow, MiCol, MiSize, ChromaMiSize, HasChroma, skip_mode,
+// seg_feature_active( SEG_LVL_SKIP ) || seg_feature_active( SEG_LVL_GLOBALMV ),
+// use_intrabc. Computes NNum/NPos/NNumBuf/NPosBuf/NRefFrame/NIntra/NSingle of
+// decode_block (add_neighbor).
+pri func mv_state.begin_block!(wb: roslice base.u8, mi_row: base.u32, mi_col: base.u32,
+        mi_size: base.u32, chroma_mi_size: base.u32, has_chroma: base.bool, skip_mode: base.bool,
+        seg_skip_or_globalmv: base.bool, use_intrabc: base.bool,
+        avail_u: base.bool, avail_l: base.bool, plane_start: base.u32) {
+    var bw4 : base.i32[0 ..= 64]
+    var bh4 : base.i32[0 ..= 64]
+    var r : base.i32[0 ..= 16383]
+    var c : base.i32[0 ..= 16383]
+    var n : base.u32
+
+    this.avail_u = args.avail_u
+    this.local_warp_valid[0] = false
+    this.local_warp_valid[1] = false
+    this.avail_l = args.avail_l
+    this.plane_start = args.plane_start.min(no_more_than: 1)
+    this.mi_row = args.mi_row.min(no_more_than: 16383)
+    this.mi_col = args.mi_col.min(no_more_than: 16383)
+    this.mi_size = args.mi_size.min(no_more_than: 28)
+    this.chroma_mi_size = args.chroma_mi_size.min(no_more_than: 29)
+    this.has_chroma = args.has_chroma
+    this.skip_mode = args.skip_mode
+    this.seg_skip_or_globalmv = args.seg_skip_or_globalmv
+    this.use_intrabc = args.use_intrabc
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i32
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i32
+    r = this.mi_row as base.i32
+    c = this.mi_col as base.i32
+    this.nnum = 0
+    this.nnum_buf = 0
+    this.add_neighbor!(n_row: (((r + bh4) as base.i64) - 1) as base.i32, n_col: ((c as base.i64) - 1) as base.i32)
+    this.add_neighbor!(n_row: ((r as base.i64) - 1) as base.i32, n_col: (((c + bw4) as base.i64) - 1) as base.i32)
+    this.add_neighbor!(n_row: r, n_col: ((c as base.i64) - 1) as base.i32)
+    this.add_neighbor!(n_row: ((r as base.i64) - 1) as base.i32, n_col: c)
+    n = 0
+    while n < 2 {
+        if n < this.nnum_buf {
+            this.n_ref_frame[n][0] = this.mi_ref(wb: args.wb,
+                    row: this.npos_buf_row[n] as base.i32, col: this.npos_buf_col[n] as base.i32, list: 0)
+            this.n_ref_frame[n][1] = this.mi_ref(wb: args.wb,
+                    row: this.npos_buf_row[n] as base.i32, col: this.npos_buf_col[n] as base.i32, list: 1)
+            this.n_intra[n] = not this.mi_is_inter(wb: args.wb,
+                    row: this.npos_buf_row[n] as base.i32, col: this.npos_buf_col[n] as base.i32)
+            this.n_single[n] = not this.is_inter_ref(r: this.n_ref_frame[n][1])
+        }
+        n += 1
+    }
+}
+
+// add_neighbor( nRow, nCol ) of §5.20.4.1.
+pri func mv_state.add_neighbor!(n_row: base.i32, n_col: base.i32) {
+    var shift : base.u32[..= 6]
+    var above_sb_boundary : base.bool
+    var nr : base.u32[..= 16383]
+    var nc : base.u32[..= 16383]
+
+    if not this.is_inside(r: args.n_row, c: args.n_col) {
+        return nothing
+    }
+    if ((args.n_row as base.i64) < 0) or ((args.n_col as base.i64) < 0) {
+        return nothing
+    }
+    nr = this.limit_pos(v: args.n_row as base.i64) as base.u32
+    nc = this.limit_pos(v: args.n_col as base.i64) as base.u32
+    shift = MI_WIDTH_LOG2[this.sb_size]
+    above_sb_boundary = (this.mi_row >> shift) <> (nr >> shift)
+    if (this.nnum < 2) and (not above_sb_boundary) {
+        this.npos_row[this.nnum] = nr
+        this.npos_col[this.nnum] = nc
+        this.nnum += 1
+    }
+    if this.nnum_buf < 2 {
+        this.npos_buf_row[this.nnum_buf] = nr
+        this.npos_buf_col[this.nnum_buf] = nc
+        this.nnum_buf += 1
+    }
+}
+
+// The MV-relevant defaults of intra_block_mode_info / intra_frame_mode_info
+// (§5.20.7.5, §5.20.5.3) for a block that is not inter coded.
+pri func mv_state.set_intra_block!() {
+    this.ref_frame[0] = INTRA_FRAME
+    this.ref_frame[1] = NONE_REF
+    this.is_compound = false
+    this.inter_intra = false
+    this.skip_mode = false
+    this.use_amvd = false
+    this.use_refinemv = false
+    this.use_optflow = false
+    this.use_bawp = false
+    this.motion_mode = SIMPLE
+    this.use_most_probable_precision = false
+    this.mv_precision = this.frame_mv_precision
+    this.cwp_idx = CWP_EQUAL as base.i32
+    this.use_intrabc = false
+}
+
+// bru_mode_info( ) of §5.20.5.2 (MV part). ref is IsBridge ? 0 : bru_ref.
+pri func mv_state.set_bru_block!(r: base.u32[..= 255]) {
+    this.use_intrabc = false
+    this.skip_mode = false
+    // BRU omits the inter mode and compound syntax. Do not retain
+    // the previous block's inter-intra or compound context.
+    this.inter_intra = false
+    this.comp_group_idx = 0
+    this.ref_frame[0] = args.r
+    this.ref_frame[1] = NONE_REF
+    this.is_compound = false
+    this.mv_precision = MV_PRECISION_ONE_PEL
+    this.use_most_probable_precision = false
+    this.use_bawp = false
+    this.use_amvd = false
+    this.cwp_idx = CWP_EQUAL as base.i32
+    this.use_optflow = false
+    this.use_refinemv = false
+    this.y_mode = NEWMV
+    this.motion_mode = SIMPLE
+    this.block_mvs[0][0] = 0
+    this.block_mvs[0][1] = 0
+    this.interp_filter = EIGHTTAP_SHARP
+    this.compound_type = COMPOUND_AVERAGE
+}
+
+// The mode-info store writes of decode_block (§5.20.4.1) for the current
+// block when PlaneStart == 0: RefFrames, YModes, MiSizes[0], TipSizes16x16,
+// MiRowBase/MiColBase[0], CompGroupIdxs, InterpFilters, Mvs, SubMvs,
+// WarpParams, IsInters, SkipModes, CwpIdxs, UsesAmvds,
+// UseMostProbablePrecisions, MvPrecisions, MorphPreds, MotionModes.
+// Caller supplies y_mode_intra for intra blocks. DELTAWARP supplies
+// LocalWarpParams during syntax, LOCALWARP and EXTENDWARP derive them
+// from neighboring records before writing the current region.
+// Bank updates occur separately after residual reconstruction.
+pri func mv_state.store_block!(wb: slice base.u8, is_inter: base.bool, y_mode_intra: base.u32) {
+    var bw4 : base.u32[..= 64]
+    var bh4 : base.u32[..= 64]
+    var w4 : base.u32[..= 64]
+    var h4 : base.u32[..= 64]
+    var x : base.u32
+    var y : base.u32
+    var o : base.u64
+    var flags : base.u32
+    var ym : base.u32
+    var tip16 : base.bool
+    var list : base.u32
+    var nlists : base.u32
+    var i : base.u32
+    var i8 : base.u32
+    var j8 : base.u32
+    var first_record : roslice base.u8
+    var rec : slice base.u8
+    var copied : base.u64
+    var cached : base.bool
+
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.mi_size]
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.mi_size]
+    w4 = bw4.min(no_more_than: this.mi_cols ~sat- this.mi_col)
+    h4 = bh4.min(no_more_than: this.mi_rows ~sat- this.mi_row)
+    this.is_compound = this.is_inter_ref(r: this.ref_frame[1])
+    nlists = 1
+    if this.is_compound {
+        nlists = 2
+    }
+
+    if args.is_inter and (this.motion_mode >= LOCALWARP) {
+        if this.motion_mode == LOCALWARP {
+            this.warp_estimation!(wb: args.wb, r: 0)
+            if this.is_compound {
+                this.warp_estimation!(wb: args.wb, r: 1)
+            }
+        } else if this.motion_mode == EXTENDWARP {
+            this.extend_warp_estimation!(wb: args.wb)
+        }
+        if (not this.local_warp_valid[0]) or (this.is_compound and (not this.local_warp_valid[1])) {
+            this.internal_error = true
+            return nothing
+        }
+    }
+
+    ym = args.y_mode_intra
+    if args.is_inter {
+        ym = this.y_mode
+    }
+    if this.enable_tip_refinemv {
+        tip16 = (bw4 == 64) and (bh4 == 64)
+    } else {
+        tip16 = (bw4 >= 4) and (bh4 >= 4)
+    }
+    flags = 0
+    if args.is_inter {
+        flags |= MVS_FLAG_IS_INTER
+    }
+    if this.skip_mode {
+        flags |= MVS_FLAG_SKIP_MODE
+    }
+    if this.use_amvd {
+        flags |= MVS_FLAG_USES_AMVD
+    }
+    if this.use_most_probable_precision {
+        flags |= MVS_FLAG_USE_MPP
+    }
+    if this.use_intrabc and this.morph_pred {
+        flags |= MVS_FLAG_MORPH_PRED
+    }
+    if tip16 {
+        flags |= MVS_FLAG_TIP_SIZE_16X16
+    }
+
+    y = 0
+    while y < 64 {
+        if y >= h4 {
+            break
+        }
+        x = 0
+        while x < 64 {
+            if x >= w4 {
+                break
+            }
+            o = this.rec(row: (this.mi_row + (y & 63)) as base.i32, col: (this.mi_col + x) as base.i32)
+            // The stores below depend on a single coding block and not
+            // on x or y. Duplicate only fields written by the ordinary
+            // path. Preserve padding (14..16), intra's unused inter
+            // fields and the dormant second MV of single-reference mode.
+            // rec offsets are row-major multiples of 72 and disjoint.
+            if cached and (o < args.wb.length()) {
+                rec = args.wb[o ..]
+                if (rec.length() >= 72) and (first_record.length() >= 72) {
+                    if args.is_inter and (not this.use_intrabc) {
+                        copied = rec[.. 14].copy_from_slice!(s: first_record[.. 14])
+                    } else {
+                        copied = rec[.. 7].copy_from_slice!(s: first_record[.. 7])
+                        copied = rec[9 .. 14].copy_from_slice!(s: first_record[9 .. 14])
+                        if args.is_inter {
+                            rec[7] = first_record[7]
+                        }
+                    }
+                    if args.is_inter and (nlists == 2) {
+                        copied = rec[16 .. 72].copy_from_slice!(s: first_record[16 .. 72])
+                    } else {
+                        if args.is_inter {
+                            copied = rec[16 .. 24].copy_from_slice!(s: first_record[16 .. 24])
+                            copied = rec[32 .. 40].copy_from_slice!(s: first_record[32 .. 40])
+                        }
+                        copied = rec[48 .. 72].copy_from_slice!(s: first_record[48 .. 72])
+                    }
+                    if copied < 24 {
+                        this.internal_error = true
+                        return nothing
+                    }
+                    x ~sat+= 1
+                    continue
+                }
+            }
+            if o <> 0xFFFF_FFFF_FFFF_FFFF {
+                this.poke8!(wb: args.wb, off: o, v: this.ref_frame[0])
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_REF1, v: this.ref_frame[1])
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_FLAGS, v: flags)
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_YMODE, v: ym)
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_MISIZE, v: this.mi_size)
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_MOTION_MODE, v: this.motion_mode)
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_CWP, v: ((this.cwp_idx as base.i64) + 16) as base.u32)
+                if this.use_intrabc {
+                    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MV_PREC, v: this.frame_mv_precision)
+                } else {
+                    this.poke8!(wb: args.wb, off: o ~sat+ MVS_MV_PREC, v: this.mv_precision)
+                }
+                this.poke16!(wb: args.wb, off: o ~sat+ MVS_ROW_BASE, v: this.mi_row)
+                this.poke16!(wb: args.wb, off: o ~sat+ MVS_COL_BASE, v: this.mi_col)
+                if args.is_inter {
+                    if not this.use_intrabc {
+                        this.poke8!(wb: args.wb, off: o ~sat+ MVS_COMP_GROUP, v: this.comp_group_idx)
+                    }
+                    this.poke8!(wb: args.wb, off: o ~sat+ MVS_INTERP, v: this.interp_filter)
+                    list = 0
+                    while list < 2 {
+                        if list >= nlists {
+                            break
+                        }
+                        this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_MVS + ((list as base.u64) * 8)),
+                                v: this.block_mvs[list][0])
+                        this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_MVS + ((list as base.u64) * 8) + 4),
+                                v: this.block_mvs[list][1])
+                        this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_SUB_MVS + ((list as base.u64) * 8)),
+                                v: this.block_mvs[list][0])
+                        this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_SUB_MVS + ((list as base.u64) * 8) + 4),
+                                v: this.block_mvs[list][1])
+                        list += 1
+                    }
+                }
+                i = 0
+                while i < 6 {
+                    this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_WARP + ((i as base.u64) * 4)),
+                            v: this.local_warp_params[0][i])
+                    i += 1
+                }
+                if (x == 0) and (y == 0) and (o < args.wb.length()) {
+                    first_record = args.wb[o ..]
+                    cached = first_record.length() >= 72
+                }
+            }
+            x ~sat+= 1
+        }
+        y ~sat+= 1
+    }
+
+    // §7.13.3.19 SubMvs of warped blocks (plane 0, refList < 1 + isCompound).
+    if args.is_inter and (this.motion_mode >= LOCALWARP) {
+        list = 0
+        while list < 2 {
+            if list >= nlists {
+                break
+            }
+            i = 0
+            while i < 6 {
+                this.t_params[i] = this.local_warp_params[list & 1][i]
+                i += 1
+            }
+            i8 = 0
+            while i8 < 32 {
+                if (i8 * 2) >= bh4 {
+                    break
+                }
+                j8 = 0
+                while j8 < 32 {
+                    if (j8 * 2) >= bw4 {
+                        break
+                    }
+                    this.get_sub_block_warp_mv!(x: (this.mi_col * 4) + (j8 * 8), y: (this.mi_row * 4) + ((i8 & 31) * 8))
+                    y = 0
+                    while y < 2 {
+                        x = 0
+                        while x < 2 {
+                            this.set_sub_mv!(wb: args.wb,
+                                    row: (this.mi_row + ((i8 & 31) * 2) + (y & 1)) as base.i32,
+                                    col: (this.mi_col + ((j8 & 31) * 2) + x) as base.i32,
+                                    list: list, mv_row: this.t_mv[0], mv_col: this.t_mv[1])
+                            x += 1
+                        }
+                        y ~sat+= 1
+                    }
+                    j8 ~sat+= 1
+                }
+                i8 ~sat+= 1
+            }
+            list ~sat+= 1
+        }
+    }
+}

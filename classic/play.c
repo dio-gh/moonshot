@@ -46,6 +46,7 @@ struct bink_history {
 struct classic_index {
   LONG references;
   bool m4_has_b, m4_serial, m4_packed;
+  uint32_t m4_input_limit;
   struct video_file_stamp stamp;
   classic_extract_fn* extract;
   struct classic_track track;
@@ -867,7 +868,7 @@ static void follow_anchor(struct scan* s, const uint8_t* data, size_t size) {
   const struct classic_track* t = s->player.track;
   if (!s->group) {
     struct classic_config c = {t->width, t->height, t->extra, t->extra_len, 1, t->fourcc};
-    s->group = m4_group_open(s->player.decoder, &c, false);
+    s->group = m4_group_open(s->player.decoder, &c, M4_INPUT_LIMIT);
   }
   if (!s->group || !m4_group_follow(s->group, data, size)) serial_only(s);
 }
@@ -905,11 +906,11 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     if (!s->pending) return fail(p, "B picture without a future reference.");
     if (!s->wave_tried && p->display && s->anchor.visible && !s->saved && s->shown &&
         s->group_allowed && !t->decode_times && !u->packed && p->threads >= 8 &&
-        u->length <= 4 * 1024 * 1024 && !p->b_count) {
+        u->length <= M4_INPUT_LIMIT && !p->b_count) {
       // The reorder flag alone does not guarantee a single B picture.
       // Wait until one actually arrives and adopt the two live references.
       s->wave_tried = true;
-      p->wave = m4_wave_open(p->decoder, &s->anchor.frame);
+      p->wave = m4_wave_open(p->decoder, &s->anchor.frame, M4_INPUT_LIMIT);
       if (p->wave) {
         m4_group_close(s->group);
         s->group = NULL;
@@ -965,7 +966,7 @@ static bool process_unit(struct scan* s, const struct classic_sample* sample,
     s->last = pic.pts;
     return intra_play(p, data + u->offset, u->length, s->shown++, pic.pts, NULL);
   }
-  if (p->wave && u->length > 4 * 1024 * 1024 && !serial_only(s)) return false;
+  if (p->wave && u->length > M4_INPUT_LIMIT && !serial_only(s)) return false;
   if (!p->wave && s->group_allowed && u->b_picture) {
     if (p->b_count == M4_B_SLOTS && !finish_b(s, NULL, 0, NULL)) return false;
     if (s->group && s->shown &&
@@ -1051,6 +1052,11 @@ static bool process_packet(struct scan* s, const struct classic_sample* sample,
     const struct classic_unit* u = &packet.unit[i];
     if (u->offset < end || u->offset >= size || !u->length || u->length > size - u->offset)
       return fail(p, "Invalid video picture span.");
+    // Size each indexed lane for the largest eligible compressed unit.
+    // Larger spans always fall back to serial, even if the source changes.
+    if (s->index && p->track->codec == CLASSIC_MPEG4 &&
+        u->length > s->index->m4_input_limit && u->length <= M4_INPUT_LIMIT)
+      s->index->m4_input_limit = (uint32_t)u->length;
     end = u->offset + u->length;
     MS_TRACE(CLASSIC_UNIT, u->offset, u->length, u->key, u->b_picture);
     if (u->packed || (p->track->codec == CLASSIC_MPEG4 && i && u->b_picture)) s->packed = true;
@@ -1345,7 +1351,7 @@ static bool m4_read_ahead(struct player* p, FILE* file, const struct classic_ind
   size_t size = 0;
   while (r->end < idx->count) {
     const struct unit_position* u = &idx->units[r->end];
-    if (!m4_span(idx, u) || u->length > 4 * 1024 * 1024 ||
+    if (!m4_span(idx, u) || u->length > M4_INPUT_LIMIT ||
         (u->b_picture && count == M4_B_SLOTS)) break;
     if (!playing(p)) return false;
     if (!read_packet(p, file, u, packet)) {
@@ -1391,6 +1397,10 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
   struct vp9_play_frame anchor = {0};
   uint32_t saved = UINT32_MAX;
   uint32_t start = idx->points[next].restart;
+  const uint64_t requested = next;
+  bool prefetch = forward && p->threads >= 3 && idx->track.codec == CLASSIC_MPEG4 &&
+      (idx->extract == classic_iso_extract || idx->m4_packed) &&
+      idx->m4_has_b && !idx->m4_serial;
 #ifdef WUFFS_VIEWER_BINK
   if (idx->history && !restore_bink(idx->history, p->decoder, (uint32_t)next, &start))
     return fail(p, "Cannot restore the preceding Bink picture.");
@@ -1403,7 +1413,7 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
     // precede it in presentation order. They require the earlier GOP,
     // and are never references for the requested interval.
     bool visible = u->display != UINT32_MAX && u->display >= next;
-    if (p->wave && (!visible || !m4_span(idx, u) || u->length > 4 * 1024 * 1024) &&
+    if (p->wave && (!visible || !m4_span(idx, u) || u->length > M4_INPUT_LIMIT) &&
         !wave_end(p)) return false;
     if (p->forward && i >= r.end && (!visible || !m4_span(idx, u))) stop_forward(p);
     if (u->b_picture && !visible && !p->prefix) continue;
@@ -1431,6 +1441,19 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
       continue;
     }
     struct vp9_play_frame frame = {0};
+    // Let the caller accept its requested picture first, including on a
+    // nonzero seek. Finish any delayed serial anchor and skip open-GOP
+    // leading Bs before moving the live references to a parallel decoder.
+    // Only try once, and never during reverse, preview or single-frame work.
+    if (prefetch && next > requested && saved == UINT32_MAX && visible &&
+        !u->b_picture && i + 1 < idx->count && m4_span(idx, u) &&
+        u->length <= M4_INPUT_LIMIT) {
+      prefetch = false;
+      if (!idx->m4_packed && p->threads >= 8)
+        p->wave = m4_wave_open(p->decoder, NULL, idx->m4_input_limit);
+      if (!p->wave) p->forward = m4_group_open(p->decoder, NULL, idx->m4_input_limit);
+      MS_TRACE(CLASSIC_M4_START, i, next, p->wave != NULL, p->forward != NULL);
+    }
     if (p->forward && i >= r.end && u->b_picture) {
       if (m4_group_retain(p->forward, 0, packet->data + u->offset, u->length)) {
         if (!m4_read_ahead(p, file, idx, i, packet, &r)) return false;
@@ -1462,19 +1485,6 @@ static bool play_index(struct player* p, FILE* file, const struct classic_index*
       continue;
     }
     if (!show(p, frame, next, idx->points[next].pts)) return false;
-    // Never prefetch during the first display, a direct seek, reverse
-    // fill or a preview. Loops from the origin may use the same path
-    // as initial playback after the first callback accepts the frame.
-    if (forward && !i && !next && p->threads >= 3 &&
-        (idx->extract == classic_iso_extract || idx->m4_packed) &&
-        idx->track.codec == CLASSIC_MPEG4 && idx->m4_has_b && !idx->m4_serial &&
-        !u->b_picture && m4_span(idx, u)) {
-      const struct classic_track* t = p->track;
-      struct classic_config c = {t->width, t->height, t->extra, t->extra_len, 1, t->fourcc};
-      if (!idx->m4_packed && p->threads >= 8) p->wave = m4_wave_open(p->decoder, NULL);
-      if (!p->wave) p->forward = m4_group_open(p->decoder, &c, true);
-      if (p->forward && !m4_group_follow(p->forward, packet->data + u->offset, u->length)) stop_forward(p);
-    }
     if (++next == saved) {
       if (!show(p, anchor, next, idx->points[next].pts)) return false;
       ++next;

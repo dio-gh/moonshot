@@ -1,0 +1,919 @@
+// AV2 1.0 §7.13.3.3 predict refine mv (RefineMvs, offset_refinemv),
+// §7.13.3.4 / §7.13.3.5 get ref area, §7.13.3.6 search refine mv and the
+// §7.13.3.17 motion vector scaling they need.
+//
+// The search needs new reference predictions for every probe. This module
+// does not interpolate: the caller generates each prediction with the
+// existing block inter prediction routine (§7.13.3.13 make inter
+// predictions = §7.13.3.17 + §7.13.3.18 with BILINEAR, the isCompound = 0
+// rounding of §7.13.3.16 and useRefArea = 1) and feeds the two Preds arrays
+// back.
+
+// ---------------------------------------------------------------------------
+// §7.13.3.17 Motion vector scaling.
+
+// motion_vector_scaling? computes ( startX, startY, stepX, stepY ) for a
+// block at sample position (x, y) of the plane with the clamped motion
+// vector (mv_row, mv_col) = ( mv[ 0 ], mv[ 1 ] ):
+//  - plane: 0 for luma (subX = subY = 0), 1 or 2 for chroma.
+//  - prescaled: false for 1/8 sample vectors, true for 1/16 sample vectors.
+//  - ref_frame_width / ref_frame_height: RefFrameWidth[ refIdx ],
+//    RefFrameHeight[ refIdx ]; frame_width / frame_height: FrameWidth,
+//    FrameHeight (1 ..= 65536 each).
+// Results: start_x( ), start_y( ) (1/1024 sample), step_x( ), step_y( ).
+pri func refine_ctx.motion_vector_scaling!(plane: base.u32, x: base.u32, y: base.u32,
+        mv_row: base.i32, mv_col: base.i32, prescaled: base.bool,
+        ref_frame_width: base.u32, ref_frame_height: base.u32,
+        frame_width: base.u32, frame_height: base.u32) base.status {
+    var r : base.u32
+
+    if not this.configured {
+        this.ms_valid = false
+        return "#refine not configured"
+    }
+    r = this.do_scaling!(plane: args.plane, x: args.x, y: args.y,
+            mv_row: args.mv_row, mv_col: args.mv_col, prescaled: args.prescaled,
+            ref_frame_width: args.ref_frame_width, ref_frame_height: args.ref_frame_height,
+            frame_width: args.frame_width, frame_height: args.frame_height)
+    if r <> 0 {
+        return "#refine bad argument"
+    }
+    return ok
+}
+
+// Equal extents in §7.13.3.17 give a scale of exactly 16384.
+// The half-sample term cancels, leaving (16*pos + mvTerm) * 16384.
+// Round2Signed by 8 is then exact, including negative values. With
+// subsampling and prescaled motion the first rounding still applies.
+// The full i32 range fits the signed intermediates, even after doubling.
+pri func refine_ctx.unit_start(pos: base.u32[..= 65536], mv: base.i32,
+        sub: base.u32[..= 1], prescaled: base.bool) base.i64[-0x50_0000_0000 ..= 0x50_0000_0000] {
+    var delta : base.i64[-0x1_0000_0000 ..= 0x1_0000_0000]
+    delta = args.mv as base.i64
+    if args.prescaled {
+        if args.sub <> 0 {
+            if delta < 0 {
+                delta = 0 - ((1 - delta) / 2)
+            } else {
+                delta = (delta + 1) / 2
+            }
+        }
+    } else if args.sub == 0 {
+        delta *= 2
+    }
+    return ((args.pos as base.i64) * 1024) + (delta * 64) + 32
+}
+
+// do_scaling! implements motion_vector_scaling? and returns 0 on success or
+// 1 for an argument out of range (then ms_valid is false).
+pri func refine_ctx.do_scaling!(plane: base.u32, x: base.u32, y: base.u32,
+        mv_row: base.i32, mv_col: base.i32, prescaled: base.bool,
+        ref_frame_width: base.u32, ref_frame_height: base.u32,
+        frame_width: base.u32, frame_height: base.u32) base.u32 {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var rb : base.u64[..= 0xFFFF_FFFF]
+    var cb : base.u64[..= 0xFFFF_FFFF]
+    var px : base.u32[..= 0x1_0000]
+    var py : base.u32[..= 0x1_0000]
+    var rfw : base.u64[..= 0x1_0000]
+    var rfh : base.u64[..= 0x1_0000]
+    var fw : base.u64[..= 0x1_0000]
+    var fh : base.u64[..= 0x1_0000]
+    var x_scale : base.u64[..= 0x4000_8000]
+    var y_scale : base.u64[..= 0x4000_8000]
+
+    this.ms_valid = false
+    if args.plane > 2 {
+        return 1
+    }
+    if args.plane > 0 {
+        sx = this.sub_x
+        sy = this.sub_y
+    }
+    if args.x > 0x1_0000 {
+        return 1
+    }
+    if args.y > 0x1_0000 {
+        return 1
+    }
+    px = args.x
+    py = args.y
+    rb = this.bias_i32(v: args.mv_row)
+    cb = this.bias_i32(v: args.mv_col)
+    if rb < 0x7F00_0000 {
+        return 1
+    }
+    if rb > 0x8100_0000 {
+        return 1
+    }
+    if cb < 0x7F00_0000 {
+        return 1
+    }
+    if cb > 0x8100_0000 {
+        return 1
+    }
+    if args.ref_frame_width < 1 {
+        return 1
+    }
+    if args.ref_frame_width > 0x1_0000 {
+        return 1
+    }
+    if args.ref_frame_height < 1 {
+        return 1
+    }
+    if args.ref_frame_height > 0x1_0000 {
+        return 1
+    }
+    if args.frame_width < 1 {
+        return 1
+    }
+    if args.frame_width > 0x1_0000 {
+        return 1
+    }
+    if args.frame_height < 1 {
+        return 1
+    }
+    if args.frame_height > 0x1_0000 {
+        return 1
+    }
+    if (args.ref_frame_width == args.frame_width) and (args.ref_frame_height == args.frame_height) {
+        this.ms_start_x_b = ((0x4_0000_0000_0000 as base.i64) + this.unit_start(pos: px, mv: args.mv_col,
+                sub: sx, prescaled: args.prescaled)) as base.u64
+        this.ms_start_y_b = ((0x4_0000_0000_0000 as base.i64) + this.unit_start(pos: py, mv: args.mv_row,
+                sub: sy, prescaled: args.prescaled)) as base.u64
+        this.ms_step_x = 1024
+        this.ms_step_y = 1024
+        this.ms_valid = true
+        return 0
+    }
+    rfw = args.ref_frame_width as base.u64
+    rfh = args.ref_frame_height as base.u64
+    fw = args.frame_width as base.u64
+    fh = args.frame_height as base.u64
+
+    // xScale = ( ( RefFrameWidth << REF_SCALE_SHIFT ) + ( FrameWidth / 2 ) ) /
+    // FrameWidth, and likewise yScale (REF_SCALE_SHIFT = 14).
+    // (fw, fh >= 1 was tested above; the .max is an exact clamp.)
+    x_scale = ((rfw << 14) + (fw / 2)) / fw.max(no_less_than: 1)
+    y_scale = ((rfh << 14) + (fh / 2)) / fh.max(no_less_than: 1)
+    this.ms_start_x_b = this.scale_axis(pos: px, mvb: this.mv_clamp(b: cb), sub: sx, prescaled: args.prescaled, scale: x_scale)
+    this.ms_start_y_b = this.scale_axis(pos: py, mvb: this.mv_clamp(b: rb), sub: sy, prescaled: args.prescaled, scale: y_scale)
+    // stepX = Round2Signed( xScale, REF_SCALE_SHIFT - SCALE_SUBPEL_BITS ),
+    // xScale > 0.
+    this.ms_step_x = ((x_scale + 8) >> 4) as base.u32
+    this.ms_step_y = ((y_scale + 8) >> 4) as base.u32
+    this.ms_valid = true
+    return 0
+}
+
+// scale_axis returns startX (or startY) of §7.13.3.17 biased by 2^50:
+//   orig = (pos << SUBPEL_BITS) + mvTerm + halfSample, with mvTerm =
+//     Round2Signed( mv, sub ) when prescaled, else ( 2 * mv ) >> sub,
+//   base = orig * scale - ( halfSample << REF_SCALE_SHIFT ),
+//   start = Round2Signed( base, 14 + 4 - 10 ) + off, off = 32.
+// mvb is mv + 2^31.
+pri func refine_ctx.scale_axis(pos: base.u32[..= 0x1_0000], mvb: base.u32[0x7F00_0000 ..= 0x8100_0000],
+        sub: base.u32[..= 1], prescaled: base.bool, scale: base.u64[..= 0x4000_8000]) base.u64 {
+    var mag : base.u64[..= 0x100_0000]
+    var term_b : base.u64[..= 0x1_0000_0000]
+    var orig_b : base.u64[..= 0x1_0011_0008]
+    var om : base.u64[..= 0x1_0011_0008]
+    var o_neg : base.bool
+    var prod : base.u64[..= 0x200_0400_0000_0000]
+    var bm : base.u64[..= 0x200_0400_0002_0000]
+    var b_neg : base.bool
+    var rm : base.u64[..= 0x2_0004_0000_0200]
+
+    // mvTerm biased by 2^31.
+    if args.prescaled {
+        // Round2Signed( mv, sub ).
+        if args.mvb >= 0x8000_0000 {
+            mag = (args.mvb - 0x8000_0000) as base.u64
+            term_b = 0x8000_0000 + ((mag + (args.sub as base.u64)) >> args.sub)
+        } else {
+            mag = (0x8000_0000 - args.mvb) as base.u64
+            term_b = 0x8000_0000 - ((mag + (args.sub as base.u64)) >> args.sub)
+        }
+    } else {
+        // ( 2 * mv ) >> sub is 2 * mv when sub == 0 and mv when sub == 1
+        // (exact: 2 * mv is even).
+        if args.sub == 0 {
+            term_b = (2 * (args.mvb as base.u64)) - 0x8000_0000
+        } else {
+            term_b = args.mvb as base.u64
+        }
+    }
+    // orig biased by 2^31 (halfSample = 8).
+    orig_b = ((args.pos as base.u64) << 4) + term_b + 8
+    if orig_b >= 0x8000_0000 {
+        om = orig_b - 0x8000_0000
+        o_neg = false
+    } else {
+        om = 0x8000_0000 - orig_b
+        o_neg = true
+    }
+    // |orig| <= 2^20 + 2^25 + 8 < 2^27 for accepted inputs (exact clamp).
+    om = om.min(no_more_than: 0x800_0000)
+    prod = om * args.scale
+    // base = +-prod - 0x2_0000 (halfSample << REF_SCALE_SHIFT = 8 << 14).
+    if o_neg {
+        bm = prod + 0x2_0000
+        b_neg = true
+    } else if prod >= 0x2_0000 {
+        bm = prod - 0x2_0000
+        b_neg = false
+    } else {
+        bm = 0x2_0000 - prod
+        b_neg = true
+    }
+    // Round2Signed( base, 8 ).
+    rm = (bm + 128) >> 8
+    if b_neg {
+        return (0x4_0000_0000_0000 - rm) + 32
+    }
+    return 0x4_0000_0000_0000 + rm + 32
+}
+
+pri func refine_ctx.start_x() base.i64 {
+    var bias : base.i64
+    bias = 0x4_0000_0000_0000
+    return ((this.ms_start_x_b.min(no_more_than: 0x7FFF_FFFF_FFFF_FFFF) as base.i64) - bias)
+}
+
+pri func refine_ctx.start_y() base.i64 {
+    var bias : base.i64
+    bias = 0x4_0000_0000_0000
+    return ((this.ms_start_y_b.min(no_more_than: 0x7FFF_FFFF_FFFF_FFFF) as base.i64) - bias)
+}
+
+pri func refine_ctx.step_x() base.u32 {
+    return this.ms_step_x
+}
+
+pri func refine_ctx.step_y() base.u32 {
+    return this.ms_step_y
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.4 / §7.13.3.5 Get ref area.
+
+// ref_area_single? is the get ref area single process of §7.13.3.5 for
+// refList = list. The caller invokes it for list 0 and, when
+// is_inter_ref_frame( refFrames[ 1 ] ), for list 1 (§7.13.3.4).
+//  - plane, x, y, w, h: the region (sample units of the plane, w, h in
+//    1 ..= 256) and (mv_row, mv_col) = candMvs[ refList ] (1/8 sample).
+//  - ref_frame_width, ref_frame_height, frame_width, frame_height: as for
+//    motion_vector_scaling?.
+//  - ref_mi_cols, ref_mi_rows: RefMiCols[ refIdx ], RefMiRows[ refIdx ]
+//    (1 ..= 0x8000).
+// Results: ref_first_x( list ), ref_last_x( list ), ref_first_y( list ),
+// ref_last_y( list ) = RefFirstX[ list ] etc. These are the useRefArea
+// clipping bounds that the interpolation routine (§7.13.3.18) must apply.
+// It also leaves the §7.13.3.17 outputs in start_x( ) etc.
+pri func refine_ctx.ref_area_single!(list: base.u32, plane: base.u32, x: base.u32, y: base.u32,
+        w: base.u32, h: base.u32, mv_row: base.i32, mv_col: base.i32,
+        ref_frame_width: base.u32, ref_frame_height: base.u32,
+        frame_width: base.u32, frame_height: base.u32,
+        ref_mi_cols: base.u32, ref_mi_rows: base.u32) base.status {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var li : base.u32[..= 1]
+    var ww : base.u64[..= 256]
+    var hh : base.u64[..= 256]
+    var mic : base.u64[..= 0x8000]
+    var mir : base.u64[..= 0x8000]
+    var last_x : base.u64[..= 0x2_0000]
+    var last_y : base.u64[..= 0x2_0000]
+    var sxb : base.u64[..= 0x5_0000_0000_0000]
+    var syb : base.u64[..= 0x5_0000_0000_0000]
+    var stx : base.u64[..= 0xFFFF_FFFF]
+    var sty : base.u64[..= 0xFFFF_FFFF]
+    var v : base.u64[..= 0x200_0000_0000]
+    var r : base.u32
+
+    if args.list > 1 {
+        return "#refine bad argument"
+    }
+    li = args.list
+    this.ra_valid[li] = 0
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if args.w < 1 {
+        return "#refine bad argument"
+    }
+    if args.w > 256 {
+        return "#refine bad argument"
+    }
+    if args.h < 1 {
+        return "#refine bad argument"
+    }
+    if args.h > 256 {
+        return "#refine bad argument"
+    }
+    ww = args.w as base.u64
+    hh = args.h as base.u64
+    if args.ref_mi_cols < 1 {
+        return "#refine bad argument"
+    }
+    if args.ref_mi_cols > 0x8000 {
+        return "#refine bad argument"
+    }
+    if args.ref_mi_rows < 1 {
+        return "#refine bad argument"
+    }
+    if args.ref_mi_rows > 0x8000 {
+        return "#refine bad argument"
+    }
+    mic = args.ref_mi_cols as base.u64
+    mir = args.ref_mi_rows as base.u64
+    r = this.do_scaling!(plane: args.plane, x: args.x, y: args.y,
+            mv_row: args.mv_row, mv_col: args.mv_col, prescaled: false,
+            ref_frame_width: args.ref_frame_width, ref_frame_height: args.ref_frame_height,
+            frame_width: args.frame_width, frame_height: args.frame_height)
+    if r <> 0 {
+        return "#refine bad argument"
+    }
+    if args.plane > 0 {
+        sx = this.sub_x
+        sy = this.sub_y
+    }
+    // lastX = ( ( RefMiCols * MI_SIZE ) >> subX ) - 1 >= 1 (mic, mir >= 1
+    // was tested above; the .max is an exact clamp).
+    last_x = ((mic.max(no_less_than: 1) * 4) >> sx) - 1
+    last_y = ((mir.max(no_less_than: 1) * 4) >> sy) - 1
+
+    // startX biased by 2^50: |startX| < 2^48 for accepted inputs (exact
+    // clamp), so (start_b >> 10) is floor( startX / 1024 ) + 2^40. Below,
+    // the offsets are added to a bias of 2^40 + 4 instead of subtracted.
+    sxb = this.ms_start_x_b.max(no_less_than: 0x3_0000_0000_0000).min(no_more_than: 0x5_0000_0000_0000)
+    syb = this.ms_start_y_b.max(no_less_than: 0x3_0000_0000_0000).min(no_more_than: 0x5_0000_0000_0000)
+    stx = this.ms_step_x as base.u64
+    sty = this.ms_step_y as base.u64
+
+    // RefFirstX = Clip3( 0, lastX, (startX >> 10) - 1 or - 3 ), RefLastX =
+    // Clip3( 0, lastX, ((startX + stepX * (w - 1)) >> 10) + 2 or + 4 ), the
+    // small offsets being used when w == 4.
+    if ww == 4 {
+        v = (sxb >> 10) + 3
+    } else {
+        v = (sxb >> 10) + 1
+    }
+    this.ra_first_x[li] = this.clip_area(v: v, last: last_x)
+    v = (sxb + (stx * (ww.max(no_less_than: 1) - 1))) >> 10
+    if ww == 4 {
+        v += 6
+    } else {
+        v += 8
+    }
+    this.ra_last_x[li] = this.clip_area(v: v, last: last_x)
+
+    if hh == 4 {
+        v = (syb >> 10) + 3
+    } else {
+        v = (syb >> 10) + 1
+    }
+    this.ra_first_y[li] = this.clip_area(v: v, last: last_y)
+    v = (syb + (sty * (hh.max(no_less_than: 1) - 1))) >> 10
+    if hh == 4 {
+        v += 6
+    } else {
+        v += 8
+    }
+    this.ra_last_y[li] = this.clip_area(v: v, last: last_y)
+    this.ra_valid[li] = 1
+    return ok
+}
+
+// clip_area returns Clip3( 0, last, v - (2^40 + 4) ) for v biased by
+// 2^40 + 4.
+pri func refine_ctx.clip_area(v: base.u64, last: base.u64[..= 0x2_0000]) base.u32[..= 0x2_0000] {
+    var u : base.u64[..= 0x2_0000]
+
+    u = args.v.max(no_less_than: 0x100_0000_0004).min(no_more_than: 0x100_0000_0004 + args.last) - 0x100_0000_0004
+    return u as base.u32
+}
+
+// ref_area_valid( list ) is 1 once ref_area_single? succeeded for list.
+pri func refine_ctx.ref_area_valid(list: base.u32) base.u32[..= 1] {
+    if (args.list <= 1) and (this.ra_valid[args.list & 1] <> 0) {
+        return 1
+    }
+    return 0
+}
+
+pri func refine_ctx.ref_first_x(list: base.u32) base.u32 {
+    return this.ra_first_x[args.list & 1]
+}
+
+pri func refine_ctx.ref_last_x(list: base.u32) base.u32 {
+    return this.ra_last_x[args.list & 1]
+}
+
+pri func refine_ctx.ref_first_y(list: base.u32) base.u32 {
+    return this.ra_first_y[args.list & 1]
+}
+
+pri func refine_ctx.ref_last_y(list: base.u32) base.u32 {
+    return this.ra_last_y[args.list & 1]
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.6 Search refine mv.
+
+// search_begin? starts the search for the luma region (x, y, w, h) of the
+// predict refine mv process (§7.13.3.3, plane 0, useSearch == 1):
+//  - candMvs = { { mv0_row, mv0_col }, { mv1_row, mv1_col } } (1/8 sample),
+//  - w, h: region size before expansion (1 ..= 128),
+//  - tip_pred: tipPred; switchable_refinemv: is_switchable_refinemv( ).
+// The caller must already have run ref_area_single? for both lists with
+// these candMvs and the unexpanded region (useRefArea of §7.13.3.3).
+// If a candidate component is too close to the motion vector limits the
+// search ends immediately with (0, 0) (search_state( ) == 2).
+pri func refine_ctx.search_begin!(mv0_row: base.i32, mv0_col: base.i32,
+        mv1_row: base.i32, mv1_col: base.i32, w: base.u32, h: base.u32,
+        tip_pred: base.bool, switchable_refinemv: base.bool) base.status {
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+    var b2 : base.u64[..= 0xFFFF_FFFF]
+    var b3 : base.u64[..= 0xFFFF_FFFF]
+    var wx : base.u32[..= 132]
+    var hx : base.u32[..= 132]
+    var overflow : base.u32[..= 4]
+
+    this.s_state = 0
+    this.s_probes = 0
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if args.w < 1 {
+        return "#refine bad argument"
+    }
+    if args.w > 128 {
+        return "#refine bad argument"
+    }
+    if args.h < 1 {
+        return "#refine bad argument"
+    }
+    if args.h > 128 {
+        return "#refine bad argument"
+    }
+    wx = args.w + 4
+    hx = args.h + 4
+    b0 = this.bias_i32(v: args.mv0_row)
+    b1 = this.bias_i32(v: args.mv0_col)
+    b2 = this.bias_i32(v: args.mv1_row)
+    b3 = this.bias_i32(v: args.mv1_col)
+    if (not this.mv_ok(b: b0)) or (not this.mv_ok(b: b1)) or
+            (not this.mv_ok(b: b2)) or (not this.mv_ok(b: b3)) {
+        return "#refine bad argument"
+    }
+    // §7.13.3.6 overflow test for each candMvs[ i ][ comp ] = t:
+    // t - 4 * 8 < MV_LOW + 1 (-65535), that is t < -65503, or
+    // t + 2 * 8 > MV_UPP - 1 (65535), that is t > 65519.
+    overflow = this.near_limit(b: b0) + this.near_limit(b: b1) +
+            this.near_limit(b: b2) + this.near_limit(b: b3)
+    this.s_cand[0] = b0 as base.u32
+    this.s_cand[1] = b1 as base.u32
+    this.s_cand[2] = b2 as base.u32
+    this.s_cand[3] = b3 as base.u32
+    this.s_w = wx
+    this.s_h = hx
+    this.s_best_dy2 = 2
+    this.s_best_dx2 = 2
+    this.s_best_sad = 0
+    if overflow > 0 {
+        this.s_state = 2
+        return ok
+    }
+    this.s_allow_centre = args.tip_pred or (not args.switchable_refinemv)
+    // th = (w * h) << 1 of the expanded region.
+    this.s_th = ((wx as base.u64) * (hx as base.u64)) << 1
+    if this.s_allow_centre {
+        this.s_idx = 24
+    } else {
+        this.s_idx = 0
+    }
+    this.s_state = 1
+    return ok
+}
+
+// near_limit returns 1 when the biased component b = t + 2^31 has
+// t < -65503 or t > 65519 (see search_begin?).
+pri func refine_ctx.near_limit(b: base.u64) base.u32[..= 1] {
+    if args.b < 0x7FFF_0021 {
+        return 1
+    }
+    if args.b > 0x8000_FFEF {
+        return 1
+    }
+    return 0
+}
+
+// search_state returns 0 (idle), 1 (a prediction is needed: call
+// search_feed?) or 2 (done: read search_best_dx( ) / search_best_dy( )).
+pri func refine_ctx.search_state() base.u32[..= 2] {
+    return this.s_state
+}
+
+// search_region_w / search_region_h: the size of the predictions that
+// search_feed? expects, (w + 4) x (h + 4), taken at (x - 2, y - 2).
+pri func refine_ctx.search_region_w() base.u32 {
+    return this.s_w
+}
+
+pri func refine_ctx.search_region_h() base.u32 {
+    return this.s_h
+}
+
+// search_try_dx / search_try_dy: the integer offset of the current probe.
+pri func refine_ctx.search_try_dx() base.i32 {
+    var idx : base.u32[..= 24]
+
+    idx = this.s_idx
+    if this.s_state <> 1 {
+        return 0
+    }
+    if idx >= 24 {
+        return 0
+    }
+    return ((REFINE_NEIGHBOR_DX2[idx] as base.i64) - 2) as base.i32
+}
+
+pri func refine_ctx.search_try_dy() base.i32 {
+    var idx : base.u32[..= 24]
+
+    idx = this.s_idx
+    if this.s_state <> 1 {
+        return 0
+    }
+    if idx >= 24 {
+        return 0
+    }
+    return ((REFINE_NEIGHBOR_DY2[idx] as base.i64) - 2) as base.i32
+}
+
+// search_try_dx2 / search_try_dy2: the dx2 / dy2 (offset + 2, 0 ..= 4) that
+// search_try_mv( ) applies for the current probe, 2 when no probe is open.
+pri func refine_ctx.search_try_dx2() base.u32[..= 4] {
+    var idx : base.u32[..= 24]
+
+    idx = this.s_idx
+    if (this.s_state == 1) and (idx < 24) {
+        return this.nb_dx2(idx: idx)
+    }
+    return 2
+}
+
+pri func refine_ctx.search_try_dy2() base.u32[..= 4] {
+    var idx : base.u32[..= 24]
+
+    idx = this.s_idx
+    if (this.s_state == 1) and (idx < 24) {
+        return this.nb_dy2(idx: idx)
+    }
+    return 2
+}
+
+// search_wide_w / search_wide_h: (w + 8) x (h + 8), the region at
+// (x - 4, y - 4) holding every probe window of search_feed?.
+pri func refine_ctx.search_wide_w() base.u32[..= 136] {
+    return this.s_w + 4
+}
+
+pri func refine_ctx.search_wide_h() base.u32[..= 136] {
+    return this.s_h + 4
+}
+
+// search_try_mv( list, comp ) is offset_refinemv( candMvs, tryDx, tryDy )
+// [ list ][ comp ]: the motion vector the caller must predict with for the
+// current probe.
+pri func refine_ctx.search_try_mv(list: base.u32, comp: base.u32) base.i32 {
+    var idx : base.u32[..= 24]
+    var dy2 : base.u32[..= 4]
+    var dx2 : base.u32[..= 4]
+
+    idx = this.s_idx
+    dy2 = 2
+    dx2 = 2
+    if (this.s_state == 1) and (idx < 24) {
+        dy2 = this.nb_dy2(idx: idx)
+        dx2 = this.nb_dx2(idx: idx)
+    }
+    return this.unbias_i32(b: this.offset_comp(list: args.list, comp: args.comp, dy2: dy2, dx2: dx2))
+}
+
+// nb_dy2 / nb_dx2 return Refinemv_Neighbors[ idx ][ 0 ] + 2 and
+// Refinemv_Neighbors[ idx ][ 1 ] + 2 (table entries are 0 ..= 4).
+pri func refine_ctx.nb_dy2(idx: base.u32[..= 23]) base.u32[..= 4] {
+    var t : base.u32
+
+    t = REFINE_NEIGHBOR_DY2[args.idx] as base.u32
+    return t.min(no_more_than: 4)
+}
+
+pri func refine_ctx.nb_dx2(idx: base.u32[..= 23]) base.u32[..= 4] {
+    var t : base.u32
+
+    t = REFINE_NEIGHBOR_DX2[args.idx] as base.u32
+    return t.min(no_more_than: 4)
+}
+
+// search_best_dx / search_best_dy: the outputs bestDx, bestDy (valid when
+// search_state( ) == 2).
+pri func refine_ctx.search_best_dx() base.i32 {
+    return ((this.s_best_dx2 as base.i64) - 2) as base.i32
+}
+
+pri func refine_ctx.search_best_dy() base.i32 {
+    return ((this.s_best_dy2 as base.i64) - 2) as base.i32
+}
+
+// search_best_mv( list, comp ) is offsetMvs[ list ][ comp ] =
+// offset_refinemv( candMvs, bestDx, bestDy )[ list ][ comp ].
+pri func refine_ctx.search_best_mv(list: base.u32, comp: base.u32) base.i32 {
+    return this.unbias_i32(b: this.offset_comp(list: args.list, comp: args.comp,
+            dy2: this.s_best_dy2, dx2: this.s_best_dx2))
+}
+
+// search_probes: number of SADs consumed by the current search.
+pri func refine_ctx.search_probes() base.u32 {
+    return this.s_probes
+}
+
+// offset_comp returns offset_refinemv( candMvs, dx, dy )[ list ][ comp ] of
+// §7.13.3.3 (biased by 2^31) with dy2 = dy + 2, dx2 = dx + 2:
+//   list 0: row + dy * 8, col + dx * 8; list 1: row - dy * 8, col - dx * 8.
+pri func refine_ctx.offset_comp(list: base.u32, comp: base.u32, dy2: base.u32[..= 4], dx2: base.u32[..= 4]) base.u32 {
+    var c : base.u32
+    var d : base.u32[..= 4]
+
+    // s_cand entries passed mv_ok in search_begin? (exact clamp).
+    c = this.s_cand[((args.list & 1) * 2) + (args.comp & 1)]
+    if (args.comp & 1) == 0 {
+        d = args.dy2
+    } else {
+        d = args.dx2
+    }
+    if (args.list & 1) == 0 {
+        return (this.mv_clamp(b: c as base.u64) + (d * 8)) - 16
+    }
+    return (this.mv_clamp(b: c as base.u64) + 16) - (d * 8)
+}
+
+// search_feed? consumes the two predictions for the current probe:
+//  - pred0, pred1: Preds[ 0 ] and Preds[ 1 ] of make_inter_predictions
+//    for search_try_mv( ), (w + 4) x (h + 4) little-endian signed 32-bit
+//    samples with no fractional bits (isCompound = 0 rounding), row stride
+//    stride (in samples).
+// It computes sad_refinemv = get_sad( w + 4, h + 4, 1 ) >> (BitDepth - 8)
+// and advances the search. On error nothing changes.
+pri func refine_ctx.search_feed!(pred0: roslice base.u8, pred1: roslice base.u8, stride: base.u32) base.status {
+    var sw : base.u32[..= 132]
+    var sh : base.u32[..= 132]
+    var sad : base.u64
+    var idx : base.u32[..= 24]
+
+    if this.s_state <> 1 {
+        return "#refine bad state"
+    }
+    sw = this.s_w
+    sh = this.s_h
+    if not this.buf_ok(n: args.pred0.length(), stride: args.stride, w: sw, h: sh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    if not this.buf_ok(n: args.pred1.length(), stride: args.stride, w: sw, h: sh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    sad = this.get_sad!(p0: args.pred0, p1: args.pred1, stride: args.stride.min(no_more_than: 0x100_0000),
+            w: sw, h: sh, ds: 1)
+    sad = sad >> this.bd8
+    if this.s_probes < 25 {
+        this.s_probes += 1
+    }
+    idx = this.s_idx
+    if idx >= 24 {
+        // Centre (allowCentre): bestSad = sad - (sad >> 3); stop when below
+        // th. sad >= (sad >> 3) so the subtraction is exact.
+        this.s_best_sad = sad ~mod- (sad >> 3)
+        if this.s_best_sad < this.s_th {
+            this.s_best_dy2 = 2
+            this.s_best_dx2 = 2
+            this.s_state = 2
+            return ok
+        }
+        this.s_idx = 0
+        return ok
+    }
+    if ((idx == 0) and (not this.s_allow_centre)) or (sad < this.s_best_sad) {
+        this.s_best_dy2 = this.nb_dy2(idx: idx)
+        this.s_best_dx2 = this.nb_dx2(idx: idx)
+        this.s_best_sad = sad
+    }
+    if idx >= 23 {
+        this.s_state = 2
+    } else {
+        this.s_idx = idx + 1
+    }
+    return ok
+}
+
+// get_sad! is get_sad( w, h, ds ) of §7.13.3.6:
+//   sum over i = 0, 1 + ds, .. < h and j < w of
+//   Abs( Clip1( Preds[ 0 ][ i ][ j ] ) - Clip1( Preds[ 1 ][ i ][ j ] ) ).
+pri func refine_ctx.get_sad_scalar(p0: roslice base.u8, p1: roslice base.u8, stride: base.u32[..= 0x100_0000],
+        w: base.u32[..= 256], h: base.u32[..= 256], ds: base.u32[..= 1]) base.u64 {
+    var i : base.u32[..= 0x200]
+    var ii : base.u32[..= 255]
+    var j : base.u32[..= 256]
+    var jj : base.u32[..= 255]
+    var row : base.u64[..= 0x1_0000_0000]
+    var a : base.u32[..= 4095]
+    var b : base.u32[..= 4095]
+    var sad : base.u64
+
+    i = 0
+    while i < 256 {
+        if i >= args.h {
+            break
+        }
+        ii = i
+        i += 1 + args.ds
+        row = (ii as base.u64) * (args.stride as base.u64)
+        j = 0
+        while j < 256 {
+            if j >= args.w {
+                break
+            }
+            jj = j
+            j += 1
+            a = this.rd_clip1(s: args.p0, k: row + (jj as base.u64))
+            b = this.rd_clip1(s: args.p1, k: row + (jj as base.u64))
+            if a >= b {
+                sad ~mod+= (a - b) as base.u64
+            } else if b > a {
+                sad ~mod+= (b - a) as base.u64
+            }
+        }
+    }
+    return sad
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.2 / §7.13.3.3 RefineMvs.
+
+// set_refine_mvs? stores offsetMvs = offset_refinemv( candMvs, dx, dy ) in
+// RefineMvs[ i2 >> 2 ][ j2 >> 2 ] for i2 = i, i + 4, .. < i + h and j2 = j,
+// j + 4, .. < j + w (block relative luma samples; i + h <= 256, j + w <=
+// 256). dx, dy in [-2, 2]. Use dx = dy = 0 for the TIP path of §7.13.3.2
+// without refinement (RefineMvs = candMvs) and for useSearch == 0.
+pri func refine_ctx.set_refine_mvs!(i: base.u32, j: base.u32, w: base.u32, h: base.u32,
+        mv0_row: base.i32, mv0_col: base.i32, mv1_row: base.i32, mv1_col: base.i32,
+        dx: base.i32, dy: base.i32) base.status {
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+    var b2 : base.u64[..= 0xFFFF_FFFF]
+    var b3 : base.u64[..= 0xFFFF_FFFF]
+    var dxb : base.u64[..= 0xFFFF_FFFF]
+    var dyb : base.u64[..= 0xFFFF_FFFF]
+    var dx2 : base.u32[..= 4]
+    var dy2 : base.u32[..= 4]
+    var i0 : base.u32[..= 255]
+    var j0 : base.u32[..= 255]
+    var ei : base.u32[..= 256]
+    var ej : base.u32[..= 256]
+
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if (args.i > 255) or (args.j > 255) or (args.w < 1) or (args.h < 1) or
+            (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    if ((args.i + args.h) > 256) or ((args.j + args.w) > 256) {
+        return "#refine bad argument"
+    }
+    i0 = args.i.min(no_more_than: 255)
+    j0 = args.j.min(no_more_than: 255)
+    ei = this.region_end(start: args.i, size: args.h)
+    ej = this.region_end(start: args.j, size: args.w)
+    dxb = this.bias_i32(v: args.dx)
+    dyb = this.bias_i32(v: args.dy)
+    if (dxb < 0x7FFF_FFFE) or (dxb > 0x8000_0002) or (dyb < 0x7FFF_FFFE) or (dyb > 0x8000_0002) {
+        return "#refine bad argument"
+    }
+    // dx + 2 and dy + 2 (exact clamps after the range test above).
+    dx2 = ((dxb.max(no_less_than: 0x7FFF_FFFE).min(no_more_than: 0x8000_0002) - 0x7FFF_FFFE) as base.u32)
+    dy2 = ((dyb.max(no_less_than: 0x7FFF_FFFE).min(no_more_than: 0x8000_0002) - 0x7FFF_FFFE) as base.u32)
+    b0 = this.bias_i32(v: args.mv0_row)
+    b1 = this.bias_i32(v: args.mv0_col)
+    b2 = this.bias_i32(v: args.mv1_row)
+    b3 = this.bias_i32(v: args.mv1_col)
+    if (not this.mv_ok(b: b0)) or (not this.mv_ok(b: b1)) or
+            (not this.mv_ok(b: b2)) or (not this.mv_ok(b: b3)) {
+        return "#refine bad argument"
+    }
+    this.store_grid!(which: 0, i0: i0, j0: j0, ei: ei, ej: ej,
+            v0: (this.mv_clamp(b: b0) + (dy2 * 8)) - 16,
+            v1: (this.mv_clamp(b: b1) + (dx2 * 8)) - 16,
+            v2: (this.mv_clamp(b: b2) + 16) - (dy2 * 8),
+            v3: (this.mv_clamp(b: b3) + 16) - (dx2 * 8))
+    return ok
+}
+
+// region_end returns Min( start + size, 256 ) (exact for validated regions
+// with start + size <= 256).
+pri func refine_ctx.region_end(start: base.u32, size: base.u32) base.u32[..= 256] {
+    var s : base.u32[..= 256]
+    var z : base.u32[..= 256]
+    var e : base.u32[..= 512]
+
+    s = args.start.min(no_more_than: 256)
+    z = args.size.min(no_more_than: 256)
+    e = s + z
+    return e.min(no_more_than: 256)
+}
+
+// mv_clamp returns a biased motion vector component that passed mv_ok as a
+// refined u32 (exact clamp).
+pri func refine_ctx.mv_clamp(b: base.u64) base.u32[0x7F00_0000 ..= 0x8100_0000] {
+    return (args.b.max(no_less_than: 0x7F00_0000).min(no_more_than: 0x8100_0000)) as base.u32
+}
+
+// refine_mvs_from_search? stores the search result: set_refine_mvs? with
+// the search's candMvs and (bestDx, bestDy). Requires search_state( ) == 2.
+pri func refine_ctx.refine_mvs_from_search!(i: base.u32, j: base.u32, w: base.u32, h: base.u32) base.status {
+    var i0 : base.u32[..= 255]
+    var j0 : base.u32[..= 255]
+    var ei : base.u32[..= 256]
+    var ej : base.u32[..= 256]
+
+    if this.s_state <> 2 {
+        return "#refine bad state"
+    }
+    if (args.i > 255) or (args.j > 255) or (args.w < 1) or (args.h < 1) or
+            (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    if ((args.i + args.h) > 256) or ((args.j + args.w) > 256) {
+        return "#refine bad argument"
+    }
+    i0 = args.i.min(no_more_than: 255)
+    j0 = args.j.min(no_more_than: 255)
+    ei = this.region_end(start: args.i, size: args.h)
+    ej = this.region_end(start: args.j, size: args.w)
+    this.store_grid!(which: 0, i0: i0, j0: j0, ei: ei, ej: ej,
+            v0: this.offset_comp(list: 0, comp: 0, dy2: this.s_best_dy2, dx2: this.s_best_dx2),
+            v1: this.offset_comp(list: 0, comp: 1, dy2: this.s_best_dy2, dx2: this.s_best_dx2),
+            v2: this.offset_comp(list: 1, comp: 0, dy2: this.s_best_dy2, dx2: this.s_best_dx2),
+            v3: this.offset_comp(list: 1, comp: 1, dy2: this.s_best_dy2, dx2: this.s_best_dx2))
+    return ok
+}
+
+// store_grid! writes the biased vectors v0 .. v3 ([ list * 2 + comp ]) to
+// RefineMvs (which == 0) or OpflMvs (which == 1) for the 4x4 positions
+// i2 = i0, i0 + 4, .. < ei and j2 = j0, j0 + 4, .. < ej, and (for OpflMvs)
+// clears MvDeltas there.
+pri func refine_ctx.store_grid!(which: base.u32[..= 1], i0: base.u32[..= 255], j0: base.u32[..= 255],
+        ei: base.u32[..= 256], ej: base.u32[..= 256],
+        v0: base.u32, v1: base.u32, v2: base.u32, v3: base.u32) {
+    var i2 : base.u32[..= 0x200]
+    var ii : base.u32[..= 255]
+    var j2 : base.u32[..= 0x200]
+    var jj : base.u32[..= 255]
+    var k : base.u32[..= 16380]
+
+    i2 = args.i0
+    while i2 < 256 {
+        if i2 >= args.ei {
+            break
+        }
+        ii = i2
+        i2 += 4
+        j2 = args.j0
+        while j2 < 256 {
+            if j2 >= args.ej {
+                break
+            }
+            jj = j2
+            j2 += 4
+            k = (((ii >> 2) * 64) + (jj >> 2)) * 4
+            if args.which == 0 {
+                this.refine_mvs[k] = args.v0
+                this.refine_mvs[k + 1] = args.v1
+                this.refine_mvs[k + 2] = args.v2
+                this.refine_mvs[k + 3] = args.v3
+            } else {
+                this.opfl_mvs[k] = args.v0
+                this.opfl_mvs[k + 1] = args.v1
+                this.opfl_mvs[k + 2] = args.v2
+                this.opfl_mvs[k + 3] = args.v3
+                this.mv_deltas[k] = 16
+                this.mv_deltas[k + 1] = 16
+                this.mv_deltas[k + 2] = 16
+                this.mv_deltas[k + 3] = 16
+            }
+        }
+    }
+}

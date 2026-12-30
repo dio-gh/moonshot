@@ -1,0 +1,613 @@
+// Owner: TC. §5.20.7.23 residual( ), §5.20.7.24 transform_block( ) and its
+// store_tx_info( ) helper.
+//
+// The prediction / dequantization / reconstruction steps of
+// transform_block are external modules, reached through the e90 hook
+// wrappers. In parse-only mode (this.coeff.parse_only) those hooks, and the
+// conformance-only update_ibc_buffers( ) of §5.20.7.23, are skipped; all
+// syntax, contexts and the per-MI transform info are still processed.
+//
+// Arguments: src = the tile data given to this.sym.init!, store = the
+// caller-owned frame store (z20), work = TP's mode-info workbuf (e10).
+
+// residual( ) of §5.20.7.23 for the current block (after set_block!,
+// read_block_tx_size! and compute_prediction( )).
+pri func decoder.residual!(src: roslice base.u8, store: slice base.u8, work: slice base.u8) base.status {
+    var mi_size : base.u32[..= 28]
+    var wc : base.u32[..= 4]
+    var hc : base.u32[..= 4]
+    var mi_size_chunk : base.u32[..= 28]
+    var dcw : base.bool
+    var dch : base.bool
+    var dcw1 : base.u32[..= 1]
+    var dch1 : base.u32[..= 1]
+    var scy : base.u32[..= 5]
+    var scx : base.u32[..= 5]
+    var cy : base.u32[..= 4]
+    var cx : base.u32[..= 4]
+    var cy_end : base.u32[..= 4]
+    var cx_end : base.u32[..= 4]
+    var t : base.u32
+    var mrc : base.u32
+    var mcc : base.u32
+    var is_cfl : base.bool
+    var at_start : base.bool
+    var at_end : base.bool
+    var dcp : base.bool
+    var dcr : base.bool
+    var dcra : base.bool
+    var plane : base.u32
+    var plane_end : base.u32
+    var p : base.u32[..= 2]
+    var psz : base.u32[..= 29]
+    var n4w : base.u32
+    var n4h : base.u32
+    var do_recon : base.bool
+    var do_pred : base.bool
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var base_x : base.u32
+    var base_y : base.u32
+    var tx_sz : base.u32[..= 24]
+    var step_x : base.u32[..= 16]
+    var step_y : base.u32[..= 16]
+    var allow_corners : base.bool
+    var x4 : base.u32
+    var y4 : base.u32
+    var row : base.u32
+    var col : base.u32
+    var bi : base.u32[..= 4095]
+    var off_x : base.u32
+    var off_y : base.u32
+    var status : base.status
+
+    if not this.coeff.block_ready {
+        return "#bad AV2 call sequence"
+    }
+    mi_size = this.coeff.mi_size
+    // widthChunks = Max( 1, Block_Width[ MiSize ] >> 6 ), heightChunks likewise.
+    wc = NUM_4X4_BLOCKS_WIDE[mi_size] >> 4
+    wc = wc.max(no_less_than: 1)
+    hc = NUM_4X4_BLOCKS_HIGH[mi_size] >> 4
+    hc = hc.max(no_less_than: 1)
+    mi_size_chunk = mi_size
+    if (wc > 1) or (hc > 1) {
+        mi_size_chunk = BLOCK_64X64
+    }
+    dcw = (this.coeff.subsampling_x <> 0) and (wc > 1) and (not this.coeff.lossless)
+    dch = (this.coeff.subsampling_y <> 0) and (hc > 1) and (not this.coeff.lossless)
+    dcw1 = 0
+    if dcw {
+        dcw1 = 1
+    }
+    dch1 = 0
+    if dch {
+        dch1 = 1
+    }
+    is_cfl = (not this.coeff.is_inter) and (this.coeff.uv_mode == UV_CFL_PRED)
+
+    // Loop counters advance with "if v >= limit { break }" guards just
+    // before each increment: the next value would fail the loop test
+    // anyway (cy_end, cx_end, hc, wc <= 4; plane_end <= 3).
+    scy = 0
+    while scy < 4 {
+        if scy >= hc {
+            break
+        }
+        scx = 0
+        while scx < 4 {
+            if scx >= wc {
+                break
+            }
+            t = (scy as base.u32) + 2
+            cy_end = t.min(no_more_than: hc)
+            cy = scy.min(no_more_than: 4)
+            while cy < 4 {
+                if cy >= cy_end {
+                    break
+                }
+                t = (scx as base.u32) + 2
+                cx_end = t.min(no_more_than: wc)
+                cx = scx.min(no_more_than: 4)
+                while cx < 4 {
+                    if cx >= cx_end {
+                        break
+                    }
+                    mrc = this.coeff.mi_row + (cy << 4)
+                    mcc = this.coeff.mi_col + (cx << 4)
+                    if not this.coeff.parse_only {
+                        status = this.update_ibc_buffers!(mi_row: mrc, mi_col: mcc)
+                        if not status.is_ok() {
+                            return status
+                        }
+                    }
+                    at_start = ((not dcw) or ((cx & 1) == 0)) and ((not dch) or ((cy & 1) == 0))
+                    at_end = ((not dcw) or ((cx & 1) == 1)) and ((not dch) or ((cy & 1) == 1))
+                    if this.coeff.has_chroma and is_cfl and (dcw or dch) {
+                        dcp = at_start
+                        dcr = false
+                        dcra = at_end
+                    } else {
+                        dcp = this.coeff.has_chroma and at_start
+                        dcr = dcp
+                        dcra = false
+                    }
+                    plane_end = 1
+                    if dcp {
+                        plane_end = 3
+                    }
+                    plane = this.coeff.plane_start
+                    while plane < 3 {
+                        if plane >= plane_end {
+                            break
+                        }
+                        p = plane
+                        if (p > 0) and (this.coeff.chroma_mi_size <> mi_size) {
+                            psz = this.coeff.get_plane_residual_size(subsize: this.coeff.chroma_mi_size, plane: p)
+                        } else {
+                            psz = this.coeff.get_plane_residual_size(subsize: mi_size_chunk, plane: p)
+                        }
+                        n4w = NUM_4X4_BLOCKS_WIDE[psz]
+                        n4h = NUM_4X4_BLOCKS_HIGH[psz]
+                        do_recon = (p == 0) or dcr
+                        do_pred = do_recon
+                        sub_x = 0
+                        sub_y = 0
+                        if p > 0 {
+                            if dcw {
+                                n4w = NUM_4X4_BLOCKS_WIDE[psz] << 1
+                            }
+                            if dch {
+                                n4h = NUM_4X4_BLOCKS_HIGH[psz] << 1
+                            }
+                            sub_x = this.coeff.subsampling_x
+                            sub_y = this.coeff.subsampling_y
+                        }
+                        if (mrc < this.coeff.mi_rows) and (mcc < this.coeff.mi_cols) {
+                            if p > 0 {
+                                base_x = (this.coeff.chroma_mi_col >> sub_x) * MI_SIZE
+                                base_y = (this.coeff.chroma_mi_row >> sub_y) * MI_SIZE
+                            } else {
+                                base_x = this.coeff.mi_col * MI_SIZE
+                                base_y = this.coeff.mi_row * MI_SIZE
+                            }
+                            tx_sz = TX_4X4
+                            if not this.coeff.lossless {
+                                tx_sz = this.coeff.get_tx_size(plane: p, tx_sz: TX_4X4)
+                            }
+                            step_x = TX_WIDTH[tx_sz] >> 2
+                            step_y = TX_HEIGHT[tx_sz] >> 2
+                            allow_corners = true
+                            off_x = (cx << 4) >> sub_x
+                            off_y = (cy << 4) >> sub_y
+                            row = mrc
+                            col = mcc
+                            bi = this.coeff.blk_index(row: mrc, col: mcc)
+                            if (p == 0) and ((this.coeff.luma_tx_flags[bi] & 2) <> 0) {
+                                // LumaTxScanOrder: column-major transform block order.
+                                x4 = 0
+                                while x4 < n4w {
+                                    col = mcc ~sat+ x4
+                                    y4 = 0
+                                    while y4 < n4h {
+                                        row = mrc ~sat+ y4
+                                        if (row >= this.coeff.mi_rows) or (col >= this.coeff.mi_cols) {
+                                            break
+                                        }
+                                        bi = this.coeff.blk_index(row: row, col: col)
+                                        t = this.coeff.luma_tx_sizes[bi] as base.u32
+                                        tx_sz = t.min(no_more_than: 24)
+                                        allow_corners = (this.coeff.luma_tx_flags[bi] & 1) == 0
+                                        step_x = TX_WIDTH[tx_sz] >> 2
+                                        step_y = TX_HEIGHT[tx_sz] >> 2
+                                        status = this.transform_block!(src: args.src, store: args.store, work: args.work,
+                                                plane: 0, base_x: base_x, base_y: base_y, tx_sz: tx_sz,
+                                                x: x4 ~mod+ off_x, y: y4 ~mod+ off_y, allow_corners: allow_corners,
+                                                do_parse: true, do_pred: true, do_recon: true, eob: 0)
+                                        if not status.is_ok() {
+                                            return status
+                                        }
+                                        y4 ~sat+= step_y.max(no_less_than: 1)
+                                    }
+                                    if col >= this.coeff.mi_cols {
+                                        break
+                                    }
+                                    x4 ~sat+= step_x.max(no_less_than: 1)
+                                }
+                            } else {
+                                y4 = 0
+                                while y4 < n4h {
+                                    x4 = 0
+                                    while x4 < n4w {
+                                        if p == 0 {
+                                            row = mrc ~sat+ y4
+                                            col = mcc ~sat+ x4
+                                            if (row >= this.coeff.mi_rows) or (col >= this.coeff.mi_cols) {
+                                                break
+                                            }
+                                            bi = this.coeff.blk_index(row: row, col: col)
+                                            t = this.coeff.luma_tx_sizes[bi] as base.u32
+                                            tx_sz = t.min(no_more_than: 24)
+                                            allow_corners = (this.coeff.luma_tx_flags[bi] & 1) == 0
+                                            step_x = TX_WIDTH[tx_sz] >> 2
+                                            step_y = TX_HEIGHT[tx_sz] >> 2
+                                        }
+                                        status = this.transform_block!(src: args.src, store: args.store, work: args.work,
+                                                plane: p, base_x: base_x, base_y: base_y, tx_sz: tx_sz,
+                                                x: x4 ~mod+ off_x, y: y4 ~mod+ off_y, allow_corners: allow_corners,
+                                                do_parse: true, do_pred: do_pred, do_recon: do_recon, eob: 0)
+                                        if not status.is_ok() {
+                                            return status
+                                        }
+                                        this.coeff.eobs[p] = this.coeff.tb_eob
+                                        x4 ~sat+= step_x.max(no_less_than: 1)
+                                    }
+                                    if (p == 0) and (row >= this.coeff.mi_rows) {
+                                        break
+                                    }
+                                    y4 ~sat+= step_y.max(no_less_than: 1)
+                                }
+                            }
+                        }
+                        if plane >= 2 {
+                            break
+                        }
+                        plane += 1
+                    }
+                    if dcra {
+                        // Deferred chroma reconstruction (CfL with doubled
+                        // chroma chunks): doParse = 0, eob = eobs[ plane ].
+                        mrc = this.coeff.mi_row + ((cy ~sat- dch1) << 4)
+                        mcc = this.coeff.mi_col + ((cx ~sat- dcw1) << 4)
+                        if (mrc < this.coeff.mi_rows) and (mcc < this.coeff.mi_cols) {
+                            sub_x = this.coeff.subsampling_x
+                            sub_y = this.coeff.subsampling_y
+                            base_x = (this.coeff.chroma_mi_col >> sub_x) * MI_SIZE
+                            base_y = (this.coeff.chroma_mi_row >> sub_y) * MI_SIZE
+                            p = 1
+                            while true {
+                                tx_sz = this.coeff.get_tx_size(plane: p, tx_sz: TX_4X4)
+                                status = this.transform_block!(src: args.src, store: args.store, work: args.work,
+                                        plane: p, base_x: base_x, base_y: base_y, tx_sz: tx_sz,
+                                        x: (((cx ~mod- dcw1) & 3) << 4) >> sub_x,
+                                        y: (((cy ~mod- dch1) & 3) << 4) >> sub_y,
+                                        allow_corners: true,
+                                        do_parse: false, do_pred: true, do_recon: true, eob: this.coeff.eobs[p])
+                                if not status.is_ok() {
+                                    return status
+                                }
+                                if p >= 2 {
+                                    break
+                                }
+                                p = 2
+                            }
+                        }
+                    }
+                    if cx >= 3 {
+                        break
+                    }
+                    cx += 1
+                }
+                if cy >= 3 {
+                    break
+                }
+                cy += 1
+            }
+            if scx >= 3 {
+                break
+            }
+            scx += 2
+        }
+        if scy >= 3 {
+            break
+        }
+        scy += 2
+    }
+    return ok
+}
+
+// transform_block( plane, baseX, baseY, txSz, x, y, allowCorners, doParse,
+// doPred, doRecon, eob ) of §5.20.7.24. The return value is
+// this.coeff.tb_eob.
+pri func decoder.transform_block!(src: roslice base.u8, store: slice base.u8, work: slice base.u8,
+        plane: base.u32[..= 2], base_x: base.u32, base_y: base.u32, tx_sz: base.u32[..= 24],
+        x: base.u32, y: base.u32, allow_corners: base.bool,
+        do_parse: base.bool, do_pred: base.bool, do_recon: base.bool,
+        eob: base.u32[..= 1024]) base.status {
+    var start_x : base.u32
+    var start_y : base.u32
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var max_x : base.u32
+    var max_y : base.u32
+    var row : base.u32
+    var col : base.u32
+    var e : base.u32[..= 1024]
+    var p : base.u32[..= 2]
+    var hooks : base.bool
+    var direct : base.bool
+    var status : base.status
+
+    this.coeff.tb_eob = 0
+    start_x = args.base_x ~mod+ (args.x ~mod<< 2)
+    start_y = args.base_y ~mod+ (args.y ~mod<< 2)
+    sub_x = 0
+    sub_y = 0
+    if args.plane > 0 {
+        sub_x = this.coeff.subsampling_x
+        sub_y = this.coeff.subsampling_y
+    }
+    max_x = (this.coeff.mi_cols * MI_SIZE) >> sub_x
+    max_y = (this.coeff.mi_rows * MI_SIZE) >> sub_y
+    if (start_x >= max_x) or (start_y >= max_y) {
+        return ok
+    }
+    row = (start_y ~mod<< sub_y) >> MI_SIZE_LOG2
+    col = (start_x ~mod<< sub_x) >> MI_SIZE_LOG2
+    hooks = not this.coeff.parse_only
+    e = args.eob
+
+    if (args.plane == 0) or (not this.coeff.is_cctx_allowed()) {
+        if args.do_pred and hooks and (not this.coeff.is_inter) {
+            status = this.make_intra_prediction!(store: args.store, work: args.work, plane: args.plane,
+                    start_x: start_x, start_y: start_y, tx_sz: args.tx_sz, x: args.x, y: args.y,
+                    allow_corners: args.allow_corners)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if not this.coeff.skip_flag {
+            if args.do_parse {
+                status = this.coeffs!(src: args.src, plane: args.plane, start_x: start_x, start_y: start_y,
+                        tx_sz: args.tx_sz)
+                if not status.is_ok() {
+                    return status
+                }
+                e = this.coeff.eob
+            }
+            // BD1: with doParse and doRecon both set, dequant! is followed
+            // directly by reconstruct!. The skipped pair is save_dequant!
+            // (eob > 0: copies dqbuf to saved[ plane ], sets dq_mirror) and
+            // get_dequant!( CCTX_NONE ) (dq_mirror then matches, so it only
+            // sets dq_mirror again). Neither writes dqbuf and both always
+            // return ok, so reconstruct! sees the same dqbuf, the same errors
+            // come in the same order and the frame store is written the same.
+            // The saved[ plane ] and dq_mirror they would leave are never
+            // used: dq_mirror is only compared by save_dequant! and
+            // get_dequant!, every save_dequant! follows a dequant! or
+            // reset_coeffs! (which clear it), and the get_dequant! calls that
+            // remain (the deferred CfL chroma calls with doParse == 0 and the
+            // cctx branch) read saved[ 1 or 2 ] for the same txSz only after
+            // this block's own parse call saved that plane, with only luma
+            // calls in between. saved[ 0 ] is never read (plane 0 always has
+            // doParse == doRecon == 1). Kill switch: direct = false.
+            direct = args.do_parse and args.do_recon
+            if direct and (e > 0) and hooks {
+                status = this.dequant!(plane: args.plane, tx_sz: args.tx_sz)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.reconstruct!(store: args.store, plane: args.plane,
+                        x: start_x, y: start_y, tx_sz: args.tx_sz)
+                if not status.is_ok() {
+                    return status
+                }
+            } else {
+                if args.do_parse and (e > 0) and hooks {
+                    status = this.dequant!(plane: args.plane, tx_sz: args.tx_sz)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    status = this.save_dequant!(plane: args.plane, tx_sz: args.tx_sz, eob: e)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                if args.do_recon and (e > 0) and hooks {
+                    status = this.get_dequant!(plane: args.plane, tx_sz: args.tx_sz, cctx_type: CCTX_NONE)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    status = this.reconstruct!(store: args.store, plane: args.plane,
+                            x: start_x, y: start_y, tx_sz: args.tx_sz)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+            }
+        }
+        this.tc_store_tx_info!(work: args.work, plane: args.plane, row: row, col: col, tx_sz: args.tx_sz,
+                eob: e, do_parse: args.do_parse, do_pred: args.do_pred)
+        this.coeff.tb_eob = e
+        return ok
+    } else if args.plane == 1 {
+        return ok
+    }
+
+    // Cross component transform: plane 2 handles both chroma planes.
+    if args.do_parse and (not this.coeff.skip_flag) {
+        p = 1
+        while true {
+            status = this.coeffs!(src: args.src, plane: p, start_x: start_x, start_y: start_y, tx_sz: args.tx_sz)
+            if not status.is_ok() {
+                return status
+            }
+            e = this.coeff.eob
+            this.coeff.cctx_eobs[p] = e
+            if hooks {
+                if e > 0 {
+                    status = this.dequant!(plane: p, tx_sz: args.tx_sz)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+                status = this.save_dequant!(plane: p, tx_sz: args.tx_sz, eob: e)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            if p >= 2 {
+                break
+            }
+            p = 2
+        }
+    }
+    p = 1
+    while true {
+        if args.do_pred and hooks and (not this.coeff.is_inter) {
+            status = this.make_intra_prediction!(store: args.store, work: args.work, plane: p,
+                    start_x: start_x, start_y: start_y, tx_sz: args.tx_sz, x: args.x, y: args.y,
+                    allow_corners: args.allow_corners)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if args.do_recon and hooks and (not this.coeff.skip_flag) {
+            if (this.coeff.cctx_eobs[p] > 0) or (this.coeff.cctx_type <> CCTX_NONE) {
+                status = this.get_dequant!(plane: p, tx_sz: args.tx_sz, cctx_type: this.coeff.cctx_type)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.reconstruct!(store: args.store, plane: p,
+                        x: start_x, y: start_y, tx_sz: args.tx_sz)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+        }
+        this.tc_store_tx_info!(work: args.work, plane: p, row: row, col: col, tx_sz: args.tx_sz,
+                eob: 0, do_parse: args.do_parse, do_pred: args.do_pred)
+        if p >= 2 {
+            break
+        }
+        p = 2
+    }
+    return ok
+}
+
+// store_tx_info( plane, row, col, txSz, eob, doParse, doPred ) of
+// §5.20.7.24, into the MI records of TP's workbuf (layout in the e50
+// header) and TP's BlockDecoded flags.
+pri func decoder.tc_store_tx_info!(work: slice base.u8, plane: base.u32[..= 2], row: base.u32, col: base.u32,
+        tx_sz: base.u32[..= 24], eob: base.u32, do_parse: base.bool, do_pred: base.bool) {
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var step_x : base.u32[..= 16]
+    var step_y : base.u32[..= 16]
+    var r0 : base.u32
+    var c0 : base.u32
+    var i : base.u32
+    var j : base.u32
+    var v : base.u32
+    var lr_skip : base.bool
+    var bi : base.u32[..= 4095]
+    var f : base.u32
+    var tt : base.u32
+    var sb_mask : base.u32
+    var y1 : base.u32
+    var x1 : base.u32
+    var idx : base.u32
+    var o : base.u64
+    var rec : slice base.u8
+
+    sub_x = 0
+    sub_y = 0
+    if args.plane > 0 {
+        sub_x = this.coeff.subsampling_x
+        sub_y = this.coeff.subsampling_y
+    }
+    step_x = TX_WIDTH[args.tx_sz] >> MI_SIZE_LOG2
+    step_y = TX_HEIGHT[args.tx_sz] >> MI_SIZE_LOG2
+    if args.do_parse {
+        r0 = args.row >> sub_y
+        c0 = args.col >> sub_x
+        lr_skip = this.coeff.skip_flag or (args.eob == 0)
+        i = 0
+        while i < 16 {
+            if i >= step_y {
+                break
+            }
+            j = 0
+            while j < 16 {
+                if j >= step_x {
+                    break
+                }
+                // DeblockingTxSizes, TxColBase / TxRowBase origin flags,
+                // LrTxSkip (luma).
+                v = args.tx_sz
+                if j == 0 {
+                    v |= TC_LF_FLAG_COL_ORIGIN
+                }
+                if i == 0 {
+                    v |= TC_LF_FLAG_ROW_ORIGIN
+                }
+                if (args.plane == 0) and lr_skip {
+                    v |= TC_LF_FLAG_LR_TX_SKIP
+                }
+                // BD4: one MI record lookup instead of one per field. This is
+                // the record and the range test of each former mi_put! (plane
+                // 0 has sub_x == sub_y == 0, so r0 == row and c0 == col), the
+                // fields are distinct bytes and nothing reads work in between;
+                // the blk_index reads have no effect when the record is out of
+                // range.
+                o = this.tile.mi_offset(row: r0 ~mod+ i, col: c0 ~mod+ j)
+                if o <= args.work.length() {
+                    rec = args.work[o ..]
+                    if rec.length() >= 64 {
+                        rec[MI_OFF_TC_LF_TX_SIZE + (args.plane as base.u64)] = (v & 0xFF) as base.u8
+                        if args.plane == 0 {
+                            bi = this.coeff.blk_index(row: args.row ~mod+ i, col: args.col ~mod+ j)
+                            f = this.coeff.luma_tx_flags[bi] as base.u32
+                            v = ((this.coeff.luma_tx_sizes[bi] as base.u32) & 31) | ((f & 3) << 5)
+                            rec[MI_OFF_TC_TX_SIZE] = (v & 0xFF) as base.u8
+                            rec[MI_OFF_TC_INTER_TX_SIZE] = (this.coeff.tx_size & 0xFF) as base.u8
+                            tt = 0
+                            if not this.coeff.skip_flag {
+                                tt = (this.coeff.tx_types[bi] as base.u32) & 15
+                            }
+                            rec[MI_OFF_TC_TX_TYPE] = (tt & 0xFF) as base.u8
+                        }
+                    }
+                }
+                j += 1
+            }
+            i ~sat+= 1
+        }
+    }
+    if args.do_pred {
+        // BlockDecoded[ plane ][ (subBlockMiRow >> subY) + i ]
+        //     [ (subBlockMiCol >> subX) + j ] = 1, stored by TP at
+        //     block_decoded[ plane ][ (y + 1) * TP_BD_STRIDE + (x + 1) ].
+        sb_mask = (this.tile.sb_size4 as base.u32) ~mod- 1
+        r0 = (args.row & sb_mask) >> sub_y
+        c0 = (args.col & sb_mask) >> sub_x
+        i = 0
+        while i < 16 {
+            if i >= step_y {
+                break
+            }
+            y1 = (r0 ~mod+ i) ~mod+ 1
+            if y1 >= 66 {
+                break
+            }
+            j = 0
+            while j < 16,
+                    inv y1 < 66,
+            {
+                if j >= step_x {
+                    break
+                }
+                x1 = (c0 ~mod+ j) ~mod+ 1
+                if x1 >= 130 {
+                    break
+                }
+                idx = (y1 * 130) + x1
+                if idx < 8580 {
+                    this.tile.block_decoded[args.plane][idx] = 1
+                }
+                j += 1
+            }
+            i ~sat+= 1
+        }
+    }
+}

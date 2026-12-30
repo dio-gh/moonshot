@@ -52,15 +52,46 @@ static void avsync_note_present(struct playback* play, double now, int64_t prese
   if (err > log->err_max) log->err_max = err;
 }
 
+#ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
+static void avsync_rates(struct avsync_log* log, unsigned starts, uint64_t qpc, int64_t media,
+                         double at, uint64_t consumed, double* media_rate, double* consumed_rate) {
+  // Zero means no comparable pair. Re-prime both counters at device
+  // restart, on a missing sample or when engine position starts over.
+  if (starts != log->prev_starts || (log->prev_consumed_at && consumed < log->prev_consumed) ||
+      !qpc || !at || qpc < log->prev_sample_qpc || at < log->prev_consumed_at)
+    avsync_reset_rates(log);
+  *media_rate = log->prev_sample_qpc && qpc > log->prev_sample_qpc ?
+      ((double)media - (double)log->prev_sample_media) / ((qpc - log->prev_sample_qpc) * 100.0) : 0;
+  *consumed_rate = log->prev_consumed_at && at > log->prev_consumed_at ?
+      (double)(consumed - log->prev_consumed) / (at - log->prev_consumed_at) : 0;
+  log->prev_starts = starts;
+  log->prev_sample_qpc = qpc;
+  log->prev_sample_media = media;
+  log->prev_consumed = consumed;
+  log->prev_consumed_at = at;
+}
+#endif
+
+static double avsync_refresh(struct avsync_log* log, uint32_t refresh, int64_t qpc, double frequency) {
+  // A short unsigned step across UINT32_MAX is a real rollover. A
+  // backward reset after switching displays cannot count as 4G flips.
+  uint32_t elapsed = refresh - log->prev_refresh;
+  double rate = log->prev_refresh_qpc > 0 && qpc > log->prev_refresh_qpc && elapsed < 0x80000000u ?
+      elapsed * frequency / (double)(qpc - log->prev_refresh_qpc) : 0;
+  log->prev_refresh = refresh;
+  log->prev_refresh_qpc = qpc;
+  return rate;
+}
+
 static void avsync_tick(struct playback* play, double now, int audio_state,
-                        int64_t audio_pts, bool audio_clock, double trim_ppm) {
+                        int64_t audio_pts, bool audio_clock, uint64_t sample_qpc, int64_t sample_ns) {
   if (!avsync_logging(play, now)) return;
   struct avsync_log* log = &play->avsync;
   if (now - log->last < 1.0) return;
   log->last = now;
   unsigned actual = 0, underruns = 0, starts = 0;
   int wuffs_speed = 0;
-  double media_rate = 0, consumed_rate = 0;
+  double media_rate = 0, consumed_rate = 0, trim_ppm = 0;
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   if (play->audio) {
     actual = audio_output_stream_rate(play->audio);
@@ -70,32 +101,21 @@ static void avsync_tick(struct playback* play, double now, int audio_state,
       underruns = metrics.underruns;
       starts = metrics.device_starts;
     }
-    struct audio_clock clock = audio_output_clock(play->audio);
-    if (clock.sample_qpc_100ns) {
-      if (log->prev_sample_qpc && clock.sample_qpc_100ns > log->prev_sample_qpc)
-        media_rate = (double)(clock.sample_media_ns - log->prev_sample_media) /
-                     ((double)(clock.sample_qpc_100ns - log->prev_sample_qpc) * 100);
-      log->prev_sample_qpc = clock.sample_qpc_100ns;
-      log->prev_sample_media = clock.sample_media_ns;
-    }
+    // Reuse the controller's clock sample. Calling audio_output_clock
+    // again for diagnostics can advance its monotonic playback floor.
+    trim_ppm = audio_output_trim(play->audio);
     uint64_t consumed_qpc = 0;
     uint64_t consumed = audio_output_consumed(play->audio, &consumed_qpc);
     double consumed_at = (double)consumed_qpc / play->counter_frequency;
-    if (consumed_qpc) {
-      if (log->prev_consumed_at && consumed_at > log->prev_consumed_at)
-        consumed_rate = (double)(consumed - log->prev_consumed) / (consumed_at - log->prev_consumed_at);
-      log->prev_consumed = consumed;
-      log->prev_consumed_at = consumed_at;
-    }
-  }
+    avsync_rates(log, starts, sample_qpc, sample_ns, consumed_at, consumed,
+                 &media_rate, &consumed_rate);
+  } else avsync_reset_rates(log);
+#else
+  (void)sample_qpc;
+  (void)sample_ns;
 #endif
-  double refresh_hz = 0;
-  if (play->display_sync_qpc && log->prev_refresh_qpc &&
-      play->display_sync_qpc > log->prev_refresh_qpc)
-    refresh_hz = (double)(uint32_t)(play->display_sync_refresh - log->prev_refresh) *
-                 play->counter_frequency / (double)(play->display_sync_qpc - log->prev_refresh_qpc);
-  log->prev_refresh = play->display_sync_refresh;
-  log->prev_refresh_qpc = play->display_sync_qpc;
+  double refresh_hz = avsync_refresh(log, play->display_sync_refresh, play->display_sync_qpc,
+                                     play->counter_frequency);
   double media_ms;
   if (audio_clock) {
     media_ms = (double)audio_pts / 1e6;

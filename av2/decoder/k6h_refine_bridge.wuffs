@@ -1,0 +1,250 @@
+// Connect §7.13.3 motion refinement to a predictive unit and to §7.22.
+// The per-block grids never escape Wuffs. Only the initialized luma cells
+// are exported to the motion-field workspace, without a frame-sized clear.
+pri func decoder.rf_export!(work: slice base.u8, i: base.u32, j: base.u32, w: base.u32, h: base.u32) base.status {
+    var off : base.u64
+    var end : base.u64
+    var buf : slice base.u8
+    var p : slice base.u8
+    var q : slice base.u8
+    var row : base.u32
+    var col : base.u32
+    var index : base.u32
+    var k : base.u32[..= 4]
+    var v : base.u32
+    var d : base.u32
+    var at : base.u64
+
+    off = this.drv.off_refine
+    end = off ~sat+ this.drv.len_refine
+    if (this.drv.len_refine < MVS_REFINE_LEN) or (end > args.work.length()) or (off > end) {
+        return "#short AV2 output buffer"
+    }
+    buf = args.work[off .. end]
+    if ((args.j ~sat+ args.w) > 256) or ((args.i ~sat+ args.h) > 256) or
+            (((args.i | args.j | args.w | args.h) & 3) <> 0) {
+        return "#bad AV2 bitstream"
+    }
+    row = args.i
+    while row < (args.i ~sat+ args.h) {
+        col = args.j
+        while col < (args.j ~sat+ args.w) {
+            if (row >= 256) or (col >= 256) {
+                return "#bad AV2 bitstream"
+            }
+            index = ((row >> 2) * 256) + (col & 0xFC)
+            k = 0
+            while k < 4 {
+                if index > 16380 {
+                    return "#bad AV2 call sequence"
+                }
+                at = ((index as base.u64) * 8) + ((k as base.u64) * 4)
+                if at > buf.length() {
+                    return "#short AV2 output buffer"
+                }
+                p = buf[at ..]
+                if p.length() < 20 {
+                    return "#short AV2 output buffer"
+                }
+                v = this.refine.refine_mvs[index + k] ^ 0x8000_0000
+                d = 0
+                if this.refine.rf_flow {
+                    d = (this.refine.mv_deltas[index + k] as base.u32) ~mod- 16
+                }
+                q = p[16 ..]
+                if q.length() < 4 {
+                    return "#short AV2 output buffer"
+                }
+                q.poke_u32le!(a: d)
+                p.poke_u32le!(a: v)
+                k += 1
+            }
+            col ~sat+= 4
+        }
+        row ~sat+= 4
+    }
+    return ok
+}
+
+pri func decoder.rf_setup!(plane: base.u32[..= 2], sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        tip: base.bool, flow: base.bool, refine: base.bool) base.status {
+    var status : base.status
+    var li : base.u32[..= 2]
+    var ref : base.u32
+    var build : base.bool
+    var scaled0 : base.bool
+    var scaled1 : base.bool
+
+    build = args.tip and (this.mv.tip_frame_mode == TIP_FRAME_AS_OUTPUT)
+    if (not this.refine.configured) or ((this.refine.bd8 + 8) <> this.seq.bit_depth) or
+            (this.refine.sub_x <> this.seq.subsampling_x) or (this.refine.sub_y <> this.seq.subsampling_y) or
+            ((not this.refine.tip_as_output) and build) or (this.refine.tip_as_output and (not build)) {
+        status = this.refine.configure!(bit_depth: this.seq.bit_depth, subsampling_x: this.seq.subsampling_x,
+                subsampling_y: this.seq.subsampling_y, tip_frame_as_output: build)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.refine.rf_plane = args.plane
+    this.refine.rf_sub_x = args.sub_x
+    this.refine.rf_sub_y = args.sub_y
+    this.refine.rf_build = build
+    this.refine.rf_tip = args.tip and (not build)
+    this.refine.rf_use = args.refine
+    this.refine.rf_flow = args.flow
+    this.refine.rf_compound = (not args.tip) or (this.mv.cwp_idx <> 16)
+    this.mc_pred.scaled = false
+    while li < 2 {
+        if (li == 1) and (not this.refine.rf_compound) {
+            this.refine.rf_mv[1][0] = 0
+            this.refine.rf_mv[1][1] = 0
+            break
+        }
+        if args.tip {
+            if li == 0 {
+                ref = this.mv.closest_past
+            } else {
+                ref = this.mv.closest_future
+            }
+        } else {
+            ref = this.mv.ref_frame[li]
+        }
+        if (ref >= 7) or (ref >= this.fh.num_total_refs) {
+            return "#bad AV2 bitstream"
+        }
+        this.refine.rf_ref[li] = ref
+        this.refine.rf_dist[li] = this.mv.get_relative_dist(a: this.mv.order_hint, b: this.mv.oh(r: ref))
+        if args.tip and (not build) {
+            this.refine.rf_mv[li][0] = this.mv.t_cand_mvs[li][0]
+            this.refine.rf_mv[li][1] = this.mv.t_cand_mvs[li][1]
+        } else {
+            this.refine.rf_mv[li][0] = this.mv.block_mvs[li][0]
+            this.refine.rf_mv[li][1] = this.mv.block_mvs[li][1]
+        }
+        if this.mv.is_scaled(r: ref, check_restricted: false) {
+            this.mc_pred.scaled = true
+        }
+        li += 1
+    }
+    this.refine.rf_search = args.refine
+    if args.tip and args.refine {
+        scaled0 = this.mv.is_scaled(r: this.refine.rf_ref[0], check_restricted: true)
+        scaled1 = this.mv.is_scaled(r: this.refine.rf_ref[1], check_restricted: true)
+        this.refine.rf_search = this.refine.rf_compound and this.seq.enable_refinemv and
+                (this.refine.refinemv_allowed_reference(switch_frame: this.mv.frame_type == SWITCH_FRAME,
+                scaled0: scaled0, scaled1: scaled1, d0: this.refine.rf_dist[0], d1: this.refine.rf_dist[1]) <> 0)
+    }
+    return ok
+}
+
+pri func decoder.mc_tip_refined!(work: slice base.u8, store: slice base.u8, plane: base.u32[..= 2],
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1],
+        cand_x: base.u32, cand_y: base.u32, flow: base.bool, refine: base.bool) base.status {
+    var status : base.status
+    var i : base.u32
+    var j : base.u32
+    if (args.x < args.cand_x) or (args.y < args.cand_y) {
+        return "#bad AV2 bitstream"
+    }
+    j = args.x - args.cand_x
+    i = args.y - args.cand_y
+    status = this.rf_setup!(plane: args.plane, sub_x: args.sub_x, sub_y: args.sub_y,
+            tip: true, flow: args.flow, refine: args.refine)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.rf_region!(store: args.store, work: args.work, x: args.x, y: args.y, w: args.w,
+            h: args.h, i: i, j: j)
+    if status.is_ok() and (args.plane == 0) and (this.drv.len_refine >= MVS_REFINE_LEN) {
+        status = this.rf_export!(work: args.work, i: i, j: j, w: args.w, h: args.h)
+    }
+    return status
+}
+
+pri func decoder.mc_refined!(work: slice base.u8, store: slice base.u8) base.status {
+    var status : base.status
+    var plane : base.u32[..= 3]
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var w : base.u32
+    var h : base.u32
+    var tw : base.u32
+    var th : base.u32
+    var x : base.u32
+    var y : base.u32
+    var j : base.u32
+    var i : base.u32
+    var flow : base.bool
+    // Consistency guards only. No conforming block reaches them, so no
+    // legal feature is refused here:
+    // use_optflow or a kept use_refinemv implies COMPOUND_AVERAGE (§5.20.7.16).
+    // Both need isCompound, which excludes use_bawp, inter_intra and
+    // RefFrame[ 1 ] >= 7 (§5.20.7.5, §5.20.7.14). Both need a block of at least
+    // 8x8, which excludes ChromaMiSize != MiSize (only on a child with a
+    // 4-sample side). Inter blocks never have PlaneStart != 0 (§5.20.7.3).
+    // The second guard repeats the caller's test (k90 make_inter_prediction!).
+    if (this.mv.compound_type <> COMPOUND_AVERAGE) or this.mv.use_bawp or this.mv.inter_intra or
+            (this.tile.has_chroma and (this.tile.chroma_mi_size <> this.tile.mi_size)) or
+            (this.tile.plane_start <> 0) or (this.mv.ref_frame[1] >= 7) {
+        return "#unsupported AV2 feature"
+    }
+    flow = this.mv.use_optflow and this.mv.mf_opfl_allowed_for_refs(r0: this.mv.ref_frame[0], r1: this.mv.ref_frame[1])
+    if (not flow) and (not this.mv.use_refinemv) {
+        return "#unsupported AV2 feature"
+    }
+    while plane < 3 {
+        if (plane > 0) and (not this.tile.has_chroma) {
+            break
+        }
+        if plane >= this.seq.num_planes {
+            return "#bad AV2 bitstream"
+        }
+        if plane > 0 {
+            sx = this.tile.subsampling_x
+            sy = this.tile.subsampling_y
+        }
+        x = (this.tile.mi_col >> sx) * MI_SIZE
+        y = (this.tile.mi_row >> sy) * MI_SIZE
+        w = (NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * MI_SIZE) >> sx
+        h = (NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * MI_SIZE) >> sy
+        tw = w
+        th = h
+        if this.mv.use_refinemv {
+            tw = w.min(no_more_than: (16 as base.u32) >> sx)
+            th = h.min(no_more_than: (16 as base.u32) >> sy)
+        }
+        if (tw == 0) or (th == 0) or (w > 256) or (h > 256) {
+            return "#bad AV2 bitstream"
+        }
+        i = 0
+        while i < h,
+                inv plane < 3,
+        {
+            j = 0
+            while j < w,
+                    inv plane < 3,
+            {
+                status = this.rf_setup!(plane: plane, sub_x: sx, sub_y: sy, tip: false,
+                        flow: flow, refine: this.mv.use_refinemv)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.rf_region!(store: args.store, work: args.work, x: x ~sat+ j, y: y ~sat+ i,
+                        w: tw, h: th, i: i, j: j)
+                if not status.is_ok() {
+                    return status
+                }
+                j ~sat+= tw
+            }
+            i ~sat+= th
+        }
+        if plane == 0 {
+            status = this.rf_export!(work: args.work, i: 0, j: 0, w: w, h: h)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        plane += 1
+    }
+    return ok
+}

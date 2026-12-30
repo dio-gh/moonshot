@@ -1,0 +1,1461 @@
+// AV2 1.0 §7.20. Per-MI output, independent of the order of other
+// writes. Plane buffers use little-endian u16, optionally padded per
+// set_luma_stride. The skip map remains one byte per MI without padding.
+// After position, callers select the unit or frame coefficients, resolve
+// lossless/BRU into enabled, and resolve GdfBlks into use_gdf.
+// r_type = 0 for no Wiener, 1 for PC, 2 for non-separable, never 3.
+// coefficients holds consecutive rows of 16 (Y) or 18 (UV) signed
+// 16-bit LE taps. num_filter_classes_idx is the §5.18.7.11 syntax or
+// inherited class index. Set it to zero for unit filters and chroma.
+// skip holds one LrTxSkip byte per luma MI. For chroma cross-filtering
+// luma_curr and luma_cdef are the un-restored luma source images.
+pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
+        dst: slice base.u8, luma_curr: roslice base.u8, luma_cdef: roslice base.u8,
+        skip: roslice base.u8, coefficients: roslice base.u8,
+        num_filter_classes_idx: base.u32, r_type: base.u32, enabled: base.bool, use_gdf: base.bool) base.status {
+    var count : base.u64
+    var required : base.u64
+    var stride : base.u32
+    var pc : base.bool
+    var ns : base.bool
+    var gdf : base.bool
+    var valid : base.bool
+    var cross : base.bool
+    var radius : base.u32
+    var cls : base.u32
+    var n : base.u32
+    var i : base.u32
+    var j : base.u32
+    var v : base.u32
+    var p : base.u32
+    var g : base.u32
+    var off : base.u64
+    var c : roslice base.u8
+    var d : slice base.u8
+    var st : base.status
+    if not this.ready {
+        return "#bad AV2 bitstream"
+    }
+    this.ready = false
+    count = (this.mi_cols as base.u64) ~mod* (this.mi_rows as base.u64)
+    stride = this.luma_stride >> (this.sub_x & 1)
+    required = this.plane_len
+    if (args.cdef.length() < required) or (args.dst.length() < required) or
+            (args.r_type > 2) or ((this.plane <> 0) and ((args.r_type == 1) or args.use_gdf)) {
+        return "#bad AV2 bitstream"
+    }
+    pc = args.enabled and (args.r_type == 1)
+    ns = args.enabled and (args.r_type == 2)
+    gdf = args.enabled and args.use_gdf
+    if pc or ns or gdf {
+        if args.curr.length() < required {
+            return "#bad AV2 bitstream"
+        }
+    }
+    if gdf {
+        radius = 6
+    } else if ns and (this.plane == 0) {
+        radius = 4
+    } else if pc {
+        radius = 3
+    } else if ns {
+        radius = 2
+    }
+    // Even when the block is bypassed, copy its CDEF samples.
+    this.gather_patch!(curr: args.curr, cdef: args.cdef, radius: radius.min(no_more_than: 6))
+    if pc or (ns and (args.num_filter_classes_idx > 0)) {
+        if (this.plane <> 0) or (args.skip.length() < count) {
+            return "#bad AV2 bitstream"
+        }
+        this.classify!(skip: args.skip)
+    }
+    if pc {
+        valid = this.pc_weights!()
+        if not valid {
+            return "#bad AV2 bitstream"
+        }
+    } else if ns {
+        if args.num_filter_classes_idx > 7 {
+            return "#bad AV2 bitstream"
+        }
+        n = 16
+        if this.plane <> 0 {
+            n = 18
+        }
+        if args.num_filter_classes_idx > 0 {
+            cls = ((this.pc_index & 3) << 11) | ((args.num_filter_classes_idx & 7) << 8) | (this.pc_class & 255)
+            cls = LR_PC_WIENER_SUB_CLASSIFY2[cls & 8191] as base.u32
+        }
+        off = ((cls as base.u64) ~mod* (n as base.u64)) ~mod* 2
+        if off > args.coefficients.length() {
+            return "#bad AV2 bitstream"
+        }
+        c = args.coefficients[off ..]
+        while i < 18 {
+            if i >= n {
+                break
+            }
+            if c.length() < 2 {
+                return "#bad AV2 bitstream"
+            }
+            v = c.peek_u16le() as base.u32
+            if v >= 32768 {
+                v |= 0xFFFF0000
+            }
+            this.weights[i] = v
+            if (i >= 6) and (v <> 0) {
+                cross = true
+            }
+            c = c[2 ..]
+            i += 1
+        }
+        if (this.plane <> 0) and cross {
+            required = this.luma_len
+            if (args.luma_curr.length() < required) or (args.luma_cdef.length() < required) {
+                return "#bad AV2 bitstream"
+            }
+            this.gather!(curr: args.luma_curr, cdef: args.luma_cdef, radius: 2, cross: true)
+        }
+    }
+    if gdf {
+        this.gdf_gradients!()
+        st = this.gdf_output!(dst: args.dst, stride: stride, pc: pc, ns: ns)
+        return st
+    }
+    i = 0
+    while i < 4 {
+        if i >= this.h {
+            break
+        }
+        off = (this.y ~mod+ i) as base.u64
+        off = ((off ~mod* (stride as base.u64)) ~mod+ (this.x as base.u64)) ~mod* 2
+        if off > args.dst.length() {
+            return "#bad AV2 bitstream"
+        }
+        d = args.dst[off ..]
+        j = 0
+        while j < 4 {
+            if j >= this.w {
+                break
+            }
+            p = (102 ~mod+ (i ~mod* 16)) ~mod+ j
+            v = this.patch[p & 255]
+            if pc or ns {
+                v = this.wiener(p: p, pc: pc)
+            }
+            if gdf {
+                g = (i & 2) | (j >> 1)
+                v = this.gdf(p: p, g: g & 3, restored: v)
+            }
+            if v > 1023 {
+                return "#bad AV2 bitstream"
+            }
+            if d.length() < 2 {
+                return "#bad AV2 bitstream"
+            }
+            d[.. 2].poke_u16le!(a: v as base.u16)
+            d = d[2 ..]
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+// gdf_output! is the output loop of apply! for use_gdf (same order of
+// writes and the same error at the same sample), with gdf( p, g, v ) of
+// §7.20.5 evaluated through per-call tables. gdf( ) is a pure function of
+// p, g, the restored value and fields that the loop does not modify
+// (patch, gradient, gdf_ref, gdf_qp, gdf_scale, depth, max_sample), and
+// its class cls, Gdf alpha and weight table entries, and their two index
+// range tests, depend only on g and k. So they are looked up once per
+// group g: gbad[ g ] records whether any of those tests fails for some k,
+// in which case gdf( ) returns 0xFFFF_FFFF for every sample of the group.
+// The remaining per-sample part is unchanged (gdf_finish holds the bias
+// and error-table tail verbatim).
+pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bool, ns: base.bool) base.status {
+    var gcls : array[4] base.u32
+    var gbad : array[4] base.u32
+    var gs0 : array[4] base.u32
+    var gs1 : array[4] base.u32
+    var gs2 : array[4] base.u32
+    var sh : base.u32[..= 2]
+    var ss0 : array[16] base.u32
+    var ss1 : array[16] base.u32
+    var ss2 : array[16] base.u32
+    var si : base.u32[..= 15]
+    var pa : base.u32
+    var sa : base.u32
+    var r2 : base.u32
+    var p0 : base.u32
+    var p1 : base.u32
+    var m0 : base.u32
+    var m1 : base.u32
+    var u0 : base.u32
+    var u1 : base.u32
+    var u2 : base.u32
+    var w0 : base.u32
+    var w1 : base.u32
+    var w2 : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var c1 : base.u32
+    var c2 : base.u32
+    var g : base.u32
+    var gq : base.u32[..= 3]
+    var gc : base.u32[..= 3]
+    var k : base.u32
+    var kq : base.u32[..= 21]
+    var t : base.u32[..= 87]
+    var cls : base.u32
+    var qset : base.u32
+    var off : base.u32
+    var i : base.u32
+    var j : base.u32
+    var p : base.u32
+    var v : base.u32
+    var d : base.u32
+    var alpha : base.u32
+    var comb : base.u32
+    var s0 : base.u32
+    var s1 : base.u32
+    var s2 : base.u32
+    var boff : base.u64
+    var dd : slice base.u8
+
+    qset = (this.gdf_ref ~mod* 6) ~mod+ this.gdf_qp
+    // P10: the per-group lookups come from the per-configure tables of
+    // gdf_tables! (same qset, same class, same k, same range tests).
+    g = 0
+    while g < 4 {
+        gq = g & 3
+        g += 1
+        off = gq * 4
+        cls = 0
+        if this.gradient[off] <= this.gradient[off + 1] {
+            cls = 1
+        }
+        if this.gradient[off + 2] <= this.gradient[off + 3] {
+            cls |= 2
+        }
+        gcls[gq] = cls & 3
+        gbad[gq] = this.gdf_tbad[cls & 3]
+        // P11 (i): terms k = 18 ..= 21 depend only on the group (gradient,
+        // class and k), so their weighted sums are formed once per group.
+        // The sample loop adds the k < 18 terms to them modulo 2^32, where
+        // the order of additions does not matter.
+        if gbad[gq] == 0 {
+            gc = cls & 3
+            k = 18
+            while k < 22 {
+                kq = k
+                k += 1
+                t = (gc * 22) + kq
+                comb = this.gradient[(off ~mod+ (kq ~mod- 18)) & 15]
+                if this.depth == 8 {
+                    comb = comb >> 2
+                } else {
+                    comb = comb >> 4
+                }
+                comb = comb.min(no_more_than: this.gdf_ta[t])
+                gs0[gq] ~mod+= comb ~mod* this.gdf_tw0[t]
+                gs1[gq] ~mod+= comb ~mod* this.gdf_tw1[t]
+                gs2[gq] ~mod+= comb ~mod* this.gdf_tw2[t]
+            }
+        }
+    }
+    // P11 (ii): every patch entry is a sample masked by max_sample <= 1023
+    // (gather_patch!, gather! and sample( ) all mask, and depth is 8 or 10),
+    // so x = patch[ q ] - m lies in [-1023, 1023]. gdf_diff( x, alpha ) is
+    // Sign( x ) * Min( Abs( x ) << sh, alpha ) with sh = 2 at 8 bits, else 0,
+    // which is Clip3( -alpha, alpha, x << sh ). With the bias B = 2^20 this is
+    // Clip3( B - alpha, B + alpha, B + (x << sh) ) - B, and alpha <= 65535,
+    // so no biased value wraps. The pair sum, biased by 2B, is clamped to
+    // [2B - 512, 2B + 511] and unbiased modulo 2^32, which is the signed
+    // clamp of the original (two's complement result).
+    sh = 0
+    if this.depth == 8 {
+        sh = 2
+    }
+
+    // P13b: the k < 18 sums are formed before the output loop, one group
+    // row (two horizontally adjacent samples) at a time, so the per-(class,
+    // k) entries alpha, lo, hi, d and the three weights are loaded once per
+    // two samples instead of once per sample. Sample (i, j) of the 4x4 block
+    // belongs to group ((i & 2) | (j >> 1)). Group gq holds rows
+    // 2 * (gq >> 1) + r2 (r2 = 0, 1) and columns 2 * (gq & 1) + e (e = 0, 1),
+    // so the sample has p = 102 + 16 i + j = pa + 16 r2 + e and slot
+    // 4 i + j = sa + 4 r2 + e with pa, sa as below. For it the same
+    // expressions as the former per-sample loop are evaluated, starting from
+    // gs*[ gq ] and adding k = 0 ..= 17 in the same order, so ss*[ slot ]
+    // equals the former s0, s1, s2 of that sample. They are pure (locals,
+    // patch, gdf_ta / gdf_tw*, LR_GDF_COORDS; nothing here writes patch or
+    // the tables), so computing them earlier, and also for samples that the
+    // output loop then skips (i >= h or j >= w), changes no value, write or
+    // status. Groups with gbad are skipped: the output loop never reads
+    // their slots.
+    g = 0
+    while g < 4 {
+        gq = g & 3
+        g += 1
+        if gbad[gq] == 0 {
+            gc = gcls[gq] & 3
+            pa = (102 ~mod+ ((gq >> 1) ~mod* 32)) ~mod+ ((gq & 1) ~mod* 2)
+            sa = ((gq >> 1) ~mod* 8) ~mod+ ((gq & 1) ~mod* 2)
+            r2 = 0
+            while r2 < 2 {
+                p0 = pa ~mod+ (r2 ~mod* 16)
+                p1 = p0 ~mod+ 1
+                m0 = 0x10_0000 ~mod- (this.patch[p0 & 255] ~mod<< sh)
+                m1 = 0x10_0000 ~mod- (this.patch[p1 & 255] ~mod<< sh)
+                s0 = gs0[gq]
+                s1 = gs1[gq]
+                s2 = gs2[gq]
+                u0 = s0
+                u1 = s1
+                u2 = s2
+                k = 0
+                while k < 18 {
+                    kq = k
+                    k += 1
+                    t = (gc * 22) + kq
+                    alpha = this.gdf_ta[t]
+                    lo = 0x10_0000 ~mod- alpha
+                    hi = 0x10_0000 ~mod+ alpha
+                    d = LR_GDF_COORDS[kq]
+                    w0 = this.gdf_tw0[t]
+                    w1 = this.gdf_tw1[t]
+                    w2 = this.gdf_tw2[t]
+                    c1 = (this.patch[(p0 ~mod- d) & 255] ~mod<< sh) ~mod+ m0
+                    c1 = c1.max(no_less_than: lo)
+                    c1 = c1.min(no_more_than: hi)
+                    c2 = (this.patch[(p0 ~mod+ d) & 255] ~mod<< sh) ~mod+ m0
+                    c2 = c2.max(no_less_than: lo)
+                    c2 = c2.min(no_more_than: hi)
+                    comb = c1 ~mod+ c2
+                    comb = comb.max(no_less_than: 0x1F_FE00)
+                    comb = comb.min(no_more_than: 0x20_01FF)
+                    comb = comb ~mod- 0x20_0000
+                    s0 ~mod+= comb ~mod* w0
+                    s1 ~mod+= comb ~mod* w1
+                    s2 ~mod+= comb ~mod* w2
+                    c1 = (this.patch[(p1 ~mod- d) & 255] ~mod<< sh) ~mod+ m1
+                    c1 = c1.max(no_less_than: lo)
+                    c1 = c1.min(no_more_than: hi)
+                    c2 = (this.patch[(p1 ~mod+ d) & 255] ~mod<< sh) ~mod+ m1
+                    c2 = c2.max(no_less_than: lo)
+                    c2 = c2.min(no_more_than: hi)
+                    comb = c1 ~mod+ c2
+                    comb = comb.max(no_less_than: 0x1F_FE00)
+                    comb = comb.min(no_more_than: 0x20_01FF)
+                    comb = comb ~mod- 0x20_0000
+                    u0 ~mod+= comb ~mod* w0
+                    u1 ~mod+= comb ~mod* w1
+                    u2 ~mod+= comb ~mod* w2
+                }
+                si = (sa ~mod+ (r2 ~mod* 4)) & 15
+                ss0[si] = s0
+                ss1[si] = s1
+                ss2[si] = s2
+                si = (si ~mod+ 1) & 15
+                ss0[si] = u0
+                ss1[si] = u1
+                ss2[si] = u2
+                r2 ~sat+= 1
+            }
+        }
+    }
+
+    i = 0
+    while i < 4 {
+        if i >= this.h {
+            break
+        }
+        boff = (this.y ~mod+ i) as base.u64
+        boff = ((boff ~mod* (args.stride as base.u64)) ~mod+ (this.x as base.u64)) ~mod* 2
+        if boff > args.dst.length() {
+            return "#bad AV2 bitstream"
+        }
+        dd = args.dst[boff ..]
+        j = 0
+        while j < 4 {
+            if j >= this.w {
+                break
+            }
+            p = (102 ~mod+ (i ~mod* 16)) ~mod+ j
+            v = this.patch[p & 255]
+            if args.pc or args.ns {
+                v = this.wiener(p: p, pc: args.pc)
+            }
+            // v = gdf( p, g, v ).
+            gq = ((i & 2) | (j >> 1)) & 3
+            if gbad[gq] <> 0 {
+                v = 0xFFFF_FFFF
+            } else {
+                // P13b: i, j < 4 here, so this is slot 4 i + j.
+                si = (((i & 3) ~mod* 4) ~mod+ (j & 3)) & 15
+                v = this.gdf_finish(s0: ss0[si], s1: ss1[si], s2: ss2[si], qset: qset, restored: v)
+            }
+            if v > 1023 {
+                return "#bad AV2 bitstream"
+            }
+            if dd.length() < 2 {
+                return "#bad AV2 bitstream"
+            }
+            dd[.. 2].poke_u16le!(a: v as base.u16)
+            dd = dd[2 ..]
+            // j < 4 here, so this is j + 1.
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+// gdf_finish is the tail of gdf( ) of i74 after the 22-term sums s[ 0 .. 2 ],
+// with qset = gdf_ref * 6 + gdf_qp (modular).
+pri func lr_filter.gdf_finish(s0: base.u32, s1: base.u32, s2: base.u32, qset: base.u32, restored: base.u32) base.u32 {
+    var s : array[3] base.u32
+    var k : base.u32
+    var idx : base.u32
+    var v : base.u32
+    var scale : base.u32
+    var pos : base.u32
+    var err : base.u32
+    s[0] = args.s0
+    s[1] = args.s1
+    s[2] = args.s2
+    scale = 5
+    if this.gdf_ref == 0 {
+        scale = 8
+    }
+    k = 0
+    while k < 3 {
+        idx = (args.qset ~mod* 3) ~mod+ k
+        if idx >= 108 {
+            return 0xFFFFFFFF
+        }
+        v = (LR_GDF_BIAS_PLUS_32768[idx] as base.u32) ~mod- 32768
+        v = this.signed_round(v: (s[k] ~mod+ v) ~mod* scale, bits: 15)
+        v ~mod+= scale
+        if v >= 0x80000000 {
+            v = 0
+        }
+        v = v.min(no_more_than: (scale ~mod* 2) ~mod- 1)
+        pos = ((pos ~mod* scale) ~mod* 2) ~mod+ v
+        k += 1
+    }
+    if this.gdf_ref == 0 {
+        idx = (args.qset ~mod* 4096) ~mod+ pos
+        if idx >= 24576 {
+            return 0xFFFFFFFF
+        }
+        err = (LR_GDF_INTRA_ERROR_PLUS_128[idx] as base.u32) ~mod- 128
+    } else {
+        idx = ((args.qset ~mod- 6) ~mod* 1000) ~mod+ pos
+        if idx >= 30000 {
+            return 0xFFFFFFFF
+        }
+        err = (LR_GDF_INTER_ERROR_PLUS_128[idx] as base.u32) ~mod- 128
+    }
+    err ~mod*= this.gdf_scale
+    if this.depth == 8 {
+        err = this.signed_round(v: err, bits: 4)
+    } else {
+        err = this.signed_round(v: err, bits: 2)
+    }
+    return this.clip1(v: args.restored ~mod+ err)
+}
+
+// gather_patch! is gather!( curr, cdef, radius, cross: false ) with the
+// row-only part of sample( ) (vertical tile / frame clamp, stripe test,
+// source selection and row offset) evaluated once per patch row instead of
+// once per sample; none of it depends on the column, and sample( ) reads
+// only fields that gather! does not modify. When the row's columns need no
+// horizontal clamping and their element offsets are consecutive without
+// wrapping, the samples are read by sliding one subslice: a sample whose
+// two bytes are not both inside the slice reads 0 exactly as in sample( ),
+// and once that happens every later (larger) offset is outside as well.
+//
+// P13a: when reuse_check( 0 ) holds, columns [ j0, js ) of each row are
+// shifted in from (i, j + w) and only columns [ js, jend ) are read, with
+// js = jend - w (proof at reuse_check in i71). The sliding test below uses
+// js instead of j0, which only weakens what it needs: for js <= j < jend,
+// x + j >= x + js >= xlo + 6 and x + j <= x + jend - 1 <= xhi + 6. With
+// radius 0 nothing can be shifted (js would be j0), so the record is only
+// invalidated. mask is this.max_sample in a local (it is not modified here).
+pri func lr_filter.gather_patch!(curr: roslice base.u8, cdef: roslice base.u8, radius: base.u32[..= 6]) {
+    var sxb : base.u32[..= 1]
+    var syb : base.u32[..= 1]
+    var stride : base.u32
+    var xlo : base.u32
+    var xhi : base.u32
+    var ylo : base.u32
+    var yhi : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var i : base.u32
+    var j : base.u32
+    var j0 : base.u32[..= 6]
+    var js : base.u32
+    var jend : base.u32
+    var sh : base.u32
+    var mask : base.u32
+    var x : base.u32
+    var y : base.u32
+    var k : base.u32
+    var v : base.u32
+    var rowoff : base.u64
+    var off : base.u64
+    var src : roslice base.u8
+    var s : roslice base.u8
+
+    sxb = this.sub_x & 1
+    syb = this.sub_y & 1
+    stride = this.luma_stride >> sxb
+    xlo = this.sx >> sxb
+    xhi = this.ex >> sxb
+    ylo = this.sy >> syb
+    yhi = this.ey >> syb
+    lo = this.stripe_lo >> syb
+    hi = this.stripe_hi >> syb
+    mask = this.max_sample
+    j0 = 6 - args.radius
+    jend = (this.w ~mod+ 6) ~mod+ args.radius
+    jend = jend.min(no_more_than: 16)
+    js = j0
+    if (args.radius > 0) and this.reuse_check(slot: 0, radius: args.radius) and
+            (jend >= (this.w ~mod+ j0)) {
+        sh = this.w
+        js = jend ~mod- sh
+    }
+    i = 6 - args.radius
+    while i < 16 {
+        if i >= ((this.h ~mod+ 6) ~mod+ args.radius) {
+            break
+        }
+        y = (this.y ~mod+ i) ~sat- 6
+        y = y.max(no_less_than: ylo)
+        y = y.min(no_more_than: yhi)
+        if y < lo {
+            y = y.max(no_less_than: lo ~sat- 2)
+            src = args.curr
+        } else if y > hi {
+            y = y.min(no_more_than: hi ~sat+ 2)
+            src = args.curr
+        } else {
+            src = args.cdef
+        }
+        rowoff = (y as base.u64) ~mod* (stride as base.u64)
+        // P13a: the shift (no iterations unless reuse_check held above).
+        j = j0
+        while j < 16 {
+            if j >= js {
+                break
+            }
+            k = (i ~mod<< 4) ~mod+ j
+            this.patch[k & 255] = this.patch[(k ~mod+ sh) & 255]
+            j += 1
+        }
+        // With this.x <= 0xFFFF_0000 nothing below wraps in u32, so for
+        // js <= j < jend: this.x + j >= this.x + js >= xlo + 6 >= 6 gives
+        // x = this.x + j - 6 >= xlo, and this.x + j <= this.x + jend - 1
+        // <= xhi + 6 gives x <= xhi: both clamps are the identity. With
+        // rowoff < 2^62 the u64 offsets do not wrap either, so successive
+        // columns are successive elements.
+        if (js < jend) and (this.x <= 0xFFFF_0000) and
+                ((this.x ~mod+ js) >= (xlo ~sat+ 6)) and
+                ((this.x ~mod+ jend) <= (xhi ~sat+ 7)) and
+                (rowoff < 0x4000_0000_0000_0000) {
+            x = (this.x ~mod+ js) ~mod- 6
+            off = ((rowoff ~mod+ (x as base.u64)) ~mod* 2)
+            s = args.curr[.. 0]
+            if off <= src.length() {
+                s = src[off ..]
+            }
+            j = js
+            while j < 16 {
+                if j >= jend {
+                    break
+                }
+                v = 0
+                if s.length() >= 2 {
+                    v = (s.peek_u16le() as base.u32) & mask
+                    s = s[2 ..]
+                }
+                k = (i ~mod<< 4) ~mod+ j
+                this.patch[k & 255] = v
+                j += 1
+            }
+        } else {
+            j = js
+            while j < 16 {
+                if j >= jend {
+                    break
+                }
+                x = (this.x ~mod+ j) ~sat- 6
+                x = x.max(no_less_than: xlo)
+                x = x.min(no_more_than: xhi)
+                v = 0
+                off = ((rowoff ~mod+ (x as base.u64)) ~mod* 2)
+                if off <= src.length() {
+                    s = src[off ..]
+                    if s.length() >= 2 {
+                        v = (s.peek_u16le() as base.u32) & mask
+                    }
+                }
+                k = (i ~mod<< 4) ~mod+ j
+                this.patch[k & 255] = v
+                j += 1
+            }
+        }
+        i ~sat+= 1
+    }
+    if args.radius > 0 {
+        this.reuse_record!(slot: 0, radius: args.radius)
+    } else {
+        this.rk_ok[0] = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L1: horizontal runs of GDF-only luma blocks (multi-block restoration).
+//
+// LRR_GDF_E[ k ] is Gdf_Coords[ k ] = (dy, dx) as dy * 80 + dx, its offset
+// in the 80-wide run patch wp of apply_run_gdf!. LR_GDF_COORDS[ k ] is the
+// same (dy, dx) as dy * 16 + dx, so LRR_GDF_E[ k ] = LR_GDF_COORDS[ k ] +
+// 64 * dy: (6,0) (5,0) (4,0) (3,0) (2,1) (2,0) (2,-1) (1,2) (1,1) (1,0)
+// (1,-1) (1,-2) (0,6) (0,5) (0,4) (0,3) (0,2) (0,1). All entries are <= 480.
+pri const LRR_GDF_E : roarray[18] base.u32 = [
+        480, 400, 320, 240, 161, 160, 159, 82, 81, 80, 79, 78, 6, 5, 4, 3, 2, 1,
+]
+
+// L1: curve( p, d ) of gdf_gradients! for d = 16, 1, 17, 15 (that order) in
+// the run patch: the offsets of the samples at p - d and at p + d from the
+// top-left corner of the 3x3 neighbourhood of p (p itself is at +81). In
+// the 16-wide patch p - 15 is (row - 1, col + 1) and p + 15 is (row + 1,
+// col - 1).
+pri const LRR_CV_OM : roarray[4] base.u32 = [
+        1, 80, 0, 2,
+]
+
+pri const LRR_CV_OP : roarray[4] base.u32 = [
+        161, 82, 162, 160,
+]
+
+// L1: the unit_col that a successful position!( row, col, mi_row_start,
+// mi_row_end, mi_col_start, mi_col_end, unit_size, ... ) sets: the same
+// expressions, with this.w = 4 >> (sub_x & 1) as position! sets it (sub_x
+// changes only in configure!). Used only by the z37 run look-ahead.
+pri func lr_filter.unit_col_at(col: base.u32, mi_col_start: base.u32, mi_col_end: base.u32,
+        unit_size: base.u32) base.u32 {
+    var w : base.u32
+    var u : base.u32
+    var n : base.u32
+    var left : base.u32
+    var s : base.u32
+    var k : base.u32[..= 9]
+    w = (4 as base.u32) >> (this.sub_x & 1)
+    left = args.mi_col_start ~mod* 4
+    u = args.unit_size.max(no_less_than: 1)
+    k = 9
+    if args.unit_size == 32 {
+        k = 5
+    } else if args.unit_size == 64 {
+        k = 6
+    } else if args.unit_size == 128 {
+        k = 7
+    } else if args.unit_size == 256 {
+        k = 8
+    }
+    n = (args.mi_col_end ~sat- args.mi_col_start) ~mod* w
+    n = ((n ~mod+ (u >> 1)) >> k) ~sat- 1
+    s = ((args.col ~sat- args.mi_col_start) ~mod* w) >> k
+    return ((left >> (this.sub_x & 1)) >> k) ~mod+ s.min(no_more_than: n)
+}
+
+// L1: true when, for the current configure!, gdf_output! can fail for no
+// luma block: gdf_tables! found no bad index (gdf_tbad all zero, so no
+// group has gbad), and with qset = gdf_ref * 6 + gdf_qp every gdf_finish
+// index is in range: qset < 36 gives qset * 3 + 2 < 108; pos <= 4095
+// (scale 8, gdf_ref == 0) gives qset * 4096 + pos < 24576 for qset <= 5,
+// and pos <= 999 (scale 5) gives (qset - 6) * 1000 + pos < 30000 for
+// 6 <= qset <= 35. (pos is built from three values in [0, 2 scale - 1] as
+// ((v0 * 2 scale) + v1) * 2 scale + v2 <= (2 scale)^3 - 1.)
+pri func lr_filter.run_gdf_cfg_ok() base.bool {
+    var qset : base.u32
+    qset = (this.gdf_ref ~mod* 6) ~mod+ this.gdf_qp
+    if (qset >= 36) or (this.gdf_tbad[0] <> 0) or (this.gdf_tbad[1] <> 0) or
+            (this.gdf_tbad[2] <> 0) or (this.gdf_tbad[3] <> 0) {
+        return false
+    }
+    if this.gdf_ref == 0 {
+        return qset <= 5
+    }
+    return qset >= 6
+}
+
+// L1 (proof). apply_run_gdf! replaces count >= 2 calls position!( r, c + b )
+// then apply!( A ), b = 0 .. count - 1, made by z37 for consecutive MIs of
+// one MI row, all in the tile column of MI c, after position!( r, c )
+// (this call's state) and with the same apply! arguments A: r_type 0,
+// enabled, use_gdf (post_lr_run_end in z37 checks this).
+//  (1) Each of those position! calls succeeds and sets the fields of this
+//      call except x = (c + b) * 4 = this.x + 4 b (and unit_col, which apply!
+//      does not read), with pc_class = 0 and ready = true: its arguments
+//      differ only in col, and the tile column (hence mi_col_start,
+//      mi_col_end, sx, ex) is the same.
+//  (2) No such apply! can fail when the prechecks below pass: ready; cdef,
+//      dst, curr >= plane_len; r_type 0 <= 2 and plane 0; no classify!, PC
+//      or NS (r_type 0); gdf_output! has no gbad group and gdf_finish
+//      returns clip1( .. ) <= max_sample <= 1023 (run_gdf_cfg_ok); and its
+//      dst checks hold because every sample offset is at most that of the
+//      run's last sample (row y + 3, column x + 4 count - 1), which is
+//      checked. So the old sequence only writes those 16 count samples.
+//  (3) gather_patch!( radius 6 ) of block b (w = h = 4) leaves every patch
+//      entry (i, j), i, j < 16, equal to S( (x_b + j) ~sat- 6, row i ), with
+//      the clamps, stripe test and source of sample( ) (P13a proof: reuse
+//      is exact). Here x_b + j = this.x + (4 b + j) without u32 wrap (this.x
+//      <= 0xFFFF), and wp[ 80 i + jw ] is computed by the same expressions
+//      (and the same sliding-read argument as gather_patch!) for jw = 4 b + j,
+//      so block b's patch entry (i, j) is wp[ 80 i + 4 b + j ].
+//  (4) Every patch index of gdf_gradients!, gdf_output! and gdf_finish is
+//      p = 16 row + col with col + dx in [ 0, 15 ] for each offset (dy, dx)
+//      used, so p + d is (row + dy, col + dx) and reads wp[ 80 (row + dy) +
+//      4 b + col + dx ]: the same values. The curve( ) quads, gradients,
+//      classes, k >= 18 sums, the P11 / P13b k < 18 terms and the gdf_finish
+//      tail are evaluated by the same expressions (sums modulo 2^32 in any
+//      order; signed_round, the zero clamp and clip1 in a branchless form
+//      that is equal for every u32 value). Restored is the patch centre.
+//  (5) The writes are those of the count apply! calls in their order (each
+//      guard below holds by (2)). Afterwards ready is false, as after the
+//      last apply!. patch, cross and their P13a records are not written,
+//      and the records are cleared, so a later gather re-reads everything
+//      (exact by P13a). gradient, weights and pc_class are rewritten by any
+//      later apply! before being read, and position! rewrites the rest.
+//  (6) Any precheck failure returns false before anything is written, and
+//      z37 then calls apply! for MI c as before.
+pri func lr_filter.apply_run_gdf!(curr: roslice base.u8, cdef: roslice base.u8, dst: slice base.u8,
+        r_type: base.u32, enabled: base.bool, use_gdf: base.bool, count: base.u32) base.bool {
+    var wp : array[1280] base.u32
+    // L1v: wps = wp << sh as u16; mc = 0x4000 - centre; cs = sum of cb16.
+    var paired : base.bool
+    var gidx : base.u32[..= 63]
+    var px : base.u32[..= 127]
+    var poff : base.u32[..= 508]
+    var svec : roslice base.u8
+    var mc : array[128] base.u16
+    var cs : array[128] base.u32
+    var ws0 : array[4] base.u32
+    var ws1 : array[4] base.u32
+    var ws2 : array[4] base.u32
+    var s0 : array[128] base.u32
+    var s1 : array[128] base.u32
+    var s2 : array[128] base.u32
+    var pa : array[64] base.u16
+    var pw0 : array[64] base.u16
+    var pw1 : array[64] base.u16
+    var pw2 : array[64] base.u16
+    var hw : base.u16
+    var cb16 : base.u16
+    var gs0 : array[64] base.u32
+    var gs1 : array[64] base.u32
+    var gs2 : array[64] base.u32
+    var rs : array[80] base.u32
+    // L1w: rs16 = rs << sh in u16 lanes; cvw selects them (kill switch).
+    var rs16 : array[80] base.u16
+    var cvw : base.bool
+    var ua : base.u16
+    var uz : base.u16
+    var uv : base.u16
+    var uw : base.u16
+    var qs : array[432] base.u32
+    var po : array[64] base.u32
+    var ov : array[256] base.u32
+    var n : base.u32[..= 16]
+    var nc : base.u32[..= 64]
+    var ncw : base.u32[..= 76]
+    var nt : base.u32[..= 66]
+    var ng : base.u32[..= 32]
+    var nq : base.u32[..= 33]
+    var required : base.u64
+    var boff : base.u64
+    var rowoff : base.u64
+    var off : base.u64
+    var src : roslice base.u8
+    var s : roslice base.u8
+    var dd : slice base.u8
+    var sxb : base.u32[..= 1]
+    var syb : base.u32[..= 1]
+    var stride : base.u32
+    var xlo : base.u32
+    var xhi : base.u32
+    var ylo : base.u32
+    var yhi : base.u32
+    var slo : base.u32
+    var shi : base.u32
+    var mask : base.u32
+    var sh : base.u32[..= 2]
+    var s4 : base.u32[..= 4]
+    var qset : base.u32
+    var bi : base.u32
+    var bz0 : base.u32
+    var bz1 : base.u32
+    var bz2 : base.u32
+    var scale : base.u32[..= 8]
+    var sc2 : base.u32
+    var smax : base.u32
+    var intra : base.bool
+    var ebase : base.u32
+    var rbits : base.u32[..= 4]
+    var rh : base.u32
+    var gsc : base.u32
+    var i : base.u32
+    var iq : base.u32[..= 15]
+    var j : base.u32
+    var jq : base.u32[..= 79]
+    var jw : base.u32[..= 3]
+    var x : base.u32
+    var y : base.u32
+    var v : base.u32
+    var rb : base.u32[..= 1200]
+    var dk : base.u32
+    var dq : base.u32[..= 3]
+    var cvm : base.u32[..= 255]
+    var cvp : base.u32[..= 255]
+    var rp : base.u32
+    var rq : base.u32[..= 2]
+    var ta : base.u32[..= 644]
+    var tb : base.u32[..= 724]
+    var tl : base.u32
+    var tq : base.u32[..= 71]
+    var za : base.u32
+    var va : base.u32
+    var sa : base.u32
+    var zb : base.u32
+    var vb : base.u32
+    var sb : base.u32
+    var qb : base.u32[..= 396]
+    var m : base.u32
+    var mq : base.u32[..= 35]
+    var b : base.u32
+    var bq : base.u32[..= 15]
+    var g : base.u32
+    var gq : base.u32[..= 3]
+    var gy : base.u32[..= 1]
+    var gx : base.u32[..= 1]
+    var qa : base.u32[..= 67]
+    var gv0 : base.u32
+    var gv1 : base.u32
+    var gv2 : base.u32
+    var gv3 : base.u32
+    var cls : base.u32
+    var gc : base.u32[..= 3]
+    var ti : base.u32[..= 66]
+    var comb : base.u32
+    var a0 : base.u32
+    var a1 : base.u32
+    var a2 : base.u32
+    var gi : base.u32[..= 63]
+    var hp : base.u32
+    var hq : base.u32[..= 1]
+    var i0 : base.u32[..= 2]
+    var cb0 : base.u32[..= 646]
+    var cb1 : base.u32[..= 726]
+    var gg : base.u32[..= 31]
+    var x2 : base.u32[..= 62]
+    var k : base.u32
+    var kq : base.u32[..= 17]
+    var e : base.u32[..= 480]
+    var tk : base.u32[..= 87]
+    var al : base.u32
+    var w0 : base.u32
+    var w1 : base.u32
+    var w2 : base.u32
+    var am0 : base.u32[..= 646]
+    var ap0 : base.u32[..= 1126]
+    var am1 : base.u32[..= 726]
+    var ap1 : base.u32[..= 1206]
+    var xc : base.u32
+    var xq : base.u32[..= 63]
+    var lo : base.u16
+    var hi : base.u16
+    var m0 : base.u16
+    var m1 : base.u16
+    var c1 : base.u16
+    var c2 : base.u16
+    var r2 : base.u32
+    var rq2 : base.u32[..= 1]
+    var ro : base.u32[..= 64]
+    var ir : base.u32[..= 3]
+    var cbr : base.u32[..= 726]
+    var tv : base.u32
+    var sg : base.u32
+    var mk : base.u32
+    var pv : base.u32
+    var idx : base.u32
+    var ev : base.u32
+    var er : base.u32
+
+    // L1 prechecks, see (2) and (6) above.
+    if (not this.ready) or (this.plane <> 0) or (not args.enabled) or (not args.use_gdf) or
+            (args.r_type <> 0) or (args.count < 2) or (args.count > 16) or
+            (this.w <> 4) or (this.h <> 4) or (this.x > 0xFFFF) or (this.y > 0xFFFF) or
+            (this.max_sample > 1023) or (not this.run_gdf_cfg_ok()) {
+        return false
+    }
+    required = this.plane_len
+    if (args.cdef.length() < required) or (args.dst.length() < required) or
+            (args.curr.length() < required) {
+        return false
+    }
+    n = args.count.min(no_more_than: 16)
+    nc = n * 4
+    ncw = nc + 12
+    nt = nc + 2
+    ng = n * 2
+    nq = ng + 1
+    sxb = this.sub_x & 1
+    syb = this.sub_y & 1
+    stride = this.luma_stride >> sxb
+    // The byte after the run's last sample (row y + 3, column x + nc - 1).
+    // No u64 wrap: y, x <= 0xFFFF and stride < 2^32.
+    boff = ((this.y ~mod+ 3) as base.u64) ~mod* (stride as base.u64)
+    boff = (boff ~mod+ ((this.x ~mod+ nc) as base.u64)) ~mod* 2
+    if boff > args.dst.length() {
+        return false
+    }
+    qset = (this.gdf_ref ~mod* 6) ~mod+ this.gdf_qp
+    bi = qset ~mod* 3
+    if bi >= 106 {
+        return false
+    }
+    bz0 = (LR_GDF_BIAS_PLUS_32768[bi] as base.u32) ~mod- 32768
+    bz1 = (LR_GDF_BIAS_PLUS_32768[bi + 1] as base.u32) ~mod- 32768
+    bz2 = (LR_GDF_BIAS_PLUS_32768[bi + 2] as base.u32) ~mod- 32768
+    scale = 5
+    intra = this.gdf_ref == 0
+    if intra {
+        scale = 8
+        ebase = qset ~mod* 4096
+    } else {
+        ebase = (qset ~mod- 6) ~mod* 1000
+    }
+    sc2 = scale * 2
+    smax = sc2 ~mod- 1
+    rbits = 2
+    rh = 2
+    sh = 0
+    s4 = 4
+    if this.depth == 8 {
+        rbits = 4
+        rh = 8
+        sh = 2
+        s4 = 2
+    }
+    gsc = this.gdf_scale
+    xlo = this.sx >> sxb
+    xhi = this.ex >> sxb
+    ylo = this.sy >> syb
+    yhi = this.ey >> syb
+    slo = this.stripe_lo >> syb
+    shi = this.stripe_hi >> syb
+    mask = this.max_sample
+    // L1w kill switch: cvw = false restores the old u32 curve( ) loop.
+    cvw = true
+
+    // L1v (proof). The k < 18 term loop runs in u16 lanes. Patch samples
+    // are v <= max_sample, and v << sh <= 1023 (sh = 2 only for depth 8,
+    // max_sample 255), so wps = (v << sh) & 0xFFFF = v << sh. With mc =
+    // 0x4000 - wps(centre) and alpha al <= 0x3FFF (checked here, before any
+    // write; else refuse), c = wps(p -/+ d) + mc = 0x4000 + D, |D| <= 1023,
+    // never wraps, and its clamp to [ 0x4000 - al, 0x4000 + al ] is 0x4000
+    // + clamp( D, -al, al ), the old u32 clamp minus 0xFC000. So c1 + c2 =
+    // 0x8000 + S, |S| <= 2046, and cb16 = clamp( c1 + c2, 0x7E00, 0x81FF ) -
+    // 0x7E00 = comb + 512 in [ 0, 1023 ], comb being the old term value.
+    // Weights: wb = (w + 32768) & 0xFFFF = the table entry, so w = wb -
+    // 32768 (mod 2^32). Then comb * w = cb16 * wb - 32768 cb16 - 512 w (mod
+    // 2^32), and summing over k: s = gs - 512 W( gc ) + sum cb16 * wb -
+    // 32768 cs, with W( gc ) = sum of the class's k < 18 weights (ws0..ws2
+    // below hold 512 W) and cs = sum of cb16. gs - 512 W seeds s, and the
+    // finish subtracts cs << 15. All sums are modulo 2^32 like the old ones.
+    g = 0
+    while g < 4 {
+        gq = g
+        g += 1
+        a0 = 0
+        a1 = 0
+        a2 = 0
+        k = 0
+        while k < 18 {
+            kq = k
+            k += 1
+            tk = (gq * 22) + kq
+            if this.gdf_ta[tk] > 0x3FFF {
+                return false
+            }
+            a0 ~mod+= this.gdf_tw0[tk]
+            a1 ~mod+= this.gdf_tw1[tk]
+            a2 ~mod+= this.gdf_tw2[tk]
+        }
+        ws0[gq] = a0 ~mod* 512
+        ws1[gq] = a1 ~mod* 512
+        ws2[gq] = a2 ~mod* 512
+    }
+
+    // (3) The wide patch: rows 0 .. 15, columns 0 .. ncw - 1 (row stride 80).
+    // Row part and fast path as in gather_patch! with js = 0, jend = ncw.
+    i = 0
+    while i < 16 {
+        iq = i
+        i += 1
+        y = (this.y ~mod+ iq) ~sat- 6
+        y = y.max(no_less_than: ylo)
+        y = y.min(no_more_than: yhi)
+        if y < slo {
+            y = y.max(no_less_than: slo ~sat- 2)
+            src = args.curr
+        } else if y > shi {
+            y = y.min(no_more_than: shi ~sat+ 2)
+            src = args.curr
+        } else {
+            src = args.cdef
+        }
+        rowoff = (y as base.u64) ~mod* (stride as base.u64)
+        rb = iq * 80
+        if (this.x <= 0xFFFF_0000) and (this.x >= (xlo ~sat+ 6)) and
+                ((this.x ~mod+ ncw) <= (xhi ~sat+ 7)) and
+                (rowoff < 0x4000_0000_0000_0000) {
+            x = this.x ~mod- 6
+            off = (rowoff ~mod+ (x as base.u64)) ~mod* 2
+            s = args.curr[.. 0]
+            if off <= src.length() {
+                s = src[off ..]
+            }
+            j = 0
+            while (j < ncw) and (j < 80) {
+                jq = j
+                j += 1
+                v = 0
+                if s.length() >= 2 {
+                    v = (s.peek_u16le() as base.u32) & mask
+                    s = s[2 ..]
+                }
+                wp[rb + jq] = v
+                this.gdf_patch[rb + jq] = ((v ~mod<< sh) & 0xFFFF) as base.u16
+            }
+        } else {
+            j = 0
+            while (j < ncw) and (j < 80) {
+                jq = j
+                j += 1
+                x = (this.x ~mod+ jq) ~sat- 6
+                x = x.max(no_less_than: xlo)
+                x = x.min(no_more_than: xhi)
+                v = 0
+                off = (rowoff ~mod+ (x as base.u64)) ~mod* 2
+                if off <= src.length() {
+                    s = src[off ..]
+                    if s.length() >= 2 {
+                        v = (s.peek_u16le() as base.u32) & mask
+                    }
+                }
+                wp[rb + jq] = v
+                this.gdf_patch[rb + jq] = ((v ~mod<< sh) & 0xFFFF) as base.u16
+            }
+        }
+    }
+
+    // (4) gdf_gradients! of all blocks: with t = 4 b + c, the curve( ) at
+    // patch (5 + r, 5 + c) of block b has its 3x3 top-left corner at wp
+    // index (4 + r) * 80 + 4 + t. rs[ t ] sums quad row rq (r = 2 rq, 2 rq +
+    // 1); qs[ (dq * 3 + rq) * 36 + m ] sums t = 2 m, 2 m + 1, which is quad
+    // (rq, m - 2 b) of block b for m in [ 2 b, 2 b + 2 ].
+    //
+    // L1w (proof). With cvw the curve( ) values come from wps in u16 lanes.
+    // Every wp entry is 0 (never written; locals are zeroed) or v & mask,
+    // mask = max_sample <= 1023 (precheck), and wps is written at the same
+    // indices with (v << sh) & 0xFFFF, sh <= 2, v << sh <= 4092: so wps =
+    // wp * 2^sh exactly at every index, and nothing writes wp or wps between
+    // (3) and here. For one curve( ) with neighbours at m, p and centre z:
+    // ua = this.gdf_patch[ m ] + this.gdf_patch[ p ] <= 8184 and uz = 2 this.gdf_patch[ z ] <= 8184 do not
+    // wrap, and Max( ua, uz ) ~mod- Min( ua, uz ) = |ua - uz| (no wrap: the
+    // u16 ~sat- form failed at clang on this host, N70, so the lead replaced
+    // it) = 2^sh |wp[ m ] + wp[ p ] - 2 wp[ z ]| = 2^sh times the old
+    // va (resp. vb), whose branchless u32 abs is exact for |x| <= 2046. So
+    // rs16[ t ] = uv + uw = 2^sh rs[ t ] <= 16368, and the pair sum below is
+    // 2^sh times the old qs entry, <= 32736 < 65536: no u16 wrap anywhere.
+    // Widened to u32 and shifted right by sh it is the old qs entry exactly.
+    // qs is the only output of this pass (rs, rs16 are scratch), so every
+    // later value is unchanged. Kill switch: cvw = false (see above).
+    dk = 0
+    while dk < 4 {
+        dq = dk
+        dk += 1
+        cvm = LRR_CV_OM[dq] & 255
+        cvp = LRR_CV_OP[dq] & 255
+        rp = 0
+        while rp < 3 {
+            rq = rp
+            rp += 1
+            ta = ((rq * 160) + 320) + 4
+            tb = ta + 80
+            qb = ((dq * 3) + rq) * 36
+            if cvw {
+                tl = 0
+                while (tl < nt) and (tl < 72) {
+                    tq = tl
+                    tl += 1
+                    ua = this.gdf_patch[(ta + cvm) + tq] ~mod+ this.gdf_patch[(ta + cvp) + tq]
+                    uz = this.gdf_patch[(ta + 81) + tq]
+                    uz = uz ~mod+ uz
+                    uv = ua.max(no_less_than: uz) ~mod- ua.min(no_more_than: uz)
+                    ua = this.gdf_patch[(tb + cvm) + tq] ~mod+ this.gdf_patch[(tb + cvp) + tq]
+                    uz = this.gdf_patch[(tb + 81) + tq]
+                    uz = uz ~mod+ uz
+                    uw = ua.max(no_less_than: uz) ~mod- ua.min(no_more_than: uz)
+                    rs16[tq] = uv ~mod+ uw
+                }
+                m = 0
+                while (m < nq) and (m < 36) {
+                    mq = m
+                    m += 1
+                    qs[qb + mq] = ((rs16[mq * 2] ~mod+ rs16[(mq * 2) + 1]) as base.u32) >> sh
+                }
+            } else {
+                tl = 0
+                while (tl < nt) and (tl < 72) {
+                    tq = tl
+                    tl += 1
+                    za = wp[(ta + 81) + tq]
+                    va = (wp[(ta + cvm) + tq] ~mod+ wp[(ta + cvp) + tq]) ~mod- (za ~mod* 2)
+                    sa = va >> 31
+                    va = (va ^ ((0 as base.u32) ~mod- sa)) ~mod+ sa
+                    zb = wp[(tb + 81) + tq]
+                    vb = (wp[(tb + cvm) + tq] ~mod+ wp[(tb + cvp) + tq]) ~mod- (zb ~mod* 2)
+                    sb = vb >> 31
+                    vb = (vb ^ ((0 as base.u32) ~mod- sb)) ~mod+ sb
+                    rs[tq] = va ~mod+ vb
+                }
+                m = 0
+                while (m < nq) and (m < 36) {
+                    mq = m
+                    m += 1
+                    qs[qb + mq] = rs[mq * 2] ~mod+ rs[(mq * 2) + 1]
+                }
+            }
+        }
+    }
+
+    // (4) gdf_output!'s class and k >= 18 sums of group g (gy = g >> 1, gx =
+    // g & 1) of block b, stored at 32 gy + 2 b + gx. Its gradient for
+    // direction dq is the sum of quads (gy, gx), (gy, gx + 1), (gy + 1, gx),
+    // (gy + 1, gx + 1), at qs[ dq * 108 + qa + 0, 1, 36, 37 ].
+    b = 0
+    while (b < n) and (b < 16) {
+        bq = b
+        b += 1
+        g = 0
+        while g < 4 {
+            gq = g
+            g += 1
+            gy = gq >> 1
+            gx = gq & 1
+            qa = (gy * 36) + ((bq * 2) + gx)
+            gv0 = (qs[qa] ~mod+ qs[qa + 1]) ~mod+ (qs[qa + 36] ~mod+ qs[qa + 37])
+            gv1 = (qs[qa + 108] ~mod+ qs[qa + 109]) ~mod+ (qs[qa + 144] ~mod+ qs[qa + 145])
+            gv2 = (qs[qa + 216] ~mod+ qs[qa + 217]) ~mod+ (qs[qa + 252] ~mod+ qs[qa + 253])
+            gv3 = (qs[qa + 324] ~mod+ qs[qa + 325]) ~mod+ (qs[qa + 360] ~mod+ qs[qa + 361])
+            cls = 0
+            if gv0 <= gv1 {
+                cls = 1
+            }
+            if gv2 <= gv3 {
+                cls |= 2
+            }
+            gc = cls & 3
+            ti = gc * 22
+            comb = gv0 >> s4
+            comb = comb.min(no_more_than: this.gdf_ta[ti + 18])
+            a0 = comb ~mod* this.gdf_tw0[ti + 18]
+            a1 = comb ~mod* this.gdf_tw1[ti + 18]
+            a2 = comb ~mod* this.gdf_tw2[ti + 18]
+            comb = gv1 >> s4
+            comb = comb.min(no_more_than: this.gdf_ta[ti + 19])
+            a0 ~mod+= comb ~mod* this.gdf_tw0[ti + 19]
+            a1 ~mod+= comb ~mod* this.gdf_tw1[ti + 19]
+            a2 ~mod+= comb ~mod* this.gdf_tw2[ti + 19]
+            comb = gv2 >> s4
+            comb = comb.min(no_more_than: this.gdf_ta[ti + 20])
+            a0 ~mod+= comb ~mod* this.gdf_tw0[ti + 20]
+            a1 ~mod+= comb ~mod* this.gdf_tw1[ti + 20]
+            a2 ~mod+= comb ~mod* this.gdf_tw2[ti + 20]
+            comb = gv3 >> s4
+            comb = comb.min(no_more_than: this.gdf_ta[ti + 21])
+            a0 ~mod+= comb ~mod* this.gdf_tw0[ti + 21]
+            a1 ~mod+= comb ~mod* this.gdf_tw1[ti + 21]
+            a2 ~mod+= comb ~mod* this.gdf_tw2[ti + 21]
+            gi = (gy * 32) + ((bq * 2) + gx)
+            this.gdf_cl[gi] = gc
+            gs0[gi] = a0
+            gs1[gi] = a1
+            gs2[gi] = a2
+        }
+    }
+
+    // (4) Group row hq holds block rows i0 = 2 hq and i0 + 1. Sample (i, j)
+    // of block b is run column X = 4 b + j, in group column X >> 1, with the
+    // patch centre at wp[ 486 + 80 i + X ] and p -/+ d at that index -/+
+    // LRR_GDF_E[ k ]. The k < 18 terms use the P11 / P13b expressions with
+    // the group's alpha and weights copied to columns 2 G and 2 G + 1, and
+    // start from the group's k >= 18 sums. Then the gdf_finish tail.
+    hp = 0
+    while hp < 2 {
+        hq = hp
+        hp += 1
+        i0 = hq * 2
+        // A successful vector path returns the signed k < 18 sums
+        // without the L1v biases. Add the common k >= 18 group seeds.
+        // All active patch and class entries were populated in this
+        // run. Any failure before completing both rows restarts them
+        // from the original scalar loop with no frame writes.
+        paired = this.gdf_pair!(hq: hq, nc: nc)
+        if paired {
+            r2 = 0
+            while r2 < 2 {
+                rq2 = r2
+                r2 += 1
+                xc = 0
+                while (xc < nc) and (xc < 64) {
+                    xq = xc
+                    xc += 1
+                    gidx = (hq * 32) + (xq >> 1)
+                    px = (rq2 * 64) + xq
+                    poff = px * 4
+                    cs[px] = 0
+                    svec = this.gdf_ps[0][poff ..]
+                    if svec.length() < 4 {
+                        return false
+                    }
+                    s0[px] = gs0[gidx] ~mod+ svec.peek_u32le()
+                    svec = this.gdf_ps[1][poff ..]
+                    if svec.length() < 4 {
+                        return false
+                    }
+                    s1[px] = gs1[gidx] ~mod+ svec.peek_u32le()
+                    svec = this.gdf_ps[2][poff ..]
+                    if svec.length() < 4 {
+                        return false
+                    }
+                    s2[px] = gs2[gidx] ~mod+ svec.peek_u32le()
+                }
+            }
+        } else {
+            cb0 = (i0 * 80) + 486
+            cb1 = cb0 + 80
+            xc = 0
+            while (xc < nc) and (xc < 64) {
+                xq = xc
+                xc += 1
+                mc[xq] = (0x4000 as base.u16) ~mod- this.gdf_patch[cb0 + xq]
+                mc[64 + xq] = (0x4000 as base.u16) ~mod- this.gdf_patch[cb1 + xq]
+                cs[xq] = 0
+                cs[64 + xq] = 0
+            }
+            g = 0
+            while (g < ng) and (g < 32) {
+                gg = g
+                g += 1
+                gi = (hq * 32) + gg
+                x2 = gg * 2
+                gc = this.gdf_cl[gi] & 3
+                a0 = gs0[gi] ~mod- ws0[gc]
+                a1 = gs1[gi] ~mod- ws1[gc]
+                a2 = gs2[gi] ~mod- ws2[gc]
+                s0[x2] = a0
+                s0[x2 + 1] = a0
+                s0[x2 + 64] = a0
+                s0[x2 + 65] = a0
+                s1[x2] = a1
+                s1[x2 + 1] = a1
+                s1[x2 + 64] = a1
+                s1[x2 + 65] = a1
+                s2[x2] = a2
+                s2[x2 + 1] = a2
+                s2[x2 + 64] = a2
+                s2[x2 + 65] = a2
+            }
+            k = 0
+            while k < 18 {
+                kq = k
+                k += 1
+                e = LRR_GDF_E[kq].min(no_more_than: 480)
+                g = 0
+                while (g < ng) and (g < 32) {
+                    gg = g
+                    g += 1
+                    gc = this.gdf_cl[(hq * 32) + gg] & 3
+                    tk = (gc * 22) + kq
+                    x2 = gg * 2
+                    al = this.gdf_ta[tk]
+                    hw = (al & 0xFFFF) as base.u16
+                    pa[x2] = hw
+                    pa[x2 + 1] = hw
+                    w0 = this.gdf_tw0[tk]
+                    hw = ((w0 ~mod+ 32768) & 0xFFFF) as base.u16
+                    pw0[x2] = hw
+                    pw0[x2 + 1] = hw
+                    w1 = this.gdf_tw1[tk]
+                    hw = ((w1 ~mod+ 32768) & 0xFFFF) as base.u16
+                    pw1[x2] = hw
+                    pw1[x2 + 1] = hw
+                    w2 = this.gdf_tw2[tk]
+                    hw = ((w2 ~mod+ 32768) & 0xFFFF) as base.u16
+                    pw2[x2] = hw
+                    pw2[x2 + 1] = hw
+                }
+                am0 = (486 - e) + (i0 * 80)
+                ap0 = (486 + e) + (i0 * 80)
+                am1 = am0 + 80
+                ap1 = ap0 + 80
+                xc = 0
+                while (xc < nc) and (xc < 64) {
+                    xq = xc
+                    xc += 1
+                    // L1v: u16 lanes, see the proof before (3).
+                    lo = (0x4000 as base.u16) ~mod- pa[xq]
+                    hi = (0x4000 as base.u16) ~mod+ pa[xq]
+                    w0 = pw0[xq] as base.u32
+                    w1 = pw1[xq] as base.u32
+                    w2 = pw2[xq] as base.u32
+                    m0 = mc[xq]
+                    c1 = this.gdf_patch[am0 + xq] ~mod+ m0
+                    c1 = c1.max(no_less_than: lo)
+                    c1 = c1.min(no_more_than: hi)
+                    c2 = this.gdf_patch[ap0 + xq] ~mod+ m0
+                    c2 = c2.max(no_less_than: lo)
+                    c2 = c2.min(no_more_than: hi)
+                    cb16 = c1 ~mod+ c2
+                    cb16 = cb16.max(no_less_than: 0x7E00)
+                    cb16 = cb16.min(no_more_than: 0x81FF)
+                    cb16 = cb16 ~mod- 0x7E00
+                    cs[xq] ~mod+= (cb16 as base.u32)
+                    s0[xq] ~mod+= (cb16 as base.u32) ~mod* w0
+                    s1[xq] ~mod+= (cb16 as base.u32) ~mod* w1
+                    s2[xq] ~mod+= (cb16 as base.u32) ~mod* w2
+                    m1 = mc[64 + xq]
+                    c1 = this.gdf_patch[am1 + xq] ~mod+ m1
+                    c1 = c1.max(no_less_than: lo)
+                    c1 = c1.min(no_more_than: hi)
+                    c2 = this.gdf_patch[ap1 + xq] ~mod+ m1
+                    c2 = c2.max(no_less_than: lo)
+                    c2 = c2.min(no_more_than: hi)
+                    cb16 = c1 ~mod+ c2
+                    cb16 = cb16.max(no_less_than: 0x7E00)
+                    cb16 = cb16.min(no_more_than: 0x81FF)
+                    cb16 = cb16 ~mod- 0x7E00
+                    cs[64 + xq] ~mod+= (cb16 as base.u32)
+                    s0[64 + xq] ~mod+= (cb16 as base.u32) ~mod* w0
+                    s1[64 + xq] ~mod+= (cb16 as base.u32) ~mod* w1
+                    s2[64 + xq] ~mod+= (cb16 as base.u32) ~mod* w2
+                }
+            }
+        }
+        // gdf_finish: signed_round( u, 15 ) = (((u ^ mk) + sg + 2^14) >> 15
+        // ^ mk) + sg with sg = u >> 31, mk = -sg; "if v >= 2^31 { v = 0 }" is
+        // v & ((v >> 31) - 1); clip1( v ) is Min( v, max_sample ) & ((v >> 31)
+        // - 1). The error-table index is always in range (run_gdf_cfg_ok).
+        r2 = 0
+        while r2 < 2 {
+            rq2 = r2
+            r2 += 1
+            ro = rq2 * 64
+            ir = i0 + rq2
+            cbr = (ir * 80) + 486
+            xc = 0
+            while (xc < nc) and (xc < 64) {
+                xq = xc
+                xc += 1
+                // L1v: remove the 32768 cs part of the sums (proof before (3)).
+                er = cs[ro + xq] ~mod<< 15
+                s0[ro + xq] ~mod-= er
+                s1[ro + xq] ~mod-= er
+                s2[ro + xq] ~mod-= er
+                tv = (s0[ro + xq] ~mod+ bz0) ~mod* scale
+                sg = tv >> 31
+                mk = (0 as base.u32) ~mod- sg
+                tv = (((tv ^ mk) ~mod+ sg) ~mod+ 0x4000) >> 15
+                tv = ((tv ^ mk) ~mod+ sg) ~mod+ scale
+                tv = tv & ((tv >> 31) ~mod- 1)
+                pv = tv.min(no_more_than: smax)
+                tv = (s1[ro + xq] ~mod+ bz1) ~mod* scale
+                sg = tv >> 31
+                mk = (0 as base.u32) ~mod- sg
+                tv = (((tv ^ mk) ~mod+ sg) ~mod+ 0x4000) >> 15
+                tv = ((tv ^ mk) ~mod+ sg) ~mod+ scale
+                tv = tv & ((tv >> 31) ~mod- 1)
+                pv = (pv ~mod* sc2) ~mod+ tv.min(no_more_than: smax)
+                tv = (s2[ro + xq] ~mod+ bz2) ~mod* scale
+                sg = tv >> 31
+                mk = (0 as base.u32) ~mod- sg
+                tv = (((tv ^ mk) ~mod+ sg) ~mod+ 0x4000) >> 15
+                tv = ((tv ^ mk) ~mod+ sg) ~mod+ scale
+                tv = tv & ((tv >> 31) ~mod- 1)
+                pv = (pv ~mod* sc2) ~mod+ tv.min(no_more_than: smax)
+                po[xq] = pv
+            }
+            xc = 0
+            while (xc < nc) and (xc < 64) {
+                xq = xc
+                xc += 1
+                idx = ebase ~mod+ po[xq]
+                ev = 128
+                if intra {
+                    if idx < 24576 {
+                        ev = LR_GDF_INTRA_ERROR_PLUS_128[idx] as base.u32
+                    }
+                } else if idx < 30000 {
+                    ev = LR_GDF_INTER_ERROR_PLUS_128[idx] as base.u32
+                }
+                er = (ev ~mod- 128) ~mod* gsc
+                sg = er >> 31
+                mk = (0 as base.u32) ~mod- sg
+                er = (((er ^ mk) ~mod+ sg) ~mod+ rh) >> rbits
+                er = (er ^ mk) ~mod+ sg
+                v = wp[cbr + xq] ~mod+ er
+                v = v.min(no_more_than: mask) & ((v >> 31) ~mod- 1)
+                ov[(ir * 64) + xq] = v
+            }
+        }
+    }
+
+    // (5) The writes, block by block, row by row, in apply!'s order.
+    b = 0
+    while (b < n) and (b < 16) {
+        bq = b
+        b += 1
+        i = 0
+        while i < 4 {
+            ir = i
+            i += 1
+            boff = (this.y ~mod+ ir) as base.u64
+            boff = ((boff ~mod* (stride as base.u64)) ~mod+ ((this.x ~mod+ (bq * 4)) as base.u64)) ~mod* 2
+            if boff <= args.dst.length() {
+                dd = args.dst[boff ..]
+                j = 0
+                while j < 4 {
+                    jw = j
+                    j += 1
+                    if dd.length() >= 2 {
+                        dd[.. 2].poke_u16le!(a: (ov[((ir * 64) + (bq * 4)) + jw] & 0xFFFF) as base.u16)
+                        dd = dd[2 ..]
+                    }
+                }
+            }
+        }
+    }
+    this.ready = false
+    this.rk_ok[0] = 0
+    this.rk_ok[1] = 0
+    return true
+}

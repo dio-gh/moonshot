@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include "vp9display.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -62,8 +63,13 @@ double vp9_next_refresh_within(struct vp9_display_rate rate, double now, double 
   }
   double period = (double)rate.denominator / rate.numerator;
   double elapsed = now - last_sync;
-  if (elapsed >= max_age) return now;
-  return last_sync + (floor(elapsed / period) + 1) * period;
+  // Converting both QPC readings to seconds can put an exact boundary
+  // just below an integral period. The current refresh is already spent.
+  // Resolve only rounding at the scale of these timestamps.
+  double roundoff = (2 * DBL_EPSILON) * now;
+  if (max_age - elapsed <= roundoff) return now;
+  double next = last_sync + (floor(elapsed / period) + 1) * period;
+  return next - now <= roundoff ? next + period : next;
 }
 
 double vp9_next_refresh(struct vp9_display_rate rate, double now, double last_sync) {

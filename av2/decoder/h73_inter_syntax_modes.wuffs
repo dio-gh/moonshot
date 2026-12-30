@@ -1,0 +1,341 @@
+// §5.20.7.14 read_motion_mode (with
+// motion_mode_allowed), §5.20.7.15 read_interintra_mode, §5.20.7.16
+// read_compound_type, §5.20.7.17 read_refinemv and §5.20.7.18
+// read_wedge_mode, with the §8.3.2 contexts of their elements.
+
+// motion_mode_allowed( isCompound ) of §5.20.7.14 -> mv.allowed_motion_modes.
+pri func mv_state.syn_motion_mode_allowed!(is_compound: base.bool) {
+    var i : base.u32
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+
+    i = 0
+    while i < 5 {
+        this.allowed_motion_modes[i] = false
+        i += 1
+    }
+    if this.y_mode == WARPMV {
+        this.allowed_motion_modes[DELTAWARP] = true
+        return nothing
+    }
+    if this.y_mode == WARP_NEWMV {
+        this.allowed_motion_modes[LOCALWARP] = this.warp_sample_found[0]
+        this.allowed_motion_modes[EXTENDWARP] = this.warp_sample_found[0]
+        this.allowed_motion_modes[DELTAWARP] = true
+        return nothing
+    }
+    if this.skip_mode or (this.ref_frame[0] == INTRA_FRAME) or this.use_bawp or
+            (this.ref_frame[0] == TIP_FRAME) or this.seg_skip_or_globalmv or
+            (args.is_compound and this.syn_is_thin()) {
+        return nothing
+    }
+    bw = this.syn_bw()
+    bh = this.syn_bh()
+    this.allowed_motion_modes[INTERINTRA] = (not args.is_compound) and (this.mi_size >= BLOCK_8X8) and
+            (bw <= 64) and (bh <= 64)
+    if this.ref_frame[0] == this.ref_frame[1] {
+        return nothing
+    }
+    if (not this.force_integer_mv) and ((this.y_mode == GLOBALMV) or (this.y_mode == GLOBAL_GLOBALMV)) and
+            (this.gmtype(r: this.ref_frame[0]) > IDENTITY) {
+        return nothing
+    }
+    if not this.syn_large() {
+        return nothing
+    }
+    this.allowed_motion_modes[LOCALWARP] = (not this.force_integer_mv) and (this.y_mode == NEW_NEWMV) and
+            (not this.use_optflow) and (this.opfl_refine_type <> REFINE_ALL) and
+            this.warp_sample_found[0] and this.warp_sample_found[1]
+}
+
+// MotionModes[ NPos[ n ] ] statistics for use_local_warp / use_extend_warp.
+pri func mv_state.syn_warp_ctx(wb: roslice base.u8, local: base.bool) base.u32[..= 4] {
+    var n : base.u32
+    var m : base.u32[..= 255]
+    var c : base.u32[..= 4]
+    var has_warp : base.bool
+    n = 0
+    while n < 2 {
+        if n >= this.nnum {
+            break
+        }
+        m = this.mi_byte(wb: args.wb, row: this.npos_row[n] as base.i32,
+                col: this.npos_col[n] as base.i32, field: MVS_MOTION_MODE)
+        if m >= LOCALWARP {
+            has_warp = true
+            if (not args.local) and (c < 4) {
+                c += 1
+            }
+        }
+        if args.local and (m == LOCALWARP) and (c < 4) {
+            c += 1
+        }
+        n += 1
+    }
+    if args.local and has_warp and (c < 4) {
+        c += 1
+    }
+    return c
+}
+
+// read_wedge_mode( ) of §5.20.7.18 -> mv.wedge_index.
+pri func decoder.mv_read_wedge_mode!(src: roslice base.u8) base.status {
+    var quad : base.u32[..= 7]
+    var ang : base.u32[..= 7]
+    var wedge_angle : base.u32[..= 19]
+    var dist : base.u32[..= 3]
+    var v : base.u32[..= 7]
+    var wi : base.u32[..= 255]
+
+    v = this.mv_sym!(src: args.src, row: CDF_WEDGE_QUAD, n: CDF_WEDGE_QUAD_N)
+    quad = v.min(no_more_than: 3)
+    v = this.mv_sym!(src: args.src, row: CDF_WEDGE_ANGLE + quad, n: CDF_WEDGE_ANGLE_N)
+    ang = v.min(no_more_than: 4)
+    wedge_angle = (quad * 5) + ang
+    if (wedge_angle >= H_WEDGE_ANGLES) or (wedge_angle == WEDGE_90) or (wedge_angle == WEDGE_0) {
+        v = this.mv_sym!(src: args.src, row: CDF_WEDGE_DIST_2, n: CDF_WEDGE_DIST_2_N)
+        dist = v.min(no_more_than: 2) + 1
+    } else {
+        v = this.mv_sym!(src: args.src, row: CDF_WEDGE_DIST_1, n: CDF_WEDGE_DIST_1_N)
+        dist = v.min(no_more_than: 3)
+    }
+    wi = WEDGE_ANGLE_DIST_2_INDEX[wedge_angle][dist]
+    if wi > 67 {
+        return "#bad AV2 bitstream"
+    }
+    this.mv.wedge_index = wi
+    return ok
+}
+
+// read_interintra_mode( isWarp ) of §5.20.7.15. When inter_intra becomes 1
+// the caller (TP) must also apply AngleDeltaY = 0, AngleDeltaUV = 0 and
+// UVMode = DC_PRED.
+pri func decoder.mv_read_interintra_mode!(src: roslice base.u8, is_warp: base.bool) base.status {
+    var sg : base.u32[..= 3]
+    var v : base.u32[..= 7]
+    var status : base.status
+
+    sg = SIZE_GROUP[this.mv.mi_size]
+    if args.is_warp {
+        if (this.mv.syn_bw() <= 64) and (this.mv.syn_bh() <= 64) {
+            this.mv.inter_intra = this.mv_bool!(src: args.src, row: CDF_WARP_INTER_INTRA + sg)
+        } else {
+            this.mv.inter_intra = false
+        }
+    } else {
+        this.mv.inter_intra = this.mv_bool!(src: args.src, row: CDF_INTER_INTRA + sg)
+    }
+    if this.mv.inter_intra {
+        v = this.mv_sym!(src: args.src, row: CDF_INTER_INTRA_MODE + sg, n: CDF_INTER_INTRA_MODE_N)
+        this.mv.interintra_mode = v.min(no_more_than: 3)
+        this.mv.ref_frame[1] = INTRA_FRAME
+        if WEDGE_BITS[this.mv.mi_size] == 0 {
+            this.mv.wedge_interintra = false
+        } else {
+            this.mv.wedge_interintra = this.mv_bool!(src: args.src, row: CDF_WEDGE_INTER_INTRA)
+        }
+        if this.mv.wedge_interintra {
+            status = this.mv_read_wedge_mode!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            this.mv.wedge_sign = 0
+        }
+    }
+    return ok
+}
+
+// read_motion_mode( isCompound ) of §5.20.7.14 -> mv.motion_mode.
+pri func decoder.mv_read_motion_mode!(src: roslice base.u8, wb: roslice base.u8, is_compound: base.bool) base.status {
+    var local_allowed : base.bool
+    var extend_allowed : base.bool
+    var ctx : base.u32[..= 4]
+    var status : base.status
+
+    this.mv.syn_motion_mode_allowed!(is_compound: args.is_compound)
+    this.mv.inter_intra = false
+    this.mv.use_local_warp = false
+    this.mv.use_extend_warp = false
+    local_allowed = this.mv.allowed_motion_modes[LOCALWARP] and
+            (this.mv.frame_enabled_motion_modes[LOCALWARP] <> 0)
+    if this.mv.y_mode == WARPMV {
+        this.mv.motion_mode = DELTAWARP
+        return ok
+    }
+    if this.mv.y_mode == WARP_NEWMV {
+        extend_allowed = this.mv.allowed_motion_modes[EXTENDWARP] and
+                (this.mv.frame_enabled_motion_modes[EXTENDWARP] <> 0)
+        if extend_allowed {
+            ctx = this.mv.syn_warp_ctx(wb: args.wb, local: false)
+            this.mv.use_extend_warp = this.mv_bool!(src: args.src,
+                    row: CDF_USE_EXTEND_WARP + ctx.min(no_more_than: 2))
+            if this.mv.use_extend_warp {
+                this.mv.motion_mode = EXTENDWARP
+                return ok
+            }
+        }
+        if local_allowed {
+            ctx = this.mv.syn_warp_ctx(wb: args.wb, local: true)
+            this.mv.use_local_warp = this.mv_bool!(src: args.src,
+                    row: CDF_USE_LOCAL_WARP + ctx.min(no_more_than: 3))
+            if this.mv.use_local_warp {
+                this.mv.motion_mode = LOCALWARP
+                return ok
+            }
+        }
+        this.mv.motion_mode = DELTAWARP
+        return ok
+    }
+    if this.mv.allowed_motion_modes[INTERINTRA] and (this.mv.frame_enabled_motion_modes[INTERINTRA] <> 0) {
+        status = this.mv_read_interintra_mode!(src: args.src, is_warp: false)
+        if not status.is_ok() {
+            return status
+        }
+        if this.mv.inter_intra {
+            this.mv.motion_mode = INTERINTRA
+            return ok
+        }
+    }
+    if local_allowed {
+        ctx = this.mv.syn_warp_ctx(wb: args.wb, local: true)
+        this.mv.use_local_warp = this.mv_bool!(src: args.src,
+                row: CDF_USE_LOCAL_WARP + ctx.min(no_more_than: 3))
+        if this.mv.use_local_warp {
+            this.mv.motion_mode = LOCALWARP
+            return ok
+        }
+    }
+    this.mv.motion_mode = SIMPLE
+    return ok
+}
+
+// read_refinemv( isCompound ) of §5.20.7.17.
+pri func decoder.mv_read_refinemv!(src: roslice base.u8, is_compound: base.bool) {
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var t : base.u32[..= 25]
+    var ctx : base.u32[..= 31]
+
+    this.mv.use_refinemv = false
+    this.mv.decided_against_refinemv = false
+    bw = this.mv.syn_bw()
+    bh = this.mv.syn_bh()
+    if this.mv.enable_refinemv and args.is_compound and ((bw >= 16) or (bh >= 16)) and
+            (bw >= 8) and (bh >= 8) and this.mv.syn_is_refinemv_allowed_mode() and
+            this.mv.syn_is_refinemv_allowed_reference() {
+        if this.mv.syn_is_switchable_refinemv() {
+            // ctx = 1 + ( YMode - NEAR_NEARMV ) + 6 * use_optflow, minus 1 if
+            // use_optflow && YMode > GLOBAL_GLOBALMV (§8.3.2).
+            t = 1 + (this.mv.y_mode ~sat- NEAR_NEARMV)
+            ctx = t
+            if this.mv.use_optflow {
+                if this.mv.y_mode > GLOBAL_GLOBALMV {
+                    ctx = t + 5
+                } else {
+                    ctx = t + 6
+                }
+            }
+            this.mv.use_refinemv = this.mv_bool!(src: args.src,
+                    row: CDF_USE_REFINEMV + ctx.min(no_more_than: REFINEMV_CONTEXTS - 1))
+        } else {
+            this.mv.use_refinemv = true
+        }
+    }
+}
+
+// read_compound_type( isCompound ) of §5.20.7.16.
+pri func decoder.mv_read_compound_type!(src: roslice base.u8, wb: roslice base.u8, is_compound: base.bool) base.status {
+    var n : base.u32[..= 4]
+    var bck : base.u32[..= 127]
+    var fwd : base.u32[..= 127]
+    var offset : base.u32[..= 1]
+    var c0 : base.u32[..= 2]
+    var c1 : base.u32[..= 2]
+    var cx : base.u32[..= 2]
+    var k : base.u32
+    var b : base.u32[..= 255]
+    var mn : base.u32[..= 2]
+    var ctx : base.u32[..= 11]
+    var v : base.u32[..= 7]
+    var bit : base.u32[..= 1]
+    var status : base.status
+
+    this.mv.comp_group_idx = 0
+    if this.mv.skip_mode or this.mv.use_optflow or ((this.mv.y_mode == JOINT_NEWMV) and this.mv.use_amvd) or
+            (this.mv.use_refinemv and this.mv.syn_is_switchable_refinemv()) {
+        this.mv.compound_type = COMPOUND_AVERAGE
+        return ok
+    }
+    if args.is_compound {
+        n = WEDGE_BITS[this.mv.mi_size]
+        if this.mv.enable_masked_compound and (not this.mv.syn_is_thin()) {
+            // comp_group_idx ctx (§8.3.2).
+            bck = this.mv.syn_abs_dist(a: this.mv.order_hint, b: this.mv.oh(r: this.mv.ref_frame[1]))
+            fwd = this.mv.syn_abs_dist(a: this.mv.oh(r: this.mv.ref_frame[0]), b: this.mv.order_hint)
+            offset = 0
+            if fwd == bck {
+                offset = 1
+            }
+            k = 0
+            while k < 2 {
+                cx = 0
+                if k < this.mv.nnum_buf {
+                    if not this.mv.n_single[k] {
+                        b = this.mv.mi_byte(wb: args.wb, row: this.mv.npos_buf_row[k] as base.i32,
+                                col: this.mv.npos_buf_col[k] as base.i32, field: MVS_COMP_GROUP)
+                        cx = b.min(no_more_than: 1)
+                    } else if this.mv.n_ref_frame[k][0] == this.mv.furthest_future {
+                        cx = 2
+                    }
+                }
+                if k == 0 {
+                    c0 = cx
+                } else {
+                    c1 = cx
+                }
+                k += 1
+            }
+            mn = c0.min(no_more_than: c1)
+            ctx = c0 + c1 + (offset * 6)
+            if mn > 0 {
+                ctx = c0 + c1 + (offset * 6) + 1
+            }
+            v = this.mv_sym!(src: args.src, row: CDF_COMP_GROUP_IDX + ctx, n: CDF_COMP_GROUP_IDX_N)
+            this.mv.comp_group_idx = v.min(no_more_than: 1)
+            if (this.mv.comp_group_idx <> 0) and this.mv.use_refinemv {
+                this.mv.decided_against_refinemv = true
+                this.mv.use_refinemv = false
+            }
+        }
+        if this.mv.comp_group_idx == 0 {
+            this.mv.compound_type = COMPOUND_AVERAGE
+        } else if n == 0 {
+            this.mv.compound_type = COMPOUND_DIFFWTD
+        } else {
+            v = this.mv_sym!(src: args.src, row: CDF_COMPOUND_TYPE, n: CDF_COMPOUND_TYPE_N)
+            this.mv.compound_type = v.min(no_more_than: 1)
+        }
+        if this.mv.compound_type == COMPOUND_WEDGE {
+            status = this.mv_read_wedge_mode!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            bit = this.mv_bit!(src: args.src)
+            this.mv.wedge_sign = bit
+        } else if this.mv.compound_type == COMPOUND_DIFFWTD {
+            bit = this.mv_bit!(src: args.src)
+            this.mv.mask_type = bit
+        }
+    } else {
+        if this.mv.inter_intra {
+            if this.mv.wedge_interintra {
+                this.mv.compound_type = COMPOUND_WEDGE
+            } else {
+                this.mv.compound_type = COMPOUND_INTRA
+            }
+        } else {
+            this.mv.compound_type = COMPOUND_AVERAGE
+        }
+    }
+    return ok
+}

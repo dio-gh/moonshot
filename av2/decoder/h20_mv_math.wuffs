@@ -1,0 +1,645 @@
+// Owner: MV. Exact integer helpers shared by the MV processes: rounding,
+// clamping, projection, precision lowering and warp-model arithmetic.
+//
+// Helpers that produce a motion vector write it to this.t_mv[0] (row) and
+// this.t_mv[1] (col). Helpers operating on a warp model use this.t_params.
+// All intermediate values are computed in base.i64 with explicit ranges.
+
+// Round2Signed( x, n ) of §4.7 for |x| <= 2^62 and n <= 62.
+pri func mv_state.round2signed(x: base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000],
+        n: base.u32[..= 62]) base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000] {
+    var u : base.u64[..= 0x4000_0000_0000_0000]
+    var h : base.u64[..= 0x2000_0000_0000_0000]
+    var q : base.u64[..= 0x6000_0000_0000_0000]
+
+    if args.n == 0 {
+        return args.x
+    }
+    h = ((1 as base.u64) << args.n) >> 1
+    if args.x >= 0 {
+        u = args.x as base.u64
+        q = (u + h) >> args.n
+        return q as base.i64
+    }
+    u = (0 - args.x) as base.u64
+    q = (u + h) >> args.n
+    return 0 - (q as base.i64)
+}
+
+// Round2( x, n ) of §4.7 for signed x: ( x + 2^(n-1) ) >> n with the
+// arithmetic (floor) shift of §4.5, |x| <= 2^60, n <= 59.
+pri func mv_state.round2_floor(x: base.i64[-0x1000_0000_0000_0000 ..= 0x1000_0000_0000_0000],
+        n: base.u32[..= 59]) base.i64[-0x1800_0000_0000_0000 ..= 0x1800_0000_0000_0000] {
+    var p : base.u64[..= 0x0800_0000_0000_0000]
+    var h : base.u64[..= 0x0400_0000_0000_0000]
+    var y : base.i64[-0x1000_0000_0000_0000 ..= 0x1400_0000_0000_0000]
+    var u : base.u64[..= 0x1800_0000_0000_0000]
+    var q : base.u64[..= 0x1800_0000_0000_0000]
+
+    if args.n == 0 {
+        return args.x
+    }
+    p = (1 as base.u64) << args.n
+    h = p >> 1
+    y = args.x + (h as base.i64)
+    if y >= 0 {
+        u = y as base.u64
+        q = u >> args.n
+        return q as base.i64
+    }
+    // floor( y / 2^n ) == -( ( -y + 2^n - 1 ) >> n ) for y < 0.
+    u = ((0 - y) as base.u64) + (p ~sat- 1)
+    q = u >> args.n
+    return 0 - (q as base.i64)
+}
+
+// Clip3( MV_LOW + 1, MV_UPP - 1, v ).
+pri func mv_state.clip_mv(v: base.i64) base.i32[-65535 ..= 65535] {
+    var c : base.i64[-65535 ..= 65535]
+    c = this.limit_mv(v: args.v)
+    return c as base.i32
+}
+
+// get_relative_dist( a, b ) of §5.18.3.1 (AV2 order hints are absolute;
+// RESTRICTED_OH (-1) handling per §5.18.3.1).
+pri func mv_state.get_relative_dist(a: base.i32, b: base.i32) base.i32[-127 ..= 127] {
+    var t : base.i64
+    var d : base.i64[-127 ..= 127]
+    if (args.a == (0 - 1)) and (args.b == (0 - 1)) {
+        return 0
+    } else if args.a == (0 - 1) {
+        return 127
+    } else if args.b == (0 - 1) {
+        return 0 - 127
+    }
+    t = (args.a as base.i64) - (args.b as base.i64)
+    d = this.limit_dist(v: t)
+    return d as base.i32
+}
+
+// OrderHints[ ref ], with RESTRICTED_OH for out-of-range ref values (which
+// only non-conforming streams can produce).
+pri func mv_state.oh(r: base.u32) base.i32 {
+    if args.r < 8 {
+        return this.order_hints[args.r]
+    }
+    return 0 - 1
+}
+
+// FrameDistance[ ref ] (0 for TIP_FRAME and invalid values).
+pri func mv_state.fdist(r: base.u32) base.i32 {
+    if args.r < 8 {
+        return this.frame_distance[args.r]
+    }
+    return 0
+}
+
+// GmType[ ref ] (IDENTITY for TIP_FRAME and invalid values).
+pri func mv_state.gmtype(r: base.u32) base.u32[..= 3] {
+    if args.r < 8 {
+        return this.gm_type[args.r]
+    }
+    return 0
+}
+
+// is_inter_ref_frame( ref ) of §5.20.7.6: 0 ..= TIP_FRAME.
+pri func mv_state.is_inter_ref(r: base.u32) base.bool {
+    return args.r < 8
+}
+
+// §7.9.4 get_mv_projection( mv, numerator, denominator ) -> this.t_mv.
+// A negative denominator (non-conforming) is treated as 0.
+pri func mv_state.get_mv_projection!(mv0: base.i32, mv1: base.i32, numerator: base.i32, denominator: base.i32) {
+    var den : base.i32[0 ..= 31]
+    var num32 : base.i32[-31 ..= 31]
+    var num : base.i64[-31 ..= 31]
+    var dm : base.i64[0 ..= 16384]
+    var s : base.i64[-0x0008_0000_0000_0000 ..= 0x0008_0000_0000_0000]
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+
+    den = this.limit_den(v: args.denominator as base.i64)
+    dm = DIV_MULT[den as base.u32]
+    num32 = this.limit_num(v: args.numerator as base.i64)
+    num = num32 as base.i64
+    s = ((args.mv0 as base.i64) * num) * dm
+    r = this.round2signed(x: s, n: 14)
+    this.t_mv[0] = this.clip_mv(v: r)
+    s = ((args.mv1 as base.i64) * num) * dm
+    r = this.round2signed(x: s, n: 14)
+    this.t_mv[1] = this.clip_mv(v: r)
+}
+
+// §7.9.5 get_mv_projection_clamp -> this.t_mv.
+pri func mv_state.get_mv_projection_clamp!(mv0: base.i32, mv1: base.i32, numerator: base.i32, denominator: base.i32) {
+    var v : base.i32
+    this.get_mv_projection!(mv0: args.mv0, mv1: args.mv1, numerator: args.numerator, denominator: args.denominator)
+    v = this.t_mv[0]
+    this.t_mv[0] = this.limit_component(v: v as base.i64)
+    v = this.t_mv[1]
+    this.t_mv[1] = this.limit_component(v: v as base.i64)
+}
+
+// §5.20.9.4 clamp_mv_row( mvec ) for the current block.
+pri func mv_state.clamp_mv_row(v: base.i32) base.i32 {
+    var bh4 : base.i64[0 ..= 64]
+    var low : base.i64[-0x10_0000 ..= 0]
+    var t : base.i64[-0x10_0000 ..= 0x10_0000]
+    var high : base.i64[-0x10_0000 ..= 0x10_0000]
+    var av : base.i64
+    var c : base.i64[-0x10_0000 ..= 0x10_0000]
+
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64
+    low = (0 - (((this.mi_row as base.i64) + bh4) * 32)) - 128
+    t = (((this.mi_rows as base.i64) - (this.mi_row as base.i64)) * 32) + 128
+    high = t
+    if high < low {
+        high = low
+    }
+    av = args.v as base.i64
+    if av < low {
+        return low as base.i32
+    } else if av > high {
+        return high as base.i32
+    }
+    c = this.limit_edge(v: av) as base.i64
+    return c as base.i32
+}
+
+// §5.20.9.5 clamp_mv_col( mvec ) for the current block.
+pri func mv_state.clamp_mv_col(v: base.i32) base.i32 {
+    var bw4 : base.i64[0 ..= 64]
+    var low : base.i64[-0x10_0000 ..= 0]
+    var t : base.i64[-0x10_0000 ..= 0x10_0000]
+    var high : base.i64[-0x10_0000 ..= 0x10_0000]
+    var av : base.i64
+    var c : base.i64[-0x10_0000 ..= 0x10_0000]
+
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64
+    low = (0 - (((this.mi_col as base.i64) + bw4) * 32)) - 128
+    t = (((this.mi_cols as base.i64) - (this.mi_col as base.i64)) * 32) + 128
+    high = t
+    if high < low {
+        high = low
+    }
+    av = args.v as base.i64
+    if av < low {
+        return low as base.i32
+    } else if av > high {
+        return high as base.i32
+    }
+    c = this.limit_edge(v: av) as base.i64
+    return c as base.i32
+}
+
+// One component of lower_mv_precision( precision, candMv ) of §5.20.7.13.
+pri func mv_state.lower_mv_precision_comp(precision: base.u32[..= 6], v: base.i32) base.i32 {
+    var bits : base.u32[..= 6]
+    var radix_u : base.u64[..= 64]
+    var radix : base.i64[0 ..= 64]
+    var a : base.u64[..= 0x8000_0000]
+    var ai : base.i64[-1 ..= 0x8000_0020]
+    var q : base.u64[..= 0x8000_0020]
+    var c : base.i64[-0x40_0000_0000 ..= 0x40_0000_0000]
+    var d : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+
+    bits = 6 - args.precision
+    radix_u = (1 as base.u64) << bits
+    radix = radix_u as base.i64
+    if (args.v as base.i64) >= 0 {
+        a = (args.v as base.i64) as base.u64
+    } else {
+        a = (0 - (args.v as base.i64)) as base.u64
+    }
+    // aInt = Round2( a - 1, bits ).
+    if bits == 0 {
+        ai = (a as base.i64) - 1
+    } else if a == 0 {
+        ai = 0
+    } else {
+        q = ((a ~sat- 1) + (radix_u >> 1)) >> bits
+        ai = q as base.i64
+    }
+    if (args.v as base.i64) >= 0 {
+        c = ai * radix
+    } else {
+        c = (0 - ai) * radix
+    }
+    if (ai * radix) <> (a as base.i64) {
+        if c < (radix - 65536) {
+            c = radix - 65536
+        } else if c > (65536 - radix) {
+            c = 65536 - radix
+        }
+    }
+    d = this.limit_i32(v: c) as base.i64
+    return d as base.i32
+}
+
+// lower_mv_precision( precision, this.t_mv ) of §5.20.7.13, in place.
+pri func mv_state.lower_mv_precision!(precision: base.u32[..= 6]) {
+    var v : base.i32
+    v = this.t_mv[0]
+    this.t_mv[0] = this.lower_mv_precision_comp(precision: args.precision, v: v)
+    v = this.t_mv[1]
+    this.t_mv[1] = this.lower_mv_precision_comp(precision: args.precision, v: v)
+}
+
+// mv_clamp_to_integer( v ) of §5.20.7.13.
+pri func mv_state.mv_clamp_to_integer(v: base.i64) base.i32[-65535 ..= 65535] {
+    var c : base.i64[-65535 ..= 65535]
+    if args.v < (0 - 65535) {
+        return 0 - 65528
+    } else if args.v > 65535 {
+        return 65528
+    }
+    c = this.limit_mv(v: args.v)
+    return c as base.i32
+}
+
+// §7.12.2.2 get warp motion vector process for this.t_params -> this.t_mv.
+pri func mv_state.get_warp_motion_vector!(precision: base.u32[..= 6]) {
+    var x : base.i64[-1 ..= 0x1_1000]
+    var y : base.i64[-1 ..= 0x1_1000]
+    var xc : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var yc : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    var m0 : base.i64[-0x200_0000_0000 ..= 0x200_0000_0000]
+    var m1 : base.i64[-0x200_0000_0000 ..= 0x200_0000_0000]
+    var v : base.i32
+
+    x = (((this.mi_col as base.i64) * 4) + ((NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64) * 2)) - 1
+    y = (((this.mi_row as base.i64) * 4) + ((NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64) * 2)) - 1
+    xc = ((((this.t_params[2] as base.i64) - 65536) * x) + ((this.t_params[3] as base.i64) * y)) +
+            (this.t_params[0] as base.i64)
+    yc = (((this.t_params[4] as base.i64) * x) + (((this.t_params[5] as base.i64) - 65536) * y)) +
+            (this.t_params[1] as base.i64)
+    if args.precision == 6 {
+        r = this.round2signed(x: yc, n: 13)
+        m0 = this.limit_round(v: r)
+        r = this.round2signed(x: xc, n: 13)
+        m1 = this.limit_round(v: r)
+    } else {
+        r = this.round2signed(x: yc, n: 14)
+        m0 = this.limit_round(v: r) * 2
+        r = this.round2signed(x: xc, n: 14)
+        m1 = this.limit_round(v: r) * 2
+    }
+    v = this.clip_mv(v: m0)
+    v = this.clamp_mv_row(v: v)
+    if args.precision < 4 {
+        v = this.lower_mv_precision_comp(precision: args.precision, v: v)
+    }
+    this.t_mv[0] = v
+    v = this.clip_mv(v: m1)
+    v = this.clamp_mv_col(v: v)
+    if args.precision < 4 {
+        v = this.lower_mv_precision_comp(precision: args.precision, v: v)
+    }
+    this.t_mv[1] = v
+}
+
+// get_warp_motion_vector_xy_pos( this.t_params, posRow, posCol ) of
+// §7.12.2.4 -> this.t_mv.
+pri func mv_state.get_warp_mv_xy_pos!(pos_row: base.u32[..= 16384], pos_col: base.u32[..= 16384]) {
+    var x : base.i64[0 ..= 0x1_0000]
+    var y : base.i64[0 ..= 0x1_0000]
+    var xc : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var yc : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    var v : base.i32
+
+    y = (args.pos_row as base.i64) * 4
+    x = (args.pos_col as base.i64) * 4
+    xc = ((((this.t_params[2] as base.i64) * x) + ((this.t_params[3] as base.i64) * y)) +
+            (this.t_params[0] as base.i64)) - (x * 65536)
+    yc = ((((this.t_params[4] as base.i64) * x) + ((this.t_params[5] as base.i64) * y)) +
+            (this.t_params[1] as base.i64)) - (y * 65536)
+    r = this.round2signed(x: yc, n: 13)
+    v = this.clip_mv(v: r)
+    this.t_mv[0] = this.clamp_mv_row(v: v)
+    r = this.round2signed(x: xc, n: 13)
+    v = this.clip_mv(v: r)
+    this.t_mv[1] = this.clamp_mv_col(v: v)
+}
+
+// get_sub_block_warp_mv( this.t_params, 0, x, y, 8, 8, 1 ) of §7.22 (luma
+// samples, rounded) -> this.t_mv. Also used for the §7.13.3.19 SubMvs.
+pri func mv_state.get_sub_block_warp_mv!(x: base.u32[..= 0x2_0000], y: base.u32[..= 0x2_0000]) {
+    var sx : base.i64[0 ..= 0x2_0004]
+    var sy : base.i64[0 ..= 0x2_0004]
+    var dx : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var dy : base.i64[-0x0004_0000_0000_0000 ..= 0x0004_0000_0000_0000]
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+
+    sx = (args.x as base.i64) + 4
+    sy = (args.y as base.i64) + 4
+    dx = (((this.t_params[2] as base.i64) * sx) + ((this.t_params[3] as base.i64) * sy)) +
+            (this.t_params[0] as base.i64)
+    dy = (((this.t_params[4] as base.i64) * sx) + ((this.t_params[5] as base.i64) * sy)) +
+            (this.t_params[1] as base.i64)
+    r = this.round2signed(x: dy - (sy * 65536), n: 13)
+    this.t_mv[0] = this.clip_mv(v: r)
+    r = this.round2signed(x: dx - (sx * 65536), n: 13)
+    this.t_mv[1] = this.clip_mv(v: r)
+}
+
+// reduce_warp_model( this.t_params ) of §7.13.3.23, in place.
+pri func mv_state.reduce_warp_model!() {
+    var i : base.u32
+    var offset : base.i64[0 ..= 65536]
+    var original : base.i64
+    var clamped : base.i64[-32704 ..= 32704]
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    var rounded : base.i64[-32768 ..= 32768]
+
+    i = 2
+    while i < 6 {
+        offset = 0
+        if (i == 2) or (i == 5) {
+            offset = 65536
+        }
+        original = (this.t_params[i] as base.i64) - offset
+        clamped = this.limit_reduce(v: original)
+        r = this.round2signed(x: clamped, n: 6)
+        rounded = this.limit_coefficient(v: r) * 64
+        this.t_params[i] = (rounded + offset) as base.i32
+        i += 1
+    }
+}
+
+// get_warp_translation( this.t_params, refList ) of §7.13.3.23; writes the
+// result to this.t_params[0] and this.t_params[1].
+pri func mv_state.get_warp_translation!(ref_list: base.u32[..= 1]) {
+    var mid_x : base.i64[-1 ..= 0x1_0080]
+    var mid_y : base.i64[-1 ..= 0x1_0080]
+    var vx : base.i64[-0x0008_0000_0000_0000 ..= 0x0008_0000_0000_0000]
+    var vy : base.i64[-0x0008_0000_0000_0000 ..= 0x0008_0000_0000_0000]
+    var c : base.i64[-0x0800_0000 ..= 0x07FF_FFC0]
+
+    mid_y = (((this.mi_row as base.i64) * 4) + ((NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64) * 2)) - 1
+    mid_x = (((this.mi_col as base.i64) * 4) + ((NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64) * 2)) - 1
+    vx = ((this.block_mvs[args.ref_list][1] as base.i64) * 8192) -
+            ((mid_x * ((this.t_params[2] as base.i64) - 65536)) + (mid_y * (this.t_params[3] as base.i64)))
+    vy = ((this.block_mvs[args.ref_list][0] as base.i64) * 8192) -
+            ((mid_x * (this.t_params[4] as base.i64)) + (mid_y * ((this.t_params[5] as base.i64) - 65536)))
+    c = this.limit_translation(v: vx)
+    this.t_params[0] = c as base.i32
+    c = this.limit_translation(v: vy)
+    this.t_params[1] = c as base.i32
+}
+
+// compression_mv( v ) of §7.22 for |v| <= REFMVS_LIMIT.
+pri func mv_state.compression_mv(v: base.i32[-2047 ..= 2047]) base.i32[-127 ..= 127] {
+    var a : base.u32[..= 2047]
+    var msb : base.u32[..= 11]
+    var t : base.u32[..= 2047]
+    var s : base.u32[..= 11]
+    var step : base.u32[..= 7]
+    var w : base.u32
+    var c : base.u32[..= 127]
+
+    if (args.v as base.i64) >= 0 {
+        a = (args.v as base.i64) as base.u32
+    } else {
+        a = (0 - (args.v as base.i64)) as base.u32
+    }
+    // GetMsb( a ) (a == 0 gives stepLog2 == 0).
+    t = a >> 1
+    while (t > 0) and (msb < 11) {
+        t >>= 1
+        msb += 1
+    }
+    if msb > 4 {
+        s = msb ~sat- 4
+        step = s.min(no_more_than: 6)
+    }
+    w = (a >> step) + (step << 4)
+    c = w.min(no_more_than: 127)
+    if (args.v as base.i64) < 0 {
+        return (0 - (c as base.i64)) as base.i32
+    }
+    return c as base.i32
+}
+
+// uncompression_mv( v ) of §7.22.
+pri func mv_state.uncompression_mv(v: base.i32[-128 ..= 127]) base.i32[-2048 ..= 2048] {
+    var c : base.u32[..= 128]
+    var s : base.u32[..= 8]
+    var step : base.u32[..= 7]
+    var w : base.u32
+    var a : base.u32[..= 2048]
+
+    if (args.v as base.i64) >= 0 {
+        c = (args.v as base.i64) as base.u32
+    } else {
+        c = (0 - (args.v as base.i64)) as base.u32
+    }
+    if (c >> 4) > 1 {
+        s = (c >> 4) ~sat- 1
+        step = s.min(no_more_than: 7)
+    }
+    w = (c ~sat- (step << 4)) << step
+    a = w.min(no_more_than: 2048)
+    if (args.v as base.i64) < 0 {
+        return (0 - (a as base.i64)) as base.i32
+    }
+    return a as base.i32
+}
+
+// calc_avg( n, d ) of §7.10.5.
+pri func mv_state.calc_avg(n: base.i64[-0x10_0000_0000 ..= 0x10_0000_0000], d: base.u32) base.i64[-0x10_0000_0000 ..= 0x10_0000_0000] {
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    if args.d == 1 {
+        return args.n
+    } else if args.d == 2 {
+        r = this.round2signed(x: args.n, n: 1)
+    } else if args.d == 3 {
+        r = this.round2signed(x: args.n * 85, n: 8)
+    } else {
+        r = this.round2signed(x: args.n, n: 2)
+    }
+    return this.limit_avg(v: r)
+}
+
+// get_tip_offsets( ) of §7.22 -> this.t_tip_ref_offset, t_tip_past_offset,
+// t_tip_future_offset.
+pri func mv_state.get_tip_offsets!() {
+    var cp : base.i32
+    var cf : base.i32
+    var r : base.i32[-127 ..= 127]
+
+    cp = this.oh(r: this.closest_past)
+    cf = this.oh(r: this.closest_future)
+    if (this.num_future_refs > 0) and (this.num_past_refs > 0) {
+        r = this.get_relative_dist(a: cf, b: cp)
+    } else {
+        r = this.get_relative_dist(a: cp, b: cf)
+    }
+    this.t_tip_ref_offset = r
+    if (r as base.i64) > 31 {
+        this.t_tip_ref_offset = 31
+    }
+    this.t_tip_past_offset = this.get_relative_dist(a: this.order_hint, b: cp)
+    this.t_tip_future_offset = this.get_relative_dist(a: this.order_hint, b: cf)
+}
+
+// is_scaled( refFrame, checkRestricted ) of §5.20.7.14.
+pri func mv_state.is_scaled(r: base.u32, check_restricted: base.bool) base.bool {
+    var idx : base.u32[..= 15]
+    var x_scale : base.u64
+    var y_scale : base.u64
+    var fw : base.u64[..= 0xFFFF_FFFF]
+    var fh : base.u64[..= 0xFFFF_FFFF]
+
+    if args.r >= 8 {
+        return false
+    }
+    if args.check_restricted and (this.order_hints[args.r] == (0 - 1)) {
+        return true
+    }
+    idx = this.ref_frame_idx[args.r]
+    fw = this.frame_width as base.u64
+    fh = this.frame_height as base.u64
+    if (fw == 0) or (fh == 0) {
+        return false
+    }
+    x_scale = (((this.ref_frame_width[idx] as base.u64) << 14) + (fw / 2)) / fw.max(no_less_than: 1)
+    y_scale = (((this.ref_frame_height[idx] as base.u64) << 14) + (fh / 2)) / fh.max(no_less_than: 1)
+    return (x_scale <> 16384) or (y_scale <> 16384)
+}
+
+// Signed clipping with explicit i64 bounds for the portable generator.
+pri func mv_state.limit_mv(v: base.i64) base.i64[-65535 ..= 65535] {
+    if args.v < (0 - 65535) {
+        return -65535
+    } else if args.v > 65535 {
+        return 65535
+    }
+    return args.v
+}
+
+pri func mv_state.limit_dist(v: base.i64) base.i64[-127 ..= 127] {
+    if args.v < (0 - 127) {
+        return -127
+    } else if args.v > 127 {
+        return 127
+    }
+    return args.v
+}
+
+pri func mv_state.limit_den(v: base.i64) base.i32[0 ..= 31] {
+    if args.v < 0 {
+        return 0
+    } else if args.v > 31 {
+        return 31
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_num(v: base.i64) base.i32[-31 ..= 31] {
+    if args.v < (0 - 31) {
+        return -31
+    } else if args.v > 31 {
+        return 31
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_component(v: base.i64) base.i32[-2047 ..= 2047] {
+    if args.v < (0 - 2047) {
+        return -2047
+    } else if args.v > 2047 {
+        return 2047
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_i32(v: base.i64) base.i32 {
+    // Build the i32 minimum in signed i64 arithmetic. Some C targets
+    // interpret the decimal magnitude 2147483648 as unsigned.
+    var i32_min : base.i64[-0x8000_0000 ..= 0]
+    i32_min = -0x7FFF_FFFF
+    i32_min -= 1
+    if args.v < -0x7FFF_FFFF {
+        return i32_min as base.i32
+    } else if args.v > 0x7FFF_FFFF {
+        return 0x7FFF_FFFF
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_reduce(v: base.i64) base.i64[-32704 ..= 32704] {
+    if args.v < (0 - 32704) {
+        return -32704
+    } else if args.v > 32704 {
+        return 32704
+    }
+    return args.v
+}
+
+pri func mv_state.limit_coefficient(v: base.i64) base.i64[-512 ..= 512] {
+    if args.v < (0 - 512) {
+        return -512
+    } else if args.v > 512 {
+        return 512
+    }
+    return args.v
+}
+
+pri func mv_state.limit_translation(v: base.i64) base.i64[-0x0800_0000 ..= 0x07FF_FFC0] {
+    if args.v < (0 - 0x0800_0000) {
+        return -0x0800_0000
+    } else if args.v > 0x07FF_FFC0 {
+        return 0x07FF_FFC0
+    }
+    return args.v
+}
+
+pri func mv_state.limit_edge(v: base.i64) base.i32[-0x10_0000 ..= 0x10_0000] {
+    if args.v < (0 - 0x10_0000) {
+        return -0x10_0000
+    } else if args.v > 0x10_0000 {
+        return 0x10_0000
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_byte(v: base.i64) base.i32[-128 ..= 127] {
+    if args.v < (0 - 128) {
+        return -128
+    } else if args.v > 127 {
+        return 127
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_pos(v: base.i64) base.i32[0 ..= 16383] {
+    if args.v < 0 {
+        return 0
+    } else if args.v > 16383 {
+        return 16383
+    }
+    return args.v as base.i32
+}
+
+pri func mv_state.limit_round(v: base.i64) base.i64[-0x100_0000_0000 ..= 0x100_0000_0000] {
+    var u : base.u64
+    if args.v < (0 - 0x100_0000_0000) {
+        return -0x100_0000_0000
+    } else if args.v >= 0 {
+        u = args.v as base.u64
+        return u.min(no_more_than: 0x100_0000_0000) as base.i64
+    }
+    return args.v
+}
+
+pri func mv_state.limit_avg(v: base.i64) base.i64[-0x10_0000_0000 ..= 0x10_0000_0000] {
+    var u : base.u64
+    if args.v < (0 - 0x10_0000_0000) {
+        return -0x10_0000_0000
+    } else if args.v >= 0 {
+        u = args.v as base.u64
+        return u.min(no_more_than: 0x10_0000_0000) as base.i64
+    }
+    return args.v
+}

@@ -1,0 +1,171 @@
+// SegmentIds and PrevSegmentIds occupy two distinct layouts. Reference
+// slots are densely packed to the saved frame width. Live tile state uses
+// its current padded width, with a byte array for PrevSegmentIds and one
+// byte in each 64-byte MI record for SegmentIds. Only the visible grid
+// may be changed. Invalid or partial shapes use the original scalar path.
+pri func decoder.drv_load_grid!(wb: slice base.u8, copy: base.bool, slot: base.u32[..= 15]) base.bool {
+    var rows : base.u64[..= 16384]
+    var cols : base.u64[..= 16384]
+    var pitch : base.u64[..= 16384]
+    var top : base.u64
+    var end : base.u64
+    var base_src : base.u64
+    var dest : slice base.u8
+    var prev : roslice base.u8
+    rows = this.fh.mi_rows as base.u64
+    cols = this.fh.mi_cols as base.u64
+    pitch = this.tile.wb_cols4 as base.u64
+    if (cols == 0) or (rows == 0) or (cols > pitch) or (this.fh.mi_rows > this.tile.wb_rows4) {
+        return false
+    }
+    top = this.tile.wb_off_prevseg
+    end = this.tile.wb_off_prevseg + (rows * pitch)
+    if (top > end) or (end > args.wb.length()) {
+        return false
+    }
+    dest = args.wb[top .. end]
+    if args.copy {
+        base_src = this.drv.off_segids ~sat+ ((args.slot as base.u64) * this.drv.segids_slot_bytes)
+        if (base_src < end) or (base_src > args.wb.length()) {
+            return false
+        }
+        prev = args.wb[base_src ..]
+        if prev.length() < (rows * cols) {
+            return false
+        }
+    }
+    if pitch == cols {
+        if args.copy {
+            dest.copy_from_slice!(s: prev)
+        } else {
+            args.wb[top .. end].bulk_memset!(byte_value: 0)
+        }
+        return true
+    }
+    while (pitch <= dest.length()) and (pitch > 0) and (cols <= pitch) {
+        if cols > dest.length() {
+            return false
+        }
+        if args.copy {
+            if cols > prev.length() {
+                return false
+            }
+            dest[.. cols].copy_from_slice!(s: prev[.. cols])
+            prev = prev[cols ..]
+        } else {
+            dest[.. cols].bulk_memset!(byte_value: 0)
+        }
+        dest = dest[pitch ..]
+    }
+    return true
+}
+
+// Project a byte array into the segment field. Preserve the low-nibble
+// mask of prev_segment_id even for invalid values in the workspace.
+pri func decoder.drv_write_grid!(wb: slice base.u8, from_prev: base.bool) base.bool {
+    var cols : base.u64[..= 16384]
+    var pitch : base.u64[..= 16384]
+    var r : base.u32
+    var top : base.u64
+    var end : base.u64
+    var dst : slice base.u8
+    var prev : roslice base.u8
+    cols = this.fh.mi_cols as base.u64
+    pitch = this.tile.wb_cols4 as base.u64
+    if (cols > pitch) or (this.fh.mi_rows > this.tile.wb_rows4) or
+            (this.tile.wb_off_prevseg <> ((this.tile.wb_rows4 as base.u64) * pitch * 64)) or
+            ((this.tile.wb_off_prevseg + ((this.fh.mi_rows as base.u64) * pitch)) > args.wb.length()) {
+        return false
+    }
+    while r < 16384 {
+        if r >= this.fh.mi_rows {
+            break
+        }
+        top = (r as base.u64) * pitch * 64
+        end = (((r as base.u64) * pitch) + cols) * 64
+        if (top > end) or (end > args.wb.length()) {
+            return false
+        }
+        dst = args.wb[top .. end]
+        if args.from_prev {
+            top = this.tile.wb_off_prevseg + ((r as base.u64) * pitch)
+            if top > args.wb.length() {
+                return false
+            }
+            prev = args.wb[top ..]
+            while (dst.length() >= 64) and (prev.length() > 0) {
+                dst[MI_OFF_SEGMENT_ID] = prev[0] & 15
+                prev = prev[1 ..]
+                dst = dst[64 ..]
+            }
+        } else {
+            while dst.length() >= 64 {
+                dst[MI_OFF_SEGMENT_ID] = 0
+                dst = dst[64 ..]
+            }
+        }
+        r ~sat+= 1
+    }
+    return true
+}
+
+// At COMMIT_SLOT, a smaller seg_copy_slot is an already committed slot
+// from this exact frame. It was set only after saving the active grid and
+// is reset to 16 by drv_complete_frame before the next refresh sequence.
+// The output drain, reference refresh and metadata commits between calls
+// do not write either grid or the completed slot. Identical pixels in a
+// different frame are never by themselves a reason to reuse segment IDs.
+pri func decoder.drv_save_grid!(wb: slice base.u8, slot: base.u32[..= 15]) base.bool {
+    var cols : base.u64[..= 16384]
+    var pitch : base.u64[..= 16384]
+    var r : base.u32
+    var top : base.u64
+    var end : base.u64
+    var n : base.u64
+    var prior : base.u32[..= 16]
+    var dest : slice base.u8
+    var src : roslice base.u8
+    cols = this.fh.mi_cols as base.u64
+    pitch = this.tile.wb_cols4 as base.u64
+    n = (this.fh.mi_rows as base.u64) * cols
+    if (cols > pitch) or (this.fh.mi_rows > this.tile.wb_rows4) or
+            (this.drv.off_segids < ((this.tile.wb_rows4 as base.u64) * pitch * 64)) or
+            (n > this.drv.segids_slot_bytes) {
+        return false
+    }
+    top = this.drv.off_segids ~sat+ ((args.slot as base.u64) * this.drv.segids_slot_bytes)
+    end = top ~sat+ n
+    if (top > end) or (end > args.wb.length()) {
+        return false
+    }
+    dest = args.wb[top .. end]
+    prior = this.drv.seg_copy_slot
+    if (prior < 16) and (prior < args.slot) and this.drv.saved_seg_valid[prior & 15] and
+            (this.drv.saved_seg_rows[prior & 15] == this.fh.mi_rows) and
+            (this.drv.saved_seg_cols[prior & 15] == this.fh.mi_cols) {
+        top = this.drv.off_segids ~sat+ ((prior as base.u64) * this.drv.segids_slot_bytes)
+        if top > args.wb.length() {
+            return false
+        }
+        dest.copy_from_slice!(s: args.wb[top ..])
+        return true
+    }
+    while r < 16384 {
+        if r >= this.fh.mi_rows {
+            break
+        }
+        top = (r as base.u64) * pitch * 64
+        end = (((r as base.u64) * pitch) + cols) * 64
+        if (top > end) or (end > args.wb.length()) {
+            return false
+        }
+        src = args.wb[top .. end]
+        while (src.length() >= 64) and (dest.length() > 0) {
+            dest[0] = src[MI_OFF_SEGMENT_ID]
+            src = src[64 ..]
+            dest = dest[1 ..]
+        }
+        r ~sat+= 1
+    }
+    return true
+}

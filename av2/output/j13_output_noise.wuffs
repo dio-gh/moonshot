@@ -1,0 +1,170 @@
+// AV2 1.0 §7.21.7.5. A stripe has its own independent seed. The two
+// offsets each consume one nine-bit sample and three single-bit draws.
+pri func output_grain.stripe_seed(y: base.u32) base.u32 {
+    var k : base.u32
+    k = args.y >> 4
+    return this.seed ^ ((((k ~mod* 37) ~mod+ 178) & 255) << 8) ^ (((k ~mod* 173) ~mod+ 105) & 255)
+}
+
+// High 16 bits are the next random register. Low 16 bits give the
+// top-left index of this block within the plane's noise template.
+pri func output_grain.patch(seed: base.u32, sx: base.u32[..= 1], sy: base.u32[..= 1]) base.u32 {
+    var r : base.u32
+    var x : base.u32
+    var y : base.u32
+    var factor : base.u32
+
+    factor = 2
+    if this.size == 16 {
+        factor = 3
+    }
+    r = this.step(r: args.seed)
+    y = ((r >> 7) ~mod* factor) >> 6
+    r = this.step(r: this.step(r: this.step(r: this.step(r: r))))
+    x = ((r >> 7) ~mod* factor) >> 6
+    r = this.step(r: this.step(r: this.step(r: r)))
+    x = (9 - (args.sx * 3)) ~mod+ (x ~mod<< (1 - args.sx))
+    y = (9 - (args.sy * 3)) ~mod+ (y ~mod<< (1 - args.sy))
+    return (r ~mod<< 16) | ((y ~mod* 82) ~mod+ x)
+}
+
+pri func output_grain.blend(old: base.u32, cur: base.u32, sub: base.u32, index: base.u32, limit: base.u32) base.u32 {
+    var v : base.u32
+    if args.sub <> 0 {
+        v = (args.old ~mod* 23) ~mod+ (args.cur ~mod* 22)
+    } else if args.index == 0 {
+        v = (args.old ~mod* 27) ~mod+ (args.cur ~mod* 17)
+    } else {
+        v = (args.old ~mod* 17) ~mod+ (args.cur ~mod* 27)
+    }
+    v = this.rnd(x: v, n: 5) ~mod+ args.limit
+    return this.clamp(x: v, lo: 0, hi: (args.limit ~mod* 2) ~mod- 1) ~mod- args.limit
+}
+
+// A block only needs the templates for itself and its three neighbors.
+// Read them directly. Horizontal clipping precedes vertical blending,
+// including at an overlap corner. No frame-sized noise image is needed.
+pri func output_grain.block!(p: base.u32[..= 2], sx: base.u32[..= 1], sy: base.u32[..= 1],
+        dst: slice base.u8, pitch: base.u64, luma: roslice base.u8, y_pitch: base.u64,
+        x: base.u32, y: base.u32, width: base.u32, height: base.u32,
+        cur: base.u32, west: base.u32, north: base.u32, corner: base.u32) base.bool {
+    var row : slice base.u8
+    var pixel : slice base.u8
+    var lrow : roslice base.u8
+    var i : base.u32
+    var j : base.u32
+    var wx : base.u32
+    var wy : base.u32
+    var off : base.u64
+    var n : base.u64
+    var ox : base.u32
+    var oy : base.u32
+    var limit : base.u32
+    var t : base.u32
+    var u : base.u32
+    var left : base.u32
+    var v : base.u32
+    var g : base.u32
+    var orig : base.u32
+    var avg : base.u32
+    var index : base.u32
+    var value : base.u32
+    var mul : base.u32
+
+    limit = 128
+    if this.depth == 10 {
+        limit = 512
+    }
+    wx = this.size >> args.sx
+    wy = this.size >> args.sy
+    if this.overlap {
+        if args.x > 0 {
+            ox = 2 - args.sx
+        }
+        if args.y > 0 {
+            oy = 2 - args.sy
+        }
+    }
+    while i < 32 {
+        if (i >= wy) or ((args.y ~mod+ i) >= args.height) {
+            break
+        }
+        off = (((args.y ~mod+ i) as base.u64) ~mod* args.pitch) ~mod+ ((args.x as base.u64) * 2)
+        if off > args.dst.length() {
+            return false
+        }
+        row = args.dst[off ..]
+        if args.p > 0 {
+            off = (((args.y ~mod+ i) as base.u64) ~mod<< args.sy) ~mod* args.y_pitch
+            n = (this.width as base.u64) * 2
+            if (off > args.luma.length()) or ((args.luma.length() ~sat- off) < n) {
+                return false
+            }
+            lrow = args.luma[off ..]
+            if n > lrow.length() {
+                return false
+            }
+            lrow = lrow[.. n]
+            off = (args.x as base.u64) << (1 + args.sx)
+            if off > lrow.length() {
+                return false
+            }
+            lrow = lrow[off ..]
+        }
+        j = 0
+        while j < 32 {
+            if (j >= wx) or ((args.x ~mod+ j) >= args.width) {
+                break
+            }
+            t = (i ~mod* 82) ~mod+ j
+            g = (this.grain[args.p][(args.cur ~mod+ t) & 8191] as base.u32) ~mod- 512
+            if j < ox {
+                left = (this.grain[args.p][(args.west ~mod+ t) & 8191] as base.u32) ~mod- 512
+                g = this.blend(old: left, cur: g, sub: args.sx, index: j, limit: limit)
+            }
+            if i < oy {
+                u = (this.grain[args.p][(args.north ~mod+ t) & 8191] as base.u32) ~mod- 512
+                if j < ox {
+                    left = (this.grain[args.p][(args.corner ~mod+ t) & 8191] as base.u32) ~mod- 512
+                    u = this.blend(old: left, cur: u, sub: args.sx, index: j, limit: limit)
+                }
+                g = this.blend(old: u, cur: g, sub: args.sy, index: i, limit: limit)
+            }
+            if row.length() < 2 {
+                return false
+            }
+            orig = row.peek_u16le() as base.u32
+            pixel = row
+            row = row[2 ..]
+            index = orig
+            if args.p > 0 {
+                if lrow.length() < 2 {
+                    return false
+                }
+                avg = lrow.peek_u16le() as base.u32
+                lrow = lrow[2 ..]
+                if (args.sx <> 0) and (lrow.length() >= 2) {
+                    avg = ((avg ~mod+ (lrow.peek_u16le() as base.u32)) ~mod+ 1) >> 1
+                    lrow = lrow[2 ..]
+                }
+                index = avg
+                if not this.from_luma {
+                    v = (avg ~mod* this.luma_mult[args.p]) ~mod+ (orig ~mod* this.mult[args.p])
+                    v = (((v ^ 0x80000000) >> 6) ~mod- 0x02000000) ~mod+ this.offset[args.p]
+                    index = this.clamp(x: v, lo: 0, hi: (limit ~mod* 2) ~mod- 1)
+                }
+            }
+            mul = this.scale[args.p][index & 1023] as base.u32
+            v = orig ~mod+ this.rnd(x: mul ~mod* g, n: this.scale_shift & 15)
+            value = this.clamp(x: v, lo: this.lo, hi: this.hi[args.p])
+            if pixel.length() < 2 {
+                return false
+            }
+            pixel.poke_u16le!(a: (value & 1023) as base.u16)
+            j ~mod+= 1
+        }
+        i ~mod+= 1
+    }
+    return true
+}
+

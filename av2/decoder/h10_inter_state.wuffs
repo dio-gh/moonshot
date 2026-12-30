@@ -1,0 +1,414 @@
+// Owner: MV (motion vector syntax and prediction: §5.20.7, §6.19.7,
+// §7.9-7.12, §7.22). This file holds the MV state struct, the MV-private
+// constants and tables, and the caller-owned storage layout.
+//
+// ===================== Caller-owned storage (no allocation) =====================
+//
+// 1. MV work buffer "wb" (decoder.mv_workbuf_len() bytes, sized for the
+//    sequence maximum frame size). Region A starts at byte 0, region B at
+//    byte mv_state.mf_base (= mi_rows * mi_cols * MVS_REC_BYTES for the
+//    CURRENT frame dimensions).
+//
+//    Region A: one MVS_REC_BYTES (72) byte record per 4x4 luma unit, row major,
+//    record (row, col) at ((row * MiCols) + col) * 72. Fields (little endian):
+//      +0  u8  RefFrames[row][col][0]  (0..6 refs, 7 TIP_FRAME, 8 INTRA_FRAME,
+//              255 NONE_REF, 254 MV_REF_UNWRITTEN = "not written this frame")
+//      +1  u8  RefFrames[row][col][1]
+//      +2  u8  flags: bit0 IsInters, bit1 SkipModes, bit2 UsesAmvds,
+//              bit3 UseMostProbablePrecisions, bit4 MorphPreds,
+//              bit5 TipSizes16x16
+//      +3  u8  YModes
+//      +4  u8  MiSizes[0]
+//      +5  u8  MotionModes
+//      +6  u8  CwpIdxs + 16 (CwpIdx values are -4 ..= 20)
+//      +7  u8  InterpFilters
+//      +8  u8  CompGroupIdxs
+//      +9  u8  MvPrecisions
+//      +10 u16 MiRowBase[0]
+//      +12 u16 MiColBase[0]
+//      +14 u16 reserved (0)
+//      +16 i32 x4 Mvs[row][col][list][comp]     (list major, comp 0 = row)
+//      +32 i32 x4 SubMvs[row][col][list][comp]
+//      +48 i32 x6 WarpParams[row][col][0][0..5] (only list 0 is ever read)
+//    The TP module does not need to duplicate these arrays: read them with
+//    the mv_state.mi_* accessors (h30).
+//
+//    Region B: one MVS_MF_BYTES (180) byte record per 8x8 luma unit,
+//    (y8, x8) at mf_base + ((y8 * (MiCols >> 1)) + x8) * 180:
+//      +0  u8  MotionFieldValid
+//      +1  u8  MotionFieldOffset + 128
+//      +4  i32 MotionFieldMvs[0], +8 i32 MotionFieldMvs[1]
+//      +12 + 6*src   TrajValid[src] (u8), pad, TrajMv[src][0..1] (i16 x2)
+//                    for src = 0 .. 6
+//      +54 + 6*(k*7+src)  TrajPosValid[k][src] (u8), pad,
+//                    TrajPos[k][src][0..1] (u16 x2), k = 0..2
+//
+// 2. MV reference stores "rs" (decoder.mv_ref_stores_len() bytes): 17 cells
+//    of mv_state.ref_cell_bytes each. A cell holds SavedRefFrames/SavedMvs
+//    (§7.23) for one frame: 6 bytes per 8x8 unit at ((y8 * (MiCols >> 1)) +
+//    x8) * 6: ref0 u8, ref1 u8, then i8 compressed mvs [list][comp].
+//    The current frame's MfRefFrames/MfMvs (§7.22) are written into cell
+//    mv_state.cur_cell; decoder.mv_save_reference(slot) then maps the slot to
+//    that cell (no copy), and mv_begin_frame picks a fresh free cell.
+//
+// Values of the spec NONE (-1) reference are NONE_REF (255) everywhere.
+
+// Record layout of region A (see above).
+pri const MVS_REC_BYTES : base.u64 = 72
+pri const MVS_REF0 : base.u64 = 0
+pri const MVS_REF1 : base.u64 = 1
+pri const MVS_FLAGS : base.u64 = 2
+pri const MVS_YMODE : base.u64 = 3
+pri const MVS_MISIZE : base.u64 = 4
+pri const MVS_MOTION_MODE : base.u64 = 5
+pri const MVS_CWP : base.u64 = 6
+pri const MVS_INTERP : base.u64 = 7
+pri const MVS_COMP_GROUP : base.u64 = 8
+pri const MVS_MV_PREC : base.u64 = 9
+pri const MVS_ROW_BASE : base.u64 = 10
+pri const MVS_COL_BASE : base.u64 = 12
+pri const MVS_MVS : base.u64 = 16
+pri const MVS_SUB_MVS : base.u64 = 32
+pri const MVS_WARP : base.u64 = 48
+
+pri const MVS_FLAG_IS_INTER : base.u32 = 0x01
+pri const MVS_FLAG_SKIP_MODE : base.u32 = 0x02
+pri const MVS_FLAG_USES_AMVD : base.u32 = 0x04
+pri const MVS_FLAG_USE_MPP : base.u32 = 0x08
+pri const MVS_FLAG_MORPH_PRED : base.u32 = 0x10
+pri const MVS_FLAG_TIP_SIZE_16X16 : base.u32 = 0x20
+
+// Region B layout.
+pri const MVS_MF_BYTES : base.u64 = 180
+pri const MVS_MF_VALID : base.u64 = 0
+pri const MVS_MF_OFFSET : base.u64 = 1
+pri const MVS_MF_MV : base.u64 = 4
+pri const MVS_MF_TRAJ : base.u64 = 12
+pri const MVS_MF_TRAJ_POS : base.u64 = 54
+
+// Reference store cell layout.
+pri const MVS_SAVED_BYTES : base.u64 = 6
+pri const MVS_NUM_CELLS : base.u32 = 17
+
+// "RefFrames[ ][ ][ 0 ] has not been written for this frame" (§7.11.4,
+// §7.12.2.4, §7.12.2.6, §7.12.3.2).
+pri const MV_REF_UNWRITTEN : base.u32 = 254
+
+// §7.9.4 Div_Mult[32].
+pri const DIV_MULT : roarray[32] base.i64[0 ..= 16384] = [
+    0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638,
+    1489, 1365, 1260, 1170, 1092, 1024, 963, 910, 862, 819, 780,
+    744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+]
+
+// §7.13.3.22 Div_Lut[DIV_LUT_NUM] (used by the §7.13.3.23 warp estimation).
+pri const DIV_LUT : roarray[129] base.i64[256 ..= 512] = [
+    512, 508, 504, 500, 496, 493, 489, 485, 482, 478, 475, 471, 468, 465, 462,
+    458, 455, 452, 449, 446, 443, 440, 437, 434, 431, 428, 426, 423, 420, 417,
+    415, 412, 410, 407, 405, 402, 400, 397, 395, 392, 390, 388, 386, 383, 381,
+    379, 377, 374, 372, 370, 368, 366, 364, 362, 360, 358, 356, 354, 352, 350,
+    349, 347, 345, 343, 341, 340, 338, 336, 334, 333, 331, 329, 328, 326, 324,
+    323, 321, 320, 318, 317, 315, 314, 312, 311, 309, 308, 306, 305, 303, 302,
+    301, 299, 298, 297, 295, 294, 293, 291, 290, 289, 287, 286, 285, 284, 282,
+    281, 280, 279, 278, 277, 275, 274, 273, 272, 271, 270, 269, 267, 266, 265,
+    264, 263, 262, 261, 260, 259, 258, 257, 256,
+]
+
+// §7.10.4 Weight_Div_Mult[6].
+pri const WEIGHT_DIV_MULT : roarray[6] base.i64[0 ..= 65536] = [
+    0, 65536, 32768, 21845, 16384, 13107,
+]
+
+// §7.10.3 Tip_Dirs[5][2], stored with a bias of +1 (TIP_DIRS_PLUS_1[d][k]
+// == Tip_Dirs[d][k] + 1).
+pri const TIP_DIRS_PLUS_1 : roarray[5] roarray[2] base.u32[..= 2] = [
+    [0, 1], [1, 0], [2, 1], [1, 2], [1, 1],
+]
+
+// §5.20.7.6 Cwp_Weighting_Factor[2][MAX_CWP_NUM].
+pri const CWP_WEIGHTING_FACTOR : roarray[2] roarray[5] base.i32[-4 ..= 20] = [
+    [8, 12, 4, 10, 6],
+    [8, 12, 4, 20, -4],
+]
+
+// §5.20.7.18 Wedge_Angle_Dist_2_Index[WEDGE_ANGLES][NUM_WEDGE_DIST]; the -1
+// (invalid) entries are stored as 255.
+pri const WEDGE_ANGLE_DIST_2_INDEX : roarray[20] roarray[4] base.u32[..= 255] = [
+    [255, 0, 1, 2], [3, 4, 5, 6], [7, 8, 9, 10], [11, 12, 13, 14],
+    [15, 16, 17, 18], [255, 19, 20, 21], [22, 23, 24, 25], [26, 27, 28, 29],
+    [30, 31, 32, 33], [34, 35, 36, 37], [255, 38, 39, 40], [255, 41, 42, 43],
+    [255, 44, 45, 46], [255, 47, 48, 49], [255, 50, 51, 52], [255, 53, 54, 55],
+    [255, 56, 57, 58], [255, 59, 60, 61], [255, 62, 63, 64], [255, 65, 66, 67],
+]
+
+// §5.20.7.21 Amvd_Index_To_Mvd[MAX_AMVD_INDEX].
+pri const AMVD_INDEX_TO_MVD : roarray[8] base.i32[2 ..= 128] = [
+    2, 4, 6, 8, 16, 32, 64, 128,
+]
+
+// §7.12.2.20 Default_Warp_Params[6].
+pri const DEFAULT_WARP_PARAMS : roarray[6] base.i32[0 ..= 65536] = [
+    0, 0, 65536, 0, 0, 65536,
+]
+
+pri struct mv_state(
+    // ---------------- storage geometry (decoder.mv_configure) ----------------
+    configured : base.bool,
+    max_mi_rows : base.u32[..= 16384],
+    max_mi_cols : base.u32[..= 16384],
+    ref_cell_bytes : base.u64[..= 0x1_0000_0000],
+    ref_cell : array[16] base.u32[..= 16],
+    ref_cell_valid : array[16] base.bool,
+    cur_cell : base.u32[..= 16],
+    mf_base : base.u64[..= 0x10_0000_0000],
+
+    // ---------------- sequence inputs (decoder.mv_load_sequence) -------------
+    sb_size : base.u32[..= 18],
+    enable_ref_frame_mvs : base.bool,
+    reduced_ref_frame_mvs_mode : base.bool,
+    enable_mv_traj : base.bool,
+    enable_tip : base.bool,
+    enable_tip_refinemv : base.bool,
+    enable_refmvbank : base.bool,
+    drl_reorder : base.u32[..= 2],
+    enable_six_param_warp_delta : base.bool,
+    enable_masked_compound : base.bool,
+    enable_cwp : base.bool,
+    enable_refinemv : base.bool,
+    enable_adaptive_mvd : base.bool,
+    enable_mvd_sign_derive : base.bool,
+    enable_flex_mvres : base.bool,
+    enable_bawp : base.bool,
+
+    // ---------------- frame inputs (set by FH / integration, see h30) -------
+    mi_rows : base.u32[..= 16384],
+    mi_cols : base.u32[..= 16384],
+    frame_width : base.u32,
+    frame_height : base.u32,
+    frame_type : base.u32[..= 3],
+    frame_is_intra : base.bool,
+    // OrderHint and OrderHints[ refFrame ] (RESTRICTED_OH == -1 allowed).
+    order_hint : base.i32,
+    order_hints : array[8] base.i32,
+    // FrameDistance[ i ] of §5.18.2.
+    frame_distance : array[8] base.i32,
+    num_total_refs : base.u32[..= 7],
+    num_same_ref_compound : base.u32[..= 7],
+    ref_frame_idx : array[8] base.u32[..= 15],
+    num_past_refs : base.u32[..= 7],
+    num_future_refs : base.u32[..= 7],
+    // ClosestPast etc. as ref frame numbers, NONE_REF when absent. The
+    // motion field estimation (§7.9.1) overwrites closest_past/future.
+    closest_past : base.u32[..= 255],
+    closest_future : base.u32[..= 255],
+    orig_closest_past : base.u32[..= 255],
+    orig_closest_future : base.u32[..= 255],
+    furthest_future : base.u32[..= 255],
+    skip_seg_frame : base.u32[..= 7],
+    skip_mode_frame : array[2] base.u32[..= 255],
+    gm_params : array[8] array[6] base.i32,
+    gm_type : array[8] base.u32[..= 3],
+    force_integer_mv : base.bool,
+    allow_screen_content_tools : base.bool,
+    allow_intrabc : base.bool,
+    frame_mv_precision : base.u32[..= 6],
+    use_per_block_mv_precision : base.bool,
+    max_drl_bits_minus_1 : base.u32[..= 4],
+    max_bvp_drl_bits_minus_1 : base.u32[..= 4],
+    use_ref_frame_mvs : base.bool,
+    proj_step : base.u32[..= 2],
+    tip_frame_mode : base.u32[..= 2],
+    tip_global_wtd_index : base.u32[..= 7],
+    tip_global_mv : array[2] base.i32,
+    tip_interp_filter : base.u32[..= 4],
+    allow_tip_hole_fill : base.bool,
+    opfl_refine_type : base.u32[..= 3],
+    interpolation_filter : base.u32[..= 4],
+    frame_enabled_motion_modes : array[5] base.u8,
+    allow_warpmv_mode : base.bool,
+    reference_select : base.bool,
+    allow_bawp : base.bool,
+    use_bru : base.bool,
+    bru_ref : base.u32[..= 255],
+    // Per reference slot (§7.20/§7.23 values, saved by mv_save_reference).
+    ref_frame_width : array[16] base.u32,
+    ref_frame_height : array[16] base.u32,
+    ref_frame_type : array[16] base.u32[..= 3],
+    ref_order_hint : array[16] base.i32,
+    ref_num_total_refs : array[16] base.u32[..= 7],
+    ref_mi_rows : array[16] base.u32[..= 16384],
+    ref_mi_cols : array[16] base.u32[..= 16384],
+    saved_order_hints : array[16] array[8] base.i32,
+
+    // ---------------- tile inputs ----------------
+    mi_row_start : base.u32[..= 16384],
+    mi_row_end : base.u32[..= 16384],
+    mi_col_start : base.u32[..= 16384],
+    mi_col_end : base.u32[..= 16384],
+
+    // ---------------- block inputs (mv_begin_block) ----------------
+    mi_row : base.u32[..= 16383],
+    mi_col : base.u32[..= 16383],
+    mi_size : base.u32[..= 28],
+    chroma_mi_size : base.u32[..= 29],
+    has_chroma : base.bool,
+    // seg_feature_active( SEG_LVL_SKIP ) || seg_feature_active( SEG_LVL_GLOBALMV )
+    seg_skip_or_globalmv : base.bool,
+    skip_mode : base.bool,
+    use_intrabc : base.bool,
+    // NNum/NPos and NNumBuf/NPosBuf of §5.20.4.1 add_neighbor.
+    nnum : base.u32[..= 2],
+    npos_row : array[2] base.u32[..= 16383],
+    npos_col : array[2] base.u32[..= 16383],
+    nnum_buf : base.u32[..= 2],
+    npos_buf_row : array[2] base.u32[..= 16383],
+    npos_buf_col : array[2] base.u32[..= 16383],
+    n_ref_frame : array[2] array[2] base.u32[..= 255],
+    n_intra : array[2] base.bool,
+    n_single : array[2] base.bool,
+
+    // ---------------- block outputs (spec names, for TP / PRED) ------------
+    ref_frame : array[2] base.u32[..= 255],
+    y_mode : base.u32[..= 24],
+    is_compound : base.bool,
+    derive_wrl : base.bool,
+    motion_mode : base.u32[..= 4],
+    use_optflow : base.bool,
+    use_amvd : base.bool,
+    is_adaptive_mvd : base.bool,
+    use_bawp : base.bool,
+    explicit_bawp : base.bool,
+    explicit_bawp_scale : base.u32[..= 1],
+    use_bawp_chroma : base.bool,
+    ref_warp_idx : base.u32[..= 3],
+    warpmv_with_mvd : base.bool,
+    jmvd_scale_mode : base.u32[..= 4],
+    ref_mv_idx : base.u32[..= 6],
+    ref_mv_idx0 : base.u32[..= 6],
+    ref_mv_idx1 : base.u32[..= 6],
+    mv_precision : base.u32[..= 6],
+    use_most_probable_precision : base.bool,
+    inter_intra : base.bool,
+    interintra_mode : base.u32[..= 3],
+    wedge_interintra : base.bool,
+    wedge_index : base.u32[..= 67],
+    wedge_sign : base.u32[..= 1],
+    mask_type : base.u32[..= 1],
+    comp_group_idx : base.u32[..= 1],
+    compound_type : base.u32[..= 3],
+    use_refinemv : base.bool,
+    decided_against_refinemv : base.bool,
+    cwp_idx : base.i32[-4 ..= 20],
+    interp_filter : base.u32[..= 4],
+    intrabc_mode : base.u32[..= 1],
+    morph_pred : base.bool,
+    use_extend_warp : base.bool,
+    use_local_warp : base.bool,
+    warp_delta_precision : base.u32[..= 1],
+    // BlockMvs, PredMvs, GlobalMvs [list][comp] (comp 0 = row, 1 = col).
+    block_mvs : array[2] array[2] base.i32,
+    pred_mvs : array[2] array[2] base.i32,
+    diff_mvs : array[2] array[2] base.i32,
+    global_mvs : array[2] array[2] base.i32,
+    // LocalWarpParams[ refList ][ 0..5 ].
+    local_warp_params : array[2] array[6] base.i32,
+    local_warp_valid : array[2] base.bool,
+    // AllowedMotionModes[ MOTION_MODES ].
+    allowed_motion_modes : array[5] base.bool,
+
+    // ---------------- §7.11 mode context state ----------------
+    new_mv_count : base.u32[..= 3],
+    new_mv_context : base.u32[..= 4],
+    warp_mv_count : base.u32[..= 4],
+    warp_sample_found : array[2] base.bool,
+    extend_delta_row : base.i32[-1 ..= 64],
+    extend_delta_col : base.i32[-2 ..= 64],
+
+    // ---------------- §7.12.2 MV stack ----------------
+    num_mv_found : base.u32[..= 6],
+    ref_stack_mv : array[6] array[2] array[2] base.i32,
+    weight_stack : array[6] base.u32[..= 0xFFFF],
+    ref_stack_cwp : array[6] base.i32[-4 ..= 20],
+    ref_stack_row_offset : array[6] base.i32[-1 ..= 64],
+    ref_stack_col_offset : array[6] base.i32[-4 ..= 64],
+    ref_stack0_mvs : array[6] array[2] base.i32,
+    ref_stack1_mvs : array[6] array[2] base.i32,
+    prune_count : base.u32[..= 0xFFFF],
+    single_prune_count : base.u32[..= 0xFFFF],
+    derived_prune_count : base.u32[..= 0xFFFF],
+    single_mv_count : base.u32[..= 4],
+    single_mv : array[4] array[2] base.i32,
+    single_ref_frame : array[4] base.u32[..= 255],
+    derived_mv_count : base.u32[..= 4],
+    derived_stack_mv : array[4] array[2] array[2] base.i32,
+    num_warp_found : base.u32[..= 4],
+    warp_param_stack : array[4] array[6] base.i32,
+    corners_found : base.u32[..= 3],
+    corner_pts : array[3] array[2] base.i32,
+    corner_mvs : array[3] array[2] base.i32,
+
+    // ---------------- §7.12.3 warp samples ----------------
+    num_samples : array[2] base.u32[..= 8],
+    cand_list : array[2] array[8] array[4] base.i32,
+
+    // ---------------- §5.20.2.2 / §5.20.4 banks ----------------
+    warp_bank_hits : base.u32[..= 64],
+    ref_mv_bank_hits : base.u32[..= 64],
+    ref_mv_remain_hits : base.u32[..= 0xFFFF],
+    ref_mv_unit_hits : base.u32[..= 16],
+    warp_bank_size : array[7] base.u32[..= 4],
+    warp_bank_start : array[7] base.u32[..= 3],
+    warp_bank_params : array[7] array[4] array[6] base.i32,
+    ref_mv_bank_size : array[9] base.u32[..= 4],
+    ref_mv_bank_start : array[9] base.u32[..= 3],
+    ref_mv_bank_params : array[9] array[4] array[6] base.i32,
+
+    // ---------------- §7.9 motion field estimation scratch ----------------
+    mf_visited : array[8] base.bool,
+    mf_depth : array[8] base.i32[-1 ..= 8],
+    mf_checked : array[8] array[2] base.bool,
+    mf_stack : array[8] base.u32[..= 7],
+    mf_stack_count : base.u32[..= 8],
+    mf_ref : array[8] base.u32[..= 7],
+    mf_bwd : array[8] base.u32[..= 1],
+    mf_target : array[8] base.u32[..= 255],
+    sort_ref : array[8] base.u32[..= 7],
+    start_ref_map : array[8] base.u32[..= 255],
+
+    // ---------------- scratch outputs of helper functions ----------------
+    t_mv : array[2] base.i32,
+    t_pos_valid : base.bool,
+    t_pos_x8 : base.i32,
+    t_pos_y8 : base.i32,
+    t_cand_mvs : array[2] array[2] base.i32,
+    t_params : array[6] base.i32,
+    t_tip_ref_offset : base.i32,
+    t_tip_past_offset : base.i32,
+    t_tip_future_offset : base.i32,
+    // §7.10.4 per-region scratch (at most 32x32 8x8 units).
+    avg_valid : array[1024] base.u8,
+    avg_mvs : array[1024] array[2] base.i32,
+
+    // ---------------- block inputs added for §7.12.3 / §7.11 ----------------
+    // AvailU / AvailL of the current block (§5.20.4.1), PlaneStart.
+    avail_u : base.bool,
+    avail_l : base.bool,
+    plane_start : base.u32[..= 1],
+    // Sticky internal-consistency failure inside MV processes.
+    internal_error : base.bool,
+
+    // ---------------- [MV-syntax fields] (h70..h79 owner appends here) -------
+    syn_reserved : base.u32,
+    // §5.20.7.20 magnitudes before mv_sign and §5.20.7.13 mvdRead.
+    syn_mag : array[2] array[2] base.u32[..= 0x80_0000],
+    syn_mvd_read : array[2] base.bool,
+    tip_mode : base.bool,
+    is_warp : base.bool,
+
+    // ---------------- [MV-field fields] (h80..h89 owner appends here) --------
+    mfe_reserved : base.u32,
+    mf_count : base.u32[..= 8],
+    mf_dfs_node : array[8] base.u32[..= 7],
+    mf_dfs_i : array[8] base.u32[..= 8],
+    mf_cur_idx : base.i32[-1 ..= 7],
+)

@@ -1,0 +1,184 @@
+// §7.12.2.5–6 and .9–.18. Keep the assigned spatial offset even
+// when the selected vector comes from the current global model. TIP-derived
+// candidates intentionally have zero offsets.
+
+// V3: Region A accessors on a precomputed record offset o (h30 layout).
+// Each rec_X is the h30 accessor mi_X with its `o = this.rec(row:
+// args.row, col: args.col)` line replaced by the argument o (rec_flag is
+// mi_flag, rec_size is mi_size_at, rec_cwp is mi_cwp, both calling rec_byte
+// where h30 calls mi_byte). So for o == this.rec(row: r, col: c) each
+// returns exactly what mi_X returns for (r, c). rec( ) is pure in (row,
+// col, this.mi_rows, this.mi_cols); mi_rows / mi_cols are assigned only by
+// begin_frame (h30:132-133), never while a block is parsed, and wb is a
+// roslice, so an offset computed once per candidate position stays equal to
+// every later rec( ) of that position within the block. Callers: h40
+// (V4), h43 stack_sub_mv_o (V3), h44 stack_point (V3), h70 (V3b).
+pri func mv_state.rec_ref(wb: roslice base.u8, o: base.u64, list: base.u32) base.u32[..= 255] {
+    if args.o == 0xFFFF_FFFF_FFFF_FFFF {
+        return MV_REF_UNWRITTEN
+    }
+    return this.peek8(wb: args.wb, off: args.o ~sat+ ((args.list & 1) as base.u64))
+}
+
+pri func mv_state.rec_byte(wb: roslice base.u8, o: base.u64, field: base.u64) base.u32[..= 255] {
+    return this.peek8(wb: args.wb, off: args.o ~sat+ args.field)
+}
+
+pri func mv_state.rec_flag(wb: roslice base.u8, o: base.u64, mask: base.u32) base.bool {
+    var b : base.u32[..= 255]
+    b = this.peek8(wb: args.wb, off: args.o ~sat+ MVS_FLAGS)
+    return (b & args.mask) <> 0
+}
+
+pri func mv_state.rec_size(wb: roslice base.u8, o: base.u64) base.u32[..= 28] {
+    var b : base.u32[..= 255]
+    b = this.rec_byte(wb: args.wb, o: args.o, field: MVS_MISIZE)
+    return b.min(no_more_than: 28)
+}
+
+pri func mv_state.rec_cwp(wb: roslice base.u8, o: base.u64) base.i32[-4 ..= 20] {
+    var b : base.u32[..= 255]
+    b = this.rec_byte(wb: args.wb, o: args.o, field: MVS_CWP)
+    return (((b.max(no_less_than: 12).min(no_more_than: 36)) as base.i64) - 16) as base.i32
+}
+
+pri func mv_state.rec_mv(wb: roslice base.u8, o: base.u64, field: base.u64,
+        list: base.u32, comp: base.u32) base.i32 {
+    var d : base.u64[..= 12]
+    d = (((args.list & 1) as base.u64) * 8) + (((args.comp & 1) as base.u64) * 4)
+    return this.peek_i32(wb: args.wb, off: args.o ~sat+ (args.field ~sat+ d))
+}
+
+// V3: o is this.rec(row: args.row, col: args.col), computed once by
+// stack_point; both stack_sub_mv! calls became stack_sub_mv_o! (h43).
+pri func mv_state.stack_single!(wb: roslice base.u8, o: base.u64, row: base.i32[0 ..= 16383],
+        col: base.i32[0 ..= 16383], dr: base.i32[-1 ..= 64], dc: base.i32[-4 ..= 64],
+        weight: base.u32[..= 1], a: base.u32, b: base.u32, list: base.u32[..= 1]) {
+    var ref : base.u32
+    ref = args.a
+    if args.list <> 0 {
+        ref = args.b
+    }
+    if ref == this.ref_frame[0] {
+        this.stack_sub_mv_o!(wb: args.wb, o: args.o, src: args.list, dst: 0, use_global: true)
+        this.stack_add!(both: false, weight: args.weight, cwp: 8, dr: args.dr, dc: args.dc)
+        return nothing
+    }
+    if args.a == TIP_FRAME {
+        ref = this.closest_past
+        if args.list <> 0 {
+            ref = this.closest_future
+        }
+        this.mf_get_tip_cand!(wb: args.wb, cand_row: args.row as base.u32, cand_col: args.col as base.u32)
+        this.t_cand_mvs[0][0] = this.t_cand_mvs[args.list][0]
+        this.t_cand_mvs[0][1] = this.t_cand_mvs[args.list][1]
+        if ref == this.ref_frame[0] {
+            this.stack_add!(both: false, weight: args.weight, cwp: 8, dr: 0, dc: 0)
+            return nothing
+        }
+    } else if (args.list == 0) and (this.ref_frame[0] == TIP_FRAME) and
+            (this.closest_past == args.a) and (this.closest_future == args.b) {
+        this.stack_derived_tip!(wb: args.wb, row: args.row, col: args.col)
+        return nothing
+    } else if ref < TIP_FRAME {
+        this.stack_sub_mv_o!(wb: args.wb, o: args.o, src: args.list, dst: 0, use_global: false)
+    } else {
+        return nothing
+    }
+    if (not this.use_intrabc) and (this.ref_frame[0] <> TIP_FRAME) {
+        this.stack_derived_single!(wb: args.wb, ref: ref)
+    }
+}
+
+pri func mv_state.stack_warp_add!() {
+    var i : base.u32
+    var n : base.u32
+    n = this.num_warp_found
+    if n < 4 {
+        i = 0
+        while i < 6,
+                inv n < 4,
+        {
+            this.warp_param_stack[n][i] = this.t_params[i]
+            i += 1
+        }
+        this.num_warp_found = n + 1
+    }
+}
+
+pri func mv_state.stack_point!(wb: roslice base.u8, both: base.bool, dr: base.i32[-1 ..= 64],
+        dc: base.i32[-3 ..= 64], far: base.bool) {
+    var row : base.i32[-1 ..= 16447]
+    var col : base.i32[-4 ..= 16447]
+    var dc : base.i32[-4 ..= 64]
+    var r : base.i32[0 ..= 16383]
+    var c : base.i32[0 ..= 16383]
+    var o : base.u64
+    var a : base.u32
+    var b : base.u32
+    var cwp : base.i32[-4 ..= 20]
+    var weight : base.u32[..= 1]
+    var global : base.bool
+
+    row = (this.mi_row as base.i32) + args.dr
+    col = (this.mi_col as base.i32) + args.dc
+    dc = args.dc
+    if ((col as base.i64) < 0) or ((col as base.i64) >= 16384) {
+        return nothing
+    }
+    if ((args.dr as base.i64) < 0) and this.on_sb_border() {
+        dc = args.dc - (((this.limit_pos(v: col as base.i64) as base.u32) & 1) as base.i32)
+        col = (this.mi_col as base.i32) + dc
+    }
+    if not this.is_inside(r: row, c: col) {
+        return nothing
+    }
+    r = this.limit_pos(v: row as base.i64)
+    c = this.limit_pos(v: col as base.i64)
+    // V3: one record offset for every Region A read of (r, c) in this probe
+    // and its callees (rec_* above). The far test's first operand is the
+    // body of mi_col_base(row: r, col: c) on that offset.
+    o = this.rec(row: r, col: c)
+    if args.far and (this.peek16(wb: args.wb, off: o ~sat+ MVS_COL_BASE) ==
+            this.mi_col_base(wb: args.wb, row: r, col: ((this.mi_col as base.i64) - 1) as base.i32)) {
+        return nothing
+    }
+    a = this.rec_ref(wb: args.wb, o: o, list: 0)
+    if (a == MV_REF_UNWRITTEN) or (not this.rec_flag(wb: args.wb, o: o, mask: MVS_FLAG_IS_INTER)) {
+        return nothing
+    }
+    // MV1: warp probe only when the warp list can be read (h45 wrl_active;
+    // stack_point is called only by find_mv_stack, mi_byte is pure).
+    if this.wrl_active() and (a == this.ref_frame[0]) and
+            (this.rec_byte(wb: args.wb, o: o, field: MVS_MOTION_MODE) >= LOCALWARP) {
+        this.load_warp_params!(wb: args.wb, row: r, col: c)
+        this.stack_warp_add!()
+    }
+    if this.num_mv_found >= 6 {
+        return nothing
+    }
+    b = this.rec_ref(wb: args.wb, o: o, list: 1)
+    if ((dc as base.i64) > (0 - 1)) or ((dc == -1) and ((args.dr as base.i64) >= 0)) {
+        weight = 1
+    }
+    if not args.both {
+        this.stack_single!(wb: args.wb, o: o, row: r, col: c, dr: args.dr, dc: dc, weight: weight,
+                a: a, b: b, list: 0)
+        if not this.use_intrabc {
+            this.stack_single!(wb: args.wb, o: o, row: r, col: c, dr: args.dr, dc: dc, weight: weight,
+                    a: a, b: b, list: 1)
+        }
+    } else if (a == TIP_FRAME) and (this.closest_past == this.ref_frame[0]) and
+            (this.closest_future == this.ref_frame[1]) {
+        this.mf_get_tip_cand!(wb: args.wb, cand_row: r as base.u32, cand_col: c as base.u32)
+        this.stack_add!(both: true, weight: weight, cwp: 8, dr: 0, dc: 0)
+    } else if (a == this.ref_frame[0]) and (b == this.ref_frame[1]) {
+        global = this.rec_byte(wb: args.wb, o: o, field: MVS_YMODE) == GLOBAL_GLOBALMV
+        this.stack_sub_mv_o!(wb: args.wb, o: o, src: 0, dst: 0, use_global: global)
+        this.stack_sub_mv_o!(wb: args.wb, o: o, src: 1, dst: 1, use_global: global)
+        cwp = this.rec_cwp(wb: args.wb, o: o)
+        this.stack_add!(both: true, weight: weight, cwp: cwp, dr: args.dr, dc: dc)
+    } else {
+        this.stack_derived_pair!(wb: args.wb, o: o, a: a, b: b)
+    }
+}

@@ -1,0 +1,369 @@
+// AV2 §§6.4, 6.8, 6.10, 7.1, 7.4.6, 7.6, 7.21.1 and Annex F.
+// Each decoder is one independent extended-layer context. An inspection
+// instance reports the set of observed XLayers. Decode each with a fresh
+// context and its own stores, or explicitly select a subset. In automatic
+// mode a second XLayer still fails closed, never silently discarding it.
+pri struct layer_selection(
+    observed : base.u32,
+    random_access : base.u32,
+    opened : base.bool,
+    selected : base.bool,
+    global_set : base.u32[..= 16],
+    global_index : base.u32[..= 6],
+    local_set : base.u32[..= 16],
+    local_index : base.u32[..= 6],
+    op_loaded : base.bool,
+    op_dirty : base.bool,
+    op_upgrade : base.bool,
+    op_mask : base.u32,
+    op_mlayers : base.u32[..= 255],
+    op_colour : base.u32,
+    current_colour : base.u32,
+    current_sar : base.u64,
+    ref_sar : array[16] base.u64,
+    output_sar : array[17] base.u64,
+    ref_colour : array[16] base.u32,
+    output_colour : array[17] base.u32,
+    colour : array[2] array[16] array[7] base.u32,
+    op_parameters : base.u32,
+    // L2.1: the selected point is not currently resolved (not yet loaded,
+    // its set was reset / replaced / failed, or it excludes this XLayer).
+    // Getters then report no parameters instead of stale or enlarged ones.
+    op_pending : base.bool,
+    // L2.2 / F2: retained pairs were removed (or the XLayer excluded) after
+    // content was decoded. The DPB may hold pictures the full bitstream
+    // has since replaced. The next access point re-enters through
+    // layer_reentry! (b58), an ordinary §7.4 random access.
+    reentry_stale : base.bool,
+    // Slot bit cleared only after an observed refresh since exclusion.
+    stale_slots : base.u32,
+    // F2: one-shot request, consumed by the next frame header (c20), to
+    // flush pending implicit outputs before slots are invalidated.
+    reentry_flush : base.bool,
+    // F2: RefValid mask before re-entry (pending_flush_ref_valid).
+    reentry_valid : base.u32,
+    // X1 (round 3): set by route_layer! only for a configuration OBU of a
+    // wholly excluded but re-entering XLayer, passed through for storage
+    // (FL.1). Its bytes are excluded from the decoder model (z51); the
+    // stored metadata stays valid. Cleared first on every route_layer!.
+    dm_skip : base.bool,
+    output_selected : base.bool,
+    output_mlayers : base.u32[..= 255],
+    output_auxiliary : base.bool,
+    current_tag : base.u32,
+    ref_tag : array[16] base.u32,
+    output_tag : array[17] base.u32,
+    // Global OPS rows 0..30 are indexed by XLayer, row 31 is the
+    // selected XLayer's local OPS. Effective maps are value copies,
+    // unaffected by later replacement of an inherited-from set.
+    map : array[16] array[7] array[32] base.u64,
+    ptl : array[16] array[7] array[32] base.u16,
+    // Global LCR rows are 32*id+x. Local rows are 32*id+31 in this
+    // one-XLayer context. Rows 256..271 hold per-SH snapshots.
+    lcr : array[272] array[17] base.u32,
+)
+
+// Set 16 means no selection at that scope. Explicit global and local
+// choices are intersected. Require one context per selected XLayer.
+pri func decoder.select_operating_point!(global_set: base.u32, global_index: base.u32,
+        local_set: base.u32, local_index: base.u32) base.status {
+    if this.drv.used or this.obu.target_locked or (not this.obu.extract_xlayer) or
+            (args.global_set > 16) or (args.global_index > 6) or
+            (args.local_set > 16) or (args.local_index > 6) {
+        return "#bad AV2 call sequence"
+    }
+    this.obu.layers.selected = (args.global_set < 16) or (args.local_set < 16)
+    this.obu.layers.global_set = args.global_set
+    this.obu.layers.global_index = args.global_index
+    this.obu.layers.local_set = args.local_set
+    this.obu.layers.local_index = args.local_index
+    this.obu.layers.op_dirty = true
+    this.obu.layers.op_pending = this.obu.layers.selected
+    return ok
+}
+
+// Application display policy. By default expose all texture pictures.
+// Known auxiliary pictures may be requested as separate outputs. No
+// implicit compositing of alpha/depth, no presentation of unknown data.
+pri func decoder.select_layer_output!(mlayers: base.u32, auxiliary: base.bool) base.status {
+    if this.drv.used or this.obu.target_locked or (args.mlayers > 255) {
+        return "#bad AV2 call sequence"
+    }
+    this.obu.layers.output_selected = true
+    this.obu.layers.output_mlayers = args.mlayers
+    this.obu.layers.output_auxiliary = args.auxiliary
+    return ok
+}
+
+// §6.10.2. The inherited M/T map is resolved before this set becomes
+// available. Values above bit 39 encode a reference while parsing.
+// Same-set references can chain, but there are at most seven points.
+pri func decoder.resolve_inherited!(id: base.u32[..= 15], count: base.u32[..= 7]) base.status {
+    var i : base.u32
+    var x : base.u32
+    var a : base.u32[..= 15]
+    var b : base.u32[..= 7]
+    var depth : base.u32
+    var data : base.u64
+    while i < 7 {
+        if i >= args.count {
+            break
+        }
+        x = 0
+        while x < 31,
+                inv i < 7,
+        {
+            if (this.obu.ops.ops_xlayer_map[args.id][i] & ((1 as base.u32) << x)) <> 0 {
+                data = this.obu.layers.map[args.id][i][x]
+                depth = 0
+                while data > 0xFF_FFFF_FFFF,
+                        inv x < 31,
+                        inv i < 7,
+                {
+                    if depth >= 7 {
+                        return "#bad AV2 bitstream"
+                    }
+                    a = ((data >> 3) & 15) as base.u32
+                    b = (data & 7) as base.u32
+                    if (b >= 7) or (b >= (this.obu.ops.ops_cnt[31][a] as base.u32)) or
+                            ((this.obu.ops.ops_xlayer_map[a][b] & ((1 as base.u32) << x)) == 0) {
+                        return "#bad AV2 bitstream"
+                    }
+                    data = this.obu.layers.map[a][b][x]
+                    depth += 1
+                }
+                this.obu.layers.map[args.id][i][x] = data
+            }
+            x += 1
+        }
+        i += 1
+    }
+    return ok
+}
+
+// §F.3.1 Steps 3..5. One bit per (M,T) pair. A global point with no
+// embedded maps leaves local selection unconstrained. When present,
+// global parameters have priority over local and sequence parameters.
+pri func decoder.load_operating_point!() base.status {
+    var x : base.u32[..= 30]
+    var id : base.u32[..= 16]
+    var i : base.u32[..= 6]
+    var mask : base.u64
+    var low : base.u32
+    var colour : base.u32
+    var ptl : base.u32
+    x = this.obu.target_xlayer_id
+    mask = 0xFF_FFFF_FFFF
+    // L2.1: until this load succeeds the previous values are stale.
+    this.obu.layers.op_pending = true
+    this.obu.layers.op_parameters = 0
+    this.obu.layers.op_colour = 0
+    id = this.obu.layers.global_set
+    if id < 16 {
+        i = this.obu.layers.global_index
+        if i >= (this.obu.ops.ops_cnt[GLOBAL_XLAYER_ID][id] as base.u32) {
+            return "#unsupported AV2 feature"
+        }
+        if (this.obu.ops.ops_xlayer_map[id][i] & ((1 as base.u32) << x)) == 0 {
+            mask = 0
+        } else {
+            mask = this.obu.layers.map[id][i][x]
+            ptl = this.obu.layers.ptl[id][i][x] as base.u32
+            colour = this.obu.layers.colour[1][id][i]
+        }
+    }
+    id = this.obu.layers.local_set
+    if (mask <> 0) and (id < 16) {
+        i = this.obu.layers.local_index
+        if i >= (this.obu.ops.ops_cnt[x][id] as base.u32) {
+            return "#unsupported AV2 feature"
+        }
+        mask &= this.obu.layers.map[id][i][31]
+        colour = this.merge_layer_colour(primary: this.obu.layers.colour[0][id][i], fallback: colour)
+        if ptl == 0 {
+            ptl = this.obu.layers.ptl[id][i][31] as base.u32
+        }
+    }
+    // A changed definition may remove layers. Adding layers requires a
+    // new access point because earlier reference OBUs may be missing.
+    low = (mask & 0xFFFF_FFFF) as base.u32
+    // L2.2 / F2: removing pairs after decoding leaves slots that the full
+    // bitstream may refresh unseen. A later re-addition re-enters (b58).
+    if this.obu.layers.op_loaded and ((this.obu.layers.op_mask & low) <> this.obu.layers.op_mask) and
+            (this.obu.layers.opened or this.obu.layers.op_upgrade) {
+        this.layer_mark_stale!()
+    }
+    if this.obu.layers.op_loaded and ((this.obu.layers.op_mask & low) <> low) {
+        this.obu.layers.op_upgrade = this.obu.layers.opened
+        this.obu.layers.opened = false
+    }
+    // §6.2.2. CLK, OLK and RAS are all T0. Without one retained
+    // T0 there is no way to enter an initially selected nonempty OP.
+    if (not this.obu.layers.opened) and (low <> 0) and ((low & 0x1111_1111) == 0) {
+        return "#unsupported AV2 feature"
+    }
+    this.obu.layers.op_mask = low
+    this.obu.layers.op_mlayers = ((mask >> 32) & 255) as base.u32
+    this.obu.layers.op_parameters = ptl
+    this.obu.layers.op_colour = colour
+    this.obu.layers.op_loaded = true
+    this.obu.layers.op_dirty = false
+    this.obu.layers.op_pending = false
+    return ok
+}
+
+// Called after XLayer routing, before any per-OBU state mutation. Global
+// OBUs and the four local configuration types are retained (§F.3.3).
+pri func decoder.route_layer!() base.status {
+    var status : base.status
+    var t : base.u32
+    var index : base.u32[..= 31]
+    var id : base.u32[..= 16]
+    var i : base.u32[..= 6]
+    // X1: first action, before the GLOBAL early return.
+    this.obu.layers.dm_skip = false
+    t = this.obu.obu_type
+    if this.obu.obu_xlayer_id == GLOBAL_XLAYER_ID {
+        return ok
+    }
+    // A global point may omit the entire XLayer. In that case even
+    // local SH, LCR, atlas and OPS belong to an excluded sub-bitstream.
+    id = this.obu.layers.global_set
+    if this.obu.layers.selected and (id < 16) {
+        i = this.obu.layers.global_index
+        if i >= (this.obu.ops.ops_cnt[GLOBAL_XLAYER_ID][id] as base.u32) {
+            this.obu.layers.op_pending = true
+            this.obu.layers.op_parameters = 0
+            this.obu.layers.op_colour = 0
+            return "#unsupported AV2 feature"
+        }
+        if ((this.obu.ops.ops_xlayer_map[id][i] >> this.obu.target_xlayer_id) & 1) == 0 {
+            // L2.2 / F2: an exclusion after decoding makes re-entry stale.
+            // Re-entry itself is a fresh entry, not a pending upgrade.
+            if this.obu.layers.opened or this.obu.layers.op_upgrade {
+                this.layer_mark_stale!()
+            }
+            this.obu.layers.op_upgrade = false
+            this.obu.layers.op_dirty = true
+            this.obu.layers.op_pending = true
+            this.obu.layers.op_mask = 0
+            this.obu.layers.op_mlayers = 0
+            this.obu.layers.op_parameters = 0
+            this.obu.layers.op_colour = 0
+            this.obu.layers.op_loaded = false
+            this.obu.layers.opened = false
+            // F3 M1 (lead): a context that will re-enter keeps storing this
+            // XLayer's configuration OBUs (save only, nothing is activated),
+            // as the pair rule below already does (Annex F alternatives,
+            // l.35533-35535). Re-entry then never activates an older stored
+            // header with the same id than the full bitstream (§7.4.6).
+            // R2 (round 3): MFH and film grain models are stored by id and
+            // may be referenced at the re-entry access point (§7.3.8.7,
+            // §7.3.8.8, §7.4.4 l.23680-23681). Both parses are independent
+            // of the active SH, so they are stored the same way.
+            if this.obu.layers.reentry_stale and
+                    ((t == OBU_SEQUENCE_HEADER) or
+                    (t == OBU_LAYER_CONFIGURATION_RECORD) or (t == OBU_ATLAS_SEGMENT) or
+                    (t == OBU_OPERATING_POINT_SET) or
+                    (t == OBU_MULTI_FRAME_HEADER) or (t == OBU_FILM_GRAIN)) {
+                // X1: stored metadata only, not decoder-model bytes.
+                this.obu.layers.dm_skip = true
+                return ok
+            }
+            this.obu.hl_kind = HL_KIND_DROPPED
+            return ok
+        }
+    }
+    if (t == OBU_SEQUENCE_HEADER) or
+            (t == OBU_LAYER_CONFIGURATION_RECORD) or (t == OBU_ATLAS_SEGMENT) or
+            (t == OBU_OPERATING_POINT_SET) {
+        return ok
+    }
+    if this.obu.layers.selected {
+        if this.obu.layers.op_dirty {
+            status = this.load_operating_point!()
+            if not status.is_ok() {
+                return status
+            }
+        }
+        index = (this.obu.obu_mlayer_id * 4) + this.obu.obu_tlayer_id
+        if (this.obu.layers.op_mask & ((1 as base.u32) << index)) == 0 {
+            this.obu.hl_kind = HL_KIND_DROPPED
+            return ok
+        }
+    }
+    if not this.obu.layers.opened {
+        if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME) {
+            // L2.2 / F2: OLK and RAS may keep earlier slots (§7.4). After
+            // an eligibility change those slots can be stale, so flush,
+            // drop stale slots and run the §7.4 initiation (b58).
+            if this.obu.layers.reentry_stale {
+                this.layer_reentry!()
+            }
+            this.obu.layers.opened = true
+            this.obu.layers.op_upgrade = false
+        } else if this.obu_is_tile_group() or this.obu_is_frame_header_only() {
+            if this.obu.layers.op_upgrade {
+                return "#missing AV2 reference frame"
+            }
+            // A requested entry TU can have earlier ordinary frames
+            // in this same XLayer (§7.4.1). Preserve them for z32.
+            if this.drv.ra_request and (not this.drv.ra_seen) {
+                return ok
+            }
+            // §7.4.6 independent access points across extended layers.
+            this.obu.hl_kind = HL_KIND_DROPPED
+        }
+    }
+    return ok
+}
+
+// §6.8.9 and §6.10.7 apply the same dependency-closure test.
+pri func decoder.layer_map_closed(mlayers: base.u32, pairs: base.u32) base.bool {
+    var m : base.u32
+    var t : base.u32
+    var r : base.u32
+    var mask : base.u32
+    while m < 8 {
+        if (args.mlayers & ((1 as base.u32) << m)) <> 0 {
+            r = 0
+            while r < 8,
+                    inv m < 8,
+            {
+                if r >= m {
+                    break
+                }
+                if (this.seq.mlayer_dependency_map_var[m][r] <> 0) and
+                        ((args.mlayers & ((1 as base.u32) << r)) == 0) {
+                    return false
+                }
+                r += 1
+            }
+            mask = (args.pairs >> (4 * m)) & 15
+            t = 0
+            while t < 4,
+                    inv m < 8,
+            {
+                if (mask & ((1 as base.u32) << t)) <> 0 {
+                    r = 0
+                    while r < 4,
+                            inv m < 8,
+                            inv t < 4,
+                    {
+                        if r >= t {
+                            break
+                        }
+                        if (this.seq.tlayer_dependency_map_var[m][t][r] <> 0) and
+                                ((mask & ((1 as base.u32) << r)) == 0) {
+                            return false
+                        }
+                        r += 1
+                    }
+                }
+                t += 1
+            }
+        }
+        m += 1
+    }
+    return true
+}

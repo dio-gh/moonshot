@@ -1,0 +1,260 @@
+// §7.12.2.21–22. Derived candidates enter before bank candidates for
+// compound predictions and after them for single predictions.
+pri func mv_state.stack_limit() base.u32 {
+    if this.use_intrabc {
+        return this.max_bvp_drl_bits_minus_1 + 2
+    }
+    return this.max_drl_bits_minus_1 + 2
+}
+
+pri func mv_state.stack_fill_derived!(both: base.bool) {
+    var i : base.u32
+    var found : base.u32
+    var limit : base.u32
+    limit = this.stack_limit()
+    if this.num_mv_found >= limit {
+        return nothing
+    }
+    i = 0
+    while i < 4 {
+        if i >= this.derived_mv_count {
+            break
+        }
+        this.t_cand_mvs[0][0] = this.derived_stack_mv[i][0][0]
+        this.t_cand_mvs[0][1] = this.derived_stack_mv[i][0][1]
+        this.t_cand_mvs[1][0] = this.derived_stack_mv[i][1][0]
+        this.t_cand_mvs[1][1] = this.derived_stack_mv[i][1][1]
+        found = this.stack_find!(both: args.both)
+        if (found >= 6) and (this.num_mv_found < limit) {
+            this.stack_push!(both: args.both, weight: 0, cwp: 8, dr: 0, dc: 0)
+        }
+        i += 1
+    }
+}
+
+// / 8 here truncates towards zero. Arithmetic right shift would move
+// negative nonintegral vectors one pixel too far.
+pri func mv_state.stack_full(v: base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]) base.i64[-0x1000_0000 ..= 0x1000_0000] {
+    if args.v < 0 {
+        return 0 - ((0 - args.v) / 8)
+    }
+    return args.v / 8
+}
+
+pri func mv_state.stack_visible(list: base.u32[..= 1]) base.bool {
+    var x : base.i64
+    var y : base.i64
+    x = ((this.mi_col as base.i64) * 4) + this.stack_full(v: this.t_cand_mvs[args.list][1] as base.i64)
+    y = ((this.mi_row as base.i64) * 4) + this.stack_full(v: this.t_cand_mvs[args.list][0] as base.i64)
+    return (x > (0 - ((NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64) * 4))) and
+            (y > (0 - ((NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64) * 4))) and
+            (x < ((this.mi_cols as base.i64) * 4)) and (y < ((this.mi_rows as base.i64) * 4))
+}
+
+pri func mv_state.stack_fill_bank!(both: base.bool) {
+    var i : base.u32[..= 4]
+    var j : base.u32[..= 3]
+    var b : base.u32[..= 8]
+    var key : base.u32[..= 2559]
+    var cwp : base.i32
+    var limit : base.u32
+    var found : base.u32
+    key = this.ref_frame[0]
+    if args.both {
+        key = this.ref_frame[0] + ((this.ref_frame[1] + 1) * BANK_REFS_PER_FRAME)
+    }
+    limit = this.stack_limit()
+    b = this.get_rmb_list_index(r0: this.ref_frame[0], r1: this.ref_frame[1])
+    i = this.ref_mv_bank_size[b]
+    while i > 0 {
+        if this.num_mv_found >= limit {
+            break
+        }
+        i -= 1
+        j = (this.ref_mv_bank_start[b] + i) & 3
+        if this.ref_mv_bank_params[b][j][1] == (key as base.i32) {
+            cwp = this.ref_mv_bank_params[b][j][0]
+            if ((cwp as base.i64) < (0 - 4)) or ((cwp as base.i64) > 20) {
+                this.internal_error = true
+                return nothing
+            }
+            this.t_cand_mvs[0][0] = this.ref_mv_bank_params[b][j][2]
+            this.t_cand_mvs[0][1] = this.ref_mv_bank_params[b][j][3]
+            this.t_cand_mvs[1][0] = this.ref_mv_bank_params[b][j][4]
+            this.t_cand_mvs[1][1] = this.ref_mv_bank_params[b][j][5]
+            found = this.stack_find!(both: args.both)
+            if (found >= 6) and this.stack_visible(list: 0) and
+                    ((not args.both) or this.stack_visible(list: 1)) {
+                this.stack_push!(both: args.both, weight: 0, cwp: this.stack_cwp(v: cwp as base.i64), dr: 0, dc: 0)
+            }
+        }
+    }
+}
+
+pri func mv_state.stack_cwp(v: base.i64) base.i32[-4 ..= 20] {
+    if (args.v < (0 - 4)) or (args.v > 20) {
+        return 8
+    }
+    return args.v as base.i32
+}
+
+// §7.12.2.20 warp bank tail, current global model and identity fallbacks.
+pri func mv_state.stack_warp_tail!() {
+    var i : base.u32[..= 4]
+    var j : base.u32[..= 3]
+    var k : base.u32
+    var r : base.u32[..= 6]
+    if this.ref_frame[0] >= 7 {
+        this.internal_error = true
+        return nothing
+    }
+    r = this.ref_frame[0]
+    i = this.warp_bank_size[r]
+    while i > 0 {
+        i -= 1
+        j = (this.warp_bank_start[r] + i) & 3
+        k = 0
+        while k < 6 {
+            this.t_params[k] = this.warp_bank_params[r][j][k]
+            k += 1
+        }
+        this.stack_warp_add!()
+    }
+    k = 0
+    while k < 6 {
+        this.t_params[k] = this.gm_params[r][k]
+        k += 1
+    }
+    this.stack_warp_add!()
+    k = 0
+    while k < 6 {
+        this.t_params[k] = DEFAULT_WARP_PARAMS[k]
+        k += 1
+    }
+    this.stack_warp_add!()
+    this.stack_warp_add!()
+}
+
+// MV1: build the warp reference list only when the block can read it.
+// Proof: WarpParamStack is read only by read_warp_delta (h72:101, called
+// for motion_mode == DELTAWARP) and by assign_mv for compMode == WARPMV
+// (h72:441); NumWarpFound only inside the list construction itself (h44
+// stack_warp_add, the second stack_corners pass below). read_motion_mode
+// (h73) sets DELTAWARP only for YMode WARPMV or WARP_NEWMV, and get_mode
+// returns WARPMV only for YMode == WARPMV (WARPMV 17 < NEAR_NEARMV 19).
+// Every find_mv_stack call (h70 only) runs after mv_read_inter_y_mode has
+// set YMode, which no later step of that block changes; read_intrabc_info
+// has DeriveWrl == 0. stack_reset re-initializes both at the start of
+// every call. The other state written by the list construction is
+// scratch that every reader writes first: t_params, t_mv (all readers in
+// h20..h88 audited), corners_found / corner_pts / corner_mvs (h46 only).
+// It never touches the MV stack, its counters or t_cand_mvs (the warp
+// probe in stack_point runs before its NumMvFound test and mi_byte is
+// pure). The one other effect, internal_error in stack_warp_tail when
+// RefFrame[ 0 ] >= 7, is kept in find_mv_stack. So for any other YMode,
+// skipping stack_corners, the stack_point warp probe and stack_warp_tail
+// leaves every observable value unchanged.
+// Kill switch: replace the return expression by `this.derive_wrl`.
+pri func mv_state.wrl_active() base.bool {
+    return this.derive_wrl and ((this.y_mode == WARPMV) or (this.y_mode == WARP_NEWMV))
+}
+
+// §7.12.2. Input must have been set by inter_block_mode_info or
+// read_intrabc_info. Warp candidates use fitted corner motion, spatial
+// models and the per-reference warp bank, in that order.
+pri func mv_state.find_mv_stack!(wb: roslice base.u8, is_compound: base.bool) {
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var bottom : base.i32[0 ..= 63]
+    var right : base.i32[0 ..= 63]
+    var outer : base.i32[0 ..= 16]
+    var far : base.i32[-3 ..= 0]
+    var corner : base.i32[-2 ..= 0]
+    var border : base.bool
+    var temporal : base.bool
+    var first : base.bool
+    var nearest : base.u32[..= 6]
+    var both : base.bool
+    var wrl : base.bool
+    both = args.is_compound
+    // MV1 (see wrl_active).
+    wrl = this.wrl_active()
+    temporal = this.use_ref_frame_mvs and (not this.use_intrabc) and
+            (this.ref_frame[0] <> TIP_FRAME) and (this.skip_mode or (this.ref_frame[0] <> this.ref_frame[1]))
+    first = (this.drl_reorder <> DRL_REORDER_ALWAYS) and this.use_ref_frame_mvs and
+            (this.ref_frame[1] == NONE_REF) and (this.ref_frame[0] < TIP_FRAME) and
+            ((this.orig_closest_future == NONE_REF) or (this.orig_closest_past == NONE_REF)) and
+            this.stack_near_ref()
+    this.stack_reset!(both: both)
+    w = NUM_4X4_BLOCKS_WIDE[this.mi_size]
+    h = NUM_4X4_BLOCKS_HIGH[this.mi_size]
+    if wrl {
+        this.stack_corners!(wb: args.wb, adjust: 0)
+        if (this.num_warp_found == 0) and (w <= 16) {
+            this.stack_corners!(wb: args.wb, adjust: 1)
+        }
+    }
+    bottom = (h ~sat- 1) as base.i32
+    right = (w ~sat- 1) as base.i32
+    border = this.on_sb_border()
+    corner = -1
+    if border {
+        right = (w ~sat- 2) as base.i32
+        corner = -2
+    }
+    if temporal and first {
+        this.stack_temporal!(wb: args.wb, both: both)
+    }
+    this.stack_point!(wb: args.wb, both: both, dr: bottom, dc: -1, far: false)
+    this.stack_point!(wb: args.wb, both: both, dr: -1, dc: right, far: false)
+    if h >= 2 {
+        this.stack_point!(wb: args.wb, both: both, dr: 0, dc: -1, far: false)
+    }
+    if (w >= 4) or ((not border) and (w >= 2)) {
+        this.stack_point!(wb: args.wb, both: both, dr: -1, dc: 0, far: false)
+    }
+    if h <= 16 {
+        this.stack_point!(wb: args.wb, both: both, dr: h as base.i32, dc: -1, far: false)
+    }
+    if w <= 16 {
+        outer = w as base.i32
+        if border and (w < 2) {
+            outer = 2
+        }
+        this.stack_point!(wb: args.wb, both: both, dr: -1, dc: outer, far: false)
+    }
+    if temporal and (not first) {
+        this.stack_temporal!(wb: args.wb, both: both)
+    }
+    this.stack_point!(wb: args.wb, both: both, dr: -1, dc: corner, far: false)
+    nearest = this.num_mv_found
+    far = -3
+    if (w == 1) and ((this.mi_col & 1) <> 0) {
+        far = -2
+    }
+    this.stack_point!(wb: args.wb, both: both, dr: bottom, dc: far, far: true)
+    if h > 1 {
+        this.stack_point!(wb: args.wb, both: both, dr: 0, dc: far, far: true)
+    }
+    if (this.drl_reorder == DRL_REORDER_ALWAYS) or
+            ((this.drl_reorder == DRL_REORDER_CONSTRAINT) and (not first) and (nearest >= 4)) {
+        this.stack_sort!(end: nearest)
+    }
+    if both {
+        this.stack_fill_derived!(both: true)
+    }
+    if this.enable_refmvbank {
+        this.stack_fill_bank!(both: both)
+    }
+    if not both {
+        this.stack_fill_derived!(both: false)
+    }
+    this.stack_extra!(both: both)
+    if wrl {
+        this.stack_warp_tail!()
+    } else if this.derive_wrl and (this.ref_frame[0] >= 7) {
+        // MV1: the only effect of the skipped stack_warp_tail outside the
+        // warp list (stack_warp_tail sets nothing else before returning).
+        this.internal_error = true
+    }
+}

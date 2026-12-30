@@ -1,5 +1,5 @@
 #ifndef _WIN32
-#error The VP9 viewer requires Win32.
+#error Moonshot requires Win32.
 #endif
 
 #define WIN32_LEAN_AND_MEAN
@@ -342,7 +342,7 @@ static int run_bench(int argc, wchar_t** argv) {
   struct video_index* index = NULL;
   const char* detail = NULL;
   if (video_build_index(file, &index, NULL, NULL, &detail) != VP9_VIDEO_COMPLETE) {
-    fprintf(stderr, "vp9viewer: %s\n", detail ? detail : "Indexing failed.");
+    fprintf(stderr, "Moonshot: %s\n", detail ? detail : "Indexing failed.");
     return 1;
   }
   uint64_t frame = 0, key = 0;
@@ -358,7 +358,7 @@ static int run_bench(int argc, wchar_t** argv) {
   if (bench.frames) fclose(bench.frames);
   free(bench.bitmap.pixels);
   if (bench.count < 2 || (bench.remaining && result != VP9_VIDEO_COMPLETE)) {
-    if (detail) fprintf(stderr, "vp9viewer: %s\n", detail);
+    if (detail) fprintf(stderr, "Moonshot: %s\n", detail);
     free(bench.stamps);
     return 1;
   }
@@ -394,7 +394,7 @@ static int run_probe(const wchar_t* path, unsigned threads, unsigned count) {
   vp9_bitmap_convert_threads(threads);
   FILE* file = vp9_open_source(path);
   if (!file) {
-    fputs("vp9viewer: opening the input failed.\n", stderr);
+    fputs("Moonshot: opening the input failed.\n", stderr);
     return 1;
   }
   struct probe probe = {0};
@@ -402,7 +402,7 @@ static int run_probe(const wchar_t* path, unsigned threads, unsigned count) {
   probe.hasher = wuffs_sha256__hasher__alloc();
   if (!probe.hasher) {
     fclose(file);
-    fputs("vp9viewer: allocating the probe hasher failed.\n", stderr);
+    fputs("Moonshot: allocating the probe hasher failed.\n", stderr);
     return 1;
   }
   const char* detail = NULL;
@@ -412,7 +412,7 @@ static int run_probe(const wchar_t* path, unsigned threads, unsigned count) {
   free(probe.hasher);
   free(probe.bitmap.pixels);
   if (!okay && probe.remaining) {
-    fprintf(stderr, "vp9viewer: %s\n", detail ? detail : "Probe failed.");
+    fprintf(stderr, "Moonshot: %s\n", detail ? detail : "Probe failed.");
     return 1;
   }
   return probe.failed || probe.remaining == count || fflush(stdout) != 0 || ferror(stdout);
@@ -443,7 +443,7 @@ static int run_costs(int argc, wchar_t** argv) {
   if (!threads || !run.remaining) return 2;
   FILE* file = vp9_open_source(argv[2]);
   if (!file) {
-    fputs("vp9viewer: opening the input failed.\n", stderr);
+    fputs("Moonshot: opening the input failed.\n", stderr);
     return 1;
   }
   picture_costs_file = stdout;
@@ -454,7 +454,7 @@ static int run_costs(int argc, wchar_t** argv) {
   printf("# shown %u width %u height %u result %d\n", run.shown, run.width, run.height,
          (int)result);
   if (result != VP9_VIDEO_COMPLETE && run.remaining) {
-    fprintf(stderr, "vp9viewer: %s\n", detail ? detail : "Cost run failed.");
+    fprintf(stderr, "Moonshot: %s\n", detail ? detail : "Cost run failed.");
     return 1;
   }
   return fflush(stdout) != 0;
@@ -481,9 +481,12 @@ static int usage(FILE* output, int status) {
         L"Space pauses. Tap comma or period to step, or hold to play.\n"
         L"G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         L"A cycles audio tracks. S cycles subtitles.\n"
-        L"M toggles mute. --no-settings skips loading and saving mute, volume and loop.\n"
+        L"Up, Down or the mouse wheel adjust volume. M toggles mute.\n--no-settings skips loading and saving mute, volume and loop.\n"
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
         L"--flight-log FILE records timing and media structure to a new compressed file.\n"
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+        L"Hover over the timeline to see audio levels. --no-waveform disables this feature.\n"
+#endif
 #ifdef WUFFS_VIEWER_AVC
         L"--strict-seek verifies Matroska Cluster boundaries before jumping.\n"
 #endif
@@ -502,12 +505,18 @@ static int usage(FILE* output, int status) {
 #ifdef WUFFS_VIEWER_AVC
         "[--strict-seek] "
 #endif
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+        "[--waveform | --no-waveform] "
+#endif
         "[--flight-log FILE] [--no-settings] [--probe FRAME_COUNT | --count] [INPUT]\n"
         "Press O to open a video or audio file, or drop one onto the window.\n"
         "Space pauses or resumes. Tap , or . to step while paused, or hold to play.\n"
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
         "A cycles audio tracks. S cycles subtitles.\n"
-        "M toggles mute. --no-settings skips loading and saving mute, volume and loop.\n"
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+        "Hover over the timeline to see audio levels. --no-waveform disables this feature.\n"
+#endif
+        "Up, Down or the mouse wheel adjust volume. M toggles mute.\n--no-settings skips loading and saving mute, volume and loop.\n"
         "I toggles frame information. D opens diagnostics. E exports PNG. Escape or Q closes the window.\n"
         "--probe prints hashes for up to FRAME_COUNT frames without opening a window.\n"
         "--count prints the track's declared visible frame count.\n"
@@ -575,7 +584,7 @@ static int colour_probe(int argc, wchar_t** argv) {
   }
   FILE* file = vp9_open_source(argv[3]);
   if (!file) {
-    fputs("vp9viewer: opening the input failed.\n", stderr);
+    fputs("Moonshot: opening the input failed.\n", stderr);
     return 1;
   }
   struct colour_probe probe = {count};
@@ -584,7 +593,7 @@ static int colour_probe(int argc, wchar_t** argv) {
                                   &detail) == VP9_VIDEO_COMPLETE;
   fclose(file);
   if (!okay && probe.remaining) {
-    fprintf(stderr, "vp9viewer: %s\n", detail ? detail : "Probe failed.");
+    fprintf(stderr, "Moonshot: %s\n", detail ? detail : "Probe failed.");
     return 1;
   }
   return probe.remaining == count || fflush(stdout) != 0;
@@ -918,7 +927,7 @@ static int run_seek_test(int argc, wchar_t** argv, unsigned threads) {
 static int count_video(const wchar_t* path) {
   FILE* file = vp9_open_source(path);
   if (!file) {
-    fputs("vp9viewer: opening input failed.\n", stderr);
+    fputs("Moonshot: opening input failed.\n", stderr);
     return 1;
   }
   uint64_t presentations = 0;
@@ -926,7 +935,7 @@ static int count_video(const wchar_t* path) {
   enum vp9_video_result result = video_count_video(file, &presentations, NULL, NULL, &message);
   fclose(file);
   if (result != VP9_VIDEO_COMPLETE) {
-    fprintf(stderr, "vp9viewer: %s\n", message ? message : "Count failed.");
+    fprintf(stderr, "Moonshot: %s\n", message ? message : "Count failed.");
     return 1;
   }
   return printf("%" PRIu64 "\n", presentations) < 0 || fflush(stdout) != 0;
@@ -947,6 +956,10 @@ int wmain(int argc, wchar_t** argv) {
   bool count = false;
   bool diagnose = false;
   bool no_settings = false;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  extern bool vp9_wave_requested;
+  bool waveform_option = false, waveform = true;
+#endif
   bool match_refresh = false;
   bool force_gdi = false;
   enum vp9_chapter_mode ordered_chapters = CHAPTERS_AUTO;
@@ -978,6 +991,12 @@ int wmain(int argc, wchar_t** argv) {
       count = true;
     } else if (!diagnose && !wcscmp(argv[i], L"--diagnose")) {
       diagnose = true;
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+    } else if (!waveform_option &&
+               (!wcscmp(argv[i], L"--waveform") || !wcscmp(argv[i], L"--no-waveform"))) {
+      waveform_option = true;
+      waveform = !wcscmp(argv[i], L"--waveform");
+#endif
     } else if (!no_settings && !wcscmp(argv[i], L"--no-settings")) {
       no_settings = true;
     } else if (!match_refresh && !wcscmp(argv[i], L"--match-refresh")) {
@@ -1017,6 +1036,10 @@ int wmain(int argc, wchar_t** argv) {
       return usage(stderr, 2);
     }
   }
+#if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
+  if (waveform_option && (uncapped || probe || count)) return usage(stderr, 2);
+  vp9_wave_requested = waveform && !uncapped && !probe && !count;
+#endif
   if (((local_aac_seek || exact_aac_seek || strict_seek) && (uncapped || probe || count)) ||
       (ahead && (uncapped || probe || count)) || (uncapped && match_refresh) || (probe && count) || ((probe || count) &&
         (!path || diagnose || trace_path || match_refresh || force_gdi || uncapped || ordered_chapters != CHAPTERS_AUTO))) {
@@ -1036,9 +1059,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   MS_TRACE(PLAYER_START, threads, ahead, count, probe);
 #if defined(__clang__)
-  MS_TRACE(BUILD_CLANG, 0, 2, 10, __clang_major__);
+  MS_TRACE(BUILD_CLANG, 0, 3, 0, __clang_major__);
 #elif defined(_MSC_VER)
-  MS_TRACE(BUILD_MSVC, 0, 2, 10, _MSC_VER);
+  MS_TRACE(BUILD_MSVC, 0, 3, 0, _MSC_VER);
 #endif
   MS_TRACE(PLAYER_OPTIONS, strict_seek, exact_aac_seek, force_gdi, match_refresh);
 #ifdef WUFFS_VIEWER_MKV_AUDIO

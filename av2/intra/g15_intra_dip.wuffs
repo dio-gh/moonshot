@@ -1,0 +1,222 @@
+// AV2 intra prediction: §7.13.2.3 Data driven intra prediction (DIP),
+// with §7.13.2.4 features, §7.13.2.5 transform and §7.13.2.6 resample.
+// Every divisor in these processes is a power of two (down = n >> 2,
+// upx = Max( 1, w / 8 ), upy = Max( 1, h / 8 )) and every dividend is
+// non-negative, so the integer divisions are evaluated as exact shifts.
+
+// §7.13.2.3: writes the w x h DIP prediction into pred[0]. lw and lh are
+// log2W and log2H.
+pri func intra_predictor.dip!(lw: base.u32[..= 6], lh: base.u32[..= 6]) {
+    var i : base.u32[..= 8]
+    var ni : base.u32[..= 8]
+    var j : base.u32[..= 8]
+    var ic : base.u32[..= 7]
+    var ib : base.u32[..= 376]
+    var wb : base.u32[..= 4213]
+    var c : base.i64
+    var v : base.u32[..= 4095]
+
+    // §7.13.2.4 DIP features process.
+    // f[ 0 ] = AboveRow[ -1 ]; f[ 1 .. 4 ] and f[ 9 ] take fAbove (fLeft
+    // when dip_transpose); f[ 5 .. 8 ] and f[ 10 ] take the other one.
+    this.dip_f[0] = this.above[15]
+    if this.dip_transpose {
+        this.dip_avg!(left: true, ln: args.lh, o: 1, o4: 9)
+        this.dip_avg!(left: false, ln: args.lw, o: 5, o4: 10)
+    } else {
+        this.dip_avg!(left: false, ln: args.lw, o: 1, o4: 9)
+        this.dip_avg!(left: true, ln: args.lh, o: 5, o4: 10)
+    }
+
+    // §7.13.2.5 DIP transform process.
+    while i < 8 {
+        ni = i + 1
+        ic = i
+        ib = (this.dip_mode * 64) + (i * 8)
+        j = 0
+        while j < 8 {
+            wb = (ib + j) * 11
+            c = ((INTRA_DIP_WEIGHTS[wb] as base.i64) * (this.dip_f[0] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 1] as base.i64) * (this.dip_f[1] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 2] as base.i64) * (this.dip_f[2] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 3] as base.i64) * (this.dip_f[3] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 4] as base.i64) * (this.dip_f[4] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 5] as base.i64) * (this.dip_f[5] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 6] as base.i64) * (this.dip_f[6] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 7] as base.i64) * (this.dip_f[7] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 8] as base.i64) * (this.dip_f[8] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 9] as base.i64) * (this.dip_f[9] as base.i64)) +
+                ((INTRA_DIP_WEIGHTS[wb + 10] as base.i64) * (this.dip_f[10] as base.i64))
+            // v = Clip1( Round2( c, 10 ) ).
+            v = this.clip_round(s: c, n: 10)
+            if this.dip_transpose {
+                this.dip_out[(j * 8) + ic] = v as base.u16
+            } else {
+                this.dip_out[(ic * 8) + j] = v as base.u16
+            }
+            j += 1
+        }
+        i = ni
+    }
+
+    this.dip_resample!(lw: args.lw, lh: args.lh)
+}
+
+// dip_avg( dir, n ) of §7.13.2.4 with n = 1 << ln: writes f[ 0 .. 3 ] of
+// the result to dip_f[ o .. o + 3 ] and f[ 4 ] to dip_f[ o4 ].
+pri func intra_predictor.dip_avg!(left: base.bool, ln: base.u32[..= 6], o: base.u32[..= 5], o4: base.u32[..= 10]) {
+    var ld : base.u32[..= 4]
+    var down : base.u32[..= 16]
+    var i : base.u32[..= 5]
+    var ni : base.u32[..= 5]
+    var ib : base.u32[..= 80]
+    var j : base.u32[..= 16]
+    var t : base.u32
+    var f : base.u32
+
+    // down = n >> 2 = 1 << ld.
+    t = args.ln ~sat- 2
+    ld = t.min(no_more_than: 4)
+    down = (1 as base.u32) << ld
+    while i < 5 {
+        ni = i + 1
+        ib = i * down
+        t = 0
+        j = 0
+        while (j < down) and (j < 16) {
+            if args.left {
+                t ~mod+= this.left[ib + j + 16] as base.u32
+            } else {
+                t ~mod+= this.above[ib + j + 16] as base.u32
+            }
+            j += 1
+        }
+        // f[ i ] = ( t + ( down >> 1 ) ) / down.
+        f = (t ~sat+ (down >> 1)) >> ld
+        f = f.min(no_more_than: 0xFFFF)
+        if i < 4 {
+            this.dip_f[args.o + i] = f as base.u16
+        } else {
+            this.dip_f[args.o4] = f as base.u16
+        }
+        i = ni
+    }
+}
+
+// §7.13.2.6 DIP resample process: dip_out (8x8) to the w x h pred[0].
+pri func intra_predictor.dip_resample!(lw: base.u32[..= 6], lh: base.u32[..= 6]) {
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var ux : base.u32[..= 3]
+    var uy : base.u32[..= 3]
+    var upx : base.u32[..= 8]
+    var upy : base.u32[..= 8]
+    var downx : base.u32[..= 2]
+    var downy : base.u32[..= 2]
+    var nw : base.u32[..= 8]
+    var nh : base.u32[..= 8]
+    var t : base.u32
+    var i : base.u32[..= 8]
+    var ni : base.u32[..= 8]
+    var j : base.u32[..= 8]
+    var nj : base.u32[..= 8]
+    var k : base.u32[..= 8]
+    var x : base.u32[..= 64]
+    var nx : base.u32[..= 64]
+    var xc : base.u32[..= 63]
+    var yb : base.u32[..= 56]
+    var yy : base.u32[..= 63]
+    var row : base.u32[..= 56]
+    var col : base.u32[..= 7]
+    var p0 : base.u32[..= 0xFFFF]
+    var p1 : base.u32[..= 0xFFFF]
+    var w1 : base.u32[..= 8]
+    var w0 : base.u32[..= 8]
+    var hb : base.u32[..= 448]
+    var xb : base.u32[..= 56]
+    var v : base.u32
+
+    w = (1 as base.u32) << args.lw
+    h = (1 as base.u32) << args.lh
+    // upx = Max( 1, w / 8 ) = 1 << ux, and likewise upy.
+    t = args.lw ~sat- 3
+    ux = t.min(no_more_than: 3)
+    t = args.lh ~sat- 3
+    uy = t.min(no_more_than: 3)
+    upx = (1 as base.u32) << ux
+    upy = (1 as base.u32) << uy
+    // downx = Max( 1, 8 / w ), downy = Max( 1, 8 / h ).
+    downx = 1
+    if w < 8 {
+        downx = 2
+    }
+    downy = 1
+    if h < 8 {
+        downy = 2
+    }
+    nw = w.min(no_more_than: 8)
+    nh = h.min(no_more_than: 8)
+
+    // horzInterp[ i ][ x ] for i < Min( h, 8 ) and x < w, row stride 64.
+    while (i < nh) and (i < 8) {
+        ni = i + 1
+        // y = ( i + 1 ) * upy - 1.
+        t = ((i + 1) * upy) ~sat- 1
+        yy = t.min(no_more_than: 63)
+        t = i * downy
+        row = t.min(no_more_than: 7) * 8
+        hb = i * 64
+        j = 0
+        while (j < nw) and (j < 8) {
+            nj = j + 1
+            if j == 0 {
+                p0 = this.left[yy + 16] as base.u32
+            } else {
+                t = (j ~sat- 1) * downx
+                col = t.min(no_more_than: 7)
+                p0 = this.dip_out[row + col] as base.u32
+            }
+            t = j * downx
+            col = t.min(no_more_than: 7)
+            p1 = this.dip_out[row + col] as base.u32
+            xb = j * upx
+            k = 0
+            while (k < upx) and (k < 8) {
+                w1 = k + 1
+                w0 = upx ~sat- w1
+                v = ((w0 * p0) + (w1 * p1)) >> ux
+                this.dip_h[hb + xb + k] = v.min(no_more_than: 0xFFFF) as base.u16
+                k += 1
+            }
+            j = nj
+        }
+        i = ni
+    }
+
+    // pred[ y ][ x ] from AboveRow and horzInterp.
+    while (x < w) and (x < 64) {
+        nx = x + 1
+        xc = x
+        i = 0
+        while (i < nh) and (i < 8) {
+            ni = i + 1
+            if i == 0 {
+                p0 = this.above[xc + 16] as base.u32
+            } else {
+                p0 = this.dip_h[((i ~sat- 1) * 64) + xc] as base.u32
+            }
+            p1 = this.dip_h[(i * 64) + xc] as base.u32
+            yb = i * upy
+            k = 0
+            while (k < upy) and (k < 8) {
+                w1 = k + 1
+                w0 = upy ~sat- w1
+                v = ((w0 * p0) + (w1 * p1)) >> uy
+                this.pred[((yb + k) * 64) + xc] = v.min(no_more_than: 0xFFFF) as base.u16
+                k += 1
+            }
+            i = ni
+        }
+        x = nx
+    }
+}

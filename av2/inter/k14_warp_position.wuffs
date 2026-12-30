@@ -1,0 +1,112 @@
+// AV2 1.0 §7.13.3.20. Frame sizes are unpadded luma sizes. mi_*
+// describes MiSize at the current block, not the 4x4 filter section.
+// The bounds for clamp_mv_row and clamp_mv_col are in luma eighths.
+pub func inter_warp.bind!(width: base.u32, height: base.u32, ref_width: base.u32,
+        ref_height: base.u32, sub_x: base.u32, sub_y: base.u32,
+        mi_col: base.u32, mi_row: base.u32, mi_w: base.u32, mi_h: base.u32) base.status {
+    var st : base.status
+    st = this.set_geometry!(width: args.width, height: args.height,
+            ref_width: args.ref_width, ref_height: args.ref_height,
+            sub_x: args.sub_x, sub_y: args.sub_y, mi_col: args.mi_col, mi_row: args.mi_row,
+            mi_w: args.mi_w, mi_h: args.mi_h)
+    return st
+}
+
+pri func inter_warp.set_geometry!(width: base.u32, height: base.u32, ref_width: base.u32,
+        ref_height: base.u32, sub_x: base.u32, sub_y: base.u32,
+        mi_col: base.u32, mi_row: base.u32, mi_w: base.u32, mi_h: base.u32) base.status {
+    var w : base.u32
+    var h : base.u32
+    var ratio : base.u32
+    this.bound = false
+    if (args.width == 0) or (args.height == 0) or (args.ref_width == 0) or (args.ref_height == 0) or
+            (args.width > 65536) or (args.height > 65536) or (args.ref_width > 65536) or (args.ref_height > 65536) or
+            (args.sub_x > 1) or (args.sub_y > 1) or (args.sub_y > args.sub_x) or
+            (args.mi_w == 0) or (args.mi_h == 0) or
+            (args.mi_w > 64) or (args.mi_h > 64) or (args.mi_col > 16384) or (args.mi_row > 16384) {
+        return "#bad AV2 prediction"
+    }
+    if (args.ref_width > (args.width * 2)) or (args.ref_height > (args.height * 2)) {
+        return "#bad AV2 prediction"
+    }
+    w = ((args.width + 7) >> 3) * 2
+    h = ((args.height + 7) >> 3) * 2
+    if (args.mi_col >= w) or (args.mi_row >= h) {
+        return "#bad AV2 prediction"
+    }
+    this.sx = args.sub_x
+    this.sy = args.sub_y
+    ratio = ((args.ref_width << 14) + (args.width >> 1)) / args.width
+    this.scale[0] = ratio.min(no_more_than: 32768)
+    ratio = ((args.ref_height << 14) + (args.height >> 1)) / args.height
+    this.scale[1] = ratio.min(no_more_than: 32768)
+    // §5.20.7.14 compares rounded scale factors. At large extents a
+    // one-sample difference can still map to exactly 1.0.
+    this.scaled = (this.scale[0] <> 16384) or (this.scale[1] <> 16384)
+    this.limit[0] = ((((args.ref_width + 7) >> 3) << (3 - args.sub_x)) ~sat- 1) & 65535
+    this.limit[1] = ((((args.ref_height + 7) >> 3) << (3 - args.sub_y)) ~sat- 1) & 65535
+    this.low[0] = (0 - ((((args.mi_col + args.mi_w) * 32) + 128) as base.i64)) as base.i32
+    this.low[1] = (0 - ((((args.mi_row + args.mi_h) * 32) + 128) as base.i64)) as base.i32
+    this.high[0] = (((w ~sat- args.mi_col) * 32) + 128) as base.i32
+    this.high[1] = (((h ~sat- args.mi_row) * 32) + 128) as base.i32
+    this.bound = true
+    return ok
+}
+
+// Extended prediction shares a single bounding box within each 8x8
+// region. §7.22 here asks for floor instead of Round2Signed. Compute
+// Q10 start and step as in §7.13.3.17 with prescaled equal to zero.
+pri func inter_warp.bounds!(axis: base.u32[..= 1], displacement: base.i64[-0x10_0000_0000 ..= 0x10_0000_0000],
+        origin: base.u32[..= 0x1_FFFF], size: base.u32[4 ..= 8], sub: base.u32[..= 1]) base.status {
+    var mv : base.i64[-0x100_0000 ..= 0x100_0000]
+    var ratio : base.u32[..= 32768]
+    var center : base.i64[-0x400_0000 ..= 0x400_0000]
+    var q : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    var start : base.u64[..= 0x3_FFFF_FFFF]
+    var last : base.u64
+    var low : base.u32
+    var high : base.u32
+    mv = ((((args.displacement + (0x10_0000_0000 as base.i64)) as base.u64) >> 13) as base.i64) - 0x80_0000
+    if mv < (0 - 65535) {
+        mv = -65535
+    } else if mv > 65535 {
+        mv = 65535
+    }
+    if mv < (this.low[args.axis] as base.i64) {
+        mv = this.low[args.axis] as base.i64
+    } else if mv > (this.high[args.axis] as base.i64) {
+        mv = this.high[args.axis] as base.i64
+    }
+    ratio = this.scale[args.axis]
+    center = ((args.origin as base.i64) * 16) + (mv * (((2 as base.u32) >> args.sub) as base.i64)) + 8
+    q = this.round_signed(v: (center * (ratio as base.i64)) - 131072, n: 8)
+    // The full displacement bound (prior to clamping) fits inside this bias.
+    if (q < (0 - 0x1_0000_0000)) or (q > (0x1_0000_0000 as base.i64)) {
+        return "#bad AV2 prediction"
+    }
+    start = ((q + (0x1_0000_0020 as base.i64)) as base.u64) & 0x3_FFFF_FFFF
+    last = start + ((((ratio + 8) >> 4) * (args.size - 1)) as base.u64)
+    low = ((start >> 10) as base.u32) ~sat- 0x40_0003
+    high = ((last >> 10) as base.u32) ~sat- 0x3F_FFFC
+    this.first[args.axis] = low.min(no_more_than: this.limit[args.axis])
+    this.last[args.axis] = high.min(no_more_than: this.limit[args.axis])
+    return ok
+}
+
+// One projected center (Q16 luma) to first plane coordinate. Bias
+// 2^47 makes floor and phase exact with unsigned shifts. The scaled
+// extended warp multiplies only after moving to the 4x4 top left.
+pri func inter_warp.start(proj: base.i64[-0x10_0000_0000 ..= 0x10_0000_0000],
+        axis: base.u32[..= 1], sub: base.u32[..= 1], n: base.u32[..= 8]) base.u64 {
+    var x : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    x = ((((args.proj + (0x20_0000_0000 as base.i64)) as base.u64) >> args.sub) as base.i64) -
+            (((0x20_0000_0000 as base.u64) >> args.sub) as base.i64)
+    x -= (args.n as base.i64) * 32768
+    if this.scaled {
+        x = this.round_signed(v: x * (this.scale[args.axis] as base.i64), n: 14)
+    }
+    if x < (0 - 0x8000_0000_0000) {
+        return 0
+    }
+    return (x + (0x8000_0000_0000 as base.i64)) as base.u64
+}

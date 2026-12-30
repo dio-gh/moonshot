@@ -1,0 +1,1096 @@
+// Owner: MV. §7.9 Motion field estimation process (spec.txt 24004-24635).
+//
+// ---------------- Frame-level MV entry points (h80 / h84 / h88) ----------------
+// Per frame, after the frame header (FH) and before the first tile:
+//   1. status = decoder.mv_load_frame!()           (h88; copies FH/seq inputs)
+//   2. status = this.mv.begin_frame!(wb:, rs:, mi_rows:, mi_cols:)  (h30)
+//   3. status = decoder.mv_frame_motion_fields!(wb:, rs:)   (h88): runs, per
+//      the FH flags, mv_state.motion_field_estimation!(wb:, rs:) (§7.9,
+//      run_motion_field_estimation), mv_state.fill_tpl_mvs_sample_gap!(wb:)
+//      (§7.10.5, run_fill_tpl_mvs_sample_gap) and
+//      mv_state.setup_tip_motion_field!(wb:) (§7.10, run_setup_tip_motion_field;
+//      TIP_FRAME_AS_OUTPUT then runs the §7.10.6 build TIP loop in k95).
+// Per block (decode_block end, PlaneStart == 0):
+//   status = this.mv.store_motion_field_block!(wb:, rs:, refine:, mask:,
+//           luma_use_optflow_refinement:)   (h88, §5.20.4.1 + §7.22)
+// wb is the MV work buffer (regions A and B, h10), rs the MV reference
+// stores (h10). Note: §7.9 overwrites ClosestPast / ClosestFuture; only
+// this.mv.closest_past / closest_future hold the updated values.
+
+// get_tmvp_shift( ) of §7.9.2.
+pri func mv_state.mf_tmvp_shift() base.u32[3 ..= 4] {
+    if (this.sb_size == BLOCK_64X64) or (this.proj_step == 1) {
+        return 3
+    }
+    return 4
+}
+
+// tmvp_avail( base8, loc8, max8 ) of §7.9.2.
+pri func mv_state.mf_tmvp_avail(base8: base.u32, loc8: base.u32, max8: base.u32) base.bool {
+    var s : base.u32[..= 4]
+    if args.loc8 >= args.max8 {
+        return false
+    }
+    s = this.mf_tmvp_shift()
+    return (args.base8 >> s) == (args.loc8 >> s)
+}
+
+// get_tmvp_phase( x8 ) of §7.9.2.
+pri func mv_state.mf_tmvp_phase(x8: base.u32) base.u32[..= 2] {
+    var s : base.u32[..= 4]
+    var t : base.u32
+    s = this.mf_tmvp_shift()
+    t = (args.x8 >> s) % 3
+    return t.min(no_more_than: 2)
+}
+
+// v8 + dstSign * offset8 of project_no_constraint( ) (§7.9.7).
+pri func mv_state.mf_project(v8: base.u32, delta: base.i32, dst_sign: base.i32[-1 ..= 1]) base.i32[-0x0200_4000 ..= 0x0200_4000] {
+    var v : base.u32[..= 16383]
+    var u : base.u64[..= 0x8000_0000]
+    var q : base.u64[..= 0x0200_0000]
+    var off : base.i32[-0x0200_0000 ..= 0x0200_0000]
+
+    v = args.v8.min(no_more_than: 16383)
+    if (args.delta as base.i64) >= 0 {
+        u = (args.delta as base.i64) as base.u64
+    }
+    if (args.delta as base.i64) < 0 {
+        u = (0 - (args.delta as base.i64)) as base.u64
+    }
+    // ( 3 + 1 + MI_SIZE_LOG2 ) == 6.
+    q = u >> 6
+    off = q as base.i32
+    if (args.delta as base.i64) < 0 {
+        off = (0 - (off as base.i64)) as base.i32
+    }
+    return (v as base.i32) + (args.dst_sign * off)
+}
+
+// §7.9.6 get sampled position process (with §7.9.7) -> this.t_pos_valid,
+// this.t_pos_x8, this.t_pos_y8. mv0 is the row component.
+pri func mv_state.mf_sampled_position!(x8: base.u32, y8: base.u32, dst_sign: base.i32[-1 ..= 1],
+        mv0: base.i32, mv1: base.i32) {
+    var py : base.i32[-0x0200_4000 ..= 0x0200_4000]
+    var px : base.i32[-0x0200_4000 ..= 0x0200_4000]
+    var h8 : base.i32[0 ..= 8192]
+    var w8 : base.i32[0 ..= 8192]
+    var u : base.u32[..= 0x0200_4000]
+
+    h8 = (this.mi_rows >> 1) as base.i32
+    w8 = (this.mi_cols >> 1) as base.i32
+    py = this.mf_project(v8: args.y8, delta: args.mv0, dst_sign: args.dst_sign)
+    px = this.mf_project(v8: args.x8, delta: args.mv1, dst_sign: args.dst_sign)
+    this.t_pos_valid = true
+    if ((py as base.i64) < 0) or (py >= h8) {
+        this.t_pos_valid = false
+    }
+    if ((px as base.i64) < 0) or (px >= w8) {
+        this.t_pos_valid = false
+    }
+    if this.proj_step == 2 {
+        // posX8 -= posX8 & 1 (only values >= 0 can later be used).
+        if (py as base.i64) >= 0 {
+            u = (py as base.i64) as base.u32
+            py = (u & 0xFFFF_FFFE) as base.i32
+        }
+        if (px as base.i64) >= 0 {
+            u = (px as base.i64) as base.u32
+            px = (u & 0xFFFF_FFFE) as base.i32
+        }
+    }
+    this.t_pos_y8 = py
+    this.t_pos_x8 = px
+}
+
+// §7.9.8 check block position process.
+pri func mv_state.mf_check_block_position(valid: base.bool, pos_x8: base.i32, pos_y8: base.i32,
+        base_x8: base.u32, base_y8: base.u32) base.bool {
+    var shift : base.u32[..= 4]
+    var bx : base.u32[..= 16383]
+    var by : base.u32[..= 16383]
+    var sb_off8 : base.i64[0 ..= 16]
+    var max_off8 : base.i64[0 ..= 16]
+    var base8 : base.i64[0 ..= 0x1_0000]
+    var pos8 : base.i64
+
+    if not args.valid {
+        return false
+    }
+    shift = this.mf_tmvp_shift()
+    sb_off8 = 8
+    if shift == 4 {
+        sb_off8 = 16
+    }
+    bx = args.base_x8.min(no_more_than: 16383)
+    by = args.base_y8.min(no_more_than: 16383)
+    // ord == 0 (rows): maxOff8 = 0.
+    base8 = ((by >> shift) << shift) as base.i64
+    pos8 = args.pos_y8 as base.i64
+    if (pos8 < base8) or (pos8 >= (base8 + sb_off8)) {
+        return false
+    }
+    // ord == 1 (columns).
+    if this.proj_step > 1 {
+        max_off8 = sb_off8
+    } else {
+        max_off8 = sb_off8 / 2
+    }
+    base8 = ((bx >> shift) << shift) as base.i64
+    pos8 = args.pos_x8 as base.i64
+    if (pos8 < (base8 - max_off8)) or (pos8 >= ((base8 + sb_off8) + max_off8)) {
+        return false
+    }
+    return true
+}
+
+// TrajPosValid[ k ][ src ][ y8 ][ x8 ].
+pri func mv_state.mf_traj_pos_valid(wb: roslice base.u8, k: base.u32, src: base.u32, y8: base.u32, x8: base.u32) base.bool {
+    var o : base.u64
+    o = this.traj_pos_off(k: args.k, src: args.src, y8: args.y8, x8: args.x8)
+    return this.peek8(wb: args.wb, off: o) <> 0
+}
+
+// TrajPos[ k ][ src ][ y8 ][ x8 ][ comp ] (comp 0 = y8, 1 = x8).
+pri func mv_state.mf_traj_pos(wb: roslice base.u8, k: base.u32, src: base.u32, y8: base.u32, x8: base.u32,
+        comp: base.u32) base.u32[..= 0xFFFF] {
+    var o : base.u64
+    o = this.traj_pos_off(k: args.k, src: args.src, y8: args.y8, x8: args.x8)
+    if args.comp == 0 {
+        return this.peek16(wb: args.wb, off: o ~sat+ 2)
+    }
+    return this.peek16(wb: args.wb, off: o ~sat+ 4)
+}
+
+// The §7.9.1 initialization of one region-B record: MotionFieldValid = 0,
+// MotionFieldOffset = 0, TrajValid[ src ] = 0, TrajPosValid[ k ][ src ] = 0.
+pri func mv_state.mf_clear_record!(wb: slice base.u8, o: base.u64) {
+    var i : base.u64
+
+    if args.o == 0xFFFF_FFFF_FFFF_FFFF {
+        return nothing
+    }
+    this.poke8!(wb: args.wb, off: args.o ~sat+ MVS_MF_VALID, v: 0)
+    this.poke8!(wb: args.wb, off: args.o ~sat+ MVS_MF_OFFSET, v: 128)
+    i = 0
+    while i < 7 {
+        this.poke8!(wb: args.wb, off: args.o ~sat+ (MVS_MF_TRAJ + (i * 6)), v: 0)
+        i += 1
+    }
+    i = 0
+    while i < 21 {
+        this.poke8!(wb: args.wb, off: args.o ~sat+ (MVS_MF_TRAJ_POS + (i * 6)), v: 0)
+        i += 1
+    }
+}
+
+// is_ref_motion_field_eligible( srcIdx ) of §7.9.1.
+pri func mv_state.mf_eligible(idx: base.u32[..= 15]) base.bool {
+    var t : base.u32[..= 3]
+    t = this.ref_frame_type[args.idx]
+    if (t == INTRA_ONLY_FRAME) or (t == KEY_FRAME) {
+        return false
+    }
+    return (this.ref_frame_width[args.idx] == this.frame_width) and
+            (this.ref_frame_height[args.idx] == this.frame_height)
+}
+
+// is_ref_overlay( ref ) of §7.9.1.
+pri func mv_state.mf_is_ref_overlay(r: base.u32[..= 7]) base.bool {
+    var idx : base.u32[..= 15]
+    var n : base.u32[..= 7]
+    var i : base.u32
+
+    idx = this.ref_frame_idx[args.r]
+    n = this.ref_num_total_refs[idx]
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        if this.saved_order_hints[idx][i] == this.ref_order_hint[idx] {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// has_future_ref( ref ) (future == true) / has_past_ref( ref ) of §7.9.1.
+pri func mv_state.mf_has_ref(r: base.u32[..= 7], future: base.bool) base.bool {
+    var idx : base.u32[..= 15]
+    var n : base.u32[..= 7]
+    var i : base.u32
+    var h : base.i32
+    var roh : base.i32
+
+    if this.order_hints[args.r] == (0 - 1) {
+        return false
+    }
+    idx = this.ref_frame_idx[args.r]
+    n = this.ref_num_total_refs[idx]
+    roh = this.ref_order_hint[idx]
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        h = this.saved_order_hints[idx][i]
+        if h <> (0 - 1) {
+            if args.future and (h > roh) {
+                return true
+            }
+            if (not args.future) and (h < roh) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// get_dist_to_closest_interp_ref( startFrame, findForwardRef ) of §7.9.1.
+pri func mv_state.mf_dist_to_closest_interp_ref(start: base.u32[..= 7], forward: base.bool) base.i32 {
+    var best : base.i32
+    var idx : base.u32[..= 15]
+    var n : base.u32[..= 7]
+    var i : base.u32
+    var h : base.i32
+    var s2r : base.i32[-127 ..= 127]
+    var c2r : base.i32[-127 ..= 127]
+    var a : base.i32[-127 ..= 127]
+    var two : base.bool
+
+    best = 0x7FFF_FFFF
+    idx = this.ref_frame_idx[args.start]
+    if not this.mf_eligible(idx: idx) {
+        return 0x7FFF_FFFF
+    }
+    n = this.ref_num_total_refs[idx]
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        h = this.saved_order_hints[idx][i]
+        if h <> (0 - 1) {
+            s2r = this.get_relative_dist(a: this.order_hints[args.start], b: h)
+            c2r = this.get_relative_dist(a: this.order_hint, b: h)
+            if (s2r as base.i64) >= 0 {
+                a = s2r
+            } else {
+                a = (0 - (s2r as base.i64)) as base.i32
+            }
+            if args.forward {
+                two = ((s2r as base.i64) > 0) and ((c2r as base.i64) > 0)
+            } else {
+                two = ((s2r as base.i64) < 0) and ((c2r as base.i64) < 0)
+            }
+            if two and (a < best) {
+                best = a
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+// record_projection_with_type( doingTip, ref, isBwd, targetFrame, maxCheck,
+// processCount ) of §7.9.1 (processCount is this.mf_count; NONE targetFrame
+// is NONE_REF).
+pri func mv_state.mf_record!(doing_tip: base.bool, r: base.u32[..= 7], is_bwd: base.u32[..= 1],
+        target: base.u32[..= 255], max_check: base.u32) {
+    var idx : base.u32[..= 15]
+    var ref_to_cur : base.i32[-127 ..= 127]
+    var bwd : base.u32[..= 1]
+    var c : base.u32[..= 7]
+
+    idx = this.ref_frame_idx[args.r]
+    if not this.mf_eligible(idx: idx) {
+        return nothing
+    }
+    ref_to_cur = this.get_relative_dist(a: this.order_hints[args.r], b: this.order_hint)
+    if ((ref_to_cur as base.i64) > 31) or (ref_to_cur < (0 - 31)) {
+        return nothing
+    }
+    if this.use_bru {
+        if this.bru_ref == args.r {
+            return nothing
+        }
+        if args.doing_tip and (this.bru_ref == args.target) {
+            return nothing
+        }
+    }
+    bwd = args.is_bwd
+    if args.doing_tip {
+        bwd = 0
+        if this.order_hints[args.r] < this.oh(r: args.target) {
+            bwd = 1
+        }
+    }
+    if this.mf_count >= args.max_check {
+        return nothing
+    }
+    if this.mf_checked[args.r][bwd] {
+        return nothing
+    }
+    this.mf_checked[args.r][bwd] = true
+    if this.mf_count < 8 {
+        c = this.mf_count.min(no_more_than: 7)
+        this.mf_ref[c] = args.r
+        this.mf_bwd[c] = bwd
+        this.mf_target[c] = args.target
+        this.mf_count = c + 1
+    }
+}
+
+// topo_sort_refs( rf ) of §7.9.1 (the recursion is run on an explicit stack;
+// its depth is bounded by NumTotalRefs because every node is visited once).
+pri func mv_state.mf_topo_sort!(rf: base.u32[..= 7]) {
+    var sp : base.u32[..= 7]
+    var top : base.u32[..= 7]
+    var idx : base.u32[..= 15]
+    var n : base.u32[..= 7]
+    var i : base.u32[..= 8]
+    var h : base.i32
+    var j : base.u32
+    var found : base.u32[..= 8]
+    var pushed : base.bool
+    var guard : base.u32
+    var cnt : base.u32[..= 8]
+
+    if this.mf_visited[args.rf] {
+        return nothing
+    }
+    this.mf_visited[args.rf] = true
+    sp = 0
+    this.mf_dfs_node[0] = args.rf
+    this.mf_dfs_i[0] = 0
+    guard = 0
+    while guard < 256 {
+        guard += 1
+        top = this.mf_dfs_node[sp]
+        idx = this.ref_frame_idx[top]
+        pushed = false
+        if this.ref_frame_type[idx] == INTER_FRAME {
+            n = this.ref_num_total_refs[idx]
+            i = this.mf_dfs_i[sp]
+            while i < 7 {
+                if i >= n {
+                    break
+                }
+                h = this.saved_order_hints[idx][i]
+                i += 1
+                this.mf_dfs_i[sp] = i
+                if h <> (0 - 1) {
+                    found = 8
+                    j = 0
+                    while j < 7 {
+                        if j >= this.num_total_refs {
+                            break
+                        }
+                        if (this.order_hints[j] == h) and (not this.mf_is_ref_overlay(r: j)) {
+                            found = j
+                            break
+                        }
+                        j += 1
+                    }
+                    if found < 7 {
+                        if not this.mf_visited[found] {
+                            this.mf_visited[found] = true
+                            if sp < 7 {
+                                sp += 1
+                                this.mf_dfs_node[sp] = found
+                                this.mf_dfs_i[sp] = 0
+                                pushed = true
+                                break
+                            }
+                            this.internal_error = true
+                        }
+                    }
+                }
+            }
+        }
+        if not pushed {
+            cnt = this.mf_stack_count
+            this.mf_depth[top] = cnt as base.i32
+            if cnt < 8 {
+                this.mf_stack[cnt] = top
+                this.mf_stack_count = cnt + 1
+            }
+            if sp == 0 {
+                return nothing
+            }
+            sp = sp ~sat- 1
+        }
+    }
+    this.internal_error = true
+}
+
+// §7.9.1 motion field estimation process. Requires begin_frame (MiRows,
+// MiCols, region B base) and the frame inputs of decoder.mv_load_frame.
+pri func mv_state.motion_field_estimation!(wb: slice base.u8, rs: roslice base.u8) base.status {
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var n : base.u32[..= 7]
+    var y8 : base.u32
+    var x8 : base.u32
+    var o : base.u64
+    var i : base.u32
+    var j : base.u32
+    var tmp : base.u32[..= 7]
+    var d : base.i32[-127 ..= 127]
+    var cur_idx : base.i32[-1 ..= 6]
+    var past : base.u32[..= 7]
+    var future : base.u32[..= 7]
+    var pi : base.u32[..= 7]
+    var tu : base.u32
+    var t32 : base.i32
+    var g : base.u32[..= 1]
+    var past_idx : base.i32[-1 ..= 6]
+    var future_idx : base.i32[-1 ..= 8]
+    var past_dist : base.i32
+    var future_dist : base.i32
+    var fu : base.u32[..= 6]
+    var pu : base.u32[..= 6]
+    var ri : base.u32[..= 8]
+    var r : base.u32[..= 7]
+    var bwd : base.u32[..= 1]
+    var cnt : base.u32[..= 8]
+    var sign : base.i32[-1 ..= 1]
+    var status : base.status
+
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    n = this.num_total_refs
+    if (this.proj_step == 0) or (not this.configured) or (this.mi_cols == 0) or (this.mi_rows == 0) {
+        return "#bad AV2 call sequence"
+    }
+    if (args.wb.length() < (this.mf_base + ((w8 as base.u64) * (h8 as base.u64) * MVS_MF_BYTES))) or
+            (args.rs.length() < (this.ref_cell_bytes * (MVS_NUM_CELLS as base.u64))) {
+        return "#short AV2 output buffer"
+    }
+
+    // MotionFieldValid / MotionFieldOffset / TrajValid / TrajPosValid = 0.
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192 {
+            if x8 >= w8 {
+                break
+            }
+            o = this.mf(y8: y8, x8: x8)
+            this.mf_clear_record!(wb: args.wb, o: o)
+            x8 += 1
+        }
+        y8 ~sat+= 1
+    }
+
+    // sortRef (by order hint).
+    i = 0
+    while i < 8 {
+        this.sort_ref[i] = i.min(no_more_than: 7)
+        i += 1
+    }
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        j = i + 1
+        while j < 7,
+                inv i < 7,
+        {
+            if j >= n {
+                break
+            }
+            d = this.get_relative_dist(a: this.order_hints[this.sort_ref[j]], b: this.order_hints[this.sort_ref[i]])
+            if (d as base.i64) < 0 {
+                tmp = this.sort_ref[i]
+                this.sort_ref[i] = this.sort_ref[j]
+                this.sort_ref[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // curIdx.
+    cur_idx = 0 - 1
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        d = this.get_relative_dist(a: this.order_hints[this.sort_ref[i]], b: this.order_hint)
+        if (d as base.i64) < 0 {
+            cur_idx = i as base.i32
+        } else {
+            break
+        }
+        i += 1
+    }
+    this.mf_cur_idx = cur_idx
+
+    // Topological sort.
+    i = 0
+    while i < 8 {
+        this.mf_visited[i] = false
+        this.mf_depth[i] = 0 - 1
+        this.mf_checked[i][0] = false
+        this.mf_checked[i][1] = false
+        i += 1
+    }
+    this.mf_stack_count = 0
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        if this.order_hints[i] <> (0 - 1) {
+            this.mf_topo_sort!(rf: i)
+        }
+        i += 1
+    }
+    if this.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    if this.mf_stack_count < 2 {
+        return ok
+    }
+
+    // Record the projections.
+    this.mf_count = 0
+    if this.enable_tip and
+            (((this.num_future_refs > 0) and (this.num_past_refs > 0)) or (this.num_past_refs >= 2)) {
+        if (cur_idx as base.i64) < 0 {
+            return "#bad AV2 bitstream"
+        }
+        pi = this.mf_ref_index(v: cur_idx)
+        past = this.sort_ref[pi]
+        if (this.num_future_refs > 0) and (this.num_past_refs > 0) {
+            if (pi + 1) >= n {
+                return "#bad AV2 bitstream"
+            }
+            tu = pi + 1
+            future = this.sort_ref[tu.min(no_more_than: 7)]
+        } else {
+            if pi < 1 {
+                return "#bad AV2 bitstream"
+            }
+            future = this.sort_ref[pi ~sat- 1]
+        }
+        if this.mf_depth[past] > this.mf_depth[future] {
+            this.mf_record!(doing_tip: true, r: past, is_bwd: 1, target: future, max_check: TIP_MFMV_STACK_SIZE)
+        } else {
+            this.mf_record!(doing_tip: true, r: future, is_bwd: 0, target: past, max_check: TIP_MFMV_STACK_SIZE)
+        }
+        this.closest_past = past
+        this.closest_future = future
+    } else {
+        this.closest_past = NONE_REF
+        this.closest_future = NONE_REF
+    }
+    g = 0
+    while true {
+        past_idx = 0 - 1
+        if cur_idx >= (g as base.i32) {
+            t32 = cur_idx - (g as base.i32)
+            past_idx = this.mf_ref_index(v: t32) as base.i32
+        }
+        if (past_idx as base.i64) >= 0 {
+            pu = this.mf_ref_index(v: past_idx)
+            if not this.mf_has_ref(r: this.sort_ref[pu], future: true) {
+                past_idx = 0 - 1
+            }
+        }
+        past_dist = 0 - 1
+        if (past_idx as base.i64) >= 0 {
+            pu = this.mf_ref_index(v: past_idx)
+            past_dist = this.mf_dist_to_closest_interp_ref(start: this.sort_ref[pu], forward: false)
+        }
+        future_idx = 0 - 1
+        if (cur_idx as base.i64) < (((n as base.i64) - (g as base.i64)) - 1) {
+            future_idx = ((cur_idx as base.i64) + 1 + (g as base.i64)) as base.i32
+        }
+        if (future_idx as base.i64) >= 0 {
+            fu = this.mf_ref_index(v: future_idx)
+            if not this.mf_has_ref(r: this.sort_ref[fu], future: false) {
+                future_idx = 0 - 1
+            }
+        }
+        future_dist = 0 - 1
+        if (future_idx as base.i64) >= 0 {
+            fu = this.mf_ref_index(v: future_idx)
+            future_dist = this.mf_dist_to_closest_interp_ref(start: this.sort_ref[fu], forward: true)
+        }
+        if future_dist < past_dist {
+            if (future_idx as base.i64) >= 0 {
+                fu = this.mf_ref_index(v: future_idx)
+                this.mf_record!(doing_tip: false, r: this.sort_ref[fu], is_bwd: 0, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+            }
+            if (past_idx as base.i64) >= 0 {
+                pu = this.mf_ref_index(v: past_idx)
+                this.mf_record!(doing_tip: false, r: this.sort_ref[pu], is_bwd: 1, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+            }
+        } else {
+            if (past_idx as base.i64) >= 0 {
+                pu = this.mf_ref_index(v: past_idx)
+                this.mf_record!(doing_tip: false, r: this.sort_ref[pu], is_bwd: 1, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+            }
+            if (future_idx as base.i64) >= 0 {
+                fu = this.mf_ref_index(v: future_idx)
+                this.mf_record!(doing_tip: false, r: this.sort_ref[fu], is_bwd: 0, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+            }
+        }
+        if g >= 1 {
+            break
+        }
+        g = 1
+    }
+    if (cur_idx as base.i64) >= 0 {
+        pu = this.mf_ref_index(v: cur_idx)
+        this.mf_record!(doing_tip: false, r: this.sort_ref[pu], is_bwd: 0, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+    }
+    if (cur_idx as base.i64) >= 1 {
+        t32 = ((cur_idx as base.i64) - 1) as base.i32
+        pu = this.mf_ref_index(v: t32)
+        this.mf_record!(doing_tip: false, r: this.sort_ref[pu], is_bwd: 0, target: NONE_REF, max_check: TIP_MFMV_STACK_SIZE)
+    }
+    ri = this.mf_stack_count
+    while ri > 1 {
+        ri -= 1
+        r = this.mf_stack[ri.min(no_more_than: 7)]
+        bwd = 0
+        if this.order_hints[r] < this.order_hint {
+            bwd = 1
+        }
+        j = 0
+        while j < 2 {
+            if not this.mf_checked[r][bwd] {
+                this.mf_record!(doing_tip: false, r: r, is_bwd: bwd, target: NONE_REF, max_check: MFMV_STACK_SIZE)
+            }
+            bwd = 1 - bwd
+            j += 1
+        }
+    }
+
+    // Process the recorded projections.
+    cnt = this.mf_count
+    if this.reduced_ref_frame_mvs_mode {
+        cnt = cnt.min(no_more_than: 1)
+    }
+    i = 0
+    while i < 8 {
+        if i >= cnt {
+            break
+        }
+        sign = 1
+        if this.mf_bwd[i] == 1 {
+            sign = 0 - 1
+        }
+        status = this.mf_projection!(wb: args.wb, rs: args.rs, src: this.mf_ref[i], dst_sign: sign,
+                is_bwd: this.mf_bwd[i], target: this.mf_target[i])
+        if not status.is_ok() {
+            return status
+        }
+        i += 1
+    }
+    if this.enable_mv_traj {
+        this.mf_fill_traj_gap!(wb: args.wb)
+    }
+    return ok
+}
+
+// §7.9.3 projection process.
+pri func mv_state.mf_projection!(wb: slice base.u8, rs: roslice base.u8, src: base.u32[..= 7],
+        dst_sign: base.i32[-1 ..= 1], is_bwd: base.u32[..= 1], target: base.u32[..= 255]) base.status {
+    var src_idx : base.u32[..= 15]
+    var ref_to_cur : base.i32[-127 ..= 127]
+    var k : base.u32
+    var rf : base.u32
+    var sh : base.i32
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var y8 : base.u32
+    var x8 : base.u32
+    var so : base.u64
+    var mo : base.u64
+    var src_ref : base.u32[..= 255]
+    var c0 : base.i32[-128 ..= 127]
+    var c1 : base.i32[-128 ..= 127]
+    var mv0 : base.i32[-2048 ..= 2048]
+    var mv1 : base.i32[-2048 ..= 2048]
+    var ref_offset : base.i32[-127 ..= 127]
+    var pos_valid : base.bool
+    var p0 : base.i32
+    var p1 : base.i32
+    var px : base.u32
+    var py : base.u32
+    var upd : base.bool
+    var ph : base.u32[..= 2]
+    var end : base.u32[..= 255]
+    var tv : base.bool
+    var tx : base.u32
+    var ty : base.u32
+    var step : base.u32[..= 2]
+
+    src_idx = this.ref_frame_idx[args.src]
+    ref_to_cur = this.get_relative_dist(a: this.order_hints[args.src], b: this.order_hint)
+    k = 0
+    while k < 8 {
+        this.start_ref_map[k] = NONE_REF
+        k += 1
+    }
+    k = 0
+    while k < 7 {
+        if k >= this.ref_num_total_refs[src_idx] {
+            break
+        }
+        sh = this.saved_order_hints[src_idx][k]
+        rf = 0
+        while rf < 7,
+                inv k < 7,
+        {
+            if rf >= this.num_total_refs {
+                break
+            }
+            if (sh == this.order_hints[rf]) and (this.order_hints[rf] <> this.order_hints[args.src]) and
+                    (sh <> (0 - 1)) and (this.order_hints[rf] <> (0 - 1)) {
+                this.start_ref_map[k] = rf
+                break
+            }
+            rf += 1
+        }
+        k += 1
+    }
+
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    step = this.proj_step
+    if step == 0 {
+        return "#bad AV2 call sequence"
+    }
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192 {
+            if x8 >= w8 {
+                break
+            }
+            so = this.saved_off(slot: src_idx, y8: y8, x8: x8)
+            if so == 0xFFFF_FFFF_FFFF_FFFF {
+                return "#missing AV2 reference frame"
+            }
+            src_ref = this.peek8(wb: args.rs, off: so ~sat+ (args.is_bwd as base.u64))
+            if src_ref < 8 {
+                mo = so ~sat+ (2 + ((args.is_bwd as base.u64) * 2))
+                c0 = this.peek_s8(wb: args.rs, off: mo)
+                c1 = this.peek_s8(wb: args.rs, off: mo ~sat+ 1)
+                mv0 = this.uncompression_mv(v: c0)
+                mv1 = this.uncompression_mv(v: c1)
+                if this.enable_mv_traj {
+                    this.mf_check_traj_intersect!(wb: args.wb, src: args.src, x8: x8, y8: y8,
+                            end: this.start_ref_map[src_ref], mv0: mv0, mv1: mv1)
+                }
+                sh = this.saved_order_hints[src_idx][src_ref]
+                ref_offset = this.get_relative_dist(a: this.order_hints[args.src], b: sh)
+                if sh == (0 - 1) {
+                    ref_offset = 0
+                }
+                pos_valid = ((ref_offset as base.i64) <= 31) and (ref_offset >= (0 - 31))
+                if args.is_bwd == 1 {
+                    ref_offset = (0 - (ref_offset as base.i64)) as base.i32
+                }
+                if pos_valid and ((ref_offset as base.i64) >= 0) {
+                    this.get_mv_projection!(mv0: mv0, mv1: mv1, numerator: ref_to_cur * args.dst_sign,
+                            denominator: ref_offset)
+                    p0 = this.t_mv[0]
+                    p1 = this.t_mv[1]
+                    if args.is_bwd == 1 {
+                        this.mf_sampled_position!(x8: x8, y8: y8, dst_sign: 1, mv0: p0, mv1: p1)
+                    } else {
+                        this.mf_sampled_position!(x8: x8, y8: y8, dst_sign: args.dst_sign, mv0: p0, mv1: p1)
+                    }
+                    // §7.9.3 passes x8,y8 first. The projected location is
+                    // the base of the asymmetric TMVP window (§7.9.8).
+                    px = this.mf_clip_pos(v: this.t_pos_x8)
+                    py = this.mf_clip_pos(v: this.t_pos_y8)
+                    pos_valid = this.mf_check_block_position(valid: this.t_pos_valid,
+                            pos_x8: x8 as base.i32, pos_y8: (y8.min(no_more_than: 8191)) as base.i32,
+                            base_x8: px, base_y8: py)
+                    if pos_valid {
+                        upd = not this.mf_valid(wb: args.wb, y8: py, x8: px)
+                        if (not upd) and (args.target <> NONE_REF) and
+                                (args.target == this.start_ref_map[src_ref]) and
+                                (this.mf_offset(wb: args.wb, y8: py, x8: px) <> ref_offset) {
+                            upd = true
+                        }
+                        if upd {
+                            if this.enable_mv_traj {
+                                ph = this.mf_tmvp_phase(x8: px)
+                                this.set_traj_pos!(wb: args.wb, k: ph, src: args.src, y8: y8, x8: x8,
+                                        pos_y8: py, pos_x8: px)
+                                this.set_traj!(wb: args.wb, src: args.src, y8: py, x8: px,
+                                        mv0: 0 - (p0 as base.i64), mv1: 0 - (p1 as base.i64))
+                                end = this.start_ref_map[src_ref]
+                                if end <> NONE_REF {
+                                    this.get_mv_projection!(mv0: mv0, mv1: mv1,
+                                            numerator: ref_offset - (ref_to_cur * args.dst_sign),
+                                            denominator: ref_offset)
+                                    this.set_traj!(wb: args.wb, src: end, y8: py, x8: px,
+                                            mv0: this.t_mv[0] as base.i64, mv1: this.t_mv[1] as base.i64)
+                                    this.mf_sampled_position!(x8: x8, y8: y8, dst_sign: 1, mv0: mv0, mv1: mv1)
+                                    tv = this.mf_check_block_position(valid: this.t_pos_valid,
+                                            pos_x8: this.t_pos_x8, pos_y8: this.t_pos_y8, base_x8: px, base_y8: py)
+                                    if tv {
+                                        tx = this.mf_clip_pos(v: this.t_pos_x8)
+                                        ty = this.mf_clip_pos(v: this.t_pos_y8)
+                                        this.set_traj_pos!(wb: args.wb, k: ph, src: end, y8: ty, x8: tx,
+                                                pos_y8: py, pos_x8: px)
+                                    }
+                                }
+                            }
+                            if args.is_bwd == 1 {
+                                mv0 = (0 - (mv0 as base.i64)) as base.i32
+                                mv1 = (0 - (mv1 as base.i64)) as base.i32
+                            }
+                            this.set_mf!(wb: args.wb, y8: py, x8: px, valid: true, offset: ref_offset,
+                                    mv0: mv0, mv1: mv1)
+                        }
+                    }
+                }
+            }
+            x8 += step
+        }
+        y8 ~sat+= step
+    }
+    return ok
+}
+
+// check_traj_intersect( srcFrame, x8, y8, endFrame, mv ) of §7.9.3.
+pri func mv_state.mf_check_traj_intersect!(wb: slice base.u8, src: base.u32[..= 7], x8: base.u32, y8: base.u32,
+        end: base.u32[..= 255], mv0: base.i32[-2048 ..= 2048], mv1: base.i32[-2048 ..= 2048]) {
+    var k : base.u32
+    var ty : base.u32[..= 0xFFFF]
+    var tx : base.u32[..= 0xFFFF]
+    var v0 : base.i64
+    var v1 : base.i64
+    var c0 : base.i32
+    var c1 : base.i32
+    var pv : base.bool
+    var px : base.u32
+    var py : base.u32
+    var ex : base.u32
+    var ey : base.u32
+
+    if args.end == NONE_REF {
+        return nothing
+    }
+    k = 0
+    while k < 3 {
+        if this.mf_traj_pos_valid(wb: args.wb, k: k, src: args.src, y8: args.y8, x8: args.x8) {
+            ty = this.mf_traj_pos(wb: args.wb, k: k, src: args.src, y8: args.y8, x8: args.x8, comp: 0)
+            tx = this.mf_traj_pos(wb: args.wb, k: k, src: args.src, y8: args.y8, x8: args.x8, comp: 1)
+            if not this.traj_valid(wb: args.wb, src: args.end, y8: ty, x8: tx) {
+                c0 = this.traj_mv(wb: args.wb, src: args.src, y8: ty, x8: tx, comp: 0)
+                c1 = this.traj_mv(wb: args.wb, src: args.src, y8: ty, x8: tx, comp: 1)
+                v0 = (c0 as base.i64) + (args.mv0 as base.i64)
+                v1 = (c1 as base.i64) + (args.mv1 as base.i64)
+                this.set_traj!(wb: args.wb, src: args.end, y8: ty, x8: tx, mv0: v0, mv1: v1)
+                c0 = this.traj_mv(wb: args.wb, src: args.end, y8: ty, x8: tx, comp: 0)
+                c1 = this.traj_mv(wb: args.wb, src: args.end, y8: ty, x8: tx, comp: 1)
+                this.mf_sampled_position!(x8: tx, y8: ty, dst_sign: 1, mv0: c0, mv1: c1)
+                pv = this.mf_check_block_position(valid: this.t_pos_valid,
+                        pos_x8: this.t_pos_x8, pos_y8: this.t_pos_y8, base_x8: tx, base_y8: ty)
+                if pv {
+                    px = this.mf_clip_pos(v: this.t_pos_x8)
+                    py = this.mf_clip_pos(v: this.t_pos_y8)
+                    this.set_traj_pos!(wb: args.wb, k: k, src: args.end, y8: py, x8: px, pos_y8: ty, pos_x8: tx)
+                }
+            }
+        }
+        k += 1
+    }
+    this.mf_sampled_position!(x8: args.x8, y8: args.y8, dst_sign: 1, mv0: args.mv0, mv1: args.mv1)
+    if not this.t_pos_valid {
+        return nothing
+    }
+    ex = this.mf_clip_pos(v: this.t_pos_x8)
+    ey = this.mf_clip_pos(v: this.t_pos_y8)
+    k = 0
+    while k < 3 {
+        if this.mf_traj_pos_valid(wb: args.wb, k: k, src: args.end, y8: ey, x8: ex) {
+            ty = this.mf_traj_pos(wb: args.wb, k: k, src: args.end, y8: ey, x8: ex, comp: 0)
+            tx = this.mf_traj_pos(wb: args.wb, k: k, src: args.end, y8: ey, x8: ex, comp: 1)
+            pv = this.mf_check_block_position(valid: true,
+                    pos_x8: (args.x8.min(no_more_than: 0xFFFF)) as base.i32,
+                    pos_y8: (args.y8.min(no_more_than: 0xFFFF)) as base.i32,
+                    base_x8: tx, base_y8: ty)
+            if pv and (not this.traj_valid(wb: args.wb, src: args.src, y8: ty, x8: tx)) {
+                c0 = this.traj_mv(wb: args.wb, src: args.end, y8: ty, x8: tx, comp: 0)
+                c1 = this.traj_mv(wb: args.wb, src: args.end, y8: ty, x8: tx, comp: 1)
+                v0 = (c0 as base.i64) - (args.mv0 as base.i64)
+                v1 = (c1 as base.i64) - (args.mv1 as base.i64)
+                this.set_traj!(wb: args.wb, src: args.src, y8: ty, x8: tx, mv0: v0, mv1: v1)
+                c0 = this.traj_mv(wb: args.wb, src: args.src, y8: ty, x8: tx, comp: 0)
+                c1 = this.traj_mv(wb: args.wb, src: args.src, y8: ty, x8: tx, comp: 1)
+                this.mf_sampled_position!(x8: tx, y8: ty, dst_sign: 1, mv0: c0, mv1: c1)
+                pv = this.mf_check_block_position(valid: this.t_pos_valid,
+                        pos_x8: this.t_pos_x8, pos_y8: this.t_pos_y8, base_x8: tx, base_y8: ty)
+                if pv {
+                    px = this.mf_clip_pos(v: this.t_pos_x8)
+                    py = this.mf_clip_pos(v: this.t_pos_y8)
+                    this.set_traj_pos!(wb: args.wb, k: k, src: args.src, y8: py, x8: px, pos_y8: ty, pos_x8: tx)
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+// §7.9.2 fill trajectory motion vector gap process.
+pri func mv_state.mf_fill_traj_gap!(wb: slice base.u8) {
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var rf : base.u32
+    var y8 : base.u32
+    var x8 : base.u32
+
+    if this.proj_step <> 2 {
+        return nothing
+    }
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    rf = 0
+    while rf < 7 {
+        if rf >= this.num_total_refs {
+            break
+        }
+        y8 = 0
+        while y8 < 8192,
+                inv rf < 7,
+        {
+            if y8 >= h8 {
+                break
+            }
+            x8 = 0
+            while x8 < 8192,
+                    inv rf < 7,
+                    inv y8 < 8192,
+            {
+                if x8 >= w8 {
+                    break
+                }
+                this.mf_fill_traj_mv!(wb: args.wb, rf: rf, y8: y8, x8: x8, dy: 0, dx: 1)
+                this.mf_fill_traj_mv!(wb: args.wb, rf: rf, y8: y8, x8: x8, dy: 1, dx: 0)
+                this.mf_fill_traj_mv!(wb: args.wb, rf: rf, y8: y8, x8: x8, dy: 1, dx: 1)
+                x8 += 2
+            }
+            y8 ~sat+= 2
+        }
+        rf += 1
+    }
+}
+
+// fill_traj_mv( rf, y8, x8, dy, dx ) of §7.9.2.
+pri func mv_state.mf_fill_traj_mv!(wb: slice base.u8, rf: base.u32[..= 6], y8: base.u32[..= 8191], x8: base.u32[..= 8191],
+        dy: base.u32[..= 1], dx: base.u32[..= 1]) {
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var count : base.u32[..= 4]
+    var a0 : base.i64[-0x2_0000 ..= 0x2_0000]
+    var a1 : base.i64[-0x2_0000 ..= 0x2_0000]
+    var c0 : base.i32[-0x8000 ..= 0x7FFF]
+    var c1 : base.i32[-0x8000 ..= 0x7FFF]
+    var r0 : base.i32[-0x8000 ..= 0x7FFF]
+    var r1 : base.i32[-0x8000 ..= 0x7FFF]
+    var b0 : base.i32[-0x8000 ..= 0x7FFF]
+    var b1 : base.i32[-0x8000 ..= 0x7FFF]
+    var d0 : base.i32[-0x8000 ..= 0x7FFF]
+    var d1 : base.i32[-0x8000 ..= 0x7FFF]
+    var r_avail : base.bool
+    var b_avail : base.bool
+    var br_avail : base.bool
+    var t0 : base.i64[-0x10_0000_0000 ..= 0x10_0000_0000]
+    var t1 : base.i64[-0x10_0000_0000 ..= 0x10_0000_0000]
+
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    if not this.traj_valid(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8) {
+        return nothing
+    }
+    if ((args.y8 + args.dy) == h8) or ((args.x8 + args.dx) == w8) {
+        return nothing
+    }
+    c0 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8, comp: 0)
+    c1 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8, comp: 1)
+    r_avail = (args.dx > 0) and this.mf_tmvp_avail(base8: args.x8, loc8: args.x8 + 2, max8: w8) and
+            this.traj_valid(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8 + 2)
+    b_avail = (args.dy > 0) and this.mf_tmvp_avail(base8: args.y8, loc8: args.y8 + 2, max8: h8) and
+            this.traj_valid(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8)
+    br_avail = (args.dy > 0) and (args.dx > 0) and
+            this.mf_tmvp_avail(base8: args.x8, loc8: args.x8 + 2, max8: w8) and
+            this.mf_tmvp_avail(base8: args.y8, loc8: args.y8 + 2, max8: h8) and
+            this.traj_valid(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8 + 2)
+    count = 1
+    if r_avail {
+        count = 2
+        r0 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8 + 2, comp: 0)
+        r1 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8, x8: args.x8 + 2, comp: 1)
+    }
+    if b_avail {
+        count = (count.min(no_more_than: 3)) + 1
+        b0 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8, comp: 0)
+        b1 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8, comp: 1)
+    }
+    if br_avail {
+        count = (count.min(no_more_than: 3)) + 1
+        d0 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8 + 2, comp: 0)
+        d1 = this.mf_traj_mv16(wb: args.wb, src: args.rf, y8: args.y8 + 2, x8: args.x8 + 2, comp: 1)
+    }
+    a0 = (((c0 as base.i64) + (r0 as base.i64)) + (b0 as base.i64)) + (d0 as base.i64)
+    a1 = (((c1 as base.i64) + (r1 as base.i64)) + (b1 as base.i64)) + (d1 as base.i64)
+    t0 = this.calc_avg(n: a0, d: count)
+    t1 = this.calc_avg(n: a1, d: count)
+    this.set_traj!(wb: args.wb, src: args.rf, y8: args.y8 + args.dy, x8: args.x8 + args.dx, mv0: t0, mv1: t1)
+}
+
+// TrajMv[ src ][ y8 ][ x8 ][ comp ] with the i16 storage range.
+pri func mv_state.mf_traj_mv16(wb: roslice base.u8, src: base.u32, y8: base.u32, x8: base.u32, comp: base.u32) base.i32[-0x8000 ..= 0x7FFF] {
+    var o : base.u64
+    if args.src >= 7 {
+        return 0
+    }
+    o = this.mf(y8: args.y8, x8: args.x8)
+    return this.peek_s16(wb: args.wb,
+            off: o ~sat+ (MVS_MF_TRAJ + ((args.src as base.u64) * 6) + 2 + (((args.comp & 1) as base.u64) * 2)))
+}
+
+pri func mv_state.mf_ref_index(v: base.i32) base.u32[..= 6] {
+    var x : base.i64
+    x = args.v as base.i64
+    if x < 0 {
+        return 0
+    } else if x > 6 {
+        return 6
+    }
+    return x as base.u32
+}
+
+pri func mv_state.mf_clip_pos(v: base.i32) base.u32[..= 8191] {
+    var x : base.i64
+    x = args.v as base.i64
+    if x < 0 {
+        return 0
+    } else if x > 8191 {
+        return 8191
+    }
+    return x as base.u32
+}

@@ -596,9 +596,6 @@ static const char* decode_coded_frame(struct sequence* sequence,
       wuffs_base__make_slice_u8(target->storage.data, target->length);
   wuffs_base__slice_u8 work =
       wuffs_base__make_slice_u8(sequence->work.data, (size_t)work_length);
-  if (!recycled || !wuffs_vp9first__lossy_decoder__clear_recycled_padding(decoder, pixels)) {
-    memset(pixels.ptr, 0, pixels.len);
-  }
   wuffs_base__slice_u8 views[3] = {0};
   if (inter && !intra_only) {
     for (unsigned i = 0; i < 3; ++i) {
@@ -623,6 +620,13 @@ static const char* decode_coded_frame(struct sequence* sequence,
   preroll = (sequence->next_index < sequence->first_index) && !refresh && (prefix & 2) &&
       wuffs_vp9first__lossy_decoder__preroll_eligible(decoder);
 #endif
+  // Syntax-only preroll validates the destination but never reads,
+  // publishes or references its samples. Reuse will clear it as usual.
+  if (!preroll && (!recycled || !wuffs_vp9first__lossy_decoder__clear_recycled_padding(decoder, pixels))) {
+    memset(pixels.ptr, 0, pixels.len);
+  }
+  // Tile workers can parse independently. A row worker can only
+  // replay reconstruction, precisely the work omitted in preroll.
   // A superblock-row command holds at most one 4:2:0 superblock's
   // coefficients, so other chroma layouts decode tile-parallel only.
   // Row replay also cannot vary the dequantizers by segment, and it parses

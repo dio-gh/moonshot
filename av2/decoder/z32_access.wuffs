@@ -1,0 +1,338 @@
+// AV2 §§7.3.8, 7.3.9 and 7.4. One decoder owns one selected extended
+// layer. An indexed seek supplies a complete access temporal unit with
+// its applicable high-level syntax, including any required long-term
+// keys in decoding order. Each retry uses a fresh decoder and store.
+// A container sync flag alone cannot establish reference availability.
+pri status "#AV2 needs earlier random access"
+
+pri func decoder.start_random_access!() base.status {
+    if this.drv.used or this.drv.failed or this.drv.layout_valid or this.fs.writing or
+            (this.api_state <> 0) or this.drv.ra_request {
+        return "#bad AV2 call sequence"
+    }
+    this.drv.ra_request = true
+    return ok
+}
+
+// Called after framing, filtering and non-frame OBU dispatch. Return a
+// note for a leading OBU whose payload should not be decoded. Frame
+// boundaries, the enclosing OBU lengths and header IDs are still checked.
+pri status "@AV2 discard leading"
+
+pri func decoder.ra_obu!() base.status {
+    var t : base.u32
+    t = this.obu.obu_type
+    if t == OBU_TEMPORAL_DELIMITER {
+        if this.drv.ra_seen {
+            this.drv.ra_request = false
+        } else if this.drv.ra_request {
+            if this.drv.ra_prefix or this.drv.ra_delimited {
+                return "#AV2 needs earlier random access"
+            }
+            this.drv.ra_delimited = true
+        }
+        this.drv.ra_dropping = false
+        return ok
+    }
+    if (this.obu.hl_kind <> HL_KIND_TILE_GROUP) and (this.obu.hl_kind <> HL_KIND_FRAME_HEADER) {
+        return ok
+    }
+    if this.drv.ra_request and (not this.drv.ra_seen) {
+        // §7.4.1 requires CLK/OLK first, but a RAS need only be
+        // present. Leading pictures cannot share the RAS TU (§7.3.6).
+        // Tentatively decode ordinary frames, with full reference
+        // checks. No visible output until that RAS itself completes.
+        if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) {
+            if this.drv.ra_prefix {
+                return "#AV2 needs earlier random access"
+            }
+        } else if t <> OBU_RAS_FRAME {
+            if (t == OBU_LEADING_TILE_GROUP) or (t == OBU_LEADING_SEF) or (t == OBU_LEADING_TIP) {
+                return "#AV2 needs earlier random access"
+            }
+            this.drv.ra_prefix = true
+            return ok
+        }
+        this.drv.ra_seen = true
+    }
+    if (t == OBU_LEADING_TILE_GROUP) or (t == OBU_LEADING_SEF) or (t == OBU_LEADING_TIP) {
+        if this.drv.ra_discard {
+            // §7.3.6 forbids mixing leading and ordinary coded units.
+            if this.drv.ra_request or this.drv.frame_open or this.obu.seen_frame_header {
+                return "#bad AV2 bitstream"
+            }
+            this.drv.ra_dropping = true
+            return "@AV2 discard leading"
+        }
+    } else if this.drv.ra_dropping {
+        return "#bad AV2 bitstream"
+    } else if not this.drv.ra_request {
+        // The next OLK reached sequentially must decode its leading
+        // frames, even if the original seek started on another OLK.
+        this.drv.ra_discard = false
+    } else if t == OBU_OPEN_LOOP_KEY {
+        this.drv.ra_discard = true
+    } else if t == OBU_RAS_FRAME {
+        this.drv.ra_discard = false
+    }
+    return ok
+}
+
+// Listed LTRs must be available in their original slots before the
+// random-access picture. Never create an alias in an empty slot. The
+// RAS refresh mask is still derived from the unmodified slot set.
+// For OLK, only listed LTRs survive in addition to the OLK's own writes.
+pri func decoder.ra_references!() base.status {
+    var i : base.u32[..= 16]
+    var j : base.u32[..= 8]
+    var found : base.bool
+    while j < 8 {
+        if j >= this.fh.num_key_ref_frames {
+            break
+        }
+        found = false
+        i = 0
+        while i < 16 {
+            if i >= this.seq.num_ref_frames {
+                break
+            }
+            if (this.fh.ref_valid[i] <> 0) and
+                    ((this.fh.ref_long_term_id_var[i] as base.i64) == (this.fh.ref_long_term_id[j & 7] as base.i64)) {
+                found = true
+                break
+            }
+            i += 1
+        }
+        if not found {
+            return "#AV2 needs earlier random access"
+        }
+        j = (j & 7) + 1
+    }
+    if this.fh.obu_type == OBU_OPEN_LOOP_KEY {
+        i = 0
+        while i < 16 {
+            if not this.fh.long_term_id_in_use(id: this.fh.ref_long_term_id_var[i]) {
+                this.fh.ref_valid[i] = 0
+            }
+            i += 1
+        }
+    }
+    return ok
+}
+
+// ??7.3.6, 7.4.1. Prefix frames are real pictures. Earlier non-output
+// frames can contribute references. An immediate M0 must not disappear
+// merely because the access marker is a later M1. Snapshot emitted
+// descriptors and pin their decoded cells until RAS validation commits.
+pri func decoder.ra_capture!() base.status {
+    var p : base.u32
+    var g : base.u32
+    var cell : base.u32
+    var i : base.u32
+    var j : base.u32
+    var n : base.u32[..= 8]
+    var bank : base.u32[..= 17]
+    var grain : base.bool
+
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    while i < 17 {
+        if i >= this.order.count {
+            break
+        }
+        n = this.drv.ra_count
+        if n >= 8 {
+            return "#bad AV2 bitstream"
+        }
+        p = this.order.picture_slot[i] as base.u32
+        g = this.order.grain_slot[i] as base.u32
+        cell = this.fs.output_cell(slot: p)
+        if (p > 16) or (cell > 16) or ((g <> p) and (g <> 16)) {
+            return "#missing AV2 reference frame"
+        }
+        this.fs.ra_pinned |= (1 as base.u32) << cell
+        this.drv.ra_offset[n] = this.fs.offset(cell: cell, plane: 0, x: 0, y: 0)
+        this.drv.ra_tag[n] = this.obu.layers.output_tag[i]
+        this.drv.ra_colour[n] = this.obu.layers.output_colour[i]
+        this.drv.ra_sar[n] = this.obu.layers.output_sar[i]
+        if p < 16 {
+            this.drv.ra_width[n] = this.fh.ref_frame_width[p]
+            this.drv.ra_height[n] = this.fh.ref_frame_height[p]
+            this.drv.ra_depth[n] = this.fh.ref_bit_depth[p]
+            this.drv.ra_planes[n] = this.fh.ref_num_planes[p]
+            this.drv.ra_left[n] = this.fh.ref_crop_left[p]
+            this.drv.ra_top[n] = this.fh.ref_crop_top[p]
+            this.drv.ra_crop_w[n] = this.fh.ref_crop_width[p]
+            this.drv.ra_crop_h[n] = this.fh.ref_crop_height[p]
+            grain = this.fh.ref_film_grain_present[p] <> 0
+        } else {
+            this.drv.ra_width[n] = this.fh.frame_width
+            this.drv.ra_height[n] = this.fh.frame_height
+            this.drv.ra_depth[n] = this.seq.bit_depth
+            this.drv.ra_planes[n] = this.seq.num_planes
+            this.drv.ra_left[n] = this.fh.crop_left
+            this.drv.ra_top[n] = this.fh.crop_top
+            this.drv.ra_crop_w[n] = this.fh.crop_width
+            this.drv.ra_crop_h[n] = this.fh.crop_height
+            grain = this.seq.film_grain_params_present
+        }
+        bank = FG_BANK_CUR
+        if g < 16 {
+            bank = g
+        }
+        this.drv.ra_grain[n][FG_APPLY_GRAIN] = 0
+        if grain and (this.fh.fg_bank[bank][FG_APPLY_GRAIN] <> 0) {
+            j = 0
+            while j < 180,
+                    inv n < 8,
+                    inv i < 17,
+            {
+                this.drv.ra_grain[n][j] = this.fh.fg_bank[bank][j]
+                j += 1
+            }
+        }
+        this.drv.ra_count = n + 1
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.ra_publish!() base.status {
+    var i : base.u32
+    var status : base.status
+    if this.fh.obu_type <> OBU_RAS_FRAME {
+        return "#bad AV2 call sequence"
+    }
+    this.drv.ra_prefix = false
+    if this.drv.ra_count == 0 {
+        return ok
+    }
+    while i < 8 {
+        if i >= this.drv.ra_count {
+            break
+        }
+        this.obu.layers.output_tag[i] = this.drv.ra_tag[i]
+        this.obu.layers.output_colour[i] = this.drv.ra_colour[i]
+        this.obu.layers.output_sar[i] = this.drv.ra_sar[i]
+        i += 1
+    }
+    status = this.fs.hold_output!(count: this.drv.ra_count)
+    return status
+}
+
+// No reference or grain bank survives an arbitrary slot reuse. Resolve
+// the saved grain through the ordinary output model, restoring the live
+// bank before control returns (including a short-output-buffer retry).
+pri func decoder.ra_prepare!() base.status {
+    var i : base.u32
+    var j : base.u32
+    var backup : array[180] base.i32
+    var grain : base.bool
+    var seed : base.u16
+    var status : base.status
+
+    i = this.fs.output_cursor
+    if this.fs.writing or (this.fs.pending_output == 0) or (i >= 8) or (i >= this.drv.ra_count) {
+        return "#bad AV2 call sequence"
+    }
+    grain = this.drv.ra_grain[i][FG_APPLY_GRAIN] <> 0
+    if grain {
+        while j < 180,
+                inv i < 8,
+        {
+            backup[j] = this.fh.fg_bank[FG_BANK_CUR][j]
+            this.fh.fg_bank[FG_BANK_CUR][j] = this.drv.ra_grain[i][j]
+            j += 1
+        }
+        this.drv_output_model!(bank: FG_BANK_CUR)
+        seed = this.fh.fg_word(bank: FG_BANK_CUR, field: FG_GRAIN_SEED)
+        j = 0
+        while j < 180,
+                inv i < 8,
+        {
+            this.fh.fg_bank[FG_BANK_CUR][j] = backup[j]
+            j += 1
+        }
+    }
+    status = this.out.prepare!(src_width: this.drv.ra_width[i], src_height: this.drv.ra_height[i],
+            left: this.drv.ra_left[i], top: this.drv.ra_top[i],
+            width: this.drv.ra_crop_w[i], height: this.drv.ra_crop_h[i],
+            sub_x: this.fs.subsampling_x, sub_y: this.fs.subsampling_y,
+            depth: this.drv.ra_depth[i], planes: this.drv.ra_planes[i],
+            with_grain: grain, seed: seed)
+    return status
+}
+
+// When a held output is no longer referenced, compact pools can run out
+// of cells. Move just that detached picture to the store tail on demand.
+// This does not change FrameStore, any reference slot, or scratch offsets.
+pri func decoder.ra_make_room!(store: slice base.u8) base.status {
+    var used : base.u32
+    var available : base.u32
+    var i : base.u32
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var end : base.u64
+    var copied : base.u64
+
+    while i < 16 {
+        if i >= this.fs.pool_refs {
+            break
+        }
+        if ((this.fs.valid_slots >> i) & 1) <> 0 {
+            used |= (1 as base.u32) << this.fs.ref_cell[i]
+        }
+        i += 1
+    }
+    available = ((1 as base.u32) << (this.fs.pool_refs + 1)) - 1
+    if ((used | this.fs.ra_pinned) & available) <> available {
+        return ok
+    }
+    // More cells than reference slots. At least one pin is not mapped.
+    i = 0
+    while i < 17 {
+        if (((this.fs.ra_pinned >> i) & 1) <> 0) and (((used >> i) & 1) == 0) {
+            break
+        }
+        i += 1
+    }
+    if (i > this.fs.pool_refs) or (i >= 17) or (this.drv.ra_spilled >= 8) {
+        return "#AV2 limit exceeded"
+    }
+    a = this.fs.offset(cell: i, plane: 0, x: 0, y: 0)
+    b = a ~sat+ this.fs.cell_bytes
+    c = this.drv.store_len ~sat+ (this.fs.cell_bytes * (this.drv.ra_spilled as base.u64))
+    end = c ~sat+ this.fs.cell_bytes
+    if (a > b) or (b > c) or (c > end) {
+        return "#bad AV2 call sequence"
+    }
+    this.drv.peak_store = this.drv.peak_store.max(no_less_than: end)
+    if (b > args.store.length()) or (end > args.store.length()) {
+        if (this.api_state == DRV_PACKET_MORE) or (this.api_state == DRV_PACKET_LAST) {
+            this.drv.phase = DRV_FIRST
+            this.drv.stream_store_len = end
+            return "@AV2 expand buffers"
+        }
+        return "#short AV2 output buffer"
+    }
+    copied = args.store[c .. end].copy_from_slice!(s: args.store[a .. b])
+    if copied <> this.fs.cell_bytes {
+        return "#short AV2 output buffer"
+    }
+    this.fs.ra_pinned &= ((1 as base.u32) << i) ^ 0xFFFF_FFFF
+    this.drv.ra_spilled += 1
+    i = 0
+    while i < 8 {
+        if i >= this.drv.ra_count {
+            break
+        }
+        if this.drv.ra_offset[i] == a {
+            this.drv.ra_offset[i] = c
+        }
+        i += 1
+    }
+    return ok
+}
+

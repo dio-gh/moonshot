@@ -484,6 +484,7 @@ typedef struct {
   struct av1_bridge* player;
   const char* error;
   bool scan;
+  bool preroll;  // Header belongs to the invisible prefix of an indexed seek.
 #endif
 } sequence_host;
 
@@ -491,6 +492,7 @@ typedef struct {
 #define BRIDGE_GRAIN 1
 #define BRIDGE_LAYOUT 1
 #define BRIDGE_RECOVERY 1
+#define BRIDGE_PREROLL 1
 // The including adapter supplies both callbacks. A display is borrowed until
 // on_display returns. A scan only parses headers and never publishes pixels.
 static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, uint32_t type);
@@ -988,7 +990,7 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
   uint32_t height = wuffs_av1__frame_prefix__height(reader);
   uint32_t depth = wuffs_av1__frame_prefix__bit_depth(reader);
   if (host->explicit_op) {
-    // AV1 Errata 1 §7.5. An unlayered TU may have hidden frames
+    // AV1 Errata 1 Â§7.5. An unlayered TU may have hidden frames
     // after its only display. For a scalable TU each layer must
     // end with its shown frame. show_existing counts as a display.
     bool shown = wuffs_av1__frame_prefix__shown(reader) != 0;
@@ -1066,6 +1068,13 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
         host->pictures[current].layout != layout) {
       return wuffs_av1__error__bad_av1_bitstream;
     }
+#ifdef WUFFS_AV1_PLAYER
+  } else if (host->preroll && type == FRAME_INTER &&
+             !wuffs_av1__frame_prefix__effective_refresh_flags(reader)) {
+    // AV1 7.20. No slot receives pixels, motion or entropy from this
+    // picture. next_header has already committed the header, including
+    // invalidations. Keep the common slot checks and retirement below.
+#endif
   } else {
     current = 0;
     while (current < SEQUENCE_PICTURES && host->pictures[current].bindings) {
@@ -1089,6 +1098,11 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
     if (error) {
       return error;
     }
+#if defined(WUFFS_AV1_PLAYER) && defined(MS_TRACE)
+    if (host->threads == 1 || !wuffs_av1__frame_prefix__frame_tile_count(reader)) {
+      MS_TRACE(AV1_RECONSTRUCT, host->threads, 1, wuffs_av1__frame_prefix__frame_tile_count(reader), 0);
+    }
+#endif
   }
   uint32_t valid = wuffs_av1__frame_prefix__valid_mask(reader);
   uint32_t refresh = wuffs_av1__frame_prefix__effective_refresh_flags(reader);
@@ -1105,6 +1119,11 @@ static const char* sequence_frame(sequence_host* host, wuffs_base__slice_u8 pack
       replace_slot(host, i, current);
     }
   }
+#ifdef WUFFS_AV1_PLAYER
+  // Reference pictures above are always reconstructed cleanly. Film
+  // grain is applied only for display and cannot affect their consumers.
+  if (host->preroll) return NULL;
+#endif
   if (host->timing && type != FRAME_SHOW_EXISTING) {
     host->timing->coded_pictures++;
     host->timing->coded_keys += type == FRAME_KEY;

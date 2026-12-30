@@ -1,0 +1,415 @@
+// AV2 1.0 §7.20.4. Bias the three mode weights by 32768 and store
+// the additive offsets as magnitudes. Feature zero is identically zero.
+pri const LR_MODE_WEIGHTS_PLUS_32768 : roarray[12] base.u32 = [
+        32241, 48093, 33089, 59204, 15063, 50673,
+        33134, 32621, 32574, 32970, 32501, 32589,
+]
+
+pri const LR_MODE_OFFSETS_NEG : roarray[4] base.u32 = [
+        547, 21565, 573, 680,
+]
+
+pri const LR_PC_NORMALIZER : roarray[4] base.u32 = [
+        0, 3739, 3273, 3074,
+]
+
+pri func lr_filter.curve(p: base.u32, d: base.u32) base.u32 {
+    var v : base.u32
+    v = this.patch[(args.p ~mod- args.d) & 255] ~mod+ this.patch[(args.p ~mod+ args.d) & 255]
+    return this.abs(v: v ~mod- (this.patch[args.p & 255] ~mod* 2))
+}
+
+pri func lr_filter.tx_skip(skip: roslice base.u8, x: base.u32, y: base.u32) base.u32 {
+    var x : base.u32
+    var y : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var k : base.u64
+    lo = this.x & 0xFFFFFFC0
+    hi = (this.mi_col_end ~mod* 4) ~mod- 1
+    hi = hi.min(no_more_than: lo ~mod+ 63)
+    x = args.x.max(no_less_than: lo)
+    x = x.min(no_more_than: hi)
+    y = args.y.max(no_less_than: this.stripe_lo)
+    y = y.min(no_more_than: this.stripe_hi)
+    lo = this.mi_row_start ~mod* 4
+    hi = (this.mi_row_end ~mod* 4) ~mod- 1
+    y = y.max(no_less_than: lo)
+    y = y.min(no_more_than: hi)
+    k = (((y >> 2) as base.u64) ~mod* (this.mi_cols as base.u64)) ~mod+ ((x >> 2) as base.u64)
+    if k < args.skip.length() {
+        return (args.skip[k] as base.u32) & 1
+    }
+    return 0
+}
+
+pri func lr_filter.pc_value(i: base.u32[..= 3], skip: base.u32) base.u32 {
+    var off : base.u32
+    var v : base.u32
+    var prod : base.u32
+    off = args.i * 3
+    prod = ((args.skip ~mod* this.qstep) ~mod+ 128) >> 8
+    v = (LR_MODE_WEIGHTS_PLUS_32768[off] ~mod- 32768) ~mod* (args.skip ~mod<< 5)
+    v ~mod+= (LR_MODE_WEIGHTS_PLUS_32768[off + 1] ~mod- 32768) ~mod* this.qstep
+    v ~mod+= (LR_MODE_WEIGHTS_PLUS_32768[off + 2] ~mod- 32768) ~mod* prod
+    v = this.signed_round(v: v, bits: 13) ~mod- LR_MODE_OFFSETS_NEG[args.i]
+    return v ~mod* 255
+}
+
+// The 6x6 feature box runs from -1 through +4 relative to the MI.
+// Its last x is at most BlockEndX+1 because the MI and tile widths are
+// multiples of four. The feature cap at BlockEndX+2 cannot bind here.
+pri func lr_filter.classify!(skip: roslice base.u8) {
+    var f : array[4] base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var x : base.u32
+    var y : base.u32
+    var s : base.u32
+    var v : base.u32
+    var lut : base.u32
+    while i < 6 {
+        y = (this.y ~mod+ i) ~sat- 1
+        j = 0
+        while j < 6 {
+            x = (this.x ~mod+ j) ~sat- 1
+            k = (85 ~mod+ (i ~mod* 16)) ~mod+ j
+            f[1] ~mod+= this.curve(p: k, d: 16)
+            f[2] ~mod+= this.curve(p: k, d: 15)
+            f[3] ~mod+= this.curve(p: k, d: 17)
+            s ~mod+= this.tx_skip(skip: args.skip, x: x, y: y)
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    i = 0
+    while i < 4 {
+        v = f[i] ~mod* LR_PC_NORMALIZER[i]
+        if this.depth == 10 {
+            v = (v ~mod+ 2) >> 2
+        }
+        v ~mod+= this.pc_value(i: i, skip: s ~mod* 7)
+        v = this.signed_round(v: v, bits: 14)
+        if v >= 0x80000000 {
+            v = 0
+        }
+        lut = (lut ~mod<< 3) | (v.min(no_more_than: 255) >> 5)
+        i += 1
+    }
+    this.pc_class = LR_PC_WIENER_LUT_TO_CLASS[lut & 4095] as base.u32
+}
+
+pri func lr_filter.pc_weights!() base.bool {
+    var k : base.u32
+    var i : base.u32
+    k = (this.pc_index ~mod* 256) ~mod+ this.pc_class
+    k = LR_PC_WIENER_SUB_CLASSIFY[k & 1023] as base.u32
+    k = ((this.pc_index ~mod* 64) ~mod+ k) ~mod* 13
+    while i < 13 {
+        if k >= 3328 {
+            return false
+        }
+        this.weights[i] = (LR_PC_WIENER_FILTERS_PLUS_32768[k] as base.u32) ~mod- 32768
+        i += 1
+        k += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// L1b: horizontal runs of luma non-separable Wiener blocks (no GDF, no
+// classes). LRR_NS_D[ i ] is LR_Y[ i ] = (dy, dx) as dy * 80 + dx, its
+// offset in the 80-wide run patch: (1,0) (0,1) (2,0) (0,2) (1,1) (1,-1)
+// (2,1) (2,-1) (1,2) (1,-2) (3,0) (0,3) (4,0) (0,4) (3,3) (3,-3). All
+// entries are <= 320.
+pri const LRR_NS_D : roarray[16] base.u32 = [
+        80, 1, 160, 2, 81, 79, 161, 159, 82, 78, 240, 3, 320, 4, 243, 237,
+]
+
+// L1b (proof). apply_run_ns! replaces count >= 2 calls position!( r, c + b )
+// then apply!( A ), b = 0 .. count - 1, made by z37 for consecutive MIs of
+// one MI row in the tile column of MI c, after position!( r, c ) (this
+// call's state), all with the same apply! arguments A: r_type 2, enabled,
+// use_gdf false, num_filter_classes_idx 0 and the same coefficient bytes
+// (post_lr_run_end_ns in z37 checks this).
+//  (1) As in L1 (1): each position! succeeds and sets the fields of this
+//      call except x = this.x + 4 b and unit_col (not read by apply!), with
+//      pc_class = 0 and ready = true.
+//  (2) No such apply! can fail when the prechecks pass: ready; cdef, dst,
+//      curr >= plane_len; r_type 2 <= 2 and plane 0; no classify! (not PC,
+//      classes 0); cls = 0 so off = 0 and the 16 tap reads need only
+//      coefficients.length() >= 32; no GDF (use_gdf false); wiener( ) gives
+//      0 or clip1( .. ) <= max_sample <= 1023, so `v > 1023` never fires;
+//      every dst offset is at most that of the run's last sample (row y + 3,
+//      column x + 4 count - 1), which is checked (no u64 wrap: x, y <=
+//      0xFFFF, stride < 2^32). So the old sequence writes exactly those
+//      16 count samples and returns ok each time.
+//  (3) gather_patch!( radius 4 ) of block b (w = h = 4) leaves every patch
+//      entry (i, j), 2 <= i, j < 14, equal to S( (x_b + j) ~sat- 6, row i )
+//      with the clamps, stripe test and source of sample( ) (P13a: reuse is
+//      exact). wp[ 80 i + jw ] for 2 <= i < 14 and jw < 4 count + 12 is
+//      computed by the same expressions as apply_run_gdf!'s gather (L1 (3),
+//      same fast-path argument as gather_patch!), and x_b + j = this.x + jw
+//      for jw = 4 b + j (no u32 wrap, this.x <= 0xFFFF). So block b's patch
+//      entry (i, j) is wp[ 80 i + 4 b + j ].
+//  (4) apply! reads the taps exactly as here (same peek_u16le, same sign
+//      extension), and wiener( p, false ) for p = 16 (6 + i) + 6 + j reads
+//      patch( 6 + i +/- dy, 6 + j +/- dx ) for the 16 LR_Y offsets, all
+//      with rows and columns in [ 2, 13 ] (|dy|, |dx| <= 4), so p +/- d is
+//      that entry without a mod-256 or row wrap, i.e. wp[ ce +/- LRR_NS_D ]
+//      with ce = 80 (6 + i) + 6 + 4 b + j = (80 i + 486) + xq, xq = 4 b + j.
+//      The run patch columns used are 2 .. 4 count + 9 < 4 count + 12.
+//  (5) Its sum is (m << 7) + sum_i ((a_i + b_i) - 2 m) w_i modulo 2^32,
+//      which equals ((m << 7) - (2 m) tsum) + sum_i (a_i + b_i) w_i modulo
+//      2^32 with tsum = sum_i w_i (ring identities, any order). Then + 64,
+//      >= 2^31 -> 0, else clip1( sum >> 7 ) as in wiener( ).
+//  (6) The writes are those of the count apply! calls in their order (each
+//      guard holds by (2)); reads are from curr / cdef, disjoint from dst
+//      (P13a), so writing after all reads changes no value. Afterwards
+//      ready is false as after the last apply!; patch is not written and
+//      the P13a records rk_ok[ 0 ], rk_ok[ 1 ] are cleared, so a later
+//      gather re-reads everything (exact by P13a); weights and pc_class are
+//      rewritten by any later apply! before being read, and position!
+//      rewrites x and unit_col (the L1 (5) argument).
+//  (7) Any precheck failure returns false before anything is written, and
+//      z37 then calls apply! for MI c as before.
+pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, dst: slice base.u8,
+        coefficients: roslice base.u8, num_filter_classes_idx: base.u32, r_type: base.u32,
+        enabled: base.bool, use_gdf: base.bool, count: base.u32) base.bool {
+    var wp : array[1280] base.u32
+    var acc : array[256] base.u32
+    var wt : array[16] base.u32
+    var n : base.u32[..= 16]
+    var nc : base.u32[..= 64]
+    var ncw : base.u32[..= 76]
+    var required : base.u64
+    var boff : base.u64
+    var rowoff : base.u64
+    var off : base.u64
+    var src : roslice base.u8
+    var s : roslice base.u8
+    var cf : roslice base.u8
+    var dd : slice base.u8
+    var sxb : base.u32[..= 1]
+    var syb : base.u32[..= 1]
+    var stride : base.u32
+    var xlo : base.u32
+    var xhi : base.u32
+    var ylo : base.u32
+    var yhi : base.u32
+    var slo : base.u32
+    var shi : base.u32
+    var mask : base.u32
+    var i : base.u32
+    var iq : base.u32[..= 15]
+    var j : base.u32
+    var jq : base.u32[..= 79]
+    var jw : base.u32[..= 3]
+    var x : base.u32
+    var y : base.u32
+    var v : base.u32
+    var rb : base.u32[..= 1200]
+    var tsum : base.u32
+    var tq : base.u32[..= 15]
+    var w : base.u32
+    var dl : base.u32[..= 320]
+    var ir : base.u32[..= 3]
+    var ro : base.u32[..= 192]
+    var cbr : base.u32[..= 726]
+    var am : base.u32[..= 726]
+    var ap : base.u32[..= 1046]
+    var xc : base.u32
+    var xq : base.u32[..= 63]
+    var m : base.u32
+    var b : base.u32
+    var bq : base.u32[..= 15]
+
+    // L1b prechecks, see (2) and (7) above.
+    if (not this.ready) or (this.plane <> 0) or (not args.enabled) or args.use_gdf or
+            (args.r_type <> 2) or (args.num_filter_classes_idx <> 0) or
+            (args.count < 2) or (args.count > 16) or
+            (this.w <> 4) or (this.h <> 4) or (this.x > 0xFFFF) or (this.y > 0xFFFF) or
+            (this.max_sample > 1023) or (args.coefficients.length() < 32) {
+        return false
+    }
+    required = this.plane_len
+    if (args.cdef.length() < required) or (args.dst.length() < required) or
+            (args.curr.length() < required) {
+        return false
+    }
+    n = args.count.min(no_more_than: 16)
+    nc = n * 4
+    ncw = nc + 12
+    sxb = this.sub_x & 1
+    syb = this.sub_y & 1
+    stride = this.luma_stride >> sxb
+    // The byte after the run's last sample (row y + 3, column x + nc - 1).
+    boff = ((this.y ~mod+ 3) as base.u64) ~mod* (stride as base.u64)
+    boff = (boff ~mod+ ((this.x ~mod+ nc) as base.u64)) ~mod* 2
+    if boff > args.dst.length() {
+        return false
+    }
+    // (4) The 16 taps as apply! reads them (cls = 0, off = 0).
+    cf = args.coefficients
+    i = 0
+    while i < 16 {
+        tq = i
+        i += 1
+        if cf.length() < 2 {
+            return false
+        }
+        v = cf.peek_u16le() as base.u32
+        if v >= 32768 {
+            v |= 0xFFFF0000
+        }
+        wt[tq] = v
+        tsum ~mod+= v
+        cf = cf[2 ..]
+    }
+    xlo = this.sx >> sxb
+    xhi = this.ex >> sxb
+    ylo = this.sy >> syb
+    yhi = this.ey >> syb
+    slo = this.stripe_lo >> syb
+    shi = this.stripe_hi >> syb
+    mask = this.max_sample
+
+    // (3) The wide patch: rows 2 .. 13, columns 0 .. ncw - 1 (row stride
+    // 80), the row part and fast path of apply_run_gdf!'s gather.
+    i = 2
+    while i < 14 {
+        iq = i
+        i += 1
+        y = (this.y ~mod+ iq) ~sat- 6
+        y = y.max(no_less_than: ylo)
+        y = y.min(no_more_than: yhi)
+        if y < slo {
+            y = y.max(no_less_than: slo ~sat- 2)
+            src = args.curr
+        } else if y > shi {
+            y = y.min(no_more_than: shi ~sat+ 2)
+            src = args.curr
+        } else {
+            src = args.cdef
+        }
+        rowoff = (y as base.u64) ~mod* (stride as base.u64)
+        rb = iq * 80
+        if (this.x <= 0xFFFF_0000) and (this.x >= (xlo ~sat+ 6)) and
+                ((this.x ~mod+ ncw) <= (xhi ~sat+ 7)) and
+                (rowoff < 0x4000_0000_0000_0000) {
+            x = this.x ~mod- 6
+            off = (rowoff ~mod+ (x as base.u64)) ~mod* 2
+            s = args.curr[.. 0]
+            if off <= src.length() {
+                s = src[off ..]
+            }
+            j = 0
+            while (j < ncw) and (j < 80) {
+                jq = j
+                j += 1
+                v = 0
+                if s.length() >= 2 {
+                    v = (s.peek_u16le() as base.u32) & mask
+                    s = s[2 ..]
+                }
+                wp[rb + jq] = v
+            }
+        } else {
+            j = 0
+            while (j < ncw) and (j < 80) {
+                jq = j
+                j += 1
+                x = (this.x ~mod+ jq) ~sat- 6
+                x = x.max(no_less_than: xlo)
+                x = x.min(no_more_than: xhi)
+                v = 0
+                off = (rowoff ~mod+ (x as base.u64)) ~mod* 2
+                if off <= src.length() {
+                    s = src[off ..]
+                    if s.length() >= 2 {
+                        v = (s.peek_u16le() as base.u32) & mask
+                    }
+                }
+                wp[rb + jq] = v
+            }
+        }
+    }
+
+    // (5) acc[ 64 i + xq ] starts at (m << 7) - (2 m) tsum, m the centre
+    // wp[ (80 i + 486) + xq ].
+    i = 0
+    while i < 4 {
+        ir = i
+        i += 1
+        ro = ir * 64
+        cbr = (ir * 80) + 486
+        xc = 0
+        while (xc < nc) and (xc < 64) {
+            xq = xc
+            xc += 1
+            m = wp[cbr + xq]
+            acc[ro + xq] = (m ~mod<< 7) ~mod- ((m ~mod* 2) ~mod* tsum)
+        }
+    }
+    // (5) Then each tap adds (a + b) w over the run, a stride-1 column loop
+    // per (tap, row): a = wp[ ce - d ] at am + xq, b = wp[ ce + d ] at ap + xq.
+    j = 0
+    while j < 16 {
+        tq = j
+        j += 1
+        dl = LRR_NS_D[tq].min(no_more_than: 320)
+        w = wt[tq]
+        i = 0
+        while i < 4 {
+            ir = i
+            i += 1
+            ro = ir * 64
+            am = (486 - dl) + (ir * 80)
+            ap = (486 + dl) + (ir * 80)
+            xc = 0
+            while (xc < nc) and (xc < 64) {
+                xq = xc
+                xc += 1
+                acc[ro + xq] ~mod+= (wp[am + xq] ~mod+ wp[ap + xq]) ~mod* w
+            }
+        }
+    }
+
+    // (6) The writes, block by block, row by row, in apply!'s order, with
+    // wiener( )'s tail: + 64, >= 2^31 -> 0, else clip1( sum >> 7 ).
+    b = 0
+    while (b < n) and (b < 16) {
+        bq = b
+        b += 1
+        i = 0
+        while i < 4 {
+            ir = i
+            i += 1
+            boff = (this.y ~mod+ ir) as base.u64
+            boff = ((boff ~mod* (stride as base.u64)) ~mod+ ((this.x ~mod+ (bq * 4)) as base.u64)) ~mod* 2
+            if boff <= args.dst.length() {
+                dd = args.dst[boff ..]
+                j = 0
+                while j < 4 {
+                    jw = j
+                    j += 1
+                    v = acc[((ir * 64) + (bq * 4)) + jw] ~mod+ 64
+                    if v >= 0x80000000 {
+                        v = 0
+                    } else {
+                        v = this.clip1(v: v >> 7)
+                    }
+                    if dd.length() >= 2 {
+                        dd[.. 2].poke_u16le!(a: (v & 0xFFFF) as base.u16)
+                        dd = dd[2 ..]
+                    }
+                }
+            }
+        }
+    }
+    this.ready = false
+    this.rk_ok[0] = 0
+    this.rk_ok[1] = 0
+    return true
+}

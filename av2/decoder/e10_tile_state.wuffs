@@ -1,0 +1,589 @@
+// Owner: TP. Tile, partition and mode info parse state (§5.19–5.20, §6.18–
+// 6.19) and the frame-wide mode-info store.
+//
+// ---------------------------------------------------------------------------
+// Frame mode-info store (caller-owned workbuf).
+//
+// All frame-wide per-4x4 arrays of §5.20 (YModes, RefFrames, MiSizes, ...)
+// live in the caller-owned "workbuf" slice that is passed to
+// decoder.decode_tile_group!. Its size is decoder.tile_workbuf_len() (for the
+// current frame size) or tile_state.workbuf_len_for(mi_rows:, mi_cols:)
+// (e.g. for the sequence maximum frame size; a buffer sized for the maximum
+// works for every smaller frame). The layout depends only on MiRows/MiCols:
+//
+//   rows4 = MiRows rounded up to a multiple of 64, cols4 likewise for MiCols
+//   (64 MI = 256 luma samples = the largest superblock, so blocks that
+//   overhang the right/bottom frame edge stay inside the grid).
+//   rows16 = rows4 / 16, cols16 = cols4 / 16 (64x64 luma units).
+//   lr_rows = rows4 / 8 + 1, lr_cols = cols4 / 8 + 1 (32-sample units, the
+//   smallest loop restoration unit of any plane, §5.18 lr_params).
+//
+//   region             offset           size (bytes)
+//   MI records         0                rows4 * cols4 * MI_REC_BYTES
+//   PrevSegmentIds     wb_off_prevseg   rows4 * cols4 (one u8 per MI)
+//   cdef_idx           wb_off_cdef      rows16 * cols16 (u8; 0xFF == -1)
+//   CcsoBlks           wb_off_ccso      3 * rows16 * cols16 (u8 per plane)
+//   GdfBlks            wb_off_gdf       rows16 * cols16 (u8)
+//   LR units           wb_off_lr        3 * lr_rows * lr_cols * LR_REC_BYTES
+//
+// MI record of luma position (row, col), 0 <= row < rows4, 0 <= col < cols4,
+// is at byte (row * cols4 + col) * MI_REC_BYTES; fields are the MI_OFF_*
+// constants below (u16 fields are little-endian). Chroma-side arrays of the
+// spec (MiSizes[1], UVCfls, ChromaSegmentIds, ...) are indexed by luma MI
+// position in the spec and use the same record.
+// cdef_idx[r][c] (r, c multiples of 16) is at wb_off_cdef + (r/16)*cols16 +
+// c/16. CcsoBlks[p][i][j] (i = MiRow >> shiftRow, shift >= 4) is at
+// wb_off_ccso + (p*rows16 + i)*cols16 + j. GdfBlks[i][j] (in GdfBlkSize units,
+// >= 64 luma) is at wb_off_gdf + i*cols16 + j. LR unit (p, unitRow, unitCol):
+// wb_off_lr + ((p*lr_rows + unitRow)*lr_cols + unitCol)*LR_REC_BYTES, holding
+// LrType at byte 0 and LrWienerNs[p][unitRow][unitCol][j] (j = 0..17) as a
+// little-endian two's complement i16 at bytes 4 + 2*j (exact values, also for
+// non-conforming streams).
+// PrevSegmentIds must be filled by the frame decoder before the first tile
+// group of a frame (load_previous_segment_ids, §7.20); TP only reads it.
+// ---------------------------------------------------------------------------
+
+pri const MI_REC_BYTES : base.u64 = 64
+pri const LR_REC_BYTES : base.u64 = 40
+
+// MI record fields (byte offsets).
+pri const MI_OFF_Y_MODE : base.u64 = 0            // YModes
+pri const MI_OFF_UV_MODE : base.u64 = 1           // UVMode at chroma position
+pri const MI_OFF_ANGLE_DELTA_Y : base.u64 = 2     // AngleDeltaYs + MAX_ANGLE_DELTA
+pri const MI_OFF_ANGLE_DELTA_UV : base.u64 = 3    // AngleDeltaUV + MAX_ANGLE_DELTA (chroma pos)
+pri const MI_OFF_INTRA_JOINT_MODE : base.u64 = 4  // IntraJointModes
+pri const MI_OFF_REF_FRAME_0 : base.u64 = 5       // RefFrames[..][0] (NONE_REF for -1)
+pri const MI_OFF_REF_FRAME_1 : base.u64 = 6       // RefFrames[..][1]
+pri const MI_OFF_MI_SIZE : base.u64 = 7           // MiSizes[0]
+pri const MI_OFF_MI_SIZE_CHROMA : base.u64 = 8    // MiSizes[1] (chroma pos)
+pri const MI_OFF_FLAGS0 : base.u64 = 9            // MI_F0_* bits
+pri const MI_OFF_FLAGS1 : base.u64 = 10           // MI_F1_* bits
+pri const MI_OFF_SEGMENT_ID : base.u64 = 11       // SegmentIds
+pri const MI_OFF_CHROMA_SEGMENT_ID : base.u64 = 12 // ChromaSegmentIds (chroma pos)
+pri const MI_OFF_PALETTE_SIZE : base.u64 = 13     // PaletteSizes
+pri const MI_OFF_CWP_IDX : base.u64 = 14          // CwpIdxs + 16, as in MVS_CWP
+pri const MI_OFF_MV_PRECISION : base.u64 = 15     // MvPrecisions
+pri const MI_OFF_MOTION_MODE : base.u64 = 16      // MotionModes
+pri const MI_OFF_INTERP_FILTER : base.u64 = 17    // InterpFilters
+pri const MI_OFF_COMP_GROUP_IDX : base.u64 = 18   // CompGroupIdxs
+pri const MI_OFF_TILE_COL : base.u64 = 19         // tile column index (MiColStartGrid etc.)
+pri const MI_OFF_TILE_ROW : base.u64 = 20         // tile row index (MiRowStartGrid etc.)
+pri const MI_OFF_LUMA_Q_INDEX : base.u64 = 21     // LumaQIndex (u16)
+pri const MI_OFF_CHROMA_Q_INDEX : base.u64 = 23   // ChromaQIndex (u16, chroma pos)
+pri const MI_OFF_MI_ROW_BASE_0 : base.u64 = 25    // MiRowBase[0] (u16) == SubPuRowBase[0]
+pri const MI_OFF_MI_COL_BASE_0 : base.u64 = 27    // MiColBase[0] (u16) == SubPuColBase[0]
+pri const MI_OFF_MI_ROW_BASE_1 : base.u64 = 29    // MiRowBase[1] (u16, chroma pos)
+pri const MI_OFF_MI_COL_BASE_1 : base.u64 = 31    // MiColBase[1] (u16, chroma pos)
+// Bytes 33..39 are reserved for TC (TxSizes, InterTxSizes, TxTypes and the
+// per-plane loop filter transform sizes); TP never writes them.
+pri const MI_OFF_TC_TX_SIZE : base.u64 = 33
+pri const MI_OFF_TC_INTER_TX_SIZE : base.u64 = 34
+pri const MI_OFF_TC_TX_TYPE : base.u64 = 35
+pri const MI_OFF_TC_LF_TX_SIZE : base.u64 = 36    // 3 bytes, one per plane
+pri const MI_OFF_FSC_MODE : base.u64 = 39         // FscModes
+pri const MI_OFF_PALETTE_COLORS : base.u64 = 40   // PaletteColors[0..7] (u16 each)
+pri const MI_OFF_BRU_MODE : base.u64 = 56         // BruModes (superblock origin only)
+// §7.13.3.15. Two triples [size + 1, row distance, column distance]
+// for luma and chroma. Zero in the first byte selects §5.20.5 defaults.
+pri const MI_OFF_SUBPU_Y : base.u64 = 57
+pri const MI_OFF_SUBPU_C : base.u64 = 60
+pri const MI_OFF_IBC_DONE : base.u64 = 63         // Plane reconstruction complete for intra block copy
+
+// FLAGS0 bits.
+pri const MI_F0_IS_INTER : base.u32 = 0x01        // IsInters
+pri const MI_F0_SKIP_MODE : base.u32 = 0x02       // SkipModes
+pri const MI_F0_SKIP : base.u32 = 0x04            // Skips
+pri const MI_F0_USE_INTRABC : base.u32 = 0x08     // use_intrabc of the block
+pri const MI_F0_UV_SMOOTH : base.u32 = 0x10       // UVSmooth (chroma pos)
+pri const MI_F0_UV_CFL : base.u32 = 0x20          // UVCfls (chroma pos)
+pri const MI_F0_REGION_INTRA : base.u32 = 0x40    // RegionTypes == INTRA_REGION (chroma pos)
+pri const MI_F0_IBC_CODED : base.u32 = 0x80       // IBCCoded
+
+// FLAGS1 bits.
+pri const MI_F1_MORPH_PRED : base.u32 = 0x01      // MorphPreds
+pri const MI_F1_USE_DIP : base.u32 = 0x02         // UseDip
+pri const MI_F1_USES_AMVD : base.u32 = 0x04       // UsesAmvds
+pri const MI_F1_USE_MPP : base.u32 = 0x08         // UseMostProbablePrecisions
+pri const MI_F1_TIP_SIZE16 : base.u32 = 0x10      // TipSizes16x16
+pri const MI_F1_USES_MRL_SHIFT : base.u32 = 5     // UsesMrls (0..2) in bits 5..6
+
+// §5.20.2.1 Wiener_Ns_Taps_Min[ 2 ][ 18 ] (spec.txt line 10162).
+pri const WIENER_NS_TAPS_MIN : roarray[2] roarray[18] base.i32[-24 ..= 0] = [
+    [-24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8],
+    [-24, -24, -14, -14, -16, -16, -16, -16, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8],
+]
+
+// §5.20.2.1 Wiener_Ns_Taps_K[ 2 ][ 18 ] (spec.txt line 10168).
+pri const WIENER_NS_TAPS_K : roarray[2] roarray[18] base.u32[..= 6] = [
+    [6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    [6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4],
+]
+
+// Above context arrays are indexed relative to MiColStart (tile width is at
+// most MAX_TILE_WIDTH = 4096 luma = 1024 MI, plus 64 MI of superblock
+// overhang at the frame edge). Left context arrays are indexed relative to
+// the first MI row of the current superblock row (clear_left_context runs
+// for every superblock row, §5.20.2.1).
+pri const TP_ABOVE_LEN : base.u32 = 1088
+pri const TP_LEFT_LEN : base.u32 = 64
+
+// BlockDecoded[ plane ][ y ][ x ] for y in -1 ..= 64, x in -1 ..= 128 is
+// stored at block_decoded[ plane ][ (y + 1) * 130 + (x + 1) ].
+pri const TP_BD_STRIDE : base.u32 = 130
+
+pri struct tile_state(
+    // ---- Frame parameters (snapshot taken by decoder.tp_load_params!) ----
+    mi_rows : base.u32[..= 16384],
+    mi_cols : base.u32[..= 16384],
+    sb_size : base.u32[..= 18],
+    sb_size4 : base.u32[..= 64],
+    sb_log2 : base.u32[..= 6],
+    frame_is_intra : base.bool,
+    num_planes : base.u32[..= 3],
+    subsampling_x : base.u32[..= 1],
+    subsampling_y : base.u32[..= 1],
+    bit_depth : base.u32[..= 12],
+    enable_sdp : base.bool,
+    enable_extended_sdp : base.bool,
+    enable_ext_partitions : base.bool,
+    enable_uneven_4way_partitions : base.bool,
+    max_pb_aspect_ratio : base.u32[..= 8],
+    allow_intrabc : base.bool,
+    allow_screen_content_tools : base.bool,
+    enable_bawp : base.bool,
+    force_integer_mv : base.bool,
+    segmentation_enabled : base.bool,
+    segmentation_update_map : base.bool,
+    segmentation_temporal_update : base.bool,
+    seg_id_pre_skip : base.bool,
+    has_lossless_segment : base.bool,
+    enable_ext_seg : base.bool,
+    last_active_seg_id : base.u32[..= 15],
+    lossless_array : array[16] base.u8,
+    feature_enabled : array[16] array[3] base.u8,
+    delta_q_present : base.bool,
+    delta_q_res : base.u32[..= 3],
+    base_q_idx : base.u32[..= 351],
+    max_q : base.u32[..= 351],
+    cdef_frame_enable : base.bool,
+    cdef_on_skip_txfm_frame_enable : base.bool,
+    cdef_strengths : base.u32[..= 8],
+    enable_ccso : base.bool,
+    ccso_planes : array[3] base.u8,
+    sb_reuse_ccso : array[3] base.u8,
+    ccso_luma_size_log2 : base.u32[..= 8],
+    gdf_frame_enable : base.bool,
+    gdf_per_block : base.bool,
+    gdf_blk_size : base.u32[..= 256],
+    frame_restoration_type : array[3] base.u32[..= 3],
+    loop_restoration_size : array[3] base.u32[..= 512],
+    frame_filters_on : array[3] base.u8,
+    enable_cfl_intra : base.bool,
+    enable_mhccp : base.bool,
+    enable_dip : base.bool,
+    enable_mrls : base.bool,
+    enable_idtx_intra : base.bool,
+    skip_mode_present : base.bool,
+    use_bru : base.bool,
+    bru_inactive : base.bool,
+    is_bridge : base.bool,
+    bru_ref : base.u32[..= 7],
+    tile_cols : base.u32[..= 64],
+    tile_rows : base.u32[..= 64],
+    tile_cols_log2 : base.u32[..= 6],
+    tile_rows_log2 : base.u32[..= 6],
+    mi_row_starts : array[65] base.u32[..= 16384],
+    mi_col_starts : array[65] base.u32[..= 16384],
+    tile_size_bytes : base.u32[..= 4],
+    context_update_tile_id : base.u32,
+    disable_cdf_update : base.bool,
+    enable_refmvbank : base.bool,
+    enable_tip_refinemv : base.bool,
+    frame_mv_precision : base.u32[..= 7],
+    max_bvp_drl_bits_minus_1 : base.u32[..= 3],
+    params_loaded : base.bool,
+
+    // ---- Workbuf layout (see the header comment) ----
+    wb_rows4 : base.u32[..= 16384],
+    wb_cols4 : base.u32[..= 16384],
+    wb_rows16 : base.u32[..= 1024],
+    wb_cols16 : base.u32[..= 1024],
+    wb_lr_rows : base.u32[..= 2049],
+    wb_lr_cols : base.u32[..= 2049],
+    wb_off_prevseg : base.u64[..= 0x10_0000_0000],
+    wb_off_cdef : base.u64[..= 0x10_0000_0000],
+    wb_off_ccso : base.u64[..= 0x10_0000_0000],
+    wb_off_gdf : base.u64[..= 0x10_0000_0000],
+    wb_off_lr : base.u64[..= 0x10_0000_0000],
+    wb_len : base.u64[..= 0x20_0000_0000],
+
+    // ---- Tile group / tile ----
+    tg_start : base.u32[..= 4095],
+    tg_end : base.u32[..= 4095],
+    num_tiles : base.u32[..= 4096],
+    tile_num : base.u32[..= 4095],
+    tile_row : base.u32[..= 63],
+    tile_col : base.u32[..= 63],
+    bru_tile_actives : array[4096] base.u8,
+    bru_tile_active : base.bool,
+    mi_row_start : base.u32[..= 16384],
+    mi_row_end : base.u32[..= 16384],
+    mi_col_start : base.u32[..= 16384],
+    mi_col_end : base.u32[..= 16384],
+    // First MI row of the current superblock row (left context origin).
+    sb_row_base : base.u32[..= 16384],
+    current_q_index : base.u32[..= 351],
+    read_deltas : base.bool,
+    bru_mode : base.u32[..= 2],
+    bru_tail : base.u32[..= 3145728],
+    // Sticky internal-consistency failure (e.g. an out-of-range CDF row).
+    internal_error : base.bool,
+
+    // ---- Partition-level state (§5.20.3) ----
+    region_type : base.u32[..= 1],
+    tree_type : base.u32[..= 2],
+    plane_start : base.u32[..= 1],
+    plane_end : base.u32[..= 3],
+    avail_u : base.bool,
+    avail_l : base.bool,
+    avail_u_chroma : base.bool,
+    avail_l_chroma : base.bool,
+    chroma_mi_row : base.u32[..= 16448],
+    chroma_mi_col : base.u32[..= 16448],
+    chroma_mi_size : base.u32[..= 29],
+    has_chroma : base.bool,
+    allow_extra_ibc_range : base.bool,
+    top_luma_horz : base.bool,
+    top_luma_vert : base.bool,
+    top_luma_uneven_horz : base.bool,
+    top_luma_uneven_vert : base.bool,
+    chroma_follows_luma : base.bool,
+    cfl_allowed_in_sdp : base.bool,
+    // LumaPartitions / ChromaPartitionKnown are only read for the 64x64
+    // block whose luma tree was just decoded (§5.20.3.1), so one entry each.
+    luma_partition : base.u32[..= 9],
+    chroma_partition_known : base.bool,
+    lp_row : base.u32[..= 16448],
+    lp_col : base.u32[..= 16448],
+    ibc_buffer_valid : array[4] base.u8,
+    ibc_buffer_row : array[4] base.u32,
+    ibc_buffer_col : array[4] base.u32,
+    ibc_buffer_cur_row : base.u32,
+    ibc_buffer_cur_col : base.u32,
+
+    // ---- Block-level state (§5.20.4 – §5.20.8) ----
+    mi_row : base.u32[..= 16448],
+    mi_col : base.u32[..= 16448],
+    mi_size : base.u32[..= 29],
+    n_num : base.u32[..= 2],
+    n_pos : array[2] array[2] base.u32[..= 16448],
+    n_num_buf : base.u32[..= 2],
+    n_pos_buf : array[2] array[2] base.u32[..= 16448],
+    n_ref_frame : array[2] array[2] base.u32[..= 255],
+    n_intra : array[2] base.bool,
+    n_single : array[2] base.bool,
+    skip_flag : base.bool,
+    skip_mode : base.bool,
+    is_inter : base.bool,
+    use_intrabc : base.bool,
+    segment_id : base.u32[..= 15],
+    lossless : base.bool,
+    y_mode : base.u32[..= 12],
+    uv_mode : base.u32[..= 13],
+    angle_delta_y : base.i32[-3 ..= 3],
+    angle_delta_uv : base.i32[-3 ..= 3],
+    intra_joint_mode : base.u32[..= 60],
+    use_dpcm_y : base.bool,
+    dpcm_mode_y : base.u32[..= 1],
+    use_dpcm_uv : base.bool,
+    dpcm_mode_uv : base.u32[..= 1],
+    fsc_mode : base.u32[..= 1],
+    mrl_index : base.u32[..= 3],
+    mrl_sec_index : base.u32[..= 1],
+    use_dip : base.bool,
+    dip_transpose : base.u32[..= 1],
+    dip_mode : base.u32[..= 7],
+    cfl_mhccp : base.bool,
+    cfl_index : base.u32[..= 2],
+    cfl_mh_dir : base.u32[..= 7],
+    // CflAlphaU / CflAlphaV (1 + cfl_alpha_* with sign, or 0).
+    cfl_alpha_u : base.i32[-8 ..= 8],
+    cfl_alpha_v : base.i32[-8 ..= 8],
+    palette_size_y : base.u32[..= 8],
+    palette_colors_y : array[8] base.u32[..= 4095],
+    palette_cache : array[16] base.u32[..= 4095],
+    palette_direction : base.u32[..= 1],
+    ref_frame : array[2] base.u32[..= 255],
+    motion_mode : base.u32[..= 4],
+    mv_precision : base.u32[..= 7],
+    use_most_probable_precision : base.bool,
+    morph_pred : base.bool,
+    use_amvd : base.bool,
+    comp_group_idx : base.u32[..= 1],
+
+    // ---- Loop restoration Wiener NS banks (§5.20.2.1, §5.20.10.6) ----
+    ref_lr_wiener_ns : array[3] array[16] array[4] array[18] base.i32,
+    wiener_ns_ptr : array[3] array[16] base.u32[..= 3],
+    wiener_ns_bank_size : array[3] array[16] base.u32[..= 4],
+
+    // ---- Above / left contexts (§6.19.2.1). The coefficient contexts
+    // (Above/LeftLevelContext, Above/LeftDcContext) are owned by TC
+    // (coeff_state); TP calls this.coeff.clear_*_context!. ----
+    above_mi_sizes : array[2] array[1088] base.u8,
+    above_seg_pred_context : array[1088] base.u8,
+    left_mi_sizes : array[2] array[64] base.u8,
+    left_seg_pred_context : array[64] base.u8,
+
+    // ---- Per superblock ----
+    block_decoded : array[3] array[8580] base.u8,
+
+    // ---- decode_partition recursion stack (§5.20.3.1), TP_PS_DEPTH frames.
+    ps_r : array[24] base.u32[..= 16448],
+    ps_c : array[24] base.u32[..= 16448],
+    ps_bsize : array[24] base.u32[..= 29],
+    ps_parent : array[24] base.u32[..= 29],
+    ps_coff : array[24] base.bool,
+    ps_hasc : array[24] base.bool,
+    ps_esdp : array[24] base.bool,
+    ps_mc : array[24] base.bool,
+    ps_sdp : array[24] base.bool,
+    ps_part : array[24] base.u32[..= 11],
+    ps_stage : array[24] base.u32[..= 5],
+    ps_sp : base.u32[..= 24],
+
+    // ---- Tile group progress ----
+    next_tile_num : base.u32[..= 4096],
+    // Set when the last tile of the frame was decoded: the caller then runs
+    // decode_frame_wrapup (§7.2) and clears SeenFrameHeader.
+    frame_tiles_done : base.bool,
+
+    // ---- Palette tokens (§5.20.8.4): ColorMapY[ r ][ c ] at r * 64 + c ----
+    color_map_y : array[4096] base.u8,
+    color_order : array[8] base.u32[..= 7],
+    color_context_hash : base.u32[..= 8],
+    // scores[ ] of get_palette_color_context (§5.20.8.5).
+    pal_scores : array[8] base.u32[..= 5],
+
+    // ---- get_intra_y_mode_set scratch (§5.20.5.5) ----
+    dir_selected : array[56] base.u8,
+    dir_modes : array[2] base.u32[..= 55],
+
+    // BruModes[ r ][ c ] of the current superblock row, indexed by
+    // (c >> 4) & 1023 (read by update_ibc_buffers when SbSize is 64x64).
+    sb_bru_modes : array[1024] base.u8,
+)
+
+// Grid geometry for given MiRows, MiCols (both >= 1 and <= 16384).
+pri func tile_state.workbuf_len_for(mi_rows: base.u32[..= 16384], mi_cols: base.u32[..= 16384]) base.u64 {
+    var rows4 : base.u64[..= 16384]
+    var cols4 : base.u64[..= 16384]
+    var a : base.u64[..= 0x10_0000_0000]
+    var b : base.u64[..= 0x10_0000_0000]
+    var c : base.u64[..= 0x10_0000_0000]
+    rows4 = (((args.mi_rows as base.u64) + 63) / 64) * 64
+    cols4 = (((args.mi_cols as base.u64) + 63) / 64) * 64
+    a = rows4 * cols4 * 65
+    b = (rows4 / 16) * (cols4 / 16) * 5
+    c = 3 * ((rows4 / 8) + 1) * ((cols4 / 8) + 1) * 40
+    return a + b + c
+}
+
+// Computes the workbuf offsets for this.mi_rows / this.mi_cols.
+pri func tile_state.setup_workbuf!() {
+    var rows4 : base.u64[..= 16384]
+    var cols4 : base.u64[..= 16384]
+    var rows16 : base.u64[..= 1024]
+    var cols16 : base.u64[..= 1024]
+    var lr_rows : base.u64[..= 2049]
+    var lr_cols : base.u64[..= 2049]
+    rows4 = (((this.mi_rows as base.u64) + 63) / 64) * 64
+    cols4 = (((this.mi_cols as base.u64) + 63) / 64) * 64
+    rows16 = rows4 / 16
+    cols16 = cols4 / 16
+    lr_rows = (rows4 / 8) + 1
+    lr_cols = (cols4 / 8) + 1
+    this.wb_rows4 = rows4 as base.u32
+    this.wb_cols4 = cols4 as base.u32
+    this.wb_rows16 = rows16 as base.u32
+    this.wb_cols16 = cols16 as base.u32
+    this.wb_lr_rows = lr_rows as base.u32
+    this.wb_lr_cols = lr_cols as base.u32
+    this.wb_off_prevseg = rows4 * cols4 * 64
+    this.wb_off_cdef = rows4 * cols4 * 65
+    this.wb_off_ccso = (rows4 * cols4 * 65) + (rows16 * cols16)
+    this.wb_off_gdf = (rows4 * cols4 * 65) + (rows16 * cols16 * 4)
+    this.wb_off_lr = (rows4 * cols4 * 65) + (rows16 * cols16 * 5)
+    this.wb_len = this.wb_off_lr + (3 * lr_rows * lr_cols * 40)
+}
+
+// Byte offset of the MI record at luma MI position (row, col). Returns an
+// offset past any valid workbuf for positions outside the grid.
+pri func tile_state.mi_offset(row: base.u32, col: base.u32) base.u64 {
+    if (args.row >= this.wb_rows4) or (args.col >= this.wb_cols4) {
+        return 0xFFFF_FFFF_FFFF_0000
+    }
+    return (((args.row as base.u64) * (this.wb_cols4 as base.u64)) + (args.col as base.u64)) * MI_REC_BYTES
+}
+
+// Reads one byte field (MI_OFF_*) of the MI record at (row, col); 0 when out
+// of range.
+pri func tile_state.mi_get(wb: roslice base.u8, row: base.u32, col: base.u32, field: base.u64[..= 63]) base.u32 {
+    var o : base.u64
+    var rec : roslice base.u8
+    o = this.mi_offset(row: args.row, col: args.col)
+    if o > args.wb.length() {
+        return 0
+    }
+    rec = args.wb[o ..]
+    if rec.length() >= 64 {
+        return rec[args.field] as base.u32
+    }
+    return 0
+}
+
+// Reads a u16 field of the MI record at (row, col); 0 when out of range.
+pri func tile_state.mi_get16(wb: roslice base.u8, row: base.u32, col: base.u32, field: base.u64[..= 62]) base.u32 {
+    var o : base.u64
+    var rec : roslice base.u8
+    o = this.mi_offset(row: args.row, col: args.col)
+    if o > args.wb.length() {
+        return 0
+    }
+    rec = args.wb[o ..]
+    if rec.length() >= 64 {
+        return (rec[args.field] as base.u32) | ((rec[args.field + 1] as base.u32) << 8)
+    }
+    return 0
+}
+
+// Writes one byte field of the MI record at (row, col); ignored when out of
+// range.
+pri func tile_state.mi_put!(wb: slice base.u8, row: base.u32, col: base.u32, field: base.u64[..= 63], value: base.u32) {
+    var o : base.u64
+    var rec : slice base.u8
+    o = this.mi_offset(row: args.row, col: args.col)
+    if o > args.wb.length() {
+        return nothing
+    }
+    rec = args.wb[o ..]
+    if rec.length() >= 64 {
+        rec[args.field] = (args.value & 0xFF) as base.u8
+    }
+}
+
+// PrevSegmentIds[ row ][ col ]; 0 when out of range.
+pri func tile_state.prev_segment_id(wb: roslice base.u8, row: base.u32, col: base.u32) base.u32 {
+    var o : base.u64
+    if (args.row >= this.wb_rows4) or (args.col >= this.wb_cols4) {
+        return 0
+    }
+    o = this.wb_off_prevseg + ((args.row as base.u64) * (this.wb_cols4 as base.u64)) + (args.col as base.u64)
+    if o < args.wb.length() {
+        return (args.wb[o] & 15) as base.u32
+    }
+    return 0
+}
+
+// Byte offset of the u8 cell for a 64x64-unit grid (cdef_idx, CcsoBlks,
+// GdfBlks) given the region base and unit coordinates.
+pri func tile_state.grid16_offset(base_off: base.u64[..= 0x10_0000_0000], i: base.u32, j: base.u32) base.u64 {
+    if (args.i >= this.wb_rows16) or (args.j >= this.wb_cols16) {
+        return 0xFFFF_FFFF_FFFF_0000
+    }
+    return args.base_off + ((args.i as base.u64) * (this.wb_cols16 as base.u64)) + (args.j as base.u64)
+}
+
+pri func tile_state.grid_get(wb: roslice base.u8, off: base.u64) base.u32 {
+    if args.off < args.wb.length() {
+        return args.wb[args.off] as base.u32
+    }
+    return 0
+}
+
+pri func tile_state.grid_put!(wb: slice base.u8, off: base.u64, value: base.u32) {
+    if args.off < args.wb.length() {
+        args.wb[args.off] = (args.value & 0xFF) as base.u8
+    }
+}
+
+// cdef_idx[ r ][ c ] for MI position (r, c): 0xFF means -1.
+pri func tile_state.cdef_idx_offset(r: base.u32, c: base.u32) base.u64 {
+    return this.grid16_offset(base_off: this.wb_off_cdef, i: args.r >> 4, j: args.c >> 4)
+}
+
+// Byte offset of LR unit (plane, unit_row, unit_col).
+pri func tile_state.lr_unit_offset(plane: base.u32, unit_row: base.u32, unit_col: base.u32) base.u64 {
+    var n : base.u64
+    if (args.plane >= 3) or (args.unit_row >= this.wb_lr_rows) or (args.unit_col >= this.wb_lr_cols) {
+        return 0xFFFF_FFFF_FFFF_0000
+    }
+    n = ((args.plane as base.u64) * (this.wb_lr_rows as base.u64)) + (args.unit_row as base.u64)
+    n = (n * (this.wb_lr_cols as base.u64)) + (args.unit_col as base.u64)
+    return this.wb_off_lr + (n * LR_REC_BYTES)
+}
+
+// §5.20.9.1 is_inside( candidateR, candidateC ) for non-negative
+// coordinates (callers handle the "-1" cases by checking for 0 first).
+pri func tile_state.is_inside(r: base.u32, c: base.u32) base.bool {
+    return (args.c >= this.mi_col_start) and (args.c < this.mi_col_end) and
+            (args.r >= this.mi_row_start) and (args.r < this.mi_row_end)
+}
+
+// is_inside( r - dr, c - dc ) with dr, dc in {0, 1}.
+pri func tile_state.is_inside_minus(r: base.u32, c: base.u32, dr: base.u32[..= 1], dc: base.u32[..= 1]) base.bool {
+    if (args.r < args.dr) or (args.c < args.dc) {
+        return false
+    }
+    return this.is_inside(r: args.r - args.dr, c: args.c - args.dc)
+}
+
+// Above-context index for luma/chroma MI column x (already shifted for the
+// plane): x - (MiColStart >> subX). Returns TP_ABOVE_LEN when out of range.
+pri func tile_state.above_index(x: base.u32, plane: base.u32) base.u32[..= 1088] {
+    var origin : base.u32
+    var d : base.u32
+    origin = this.mi_col_start
+    if args.plane > 0 {
+        origin = origin >> this.subsampling_x
+    }
+    if args.x < origin {
+        return 1088
+    }
+    d = args.x - origin
+    if d >= 1088 {
+        return 1088
+    }
+    return d
+}
+
+// Left-context index for MI row y (already shifted for the plane):
+// y - (sb_row_base >> subY). Returns TP_LEFT_LEN when out of range.
+pri func tile_state.left_index(y: base.u32, plane: base.u32) base.u32[..= 64] {
+    var origin : base.u32
+    var d : base.u32
+    origin = this.sb_row_base
+    if args.plane > 0 {
+        origin = origin >> this.subsampling_y
+    }
+    if args.y < origin {
+        return 64
+    }
+    d = args.y - origin
+    if d >= 64 {
+        return 64
+    }
+    return d
+}
+
+// BlockDecoded[ plane ][ y ][ x ] (x, y >= -1 given as x + 1, y + 1).
+pri func tile_state.block_decoded_at(plane: base.u32, y1: base.u32, x1: base.u32) base.bool {
+    var i : base.u32
+    if (args.plane >= 3) or (args.y1 >= 66) or (args.x1 >= TP_BD_STRIDE) {
+        return false
+    }
+    i = (args.y1 * TP_BD_STRIDE) + args.x1
+    if i >= 8580 {
+        return false
+    }
+    return this.block_decoded[args.plane][i] <> 0
+}

@@ -1,0 +1,247 @@
+// AV2 §5.20.7.1–4, §8.3.2. Tile-level inter-frame syntax. The
+// block-local motion syntax, prediction and transform stages have
+// separate state and use checked slices of the frame workspace.
+
+// §5.20.7.4. Use only visible MIs. Padded storage is not a segmentation
+// map and a default zero there must not influence the minimum.
+pri func tile_state.inter_segment_prediction(workbuf: roslice base.u8) base.u32[..= 15] {
+    var x : base.u32
+    var y : base.u32
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var best : base.u32[..= 15]
+    var v : base.u32
+    width = NUM_4X4_BLOCKS_WIDE[this.mi_size]
+    height = NUM_4X4_BLOCKS_HIGH[this.mi_size]
+    best = 15
+    y = 0
+    while (y < 64) and (y < height) {
+        if (this.mi_row + y) >= this.mi_rows {
+            break
+        }
+        x = 0
+        while (x < 64) and (x < width),
+                inv y < 64,
+        {
+            if (this.mi_col + x) >= this.mi_cols {
+                break
+            }
+            v = this.prev_segment_id(wb: args.workbuf, row: this.mi_row + y, col: this.mi_col + x)
+            if v < best {
+                if v == 0 {
+                    return 0
+                }
+                best = v.min(no_more_than: 15)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return best
+}
+
+// §5.20.7.2. Skip disables temporal prediction, but still updates both
+// context edges on the post-skip visit. The pre-skip visit may consume
+// no symbol at all, including for a temporally predicted map.
+pri func decoder.tp_inter_segment_id!(src: roslice base.u8, workbuf: roslice base.u8,
+        pre_skip: base.bool) base.status {
+    var status : base.status
+    var left : base.u32[..= 64]
+    var above : base.u32[..= 1088]
+    var ctx : base.u32[..= 2]
+    var n : base.u32
+    var v : base.u32
+    var use_pred : base.u8[..= 1]
+    var skip : base.bool
+    this.tile.segment_id = 0
+    if this.tile.tree_type == CHROMA_PART {
+        v = this.tile.mi_get(wb: args.workbuf, row: this.tile.mi_row, col: this.tile.mi_col, field: MI_OFF_SEGMENT_ID)
+        this.tile.segment_id = v.min(no_more_than: 15)
+        return ok
+    }
+    if not this.tile.segmentation_enabled {
+        return ok
+    }
+    if not this.tile.segmentation_update_map {
+        this.tile.segment_id = this.tile.inter_segment_prediction(workbuf: args.workbuf)
+        return ok
+    }
+    if args.pre_skip and (not this.tile.seg_id_pre_skip) {
+        return ok
+    }
+    skip = (not args.pre_skip) and this.tile.skip_flag
+    use_pred = 0
+    if skip or this.tile.segmentation_temporal_update {
+        left = this.tile.left_index(y: this.tile.mi_row, plane: 0)
+        above = this.tile.above_index(x: this.tile.mi_col, plane: 0)
+        if (left >= 64) or (above >= 1088) {
+            return "#bad AV2 bitstream"
+        }
+        if not skip {
+            ctx = ((this.tile.left_seg_pred_context[left] as base.u32) & 1) +
+                    ((this.tile.above_seg_pred_context[above] as base.u32) & 1)
+            v = this.tp_s!(src: args.src, row: CDF_SEGMENT_ID_PREDICTED + ctx, n: CDF_SEGMENT_ID_PREDICTED_N)
+            use_pred = (v & 1) as base.u8
+        }
+        n = 0
+        while n < 64 {
+            if n >= NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] {
+                break
+            }
+            if (above + n) >= 1088 {
+                return "#bad AV2 bitstream"
+            }
+            this.tile.above_seg_pred_context[above + n] = use_pred
+            n += 1
+        }
+        n = 0
+        while n < 64 {
+            if n >= NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] {
+                break
+            }
+            if (left + n) >= 64 {
+                return "#bad AV2 bitstream"
+            }
+            this.tile.left_seg_pred_context[left + n] = use_pred
+            n += 1
+        }
+    }
+    if use_pred <> 0 {
+        this.tile.segment_id = this.tile.inter_segment_prediction(workbuf: args.workbuf)
+        return ok
+    }
+    status = this.tp_read_segment_id!(src: args.src, workbuf: args.workbuf)
+    return status
+}
+
+// §8.3.2 is_inter reads the buffered neighbors (including the row
+// above the superblock), not the shorter same-superblock list.
+pri func tile_state.is_inter_context() base.u32[..= 3] {
+    if this.n_num_buf == 2 {
+        if this.n_intra[0] and this.n_intra[1] {
+            return 3
+        }
+        if this.n_intra[0] or this.n_intra[1] {
+            return 1
+        }
+    } else if (this.n_num_buf == 1) and this.n_intra[0] {
+        return 2
+    }
+    return 0
+}
+
+pri func decoder.tp_read_is_inter!(src: roslice base.u8, workbuf: roslice base.u8) {
+    var ctx : base.u32[..= 3]
+    var v : base.u32
+    if this.tile.region_type == INTRA_REGION {
+        this.tile.is_inter = false
+    } else if this.tile.skip_mode or this.tile.seg_feature_active(feature: SEG_LVL_GLOBALMV) or
+            ((this.tile.tree_type == SHARED_PART) and (this.tile.mi_size <> this.tile.chroma_mi_size)) {
+        this.tile.is_inter = true
+    } else {
+        ctx = this.tile.is_inter_context()
+        v = this.tp_s!(src: args.src, row: CDF_IS_INTER + ctx, n: CDF_IS_INTER_N)
+        this.tile.is_inter = v <> 0
+    }
+    this.tile.use_intrabc = false
+    if (not this.tile.is_inter) and this.tile.allow_intrabc and (this.tile.region_type == MIXED_REGION) and
+            (NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] <= 16) and
+            (NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] <= 16) and (this.tile.mi_size <> BLOCK_64X64) {
+        ctx = this.tp_count_npos(workbuf: args.workbuf, kind: TP_NCOUNT_INTRABC)
+        v = this.tp_s!(src: args.src, row: CDF_INTRABC + ctx, n: CDF_INTRABC_N)
+        this.tile.use_intrabc = v <> 0
+        this.tile.is_inter = this.tile.use_intrabc
+    }
+}
+
+pri func decoder.tp_inter_frame_mode_info!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    var first : base.u64
+    var limit : base.u64
+    var wb : roslice base.u8
+    var forced : base.bool
+    var allowed : base.bool
+    first = this.drv.off_mv
+    limit = first ~sat+ this.drv.len_mv
+    if (first > limit) or (limit > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    wb = args.workbuf[first .. limit]
+    this.tile.use_intrabc = false
+    this.tile.skip_flag = false
+    status = this.tp_inter_segment_id!(src: args.src, workbuf: args.workbuf, pre_skip: true)
+    if not status.is_ok() {
+        return status
+    }
+    forced = this.tile.seg_feature_active(feature: SEG_LVL_SKIP) or this.tile.seg_feature_active(feature: SEG_LVL_GLOBALMV)
+    allowed = (not forced) and this.tile.skip_mode_present and this.mv.syn_is_comp_ref_allowed() and
+            (this.tile.region_type <> INTRA_REGION)
+    status = this.mv_read_skip_mode!(src: args.src, wb: wb, allowed: allowed)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile.skip_mode = this.mv.skip_mode
+    this.tp_read_is_inter!(src: args.src, workbuf: args.workbuf)
+    if this.tile.is_inter {
+        this.tp_read_skip!(src: args.src, workbuf: args.workbuf)
+    }
+    if not this.tile.seg_id_pre_skip {
+        status = this.tp_inter_segment_id!(src: args.src, workbuf: args.workbuf, pre_skip: false)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.tile.lossless = this.tile.lossless_array[this.tile.segment_id] <> 0
+    if this.tile.tree_type <> CHROMA_PART {
+        status = this.tp_read_block_filters!(src: args.src, workbuf: args.workbuf)
+        if not status.is_ok() {
+            return status
+        }
+        this.tp_read_delta_qindex!(src: args.src)
+    }
+    this.tile.read_deltas = false
+    if this.tile.use_intrabc {
+        status = this.tp_intrabc_mode_info!(src: args.src, workbuf: args.workbuf)
+        return status
+    }
+    if not this.tile.is_inter {
+        status = this.tp_intra_block_mode_info!(src: args.src, workbuf: args.workbuf)
+        return status
+    }
+    // §5.20.7.6. Inter YMode lives in mv_state. The intra fields are
+    // reset to valid null modes before the shared transform stage.
+    this.tile.mrl_index = 0
+    this.tile.use_dip = false
+    this.tile.fsc_mode = 0
+    this.tile.use_dpcm_y = false
+    this.tile.use_dpcm_uv = false
+    this.tile.palette_size_y = 0
+    this.tile.y_mode = DC_PRED
+    this.tile.uv_mode = DC_PRED
+    this.tile.angle_delta_y = 0
+    this.tile.angle_delta_uv = 0
+    this.tile.intra_joint_mode = DC_PRED
+    forced = this.tile.seg_feature_active(feature: SEG_LVL_SKIP) or this.tile.seg_feature_active(feature: SEG_LVL_GLOBALMV)
+    status = this.mv_inter_block_mode_info!(src: args.src, wb: wb,
+            skip_mode: this.tile.skip_mode, seg_skip_or_globalmv: forced)
+    if not status.is_ok() {
+        return status
+    }
+    // §6.19.7.5. Only signaled inter blocks have this restriction.
+    // Inferred support and inactive blocks use the updated reference.
+    if this.tile.use_bru and (not this.mv.bru_refs_valid()) {
+        return "#bad AV2 bitstream"
+    }
+    this.tile.ref_frame[0] = this.mv.ref_frame[0]
+    this.tile.ref_frame[1] = this.mv.ref_frame[1]
+    this.tile.motion_mode = this.mv.motion_mode
+    this.tile.mv_precision = this.mv.mv_precision
+    this.tile.use_most_probable_precision = this.mv.use_most_probable_precision
+    this.tile.comp_group_idx = this.mv.comp_group_idx
+    this.tile.use_amvd = this.mv.use_amvd
+    this.tile.morph_pred = false
+    if this.mv.internal_error or this.tile.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

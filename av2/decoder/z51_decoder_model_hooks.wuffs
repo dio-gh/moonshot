@@ -1,0 +1,839 @@
+// F1 (lane 1 hooks H1-H6): opt-in callers of the Annex E verifier z50
+// from the Annex B stream driver (z31 / z40). Decoding never depends on
+// it: every hook is behind decoder.dm_enabled, no hook returns a status
+// into the decode path, and a call-order or limit error of the model is
+// latched into dm_state, which stops the model. Model verdicts (codes of
+// z50) are recorded, never returned.
+
+// Values of decoder.dm_state.
+pri const DM_STATE_OFF : base.u32 = 0
+// Enabled; configured lazily at the first decoded frame (the SH and CI
+// that carry the parameters arrive in the stream itself).
+pri const DM_STATE_WAITING : base.u32 = 1
+pri const DM_STATE_RUNNING : base.u32 = 2
+// E.4.4 / E.7.1: parameters absent, seq_level_idx 22 ..= 31, profile 31,
+// undefined HighMbps or missing substream limits: no verdict possible.
+pri const DM_STATE_NOT_APPLICABLE : base.u32 = 3
+// The model returned "#bad AV2 call sequence" (stopped).
+pri const DM_STATE_CALL_ERROR : base.u32 = 4
+// The model returned "#AV2 limit exceeded" (stopped).
+pri const DM_STATE_LIMIT : base.u32 = 5
+
+// Opt-in entry. Call before the first decode_step!. ops_id 16 applies the
+// model to the whole extended layer (E.2, SH parameters and br_time);
+// ops_id < 16 to operating point op_index of the global (ops_global) or
+// local set ops_id (ops_decoder_model_info( ) and br_time_op).
+pri func decoder.enable_decoder_model!(ops_global: base.bool, ops_id: base.u32, op_index: base.u32) base.status {
+    var i : base.u32
+
+    if this.drv.used or (args.ops_id > 16) or (args.op_index > 6) {
+        return "#bad AV2 call sequence"
+    }
+    this.dm_state = DM_STATE_WAITING
+    this.dm_ops_global = args.ops_global
+    this.dm_ops_id = args.ops_id.min(no_more_than: 16)
+    this.dm_op_index = args.op_index.min(no_more_than: 6)
+    this.dm_last_end = 0
+    this.dm_obu_bytes = 0
+    this.dm_pending_bytes = 0
+    this.dm_tu = 0
+    this.dm_tp_seen = this.obu.md.temporal_point_count
+    this.dm_fpt = 0
+    this.dm_fpt_present = false
+    this.dm_brt = 0
+    this.dm_brt_present = false
+    this.dm_cur_kind = 0
+    this.dm_cur_tu = 0
+    this.dm_cur_fpt = 0
+    this.dm_cur_fpt_present = false
+    while i < 16 {
+        this.dm_slot_tu[i] = 0
+        this.dm_slot_fpt[i] = 0
+        this.dm_slot_fpt_present[i] = false
+        i += 1
+    }
+    this.dm_have_out = false
+    this.dm_last_tu = 0
+    this.dm_cfg_dbd = 0
+    this.dm_cfg_ebd = 0
+    this.dm_cfg_misc = 0
+    i = 0
+    while i < 26 {
+        this.dm_cfg_inputs[i] = 0
+        i += 1
+    }
+    // R3 O3 / O6: dm_res is used only after its own configure! and
+    // set_level! succeeded (dm_res_ok).
+    this.dm_res_ok = false
+    this.dm_ci_dt = 0
+    this.dm_ci_ts = 0
+    this.dm_ci_epi = 0
+    this.dm_ci_tpp = 0
+    this.dm_defined = false
+    this.dm_enabled = true
+    return ok
+}
+
+// ---- getters (diagnostics) ----
+
+// DM_STATE_* above.
+pri func decoder.decoder_model_state() base.u32 {
+    if not this.dm_enabled {
+        return DM_STATE_OFF
+    }
+    return this.dm_state
+}
+
+// 0 or the z50 DM_* code of the first recorded non-conformance.
+// F3 F1-m1: dm is meaningful only after a configure! attempt, never in
+// the OFF or WAITING states.
+pri func decoder.decoder_model_violation() base.u32 {
+    if (not this.dm_enabled) or (not this.dm_defined) {
+        return 0
+    }
+    return this.dm.violation()
+}
+
+pri func decoder.decoder_model_violation_frame() base.u64 {
+    if (not this.dm_enabled) or (not this.dm_defined) {
+        return 0
+    }
+    return this.dm.violation_frame()
+}
+
+pri func decoder.decoder_model_violation_count() base.u64 {
+    if (not this.dm_enabled) or (not this.dm_defined) {
+        return 0
+    }
+    return this.dm.violation_count()
+}
+
+// ---- hooks (callers check dm_enabled) ----
+
+// Latches a non-ok model status. Never propagated.
+pri func decoder.dm_latch!(status: base.status) {
+    if args.status.is_ok() {
+        return nothing
+    }
+    if args.status == "#AV2 limit exceeded" {
+        this.dm_state = DM_STATE_LIMIT
+    } else {
+        this.dm_state = DM_STATE_CALL_ERROR
+    }
+}
+
+// H3 part 1, right after next_obu!: the bytes of this OBU including its
+// Annex B obu_length field (cursor of the previous OBU to payload_end).
+pri func decoder.dm_frame_obu!() {
+    this.dm_obu_bytes = this.obu.payload_end ~sat- this.dm_last_end
+    this.dm_last_end = this.obu.payload_end
+}
+
+// H3 part 2, after routing and random-access discards: counts OBUs of the
+// model's XLayer / operating point (E.3 l.34973-34981; dropped and
+// normatively discarded OBUs never reach this) and captures the
+// BufferRemovalTime and frame_presentation_time inputs.
+pri func decoder.dm_count_obu!() {
+    var id : base.u32[..= 15]
+    var op : base.u32[..= 6]
+    var t : base.u32
+
+    if (this.dm_state == DM_STATE_OFF) or (this.dm_state > DM_STATE_NOT_APPLICABLE) {
+        return nothing
+    }
+    // R3 X1 (contract: b55 route_layer! sets layers.dm_skip only for a
+    // configuration OBU of a wholly excluded but re-entering XLayer that
+    // is stored only, FL.1). The OP of an OP-scope model excludes that
+    // XLayer, so the OBU is not in the model's sub-bitstream (E.3
+    // l.34973-34981). Its bytes are dropped here; dm_last_end already
+    // moved past it in dm_frame_obu!, so the next OBU is not inflated.
+    // The type test keeps a dm_skip left over from an earlier OBU (route
+    // layer not called for reserved / padding OBUs) from applying.
+    t = this.obu.obu_type
+    if this.obu.layers.dm_skip and (this.dm_ops_id < 16) and
+            ((t == OBU_SEQUENCE_HEADER) or (t == OBU_LAYER_CONFIGURATION_RECORD) or
+            (t == OBU_ATLAS_SEGMENT) or (t == OBU_OPERATING_POINT_SET) or
+            (t == OBU_MULTI_FRAME_HEADER) or (t == OBU_FILM_GRAIN)) {
+        this.dm_obu_bytes = 0
+        return nothing
+    }
+    this.dm_pending_bytes ~sat+= this.dm_obu_bytes
+    this.dm_obu_bytes = 0
+    if (this.obu.obu_type == OBU_BUFFER_REMOVAL_TIMING) and (this.obu.hl_kind == HL_KIND_HANDLED) {
+        if this.dm_ops_id < 16 {
+            id = this.dm_ops_id & 15
+            op = this.dm_op_index
+            if this.obu.fg.br_ops_dependent_flag and (this.obu.fg.br_ops_id == id) and
+                    (this.obu.fg.br_decoder_model_present_op_flag[id][op] <> 0) {
+                this.dm_brt = this.obu.fg.br_time_op[id][op]
+                this.dm_brt_present = true
+            }
+        } else if not this.obu.fg.br_ops_dependent_flag {
+            this.dm_brt = this.obu.fg.br_time
+            this.dm_brt_present = true
+        }
+    }
+    if this.obu.md.temporal_point_count <> this.dm_tp_seen {
+        this.dm_tp_seen = this.obu.md.temporal_point_count
+        this.dm_fpt = this.obu.md.frame_presentation_time
+        this.dm_fpt_present = true
+    }
+}
+
+// At begin_temporal_unit!: a new TU (same_tu of E.5.7 / E.7.6) and no
+// frame_presentation_time yet in it.
+pri func decoder.dm_new_tu!() {
+    this.dm_tu ~mod+= 1
+    this.dm_fpt_present = false
+}
+
+// E.2 / E.4 / E.5.7 parameters from the active SH, CI timing_info( ) of
+// the frame's embedded layer, the stored OPS model info (H1) and the
+// Annex A.4 tables (b70). Leaves dm_state RUNNING, NOT_APPLICABLE or an
+// error state.
+pri func decoder.dm_configure!() {
+    var status : base.status
+    var m : base.u32[..= 7]
+    var g : base.u32[..= 1]
+    var id : base.u32[..= 15]
+    var op : base.u32[..= 6]
+    var x : base.u32[..= 31]
+    var mode : base.u32
+    var params : base.bool
+    var dbd : base.u32
+    var ebd : base.u32
+    var low : base.bool
+    var idd : base.u32
+    var lvl : base.u32[..= 31]
+    var tier : base.u32[..= 1]
+    var prof : base.u32[..= 31]
+    var bit_rate : base.u64
+    var headers : base.u64
+    var mlev : base.u32[..= 31]
+    var big : base.u32
+    var den : base.u64
+    var br : base.u64
+    var dr : base.u64
+    var display_rate : base.u64
+    var luma : base.u64
+    var e : base.u32[..= 8]
+    var p : base.u32
+
+    // R3 O3: no resource reference run unless re-established below.
+    this.dm_defined = false
+    this.dm_res_ok = false
+    // F3 F1-M2 (E.2 l.34897-34901, E.3 l.34975-34981): the model must count
+    // exactly the decoded sub-bitstream, so the requested scope has to be
+    // the decoder's own selection; otherwise no verdict.
+    if this.dm_ops_id >= 16 {
+        if this.obu.layers.selected {
+            this.dm_state = DM_STATE_NOT_APPLICABLE
+            return nothing
+        }
+    } else if this.dm_ops_global {
+        if (this.obu.layers.global_set <> this.dm_ops_id) or
+                (this.obu.layers.global_index <> this.dm_op_index) or (this.obu.layers.local_set < 16) {
+            this.dm_state = DM_STATE_NOT_APPLICABLE
+            return nothing
+        }
+    } else if (this.obu.layers.local_set <> this.dm_ops_id) or
+            (this.obu.layers.local_index <> this.dm_op_index) or (this.obu.layers.global_set < 16) {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    // R3 O6: the CI that applies to the frame's embedded layer (Â§6.14 /
+    // Â§7.3.8.11 inheritance, b60 ci_effective_mlayer), never a stale
+    // per-layer entry. No established CI: no timing_info( ), no verdict
+    // (E.4.4 l.35073-35081).
+    m = this.fh.obu_mlayer_id
+    e = this.ci_effective_mlayer(m: m)
+    if e >= 8 {
+        this.dm_ci_dt = 0
+        this.dm_ci_ts = 0
+        this.dm_ci_epi = 0
+        this.dm_ci_tpp = 0
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    m = e & 7
+    this.dm_ci_dt = this.obu.ci.num_units_in_display_tick[m]
+    this.dm_ci_ts = this.obu.ci.time_scale[m]
+    this.dm_ci_epi = this.obu.ci.equal_picture_interval[m]
+    this.dm_ci_tpp = this.obu.ci.num_ticks_per_picture_minus_1[m]
+    // Â§6.4.12 l.18837-18856: within a CVS these values, when present, are
+    // the same across all embedded layers. Differing values leave DispCT
+    // undefined for the model: not applicable, never a pass.
+    if (this.obu.ci.ci_timing_info_present_flag[m] <> 0) and (not this.dm_ci_consistent()) {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    params = this.seq.seq_decoder_model_info_present_flag
+    dbd = this.seq.decoder_buffer_delay
+    ebd = this.seq.encoder_buffer_delay
+    low = this.seq.low_delay_mode_flag
+    idd = this.seq.seq_initial_display_delay_minus_1 + 1
+    if this.dm_ops_id < 16 {
+        id = this.dm_ops_id & 15
+        op = this.dm_op_index
+        x = this.obu.target_xlayer_id
+        if this.dm_ops_global {
+            g = 1
+            x = GLOBAL_XLAYER_ID
+        }
+        // A reset or failed set (ops_cnt 0) has no parameters (E.1).
+        params = false
+        if op < (this.obu.ops.ops_cnt[x][id] as base.u32) {
+            params = this.obu.ops.ops_dm_present[g][id][op] <> 0
+            dbd = this.obu.ops.ops_decoder_buffer_delay[g][id][op]
+            ebd = this.obu.ops.ops_encoder_buffer_delay[g][id][op]
+            low = this.obu.ops.ops_low_delay[g][id][op] <> 0
+            if this.obu.ops.ops_idd_present[g][id][op] <> 0 {
+                idd = (this.obu.ops.ops_idd_minus_1[g][id][op] as base.u32) + 1
+            }
+        }
+    }
+    mode = this.dm.select_mode(timing_info: this.obu.ci.ci_timing_info_present_flag[m] <> 0,
+            equal_picture_interval: this.obu.ci.equal_picture_interval[m] <> 0,
+            decoder_model_info: this.seq.decoder_model_info_present_flag,
+            model_params: params)
+    lvl = this.seq.seq_level_idx
+    tier = this.seq.seq_tier
+    prof = this.seq.seq_profile_idc
+    // R3 (PTL): an OP-scope model uses the level of the selected operating
+    // point (E.4.1 l.35009-35010, E.5.6 l.35192-35194; Â§F.3.1 step 5
+    // l.35743-35756). The scope test above makes the decoder's selection
+    // this exact OP, so b55 op_parameters is its ops_seq_profile_tier_
+    // level_info( ) word for the target XLayer (Â§5.11.2 l.4843-4855:
+    // profile bits 15..11, level 10..6, tier 5; bit 0 marks present). No
+    // OPS PTL (0) or an unresolved point: the SH values stay (l.35757-35761).
+    if (this.dm_ops_id < 16) and (not this.obu.layers.op_pending) and (this.obu.layers.op_parameters <> 0) {
+        p = this.obu.layers.op_parameters
+        prof = (p >> 11) & 31
+        lvl = (p >> 6) & 31
+        tier = (p >> 5) & 1
+    }
+    // E.4.1 forbids resource defaults for an OP with only sequence
+    // parameters. E.2 supplies no OP delays to run E.4.2 in that case.
+    if (mode == 0) or ((mode == 1) and this.seq.seq_decoder_model_info_present_flag) {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    // E.7.1 l.35463-35464 names seq_level_idx 31 itself, so it stays not
+    // applicable even when an OPS level replaced lvl above.
+    if this.seq.seq_level_idx == 31 {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    if lvl >= 22 {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    if prof >= 5 {
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    // MaxMbps * 1e6 * BitrateProfileFactor (l.34525, l.34957, l.34473) and
+    // MaxNumFrameHeadersPerSec = MaxHeaderRate * (1 + (seq_tier << 1))
+    // (l.34469). The *_X10 and *_X1000 scalings give 100 * x10 * x1000.
+    bit_rate = (LEVEL_MAIN_MBPS_X10[lvl] as base.u64) * 100 * (BITRATE_PROFILE_FACTOR_X1000[prof] as base.u64)
+    headers = LEVEL_MAX_HEADER_RATE[lvl] as base.u64
+    if tier <> 0 {
+        bit_rate = (LEVEL_HIGH_MBPS_X10[lvl] as base.u64) * 100 * (BITRATE_PROFILE_FACTOR_X1000[prof] as base.u64)
+        headers = (LEVEL_MAX_HEADER_RATE[lvl] as base.u64) * 3
+    }
+    dr = LEVEL_MAX_DECODE_RATE[lvl]
+    display_rate = LEVEL_MAX_DISPLAY_RATE[lvl]
+    if this.obu.multi_stream_decoder_mode {
+        // A.4 substream caps apply independently for this XLayer. den
+        // is twice ScaleFactorX. '/' truncates before Mbps is converted
+        // to bits/s and multiplied by the per-profile bitrate factor.
+        mlev = this.obu.multistream_level_idx
+        if (mlev < 4) or (mlev >= 22) {
+            this.dm_state = DM_STATE_NOT_APPLICABLE
+            return nothing
+        }
+        den = 8
+        if not this.obu.multistream_even_allocation_flag {
+            big = this.obu.multistream_large_picture_idc
+            if big >= (this.obu.num_streams_minus_2 + 2) {
+                this.dm_state = DM_STATE_NOT_APPLICABLE
+                return nothing
+            }
+            den = 18
+            if (this.obu.sub_xlayer_id[big & 3] as base.u32) == this.obu.target_xlayer_id {
+                den = 3
+            }
+        }
+        br = LEVEL_MAIN_MBPS_X10[mlev] as base.u64
+        if this.obu.multistream_tier <> 0 {
+            br = LEVEL_HIGH_MBPS_X10[mlev] as base.u64
+        }
+        if den == 0 {
+            return nothing
+        }
+        br = ((br / den) / 5) ~mod* 1000
+        bit_rate = bit_rate.min(no_more_than: br ~mod* (BITRATE_PROFILE_FACTOR_X1000[prof] as base.u64))
+        dr = dr.min(no_more_than: (LEVEL_MAX_DECODE_RATE[mlev] ~mod* 2) / den)
+        display_rate = display_rate.min(no_more_than: (LEVEL_MAX_DISPLAY_RATE[mlev] ~mod* 2) / den)
+        headers = (MSDO_MAX_HEADER_RATE_X as base.u64) * (1 + ((tier as base.u64) << 1))
+    }
+    if bit_rate == 0 {
+        // HighMbps not defined below level 4.0 (b70).
+        this.dm_state = DM_STATE_NOT_APPLICABLE
+        return nothing
+    }
+    if mode == 1 {
+        // E.4.1 defaults.
+        dbd = 70000
+        ebd = 20000
+        low = false
+    }
+    status = this.dm.configure!(resource_mode: mode == 1,
+            time_scale: this.obu.ci.time_scale[m],
+            display_tick: this.obu.ci.num_units_in_display_tick[m],
+            decoding_tick: this.seq.num_units_in_decoding_tick,
+            equal_picture_interval: this.obu.ci.equal_picture_interval[m] <> 0,
+            ticks_per_picture_minus_1: this.obu.ci.num_ticks_per_picture_minus_1[m],
+            decoder_buffer_delay: dbd, encoder_buffer_delay: ebd, low_delay: low,
+            num_ref_frames: this.seq.num_ref_frames, initial_display_delay: idd)
+    if not status.is_ok() {
+        this.dm_latch!(status: status)
+        return nothing
+    }
+    luma = ((this.seq.max_frame_width_minus_1 + 1) as base.u64) *
+            ((this.seq.max_frame_height_minus_1 + 1) as base.u64)
+    // MaxBufferSize = MaxBitrate * 1 second (l.34526, l.34960).
+    status = this.dm.set_level!(bit_rate: bit_rate, buffer_size: bit_rate,
+            max_decode_rate: dr, max_display_rate: display_rate,
+            max_headers_per_sec: headers, max_luma: luma)
+    if not status.is_ok() {
+        this.dm_latch!(status: status)
+        return nothing
+    }
+    // R3 O3 (E.7.1 l.35447-35449): in decoding schedule mode, a second
+    // model in resource availability mode (E.4.1 defaults l.35030-35033,
+    // E.5.5 l.35153-35188) over the same DFGs gives the reference
+    // ScheduledRemovalResource. Its own verdicts are never reported; a
+    // failure only makes the O3 check indeterminate (DM_UNTRACKED).
+    if mode == 2 {
+        status = this.dm_res.configure!(resource_mode: true,
+                time_scale: this.obu.ci.time_scale[m],
+                display_tick: this.obu.ci.num_units_in_display_tick[m],
+                decoding_tick: 0,
+                equal_picture_interval: this.obu.ci.equal_picture_interval[m] <> 0,
+                ticks_per_picture_minus_1: this.obu.ci.num_ticks_per_picture_minus_1[m],
+                decoder_buffer_delay: 70000, encoder_buffer_delay: 20000, low_delay: false,
+                num_ref_frames: this.seq.num_ref_frames, initial_display_delay: idd)
+        if status.is_ok() {
+            status = this.dm_res.set_level!(bit_rate: bit_rate, buffer_size: bit_rate,
+                    max_decode_rate: dr, max_display_rate: display_rate,
+                    max_headers_per_sec: headers, max_luma: luma)
+            this.dm_res_ok = status.is_ok()
+        }
+    }
+    this.dm_have_out = false
+    this.dm_defined = true
+    this.dm_state = DM_STATE_RUNNING
+}
+
+// R3 O6, Â§6.4.12 l.18837-18856: every embedded layer with established CI
+// carrying timing_info( ) has the values the model was configured from.
+// Layers without timing_info( ) are not a mismatch ("when present").
+pri func decoder.dm_ci_consistent() base.bool {
+    var k : base.u32
+
+    while k < 8 {
+        if (this.obu.ci.ci_established[k] <> 0) and (this.obu.ci.ci_timing_info_present_flag[k] <> 0) {
+            if (this.obu.ci.num_units_in_display_tick[k] <> this.dm_ci_dt) or
+                    (this.obu.ci.time_scale[k] <> this.dm_ci_ts) or
+                    (this.obu.ci.equal_picture_interval[k] <> this.dm_ci_epi) or
+                    (this.obu.ci.num_ticks_per_picture_minus_1[k] <> this.dm_ci_tpp) {
+                return false
+            }
+        }
+        k += 1
+    }
+    return true
+}
+
+// Compare the additional parameters used by dm_configure without a hash.
+// Compare inherited CI values, not the identity of their source layer.
+pri func decoder.dm_input(k: base.u32) base.u32 {
+    var e : base.u32[..= 8]
+    var m : base.u32[..= 7]
+    var g : base.u32[..= 1]
+    var x : base.u32[..= 31]
+    var id : base.u32[..= 15]
+    var op : base.u32[..= 6]
+    if args.k == 0 {
+        return this.seq.max_frame_width_minus_1
+    } else if args.k == 1 {
+        return this.seq.max_frame_height_minus_1
+    } else if args.k == 2 {
+        return this.seq.num_units_in_decoding_tick
+    } else if args.k == 3 {
+        if this.obu.multi_stream_decoder_mode {
+            return 1
+        }
+        return 0
+    } else if args.k < 9 {
+        e = this.ci_effective_mlayer(m: this.fh.obu_mlayer_id)
+        if e >= 8 {
+            return 0
+        }
+        m = e & 7
+        if this.obu.ci.ci_timing_info_present_flag[m] == 0 {
+            return 0
+        }
+        if args.k == 4 {
+            return 1
+        } else if args.k == 5 {
+            return this.obu.ci.time_scale[m]
+        } else if args.k == 6 {
+            return this.obu.ci.num_units_in_display_tick[m]
+        } else if args.k == 7 {
+            return this.obu.ci.equal_picture_interval[m] as base.u32
+        }
+        return this.obu.ci.num_ticks_per_picture_minus_1[m]
+    } else if args.k == 9 {
+        if this.obu.layers.selected {
+            return 1
+        }
+        return 0
+    }
+    if args.k >= 24 {
+        if not this.obu.multi_stream_decoder_mode {
+            return 0
+        }
+        if args.k == 24 {
+            return this.obu.multistream_level_idx | (this.obu.multistream_tier << 5)
+        }
+        if this.obu.multistream_even_allocation_flag {
+            return 1
+        }
+        x = this.obu.multistream_large_picture_idc
+        if x >= (this.obu.num_streams_minus_2 + 2) {
+            return 0
+        }
+        if (this.obu.sub_xlayer_id[x & 3] as base.u32) == this.obu.target_xlayer_id {
+            return 2
+        }
+        return 3
+    }
+    if this.dm_ops_id >= 16 {
+        return 0
+    }
+    if args.k == 10 {
+        return this.obu.layers.global_set
+    } else if args.k == 11 {
+        return this.obu.layers.global_index
+    } else if args.k == 12 {
+        return this.obu.layers.local_set
+    } else if args.k == 13 {
+        return this.obu.layers.local_index
+    } else if args.k == 14 {
+        if this.obu.layers.op_pending {
+            return 0
+        }
+        return this.obu.layers.op_parameters
+    }
+    id = this.dm_ops_id & 15
+    op = this.dm_op_index
+    x = this.obu.target_xlayer_id
+    if this.dm_ops_global {
+        g = 1
+        x = GLOBAL_XLAYER_ID
+    }
+    if op >= (this.obu.ops.ops_cnt[x][id] as base.u32) {
+        return 0
+    }
+    if args.k == 15 {
+        return 1
+    } else if args.k == 16 {
+        return this.obu.ops.ops_dm_present[g][id][op] as base.u32
+    } else if args.k == 17 {
+        return this.obu.ops.ops_decoder_buffer_delay[g][id][op]
+    } else if args.k == 18 {
+        return this.obu.ops.ops_encoder_buffer_delay[g][id][op]
+    } else if args.k == 19 {
+        return this.obu.ops.ops_low_delay[g][id][op] as base.u32
+    } else if args.k == 20 {
+        return this.obu.ops.ops_idd_present[g][id][op] as base.u32
+    } else if args.k == 21 {
+        return this.obu.ops.ops_idd_minus_1[g][id][op] as base.u32
+    } else if args.k == 22 {
+        return x
+    }
+    return this.obu.layers.op_mask
+}
+
+pri func decoder.dm_remember_seq!() {
+    var i : base.u32
+    this.dm_cfg_dbd = this.seq.decoder_buffer_delay
+    this.dm_cfg_ebd = this.seq.encoder_buffer_delay
+    this.dm_cfg_misc = this.dm_seq_signature()
+    while i < 26 {
+        this.dm_cfg_inputs[i] = this.dm_input(k: i)
+        i += 1
+    }
+}
+
+pri func decoder.dm_seq_changed() base.bool {
+    var i : base.u32
+    while i < 26 {
+        if this.dm_cfg_inputs[i] <> this.dm_input(k: i) {
+            return true
+        }
+        i += 1
+    }
+    return (this.dm_cfg_dbd <> this.seq.decoder_buffer_delay) or
+            (this.dm_cfg_ebd <> this.seq.encoder_buffer_delay) or
+            (this.dm_cfg_misc <> this.dm_seq_signature())
+}
+
+
+// Packs the remaining configuration inputs: a change at a new CVS means
+// "updated decoder model parameters" (E.5.1 l.34986-34988, E.1).
+pri func decoder.dm_seq_signature() base.u32 {
+    var s : base.u32
+
+    s = (this.seq.seq_initial_display_delay_minus_1 & 31) | ((this.seq.num_ref_frames & 31) << 5) |
+            ((this.seq.seq_level_idx & 31) << 10) | ((this.seq.seq_tier & 1) << 15) |
+            ((this.seq.seq_profile_idc & 31) << 16)
+    if this.seq.low_delay_mode_flag {
+        s |= 1 << 21
+    }
+    if this.seq.seq_decoder_model_info_present_flag {
+        s |= 1 << 22
+    }
+    if this.seq.decoder_model_info_present_flag {
+        s |= 1 << 23
+    }
+    return s
+}
+
+// H4: start of the Â§7.2 wrapup (decoder.drv_complete_frame!), E.6.2
+// start_frame_decode( ) (l.35331-35349).
+pri func decoder.dm_start_frame!() {
+    var status : base.status
+    var t : base.u32
+    var kind : base.u32[..= 2]
+    var inloop : base.bool
+    var luma : base.u64
+    var e : base.u32[..= 8]
+
+    if (this.dm_state == DM_STATE_OFF) or (this.dm_state > DM_STATE_NOT_APPLICABLE) {
+        return nothing
+    }
+    if this.dm_state == DM_STATE_WAITING {
+        this.dm_remember_seq!()
+        this.dm_configure!()
+    } else if this.fh.start_cvs and (not this.fh.show_existing_frame) and
+            (this.dm_seq_changed() or (not this.dm_ci_consistent())) {
+        // R3 O6: CI timing values that differ from the configured ones at
+        // a new CVS are new model parameters too (l.18837-18856).
+        // A new CVS whose SH changes the model inputs re-initializes the
+        // model (E.6.2 initialize_decoder_model( ), l.35286-35298; E.5.1
+        // l.34986-34988; E.1 l.34855-34858: old values do not persist).
+        // Also leaves NOT_APPLICABLE when the new SH supplies parameters.
+        this.dm_remember_seq!()
+        this.dm_configure!()
+    }
+    if this.dm_state <> DM_STATE_RUNNING {
+        if not this.fh.show_existing_frame {
+            this.dm_pending_bytes = 0
+            this.dm_brt_present = false
+        }
+        return nothing
+    }
+    t = this.fh.obu_type
+    kind = DM_KIND_ORDINARY
+    if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME) {
+        kind = DM_KIND_RAP
+    } else if not this.fh.is_regular {
+        kind = DM_KIND_LEADING
+    }
+    // InloopFilteringEnabled (A.4 l.34461).
+    inloop = (this.fh.apply_deblocking_filter[0] <> 0) or (this.fh.apply_deblocking_filter[1] <> 0) or
+            this.fh.cdef_frame_enable or this.fh.ccso_frame_flag or
+            (this.fh.ccso_planes[0] <> 0) or (this.fh.ccso_planes[1] <> 0) or (this.fh.ccso_planes[2] <> 0) or
+            (this.fh.frame_restoration_type[0] <> RESTORE_NONE) or
+            (this.fh.frame_restoration_type[1] <> RESTORE_NONE) or
+            (this.fh.frame_restoration_type[2] <> RESTORE_NONE) or
+            this.fh.gdf_frame_enable
+    luma = this.dm.luma_samples(show_existing: this.fh.show_existing_frame, intra: this.fh.frame_is_intra,
+            intrabc_and_inloop: this.fh.allow_global_intrabc and inloop,
+            width: this.fh.frame_width, height: this.fh.frame_height,
+            max_width: this.seq.max_frame_width_minus_1 + 1, max_height: this.seq.max_frame_height_minus_1 + 1)
+    // E.3: a SEF's OBUs stay in the DFG of the next decoded frame; z50
+    // keeps its pending bits for that.
+    this.dm.add_bytes!(n: this.dm_pending_bytes)
+    if this.dm_res_ok {
+        // R3 O3: the same DFG bytes for the resource availability run.
+        this.dm_res.add_bytes!(n: this.dm_pending_bytes)
+    }
+    this.dm_pending_bytes = 0
+    status = this.dm.start_frame!(show_existing: this.fh.show_existing_frame, kind: kind as base.u32,
+            brt: this.dm_brt, brt_present: this.dm_brt_present, luma: luma)
+    this.dm_latch!(status: status)
+    if this.dm_res_ok {
+        status = this.dm_res.start_frame!(show_existing: this.fh.show_existing_frame, kind: kind as base.u32,
+                brt: 0, brt_present: false, luma: luma)
+        if not status.is_ok() {
+            this.dm_res_ok = false
+        }
+    }
+    if (this.dm_state == DM_STATE_RUNNING) and (not this.fh.show_existing_frame) {
+        if this.dm_brt_present {
+            // R3 O3, E.7.1 l.35447-35449 (z50 check_brt_resource!).
+            if this.dm_res_ok {
+                this.dm.check_brt_resource!(res_offset: this.dm_res.scheduled_offset(),
+                        res_valid: this.dm_res.timeline_valid())
+            } else {
+                this.dm.check_brt_resource!(res_offset: 0, res_valid: false)
+            }
+        }
+        // FL.6 (lead, C review V-M1): after a CLK/OLK without CI every
+        // ci_established is cleared, so consistency alone would pass.
+        e = this.ci_effective_mlayer(m: this.fh.obu_mlayer_id)
+        if (e >= 8) or (this.obu.ci.ci_timing_info_present_flag[e & 7] == 0) or
+                (not this.dm_ci_consistent()) {
+            // R3 O6: CI timing changed or differs across embedded layers
+            // inside the CVS. DispCT is undefined: indeterminate.
+            this.dm.flag!(code: DM_UNTRACKED)
+        }
+    }
+    if not this.fh.show_existing_frame {
+        this.dm_brt_present = false
+        this.dm_cur_kind = kind
+        this.dm_cur_tu = this.dm_tu
+        this.dm_cur_fpt = this.dm_fpt
+        this.dm_cur_fpt_present = this.dm_fpt_present
+    }
+}
+
+// H6 per slot: z50 update_ref_buffers( ) for one refreshed slot, right
+// after the slot is committed (decoder.drv_output_refresh!). Applying the
+// Â§7.23 result slot by slot gives the same VBI and DecoderRefCount at the
+// end of Â§7.23 (l.35360-35372), and implicit outputs emitted while later
+// slots are refreshed see the buffer that slot really holds.
+pri func decoder.dm_refresh_slot!(slot: base.u32[..= 15], valid: base.bool) {
+    var status : base.status
+    var v : base.u32
+
+    if this.dm_state <> DM_STATE_RUNNING {
+        return nothing
+    }
+    if args.valid {
+        v = (1 as base.u32) << args.slot
+    }
+    status = this.dm.update_refs!(refresh_frame_flags: (1 as base.u32) << args.slot, ref_valid: v)
+    this.dm_latch!(status: status)
+    if this.dm_res_ok {
+        status = this.dm_res.update_refs!(refresh_frame_flags: (1 as base.u32) << args.slot, ref_valid: v)
+        if not status.is_ok() {
+            this.dm_res_ok = false
+        }
+    }
+    this.dm_slot_tu[args.slot] = this.dm_cur_tu
+    this.dm_slot_fpt[args.slot] = this.dm_cur_fpt
+    this.dm_slot_fpt_present[args.slot] = this.dm_cur_fpt_present
+}
+
+// H6 end: set_initial_presentation_delay( ) right after Â§7.23, before the
+// Â§7.2 output step (l.23348-23351, l.35386-35395). Called once per frame
+// where decoder.drv_slots! leaves the refresh phases.
+pri func decoder.dm_after_refresh!() {
+    if this.dm_state <> DM_STATE_RUNNING {
+        return nothing
+    }
+    this.dm.after_refresh!(show_existing: this.fh.show_existing_frame)
+    if this.dm_res_ok {
+        this.dm_res.after_refresh!(show_existing: this.fh.show_existing_frame)
+    }
+}
+
+// H5: check_output_frame( ) (l.35396-35414) for every picture of the
+// current normative output batch, before the application layer filter
+// (decoder.drv_output_capture!). Slot entries are implicit outputs, the
+// explicit SEF slot, or the stored current frame; 16 is the current frame
+// (frameToShowMapIdx -1). Kind and epoch of slot entries come from the
+// buffer's decode (z50 implicit path); TU and frame_presentation_time
+// from the TU in which the frame was decoded, a SEF from its own TU.
+pri func decoder.dm_outputs!() {
+    var status : base.status
+    var n : base.u32
+    var i : base.u32
+    var p : base.u32
+    var s : base.u32[..= 15]
+    var tu : base.u64
+    var fpt : base.u64
+    var present : base.bool
+    var explicit : base.bool
+    var midx : base.u32
+    var rv : base.bool
+    var imp : base.bool
+    var knd : base.u32
+    var same : base.bool
+
+    if this.dm_state <> DM_STATE_RUNNING {
+        return nothing
+    }
+    n = this.order.count
+    while i < 17 {
+        if i >= n {
+            break
+        }
+        p = this.order.picture_slot[i] as base.u32
+        if p >= 16 {
+            tu = this.dm_cur_tu
+            midx = 16
+            rv = true
+            imp = false
+            knd = this.dm_cur_kind as base.u32
+            fpt = this.dm_cur_fpt
+            present = this.dm_cur_fpt_present
+        } else {
+            s = p & 15
+            // Only decoder.drv_output_show! captures in phase DRV_FETCH.
+            explicit = (this.drv.phase == DRV_FETCH) and this.fh.show_existing_frame and
+                    (s == this.fh.frame_to_show_map_idx)
+            if explicit {
+                tu = this.dm_tu
+                fpt = this.dm_fpt
+                present = this.dm_fpt_present
+            } else {
+                tu = this.dm_slot_tu[s]
+                fpt = this.dm_slot_fpt[s]
+                present = this.dm_slot_fpt_present[s]
+            }
+            midx = s as base.u32
+            rv = (not explicit) or (this.fh.ref_valid[s] <> 0)
+            // Explicit SEF presents in its own epoch, not the epoch
+            // of the referenced picture. Implicit output is the reverse.
+            imp = not explicit
+            knd = DM_KIND_ORDINARY
+            if explicit and (this.fh.obu_type == OBU_LEADING_SEF) {
+                knd = DM_KIND_LEADING
+            }
+        }
+        same = this.dm_have_out and (this.dm_last_tu == tu)
+        status = this.dm.output_frame!(map_idx: midx, ref_valid: rv, implicit: imp,
+                kind: knd, same_tu: same, fpt: fpt, fpt_present: present)
+        this.dm_latch!(status: status)
+        if this.dm_res_ok {
+            // R3 O3: identical inputs for the resource availability run.
+            status = this.dm_res.output_frame!(map_idx: midx, ref_valid: rv, implicit: imp,
+                    kind: knd, same_tu: same, fpt: fpt, fpt_present: present)
+            if not status.is_ok() {
+                this.dm_res_ok = false
+            }
+        }
+        if this.dm_state <> DM_STATE_RUNNING {
+            return nothing
+        }
+        this.dm_have_out = true
+        this.dm_last_tu = tu
+        i += 1
+    }
+}

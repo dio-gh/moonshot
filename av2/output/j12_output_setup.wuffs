@@ -1,0 +1,109 @@
+// AV2 1.0 §7.21.7.1. Supply a resolved model (including inherited
+// parameters) and the seed for this particular output. A failed prepare
+// leaves the context unusable until the next successful prepare.
+pub func output_grain.prepare!(width: base.u32, height: base.u32, sub_x: base.u32, sub_y: base.u32, depth: base.u32, planes: base.u32, seed: base.u16) base.status {
+    var p : base.u32
+    var src : base.u32
+    var sx : base.u32
+    var sy : base.u32
+    var extra : base.u32
+    var unit : base.u32
+    var valid : base.bool
+
+    this.planes = 0
+    if (args.width == 0) or (args.height == 0) or (args.width > 65536) or (args.height > 65536) {
+        return "#bad AV2 bitstream"
+    }
+    if ((args.planes <> 1) and (args.planes <> 3)) or (args.sub_x > 1) or (args.sub_y > args.sub_x) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.depth <> 8) and (args.depth <> 10) {
+        return "#unsupported AV2 feature"
+    }
+    if (this.model.grain_scaling_minus_8 > 3) or (this.model.ar_coeff_shift_minus_6 > 3) or
+            (this.model.ar_coeff_lag > 3) or (this.model.grain_scale_shift > 3) or
+            (this.model.film_grain_block_size > 1) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.planes == 1) and this.model.chroma_scaling_from_luma {
+        return "#bad AV2 bitstream"
+    }
+    if ((args.planes == 1) or this.model.chroma_scaling_from_luma) and
+            ((this.model.num_points[1] <> 0) or (this.model.num_points[2] <> 0)) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.sub_y == 1) and (((this.model.num_points[1] == 0) and (this.model.num_points[2] <> 0)) or
+            ((this.model.num_points[1] <> 0) and (this.model.num_points[2] == 0))) {
+        return "#bad AV2 bitstream"
+    }
+
+    this.width = args.width
+    this.height = args.height
+    this.sub_x = args.sub_x
+    this.sub_y = args.sub_y
+    this.depth = args.depth
+    this.seed = args.seed as base.u32
+    this.size = (16 as base.u32) << ((this.model.film_grain_block_size as base.u32) & 1)
+    this.overlap = this.model.overlap_flag
+    this.from_luma = this.model.chroma_scaling_from_luma
+    this.scale_shift = 8 + ((this.model.grain_scaling_minus_8 as base.u32) & 3)
+    extra = 0
+    if args.depth == 10 {
+        extra = 2
+    }
+    unit = (1 as base.u32) << (extra & 3)
+    this.lo = 0
+    if this.model.clip_to_restricted_range {
+        this.lo = 16 ~mod* unit
+    }
+
+    while p < 3 {
+        if p >= args.planes {
+            break
+        }
+        this.enabled[p] = (this.model.num_points[p] <> 0) or ((p <> 0) and this.from_luma)
+        if this.enabled[p] {
+            src = p
+            if this.from_luma {
+                src = 0
+            }
+            valid = this.curve!(p: p, src: src.min(no_more_than: 2), extra: extra.min(no_more_than: 2))
+            if not valid {
+                return "#bad AV2 bitstream"
+            }
+            this.hi[p] = (256 ~mod* unit) ~mod- 1
+            if this.model.clip_to_restricted_range {
+                this.hi[p] = 235 ~mod* unit
+                if (p <> 0) and (not this.model.fg_mc_identity) {
+                    this.hi[p] = 240 ~mod* unit
+                }
+            }
+            if p <> 0 {
+                sx = args.sub_x
+                sy = args.sub_y
+                if not this.from_luma {
+                    if this.model.offset[p] > 511 {
+                        return "#bad AV2 bitstream"
+                    }
+                    this.mult[p] = (this.model.mult[p] as base.u32) ~mod- 128
+                    this.luma_mult[p] = (this.model.luma_mult[p] as base.u32) ~mod- 128
+                    this.offset[p] = ((this.model.offset[p] as base.u32) ~mod- 256) ~mod* unit
+                }
+            }
+            this.template!(p: p, sx: sx & 1, sy: sy & 1, depth: 8 + (extra & 2))
+        }
+        p ~mod+= 1
+    }
+    this.planes = args.planes
+    return ok
+}
+
+// Every stripe starts from an independent seed. Any contiguous subset can
+// be synthesized separately, including the final truncated block row.
+pub func output_grain.stripe_count() base.u32 {
+    if (this.planes == 0) or (this.size == 0) {
+        return 0
+    }
+    return ((this.height ~mod- 1) / this.size) ~mod+ 1
+}
+

@@ -1,0 +1,129 @@
+// ---- Per-reference frame contexts in caller memory ----
+// ctx_store holds NUM_REF_FRAMES (16) frame contexts, slot i at byte offset
+// i * CDF_CONTEXT_BYTES; total CDF_CTX_STORE_BYTES (see ctx_store_len).
+
+// Bytes the caller must provide for all NUM_REF_FRAMES frame contexts.
+pri const CDF_CTX_STORE_BYTES : base.u32 = 613440
+
+pri func cdf_context.ctx_store_len() base.u64 {
+    return 613440
+}
+
+// Invalidate table slots whenever the caller changes the work buffer or
+// a sequence reconfiguration invalidates its saved reference frames.
+pri func cdf_context.invalidate_slots!() {
+    this.valid_slots = 0
+    this.saved_valid = false
+    this.saved_is_tile = false
+}
+
+// save_cdfs( slot ) (§7.23) into slot of ctx_store.
+pri func cdf_context.save_slot!(ctx_store: slice base.u8, slot: base.u32[..= 15]) base.status {
+    var lo : base.u64
+    var status : base.status
+
+    lo = (args.slot as base.u64) * 38340
+    if (lo > args.ctx_store.length()) or ((args.ctx_store.length() ~sat- lo) < 38340) {
+        return "#short AV2 output buffer"
+    }
+    status = this.save_to!(dst: args.ctx_store[lo ..])
+    if status.is_ok() {
+        this.valid_slots |= (1 as base.u32) << args.slot
+    }
+    return status
+}
+
+// load_cdfs( slot ) (§6.17.2) from slot of ctx_store.
+pri func cdf_context.load_slot!(ctx_store: roslice base.u8, slot: base.u32[..= 15]) base.status {
+    var status : base.status
+    status = this.load_slot_rows!(ctx_store: args.ctx_store, slot: args.slot, rows: CDF_ROWS)
+    return status
+}
+
+// load_slot! for rows [0, rows), with identical checks and statuses.
+pri func cdf_context.load_slot_rows!(ctx_store: roslice base.u8, slot: base.u32[..= 15],
+        rows: base.u32[..= 2130]) base.status {
+    var lo : base.u64
+    var status : base.status
+
+    lo = (args.slot as base.u64) * 38340
+    if ((this.valid_slots >> args.slot) & 1) == 0 {
+        return "#missing AV2 reference frame"
+    }
+    if lo > args.ctx_store.length() {
+        return "#bad AV2 call sequence"
+    }
+    status = this.load_rows!(src: args.ctx_store[lo ..], rows: args.rows)
+    return status
+}
+
+// blend_cdfs( slot ) (§6.17.2) with slot of ctx_store.
+pri func cdf_context.blend_slot!(ctx_store: roslice base.u8, slot: base.u32[..= 15]) base.status {
+    var status : base.status
+    status = this.blend_slot_rows!(ctx_store: args.ctx_store, slot: args.slot, rows: CDF_ROWS)
+    return status
+}
+
+// blend_slot! for rows [0, rows), with identical checks and statuses.
+pri func cdf_context.blend_slot_rows!(ctx_store: roslice base.u8, slot: base.u32[..= 15],
+        rows: base.u32[..= 2130]) base.status {
+    var lo : base.u64
+    var status : base.status
+
+    lo = (args.slot as base.u64) * 38340
+    if ((this.valid_slots >> args.slot) & 1) == 0 {
+        return "#missing AV2 reference frame"
+    }
+    if lo > args.ctx_store.length() {
+        return "#bad AV2 call sequence"
+    }
+    status = this.blend_rows!(src: args.ctx_store[lo ..], rows: args.rows)
+    return status
+}
+
+// Frame start: the CDF part of §5.18.2 set_primary_ref_frame_and_ctx( 1 )
+// plus the init_coeff_cdfs( ) call of the uncompressed header, driven by the
+// decisions FH records in decoder.fh (cdf_init_non_coeff, cdf_load,
+// cdf_load_slot, cdf_blend, cdf_blend_slot, cdf_init_coeff). Call it once
+// per frame after the frame header (base_q_idx final, i.e. after
+// quantization_params or the TIP_FRAME_AS_OUTPUT averaging) and before the
+// first tile. Exactly one of init_non_coeff and load must be set.
+pri func cdf_context.frame_start!(ctx_store: roslice base.u8,
+        init_non_coeff: base.bool, load: base.bool, load_slot: base.u32[..= 15],
+        blend: base.bool, blend_slot: base.u32[..= 15],
+        init_coeff: base.bool, reduced_tx_part_set: base.bool,
+        base_q_idx: base.u32) base.status {
+    var status : base.status
+    var rows : base.u32[..= 2130]
+
+    this.saved_valid = false
+    this.saved_is_tile = false
+    if (args.init_non_coeff and args.load) or ((not args.init_non_coeff) and (not args.load)) {
+        return "#bad AV2 call sequence"
+    }
+    // init_coeff_cdfs! (d15) always succeeds and stores all 9 entries of
+    // every coefficient row, so the coefficient rows need not be loaded or
+    // blended first. Checks and statuses are unchanged (see load_rows!).
+    rows = CDF_ROWS
+    if args.init_coeff {
+        rows = CDF_COEFF_FIRST
+    }
+    if args.init_non_coeff {
+        if args.blend or (not args.init_coeff) {
+            return "#bad AV2 call sequence"
+        }
+        status = this.init_non_coeff_cdfs!(reduced_tx_part_set: args.reduced_tx_part_set)
+    } else {
+        status = this.load_slot_rows!(ctx_store: args.ctx_store, slot: args.load_slot, rows: rows)
+        if status.is_ok() and args.blend {
+            status = this.blend_slot_rows!(ctx_store: args.ctx_store, slot: args.blend_slot, rows: rows)
+        }
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if args.init_coeff {
+        status = this.init_coeff_cdfs!(base_q_idx: args.base_q_idx)
+    }
+    return status
+}

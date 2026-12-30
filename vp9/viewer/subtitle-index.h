@@ -33,6 +33,9 @@ struct matroska_observer;
 // The producer holds its own reference until finish, even on cancellation.
 struct sub_survey* sub_survey_create(void);
 struct sub_survey* sub_survey_retain(struct sub_survey* survey);
+// Count worker only. Like retain, but commits to a matching finish call,
+// including on decline or cancellation. The producer never waits for consumers.
+struct sub_survey* sub_survey_claim(struct sub_survey* survey);
 void sub_survey_release(struct sub_survey* survey);
 bool sub_survey_start(struct sub_survey* survey, FILE* source, struct matroska_observer* observer);
 void sub_survey_finish(struct sub_survey* survey, bool complete);
@@ -68,7 +71,7 @@ void sub_index_unlock(struct sub_index* index);
 
 // The functions below require the lock.
 // While the picture is pending, return a private raster hint. Only an
-// actual matching landing can commit its still-active ASS packet.
+// actual matching landing can commit its still-active text packet.
 const struct sub_event* sub_index_seek_draft(struct sub_index* index, const struct sub_track* track,
                                              unsigned serial, bool pending, int64_t pts);
 // A paused paint requests one new paint when metadata, a new font or

@@ -1,0 +1,316 @@
+// AV2 §7.12.2. The six-slot candidate list has a finite comparison
+// budget. Check that budget at the start of each search, not per slot.
+// t_cand_mvs holds a candidate throughout a search and any insertion.
+
+pri func mv_state.stack_reset!(both: base.bool) {
+    var i : base.u32
+    var j : base.u32
+    var ref : base.u32
+    this.num_mv_found = 0
+    this.num_warp_found = 0
+    this.single_mv_count = 0
+    this.derived_mv_count = 0
+    this.prune_count = 0
+    this.single_prune_count = 0
+    this.derived_prune_count = 0
+    i = 0
+    while i < 6 {
+        this.ref_stack_row_offset[i] = 0
+        this.ref_stack_col_offset[i] = 0
+        this.ref_stack_mv[i][0][0] = 0
+        this.ref_stack_mv[i][0][1] = 0
+        this.ref_stack_mv[i][1][0] = 0
+        this.ref_stack_mv[i][1][1] = 0
+        this.ref_stack_cwp[i] = 8
+        this.weight_stack[i] = 0
+        if i < 4 {
+            j = 0
+            while j < 6,
+                    inv i < 4,
+            {
+                this.warp_param_stack[i][j] = DEFAULT_WARP_PARAMS[j]
+                j += 1
+            }
+        }
+        i ~sat+= 1
+    }
+    i = 0
+    while i < 2 {
+        ref = this.ref_frame[i]
+        this.global_mvs[i][0] = 0
+        this.global_mvs[i][1] = 0
+        if (ref < 7) and ((i == 0) or args.both) {
+            j = 0
+            while j < 6,
+                    inv ref < 7,
+                    inv i < 2,
+            {
+                this.t_params[j] = this.gm_params[ref][j]
+                j += 1
+            }
+            // V6: identity global model. With t_params == Default_Warp_Params
+            // get_warp_motion_vector (h20) computes xc = yc = 0, so r = 0,
+            // m0 = m1 = 0 (both precision branches), clip_mv( 0 ) = 0, and
+            // clamp_mv_row( 0 ) = 0 because low <= -128 and, for mi_row <=
+            // mi_rows, high = ( mi_rows - mi_row ) * 32 + 128 >= 128 (same
+            // for the column), and lower_mv_precision_comp( p, 0 ) = 0 for
+            // p < 4 (a == 0 gives aInt == 0, no clamp). It writes only t_mv.
+            // So the fast branch stores the same t_mv, and GlobalMvs[ i ]
+            // keeps the 0, 0 stored above. Kill switch: replace the whole
+            // if / else by its else body.
+            if (this.t_params[0] == 0) and (this.t_params[1] == 0) and (this.t_params[2] == 65536) and
+                    (this.t_params[3] == 0) and (this.t_params[4] == 0) and (this.t_params[5] == 65536) and
+                    (this.mi_row <= this.mi_rows) and (this.mi_col <= this.mi_cols) {
+                this.t_mv[0] = 0
+                this.t_mv[1] = 0
+            } else {
+                this.get_warp_motion_vector!(precision: this.frame_mv_precision)
+                this.global_mvs[i][0] = this.t_mv[0]
+                this.global_mvs[i][1] = this.t_mv[1]
+            }
+        }
+        i ~sat+= 1
+    }
+}
+
+// Return MAX_REF_MV_STACK_SIZE for a miss, including the case where
+// pruning has already reached its limit.
+pri func mv_state.stack_find!(both: base.bool) base.u32[..= 6] {
+    var i : base.u32
+    if this.prune_count < MAX_PR_NUM {
+        i = 0
+        while i < 6 {
+            if i >= this.num_mv_found {
+                break
+            }
+            if this.prune_count < 65535 {
+                this.prune_count += 1
+            }
+            if (this.ref_stack_mv[i][0][0] == this.t_cand_mvs[0][0]) and
+                    (this.ref_stack_mv[i][0][1] == this.t_cand_mvs[0][1]) and
+                    ((not args.both) or ((this.ref_stack_mv[i][1][0] == this.t_cand_mvs[1][0]) and
+                    (this.ref_stack_mv[i][1][1] == this.t_cand_mvs[1][1]))) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return 6
+}
+
+pri func mv_state.stack_push!(both: base.bool, weight: base.u32[..= 2],
+        cwp: base.i32[-4 ..= 20], dr: base.i32[-1 ..= 64], dc: base.i32[-4 ..= 64]) {
+    var i : base.u32
+    i = this.num_mv_found
+    if i < 6 {
+        this.ref_stack_mv[i][0][0] = this.t_cand_mvs[0][0]
+        this.ref_stack_mv[i][0][1] = this.t_cand_mvs[0][1]
+        if args.both {
+            this.ref_stack_mv[i][1][0] = this.t_cand_mvs[1][0]
+            this.ref_stack_mv[i][1][1] = this.t_cand_mvs[1][1]
+        }
+        this.ref_stack_row_offset[i] = args.dr
+        this.ref_stack_col_offset[i] = args.dc
+        this.ref_stack_cwp[i] = args.cwp
+        this.weight_stack[i] = args.weight
+        this.num_mv_found = i + 1
+    }
+}
+
+pri func mv_state.stack_add!(both: base.bool, weight: base.u32[..= 2],
+        cwp: base.i32[-4 ..= 20], dr: base.i32[-1 ..= 64], dc: base.i32[-4 ..= 64]) {
+    var i : base.u32
+    i = this.stack_find!(both: args.both)
+    if i < 6 {
+        if this.weight_stack[i] < 65534 {
+            this.weight_stack[i] += args.weight
+        }
+        return nothing
+    }
+    this.stack_push!(both: args.both, weight: args.weight, cwp: args.cwp, dr: args.dr, dc: args.dc)
+}
+
+// §7.12.2.19 selects only the first maximum. Keep the candidate's metadata
+// attached to it when swapping with the head.
+pri func mv_state.stack_sort!(end: base.u32[..= 6]) {
+    var i : base.u32
+    var best : base.u32[..= 5]
+    var off : base.i32[-4 ..= 64]
+    var roff : base.i32[-1 ..= 64]
+    var weight : base.u32[..= 65535]
+    var cwp : base.i32[-4 ..= 20]
+    var tmp : base.i32
+    i = 1
+    while i < 6 {
+        if i >= args.end {
+            break
+        }
+        if this.weight_stack[i] > this.weight_stack[best] {
+            best = i
+        }
+        i += 1
+    }
+    if best == 0 {
+        return nothing
+    }
+    weight = this.weight_stack[0]
+    this.weight_stack[0] = this.weight_stack[best]
+    this.weight_stack[best] = weight
+    cwp = this.ref_stack_cwp[0]
+    this.ref_stack_cwp[0] = this.ref_stack_cwp[best]
+    this.ref_stack_cwp[best] = cwp
+    roff = this.ref_stack_row_offset[0]
+    this.ref_stack_row_offset[0] = this.ref_stack_row_offset[best]
+    this.ref_stack_row_offset[best] = roff
+    off = this.ref_stack_col_offset[0]
+    this.ref_stack_col_offset[0] = this.ref_stack_col_offset[best]
+    this.ref_stack_col_offset[best] = off
+    i = 0
+    while i < 2 {
+        tmp = this.ref_stack_mv[0][i][0]
+        this.ref_stack_mv[0][i][0] = this.ref_stack_mv[best][i][0]
+        this.ref_stack_mv[best][i][0] = tmp
+        tmp = this.ref_stack_mv[0][i][1]
+        this.ref_stack_mv[0][i][1] = this.ref_stack_mv[best][i][1]
+        this.ref_stack_mv[best][i][1] = tmp
+        i += 1
+    }
+}
+
+// V5: clamps entries [start, NumMvFound); start 0 is the old function.
+pri func mv_state.stack_clamp!(both: base.bool, start: base.u32) {
+    var i : base.u32
+    var v10 : base.bool
+    var bh4 : base.i64[0 ..= 64]
+    var bw4 : base.i64[0 ..= 64]
+    var low_r : base.i64[-0x10_0000 ..= 0]
+    var high_r : base.i64[-0x10_0000 ..= 0x10_0000]
+    var low_c : base.i64[-0x10_0000 ..= 0]
+    var high_c : base.i64[-0x10_0000 ..= 0x10_0000]
+    v10 = true
+    if v10 and (args.start >= this.num_mv_found) {
+        return nothing
+    }
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64
+    low_r = (0 - (((this.mi_row as base.i64) + bh4) * 32)) - 128
+    high_r = (((this.mi_rows as base.i64) - (this.mi_row as base.i64)) * 32) + 128
+    if high_r < low_r {
+        high_r = low_r
+    }
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64
+    low_c = (0 - (((this.mi_col as base.i64) + bw4) * 32)) - 128
+    high_c = (((this.mi_cols as base.i64) - (this.mi_col as base.i64)) * 32) + 128
+    if high_c < low_c {
+        high_c = low_c
+    }
+    i = args.start
+    while i < 6 {
+        if i >= this.num_mv_found {
+            break
+        }
+        if v10 {
+            this.ref_stack_mv[i][0][0] = this.stack_clamp_to(v: this.ref_stack_mv[i][0][0], low: low_r, high: high_r)
+            this.ref_stack_mv[i][0][1] = this.stack_clamp_to(v: this.ref_stack_mv[i][0][1], low: low_c, high: high_c)
+            if args.both {
+                this.ref_stack_mv[i][1][0] = this.stack_clamp_to(v: this.ref_stack_mv[i][1][0], low: low_r, high: high_r)
+                this.ref_stack_mv[i][1][1] = this.stack_clamp_to(v: this.ref_stack_mv[i][1][1], low: low_c, high: high_c)
+            }
+        } else {
+            this.ref_stack_mv[i][0][0] = this.clamp_mv_row(v: this.ref_stack_mv[i][0][0])
+            this.ref_stack_mv[i][0][1] = this.clamp_mv_col(v: this.ref_stack_mv[i][0][1])
+            if args.both {
+                this.ref_stack_mv[i][1][0] = this.clamp_mv_row(v: this.ref_stack_mv[i][1][0])
+                this.ref_stack_mv[i][1][1] = this.clamp_mv_col(v: this.ref_stack_mv[i][1][1])
+            }
+        }
+        i ~sat+= 1
+    }
+}
+
+// V10: the tail of clamp_mv_row / clamp_mv_col (h20:158-165, 184-191)
+// with the block's bounds as arguments (see stack_clamp).
+pri func mv_state.stack_clamp_to(v: base.i32, low: base.i64[-0x10_0000 ..= 0],
+        high: base.i64[-0x10_0000 ..= 0x10_0000]) base.i32 {
+    var av : base.i64
+    var c : base.i64[-0x10_0000 ..= 0x10_0000]
+    av = args.v as base.i64
+    if av < args.low {
+        return args.low as base.i32
+    } else if av > args.high {
+        return args.high as base.i32
+    }
+    c = this.limit_edge(v: av) as base.i64
+    return c as base.i32
+}
+
+pri func mv_state.stack_mix!(both: base.bool, y: base.u32[..= 2], x: base.u32[..= 2]) {
+    if this.num_mv_found >= 6 {
+        return nothing
+    }
+    this.t_cand_mvs[0][0] = this.ref_stack_mv[args.y][0][0]
+    this.t_cand_mvs[0][1] = this.ref_stack_mv[args.x][0][1]
+    this.t_cand_mvs[1][0] = this.ref_stack_mv[args.y][1][0]
+    this.t_cand_mvs[1][1] = this.ref_stack_mv[args.x][1][1]
+    this.stack_add!(both: args.both, weight: 0, cwp: 8, dr: 0, dc: 0)
+}
+
+pri func mv_state.stack_add_bv!(x: base.u32[..= 512], y: base.u32[..= 512]) {
+    var n : base.u32
+    n = this.num_mv_found
+    if (n < 6) and (n < (this.max_bvp_drl_bits_minus_1 + 2)) {
+        this.ref_stack_mv[n][0][0] = (0 - ((args.y as base.i64) * 8)) as base.i32
+        this.ref_stack_mv[n][0][1] = (0 - ((args.x as base.i64) * 8)) as base.i32
+        this.num_mv_found = n + 1
+    }
+}
+
+// V5: the second (non-intrabc) clamp skips the entries [0, n0) that the
+// first clamp already clamped. Proof: (1) between the two clamps the only
+// stack writes are stack_add / stack_mix, which either add to an existing
+// entry's weight or push at index NumMvFound >= n0, so entries [0, n0)
+// keep their clamped values; clamp_mv_row / clamp_mv_col read only
+// mi_size, mi_row, mi_col, mi_rows, mi_cols, all unchanged. (2) The clamps
+// are idempotent: low >= -526432 and high <= 524416 lie inside
+// limit_edge's +-0x10_0000, high >= low by construction, and the result
+// lies in [low, high], where a second clamp returns limit_edge( v ) == v.
+// So the skipped stores would have rewritten equal values; entries from
+// n0 on (global candidate and mixes) are still clamped.
+// Kill switch: pass `start: 0` in the second call.
+pri func mv_state.stack_extra!(both: base.bool) {
+    var n : base.u32
+    var n0 : base.u32
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    w = NUM_4X4_BLOCKS_WIDE[this.mi_size]
+    h = NUM_4X4_BLOCKS_HIGH[this.mi_size]
+    this.stack_clamp!(both: args.both, start: 0)
+    n0 = this.num_mv_found
+    if (this.num_mv_found < 6) and (not this.use_intrabc) {
+        this.t_cand_mvs[0][0] = this.global_mvs[0][0]
+        this.t_cand_mvs[0][1] = this.global_mvs[0][1]
+        this.t_cand_mvs[1][0] = this.global_mvs[1][0]
+        this.t_cand_mvs[1][1] = this.global_mvs[1][1]
+        this.stack_add!(both: args.both, weight: 0, cwp: 8, dr: 0, dc: 0)
+    }
+    n = this.num_mv_found
+    if (w > 8) and (h > 8) {
+        if n > 1 {
+            this.stack_mix!(both: args.both, y: 0, x: 1)
+            this.stack_mix!(both: args.both, y: 1, x: 0)
+        }
+        if n > 2 {
+            this.stack_mix!(both: args.both, y: 0, x: 2)
+            this.stack_mix!(both: args.both, y: 2, x: 0)
+            this.stack_mix!(both: args.both, y: 1, x: 2)
+            this.stack_mix!(both: args.both, y: 2, x: 1)
+        }
+    }
+    if this.use_intrabc {
+        this.stack_add_bv!(x: 0, y: NUM_4X4_BLOCKS_HIGH[this.sb_size] * 4)
+        this.stack_add_bv!(x: (NUM_4X4_BLOCKS_WIDE[this.sb_size] * 4) + INTRABC_DELAY_PIXELS, y: 0)
+        this.stack_add_bv!(x: 0, y: h * 4)
+        this.stack_add_bv!(x: w * 4, y: 0)
+    } else {
+        this.stack_clamp!(both: args.both, start: n0)
+    }
+}

@@ -528,7 +528,7 @@ static const char* av1_tile_pool_decode(
     wuffs_base__slice_u8 references, wuffs_base__slice_u8 reference_motion,
     wuffs_base__slice_u8 motion) {
   // The host publishes the two free cells only after all jobs join.
-  bool parallel_setup = threads >= 2 && dst.len >= 6 * 1024 * 1024;
+  bool parallel_setup = threads >= 2 && dst.len >= 4 * 1024 * 1024;
   bool intra = av1_coded_intra(wuffs_av1__frame_prefix__frame_type(reader));
   wuffs_base__status status = intra
       ? wuffs_av1__frame_prefix__prepare_key_tiles_to_cell(reader, input, work, dst.len)
@@ -564,6 +564,13 @@ static const char* av1_tile_pool_decode(
   if (error) {
     return error;
   }
+#if defined(WUFFS_AV1_PLAYER) && defined(MS_TRACE)
+  // Actual distinct reconstruction lanes, including the caller. Setup,
+  // deblocking, CDEF and restoration can independently use more workers.
+  unsigned lanes = rows.completed ? 1 : pool->active;
+  for (uint64_t bits = rows.replay_lanes; bits; bits &= bits - 1) lanes++;
+  MS_TRACE(AV1_RECONSTRUCT, threads, lanes, tiles, rows.completed);
+#endif
   error = av1_tile_pool_filter(pool, threads, reader);
   if (error) {
     return error;

@@ -1,0 +1,1228 @@
+// AV2 1.0 §7.13.3.16–18. Reusable interpolator, one per active worker.
+// Caller selects the reference plane, clipping rectangle and filter.
+// A horizontal pass is needed at most once per source row in a block.
+pub status "#bad AV2 prediction"
+
+pub struct inter_filter?(
+    stripes_set : base.bool,
+    axis_origin : base.i32,
+    axis_increment : base.u32,
+    x0 : base.u32,
+    x1 : base.u32,
+    taps : base.u32[..= 5],
+    columns : base.u32[..= 256],
+    start : base.i32,
+    increment : base.u32,
+) + (
+    // Two's-complement horizontal intermediates, eight active rows.
+    ring : array[8] array[256] base.u32,
+    // M1: horizontal intermediates of fast! plus 8192, eight active rows.
+    hring : array[8] array[256] base.u16,
+    // Z1: one output row of fast!, here so that it is not zeroed per call.
+    vrow : array[256] base.u32,
+)
+
+// Coordinates carry a bias of 2^31 Q10 units throughout. This gives
+// floor and phase for negative coordinates with ordinary unsigned shifts.
+// The multiplications in the dot products are exact modulo
+// 2^32, as are all later terms. At 10 bits the maximum absolute sum of
+// the half-taps is 120, so even the second pass fits in signed 32 bits.
+pri func inter_filter.row!(src: roslice base.u8, slot: base.u32[..= 7]) base.status {
+    var x : base.u32
+    var q : base.u64
+    var i : base.u32
+    var phase : base.u32[..= 15]
+    var which : base.u32[..= 95]
+    var t : base.u32[..= 8]
+    var at : base.u32
+    var p : roslice base.u8
+    var dot : base.u32
+    var sample : base.u32
+    var first : base.u32
+    var last : base.u32
+    var lo : base.u64
+    var hi : base.u64
+    var win : roslice base.u8
+    var o : base.u64
+    var a : base.u64
+    var b : base.u64
+
+    q = ((this.start as base.i64) + 0x8000_0000) as base.u64
+
+    // Interior fast path. The integer positions i are nondecreasing in x,
+    // so every tap of the row reads within [first - 3, last + 4]. When that
+    // span lies inside [x0, x1], at or above the bias, and inside src, the
+    // clamps below are identities and no per-tap check can fail. Each
+    // column then reads its eight taps from one 16-byte window. The sum is
+    // modulo 2^32, so its order is immaterial. Phase 0 keeps its one tap.
+    if this.columns > 0 {
+        first = ((q >> 10) & 0xFFFF_FFFF) as base.u32
+        last = (((q ~mod+ (((this.columns ~sat- 1) as base.u64) * (this.increment as base.u64))) >> 10) &
+                0xFFFF_FFFF) as base.u32
+        if (first >= 0x20_0003) and (first >= (this.x0 ~sat+ 3)) and
+                (first <= last) and ((last ~sat+ 4) <= this.x1) {
+            lo = ((first ~sat- 0x20_0003) as base.u64) * 2
+            hi = ((((last ~sat+ 4) ~sat- 0x20_0000) as base.u64) * 2) + 2
+            if hi <= args.src.length() {
+                if lo <= hi {
+                    win = args.src[lo .. hi]
+                    while x < 256 {
+                        if x >= this.columns {
+                            break
+                        }
+                        i = ((q >> 10) & 0xFFFF_FFFF) as base.u32
+                        phase = ((q >> 6) & 15) as base.u32
+                        which = (this.taps * 16) + phase
+                        o = ((i ~mod- first) as base.u64) * 2
+                        if o > win.length() {
+                            return "#bad AV2 prediction"
+                        }
+                        p = win[o ..]
+                        if p.length() < 8 {
+                            return "#bad AV2 prediction"
+                        }
+                        a = p.peek_u64le()
+                        p = p[8 ..]
+                        if p.length() < 8 {
+                            return "#bad AV2 prediction"
+                        }
+                        b = p.peek_u64le()
+                        if phase == 0 {
+                            dot = ((a >> 48) as base.u32) ~mod* MC_SUBPEL[which][3]
+                        } else {
+                            dot = ((a & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][0]
+                            dot ~mod+= (((a >> 16) & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][1]
+                            dot ~mod+= (((a >> 32) & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][2]
+                            dot ~mod+= ((a >> 48) as base.u32) ~mod* MC_SUBPEL[which][3]
+                            dot ~mod+= ((b & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][4]
+                            dot ~mod+= (((b >> 16) & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][5]
+                            dot ~mod+= (((b >> 32) & 0xFFFF) as base.u32) ~mod* MC_SUBPEL[which][6]
+                            dot ~mod+= ((b >> 48) as base.u32) ~mod* MC_SUBPEL[which][7]
+                        }
+                        this.ring[args.slot][x & 255] = (((dot ~mod+ 2) ^ 0x8000_0000) >> 2) ~mod- 0x2000_0000
+                        q ~sat+= this.increment as base.u64
+                        x ~sat+= 1
+                    }
+                    return ok
+                }
+            }
+        }
+    }
+
+    while x < 256 {
+        if x >= this.columns {
+            break
+        }
+        i = ((q >> 10) & 0xFFFF_FFFF) as base.u32
+        phase = ((q >> 6) & 15) as base.u32
+        which = (this.taps * 16) + phase
+        dot = 0
+        t = 0
+        if phase == 0 {
+            t = 3
+        }
+        while t < 8 {
+            at = (i ~sat+ t) ~sat- 3
+            at = at.max(no_less_than: this.x0)
+            at = at.min(no_more_than: this.x1)
+            at = (at ~sat- 0x20_0000) ~mod<< 1
+            if (at as base.u64) > args.src.length() {
+                return "#bad AV2 prediction"
+            }
+            p = args.src[(at as base.u64) ..]
+            if p.length() < 2 {
+                return "#bad AV2 prediction"
+            }
+            sample = p.peek_u16le() as base.u32
+            dot ~mod+= sample ~mod* MC_SUBPEL[which][t]
+            if phase == 0 {
+                break
+            }
+            t += 1
+        }
+        // Round2(sum, 3) with half-taps. Flipping the high bit before
+        // shifting, then removing that bias afterwards gives floor.
+        this.ring[args.slot][x & 255] = (((dot ~mod+ 2) ^ 0x8000_0000) >> 2) ~mod- 0x2000_0000
+        q ~sat+= this.increment as base.u64
+        x ~sat+= 1
+    }
+    return ok
+}
+
+// M1. Fast path of predict! for unscaled steps (step_x == step_y == 1024),
+// called after its argument checks and field setup. It returns true after
+// writing exactly what the general path writes, or false, and then the
+// general path rewrites all of dst[.. 4 * w * h], the only bytes written
+// here. hring is used only here. ring is not written here: every predict!
+// call fills each ring slot before reading it, so ring contents are not
+// observable from one call to the next.
+// (1) Window. With step 1024, output column x has integer position xi + x
+// and a fixed phase px, output row y has tap row base yi + y and a fixed
+// phase py. The general path reads positions xi + x + t - 3 (t < 8, or
+// t == 3 alone when px == 0) and tap rows yi + y + lo_t ..= yi + y + hi_t
+// with lo_t and hi_t as in predict!. The window test puts all of them in
+// [x0, x1] and, less the 0x20_0003 row bias, in [first_y, last_y]. Then
+// every clamp in row! and predict! is the identity, and both paths read
+// the same samples.
+// (2) Horizontal. For px <> 0, row! stores H = floor((S + 2) / 4) for the
+// signed 8-tap sum S. With samples <= 255 (all high bytes zero) and the
+// absolute taps summing to <= 128, S + 0x8002 lies in [130, 65410], so
+// ((S + 0x8002) mod 2^16) >> 2 == H + 8192. The low 16 bits of the sum
+// need only the low 16 bits of each tap. For px == 0, tap 3 is 64, so
+// H = floor((64 * s + 2) / 4) = 16 * s. hring holds H + 8192.
+// (3) Vertical. predict! forms V = sum ring[r_t] * w_t mod 2^32 over the
+// slots r_t used here (tap 3 alone when py == 0). The same sum over hring
+// is V + 8192 * cs mod 2^32, cs the sum of those taps. rnd absorbs the
+// -8192 * cs, so the rounded, shifted and unbiased values are the same.
+// (4) Full-pel. With px == py == 0 and both tap-3 entries 64, H = 16 * s
+// and V = 1024 * s exactly for any 16-bit s, so the value is s << (10 - sh).
+// (5) The per-row length checks cannot fail inside the window. predict!
+// cannot fail after its argument checks, so ok is the same status.
+// Z1. The output row is the field this.vrow, not a local array, so it is
+// not zeroed on every call. No element is read before this call writes it.
+// It is read only under "if emit", at elements 2 * pi and 2 * pi + 1 for
+// pi < w >> 1 and, for odd w, w - 1: all below w. emit is set true at the
+// top of each window row and is still true at that read only (a) in the
+// full branch, whose loop has just written elements 0 .. w - 1, or (b) when
+// r >= vt in the other branch, where one of the three vertical loops has
+// just written elements 0 .. w - 1 (each starts at x = 0, ends at x = w).
+// So stale contents (an earlier call's, or uninitialized) are never read
+// and dst gets the same bytes. Only fast! uses vrow. rb and sv stay local:
+// their u8 loads would may-alias the other fields at the C level and could
+// add runtime alias checks to the vectorized row loops.
+// Revert Z1: restore the local "var vrow : array[256] base.u32" and
+// replace "this.vrow[" by "vrow[" in fast!.
+pri func inter_filter.fast!(src: roslice base.u8, stride: base.u32, first_y: base.u32, last_y: base.u32,
+        y: base.i32, w: base.u32, h: base.u32, k: base.u32[..= 5], compound: base.bool,
+        dst: slice base.u8) base.bool {
+    var wn : base.u32[..= 256]
+    var hn : base.u32[..= 256]
+    var qx : base.u64
+    var qy : base.u64
+    var xi : base.u32
+    var yi : base.u32
+    var px : base.u32[..= 15]
+    var py : base.u32[..= 15]
+    var wx : base.u32[..= 95]
+    var wy : base.u32[..= 95]
+    var lo_t : base.u32[..= 3]
+    var hi_t : base.u32[..= 7]
+    var vt : base.u32[..= 7]
+    var left : base.u32[..= 3]
+    var ncol : base.u32[..= 263]
+    var nrow : base.u32[..= 263]
+    var cx : base.u32
+    var ry : base.u32
+    var sy : base.u32
+    var bx : base.u64
+    var full : base.bool
+    var t : base.u32[..= 8]
+    var c : base.u32
+    var mag : base.u32
+    var c0 : base.u16
+    var c1 : base.u16
+    var c2 : base.u16
+    var c3 : base.u16
+    var c4 : base.u16
+    var c5 : base.u16
+    var c6 : base.u16
+    var c7 : base.u16
+    var e0 : base.u32
+    var e1 : base.u32
+    var e2 : base.u32
+    var e3 : base.u32
+    var e4 : base.u32
+    var e5 : base.u32
+    var e6 : base.u32
+    var e7 : base.u32
+    var f0 : base.u16
+    var f1 : base.u16
+    var f2 : base.u16
+    var f3 : base.u16
+    var f4 : base.u16
+    var f5 : base.u16
+    var f6 : base.u16
+    var f7 : base.u16
+    var vmag : base.u32
+    var rnd2 : base.u32
+    var split : base.bool
+    var a16 : base.u16
+    var b16 : base.u16
+    var rnd : base.u32
+    var sh : base.u32[..= 10]
+    var bias : base.u32
+    var sl : base.u32[..= 4]
+    var r : base.u32[..= 263]
+    var nr : base.u32[..= 263]
+    var rr : base.u32
+    var st : base.u32
+    var s : base.u32[..= 7]
+    var s0 : base.u32[..= 7]
+    var s1 : base.u32[..= 7]
+    var s2 : base.u32[..= 7]
+    var s3 : base.u32[..= 7]
+    var s4 : base.u32[..= 7]
+    var s5 : base.u32[..= 7]
+    var s6 : base.u32[..= 7]
+    var s7 : base.u32[..= 7]
+    var off : base.u64
+    var end : base.u64
+    var j : base.u32[..= 263]
+    var x : base.u32[..= 256]
+    var ob : base.u8
+    var dot : base.u32
+    var emit : base.bool
+    var np : base.u32[..= 128]
+    var pi : base.u32[..= 128]
+    var x2 : base.u32[..= 254]
+    var pair : base.u64
+    var out : slice base.u8
+    var nxt : slice base.u8
+    var edge : base.bool
+    var eok : base.bool
+    var hin : base.bool
+    var cy : base.u32
+    var cp : base.u32
+    var roff : base.u64
+    var cpos : base.u64
+    var ep : roslice base.u8
+    var es : base.u32
+    var rb : array[528] base.u8
+    var sv : array[264] base.u8
+
+    if (args.w == 0) or (args.w > 256) or (args.h == 0) or (args.h > 256) {
+        return false
+    }
+    wn = args.w
+    hn = args.h
+    qx = ((this.start as base.i64) + 0x8000_0000) as base.u64
+    qy = ((args.y as base.i64) + 0x8000_0000) as base.u64
+    xi = ((qx >> 10) & 0xFFFF_FFFF) as base.u32
+    yi = ((qy >> 10) & 0x7FFF_FFFF) as base.u32
+    px = ((qx >> 6) & 15) as base.u32
+    py = ((qy >> 6) & 15) as base.u32
+    wx = (this.taps * 16) + px
+    wy = (args.k * 16) + py
+    // The vertical tap span of predict!, which is 3 ..= 3 for phase 0.
+    lo_t = 0
+    hi_t = 7
+    vt = 7
+    if args.k == 3 {
+        lo_t = 3
+        hi_t = 4
+        vt = 1
+    } else if args.k >= 4 {
+        lo_t = 2
+        hi_t = 5
+        vt = 3
+    } else if args.k < 2 {
+        lo_t = 1
+        hi_t = 6
+        vt = 5
+    }
+    if py == 0 {
+        lo_t = 3
+        hi_t = 3
+        vt = 0
+    }
+    // Window: ncol columns from biased position cx, nrow tap rows from
+    // biased row ry, which is plane row sy.
+    left = 0
+    ncol = wn
+    if px <> 0 {
+        left = 3
+        ncol = wn + 7
+    }
+    nrow = hn + vt
+    cx = xi ~sat- left
+    ry = yi ~sat+ lo_t
+    sy = ry ~sat- 0x20_0003
+    // MC2: edge windows. Before MC2 any window outside [x0, x1] x [first_y,
+    // last_y] returned false (general path). Now such a window is built
+    // with the clamps of the general path, so every clamp of row! and
+    // predict! is reproduced and both paths again read the same samples:
+    // - hin is the negation of the two column tests of the old condition,
+    //   so the old condition is exactly (not hin) or (row tests).
+    // - Rows: window row r is biased tap row rr = ry + r, the same row
+    //   predict! filters (rows yi + lo_t ..= yi + h - 1 + hi_t, see (1)).
+    //   predict! reads plane row min(max(rr ~sat- B, first_y), last_y), B =
+    //   0x20_0003. As first_y <= last_y < 65536 (checked in predict!), this
+    //   equals min(max(rr, first_y + B), last_y + B) - B, which is cy - B.
+    // - Columns: with xi >= left (checked below, else return false), cx =
+    //   xi - left exactly, and window column j has biased position cx + j,
+    //   which is row!'s (i + t) - 3 for i = xi + x, j = x + t (px <> 0,
+    //   left = 3), or i = xi + x for j = x (px == 0, left = 0, tap 3). row!
+    //   reads min(max(that, x0), x1) - 0x20_0000, both in its interior path
+    //   (clamps are identities there) and its general loop. When hin holds
+    //   every cx + j lies in [x0, x1], so the row copy below is that read
+    //   (cx >= x0 >= 0x20_0000, so bx is exact). Otherwise each column is
+    //   read at its clamped position. rb then holds the same u16 samples as
+    //   the general path reads, and everything after the copy is unchanged.
+    // - Clamped positions lie inside the area predict! checked against
+    //   src.length(), so the new length checks cannot fail. If one did,
+    //   false is returned and the general path rewrites all of dst.
+    // Kill switch: eok = false (then this is the old test, byte for byte).
+    eok = true
+    hin = (xi >= (this.x0 ~sat+ left)) and ((cx ~sat+ ncol) <= (this.x1 ~sat+ 1))
+    edge = false
+    if (not hin) or (ry < (args.first_y ~sat+ 0x20_0003)) or ((sy ~sat+ nrow) > (args.last_y ~sat+ 1)) {
+        if (not eok) or (xi < left) {
+            return false
+        }
+        edge = true
+    }
+    bx = ((cx ~sat- 0x20_0000) as base.u64) * 2
+    // Guards for (2) and (4), from the table entries actually used.
+    t = 0
+    mag = 0
+    while t < 8 {
+        c = MC_SUBPEL[wx][t]
+        if c >= 0x8000_0000 {
+            c = 0 ~mod- c
+        }
+        mag ~sat+= c
+        t += 1
+    }
+    if px == 0 {
+        if MC_SUBPEL[wx][3] <> 64 {
+            return false
+        }
+    } else if mag > 128 {
+        return false
+    }
+    full = (px == 0) and (py == 0) and (MC_SUBPEL[wy][3] == 64)
+    c0 = (MC_SUBPEL[wx][0] & 0xFFFF) as base.u16
+    c1 = (MC_SUBPEL[wx][1] & 0xFFFF) as base.u16
+    c2 = (MC_SUBPEL[wx][2] & 0xFFFF) as base.u16
+    c3 = (MC_SUBPEL[wx][3] & 0xFFFF) as base.u16
+    c4 = (MC_SUBPEL[wx][4] & 0xFFFF) as base.u16
+    c5 = (MC_SUBPEL[wx][5] & 0xFFFF) as base.u16
+    c6 = (MC_SUBPEL[wx][6] & 0xFFFF) as base.u16
+    c7 = (MC_SUBPEL[wx][7] & 0xFFFF) as base.u16
+    e0 = MC_SUBPEL[wy][0]
+    e1 = MC_SUBPEL[wy][1]
+    e2 = MC_SUBPEL[wy][2]
+    e3 = MC_SUBPEL[wy][3]
+    e4 = MC_SUBPEL[wy][4]
+    e5 = MC_SUBPEL[wy][5]
+    e6 = MC_SUBPEL[wy][6]
+    e7 = MC_SUBPEL[wy][7]
+    rnd = 512
+    sh = 10
+    bias = 0x0020_0000
+    sl = 0
+    if args.compound {
+        rnd = 32
+        sh = 6
+        bias = 0x0200_0000
+        sl = 4
+    }
+    if py == 0 {
+        rnd ~mod-= e3 ~mod* 8192
+    } else {
+        rnd ~mod-= (((((((e0 ~mod+ e1) ~mod+ e2) ~mod+ e3) ~mod+ e4) ~mod+ e5) ~mod+ e6) ~mod+ e7) ~mod* 8192
+    }
+    // Range proof for the horizontal ring buffer
+    // with a bound of 256. Every hring entry is <= 16383 (both
+    // writers: ((v & 0xFFFF) >> 2), or (s << 4) + 8192 with s <= 255), so
+    // h = 128 a + b with a = h >> 7 and b = h & 127 both <= 127. With vmag =
+    // sum of |e_t| <= 256, A = sum a_t e_t and B = sum b_t e_t satisfy |A|,
+    // |B| <= 127 * 256 = 32512 < 2^15, so the u16 sums a16, b16 (products
+    // and sums mod 2^16 need only f_t = e_t mod 2^16) give a16 ^ 0x8000 =
+    // A + 0x8000 and b16 ^ 0x8000 = B + 0x8000 exactly. Then dot' = 128 (A +
+    // 0x8000) + (B + 0x8000) = D + 0x40_8000 with D = sum h_t e_t = 128 A + B,
+    // and the old dot is D mod 2^32, so dot' + rnd2 = dot + rnd (mod 2^32)
+    // for rnd2 = rnd - 0x40_8000: vrow gets the same values. The 6-tap form
+    // uses the same taps as the old 6-tap loop (e0 = e7 = 0). Kill switch:
+    // split = false.
+    t = 0
+    vmag = 0
+    while t < 8 {
+        c = MC_SUBPEL[wy][t]
+        if c >= 0x8000_0000 {
+            c = 0 ~mod- c
+        }
+        vmag ~sat+= c
+        t += 1
+    }
+    split = vmag <= 256
+    rnd2 = rnd ~mod- 0x0040_8000
+    f0 = (e0 & 0xFFFF) as base.u16
+    f1 = (e1 & 0xFFFF) as base.u16
+    f2 = (e2 & 0xFFFF) as base.u16
+    f3 = (e3 & 0xFFFF) as base.u16
+    f4 = (e4 & 0xFFFF) as base.u16
+    f5 = (e5 & 0xFFFF) as base.u16
+    f6 = (e6 & 0xFFFF) as base.u16
+    f7 = (e7 & 0xFFFF) as base.u16
+    np = wn >> 1
+    out = args.dst
+    r = 0
+    while (r < nrow) and (r < 263) {
+        nr = r + 1
+        rr = ry ~mod+ r
+        // MC2: roff is the byte offset of the plane row (clamped if edge).
+        // Not edge: the old off below, split as (row * stride) ~sat+ bx.
+        if edge {
+            cy = rr.max(no_less_than: args.first_y ~sat+ 0x20_0003)
+            cy = cy.min(no_more_than: args.last_y ~sat+ 0x20_0003)
+            roff = ((cy ~sat- 0x20_0003) as base.u64) * (args.stride as base.u64)
+        } else {
+            roff = ((sy ~mod+ r) as base.u64) ~mod* (args.stride as base.u64)
+        }
+        if hin {
+            off = roff ~sat+ bx
+            end = off ~sat+ ((ncol as base.u64) * 2)
+            if (off > end) or (end > args.src.length()) {
+                return false
+            }
+            rb[..].copy_from_slice!(s: args.src[off .. end])
+        } else {
+            // MC2: each window column at its clamped position, as row!.
+            j = 0
+            while (j < ncol) and (j < 263) {
+                cp = cx ~sat+ j
+                cp = cp.max(no_less_than: this.x0)
+                cp = cp.min(no_more_than: this.x1)
+                cpos = roff ~sat+ (((cp ~sat- 0x20_0000) as base.u64) * 2)
+                if cpos > args.src.length() {
+                    return false
+                }
+                ep = args.src[cpos ..]
+                if ep.length() < 2 {
+                    return false
+                }
+                es = ep.peek_u16le() as base.u32
+                rb[j * 2] = (es & 0xFF) as base.u8
+                rb[(j * 2) + 1] = ((es >> 8) & 0xFF) as base.u8
+                j += 1
+            }
+        }
+        emit = true
+        if full {
+            x = 0
+            while (x < wn) and (x < 256) {
+                this.vrow[x] = ((rb[x * 2] as base.u32) | ((rb[(x * 2) + 1] as base.u32) << 8)) ~mod<< sl
+                x += 1
+            }
+        } else {
+            ob = 0
+            j = 0
+            while (j < ncol) and (j < 263) {
+                sv[j] = rb[j * 2]
+                ob |= rb[(j * 2) + 1]
+                j += 1
+            }
+            if ob <> 0 {
+                return false
+            }
+            s = rr & 7
+            x = 0
+            if px <> 0 {
+                while (x < wn) and (x < 256) {
+                    dot = (sv[x] as base.u32) ~mod* (c0 as base.u32)
+                    dot ~mod+= (sv[x + 1] as base.u32) ~mod* (c1 as base.u32)
+                    dot ~mod+= (sv[x + 2] as base.u32) ~mod* (c2 as base.u32)
+                    dot ~mod+= (sv[x + 3] as base.u32) ~mod* (c3 as base.u32)
+                    dot ~mod+= (sv[x + 4] as base.u32) ~mod* (c4 as base.u32)
+                    dot ~mod+= (sv[x + 5] as base.u32) ~mod* (c5 as base.u32)
+                    dot ~mod+= (sv[x + 6] as base.u32) ~mod* (c6 as base.u32)
+                    dot ~mod+= (sv[x + 7] as base.u32) ~mod* (c7 as base.u32)
+                    this.hring[s][x] = (((dot ~mod+ 0x8002) & 0xFFFF) >> 2) as base.u16
+                    x += 1
+                }
+            } else {
+                while (x < wn) and (x < 256) {
+                    this.hring[s][x] = (((sv[x] as base.u32) << 4) + 8192) as base.u16
+                    x += 1
+                }
+            }
+            // Window row r completes output row r - vt. Its tap rows are
+            // those of predict!, start = rr - hi_t.
+            emit = r >= vt
+            if emit {
+                st = rr ~mod- hi_t
+                x = 0
+                if py <> 0 {
+                    s0 = (st ~mod+ lo_t) & 7
+                    s1 = (st ~mod+ lo_t.max(no_less_than: 1)) & 7
+                    s2 = (st ~mod+ lo_t.max(no_less_than: 2)) & 7
+                    s3 = (st ~mod+ 3) & 7
+                    s4 = (st ~mod+ hi_t.min(no_more_than: 4)) & 7
+                    s5 = (st ~mod+ hi_t.min(no_more_than: 5)) & 7
+                    s6 = (st ~mod+ hi_t.min(no_more_than: 6)) & 7
+                    s7 = (st ~mod+ hi_t) & 7
+                    if split and (e0 == 0) and (e7 == 0) {
+                        // M4: 6 taps in u16 lanes (proof above).
+                        while (x < wn) and (x < 256) {
+                            a16 = (this.hring[s1][x] >> 7) ~mod* f1
+                            a16 ~mod+= (this.hring[s2][x] >> 7) ~mod* f2
+                            a16 ~mod+= (this.hring[s3][x] >> 7) ~mod* f3
+                            a16 ~mod+= (this.hring[s4][x] >> 7) ~mod* f4
+                            a16 ~mod+= (this.hring[s5][x] >> 7) ~mod* f5
+                            a16 ~mod+= (this.hring[s6][x] >> 7) ~mod* f6
+                            b16 = (this.hring[s1][x] & 127) ~mod* f1
+                            b16 ~mod+= (this.hring[s2][x] & 127) ~mod* f2
+                            b16 ~mod+= (this.hring[s3][x] & 127) ~mod* f3
+                            b16 ~mod+= (this.hring[s4][x] & 127) ~mod* f4
+                            b16 ~mod+= (this.hring[s5][x] & 127) ~mod* f5
+                            b16 ~mod+= (this.hring[s6][x] & 127) ~mod* f6
+                            dot = (((a16 ^ 0x8000) as base.u32) ~mod<< 7) ~mod+ ((b16 ^ 0x8000) as base.u32)
+                            this.vrow[x] = (((dot ~mod+ rnd2) ^ 0x8000_0000) >> sh) ~mod- bias
+                            x += 1
+                        }
+                    } else if split {
+                        // M4: 8 taps in u16 lanes (proof above).
+                        while (x < wn) and (x < 256) {
+                            a16 = (this.hring[s0][x] >> 7) ~mod* f0
+                            a16 ~mod+= (this.hring[s1][x] >> 7) ~mod* f1
+                            a16 ~mod+= (this.hring[s2][x] >> 7) ~mod* f2
+                            a16 ~mod+= (this.hring[s3][x] >> 7) ~mod* f3
+                            a16 ~mod+= (this.hring[s4][x] >> 7) ~mod* f4
+                            a16 ~mod+= (this.hring[s5][x] >> 7) ~mod* f5
+                            a16 ~mod+= (this.hring[s6][x] >> 7) ~mod* f6
+                            a16 ~mod+= (this.hring[s7][x] >> 7) ~mod* f7
+                            b16 = (this.hring[s0][x] & 127) ~mod* f0
+                            b16 ~mod+= (this.hring[s1][x] & 127) ~mod* f1
+                            b16 ~mod+= (this.hring[s2][x] & 127) ~mod* f2
+                            b16 ~mod+= (this.hring[s3][x] & 127) ~mod* f3
+                            b16 ~mod+= (this.hring[s4][x] & 127) ~mod* f4
+                            b16 ~mod+= (this.hring[s5][x] & 127) ~mod* f5
+                            b16 ~mod+= (this.hring[s6][x] & 127) ~mod* f6
+                            b16 ~mod+= (this.hring[s7][x] & 127) ~mod* f7
+                            dot = (((a16 ^ 0x8000) as base.u32) ~mod<< 7) ~mod+ ((b16 ^ 0x8000) as base.u32)
+                            this.vrow[x] = (((dot ~mod+ rnd2) ^ 0x8000_0000) >> sh) ~mod- bias
+                            x += 1
+                        }
+                    } else if (e0 == 0) and (e7 == 0) {
+                        // Taps 0 and 7 add zero modulo 2^32.
+                        while (x < wn) and (x < 256) {
+                            dot = (this.hring[s1][x] as base.u32) ~mod* e1
+                            dot ~mod+= (this.hring[s2][x] as base.u32) ~mod* e2
+                            dot ~mod+= (this.hring[s3][x] as base.u32) ~mod* e3
+                            dot ~mod+= (this.hring[s4][x] as base.u32) ~mod* e4
+                            dot ~mod+= (this.hring[s5][x] as base.u32) ~mod* e5
+                            dot ~mod+= (this.hring[s6][x] as base.u32) ~mod* e6
+                            this.vrow[x] = (((dot ~mod+ rnd) ^ 0x8000_0000) >> sh) ~mod- bias
+                            x += 1
+                        }
+                    } else {
+                        while (x < wn) and (x < 256) {
+                            dot = (this.hring[s0][x] as base.u32) ~mod* e0
+                            dot ~mod+= (this.hring[s1][x] as base.u32) ~mod* e1
+                            dot ~mod+= (this.hring[s2][x] as base.u32) ~mod* e2
+                            dot ~mod+= (this.hring[s3][x] as base.u32) ~mod* e3
+                            dot ~mod+= (this.hring[s4][x] as base.u32) ~mod* e4
+                            dot ~mod+= (this.hring[s5][x] as base.u32) ~mod* e5
+                            dot ~mod+= (this.hring[s6][x] as base.u32) ~mod* e6
+                            dot ~mod+= (this.hring[s7][x] as base.u32) ~mod* e7
+                            this.vrow[x] = (((dot ~mod+ rnd) ^ 0x8000_0000) >> sh) ~mod- bias
+                            x += 1
+                        }
+                    }
+                } else {
+                    // hi_t == 3, so tap 3 is row rr, in slot s.
+                    while (x < wn) and (x < 256) {
+                        dot = (this.hring[s][x] as base.u32) ~mod* e3
+                        this.vrow[x] = (((dot ~mod+ rnd) ^ 0x8000_0000) >> sh) ~mod- bias
+                        x += 1
+                    }
+                }
+            }
+        }
+        if emit {
+            // The same bytes as w successive poke_u32le! calls.
+            pi = 0
+            while (pi < np) and (pi < 128) {
+                x2 = pi * 2
+                pair = (this.vrow[x2] as base.u64) | ((this.vrow[x2 + 1] as base.u64) << 32)
+                if out.length() < 8 {
+                    return false
+                }
+                nxt = out[8 ..]
+                out.poke_u64le!(a: pair)
+                out = nxt
+                pi += 1
+            }
+            if (wn & 1) <> 0 {
+                if out.length() < 4 {
+                    return false
+                }
+                nxt = out[4 ..]
+                out.poke_u32le!(a: this.vrow[(wn ~mod- 1) & 255])
+                out = nxt
+            }
+        }
+        r = nr
+    }
+    return true
+}
+
+// Reference samples are little endian u16, origin at plane (0,0).
+// The output plane is packed signed little endian i32, before post-round
+// and clipping. It retains four fractional bits for compound predictors.
+// The reference and prediction buffers must not overlap.
+pub func inter_filter.predict!(src: roslice base.u8, stride: base.u32,
+        first_x: base.u32, first_y: base.u32, last_x: base.u32, last_y: base.u32,
+        x: base.i32, y: base.i32, step_x: base.u32, step_y: base.u32,
+        w: base.u32, h: base.u32, interp: base.u32, compound: base.bool,
+        dst: slice base.u8) base.status {
+    var k : base.u32[..= 5]
+    var y : base.u32
+    var q : base.u64
+    var start : base.u32
+    var ready : base.u32
+    var source_y : base.u32
+    var offset : base.u64
+    var status : base.status
+    var phase : base.u32[..= 15]
+    var which : base.u32[..= 95]
+    var x : base.u32
+    var dot : base.u32
+    var out : slice base.u8
+    var lo_t : base.u32[..= 3]
+    var hi_t : base.u32[..= 7]
+    var rnd : base.u32
+    var sh : base.u32[..= 10]
+    var bias : base.u32
+    var r0 : base.u32[..= 7]
+    var r1 : base.u32[..= 7]
+    var r2 : base.u32[..= 7]
+    var r3 : base.u32[..= 7]
+    var r4 : base.u32[..= 7]
+    var r5 : base.u32[..= 7]
+    var r6 : base.u32[..= 7]
+    var r7 : base.u32[..= 7]
+    var w0 : base.u32
+    var w1 : base.u32
+    var w2 : base.u32
+    var w3 : base.u32
+    var w4 : base.u32
+    var w5 : base.u32
+    var w6 : base.u32
+    var w7 : base.u32
+    var done : base.bool
+    if (args.w == 0) or (args.h == 0) or (args.w > 256) or (args.h > 256) or
+            (args.first_x > args.last_x) or (args.first_y > args.last_y) or
+            (args.last_x >= 65536) or (args.last_y >= 65536) or
+            (args.interp > 3) or (args.step_x > 0x1_0000) or (args.step_y > 0x1_0000) {
+        return "#bad AV2 prediction"
+    }
+    if (args.stride < ((args.last_x + 1) * 2)) or
+            (args.src.length() < (((args.last_y as base.u64) * (args.stride as base.u64)) +
+            (((args.last_x as base.u64) + 1) * 2))) or
+            (args.dst.length() < ((args.w as base.u64) * (args.h as base.u64) * 4)) {
+        return "#bad AV2 prediction"
+    }
+    this.x0 = args.first_x ~sat+ 0x20_0000
+    this.x1 = args.last_x + 0x20_0000
+    this.columns = args.w
+    this.taps = args.interp
+    k = args.interp
+    if args.interp < 3 {
+        if args.w <= 4 {
+            this.taps = 4 + (args.interp & 1)
+        }
+        if args.h <= 4 {
+            k = 4 + (args.interp & 1)
+        }
+    }
+    this.increment = args.step_x
+    this.start = args.x
+    out = args.dst
+    q = ((args.y as base.i64) + 0x8000_0000) as base.u64
+    // Vertical taps lo_t ..= hi_t. MC_SUBPEL rows k * 16 + phase are zero
+    // outside them for every phase: taps 1 ..= 6 for k = 0 and 1, all for
+    // k = 2, 3 ..= 4 for k = 3 and 2 ..= 5 for k = 4 and 5. Phase 0 rows
+    // have only tap 3. A step that is a multiple of 1024 keeps the phase
+    // of the first row. A zero tap adds zero modulo 2^32 whatever its row
+    // holds, so rows outside the span are not filtered. The taps below are
+    // clamped to the span, so they read only rows filtered in this call.
+    lo_t = 0
+    hi_t = 7
+    if k == 3 {
+        lo_t = 3
+        hi_t = 4
+    } else if k >= 4 {
+        lo_t = 2
+        hi_t = 5
+    } else if k < 2 {
+        lo_t = 1
+        hi_t = 6
+    }
+    if ((args.step_y & 0x3FF) == 0) and (((q >> 6) & 15) == 0) {
+        lo_t = 3
+        hi_t = 3
+    }
+    // Identical to the per-sample choice between 2^6 and 2^10 rounding.
+    rnd = 512
+    sh = 10
+    bias = 0x0020_0000
+    if args.compound {
+        rnd = 32
+        sh = 6
+        bias = 0x0200_0000
+    }
+    // M1: unscaled fast path, exact by the proof at inter_filter.fast!.
+    // Kill switch: change 1024 to 0x1_0001 in the step_x test below
+    // (step_x <= 0x1_0000 here, so the call is then never made).
+    if (args.step_x == 1024) and (args.step_y == 1024) {
+        if (args.w & 3) == 0 {
+            if not this.stripes_set {
+                choose stripes = [stripes_sse42, stripes]
+                this.stripes_set = true
+            }
+            done = this.stripes!(src: args.src, stride: args.stride,
+                    low: args.first_y, high: args.last_y, y: args.y,
+                    rows: args.h, vertical: k, compound: args.compound, dst: args.dst)
+            if done {
+                return ok
+            }
+        }
+        done = this.fast!(src: args.src, stride: args.stride, first_y: args.first_y, last_y: args.last_y,
+                y: args.y, w: args.w, h: args.h, k: k, compound: args.compound, dst: args.dst)
+        if done {
+            return ok
+        }
+    }
+    while y < 256 {
+        if y >= args.h {
+            break
+        }
+        start = ((q >> 10) & 0x7FFF_FFFF) as base.u32
+        phase = ((q >> 6) & 15) as base.u32
+        which = (k * 16) + phase
+        // Rows below start + lo_t were filtered earlier or are never read.
+        // The start is nondecreasing and hi_t - lo_t < 8, so each row in
+        // start + lo_t ..= start + hi_t below ready still holds its slot.
+        if ready < (start ~sat+ lo_t) {
+            ready = start ~sat+ lo_t
+        }
+        while ready < (start ~sat+ (hi_t + 1)) {
+            source_y = ready ~sat- 0x20_0003
+            source_y = source_y.max(no_less_than: args.first_y)
+            source_y = source_y.min(no_more_than: args.last_y)
+            offset = (source_y as base.u64) * (args.stride as base.u64)
+            if offset > args.src.length() {
+                return "#bad AV2 prediction"
+            }
+            status = this.row!(src: args.src[offset ..], slot: ready & 7)
+            if not status.is_ok() {
+                return status
+            }
+            ready ~sat+= 1
+        }
+        x = 0
+        if phase == 0 {
+            r3 = (start ~mod+ 3) & 7
+            w3 = MC_SUBPEL[which][3]
+            while x < 256 {
+                if x >= args.w {
+                    break
+                }
+                dot = this.ring[r3][x & 255] ~mod* w3
+                dot = (((dot ~mod+ rnd) ^ 0x8000_0000) >> sh) ~mod- bias
+                if out.length() < 4 {
+                    return "#bad AV2 prediction"
+                }
+                out.poke_u32le!(a: dot)
+                if out.length() < 4 {
+                    return "#bad AV2 prediction"
+                }
+                out = out[4 ..]
+                x ~sat+= 1
+            }
+        } else {
+            r0 = (start ~mod+ lo_t) & 7
+            r1 = (start ~mod+ lo_t.max(no_less_than: 1)) & 7
+            r2 = (start ~mod+ lo_t.max(no_less_than: 2)) & 7
+            r3 = (start ~mod+ 3) & 7
+            r4 = (start ~mod+ hi_t.min(no_more_than: 4)) & 7
+            r5 = (start ~mod+ hi_t.min(no_more_than: 5)) & 7
+            r6 = (start ~mod+ hi_t.min(no_more_than: 6)) & 7
+            r7 = (start ~mod+ hi_t) & 7
+            w0 = MC_SUBPEL[which][0]
+            w1 = MC_SUBPEL[which][1]
+            w2 = MC_SUBPEL[which][2]
+            w3 = MC_SUBPEL[which][3]
+            w4 = MC_SUBPEL[which][4]
+            w5 = MC_SUBPEL[which][5]
+            w6 = MC_SUBPEL[which][6]
+            w7 = MC_SUBPEL[which][7]
+            while x < 256 {
+                if x >= args.w {
+                    break
+                }
+                dot = this.ring[r0][x & 255] ~mod* w0
+                dot ~mod+= this.ring[r1][x & 255] ~mod* w1
+                dot ~mod+= this.ring[r2][x & 255] ~mod* w2
+                dot ~mod+= this.ring[r3][x & 255] ~mod* w3
+                dot ~mod+= this.ring[r4][x & 255] ~mod* w4
+                dot ~mod+= this.ring[r5][x & 255] ~mod* w5
+                dot ~mod+= this.ring[r6][x & 255] ~mod* w6
+                dot ~mod+= this.ring[r7][x & 255] ~mod* w7
+                dot = (((dot ~mod+ rnd) ^ 0x8000_0000) >> sh) ~mod- bias
+                if out.length() < 4 {
+                    return "#bad AV2 prediction"
+                }
+                out.poke_u32le!(a: dot)
+                if out.length() < 4 {
+                    return "#bad AV2 prediction"
+                }
+                out = out[4 ..]
+                x ~sat+= 1
+            }
+        }
+        q ~sat+= args.step_y as base.u64
+        y ~sat+= 1
+    }
+    return ok
+}
+
+// §7.13.3.17, one axis. Frame extents are in luma pixels, position in
+// plane samples. A prescaled displacement has four fractional bits, a
+// normal one three. Signed rounding here is distinct from filter rounding.
+pub func inter_filter.scale_axis!(ref_extent: base.u32, extent: base.u32, position: base.i32,
+        mv: base.i32, subsampled: base.bool, prescaled: base.bool) base.status {
+    var pos : base.i64
+    var ratio : base.u64
+    var delta : base.i64[-0x1_0000_0000 ..= 0x1_0000_0000]
+    var center : base.i64
+    var scaled : base.i64
+    var start : base.i64
+    // Build the i32 minimum in signed i64 arithmetic. Some C targets
+    // interpret the decimal magnitude 2147483648 as unsigned.
+    var i32_min : base.i64[-0x8000_0000 ..= 0]
+    i32_min = -0x7FFF_FFFF
+    i32_min -= 1
+    pos = args.position as base.i64
+    if (args.extent < 1) or (args.extent > 65536) or (args.ref_extent < 1) or
+            (args.ref_extent > 65536) or (pos < (0 - 65536)) or (pos > 65536) {
+        return "#bad AV2 prediction"
+    }
+    // Equal extents: e * 16384 <= e * 16384 + (e >> 1) < (e * 16384) + e,
+    // so the quotient is exactly 16384 and the division can be skipped.
+    if args.ref_extent == args.extent {
+        ratio = 16384
+    } else {
+        ratio = (((args.ref_extent as base.u64) * 16384) +
+                ((args.extent as base.u64) >> 1)) / (args.extent as base.u64)
+    }
+    if ratio > 0x4000_0000 {
+        return "#bad AV2 prediction"
+    }
+    delta = args.mv as base.i64
+    if args.prescaled {
+        if args.subsampled {
+            if delta < 0 {
+                delta = 0 - ((1 - delta) / 2)
+            } else {
+                delta = (delta + 1) / 2
+            }
+        }
+    } else if not args.subsampled {
+        delta *= 2
+    }
+    center = (pos * 16) + delta + 8
+    scaled = (center * (ratio as base.i64)) - 131072
+    if scaled < 0 {
+        start = 32 - ((128 - scaled) / 256)
+    } else {
+        start = 32 + ((scaled + 128) / 256)
+    }
+    if start < -0x7FFF_FFFF {
+        if start <> i32_min {
+            return "#bad AV2 prediction"
+        }
+        this.axis_origin = i32_min as base.i32
+    } else if start > 0x7FFF_FFFF {
+        return "#bad AV2 prediction"
+    } else {
+        this.axis_origin = start as base.i32
+    }
+    this.axis_increment = ((ratio + 8) >> 4) as base.u32
+    return ok
+}
+
+pub func inter_filter.origin() base.i32 {
+    return this.axis_origin
+}
+
+pub func inter_filter.step() base.u32 {
+    return this.axis_increment
+}
+
+// AV2 §7.13.3.18 unscaled interpolation. Choose once per worker.
+// Other architectures retain fast! and the fully general path.
+pri func inter_filter.stripes!(src: roslice base.u8, stride: base.u32, low: base.u32, high: base.u32,
+        y: base.i32, rows: base.u32[..= 256], vertical: base.u32[..= 5], compound: base.bool,
+        dst: slice base.u8) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func inter_filter.bytes2(row: base.u32[..= 95], tap: base.u32[..= 6]) base.u16 {
+    return ((MC_SUBPEL[args.row][args.tap] & 255) |
+           ((MC_SUBPEL[args.row][args.tap + 1] & 255) << 8)) as base.u16
+}
+
+pri func inter_filter.words2(row: base.u32[..= 95], tap: base.u32[..= 6]) base.u32 {
+    return (MC_SUBPEL[args.row][args.tap] & 65535) |
+           (MC_SUBPEL[args.row][args.tap + 1] ~mod<< 16)
+}
+
+// Eight columns or a four-column tail. Widened bytes use each tap
+// pair once. Sum |tap| <= 120, so neither the pair instructions nor
+// the signed 16-bit row sum can saturate on any unsigned byte stream.
+// Up to 10 bits split each sample into L + 256*U. Rounding the low
+// sum first and adding 64 times the high sum is exact. The OR of all
+// source words guards the 10-bit limit. Higher values fall back, with
+// every output overwritten. The caller has validated the full rectangle
+// and requires disjoint source and destination, including on fallback.
+pri func inter_filter.stripes_sse42!(src: roslice base.u8, stride: base.u32, low: base.u32, high: base.u32,
+        y: base.i32, rows: base.u32[..= 256], vertical: base.u32[..= 5], compound: base.bool,
+        dst: slice base.u8) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var u : base.x86_sse42_utility
+    var g0 : base.x86_m128i
+    var g1 : base.x86_m128i
+    var g2 : base.x86_m128i
+    var g3 : base.x86_m128i
+    var h0 : base.x86_m128i
+    var h1 : base.x86_m128i
+    var h2 : base.x86_m128i
+    var h3 : base.x86_m128i
+    var v0 : base.x86_m128i
+    var v1 : base.x86_m128i
+    var v2 : base.x86_m128i
+    var v3 : base.x86_m128i
+    var r0 : base.x86_m128i
+    var r1 : base.x86_m128i
+    var r2 : base.x86_m128i
+    var r3 : base.x86_m128i
+    var r4 : base.x86_m128i
+    var r5 : base.x86_m128i
+    var r6 : base.x86_m128i
+    var r7 : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var upper : base.x86_m128i
+    var hi : base.x86_m128i
+    var high_dot : base.x86_m128i
+    var rnd : base.x86_m128i
+    var span : base.u32[..= 16]
+    var offset : base.u8
+    var qx : base.u32
+    var qy : base.u32
+    var left : base.u32
+    var top : base.u32
+    var x : base.u32
+    var want : base.u32
+    var base_x : base.u32
+    var y : base.u32[..= 263]
+    var base_y : base.u32
+    var halo : base.u32[..= 7]
+    var tail : base.bool
+    var tx : base.u32[..= 95]
+    var ty : base.u32[..= 95]
+    var last : base.u32[..= 7]
+    var pos : base.u64
+    var index : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+
+    base_x = (this.x1 ~sat- this.x0) ~sat+ 1
+    span = base_x.min(no_more_than: 16)
+    if span < 8 {
+        return false
+    }
+    qx = ((this.start as base.i64) + 0x8000_0000) as base.u32
+    qy = ((args.y as base.i64) + 0x8000_0000) as base.u32
+    tx = (this.taps * 16) + ((qx >> 6) & 15)
+    ty = (args.vertical * 16) + ((qy >> 6) & 15)
+    left = qx >> 10
+    if (tx & 15) <> 0 {
+        if left < 3 {
+            return false
+        }
+        left -= 3
+        h0 = u.make_m128i_repeat_u16(a: this.bytes2(row: tx, tap: 0))
+        h1 = u.make_m128i_repeat_u16(a: this.bytes2(row: tx, tap: 2))
+        h2 = u.make_m128i_repeat_u16(a: this.bytes2(row: tx, tap: 4))
+        h3 = u.make_m128i_repeat_u16(a: this.bytes2(row: tx, tap: 6))
+    }
+    // Use the last pair on the newest rows. For an integer ordinate,
+    // a zero coefficient on the older row leaves only 64 * current.
+    top = (qy >> 10) + 3
+    if (ty & 15) == 0 {
+        v0 = u.make_m128i_repeat_u32(a: 0x0040_0000)
+    } else {
+        last = 7
+        if args.vertical == 3 {
+            last = 4
+        } else if args.vertical >= 4 {
+            last = 5
+        } else if args.vertical < 2 {
+            last = 6
+        }
+        top ~sat-= last ~sat- 4
+        halo = (last * 2) ~sat- 7
+        v0 = u.make_m128i_repeat_u32(a: this.words2(row: ty, tap: last ~sat- 1))
+        v1 = u.make_m128i_repeat_u32(a: this.words2(row: ty, tap: last ~sat- 3))
+        v2 = u.make_m128i_repeat_u32(a: this.words2(row: ty, tap: last ~sat- 5))
+        v3 = u.make_m128i_repeat_u32(a: this.words2(row: ty, tap: 0))
+    }
+    // H = floor((sum + 2)/4), |H| <= 30690. Consequently V is
+    // within +/-3682800 and 2^22 moves it into the unsigned range.
+    rnd = u.make_m128i_repeat_u32(a: 0x0040_0200)
+    if args.compound {
+        rnd = u.make_m128i_repeat_u32(a: 0x0040_0020)
+    }
+    upper = u.make_m128i_zeroes()
+    while x < this.columns {
+        tail = (this.columns ~sat- x) == 4
+        want = left ~sat+ x
+        base_x = want.max(no_less_than: this.x0).min(no_more_than: (this.x1 ~sat+ 1) ~sat- span)
+        // The two eight-sample reads stay inside the clipping area.
+        // For spans 8..15 they overlap. Map the first eight columns to
+        // the first load and the rest to the second. Incorporate the
+        // clamp into the four gather masks once per stripe, including
+        // refinement windows where the prediction exceeds the reference.
+        base_y = (want ~sat+ 16) ~sat- base_x
+        offset = base_y.min(no_more_than: 32) as base.u8
+        a = u.make_m128i_multiple_u64(a00: 0x0706_0504_0302_0100, a01: 0x0F0E_0D0C_0B0A_0908)
+        a = a._mm_add_epi8(b: u.make_m128i_repeat_u8(a: offset))
+        b = u.make_m128i_repeat_u8(a: 16)
+        a = a._mm_max_epu8(b: b)._mm_min_epu8(b: u.make_m128i_repeat_u8(a: (span + 15) as base.u8))
+        a = a._mm_sub_epi8(b: b)
+        if span < 16 {
+            b = u.make_m128i_repeat_u8(a: 8)
+            c = a._mm_min_epu8(b: b)._mm_cmpeq_epi8(b: b)
+            a = a._mm_add_epi8(b: c._mm_and_si128(b: u.make_m128i_repeat_u8(a: (16 - span) as base.u8)))
+        }
+        if (tx & 15) == 0 {
+            g0 = a
+        } else {
+            b = u.make_m128i_multiple_u64(a00: 0x0403_0302_0201_0100, a01: 0x0807_0706_0605_0504)
+            g0 = a._mm_shuffle_epi8(b: b)
+            g1 = a._mm_shuffle_epi8(b: b._mm_add_epi8(b: u.make_m128i_repeat_u8(a: 2)))
+            g2 = a._mm_shuffle_epi8(b: b._mm_add_epi8(b: u.make_m128i_repeat_u8(a: 4)))
+            g3 = a._mm_shuffle_epi8(b: b._mm_add_epi8(b: u.make_m128i_repeat_u8(a: 6)))
+        }
+        index = (x as base.u64) * 4
+        y = 0
+        while (y < (args.rows + halo)) and (y < 263) {
+            base_y = (top ~sat+ y) ~sat- 0x20_0003
+            base_y = base_y.max(no_less_than: args.low).min(no_more_than: args.high)
+            pos = ((base_y as base.u64) * (args.stride as base.u64)) ~sat+ (((base_x ~sat- 0x20_0000) as base.u64) * 2)
+            if pos > args.src.length() {
+                return false
+            }
+            src = args.src[pos ..]
+            if src.length() < 16 {
+                return false
+            }
+            a = u.make_m128i_slice128(a: src)
+            pos = ((span ~sat- 8) as base.u64) * 2
+            if pos > src.length() {
+                return false
+            }
+            src = src[pos ..]
+            if src.length() < 16 {
+                return false
+            }
+            b = u.make_m128i_slice128(a: src)
+            c = a._mm_or_si128(b: b)
+            upper = upper._mm_or_si128(b: c)
+            c = c._mm_or_si128(b: c._mm_srli_si128(imm8: 8))
+            high_dot = u.make_m128i_zeroes()
+            if (c.truncate_u64() & 0xFF00_FF00_FF00_FF00) <> 0 {
+                hi = a._mm_srli_epi16(imm8: 8)._mm_packus_epi16(b: b._mm_srli_epi16(imm8: 8))
+                c = u.make_m128i_repeat_u16(a: 255)
+                a = a._mm_and_si128(b: c)
+                b = b._mm_and_si128(b: c)
+                if (tx & 15) == 0 {
+                    high_dot = hi._mm_shuffle_epi8(b: g0)._mm_unpacklo_epi8(b: u.make_m128i_zeroes())._mm_slli_epi16(imm8: 12)
+                } else {
+                    c = hi._mm_shuffle_epi8(b: g0)._mm_maddubs_epi16(b: h0)
+                    d = hi._mm_shuffle_epi8(b: g1)._mm_maddubs_epi16(b: h1)
+                    high_dot = c._mm_add_epi16(b: d)
+                    c = hi._mm_shuffle_epi8(b: g2)._mm_maddubs_epi16(b: h2)
+                    d = hi._mm_shuffle_epi8(b: g3)._mm_maddubs_epi16(b: h3)
+                    high_dot = high_dot._mm_add_epi16(b: c._mm_add_epi16(b: d))._mm_slli_epi16(imm8: 6)
+                }
+            }
+            a = a._mm_packus_epi16(b: b)
+            if (tx & 15) == 0 {
+                a = a._mm_shuffle_epi8(b: g0)
+                r7 = a._mm_unpacklo_epi8(b: u.make_m128i_zeroes())._mm_slli_epi16(imm8: 4)
+            } else {
+                b = a._mm_shuffle_epi8(b: g1)._mm_maddubs_epi16(b: h1)
+                c = a._mm_shuffle_epi8(b: g2)._mm_maddubs_epi16(b: h2)
+                d = a._mm_shuffle_epi8(b: g3)._mm_maddubs_epi16(b: h3)
+                a = a._mm_shuffle_epi8(b: g0)._mm_maddubs_epi16(b: h0)
+                a = a._mm_add_epi16(b: b)._mm_add_epi16(b: c._mm_add_epi16(b: d))
+                a = a._mm_add_epi16(b: u.make_m128i_repeat_u16(a: 0x8002))
+                r7 = a._mm_srli_epi16(imm8: 2)._mm_sub_epi16(b: u.make_m128i_repeat_u16(a: 8192))
+            }
+            r7 = r7._mm_add_epi16(b: high_dot)
+            if y >= halo {
+                a = r6._mm_unpacklo_epi16(b: r7)._mm_madd_epi16(b: v0)
+                b = r6._mm_unpackhi_epi16(b: r7)._mm_madd_epi16(b: v0)
+                if halo >= 3 {
+                    a = a._mm_add_epi32(b: r4._mm_unpacklo_epi16(b: r5)._mm_madd_epi16(b: v1))
+                    b = b._mm_add_epi32(b: r4._mm_unpackhi_epi16(b: r5)._mm_madd_epi16(b: v1))
+                }
+                if halo >= 5 {
+                    a = a._mm_add_epi32(b: r2._mm_unpacklo_epi16(b: r3)._mm_madd_epi16(b: v2))
+                    b = b._mm_add_epi32(b: r2._mm_unpackhi_epi16(b: r3)._mm_madd_epi16(b: v2))
+                }
+                if halo == 7 {
+                    a = a._mm_add_epi32(b: r0._mm_unpacklo_epi16(b: r1)._mm_madd_epi16(b: v3))
+                    b = b._mm_add_epi32(b: r0._mm_unpackhi_epi16(b: r1)._mm_madd_epi16(b: v3))
+                }
+                a = a._mm_add_epi32(b: rnd)
+                b = b._mm_add_epi32(b: rnd)
+                if args.compound {
+                    c = u.make_m128i_repeat_u32(a: 65536)
+                    a = a._mm_srli_epi32(imm8: 6)._mm_sub_epi32(b: c)
+                    b = b._mm_srli_epi32(imm8: 6)._mm_sub_epi32(b: c)
+                } else {
+                    c = u.make_m128i_repeat_u32(a: 4096)
+                    a = a._mm_srli_epi32(imm8: 10)._mm_sub_epi32(b: c)
+                    b = b._mm_srli_epi32(imm8: 10)._mm_sub_epi32(b: c)
+                }
+                if index > args.dst.length() {
+                    return false
+                }
+                dst = args.dst[index ..]
+                if dst.length() < 16 {
+                    return false
+                }
+                a.store_slice128!(a: dst)
+                if not tail {
+                    if dst.length() < 32 {
+                        return false
+                    }
+                    b.store_slice128!(a: dst[16 .. 32])
+                }
+                index ~sat+= (this.columns as base.u64) * 4
+            }
+            r0 = r1
+            r1 = r2
+            r2 = r3
+            r3 = r4
+            r4 = r5
+            r5 = r6
+            r6 = r7
+            y += 1
+        }
+        x ~sat+= 8
+    }
+    upper = upper._mm_or_si128(b: upper._mm_srli_si128(imm8: 8))
+    return (upper.truncate_u64() & 0xFC00_FC00_FC00_FC00) == 0
+}

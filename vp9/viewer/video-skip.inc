@@ -34,6 +34,32 @@ static void record_cost_locked(struct playback* play, struct decode_job* job, ui
 }
 
 #ifdef VIEWER_HAS_AV1
+// The eight-picture throughput gate looks backwards. After a burst
+// consumes its headroom it can still discard every intervening picture.
+// If no motion is queued, budget one conversion per two source periods
+// (at most 30/s), at most 1/16 of the unfilled time at recent peak cost.
+// The deep-queue path has its own reserve and debt accounting below.
+static bool retain_motion_locked(const struct playback* play, const struct decode_job* job,
+                                 const struct vp9_play_frame* frame, int64_t entered,
+                                 int64_t pts, int64_t end) {
+  if (!play->retain_motion || play->ready || play->replay || play->ahead ||
+      play->seek_serial != job->seek_serial || job->reverse || job->restart_pending ||
+      job->convert_count < 16 || !job->last_publish || entered <= job->last_publish ||
+      frame->depth != 8 || frame->layout || frame->codec != VP9_PLAY_CODEC_IMPLIED ||
+      !video_index_is_av1(play->index) ||
+      video_av1_bursts(frame, play->ahead, job->reverse) ||
+      !(play->skip_clock_speed > 0) || end <= pts) return false;
+  double elapsed = (double)(entered - job->last_publish) / play->counter_frequency;
+  if (elapsed < 1.0 / 30 || elapsed * 1e9 * play->skip_clock_speed < 2 * ((double)end - pts))
+    return false;
+  for (unsigned i = 0; i < 16; ++i) {
+    double cost = job->convert_recent[i];
+    if (!(cost > 0 && cost * 16 <= elapsed)) return false;
+  }
+  MS_TRACE(CATCHUP_RETAIN, job->generation, frame->index, job->last_publish, entered);
+  return true;
+}
+
 // A burst of hidden pictures can leave a fast decoder just behind the
 // clock. Dropping every conversion then holds the old picture even as
 // the decoder gains ground. Only veto an existing skip. The decoder
@@ -161,6 +187,7 @@ static bool skip_late_picture_locked(struct playback* play, struct decode_job* j
                               play->skip_clock_at, play->skip_clock_speed, now, pts, end);
 #ifdef VIEWER_HAS_AV1
   if (keep_late_av1_locked(play, job, frame, now, pts, end, skip)) return false;
+  if (skip && retain_motion_locked(play, job, frame, entered, pts, end)) return false;
 #endif
   if (!skip) return false;
   ++play->skipped_pictures;

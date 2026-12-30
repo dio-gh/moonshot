@@ -1,0 +1,320 @@
+// AV2 1.0 §4.10, §4.11 and §8.1: bit-level descriptors for header syntax.
+//
+// The reader never fails mid-structure. Reading past the end of src yields
+// zero bits and sets the sticky overrun flag. Parsers check overrun once at
+// the end of each syntax structure and report "#truncated AV2 bitstream".
+// The caller passes the same src slice (normally exactly one OBU payload)
+// to every call. position is a bit offset from the start of src.
+
+pri struct bit_reader(
+    position : base.u64,
+    overrun : base.bool,
+    // Sticky: a descriptor violated its §4.11 conformance requirement
+    // (leb128 with the 8th byte's continuation bit set or a value above
+    // 2^32 - 1, uvlc with 32 or more leading zeros, rg returning -1).
+    // Parsers must treat overrun or malformed as an error at structure end.
+    malformed : base.bool,
+    // §4.11.6: Leb128Bytes for the most recent leb128().
+    leb128_bytes : base.u32[..= 8],
+)
+
+pri func bit_reader.seek!(position: base.u64) {
+    this.position = args.position
+    this.overrun = false
+    this.malformed = false
+    this.leb128_bytes = 0
+}
+
+// True when no overrun and no malformed descriptor occurred since seek.
+pri func bit_reader.is_good() base.bool {
+    return (not this.overrun) and (not this.malformed)
+}
+
+// get_position( ) of §4.10.
+pri func bit_reader.get_position() base.u64 {
+    return this.position
+}
+
+pri func bit_reader.is_byte_aligned() base.bool {
+    return (this.position & 7) == 0
+}
+
+// The number of whole bits remaining before the end of src.
+pri func bit_reader.bits_left(src: roslice base.u8) base.u64 {
+    var bytes : base.u64
+    if (this.position >> 3) >= args.src.length() {
+        return 0
+    }
+    bytes = args.src.length() ~sat- (this.position >> 3)
+    if bytes >= 0x1000_0000_0000_0000 {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return (bytes * 8) ~sat- (this.position & 7)
+}
+
+// §8.1 read_bit( ).
+pri func bit_reader.read_bit!(src: roslice base.u8) base.u32[..= 1] {
+    var byte_index : base.u64
+    var shift : base.u32[..= 7]
+    var bit : base.u32[..= 1]
+
+    byte_index = this.position >> 3
+    if byte_index < args.src.length() {
+        shift = 7 - ((this.position & 7) as base.u32)
+        bit = ((args.src[byte_index] as base.u32) >> shift) & 1
+    } else {
+        this.overrun = true
+    }
+    this.position ~sat+= 1
+    return bit
+}
+
+// §4.11.2 f(n) for n <= 32. Whole bytes are taken at once when aligned.
+pri func bit_reader.f!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var remaining : base.u32[..= 32]
+    var x : base.u32
+    var byte_index : base.u64
+    var bit : base.u32[..= 1]
+
+    remaining = args.n
+    while remaining > 0 {
+        byte_index = this.position >> 3
+        if ((this.position & 7) == 0) and (remaining >= 8) and (byte_index < args.src.length()) {
+            x = (x ~mod<< 8) | (args.src[byte_index] as base.u32)
+            this.position ~sat+= 8
+            remaining -= 8
+            continue
+        }
+        bit = this.read_bit!(src: args.src)
+        x = (x ~mod<< 1) | bit
+        remaining -= 1
+    }
+    return x
+}
+
+// f(n) for n <= 64, used by a few long fields.
+pri func bit_reader.f64!(src: roslice base.u8, n: base.u32[..= 64]) base.u64 {
+    var hi : base.u32
+    var lo : base.u32
+    if args.n <= 32 {
+        lo = this.f!(src: args.src, n: args.n)
+        return lo as base.u64
+    }
+    hi = this.f!(src: args.src, n: args.n - 32)
+    lo = this.f!(src: args.src, n: 32)
+    return ((hi as base.u64) << 32) | (lo as base.u64)
+}
+
+pri func bit_reader.flag!(src: roslice base.u8) base.bool {
+    var bit : base.u32[..= 1]
+    bit = this.read_bit!(src: args.src)
+    return bit <> 0
+}
+
+// §4.11.3 uvlc( ). Returns 0xFFFF_FFFF for 32 or more leading zeros.
+pri func bit_reader.uvlc!(src: roslice base.u8) base.u32 {
+    var leading_zeros : base.u32[..= 31]
+    var value : base.u32
+    var bit : base.u32[..= 1]
+    while true {
+        bit = this.read_bit!(src: args.src)
+        if bit <> 0 {
+            break
+        }
+        if this.overrun {
+            return 0xFFFF_FFFF
+        }
+        if leading_zeros >= 31 {
+            // §4.11.3 forbids a 32nd zero, even if the buffer ends here.
+            this.malformed = true
+            return 0xFFFF_FFFF
+        }
+        leading_zeros += 1
+    }
+    value = this.f!(src: args.src, n: leading_zeros)
+    return value ~mod+ (((1 as base.u32) << leading_zeros) ~mod- 1)
+}
+
+// §4.11.4 svlc( ).
+pri func bit_reader.svlc!(src: roslice base.u8) base.i64 {
+    var value32 : base.u32
+    var value : base.u64
+    var half : base.u64
+    value32 = this.uvlc!(src: args.src)
+    value = value32 as base.u64
+    half = (value + 1) >> 1
+    if (value & 1) <> 0 {
+        return half as base.i64
+    }
+    return 0 - (half as base.i64)
+}
+
+// §4.11.5 le(n), n <= 8 bytes.
+pri func bit_reader.le!(src: roslice base.u8, n: base.u32[..= 8]) base.u64 {
+    var i : base.u32[..= 8]
+    var t : base.u64
+    var b : base.u32
+    while i < 8 {
+        if i >= args.n {
+            break
+        }
+        b = this.f!(src: args.src, n: 8)
+        t |= (b as base.u64) ~mod<< ((8 * i) & 63)
+        i += 1
+    }
+    return t
+}
+
+// §4.11.6 leb128( ). Sets malformed when the eighth byte has its
+// continuation bit set or the value exceeds (1 << 32) - 1 (both are
+// bitstream conformance requirements). Padded encodings of up to eight
+// bytes remain valid.
+pri func bit_reader.leb128!(src: roslice base.u8) base.u64 {
+    var i : base.u32[..= 8]
+    var value : base.u64
+    var b : base.u32
+    this.leb128_bytes = 0
+    while i < 8 {
+        b = this.f!(src: args.src, n: 8)
+        value |= ((b & 0x7F) as base.u64) ~mod<< (7 * i)
+        i += 1
+        this.leb128_bytes = i
+        if (b & 0x80) == 0 {
+            break
+        }
+        if i >= 8 {
+            this.malformed = true
+        }
+    }
+    if value > 0xFFFF_FFFF {
+        this.malformed = true
+    }
+    return value
+}
+
+// §4.11.7 su(n), 1 <= n <= 32.
+pri func bit_reader.su!(src: roslice base.u8, n: base.u32[1 ..= 32]) base.i64 {
+    var raw : base.u32
+    var span : base.u64
+    raw = this.f!(src: args.src, n: args.n)
+    if ((raw >> (args.n - 1)) & 1) <> 0 {
+        span = (1 as base.u64) << args.n
+        return ((raw as base.u64) as base.i64) - (span as base.i64)
+    }
+    return raw as base.i64
+}
+
+// §4.11.8 ns(n). n is at least 1. Returns 0 when n <= 1.
+pri func bit_reader.ns!(src: roslice base.u8, n: base.u32) base.u32 {
+    var w : base.u32[..= 32]
+    var m : base.u64
+    var v : base.u32
+    var extra : base.u32[..= 1]
+    if args.n <= 1 {
+        return 0
+    }
+    w = this.floor_log2(x: args.n) + 1
+    m = ((1 as base.u64) << w) ~sat- (args.n as base.u64)
+    v = this.f!(src: args.src, n: w - 1)
+    if (v as base.u64) < m {
+        return v
+    }
+    extra = this.read_bit!(src: args.src)
+    return (((((v as base.u64) << 1) ~mod- m) ~mod+ (extra as base.u64)) & 0xFFFF_FFFF) as base.u32
+}
+
+// §4.11.9 tu(mx).
+pri func bit_reader.tu!(src: roslice base.u8, mx: base.u32) base.u32 {
+    var idx : base.u32
+    var bit : base.u32[..= 1]
+    while idx < args.mx {
+        bit = this.read_bit!(src: args.src)
+        if bit == 0 {
+            return idx
+        }
+        if this.overrun {
+            return idx
+        }
+        idx ~sat+= 1
+    }
+    return args.mx
+}
+
+// §4.11.10 rg(n). Only n=2 and n=4 occur in the syntax. Restrict n
+// so that (31 << n) + remainder always fits the returned integer.
+// Returns 0xFFFF_FFFF for the non-conforming -1 result.
+pri func bit_reader.rg!(src: roslice base.u8, n: base.u32[..= 4]) base.u32 {
+    var q : base.u32[..= 32]
+    var r : base.u32
+    var bit : base.u32[..= 1]
+    while q < 32 {
+        bit = this.read_bit!(src: args.src)
+        if bit == 0 {
+            r = this.f!(src: args.src, n: args.n)
+            return (q << args.n) | r
+        }
+        q += 1
+    }
+    // §4.11.10: rg( ) must never return -1.
+    this.malformed = true
+    return 0xFFFF_FFFF
+}
+
+// §5.2.4 byte_alignment( ). Returns false when a zero_bit is not zero.
+pri func bit_reader.byte_alignment!(src: roslice base.u8) base.bool {
+    var zeros : base.bool
+    var bit : base.u32[..= 1]
+    zeros = true
+    while (this.position & 7) <> 0 {
+        bit = this.read_bit!(src: args.src)
+        if this.overrun {
+            return false
+        }
+        if bit <> 0 {
+            zeros = false
+        }
+    }
+    return zeros
+}
+
+// FloorLog2(x) of §4.8 for x >= 1. Returns 0 for x == 0.
+pri func bit_reader.floor_log2(x: base.u32) base.u32[..= 31] {
+    var n : base.u32
+    var x : base.u32
+    x = args.x
+    if x >= 0x1_0000 {
+        x >>= 16
+        n ~mod+= 16
+    }
+    if x >= 0x100 {
+        x >>= 8
+        n ~mod+= 8
+    }
+    if x >= 0x10 {
+        x >>= 4
+        n ~mod+= 4
+    }
+    if x >= 0x4 {
+        x >>= 2
+        n ~mod+= 2
+    }
+    if x >= 0x2 {
+        n ~mod+= 1
+    }
+    return n.min(no_more_than: 31)
+}
+
+// CeilLog2(x) of §4.8: 0 for x < 2, else the smallest i with (1 << i) >= x.
+pri func bit_reader.ceil_log2(x: base.u32) base.u32[..= 32] {
+    var i : base.u32[..= 32]
+    var p : base.u64
+    if args.x < 2 {
+        return 0
+    }
+    p = 1
+    while (p < (args.x as base.u64)) and (i < 32) {
+        p ~mod<<= 1
+        i += 1
+    }
+    return i
+}

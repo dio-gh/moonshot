@@ -1,0 +1,1152 @@
+// AV2 intra prediction: §7.13.2.1 (general process and edge preparation),
+// §7.13.2.2 (Paeth), §7.13.2.7 - §7.13.2.9 (directional, IDIF, MRL, IBP),
+// §7.13.2.10 - §7.13.2.12 (DC, subsampled DC, IBP DC), §7.13.2.13 (smooth)
+// and §7.13.2.14 - §7.13.2.18 (edge corner, strength and filter).
+
+// §7.13.2.1 predict_intra( plane, x, y, haveLeft, haveAbove,
+// num4AboveRight, num4BelowLeft, mode, log2W, log2H ). dst is
+// CurrFrame[ plane ] (little-endian u16 samples, stride in samples). The
+// reconstructed neighbours are read from dst and the w x h prediction is
+// written into it. Returns false, writing nothing, for invalid arguments.
+pri func intra_predictor.predict!(
+        dst: slice base.u8,
+        stride: base.u32,
+        plane: base.u32,
+        x: base.u32,
+        y: base.u32,
+        have_left: base.bool,
+        have_above: base.bool,
+        num4_above_right: base.u32,
+        num4_below_left: base.u32,
+        mode: base.u32,
+        log2w: base.u32,
+        log2h: base.u32) base.bool {
+    var st : base.u32[..= 0x10_0000]
+    var px : base.u32[..= 0x1_0000]
+    var py : base.u32[..= 0x1_0000]
+    var pl : base.u32[..= 2]
+    var md : base.u32[..= 12]
+    var lw : base.u32[..= 6]
+    var lh : base.u32[..= 6]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var n4r : base.u32[..= 64]
+    var n4b : base.u32[..= 64]
+    var plane_w : base.u32[..= 0x1_0000]
+    var plane_h : base.u32[..= 0x1_0000]
+    var max_x : base.u32[..= 0xFFFF]
+    var max_y : base.u32[..= 0xFFFF]
+    var mrl : base.u32[..= 3]
+    var above_mrl : base.u32[..= 3]
+    var use_dip : base.bool
+    var large_chroma : base.bool
+    var is_cfl : base.bool
+    var t : base.u32
+    var stored : base.bool
+
+    if (this.bit_depth == 0) or (this.mi_cols == 0) or (this.mi_rows == 0) {
+        return false
+    }
+    if args.stride > 0x10_0000 {
+        return false
+    }
+    if args.plane > 2 {
+        return false
+    }
+    if args.mode > 12 {
+        return false
+    }
+    if (args.log2w < 2) or (args.log2h < 2) {
+        return false
+    }
+    if args.log2w > 6 {
+        return false
+    }
+    if args.log2h > 6 {
+        return false
+    }
+    if args.x > 0xFFFF {
+        return false
+    }
+    if args.y > 0xFFFF {
+        return false
+    }
+    st = args.stride
+    px = args.x
+    py = args.y
+    pl = args.plane
+    md = args.mode
+    lw = args.log2w
+    lh = args.log2h
+    w = (1 as base.u32) << lw
+    h = (1 as base.u32) << lh
+    n4r = args.num4_above_right.min(no_more_than: 64)
+    n4b = args.num4_below_left.min(no_more_than: 64)
+
+    // maxX and maxY.
+    plane_w = this.mi_cols * 4
+    plane_h = this.mi_rows * 4
+    if pl > 0 {
+        plane_w = plane_w >> this.sub_x
+        plane_h = plane_h >> this.sub_y
+        if w > 32 {
+            n4r = 0
+        }
+        if h > 32 {
+            n4b = 0
+        }
+    }
+    if (px >= plane_w) or (py >= plane_h) {
+        return false
+    }
+    // The top-right and bottom-left neighbours can extend beyond the
+    // destination transform. Validate the entire reconstructed plane.
+    if not this.plane_fits(buf_len: args.dst.length(), stride: st, width: plane_w, height: plane_h) {
+        return false
+    }
+    t = plane_w ~sat- 1
+    max_x = t.min(no_more_than: 0xFFFF)
+    t = plane_h ~sat- 1
+    max_y = t.min(no_more_than: 0xFFFF)
+    if not this.fits(buf_len: args.dst.length(), stride: st, x: px, y: py, w: w, h: h) {
+        return false
+    }
+
+    if pl > 0 {
+        this.saved_valid = true
+        this.saved_plane = pl
+        this.saved_x = px
+        this.saved_y = py
+        this.saved_log2w = lw
+        this.saved_log2h = lh
+        this.saved_have_left = args.have_left
+        this.saved_have_above = args.have_above
+        this.saved_px_top_right = 4 * n4r
+        this.saved_px_bot_left = 4 * n4b
+    }
+
+    // MrlIndex, aboveMrlIndex and useDip.
+    mrl = 0
+    use_dip = false
+    if pl == 0 {
+        mrl = this.mrl_index
+        use_dip = this.use_dip
+    }
+    above_mrl = mrl
+    if (py & (((1 as base.u32) << this.sb_log2) - 1)) == 0 {
+        above_mrl = 0
+    }
+    this.prepare_edges!(src: args.dst, stride: st, x: px, y: py, w: w, h: h,
+        have_left: args.have_left, have_above: args.have_above,
+        n4r: n4r, n4b: n4b, mrl: mrl, above_mrl: above_mrl, use_dip: use_dip,
+        max_x: max_x, max_y: max_y)
+
+    large_chroma = (pl > 0) and ((w > 32) or (h > 32))
+    is_cfl = (not this.is_inter) and (this.uv_mode == INTRA_UV_CFL_PRED)
+
+    if use_dip {
+        this.dip!(lw: lw, lh: lh)
+    } else if this.is_directional_mode(mode: md) {
+        this.directional!(plane: pl, x: px, y: py,
+            have_left: args.have_left, have_above: args.have_above,
+            mode: md, w: w, h: h, max_x: max_x, max_y: max_y, mrl: mrl)
+    } else if this.is_smooth_mode(mode: md) {
+        this.smooth!(mode: md, lw: lw, lh: lh, w: w, h: h)
+    } else if large_chroma and (md == INTRA_DC_PRED) and is_cfl {
+        this.dc_subsampled!(have_left: args.have_left, have_above: args.have_above, w: w, h: h)
+    } else if md == INTRA_DC_PRED {
+        this.dc!(have_left: args.have_left, have_above: args.have_above, lw: lw, lh: lh, w: w, h: h)
+    } else {
+        this.paeth!(w: w, h: h)
+    }
+
+    if this.enable_ibp and (not use_dip) and (md == INTRA_DC_PRED) and
+            ((w <> 4) or (h <> 4)) and
+            ((pl == 0) or (this.uv_mode <> INTRA_UV_CFL_PRED)) {
+        this.ibp_dc!(have_left: args.have_left, have_above: args.have_above, lw: lw, lh: lh, w: w, h: h)
+    }
+
+    stored = this.store!(dst: args.dst, stride: st, x: px, y: py, w: w, h: h, src: 0)
+    return stored
+}
+
+// §7.13.2.1: prepares AboveRow, LeftCol, AboveSecRow and LeftSecCol.
+pri func intra_predictor.prepare_edges!(
+        src: roslice base.u8,
+        stride: base.u32[..= 0x10_0000],
+        x: base.u32[..= 0x1_0000],
+        y: base.u32[..= 0x1_0000],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64],
+        have_left: base.bool,
+        have_above: base.bool,
+        n4r: base.u32[..= 64],
+        n4b: base.u32[..= 64],
+        mrl: base.u32[..= 3],
+        above_mrl: base.u32[..= 3],
+        use_dip: base.bool,
+        max_x: base.u32[..= 0xFFFF],
+        max_y: base.u32[..= 0xFFFF]) {
+    var n_above : base.u32[..= 134]
+    var n_left : base.u32[..= 134]
+    var i : base.u32[..= 134]
+    var v : base.u32[..= 0xFFFF]
+    var vs : base.u32[..= 0xFFFF]
+    var lim : base.u32
+    var r : base.u32
+    var c : base.u32
+    var col_mrl : base.u32
+    var col_1 : base.u32
+    var row_mrl : base.u32
+    var row_1 : base.u32
+    var cr : base.u32[..= 4]
+    var done : base.bool
+    var end : base.u32
+    var ka : base.u64
+    var kb : base.u64
+    var ea : base.u64
+    var eb : base.u64
+    var step : base.u64
+    var sa : roslice base.u8
+    var sb : roslice base.u8
+    var va : base.u32[..= 0xFFFF]
+    var vb : base.u32[..= 0xFFFF]
+    var edge_cse : base.bool
+
+    // G1 kill switch: edge_cse = false (then every G1 branch below takes
+    // its unchanged else path).
+    edge_cse = true
+    if args.use_dip {
+        n_above = args.w + (args.w >> 2)
+        n_left = args.h + (args.h >> 2)
+    } else {
+        n_above = args.w + args.h + (args.mrl * 2)
+        n_left = n_above
+    }
+    col_mrl = args.x ~sat- (1 + args.mrl)
+    col_1 = args.x ~sat- 1
+    row_mrl = args.y ~sat- (1 + args.above_mrl)
+    row_1 = args.y ~sat- 1
+
+    // LeftCol[ i ] and LeftSecCol[ i ] for i = 0 .. numLeftNeeded - 1.
+    if args.have_left {
+        lim = ((args.y + args.h) + (4 * args.n4b)) ~sat- 1
+        lim = lim.min(no_more_than: args.max_y)
+        // Fast path. Every coordinate passed to ld below is at most 0x1_0000,
+        // so ld clamps nothing and reads the sample at its offset whenever
+        // that sample lies in src. Rows y ..= end are read in order, with
+        // offsets increasing by 2 * stride, and the rows past end repeat
+        // the sample at end = lim. If the farthest samples, at row end, lie
+        // in src, then so do all the others and ld would return each one.
+        done = false
+        if (lim >= args.y) and (n_left > 0) {
+            end = (args.y + n_left) ~sat- 1
+            end = end.min(no_more_than: lim)
+            ea = ((((end as base.u64) * (args.stride as base.u64)) + (col_mrl as base.u64)) * 2) + 2
+            eb = ((((end as base.u64) * (args.stride as base.u64)) + (col_1 as base.u64)) * 2) + 2
+            if (ea <= args.src.length()) and (eb <= args.src.length()) {
+                ka = (((args.y as base.u64) * (args.stride as base.u64)) + (col_mrl as base.u64)) * 2
+                kb = (((args.y as base.u64) * (args.stride as base.u64)) + (col_1 as base.u64)) * 2
+                step = (args.stride as base.u64) * 2
+                va = 0
+                vb = 0
+                i = 0
+                // G1: col_mrl == col_1 (MrlIndex 0, or x <= 1) makes ka and
+                // kb equal (the same expression of equal operands), and both
+                // then take the same "~mod+= step" under the same test. So
+                // every test on kb or sb has the result of the one on ka or
+                // sa, both peeks read the same two bytes, and vb == va (both
+                // start at 0) after every step. This loop reads once and
+                // stores va into both arrays: the same values at the same
+                // indices as the loop in the else branch. ld is not used.
+                if edge_cse and (col_mrl == col_1) {
+                    while (i < n_left) and (i < 134) {
+                        if (args.y + i) <= end {
+                            if ka <= args.src.length() {
+                                sa = args.src[ka ..]
+                                if sa.length() >= 2 {
+                                    va = sa.peek_u16le() as base.u32
+                                }
+                            }
+                            ka ~mod+= step
+                        }
+                        this.left[i + 16] = va as base.u16
+                        this.left_sec[i + 16] = va as base.u16
+                        i += 1
+                    }
+                } else {
+                    while (i < n_left) and (i < 134) {
+                        if (args.y + i) <= end {
+                            if ka <= args.src.length() {
+                                sa = args.src[ka ..]
+                                if sa.length() >= 2 {
+                                    va = sa.peek_u16le() as base.u32
+                                }
+                            }
+                            if kb <= args.src.length() {
+                                sb = args.src[kb ..]
+                                if sb.length() >= 2 {
+                                    vb = sb.peek_u16le() as base.u32
+                                }
+                            }
+                            ka ~mod+= step
+                            kb ~mod+= step
+                        }
+                        this.left[i + 16] = va as base.u16
+                        this.left_sec[i + 16] = vb as base.u16
+                        i += 1
+                    }
+                }
+                done = true
+            }
+        }
+        if not done {
+            i = 0
+            while (i < n_left) and (i < 134) {
+                r = args.y + i
+                r = r.min(no_more_than: lim)
+                this.left[i + 16] = this.ld(buf: args.src, stride: args.stride, x: col_mrl, y: r) as base.u16
+                this.left_sec[i + 16] = this.ld(buf: args.src, stride: args.stride, x: col_1, y: r) as base.u16
+                i += 1
+            }
+        }
+    } else {
+        if args.have_above {
+            v = this.ld(buf: args.src, stride: args.stride, x: args.x, y: row_mrl)
+            vs = this.ld(buf: args.src, stride: args.stride, x: args.x, y: row_1)
+        } else {
+            v = this.half_sample + 1
+            vs = v
+        }
+        i = 0
+        while (i < n_left) and (i < 134) {
+            this.left[i + 16] = v as base.u16
+            this.left_sec[i + 16] = vs as base.u16
+            i += 1
+        }
+    }
+
+    // AboveRow[ i ] and AboveSecRow[ i ] for i = 0 .. numAboveNeeded - 1.
+    if args.have_above {
+        lim = ((args.x + args.w) + (4 * args.n4r)) ~sat- 1
+        lim = lim.min(no_more_than: args.max_x)
+        // Fast path, as for the left column: columns x ..= end are adjacent
+        // samples of two rows, and the columns past end repeat end = lim.
+        done = false
+        if (lim >= args.x) and (n_above > 0) {
+            end = (args.x + n_above) ~sat- 1
+            end = end.min(no_more_than: lim)
+            ka = (((row_mrl as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) * 2
+            kb = (((row_1 as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) * 2
+            ea = ((((row_mrl as base.u64) * (args.stride as base.u64)) + (end as base.u64)) * 2) + 2
+            eb = ((((row_1 as base.u64) * (args.stride as base.u64)) + (end as base.u64)) * 2) + 2
+            if (ea <= args.src.length()) and (eb <= args.src.length()) {
+                if (ka <= ea) and (kb <= eb) {
+                    sa = args.src[ka .. ea]
+                    sb = args.src[kb .. eb]
+                    va = 0
+                    vb = 0
+                    i = 0
+                    // G1: row_mrl == row_1 (aboveMrlIndex 0, or y <= 1) makes
+                    // ka == kb and ea == eb (the same expressions of equal
+                    // operands), so sa and sb are the same subslice of src.
+                    // They pass the same length test and shrink by 2 together,
+                    // so both peeks read the same two bytes and vb == va (both
+                    // start at 0) after every step. This loop reads once and
+                    // stores va into both arrays: the same values at the same
+                    // indices as the loop in the else branch.
+                    if edge_cse and (row_mrl == row_1) {
+                        while (i < n_above) and (i < 134) {
+                            if sa.length() >= 2 {
+                                va = sa.peek_u16le() as base.u32
+                                sa = sa[2 ..]
+                            }
+                            this.above[i + 16] = va as base.u16
+                            this.above_sec[i + 16] = va as base.u16
+                            i += 1
+                        }
+                    } else {
+                        while (i < n_above) and (i < 134) {
+                            if sa.length() >= 2 {
+                                va = sa.peek_u16le() as base.u32
+                                sa = sa[2 ..]
+                            }
+                            if sb.length() >= 2 {
+                                vb = sb.peek_u16le() as base.u32
+                                sb = sb[2 ..]
+                            }
+                            this.above[i + 16] = va as base.u16
+                            this.above_sec[i + 16] = vb as base.u16
+                            i += 1
+                        }
+                    }
+                    done = true
+                }
+            }
+        }
+        if not done {
+            i = 0
+            while (i < n_above) and (i < 134) {
+                c = args.x + i
+                c = c.min(no_more_than: lim)
+                this.above[i + 16] = this.ld(buf: args.src, stride: args.stride, x: c, y: row_mrl) as base.u16
+                this.above_sec[i + 16] = this.ld(buf: args.src, stride: args.stride, x: c, y: row_1) as base.u16
+                i += 1
+            }
+        }
+    } else {
+        if args.have_left {
+            v = this.ld(buf: args.src, stride: args.stride, x: col_mrl, y: args.y)
+            vs = this.ld(buf: args.src, stride: args.stride, x: col_1, y: args.y)
+        } else {
+            v = this.half_sample ~sat- 1
+            vs = v
+        }
+        i = 0
+        while (i < n_above) and (i < 134) {
+            this.above[i + 16] = v as base.u16
+            this.above_sec[i + 16] = vs as base.u16
+            i += 1
+        }
+    }
+
+    // AboveRow[ -i ], LeftCol[ -i ], AboveSecRow[ -i ] and LeftSecCol[ -i ]
+    // for i = 1 .. 1 + MrlIndex.
+    i = 1
+    while (i <= (1 + args.mrl)) and (i <= 4) {
+        if args.have_above and args.have_left {
+            // G1: for i == 1, x ~sat- i is col_1, and cr == 1 (as 1 +
+            // above_mrl >= 1) so y ~sat- cr is row_1. With col_mrl == col_1
+            // and row_mrl == row_1 the four ld calls of the else branch all
+            // read (col_1, row_1); ld is pure, so one call gives all four
+            // values, stored at index 16 - i == 15 of the same four arrays.
+            if edge_cse and (i == 1) and (col_mrl == col_1) and (row_mrl == row_1) {
+                v = this.ld(buf: args.src, stride: args.stride, x: col_1, y: row_1)
+                this.above[15] = v as base.u16
+                this.left[15] = v as base.u16
+                this.above_sec[15] = v as base.u16
+                this.left_sec[15] = v as base.u16
+            } else {
+                cr = i.min(no_more_than: 1 + args.above_mrl)
+                this.above[16 - i] = this.ld(buf: args.src, stride: args.stride, x: args.x ~sat- i, y: row_mrl) as base.u16
+                this.left[16 - i] = this.ld(buf: args.src, stride: args.stride, x: col_mrl, y: args.y ~sat- cr) as base.u16
+                this.above_sec[16 - i] = this.ld(buf: args.src, stride: args.stride, x: args.x ~sat- i, y: row_1) as base.u16
+                this.left_sec[16 - i] = this.ld(buf: args.src, stride: args.stride, x: col_1, y: row_1) as base.u16
+            }
+        } else {
+            if args.have_above {
+                v = this.ld(buf: args.src, stride: args.stride, x: args.x, y: row_mrl)
+                vs = this.ld(buf: args.src, stride: args.stride, x: args.x, y: row_1)
+            } else if args.have_left {
+                v = this.ld(buf: args.src, stride: args.stride, x: col_mrl, y: args.y)
+                vs = this.ld(buf: args.src, stride: args.stride, x: col_1, y: args.y)
+            } else {
+                v = this.half_sample
+                vs = v
+            }
+            this.above[16 - i] = v as base.u16
+            this.left[16 - i] = v as base.u16
+            this.above_sec[16 - i] = vs as base.u16
+            this.left_sec[16 - i] = vs as base.u16
+        }
+        i += 1
+    }
+}
+
+// Fills the w x h prediction plane at pred[0] with v.
+pri func intra_predictor.fill!(v: base.u16, w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var j : base.u32[..= 64]
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        rb = i * 64
+        j = 0
+        while (j < args.w) and (j < 64) {
+            this.pred[rb + j] = args.v
+            j += 1
+        }
+        i = ni
+    }
+}
+
+// §7.13.2.2 Basic intra prediction process (PAETH_PRED).
+pri func intra_predictor.paeth!(w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var tl : base.u32[..= 0xFFFF]
+    var lv : base.u32[..= 0xFFFF]
+    var tv : base.u32[..= 0xFFFF]
+    var p_top : base.u32[..= 0xFFFF]
+    var p_left : base.u32[..= 0xFFFF]
+    var p_tl : base.u32[..= 0x1_FFFE]
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var j : base.u32[..= 64]
+
+    tl = this.above[15] as base.u32
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        rb = i * 64
+        lv = this.left[i + 16] as base.u32
+        // pTop = Abs( base - AboveRow[ j ] ) = Abs( LeftCol[ i ] - AboveRow[ -1 ] ).
+        p_top = this.absdiff(a: lv, b: tl)
+        j = 0
+        while (j < args.w) and (j < 64) {
+            tv = this.above[j + 16] as base.u32
+            // pLeft = Abs( AboveRow[ j ] - AboveRow[ -1 ] ),
+            // pTopLeft = Abs( AboveRow[ j ] + LeftCol[ i ] - 2 * AboveRow[ -1 ] ).
+            p_left = this.absdiff(a: tv, b: tl)
+            p_tl = this.absdiff17(a: tv + lv, b: tl * 2)
+            if (p_left <= p_top) and (p_left <= p_tl) {
+                this.pred[rb + j] = lv as base.u16
+            } else if p_top <= p_tl {
+                this.pred[rb + j] = tv as base.u16
+            } else {
+                this.pred[rb + j] = tl as base.u16
+            }
+            j += 1
+        }
+        i = ni
+    }
+}
+
+pri func intra_predictor.absdiff(a: base.u32[..= 0xFFFF], b: base.u32[..= 0xFFFF]) base.u32[..= 0xFFFF] {
+    if args.a > args.b {
+        return args.a - args.b
+    } else if args.b > args.a {
+        return args.b - args.a
+    }
+    return 0
+}
+
+pri func intra_predictor.absdiff17(a: base.u32[..= 0x1_FFFE], b: base.u32[..= 0x1_FFFE]) base.u32[..= 0x1_FFFE] {
+    if args.a > args.b {
+        return args.a - args.b
+    } else if args.b > args.a {
+        return args.b - args.a
+    }
+    return 0
+}
+
+// §7.13.2.10 DC intra prediction process.
+pri func intra_predictor.dc!(have_left: base.bool, have_above: base.bool, lw: base.u32[..= 6], lh: base.u32[..= 6], w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var sum_l : base.u32
+    var sum_a : base.u32
+    var k : base.u32[..= 64]
+    var avg : base.u64
+
+    while (k < args.h) and (k < 64) {
+        sum_l ~mod+= this.left[k + 16] as base.u32
+        k += 1
+    }
+    k = 0
+    while (k < args.w) and (k < 64) {
+        sum_a ~mod+= this.above[k + 16] as base.u32
+        k += 1
+    }
+    if args.have_left and args.have_above {
+        avg = this.approx_divide!(num: sum_l ~mod+ sum_a, den: args.w + args.h)
+    } else if args.have_left {
+        avg = this.round2(x: sum_l as base.u64, n: args.lh)
+    } else if args.have_above {
+        avg = this.round2(x: sum_a as base.u64, n: args.lw)
+    } else {
+        avg = this.half_sample as base.u64
+    }
+    avg = avg.min(no_more_than: this.max_sample as base.u64)
+    this.fill!(v: avg as base.u16, w: args.w, h: args.h)
+}
+
+// §7.13.2.11 DC intra prediction subsampled process.
+pri func intra_predictor.dc_subsampled!(have_left: base.bool, have_above: base.bool, w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var sum : base.u32
+    var count : base.u32[..= 128]
+    var step : base.u32[..= 2]
+    var k : base.u32[..= 65]
+    var avg : base.u64
+
+    if args.have_left {
+        step = 1
+        if args.h > 32 {
+            step = 2
+        }
+        k = 0
+        while (k < args.h) and (k < 64) {
+            sum ~mod+= this.left[k + 16] as base.u32
+            if count < 128 {
+                count += 1
+            }
+            k += step
+        }
+    }
+    if args.have_above {
+        step = 1
+        if args.w > 32 {
+            step = 2
+        }
+        k = 0
+        while (k < args.w) and (k < 64) {
+            sum ~mod+= this.above[k + 16] as base.u32
+            if count < 128 {
+                count += 1
+            }
+            k += step
+        }
+    }
+    if count == 0 {
+        avg = this.half_sample as base.u64
+    } else {
+        avg = this.approx_divide!(num: sum, den: count)
+    }
+    avg = avg.min(no_more_than: this.max_sample as base.u64)
+    this.fill!(v: avg as base.u16, w: args.w, h: args.h)
+}
+
+// §7.13.2.12 IBP DC process (modifies the DC prediction in pred[0]).
+pri func intra_predictor.ibp_dc!(have_left: base.bool, have_above: base.bool, lw: base.u32[..= 6], lh: base.u32[..= 6], w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var r : base.u32[..= 64]
+    var nr : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var c : base.u32[..= 64]
+    var c0 : base.u32[..= 16]
+    var s : base.u32[..= 128]
+    var e : base.u32[..= 0xFFFF]
+    var v : base.u32
+
+    if args.have_above {
+        c0 = 0
+        if (args.w < args.h) and args.have_left {
+            c0 = args.w >> 2
+        }
+        r = 0
+        while (r < (args.h >> 2)) and (r < 16) {
+            nr = r + 1
+            rb = r * 64
+            v = INTRA_IBP_WEIGHTS[((args.lh ~sat- 2) * 16) + r] as base.u32
+            s = v.min(no_more_than: 128)
+            c = c0
+            while (c < args.w) and (c < 64) {
+                e = this.above[c + 16] as base.u32
+                v = ((e * (128 - s)) + ((this.pred[rb + c] as base.u32) * s) + 64) >> 7
+                this.pred[rb + c] = v.min(no_more_than: 0xFFFF) as base.u16
+                c += 1
+            }
+            r = nr
+        }
+    }
+    if args.have_left {
+        r = 0
+        if (args.w >= args.h) and args.have_above {
+            r = args.h >> 2
+        }
+        while (r < args.h) and (r < 64) {
+            nr = r + 1
+            rb = r * 64
+            e = this.left[r + 16] as base.u32
+            c = 0
+            while (c < (args.w >> 2)) and (c < 16) {
+                v = INTRA_IBP_WEIGHTS[((args.lw ~sat- 2) * 16) + c] as base.u32
+                s = v.min(no_more_than: 128)
+                v = ((e * (128 - s)) + ((this.pred[rb + c] as base.u32) * s) + 64) >> 7
+                this.pred[rb + c] = v.min(no_more_than: 0xFFFF) as base.u16
+                c += 1
+            }
+            r = nr
+        }
+    }
+}
+
+// §7.13.2.13 Smooth intra prediction process. The spec's signed forms
+// tr + Round2( ( left - tr ) * ( w - 1 - j ), log2W ) and
+// p + Round2( ( q - p ) * s, 6 ) are evaluated as the equal non-negative
+// forms Round2( tr * ( j + 1 ) + left * ( w - 1 - j ), log2W ) and
+// Round2( p * ( 64 - s ) + q * s, 6 ).
+pri func intra_predictor.smooth!(mode: base.u32[..= 12], lw: base.u32[..= 6], lh: base.u32[..= 6], w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var bl : base.u32[..= 0xFFFF]
+    var tr : base.u32[..= 0xFFFF]
+    var scale : base.u32[..= 2]
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var j : base.u32[..= 64]
+    var lv : base.u32[..= 0xFFFF]
+    var tv : base.u32[..= 0xFFFF]
+    var ri : base.u32[..= 63]
+    var rj : base.u32[..= 63]
+    var t : base.u32
+    var s_top : base.u32[..= 32]
+    var s_left : base.u32[..= 32]
+    var bl_i : base.u32[..= 0x40_0000]
+    var ph : base.u32[..= 0x7F_FFFF]
+    var pv : base.u32[..= 0x7F_FFFF]
+    var ph2 : base.u32[..= 0x7F_FFFF]
+    var pv2 : base.u32[..= 0x7F_FFFF]
+    var v : base.u32
+
+    bl = this.left[args.h + 16] as base.u32
+    tr = this.above[args.w + 16] as base.u32
+    scale = ((args.lw + args.lh) ~sat- 2) >> 2
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        rb = i * 64
+        lv = this.left[i + 16] as base.u32
+        t = (args.h ~sat- 1) ~mod- i
+        ri = t.min(no_more_than: 63)
+        t = (i << 1) >> scale
+        s_top = (BLEND_WEIGHT_MAX as base.u32) >> t.min(no_more_than: 6)
+        bl_i = bl * (i + 1)
+        j = 0
+        // The mode is fixed per block, so it selects the loop. SMOOTH_H
+        // uses only ph2 and SMOOTH_V only pv2, so each loop computes just
+        // the terms it uses, with the same expressions as SMOOTH.
+        if args.mode == INTRA_SMOOTH_H_PRED {
+            while (j < args.w) and (j < 64) {
+                t = (args.w ~sat- 1) ~mod- j
+                rj = t.min(no_more_than: 63)
+                t = (j << 1) >> scale
+                s_left = (BLEND_WEIGHT_MAX as base.u32) >> t.min(no_more_than: 6)
+                ph = ((tr * (j + 1)) + (lv * rj) + (args.w >> 1)) >> args.lw
+                ph2 = ((ph * (64 - s_left)) + (lv * s_left) + 32) >> 6
+                this.pred[rb + j] = ph2.min(no_more_than: this.max_sample) as base.u16
+                j += 1
+            }
+        } else if args.mode == INTRA_SMOOTH_V_PRED {
+            while (j < args.w) and (j < 64) {
+                tv = this.above[j + 16] as base.u32
+                pv = (bl_i + (tv * ri) + (args.h >> 1)) >> args.lh
+                pv2 = ((pv * (64 - s_top)) + (tv * s_top) + 32) >> 6
+                this.pred[rb + j] = pv2.min(no_more_than: this.max_sample) as base.u16
+                j += 1
+            }
+        } else {
+            while (j < args.w) and (j < 64) {
+                tv = this.above[j + 16] as base.u32
+                t = (args.w ~sat- 1) ~mod- j
+                rj = t.min(no_more_than: 63)
+                t = (j << 1) >> scale
+                s_left = (BLEND_WEIGHT_MAX as base.u32) >> t.min(no_more_than: 6)
+                ph = ((tr * (j + 1)) + (lv * rj) + (args.w >> 1)) >> args.lw
+                pv = (bl_i + (tv * ri) + (args.h >> 1)) >> args.lh
+                ph2 = ((ph * (64 - s_left)) + (lv * s_left) + 32) >> 6
+                pv2 = ((pv * (64 - s_top)) + (tv * s_top) + 32) >> 6
+                v = (ph2 + pv2 + 1) >> 1
+                this.pred[rb + j] = v.min(no_more_than: this.max_sample) as base.u16
+                j += 1
+            }
+        }
+        i = ni
+    }
+}
+
+// §7.13.2.14 Filter corner process.
+pri func intra_predictor.filter_corner() base.u16 {
+    var s : base.u32
+    s = ((this.left[16] as base.u32) * 5) + ((this.above[15] as base.u32) * 6) + ((this.above[16] as base.u32) * 5)
+    s = (s + 8) >> 4
+    return s.min(no_more_than: 0xFFFF) as base.u16
+}
+
+// §7.13.2.17 Intra edge filter strength selection process.
+pri func intra_predictor.edge_strength(w: base.u32[..= 64], h: base.u32[..= 64], filter_type: base.bool, delta: base.i32[-360 ..= 360]) base.u32[..= 3] {
+    var d : base.u32[..= 360]
+    var blk : base.u32[..= 128]
+    var strength : base.u32[..= 3]
+
+    if args.delta <= -1 {
+        d = ((0 as base.i32) - args.delta) as base.u32
+    } else {
+        d = args.delta as base.u32
+    }
+    blk = args.w + args.h
+    if not args.filter_type {
+        if blk <= 8 {
+            if d >= 56 {
+                strength = 1
+            }
+        } else if blk <= 12 {
+            if d >= 40 {
+                strength = 1
+            }
+        } else if blk <= 16 {
+            if d >= 40 {
+                strength = 1
+            }
+        } else if blk <= 24 {
+            if d >= 8 {
+                strength = 1
+            }
+            if d >= 16 {
+                strength = 2
+            }
+            if d >= 32 {
+                strength = 3
+            }
+        } else if blk <= 32 {
+            strength = 1
+            if d >= 4 {
+                strength = 2
+            }
+            if d >= 32 {
+                strength = 3
+            }
+        } else {
+            strength = 3
+        }
+    } else {
+        if blk <= 8 {
+            if d >= 40 {
+                strength = 1
+            }
+            if d >= 64 {
+                strength = 2
+            }
+        } else if blk <= 16 {
+            if d >= 20 {
+                strength = 1
+            }
+            if d >= 48 {
+                strength = 2
+            }
+        } else if blk <= 24 {
+            if d >= 4 {
+                strength = 3
+            }
+        } else {
+            strength = 3
+        }
+    }
+    return strength
+}
+
+// §7.13.2.18 Intra edge filter process on LeftCol (left) or AboveRow.
+pri func intra_predictor.edge_filter!(sz: base.u32[..= 129], strength: base.u32[..= 3], left: base.bool) {
+    var i : base.u32[..= 129]
+    var last : base.u32[..= 128]
+    var ks : base.u32[..= 10]
+    var k0 : base.u32[..= 255]
+    var k1 : base.u32[..= 255]
+    var k2 : base.u32[..= 255]
+    var k3 : base.u32[..= 255]
+    var k4 : base.u32[..= 255]
+    var a : base.u32[..= 131]
+    var b : base.u32[..= 131]
+    var s : base.u32
+
+    // The caller skips this process when strength is 0.
+    // edge[ i ] = ( left ? LeftCol[ i - 1 ] : AboveRow[ i - 1 ] ).
+    i = 0
+    while (i < args.sz) and (i < 129) {
+        if args.left {
+            this.edge[i] = this.left[i + 15]
+        } else {
+            this.edge[i] = this.above[i + 15]
+        }
+        i += 1
+    }
+    s = args.sz ~sat- 1
+    last = s.min(no_more_than: 128)
+    ks = (args.strength ~sat- 1) * 5
+    k0 = INTRA_EDGE_KERNEL[ks] as base.u32
+    k1 = INTRA_EDGE_KERNEL[ks + 1] as base.u32
+    k2 = INTRA_EDGE_KERNEL[ks + 2] as base.u32
+    k3 = INTRA_EDGE_KERNEL[ks + 3] as base.u32
+    k4 = INTRA_EDGE_KERNEL[ks + 4] as base.u32
+    i = 1
+    while (i < args.sz) and (i < 129) {
+        // k = Clip3( 0, sz - 1, i - 2 + j ) for j = 0 .. 4.
+        a = i + 1
+        a = a.min(no_more_than: last)
+        b = i + 2
+        b = b.min(no_more_than: last)
+        s = (k0 * (this.edge[i ~sat- 2] as base.u32)) +
+            (k1 * (this.edge[i ~sat- 1] as base.u32)) +
+            (k2 * (this.edge[i] as base.u32)) +
+            (k3 * (this.edge[a] as base.u32)) +
+            (k4 * (this.edge[b] as base.u32))
+        s = (s + 8) >> 4
+        s = s.min(no_more_than: 0xFFFF)
+        if args.left {
+            this.left[i + 15] = s as base.u16
+        } else {
+            this.above[i + 15] = s as base.u16
+        }
+        i += 1
+    }
+}
+
+// wide_angle_mapping( ) of §5.20.7.29, returning only the angle.
+pri func intra_predictor.wide_angle(w: base.u32[..= 64], h: base.u32[..= 64], p: base.i32[-512 ..= 512]) base.i32[-1024 ..= 1024] {
+    if ((args.h == (2 * args.w)) and (args.p < (WAIP_WH_RATIO_2_THRES as base.i32))) or
+            ((args.h == (4 * args.w)) and (args.p < (WAIP_WH_RATIO_4_THRES as base.i32))) or
+            ((args.h == (8 * args.w)) and (args.p < (WAIP_WH_RATIO_8_THRES as base.i32))) or
+            ((args.h == (16 * args.w)) and (args.p < (WAIP_WH_RATIO_16_THRES as base.i32))) {
+        return (180 as base.i32) + args.p
+    } else if ((args.w == (2 * args.h)) and (args.p > ((270 as base.i32) - (WAIP_WH_RATIO_2_THRES as base.i32)))) or
+            ((args.w == (4 * args.h)) and (args.p > ((270 as base.i32) - (WAIP_WH_RATIO_4_THRES as base.i32)))) or
+            ((args.w == (8 * args.h)) and (args.p > ((270 as base.i32) - (WAIP_WH_RATIO_8_THRES as base.i32)))) or
+            ((args.w == (16 * args.h)) and (args.p > ((270 as base.i32) - (WAIP_WH_RATIO_16_THRES as base.i32)))) {
+        return args.p - (180 as base.i32)
+    }
+    return args.p
+}
+
+// §7.13.2.7 Directional intra prediction process, writing pred[0].
+pri func intra_predictor.directional!(
+        plane: base.u32[..= 2],
+        x: base.u32[..= 0x1_0000],
+        y: base.u32[..= 0x1_0000],
+        have_left: base.bool,
+        have_above: base.bool,
+        mode: base.u32[..= 12],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64],
+        max_x: base.u32[..= 0xFFFF],
+        max_y: base.u32[..= 0xFFFF],
+        mrl: base.u32[..= 3]) {
+    var ad : base.u32[..= 6]
+    var pa0 : base.i32[-512 ..= 512]
+    var pa1 : base.i64[-1024 ..= 1024]
+    var p : base.u32[..= 269]
+    var pi : base.i32[0 ..= 269]
+    var not4x4 : base.bool
+    var apply_ibp : base.bool
+    var fta : base.bool
+    var ftl : base.bool
+    var ft : base.bool
+    var angle_above : base.i32[-270 ..= 270]
+    var angle_left : base.i32[-270 ..= 270]
+    var need_right : base.bool
+    var need_bottom : base.bool
+    var corner : base.u16
+    var strength : base.u32[..= 3]
+    var npx : base.u32[..= 129]
+    var t : base.u32
+    var i : base.u32[..= 160]
+    var use_ibp : base.bool
+    var second : base.u32[..= 269]
+
+    if args.plane == 0 {
+        ad = this.angle_delta_y
+    } else {
+        ad = this.angle_delta_uv
+    }
+    // pAngle = Mode_To_Angle[ mode ] + angleDelta * ANGLE_STEP +
+    // Mrl_Index_To_Delta[ MrlIndex ].
+    pa0 = (INTRA_MODE_TO_ANGLE[args.mode] as base.i32) +
+        ((ANGLE_STEP as base.i32) * ((ad as base.i32) - (3 as base.i32))) +
+        (INTRA_MRL_INDEX_TO_DELTA[args.mrl] as base.i32)
+    pa1 = pa0 as base.i64
+    if not this.is_inter {
+        pa1 = this.wide_angle(w: args.w, h: args.h, p: pa0) as base.i64
+    }
+    // Conforming streams give 0 < pAngle < 270; clamp for robustness.
+    if pa1 <= 0 {
+        pi = 0
+    } else if pa1 >= 269 {
+        pi = 269
+    } else {
+        pi = pa1 as base.i32
+    }
+    p = pi as base.u32
+
+    not4x4 = (args.w <> 4) or (args.h <> 4)
+    apply_ibp = this.enable_ibp and not4x4
+
+    if this.enable_edge_filter and (args.mrl == 0) {
+        fta = false
+        ftl = false
+        angle_above = pi - (90 as base.i32)
+        angle_left = pi - (180 as base.i32)
+        need_right = p < 90
+        need_bottom = p > 180
+        if (p <> 90) and (p <> 180) {
+            if args.plane == 0 {
+                fta = this.filter_above_y
+                ftl = this.filter_left_y
+            } else {
+                fta = this.filter_above_uv
+                ftl = this.filter_left_uv
+            }
+            if apply_ibp {
+                need_right = need_right or (p > 180)
+                need_bottom = need_bottom or (p < 90)
+                if angle_above > (90 as base.i32) {
+                    angle_above -= 180
+                }
+                if angle_left < -90 {
+                    angle_left += 180
+                }
+            } else {
+                ft = fta or ftl
+                fta = ft
+                ftl = ft
+            }
+            if (apply_ibp or ((p > 90) and (p < 180))) and ((args.w + args.h) >= 24) {
+                corner = this.filter_corner()
+                this.left[15] = corner
+                this.above[15] = corner
+            }
+            if args.have_above {
+                strength = this.edge_strength(w: args.w, h: args.h, filter_type: fta, delta: angle_above)
+                t = (args.max_x ~sat- args.x) + 1
+                npx = t.min(no_more_than: args.w) + 1
+                if need_right {
+                    npx = (t.min(no_more_than: args.w) + args.h) + 1
+                }
+                if strength > 0 {
+                    this.edge_filter!(sz: npx, strength: strength, left: false)
+                }
+            }
+            if args.have_left {
+                strength = this.edge_strength(w: args.w, h: args.h, filter_type: ftl, delta: angle_left)
+                t = (args.max_y ~sat- args.y) + 1
+                npx = t.min(no_more_than: args.h) + 1
+                if need_bottom {
+                    npx = (t.min(no_more_than: args.h) + args.w) + 1
+                }
+                if strength > 0 {
+                    this.edge_filter!(sz: npx, strength: strength, left: true)
+                }
+            }
+        }
+    }
+
+    this.single_directional!(p: p, w: args.w, h: args.h, mrl: args.mrl, idif: args.plane == 0, out: 0)
+
+    // Secondary MRL prediction from AboveSecRow / LeftSecCol.
+    if (args.mrl > 0) and this.mrl_sec and not4x4 {
+        i = 0
+        while i < 160 {
+            this.left[i] = this.left_sec[i]
+            this.above[i] = this.above_sec[i]
+            i += 1
+        }
+        this.single_directional!(p: p, w: args.w, h: args.h, mrl: 0, idif: args.plane == 0, out: 4096)
+        this.average_planes!(w: args.w, h: args.h)
+    } else {
+        // useIBP: applyIbp, even angleDelta (ad = angleDelta + 3 is odd),
+        // plane 0, pAngle < 90 or pAngle > 180, and MrlIndex 0.
+        use_ibp = apply_ibp and ((ad & 1) == 1) and (args.plane == 0) and
+            ((p < 90) or (p > 180)) and (args.mrl == 0)
+        if use_ibp {
+            if p < 90 {
+                this.ibp_weights!(p: p)
+                second = p + 180
+            } else {
+                t = 270 - p
+                this.ibp_weights!(p: t.min(no_more_than: 89))
+                // useIBP implies pAngle > 180 here.
+                second = p ~sat- 180
+            }
+            this.single_directional!(p: second, w: args.w, h: args.h, mrl: args.mrl, idif: args.plane == 0, out: 4096)
+            this.ibp_blend!(w: args.w, h: args.h, transposed: p >= 90)
+        }
+    }
+}
+
+// combinedPred = ( pred + pred2 + 1 ) >> 1 (§7.13.2.7, mrl_sec_index).
+pri func intra_predictor.average_planes!(w: base.u32[..= 64], h: base.u32[..= 64]) {
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var j : base.u32[..= 64]
+    var v : base.u32
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        rb = i * 64
+        j = 0
+        while (j < args.w) and (j < 64) {
+            v = ((this.pred[rb + j] as base.u32) + (this.pred[(rb + j) + 4096] as base.u32) + 1) >> 1
+            this.pred[rb + j] = v.min(no_more_than: 0xFFFF) as base.u16
+            j += 1
+        }
+        i = ni
+    }
+}
+
+// §7.13.2.9 IBP weights process, cached by the clamped angle in ibp_w.
+pri func intra_predictor.ibp_weights!(p: base.u32[..= 89]) {
+    var pc : base.u32[..= 89]
+    var dy : base.u32[..= 4096]
+    var r : base.u32[..= 16]
+    var nr : base.u32[..= 16]
+    var rb : base.u32[..= 240]
+    var r64 : base.u32[..= 1024]
+    var c : base.u32[..= 16]
+    var yv : base.u32[..= 0x1_0000]
+    var sh : base.u32[..= 40]
+    var wt : base.u64
+
+    pc = args.p.max(no_less_than: 39)
+    if this.ibp_key == (pc + 1) {
+        // Already computed for this angle.
+        r = 16
+    }
+    wt = INTRA_DR_INTRA_DERIVATIVE[90 - pc] as base.u64
+    dy = wt.min(no_more_than: 4096) as base.u32
+    while r < 16 {
+        nr = r + 1
+        rb = r * 16
+        r64 = (r + 1) << 6
+        c = 0
+        while c < 16 {
+            // y = dy * ( c + 1 ), dist = ( ( r + 1 ) << 6 ) + y.
+            yv = dy * (c + 1)
+            this.resolve_divisor!(d: r64 + yv)
+            sh = this.rd_shift ~sat- DIV_LUT_BITS
+            wt = this.round2(x: (yv as base.u64) * (this.rd_factor as base.u64), n: sh)
+            this.ibp_w[rb + c] = wt.min(no_more_than: 0xFFFF) as base.u16
+            c += 1
+        }
+        r = nr
+    }
+    this.ibp_key = pc + 1
+}
+
+// The IBP blend of §7.13.2.7: pred = Round2( pred * s + secondPred *
+// ( IBP_WEIGHT_MAX - s ), IBP_WEIGHT_SHIFT ), evaluated exactly in signed
+// arithmetic and clipped to the sample range.
+pri func intra_predictor.ibp_blend!(w: base.u32[..= 64], h: base.u32[..= 64], transposed: base.bool) {
+    var c_shift : base.u32[..= 2]
+    var r_shift : base.u32[..= 2]
+    var r : base.u32[..= 64]
+    var nr : base.u32[..= 64]
+    var rb : base.u32[..= 4032]
+    var ri : base.u32[..= 15]
+    var c : base.u32[..= 64]
+    var ci : base.u32[..= 15]
+    var t : base.u32
+    var s : base.i64[..= 0xFFFF]
+    var v : base.i64
+    var u : base.u64
+
+    c_shift = args.w >> (IBP_WEIGHT_SIZE_LOG2 + 1)
+    r_shift = args.h >> (IBP_WEIGHT_SIZE_LOG2 + 1)
+    while (r < args.h) and (r < 64) {
+        nr = r + 1
+        rb = r * 64
+        t = r >> r_shift
+        ri = t.min(no_more_than: 15)
+        c = 0
+        while (c < args.w) and (c < 64) {
+            t = c >> c_shift
+            ci = t.min(no_more_than: 15)
+            if args.transposed {
+                s = this.ibp_w[(ci * 16) + ri] as base.i64
+            } else {
+                s = this.ibp_w[(ri * 16) + ci] as base.i64
+            }
+            v = ((this.pred[rb + c] as base.i64) * s) +
+                ((this.pred[(rb + c) + 4096] as base.i64) * ((IBP_WEIGHT_MAX as base.i64) - s)) + 64
+            if v <= 0 {
+                this.pred[rb + c] = 0
+            } else {
+                u = (v as base.u64) >> 7
+                this.pred[rb + c] = u.min(no_more_than: this.max_sample as base.u64) as base.u16
+            }
+            c += 1
+        }
+        r = nr
+    }
+}

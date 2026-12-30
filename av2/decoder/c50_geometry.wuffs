@@ -1,0 +1,209 @@
+// frame_opfl_refine_type( ), §5.18.3.2.
+pri func decoder.fh_frame_opfl_refine_type!(src: roslice base.u8) {
+    var v : base.u32
+
+    if this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT {
+        if (not this.seq.enable_tip_refinemv) or (this.seq.enable_opfl_refine == REFINE_NONE) {
+            this.fh.opfl_refine_type = REFINE_NONE
+        } else {
+            this.fh.opfl_refine_type = REFINE_ALL
+        }
+    } else if this.seq.enable_opfl_refine == REFINE_AUTO {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.opfl_refine_type = v & 1
+        if this.fh.opfl_refine_type <> REFINE_SWITCHABLE {
+            v = this.bits.f!(src: args.src, n: 1)
+            if v <> 0 {
+                this.fh.opfl_refine_type = REFINE_ALL
+            } else {
+                this.fh.opfl_refine_type = REFINE_NONE
+            }
+        }
+    } else {
+        this.fh.opfl_refine_type = this.seq.enable_opfl_refine
+    }
+}
+
+// screen_content_params( ), §5.18.3.3.
+pri func decoder.fh_screen_content_params!(src: roslice base.u8) {
+    var v : base.u32
+
+    if this.seq.seq_force_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_screen_content_tools = v <> 0
+    } else {
+        this.fh.allow_screen_content_tools = this.seq.seq_force_screen_content_tools <> 0
+    }
+    if this.fh.allow_screen_content_tools {
+        if this.seq.seq_force_integer_mv == SELECT_INTEGER_MV {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.force_integer_mv = v <> 0
+        } else {
+            this.fh.force_integer_mv = this.seq.seq_force_integer_mv <> 0
+        }
+    } else {
+        this.fh.force_integer_mv = false
+    }
+}
+
+// intrabc_params( ), §5.18.3.4.
+pri func decoder.fh_intrabc_params!(src: roslice base.u8) {
+    var v : base.u32
+    var seq_bvp : base.u32[..= 2]
+
+    v = this.bits.f!(src: args.src, n: 1)
+    this.fh.allow_intrabc = v <> 0
+    if not this.fh.allow_intrabc {
+        return nothing
+    }
+    if this.fh.frame_is_intra {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_global_intrabc = v <> 0
+        if this.fh.allow_global_intrabc {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.allow_local_intrabc = v <> 0
+        } else {
+            this.fh.allow_local_intrabc = true
+        }
+    } else {
+        this.fh.allow_global_intrabc = false
+        this.fh.allow_local_intrabc = true
+    }
+    seq_bvp = this.seq.seq_max_bvp_drl_bits_minus_1
+    this.fh.max_bvp_drl_bits_minus_1 = seq_bvp
+    if this.seq.allow_frame_max_bvp_drl_bits {
+        v = this.bits.f!(src: args.src, n: 1)
+        if v <> 0 {
+            // ns( 2 ) is 0 or 1.
+            v = this.bits.ns!(src: args.src, n: 2)
+            v = v.min(no_more_than: 1)
+            if v >= seq_bvp {
+                v = v ~mod+ 1
+            }
+            this.fh.max_bvp_drl_bits_minus_1 = v.min(no_more_than: 3)
+        }
+    }
+}
+
+// frame_size( ), §5.18.4.1, with the §6.17.4.1 conformance.
+pri func decoder.fh_frame_size!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+
+    if this.fh.frame_size_override_flag {
+        v = this.bits.f!(src: args.src, n: this.seq.frame_width_bits_minus_1 + 1)
+        if v > this.seq.max_frame_width_minus_1 {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.frame_width_minus_1 = v
+        this.fh.frame_width = (v & 0xFFFF) + 1
+        v = this.bits.f!(src: args.src, n: this.seq.frame_height_bits_minus_1 + 1)
+        if v > this.seq.max_frame_height_minus_1 {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.frame_height_minus_1 = v
+        this.fh.frame_height = (v & 0xFFFF) + 1
+    } else {
+        this.fh.frame_width = this.fh.mfh_frame_width_minus_1_cur + 1
+        this.fh.frame_height = this.fh.mfh_frame_height_minus_1_cur + 1
+    }
+    status = this.fh_compute_image_size!()
+    return status
+}
+
+// frame_size_with_bridge( ), §5.18.4.2.
+pri func decoder.fh_frame_size_with_bridge!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var idx : base.u32[..= 15]
+    var w : base.u32[..= 65536]
+
+    idx = this.fh.bridge_frame_ref_idx
+    v = this.bits.f!(src: args.src, n: this.seq.frame_width_bits_minus_1 + 1)
+    w = (v & 0xFFFF) + 1
+    this.fh.frame_width = w.min(no_more_than: this.fh.ref_frame_width[idx])
+    v = this.bits.f!(src: args.src, n: this.seq.frame_height_bits_minus_1 + 1)
+    w = (v & 0xFFFF) + 1
+    this.fh.frame_height = w.min(no_more_than: this.fh.ref_frame_height[idx])
+    if (this.fh.frame_width < 1) or (this.fh.frame_height < 1) {
+        return "#missing AV2 reference frame"
+    }
+    status = this.fh_compute_image_size!()
+    return status
+}
+
+// frame_size_with_refs( ), §5.18.4.3, with the §6.17.4.3 conformance.
+pri func decoder.fh_frame_size_with_refs!(src: roslice base.u8) base.status {
+    var v : base.u32
+    var i : base.u32[..= 7]
+    var slot : base.u32[..= 15]
+    var status : base.status
+
+    this.fh.found_ref = false
+    while i < 7 {
+        if i >= this.fh.num_total_refs {
+            break
+        }
+        v = this.bits.f!(src: args.src, n: 1)
+        if v <> 0 {
+            this.fh.found_ref = true
+            slot = this.fh.ref_frame_idx[i]
+            if (this.fh.ref_order_hint[slot] as base.i64) < 0 {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.frame_width = this.fh.ref_frame_width[slot]
+            this.fh.frame_height = this.fh.ref_frame_height[slot]
+            break
+        }
+        i += 1
+    }
+    if (this.fh.num_total_refs == 0) or (not this.fh.found_ref) {
+        status = this.fh_frame_size!(src: args.src)
+        return status
+    }
+    if (this.fh.frame_width < 1) or (this.fh.frame_height < 1) {
+        return "#missing AV2 reference frame"
+    }
+    status = this.fh_compute_image_size!()
+    return status
+}
+
+// compute_image_size( ), §5.18.4.4, with the §6.17.4.4 conformance.
+pri func decoder.fh_compute_image_size!() base.status {
+    var fw : base.u64[..= 65536]
+    var fh : base.u64[..= 65536]
+    var mw : base.u64
+    var mh : base.u64
+    var left : base.u64
+    var right : base.u64
+    var top : base.u64
+    var bottom : base.u64
+
+    fw = this.fh.frame_width as base.u64
+    fh = this.fh.frame_height as base.u64
+    this.fh.mi_cols = 2 * ((this.fh.frame_width + 7) >> 3)
+    this.fh.mi_rows = 2 * ((this.fh.frame_height + 7) >> 3)
+    mw = (this.seq.max_frame_width_minus_1 as base.u64) + 1
+    mh = (this.seq.max_frame_height_minus_1 as base.u64) + 1
+    left = ((this.seq.seq_cropping_win_left_offset as base.u64) * fw) / mw
+    right = fw ~sat- (((this.seq.seq_cropping_win_right_offset as base.u64) * fw) / mw)
+    top = ((this.seq.seq_cropping_win_top_offset as base.u64) * fh) / mh
+    bottom = fh ~sat- (((this.seq.seq_cropping_win_bottom_offset as base.u64) * fh) / mh)
+    // CropWidth > 0 and CropHeight > 0.
+    if (right <= left) or (bottom <= top) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.crop_left = (left & 0xFFFF_FFFF) as base.u32
+    this.fh.crop_top = (top & 0xFFFF_FFFF) as base.u32
+    this.fh.crop_width = ((right - left) & 0xFFFF_FFFF) as base.u32
+    this.fh.crop_height = ((bottom - top) & 0xFFFF_FFFF) as base.u32
+    // ((CropLeft >> SubsamplingX) << SubsamplingX) == CropLeft, same for
+    // CropTop (SubsamplingX / SubsamplingY are 0 or 1).
+    if not this.seq.monochrome {
+        if ((this.seq.subsampling_x <> 0) and ((this.fh.crop_left & 1) <> 0)) or
+                ((this.seq.subsampling_y <> 0) and ((this.fh.crop_top & 1) <> 0)) {
+            return "#bad AV2 bitstream"
+        }
+    }
+    return ok
+}

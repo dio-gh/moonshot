@@ -1,0 +1,409 @@
+// Intra block copy. Sections 5.20.5.4 and 6.19.7.12. The syntax-state
+// IBCCoded includes the block being read. It does not by itself prove
+// that the corresponding luma and chroma have both been reconstructed.
+pri func decoder.tp_intrabc_mode_info!(src: roslice base.u8, workbuf: roslice base.u8) base.status {
+    var start : base.u64
+    var end : base.u64
+    var status : base.status
+    start = this.drv.off_mv
+    end = start ~sat+ this.drv.len_mv
+    if (end > args.workbuf.length()) or (start > end) or (this.drv.len_mv < this.mv_workbuf_len()) {
+        return "#short AV2 output buffer"
+    }
+    this.tile.is_inter = true
+    this.tile.intra_joint_mode = DC_PRED
+    this.tile.mrl_index = 0
+    this.tile.use_dip = false
+    this.tile.fsc_mode = 0
+    this.tile.angle_delta_y = 0
+    this.tile.angle_delta_uv = 0
+    this.tile.use_amvd = false
+    this.tile.use_dpcm_y = false
+    this.tile.use_dpcm_uv = false
+    // The motion module sets CwpIdx = CWP_EQUAL.
+    this.tile.y_mode = DC_PRED
+    this.tile.uv_mode = DC_PRED
+    this.tile.motion_mode = SIMPLE
+    this.tile.palette_size_y = 0
+    this.tile.ref_frame[0] = INTRA_FRAME
+    this.tile.ref_frame[1] = NONE_REF
+    this.tile.use_most_probable_precision = false
+    this.tile.comp_group_idx = 0
+    status = this.mv_read_intrabc_info!(src: args.src, wb: args.workbuf[start .. end])
+    if not status.is_ok() {
+        return status
+    }
+    this.tile.mv_precision = this.mv.mv_precision
+    this.tile.morph_pred = this.mv.morph_pred
+    if not this.ibc_valid(wb: args.workbuf) {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// MI_OFF_IBC_DONE starts clear for each tile. Set each bit only after
+// prediction and residual reconstruction completed without error. Both
+// subsampled planes cover the same rectangle in the luma coordinate grid.
+pri func decoder.tp_confirm_ibc!(workbuf: slice base.u8) {
+    if this.tile.plane_start == 0 {
+        this.ibc_mark!(wb: args.workbuf, r: this.tile.mi_row, c: this.tile.mi_col,
+                sz: this.tile.mi_size, flag: 1)
+    }
+    if this.tile.has_chroma {
+        this.ibc_mark!(wb: args.workbuf, r: this.tile.chroma_mi_row, c: this.tile.chroma_mi_col,
+                sz: this.tile.chroma_mi_size, flag: 2)
+    }
+}
+
+pri func decoder.ibc_mark!(wb: slice base.u8, r: base.u32[..= 16448], c: base.u32[..= 16448],
+        sz: base.u32[..= 29], flag: base.u8) {
+    var x : base.u32
+    var y : base.u32
+    var p : base.u64
+    var s : slice base.u8
+    while (y < 64) and (y < NUM_4X4_BLOCKS_HIGH[args.sz]) {
+        x = 0
+        while (x < 64) and (x < NUM_4X4_BLOCKS_WIDE[args.sz]),
+                inv y < 64,
+        {
+            p = this.tile.mi_offset(row: args.r + y, col: args.c + x)
+            if p <= args.wb.length() {
+                s = args.wb[p ..]
+                if s.length() >= 64 {
+                    s[MI_OFF_IBC_DONE] |= args.flag
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pri func decoder.ibc_index(row: base.u32, col: base.u32) base.u32[..= 3] {
+    if this.tile.sb_size == BLOCK_64X64 {
+        return args.col & 3
+    }
+    return (args.col & 1) | ((args.row & 1) << 1)
+}
+
+pri func decoder.ibc_local(wb: roslice base.u8, x: base.u32[..= 65535], y: base.u32[..= 65535],
+        row: base.u32[..= 16448], col: base.u32[..= 16448]) base.bool {
+    var r : base.u32
+    var c : base.u32
+    var nr : base.u32
+    var nc : base.u32
+    var b : base.u32[..= 3]
+    var f : base.u32
+    if (args.x >= (args.col * 4)) and (args.y >= (args.row * 4)) {
+        return false
+    }
+    f = this.tile.mi_get(wb: args.wb, row: args.y >> 2, col: args.x >> 2, field: MI_OFF_FLAGS0)
+    if (f & MI_F0_IBC_CODED) == 0 {
+        return false
+    }
+    r = args.y >> 6
+    c = args.x >> 6
+    nr = this.tile.ibc_buffer_cur_row
+    nc = this.tile.ibc_buffer_cur_col
+    if (nr == r) and (nc == c) {
+        return true
+    }
+    b = this.ibc_index(row: r, col: c)
+    if (this.tile.ibc_buffer_valid[b] == 0) or (this.tile.ibc_buffer_row[b] <> r) or
+            (this.tile.ibc_buffer_col[b] <> c) {
+        return false
+    }
+    if b == this.ibc_index(row: nr, col: nc) {
+        f = this.tile.mi_get(wb: args.wb, row: (nr ~mod<< 4) | ((args.y >> 2) & 15),
+                col: (nc ~mod<< 4) | ((args.x >> 2) & 15), field: MI_OFF_FLAGS0)
+        if (f & MI_F0_IBC_CODED) <> 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Coordinates in eighths of a luma sample. Reject out-of-tile
+// references before narrowing. Fractions extend the footprint by one.
+pri func decoder.ibc_valid(wb: roslice base.u8) base.bool {
+    var r : base.u32[..= 16448]
+    var c : base.u32[..= 16448]
+    var qx : base.i64
+    var qy : base.i64
+    var ax : base.i64
+    var ay : base.i64
+    var right : base.i64
+    var bottom : base.i64
+    var x : base.u32[..= 65535]
+    var y : base.u32[..= 65535]
+    var x1 : base.u32[..= 65535]
+    var y1 : base.u32[..= 65535]
+    var local_x1 : base.u32[..= 65535]
+    var local_y1 : base.u32[..= 65535]
+    var sh : base.u32[..= 64]
+    var src_r : base.u32[..= 16383]
+    var src_c : base.u32[..= 1023]
+    var cur_r : base.u32[..= 16448]
+    var cur_c : base.u32[..= 1028]
+    var stride : base.u32[..= 1024]
+    var extra : base.u32[..= 1]
+    var slope : base.u32[..= 8]
+    var sz : base.u32[..= 29]
+    r = this.tile.mi_row
+    c = this.tile.mi_col
+    sz = this.tile.mi_size
+    qx = ((c * 32) as base.i64) + (this.mv.block_mvs[0][1] as base.i64)
+    qy = ((r * 32) as base.i64) + (this.mv.block_mvs[0][0] as base.i64)
+    right = qx + ((NUM_4X4_BLOCKS_WIDE[sz] * 32) as base.i64)
+    bottom = qy + ((NUM_4X4_BLOCKS_HIGH[sz] * 32) as base.i64)
+    ax = qx
+    ay = qy
+    if this.tile.has_chroma {
+        ax = ((this.tile.chroma_mi_col * 32) as base.i64) + (this.mv.block_mvs[0][1] as base.i64)
+        ay = ((this.tile.chroma_mi_row * 32) as base.i64) + (this.mv.block_mvs[0][0] as base.i64)
+    }
+    if (ax < ((this.tile.mi_col_start * 32) as base.i64)) or
+            (ay < ((this.tile.mi_row_start * 32) as base.i64)) or
+            (right > ((this.tile.mi_col_end * 32) as base.i64)) or
+            (bottom > ((this.tile.mi_row_end * 32) as base.i64)) {
+        return false
+    }
+    if (right <= 0) or (right > 524288) or (bottom <= 0) or (bottom > 524288) {
+        return false
+    }
+    x1 = ((right as base.u32) - 1) >> 3
+    y1 = ((bottom as base.u32) - 1) >> 3
+    if this.fh.allow_local_intrabc {
+        if ((not this.tile.enable_sdp) or (not this.tile.frame_is_intra)) and this.tile.has_chroma {
+            r = this.tile.chroma_mi_row
+            c = this.tile.chroma_mi_col
+            sz = this.tile.chroma_mi_size
+            qx = ax
+            qy = ay
+        }
+        if (qx < 0) or (qx >= 524288) or (qy < 0) or (qy >= 524288) {
+            return false
+        }
+        x = (qx as base.u32) >> 3
+        y = (qy as base.u32) >> 3
+        right = qx + ((NUM_4X4_BLOCKS_WIDE[sz] * 32) as base.i64)
+        bottom = qy + ((NUM_4X4_BLOCKS_HIGH[sz] * 32) as base.i64)
+        if (right <= 0) or (right > 524288) or (bottom <= 0) or (bottom > 524288) {
+            return false
+        }
+        local_x1 = ((right as base.u32) - 1) >> 3
+        local_y1 = ((bottom as base.u32) - 1) >> 3
+        if this.ibc_local(wb: args.wb, x: x, y: y, row: r, col: c) and
+                this.ibc_local(wb: args.wb, x: local_x1, y: local_y1, row: r, col: c) {
+            return true
+        }
+    }
+    if not this.fh.allow_global_intrabc {
+        return false
+    }
+    sh = this.tile.sb_size4
+    if (sh < 16) or (this.tile.mi_col_end <= this.tile.mi_col_start) {
+        return false
+    }
+    src_r = (y1 >> 2) / sh
+    src_c = x1 >> 6
+    cur_r = this.tile.mi_row / sh
+    cur_c = this.tile.mi_col >> 4
+    if src_r > cur_r {
+        return false
+    }
+    if this.tile.allow_extra_ibc_range and ((cur_c & 1) == 0) and ((this.tile.mi_row & 16) <> 0) {
+        extra = 1
+    }
+    stride = ((this.tile.mi_col_end - this.tile.mi_col_start) + 15) >> 4
+    slope = INTRABC_DELAY_SB64 + (sh >> 4)
+    return (((src_r * stride) + src_c + INTRABC_DELAY_SB64) < ((cur_r * stride) + cur_c + extra)) and
+            ((src_c + INTRABC_DELAY_SB64) < (cur_c + (slope * (cur_r ~sat- src_r)) + extra))
+}
+
+
+// Verify every MI overlapped by a plane rectangle including the final
+// interpolation taps. The two normative local-buffer corner checks
+// alone do not provide this per-plane storage guarantee.
+pri func decoder.ibc_ready(wb: roslice base.u8, plane: base.u32[..= 2],
+        x: base.u32[..= 65535], y: base.u32[..= 65535],
+        w: base.u32[..= 256], h: base.u32[..= 256]) base.bool {
+    var r : base.u32
+    var c : base.u32
+    var x0 : base.u32
+    var y0 : base.u32
+    var x1 : base.u32
+    var y1 : base.u32
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var mask : base.u32
+    var f : base.u32
+    mask = 1
+    if args.plane > 0 {
+        sx = this.tile.subsampling_x
+        sy = this.tile.subsampling_y
+        mask = 2
+    }
+    x0 = (args.x << sx) >> 2
+    y0 = (args.y << sy) >> 2
+    x1 = (((args.x + args.w) << sx) + 3) >> 2
+    y1 = (((args.y + args.h) << sy) + 3) >> 2
+    if (x0 < this.tile.mi_col_start) or (y0 < this.tile.mi_row_start) or
+            (x1 > this.tile.mi_col_end) or (y1 > this.tile.mi_row_end) {
+        return false
+    }
+    r = y0
+    while r < y1 {
+        c = x0
+        while c < x1 {
+            f = this.tile.mi_get(wb: args.wb, row: r, col: c, field: MI_OFF_IBC_DONE)
+            if (f & mask) == 0 {
+                return false
+            }
+            c ~sat+= 1
+        }
+        r ~sat+= 1
+    }
+    return true
+}
+
+pri func decoder.tp_intrabc_prediction!(store: slice base.u8, workbuf: roslice base.u8) base.status {
+    var p : base.u32
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var x : base.u32[..= 65792]
+    var y : base.u32[..= 65792]
+    var w : base.u32[..= 256]
+    var h : base.u32[..= 256]
+    var sz : base.u32[..= 29]
+    var status : base.status
+    if (not this.tile.use_intrabc) or (not this.fs.writing) or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    if (this.tile.plane_start <> 0) or (this.tile.mi_size >= BLOCK_SIZES) {
+        return "#bad AV2 bitstream"
+    }
+    while p < 3 {
+        if p == 0 {
+            x = this.tile.mi_col * 4
+            y = this.tile.mi_row * 4
+            sz = this.tile.mi_size
+        } else {
+            if not this.tile.has_chroma {
+                break
+            }
+            sx = this.tile.subsampling_x
+            sy = this.tile.subsampling_y
+            x = (this.tile.chroma_mi_col >> sx) * 4
+            y = (this.tile.chroma_mi_row >> sy) * 4
+            sz = this.tile.chroma_mi_size
+        }
+        if (p >= this.seq.num_planes) or (sz >= BLOCK_SIZES) {
+            return "#bad AV2 bitstream"
+        }
+        w = (NUM_4X4_BLOCKS_WIDE[sz] * 4) >> sx
+        h = (NUM_4X4_BLOCKS_HIGH[sz] * 4) >> sy
+        if (w == 0) or (w > 64) or (h == 0) or (h > 64) {
+            return "#bad AV2 bitstream"
+        }
+        // An inter frame can collect chroma for several luma origins.
+        // Dispatch each origin with its stored prediction kind and vector.
+        if (p > 0) and (not this.tile.frame_is_intra) and (sz <> this.tile.mi_size) {
+            status = this.mc_split!(store: args.store, wb: args.workbuf, plane: p,
+                    sub_x: sx, sub_y: sy, x: x, y: y)
+        } else {
+            status = this.ibc_plane!(store: args.store, wb: args.workbuf, plane: p, x: x, y: y,
+                    w: w, h: h, sx: sx, sy: sy, mv_row: this.mv.block_mvs[0][0], mv_col: this.mv.block_mvs[0][1])
+        }
+        if not status.is_ok() {
+            return status
+        }
+        p += 1
+    }
+    return ok
+}
+
+// Section 7.13.3.18. Each of the two nonzero bilinear taps has a
+// multiple-of-eight coefficient. InterRound0 = 3 is therefore exact.
+// Combining the two axes leaves a single shift by eight with rounding.
+// Avoid even speculative reads at the zero-weight right or bottom edge.
+pri func decoder.ibc_plane!(store: slice base.u8, wb: roslice base.u8, plane: base.u32[..= 2],
+        x: base.u32[..= 65792], y: base.u32[..= 65792], w: base.u32[1 ..= 64], h: base.u32[1 ..= 64],
+        sx: base.u32[..= 1], sy: base.u32[..= 1], mv_row: base.i32, mv_col: base.i32) base.status {
+    var qx : base.i64
+    var qy : base.i64
+    var x : base.u32[..= 65535]
+    var y : base.u32[..= 65535]
+    var fx : base.u32[..= 15]
+    var fy : base.u32[..= 15]
+    var w : base.u32[..= 65]
+    var h : base.u32[..= 65]
+    var i : base.u32
+    var j : base.u32
+    var a : base.u32[..= 65535]
+    var b : base.u32[..= 65535]
+    var c : base.u32[..= 65535]
+    var d : base.u32[..= 65535]
+    var total : base.u32
+    var cell : base.u32
+    var o : base.u64
+    var status : base.status
+
+    cell = this.fs.cur_cell
+    qx = ((args.x * 16) as base.i64) + ((args.mv_col as base.i64) * ((2 - args.sx) as base.i64))
+    qy = ((args.y * 16) as base.i64) + ((args.mv_row as base.i64) * ((2 - args.sy) as base.i64))
+    if (qx < 0) or (qx >= 1048576) or (qy < 0) or (qy >= 1048576) {
+        return "#bad AV2 bitstream"
+    }
+    x = (qx as base.u32) >> 4
+    y = (qy as base.u32) >> 4
+    fx = (qx as base.u32) & 15
+    fy = (qy as base.u32) & 15
+    w = args.w
+    h = args.h
+    if fx <> 0 {
+        w = args.w + 1
+    }
+    if fy <> 0 {
+        h = args.h + 1
+    }
+    if not this.ibc_ready(wb: args.wb, plane: args.plane, x: x, y: y, w: w, h: h) {
+        return "#bad AV2 bitstream"
+    }
+    o = this.fs.offset(cell: cell, plane: args.plane, x: (x + w) ~sat- 1, y: (y + h) ~sat- 1)
+    if (o ~sat+ 2) > args.store.length() {
+        return "#short AV2 output buffer"
+    }
+    o = this.fs.offset(cell: cell, plane: args.plane, x: (args.x + args.w) - 1, y: (args.y + args.h) - 1)
+    if (o ~sat+ 2) > args.store.length() {
+        return "#short AV2 output buffer"
+    }
+    while (i < args.h) and (i < 64) {
+        j = 0
+        while (j < args.w) and (j < 64),
+                inv i < 64,
+        {
+            a = this.fs.get(store: args.store, cell: cell, plane: args.plane, x: x + j, y: y + i) & 65535
+            if fx <> 0 {
+                b = this.fs.get(store: args.store, cell: cell, plane: args.plane, x: x + j + 1, y: y + i) & 65535
+            }
+            if fy <> 0 {
+                c = this.fs.get(store: args.store, cell: cell, plane: args.plane, x: x + j, y: y + i + 1) & 65535
+                if fx <> 0 {
+                    d = this.fs.get(store: args.store, cell: cell, plane: args.plane, x: x + j + 1, y: y + i + 1) & 65535
+                }
+            }
+            total = (((a * (16 - fx)) + (b * fx)) * (16 - fy)) + (((c * (16 - fx)) + (d * fx)) * fy)
+            this.fs.set!(store: args.store, cell: cell, plane: args.plane, x: args.x + j, y: args.y + i,
+                    value: (total + 128) >> 8)
+            j += 1
+        }
+        i += 1
+    }
+    if (args.plane == 0) and this.tile.morph_pred {
+        status = this.mc_adapt!(store: args.store, wb: args.wb, plane: 0, x: args.x, y: args.y,
+                w: args.w, h: args.h, sx: 0, sy: 0, morph: true)
+        return status
+    }
+    return ok
+}

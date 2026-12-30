@@ -1,0 +1,626 @@
+// Owner: TP. Per-block / per-superblock filter syntax of §5.20.10:
+// read_cdef (§5.20.10.1), read_ccso (§5.20.10.2), read_gdf (§5.20.10.3),
+// read_lr with count_units_in_frame (§5.20.10.4), read_lr_unit
+// (§5.20.10.5) and the tile-level read_wienerns_filter( ..., 0 ) with
+// decode_signed_4part / decode_unsigned_4part / decode_4part (§5.20.10.6)
+// and inverse_recenter (§5.18.9); contexts from §8.3.2. Results are stored
+// in the workbuf (cdef_idx, CcsoBlks, GdfBlks, LR units; see e10).
+
+// Shared by the luma trees in both intra and inter pictures.
+pri func decoder.tp_read_block_filters!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var status : base.status
+    status = this.tp_read_gdf!(src: args.src, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    this.tp_read_cdef!(src: args.src, workbuf: args.workbuf)
+    status = this.tp_read_ccso!(src: args.src, workbuf: args.workbuf)
+    return status
+}
+
+// §5.20.10.1 read_cdef( ).
+pri func decoder.tp_read_cdef!(src: roslice base.u8, workbuf: slice base.u8) {
+    var r : base.u32[..= 16448]
+    var c : base.u32[..= 16448]
+    var off : base.u64
+    var cur : base.u32
+    var idx : base.u32[..= 7]
+    var v : base.u32
+    var ctx : base.u32[..= 3]
+    var cnt : base.u32[..= 2]
+    var l_avail : base.bool
+    var l_zero : base.bool
+    var a_avail : base.bool
+    var a_zero : base.bool
+    var left_col : base.u32
+    var above_row : base.u32
+    var shift : base.u32[..= 6]
+    var nsym : base.u32[..= 8]
+    var t : base.u32
+    var w4 : base.u32[..= 64]
+    var h4 : base.u32[..= 64]
+    var i : base.u32
+    var j : base.u32
+
+    if this.tile.skip_flag and (not this.tile.cdef_on_skip_txfm_frame_enable) {
+        return nothing
+    }
+    if not this.tile.cdef_frame_enable {
+        return nothing
+    }
+    // cdefSize4 = Num_4x4_Blocks_Wide[ BLOCK_64X64 ] = 16.
+    r = this.tile.mi_row & 0xFFFF_FFF0
+    c = this.tile.mi_col & 0xFFFF_FFF0
+    off = this.tile.cdef_idx_offset(r: r, c: c)
+    cur = this.tile.grid_get(wb: args.workbuf, off: off)
+    if cur <> 0xFF {
+        return nothing
+    }
+    if this.tile.cdef_strengths <= 1 {
+        idx = 0
+    } else {
+        // §8.3.2 cdef_index0 ctx (left / above 64x64 units with
+        // MiCol - cdefSize4 < 0 or MiRow - cdefSize4 < 0 never qualify).
+        l_avail = false
+        l_zero = false
+        a_avail = false
+        a_zero = false
+        if this.tile.mi_col >= 16 {
+            left_col = (this.tile.mi_col - 16) & 0xFFFF_FFF0
+            if left_col >= this.tile.mi_col_start {
+                v = this.tile.grid_get(wb: args.workbuf, off: this.tile.cdef_idx_offset(r: r, c: left_col))
+                l_avail = true
+                l_zero = v == 0
+            }
+        }
+        if this.tile.mi_row >= 16 {
+            above_row = (this.tile.mi_row - 16) & 0xFFFF_FFF0
+            shift = MI_WIDTH_LOG2[this.tile.sb_size]
+            if (above_row >= this.tile.mi_row_start) and
+                    ((above_row >> shift) == (this.tile.mi_row >> shift)) {
+                v = this.tile.grid_get(wb: args.workbuf, off: this.tile.cdef_idx_offset(r: above_row, c: c))
+                a_avail = true
+                a_zero = v == 0
+            }
+        }
+        ctx = 0
+        cnt = 0
+        if l_zero and a_zero {
+            ctx = 2
+        } else if l_zero or a_zero {
+            ctx = 1
+        }
+        if l_avail and a_avail {
+            cnt = 2
+        } else if l_avail or a_avail {
+            cnt = 1
+        }
+        // if ( ctx != 0 && cnt == ctx ) ctx += 1
+        if (ctx == 2) and (cnt == 2) {
+            ctx = 3
+        } else if (ctx == 1) and (cnt == 1) {
+            ctx = 2
+        }
+        v = this.tp_s!(src: args.src, row: CDF_CDEF_INDEX_0 + ctx, n: CDF_CDEF_INDEX_0_N)
+        if v <> 0 {
+            idx = 0
+        } else if this.tile.cdef_strengths == 2 {
+            idx = 1
+        } else {
+            // TileCdefIndexMinus1With<CdefStrengths>Cdf, CdefStrengths - 1 symbols.
+            t = this.tile.cdef_strengths ~sat- 1
+            nsym = t.max(no_less_than: 2)
+            v = this.tp_s!(src: args.src,
+                    row: CDF_CDEF_INDEX_MINUS_1_WITH_3 + (this.tile.cdef_strengths ~sat- 3), n: nsym)
+            // (lead: (expr).min is a parse error; use a temporary.)
+            t = v & 7
+            idx = t.min(no_more_than: 6) + 1
+        }
+    }
+    w4 = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size]
+    h4 = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size]
+    i = 0
+    while i < 64 {
+        if i >= h4 {
+            break
+        }
+        j = 0
+        while j < 64,
+                inv i < 64,
+        {
+            if j >= w4 {
+                break
+            }
+            this.tile.grid_put!(wb: args.workbuf, off: this.tile.cdef_idx_offset(r: r + i, c: c + j), value: idx)
+            j += 16
+        }
+        i += 16
+    }
+}
+
+// Byte offset of CcsoBlks[ plane ][ i ][ j ] (see e10).
+pri func tile_state.ccso_offset(plane: base.u32, i: base.u32, j: base.u32) base.u64 {
+    var n : base.u64
+    if (args.plane >= 3) or (args.i >= this.wb_rows16) or (args.j >= this.wb_cols16) {
+        return 0xFFFF_FFFF_FFFF_0000
+    }
+    n = ((args.plane as base.u64) * (this.wb_rows16 as base.u64)) + (args.i as base.u64)
+    n = (n * (this.wb_cols16 as base.u64)) + (args.j as base.u64)
+    return this.wb_off_ccso + n
+}
+
+// §5.20.10.2 read_ccso( ).
+pri func decoder.tp_read_ccso!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var shift : base.u32[..= 8]
+    var blk4 : base.u32[..= 256]
+    var plane : base.u32
+    var ctx : base.u32[..= 2]
+    var v : base.u32
+
+    if not this.tile.enable_ccso {
+        return ok
+    }
+    // shiftRow = shiftCol = CcsoLumaSizeLog2 - MI_SIZE_LOG2. The CcsoBlks
+    // store has one cell per 64x64 luma, so blocks below 64 luma are not
+    // representable (§6.10.x requires CcsoLumaSizeLog2 == 8 anyway).
+    // CF1 (conf-fix, P5): status class only. ccso_params( ) derives
+    // CcsoLumaSizeLog2 as 6, 7 or 8 (spec l.8996-9004; c60
+    // fh_ccso_params! l.842-853 writes the fh value copied at e12:96; the
+    // only other writer, c30 load_ccso_params!, has no caller) before
+    // ccso_frame_flag can be 1, and tile.enable_ccso
+    // implies that flag (e12:95), so this branch is unreachable. A value
+    // below 6 is no AV2 feature but an inconsistent (non-conforming,
+    // l.21719) state, hence "#bad". No stream can change.
+    // Kill switch: return "#unsupported AV2 feature" again in the branch
+    // below.
+    if this.tile.ccso_luma_size_log2 < 6 {
+        return "#bad AV2 bitstream"
+    }
+    shift = this.tile.ccso_luma_size_log2 ~sat- 2
+    blk4 = (1 as base.u32) << shift
+    if ((this.tile.mi_row & (blk4 - 1)) <> 0) or ((this.tile.mi_col & (blk4 - 1)) <> 0) {
+        return ok
+    }
+    plane = 0
+    while plane < 3 {
+        if plane >= this.tile.num_planes {
+            break
+        }
+        if (this.tile.ccso_planes[plane] <> 0) and (this.tile.sb_reuse_ccso[plane] == 0) {
+            ctx = 0
+            if this.tile.mi_col >= blk4 {
+                if (this.tile.mi_col - blk4) >= this.tile.mi_col_start {
+                    v = this.tile.grid_get(wb: args.workbuf, off: this.tile.ccso_offset(plane: plane,
+                            i: this.tile.mi_row >> shift, j: (this.tile.mi_col - blk4) >> shift))
+                    if v <> 0 {
+                        ctx = 2
+                    }
+                }
+            }
+            v = this.tp_s!(src: args.src, row: CDF_CCSO_BLK + (plane * 4) + ctx, n: CDF_CCSO_BLK_N)
+            this.tile.grid_put!(wb: args.workbuf, off: this.tile.ccso_offset(plane: plane,
+                    i: this.tile.mi_row >> shift, j: this.tile.mi_col >> shift), value: v & 1)
+        }
+        plane += 1
+    }
+    return ok
+}
+
+// §5.20.10.3 read_gdf( ).
+pri func decoder.tp_read_gdf!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var t64 : base.u32[..= 64]
+    var sb4 : base.u32[..= 64]
+    var sbw : base.u32[..= 256]
+    var t : base.u32
+    var per : base.u32[..= 256]
+    var sb_row : base.u32
+    var sb_col : base.u32
+    var v : base.u32
+
+    if (not this.tile.gdf_frame_enable) or (not this.tile.gdf_per_block) {
+        return ok
+    }
+    t64 = NUM_4X4_BLOCKS_WIDE[this.tile.sb_size]
+    if t64 < 1 {
+        return "#bad AV2 bitstream"
+    }
+    sb4 = t64.max(no_less_than: 1)
+    if ((this.tile.mi_row % sb4) <> 0) or ((this.tile.mi_col % sb4) <> 0) {
+        return ok
+    }
+    sb_row = this.tile.mi_row / sb4
+    sb_col = this.tile.mi_col / sb4
+    sbw = sb4 * 4
+    // sbPerGdf = GdfBlkSize / Block_Width[ SbSize ]; a GdfBlkSize smaller
+    // than the superblock width would give sbPerGdf == 0 (non-conforming).
+    t = this.tile.gdf_blk_size / sbw
+    if t < 1 {
+        return "#bad AV2 bitstream"
+    }
+    t = t.min(no_more_than: 256)
+    per = t.max(no_less_than: 1)
+    if (sb_col % per) <> 0 {
+        return ok
+    }
+    if (sb_row % per) <> 0 {
+        return ok
+    }
+    v = this.tp_s!(src: args.src, row: CDF_USE_GDF, n: CDF_USE_GDF_N)
+    this.tile.grid_put!(wb: args.workbuf,
+            off: this.tile.grid16_offset(base_off: this.tile.wb_off_gdf, i: sb_row / per, j: sb_col / per),
+            value: v & 1)
+    return ok
+}
+
+// §5.20.10.4 read_lr( row, col, bSize ).
+pri func decoder.tp_read_lr!(src: roslice base.u8, workbuf: slice base.u8,
+        row: base.u32, col: base.u32, bsize: base.u32[..= 29]) base.status {
+    var status : base.status
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var plane : base.u32
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var t : base.u32
+    var us : base.u32[..= 512]
+    var mi_cols : base.u32[..= 16384]
+    var mi_rows : base.u32[..= 16384]
+    var row_off : base.u32[..= 65536]
+    var col_off : base.u32[..= 65536]
+    var r : base.u32[..= 16384]
+    var c : base.u32[..= 16384]
+    var unit_rows : base.u32
+    var unit_cols : base.u32
+    var urs : base.u32
+    var ure : base.u32
+    var ucs : base.u32
+    var uce : base.u32
+    var ur : base.u32
+    var uc : base.u32
+
+    w = NUM_4X4_BLOCKS_WIDE[args.bsize]
+    h = NUM_4X4_BLOCKS_HIGH[args.bsize]
+    plane = this.tile.plane_start
+    while plane < 3 {
+        if plane >= this.tile.plane_end {
+            break
+        }
+        if this.tile.frame_restoration_type[plane] <> RESTORE_NONE {
+            sub_x = 0
+            sub_y = 0
+            if plane > 0 {
+                sub_x = this.tile.subsampling_x
+                sub_y = this.tile.subsampling_y
+            }
+            t = this.tile.loop_restoration_size[plane]
+            if t < 1 {
+                return "#bad AV2 bitstream"
+            }
+            t = t.min(no_more_than: 512)
+            us = t.max(no_less_than: 1)
+            mi_cols = this.tile.mi_col_end ~sat- this.tile.mi_col_start
+            mi_rows = this.tile.mi_row_end ~sat- this.tile.mi_row_start
+            row_off = ((this.tile.mi_row_start * 4) >> sub_y) / us
+            col_off = ((this.tile.mi_col_start * 4) >> sub_x) / us
+            t = args.col ~sat- this.tile.mi_col_start
+            c = t.min(no_more_than: 16384)
+            t = args.row ~sat- this.tile.mi_row_start
+            r = t.min(no_more_than: 16384)
+            // count_units_in_frame( unitSize, frameSize ).
+            unit_rows = (((mi_rows * 4) >> sub_y) + (us >> 1)) / us
+            unit_rows = unit_rows.max(no_less_than: 1)
+            unit_cols = (((mi_cols * 4) >> sub_x) + (us >> 1)) / us
+            unit_cols = unit_cols.max(no_less_than: 1)
+            urs = (((r * ((4 as base.u32) >> sub_y)) + us) - 1) / us
+            ure = ((((r + h) * ((4 as base.u32) >> sub_y)) + us) - 1) / us
+            ure = ure.min(no_more_than: unit_rows)
+            ucs = (((c * ((4 as base.u32) >> sub_x)) + us) - 1) / us
+            uce = ((((c + w) * ((4 as base.u32) >> sub_x)) + us) - 1) / us
+            uce = uce.min(no_more_than: unit_cols)
+            ur = urs
+            while ur < ure,
+                    inv plane < 3,
+            {
+                if ur >= 4096 {
+                    break
+                }
+                uc = ucs
+                while uc < uce,
+                        inv ur < 4096,
+                        inv plane < 3,
+                {
+                    if uc >= 4096 {
+                        break
+                    }
+                    status = this.tp_read_lr_unit!(src: args.src, workbuf: args.workbuf,
+                            plane: plane, unit_row: ur ~sat+ row_off, unit_col: uc ~sat+ col_off)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    uc += 1
+                }
+                ur += 1
+            }
+        }
+        plane += 1
+    }
+    return ok
+}
+
+// §5.20.10.5 read_lr_unit( plane, unitRow, unitCol ).
+pri func decoder.tp_read_lr_unit!(src: roslice base.u8, workbuf: slice base.u8,
+        plane: base.u32[..= 2], unit_row: base.u32, unit_col: base.u32) base.status {
+    var status : base.status
+    var frt : base.u32[..= 3]
+    var rtype : base.u32[..= 3]
+    var v : base.u32
+    var tool : base.u32
+    var off : base.u64
+    var rec : slice base.u8
+
+    frt = this.tile.frame_restoration_type[args.plane]
+    if frt == RESTORE_WIENER_NONSEP {
+        v = this.tp_s!(src: args.src, row: CDF_USE_WIENER_NS, n: CDF_USE_WIENER_NS_N)
+        rtype = RESTORE_NONE
+        if v <> 0 {
+            rtype = RESTORE_WIENER_NONSEP
+        }
+    } else if frt == RESTORE_PC_WIENER {
+        v = this.tp_s!(src: args.src, row: CDF_USE_PC_WIENER, n: CDF_USE_PC_WIENER_N)
+        rtype = RESTORE_NONE
+        if v <> 0 {
+            rtype = RESTORE_PC_WIENER
+        }
+    } else {
+        rtype = RESTORE_SWITCHABLE_TYPES - 1
+        tool = 0
+        while tool < 2 {
+            // TileFlexRestorationTypeCdf[ tool ][ plane ].
+            v = this.tp_s!(src: args.src, row: CDF_FLEX_RESTORATION_TYPE + (tool * 3) + args.plane,
+                    n: CDF_FLEX_RESTORATION_TYPE_N)
+            if v <> 0 {
+                rtype = tool
+                break
+            }
+            tool += 1
+        }
+    }
+    off = this.tile.lr_unit_offset(plane: args.plane, unit_row: args.unit_row, unit_col: args.unit_col)
+    if off <= args.workbuf.length() {
+        rec = args.workbuf[off ..]
+        if rec.length() >= 40 {
+            rec[0] = (rtype & 3) as base.u8
+        }
+    }
+    if rtype == RESTORE_WIENER_NONSEP {
+        status = this.tp_read_wienerns_filter!(src: args.src, workbuf: args.workbuf, plane: args.plane, off: off)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    return ok
+}
+
+// decode_4part( num ) of §5.20.10.6.
+pri func decoder.tp_decode_4part!(src: roslice base.u8, num: base.u32[..= 6]) base.u32[..= 63] {
+    var b : base.u32[..= 3]
+    var mb : base.u32[..= 3]
+    var bits : base.u32[..= 5]
+    var offset : base.u32[..= 32]
+    var v : base.u32
+
+    v = this.tp_s!(src: args.src, row: CDF_WIENER_NS_BASE, n: CDF_WIENER_NS_BASE_N)
+    b = v & 3
+    mb = b.max(no_less_than: 1)
+    // bits = 2 - num + Max( 1, wiener_ns_base ); num <= 2 for every
+    // Wiener_Ns_Taps_K value (k >= 4).
+    bits = (2 + mb) ~sat- args.num
+    offset = 0
+    if b <> 0 {
+        offset = (1 as base.u32) << bits
+    }
+    v = this.tp_l!(src: args.src, n: bits)
+    return offset + (v & 31)
+}
+
+// inverse_recenter( r, v ) of §5.18.9.
+pri func tile_state.inverse_recenter(r: base.i32[-8192 ..= 8192], v: base.u32[..= 63]) base.i32[-8224 ..= 8255] {
+    var vi : base.i32[0 ..= 63]
+
+    vi = args.v as base.i32
+    if vi > ((2 as base.i32) * args.r) {
+        return vi
+    }
+    if (args.v & 1) <> 0 {
+        return args.r - (((args.v + 1) >> 1) as base.i32)
+    }
+    return args.r + ((args.v >> 1) as base.i32)
+}
+
+// decode_signed_4part( low, k, r ) with decode_unsigned_4part( k, r ) of
+// §5.20.10.6.
+pri func decoder.tp_decode_signed_4part!(src: roslice base.u8, low: base.i32[-64 ..= 0], k: base.u32[..= 6],
+        r: base.i32[-4096 ..= 4096]) base.i32[-16384 ..= 16384] {
+    var r_off : base.i32[-4096 ..= 4160]
+    var mx : base.i32[0 ..= 64]
+    var v : base.u32[..= 63]
+    var t : base.i32[-4160 ..= 4159]
+    var o : base.i32[-8224 ..= 8255]
+    var offset : base.i32[-8255 ..= 8287]
+
+    r_off = args.r - args.low
+    mx = ((1 as base.u32) << args.k) as base.i32
+    v = this.tp_decode_4part!(src: args.src, num: 6 - args.k)
+    if (r_off * (2 as base.i32)) <= mx {
+        o = this.tile.inverse_recenter(r: r_off, v: v)
+        offset = o
+    } else {
+        t = (mx - (1 as base.i32)) - r_off
+        o = this.tile.inverse_recenter(r: t, v: v)
+        offset = (mx - (1 as base.i32)) - o
+    }
+    return offset + args.low
+}
+
+// Stores LrWienerNs[ plane ][ unitRow ][ unitCol ][ j ] = v in the LR unit
+// record at `off` (i16 little-endian at byte 4 + 2 * j).
+pri func decoder.tp_lr_store!(workbuf: slice base.u8, off: base.u64, j: base.u32[..= 17], v: base.i32[-16384 ..= 16384]) {
+    var rec : slice base.u8
+    var u : base.u32[..= 0xFFFF]
+    var p : base.u64[..= 38]
+
+    if args.off > args.workbuf.length() {
+        return nothing
+    }
+    rec = args.workbuf[args.off ..]
+    if rec.length() >= 40 {
+        u = ((args.v + (65536 as base.i32)) as base.u32) & 0xFFFF
+        p = 4 + ((args.j as base.u64) * 2)
+        rec[p] = (u & 0xFF) as base.u8
+        rec[p + 1] = (u >> 8) as base.u8
+    }
+}
+
+// §5.20.10.6 read_wienerns_filter( plane, unitRow, unitCol, 0 ) (tile
+// level, readFrameFilters == 0, so numClasses == 1 and c == 0).
+pri func decoder.tp_read_wienerns_filter!(src: roslice base.u8, workbuf: slice base.u8,
+        plane: base.u32[..= 2], off: base.u64) base.status {
+    var pc : base.u32[..= 1]
+    var merged : base.bool
+    var bank_size : base.u32[..= 4]
+    var bptr : base.u32[..= 3]
+    var k : base.u32[..= 3]
+    var ref_bank : base.u32[..= 3]
+    var v : base.u32
+    var n_coeffs : base.u32[..= 18]
+    var num_subsets : base.u32[..= 4]
+    var subset : base.u32[..= 3]
+    var uv_sym : base.bool
+    var j : base.u32
+    var jj : base.u32[..= 17]
+    var low : base.i32[-64 ..= 0]
+    var kk : base.u32[..= 6]
+    var rv : base.i64
+    var rr : base.i32[-4096 ..= 4096]
+    var x : base.i32[-16384 ..= 16384]
+    var lenctx : base.u32[..= 1]
+
+    if this.tile.frame_filters_on[args.plane] <> 0 {
+        return ok
+    }
+    pc = 0
+    if args.plane > 0 {
+        pc = 1
+    }
+    v = this.tp_l!(src: args.src, n: 1)
+    merged = v <> 0
+    bank_size = this.tile.wiener_ns_bank_size[args.plane][0]
+    bptr = this.tile.wiener_ns_ptr[args.plane][0]
+    k = 0
+    while (k + 1) < bank_size {
+        v = this.tp_l!(src: args.src, n: 1)
+        if v <> 0 {
+            break
+        }
+        if k >= 3 {
+            break
+        }
+        k += 1
+    }
+    ref_bank = ((bptr + LR_BANK_SIZE) - k) % LR_BANK_SIZE
+    n_coeffs = WIENER_NS_LUMA_COEFFS
+    if args.plane > 0 {
+        n_coeffs = WIENER_NS_CHROMA_COEFFS
+    }
+    subset = 0
+    uv_sym = false
+    if merged {
+        if bank_size == 0 {
+            this.tile.wiener_ns_bank_size[args.plane][0] = 1
+        }
+    } else {
+        if bank_size < LR_BANK_SIZE {
+            bptr = bank_size.min(no_more_than: 3)
+            this.tile.wiener_ns_bank_size[args.plane][0] = bptr + 1
+        } else {
+            bptr = (bptr + 1) % LR_BANK_SIZE
+        }
+        this.tile.wiener_ns_ptr[args.plane][0] = bptr
+        num_subsets = 4
+        lenctx = 0
+        if args.plane > 0 {
+            num_subsets = 3
+            lenctx = 1
+        }
+        while subset < 3 {
+            if (subset + 1) >= num_subsets {
+                break
+            }
+            v = this.tp_s!(src: args.src, row: CDF_WIENER_NS_LENGTH + lenctx, n: CDF_WIENER_NS_LENGTH_N)
+            if v == 0 {
+                break
+            }
+            subset += 1
+        }
+        if (args.plane > 0) and (subset > 0) {
+            v = this.tp_s!(src: args.src, row: CDF_WIENER_NS_UV_SYM, n: CDF_WIENER_NS_UV_SYM_N)
+            uv_sym = v <> 0
+        }
+    }
+    j = 0
+    while j < 18 {
+        if j >= n_coeffs {
+            break
+        }
+        jj = j
+        low = WIENER_NS_TAPS_MIN[pc][jj]
+        kk = WIENER_NS_TAPS_K[pc][jj]
+        // The bank only holds values produced by this function or by the
+        // tile-start reset (Wiener_Ns_Taps_Min + (1 << k) / 2), all within
+        // [-128, 128]. Reject out-of-range history instead of clamping.
+        rv = this.tile.ref_lr_wiener_ns[args.plane][0][ref_bank][jj] as base.i64
+        if (rv < -4096) or (rv > 4096) {
+            return "#bad AV2 bitstream"
+        }
+        rr = rv as base.i32
+        x = rr
+        if not merged {
+            if TP_WIENER_NS_TAPS_PRESENT[pc][subset][jj] <> 0 {
+                x = this.tp_decode_signed_4part!(src: args.src, low: low, k: kk, r: rr)
+            } else {
+                x = 0
+            }
+        }
+        this.tp_lr_store!(workbuf: args.workbuf, off: args.off, j: jj, v: x)
+        if not merged {
+            this.tile.ref_lr_wiener_ns[args.plane][0][bptr][jj] = x
+        }
+        if (not merged) and (args.plane > 0) and (jj >= WIENER_NS_SHORT_COEFFS) and uv_sym {
+            if jj < 17 {
+                this.tp_lr_store!(workbuf: args.workbuf, off: args.off, j: jj + 1, v: x)
+                this.tile.ref_lr_wiener_ns[args.plane][0][bptr][jj + 1] = x
+                j += 1
+            }
+        }
+        j ~sat+= 1
+    }
+    return ok
+}
+
+// §5.20.10.6 Wiener_Ns_Taps_Present[ 2 ][ 4 ][ WIENER_NS_CHROMA_COEFFS ]
+// (spec.txt line 18137). Shared by FH and TP.
+pri const TP_WIENER_NS_TAPS_PRESENT : roarray[2] roarray[4] roarray[18] base.u8[..= 1] = [
+    [
+        [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+    ],
+    [
+        [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ],
+]
+

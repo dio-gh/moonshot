@@ -84,9 +84,20 @@ try {
     Write-Generated 'wuffs-vp9first.c' 'vp9first' (@($vp9First | ForEach-Object { Join-Path $PSScriptRoot "vp9\$_" }) +
         (Get-WuffsSources 'vp9' { $_.Name -match '^(lossy|sequence)-.*\.wuffs$' }))
     Write-Generated 'wuffs-av1.c' 'av1' (Get-WuffsSources 'av1')
-    foreach ($package in @('aac', 'aacframe', 'mp4', 'h264', 'hevc', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff',
-                           'avi', 'mpeg4', 'mpeg2', 'mv8', 'jpeg', 'amr', 'amrwb', 'utvideo', 'wave', 'asf', 'vc1', 'wma', 'bink', 'binka', 'ape', 'real', 'cook', 'vp6')) {
-        if ($package -eq 'mv8') {
+    foreach ($package in @('av2', 'aac', 'aacframe', 'mp4', 'h264', 'hevc', 'flac', 'mp3', 'ac3', 'subtitle', 'truehd', 'vorbis', 'adpcm', 'alac', 'ogg', 'hdr', 'sniff',
+                           'avi', 'mpeg4', 'mpeg2', 'mv8', 'jpeg', 'amr', 'amrwb', 'utvideo', 'wavetally', 'wave', 'asf', 'vc1', 'wma', 'bink', 'binka', 'ape', 'real', 'cook', 'vp6')) {
+        if ($package -eq 'av2') {
+            # AV2 is one package spread across several directories.
+            $av2 = Join-Path $PSScriptRoot 'av2'
+            $parts = @{}
+            foreach ($part in Get-ChildItem -LiteralPath $av2 -Recurse -Filter '*.wuffs' -File) {
+                $parts.Add($part.Name, $part.FullName)
+            }
+            if (!$parts.Count) { throw 'No AV2 Wuffs sources were found.' }
+            [string[]] $names = @($parts.Keys)
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            $sources = @(foreach ($name in $names) { $parts[$name] })
+        } elseif ($package -eq 'mv8') {
             $sources = Get-WuffsSources 'vp8'
         } elseif ($package -eq 'jpeg') {
             $sources = @(Get-ChildItem -LiteralPath (Join-Path $wuffs 'std\jpeg') -Filter '*.wuffs' -File |
@@ -128,19 +139,21 @@ try {
 $vp9 = Join-Path $PSScriptRoot 'vp9'
 $viewer = Join-Path $vp9 'viewer'
 $av1 = Join-Path $PSScriptRoot 'av1'
-$defines = @('MOONSHOT_TRACE', 'WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'OPUS_WEBM_SHARED_WUFFS', 'WUFFS_VIEWER_AV1',
+$defines = @('MOONSHOT_TRACE', 'WUFFS_VIEWER_AV2', 'WUFFS_VIEWER_AV2_PARALLEL', 'MP4_INDEX_AV2', 'MP4_INDEX_ISO_TIMING',
+    'WUFFS_VP9_VIEWER', 'WUFFS_VP9_VIEWER_NATIVE_AUDIO', 'WUFFS_VIEWER_WAVE', 'WUFFS_VIEWER_WAVE_FFT', 'OPUS_WEBM_SHARED_WUFFS', 'WUFFS_VIEWER_AV1',
     'WUFFS_VIEWER_MP4_AUDIO', 'WUFFS_VIEWER_MKV_AUDIO', 'WUFFS_VIEWER_FLAC_AUDIO', 'WUFFS_VIEWER_MP3_AUDIO',
     'WUFFS_VIEWER_AAC_AUDIO', 'WUFFS_VIEWER_OGG_AUDIO', 'WUFFS_VIEWER_MP4_VIDEO', 'WUFFS_VIEWER_AVC',
     'H264_HOST_SHARED_WUFFS', 'WUFFS_VIEWER_SUBTITLES', 'VIDEO_CONTENT_ENCODINGS', 'OPUS_WEBM_CONTENT_ENCODINGS', 'WUFFS_VIEWER_CLASSIC',
         'WUFFS_VIEWER_PS', 'WUFFS_VIEWER_UTVIDEO', 'WUFFS_VIEWER_WAVE_AUDIO', 'WUFFS_VIEWER_ASF',
         'WUFFS_VIEWER_TS', 'WUFFS_VIEWER_VC1', 'WUFFS_VIEWER_AC3_AUDIO', 'WUFFS_VIEWER_WMA', 'WUFFS_VIEWER_WMA_PRO', 'WUFFS_VIEWER_FLV', 'WUFFS_VIEWER_BINK', 'WUFFS_VIEWER_APE_AUDIO', 'WUFFS_VIEWER_REAL', 'WUFFS_VIEWER_COOK', 'WUFFS_VIEWER_RV20', 'WUFFS_VIEWER_VP6', 'WUFFS_VIEWER_AMR_AUDIO', 'WUFFS_VIEWER_AMR_WB')
-$cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $viewer, '-I', $av1) +
+$cOptions = @('-std=c99', '-O2', '-Wall', '-Wextra', '-isystem', $out, '-I', $viewer, '-I', $av1,
+    '-I', $av2, '-I', (Join-Path $PSScriptRoot 'mp4'), '-I', (Join-Path $PSScriptRoot 'ebml')) +
     @($defines | ForEach-Object { "-D$_" })
 $av1Sources = @('vp9/viewer/av1-play.c', 'av1/av1_frame_frontier.c', 'av1/av1_frame_decode_job.c')
-$cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/file-picker.c', 'vp9/viewer/vp9diagnostics.c',
+$cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/av2-play.c', 'vp9/viewer/vp9window.c', 'vp9/viewer/file-picker.c', 'vp9/viewer/vp9diagnostics.c',
     'vp9/viewer/vp9display.c', 'vp9/viewer/vp9seek.c', 'vp9/viewer/video-play.c', 'vp9/viewer/av1-pixels.c',
     'vp9/viewer/chapter-play.c', 'ebml/matroska_chapters.c', 'ebml/matroska_resolver.c',
-    'vp9/viewer/audio-output.c', 'vp9/viewer/audio-speed.c', 'vp9/viewer/native-audio.c',
+    'vp9/viewer/wave.c', 'vp9/viewer/wave-fft.c', 'vp9/viewer/audio-output.c', 'vp9/viewer/audio-speed.c', 'vp9/viewer/native-audio.c',
     'vp9/viewer/mp4-audio.c', 'mp4/mp4_index.c', 'vp9/viewer/mkv-audio.c', 'vp9/viewer/flac-audio.c',
     'vp9/viewer/mp3-audio.c', 'vp9/viewer/aac-audio.c', 'vp9/viewer/ogg-audio.c',
     'ebml/matroska_avc_aac.c', 'ebml/matroska_content.c', 'vp9/viewer/mp4-video.c', 'vp9/vp9sequence.c',

@@ -1,0 +1,100 @@
+// Apply one warpParams model to a prediction region, §7.13.3.14.
+// src uses little endian u16, padded to the reference MiCols/MiRows.
+// stride is in bytes. dst is a separate packed signed i32 LE predictor,
+// in the same units as inter_filter.predict. Call bind! and model! first.
+pub func inter_warp.predict!(src: roslice base.u8, stride: base.u32, x: base.u32,
+        y: base.u32, w: base.u32, h: base.u32, compound: base.bool,
+        dst: slice base.u8) base.status {
+    var st : base.status
+    st = this.predict_block!(src: args.src, stride: args.stride, x: args.x, y: args.y,
+            w: args.w, h: args.h, compound: args.compound, dst: args.dst)
+    return st
+}
+
+pri func inter_warp.predict_block!(src: roslice base.u8, stride: base.u32, x: base.u32,
+        y: base.u32, w: base.u32, h: base.u32, compound: base.bool,
+        dst: slice base.u8) base.status {
+    var n : base.u32[..= 8]
+    var j : base.u32
+    var i : base.u32[..= 263]
+    var u : base.u32
+    var v : base.u32
+    var bw : base.u32[..= 8]
+    var bh : base.u32[..= 8]
+    var cx : base.i64[0 ..= 0x2_1000]
+    var cy : base.i64[0 ..= 0x2_1000]
+    var off : base.u64
+    var st : base.status
+    if (not this.ready) or (not this.bound) or (args.w < 4) or (args.w > 256) or
+            (args.h < 4) or (args.h > 256) or (((args.w | args.h) & 3) <> 0) or
+            (args.x > 65535) or (args.y > 65535) or (args.stride < ((this.limit[0] + 1) * 2)) {
+        return "#bad AV2 prediction"
+    }
+    if ((args.x + args.w) > 65536) or ((args.y + args.h) > 65536) or
+            (args.src.length() < (((this.limit[1] as base.u64) * (args.stride as base.u64)) +
+            (((this.limit[0] as base.u64) + 1) * 2))) or
+            (args.dst.length() < ((args.w as base.u64) * (args.h as base.u64) * 4)) {
+        return "#bad AV2 prediction"
+    }
+    n = 8
+    if (not this.valid) or this.scaled or (args.w < 8) or (args.h < 8) {
+        n = 4
+    } else if ((args.w | args.h) & 7) <> 0 {
+        return "#bad AV2 prediction"
+    }
+    this.first[0] = 0
+    this.first[1] = 0
+    this.last[0] = this.limit[0]
+    this.last[1] = this.limit[1]
+    bw = args.w.min(no_more_than: 8)
+    bh = args.h.min(no_more_than: 8)
+    if (bw < 4) or (bh < 4) or (n < 4) {
+        return "#bad AV2 prediction"
+    }
+    while j < 256 {
+        if j >= args.h {
+            break
+        }
+        i = 0
+        while i < 256 {
+            if i >= args.w {
+                break
+            }
+            u = args.x ~sat+ i
+            v = args.y ~sat+ j
+            if (u > 65535) or (v > 65535) or (bw < 4) or (bh < 4) or (n < 4) or (args.w > 256) {
+                return "#bad AV2 prediction"
+            }
+            if n == 4 {
+                // Both 4x4 columns of a pair share these bounds. At the
+                // next 4x4 row the shared 8x8 origin is unchanged.
+                if (i & 7) == 0 {
+                    cx = ((u + (bw >> 1)) << this.sx) as base.i64
+                    cy = ((((v ~sat- (j & 4))) + (bh >> 1)) << this.sy) as base.i64
+                    st = this.bounds!(axis: 0, displacement: ((this.xx - 65536) * cx) +
+                            (this.xy * cy) + this.tx, origin: u, size: bw, sub: this.sx)
+                    if not st.is_ok() {
+                        return st
+                    }
+                    st = this.bounds!(axis: 1, displacement: (this.yx * cx) +
+                            ((this.yy - 65536) * cy) + this.ty, origin: (v ~sat- (j & 4)), size: bh, sub: this.sy)
+                    if not st.is_ok() {
+                        return st
+                    }
+                }
+            }
+            off = (((j as base.u64) * (args.w as base.u64)) + (i as base.u64)) * 4
+            if off > args.dst.length() {
+                return "#bad AV2 prediction"
+            }
+            st = this.section!(src: args.src, stride: args.stride, x: u, y: v, compound: args.compound,
+                    n: n, dst: args.dst[off ..], pitch: args.w * 4)
+            if not st.is_ok() {
+                return st
+            }
+            i += n
+        }
+        j ~sat+= n
+    }
+    return ok
+}

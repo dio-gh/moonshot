@@ -1,0 +1,173 @@
+// CICP for the actual queued picture (§§6.8.10, 6.10.6, 6.14, 7.3.8.11).
+// Keep description presence distinct from limited-range unspecified.
+// This API reports coded metadata. A host may apply container precedence
+// separately, e.g. AV2-ISOBMFF §3.2.3.1 for nclx.
+pri const LAYER_COLOUR : base.u32 = 16
+pri const LAYER_HAS_COLOUR : base.u32 = 0x0200_0000
+pri const LAYER_CONFLICT : base.u32 = 0x0400_0000
+
+// §6.10.6, Table 6.13. idc 6..127 are reserved. Ignore those
+// descriptions; full_range_flag is an independent syntax element.
+pri func decoder.read_ops_colour!(payload: roslice base.u8) base.u32 {
+    var idc : base.u32
+    var c : base.u32
+    var v : base.u32
+    idc = this.bits.rg!(src: args.payload, n: 2)
+    if idc > 127 {
+        return 0
+    }
+    c = 0x0002_0202
+    if idc == 0 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        c = v & 255
+        v = this.bits.f!(src: args.payload, n: 8)
+        c |= (v & 255) << 8
+        v = this.bits.f!(src: args.payload, n: 8)
+        c |= (v & 255) << 16
+    } else if idc == 1 {
+        c = 0x0001_0101
+    } else if idc == 2 {
+        c = 0x0009_1009
+    } else if idc == 3 {
+        c = 0x0009_1209
+    } else if idc == 4 {
+        c = 0x0000_0D01
+    } else if idc == 5 {
+        c = 0x0005_0D01
+    }
+    v = this.bits.f!(src: args.payload, n: 1)
+    return LAYER_HAS_COLOUR | c | ((v & 1) << 24)
+}
+
+// Preserve disagreement information for container validation. A coded
+// CP, TC or MC value of 2 leaves that field unspecified. Full range
+// always has a definite value in a signaled description.
+pri func decoder.merge_layer_colour(primary: base.u32, fallback: base.u32) base.u32 {
+    var c : base.u32
+    var shift : base.u32[..= 24]
+    var a : base.u32
+    var b : base.u32
+    if args.primary == 0 {
+        return args.fallback
+    }
+    if args.fallback == 0 {
+        return args.primary
+    }
+    c = args.primary | (args.fallback & LAYER_CONFLICT)
+    if (args.primary & 0x0100_0000) <> (args.fallback & 0x0100_0000) {
+        c |= LAYER_CONFLICT
+    }
+    while shift <= 16 {
+        a = (args.primary >> shift) & 255
+        b = (args.fallback >> shift) & 255
+        if a == 2 {
+            c ^= (a ^ b) << shift
+        } else if (b <> 2) and (a <> b) {
+            c |= LAYER_CONFLICT
+        }
+        shift += 8
+    }
+    return c
+}
+
+// AV2-ISOBMFF Table 3.1 lists LCR and OPS. It does not impose
+// precedence between them, so preserve conflicts. For raw presentation
+// use the most specific available information, starting with CI.
+pri func decoder.current_layer_colour(row: base.u32[..= 271], m: base.u32[..= 7]) base.u32 {
+    var e : base.u32[..= 8]
+    var c : base.u32
+    var ci : base.u32
+    if this.obu.layers.selected {
+        c = this.obu.layers.op_colour
+    }
+    if this.seq.seq_lcr_id <> 0 {
+        c = this.merge_layer_colour(primary: this.obu.layers.lcr[args.row][LAYER_COLOUR], fallback: c)
+    }
+    e = this.ci_effective_mlayer(m: args.m)
+    if e < 8 {
+        if this.obu.ci.ci_color_description_present_flag[e] <> 0 {
+            ci = LAYER_HAS_COLOUR | (this.obu.ci.ci_color_primaries[e] as base.u32) |
+                    ((this.obu.ci.ci_transfer_characteristics[e] as base.u32) << 8) |
+                    ((this.obu.ci.ci_matrix_coefficients[e] as base.u32) << 16) |
+                    ((this.obu.ci.ci_full_range_flag[e] as base.u32) << 24)
+            c = this.merge_layer_colour(primary: ci, fallback: c)
+        }
+    }
+    if c == 0 {
+        return 0x0002_0202
+    }
+    return c
+}
+
+// CP, TC and MC in low to high bytes, bit 24 for full range.
+// UINT32_MAX means no queued picture, as for next_layer_tag.
+pri func decoder.next_layer_colour() base.u32 {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return 0xFFFF_FFFF
+    }
+    return this.obu.layers.output_colour[this.fs.output_cursor] & 0x01FF_FFFF
+}
+
+// An absent description permits a carrier fallback without imposing
+// the raw-bitstream default range on the carrier's explicit metadata.
+pri func decoder.next_layer_colour_present() base.bool {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return false
+    }
+    return (this.obu.layers.output_colour[this.fs.output_cursor] & LAYER_HAS_COLOUR) <> 0
+}
+
+// §6.14, §7.3.8.11. Keep both unsigned 32-bit SAR values intact.
+// Zero means unspecified or no pending output.
+pri func decoder.next_layer_sar_width() base.u32 {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return 0
+    }
+    return (this.obu.layers.output_sar[this.fs.output_cursor] & 0xFFFF_FFFF) as base.u32
+}
+
+pri func decoder.next_layer_sar_height() base.u32 {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return 0
+    }
+    return (this.obu.layers.output_sar[this.fs.output_cursor] >> 32) as base.u32
+}
+
+pri func decoder.next_layer_colour_conflict() base.bool {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return false
+    }
+    return (this.obu.layers.output_colour[this.fs.output_cursor] & LAYER_CONFLICT) <> 0
+}
+
+// §F.3.1, step 5. Selected global parameters take precedence over local,
+// then LCR, then the active sequence. Bits 0..3 count M layers (including
+// 8), bit 4 tier, 5..9 level, 10..14 profile. Current activation only.
+// 0 means no current parameters: nothing activated yet, or a selected
+// point that is not resolved (pending, reset, replaced or excluding this
+// XLayer). Never fall back to the enlarged LCR / sequence values then.
+pri func decoder.active_layer_parameters() base.u32 {
+    var p : base.u32
+    if this.obu.layers.selected {
+        if this.obu.layers.op_pending {
+            return 0
+        }
+        p = this.obu.layers.op_parameters
+    }
+    if (p == 0) and (this.seq.seq_lcr_id <> 0) {
+        p = this.obu.layers.lcr[256 + this.obu.active_seq_slot][LAYER_PTL]
+    }
+    if p <> 0 {
+        return ((p >> 2) & 7) | ((p >> 1) & 0x7FF0)
+    }
+    return this.seq.seq_max_mlayer_cnt | (this.seq.seq_tier << 4) |
+            (this.seq.seq_level_idx << 5) | (this.seq.seq_profile_idc << 10)
+}
+
+pri func decoder.observed_xlayers() base.u32 {
+    return this.obu.layers.observed
+}
+
+pri func decoder.random_access_xlayers() base.u32 {
+    return this.obu.layers.random_access
+}

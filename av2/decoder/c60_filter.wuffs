@@ -1,0 +1,873 @@
+// AV2 1.0 frame header filter syntax. Tile-local restoration syntax and
+// block enable maps belong to the tile decoder. Parsing an omitted field
+// here never makes values from the previous frame newly active.
+
+// §5.18.5.2.
+pri func decoder.fh_deblocking_filter_params!(src: roslice base.u8) {
+    var m : base.u32[..= 15]
+    var i : base.u32
+    var n : base.u32[..= 5]
+    var v : base.u32
+
+    this.fh.allow_df_sub_pu = false
+    while i < 4 {
+        this.fh.apply_deblocking_filter[i] = 0
+        this.fh.df_delta_q_present[i] = 0
+        this.fh.df_delta_q[i] = 0
+        this.fh.df_delta_q_var[i] = 0
+        i += 1
+    }
+    if this.fh.coded_lossless {
+        return nothing
+    }
+    if this.seq.enable_df_sub_pu and (this.fh.frame_type == INTER_FRAME) {
+        this.fh.allow_df_sub_pu = this.bits.flag!(src: args.src)
+    }
+    m = this.fh.cur_mfh_id
+    i = 0
+    while i < 4 {
+        if (i == 2) and ((this.seq.num_planes == 1) or
+                ((this.fh.apply_deblocking_filter[0] | this.fh.apply_deblocking_filter[1]) == 0)) {
+            break
+        }
+        if this.obu.mfh.mfh_deblocking_filter_update[m] <> 0 {
+            this.fh.apply_deblocking_filter[i] = this.obu.mfh.mfh_apply_deblocking_filter[m][i]
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.apply_deblocking_filter[i] = (v & 1) as base.u8
+        }
+        i += 1
+    }
+    n = this.seq.df_par_bits_minus_2 + 2
+    i = 0
+    while i < 4 {
+        if this.fh.apply_deblocking_filter[i] <> 0 {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.df_delta_q_present[i] = (v & 1) as base.u8
+            if v <> 0 {
+                v = this.bits.f!(src: args.src, n: n)
+                this.fh.df_delta_q[i] = v
+                this.fh.df_delta_q_var[i] = ((v & 31) as base.i32) -
+                        (((1 as base.u32) << ((n ~sat- 1) & 7)) as base.i32)
+            } else if i == 1 {
+                this.fh.df_delta_q_var[1] = this.fh.df_delta_q_var[0]
+            }
+        }
+        i += 1
+    }
+}
+
+// Alignment of all tile origins in luma MI units.
+pri func frame_header.filter_origins() base.u32 {
+    var i : base.u32
+    var a : base.u32
+
+    while (i < this.tile_cols) and (i < 64) {
+        a |= this.mi_col_starts[i]
+        i += 1
+    }
+    i = 0
+    while (i < this.tile_rows) and (i < 64) {
+        a |= this.mi_row_starts[i]
+        i += 1
+    }
+    return a
+}
+
+// §5.18.7.9.
+pri func decoder.fh_gdf_params!(src: roslice base.u8) {
+    var v : base.u32
+
+    this.fh.gdf_frame_enable = false
+    this.fh.gdf_per_block = false
+    if this.fh.coded_lossless or (not this.seq.enable_gdf) {
+        return nothing
+    }
+    this.fh.gdf_frame_enable = true
+    if not this.seq.single_picture_header_flag {
+        this.fh.gdf_frame_enable = this.bits.flag!(src: args.src)
+    }
+    if not this.fh.gdf_frame_enable {
+        return nothing
+    }
+    this.fh.gdf_blk_size = GDF_MIN_SIZE
+    if this.fh.sb_size == BLOCK_256X256 {
+        this.fh.gdf_blk_size = 256
+    } else if (this.fh.sb_size == BLOCK_64X64) and
+            (this.seq.gdf_unit_matches_sb_size or ((this.fh.filter_origins() & 16) <> 0)) {
+        this.fh.gdf_blk_size = 64
+    }
+    if ((this.fh.mi_cols * 4) > this.fh.gdf_blk_size) or
+            ((this.fh.mi_rows * 4) > this.fh.gdf_blk_size) or
+            (this.seq.disable_loopfilters_across_tiles and
+             ((this.fh.tile_cols > 1) or (this.fh.tile_rows > 1))) {
+        this.fh.gdf_per_block = this.bits.flag!(src: args.src)
+    }
+    v = this.bits.f!(src: args.src, n: 2)
+    this.fh.gdf_pic_qc_idx = v & 3
+    v = this.bits.f!(src: args.src, n: 2)
+    this.fh.gdf_pic_scale_idx = v & 3
+    this.fh.gdf_pix_scale = (v & 3) + 1
+}
+
+// §5.18.7.10.
+pri func decoder.fh_cdef_params!(src: roslice base.u8) {
+    var i : base.u32
+    var v : base.u32
+
+    this.fh.cdef_frame_enable = false
+    this.fh.cdef_on_skip_txfm_frame_enable = false
+    this.fh.cdef_strengths = 0
+    if this.fh.coded_lossless or (not this.seq.enable_cdef) {
+        return nothing
+    }
+    this.fh.cdef_frame_enable = true
+    if not this.seq.single_picture_header_flag {
+        this.fh.cdef_frame_enable = this.bits.flag!(src: args.src)
+    }
+    if not this.fh.cdef_frame_enable {
+        return nothing
+    }
+    v = this.bits.f!(src: args.src, n: 2)
+    this.fh.cdef_damping = (v & 3) + 3
+    v = this.bits.f!(src: args.src, n: 3)
+    this.fh.cdef_strengths = (v & 7) + 1
+    if this.seq.cdef_on_skip_txfm == CDEF_ON_SKIP_TXFM_ADAPTIVE {
+        this.fh.cdef_on_skip_txfm_frame_enable = this.bits.flag!(src: args.src)
+    } else {
+        this.fh.cdef_on_skip_txfm_frame_enable = this.seq.cdef_on_skip_txfm == CDEF_ON_SKIP_TXFM_ALWAYS_ON
+    }
+    while (i < this.fh.cdef_strengths) and (i < 8) {
+        this.fh.cdef_y_pri_strength[i] = 0
+        v = this.bits.f!(src: args.src, n: 1)
+        if v == 0 {
+            v = this.bits.f!(src: args.src, n: 4)
+            this.fh.cdef_y_pri_strength[i] = v & 15
+        }
+        v = this.bits.f!(src: args.src, n: 2)
+        this.fh.cdef_y_sec_strength[i] = v & 3
+        if v == 3 {
+            this.fh.cdef_y_sec_strength[i] = 4
+        }
+        if this.seq.num_planes > 1 {
+            this.fh.cdef_uv_pri_strength[i] = 0
+            v = this.bits.f!(src: args.src, n: 1)
+            if v == 0 {
+                v = this.bits.f!(src: args.src, n: 4)
+                this.fh.cdef_uv_pri_strength[i] = v & 15
+            }
+            v = this.bits.f!(src: args.src, n: 2)
+            this.fh.cdef_uv_sec_strength[i] = v & 3
+            if v == 3 {
+                this.fh.cdef_uv_sec_strength[i] = 4
+            }
+        }
+        i += 1
+    }
+}
+
+// §5.18.7.12. The offset table is biased by ten.
+pri const FH_CCSO_OFFSET : roarray[8] base.u8 = [10, 11, 9, 13, 7, 17, 3, 0,]
+
+pri func decoder.fh_ccso_plane!(src: roslice base.u8, p: base.u32[..= 2]) base.status {
+    var v : base.u32
+    var i : base.u32
+    var d0 : base.u32
+    var d1 : base.u32
+    var idx : base.u32[..= 15]
+    var edges : base.u32
+    var bo : base.u32[..= 1]
+    var band : base.u32
+    var n : base.u32[..= 32]
+    var off : base.i64
+
+    if (not this.fh.frame_is_intra) and (this.fh.frame_type <> SWITCH_FRAME) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.reuse_ccso[args.p] = (v & 1) as base.u8
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.sb_reuse_ccso[args.p] = (v & 1) as base.u8
+    }
+    if (this.fh.reuse_ccso[args.p] | this.fh.sb_reuse_ccso[args.p]) <> 0 {
+        n = this.bits.ceil_log2(x: this.fh.num_total_refs)
+        v = this.bits.f!(src: args.src, n: n)
+        if (v >= this.fh.num_total_refs) or (v >= 7) {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.ccso_ref_idx[args.p] = v
+        idx = this.fh.ref_frame_idx[v]
+        if (this.fh.saved_ccso_planes[idx][args.p] <> 1) or ((this.fh.ref_order_hint[idx] as base.i64) < 0) {
+            return "#bad AV2 bitstream"
+        }
+        if (this.fh.sb_reuse_ccso[args.p] <> 0) and
+                ((this.fh.ref_mi_cols[idx] <> this.fh.mi_cols) or
+                 (this.fh.ref_mi_rows[idx] <> this.fh.mi_rows) or
+                 (this.fh.saved_ccso_luma_size_log2[idx][args.p] <> this.fh.ccso_luma_size_log2) or
+                 (this.fh.ccso_luma_size_log2 <> CCSO_LUMA_SIZE_LOG2)) {
+            return "#bad AV2 bitstream"
+        }
+        // Reusing just the block map keeps the new picture's parameters.
+        // Its map is selected from ccso_ref_idx by the tile decoder.
+        if this.fh.reuse_ccso[args.p] <> 0 {
+            this.fh.ccso_bo_only[args.p] = this.fh.saved_ccso_bo_only[idx][args.p]
+            this.fh.ccso_scale_idx[args.p] = this.fh.saved_ccso_scale_idx[idx][args.p]
+            this.fh.ccso_quant_idx[args.p] = this.fh.saved_ccso_quant_idx[idx][args.p]
+            this.fh.ccso_ext_filter[args.p] = this.fh.saved_ccso_ext_filter[idx][args.p]
+            this.fh.ccso_edge_clf[args.p] = this.fh.saved_ccso_edge_clf[idx][args.p]
+            this.fh.ccso_max_band_log2[args.p] = this.fh.saved_ccso_max_band_log2[idx][args.p]
+            while i < 576 {
+                band = i / 9
+                d0 = (i / 3) % 3
+                d1 = i % 3
+                this.fh.ccso_filter_offset[args.p][band][d0][d1] =
+                        this.fh.saved_ccso_filter_offset[idx][args.p][band][d0][d1]
+                i += 1
+            }
+            return ok
+        }
+    }
+    v = this.bits.f!(src: args.src, n: 1)
+    bo = v & 1
+    this.fh.ccso_bo_only[args.p] = bo as base.u8
+    v = this.bits.f!(src: args.src, n: 2)
+    this.fh.ccso_scale_idx[args.p] = v & 3
+    this.fh.ccso_quant_idx[args.p] = 0
+    this.fh.ccso_ext_filter[args.p] = 0
+    this.fh.ccso_edge_clf[args.p] = 0
+    edges = 1
+    if bo == 0 {
+        v = this.bits.f!(src: args.src, n: 2)
+        this.fh.ccso_quant_idx[args.p] = v & 3
+        v = this.bits.f!(src: args.src, n: 3)
+        if v >= 7 {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.ccso_ext_filter[args.p] = v
+        // §7.19 CCSO_Quant_Sz[0][3] is the only zero.
+        if (this.fh.ccso_scale_idx[args.p] <> 0) or (this.fh.ccso_quant_idx[args.p] <> 3) {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.ccso_edge_clf[args.p] = v & 1
+        }
+        edges = 3 - this.fh.ccso_edge_clf[args.p]
+    }
+    v = this.bits.f!(src: args.src, n: 2 + bo)
+    if v > 6 {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.ccso_max_band_log2[args.p] = v
+    v = (1 as base.u32) << v
+    d0 = 0
+    while (d0 < edges) and (d0 < 3) {
+        d1 = 0
+        while (d1 < edges) and (d1 < 3) {
+            band = 0
+            while (band < v) and (band < 64) and (d0 < 3) and (d1 < 3) {
+                i = this.bits.tu!(src: args.src, mx: 7)
+                off = ((FH_CCSO_OFFSET[i & 7] as base.i64) - 10) *
+                        (1 + (this.fh.ccso_scale_idx[args.p] as base.i64))
+                if (off < -40) or (off > 28) {
+                    return "#bad AV2 bitstream"
+                }
+                this.fh.ccso_filter_offset[args.p][band][d0][d1] = off as base.i8
+                band += 1
+            }
+            d1 ~sat+= 1
+        }
+        d0 ~sat+= 1
+    }
+    return ok
+}
+
+
+// §5.18.7.11 and §5.20.10.6. Frame-level Wiener coefficients.
+pri const FH_LR_CLASSES : roarray[8] base.u8 = [1, 2, 3, 4, 6, 8, 12, 16,]
+pri const FH_LR_SHUFFLE : roarray[64] base.u8 = [
+    16, 7, 58, 21, 12, 61, 26, 38, 18, 30, 50, 45, 23, 49, 43, 62,
+    42, 54, 27, 36, 17, 44, 32, 34, 4, 24, 52, 31, 37, 11, 33, 19,
+    35, 6, 22, 53, 63, 25, 41, 47, 1, 59, 0, 28, 40, 55, 48, 8,
+    5, 51, 9, 46, 56, 60, 15, 2, 13, 14, 57, 29, 3, 20, 39, 10,
+]
+
+// §§5.18.9.4-5, restricted to groups and taps (at most 64 symbols).
+pri func bit_reader.lr_subexp!(src: roslice base.u8,
+        mx: base.u32, r: base.u32, k: base.u32) base.u32 {
+    var b : base.u32
+    var mk : base.u32
+    var i : base.u32
+    var a : base.u32
+    var v : base.u32
+    var u : base.u32
+    var flipped : base.bool
+
+    if (args.mx > 64) or (args.r >= args.mx) or (args.k > 4) {
+        this.malformed = true
+        return 0
+    }
+    while i < 8 {
+        b = args.k ~mod+ (i ~sat- 1)
+        a = (1 as base.u32) << (b & 15)
+        if args.mx <= (mk ~mod+ (3 ~mod* a)) {
+            v = this.ns!(src: args.src, n: args.mx ~sat- mk)
+            break
+        }
+        v = this.f!(src: args.src, n: 1)
+        if v == 0 {
+            v = this.f!(src: args.src, n: b & 15)
+            break
+        }
+        i += 1
+        mk ~mod+= a
+    }
+    v ~mod+= mk
+    u = args.r
+    flipped = (args.r ~mod* 2) > args.mx
+    if flipped {
+        u = (args.mx ~mod- 1) ~mod- u
+    }
+    if v <= (u ~mod* 2) {
+        if (v & 1) <> 0 {
+            v = u ~mod- ((v ~mod+ 1) >> 1)
+        } else {
+            v = u ~mod+ (v >> 1)
+        }
+    }
+    if flipped {
+        v = (args.mx ~mod- 1) ~mod- v
+    }
+    return v
+}
+
+// One candidate encodes (slot, plane, class), or points to a previously
+// decoded class in the same picture or a translated PC Wiener constant.
+pri func decoder.fh_lr_row!(src: roslice base.u8, plane: base.u32[..= 2],
+        cls: base.u32[..= 15], match: base.u32, classes: base.u32,
+        num_refs: base.u32, ref_key: base.u32, merged: base.bool) base.status {
+    var j : base.u32
+    var count : base.u32
+    var mask : base.u32
+    var symmetric : base.bool
+    var v : base.i64[-0xFFFFFFFF ..= 0x1FFFFFFFF]
+    var min_value : base.i64[-24 ..= 0]
+    var limit : base.i64[-24 ..= 255]
+    var k : base.u32
+    var u : base.u32
+    var n : base.u32
+    var idx : base.u32
+    var p : base.u32
+
+    count = 16
+    if args.plane <> 0 {
+        count = 18
+    }
+    if not args.merged {
+        n = this.bits.tu!(src: args.src, mx: 3 - (args.plane.min(no_more_than: 1)))
+        if args.plane == 0 {
+            mask = 0xFFFF
+            if n == 0 {
+                mask = 0x003F
+            } else if n == 1 {
+                mask = 0x0FC3
+            } else if n == 2 {
+                mask = 0x0FFF
+            }
+        } else {
+            mask = 0x003F
+            if n <> 0 {
+                symmetric = this.bits.flag!(src: args.src)
+                mask = 0x03FF
+                if n == 2 {
+                    mask = 0x3FFFF
+                }
+            }
+        }
+    }
+    while (j < count) and (j < 18) {
+        // Tables Wiener_Ns_Taps_Min and Wiener_Ns_Taps_K.
+        min_value = -8
+        k = 4
+        if j < 2 {
+            min_value = -24
+            k = 6
+        } else if j < 4 {
+            min_value = -14
+            k = 5
+        } else if (j < 6) or ((args.plane <> 0) and (j < 10)) {
+            min_value = -16
+            k = 5
+        }
+        n = (1 as base.u32) << (k & 7)
+        limit = min_value + ((n & 255) as base.i64)
+        v = 0
+        if args.match == 0 {
+        } else if args.match < args.classes {
+            v = this.fh.frame_lr_wiener_ns[args.plane][(args.match ~sat- 1) & 15][j] as base.i64
+        } else if args.match < (args.classes ~mod+ args.num_refs) {
+            idx = (args.ref_key >> 8) & 15
+            p = (args.ref_key >> 4) & 3
+            if p >= 3 {
+                return "#bad AV2 bitstream"
+            }
+            v = this.fh.ref_frame_lr_wiener_ns[idx][p][args.ref_key & 15][j] as base.i64
+        } else if j < 12 {
+            // PC_WIENER_PREC_BITS and WIENER_NS_PREC_BITS are both seven.
+            u = (args.match ~mod- args.classes) ~mod- args.num_refs
+            idx = ((FH_LR_SHUFFLE[u & 63] as base.u32) & 63) * 13
+            v = (LR_PC_WIENER_FILTERS_PLUS_32768[idx + j] as base.i64) - 32768
+            if v < min_value {
+                v = min_value
+            } else if v >= limit {
+                v = limit - 1
+            }
+        }
+        if not args.merged {
+            if ((mask >> (j & 31)) & 1) <> 0 {
+                if (v < min_value) or (v >= limit) {
+                    return "#bad AV2 bitstream"
+                }
+                u = this.bits.lr_subexp!(src: args.src, mx: n,
+                        r: (((v - min_value) as base.u64) & 255) as base.u32, k: k ~sat- 3)
+                v = min_value + (u as base.i64)
+            } else {
+                v = 0
+            }
+        }
+        if (v < -128) or (v > 127) or (j >= 18) {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.frame_lr_wiener_ns[args.plane][args.cls][j] = v as base.i8
+        if symmetric and (j >= 6) {
+            if j >= 17 {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.frame_lr_wiener_ns[args.plane][args.cls][j + 1] = v as base.i8
+            j += 1
+        }
+        j ~mod+= 1
+    }
+    return ok
+}
+
+
+// §5.20.10.6 read_wienerns_filter with readFrameFilters=1. Build the
+// bounded reference list once. An entry packs (slot << 8) | (plane << 4)
+// | class. Match indices refer to all current classes, saved filters and
+// translated PC filters in that order.
+pri func decoder.fh_lr_rows!(src: roslice base.u8, plane: base.u32[..= 2]) base.status {
+    var classes : base.u32
+    var reserve : base.u32
+    var num_refs : base.u32
+    var keys : array[64] base.u32
+    var counts : array[3] base.u32
+    var hits : array[3] base.u32
+    var indices : array[16] base.u32
+    var merged : array[16] base.bool
+    var i : base.u32
+    var c : base.u32
+    var j : base.u32
+    var ref : base.u32
+    var slot : base.u32[..= 15]
+    var p : base.u32
+    var n : base.u32
+    var v : base.u32
+    var group : base.u32[..= 2]
+    var zero : base.u32
+    var alt : base.u32[..= 2]
+    var status : base.status
+
+    classes = 1
+    if args.plane == 0 {
+        classes = this.fh.num_filter_classes
+    }
+    if (classes == 0) or (classes > 16) {
+        return "#bad AV2 bitstream"
+    }
+    reserve = 64 ~sat- classes
+    if this.seq.lr_tools_disable[0][RESTORE_PC_WIENER] <> 0 {
+        reserve = 16 ~sat- classes
+    } else if args.plane == 0 {
+        reserve ~sat-= 16
+    }
+    while (ref < this.fh.num_total_refs) and (ref < 7) and (num_refs < reserve) {
+        if (this.fh.frame_type <> SWITCH_FRAME) and ((this.fh.order_hints[ref] as base.i64) >= 0) {
+            slot = this.fh.ref_frame_idx[ref]
+            i = 0
+            while i < 2 {
+                p = args.plane
+                if i > 0 {
+                    if args.plane == 0 {
+                        break
+                    }
+                    p = 3 - args.plane
+                }
+                if p >= 3 {
+                    return "#bad AV2 bitstream"
+                }
+                if this.fh.ref_frame_filters_on[slot][p] <> 0 {
+                    n = 1
+                    if p == 0 {
+                        n = this.fh.ref_num_filter_classes[slot]
+                    }
+                    j = 0
+                    while (j < n) and (j < 16) and (num_refs < reserve) and (num_refs < 64) {
+                        keys[num_refs] = (slot << 8) | ((p & 3) << 4) | j
+                        num_refs += 1
+                        j += 1
+                    }
+                }
+                i ~mod+= 1
+            }
+        }
+        ref ~mod+= 1
+    }
+    counts[1] = num_refs
+    if (args.plane == 0) and (this.seq.lr_tools_disable[0][RESTORE_PC_WIENER] == 0) {
+        counts[2] = (64 ~sat- classes) ~sat- num_refs
+    }
+    while (c < classes) and (c < 16) {
+        counts[0] = c + 1
+        group = 0
+        if c == 0 {
+            if num_refs > 2 {
+                group = 1
+            } else {
+                if counts[1] > counts[0] {
+                    group = 1
+                }
+                if counts[2] > counts[group] {
+                    group = 2
+                }
+            }
+        } else {
+            if hits[1] > hits[0] {
+                group = 1
+            }
+            if hits[2] > hits[group] {
+                group = 2
+            }
+        }
+        i = 0
+        zero = 0
+        alt = 0
+        while i < 3 {
+            if i <> group {
+                if counts[i] == 0 {
+                    zero ~mod+= 1
+                } else {
+                    alt = i
+                }
+            }
+            i += 1
+        }
+        if zero < 2 {
+            v = this.bits.f!(src: args.src, n: 1)
+            if v <> 0 {
+                if zero == 1 {
+                    group = alt
+                } else {
+                    v = this.bits.f!(src: args.src, n: 1)
+                    if group <= v {
+                        group = (v & 1) + 1
+                    } else {
+                        group = v & 1
+                    }
+                }
+            }
+        }
+        n = counts[group]
+        if n == 0 {
+            return "#bad AV2 bitstream"
+        }
+        v = 0
+        if n > 1 {
+            v = this.bits.lr_subexp!(src: args.src, mx: n, r: n >> 1, k: 4)
+        }
+        if group <> 0 {
+            v ~mod+= classes
+            if group == 2 {
+                v ~mod+= num_refs
+            }
+        }
+        if (c >= 16) or (v >= 64) {
+            return "#bad AV2 bitstream"
+        }
+        indices[c] = v
+        hits[group] ~mod+= 1
+        c += 1
+    }
+    c = 0
+    while (c < classes) and (c < 16) {
+        merged[c] = this.bits.flag!(src: args.src)
+        c += 1
+    }
+    c = 0
+    while (c < classes) and (c < 16) {
+        v = indices[c]
+        j = 0
+        if (v >= classes) and (v < (classes ~mod+ num_refs)) {
+            j = keys[(v ~sat- classes) & 63]
+        }
+        status = this.fh_lr_row!(src: args.src, plane: args.plane, cls: c, match: v,
+                classes: classes, num_refs: num_refs, ref_key: j, merged: merged[c])
+        if not status.is_ok() {
+            return status
+        }
+        c ~mod+= 1
+    }
+    return ok
+}
+
+// Inherit parameters from a valid previous frame, trying the opposite
+// chroma plane if the requested one has no frame-level filter.
+pri func decoder.fh_lr_copy!(src: roslice base.u8, plane: base.u32[..= 2]) base.status {
+    var v : base.u32
+    var i : base.u32
+    var c : base.u32
+    var j : base.u32
+    var p : base.u32
+    var idx : base.u32[..= 15]
+
+    if this.fh.num_total_refs > 1 {
+        v = this.bits.f!(src: args.src, n: this.bits.ceil_log2(x: this.fh.num_total_refs))
+    }
+    if (v >= 7) or (v >= this.fh.num_total_refs) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.rst_ref_pic_idx[args.plane] = v
+    idx = this.fh.ref_frame_idx[v]
+    p = args.plane
+    if (args.plane <> 0) and (this.fh.ref_frame_filters_on[idx][args.plane] == 0) {
+        p = 3 - args.plane
+    }
+    if p >= 3 {
+        return "#bad AV2 bitstream"
+    }
+    if this.fh.ref_frame_filters_on[idx][p] == 0 {
+        return "#bad AV2 bitstream"
+    }
+    if args.plane == 0 {
+        this.fh.num_filter_classes = this.fh.ref_num_filter_classes[idx]
+        while i < 8 {
+            if (FH_LR_CLASSES[i] as base.u32) == this.fh.num_filter_classes {
+                break
+            }
+            i += 1
+        }
+        if i >= 8 {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.num_filter_classes_idx = i
+    }
+    i = 0
+    while (i < (16 * 18)) and (p < 3) {
+        c = i / 18
+        j = i % 18
+        this.fh.frame_lr_wiener_ns[args.plane][c][j] = this.fh.ref_frame_lr_wiener_ns[idx][p][c][j]
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.fh_lr_size_shift!(src: roslice base.u8) base.u32[..= 3] {
+    var v : base.u32
+    v = this.bits.f!(src: args.src, n: 1)
+    if v <> 0 {
+        return 1
+    }
+    if this.fh.sb_size == BLOCK_256X256 {
+        return 0
+    }
+    v = this.bits.f!(src: args.src, n: 1)
+    if v <> 0 {
+        return 0
+    }
+    if this.fh.sb_size == BLOCK_128X128 {
+        return 2
+    }
+    v = this.bits.f!(src: args.src, n: 1)
+    if v <> 0 {
+        return 2
+    }
+    return 3
+}
+
+pri func decoder.fh_lr_plane!(src: roslice base.u8, p: base.u32[..= 2]) base.status {
+    var tools : array[4] base.u32[..= 3]
+    var n : base.u32
+    var i : base.u32
+    var chroma : base.u32[..= 1]
+    var v : base.u32
+    var status : base.status
+
+    chroma = args.p.min(no_more_than: 1)
+    n = 1
+    i = 1
+    while (i < RESTORE_SWITCHABLE_TYPES) and (n < 3) {
+        if this.seq.lr_tools_disable[chroma][i] == 0 {
+            tools[n] = i
+            n += 1
+        }
+        i ~mod+= 1
+    }
+    if n == 3 {
+        tools[3] = RESTORE_SWITCHABLE
+        n = 4
+    }
+    v = this.bits.ns!(src: args.src, n: n)
+    if (v >= n) or (v >= 4) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.frame_restoration_type[args.p] = tools[v]
+    if (tools[v] == RESTORE_WIENER_NONSEP) or (tools[v] == RESTORE_SWITCHABLE) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.frame_filters_on[args.p] = (v & 1) as base.u8
+        if v <> 0 {
+            v = 0
+            if (not this.fh.frame_is_intra) and (this.fh.frame_type <> SWITCH_FRAME) and (this.fh.num_total_refs > 0) {
+                v = this.bits.f!(src: args.src, n: 1)
+                this.fh.temporal_pred_flag[args.p] = (v & 1) as base.u8
+            }
+            if v <> 0 {
+                status = this.fh_lr_copy!(src: args.src, plane: args.p)
+                if not status.is_ok() {
+                    return status
+                }
+            } else if args.p == 0 {
+                v = this.bits.f!(src: args.src, n: 3)
+                this.fh.num_filter_classes_idx = v & 7
+                i = FH_LR_CLASSES[v & 7] as base.u32
+                this.fh.num_filter_classes = i.min(no_more_than: 16)
+            }
+            if args.p == 0 {
+                this.fh.subclass_lookup_set = 0
+                if this.fh.base_q_idx >= 220 {
+                    this.fh.subclass_lookup_set = 3
+                } else if this.fh.base_q_idx >= 190 {
+                    this.fh.subclass_lookup_set = 2
+                } else if this.fh.base_q_idx >= 130 {
+                    this.fh.subclass_lookup_set = 1
+                }
+            }
+        }
+    }
+    return ok
+}
+
+pri func decoder.fh_lr_params!(src: roslice base.u8) base.status {
+    var p : base.u32
+    var shift : base.u32[..= 3]
+    var sub : base.u32[..= 1]
+    var size : base.u32
+    var origins : base.u32
+    var status : base.status
+
+    this.fh.uses_lr = false
+    this.fh.num_filter_classes = 1
+    this.fh.num_filter_classes_idx = 0
+    this.fh.subclass_lookup_set = 0
+    while p < 3 {
+        this.fh.frame_restoration_type[p] = RESTORE_NONE
+        this.fh.frame_filters_on[p] = 0
+        this.fh.temporal_pred_flag[p] = 0
+        this.fh.rst_ref_pic_idx[p] = 0
+        p += 1
+    }
+    if this.fh.coded_lossless or (not this.seq.enable_restoration) {
+        return ok
+    }
+    p = 0
+    while (p < this.seq.num_planes) and (p < 3) {
+        status = this.fh_lr_plane!(src: args.src, p: p)
+        if not status.is_ok() {
+            return status
+        }
+        p ~mod+= 1
+    }
+    sub = this.seq.subsampling_x | this.seq.subsampling_y
+    shift = 3
+    if this.fh.frame_restoration_type[0] <> RESTORE_NONE {
+        this.fh.uses_lr = true
+        shift = this.fh_lr_size_shift!(src: args.src)
+    }
+    this.fh.loop_restoration_size[0] = RESTORATION_TILESIZE_MAX >> shift
+    shift = 3
+    if (this.fh.frame_restoration_type[1] <> RESTORE_NONE) or
+            (this.fh.frame_restoration_type[2] <> RESTORE_NONE) {
+        this.fh.uses_lr = true
+        shift = this.fh_lr_size_shift!(src: args.src)
+        if (RESTORATION_TILESIZE_MAX >> (shift + sub)) < ((64 as base.u32) >> this.seq.subsampling_y) {
+            return "#bad AV2 bitstream"
+        }
+    }
+    this.fh.loop_restoration_size[1] = RESTORATION_TILESIZE_MAX >> (shift + sub)
+    this.fh.loop_restoration_size[2] = this.fh.loop_restoration_size[1]
+
+    // §6.17.7.7 check_ru_size. All internal tile widths and heights are
+    // multiples of size iff all internal origins are aligned to size.
+    size = this.fh.loop_restoration_size[0].max(no_less_than:
+            this.fh.loop_restoration_size[1] << sub)
+    origins = this.fh.filter_origins()
+    if ((origins ~mod* 4) & (size ~sat- 1)) <> 0 {
+        return "#bad AV2 bitstream"
+    }
+    p = 0
+    while (p < this.seq.num_planes) and (p < 3) {
+        if (this.fh.frame_filters_on[p] <> 0) and (this.fh.temporal_pred_flag[p] == 0) {
+            status = this.fh_lr_rows!(src: args.src, plane: p)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        p ~mod+= 1
+    }
+    return ok
+}
+
+pri func decoder.fh_ccso_params!(src: roslice base.u8) base.status {
+    var p : base.u32
+    var a : base.u32
+    var v : base.u32
+    var status : base.status
+
+    this.fh.ccso_frame_flag = false
+    while p < 3 {
+        this.fh.ccso_planes[p] = 0
+        this.fh.reuse_ccso[p] = 0
+        this.fh.sb_reuse_ccso[p] = 0
+        this.fh.ccso_ref_idx[p] = 0
+        p += 1
+    }
+    if this.fh.coded_lossless or (not this.seq.enable_ccso) {
+        return ok
+    }
+    a = this.fh.filter_origins()
+    this.fh.ccso_luma_size_log2 = 8
+    if this.seq.ccso_unit_matches_sb_size {
+        if this.fh.sb_size == BLOCK_128X128 {
+            this.fh.ccso_luma_size_log2 = 7
+        } else if this.fh.sb_size == BLOCK_64X64 {
+            this.fh.ccso_luma_size_log2 = 6
+        }
+    } else if (a & 31) <> 0 {
+        this.fh.ccso_luma_size_log2 = 6
+    } else if (a & 63) <> 0 {
+        this.fh.ccso_luma_size_log2 = 7
+    }
+    this.fh.ccso_frame_flag = true
+    if not this.seq.single_picture_header_flag {
+        this.fh.ccso_frame_flag = this.bits.flag!(src: args.src)
+    }
+    if this.fh.ccso_frame_flag {
+        p = 0
+        while (p < this.seq.num_planes) and (p < 3) {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.ccso_planes[p] = (v & 1) as base.u8
+            if v <> 0 {
+                status = this.fh_ccso_plane!(src: args.src, p: p)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            p += 1
+        }
+    }
+    return ok
+}

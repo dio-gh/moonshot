@@ -1,0 +1,659 @@
+// §5.20.7.6 inter_block_mode_info, the MV part of
+// §5.20.5.4 read_intrabc_info and §5.20.5.x read_skip_mode, with the
+// §6.19.7 semantics and §8.3.2 contexts. Helpers are in h71..h73.
+//
+// ========================= Entry points for TP =========================
+//
+//   decoder.mv_read_skip_mode!(src: roslice base.u8, wb: roslice base.u8,
+//           allowed: base.bool) base.status
+//       read_skip_mode( ) of §5.20.5.x. `allowed` is TP's
+//       !seg_feature_active( SEG_LVL_SKIP ) && !seg_feature_active(
+//       SEG_LVL_GLOBALMV ) && skip_mode_present && is_comp_ref_allowed( )
+//       && RegionType != INTRA_REGION. Result in this.mv.skip_mode.
+//   decoder.mv_inter_block_mode_info!(src: roslice base.u8, wb: roslice
+//           base.u8, skip_mode: base.bool, seg_skip_or_globalmv: base.bool)
+//           base.status
+//       inter_block_mode_info( ) of §5.20.7.6 (MV part). TP itself applies
+//       the non-MV defaults of that syntax (mrl_index, use_dip, fsc_mode,
+//       use_dpcm_*, PaletteSizeY, IntraJointMode) and, when
+//       this.mv.inter_intra is 1 afterwards, AngleDeltaY = AngleDeltaUV = 0
+//       and UVMode = DC_PRED (§5.20.7.15).
+//   decoder.mv_read_intrabc_info!(src: roslice base.u8, wb: roslice
+//           base.u8) base.status
+//       The MV part of read_intrabc_info( ) of §5.20.5.4 (TP sets its own
+//       intra fields: IntraJointMode, mrl_index, use_dip, fsc_mode,
+//       AngleDeltaY, use_dpcm_*, YMode/UVMode = DC_PRED, PaletteSizeY).
+//
+// Call order per block (decode_block, §5.20.4.1):
+//   this.mv.begin_block!(...)                     (h30; NNum/NPos etc.)
+//   [inter frames] this.mv_read_skip_mode!(...)   (or TP sets mv.skip_mode)
+//   then exactly one of
+//     this.mv_inter_block_mode_info!(...)          (is_inter, !use_intrabc)
+//     this.mv_read_intrabc_info!(...)              (use_intrabc)
+//     this.mv.set_intra_block!()                   (intra blocks)
+//   TP: palette_tokens, read_block_tx_size, reset_block_context
+//   this.mv.store_block!(wb:, is_inter:, y_mode_intra:)   (h30)
+//   compute_prediction hook (external PRED), residual
+//   this.mv.end_block!(is_inter:, bru_active:, not_chroma_part:)  (h30)
+//
+// All outputs are mv_state fields with spec names (h10): ref_frame,
+// y_mode, is_compound, derive_wrl, motion_mode, use_optflow, use_amvd,
+// is_adaptive_mvd, use_bawp, explicit_bawp, explicit_bawp_scale,
+// use_bawp_chroma, ref_warp_idx, warpmv_with_mvd, jmvd_scale_mode,
+// ref_mv_idx, ref_mv_idx0, ref_mv_idx1, mv_precision,
+// use_most_probable_precision, inter_intra, interintra_mode,
+// wedge_interintra, wedge_index, wedge_sign, mask_type, comp_group_idx,
+// compound_type, use_refinemv, decided_against_refinemv, cwp_idx,
+// interp_filter, intrabc_mode, morph_pred, use_extend_warp, use_local_warp,
+// warp_delta_precision, tip_mode, block_mvs, pred_mvs, diff_mvs,
+// local_warp_params[ 0 ] (DELTAWARP; LOCALWARP / EXTENDWARP parameters are
+// derived by store_block).
+
+// read_skip_mode( ) (§5.20.5.x) with the §8.3.2 ctx (SkipModes at NPosBuf).
+pri func decoder.mv_read_skip_mode!(src: roslice base.u8, wb: roslice base.u8, allowed: base.bool) base.status {
+    var ctx : base.u32[..= 2]
+    var n : base.u32
+    this.mv.skip_mode = false
+    if not args.allowed {
+        return ok
+    }
+    n = 0
+    while n < 2 {
+        if n >= this.mv.nnum_buf {
+            break
+        }
+        if this.mv.mi_flag(wb: args.wb, row: this.mv.npos_buf_row[n] as base.i32,
+                col: this.mv.npos_buf_col[n] as base.i32, mask: MVS_FLAG_SKIP_MODE) {
+            if ctx < 2 {
+                ctx += 1
+            }
+        }
+        n += 1
+    }
+    this.mv.skip_mode = this.mv_bool!(src: args.src, row: CDF_SKIP_MODE + ctx)
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// use_amvd (§5.20.7.6) with the §8.3.2 index / ctx.
+pri func decoder.mv_read_use_amvd!(src: roslice base.u8, wb: roslice base.u8) {
+    var index : base.u32[..= 8]
+    var ctx : base.u32[..= 2]
+    var n : base.u32
+    var m : base.u32[..= 24]
+    m = this.mv.y_mode
+    if m == NEAR_NEWMV {
+        index = 0
+        if this.mv.use_optflow {
+            index = 2
+        }
+    } else if m == NEW_NEARMV {
+        index = 1
+        if this.mv.use_optflow {
+            index = 3
+        }
+    } else if m == NEWMV {
+        index = 4
+    } else if m == JOINT_NEWMV {
+        index = 5
+        if this.mv.use_optflow {
+            index = 6
+        }
+    } else {
+        index = 7
+        if this.mv.use_optflow {
+            index = 8
+        }
+    }
+    n = 0
+    while n < 2 {
+        if n >= this.mv.nnum_buf {
+            break
+        }
+        if (this.mv.n_ref_frame[n][0] == this.mv.ref_frame[0]) and
+                this.mv.mi_flag(wb: args.wb, row: this.mv.npos_buf_row[n] as base.i32,
+                col: this.mv.npos_buf_col[n] as base.i32, mask: MVS_FLAG_USES_AMVD) {
+            if ctx < 2 {
+                ctx += 1
+            }
+        }
+        n += 1
+    }
+    this.mv.use_amvd = this.mv_bool!(src: args.src, row: CDF_USE_AMVD + (index * 3) + ctx)
+}
+
+// The YMode part of inter_block_mode_info( ) (§5.20.7.6), from the
+// "if ( skip_mode )" test up to the BAWP syntax elements.
+pri func decoder.mv_read_inter_y_mode!(src: roslice base.u8, wb: roslice base.u8, is_compound: base.bool) {
+    var v : base.u32[..= 7]
+    var b : base.bool
+    var fd : base.u32[..= 127]
+    var sd : base.u32[..= 127]
+    var r0 : base.bool
+    var r1 : base.bool
+    var ctx : base.u32[..= 2]
+    var large : base.bool
+
+    large = this.mv.syn_large()
+    if this.mv.skip_mode {
+        this.mv.y_mode = NEAR_NEARMV
+        this.mv.use_optflow = false
+        return nothing
+    }
+    if this.mv.seg_skip_or_globalmv {
+        this.mv.y_mode = GLOBALMV
+        this.mv.use_optflow = false
+        return nothing
+    }
+    if args.is_compound {
+        if this.mv.ref_frame[0] == this.mv.ref_frame[1] {
+            v = this.mv_sym!(src: args.src, row: CDF_COMPOUND_MODE_SAME_REFS + this.mv.new_mv_context,
+                    n: CDF_COMPOUND_MODE_SAME_REFS_N)
+            v = v.min(no_more_than: 3)
+            if v < 2 {
+                this.mv.y_mode = NEAR_NEARMV + v
+            } else {
+                this.mv.y_mode = NEAR_NEARMV + v + 1
+            }
+        } else {
+            // is_joint ctx (§8.3.2).
+            fd = this.mv.syn_abs_dist(a: this.mv.oh(r: this.mv.ref_frame[0]), b: this.mv.order_hint)
+            sd = this.mv.syn_abs_dist(a: this.mv.oh(r: this.mv.ref_frame[1]), b: this.mv.order_hint)
+            r0 = this.mv.oh(r: this.mv.ref_frame[0]) == (0 - 1)
+            r1 = this.mv.oh(r: this.mv.ref_frame[1]) == (0 - 1)
+            ctx = 0
+            if this.mv.syn_is_same_side() or (fd <> sd) or (r0 and (not r1)) or ((not r0) and r1) {
+                ctx = 1
+            }
+            b = this.mv_bool!(src: args.src, row: CDF_IS_JOINT + ctx)
+            if b {
+                this.mv.y_mode = JOINT_NEWMV
+            } else {
+                v = this.mv_sym!(src: args.src, row: CDF_COMPOUND_MODE_NON_JOINT + this.mv.new_mv_context,
+                        n: CDF_COMPOUND_MODE_NON_JOINT_N)
+                this.mv.y_mode = NEAR_NEARMV + v.min(no_more_than: 4)
+            }
+        }
+        this.mv.use_optflow = false
+        if (this.mv.opfl_refine_type == REFINE_SWITCHABLE) and this.mv.syn_opfl_allowed_for_refs() and
+                large and (this.mv.y_mode <> GLOBAL_GLOBALMV) {
+            ctx = 0
+            if this.mv.y_mode <> NEAR_NEARMV {
+                ctx = 1
+            }
+            this.mv.use_optflow = this.mv_bool!(src: args.src, row: CDF_USE_OPTFLOW + ctx)
+        }
+        if this.mv.syn_allow_amvd_mode(m: this.mv.y_mode) {
+            this.mv_read_use_amvd!(src: args.src, wb: args.wb)
+        }
+        return nothing
+    }
+    this.mv.use_optflow = false
+    if this.mv.ref_frame[0] == TIP_FRAME {
+        v = this.mv_sym!(src: args.src, row: CDF_TIP_PRED_MODE, n: CDF_TIP_PRED_MODE_N)
+        this.mv.y_mode = TIP_PRED_INDEX_TO_MODE[v.min(no_more_than: 1)]
+        if this.mv.syn_allow_amvd_mode(m: this.mv.y_mode) {
+            this.mv_read_use_amvd!(src: args.src, wb: args.wb)
+        }
+        return nothing
+    }
+    this.mv.is_warp = false
+    if this.mv.allow_warpmv_mode and large {
+        this.mv.is_warp = this.mv_bool!(src: args.src, row: CDF_IS_WARP + this.mv.warp_mv_count)
+    }
+    if this.mv.is_warp {
+        b = true
+        if not this.mv.force_integer_mv {
+            b = this.mv_bool!(src: args.src, row: CDF_WARP_MV)
+        }
+        if b {
+            this.mv.y_mode = WARPMV
+        } else {
+            this.mv.y_mode = WARP_NEWMV
+        }
+        return nothing
+    }
+    v = this.mv_sym!(src: args.src, row: CDF_SINGLE_MODE + this.mv.new_mv_context, n: CDF_SINGLE_MODE_N)
+    this.mv.y_mode = NEARMV + v.min(no_more_than: 2)
+    if this.mv.syn_allow_amvd_mode(m: this.mv.y_mode) {
+        this.mv_read_use_amvd!(src: args.src, wb: args.wb)
+    }
+    // V1: syn_is_scaled (h71) returns exactly is_scaled (pure, no division).
+    if this.mv.allow_bawp and (not this.mv.syn_is_scaled(r: this.mv.ref_frame[0], check_restricted: true)) and
+            large and (this.mv.frame_type <> SWITCH_FRAME) and (this.mv.y_mode <> GLOBALMV) {
+        this.mv.use_bawp = this.mv_bool!(src: args.src, row: CDF_USE_BAWP)
+        if this.mv.use_bawp {
+            // explicit_bawp ctx (§8.3.2).
+            ctx = 2
+            if this.mv.y_mode == NEARMV {
+                ctx = 0
+            } else if (this.mv.y_mode == NEWMV) and this.mv.use_amvd {
+                ctx = 1
+            }
+            this.mv.explicit_bawp = this.mv_bool!(src: args.src, row: CDF_EXPLICIT_BAWP + ctx)
+            if this.mv.explicit_bawp {
+                b = this.mv_bool!(src: args.src, row: CDF_EXPLICIT_BAWP_SCALE)
+                this.mv.explicit_bawp_scale = 0
+                if b {
+                    this.mv.explicit_bawp_scale = 1
+                }
+            }
+        } else {
+            this.mv.explicit_bawp = false
+        }
+        if this.mv.use_bawp and this.mv.has_chroma {
+            this.mv.use_bawp_chroma = this.mv_bool!(src: args.src, row: CDF_USE_BAWP_CHROMA)
+        }
+    }
+}
+
+// The MvPrecision part of inter_block_mode_info( ) (§5.20.7.6).
+pri func decoder.mv_read_mv_precision!(src: roslice base.u8, wb: roslice base.u8) base.status {
+    var fmp : base.u32[..= 6]
+    var ctx : base.u32[..= 2]
+    var ctx2 : base.u32[..= 1]
+    var n : base.u32
+    var b : base.bool
+    var v : base.u32[..= 7]
+    var adj : base.u32[..= 6]
+    var p : base.u32
+
+    fmp = this.mv.frame_mv_precision
+    this.mv.is_adaptive_mvd = this.mv.enable_adaptive_mvd and this.mv.use_amvd
+    if this.mv.is_adaptive_mvd {
+        this.mv.mv_precision = fmp
+        this.mv.use_most_probable_precision = true
+        return ok
+    }
+    if this.mv.enable_flex_mvres and this.mv.use_per_block_mv_precision and this.mv.syn_has_newmv(m: this.mv.y_mode) {
+        ctx = this.mv.syn_npos_flag_count(wb: args.wb, mask: MVS_FLAG_USE_MPP)
+        b = this.mv_bool!(src: args.src, row: CDF_USE_MOST_PROBABLE_PRECISION + ctx)
+        this.mv.use_most_probable_precision = b
+        if b {
+            this.mv.mv_precision = fmp
+            return ok
+        }
+        ctx2 = 0
+        n = 0
+        while n < 2 {
+            if n >= this.mv.nnum {
+                break
+            }
+            p = this.mv.mi_byte(wb: args.wb, row: this.mv.npos_row[n] as base.i32,
+                    col: this.mv.npos_col[n] as base.i32, field: MVS_MV_PREC)
+            if p < fmp {
+                ctx2 = 1
+            }
+            n += 1
+        }
+        if fmp < MV_PRECISION_HALF_PEL {
+            return "#bad AV2 bitstream"
+        }
+        v = this.mv_sym!(src: args.src, row: CDF_PB_MV_PRECISION + (ctx2 * 3) + (fmp - MV_PRECISION_HALF_PEL),
+                n: CDF_PB_MV_PRECISION_N)
+        // adjustedPrecision = Max( MV_PRECISION_ONE_PEL, FrameMvPrecision - 2 ) - pb_mv_precision.
+        adj = fmp - 2
+        adj = adj.max(no_less_than: MV_PRECISION_ONE_PEL) ~sat- v
+        if adj <= MV_PRECISION_TWO_PEL {
+            this.mv.mv_precision = adj ~sat- 1
+        } else {
+            this.mv.mv_precision = adj
+        }
+        return ok
+    }
+    this.mv.mv_precision = fmp
+    this.mv.use_most_probable_precision = true
+    return ok
+}
+
+// interp_filter (§5.20.7.6) with the §8.3.2 ctx.
+pri func decoder.mv_read_interp_filter!(src: roslice base.u8, wb: roslice base.u8) {
+    var base_ctx : base.u32[..= 4]
+    var ctx : base.u32[..= 3]
+    var left_type : base.u32[..= 3]
+    var above_type : base.u32[..= 3]
+    var b : base.u32[..= 255]
+    var v : base.u32[..= 7]
+    var o : base.u64
+
+    if this.mv.skip_mode or this.mv.use_optflow or this.mv.use_refinemv or this.mv.decided_against_refinemv or
+            (this.mv.ref_frame[0] == TIP_FRAME) {
+        this.mv.interp_filter = EIGHTTAP_SHARP
+        return nothing
+    }
+    if this.mv.interpolation_filter <> SWITCHABLE {
+        this.mv.interp_filter = this.mv.interpolation_filter
+        return nothing
+    }
+    if not this.mv.syn_needs_interp_filter() {
+        this.mv.interp_filter = EIGHTTAP
+        return nothing
+    }
+    base_ctx = 0
+    if this.mv.is_inter_ref(r: this.mv.ref_frame[1]) {
+        base_ctx = 4
+    }
+    left_type = 3
+    above_type = 3
+    // V3b: one record offset per NPos neighbor; rec_X(o) == mi_X(row, col)
+    // (V3 comment in h44). Only locals are written between the reads.
+    if this.mv.nnum > 0 {
+        o = this.mv.rec(row: this.mv.npos_row[0] as base.i32, col: this.mv.npos_col[0] as base.i32)
+        if (this.mv.rec_ref(wb: args.wb, o: o, list: 0) == this.mv.ref_frame[0]) or
+                (this.mv.rec_ref(wb: args.wb, o: o, list: 1) == this.mv.ref_frame[0]) {
+            b = this.mv.rec_byte(wb: args.wb, o: o, field: MVS_INTERP)
+            left_type = b.min(no_more_than: 3)
+        }
+    }
+    if this.mv.nnum > 1 {
+        o = this.mv.rec(row: this.mv.npos_row[1] as base.i32, col: this.mv.npos_col[1] as base.i32)
+        if (this.mv.rec_ref(wb: args.wb, o: o, list: 0) == this.mv.ref_frame[0]) or
+                (this.mv.rec_ref(wb: args.wb, o: o, list: 1) == this.mv.ref_frame[0]) {
+            b = this.mv.rec_byte(wb: args.wb, o: o, field: MVS_INTERP)
+            above_type = b.min(no_more_than: 3)
+        }
+    }
+    if left_type == above_type {
+        ctx = left_type
+    } else if left_type == 3 {
+        ctx = above_type
+    } else if above_type == 3 {
+        ctx = left_type
+    } else {
+        ctx = 3
+    }
+    v = this.mv_sym!(src: args.src, row: CDF_INTERP_FILTER + base_ctx + ctx, n: CDF_INTERP_FILTER_N)
+    this.mv.interp_filter = v.min(no_more_than: 2)
+}
+
+// inter_block_mode_info( ) of §5.20.7.6 (MV part, see the header comment).
+pri func decoder.mv_inter_block_mode_info!(src: roslice base.u8, wb: roslice base.u8,
+        skip_mode: base.bool, seg_skip_or_globalmv: base.bool) base.status {
+    var status : base.status
+    var is_compound : base.bool
+    var r0 : base.u32[..= 255]
+    var r1 : base.u32[..= 255]
+    var i : base.u32
+    var idx : base.u32
+    var b : base.bool
+    var v : base.u32[..= 7]
+    var m : base.u32[..= 5]
+    var start : base.u32[..= 6]
+    var ss : base.u32[..= 1]
+    var cwp_i : base.u32[..= 4]
+
+    this.mv.skip_mode = args.skip_mode
+    this.mv.seg_skip_or_globalmv = args.seg_skip_or_globalmv
+    this.mv.use_intrabc = false
+    this.mv.intrabc_mode = 0
+    this.mv.morph_pred = false
+    this.mv.use_most_probable_precision = false
+    this.mv.mv_precision = this.mv.frame_mv_precision
+    this.mv.use_bawp = false
+    this.mv.explicit_bawp = false
+    this.mv.explicit_bawp_scale = 0
+    this.mv.use_bawp_chroma = false
+    this.mv.use_amvd = false
+    this.mv.is_adaptive_mvd = false
+    this.mv.use_optflow = false
+    this.mv.is_warp = false
+    this.mv.inter_intra = false
+    this.mv.wedge_interintra = false
+    this.mv.wedge_index = 0
+    this.mv.wedge_sign = 0
+    this.mv.mask_type = 0
+    this.mv.interintra_mode = 0
+    this.mv.warp_delta_precision = 0
+    this.mv.jmvd_scale_mode = 0
+    this.mv.ref_mv_idx = 0
+    this.mv.ref_mv_idx0 = 0
+    this.mv.ref_mv_idx1 = 0
+    this.mv.warpmv_with_mvd = false
+    this.mv.use_refinemv = false
+    this.mv.decided_against_refinemv = false
+    this.mv.use_local_warp = false
+    this.mv.use_extend_warp = false
+
+    status = this.mv_read_ref_frames!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    is_compound = this.mv.is_inter_ref(r: this.mv.ref_frame[1])
+    this.mv.is_compound = is_compound
+    this.mv.derive_wrl = (not this.mv.skip_mode) and (not is_compound) and
+            (this.mv.ref_frame[0] <> TIP_FRAME) and this.mv.syn_large()
+    this.mv.find_mode_ctx!(wb: args.wb, is_compound: is_compound)
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    this.mv_read_inter_y_mode!(src: args.src, wb: args.wb, is_compound: is_compound)
+
+    if this.mv.skip_mode {
+        this.mv.find_mv_stack!(wb: args.wb, is_compound: is_compound)
+        if this.mv.internal_error {
+            return "#bad AV2 bitstream"
+        }
+    } else if this.mv.syn_has_second_drl(m: this.mv.y_mode) {
+        r0 = this.mv.ref_frame[0]
+        r1 = this.mv.ref_frame[1]
+        this.mv.ref_frame[0] = r0
+        this.mv.ref_frame[1] = NONE_REF
+        this.mv.find_mv_stack!(wb: args.wb, is_compound: false)
+        if this.mv.internal_error {
+            return "#bad AV2 bitstream"
+        }
+        i = 0
+        while i < 6 {
+            this.mv.ref_stack0_mvs[i][0] = this.mv.ref_stack_mv[i][0][0]
+            this.mv.ref_stack0_mvs[i][1] = this.mv.ref_stack_mv[i][0][1]
+            i += 1
+        }
+        this.mv.ref_frame[0] = r1
+        this.mv.ref_frame[1] = NONE_REF
+        this.mv.find_mv_stack!(wb: args.wb, is_compound: false)
+        if this.mv.internal_error {
+            return "#bad AV2 bitstream"
+        }
+        i = 0
+        while i < 6 {
+            this.mv.ref_stack1_mvs[i][0] = this.mv.ref_stack_mv[i][0][0]
+            this.mv.ref_stack1_mvs[i][1] = this.mv.ref_stack_mv[i][0][1]
+            i += 1
+        }
+        this.mv.ref_frame[0] = r0
+        this.mv.ref_frame[1] = r1
+    } else {
+        this.mv.find_mv_stack!(wb: args.wb, is_compound: is_compound)
+        if this.mv.internal_error {
+            return "#bad AV2 bitstream"
+        }
+    }
+
+    status = this.mv_read_motion_mode!(src: args.src, wb: args.wb, is_compound: is_compound)
+    if not status.is_ok() {
+        return status
+    }
+    this.mv.ref_warp_idx = 0
+    if (this.mv.y_mode == WARPMV) or (this.mv.motion_mode == DELTAWARP) {
+        idx = 0
+        while idx < (MAX_WARP_REF_CANDIDATES - 1) {
+            b = this.mv_bool!(src: args.src, row: CDF_WARP_IDX + idx)
+            if not b {
+                this.mv.ref_warp_idx = idx
+                break
+            }
+            this.mv.ref_warp_idx = idx + 1
+            idx += 1
+        }
+    }
+    this.mv.warpmv_with_mvd = false
+    if (this.mv.y_mode == WARPMV) and (this.mv.ref_warp_idx < 2) {
+        this.mv.warpmv_with_mvd = this.mv_bool!(src: args.src, row: CDF_WARP_WITH_MVD)
+    }
+    if this.mv.y_mode == JOINT_NEWMV {
+        if this.mv.use_amvd {
+            v = this.mv_sym!(src: args.src, row: CDF_JMVD_ADAPTIVE_SCALE_MODE, n: CDF_JMVD_ADAPTIVE_SCALE_MODE_N)
+        } else {
+            v = this.mv_sym!(src: args.src, row: CDF_JMVD_SCALE_MODE, n: CDF_JMVD_SCALE_MODE_N)
+        }
+        this.mv.jmvd_scale_mode = v.min(no_more_than: 4)
+    }
+    this.mv.ref_mv_idx = 0
+    if this.mv.syn_has_newmv(m: this.mv.y_mode) or this.mv.syn_has_nearmv(m: this.mv.y_mode) {
+        m = this.mv.max_drl_bits_minus_1 + 1
+        if this.mv.syn_has_second_drl(m: this.mv.y_mode) {
+            this.mv.ref_mv_idx0 = this.mv_read_drl_idx!(src: args.src, start: 0, m: m)
+            start = 0
+            if (this.mv.ref_frame[0] == this.mv.ref_frame[1]) and (this.mv.y_mode == NEAR_NEARMV) {
+                start = this.mv.ref_mv_idx0 + 1
+            }
+            this.mv.ref_mv_idx1 = this.mv_read_drl_idx!(src: args.src, start: start, m: m)
+        } else {
+            this.mv.ref_mv_idx = this.mv_read_drl_idx!(src: args.src, start: 0, m: m)
+        }
+    }
+
+    status = this.mv_read_mv_precision!(src: args.src, wb: args.wb)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.mv_assign_mv!(src: args.src, is_compound: is_compound)
+    if not status.is_ok() {
+        return status
+    }
+    if this.mv.motion_mode == DELTAWARP {
+        this.mv_read_warp_delta!(src: args.src)
+    }
+    if this.mv.y_mode == WARPMV {
+        status = this.mv_read_interintra_mode!(src: args.src, is_warp: true)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.mv_read_refinemv!(src: args.src, is_compound: is_compound)
+    status = this.mv_read_compound_type!(src: args.src, wb: args.wb, is_compound: is_compound)
+    if not status.is_ok() {
+        return status
+    }
+
+    // CwpIdx (§5.20.7.6).
+    this.mv.cwp_idx = CWP_EQUAL as base.i32
+    if this.mv.enable_cwp {
+        if is_compound and this.mv.skip_mode {
+            this.mv.cwp_idx = this.mv.ref_stack_cwp[this.mv.ref_mv_idx.min(no_more_than: 5)]
+        } else if is_compound and (not this.mv.use_refinemv) and (this.mv.compound_type == COMPOUND_AVERAGE) and
+                (this.mv.motion_mode == SIMPLE) and (not this.mv.use_optflow) {
+            if (this.mv.y_mode == NEAR_NEARMV) or
+                    ((this.mv.y_mode == JOINT_NEWMV) and (this.mv.jmvd_scale_mode == 0)) {
+                cwp_i = 0
+                while cwp_i < (MAX_CWP_NUM - 1) {
+                    b = this.mv_bool!(src: args.src, row: CDF_CWP_IDX + cwp_i)
+                    if not b {
+                        break
+                    }
+                    cwp_i += 1
+                }
+                ss = 0
+                if this.mv.syn_is_same_side() {
+                    ss = 1
+                }
+                this.mv.cwp_idx = CWP_WEIGHTING_FACTOR[ss][cwp_i]
+            }
+        }
+    }
+    if is_compound and (this.mv.opfl_refine_type == REFINE_ALL) and (this.mv.compound_type == COMPOUND_AVERAGE) and
+            (this.mv.y_mode <> GLOBAL_GLOBALMV) and (not this.mv.skip_mode) and
+            (this.mv.cwp_idx == (CWP_EQUAL as base.i32)) and this.mv.syn_opfl_allowed_for_refs() and
+            this.mv.syn_large() {
+        this.mv.use_optflow = true
+    }
+    this.mv_read_interp_filter!(src: args.src, wb: args.wb)
+    this.mv.is_compound = this.mv.is_inter_ref(r: this.mv.ref_frame[1])
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// The MV part of read_intrabc_info( ) of §5.20.5.4.
+pri func decoder.mv_read_intrabc_info!(src: roslice base.u8, wb: roslice base.u8) base.status {
+    var status : base.status
+    var m : base.u32[..= 5]
+    var idx : base.u32
+    var bit : base.u32[..= 1]
+    var b : base.bool
+    var ctx : base.u32[..= 2]
+
+    this.mv.use_intrabc = true
+    this.mv.skip_mode = false
+    this.mv.use_bawp = false
+    this.mv.use_amvd = false
+    this.mv.warpmv_with_mvd = false
+    this.mv.use_refinemv = false
+    this.mv.decided_against_refinemv = false
+    this.mv.use_optflow = false
+    this.mv.inter_intra = false
+    this.mv.cwp_idx = CWP_EQUAL as base.i32
+    this.mv.y_mode = DC_PRED
+    this.mv.motion_mode = SIMPLE
+    this.mv.compound_type = COMPOUND_AVERAGE
+    this.mv.interp_filter = BILINEAR
+    this.mv.ref_frame[0] = INTRA_FRAME
+    this.mv.ref_frame[1] = NONE_REF
+    this.mv.is_compound = false
+    if this.mv.force_integer_mv {
+        this.mv.mv_precision = MV_PRECISION_ONE_PEL
+    } else {
+        this.mv.mv_precision = MV_PRECISION_QUARTER_PEL
+    }
+    this.mv.use_most_probable_precision = false
+    this.mv.derive_wrl = false
+    this.mv.is_adaptive_mvd = false
+    this.mv.find_mv_stack!(wb: args.wb, is_compound: false)
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    m = this.mv.max_bvp_drl_bits_minus_1 + 1
+    b = this.mv_bool!(src: args.src, row: CDF_INTRABC_MODE)
+    this.mv.intrabc_mode = 0
+    if b {
+        this.mv.intrabc_mode = 1
+    }
+    this.mv.ref_mv_idx = 0
+    idx = 0
+    while idx < 5 {
+        if idx >= m {
+            break
+        }
+        bit = this.mv_bit!(src: args.src)
+        if bit == 0 {
+            this.mv.ref_mv_idx = idx
+            break
+        }
+        this.mv.ref_mv_idx = idx + 1
+        idx += 1
+    }
+    if (this.mv.intrabc_mode == 0) and (not this.mv.force_integer_mv) {
+        b = this.mv_bool!(src: args.src, row: CDF_INTRABC_PRECISION)
+        if b {
+            this.mv.mv_precision = MV_PRECISION_QUARTER_PEL
+        } else {
+            this.mv.mv_precision = MV_PRECISION_ONE_PEL
+        }
+    }
+    status = this.mv_assign_mv!(src: args.src, is_compound: false)
+    if not status.is_ok() {
+        return status
+    }
+    this.mv.morph_pred = false
+    if this.mv.frame_is_intra and this.mv.allow_screen_content_tools and this.mv.enable_bawp {
+        ctx = this.mv.syn_npos_flag_count(wb: args.wb, mask: MVS_FLAG_MORPH_PRED)
+        this.mv.morph_pred = this.mv_bool!(src: args.src, row: CDF_MORPH_PRED + ctx)
+    }
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

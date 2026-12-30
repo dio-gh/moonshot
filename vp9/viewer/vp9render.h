@@ -80,6 +80,9 @@ bool vp9_renderer_controls_composed(const struct vp9_renderer* renderer);
 // Uses client coordinates in both cases. NULL requests the ordinary fallback.
 HDC vp9_renderer_control_canvas(struct vp9_renderer* renderer, HDC video,
                                 RECT client, RECT panel, bool fullscreen);
+// Premultiplied BGRA, independent of the reserved controls panel.
+bool vp9_renderer_wave(struct vp9_renderer* r, HDC panel, RECT box,
+                       const uint32_t* bgra, unsigned stride_pixels);
 HDC vp9_renderer_hint_canvas(struct vp9_renderer* renderer, HDC panel, RECT hint);
 bool vp9_renderer_update_controls(struct vp9_renderer* renderer, HWND target);
 bool vp9_renderer_is_composed(const struct vp9_renderer* renderer);

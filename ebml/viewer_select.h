@@ -12,6 +12,7 @@ enum viewer_video_codec {
   VIEWER_VIDEO_AVC,
   VIEWER_VIDEO_HEVC,
   VIEWER_VIDEO_CLASSIC,
+  VIEWER_VIDEO_AV2,
 };
 
 struct viewer_video_choice {

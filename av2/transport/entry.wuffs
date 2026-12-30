@@ -1,0 +1,170 @@
+// ISO media binding, 21 December 2026 draft, §§3.2 and 3.3.
+// One instance per VisualSampleEntry. Container metadata remains distinct
+// from syntax parsed by the AV2 decoder. In particular an omitted au02
+// pixi is not evidence that the first layer has eight-bit samples.
+
+pub status "#unsupported AV2 sample description"
+
+pub struct entry?(
+    configured : base.bool,
+    in_band : base.bool,
+    profile : base.u32,
+    level : base.u32,
+    tier : base.u32,
+    channels : base.u32,
+    depth : base.u32,
+    has_nclx : base.bool,
+    primaries : base.u32,
+    transfer : base.u32,
+    matrix : base.u32,
+    full_range : base.u32,
+)
+
+// Extended pixi layout of the draft, with the channel depths preceding
+// all channel descriptors. Limit this path to direct luma / YCbCr without
+// auxiliary planes, channel labels or chroma position claims.
+pri func entry.pixels!(src: roslice base.u8) base.status {
+    var count : base.u64[..= 255]
+    var i : base.u64
+    var j : base.u64
+    var code : base.u32
+    if args.src.length() < 7 {
+        return "#truncated AV2 framing"
+    }
+    if (this.channels <> 0) or ((args.src[3] & 1) == 0) {
+        return "#bad AV2 framing"
+    }
+    if args.src[0 .. 4].peek_u32be() <> 1 {
+        return "#unsupported AV2 sample description"
+    }
+    count = args.src[4] as base.u64
+    if count == 0 {
+        return "#bad AV2 framing"
+    }
+    if (count <> 1) and (count <> 3) {
+        return "#unsupported AV2 sample description"
+    }
+    this.depth = args.src[5] as base.u32
+    if (this.depth <> 8) and (this.depth <> 10) {
+        return "#bad AV2 framing"
+    }
+    i = 5
+    j = i ~sat+ count
+    while i < (5 ~sat+ count) {
+        if (i >= args.src.length()) or (j >= args.src.length()) {
+            return "#truncated AV2 framing"
+        }
+        code = args.src[j] as base.u32
+        if ((args.src[i] as base.u32) <> this.depth) or ((code & 12) <> 0) {
+            return "#bad AV2 framing"
+        }
+        if ((code & 3) <> 0) or (((code >> 5) as base.u64) <> (i ~sat- 3)) {
+            return "#unsupported AV2 sample description"
+        }
+        i ~sat+= 1
+        j ~sat+= 1
+    }
+    if j <> args.src.length() {
+        return "#bad AV2 framing"
+    }
+    this.channels = count as base.u32
+    return ok
+}
+
+// src is a direct child box payload. Extra VisualSampleEntry boxes,
+// including ICC profiles, cannot substitute for or shadow nclx.
+pub func entry.child!(kind: base.u32, src: roslice base.u8) base.status {
+    var n : base.u32
+    var status : base.status
+    if args.kind == 0x7069_7869 {
+        status = this.pixels!(src: args.src)
+        return status
+    }
+    if args.kind == 0x636F_6C72 {
+        if args.src.length() < 4 {
+            return "#truncated AV2 framing"
+        }
+        if args.src.peek_u32be() == 0x6E63_6C78 {
+            if args.src.length() <> 11 {
+                return "#bad AV2 framing"
+            }
+            if this.has_nclx or ((args.src[10] & 127) <> 0) {
+                return "#bad AV2 framing"
+            }
+            this.has_nclx = true
+            this.primaries = args.src[4 .. 6].peek_u16be() as base.u32
+            this.transfer = args.src[6 .. 8].peek_u16be() as base.u32
+            this.matrix = args.src[8 .. 10].peek_u16be() as base.u32
+            this.full_range = (args.src[10] as base.u32) >> 7
+        }
+    } else if (args.kind == 0x6176_3243) or (args.kind == 0x6175_3243) {
+        if args.src.length() < 2 {
+            return "#truncated AV2 framing"
+        }
+        if this.configured or (args.src[0] >= 16) {
+            return "#bad AV2 framing"
+        }
+        this.in_band = args.kind == 0x6175_3243
+        if this.in_band {
+            if args.src.length() <> 2 {
+                return "#bad AV2 framing"
+            }
+            n = args.src.peek_u16be() as base.u32
+            this.profile = (n >> 6) & 31
+            this.level = (n >> 1) & 31
+            this.tier = n & 1
+            if ((this.profile >= 5) and (this.profile < 31)) or
+                    ((this.level >= 22) and (this.level < 31)) {
+                return "#unsupported AV2 sample description"
+            }
+        }
+        this.configured = true
+    }
+    return ok
+}
+
+pub func entry.check(in_band: base.bool) base.status {
+    if (not this.configured) or ((this.channels <> 0) and (not this.has_nclx)) {
+        return "#bad AV2 framing"
+    }
+    if args.in_band {
+        if not this.in_band {
+            return "#bad AV2 framing"
+        }
+    } else if this.in_band or (this.channels == 0) {
+        return "#bad AV2 framing"
+    }
+    return ok
+}
+
+// Profile numbers are not a total order. AV2 Annex A, Tables A.1/A.3:
+// profiles 3 and 4 cannot substitute for each other, and neither
+// includes the layering capabilities of profile 2.
+pub func entry.check_sequence(profile: base.u32, level: base.u32, tier: base.u32, channels: base.u32, depth: base.u32) base.status {
+    if (this.channels <> 0) and ((this.channels <> args.channels) or (this.depth <> args.depth)) {
+        return "#bad AV2 framing"
+    }
+    if this.in_band {
+        if (args.level > this.level) or (args.tier > this.tier) {
+            return "#bad AV2 framing"
+        }
+        if (args.profile <> this.profile) and (this.profile <> 31) {
+            if (args.profile > 1) or (args.profile > this.profile) {
+                return "#bad AV2 framing"
+            }
+        }
+    }
+    return ok
+}
+
+// For the layer described by the direct children. Call only with values
+// established from AV2 syntax, including the applicable LCR/OPS defaults.
+pub func entry.check_colour(primaries: base.u32, transfer: base.u32, matrix: base.u32, full_range: base.u32) base.status {
+    if this.has_nclx and (((args.primaries <> 2) and (args.primaries <> this.primaries)) or
+            ((args.transfer <> 2) and (args.transfer <> this.transfer)) or
+            ((args.matrix <> 2) and (args.matrix <> this.matrix)) or
+            (args.full_range <> this.full_range)) {
+        return "#bad AV2 framing"
+    }
+    return ok
+}

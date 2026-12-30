@@ -11,6 +11,11 @@ typedef struct {
 
 typedef struct {
   av1_key_row progress[AV1_MAX_TILE_THREADS];
+  bool inter;
+#if defined(WUFFS_AV1_PLAYER) && defined(MS_TRACE)
+  uint64_t replay_lanes;
+#endif
+  size_t scratch_length;
   uint32_t columns;
   uint32_t rows;
   uint32_t window;
@@ -35,12 +40,28 @@ static uint8_t* av1_key_row_slot(av1_tile_pool* pool, const av1_key_rows* state,
 
 static bool av1_key_rows_reserve(av1_tile_pool* pool, av1_key_rows* state,
                                  wuffs_av1__frame_prefix* reader, unsigned threads) {
-  state->columns = wuffs_av1__frame_prefix__frame_key_row_columns(reader);
-  state->rows = wuffs_av1__frame_prefix__frame_key_row_rows(reader);
+  state->inter = av1_coded_inter(wuffs_av1__frame_prefix__frame_type(reader));
+  if (state->inter) {
+    // A single replayer keeps up with the ordered inter parser on
+    // large pictures. Cap storage at two live rows and avoid extra
+    // receiver copies on tiny frames or multi-tile layouts.
+    if (threads < 2 || (uint64_t)wuffs_av1__frame_prefix__width(reader) *
+            wuffs_av1__frame_prefix__height(reader) < 512 * 1024) return false;
+    threads = 2;
+    state->columns = wuffs_av1__frame_prefix__frame_inter_row_columns(reader);
+    state->rows = wuffs_av1__frame_prefix__frame_inter_row_rows(reader);
+    uint64_t n = wuffs_av1__frame_prefix__frame_tile_scratch_len(reader);
+    if (n > SIZE_MAX) return false;
+    state->scratch_length = (size_t)n;
+  } else {
+    state->columns = wuffs_av1__frame_prefix__frame_key_row_columns(reader);
+    state->rows = wuffs_av1__frame_prefix__frame_key_row_rows(reader);
+  }
   if (state->columns < 2 || state->rows < 2 || threads < 2) {
     return false;
   }
-  uint64_t plan = wuffs_av1__frame_prefix__frame_key_row_plan_len(reader);
+  uint64_t plan = state->inter ? wuffs_av1__frame_prefix__frame_inter_row_plan_len(reader)
+                               : wuffs_av1__frame_prefix__frame_key_row_plan_len(reader);
   if (!plan || plan > AV1_MAX_KEY_PLAN_BYTES - sizeof(size_t)) {
     return false;
   }
@@ -68,8 +89,20 @@ static bool av1_key_rows_reserve(av1_tile_pool* pool, av1_key_rows* state,
   if (state->lanes > state->window + 1) {
     state->lanes = state->window + 1;
   }
-  return state->window >= 2 &&
-         reserve_bytes(&pool->key_plans, row_length * state->window);
+  if (state->window < 2 || !reserve_bytes(&pool->key_plans, row_length * state->window)) {
+    return false;
+  }
+  if (state->inter) {
+    // All optional resources must be available before changing the
+    // receiver. On failure the ordinary tile path remains usable.
+    if (!pool->workers[1].reader) {
+      pool->workers[1].reader = malloc(sizeof *pool->workers[1].reader);
+    }
+    if (!pool->workers[1].reader ||
+        !reserve_bytes(&pool->workers[0].scratch, state->scratch_length) ||
+        !av1_tile_pool_grow(pool, 2)) return false;
+  }
+  return true;
 }
 
 static void av1_key_row_parse(av1_tile_worker* worker, av1_key_rows* state) {
@@ -89,13 +122,17 @@ static void av1_key_row_parse(av1_tile_worker* worker, av1_key_rows* state) {
       uint8_t* slot = av1_key_row_slot(pool, state, row, column);
       wuffs_base__slice_u8 plan = wuffs_base__make_slice_u8(
           slot + sizeof(size_t), state->plan_length);
-      wuffs_base__status status = wuffs_av1__frame_prefix__parse_frame_key_superblock(
-          worker->reader, pool->input, pool->work, plan);
+      wuffs_base__status status = state->inter
+          ? wuffs_av1__frame_prefix__parse_frame_inter_superblock(
+                worker->reader, pool->input, pool->work, pool->references, pool->cell, pool->motion,
+                wuffs_base__make_slice_u8(worker->scratch.data, state->scratch_length), plan)
+          : wuffs_av1__frame_prefix__parse_frame_key_superblock(
+                worker->reader, pool->input, pool->work, plan);
       size_t used = (size_t)wuffs_av1__frame_prefix__frame_key_superblock_plan_used(worker->reader);
       av1_tile_lock(pool);
       if (status.repr) {
         state->parse_error = status.repr;
-      } else if (!used || used > state->plan_length) {
+      } else if ((!used && !state->inter) || used > state->plan_length) {
         state->parse_error = wuffs_av1__error__bad_av1_bitstream;
       } else {
         memcpy(slot, &used, sizeof used);
@@ -117,7 +154,9 @@ static void av1_key_row_parse(av1_tile_worker* worker, av1_key_rows* state) {
       }
     }
   }
-  wuffs_base__status status = wuffs_av1__frame_prefix__seal_frame_key_rows(worker->reader, pool->input);
+  wuffs_base__status status = state->inter
+      ? wuffs_av1__frame_prefix__seal_frame_inter_rows(worker->reader, pool->input)
+      : wuffs_av1__frame_prefix__seal_frame_key_rows(worker->reader, pool->input);
   if (status.repr) {
     av1_tile_lock(pool);
     state->parse_error = status.repr;
@@ -168,8 +207,11 @@ static void av1_key_row_reconstruct(av1_tile_worker* worker, av1_key_rows* state
 #endif
     av1_tile_unlock(pool);
     wuffs_base__slice_u8 plan = wuffs_base__make_slice_u8(slot + sizeof(size_t), used);
-    wuffs_base__status status = wuffs_av1__frame_prefix__reconstruct_frame_key_superblock(
-        worker->reader, pool->work, plan, column, row);
+    wuffs_base__status status = state->inter
+        ? wuffs_av1__frame_prefix__reconstruct_frame_inter_superblock(
+              worker->reader, pool->work, pool->cell, pool->references, plan, column, row)
+        : wuffs_av1__frame_prefix__reconstruct_frame_key_superblock(
+              worker->reader, pool->work, plan, column, row);
     av1_tile_lock(pool);
 #ifdef WUFFS_AV1_KEY_ROW_TRACE
     state->active_reconstructors--;
@@ -179,6 +221,9 @@ static void av1_key_row_reconstruct(av1_tile_worker* worker, av1_key_rows* state
       av1_tile_notify_one(&pool->owner_ready);
       av1_tile_notify_all(&pool->replay_ready);
     } else {
+#if defined(WUFFS_AV1_PLAYER) && defined(MS_TRACE)
+      state->replay_lanes |= UINT64_C(1) << worker->index;
+#endif
       state->completed++;
       if (++progress->reconstructed == state->columns) {
         // The last column also requires the entire preceding row. Only the
@@ -216,7 +261,9 @@ static const char* av1_key_row_job(av1_tile_worker* worker, uint32_t job) {
 
 static const char* av1_key_rows_decode(av1_tile_pool* pool, av1_key_rows* state,
                                       wuffs_av1__frame_prefix* reader) {
-  wuffs_base__status status = wuffs_av1__frame_prefix__prepare_frame_key_rows(reader, pool->input);
+  wuffs_base__status status = state->inter
+      ? wuffs_av1__frame_prefix__prepare_frame_inter_rows(reader, pool->input)
+      : wuffs_av1__frame_prefix__prepare_frame_key_rows(reader, pool->input);
   if (status.repr) {
     return status.repr;
   }

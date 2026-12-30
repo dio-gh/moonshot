@@ -37,7 +37,7 @@ static void reserve_canvas(UINT* width, UINT* height, UINT old_width, UINT old_h
   }
 }
 
-// A small opaque layer. The panel and the floating card are separate so a
+// A small layer, opaque except for the premultiplied waveform. The panel and the floating card are separate so a
 // pointer move never needs a copy of the picture behind the previous card.
 struct control_layer {
   ComPtr<IDCompositionVisual> visual;
@@ -105,7 +105,7 @@ class flip_presenter {
   bool has_strip() const { return strip_.visual != nullptr; }
   bool can_update() const { return strip_device_ && !composition_lost_; }
   bool paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride,
-                   const control_bitmap* hint = nullptr);
+                   const control_bitmap* hint = nullptr, const control_bitmap* wave = nullptr);
   HRESULT set_moving(bool moving) {
     return swap_chain_->SetMaximumFrameLatency(moving && !composed() ? 2 : 1);
   }
@@ -168,7 +168,7 @@ class flip_presenter {
   ComPtr<IDCompositionDevice> composition_;
   ComPtr<IDCompositionTarget> target_;
   ComPtr<IDCompositionVisual> root_, visual_;
-  control_layer strip_, hint_;
+  control_layer strip_, hint_, wave_;
   ComPtr<ID3D11Device> strip_device_;
   ComPtr<ID3D11DeviceContext> strip_context_;
   LARGE_INTEGER present_return_{};
@@ -225,6 +225,7 @@ bool flip_presenter::detach_window() {
   root_.Reset();
   strip_.reset();
   hint_.reset();
+  wave_.reset();
   strip_context_.Reset();
   strip_device_.Reset();
   visual_.Reset();
@@ -275,7 +276,7 @@ bool flip_presenter::place(RECT box, RECT strip, HWND restore, const BYTE* pixel
   m._31 = static_cast<float>(box.left);
   m._32 = static_cast<float>(box.top);
   if (FAILED(visual_->SetTransform(m))) return false;
-  if (!close_layer(hint_)) return false;
+  if (!close_layer(hint_) || !close_layer(wave_)) return false;
   if (restore && pixels && strip_device_ && !IsRectEmpty(&strip)) {
     // paint_strip commits this transform with the new strip, or detaches
     // a failed strip and commits the picture alone for GDI fallback.
@@ -320,12 +321,14 @@ bool flip_presenter::open_layer(control_layer& layer, UINT width, UINT height) {
   if (FAILED(composition_.As(&composition)) || FAILED(strip_device_.As(&dxgi)) ||
       FAILED(composition->CreateSurfaceFactory(dxgi.Get(), &factory)) ||
       FAILED(factory->CreateVirtualSurface(width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                           DXGI_ALPHA_MODE_IGNORE, &layer.surface)) ||
+                                           &layer == &wave_ ? DXGI_ALPHA_MODE_PREMULTIPLIED :
+                                                              DXGI_ALPHA_MODE_IGNORE, &layer.surface)) ||
       FAILED(composition_->CreateVisual(&strip)) ||
       FAILED(strip->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)) ||
       // With a null reference TRUE inserts *behind* all siblings. Both
       // the floating card and the fullscreen panel overlap the video.
-      FAILED(root_->AddVisual(strip.Get(), TRUE, visual_.Get()))) return false;
+      FAILED(root_->AddVisual(strip.Get(), TRUE,
+                              (&layer == &hint_ && wave_.visual) ? wave_.visual.Get() : visual_.Get()))) return false;
   layer.visual = strip;
   if (!strip_context_) strip_device_->GetImmediateContext(&strip_context_);
   layer.width = width;
@@ -416,12 +419,12 @@ bool flip_presenter::upload_layer(control_layer& layer, RECT area, const BYTE* p
 }
 
 bool flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UINT stride,
-                                 const control_bitmap* hint) {
+                                 const control_bitmap* hint, const control_bitmap* wave) {
   if (!can_update()) return false;
   bool ready = true;
   bool changed = !hint;  // A restore must also commit the video transform.
   if (IsRectEmpty(&strip)) {
-    if (!has_strip() && !hint_.visual) return true;
+    if (!has_strip() && !hint_.visual && !wave_.visual) return true;
     changed = true;
     ready = close_layer(strip_);
   } else if (!has_strip()) {
@@ -437,6 +440,17 @@ bool flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UI
     } else ready = false;
   }
   if (ready && !IsRectEmpty(&strip)) ready = upload_layer(strip_, strip, pixels, stride, changed);
+  // The graph overlaps video. Never copy it into a retained clean
+  // picture or stretch the existing strip to make room. Removal joins
+  // the same commit as the restored tooltip and unchanged controls.
+  if (ready) {
+    if (wave && !IsRectEmpty(&wave->area)) {
+      ready = upload_layer(wave_, wave->area, wave->pixels, wave->width * 4, changed);
+    } else if (wave_.visual) {
+      ready = close_layer(wave_);
+      changed = true;
+    }
+  }
   if (ready) {
     if (hint && !IsRectEmpty(&hint->area)) {
       ready = upload_layer(hint_, hint->area, hint->pixels, hint->width * 4, changed);
@@ -451,7 +465,7 @@ bool flip_presenter::paint_strip(HWND target, RECT strip, const BYTE* pixels, UI
   // Preserve the ID and generation of any successful video flip.
   // Restore GDI controls, or let the next layout or blocked-latency
   // check recover the tree if the visual cannot be detached.
-  if (!close_layer(hint_) || !close_layer(strip_) || FAILED(composition_->Commit()))
+  if (!close_layer(hint_) || !close_layer(wave_) || !close_layer(strip_) || FAILED(composition_->Commit()))
     composition_lost_ = true;
   strip_device_.Reset();
   InvalidateRect(target, nullptr, FALSE);
@@ -1043,7 +1057,7 @@ struct vp9_renderer {
   uint32_t* pq;
   size_t pq_capacity;
   bool hdr_pending, hdr_frame, clean_picture;
-  control_bitmap overlay, hint;
+  control_bitmap overlay, hint, wave;
   HDC panel_dc;
   bool controls_live, controls_baked;
 };
@@ -1205,6 +1219,7 @@ void vp9_renderer_destroy(struct vp9_renderer* renderer) {
   }
   release_control_bitmap(renderer->overlay);
   release_control_bitmap(renderer->hint);
+  release_control_bitmap(renderer->wave);
   free(renderer->pq);
   release_scaler(&renderer->scaler);
   release_flip(renderer);
@@ -1288,7 +1303,7 @@ HDC vp9_renderer_control_canvas(vp9_renderer* r, HDC video, RECT client, RECT pa
       client.left || client.top || client.right != r->width || client.bottom != r->height ||
       fullscreen != !!IsRectEmpty(&r->strip) || (!fullscreen && !EqualRect(&panel, &r->strip)))
     return nullptr;
-  r->overlay.area = r->hint.area = {};
+  r->overlay.area = r->hint.area = r->wave.area = {};
   HDC dc = r->memory;
   if (fullscreen && !IsRectEmpty(&panel)) {
     if (panel.top < 0 || panel.left || panel.right != client.right || panel.bottom != client.bottom)
@@ -1309,14 +1324,50 @@ HDC vp9_renderer_hint_canvas(vp9_renderer* r, HDC panel, RECT hint) {
   return dc;
 }
 
+static bool blend_wave(HDC target, const control_bitmap& source) {
+  const RECT a = source.area;
+  const int width = a.right - a.left, height = a.bottom - a.top;
+  // Both DCs use client coordinates. The source viewport may have a
+  // nonzero origin, including when a reused allocation is wider.
+  return GdiAlphaBlend(target, a.left, a.top, width, height, source.dc, a.left, a.top,
+                       width, height, {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA}) != FALSE;
+}
+
+bool vp9_renderer_wave(vp9_renderer* r, HDC panel, RECT box, const uint32_t* bgra,
+                       unsigned stride_pixels) {
+  if (!panel || !bgra || box.left < 0 || box.top < 0 || IsRectEmpty(&box) ||
+      box.right > 32768 || box.bottom > 32768 || stride_pixels > 32768) return false;
+  const UINT width = box.right - box.left, height = box.bottom - box.top;
+  if (width > stride_pixels || height > 2048) return false;
+  bool detached = r && r->panel_dc == panel && !r->controls_baked &&
+                  vp9_renderer_is_composed(r);
+  if (detached && (box.right > r->width || box.bottom > r->height)) return false;
+  control_bitmap transient{};
+  control_bitmap& image = r ? r->wave : transient;
+  image.area = {};
+  const bool ready = control_canvas(image, panel, box) != nullptr;
+  bool drawn = false;
+  if (ready) {
+    for (UINT y = 0; y < height; ++y)
+      memcpy(image.pixels + static_cast<size_t>(y) * image.width * 4,
+             bgra + static_cast<size_t>(y) * stride_pixels, width * 4);
+    // The existing HDR overlay pass accepts premultiplied GDI pixels.
+    // Flush before reusing or retiring a source DIB read by GDI.
+    drawn = detached || (blend_wave(panel, image) && GdiFlush());
+    if (!detached) image.area = {};
+  }
+  if (!r) release_control_bitmap(transient);
+  return drawn;
+}
+
 static bool submit_controls(vp9_renderer* r, HWND target) {
   if (!IsRectEmpty(&r->overlay.area))
     return r->flip->paint_strip(target, r->overlay.area, r->overlay.pixels, r->overlay.width * 4,
-                                &r->hint);
+                                &r->hint, &r->wave);
   UINT pitch = r->canvas_width * 4;
   const BYTE* panel = IsRectEmpty(&r->strip) ? nullptr :
       r->pixels + static_cast<size_t>(r->strip.top) * pitch;
-  return r->flip->paint_strip(target, r->strip, panel, pitch, &r->hint);
+  return r->flip->paint_strip(target, r->strip, panel, pitch, &r->hint, &r->wave);
 }
 
 bool vp9_renderer_update_controls(vp9_renderer* r, HWND target) {
@@ -1388,7 +1439,7 @@ bool vp9_renderer_statistics(struct vp9_renderer* renderer, vp9_present_statisti
 HDC vp9_renderer_begin(struct vp9_renderer* renderer, HDC window,
                        int width, int height) {
   if (!renderer || !window || width <= 0 || height <= 0) return nullptr;
-  renderer->overlay.area = renderer->hint.area = {};
+  renderer->overlay.area = renderer->hint.area = renderer->wave.area = {};
   renderer->panel_dc = nullptr;
   renderer->controls_baked = false;
   renderer->hdr_pending = renderer->hdr_frame = renderer->clean_picture = false;
@@ -1934,6 +1985,11 @@ enum vp9_render_result vp9_renderer_present(struct vp9_renderer* renderer,
   }
   // A device can disappear between drawing and Present. Restore detached
   // controls to the CPU canvas before the fallback copies that canvas.
+  if (!IsRectEmpty(&renderer->wave.area)) {
+    blend_wave(renderer->memory, renderer->wave);
+    GdiFlush();
+    renderer->wave.area = {};
+  }
   const control_bitmap* layers[] = {&renderer->overlay, &renderer->hint};
   for (const control_bitmap* b : layers) {
     RECT a = b->area;

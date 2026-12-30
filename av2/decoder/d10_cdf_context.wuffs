@@ -1,0 +1,953 @@
+// CDF pools and their management:
+// §8.2.2 (Tile <- frame copy at init_symbol), §8.2.4 (Saved <- Tile copy or
+// avg_cdf averaging at exit_symbol), §7.5 (frame end update CDF process),
+// §6.17.2 semantics of init_non_coeff_cdfs, init_coeff_cdfs, load_cdfs,
+// save_cdfs (§7.23), blend_cdfs, and the §9.3 default tables (d20).
+//
+// ---- Row layout (STATUS rule 7) ----
+// Every CDF is one row "array[9] base.u16": cdf[0 .. N-2] cumulative
+// values, cdf[N-1] the adaptation rate index, cdf[N] the activation
+// counter; entries after cdf[N] are zero. all_tables.h stores each CDF in
+// exactly this order: N-1 values, then the rate index, then a 0 counter,
+// i.e. an innermost dimension of N+1 entries (no 32768 terminator is
+// stored). So a Default_X_Cdf[..][K] table describes N = K-1 symbols.
+//
+// ---- Pool layout ----
+// All CDF arrays named in the semantics of init_non_coeff_cdfs and
+// init_coeff_cdfs live in one flat pool of CDF_ROWS rows. CDF_<NAME> is the
+// base row of Tile<Name>Cdf; multi-dimensional arrays are flattened
+// row-major over all context dimensions (the dimensions are listed next to
+// each const, outermost first). CDF_<NAME>_N is the symbol count N. The
+// coefficient CDFs (init_coeff_cdfs) form one contiguous block
+// [CDF_COEFF_FIRST, CDF_ROWS).
+//
+// ---- Access pattern for TP / TC ----
+// The Tile CDFs are this.cdf.tile. For TileSkipCdf[ ctx ] (ctx refined to
+// base.u32[..= 5] so that the prover can bound the row index):
+//   sym = this.sym.read_symbol!(src: args.src,
+//           cdf: this.cdf.tile[CDF_SKIP + ctx][..] as ptr array[9] base.u16,
+//           n: CDF_SKIP_N)
+// and for TileDrlModeCdf[ a ][ b ] ([3][DRL_MODE_CONTEXTS]):
+//   row = CDF_DRL_MODE + (a * DRL_MODE_CONTEXTS) + b
+//
+//
+// ---- Call sequence (per frame) ----
+//   set_primary_ref_frame_and_ctx: init_non_coeff_cdfs!(...) or
+//     load_from!(ref ctx memory) [+ blend_from!(other ref ctx memory)];
+//   uncompressed header: init_coeff_cdfs!(base_q_idx:) when required;
+//   per tile: begin_tile!() at init_symbol, decode, then
+//     exit_tile!(...) at exit_symbol;
+//   frame_end_update_cdf!() at the end of the last tile group;
+//   reference update (§7.23 save_cdfs(i)): save_to!(dst: ctx memory of i).
+// Per-reference contexts live in caller memory, CDF_CONTEXT_BYTES each.
+//
+// Not allocated: TileUseDeltaWarpCdf is listed in §8.2.2 but has no default
+// table, no init step and no syntax element using it. §8.2.2 also lists
+// TileWedgeAngleDirCdf/TileWedgeAngle0Cdf/TileWedgeAngle1Cdf while the
+// init semantics and §8.3.2 use WedgeQuadCdf/WedgeAngleCdf; the latter are
+// allocated. ShellOffsetClass2Cdf (init semantics, §8.3.2) is allocated
+// although the §8.2.2 list omits it.
+
+// Rows of the pool and bytes of one saved frame context (save_to format:
+// CDF_ROWS rows of 9 little-endian u16 entries).
+pri const CDF_ROWS : base.u32 = 2130
+pri const CDF_ROW_BYTES : base.u32 = 18
+pri const CDF_CONTEXT_BYTES : base.u32 = 38340
+// The init_coeff_cdfs block.
+pri const CDF_COEFF_FIRST : base.u32 = 1274
+pri const CDF_COEFF_ROWS : base.u32 = 856
+
+// ---- init_non_coeff_cdfs block (§6.17.2 order) ----
+
+// TileWarpMvCdf (Default_Warp_Mv_Cdf).
+pri const CDF_WARP_MV : base.u32 = 0
+pri const CDF_WARP_MV_N : base.u32 = 2
+// TileTipPredModeCdf (Default_Tip_Pred_Mode_Cdf).
+pri const CDF_TIP_PRED_MODE : base.u32 = 1
+pri const CDF_TIP_PRED_MODE_N : base.u32 = 2
+// TileWarpIdxCdf[3] (Default_Warp_Idx_Cdf), index [idx].
+pri const CDF_WARP_IDX : base.u32 = 2
+pri const CDF_WARP_IDX_N : base.u32 = 2
+// TileWarpWithMvdCdf (Default_Warp_With_Mvd_Cdf).
+pri const CDF_WARP_WITH_MVD : base.u32 = 5
+pri const CDF_WARP_WITH_MVD_N : base.u32 = 2
+// TileIsWarpCdf[WARPMV_MODE_CONTEXT=5] (Default_Is_Warp_Cdf), [WarpMvCount].
+pri const CDF_IS_WARP : base.u32 = 6
+pri const CDF_IS_WARP_N : base.u32 = 2
+// TileUseGdfCdf (Default_Use_Gdf_Cdf).
+pri const CDF_USE_GDF : base.u32 = 11
+pri const CDF_USE_GDF_N : base.u32 = 2
+// TileBruModeCdf (Default_Bru_Mode_Cdf).
+pri const CDF_BRU_MODE : base.u32 = 12
+pri const CDF_BRU_MODE_N : base.u32 = 3
+// TileCdefIndex0Cdf[CDEF_STRENGTH_INDEX0_CTX=4] (Default_Cdef_Index0_Cdf).
+pri const CDF_CDEF_INDEX_0 : base.u32 = 13
+pri const CDF_CDEF_INDEX_0_N : base.u32 = 2
+// TileCdefIndexMinus1With{3..8}Cdf (Default_Cdef_Index_Minus1_With{3..8}_Cdf).
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_3 : base.u32 = 17
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_3_N : base.u32 = 2
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_4 : base.u32 = 18
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_4_N : base.u32 = 3
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_5 : base.u32 = 19
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_5_N : base.u32 = 4
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_6 : base.u32 = 20
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_6_N : base.u32 = 5
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_7 : base.u32 = 21
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_7_N : base.u32 = 6
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_8 : base.u32 = 22
+pri const CDF_CDEF_INDEX_MINUS_1_WITH_8_N : base.u32 = 7
+// TileWarpDeltaPrecisionCdf[BLOCK_SIZES=29] (Default_Warp_Precision_Cdf), [MiSize].
+pri const CDF_WARP_DELTA_PRECISION : base.u32 = 23
+pri const CDF_WARP_DELTA_PRECISION_N : base.u32 = 2
+// TileWarpDeltaParamLowCdf[2] (Default_Warp_Delta_Param_Low_Cdf), [idx==3||idx==4].
+pri const CDF_WARP_DELTA_PARAM_LOW : base.u32 = 52
+pri const CDF_WARP_DELTA_PARAM_LOW_N : base.u32 = 8
+// TileWarpDeltaParamHighCdf[2] (Default_Warp_Delta_Param_High_Cdf).
+pri const CDF_WARP_DELTA_PARAM_HIGH : base.u32 = 54
+pri const CDF_WARP_DELTA_PARAM_HIGH_N : base.u32 = 8
+// TileWarpDeltaParamSignCdf (Default_Warp_Delta_Param_Sign_Cdf).
+pri const CDF_WARP_DELTA_PARAM_SIGN : base.u32 = 56
+pri const CDF_WARP_DELTA_PARAM_SIGN_N : base.u32 = 2
+// TileYModeSetCdf (Default_Y_Mode_Set_Cdf).
+pri const CDF_Y_MODE_SET : base.u32 = 57
+pri const CDF_Y_MODE_SET_N : base.u32 = 4
+// TileYModeIndexCdf[Y_MODE_CONTEXTS=3] (Default_Y_Mode_Index_Cdf).
+pri const CDF_Y_MODE_INDEX : base.u32 = 58
+pri const CDF_Y_MODE_INDEX_N : base.u32 = 8
+// TileYModeOffsetCdf[Y_MODE_CONTEXTS=3] (Default_Y_Mode_Offset_Cdf).
+pri const CDF_Y_MODE_OFFSET : base.u32 = 61
+pri const CDF_Y_MODE_OFFSET_N : base.u32 = 6
+// TileCwpIdxCdf[MAX_CWP_NUM-1=4] (Default_Cwp_Idx_Cdf), [idx].
+pri const CDF_CWP_IDX : base.u32 = 64
+pri const CDF_CWP_IDX_N : base.u32 = 2
+// TileFscModeCdf[FSC_MODE_CONTEXTS=4][FSC_BSIZE_CONTEXTS=6] (Default_Fsc_Mode_Cdf),
+// [ctx][Fsc_Bsize_Groups[MiSize]]. Note Fsc_Bsize_Groups has values up to 6
+// but the table has 6 columns: the caller must keep the group index < 6.
+pri const CDF_FSC_MODE : base.u32 = 68
+pri const CDF_FSC_MODE_N : base.u32 = 2
+// TileMrlIndexCdf[MRL_INDEX_CONTEXTS=3] (Default_Mrl_Index_Cdf).
+pri const CDF_MRL_INDEX : base.u32 = 92
+pri const CDF_MRL_INDEX_N : base.u32 = 4
+// TileMrlSecIndexCdf[MRL_INDEX_CONTEXTS=3] (Default_Mrl_Sec_Index_Cdf).
+pri const CDF_MRL_SEC_INDEX : base.u32 = 95
+pri const CDF_MRL_SEC_INDEX_N : base.u32 = 2
+// TileUseDpcmYCdf, TileDpcmModeYCdf, TileUseDpcmUvCdf, TileDpcmModeUvCdf
+// (Default_Use_Dpcm_Y_Cdf, Default_Dpcm_Mode_Y_Cdf, Default_Use_Dpcm_UV_Cdf,
+// Default_Dpcm_Mode_UV_Cdf).
+pri const CDF_USE_DPCM_Y : base.u32 = 98
+pri const CDF_USE_DPCM_Y_N : base.u32 = 2
+pri const CDF_DPCM_MODE_Y : base.u32 = 99
+pri const CDF_DPCM_MODE_Y_N : base.u32 = 2
+pri const CDF_USE_DPCM_UV : base.u32 = 100
+pri const CDF_USE_DPCM_UV_N : base.u32 = 2
+pri const CDF_DPCM_MODE_UV : base.u32 = 101
+pri const CDF_DPCM_MODE_UV_N : base.u32 = 2
+// TileUVModeCflNotAllowedCdf[UV_MODE_CONTEXTS=2] (Default_Uv_Mode_Cfl_Not_Allowed_Cdf).
+pri const CDF_UV_MODE_CFL_NOT_ALLOWED : base.u32 = 102
+pri const CDF_UV_MODE_CFL_NOT_ALLOWED_N : base.u32 = 8
+// TileIsCflCdf[CFL_CONTEXTS=3] (Default_Is_Cfl_Cdf).
+pri const CDF_IS_CFL : base.u32 = 104
+pri const CDF_IS_CFL_N : base.u32 = 2
+// TileIntrabcCdf[INTRABC_CONTEXTS=3] (Default_Intrabc_Cdf).
+pri const CDF_INTRABC : base.u32 = 107
+pri const CDF_INTRABC_N : base.u32 = 2
+// TileIntrabcPrecisionCdf (Default_Intrabc_Precision_Cdf).
+pri const CDF_INTRABC_PRECISION : base.u32 = 110
+pri const CDF_INTRABC_PRECISION_N : base.u32 = 2
+// TileIntrabcModeCdf (Default_Intrabc_Mode_Cdf).
+pri const CDF_INTRABC_MODE : base.u32 = 111
+pri const CDF_INTRABC_MODE_N : base.u32 = 2
+// TileMorphPredCdf[3] (Default_Morph_Pred_Cdf).
+pri const CDF_MORPH_PRED : base.u32 = 112
+pri const CDF_MORPH_PRED_N : base.u32 = 2
+// TileRegionTypeCdf[INTER_SDP_BSIZE_GROUP=4] (Default_Region_Type_Cdf).
+pri const CDF_REGION_TYPE : base.u32 = 115
+pri const CDF_REGION_TYPE_N : base.u32 = 2
+// TileDipModeCdf (Default_Dip_Mode_Cdf).
+pri const CDF_DIP_MODE : base.u32 = 119
+pri const CDF_DIP_MODE_N : base.u32 = 6
+// TileUseDipCdf[DIP_CTXS=3] (Default_Use_Dip_Cdf).
+pri const CDF_USE_DIP : base.u32 = 120
+pri const CDF_USE_DIP_N : base.u32 = 2
+// TileDoSquareSplitCdf[PARTITION_STRUCTURE_NUM=2][SQUARE_SPLIT_CONTEXTS=8]
+// (Default_Do_Square_Split_Cdf), [PlaneStart][ctx].
+pri const CDF_DO_SQUARE_SPLIT : base.u32 = 123
+pri const CDF_DO_SQUARE_SPLIT_N : base.u32 = 2
+// TileDoSplitCdf[2][PARTITION_CONTEXTS=64] (Default_Do_Split_Cdf), [PlaneStart][ctx].
+pri const CDF_DO_SPLIT : base.u32 = 139
+pri const CDF_DO_SPLIT_N : base.u32 = 2
+// TileRectTypeCdf[2][64] (Default_Rect_Type_Cdf), [PlaneStart][ctx].
+pri const CDF_RECT_TYPE : base.u32 = 267
+pri const CDF_RECT_TYPE_N : base.u32 = 2
+// TileDoExtPartitionCdf[2][64] (Default_Do_Ext_Partition_Cdf).
+pri const CDF_DO_EXT_PARTITION : base.u32 = 395
+pri const CDF_DO_EXT_PARTITION_N : base.u32 = 2
+// TileDoUneven4wayPartitionCdf[2][64] (Default_Do_Uneven_4way_Partition_Cdf).
+pri const CDF_DO_UNEVEN_4WAY_PARTITION : base.u32 = 523
+pri const CDF_DO_UNEVEN_4WAY_PARTITION_N : base.u32 = 2
+// TileSegIdExtFlagCdf[SEGMENT_ID_CONTEXTS=3] (Default_Seg_Id_Ext_Flag_Cdf).
+pri const CDF_SEG_ID_EXT_FLAG : base.u32 = 651
+pri const CDF_SEG_ID_EXT_FLAG_N : base.u32 = 2
+// TileSegmentIdCdf[3] (Default_Segment_Id_Cdf).
+pri const CDF_SEGMENT_ID : base.u32 = 654
+pri const CDF_SEGMENT_ID_N : base.u32 = 8
+// TileSegmentIdExtCdf[3] (Default_Segment_Id_Ext_Cdf).
+pri const CDF_SEGMENT_ID_EXT : base.u32 = 657
+pri const CDF_SEGMENT_ID_EXT_N : base.u32 = 8
+// TileSegmentIdPredictedCdf[SEGMENT_ID_PREDICTED_CONTEXTS=3]
+// (Default_Segment_Id_Predicted_Cdf).
+pri const CDF_SEGMENT_ID_PREDICTED : base.u32 = 660
+pri const CDF_SEGMENT_ID_PREDICTED_N : base.u32 = 2
+// TileTxPartitionTypeCdf[FSC_MODES=2][2][TX_PARTITION_TYPE_NUM_VERT_AND_HORZ=14]
+// (Default_Tx_Partition_Type_Cdf, or Default_Tx_Partition_Type_Reduced_Cdf
+// when reduced_tx_part_set), [fsc_mode][is_inter][group].
+pri const CDF_TX_PARTITION_TYPE : base.u32 = 663
+pri const CDF_TX_PARTITION_TYPE_N : base.u32 = 7
+// TileTx2or3PartitionTypeCdf[2][2][TX_PARTITION_TYPE_NUM_VERT_OR_HORZ-1=2]
+// (Default_Tx_2or3_Partition_Type_Cdf), [fsc_mode][is_inter][group-1].
+pri const CDF_TX_2OR3_PARTITION_TYPE : base.u32 = 719
+pri const CDF_TX_2OR3_PARTITION_TYPE_N : base.u32 = 2
+// TileTxDoPartitionCdf[FSC_MODES=2][2][TXFM_SPLIT_GROUP=9] (Default_Tx_Do_Partition_Cdf).
+pri const CDF_TX_DO_PARTITION : base.u32 = 727
+pri const CDF_TX_DO_PARTITION_N : base.u32 = 2
+// TileLosslessTxSizeCdf[BLOCK_SIZE_GROUPS=4][2] (Default_Lossless_Tx_Size_Cdf),
+// [Size_Group[MiSize]][is_inter].
+pri const CDF_LOSSLESS_TX_SIZE : base.u32 = 763
+pri const CDF_LOSSLESS_TX_SIZE_N : base.u32 = 2
+// TileLosslessInterTxTypeCdf (Default_Lossless_Inter_Tx_Type_Cdf).
+pri const CDF_LOSSLESS_INTER_TX_TYPE : base.u32 = 771
+pri const CDF_LOSSLESS_INTER_TX_TYPE_N : base.u32 = 2
+// TileSecTxTypeCdf[2][TX_SIZES=5] (Default_Sec_Tx_Type_Cdf), [is_inter][Tx_Size_Sqr].
+pri const CDF_SEC_TX_TYPE : base.u32 = 772
+pri const CDF_SEC_TX_TYPE_N : base.u32 = 4
+// TileCctxTypeCdf (Default_Cctx_Type_Cdf; initialized by init_non_coeff_cdfs).
+pri const CDF_CCTX_TYPE : base.u32 = 782
+pri const CDF_CCTX_TYPE_N : base.u32 = 7
+// TileMostProbableStxSetCdf (Default_Most_Probable_Stx_Set_Cdf).
+pri const CDF_MOST_PROBABLE_STX_SET : base.u32 = 783
+pri const CDF_MOST_PROBABLE_STX_SET_N : base.u32 = 7
+// TileMostProbableStxSetAdstCdf (Default_Most_Probable_Stx_Set_Adst_Cdf).
+pri const CDF_MOST_PROBABLE_STX_SET_ADST : base.u32 = 784
+pri const CDF_MOST_PROBABLE_STX_SET_ADST_N : base.u32 = 4
+// TileInterpFilterCdf[INTERP_FILTER_CONTEXTS=16] (Default_Interp_Filter_Cdf).
+pri const CDF_INTERP_FILTER : base.u32 = 785
+pri const CDF_INTERP_FILTER_N : base.u32 = 3
+// TileUseLocalWarpCdf[WARP_CAUSAL_MODE_CTX=4] (Default_Use_Local_Warp_Cdf).
+pri const CDF_USE_LOCAL_WARP : base.u32 = 801
+pri const CDF_USE_LOCAL_WARP_N : base.u32 = 2
+// TileUseExtendWarpCdf[3] (Default_Use_Extend_Warp_Cdf).
+pri const CDF_USE_EXTEND_WARP : base.u32 = 805
+pri const CDF_USE_EXTEND_WARP_N : base.u32 = 2
+// TileSingleModeCdf[SINGLE_MODE_CONTEXTS=5] (Default_Single_Mode_Cdf), [NewMvContext].
+pri const CDF_SINGLE_MODE : base.u32 = 808
+pri const CDF_SINGLE_MODE_N : base.u32 = 3
+// TileUseBawpCdf, TileUseBawpChromaCdf (Default_Use_Bawp_Cdf, Default_Use_Bawp_Chroma_Cdf).
+pri const CDF_USE_BAWP : base.u32 = 813
+pri const CDF_USE_BAWP_N : base.u32 = 2
+pri const CDF_USE_BAWP_CHROMA : base.u32 = 814
+pri const CDF_USE_BAWP_CHROMA_N : base.u32 = 2
+// TileExplicitBawpCdf[BAWP_SCALES_CTX_COUNT=3] (Default_Explicit_Bawp_Cdf).
+pri const CDF_EXPLICIT_BAWP : base.u32 = 815
+pri const CDF_EXPLICIT_BAWP_N : base.u32 = 2
+// TileExplicitBawpScaleCdf (Default_Explicit_Bawp_Scale_Cdf).
+pri const CDF_EXPLICIT_BAWP_SCALE : base.u32 = 818
+pri const CDF_EXPLICIT_BAWP_SCALE_N : base.u32 = 2
+// TileIsJointCdf[2] (Default_Is_Joint_Cdf).
+pri const CDF_IS_JOINT : base.u32 = 819
+pri const CDF_IS_JOINT_N : base.u32 = 2
+// TileCompoundModeNonJointCdf[COMPOUND_MODE_CONTEXTS=5] (Default_Compound_Mode_Non_Joint_Cdf).
+pri const CDF_COMPOUND_MODE_NON_JOINT : base.u32 = 821
+pri const CDF_COMPOUND_MODE_NON_JOINT_N : base.u32 = 5
+// TileCompoundModeSameRefsCdf[5] (Default_Compound_Mode_Same_Refs_Cdf).
+pri const CDF_COMPOUND_MODE_SAME_REFS : base.u32 = 826
+pri const CDF_COMPOUND_MODE_SAME_REFS_N : base.u32 = 4
+// TileUseOptflowCdf[2] (Default_Use_Optflow_Cdf), [YMode != NEAR_NEARMV].
+pri const CDF_USE_OPTFLOW : base.u32 = 831
+pri const CDF_USE_OPTFLOW_N : base.u32 = 2
+// TileTipModeCdf[TIP_CONTEXTS=3] (Default_Tip_Mode_Cdf).
+pri const CDF_TIP_MODE : base.u32 = 833
+pri const CDF_TIP_MODE_N : base.u32 = 2
+// TileUseRefinemvCdf[REFINEMV_CONTEXTS=24] (Default_Use_Refinemv_Cdf).
+pri const CDF_USE_REFINEMV : base.u32 = 836
+pri const CDF_USE_REFINEMV_N : base.u32 = 2
+// TileDrlModeCdf[3][DRL_MODE_CONTEXTS=5] (Default_Drl_Mode_Cdf),
+// [Min(idx, 2)][NewMvContext].
+pri const CDF_DRL_MODE : base.u32 = 860
+pri const CDF_DRL_MODE_N : base.u32 = 2
+// TileSkipDrlModeCdf[3], TileTipDrlModeCdf[3] (Default_Skip_Drl_Mode_Cdf,
+// Default_Tip_Drl_Mode_Cdf), [Min(idx, 2)].
+pri const CDF_SKIP_DRL_MODE : base.u32 = 875
+pri const CDF_SKIP_DRL_MODE_N : base.u32 = 2
+pri const CDF_TIP_DRL_MODE : base.u32 = 878
+pri const CDF_TIP_DRL_MODE_N : base.u32 = 2
+// TileIsInterCdf[IS_INTER_CONTEXTS=4] (Default_Is_Inter_Cdf).
+pri const CDF_IS_INTER : base.u32 = 881
+pri const CDF_IS_INTER_N : base.u32 = 2
+// TileCompModeCdf[COMP_INTER_CONTEXTS=5] (Default_Comp_Mode_Cdf).
+pri const CDF_COMP_MODE : base.u32 = 885
+pri const CDF_COMP_MODE_N : base.u32 = 2
+// TileSkipModeCdf[SKIP_MODE_CONTEXTS=3] (Default_Skip_Mode_Cdf).
+pri const CDF_SKIP_MODE : base.u32 = 890
+pri const CDF_SKIP_MODE_N : base.u32 = 2
+// TileSkipCdf[SKIP_CONTEXTS=6] (Default_Skip_Cdf).
+pri const CDF_SKIP : base.u32 = 893
+pri const CDF_SKIP_N : base.u32 = 2
+// TileCompRef0Cdf[REF_CONTEXTS=3][REFS_PER_FRAME-1=6] (Default_Comp_Ref0_Cdf), [ctx][ref].
+pri const CDF_COMP_REF_0 : base.u32 = 899
+pri const CDF_COMP_REF_0_N : base.u32 = 2
+// TileCompRef1Cdf[3][2][6] (Default_Comp_Ref1_Cdf), [ctx][bitType][ref].
+pri const CDF_COMP_REF_1 : base.u32 = 917
+pri const CDF_COMP_REF_1_N : base.u32 = 2
+// TileSingleRefCdf[3][6] (Default_Single_Ref_Cdf), [ctx][ref].
+pri const CDF_SINGLE_REF : base.u32 = 953
+pri const CDF_SINGLE_REF_N : base.u32 = 2
+// TileUseMostProbablePrecisionCdf[3] (Default_Use_Most_Probable_Precision_Cdf).
+pri const CDF_USE_MOST_PROBABLE_PRECISION : base.u32 = 971
+pri const CDF_USE_MOST_PROBABLE_PRECISION_N : base.u32 = 2
+// TilePbMvPrecisionCdf[2][3] (Default_Pb_Mv_Precision_Cdf),
+// [ctx][FrameMvPrecision - MV_PRECISION_HALF_PEL].
+pri const CDF_PB_MV_PRECISION : base.u32 = 974
+pri const CDF_PB_MV_PRECISION_N : base.u32 = 3
+// TileMvJointAdaptiveCdf (Default_Mv_Joint_Adaptive_Cdf).
+pri const CDF_MV_JOINT_ADAPTIVE : base.u32 = 980
+pri const CDF_MV_JOINT_ADAPTIVE_N : base.u32 = 4
+// TileAmvdIndicesCdf[2] (Default_Amvd_Indices_Cdf), [comp].
+pri const CDF_AMVD_INDICES : base.u32 = 981
+pri const CDF_AMVD_INDICES_N : base.u32 = 8
+// The MV class CDFs below are [MV_CONTEXTS=2][...]: each MvCtx gets its own
+// copy of the default (init_non_coeff_cdfs: "for i = 0..MV_CONTEXTS-1").
+// TileJointShellSetCdf[2] (Default_Joint_Shell_Set_Cdf), [MvCtx].
+pri const CDF_JOINT_SHELL_SET : base.u32 = 983
+pri const CDF_JOINT_SHELL_SET_N : base.u32 = 2
+// TileJointShell<P>Class<Q>Cdf[2] (Default_Joint_Shell<P>_Class<Q>_Cdf), [MvCtx].
+pri const CDF_JOINT_SHELL_0_CLASS_0 : base.u32 = 985
+pri const CDF_JOINT_SHELL_0_CLASS_0_N : base.u32 = 5
+pri const CDF_JOINT_SHELL_1_CLASS_0 : base.u32 = 987
+pri const CDF_JOINT_SHELL_1_CLASS_0_N : base.u32 = 6
+pri const CDF_JOINT_SHELL_3_CLASS_0 : base.u32 = 989
+pri const CDF_JOINT_SHELL_3_CLASS_0_N : base.u32 = 7
+pri const CDF_JOINT_SHELL_4_CLASS_0 : base.u32 = 991
+pri const CDF_JOINT_SHELL_4_CLASS_0_N : base.u32 = 7
+pri const CDF_JOINT_SHELL_5_CLASS_0 : base.u32 = 993
+pri const CDF_JOINT_SHELL_5_CLASS_0_N : base.u32 = 8
+pri const CDF_JOINT_SHELL_6_CLASS_0 : base.u32 = 995
+pri const CDF_JOINT_SHELL_6_CLASS_0_N : base.u32 = 8
+pri const CDF_JOINT_SHELL_0_CLASS_1 : base.u32 = 997
+pri const CDF_JOINT_SHELL_0_CLASS_1_N : base.u32 = 6
+pri const CDF_JOINT_SHELL_1_CLASS_1 : base.u32 = 999
+pri const CDF_JOINT_SHELL_1_CLASS_1_N : base.u32 = 6
+pri const CDF_JOINT_SHELL_3_CLASS_1 : base.u32 = 1001
+pri const CDF_JOINT_SHELL_3_CLASS_1_N : base.u32 = 7
+pri const CDF_JOINT_SHELL_4_CLASS_1 : base.u32 = 1003
+pri const CDF_JOINT_SHELL_4_CLASS_1_N : base.u32 = 8
+pri const CDF_JOINT_SHELL_5_CLASS_1 : base.u32 = 1005
+pri const CDF_JOINT_SHELL_5_CLASS_1_N : base.u32 = 8
+pri const CDF_JOINT_SHELL_6_CLASS_1 : base.u32 = 1007
+pri const CDF_JOINT_SHELL_6_CLASS_1_N : base.u32 = 8
+// TileJointShellLastTwoClassesCdf[2] (Default_Joint_Shell_Last_Two_Classes_Cdf).
+pri const CDF_JOINT_SHELL_LAST_TWO_CLASSES : base.u32 = 1009
+pri const CDF_JOINT_SHELL_LAST_TWO_CLASSES_N : base.u32 = 2
+// TileShellOffsetLowClassCdf[2][2] (Default_Shell_Offset_Low_Class_Cdf), [MvCtx][shellClass].
+pri const CDF_SHELL_OFFSET_LOW_CLASS : base.u32 = 1011
+pri const CDF_SHELL_OFFSET_LOW_CLASS_N : base.u32 = 2
+// TileShellOffsetClass2Cdf[2] (Default_Shell_Offset_Class2_Cdf), [MvCtx].
+pri const CDF_SHELL_OFFSET_CLASS_2 : base.u32 = 1015
+pri const CDF_SHELL_OFFSET_CLASS_2_N : base.u32 = 2
+// TileShellOffsetOtherClassCdf[2][16] (Default_Shell_Offset_Other_Class_Cdf), [MvCtx][i].
+pri const CDF_SHELL_OFFSET_OTHER_CLASS : base.u32 = 1017
+pri const CDF_SHELL_OFFSET_OTHER_CLASS_N : base.u32 = 2
+// TileColMvGreaterCdf[2][NUM_CTX_COL_MV_GTX=2] (Default_Col_Mv_Greater_Cdf), [MvCtx][i].
+pri const CDF_COL_MV_GREATER : base.u32 = 1049
+pri const CDF_COL_MV_GREATER_N : base.u32 = 2
+// TileColMvIndexCdf[2][NUM_CTX_COL_MV_INDEX=4] (Default_Col_Mv_Index_Cdf).
+pri const CDF_COL_MV_INDEX : base.u32 = 1053
+pri const CDF_COL_MV_INDEX_N : base.u32 = 2
+// TileJmvdScaleModeCdf (Default_Jmvd_Scale_Mode_Cdf).
+pri const CDF_JMVD_SCALE_MODE : base.u32 = 1061
+pri const CDF_JMVD_SCALE_MODE_N : base.u32 = 5
+// TileJmvdAdaptiveScaleModeCdf (Default_Jmvd_Adaptive_Scale_Mode_Cdf).
+pri const CDF_JMVD_ADAPTIVE_SCALE_MODE : base.u32 = 1062
+pri const CDF_JMVD_ADAPTIVE_SCALE_MODE_N : base.u32 = 3
+// TilePaletteYModeCdf (Default_Palette_Y_Mode_Cdf).
+pri const CDF_PALETTE_Y_MODE : base.u32 = 1063
+pri const CDF_PALETTE_Y_MODE_N : base.u32 = 2
+// TileIdentityRowYCdf[PALETTE_ROW_FLAG_CONTEXTS=4] (Default_Identity_Row_Y_Cdf).
+pri const CDF_IDENTITY_ROW_Y : base.u32 = 1064
+pri const CDF_IDENTITY_ROW_Y_N : base.u32 = 3
+// TilePaletteYSizeCdf (Default_Palette_Y_Size_Cdf).
+pri const CDF_PALETTE_Y_SIZE : base.u32 = 1068
+pri const CDF_PALETTE_Y_SIZE_N : base.u32 = 7
+// TilePaletteSize<S>YColorCdf[PALETTE_COLOR_CONTEXTS=5] (Default_Palette_Size_<S>_Y_Color_Cdf).
+pri const CDF_PALETTE_SIZE_2_Y_COLOR : base.u32 = 1069
+pri const CDF_PALETTE_SIZE_2_Y_COLOR_N : base.u32 = 2
+pri const CDF_PALETTE_SIZE_3_Y_COLOR : base.u32 = 1074
+pri const CDF_PALETTE_SIZE_3_Y_COLOR_N : base.u32 = 3
+pri const CDF_PALETTE_SIZE_4_Y_COLOR : base.u32 = 1079
+pri const CDF_PALETTE_SIZE_4_Y_COLOR_N : base.u32 = 4
+pri const CDF_PALETTE_SIZE_5_Y_COLOR : base.u32 = 1084
+pri const CDF_PALETTE_SIZE_5_Y_COLOR_N : base.u32 = 5
+pri const CDF_PALETTE_SIZE_6_Y_COLOR : base.u32 = 1089
+pri const CDF_PALETTE_SIZE_6_Y_COLOR_N : base.u32 = 6
+pri const CDF_PALETTE_SIZE_7_Y_COLOR : base.u32 = 1094
+pri const CDF_PALETTE_SIZE_7_Y_COLOR_N : base.u32 = 7
+pri const CDF_PALETTE_SIZE_8_Y_COLOR : base.u32 = 1099
+pri const CDF_PALETTE_SIZE_8_Y_COLOR_N : base.u32 = 8
+// TileDeltaQCdf (Default_Delta_Q_Cdf, DELTA_Q_SMALL + 1 symbols).
+pri const CDF_DELTA_Q : base.u32 = 1104
+pri const CDF_DELTA_Q_N : base.u32 = 8
+// TileIntraTxTypeLongCdf[EXT_TX_SIZES=4] (Default_Intra_Tx_Type_Long_Cdf).
+pri const CDF_INTRA_TX_TYPE_LONG : base.u32 = 1105
+pri const CDF_INTRA_TX_TYPE_LONG_N : base.u32 = 4
+// TileInterTxTypeLongCdf[3][EXT_TX_SIZES=4] (Default_Inter_Tx_Type_Long_Cdf), [ctx][sqrSz].
+pri const CDF_INTER_TX_TYPE_LONG : base.u32 = 1109
+pri const CDF_INTER_TX_TYPE_LONG_N : base.u32 = 4
+// TileIsLongSideDctCdf[2] (Default_Is_Long_Side_Dct_Cdf), [is_inter].
+pri const CDF_IS_LONG_SIDE_DCT : base.u32 = 1121
+pri const CDF_IS_LONG_SIDE_DCT_N : base.u32 = 2
+// TileIntraTxTypeSet1Cdf[3] (Default_Intra_Tx_Type_Set1_Cdf).
+pri const CDF_INTRA_TX_TYPE_SET_1 : base.u32 = 1123
+pri const CDF_INTRA_TX_TYPE_SET_1_N : base.u32 = 7
+// TileIntraTxTypeSet2Cdf[3] (Default_Intra_Tx_Type_Set2_Cdf).
+pri const CDF_INTRA_TX_TYPE_SET_2 : base.u32 = 1126
+pri const CDF_INTRA_TX_TYPE_SET_2_N : base.u32 = 2
+// TileInterTxTypeSet1Cdf[3][2] (Default_Inter_Tx_Type_Set1_Cdf), [ctx][sqrSz].
+pri const CDF_INTER_TX_TYPE_SET_1 : base.u32 = 1129
+pri const CDF_INTER_TX_TYPE_SET_1_N : base.u32 = 2
+// TileInterTxTypeSet2Cdf[3] (Default_Inter_Tx_Type_Set2_Cdf), [ctx].
+pri const CDF_INTER_TX_TYPE_SET_2 : base.u32 = 1135
+pri const CDF_INTER_TX_TYPE_SET_2_N : base.u32 = 2
+// TileInterTxTypeSet3Cdf[3][4] (Default_Inter_Tx_Type_Set3_Cdf), [ctx][sqrSz].
+pri const CDF_INTER_TX_TYPE_SET_3 : base.u32 = 1138
+pri const CDF_INTER_TX_TYPE_SET_3_N : base.u32 = 2
+// TileInterTxTypeSet4Cdf[3][4] (Default_Inter_Tx_Type_Set4_Cdf), [ctx][sqrSz].
+pri const CDF_INTER_TX_TYPE_SET_4 : base.u32 = 1150
+pri const CDF_INTER_TX_TYPE_SET_4_N : base.u32 = 4
+// TileInterTxTypeIndexSet1Cdf[3], TileInterTxTypeIndexSet2Cdf[3]
+// (Default_Inter_Tx_Type_Index_Set{1,2}_Cdf), [ctx].
+pri const CDF_INTER_TX_TYPE_INDEX_SET_1 : base.u32 = 1162
+pri const CDF_INTER_TX_TYPE_INDEX_SET_1_N : base.u32 = 8
+pri const CDF_INTER_TX_TYPE_INDEX_SET_2 : base.u32 = 1165
+pri const CDF_INTER_TX_TYPE_INDEX_SET_2_N : base.u32 = 8
+// TileInterTxTypeOffsetSet1Cdf[3] (8 symbols), TileInterTxTypeOffsetSet2Cdf[3]
+// (4 symbols) (Default_Inter_Tx_Type_Offset_Set{1,2}_Cdf), [ctx].
+pri const CDF_INTER_TX_TYPE_OFFSET_SET_1 : base.u32 = 1168
+pri const CDF_INTER_TX_TYPE_OFFSET_SET_1_N : base.u32 = 8
+pri const CDF_INTER_TX_TYPE_OFFSET_SET_2 : base.u32 = 1171
+pri const CDF_INTER_TX_TYPE_OFFSET_SET_2_N : base.u32 = 4
+// TileInterIntraCdf[BLOCK_SIZE_GROUPS=4] (Default_Inter_Intra_Cdf).
+pri const CDF_INTER_INTRA : base.u32 = 1174
+pri const CDF_INTER_INTRA_N : base.u32 = 2
+// TileWarpInterIntraCdf[4] (Default_Warp_Inter_Intra_Cdf).
+pri const CDF_WARP_INTER_INTRA : base.u32 = 1178
+pri const CDF_WARP_INTER_INTRA_N : base.u32 = 2
+// TileCflSignCdf (Default_Cfl_Sign_Cdf).
+pri const CDF_CFL_SIGN : base.u32 = 1182
+pri const CDF_CFL_SIGN_N : base.u32 = 8
+// TileWedgeInterIntraCdf (Default_Wedge_Inter_Intra_Cdf).
+pri const CDF_WEDGE_INTER_INTRA : base.u32 = 1183
+pri const CDF_WEDGE_INTER_INTRA_N : base.u32 = 2
+// TileCompGroupIdxCdf[COMP_GROUP_IDX_CONTEXTS=12] (Default_Comp_Group_Idx_Cdf).
+pri const CDF_COMP_GROUP_IDX : base.u32 = 1184
+pri const CDF_COMP_GROUP_IDX_N : base.u32 = 2
+// TileCompoundTypeCdf (Default_Compound_Type_Cdf).
+pri const CDF_COMPOUND_TYPE : base.u32 = 1196
+pri const CDF_COMPOUND_TYPE_N : base.u32 = 2
+// TileInterIntraModeCdf[BLOCK_SIZE_GROUPS=4] (Default_Inter_Intra_Mode_Cdf).
+pri const CDF_INTER_INTRA_MODE : base.u32 = 1197
+pri const CDF_INTER_INTRA_MODE_N : base.u32 = 4
+// TileWedgeQuadCdf (Default_Wedge_Quad_Cdf).
+pri const CDF_WEDGE_QUAD : base.u32 = 1201
+pri const CDF_WEDGE_QUAD_N : base.u32 = 4
+// TileWedgeAngleCdf[4] (Default_Wedge_Angle_Cdf), [wedge_quad].
+pri const CDF_WEDGE_ANGLE : base.u32 = 1202
+pri const CDF_WEDGE_ANGLE_N : base.u32 = 5
+// TileWedgeDist1Cdf (Default_Wedge_Dist1_Cdf), TileWedgeDist2Cdf (Default_Wedge_Dist2_Cdf).
+pri const CDF_WEDGE_DIST_1 : base.u32 = 1206
+pri const CDF_WEDGE_DIST_1_N : base.u32 = 4
+pri const CDF_WEDGE_DIST_2 : base.u32 = 1207
+pri const CDF_WEDGE_DIST_2_N : base.u32 = 3
+// TileCflAlphaCdf[CFL_ALPHA_CONTEXTS=6] (Default_Cfl_Alpha_Cdf).
+pri const CDF_CFL_ALPHA : base.u32 = 1208
+pri const CDF_CFL_ALPHA_N : base.u32 = 8
+// TileCflIndexCdf (Default_Cfl_Index_Cdf).
+pri const CDF_CFL_INDEX : base.u32 = 1214
+pri const CDF_CFL_INDEX_N : base.u32 = 2
+// TileCflMhDirCdf[BLOCK_SIZE_GROUPS=4] (Default_Cfl_Mh_Dir_Cdf).
+pri const CDF_CFL_MH_DIR : base.u32 = 1215
+pri const CDF_CFL_MH_DIR_N : base.u32 = 3
+// TileCflMhccpCdf (Default_Cfl_Mhccp_Cdf).
+pri const CDF_CFL_MHCCP : base.u32 = 1219
+pri const CDF_CFL_MHCCP_N : base.u32 = 2
+// TileUseAmvdCdf[9][3] (Default_Use_Amvd_Cdf), [index][ctx].
+pri const CDF_USE_AMVD : base.u32 = 1220
+pri const CDF_USE_AMVD_N : base.u32 = 2
+// TileCcsoBlkCdf[3][CCSO_CONTEXT=4] (Default_Ccso_Blk_Cdf), [plane][ctx].
+pri const CDF_CCSO_BLK : base.u32 = 1247
+pri const CDF_CCSO_BLK_N : base.u32 = 2
+// TileUseWienerNsCdf (Default_Use_Wiener_Ns_Cdf).
+pri const CDF_USE_WIENER_NS : base.u32 = 1259
+pri const CDF_USE_WIENER_NS_N : base.u32 = 2
+// TileWienerNsLengthCdf[2] (Default_Wiener_Ns_Length_Cdf), [Min(plane, 1)].
+pri const CDF_WIENER_NS_LENGTH : base.u32 = 1260
+pri const CDF_WIENER_NS_LENGTH_N : base.u32 = 2
+// TileWienerNsUvSymCdf (Default_Wiener_Ns_Uv_Sym_Cdf).
+pri const CDF_WIENER_NS_UV_SYM : base.u32 = 1262
+pri const CDF_WIENER_NS_UV_SYM_N : base.u32 = 2
+// TileWienerNsBaseCdf (Default_Wiener_Ns_Base_Cdf).
+pri const CDF_WIENER_NS_BASE : base.u32 = 1263
+pri const CDF_WIENER_NS_BASE_N : base.u32 = 4
+// TileUsePcWienerCdf (Default_Use_Pc_Wiener_Cdf).
+pri const CDF_USE_PC_WIENER : base.u32 = 1264
+pri const CDF_USE_PC_WIENER_N : base.u32 = 2
+// TileFlexRestorationTypeCdf[MAX_LR_FLEX_SWITCHABLE_BITS=3][3]
+// (Default_Flex_Restoration_Type_Cdf), [tool][plane].
+pri const CDF_FLEX_RESTORATION_TYPE : base.u32 = 1265
+pri const CDF_FLEX_RESTORATION_TYPE_N : base.u32 = 2
+
+// ---- init_coeff_cdfs block (§6.17.2 order), rows [1274, 2130) ----
+// Each Default_X_Cdf has a leading [COEFF_CDF_Q_CTXS] dimension selected by
+// base_q_idx (idx 0..3); the pool holds the selected variant only.
+
+// TileTxbSkipCdf[2][TX_SIZES=5][TXB_SKIP_CONTEXTS=10] (Default_Txb_Skip_Cdf),
+// [is_inter || fsc_mode][txSzCtx][ctx].
+pri const CDF_TXB_SKIP : base.u32 = 1274
+pri const CDF_TXB_SKIP_N : base.u32 = 2
+// TileEobPt<S>Cdf[EOB_PLANE_CTXS=3] (Default_Eob_Pt_<S>_Cdf), [eobCtx].
+pri const CDF_EOB_PT_16 : base.u32 = 1374
+pri const CDF_EOB_PT_16_N : base.u32 = 5
+pri const CDF_EOB_PT_32 : base.u32 = 1377
+pri const CDF_EOB_PT_32_N : base.u32 = 6
+pri const CDF_EOB_PT_64 : base.u32 = 1380
+pri const CDF_EOB_PT_64_N : base.u32 = 7
+pri const CDF_EOB_PT_128 : base.u32 = 1383
+pri const CDF_EOB_PT_128_N : base.u32 = 8
+pri const CDF_EOB_PT_256 : base.u32 = 1386
+pri const CDF_EOB_PT_256_N : base.u32 = 8
+pri const CDF_EOB_PT_512 : base.u32 = 1389
+pri const CDF_EOB_PT_512_N : base.u32 = 8
+pri const CDF_EOB_PT_1024 : base.u32 = 1392
+pri const CDF_EOB_PT_1024_N : base.u32 = 8
+// TileEobExtraCdf (Default_Eob_Extra_Cdf).
+pri const CDF_EOB_EXTRA : base.u32 = 1395
+pri const CDF_EOB_EXTRA_N : base.u32 = 2
+// TileDcSignCdf[PLANE_TYPES=2][DC_SIGN_GROUPS=2][DC_SIGN_CONTEXTS=3]
+// (Default_Dc_Sign_Cdf), [ptype][isHidden][ctx].
+pri const CDF_DC_SIGN : base.u32 = 1396
+pri const CDF_DC_SIGN_N : base.u32 = 2
+// TileVTxbSkipCdf[V_TXB_SKIP_CONTEXTS=12] (Default_V_Txb_Skip_Cdf).
+pri const CDF_V_TXB_SKIP : base.u32 = 1408
+pri const CDF_V_TXB_SKIP_N : base.u32 = 2
+// TileCoeffBaseEobCdf[TX_SIZES=5][SIG_COEF_CONTEXTS_EOB=4] (Default_Coeff_Base_Eob_Cdf),
+// [txSzCtx][ctx].
+pri const CDF_COEFF_BASE_EOB : base.u32 = 1420
+pri const CDF_COEFF_BASE_EOB_N : base.u32 = 3
+// TileCoeffBaseLfEobCdf[5][4] (Default_Coeff_Base_Lf_Eob_Cdf), [txSzCtx][ctx].
+pri const CDF_COEFF_BASE_LF_EOB : base.u32 = 1440
+pri const CDF_COEFF_BASE_LF_EOB_N : base.u32 = 5
+// TileCoeffBaseCdf[TX_SIZES=5][SIG_COEF_CONTEXTS=20][2] (Default_Coeff_Base_Cdf),
+// [txSzCtx][hfCtx][(tcqState >> 1) & 1].
+pri const CDF_COEFF_BASE : base.u32 = 1460
+pri const CDF_COEFF_BASE_N : base.u32 = 4
+// TileCoeffBaseLfCdf[5][LF_SIG_COEF_CONTEXTS=33][2] (Default_Coeff_Base_Lf_Cdf),
+// [txSzCtx][lfCtx][(tcqState >> 1) & 1].
+pri const CDF_COEFF_BASE_LF : base.u32 = 1660
+pri const CDF_COEFF_BASE_LF_N : base.u32 = 6
+// TileCoeffBasePhCdf[COEFF_BASE_PH_CONTEXTS=5] (Default_Coeff_Base_Ph_Cdf), [Min(ctx,4)].
+pri const CDF_COEFF_BASE_PH : base.u32 = 1990
+pri const CDF_COEFF_BASE_PH_N : base.u32 = 4
+// TileCoeffBrCdf[LEVEL_CONTEXTS=7] (Default_Coeff_Br_Cdf).
+pri const CDF_COEFF_BR : base.u32 = 1995
+pri const CDF_COEFF_BR_N : base.u32 = 4
+// TileCoeffBrLfCdf[LF_LEVEL_CONTEXTS=14] (Default_Coeff_Br_Lf_Cdf).
+pri const CDF_COEFF_BR_LF : base.u32 = 2002
+pri const CDF_COEFF_BR_LF_N : base.u32 = 4
+// TileCoeffBrUvCdf[LEVEL_CONTEXTS_UV=4] (Default_Coeff_Br_Uv_Cdf).
+pri const CDF_COEFF_BR_UV : base.u32 = 2016
+pri const CDF_COEFF_BR_UV_N : base.u32 = 4
+// TileCoeffBaseLfUvCdf[LF_SIG_COEF_CONTEXTS_UV=12] (Default_Coeff_Base_Lf_Uv_Cdf).
+pri const CDF_COEFF_BASE_LF_UV : base.u32 = 2020
+pri const CDF_COEFF_BASE_LF_UV_N : base.u32 = 6
+// TileCoeffBaseLfEobUvCdf[SIG_COEF_CONTEXTS_EOB=4] (Default_Coeff_Base_Lf_Eob_Uv_Cdf).
+pri const CDF_COEFF_BASE_LF_EOB_UV : base.u32 = 2032
+pri const CDF_COEFF_BASE_LF_EOB_UV_N : base.u32 = 5
+// TileCoeffBaseUvCdf[SIG_COEF_CONTEXTS_UV=12] (Default_Coeff_Base_Uv_Cdf).
+pri const CDF_COEFF_BASE_UV : base.u32 = 2036
+pri const CDF_COEFF_BASE_UV_N : base.u32 = 4
+// TileCoeffBaseEobUvCdf[SIG_COEF_CONTEXTS_EOB=4] (Default_Coeff_Base_Eob_Uv_Cdf).
+pri const CDF_COEFF_BASE_EOB_UV : base.u32 = 2048
+pri const CDF_COEFF_BASE_EOB_UV_N : base.u32 = 3
+// TileCoeffBaseBobCdf[FSC_TX_SIZE_CONTEXTS=3][SIG_COEF_CONTEXTS_BOB=3]
+// (Default_Coeff_Base_Bob_Cdf), [Min(TX_16X16, txSzCtx)][ctx].
+pri const CDF_COEFF_BASE_BOB : base.u32 = 2052
+pri const CDF_COEFF_BASE_BOB_N : base.u32 = 3
+// TileCoeffBrIdtxCdf[3][IDTX_LEVEL_CONTEXTS=7] (Default_Coeff_Br_Idtx_Cdf),
+// [Min(TX_16X16, txSzCtx)][mag].
+pri const CDF_COEFF_BR_IDTX : base.u32 = 2061
+pri const CDF_COEFF_BR_IDTX_N : base.u32 = 4
+// TileCoeffBaseIdtxCdf[3][IDTX_SIG_COEF_CONTEXTS=7] (Default_Coeff_Base_Idtx_Cdf).
+pri const CDF_COEFF_BASE_IDTX : base.u32 = 2082
+pri const CDF_COEFF_BASE_IDTX_N : base.u32 = 4
+// TileIdtxSignCdf[3][IDTX_SIGN_CONTEXTS=9] (Default_Idtx_Sign_Cdf),
+// [Min(TX_16X16, txSzCtx)][ctx].
+pri const CDF_IDTX_SIGN : base.u32 = 2103
+pri const CDF_IDTX_SIGN_N : base.u32 = 2
+
+pri struct cdf_context(
+    // The Saved CDFs hold a complete copy or tile-0-initialized average for
+    // the current frame.
+    saved_valid : base.bool,
+    valid_slots : base.u32,
+    // T1: true when the copyCdf copy of exit_tile! is deferred, i.e. the
+    // Saved CDFs are this.tile (unchanged since that exit_tile!), not
+    // this.saved. See exit_tile!.
+    saved_is_tile : base.bool,
+) + (
+    // The CDF arrays without prefix (frame CDFs).
+    frame : array[CDF_ROWS] array[9] base.u16,
+    // The Tile* arrays used by read_symbol during tile decoding.
+    tile : array[CDF_ROWS] array[9] base.u16,
+    // The Saved* arrays (§8.2.4).
+    saved : array[CDF_ROWS] array[9] base.u16,
+)
+
+// §8.2.2: at init_symbol, Tile<Name>Cdf = <Name>Cdf for every array.
+pri func cdf_context.begin_tile!() {
+    var r : base.u32
+    var i : base.u32
+
+    // T1: make a deferred copyCdf copy before this.tile is overwritten.
+    if this.saved_is_tile {
+        this.t1_copy_saved!()
+    }
+    while r < CDF_ROWS {
+        i = 0
+        while i < 9,
+                inv r < CDF_ROWS,
+        {
+            this.tile[r][i] = this.frame[r][i]
+            i += 1
+        }
+        r += 1
+    }
+}
+
+// T1: the copyCdf copy of exit_tile! (Saved<Name>Cdf = Tile<Name>Cdf, the
+// same loop), made late. Clears the deferral.
+pri func cdf_context.t1_copy_saved!() {
+    var r : base.u32
+    var i : base.u32
+
+    while r < CDF_ROWS {
+        i = 0
+        while i < 9,
+                inv r < CDF_ROWS,
+        {
+            this.saved[r][i] = this.tile[r][i]
+            i += 1
+        }
+        r += 1
+    }
+    this.saved_is_tile = false
+}
+
+// §8.2.4, the CDF part of exit_symbol for tile number tile_num of a frame
+// with num_tiles = TileCols * TileRows tiles. enable_avg_cdf, avg_cdf_type
+// and context_update_tile_id are the frame header values (FH validates
+// context_update_tile_id < num_tiles). Tiles must be exited in TileNum order
+// within a frame; with averaging, tile 0 must be exited first.
+pri func cdf_context.exit_tile!(tile_num: base.u32, num_tiles: base.u32,
+        enable_avg_cdf: base.bool, avg_cdf_type: base.bool,
+        context_update_tile_id: base.u32) base.status {
+    var num_log2 : base.u32[..= 3]
+    var r : base.u32
+    var i : base.u32
+    var n : base.u32
+    var c : base.u32
+    var t : base.u32
+    var first : base.bool
+    var t1 : base.bool
+
+    // T1: a deferred copy is made first, so every read of this.saved below
+    // sees the values the old code had copied.
+    if this.saved_is_tile {
+        this.t1_copy_saved!()
+    }
+    if (args.num_tiles == 0) or (args.tile_num >= args.num_tiles) {
+        return "#bad AV2 call sequence"
+    }
+    // numLog2 = Min( 3, FloorLog2( TileCols * TileRows ) ).
+    if args.num_tiles >= 8 {
+        num_log2 = 3
+    } else if args.num_tiles >= 4 {
+        num_log2 = 2
+    } else if args.num_tiles >= 2 {
+        num_log2 = 1
+    }
+
+    if args.enable_avg_cdf and args.avg_cdf_type {
+        // avgCdf = TileNum < 1 << numLog2.
+        if args.tile_num >= ((1 as base.u32) << num_log2) {
+            return ok
+        }
+        first = args.tile_num == 0
+        if first {
+            this.saved_valid = true
+        } else if not this.saved_valid {
+            return "#bad AV2 call sequence"
+        }
+        // One pass over the rows. Each entry is updated independently, so
+        // initializing and accumulating row by row equals two whole passes.
+        r = 0
+        while r < CDF_ROWS {
+            n = CDF_ROW_N[r] as base.u32
+            if first {
+                // avg_cdf, TileNum == 0: values 1 << 15, rate copied, count 0.
+                i = 0
+                while i < 9,
+                        inv r < CDF_ROWS,
+                {
+                    if (i + 1) < n {
+                        this.saved[r][i] = 32768
+                    } else if (i + 1) == n {
+                        this.saved[r][i] = this.tile[r][i]
+                    } else {
+                        this.saved[r][i] = 0
+                    }
+                    i += 1
+                }
+            }
+            // cdf[i] -= ((1 << 15) - tilecdf[i]) >> numLog2 for i < N-1;
+            // cdf[N] += tilecdf[N] >> numLog2. Other entries are unchanged
+            // (storing c & 0xFFFF of a u16 value is the identity).
+            i = 0
+            while i < 9,
+                    inv r < CDF_ROWS,
+            {
+                if (i + 1) >= n {
+                    break
+                }
+                c = this.saved[r][i] as base.u32
+                t = this.tile[r][i] as base.u32
+                c = c ~mod- ((32768 ~sat- t) >> num_log2)
+                this.saved[r][i] = (c & 0xFFFF) as base.u16
+                i += 1
+            }
+            if n < 9 {
+                c = this.saved[r][n] as base.u32
+                t = this.tile[r][n] as base.u32
+                c = c ~mod+ (t >> num_log2)
+                this.saved[r][n] = (c & 0xFFFF) as base.u16
+            }
+            r += 1
+        }
+    } else if args.tile_num == args.context_update_tile_id {
+        // copyCdf: Saved<Name>Cdf = Tile<Name>Cdf.
+        // A final context-update tile is consumed by frame_end_update_cdf!
+        // before any further tile can overwrite it. Bridge frames bypass
+        // these updates. Earlier context-update tiles keep the eager copy.
+        t1 = (args.tile_num ~sat+ 1) == args.num_tiles
+        if t1 {
+            this.saved_is_tile = true
+        } else {
+            r = 0
+            while r < CDF_ROWS {
+                i = 0
+                while i < 9,
+                        inv r < CDF_ROWS,
+                {
+                    this.saved[r][i] = this.tile[r][i]
+                    i += 1
+                }
+                r += 1
+            }
+        }
+        this.saved_valid = true
+    }
+    return ok
+}
+
+// §7.5 frame end update CDF process: <Name>Cdf = Saved<Name>Cdf, then the
+// counter cdf[N] = (3 * count) >> 2.
+pri func cdf_context.frame_end_update_cdf!() base.status {
+    var r : base.u32
+    var i : base.u32
+    var n : base.u32
+    var v : base.u32
+
+    if not this.saved_valid {
+        return "#bad AV2 call sequence"
+    }
+    // T1: with a deferred copy the Saved CDFs are this.tile (see
+    // exit_tile!): the same loop as below, reading this.tile instead of
+    // this.saved. this.saved stays stale but is dead (saved_valid = false).
+    if this.saved_is_tile {
+        while r < CDF_ROWS {
+            i = 0
+            while i < 9,
+                    inv r < CDF_ROWS,
+            {
+                this.frame[r][i] = this.tile[r][i]
+                i += 1
+            }
+            n = CDF_ROW_N[r] as base.u32
+            if n < 9 {
+                v = this.tile[r][n] as base.u32
+                this.frame[r][n] = (((3 * v) >> 2) & 0xFFFF) as base.u16
+            }
+            r += 1
+        }
+        this.saved_is_tile = false
+        this.saved_valid = false
+        return ok
+    }
+    // Copy each row unconditionally, then scale its counter entry (if the
+    // row has one, i.e. N <= 8). Same result as testing i == N per entry.
+    while r < CDF_ROWS {
+        i = 0
+        while i < 9,
+                inv r < CDF_ROWS,
+        {
+            this.frame[r][i] = this.saved[r][i]
+            i += 1
+        }
+        n = CDF_ROW_N[r] as base.u32
+        if n < 9 {
+            v = this.saved[r][n] as base.u32
+            this.frame[r][n] = (((3 * v) >> 2) & 0xFFFF) as base.u16
+        }
+        r += 1
+    }
+    this.saved_valid = false
+    return ok
+}
+
+// save_cdfs( ctx ) (§7.23): writes the frame CDFs to dst, which must hold at
+// least CDF_CONTEXT_BYTES bytes (CDF_ROWS rows of 9 little-endian u16).
+pri func cdf_context.save_to!(dst: slice base.u8) base.status {
+    var r : base.u32
+    var i : base.u32
+    var offset : base.u64[..= 38338]
+    var v : base.u16
+
+    if args.dst.length() < 38340 {
+        return "#short AV2 output buffer"
+    }
+    while r < CDF_ROWS,
+            inv args.dst.length() >= 38340,
+    {
+        i = 0
+        while i < 9,
+                inv args.dst.length() >= 38340,
+                inv r < CDF_ROWS,
+        {
+            offset = ((r as base.u64) * 18) + ((i as base.u64) * 2)
+            v = this.frame[r][i]
+            args.dst[offset] = (v & 0xFF) as base.u8
+            args.dst[offset + 1] = (v >> 8) as base.u8
+            i += 1
+        }
+        r += 1
+    }
+    return ok
+}
+
+// load_cdfs( ctx ) (§6.17.2): reads the frame CDFs from src, which must
+// hold at least CDF_CONTEXT_BYTES bytes written by save_to.
+pri func cdf_context.load_from!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.load_rows!(src: args.src, rows: CDF_ROWS)
+    return status
+}
+
+// load_from! restricted to rows [0, rows). The length check is the full
+// context check of load_from!, so statuses are identical for every rows.
+// frame_start! uses rows == CDF_COEFF_FIRST when init_coeff_cdfs! follows:
+// that call always succeeds and stores all 9 entries of every row in
+// [CDF_COEFF_FIRST, CDF_ROWS), so loading those rows is dead work.
+pri func cdf_context.load_rows!(src: roslice base.u8, rows: base.u32[..= 2130]) base.status {
+    var r : base.u32
+    var i : base.u32
+    var offset : base.u64[..= 38338]
+
+    if args.src.length() < 38340 {
+        return "#bad AV2 call sequence"
+    }
+    while r < CDF_ROWS,
+            inv args.src.length() >= 38340,
+    {
+        if r >= args.rows {
+            break
+        }
+        i = 0
+        while i < 9,
+                inv args.src.length() >= 38340,
+                inv r < CDF_ROWS,
+        {
+            offset = ((r as base.u64) * 18) + ((i as base.u64) * 2)
+            this.frame[r][i] = (args.src[offset] as base.u16) | ((args.src[offset + 1] as base.u16) << 8)
+            i += 1
+        }
+        r += 1
+    }
+    return ok
+}
+
+// blend_cdfs( ctx ) (§6.17.2): blends the frame CDFs with a context saved by
+// save_to. For i < N-1: cdf[i] = (1 << 15) - (((1 << 15) - saved[i] +
+// 7 * ((1 << 15) - cdf[i]) + 4) >> 3); cdf[N] = (saved[N] + 7 * cdf[N] + 4)
+// >> 3; the rate cdf[N-1] is kept. Requires row metadata.
+pri func cdf_context.blend_from!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.blend_rows!(src: args.src, rows: CDF_ROWS)
+    return status
+}
+
+// blend_from! restricted to rows [0, rows). Each row is blended
+// independently, so a prefix is exact for those rows. See load_rows!.
+pri func cdf_context.blend_rows!(src: roslice base.u8, rows: base.u32[..= 2130]) base.status {
+    var r : base.u32
+    var i : base.u32
+    var n : base.u32
+    var offset : base.u64[..= 38338]
+    var s : base.u32
+    var c : base.u32
+
+    if args.src.length() < 38340 {
+        return "#bad AV2 call sequence"
+    }
+    while r < CDF_ROWS,
+            inv args.src.length() >= 38340,
+    {
+        if r >= args.rows {
+            break
+        }
+        n = CDF_ROW_N[r] as base.u32
+        // Only entries i < N-1 and i == N change; the rate and the zero
+        // padding are kept (storing c & 0xFFFF of a u16 value is the
+        // identity), so they are skipped.
+        i = 0
+        while i < 9,
+                inv args.src.length() >= 38340,
+                inv r < CDF_ROWS,
+        {
+            if (i + 1) >= n {
+                break
+            }
+            offset = ((r as base.u64) * 18) + ((i as base.u64) * 2)
+            s = (args.src[offset] as base.u32) | ((args.src[offset + 1] as base.u32) << 8)
+            c = this.frame[r][i] as base.u32
+            c = 32768 ~sat- ((((32768 ~sat- s) + (7 * (32768 ~sat- c))) + 4) >> 3)
+            this.frame[r][i] = (c & 0xFFFF) as base.u16
+            i += 1
+        }
+        if n < 9 {
+            offset = ((r as base.u64) * 18) + ((n as base.u64) * 2)
+            s = (args.src[offset] as base.u32) | ((args.src[offset + 1] as base.u32) << 8)
+            c = this.frame[r][n] as base.u32
+            c = ((s + (7 * c)) + 4) >> 3
+            this.frame[r][n] = (c & 0xFFFF) as base.u16
+        }
+        r += 1
+    }
+    return ok
+}

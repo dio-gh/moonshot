@@ -1,0 +1,421 @@
+// AV2 1.0 §7.17 - §7.19 loop filter state, configuration API and caller
+// buffer accessors.
+//
+// Buffer conventions (all buffers belong to the caller; Wuffs structs cannot
+// hold slices, so every filter call receives the slices it reads or writes):
+//
+//  - Sample planes (CurrFrame[ plane ], CdefFrame[ plane ]) hold one
+//    unsigned 16-bit little-endian sample per position, for every BitDepth.
+//    Sample (x, y) of a plane is at element index y * stride + x (byte offset
+//    2 * (y * stride + x)). Each plane must cover at least
+//    (MiCols * MI_SIZE) >> subX columns and (MiRows * MI_SIZE) >> subY rows.
+//    Sample values must be in [0, (1 << BitDepth) - 1].
+//
+//  - Mode info grids are indexed [ row ][ col ] in luma 4x4 (MI) units with a
+//    caller-chosen element stride mi_stride (shared by all MI grids passed to
+//    one call). u8 grids hold one byte per entry; u16 grids hold one 16-bit
+//    little-endian value per entry (two bytes). Because AV2 stores mode info
+//    for whole blocks, including the parts of a block that hang over the
+//    right or bottom frame edge (§5.20.5), and §7.17.2 reads the bottom-right
+//    mode info of a chroma block, the chroma deblocking segment, Q, skip and
+//    region grids must cover the frame rounded up to whole superblocks.
+//
+//  - Reads outside a slice yield 0 and writes outside a slice are dropped;
+//    the validated sizes make this unreachable for conforming input.
+//
+// Usage per frame:
+//   set_frame_geometry? (once per frame or sequence change)
+//   set_tiles?          (MiColStarts / MiRowStarts, §5.18.4 / §6.17.4)
+//   set_segment_lossless! for each segment with LosslessArray[ s ] == 1
+//   deblocking: set_deblock_params?, set_segment_alt_q? per segment,
+//               then deblock_plane? for plane = 0 .. NumPlanes - 1  (§7.17)
+//   CDEF:       set_cdef_params?, set_cdef_strength? per strength index,
+//               then cdef_frame?                                     (§7.18)
+//   CCSO:       set_ccso_params?, set_ccso_plane?, set_ccso_offset_idx?
+//               (or set_ccso_offset_value?), then ccso_plane?           (§7.19)
+
+pub struct filt_loop_filter?(
+    // ---- Frame geometry.
+    have_geometry : base.bool,
+    // MiRows and MiCols (§5.18.4: 2 * ((FrameHeight + 7) >> 3)).
+    mi_rows : base.u32[..= 16384],
+    mi_cols : base.u32[..= 16384],
+    // SubsamplingX, SubsamplingY.
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    // NumPlanes (1 or 3).
+    num_planes : base.u32[..= 3],
+    // BitDepth - 8 and MaxQ. Leave room for the reserved depths.
+    bd8 : base.u32[..= 4],
+    max_q : base.u32[..= 351],
+    // Mi_Width_Log2[ SbSize ] (4, 5 or 6).
+    sb_mi_log2 : base.u32[..= 6],
+    // disable_loopfilters_across_tiles.
+    no_lf_across_tiles : base.bool,
+    // use_bru.
+    use_bru : base.bool,
+    // LosslessArray[ s ] as a bit mask (bit s).
+    lossless_mask : base.u32,
+
+    // ---- Tile grid (MiColStartGrid / MiColEndGrid / MiRowStartGrid /
+    // MiRowEndGrid of §5.20.5 for the tile containing each MI row or column).
+    have_tiles : base.bool,
+    col_start_of : array[16384] base.u16,
+    col_end_of : array[16384] base.u16,
+    row_start_of : array[16384] base.u16,
+    row_end_of : array[16384] base.u16,
+
+    // ---- Deblocking parameters (§5.18.5.2, §6.17.5, §7.17).
+    have_deblock : base.bool,
+    // apply_deblocking_filter[ i ] as a bit mask (bit i).
+    df_apply : base.u32[..= 15],
+    // DfDeltaQ[ i ] + 16 for i = 0 .. 3.
+    df_delta_q_biased : array[4] base.u8,
+    allow_df_sub_pu : base.bool,
+    frame_is_intra : base.bool,
+    enable_sdp : base.bool,
+    base_q_idx : base.u32[..= 351],
+    delta_q_present : base.bool,
+    // DeltaQUAc + BaseUVAcDeltaQ + 1024 and DeltaQVAc + BaseUVAcDeltaQ + 1024.
+    df_delta_u_biased : base.u32[..= 2048],
+    df_delta_v_biased : base.u32[..= 2048],
+    // seg_feature_active_idx( s, SEG_LVL_ALT_Q ) as a bit mask, and
+    // FeatureData[ s ][ SEG_LVL_ALT_Q ] + 1024.
+    seg_alt_q_mask : base.u32,
+    seg_alt_q_biased : array[16] base.u16,
+    // Per (plane, pass) lookup from lvl + FILT_LVL_BIAS to qThr and side
+    // (§7.17.5), rebuilt by deblock_plane?.
+    lut_q_thr : array[600] base.u16,
+    lut_side : array[600] base.u16,
+    // Scratch for the §7.17.7.2 s[ ] and t[ ] arrays: s[ d ] at [8 + d].
+    fc_s : array[16] base.u16,
+    fc_t : array[16] base.u16,
+
+    // ---- CDEF parameters (§5.18.7.10, §7.18).
+    have_cdef : base.bool,
+    cdef_set_mask : base.u32,
+    // CdefDamping (3 ..= 6).
+    cdef_damping : base.u32[..= 6],
+    // cdef_on_skip_txfm_frame_enable.
+    cdef_on_skip : base.bool,
+    // cdef_{y,uv}_{pri,sec}_strength[ i ] for i = 0 .. 7.
+    cdef_y_pri : array[8] base.u8,
+    cdef_y_sec : array[8] base.u8,
+    cdef_uv_pri : array[8] base.u8,
+    cdef_uv_sec : array[8] base.u8,
+    // 12 x 12 window (row stride 12) of CurrFrame samples around the current
+    // 8x8 block, or FILT_CDEF_UNAVAILABLE. Sized 160 so that every index
+    // expression is provably in bounds from its operand types alone.
+    cdef_win : array[160] base.u32,
+    // §7.18.2 partial[ 8 ][ 15 ] (two's complement in u32) and cost[ 8 ].
+    cdef_partial : array[120] base.u32,
+    cdef_cost : array[8] base.u64,
+    // §7.18.2 outputs yDir and var.
+    cdef_out_dir : base.u32[..= 7],
+    cdef_out_var : base.u32,
+
+    // ---- CCSO parameters (§5.18.7.12, §7.19).
+    // CcsoLumaSizeLog2 (6 ..= 8).
+    ccso_luma_size_log2 : base.u32[..= 8],
+    ccso_enabled : array[3] base.u8,
+    ccso_bo_only : array[3] base.u8,
+    ccso_scale_idx : array[3] base.u8,
+    ccso_quant_idx : array[3] base.u8,
+    ccso_ext_filter : array[3] base.u8,
+    ccso_edge_clf : array[3] base.u8,
+    ccso_max_band_log2 : array[3] base.u8,
+    // CcsoFilterOffset[ plane ][ band ][ d0 ][ d1 ] + FILT_CCSO_OFFSET_BIAS.
+    ccso_offsets : array[1728] base.u16,
+)
+
+// ---------------------------------------------------------------------------
+// Configuration API.
+
+// set_frame_geometry? records the frame-level values shared by §7.17 - §7.19.
+//  - mi_rows, mi_cols: MiRows and MiCols (even, 2 ..= 16384).
+//  - subsampling_x, subsampling_y: SubsamplingX, SubsamplingY (0 or 1).
+//  - num_planes: NumPlanes (1 or 3).
+//  - bit_depth: BitDepth (8 or 10). MaxQ = 255 + 24 * (BitDepth - 8).
+//  - sb_size_log2: log2 of the superblock size in luma samples (6, 7 or 8),
+//    so that Mi_Width_Log2[ SbSize ] = sb_size_log2 - MI_SIZE_LOG2.
+//  - disable_loopfilters_across_tiles, use_bru: frame header flags.
+// It also clears the lossless and SEG_LVL_ALT_Q segment state, the tile
+// grid and all per-filter parameters, which must be set again.
+pub func filt_loop_filter.set_frame_geometry?(
+        mi_rows: base.u32, mi_cols: base.u32,
+        subsampling_x: base.u32, subsampling_y: base.u32,
+        num_planes: base.u32, bit_depth: base.u32, sb_size_log2: base.u32,
+        disable_loopfilters_across_tiles: base.bool, use_bru: base.bool) {
+    var status : base.status
+    status = this.set_frame_geometry_sync!(mi_rows: args.mi_rows, mi_cols: args.mi_cols,
+            subsampling_x: args.subsampling_x, subsampling_y: args.subsampling_y,
+            num_planes: args.num_planes, bit_depth: args.bit_depth,
+            sb_size_log2: args.sb_size_log2,
+            disable_loopfilters_across_tiles: args.disable_loopfilters_across_tiles,
+            use_bru: args.use_bru)
+    return status
+}
+
+pri func filt_loop_filter.set_frame_geometry_sync!(
+        mi_rows: base.u32, mi_cols: base.u32,
+        subsampling_x: base.u32, subsampling_y: base.u32,
+        num_planes: base.u32, bit_depth: base.u32, sb_size_log2: base.u32,
+        disable_loopfilters_across_tiles: base.bool, use_bru: base.bool) base.status {
+    this.have_geometry = false
+    this.have_tiles = false
+    this.have_deblock = false
+    this.have_cdef = false
+    this.cdef_set_mask = 0
+    this.ccso_luma_size_log2 = 0
+    this.ccso_enabled[0] = 0
+    this.ccso_enabled[1] = 0
+    this.ccso_enabled[2] = 0
+    if args.mi_rows < 2 {
+        return "#filt bad geometry"
+    }
+    if args.mi_rows > 16384 {
+        return "#filt bad geometry"
+    }
+    if (args.mi_rows & 1) <> 0 {
+        return "#filt bad geometry"
+    }
+    if args.mi_cols < 2 {
+        return "#filt bad geometry"
+    }
+    if args.mi_cols > 16384 {
+        return "#filt bad geometry"
+    }
+    if (args.mi_cols & 1) <> 0 {
+        return "#filt bad geometry"
+    }
+    if args.subsampling_x > 1 {
+        return "#filt bad geometry"
+    }
+    if args.subsampling_y > 1 {
+        return "#filt bad geometry"
+    }
+    if (args.num_planes <> 1) and (args.num_planes <> 3) {
+        return "#filt bad geometry"
+    }
+    if args.num_planes > 3 {
+        return "#filt bad geometry"
+    }
+    if args.bit_depth < 8 {
+        return "#filt bad geometry"
+    }
+    if (args.bit_depth > 10) or (args.bit_depth == 9) {
+        return "#filt bad geometry"
+    }
+    if args.sb_size_log2 < 6 {
+        return "#filt bad geometry"
+    }
+    if args.sb_size_log2 > 8 {
+        return "#filt bad geometry"
+    }
+    this.mi_rows = args.mi_rows
+    this.mi_cols = args.mi_cols
+    this.sub_x = args.subsampling_x
+    this.sub_y = args.subsampling_y
+    this.num_planes = args.num_planes
+    this.bd8 = args.bit_depth - 8
+    this.max_q = 255 + (24 * (args.bit_depth - 8))
+    this.sb_mi_log2 = args.sb_size_log2 - 2
+    this.no_lf_across_tiles = args.disable_loopfilters_across_tiles
+    this.use_bru = args.use_bru
+    this.lossless_mask = 0
+    this.seg_alt_q_mask = 0
+    this.have_geometry = true
+    return ok
+}
+
+// set_segment_lossless! sets LosslessArray[ segment_id ] (§6.10.x
+// "LosslessArray[ segmentId ] = qindex == 0 && ..."). Segments not set are
+// not lossless. Ids above 15 are ignored.
+pub func filt_loop_filter.set_segment_lossless!(segment_id: base.u32, lossless: base.bool) {
+    if args.segment_id >= 16 {
+        return nothing
+    }
+    if args.lossless {
+        this.lossless_mask |= (1 as base.u32) << args.segment_id
+    } else {
+        this.lossless_mask &= 0xFFFF_FFFF ^ ((1 as base.u32) << args.segment_id)
+    }
+}
+
+// set_tiles? installs the tile grid. col_starts holds MiColStarts[ 0 ..=
+// tile_cols ] and row_starts holds MiRowStarts[ 0 ..= tile_rows ] as 16-bit
+// little-endian values (so col_starts.length() >= 2 * (tile_cols + 1)).
+// MiColStarts[ 0 ] must be 0, the values must increase strictly and
+// MiColStarts[ tile_cols ] must equal MiCols (likewise for rows).
+// Every interior start is at least 64-pixel aligned even when sequence
+// and frame superblock sizes differ (§5.18.7.4).
+pub func filt_loop_filter.set_tiles?(
+        col_starts: roslice base.u8, tile_cols: base.u32,
+        row_starts: roslice base.u8, tile_rows: base.u32) {
+    var status : base.status
+    status = this.set_tiles_sync!(col_starts: args.col_starts, tile_cols: args.tile_cols,
+            row_starts: args.row_starts, tile_rows: args.tile_rows)
+    return status
+}
+
+pri func filt_loop_filter.set_tiles_sync!(
+        col_starts: roslice base.u8, tile_cols: base.u32,
+        row_starts: roslice base.u8, tile_rows: base.u32) base.status {
+    var t : base.u32
+    var start : base.u32[..= 0xFFFF]
+    var end : base.u32[..= 0xFFFF]
+
+    this.have_tiles = false
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if (args.tile_cols < 1) or (args.tile_rows < 1) {
+        return "#filt bad argument"
+    }
+    if (args.tile_cols > 64) or (args.tile_rows > 64) {
+        return "#filt bad argument"
+    }
+    if args.col_starts.length() < (2 * ((args.tile_cols as base.u64) + 1)) {
+        return "#filt buffer too small"
+    }
+    if args.row_starts.length() < (2 * ((args.tile_rows as base.u64) + 1)) {
+        return "#filt buffer too small"
+    }
+
+    // Columns: MiColStartGrid / MiColEndGrid.
+    start = this.rd16(s: args.col_starts, i: 0)
+    if start <> 0 {
+        return "#filt bad argument"
+    }
+    t = 0
+    while t < args.tile_cols {
+        start = this.rd16(s: args.col_starts, i: t as base.u64)
+        end = this.rd16(s: args.col_starts, i: (t ~mod+ 1) as base.u64)
+        if ((start & 15) <> 0) or (end <= start) or (end > this.mi_cols) {
+            return "#filt bad argument"
+        }
+        if ((t ~mod+ 1) == args.tile_cols) and (end <> this.mi_cols) {
+            return "#filt bad argument"
+        }
+        this.fill_tile_span!(rows: false, start: start, end: end)
+        t ~mod+= 1
+    }
+
+    // Rows: MiRowStartGrid / MiRowEndGrid.
+    start = this.rd16(s: args.row_starts, i: 0)
+    if start <> 0 {
+        return "#filt bad argument"
+    }
+    t = 0
+    while t < args.tile_rows {
+        start = this.rd16(s: args.row_starts, i: t as base.u64)
+        end = this.rd16(s: args.row_starts, i: (t ~mod+ 1) as base.u64)
+        if ((start & 15) <> 0) or (end <= start) or (end > this.mi_rows) {
+            return "#filt bad argument"
+        }
+        if ((t ~mod+ 1) == args.tile_rows) and (end <> this.mi_rows) {
+            return "#filt bad argument"
+        }
+        this.fill_tile_span!(rows: true, start: start, end: end)
+        t ~mod+= 1
+    }
+    this.have_tiles = true
+    return ok
+}
+
+pri func filt_loop_filter.fill_tile_span!(rows: base.bool, start: base.u32[..= 0xFFFF], end: base.u32[..= 0xFFFF]) {
+    var i : base.u32
+    i = args.start
+    while i < args.end {
+        if args.rows {
+            this.row_start_of[i & 16383] = args.start as base.u16
+            this.row_end_of[i & 16383] = args.end as base.u16
+        } else {
+            this.col_start_of[i & 16383] = args.start as base.u16
+            this.col_end_of[i & 16383] = args.end as base.u16
+        }
+        i ~mod+= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caller buffer accessors.
+
+// rd8 returns byte i of s, or 0 when i is out of bounds.
+pri func filt_loop_filter.rd8(s: roslice base.u8, i: base.u64) base.u32[..= 0xFF] {
+    if args.i < args.s.length() {
+        return args.s[args.i] as base.u32
+    }
+    return 0
+}
+
+// rd16 returns the 16-bit little-endian element i of s, or 0 when out of
+// bounds.
+pri func filt_loop_filter.rd16(s: roslice base.u8, i: base.u64) base.u32[..= 0xFFFF] {
+    var j : base.u64
+    if args.i >= 0x4000_0000_0000_0000 {
+        return 0
+    }
+    j = args.i * 2
+    if (j < args.s.length()) and ((j + 1) < args.s.length()) {
+        return (args.s[j] as base.u32) | ((args.s[j + 1] as base.u32) << 8)
+    }
+    return 0
+}
+
+// px_get! is rd16 for a writable plane.
+pri func filt_loop_filter.px_get!(s: slice base.u8, i: base.u64) base.u32[..= 0xFFFF] {
+    var j : base.u64
+    if args.i >= 0x4000_0000_0000_0000 {
+        return 0
+    }
+    j = args.i * 2
+    if (j < args.s.length()) and ((j + 1) < args.s.length()) {
+        return (args.s[j] as base.u32) | ((args.s[j + 1] as base.u32) << 8)
+    }
+    return 0
+}
+
+// px_put! stores v as the 16-bit little-endian element i of s.
+pri func filt_loop_filter.px_put!(s: slice base.u8, i: base.u64, v: base.u32[..= 0xFFFF]) {
+    var j : base.u64
+    if args.i >= 0x4000_0000_0000_0000 {
+        return nothing
+    }
+    j = args.i * 2
+    if (j < args.s.length()) and ((j + 1) < args.s.length()) {
+        args.s[j] = (args.v & 0xFF) as base.u8
+        args.s[j + 1] = (args.v >> 8) as base.u8
+    }
+}
+
+// is_lossless returns LosslessArray[ s ].
+pri func filt_loop_filter.is_lossless(s: base.u32) base.bool {
+    return ((this.lossless_mask >> (args.s & 31)) & 1) <> 0
+}
+
+// plane_size_ok reports whether a 16-bit sample plane of the given stride
+// (in samples) covers w x h samples.
+pri func filt_loop_filter.plane_size_ok(n: base.u64, stride: base.u32, w: base.u32[..= 0x1_0000], h: base.u32[..= 0x1_0000]) base.bool {
+    return this.grid_size_ok(n: args.n, stride: args.stride, rows: args.h, cols: args.w, elem_bytes: 2)
+}
+
+// grid_size_ok reports whether a grid of elem_bytes-byte entries with the
+// given stride (at most 0x10_0000) covers rows x cols entries.
+pri func filt_loop_filter.grid_size_ok(n: base.u64, stride: base.u32, rows: base.u32[..= 0x1_0000], cols: base.u32[..= 0x1_0000], elem_bytes: base.u32[..= 2]) base.bool {
+    var need : base.u64
+    if args.stride > 0x10_0000 {
+        return false
+    }
+    if args.stride < args.cols {
+        return false
+    }
+    if args.rows < 1 {
+        return false
+    }
+    if args.cols < 1 {
+        return false
+    }
+    need = (((args.rows - 1) as base.u64) * (args.stride as base.u64)) + (args.cols as base.u64)
+    return (need * (args.elem_bytes as base.u64)) <= args.n
+}

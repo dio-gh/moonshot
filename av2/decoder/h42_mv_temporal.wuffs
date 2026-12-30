@@ -1,0 +1,79 @@
+// §7.12.2.7–8. Temporal scans test the far corner first. If it only
+// reinforced an existing candidate, the center still has to be tested.
+
+pri func mv_state.stack_near_ref() base.bool {
+    var d : base.i64
+    d = this.get_relative_dist(a: this.order_hint, b: this.oh(r: this.ref_frame[0])) as base.i64
+    return (d >= (0 - 2)) and (d <= 2)
+}
+
+pri func mv_state.stack_temporal!(wb: roslice base.u8, both: base.bool) {
+    var w : base.u32[..= 16]
+    var h : base.u32[..= 16]
+    var sx : base.u32[..= 4]
+    var sy : base.u32[..= 4]
+    var start : base.u32
+    start = this.num_mv_found
+    w = NUM_4X4_BLOCKS_WIDE[this.mi_size].min(no_more_than: 16)
+    h = NUM_4X4_BLOCKS_HIGH[this.mi_size].min(no_more_than: 16)
+    sx = 2
+    sy = 2
+    if w >= 16 {
+        sx = 4
+    }
+    if h >= 16 {
+        sy = 4
+    }
+    if (w >= sx) and (h >= sy) {
+        this.stack_temporal_at!(wb: args.wb, both: args.both, dr: h ~sat- sy, dc: w ~sat- sx)
+    }
+    if (this.num_mv_found == start) and ((w >= (3 * sx)) or (h >= (3 * sy))) {
+        this.stack_temporal_at!(wb: args.wb, both: args.both, dr: h >> 1, dc: w >> 1)
+    }
+}
+
+pri func mv_state.stack_temporal_at!(wb: roslice base.u8, both: base.bool,
+        dr: base.u32[..= 16], dc: base.u32[..= 16]) {
+    var row : base.u32[..= 16399]
+    var col : base.u32[..= 16399]
+    var y : base.u32
+    var x : base.u32
+    var l : base.u32
+    var ref : base.u32
+    var dst : base.i32
+    var weight : base.u32[..= 2]
+    row = this.mi_row + args.dr
+    col = this.mi_col + args.dc
+    if (this.num_mv_found >= 6) or (not this.is_inside(r: row as base.i32, c: col as base.i32)) {
+        return nothing
+    }
+    y = row >> 1
+    x = col >> 1
+    if not this.mf_valid(wb: args.wb, y8: y, x8: x) {
+        return nothing
+    }
+    l = 0
+    while l < 2 {
+        ref = this.ref_frame[l]
+        if this.traj_valid(wb: args.wb, src: ref, y8: y, x8: x) {
+            this.t_cand_mvs[l][0] = this.traj_mv(wb: args.wb, src: ref, y8: y, x8: x, comp: 0)
+            this.t_cand_mvs[l][1] = this.traj_mv(wb: args.wb, src: ref, y8: y, x8: x, comp: 1)
+        } else {
+            dst = this.get_relative_dist(a: this.order_hint, b: this.oh(r: ref))
+            this.get_mv_projection!(mv0: this.mf_mv(wb: args.wb, y8: y, x8: x, comp: 0),
+                    mv1: this.mf_mv(wb: args.wb, y8: y, x8: x, comp: 1), numerator: dst,
+                    denominator: this.mf_offset(wb: args.wb, y8: y, x8: x))
+            this.t_cand_mvs[l][0] = this.t_mv[0]
+            this.t_cand_mvs[l][1] = this.t_mv[1]
+        }
+        if not args.both {
+            break
+        }
+        l += 1
+    }
+    weight = 1
+    if (not args.both) and this.stack_near_ref() {
+        weight = 2
+    }
+    this.stack_add!(both: args.both, weight: weight, cwp: 8, dr: 0, dc: 0)
+}

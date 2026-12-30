@@ -39,6 +39,172 @@ typedef off_t file_offset_t;
 #endif
 #include "wuffs-ebml.c"
 #define EBML_STREAM_TOOL_NAME "matroskaextract"
+// On a slow joint HEVC and AC-3 survey the playback decoders can request
+// the same bytes via independent handles, after the drive has already
+// moved on. Share only full, synchronous 64 KiB reads while that survey
+// is active. The handles, budgets and parser cursors stay independent.
+// As with the indexes, the input must remain immutable.
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+#include "../vp9/viewer/video-file.h"
+#define EBML_INTERLEAVED
+enum {
+  INTERLEAVE_PAGE = 4096,
+  INTERLEAVE_BYTES = 8 * 1024 * 1024,
+  INTERLEAVE_READ = 65536,
+  INTERLEAVE_PAGES = INTERLEAVE_BYTES / INTERLEAVE_PAGE
+};
+
+struct interleave_span {
+  uint64_t page;
+  uint16_t lo, hi;
+};
+
+// File IDs alone cannot distinguish alternate streams. Decline ambiguous
+// or unavailable names and aliases. No file operation runs under the lock.
+union interleave_path {
+  FILE_NAME_INFO info;
+  WCHAR units[2048];
+};
+
+struct interleave_cache {
+  union interleave_path path;
+  struct video_file_stamp stamp;
+  struct interleave_span pages[INTERLEAVE_PAGES];
+  uint8_t bytes[INTERLEAVE_BYTES];
+};
+
+// Stream tickets never retain pointers. Even a failed reopen and another
+// survey of the same file require a fresh binding.
+struct interleave_ticket {
+  LONG64 epoch;
+  bool allowed;
+};
+
+static SRWLOCK interleave_lock = SRWLOCK_INIT;
+static volatile LONG64 interleave_epoch;
+static struct interleave_cache* interleave_active;
+
+static bool interleave_name(FILE* source, union interleave_path* path) {
+  HANDLE h = (HANDLE)_get_osfhandle(_fileno(source));
+  if (!GetFileInformationByHandleEx(h, FileNameInfo, path, sizeof(*path))) return false;
+  ULONG length = path->info.FileNameLength;
+  size_t base = offsetof(FILE_NAME_INFO, FileName);
+  if (!length || length % sizeof(WCHAR) || length > sizeof(*path) - base) return false;
+  for (size_t i = base / sizeof(WCHAR); i < (base + length) / sizeof(WCHAR); ++i) {
+    if (!path->units[i] || path->units[i] == L':') return false;
+  }
+  return true;
+}
+
+static LONG64 interleave_begin(FILE* source) {
+  struct video_file_stamp stamp;
+  if (!file_stamp(source, &stamp) || !stamp.file || stamp.size < INTERLEAVE_BYTES ||
+      stamp.size > INT64_MAX || (InterlockedCompareExchange64(&interleave_epoch, 0, 0) & 1))
+    return 0;
+  struct interleave_cache* p = calloc(1, sizeof(*p));
+  if (!p) return 0;
+  if (!interleave_name(source, &p->path)) {
+    free(p);
+    return 0;
+  }
+  p->stamp = stamp;
+  LONG64 grant = 0;
+  AcquireSRWLockExclusive(&interleave_lock);
+  if (!interleave_active && interleave_epoch < INT64_MAX - 2) {
+    interleave_active = p;
+    grant = InterlockedIncrement64(&interleave_epoch);
+  }
+  ReleaseSRWLockExclusive(&interleave_lock);
+  if (!grant) free(p);
+  return grant;
+}
+
+static void interleave_end(LONG64 grant) {
+  if (!grant) return;
+  struct interleave_cache* p = NULL;
+  AcquireSRWLockExclusive(&interleave_lock);
+  if (grant == interleave_epoch) {
+    p = interleave_active;
+    interleave_active = NULL;
+    InterlockedIncrement64(&interleave_epoch);
+  }
+  ReleaseSRWLockExclusive(&interleave_lock);
+  free(p);
+}
+
+static bool interleave_eligible(FILE* source, struct interleave_ticket* t) {
+  LONG64 epoch = InterlockedCompareExchange64(&interleave_epoch, 0, 0);
+  if (!(epoch & 1)) return false;
+  if (epoch == t->epoch) return t->allowed;
+  if (!TryAcquireSRWLockShared(&interleave_lock)) return false;
+  if (!interleave_active || epoch != interleave_epoch) {
+    ReleaseSRWLockShared(&interleave_lock);
+    return false;
+  }
+  struct video_file_stamp stamp = interleave_active->stamp;
+  ReleaseSRWLockShared(&interleave_lock);
+  t->epoch = epoch;
+  t->allowed = false;
+  union interleave_path path;
+  if (!same_file(source, &stamp) || !interleave_name(source, &path)) return false;
+  if (!TryAcquireSRWLockShared(&interleave_lock)) {
+    t->epoch = 0;
+    return false;
+  }
+  t->allowed = interleave_active && epoch == interleave_epoch &&
+               path.info.FileNameLength == interleave_active->path.info.FileNameLength &&
+               !memcmp(path.units, interleave_active->path.units,
+                       offsetof(FILE_NAME_INFO, FileName) + path.info.FileNameLength);
+  ReleaseSRWLockShared(&interleave_lock);
+  return t->allowed;
+}
+
+// Each page describes one contiguous interval. A disjoint write replaces
+// it instead of marking the intervening hole as present. Validate every
+// page before copying anything out. Contention takes the normal read path.
+static bool interleave_copy(const struct interleave_ticket* t, uint64_t offset,
+                             uint8_t* b, size_t n, bool put) {
+  if (!t->allowed || !b || !n || n > INTERLEAVE_READ) return false;
+  if (!(put ? TryAcquireSRWLockExclusive(&interleave_lock)
+            : TryAcquireSRWLockShared(&interleave_lock))) return false;
+  struct interleave_cache* p = interleave_active;
+  bool ok = p && t->epoch == interleave_epoch && offset <= p->stamp.size &&
+            n <= p->stamp.size - offset;
+  uint64_t end = ok ? offset + n : offset;
+  for (uint64_t a = offset; ok && a < end;) {
+    uint64_t key = a / INTERLEAVE_PAGE, base = key * INTERLEAVE_PAGE;
+    struct interleave_span* page = &p->pages[key % INTERLEAVE_PAGES];
+    uint16_t i = (uint16_t)(a - base);
+    uint16_t j = (uint16_t)(end - base < INTERLEAVE_PAGE ? end - base : INTERLEAVE_PAGE);
+    if (put) {
+      if (page->page != key || !page->hi || i > page->hi || j < page->lo) {
+        *page = (struct interleave_span){key, i, j};
+      } else {
+        if (page->lo > i) page->lo = i;
+        if (page->hi < j) page->hi = j;
+      }
+    } else if (page->page != key || page->lo > i || page->hi < j) {
+      ok = false;
+    }
+    a = base + j;
+  }
+  if (ok) {
+    size_t i = (size_t)(offset % INTERLEAVE_BYTES);
+    size_t first = n < INTERLEAVE_BYTES - i ? n : INTERLEAVE_BYTES - i;
+    if (put) {
+      memcpy(p->bytes + i, b, first);
+      if (n > first) memcpy(p->bytes, b + first, n - first);
+    } else {
+      memcpy(b, p->bytes + i, first);
+      if (n > first) memcpy(b + first, p->bytes, n - first);
+    }
+  }
+  if (put) ReleaseSRWLockExclusive(&interleave_lock);
+  else ReleaseSRWLockShared(&interleave_lock);
+  return ok;
+}
+#endif
+
 #include "ebml_stream.h"
 #include "ebml_lacing.h"
 #include "matroska_ticks.h"
@@ -335,10 +501,13 @@ struct scan {
   uint64_t file_size;
   uint64_t last_skip_end;
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  LONG64 shared_input;
+  bool selected_ac3;
   uint64_t sample_end;
   size_t sample_blocks;
   LARGE_INTEGER sample_begin;
   uint8_t* bulk;
+  const bool* preroll;
   struct refill_pair pair;
 #endif
   bool seekable;
@@ -447,6 +616,8 @@ static bool skip_bytes(struct scan* scanner, uint64_t count) {
   bool sparse = scanner->options.sparse_blocks;
   size_t chunk = sparse ? scanner->options.chunk_size : EBML_MAX_CHUNK_SIZE;
   if (scanner->seekable && count > chunk) {
+    if (count <= wuffs_base__io_buffer__reader_length(&scanner->stream.src))
+      return ebml_stream_consume(&scanner->stream, count, NULL, NULL);
     uint64_t pos = wuffs_base__io_buffer__reader_position(&scanner->stream.src);
     if (pos > scanner->file_size || count > scanner->file_size - pos) {
       return damage(scanner, "truncated payload");
@@ -797,6 +968,9 @@ static bool finish_track(struct scan* scanner) {
       !(scanner->options.codec_mask & (UINT32_C(1) << t->track.codec))) {
     t->mapped = false;
   }
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  if (t->mapped && t->track.codec == MATROSKA_AC3) scanner->selected_ac3 = true;
+#endif
   // A legacy A_AAC codec ID implies its configuration (mkv_parse_audio_codec
   // in FFmpeg's libavformat/matroskadec.c), so AAC may omit CodecPrivate.
   // PCM, MP3, AC-3 and TrueHD need none: their frames describe themselves.
@@ -810,7 +984,8 @@ static bool finish_track(struct scan* scanner) {
   if (scanner->options.map_all) packaged = !t->unsupported;
   if (scanner->video && t->track.number == scanner->video->number) {
     struct matroska_observer* v = scanner->video;
-    if (t->mapped || !packaged || t->track.codec != MATROSKA_AVC ||
+    if (t->mapped || !packaged ||
+        (t->track.codec != MATROSKA_AVC && t->track.codec != MATROSKA_HEVC) ||
         !v->on_track(v->context, &t->track)) scanner->video = NULL;
   }
   if (scanner->subtitles && t->type == TRACK_TYPE_SUBTITLE) {
@@ -983,7 +1158,7 @@ static void consider_bulk(struct scan* s, uint64_t offset) {
   LARGE_INTEGER now, hz;
   if (s->sample_blocks < 64 || !QueryPerformanceCounter(&now) ||
       !QueryPerformanceFrequency(&hz) ||
-      now.QuadPart - s->sample_begin.QuadPart < hz.QuadPart / 250) return;
+      now.QuadPart - s->sample_begin.QuadPart < hz.QuadPart / (s->preroll ? 40 : 250)) return;
 
   // Upgrade between completed header calls. Keep the stream address,
   // logical position, unread bytes and all parser state unchanged.
@@ -993,13 +1168,37 @@ static void consider_bulk(struct scan* s, uint64_t offset) {
   s->stream.src.data.ptr = s->bulk;
   s->stream.src.data.len = WINDOW;
   s->stream.chunk_size = WINDOW;
-  if (offset <= s->file_size && now.QuadPart - s->sample_begin.QuadPart > hz.QuadPart / 40 &&
+  MS_TRACE(MKV_BULK_BEGIN, offset, s->sample_blocks, s->preroll != NULL, WINDOW);
+  if (!s->preroll && offset <= s->file_size &&
+      now.QuadPart - s->sample_begin.QuadPart > hz.QuadPart / 40 &&
       s->file_size - offset >= 64 * 1024 * 1024) {
+    if (s->video && s->video->directory && s->selected_ac3)
+      s->shared_input = interleave_begin(s->stream.file);
     s->pair.hz = hz.QuadPart;
     s->pair.size = s->file_size;
     s->stream.read_large = refill_read;
     s->stream.large_context = &s->pair;
   }
+}
+
+// Switch back at an element boundary. Retain the unread suffix, never
+// rewind the FILE. The first normal refill can already be small, even if
+// it takes several audio packets to drain the current window.
+static void finish_preroll(struct scan* s) {
+  s->options.bulk_survey = false;
+  s->stream.chunk_size = s->options.chunk_size;
+  if (s->bulk) {
+    wuffs_base__io_buffer* src = &s->stream.src;
+    if (wuffs_base__io_buffer__reader_length(src) > sizeof s->stream.buffer) return;
+    wuffs_base__io_buffer__compact(src);
+    memcpy(s->stream.buffer, s->bulk, src->meta.wi);
+    src->data.ptr = s->stream.buffer;
+    src->data.len = sizeof s->stream.buffer;
+    free(s->bulk);
+    s->bulk = NULL;
+    MS_TRACE(MKV_BULK_END, src->meta.pos, src->meta.wi, 1, s->stream.chunk_size);
+  }
+  s->preroll = NULL;
 }
 #endif
 
@@ -1677,6 +1876,14 @@ static bool dispatch(struct scan* scanner, const struct ebml_element* e) {
         return read_attachments(scanner, e);
       case EBML_ID_CLUSTER:
         if (!scanner->clusters) return start_clusters(scanner, e);
+        if (scanner->video && scanner->video->on_cluster_bytes) {
+          const wuffs_base__io_buffer* src = &scanner->stream.src;
+          if (e->header_offset >= src->meta.pos && e->header_offset - src->meta.pos < src->meta.wi) {
+            size_t i = (size_t)(e->header_offset - src->meta.pos);
+            scanner->video->on_cluster_bytes(scanner->video->directory, scanner->stream.file,
+                e->header_offset, src->data.ptr + i, src->meta.wi - i);
+          }
+        }
         scanner->cluster_offset = e->header_offset;
         // RFC 9559 makes the Timestamp mandatory. FFmpeg's ebml_parse_nest
         // starts each Cluster from its default, 0, so Blocks before the
@@ -2027,9 +2234,9 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
   return matroska_scan_with_observers(input, options, context, on_track, on_packet, NULL, NULL);
 }
 
-bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_options* options,
+static bool scan_with_policy(FILE* input, const struct matroska_scan_options* options,
     void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
-    struct matroska_observer* video, struct matroska_observer* subtitles) {
+    struct matroska_observer* video, struct matroska_observer* subtitles, const bool* preroll) {
   if (video) video->complete = false;
   if (subtitles) subtitles->complete = false;
   if (!options || !on_track || (!on_packet && !options->metadata_only) ||
@@ -2067,6 +2274,16 @@ bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_option
         options->only_track && options->read_payloads && options->allow_inband_avc &&
         !options->metadata_only && !options->sparse_blocks && scanner->seekable)
       scanner->subtitles = subtitles;
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+    if (preroll && *preroll && options->read_payloads && scanner->seekable && options->only_track &&
+        !options->sparse_blocks && !options->read_budget && !options->max_packets &&
+        !options->metadata_only && options->chunk_size == EBML_MAX_CHUNK_SIZE) {
+      scanner->preroll = preroll;
+      scanner->options.bulk_survey = true;
+    }
+#else
+    (void)preroll;
+#endif
     scanner->stream.read_budget = options->read_budget;
     scanner->stream.read_live = options->read_live;
     scanner->stream.read_context = options->read_context;
@@ -2076,6 +2293,9 @@ bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_option
     wuffs_ebml__decoder__set_lenient_element_ids(&scanner->stream.decoder, !options->strict);
     int next = -1;
     while (ok && !scanner->stopped && !(options->cancel && *options->cancel)) {
+#if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+      if (scanner->preroll && !*scanner->preroll) finish_preroll(scanner);
+#endif
       struct ebml_stream* stream = &scanner->stream;
       uint64_t position = wuffs_base__io_buffer__reader_position(&stream->src);
       if (scanner->rescan && scanner->rescan_end && position >= scanner->rescan_end) {
@@ -2140,11 +2360,24 @@ bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_option
   }
   free(scanner->data);
 #if defined(_WIN32) && defined(WUFFS_VP9_VIEWER)
+  interleave_end(scanner->shared_input);
   refill_close(&scanner->pair);
   free(scanner->bulk);
 #endif
   free(scanner);
   return ok;
+}
+
+bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_options* options,
+    void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
+    struct matroska_observer* video, struct matroska_observer* subtitles) {
+  return scan_with_policy(input, options, context, on_track, on_packet, video, subtitles, NULL);
+}
+
+bool matroska_scan_preroll(FILE* input, const struct matroska_scan_options* options,
+    void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
+    const bool* active) {
+  return scan_with_policy(input, options, context, on_track, on_packet, NULL, NULL, active);
 }
 
 bool matroska_scan(FILE* input, size_t chunk_size, void* context,

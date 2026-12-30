@@ -17,8 +17,7 @@ struct avsync_log {
   uint64_t late;      // Presented more than one frame interval after its time.
   double err_sum, err_min, err_max;  // presentation - target media time, ms.
   // Previous samples for rate estimates.
-  double prev_qpc;
-  int64_t prev_media_ns;
+  unsigned prev_starts;
   uint64_t prev_sample_qpc;
   int64_t prev_sample_media;
   uint32_t prev_refresh;
@@ -26,6 +25,13 @@ struct avsync_log {
   uint64_t prev_consumed;
   double prev_consumed_at;
 };
+
+// Rates compare consecutive observations of one audio session. An
+// allocator may reuse the same address for a new session after a seek.
+static inline void avsync_reset_rates(struct avsync_log* log) {
+  log->prev_sample_qpc = 0;
+  log->prev_consumed_at = 0;
+}
 
 
 // Per-picture decoder costs, published by the decoder thread under the
@@ -46,8 +52,16 @@ enum { CATCHUP_SAMPLES = 64 };
 struct video_catchup {
   struct { double time; uint64_t decoded; } samples[CATCHUP_SAMPLES];
   unsigned sample_first, sample_count;
+  bool wall_active;         // Separate from the producer's audio-only skip clock.
   bool jumping;             // A keyframe restart awaits its first picture.
-  uint64_t jump_target;
+  bool measuring;           // Decoder has yet to publish its first output.
+  double retry_after;       // Give ordinary playback at least as much time.
+  uint64_t jump_target, jump_cycle;
+  bool lagging;             // Behind continuously under the same playback clock.
+  double lag_since, peak_lag;
+  int64_t lag_start_ns;
+  bool have_anchor;
+  uint64_t anchor;          // Absolute ordinal of the current provisional seek.
   double jump_time;
   uint64_t jumps;           // Keyframe restarts.
   uint64_t jumped_frames;   // Pictures skipped by them, never decoded.

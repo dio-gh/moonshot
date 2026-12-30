@@ -1,0 +1,85 @@
+// F2 (L2.2 follow-through). AV2 §§7.3.9, 7.4.1, 7.4.3 to 7.4.6, 7.21.5,
+// F.3.3. Re-entry of an extended-layer context after an eligibility change.
+//
+// When the selected operating point excludes this XLayer, or removes some
+// of its (M,T) pairs, after content was decoded, the full bitstream keeps
+// refreshing reference slots that this context no longer sees. Those slots
+// may differ from sequential decoding (§7.3.9.1 l.23632 requires the same
+// slot contents). Re-entry is therefore an ordinary random access at the
+// next CLK, OLK or RAS (§7.4.6 l.23720), with three preparations:
+//  1. Every pending implicit output is flushed first (§7.21.5), exactly as
+//     at the end of the earlier decoding (c20 consumes reentry_flush and
+//     requests pending_flush 1; z31 drains it before any slot changes).
+//  2. RefValid is cleared for each slot written at or before the latest
+//     eligibility change (stale_slots). After a whole-XLayer exclusion
+//     no frame was decoded since, so that is every slot. Slots refreshed
+//     later by still-retained pairs keep their sequential content.
+//  3. The §7.4 initiation is armed (drv.ra_request) so that ra_references!
+//     checks ref_long_term_id against the cleaned slots, an OLK invalidates
+//     the slots it does not refresh and its leading frames are discarded
+//     (§7.4.4 l.23674), and a RAS refreshes every non-listed slot (§7.4.5
+//     l.23707). A listed long-term reference that is no longer available
+//     gives "#AV2 needs earlier random access" (l.23703-23705), as for a
+//     fresh instance started at the same access point.
+
+// Record an eligibility change after decoding. Called
+// before any slot of a removed pair can be refreshed.
+pri func decoder.layer_mark_stale!() {
+    this.obu.layers.reentry_stale = true
+    this.obu.layers.stale_slots = 0xFFFF
+}
+
+// No assumption about frame-counter age or wrapping is needed.
+pri func decoder.layer_slot_refreshed!(slot: base.u32[..= 15]) {
+    this.obu.layers.stale_slots &= 0xFFFF ^ ((1 as base.u32) << args.slot)
+}
+
+// The stale context reopens at the access point OBU being routed. Runs
+// before its frame header is parsed and before ra_obu!.
+pri func decoder.layer_reentry!() {
+    var i : base.u32
+    var valid : base.u32
+    var kept : base.bool
+
+    i = 0
+    while i < 16 {
+        if this.fh.ref_valid[i] <> 0 {
+            valid |= (1 as base.u32) << i
+            if ((this.obu.layers.stale_slots >> i) & 1) <> 0 {
+                this.fh.ref_valid[i] = 0
+            } else {
+                kept = true
+            }
+        }
+        i += 1
+    }
+    // E2 (round 3): with no slot left (always so after a whole-XLayer
+    // exclusion) nothing saved can be reinterpreted, exactly as for a
+    // fresh instance at this access point. Mark the stores unconfigured so
+    // that z31 admits a changed geometry for an OLK / RAS and z30
+    // drv_open_key! uses the normal "@AV2 expand buffers" retry
+    // (fresh_entry). The F2 flush still drains first: z31 runs it before
+    // drv_open_key!, decode_step! refuses while outputs are pending, and
+    // drv_compute_layout! refuses to reconfigure with pending_output <> 0.
+    // Retained slots keep stores_configured, so the geometry refusal stays.
+    if not kept {
+        this.drv.stores_configured = false
+    }
+    // An OLK seen before the change must not limit or invalidate later.
+    this.fh.olk_encountered = false
+    i = 0
+    while i < 8 {
+        this.fh.olk_refresh[i] = 0
+        i += 1
+    }
+    this.obu.layers.reentry_valid = valid
+    this.obu.layers.reentry_flush = true
+    this.obu.layers.reentry_stale = false
+    // §7.4 initiation for this access point only (z32 ra_obu! clears
+    // ra_request at the next temporal delimiter).
+    this.drv.ra_delimited = false
+    this.drv.ra_dropping = false
+    this.drv.ra_request = true
+    this.drv.ra_seen = false
+    this.drv.ra_discard = false
+}

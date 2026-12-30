@@ -1,0 +1,359 @@
+// §6.4.1 and §7.3.8.3 bind each SH to the information that was
+// available before it. Rows 32*id + [0..30] are global records,
+// 32*id + 31 the one local record for the selected XLayer. Parsing
+// another record with the same XLayer must not overwrite those facts.
+pri const LAYER_FLAGS : base.u32 = 0
+pri const LAYER_M_MAP : base.u32 = 1
+pri const LAYER_T_MAP : base.u32 = 2
+pri const LAYER_AUX : base.u32 = 3
+pri const LAYER_TYPES : base.u32 = 4 // two words, four auxiliary types each
+pri const LAYER_PTL : base.u32 = 6
+pri const LAYER_WIDTH : base.u32 = 7
+pri const LAYER_HEIGHT : base.u32 = 8
+pri const LAYER_DEPTH : base.u32 = 9
+pri const LAYER_CHROMA : base.u32 = 10
+pri const LAYER_LEFT : base.u32 = 11
+pri const LAYER_RIGHT : base.u32 = 12
+pri const LAYER_TOP : base.u32 = 13
+pri const LAYER_BOTTOM : base.u32 = 14
+pri const LAYER_X_MAP : base.u32 = 15
+pri const LAYER_READY : base.u32 = 1
+pri const LAYER_EMBEDDED : base.u32 = 2
+pri const LAYER_REP : base.u32 = 4
+pri const LAYER_FORMAT : base.u32 = 8
+pri const LAYER_CROP : base.u32 = 16
+pri const LAYER_GLOBAL : base.u32 = 32
+pri const LAYER_DOH : base.u32 = 64
+
+pri func decoder.capture_lcr!(id: base.u32[..= 7], x: base.u32[..= 31], g: base.u32[..= 1]) {
+    var row : base.u32[..= 255]
+    var x : base.u32[..= 31]
+    var g : base.u32[..= 1]
+    var i : base.u32
+    var flags : base.u32
+    var body : base.bool
+    var ptl : base.bool
+    var m : base.u32
+    var t : base.u32
+    var aux : base.u32
+    var kind : base.u32[..= 255]
+    var bit : base.u32
+    var shift : base.u32[..= 24]
+
+    x = args.x
+    g = args.g
+    flags = LAYER_READY
+    if g == 0 {
+        row = (32 * args.id) + 31
+        body = true
+        ptl = this.obu.lcr.lcr_profile_tier_level_info_present_flag[x] <> 0
+    } else {
+        row = (32 * args.id) + x
+        flags |= LAYER_GLOBAL
+        if this.obu.lcr.lcr_doh_constraint_flag[args.id] <> 0 {
+            flags |= LAYER_DOH
+        }
+        flags |= (this.obu.lcr.lcr_global_purpose_id[args.id] as base.u32) << 8
+        body = this.obu.lcr.lcr_global_payload_present_flag[args.id] <> 0
+        ptl = this.obu.lcr.lcr_seq_profile_tier_level_info_present_flag[args.id] <> 0
+    }
+    while i < 17 {
+        this.obu.layers.lcr[row][i] = 0
+        i += 1
+    }
+    if g == 1 {
+        this.obu.layers.lcr[row][LAYER_X_MAP] = this.obu.lcr.lcr_xlayer_map[args.id]
+    }
+    if ptl {
+        this.obu.layers.lcr[row][LAYER_PTL] = 1 |
+                ((this.obu.lcr.lcr_seq_profile_idc[x] as base.u32) << 11) |
+                ((this.obu.lcr.lcr_max_level_idx[x] as base.u32) << 6) |
+                ((this.obu.lcr.lcr_tier_flag[x] as base.u32) << 5) |
+                ((this.obu.lcr.lcr_max_mlayer_count[x] as base.u32) << 2)
+    }
+    if body and (this.obu.lcr.lcr_xlayer_color_info_present_flag[g][x] <> 0) {
+        this.obu.layers.lcr[row][LAYER_COLOUR] = LAYER_HAS_COLOUR |
+                (this.obu.lcr.layer_color_primaries[g][x] as base.u32) |
+                ((this.obu.lcr.layer_transfer_characteristics[g][x] as base.u32) << 8) |
+                ((this.obu.lcr.layer_matrix_coefficients[g][x] as base.u32) << 16) |
+                ((this.obu.lcr.layer_full_range_flag[g][x] as base.u32) << 24)
+    }
+    if body and (this.obu.lcr.lcr_xlayer_purpose_present_flag[g][x] <> 0) {
+        flags |= (this.obu.lcr.lcr_xlayer_purpose_id[g][x] as base.u32) << 16
+    }
+    if body and (this.obu.lcr.lcr_rep_info_present_flag[g][x] <> 0) {
+        flags |= LAYER_REP
+        this.obu.layers.lcr[row][LAYER_WIDTH] = this.obu.lcr.lcr_max_pic_width[g][x]
+        this.obu.layers.lcr[row][LAYER_HEIGHT] = this.obu.lcr.lcr_max_pic_height[g][x]
+        if this.obu.lcr.lcr_format_info_present_flag[g][x] <> 0 {
+            flags |= LAYER_FORMAT
+            this.obu.layers.lcr[row][LAYER_DEPTH] = this.obu.lcr.lcr_bit_depth_idc[g][x]
+            this.obu.layers.lcr[row][LAYER_CHROMA] = this.obu.lcr.lcr_chroma_format_idc[g][x]
+        }
+        if this.obu.lcr.lcr_cropping_window_present_flag[g][x] <> 0 {
+            flags |= LAYER_CROP
+            this.obu.layers.lcr[row][LAYER_LEFT] = this.obu.lcr.lcr_cropping_win_left_offset[g][x]
+            this.obu.layers.lcr[row][LAYER_RIGHT] = this.obu.lcr.lcr_cropping_win_right_offset[g][x]
+            this.obu.layers.lcr[row][LAYER_TOP] = this.obu.lcr.lcr_cropping_win_top_offset[g][x]
+            this.obu.layers.lcr[row][LAYER_BOTTOM] = this.obu.lcr.lcr_cropping_win_bottom_offset[g][x]
+        }
+    }
+    if body and (this.obu.lcr.lcr_embedded_layer_info_present_flag[g][x] <> 0) {
+        flags |= LAYER_EMBEDDED
+        m = this.obu.lcr.lcr_mlayer_map[g][x] as base.u32
+        i = 0
+        while i < 8 {
+            bit = (1 as base.u32) << i
+            if (m & bit) <> 0 {
+                t |= ((this.obu.lcr.lcr_tlayer_map[g][x][i] as base.u32) & 15) << (4 * i)
+                if this.obu.lcr.lcr_layer_type[g][x][i] <> 0 {
+                    aux |= bit
+                    kind = 255
+                    if (this.obu.lcr.lcr_layer_type[g][x][i] as base.u32) == AUX_LAYER {
+                        kind = this.obu.lcr.lcr_auxiliary_type[g][x][i] as base.u32
+                    }
+                    shift = 8 * (i & 3)
+                    this.obu.layers.lcr[row][LAYER_TYPES + (i >> 2)] |= kind << shift
+                }
+            }
+            i += 1
+        }
+        this.obu.layers.lcr[row][LAYER_M_MAP] = m
+        this.obu.layers.lcr[row][LAYER_T_MAP] = t
+        this.obu.layers.lcr[row][LAYER_AUX] = aux
+    }
+    this.obu.layers.lcr[row][LAYER_FLAGS] = flags
+}
+
+// §6.4.1. Bind on SH receipt, not at a later frame that may encounter
+// an unrelated LCR. Local takes precedence over global for the same ID.
+pri func decoder.bind_lcr!(slot: base.u32[..= 15]) {
+    var id : base.u32[..= 7]
+    var x : base.u32[..= 31]
+    var src : base.u32[..= 255]
+    var dst : base.u32[..= 271]
+    var i : base.u32
+    id = this.obu.rx_seq.seq_lcr_id
+    x = this.obu.obu_xlayer_id
+    dst = 256 + args.slot
+    this.obu.layers.lcr[dst][LAYER_FLAGS] = 0
+    if id <> 0 {
+        src = (32 * id) + 31
+        if (this.obu.layers.lcr[src][LAYER_FLAGS] & LAYER_READY) == 0 {
+            src = 0
+            if (this.obu.lcr.lcr_global_valid[id] <> 0) and
+                    ((this.obu.lcr.lcr_xlayer_map[id] & ((1 as base.u32) << x)) <> 0) {
+                src = (32 * id) + x
+            }
+        }
+        while i < 17 {
+            this.obu.layers.lcr[dst][i] = this.obu.layers.lcr[src][i]
+            i += 1
+        }
+    }
+}
+
+pri func decoder.check_active_lcr() base.status {
+    var row : base.u32[..= 271]
+    var flags : base.u32
+    var p : base.u32
+    if this.seq.seq_lcr_id == 0 {
+        return ok
+    }
+    row = 256 + this.obu.active_seq_slot
+    flags = this.obu.layers.lcr[row][LAYER_FLAGS]
+    if (flags & LAYER_READY) == 0 {
+        return "#bad AV2 bitstream"
+    }
+    p = this.obu.layers.lcr[row][LAYER_PTL]
+    if (p <> 0) and ((this.seq.seq_profile_idc > (p >> 11)) or
+            (this.seq.seq_level_idx > ((p >> 6) & 31)) or
+            (this.seq.seq_tier > ((p >> 5) & 1)) or
+            (this.seq.seq_max_mlayer_cnt > ((p >> 2) & 7))) {
+        return "#bad AV2 bitstream"
+    }
+    if (flags & LAYER_REP) <> 0 {
+        if (this.obu.layers.lcr[row][LAYER_WIDTH] <> (this.seq.max_frame_width_minus_1 + 1)) or
+                (this.obu.layers.lcr[row][LAYER_HEIGHT] <> (this.seq.max_frame_height_minus_1 + 1)) {
+            return "#bad AV2 bitstream"
+        }
+        if ((flags & LAYER_FORMAT) <> 0) and
+                ((this.obu.layers.lcr[row][LAYER_DEPTH] <> this.seq.bit_depth_idc) or
+                (this.obu.layers.lcr[row][LAYER_CHROMA] <> this.seq.chroma_format_idc)) {
+            return "#bad AV2 bitstream"
+        }
+        if (flags & LAYER_CROP) <> 0 {
+            if (not this.seq.seq_cropping_window_present_flag) or
+                    (this.obu.layers.lcr[row][LAYER_LEFT] <> this.seq.seq_cropping_win_left_offset) or
+                    (this.obu.layers.lcr[row][LAYER_RIGHT] <> this.seq.seq_cropping_win_right_offset) or
+                    (this.obu.layers.lcr[row][LAYER_TOP] <> this.seq.seq_cropping_win_top_offset) or
+                    (this.obu.layers.lcr[row][LAYER_BOTTOM] <> this.seq.seq_cropping_win_bottom_offset) {
+                return "#bad AV2 bitstream"
+            }
+        } else if this.seq.seq_cropping_window_present_flag {
+            return "#bad AV2 bitstream"
+        }
+    }
+    return ok
+}
+
+// §6.6 and §6.8.2. The decoding context is per XLayer, while MSDO
+// constraints apply to the active multistream operation.
+pri func decoder.check_multistream_layer() base.status {
+    var i : base.u32
+    var x : base.u32
+    var mask : base.u32
+    var row : base.u32[..= 271]
+    var flags : base.u32
+    var p : base.u32
+    if not this.obu.multi_stream_decoder_mode {
+        return ok
+    }
+    i = this.xlayer_stream_id(xlayer_id: this.obu.obu_xlayer_id)
+    if (not this.obu.msdo_seen) or (i >= 4) {
+        return "#bad AV2 bitstream"
+    }
+    if (this.seq.seq_profile_idc > (this.obu.sub_stream_max_profile[i] as base.u32)) or
+            (this.seq.seq_level_idx > (this.obu.sub_stream_max_level[i] as base.u32)) or
+            (this.seq.seq_tier > (this.obu.sub_stream_max_tier[i] as base.u32)) or
+            ((not this.seq.monotonic_output_order_flag) and (not this.obu.multistream_doh_constraint_flag)) {
+        return "#bad AV2 bitstream"
+    }
+    row = 256 + this.obu.active_seq_slot
+    flags = this.obu.layers.lcr[row][LAYER_FLAGS]
+    if (flags & LAYER_GLOBAL) == 0 {
+        return ok
+    }
+    if (((flags & LAYER_DOH) <> 0) and (not this.obu.multistream_doh_constraint_flag)) or
+            (((flags & LAYER_DOH) == 0) and this.obu.multistream_doh_constraint_flag) {
+        return "#bad AV2 bitstream"
+    }
+    p = this.obu.layers.lcr[row][LAYER_PTL]
+    if (p <> 0) and (((p >> 11) <> (this.obu.sub_stream_max_profile[i] as base.u32)) or
+            (((p >> 6) & 31) <> (this.obu.sub_stream_max_level[i] as base.u32)) or
+            (((p >> 5) & 1) <> (this.obu.sub_stream_max_tier[i] as base.u32))) {
+        return "#bad AV2 bitstream"
+    }
+    i = 0
+    while i < 4 {
+        if i >= (this.obu.num_streams_minus_2 + 2) {
+            break
+        }
+        x = this.obu.sub_xlayer_id[i] as base.u32
+        if x >= 31 {
+            return "#bad AV2 bitstream"
+        }
+        mask |= (1 as base.u32) << x
+        i += 1
+    }
+    if mask <> this.obu.layers.lcr[row][LAYER_X_MAP] {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// Tag bits 0..4, 5..7, 8..9 are X/M/T. Bit 16 marks auxiliary,
+// bits 24..31 give its type. Stash tags at the same instant as samples
+// so later parameter sets cannot alter a queued implicit output.
+pri func decoder.output_layer_policy!() base.status {
+    var row : base.u32[..= 271]
+    var flags : base.u32
+    var m : base.u32[..= 7]
+    var t : base.u32[..= 3]
+    var tag : base.u32
+    var aux : base.u32[..= 255]
+    var bit : base.u32
+    var slot : base.u32[..= 15]
+    slot = this.obu.active_seq_slot
+    row = 256 + slot
+    m = this.obu.obu_mlayer_id
+    t = this.obu.obu_tlayer_id
+    tag = this.obu.obu_xlayer_id | (m << 5) | (t << 8)
+    if this.obu.layers.selected and
+            (not this.layer_map_closed(mlayers: this.obu.layers.op_mlayers, pairs: this.obu.layers.op_mask)) {
+        return "#bad AV2 bitstream"
+    }
+    if this.seq.seq_lcr_id <> 0 {
+        flags = this.obu.layers.lcr[row][LAYER_FLAGS]
+        if ((flags & LAYER_READY) == 0) or
+                (this.obu.obu_xlayer_id <> (this.obu.seq_store_xlayer_id[slot] as base.u32)) {
+            return "#bad AV2 bitstream"
+        }
+        if (flags & LAYER_EMBEDDED) <> 0 {
+            bit = (1 as base.u32) << m
+            if ((this.obu.layers.lcr[row][LAYER_M_MAP] & bit) == 0) or
+                    ((this.obu.layers.lcr[row][LAYER_T_MAP] & ((1 as base.u32) << ((4 * m) + t))) == 0) or
+                    (not this.layer_map_closed(mlayers: this.obu.layers.lcr[row][LAYER_M_MAP],
+                            pairs: this.obu.layers.lcr[row][LAYER_T_MAP])) {
+                return "#bad AV2 bitstream"
+            }
+            if (this.obu.layers.lcr[row][LAYER_AUX] & bit) <> 0 {
+                aux = (this.obu.layers.lcr[row][LAYER_TYPES + (m >> 2)] >> (8 * (m & 3))) & 255
+                tag |= 0x1_0000 | (aux << 24)
+            }
+        }
+    }
+    this.obu.layers.current_tag = tag
+    this.obu.layers.current_colour = this.current_layer_colour(row: row, m: m)
+    this.obu.layers.current_sar = (this.ci_param(m: m, which: 7) as base.u64) |
+            ((this.ci_param(m: m, which: 8) as base.u64) << 32)
+    return ok
+}
+
+// §7.21.1 filtering changes only the presentation batch. Auxiliary
+// reconstructions and their reference lifetimes are independent of it.
+pri func decoder.filter_layer_outputs!() base.status {
+    var i : base.u32
+    var n : base.u32
+    var p : base.u32
+    var tag : base.u32
+    if this.order.count > 17 {
+        return "#bad AV2 call sequence"
+    }
+    while i < 17 {
+        if i >= this.order.count {
+            break
+        }
+        p = this.order.picture_slot[i] as base.u32
+        if p > 16 {
+            return "#bad AV2 call sequence"
+        }
+        tag = this.obu.layers.current_tag
+        if p < 16 {
+            tag = this.obu.layers.ref_tag[p]
+        }
+        if ((tag & 0x1_0000) <> 0) and
+                ((not this.obu.layers.output_auxiliary) or ((tag >> 24) > 3)) {
+            i += 1
+            continue
+        }
+        if this.obu.layers.output_selected and
+                ((this.obu.layers.output_mlayers & ((1 as base.u32) << ((tag >> 5) & 7))) == 0) {
+            i += 1
+            continue
+        }
+        if n >= 17 {
+            return "#bad AV2 call sequence"
+        }
+        this.obu.layers.output_tag[n] = tag
+        this.obu.layers.output_colour[n] = this.obu.layers.current_colour
+        this.obu.layers.output_sar[n] = this.obu.layers.current_sar
+        if p < 16 {
+            this.obu.layers.output_colour[n] = this.obu.layers.ref_colour[p]
+            this.obu.layers.output_sar[n] = this.obu.layers.ref_sar[p]
+        }
+        this.order.picture_slot[n] = this.order.picture_slot[i]
+        this.order.grain_slot[n] = this.order.grain_slot[i]
+        n += 1
+        i += 1
+    }
+    this.order.count = n
+    return ok
+}
+
+pri func decoder.next_layer_tag() base.u32 {
+    if (this.fs.pending_output == 0) or (this.fs.output_cursor >= 17) {
+        return 0xFFFF_FFFF
+    }
+    return this.obu.layers.output_tag[this.fs.output_cursor]
+}

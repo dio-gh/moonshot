@@ -1,0 +1,235 @@
+// Owner: TC. §5.20.8.2 transform_type( x4, y4, txSz, eob ) with the §8.3.2
+// CDF selection for lossless_inter_tx_type, is_long_side_dct,
+// inter_tx_type, inter_tx_type_offset, intra_tx_type, sec_tx_type and
+// most_probable_stx_set. Called by decoder.coeffs! for luma.
+//
+// Outputs: this.coeff.tx_type (TxType), sec_tx_type, most_probable_stx_set
+// (0 when not read) and the block-local TxTypes over the transform block.
+
+pri func decoder.transform_type!(src: roslice base.u8, x4: base.u32, y4: base.u32,
+        tx_sz: base.u32[..= 24], eob: base.u32[..= 1024]) base.status {
+    var set : base.u32[..= 8]
+    var tx_type : base.u32[..= 15]
+    var inter : base.u32[..= 1]
+    var sym : base.u32[..= 7]
+    var off : base.u32[..= 7]
+    var is_long : base.u32[..= 1]
+    var wide : base.u32[..= 1]
+    var long_set : base.bool
+    var sqr : base.u32[..= 4]
+    var bwl : base.u32[..= 5]
+    var e1 : base.u32[..= 1023]
+    var eoby : base.u32[..= 1023]
+    var eobx : base.u32
+    var diag : base.u32
+    var ctx : base.u32[..= 2]
+    var ctx2 : base.u32[..= 2]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var size_info : base.u32[..= 3]
+    var intra_dir : base.u32[..= 12]
+    var dir : base.u32[..= 13]
+    var large : base.bool
+    var eob_lim : base.u32
+    var allow_ist : base.bool
+    var sec : base.u32[..= 7]
+    var mps : base.u32[..= 7]
+    var i : base.u32
+    var j : base.u32
+    var t8 : base.u8
+
+    if args.eob < 1 {
+        return "#bad AV2 call sequence"
+    }
+    set = this.coeff.get_tx_set(tx_sz: args.tx_sz, plane: 0)
+    w = TX_WIDTH[args.tx_sz]
+    h = TX_HEIGHT[args.tx_sz]
+    sqr = TX_SIZE_SQR[args.tx_sz]
+    inter = 0
+    if this.coeff.is_inter {
+        inter = 1
+    }
+    tx_type = DCT_DCT
+    if this.coeff.fsc_mode {
+        tx_type = IDTX
+    } else if (not this.coeff.is_inter) and (args.eob == 1) {
+        tx_type = DCT_DCT
+    } else if this.coeff.lossless and this.coeff.is_inter {
+        if args.tx_sz == TX_4X4 {
+            // lossless_inter_tx_type: TileLosslessInterTxTypeCdf.
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_LOSSLESS_INTER_TX_TYPE][..] as ptr array[9] base.u16, n: 2)
+            if sym <> 0 {
+                tx_type = IDTX
+            }
+        } else {
+            tx_type = IDTX
+        }
+    } else if (set > 0) and (not this.coeff.lossless) and
+            (not ((this.coeff.reduced_tx_set == 2) and (not this.coeff.is_inter))) {
+        long_set = (set == TX_SET_WIDE_64) or (set == TX_SET_WIDE_32) or
+                (set == TX_SET_HIGH_64) or (set == TX_SET_HIGH_32)
+        wide = 1
+        if (set == TX_SET_WIDE_64) or (set == TX_SET_WIDE_32) {
+            wide = 0
+        }
+        is_long = 1
+        if (set == TX_SET_WIDE_32) or (set == TX_SET_HIGH_32) {
+            // is_long_side_dct: TileIsLongSideDctCdf[ is_inter ].
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_IS_LONG_SIDE_DCT + inter][..] as ptr array[9] base.u16, n: 2)
+            is_long = sym & 1
+        }
+        if this.coeff.is_inter {
+            // Contexts of §8.3.2 inter_tx_type / inter_tx_type_offset.
+            bwl = TX_WIDTH_LOG2[args.tx_sz].min(no_more_than: 5)
+            e1 = args.eob - 1
+            eoby = e1 >> bwl
+            eobx = e1 ~mod- (eoby << bwl)
+            diag = eobx ~mod+ eoby
+            ctx = 0
+            if diag < 2 {
+                ctx = 1
+            } else if (diag ~mod+ 4) > (w.min(no_more_than: 32) + h.min(no_more_than: 32)) {
+                ctx = 2
+            }
+            ctx2 = 0
+            if diag < 2 {
+                ctx2 = 1
+            } else if (diag ~mod+ 4) > (w + h) {
+                ctx2 = 2
+            }
+            if long_set {
+                // TileInterTxTypeLongCdf[ ctx ][ sqrSz ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTER_TX_TYPE_LONG + (ctx * 4) + sqr.min(no_more_than: 3)][..] as ptr array[9] base.u16,
+                        n: 4)
+                tx_type = TX_TYPE_INV_LONG[is_long][wide][sym & 3]
+            } else if set == TX_SET_INTER_1 {
+                // TileInterTxTypeSet1Cdf[ ctx ][ sqrSz ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTER_TX_TYPE_SET_1 + (ctx * 2) + sqr.min(no_more_than: 1)][..] as ptr array[9] base.u16,
+                        n: 2)
+                if sym == 0 {
+                    off = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTER_TX_TYPE_INDEX_SET_1 + ctx2][..] as ptr array[9] base.u16,
+                            n: 8)
+                } else {
+                    off = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTER_TX_TYPE_OFFSET_SET_1 + ctx2][..] as ptr array[9] base.u16,
+                            n: 8)
+                }
+                tx_type = TX_TYPE_INTER_INV_SET1[((sym & 1) * 8) + off]
+            } else if set == TX_SET_INTER_2 {
+                // TileInterTxTypeSet2Cdf[ ctx ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTER_TX_TYPE_SET_2 + ctx][..] as ptr array[9] base.u16,
+                        n: 2)
+                if sym == 0 {
+                    off = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTER_TX_TYPE_INDEX_SET_2 + ctx2][..] as ptr array[9] base.u16,
+                            n: 8)
+                } else {
+                    off = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTER_TX_TYPE_OFFSET_SET_2 + ctx2][..] as ptr array[9] base.u16,
+                            n: 4)
+                }
+                tx_type = TX_TYPE_INTER_INV_SET2[((sym & 1) * 8) + off]
+            } else if set == TX_SET_DCT_IDTX {
+                // TileInterTxTypeSet3Cdf[ ctx ][ sqrSz ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTER_TX_TYPE_SET_3 + (ctx * 4) + sqr.min(no_more_than: 3)][..] as ptr array[9] base.u16,
+                        n: 2)
+                tx_type = TX_TYPE_INTER_INV_SET3[sym & 1]
+            } else {
+                // TX_SET_DCT_IDTX_IDDCT: TileInterTxTypeSet4Cdf[ ctx ][ sqrSz ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTER_TX_TYPE_SET_4 + (ctx * 4) + sqr.min(no_more_than: 3)][..] as ptr array[9] base.u16,
+                        n: 4)
+                tx_type = TX_TYPE_INTER_INV_SET4[sym & 3]
+            }
+        } else {
+            // intra_tx_type, Table 8.2.
+            if long_set {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_INTRA_TX_TYPE_LONG + sqr.min(no_more_than: 3)][..] as ptr array[9] base.u16,
+                        n: 4)
+                tx_type = TX_TYPE_INV_LONG[is_long][wide][sym & 3]
+            } else {
+                if set == TX_SET_INTRA_1 {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTRA_TX_TYPE_SET_1 + sqr.min(no_more_than: 2)][..] as ptr array[9] base.u16,
+                            n: 7)
+                } else {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_INTRA_TX_TYPE_SET_2 + sqr.min(no_more_than: 2)][..] as ptr array[9] base.u16,
+                            n: 2)
+                }
+                size_info = SIZE_CLASS[args.tx_sz]
+                dir = this.coeff.luma_intra_dir(tx_sz: args.tx_sz)
+                intra_dir = dir.min(no_more_than: 12)
+                tx_type = MD_IDX_TO_TYPE[size_info][intra_dir][sym.min(no_more_than: 6)]
+            }
+        }
+    }
+    this.coeff.tx_type = tx_type
+
+    // Secondary transform (IST) syntax.
+    large = (w >= 8) and (h >= 8)
+    if not large {
+        eob_lim = IST_4X4_HEIGHT
+    } else if (args.tx_sz == TX_8X8) or (tx_type == ADST_ADST) {
+        eob_lim = IST_8X8_HEIGHT_RED
+    } else {
+        eob_lim = IST_8X8_HEIGHT
+    }
+    if this.coeff.is_inter {
+        allow_ist = this.coeff.enable_inter_ist and (args.eob > 3) and (tx_type == DCT_DCT) and
+                (w >= 16) and (h >= 16)
+    } else {
+        allow_ist = this.coeff.enable_intra_ist and (args.eob <> 1)
+    }
+    allow_ist = allow_ist and (not this.coeff.lossless) and
+            ((tx_type == ADST_ADST) or (tx_type == DCT_DCT)) and
+            (this.coeff.y_mode <> PAETH_PRED) and (args.eob <= eob_lim)
+    sec = 0
+    mps = 0
+    if allow_ist {
+        // sec_tx_type: TileSecTxTypeCdf[ is_inter ][ Tx_Size_Sqr[ txSz ] ].
+        sec = this.sym.read_symbol!(src: args.src,
+                cdf: this.cdf.tile[CDF_SEC_TX_TYPE + (inter * 5) + sqr][..] as ptr array[9] base.u16,
+                n: 4)
+        if (sec <> 0) and (not this.coeff.is_inter) {
+            if (tx_type == ADST_ADST) and large {
+                mps = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_MOST_PROBABLE_STX_SET_ADST][..] as ptr array[9] base.u16,
+                        n: 4)
+            } else {
+                mps = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_MOST_PROBABLE_STX_SET][..] as ptr array[9] base.u16,
+                        n: 7)
+            }
+        }
+    }
+    this.coeff.sec_tx_type = sec & 3
+    this.coeff.most_probable_stx_set = mps.min(no_more_than: 6)
+
+    // TxTypes[ y4 + j ][ x4 + i ] = TxType over the transform block.
+    t8 = (tx_type & 15) as base.u8
+    i = 0
+    while i < 16 {
+        if i >= (w >> 2) {
+            break
+        }
+        j = 0
+        while j < 16 {
+            if j >= (h >> 2) {
+                break
+            }
+            this.coeff.tx_types[this.coeff.blk_index(row: args.y4 ~mod+ j, col: args.x4 ~mod+ i)] = t8
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}

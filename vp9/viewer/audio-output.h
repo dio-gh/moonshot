@@ -9,6 +9,13 @@
 
 struct audio_output;
 struct video_index;
+#ifdef WUFFS_VIEWER_WAVE
+struct wave_feed;
+// UI thread only. A producer may lend one packet at a time to the
+// selected source's analysis worker. Never touches the render thread.
+bool audio_output_wave_ready(struct audio_output* audio);
+void audio_output_wave_bind(struct audio_output* audio, struct wave_feed* feed, uint64_t id);
+#endif
 
 struct audio_route;
 enum audio_route_state { AUDIO_ROUTE_PENDING, AUDIO_ROUTE_OPEN, AUDIO_ROUTE_MUTED, AUDIO_ROUTE_ABSENT };
@@ -82,6 +89,9 @@ struct audio_choices {
   struct audio_choice tracks[AUDIO_CHOICE_LIMIT];
   unsigned count, selected;
   bool incomplete;  // Truncation prevents unique cross-segment matching.
+  // From the same survey. Only attach text to an unambiguous video.
+  bool video_present;
+  char video_name[128];
 };
 
 struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode);

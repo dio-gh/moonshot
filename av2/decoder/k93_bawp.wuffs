@@ -1,0 +1,240 @@
+// §7.13.3.25 and §7.13.3.26. The same template estimator serves
+// adaptive inter prediction and intra-frame morphological prediction.
+// Both take sample coordinates; the source is anchored on the luma MI.
+pri func decoder.mc_adapt!(store: slice base.u8, wb: roslice base.u8, plane: base.u32[..= 2],
+        x: base.u32[..= 65792], y: base.u32[..= 65792], w: base.u32[1 ..= 256], h: base.u32[1 ..= 256],
+        sx: base.u32[..= 1], sy: base.u32[..= 1], morph: base.bool) base.status {
+    var ref_cell : base.u32
+    var ref : base.u32
+    var slot : base.u32[..= 15]
+    var pw : base.u32
+    var ph : base.u32
+    var dist : base.i64
+    var scale : base.i64[0 ..= 4]
+    var qx : base.i64
+    var qy : base.i64
+    var x : base.u32[0 ..= 65535]
+    var y : base.u32[0 ..= 65535]
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var w : base.u32[..= 16]
+    var h : base.u32[..= 16]
+    var n : base.u32[..= 16]
+    var m : base.u32[..= 16]
+    var cnt : base.u32[..= 32]
+    var pos : base.u32
+    var dx : base.u32[..= 15]
+    var dy : base.u32[..= 15]
+    var rx : base.u32
+    var ry : base.u32
+    var px : base.u32
+    var py : base.u32
+    var a : base.u64[..= 65535]
+    var b : base.u64[..= 65535]
+    var sum_x : base.u64
+    var sum_y : base.u64
+    var sum_xx : base.u64
+    var sum_xy : base.u64
+    var num : base.i64
+    var den : base.u64
+    var alpha : base.i64[-511 ..= 511]
+    var beta : base.i64[-0x7FFF_FFFF ..= 0x7FFF_FFFF]
+    var diff : base.i64[-0x7FFF_FFFF ..= 0x7FFF_FFFF]
+    var i : base.u32
+    var j : base.u32
+    var cell : base.u32
+    var pred : base.i64
+    var value : base.u32
+    var max_value : base.u32
+
+
+    cell = this.fs.cur_cell
+    ref_cell = cell
+    ref = this.mv.ref_frame[0]
+    if not args.morph {
+        if (ref >= 7) or (ref >= this.fh.num_total_refs) {
+            return "#bad AV2 bitstream"
+        }
+        slot = this.fh.ref_frame_idx[ref]
+        ref_cell = this.fs.ref_cell[slot]
+        if (ref_cell == cell) or (((this.fs.valid_slots >> slot) & 1) == 0) or (this.fh.ref_valid[slot] == 0) {
+            return "#bad AV2 bitstream"
+        }
+    }
+    // Combine to_fullmv and the floor shift for subsampled coordinates.
+    qx = ((this.tile.mi_col * 32) as base.i64) + (this.mv.block_mvs[0][1] as base.i64)
+    qy = ((this.tile.mi_row * 32) as base.i64) + (this.mv.block_mvs[0][0] as base.i64)
+    qx += 3
+    qy += 3
+    if (this.mv.block_mvs[0][1] as base.i64) >= 0 {
+        qx += 1
+    }
+    if (this.mv.block_mvs[0][0] as base.i64) >= 0 {
+        qy += 1
+    }
+    if (qx < 8) or (qx >= 524288) or (qy < 8) or (qy >= 524288) {
+        return "#bad AV2 bitstream"
+    }
+
+    x = (qx as base.u32) >> (3 + args.sx)
+    y = (qy as base.u32) >> (3 + args.sy)
+    pw = (this.tile.mi_cols * 4) >> args.sx
+    ph = (this.tile.mi_rows * 4) >> args.sy
+    bw = args.w.min(no_more_than: pw ~sat- args.x)
+    bh = args.h.min(no_more_than: ph ~sat- args.y)
+    if (bw == 0) or (bh == 0) or (x == 0) or (y == 0) or ((x + bw) > pw) or ((y + bh) > ph) or
+            (this.tile.avail_u and (args.y == 0)) or (this.tile.avail_l and (args.x == 0)) {
+        return "#bad AV2 bitstream"
+    }
+    if (not args.morph) and (((x + bw) > ((this.fh.ref_mi_cols[slot] * 4) >> args.sx)) or
+            ((y + bh) > ((this.fh.ref_mi_rows[slot] * 4) >> args.sy))) {
+        return "#bad AV2 bitstream"
+    }
+    w = bw.min(no_more_than: 16)
+    h = bh.min(no_more_than: 16)
+    if args.plane > 0 {
+        w = w.min(no_more_than: 8)
+        h = h.min(no_more_than: 8)
+    }
+    if w == 12 {
+        w = 8
+    }
+    if h == 12 {
+        h = 8
+    }
+    if this.tile.avail_u and this.tile.avail_l {
+        if (w == 16) and (h == 16) {
+            n = 16
+            m = 16
+        } else if (w > 4) and (h > 4) {
+            n = 8
+            m = 8
+        } else if (w < 16) and (h < 16) {
+            n = 4
+            m = 4
+        } else if w == 16 {
+            n = 16
+        } else {
+            m = 16
+        }
+    } else if this.tile.avail_u {
+        n = w
+    } else if this.tile.avail_l {
+        m = h
+    }
+    if (n > w) or (m > h) {
+        return "#bad AV2 bitstream"
+    }
+    cnt = n + m
+    while (i < cnt) and (i < 32) {
+        if i < n {
+            if n == 0 {
+                return "#bad AV2 bitstream"
+            }
+            pos = ((w / n) >> 1) + ((w / n) * i)
+            dx = pos.min(no_more_than: 15)
+            rx = x + dx
+            ry = y ~sat- 1
+            px = args.x + dx
+            py = args.y ~sat- 1
+        } else {
+            if m == 0 {
+                return "#bad AV2 bitstream"
+            }
+            pos = ((h / m) >> 1) + ((h / m) * (i ~sat- n))
+            dy = pos.min(no_more_than: 15)
+            rx = x ~sat- 1
+            ry = y + dy
+            px = args.x ~sat- 1
+            py = args.y + dy
+        }
+        if (rx > 65535) or (ry > 65535) or (px > 65535) or (py > 65535) {
+            return "#bad AV2 bitstream"
+        }
+        if args.morph and (not this.ibc_ready(wb: args.wb, plane: 0, x: rx, y: ry, w: 1, h: 1)) {
+            return "#bad AV2 bitstream"
+        }
+        if args.morph and (not this.ibc_ready(wb: args.wb, plane: 0, x: px, y: py, w: 1, h: 1)) {
+            return "#bad AV2 bitstream"
+        }
+        a = (this.fs.get(store: args.store, cell: ref_cell, plane: args.plane, x: rx, y: ry) & 65535) as base.u64
+        b = (this.fs.get(store: args.store, cell: cell, plane: args.plane, x: px, y: py) & 65535) as base.u64
+        sum_x ~mod+= a
+        sum_y ~mod+= b
+        sum_xx ~mod+= a * a
+        sum_xy ~mod+= a * b
+        i += 1
+    }
+    alpha = 256
+    beta = -128
+
+    if (args.plane <> 0) and (cnt > 0) {
+        alpha = this.mc_pred.bawp_alpha
+    } else if (args.plane == 0) and (not args.morph) and this.mv.explicit_bawp {
+        if ref >= 7 {
+            return "#bad AV2 bitstream"
+        }
+        dist = this.mv.get_relative_dist(a: this.mv.order_hints[ref], b: this.mv.order_hint) as base.i64
+        scale = 3
+        if this.mv.y_mode == NEARMV {
+            scale = 1
+        } else if (this.mv.y_mode == NEWMV) and this.mv.use_amvd {
+            scale = 2
+        }
+        if (dist > 4) or (dist < (0 - 4)) {
+            if scale < 4 {
+                scale += 1
+            }
+        }
+        if this.mv.explicit_bawp_scale == 0 {
+            alpha = 256 - (16 * scale)
+        } else {
+            alpha = 256 + (16 * scale)
+        }
+    }
+    if cnt > 0 {
+        sum_x = sum_x.min(no_more_than: 2097120)
+        sum_y = sum_y.min(no_more_than: 2097120)
+        sum_xy = sum_xy.min(no_more_than: 137438953472)
+        num = (sum_xy as base.i64) - (((sum_x * sum_y) / (cnt as base.u64)) as base.i64)
+        den = sum_xx ~sat- ((sum_x * sum_x) / (cnt as base.u64))
+        if (args.plane == 0) and (args.morph or (not this.mv.explicit_bawp)) and
+                (den <> 0) and (num <> 0) {
+            alpha = this.ip.resolve_division(n: num, d: den)
+            if alpha == 0 {
+                alpha = 256
+            }
+        }
+        diff = ((sum_y * 256) as base.i64) - ((sum_x as base.i64) * alpha)
+        if diff < 0 {
+            beta = (0 as base.i64) - (((((0 as base.i64) - diff) as base.u64) / (cnt as base.u64)) as base.i64)
+        } else {
+            beta = ((diff as base.u64) / (cnt as base.u64)) as base.i64
+        }
+    }
+    if (args.plane == 0) and (not args.morph) {
+        this.mc_pred.bawp_alpha = alpha
+    }
+    max_value = ((1 as base.u32) << this.tile.bit_depth) ~sat- 1
+    i = 0
+    while (i < args.h) and (i < 256) {
+        j = 0
+        while (j < args.w) and (j < 256),
+                inv i < 256,
+        {
+            pred = (this.fs.get(store: args.store, cell: cell, plane: args.plane,
+                    x: args.x + j, y: args.y + i) & 65535) as base.i64
+            pred = (pred * alpha) + beta
+            value = 0
+            if pred > 0 {
+                value = (((pred as base.u64) >> 8) & 0xFFFF_FFFF) as base.u32
+                value = value.min(no_more_than: max_value)
+            }
+            this.fs.set!(store: args.store, cell: cell, plane: args.plane,
+                    x: args.x + j, y: args.y + i, value: value)
+            j += 1
+        }
+        i += 1
+    }
+    return ok
+}

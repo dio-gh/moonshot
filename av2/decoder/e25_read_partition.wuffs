@@ -1,0 +1,533 @@
+// Owner: TP. §5.20.3.2 read_partition( ) with its helper functions, §6.19.3.2
+// semantics and the §8.3.2 contexts of do_split, do_square_split,
+// rect_type, do_ext_partition and do_uneven_4way_partition.
+
+// §8.3.2 Partition_Size_Adjust[ BLOCK_SIZES ] (spec.txt line 32445), plus a
+// BLOCK_INVALID entry.
+pri const PARTITION_SIZE_ADJUST : roarray[30] base.u32[..= 15] = [
+    0, 0, 0, 0, 1, 1, 1, 2,
+    2, 2, 3, 3, 3, 4, 5, 6,
+    7, 8, 9, 10, 11, 12, 13, 14,
+    15, 0, 0, 0, 0, 0,
+]
+
+// §8.3.2 Partition_Size_Adjust_Rect_Type[ BLOCK_SIZES ] (spec.txt line
+// 32466), plus a BLOCK_INVALID entry.
+pri const PARTITION_SIZE_ADJUST_RECT_TYPE : roarray[30] base.u32[..= 14] = [
+    0, 0, 0, 0, 1, 2, 0, 1,
+    2, 3, 4, 5, 6, 7, 8, 9,
+    10, 11, 12, 13, 14, 13, 14, 13,
+    14, 0, 0, 0, 0, 0,
+]
+
+// §5.20.3.2 Rect_Part_Table[ 2 ][ 2 ][ NUM_UNEVEN_4WAY_PARTS ][ NUM_RECT_PARTS ]
+// flattened as [ do_ext ][ do_uneven ][ type ][ rectType ].
+pri const RECT_PART_TABLE : roarray[2] roarray[2] roarray[2] roarray[2] base.u32[..= 9] = [
+    [[[1, 2], [1, 2]], [[1, 2], [1, 2]]],
+    [[[3, 4], [3, 4]], [[5, 7], [6, 8]]],
+]
+
+// §5.20.3.2 rect_type_implied_by_bsize( bSize ).
+pri func tile_state.rect_type_implied_by_bsize(bsize: base.u32[..= 29]) base.u32[..= 2] {
+    if (args.bsize == BLOCK_4X8) or (args.bsize == BLOCK_64X128) or
+            (args.bsize == BLOCK_128X256) or (args.bsize == BLOCK_4X16) {
+        return RECT_HORZ
+    }
+    if (args.bsize == BLOCK_8X4) or (args.bsize == BLOCK_128X64) or
+            (args.bsize == BLOCK_256X128) or (args.bsize == BLOCK_16X4) {
+        return RECT_VERT
+    }
+    if this.tree_type == CHROMA_PART {
+        if (args.bsize == BLOCK_8X16) or (args.bsize == BLOCK_8X32) {
+            return RECT_HORZ
+        }
+        if (args.bsize == BLOCK_16X8) or (args.bsize == BLOCK_32X8) {
+            return RECT_VERT
+        }
+    }
+    return RECT_INVALID
+}
+
+// §5.20.3.2 is_ext_partition_allowed( bSize, rectType ).
+pri func tile_state.is_ext_partition_allowed(bsize: base.u32[..= 29], rect_type: base.u32) base.bool {
+    var bw : base.u32
+    var bh : base.u32
+    if not this.enable_ext_partitions {
+        return false
+    }
+    bw = NUM_4X4_BLOCKS_WIDE[args.bsize] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[args.bsize] * 4
+    return (this.tree_type <> CHROMA_PART) or
+            ((args.rect_type == RECT_HORZ) and (bh > 16) and (bw > 8)) or
+            ((args.rect_type == RECT_VERT) and (bw > 16) and (bh > 8))
+}
+
+// §5.20.3.2 is_uneven_4way_partition_allowed( bSize, rectType ).
+pri func tile_state.is_uneven_4way_partition_allowed(bsize: base.u32[..= 29], rect_type: base.u32) base.bool {
+    if not this.enable_uneven_4way_partitions {
+        return false
+    }
+    return (this.tree_type <> CHROMA_PART) or
+            ((args.rect_type == RECT_HORZ) and (NUM_4X4_BLOCKS_HIGH[args.bsize] == 16)) or
+            ((args.rect_type == RECT_VERT) and (NUM_4X4_BLOCKS_WIDE[args.bsize] == 16))
+}
+
+// get_plane_residual_size( bsize, 1 ) of §5.20.7.26.
+pri func tile_state.chroma_residual_size(bsize: base.u32[..= 29]) base.u32[..= 29] {
+    return SUBSAMPLED_SIZE[args.bsize][(this.subsampling_x * 2) + this.subsampling_y]
+}
+
+// §5.20.3.2 check_chroma( bSize ).
+pri func tile_state.check_chroma(bsize: base.u32[..= 29]) base.bool {
+    if this.chroma_residual_size(bsize: args.bsize) == BLOCK_INVALID {
+        return false
+    }
+    return (this.tree_type == LUMA_PART) and
+            (NUM_4X4_BLOCKS_WIDE[args.bsize] >= 16) and (NUM_4X4_BLOCKS_HIGH[args.bsize] >= 16)
+}
+
+// §5.20.3.2 block_coded( r, c ).
+pri func tile_state.block_coded(r: base.u32, c: base.u32) base.bool {
+    return (args.r < this.mi_rows) and (args.c < this.mi_cols)
+}
+
+// §5.20.3.2 is_partition_allowed( r, c, p, bSize, chromaOffset, hasChroma,
+// NumPlanes ).
+pri func tile_state.is_partition_allowed(r: base.u32[..= 16448], c: base.u32[..= 16448],
+        p: base.u32[..= 9], bsize: base.u32[..= 29], coff: base.bool, hasc: base.bool) base.bool {
+    var sub : base.u32[..= 29]
+    var rect : base.u32[..= 2]
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var hw : base.u32[..= 32]
+    var hh : base.u32[..= 32]
+    var coff : base.bool
+    var p : base.u32[..= 9]
+    var has_rows : base.bool
+    var has_cols : base.bool
+
+    p = args.p
+    sub = PARTITION_SUBSIZE[p][args.bsize]
+    if sub == BLOCK_INVALID {
+        return false
+    }
+    if (not this.frame_is_intra) and (this.region_type == MIXED_REGION) and (sub == BLOCK_4X4) {
+        return false
+    }
+    rect = this.rect_type_implied_by_bsize(bsize: args.bsize)
+    if (rect == RECT_VERT) and ((p == PARTITION_HORZ) or (p == PARTITION_HORZ_3) or
+            (p == PARTITION_HORZ_4A) or (p == PARTITION_HORZ_4B)) {
+        return false
+    }
+    if (rect == RECT_HORZ) and ((p == PARTITION_VERT) or (p == PARTITION_VERT_3) or
+            (p == PARTITION_VERT_4A) or (p == PARTITION_VERT_4B)) {
+        return false
+    }
+    bw = NUM_4X4_BLOCKS_WIDE[sub] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[sub] * 4
+    if (bw > (bh * this.max_pb_aspect_ratio)) or (bh > (bw * this.max_pb_aspect_ratio)) {
+        if p == PARTITION_NONE {
+            return false
+        }
+        if (bw >= (bh * 8)) or (bh >= (bw * 8)) {
+            return false
+        }
+    }
+    hw = NUM_4X4_BLOCKS_WIDE[args.bsize] >> 1
+    hh = NUM_4X4_BLOCKS_HIGH[args.bsize] >> 1
+    coff = args.coff
+    if args.hasc and (this.tree_type <> CHROMA_PART) {
+        if not coff {
+            coff = this.is_chroma_offset_for_partition(p: p, bsize: args.bsize)
+        }
+    }
+    if (args.hasc and (not coff) and (this.tree_type <> LUMA_PART)) or this.check_chroma(bsize: args.bsize) {
+        if this.chroma_residual_size(bsize: sub) == BLOCK_INVALID {
+            return false
+        }
+    }
+    if p == PARTITION_HORZ_3 {
+        if not this.is_ext_partition_allowed(bsize: args.bsize, rect_type: RECT_HORZ) {
+            return false
+        }
+    } else if p == PARTITION_VERT_3 {
+        if not this.is_ext_partition_allowed(bsize: args.bsize, rect_type: RECT_VERT) {
+            return false
+        }
+    } else if (p == PARTITION_HORZ_4A) or (p == PARTITION_HORZ_4B) {
+        if (not this.is_ext_partition_allowed(bsize: args.bsize, rect_type: RECT_HORZ)) or
+                (not this.is_uneven_4way_partition_allowed(bsize: args.bsize, rect_type: RECT_HORZ)) {
+            return false
+        }
+    } else if (p == PARTITION_VERT_4A) or (p == PARTITION_VERT_4B) {
+        if (not this.is_ext_partition_allowed(bsize: args.bsize, rect_type: RECT_VERT)) or
+                (not this.is_uneven_4way_partition_allowed(bsize: args.bsize, rect_type: RECT_VERT)) {
+            return false
+        }
+    } else if p == PARTITION_NONE {
+        has_rows = (args.r + hh) < this.mi_rows
+        has_cols = (args.c + hw) < this.mi_cols
+        if ((this.tree_type <> CHROMA_PART) or (args.bsize <> BLOCK_8X8)) and
+                ((not has_rows) or (not has_cols)) {
+            return false
+        }
+    }
+    if args.hasc and (this.tree_type <> LUMA_PART) and (this.num_planes > 1) {
+        if coff {
+            if p == PARTITION_HORZ {
+                return this.block_coded(r: args.r + hh, c: args.c)
+            } else if p == PARTITION_VERT {
+                return this.block_coded(r: args.r, c: args.c + hw)
+            } else if p == PARTITION_HORZ_3 {
+                return this.block_coded(r: args.r + (3 * (hh >> 1)), c: args.c)
+            } else if p == PARTITION_VERT_3 {
+                return this.block_coded(r: args.r, c: args.c + (3 * (hw >> 1)))
+            } else if (p == PARTITION_HORZ_4A) or (p == PARTITION_HORZ_4B) {
+                return this.block_coded(r: args.r + (7 * NUM_4X4_BLOCKS_HIGH[sub]), c: args.c)
+            } else if (p == PARTITION_VERT_4A) or (p == PARTITION_VERT_4B) {
+                return this.block_coded(r: args.r, c: args.c + (7 * NUM_4X4_BLOCKS_WIDE[sub]))
+            }
+        }
+    }
+    return true
+}
+
+// §5.20.3.2 partition_implied_at_boundary( r, c, bSize ): returns the
+// implied partition, or 0xFF when none is implied.
+pri func tile_state.partition_implied_at_boundary(r: base.u32[..= 16448], c: base.u32[..= 16448],
+        bsize: base.u32[..= 29]) base.u32 {
+    var nw : base.u32[..= 64]
+    var nh : base.u32[..= 64]
+    var has_rows : base.bool
+    var has_cols : base.bool
+    var implied : base.u32
+    nw = NUM_4X4_BLOCKS_WIDE[args.bsize]
+    nh = NUM_4X4_BLOCKS_HIGH[args.bsize]
+    has_rows = (args.r + (nh >> 1)) < this.mi_rows
+    has_cols = (args.c + (nw >> 1)) < this.mi_cols
+    if has_rows and has_cols {
+        return 0xFF
+    }
+    implied = PARTITION_NONE
+    if nw == nh {
+        implied = PARTITION_HORZ
+        if has_rows {
+            implied = PARTITION_VERT
+        }
+    } else if nh > nw {
+        if not has_rows {
+            implied = PARTITION_HORZ
+        } else if (nw >= 4) and (not ((args.c + (nw >> 2)) < this.mi_cols)) {
+            implied = PARTITION_HORZ
+        }
+    } else {
+        if not has_cols {
+            implied = PARTITION_VERT
+        } else if (nh >= 4) and (not ((args.r + (nh >> 2)) < this.mi_rows)) {
+            implied = PARTITION_VERT
+        }
+    }
+    if implied == PARTITION_NONE {
+        return 0xFF
+    }
+    return implied
+}
+
+// §5.20.3.2 partition_implied( r, c, bSize ): 0xFF when not implied.
+pri func tile_state.partition_implied(r: base.u32[..= 16448], c: base.u32[..= 16448],
+        bsize: base.u32[..= 29]) base.u32 {
+    if (args.bsize == BLOCK_4X4) or (args.bsize >= BLOCK_4X32) {
+        return PARTITION_NONE
+    }
+    if (this.tree_type == CHROMA_PART) and (args.bsize == BLOCK_8X8) {
+        return PARTITION_NONE
+    }
+    if (this.tree_type == CHROMA_PART) and (args.bsize == BLOCK_64X64) and
+            this.chroma_partition_known and (this.lp_row == args.r) and (this.lp_col == args.c) {
+        return this.luma_partition
+    }
+    return this.partition_implied_at_boundary(r: args.r, c: args.c, bsize: args.bsize)
+}
+
+// MiSizes[ plane ][ r ][ c ] from the mode-info store.
+pri func decoder.tp_mi_size_at(workbuf: roslice base.u8, plane: base.u32, r: base.u32, c: base.u32) base.u32[..= 29] {
+    var v : base.u32
+    if args.plane == 0 {
+        v = this.tile.mi_get(wb: args.workbuf, row: args.r, col: args.c, field: MI_OFF_MI_SIZE)
+    } else {
+        v = this.tile.mi_get(wb: args.workbuf, row: args.r, col: args.c, field: MI_OFF_MI_SIZE_CHROMA)
+    }
+    return v.min(no_more_than: 29)
+}
+
+// LeftMiSizes[ PlaneStart ][ r ] / AboveMiSizes[ PlaneStart ][ c ].
+pri func tile_state.left_mi_size(r: base.u32) base.u32[..= 29] {
+    var i : base.u32[..= 64]
+    var v : base.u32
+    i = this.left_index(y: args.r, plane: 0)
+    if i >= 64 {
+        return BLOCK_256X256
+    }
+    v = this.left_mi_sizes[this.plane_start][i] as base.u32
+    return v.min(no_more_than: 29)
+}
+
+pri func tile_state.above_mi_size(c: base.u32) base.u32[..= 29] {
+    var i : base.u32[..= 1088]
+    var v : base.u32
+    i = this.above_index(x: args.c, plane: 0)
+    if i >= 1088 {
+        return BLOCK_256X256
+    }
+    v = this.above_mi_sizes[this.plane_start][i] as base.u32
+    return v.min(no_more_than: 29)
+}
+
+// §5.20.3.2 read_partition( r, c, bSize, chromaOffset, hasChroma ).
+pri func decoder.tp_read_partition!(src: roslice base.u8, workbuf: slice base.u8,
+        r: base.u32[..= 16448], c: base.u32[..= 16448], bsize: base.u32[..= 29],
+        coff: base.bool, hasc: base.bool) base.u32[..= 9] {
+    var implied : base.u32
+    var allowed : base.u32
+    var num_allowed : base.u32
+    var p : base.u32
+    var first : base.u32[..= 9]
+    var ps : base.u32[..= 1]
+    var bsw : base.u32
+    var bsh : base.u32
+    var ctx : base.u32[..= 63]
+    var ctx1 : base.u32[..= 1]
+    var ctx2 : base.u32[..= 1]
+    var v : base.u32
+    var t : base.u32
+    var rect : base.u32[..= 2]
+    var allow_horz : base.bool
+    var allow_vert : base.bool
+    var non_ext : base.bool
+    var ext3 : base.bool
+    var ext4 : base.bool
+    var do_ext : base.u32[..= 1]
+    var do_uneven : base.u32[..= 1]
+    var utype : base.u32[..= 1]
+    var above : base.u32[..= 1]
+    var left : base.u32[..= 1]
+    var b1 : base.bool
+    var split_read : base.bool
+
+    ps = this.tile.plane_start
+    implied = this.tile.partition_implied(r: args.r, c: args.c, bsize: args.bsize)
+    // B1 (blk3): lazy init_allowed_partitions. is_partition_allowed is a
+    // pure function of (r, c, p, bSize, coff, hasc) and tile_state fields
+    // that nothing here writes (tp_s! only changes this.sym, the CDF row and
+    // tile.internal_error, none of which it reads), so every bit of
+    // `allowed` has the same value whenever it is computed.
+    // (a) If implied < 10 and bit implied is allowed, the old code returned
+    // implied (num_allowed >= 1, so the num_allowed == 0 override did not
+    // apply): return it without the scan.
+    // (b) The scan stops once bit 0 and one more bit are known (num_allowed
+    // >= 2) with bru_mode == BRU_ACTIVE. The old code then passed its
+    // implied test (by (a), bit implied is clear and no override applies),
+    // its num_allowed == 1 and bru tests, and read do_split next with this
+    // same context: read it here; on 0 return PARTITION_NONE as before,
+    // else finish the scan (same bits, same first, same count) and skip the
+    // old do_split read. Symbols, their order and contexts are unchanged;
+    // only is_partition_allowed calls whose bits were never used are gone.
+    // Kill switch: b1 = false (old code: no early return, no early stop).
+    b1 = true
+    if (implied < 10) and b1 {
+        if this.tile.is_partition_allowed(r: args.r, c: args.c, p: implied, bsize: args.bsize,
+                coff: args.coff, hasc: args.hasc) {
+            return implied
+        }
+    }
+    // init_allowed_partitions.
+    p = 0
+    while p < 10 {
+        if this.tile.is_partition_allowed(r: args.r, c: args.c, p: p, bsize: args.bsize,
+                coff: args.coff, hasc: args.hasc) {
+            allowed |= (1 as base.u32) << p
+            num_allowed ~sat+= 1
+            if num_allowed == 1 {
+                first = p
+            }
+        }
+        p += 1
+        if b1 and (num_allowed >= 2) and ((allowed & 1) <> 0) and (this.tile.bru_mode == BRU_ACTIVE) {
+            break
+        }
+    }
+    if b1 and (num_allowed >= 2) and ((allowed & 1) <> 0) and (this.tile.bru_mode == BRU_ACTIVE) {
+        // B1 (b): do_split, exactly as below.
+        bsw = MI_WIDTH_LOG2[args.bsize].max(no_less_than: 1)
+        bsh = MI_HEIGHT_LOG2[args.bsize].max(no_less_than: 1)
+        ctx1 = 0
+        if MI_HEIGHT_LOG2[this.tile.left_mi_size(r: args.r)] < bsh {
+            ctx1 = 1
+        }
+        ctx2 = 0
+        if MI_WIDTH_LOG2[this.tile.above_mi_size(c: args.c)] < bsw {
+            ctx2 = 1
+        }
+        ctx = (PARTITION_SIZE_ADJUST[args.bsize] * 4) + (ctx1 * 2) + ctx2
+        v = this.tp_s!(src: args.src, row: CDF_DO_SPLIT + (ps * 64) + ctx, n: CDF_DO_SPLIT_N)
+        if v == 0 {
+            return PARTITION_NONE
+        }
+        split_read = true
+        // The rest of init_allowed_partitions (same body as above).
+        while p < 10 {
+            if this.tile.is_partition_allowed(r: args.r, c: args.c, p: p, bsize: args.bsize,
+                    coff: args.coff, hasc: args.hasc) {
+                allowed |= (1 as base.u32) << p
+                num_allowed ~sat+= 1
+                if num_allowed == 1 {
+                    first = p
+                }
+            }
+            p += 1
+        }
+    }
+    if num_allowed == 0 {
+        allowed = 1
+        num_allowed = 1
+        first = PARTITION_NONE
+    }
+    if implied < 10 {
+        if ((allowed >> implied) & 1) <> 0 {
+            return implied
+        }
+    }
+    if num_allowed == 1 {
+        return first
+    }
+    if this.tile.bru_mode <> BRU_ACTIVE {
+        return PARTITION_NONE
+    }
+    if ((allowed & 1) <> 0) and (not split_read) {
+        // do_split.
+        bsw = MI_WIDTH_LOG2[args.bsize].max(no_less_than: 1)
+        bsh = MI_HEIGHT_LOG2[args.bsize].max(no_less_than: 1)
+        ctx1 = 0
+        if MI_HEIGHT_LOG2[this.tile.left_mi_size(r: args.r)] < bsh {
+            ctx1 = 1
+        }
+        ctx2 = 0
+        if MI_WIDTH_LOG2[this.tile.above_mi_size(c: args.c)] < bsw {
+            ctx2 = 1
+        }
+        ctx = (PARTITION_SIZE_ADJUST[args.bsize] * 4) + (ctx1 * 2) + ctx2
+        v = this.tp_s!(src: args.src, row: CDF_DO_SPLIT + (ps * 64) + ctx, n: CDF_DO_SPLIT_N)
+        if v == 0 {
+            return PARTITION_NONE
+        }
+    }
+    if ((allowed >> PARTITION_SPLIT) & 1) <> 0 {
+        // do_square_split.
+        above = 0
+        if this.tile.avail_u and (args.r > 0) {
+            v = this.tp_mi_size_at(workbuf: args.workbuf, plane: ps, r: args.r - 1, c: args.c)
+            if MI_WIDTH_LOG2[v.min(no_more_than: 29)] < MI_WIDTH_LOG2[args.bsize] {
+                above = 1
+            }
+        }
+        left = 0
+        if this.tile.avail_l and (args.c > 0) {
+            v = this.tp_mi_size_at(workbuf: args.workbuf, plane: ps, r: args.r, c: args.c - 1)
+            if MI_HEIGHT_LOG2[v.min(no_more_than: 29)] < MI_HEIGHT_LOG2[args.bsize] {
+                left = 1
+            }
+        }
+        if args.bsize == BLOCK_256X256 {
+            ctx = (left * 2) + above + 4
+        } else {
+            ctx = (left * 2) + above
+        }
+        v = this.tp_s!(src: args.src, row: CDF_DO_SQUARE_SPLIT + (ps * 8) + ctx, n: CDF_DO_SQUARE_SPLIT_N)
+        if v <> 0 {
+            return PARTITION_SPLIT
+        }
+    }
+    rect = this.tile.rect_type_implied_by_bsize(bsize: args.bsize)
+    if rect == RECT_INVALID {
+        allow_horz = (((allowed >> PARTITION_HORZ) | (allowed >> PARTITION_HORZ_3) |
+                (allowed >> PARTITION_HORZ_4A) | (allowed >> PARTITION_HORZ_4B)) & 1) <> 0
+        allow_vert = (((allowed >> PARTITION_VERT) | (allowed >> PARTITION_VERT_3) |
+                (allowed >> PARTITION_VERT_4A) | (allowed >> PARTITION_VERT_4B)) & 1) <> 0
+        if not allow_horz {
+            rect = RECT_VERT
+        } else if not allow_vert {
+            rect = RECT_HORZ
+        }
+    }
+    if rect == RECT_INVALID {
+        // rect_type.
+        bsw = MI_WIDTH_LOG2[args.bsize].max(no_less_than: 1)
+        bsh = MI_HEIGHT_LOG2[args.bsize].max(no_less_than: 1)
+        ctx1 = 0
+        if MI_HEIGHT_LOG2[this.tile.left_mi_size(r: args.r)] < bsh {
+            ctx1 = 1
+        }
+        ctx2 = 0
+        if MI_WIDTH_LOG2[this.tile.above_mi_size(c: args.c)] < bsw {
+            ctx2 = 1
+        }
+        ctx = (PARTITION_SIZE_ADJUST_RECT_TYPE[args.bsize] * 4) + (ctx1 * 2) + ctx2
+        v = this.tp_s!(src: args.src, row: CDF_RECT_TYPE + (ps * 64) + ctx, n: CDF_RECT_TYPE_N)
+        rect = v.min(no_more_than: 1)
+    }
+    if rect == RECT_HORZ {
+        non_ext = ((allowed >> PARTITION_HORZ) & 1) <> 0
+        ext3 = ((allowed >> PARTITION_HORZ_3) & 1) <> 0
+        ext4 = (((allowed >> PARTITION_HORZ_4A) | (allowed >> PARTITION_HORZ_4B)) & 1) <> 0
+    } else {
+        non_ext = ((allowed >> PARTITION_VERT) & 1) <> 0
+        ext3 = ((allowed >> PARTITION_VERT_3) & 1) <> 0
+        ext4 = (((allowed >> PARTITION_VERT_4A) | (allowed >> PARTITION_VERT_4B)) & 1) <> 0
+    }
+    // Context shared by do_ext_partition and do_uneven_4way_partition.
+    ctx1 = 0
+    ctx2 = 0
+    if rect == RECT_HORZ {
+        t = MI_HEIGHT_LOG2[args.bsize] ~sat- 1
+        bsh = t.max(no_less_than: 1)
+        if MI_HEIGHT_LOG2[this.tile.left_mi_size(r: args.r)] < bsh {
+            ctx1 = 1
+        }
+        if MI_HEIGHT_LOG2[this.tile.left_mi_size(r: args.r + (NUM_4X4_BLOCKS_HIGH[args.bsize] >> 1))] < bsh {
+            ctx2 = 1
+        }
+    } else {
+        t = MI_WIDTH_LOG2[args.bsize] ~sat- 1
+        bsw = t.max(no_less_than: 1)
+        if MI_WIDTH_LOG2[this.tile.above_mi_size(c: args.c)] < bsw {
+            ctx1 = 1
+        }
+        if MI_WIDTH_LOG2[this.tile.above_mi_size(c: args.c + (NUM_4X4_BLOCKS_WIDE[args.bsize] >> 1))] < bsw {
+            ctx2 = 1
+        }
+    }
+    ctx = (PARTITION_SIZE_ADJUST[args.bsize] * 4) + (ctx1 * 2) + ctx2
+    do_ext = 0
+    if non_ext and (ext3 or ext4) {
+        v = this.tp_s!(src: args.src, row: CDF_DO_EXT_PARTITION + (ps * 64) + ctx, n: CDF_DO_EXT_PARTITION_N)
+        do_ext = v.min(no_more_than: 1)
+    } else if ext3 or ext4 {
+        do_ext = 1
+    }
+    do_uneven = 0
+    utype = 0
+    if do_ext == 1 {
+        if ext3 and ext4 {
+            v = this.tp_s!(src: args.src, row: CDF_DO_UNEVEN_4WAY_PARTITION + (ps * 64) + ctx,
+                    n: CDF_DO_UNEVEN_4WAY_PARTITION_N)
+            do_uneven = v.min(no_more_than: 1)
+        } else if ext4 {
+            do_uneven = 1
+        }
+        if do_uneven == 1 {
+            v = this.tp_l!(src: args.src, n: 1)
+            utype = v & 1
+        }
+    }
+    return RECT_PART_TABLE[do_ext][do_uneven][utype][rect.min(no_more_than: 1)]
+}

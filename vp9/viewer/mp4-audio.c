@@ -922,9 +922,19 @@ size_t mp4_audio_choices_with_chapters(FILE* file, struct audio_choices* choices
     mp4_sound sound = {0};
     bool recognized = false;
     if (!mp4_index_track(index, n, &track.info)) continue;
+    if (track.info.handler == MP4_TAG('v','i','d','e')) {
+      if (choices->video_present) choices->video_name[0] = 0;
+      else memcpy(choices->video_name, track.info.name, sizeof choices->video_name);
+      choices->video_present = true;
+      continue;
+    }
     const wchar_t* label = choose_format(index, n, &track, &sound, config, &recognized);
-    if (label) choices->tracks[choices->count++] =
-        (struct audio_choice){.id = track.info.id, .codec = label};
+    if (label) {
+      struct audio_choice* choice = &choices->tracks[choices->count++];
+      *choice = (struct audio_choice){.id = track.info.id, .codec = label};
+      memcpy(choice->name, track.info.name, sizeof choice->name);
+      memcpy(choice->language, track.info.language, sizeof track.info.language);
+    }
   }
   size_t chapters = mp4_index_chapters(index, marks, capacity, live, context);
   mp4_index_free(index);

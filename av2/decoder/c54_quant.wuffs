@@ -1,0 +1,205 @@
+// AV2 §5.18.6.1 and §5.18.6.3. The sign bit follows delta_coded.
+// Reading the biased representation keeps the bound proof independent of
+// the bit reader's full-width su(n) result.
+pri func decoder.fh_read_delta_q!(src: roslice base.u8) base.i32[-64 ..= 63] {
+    var value : base.u32
+    var coded : base.bool
+    coded = this.bits.flag!(src: args.src)
+    if not coded {
+        return 0
+    }
+    value = this.bits.f!(src: args.src, n: 7)
+    return ((((value ^ 64) & 127) as base.i64) - 64) as base.i32
+}
+
+pri func decoder.fh_quantization_params!(src: roslice base.u8) base.status {
+    var n : base.u32[..= 9]
+    var value : base.u32
+    var use_dc : base.bool
+
+    n = 8
+    if this.seq.bit_depth <> 8 {
+        n = 9
+    }
+    value = this.bits.f!(src: args.src, n: n)
+    this.fh.base_q_idx = value & 511
+    this.fh.delta_q_y_dc = 0
+    this.fh.delta_q_u_dc = 0
+    this.fh.delta_q_u_ac = 0
+    this.fh.delta_q_v_dc = 0
+    this.fh.delta_q_v_ac = 0
+    this.fh.diff_uv_delta = false
+    use_dc = this.fh.tip_frame_mode <> TIP_FRAME_AS_OUTPUT
+    if use_dc and this.seq.y_dc_delta_q_enabled {
+        this.fh.delta_q_y_dc = this.fh_read_delta_q!(src: args.src)
+    }
+    if (this.seq.num_planes > 1) and (this.seq.uv_ac_delta_q_enabled or (use_dc and this.seq.uv_dc_delta_q_enabled)) {
+        if this.seq.separate_uv_delta_q {
+            this.fh.diff_uv_delta = this.bits.flag!(src: args.src)
+        }
+        if use_dc and this.seq.uv_dc_delta_q_enabled {
+            this.fh.delta_q_u_dc = this.fh_read_delta_q!(src: args.src)
+        }
+        if this.seq.uv_ac_delta_q_enabled {
+            this.fh.delta_q_u_ac = this.fh_read_delta_q!(src: args.src)
+        }
+        if this.seq.equal_ac_dc_q {
+            this.fh.delta_q_u_dc = this.fh.delta_q_u_ac
+        }
+        if this.fh.diff_uv_delta {
+            if use_dc and this.seq.uv_dc_delta_q_enabled {
+                this.fh.delta_q_v_dc = this.fh_read_delta_q!(src: args.src)
+            }
+            if this.seq.uv_ac_delta_q_enabled {
+                this.fh.delta_q_v_ac = this.fh_read_delta_q!(src: args.src)
+            }
+            if this.seq.equal_ac_dc_q {
+                this.fh.delta_q_v_dc = this.fh.delta_q_v_ac
+            }
+        } else {
+            this.fh.delta_q_v_dc = this.fh.delta_q_u_dc
+            this.fh.delta_q_v_ac = this.fh.delta_q_u_ac
+        }
+    }
+    if not this.bits.is_good() {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// §5.18.6.2. The caller checks the sticky overrun flag after delta_q_params.
+pri func decoder.fh_setup_qm_params!(src: roslice base.u8) {
+    var i : base.u32
+    var value : base.u32
+    var same : base.bool
+
+    this.fh.using_qmatrix = this.bits.flag!(src: args.src)
+    this.fh.pic_qm_num_minus_1 = 0
+    if this.fh.using_qmatrix and this.fh.segmentation_enabled {
+        value = this.bits.f!(src: args.src, n: 2)
+        this.fh.pic_qm_num_minus_1 = value & 3
+    }
+    while i < 4 {
+        if (not this.fh.using_qmatrix) or (i > this.fh.pic_qm_num_minus_1) {
+            break
+        }
+        value = this.bits.f!(src: args.src, n: 4)
+        this.fh.qm_y[i] = value & 15
+        same = true
+        if this.seq.num_planes > 1 {
+            same = this.bits.flag!(src: args.src)
+        }
+        if same {
+            this.fh.qm_u[i] = this.fh.qm_y[i]
+            this.fh.qm_v[i] = this.fh.qm_y[i]
+        } else {
+            value = this.bits.f!(src: args.src, n: 4)
+            this.fh.qm_u[i] = value & 15
+            if this.seq.separate_uv_delta_q {
+                value = this.bits.f!(src: args.src, n: 4)
+            }
+            this.fh.qm_v[i] = value & 15
+        }
+        i += 1
+    }
+}
+
+// §6.17.6.2 validates all transmitted entries, even if a segment does
+// not select them. Default levels carry -1 encoded as 255 in qm_store.
+pri func decoder.fh_qm_valid(level: base.u32[..= 15]) base.bool {
+    var m : base.u32
+    var t : base.u32
+    if args.level >= NUM_CUSTOM_QMS {
+        return true
+    }
+    if (this.obu.qm.qm_num_planes[args.level] as base.u32) <> this.seq.num_planes {
+        return false
+    }
+    m = this.obu.qm.qm_mlayer_id[args.level] as base.u32
+    t = this.obu.qm.qm_tlayer_id[args.level] as base.u32
+    if m == 255 {
+        return true
+    }
+    if (m >= 8) or (t >= 4) {
+        return false
+    }
+    return (this.seq.mlayer_dependency_map_var[this.obu.obu_mlayer_id][m] == 1) and
+           (this.seq.tlayer_dependency_map_var[this.obu.obu_mlayer_id][this.obu.obu_tlayer_id][t] == 1)
+}
+
+// Signed order via bias. Comparing negative C expressions against
+// unsigned zero would classify negative quantizer sums incorrectly.
+pri func decoder.fh_q_nonpositive(a: base.i32, b: base.i32) base.bool {
+    return ((((args.a as base.i64) + (args.b as base.i64)) + (0x1_0000_0000 as base.i64)) as base.u64) <= 0x1_0000_0000
+}
+
+// §5.18.2 after delta_q_params. For losslessness only get_qindex(1,id)
+// being zero matters. The upper Clip3 bound never changes this predicate.
+pri func decoder.fh_lossless_and_qm!(src: roslice base.u8) base.status {
+    var i : base.u32
+    var n : base.u32[..= 2]
+    var idx : base.u32
+    var q0 : base.bool
+    var can_be_lossless : base.bool
+
+    if this.fh.using_qmatrix {
+        if this.fh.pic_qm_num_minus_1 > 0 {
+            n = 1
+        }
+        if this.fh.pic_qm_num_minus_1 > 1 {
+            n = 2
+        }
+        while i < 4 {
+            if i > this.fh.pic_qm_num_minus_1 {
+                break
+            }
+            if (not this.fh_qm_valid(level: this.fh.qm_y[i])) or
+                    (not this.fh_qm_valid(level: this.fh.qm_u[i])) or
+                    (not this.fh_qm_valid(level: this.fh.qm_v[i])) {
+                return "#bad AV2 bitstream"
+            }
+            i += 1
+        }
+    }
+    can_be_lossless = (not this.fh.delta_q_present) and
+            this.fh_q_nonpositive(a: this.fh.delta_q_y_dc, b: this.seq.base_y_dc_delta_q_var) and
+            this.fh_q_nonpositive(a: this.fh.delta_q_u_dc, b: this.seq.base_uv_dc_delta_q_var) and
+            this.fh_q_nonpositive(a: this.fh.delta_q_v_dc, b: this.seq.base_uv_dc_delta_q_var) and
+            this.fh_q_nonpositive(a: this.fh.delta_q_u_ac, b: this.seq.base_uv_ac_delta_q_var) and
+            this.fh_q_nonpositive(a: this.fh.delta_q_v_ac, b: this.seq.base_uv_ac_delta_q_var)
+    this.fh.coded_lossless = true
+    this.fh.has_lossless_segment = false
+    i = 0
+    while i < 16 {
+        this.fh.seg_qm_level[0][i] = 15
+        this.fh.seg_qm_level[1][i] = 15
+        this.fh.seg_qm_level[2][i] = 15
+        this.fh.lossless_array[i] = 0
+        if i < this.seq.max_segments {
+            q0 = this.fh.base_q_idx == 0
+            if this.fh.segmentation_enabled and (this.fh.feature_enabled[i][SEG_LVL_ALT_Q] <> 0) {
+                q0 = this.fh_q_nonpositive(a: this.fh.base_q_idx as base.i32, b: this.fh.feature_data[i][SEG_LVL_ALT_Q])
+            }
+            if q0 and can_be_lossless {
+                this.fh.lossless_array[i] = 1
+                this.fh.has_lossless_segment = true
+            } else {
+                this.fh.coded_lossless = false
+                if this.fh.using_qmatrix {
+                    idx = this.bits.f!(src: args.src, n: n)
+                    if idx > this.fh.pic_qm_num_minus_1 {
+                        return "#bad AV2 bitstream"
+                    }
+                    this.fh.seg_qm_level[0][i] = this.fh.qm_y[idx & 3]
+                    this.fh.seg_qm_level[1][i] = this.fh.qm_u[idx & 3]
+                    this.fh.seg_qm_level[2][i] = this.fh.qm_v[idx & 3]
+                }
+            }
+        }
+        i += 1
+    }
+    if not this.bits.is_good() {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

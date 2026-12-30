@@ -1,0 +1,1403 @@
+// AV2 1.0, sequence header OBU (§5.4, §6.4).
+//
+// Syntax elements keep their spec names.
+// CamelCase spec variables become snake_case ("BitDepth" -> bit_depth,
+// "SeqMaxMlayerCnt" -> seq_max_mlayer_cnt; the spec words TLayer, MLayer and
+// XLayer are written tlayer, mlayer and xlayer). When a variable's snake_case
+// name would collide with a syntax element of the same spelling, the
+// variable gets the suffix "_var" (BaseYDcDeltaQ -> base_y_dc_delta_q_var,
+// TLayerDependencyMap -> tlayer_dependency_map_var). Single-bit flags are
+// base.bool; arrays of flags are base.u8 (0 or 1). Syntax elements that the
+// spec infers when absent hold the inferred value; elements that the spec
+// leaves unassigned on a path hold 0 / false.
+//
+// decoder.seq always holds the ACTIVE sequence header, i.e. the one most
+// recently loaded by decoder.load_sequence_header! (§6.17.2
+// load_sequence_header). Received sequence headers are validated and their
+// payload bytes saved per seq_header_id (save_sequence_header, §6.4.1).
+
+// Values of sequence_header.deferred (lane 4, L4.4).
+pri const SEQ_DEFER_NONE : base.u32 = 0
+pri const SEQ_DEFER_UNSUPPORTED : base.u32 = 1
+pri const SEQ_DEFER_BAD : base.u32 = 2
+
+pri struct sequence_header(
+    // ---- bookkeeping (not spec variables) ----
+    // True once a header was parsed successfully into this struct.
+    valid : base.bool,
+
+    // ---- §5.4.1 general ----
+    seq_header_id : base.u32[..= 15],
+    seq_profile_idc : base.u32[..= 31],
+    single_picture_header_flag : base.bool,
+    seq_level_idx : base.u32[..= 31],
+    seq_tier : base.u32[..= 1],
+    chroma_format_idc : base.u32[..= 3],
+    bit_depth_idc : base.u32[..= 1],
+    // set_chroma_format_and_bit_depth( ), §6.4.1 Tables 6.2 and 6.3.
+    subsampling_x : base.u32[..= 1],
+    subsampling_y : base.u32[..= 1],
+    bit_depth : base.u32[..= 10],
+    max_q : base.u32[..= 351],
+    monochrome : base.bool,
+    num_planes : base.u32[..= 3],
+    seq_lcr_id : base.u32[..= 7],
+    still_picture : base.bool,
+    max_tlayer_id : base.u32[..= 3],
+    max_mlayer_id : base.u32[..= 7],
+    seq_max_mlayer_cnt_minus_1 : base.u32[..= 7],
+    seq_max_mlayer_cnt : base.u32[..= 8],
+    monotonic_output_order_flag : base.bool,
+    frame_width_bits_minus_1 : base.u32[..= 15],
+    frame_height_bits_minus_1 : base.u32[..= 15],
+    max_frame_width_minus_1 : base.u32[..= 0xFFFF],
+    max_frame_height_minus_1 : base.u32[..= 0xFFFF],
+    seq_cropping_window_present_flag : base.bool,
+    // Each offset is at most the corresponding max_frame_*_minus_1 (§6.4.1).
+    seq_cropping_win_left_offset : base.u32[..= 0xFFFF],
+    seq_cropping_win_right_offset : base.u32[..= 0xFFFF],
+    seq_cropping_win_top_offset : base.u32[..= 0xFFFF],
+    seq_cropping_win_bottom_offset : base.u32[..= 0xFFFF],
+    seq_initial_display_delay_present_flag : base.bool,
+    // When absent, inferred equal to NumRefFrames + 1 (§6.4.1).
+    seq_initial_display_delay_minus_1 : base.u32[..= 17],
+    decoder_model_info_present_flag : base.bool,
+    num_units_in_decoding_tick : base.u32,
+    seq_decoder_model_info_present_flag : base.bool,
+    // §5.4.13 seq_decoder_model_info( ). uvlc values; 0xFFFF_FFFF is the
+    // (non-conforming for ordinary use) 32-leading-zero escape.
+    decoder_buffer_delay : base.u32,
+    encoder_buffer_delay : base.u32,
+    low_delay_mode_flag : base.bool,
+    mlayer_dependency_present_flag : base.bool,
+    tlayer_dependency_present_flag : base.bool,
+    multi_tlayer_dependency_map_present_flag : base.bool,
+    // TLayerDependencyMap[ mLayer ][ currTLayer ][ refTLayer ], 0 or 1.
+    tlayer_dependency_map_var : array[8] array[4] array[4] base.u8,
+    // MLayerDependencyMap[ currLayer ][ refLayer ], 0 or 1.
+    mlayer_dependency_map_var : array[8] array[8] base.u8,
+    // MLayerPresenceMap[ mlayerId ][ refMlayer ], 0 or 1.
+    mlayer_presence_map : array[8] array[8] base.u8,
+
+    // ---- §5.4.3 partition config ----
+    use_256x256_superblock : base.bool,
+    // Not read (false) when use_256x256_superblock is true.
+    use_128x128_superblock : base.bool,
+    // get_seq_sb_size( ) of §5.18.7.6: BLOCK_64X64 (12), BLOCK_128X128 (15)
+    // or BLOCK_256X256 (18), §6.19.3 Table 6.22.
+    seq_sb_size : base.u32[..= 18],
+    enable_sdp : base.bool,
+    enable_extended_sdp : base.bool,
+    enable_ext_partitions : base.bool,
+    enable_uneven_4way_partitions : base.bool,
+    reduce_pb_aspect_ratio : base.bool,
+    max_pb_aspect_ratio_log2_minus_1 : base.u32[..= 1],
+    max_pb_aspect_ratio : base.u32[..= 8],
+
+    // ---- §5.4.4 segment config, §5.4.9 seg_info ----
+    enable_ext_seg : base.bool,
+    max_segments : base.u32[..= 16],
+    seq_seg_info_present_flag : base.bool,
+    seq_allow_seg_info_change : base.bool,
+    // SeqFeatureEnabled[ i ][ j ] (0 or 1) and SeqFeatureData[ i ][ j ]
+    // (already clipped per §5.4.9), i < MAX_SEGMENTS, j < SEG_LVL_MAX.
+    seq_feature_enabled : array[16] array[3] base.u8,
+    seq_feature_data : array[16] array[3] base.i32,
+
+    // ---- §5.4.5 intra config ----
+    enable_dip : base.bool,
+    enable_intra_edge_filter : base.bool,
+    enable_mrls : base.bool,
+    enable_cfl_intra : base.bool,
+    cfl_ds_filter_index : base.u32[..= 3],
+    enable_mhccp : base.bool,
+    enable_ibp : base.bool,
+
+    // ---- §5.4.6 inter config ----
+    // seq_enabled_motion_modes[ mode ], mode < MOTION_MODES, 0 or 1.
+    // Index SIMPLE (0) is never read and stays 0.
+    seq_enabled_motion_modes : array[5] base.u8,
+    seq_frame_motion_modes_present_flag : base.bool,
+    enable_six_param_warp_delta : base.bool,
+    enable_masked_compound : base.bool,
+    enable_ref_frame_mvs : base.bool,
+    reduced_ref_frame_mvs_mode : base.bool,
+    order_hint_bits_minus_1 : base.u32[..= 15],
+    // OrderHintBits: 0 for single_picture_header_flag, else 1..16.
+    order_hint_bits : base.u32[..= 16],
+    enable_refmvbank : base.bool,
+    disable_drl_reorder : base.bool,
+    constrain_drl_reorder : base.bool,
+    // DrlReorder, §6.4.6 Table 6.4: DRL_REORDER_DISABLED (0),
+    // DRL_REORDER_CONSTRAINT (1), DRL_REORDER_ALWAYS (2).
+    drl_reorder : base.u32[..= 2],
+    explicit_ref_frame_map : base.bool,
+    explicit_num_ref_frames : base.bool,
+    num_ref_frames_minus_1 : base.u32[..= 15],
+    // NumRefFrames: 2 for single_picture_header_flag, else 1..16 (8 when
+    // not explicit).
+    num_ref_frames : base.u32[..= 16],
+    // ActiveNumRefFrames = Min( REFS_PER_FRAME, NumRefFrames ). The spec
+    // assigns it only on the multi-picture path; this decoder applies the
+    // same formula on the single-picture path too (value 2).
+    active_num_ref_frames : base.u32[..= 7],
+    long_term_frame_id_bits : base.u32[..= 7],
+    // ns( MAX_REF_MV_STACK_SIZE - 1 ) => 0..4.
+    seq_max_drl_bits_minus_1 : base.u32[..= 4],
+    allow_frame_max_drl_bits : base.bool,
+    // ns( MAX_REF_BV_STACK_SIZE - 1 ) => 0..2.
+    seq_max_bvp_drl_bits_minus_1 : base.u32[..= 2],
+    allow_frame_max_bvp_drl_bits : base.bool,
+    num_same_ref_compound : base.u32[..= 3],
+    enable_tip : base.bool,
+    disable_tip_output : base.bool,
+    // EnableTipOutput.
+    enable_tip_output : base.bool,
+    enable_tip_hole_fill : base.bool,
+    enable_mv_traj : base.bool,
+    enable_bawp : base.bool,
+    enable_cwp : base.bool,
+    enable_imp_msk_bld : base.bool,
+    enable_df_sub_pu : base.bool,
+    enable_tip_explicit_qp : base.bool,
+    // §6.4.6 Table 6.5: REFINE_NONE (0), REFINE_SWITCHABLE (1),
+    // REFINE_ALL (2), REFINE_AUTO (3).
+    enable_opfl_refine : base.u32[..= 3],
+    enable_refinemv : base.bool,
+    enable_tip_refinemv : base.bool,
+    enable_bru : base.bool,
+    enable_adaptive_mvd : base.bool,
+    enable_mvd_sign_derive : base.bool,
+    enable_flex_mvres : base.bool,
+    enable_global_motion : base.bool,
+    enable_short_refresh_frame_flags : base.bool,
+
+    // ---- §5.4.7 screen content config ----
+    seq_choose_screen_content_tools : base.bool,
+    // 0, 1 or SELECT_SCREEN_CONTENT_TOOLS (2).
+    seq_force_screen_content_tools : base.u32[..= 2],
+    seq_choose_integer_mv : base.bool,
+    // 0, 1 or SELECT_INTEGER_MV (2).
+    seq_force_integer_mv : base.u32[..= 2],
+
+    // ---- §5.4.8 transform / quant / entropy config ----
+    enable_fsc : base.bool,
+    enable_idtx_intra : base.bool,
+    enable_intra_ist : base.bool,
+    enable_inter_ist : base.bool,
+    enable_chroma_dctonly : base.bool,
+    // Not read (false) when single_picture_header_flag is true.
+    enable_inter_ddt : base.bool,
+    reduced_tx_part_set : base.bool,
+    enable_cctx : base.bool,
+    enable_tcq : base.bool,
+    choose_tcq_per_frame : base.bool,
+    enable_parity_hiding : base.bool,
+    enable_avg_cdf : base.bool,
+    // Not read (0) when enable_avg_cdf is false on the multi-picture path.
+    avg_cdf_type : base.u32[..= 1],
+    separate_uv_delta_q : base.bool,
+    equal_ac_dc_q : base.bool,
+    base_y_dc_delta_q : base.u32[..= 31],
+    base_uv_dc_delta_q : base.u32[..= 31],
+    base_uv_ac_delta_q : base.u32[..= 31],
+    // BaseYDcDeltaQ, BaseUVDcDeltaQ, BaseUVAcDeltaQ in
+    // DELTA_DCQUANT_MIN ..= DELTA_DCQUANT_MIN + 31, i.e. -23 ..= 8.
+    base_y_dc_delta_q_var : base.i32,
+    base_uv_dc_delta_q_var : base.i32,
+    base_uv_ac_delta_q_var : base.i32,
+    y_dc_delta_q_enabled : base.bool,
+    uv_dc_delta_q_enabled : base.bool,
+    uv_ac_delta_q_enabled : base.bool,
+
+    // ---- §5.4.10 filter config ----
+    disable_loopfilters_across_tiles : base.bool,
+    enable_cdef : base.bool,
+    enable_gdf : base.bool,
+    gdf_unit_matches_sb_size : base.bool,
+    enable_restoration : base.bool,
+    // lr_tools_disable[ isChroma ][ restorationType ], 0 or 1, indexed by
+    // RESTORE_NONE (0), RESTORE_PC_WIENER (1), RESTORE_WIENER_NONSEP (2),
+    // RESTORE_SWITCHABLE (3) of §6.17.7.7. Unassigned entries are 0.
+    lr_tools_disable : array[2] array[4] base.u8,
+    lr_tools_uv_present : base.bool,
+    enable_ccso : base.bool,
+    ccso_unit_matches_sb_size : base.bool,
+    cdef_on_skip_txfm_always_on : base.bool,
+    cdef_on_skip_txfm_disabled : base.bool,
+    // CdefOnSkipTxfm: CDEF_ON_SKIP_TXFM_DISABLED (0), _ALWAYS_ON (1),
+    // _ADAPTIVE (2) (§3).
+    cdef_on_skip_txfm : base.u32[..= 2],
+    df_par_bits_minus_2 : base.u32[..= 3],
+
+    // ---- §5.4.2 tile config (tile_params of §5.18.7.3) ----
+    seq_tile_info_present_flag : base.bool,
+    allow_tile_info_change : base.bool,
+    // SeqSbRowStarts[ i ] for i < SeqTileRows, SeqSbColStarts[ i ] for
+    // i < SeqTileCols, in superblocks of the size used by tile_params
+    // (seq_sb_size). Entry [SeqTileRows] / [SeqTileCols] holds SeqSbRows /
+    // SeqSbCols for convenience (not a spec variable).
+    seq_sb_row_starts : array[65] base.u32,
+    seq_sb_rows : base.u32,
+    seq_tile_rows : base.u32[..= 64],
+    seq_tile_rows_log2 : base.u32[..= 6],
+    seq_sb_col_starts : array[65] base.u32,
+    seq_sb_cols : base.u32,
+    seq_tile_cols : base.u32[..= 64],
+    seq_tile_cols_log2 : base.u32[..= 6],
+    // SeqUniformTileSpacingFlag.
+    seq_uniform_tile_spacing_flag : base.bool,
+
+    // ---- §5.4.1 tail ----
+    film_grain_params_present : base.bool,
+
+    // ---- bookkeeping (not spec variables) ----
+    // Bit position (relative to the payload start) just after
+    // film_grain_params_present, i.e. where obu_extension_flag starts.
+    end_bit_position : base.u64,
+    // Lane 4 (L4.4). Annex A.2 / A.4 refusal found by parse!, applied only
+    // when the header is activated (decoder.load_sequence_header!), since
+    // §7.3.8.1 (spec.txt l.23574-23576) gives a received but never
+    // activated header no effect: 0 none, SEQ_DEFER_UNSUPPORTED (reserved
+    // seq_profile_idc / seq_level_idx), SEQ_DEFER_BAD (chroma format not
+    // allowed by the profile, Table A.1).
+    deferred : base.u32[..= 2],
+) + (
+    br : bit_reader,
+)
+
+// "#truncated AV2 bitstream" if the reader ran past the payload (the value
+// that failed a check may be a zero-fill artefact), else "#bad AV2 bitstream".
+pri func sequence_header.fail() base.status {
+    if this.br.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    return "#bad AV2 bitstream"
+}
+
+// Sets every field to the value used when a syntax element is absent and
+// not inferred (0 / false).
+pri func sequence_header.clear!() {
+    var i : base.u32
+    var j : base.u32
+
+    this.valid = false
+    this.seq_header_id = 0
+    this.seq_profile_idc = 0
+    this.single_picture_header_flag = false
+    this.seq_level_idx = 0
+    this.seq_tier = 0
+    this.chroma_format_idc = 0
+    this.bit_depth_idc = 0
+    this.subsampling_x = 0
+    this.subsampling_y = 0
+    this.bit_depth = 0
+    this.max_q = 0
+    this.monochrome = false
+    this.num_planes = 0
+    this.seq_lcr_id = 0
+    this.still_picture = false
+    this.max_tlayer_id = 0
+    this.max_mlayer_id = 0
+    this.seq_max_mlayer_cnt_minus_1 = 0
+    this.seq_max_mlayer_cnt = 0
+    this.monotonic_output_order_flag = false
+    this.frame_width_bits_minus_1 = 0
+    this.frame_height_bits_minus_1 = 0
+    this.max_frame_width_minus_1 = 0
+    this.max_frame_height_minus_1 = 0
+    this.seq_cropping_window_present_flag = false
+    this.seq_cropping_win_left_offset = 0
+    this.seq_cropping_win_right_offset = 0
+    this.seq_cropping_win_top_offset = 0
+    this.seq_cropping_win_bottom_offset = 0
+    this.seq_initial_display_delay_present_flag = false
+    this.seq_initial_display_delay_minus_1 = 0
+    this.decoder_model_info_present_flag = false
+    this.num_units_in_decoding_tick = 0
+    this.seq_decoder_model_info_present_flag = false
+    this.decoder_buffer_delay = 0
+    this.encoder_buffer_delay = 0
+    this.low_delay_mode_flag = false
+    this.mlayer_dependency_present_flag = false
+    this.tlayer_dependency_present_flag = false
+    this.multi_tlayer_dependency_map_present_flag = false
+    i = 0
+    while i < 128 {
+        this.tlayer_dependency_map_var[i >> 4][(i >> 2) & 3][i & 3] = 0
+        i += 1
+    }
+    i = 0
+    while i < 64 {
+        this.mlayer_dependency_map_var[i >> 3][i & 7] = 0
+        this.mlayer_presence_map[i >> 3][i & 7] = 0
+        i += 1
+    }
+    this.use_256x256_superblock = false
+    this.use_128x128_superblock = false
+    this.seq_sb_size = 0
+    this.enable_sdp = false
+    this.enable_extended_sdp = false
+    this.enable_ext_partitions = false
+    this.enable_uneven_4way_partitions = false
+    this.reduce_pb_aspect_ratio = false
+    this.max_pb_aspect_ratio_log2_minus_1 = 0
+    this.max_pb_aspect_ratio = 0
+    this.enable_ext_seg = false
+    this.max_segments = 0
+    this.seq_seg_info_present_flag = false
+    this.seq_allow_seg_info_change = false
+    i = 0
+    while i < 16 {
+        j = 0
+        while j < 3,
+                inv i < 16, {
+            this.seq_feature_enabled[i][j] = 0
+            this.seq_feature_data[i][j] = 0
+            j += 1
+        }
+        i += 1
+    }
+    this.enable_dip = false
+    this.enable_intra_edge_filter = false
+    this.enable_mrls = false
+    this.enable_cfl_intra = false
+    this.cfl_ds_filter_index = 0
+    this.enable_mhccp = false
+    this.enable_ibp = false
+    i = 0
+    while i < 5 {
+        this.seq_enabled_motion_modes[i] = 0
+        i += 1
+    }
+    this.seq_frame_motion_modes_present_flag = false
+    this.enable_six_param_warp_delta = false
+    this.enable_masked_compound = false
+    this.enable_ref_frame_mvs = false
+    this.reduced_ref_frame_mvs_mode = false
+    this.order_hint_bits_minus_1 = 0
+    this.order_hint_bits = 0
+    this.enable_refmvbank = false
+    this.disable_drl_reorder = false
+    this.constrain_drl_reorder = false
+    this.drl_reorder = 0
+    this.explicit_ref_frame_map = false
+    this.explicit_num_ref_frames = false
+    this.num_ref_frames_minus_1 = 0
+    this.num_ref_frames = 0
+    this.active_num_ref_frames = 0
+    this.long_term_frame_id_bits = 0
+    this.seq_max_drl_bits_minus_1 = 0
+    this.allow_frame_max_drl_bits = false
+    this.seq_max_bvp_drl_bits_minus_1 = 0
+    this.allow_frame_max_bvp_drl_bits = false
+    this.num_same_ref_compound = 0
+    this.enable_tip = false
+    this.disable_tip_output = false
+    this.enable_tip_output = false
+    this.enable_tip_hole_fill = false
+    this.enable_mv_traj = false
+    this.enable_bawp = false
+    this.enable_cwp = false
+    this.enable_imp_msk_bld = false
+    this.enable_df_sub_pu = false
+    this.enable_tip_explicit_qp = false
+    this.enable_opfl_refine = 0
+    this.enable_refinemv = false
+    this.enable_tip_refinemv = false
+    this.enable_bru = false
+    this.enable_adaptive_mvd = false
+    this.enable_mvd_sign_derive = false
+    this.enable_flex_mvres = false
+    this.enable_global_motion = false
+    this.enable_short_refresh_frame_flags = false
+    this.seq_choose_screen_content_tools = false
+    this.seq_force_screen_content_tools = 0
+    this.seq_choose_integer_mv = false
+    this.seq_force_integer_mv = 0
+    this.enable_fsc = false
+    this.enable_idtx_intra = false
+    this.enable_intra_ist = false
+    this.enable_inter_ist = false
+    this.enable_chroma_dctonly = false
+    this.enable_inter_ddt = false
+    this.reduced_tx_part_set = false
+    this.enable_cctx = false
+    this.enable_tcq = false
+    this.choose_tcq_per_frame = false
+    this.enable_parity_hiding = false
+    this.enable_avg_cdf = false
+    this.avg_cdf_type = 0
+    this.separate_uv_delta_q = false
+    this.equal_ac_dc_q = false
+    this.base_y_dc_delta_q = 0
+    this.base_uv_dc_delta_q = 0
+    this.base_uv_ac_delta_q = 0
+    this.base_y_dc_delta_q_var = 0
+    this.base_uv_dc_delta_q_var = 0
+    this.base_uv_ac_delta_q_var = 0
+    this.y_dc_delta_q_enabled = false
+    this.uv_dc_delta_q_enabled = false
+    this.uv_ac_delta_q_enabled = false
+    this.disable_loopfilters_across_tiles = false
+    this.enable_cdef = false
+    this.enable_gdf = false
+    this.gdf_unit_matches_sb_size = false
+    this.enable_restoration = false
+    i = 0
+    while i < 8 {
+        this.lr_tools_disable[i >> 2][i & 3] = 0
+        i += 1
+    }
+    this.lr_tools_uv_present = false
+    this.enable_ccso = false
+    this.ccso_unit_matches_sb_size = false
+    this.cdef_on_skip_txfm_always_on = false
+    this.cdef_on_skip_txfm_disabled = false
+    this.cdef_on_skip_txfm = 0
+    this.df_par_bits_minus_2 = 0
+    this.seq_tile_info_present_flag = false
+    this.allow_tile_info_change = false
+    i = 0
+    while i < 65 {
+        this.seq_sb_row_starts[i] = 0
+        this.seq_sb_col_starts[i] = 0
+        i += 1
+    }
+    this.seq_sb_rows = 0
+    this.seq_tile_rows = 0
+    this.seq_tile_rows_log2 = 0
+    this.seq_sb_cols = 0
+    this.seq_tile_cols = 0
+    this.seq_tile_cols_log2 = 0
+    this.seq_uniform_tile_spacing_flag = false
+    this.film_grain_params_present = false
+    this.end_bit_position = 0
+    this.deferred = 0
+}
+
+// §5.4.1 sequence_header_obu( ) with the §6.4 and Annex A.2 constraints.
+// src is exactly the OBU payload (obuPayloadSize bytes). On success, valid
+// is true and end_bit_position marks the end of the sequence header syntax;
+// the caller checks the obu_extension_flag / trailing bits (§5.2.1).
+pri func sequence_header.parse!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var n : base.u32[..= 32]
+    var idx : base.u32
+    var m : base.u32[..= 7]
+    var c : base.u32[..= 7]
+    var r : base.u32[..= 7]
+    var rr : base.u32[..= 7]
+    var d : base.u32
+
+    this.clear!()
+    this.br.seek!(position: 0)
+
+    v = this.br.uvlc!(src: args.src)
+    // §6.4.1: seq_header_id < MAX_SEQ_NUM.
+    if v >= 16 {
+        return this.fail()
+    }
+    this.seq_header_id = v
+    v = this.br.f!(src: args.src, n: 5)
+    this.seq_profile_idc = v & 31
+    this.single_picture_header_flag = this.br.flag!(src: args.src)
+    v = this.br.f!(src: args.src, n: 5)
+    this.seq_level_idx = v & 31
+    if (this.seq_level_idx > 3) and (not this.single_picture_header_flag) {
+        v = this.br.f!(src: args.src, n: 1)
+        this.seq_tier = v & 1
+    }
+    v = this.br.uvlc!(src: args.src)
+    // §6.4.1: chroma_format_idc <= 3.
+    if v > 3 {
+        return this.fail()
+    }
+    this.chroma_format_idc = v
+    v = this.br.uvlc!(src: args.src)
+    // §6.4.1: bit_depth_idc <= 1 (greater values are reserved).
+    if v > 1 {
+        return this.fail()
+    }
+    this.bit_depth_idc = v
+
+    // set_chroma_format_and_bit_depth( ), §6.4.1 Tables 6.2 and 6.3.
+    if this.chroma_format_idc == CHROMA_FORMAT_444 {
+        this.subsampling_x = 0
+        this.subsampling_y = 0
+    } else if this.chroma_format_idc == CHROMA_FORMAT_422 {
+        this.subsampling_x = 1
+        this.subsampling_y = 0
+    } else {
+        this.subsampling_x = 1
+        this.subsampling_y = 1
+    }
+    if this.bit_depth_idc == 0 {
+        this.bit_depth = 10
+        this.max_q = MAXQ_10_BITS
+    } else {
+        this.bit_depth = 8
+        this.max_q = MAXQ_8_BITS
+    }
+    this.monochrome = this.chroma_format_idc == CHROMA_FORMAT_400
+    if this.monochrome {
+        this.num_planes = 1
+    } else {
+        this.num_planes = 3
+    }
+
+    // Annex A.2 Table A.1: profiles 5..30 are reserved; each defined
+    // profile restricts chroma_format_idc. Lane 4 (L4.4): recorded in
+    // deferred and refused at activation, not at receipt (the syntax does
+    // not depend on the profile).
+    if this.seq_profile_idc <= 2 {
+        if (this.chroma_format_idc == CHROMA_FORMAT_422) or (this.chroma_format_idc == CHROMA_FORMAT_444) {
+            this.deferred = SEQ_DEFER_BAD
+        }
+    } else if this.seq_profile_idc == 3 {
+        if this.chroma_format_idc == CHROMA_FORMAT_444 {
+            this.deferred = SEQ_DEFER_BAD
+        }
+    } else if this.seq_profile_idc == 4 {
+        if this.chroma_format_idc == CHROMA_FORMAT_422 {
+            this.deferred = SEQ_DEFER_BAD
+        }
+    }
+    if (this.seq_profile_idc >= 5) and (this.seq_profile_idc <= 30) {
+        this.deferred = SEQ_DEFER_UNSUPPORTED
+    }
+    // Annex A.4 Table A.7: seq_level_idx 22..30 are reserved. Their tile
+    // scaling factors are undefined, so a header that carries tile_params
+    // cannot be parsed at all (parse_tile_params! refuses it at receipt);
+    // otherwise the refusal is deferred to activation.
+    if (this.seq_level_idx >= 22) and (this.seq_level_idx <= 30) {
+        this.deferred = SEQ_DEFER_UNSUPPORTED
+    }
+
+    if this.single_picture_header_flag {
+        this.seq_lcr_id = 0
+        this.still_picture = true
+        this.max_tlayer_id = 0
+        this.max_mlayer_id = 0
+        this.seq_max_mlayer_cnt = 1
+        this.monotonic_output_order_flag = true
+    } else {
+        v = this.br.f!(src: args.src, n: 3)
+        this.seq_lcr_id = v & 7
+        this.still_picture = this.br.flag!(src: args.src)
+        v = this.br.f!(src: args.src, n: 2)
+        this.max_tlayer_id = v & 3
+        v = this.br.f!(src: args.src, n: 3)
+        this.max_mlayer_id = v & 7
+        if this.max_mlayer_id > 0 {
+            n = this.br.ceil_log2(x: this.max_mlayer_id + 1)
+            v = this.br.f!(src: args.src, n: n)
+            // §6.4.1: seq_max_mlayer_cnt_minus_1 <= max_mlayer_id.
+            if v > this.max_mlayer_id {
+                return this.fail()
+            }
+            this.seq_max_mlayer_cnt_minus_1 = v & 7
+            this.seq_max_mlayer_cnt = (v & 7) + 1
+        } else {
+            this.seq_max_mlayer_cnt = 1
+        }
+        this.monotonic_output_order_flag = this.br.flag!(src: args.src)
+    }
+
+    v = this.br.f!(src: args.src, n: 4)
+    this.frame_width_bits_minus_1 = v & 15
+    v = this.br.f!(src: args.src, n: 4)
+    this.frame_height_bits_minus_1 = v & 15
+    v = this.br.f!(src: args.src, n: this.frame_width_bits_minus_1 + 1)
+    this.max_frame_width_minus_1 = v & 0xFFFF
+    v = this.br.f!(src: args.src, n: this.frame_height_bits_minus_1 + 1)
+    this.max_frame_height_minus_1 = v & 0xFFFF
+
+    this.seq_cropping_window_present_flag = this.br.flag!(src: args.src)
+    if this.seq_cropping_window_present_flag {
+        // §6.4.1: each offset is at most max_frame_{width,height}_minus_1.
+        v = this.br.uvlc!(src: args.src)
+        if v > this.max_frame_width_minus_1 {
+            return this.fail()
+        }
+        this.seq_cropping_win_left_offset = v & 0xFFFF
+        v = this.br.uvlc!(src: args.src)
+        if v > this.max_frame_width_minus_1 {
+            return this.fail()
+        }
+        this.seq_cropping_win_right_offset = v & 0xFFFF
+        v = this.br.uvlc!(src: args.src)
+        if v > this.max_frame_height_minus_1 {
+            return this.fail()
+        }
+        this.seq_cropping_win_top_offset = v & 0xFFFF
+        v = this.br.uvlc!(src: args.src)
+        if v > this.max_frame_height_minus_1 {
+            return this.fail()
+        }
+        this.seq_cropping_win_bottom_offset = v & 0xFFFF
+    }
+
+    if not this.single_picture_header_flag {
+        this.seq_initial_display_delay_present_flag = this.br.flag!(src: args.src)
+        if this.seq_initial_display_delay_present_flag {
+            v = this.br.f!(src: args.src, n: 4)
+            this.seq_initial_display_delay_minus_1 = v & 15
+        }
+        this.decoder_model_info_present_flag = this.br.flag!(src: args.src)
+        if this.decoder_model_info_present_flag {
+            v = this.br.f!(src: args.src, n: 32)
+            // §6.4.1: num_units_in_decoding_tick shall be greater than 0.
+            if v == 0 {
+                return this.fail()
+            }
+            this.num_units_in_decoding_tick = v
+            this.seq_decoder_model_info_present_flag = this.br.flag!(src: args.src)
+            if this.seq_decoder_model_info_present_flag {
+                // §5.4.13. The 32-leading-zero uvlc escape is rejected.
+                v = this.br.uvlc!(src: args.src)
+                if v == 0xFFFF_FFFF {
+                    return this.fail()
+                }
+                this.decoder_buffer_delay = v
+                v = this.br.uvlc!(src: args.src)
+                if v == 0xFFFF_FFFF {
+                    return this.fail()
+                }
+                this.encoder_buffer_delay = v
+                this.low_delay_mode_flag = this.br.flag!(src: args.src)
+            }
+        }
+    }
+
+    // Default TLayerDependencyMap and MLayerDependencyMap.
+    idx = 0
+    while idx < 128 {
+        m = idx >> 4
+        c = (idx >> 2) & 3
+        r = idx & 3
+        this.tlayer_dependency_map_var[m][c][r] = 0
+        if (r <= c) and (c <= this.max_tlayer_id) and (m <= this.max_mlayer_id) {
+            this.tlayer_dependency_map_var[m][c][r] = 1
+        }
+        idx += 1
+    }
+    idx = 0
+    while idx < 64 {
+        c = idx >> 3
+        r = idx & 7
+        this.mlayer_dependency_map_var[c][r] = 0
+        if (r <= c) and (c <= this.max_mlayer_id) {
+            this.mlayer_dependency_map_var[c][r] = 1
+        }
+        idx += 1
+    }
+    if this.max_mlayer_id > 0 {
+        this.mlayer_dependency_present_flag = this.br.flag!(src: args.src)
+        if this.mlayer_dependency_present_flag {
+            // currLayer = 1 ..= max_mlayer_id, refLayer = currLayer down to 0.
+            idx = 0
+            while idx < 64 {
+                c = idx >> 3
+                rr = idx & 7
+                idx += 1
+                if (c < 1) or (c > this.max_mlayer_id) or (rr > c) {
+                    continue
+                }
+                r = (c ~mod- rr) & 7
+                v = this.br.f!(src: args.src, n: 1)
+                this.mlayer_dependency_map_var[c][r] = (v & 1) as base.u8
+            }
+        }
+    }
+    if this.max_tlayer_id > 0 {
+        this.tlayer_dependency_present_flag = this.br.flag!(src: args.src)
+        if this.tlayer_dependency_present_flag {
+            if this.max_mlayer_id > 0 {
+                this.multi_tlayer_dependency_map_present_flag = this.br.flag!(src: args.src)
+            }
+            // mLayer = 0 ..= max_mlayer_id, currTLayer = 1 ..= max_tlayer_id,
+            // refTLayer = currTLayer down to 0.
+            idx = 0
+            while idx < 128 {
+                m = idx >> 4
+                c = (idx >> 2) & 3
+                rr = idx & 3
+                idx += 1
+                if (m > this.max_mlayer_id) or (c < 1) or (c > this.max_tlayer_id) or (rr > c) {
+                    continue
+                }
+                r = (c ~mod- rr) & 3
+                if this.multi_tlayer_dependency_map_present_flag or (m == 0) {
+                    v = this.br.f!(src: args.src, n: 1)
+                    this.tlayer_dependency_map_var[m][c][r] = (v & 1) as base.u8
+                } else {
+                    this.tlayer_dependency_map_var[m][c][r] = this.tlayer_dependency_map_var[0][c][r]
+                }
+            }
+        }
+    }
+    // MLayerPresenceMap.
+    idx = 0
+    while idx < 64 {
+        m = idx >> 3
+        r = idx & 7
+        this.mlayer_presence_map[m][r] = 0
+        if (m == r) or (this.mlayer_dependency_map_var[m][r] <> 0) {
+            this.mlayer_presence_map[m][r] = 1
+            d = 0
+            while d < 8 {
+                if d >= r {
+                    break
+                }
+                this.mlayer_presence_map[m][d] |= this.mlayer_presence_map[r][d]
+                d += 1
+            }
+        }
+        idx ~sat+= 1
+    }
+
+    this.parse_partition_config!(src: args.src)
+    this.parse_segment_config!(src: args.src)
+    this.parse_intra_config!(src: args.src)
+    status = this.parse_inter_config!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.parse_scc_config!(src: args.src)
+    this.parse_tqe_config!(src: args.src)
+    this.parse_filter_config!(src: args.src)
+    this.seq_tile_info_present_flag = this.br.flag!(src: args.src)
+    if this.seq_tile_info_present_flag {
+        this.allow_tile_info_change = this.br.flag!(src: args.src)
+        status = this.parse_tile_params!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.film_grain_params_present = this.br.flag!(src: args.src)
+
+    // §6.4.1: seq_initial_display_delay_minus_1 inferred as NumRefFrames + 1.
+    if not this.seq_initial_display_delay_present_flag {
+        this.seq_initial_display_delay_minus_1 = this.num_ref_frames + 1
+    }
+    if not this.br.is_good() {
+        return this.fail()
+    }
+    this.end_bit_position = this.br.position
+    this.valid = true
+    return ok
+}
+
+// §5.4.3 sequence_partition_config( ).
+pri func sequence_header.parse_partition_config!(src: roslice base.u8) {
+    var v : base.u32
+
+    this.use_256x256_superblock = this.br.flag!(src: args.src)
+    if not this.use_256x256_superblock {
+        this.use_128x128_superblock = this.br.flag!(src: args.src)
+    }
+    // get_seq_sb_size( ), §5.18.7.6.
+    if this.use_256x256_superblock {
+        this.seq_sb_size = BLOCK_256X256
+    } else if this.use_128x128_superblock {
+        this.seq_sb_size = BLOCK_128X128
+    } else {
+        this.seq_sb_size = BLOCK_64X64
+    }
+    if not this.monochrome {
+        this.enable_sdp = this.br.flag!(src: args.src)
+    }
+    if this.enable_sdp and (not this.single_picture_header_flag) {
+        this.enable_extended_sdp = this.br.flag!(src: args.src)
+    }
+    this.enable_ext_partitions = this.br.flag!(src: args.src)
+    if this.enable_ext_partitions {
+        this.enable_uneven_4way_partitions = this.br.flag!(src: args.src)
+    }
+    this.reduce_pb_aspect_ratio = this.br.flag!(src: args.src)
+    if this.reduce_pb_aspect_ratio {
+        v = this.br.f!(src: args.src, n: 1)
+        this.max_pb_aspect_ratio_log2_minus_1 = v & 1
+        // MaxPbAspectRatio = 1 << (max_pb_aspect_ratio_log2_minus_1 + 1).
+        if (v & 1) == 0 {
+            this.max_pb_aspect_ratio = 2
+        } else {
+            this.max_pb_aspect_ratio = 4
+        }
+    } else {
+        this.max_pb_aspect_ratio = 8
+    }
+}
+
+// §5.4.4 sequence_segment_config( ) and §5.4.9 seg_info( MaxSegments ).
+pri func sequence_header.parse_segment_config!(src: roslice base.u8) {
+    var i : base.u32
+    var j : base.u32
+    var enabled : base.bool
+    var fv : base.i64
+
+    this.enable_ext_seg = this.br.flag!(src: args.src)
+    if this.enable_ext_seg {
+        this.max_segments = 16
+    } else {
+        this.max_segments = 8
+    }
+    this.seq_seg_info_present_flag = this.br.flag!(src: args.src)
+    if not this.seq_seg_info_present_flag {
+        return nothing
+    }
+    this.seq_allow_seg_info_change = this.br.flag!(src: args.src)
+    i = 0
+    while i < 16 {
+        if i >= this.max_segments {
+            break
+        }
+        j = 0
+        while j < 3,
+                inv i < 16, {
+            enabled = this.br.flag!(src: args.src)
+            this.seq_feature_enabled[i][j] = 0
+            this.seq_feature_data[i][j] = 0
+            if enabled {
+                this.seq_feature_enabled[i][j] = 1
+                // Segmentation_Feature_Bits = { 9, 0, 0 },
+                // Segmentation_Feature_Signed = { 1, 0, 0 },
+                // Segmentation_Feature_Max = { MAXQ_BITS, 0, 0 } (§5.18.7.1).
+                // For j > 0, f(0) reads nothing and Clip3(0, 0, x) is 0.
+                if j == 0 {
+                    fv = this.br.su!(src: args.src, n: 10)
+                    if fv < (0 - 351) {
+                        this.seq_feature_data[i][j] = 0 - 351
+                    } else if fv > 351 {
+                        this.seq_feature_data[i][j] = 351
+                    } else {
+                        this.seq_feature_data[i][j] = fv as base.i32
+                    }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+// §5.4.5 sequence_intra_config( ).
+pri func sequence_header.parse_intra_config!(src: roslice base.u8) {
+    var v : base.u32
+
+    this.enable_dip = this.br.flag!(src: args.src)
+    this.enable_intra_edge_filter = this.br.flag!(src: args.src)
+    this.enable_mrls = this.br.flag!(src: args.src)
+    this.enable_cfl_intra = this.br.flag!(src: args.src)
+    if not this.monochrome {
+        v = this.br.f!(src: args.src, n: 2)
+        this.cfl_ds_filter_index = v & 3
+    }
+    this.enable_mhccp = this.br.flag!(src: args.src)
+    this.enable_ibp = this.br.flag!(src: args.src)
+}
+
+// DrlReorder from disable_drl_reorder / constrain_drl_reorder (§5.4.6).
+pri func sequence_header.parse_drl_reorder!(src: roslice base.u8) {
+    this.disable_drl_reorder = this.br.flag!(src: args.src)
+    if this.disable_drl_reorder {
+        this.drl_reorder = DRL_REORDER_DISABLED
+    } else {
+        this.constrain_drl_reorder = this.br.flag!(src: args.src)
+        if this.constrain_drl_reorder {
+            this.drl_reorder = DRL_REORDER_CONSTRAINT
+        } else {
+            this.drl_reorder = DRL_REORDER_ALWAYS
+        }
+    }
+}
+
+// §5.4.6 sequence_inter_config( ).
+pri func sequence_header.parse_inter_config!(src: roslice base.u8) base.status {
+    var v : base.u32
+    var mode : base.u32
+    var any_mode : base.bool
+
+    if this.single_picture_header_flag {
+        // seq_enabled_motion_modes, enable_six_param_warp_delta,
+        // enable_masked_compound, enable_ref_frame_mvs,
+        // reduced_ref_frame_mvs_mode, OrderHintBits: 0 (from clear!).
+        this.enable_opfl_refine = REFINE_NONE
+        this.enable_refmvbank = this.br.flag!(src: args.src)
+        this.parse_drl_reorder!(src: args.src)
+        // n = MAX_REF_BV_STACK_SIZE - 1.
+        v = this.br.ns!(src: args.src, n: 3)
+        if v > 2 {
+            return this.fail()
+        }
+        this.seq_max_bvp_drl_bits_minus_1 = v
+        this.allow_frame_max_bvp_drl_bits = this.br.flag!(src: args.src)
+        this.enable_bawp = this.br.flag!(src: args.src)
+        // enable_mv_traj, enable_imp_msk_bld, long_term_frame_id_bits: 0.
+        this.num_ref_frames = 2
+        this.active_num_ref_frames = 2
+        return ok
+    }
+
+    mode = INTERINTRA
+    while mode < 5 {
+        any_mode = this.br.flag!(src: args.src)
+        if any_mode {
+            this.seq_enabled_motion_modes[mode] = 1
+        }
+        mode += 1
+    }
+    any_mode = (this.seq_enabled_motion_modes[1] | this.seq_enabled_motion_modes[2] |
+        this.seq_enabled_motion_modes[3] | this.seq_enabled_motion_modes[4]) <> 0
+    if any_mode {
+        this.seq_frame_motion_modes_present_flag = this.br.flag!(src: args.src)
+    }
+    if this.seq_enabled_motion_modes[DELTAWARP] <> 0 {
+        this.enable_six_param_warp_delta = this.br.flag!(src: args.src)
+    }
+    this.enable_masked_compound = this.br.flag!(src: args.src)
+    this.enable_ref_frame_mvs = this.br.flag!(src: args.src)
+    if this.enable_ref_frame_mvs {
+        this.reduced_ref_frame_mvs_mode = this.br.flag!(src: args.src)
+    }
+    v = this.br.f!(src: args.src, n: 4)
+    this.order_hint_bits_minus_1 = v & 15
+    this.order_hint_bits = (v & 15) + 1
+    this.enable_refmvbank = this.br.flag!(src: args.src)
+    this.parse_drl_reorder!(src: args.src)
+    this.explicit_ref_frame_map = this.br.flag!(src: args.src)
+    this.explicit_num_ref_frames = this.br.flag!(src: args.src)
+    if this.explicit_num_ref_frames {
+        v = this.br.f!(src: args.src, n: 4)
+        this.num_ref_frames_minus_1 = v & 15
+        this.num_ref_frames = (v & 15) + 1
+    } else {
+        this.num_ref_frames = 8
+    }
+    // ActiveNumRefFrames = Min( REFS_PER_FRAME, NumRefFrames ).
+    if this.num_ref_frames < 7 {
+        this.active_num_ref_frames = this.num_ref_frames
+    } else {
+        this.active_num_ref_frames = 7
+    }
+    v = this.br.f!(src: args.src, n: 3)
+    this.long_term_frame_id_bits = v & 7
+    // n = MAX_REF_MV_STACK_SIZE - 1.
+    v = this.br.ns!(src: args.src, n: 5)
+    if v > 4 {
+        return this.fail()
+    }
+    this.seq_max_drl_bits_minus_1 = v
+    this.allow_frame_max_drl_bits = this.br.flag!(src: args.src)
+    // n = MAX_REF_BV_STACK_SIZE - 1.
+    v = this.br.ns!(src: args.src, n: 3)
+    if v > 2 {
+        return this.fail()
+    }
+    this.seq_max_bvp_drl_bits_minus_1 = v
+    this.allow_frame_max_bvp_drl_bits = this.br.flag!(src: args.src)
+    v = this.br.f!(src: args.src, n: 2)
+    this.num_same_ref_compound = v & 3
+    this.enable_tip = this.br.flag!(src: args.src)
+    if this.enable_tip {
+        this.disable_tip_output = this.br.flag!(src: args.src)
+        this.enable_tip_output = not this.disable_tip_output
+        this.enable_tip_hole_fill = this.br.flag!(src: args.src)
+    }
+    this.enable_mv_traj = this.br.flag!(src: args.src)
+    this.enable_bawp = this.br.flag!(src: args.src)
+    this.enable_cwp = this.br.flag!(src: args.src)
+    this.enable_imp_msk_bld = this.br.flag!(src: args.src)
+    this.enable_df_sub_pu = this.br.flag!(src: args.src)
+    if this.enable_tip_output and this.enable_df_sub_pu {
+        this.enable_tip_explicit_qp = this.br.flag!(src: args.src)
+    }
+    v = this.br.f!(src: args.src, n: 2)
+    this.enable_opfl_refine = v & 3
+    this.enable_refinemv = this.br.flag!(src: args.src)
+    if this.enable_tip and ((this.enable_opfl_refine <> 0) or this.enable_refinemv) {
+        this.enable_tip_refinemv = this.br.flag!(src: args.src)
+    }
+    this.enable_bru = this.br.flag!(src: args.src)
+    this.enable_adaptive_mvd = this.br.flag!(src: args.src)
+    this.enable_mvd_sign_derive = this.br.flag!(src: args.src)
+    this.enable_flex_mvres = this.br.flag!(src: args.src)
+    // single_picture_header_flag is 0 on this path.
+    this.enable_global_motion = this.br.flag!(src: args.src)
+    this.enable_short_refresh_frame_flags = this.br.flag!(src: args.src)
+    return ok
+}
+
+// §5.4.7 sequence_scc_config( ).
+pri func sequence_header.parse_scc_config!(src: roslice base.u8) {
+    var v : base.u32
+
+    if this.single_picture_header_flag {
+        this.seq_force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS
+        this.seq_force_integer_mv = SELECT_INTEGER_MV
+        return nothing
+    }
+    this.seq_choose_screen_content_tools = this.br.flag!(src: args.src)
+    if this.seq_choose_screen_content_tools {
+        this.seq_force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS
+    } else {
+        v = this.br.f!(src: args.src, n: 1)
+        this.seq_force_screen_content_tools = v & 1
+    }
+    if this.seq_force_screen_content_tools > 0 {
+        this.seq_choose_integer_mv = this.br.flag!(src: args.src)
+        if this.seq_choose_integer_mv {
+            this.seq_force_integer_mv = SELECT_INTEGER_MV
+        } else {
+            v = this.br.f!(src: args.src, n: 1)
+            this.seq_force_integer_mv = v & 1
+        }
+    } else {
+        this.seq_force_integer_mv = SELECT_INTEGER_MV
+    }
+}
+
+// §5.4.8 sequence_transform_quant_entropy_config( ).
+pri func sequence_header.parse_tqe_config!(src: roslice base.u8) {
+    var v : base.u32
+
+    this.enable_fsc = this.br.flag!(src: args.src)
+    if this.enable_fsc {
+        this.enable_idtx_intra = true
+    } else {
+        this.enable_idtx_intra = this.br.flag!(src: args.src)
+    }
+    this.enable_intra_ist = this.br.flag!(src: args.src)
+    this.enable_inter_ist = this.br.flag!(src: args.src)
+    if not this.monochrome {
+        this.enable_chroma_dctonly = this.br.flag!(src: args.src)
+    }
+    if not this.single_picture_header_flag {
+        this.enable_inter_ddt = this.br.flag!(src: args.src)
+    }
+    this.reduced_tx_part_set = this.br.flag!(src: args.src)
+    if not this.monochrome {
+        this.enable_cctx = this.br.flag!(src: args.src)
+    }
+    this.enable_tcq = this.br.flag!(src: args.src)
+    if this.enable_tcq and (not this.single_picture_header_flag) {
+        this.choose_tcq_per_frame = this.br.flag!(src: args.src)
+    }
+    if this.enable_tcq and (not this.choose_tcq_per_frame) {
+        this.enable_parity_hiding = false
+    } else {
+        this.enable_parity_hiding = this.br.flag!(src: args.src)
+    }
+    if this.single_picture_header_flag {
+        this.enable_avg_cdf = true
+        this.avg_cdf_type = 1
+    } else {
+        this.enable_avg_cdf = this.br.flag!(src: args.src)
+        if this.enable_avg_cdf {
+            v = this.br.f!(src: args.src, n: 1)
+            this.avg_cdf_type = v & 1
+        }
+    }
+    if not this.monochrome {
+        this.separate_uv_delta_q = this.br.flag!(src: args.src)
+    }
+    this.equal_ac_dc_q = this.br.flag!(src: args.src)
+    if not this.equal_ac_dc_q {
+        v = this.br.f!(src: args.src, n: 5)
+        this.base_y_dc_delta_q = v & 31
+        this.base_y_dc_delta_q_var = DELTA_DCQUANT_MIN + ((v & 31) as base.i32)
+        this.y_dc_delta_q_enabled = this.br.flag!(src: args.src)
+    }
+    if not this.monochrome {
+        if not this.equal_ac_dc_q {
+            v = this.br.f!(src: args.src, n: 5)
+            this.base_uv_dc_delta_q = v & 31
+            this.base_uv_dc_delta_q_var = DELTA_DCQUANT_MIN + ((v & 31) as base.i32)
+            this.uv_dc_delta_q_enabled = this.br.flag!(src: args.src)
+        }
+        v = this.br.f!(src: args.src, n: 5)
+        this.base_uv_ac_delta_q = v & 31
+        this.base_uv_ac_delta_q_var = DELTA_DCQUANT_MIN + ((v & 31) as base.i32)
+        this.uv_ac_delta_q_enabled = this.br.flag!(src: args.src)
+        if this.equal_ac_dc_q {
+            this.base_uv_dc_delta_q_var = this.base_uv_ac_delta_q_var
+        }
+    }
+}
+
+// §5.4.10 sequence_filter_config( ).
+pri func sequence_header.parse_filter_config!(src: roslice base.u8) {
+    var v : base.u32
+
+    this.disable_loopfilters_across_tiles = this.br.flag!(src: args.src)
+    this.enable_cdef = this.br.flag!(src: args.src)
+    this.enable_gdf = this.br.flag!(src: args.src)
+    if this.enable_gdf and (this.seq_sb_size == BLOCK_64X64) {
+        this.gdf_unit_matches_sb_size = this.br.flag!(src: args.src)
+    }
+    this.enable_restoration = this.br.flag!(src: args.src)
+    if this.enable_restoration {
+        v = this.br.f!(src: args.src, n: 1)
+        this.lr_tools_disable[0][RESTORE_PC_WIENER] = (v & 1) as base.u8
+        v = this.br.f!(src: args.src, n: 1)
+        this.lr_tools_disable[0][RESTORE_WIENER_NONSEP] = (v & 1) as base.u8
+        this.lr_tools_disable[1][RESTORE_PC_WIENER] = 1
+        this.lr_tools_uv_present = this.br.flag!(src: args.src)
+        if this.lr_tools_uv_present {
+            v = this.br.f!(src: args.src, n: 1)
+            this.lr_tools_disable[1][RESTORE_WIENER_NONSEP] = (v & 1) as base.u8
+        } else {
+            this.lr_tools_disable[1][RESTORE_WIENER_NONSEP] = this.lr_tools_disable[0][RESTORE_WIENER_NONSEP]
+        }
+    }
+    this.enable_ccso = this.br.flag!(src: args.src)
+    if this.enable_ccso {
+        this.ccso_unit_matches_sb_size = this.br.flag!(src: args.src)
+    }
+    if this.single_picture_header_flag {
+        this.cdef_on_skip_txfm = CDEF_ON_SKIP_TXFM_ADAPTIVE
+    } else {
+        this.cdef_on_skip_txfm_always_on = this.br.flag!(src: args.src)
+        if this.cdef_on_skip_txfm_always_on {
+            this.cdef_on_skip_txfm = CDEF_ON_SKIP_TXFM_ALWAYS_ON
+        } else {
+            this.cdef_on_skip_txfm_disabled = this.br.flag!(src: args.src)
+            if this.cdef_on_skip_txfm_disabled {
+                this.cdef_on_skip_txfm = CDEF_ON_SKIP_TXFM_DISABLED
+            } else {
+                this.cdef_on_skip_txfm = CDEF_ON_SKIP_TXFM_ADAPTIVE
+            }
+        }
+    }
+    v = this.br.f!(src: args.src, n: 2)
+    this.df_par_bits_minus_2 = v & 3
+}
+
+// tile_log2( blkSize, target ) of §5.18.7.7: the smallest k such that
+// (blkSize << k) >= target (capped at 32).
+pri func sequence_header.tile_log2(blk: base.u32, target: base.u32) base.u32[..= 32] {
+    var k : base.u32[..= 32]
+
+    while k < 32 {
+        if (((args.blk as base.u64) << k) >= (args.target as base.u64)) {
+            break
+        }
+        k += 1
+    }
+    return k
+}
+
+// uniform_spacing( tileLog2, mis, sbSize ) of §5.18.7.5, writing sbStarts
+// to seq_sb_row_starts (rows) or seq_sb_col_starts (not rows). Returns the
+// tile count, or 0xFFFF_FFFF if more than MAX_TILE_COLS / MAX_TILE_ROWS (64)
+// tiles would result.
+pri func sequence_header.uniform_spacing!(tile_log2: base.u32[..= 32], mis: base.u32[..= 16384], sb_shift: base.u32[4 ..= 6], rows: base.bool) base.u32 {
+    var sbs : base.u32
+    var full_sbs : base.u32
+    var tile_sb : base.u32
+    var extra_sbs : base.u32
+    var start_sb : base.u32
+    var i : base.u32
+    var limit : base.u64
+
+    sbs = ((args.mis + ((1 as base.u32) << args.sb_shift)) - 1) >> args.sb_shift
+    full_sbs = args.mis >> args.sb_shift
+    tile_sb = 0
+    if args.tile_log2 < 32 {
+        tile_sb = full_sbs >> args.tile_log2
+    }
+    if tile_sb == 0 {
+        extra_sbs = sbs
+    } else {
+        extra_sbs = full_sbs ~mod- (tile_sb ~mod<< (args.tile_log2 & 31))
+    }
+    limit = (1 as base.u64) << args.tile_log2
+    i = 0
+    while i < 64 {
+        if ((i as base.u64) >= limit) or (start_sb >= sbs) {
+            return i
+        }
+        if args.rows {
+            this.seq_sb_row_starts[i] = start_sb
+        } else {
+            this.seq_sb_col_starts[i] = start_sb
+        }
+        start_sb ~sat+= tile_sb
+        if i < extra_sbs {
+            start_sb ~sat+= 1
+        }
+        i += 1
+    }
+    if ((i as base.u64) >= limit) or (start_sb >= sbs) {
+        return i
+    }
+    return 0xFFFF_FFFF
+}
+
+// tile_params( max_frame_width_minus_1 + 1, max_frame_height_minus_1 + 1,
+// seqSbSize, seqSbSize, 0 ) of §5.18.7.3, called from §5.4.2.
+pri func sequence_header.parse_tile_params!(src: roslice base.u8) base.status {
+    var mi_cols : base.u32[..= 16384]
+    var mi_rows : base.u32[..= 16384]
+    var sb_shift : base.u32[..= 6]
+    var sb_cols : base.u32[..= 1027]
+    var sb_rows : base.u32[..= 1027]
+    var max_tile_width_sb : base.u32
+    var max_tile_area_sb : base.u64
+    var min_log2_tile_cols : base.u32[..= 32]
+    var max_log2_tile_cols : base.u32[..= 32]
+    var max_log2_tile_rows : base.u32[..= 32]
+    var min_log2_tiles : base.u32[..= 32]
+    var min_log2_tile_rows : base.u32[..= 32]
+    var tile_cols_log2 : base.u32[..= 32]
+    var tile_rows_log2 : base.u32[..= 32]
+    var tile_cols : base.u32
+    var tile_rows : base.u32
+    var increment : base.bool
+    var i : base.u32
+    var start_sb : base.u32
+    var widest_tile_sb : base.u32
+    var size_sb : base.u32
+    var max_tile_height_sb : base.u32
+    var v : base.u32
+    var lim : base.u32
+
+    mi_cols = 2 * (((this.max_frame_width_minus_1 + 1) + 7) >> 3)
+    mi_rows = 2 * (((this.max_frame_height_minus_1 + 1) + 7) >> 3)
+    if this.use_256x256_superblock {
+        sb_shift = 6
+    } else if this.use_128x128_superblock {
+        sb_shift = 5
+    } else {
+        sb_shift = 4
+    }
+    sb_shift = sb_shift.max(no_less_than: 4)
+    sb_cols = ((mi_cols + ((1 as base.u32) << sb_shift)) - 1) >> sb_shift
+    sb_rows = ((mi_rows + ((1 as base.u32) << sb_shift)) - 1) >> sb_shift
+    // Reserved seq_level_idx 22..30: Tile_Width_Scaling_Factor and
+    // Tile_Area_Scaling_Factor are undefined (§5.18.7.3, spec.txt
+    // l.8213-8217), so the remaining syntax cannot be parsed (L4.4).
+    if (this.seq_level_idx >= 22) and (this.seq_level_idx <= 30) {
+        return "#unsupported AV2 feature"
+    }
+    if this.seq_level_idx <> 31 {
+        max_tile_width_sb = (TILE_WIDTH_SCALING_FACTOR[this.seq_tier][this.seq_level_idx] * MAX_TILE_WIDTH) >> (sb_shift + 4)
+        max_tile_area_sb = ((TILE_AREA_SCALING_FACTOR[this.seq_tier][this.seq_level_idx] as base.u64) *
+            (MAX_TILE_AREA as base.u64)) >> ((2 * (sb_shift + 2)) + 2)
+    } else {
+        max_tile_width_sb = sb_cols
+        max_tile_area_sb = (sb_cols as base.u64) * (sb_rows as base.u64)
+    }
+    if max_tile_width_sb == 0 {
+        return "#bad AV2 bitstream"
+    }
+    min_log2_tile_cols = this.tile_log2(blk: max_tile_width_sb, target: sb_cols)
+    max_log2_tile_cols = this.tile_log2(blk: 1, target: sb_cols.min(no_more_than: MAX_TILE_COLS))
+    max_log2_tile_rows = this.tile_log2(blk: 1, target: sb_rows.min(no_more_than: MAX_TILE_ROWS))
+    min_log2_tiles = this.tile_log2(
+        blk: (max_tile_area_sb.min(no_more_than: 0xFFFF_FFFF)) as base.u32,
+        target: sb_rows * sb_cols)
+    if min_log2_tiles < min_log2_tile_cols {
+        min_log2_tiles = min_log2_tile_cols
+    }
+
+    this.seq_uniform_tile_spacing_flag = this.br.flag!(src: args.src)
+    if this.seq_uniform_tile_spacing_flag {
+        tile_cols_log2 = min_log2_tile_cols
+        while tile_cols_log2 < 32 {
+            if tile_cols_log2 >= max_log2_tile_cols {
+                break
+            }
+            increment = this.br.flag!(src: args.src)
+            if not increment {
+                break
+            }
+            tile_cols_log2 += 1
+        }
+        tile_cols = this.uniform_spacing!(tile_log2: tile_cols_log2, mis: mi_cols, sb_shift: sb_shift.max(no_less_than: 4), rows: false)
+        if (tile_cols == 0) or (tile_cols > 64) {
+            return this.fail()
+        }
+        tile_cols_log2 = this.tile_log2(blk: 1, target: tile_cols)
+        min_log2_tile_rows = min_log2_tiles ~sat- tile_cols_log2
+        tile_rows_log2 = min_log2_tile_rows
+        while tile_rows_log2 < 32 {
+            if tile_rows_log2 >= max_log2_tile_rows {
+                break
+            }
+            increment = this.br.flag!(src: args.src)
+            if not increment {
+                break
+            }
+            tile_rows_log2 += 1
+        }
+        tile_rows = this.uniform_spacing!(tile_log2: tile_rows_log2, mis: mi_rows, sb_shift: sb_shift.max(no_less_than: 4), rows: true)
+        if (tile_rows == 0) or (tile_rows > 64) {
+            return this.fail()
+        }
+    } else {
+        widest_tile_sb = 1
+        start_sb = 0
+        i = 0
+        while start_sb < sb_cols {
+            if i >= 64 {
+                return this.fail()
+            }
+            this.seq_sb_col_starts[i] = start_sb
+            lim = sb_cols ~mod- start_sb
+            lim = lim.min(no_more_than: max_tile_width_sb)
+            v = this.br.ns!(src: args.src, n: lim)
+            size_sb = v ~sat+ 1
+            if widest_tile_sb < size_sb {
+                widest_tile_sb = size_sb
+            }
+            start_sb ~sat+= size_sb
+            i += 1
+        }
+        tile_cols = i
+        tile_cols_log2 = this.tile_log2(blk: 1, target: tile_cols)
+        if min_log2_tiles > 0 {
+            max_tile_area_sb = ((sb_rows as base.u64) * (sb_cols as base.u64)) >> (min_log2_tiles + 1)
+        } else {
+            max_tile_area_sb = (sb_rows as base.u64) * (sb_cols as base.u64)
+        }
+        if widest_tile_sb == 0 {
+            return this.fail()
+        }
+        max_tile_area_sb = max_tile_area_sb / (widest_tile_sb as base.u64)
+        max_tile_height_sb = (max_tile_area_sb.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+        if max_tile_height_sb < 1 {
+            max_tile_height_sb = 1
+        }
+        start_sb = 0
+        i = 0
+        while start_sb < sb_rows {
+            if i >= 64 {
+                return this.fail()
+            }
+            this.seq_sb_row_starts[i] = start_sb
+            lim = sb_rows ~mod- start_sb
+            lim = lim.min(no_more_than: max_tile_height_sb)
+            v = this.br.ns!(src: args.src, n: lim)
+            size_sb = v ~sat+ 1
+            start_sb ~sat+= size_sb
+            i += 1
+        }
+        tile_rows = i
+    }
+    tile_rows_log2 = this.tile_log2(blk: 1, target: tile_rows)
+    if (tile_cols > 64) or (tile_rows > 64) {
+        return this.fail()
+    }
+    this.seq_sb_rows = sb_rows
+    this.seq_sb_cols = sb_cols
+    this.seq_tile_cols = tile_cols
+    this.seq_tile_rows = tile_rows
+    this.seq_tile_cols_log2 = tile_cols_log2.min(no_more_than: 6)
+    this.seq_tile_rows_log2 = tile_rows_log2.min(no_more_than: 6)
+    this.seq_sb_col_starts[tile_cols] = sb_cols
+    this.seq_sb_row_starts[tile_rows] = sb_rows
+    return ok
+}

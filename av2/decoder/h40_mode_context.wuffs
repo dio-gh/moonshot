@@ -1,0 +1,142 @@
+// AV2 §7.11. The mode and warp probes can use different columns at an
+// above-superblock edge. Count every matching probe, even on a 4x4 block.
+pri func mv_state.on_sb_border() base.bool {
+    return (this.mi_row & (NUM_4X4_BLOCKS_HIGH[this.sb_size] ~sat- 1)) == 0
+}
+
+pri func mv_state.find_mode_ctx!(wb: roslice base.u8, is_compound: base.bool) {
+    var right : base.i32[0 ..= 63]
+    var bottom : base.i32[0 ..= 63]
+    var above : base.i32[0 ..= 63]
+    var left_a : base.bool
+    var left_b : base.bool
+    var top_a : base.bool
+    var top_b : base.bool
+    var n : base.u32[..= 2]
+
+    this.new_mv_count = 0
+    this.warp_mv_count = 0
+    this.warp_sample_found[0] = false
+    this.warp_sample_found[1] = false
+    this.extend_delta_row = 0
+    this.extend_delta_col = 0
+    right = (NUM_4X4_BLOCKS_WIDE[this.mi_size] ~sat- 1) as base.i32
+    bottom = (NUM_4X4_BLOCKS_HIGH[this.mi_size] ~sat- 1) as base.i32
+    above = right
+    if this.on_sb_border() {
+        above = (NUM_4X4_BLOCKS_WIDE[this.mi_size] ~sat- 2) as base.i32
+    }
+    this.scan_warp_ctx!(wb: args.wb, dr: bottom, dc: -1)
+    left_a = this.scan_mode_ctx!(wb: args.wb, dr: bottom, dc: -1, both: args.is_compound)
+    this.scan_warp_ctx!(wb: args.wb, dr: -1, dc: above)
+    top_a = this.scan_mode_ctx!(wb: args.wb, dr: -1, dc: right, both: args.is_compound)
+    this.scan_warp_ctx!(wb: args.wb, dr: 0, dc: -1)
+    left_b = this.scan_mode_ctx!(wb: args.wb, dr: 0, dc: -1, both: args.is_compound)
+    if ((right as base.i64) >= 3) or ((not this.on_sb_border()) and ((right as base.i64) >= 1)) {
+        this.scan_warp_ctx!(wb: args.wb, dr: -1, dc: 0)
+    }
+    top_b = this.scan_mode_ctx!(wb: args.wb, dr: -1, dc: 0, both: args.is_compound)
+    if left_a or left_b {
+        n = 1
+    }
+    if (top_a or top_b) and (n < 2) {
+        n += 1
+    }
+    this.new_mv_context = n
+    if this.new_mv_count > 0 {
+        this.new_mv_context = n + 2
+    }
+}
+
+pri func mv_state.scan_mode_ctx!(wb: roslice base.u8, dr: base.i32[-1 ..= 63], dc: base.i32[-1 ..= 63],
+        both: base.bool) base.bool {
+    var row : base.i32
+    var col : base.i32
+    var o : base.u64
+    var a : base.u32
+    var b : base.u32
+    var mode : base.u32
+    var fresh : base.bool
+
+    row = (this.mi_row as base.i32) + args.dr
+    col = (this.mi_col as base.i32) + args.dc
+    // V4: the old `(not is_inside) or (not mi_is_inter)` test as two ifs
+    // (same short-circuit order, all pure), then one record offset for the
+    // four Region A reads of (row, col); rec_X(o) == mi_X(row, col) (V3
+    // comment in h44). Nothing here writes wb, mi_rows or mi_cols.
+    if not this.is_inside(r: row, c: col) {
+        return false
+    }
+    o = this.rec(row: row, col: col)
+    if not this.rec_flag(wb: args.wb, o: o, mask: MVS_FLAG_IS_INTER) {
+        return false
+    }
+    a = this.rec_ref(wb: args.wb, o: o, list: 0)
+    if a == MV_REF_UNWRITTEN {
+        return false
+    }
+    b = this.rec_ref(wb: args.wb, o: o, list: 1)
+    mode = this.rec_byte(wb: args.wb, o: o, field: MVS_YMODE)
+    fresh = (mode == NEWMV) or (mode == NEW_NEWMV)
+    if args.both {
+        if ((a <> TIP_FRAME) or (this.closest_past <> this.ref_frame[0]) or
+                (this.closest_future <> this.ref_frame[1])) and
+                ((a <> this.ref_frame[0]) or (b <> this.ref_frame[1])) {
+            return false
+        }
+        fresh = fresh or (mode == NEW_NEARMV) or (mode == NEAR_NEWMV) or
+                (mode == WARP_NEWMV) or (mode == JOINT_NEWMV)
+    } else if a == this.ref_frame[0] {
+        fresh = fresh or (mode == NEW_NEARMV) or (mode == JOINT_NEWMV)
+    } else if (not this.use_intrabc) and (b == this.ref_frame[0]) {
+        fresh = fresh or (mode == NEAR_NEWMV)
+    } else {
+        return false
+    }
+    if fresh and (this.new_mv_count < 3) {
+        this.new_mv_count += 1
+    }
+    return true
+}
+
+pri func mv_state.scan_warp_ctx!(wb: roslice base.u8, dr: base.i32[-1 ..= 63], dc: base.i32[-1 ..= 63]) {
+    var row : base.i32
+    var col : base.i32
+    var off : base.i32[-2 ..= 63]
+    var o : base.u64
+    var a : base.u32
+    var b : base.u32
+
+    off = args.dc
+    if ((args.dr as base.i64) < 0) and this.on_sb_border() {
+        off = args.dc - ((this.mi_col & 1) as base.i32)
+    }
+    row = (this.mi_row as base.i32) + args.dr
+    col = (this.mi_col as base.i32) + off
+    if not this.is_inside(r: row, c: col) {
+        return nothing
+    }
+    // V4: one record offset for the Region A reads of (row, col) below;
+    // rec_X(o) == mi_X(row, col) (V3 comment in h44). The stores in
+    // between go to warp_sample_found / extend_delta_* only.
+    o = this.rec(row: row, col: col)
+    a = this.rec_ref(wb: args.wb, o: o, list: 0)
+    if (a == MV_REF_UNWRITTEN) or (not this.rec_flag(wb: args.wb, o: o, mask: MVS_FLAG_IS_INTER)) {
+        return nothing
+    }
+    b = this.rec_ref(wb: args.wb, o: o, list: 1)
+    if (a == this.ref_frame[0]) or (b == this.ref_frame[0]) {
+        if not this.warp_sample_found[0] {
+            this.extend_delta_row = args.dr
+            this.extend_delta_col = off
+        }
+        this.warp_sample_found[0] = true
+        if (this.rec_byte(wb: args.wb, o: o, field: MVS_MOTION_MODE) >= LOCALWARP) and
+                (this.warp_mv_count < 4) {
+            this.warp_mv_count += 1
+        }
+    }
+    if (a == this.ref_frame[1]) or (b == this.ref_frame[1]) {
+        this.warp_sample_found[1] = true
+    }
+}

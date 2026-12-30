@@ -1,0 +1,566 @@
+// ------------------------------------------------------------------------
+// §7.12.3 Find warp samples process.
+// ------------------------------------------------------------------------
+
+// above_sample_stored( deltaCol ) of §7.12.3.1.
+pri func mv_state.above_sample_stored(wb: roslice base.u8, delta_col: base.i32[-65536 ..= 65536]) base.bool {
+    var r : base.i32
+    var c : base.i32
+    var cc : base.i64
+    var src_w4 : base.u32[..= 64]
+    r = ((this.mi_row as base.i64) - 1) as base.i32
+    c = (this.mi_col as base.i32) + args.delta_col
+    if not this.is_inside(r: r, c: c) {
+        return false
+    }
+    if (this.mi_row & (NUM_4X4_BLOCKS_HIGH[this.sb_size] ~sat- 1)) <> 0 {
+        return true
+    }
+    cc = c as base.i64
+    if cc < 0 {
+        return false
+    }
+    if ((cc as base.u64) & 1) == 0 {
+        return true
+    }
+    src_w4 = NUM_4X4_BLOCKS_WIDE[this.mi_size_at(wb: args.wb, row: r, col: c)]
+    if src_w4 == 1 {
+        return false
+    }
+    return (cc + 1) < (this.mi_cols as base.i64)
+}
+
+// §7.12.3.2 add sample process.
+pri func mv_state.add_sample!(wb: roslice base.u8, r: base.u32[..= 1], delta_row: base.i32[-65536 ..= 65536], delta_col: base.i32[-65536 ..= 65536]) {
+    var mv_row : base.i32
+    var mv_col : base.i32
+    var list : base.u32
+    var cand_sz : base.u32[..= 28]
+    var cand_w4 : base.i64[0 ..= 64]
+    var cand_h4 : base.i64[0 ..= 64]
+    var cand_row : base.u32[..= 0xFFFF]
+    var cand_col : base.u32[..= 0xFFFF]
+    var mid_y : base.i64[-1 ..= 0x4_0080]
+    var mid_x : base.i64[-1 ..= 0x4_0080]
+    var mv : base.i32
+    var n : base.u32[..= 8]
+
+    if this.num_samples[args.r] >= 8 {
+        return nothing
+    }
+    mv_row = (this.mi_row as base.i32) + args.delta_row
+    mv_col = (this.mi_col as base.i32) + args.delta_col
+    if this.mi_ref(wb: args.wb, row: mv_row, col: mv_col, list: 0) == MV_REF_UNWRITTEN {
+        return nothing
+    }
+    list = 0
+    while list < 2 {
+        if this.mi_ref(wb: args.wb, row: mv_row, col: mv_col, list: list) == this.ref_frame[args.r] {
+            cand_sz = this.mi_size_at(wb: args.wb, row: mv_row, col: mv_col)
+            cand_w4 = NUM_4X4_BLOCKS_WIDE[cand_sz] as base.i64
+            cand_h4 = NUM_4X4_BLOCKS_HIGH[cand_sz] as base.i64
+            cand_row = this.mi_row_base(wb: args.wb, row: mv_row, col: mv_col)
+            cand_col = this.mi_col_base(wb: args.wb, row: mv_row, col: mv_col)
+            mid_y = (((cand_row as base.i64) * 4) + (cand_h4 * 2)) - 1
+            mid_x = (((cand_col as base.i64) * 4) + (cand_w4 * 2)) - 1
+            n = this.num_samples[args.r]
+            if n >= 8 {
+                return nothing
+            }
+            this.cand_list[args.r][n][0] = (mid_y * 8) as base.i32
+            this.cand_list[args.r][n][1] = (mid_x * 8) as base.i32
+            mv = this.mi_mv(wb: args.wb, row: cand_row as base.i32, col: cand_col as base.i32,
+                    field: MVS_MVS, list: list, comp: 0)
+            this.cand_list[args.r][n][2] = this.limit_i32(v: (mid_y * 8) + (mv as base.i64))
+            mv = this.mi_mv(wb: args.wb, row: cand_row as base.i32, col: cand_col as base.i32,
+                    field: MVS_MVS, list: list, comp: 1)
+            this.cand_list[args.r][n][3] = this.limit_i32(v: (mid_x * 8) + (mv as base.i64))
+            this.num_samples[args.r] = n + 1
+            if (n + 1) >= 8 {
+                return nothing
+            }
+        }
+        list += 1
+    }
+}
+
+// §7.12.3.1 find warp samples process for reference list r.
+pri func mv_state.find_warp_samples!(wb: roslice base.u8, r: base.u32[..= 1]) {
+    var w4 : base.i32[0 ..= 64]
+    var h4 : base.i32[0 ..= 64]
+    var do_top_left : base.bool
+    var do_top_right : base.bool
+    var i : base.i32[-65536 ..= 65536]
+    var wide : base.i64[-65536 ..= 65536]
+    var lim : base.i32[-16383 ..= 16384]
+    var src_w : base.i32[0 ..= 64]
+    var src_h : base.i32[0 ..= 64]
+    var n : base.u32
+    var mi_row : base.i32[0 ..= 16383]
+    var mi_col : base.i32[0 ..= 16383]
+
+    this.num_samples[args.r] = 0
+    w4 = NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i32
+    h4 = NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i32
+    mi_row = this.mi_row as base.i32
+    mi_col = this.mi_col as base.i32
+    do_top_left = true
+    do_top_right = true
+    if this.avail_u {
+        i = (this.mi_col_base(wb: args.wb, row: ((mi_row as base.i64) - 1) as base.i32, col: mi_col) as base.i32) - mi_col
+        if (i as base.i64) < 0 {
+            do_top_left = false
+        }
+        lim = (this.mi_cols as base.i32) - mi_col
+        if lim > w4 {
+            lim = w4
+        }
+        // srcW >= 1, so at most w4 + |colOffset| iterations; colOffset >= -256.
+        n = 0
+        while n < 384 {
+            wide = i as base.i64
+            if (i >= lim) or (wide >= 64) {
+                break
+            }
+            src_w = NUM_4X4_BLOCKS_WIDE[this.mi_size_at(wb: args.wb, row: ((mi_row as base.i64) - 1) as base.i32, col: mi_col + i)] as base.i32
+            if this.above_sample_stored(wb: args.wb, delta_col: i) {
+                this.add_sample!(wb: args.wb, r: args.r, delta_row: 0 - 1, delta_col: i)
+            }
+            i = (wide + (src_w as base.i64)) as base.i32
+            n += 1
+        }
+        do_top_right = (i == w4) and (i < ((this.mi_cols as base.i32) - mi_col))
+    }
+    if this.avail_l {
+        i = (this.mi_row_base(wb: args.wb, row: mi_row, col: ((mi_col as base.i64) - 1) as base.i32) as base.i32) - mi_row
+        if (i as base.i64) < 0 {
+            do_top_left = false
+        }
+        lim = (this.mi_rows as base.i32) - mi_row
+        if lim > h4 {
+            lim = h4
+        }
+        n = 0
+        while n < 384 {
+            wide = i as base.i64
+            if (i >= lim) or (wide >= 64) {
+                break
+            }
+            src_h = NUM_4X4_BLOCKS_HIGH[this.mi_size_at(wb: args.wb, row: mi_row + i, col: ((mi_col as base.i64) - 1) as base.i32)] as base.i32
+            this.add_sample!(wb: args.wb, r: args.r, delta_row: i, delta_col: 0 - 1)
+            i = (wide + (src_h as base.i64)) as base.i32
+            n += 1
+        }
+    }
+    if do_top_left and this.above_sample_stored(wb: args.wb, delta_col: 0 - 1) {
+        this.add_sample!(wb: args.wb, r: args.r, delta_row: 0 - 1, delta_col: 0 - 1)
+    }
+    if do_top_right and ((w4 as base.i64) <= 16) and this.above_sample_stored(wb: args.wb, delta_col: w4) {
+        this.add_sample!(wb: args.wb, r: args.r, delta_row: 0 - 1, delta_col: w4)
+    }
+}
+
+// ------------------------------------------------------------------------
+// §7.13.3.22 - §7.13.3.24 warp estimation.
+// ------------------------------------------------------------------------
+
+// FloorLog2( d ) for d >= 1 (0 for d == 0).
+pri func mv_state.floor_log2_u64(d: base.u64) base.u32[..= 63] {
+    var n : base.u32[..= 63]
+    var t : base.u64
+    t = args.d >> 1
+    while (t > 0) and (n < 63) {
+        t >>= 1
+        n += 1
+    }
+    return n
+}
+
+// Div_Lut index f of the §7.13.3.22 resolve divisor process for Abs( d ) =
+// mag >= 1 with n = FloorLog2( mag ).
+pri func mv_state.resolve_divisor_index(mag: base.u64, n: base.u32[..= 63]) base.u32[..= 128] {
+    var e : base.u64
+    var s : base.u32[..= 63]
+    var f : base.u64
+    e = args.mag ~mod- ((1 as base.u64) << args.n)
+    if args.n > 7 {
+        s = args.n - 7
+        // Round2( e, n - DIV_LUT_BITS ).
+        f = (e ~mod+ (((1 as base.u64) << s) >> 1)) >> s
+    } else {
+        s = 7 - args.n
+        f = e ~mod<< s
+    }
+    return (f.min(no_more_than: 128)) as base.u32
+}
+
+// Clip3( INT32MIN, INT32MAX, Round2Signed( v * f, s ) ) for v = sign * mag,
+// computed exactly with a 96-bit intermediate (mag <= 2^62, f <= 2^16).
+pri func mv_state.mul_round_clip32(mag: base.u64[..= 0x4000_0000_0000_0000], negative: base.bool,
+        f: base.u64[..= 0x1_0000], s: base.u32[..= 80]) base.i32 {
+    var p_lo : base.u64
+    var p_hi : base.u64
+    var hi : base.u64
+    var lo : base.u64
+    var q : base.u64
+    var sm : base.u32[..= 80]
+
+    // full = hi * 2^32 + lo, lo < 2^32.
+    p_lo = (args.mag & 0xFFFF_FFFF) * args.f
+    p_hi = (args.mag >> 32) * args.f
+    hi = p_hi + (p_lo >> 32)
+    lo = p_lo & 0xFFFF_FFFF
+    if args.s > 0 {
+        sm = args.s - 1
+        if sm < 32 {
+            lo = lo + ((1 as base.u64) << sm)
+            hi = hi + (lo >> 32)
+            lo = lo & 0xFFFF_FFFF
+        } else {
+            hi = hi ~sat+ ((1 as base.u64) << (sm - 32))
+        }
+    }
+    if args.s >= 32 {
+        if (args.s - 32) >= 64 {
+            q = 0
+        } else {
+            q = hi >> (args.s - 32)
+        }
+    } else if hi >= 0x8000_0000 {
+        q = 0x8000_0000
+    } else {
+        q = ((hi ~mod<< (32 - args.s)) & 0xFFFF_FFFF_FFFF_FFFF) | (lo >> args.s)
+    }
+    q = q.min(no_more_than: 0x8000_0000)
+    if args.negative {
+        return (0 - (q as base.i64)) as base.i32
+    }
+    q = q.min(no_more_than: 0x7FFF_FFFF)
+    return q as base.i32
+}
+
+// ls_product( a, b ) of §7.13.3.23 for |a|, |b| <= 2^15.
+pri func mv_state.ls_product(a: base.i64[-0x8000 ..= 0x8000], b: base.i64[-0x8000 ..= 0x8000]) base.i64[-0x4001_0000 ..= 0x4001_0000] {
+    var p : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var q : base.i64[-0x1000_0000 ..= 0x1000_0000]
+    var u : base.u64
+    p = args.a * args.b
+    // ( a * b ) >> 2 with the arithmetic shift.
+    if p >= 0 {
+        u = (p as base.u64) >> 2
+        q = (u.min(no_more_than: 0x1000_0000)) as base.i64
+    } else {
+        u = (((0 - p) as base.u64) + 3) >> 2
+        q = 0 - ((u.min(no_more_than: 0x1000_0000)) as base.i64)
+    }
+    return q + (args.a + args.b)
+}
+
+// §7.13.3.23 warp estimation process for reference list r: invokes the
+// find warp samples process and sets LocalWarpParams[ r ].
+pri func mv_state.warp_estimation!(wb: roslice base.u8, r: base.u32[..= 1]) {
+    var a00 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var a01 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var a11 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var bx0 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var bx1 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var by0 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var by1 : base.i64[-0x4000_0000 ..= 0x4000_0000]
+    var mid_y : base.i64[-1 ..= 65664]
+    var mid_x : base.i64[-1 ..= 65664]
+    var suy : base.i64[-8 ..= 525312]
+    var sux : base.i64[-8 ..= 525312]
+    var duy : base.i64[-0x9000_0000 ..= 0x9000_0000]
+    var dux : base.i64[-0x9000_0000 ..= 0x9000_0000]
+    var i : base.u32
+    var t : base.i64
+    var sy : base.i64[-0x4000 ..= 0x4000]
+    var sx : base.i64[-0x4000 ..= 0x4000]
+    var ddy : base.i64[-0x4000 ..= 0x4000]
+    var ddx : base.i64[-0x4000 ..= 0x4000]
+    var dy : base.i64[-0x8000 ..= 0x8000]
+    var dx : base.i64[-0x8000 ..= 0x8000]
+    var det : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    var mag : base.u64
+    var n : base.u32[..= 63]
+    var div_shift : base.i64[-7 ..= 56]
+    var f_idx : base.u32[..= 128]
+    var f : base.u64[..= 0x1_0000]
+    var s : base.u32[..= 80]
+    var det_neg : base.bool
+    var k : base.u32
+    var v : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    var vmag : base.u64[..= 0x4000_0000_0000_0000]
+    var vm : base.u64
+
+    this.local_warp_valid[args.r] = false
+    this.find_warp_samples!(wb: args.wb, r: args.r)
+    mid_y = (((this.mi_row as base.i64) * 4) + ((NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64) * 2)) - 1
+    mid_x = (((this.mi_col as base.i64) * 4) + ((NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64) * 2)) - 1
+    suy = mid_y * 8
+    sux = mid_x * 8
+    duy = suy + (this.block_mvs[args.r][0] as base.i64)
+    dux = sux + (this.block_mvs[args.r][1] as base.i64)
+    i = 0
+    while i < 8 {
+        if i >= this.num_samples[args.r] {
+            break
+        }
+        // |sx|, |sy| <= 2^11 for every stored sample (the candidates are
+        // neighbors of the block), so the clamps below never change a value;
+        // they let the bounds checker prove the products fit.
+        t = (this.cand_list[args.r][i][0] as base.i64) - suy
+        sy = this.limit_warp_source(v: t)
+        t = (this.cand_list[args.r][i][1] as base.i64) - sux
+        sx = this.limit_warp_source(v: t)
+        // sx - dx and sy - dy.
+        t = (sx - (this.cand_list[args.r][i][3] as base.i64)) + dux
+        if (t > (0 - 256)) and (t < 256) {
+            ddx = t
+            t = (sy - (this.cand_list[args.r][i][2] as base.i64)) + duy
+            if (t > (0 - 256)) and (t < 256) {
+                ddy = t
+                dx = sx - ddx
+                dy = sy - ddy
+                a00 = this.limit_warp_sum(v: a00 + (this.ls_product(a: sx, b: sx) + 8))
+                a01 = this.limit_warp_sum(v: a01 + (this.ls_product(a: sx, b: sy) + 4))
+                a11 = this.limit_warp_sum(v: a11 + (this.ls_product(a: sy, b: sy) + 8))
+                bx0 = this.limit_warp_sum(v: bx0 + (this.ls_product(a: sx, b: dx) + 8))
+                bx1 = this.limit_warp_sum(v: bx1 + (this.ls_product(a: sy, b: dx) + 4))
+                by0 = this.limit_warp_sum(v: by0 + (this.ls_product(a: sx, b: dy) + 4))
+                by1 = this.limit_warp_sum(v: by1 + (this.ls_product(a: sy, b: dy) + 8))
+            }
+        }
+        i += 1
+    }
+
+    det = (a00 * a11) - (a01 * a01)
+    if det == 0 {
+        this.local_warp_params[args.r][2] = 65536
+        this.local_warp_params[args.r][3] = 0
+        this.local_warp_params[args.r][4] = 0
+        this.local_warp_params[args.r][5] = 65536
+        k = 0
+        while k < 6 {
+            this.t_params[k] = this.local_warp_params[args.r][k]
+            k += 1
+        }
+        this.get_warp_translation!(ref_list: args.r)
+        this.local_warp_params[args.r][0] = this.t_params[0]
+        this.local_warp_params[args.r][1] = this.t_params[1]
+        this.local_warp_valid[args.r] = true
+        return nothing
+    }
+    det_neg = det < 0
+    if det < 0 {
+        mag = (0 - det) as base.u64
+    } else {
+        mag = det as base.u64
+    }
+    n = this.floor_log2_u64(d: mag)
+    f_idx = this.resolve_divisor_index(mag: mag, n: n)
+    f = DIV_LUT[f_idx] as base.u64
+    // divShift = n + DIV_LUT_PREC_BITS - WARPEDMODEL_PREC_BITS.
+    div_shift = (n as base.i64) - 7
+    if div_shift < 0 {
+        f = f << ((0 - div_shift) as base.u32)
+        s = 0
+    } else {
+        s = div_shift as base.u32
+    }
+
+    k = 2
+    while k < 6 {
+        if k == 2 {
+            v = (a11 * bx0) - (a01 * bx1)
+        } else if k == 3 {
+            v = (a00 * bx1) - (a01 * bx0)
+        } else if k == 4 {
+            v = (a11 * by0) - (a01 * by1)
+        } else {
+            v = (a00 * by1) - (a01 * by0)
+        }
+        if v >= 0 {
+            vm = v as base.u64
+        } else {
+            vm = (0 - v) as base.u64
+        }
+        vmag = vm.min(no_more_than: 0x4000_0000_0000_0000)
+        this.t_params[k] = this.mul_round_clip32(mag: vmag, negative: ((v < 0) and (not det_neg)) or ((v >= 0) and det_neg), f: f, s: s)
+        k += 1
+    }
+    this.reduce_warp_model!()
+    this.get_warp_translation!(ref_list: args.r)
+    k = 0
+    while k < 6 {
+        this.local_warp_params[args.r][k] = this.t_params[k]
+        k += 1
+    }
+    this.local_warp_valid[args.r] = true
+}
+
+// is_global_mv_block( mvRow, mvCol, mvList ) of §7.13.3.24.
+pri func mv_state.is_global_mv_block(wb: roslice base.u8, row: base.i32, col: base.i32, list: base.u32) base.bool {
+    var mode : base.u32[..= 255]
+    var sz : base.u32[..= 28]
+    var rf : base.u32[..= 255]
+    mode = this.mi_byte(wb: args.wb, row: args.row, col: args.col, field: MVS_YMODE)
+    sz = this.mi_size_at(wb: args.wb, row: args.row, col: args.col)
+    rf = this.mi_ref(wb: args.wb, row: args.row, col: args.col, list: args.list)
+    if (mode <> GLOBALMV) and (mode <> GLOBAL_GLOBALMV) {
+        return false
+    }
+    if this.gmtype(r: rf) <= IDENTITY {
+        return false
+    }
+    return (NUM_4X4_BLOCKS_WIDE[sz] >= 2) and (NUM_4X4_BLOCKS_HIGH[sz] >= 2)
+}
+
+// §7.13.3.24 extend warp estimation process with mv = BlockMvs[ 0 ]; sets
+// LocalWarpParams[ 0 ].
+pri func mv_state.extend_warp_estimation!(wb: roslice base.u8) {
+    var delta_row : base.i32
+    var delta_col : base.i32
+    var mv_row : base.i32
+    var mv_col : base.i32
+    var nref : base.u32[..= 1]
+    var rf : base.u32[..= 255]
+    var k : base.u32
+    var p : array[6] base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var mv : base.i32
+    var mid_y : base.i64[-1 ..= 65664]
+    var mid_x : base.i64[-1 ..= 65664]
+    var proj_mid_x : base.i64[-0x0800_0000_0000_0000 ..= 0x0800_0000_0000_0000]
+    var proj_mid_y : base.i64[-0x0800_0000_0000_0000 ..= 0x0800_0000_0000_0000]
+    var ax : base.i64[-1 ..= 65664]
+    var ay : base.i64[-1 ..= 65664]
+    var proj_x : base.i64[-0x0800_0000_0000_0000 ..= 0x0800_0000_0000_0000]
+    var proj_y : base.i64[-0x0800_0000_0000_0000 ..= 0x0800_0000_0000_0000]
+    var sh : base.u32[..= 59]
+    var t : base.i64
+    var tc : base.i64[-0x1000_0000_0000_0000 ..= 0x1000_0000_0000_0000]
+    var rr : base.i64[-0x1800_0000_0000_0000 ..= 0x1800_0000_0000_0000]
+    var c32 : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var e : array[6] base.i64
+
+    this.local_warp_valid[0] = false
+    if this.ref_mv_idx >= 6 {
+        this.internal_error = true
+        return nothing
+    }
+    delta_row = this.ref_stack_row_offset[this.ref_mv_idx]
+    delta_col = this.ref_stack_col_offset[this.ref_mv_idx]
+    if ((delta_row as base.i64) <> (0 - 1)) and ((delta_col as base.i64) <> (0 - 1)) {
+        delta_row = this.extend_delta_row
+        delta_col = this.extend_delta_col
+    }
+    mv_row = (this.mi_row as base.i32) + delta_row
+    mv_col = (this.mi_col as base.i32) + delta_col
+    nref = 1
+    if this.mi_ref(wb: args.wb, row: mv_row, col: mv_col, list: 0) == this.ref_frame[0] {
+        nref = 0
+    }
+    if this.mi_byte(wb: args.wb, row: mv_row, col: mv_col, field: MVS_MOTION_MODE) >= LOCALWARP {
+        this.load_warp_params!(wb: args.wb, row: mv_row, col: mv_col)
+        k = 0
+        while k < 6 {
+            p[k] = this.t_params[k] as base.i64
+            k += 1
+        }
+    } else if this.is_global_mv_block(wb: args.wb, row: mv_row, col: mv_col, list: nref) {
+        rf = this.mi_ref(wb: args.wb, row: mv_row, col: mv_col, list: nref)
+        k = 0
+        while k < 6 {
+            if rf < 8 {
+                p[k] = this.gm_params[rf][k] as base.i64
+            } else {
+                p[k] = DEFAULT_WARP_PARAMS[k] as base.i64
+            }
+            k += 1
+        }
+    } else {
+        k = 0
+        while k < 6 {
+            p[k] = DEFAULT_WARP_PARAMS[k] as base.i64
+            k += 1
+        }
+        mv = this.mi_mv(wb: args.wb, row: mv_row, col: mv_col, field: MVS_MVS, list: nref, comp: 1)
+        p[0] = this.limit_mv(v: mv as base.i64) * 8192
+        mv = this.mi_mv(wb: args.wb, row: mv_row, col: mv_col, field: MVS_MVS, list: nref, comp: 0)
+        p[1] = this.limit_mv(v: mv as base.i64) * 8192
+    }
+    mid_y = (((this.mi_row as base.i64) * 4) + ((NUM_4X4_BLOCKS_HIGH[this.mi_size] as base.i64) * 2)) - 1
+    mid_x = (((this.mi_col as base.i64) * 4) + ((NUM_4X4_BLOCKS_WIDE[this.mi_size] as base.i64) * 2)) - 1
+    proj_mid_x = (mid_x * 65536) + ((this.block_mvs[0][1] as base.i64) * 8192)
+    proj_mid_y = (mid_y * 65536) + ((this.block_mvs[0][0] as base.i64) * 8192)
+    e[0] = 0
+    e[1] = 0
+    if ((delta_row as base.i64) == (0 - 1)) and ((delta_col as base.i64) >= 0) {
+        e[2] = p[2]
+        e[4] = p[4]
+        ax = mid_x
+        ay = ((this.mi_row as base.i64) * 4) - 1
+        proj_x = ((p[2] * ax) + (p[3] * ay)) + p[0]
+        proj_y = ((p[4] * ax) + (p[5] * ay)) + p[1]
+        sh = (MI_HEIGHT_LOG2[this.mi_size] + 2) - 1
+        t = proj_mid_x - proj_x
+        tc = t
+        rr = this.round2_floor(x: tc, n: sh)
+        e[3] = rr
+        t = proj_mid_y - proj_y
+        tc = t
+        rr = this.round2_floor(x: tc, n: sh)
+        e[5] = rr
+    } else {
+        e[3] = p[3]
+        e[5] = p[5]
+        ax = ((this.mi_col as base.i64) * 4) - 1
+        ay = mid_y
+        proj_x = ((p[2] * ax) + (p[3] * ay)) + p[0]
+        proj_y = ((p[4] * ax) + (p[5] * ay)) + p[1]
+        sh = (MI_WIDTH_LOG2[this.mi_size] + 2) - 1
+        t = proj_mid_x - proj_x
+        tc = t
+        rr = this.round2_floor(x: tc, n: sh)
+        e[2] = rr
+        t = proj_mid_y - proj_y
+        tc = t
+        rr = this.round2_floor(x: tc, n: sh)
+        e[4] = rr
+    }
+    // reduce_warp_model clamps params[ 2 .. 5 ] to within 2^15 of their
+    // offsets, so narrowing to the i32 range first does not change results.
+    k = 0
+    while k < 6 {
+        t = e[k]
+        c32 = this.limit_i32(v: t) as base.i64
+        this.t_params[k] = c32 as base.i32
+        k += 1
+    }
+    this.reduce_warp_model!()
+    this.get_warp_translation!(ref_list: 0)
+    k = 0
+    while k < 6 {
+        this.local_warp_params[0][k] = this.t_params[k]
+        k += 1
+    }
+    this.local_warp_valid[0] = true
+}
+
+pri func mv_state.limit_warp_source(v: base.i64) base.i64[-0x4000 ..= 0x4000] {
+    if args.v < (0 - 0x4000) {
+        return -0x4000
+    } else if args.v > 0x4000 {
+        return 0x4000
+    }
+    return args.v
+}
+
+pri func mv_state.limit_warp_sum(v: base.i64) base.i64[-0x4000_0000 ..= 0x4000_0000] {
+    if args.v < (0 - 0x4000_0000) {
+        return -0x4000_0000
+    } else if args.v > 0x4000_0000 {
+        return 0x4000_0000
+    }
+    return args.v
+}

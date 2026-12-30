@@ -1,0 +1,111 @@
+// AV2 1.0 §7.21.2. The caller selects the current or referenced decoded
+// picture and passes that picture's own geometry. §6.17.4.4 requires
+// chroma-aligned origins, but cropped dimensions may still be odd.
+pub struct output_crop?(
+    planes : base.u32,
+    depth : base.u32,
+    width : array[3] base.u32,
+    height : array[3] base.u32,
+    left : array[3] base.u32,
+    top : array[3] base.u32,
+    src_width : array[3] base.u32,
+)
+
+pub func output_crop.prepare!(src_width: base.u32, src_height: base.u32,
+        left: base.u32, top: base.u32, width: base.u32, height: base.u32,
+        sub_x: base.u32, sub_y: base.u32, depth: base.u32, planes: base.u32) base.status {
+    var p : base.u32
+    var sx : base.u32
+    var sy : base.u32
+
+    this.planes = 0
+    if (args.src_width > 65536) or (args.src_height > 65536) or
+            (args.width == 0) or (args.height == 0) or
+            (args.width > (args.src_width ~sat- args.left)) or
+            (args.height > (args.src_height ~sat- args.top)) or
+            (args.sub_x > 1) or (args.sub_y > args.sub_x) or
+            ((args.planes <> 1) and (args.planes <> 3)) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.planes == 3) and (((args.left & args.sub_x) <> 0) or ((args.top & args.sub_y) <> 0)) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.depth <> 8) and (args.depth <> 10) {
+        return "#unsupported AV2 feature"
+    }
+    this.depth = args.depth
+    this.planes = args.planes
+    while p < 3 {
+        if p >= args.planes {
+            break
+        }
+        this.width[p] = (args.width ~mod+ sx) >> (sx & 1)
+        this.height[p] = (args.height ~mod+ sy) >> (sy & 1)
+        this.left[p] = args.left >> (sx & 1)
+        this.top[p] = args.top >> (sy & 1)
+        this.src_width[p] = (args.src_width ~mod+ sx) >> (sx & 1)
+        sx = args.sub_x
+        sy = args.sub_y
+        p += 1
+    }
+    return ok
+}
+
+// Minimum length for a tightly packed little-endian 16-bit output plane.
+pub func output_crop.plane_len(plane: base.u32) base.u64 {
+    if (args.plane >= this.planes) or (args.plane > 2) {
+        return 0
+    }
+    return ((this.width[args.plane] as base.u64) * (this.height[args.plane] as base.u64)) ~mod* 2
+}
+
+// Pitches are bytes. Source and destination planes are disjoint. Validate
+// both extents before touching the destination, allowing short final padding.
+pub func output_crop.copy!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
+        src: roslice base.u8, src_pitch: base.u64) base.status {
+    var bytes : base.u64
+    var rows : base.u64
+    var a : base.u64
+    var b : base.u64
+    var n : base.u64
+    var part : roslice base.u8
+    var target : slice base.u8
+
+    if (args.plane >= this.planes) or (args.plane > 2) {
+        return "#bad AV2 call sequence"
+    }
+    bytes = (this.width[args.plane] as base.u64) * 2
+    rows = this.height[args.plane] as base.u64
+    if (rows == 0) or (rows > 65536) or (bytes == 0) or (bytes > 131072) or
+            (this.top[args.plane] > 65535) or (this.left[args.plane] > 65535) {
+        return "#bad AV2 call sequence"
+    }
+    if (args.pitch > 0xFFFFFFFF) or (args.pitch < bytes) or (args.src_pitch > 0xFFFFFFFF) or
+            (args.src_pitch < ((this.src_width[args.plane] as base.u64) * 2)) {
+        return "#short AV2 output buffer"
+    }
+    a = ((this.top[args.plane] as base.u64) ~mod* args.src_pitch) ~mod+ ((this.left[args.plane] as base.u64) * 2)
+    if (args.src.length() < ((a ~mod+ ((rows ~mod- 1) ~mod* args.src_pitch)) ~mod+ bytes)) or
+            (args.dst.length() < (((rows ~mod- 1) ~mod* args.pitch) ~mod+ bytes)) {
+        return "#short AV2 output buffer"
+    }
+    while rows > 0 {
+        if (a > args.src.length()) or (b > args.dst.length()) {
+            return "#short AV2 output buffer"
+        }
+        part = args.src[a ..]
+        target = args.dst[b ..]
+        if bytes > part.length() {
+            return "#short AV2 output buffer"
+        }
+        n = target.copy_from_slice!(s: part[.. bytes])
+        if n <> bytes {
+            return "#short AV2 output buffer"
+        }
+        a ~mod+= args.src_pitch
+        b ~mod+= args.pitch
+        rows ~mod-= 1
+    }
+    return ok
+}
+

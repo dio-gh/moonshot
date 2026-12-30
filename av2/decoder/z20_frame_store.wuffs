@@ -1,0 +1,309 @@
+// The caller-owned frame store: sample planes for the current
+// frame, the reference slots and filter intermediates.
+//
+// Layout. The store is a caller-provided slice base.u8 holding FS_CELLS
+// logical cells. Physical storage contains NumRefFrames + 1 reference-pool
+// cells followed by four filter scratch cells. A cell holds three planes
+// (Y, U, V) of 16-bit little
+// endian samples (all bit depths). Plane dimensions are the sequence maximum
+// frame size rounded up to a multiple of 256 luma samples (the largest
+// superblock), so whole-block writes at the right/bottom frame edges stay in
+// bounds. Chroma planes are (aligned luma size) >> subsampling. Monochrome
+// still reserves chroma planes (filled per §7 rules by the writer) so code
+// paths stay uniform; this costs memory but not correctness.
+//
+// Sample (plane p, x, y) of cell c is at byte offset
+//   c * cell_bytes + plane_offset[p] + 2 * (y * stride[p] + x)
+// read with peek_u16le and written with poke_u16le.
+//
+// Cell roles are assigned by the frame decoder (lead, z30). Cells 0 ..= 16
+// are the reference pool: FrameStore[ i ] is cell ref_cell[ i ], and the
+// current frame is decoded into cur_cell, a pool cell no slot maps to.
+// §7.23 "FrameStore[ i ] = LrFrame" is commit_slot!( i ) (a remap, no copy).
+// Contract for the external postfilter group: LrFrame must end up in
+// cur_cell; cells FS_CELL_CDEF / FS_CELL_LR / FS_CELL_TIP / FS_CELL_SPARE are
+// scratch (CdefFrame, LR intermediate, TIP frame, spare). Reference
+// "copies" in the spec (e.g. LrFrame = copy of FrameStore[...]) are explicit
+// copies into cur_cell where aliasing would be observable.
+
+// NUM_REF_FRAMES reference cells, plus CurrFrame, CdefFrame, LrFrame, the
+// TIP frame and one spare for pending output/show-existing handling.
+pri const FS_CELLS : base.u32 = 21
+pri const FS_CELL_CURR : base.u32 = 16
+pri const FS_CELL_CDEF : base.u32 = 17
+pri const FS_CELL_LR : base.u32 = 18
+pri const FS_CELL_TIP : base.u32 = 19
+pri const FS_CELL_SPARE : base.u32 = 20
+
+// Largest supported frame dimension per axis (luma samples). Level limits
+// (Annex A) are far below this; it bounds all offset arithmetic.
+pri const FS_MAX_DIMENSION : base.u32 = 65536
+
+pri struct frame_store(
+    configured : base.bool,
+    pool_refs : base.u32[..= 16],
+    valid_slots : base.u32,
+    // Physical cells pinned by requested late-RAS delivery (§7.4.1).
+    ra_pinned : base.u32,
+    current_valid : base.bool,
+    writing : base.bool,
+    // Output descriptors address slots, not copies. The controller must
+    // consume an entire batch before changing mappings or the layout.
+    pending_output : base.u32[..= 17],
+    output_cursor : base.u32[..= 17],
+    output_pictures : array[17] base.u8,
+    output_grains : array[17] base.u8,
+    // Allocation geometry (luma samples, aligned to 256).
+    alloc_width : base.u32[..= 65536],
+    alloc_height : base.u32[..= 65536],
+    subsampling_x : base.u32[..= 1],
+    subsampling_y : base.u32[..= 1],
+    // Per plane: stride in samples, plane height in rows, byte offset of
+    // the plane within a cell.
+    stride : array[3] base.u32[..= 65536],
+    rows : array[3] base.u32[..= 65536],
+    plane_offset : array[3] base.u64[..= 0x6_0000_0000],
+    cell_bytes : base.u64[..= 0x6_0000_0000],
+    // Spec FrameStore[i] -> cell index, for i in 0 .. NUM_REF_FRAMES-1.
+    // Always 16 values in 0 ..= 16 (the reference pool is cells 0 ..= 16).
+    ref_cell : array[16] base.u32[..= 16],
+    // The cell receiving CurrFrame (and, after the external postfilters,
+    // LrFrame) of the frame being decoded: a pool cell (0 ..= 16) that no
+    // ref_cell[] entry maps to, chosen by pick_cur_cell!.
+    cur_cell : base.u32[..= 16],
+)
+
+// Chooses cur_cell for a new frame: the lowest pool cell (0 ..= 16) that no
+// FrameStore slot maps to. 16 slots over 17 pool cells always leave one.
+pri func frame_store.pick_cur_cell!() base.status {
+    var c : base.u32
+    var i : base.u32
+    var used : base.u32
+    if (not this.configured) or (this.pending_output <> 0) or this.writing {
+        return "#bad AV2 call sequence"
+    }
+    // Also protect outputs detached from a recycled slot. Unwritten
+    // slot mappings are placeholders, not actual reference pictures.
+    used = this.ra_pinned
+    while i < 16 {
+        if i >= this.pool_refs {
+            break
+        }
+        if (this.ra_pinned == 0) or (((this.valid_slots >> i) & 1) <> 0) {
+            used |= (1 as base.u32) << this.ref_cell[i]
+        }
+        i += 1
+    }
+    while c <= 16 {
+        if c > this.pool_refs {
+            break
+        }
+        if ((used >> c) & 1) == 0 {
+            this.cur_cell = c
+            this.current_valid = false
+            this.writing = true
+            return ok
+        }
+        c += 1
+    }
+    if this.ra_pinned <> 0 {
+        return "#AV2 limit exceeded"
+    }
+    return "#bad AV2 call sequence"
+}
+
+// Only a complete reconstructed picture may become a reference or output.
+pri func frame_store.finish_cell!(complete: base.bool) base.status {
+    if (not this.writing) or (this.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    this.current_valid = args.complete
+    this.writing = false
+    return ok
+}
+
+// §7.23 "FrameStore[ i ] = LrFrame": slot i now maps to cur_cell (no copy).
+pri func frame_store.commit_slot!(slot: base.u32[..= 15]) base.status {
+    if (not this.current_valid) or (this.pending_output <> 0) or (args.slot >= this.pool_refs) {
+        return "#bad AV2 call sequence"
+    }
+    this.ref_cell[args.slot] = this.cur_cell
+    this.valid_slots |= (1 as base.u32) << args.slot
+    return ok
+}
+
+// Show-existing frame: the frame to show is FrameStore[ slot ].
+pri func frame_store.use_slot_as_cur!(slot: base.u32[..= 15]) base.status {
+    if (this.pending_output <> 0) or this.writing {
+        return "#bad AV2 call sequence"
+    }
+    if ((this.valid_slots >> args.slot) & 1) == 0 {
+        return "#missing AV2 reference frame"
+    }
+    this.cur_cell = this.ref_cell[args.slot]
+    this.current_valid = true
+    return ok
+}
+
+// Output slot 16 designates the current frame. The other slots may
+// alias the same physical cell. Reject unwritten slots after a reset.
+pri func frame_store.output_cell(slot: base.u32) base.u32 {
+    if args.slot >= 16 {
+        if (args.slot == 16) and this.current_valid {
+            return this.cur_cell
+        }
+    } else if ((this.valid_slots >> args.slot) & 1) <> 0 {
+        return this.ref_cell[args.slot]
+    }
+    return FS_CELLS
+}
+
+pri func frame_store.hold_output!(count: base.u32) base.status {
+    if (not this.configured) or (this.pending_output <> 0) or this.writing or (args.count > 17) {
+        return "#bad AV2 call sequence"
+    }
+    this.pending_output = args.count
+    this.output_cursor = 0
+    return ok
+}
+
+pri func frame_store.consume_output!() base.status {
+    if (this.pending_output == 0) or (this.output_cursor >= 17) {
+        return "#bad AV2 call sequence"
+    }
+    this.pending_output -= 1
+    this.output_cursor += 1
+    return ok
+}
+
+// Configure from the sequence maximum frame size. Returns an error for
+// dimensions outside [1, FS_MAX_DIMENSION].
+pri func frame_store.configure!(max_width: base.u32, max_height: base.u32,
+        subsampling_x: base.u32[..= 1], subsampling_y: base.u32[..= 1]) base.status {
+    var w64 : base.u64
+    var h64 : base.u64
+    var w : base.u64[..= 65536]
+    var h : base.u64[..= 65536]
+    var cw : base.u64[..= 65536]
+    var ch : base.u64[..= 65536]
+    var i : base.u32
+    if (this.pending_output <> 0) or this.writing {
+        return "#bad AV2 call sequence"
+    }
+    this.configured = false
+    this.valid_slots = 0
+    this.current_valid = false
+    this.writing = false
+    if (args.max_width < 1) or (args.max_width > FS_MAX_DIMENSION) or
+            (args.max_height < 1) or (args.max_height > FS_MAX_DIMENSION) {
+        return "#AV2 limit exceeded"
+    }
+    w64 = (((args.max_width as base.u64) + 255) / 256) * 256
+    h64 = (((args.max_height as base.u64) + 255) / 256) * 256
+    if (w64 > 65536) or (h64 > 65536) {
+        return "#AV2 limit exceeded"
+    }
+    w = w64.min(no_more_than: 65536)
+    h = h64.min(no_more_than: 65536)
+    cw = w >> args.subsampling_x
+    ch = h >> args.subsampling_y
+    this.alloc_width = w as base.u32
+    this.alloc_height = h as base.u32
+    this.subsampling_x = args.subsampling_x
+    this.subsampling_y = args.subsampling_y
+    this.stride[0] = w as base.u32
+    this.rows[0] = h as base.u32
+    this.stride[1] = cw as base.u32
+    this.rows[1] = ch as base.u32
+    this.stride[2] = cw as base.u32
+    this.rows[2] = ch as base.u32
+    this.plane_offset[0] = 0
+    this.plane_offset[1] = 2 * w * h
+    this.plane_offset[2] = (2 * w * h) + (2 * cw * ch)
+    this.cell_bytes = (2 * w * h) + (4 * cw * ch)
+    i = 0
+    while i < 16 {
+        this.ref_cell[i] = i
+        i += 1
+    }
+    this.cur_cell = 16
+    this.pool_refs = 16
+    this.configured = true
+    return ok
+}
+
+// Only the first NumRefFrames indices may be saved or addressed by a
+// reference update. Configure the compact pool before receiving a picture.
+pri func frame_store.limit_pool!(refs: base.u32[..= 16]) base.status {
+    if (not this.configured) or this.writing or this.current_valid or
+            (this.valid_slots <> 0) or (this.pending_output <> 0) or (args.refs == 0) {
+        return "#bad AV2 call sequence"
+    }
+    this.pool_refs = args.refs
+    this.cur_cell = args.refs
+    return ok
+}
+
+// Bytes the caller must provide for the frame store.
+pri func frame_store.store_len() base.u64 {
+    if not this.configured {
+        return 0
+    }
+    return this.cell_bytes * ((this.pool_refs as base.u64) + 5)
+}
+
+// Byte offset of sample (x, y) of plane p in cell c. The caller guarantees
+// p < 3, x < stride[p], y < rows[p]; out-of-range input returns an offset
+// beyond any valid store so that bounds checks at the access site fail
+// safely instead of aliasing another plane.
+pri func frame_store.offset(cell: base.u32, plane: base.u32, x: base.u32, y: base.u32) base.u64 {
+    var p : base.u32[..= 2]
+    var physical : base.u64[..= 20]
+    if (not this.configured) or (args.plane > 2) or (args.cell >= FS_CELLS) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    p = args.plane
+    if (args.x >= this.stride[p]) or (args.y >= this.rows[p]) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    if args.cell >= FS_CELL_CDEF {
+        // Keep all four scratch roles consecutive and disjoint.
+        physical = (this.pool_refs as base.u64) + 1 + (((args.cell ~sat- 17) & 3) as base.u64)
+    } else if args.cell <= this.pool_refs {
+        physical = args.cell.min(no_more_than: 16) as base.u64
+    } else {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return (physical * this.cell_bytes) + this.plane_offset[p] +
+            (2 * (((args.y as base.u64) * (this.stride[p] as base.u64)) + (args.x as base.u64)))
+}
+
+pri func frame_store.get(store: roslice base.u8, cell: base.u32, plane: base.u32, x: base.u32, y: base.u32) base.u32 {
+    var o : base.u64
+    var s : roslice base.u8
+    o = this.offset(cell: args.cell, plane: args.plane, x: args.x, y: args.y)
+    if o >= args.store.length() {
+        return 0
+    }
+    s = args.store[o ..]
+    if s.length() < 2 {
+        return 0
+    }
+    return s.peek_u16le() as base.u32
+}
+
+pri func frame_store.set!(store: slice base.u8, cell: base.u32, plane: base.u32, x: base.u32, y: base.u32, value: base.u32) {
+    var o : base.u64
+    var s : slice base.u8
+    if this.pending_output <> 0 {
+        return nothing
+    }
+    o = this.offset(cell: args.cell, plane: args.plane, x: args.x, y: args.y)
+    if o >= args.store.length() {
+        return nothing
+    }
+    s = args.store[o ..]
+    if s.length() >= 2 {
+        s.poke_u16le!(a: (args.value & 0xFFFF) as base.u16)
+    }
+}

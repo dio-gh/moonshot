@@ -1,0 +1,80 @@
+// Private bounded source adapter for z31. Each packet contains complete
+// Annex B length-prefixed OBUs. Packet boundaries do not reset temporal
+// units, end partially decoded frames, flush output or replace references.
+// The transport supplies the temporal delimiter. Keep src immutable until
+// the packet-end note. Keep the same store and workspace except after
+// an expand note. Then preserve both prefixes, grow to the new stream
+// lengths and retry the same packet with the same final flag.
+// Use a fresh decoder and this entry point exclusively for a packet stream.
+pri status "@end of AV2 packet"
+pri status "@AV2 expand buffers"
+
+pri const DRV_PACKET_MORE : base.u32 = 1
+pri const DRV_PACKET_LAST : base.u32 = 2
+pri const DRV_PACKET_NEXT : base.u32 = 3
+
+// Keep calling with the same arguments while the result is ok. Drain
+// pending output before the next step. A packet-end note requests the
+// next source, which can reuse the same storage. A zero-length packet
+// is legal solely to signal final EOF after an earlier packet-end note.
+// Only the final packet invokes z31's normal end-of-stream flush.
+pri func decoder.feed_step!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8, final: base.bool) base.status {
+    var status : base.status
+    var state : base.u32
+
+    if this.drv.failed or this.pf.pending or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    state = DRV_PACKET_MORE
+    if args.final {
+        state = DRV_PACKET_LAST
+    }
+    if this.api_state == 0 {
+        if this.drv.used or this.drv.layout_valid or this.fs.writing or (args.src.length() == 0) {
+            return "#bad AV2 call sequence"
+        }
+        this.api_state = state
+    } else {
+        if (not this.drv.stream) or (args.store.length() <> this.drv.stream_store_len) or
+                (args.workbuf.length() <> this.drv.stream_work_len) {
+            return "#bad AV2 call sequence"
+        }
+        if this.api_state == DRV_PACKET_NEXT {
+            if (not args.final) and (args.src.length() == 0) {
+                return "#bad AV2 call sequence"
+            }
+            this.rewind_obus!()
+            this.drv.input_len = args.src.length()
+            this.api_state = state
+        } else if (this.api_state <> state) or (args.src.length() <> this.drv.input_len) {
+            return "#bad AV2 call sequence"
+        }
+    }
+    if (not args.final) and (this.drv.phase == DRV_FETCH) and
+            (this.obu.cursor == args.src.length()) {
+        this.api_state = DRV_PACKET_NEXT
+        return "@end of AV2 packet"
+    }
+    status = this.decode_step!(src: args.src, store: args.store, workbuf: args.workbuf)
+    return status
+}
+
+// §7.21.5. At an intermediate packet boundary, prove that the flush
+// required by the *next* closed-loop key cannot deliver another output.
+// Hidden references with no implicit output are intentionally harmless.
+pri func decoder.group_drained() base.bool {
+    var i : base.u32[..= 16]
+    if this.drv.ra_prefix or (this.api_state <> DRV_PACKET_NEXT) or this.drv.failed or this.pf.pending or
+            (this.drv.phase <> DRV_FETCH) or this.drv.frame_open or this.fs.writing or
+            this.obu.seen_frame_header or (this.fs.pending_output <> 0) {
+        return false
+    }
+    while i < 16 {
+        if this.order.eligible(slot: i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}

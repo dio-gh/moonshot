@@ -1,0 +1,1196 @@
+// AV2 1.0 §7.14 "Reconstruction and dequantization" and §7.15 "Inverse
+// transform process" for package av2.
+//
+// Number representation
+// ---------------------
+// Signed spec quantities (Quant, Dequant, intermediate, Residual) are held as
+// base.u32 two's complement values and combined with modular arithmetic
+// (~mod+, ~mod-, ~mod*). This is exact whenever the true value fits in 32
+// signed bits, which every quantity here does:
+//   * Dequant and every 1D row output are clipped to
+//     [-(1 << (BitDepth + 7)), (1 << (BitDepth + 7)) - 1], at most 1 << 19
+//     in magnitude for BitDepth <= 12 (§7.14.4, §7.14.6, §7.15.2.1, §7.15.3).
+//   * Each matrix sum s of §7.15.2.1 and t of §7.15.3 is bounded by
+//     (L1 norm of a kernel column) << 19, and table generation checks
+//     L1 <= 4095 for every kernel, so |s| + rounding < 1 << 31.
+//   * Identity scaling is at most (1 << 19) * 362, cctx at most (1 << 19) * 444.
+// Arithmetic right shifts of signed values use asr below; Clip3 of signed
+// values uses clip_signed below.
+//
+// Calling sequence (mirrors §5.20.7.24 transform_block)
+// -----------------------------------------------------
+//   set_frame!  once per frame (BitDepth and frame/sequence flags)
+//   set_block!  once per coding block (mode info and Lossless)
+//   reset_coeffs!(txSz)        the "Quant[c] = 0, Dequant[i][j] = 0" step
+//                              at the start of coeffs() (§5.20.7.27)
+//   set_quant!(pos, v)         each "Quant[ pos ] = quant" of coeffs()
+//   dequant!(...)              §7.14.4
+//   save_dequant!(plane, txSz) §7.14.5
+//   get_dequant!(plane, txSz, cctxType)  §7.14.6
+//   reconstruct_u16! or reconstruct_u8!  §7.14.3 (calls §7.15.3, §7.15.4)
+// The quantizer helpers get_q, get_qindex and qlookup implement §7.14.2.
+// Reconstruction returns false on invalid table lengths, an unavailable
+// destination origin or a lossless residual outside the signed range.
+// Only base.u8 slices cross the interface (the C backend in use does not
+// support other slice element types); 16-bit samples are little-endian.
+
+// Offsets of each 1D kernel inside inv_recon.kern. Kernel[j][i] of an N-point
+// kernel is at offset + (j * N) + i.
+pri const INV_KOFF_DCT4 : base.u32 = 0
+pri const INV_KOFF_DCT8 : base.u32 = 16
+pri const INV_KOFF_DCT16 : base.u32 = 80
+pri const INV_KOFF_DCT32 : base.u32 = 336
+pri const INV_KOFF_ADST4 : base.u32 = 1360
+pri const INV_KOFF_ADST8 : base.u32 = 1376
+pri const INV_KOFF_ADST16 : base.u32 = 1440
+pri const INV_KOFF_FDST4 : base.u32 = 1696
+pri const INV_KOFF_FDST8 : base.u32 = 1712
+pri const INV_KOFF_FDST16 : base.u32 = 1776
+pri const INV_KOFF_DDTX8 : base.u32 = 2032
+pri const INV_KOFF_DDTX16 : base.u32 = 2096
+
+pri struct inv_recon(
+	// Frame and sequence state (set_frame!).
+	bit_depth : base.u32[..= 12],
+	allow_tcq : base.bool,
+	using_qmatrix : base.bool,
+	enable_fsc : base.bool,
+	enable_inter_ddt : base.bool,
+
+	// Coding block state (set_block!).
+	lossless : base.bool,
+	is_inter : base.bool,
+	use_intrabc : base.bool,
+	fsc_mode : base.bool,
+	y_mode : base.u32[..= 12],
+	uv_mode : base.u32[..= 13],
+	// AngleDeltaY + MAX_ANGLE_DELTA.
+	angle_delta_y_plus3 : base.u32[..= 6],
+	mrl_index : base.u32[..= 3],
+	use_dpcm_y : base.bool,
+	use_dpcm_uv : base.bool,
+
+	tables_tried : base.bool,
+	tables_ok : base.bool,
+	// R0: set only by load_tables!, after kern is loaded, to whether
+	// Kernel[ 0 ][ i ] (kern[ koff + i ], the DC basis row) of each of
+	// Dct_Kernel4/8/16/32 has the same value for every i < N (the spec
+	// tables hold 64 there). dct_flat enables R1 (tx1d_matrix!), dc_fast
+	// enables R2 (reconstruct_u16!). Both are false before load_tables!.
+	dct_flat : base.bool,
+	dc_fast : base.bool,
+
+	// Sign-extended copies of the twelve 1D kernels (see INV_KOFF_*). Only
+	// the first 2352 entries are used; the size lets load_kernel! index
+	// koff + i (<= 2352 + 1023) without a further proof.
+	kern : array[3376] base.u32,
+	// Quant[ pos ] (two's complement), written by set_quant!.
+	quant : array[1024] base.u32,
+	// Dequant[i][j] at i * 32 + j (i, j < 32).
+	dqbuf : array[1024] base.u32,
+	// SaveDequant[plane][i][j] at [plane][i * 32 + j].
+	saved : array[3] array[1024] base.u32,
+	// 0, or 1 + p + 3 * t: then dqbuf[ i * 32 + j ] == saved[ p ][ i * 32 + j ]
+	// for every i < Min( 32, Tx_Height[ t ] ), j < Min( 32, Tx_Width[ t ] ).
+	// dqbuf and saved are only written in inv_recon.wuffs and
+	// inv_transform.wuffs; every writer either clears this or (save_dequant!,
+	// get_dequant! with CCTX_NONE) establishes it. It lets get_dequant! skip
+	// a copy that would store the values already present.
+	dq_mirror : base.u32[..= 75],
+	// BD3: 0, or 1 + t: then dqbuf[ i * 32 + j ] == 0 for every
+	// i < Min( 32, Tx_Height[ t ] ), j < Min( 32, Tx_Width[ t ] ) with
+	// i >= dq_nz_rows or j >= dq_nz_cols. Established by dequant! (which
+	// writes that whole region); every other dqbuf writer (reset_coeffs!,
+	// get_dequant! when it copies, secondary!) clears it first.
+	dq_nz_tag : base.u32[..= 25],
+	dq_nz_rows : base.u32[..= 32],
+	dq_nz_cols : base.u32[..= 32],
+	// R6: DZ, the dirty box of dqbuf: dqbuf[ i * 32 + j ] == 0 for every
+	// i, j < 32 with i >= dq_dr or j >= dq_dc. It holds at initialization
+	// (the struct is zeroed: dqbuf all 0, dq_dr == dq_dc == 0) and every
+	// dqbuf writer keeps it (reset_coeffs!, dequant!, get_dequant!,
+	// secondary!): each one either grows the box over every entry it may
+	// make nonzero or, when its region covered the old box, sets it to the
+	// box of its own nonzero entries. The readers use it only when dz_ok
+	// (set by set_frame!; R6 kill switch there). The writers keep DZ either
+	// way, and with it every skipped store is a store of 0 over an entry
+	// that is already 0, so dqbuf and saved always hold exactly what the
+	// old code (full-region stores) would have stored.
+	dq_dr : base.u32[..= 32],
+	dq_dc : base.u32[..= 32],
+	dz_ok : base.bool,
+	// R7: SZ, the same for saved: saved[ p ][ i * 32 + j ] == 0 for every
+	// i, j < 32 with i >= sv_r[ p ] or j >= sv_c[ p ]. save_dequant! (the
+	// only writer of saved) keeps it; zeroed at initialization.
+	sv_r : array[3] base.u32[..= 32],
+	sv_c : array[3] base.u32[..= 32],
+	// intermediate[i][j] of §7.15.4.1 at i * 32 + j.
+	inter : array[1024] base.u32,
+	// Residual[i][j] at i * 64 + j (i, j < 64).
+	residual : array[4096] base.u32,
+	// 1D transform input, output and accumulators.
+	tin : array[32] base.u32,
+	tout : array[32] base.u32,
+	acc : array[48] base.u32,
+	// Even (0 ..= 15) and odd (16 ..= 31) DCT partial sums.
+	eo : array[32] base.u32,
+	// §7.15.3 coefs.
+	coefs : array[32] base.u32,
+	// One Ist_*_Kernel[kernel][sec_tx_type - 1] block (s8 bytes) and one
+	// Stx_Scan_Map[kernel][sec_tx_type - 1] row.
+	ist_k : array[1536] base.u8,
+	ist_map : array[48] base.u8,
+	// Quantizer_Matrix[segLvl][plane > 0][Qm_Offset[txSz] ..].
+	qm : array[1024] base.u8,
+)
+
+// ---------------------------------------------------------------------------
+// State setters.
+// ---------------------------------------------------------------------------
+
+// BitDepth is clamped to 8 ..= 12. allow_tcq, using_qmatrix (frame header),
+// enable_fsc and enable_inter_ddt (sequence header) feed §7.14.4 and §7.15.4.1.
+pri func inv_recon.set_frame!(bit_depth: base.u32, allow_tcq: base.bool, using_qmatrix: base.bool, enable_fsc: base.bool, enable_inter_ddt: base.bool) {
+	this.bit_depth = args.bit_depth.max(no_less_than: 8).min(no_more_than: 12)
+	this.allow_tcq = args.allow_tcq
+	this.using_qmatrix = args.using_qmatrix
+	this.enable_fsc = args.enable_fsc
+	this.enable_inter_ddt = args.enable_inter_ddt
+	// R6/R7/R8/R9 kill switch: "this.dz_ok = false" (every loop bound then
+	// takes the old full-region value and reset_coeffs! clears Quant again;
+	// the box fields are still kept).
+	this.dz_ok = true
+}
+
+// lossless is LosslessArray[ segment_id ]. y_mode and uv_mode are YMode and
+// UVMode; angle_delta_y is AngleDeltaY in [-3, 3]; mrl_index is the luma
+// mrl_index (MrlIndex for plane 0). Out-of-range values are clamped.
+pri func inv_recon.set_block!(lossless: base.bool, is_inter: base.bool, use_intrabc: base.bool, fsc_mode: base.bool, y_mode: base.u32, uv_mode: base.u32, angle_delta_y: base.i32, mrl_index: base.u32, use_dpcm_y: base.bool, use_dpcm_uv: base.bool) {
+	this.lossless = args.lossless
+	this.is_inter = args.is_inter
+	this.use_intrabc = args.use_intrabc
+	this.fsc_mode = args.fsc_mode
+	this.y_mode = args.y_mode.min(no_more_than: 12)
+	this.uv_mode = args.uv_mode.min(no_more_than: 13)
+	if args.angle_delta_y <= -3 {
+		this.angle_delta_y_plus3 = 0
+	} else if args.angle_delta_y == -2 {
+		this.angle_delta_y_plus3 = 1
+	} else if args.angle_delta_y == -1 {
+		this.angle_delta_y_plus3 = 2
+	} else if args.angle_delta_y == 0 {
+		this.angle_delta_y_plus3 = 3
+	} else if args.angle_delta_y == 1 {
+		this.angle_delta_y_plus3 = 4
+	} else if args.angle_delta_y == 2 {
+		this.angle_delta_y_plus3 = 5
+	} else {
+		this.angle_delta_y_plus3 = 6
+	}
+	this.mrl_index = args.mrl_index.min(no_more_than: 3)
+	this.use_dpcm_y = args.use_dpcm_y
+	this.use_dpcm_uv = args.use_dpcm_uv
+}
+
+// ---------------------------------------------------------------------------
+// Table loading. The generated tables are reached only through slices, so
+// this code is independent of their lengths.
+// ---------------------------------------------------------------------------
+
+// Copies n s8 bytes into this.kern[ koff .. koff + n ) as sign-extended two's
+// complement base.u32 values. Returns false unless src has exactly n bytes.
+pri func inv_recon.load_kernel!(src: roslice base.u8, koff: base.u32[..= 2352], n: base.u32[..= 1024]) base.bool {
+	var i : base.u32[..= 1024]
+
+	if args.src.length() <> (args.n as base.u64) {
+		return false
+	}
+	while i < 1024 {
+		if i >= args.n {
+			break
+		}
+		if (i as base.u64) < args.src.length() {
+			this.kern[args.koff + i] = ((args.src[i as base.u64] as base.u32) ^ 0x80) ~mod- 0x80
+		}
+		i += 1
+	}
+	return true
+}
+
+// Sets tables_tried and tables_ok (and, R0, dct_flat and dc_fast).
+pri func inv_recon.load_tables!() {
+	var fine : base.bool
+	var all : base.bool
+	var t : roslice base.u8
+	var flat : base.bool
+	var i : base.u32[..= 32]
+
+	this.tables_tried = true
+	all = true
+	fine = this.load_kernel!(src: INV_DCT_KERNEL4[..], koff: INV_KOFF_DCT4, n: 16)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_DCT_KERNEL8[..], koff: INV_KOFF_DCT8, n: 64)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_DCT_KERNEL16[..], koff: INV_KOFF_DCT16, n: 256)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_DCT_KERNEL32[..], koff: INV_KOFF_DCT32, n: 1024)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_ADST_KERNEL4[..], koff: INV_KOFF_ADST4, n: 16)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_ADST_KERNEL8[..], koff: INV_KOFF_ADST8, n: 64)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_ADST_KERNEL16[..], koff: INV_KOFF_ADST16, n: 256)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_FDST_KERNEL4[..], koff: INV_KOFF_FDST4, n: 16)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_FDST_KERNEL8[..], koff: INV_KOFF_FDST8, n: 64)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_FDST_KERNEL16[..], koff: INV_KOFF_FDST16, n: 256)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_DDTX_KERNEL8[..], koff: INV_KOFF_DDTX8, n: 64)
+	all = all and fine
+	fine = this.load_kernel!(src: INV_DDTX_KERNEL16[..], koff: INV_KOFF_DDTX16, n: 256)
+	all = all and fine
+
+	// The large tables are copied per block; check their sizes once here.
+	t = INV_IST_4X4_KERNEL[..]
+	if t.length() <> 5376 {  // 14 * 3 * 8 * 16
+		all = false
+	}
+	t = INV_IST_8X8_KERNEL[..]
+	if t.length() <> 50688 {  // 11 * 3 * 32 * 48
+		all = false
+	}
+	t = INV_STX_SCAN_MAP[..]
+	if t.length() <> 1584 {  // 11 * 3 * 48
+		all = false
+	}
+	t = INV_QUANTIZER_MATRIX[..]
+	if t.length() <> 108000 {  // 15 * 2 * 3600
+		all = false
+	}
+	this.tables_ok = all
+
+	// R0: check that row 0 of each DCT kernel is flat: kern[ koff + i ] ==
+	// kern[ koff ] for every i < N (N = 32, 16, 8, 4). kern is written only
+	// by load_kernel!, called only here, and load_tables! runs at most once
+	// (tables_tried is never cleared), so the property holds from here on.
+	flat = true
+	i = 1
+	while i < 32 {
+		if this.kern[INV_KOFF_DCT32 + i] <> this.kern[INV_KOFF_DCT32] {
+			flat = false
+		}
+		if i < 16 {
+			if this.kern[INV_KOFF_DCT16 + i] <> this.kern[INV_KOFF_DCT16] {
+				flat = false
+			}
+		}
+		if i < 8 {
+			if this.kern[INV_KOFF_DCT8 + i] <> this.kern[INV_KOFF_DCT8] {
+				flat = false
+			}
+		}
+		if i < 4 {
+			if this.kern[INV_KOFF_DCT4 + i] <> this.kern[INV_KOFF_DCT4] {
+				flat = false
+			}
+		}
+		i += 1
+	}
+	// Kill switches: R1 "this.dct_flat = false", R2 "this.dc_fast = false".
+	this.dct_flat = flat
+	this.dc_fast = flat
+}
+
+// ---------------------------------------------------------------------------
+// Signed helpers on two's complement base.u32 values (§4.7).
+// ---------------------------------------------------------------------------
+
+// v >> s with sign extension.
+pri func inv_recon.asr(v: base.u32, s: base.u32[..= 31]) base.u32 {
+	return ((args.v ^ 0x8000_0000) >> args.s) ~mod- ((0x8000_0000 as base.u32) >> args.s)
+}
+
+// Round2( v, s ) for signed v.
+pri func inv_recon.round2(v: base.u32, s: base.u32[..= 31]) base.u32 {
+	if args.s > 0 {
+		return this.asr(v: args.v ~mod+ ((1 as base.u32) << (args.s - 1)), s: args.s)
+	}
+	return args.v
+}
+
+// Round2Signed( v, s ).
+pri func inv_recon.round2signed(v: base.u32, s: base.u32[..= 31]) base.u32 {
+	var r : base.u32
+	var a : base.u32
+
+	if args.s > 0 {
+		r = (1 as base.u32) << (args.s - 1)
+	}
+	if (args.v >> 31) <> 0 {
+		a = 0 ~mod- args.v
+		a = (a ~mod+ r) >> args.s
+		return 0 ~mod- a
+	}
+	return (args.v ~mod+ r) >> args.s
+}
+
+// Clip3( -(1 << lg), (1 << lg) - 1, v ).
+pri func inv_recon.clip_signed(v: base.u32, lg: base.u32[..= 30]) base.u32 {
+	var lim : base.u32[..= 0x4000_0000]
+	var b : base.u32
+
+	lim = (1 as base.u32) << args.lg
+	b = args.v ^ 0x8000_0000
+	b = b.max(no_less_than: 0x8000_0000 - lim)
+	b = b.min(no_more_than: (0x8000_0000 + lim) - 1)
+	return b ^ 0x8000_0000
+}
+
+// ---------------------------------------------------------------------------
+// §7.14.2 Dequantization functions.
+// ---------------------------------------------------------------------------
+
+// qlookup( q ) for 0 <= q <= MAXQ_BITS.
+pri func inv_recon.qlookup(q: base.u32[..= 351]) base.u32 {
+	var q1 : base.u32[..= 350]
+
+	if args.q >= 25 {
+		q1 = args.q - 1
+		return INV_AC_QLOOKUP[(q1 % 24) + 1] << (q1 / 24)
+	}
+	return INV_AC_QLOOKUP[args.q.min(no_more_than: 24)]
+}
+
+// Clip3( lo, hi, x + d ) without overflow, for hi <= MAXQ_BITS.
+pri func inv_recon.add_signed_clip(x: base.u32, d: base.i32, lo: base.u32, hi: base.u32[..= 351]) base.u32[..= 351] {
+	var pos : base.u32
+	var neg : base.u32
+	var r : base.u32
+	var biased : base.u32
+
+	// Bias into u32 to keep signed ordering explicit in generated C.
+	// This also permits INT32_MIN without negating a signed minimum.
+	biased = ((args.d as base.i64) + 0x8000_0000) as base.u32
+	if biased >= 0x8000_0000 {
+		pos = biased - 0x8000_0000
+	} else {
+		neg = 0x8000_0000 - biased
+	}
+	r = (args.x ~sat+ pos) ~sat- neg
+	return r.max(no_less_than: args.lo).min(no_more_than: args.hi)
+}
+
+// get_q( qindex, delta ). max_q is MaxQ: MAXQ_8_BITS, MAXQ_10_BITS or
+// MAXQ_BITS (12-bit).
+pri func inv_recon.get_q(qindex: base.u32, delta: base.i32, max_q: base.u32[..= 351]) base.u32 {
+	if (args.qindex == 0) and ((((args.delta as base.i64) + 0x8000_0000) as base.u32) <= 0x8000_0000) {
+		return 64  // Ac_Qlookup[ 0 ]
+	}
+	return this.qlookup(q: this.add_signed_clip(x: args.qindex, d: args.delta, lo: 1, hi: args.max_q))
+}
+
+// get_qindex( ignoreDeltaQ, segmentId ). seg_alt_q_active is
+// seg_feature_active_idx( segmentId, SEG_LVL_ALT_Q ) and seg_alt_q_data is
+// FeatureData[ segmentId ][ SEG_LVL_ALT_Q ].
+pri func inv_recon.get_qindex(ignore_delta_q: base.bool, seg_alt_q_active: base.bool, seg_alt_q_data: base.i32, base_q_idx: base.u32, delta_q_present: base.bool, current_q_index: base.u32, max_q: base.u32[..= 351]) base.u32 {
+	if args.seg_alt_q_active {
+		if (not args.ignore_delta_q) and args.delta_q_present {
+			return this.add_signed_clip(x: args.current_q_index, d: args.seg_alt_q_data, lo: 0, hi: args.max_q)
+		}
+		return this.add_signed_clip(x: args.base_q_idx, d: args.seg_alt_q_data, lo: 0, hi: args.max_q)
+	}
+	if (not args.ignore_delta_q) and args.delta_q_present {
+		return args.current_q_index
+	}
+	return args.base_q_idx
+}
+
+// ---------------------------------------------------------------------------
+// §7.14.4 Dequantization process and its companions.
+// ---------------------------------------------------------------------------
+
+// The start of coeffs() (§5.20.7.27): Quant[ c ] = 0 for c < segEob and
+// Dequant[ i ][ j ] = 0 for the transform block.
+pri func inv_recon.reset_coeffs!(tx_sz: base.u32[..= 24]) {
+	var tw : base.u32[..= 32]
+	var th : base.u32[..= 32]
+	var seg_eob : base.u32[..= 1024]
+	var c : base.u32[..= 1024]
+	var zr : base.u32[..= 32]
+	var zc : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+
+	this.dq_mirror = 0
+	this.dq_nz_tag = 0
+	tw = (1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz].min(no_more_than: 5)
+	th = (1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz].min(no_more_than: 5)
+	// R9: the "Quant[ c ] = 0 for c < segEob" loop now runs only with the
+	// kill switch (dz_ok false). this.quant is read only by dequant!
+	// (qk = ci * tw + j inside the nz_rows x nz_cols box), whose only
+	// caller, decoder.dequant! (e91), stores exactly those entries (rb + j,
+	// rb = r * tw, the same tw: Tx_Width == 1 << INV_TX_WIDTH_LOG2 for every
+	// txSz, both clamped to 32, and the same box nr x nc it passes) right
+	// before the call; set_quant! and get_quant have no callers. So no zero
+	// stored here was ever read.
+	if not this.dz_ok {
+		seg_eob = tw * th
+		while c < 1024 {
+			if c >= seg_eob {
+				break
+			}
+			this.quant[c] = 0
+			c += 1
+		}
+	}
+	// R6: the old loop stored 0 over the whole th x tw region; entries at
+	// i >= dq_dr or j >= dq_dc already hold 0 (DZ), so only the region's
+	// part of the dirty box is stored.
+	zr = th
+	zc = tw
+	if this.dz_ok {
+		zr = this.dq_dr.min(no_more_than: th)
+		zc = this.dq_dc.min(no_more_than: tw)
+	}
+	while i < 32 {
+		if i >= zr {
+			break
+		}
+		rb = i * 32
+		i += 1
+		j = 0
+		while j < 32 {
+			if j >= zc {
+				break
+			}
+			this.dqbuf[rb + j] = 0
+			j += 1
+		}
+	}
+	// R6: only zeros were stored, so DZ still holds; when the dirty box lay
+	// inside the region, all of dqbuf is now 0.
+	if (this.dq_dr <= th) and (this.dq_dc <= tw) {
+		this.dq_dr = 0
+		this.dq_dc = 0
+	}
+}
+
+// Quant[ pos ] = v, v being the signed quant as two's complement. pos is
+// below Min( 32, Tx_Width ) * Min( 32, Tx_Height ); larger pos are ignored.
+pri func inv_recon.set_quant!(pos: base.u32, v: base.u32) {
+	if args.pos < 1024 {
+		this.quant[args.pos] = args.v
+	}
+}
+
+// Quant[ pos ] (two's complement), e.g. for callers that need the parsed
+// coefficients back.
+pri func inv_recon.get_quant(pos: base.u32[..= 1023]) base.u32 {
+	return this.quant[args.pos]
+}
+
+// §7.14.4, reading Quant[ i * tw + j ] from set_quant!. dc_q and ac_q are
+// get_dc_quant( plane ) and get_ac_quant( plane ). qm_level_frame is
+// qm_y[ 0 ], qm_u[ 0 ] or qm_v[ 0 ] for this plane; qm_level_seg is
+// SegQMLevel[ plane ][ segment_id ]. user_qm holds
+// UserQm[ qm_level_seg ][ t ][ plane ][ i ][ j ] at t * 64 + i * 8 + j for
+// t = 0, 1, 2, and is empty when QmDataPresent[ qm_level_seg ] is 0. tx_type
+// is PlaneTxType. BD2: the caller guarantees Quant[ i * tw + j ] == 0 when
+// i >= nz_rows or j >= nz_cols; quant is only read inside that box.
+pri func inv_recon.dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], dc_q: base.u32, ac_q: base.u32, qm_level_frame: base.u32, qm_level_seg: base.u32, user_qm: roslice base.u8, nz_rows: base.u32[..= 32], nz_cols: base.u32[..= 32]) base.bool {
+	var lgw : base.u32[..= 6]
+	var lgh : base.u32[..= 6]
+	var tlw : base.u32[..= 5]
+	var tlh : base.u32[..= 5]
+	var tw : base.u32[..= 32]
+	var th : base.u32[..= 32]
+	var sh0 : base.u32[..= 2]
+	var tcq : base.u32[..= 1]
+	var shift : base.u32[..= 3]
+	var use_fsc : base.bool
+	var seg_lvl : base.u32
+	var use_qm : base.bool
+	var use_user_qm : base.bool
+	var pt : base.u32[..= 1]
+	var qmt : roslice base.u8
+	var qoff : base.u64
+	var n : base.u64
+	var lim : base.u32
+	var limm1 : base.u32
+	var i : base.u32[..= 32]
+	var ci : base.u32[..= 31]
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+	var qk : base.u32[..= 1023]
+	var qc : base.u32
+	var qq : base.u64[..= 0xFF_FFFF]
+	var m : base.u64[..= 255]
+	var q2 : base.u64
+	var ut : base.u32[..= 2]
+	var ui : base.u32
+	var uj : base.u32
+	var uidx : base.u64
+	var neg : base.bool
+	var mag : base.u32
+	var hi : base.u64[..= 0xFF_FFFF]
+	var dq : base.u32
+	var ncols : base.u32[..= 32]
+	var nr : base.u32[..= 32]
+	var nc : base.u32[..= 32]
+	var zr : base.u32[..= 32]
+	var zc : base.u32[..= 32]
+
+	this.dq_mirror = 0
+	this.dq_nz_tag = 0
+	lgw = INV_TX_WIDTH_LOG2[args.tx_sz]
+	lgh = INV_TX_HEIGHT_LOG2[args.tx_sz]
+	tlw = lgw.min(no_more_than: 5)
+	tlh = lgh.min(no_more_than: 5)
+	tw = (1 as base.u32) << tlw
+	th = (1 as base.u32) << tlh
+
+	// pels = Tx_Width * Tx_Height; shift = (pels > 256) + (pels > 1024).
+	if (lgw + lgh) > 10 {
+		sh0 = 2
+	} else if (lgw + lgh) > 8 {
+		sh0 = 1
+	}
+	use_fsc = this.enable_fsc and (args.tx_type == IDTX) and (args.plane == 0) and (this.fsc_mode or this.is_inter)
+	// get_tx_class( PlaneTxType ) == TX_CLASS_2D for PlaneTxType <= IDTX.
+	if this.allow_tcq and (args.plane == 0) and (not this.lossless) and (args.tx_type <= IDTX) and (not use_fsc) {
+		tcq = 1
+	}
+	shift = sh0 + tcq
+
+	if (tw > 8) or (th > 8) {
+		seg_lvl = args.qm_level_frame
+	} else {
+		seg_lvl = args.qm_level_seg
+	}
+	use_qm = this.using_qmatrix and (args.tx_type < IDTX) and (seg_lvl < NUM_CUSTOM_QMS)
+	use_user_qm = use_qm and (tw <= 8) and (th <= 8) and (args.user_qm.length() > 0)
+	if use_user_qm and (args.user_qm.length() < 192) {
+		return false
+	}
+	if args.plane > 0 {
+		pt = 1
+	}
+	if use_qm and (not use_user_qm) {
+		if not this.tables_tried {
+			this.load_tables!()
+		}
+		qmt = INV_QUANTIZER_MATRIX[..]
+		qoff = (((((seg_lvl.min(no_more_than: 14) * 2) + pt) * 3600) + INV_QM_OFFSET[args.tx_sz]) as base.u64)
+		if qoff <= qmt.length() {
+			n = this.qm[..].copy_from_slice!(s: qmt[qoff ..])
+		}
+		if n < ((tw * th) as base.u64) {
+			return false
+		}
+	}
+
+	lim = (1 as base.u32) << (this.bit_depth + 7)
+	limm1 = ((1 as base.u32) << (this.bit_depth + 7)) - 1
+	// R6: the old loops stored every entry of the th x tw region once (the
+	// box values, 0 elsewhere). An entry at i >= dq_dr or j >= dq_dc holds
+	// 0 (DZ) and is stored at most once here, so it still holds 0 when the
+	// old code would store 0 into it: such stores are skipped. Rows at or
+	// past zr = Max( nr, Min( dq_dr, th ) ) are outside the box (ncols == 0)
+	// and the dirty box (or the region), so they would only get zeros; in
+	// the other rows the zero stores stop at zc = Min( dq_dc, tw ).
+	nr = args.nz_rows.min(no_more_than: th)
+	nc = args.nz_cols.min(no_more_than: tw)
+	zr = th
+	zc = tw
+	if this.dz_ok {
+		zr = this.dq_dr.min(no_more_than: th)
+		zr = zr.max(no_less_than: nr)
+		zc = this.dq_dc.min(no_more_than: tw)
+	}
+	while i < 32 {
+		if i >= zr {
+			break
+		}
+		rb = i * 32
+		ci = i
+		i += 1
+		// BD2: entries outside the nz_rows x nz_cols box have Quant 0, for
+		// which the loop body below stores dq = 0; the second loop stores
+		// that 0 directly, so every dqbuf entry of the region gets the old
+		// value. (Kill switch in decoder.dequant!: pass the full box.)
+		ncols = 0
+		if ci < args.nz_rows {
+			ncols = args.nz_cols.min(no_more_than: tw)
+		}
+		j = 0
+		while j < 32 {
+			if j >= ncols {
+				break
+			}
+			// ci < th and j < tw, so qk < tw * th <= 1024.
+			qk = (ci * tw) + j
+			qc = this.quant[qk]
+			dq = 0
+			if qc <> 0 {
+				if (ci == 0) and (j == 0) {
+					qq = (args.dc_q.min(no_more_than: 0xFF_FFFF)) as base.u64
+				} else {
+					qq = (args.ac_q.min(no_more_than: 0xFF_FFFF)) as base.u64
+				}
+				q2 = qq
+				if use_qm {
+					m = 0
+					if use_user_qm {
+						if tw < th {
+							ut = 2
+							ui = ci
+							uj = j
+						} else if tw > th {
+							ut = 1
+							ui = ci
+							uj = j
+						} else {
+							ut = 0
+							ui = (ci << 3) >> tlh
+							uj = (j << 3) >> tlw
+						}
+						uidx = ((ut * 64) + ((ui & 7) * 8) + (uj & 7)) as base.u64
+						if uidx < args.user_qm.length() {
+							m = args.user_qm[uidx] as base.u64
+						}
+					} else {
+						m = this.qm[qk] as base.u64
+					}
+					// q2 = Round2( q * m, 5 ).
+					q2 = ((qq * m) + 16) >> 5
+				}
+				neg = (qc >> 31) <> 0
+				if neg {
+					mag = 0 ~mod- qc
+				} else {
+					mag = qc
+				}
+				// dq = Round2( (Abs( qc ) * q2) & 0xFFFFFF, QUANT_TABLE_BITS ),
+				// then dq / dqDenom with dqDenom = 1 << shift.
+				hi = ((mag as base.u64) ~mod* q2) & 0xFF_FFFF
+				dq = (((hi + 4) >> 3) as base.u32) >> shift
+				if neg {
+					dq = 0 ~mod- dq.min(no_more_than: lim)
+				} else {
+					dq = dq.min(no_more_than: limm1)
+				}
+			}
+			this.dqbuf[rb + j] = dq
+			j += 1
+		}
+		while j < 32 {
+			if j >= zc {
+				break
+			}
+			this.dqbuf[rb + j] = 0
+			j += 1
+		}
+	}
+	// BD3: every entry of the th x tw region now holds its value, 0 outside
+	// the box (stored above, or already 0 by DZ: R6).
+	this.dq_nz_rows = args.nz_rows.min(no_more_than: th)
+	this.dq_nz_cols = args.nz_cols.min(no_more_than: tw)
+	this.dq_nz_tag = 1 + args.tx_sz
+	// R6: nothing outside the region changed. If the old dirty box lay
+	// inside the region, every nonzero entry is now inside the nr x nc box;
+	// otherwise the larger of the two boxes covers every nonzero entry.
+	if (this.dq_dr <= th) and (this.dq_dc <= tw) {
+		this.dq_dr = nr
+		this.dq_dc = nc
+	} else {
+		this.dq_dr = this.dq_dr.max(no_less_than: nr)
+		this.dq_dc = this.dq_dc.max(no_less_than: nc)
+	}
+	return true
+}
+
+// §7.14.5 Save dequant process.
+pri func inv_recon.save_dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24]) {
+	var tw : base.u32[..= 32]
+	var th : base.u32[..= 32]
+	var zr : base.u32[..= 32]
+	var zc : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+	var tag : base.u32[..= 75]
+
+	tag = 1 + args.plane + (args.tx_sz * 3)
+	tw = (1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz].min(no_more_than: 5)
+	th = (1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz].min(no_more_than: 5)
+	if this.dq_mirror == tag {
+		// The copy would store the values already present.
+		th = 0
+	}
+	// R7: an entry at i >= Max( dq_dr, sv_r[ p ] ) or j >= Max( dq_dc,
+	// sv_c[ p ] ) is 0 in dqbuf (DZ) and in saved[ p ] (SZ), so the old copy
+	// would store 0 over 0 there; the copy stops at those bounds.
+	zr = th
+	zc = tw
+	if this.dz_ok {
+		zr = this.dq_dr.max(no_less_than: this.sv_r[args.plane]).min(no_more_than: th)
+		zc = this.dq_dc.max(no_less_than: this.sv_c[args.plane]).min(no_more_than: tw)
+	}
+	while i < 32 {
+		if i >= zr {
+			break
+		}
+		rb = i * 32
+		i += 1
+		j = 0
+		while j < 32 {
+			if j >= zc {
+				break
+			}
+			this.saved[args.plane][rb + j] = this.dqbuf[rb + j]
+			j += 1
+		}
+	}
+	// R7: after a copy (th > 0) saved[ p ] equals dqbuf over the region,
+	// whose nonzero entries lie below Min( dq_dr, th ) x Min( dq_dc, tw )
+	// (DZ), and is unchanged outside it. Without a copy saved is unchanged.
+	if th > 0 {
+		zr = this.dq_dr.min(no_more_than: th)
+		zc = this.dq_dc.min(no_more_than: tw)
+		if (this.sv_r[args.plane] <= th) and (this.sv_c[args.plane] <= tw) {
+			this.sv_r[args.plane] = zr
+			this.sv_c[args.plane] = zc
+		} else {
+			this.sv_r[args.plane] = this.sv_r[args.plane].max(no_less_than: zr)
+			this.sv_c[args.plane] = this.sv_c[args.plane].max(no_less_than: zc)
+		}
+	}
+	this.dq_mirror = tag
+}
+
+// §7.14.6 Get dequant process. cctx_type is 0 (CCTX_NONE) ..= 6.
+pri func inv_recon.get_dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], cctx_type: base.u32[..= 6]) {
+	var tw : base.u32[..= 32]
+	var th : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+	var angle : base.u32[..= 5]
+	var cu : base.u32
+	var cv : base.u32
+	var v : base.u32
+	var lg : base.u32[..= 19]
+	var tag : base.u32[..= 75]
+	var sr : base.u32[..= 32]
+	var sc : base.u32[..= 32]
+	var zr : base.u32[..= 32]
+	var zc : base.u32[..= 32]
+
+	tag = 1 + args.plane + (args.tx_sz * 3)
+	tw = (1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz].min(no_more_than: 5)
+	th = (1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz].min(no_more_than: 5)
+	if (args.cctx_type == 0) and (this.dq_mirror == tag) {
+		// dqbuf already holds SaveDequant[ plane ] over the block.
+		th = 0
+	}
+	// BD3: the copy below rewrites dqbuf (with th == 0 nothing is written).
+	if th > 0 {
+		this.dq_nz_tag = 0
+	}
+	// Set again below once the CCTX_NONE copy has completed.
+	this.dq_mirror = 0
+	lg = this.bit_depth + 7
+	if args.cctx_type >= 1 {
+		angle = args.cctx_type - 1
+		if args.plane == 1 {
+			cu = INV_CCTX_MTX[angle * 2]
+			cv = 0 ~mod- INV_CCTX_MTX[(angle * 2) + 1]
+		} else {
+			cu = INV_CCTX_MTX[(angle * 2) + 1]
+			cv = INV_CCTX_MTX[angle * 2]
+		}
+	}
+	// R7: sr x sc bounds the nonzero source entries (SZ): saved[ p ] for
+	// CCTX_NONE, saved[ 1 ] and saved[ 2 ] otherwise. Outside it every
+	// source is 0, so v is 0 (round2signed( 0, 8 ) == 0 and
+	// clip_signed( 0, lg ) == 0); at i >= Max( sr, dq_dr ) or
+	// j >= Max( sc, dq_dc ) dqbuf also holds 0 (DZ), so the old loop would
+	// store 0 over 0 there and the loop stops at those bounds.
+	if args.cctx_type == 0 {
+		sr = this.sv_r[args.plane]
+		sc = this.sv_c[args.plane]
+	} else {
+		sr = this.sv_r[1].max(no_less_than: this.sv_r[2])
+		sc = this.sv_c[1].max(no_less_than: this.sv_c[2])
+	}
+	zr = th
+	zc = tw
+	if this.dz_ok {
+		zr = sr.max(no_less_than: this.dq_dr).min(no_more_than: th)
+		zc = sc.max(no_less_than: this.dq_dc).min(no_more_than: tw)
+	}
+	while i < 32 {
+		if i >= zr {
+			break
+		}
+		rb = i * 32
+		i += 1
+		j = 0
+		while j < 32 {
+			if j >= zc {
+				break
+			}
+			if args.cctx_type == 0 {
+				v = this.saved[args.plane][rb + j]
+			} else {
+				v = (this.saved[1][rb + j] ~mod* cu) ~mod+ (this.saved[2][rb + j] ~mod* cv)
+				v = this.clip_signed(v: this.round2signed(v: v, s: CCTX_PREC_BITS), lg: lg)
+			}
+			this.dqbuf[rb + j] = v
+			j += 1
+		}
+	}
+	// R7: after a copy (th > 0) the region of dqbuf is nonzero only below
+	// Min( sr, th ) x Min( sc, tw ), and nothing outside the region changed
+	// (the R6 update rule of dequant!). Without a copy dqbuf is unchanged.
+	if th > 0 {
+		zr = sr.min(no_more_than: th)
+		zc = sc.min(no_more_than: tw)
+		if (this.dq_dr <= th) and (this.dq_dc <= tw) {
+			this.dq_dr = zr
+			this.dq_dc = zc
+		} else {
+			this.dq_dr = this.dq_dr.max(no_less_than: zr)
+			this.dq_dc = this.dq_dc.max(no_less_than: zc)
+		}
+	}
+	if args.cctx_type == 0 {
+		this.dq_mirror = tag
+	}
+}
+
+// ---------------------------------------------------------------------------
+// §7.14.3 Reconstruct process.
+// ---------------------------------------------------------------------------
+
+// Steps 1 and 2 of §7.14.3: the optional secondary transform and the 2D
+// inverse transform, leaving the full Tx_Width x Tx_Height residual in
+// this.residual. sec_tx_type and stx_set are the sec_tx_type and
+// most_probable_stx_set of this transform block; tx_type is PlaneTxType.
+pri func inv_recon.prepare_residual!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], sec_tx_type: base.u32[..= 3], stx_set: base.u32) base.bool {
+	var fine : base.bool
+	var i : base.u32[..= 64]
+	var j : base.u32[..= 64]
+	var limit : base.u32[..= 4096]
+
+	if not this.tables_tried {
+		this.load_tables!()
+	}
+	if not this.tables_ok {
+		return false
+	}
+	if (args.plane == 0) and (args.sec_tx_type > 0) {
+		fine = this.secondary!(tx_sz: args.tx_sz, tx_type: args.tx_type, sec_tx_type: args.sec_tx_type, stx_set: args.stx_set)
+		if not fine {
+			return false
+		}
+	}
+	this.inverse_2d!(plane: args.plane, tx_sz: args.tx_sz, tx_type: args.tx_type)
+	// §7.14.3 applies to the final residual, after DPCM and before any
+	// output pixel is changed. In unsigned arithmetic the legal signed
+	// interval [-limit, limit) maps to [0, 2 * limit).
+	if this.lossless {
+		limit = (1 as base.u32) << this.bit_depth
+		while (i < 64) and (i < ((1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz])) {
+			j = 0
+			while (j < 64) and (j < ((1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz])),
+					inv i < 64, {
+				if (this.residual[(i * 64) + j] ~mod+ limit) >= (limit * 2) {
+					return false
+				}
+				j += 1
+			}
+			i += 1
+		}
+	}
+	return true
+}
+
+// §7.14.3 for 16-bit sample planes stored as little-endian byte pairs:
+// CurrFrame[ plane ][ y + i ][ x + j ] is the u16le at byte offset
+// 2 * ((y + i) * stride + x + j) of dst, with stride and x counted in
+// samples. Samples outside dst, or columns at or past stride, are not
+// written. Returns false on failure (nothing is written).
+pri func inv_recon.reconstruct_u16!(dst: slice base.u8, stride: base.u64, x: base.u64, y: base.u64, plane: base.u32[..= 2], tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], sec_tx_type: base.u32[..= 3], stx_set: base.u32) base.bool {
+	var fine : base.bool
+	var w2 : base.u32[..= 64]
+	var h2 : base.u32[..= 64]
+	var cols : base.u64
+	var maxv : base.u32[..= 4095]
+	var i : base.u32[..= 64]
+	var j : base.u32[..= 64]
+	var rb : base.u32[..= 4032]
+	var off : base.u64
+	var row : slice base.u8
+	var nxt : slice base.u8
+	var s : base.u32
+	var sv : base.u32[..= 4095]
+	var dcc : base.bool
+	var dcv : base.u32
+	var dc1 : base.bool
+	var nq : base.u32[..= 16]
+	var qi : base.u32[..= 16]
+	var x4 : base.u32[..= 60]
+	var k : base.u32[..= 4092]
+	var q4 : base.u64
+	var quad : base.u64
+
+	if (args.x >= args.stride) or (args.stride > 0xFFFF_FFFF) or (args.y > 0xFFFF_FFFF) {
+		return false
+	}
+	// The initial product of two u32 values fits u64. Saturate subsequent
+	// byte offsets so a clipped bottom edge cannot wrap to an earlier row.
+	off = (args.y ~mod* args.stride) ~sat+ args.x
+	off ~sat+= off
+	if (off ~sat+ 1) >= args.dst.length() {
+		return false
+	}
+	cols = args.stride ~sat- args.x
+	// R2: DC-only DCT_DCT block. When all of the conditions below hold,
+	// prepare_residual! would: load nothing (tables_tried is set whenever
+	// dc_fast is) and pass tables_ok; skip secondary! (plane > 0 or
+	// sec_tx_type == 0); run matrix_2d! (not lossless) with DCT rows and
+	// columns (Transform_1d_Type[ DCT_DCT ] is DCT, DCT and tx1d_type only
+	// remaps ADST and FDST); skip DPCM; and return true (not lossless).
+	// dq_nz_tag (BD3) says Dequant is 0 at every (i, j) != (0, 0) of the
+	// block (and at (0, 0) too when the box is empty, in which case
+	// matrix_2d! reads no Dequant at all), so matrix_2d! sees
+	// v = Dequant[ 0 ][ 0 ] (Round2( v * 2896, 12 ) if rect and v != 0) as
+	// the only row input (the other tin entries are 0). If v == 0 no row is
+	// transformed and every column input is 0, so Residual is 0. Otherwise
+	// row 0 has nin == 1 and, since kern[ koff + i ] == kern[ koff ] for
+	// every i (R0: dc_fast implies dct_flat's check), mat4! (lg 2) and
+	// dct_even_odd! (lg >= 3, odd bank 0) both give acc[ i ] = K * v for all
+	// i, so the row output is the constant r = clip_signed( round2( K * v,
+	// rowShift ), BitDepth + 7 ); same stays true, rcnt = 1 and only
+	// column 0 is transformed. Its input is ( r, 0, .. ): if r == 0 the
+	// column is 0, else the same argument gives the constant
+	// R = clip_signed( round2( K' * r, colShift ), BitDepth ), replicated
+	// over the row. round2( 0, s ) == 0 and clip_signed( 0, lg ) == 0, so
+	// dc_residual's closed form equals these values in every case. The
+	// 64-point expansion copies the constant, so Residual[ i ][ j ] == R
+	// for i < h2 and j < w2, which is all the loop below reads. Here only
+	// residual[ 0 .. 64 ) is set to R and rb stays 0 for every row: the
+	// same values are added. dqbuf, dq_* and tables are not changed by
+	// either path; residual, tin, tout, acc, eo and inter are scratch that
+	// every later call writes before reading. Kill switch: dc_fast in
+	// load_tables!.
+	// R8: dc1 is the "Dequant is 0 at every (i, j) != (0, 0)" premise. BD3
+	// gives it as before; so does DZ with dq_dr <= 1 and dq_dc <= 1 (every
+	// other entry has i >= dq_dr or j >= dq_dc; an empty box also makes
+	// Dequant[ 0 ][ 0 ] 0, as an empty BD3 box does), e.g. after a CCTX
+	// get_dequant!, which clears dq_nz_tag. Kill switch: dz_ok.
+	dc1 = (this.dq_nz_tag == (1 + args.tx_sz)) and (this.dq_nz_rows <= 1) and (this.dq_nz_cols <= 1)
+	if this.dz_ok and (this.dq_dr <= 1) and (this.dq_dc <= 1) {
+		dc1 = true
+	}
+	if this.dc_fast and this.tables_ok and (args.tx_type == DCT_DCT) and (not this.lossless) and
+			((args.plane > 0) or (args.sec_tx_type == 0)) and dc1 {
+		if args.plane == 0 {
+			dcc = not this.use_dpcm_y
+		} else {
+			dcc = not this.use_dpcm_uv
+		}
+	}
+	if dcc {
+		dcv = this.dc_residual(tx_sz: args.tx_sz)
+		while j < 64 {
+			this.residual[j] = dcv
+			j += 1
+		}
+	} else {
+		fine = this.prepare_residual!(plane: args.plane, tx_sz: args.tx_sz, tx_type: args.tx_type, sec_tx_type: args.sec_tx_type, stx_set: args.stx_set)
+		if not fine {
+			return false
+		}
+	}
+	w2 = (1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz]
+	h2 = (1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz]
+	cols = cols.min(no_more_than: w2 as base.u64)
+	maxv = ((1 as base.u32) << this.bit_depth) - 1
+	// R3: nq is the number of whole 4-sample groups per row that the
+	// per-sample loop below would certainly cover: w2 >> 2 when no column
+	// is cut off by the stride (cols == w2), else 0. Kill switch: delete
+	// the if below (nq stays 0 and only the per-sample loop runs).
+	if cols >= (w2 as base.u64) {
+		nq = w2 >> 2
+	}
+	while i < 64 {
+		if i >= h2 {
+			break
+		}
+		// R2: rb stays 0 (row 0 holds R) when dcc.
+		if not dcc {
+			rb = i * 64
+		}
+		if off <= args.dst.length() {
+			row = args.dst[off ..]
+		} else {
+			break
+		}
+		off ~sat+= args.stride ~mod* 2
+		i += 1
+		// R3: samples x4 .. x4 + 3 (x4 = 4 * qi, qi < nq <= 16) per step.
+		// Each is one the per-sample loop would process in this state:
+		// x4 + 3 < 4 * nq <= w2 == cols (4 * (w2 >> 2) <= w2) and
+		// x4 + 3 < 64; row has advanced by 2 * x4 bytes, as it would have
+		// there; and row.length() >= 8 at the step start means the head
+		// test "row.length() >= 2" passes for all four. Sample m is the
+		// u16le at bytes 2 * m, 2 * m + 1 of row, which is
+		// (q4 >> (16 * m)) & 0xFFFF of the peek_u64le; it gets the same
+		// Clip1 value s / sv from the same residual[ rb + x4 + m ] as
+		// there; each sv <= 4095 < 0x1_0000 (so & 0xFFFF keeps it and
+		// ~mod<< by 16 * m <= 48 drops no bit), so the poke_u64le! of quad
+		// stores exactly the bytes of the four poke_u16le! calls (the four
+		// samples are disjoint bytes and each new value depends only on its
+		// own old value). A step that finds row.length() < 8 stops the
+		// steps; then j = 4 * qi, row is the slice the per-sample loop would
+		// have at that j, and that loop (unchanged) does the rest of the
+		// row exactly as before. dst is the frame store, not this struct.
+		qi = 0
+		while (qi < nq) and (qi < 16) {
+			if row.length() < 8 {
+				break
+			}
+			q4 = row.peek_u64le()
+			x4 = qi * 4
+			k = rb + x4
+			s = ((q4 & 0xFFFF) as base.u32) ~mod+ this.residual[k]
+			if (s >> 31) <> 0 {
+				sv = 0
+			} else {
+				sv = s.min(no_more_than: maxv)
+			}
+			quad = (sv & 0xFFFF) as base.u64
+			s = (((q4 >> 16) & 0xFFFF) as base.u32) ~mod+ this.residual[k + 1]
+			if (s >> 31) <> 0 {
+				sv = 0
+			} else {
+				sv = s.min(no_more_than: maxv)
+			}
+			quad |= ((sv & 0xFFFF) as base.u64) ~mod<< 16
+			s = (((q4 >> 32) & 0xFFFF) as base.u32) ~mod+ this.residual[k + 2]
+			if (s >> 31) <> 0 {
+				sv = 0
+			} else {
+				sv = s.min(no_more_than: maxv)
+			}
+			quad |= ((sv & 0xFFFF) as base.u64) ~mod<< 32
+			s = ((q4 >> 48) as base.u32) ~mod+ this.residual[k + 3]
+			if (s >> 31) <> 0 {
+				sv = 0
+			} else {
+				sv = s.min(no_more_than: maxv)
+			}
+			quad |= ((sv & 0xFFFF) as base.u64) ~mod<< 48
+			nxt = row[8 ..]
+			row.poke_u64le!(a: quad)
+			row = nxt
+			qi += 1
+		}
+		// Sample j is the u16le at the head of row after j advances of 2
+		// bytes, so "row.length() >= 2" here is exactly the former
+		// per-sample test 2 * j + 1 < (initial row length); once it fails
+		// it fails for every later j.
+		j = qi * 4
+		while j < 64 {
+			if (j as base.u64) >= cols {
+				break
+			}
+			if row.length() < 2 {
+				break
+			}
+			// Clip1( CurrFrame + Residual ).
+			s = (row.peek_u16le() as base.u32) ~mod+ this.residual[rb + j]
+			if (s >> 31) <> 0 {
+				sv = 0
+			} else {
+				sv = s.min(no_more_than: maxv)
+			}
+			nxt = row[2 ..]
+			row.poke_u16le!(a: sv as base.u16)
+			row = nxt
+			j += 1
+		}
+	}
+	return true
+}
+
+// As reconstruct_u16! for 8-bit sample planes. Samples are clipped to
+// Min( 255, (1 << BitDepth) - 1 ).
+pri func inv_recon.reconstruct_u8!(dst: slice base.u8, stride: base.u64, x: base.u64, y: base.u64, plane: base.u32[..= 2], tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], sec_tx_type: base.u32[..= 3], stx_set: base.u32) base.bool {
+	var fine : base.bool
+	var w2 : base.u32[..= 64]
+	var h2 : base.u32[..= 64]
+	var cols : base.u64
+	var i : base.u32[..= 64]
+	var j : base.u32[..= 64]
+	var rb : base.u32[..= 4032]
+	var off : base.u64
+	var row : slice base.u8
+	var s : base.u32
+
+	if (args.x >= args.stride) or (args.stride > 0xFFFF_FFFF) or (args.y > 0xFFFF_FFFF) {
+		return false
+	}
+	off = (args.y ~mod* args.stride) ~sat+ args.x
+	if off >= args.dst.length() {
+		return false
+	}
+	cols = args.stride ~sat- args.x
+	fine = this.prepare_residual!(plane: args.plane, tx_sz: args.tx_sz, tx_type: args.tx_type, sec_tx_type: args.sec_tx_type, stx_set: args.stx_set)
+	if not fine {
+		return false
+	}
+	w2 = (1 as base.u32) << INV_TX_WIDTH_LOG2[args.tx_sz]
+	h2 = (1 as base.u32) << INV_TX_HEIGHT_LOG2[args.tx_sz]
+	cols = cols.min(no_more_than: w2 as base.u64)
+	while i < 64 {
+		if i >= h2 {
+			break
+		}
+		rb = i * 64
+		if off <= args.dst.length() {
+			row = args.dst[off ..]
+		} else {
+			break
+		}
+		off ~sat+= args.stride
+		i += 1
+		j = 0
+		while j < 64 {
+			if (j as base.u64) >= cols {
+				break
+			}
+			if (j as base.u64) < row.length() {
+				s = (row[j as base.u64] as base.u32) ~mod+ this.residual[rb + j]
+				if (s >> 31) <> 0 {
+					row[j as base.u64] = 0
+				} else {
+					row[j as base.u64] = (s.min(no_more_than: 255)) as base.u8
+				}
+			}
+			j += 1
+		}
+	}
+	return true
+}
+
+// Residual[ i ][ j ] (two's complement) after prepare_residual!, for callers
+// that combine the residual with the prediction themselves.
+pri func inv_recon.residual_at(i: base.u32[..= 63], j: base.u32[..= 63]) base.u32 {
+	return this.residual[(args.i * 64) + args.j]
+}

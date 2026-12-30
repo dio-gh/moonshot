@@ -1,0 +1,243 @@
+// AV2 §7.2 bru_region_valid. A vertex is one superblock. Join every
+// BRU_ACTIVE vertex to its in-frame orthogonal neighbors and close every
+// right angle by completing the other two edges of the unit square.
+//
+// Completing a square preserves the bounding box of its component and may
+// merge two boxes only at a shared vertex. At closure one can commute any
+// horizontal and vertical steps along a path. Thus each connected component
+// fills its bounding rectangle. This is precisely the least closure of the
+// overlapping expanded boxes, including ones initially touching at a single
+// corner. Clipping the boxes to the picture first preserves intersections
+// since every original center is in bounds. No active vertex can be an
+// in-frame edge of its own expanded box. It follows that the two normative
+// tests reduce to refusing any reached BRU_INACTIVE vertex.
+//
+// A byte per vertex holds mode (bits 0,1), left/right/up/down edges (2..5),
+// and queue membership (6). A vertex first enters with at least two edges
+// and can re-enter only by gaining another. At most three queue entries
+// per vertex are written. All bytes alias postfilter scratch before use.
+
+pri func tile_state.bru_add!(buf: slice base.u8, n: base.u32, at: base.u32, edges: base.u8) base.bool {
+    var old : base.u8
+    var e : base.u8
+    var p : slice base.u8
+    var off : base.u64
+
+    if (args.at >= args.n) or ((args.at as base.u64) >= args.buf.length()) {
+        return false
+    }
+    old = args.buf[args.at as base.u64]
+    if (old & 3) == (BRU_INACTIVE as base.u8) {
+        return false
+    }
+    e = old | args.edges
+    if e == old {
+        return true
+    }
+    if ((old & 64) == 0) and ((e & 12) <> 0) and ((e & 48) <> 0) {
+        off = (args.n as base.u64) + (4 * (this.bru_tail as base.u64))
+        if (this.bru_tail >= 3145728) or (off > args.buf.length()) {
+            return false
+        }
+        p = args.buf[off ..]
+        if p.length() < 4 {
+            return false
+        }
+        p.poke_u32le!(a: args.at)
+        this.bru_tail += 1
+        e |= 64
+    }
+    if (args.at as base.u64) >= args.buf.length() {
+        return false
+    }
+    args.buf[args.at as base.u64] = e
+    return true
+}
+
+// The left/right edge and up/down edge of the pivot meet at a right
+// angle. x and y are their other endpoints and d the opposite corner.
+pri func tile_state.bru_close!(buf: slice base.u8, n: base.u32, x: base.u32, y: base.u32, d: base.u32,
+        horizontal: base.u8, vertical: base.u8) base.bool {
+    var good : base.bool
+    good = this.bru_add!(buf: args.buf, n: args.n, at: args.x, edges: args.vertical)
+    if not good {
+        return false
+    }
+    good = this.bru_add!(buf: args.buf, n: args.n, at: args.y, edges: args.horizontal)
+    if not good {
+        return false
+    }
+    good = this.bru_add!(buf: args.buf, n: args.n, at: args.d, edges: (args.horizontal | args.vertical) ^ 60)
+    return good
+}
+
+pri func tile_state.bru_region_valid!(buf: slice base.u8, rows: base.u32, cols: base.u32) base.bool {
+    var n : base.u32[..= 1048576]
+    var pos : base.u32
+    var head : base.u32[..= 3145728]
+    var col : base.u32
+    var off : base.u64
+    var p : slice base.u8
+    var e : base.u8
+    var good : base.bool
+    this.bru_tail = 0
+    if (args.rows < 1) or (args.rows > 1024) or (args.cols < 1) or (args.cols > 1024) {
+        return false
+    }
+    n = args.rows * args.cols
+    if args.buf.length() < (13 * (n as base.u64)) {
+        return false
+    }
+    while pos < n {
+        if (pos as base.u64) >= args.buf.length() {
+            return false
+        }
+        if args.buf[pos as base.u64] > (BRU_ACTIVE as base.u8) {
+            return false
+        }
+        pos ~sat+= 1
+    }
+    pos = 0
+    while pos < n {
+        if (pos as base.u64) >= args.buf.length() {
+            return false
+        }
+        if (args.buf[pos as base.u64] & 3) == (BRU_ACTIVE as base.u8) {
+            e = 0
+            if col > 0 {
+                e |= 4
+                good = this.bru_add!(buf: args.buf, n: n, at: pos ~mod- 1, edges: 8)
+                if not good {
+                    return false
+                }
+            }
+            if (col ~sat+ 1) < args.cols {
+                e |= 8
+                good = this.bru_add!(buf: args.buf, n: n, at: pos ~mod+ 1, edges: 4)
+                if not good {
+                    return false
+                }
+            }
+            if pos >= args.cols {
+                e |= 16
+                good = this.bru_add!(buf: args.buf, n: n, at: pos ~mod- args.cols, edges: 32)
+                if not good {
+                    return false
+                }
+            }
+            if (pos ~sat+ args.cols) < n {
+                e |= 32
+                good = this.bru_add!(buf: args.buf, n: n, at: pos ~mod+ args.cols, edges: 16)
+                if not good {
+                    return false
+                }
+            }
+            good = this.bru_add!(buf: args.buf, n: n, at: pos, edges: e)
+            if not good {
+                return false
+            }
+        }
+        col ~mod+= 1
+        if col == args.cols {
+            col = 0
+        }
+        pos ~sat+= 1
+    }
+    while head < this.bru_tail {
+        off = (n as base.u64) + (4 * (head as base.u64))
+        if off > args.buf.length() {
+            return false
+        }
+        p = args.buf[off ..]
+        if p.length() < 4 {
+            return false
+        }
+        pos = p.peek_u32le()
+        if (pos >= n) or ((pos as base.u64) >= args.buf.length()) {
+            return false
+        }
+        e = args.buf[pos as base.u64]
+        args.buf[pos as base.u64] = e & 63
+        if head >= 3145728 {
+            return false
+        }
+        head += 1
+        if (e & 20) == 20 {
+            good = this.bru_close!(buf: args.buf, n: n, x: pos ~mod- 1, y: pos ~mod- args.cols,
+                    d: (pos ~mod- args.cols) ~mod- 1, horizontal: 4, vertical: 16)
+            if not good {
+                return false
+            }
+        }
+        if (e & 24) == 24 {
+            good = this.bru_close!(buf: args.buf, n: n, x: pos ~mod+ 1, y: pos ~mod- args.cols,
+                    d: (pos ~mod- args.cols) ~mod+ 1, horizontal: 8, vertical: 16)
+            if not good {
+                return false
+            }
+        }
+        if (e & 36) == 36 {
+            good = this.bru_close!(buf: args.buf, n: n, x: pos ~mod- 1, y: pos ~mod+ args.cols,
+                    d: (pos ~mod+ args.cols) ~mod- 1, horizontal: 4, vertical: 32)
+            if not good {
+                return false
+            }
+        }
+        if (e & 40) == 40 {
+            good = this.bru_close!(buf: args.buf, n: n, x: pos ~mod+ 1, y: pos ~mod+ args.cols,
+                    d: (pos ~mod+ args.cols) ~mod+ 1, horizontal: 8, vertical: 32)
+            if not good {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pri func decoder.tp_check_bru!(workbuf: roslice base.u8, frame: slice base.u8) base.status {
+    var start : base.u64
+    var end : base.u64
+    var buf : slice base.u8
+    var sb : base.u32[..= 64]
+    var rows : base.u32
+    var cols : base.u32
+    var r : base.u32
+    var c : base.u32
+    var i : base.u32
+    var v : base.u32
+    var good : base.bool
+
+    sb = this.tile.sb_size4
+    if sb < 16 {
+        return "#bad AV2 bitstream"
+    }
+    rows = (this.tile.mi_rows + (sb - 1)) / sb
+    cols = (this.tile.mi_cols + (sb - 1)) / sb
+    start = this.fs.offset(cell: FS_CELL_CDEF, plane: 0, x: 0, y: 0)
+    end = this.fs.offset(cell: FS_CELL_LR, plane: 0, x: 0, y: 0)
+    if (end > args.frame.length()) or (start > end) {
+        return "#short AV2 output buffer"
+    }
+    buf = args.frame[start .. end]
+    while r < this.tile.mi_rows {
+        c = 0
+        while c < this.tile.mi_cols {
+            if (i as base.u64) >= buf.length() {
+                return "#short AV2 output buffer"
+            }
+            v = this.tile.mi_get(wb: args.workbuf, row: r, col: c, field: MI_OFF_BRU_MODE)
+            if v > BRU_ACTIVE {
+                return "#bad AV2 bitstream"
+            }
+            buf[i as base.u64] = v as base.u8
+            i ~sat+= 1
+            c ~sat+= sb
+        }
+        r ~sat+= sb
+    }
+    good = this.tile.bru_region_valid!(buf: buf, rows: rows, cols: cols)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

@@ -1,0 +1,673 @@
+// Private AV2 1.0 closed-key bring-up. Each run takes a fresh decoder.
+// The sizing pass uses its own decoder and accumulates high-water marks.
+// The decode pass requires separate input, sample storage and workspace.
+// No frame may escape the decoder until all tiles and all OBUs succeed.
+
+pri struct driver_state(
+    peak_work : base.u64,
+    peak_store : base.u64,
+    used : base.bool,
+    stream : base.bool,
+    // Opt-in at an indexed access point. Independent of sequential
+    // fh.olk_encountered, which also handles leading references.
+    ra_request : base.bool,
+    ra_seen : base.bool,
+    ra_discard : base.bool,
+    ra_dropping : base.bool,
+    // At most one output per MLayer before the RAS of the entry TU.
+    // These are resolved snapshots. Later frames can overwrite any slot.
+    ra_delimited : base.bool,
+    ra_prefix : base.bool,
+    ra_count : base.u32[..= 8],
+    ra_offset : array[8] base.u64,
+    ra_spilled : base.u32[..= 8],
+    ra_tag : array[8] base.u32,
+    ra_colour : array[8] base.u32,
+    ra_sar : array[8] base.u64,
+    ra_width : array[8] base.u32,
+    ra_height : array[8] base.u32,
+    ra_depth : array[8] base.u32,
+    ra_planes : array[8] base.u32,
+    ra_left : array[8] base.u32,
+    ra_top : array[8] base.u32,
+    ra_crop_w : array[8] base.u32,
+    ra_crop_h : array[8] base.u32,
+    ra_grain : array[8] array[180] base.i32,
+    failed : base.bool,
+    phase : base.u32[..= 7],
+    input_len : base.u64,
+    stream_store_len : base.u64,
+    stream_work_len : base.u64,
+    refresh_slot : base.u32[..= 16],
+    first_refresh : base.bool,
+    seg_copy_slot : base.u32[..= 16],
+    // ---- layout (drv_compute_layout!) ----
+    layout_valid : base.bool,
+    layout_width : base.u32[..= 65536],
+    layout_height : base.u32[..= 65536],
+    layout_ss_x : base.u32[..= 1],
+    layout_ss_y : base.u32[..= 1],
+    max_mi_rows : base.u32[..= 16384],
+    max_mi_cols : base.u32[..= 16384],
+    len_tile : base.u64,
+    off_mv : base.u64,
+    len_mv : base.u64,
+    off_mvref : base.u64,
+    len_mvref : base.u64,
+    off_cdf : base.u64,
+    off_segids : base.u64,
+    segids_slot_bytes : base.u64[..= 0x1000_0000],
+    off_ccso : base.u64,
+    ccso_plane_bytes : base.u64[..= 65536],
+    off_refine : base.u64,
+    len_refine : base.u64[..= 131072],
+    workbuf_len : base.u64,
+    store_len : base.u64,
+    // The frame store / MV storage are configured for this layout.
+    stores_configured : base.bool,
+
+    // ---- per slot ----
+    saved_seg_rows : array[16] base.u32[..= 16384],
+    saved_seg_cols : array[16] base.u32[..= 16384],
+    saved_seg_valid : array[16] base.bool,
+    frame_open : base.bool,
+    last_valid : base.bool,
+)
+
+// Computes the frame store and work buffer layout for a sequence maximum
+// frame size of max_w x max_h luma samples. Use a fresh layout when
+// geometry changes, without reducing the maximum caller allocation.
+pri func decoder.drv_compute_layout!(max_w: base.u32, max_h: base.u32, refs: base.u32[..= 16],
+        ss_x: base.u32[..= 1], ss_y: base.u32[..= 1]) base.status {
+    var w : base.u64[..= 65536]
+    var h : base.u64[..= 65536]
+    var rows : base.u64[..= 16384]
+    var cols : base.u64[..= 16384]
+    var n : base.u64
+    var status : base.status
+
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    if (args.max_w < 1) or (args.max_h < 1) or (args.refs == 0) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.max_w > 65536) or (args.max_h > 65536) {
+        return "#AV2 limit exceeded"
+    }
+    if this.drv.layout_valid and
+            (args.refs == this.fs.pool_refs) and
+            (args.max_w == this.drv.layout_width) and
+            (args.max_h == this.drv.layout_height) and
+            (args.ss_x == this.drv.layout_ss_x) and
+            (args.ss_y == this.drv.layout_ss_y) {
+        return ok
+    }
+    n = args.max_w as base.u64
+    w = n.min(no_more_than: 65536)
+    n = args.max_h as base.u64
+    h = n.min(no_more_than: 65536)
+    // MiCols = 2 * ( ( FrameWidth + 7 ) >> 3 ), MiRows likewise (§7.21
+    // compute_image_size).
+    cols = ((w + 7) >> 3) * 2
+    rows = ((h + 7) >> 3) * 2
+
+    // Frame store (z20) for the maximum size.
+    status = this.fs.configure!(max_width: args.max_w, max_height: args.max_h,
+            subsampling_x: args.ss_x, subsampling_y: args.ss_y)
+    if not status.is_ok() {
+        this.drv.layout_valid = false
+        return status
+    }
+    status = this.fs.limit_pool!(refs: args.refs)
+    if not status.is_ok() {
+        this.drv.layout_valid = false
+        return status
+    }
+    this.drv.store_len = this.fs.store_len()
+
+    this.drv.len_tile = this.tile.workbuf_len_for(mi_rows: rows as base.u32, mi_cols: cols as base.u32)
+    // MV regions A + B (h10), and 17 cells of SavedRefFrames / SavedMvs.
+    this.drv.len_mv = (rows * cols * MVS_REC_BYTES) + ((rows >> 1) * (cols >> 1) * MVS_MF_BYTES)
+    this.drv.len_mvref = (rows >> 1) * (cols >> 1) * MVS_SAVED_BYTES * (MVS_NUM_CELLS as base.u64)
+    this.drv.segids_slot_bytes = rows * cols
+
+    n = (this.drv.len_tile ~sat+ 63) & 0xFFFF_FFFF_FFFF_FFC0
+    this.drv.off_mv = n
+    n = ((n ~sat+ this.drv.len_mv) ~sat+ 63) & 0xFFFF_FFFF_FFFF_FFC0
+    this.drv.off_mvref = n
+    n = ((n ~sat+ this.drv.len_mvref) ~sat+ 63) & 0xFFFF_FFFF_FFFF_FFC0
+    this.drv.off_cdf = n
+    n = ((n ~sat+ this.cdf.ctx_store_len()) ~sat+ 63) & 0xFFFF_FFFF_FFFF_FFC0
+    this.drv.off_segids = n
+    n = n ~sat+ (16 * this.drv.segids_slot_bytes)
+    // At most one CCSO reuse flag per 256x256 luma region, per
+    // plane and reference slot. Keep it independent of the tile grid.
+    this.drv.off_ccso = n
+    this.drv.ccso_plane_bytes = ((rows + 63) >> 6) * ((cols + 63) >> 6)
+    n = n ~sat+ (48 * this.drv.ccso_plane_bytes)
+    n = (n ~sat+ 63) & 0xFFFF_FFFF_FFFF_FFC0
+    this.drv.off_refine = n
+    this.drv.len_refine = 0
+    this.drv.workbuf_len = n
+    if n > this.drv.peak_work {
+        this.drv.peak_work = n
+    }
+    if this.drv.store_len > this.drv.peak_store {
+        this.drv.peak_store = this.drv.store_len
+    }
+    this.cdf.invalidate_slots!()
+
+    this.drv.layout_width = args.max_w
+    this.drv.layout_height = args.max_h
+    this.drv.layout_ss_x = args.ss_x
+    this.drv.layout_ss_y = args.ss_y
+    this.drv.max_mi_rows = rows as base.u32
+    this.drv.max_mi_cols = cols as base.u32
+    this.drv.layout_valid = true
+    // Changing the layout invalidates every stored reference.
+    this.drv.stores_configured = false
+    return ok
+}
+
+// Refinement scratch occupies the tail and can change across headers
+// without relocating any persistent reference data.
+pri func decoder.drv_refine_layout!(enabled: base.bool) {
+    this.drv.len_refine = 0
+    if args.enabled {
+        this.drv.len_refine = 131072
+    }
+    this.drv.workbuf_len = this.drv.off_refine ~sat+ this.drv.len_refine
+    if this.drv.workbuf_len > this.drv.peak_work {
+        this.drv.peak_work = this.drv.workbuf_len
+    }
+}
+
+// Makes sure the layout covers the active sequence header (decoder.seq) and
+// that the frame store and MV storage are configured for it.
+pri func decoder.drv_configure_for_active_seq!() base.status {
+    var status : base.status
+    var i : base.u32
+
+    if not this.seq.valid {
+        return "#bad AV2 call sequence"
+    }
+    status = this.drv_compute_layout!(
+            max_w: (this.seq.max_frame_width_minus_1 as base.u32) + 1,
+            max_h: (this.seq.max_frame_height_minus_1 as base.u32) + 1,
+            refs: this.seq.num_ref_frames,
+            ss_x: this.seq.subsampling_x,
+            ss_y: this.seq.subsampling_y)
+    if not status.is_ok() {
+        return status
+    }
+    this.drv_refine_layout!(enabled: (this.seq.enable_opfl_refine <> REFINE_NONE) or
+            this.seq.enable_refinemv or this.seq.enable_tip_refinemv)
+    if this.drv.stores_configured {
+        this.mv_refresh_options!()
+        return ok
+    }
+    status = this.mv_configure!()
+    if not status.is_ok() {
+        return status
+    }
+    // The MV module's own size formulas must fit the partition.
+    if (this.mv_workbuf_len() > this.drv.len_mv) or
+            (this.mv_ref_stores_len() > this.drv.len_mvref) {
+        return "#AV2 limit exceeded"
+    }
+    i = 0
+    while i < 16 {
+        this.drv.saved_seg_valid[i] = false
+        this.drv.saved_seg_rows[i] = 0
+        this.drv.saved_seg_cols[i] = 0
+        i += 1
+    }
+    this.drv.stores_configured = true
+    return ok
+}
+
+pri func decoder.inspect_temporal_unit!(src: roslice base.u8) base.status {
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+    var payload : roslice base.u8
+    var ordinary : base.bool
+    var rap : base.bool
+    var reserve : base.u64
+
+    if this.drv.used {
+        return "#bad AV2 call sequence"
+    }
+    this.rewind_obus!()
+    while true {
+        status = this.next_obu!(src: args.src)
+        if status == "@end of AV2 OBUs" {
+            break
+        }
+        if not status.is_ok() {
+            return status
+        }
+        if this.obu_is_dropped() {
+            continue
+        }
+        // Only a late RAS can hold earlier outputs. A conforming
+        // access TU has at most max_mlayer_id such pictures (§7.3.6).
+        if this.obu.obu_type == OBU_TEMPORAL_DELIMITER {
+            ordinary = false
+            rap = false
+        } else if (this.obu.obu_type == OBU_CLOSED_LOOP_KEY) or
+                (this.obu.obu_type == OBU_OPEN_LOOP_KEY) or (this.obu.obu_type == OBU_RAS_FRAME) {
+            if ordinary and (not rap) and (this.obu.obu_type == OBU_RAS_FRAME) {
+                this.drv.peak_store = this.drv.peak_store.max(no_less_than: reserve)
+            }
+            rap = true
+        } else if this.obu_is_tile_group() or this.obu_is_frame_header_only() {
+            ordinary = true
+        }
+        if this.obu.obu_type <> OBU_SEQUENCE_HEADER {
+            continue
+        }
+        a = this.obu.payload_start
+        b = this.obu.payload_end
+        if (a > b) or (b > args.src.length()) {
+            return "#bad AV2 call sequence"
+        }
+        payload = args.src[a .. b]
+        status = this.parse_sequence_header_obu!(payload: payload)
+        if not status.is_ok() {
+            return status
+        }
+        status = this.drv_compute_layout!(
+                max_w: (this.obu.rx_seq.max_frame_width_minus_1 as base.u32) + 1,
+                max_h: (this.obu.rx_seq.max_frame_height_minus_1 as base.u32) + 1,
+                refs: this.obu.rx_seq.num_ref_frames,
+                ss_x: this.obu.rx_seq.subsampling_x,
+                ss_y: this.obu.rx_seq.subsampling_y)
+        if not status.is_ok() {
+            return status
+        }
+        reserve = reserve.max(no_less_than: this.drv.store_len ~sat+
+                (this.fs.cell_bytes * (this.obu.rx_seq.max_mlayer_id as base.u64)))
+        this.drv_refine_layout!(enabled: (this.obu.rx_seq.enable_opfl_refine <> REFINE_NONE) or
+                this.obu.rx_seq.enable_refinemv or this.obu.rx_seq.enable_tip_refinemv)
+    }
+    this.rewind_obus!()
+    return ok
+}
+
+// Resolve output-layer dependencies before any display or slot changes.
+// In particular the guard also applies to a show-existing frame.
+pri func decoder.drv_activate_layers!() base.status {
+    var status : base.status
+    status = this.check_multistream_layer()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.output_layer_policy!()
+    if not status.is_ok() {
+        return status
+    }
+    this.fh.activate_lcr = false
+    return ok
+}
+
+// §5.18, §5.19. The header parser consumes the tile-group flags.
+// The one-shot route decodes only an immediate closed key. The stream
+// route runs the reference and output loop in z31.
+pri func decoder.drv_open_key!(workbuf: slice base.u8, store: slice base.u8) base.status {
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var d : base.u64
+    var tip_out : base.bool
+    var alias_ref : base.bool
+    var bridge : base.bool
+    var slot : base.u32[..= 15]
+    alias_ref = this.drv.stream and (this.fh.header_action == FH_ACTION_WRAPUP) and this.fh.bru_inactive
+    bridge = this.drv.stream and (this.fh.header_action == FH_ACTION_BRIDGE) and this.fh.is_bridge
+    tip_out = this.drv.stream and (this.fh.header_action == FH_ACTION_WRAPUP) and
+            (this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT)
+    if ((this.fh.header_action <> FH_ACTION_TILES) and (not tip_out) and (not alias_ref) and
+            (not bridge)) or this.fh.show_existing_frame or
+            this.fh.activate_lcr or
+            ((not this.drv.stream) and ((not this.fh.immediate_output_frame) or
+            (not this.fh.frame_is_intra) or this.fh.apply_grain or
+            this.fh.run_motion_field_estimation or this.fh.run_fill_tpl_mvs_sample_gap or
+            this.fh.run_setup_tip_motion_field or (this.fh.pending_restrict_mask <> 0))) {
+        return "#unsupported AV2 feature"
+    }
+    status = this.drv_configure_for_active_seq!()
+    if not status.is_ok() {
+        return status
+    }
+    if (args.store.length() < this.drv.store_len) or (args.workbuf.length() < this.drv.workbuf_len) {
+        // A closed key can activate a larger coded sequence. The header
+        // and any previous output flush are complete. No new frame data
+        // has been written. Resume here without reading the header twice.
+        if this.drv.stream and (this.fh.start_cvs or (this.drv.ra_request and
+                ((this.drv.ra_prefix or (this.fh.obu_type == OBU_OPEN_LOOP_KEY)) or
+                (this.fh.obu_type == OBU_RAS_FRAME)))) and
+                ((this.api_state == DRV_PACKET_MORE) or (this.api_state == DRV_PACKET_LAST)) {
+            this.drv.phase = DRV_FIRST
+            this.drv.stream_store_len = this.drv.stream_store_len.max(no_less_than: this.drv.store_len)
+            this.drv.stream_work_len = this.drv.stream_work_len.max(no_less_than: this.drv.workbuf_len)
+            return "@AV2 expand buffers"
+        }
+        return "#short AV2 output buffer"
+    }
+    if (this.fh.mi_rows > this.drv.max_mi_rows) or (this.fh.mi_cols > this.drv.max_mi_cols) {
+        return "#bad AV2 bitstream"
+    }
+    if this.fs.ra_pinned <> 0 {
+        status = this.ra_make_room!(store: args.store)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    this.sym.symbol_count = 0
+    status = this.drv_cdf_frame_start!(workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.tp_load_params!()
+    if not status.is_ok() {
+        return status
+    }
+    this.tile.setup_workbuf!()
+    if this.tile.wb_len > this.drv.len_tile {
+        return "#AV2 limit exceeded"
+    }
+    status = this.drv_segment_ids_frame_start!(workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    a = this.drv.off_mv
+    b = a ~sat+ this.drv.len_mv
+    c = this.drv.off_mvref
+    d = c ~sat+ this.drv.len_mvref
+    if (a > b) or (b > c) or (c > d) or (d > args.workbuf.length()) or (b > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    status = this.mv_start!(wb: args.workbuf[a .. b], rs: args.workbuf[c .. d])
+    if not status.is_ok() {
+        return status
+    }
+    if alias_ref {
+        // §7.2. A wholly inactive BRU copies the unchanged reference
+        // picture. Retain its immutable physical cell instead. Subsequent
+        // reconstruction cannot pick it until the final alias is gone.
+        if this.fh.bru_ref >= this.fh.num_total_refs {
+            return "#bad AV2 bitstream"
+        }
+        slot = this.fh.ref_frame_idx[this.fh.bru_ref]
+        if (this.fh.ref_valid[slot] == 0) or
+                (this.fh.frame_width <> this.fh.ref_frame_width[slot]) or
+                (this.fh.frame_height <> this.fh.ref_frame_height[slot]) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.fs.use_slot_as_cur!(slot: slot)
+        if not status.is_ok() {
+            return status
+        }
+        this.mv.bru_inactive_wrapup!(rs: args.workbuf[c .. d])
+        this.drv.frame_open = true
+        return ok
+    }
+    if tip_out {
+        // §5.18.2 ends before tile_info and coefficient syntax. No
+        // residuals or per-tile CDF updates accompany a TIP output.
+        status = this.fs.pick_cur_cell!()
+        if not status.is_ok() {
+            return status
+        }
+        this.drv.frame_open = true
+        status = this.tip_generate!(store: args.store, workbuf: args.workbuf)
+        return status
+    }
+    status = this.coeff.set_frame!(mi_rows: this.fh.mi_rows, mi_cols: this.fh.mi_cols,
+            subsampling_x: this.seq.subsampling_x, subsampling_y: this.seq.subsampling_y,
+            tx_mode: this.fh.tx_mode, reduced_tx_set: this.fh.reduced_tx_set,
+            reduced_tx_part_set: this.seq.reduced_tx_part_set, enable_fsc: this.seq.enable_fsc,
+            enable_cctx: this.seq.enable_cctx, enable_chroma_dctonly: this.seq.enable_chroma_dctonly,
+            enable_inter_ist: this.seq.enable_inter_ist, enable_intra_ist: this.seq.enable_intra_ist,
+            allow_parity_hiding: this.fh.allow_parity_hiding, allow_tcq: this.fh.allow_tcq,
+            frame_is_intra: this.fh.frame_is_intra)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.fs.pick_cur_cell!()
+    if not status.is_ok() {
+        return status
+    }
+    this.drv.frame_open = true
+    return ok
+}
+
+pri func decoder.drv_key_obus!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+    var payload : roslice base.u8
+    var done : base.bool
+    this.rewind_obus!()
+    while true {
+        status = this.next_obu!(src: args.src)
+        if status == "@end of AV2 OBUs" {
+            break
+        }
+        if not status.is_ok() {
+            return status
+        }
+        status = this.hl_process_obu!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.obu.hl_kind == HL_KIND_DROPPED {
+            if not this.obu.extract_xlayer {
+                return "#unsupported AV2 feature"
+            }
+            continue
+        }
+        if (this.obu.hl_kind == HL_KIND_HANDLED) or (this.obu.hl_kind == HL_KIND_IGNORED) {
+            continue
+        }
+        if done or (this.obu.obu_type <> OBU_CLOSED_LOOP_KEY) {
+            return "#unsupported AV2 feature"
+        }
+        a = this.obu.payload_start
+        b = this.obu.payload_end
+        if (a > b) or (b > args.src.length()) {
+            return "#bad AV2 call sequence"
+        }
+        payload = args.src[a .. b]
+        status = this.parse_frame_header!(src: payload)
+        if not status.is_ok() {
+            return status
+        }
+        if this.fh.is_first_tile_group {
+            if this.drv.frame_open {
+                return "#bad AV2 bitstream"
+            }
+            status = this.drv_activate_layers!()
+            if not status.is_ok() {
+                return status
+            }
+            status = this.drv_open_key!(workbuf: args.workbuf, store: args.store)
+            if not status.is_ok() {
+                return status
+            }
+        } else if (not this.drv.frame_open) or (this.fh.header_action <> FH_ACTION_COPY) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.decode_tile_group!(src: payload, workbuf: args.workbuf, frame: args.store)
+        if not status.is_ok() {
+            return status
+        }
+        if this.tile.frame_tiles_done {
+            status = this.drv_postfilter_frame!(store: args.store, workbuf: args.workbuf)
+            if not status.is_ok() {
+                return status
+            }
+            this.fh_end_of_frame!()
+            this.drv.frame_open = false
+            done = true
+        }
+    }
+    if not done {
+        return "#truncated AV2 bitstream"
+    }
+    return ok
+}
+
+pri func decoder.decode_closed_key!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8) base.status {
+    var status : base.status
+    var closed : base.status
+    if this.drv.used or this.drv.layout_valid or this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    this.drv.used = true
+    status = this.drv_key_obus!(src: args.src, store: args.store, workbuf: args.workbuf)
+    if this.fs.writing {
+        closed = this.fs.finish_cell!(complete: status.is_ok())
+        if not closed.is_ok() {
+            return closed
+        }
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if not this.fs.current_valid {
+        return "#bad AV2 call sequence"
+    }
+    this.drv.last_valid = true
+    return ok
+}
+
+pri func decoder.drv_cdf_frame_start!(workbuf: slice base.u8) base.status {
+    var status : base.status
+    var a : base.u64
+    var b : base.u64
+
+    a = this.drv.off_cdf
+    b = a ~sat+ this.cdf.ctx_store_len()
+    if (a > b) or (b > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    status = this.cdf.frame_start!(ctx_store: args.workbuf[a .. b],
+            init_non_coeff: this.fh.cdf_init_non_coeff,
+            load: this.fh.cdf_load,
+            load_slot: this.fh.cdf_load_slot,
+            blend: this.fh.cdf_blend,
+            blend_slot: this.fh.cdf_blend_slot,
+            init_coeff: this.fh.cdf_init_coeff,
+            reduced_tx_part_set: this.seq.reduced_tx_part_set,
+            base_q_idx: this.fh.base_q_idx)
+    return status
+}
+
+// SegmentIds / PrevSegmentIds set-up of the frame header (FH flags
+// zero_segment_ids, zero_prev_segment_ids, past_independence,
+// load_prev_segment_ids; §6.17.2 load_previous_segment_ids).
+pri func decoder.drv_segment_ids_frame_start!(workbuf: slice base.u8) base.status {
+    var fast_grid : base.bool
+    var rows : base.u32[..= 16384]
+    var cols : base.u32[..= 16384]
+    var r : base.u32
+    var c : base.u32
+    var o : base.u64
+    var src_off : base.u64
+    var slot : base.u32[..= 15]
+    var v : base.u8
+    var copy : base.bool
+
+    rows = this.fh.mi_rows
+    cols = this.fh.mi_cols
+    copy = false
+    slot = this.fh.prev_segment_ids_slot
+    if this.fh.load_prev_segment_ids and this.fh.prev_segment_ids_copy and
+            (not this.fh.past_independence) and (not this.fh.zero_prev_segment_ids) {
+        copy = this.drv.saved_seg_valid[slot] and
+                (this.drv.saved_seg_rows[slot] == rows) and
+                (this.drv.saved_seg_cols[slot] == cols)
+    }
+    // PrevSegmentIds (TP region, stride wb_cols4). Zero unless copied.
+    fast_grid = this.drv_load_grid!(wb: args.workbuf, copy: copy, slot: slot)
+    if not fast_grid {
+        r = 0
+        while r < 16384 {
+            if r >= rows {
+                break
+            }
+            c = 0
+            while c < 16384,
+                    inv r < 16384,
+            {
+                if c >= cols {
+                    break
+                }
+                v = 0
+                if copy {
+                    src_off = (this.drv.off_segids ~sat+
+                            ((slot as base.u64) * this.drv.segids_slot_bytes)) ~sat+
+                            (((r as base.u64) * (cols as base.u64)) + (c as base.u64))
+                    if src_off < args.workbuf.length() {
+                        v = args.workbuf[src_off]
+                    }
+                }
+                o = this.tile.wb_off_prevseg ~sat+
+                        (((r as base.u64) * (this.tile.wb_cols4 as base.u64)) + (c as base.u64))
+                if o < args.workbuf.length() {
+                    args.workbuf[o] = v
+                }
+                c += 1
+            }
+            r += 1
+        }
+    }
+    if this.fh.zero_segment_ids {
+        this.drv_fill_segment_ids!(workbuf: args.workbuf, from_prev: false)
+    }
+    return ok
+}
+
+// SegmentIds[ row ][ col ] = 0 (from_prev false) or PrevSegmentIds[ row ][
+// col ] (from_prev true) over MiRows x MiCols, in the TP MI records.
+pri func decoder.drv_fill_segment_ids!(workbuf: slice base.u8, from_prev: base.bool) {
+    var fast_grid : base.bool
+    var rows : base.u32[..= 16384]
+    var cols : base.u32[..= 16384]
+    var r : base.u32
+    var c : base.u32
+    var v : base.u32
+
+    rows = this.fh.mi_rows
+    cols = this.fh.mi_cols
+    fast_grid = this.drv_write_grid!(wb: args.workbuf, from_prev: args.from_prev)
+    if not fast_grid {
+        r = 0
+        while r < 16384 {
+            if r >= rows {
+                break
+            }
+            c = 0
+            while c < 16384,
+                    inv r < 16384,
+            {
+                if c >= cols {
+                    break
+                }
+                v = 0
+                if args.from_prev {
+                    v = this.tile.prev_segment_id(wb: args.workbuf, row: r, col: c)
+                }
+                this.tile.mi_put!(wb: args.workbuf, row: r, col: c, field: MI_OFF_SEGMENT_ID, value: v)
+                c += 1
+            }
+            r += 1
+        }
+    }
+}

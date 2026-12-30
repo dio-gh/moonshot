@@ -1,0 +1,1333 @@
+// Owner: TC. §5.20.7.27 coeffs( plane, startX, startY, txSz ) and
+// §5.20.7.28 read_quant( ), with the §8.3.2 CDF selection for all_zero
+// (TileTxbSkipCdf / TileVTxbSkipCdf), cctx_type, eob_pt_*, eob_extra,
+// coeff_base_eob (incl. _lf, _uv, _lf_uv), coeff_base (incl. _lf, _uv,
+// _lf_uv, _ph), coeff_br (incl. _lf, _uv), coeff_base_bob, coeff_base_idtx,
+// coeff_br_idtx, idtx_sign, dc_sign and dc_sign_horz_vert; sign_bit,
+// q_length_bit, golomb_length_bit and coeff_rem are L(n) literals.
+//
+// Outputs: see the e50 header (this.coeff.eob, quant[], plane_tx_type...).
+// Errors: "#bad AV2 bitstream" for eob > segEob, golomb length > 20
+// (§6.19.7.24) and |Quant| >= 1 << 20 (§6.19.7.23).
+
+// Raster position of scan index c (get_scan( txSz, txClass )[ c ] of
+// §5.20.7.30) for the current transform block parameters.
+pri func coeff_state.cb_scan(c: base.u32[..= 1023]) base.u32[..= 1023] {
+    if this.cb_class == TX_CLASS_2D {
+        return (this.scan_2d[this.cb_soff + args.c] as base.u32) & 1023
+    } else if this.cb_class == TX_CLASS_VERT {
+        return args.c
+    }
+    return (((args.c & this.cb_hmask) << this.cb_bwl) + (args.c >> this.cb_bhl)) & 1023
+}
+
+// The all_zero context of §8.3.2 for the current transform block.
+pri func coeff_state.txb_skip_ctx() base.u32[..= 11] {
+    var plane : base.u32[..= 2]
+    var max_x4 : base.u32
+    var max_y4 : base.u32
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var bsize : base.u32[..= 29]
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var top : base.u32
+    var left : base.u32
+    var top4 : base.u32[..= 4]
+    var left4 : base.u32[..= 4]
+    var k : base.u32
+    var i : base.u32
+    var ctx : base.u32
+    var early : base.bool
+
+    plane = this.cb_plane
+    max_x4 = this.mi_cols
+    max_y4 = this.mi_rows
+    w = TX_WIDTH[this.cb_tx_sz]
+    h = TX_HEIGHT[this.cb_tx_sz]
+    if plane > 0 {
+        max_x4 = max_x4 >> this.subsampling_x
+        max_y4 = max_y4 >> this.subsampling_y
+        bsize = this.get_plane_residual_size(subsize: this.chroma_mi_size, plane: plane)
+    } else {
+        bsize = this.get_plane_residual_size(subsize: this.mi_size, plane: 0)
+    }
+    bw = NUM_4X4_BLOCKS_WIDE[bsize] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[bsize] * 4
+    // E3: for luma, the two returns that do not depend on top / left are
+    // taken before the neighbour loops instead of after them. Proof: this
+    // function is pure; the two loops below only assign the locals top,
+    // left, k and i. The tests read fsc_mode and enable_fsc (fields, which
+    // a pure function cannot change) and bw, bh, w and h (locals assigned
+    // above and not assigned by the loops), in the same order as the
+    // plane == 0 block after the loops. So whenever one of them holds, the
+    // old code returned the same value after the loops; otherwise this
+    // block falls through and the unchanged code runs (where both tests
+    // are again false). Chroma is untouched. Kill switch: replace
+    // "early = true" by "early = false".
+    early = true
+    if early and (plane == 0) {
+        if this.fsc_mode and this.enable_fsc {
+            return TXB_SKIP_CONTEXTS - 1
+        } else if (bw == w) and (bh == h) {
+            return 0
+        }
+    }
+    top = 0
+    left = 0
+    k = 0
+    while k < 16 {
+        if k >= this.cb_w4 {
+            break
+        }
+        i = this.cb_x4 ~mod+ k
+        if i >= max_x4 {
+            break
+        }
+        if i >= 16384 {
+            break
+        }
+        top |= this.above_ctx[plane][i] as base.u32
+        k += 1
+    }
+    k = 0
+    while k < 16 {
+        if k >= this.cb_h4 {
+            break
+        }
+        i = this.cb_y4 ~mod+ k
+        if i >= max_y4 {
+            break
+        }
+        left |= this.left_ctx[plane][i & 63] as base.u32
+        k += 1
+    }
+    if plane == 0 {
+        // AboveLevelContext is the low 3 bits of the packed context.
+        top = top & 7
+        left = left & 7
+        top4 = top.min(no_more_than: 4)
+        left4 = left.min(no_more_than: 4)
+        if this.fsc_mode and this.enable_fsc {
+            return TXB_SKIP_CONTEXTS - 1
+        } else if (bw == w) and (bh == h) {
+            return 0
+        }
+        return (top4 + left4 + 3) >> 1
+    }
+    ctx = 0
+    if top <> 0 {
+        ctx = 1
+    }
+    if left <> 0 {
+        ctx ~mod+= 1
+    }
+    if plane == 2 {
+        if (bw * bh) > (w * h) {
+            ctx ~mod+= 3
+        }
+        if this.eob_u <> 0 {
+            ctx ~mod+= 6
+        }
+    } else {
+        ctx ~mod+= 6
+    }
+    return ctx.min(no_more_than: 11)
+}
+
+// The dc_sign context of §8.3.2 (luma only; maxX4 = MiCols, maxY4 = MiRows).
+pri func coeff_state.dc_sign_ctx() base.u32[..= 2] {
+    var neg : base.u32
+    var posi : base.u32
+    var k : base.u32
+    var i : base.u32
+    var v : base.u32
+
+    k = 0
+    while k < 16 {
+        if k >= this.cb_w4 {
+            break
+        }
+        i = this.cb_x4 ~mod+ k
+        if i >= this.mi_cols {
+            break
+        }
+        if i >= 16384 {
+            break
+        }
+        v = (this.above_ctx[0][i] as base.u32) >> 3
+        if v == 1 {
+            neg ~mod+= 1
+        } else if v == 2 {
+            posi ~mod+= 1
+        }
+        k += 1
+    }
+    k = 0
+    while k < 16 {
+        if k >= this.cb_h4 {
+            break
+        }
+        i = this.cb_y4 ~mod+ k
+        if i >= this.mi_rows {
+            break
+        }
+        v = (this.left_ctx[0][i & 63] as base.u32) >> 3
+        if v == 1 {
+            neg ~mod+= 1
+        } else if v == 2 {
+            posi ~mod+= 1
+        }
+        k += 1
+    }
+    if neg > posi {
+        return 1
+    } else if posi > neg {
+        return 2
+    }
+    return 0
+}
+
+// The Golomb part of read_quant( ) of §5.20.7.28: q_length_bit,
+// golomb_length_bit and coeff_rem. Returns x. pred_level is predLevel.
+pri func decoder.tc_read_golomb!(src: roslice base.u8, pred_level: base.u32) base.u32 {
+    var m : base.u32[..= 6]
+    var k : base.u32[..= 7]
+    var c_max : base.u32[..= 6]
+    var q : base.u32[..= 6]
+    var bit : base.u32
+    var length : base.u32[..= 27]
+    var zeros : base.u32[..= 20]
+    var x_base : base.u32
+    var rem : base.u32
+
+    // m = Clip3( 1, 6, GetMsb( predLevel ) ).
+    if args.pred_level >= 64 {
+        m = 6
+    } else if args.pred_level >= 32 {
+        m = 5
+    } else if args.pred_level >= 16 {
+        m = 4
+    } else if args.pred_level >= 8 {
+        m = 3
+    } else if args.pred_level >= 4 {
+        m = 2
+    } else {
+        m = 1
+    }
+    k = m + 1
+    c_max = 6
+    if m < 2 {
+        c_max = m + 4
+    }
+    q = 0
+    while q < 6 {
+        if q >= c_max {
+            break
+        }
+        bit = this.sym.read_bit!(src: args.src)
+        if bit <> 0 {
+            break
+        }
+        q += 1
+    }
+    if q == c_max {
+        zeros = 0
+        while true {
+            bit = this.sym.read_bit!(src: args.src)
+            if bit <> 0 {
+                break
+            }
+            if zeros >= 20 {
+                // §6.19.7.24: golomb_length_bit must be 1 when length is 20.
+                this.coeff.syntax_bad = true
+                return 0
+            }
+            zeros += 1
+        }
+        length = zeros + k
+        x_base = ((q << m) + ((1 as base.u32) << length)) ~mod- ((1 as base.u32) << k)
+    } else {
+        length = m
+        x_base = q << m
+    }
+    rem = this.sym.read_literal!(src: args.src, n: length)
+    return x_base ~mod+ rem
+}
+
+// coeffs( plane, startX, startY, txSz ) of §5.20.7.27. The return value
+// (eob) is this.coeff.eob.
+pri func decoder.coeffs!(src: roslice base.u8, plane: base.u32[..= 2], start_x: base.u32, start_y: base.u32,
+        tx_sz: base.u32[..= 24]) base.status {
+    var c : base.u32
+    var pos : base.u32[..= 1023]
+    var adj : base.u32[..= 20]
+    var bwl : base.u32[..= 5]
+    var bhl : base.u32[..= 5]
+    var aw : base.u32[..= 32]
+    var ah : base.u32[..= 32]
+    var seg_eob : base.u32[..= 1024]
+    var ls : base.u32[..= 36]
+    var ctx : base.u32[..= 11]
+    var ii : base.u32[..= 1]
+    var sym : base.u32[..= 7]
+    var ems : base.u32
+    var eob_ctx : base.u32[..= 2]
+    var eob_pt : base.u32[..= 11]
+    var extra : base.u32
+    var nbits : base.u32[..= 11]
+    var e : base.u32
+    var eob : base.u32[..= 1024]
+    var bit : base.u32
+    var ptt : base.u32[..= 15]
+    var cls : base.u32[..= 2]
+    var use_fsc : base.bool
+    var k : base.u32
+    var end : base.u32
+    var max_x4 : base.u32
+    var packed : base.u8
+    var fastclr : base.bool
+    var pe : base.u32
+    var psoff : base.u32[..= 3472]
+    var fastnzc : base.bool
+
+    var i : base.u32
+    var j : base.u32
+    var status : base.status
+
+    if (not this.coeff.block_ready) or this.coeff.syntax_bad {
+        return "#bad AV2 call sequence"
+    }
+
+    // Lazily clear what the previous call wrote into Quant / QuantSign.
+    // E4: when the previous block's class is TX_CLASS_2D (the common case),
+    // the loop below runs with prev_eob and SCAN_2D_OFFSET[ prev_tx_sz ]
+    // read once into locals, and with scan_pos( )'s TX_CLASS_2D expression
+    // written inline. Proof: for tx_class == TX_CLASS_2D, scan_pos returns
+    // (scan_2d[ SCAN_2D_OFFSET[ tx_sz ] + c ] as base.u32) & 1023 (e55),
+    // which is the expression used here. The loop body writes only quant
+    // and quant_sign; prev_eob, prev_tx_sz, prev_tx_class and scan_2d are
+    // other fields, so they hold the same values on every iteration and
+    // the hoisted reads are exact. Same trip count, same positions, same
+    // stores in the same order. Every other class runs the old loop,
+    // unchanged. Kill switch: replace "fastclr = true" by
+    // "fastclr = false".
+    fastclr = true
+    // Q2: when prev_nzl is set, only Quant[ nz_scan[ k ] ] for k < prev_nnz
+    // is cleared (no scan lookup, no QuantSign store). Invariant I: after
+    // every lazy clear, Quant and QuantSign are all zero. Proof (induction;
+    // the first clear follows set_frame!'s full clear with prev_eob = 0 and
+    // prev_nzl = false): let N be the latest earlier call that got past its
+    // lazy clear (both arrays all zero then, by I). prev_nzl is reset right
+    // after every lazy clear and at the syntax_bad exit, and set only at the
+    // end of tc_coeffs_main!'s E7 fast pass 2 with Q1 on. So if it is set
+    // here, N returned ok through that path, and N wrote Quant only in that
+    // pass, once at each pos = nz_scan[ kz ], kz < nnz == prev_nnz (Q1), and
+    // wrote no QuantSign (only tc_coeffs_fsc! and set_frame! write it).
+    // nz_scan is written only by pass 1 of tc_coeffs_main!, which runs after
+    // this clear. No replay writes Quant in this decoder.
+    // set_frame! clears only when quant_ready is
+    // false, which implies a syntax_bad exit after N's reset, so prev_nzl
+    // would be false. Hence every nonzero Quant entry is a listed pos and
+    // QuantSign is all zero, so this loop leaves both arrays all zero, the
+    // state that the loops below reach too (I). Nothing reads either array
+    // during the clear, and the other cases run the loops below unchanged.
+    // Kill switch: replace "fastnzc = true" by "fastnzc = false".
+    fastnzc = true
+    if fastnzc and this.coeff.prev_nzl {
+        pe = this.coeff.prev_nnz
+        c = 0
+        while c < 1024 {
+            if c >= pe {
+                break
+            }
+            pos = (this.coeff.nz_scan[c & 1023] as base.u32) & 1023
+            this.coeff.quant[pos] = 0
+            c += 1
+        }
+    } else if fastclr and (this.coeff.prev_tx_class == TX_CLASS_2D) {
+        pe = this.coeff.prev_eob
+        psoff = SCAN_2D_OFFSET[this.coeff.prev_tx_sz]
+        c = 0
+        while c < 1024 {
+            if c >= pe {
+                break
+            }
+            pos = (this.coeff.scan_2d[psoff + c] as base.u32) & 1023
+            this.coeff.quant[pos] = 0
+            this.coeff.quant_sign[pos] = 0
+            c += 1
+        }
+    } else {
+        c = 0
+        while c < 1024 {
+            if c >= this.coeff.prev_eob {
+                break
+            }
+            pos = this.coeff.scan_pos(tx_sz: this.coeff.prev_tx_sz, tx_class: this.coeff.prev_tx_class, c: c)
+            this.coeff.quant[pos] = 0
+            this.coeff.quant_sign[pos] = 0
+            c += 1
+        }
+    }
+    this.coeff.prev_eob = 0
+    this.coeff.prev_nzl = false
+    // BD2: Quant is all zero here (the lazy clear above undoes every store
+    // of the previous call), so the empty box is exact; the passes grow it.
+    this.coeff.nz_rows = 0
+    this.coeff.nz_cols = 0
+
+    adj = ADJUSTED_TX_SIZE[args.tx_sz]
+    bwl = TX_WIDTH_LOG2[adj].min(no_more_than: 5)
+    bhl = TX_HEIGHT_LOG2[adj].min(no_more_than: 5)
+    aw = TX_WIDTH[args.tx_sz].min(no_more_than: 32)
+    ah = TX_HEIGHT[args.tx_sz].min(no_more_than: 32)
+    seg_eob = aw * ah
+    ls = aw + 4
+    this.coeff.cb_plane = args.plane
+    this.coeff.cb_tx_sz = args.tx_sz
+    // txSzCtx = ( Tx_Size_Sqr[ txSz ] + Tx_Size_Sqr_Up[ txSz ] + 1 ) >> 1.
+    this.coeff.cb_tx_sz_ctx = (TX_SIZE_SQR[args.tx_sz] + TX_SIZE_SQR_UP[args.tx_sz] + 1) >> 1
+    this.coeff.cb_bwl = bwl
+    this.coeff.cb_bhl = bhl
+    this.coeff.cb_amask = (aw ~mod- 1) & 31
+    this.coeff.cb_hmask = (ah ~mod- 1) & 31
+    this.coeff.cb_ls = ls
+    this.coeff.cb_soff = SCAN_2D_OFFSET[args.tx_sz]
+    this.coeff.cb_seg_eob = seg_eob
+    this.coeff.cb_x4 = args.start_x >> 2
+    this.coeff.cb_y4 = args.start_y >> 2
+    this.coeff.cb_w4 = TX_WIDTH[args.tx_sz] >> 2
+    this.coeff.cb_h4 = TX_HEIGHT[args.tx_sz] >> 2
+    this.coeff.cb_cul_level = 0
+    this.coeff.cb_dc_category = 0
+    this.coeff.cur_plane = args.plane
+    this.coeff.cur_tx_sz = args.tx_sz
+    this.coeff.use_fsc = false
+    this.coeff.plane_tx_type_cur = DCT_DCT
+    if args.plane == 0 {
+        this.coeff.sec_tx_type = 0
+        this.coeff.most_probable_stx_set = 0
+        this.coeff.tx_type = DCT_DCT
+    }
+    eob = 0
+
+    // all_zero.
+    ctx = this.coeff.txb_skip_ctx()
+    if args.plane == 2 {
+        sym = this.sym.read_symbol!(src: args.src,
+                cdf: this.cdf.tile[CDF_V_TXB_SKIP + ctx][..] as ptr array[9] base.u16, n: 2)
+    } else {
+        ii = 0
+        if this.coeff.is_inter or this.coeff.fsc_mode {
+            ii = 1
+        }
+        // TileTxbSkipCdf[ is_inter || fsc_mode ][ txSzCtx ][ ctx ].
+        sym = this.sym.read_symbol!(src: args.src,
+                cdf: this.cdf.tile[CDF_TXB_SKIP + (((ii * 5) + this.coeff.cb_tx_sz_ctx) * 10) + ctx][..] as ptr array[9] base.u16,
+                n: 2)
+    }
+
+    if sym <> 0 {
+        // §5.20.7.24 and §5.20.8. The CCTX transform is derived
+        // from the last nonzero plane. The inverse rotation can make
+        // V nonzero even when no V coefficients were transmitted.
+        if (args.plane == 2) and (this.coeff.cctx_type <> CCTX_NONE) {
+            this.coeff.plane_tx_type_cur = this.coeff.plane_tx_type[1]
+        }
+        if args.plane == 1 {
+            this.coeff.eob_u = 0
+            this.coeff.cctx_type = 0
+        }
+        if args.plane == 0 {
+            i = 0
+            while i < 16 {
+                if i >= this.coeff.cb_w4 {
+                    break
+                }
+                j = 0
+                while j < 16 {
+                    if j >= this.coeff.cb_h4 {
+                        break
+                    }
+                    this.coeff.tx_types[this.coeff.blk_index(row: this.coeff.cb_y4 ~mod+ j,
+                            col: this.coeff.cb_x4 ~mod+ i)] = DCT_DCT as base.u8
+                    j += 1
+                }
+                i ~sat+= 1
+            }
+        }
+    } else {
+        // eob_pt_*: TileEobPt<S>Cdf[ eobCtx ].
+        ems = (bwl + bhl) ~mod- 4
+        eob_ctx = 2
+        if args.plane == 0 {
+            eob_ctx = 0
+            if this.coeff.is_inter {
+                eob_ctx = 1
+            }
+        }
+        if ems == 0 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_16 + eob_ctx][..] as ptr array[9] base.u16, n: 5)
+            eob_pt = sym + 1
+        } else if ems == 1 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_32 + eob_ctx][..] as ptr array[9] base.u16, n: 6)
+            eob_pt = sym + 1
+        } else if ems == 2 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_64 + eob_ctx][..] as ptr array[9] base.u16, n: 7)
+            eob_pt = sym + 1
+        } else if ems == 3 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_128 + eob_ctx][..] as ptr array[9] base.u16, n: 8)
+            eob_pt = sym + 1
+        } else if ems == 4 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_256 + eob_ctx][..] as ptr array[9] base.u16, n: 8)
+            if sym == 7 {
+                extra = this.sym.read_literal!(src: args.src, n: 1)
+                eob_pt = 8 + (extra & 1)
+            } else {
+                eob_pt = sym + 1
+            }
+        } else if ems == 5 {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_512 + eob_ctx][..] as ptr array[9] base.u16, n: 8)
+            if sym == 7 {
+                extra = this.sym.read_literal!(src: args.src, n: 2)
+                eob_pt = 8 + (extra & 3)
+            } else {
+                eob_pt = sym + 1
+            }
+        } else {
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_PT_1024 + eob_ctx][..] as ptr array[9] base.u16, n: 8)
+            if sym == 7 {
+                extra = this.sym.read_literal!(src: args.src, n: 2)
+                eob_pt = 8 + (extra & 3)
+            } else {
+                eob_pt = sym + 1
+            }
+        }
+        if eob_pt < 2 {
+            e = eob_pt
+        } else {
+            e = ((1 as base.u32) << ((eob_pt ~mod- 2) & 15)) + 1
+        }
+        if eob_pt >= 3 {
+            // eob_extra: TileEobExtraCdf.
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_EOB_EXTRA][..] as ptr array[9] base.u16, n: 2)
+            if sym <> 0 {
+                e ~mod+= (1 as base.u32) << ((eob_pt ~mod- 3) & 15)
+            }
+            // eob_extra_bit for i = eobPt - 4 down to 0.
+            nbits = eob_pt - 3
+            while nbits > 0 {
+                nbits -= 1
+                bit = this.sym.read_bit!(src: args.src)
+                if bit <> 0 {
+                    e ~mod+= (1 as base.u32) << nbits
+                }
+            }
+        }
+        if (e < 1) or (e > seg_eob) {
+            return "#bad AV2 bitstream"
+        }
+        eob = e.min(no_more_than: 1024)
+
+        if args.plane == 0 {
+            status = this.transform_type!(src: args.src, x4: this.coeff.cb_x4, y4: this.coeff.cb_y4,
+                    tx_sz: args.tx_sz, eob: eob)
+            if not status.is_ok() {
+                return status
+            }
+        } else if args.plane == 1 {
+            this.coeff.cctx_type = 0
+            if (this.coeff.is_inter or (eob <> 1)) and this.coeff.is_cctx_allowed() {
+                // cctx_type: TileCctxTypeCdf.
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_CCTX_TYPE][..] as ptr array[9] base.u16, n: 7)
+                this.coeff.cctx_type = sym.min(no_more_than: 6)
+            }
+        }
+        ptt = this.coeff.compute_tx_type(plane: args.plane, tx_sz: args.tx_sz,
+                block_x: this.coeff.cb_x4, block_y: this.coeff.cb_y4)
+        this.coeff.plane_tx_type_cur = ptt
+        cls = this.coeff.get_tx_class(tx_type: ptt)
+        this.coeff.cb_class = cls
+        use_fsc = this.coeff.enable_fsc and (ptt == IDTX) and (args.plane == 0) and
+                (this.coeff.fsc_mode or this.coeff.is_inter)
+        this.coeff.use_fsc = use_fsc
+        if args.plane == 1 {
+            this.coeff.eob_u = eob
+        }
+        this.coeff.cb_parity_hiding = this.coeff.allow_parity_hiding and (not this.coeff.lossless) and
+                (args.plane == 0) and (ptt <> IDTX)
+        this.coeff.cb_use_tcq = this.coeff.allow_tcq and (args.plane == 0) and (not this.coeff.lossless) and
+                (cls == TX_CLASS_2D) and (not use_fsc)
+        // Neighbour offsets into level[] (row stride ls).
+        k = 0
+        while k < 5 {
+            this.coeff.sig_off[k] = (SIG_REF_DIFF_OFFSET[cls][k][0] * ls) + SIG_REF_DIFF_OFFSET[cls][k][1]
+            k += 1
+        }
+        k = 0
+        while k < 3 {
+            this.coeff.mag_off[k] = (MAG_REF_OFFSET_WITH_TX_CLASS[cls][k][0] * ls) + MAG_REF_OFFSET_WITH_TX_CLASS[cls][k][1]
+            k += 1
+        }
+        if use_fsc {
+            status = this.tc_coeffs_fsc!(src: args.src, eob: eob)
+            eob = seg_eob
+        } else {
+            status = this.tc_coeffs_main!(src: args.src, eob: eob)
+        }
+        if not status.is_ok() {
+            return status
+        }
+        if this.coeff.syntax_bad {
+            this.coeff.quant_ready = false
+            this.coeff.prev_nzl = false
+            return "#bad AV2 bitstream"
+        }
+        this.coeff.prev_tx_sz = args.tx_sz
+        this.coeff.prev_tx_class = cls
+        this.coeff.prev_eob = eob
+    }
+    this.coeff.plane_tx_type[args.plane] = this.coeff.plane_tx_type_cur
+    this.coeff.eob = eob
+
+    // AboveLevelContext / AboveDcContext and LeftLevelContext /
+    // LeftDcContext (packed level | dc << 3).
+    packed = ((this.coeff.cb_cul_level | (this.coeff.cb_dc_category << 3)) & 0xFF) as base.u8
+    max_x4 = this.coeff.mi_cols
+    if args.plane > 0 {
+        max_x4 = max_x4 >> this.coeff.subsampling_x
+    }
+    k = this.coeff.cb_x4
+    end = this.coeff.cb_x4 ~sat+ this.coeff.cb_w4
+    end = end.min(no_more_than: max_x4)
+    while k < 16384 {
+        if k >= end {
+            break
+        }
+        this.coeff.above_ctx[args.plane][k] = packed
+        k += 1
+    }
+    k = 0
+    while k < 16 {
+        if k >= this.coeff.cb_h4 {
+            break
+        }
+        this.coeff.left_ctx[args.plane][(this.coeff.cb_y4 ~mod+ k) & 63] = packed
+        k += 1
+    }
+
+    return ok
+}
+
+// Forward skip coding (useFsc) part of coeffs( ): coeff_base_bob,
+// coeff_base_idtx, coeff_br_idtx, idtx_sign and read_quant.
+pri func decoder.tc_coeffs_fsc!(src: roslice base.u8, eob: base.u32[..= 1024]) base.status {
+    var seg_eob : base.u32[..= 1024]
+    var bob : base.u32[..= 1024]
+    var fctx : base.u32[..= 2]
+    var bwl : base.u32[..= 5]
+    var amask : base.u32[..= 31]
+    var aw : base.u32[..= 32]
+    var ls : base.u32[..= 36]
+    var c : base.u32
+    var pos : base.u32[..= 1023]
+    var row : base.u32[..= 31]
+    var col : base.u32[..= 31]
+    var li : base.u32[..= 1147]
+    var lv_left : base.u32
+    var lv_up : base.u32
+    var mag : base.u32[..= 6]
+    var ctx : base.u32[..= 8]
+    var sym : base.u32[..= 7]
+    var level : base.u32
+    var sign : base.u32[..= 1]
+    var n_pos : base.u32
+    var n_neg : base.u32
+    var qs : base.u8
+    var q : base.u32
+    var x : base.u32
+    var hr : base.u32
+    var cul : base.u32
+    var t : base.u32
+
+    seg_eob = this.coeff.cb_seg_eob
+    if (args.eob < 1) or (args.eob > seg_eob) {
+        return "#bad AV2 call sequence"
+    }
+    // BD2: this path stores Quant at every c < segEob: use the full box.
+    this.coeff.nz_rows = 32
+    this.coeff.nz_cols = 32
+    bob = (seg_eob ~mod- args.eob) & 1023
+    // Min( TX_16X16, txSzCtx ).
+    fctx = this.coeff.cb_tx_sz_ctx.min(no_more_than: 2)
+    bwl = this.coeff.cb_bwl
+    amask = this.coeff.cb_amask
+    aw = amask + 1
+    ls = this.coeff.cb_ls
+
+    // Levels for c = bob .. segEob - 1.
+    c = bob
+    while c < 1024 {
+        if c >= seg_eob {
+            break
+        }
+        pos = this.coeff.cb_scan(c: c)
+        row = (pos >> bwl) & 31
+        col = pos & amask
+        li = (row * ls) + col
+        lv_left = 0
+        if col > 0 {
+            lv_left = this.coeff.level[(li ~mod- 1) & 2047] as base.u32
+        }
+        lv_up = 0
+        if row > 0 {
+            lv_up = this.coeff.level[(li ~mod- ls) & 2047] as base.u32
+        }
+        if c == bob {
+            // coeff_base_bob: TileCoeffBaseBobCdf[ Min(TX_16X16, txSzCtx) ][ ctx ].
+            ctx = 2
+            if bob <= (seg_eob >> 3) {
+                ctx = 0
+            } else if bob <= (seg_eob >> 2) {
+                ctx = 1
+            }
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_COEFF_BASE_BOB + (fctx * 3) + ctx][..] as ptr array[9] base.u16, n: 3)
+            level = sym + 1
+        } else {
+            // coeff_base_idtx: TileCoeffBaseIdtxCdf[ Min(TX_16X16, txSzCtx) ][ mag ].
+            mag = lv_left.min(no_more_than: 3) + lv_up.min(no_more_than: 3)
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_COEFF_BASE_IDTX + (fctx * 7) + mag][..] as ptr array[9] base.u16, n: 4)
+            level = sym
+        }
+        if level > NUM_BASE_LEVELS {
+            // coeff_br_idtx: TileCoeffBrIdtxCdf[ Min(TX_16X16, txSzCtx) ][ mag ].
+            t = lv_left.min(no_more_than: MAX_BASE_BR_RANGE - 1) + lv_up.min(no_more_than: MAX_BASE_BR_RANGE - 1)
+            mag = t.min(no_more_than: 6)
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_COEFF_BR_IDTX + (fctx * 7) + mag][..] as ptr array[9] base.u16, n: 4)
+            level ~mod+= sym
+        }
+        this.coeff.level[li] = (level & 0xFF) as base.u8
+        c += 1
+    }
+
+    // Signs and remainders for c = 0 .. segEob - 1 (eob = segEob).
+    hr = 0
+    cul = 0
+    c = 0
+    while c < 1024 {
+        if c >= seg_eob {
+            break
+        }
+        pos = this.coeff.cb_scan(c: c)
+        row = (pos >> bwl) & 31
+        col = pos & amask
+        li = (row * ls) + col
+        level = this.coeff.level[li] as base.u32
+        // Restore the all-zero Level invariant as we go.
+        this.coeff.level[li] = 0
+        sign = 0
+        if level <> 0 {
+            // idtx_sign context: signc from QuantSign neighbours.
+            n_pos = 0
+            n_neg = 0
+            if col > 0 {
+                qs = this.coeff.quant_sign[(pos ~mod- 1) & 1023]
+                if qs == 1 {
+                    n_pos ~mod+= 1
+                } else if qs == 2 {
+                    n_neg ~mod+= 1
+                }
+            }
+            if row > 0 {
+                qs = this.coeff.quant_sign[(pos ~mod- aw) & 1023]
+                if qs == 1 {
+                    n_pos ~mod+= 1
+                } else if qs == 2 {
+                    n_neg ~mod+= 1
+                }
+                if col > 0 {
+                    qs = this.coeff.quant_sign[((pos ~mod- aw) ~mod- 1) & 1023]
+                    if qs == 1 {
+                        n_pos ~mod+= 1
+                    } else if qs == 2 {
+                        n_neg ~mod+= 1
+                    }
+                }
+            }
+            if n_pos >= (n_neg ~mod+ 3) {
+                ctx = 5
+            } else if n_neg >= (n_pos ~mod+ 3) {
+                ctx = 6
+            } else if n_pos > n_neg {
+                ctx = 1
+            } else if n_neg > n_pos {
+                ctx = 2
+            } else {
+                ctx = 0
+            }
+            if (level > COEFF_BASE_RANGE) and (ctx <> 0) and (ctx <= 6) {
+                ctx = ctx + 2
+            }
+            sym = this.sym.read_symbol!(src: args.src,
+                    cdf: this.cdf.tile[CDF_IDTX_SIGN + (fctx * 9) + ctx][..] as ptr array[9] base.u16, n: 2)
+            sign = sym & 1
+        }
+        // read_quant( level, pos, 0, NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1,
+        //     hrLevelAvg, 0 ).
+        q = level
+        if q >= (NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1) {
+            x = this.tc_read_golomb!(src: args.src, pred_level: hr)
+            hr = (x ~mod+ hr) >> 1
+            q ~mod+= x
+        }
+        if (pos == 0) and (q > 0) {
+            if sign <> 0 {
+                this.coeff.cb_dc_category = 1
+            } else {
+                this.coeff.cb_dc_category = 2
+            }
+        }
+        t = cul ~sat+ q
+        cul = t.min(no_more_than: 4)
+        if q >= 0x10_0000 {
+            this.coeff.syntax_bad = true
+            q = 0
+        }
+        if sign <> 0 {
+            this.coeff.quant[pos] = (0 - ((q & 0xF_FFFF) as base.i64)) as base.i32
+        } else {
+            this.coeff.quant[pos] = (q & 0xF_FFFF) as base.i32
+        }
+        if level <> 0 {
+            this.coeff.quant_sign[pos] = (1 + sign) as base.u8
+        }
+        c += 1
+    }
+    this.coeff.cb_cul_level = cul.min(no_more_than: 4)
+    return ok
+}
+
+// The regular (not forward skip) part of coeffs( ): the two passes over
+// c = eob - 1 down to 0.
+pri func decoder.tc_coeffs_main!(src: roslice base.u8, eob: base.u32[..= 1024]) base.status {
+    var plane : base.u32[..= 2]
+    var cls : base.u32[..= 2]
+    var tx_ctx : base.u32[..= 4]
+    var bwl : base.u32[..= 5]
+    var amask : base.u32[..= 31]
+    var ls : base.u32[..= 36]
+    var seg_eob : base.u32[..= 1024]
+    var so0 : base.u32[..= 148]
+    var so1 : base.u32[..= 148]
+    var so2 : base.u32[..= 148]
+    var so3 : base.u32[..= 148]
+    var so4 : base.u32[..= 148]
+    var mo0 : base.u32[..= 148]
+    var mo1 : base.u32[..= 148]
+    var mo2 : base.u32[..= 148]
+    var num_sig : base.u32[..= 5]
+    var num_mag : base.u32[..= 3]
+    var lf2d : base.u32[..= 4]
+    var lf1d : base.u32[..= 2]
+    var use_tcq : base.bool
+    var parity_hiding : base.bool
+    var c : base.u32[..= 1023]
+    var last : base.u32[..= 1023]
+    var pos : base.u32[..= 1023]
+    var row : base.u32[..= 31]
+    var col : base.u32[..= 31]
+    var li : base.u32[..= 1147]
+    var is_lf : base.bool
+    var hidden_c0 : base.bool
+    var is_hidden : base.bool
+    var num_nz : base.u32
+    var sum_abs1 : base.u32[..= 1]
+    var tcq : base.u32[..= 7]
+    var q_bit : base.u32[..= 1]
+    var lim_a : base.u32[..= 5]
+    var lim_b : base.u32[..= 5]
+    var mag : base.u32[..= 25]
+    var ctx : base.u32[..= 13]
+    var ctx_eob : base.u32[..= 3]
+    var ctx2 : base.u32[..= 4]
+    var sub_ctx : base.u32[..= 32]
+    var sym : base.u32[..= 7]
+    var level : base.u32[..= 15]
+    var base_levels : base.u32[..= 4]
+    var v : base.u32
+    var bmag : base.u32[..= 15]
+    var bctx : base.u32[..= 13]
+    var sign : base.u32[..= 1]
+    var max_level : base.u32[..= 8]
+    var tcq_bit : base.u32[..= 1]
+    var lvl_shift : base.u32[..= 1]
+    var q : base.u32
+    var x : base.u32
+    var hr : base.u32
+    var cul : base.u32
+    var t : base.u32
+    var q0 : base.u32[..= 1]
+    var dctx : base.u32[..= 2]
+    var hid : base.u32[..= 1]
+    var nzr : base.u32[..= 32]
+    var nzc : base.u32[..= 32]
+    var nnz : base.u32
+    var kz : base.u32
+    var fastz : base.bool
+    var cn : base.u32[..= 1023]
+    var npos : base.u32[..= 1023]
+    var nrow : base.u32[..= 31]
+    var ncol : base.u32[..= 31]
+    var nli : base.u32[..= 1147]
+    var pre_pos : base.bool
+    var nzpos : base.bool
+
+    if args.eob < 1 {
+        return "#bad AV2 call sequence"
+    }
+    plane = this.coeff.cb_plane
+    cls = this.coeff.cb_class
+    tx_ctx = this.coeff.cb_tx_sz_ctx
+    bwl = this.coeff.cb_bwl
+    amask = this.coeff.cb_amask
+    ls = this.coeff.cb_ls
+    seg_eob = this.coeff.cb_seg_eob
+    so0 = this.coeff.sig_off[0]
+    so1 = this.coeff.sig_off[1]
+    so2 = this.coeff.sig_off[2]
+    so3 = this.coeff.sig_off[3]
+    so4 = this.coeff.sig_off[4]
+    mo0 = this.coeff.mag_off[0]
+    mo1 = this.coeff.mag_off[1]
+    mo2 = this.coeff.mag_off[2]
+    use_tcq = this.coeff.cb_use_tcq
+    parity_hiding = this.coeff.cb_parity_hiding
+    // SIG_REF_DIFF_OFFSET_NUM neighbours for luma; chroma uses 3 (2D) or 2.
+    num_sig = 5
+    num_mag = 3
+    lf2d = 4
+    lf1d = 2
+    if plane > 0 {
+        lf2d = 1
+        lf1d = 1
+        num_sig = 2
+        num_mag = 2
+        if cls == TX_CLASS_2D {
+            num_sig = 3
+            num_mag = 3
+        }
+    }
+    tcq_bit = 0
+    if use_tcq {
+        tcq_bit = 1
+    }
+    last = args.eob - 1
+    // Q1: pass 1 records pos (the raster position of c) in nz_scan instead
+    // of c, and the E7 fast pass 2 takes pos from there instead of
+    // recomputing cb_scan( c ). Proof: at the store, pos == cb_scan( c ) for
+    // the iteration's c (E10; pos is not assigned later in the iteration),
+    // and no input of cb_scan (cb_class, cb_soff, cb_hmask, cb_bwl, cb_bhl,
+    // scan_2d) is written by either pass, so the fast pass 2 gets the same
+    // pos, hence the same row, col and li. It no longer assigns c: there c
+    // is read only in "is_hidden and (c == 0) ..." and "(c == 0) and
+    // is_hidden", which are false (the fast path requires not is_hidden,
+    // and pass 2 never assigns is_hidden; these reads have no side
+    // effects), and c is dead after that loop. Besides that loop, only Q2
+    // (the next coeffs! lazy clear, guarded by prev_nzl = nzpos) reads
+    // nz_scan; the general pass 2 does not. Kill switch: replace
+    // "nzpos = true" by "nzpos = false" (that also disables Q2).
+    nzpos = true
+
+    // ---- Pass 1: base levels, c = eob - 1 down to 0. ----
+    // E10: pos, row, col and li of scan index c are computed one iteration
+    // early (for c - 1, before this iteration's symbol reads), into npos,
+    // nrow, ncol and nli, and copied at the top of the next iteration.
+    // Proof: they are pure functions of c, of the locals bwl, amask and ls
+    // (not assigned in this loop) and of cb_scan's inputs (the fields
+    // cb_class, cb_soff, cb_hmask, cb_bwl, cb_bhl and the array scan_2d of
+    // this.coeff), none of which this loop writes (it writes only
+    // this.coeff.level, this.coeff.nz_scan, the symbol decoder, CDF rows
+    // and locals). For c == last the values are computed just before the
+    // loop; for c < last they were computed in the iteration for c + 1
+    // with cn == ((c + 1) ~mod- 1) & 1023 == c (c + 1 <= 1023). So every
+    // iteration sees the same pos, row, col and li as before. The extra
+    // evaluation in the c == 0 iteration (cn == 1023) is an in-bounds pure
+    // call whose results are never read (the loop breaks at c == 0, and
+    // pass 2 recomputes pos, row, col and li). Same symbols, same order,
+    // same stores, same error returns. Why: the next position's scan load
+    // and index arithmetic then precede the symbol search in program
+    // order, so they are not refetched and re-executed after a
+    // mispredicted search branch. Kill switch: replace "pre_pos = true" by
+    // "pre_pos = false" (each iteration then computes them from c first,
+    // as before).
+    pre_pos = true
+    c = last
+    npos = this.coeff.cb_scan(c: c)
+    nrow = (npos >> bwl) & 31
+    ncol = npos & amask
+    nli = (nrow * ls) + ncol
+    while true {
+        if not pre_pos {
+            npos = this.coeff.cb_scan(c: c)
+            nrow = (npos >> bwl) & 31
+            ncol = npos & amask
+            nli = (nrow * ls) + ncol
+        }
+        pos = npos
+        row = nrow
+        col = ncol
+        li = nli
+        if pre_pos {
+            cn = (c ~mod- 1) & 1023
+            npos = this.coeff.cb_scan(c: cn)
+            nrow = (npos >> bwl) & 31
+            ncol = npos & amask
+            nli = (nrow * ls) + ncol
+        }
+        // get_lf_limits( row, col, txClass, plane ).
+        if cls == TX_CLASS_2D {
+            is_lf = (row + col) < lf2d
+        } else if cls == TX_CLASS_HORIZ {
+            is_lf = col < lf1d
+        } else {
+            is_lf = row < lf1d
+        }
+        if c == last {
+            // coeff_base_eob.
+            if c == 0 {
+                ctx_eob = 0
+            } else if c <= (seg_eob >> 3) {
+                ctx_eob = 1
+            } else if c <= (seg_eob >> 2) {
+                ctx_eob = 2
+            } else {
+                ctx_eob = 3
+            }
+            if plane > 0 {
+                if is_lf {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_COEFF_BASE_LF_EOB_UV + ctx_eob][..] as ptr array[9] base.u16, n: 5)
+                } else {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_COEFF_BASE_EOB_UV + ctx_eob][..] as ptr array[9] base.u16, n: 3)
+                }
+            } else if is_lf {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BASE_LF_EOB + (tx_ctx * 4) + ctx_eob][..] as ptr array[9] base.u16, n: 5)
+            } else {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BASE_EOB + (tx_ctx * 4) + ctx_eob][..] as ptr array[9] base.u16, n: 3)
+            }
+            level = sym + 1
+        } else {
+            // coeff_base: mag over the Sig_Ref_Diff_Offset neighbours.
+            hidden_c0 = is_hidden and (c == 0)
+            lim_a = 3
+            lim_b = 3
+            if is_lf and (not hidden_c0) {
+                lim_a = 5
+                if cls == TX_CLASS_2D {
+                    lim_b = 5
+                }
+            }
+            v = this.coeff.level[li + so0] as base.u32
+            mag = v.min(no_more_than: lim_a)
+            v = this.coeff.level[li + so1] as base.u32
+            mag += v.min(no_more_than: lim_a)
+            if num_sig > 2 {
+                v = this.coeff.level[li + so2] as base.u32
+                mag += v.min(no_more_than: lim_b)
+                if num_sig > 3 {
+                    v = this.coeff.level[li + so3] as base.u32
+                    mag += v.min(no_more_than: lim_b)
+                    v = this.coeff.level[li + so4] as base.u32
+                    mag += v.min(no_more_than: lim_b)
+                }
+            }
+            ctx = (mag + 1) >> 1
+            if hidden_c0 {
+                // TileCoeffBasePhCdf[ Min( ctx, 4 ) ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BASE_PH + ctx.min(no_more_than: 4)][..] as ptr array[9] base.u16, n: 4)
+            } else if plane > 0 {
+                // uvCtx.
+                ctx2 = ctx.min(no_more_than: 3)
+                if cls <> TX_CLASS_2D {
+                    sub_ctx = ctx2 + LF_SIG_COEF_CONTEXTS_2D_UV
+                } else if plane == 1 {
+                    sub_ctx = ctx2
+                } else {
+                    sub_ctx = ctx2 + 4
+                }
+                if is_lf {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_COEFF_BASE_LF_UV + sub_ctx.min(no_more_than: 11)][..] as ptr array[9] base.u16, n: 6)
+                } else {
+                    sym = this.sym.read_symbol!(src: args.src,
+                            cdf: this.cdf.tile[CDF_COEFF_BASE_UV + sub_ctx.min(no_more_than: 11)][..] as ptr array[9] base.u16, n: 4)
+                }
+            } else if is_lf {
+                // lfCtx; TileCoeffBaseLfCdf[ txSzCtx ][ lfCtx ][ (tcqState >> 1) & 1 ].
+                if cls == TX_CLASS_2D {
+                    if c == 0 {
+                        sub_ctx = ctx.min(no_more_than: 8)
+                    } else if (row + col) < 2 {
+                        sub_ctx = ctx.min(no_more_than: 6) + 9
+                    } else {
+                        sub_ctx = ctx.min(no_more_than: 4) + 16
+                    }
+                } else if ((cls == TX_CLASS_HORIZ) and (col == 0)) or ((cls == TX_CLASS_VERT) and (row == 0)) {
+                    sub_ctx = LF_SIG_COEF_CONTEXTS_2D + ctx.min(no_more_than: 6)
+                } else {
+                    sub_ctx = LF_SIG_COEF_CONTEXTS_2D + 7 + ctx.min(no_more_than: 4)
+                }
+                q_bit = (tcq >> 1) & 1
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BASE_LF + (((tx_ctx * 33) + sub_ctx) * 2) + q_bit][..] as ptr array[9] base.u16,
+                        n: 6)
+            } else {
+                // hfCtx; TileCoeffBaseCdf[ txSzCtx ][ hfCtx ][ (tcqState >> 1) & 1 ].
+                ctx2 = ctx.min(no_more_than: 4)
+                if cls == TX_CLASS_2D {
+                    if (row + col) < 6 {
+                        sub_ctx = ctx2
+                    } else if (row + col) < 8 {
+                        sub_ctx = ctx2 + 5
+                    } else {
+                        sub_ctx = ctx2 + 10
+                    }
+                } else {
+                    sub_ctx = ctx2 + 15
+                }
+                q_bit = (tcq >> 1) & 1
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BASE + (((tx_ctx * 20) + sub_ctx.min(no_more_than: 19)) * 2) + q_bit][..] as ptr array[9] base.u16,
+                        n: 4)
+            }
+            level = sym
+        }
+        base_levels = NUM_BASE_LEVELS
+        if is_lf {
+            base_levels = LF_NUM_BASE_LEVELS
+        }
+        if (level > base_levels) and (not (is_lf and (plane > 0))) {
+            // coeff_br: mag over the Mag_Ref_Offset_With_Tx_Class neighbours.
+            v = this.coeff.level[li + mo0] as base.u32
+            bmag = v.min(no_more_than: MAX_BASE_BR_RANGE - 1)
+            v = this.coeff.level[li + mo1] as base.u32
+            bmag += v.min(no_more_than: MAX_BASE_BR_RANGE - 1)
+            if num_mag > 2 {
+                v = this.coeff.level[li + mo2] as base.u32
+                bmag += v.min(no_more_than: MAX_BASE_BR_RANGE - 1)
+            }
+            bctx = (bmag + 1) >> 1
+            bctx = bctx.min(no_more_than: 6)
+            if plane > 0 {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BR_UV + bctx.min(no_more_than: 3)][..] as ptr array[9] base.u16, n: 4)
+            } else if pos == 0 {
+                if cls <> TX_CLASS_2D {
+                    bctx = bctx + 7
+                }
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BR_LF + bctx][..] as ptr array[9] base.u16, n: 4)
+            } else if is_lf {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BR_LF + bctx + 7][..] as ptr array[9] base.u16, n: 4)
+            } else {
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_COEFF_BR + bctx][..] as ptr array[9] base.u16, n: 4)
+            }
+            if level > 8 {
+                return "#bad AV2 bitstream"
+            }
+            level += sym
+        }
+        if use_tcq {
+            tcq = TCQ_NEXT_STATE[tcq][level & 1]
+        }
+        if parity_hiding and (c > 0) {
+            sum_abs1 = (sum_abs1 ^ (level.min(no_more_than: NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1) & 1)) & 1
+            if level <> 0 {
+                num_nz ~mod+= 1
+                is_hidden = num_nz >= PHTHRESH
+            }
+        }
+        this.coeff.level[li] = (level & 0xFF) as base.u8
+        // E7: append c to nz_scan when level <> 0 (always store, advance
+        // nnz by 1 only for a nonzero level: level <= 15, so
+        // (level + 15) >> 4 is 1 for level >= 1 and 0 for level == 0).
+        // Q1: with nzpos on, pos is recorded instead of c.
+        if nzpos {
+            this.coeff.nz_scan[nnz & 1023] = (pos & 1023) as base.u16
+        } else {
+            this.coeff.nz_scan[nnz & 1023] = (c & 1023) as base.u16
+        }
+        nnz ~mod+= (level + 15) >> 4
+        if c == 0 {
+            break
+        }
+        c -= 1
+    }
+
+    // ---- Pass 2: signs and remainders, c = eob - 1 down to 0. ----
+    hid = 0
+    if is_hidden {
+        hid = 1
+    }
+    tcq = 0
+    hr = 0
+    cul = 0
+    // Sparse scans have the same order as the general scan with zeros
+    // filtered out. Hidden parity and TCQ still require all positions.
+    fastz = nzpos and (not use_tcq) and (not is_hidden)
+    c = last
+    while true {
+        if fastz {
+            if kz >= nnz {
+                break
+            }
+            pos = (this.coeff.nz_scan[kz & 1023] as base.u32) & 1023
+            kz ~mod+= 1
+        } else {
+            pos = this.coeff.cb_scan(c: c)
+        }
+        row = (pos >> bwl) & 31
+        col = pos & amask
+        li = (row * ls) + col
+        level = (this.coeff.level[li] as base.u32) & 15
+        // Restore the all-zero Level invariant as we go (only the current
+        // position is read in this pass).
+        this.coeff.level[li] = 0
+        if (not fastz) and (level == 0) and ((c <> 0) or (not is_hidden)) {
+            // Shortcut for a zero level outside the parity-hidden c == 0
+            // slot, with the same effect as the general path below: no
+            // sign is read, q stays 0 (maxLevel - tcqBit >= 2, so no
+            // read_golomb), culLevel and dcCategory are unchanged, the TCQ
+            // state advances on parity 0 and Quant[ pos ] is set to 0.
+            if (not this.coeff.lossless) and use_tcq {
+                tcq = TCQ_NEXT_STATE[tcq][0]
+            }
+            this.coeff.quant[pos] = 0
+            if c == 0 {
+                break
+            }
+            c -= 1
+            continue
+        }
+        sign = 0
+        if (level <> 0) or (is_hidden and (c == 0) and (sum_abs1 > 0)) {
+            if (plane == 0) and (pos == 0) {
+                // dc_sign: TileDcSignCdf[ ptype ][ isHidden ][ ctx ].
+                dctx = this.coeff.dc_sign_ctx()
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_DC_SIGN + (hid * 3) + dctx][..] as ptr array[9] base.u16, n: 2)
+                sign = sym & 1
+            } else if (plane == 0) and (((cls == TX_CLASS_HORIZ) and (col == 0)) or
+                    ((cls == TX_CLASS_VERT) and (row == 0))) {
+                // dc_sign_horz_vert: TileDcSignCdf[ ptype ][ isHidden ][ 0 ].
+                sym = this.sym.read_symbol!(src: args.src,
+                        cdf: this.cdf.tile[CDF_DC_SIGN + (hid * 3)][..] as ptr array[9] base.u16, n: 2)
+                sign = sym & 1
+            } else {
+                // E6: sign_bit, L(1), via read_bit! (a20).
+                v = this.sym.read_bit!(src: args.src)
+                sign = v & 1
+            }
+        }
+        if cls == TX_CLASS_2D {
+            is_lf = (row + col) < lf2d
+        } else if cls == TX_CLASS_HORIZ {
+            is_lf = col < lf1d
+        } else {
+            is_lf = row < lf1d
+        }
+        if is_lf {
+            if plane == 0 {
+                max_level = LF_NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1
+            } else {
+                max_level = LF_NUM_BASE_LEVELS + 1
+            }
+        } else {
+            max_level = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1
+        }
+        if is_hidden and (c == 0) {
+            max_level = NUM_BASE_LEVELS + 1
+        }
+        // read_quant( level, pos, isHidden, maxLevel, hrLevelAvg, useTcq ).
+        q = level
+        if q >= (max_level ~mod- tcq_bit) {
+            lvl_shift = 0
+            if (pos == 0) and is_hidden {
+                lvl_shift = 1
+            }
+            x = this.tc_read_golomb!(src: args.src, pred_level: hr >> lvl_shift)
+            hr = ((x ~mod<< lvl_shift) ~mod+ hr) >> 1
+            q ~mod+= x ~mod<< tcq_bit
+        }
+        if (c == 0) and is_hidden {
+            q = (q ~mod* 2) ~mod+ sum_abs1
+        }
+        if (pos == 0) and (q > 0) {
+            if sign <> 0 {
+                this.coeff.cb_dc_category = 1
+            } else {
+                this.coeff.cb_dc_category = 2
+            }
+        }
+        t = cul ~sat+ q
+        cul = t.min(no_more_than: 4)
+        if (not this.coeff.lossless) and use_tcq {
+            q0 = (tcq >> 1) & 1
+            tcq = TCQ_NEXT_STATE[tcq][q & 1]
+            if q > 0 {
+                q = (q ~mod* 2) ~mod- q0
+            }
+        }
+        if q >= 0x10_0000 {
+            this.coeff.syntax_bad = true
+            q = 0
+        }
+        // BD2: the only store below that can be nonzero; pos is
+        // row * Min(32, w) + col (bwl and amask are the log2 and mask of
+        // Min(32, w)). The zero-level shortcut above stores 0.
+        if row >= nzr {
+            nzr = row + 1
+        }
+        if col >= nzc {
+            nzc = col + 1
+        }
+        if sign <> 0 {
+            this.coeff.quant[pos] = (0 - ((q & 0xF_FFFF) as base.i64)) as base.i32
+        } else {
+            this.coeff.quant[pos] = (q & 0xF_FFFF) as base.i32
+        }
+        if not fastz {
+            if c == 0 {
+                break
+            }
+            c -= 1
+        }
+    }
+    if fastz {
+        this.coeff.prev_nnz = nnz.min(no_more_than: 1024)
+        this.coeff.prev_nzl = true
+    }
+    this.coeff.nz_rows = nzr
+    this.coeff.nz_cols = nzc
+    this.coeff.cb_cul_level = cul.min(no_more_than: 4)
+    return ok
+}

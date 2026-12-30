@@ -1,0 +1,121 @@
+// Annex B wire scanning. The caller supplies up to 10 bytes from the
+// current size field, and the number of bytes still in this record or
+// file. Only a packet read can validate the payload and full OBU header.
+// The prefix cursor never follows a size past the enclosing boundary.
+pub func transport.prefix!(src: roslice base.u8, remaining: base.u64) base.status {
+    var i : base.u64
+    var n : base.u64
+    var b : base.u32
+    var shift : base.u32[..= 49]
+    while true {
+        if i >= args.src.length() {
+            return "#truncated AV2 framing"
+        }
+        b = args.src[i] as base.u32
+        i ~sat+= 1
+        n |= ((b & 127) as base.u64) << shift
+        if b < 128 {
+            break
+        }
+        if shift > 42 {
+            return "#bad AV2 framing"
+        }
+        shift += 7
+    }
+    if (n == 0) or (n > 0xFFFF_FFFF) {
+        return "#bad AV2 framing"
+    }
+    if (i >= args.src.length()) or (n > (args.remaining ~sat- i)) {
+        return "#truncated AV2 framing"
+    }
+    b = args.src[i] as base.u32
+    if (b >= 128) and (n < 2) {
+        return "#bad AV2 framing"
+    }
+    this.kind = (b >> 2) & 31
+    this.end = i ~sat+ n
+    return ok
+}
+
+// 1 denotes a closed reset candidate, 2 another coded frame type.
+// A restart still needs a sequence header and decoder confirmation.
+pub func transport.coded_type() base.u32 {
+    if this.kind == 4 {
+        return 1
+    }
+    if ((this.kind >= 5) and (this.kind <= 7)) or
+            ((this.kind >= 10) and (this.kind <= 14)) or
+            (this.kind == 19) or (this.kind == 21) {
+        return 2
+    }
+    return 0
+}
+
+// Sufficient conditions for a group of TUs to start in a fresh decoder.
+// Check every reconstructed packet, not just a container sync flag. This
+// is an optimization gate. A different profile continues in serial order.
+// Full frame validation and output counts remain the decoder's job.
+pub func transport.group_unit!(src: roslice base.u8, first: base.bool) base.u32 {
+    var st : base.status
+    var pos : base.u64
+    var tag : base.u8
+    var header : base.bool
+    var frames : base.u32[..= 64]
+
+    while pos < args.src.length() {
+        st = this.next!(src: args.src, at: pos)
+        if (not st.is_ok()) or (this.header >= args.src.length()) or
+                (this.end <= pos) or (this.end > args.src.length()) {
+            return 0
+        }
+        // §5.2. One XLayer and MLayer, no extension or temporal ID.
+        // Exclude persistent metadata, matrices, grain, MFHs, alternate
+        // sequence headers, OLKs, RAS, bridge and leading pictures.
+        if (args.src[this.header] & 0x83) <> 0 {
+            return 0
+        }
+        if pos == 0 {
+            if (this.kind <> 2) or (this.payload <> this.end) {
+                return 0
+            }
+        } else {
+            if (this.payload >= this.end) or (this.payload >= args.src.length()) or
+                    (frames >= 64) {
+                return 0
+            }
+            tag = args.src[this.payload]
+            if args.first and (not header) {
+                // §5.4.1. seq_header_id = uvlc(0).
+                if (this.kind <> 1) or (tag < 0x80) {
+                    return 0
+                }
+                header = true
+            } else {
+                // §§5.18.2 and 5.19. Every coded header selects MFH 0
+                // and sequence 0 (two one-bit uvlc values). Tile groups
+                // additionally start with is_first_tile_group = 1.
+                if args.first and (frames == 0) {
+                    if (this.kind <> 4) or (tag < 0xE0) {
+                        return 0
+                    }
+                } else if this.kind == 7 {
+                    if tag < 0xE0 {
+                        return 0
+                    }
+                } else if (this.kind == 12) or (this.kind == 14) {
+                    if tag < 0xC0 {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+                frames += 1
+            }
+        }
+        pos = this.end
+    }
+    if frames > 0 {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,397 @@
+// §5.20.2.2, §5.20.4.1 and §7.12.2.21 bank updates.
+// start_sb! clears both rings at the start of each tile row and seeds them
+// from the preceding row. end_block! updates their recency order.
+
+pri func mv_state.start_sb!(wb: roslice base.u8, row: base.u32, col: base.u32) {
+    if args.col == this.mi_col_start {
+        this.clear_banks!()
+    }
+    this.reset_refmv_bank!(wb: args.wb, r: args.row, c: args.col, top_row: args.row == this.mi_row_start)
+}
+
+// get_rmb_list_index of §7.12.2.21), the find warp samples process
+// (§7.12.3) and the warp estimation processes that produce LocalWarpParams
+// (§7.13.3.22 resolve divisor, §7.13.3.23 warp estimation, §7.13.3.24 extend
+// warp estimation). The bank state lives in mv_state (h10); TP must call
+// mv.clear_banks! in clear_left_context and mv.reset_refmv_bank! where
+// §5.20.2.1 calls reset_refmv_bank.
+
+// get_rmb_list_index( refFrames ) of §7.12.2.21.
+pri func mv_state.get_rmb_list_index(r0: base.u32, r1: base.u32) base.u32[..= 8] {
+    if (not this.is_inter_ref(r: args.r1)) and (args.r0 <= 5) {
+        return args.r0
+    } else if (args.r0 == 0) and (args.r1 == 0) {
+        return 6
+    } else if (args.r0 == 0) and (args.r1 == 1) {
+        return 7
+    }
+    return 8
+}
+
+// One iteration (for reference ref) of the refList loop of
+// update_warp_param_bank( refFrames, params, candFromSbAbove ) (§5.20.4.1)
+// with params[ refList ] in t_params.
+pri func mv_state.warp_bank_add!(r: base.u32) {
+    var rf : base.u32[..= 6]
+    var count : base.u32[..= 4]
+    var start : base.u32[..= 3]
+    var i : base.u32
+    var j : base.u32
+    var idx : base.u32[..= 3]
+    var idx0 : base.u32[..= 3]
+    var idx1 : base.u32[..= 3]
+    var found : base.u32[..= 4]
+    var same : base.bool
+    var tmp : array[6] base.i32
+
+    if args.r >= 7 {
+        // WarpBank* are indexed by single reference frames 0 ..= 6 only.
+        return nothing
+    }
+    rf = args.r
+    count = this.warp_bank_size[rf]
+    start = this.warp_bank_start[rf]
+    found = 4
+    i = 0
+    while i < 4 {
+        if i >= count {
+            break
+        }
+        idx = (start + i) & 3
+        same = true
+        j = 2
+        while j < 6,
+                inv i < 4,
+        {
+            if this.warp_bank_params[rf][idx][j] <> this.t_params[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            found = i
+            break
+        }
+        i ~sat+= 1
+    }
+    if found < 4 {
+        idx = (start + found) & 3
+        j = 0
+        while j < 6 {
+            tmp[j] = this.warp_bank_params[rf][idx][j]
+            j += 1
+        }
+        i = found
+        while i < 3 {
+            if (i + 1) >= count {
+                break
+            }
+            idx0 = (start + i) & 3
+            idx1 = (start + i + 1) & 3
+            j = 0
+            while j < 6 {
+                this.warp_bank_params[rf][idx0][j] = this.warp_bank_params[rf][idx1][j]
+                j += 1
+            }
+            i ~sat+= 1
+        }
+        idx = (start + (count ~sat- 1)) & 3
+        j = 0
+        while j < 6 {
+            this.warp_bank_params[rf][idx][j] = tmp[j]
+            j += 1
+        }
+    } else {
+        idx = (start + count) & 3
+        j = 0
+        while j < 6 {
+            this.warp_bank_params[rf][idx][j] = this.t_params[j]
+            j += 1
+        }
+        if count < 4 {
+            this.warp_bank_size[rf] = count + 1
+        } else {
+            this.warp_bank_start[rf] = (start + 1) & 3
+        }
+    }
+}
+
+// update_warp_param_bank( RefFrame, LocalWarpParams, 0 ) at the end of
+// decode_block (§5.20.4.1).
+pri func mv_state.update_warp_param_bank_local!() {
+    var nlists : base.u32[..= 2]
+    var list : base.u32
+    var j : base.u32
+
+    nlists = 1
+    if this.is_inter_ref(r: this.ref_frame[1]) {
+        nlists = 2
+    }
+    list = 0
+    while list < 2 {
+        if list >= nlists {
+            break
+        }
+        if this.warp_bank_hits >= MAX_WARP_SB_HITS {
+            return nothing
+        }
+        this.warp_bank_hits += 1
+        j = 0
+        while j < 6,
+                inv list < 2,
+        {
+            this.t_params[j] = this.local_warp_params[list][j]
+            j += 1
+        }
+        this.warp_bank_add!(r: this.ref_frame[list])
+        list += 1
+    }
+}
+
+// update_ref_mv_count( ) of §5.20.4.1.
+pri func mv_state.update_ref_mv_count!(not_chroma_part: base.bool) {
+    var sb4 : base.u32[..= 64]
+    var unit4 : base.u32[..= 8]
+    var uw : base.u32[..= 64]
+    var uh : base.u32[..= 64]
+    var unit_count : base.u32[..= 4096]
+    var t : base.u32
+
+    if not args.not_chroma_part {
+        return nothing
+    }
+    sb4 = NUM_4X4_BLOCKS_WIDE[this.sb_size]
+    unit4 = sb4 >> 3
+    if unit4 == 0 {
+        // SbSize is at least BLOCK_64X64 for conforming streams.
+        this.internal_error = true
+        return nothing
+    }
+    uw = NUM_4X4_BLOCKS_WIDE[this.mi_size] / unit4
+    uw = uw.max(no_less_than: 1)
+    uh = NUM_4X4_BLOCKS_HIGH[this.mi_size] / unit4
+    uh = uh.max(no_less_than: 1)
+    unit_count = uw * uh
+    if ((this.mi_row % sb4.max(no_less_than: 1)) == 0) and ((this.mi_col % sb4.max(no_less_than: 1)) == 0) {
+        this.ref_mv_remain_hits = unit_count.max(no_less_than: 4)
+        this.ref_mv_unit_hits = 0
+    } else if ((this.mi_row % unit4) == 0) and ((this.mi_col % unit4) == 0) {
+        t = this.ref_mv_remain_hits + unit_count
+        this.ref_mv_remain_hits = t.min(no_more_than: 0xFFFF)
+        this.ref_mv_unit_hits = 0
+    }
+}
+
+// update_ref_mv_bank( refFrames, mvs, cwpIdx, fromWithinSb ) of §5.20.4.1
+// with mvs in this.t_cand_mvs.
+pri func mv_state.update_ref_mv_bank!(r0: base.u32, r1: base.u32, cwp_idx: base.i32,
+        from_within_sb: base.bool, not_chroma_part: base.bool) {
+    var p : array[6] base.i32
+    var is_compound : base.bool
+    var rf : base.u32[..= 8]
+    var count : base.u32[..= 4]
+    var start : base.u32[..= 3]
+    var i : base.u32
+    var j : base.u32
+    var idx : base.u32[..= 3]
+    var idx0 : base.u32[..= 3]
+    var idx1 : base.u32[..= 3]
+    var found : base.u32[..= 4]
+    var same : base.bool
+    var tmp : array[6] base.i32
+    var key : base.u32[..= 2559]
+
+    if args.from_within_sb {
+        this.update_ref_mv_count!(not_chroma_part: args.not_chroma_part)
+        if (this.ref_mv_remain_hits == 0) or (this.ref_mv_unit_hits >= 16) {
+            return nothing
+        }
+        this.ref_mv_remain_hits -= 1
+        this.ref_mv_unit_hits += 1
+    }
+    if this.ref_mv_bank_hits < 64 {
+        this.ref_mv_bank_hits += 1
+    }
+    is_compound = this.is_inter_ref(r: args.r1)
+    rf = this.get_rmb_list_index(r0: args.r0, r1: args.r1)
+    p[0] = args.cwp_idx
+    if is_compound {
+        key = (args.r0 & 0xFF) + (((args.r1 & 0xFF) + 1) * BANK_REFS_PER_FRAME)
+    } else {
+        key = args.r0 & 0xFF
+    }
+    p[1] = key as base.i32
+    p[2] = this.t_cand_mvs[0][0]
+    p[3] = this.t_cand_mvs[0][1]
+    if is_compound {
+        p[4] = this.t_cand_mvs[1][0]
+        p[5] = this.t_cand_mvs[1][1]
+    }
+    count = this.ref_mv_bank_size[rf]
+    start = this.ref_mv_bank_start[rf]
+    found = 4
+    i = 0
+    while i < 4 {
+        if i >= count {
+            break
+        }
+        idx = (start + i) & 3
+        same = true
+        j = 1
+        while j < 6,
+                inv i < 4,
+        {
+            if this.ref_mv_bank_params[rf][idx][j] <> p[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            found = i
+            break
+        }
+        i ~sat+= 1
+    }
+    if found < 4 {
+        idx = (start + found) & 3
+        j = 0
+        while j < 6 {
+            tmp[j] = this.ref_mv_bank_params[rf][idx][j]
+            j += 1
+        }
+        i = found
+        while i < 3 {
+            if (i + 1) >= count {
+                break
+            }
+            idx0 = (start + i) & 3
+            idx1 = (start + i + 1) & 3
+            j = 0
+            while j < 6 {
+                this.ref_mv_bank_params[rf][idx0][j] = this.ref_mv_bank_params[rf][idx1][j]
+                j += 1
+            }
+            i ~sat+= 1
+        }
+        idx = (start + (count ~sat- 1)) & 3
+        j = 0
+        while j < 6 {
+            this.ref_mv_bank_params[rf][idx][j] = tmp[j]
+            j += 1
+        }
+        return nothing
+    }
+    idx = (start + count) & 3
+    j = 0
+    while j < 6 {
+        this.ref_mv_bank_params[rf][idx][j] = p[j]
+        j += 1
+    }
+    if count < 4 {
+        this.ref_mv_bank_size[rf] = count + 1
+    } else {
+        this.ref_mv_bank_start[rf] = (start + 1) & 3
+    }
+}
+
+// reset_refmv_bank( r, c, sbSize4, topRow ) of §5.20.2.2 (call once per
+// superblock, before decode_partition).
+pri func mv_state.reset_refmv_bank!(wb: roslice base.u8, r: base.u32, c: base.u32, top_row: base.bool) {
+    var sb4 : base.u32[..= 64]
+    var row_hits : base.u32
+    var cand_row : base.i32
+    var cand_col : base.u32
+    var cand_col2 : base.i32
+    var n : base.u32
+    var list : base.u32
+    var j : base.u32
+    var cr0 : base.u32[..= 255]
+    var cr1 : base.u32[..= 255]
+    var cwp : base.i32[-4 ..= 20]
+    var cand_size : base.u32[..= 28]
+
+    this.warp_bank_hits = 0
+    this.ref_mv_bank_hits = 0
+    this.ref_mv_remain_hits = 0
+    this.ref_mv_unit_hits = 0
+    if this.frame_is_intra or args.top_row {
+        return nothing
+    }
+    if (args.r < 1) or (args.r > 16384) or (args.c >= 16384) {
+        return nothing
+    }
+    sb4 = NUM_4X4_BLOCKS_WIDE[this.sb_size]
+    cand_row = ((args.r - 1) & 0x3FFF) as base.i32
+    cand_col = args.c
+    // Each iteration advances cand_col by at least one, bounded by sbSize4.
+    n = 0
+    while n < 64 {
+        if (cand_col >= this.mi_cols) or (cand_col >= (args.c ~sat+ sb4)) or (row_hits >= 4) {
+            break
+        }
+        cand_col2 = (cand_col & 0x3FFE) as base.i32
+        if this.mi_is_inter(wb: args.wb, row: cand_row, col: cand_col2) {
+            row_hits += 1
+            cr0 = this.mi_ref(wb: args.wb, row: cand_row, col: cand_col2, list: 0)
+            cr1 = this.mi_ref(wb: args.wb, row: cand_row, col: cand_col2, list: 1)
+            cwp = this.mi_cwp(wb: args.wb, row: cand_row, col: cand_col2)
+            list = 0
+            while list < 2 {
+                j = 0
+                while j < 2,
+                        inv list < 2,
+                {
+                    this.t_cand_mvs[list][j] = this.mi_mv(wb: args.wb, row: cand_row, col: cand_col2,
+                            field: MVS_MVS, list: list, comp: j)
+                    j += 1
+                }
+                list += 1
+            }
+            this.update_ref_mv_bank!(r0: cr0, r1: cr1, cwp_idx: cwp, from_within_sb: false, not_chroma_part: true)
+            if this.mi_byte(wb: args.wb, row: cand_row, col: cand_col2, field: MVS_MOTION_MODE) >= LOCALWARP {
+                // update_warp_param_bank( RefFrames, WarpParams, 1 ): list 0 only.
+                if this.warp_bank_hits < MAX_WARP_SB_HITS {
+                    this.warp_bank_hits += 1
+                    this.load_warp_params!(wb: args.wb, row: cand_row, col: cand_col2)
+                    this.warp_bank_add!(r: cr0)
+                }
+            }
+        }
+        cand_size = this.mi_size_at(wb: args.wb, row: cand_row, col: cand_col2)
+        cand_col ~sat+= NUM_4X4_BLOCKS_WIDE[cand_size].max(no_less_than: 1)
+        n ~sat+= 1
+    }
+}
+
+// The bank updates at the end of decode_block (§5.20.4.1), after
+// compute_prediction and residual: update_warp_param_bank and
+// update_ref_mv_bank / update_ref_mv_count. bru_active is
+// (bru_mode == BRU_ACTIVE); not_chroma_part is (TreeType != CHROMA_PART).
+pri func mv_state.end_block!(is_inter: base.bool, bru_active: base.bool, not_chroma_part: base.bool) {
+    var i : base.u32
+    var j : base.u32
+    if args.is_inter and (this.motion_mode >= LOCALWARP) {
+        this.update_warp_param_bank_local!()
+    }
+    if this.enable_refmvbank and args.bru_active and (this.ref_mv_bank_hits < MAX_RMB_SB_HITS) {
+        if args.is_inter {
+            i = 0
+            while i < 2 {
+                j = 0
+                while j < 2,
+                        inv i < 2,
+                {
+                    this.t_cand_mvs[i][j] = this.block_mvs[i][j]
+                    j += 1
+                }
+                i ~sat+= 1
+            }
+            this.update_ref_mv_bank!(r0: this.ref_frame[0], r1: this.ref_frame[1],
+                    cwp_idx: this.cwp_idx, from_within_sb: true, not_chroma_part: args.not_chroma_part)
+        } else {
+            this.update_ref_mv_count!(not_chroma_part: args.not_chroma_part)
+        }
+    }
+}

@@ -337,20 +337,31 @@ bool matroska_scan_with_options(FILE* input, const struct matroska_scan_options*
 // The caller checks source identity before and after the scan.
 struct matroska_observer {
   FILE* source;
-  uint64_t number;  // Selected AVC TrackNumber. Ignored for subtitles.
+  uint64_t number;  // Selected AVC/HEVC TrackNumber. Ignored for subtitles.
   void* context;
   matroska_track_callback on_track;
   matroska_packet_callback on_packet;
   bool complete;
+  // Synchronously offer already buffered bytes to a separate, verified
+  // same-file directory reader. This cannot supply a position or a time.
+  void* directory;
+  void (*on_cluster_bytes)(void*, FILE*, uint64_t, const uint8_t*, size_t);
 };
 
-// The selected AAC extent reader can also report ordinary AVC Block
-// headers and lend text subtitle packets. Neither consumer can stop audio.
+// The selected AAC or AC-3 extent reader can also report ordinary AVC/HEVC Block
+// headers and lend subtitle packets. Neither consumer can stop audio.
 // A foreground video restart can lend the text packets it encounters
 // when subtitles->source is input. Such a partial scan never sets complete.
 bool matroska_scan_with_observers(FILE* input, const struct matroska_scan_options* options,
     void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
     struct matroska_observer* video, struct matroska_observer* subtitles);
+
+// Exact foreground audio replay. While *active is true, the reader may
+// coalesce slow refills. Clear it on the scanning thread at the target.
+// The flag must outlive the call. No background work or observer loans.
+bool matroska_scan_preroll(FILE* input, const struct matroska_scan_options* options,
+    void* context, matroska_track_callback on_track, matroska_packet_callback on_packet,
+    const bool* active);
 
 // The caller owns a binary FILE at byte zero. Callbacks receive source-file
 // regions synchronously in file order and can abort by returning false.

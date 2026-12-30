@@ -1,0 +1,360 @@
+// AV2 §§7.17–7.20. Owner-only progression, optionally yielding a
+// partition of the current stage to a bounded group of workers. No
+// references, frame order or CDF state change while jobs are live.
+// The same stages and kernels are used with parallelism disabled.
+pri status "@AV2 postfilter pending"
+
+pri struct post_schedule(
+    parallel : base.bool,
+    pending : base.bool,
+    mapping : base.bool,
+    stage : base.u32[..= 14],
+    mask : base.u32,
+    later : base.bool,
+    pair : base.bool,
+    bypass_ok : base.bool,
+    plane : base.u32[..= 2],
+    extent : base.u32[..= 65536],
+    grain : base.u32[..= 65536],
+    jobs : base.u32[..= 2048],
+    u : base.u64,
+    v : base.u64,
+    w : base.u64,
+    a : base.u64,
+    b : base.u64,
+)
+
+// The application can opt in before any call to feed_step. A fresh
+// decoder defaults to ordinary serial operation (including closed keys).
+pri func decoder.post_enable!() base.status {
+    if this.drv.stream or this.drv.used or this.pf.pending or this.fs.writing {
+        return "#bad AV2 call sequence"
+    }
+    this.pf.parallel = true
+    return ok
+}
+
+// This routine's only writes are inside the requested sample span
+// and, in restoration, the selected private scratch. Submit exactly
+// one call per job number, with a different lane per concurrent call.
+// Do not mutate the receiver or either buffer before all jobs join.
+pri func decoder.post_job!(store: slice base.u8, wb: roslice base.u8,
+        lane: base.u32, job: base.u32) base.status {
+    var st : base.status
+    var u : base.u64
+    var v : base.u64
+    var w : base.u64
+    var a : base.u64
+    var b : base.u64
+    var first : base.u32
+    var last : base.u32
+    var stage : base.u32
+    var p : base.u32[..= 2]
+    var maps : roslice base.u8
+    var curr : roslice base.u8
+    var cdef : slice base.u8
+    if (args.lane > 15) or (args.job >= this.pf.jobs) or (args.job > 2047) or
+            (not this.pf.pending) or (this.pf.grain == 0) or (not this.fs.writing) {
+        return "#bad AV2 call sequence"
+    }
+    a = this.pf.a
+    b = this.pf.b
+    if (a > b) or (b > args.store.length()) or (args.wb.length() < this.tile.wb_len) {
+        return "#short AV2 output buffer"
+    }
+    first = args.job * this.pf.grain
+    last = first + this.pf.grain
+    last = last.min(no_more_than: this.pf.extent)
+    if this.pf.mapping {
+        st = this.post_maps_span!(wb: args.wb, maps: args.store[a .. b],
+                plane: this.pf.plane, need_db: this.pf.mask <> 0, tx2: this.pf.pair,
+                row_start: first, row_end: last)
+        return st
+    }
+    maps = args.store[a .. b]
+    stage = this.pf.stage
+    p = this.pf.plane
+    if (stage > 0) and (stage <= 6) {
+        if a > args.store.length() {
+            return "#short AV2 output buffer"
+        }
+        st = this.post_db_range!(maps: maps, store: args.store[.. a], p: p, axis: (stage - 1) & 1,
+                pair: this.pf.pair, first: first, last: last)
+        return st
+    }
+    u = this.pf.u
+    v = this.pf.v
+    w = this.pf.w
+    if (u > v) or (v > w) or (v > args.store.length()) or (w > args.store.length()) or
+            (w > a) or (a > args.store.length()) {
+        return "#short AV2 output buffer"
+    }
+    curr = args.store[u .. v]
+    cdef = args.store[v .. w]
+    if stage == 7 {
+        st = this.post_cdef_range!(first: first, last: last, curr: curr, dst: cdef,
+                wb: args.wb, maps: maps)
+    } else if (stage >= 8) and (stage <= 10) {
+        st = this.post_ccso_range!(p: p, first: first, last: last, curr: curr, dst: cdef,
+                wb: args.wb, maps: maps)
+    } else if (stage >= 11) and (stage <= 13) {
+        if args.lane > 15 {
+            return "#bad AV2 call sequence"
+        }
+        st = this.post_lr_range!(lane: args.lane, first: first, last: last, p: p,
+                curr: curr, cdef: cdef, dst: args.store[w .. a], maps: maps, wb: args.wb)
+    } else {
+        return "#bad AV2 call sequence"
+    }
+    return st
+}
+
+// 1..6 deblock (Y,U,V; vertical edges before horizontal per
+// plane), 7 CDEF, 8..10 CCSO, 11..13 LR, 14 copy to current.
+// Only this routine sets parameters, builds or reuses maps, and
+// chooses job boundaries. Stages 1, 3 and 5 may be preceded by
+// one map wave each. After that wave the same stage runs with
+// mapping=false and cannot return to its map wave.
+pri func decoder.post_continue!(store: slice base.u8, wb: slice base.u8) base.status {
+    var st : base.status
+    var stage : base.u32
+    var p : base.u32[..= 2]
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var n : base.u64[..= 0x1000_0000]
+    var a : base.u64
+    var b : base.u64
+    var u : base.u64
+    var v : base.u64
+    var w : base.u64
+    var maps : slice base.u8
+    var curr : slice base.u8
+    var cdef : slice base.u8
+    var dst : slice base.u8
+    var axis : base.u32[..= 1]
+    var parallel : base.bool
+    var extent : base.u32[..= 65536]
+    var grain : base.u32[..= 1024]
+    var jobs : base.u32
+
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    a = this.pf.a
+    b = this.pf.b
+    u = this.pf.u
+    v = this.pf.v
+    w = this.pf.w
+    if (a > b) or (b > args.store.length()) or (args.wb.length() < this.tile.wb_len) {
+        return "#short AV2 output buffer"
+    }
+    maps = args.store[a .. b]
+    while this.pf.stage < 14 {
+        if this.pf.mapping {
+            this.pf.mapping = false
+            if (this.pf.stage == 1) and (this.pf.mask <> 0) {
+                st = this.post_set_db!(mask: this.pf.mask)
+                if not st.is_ok() {
+                    return st
+                }
+            }
+        } else {
+            this.pf.stage += 1
+            if this.pf.stage == 1 {
+                this.pf.mapping = true
+            } else if (this.pf.stage == 3) and (this.seq.num_planes > 1) and ((this.pf.mask & 4) <> 0) {
+                // Both chroma planes share all but the transform
+                // maps. Make both sets on the same record read.
+                this.pf.mapping = true
+                this.pf.pair = ((this.pf.mask & 8) <> 0) and
+                        (this.seq.num_planes > 2) and (maps.length() >= (27 * n))
+            } else if (this.pf.stage == 5) and (this.seq.num_planes > 2) and
+                    ((this.pf.mask & 8) <> 0) and (not this.pf.pair) {
+                this.pf.mapping = true
+            }
+        }
+        stage = this.pf.stage
+        extent = this.fh.mi_rows
+        grain = 8
+        parallel = this.pf.parallel and this.drv.stream and (n >= 16384)
+        if this.pf.mapping {
+            if (stage == 0) or (stage > 5) {
+                return "#bad AV2 call sequence"
+            }
+            p = (stage - 1) >> 1
+            extent = this.tile.wb_rows4
+            // At most 16 spans. Even if every origin flag is absent,
+            // each of the 15 later spans scans at most one full grid
+            // backwards per transform map. Thus the worst-case work
+            // is still linear, independent of superblock height.
+            if extent > 16384 {
+                return "#bad AV2 call sequence"
+            }
+            grain = (extent + 15) >> 4
+            grain = grain.max(no_less_than: 16)
+        } else if (stage > 0) and (stage <= 6) {
+            p = (stage - 1) >> 1
+            if (this.pf.mask == 0) or (p >= this.seq.num_planes) {
+                continue
+            }
+            axis = (stage - 1) & 1
+            sx = 0
+            if p > 0 {
+                sx = this.seq.subsampling_x
+                if ((this.pf.mask >> (p + 1)) & 1) == 0 {
+                    continue
+                }
+            } else if ((this.pf.mask >> axis) & 1) == 0 {
+                // Even a disabled pass retains its validation.
+                parallel = false
+            }
+            // §7.17 edge writes may overlap along their filtering axis.
+            // Partition only across it. Vertical-edge vectors require
+            // eight guard samples to exclude reads in an adjacent row.
+            if axis == 0 {
+                grain = 16
+                if this.fs.stride[p] < (((this.fh.mi_cols * 4) >> sx) + 8) {
+                    parallel = false
+                }
+            } else {
+                extent = this.fh.mi_cols
+                grain = 32
+            }
+        } else {
+            if not this.pf.later {
+                return ok
+            }
+            if (u > v) or (v > w) or (v > args.store.length()) or (w > args.store.length()) or
+                    (w > a) or (a > args.store.length()) {
+                return "#short AV2 output buffer"
+            }
+            curr = args.store[u .. v]
+            cdef = args.store[v .. w]
+            dst = args.store[w .. a]
+            if stage == 7 {
+                p = 0
+                if not this.fh.cdef_frame_enable {
+                    st = this.post_copy!(src: curr, dst: cdef)
+                    if not st.is_ok() {
+                        return st
+                    }
+                    continue
+                }
+                st = this.post_set_cdef!()
+                if not st.is_ok() {
+                    return st
+                }
+            } else if (stage >= 8) and (stage <= 10) {
+                if not this.fh.ccso_frame_flag {
+                    continue
+                }
+                p = stage - 8
+                if p == 0 {
+                    st = this.post_load_ccso!(wb: args.wb)
+                    if not st.is_ok() {
+                        return st
+                    }
+                    st = this.loopf.set_ccso_params_sync!(ccso_luma_size_log2: this.fh.ccso_luma_size_log2)
+                    if not st.is_ok() {
+                        return st
+                    }
+                }
+                if (p >= this.seq.num_planes) or (this.fh.ccso_planes[p] == 0) {
+                    continue
+                }
+                st = this.post_ccso_config!(p: p)
+                if not st.is_ok() {
+                    return st
+                }
+                sy = 0
+                if p > 0 {
+                    sy = this.seq.subsampling_y
+                }
+                extent = (this.fh.mi_rows * 4) >> sy
+                grain = 64
+            } else if (stage >= 11) and (stage <= 13) {
+                if (not this.fh.uses_lr) and (not this.fh.gdf_frame_enable) {
+                    continue
+                }
+                p = stage - 11
+                if p == 0 {
+                    st = this.post_restore!(cdef: cdef, dst: dst)
+                    if not st.is_ok() {
+                        return st
+                    }
+                }
+                if (p >= this.seq.num_planes) or (not this.post_lr_active(p: p)) {
+                    continue
+                }
+                // Test P14 once per plane on the owner while cdef is
+                // immutable. Horizontal runs and reuse never cross rows.
+                this.pf.bypass_ok = this.post_lr_split() and this.post_range_ok(src: cdef, p: p)
+                if not this.post_lr_split() {
+                    parallel = false
+                }
+            } else {
+                if this.fh.uses_lr or this.fh.gdf_frame_enable {
+                    st = this.post_restore_out!(cdef: cdef, restored: dst, curr: curr)
+                } else {
+                    st = this.post_copy!(src: cdef, dst: curr)
+                }
+                return st
+            }
+        }
+        this.pf.plane = p
+        this.pf.extent = extent
+        this.pf.grain = extent
+        this.pf.jobs = 1
+        if parallel and (grain > 0) and (extent > grain) {
+            jobs = ((extent ~sat- 1) / grain) ~sat+ 1
+            if jobs > 2048 {
+                return "#bad AV2 call sequence"
+            }
+            this.pf.grain = grain
+            this.pf.jobs = jobs
+        }
+        this.pf.pending = true
+        if this.pf.jobs > 1 {
+            return "@AV2 postfilter pending"
+        }
+        st = this.post_job!(store: args.store, wb: args.wb, lane: 0, job: 0)
+        this.pf.pending = false
+        if not st.is_ok() {
+            return st
+        }
+    }
+    return "#bad AV2 call sequence"
+}
+
+// Join on the owner in raster order. The first job error aborts the
+// uncommitted frame, including on cancellation. A successful last
+// join continues the z31 end-of-frame transition exactly once.
+pri func decoder.post_join!(store: slice base.u8, wb: slice base.u8, result: base.status) base.status {
+    var st : base.status
+    var closed : base.status
+    if (not this.pf.pending) or (not this.drv.stream) or this.drv.failed or
+            (not this.fs.writing) or (args.store.length() <> this.drv.stream_store_len) or
+            (args.wb.length() <> this.drv.stream_work_len) {
+        return "#bad AV2 call sequence"
+    }
+    this.pf.pending = false
+    st = args.result
+    if st.is_ok() {
+        st = this.post_continue!(store: args.store, wb: args.wb)
+        if st == "@AV2 postfilter pending" {
+            return st
+        }
+    }
+    if st.is_ok() {
+        st = this.drv_finish_filtered_frame!(workbuf: args.wb)
+    }
+    if not st.is_ok() {
+        this.drv.failed = true
+        if this.fs.writing {
+            closed = this.fs.finish_cell!(complete: false)
+            if not closed.is_ok() {
+                return closed
+            }
+        }
+    }
+    return st
+}
+

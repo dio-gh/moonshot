@@ -62,6 +62,8 @@ struct av1_reverse_cache {
   uint64_t first;
   uint64_t through;
   unsigned stored;
+  // Mutually exclusive with a reverse window. This worker alone owns it.
+  struct av1_pending_seek* pending;
   struct vp9_play_frame pictures[WINDOW_PICTURES];
 };
 
@@ -83,6 +85,13 @@ struct av1_bridge {
   bool stopped;
   bool configured;
   bool header_seen;
+  struct av1_reverse_cache** checkpoint;
+  bool canceled;
+  bool boundary;
+  bool replay;
+  uint64_t packet;
+  int64_t packet_pts;
+  size_t packet_bytes;
   bool inband;
   bool shown;
   // Index scans: the latest forward keyframe not yet shown, and the slots
@@ -206,6 +215,11 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
   // current picture. process_packet already checked the first header.
   if (!first && !b->scan && !alive(b)) return "AV1 playback stopped.";
   b->header_seen = true;
+#ifdef BRIDGE_PREROLL
+  // Only an indexed seek has a known first presentation and per-picture
+  // identity. Never consume a delayed random access preroll as a display.
+  host->preroll = b->seek && !b->dropping && b->next < b->first;
+#endif
   if (b->scan && type == FRAME_KEY && !wuffs_av1__frame_prefix__shown(r)) {
     InterlockedIncrement((volatile LONG*)&av1_play_hidden_keys);
   }
@@ -246,6 +260,19 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
   if (b->shown) return "Multiple shown pictures in one WebM packet are unsupported.";
   b->shown = true;
   struct av1_play_index* idx = b->scan;
+#ifdef BRIDGE_PREROLL
+  if (host->preroll) {
+    // Keep the ordinary on_display checks, including presentations backed
+    // by a prior slot. The frame reader has already resolved its layout.
+    uint32_t bytes = (w * h + 2 * ((w + sx) >> sx) * ((h + sy) >> sy)) * (depth == 8 ? 1 : 2);
+    uint64_t n = b->next;
+    if (n >= b->seek->timing.count || b->seek->points[n].pts != pts ||
+        b->seek->points[n].bytes != bytes) return "AV1 source changed since it was indexed.";
+    b->next++;
+    MS_TRACE(AV1_OUTPUT, n, pts, bytes, b->first);
+    return NULL;
+  }
+#endif
   if (!idx) return NULL;
   uint64_t n = idx->timing.count;
   if (n && pts < idx->points[n - 1].pts) return "Cannot index decreasing AV1 display timestamps.";
@@ -454,11 +481,118 @@ static bool on_display(sequence_host* host, int current, int64_t pts) {
   return false;
 }
 
+// A superseding seek can consume a *completed* prefix of the same
+// decode interval. No parallel readers, borrowed packet or frame leases.
+// Park only before publication, and only between successive packets.
+struct av1_pending_seek {
+  sequence_host host;
+  struct hdr_latch latch;
+  struct hdr_snapshots snapshots;
+  struct vp9_packet_location location;
+  uint64_t packet;
+  int64_t pts;
+  size_t bytes;
+  uint64_t next;
+  uint32_t anchor;
+};
+
+static void discard_av1_host(sequence_host* host) {
+  free(host->reader);
+  free(host->sequence.data);
+  free(host->key_input.data);
+  free(host->work.data);
+#ifdef BRIDGE_GRAIN
+  free(host->display.data);
+  free(host->synth);
+#endif
+  release_picture_bank(&host->pixels);
+  release_picture_bank(&host->motion);
+}
+
+static bool park_pending_seek(sequence_host* h, struct av1_bridge* b) {
+  if (!b->checkpoint || *b->checkpoint || !b->seek || !b->canceled || !b->boundary ||
+      b->stopped || b->error || h->error || !b->configured ||
+      h->frames || h->recovery_slots || h->delayed_start || b->dropping || b->next > b->first) {
+    return false;
+  }
+  const struct av1_play_index* idx = b->seek;
+  uint32_t anchor_number = idx->points[b->first].anchor;
+  if (!anchor_number) return false;
+  const anchor* a = &idx->anchors[anchor_number - 1];
+  if (a->recovery || b->next <= a->display || b->packet < a->packet) return false;
+  struct av1_reverse_cache* cache = calloc(1, sizeof(*cache));
+  if (!cache) return false;
+  struct av1_pending_seek* save = malloc(sizeof(*save));
+  if (!save) {
+    free(cache);
+    return false;
+  }
+  save->host = *h;
+  save->host.player = NULL;
+  save->snapshots = b->snapshots;
+  save->latch = b->latch;
+  save->location = b->location;
+  save->packet = b->packet;
+  save->pts = b->packet_pts;
+  save->bytes = b->packet_bytes;
+  save->next = b->next;
+  save->anchor = anchor_number;
+  av1_play_index_retain((struct av1_play_index*)idx);
+  cache->index = (struct av1_play_index*)idx;
+  cache->pending = save;
+  *b->checkpoint = cache;
+  return true;
+}
+
+static bool take_pending_seek(sequence_host* h, struct av1_bridge* b) {
+  if (!b->checkpoint || !*b->checkpoint) return false;
+  struct av1_reverse_cache* cache = *b->checkpoint;
+  struct av1_pending_seek* p = cache->pending;
+  bool use = p && b->seek == cache->index && p->next <= b->first &&
+      b->seek->points[b->first].anchor == p->anchor && p->host.threads == h->threads;
+  if (use) {
+    // run checked the file identity and ordinal before this transfer.
+    *h = p->host;
+    h->player = b;
+    b->configured = true;
+    b->replay = true;
+    b->boundary = true;
+    b->next = p->next;
+    b->location = p->location;
+    b->packet = p->packet;
+    b->packet_pts = p->pts;
+    b->packet_bytes = p->bytes;
+    b->track = b->seek->track;
+    b->snapshots = p->snapshots;
+    b->latch = p->latch;
+    cache->pending = NULL;
+    free(p);
+  }
+  av1_reverse_cache_clear(b->checkpoint);
+  return use;
+}
+
 static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t packet,
                            int64_t pts, const struct vp9_packet_location* location) {
   sequence_host* host = opaque;
   struct av1_bridge* b = host->player;
-  if (!alive(b)) return false;
+  if (!alive(b)) {
+    b->canceled = true;
+    return false;
+  }
+  if (b->replay) {
+    // The restart point is the fully consumed packet. Reopen through
+    // the same checked demuxer and continue at its successor.
+    if (packet != b->packet || pts != b->packet_pts || size != b->packet_bytes ||
+        location->offset != b->location.offset || location->sample != b->location.sample ||
+        location->track != b->location.track || location->lace != b->location.lace) {
+      b->error = "AV1 source changed since it was indexed.";
+      return false;
+    }
+    b->replay = false;
+    return true;
+  }
+  b->boundary = false;
   if (b->windowed && (packet >= 16384 || b->scan->timing.count >= 16384)) return false;
   if (!b->configured) {
     size_t n = b->track.private_size;
@@ -480,19 +614,27 @@ static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t pa
   }
   b->location = *location;
   b->header_seen = b->shown = b->inband = false;
-  if (!picture_costs_file) {
-    return sequence_packet(host, wuffs_base__make_slice_u8(data, size), packet, pts, false);
-  }
   b->cost_count = 0;
-  double begin = picture_costs_now();
+  double begin = picture_costs_file ? picture_costs_now() : 0;
   bool okay = sequence_packet(host, wuffs_base__make_slice_u8(data, size), packet, pts, false);
-  b->cost_types[b->cost_count] = 0;
-  picture_costs_note('a', b->cost_count ? b->cost_types : "-", size, picture_costs_now() - begin);
+  if (picture_costs_file) {
+    b->cost_types[b->cost_count] = 0;
+    picture_costs_note('a', b->cost_count ? b->cost_types : "-", size, picture_costs_now() - begin);
+  }
+  if (okay && b->checkpoint && b->seek && b->next <= b->first) {
+    b->packet = packet;
+    b->packet_pts = pts;
+    b->packet_bytes = size;
+    b->boundary = true;
+  }
   return okay;
 }
 
 static bool active_host(void* opaque) {
-  return alive(((sequence_host*)opaque)->player);
+  struct av1_bridge* b = ((sequence_host*)opaque)->player;
+  if (alive(b)) return true;
+  b->canceled = true;
+  return false;
 }
 
 static bool capture_picture(void* opaque, const struct vp9_play_frame* f);
@@ -509,8 +651,11 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     *detail = "WebM changed since the AV1 presentation index was built.";
     return VP9_VIDEO_ERROR;
   }
-  sequence_host host = {.reader = wuffs_av1__frame_prefix__alloc(), .threads = threads,
-                        .player = b, .scan = b->scan != NULL};
+  sequence_host host = {.threads = threads, .player = b, .scan = b->scan != NULL};
+  if (!take_pending_seek(&host, b)) {
+    host.reader = wuffs_av1__frame_prefix__alloc();
+    for (uint32_t i = 0; i < SEQUENCE_SLOTS; i++) host.slots[i] = -1;
+  }
 #ifdef BRIDGE_LAYOUT
   host.layout_output = true;
 #endif
@@ -518,7 +663,6 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
     *detail = "Could not allocate the AV1 reader.";
     return VP9_VIDEO_ERROR;
   }
-  for (uint32_t i = 0; i < SEQUENCE_SLOTS; i++) host.slots[i] = -1;
 #ifdef AV1_PIXEL_LOANS
   // Hide any outer display callback during nested reads. A reverse
   // capture owns its own copies and never offers a clean reference.
@@ -530,7 +674,12 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
   uint32_t start = b->seek ? b->seek->points[b->first].anchor : 0;
   MS_TRACE(AV1_BEGIN, b->first, threads, start, b->scan != NULL);
   enum vp9_video_result result = VP9_VIDEO_ERROR;
-  if (start) {
+  if (b->replay) {
+    MS_TRACE(AV1_RESTART, b->next, b->packet, b->location.offset, 0);
+    struct vp9_packet_location resume = b->location;
+    result = av1_play_extract_from_located(source, &resume, b->packet, process_packet,
+                                           active_host, &host);
+  } else if (start) {
     const anchor* a = &b->seek->anchors[start - 1];
     MS_TRACE(AV1_RESTART, a->display, a->packet, a->location.offset, a->recovery);
     b->next = a->display;
@@ -569,16 +718,8 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
   free(b->oriented);
   b->oriented = NULL;
   b->oriented_capacity = 0;
-  free(host.reader);
-  free(host.sequence.data);
-  free(host.key_input.data);
-  free(host.work.data);
-#ifdef BRIDGE_GRAIN
-  free(host.display.data);
-  free(host.synth);
-#endif
-  release_picture_bank(&host.pixels);
-  release_picture_bank(&host.motion);
+  host.tile_pool = NULL;
+  if (result != VP9_VIDEO_ERROR || !park_pending_seek(&host, b)) discard_av1_host(&host);
 #ifdef AV1_PIXEL_LOANS
   av1_offered = outer;
   av1_loans_enabled = enabled;
@@ -855,6 +996,10 @@ bool av1_play_webm(FILE* source, unsigned threads, vp9_play_display display,
 
 void av1_reverse_cache_clear(struct av1_reverse_cache** cache) {
   if (!cache || !*cache) return;
+  if ((*cache)->pending) {
+    discard_av1_host(&(*cache)->pending->host);
+    free((*cache)->pending);
+  }
   for (unsigned i = 0; i < (*cache)->stored; ++i) free((void*)(*cache)->pictures[i].i420);
   av1_play_index_release((*cache)->index);
   free(*cache);
@@ -864,8 +1009,11 @@ void av1_reverse_cache_clear(struct av1_reverse_cache** cache) {
 enum vp9_video_result av1_play_webm_remember(FILE* source, unsigned threads,
     const struct av1_play_index* idx, uint64_t first, struct av1_reverse_cache** cache,
     vp9_play_display display, vp9_play_continue keep_going, void* context, const char** detail) {
-  av1_reverse_cache_clear(cache);
-  return av1_play_webm_from(source, threads, idx, first, display, keep_going, context, detail);
+  struct av1_bridge b = {.seek = idx, .first = first, .display = display,
+                         .keep_going = keep_going, .context = context, .checkpoint = cache};
+  enum vp9_video_result result = run(source, threads, &b, detail);
+  if (!b.canceled) av1_reverse_cache_clear(cache);
+  return result;
 }
 
 // A reverse window never tries to decode inter pictures backwards. Decode
@@ -955,7 +1103,7 @@ enum vp9_video_result av1_play_webm_reverse_cached(FILE* source, unsigned thread
     *detail = "WebM changed since the AV1 presentation index was built.";
     return VP9_VIDEO_ERROR;
   }
-  if (c && (idx != c->index || first < c->first || first > c->through)) av1_reverse_cache_clear(&c);
+  if (c && (c->pending || idx != c->index || first < c->first || first > c->through)) av1_reverse_cache_clear(&c);
   for (;;) {
     if (!c) {
       c = window_for((struct av1_play_index*)idx, first);

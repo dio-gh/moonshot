@@ -1,5 +1,5 @@
-// AV1 v1.0.0 Errata 1, §§5.11.39 and 8.3. The reverse coefficient pass
-// uses a row-major grid padded by four rows and columns.
+// AV1 v1.0.0 Errata 1, §§5.11.39 and 8.3. Reverse 2D scans use a
+// padded grid. Each 1D scan needs only one word per row or column.
 
 pri const COLOR_COEFF_CLASS_2D : base.u32 = 0
 pri const COLOR_COEFF_CLASS_HORIZ : base.u32 = 1
@@ -74,8 +74,6 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
     var last : base.u32[..= 1023]
     var coefficient_pos : base.u32[..= 1023]
     var coefficient : base.i32
-    var row : base.u32[..= 31]
-    var col : base.u32[..= 31]
     var grid_pos : base.u32[..= 1147]
     var level : base.u32
     var tmp : base.u32
@@ -85,9 +83,6 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
     var br_offset : base.u32[..= 14]
     var base_mag : base.u32[..= 4]
     var br_mag : base.u32[..= 6]
-    var neighbor3 : base.u32[..= 72]
-    var neighbor4 : base.u32[..= 108]
-    var neighbor5 : base.u32[..= 144]
     var rect_mask : base.u32
     var rect_offset : base.u32[..= 16]
     var packed : base.u32
@@ -173,10 +168,9 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
     eob = eob_offset.min(no_more_than: 1024)
     last = (eob ~sat- 1) & 1023
     this.lossy.eob = eob
-    if eob > 1 {
-        // The largest neighbor offset is four rows below the last
-        // coefficient. Clear just those rows plus the coded height.
-        level_end = (coded_height + 4) * 36
+    if (eob > 1) and (tx_class == COLOR_COEFF_CLASS_2D) {
+        // The furthest 2D neighbor lies two rows below this one.
+        level_end = (coded_height + 2) * 36
         while (level_index < 1296) and (level_index < level_end) {
             this.lossy.coeff_levels[level_index] = 0
             level_index += 1
@@ -189,21 +183,6 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
         }
     }
     br_model_base = COLOR_COEFF_MODEL_BR + (42 * br_size_ctx) + (21 * plane_type)
-    // The base and BR contexts share three neighboring levels. Their
-    // low nibbles hold clipped levels. The three high nibbles contribute
-    // to BR alone. Sum them before decoding the base symbol.
-    neighbor3 = 37
-    neighbor4 = 2
-    neighbor5 = 72
-    if tx_class == COLOR_COEFF_CLASS_HORIZ {
-        neighbor3 = 2
-        neighbor4 = 3
-        neighbor5 = 4
-    } else if tx_class == COLOR_COEFF_CLASS_VERT {
-        neighbor3 = 72
-        neighbor4 = 108
-        neighbor5 = 144
-    }
     // Two rectangular shapes use the square 32x32 scan but take the
     // rectangular context in their first two rows or columns, except DC.
     if (args.log2_width == 5) and (args.log2_height == 6) {
@@ -229,52 +208,39 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
     symbol = this.entropy.read_symbol!(src: args.src,
             cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, n: 3, adapt: this.adapt)
     symbol = (symbol & 3) + 1
-    i = eob
-    start = eob
+    if tx_class <> COLOR_COEFF_CLASS_2D {
+        start = this.read_line_levels!(src: args.src, eob: eob, eob_symbol: symbol,
+                horizontal: tx_class == COLOR_COEFF_CLASS_HORIZ, log2_width: coded_log2_width,
+                log2_height: coded_log2_height, base: COLOR_COEFF_MODEL_BASE +
+                (84 * size_ctx) + (42 * plane_type), br_base: br_model_base)
+        i = 0
+    } else {
+        i = eob
+        start = eob
+    }
+    // For 1D scans read_line_levels filled the nonzero list already.
     while i > 0 {
-        i ~sat-= 1
-        if tx_class == COLOR_COEFF_CLASS_2D {
-            tmp = scan_offset + i
-            word = COLOR_COEFF_SCAN[tmp.min(no_more_than: 3343)]
-            coefficient_pos = word & 1023
-            grid_pos = word >> 21
-            base_offset = (word >> 10) & 31
-            if (word & rect_mask) <> 0 {
-                base_offset = rect_offset
-            }
-        } else {
-            if tx_class == COLOR_COEFF_CLASS_HORIZ {
-                col = (i >> coded_log2_height) & 31
-                row = i & (coded_height ~sat- 1) & 31
-                coefficient_pos = ((row << coded_log2_width) + col) & 1023
-            } else {
-                coefficient_pos = i & 1023
-                col = coefficient_pos & (coded_width ~sat- 1) & 31
-                row = (coefficient_pos >> coded_log2_width) & 31
-            }
-            grid_pos = (36 * row) + col
-            if tx_class == COLOR_COEFF_CLASS_HORIZ {
-                base_offset = 26 + (5 * col.min(no_more_than: 2))
-            } else {
-                base_offset = 26 + (5 * row.min(no_more_than: 2))
-            }
-            if coefficient_pos == 0 {
-                br_offset = 0
-            } else if base_offset == 26 {
-                br_offset = 7
-            } else {
-                br_offset = 14
-            }
+        i -= 1
+        tmp = scan_offset + i
+        word = COLOR_COEFF_SCAN[tmp.min(no_more_than: 3343)]
+        coefficient_pos = word & 1023
+        grid_pos = word >> 21
+        base_offset = (word >> 10) & 31
+        if (word & rect_mask) <> 0 {
+            base_offset = rect_offset
         }
         sum = 0
         if i == last {
             level = symbol
         } else {
+            // Three neighbors contribute to both base and BR. Only
+            // the low nibbles of the last two contribute to base.
             sum = (this.lossy.coeff_levels[grid_pos + 1] as base.u32) +
                     (this.lossy.coeff_levels[grid_pos + 36] as base.u32) +
-                    (this.lossy.coeff_levels[grid_pos + neighbor3] as base.u32)
-            tmp = (((sum + (this.lossy.coeff_levels[grid_pos + neighbor4] as base.u32) +
-                    (this.lossy.coeff_levels[grid_pos + neighbor5] as base.u32)) & 15) + 1) >> 1
+                    (this.lossy.coeff_levels[grid_pos + 37] as base.u32)
+            tmp = sum + (this.lossy.coeff_levels[grid_pos + 2] as base.u32) +
+                    (this.lossy.coeff_levels[grid_pos + 72] as base.u32)
+            tmp = ((tmp & 15) + 1) >> 1
             base_mag = tmp.min(no_more_than: 4)
             if base_offset == 0 {
                 base_mag = 0
@@ -285,10 +251,8 @@ pri func tile_decoder.read_color_coefficients!(src: roslice base.u8, plane: base
             level = symbol & 3
         }
         if level > 2 {
-            if tx_class == COLOR_COEFF_CLASS_2D {
-                tmp = (word >> 15) & 15
-                br_offset = tmp.min(no_more_than: 14)
-            }
+            tmp = (word >> 15) & 15
+            br_offset = tmp.min(no_more_than: 14)
             tmp = ((sum >> 4) + 1) >> 1
             br_mag = tmp.min(no_more_than: 6)
             model = br_model_base + br_offset + br_mag
@@ -412,4 +376,83 @@ pri func tile_decoder.read_color_br!(src: roslice base.u8,
         i += 1
     }
     return level
+}
+
+// For horizontal transforms scan down each column, for vertical ones
+// across each row. Traverse in reverse. Each position sees one neighbor
+// on its own line and up to four at the same offset on other lines.
+// Until the first position of a new line, previous is the first of
+// these five neighbors. At EOB all unseen neighbors are implicitly zero.
+pri func tile_decoder.read_line_levels!(src: roslice base.u8, eob: base.u32[..= 1024],
+        eob_symbol: base.u32, horizontal: base.bool, log2_width: base.u32[..= 5],
+        log2_height: base.u32[..= 5], base: base.u32[..= 536], br_base: base.u32[..= 725]) base.u32 {
+    var context_rows : array[32] base.u32
+    var pending : base.u32
+    var previous : base.u32[..= 255]
+    var inner : base.u32[..= 31]
+    var inner_mask : base.u32[..= 31]
+    var inner_shift : base.u32[..= 5]
+    var i : base.u32[..= 1024]
+    var outer : base.u32
+    var pos : base.u32[..= 1023]
+    var start : base.u32
+    var symbol : base.u32
+    var level : base.u32
+    var sum : base.u32
+    var mag : base.u32
+    var model : base.u32[..= 745]
+    var offset : base.u32[..= 14]
+
+    inner_shift = args.log2_width
+    if args.horizontal {
+        inner_shift = args.log2_height
+    }
+    inner_mask = ((1 as base.u32) << inner_shift) ~sat- 1
+    start = args.eob
+    i = args.eob
+    while i > 0 {
+        i -= 1
+        inner = i & inner_mask
+        outer = i >> inner_shift
+        pos = i & 1023
+        if args.horizontal {
+            pos = ((inner << args.log2_width) + outer) & 1023
+        }
+        pending = context_rows[inner]
+        sum = pending & 511
+        if inner <> inner_mask {
+            sum += previous
+        }
+        symbol = args.eob_symbol
+        if (i + 1) <> args.eob {
+            mag = ((sum & 15) + 1) >> 1
+            model = args.base + 26 + (5 * outer.min(no_more_than: 2)) + mag.min(no_more_than: 4)
+            symbol = this.entropy.read_four!(src: args.src,
+                    cdf: this.lossy.coeff_cdf[model][..] as ptr array[15] base.u16, adapt: this.adapt)
+        }
+        level = symbol & 3
+        if level == 3 {
+            offset = 14
+            if pos == 0 {
+                offset = 0
+            } else if outer == 0 {
+                offset = 7
+            }
+            mag = ((sum >> 4) + 1) >> 1
+            model = args.br_base + offset + mag.min(no_more_than: 6)
+            level ~sat+= this.read_color_br!(src: args.src, model: model)
+        }
+        // A 9-bit field holds the sum for one future line. Add both
+        // level and base symbol to lines 1 and 2, only the base to
+        // lines 3 and 4. The multipliers are 1 + 2^9 and 2^18 + 2^27.
+        // A pending field is at most 2*15*16 + 4*3 = 492. The final
+        // field holds just one base symbol and fits in bits 27..28.
+        // After adding previous, the low nibble sums at most 5*3.
+        previous = ((level & 15) << 4) + (symbol & 3)
+        context_rows[inner] = (pending >> 9) + (previous * 513) + ((symbol & 3) * 0x804_0000)
+        // As in the 2D scan, i + 1 <= start <= eob <= 1024.
+        this.lossy.residual[(start ~mod- 1) & 1023] = (((level & 15) << 10) | pos) as base.i32
+        start ~mod-= level.min(no_more_than: 1)
+    }
+    return start
 }

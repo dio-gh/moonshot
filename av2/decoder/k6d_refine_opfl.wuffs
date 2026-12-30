@@ -1,0 +1,1035 @@
+// AV2 1.0 optical flow refinement: §7.13.3.7 (OpflMvs / MvDeltas
+// initialization), §7.13.3.8 predict optflow block (decisions and subblock
+// layout), §7.13.3.9 get optflow based mv, §7.13.3.10 optflow difference,
+// §7.13.3.11 compute gradient and §7.13.3.12 compute optflow motion vector
+// (with divide_and_round_array and §7.13.3.22 resolve_divisor).
+//
+// Interpolation is not done here. The caller produces:
+//  - the BILINEAR Preds[ 0 ] / Preds[ 1 ] of §7.13.3.13 make inter
+//    predictions (isCompound = 0 rounding, so no fractional bits) at the
+//    original mvs for the luma block, consumed by opfl_sad_check? and
+//    opfl_compute?;
+//  - afterwards, the final EIGHTTAP_SHARP compound predictions of
+//    §7.13.3.14 for each sw x sh subblock with the refined vectors
+//    opfl_mv( ) (prescaled = 1), which the blending owner combines.
+//
+// Value ranges used for the exact clamps (BitDepth <= 12, |dist| <= 2):
+//   src = Clip1( pred ) in [0, 4095];
+//   |tmp| <= Round2( 3 * 4095, 4 ) = 768 (also 3 * 255 = 765 at 8 bits);
+//   |pDiff| <= Round2( 4095, 4 ) = 256;
+//   |temp| <= 2 * 47 * 1536 = 144384, so |xGrad|, |yGrad| <= 1128;
+//   su2, sv2 <= 64 * 1128^2 + 64 = 81434688 < 2^27, and |suv|, |suw|,
+//   |svw| <= 64 * 1128^2 < 2^27; Round2 never increases a magnitude.
+
+// ---------------------------------------------------------------------------
+// §7.13.3.7 initialization.
+
+// opfl_init_block? is the first step of §7.13.3.7 for plane 0 when
+// useOptflowRefinement == 1: OpflMvs[ (i2 + i) >> 2 ][ (j2 + j) >> 2 ] =
+// mvs * 2 and MvDeltas = 0 for i2 < h, j2 < w (step 4). (i, j) is the
+// subblock offset within the inter block and (w, h) its size (luma
+// samples, i + h <= 256, j + w <= 256). It also records the region that
+// opfl_compute? may write.
+pri func refine_ctx.opfl_init_block!(i: base.u32, j: base.u32, w: base.u32, h: base.u32,
+        mv0_row: base.i32, mv0_col: base.i32, mv1_row: base.i32, mv1_col: base.i32) base.status {
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+    var b2 : base.u64[..= 0xFFFF_FFFF]
+    var b3 : base.u64[..= 0xFFFF_FFFF]
+    var i0 : base.u32[..= 255]
+    var j0 : base.u32[..= 255]
+    var ei : base.u32[..= 256]
+    var ej : base.u32[..= 256]
+
+    this.oi_valid = false
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if (args.i > 255) or (args.j > 255) or (args.w < 1) or (args.h < 1) or
+            (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    if ((args.i + args.h) > 256) or ((args.j + args.w) > 256) {
+        return "#refine bad argument"
+    }
+    i0 = args.i.min(no_more_than: 255)
+    j0 = args.j.min(no_more_than: 255)
+    ei = this.region_end(start: args.i, size: args.h)
+    ej = this.region_end(start: args.j, size: args.w)
+    b0 = this.bias_i32(v: args.mv0_row)
+    b1 = this.bias_i32(v: args.mv0_col)
+    b2 = this.bias_i32(v: args.mv1_row)
+    b3 = this.bias_i32(v: args.mv1_col)
+    if (not this.mv_ok(b: b0)) or (not this.mv_ok(b: b1)) or
+            (not this.mv_ok(b: b2)) or (not this.mv_ok(b: b3)) {
+        return "#refine bad argument"
+    }
+    this.store_grid!(which: 1, i0: i0, j0: j0, ei: ei, ej: ej,
+            v0: this.mv_twice(b: b0), v1: this.mv_twice(b: b1),
+            v2: this.mv_twice(b: b2), v3: this.mv_twice(b: b3))
+    this.oi_i = i0
+    this.oi_j = j0
+    this.oi_end_i = ei
+    this.oi_end_j = ej
+    this.oi_valid = true
+    return ok
+}
+
+// mv_twice returns 2 * mv + 2^31 for a biased (mv + 2^31) component that
+// passed mv_ok.
+pri func refine_ctx.mv_twice(b: base.u64) base.u32 {
+    return ((2 * (this.mv_clamp(b: args.b) as base.u64)) - 0x8000_0000) as base.u32
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.8 decisions.
+
+// opfl_sad_check? is the TIP / build TIP early exit of §7.13.3.8 (only
+// used when tipPred == 1 or fromBuildTip == 1, plane 0): sad = get_sad( w,
+// h, 0 ) >> (BitDepth - 8) on the make inter predictions output; when sad <
+// sadThresh (15 if TipFrameMode == TIP_FRAME_AS_OUTPUT, else 6) the
+// caller predicts the block with the unrefined mvs (predict subblock,
+// prescaled = 0, isCompound = 1, useOptflowRefinement = 0) and stops.
+// Result: opfl_skip( ).
+pri func refine_ctx.opfl_sad_check!(pred0: roslice base.u8, pred1: roslice base.u8, stride: base.u32,
+        w: base.u32, h: base.u32) base.status {
+    var ww : base.u32[..= 256]
+    var hh : base.u32[..= 256]
+    var sad : base.u64
+    var thr : base.u64[..= 15]
+
+    this.o_have_skip = false
+    this.o_skip = false
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if (args.w < 1) or (args.h < 1) or (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    ww = args.w.min(no_more_than: 256)
+    hh = args.h.min(no_more_than: 256)
+    if not this.buf_ok(n: args.pred0.length(), stride: args.stride, w: ww, h: hh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    if not this.buf_ok(n: args.pred1.length(), stride: args.stride, w: ww, h: hh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    sad = this.get_sad!(p0: args.pred0, p1: args.pred1, stride: args.stride.min(no_more_than: 0x100_0000),
+            w: ww, h: hh, ds: 0)
+    sad = sad >> this.bd8
+    thr = 6
+    if this.tip_as_output {
+        thr = 15
+    }
+    this.o_skip = sad < thr
+    this.o_have_skip = true
+    return ok
+}
+
+// opfl_skip is 1 when the last opfl_sad_check? found sad < sadThresh.
+pri func refine_ctx.opfl_skip() base.u32[..= 1] {
+    if this.o_have_skip and this.o_skip {
+        return 1
+    }
+    return 0
+}
+
+// opfl_layout? derives the §7.13.3.8 subblock layout and reference area
+// handling for the block (x, y, w, h) of plane:
+//  - lumaN = ( (h << subY) <= 8 && (w << subX) <= 8 && use4x4 ) ? 4 : 8
+//    with use4x4 = !tipPred && !fromBuildTip; sw = Max( 4, lumaN >> subX ),
+//    sh = Max( 4, lumaN >> subY ).
+//  - opfl_block_ref_area( ): call ref_area_single? for the whole block
+//    (plane 0, x, y, w, h, mvs) before the subblocks (the "!useRefArea &&
+//    tipPred && useRefinemv" and "!useRefArea && fromBuildTip" steps).
+//  - opfl_set_ref_area( ): setRefArea, call ref_area_single? for every
+//    subblock (plane, x + j2, y + i2, sw, sh, mvs).
+//  - opfl_subblock_use_ref_area( ): the useRefArea passed to predict
+//    subblock for the subblocks (useRefArea || setRefArea).
+pri func refine_ctx.opfl_layout!(plane: base.u32, w: base.u32, h: base.u32, tip_pred: base.bool,
+        from_build_tip: base.bool, use_refinemv: base.bool, use_ref_area: base.bool) base.status {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var ww : base.u32[..= 256]
+    var hh : base.u32[..= 256]
+    var luma_n : base.u32[..= 8]
+    var sw : base.u32[..= 8]
+    var sh : base.u32[..= 8]
+    var ura : base.bool
+    var block_ra : base.bool
+    var set_ra : base.bool
+
+    this.l_valid = false
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if args.plane > 2 {
+        return "#refine bad argument"
+    }
+    if (args.w < 1) or (args.h < 1) or (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    ww = args.w.min(no_more_than: 256)
+    hh = args.h.min(no_more_than: 256)
+    if args.plane > 0 {
+        sx = this.sub_x
+        sy = this.sub_y
+    }
+    luma_n = 8
+    if ((hh << sy) <= 8) and ((ww << sx) <= 8) and (not args.tip_pred) and (not args.from_build_tip) {
+        luma_n = 4
+    }
+    sw = luma_n >> sx
+    sw = sw.max(no_less_than: 4)
+    sh = luma_n >> sy
+    sh = sh.max(no_less_than: 4)
+    ura = args.use_ref_area
+    block_ra = (not ura) and ((args.tip_pred and args.use_refinemv) or args.from_build_tip)
+    if block_ra {
+        ura = true
+    }
+    set_ra = (not ura) and (not args.from_build_tip) and
+            (args.tip_pred or (args.plane > 0) or ((sh == 8) and (sw == 8)))
+    this.l_luma_n = luma_n
+    this.l_sw = sw
+    this.l_sh = sh
+    this.l_block_ref_area = block_ra
+    this.l_set_ref_area = set_ra
+    this.l_sub_use_ref_area = ura or set_ra
+    this.l_valid = true
+    return ok
+}
+
+pri func refine_ctx.opfl_luma_n() base.u32 {
+    return this.l_luma_n
+}
+
+pri func refine_ctx.opfl_sub_w() base.u32 {
+    return this.l_sw
+}
+
+pri func refine_ctx.opfl_sub_h() base.u32 {
+    return this.l_sh
+}
+
+pri func refine_ctx.opfl_block_ref_area() base.u32[..= 1] {
+    if this.l_valid and this.l_block_ref_area {
+        return 1
+    }
+    return 0
+}
+
+pri func refine_ctx.opfl_set_ref_area() base.u32[..= 1] {
+    if this.l_valid and this.l_set_ref_area {
+        return 1
+    }
+    return 0
+}
+
+pri func refine_ctx.opfl_subblock_use_ref_area() base.u32[..= 1] {
+    if this.l_valid and this.l_sub_use_ref_area {
+        return 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.9 get optflow based mv.
+
+// opfl_compute? is the get optflow based mv process of §7.13.3.9 for the
+// luma subblock at offset (opt_x, opt_y) = (optX, optY) within the inter
+// block, of size w x h, with optical flow block size n (lumaN, 4 or 8):
+//  - pred0, pred1: Preds[ 0 ], Preds[ 1 ] of make inter predictions for the
+//    w x h block (little-endian signed 32-bit, no fractional bits), row
+//    stride stride (in samples);
+//  - dist0, dist1: get_relative_dist( OrderHint, OrderHints[ refFrames[ i ]
+//    ] ) (-127 ..= 127);
+//  - mvs: the motion vectors given to predict optflow block (1/8 sample).
+// It updates OpflMvs and MvDeltas for each n x n block whose determinant is
+// positive and leaves the others as set by opfl_init_block? (which must
+// cover the region). A zero distance returns early with nothing changed
+// (opfl_zero_distance( ) == 1), as the spec does.
+// w and h must be multiples of n ("#refine unsupported" otherwise; every
+// AV2 block for which use_optflow can be set satisfies this).
+pri func refine_ctx.opfl_compute!(pred0: roslice base.u8, pred1: roslice base.u8, stride: base.u32,
+        opt_x: base.u32, opt_y: base.u32, w: base.u32, h: base.u32, n: base.u32,
+        dist0: base.i32, dist1: base.i32,
+        mv0_row: base.i32, mv0_col: base.i32, mv1_row: base.i32, mv1_col: base.i32) base.status {
+    var nn : base.u32[..= 8]
+    var ww : base.u32[..= 256]
+    var hh : base.u32[..= 256]
+    var ox : base.u32[..= 255]
+    var oy : base.u32[..= 255]
+    var st : base.u64[..= 0x100_0000]
+    var db0 : base.u64[..= 0xFFFF_FFFF]
+    var db1 : base.u64[..= 0xFFFF_FFFF]
+    var a0 : base.u64[..= 0x8000_0000]
+    var a1 : base.u64[..= 0x8000_0000]
+    var d0m : base.u32[..= 2]
+    var d1m : base.u32[..= 2]
+    var d0n : base.bool
+    var d1n : base.bool
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+    var b2 : base.u64[..= 0xFFFF_FFFF]
+    var b3 : base.u64[..= 0xFFFF_FFFF]
+    var ti : base.u32[..= 0x110]
+    var tii : base.u32[..= 255]
+    var tj : base.u32[..= 0x110]
+    var tjj : base.u32[..= 255]
+    var th : base.u32[..= 16]
+    var tw : base.u32[..= 16]
+    var ib : base.u32[..= 0x18]
+    var ibb : base.u32[..= 15]
+    var jb : base.u32[..= 0x18]
+    var jbb : base.u32[..= 15]
+    var r4 : base.u32[..= 63]
+    var c4 : base.u32[..= 63]
+    var t : base.u32
+
+    this.o_solved = 0
+    this.o_singular = 0
+    this.o_zero_dist = false
+    if not this.configured {
+        return "#refine not configured"
+    }
+    if args.n == 4 {
+        nn = 4
+    } else if args.n == 8 {
+        nn = 8
+    } else {
+        return "#refine bad argument"
+    }
+    if (args.w < 1) or (args.h < 1) or (args.w > 256) or (args.h > 256) {
+        return "#refine bad argument"
+    }
+    if (args.opt_x > 255) or (args.opt_y > 255) {
+        return "#refine bad argument"
+    }
+    ww = args.w.min(no_more_than: 256)
+    hh = args.h.min(no_more_than: 256)
+    ox = args.opt_x.min(no_more_than: 255)
+    oy = args.opt_y.min(no_more_than: 255)
+    if ((ox + ww) > 256) or ((oy + hh) > 256) {
+        return "#refine bad argument"
+    }
+    if ((ww % nn.max(no_less_than: 1)) <> 0) or ((hh % nn.max(no_less_than: 1)) <> 0) {
+        return "#refine unsupported"
+    }
+    if not this.oi_valid {
+        return "#refine bad state"
+    }
+    if (oy < this.oi_i) or ((oy + hh) > this.oi_end_i) or
+            (ox < this.oi_j) or ((ox + ww) > this.oi_end_j) {
+        return "#refine bad state"
+    }
+    if args.stride > 0x100_0000 {
+        return "#refine bad argument"
+    }
+    st = args.stride as base.u64
+    if not this.buf_ok(n: args.pred0.length(), stride: args.stride, w: ww, h: hh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    if not this.buf_ok(n: args.pred1.length(), stride: args.stride, w: ww, h: hh, elem_bytes: 4) {
+        return "#refine buffer too small"
+    }
+    db0 = this.bias_i32(v: args.dist0)
+    db1 = this.bias_i32(v: args.dist1)
+    if (db0 < 0x7FFF_FF81) or (db0 > 0x8000_007F) or (db1 < 0x7FFF_FF81) or (db1 > 0x8000_007F) {
+        return "#refine bad argument"
+    }
+    b0 = this.bias_i32(v: args.mv0_row)
+    b1 = this.bias_i32(v: args.mv0_col)
+    b2 = this.bias_i32(v: args.mv1_row)
+    b3 = this.bias_i32(v: args.mv1_col)
+    if (not this.mv_ok(b: b0)) or (not this.mv_ok(b: b1)) or
+            (not this.mv_ok(b: b2)) or (not this.mv_ok(b: b3)) {
+        return "#refine bad argument"
+    }
+
+    // "If dist[ 0 ] is equal to 0 or dist[ 1 ] is equal to 0, the process
+    // terminates immediately."
+    if (db0 == 0x8000_0000) or (db1 == 0x8000_0000) {
+        this.o_zero_dist = true
+        return ok
+    }
+    // Scaled distances: ( +-1, +-1 ) when |dist0| == |dist1|, ( +-2, +-1 )
+    // when |dist0| > |dist1|, else ( +-1, +-2 ), keeping the signs.
+    if db0 >= 0x8000_0000 {
+        a0 = db0 - 0x8000_0000
+        d0n = false
+    } else {
+        a0 = 0x8000_0000 - db0
+        d0n = true
+    }
+    if db1 >= 0x8000_0000 {
+        a1 = db1 - 0x8000_0000
+        d1n = false
+    } else {
+        a1 = 0x8000_0000 - db1
+        d1n = true
+    }
+    if a0 == a1 {
+        d0m = 1
+        d1m = 1
+    } else if a0 > a1 {
+        d0m = 2
+        d1m = 1
+    } else {
+        d0m = 1
+        d1m = 2
+    }
+
+    // The gradients of §7.13.3.11 never cross a 16x16 unit boundary
+    // (jStart / jEnd, iStart / iEnd) and every n x n block lies in one unit,
+    // so the work is done one 16x16 unit at a time; the n x n blocks write
+    // disjoint OpflMvs / MvDeltas entries, so the order does not matter.
+    ti = 0
+    while ti < 256 {
+        if hh <= ti {
+            break
+        }
+        t = hh - ti
+        th = t.min(no_more_than: 16)
+        tii = ti
+        ti += 16
+        tj = 0
+        while tj < 256 {
+            if ww <= tj {
+                break
+            }
+            t = ww - tj
+            tw = t.min(no_more_than: 16)
+            tjj = tj
+            tj += 16
+            this.opfl_fill!(p0: args.pred0, p1: args.pred1,
+                    base: ((tii as base.u64) * st) + (tjj as base.u64), stride: st,
+                    th: th, tw: tw, d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n)
+            this.opfl_grad!(th: th, tw: tw)
+            ib = 0
+            while ib < 16 {
+                if th <= ib {
+                    break
+                }
+                ibb = ib
+                ib += nn
+                jb = 0
+                while jb < 16 {
+                    if tw <= jb {
+                        break
+                    }
+                    jbb = jb
+                    jb += nn
+                    r4 = this.cell(a: oy, b: tii, c: ibb)
+                    c4 = this.cell(a: ox, b: tjj, c: jbb)
+                    this.opfl_solve!(ib: ibb, jb: jbb, n: nn, dst: (r4 * 64) + c4,
+                            d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n,
+                            m0: b0, m1: b1, m2: b2, m3: b3)
+                }
+            }
+        }
+    }
+    return ok
+}
+
+// cell returns (a + b + c) >> 2, the 4x4 index of an optical flow block
+// (exact clamp: the validated region keeps a + b + c <= 255).
+pri func refine_ctx.cell(a: base.u32[..= 255], b: base.u32[..= 255], c: base.u32[..= 15]) base.u32[..= 63] {
+    var s : base.u32[..= 0x20F]
+
+    s = (args.a + args.b + args.c) >> 2
+    return s.min(no_more_than: 63)
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.10 optflow difference and §7.13.3.11 compute gradient, for one
+// gradient unit of th x tw samples starting at element base of the
+// prediction buffers.
+
+pri func refine_ctx.opfl_fill!(p0: roslice base.u8, p1: roslice base.u8,
+        base: base.u64[..= 0x1_0000_0000], stride: base.u64[..= 0x100_0000],
+        th: base.u32[..= 16], tw: base.u32[..= 16],
+        d0m: base.u32[..= 2], d0n: base.bool, d1m: base.u32[..= 2], d1n: base.bool) {
+    var i : base.u32[..= 16]
+    var ii : base.u32[..= 15]
+    var j : base.u32[..= 16]
+    var jj : base.u32[..= 15]
+    var row : base.u64[..= 0x1_1000_0000]
+    var k : base.u32[..= 255]
+    var s0 : base.u32[..= 4095]
+    var s1 : base.u32[..= 4095]
+    var a : base.u32[..= 8190]
+    var b : base.u32[..= 8190]
+    var pa : base.u32[..= 8190]
+    var pb : base.u32[..= 8190]
+    var na : base.u32[..= 8190]
+    var nb : base.u32[..= 8190]
+
+    i = 0
+    while i < 16 {
+        if i >= args.th {
+            break
+        }
+        ii = i
+        i += 1
+        row = args.base + ((ii as base.u64) * args.stride)
+        j = 0
+        while j < 16 {
+            if j >= args.tw {
+                break
+            }
+            jj = j
+            j += 1
+            s0 = this.rd_clip1(s: args.p0, k: row + (jj as base.u64))
+            s1 = this.rd_clip1(s: args.p1, k: row + (jj as base.u64))
+            k = (ii * 16) + jj
+            // tmp = Round2Signed( dist[ 0 ] * src0 - dist[ 1 ] * src1,
+            // BitDepth - 8 ), split into its positive and negative parts.
+            a = args.d0m * s0
+            b = args.d1m * s1
+            pa = 0
+            na = 0
+            pb = 0
+            nb = 0
+            if args.d0n {
+                na = a
+            } else {
+                pa = a
+            }
+            if args.d1n {
+                pb = b
+            } else {
+                nb = b
+            }
+            this.o_tmp[k] = this.rs16(pos: pa + pb, neg: na + nb)
+            // pDiff = Round2Signed( src0 - src1, BitDepth - 8 ).
+            this.o_pd[k] = this.rs16(pos: s0, neg: s1)
+        }
+    }
+}
+
+// rs16 returns Round2Signed( pos - neg, BitDepth - 8 ) + 0x8000 (exact
+// clamp: the result is within +-768).
+pri func refine_ctx.rs16(pos: base.u32[..= 0x40_0000], neg: base.u32[..= 0x40_0000]) base.u16 {
+    var d : base.u32
+    var half : base.u32
+    var r : base.u32
+
+    // d is a signed difference in two's complement. Before shifting,
+    // positive values add half, negative values add half - 1 to break
+    // ties away from zero. At shift zero both adjustments are zero.
+    // The 2^23 bias is divisible by 2^bd8 and exceeds both magnitudes.
+    d = args.pos ~mod- args.neg
+    half = ((1 as base.u32) << this.bd8) >> 1
+    r = ((d ~mod+ 0x80_0000) ~mod+ (half ~sat- (d >> 31))) >> this.bd8
+    r = r ~sat- (((0x80_0000 as base.u32) >> this.bd8) ~mod- 0x8000)
+    return r.max(no_less_than: 1).min(no_more_than: 0xFFFF) as base.u16
+}
+
+// rg7 returns Round2Signed( temp, 7 ) + 0x8000 for temp = pos - neg,
+// doubled first when dbl (exact clamp: the result is within +-1128).
+pri func refine_ctx.rg7(pos: base.u32[..= 0x40_0000], neg: base.u32[..= 0x40_0000], dbl: base.bool) base.u16 {
+    var d : base.u32
+    var r : base.u32
+
+    d = args.pos ~mod- args.neg
+    if args.dbl {
+        d ~mod+= d
+    }
+    // Same rounding as rs16. |d| <= 2^23. The bias contributes 65536
+    // after shifting. Retain the output bias of 32768 and saturate the
+    // mathematical result to [-32767, 32767] even for overrange inputs.
+    r = ((d ~mod+ 0x80_0040) ~mod- (d >> 31)) >> 7
+    r = r ~sat- 0x8000
+    return r.max(no_less_than: 1).min(no_more_than: 0xFFFF) as base.u16
+}
+
+// opfl_grad! is §7.13.3.11 within one th x tw gradient unit:
+//   temp = 42 * (tmp[ next ] - tmp[ prev ]) - 5 * (tmp[ next2 ] - tmp[ prev2 ]),
+//   doubled at the unit edges, Grad = Round2Signed( temp, 7 ).
+// With tmp stored as t = tmp + 0x8000 the bias cancels:
+//   temp = (42 * t[ next ] + 5 * t[ prev2 ]) - (42 * t[ prev ] + 5 * t[ next2 ]).
+pri func refine_ctx.opfl_grad!(th: base.u32[..= 16], tw: base.u32[..= 16]) {
+    var th1 : base.u32[..= 15]
+    var tw1 : base.u32[..= 15]
+    var i : base.u32[..= 16]
+    var ii : base.u32[..= 15]
+    var j : base.u32[..= 16]
+    var jj : base.u32[..= 15]
+    var k : base.u32[..= 255]
+    var t : base.u32[..= 17]
+    var p1 : base.u32[..= 15]
+    var p2 : base.u32[..= 15]
+    var n1 : base.u32[..= 15]
+    var n2 : base.u32[..= 15]
+    var pos : base.u32[..= 0x40_0000]
+    var neg : base.u32[..= 0x40_0000]
+
+    th1 = args.th.max(no_less_than: 1) - 1
+    tw1 = args.tw.max(no_less_than: 1) - 1
+    i = 0
+    while i < 16 {
+        if i >= args.th {
+            break
+        }
+        ii = i
+        i += 1
+        j = 0
+        while j < 16 {
+            if j >= args.tw {
+                break
+            }
+            jj = j
+            j += 1
+            k = (ii * 16) + jj
+
+            // Horizontal: jPrev = Max( j - 1, jStart ), jPrev2 = Max( j - 2,
+            // jStart ), jNext = Min( j + 1, jEnd ), jNext2 = Min( j + 2,
+            // jEnd ), with jStart = 0 and jEnd = tw - 1 here.
+            p1 = 0
+            if jj >= 1 {
+                p1 = jj - 1
+            }
+            p2 = 0
+            if jj >= 2 {
+                p2 = jj - 2
+            }
+            t = jj + 1
+            n1 = t.min(no_more_than: tw1)
+            t = jj + 2
+            n2 = t.min(no_more_than: tw1)
+            pos = (42 * (this.o_tmp[(ii * 16) + n1] as base.u32)) + (5 * (this.o_tmp[(ii * 16) + p2] as base.u32))
+            neg = (42 * (this.o_tmp[(ii * 16) + p1] as base.u32)) + (5 * (this.o_tmp[(ii * 16) + n2] as base.u32))
+            this.o_gx[k] = this.rg7(pos: pos, neg: neg, dbl: ((jj + 1) > tw1) or (jj < 1))
+
+            // Vertical, likewise with iStart = 0 and iEnd = th - 1.
+            p1 = 0
+            if ii >= 1 {
+                p1 = ii - 1
+            }
+            p2 = 0
+            if ii >= 2 {
+                p2 = ii - 2
+            }
+            t = ii + 1
+            n1 = t.min(no_more_than: th1)
+            t = ii + 2
+            n2 = t.min(no_more_than: th1)
+            pos = (42 * (this.o_tmp[(n1 * 16) + jj] as base.u32)) + (5 * (this.o_tmp[(p2 * 16) + jj] as base.u32))
+            neg = (42 * (this.o_tmp[(p1 * 16) + jj] as base.u32)) + (5 * (this.o_tmp[(n2 * 16) + jj] as base.u32))
+            this.o_gy[k] = this.rg7(pos: pos, neg: neg, dbl: ((ii + 1) > th1) or (ii < 1))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §7.13.3.12 compute optflow motion vector.
+
+// opfl_solve! handles the n x n block at (ib, jb) of the current gradient
+// unit and writes the OpflMvs / MvDeltas entry dst (= row4 * 64 + col4).
+// m0 .. m3 are mvs[ list ][ comp ] biased by 2^31 (validated with mv_ok).
+pri func refine_ctx.opfl_solve!(ib: base.u32[..= 15], jb: base.u32[..= 15], n: base.u32[..= 8],
+        dst: base.u32[..= 4095], d0m: base.u32[..= 2], d0n: base.bool, d1m: base.u32[..= 2], d1n: base.bool,
+        m0: base.u64, m1: base.u64, m2: base.u64, m3: base.u64) {
+    var i : base.u32[..= 8]
+    var ii : base.u32[..= 7]
+    var j : base.u32[..= 8]
+    var jj : base.u32[..= 7]
+    var k : base.u32[..= 400]
+    var g : base.u32[..= 0xFFFF]
+    var um : base.u32[..= 0x8000]
+    var vm : base.u32[..= 0x8000]
+    var wm : base.u32[..= 0x8000]
+    var un : base.bool
+    var vn : base.bool
+    var wn : base.bool
+    var p : base.u64[..= 0x4000_0000]
+    var su2 : base.u64
+    var sv2 : base.u64
+    var suv_p : base.u64
+    var suv_n : base.u64
+    var suw_p : base.u64
+    var suw_n : base.u64
+    var svw_p : base.u64
+    var svw_n : base.u64
+    var su2c : base.u64[..= 0x800_0000]
+    var sv2c : base.u64[..= 0x800_0000]
+    var xa : base.u64[..= 0x800_0000]
+    var xb : base.u64[..= 0x800_0000]
+    var suvm : base.u64[..= 0x800_0000]
+    var suwm : base.u64[..= 0x800_0000]
+    var svwm : base.u64[..= 0x800_0000]
+    var suvn : base.bool
+    var suwn : base.bool
+    var svwn : base.bool
+    var ms : base.u32[..= 0x80]
+    var mm : base.u32[..= 0x80]
+    var redbit : base.u32[..= 62]
+    var t : base.u64
+    var det_a : base.u64[..= 0x40_0000_0000_0000]
+    var det_b : base.u64[..= 0x40_0000_0000_0000]
+    var det : base.u64[..= 0x40_0000_0000_0000]
+    var t1 : base.u64[..= 0x40_0000_0000_0000]
+    var t2 : base.u64[..= 0x40_0000_0000_0000]
+    var s2n : base.bool
+    var x1p : base.u64[..= 0x40_0000_0000_0000]
+    var x1n : base.u64[..= 0x40_0000_0000_0000]
+    var x2p : base.u64[..= 0x40_0000_0000_0000]
+    var x2n : base.u64[..= 0x40_0000_0000_0000]
+    var s0p : base.u64[..= 0x80_0000_0000_0000]
+    var s0n : base.u64[..= 0x80_0000_0000_0000]
+    var s1p : base.u64[..= 0x80_0000_0000_0000]
+    var s1n : base.u64[..= 0x80_0000_0000_0000]
+    var dn : base.u32[..= 63]
+    var e : base.u64
+    var f : base.u32[..= 128]
+    var ft : base.u64
+    var dinv : base.u64[..= 512]
+    var dmsb : base.u32[..= 9]
+    var den_shift : base.u32[..= 72]
+    var res0 : base.u64[..= 0x30_0000]
+    var res1 : base.u64[..= 0x30_0000]
+    var o : base.u32[..= 16380]
+    var dl : base.u32[..= 32]
+
+    // Statistics: su2, sv2, suv, suw, svw (signed sums kept as separate
+    // positive and negative parts; all far below 2^64, so ~mod+ is exact).
+    i = 0
+    while i < 8 {
+        if i >= args.n {
+            break
+        }
+        ii = i
+        i += 1
+        j = 0
+        while j < 8 {
+            if j >= args.n {
+                break
+            }
+            jj = j
+            j += 1
+            k = ((args.ib + ii) * 16) + (args.jb + jj)
+            g = this.o_gx[k] as base.u32
+            if g >= 0x8000 {
+                um = g - 0x8000
+                un = false
+            } else {
+                um = 0x8000 - g
+                un = true
+            }
+            g = this.o_gy[k] as base.u32
+            if g >= 0x8000 {
+                vm = g - 0x8000
+                vn = false
+            } else {
+                vm = 0x8000 - g
+                vn = true
+            }
+            g = this.o_pd[k] as base.u32
+            if g >= 0x8000 {
+                wm = g - 0x8000
+                wn = false
+            } else {
+                wm = 0x8000 - g
+                wn = true
+            }
+            su2 ~mod+= (um * um) as base.u64
+            sv2 ~mod+= (vm * vm) as base.u64
+            p = (um * vm) as base.u64
+            if (un and (not vn)) or (vn and (not un)) {
+                suv_n ~mod+= p
+            } else {
+                suv_p ~mod+= p
+            }
+            p = (um * wm) as base.u64
+            if (un and (not wn)) or (wn and (not un)) {
+                suw_n ~mod+= p
+            } else {
+                suw_p ~mod+= p
+            }
+            p = (vm * wm) as base.u64
+            if (vn and (not wn)) or (wn and (not vn)) {
+                svw_n ~mod+= p
+            } else {
+                svw_p ~mod+= p
+            }
+        }
+    }
+    // su2 += n * n, sv2 += n * n.
+    su2 ~mod+= (args.n * args.n) as base.u64
+    sv2 ~mod+= (args.n * args.n) as base.u64
+
+    // Exact clamps (all < 2^27, see the file header), then signed values.
+    su2c = su2.min(no_more_than: 0x800_0000)
+    sv2c = sv2.min(no_more_than: 0x800_0000)
+    xa = suv_p.min(no_more_than: 0x800_0000)
+    xb = suv_n.min(no_more_than: 0x800_0000)
+    if xa >= xb {
+        suvm = xa - xb
+        suvn = false
+    } else if xb > xa {
+        suvm = xb - xa
+        suvn = true
+    }
+    xa = suw_p.min(no_more_than: 0x800_0000)
+    xb = suw_n.min(no_more_than: 0x800_0000)
+    if xa >= xb {
+        suwm = xa - xb
+        suwn = false
+    } else if xb > xa {
+        suwm = xb - xa
+        suwn = true
+    }
+    xa = svw_p.min(no_more_than: 0x800_0000)
+    xb = svw_n.min(no_more_than: 0x800_0000)
+    if xa >= xb {
+        svwm = xa - xb
+        svwn = false
+    } else if xb > xa {
+        svwm = xb - xa
+        svwn = true
+    }
+
+    // maxMultMsb = Max( msbSu2 + msbSv2, msbSv2 + msbSuw, msbSuv + msbSvw,
+    // msbSu2 + msbSvw, msbSuv + msbSuw ) with msbX = 1 + GetMsb( Abs( X ) ).
+    mm = (2 + this.msb64(x: su2c)) + this.msb64(x: sv2c)
+    ms = (2 + this.msb64(x: sv2c)) + this.msb64(x: suwm)
+    mm = mm.max(no_less_than: ms)
+    ms = (2 + this.msb64(x: suvm)) + this.msb64(x: svwm)
+    mm = mm.max(no_less_than: ms)
+    ms = (2 + this.msb64(x: su2c)) + this.msb64(x: svwm)
+    mm = mm.max(no_less_than: ms)
+    ms = (2 + this.msb64(x: suvm)) + this.msb64(x: suwm)
+    mm = mm.max(no_less_than: ms)
+    // redbit = Max( 0, maxMultMsb - MAX_LS_BITS + 3 ) >> 1, MAX_LS_BITS = 26.
+    redbit = 0
+    if mm > 23 {
+        redbit = (mm - 23) >> 1
+    }
+    // Round2Signed( ., redbit ) on each (magnitudes; Round2 never grows a
+    // magnitude, so the clamps are exact).
+    t = this.round2(x: su2c, n: redbit)
+    su2c = t.min(no_more_than: 0x800_0000)
+    t = this.round2(x: sv2c, n: redbit)
+    sv2c = t.min(no_more_than: 0x800_0000)
+    t = this.round2(x: suvm, n: redbit)
+    suvm = t.min(no_more_than: 0x800_0000)
+    t = this.round2(x: suwm, n: redbit)
+    suwm = t.min(no_more_than: 0x800_0000)
+    t = this.round2(x: svwm, n: redbit)
+    svwm = t.min(no_more_than: 0x800_0000)
+
+    // det = su2 * sv2 - suv * suv; stop when det <= 0.
+    det_a = su2c * sv2c
+    det_b = suvm * suvm
+    if det_a <= det_b {
+        this.o_singular ~mod+= 1
+        return nothing
+    }
+    det = det_a - det_b
+
+    // sol[ 0 ] = sv2 * suw - suv * svw, sol[ 1 ] = su2 * svw - suv * suw,
+    // each as positive part s?p and negative part s?n.
+    t1 = sv2c * suwm
+    t2 = suvm * svwm
+    s2n = (suvn and (not svwn)) or (svwn and (not suvn))
+    x1p = 0
+    x1n = 0
+    x2p = 0
+    x2n = 0
+    if suwn {
+        x1n = t1
+    } else {
+        x1p = t1
+    }
+    if s2n {
+        x2p = t2
+    } else {
+        x2n = t2
+    }
+    s0p = x1p + x2p
+    s0n = x1n + x2n
+    t1 = su2c * svwm
+    t2 = suvm * suwm
+    s2n = (suvn and (not suwn)) or (suwn and (not suvn))
+    x1p = 0
+    x1n = 0
+    x2p = 0
+    x2n = 0
+    if svwn {
+        x1n = t1
+    } else {
+        x1p = t1
+    }
+    if s2n {
+        x2p = t2
+    } else {
+        x2n = t2
+    }
+    s1p = x1p + x2p
+    s1n = x1n + x2n
+
+    // divide_and_round_array( sol, det, bits = MV_REFINE_PREC_BITS - 1 ):
+    // invDen = 1, denShift = 0 when det == 1, else resolve_divisor( det )
+    // (§7.13.3.22, det > 0 so divFactor = Div_Lut[ f ]).
+    if det == 1 {
+        dinv = 1
+        dmsb = 0
+        den_shift = 0
+    } else {
+        dn = this.msb64(x: det)
+        // e = Abs( d ) - ( 1 << n ) (exact: 1 << n <= det).
+        e = det ~mod- ((1 as base.u64) << dn)
+        if dn > 7 {
+            // f = Round2( e, n - DIV_LUT_BITS ) <= 128.
+            ft = this.round2(x: e.min(no_more_than: 0x40_0000_0000_0000), n: dn - 7)
+        } else {
+            // f = e << ( DIV_LUT_BITS - n ) < 128 (e < 2^n).
+            ft = e.min(no_more_than: 127) << (7 - dn)
+        }
+        f = (ft.min(no_more_than: 128)) as base.u32
+        // Div_Lut entries are 256 ..= 512 (exact clamp).
+        t = REFINE_DIV_LUT[f] as base.u64
+        dinv = t.min(no_more_than: 512)
+        dmsb = 8
+        if dinv >= 512 {
+            dmsb = 9
+        }
+        den_shift = dn + 9
+    }
+    res0 = this.sol_div(pos: s0p, neg: s0n, dinv: dinv, dmsb: dmsb, den_shift: den_shift)
+    res1 = this.sol_div(pos: s1p, neg: s1n, dinv: dinv, dmsb: dmsb, den_shift: den_shift)
+
+    // vx0 = -sol[ 0 ] * dist[ 0 ], vy0 = -sol[ 1 ] * dist[ 0 ],
+    // vx1 = -sol[ 0 ] * dist[ 1 ], vy1 = -sol[ 1 ] * dist[ 1 ];
+    // mvDelta[ 0 ] = { vy0, vx0 }, mvDelta[ 1 ] = { vy1, vx1 } clipped to
+    // +-OPFL_MV_DELTA_LIMIT; then OpflMvs = Clip3( -(1 << 17), (1 << 17) -
+    // 1, mvs * 2 + mvDelta ).
+    o = args.dst * 4
+    dl = this.delta_b(res: res1, dm: args.d0m, dn: args.d0n)
+    this.mv_deltas[o] = dl as base.u8
+    this.opfl_mvs[o] = this.opfl_new(b: args.m0, dl: dl)
+    dl = this.delta_b(res: res0, dm: args.d0m, dn: args.d0n)
+    this.mv_deltas[o + 1] = dl as base.u8
+    this.opfl_mvs[o + 1] = this.opfl_new(b: args.m1, dl: dl)
+    dl = this.delta_b(res: res1, dm: args.d1m, dn: args.d1n)
+    this.mv_deltas[o + 2] = dl as base.u8
+    this.opfl_mvs[o + 2] = this.opfl_new(b: args.m2, dl: dl)
+    dl = this.delta_b(res: res0, dm: args.d1m, dn: args.d1n)
+    this.mv_deltas[o + 3] = dl as base.u8
+    this.opfl_mvs[o + 3] = this.opfl_new(b: args.m3, dl: dl)
+    this.o_solved ~mod+= 1
+}
+
+// sol_div is one element of divide_and_round_array (§7.13.3.12) for sol =
+// pos - neg, den with ( denShift, invDen ) and shift = 3. It returns the
+// result biased by 2^21, with the magnitude saturated at REFINE_SOL_SAT
+// (exact for mvDelta, see k6a_refine_state.wuffs).
+//
+// Range argument for the exact clamp of tmp: with m = GetMsb( |sol| ) and
+// numRedBits r = Max( 0, m + invDenMsb - 22 ), tmp = Round2( |sol|, r ) <=
+// 2^( 23 - invDenMsb ) <= 2^23, so mult = tmp * invDen < 2^24.
+pri func refine_ctx.sol_div(pos: base.u64[..= 0x80_0000_0000_0000], neg: base.u64[..= 0x80_0000_0000_0000],
+        dinv: base.u64[..= 512], dmsb: base.u32[..= 9], den_shift: base.u32[..= 72]) base.u64[..= 0x30_0000] {
+    var mag : base.u64[..= 0x80_0000_0000_0000]
+    var sneg : base.bool
+    var ms : base.u32[..= 0x4C]
+    var nrb : base.u32[..= 62]
+    var t : base.u64
+    var tmp : base.u64[..= 0x80_0000]
+    var ib : base.u32[..= 0xC1]
+    var u : base.u32[..= 98]
+    var sh : base.u32[..= 62]
+    var mult : base.u64[..= 0x1_0000_0000]
+    var r : base.u64
+    var rr : base.u64[..= 0x10_0000]
+
+    if args.pos >= args.neg {
+        mag = args.pos - args.neg
+        sneg = false
+    } else if args.neg > args.pos {
+        mag = args.neg - args.pos
+        sneg = true
+    }
+    if mag == 0 {
+        return 0x20_0000
+    }
+    // numRedBits = Max( 0, GetMsb( tmp ) + invDenMsb + 4 - MAX_LS_BITS ).
+    ms = this.msb64(x: mag) + args.dmsb + 4
+    nrb = 0
+    if ms > 26 {
+        nrb = ms - 26
+    }
+    t = this.round2(x: mag, n: nrb)
+    tmp = t.min(no_more_than: 0x80_0000)
+    // incBits = shift + numRedBits - denShift, held as incBits + 128.
+    ib = (131 + nrb) - args.den_shift
+    if ib <= 97 {
+        // incBits <= -31: tmp = Round2Signed( tmp, -incBits - 30 ), mult =
+        // tmp * invDen, tmp = Round2Signed( mult, 30 ).
+        // ib >= 131 - 72 = 59, so 98 - ib <= 39 (exact clamp).
+        u = 98 - ib
+        sh = u.min(no_more_than: 62)
+        t = this.round2(x: tmp, n: sh)
+        mult = t.min(no_more_than: 0x80_0000) * args.dinv
+        r = this.round2(x: mult, n: 30)
+    } else {
+        mult = tmp * args.dinv
+        if ib >= 128 {
+            // incBits >= 0: tmp = mult << incBits (saturated).
+            t = (ib - 128) as base.u64
+            if mult == 0 {
+                r = 0
+            } else if t >= 8 {
+                r = REFINE_SOL_SAT
+            } else {
+                r = mult << t
+            }
+        } else {
+            // -31 < incBits < 0: tmp = Round2Signed( mult, -incBits ).
+            sh = 128 - ib
+            r = this.round2(x: mult, n: sh)
+        }
+    }
+    rr = r.min(no_more_than: REFINE_SOL_SAT)
+    if sneg {
+        return 0x20_0000 - rr
+    }
+    return 0x20_0000 + rr
+}
+
+// delta_b returns Clip3( -16, 16, -res * dist ) + 16 for res biased by
+// 2^21 (sol_div output) and dist = (dn ? -dm : dm).
+pri func refine_ctx.delta_b(res: base.u64[..= 0x30_0000], dm: base.u32[..= 2], dn: base.bool) base.u32[..= 32] {
+    var mag : base.u64[..= 0x20_0000]
+    var neg : base.bool
+    var x : base.u64[..= 0x40_0000]
+    var c : base.u64[..= 16]
+
+    // -res: the sign of res is flipped.
+    if args.res >= 0x20_0000 {
+        mag = args.res - 0x20_0000
+        neg = true
+    } else {
+        mag = 0x20_0000 - args.res
+        neg = false
+    }
+    if args.dn {
+        neg = not neg
+    }
+    x = mag * (args.dm as base.u64)
+    c = x.min(no_more_than: 16)
+    if neg {
+        return (16 - c) as base.u32
+    }
+    return (16 + c) as base.u32
+}
+
+// opfl_new returns Clip3( -(1 << 17), (1 << 17) - 1, mv * 2 + mvDelta ) +
+// 2^31 for mv biased by 2^31 (validated) and dl = mvDelta + 16.
+pri func refine_ctx.opfl_new(b: base.u64, dl: base.u32[..= 32]) base.u32 {
+    var v : base.u64
+
+    v = ((2 * (this.mv_clamp(b: args.b) as base.u64)) + (args.dl as base.u64)) - 0x8000_0010
+    return (v.max(no_less_than: 0x7FFE_0000).min(no_more_than: 0x8001_FFFF)) as base.u32
+}

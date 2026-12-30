@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
+#if defined(WUFFS_AV2_EXTRACT) && (defined(WUFFS_AV1_EXTRACT) || defined(WUFFS_VP9_VIEWER))
+#error "The experimental AV2 extractor must be built as a separate tool"
+#endif
+
 #ifdef _WIN32
 #include <io.h>
 #include <share.h>
@@ -62,6 +66,15 @@ typedef char command_char;
 #define VIDEO_EXTRACTOR_NAME "av1extract"
 #define VIDEO_CODEC_ID "V_AV1"
 #define VIDEO_CODEC_NAME "AV1"
+#define VIDEO_INDEX_OPTION "--av1-index"
+#elif defined(WUFFS_AV2_EXTRACT)
+// Standalone demux only. V_AV2 is an experimental muxer convention.
+#define WUFFS_CONFIG__MODULE__AV2PACK
+#include "wuffs-av2pack.c"
+#define VIDEO_EXTRACTOR_NAME "av2extract"
+#define VIDEO_CODEC_ID "V_AV2"
+#define VIDEO_CODEC_NAME "AV2"
+#define VIDEO_INDEX_OPTION "--av2-index"
 #else
 #define VIDEO_EXTRACTOR_NAME "vp9extract"
 #define VIDEO_CODEC_ID "V_VP9"
@@ -72,7 +85,7 @@ typedef char command_char;
 #include "matroska_ticks.h"
 #include <math.h>
 #ifdef VIDEO_CONTENT_ENCODINGS
-// ContentEncodings of the selected VP9 or AV1 track, undone frame by frame
+// ContentEncodings of the selected video track, undone frame by frame
 // as the packet scanner's callers undo theirs: the program links
 // matroska_content.c.
 #include "matroska_content.h"
@@ -125,6 +138,13 @@ enum {
 #else
   MAX_CODEC_PRIVATE = 4096,
 #endif
+  // The experimental AV2 tool is an extraction oracle. Missing a packet
+  // would invalidate comparisons even if the remaining stream can decode.
+#ifdef WUFFS_AV2_EXTRACT
+  STRICT_EXTRACTION = 1,
+#else
+  STRICT_EXTRACTION = 0,
+#endif
   // FFmpeg reads any number of TrackEntries and, by default, up to 1000
   // streams (AVFormatContext.max_streams). The table grows to this many.
   MAX_TRACKS = EBML_MAX_TRACKS,
@@ -141,6 +161,7 @@ struct track_entry {
   uint64_t codec_delay;
   bool supported_codec;
   bool is_av1;
+  bool is_av2;
 #ifdef VIEWER_SELECTS_AVC
   bool is_avc;
   bool is_hevc;
@@ -250,6 +271,7 @@ struct extractor {
 #ifdef WUFFS_VIEWER_AV1
   bool probe;
   bool selected_av1;
+  bool selected_av2;
 #ifdef VIEWER_SELECTS_AVC
   bool consider_avc;
   bool selected_avc;
@@ -264,7 +286,7 @@ struct extractor {
 #endif
   bool saw_header;
   bool saw_doc_type;
-#ifdef WUFFS_VIEWER_AV1
+#if defined(WUFFS_VIEWER_AV1) || defined(WUFFS_AV2_EXTRACT)
   bool saw_read_version[2];
 #endif
   bool saw_segment;
@@ -285,8 +307,8 @@ struct extractor {
   struct track_entry track;
   bool in_track;
   struct ebml_tracks numbers;
-#ifdef WUFFS_AV1_EXTRACT
-  size_t skip_av1_tracks;
+#ifdef VIDEO_INDEX_OPTION
+  size_t skip_matching_tracks;
 #endif
   uint64_t selected_track;
   // The selection's rank: 2 for a disabled track, plus 1 for a non-default
@@ -444,7 +466,12 @@ static bool read_track_field(struct extractor* extractor,
       track->is_av1 = !strcmp(id, "V_AV1");
       track->supported_codec = track->is_av1 || !strcmp(id, "V_VP9");
 #ifdef VIEWER_SELECTS_AVC
-      // Only the probe selects AVC and HEVC: the VP9 and AV1 readers never do.
+      // The combined probe applies the same default and enabled ranks
+      // as the ordinary reader. Route AV2 payloads to its own carrier.
+#ifdef WUFFS_VIEWER_AV2
+      track->is_av2 = extractor->consider_avc && element->size == 5 && !strcmp(id, "V_AV2");
+      track->supported_codec |= track->is_av2;
+#endif
       track->is_avc = extractor->consider_avc && !strcmp(id, "V_MPEG4/ISO/AVC");
       track->is_hevc = extractor->consider_avc && element->size == 16 && !strcmp(id, "V_MPEGH/ISO/HEVC");
       track->supported_codec |= track->is_avc || track->is_hevc;
@@ -630,11 +657,11 @@ static bool finish_track(struct extractor* extractor) {
   if (extractor->selected_track && rank >= extractor->selected_rank) {
     return true;
   }
-#ifdef WUFFS_AV1_EXTRACT
-  // Count matching video tracks in TrackEntry order. A TrackNumber is
-  // not a stream index. Audio and non-AV1 video do not consume an index.
-  if (extractor->skip_av1_tracks) {
-    extractor->skip_av1_tracks--;
+#ifdef VIDEO_INDEX_OPTION
+  // Count matching video tracks in TrackEntry order. Audio and video
+  // encoded with a different codec do not consume an index.
+  if (extractor->skip_matching_tracks) {
+    extractor->skip_matching_tracks--;
     return true;
   }
 #endif
@@ -682,6 +709,7 @@ static bool finish_track(struct extractor* extractor) {
 #endif
 #ifdef WUFFS_VIEWER_AV1
   extractor->selected_av1 = track->is_av1;
+  extractor->selected_av2 = track->is_av2;
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = track->is_avc;
   extractor->selected_hevc = track->is_hevc;
@@ -716,6 +744,7 @@ static void drop_disabled_selection(struct extractor* extractor) {
   extractor->selected_track = 0;
 #ifdef WUFFS_VIEWER_AV1
   extractor->selected_av1 = false;
+  extractor->selected_av2 = false;
 #ifdef VIEWER_SELECTS_AVC
   extractor->selected_avc = false;
   extractor->selected_hevc = false;
@@ -805,6 +834,14 @@ static bool emit_frame(struct extractor* extractor, const uint8_t* frame, size_t
     return false;
   }
 #else
+#ifdef WUFFS_AV2_EXTRACT
+  wuffs_av2pack__transport transport;
+  wuffs_base__status status = wuffs_av2pack__transport__initialize(
+      &transport, sizeof transport, WUFFS_VERSION, 0);
+  if (!status.repr) status = wuffs_av2pack__transport__matroska_packet(
+      &transport, wuffs_base__make_slice_u8((uint8_t*)frame, size));
+  if (status.repr) return fail(wuffs_base__status__message(&status));
+#endif
   if (extractor->output && fwrite(frame, 1, size, extractor->output) != size) {
     return fail("writing the output failed");
   }
@@ -846,7 +883,7 @@ static struct vp9_packet_location block_location(const struct extractor* extract
 
 // FFmpeg's vp9_parser: whether a frame is a keyframe, or -1 when it cannot
 // tell (an unsupported profile). FFmpeg's packets take this flag.
-#ifndef WUFFS_AV1_EXTRACT
+#ifndef VIDEO_INDEX_OPTION
 static int vp9_parser_keyframe(const uint8_t* frame, size_t size) {
   if (!size) return -1;
   // The frame marker, then the profile's low and high bits.
@@ -880,6 +917,7 @@ static bool emit_laces(struct extractor* extractor, uint64_t duration, bool bloc
   for (uint32_t n = 0; n < count; n++) {
     uint64_t lace_duration = duration * (n + 1) / count - duration * n / count;
     uint64_t stored = extractor->lace_sizes[n];
+    if (STRICT_EXTRACTION && !stored) return fail("empty selected lace");
     const uint8_t* frame = extractor->laced + position;
     uint64_t source_offset = extractor->lace_offset + position;
     position += stored;
@@ -896,6 +934,7 @@ static bool emit_laces(struct extractor* extractor, uint64_t duration, bool bloc
     if (!skip && extractor->encoded) {
       const char* error = matroska_frame_decode(&extractor->content, frame, size, &frame, &size);
       if (error == matroska_frame_undecodable) {
+        if (STRICT_EXTRACTION) return fail(error);
         fprintf(stderr, VIDEO_EXTRACTOR_NAME ": dropped an undecodable frame of a laced Block\n");
         skip = true;
       } else if (error) {
@@ -903,9 +942,10 @@ static bool emit_laces(struct extractor* extractor, uint64_t duration, bool bloc
       }
     }
 #endif
+    if (STRICT_EXTRACTION && !size) return fail("empty decoded lace");
     // As in FFmpeg, an empty frame gives no packet.
     if (!skip && size) {
-#if defined(WUFFS_AV1_EXTRACT)
+#ifdef VIDEO_INDEX_OPTION
       bool key = block_key && !n;
 #else
       int parsed = -1;
@@ -1059,6 +1099,7 @@ static bool read_block(struct extractor* extractor,
     const char* error = matroska_frame_decode(&extractor->content, extractor->packet, (size_t)size,
                                               &frame, &frame_size);
     if (error == matroska_frame_undecodable) {
+      if (STRICT_EXTRACTION) return fail_at(element, error);
       // FFmpeg drops such a frame, and then the rest of its Cluster; the
       // player drops it alone (README.md).
       fprintf(stderr, VIDEO_EXTRACTOR_NAME ": dropped an undecodable frame at offset %" PRIu64 "\n",
@@ -1192,7 +1233,7 @@ static bool process_element(struct extractor* extractor,
     if (!read_label(extractor, element, doc_type, sizeof doc_type)) {
       return false;
     }
-#ifdef WUFFS_VIEWER_AV1
+#if defined(WUFFS_VIEWER_AV1) || defined(WUFFS_AV2_EXTRACT)
     if (strcmp(doc_type, "webm") && strcmp(doc_type, "matroska")) {
       return fail_at(element, "DocType must be webm or matroska");
     }
@@ -1204,7 +1245,7 @@ static bool process_element(struct extractor* extractor,
     extractor->saw_doc_type = true;
     return true;
   }
-#ifdef WUFFS_VIEWER_AV1
+#if defined(WUFFS_VIEWER_AV1) || defined(WUFFS_AV2_EXTRACT)
   if (depth == 1 && parent == EBML_ID_HEADER &&
       (id == ID_EBML_READ_VERSION || id == ID_DOC_TYPE_READ_VERSION)) {
     unsigned field = id == ID_DOC_TYPE_READ_VERSION;
@@ -1567,7 +1608,7 @@ static bool extract_started(struct extractor* extractor) {
       // Damage after the first Cluster: resynchronize as FFmpeg does. A
       // bookmark must still point at its packet.
       struct ebml_stream* stream = &extractor->stream;
-      if (!(extractor->damaged || stream->damaged) || stream->io_error || stream->read_budget ||
+      if (STRICT_EXTRACTION || !(extractor->damaged || stream->damaged) || stream->io_error || stream->read_budget ||
           !extractor->saw_cluster ||
           extractor->checking_bookmark) {
         return false;
@@ -1588,7 +1629,7 @@ static bool extract_started(struct extractor* extractor) {
   }
   if (extractor->in_group && !finish_group(extractor)) {
     // A damaged last BlockGroup is dropped: nothing follows it.
-    if (!extractor->damaged) return false;
+    if (STRICT_EXTRACTION || !extractor->damaged) return false;
     extractor->damaged = false;
   }
   if (!extractor->saw_segment || !extractor->saw_info || !extractor->saw_tracks) {
@@ -1672,7 +1713,8 @@ enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choi
   if (fsetpos(source, &position)) return VP9_VIDEO_ERROR;
   if (extractor.selection_failure) return extractor.selection_failure;
   if (!okay) return VP9_VIDEO_ERROR;
-  choice->codec = extractor.selected_hevc ? VIEWER_VIDEO_HEVC :
+  choice->codec = extractor.selected_av2 ? VIEWER_VIDEO_AV2 :
+                  extractor.selected_hevc ? VIEWER_VIDEO_HEVC :
                   extractor.selected_avc ? VIEWER_VIDEO_AVC :
                   extractor.selected_classic ? VIEWER_VIDEO_CLASSIC :
                   extractor.selected_av1 ? VIEWER_VIDEO_AV1 : VIEWER_VIDEO_VP9;
@@ -1875,10 +1917,10 @@ bool vp9_play_extract(FILE* source, vp9_play_packet packet,
 }
 #else
 static void usage(FILE* output) {
-#ifdef WUFFS_AV1_EXTRACT
-  fputs("Usage: av1extract [--chunk-size 1..65536] [--av1-index 0..65535] INPUT OUTPUT\n"
-        "       av1extract [--chunk-size 1..65536] [--av1-index 0..65535] --index-only INPUT\n"
-        "The AV1 index counts AV1 video tracks in TrackEntry order. The default is 0.\n", output);
+#ifdef VIDEO_INDEX_OPTION
+  fputs("Usage: " VIDEO_EXTRACTOR_NAME " [--chunk-size 1..65536] [" VIDEO_INDEX_OPTION " 0..65535] INPUT OUTPUT\n"
+        "       " VIDEO_EXTRACTOR_NAME " [--chunk-size 1..65536] [" VIDEO_INDEX_OPTION " 0..65535] --index-only INPUT\n"
+        "The " VIDEO_CODEC_NAME " index counts " VIDEO_CODEC_NAME " video tracks in TrackEntry order. The default is 0.\n", output);
 #else
   fputs("Usage: " VIDEO_EXTRACTOR_NAME " [--chunk-size 1..65536] INPUT OUTPUT\n"
         "       " VIDEO_EXTRACTOR_NAME " [--chunk-size 1..65536] --index-only INPUT\n", output);
@@ -1953,9 +1995,10 @@ int command_main(int argc, command_char** argv) {
     chunk_size = (size_t)count;
     input_arg = 3;
   }
-#ifdef WUFFS_AV1_EXTRACT
-  size_t skip_av1_tracks = 0;
-  if (argc > input_arg && !command_compare(argv[input_arg], COMMAND_TEXT("--av1-index"))) {
+#ifdef VIDEO_INDEX_OPTION
+#define INDEX_ARGUMENT(s) COMMAND_TEXT(s)
+  size_t skip_matching_tracks = 0;
+  if (argc > input_arg && !command_compare(argv[input_arg], INDEX_ARGUMENT(VIDEO_INDEX_OPTION))) {
     if (argc <= input_arg + 1) {
       usage(stderr);
       return 2;
@@ -1968,7 +2011,7 @@ int command_main(int argc, command_char** argv) {
       usage(stderr);
       return 2;
     }
-    skip_av1_tracks = (size_t)count;
+    skip_matching_tracks = (size_t)count;
     input_arg += 2;
   }
 #endif
@@ -2001,8 +2044,8 @@ int command_main(int argc, command_char** argv) {
 
   struct extractor extractor = {0};
   extractor.output = output;
-#ifdef WUFFS_AV1_EXTRACT
-  extractor.skip_av1_tracks = skip_av1_tracks;
+#ifdef VIDEO_INDEX_OPTION
+  extractor.skip_matching_tracks = skip_matching_tracks;
 #endif
   bool okay = extract(&extractor, input, chunk_size);
   release_extractor(&extractor);

@@ -114,6 +114,7 @@ enum {
   VP9_PLAY_CODEC_WMV1 = 13,
   VP9_PLAY_CODEC_WMV2 = 14,
   VP9_PLAY_CODEC_WMV3 = 15,
+  VP9_PLAY_CODEC_AV2 = 16,
 };
 
 static inline bool vp9_play_valid_frame_dimensions(const struct vp9_play_frame* f) {

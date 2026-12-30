@@ -3118,8 +3118,8 @@ struct avc_cue_table {
   bool opening_eof;
 };
 
-// A pinned AAC reader already traverses every video Block. For plain
-// AVC, feed its Wuffs-decoded headers to the ordinary packet builder.
+// A pinned audio reader already traverses every video Block. For plain
+// AVC and HEVC, feed its Wuffs-decoded headers to the ordinary packet builder.
 // The builder has an independent handle for configuration and SPS reads.
 struct avc_survey {
   struct matroska_observer observer;
@@ -3128,7 +3128,8 @@ struct avc_survey {
 
 static bool survey_track(void* opaque, const struct matroska_codec_track* t) {
   struct packet_build* b = opaque;
-  return t->number == b->idx->track && t->codec == MATROSKA_AVC && !t->rescaled_time &&
+  return t->number == b->idx->track && (t->codec == MATROSKA_AVC || t->codec == MATROSKA_HEVC) &&
+         !t->rescaled_time &&
          !t->codec_delay_ns && !matroska_frame_may_drop(t) && index_track(b, t);
 }
 

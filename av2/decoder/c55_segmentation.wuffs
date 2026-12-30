@@ -1,0 +1,118 @@
+// segmentation_params( ), §5.18.7.1 (seg_info( MaxSegments ) of §5.4.9
+// inline).
+pri func decoder.fh_segmentation_params!(src: roslice base.u8) base.status {
+    var v : base.u32
+    var mfh : base.u32[..= 15]
+    var have : base.bool
+    var allow : base.bool
+    var i : base.u32[..= 16]
+    var j : base.u32[..= 3]
+    var fv : base.i64
+
+    v = this.bits.f!(src: args.src, n: 1)
+    this.fh.segmentation_enabled = v <> 0
+    this.fh.reuse_seg_info = false
+    this.fh.segmentation_update_map = false
+    this.fh.segmentation_temporal_update = false
+    if this.fh.segmentation_enabled {
+        mfh = this.fh.cur_mfh_id
+        if (mfh > 0) and (this.obu.mfh.mfh_seg_info_present_flag[mfh] <> 0) {
+            have = this.obu.mfh.mfh_ext_seg_flag[mfh] == 0
+            if this.seq.enable_ext_seg {
+                have = not have
+            }
+            allow = have and (this.obu.mfh.mfh_allow_seg_info_change[mfh] <> 0)
+        } else if this.seq.seq_seg_info_present_flag {
+            mfh = 0
+            have = true
+            allow = this.seq.seq_allow_seg_info_change
+        } else {
+            mfh = 0
+            have = false
+            allow = false
+        }
+        if allow {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.reuse_seg_info = v <> 0
+        } else {
+            this.fh.reuse_seg_info = have
+        }
+        i = 0
+        while i < 16 {
+            j = 0
+            while j < 3,
+                    inv i < 16,
+            {
+                if this.fh.reuse_seg_info {
+                    if mfh == 0 {
+                        this.fh.feature_data[i][j] = this.seq.seq_feature_data[i][j]
+                        this.fh.feature_enabled[i][j] = this.seq.seq_feature_enabled[i][j]
+                    } else {
+                        this.fh.feature_data[i][j] = this.obu.mfh.mfh_feature_data[mfh][i][j]
+                        this.fh.feature_enabled[i][j] = this.obu.mfh.mfh_feature_enabled[mfh][i][j]
+                    }
+                } else {
+                    this.fh.feature_enabled[i][j] = 0
+                    this.fh.feature_data[i][j] = 0
+                    if i < this.seq.max_segments {
+                        v = this.bits.f!(src: args.src, n: 1)
+                        if v <> 0 {
+                            this.fh.feature_enabled[i][j] = 1
+                            // Segmentation_Feature_Bits = { 9, 0, 0 },
+                            // _Signed = { 1, 0, 0 }, _Max = { MAXQ_BITS, 0, 0 }:
+                            // only j == 0 reads su( 10 ); f( 0 ) reads nothing
+                            // and Clip3( 0, 0, x ) is 0.
+                            if j == 0 {
+                                fv = this.bits.su!(src: args.src, n: 10)
+                                if fv < (0 - 351) {
+                                    this.fh.feature_data[i][j] = 0 - 351
+                                } else if fv > 351 {
+                                    this.fh.feature_data[i][j] = 351
+                                } else {
+                                    this.fh.feature_data[i][j] = fv as base.i32
+                                }
+                            }
+                        }
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+        if this.fh.derived_primary_ref_frame == PRIMARY_REF_NONE {
+            this.fh.segmentation_update_map = true
+            this.fh.segmentation_temporal_update = false
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.segmentation_update_map = v <> 0
+            if this.fh.segmentation_update_map and (this.fh.frame_type <> SWITCH_FRAME) {
+                v = this.bits.f!(src: args.src, n: 1)
+                this.fh.segmentation_temporal_update = v <> 0
+            }
+        }
+    } else {
+        this.fh.clear_features!()
+    }
+    this.fh.seg_id_pre_skip = false
+    this.fh.last_active_seg_id = 0
+    i = 0
+    while i < 16 {
+        if i >= this.seq.max_segments {
+            break
+        }
+        j = 0
+        while j < 3,
+                inv i < 16,
+        {
+            if this.fh.feature_enabled[i][j] <> 0 {
+                this.fh.last_active_seg_id = i
+                if j >= SEG_LVL_SKIP {
+                    this.fh.seg_id_pre_skip = true
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return ok
+}

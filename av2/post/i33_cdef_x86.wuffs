@@ -1,0 +1,209 @@
+// AV2 §7.18.3. Eight native samples per vector. For subsampled chroma the
+// low four words are U, the high four V. Tile and frame edges use the
+// ordinary availability-aware path. No access outside the two-pixel halo.
+pri func filt_loop_filter.cdef_inner!(src: roslice base.u8, src2: roslice base.u8, src_stride: base.u64,
+        dst: slice base.u8, dst2: slice base.u8, dst_stride: base.u64,
+        x0: base.u32, y0: base.u32, h: base.u32[..= 8], pair: base.bool,
+        pstr: base.u32[..= 0xFFFF], sstr: base.u32[..= 0xFFFF], dir: base.u32[..= 7],
+        pri_adj: base.u32[..= 31], sec_adj: base.u32[..= 31],
+        xs: base.u32, xe: base.u32, ys: base.u32, ye: base.u32) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: roslice base.u8, src_stride: base.u64,
+        dst: slice base.u8, dst2: slice base.u8, dst_stride: base.u64,
+        x0: base.u32, y0: base.u32, h: base.u32[..= 8], pair: base.bool,
+        pstr: base.u32[..= 0xFFFF], sstr: base.u32[..= 0xFFFF], dir: base.u32[..= 7],
+        pri_adj: base.u32[..= 31], sec_adj: base.u32[..= 31],
+        xs: base.u32, xe: base.u32, ys: base.u32, ye: base.u32) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var w : array[60] base.x86_m128i
+    var offsets : array[6] base.u32[..= 24]
+    var center : base.x86_m128i
+    var check : base.x86_m128i
+    var zero : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var sum : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var da : base.x86_m128i
+    var db : base.x86_m128i
+    var limit : base.x86_m128i
+    var near : base.x86_m128i
+    var far : base.x86_m128i
+    var width : base.u32[..= 8]
+    var y : base.u32[..= 12]
+    var x : base.u32[..= 5]
+    var row : base.u32[..= 8]
+    var group : base.u32[..= 3]
+    var dir : base.u32[..= 7]
+    var k : base.u32[..= 2]
+    var i : base.u32[..= 60]
+    var oy : base.u32
+    var ox : base.u32
+    var off : base.u32[..= 24]
+    var shift : base.u32[..= 31]
+    var p : base.u64
+    var u : roslice base.u8
+    var t : roslice base.u8
+    var out : slice base.u8
+    var out2 : slice base.u8
+
+    width = 8
+    if args.pair {
+        width = 4
+    }
+    if (args.pstr > 255) or (args.sstr > 255) or (args.h == 0) or
+            (args.x0 > 65535) or (args.y0 > 65535) or
+            (args.src_stride > 0xFFFF_FFFF) or (args.dst_stride > 0xFFFF_FFFF) or
+            ((args.x0 ~sat- args.xs) < 2) or ((args.y0 ~sat- args.ys) < 2) or
+            ((args.xe ~sat- args.x0) < (width + 2)) or ((args.ye ~sat- args.y0) < (args.h + 2)) {
+        return false
+    }
+    // Five views of each source row avoid rechecking the same slices on
+    // every tap. Index 12 is the center, symmetric offsets add to 24.
+    zero = v.make_m128i_zeroes()
+    check = zero
+    while (y < 12) and (y < (args.h + 4)) {
+        p = (((args.y0 ~sat- 2) as base.u64) ~mod+ (y as base.u64)) ~mod* args.src_stride
+        p = (p ~mod+ ((args.x0 ~sat- 2) as base.u64)) ~mod* 2
+        x = 0
+        while x < 5, inv y < 12, {
+            if p > args.src.length() {
+                return false
+            }
+            u = args.src[p ..]
+            if args.pair {
+                if p > args.src2.length() {
+                    return false
+                }
+                t = args.src2[p ..]
+                if (u.length() < 8) or (t.length() < 8) {
+                    return false
+                }
+                a = v.make_m128i_multiple_u64(a00: u.peek_u64le(), a01: t.peek_u64le())
+            } else {
+                if u.length() < 16 {
+                    return false
+                }
+                a = v.make_m128i_slice128(a: u)
+            }
+            w[(5 * y) + x] = a
+            check = check._mm_or_si128(b: a)
+            p ~mod+= 2
+            x += 1
+        }
+        y += 1
+    }
+    check = check._mm_srli_epi16(imm8: 12)
+    if (check._mm_extract_epi64(imm8: 0) | check._mm_extract_epi64(imm8: 1)) <> 0 {
+        return false
+    }
+    // Establish the output extent before the first write.
+    p = (((args.y0 as base.u64) + (args.h as base.u64)) ~sat- 1) ~mod* args.dst_stride
+    p = ((p ~mod+ (args.x0 as base.u64)) ~mod+ (width as base.u64)) ~mod* 2
+    if (p > args.dst.length()) or (args.pair and (p > args.dst2.length())) {
+        return false
+    }
+    while group < 3 {
+        dir = args.dir
+        if group == 1 {
+            dir = (dir + 6) & 7
+        } else if group == 2 {
+            dir = (dir + 2) & 7
+        }
+        k = 0
+        while k < 2, inv group < 3, {
+            i = (8 * dir) + (4 * k)
+            oy = FILT_CDEF_WIN_OFF[i] as base.u32
+            ox = FILT_CDEF_WIN_OFF[i + 1] as base.u32
+            offsets[(2 * group) + k] = (5 * oy.min(no_more_than: 4)) + ox.min(no_more_than: 4)
+            k += 1
+        }
+        group += 1
+    }
+    while (row < 8) and (row < args.h) {
+        center = w[(5 * row) + 12]
+        lo = center
+        hi = center
+        sum = zero
+        group = 0
+        while group < 3, inv row < 8, {
+            if group == 0 {
+                shift = args.pri_adj
+                limit = v.make_m128i_repeat_u16(a: args.pstr as base.u16)
+            } else {
+                shift = args.sec_adj
+                limit = v.make_m128i_repeat_u16(a: args.sstr as base.u16)
+            }
+            k = 0
+            while k < 2, inv row < 8, inv group < 3, {
+                off = offsets[(2 * group) + k]
+                a = w[(5 * row) + off]
+                b = w[(5 * row) + (24 - off)]
+                // Both extrema cover every tap, including zero-strength taps.
+                lo = lo._mm_min_epi16(b: a._mm_min_epi16(b: b))
+                hi = hi._mm_max_epi16(b: a._mm_max_epi16(b: b))
+                da = a._mm_sub_epi16(b: center)
+                db = b._mm_sub_epi16(b: center)
+                a = limit._mm_sub_epi16(b: da._mm_abs_epi16()._mm_srli_epi16(imm8: shift))._mm_max_epi16(b: zero)
+                b = limit._mm_sub_epi16(b: db._mm_abs_epi16()._mm_srli_epi16(imm8: shift))._mm_max_epi16(b: zero)
+                da = da._mm_min_epi16(b: a)._mm_max_epi16(b: zero._mm_sub_epi16(b: a))
+                db = db._mm_min_epi16(b: b)._mm_max_epi16(b: zero._mm_sub_epi16(b: b))
+                if k == 0 {
+                    near = da._mm_add_epi16(b: db)
+                } else {
+                    far = da._mm_add_epi16(b: db)
+                }
+                k += 1
+            }
+            if group == 0 {
+                if ((args.pstr >> this.bd8) & 1) <> 0 {
+                    a = near._mm_add_epi16(b: far)
+                    a = a._mm_add_epi16(b: a._mm_slli_epi16(imm8: 1))
+                } else {
+                    a = near._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: far)._mm_slli_epi16(imm8: 1)
+                }
+            } else {
+                a = near._mm_slli_epi16(imm8: 1)._mm_add_epi16(b: far)
+            }
+            sum = sum._mm_add_epi16(b: a)
+            group += 1
+        }
+        // |sum| <= 12 * (255 + 255) = 6120. A positive bias of 8192
+        // gives exact signed rounding even at negative half-ties.
+        a = sum._mm_add_epi16(b: v.make_m128i_repeat_u16(a: 8200))._mm_sub_epi16(b: sum._mm_srli_epi16(imm8: 15))
+        a = center._mm_add_epi16(b: a._mm_srli_epi16(imm8: 4))._mm_sub_epi16(b: v.make_m128i_repeat_u16(a: 512))
+        a = a._mm_max_epi16(b: lo)._mm_min_epi16(b: hi)
+        p = ((args.y0 as base.u64) + (row as base.u64)) ~mod* args.dst_stride
+        p = (p ~mod+ (args.x0 as base.u64)) ~mod* 2
+        if p > args.dst.length() {
+            return false
+        }
+        out = args.dst[p ..]
+        if args.pair {
+            if p > args.dst2.length() {
+                return false
+            }
+            out2 = args.dst2[p ..]
+            if (out.length() < 8) or (out2.length() < 8) {
+                return false
+            }
+            a.store_slice64!(a: out)
+            out2.poke_u64le!(a: a._mm_extract_epi64(imm8: 1))
+        } else {
+            if out.length() < 16 {
+                return false
+            }
+            a.store_slice128!(a: out)
+        }
+        row += 1
+    }
+    return true
+}
+

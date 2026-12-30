@@ -1,0 +1,247 @@
+// AV2 §7.20. GDF pair tables for the wide luma stripe kernel.
+// The selector for a tap is the two-byte offset 2*class. The selector
+// for a weight pair is the four-byte offset 4*class.
+// A failed table lookup always disables apply_run_gdf! via run_gdf_cfg_ok.
+pri func lr_filter.gdf_pair_setup!() {
+    var p : base.u32[..= 9]
+    var j : base.u32[..= 8]
+    var c : base.u32[..= 4]
+    var g : base.u32[..= 3]
+    var k : base.u32[..= 16]
+    var t : base.u32[..= 82]
+    var sh : base.u32[..= 48]
+    var z : base.u32[..= 1]
+    var d : base.u32[..= 32]
+    var w : base.u64
+
+    choose gdf_pair = [gdf_pair_sse42, gdf_pair]
+    if this.run_gdf_cfg_ok() {
+        while p < 9 {
+            j = p
+            p += 1
+            k = j * 2
+            this.gdf_pa[k] = 0
+            this.gdf_pa[k + 1] = 0
+            c = 0
+            while c < 4 {
+                g = c
+                c += 1
+                t = (g * 22) + k
+                sh = g * 16
+                this.gdf_pa[k] |= (this.gdf_ta[t] as base.u64) ~mod<< sh
+                this.gdf_pa[k + 1] |= (this.gdf_ta[t + 1] as base.u64) ~mod<< sh
+                z = g >> 1
+                d = (g & 1) * 32
+                w = ((this.gdf_tw0[t] & 0xFFFF) as base.u64) |
+                        (((this.gdf_tw0[t + 1] & 0xFFFF) as base.u64) ~mod<< 16)
+                if d == 0 {
+                    this.gdf_pw[j][0][z] = w
+                } else {
+                    this.gdf_pw[j][0][z] |= w ~mod<< 32
+                }
+                w = ((this.gdf_tw1[t] & 0xFFFF) as base.u64) |
+                        (((this.gdf_tw1[t + 1] & 0xFFFF) as base.u64) ~mod<< 16)
+                if d == 0 {
+                    this.gdf_pw[j][1][z] = w
+                } else {
+                    this.gdf_pw[j][1][z] |= w ~mod<< 32
+                }
+                w = ((this.gdf_tw2[t] & 0xFFFF) as base.u64) |
+                        (((this.gdf_tw2[t + 1] & 0xFFFF) as base.u64) ~mod<< 16)
+                if d == 0 {
+                    this.gdf_pw[j][2][z] = w
+                } else {
+                    this.gdf_pw[j][2][z] |= w ~mod<< 32
+                }
+            }
+        }
+    }
+}
+
+pri func lr_filter.gdf_pair!(hq: base.u32[..= 1], nc: base.u32[..= 64]) base.bool,
+        choosy,
+{
+    return false
+}
+
+// Each Wuffs filter instance belongs to a single participating lane.
+// No intermediate escapes into the frame store or a subsequent call.
+pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var mn : base.x86_m128i
+    var mx : base.x86_m128i
+    var center : base.x86_m128i
+    var amask : base.x86_m128i
+    var wmask0 : base.x86_m128i
+    var wmask1 : base.x86_m128i
+    var a : base.x86_m128i
+    var lo : base.x86_m128i
+    var l : base.x86_m128i
+    var r : base.x86_m128i
+    var d0 : base.x86_m128i
+    var d1 : base.x86_m128i
+    var dl : base.x86_m128i
+    var dh : base.x86_m128i
+    var wt : base.x86_m128i
+    var s00 : base.x86_m128i
+    var s01 : base.x86_m128i
+    var s10 : base.x86_m128i
+    var s11 : base.x86_m128i
+    var s20 : base.x86_m128i
+    var s21 : base.x86_m128i
+    var row : base.u32[..= 2]
+    var ir : base.u32[..= 1]
+    var base_y : base.u32[..= 240]
+    var x : base.u32[..= 64]
+    var ix : base.u32[..= 56]
+    var idx : base.u32[..= 60]
+    var c0 : base.u32[..= 3]
+    var c1 : base.u32[..= 3]
+    var c2 : base.u32[..= 3]
+    var c3 : base.u32[..= 3]
+    var px : base.u32[..= 296]
+    var i : base.u32[..= 1262]
+    var j : base.u32[..= 8]
+    var k : base.u32[..= 9]
+    var kk : base.u32[..= 16]
+    var e : base.u32[..= 480]
+    var off : base.u32[..= 480]
+    var out : slice base.u8
+
+    if (args.nc & 7) <> 0 {
+        return false
+    }
+    zero = v.make_m128i_zeroes()
+    mn = v.make_m128i_repeat_u16(a: 0xFE00)
+    mx = v.make_m128i_repeat_u16(a: 511)
+    while row < 2 {
+        ir = row
+        row += 1
+        base_y = ((args.hq * 2) + ir) * 80
+        x = 0
+        while (x < args.nc) and (x <= 56) {
+            ix = x
+            x += 8
+            px = base_y + ix
+            idx = (args.hq * 32) + (ix >> 1)
+            c0 = this.gdf_cl[idx] & 3
+            c1 = this.gdf_cl[idx + 1] & 3
+            c2 = this.gdf_cl[idx + 2] & 3
+            c3 = this.gdf_cl[idx + 3] & 3
+            amask = v.make_m128i_multiple_u32(
+                    a00: 0x01000100 + (c0 * 0x02020202), a01: 0x01000100 + (c1 * 0x02020202),
+                    a02: 0x01000100 + (c2 * 0x02020202), a03: 0x01000100 + (c3 * 0x02020202))
+            wmask0 = v.make_m128i_multiple_u32(
+                    a00: 0x03020100 + (c0 * 0x04040404), a01: 0x03020100 + (c0 * 0x04040404),
+                    a02: 0x03020100 + (c1 * 0x04040404), a03: 0x03020100 + (c1 * 0x04040404))
+            wmask1 = v.make_m128i_multiple_u32(
+                    a00: 0x03020100 + (c2 * 0x04040404), a01: 0x03020100 + (c2 * 0x04040404),
+                    a02: 0x03020100 + (c3 * 0x04040404), a03: 0x03020100 + (c3 * 0x04040404))
+            i = 486 + px
+            center = v.make_m128i_multiple_u16(
+                    a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
+                    a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
+                    a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
+                    a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
+            s00 = zero
+            s01 = zero
+            s10 = zero
+            s11 = zero
+            s20 = zero
+            s21 = zero
+            // All gathered samples are scaled by the same shift to at most
+            // 1023. Each difference is signed and representable, its clipped
+            // pair sum stays in [-2046,2046], and the final clip is asymmetric.
+            // Signed weights fit 16 bits, so two products need at most 26 bits.
+            // The six sums are independent modulo-32 accumulations.
+            k = 0
+            while k < 9 {
+                j = k
+                k += 1
+                kk = j * 2
+                e = LRR_GDF_E[kk + 0].min(no_more_than: 480)
+                a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 0])._mm_shuffle_epi8(b: amask)
+                lo = zero._mm_sub_epi16(b: a)
+                i = (486 - e) + px
+                l = v.make_m128i_multiple_u16(
+                        a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
+                        a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
+                        a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
+                        a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
+                i = (486 + e) + px
+                r = v.make_m128i_multiple_u16(
+                        a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
+                        a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
+                        a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
+                        a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
+                l = l._mm_sub_epi16(b: center)._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+                r = r._mm_sub_epi16(b: center)._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+                d0 = l._mm_add_epi16(b: r)._mm_max_epi16(b: mn)._mm_min_epi16(b: mx)
+                e = LRR_GDF_E[kk + 1].min(no_more_than: 480)
+                a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 1])._mm_shuffle_epi8(b: amask)
+                lo = zero._mm_sub_epi16(b: a)
+                i = (486 - e) + px
+                l = v.make_m128i_multiple_u16(
+                        a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
+                        a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
+                        a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
+                        a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
+                i = (486 + e) + px
+                r = v.make_m128i_multiple_u16(
+                        a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
+                        a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
+                        a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
+                        a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
+                l = l._mm_sub_epi16(b: center)._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+                r = r._mm_sub_epi16(b: center)._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+                d1 = l._mm_add_epi16(b: r)._mm_max_epi16(b: mn)._mm_min_epi16(b: mx)
+                dl = d0._mm_unpacklo_epi16(b: d1)
+                dh = d0._mm_unpackhi_epi16(b: d1)
+                wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][0][0], a01: this.gdf_pw[j][0][1])
+                s00 = s00._mm_add_epi32(b: dl._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask0)))
+                s01 = s01._mm_add_epi32(b: dh._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask1)))
+                wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][1][0], a01: this.gdf_pw[j][1][1])
+                s10 = s10._mm_add_epi32(b: dl._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask0)))
+                s11 = s11._mm_add_epi32(b: dh._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask1)))
+                wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][2][0], a01: this.gdf_pw[j][2][1])
+                s20 = s20._mm_add_epi32(b: dl._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask0)))
+                s21 = s21._mm_add_epi32(b: dh._mm_madd_epi16(b: wt._mm_shuffle_epi8(b: wmask1)))
+            }
+            off = ((ir * 64) + ix) * 4
+            out = this.gdf_ps[0][off + 0 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s00.store_slice128!(a: out)
+            out = this.gdf_ps[0][off + 16 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s01.store_slice128!(a: out)
+            out = this.gdf_ps[1][off + 0 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s10.store_slice128!(a: out)
+            out = this.gdf_ps[1][off + 16 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s11.store_slice128!(a: out)
+            out = this.gdf_ps[2][off + 0 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s20.store_slice128!(a: out)
+            out = this.gdf_ps[2][off + 16 ..]
+            if out.length() < 16 {
+                return false
+            }
+            s21.store_slice128!(a: out)
+        }
+    }
+    return true
+}

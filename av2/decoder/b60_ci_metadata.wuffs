@@ -1,0 +1,1031 @@
+// Owner: HL. Content interpretation OBU (§5.15, §6.14, §7.3.8.11) and
+// metadata OBUs (§5.17, §6.16), including the decoded frame hash
+// (§5.17.12, §6.16.13) accessors for the test harness.
+//
+// Content interpretation parameters are kept per embedded layer m of the
+// selected extended layer. ci_established[ m ] says whether layer m has its
+// own parameters; ci_effective_mlayer(m) applies the §6.14 / §7.3.8.11
+// inheritance through MLayerPresenceMap and returns 8 when the §7.3.8.11
+// defaults apply. Not checked: the "identical contents" constraints of
+// §6.14 / §7.3.8.10 / §7.3.8.11 (CI OBUs outside a random access point).
+//
+// Metadata: the most recent unit of every known metadata_type is kept.
+// Large byte payloads (T.35, ICC, user data unregistered) are recorded as
+// absolute byte ranges in the src slice given to hl_process_obu!.
+
+// §6.10.6 Table 6.14 / 6.15 / 6.16 "unspecified" values, used by §5.15
+// and §7.3.8.11. CP_UNSPECIFIED = TC_UNSPECIFIED = MC_UNSPECIFIED = 2.
+pri const CP_UNSPECIFIED : base.u32 = 2
+pri const TC_UNSPECIFIED : base.u32 = 2
+pri const MC_UNSPECIFIED : base.u32 = 2
+// §6.14 chroma sample position table: CSP_UNSPECIFIED = 6.
+pri const CSP_UNSPECIFIED : base.u32 = 6
+
+// §5.15 Aspect_Ratio_Width[ 17 ] and Aspect_Ratio_Height[ 17 ].
+pri const ASPECT_RATIO_WIDTH : roarray[17] base.u8 = [
+    0, 1, 12, 10, 16, 40, 24, 20, 32, 80, 18, 15, 64, 160, 4, 3, 2,
+]
+pri const ASPECT_RATIO_HEIGHT : roarray[17] base.u8 = [
+    0, 1, 11, 11, 11, 33, 11, 11, 11, 33, 11, 11, 33, 99, 3, 2, 1,
+]
+
+// §6.16.3 Table 6.17 metadata_type values.
+pri const METADATA_TYPE_HDR_CLL : base.u32 = 1
+pri const METADATA_TYPE_HDR_MDCV : base.u32 = 2
+pri const METADATA_TYPE_ITUT_T35 : base.u32 = 3
+pri const METADATA_TYPE_TIMECODE : base.u32 = 4
+pri const METADATA_TYPE_DECODED_FRAME_HASH : base.u32 = 5
+pri const METADATA_TYPE_BANDING_HINTS : base.u32 = 6
+pri const METADATA_TYPE_ICC_PROFILE : base.u32 = 7
+pri const METADATA_TYPE_SCAN_TYPE : base.u32 = 8
+pri const METADATA_TYPE_TEMPORAL_POINT_INFO : base.u32 = 9
+pri const METADATA_TYPE_USER_DATA_UNREGISTERED : base.u32 = 10
+// §6.16.3 muh_layer_idc value LAYER_VALUES.
+pri const LAYER_VALUES : base.u32 = 3
+
+// §5.15 / §7.3.8.11 state at decoder.obu.ci, indexed by obu_mlayer_id.
+pri struct ci_store(
+    ci_established : array[8] base.u8,
+    // 1 when a CI OBU for the embedded layer was received in the current
+    // temporal unit (cleared by begin_temporal_unit!).
+    ci_seen_in_tu : array[8] base.u8,
+    ci_scan_type_idc : array[8] base.u8,
+    ci_color_description_present_flag : array[8] base.u8,
+    ci_chroma_sample_position_present_flag : array[8] base.u8,
+    ci_aspect_ratio_info_present_flag : array[8] base.u8,
+    ci_timing_info_present_flag : array[8] base.u8,
+    ci_color_description_idc : array[8] base.u8,
+    ci_color_primaries : array[8] base.u8,
+    ci_transfer_characteristics : array[8] base.u8,
+    ci_matrix_coefficients : array[8] base.u8,
+    ci_full_range_flag : array[8] base.u8,
+    ci_chroma_sample_position_top : array[8] base.u8,
+    ci_chroma_sample_position_bottom : array[8] base.u8,
+    ci_aspect_ratio_idc : array[8] base.u8,
+    ci_sar_width : array[8] base.u32,
+    ci_sar_height : array[8] base.u32,
+    // §5.3.4 timing_info( ).
+    num_units_in_display_tick : array[8] base.u32,
+    time_scale : array[8] base.u32,
+    equal_picture_interval : array[8] base.u8,
+    num_ticks_per_picture_minus_1 : array[8] base.u32,
+)
+
+// §5.17 state at decoder.obu.md.
+pri struct metadata_store(
+    // Header of the most recent metadata OBU.
+    metadata_is_suffix : base.bool,
+    metadata_necessity_idc : base.u32[..= 3],
+    metadata_application_id : base.u32[..= 31],
+    // Header of the most recent metadata unit.
+    metadata_type : base.u64,
+    muh_layer_idc : base.u32[..= 7],
+    muh_cancel_flag : base.bool,
+    muh_persistence_idc : base.u32[..= 7],
+    muh_priority : base.u32[..= 255],
+    muh_xlayer_map : base.u32,
+    muh_mlayer_map : base.u32[..= 255],
+
+    // §5.17.12. A group can contain hashes of both the intermediate
+    // (before grain) and final image. Keep the latest of each. The ordinal
+    // lets the caller distinguish this OBU's units from a prior OBU's.
+    hash_ordinal : array[2] base.u64,
+    hash_stage_type : array[2] base.u8,
+    hash_stage_flags : array[2] base.u8,
+    hash_stage_bytes : array[2] array[3] array[16] base.u8,
+    // Accessors below also expose the most recent unit for diagnostics.
+    frame_hash_count : base.u64,
+    hash_type : base.u32[..= 15],
+    per_plane : base.bool,
+    has_grain : base.bool,
+    is_monochrome : base.bool,
+    hash_is_suffix : base.bool,
+    hash_xlayer_id : base.u32[..= 31],
+    hash_mlayer_id : base.u32[..= 7],
+    hash_tlayer_id : base.u32[..= 3],
+    // plane_hash[ i ] (per_plane) and frame_hash (!per_plane), bytes in
+    // bitstream order.
+    plane_hash : array[3] array[16] base.u8,
+    frame_hash : array[16] base.u8,
+
+    // §5.17.5 / §5.17.6.
+    hdr_cll_count : base.u64,
+    max_cll : base.u32[..= 0xFFFF],
+    max_fall : base.u32[..= 0xFFFF],
+    hdr_mdcv_count : base.u64,
+    primary_chromaticity_x : array[3] base.u16,
+    primary_chromaticity_y : array[3] base.u16,
+    white_point_chromaticity_x : base.u32[..= 0xFFFF],
+    white_point_chromaticity_y : base.u32[..= 0xFFFF],
+    luminance_max : base.u32,
+    luminance_min : base.u32,
+
+    // §5.17.7 timecode (seconds/minutes/hours keep the previous value
+    // when absent, §6.16.7).
+    timecode_count : base.u64,
+    counting_type : base.u32[..= 31],
+    full_timestamp_flag : base.bool,
+    discontinuity_flag : base.bool,
+    cnt_dropped_flag : base.bool,
+    n_frames : base.u32[..= 511],
+    seconds_value : base.u32[..= 63],
+    minutes_value : base.u32[..= 63],
+    hours_value : base.u32[..= 31],
+    time_offset_length : base.u32[..= 31],
+    time_offset_value : base.u32,
+
+    // §5.17.8 banding hints (flags only).
+    banding_count : base.u64,
+    coding_banding_present_flag : base.bool,
+    source_banding_present_flag : base.bool,
+    banding_hints_flag : base.bool,
+
+    // §5.17.10 scan type.
+    scan_type_count : base.u64,
+    mps_pic_struct_type : base.u32[..= 31],
+    mps_source_scan_type_idc : base.u32[..= 3],
+    mps_duplicate_flag : base.bool,
+
+    // §5.17.11 temporal point info.
+    temporal_point_count : base.u64,
+    frame_presentation_time : base.u64,
+
+    // §5.17.4 / §5.17.9 / §5.17.13 byte payloads: [start, end) offsets in
+    // the src slice passed to hl_process_obu!.
+    t35_count : base.u64,
+    itu_t_t35_country_code : base.u32[..= 255],
+    itu_t_t35_country_code_extension_byte : base.u32[..= 255],
+    t35_payload_start : base.u64,
+    t35_payload_end : base.u64,
+    icc_count : base.u64,
+    icc_payload_start : base.u64,
+    icc_payload_end : base.u64,
+    user_data_count : base.u64,
+    uuid_iso_iec_11578 : array[16] base.u8,
+    user_data_payload_start : base.u64,
+    user_data_payload_end : base.u64,
+)
+
+// ---------------------------------------------------------------------
+// §5.15 content_interpretation_obu( )
+// ---------------------------------------------------------------------
+
+pri func decoder.parse_ci_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var m : base.u32[..= 7]
+    var scan : base.u32[..= 3]
+    var top : base.u32
+
+    this.bits.seek!(position: 0)
+    m = this.obu.obu_mlayer_id
+    v = this.bits.f!(src: args.payload, n: 2)
+    scan = v & 3
+    this.obu.ci.ci_scan_type_idc[m] = scan as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.ci.ci_color_description_present_flag[m] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.ci.ci_chroma_sample_position_present_flag[m] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.ci.ci_aspect_ratio_info_present_flag[m] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.ci.ci_timing_info_present_flag[m] = (v & 1) as base.u8
+    // ci_reserved_2bit (ignored, §6.14).
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.ci.ci_color_description_idc[m] = 0
+    this.obu.ci.ci_color_primaries[m] = CP_UNSPECIFIED as base.u8
+    this.obu.ci.ci_transfer_characteristics[m] = TC_UNSPECIFIED as base.u8
+    this.obu.ci.ci_matrix_coefficients[m] = MC_UNSPECIFIED as base.u8
+    this.obu.ci.ci_full_range_flag[m] = 0
+    if this.obu.ci.ci_color_description_present_flag[m] <> 0 {
+        v = this.bits.rg!(src: args.payload, n: 2)
+        // §6.14 refers to §6.10.6: the idc is in 0 ..= 127 and Table 6.13
+        // gives the implied values; reserved values (> 5) are ignored.
+        if v > 127 {
+            return this.hl_fail()
+        }
+        this.obu.ci.ci_color_description_idc[m] = v as base.u8
+        if v == 1 {
+            this.obu.ci.ci_color_primaries[m] = 1
+            this.obu.ci.ci_transfer_characteristics[m] = 1
+            this.obu.ci.ci_matrix_coefficients[m] = 1
+        } else if v == 2 {
+            this.obu.ci.ci_color_primaries[m] = 9
+            this.obu.ci.ci_transfer_characteristics[m] = 16
+            this.obu.ci.ci_matrix_coefficients[m] = 9
+        } else if v == 3 {
+            this.obu.ci.ci_color_primaries[m] = 9
+            this.obu.ci.ci_transfer_characteristics[m] = 18
+            this.obu.ci.ci_matrix_coefficients[m] = 9
+        } else if v == 4 {
+            this.obu.ci.ci_color_primaries[m] = 1
+            this.obu.ci.ci_transfer_characteristics[m] = 13
+            this.obu.ci.ci_matrix_coefficients[m] = 0
+        } else if v == 5 {
+            this.obu.ci.ci_color_primaries[m] = 1
+            this.obu.ci.ci_transfer_characteristics[m] = 13
+            this.obu.ci.ci_matrix_coefficients[m] = 5
+        }
+        if v == 0 {
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.ci.ci_color_primaries[m] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.ci.ci_transfer_characteristics[m] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.ci.ci_matrix_coefficients[m] = (v & 0xFF) as base.u8
+        }
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ci.ci_full_range_flag[m] = (v & 1) as base.u8
+    }
+    this.obu.ci.ci_chroma_sample_position_top[m] = CSP_UNSPECIFIED as base.u8
+    this.obu.ci.ci_chroma_sample_position_bottom[m] = CSP_UNSPECIFIED as base.u8
+    if this.obu.ci.ci_chroma_sample_position_present_flag[m] <> 0 {
+        top = this.bits.uvlc!(src: args.payload)
+        // §6.14: ci_chroma_sample_position_top <= 5.
+        if top > 5 {
+            return this.hl_fail()
+        }
+        this.obu.ci.ci_chroma_sample_position_top[m] = top as base.u8
+        this.obu.ci.ci_chroma_sample_position_bottom[m] = top as base.u8
+        if scan <> 1 {
+            v = this.bits.uvlc!(src: args.payload)
+            // §6.14: ci_chroma_sample_position_bottom <= 5.
+            if v > 5 {
+                return this.hl_fail()
+            }
+            this.obu.ci.ci_chroma_sample_position_bottom[m] = v as base.u8
+        }
+    }
+    this.obu.ci.ci_aspect_ratio_idc[m] = 0
+    this.obu.ci.ci_sar_width[m] = 0
+    this.obu.ci.ci_sar_height[m] = 0
+    if this.obu.ci.ci_aspect_ratio_info_present_flag[m] <> 0 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        v = v & 0xFF
+        this.obu.ci.ci_aspect_ratio_idc[m] = v as base.u8
+        if v == 255 {
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.ci.ci_sar_width[m] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.ci.ci_sar_height[m] = v
+        } else if v <= 16 {
+            this.obu.ci.ci_sar_width[m] = ASPECT_RATIO_WIDTH[v] as base.u32
+            this.obu.ci.ci_sar_height[m] = ASPECT_RATIO_HEIGHT[v] as base.u32
+        } else {
+            // §6.14: ci_aspect_ratio_idc <= 16 unless 255.
+            return this.hl_fail()
+        }
+    }
+    this.obu.ci.num_units_in_display_tick[m] = 0
+    this.obu.ci.time_scale[m] = 0
+    this.obu.ci.equal_picture_interval[m] = 0
+    this.obu.ci.num_ticks_per_picture_minus_1[m] = 0
+    if this.obu.ci.ci_timing_info_present_flag[m] <> 0 {
+        // §5.3.4 timing_info( ), §6.3.4.
+        v = this.bits.f!(src: args.payload, n: 32)
+        // §6.3.4: num_units_in_display_tick > 0.
+        if v == 0 {
+            return this.hl_fail()
+        }
+        this.obu.ci.num_units_in_display_tick[m] = v
+        v = this.bits.f!(src: args.payload, n: 32)
+        // §6.3.4: time_scale > 0.
+        if v == 0 {
+            return this.hl_fail()
+        }
+        this.obu.ci.time_scale[m] = v
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ci.equal_picture_interval[m] = (v & 1) as base.u8
+        if (v & 1) <> 0 {
+            v = this.bits.uvlc!(src: args.payload)
+            // §6.3.4: num_ticks_per_picture_minus_1 is in 0 ..= (1 << 32) - 2.
+            if v == 0xFFFF_FFFF {
+                return this.hl_fail()
+            }
+            this.obu.ci.num_ticks_per_picture_minus_1[m] = v
+        }
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: true)
+    if not status.is_ok() {
+        return status
+    }
+    this.obu.ci.ci_established[m] = 1
+    this.obu.ci.ci_seen_in_tu[m] = 1
+    return ok
+}
+
+// §7.3.8.11: at the first OBU_CLOSED_LOOP_KEY / OBU_OPEN_LOOP_KEY of a
+// temporal unit (a random access point of the extended layer), every
+// embedded layer without a CI OBU in this temporal unit returns to the
+// defaults (and so inherits again, see ci_effective_mlayer).
+pri func decoder.apply_ci_random_access!() {
+    var m : base.u32
+
+    if this.obu.ci_rap_applied {
+        return nothing
+    }
+    this.obu.ci_rap_applied = true
+    m = 0
+    while m < 8 {
+        if this.obu.ci.ci_seen_in_tu[m] == 0 {
+            this.obu.ci.ci_established[m] = 0
+        }
+        m += 1
+    }
+}
+
+// §6.14 / §7.3.8.11: the embedded layer whose content interpretation
+// parameters apply to embedded layer m, or 8 if the defaults apply.
+pri func decoder.ci_effective_mlayer(m: base.u32[..= 7]) base.u32[..= 8] {
+    var k : base.u32[..= 7]
+
+    if this.obu.ci.ci_established[args.m] <> 0 {
+        return args.m
+    }
+    k = args.m
+    while k > 0 {
+        k -= 1
+        if (this.seq.mlayer_presence_map[args.m][k] <> 0) and (this.obu.ci.ci_established[k] <> 0) {
+            return k
+        }
+    }
+    return 8
+}
+
+// Effective (color primaries, transfer characteristics, matrix
+// coefficients, full range) for embedded layer m (§7.3.8.11 defaults when
+// no parameters were established). which: 0 = CP, 1 = TC, 2 = MC, 3 =
+// full range flag, 4 = chroma sample position top, 5 = bottom, 6 = scan
+// type, 7 = sar width, 8 = sar height.
+pri func decoder.ci_param(m: base.u32[..= 7], which: base.u32) base.u32 {
+    var e : base.u32[..= 8]
+
+    e = this.ci_effective_mlayer(m: args.m)
+    if e >= 8 {
+        if args.which == 0 {
+            return CP_UNSPECIFIED
+        } else if args.which == 1 {
+            return TC_UNSPECIFIED
+        } else if args.which == 2 {
+            return MC_UNSPECIFIED
+        } else if (args.which == 4) or (args.which == 5) {
+            return CSP_UNSPECIFIED
+        }
+        return 0
+    }
+    if args.which == 0 {
+        return this.obu.ci.ci_color_primaries[e] as base.u32
+    } else if args.which == 1 {
+        return this.obu.ci.ci_transfer_characteristics[e] as base.u32
+    } else if args.which == 2 {
+        return this.obu.ci.ci_matrix_coefficients[e] as base.u32
+    } else if args.which == 3 {
+        return this.obu.ci.ci_full_range_flag[e] as base.u32
+    } else if args.which == 4 {
+        return this.obu.ci.ci_chroma_sample_position_top[e] as base.u32
+    } else if args.which == 5 {
+        return this.obu.ci.ci_chroma_sample_position_bottom[e] as base.u32
+    } else if args.which == 6 {
+        return this.obu.ci.ci_scan_type_idc[e] as base.u32
+    } else if args.which == 7 {
+        return this.obu.ci.ci_sar_width[e]
+    } else if args.which == 8 {
+        return this.obu.ci.ci_sar_height[e]
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------
+// §5.17 metadata OBUs
+// ---------------------------------------------------------------------
+
+// §5.17.2 metadata_short_obu( obuPayloadSize ). payload_offset is the
+// byte offset of the payload in the src slice of hl_process_obu!.
+pri func decoder.parse_metadata_short_obu!(payload: roslice base.u8, payload_offset: base.u64) base.status {
+    var status : base.status
+    var v : base.u32
+    var mtype : base.u64
+    var size : base.u64
+    var used : base.u64
+    var known : base.bool
+
+    this.bits.seek!(position: 0)
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.metadata_is_suffix = (v & 1) <> 0
+    this.obu.md.metadata_necessity_idc = 0
+    this.obu.md.metadata_application_id = 0
+    v = this.bits.f!(src: args.payload, n: 3)
+    // §6.16.2: muh_layer_idc < 3.
+    if (v & 7) >= 3 {
+        return this.hl_fail()
+    }
+    this.obu.md.muh_layer_idc = v & 7
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.muh_cancel_flag = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 3)
+    this.obu.md.muh_persistence_idc = v & 7
+    this.obu.md.muh_priority = 0
+    this.obu.md.muh_xlayer_map = 0
+    this.obu.md.muh_mlayer_map = 0
+    mtype = this.bits.leb128!(src: args.payload)
+    this.obu.md.metadata_type = mtype
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    if not this.obu.md.muh_cancel_flag {
+        // metadataPayloadSize = obuPayloadSize - 2 - Leb128Bytes.
+        used = 2 + (this.bits.leb128_bytes as base.u64)
+        size = args.payload.length()
+        if size < used {
+            return "#truncated AV2 bitstream"
+        }
+        size -= used
+        known = this.metadata_type_is_known(t: mtype)
+        if not known {
+            // §5.17.1 Note: an unknown short metadata OBU is ignored.
+            this.obu.hl_kind = HL_KIND_IGNORED
+            return ok
+        }
+        status = this.parse_metadata_unit!(payload: args.payload, payload_offset: args.payload_offset, size: size, short: true)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    return this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: false)
+}
+
+// §5.17.3 metadata_group_obu( ).
+pri func decoder.parse_metadata_group_obu!(payload: roslice base.u8, payload_offset: base.u64) base.status {
+    var status : base.status
+    var v : base.u32
+    var cnt64 : base.u64
+    var cnt : base.u32[..= 16382]
+    var i : base.u32
+    var mtype : base.u64
+    var header_size : base.u32[..= 127]
+    var consumed : base.u64
+    var size : base.u64
+    var map : base.u32
+    var n : base.u32
+    var m : base.u32
+    var mmask : base.u32
+    var start : base.u64
+    var hs : base.u64[..= 127]
+    var good : base.bool
+
+    this.bits.seek!(position: 0)
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.metadata_is_suffix = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.md.metadata_necessity_idc = v & 3
+    v = this.bits.f!(src: args.payload, n: 5)
+    this.obu.md.metadata_application_id = v & 31
+    cnt64 = this.bits.leb128!(src: args.payload)
+    // §6.16.3: metadata_unit_cnt_minus_1 < 16383.
+    if cnt64 >= 16383 {
+        return this.hl_fail()
+    }
+    cnt = cnt64 as base.u32
+    // Bits that a mlayer map shall not set (§6.16.3: bit m is 0 for
+    // m < obu_mlayer_id).
+    mmask = ((1 as base.u32) << this.obu.obu_mlayer_id) ~mod- 1
+    i = 0
+    while i < 16383 {
+        if i > cnt {
+            break
+        }
+        status = this.hl_bits_status()
+        if not status.is_ok() {
+            return status
+        }
+        mtype = this.bits.leb128!(src: args.payload)
+        this.obu.md.metadata_type = mtype
+        v = this.bits.f!(src: args.payload, n: 7)
+        header_size = v & 0x7F
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.md.muh_cancel_flag = (v & 1) <> 0
+        consumed = 0
+        size = 0
+        if not this.obu.md.muh_cancel_flag {
+            size = this.bits.leb128!(src: args.payload)
+            consumed = this.bits.leb128_bytes as base.u64
+            v = this.bits.f!(src: args.payload, n: 3)
+            this.obu.md.muh_layer_idc = v & 7
+            v = this.bits.f!(src: args.payload, n: 3)
+            this.obu.md.muh_persistence_idc = v & 7
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.md.muh_priority = v & 0xFF
+            // muh_reserved_zero_2bits (ignored).
+            v = this.bits.f!(src: args.payload, n: 2)
+            consumed ~sat+= 2
+            this.obu.md.muh_xlayer_map = 0
+            this.obu.md.muh_mlayer_map = 0
+            if this.obu.md.muh_layer_idc == LAYER_VALUES {
+                if this.obu.obu_xlayer_id == GLOBAL_XLAYER_ID {
+                    map = this.bits.f!(src: args.payload, n: 32)
+                    // §6.16.3: bit 31 of muh_xlayer_map is 0.
+                    if (map >> 31) <> 0 {
+                        return this.hl_fail()
+                    }
+                    this.obu.md.muh_xlayer_map = map
+                    consumed ~sat+= 4
+                    n = 0
+                    while n < 31,
+                            inv i < 16383, {
+                        if (map & ((1 as base.u32) << n)) <> 0 {
+                            v = this.bits.f!(src: args.payload, n: 8)
+                            m = v & 0xFF
+                            if (m & mmask) <> 0 {
+                                return this.hl_fail()
+                            }
+                            this.obu.md.muh_mlayer_map = m & 0xFF
+                            consumed ~sat+= 1
+                        }
+                        n += 1
+                    }
+                } else {
+                    v = this.bits.f!(src: args.payload, n: 8)
+                    m = v & 0xFF
+                    if (m & mmask) <> 0 {
+                        return this.hl_fail()
+                    }
+                    this.obu.md.muh_mlayer_map = m & 0xFF
+                    consumed ~sat+= 1
+                }
+            }
+        }
+        // muh_header_extension_byte( s ), ignored (headerRemainingBytes).
+        hs = header_size as base.u64
+        if hs < consumed {
+            return this.hl_fail()
+        }
+        if hs > consumed {
+            start = this.bits.position
+            good = this.hl_skip_to!(src: args.payload, end_bit: start ~sat+ ((hs - consumed) * 8))
+            if not good {
+                return this.hl_fail()
+            }
+        }
+        if not this.obu.md.muh_cancel_flag {
+            if size > 0xFFFF_FFFF {
+                return this.hl_fail()
+            }
+            // §6.16.11: temporal point info only in OBU_METADATA_SHORT.
+            if mtype == (METADATA_TYPE_TEMPORAL_POINT_INFO as base.u64) {
+                return this.hl_fail()
+            }
+            status = this.parse_metadata_unit!(payload: args.payload, payload_offset: args.payload_offset, size: size, short: false)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        i += 1
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    return this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: false)
+}
+
+// True for the metadata_type values of Table 6.17 that have a syntax.
+pri func decoder.metadata_type_is_known(t: base.u64) base.bool {
+    return (args.t >= 1) and (args.t <= 10)
+}
+
+// §5.17.1 metadata_unit( metadataPayloadSize ). Unknown types are skipped.
+// Ends with bits.position at the start of the unit plus size bytes.
+pri func decoder.parse_metadata_unit!(payload: roslice base.u8, payload_offset: base.u64, size: base.u64, short: base.bool) base.status {
+    var status : base.status
+    var t : base.u32
+    var start : base.u64
+    var end : base.u64
+    var good : base.bool
+
+    if args.size > 0xFFFF_FFFF {
+        return this.hl_fail()
+    }
+    start = this.bits.position
+    end = start ~sat+ (args.size * 8)
+    t = 0
+    if this.metadata_type_is_known(t: this.obu.md.metadata_type) {
+        t = (this.obu.md.metadata_type & 15) as base.u32
+    }
+    status = ok
+    if t == METADATA_TYPE_ITUT_T35 {
+        status = this.parse_md_itut_t35!(payload: args.payload, payload_offset: args.payload_offset, size: args.size)
+    } else if t == METADATA_TYPE_HDR_CLL {
+        status = this.parse_md_hdr_cll!(payload: args.payload)
+    } else if t == METADATA_TYPE_HDR_MDCV {
+        status = this.parse_md_hdr_mdcv!(payload: args.payload)
+    } else if t == METADATA_TYPE_TIMECODE {
+        status = this.parse_md_timecode!(payload: args.payload)
+    } else if t == METADATA_TYPE_BANDING_HINTS {
+        status = this.parse_md_banding_hints!(payload: args.payload)
+    } else if t == METADATA_TYPE_ICC_PROFILE {
+        this.obu.md.icc_count ~sat+= 1
+        this.obu.md.icc_payload_start = args.payload_offset ~sat+ (start >> 3)
+        this.obu.md.icc_payload_end = args.payload_offset ~sat+ (end >> 3)
+    } else if t == METADATA_TYPE_SCAN_TYPE {
+        status = this.parse_md_scan_type!(payload: args.payload)
+    } else if t == METADATA_TYPE_TEMPORAL_POINT_INFO {
+        this.obu.md.frame_presentation_time = this.bits.leb128!(src: args.payload)
+        this.obu.md.temporal_point_count ~sat+= 1
+    } else if t == METADATA_TYPE_DECODED_FRAME_HASH {
+        status = this.parse_md_decoded_frame_hash!(payload: args.payload)
+    } else if t == METADATA_TYPE_USER_DATA_UNREGISTERED {
+        status = this.parse_md_user_data!(payload: args.payload, payload_offset: args.payload_offset, end: end)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    // §6.16.1: remainingMuPayloadBits >= 0; metadata_unit_remaining_bit
+    // values are ignored.
+    good = this.hl_skip_to!(src: args.payload, end_bit: end)
+    if not good {
+        return this.hl_fail()
+    }
+    return this.hl_bits_status()
+}
+
+// §5.17.4 metadata_itut_t35( metadataPayloadSize ).
+pri func decoder.parse_md_itut_t35!(payload: roslice base.u8, payload_offset: base.u64, size: base.u64) base.status {
+    var v : base.u32
+    var n : base.u64
+    var pos : base.u64
+
+    v = this.bits.f!(src: args.payload, n: 8)
+    this.obu.md.itu_t_t35_country_code = v & 0xFF
+    this.obu.md.itu_t_t35_country_code_extension_byte = 0
+    n = 1
+    if (v & 0xFF) == 0xFF {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.md.itu_t_t35_country_code_extension_byte = v & 0xFF
+        n = 2
+    }
+    // t35PayloadSize = metadataPayloadSize - n >= 0.
+    if args.size < n {
+        return this.hl_fail()
+    }
+    pos = this.bits.position
+    this.obu.md.t35_payload_start = args.payload_offset ~sat+ (pos >> 3)
+    this.obu.md.t35_payload_end = args.payload_offset ~sat+ ((pos >> 3) ~sat+ (args.size - n))
+    this.obu.md.t35_count ~sat+= 1
+    return ok
+}
+
+// §5.17.5 metadata_hdr_cll( ).
+pri func decoder.parse_md_hdr_cll!(payload: roslice base.u8) base.status {
+    var v : base.u32
+
+    v = this.bits.f!(src: args.payload, n: 16)
+    this.obu.md.max_cll = v & 0xFFFF
+    v = this.bits.f!(src: args.payload, n: 16)
+    this.obu.md.max_fall = v & 0xFFFF
+    this.obu.md.hdr_cll_count ~sat+= 1
+    return ok
+}
+
+// §5.17.6 metadata_hdr_mdcv( ).
+pri func decoder.parse_md_hdr_mdcv!(payload: roslice base.u8) base.status {
+    var v : base.u32
+    var i : base.u32
+
+    i = 0
+    while i < 3 {
+        v = this.bits.f!(src: args.payload, n: 16)
+        this.obu.md.primary_chromaticity_x[i] = (v & 0xFFFF) as base.u16
+        v = this.bits.f!(src: args.payload, n: 16)
+        this.obu.md.primary_chromaticity_y[i] = (v & 0xFFFF) as base.u16
+        i += 1
+    }
+    v = this.bits.f!(src: args.payload, n: 16)
+    this.obu.md.white_point_chromaticity_x = v & 0xFFFF
+    v = this.bits.f!(src: args.payload, n: 16)
+    this.obu.md.white_point_chromaticity_y = v & 0xFFFF
+    v = this.bits.f!(src: args.payload, n: 32)
+    this.obu.md.luminance_max = v
+    v = this.bits.f!(src: args.payload, n: 32)
+    this.obu.md.luminance_min = v
+    // §6.16.6: luminance_max == 50000 implies luminance_min != 50000.
+    if (this.obu.md.luminance_max == 50000) and (v == 50000) {
+        return this.hl_fail()
+    }
+    this.obu.md.hdr_mdcv_count ~sat+= 1
+    return ok
+}
+
+// §5.17.7 metadata_timecode( ), §6.16.7 value ranges.
+pri func decoder.parse_md_timecode!(payload: roslice base.u8) base.status {
+    var v : base.u32
+    var len : base.u32[..= 31]
+
+    v = this.bits.f!(src: args.payload, n: 5)
+    this.obu.md.counting_type = v & 31
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.full_timestamp_flag = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.discontinuity_flag = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.cnt_dropped_flag = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 9)
+    this.obu.md.n_frames = v & 511
+    if this.obu.md.full_timestamp_flag {
+        v = this.bits.f!(src: args.payload, n: 6)
+        this.obu.md.seconds_value = v & 63
+        v = this.bits.f!(src: args.payload, n: 6)
+        this.obu.md.minutes_value = v & 63
+        v = this.bits.f!(src: args.payload, n: 5)
+        this.obu.md.hours_value = v & 31
+    } else {
+        v = this.bits.f!(src: args.payload, n: 1)
+        if (v & 1) <> 0 {
+            v = this.bits.f!(src: args.payload, n: 6)
+            this.obu.md.seconds_value = v & 63
+            v = this.bits.f!(src: args.payload, n: 1)
+            if (v & 1) <> 0 {
+                v = this.bits.f!(src: args.payload, n: 6)
+                this.obu.md.minutes_value = v & 63
+                v = this.bits.f!(src: args.payload, n: 1)
+                if (v & 1) <> 0 {
+                    v = this.bits.f!(src: args.payload, n: 5)
+                    this.obu.md.hours_value = v & 31
+                }
+            }
+        }
+    }
+    // §6.16.7: seconds and minutes in 0 ..= 59, hours in 0 ..= 23.
+    if this.obu.md.seconds_value > 59 {
+        return this.hl_fail()
+    }
+    if this.obu.md.minutes_value > 59 {
+        return this.hl_fail()
+    }
+    if this.obu.md.hours_value > 23 {
+        return this.hl_fail()
+    }
+    v = this.bits.f!(src: args.payload, n: 5)
+    len = v & 31
+    this.obu.md.time_offset_length = len
+    this.obu.md.time_offset_value = 0
+    if len > 0 {
+        v = this.bits.f!(src: args.payload, n: len)
+        this.obu.md.time_offset_value = v
+    }
+    this.obu.md.timecode_count ~sat+= 1
+    return ok
+}
+
+// §5.17.8 metadata_banding_hints( ) (per-plane / per-unit hints are
+// parsed but not retained).
+pri func decoder.parse_md_banding_hints!(payload: roslice base.u8) base.status {
+    var v : base.u32
+    var planes : base.u32
+    var p : base.u32
+    var rows : base.u32[..= 32]
+    var cols : base.u32[..= 32]
+    var r : base.u32
+    var c : base.u32
+
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.coding_banding_present_flag = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.source_banding_present_flag = (v & 1) <> 0
+    this.obu.md.banding_hints_flag = false
+    if this.obu.md.coding_banding_present_flag {
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.md.banding_hints_flag = (v & 1) <> 0
+        if this.obu.md.banding_hints_flag {
+            v = this.bits.f!(src: args.payload, n: 1)
+            planes = 1
+            if (v & 1) <> 0 {
+                planes = 3
+            }
+            p = 0
+            while p < 3 {
+                if p >= planes {
+                    break
+                }
+                v = this.bits.f!(src: args.payload, n: 1)
+                if (v & 1) <> 0 {
+                    // max_band_width_minus_4 f(6), max_band_step_minus_1 f(4).
+                    v = this.bits.f!(src: args.payload, n: 10)
+                }
+                p += 1
+            }
+            v = this.bits.f!(src: args.payload, n: 1)
+            if (v & 1) <> 0 {
+                v = this.bits.f!(src: args.payload, n: 5)
+                rows = (v & 31) + 1
+                v = this.bits.f!(src: args.payload, n: 5)
+                cols = (v & 31) + 1
+                v = this.bits.f!(src: args.payload, n: 1)
+                if (v & 1) <> 0 {
+                    // band_block_in_luma_samples f(3).
+                    v = this.bits.f!(src: args.payload, n: 3)
+                    r = 0
+                    while r < 32 {
+                        if r >= rows {
+                            break
+                        }
+                        v = this.bits.f!(src: args.payload, n: 5)
+                        r += 1
+                    }
+                    c = 0
+                    while c < 32 {
+                        if c >= cols {
+                            break
+                        }
+                        v = this.bits.f!(src: args.payload, n: 5)
+                        c += 1
+                    }
+                }
+                r = 0
+                while r < 32 {
+                    if r >= rows {
+                        break
+                    }
+                    c = 0
+                    while c < 32,
+                            inv r < 32, {
+                        if c >= cols {
+                            break
+                        }
+                        v = this.bits.f!(src: args.payload, n: 1)
+                        c += 1
+                    }
+                    r += 1
+                }
+            }
+        }
+    }
+    this.obu.md.banding_count ~sat+= 1
+    return ok
+}
+
+// §5.17.10 metadata_scan_type( ).
+pri func decoder.parse_md_scan_type!(payload: roslice base.u8) base.status {
+    var v : base.u32
+
+    v = this.bits.f!(src: args.payload, n: 5)
+    this.obu.md.mps_pic_struct_type = v & 31
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.md.mps_source_scan_type_idc = v & 3
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.mps_duplicate_flag = (v & 1) <> 0
+    this.obu.md.scan_type_count ~sat+= 1
+    return ok
+}
+
+// §5.17.12 metadata_decoded_frame_hash( ).
+pri func decoder.parse_md_decoded_frame_hash!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var planes : base.u32
+    var p : base.u32
+    var i : base.u32
+    var stage : base.u32[..= 1]
+
+    v = this.bits.f!(src: args.payload, n: 4)
+    this.obu.md.hash_type = v & 15
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.per_plane = (v & 1) <> 0
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.has_grain = (v & 1) <> 0
+    stage = v & 1
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.md.is_monochrome = (v & 1) <> 0
+    // reserved f(1), ignored (§6.16.13).
+    v = this.bits.f!(src: args.payload, n: 1)
+    if this.obu.md.per_plane {
+        planes = 3
+        if this.obu.md.is_monochrome {
+            planes = 1
+        }
+        p = 0
+        while p < 3 {
+            i = 0
+            while i < 16,
+                    inv p < 3, {
+                v = 0
+                if p < planes {
+                    v = this.bits.f!(src: args.payload, n: 8)
+                }
+                this.obu.md.plane_hash[p][i] = (v & 0xFF) as base.u8
+                this.obu.md.hash_stage_bytes[stage][p][i] = (v & 0xFF) as base.u8
+                i += 1
+            }
+            p += 1
+        }
+    } else {
+        i = 0
+        while i < 16 {
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.md.frame_hash[i] = (v & 0xFF) as base.u8
+            this.obu.md.hash_stage_bytes[stage][0][i] = (v & 0xFF) as base.u8
+            i += 1
+        }
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    this.obu.md.hash_is_suffix = this.obu.md.metadata_is_suffix
+    this.obu.md.hash_xlayer_id = this.obu.obu_xlayer_id
+    this.obu.md.hash_mlayer_id = this.obu.obu_mlayer_id
+    this.obu.md.hash_tlayer_id = this.obu.obu_tlayer_id
+    this.obu.md.frame_hash_count ~sat+= 1
+    this.obu.md.hash_ordinal[stage] = this.obu.md.frame_hash_count
+    this.obu.md.hash_stage_type[stage] = this.obu.md.hash_type as base.u8
+    this.obu.md.hash_stage_flags[stage] = (this.frame_hash_flags() & 15) as base.u8
+    return ok
+}
+
+// §5.17.13 metadata_user_data_unregistered( metadataPayloadSize ).
+pri func decoder.parse_md_user_data!(payload: roslice base.u8, payload_offset: base.u64, end: base.u64) base.status {
+    var v : base.u32
+    var i : base.u32
+    var pos : base.u64
+
+    i = 0
+    while i < 16 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.md.uuid_iso_iec_11578[i] = (v & 0xFF) as base.u8
+        i += 1
+    }
+    pos = this.bits.position
+    if pos > args.end {
+        // remainingMuPayloadBits < 0 (§6.16.1).
+        return this.hl_fail()
+    }
+    this.obu.md.user_data_payload_start = args.payload_offset ~sat+ (pos >> 3)
+    this.obu.md.user_data_payload_end = args.payload_offset ~sat+ (args.end >> 3)
+    this.obu.md.user_data_count ~sat+= 1
+    return ok
+}
+
+// ---------------------------------------------------------------------
+// Decoded frame hash accessors (test harness). The values describe the
+// most recent metadata_decoded_frame_hash( ) unit parsed by
+// hl_process_obu!; frame_hash_count increments once per unit.
+// ---------------------------------------------------------------------
+
+// Number of decoded frame hash metadata units parsed so far.
+pri func decoder.frame_hash_count() base.u64 {
+    return this.obu.md.frame_hash_count
+}
+
+// hash_type (0 = MD5, §6.16.13).
+pri func decoder.frame_hash_type() base.u32 {
+    return this.obu.md.hash_type
+}
+
+// Bit 0: per_plane, bit 1: has_grain, bit 2: is_monochrome, bit 3:
+// metadata_is_suffix of the carrying OBU.
+pri func decoder.frame_hash_flags() base.u32 {
+    var f : base.u32[..= 15]
+
+    if this.obu.md.per_plane {
+        f |= 1
+    }
+    if this.obu.md.has_grain {
+        f |= 2
+    }
+    if this.obu.md.is_monochrome {
+        f |= 4
+    }
+    if this.obu.md.hash_is_suffix {
+        f |= 8
+    }
+    return f
+}
+
+// (obu_xlayer_id << 8) | (obu_mlayer_id << 4) | obu_tlayer_id of the OBU
+// that carried the hash.
+pri func decoder.frame_hash_layers() base.u32 {
+    return (this.obu.md.hash_xlayer_id << 8) | (this.obu.md.hash_mlayer_id << 4) | this.obu.md.hash_tlayer_id
+}
+
+// Byte i (0 ..= 15) of plane_hash[ plane ] for plane 0 ..= 2, or of
+// frame_hash for plane 3. Out-of-range arguments give 0.
+pri func decoder.frame_hash_byte(plane: base.u32, i: base.u32) base.u8 {
+    if args.i >= 16 {
+        return 0
+    }
+    if this.obu.md.per_plane and (args.plane < 3) {
+        return this.obu.md.plane_hash[args.plane][args.i]
+    }
+    if (not this.obu.md.per_plane) and (args.plane == 3) {
+        return this.obu.md.frame_hash[args.i]
+    }
+    return 0
+}

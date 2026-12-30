@@ -1,0 +1,2183 @@
+// AV2 1.0 §7.18 CDEF process.
+//
+// cdef_frame? reads CurrFrame (deblocked samples) and writes CdefFrame. The
+// two must be different buffers. Every 8x8 luma block (and its chroma
+// blocks) is first copied, then filtered when its cdef_idx is not -1 and it
+// is not skipped (§7.18.1).
+//
+// Signed values: the §7.18.2 partial sums are two's complement u32 values
+// and the costs are computed modulo 2^64 (true costs are below 2^33, so this
+// is exact). The §7.18.3 tap sum is two's complement u32 as well; the final
+// (8 + sum - (sum < 0)) >> 4 is computed as an unsigned shift after adding
+// 2^20 (a multiple of 16 larger than any |sum|), so it is an exact floor.
+
+// set_cdef_params? records §5.18.7.10 frame values:
+//  - cdef_damping: CdefDamping = cdef_damping_minus_3 + 3 (3 ..= 6).
+//  - cdef_on_skip_txfm_frame_enable.
+pub func filt_loop_filter.set_cdef_params?(cdef_damping: base.u32, cdef_on_skip_txfm_frame_enable: base.bool) {
+    var status : base.status
+    status = this.set_cdef_params_sync!(cdef_damping: args.cdef_damping,
+            cdef_on_skip_txfm_frame_enable: args.cdef_on_skip_txfm_frame_enable)
+    return status
+}
+
+pri func filt_loop_filter.set_cdef_params_sync!(cdef_damping: base.u32, cdef_on_skip_txfm_frame_enable: base.bool) base.status {
+    this.have_cdef = false
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if args.cdef_damping < 3 {
+        return "#filt bad argument"
+    }
+    if args.cdef_damping > 6 {
+        return "#filt bad argument"
+    }
+    this.cdef_damping = args.cdef_damping
+    this.cdef_on_skip = args.cdef_on_skip_txfm_frame_enable
+    choose cdef_inner = [cdef_inner_x86_sse42]
+    choose cdef_dir = [cdef_dir_x86_sse42]
+    this.have_cdef = true
+    return ok
+}
+
+// set_cdef_strength? records cdef_y_pri_strength[ index ] (0 ..= 15),
+// cdef_y_sec_strength[ index ] (0, 1, 2 or 4, i.e. after the "== 3 -> 4"
+// adjustment of §5.18.7.10), and the same for uv (ignored when NumPlanes is
+// 1), for index 0 ..= 7.
+pub func filt_loop_filter.set_cdef_strength?(index: base.u32,
+        y_pri: base.u32, y_sec: base.u32, uv_pri: base.u32, uv_sec: base.u32) {
+    var status : base.status
+    status = this.set_cdef_strength_sync!(index: args.index, y_pri: args.y_pri, y_sec: args.y_sec,
+            uv_pri: args.uv_pri, uv_sec: args.uv_sec)
+    return status
+}
+
+pri func filt_loop_filter.set_cdef_strength_sync!(index: base.u32,
+        y_pri: base.u32, y_sec: base.u32, uv_pri: base.u32, uv_sec: base.u32) base.status {
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if args.index >= 8 {
+        return "#filt bad argument"
+    }
+    if (args.y_pri > 15) or (args.uv_pri > 15) {
+        return "#filt bad argument"
+    }
+    if (args.y_sec > 4) or (args.uv_sec > 4) or (args.y_sec == 3) or (args.uv_sec == 3) {
+        return "#filt bad argument"
+    }
+    this.cdef_y_pri[args.index] = (args.y_pri & 15) as base.u8
+    this.cdef_y_sec[args.index] = (args.y_sec & 7) as base.u8
+    this.cdef_uv_pri[args.index] = (args.uv_pri & 15) as base.u8
+    this.cdef_uv_sec[args.index] = (args.uv_sec & 7) as base.u8
+    this.cdef_set_mask |= (1 as base.u32) << args.index
+    return ok
+}
+
+// cdef_frame? applies §7.18 to the 8x8 blocks whose luma MI row r satisfies
+// mi_row_start <= r < mi_row_end (both even; mi_row_end is clamped to
+// MiRows). Passing 0 and MiRows processes the whole frame; smaller ranges
+// let a caller pipeline or parallelize by block rows, since each block only
+// reads CurrFrame and only writes its own CdefFrame samples.
+//
+//  - cur_y, cur_u, cur_v: CurrFrame planes; cur_stride_y, cur_stride_uv.
+//  - dst_y, dst_u, dst_v: CdefFrame planes; dst_stride_y, dst_stride_uv.
+//    The chroma planes are ignored (and may be empty) when NumPlanes is 1.
+//  - cdef_idx: cdef_idx[ ] at 64x64 granularity, u8 with 255 meaning -1:
+//    entry [ r >> 4 ][ c >> 4 ] (element stride cdef_idx_stride) holds
+//    cdef_idx[ r & ~15 ][ c & ~15 ] of §7.18.
+//  - skips (Skips), seg_ids (SegmentIds), chroma_seg_ids (ChromaSegmentIds,
+//    ignored when NumPlanes is 1): u8 MI grids with element stride
+//    mi_stride.
+pub func filt_loop_filter.cdef_frame?(
+        cur_y: roslice base.u8, cur_u: roslice base.u8, cur_v: roslice base.u8,
+        cur_stride_y: base.u32, cur_stride_uv: base.u32,
+        dst_y: slice base.u8, dst_u: slice base.u8, dst_v: slice base.u8,
+        dst_stride_y: base.u32, dst_stride_uv: base.u32,
+        cdef_idx: roslice base.u8, cdef_idx_stride: base.u32,
+        skips: roslice base.u8, seg_ids: roslice base.u8, chroma_seg_ids: roslice base.u8,
+        mi_stride: base.u32, mi_row_start: base.u32, mi_row_end: base.u32) {
+    var status : base.status
+    status = this.cdef_frame_sync!(cur_y: args.cur_y, cur_u: args.cur_u, cur_v: args.cur_v,
+            cur_stride_y: args.cur_stride_y, cur_stride_uv: args.cur_stride_uv, dst_y: args.dst_y,
+            dst_u: args.dst_u, dst_v: args.dst_v, dst_stride_y: args.dst_stride_y,
+            dst_stride_uv: args.dst_stride_uv, cdef_idx: args.cdef_idx,
+            cdef_idx_stride: args.cdef_idx_stride, skips: args.skips, seg_ids: args.seg_ids,
+            chroma_seg_ids: args.chroma_seg_ids, mi_stride: args.mi_stride,
+            mi_row_start: args.mi_row_start, mi_row_end: args.mi_row_end)
+    return status
+}
+
+pri func filt_loop_filter.cdef_frame_sync!(
+        cur_y: roslice base.u8, cur_u: roslice base.u8, cur_v: roslice base.u8,
+        cur_stride_y: base.u32, cur_stride_uv: base.u32,
+        dst_y: slice base.u8, dst_u: slice base.u8, dst_v: slice base.u8,
+        dst_stride_y: base.u32, dst_stride_uv: base.u32,
+        cdef_idx: roslice base.u8, cdef_idx_stride: base.u32,
+        skips: roslice base.u8, seg_ids: roslice base.u8, chroma_seg_ids: roslice base.u8,
+        mi_stride: base.u32, mi_row_start: base.u32, mi_row_end: base.u32) base.status {
+    var pw : base.u32[..= 0x1_0000]
+    var ph : base.u32[..= 0x1_0000]
+    var cw : base.u32[..= 0x1_0000]
+    var ch : base.u32[..= 0x1_0000]
+    var r : base.u32
+    var c : base.u32
+    var r_end : base.u32
+    var idx : base.u32
+
+    if (not this.have_geometry) or (not this.have_tiles) or (not this.have_cdef) {
+        return "#filt not configured"
+    }
+    if ((args.mi_row_start & 1) <> 0) or ((args.mi_row_end & 1) <> 0) {
+        return "#filt bad argument"
+    }
+    if (args.cur_stride_y > 0x10_0000) or (args.cur_stride_uv > 0x10_0000) or
+            (args.dst_stride_y > 0x10_0000) or (args.dst_stride_uv > 0x10_0000) or
+            (args.mi_stride > 0x10_0000) or (args.cdef_idx_stride > 0x10_0000) {
+        return "#filt bad argument"
+    }
+    pw = this.mi_cols * 4
+    ph = this.mi_rows * 4
+    cw = pw >> this.sub_x
+    ch = ph >> this.sub_y
+    if (not this.plane_size_ok(n: args.cur_y.length(), stride: args.cur_stride_y, w: pw, h: ph)) or
+            (not this.plane_size_ok(n: args.dst_y.length(), stride: args.dst_stride_y, w: pw, h: ph)) {
+        return "#filt buffer too small"
+    }
+    if this.num_planes > 1 {
+        if (not this.plane_size_ok(n: args.cur_u.length(), stride: args.cur_stride_uv, w: cw, h: ch)) or
+                (not this.plane_size_ok(n: args.cur_v.length(), stride: args.cur_stride_uv, w: cw, h: ch)) or
+                (not this.plane_size_ok(n: args.dst_u.length(), stride: args.dst_stride_uv, w: cw, h: ch)) or
+                (not this.plane_size_ok(n: args.dst_v.length(), stride: args.dst_stride_uv, w: cw, h: ch)) {
+            return "#filt buffer too small"
+        }
+        if not this.grid_size_ok(n: args.chroma_seg_ids.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1) {
+            return "#filt buffer too small"
+        }
+    }
+    if (not this.grid_size_ok(n: args.skips.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.seg_ids.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) {
+        return "#filt buffer too small"
+    }
+    if not this.grid_size_ok(n: args.cdef_idx.length(), stride: args.cdef_idx_stride,
+            rows: (this.mi_rows + 15) >> 4, cols: (this.mi_cols + 15) >> 4, elem_bytes: 1) {
+        return "#filt buffer too small"
+    }
+
+    r_end = args.mi_row_end.min(no_more_than: this.mi_rows)
+    if args.mi_row_start >= r_end {
+        return ok
+    }
+    // Validate each referenced strength before modifying the destination.
+    // Only the indices for this stripe have to be ready at this point.
+    r = args.mi_row_start >> 4
+    while r < ((r_end + 15) >> 4) {
+        c = 0
+        while c < ((this.mi_cols + 15) >> 4) {
+            idx = this.rd8(s: args.cdef_idx, i: ((r as base.u64) ~mod* (args.cdef_idx_stride as base.u64)) ~mod+ (c as base.u64))
+            if idx <> 255 {
+                if (idx >= 8) or (((this.cdef_set_mask >> (idx & 7)) & 1) == 0) {
+                    return "#filt bad argument"
+                }
+            }
+            c ~mod+= 1
+        }
+        r ~mod+= 1
+    }
+    r = args.mi_row_start
+    while r < r_end {
+        // Copy CurrFrame to CdefFrame for the whole block row first (the
+        // per-block copies of §7.18.1 tile these rows exactly, and every
+        // block only writes its own CdefFrame samples afterwards).
+        this.cdef_copy_rows!(dst: args.dst_y, dst_stride: args.dst_stride_y as base.u64,
+                src: args.cur_y, src_stride: args.cur_stride_y as base.u64,
+                y0: r ~mod* 4, h: 8, w: pw, bw: 8)
+        if this.num_planes > 1 {
+            this.cdef_copy_rows!(dst: args.dst_u, dst_stride: args.dst_stride_uv as base.u64,
+                    src: args.cur_u, src_stride: args.cur_stride_uv as base.u64,
+                    y0: (r ~mod* 4) >> this.sub_y, h: (8 as base.u32) >> this.sub_y,
+                    w: cw, bw: (8 as base.u32) >> this.sub_x)
+            this.cdef_copy_rows!(dst: args.dst_v, dst_stride: args.dst_stride_uv as base.u64,
+                    src: args.cur_v, src_stride: args.cur_stride_uv as base.u64,
+                    y0: (r ~mod* 4) >> this.sub_y, h: (8 as base.u32) >> this.sub_y,
+                    w: cw, bw: (8 as base.u32) >> this.sub_x)
+        }
+        c = 0
+        while c < this.mi_cols {
+            this.cdef_block!(r: r, c: c,
+                    cur_y: args.cur_y, cur_u: args.cur_u, cur_v: args.cur_v,
+                    cur_stride_y: args.cur_stride_y as base.u64, cur_stride_uv: args.cur_stride_uv as base.u64,
+                    dst_y: args.dst_y, dst_u: args.dst_u, dst_v: args.dst_v,
+                    dst_stride_y: args.dst_stride_y as base.u64, dst_stride_uv: args.dst_stride_uv as base.u64,
+                    cdef_idx: args.cdef_idx, cdef_idx_stride: args.cdef_idx_stride as base.u64,
+                    skips: args.skips, seg_ids: args.seg_ids, chroma_seg_ids: args.chroma_seg_ids,
+                    mi_stride: args.mi_stride as base.u64)
+            c ~mod+= 2
+        }
+        r ~mod+= 2
+    }
+    return ok
+}
+
+// cdef_block! is §7.18.1 for the 8x8 block at luma MI position (r, c).
+pri func filt_loop_filter.cdef_block!(r: base.u32, c: base.u32,
+        cur_y: roslice base.u8, cur_u: roslice base.u8, cur_v: roslice base.u8,
+        cur_stride_y: base.u64, cur_stride_uv: base.u64,
+        dst_y: slice base.u8, dst_u: slice base.u8, dst_v: slice base.u8,
+        dst_stride_y: base.u64, dst_stride_uv: base.u64,
+        cdef_idx: roslice base.u8, cdef_idx_stride: base.u64,
+        skips: roslice base.u8, seg_ids: roslice base.u8, chroma_seg_ids: roslice base.u8,
+        mi_stride: base.u64) {
+    var x_l : base.u32
+    var y_l : base.u32
+    var x_c : base.u32
+    var y_c : base.u32
+    var w_c : base.u32[..= 8]
+    var h_c : base.u32[..= 8]
+    var idx : base.u32[..= 0xFF]
+    var si : base.u32[..= 7]
+    var lg : base.u32[..= 31]
+    var mi : base.u64
+    var v : base.u32[..= 0xFF]
+    var skip : base.bool
+    var skip_chroma : base.bool
+    var i : base.u32
+    var j : base.u32
+    var y_dir : base.u32[..= 7]
+    var vr : base.u32
+    var v6 : base.u32
+    var var_str : base.u32[..= 12]
+    var pstr : base.u32[..= 0xFFFF]
+    var sstr : base.u32[..= 0xFFFF]
+    var dir : base.u32[..= 7]
+    var damping : base.u32[..= 15]
+    var p : base.u32[..= 0xFF]
+    var cs : base.u32
+    var ce : base.u32
+    var rs : base.u32
+    var re : base.u32
+    var zskip : base.bool
+    var lanes : base.bool
+    var dlanes : base.bool
+    var done : base.bool
+    var dv : base.u64
+
+    // Kill switches; false restores the previous code path:
+    //  - zskip: CD4 (early return for an all-zero strength set),
+    //  - lanes: CD1 (cdef_lanes!; cdef_filter! otherwise),
+    //  - dlanes: CD3 (cdef_dir_lanes!; cdef_direction! otherwise).
+    zskip = true
+    lanes = true
+    dlanes = true
+
+    x_l = args.c ~mod* 4
+    y_l = args.r ~mod* 4
+    x_c = x_l >> this.sub_x
+    y_c = y_l >> this.sub_y
+    w_c = (8 as base.u32) >> this.sub_x
+    h_c = (8 as base.u32) >> this.sub_y
+
+    // CurrFrame was already copied to CdefFrame by cdef_copy_rows!.
+
+    // idx = cdef_idx[ r & ~15 ][ c & ~15 ]; 255 is -1.
+    idx = this.rd8(s: args.cdef_idx, i: (((args.r >> 4) as base.u64) ~mod* args.cdef_idx_stride) ~mod+ ((args.c >> 4) as base.u64))
+    if idx == 255 {
+        return nothing
+    }
+    si = idx & 7
+
+    // CD4. When the luma strengths of si are both 0 and so are the chroma
+    // ones (or NumPlanes is 1), nothing below has an effect: the direction
+    // search is not run (it needs cdef_y_pri[ si ] != 0 or, with chroma,
+    // cdef_uv_pri[ si ] != 0), the luma priStr stays 0 through the var
+    // adjustment and secStr is 0, so every cdef_filter! call returns at
+    // once (as do the CD1 paths, which are only entered for a nonzero
+    // strength). The skipped code only reads (rd8, is_lossless) and sets
+    // locals, so returning here leaves the same state.
+    if zskip and (this.cdef_y_pri[si] == 0) and (this.cdef_y_sec[si] == 0) and
+            ((this.num_planes <= 1) or ((this.cdef_uv_pri[si] == 0) and (this.cdef_uv_sec[si] == 0))) {
+        return nothing
+    }
+
+    // skip and skipChroma.
+    mi = ((args.r as base.u64) ~mod* args.mi_stride) ~mod+ (args.c as base.u64)
+    skip = false
+    if not this.cdef_on_skip {
+        skip = true
+        i = 0
+        while i < 2 {
+            j = 0
+            while j < 2 {
+                v = this.rd8(s: args.skips, i: mi ~mod+ (((i as base.u64) ~mod* args.mi_stride) ~mod+ (j as base.u64)))
+                if v == 0 {
+                    skip = false
+                }
+                j += 1
+            }
+            i ~mod+= 1
+        }
+    }
+    skip_chroma = false
+    i = 0
+    while i < 2 {
+        j = 0
+        while j < 2 {
+            v = this.rd8(s: args.seg_ids, i: mi ~mod+ (((i as base.u64) ~mod* args.mi_stride) ~mod+ (j as base.u64)))
+            if this.is_lossless(s: v) {
+                skip = true
+            }
+            if this.num_planes > 1 {
+                v = this.rd8(s: args.chroma_seg_ids, i: mi ~mod+ (((i as base.u64) ~mod* args.mi_stride) ~mod+ (j as base.u64)))
+                if this.is_lossless(s: v) {
+                    skip_chroma = true
+                }
+            }
+            j += 1
+        }
+        i ~mod+= 1
+    }
+    if skip {
+        return nothing
+    }
+
+    // §7.18.2 direction and variance from CurrFrame luma. They only
+    // matter through a nonzero primary strength: with cdef_y_pri[ si ] == 0
+    // the luma priStr is 0 (and dir 0) whatever var is, and the chroma dir
+    // is only used when chroma is filtered with cdef_uv_pri[ si ] != 0.
+    // Otherwise the search is skipped (yDir = var = 0 are then unused).
+    y_dir = 0
+    vr = 0
+    if (this.cdef_y_pri[si] <> 0) or
+            ((this.num_planes > 1) and (not skip_chroma) and (this.cdef_uv_pri[si] <> 0)) {
+        // CD3. cdef_dir_lanes! returns the same value as cdef_direction!.
+        // CD5: both return (var << 32) | yDir (yDir <= 7).
+        if dlanes {
+            dv = this.cdef_dir!(src: args.cur_y,
+                    pos: ((y_l as base.u64) ~mod* args.cur_stride_y) ~mod+ (x_l as base.u64),
+                    stride: args.cur_stride_y)
+        } else {
+            dv = this.cdef_direction!(src: args.cur_y,
+                    pos: ((y_l as base.u64) ~mod* args.cur_stride_y) ~mod+ (x_l as base.u64),
+                    stride: args.cur_stride_y)
+        }
+        y_dir = (dv & 7) as base.u32
+        vr = (dv >> 32) as base.u32
+    }
+
+    // Filter region (is_inside_filter_region of §5.20.9.3) in MI units.
+    if this.no_lf_across_tiles {
+        cs = this.col_start_of[args.c & 16383] as base.u32
+        ce = this.col_end_of[args.c & 16383] as base.u32
+        rs = this.row_start_of[args.r & 16383] as base.u32
+        re = this.row_end_of[args.r & 16383] as base.u32
+    } else {
+        cs = 0
+        ce = this.mi_cols
+        rs = 0
+        re = this.mi_rows
+    }
+
+    // Luma.
+    p = this.cdef_y_pri[si] as base.u32
+    pstr = p << this.bd8
+    p = this.cdef_y_sec[si] as base.u32
+    sstr = p << this.bd8
+    dir = 0
+    if pstr <> 0 {
+        dir = y_dir
+    }
+    var_str = 0
+    v6 = vr >> 6
+    if v6 <> 0 {
+        lg = this.flog2(x: v6)
+        var_str = lg.min(no_more_than: 12)
+    }
+    if vr <> 0 {
+        pstr = ((pstr * (4 + var_str)) + 8) >> 4
+    } else {
+        pstr = 0
+    }
+    damping = this.cdef_damping + this.bd8
+    // CD1. cdef_filter! returns at once when pstr and sstr are both 0, so
+    // that case is skipped. Otherwise cdef_lanes! stores exactly what
+    // cdef_filter! stores, or returns false having stored nothing.
+    if (pstr <> 0) or (sstr <> 0) {
+        done = false
+        if lanes {
+            done = this.cdef_lanes!(src: args.cur_y, src2: args.cur_y[.. 0], src_stride: args.cur_stride_y,
+                    dst: args.dst_y, dst2: args.dst_y[.. 0], dst_stride: args.dst_stride_y,
+                    x0: x_l, y0: y_l, h: 8, pair: false, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                    xs: cs ~mod* 4, xe: ce ~mod* 4, ys: rs ~mod* 4, ye: re ~mod* 4)
+        }
+        if not done {
+            this.cdef_filter!(src: args.cur_y, src_stride: args.cur_stride_y, dst: args.dst_y, dst_stride: args.dst_stride_y,
+                    x0: x_l, y0: y_l, w: 8, h: 8, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                    xs: cs ~mod* 4, xe: ce ~mod* 4, ys: rs ~mod* 4, ye: re ~mod* 4)
+        }
+    }
+
+    if (this.num_planes <= 1) or skip_chroma {
+        return nothing
+    }
+
+    // Chroma.
+    p = this.cdef_uv_pri[si] as base.u32
+    pstr = p << this.bd8
+    p = this.cdef_uv_sec[si] as base.u32
+    sstr = p << this.bd8
+    dir = 0
+    if pstr <> 0 {
+        p = FILT_CDEF_UV_DIR[(this.sub_x * 16) + (this.sub_y * 8) + y_dir] as base.u32
+        dir = p & 7
+    }
+    // CdefDamping >= 3, so this never saturates.
+    damping = (this.cdef_damping + this.bd8) ~sat- 1
+    // CD1. Both cdef_filter! calls return at once when pstr and sstr are 0.
+    if (pstr == 0) and (sstr == 0) {
+        return nothing
+    }
+    // CD1. 4-wide chroma (sub_x == 1): U and V are filtered together, U in
+    // the even and V in the odd lanes. U and V are different planes that
+    // are only read from CurrFrame and only written in CdefFrame, so doing
+    // both in one pass stores the same values as the two calls below.
+    done = false
+    if lanes and (w_c == 4) {
+        done = this.cdef_lanes!(src: args.cur_u, src2: args.cur_v, src_stride: args.cur_stride_uv,
+                dst: args.dst_u, dst2: args.dst_v, dst_stride: args.dst_stride_uv,
+                x0: x_c, y0: y_c, h: h_c, pair: true, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                xs: (cs ~mod* 4) >> this.sub_x, xe: (ce ~mod* 4) >> this.sub_x,
+                ys: (rs ~mod* 4) >> this.sub_y, ye: (re ~mod* 4) >> this.sub_y)
+    }
+    if done {
+        return nothing
+    }
+    if lanes and (w_c == 8) {
+        done = this.cdef_lanes!(src: args.cur_u, src2: args.cur_u[.. 0], src_stride: args.cur_stride_uv,
+                dst: args.dst_u, dst2: args.dst_u[.. 0], dst_stride: args.dst_stride_uv,
+                x0: x_c, y0: y_c, h: h_c, pair: false, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                xs: (cs ~mod* 4) >> this.sub_x, xe: (ce ~mod* 4) >> this.sub_x,
+                ys: (rs ~mod* 4) >> this.sub_y, ye: (re ~mod* 4) >> this.sub_y)
+    }
+    if not done {
+        this.cdef_filter!(src: args.cur_u, src_stride: args.cur_stride_uv, dst: args.dst_u, dst_stride: args.dst_stride_uv,
+                x0: x_c, y0: y_c, w: w_c, h: h_c, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                xs: (cs ~mod* 4) >> this.sub_x, xe: (ce ~mod* 4) >> this.sub_x,
+                ys: (rs ~mod* 4) >> this.sub_y, ye: (re ~mod* 4) >> this.sub_y)
+    }
+    done = false
+    if lanes and (w_c == 8) {
+        done = this.cdef_lanes!(src: args.cur_v, src2: args.cur_v[.. 0], src_stride: args.cur_stride_uv,
+                dst: args.dst_v, dst2: args.dst_v[.. 0], dst_stride: args.dst_stride_uv,
+                x0: x_c, y0: y_c, h: h_c, pair: false, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                xs: (cs ~mod* 4) >> this.sub_x, xe: (ce ~mod* 4) >> this.sub_x,
+                ys: (rs ~mod* 4) >> this.sub_y, ye: (re ~mod* 4) >> this.sub_y)
+    }
+    if not done {
+        this.cdef_filter!(src: args.cur_v, src_stride: args.cur_stride_uv, dst: args.dst_v, dst_stride: args.dst_stride_uv,
+                x0: x_c, y0: y_c, w: w_c, h: h_c, pstr: pstr, sstr: sstr, damping: damping, dir: dir,
+                xs: (cs ~mod* 4) >> this.sub_x, xe: (ce ~mod* 4) >> this.sub_x,
+                ys: (rs ~mod* 4) >> this.sub_y, ye: (re ~mod* 4) >> this.sub_y)
+    }
+}
+
+// cdef_copy! copies a w x h block of samples at (x0, y0) from src to dst.
+pri func filt_loop_filter.cdef_copy!(dst: slice base.u8, dst_stride: base.u64, src: roslice base.u8, src_stride: base.u64,
+        x0: base.u32, y0: base.u32, w: base.u32[..= 8], h: base.u32[..= 8]) {
+    var y : base.u32[..= 8]
+    var d0 : base.u64
+    var s0 : base.u64
+    var nb : base.u64[..= 16]
+    var dd : slice base.u8
+    var ss : roslice base.u8
+
+    nb = (args.w as base.u64) * 2
+    y = 0
+    while y < 8 {
+        if y >= args.h {
+            break
+        }
+        d0 = ((((args.y0 ~mod+ y) as base.u64) ~mod* args.dst_stride) ~mod+ (args.x0 as base.u64)) ~mod* 2
+        s0 = ((((args.y0 ~mod+ y) as base.u64) ~mod* args.src_stride) ~mod+ (args.x0 as base.u64)) ~mod* 2
+        if (d0 <= args.dst.length()) and (s0 <= args.src.length()) {
+            dd = args.dst[d0 ..]
+            ss = args.src[s0 ..]
+            if (nb <= dd.length()) and (nb <= ss.length()) {
+                dd = dd[.. nb]
+                ss = ss[.. nb]
+                dd.copy_from_slice!(s: ss)
+            }
+        }
+        y += 1
+    }
+}
+
+// cdef_copy_rows! copies the h rows starting at plane row y0, columns
+// [0, w), from src to dst. It is the union of the cdef_copy! calls of the
+// blocks of one block row (block width bw, w a multiple of bw): when a whole
+// row is in bounds every block segment is too and the bytes are identical;
+// otherwise the row falls back to exactly those per-block copies.
+pri func filt_loop_filter.cdef_copy_rows!(dst: slice base.u8, dst_stride: base.u64, src: roslice base.u8, src_stride: base.u64,
+        y0: base.u32, h: base.u32[..= 8], w: base.u32[..= 0x1_0000], bw: base.u32[..= 8]) {
+    var y : base.u32[..= 8]
+    var yy : base.u32[..= 7]
+    var x : base.u32
+    var d0 : base.u64
+    var s0 : base.u64
+    var nb : base.u64[..= 0x2_0000]
+    var done : base.bool
+    var dd : slice base.u8
+    var ss : roslice base.u8
+
+    nb = (args.w as base.u64) * 2
+    y = 0
+    while y < 8 {
+        if y >= args.h {
+            break
+        }
+        yy = y
+        y += 1
+        d0 = (((args.y0 ~mod+ yy) as base.u64) ~mod* args.dst_stride) ~mod* 2
+        s0 = (((args.y0 ~mod+ yy) as base.u64) ~mod* args.src_stride) ~mod* 2
+        done = false
+        if (d0 <= args.dst.length()) and (s0 <= args.src.length()) {
+            dd = args.dst[d0 ..]
+            ss = args.src[s0 ..]
+            if (nb <= dd.length()) and (nb <= ss.length()) {
+                dd = dd[.. nb]
+                ss = ss[.. nb]
+                dd.copy_from_slice!(s: ss)
+                done = true
+            }
+        }
+        if (not done) and (args.bw > 0) {
+            x = 0
+            while x < args.w {
+                this.cdef_copy!(dst: args.dst, dst_stride: args.dst_stride, src: args.src, src_stride: args.src_stride,
+                        x0: x, y0: args.y0 ~mod+ yy, w: args.bw, h: 1)
+                x ~mod+= args.bw
+            }
+        }
+    }
+}
+
+// flog2 is FloorLog2( x ) of §4.8 for x >= 1 (0 for x == 0).
+pri func filt_loop_filter.flog2(x: base.u32) base.u32[..= 31] {
+    var x : base.u32
+    var a : base.u32[..= 16]
+    var b : base.u32[..= 8]
+    var c : base.u32[..= 4]
+    var d : base.u32[..= 2]
+    var e : base.u32[..= 1]
+    x = args.x
+    if x >= 0x1_0000 {
+        x >>= 16
+        a = 16
+    }
+    if x >= 0x100 {
+        x >>= 8
+        b = 8
+    }
+    if x >= 0x10 {
+        x >>= 4
+        c = 4
+    }
+    if x >= 0x4 {
+        x >>= 2
+        d = 2
+    }
+    if x >= 0x2 {
+        e = 1
+    }
+    return a + b + c + d + e
+}
+
+// sq returns v * v for a two's complement value v.
+pri func filt_loop_filter.sq(v: base.u32) base.u64 {
+    var a : base.u64
+    if args.v >= 0x8000_0000 {
+        a = ((0 as base.u32) ~mod- args.v) as base.u64
+    } else {
+        a = args.v as base.u64
+    }
+    return a ~mod* a
+}
+
+// cdef_direction! is §7.18.2 for the 8x8 luma block whose top-left sample
+// is element pos of src. CD5 (lead): it returns (var << 32) | yDir instead
+// of storing them in this.cdef_out_var / this.cdef_out_dir, so the CDEF
+// pass writes no receiver field (var fits in 32 bits by the min below).
+pri func filt_loop_filter.cdef_direction!(src: roslice base.u8, pos: base.u64, stride: base.u64) base.u64 {
+    var i : base.u32[..= 9]
+    var ii : base.u32[..= 7]
+    var j : base.u32[..= 8]
+    var k : base.u32[..= 120]
+    var row : base.u64
+    var px : base.u32[..= 0xFFFF]
+    var x : base.u32
+    var best : base.u64
+    var c : base.u64
+    var vv : base.u64
+    var y_dir : base.u32[..= 7]
+    var fast : base.bool
+    var b : base.u64
+    var sw : roslice base.u8
+    // P12c locals: partial[ ][ ] and cost[ ] (were this.cdef_partial and
+    // this.cdef_cost, which nothing else reads), one row of x values, the
+    // row sum and the pair index.
+    var part : array[120] base.u32
+    var cost : array[8] base.u64
+    var xr : array[8] base.u32
+    var rs : base.u32
+    var jj : base.u32[..= 7]
+    var jh : base.u32[..= 3]
+
+    k = 0
+    while k < 120 {
+        part[k] = 0
+        k += 1
+    }
+    // x = (CurrFrame >> (BitDepth - 8)) - 128 accumulated into partial[ ][ ].
+    //
+    // P12c. Each row's 8 x values are read first (same reads as before),
+    // then added. The per-sample additions are unchanged except that
+    //  - partial[ 2 ][ ii ] (part[ 30 + ii ]) receives only row ii, so it is
+    //    set to the modular row sum (it starts at 0);
+    //  - partial[ 1 ][ ii + (j >> 1) ] and partial[ 3 ][ 3 + ii - (j >> 1) ]
+    //    receive x[ j ] for j = 2 jh and 2 jh + 1 at the same index, so they
+    //    get the modular pair sum once.
+    // Additions are modulo 2^32, so grouping and order do not change any
+    // partial value, and the cost and best-direction code is unchanged.
+    i = 0
+    while i < 8 {
+        ii = i
+        i += 1
+        row = args.pos ~mod+ ((ii as base.u64) ~mod* args.stride)
+        // For row < 2^62 - 16 the indices row + j are consecutive and below
+        // 2^62, so rd16 reads successive u16 pairs, or 0 once a pair is not
+        // wholly inside src (every later pair is then outside too).
+        fast = row < 0x3FFF_FFFF_FFFF_FFF0
+        sw = args.src[.. 0]
+        if fast {
+            b = row ~mod* 2
+            if b <= args.src.length() {
+                sw = args.src[b ..]
+            }
+        }
+        j = 0
+        while j < 8 {
+            jj = j
+            j += 1
+            if fast {
+                px = 0
+                if sw.length() >= 2 {
+                    px = sw.peek_u16le() as base.u32
+                    sw = sw[2 ..]
+                }
+            } else {
+                px = this.rd16(s: args.src, i: row ~mod+ (jj as base.u64))
+            }
+            xr[jj] = (px >> this.bd8) ~mod- 128
+        }
+        rs = 0
+        j = 0
+        while j < 8 {
+            jj = j
+            j += 1
+            x = xr[jj]
+            rs ~mod+= x
+            part[ii + jj] ~mod+= x
+            part[60 + ((7 + ii) - jj)] ~mod+= x
+            part[75 + ((3 + jj) - (ii >> 1))] ~mod+= x
+            part[90 + jj] ~mod+= x
+            part[105 + ((ii >> 1) + jj)] ~mod+= x
+        }
+        part[30 + ii] = rs
+        j = 0
+        while j < 4 {
+            jh = j
+            j += 1
+            x = xr[jh * 2] ~mod+ xr[(jh * 2) + 1]
+            part[15 + (ii + jh)] ~mod+= x
+            part[45 + ((3 + ii) - jh)] ~mod+= x
+        }
+    }
+
+    // cost[ 2 ] and cost[ 6 ].
+    cost[2] = 0
+    cost[6] = 0
+    i = 0
+    while i < 8 {
+        cost[2] ~mod+= this.sq(v: part[30 + i])
+        cost[6] ~mod+= this.sq(v: part[90 + i])
+        i += 1
+    }
+    cost[2] ~mod*= 105
+    cost[6] ~mod*= 105
+
+    // cost[ 0 ] and cost[ 4 ].
+    cost[0] = 0
+    cost[4] = 0
+    i = 0
+    while i < 7 {
+        cost[0] ~mod+= (this.sq(v: part[i]) ~mod+
+                this.sq(v: part[14 - i])) ~mod* (FILT_DIV_TABLE[i + 1] as base.u64)
+        cost[4] ~mod+= (this.sq(v: part[60 + i]) ~mod+
+                this.sq(v: part[74 - i])) ~mod* (FILT_DIV_TABLE[i + 1] as base.u64)
+        i += 1
+    }
+    cost[0] ~mod+= this.sq(v: part[7]) ~mod* 105
+    cost[4] ~mod+= this.sq(v: part[67]) ~mod* 105
+
+    // cost[ 1 ], cost[ 3 ], cost[ 5 ], cost[ 7 ].
+    i = 1
+    while i < 8 {
+        ii = i
+        i += 2
+        c = 0
+        j = 0
+        while j < 5 {
+            c ~mod+= this.sq(v: part[(ii * 15) + 3 + j])
+            j += 1
+        }
+        c ~mod*= 105
+        j = 0
+        while j < 3 {
+            c ~mod+= (this.sq(v: part[(ii * 15) + j]) ~mod+
+                    this.sq(v: part[(ii * 15) + (10 - j)])) ~mod* (FILT_DIV_TABLE[(2 * j) + 2] as base.u64)
+            j += 1
+        }
+        cost[ii] = c
+    }
+
+    // Best direction and variance.
+    best = 0
+    y_dir = 0
+    i = 0
+    while i < 8 {
+        if cost[i] > best {
+            best = cost[i]
+            y_dir = i
+        }
+        i += 1
+    }
+    vv = (best ~mod- cost[(y_dir + 4) & 7]) >> 10
+    return (vv.min(no_more_than: 0xFFFF_FFFF) << 32) | (y_dir as base.u64)
+}
+
+// constrain_mag returns Clip3( 0, ad, threshold - (ad >> adj) ), the
+// magnitude part of constrain( diff, threshold, damping ) of §7.18.3 with
+// ad = Abs( diff ) and adj = Max( 0, damping - FloorLog2( threshold ) ).
+pri func filt_loop_filter.constrain_mag(ad: base.u32[..= 0xFFFF], thr: base.u32[..= 0xFFFF], adj: base.u32[..= 31]) base.u32[..= 0xFFFF] {
+    var s : base.u32[..= 0xFFFF]
+    var t : base.u32[..= 0xFFFF]
+    if args.thr == 0 {
+        return 0
+    }
+    s = args.ad >> args.adj
+    if s >= args.thr {
+        return 0
+    }
+    if args.thr >= s {
+        t = args.thr - s
+        return t.min(no_more_than: args.ad)
+    }
+    return 0
+}
+
+// cdef_filter! is §7.18.3 for the w x h block at plane position (x0, y0).
+// The filter region in plane sample coordinates is [xs, xe) x [ys, ye).
+pri func filt_loop_filter.cdef_filter!(src: roslice base.u8, src_stride: base.u64, dst: slice base.u8, dst_stride: base.u64,
+        x0: base.u32, y0: base.u32, w: base.u32[..= 8], h: base.u32[..= 8],
+        pstr: base.u32[..= 0xFFFF], sstr: base.u32[..= 0xFFFF], damping: base.u32[..= 15], dir: base.u32[..= 7],
+        xs: base.u32, xe: base.u32, ys: base.u32, ye: base.u32) {
+    var wy : base.u32[..= 12]
+    var yy : base.u32[..= 11]
+    var wx : base.u32[..= 12]
+    var ii : base.u32[..= 7]
+    var jj : base.u32[..= 7]
+    var kk : base.u32[..= 1]
+    var ss : base.u32[..= 1]
+    var py : base.u32
+    var px : base.u32
+    var row : base.u64
+    var avail_y : base.bool
+    var pri_adj : base.u32[..= 31]
+    var sec_adj : base.u32[..= 31]
+    var lg : base.u32[..= 31]
+    var tap_sel : base.u32[..= 2]
+    var dir_p : base.u32[..= 7]
+    var dir_s0 : base.u32[..= 7]
+    var dir_s1 : base.u32[..= 7]
+    var i : base.u32[..= 8]
+    var j : base.u32[..= 8]
+    var k : base.u32[..= 4]
+    var o : base.u32[..= 63]
+    var oy : base.u32[..= 4]
+    var ox : base.u32[..= 4]
+    var t : base.u32
+    var x : base.u32[..= 0xFFFF]
+    var p : base.u32
+    var pv : base.u32[..= 0xFFFF]
+    var mx : base.u32[..= 0xFFFF]
+    var mn : base.u32[..= 0xFFFF]
+    var sum : base.u32
+    var cm : base.u32[..= 0xFFFF]
+    var q : base.u32[..= 0x0FFF_FFFF]
+    var r : base.u32[..= 0x1001_0000]
+    var r2 : base.u32[..= 0x1001_0000]
+    var out : base.u32[..= 0xFFFF]
+    var ad : base.u32[..= 0xFFFF]
+    var n : base.u32[..= 12]
+    var nn : base.u32[..= 11]
+    var cb : base.u32[..= 91]
+    var thr : base.u32[..= 0xFFFF]
+    var adj : base.u32[..= 31]
+    var woff : array[12] base.u32
+    var wtap : array[12] base.u32
+    // CD5 (lead): the window is a local (it was the receiver field
+    // cdef_win). Every entry read below is written earlier in this call
+    // (P12b / CD1 proofs), so the values are unchanged, and the CDEF pass no
+    // longer writes the receiver.
+    var win : array[160] base.u32
+    var ta : base.u32
+    var wa : base.u32[..= 12]
+    var wb : base.u32[..= 12]
+    var bi : base.u64
+    var sw : roslice base.u8
+    // P12b locals.
+    var full : base.bool
+    var cr : base.u32[..= 84]
+    var co : base.u32[..= 147]
+    var wt : base.u32
+    var fx : base.u32
+    var fhi : base.u32
+    var flo : base.u32
+    var fad : base.u32
+    var fcm : base.u32
+    var fm : base.u32
+    var fs : base.u32
+    var fsm : base.u32
+    var lx : array[8] base.u32
+    var lsum : array[8] base.u32
+    var lmx : array[8] base.u32
+    var lmn : array[8] base.u32
+    var dw : slice base.u8
+    var dn : slice base.u8
+
+    if (args.pstr == 0) and (args.sstr == 0) {
+        // sum is 0 for every sample, so CdefFrame keeps the copied value.
+        return nothing
+    }
+
+    // Window: (h + 4) x (w + 4) samples starting at (x0 - 2, y0 - 2).
+    // P12b. full stays true iff every one of the (h + 4) rows takes the
+    // available fast path with wa == 0 and wb == w + 4, i.e. every window
+    // entry the filter can read is available (a value <= 0xFFFF).
+    full = true
+    wy = 0
+    while wy < 12 {
+        if wy >= (args.h + 4) {
+            break
+        }
+        yy = wy
+        wy += 1
+        // Plane row y0 + yy - 2 is available when it lies in [ys, ye)
+        // (cdef_get_at( ) with is_inside_filter_region( )).
+        py = args.y0 ~mod+ yy
+        avail_y = (py >= (args.ys ~mod+ 2)) and (py < (args.ye ~mod+ 2))
+        row = ((py ~mod- 2) as base.u64) ~mod* args.src_stride
+        if avail_y and (args.x0 <= 0xFFFF_0000) {
+            // px = x0 + wx does not wrap, so px >= XS and px < XE (XS =
+            // xs ~mod+ 2, XE = xe ~mod+ 2) hold exactly for wa <= wx < wb
+            // with wa = XS ~sat- x0 and wb = XE ~sat- x0 (both capped at
+            // w + 4). Every other entry is unavailable.
+            ta = (args.xs ~mod+ 2) ~sat- args.x0
+            wa = ta.min(no_more_than: args.w + 4)
+            ta = (args.xe ~mod+ 2) ~sat- args.x0
+            wb = ta.min(no_more_than: args.w + 4)
+            // P12b. The row is wholly available iff wa == 0 and wb == w + 4
+            // (wb <= w + 4 always).
+            if (wa <> 0) or (wb < (args.w + 4)) {
+                full = false
+            }
+            // P12a. Only the entries outside [wa, wb) are prefilled. Before,
+            // all of [0, w + 4) was prefilled and then, when wa < wb, both
+            // read loops below overwrite every wx in [wa, wb) (wb <= w + 4
+            // <= 12), so the final row is identical. When wa >= wb the two
+            // ranges [0, wa) and [wb, w + 4) cover all of [0, w + 4), as
+            // before.
+            wx = 0
+            while wx < 12 {
+                if wx >= wa {
+                    break
+                }
+                win[(yy * 12) + wx] = FILT_CDEF_UNAVAILABLE
+                wx += 1
+            }
+            wx = wb
+            while wx < 12 {
+                if wx >= (args.w + 4) {
+                    break
+                }
+                win[(yy * 12) + wx] = FILT_CDEF_UNAVAILABLE
+                wx += 1
+            }
+            if wa < wb {
+                px = args.x0 ~mod+ wa
+                if (px >= 2) and (row < 0x3FFF_FFFE_0000_0000) {
+                    // The element indices row + px - 2 + (wx - wa) are
+                    // consecutive and below 2^62, so rd16 reads them as
+                    // successive u16 pairs, or 0 once a pair is not wholly
+                    // inside src (every later pair is then outside too).
+                    bi = (row ~mod+ ((px - 2) as base.u64)) ~mod* 2
+                    sw = args.src[.. 0]
+                    if bi <= args.src.length() {
+                        sw = args.src[bi ..]
+                    }
+                    wx = wa
+                    while wx < 12 {
+                        if wx >= wb {
+                            break
+                        }
+                        t = 0
+                        if sw.length() >= 2 {
+                            t = sw.peek_u16le() as base.u32
+                            sw = sw[2 ..]
+                        }
+                        win[(yy * 12) + wx] = t
+                        wx += 1
+                    }
+                } else {
+                    wx = wa
+                    while wx < 12 {
+                        if wx >= wb {
+                            break
+                        }
+                        px = args.x0 ~mod+ wx
+                        win[(yy * 12) + wx] = this.rd16(s: args.src, i: row ~mod+ ((px ~mod- 2) as base.u64))
+                        wx += 1
+                    }
+                }
+            }
+        } else {
+            // P12b. This row has unavailable entries (or is not proven
+            // otherwise), so the block uses the per-sample loop.
+            full = false
+            wx = 0
+            while wx < 12 {
+                if wx >= (args.w + 4) {
+                    break
+                }
+                px = args.x0 ~mod+ wx
+                t = FILT_CDEF_UNAVAILABLE
+                if avail_y and (px >= (args.xs ~mod+ 2)) and (px < (args.xe ~mod+ 2)) {
+                    t = this.rd16(s: args.src, i: row ~mod+ ((px ~mod- 2) as base.u64))
+                }
+                win[(yy * 12) + wx] = t
+                wx += 1
+            }
+        }
+    }
+
+    // constrain( ) damping adjustments and tap tables.
+    pri_adj = 0
+    if args.pstr > 0 {
+        lg = this.flog2(x: args.pstr)
+        if args.damping >= lg {
+            pri_adj = args.damping - lg
+        }
+    }
+    sec_adj = 0
+    if args.sstr > 0 {
+        lg = this.flog2(x: args.sstr)
+        if args.damping >= lg {
+            sec_adj = args.damping - lg
+        }
+    }
+    tap_sel = ((args.pstr >> this.bd8) & 1) * 2
+    dir_p = args.dir
+    dir_s0 = (args.dir + 6) & 7
+    dir_s1 = (args.dir + 2) & 7
+
+    // Per-block tap tables. Tap n = 2 * k + s (k = Cdef_Directions index,
+    // s = sign index) is the primary tap along dir for n < 4, and the
+    // secondary taps along dir - 2 (n + 4) and dir + 2 (n + 8), which share
+    // tap, threshold and damping. woff[ n ] is the window offset oy * 12 +
+    // ox (at most 52) relative to the window entry (ii, jj) of the output
+    // sample (ii, jj). Summation order is irrelevant: sum is modular and
+    // max / min are commutative.
+    k = 0
+    while k < 4 {
+        kk = (k >> 1) & 1
+        ss = k & 1
+        o = (dir_p * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        woff[k] = (oy * 12) + ox
+        wtap[k] = FILT_CDEF_PRI_TAPS[tap_sel + kk] as base.u32
+        o = (dir_s0 * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        woff[4 + k] = (oy * 12) + ox
+        wtap[4 + k] = FILT_CDEF_SEC_TAPS[tap_sel + kk] as base.u32
+        o = (dir_s1 * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        woff[8 + k] = (oy * 12) + ox
+        wtap[8 + k] = FILT_CDEF_SEC_TAPS[tap_sel + kk] as base.u32
+        k += 1
+    }
+
+    // P12b. Fully available window: lane-parallel, branchless form of the
+    // per-sample loop below, one block row (8 lanes jj) at a time, taps
+    // outermost. Proof of identical output for every stored sample
+    // (ii < h, jj < w):
+    //  - Every entry read for it, cdef_win[ cb + woff[ n ] ] and
+    //    cdef_win[ cb + 26 ] (window row ii + oy <= h + 3, column
+    //    jj + ox <= w + 3), was written by this call with an available
+    //    value <= 0xFFFF (full), so the CdefAvailable test is always true and
+    //    the two .min(no_more_than: 0xFFFF) are identities.
+    //  - Per tap: hi - lo = Abs( p - x ) = ad; fs = (p - x) >> 31 is 1 iff
+    //    p < x (|p - x| < 2^31); (m ^ -fs) + fs is m for fs = 0 and -m
+    //    (mod 2^32) for fs = 1. So the added value equals the sum ~mod+= /
+    //    ~mod-= of the branches below (p == x gives ad = 0, cm = 0, adds 0).
+    //    With thr == 0, cm = 0 ~sat- s = 0, so the tap adds 0 and only the
+    //    max / min update remains. Modular sum order and max / min order do
+    //    not matter.
+    //  - The rounding t uses ~mod- (sum >> 31), equal to the conditional
+    //    t ~mod-= 1. x + q cannot wrap (x <= 0xFFFF, q <= 0x0FFF_FFFF).
+    //  - mn <= x <= mx, so Min( Max( r2, mn ), mx ) equals the if / else
+    //    clip (r2 <= mn: mn; else r2 >= mx: mx; else r2).
+    //  - Lanes jj >= w (chroma w = 4) read in-bounds window entries (index
+    //    <= 84 + 63 + 7 = 154 < 160) and are computed but never stored.
+    //  - Store: for row < 2^62 - 16 the element indices row + jj do not wrap
+    //    and are below 2^62, and px_put! stores element row + jj iff
+    //    2 * (row + jj) + 2 <= dst.length(). With dw = dst[2 * row ..] that
+    //    is dw.length() >= 2 after jj earlier stores, which is monotone in
+    //    jj; when 2 * row > dst.length() nothing is stored, as before.
+    //    Otherwise px_put! is called per sample, as before. Every read is
+    //    from cdef_win (filled before any store), so the store order does
+    //    not matter.
+    if full {
+        i = 0
+        while i < 8 {
+            if i >= args.h {
+                break
+            }
+            ii = i
+            i += 1
+            cr = ii * 12
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                t = win[(cr + 26) + jj]
+                lx[jj] = t
+                lmx[jj] = t
+                lmn[jj] = t
+                lsum[jj] = 0
+            }
+            n = 0
+            while n < 12 {
+                nn = n
+                n += 1
+                if nn < 4 {
+                    thr = args.pstr
+                    adj = pri_adj
+                } else {
+                    thr = args.sstr
+                    adj = sec_adj
+                }
+                co = cr + (woff[nn] & 63)
+                if thr == 0 {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p = win[co + jj]
+                        t = lmx[jj]
+                        lmx[jj] = t.max(no_less_than: p)
+                        t = lmn[jj]
+                        lmn[jj] = t.min(no_more_than: p)
+                    }
+                } else {
+                    wt = wtap[nn]
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p = win[co + jj]
+                        fx = lx[jj]
+                        fhi = p.max(no_less_than: fx)
+                        flo = p.min(no_more_than: fx)
+                        fad = fhi ~mod- flo
+                        fcm = thr ~sat- (fad >> adj)
+                        fcm = fcm.min(no_more_than: fad)
+                        fm = wt ~mod* fcm
+                        fs = (p ~mod- fx) >> 31
+                        fsm = (0 as base.u32) ~mod- fs
+                        lsum[jj] ~mod+= (fm ^ fsm) ~mod+ fs
+                        t = lmx[jj]
+                        lmx[jj] = t.max(no_less_than: p)
+                        t = lmn[jj]
+                        lmn[jj] = t.min(no_more_than: p)
+                    }
+                }
+            }
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                fx = lx[jj]
+                sum = lsum[jj]
+                t = (sum ~mod+ 0x10_0008) ~mod- (sum >> 31)
+                q = t >> 4
+                t = (fx ~mod+ q) ~sat- 0x1_0000
+                fhi = lmn[jj]
+                t = t.max(no_less_than: fhi)
+                fhi = lmx[jj]
+                t = t.min(no_more_than: fhi)
+                lx[jj] = t
+            }
+            row = (((args.y0 ~mod+ ii) as base.u64) ~mod* args.dst_stride) ~mod+ (args.x0 as base.u64)
+            if row < 0x3FFF_FFFF_FFFF_FFF0 {
+                bi = row ~mod* 2
+                if bi <= args.dst.length() {
+                    dw = args.dst[bi ..]
+                    j = 0
+                    while j < 8 {
+                        if j >= args.w {
+                            break
+                        }
+                        jj = j
+                        j += 1
+                        // Once dw.length() < 2, dw stays unchanged, so
+                        // no later lane stores either.
+                        if dw.length() >= 2 {
+                            dn = dw[2 ..]
+                            t = lx[jj]
+                            out = t & 0xFFFF
+                            dw.poke_u16le!(a: out as base.u16)
+                            dw = dn
+                        }
+                    }
+                }
+            } else {
+                j = 0
+                while j < 8 {
+                    if j >= args.w {
+                        break
+                    }
+                    jj = j
+                    j += 1
+                    t = lx[jj]
+                    out = t & 0xFFFF
+                    this.px_put!(s: args.dst, i: row ~mod+ (jj as base.u64), v: out)
+                }
+            }
+        }
+        return nothing
+    }
+
+    i = 0
+    while i < 8 {
+        if i >= args.h {
+            break
+        }
+        ii = i
+        i += 1
+        row = (((args.y0 ~mod+ ii) as base.u64) ~mod* args.dst_stride) ~mod+ (args.x0 as base.u64)
+        j = 0
+        while j < 8 {
+            if j >= args.w {
+                break
+            }
+            jj = j
+            j += 1
+            cb = (ii * 12) + jj
+            t = win[cb + 26]
+            x = t.min(no_more_than: 0xFFFF)
+            mx = x
+            mn = x
+            sum = 0
+            // constrain( ) magnitude: constrain_mag( ad, thr, adj ) ==
+            // Min( thr ~sat- (ad >> adj), ad ) (0 when thr == 0 or
+            // (ad >> adj) >= thr).
+            thr = args.pstr
+            adj = pri_adj
+            n = 0
+            while n < 12 {
+                nn = n
+                n += 1
+                if nn == 4 {
+                    thr = args.sstr
+                    adj = sec_adj
+                }
+                // cdef_get_at( ) and CdefAvailable.
+                p = win[cb + (woff[nn] & 63)]
+                if p < FILT_CDEF_UNAVAILABLE {
+                    pv = p.min(no_more_than: 0xFFFF)
+                    if pv >= x {
+                        ad = pv - x
+                        cm = thr ~sat- (ad >> adj)
+                        cm = cm.min(no_more_than: ad)
+                        sum ~mod+= wtap[nn] ~mod* cm
+                    } else if x > pv {
+                        ad = x - pv
+                        cm = thr ~sat- (ad >> adj)
+                        cm = cm.min(no_more_than: ad)
+                        sum ~mod-= wtap[nn] ~mod* cm
+                    }
+                    mx = mx.max(no_less_than: pv)
+                    mn = mn.min(no_more_than: pv)
+                }
+            }
+            // Clip3( min, max, x + ((8 + sum - (sum < 0)) >> 4) ), with the
+            // shifted value biased by 2^20 >> 4 = 0x1_0000.
+            t = sum ~mod+ (8 + 0x10_0000)
+            if sum >= 0x8000_0000 {
+                t ~mod-= 1
+            }
+            q = t >> 4
+            r = x + q
+            r2 = r ~sat- 0x1_0000
+            if r2 <= mn {
+                out = mn
+            } else if r2 >= mx {
+                out = mx
+            } else {
+                out = r2.min(no_more_than: 0xFFFF)
+            }
+            this.px_put!(s: args.dst, i: row ~mod+ (jj as base.u64), v: out)
+        }
+    }
+}
+
+// cdef_dir_lanes! (CD3) is cdef_direction! with the §7.18.2 partial sums
+// gathered by fixed-length stride-1 loops over local arrays. Proof that
+// cdef_out_dir and cdef_out_var are unchanged:
+//  - Each row's xr[ ] is computed as before. When the row is wholly inside
+//    src (fast, at least 16 bytes), the 8 successive u16 values are taken
+//    from two little-endian u64 words holding the same bytes.
+//  - bb holds x[ ii ][ j ] at bb[ 16 ii + 8 + j ] (j < 8) and pb holds the
+//    pair sums x[ ii ][ 2 jh ] + x[ ii ][ 2 jh + 1 ] at pb[ 16 ii + 8 + jh ]
+//    (jh < 4). Local arrays start zeroed and no other entry is written, so
+//    a read at 16 ii + 8 + d gives the row ii value d for d in 0 .. 8 (pb:
+//    0 .. 4) and 0 for every other d. Every read below has d in -7 ..= 15,
+//    i.e. lies in [ 16 ii, 16 ii + 24 ), which holds no other row's values.
+//  - For row ii, lane k of each gathered sum reads d = k - (the first
+//    index row ii feeds), so part[ 16 dd + k ] (direction dd) receives
+//    exactly the values that §7.18.2 adds into:
+//      dd 0: partial[ 0 ][ k ], d = k - ii (o0 = 8 - ii);
+//      dd 1: partial[ 1 ][ k ], pair d = k - ii (o0);
+//      dd 2: partial[ 2 ][ ii ], the row sum;
+//      dd 3: partial[ 3 ][ 10 - k ], pair d = k + ii - 7 (o4 = 1 + ii);
+//      dd 4: partial[ 4 ][ 14 - k ], d = k + ii - 7 (o4);
+//      dd 5: partial[ 5 ][ k ], d = k + (ii >> 1) - 3 (o5);
+//      dd 6: partial[ 6 ][ k ], the column sums;
+//      dd 7: partial[ 7 ][ k ], d = k - (ii >> 1) (o7);
+//    plus zeros. Additions are modulo 2^32, so neither the order nor the
+//    zeros change any value.
+//  - partial[ 3 ] and partial[ 4 ] are stored reversed. Their cost formulas
+//    pair index k with 10 - k (resp. 14 - k) at the same weight and use the
+//    middle range 3 ..= 7 (resp. index 7), which the reversal maps onto
+//    itself, so cost[ 3 ] and cost[ 4 ] are unchanged. The best direction
+//    and variance code is that of cdef_direction!.
+pri func filt_loop_filter.cdef_dir_lanes!(src: roslice base.u8, pos: base.u64, stride: base.u64) base.u64 {
+    var i : base.u32[..= 9]
+    var ii : base.u32[..= 7]
+    var j : base.u32[..= 8]
+    var jj : base.u32[..= 7]
+    var jh : base.u32[..= 3]
+    var e : base.u32[..= 16]
+    var ee : base.u32[..= 15]
+    var m : base.u32[..= 2]
+    var mm : base.u32[..= 1]
+    var row : base.u64
+    var px : base.u32
+    var x : base.u32
+    var rs : base.u32
+    var bd : base.u32[..= 4]
+    var rb : base.u32[..= 112]
+    var o0 : base.u32[..= 8]
+    var o4 : base.u32[..= 8]
+    var o5 : base.u32[..= 8]
+    var o7 : base.u32[..= 8]
+    var best : base.u64
+    var c : base.u64
+    var vv : base.u64
+    var y_dir : base.u32[..= 7]
+    var fast : base.bool
+    var b : base.u64
+    var a : base.u64
+    var sw : roslice base.u8
+    var bb : array[136] base.u32
+    var pb : array[136] base.u32
+    var part : array[128] base.u32
+    var cost : array[8] base.u64
+    var xr : array[8] base.u32
+
+    bd = this.bd8
+
+    // Rows: x values into bb, pair sums into pb, partial[ 2 ] and
+    // partial[ 6 ].
+    i = 0
+    while i < 8 {
+        ii = i
+        i += 1
+        row = args.pos ~mod+ ((ii as base.u64) ~mod* args.stride)
+        fast = row < 0x3FFF_FFFF_FFFF_FFF0
+        sw = args.src[.. 0]
+        if fast {
+            b = row ~mod* 2
+            if b <= args.src.length() {
+                sw = args.src[b ..]
+            }
+        }
+        if fast and (sw.length() >= 16) {
+            m = 0
+            while m < 2 {
+                mm = m
+                m += 1
+                if sw.length() >= 8 {
+                    a = sw.peek_u64le()
+                    sw = sw[8 ..]
+                    px = (a & 0xFFFF) as base.u32
+                    xr[mm * 4] = (px >> bd) ~mod- 128
+                    px = ((a >> 16) & 0xFFFF) as base.u32
+                    xr[(mm * 4) + 1] = (px >> bd) ~mod- 128
+                    px = ((a >> 32) & 0xFFFF) as base.u32
+                    xr[(mm * 4) + 2] = (px >> bd) ~mod- 128
+                    px = (a >> 48) as base.u32
+                    xr[(mm * 4) + 3] = (px >> bd) ~mod- 128
+                }
+            }
+        } else {
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                if fast {
+                    px = 0
+                    if sw.length() >= 2 {
+                        px = sw.peek_u16le() as base.u32
+                        sw = sw[2 ..]
+                    }
+                } else {
+                    px = this.rd16(s: args.src, i: row ~mod+ (jj as base.u64))
+                }
+                xr[jj] = (px >> bd) ~mod- 128
+            }
+        }
+        rb = ii * 16
+        rs = 0
+        j = 0
+        while j < 8 {
+            jj = j
+            j += 1
+            x = xr[jj]
+            rs ~mod+= x
+            bb[(rb + 8) + jj] = x
+            part[96 + jj] ~mod+= x
+        }
+        part[32 + ii] = rs
+        j = 0
+        while j < 4 {
+            jh = j
+            j += 1
+            pb[(rb + 8) + jh] = xr[jh * 2] ~mod+ xr[(jh * 2) + 1]
+        }
+    }
+
+    // Diagonal and pair sums, one block row at a time.
+    i = 0
+    while i < 8 {
+        ii = i
+        i += 1
+        rb = ii * 16
+        o0 = 8 - ii
+        o4 = 1 + ii
+        o5 = 5 + (ii >> 1)
+        o7 = 8 - (ii >> 1)
+        e = 0
+        while e < 16 {
+            ee = e
+            e += 1
+            part[ee] ~mod+= bb[(rb + o0) + ee]
+            part[64 + ee] ~mod+= bb[(rb + o4) + ee]
+        }
+        e = 0
+        while e < 12 {
+            ee = e
+            e += 1
+            part[16 + ee] ~mod+= pb[(rb + o0) + ee]
+            part[48 + ee] ~mod+= pb[(rb + o4) + ee]
+            part[80 + ee] ~mod+= bb[(rb + o5) + ee]
+            part[112 + ee] ~mod+= bb[(rb + o7) + ee]
+        }
+    }
+
+    // cost[ 2 ] and cost[ 6 ].
+    cost[2] = 0
+    cost[6] = 0
+    i = 0
+    while i < 8 {
+        cost[2] ~mod+= this.sq(v: part[32 + i])
+        cost[6] ~mod+= this.sq(v: part[96 + i])
+        i += 1
+    }
+    cost[2] ~mod*= 105
+    cost[6] ~mod*= 105
+
+    // cost[ 0 ] and cost[ 4 ] (partial[ 4 ] is stored reversed).
+    cost[0] = 0
+    cost[4] = 0
+    i = 0
+    while i < 7 {
+        cost[0] ~mod+= (this.sq(v: part[i]) ~mod+
+                this.sq(v: part[14 - i])) ~mod* (FILT_DIV_TABLE[i + 1] as base.u64)
+        cost[4] ~mod+= (this.sq(v: part[64 + i]) ~mod+
+                this.sq(v: part[78 - i])) ~mod* (FILT_DIV_TABLE[i + 1] as base.u64)
+        i += 1
+    }
+    cost[0] ~mod+= this.sq(v: part[7]) ~mod* 105
+    cost[4] ~mod+= this.sq(v: part[71]) ~mod* 105
+
+    // cost[ 1 ], cost[ 3 ] (partial[ 3 ] is stored reversed), cost[ 5 ],
+    // cost[ 7 ].
+    i = 1
+    while i < 8 {
+        ii = i
+        i += 2
+        c = 0
+        j = 0
+        while j < 5 {
+            c ~mod+= this.sq(v: part[((ii * 16) + 3) + j])
+            j += 1
+        }
+        c ~mod*= 105
+        j = 0
+        while j < 3 {
+            c ~mod+= (this.sq(v: part[(ii * 16) + j]) ~mod+
+                    this.sq(v: part[(ii * 16) + (10 - j)])) ~mod* (FILT_DIV_TABLE[(2 * j) + 2] as base.u64)
+            j += 1
+        }
+        cost[ii] = c
+    }
+
+    // Best direction and variance.
+    best = 0
+    y_dir = 0
+    i = 0
+    while i < 8 {
+        if cost[i] > best {
+            best = cost[i]
+            y_dir = i
+        }
+        i += 1
+    }
+    vv = (best ~mod- cost[(y_dir + 4) & 7]) >> 10
+    return (vv.min(no_more_than: 0xFFFF_FFFF) << 32) | (y_dir as base.u64)
+}
+
+// cdef_lanes! (CD1, CD2) is cdef_filter! computed as 8 branch-free lanes
+// per block row, over local arrays only, for
+//  - pair false: one 8-wide block (w = 8) of plane src / dst, or
+//  - pair true: the 4-wide U block (src / dst) and V block (src2 / dst2)
+//    together (w = 4). Both share stride, position, strengths, direction
+//    and filter region, so every per-row decision below holds for both.
+// It returns false, having written nothing, when pstr > 0xFFF, sstr >
+// 0xFFF, x0 > 0xFFFF_0000 or a tap weight is outside 1 ..= 4; the caller
+// then runs cdef_filter!. Otherwise it stores, in every plane, exactly the
+// samples and values that cdef_filter! stores, and returns true.
+//
+// Proof sketch, against the per-sample loop of cdef_filter! (the reference
+// that the P12b path matches on full windows):
+//  - Window. lw has h + 4 rows of 16 entries; entry (wy, wx) of plane q is
+//    lw[ 16 wy + cs wx + q ] (cs = 1 and q = 0 for one plane, cs = 2 for a
+//    pair). Each row is first set to FILT_CDEF_UNAVAILABLE, then its
+//    entries [ wa, wb ) are read with the expressions of cdef_filter! (nw =
+//    w + 4 stands for args.w + 4; as x0 <= 0xFFFF_0000, a row with avail_y
+//    false is wholly unavailable in cdef_filter! as well). So each plane's
+//    window equals the cdef_win that cdef_filter! builds. The & 15 masks
+//    are identities (cs wx + q <= 15 for the wx used).
+//  - CD2. When a row is one run (wa == 0, wb == nw) from a slice of at
+//    least 2 nw bytes, the per-entry loop reads nw successive u16 values
+//    and never reaches its 0 case; the nw / 4 little-endian u64 words hold
+//    the same bytes, so the entries are equal.
+//  - Lanes. Lane L = cs jj + q of block row ii is the output sample
+//    (ii, jj) of plane q. Its center is lw[ 16 ii + cc + L ] (cc = 32 +
+//    2 cs) and its tap n is lw[ 16 ii + toff[ n ] + L ] (toff[ n ] = 16 oy +
+//    cs ox), i.e. the entries cdef_win[ cb + 26 ] and cdef_win[ cb +
+//    woff[ n ] ] of its plane (window row ii + oy <= h + 3, cs (jj + ox) +
+//    q <= 15). x = Min( center, 0xFFFF ) as in cdef_filter!.
+//  - Entries are <= 0xFFFF (available) or 0x1_0000 (unavailable), so
+//    (p >> 16) - 1 is all ones for an available tap and 0 otherwise, and
+//    the masked difference fd is p - x or 0. When full, every window row
+//    was read whole, every entry read is available and the mask is omitted.
+//  - All values are two's complement with magnitudes below 2^18: fm is
+//    -(fd < 0), fa = |fd| (ad of cdef_filter!), ft = thr - (fa >> adj) and
+//    fc = Max( 0, Min( ft, fa ) ) = Min( thr ~sat- (ad >> adj), ad ) = cm
+//    (both are 0 when ft < 0); an unavailable tap gives fc = 0.
+//    (fc << (wt >> 1)) + (fc & m3) is wt * fc for wt in 1 ..= 4 (m3 is all
+//    ones iff wt == 3), and (v ^ fm) - fm negates v iff fd < 0, which
+//    matches the sum ~mod+= / ~mod-= branches (fd == 0 adds 0 either way).
+//    With thr == 0, cm is 0, so those lane loops only update max / min.
+//  - lmx / lmn are the Max / Min of 0 and every available fd, i.e. mx - x
+//    and mn - x; fd = 0 cannot change them as lmn <= 0 <= lmx. Sum, max and
+//    min do not depend on the tap order.
+//  - |sum| <= 12 * 4 * 0xFFF < 2^20 - 8, so t >> 4 below is q of
+//    cdef_filter! and delta = q - 0x1_0000 = (8 + sum - (sum < 0)) >> 4.
+//    out = x + Max( Min( delta, lmx ), lmn ) = Clip3( mn, mx, x + delta ),
+//    which equals the if / else clip of r2 = Max( 0, x + delta ) because
+//    0 <= mn <= x <= mx.
+//  - Stores use the element indices and the store proof of P12b, in each
+//    plane in the order of cdef_filter! (rows, then lanes, ascending). All
+//    reads are from lw, which is filled from CurrFrame before any store,
+//    and U and V are different planes, so interleaving U and V rows does
+//    not change any stored value.
+pri func filt_loop_filter.cdef_lanes!(src: roslice base.u8, src2: roslice base.u8, src_stride: base.u64,
+        dst: slice base.u8, dst2: slice base.u8, dst_stride: base.u64,
+        x0: base.u32, y0: base.u32, h: base.u32[..= 8], pair: base.bool,
+        pstr: base.u32[..= 0xFFFF], sstr: base.u32[..= 0xFFFF], damping: base.u32[..= 15], dir: base.u32[..= 7],
+        xs: base.u32, xe: base.u32, ys: base.u32, ye: base.u32) base.bool {
+    var done : base.bool
+    var words : base.bool
+    var cs : base.u32[..= 2]
+    var nw : base.u32[..= 12]
+    var nwd : base.u32[..= 3]
+    var nb : base.u64
+    var cc : base.u32[..= 36]
+    var pri_adj : base.u32[..= 31]
+    var sec_adj : base.u32[..= 31]
+    var lg : base.u32[..= 31]
+    var tap_sel : base.u32[..= 2]
+    var dir_p : base.u32[..= 7]
+    var dir_s0 : base.u32[..= 7]
+    var dir_s1 : base.u32[..= 7]
+    var k : base.u32[..= 4]
+    var kk : base.u32[..= 1]
+    var ss : base.u32[..= 1]
+    var o : base.u32[..= 63]
+    var oy : base.u32[..= 4]
+    var ox : base.u32[..= 4]
+    var t : base.u32
+    var wt : base.u32
+    var toff : array[12] base.u32
+    var wtap : array[12] base.u32
+    var tsh : array[12] base.u32[..= 3]
+    var tm3 : array[12] base.u32
+    var lw : array[192] base.u32
+    var u16l : base.bool
+    var use16 : base.bool
+    var orv : base.u32
+    var k6 : base.u32[..= 192]
+    var kq6 : base.u32[..= 191]
+    var lw16 : array[192] base.u16
+    var x6 : array[8] base.u16
+    var s6 : array[8] base.u16
+    var mx6 : array[8] base.u16
+    var mn6 : array[8] base.u16
+    var th6 : base.u16
+    var aj6 : base.u32[..= 15]
+    var wt6 : base.u16
+    var p6 : base.u16
+    var v6 : base.u16
+    var d6 : base.u16
+    var m6 : base.u16
+    var a6 : base.u16
+    var e6 : base.u16
+    var c6 : base.u16
+    var h6 : base.u16
+    var full : base.bool
+    var wy : base.u32[..= 12]
+    var yy : base.u32[..= 11]
+    var kb : base.u32[..= 176]
+    var e : base.u32[..= 16]
+    var ee : base.u32[..= 15]
+    var py : base.u32
+    var avail_y : base.bool
+    var row : base.u64
+    var ta : base.u32
+    var wa : base.u32[..= 12]
+    var wb : base.u32[..= 12]
+    var q : base.u32[..= 2]
+    var qq : base.u32[..= 1]
+    var px : base.u32
+    var bi : base.u64
+    var sv : roslice base.u8
+    var sw : roslice base.u8
+    var m : base.u32[..= 3]
+    var mm : base.u32[..= 2]
+    var mb : base.u32[..= 16]
+    var a : base.u64
+    var wx : base.u32[..= 12]
+    var i : base.u32[..= 8]
+    var ii : base.u32[..= 7]
+    var cr : base.u32[..= 112]
+    var j : base.u32[..= 8]
+    var jj : base.u32[..= 7]
+    var jc : base.u32[..= 3]
+    var n : base.u32[..= 12]
+    var nn : base.u32[..= 11]
+    var thr : base.u32
+    var adj : base.u32[..= 31]
+    var co : base.u32[..= 72]
+    var ob : base.u32[..= 184]
+    var sh : base.u32[..= 3]
+    var m3 : base.u32
+    var p : base.u32
+    var fd : base.u32
+    var fm : base.u32
+    var fa : base.u32
+    var ft : base.u32
+    var fe : base.u32
+    var fc : base.u32
+    var lx : array[8] base.u32
+    var lsum : array[8] base.u32
+    var lmx : array[8] base.u32
+    var lmn : array[8] base.u32
+    var out : base.u32[..= 0xFFFF]
+    var dw : slice base.u8
+    var dn : slice base.u8
+
+    // CD2 kill switch: false reads every window entry as one u16.
+    words = true
+    // CD6 kill switch: false always runs the u32 lanes below.
+    u16l = true
+
+    if args.pstr > 0xFFF {
+        return false
+    }
+    if args.sstr > 0xFFF {
+        return false
+    }
+    if args.x0 > 0xFFFF_0000 {
+        return false
+    }
+    cs = 1
+    nw = 12
+    nwd = 3
+    nb = 24
+    cc = 34
+    if args.pair {
+        cs = 2
+        nw = 8
+        nwd = 2
+        nb = 16
+        cc = 36
+    }
+
+    // constrain( ) damping adjustments and tap tables, as in cdef_filter!
+    // (toff[ n ] is the lw offset of tap n, see above).
+    pri_adj = 0
+    if args.pstr > 0 {
+        lg = this.flog2(x: args.pstr)
+        if args.damping >= lg {
+            pri_adj = args.damping - lg
+        }
+    }
+    sec_adj = 0
+    if args.sstr > 0 {
+        lg = this.flog2(x: args.sstr)
+        if args.damping >= lg {
+            sec_adj = args.damping - lg
+        }
+    }
+    done = this.cdef_inner!(src: args.src, src2: args.src2, src_stride: args.src_stride,
+            dst: args.dst, dst2: args.dst2, dst_stride: args.dst_stride,
+            x0: args.x0, y0: args.y0, h: args.h, pair: args.pair,
+            pstr: args.pstr, sstr: args.sstr, dir: args.dir, pri_adj: pri_adj, sec_adj: sec_adj,
+            xs: args.xs, xe: args.xe, ys: args.ys, ye: args.ye)
+    if done {
+        return true
+    }
+    tap_sel = ((args.pstr >> this.bd8) & 1) * 2
+    dir_p = args.dir
+    dir_s0 = (args.dir + 6) & 7
+    dir_s1 = (args.dir + 2) & 7
+    k = 0
+    while k < 4 {
+        kk = (k >> 1) & 1
+        ss = k & 1
+        o = (dir_p * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        toff[k] = (oy * 16) + (ox * cs)
+        wtap[k] = FILT_CDEF_PRI_TAPS[tap_sel + kk] as base.u32
+        o = (dir_s0 * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        toff[4 + k] = (oy * 16) + (ox * cs)
+        wtap[4 + k] = FILT_CDEF_SEC_TAPS[tap_sel + kk] as base.u32
+        o = (dir_s1 * 8) + (kk * 4) + (ss * 2)
+        t = FILT_CDEF_WIN_OFF[o] as base.u32
+        oy = t.min(no_more_than: 4)
+        t = FILT_CDEF_WIN_OFF[o + 1] as base.u32
+        ox = t.min(no_more_than: 4)
+        toff[8 + k] = (oy * 16) + (ox * cs)
+        wtap[8 + k] = FILT_CDEF_SEC_TAPS[tap_sel + kk] as base.u32
+        k += 1
+    }
+    // Tap weight wt as shift (wt >> 1) plus mask m3 (wt == 3).
+    n = 0
+    while n < 12 {
+        nn = n
+        n += 1
+        wt = wtap[nn]
+        if (wt < 1) or (wt > 4) {
+            return false
+        }
+        tsh[nn] = (wt >> 1) & 3
+        tm3[nn] = 0
+        if wt == 3 {
+            tm3[nn] = 0xFFFF_FFFF
+        }
+    }
+
+    // Window: (h + 4) rows of nw = w + 4 entries per plane, starting at
+    // (x0 - 2, y0 - 2). full stays true iff every row is wholly available.
+    full = true
+    wy = 0
+    while wy < 12 {
+        if wy >= (args.h + 4) {
+            break
+        }
+        yy = wy
+        wy += 1
+        kb = yy * 16
+        e = 0
+        while e < 16 {
+            ee = e
+            e += 1
+            lw[kb + ee] = FILT_CDEF_UNAVAILABLE
+        }
+        py = args.y0 ~mod+ yy
+        avail_y = (py >= (args.ys ~mod+ 2)) and (py < (args.ye ~mod+ 2))
+        row = ((py ~mod- 2) as base.u64) ~mod* args.src_stride
+        if not avail_y {
+            full = false
+        } else {
+            ta = (args.xs ~mod+ 2) ~sat- args.x0
+            wa = ta.min(no_more_than: nw)
+            ta = (args.xe ~mod+ 2) ~sat- args.x0
+            wb = ta.min(no_more_than: nw)
+            if (wa <> 0) or (wb < nw) {
+                full = false
+            }
+            if wa < wb {
+                q = 0
+                while q < 2 {
+                    qq = q
+                    q += 1
+                    if qq == 0 {
+                        sv = args.src
+                    } else {
+                        sv = args.src2
+                    }
+                    px = args.x0 ~mod+ wa
+                    if (px >= 2) and (row < 0x3FFF_FFFE_0000_0000) {
+                        bi = (row ~mod+ ((px - 2) as base.u64)) ~mod* 2
+                        sw = sv[.. 0]
+                        if bi <= sv.length() {
+                            sw = sv[bi ..]
+                        }
+                        wx = wa
+                        // CD2. Whole row from nw / 4 u64 words (the inner
+                        // length checks always pass after the outer one).
+                        if words and (wa == 0) and (wb == nw) and (sw.length() >= nb) {
+                            m = 0
+                            while m < 3 {
+                                if m >= nwd {
+                                    break
+                                }
+                                mm = m
+                                m += 1
+                                if sw.length() >= 8 {
+                                    a = sw.peek_u64le()
+                                    sw = sw[8 ..]
+                                    mb = (mm * 4) * cs
+                                    lw[kb + ((mb + qq) & 15)] = (a & 0xFFFF) as base.u32
+                                    lw[kb + (((mb + cs) + qq) & 15)] = ((a >> 16) & 0xFFFF) as base.u32
+                                    lw[kb + (((mb + (2 * cs)) + qq) & 15)] = ((a >> 32) & 0xFFFF) as base.u32
+                                    lw[kb + (((mb + (3 * cs)) + qq) & 15)] = (a >> 48) as base.u32
+                                }
+                            }
+                            wx = wb
+                        }
+                        while wx < 12 {
+                            if wx >= wb {
+                                break
+                            }
+                            t = 0
+                            if sw.length() >= 2 {
+                                t = sw.peek_u16le() as base.u32
+                                sw = sw[2 ..]
+                            }
+                            lw[kb + (((wx * cs) + qq) & 15)] = t
+                            wx += 1
+                        }
+                    } else {
+                        wx = wa
+                        while wx < 12 {
+                            if wx >= wb {
+                                break
+                            }
+                            px = args.x0 ~mod+ wx
+                            lw[kb + (((wx * cs) + qq) & 15)] = this.rd16(s: sv, i: row ~mod+ ((px ~mod- 2) as base.u64))
+                            wx += 1
+                        }
+                    }
+                    if not args.pair {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Range proof for u16 lanes.
+    // Taken only if pstr <= 0x1FF, sstr <= 0x1FF, every available window
+    // sample <= 0x3FFF and every centre entry is available and <= 0x3FFF
+    // (orv). Nothing has been stored yet, so falling through to the u32
+    // lanes is exact. lw16 is lw with 0x1_0000 -> 0xFFFF (Min). Then
+    // |d| <= 0x3FFF, c6 <= thr <= 0x1FF, wt <= 4, |sum| <= 48 * 0x1FF =
+    // 24528 < 2^15 - 8, so s6 is the u32 sum mod 2^16 and the biased shift
+    // gives delta + 0x800 exactly; mx6 / mn6 are Max / Min of x and the
+    // available taps (unavailable: p6 & v6 = 0 <= x, p6 = 0xFFFF >= x).
+    use16 = false
+    if u16l and (args.pstr <= 0x1FF) and (args.sstr <= 0x1FF) {
+        orv = 0
+        k6 = 0
+        while k6 < 192 {
+            kq6 = k6
+            k6 += 1
+            t = lw[kq6]
+            orv = orv | (t & 0xFFFF)
+            out = t.min(no_more_than: 0xFFFF)
+            lw16[kq6] = out as base.u16
+        }
+        i = 0
+        while i < 8 {
+            if i >= args.h {
+                break
+            }
+            ii = i
+            i += 1
+            cr = ii * 16
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                orv = orv | lw[(cr + cc) + jj]
+            }
+        }
+        if orv <= 0x3FFF {
+            use16 = true
+        }
+    }
+
+    // One block row (8 lanes) at a time, taps outermost.
+    i = 0
+    while i < 8 {
+        if i >= args.h {
+            break
+        }
+        ii = i
+        i += 1
+        cr = ii * 16
+        if use16 {
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                x6[jj] = lw16[(cr + cc) + jj]
+                s6[jj] = 0
+                mx6[jj] = x6[jj]
+                mn6[jj] = x6[jj]
+            }
+            n = 0
+            while n < 12 {
+                nn = n
+                n += 1
+                thr = args.pstr
+                adj = pri_adj
+                if nn >= 4 {
+                    thr = args.sstr
+                    adj = sec_adj
+                }
+                t = toff[nn]
+                co = t.min(no_more_than: 72)
+                ob = cr + co
+                th6 = (thr & 0xFFFF) as base.u16
+                aj6 = adj.min(no_more_than: 15)
+                wt6 = (wtap[nn] & 0xFFFF) as base.u16
+                if thr == 0 {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p6 = lw16[ob + jj]
+                        v6 = (p6 >> 15) ~mod- 1
+                        h6 = mx6[jj]
+                        mx6[jj] = h6.max(no_less_than: p6 & v6)
+                        h6 = mn6[jj]
+                        mn6[jj] = h6.min(no_more_than: p6)
+                    }
+                } else if full {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p6 = lw16[ob + jj]
+                        d6 = p6 ~mod- x6[jj]
+                        m6 = (0 as base.u16) ~mod- (d6 >> 15)
+                        a6 = (d6 ^ m6) ~mod- m6
+                        e6 = a6 >> aj6
+                        c6 = th6.max(no_less_than: e6)
+                        c6 = c6 ~mod- e6
+                        c6 = a6.min(no_more_than: c6)
+                        c6 = c6 ~mod* wt6
+                        s6[jj] ~mod+= (c6 ^ m6) ~mod- m6
+                        h6 = mx6[jj]
+                        mx6[jj] = h6.max(no_less_than: p6)
+                        h6 = mn6[jj]
+                        mn6[jj] = h6.min(no_more_than: p6)
+                    }
+                } else {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p6 = lw16[ob + jj]
+                        v6 = (p6 >> 15) ~mod- 1
+                        d6 = (p6 ~mod- x6[jj]) & v6
+                        m6 = (0 as base.u16) ~mod- (d6 >> 15)
+                        a6 = (d6 ^ m6) ~mod- m6
+                        e6 = a6 >> aj6
+                        c6 = th6.max(no_less_than: e6)
+                        c6 = c6 ~mod- e6
+                        c6 = a6.min(no_more_than: c6)
+                        c6 = c6 ~mod* wt6
+                        s6[jj] ~mod+= (c6 ^ m6) ~mod- m6
+                        h6 = mx6[jj]
+                        mx6[jj] = h6.max(no_less_than: p6 & v6)
+                        h6 = mn6[jj]
+                        mn6[jj] = h6.min(no_more_than: p6)
+                    }
+                }
+            }
+            // Rounding biased by 2^15, clip biased by 0x800.
+            j = 0
+            while j < 8 {
+                jj = j
+                j += 1
+                d6 = s6[jj]
+                e6 = ((d6 ~mod+ 0x8008) ~mod- (d6 >> 15)) >> 4
+                c6 = x6[jj] ~mod+ e6
+                h6 = mx6[jj] ~mod+ 0x800
+                c6 = c6.min(no_more_than: h6)
+                h6 = mn6[jj] ~mod+ 0x800
+                c6 = c6.max(no_less_than: h6)
+                lx[jj] = (c6 ~mod- 0x800) as base.u32
+            }
+        } else {
+        j = 0
+        while j < 8 {
+            jj = j
+            j += 1
+            t = lw[(cr + cc) + jj]
+            lx[jj] = t.min(no_more_than: 0xFFFF)
+            lsum[jj] = 0
+            lmx[jj] = 0
+            lmn[jj] = 0
+        }
+        n = 0
+        while n < 12 {
+            nn = n
+            n += 1
+            thr = args.pstr
+            adj = pri_adj
+            if nn >= 4 {
+                thr = args.sstr
+                adj = sec_adj
+            }
+            t = toff[nn]
+            co = t.min(no_more_than: 72)
+            ob = cr + co
+            sh = tsh[nn]
+            m3 = tm3[nn]
+            if thr == 0 {
+                if full {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        fd = lw[ob + jj] ~mod- lx[jj]
+                        fe = fd ~mod- lmx[jj]
+                        lmx[jj] ~mod+= fe & ((fe >> 31) ~mod- 1)
+                        fe = fd ~mod- lmn[jj]
+                        lmn[jj] ~mod+= fe & ((0 as base.u32) ~mod- (fe >> 31))
+                    }
+                } else {
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        p = lw[ob + jj]
+                        fd = (p ~mod- lx[jj]) & ((p >> 16) ~mod- 1)
+                        fe = fd ~mod- lmx[jj]
+                        lmx[jj] ~mod+= fe & ((fe >> 31) ~mod- 1)
+                        fe = fd ~mod- lmn[jj]
+                        lmn[jj] ~mod+= fe & ((0 as base.u32) ~mod- (fe >> 31))
+                    }
+                }
+            } else if full {
+                j = 0
+                while j < 8 {
+                    jj = j
+                    j += 1
+                    fd = lw[ob + jj] ~mod- lx[jj]
+                    fm = (0 as base.u32) ~mod- (fd >> 31)
+                    fa = (fd ^ fm) ~mod- fm
+                    ft = thr ~mod- (fa >> adj)
+                    fe = ft ~mod- fa
+                    fc = fa ~mod+ (fe & ((0 as base.u32) ~mod- (fe >> 31)))
+                    fc &= (fc >> 31) ~mod- 1
+                    fc = (fc ~mod<< sh) ~mod+ (fc & m3)
+                    lsum[jj] ~mod+= (fc ^ fm) ~mod- fm
+                    fe = fd ~mod- lmx[jj]
+                    lmx[jj] ~mod+= fe & ((fe >> 31) ~mod- 1)
+                    fe = fd ~mod- lmn[jj]
+                    lmn[jj] ~mod+= fe & ((0 as base.u32) ~mod- (fe >> 31))
+                }
+            } else {
+                j = 0
+                while j < 8 {
+                    jj = j
+                    j += 1
+                    p = lw[ob + jj]
+                    fd = (p ~mod- lx[jj]) & ((p >> 16) ~mod- 1)
+                    fm = (0 as base.u32) ~mod- (fd >> 31)
+                    fa = (fd ^ fm) ~mod- fm
+                    ft = thr ~mod- (fa >> adj)
+                    fe = ft ~mod- fa
+                    fc = fa ~mod+ (fe & ((0 as base.u32) ~mod- (fe >> 31)))
+                    fc &= (fc >> 31) ~mod- 1
+                    fc = (fc ~mod<< sh) ~mod+ (fc & m3)
+                    lsum[jj] ~mod+= (fc ^ fm) ~mod- fm
+                    fe = fd ~mod- lmx[jj]
+                    lmx[jj] ~mod+= fe & ((fe >> 31) ~mod- 1)
+                    fe = fd ~mod- lmn[jj]
+                    lmn[jj] ~mod+= fe & ((0 as base.u32) ~mod- (fe >> 31))
+                }
+            }
+        }
+        // Rounding (biased by 2^20, as in cdef_filter!) and clip.
+        j = 0
+        while j < 8 {
+            jj = j
+            j += 1
+            fa = lsum[jj]
+            t = ((fa ~mod+ 0x10_0008) ~mod- (fa >> 31)) >> 4
+            fd = t ~mod- 0x1_0000
+            fe = fd ~mod- lmx[jj]
+            fd = lmx[jj] ~mod+ (fe & ((0 as base.u32) ~mod- (fe >> 31)))
+            fe = fd ~mod- lmn[jj]
+            fd = lmn[jj] ~mod+ (fe & ((fe >> 31) ~mod- 1))
+            lx[jj] ~mod+= fd
+        }
+        }
+        // Stores (the P12b store code, per plane).
+        row = (((args.y0 ~mod+ ii) as base.u64) ~mod* args.dst_stride) ~mod+ (args.x0 as base.u64)
+        if not args.pair {
+            if row < 0x3FFF_FFFF_FFFF_FFF0 {
+                bi = row ~mod* 2
+                if bi <= args.dst.length() {
+                    dw = args.dst[bi ..]
+                    j = 0
+                    while j < 8 {
+                        jj = j
+                        j += 1
+                        if dw.length() >= 2 {
+                            dn = dw[2 ..]
+                            t = lx[jj]
+                            out = t & 0xFFFF
+                            dw.poke_u16le!(a: out as base.u16)
+                            dw = dn
+                        }
+                    }
+                }
+            } else {
+                j = 0
+                while j < 8 {
+                    jj = j
+                    j += 1
+                    t = lx[jj]
+                    out = t & 0xFFFF
+                    this.px_put!(s: args.dst, i: row ~mod+ (jj as base.u64), v: out)
+                }
+            }
+        } else if row < 0x3FFF_FFFF_FFFF_FFF0 {
+            bi = row ~mod* 2
+            if bi <= args.dst.length() {
+                dw = args.dst[bi ..]
+                j = 0
+                while j < 4 {
+                    jc = j
+                    j += 1
+                    if dw.length() >= 2 {
+                        dn = dw[2 ..]
+                        t = lx[jc * 2]
+                        out = t & 0xFFFF
+                        dw.poke_u16le!(a: out as base.u16)
+                        dw = dn
+                    }
+                }
+            }
+            if bi <= args.dst2.length() {
+                dw = args.dst2[bi ..]
+                j = 0
+                while j < 4 {
+                    jc = j
+                    j += 1
+                    if dw.length() >= 2 {
+                        dn = dw[2 ..]
+                        t = lx[(jc * 2) + 1]
+                        out = t & 0xFFFF
+                        dw.poke_u16le!(a: out as base.u16)
+                        dw = dn
+                    }
+                }
+            }
+        } else {
+            j = 0
+            while j < 4 {
+                jc = j
+                j += 1
+                t = lx[jc * 2]
+                out = t & 0xFFFF
+                this.px_put!(s: args.dst, i: row ~mod+ (jc as base.u64), v: out)
+            }
+            j = 0
+            while j < 4 {
+                jc = j
+                j += 1
+                t = lx[(jc * 2) + 1]
+                out = t & 0xFFFF
+                this.px_put!(s: args.dst2, i: row ~mod+ (jc as base.u64), v: out)
+            }
+        }
+    }
+    return true
+}

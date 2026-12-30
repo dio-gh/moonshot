@@ -1,0 +1,553 @@
+// §7.10 Setup TIP motion field process (spec.txt 24635-24915).
+// Entry points (see the h80 header for the call order):
+//   mv_state.setup_tip_motion_field!(wb:) base.status   §7.10.1-§7.10.5
+//   mv_state.fill_tpl_mvs_sample_gap!(wb:)              §7.10.5
+//   mv_state.build_tip_block_mvs!(wb:, row:, col:)     MV part of §7.10.6
+// The frame driver calls k95 for TIP_FRAME_AS_OUTPUT after h88 prepares
+// the temporal motion field.
+
+// §7.10.1 (steps 1-3). Run when TipFrameMode != TIP_FRAME_DISABLED, after
+// motion_field_estimation.
+pri func mv_state.setup_tip_motion_field!(wb: slice base.u8) base.status {
+    var past : base.u32[..= 15]
+    var future : base.u32[..= 15]
+    if (this.proj_step == 0) or (not this.configured) or (this.mi_cols == 0) or (this.mi_rows == 0) {
+        return "#bad AV2 call sequence"
+    }
+    if args.wb.length() < (this.mf_base + ((this.mi_cols as base.u64) * (this.mi_rows as base.u64) * (MVS_MF_BYTES >> 2))) {
+        return "#short AV2 output buffer"
+    }
+    if (this.closest_past >= 7) or (this.closest_future >= 7) {
+        // §7.10.1 bitstream conformance: ClosestPast / ClosestFuture != NONE.
+        return "#bad AV2 bitstream"
+    }
+    if (this.frame_type == SWITCH_FRAME) or (this.tip_frame_mode == TIP_FRAME_DISABLED) or
+            (not this.use_ref_frame_mvs) or (this.num_past_refs == 0) or
+            ((this.num_future_refs == 0) and (this.num_past_refs < 2)) or
+            (this.closest_past >= this.num_total_refs) or (this.closest_future >= this.num_total_refs) {
+        return "#bad AV2 bitstream"
+    }
+    past = this.ref_frame_idx[this.closest_past.min(no_more_than: 6)]
+    future = this.ref_frame_idx[this.closest_future.min(no_more_than: 6)]
+    if ((not this.mf_eligible(idx: past)) and (not this.mf_eligible(idx: future))) or
+            (this.ref_frame_width[past] <> this.frame_width) or
+            (this.ref_frame_height[past] <> this.frame_height) or
+            (this.ref_frame_width[future] <> this.frame_width) or
+            (this.ref_frame_height[future] <> this.frame_height) {
+        return "#bad AV2 bitstream"
+    }
+    this.tip_temporal_scale!(wb: args.wb)
+    if this.allow_tip_hole_fill {
+        this.tip_fill_holes!(wb: args.wb)
+        this.tip_block_average!(wb: args.wb)
+    }
+    this.fill_tpl_mvs_sample_gap!(wb: args.wb)
+    return ok
+}
+
+// §7.10.2 TIP temporal scale motion field process.
+pri func mv_state.tip_temporal_scale!(wb: slice base.u8) {
+    var ref_offset : base.i32
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var y8 : base.u32
+    var x8 : base.u32
+    var m0 : base.i32
+    var m1 : base.i32
+    var so : base.i32[-128 ..= 127]
+    var step : base.u32[..= 2]
+
+    this.get_tip_offsets!()
+    ref_offset = this.t_tip_ref_offset
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    step = this.proj_step.max(no_less_than: 1)
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192,
+                inv y8 < 8192,
+        {
+            if x8 >= w8 {
+                break
+            }
+            if this.mf_valid(wb: args.wb, y8: y8, x8: x8) {
+                m0 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 0)
+                m1 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 1)
+                so = this.mf_offset(wb: args.wb, y8: y8, x8: x8)
+                this.get_mv_projection_clamp!(mv0: m0, mv1: m1, numerator: ref_offset, denominator: so)
+                this.set_mf!(wb: args.wb, y8: y8, x8: x8, valid: true, offset: ref_offset,
+                        mv0: this.t_mv[0], mv1: this.t_mv[1])
+            } else {
+                this.set_mf_offset!(wb: args.wb, y8: y8, x8: x8, offset: ref_offset)
+            }
+            x8 += step
+        }
+        y8 += step
+    }
+}
+
+// Tip_Dirs[ dir ][ k ] * step, Tip_Dirs of §7.10.3 (h10 TIP_DIRS_PLUS_1).
+// Returns base + Tip_Dirs[ dir ][ k ] * step, or 0xFFFF_FFFF when negative.
+pri func mv_state.tip_dir_pos(b: base.u32[..= 8191], dir: base.u32[..= 4], k: base.u32[..= 1],
+        step: base.u32[1 ..= 2]) base.u32 {
+    var t : base.u32[..= 2]
+    t = TIP_DIRS_PLUS_1[args.dir][args.k]
+    if t == 0 {
+        if args.b >= args.step {
+            return args.b - args.step
+        }
+        return 0xFFFF_FFFF
+    } else if t == 2 {
+        return args.b + args.step
+    }
+    return args.b
+}
+
+// §7.10.3 TIP fill motion field holes process.
+pri func mv_state.tip_fill_holes!(wb: slice base.u8) {
+    var step : base.u32[..= 2]
+    var sb8 : base.u32[..= 16]
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var y8 : base.u32
+    var x8 : base.u32
+    var end_r : base.u32
+    var end_c : base.u32
+    var row8 : base.u32
+    var col8 : base.u32
+    var dir : base.u32
+    var dr : base.u32
+    var dc : base.u32
+    var v : base.bool
+    var t : base.u32
+
+    step = this.proj_step.max(no_less_than: 1)
+    sb8 = 8
+    if this.mf_tmvp_shift() == 4 {
+        sb8 = 16
+    }
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192,
+                inv y8 < 8192,
+        {
+            if x8 >= w8 {
+                break
+            }
+            t = y8 + sb8
+            end_r = t.min(no_more_than: h8)
+            t = x8 + sb8
+            end_c = t.min(no_more_than: w8)
+            row8 = y8
+            while row8 < 8192,
+                    inv y8 < 8192,
+                    inv x8 < 8192,
+            {
+                if row8 >= end_r {
+                    break
+                }
+                col8 = x8
+                while col8 < 8192,
+                        inv y8 < 8192,
+                        inv x8 < 8192,
+                        inv row8 < 8192,
+                {
+                    if col8 >= end_c {
+                        break
+                    }
+                    dir = 0
+                    while dir < 4,
+                            inv y8 < 8192,
+                            inv x8 < 8192,
+                            inv row8 < 8192,
+                            inv col8 < 8192,
+                    {
+                        dr = this.tip_dir_pos(b: row8, dir: dir, k: 0, step: step.max(no_less_than: 1))
+                        dc = this.tip_dir_pos(b: col8, dir: dir, k: 1, step: step.max(no_less_than: 1))
+                        if (dr >= y8) and (dr < end_r) and (dc >= x8) and (dc < end_c) {
+                            if not this.mf_valid(wb: args.wb, y8: dr, x8: dc) {
+                                v = this.mf_valid(wb: args.wb, y8: row8, x8: col8)
+                                this.set_mf!(wb: args.wb, y8: dr, x8: dc, valid: v,
+                                        offset: this.mf_offset(wb: args.wb, y8: row8, x8: col8),
+                                        mv0: this.mf_mv(wb: args.wb, y8: row8, x8: col8, comp: 0),
+                                        mv1: this.mf_mv(wb: args.wb, y8: row8, x8: col8, comp: 1))
+                            }
+                        }
+                        dir += 1
+                    }
+                    col8 += step
+                }
+                row8 += step
+            }
+            x8 += sb8
+        }
+        y8 += sb8
+    }
+}
+
+// A partial sum before the fifth addition contains at most four MVs.
+pri func mv_state.tip_sum(v: base.i64) base.i64[-0x4_0000 ..= 0x4_0000] {
+    if args.v < (0 - 0x4_0000) {
+        return 0 - 0x4_0000
+    } else if args.v > 0x4_0000 {
+        return 0x4_0000
+    }
+    return args.v
+}
+
+// §7.10.4 TIP block average filter motion vector process. Each region
+// (sbSize8 x sbSize8) only reads its own locations, so the averaged values
+// are written back region by region (equivalent to the final spec loop).
+pri func mv_state.tip_block_average!(wb: slice base.u8) {
+    var step : base.u32[..= 2]
+    var sb8 : base.u32[..= 16]
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var y8 : base.u32
+    var x8 : base.u32
+    var end_r : base.u32
+    var end_c : base.u32
+    var row8 : base.u32
+    var col8 : base.u32
+    var dir : base.u32
+    var dr : base.u32
+    var dc : base.u32
+    var s0 : base.i64[-0x6_0000 ..= 0x6_0000]
+    var s1 : base.i64[-0x6_0000 ..= 0x6_0000]
+    var m : base.i32
+    var mc : base.i64[-0x1_0000 ..= 0x1_0000]
+    var count : base.u32[..= 5]
+    var idx : base.u32
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    var a0 : base.i32
+    var a1 : base.i32
+    var wdm : base.i64[0 ..= 65536]
+    var t : base.u32
+
+    step = this.proj_step.max(no_less_than: 1)
+    sb8 = 8
+    if this.mf_tmvp_shift() == 4 {
+        sb8 = 16
+    }
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192,
+                inv y8 < 8192,
+        {
+            if x8 >= w8 {
+                break
+            }
+            t = y8 + sb8
+            end_r = t.min(no_more_than: h8)
+            t = x8 + sb8
+            end_c = t.min(no_more_than: w8)
+            // Pass 1: averages into avg_valid / avg_mvs.
+            row8 = y8
+            while row8 < 8192,
+                    inv y8 < 8192,
+                    inv x8 < 8192,
+            {
+                if row8 >= end_r {
+                    break
+                }
+                col8 = x8
+                while col8 < 8192,
+                        inv y8 < 8192,
+                        inv x8 < 8192,
+                        inv row8 < 8192,
+                {
+                    if col8 >= end_c {
+                        break
+                    }
+                    s0 = 0
+                    s1 = 0
+                    count = 0
+                    dir = 0
+                    while dir < 5,
+                            inv y8 < 8192,
+                            inv x8 < 8192,
+                            inv row8 < 8192,
+                            inv col8 < 8192,
+                    {
+                        dr = this.tip_dir_pos(b: row8, dir: dir, k: 0, step: step.max(no_less_than: 1))
+                        dc = this.tip_dir_pos(b: col8, dir: dir, k: 1, step: step.max(no_less_than: 1))
+                        if (dr >= y8) and (dr < end_r) and (dc >= x8) and (dc < end_c) and (count < 5) {
+                            if this.mf_valid(wb: args.wb, y8: dr, x8: dc) {
+                                m = this.mf_mv(wb: args.wb, y8: dr, x8: dc, comp: 0)
+                                mc = this.limit_mv(v: m as base.i64)
+                                s0 = this.tip_sum(v: s0) + mc
+                                m = this.mf_mv(wb: args.wb, y8: dr, x8: dc, comp: 1)
+                                mc = this.limit_mv(v: m as base.i64)
+                                s1 = this.tip_sum(v: s1) + mc
+                                count += 1
+                            }
+                        }
+                        dir += 1
+                    }
+                    idx = (((row8 ~mod- y8) & 31) * 32) + ((col8 ~mod- x8) & 31)
+                    if idx < 1024 {
+                        if count == 0 {
+                            this.avg_valid[idx] = 0
+                            this.avg_mvs[idx][0] = 0 - 0x8000
+                            this.avg_mvs[idx][1] = 0 - 0x8000
+                        } else {
+                            this.avg_valid[idx] = 1
+                            wdm = WEIGHT_DIV_MULT[count]
+                            r = this.round2signed(x: s0 * wdm, n: 16)
+                            this.avg_mvs[idx][0] = this.limit_i32(v: r)
+                            r = this.round2signed(x: s1 * wdm, n: 16)
+                            this.avg_mvs[idx][1] = this.limit_i32(v: r)
+                        }
+                    }
+                    col8 += step
+                }
+                row8 += step
+            }
+            // Pass 2: write back the region.
+            row8 = y8
+            while row8 < 8192,
+                    inv y8 < 8192,
+                    inv x8 < 8192,
+            {
+                if row8 >= end_r {
+                    break
+                }
+                col8 = x8
+                while col8 < 8192,
+                        inv y8 < 8192,
+                        inv x8 < 8192,
+                        inv row8 < 8192,
+                {
+                    if col8 >= end_c {
+                        break
+                    }
+                    idx = (((row8 ~mod- y8) & 31) * 32) + ((col8 ~mod- x8) & 31)
+                    if idx < 1024 {
+                        a0 = this.avg_mvs[idx][0]
+                        a1 = this.avg_mvs[idx][1]
+                        this.set_mf!(wb: args.wb, y8: row8, x8: col8, valid: this.avg_valid[idx] <> 0,
+                                offset: this.mf_offset(wb: args.wb, y8: row8, x8: col8), mv0: a0, mv1: a1)
+                    }
+                    col8 += step
+                }
+                row8 += step
+            }
+            x8 += sb8
+        }
+        y8 += sb8
+    }
+}
+
+// §7.10.5 fill temporal motion vectors sample gap process.
+pri func mv_state.fill_tpl_mvs_sample_gap!(wb: slice base.u8) {
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var y8 : base.u32
+    var x8 : base.u32
+
+    if this.proj_step <> 2 {
+        return nothing
+    }
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    y8 = 0
+    while y8 < 8192 {
+        if y8 >= h8 {
+            break
+        }
+        x8 = 0
+        while x8 < 8192,
+                inv y8 < 8192,
+        {
+            if x8 >= w8 {
+                break
+            }
+            this.tip_fill_tpl!(wb: args.wb, y8: y8, x8: x8, dy: 0, dx: 1)
+            this.tip_fill_tpl!(wb: args.wb, y8: y8, x8: x8, dy: 1, dx: 0)
+            this.tip_fill_tpl!(wb: args.wb, y8: y8, x8: x8, dy: 1, dx: 1)
+            x8 += 2
+        }
+        y8 += 2
+    }
+}
+
+// fill_tpl( y8, x8, dy, dx ) of §7.10.5.
+pri func mv_state.tip_fill_tpl!(wb: slice base.u8, y8: base.u32[..= 8191], x8: base.u32[..= 8191],
+        dy: base.u32[..= 1], dx: base.u32[..= 1]) {
+    var h8 : base.u32[..= 8192]
+    var w8 : base.u32[..= 8192]
+    var cur_offset : base.i32[-128 ..= 127]
+    var count : base.u32[..= 4]
+    var i : base.u32
+    var cx : base.u32[..= 1]
+    var cy : base.u32[..= 1]
+    var avail : base.bool
+    var m0 : base.i32
+    var m1 : base.i32
+    var p0 : base.i64[-0x1_0000 ..= 0x1_0000]
+    var p1 : base.i64[-0x1_0000 ..= 0x1_0000]
+    var s0 : base.i64[-0x5_0000 ..= 0x5_0000]
+    var s1 : base.i64[-0x5_0000 ..= 0x5_0000]
+    var t0 : base.i64[-0x10_0000_0000 ..= 0x10_0000_0000]
+    var t1 : base.i64[-0x10_0000_0000 ..= 0x10_0000_0000]
+
+    h8 = this.mi_rows >> 1
+    w8 = this.mi_cols >> 1
+    if not this.mf_valid(wb: args.wb, y8: args.y8, x8: args.x8) {
+        return nothing
+    }
+    if ((args.y8 + args.dy) == h8) or ((args.x8 + args.dx) == w8) {
+        return nothing
+    }
+    cur_offset = this.mf_offset(wb: args.wb, y8: args.y8, x8: args.x8)
+    i = 0
+    while i < 4 {
+        cx = i & 1
+        cy = (i >> 1) & 1
+        avail = (args.dy >= cy) and (args.dx >= cx) and
+                this.mf_tmvp_avail(base8: args.x8, loc8: args.x8 + (2 * cx), max8: w8) and
+                this.mf_tmvp_avail(base8: args.y8, loc8: args.y8 + (2 * cy), max8: h8) and
+                this.mf_valid(wb: args.wb, y8: args.y8 + (2 * cy), x8: args.x8 + (2 * cx))
+        if avail and (count < 4) {
+            count += 1
+            m0 = this.mf_mv(wb: args.wb, y8: args.y8 + (2 * cy), x8: args.x8 + (2 * cx), comp: 0)
+            m1 = this.mf_mv(wb: args.wb, y8: args.y8 + (2 * cy), x8: args.x8 + (2 * cx), comp: 1)
+            if i <> 0 {
+                this.get_mv_projection_clamp!(mv0: m0, mv1: m1, numerator: cur_offset,
+                        denominator: this.mf_offset(wb: args.wb, y8: args.y8 + (2 * cy), x8: args.x8 + (2 * cx)))
+                m0 = this.t_mv[0]
+                m1 = this.t_mv[1]
+            }
+            p0 = this.limit_mv(v: m0 as base.i64)
+            p1 = this.limit_mv(v: m1 as base.i64)
+            s0 = this.tip_sum(v: s0) + p0
+            s1 = this.tip_sum(v: s1) + p1
+        }
+        i += 1
+    }
+    t0 = this.calc_avg(n: s0, d: count)
+    t1 = this.calc_avg(n: s1, d: count)
+    this.set_mf!(wb: args.wb, y8: args.y8 + args.dy, x8: args.x8 + args.dx, valid: true, offset: cur_offset,
+            mv0: this.limit_i32(v: t0),
+            mv1: this.limit_i32(v: t1))
+}
+
+// The MV part of one §7.10.6 build TIP block at (row, col): RefFrames,
+// BlockMvs, Mvs. Sets this.ref_frame / block_mvs and the other block state
+// listed by §7.10.6 so that the caller can then run the external
+// predict_inter( plane, ... , 1, 0 ) hook for every plane and finally
+// store_motion_field_block! (h88). this.mi_row / mi_col / mi_size are set to
+// the TIP block.
+pri func mv_state.build_tip_block_mvs!(wb: slice base.u8, row: base.u32[..= 16383], col: base.u32[..= 16383]) {
+    var tip_size : base.u32[..= 6]
+    var n4 : base.u32[..= 4]
+    var i : base.u32
+    var j : base.u32
+    var o : base.u64
+    var y8 : base.u32
+    var x8 : base.u32
+    var l00 : base.i32
+    var l01 : base.i32
+    var l10 : base.i32
+    var l11 : base.i32
+    var m0 : base.i32
+    var m1 : base.i32
+    var list : base.u32
+    var v : base.i64
+
+    tip_size = BLOCK_16X16
+    if this.enable_tip_refinemv and (this.tip_interp_filter == EIGHTTAP_SHARP) {
+        tip_size = BLOCK_8X8
+    }
+    n4 = 4
+    if tip_size == BLOCK_8X8 {
+        n4 = 2
+    }
+    this.mi_row = args.row
+    this.mi_col = args.col
+    this.mi_size = tip_size
+    this.ref_frame[0] = this.closest_past
+    this.ref_frame[1] = this.closest_future
+    this.motion_mode = SIMPLE
+    this.use_bawp = false
+    this.compound_type = COMPOUND_AVERAGE
+    this.cwp_idx = TIP_WEIGHTING_FACTOR[this.tip_global_wtd_index]
+    this.y_mode = NEWMV
+    this.use_intrabc = false
+    this.use_optflow = (this.opfl_refine_type <> REFINE_NONE) and
+            (this.tip_interp_filter == EIGHTTAP_SHARP) and this.enable_tip_refinemv
+    this.decided_against_refinemv = false
+    this.use_refinemv = false
+    this.get_tip_offsets!()
+
+    y8 = args.row >> 1
+    x8 = args.col >> 1
+    if this.mf_valid(wb: args.wb, y8: y8, x8: x8) {
+        m0 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 0)
+        m1 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 1)
+        this.get_mv_projection!(mv0: m0, mv1: m1, numerator: this.t_tip_past_offset, denominator: this.t_tip_ref_offset)
+        l00 = this.t_mv[0]
+        l01 = this.t_mv[1]
+        this.get_mv_projection!(mv0: m0, mv1: m1, numerator: this.t_tip_future_offset, denominator: this.t_tip_ref_offset)
+        l10 = this.t_mv[0]
+        l11 = this.t_mv[1]
+    }
+    // BlockMvs = localMvs + TipGlobalMv (exact; |localMvs| < 2^16 and
+    // TipGlobalMv is a small header value, the clamp only bounds the i32).
+    v = (l00 as base.i64) + (this.tip_global_mv[0] as base.i64)
+    this.block_mvs[0][0] = this.limit_i32(v: v)
+    v = (l01 as base.i64) + (this.tip_global_mv[1] as base.i64)
+    this.block_mvs[0][1] = this.limit_i32(v: v)
+    v = (l10 as base.i64) + (this.tip_global_mv[0] as base.i64)
+    this.block_mvs[1][0] = this.limit_i32(v: v)
+    v = (l11 as base.i64) + (this.tip_global_mv[1] as base.i64)
+    this.block_mvs[1][1] = this.limit_i32(v: v)
+    i = 0
+    while i < 4 {
+        if i >= n4 {
+            break
+        }
+        j = 0
+        while j < 4,
+                inv i < 4,
+        {
+            if j >= n4 {
+                break
+            }
+            o = this.rec(row: (args.row + i) as base.i32, col: (args.col + j) as base.i32)
+            if o <> 0xFFFF_FFFF_FFFF_FFFF {
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_REF0, v: this.closest_past)
+                this.poke8!(wb: args.wb, off: o ~sat+ MVS_REF1, v: this.closest_future)
+                list = 0
+                while list < 2,
+                        inv i < 4,
+                        inv j < 4,
+                {
+                    this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_MVS + ((list as base.u64) * 8)),
+                            v: this.block_mvs[list][0])
+                    this.poke_i32!(wb: args.wb, off: o ~sat+ (MVS_MVS + ((list as base.u64) * 8) + 4),
+                            v: this.block_mvs[list][1])
+                    list += 1
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}

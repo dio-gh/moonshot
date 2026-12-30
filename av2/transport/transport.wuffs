@@ -1,0 +1,356 @@
+// AV2 1.0, sections 4.11.6, 5.2, 6.2 and Annex B.
+// The transport owns lengths and packet boundaries only. Interpretation
+// of the contained syntax belongs to the decoder.
+
+pub status "#bad AV2 framing"
+pub status "#truncated AV2 framing"
+pub status "#short AV2 packet buffer"
+
+pub struct transport?(
+    header : base.u64,
+    payload : base.u64,
+    end : base.u64,
+    timestamp : base.u64,
+    rate : base.u32,
+    scale : base.u32,
+    width : base.u32,
+    height : base.u32,
+    kind : base.u32,
+    xlayer : base.u32,
+    out_of_band : base.bool,
+    written : base.u64,
+    layers : base.u32,
+    closed : base.u32,
+)
+
+// DKIF version 0. The sample count is advisory, including on pipes.
+// Accept the fixed 32-byte header used by AV02 writers.
+pub func transport.ivf!(src: roslice base.u8) base.status {
+    if args.src.length() < 32 {
+        return "#truncated AV2 framing"
+    }
+    if (args.src[0 .. 4].peek_u32be() <> 0x444B_4946) or
+            (args.src[4 .. 8].peek_u32le() <> 0x0020_0000) or
+            (args.src[8 .. 12].peek_u32be() <> 0x4156_3032) {
+        return "#bad AV2 framing"
+    }
+    this.width = args.src[12 .. 14].peek_u16le() as base.u32
+    this.height = args.src[14 .. 16].peek_u16le() as base.u32
+    this.rate = args.src[16 .. 20].peek_u32le()
+    this.scale = args.src[20 .. 24].peek_u32le()
+    this.end = 32
+    return ok
+}
+
+// Request only the header, even when the frame is very large. The
+// caller supplies the remaining length including this record header.
+// Raw reference streams omit the timestamp and use a four-byte length.
+pub func transport.record!(src: roslice base.u8, remaining: base.u64, ivf: base.bool) base.status {
+    var n : base.u64
+    if args.src.length() < 4 {
+        return "#truncated AV2 framing"
+    }
+    n = args.src[0 .. 4].peek_u32le() as base.u64
+    if n == 0 {
+        return "#bad AV2 framing"
+    }
+    this.timestamp = 0
+    this.payload = 4
+    if args.ivf {
+        if args.src.length() < 12 {
+            return "#truncated AV2 framing"
+        }
+        this.timestamp = args.src[4 .. 12].peek_u64le()
+        this.payload = 12
+    }
+    this.end = this.payload ~sat+ n
+    if this.end > args.remaining {
+        return "#truncated AV2 framing"
+    }
+    return ok
+}
+
+// Return the OBU boundaries within an Annex B span, starting at its
+// size field. Unlike AV1, this size precedes the OBU header itself.
+pub func transport.next!(src: roslice base.u8, at: base.u64) base.status {
+    var i : base.u64
+    var n : base.u64
+    var b : base.u32
+    var shift : base.u32[..= 49]
+    var ext : base.u32
+    i = args.at
+    while true {
+        if i >= args.src.length() {
+            return "#truncated AV2 framing"
+        }
+        b = args.src[i] as base.u32
+        i ~sat+= 1
+        n |= ((b & 127) as base.u64) << shift
+        if b < 128 {
+            break
+        }
+        if shift > 42 {
+            return "#bad AV2 framing"
+        }
+        shift += 7
+    }
+    if (n == 0) or (n > 0xFFFF_FFFF) {
+        return "#bad AV2 framing"
+    }
+    if (i >= args.src.length()) or (n > (args.src.length() ~sat- i)) {
+        return "#truncated AV2 framing"
+    }
+    this.header = i
+    this.end = i ~sat+ n
+    b = args.src[i] as base.u32
+    this.kind = (b >> 2) & 31
+    this.xlayer = 0
+    i ~sat+= 1
+    if b >= 128 {
+        if (i >= args.src.length()) or (n < 2) {
+            return "#bad AV2 framing"
+        }
+        ext = args.src[i] as base.u32
+        this.xlayer = ext & 31
+        i ~sat+= 1
+    } else if (this.kind == 2) or (this.kind == 20) {
+        this.xlayer = 31
+    }
+    if (this.xlayer == 31) and (((b & 3) <> 0) or (ext >= 32)) {
+        return "#bad AV2 framing"
+    }
+    if ((this.kind == 2) or (this.kind == 20)) and (this.xlayer <> 31) {
+        return "#bad AV2 framing"
+    }
+    this.payload = i
+    // AV2-ISOBMFF working draft, 2026-12-21, section 3.2.2.2.
+    // A global prefix metadata OBU belongs with configuration. Suffix
+    // and layer-local metadata stay with the sample.
+    this.out_of_band = (this.kind == 1) or (this.kind == 16) or
+            (this.kind == 17) or (this.kind == 18) or (this.kind == 20)
+    if (this.kind == 8) or (this.kind == 9) {
+        if (i >= this.end) or (i >= args.src.length()) {
+            return "#truncated AV2 framing"
+        }
+        this.out_of_band = (this.xlayer == 31) and (args.src[i] < 128)
+    }
+    return ok
+}
+
+// The draft requires the av02 brand in ftyp even for au02 entries.
+// The minor version field (bytes 4..7) is never a brand.
+pub func transport.has_brand(ftyp: roslice base.u8) base.u32 {
+    var i : base.u64
+    if (args.ftyp.length() < 8) or ((args.ftyp.length() & 3) <> 0) {
+        return 0
+    }
+    if args.ftyp[0 .. 4].peek_u32be() == 0x6176_3032 {
+        return 1
+    }
+    i = 8
+    while (i <= args.ftyp.length()) and ((args.ftyp.length() ~sat- i) >= 4) {
+        if args.ftyp[i ..].length() < 4 {
+            return 0
+        }
+        if args.ftyp[i ..].peek_u32be() == 0x6176_3032 {
+            return 1
+        }
+        i ~sat+= 4
+    }
+    return 0
+}
+
+// Check the direct child box payload of an av02 or au02 entry.
+// Readers ignore the reserved bits. Counts must exactly exhaust av2C.
+pub func transport.configuration!(config: roslice base.u8, in_band: base.bool) base.status {
+    var n : base.u32
+    var at : base.u64
+    var status : base.status
+    if args.config.length() < 2 {
+        return "#truncated AV2 framing"
+    }
+    if args.config[0] >= 16 {
+        return "#bad AV2 framing"
+    }
+    if args.in_band {
+        if args.config.length() <> 2 {
+            return "#bad AV2 framing"
+        }
+        return ok
+    }
+    at = 2
+    n = (args.config[1] as base.u32) + 1
+    while n > 0 {
+        status = this.next!(src: args.config, at: at)
+        if not status.is_ok() {
+            return status
+        }
+        if not this.out_of_band {
+            return "#bad AV2 framing"
+        }
+        at = this.end
+        n -= 1
+    }
+    if at <> args.config.length() {
+        return "#bad AV2 framing"
+    }
+    return ok
+}
+
+// Section 3.3.2 requires bit-exact copies in the same order. Length
+// prefixes are framing, not OBU bytes. Advance one monotone configuration
+// cursor across the whole sample, including when several entries match.
+pri func transport.find_copy!(config: roslice base.u8, src: roslice base.u8, at: base.u64) base.status {
+    var status : base.status
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var n : base.u64
+    i = args.at
+    j = this.header
+    n = this.end ~sat- j
+    while i < args.config.length() {
+        status = this.next!(src: args.config, at: i)
+        if not status.is_ok() {
+            return status
+        }
+        if (this.end ~sat- this.header) == n {
+            k = 0
+            while k < n {
+                if ((j ~sat+ k) >= args.src.length()) or ((this.header ~sat+ k) >= args.config.length()) {
+                    return "#bad AV2 framing"
+                }
+                if args.src[j ~sat+ k] <> args.config[this.header ~sat+ k] {
+                    break
+                }
+                k ~sat+= 1
+            }
+            if k == n {
+                return ok
+            }
+        }
+        i = this.end
+    }
+    return "#bad AV2 framing"
+}
+
+// AV2-ISOBMFF section 3.4.1. Pass a disjoint destination. The caller
+// may size it conservatively as 2 + sample length + config length.
+// Never publish a partial reconstruction on error.
+pub func transport.sample!(dst: slice base.u8, config: roslice base.u8, src: roslice base.u8, in_band: base.bool) base.status {
+    var status : base.status
+    var cursor : base.u64
+    var at : base.u64
+    var end : base.u64
+    var match : base.u64
+    var layer : base.u32
+    this.written = 0
+    this.layers = 0
+    this.closed = 0
+    match = 2
+    status = this.configuration!(config: args.config, in_band: args.in_band)
+    if not status.is_ok() {
+        return status
+    }
+    if args.src.length() == 0 {
+        return "#bad AV2 framing"
+    }
+    if args.dst.length() < 2 {
+        return "#short AV2 packet buffer"
+    }
+    args.dst[0] = 1
+    args.dst[1] = 8
+    cursor = 2
+    if not args.in_band {
+        if (args.config.length() < 2) or (args.config.length() > args.dst.length()) {
+            return "#short AV2 packet buffer"
+        }
+        args.dst[2 ..].copy_from_slice!(s: args.config[2 ..])
+        cursor = args.config.length()
+    }
+    while at < args.src.length() {
+        status = this.next!(src: args.src, at: at)
+        if not status.is_ok() {
+            return status
+        }
+        end = this.end
+        if (at > end) or (at == end) or (end > args.src.length()) or
+                (this.kind == 2) or (this.kind == 24) or (this.kind == 25) {
+            return "#bad AV2 framing"
+        }
+        // Section 3.3.5. Only the first coded frame in each extended
+        // layer decides closed random access. HLS availability still
+        // requires a separate check by the decoder.
+        if ((this.kind >= 4) and (this.kind <= 7)) or
+                ((this.kind >= 10) and (this.kind <= 14)) or
+                (this.kind == 19) or (this.kind == 21) {
+            if this.xlayer >= 31 {
+                return "#bad AV2 framing"
+            }
+            layer = (1 as base.u32) ~mod<< (this.xlayer & 31)
+            if (this.kind == 4) and ((this.layers & layer) == 0) {
+                this.closed |= layer
+            }
+            this.layers |= layer
+        }
+        if args.in_band or (not this.out_of_band) {
+            if (cursor > args.dst.length()) or ((end ~sat- at) > (args.dst.length() ~sat- cursor)) {
+                return "#short AV2 packet buffer"
+            }
+            args.dst[cursor ..].copy_from_slice!(s: args.src[at .. end])
+            cursor ~sat+= end ~sat- at
+        } else {
+            status = this.find_copy!(config: args.config, src: args.src, at: match)
+            if not status.is_ok() {
+                return status
+            }
+            match = this.end
+        }
+        at = end
+    }
+    this.written = cursor
+    return ok
+}
+
+pub func transport.sync_flags_ok(sync: base.bool) base.u32 {
+    if (this.written == 0) or (this.layers == 0) {
+        return 0
+    }
+    if (args.sync and (this.layers == this.closed)) or
+            ((not args.sync) and (this.layers <> this.closed)) {
+        return 1
+    }
+    return 0
+}
+
+pub func transport.get_xlayer() base.u32{
+    return this.xlayer
+}
+
+pub func transport.get_payload() base.u64{
+    return this.payload
+}
+pub func transport.get_end() base.u64{
+    return this.end
+}
+pub func transport.get_kind() base.u32{
+    return this.kind
+}
+pub func transport.get_timestamp() base.u64{
+    return this.timestamp
+}
+pub func transport.get_rate() base.u32{
+    return this.rate
+}
+pub func transport.get_scale() base.u32{
+    return this.scale
+}
+pub func transport.get_width() base.u32{
+    return this.width
+}
+pub func transport.get_height() base.u32{
+    return this.height
+}
+pub func transport.get_written() base.u64{
+    return this.written
+}

@@ -1,0 +1,588 @@
+// §5.20.7.13 assign_mv, §5.20.7.20 read_mv,
+// §5.20.7.21 read_mv_component, §5.20.7.7 read_warp_delta and
+// §5.20.7.8 read_drl_idx, with the §8.3.2 contexts of their elements.
+
+// Clip a 64-bit value into base.i32 (only reachable for values the spec's
+// arithmetic would never produce from conforming 32-bit inputs).
+pri func mv_state.syn_to_i32(v: base.i64) base.i32 {
+    return this.limit_i32(v: args.v)
+}
+
+// v / 2 with the truncation toward zero of §4.6 ("/").
+pri func mv_state.syn_half(v: base.i32) base.i32 {
+    var a : base.i64[0 ..= 0x8000_0000]
+    var w : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var t : base.i64[-0x7FFF_FFFF ..= 0x8000_0000]
+    var h : base.i64[0 ..= 0x4000_0000]
+    w = args.v as base.i64
+    if w >= 0 {
+        a = w
+        h = a / 2
+        return h as base.i32
+    }
+    t = 0 - w
+    if t < 0 {
+        return 0
+    }
+    a = t
+    h = a / 2
+    return (0 - h) as base.i32
+}
+
+// read_drl_idx( start, m ) of §5.20.7.8 (m <= MAX_REF_MV_STACK_SIZE - 1).
+pri func decoder.mv_read_drl_idx!(src: roslice base.u8, start: base.u32, m: base.u32[..= 5]) base.u32[..= 5] {
+    var idx : base.u32
+    var row : base.u32
+    var k : base.u32[..= 2]
+    var b : base.bool
+    idx = args.start
+    while idx < 5 {
+        if idx >= args.m {
+            break
+        }
+        k = idx.min(no_more_than: 2)
+        if this.mv.ref_frame[0] == TIP_FRAME {
+            row = CDF_TIP_DRL_MODE + k
+        } else if this.mv.skip_mode {
+            row = CDF_SKIP_DRL_MODE + k
+        } else {
+            row = CDF_DRL_MODE + (k * 5) + this.mv.new_mv_context
+        }
+        b = this.mv_bool!(src: args.src, row: row)
+        if not b {
+            return idx
+        }
+        idx += 1
+    }
+    return args.m
+}
+
+// read_warp_delta_param( idx, highPrec ) of §5.20.7.7.
+pri func decoder.mv_read_warp_delta_param!(src: roslice base.u8, idx: base.u32, high_prec: base.u32[..= 1]) base.i32[-0x1_0000 ..= 0x1_0000] {
+    var k : base.u32[..= 1]
+    var v : base.u32[..= 14]
+    var s : base.u32[..= 7]
+    var neg : base.bool
+    var mag : base.u32[..= 0x8000]
+
+    k = 0
+    if (args.idx == 3) or (args.idx == 4) {
+        k = 1
+    }
+    s = this.mv_sym!(src: args.src, row: CDF_WARP_DELTA_PARAM_LOW + k, n: CDF_WARP_DELTA_PARAM_LOW_N)
+    v = s
+    if (args.high_prec == 1) and (v == (WARP_DELTA_NUM_SYMBOLS_LOW - 1)) {
+        s = this.mv_sym!(src: args.src, row: CDF_WARP_DELTA_PARAM_HIGH + k, n: CDF_WARP_DELTA_PARAM_HIGH_N)
+        v = 7 + s
+    }
+    if v <> 0 {
+        neg = this.mv_bool!(src: args.src, row: CDF_WARP_DELTA_PARAM_SIGN)
+    }
+    // v << ( WARP_DELTA_STEP_BITS + 1 - highPrec ).
+    mag = v << (11 - args.high_prec)
+    if neg {
+        return (0 - (mag as base.i64)) as base.i32
+    }
+    return mag as base.i32
+}
+
+// read_warp_delta( ) of §5.20.7.7 -> LocalWarpParams[ 0 ].
+pri func decoder.mv_read_warp_delta!(src: roslice base.u8) {
+    var i : base.u32
+    var w : base.u32[..= 3]
+    var use_six : base.bool
+    var prec : base.u32[..= 1]
+    var p : base.u32[..= 7]
+    var d : base.i32[-0x1_0000 ..= 0x1_0000]
+
+    w = this.mv.ref_warp_idx
+    i = 0
+    while i < 6 {
+        this.mv.t_params[i] = this.mv.warp_param_stack[w][i]
+        i += 1
+    }
+    use_six = this.mv.enable_six_param_warp_delta and (w == 1)
+    if (this.mv.y_mode == WARP_NEWMV) and (use_six or (w == 0)) {
+        p = this.mv_sym!(src: args.src, row: CDF_WARP_DELTA_PRECISION + this.mv.mi_size,
+                n: CDF_WARP_DELTA_PRECISION_N)
+        prec = p.min(no_more_than: 1)
+        this.mv.warp_delta_precision = prec
+        this.mv.t_params[0] = 0
+        this.mv.t_params[1] = 0
+        d = this.mv_read_warp_delta_param!(src: args.src, idx: 2, high_prec: prec)
+        this.mv.t_params[2] = this.mv.syn_to_i32(v: (this.mv.t_params[2] as base.i64) + (d as base.i64))
+        d = this.mv_read_warp_delta_param!(src: args.src, idx: 3, high_prec: prec)
+        this.mv.t_params[3] = this.mv.syn_to_i32(v: (this.mv.t_params[3] as base.i64) + (d as base.i64))
+        if use_six {
+            d = this.mv_read_warp_delta_param!(src: args.src, idx: 4, high_prec: prec)
+            this.mv.t_params[4] = this.mv.syn_to_i32(v: (this.mv.t_params[4] as base.i64) + (d as base.i64))
+            d = this.mv_read_warp_delta_param!(src: args.src, idx: 5, high_prec: prec)
+            this.mv.t_params[5] = this.mv.syn_to_i32(v: (this.mv.t_params[5] as base.i64) + (d as base.i64))
+        } else {
+            this.mv.t_params[4] = this.mv.syn_to_i32(v: 0 - (this.mv.t_params[3] as base.i64))
+            this.mv.t_params[5] = this.mv.t_params[2]
+        }
+    }
+    this.mv.reduce_warp_model!()
+    this.mv.get_warp_translation!(ref_list: 0)
+    i = 0
+    while i < 6 {
+        this.mv.local_warp_params[0][i] = this.mv.t_params[i]
+        i += 1
+    }
+    this.mv.local_warp_valid[0] = not this.mv.internal_error
+}
+
+// The cdf row and symbol count of shell_class (§8.3.2): TileJointShell
+// <P>Class<Q>Cdf[ MvCtx ] with P = MvPrecision, Q = shell_set. Returns
+// row 0xFFFF_FFFF for the unreachable P == 2.
+pri func mv_state.syn_shell_class_row(q: base.u32[..= 1], ctx: base.u32[..= 1]) base.u32 {
+    var p : base.u32[..= 6]
+    p = this.mv_precision
+    if args.q == 0 {
+        if p == 0 {
+            return CDF_JOINT_SHELL_0_CLASS_0 + args.ctx
+        } else if p == 1 {
+            return CDF_JOINT_SHELL_1_CLASS_0 + args.ctx
+        } else if p == 3 {
+            return CDF_JOINT_SHELL_3_CLASS_0 + args.ctx
+        } else if p == 4 {
+            return CDF_JOINT_SHELL_4_CLASS_0 + args.ctx
+        } else if p == 5 {
+            return CDF_JOINT_SHELL_5_CLASS_0 + args.ctx
+        } else if p == 6 {
+            return CDF_JOINT_SHELL_6_CLASS_0 + args.ctx
+        }
+        return 0xFFFF_FFFF
+    }
+    if p == 0 {
+        return CDF_JOINT_SHELL_0_CLASS_1 + args.ctx
+    } else if p == 1 {
+        return CDF_JOINT_SHELL_1_CLASS_1 + args.ctx
+    } else if p == 3 {
+        return CDF_JOINT_SHELL_3_CLASS_1 + args.ctx
+    } else if p == 4 {
+        return CDF_JOINT_SHELL_4_CLASS_1 + args.ctx
+    } else if p == 5 {
+        return CDF_JOINT_SHELL_5_CLASS_1 + args.ctx
+    } else if p == 6 {
+        return CDF_JOINT_SHELL_6_CLASS_1 + args.ctx
+    }
+    return 0xFFFF_FFFF
+}
+
+pri func mv_state.syn_shell_class_n(q: base.u32[..= 1]) base.u32[2 ..= 8] {
+    var p : base.u32[..= 6]
+    p = this.mv_precision
+    if args.q == 0 {
+        if p == 0 {
+            return CDF_JOINT_SHELL_0_CLASS_0_N
+        } else if p == 1 {
+            return CDF_JOINT_SHELL_1_CLASS_0_N
+        } else if p == 3 {
+            return CDF_JOINT_SHELL_3_CLASS_0_N
+        } else if p == 4 {
+            return CDF_JOINT_SHELL_4_CLASS_0_N
+        } else if p == 5 {
+            return CDF_JOINT_SHELL_5_CLASS_0_N
+        }
+        return CDF_JOINT_SHELL_6_CLASS_0_N
+    }
+    if p == 0 {
+        return CDF_JOINT_SHELL_0_CLASS_1_N
+    } else if p == 1 {
+        return CDF_JOINT_SHELL_1_CLASS_1_N
+    } else if p == 3 {
+        return CDF_JOINT_SHELL_3_CLASS_1_N
+    } else if p == 4 {
+        return CDF_JOINT_SHELL_4_CLASS_1_N
+    } else if p == 5 {
+        return CDF_JOINT_SHELL_5_CLASS_1_N
+    }
+    return CDF_JOINT_SHELL_6_CLASS_1_N
+}
+
+// read_mv( ) of §5.20.7.20 (with read_mv_component of §5.20.7.21) for list
+// `list`: writes the magnitudes to mv.syn_mag[ list ] (the signs are read by
+// assign_mv).
+pri func decoder.mv_read_mv!(src: roslice base.u8, list: base.u32[..= 1]) base.status {
+    var ctx : base.u32[..= 1]
+    var v : base.u32[..= 7]
+    var mag0 : base.u32[..= 0x80_0000]
+    var mag1 : base.u32[..= 0x80_0000]
+    var shell_set : base.u32[..= 1]
+    var shell_class : base.u32[..= 16]
+    var row : base.u32
+    var off : base.u32[..= 0xFFFF]
+    var i : base.u32
+    var bit : base.u32[..= 1]
+    var base_idx : base.u32[..= 0x1_0000]
+    var shell_index : base.u32[..= 0x2_0000]
+    var col : base.u32[..= 0x2_0000]
+    var max_pair : base.u32[..= 0x1_0000]
+    var max_bits : base.u32[..= 2]
+    var rem : base.u32
+    var shift : base.u32[..= 6]
+    var d0 : base.u32[..= 0x2_0000]
+    var d1 : base.u32[..= 0x2_0000]
+    var p : base.u32[..= 6]
+    var cls_c : base.u32[..= 3]
+    var lb : base.bool
+
+    ctx = 0
+    if this.mv.use_intrabc {
+        ctx = MV_INTRABC_CONTEXT
+    }
+    p = this.mv.mv_precision
+    if this.mv.is_adaptive_mvd {
+        v = this.mv_sym!(src: args.src, row: CDF_MV_JOINT_ADAPTIVE, n: CDF_MV_JOINT_ADAPTIVE_N)
+        if (v == MV_JOINT_HZVNZ) or (v == MV_JOINT_HNZVNZ) {
+            i = this.mv_sym!(src: args.src, row: CDF_AMVD_INDICES + 0, n: CDF_AMVD_INDICES_N)
+            mag0 = AMVD_INDEX_TO_MVD[i.min(no_more_than: 7)] as base.u32
+        }
+        if (v == MV_JOINT_HNZVZ) or (v == MV_JOINT_HNZVNZ) {
+            i = this.mv_sym!(src: args.src, row: CDF_AMVD_INDICES + 1, n: CDF_AMVD_INDICES_N)
+            mag1 = AMVD_INDEX_TO_MVD[i.min(no_more_than: 7)] as base.u32
+        }
+        this.mv.syn_mag[args.list][0] = mag0
+        this.mv.syn_mag[args.list][1] = mag1
+        return ok
+    }
+
+    v = this.mv_sym!(src: args.src, row: CDF_JOINT_SHELL_SET + ctx, n: CDF_JOINT_SHELL_SET_N)
+    shell_set = v.min(no_more_than: 1)
+    row = this.mv.syn_shell_class_row(q: shell_set, ctx: ctx)
+    if row == 0xFFFF_FFFF {
+        return "#bad AV2 bitstream"
+    }
+    v = this.mv_sym!(src: args.src, row: row, n: this.mv.syn_shell_class_n(q: shell_set))
+    shell_class = v
+    if shell_set == 1 {
+        shell_class = v + ((11 + p) >> 1)
+        if (p == MV_PRECISION_EIGHTH_PEL) and (v == 7) {
+            bit = 0
+            lb = this.mv_bool!(src: args.src, row: CDF_JOINT_SHELL_LAST_TWO_CLASSES + ctx)
+            if lb {
+                bit = 1
+            }
+            shell_class = (v + ((11 + p) >> 1)) + bit
+        }
+    }
+
+    off = 0
+    if shell_class < 2 {
+        v = this.mv_sym!(src: args.src, row: CDF_SHELL_OFFSET_LOW_CLASS + (ctx * 2) + shell_class,
+                n: CDF_SHELL_OFFSET_LOW_CLASS_N)
+        off = v
+    } else if shell_class == 2 {
+        i = 0
+        while i < 3 {
+            if i == 0 {
+                v = this.mv_sym!(src: args.src, row: CDF_SHELL_OFFSET_CLASS_2 + ctx, n: CDF_SHELL_OFFSET_CLASS_2_N)
+                off = v
+            } else {
+                bit = this.mv_bit!(src: args.src)
+                off = bit + i
+            }
+            if off == i {
+                break
+            }
+            i += 1
+        }
+    } else {
+        i = 0
+        while i < 16 {
+            if i >= shell_class {
+                break
+            }
+            v = this.mv_sym!(src: args.src, row: CDF_SHELL_OFFSET_OTHER_CLASS + (ctx * 16) + i,
+                    n: CDF_SHELL_OFFSET_OTHER_CLASS_N)
+            off = (off | ((v & 1) << i)) & 0xFFFF
+            i += 1
+        }
+    }
+    base_idx = 0
+    if shell_class > 0 {
+        base_idx = (1 as base.u32) << shell_class
+    }
+    shell_index = base_idx + off
+    if shell_index > 0 {
+        col = 0
+        max_pair = shell_index >> 1
+        if max_pair > 0 {
+            max_bits = max_pair.min(no_more_than: MAX_COL_TRUNCATED_UNARY_VAL)
+            i = 0
+            while i < 2 {
+                if i >= max_bits {
+                    break
+                }
+                v = this.mv_sym!(src: args.src, row: CDF_COL_MV_GREATER + (ctx * 2) + i,
+                        n: CDF_COL_MV_GREATER_N)
+                col = i + (v & 1)
+                if (v & 1) == 0 {
+                    break
+                }
+                i += 1
+            }
+            if (max_pair > MAX_COL_TRUNCATED_UNARY_VAL) and (col == MAX_COL_TRUNCATED_UNARY_VAL) {
+                rem = this.sym.read_ns!(src: args.src, n: max_pair - 1)
+                col = rem.min(no_more_than: 0x1_0000) + MAX_COL_TRUNCATED_UNARY_VAL
+            }
+        }
+        if (col == max_pair) and ((shell_index & 1) == 0) {
+            d1 = max_pair
+        } else {
+            cls_c = shell_class.min(no_more_than: NUM_CTX_COL_MV_INDEX - 1)
+            v = this.mv_sym!(src: args.src, row: CDF_COL_MV_INDEX + (ctx * 4) + cls_c,
+                    n: CDF_COL_MV_INDEX_N)
+            if v == 0 {
+                d1 = col
+            } else {
+                d1 = shell_index ~sat- col
+            }
+        }
+        d0 = shell_index ~sat- d1
+        shift = 6 - p
+        mag0 = d0 << shift
+        mag1 = d1 << shift
+    }
+    this.mv.syn_mag[args.list][0] = mag0
+    this.mv.syn_mag[args.list][1] = mag1
+    return ok
+}
+
+// Signed MV component helper: pred + diff with mv_clamp_to_integer.
+pri func mv_state.syn_add_clamp(a: base.i32, b: base.i32) base.i32[-65535 ..= 65535] {
+    return this.mv_clamp_to_integer(v: (args.a as base.i64) + (args.b as base.i64))
+}
+
+// assign_mv( isCompound ) of §5.20.7.13 -> PredMvs, diff_mvs, BlockMvs.
+pri func decoder.mv_assign_mv!(src: roslice base.u8, is_compound: base.bool) base.status {
+    var status : base.status
+    var nlists : base.u32[..= 2]
+    var base_list : base.u32[..= 1]
+    var first_dist : base.i32[-127 ..= 127]
+    var second_dist : base.i32[-127 ..= 127]
+    var fd : base.u32[..= 127]
+    var sd : base.u32[..= 127]
+    var restrict0 : base.bool
+    var restrict1 : base.bool
+    var i : base.u32
+    var comp : base.u32
+    var comp_mode : base.u32[..= 24]
+    var idx : base.u32[..= 5]
+    var w : base.u32[..= 3]
+    var j : base.u32
+    var prec : base.u32[..= 6]
+    var shift : base.u32[..= 6]
+    var last_sign : base.u32
+    var num_nonzero : base.u32
+    var last_ref : base.u32[..= 1]
+    var last_comp : base.u32[..= 1]
+    var thresh : base.u32[..= 4]
+    var allowed : base.bool
+    var sign : base.u32[..= 1]
+    var mag : base.u32[..= 0x80_0000]
+    var pm0 : base.i32
+    var pm1 : base.i32
+    var pc : base.u32[..= 1]
+
+    nlists = 1
+    if args.is_compound {
+        nlists = 2
+    }
+    this.mv.syn_mvd_read[0] = false
+    this.mv.syn_mvd_read[1] = false
+    this.mv.syn_mag[0][0] = 0
+    this.mv.syn_mag[0][1] = 0
+    this.mv.syn_mag[1][0] = 0
+    this.mv.syn_mag[1][1] = 0
+    if this.mv.y_mode == JOINT_NEWMV {
+        fd = this.mv.syn_abs_dist(a: this.mv.oh(r: this.mv.ref_frame[0]), b: this.mv.order_hint)
+        sd = this.mv.syn_abs_dist(a: this.mv.oh(r: this.mv.ref_frame[1]), b: this.mv.order_hint)
+        restrict0 = (this.mv.oh(r: this.mv.ref_frame[0]) as base.i64) == (0 - 1)
+        restrict1 = (this.mv.oh(r: this.mv.ref_frame[1]) as base.i64) == (0 - 1)
+        first_dist = fd as base.i32
+        second_dist = sd as base.i32
+        if (fd < sd) or ((not restrict0) and restrict1) {
+            base_list = 1
+            first_dist = sd as base.i32
+            second_dist = fd as base.i32
+        }
+        if not this.mv.syn_is_same_side() {
+            second_dist = (0 - (second_dist as base.i64)) as base.i32
+        }
+    }
+
+    i = 0
+    while i < 2 {
+        if i >= nlists {
+            break
+        }
+        if this.mv.use_intrabc {
+            comp_mode = NEWMV
+            if this.mv.intrabc_mode == 1 {
+                comp_mode = NEARMV
+            }
+        } else {
+            comp_mode = this.mv.syn_get_mode(ref_list: i, base_list: base_list)
+        }
+        if this.mv.use_intrabc {
+            idx = this.mv.ref_mv_idx.min(no_more_than: 5)
+            this.mv.pred_mvs[0][0] = this.mv.ref_stack_mv[idx][0][0]
+            this.mv.pred_mvs[0][1] = this.mv.ref_stack_mv[idx][0][1]
+        } else if comp_mode == GLOBALMV {
+            this.mv.pred_mvs[i & 1][0] = this.mv.global_mvs[i & 1][0]
+            this.mv.pred_mvs[i & 1][1] = this.mv.global_mvs[i & 1][1]
+        } else if comp_mode == WARPMV {
+            w = this.mv.ref_warp_idx
+            j = 0
+            while j < 6 {
+                this.mv.t_params[j] = this.mv.warp_param_stack[w][j]
+                j += 1
+            }
+            prec = MV_PRECISION_EIGHTH_PEL
+            if this.mv.warpmv_with_mvd {
+                prec = this.mv.frame_mv_precision
+            }
+            this.mv.get_warp_motion_vector!(precision: prec)
+            this.mv.pred_mvs[0][0] = this.mv.t_mv[0]
+            this.mv.pred_mvs[0][1] = this.mv.t_mv[1]
+        } else if this.mv.syn_has_second_drl(m: this.mv.y_mode) {
+            if i == 0 {
+                idx = this.mv.ref_mv_idx0.min(no_more_than: 5)
+                this.mv.pred_mvs[0][0] = this.mv.ref_stack0_mvs[idx][0]
+                this.mv.pred_mvs[0][1] = this.mv.ref_stack0_mvs[idx][1]
+            } else {
+                idx = this.mv.ref_mv_idx1.min(no_more_than: 5)
+                this.mv.pred_mvs[1][0] = this.mv.ref_stack1_mvs[idx][0]
+                this.mv.pred_mvs[1][1] = this.mv.ref_stack1_mvs[idx][1]
+            }
+        } else {
+            idx = this.mv.ref_mv_idx.min(no_more_than: 5)
+            this.mv.pred_mvs[i & 1][0] = this.mv.ref_stack_mv[idx][i & 1][0]
+            this.mv.pred_mvs[i & 1][1] = this.mv.ref_stack_mv[idx][i & 1][1]
+        }
+        if (comp_mode == NEWMV) or this.mv.warpmv_with_mvd or (comp_mode == WARP_NEWMV) {
+            if (not this.mv.warpmv_with_mvd) and (this.mv.mv_precision < MV_PRECISION_HALF_PEL) and
+                    (not this.mv.is_adaptive_mvd) {
+                this.mv.t_mv[0] = this.mv.pred_mvs[i & 1][0]
+                this.mv.t_mv[1] = this.mv.pred_mvs[i & 1][1]
+                this.mv.lower_mv_precision!(precision: this.mv.mv_precision)
+                this.mv.pred_mvs[i & 1][0] = this.mv.t_mv[0]
+                this.mv.pred_mvs[i & 1][1] = this.mv.t_mv[1]
+            }
+            status = this.mv_read_mv!(src: args.src, list: i & 1)
+            if not status.is_ok() {
+                return status
+            }
+            this.mv.syn_mvd_read[i & 1] = true
+        }
+        i ~mod+= 1
+    }
+
+    // mv_sign, including the derived sign of §5.20.7.13.
+    shift = 6 - this.mv.mv_precision
+    i = 0
+    while i < 2 {
+        if i >= nlists {
+            break
+        }
+        if this.mv.syn_mvd_read[i & 1] {
+            comp = 0
+            while comp < 2 {
+                mag = this.mv.syn_mag[i & 1][comp & 1]
+                if mag <> 0 {
+                    last_ref = i & 1
+                    last_comp = comp & 1
+                    last_sign ~mod+= mag >> shift
+                    num_nonzero ~sat+= 1
+                }
+                comp ~mod+= 1
+            }
+        }
+        i ~mod+= 1
+    }
+    thresh = 1
+    if this.mv.y_mode == NEW_NEWMV {
+        thresh = 4
+    }
+    allowed = this.mv.syn_is_mvd_sign_derive_allowed(is_compound: args.is_compound) and (num_nonzero >= thresh)
+    i = 0
+    while i < 2 {
+        this.mv.diff_mvs[i & 1][0] = 0
+        this.mv.diff_mvs[i & 1][1] = 0
+        if i < nlists {
+            if this.mv.syn_mvd_read[i & 1] {
+                comp = 0
+                while comp < 2 {
+                    mag = this.mv.syn_mag[i & 1][comp & 1]
+                    if mag <> 0 {
+                        if allowed and (i == last_ref) and (comp == last_comp) {
+                            sign = last_sign & 1
+                        } else {
+                            sign = this.mv_bit!(src: args.src)
+                        }
+                        if sign == 1 {
+                            this.mv.diff_mvs[i & 1][comp & 1] = (0 - (mag as base.i64)) as base.i32
+                        } else {
+                            this.mv.diff_mvs[i & 1][comp & 1] = mag as base.i32
+                        }
+                    }
+                    comp ~mod+= 1
+                }
+            }
+        }
+        i ~mod+= 1
+    }
+
+    if this.mv.y_mode == JOINT_NEWMV {
+        this.mv.get_mv_projection!(mv0: this.mv.diff_mvs[base_list][0], mv1: this.mv.diff_mvs[base_list][1],
+                numerator: second_dist, denominator: first_dist)
+        pm0 = this.mv.t_mv[0]
+        pm1 = this.mv.t_mv[1]
+        if this.mv.use_amvd {
+            if this.mv.jmvd_scale_mode == 1 {
+                pm0 = this.mv.syn_to_i32(v: (pm0 as base.i64) * 2)
+                pm1 = this.mv.syn_to_i32(v: (pm1 as base.i64) * 2)
+            } else if this.mv.jmvd_scale_mode == 2 {
+                pm0 = this.mv.syn_half(v: pm0)
+                pm1 = this.mv.syn_half(v: pm1)
+            }
+        } else if this.mv.jmvd_scale_mode > 0 {
+            pc = (this.mv.jmvd_scale_mode ~sat- 1) & 1
+            if this.mv.jmvd_scale_mode <= 2 {
+                if pc == 0 {
+                    pm0 = this.mv.syn_to_i32(v: (pm0 as base.i64) * 2)
+                } else {
+                    pm1 = this.mv.syn_to_i32(v: (pm1 as base.i64) * 2)
+                }
+            } else {
+                if pc == 0 {
+                    pm0 = this.mv.syn_half(v: pm0)
+                } else {
+                    pm1 = this.mv.syn_half(v: pm1)
+                }
+            }
+        }
+        this.mv.block_mvs[base_list][0] = this.mv.syn_add_clamp(
+                a: this.mv.pred_mvs[base_list][0], b: this.mv.diff_mvs[base_list][0])
+        this.mv.block_mvs[base_list][1] = this.mv.syn_add_clamp(
+                a: this.mv.pred_mvs[base_list][1], b: this.mv.diff_mvs[base_list][1])
+        this.mv.block_mvs[1 - base_list][0] = this.mv.syn_add_clamp(
+                a: this.mv.pred_mvs[1 - base_list][0], b: pm0)
+        this.mv.block_mvs[1 - base_list][1] = this.mv.syn_add_clamp(
+                a: this.mv.pred_mvs[1 - base_list][1], b: pm1)
+    } else {
+        i = 0
+        while i < 2 {
+            if i >= nlists {
+                break
+            }
+            this.mv.block_mvs[i & 1][0] = this.mv.syn_add_clamp(a: this.mv.pred_mvs[i & 1][0], b: this.mv.diff_mvs[i & 1][0])
+            this.mv.block_mvs[i & 1][1] = this.mv.syn_add_clamp(a: this.mv.pred_mvs[i & 1][1], b: this.mv.diff_mvs[i & 1][1])
+            i ~mod+= 1
+        }
+    }
+    return ok
+}

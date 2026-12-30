@@ -158,6 +158,33 @@ void matroska_cluster_walk_step(struct matroska_cluster_walk* w, uint64_t throug
   cluster_step(w, through, NULL, NULL);
 }
 
+bool matroska_cluster_walk_offer(struct matroska_cluster_walk* w, FILE* source,
+                                  uint64_t offset, const uint8_t* bytes, size_t size) {
+  if (!w || w->done || !w->segment || w->need_time || !bytes || !source ||
+      size < CLUSTER_READ_SIZE || w->budget < CLUSTER_READ_SIZE) return false;
+  struct scan* scanner = &w->scanner;
+  struct ebml_stream* stream = &scanner->stream;
+  wuffs_base__io_buffer* src = &stream->src;
+  // Equivalent to one ordinary 128-byte refill. Never move the logical
+  // position, grant trust to a Cue or waive the independent Wuffs parse.
+  // The directory can retain ownership across a foreground handoff.
+  if (source == stream->file || stream->io_error || src->meta.closed ||
+      src->meta.wi != src->meta.ri || offset != wuffs_base__io_buffer__reader_position(src) ||
+      offset > scanner->file_size || scanner->file_size - offset < CLUSTER_READ_SIZE) return false;
+  if (!seek_input(scanner, offset + CLUSTER_READ_SIZE)) {
+    // Never let an uncertain physical file position feed an index.
+    free(w->map);
+    w->map = NULL;
+    w->done = true;
+    return false;
+  }
+  memcpy(src->data.ptr, bytes, CLUSTER_READ_SIZE);
+  src->meta = wuffs_base__make_io_buffer_meta(CLUSTER_READ_SIZE, 0, offset, false);
+  w->budget -= CLUSTER_READ_SIZE;
+  MS_TRACE(MKV_DIRECTORY_LOAN, offset, CLUSTER_READ_SIZE, w->budget, 0);
+  return true;
+}
+
 bool matroska_cluster_walk_ahead(struct matroska_cluster_walk* w,
     bool (*keep_going)(void*), void* context) {
   cluster_step(w, UINT64_MAX, keep_going, context);

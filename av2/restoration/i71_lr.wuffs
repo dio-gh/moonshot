@@ -1,0 +1,419 @@
+// AV2 1.0 §7.20. One worker owns a filter and its small neighbourhood.
+// Source and destination planes are distinct u16 LE images covering
+// the MI grid. Coordinates passed to position are luma 4x4 grid locations.
+// Plane 0 is Y. A caller supplies the clipped tile bounds from the grids,
+// and consults stripe_row for BRU and GDF flags before reconstructing.
+pub struct lr_filter?(
+        ready : base.bool,
+        depth : base.u32,
+        max_sample : base.u32,
+        qstep : base.u32,
+        pc_index : base.u32,
+        plane : base.u32,
+        sub_x : base.u32,
+        sub_y : base.u32,
+        cfl : base.u32,
+        mi_cols : base.u32,
+        mi_rows : base.u32,
+        luma_stride : base.u32,
+        plane_len : base.u64,
+        luma_len : base.u64,
+        mi_row_start : base.u32,
+        mi_col_end : base.u32,
+        mi_row_end : base.u32,
+        stripe_row_mi : base.u32,
+        unit_row : base.u32,
+        unit_col : base.u32,
+        sx : base.u32,
+        sy : base.u32,
+        ex : base.u32,
+        ey : base.u32,
+        stripe_lo : base.u32,
+        stripe_hi : base.u32,
+        x : base.u32,
+        y : base.u32,
+        w : base.u32,
+        h : base.u32,
+        pc_class : base.u32,
+        gdf_qp : base.u32,
+        gdf_ref : base.u32,
+        gdf_scale : base.u32,
+) + (
+        patch : array[256] base.u32,
+        cross : array[256] base.u32,
+        weights : array[18] base.u32,
+        gradient : array[16] base.u32,
+        // P10: per-configure GDF lookups, see gdf_tables!.
+        gdf_ta : array[88] base.u32,
+        gdf_tw0 : array[88] base.u32,
+        gdf_tw1 : array[88] base.u32,
+        gdf_tw2 : array[88] base.u32,
+        gdf_tbad : array[4] base.u32,
+        // Per-lane packed tap data and scratch for the active wide run.
+        gdf_pa : array[18] base.u64,
+        gdf_pw : array[9] array[3] array[2] base.u64,
+        gdf_patch : array[1280] base.u16,
+        gdf_cl : array[64] base.u32,
+        gdf_ps : array[3] array[512] base.u8,
+        // P13a: horizontal reuse of patch (slot 0) and cross (slot 1), see
+        // reuse_check. reuse_on[ 0 ] <> 0 is the caller's promise of fixed
+        // sources (arrays only here, like the other private fields).
+        reuse_on : array[1] base.u32,
+        rk_ok : array[2] base.u32,
+        rk_r : array[2] base.u32,
+        rk_x : array[2] base.u32,
+        rk_y : array[2] base.u32,
+        rk_w : array[2] base.u32,
+        rk_h : array[2] base.u32,
+        rk_sx : array[2] base.u32,
+        rk_ex : array[2] base.u32,
+        rk_sy : array[2] base.u32,
+        rk_ey : array[2] base.u32,
+        rk_lo : array[2] base.u32,
+        rk_hi : array[2] base.u32,
+)
+
+// §7.14 Ac_Qlookup. The filter only uses get_q(base_q_idx, 0).
+pri const LR_AC_Q : roarray[25] base.u32 = [
+        64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52, 54, 55,
+        57, 59, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78,
+]
+
+pri func lr_filter.clip1(v: base.u32) base.u32 {
+    if args.v >= 0x80000000 {
+        return 0
+    }
+    return args.v.min(no_more_than: this.max_sample)
+}
+
+pri func lr_filter.abs(v: base.u32) base.u32 {
+    if args.v >= 0x80000000 {
+        return 0 ~mod- args.v
+    }
+    return args.v
+}
+
+pri func lr_filter.signed_round(v: base.u32, bits: base.u32[1 ..= 15]) base.u32 {
+    var t : base.u32
+    t = (this.abs(v: args.v) ~mod+ ((1 as base.u32) << (args.bits - 1))) >> args.bits
+    if args.v >= 0x80000000 {
+        return 0 ~mod- t
+    }
+    return t
+}
+
+pub func lr_filter.get_unit_row() base.u32 {
+    return this.unit_row
+}
+
+pub func lr_filter.get_unit_col() base.u32 {
+    return this.unit_col
+}
+
+pub func lr_filter.stripe_row() base.u32 {
+    return this.stripe_row_mi
+}
+
+pub func lr_filter.filter_class() base.u32 {
+    return this.pc_class
+}
+
+// §7.20.1. max_dist is the largest absolute available FrameDistance
+// among the first two references (zero for none). The GDF syntax
+// indices are zero when disabled. Only apply them for plane 0.
+pub func lr_filter.configure!(mi_cols: base.u32, mi_rows: base.u32,
+        depth: base.u32, base_q_idx: base.u32, plane: base.u32,
+        sub_x: base.u32, sub_y: base.u32, cfl_ds_filter_index: base.u32,
+        frame_is_intra: base.bool, max_dist: base.u32, gdf_pic_qc_idx: base.u32,
+        gdf_pic_scale_idx: base.u32) base.status {
+    var t : base.u32
+    var i : base.u32
+    var q : base.u32
+    this.ready = false
+    this.mi_cols = 0
+    this.reuse_clear!()
+    if ((args.depth <> 8) and (args.depth <> 10)) or
+            (args.base_q_idx > 303) or ((args.base_q_idx > 255) and (args.depth == 8)) or
+            (args.mi_cols == 0) or (args.mi_rows == 0) or
+            (args.mi_cols > 16384) or (args.mi_rows > 16384) or
+            (args.plane > 2) or (args.sub_x > 1) or (args.sub_y > 1) or
+            (args.cfl_ds_filter_index > 3) or (args.gdf_pic_qc_idx > 3) or
+            (args.gdf_pic_scale_idx > 3) {
+        return "#bad AV2 bitstream"
+    }
+    this.depth = args.depth
+    this.max_sample = ((1 as base.u32) << (args.depth & 15)) ~mod- 1
+    this.plane = args.plane
+    this.mi_cols = args.mi_cols
+    this.mi_rows = args.mi_rows
+    this.sub_x = 0
+    this.sub_y = 0
+    if args.plane <> 0 {
+        this.sub_x = args.sub_x
+        this.sub_y = args.sub_y
+    }
+    this.luma_stride = args.mi_cols * 4
+    this.luma_len = ((args.mi_cols as base.u64) * (args.mi_rows as base.u64)) * 32
+    this.plane_len = this.luma_len >> ((this.sub_x & 1) + (this.sub_y & 1))
+    this.cfl = args.cfl_ds_filter_index
+    if this.cfl == 3 {
+        this.cfl = 0
+    }
+    q = 64
+    if args.base_q_idx <> 0 {
+        i = args.base_q_idx - 1
+        q = LR_AC_Q[(i % 24) + 1] ~mod<< ((i / 24) & 15)
+    }
+    if this.depth == 10 {
+        q = (q ~mod+ 2) >> 2
+    }
+    this.qstep = q
+    this.pc_index = 0
+    if args.base_q_idx >= 220 {
+        this.pc_index = 3
+    } else if args.base_q_idx >= 190 {
+        this.pc_index = 2
+    } else if args.base_q_idx >= 130 {
+        this.pc_index = 1
+    }
+    t = 85 + 37
+    this.gdf_ref = 0
+    if not args.frame_is_intra {
+        t = 110 + 37
+        this.gdf_ref = 5
+        if args.max_dist == 1 {
+            this.gdf_ref = 1
+        } else if args.max_dist == 2 {
+            this.gdf_ref = 2
+        } else if (args.max_dist > 2) and (args.max_dist < 6) {
+            this.gdf_ref = 3
+        } else if (args.max_dist >= 6) and (args.max_dist < 11) {
+            this.gdf_ref = 4
+        }
+    }
+    if this.depth == 10 {
+        t ~mod+= 48
+    }
+    t = (args.base_q_idx ~sat- t) / 25
+    this.gdf_qp = t.min(no_more_than: 2) ~mod+ args.gdf_pic_qc_idx
+    this.gdf_scale = 1 + args.gdf_pic_scale_idx
+    this.gdf_tables!()
+    this.gdf_pair_setup!()
+    return ok
+}
+
+// P10. The GDF alpha and weight entries read by gdf( ) depend only on
+// qset = gdf_ref * 6 + gdf_qp (fixed from configure to configure), the
+// class cls (0 ..= 3) and the term k. They are looked up here once per
+// configure instead of once per 4x4 block. gdf_tbad[ cls ] = 1 when one of
+// gdf( )'s two index range tests fails for some k of that class, exactly
+// the per-group gbad condition (gdf( ) then returns 0xFFFF_FFFF). Entries
+// after a failing k are never read.
+pri func lr_filter.gdf_tables!() {
+    var qset : base.u32
+    var c : base.u32
+    var cls : base.u32[..= 3]
+    var k : base.u32
+    var kq : base.u32[..= 21]
+    var t : base.u32[..= 87]
+    var slot : base.u32
+    var idx : base.u32
+
+    qset = (this.gdf_ref ~mod* 6) ~mod+ this.gdf_qp
+    c = 0
+    while c < 4 {
+        cls = c & 3
+        c += 1
+        this.gdf_tbad[cls] = 0
+        k = 0
+        while k < 22 {
+            kq = k
+            k += 1
+            t = (cls * 22) + kq
+            slot = (kq << 2) ~mod+ cls
+            idx = (qset ~mod* 88) ~mod+ slot
+            if idx >= 3168 {
+                this.gdf_tbad[cls] = 1
+                break
+            }
+            this.gdf_ta[t] = LR_GDF_ALPHA[idx] as base.u32
+            idx = (qset ~mod* 264) ~mod+ slot
+            if idx >= 9328 {
+                this.gdf_tbad[cls] = 1
+                break
+            }
+            this.gdf_tw0[t] = (LR_GDF_WEIGHT_PLUS_32768[idx] as base.u32) ~mod- 32768
+            this.gdf_tw1[t] = (LR_GDF_WEIGHT_PLUS_32768[idx + 88] as base.u32) ~mod- 32768
+            this.gdf_tw2[t] = (LR_GDF_WEIGHT_PLUS_32768[idx + 176] as base.u32) ~mod- 32768
+        }
+    }
+}
+
+// The default is tight packing. For frame_store, pass the padded luma
+// stride in samples between configure and the first position. All cells
+// have the same stride. Chroma inherits it divided by 2^SubsamplingX.
+// Last-row padding is never accessed, so slices may end at its last pixel.
+pub func lr_filter.set_luma_stride!(stride: base.u32) base.status {
+    var w : base.u64
+    var h : base.u64
+    var s : base.u64
+    this.reuse_clear!()
+    if this.ready or (this.mi_cols == 0) or (this.mi_rows == 0) or
+            (args.stride < (this.mi_cols ~mod* 4)) or (args.stride > 65536) or
+            ((args.stride & this.sub_x) <> 0) {
+        return "#bad AV2 bitstream"
+    }
+    this.luma_stride = args.stride
+    w = (this.mi_cols as base.u64) * 4
+    h = (this.mi_rows as base.u64) * 4
+    s = args.stride as base.u64
+    this.luma_len = (((h ~sat- 1) ~mod* s) ~mod+ w) ~mod* 2
+    w >>= this.sub_x & 1
+    h >>= this.sub_y & 1
+    s >>= this.sub_x & 1
+    this.plane_len = (((h ~sat- 1) ~mod* s) ~mod+ w) ~mod* 2
+    return ok
+}
+
+// P13a. Horizontal reuse of the gathered patch (slot 0, gather_patch!) and
+// cross patch (slot 1, gather!( cross: true )).
+//
+// What a gather writes: rows [ 6 - r, h + 6 + r ) and columns
+// [ 6 - r, min( w + 6 + r, 16 ) ) of its array (r = radius), entry (i, j)
+// holding S( (x + j) ~sat- 6, (y + i) ~sat- 6 ), where S is sample( ) or
+// luma( ). S is a pure function of its two coordinates, of the source
+// slices and their contents, and of the fields sx, ex, sy, ey, stripe_lo,
+// stripe_hi (set by position!) and sub_x, sub_y, cfl, mi_rows, luma_stride,
+// max_sample (set only by configure! and set_luma_stride!).
+//
+// Claim: if the record of slot s (written by reuse_record! at the end of
+// the last gather into that array, cleared whenever that array is written
+// any other way) has the current radius, y, h, w, sx, ex, sy, ey,
+// stripe_lo and stripe_hi, and x = rk_x + w (rk_x < 2^20, so no u32 wrap
+// below), and the sources are unchanged, then for every row i of the
+// region and column j with j + w < jend the wanted entry (i, j) equals the
+// stored entry (i, j + w): both are S( (x + j) ~sat- 6, row ) with the same
+// integer x + j = rk_x + (j + w) and the same row and fields. The stored
+// entry is in the old region because j + w < jend and the region shape
+// (r, w, h) is the same. So copying (i, j + w) to (i, j) for ascending j
+// (a read always precedes the overwrite of that entry, at j + w > j) and
+// gathering only columns [ jend - w, jend ) leaves all 256 entries exactly
+// as a full gather would (entries outside the region are untouched in both
+// cases), so the array state after each call is identical by induction.
+//
+// Sources: reuse_on is set only by allow_reuse!, whose caller promises
+// that until the next configure! / set_luma_stride! (both clear it and both
+// records) every apply! passes the same curr, cdef, luma_curr and luma_cdef
+// slices and that nothing writes their contents meanwhile. z37 is the only
+// caller (see post_lr_plane!). configure! always runs reuse_clear! first,
+// so no record is read before it is written in the pass.
+pri func lr_filter.reuse_clear!() {
+    this.reuse_on[0] = 0
+    this.rk_ok[0] = 0
+    this.rk_ok[1] = 0
+}
+
+pri func lr_filter.allow_reuse!() {
+    this.reuse_on[0] = 1
+}
+
+pri func lr_filter.reuse_check(slot: base.u32[..= 1], radius: base.u32) base.bool {
+    return (this.reuse_on[0] <> 0) and (this.rk_ok[args.slot] <> 0) and
+            (this.rk_r[args.slot] == args.radius) and
+            (this.rk_y[args.slot] == this.y) and (this.rk_h[args.slot] == this.h) and
+            (this.rk_w[args.slot] == this.w) and
+            (this.rk_sx[args.slot] == this.sx) and (this.rk_ex[args.slot] == this.ex) and
+            (this.rk_sy[args.slot] == this.sy) and (this.rk_ey[args.slot] == this.ey) and
+            (this.rk_lo[args.slot] == this.stripe_lo) and (this.rk_hi[args.slot] == this.stripe_hi) and
+            (this.rk_x[args.slot] < 0x10_0000) and
+            (this.x == (this.rk_x[args.slot] ~mod+ this.w))
+}
+
+pri func lr_filter.reuse_record!(slot: base.u32[..= 1], radius: base.u32) {
+    this.rk_ok[args.slot] = 1
+    this.rk_r[args.slot] = args.radius
+    this.rk_x[args.slot] = this.x
+    this.rk_y[args.slot] = this.y
+    this.rk_w[args.slot] = this.w
+    this.rk_h[args.slot] = this.h
+    this.rk_sx[args.slot] = this.sx
+    this.rk_ex[args.slot] = this.ex
+    this.rk_sy[args.slot] = this.sy
+    this.rk_ey[args.slot] = this.ey
+    this.rk_lo[args.slot] = this.stripe_lo
+    this.rk_hi[args.slot] = this.stripe_hi
+}
+
+// §7.20.1 and §5.20.10 count_units_in_frame. Call after configure
+// for every MI, including when GDF is the only active tool (unit_size 512).
+pub func lr_filter.position!(row: base.u32, col: base.u32,
+        mi_row_start: base.u32, mi_row_end: base.u32,
+        mi_col_start: base.u32, mi_col_end: base.u32,
+        unit_size: base.u32, disable_across_tiles: base.bool) base.status {
+    var u : base.u32
+    var n : base.u32
+    var top : base.u32
+    var left : base.u32
+    var s : base.u32
+    var k : base.u32[..= 9]
+    this.ready = false
+    if (args.row < args.mi_row_start) or (args.row >= args.mi_row_end) or
+            (args.col < args.mi_col_start) or (args.col >= args.mi_col_end) or
+            (args.mi_row_end > this.mi_rows) or (args.mi_col_end > this.mi_cols) or
+            (args.unit_size < 32) or (args.unit_size > 512) or
+            ((args.unit_size & (args.unit_size ~sat- 1)) <> 0) {
+        return "#bad AV2 bitstream"
+    }
+    this.mi_row_start = args.mi_row_start
+    this.mi_row_end = args.mi_row_end
+    this.mi_col_end = args.mi_col_end
+    this.w = (4 as base.u32) >> (this.sub_x & 1)
+    this.h = (4 as base.u32) >> (this.sub_y & 1)
+    this.x = args.col ~mod* this.w
+    this.y = args.row ~mod* this.h
+    top = args.mi_row_start ~mod* 4
+    left = args.mi_col_start ~mod* 4
+    s = (args.row ~mod+ 2) & 0xFFFFFFF0
+    this.stripe_row_mi = s.min(no_more_than: args.mi_row_end ~sat- 1)
+    this.sx = 0
+    this.sy = 0
+    this.ex = (this.mi_cols ~mod* 4) ~mod- 1
+    this.ey = (this.mi_rows ~mod* 4) ~mod- 1
+    if args.disable_across_tiles {
+        this.sx = left
+        this.sy = top
+        this.ex = (args.mi_col_end ~mod* 4) ~mod- 1
+        this.ey = (args.mi_row_end ~mod* 4) ~mod- 1
+    }
+    u = args.unit_size.max(no_less_than: 1)
+    // The check above leaves unit_size in {32, 64, 128, 256, 512}, so
+    // every x / u below equals x >> k with k = log2(unit_size).
+    k = 9
+    if args.unit_size == 32 {
+        k = 5
+    } else if args.unit_size == 64 {
+        k = 6
+    } else if args.unit_size == 128 {
+        k = 7
+    } else if args.unit_size == 256 {
+        k = 8
+    }
+    s = (args.row ~sat- args.mi_row_start) ~mod* 4
+    s ~mod+= 8
+    n = (top ~mod+ (s & 0xFFFFFFC0))
+    this.stripe_lo = (n ~sat- 8)
+    this.stripe_lo = this.stripe_lo.max(no_less_than: this.sy)
+    this.stripe_hi = n ~mod+ 55
+    this.stripe_hi = this.stripe_hi.min(no_more_than: this.ey)
+    n = (args.mi_row_end ~sat- args.mi_row_start) ~mod* this.h
+    n = ((n ~mod+ (u >> 1)) >> k) ~sat- 1
+    s = (s >> (this.sub_y & 1)) >> k
+    this.unit_row = ((top >> (this.sub_y & 1)) >> k) ~mod+ s.min(no_more_than: n)
+    n = (args.mi_col_end ~sat- args.mi_col_start) ~mod* this.w
+    n = ((n ~mod+ (u >> 1)) >> k) ~sat- 1
+    s = ((args.col ~sat- args.mi_col_start) ~mod* this.w) >> k
+    this.unit_col = ((left >> (this.sub_x & 1)) >> k) ~mod+ s.min(no_more_than: n)
+    this.pc_class = 0
+    this.ready = true
+    return ok
+}

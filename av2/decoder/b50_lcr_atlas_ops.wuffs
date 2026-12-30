@@ -1,0 +1,1205 @@
+// Owner: HL. Layer configuration record OBU (§5.8, §6.8), atlas segment
+// info OBU (§5.9, §6.9) and operating point set OBU (§5.10, §5.11, §6.10).
+//
+// Parse syntax and retain the fields needed for header interpretation.
+// Storage mirrors the spec arrays
+// (field names are the syntax element names) with these documented
+// reductions, all of which concern informative / optional data (§6.10.1:
+// "OPS processing is entirely optional"; Annex D/G composition is
+// informative):
+//  - atlas: the per-segment arrays are kept for the most recent atlas OBU
+//    only (atlas.last_xaid); per-atlas summaries are kept per xAId.
+//  - OPS: M/T maps and parameters are held in layer_selection.
+//    Color follows output pictures. Decoder-model data are parsed.
+
+// §6.8.9 Table 6.8 lcr_layer_type value AUX_LAYER.
+pri const AUX_LAYER : base.u32 = 1
+// §6.8.9 Table 6.10 lcr_view_type value VIEW_EXPLICIT.
+pri const VIEW_EXPLICIT : base.u32 = 4
+// §6.9.1 Table 6.11 ats_atlas_segment_mode_idc values.
+pri const ENHANCED_ATLAS : base.u32 = 0
+pri const BASIC_ATLAS : base.u32 = 1
+pri const SINGLE_ATLAS : base.u32 = 2
+pri const MULTISTREAM_ATLAS : base.u32 = 3
+pri const MULTISTREAM_ALPHA_ATLAS : base.u32 = 4
+
+// §5.8 state at decoder.obu.lcr. Global records are indexed by
+// lcr_global_config_record_id (1 ..= 7); arrays the spec indexes by an
+// extended layer id are indexed the same way ([ isGlobal ][ xId ] etc.).
+pri struct lcr_store(
+    // 1 once a global LCR with this lcr_global_config_record_id was parsed.
+    lcr_global_valid : array[8] base.u8,
+    // The per-XLayer detail buffers are reused across records. A stale
+    // row must never be treated as belonging to a later activation.
+    lcr_global_row_owner : array[32] base.u8,
+    lcr_ptl_owner : array[32] base.u8,  // 0 for local, 1..7 for global.
+    lcr_xlayer_map : array[8] base.u32,
+    // LcrMaxNumXLayerCount and LcrXLayerID[ ] per global record.
+    lcr_max_num_xlayer_count : array[8] base.u8,
+    lcr_xlayer_id : array[8] array[32] base.u8,
+    lcr_aggregate_info_present_flag : array[8] base.u8,
+    lcr_seq_profile_tier_level_info_present_flag : array[8] base.u8,
+    lcr_global_payload_present_flag : array[8] base.u8,
+    lcr_dependent_xlayers_flag : array[8] base.u8,
+    lcr_global_atlas_id_present_flag : array[8] base.u8,
+    lcr_global_purpose_id : array[8] base.u8,
+    lcr_doh_constraint_flag : array[8] base.u8,
+    lcr_enforce_tile_alignment_flag : array[8] base.u8,
+    // Inferred 0 when lcr_global_atlas_id_present_flag is 0 (§6.8.2).
+    lcr_global_atlas_id : array[8] base.u8,
+    // §5.8.3 lcr_aggregate_info( ).
+    lcr_config_idc : array[8] base.u8,
+    lcr_aggregate_level_idx : array[8] base.u8,
+    lcr_max_tier_flag : array[8] base.u8,
+    lcr_max_interop : array[8] base.u8,
+    // §5.8.4 lcr_seq_profile_tier_level_info( i ), by extended layer id i.
+    lcr_seq_profile_idc : array[32] base.u8,
+    lcr_max_level_idx : array[32] base.u8,
+    lcr_tier_flag : array[32] base.u8,
+    lcr_max_mlayer_count : array[32] base.u8,
+    // §5.8.5 lcr_num_dependent_xlayer_map[ n ] (0 when absent).
+    lcr_num_dependent_xlayer_map : array[32] base.u32,
+    // §5.8.2 local LCR of extended layer xlayerId.
+    lcr_local_valid : array[32] base.u8,
+    lcr_global_id : array[32] base.u8,
+    lcr_local_id : array[32] base.u8,
+    lcr_profile_tier_level_info_present_flag : array[32] base.u8,
+    lcr_local_atlas_id_present_flag : array[32] base.u8,
+    lcr_local_atlas_id : array[32] base.u8,
+    // §5.8.6 lcr_xlayer_info( isGlobal, xId ).
+    lcr_rep_info_present_flag : array[2] array[32] base.u8,
+    lcr_xlayer_purpose_present_flag : array[2] array[32] base.u8,
+    lcr_xlayer_color_info_present_flag : array[2] array[32] base.u8,
+    lcr_embedded_layer_info_present_flag : array[2] array[32] base.u8,
+    lcr_xlayer_purpose_id : array[2] array[32] base.u8,
+    lcr_xlayer_atlas_segment_id : array[32] base.u8,
+    lcr_xlayer_priority_order : array[32] base.u8,
+    lcr_xlayer_rendering_method : array[32] base.u8,
+    // §5.8.7 lcr_rep_info( isGlobal, xId ). uvlc values.
+    lcr_max_pic_width : array[2] array[32] base.u32,
+    lcr_max_pic_height : array[2] array[32] base.u32,
+    lcr_format_info_present_flag : array[2] array[32] base.u8,
+    lcr_cropping_window_present_flag : array[2] array[32] base.u8,
+    lcr_bit_depth_idc : array[2] array[32] base.u32,
+    lcr_chroma_format_idc : array[2] array[32] base.u32,
+    lcr_cropping_win_left_offset : array[2] array[32] base.u32,
+    lcr_cropping_win_right_offset : array[2] array[32] base.u32,
+    lcr_cropping_win_top_offset : array[2] array[32] base.u32,
+    lcr_cropping_win_bottom_offset : array[2] array[32] base.u32,
+    // §5.8.9 lcr_xlayer_color_info( isGlobal, xId ).
+    layer_color_description_idc : array[2] array[32] base.u8,
+    layer_color_primaries : array[2] array[32] base.u8,
+    layer_transfer_characteristics : array[2] array[32] base.u8,
+    layer_matrix_coefficients : array[2] array[32] base.u8,
+    layer_full_range_flag : array[2] array[32] base.u8,
+    // §5.8.8 lcr_embedded_layer_info( isGlobal, xId ), [ .. ][ .. ][ j ].
+    lcr_mlayer_map : array[2] array[32] base.u8,
+    lcr_tlayer_map : array[2] array[32] array[8] base.u8,
+    lcr_layer_atlas_segment_id : array[2] array[32] array[8] base.u8,
+    lcr_priority_order : array[2] array[32] array[8] base.u8,
+    lcr_rendering_method : array[2] array[32] array[8] base.u8,
+    lcr_layer_type : array[2] array[32] array[8] base.u8,
+    lcr_auxiliary_type : array[2] array[32] array[8] base.u8,
+    lcr_view_type : array[2] array[32] array[8] base.u8,
+    lcr_view_id : array[2] array[32] array[8] base.u8,
+    lcr_dependent_layer_map : array[2] array[32] array[8] base.u8,
+    lcr_same_sh_max_resolution_flag : array[2] array[32] array[8] base.u8,
+    lcr_max_expected_width : array[2] array[32] array[8] base.u32,
+    lcr_max_expected_height : array[2] array[32] array[8] base.u32,
+)
+
+// §5.9 state at decoder.obu.atlas, per xAId = atlas_segment_id (0 ..= 7).
+pri struct atlas_store(
+    ats_valid : array[8] base.u8,
+    // obu_xlayer_id of the OBU (atlas_segment_id[ obu_xlayer_id ] == xAId).
+    ats_xlayer_id : array[8] base.u8,
+    ats_atlas_segment_mode_idc : array[8] base.u8,
+    // numSegments (1 ..= MAX_NUM_ATLAS_SEGMENTS), AtlasWidth, AtlasHeight
+    // (saturated at 0xFFFF_FFFF) and NumRegionsInAtlas.
+    num_segments : array[8] base.u32,
+    atlas_width : array[8] base.u32,
+    atlas_height : array[8] base.u32,
+    num_regions_in_atlas : array[8] base.u32,
+    ats_nominal_width_minus_1 : array[8] base.u32,
+    ats_nominal_height_minus_1 : array[8] base.u32,
+    ats_num_region_columns_minus_1 : array[8] base.u8,
+    ats_num_region_rows_minus_1 : array[8] base.u8,
+    ats_uniform_spacing_flag : array[8] base.u8,
+    ats_region_width_minus_1 : array[8] base.u32,
+    ats_region_height_minus_1 : array[8] base.u32,
+    ats_single_region_per_atlas_segment_flag : array[8] base.u8,
+    ats_stream_id_present : array[8] base.u8,
+    ats_msi_alpha_segments_present_flag : array[8] base.u8,
+    ats_msi_background_info_present_flag : array[8] base.u8,
+    // Inferred 16 when absent (§6.9.4).
+    ats_msi_background_red_value : array[8] base.u8,
+    ats_msi_background_green_value : array[8] base.u8,
+    ats_msi_background_blue_value : array[8] base.u8,
+    ats_signaled_atlas_segment_ids_flag : array[8] base.u8,
+    // ---- per-segment data of the most recent atlas OBU (xAId last_xaid) ----
+    last_xaid : base.u32[..= 7],
+    ats_column_width_minus_1 : array[64] base.u32,
+    ats_row_height_minus_1 : array[64] base.u32,
+    // ENHANCED_ATLAS segments.
+    ats_top_left_region_column : array[256] base.u32,
+    ats_top_left_region_row : array[256] base.u32,
+    ats_bottom_right_region_column_off : array[256] base.u32,
+    ats_bottom_right_region_row_off : array[256] base.u32,
+    // BASIC_ATLAS segments; the MULTISTREAM(_ALPHA)_ATLAS ats_msi_* values
+    // have the same semantics (§6.9.4) and are stored here too.
+    ats_input_stream_id : array[256] base.u8,
+    ats_segment_top_left_pos_x : array[256] base.u32,
+    ats_segment_top_left_pos_y : array[256] base.u32,
+    ats_segment_width : array[256] base.u32,
+    ats_segment_height : array[256] base.u32,
+    ats_msi_alpha_segment_flag : array[256] base.u8,
+    // ats_atlas_segment_id[ xlayerId ][ xAId ][ i ] (AtlasSegmentIndexToID)
+    // and AtlasSegmentIDToIndex[ xlayerId ][ xAId ][ id ].
+    ats_atlas_segment_id : array[256] base.u8,
+    atlas_segment_id_to_index : array[256] base.u8,
+)
+
+// §5.10 state at decoder.obu.ops, [ obu_xlayer_id ][ ops_id ] with
+// obu_xlayer_id GLOBAL_XLAYER_ID (31) for the global sets.
+pri struct ops_store(
+    // ops_cnt: 0 means "not defined / reset" (§6.10.1).
+    ops_cnt : array[32] array[16] base.u8,
+    ops_priority : array[32] array[16] base.u8,
+    ops_intent : array[32] array[16] base.u8,
+    ops_intent_present_flag : array[32] array[16] base.u8,
+    ops_ptl_present_flag : array[32] array[16] base.u8,
+    ops_color_info_present_flag : array[32] array[16] base.u8,
+    ops_mlayer_info_idc : array[16] base.u8,
+    // Per operating point i (< 7): [ xId ][ opsID ][ i ].
+    ops_op_intent : array[32] array[16] array[8] base.u8,
+    xcount : array[32] array[16] array[8] base.u8,
+    // Local sets: ops_mlayer_map[ xId ][ opsID ][ i ][ xId ].
+    ops_mlayer_map : array[32] array[16] array[8] base.u8,
+    // Global sets: ops_xlayer_map[ opsID ][ i ] and ops_aggregate_info( ).
+    ops_xlayer_map : array[16] array[8] base.u32,
+    ops_config_idc : array[16] array[8] base.u8,
+    ops_aggregate_level_idx : array[16] array[8] base.u8,
+    ops_max_tier_flag : array[16] array[8] base.u8,
+    ops_max_interop : array[16] array[8] base.u8,
+    // F1 / H1: §5.11.3 ops_decoder_model_info( ) and the initial display
+    // delay, [ g ][ opsID ][ i ] with g 1 for the global sets and 0 for the
+    // local sets of this XLayer context. Absent values are stored as 0 so
+    // nothing persists from an earlier definition (E.1, l.34858-34860).
+    // Read only by the opt-in decoder model (z51).
+    ops_dm_present : array[2] array[16] array[8] base.u8,
+    ops_decoder_buffer_delay : array[2] array[16] array[8] base.u32,
+    ops_encoder_buffer_delay : array[2] array[16] array[8] base.u32,
+    ops_low_delay : array[2] array[16] array[8] base.u8,
+    ops_idd_present : array[2] array[16] array[8] base.u8,
+    ops_idd_minus_1 : array[2] array[16] array[8] base.u8,
+)
+
+// ---------------------------------------------------------------------
+// §5.8 layer_config_record_obu( )
+// ---------------------------------------------------------------------
+
+pri func decoder.parse_lcr_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+
+    this.bits.seek!(position: 0)
+    if this.obu.obu_xlayer_id == GLOBAL_XLAYER_ID {
+        status = this.parse_lcr_global_info!(payload: args.payload)
+    } else {
+        status = this.parse_lcr_local_info!(payload: args.payload, xid: this.obu.obu_xlayer_id)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    return this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: true)
+}
+
+// §5.8.1 lcr_global_info( ), §6.8.2.
+pri func decoder.parse_lcr_global_info!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var id : base.u32[..= 7]
+    var map : base.u32
+    var i : base.u32
+    var count : base.u32[..= 31]
+    var xid : base.u32[..= 31]
+    var size : base.u64
+    var start : base.u64
+    var good : base.bool
+    var atlas : base.bool
+
+    v = this.bits.f!(src: args.payload, n: 3)
+    id = v & 7
+    // §6.8.2: lcr_global_config_record_id is in 1 ..= 7.
+    if id == 0 {
+        return this.hl_fail()
+    }
+    map = this.bits.f!(src: args.payload, n: 31)
+    // §6.8.2: lcr_xlayer_map is in 1 ..= (1 << 31) - 1.
+    if map == 0 {
+        return this.hl_fail()
+    }
+    this.obu.lcr.lcr_global_valid[id] = 0
+    this.obu.lcr.lcr_xlayer_map[id] = map
+    count = 0
+    i = 0
+    while i < 31 {
+        if (map & ((1 as base.u32) << i)) <> 0 {
+            if count < 31 {
+                this.obu.lcr.lcr_xlayer_id[id][count] = i as base.u8
+                count += 1
+            }
+        }
+        i += 1
+    }
+    this.obu.lcr.lcr_max_num_xlayer_count[id] = count as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_aggregate_info_present_flag[id] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_seq_profile_tier_level_info_present_flag[id] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_global_payload_present_flag[id] = (v & 1) as base.u8
+    // §6.8.2: lcr_dependent_xlayers_flag shall be 0; decoders ignore other
+    // values (the syntax still depends on it).
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_dependent_xlayers_flag[id] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_global_atlas_id_present_flag[id] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 7)
+    this.obu.lcr.lcr_global_purpose_id[id] = (v & 0x7F) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_doh_constraint_flag[id] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_enforce_tile_alignment_flag[id] = (v & 1) as base.u8
+    // lcr_global_atlas_id, or lcr_global_reserved_zero_3bits (ignored).
+    v = this.bits.f!(src: args.payload, n: 3)
+    this.obu.lcr.lcr_global_atlas_id[id] = 0
+    if this.obu.lcr.lcr_global_atlas_id_present_flag[id] <> 0 {
+        this.obu.lcr.lcr_global_atlas_id[id] = (v & 7) as base.u8
+    }
+    // lcr_global_reserved_zero_5bits (ignored, §6.8.2).
+    v = this.bits.f!(src: args.payload, n: 5)
+    if this.obu.lcr.lcr_aggregate_info_present_flag[id] <> 0 {
+        // §5.8.3 lcr_aggregate_info( ).
+        v = this.bits.f!(src: args.payload, n: 6)
+        this.obu.lcr.lcr_config_idc[id] = (v & 0x3F) as base.u8
+        v = this.bits.f!(src: args.payload, n: 5)
+        this.obu.lcr.lcr_aggregate_level_idx[id] = (v & 31) as base.u8
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.lcr.lcr_max_tier_flag[id] = (v & 1) as base.u8
+        v = this.bits.f!(src: args.payload, n: 4)
+        this.obu.lcr.lcr_max_interop[id] = (v & 15) as base.u8
+    }
+    if this.obu.lcr.lcr_seq_profile_tier_level_info_present_flag[id] <> 0 {
+        i = 0
+        while i < 31 {
+            if i >= count {
+                break
+            }
+            xid = (this.obu.lcr.lcr_xlayer_id[id][i] as base.u32) & 31
+            this.obu.lcr.lcr_ptl_owner[xid] = id as base.u8
+            this.parse_lcr_ptl!(payload: args.payload, xid: xid)
+            i += 1
+        }
+    }
+    if this.obu.lcr.lcr_global_payload_present_flag[id] <> 0 {
+        i = 0
+        while i < 31 {
+            if i >= count {
+                break
+            }
+            xid = (this.obu.lcr.lcr_xlayer_id[id][i] as base.u32) & 31
+            size = this.bits.leb128!(src: args.payload)
+            if size > 0xFFFF_FFFF {
+                return this.hl_fail()
+            }
+            // §5.8.5 lcr_global_payload( n, sz ).
+            start = this.bits.position
+            this.obu.lcr.lcr_global_row_owner[xid] = id as base.u8
+            this.obu.lcr.lcr_num_dependent_xlayer_map[xid] = 0
+            if (this.obu.lcr.lcr_dependent_xlayers_flag[id] <> 0) and (xid > 0) {
+                v = this.bits.f!(src: args.payload, n: xid)
+                this.obu.lcr.lcr_num_dependent_xlayer_map[xid] = v
+            }
+            atlas = this.obu.lcr.lcr_global_atlas_id_present_flag[id] <> 0
+            status = this.parse_lcr_xlayer_info!(payload: args.payload, is_global: 1, xid: xid, atlas_present: atlas)
+            if not status.is_ok() {
+                return status
+            }
+            // §6.8.6: RemainingLcrPayloadBits >= 0; the remaining bits
+            // (lcr_remaining_payload_bit) are ignored.
+            good = this.hl_skip_to!(src: args.payload, end_bit: start ~sat+ (size * 8))
+            if not good {
+                return this.hl_fail()
+            }
+            i += 1
+        }
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    i = 0
+    while i < 31 {
+        if i >= count {
+            break
+        }
+        xid = (this.obu.lcr.lcr_xlayer_id[id][i] as base.u32) & 31
+        this.capture_lcr!(id: id, x: xid, g: 1)
+        i += 1
+    }
+    this.obu.lcr.lcr_global_valid[id] = 1
+    return ok
+}
+
+// §5.8.2 lcr_local_info( xlayerId ), §6.8.3.
+pri func decoder.parse_lcr_local_info!(payload: roslice base.u8, xid: base.u32[..= 31]) base.status {
+    var status : base.status
+    var v : base.u32
+    var atlas : base.bool
+
+    this.obu.lcr.lcr_local_valid[args.xid] = 0
+    v = this.bits.f!(src: args.payload, n: 3)
+    this.obu.lcr.lcr_global_id[args.xid] = (v & 7) as base.u8
+    v = this.bits.f!(src: args.payload, n: 3)
+    // §6.8.3: lcr_local_id[ i ] is not 0.
+    if (v & 7) == 0 {
+        return this.hl_fail()
+    }
+    // L2.3: this OBU replaces local record lcr_local_id. Like the global
+    // path (lcr_global_valid), a failed replacement leaves no record for
+    // a later SH to bind; capture_lcr! rewrites the row on success.
+    // Rows already bound to received SHs (256..271) are unaffected.
+    this.obu.layers.lcr[(32 * (v & 7)) + 31][LAYER_FLAGS] = 0
+    this.obu.lcr.lcr_local_id[args.xid] = (v & 7) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_profile_tier_level_info_present_flag[args.xid] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_local_atlas_id_present_flag[args.xid] = (v & 1) as base.u8
+    if this.obu.lcr.lcr_profile_tier_level_info_present_flag[args.xid] <> 0 {
+        this.obu.lcr.lcr_ptl_owner[args.xid] = 0
+        this.parse_lcr_ptl!(payload: args.payload, xid: args.xid)
+    }
+    // lcr_local_atlas_id, or lcr_local_reserved_zero_3bits (ignored).
+    v = this.bits.f!(src: args.payload, n: 3)
+    this.obu.lcr.lcr_local_atlas_id[args.xid] = 0
+    if this.obu.lcr.lcr_local_atlas_id_present_flag[args.xid] <> 0 {
+        this.obu.lcr.lcr_local_atlas_id[args.xid] = (v & 7) as base.u8
+    }
+    // lcr_local_reserved_zero_5bits (ignored, §6.8.3).
+    v = this.bits.f!(src: args.payload, n: 5)
+    atlas = this.obu.lcr.lcr_local_atlas_id_present_flag[args.xid] <> 0
+    status = this.parse_lcr_xlayer_info!(payload: args.payload, is_global: 0, xid: args.xid, atlas_present: atlas)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    this.capture_lcr!(id: (this.obu.lcr.lcr_local_id[args.xid] as base.u32) & 7, x: args.xid, g: 0)
+    this.obu.lcr.lcr_local_valid[args.xid] = 1
+    return ok
+}
+
+// §5.8.4 lcr_seq_profile_tier_level_info( i ).
+pri func decoder.parse_lcr_ptl!(payload: roslice base.u8, xid: base.u32[..= 31]) {
+    var v : base.u32
+
+    v = this.bits.f!(src: args.payload, n: 5)
+    this.obu.lcr.lcr_seq_profile_idc[args.xid] = (v & 31) as base.u8
+    v = this.bits.f!(src: args.payload, n: 5)
+    this.obu.lcr.lcr_max_level_idx[args.xid] = (v & 31) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_tier_flag[args.xid] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 3)
+    this.obu.lcr.lcr_max_mlayer_count[args.xid] = (v & 7) as base.u8
+    // lsptli_reserved_2bits (ignored, §6.8.5).
+    v = this.bits.f!(src: args.payload, n: 2)
+}
+
+// §5.8.6 lcr_xlayer_info( isGlobal, xId ) with §5.8.7 - §5.8.9.
+// atlas_present is lcr_global_atlas_id_present_flag (isGlobal) or
+// lcr_local_atlas_id_present_flag[ xId ].
+pri func decoder.parse_lcr_xlayer_info!(payload: roslice base.u8, is_global: base.u32[..= 1], xid: base.u32[..= 31], atlas_present: base.bool) base.status {
+    var status : base.status
+    var v : base.u32
+    var g : base.u32[..= 1]
+    var x : base.u32[..= 31]
+    var zeros : base.bool
+
+    g = args.is_global
+    x = args.xid
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_rep_info_present_flag[g][x] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_xlayer_purpose_present_flag[g][x] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_xlayer_color_info_present_flag[g][x] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.lcr.lcr_embedded_layer_info_present_flag[g][x] = (v & 1) as base.u8
+    if this.obu.lcr.lcr_rep_info_present_flag[g][x] <> 0 {
+        // §5.8.7 lcr_rep_info( isGlobal, xId ).
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.lcr.lcr_max_pic_width[g][x] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.lcr.lcr_max_pic_height[g][x] = v
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.lcr.lcr_format_info_present_flag[g][x] = (v & 1) as base.u8
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.lcr.lcr_cropping_window_present_flag[g][x] = (v & 1) as base.u8
+        if this.obu.lcr.lcr_format_info_present_flag[g][x] <> 0 {
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_bit_depth_idc[g][x] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_chroma_format_idc[g][x] = v
+        }
+        if this.obu.lcr.lcr_cropping_window_present_flag[g][x] <> 0 {
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_cropping_win_left_offset[g][x] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_cropping_win_right_offset[g][x] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_cropping_win_top_offset[g][x] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_cropping_win_bottom_offset[g][x] = v
+        }
+    }
+    this.obu.lcr.lcr_xlayer_purpose_id[g][x] = 0
+    if this.obu.lcr.lcr_xlayer_purpose_present_flag[g][x] <> 0 {
+        v = this.bits.f!(src: args.payload, n: 7)
+        this.obu.lcr.lcr_xlayer_purpose_id[g][x] = (v & 0x7F) as base.u8
+    }
+    if this.obu.lcr.lcr_xlayer_color_info_present_flag[g][x] <> 0 {
+        // §5.8.9 lcr_xlayer_color_info( isGlobal, xId ).
+        v = this.bits.rg!(src: args.payload, n: 2)
+        // §6.8.10 refers to §6.10.6: idc is in 0 ..= 127; Table 6.13 gives
+        // the implied (primaries, transfer, matrix); reserved idc values
+        // (> 5) are ignored and leave CP/TC/MC unspecified (2).
+        if v > 127 {
+            return this.hl_fail()
+        }
+        this.obu.lcr.layer_color_description_idc[g][x] = v as base.u8
+        this.obu.lcr.layer_color_primaries[g][x] = 2
+        this.obu.lcr.layer_transfer_characteristics[g][x] = 2
+        this.obu.lcr.layer_matrix_coefficients[g][x] = 2
+        if v == 1 {
+            this.obu.lcr.layer_color_primaries[g][x] = 1
+            this.obu.lcr.layer_transfer_characteristics[g][x] = 1
+            this.obu.lcr.layer_matrix_coefficients[g][x] = 1
+        } else if v == 2 {
+            this.obu.lcr.layer_color_primaries[g][x] = 9
+            this.obu.lcr.layer_transfer_characteristics[g][x] = 16
+            this.obu.lcr.layer_matrix_coefficients[g][x] = 9
+        } else if v == 3 {
+            this.obu.lcr.layer_color_primaries[g][x] = 9
+            this.obu.lcr.layer_transfer_characteristics[g][x] = 18
+            this.obu.lcr.layer_matrix_coefficients[g][x] = 9
+        } else if v == 4 {
+            this.obu.lcr.layer_color_primaries[g][x] = 1
+            this.obu.lcr.layer_transfer_characteristics[g][x] = 13
+            this.obu.lcr.layer_matrix_coefficients[g][x] = 0
+        } else if v == 5 {
+            this.obu.lcr.layer_color_primaries[g][x] = 1
+            this.obu.lcr.layer_transfer_characteristics[g][x] = 13
+            this.obu.lcr.layer_matrix_coefficients[g][x] = 5
+        }
+        if v == 0 {
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.layer_color_primaries[g][x] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.layer_transfer_characteristics[g][x] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.layer_matrix_coefficients[g][x] = (v & 0xFF) as base.u8
+        }
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.lcr.layer_full_range_flag[g][x] = (v & 1) as base.u8
+    }
+    zeros = this.bits.byte_alignment!(src: args.payload)
+    if not zeros {
+        return this.hl_fail()
+    }
+    if this.obu.lcr.lcr_embedded_layer_info_present_flag[g][x] <> 0 {
+        status = this.parse_lcr_embedded_layer_info!(payload: args.payload, is_global: g, xid: x, atlas_present: args.atlas_present)
+        if not status.is_ok() {
+            return status
+        }
+    } else if (g == 1) and args.atlas_present {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.lcr.lcr_xlayer_atlas_segment_id[x] = (v & 0xFF) as base.u8
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.lcr.lcr_xlayer_priority_order[x] = (v & 0xFF) as base.u8
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.lcr.lcr_xlayer_rendering_method[x] = (v & 0xFF) as base.u8
+    }
+    return ok
+}
+
+// §5.8.8 lcr_embedded_layer_info( isGlobal, xId ).
+pri func decoder.parse_lcr_embedded_layer_info!(payload: roslice base.u8, is_global: base.u32[..= 1], xid: base.u32[..= 31], atlas_present: base.bool) base.status {
+    var v : base.u32
+    var g : base.u32[..= 1]
+    var x : base.u32[..= 31]
+    var map : base.u32
+    var j : base.u32
+    var zeros : base.bool
+
+    g = args.is_global
+    x = args.xid
+    v = this.bits.f!(src: args.payload, n: 8)
+    map = v & 0xFF
+    this.obu.lcr.lcr_mlayer_map[g][x] = map as base.u8
+    j = 0
+    while j < 8 {
+        this.obu.lcr.lcr_tlayer_map[g][x][j] = 0
+        this.obu.lcr.lcr_same_sh_max_resolution_flag[g][x][j] = 1
+        this.obu.lcr.lcr_max_expected_width[g][x][j] = 0
+        this.obu.lcr.lcr_max_expected_height[g][x][j] = 0
+        this.obu.lcr.lcr_dependent_layer_map[g][x][j] = 0
+        if (map & ((1 as base.u32) << j)) == 0 {
+            j += 1
+            continue
+        }
+        // n = MAX_NUM_TLAYERS.
+        v = this.bits.f!(src: args.payload, n: 4)
+        this.obu.lcr.lcr_tlayer_map[g][x][j] = (v & 15) as base.u8
+        if args.atlas_present {
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.lcr_layer_atlas_segment_id[g][x][j] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.lcr_priority_order[g][x][j] = (v & 0xFF) as base.u8
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.lcr_rendering_method[g][x][j] = (v & 0xFF) as base.u8
+        }
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.lcr.lcr_layer_type[g][x][j] = (v & 0xFF) as base.u8
+        this.obu.lcr.lcr_auxiliary_type[g][x][j] = 0
+        if (v & 0xFF) == AUX_LAYER {
+            // Reserved lcr_auxiliary_type values are ignored (§6.8.9).
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.lcr_auxiliary_type[g][x][j] = (v & 0xFF) as base.u8
+        }
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.lcr.lcr_view_type[g][x][j] = (v & 0xFF) as base.u8
+        this.obu.lcr.lcr_view_id[g][x][j] = 0
+        if (v & 0xFF) == VIEW_EXPLICIT {
+            v = this.bits.f!(src: args.payload, n: 8)
+            this.obu.lcr.lcr_view_id[g][x][j] = (v & 0xFF) as base.u8
+        }
+        if j > 0 {
+            v = this.bits.f!(src: args.payload, n: j)
+            this.obu.lcr.lcr_dependent_layer_map[g][x][j] = (v & 0xFF) as base.u8
+        }
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.lcr.lcr_same_sh_max_resolution_flag[g][x][j] = (v & 1) as base.u8
+        if (v & 1) == 0 {
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_max_expected_width[g][x][j] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.lcr.lcr_max_expected_height[g][x][j] = v
+        }
+        zeros = this.bits.byte_alignment!(src: args.payload)
+        if not zeros {
+            return this.hl_fail()
+        }
+        j += 1
+    }
+    return ok
+}
+
+// See b56_lcr_activation.wuffs for sequence-bound layer selection.
+
+// §5.9 atlas_segment_info_obu( )
+// ---------------------------------------------------------------------
+
+pri func decoder.parse_atlas_segment_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var xaid : base.u32[..= 7]
+    var mode : base.u32
+    var num_segments : base.u32
+    var i : base.u32
+    var w : base.u32
+    var id : base.u32[..= 255]
+
+    this.bits.seek!(position: 0)
+    v = this.bits.f!(src: args.payload, n: 3)
+    xaid = v & 7
+    this.obu.atlas.ats_valid[xaid] = 0
+    this.obu.atlas.last_xaid = xaid
+    this.obu.atlas.ats_xlayer_id[xaid] = this.obu.obu_xlayer_id as base.u8
+    mode = this.bits.uvlc!(src: args.payload)
+    // §6.9.1: ats_atlas_segment_mode_idc <= 4.
+    if mode > 4 {
+        return this.hl_fail()
+    }
+    this.obu.atlas.ats_atlas_segment_mode_idc[xaid] = mode as base.u8
+    this.obu.atlas.atlas_width[xaid] = 0
+    this.obu.atlas.atlas_height[xaid] = 0
+    this.obu.atlas.num_regions_in_atlas[xaid] = 0
+    num_segments = 0
+    if mode == ENHANCED_ATLAS {
+        status = this.parse_ats_enhanced_atlas_info!(payload: args.payload, xaid: xaid)
+        if not status.is_ok() {
+            return status
+        }
+        num_segments = this.obu.atlas.num_segments[xaid]
+    } else if mode == BASIC_ATLAS {
+        status = this.parse_ats_basic_info!(payload: args.payload, xaid: xaid)
+        if not status.is_ok() {
+            return status
+        }
+        num_segments = this.obu.atlas.num_segments[xaid]
+    } else if mode == SINGLE_ATLAS {
+        num_segments = 1
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_nominal_width_minus_1[xaid] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_nominal_height_minus_1[xaid] = v
+    } else {
+        // §6.9.1: the multistream modes only appear with GLOBAL_XLAYER_ID.
+        if this.obu.obu_xlayer_id <> GLOBAL_XLAYER_ID {
+            return this.hl_fail()
+        }
+        status = this.parse_ats_multistream_info!(payload: args.payload, xaid: xaid, alpha: mode == MULTISTREAM_ALPHA_ATLAS)
+        if not status.is_ok() {
+            return status
+        }
+        num_segments = this.obu.atlas.num_segments[xaid]
+    }
+    this.obu.atlas.num_segments[xaid] = num_segments
+    // §5.9.1 ats_label_segment_info( obu_xlayer_id, xAId, numSegments ).
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.atlas.ats_signaled_atlas_segment_ids_flag[xaid] = (v & 1) as base.u8
+    i = 0
+    while i < 256 {
+        this.obu.atlas.atlas_segment_id_to_index[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 256 {
+        if i >= num_segments {
+            break
+        }
+        if (v & 1) <> 0 {
+            w = this.bits.f!(src: args.payload, n: 8)
+            id = w & 0xFF
+        } else {
+            id = i & 0xFF
+        }
+        this.obu.atlas.ats_atlas_segment_id[i] = id as base.u8
+        this.obu.atlas.atlas_segment_id_to_index[id] = (i & 0xFF) as base.u8
+        i += 1
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: true)
+    if not status.is_ok() {
+        return status
+    }
+    this.obu.atlas.ats_valid[xaid] = 1
+    return ok
+}
+
+// §5.9.2 ats_enhanced_atlas_info( xAId ): §5.9.2.1 ats_region_info( ) and
+// §5.9.2.2 ats_region_to_segment_mapping( ). Sets num_segments[ xAId ].
+pri func decoder.parse_ats_enhanced_atlas_info!(payload: roslice base.u8, xaid: base.u32[..= 7]) base.status {
+    var v : base.u32
+    var cols : base.u32[..= 64]
+    var rows : base.u32[..= 64]
+    var i : base.u32
+    var sum : base.u64
+    var n : base.u32
+
+    v = this.bits.uvlc!(src: args.payload)
+    // §6.9.3.1: ats_num_region_columns_minus_1 < MAX_ATLAS_COLS.
+    if v >= MAX_ATLAS_COLS {
+        return this.hl_fail()
+    }
+    this.obu.atlas.ats_num_region_columns_minus_1[args.xaid] = v as base.u8
+    cols = v + 1
+    v = this.bits.uvlc!(src: args.payload)
+    // §6.9.3.1: ats_num_region_rows_minus_1 < MAX_ATLAS_ROWS.
+    if v >= MAX_ATLAS_ROWS {
+        return this.hl_fail()
+    }
+    this.obu.atlas.ats_num_region_rows_minus_1[args.xaid] = v as base.u8
+    rows = v + 1
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.atlas.ats_uniform_spacing_flag[args.xaid] = (v & 1) as base.u8
+    if (v & 1) == 0 {
+        sum = 0
+        i = 0
+        while i < 64 {
+            if i >= cols {
+                break
+            }
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_column_width_minus_1[i] = v
+            sum = sum ~sat+ ((v as base.u64) + 1)
+            i += 1
+        }
+        this.obu.atlas.atlas_width[args.xaid] = (sum.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+        sum = 0
+        i = 0
+        while i < 64 {
+            if i >= rows {
+                break
+            }
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_row_height_minus_1[i] = v
+            sum = sum ~sat+ ((v as base.u64) + 1)
+            i += 1
+        }
+        this.obu.atlas.atlas_height[args.xaid] = (sum.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+    } else {
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_region_width_minus_1[args.xaid] = v
+        sum = ((v as base.u64) + 1) * (cols as base.u64)
+        this.obu.atlas.atlas_width[args.xaid] = (sum.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_region_height_minus_1[args.xaid] = v
+        sum = ((v as base.u64) + 1) * (rows as base.u64)
+        this.obu.atlas.atlas_height[args.xaid] = (sum.min(no_more_than: 0xFFFF_FFFF)) as base.u32
+    }
+    this.obu.atlas.num_regions_in_atlas[args.xaid] = cols * rows
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.atlas.ats_single_region_per_atlas_segment_flag[args.xaid] = (v & 1) as base.u8
+    if (v & 1) == 0 {
+        n = this.bits.uvlc!(src: args.payload)
+        // §6.9.6: ats_num_atlas_segments_minus_1 < MAX_NUM_ATLAS_SEGMENTS.
+        if n >= MAX_NUM_ATLAS_SEGMENTS {
+            return this.hl_fail()
+        }
+        i = 0
+        while i < 256,
+                inv n < MAX_NUM_ATLAS_SEGMENTS, {
+            if i > n {
+                break
+            }
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_top_left_region_column[i] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_top_left_region_row[i] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_bottom_right_region_column_off[i] = v
+            v = this.bits.uvlc!(src: args.payload)
+            this.obu.atlas.ats_bottom_right_region_row_off[i] = v
+            i += 1
+        }
+        this.obu.atlas.num_segments[args.xaid] = n + 1
+    } else {
+        // §6.9.3.2: NumRegionsInAtlas <= MAX_NUM_ATLAS_SEGMENTS.
+        if (cols * rows) > MAX_NUM_ATLAS_SEGMENTS {
+            return this.hl_fail()
+        }
+        this.obu.atlas.num_segments[args.xaid] = cols * rows
+    }
+    return ok
+}
+
+// §5.9.5 ats_basic_info( xAId ). Sets num_segments[ xAId ].
+pri func decoder.parse_ats_basic_info!(payload: roslice base.u8, xaid: base.u32[..= 7]) base.status {
+    var v : base.u32
+    var n : base.u32
+    var i : base.u32
+    var present : base.bool
+    var seen : base.u32
+
+    v = this.bits.f!(src: args.payload, n: 1)
+    present = (v & 1) <> 0
+    this.obu.atlas.ats_stream_id_present[args.xaid] = (v & 1) as base.u8
+    v = this.bits.uvlc!(src: args.payload)
+    this.obu.atlas.atlas_width[args.xaid] = v
+    v = this.bits.uvlc!(src: args.payload)
+    this.obu.atlas.atlas_height[args.xaid] = v
+    n = this.bits.uvlc!(src: args.payload)
+    // §6.9.6: ats_num_atlas_segments_minus_1 < MAX_NUM_ATLAS_SEGMENTS.
+    if n >= MAX_NUM_ATLAS_SEGMENTS {
+        return this.hl_fail()
+    }
+    i = 0
+    while i < 256,
+            inv n < MAX_NUM_ATLAS_SEGMENTS, {
+        if i > n {
+            break
+        }
+        this.obu.atlas.ats_input_stream_id[i] = 0
+        if present {
+            v = this.bits.f!(src: args.payload, n: 5)
+            // §6.9.6: all ats_input_stream_id values are unique.
+            if (seen & ((1 as base.u32) << (v & 31))) <> 0 {
+                return this.hl_fail()
+            }
+            seen |= (1 as base.u32) << (v & 31)
+            this.obu.atlas.ats_input_stream_id[i] = (v & 31) as base.u8
+        }
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_top_left_pos_x[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_top_left_pos_y[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_width[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_height[i] = v
+        this.obu.atlas.ats_msi_alpha_segment_flag[i] = 0
+        i += 1
+    }
+    this.obu.atlas.num_segments[args.xaid] = n + 1
+    return ok
+}
+
+// §5.9.3 ats_multistream_info( ) and §5.9.4
+// ats_multistream_with_alpha_info( ) (alpha). Sets num_segments[ xAId ].
+pri func decoder.parse_ats_multistream_info!(payload: roslice base.u8, xaid: base.u32[..= 7], alpha: base.bool) base.status {
+    var v : base.u32
+    var n : base.u32
+    var i : base.u32
+    var alpha_present : base.bool
+    var seen : base.u32
+
+    v = this.bits.uvlc!(src: args.payload)
+    this.obu.atlas.atlas_width[args.xaid] = v
+    v = this.bits.uvlc!(src: args.payload)
+    this.obu.atlas.atlas_height[args.xaid] = v
+    n = this.bits.uvlc!(src: args.payload)
+    // §6.9.4 / §6.9.6: ats_msi_num_atlas_segments_minus_1 < MAX_NUM_ATLAS_SEGMENTS.
+    if n >= MAX_NUM_ATLAS_SEGMENTS {
+        return this.hl_fail()
+    }
+    alpha_present = false
+    this.obu.atlas.ats_msi_alpha_segments_present_flag[args.xaid] = 0
+    if args.alpha {
+        v = this.bits.f!(src: args.payload, n: 1)
+        alpha_present = (v & 1) <> 0
+        this.obu.atlas.ats_msi_alpha_segments_present_flag[args.xaid] = (v & 1) as base.u8
+    }
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.atlas.ats_msi_background_info_present_flag[args.xaid] = (v & 1) as base.u8
+    this.obu.atlas.ats_msi_background_red_value[args.xaid] = 16
+    this.obu.atlas.ats_msi_background_green_value[args.xaid] = 16
+    this.obu.atlas.ats_msi_background_blue_value[args.xaid] = 16
+    if (v & 1) <> 0 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.atlas.ats_msi_background_red_value[args.xaid] = (v & 0xFF) as base.u8
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.atlas.ats_msi_background_green_value[args.xaid] = (v & 0xFF) as base.u8
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.atlas.ats_msi_background_blue_value[args.xaid] = (v & 0xFF) as base.u8
+    }
+    i = 0
+    while i < 256,
+            inv n < MAX_NUM_ATLAS_SEGMENTS, {
+        if i > n {
+            break
+        }
+        v = this.bits.f!(src: args.payload, n: 5)
+        // §6.9.6 (same semantics): stream ids are unique.
+        if (seen & ((1 as base.u32) << (v & 31))) <> 0 {
+            return this.hl_fail()
+        }
+        seen |= (1 as base.u32) << (v & 31)
+        this.obu.atlas.ats_input_stream_id[i] = (v & 31) as base.u8
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_top_left_pos_x[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_top_left_pos_y[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_width[i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.atlas.ats_segment_height[i] = v
+        this.obu.atlas.ats_msi_alpha_segment_flag[i] = 0
+        if alpha_present and (i <> n) {
+            v = this.bits.f!(src: args.payload, n: 1)
+            this.obu.atlas.ats_msi_alpha_segment_flag[i] = (v & 1) as base.u8
+        }
+        i += 1
+    }
+    this.obu.atlas.num_segments[args.xaid] = n + 1
+    return ok
+}
+
+// ---------------------------------------------------------------------
+// §5.10 operating_point_set_obu( )
+// ---------------------------------------------------------------------
+
+pri func decoder.parse_ops_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var x : base.u32[..= 31]
+    var id : base.u32[..= 15]
+    var cnt : base.u32[..= 7]
+    var j : base.u32
+    var k : base.u32
+    var i : base.u32
+    var reset : base.bool
+    var touched : base.bool
+
+    this.bits.seek!(position: 0)
+    x = this.obu.obu_xlayer_id
+    v = this.bits.f!(src: args.payload, n: 1)
+    reset = (v & 1) <> 0
+    if (v & 1) <> 0 {
+        // ops_reset_flag: all operating point sets of obu_xlayer_id are
+        // reset; for the global OPS all layers are reset (§6.10.1).
+        j = 0
+        while j < 32 {
+            if (j == x) or (x == GLOBAL_XLAYER_ID) {
+                k = 0
+                while k < 16,
+                        inv j < 32, {
+                    this.obu.ops.ops_cnt[j][k] = 0
+                    k += 1
+                }
+            }
+            j += 1
+        }
+    }
+    v = this.bits.f!(src: args.payload, n: 4)
+    id = v & 15
+    v = this.bits.f!(src: args.payload, n: 3)
+    cnt = v & 7
+    // L2.1 (§6.10.1): a reset or (re)definition of the selected global
+    // set, or of the selected local set (a global reset resets every
+    // local set too), retires the loaded values before the next unit.
+    // Local OBUs reaching here belong to the target XLayer (b30).
+    if this.obu.layers.selected {
+        if x == GLOBAL_XLAYER_ID {
+            touched = (this.obu.layers.global_set < 16) and (reset or (id == this.obu.layers.global_set))
+            touched = touched or ((this.obu.layers.local_set < 16) and reset)
+        } else {
+            touched = (this.obu.layers.local_set < 16) and (reset or (id == this.obu.layers.local_set))
+        }
+        if touched {
+            this.obu.layers.op_pending = true
+            this.obu.layers.op_parameters = 0
+            this.obu.layers.op_colour = 0
+        }
+    }
+    this.obu.layers.op_dirty = true
+    this.obu.ops.ops_cnt[x][id] = cnt as base.u8
+    this.obu.ops.ops_priority[x][id] = 0
+    this.obu.ops.ops_intent[x][id] = 0
+    if cnt > 0 {
+        v = this.bits.f!(src: args.payload, n: 4)
+        this.obu.ops.ops_priority[x][id] = (v & 15) as base.u8
+        v = this.bits.f!(src: args.payload, n: 7)
+        this.obu.ops.ops_intent[x][id] = (v & 0x7F) as base.u8
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ops.ops_intent_present_flag[x][id] = (v & 1) as base.u8
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ops.ops_ptl_present_flag[x][id] = (v & 1) as base.u8
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ops.ops_color_info_present_flag[x][id] = (v & 1) as base.u8
+        // ops_mlayer_info_idc (global) or ops_reserved_2bits (ignored).
+        v = this.bits.f!(src: args.payload, n: 2)
+        if x == GLOBAL_XLAYER_ID {
+            // §6.10.2: ops_mlayer_info_idc[ opsID ] is not 3.
+            if (v & 3) == 3 {
+                return this.hl_fail()
+            }
+            this.obu.ops.ops_mlayer_info_idc[id] = (v & 3) as base.u8
+        }
+        i = 0
+        while i < 7 {
+            if i >= cnt {
+                break
+            }
+            status = this.parse_operating_point_payload!(payload: args.payload, x: x, id: id, i: i)
+            if not status.is_ok() {
+                // A partially parsed set is not usable.
+                this.obu.ops.ops_cnt[x][id] = 0
+                return status
+            }
+            i += 1
+        }
+    }
+    status = this.hl_bits_status()
+    if not status.is_ok() {
+        this.obu.ops.ops_cnt[x][id] = 0
+        return status
+    }
+    status = this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: true)
+    if not status.is_ok() {
+        this.obu.ops.ops_cnt[x][id] = 0
+        return status
+    }
+    if (x == GLOBAL_XLAYER_ID) and (cnt <> 0) and (this.obu.ops.ops_mlayer_info_idc[id] == 2) {
+        status = this.resolve_inherited!(id: id, count: cnt)
+        if not status.is_ok() {
+            this.obu.ops.ops_cnt[x][id] = 0
+            return status
+        }
+    }
+    return ok
+}
+
+// §5.11 operating_point_payload( xId, opsID, i ) with §5.11.1 - §5.11.5.
+pri func decoder.parse_operating_point_payload!(payload: roslice base.u8, x: base.u32[..= 31], id: base.u32[..= 15], i: base.u32[..= 6]) base.status {
+    var v : base.u32
+    var size : base.u64
+    var start : base.u64
+    var ptl : base.bool
+    var idc : base.u32
+    var map : base.u32
+    var j : base.u32
+    var k : base.u32[..= 31]
+    var ref_id : base.u32[..= 15]
+    var zeros : base.bool
+    var ops_bytes : base.u64
+    var info : base.u64
+    var params : base.u16
+    var colour : base.u32
+    var g : base.u32[..= 1]
+
+    size = this.bits.leb128!(src: args.payload)
+    if size > 0xFFFF_FFFF {
+        return this.hl_fail()
+    }
+    start = this.bits.position
+    ptl = this.obu.ops.ops_ptl_present_flag[args.x][args.id] <> 0
+    this.obu.ops.ops_op_intent[args.x][args.id][args.i] = 0
+    if this.obu.ops.ops_intent_present_flag[args.x][args.id] <> 0 {
+        v = this.bits.f!(src: args.payload, n: 7)
+        this.obu.ops.ops_op_intent[args.x][args.id][args.i] = (v & 0x7F) as base.u8
+    }
+    if ptl {
+        if args.x == GLOBAL_XLAYER_ID {
+            // §5.11.1 ops_aggregate_info( opsID, i ).
+            v = this.bits.f!(src: args.payload, n: 6)
+            this.obu.ops.ops_config_idc[args.id][args.i] = (v & 0x3F) as base.u8
+            v = this.bits.f!(src: args.payload, n: 5)
+            this.obu.ops.ops_aggregate_level_idx[args.id][args.i] = (v & 31) as base.u8
+            v = this.bits.f!(src: args.payload, n: 1)
+            this.obu.ops.ops_max_tier_flag[args.id][args.i] = (v & 1) as base.u8
+            v = this.bits.f!(src: args.payload, n: 4)
+            this.obu.ops.ops_max_interop[args.id][args.i] = (v & 15) as base.u8
+        } else {
+            v = this.bits.f!(src: args.payload, n: 16)
+            params = ((v & 0xFFFC) | 1) as base.u16
+        }
+    }
+    if this.obu.ops.ops_color_info_present_flag[args.x][args.id] <> 0 {
+        // §5.11.4 ops_color_info( opsID, i ).
+        colour = this.read_ops_colour!(payload: args.payload)
+        if colour == 0 {
+            return this.hl_fail()
+        }
+    }
+    if args.x == GLOBAL_XLAYER_ID {
+        this.obu.layers.colour[1][args.id][args.i] = colour
+    } else {
+        this.obu.layers.colour[0][args.id][args.i] = colour
+    }
+    // ops_decoder_model_info_for_this_op_present_flag, §5.11.3. F1 / H1:
+    // stored for the opt-in decoder model; parsing is unchanged.
+    g = 0
+    if args.x == GLOBAL_XLAYER_ID {
+        g = 1
+    }
+    this.obu.ops.ops_dm_present[g][args.id][args.i] = 0
+    this.obu.ops.ops_decoder_buffer_delay[g][args.id][args.i] = 0
+    this.obu.ops.ops_encoder_buffer_delay[g][args.id][args.i] = 0
+    this.obu.ops.ops_low_delay[g][args.id][args.i] = 0
+    this.obu.ops.ops_idd_present[g][args.id][args.i] = 0
+    this.obu.ops.ops_idd_minus_1[g][args.id][args.i] = 0
+    v = this.bits.f!(src: args.payload, n: 1)
+    if (v & 1) <> 0 {
+        this.obu.ops.ops_dm_present[g][args.id][args.i] = 1
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.ops.ops_decoder_buffer_delay[g][args.id][args.i] = v
+        v = this.bits.uvlc!(src: args.payload)
+        this.obu.ops.ops_encoder_buffer_delay[g][args.id][args.i] = v
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.ops.ops_low_delay[g][args.id][args.i] = (v & 1) as base.u8
+    }
+    // ops_initial_display_delay_present_flag / _minus_1.
+    v = this.bits.f!(src: args.payload, n: 1)
+    if (v & 1) <> 0 {
+        this.obu.ops.ops_idd_present[g][args.id][args.i] = 1
+        v = this.bits.f!(src: args.payload, n: 4)
+        this.obu.ops.ops_idd_minus_1[g][args.id][args.i] = (v & 15) as base.u8
+    }
+    if args.x == GLOBAL_XLAYER_ID {
+        map = this.bits.f!(src: args.payload, n: 31)
+        this.obu.ops.ops_xlayer_map[args.id][args.i] = map
+        idc = this.obu.ops.ops_mlayer_info_idc[args.id] as base.u32
+        k = 0
+        j = 0
+        while j < 31 {
+            if (map & ((1 as base.u32) << j)) <> 0 {
+                if k < 31 {
+                    k += 1
+                }
+                if ptl {
+                    v = this.bits.f!(src: args.payload, n: 16)
+                    params = ((v & 0xFFFC) | 1) as base.u16
+                }
+                this.obu.layers.ptl[args.id][args.i][j] = params
+                info = 0xFF_FFFF_FFFF
+                if idc == 1 {
+                    info = this.parse_ops_mlayer_info!(payload: args.payload)
+                } else if idc == 2 {
+                    v = this.bits.f!(src: args.payload, n: 1)
+                    if (v & 1) <> 0 {
+                        info = this.parse_ops_mlayer_info!(payload: args.payload)
+                    } else {
+                        v = this.bits.f!(src: args.payload, n: 4)
+                        ref_id = v & 15
+                        v = this.bits.f!(src: args.payload, n: 3)
+                        // §6.10.2 refers to j, the XLayer identifier.
+                        if ((v & 7) >= (this.obu.ops.ops_cnt[args.x][ref_id] as base.u32)) or
+                                ((ref_id == args.id) and ((v & 7) >= j)) {
+                            return this.hl_fail()
+                        }
+                        info = 0x100_0000_0000 | ((ref_id as base.u64) << 3) | ((v & 7) as base.u64)
+                    }
+                }
+                this.obu.layers.map[args.id][args.i][j] = info
+            }
+            j += 1
+        }
+        this.obu.ops.xcount[args.x][args.id][args.i] = (k & 0xFF) as base.u8
+        this.obu.ops.ops_mlayer_map[args.x][args.id][args.i] = 0
+    } else {
+        this.obu.ops.xcount[args.x][args.id][args.i] = 1
+        info = this.parse_ops_mlayer_info!(payload: args.payload)
+        this.obu.layers.map[args.id][args.i][31] = info
+        this.obu.layers.ptl[args.id][args.i][31] = params
+        this.obu.ops.ops_mlayer_map[args.x][args.id][args.i] = ((info >> 32) & 255) as base.u8
+    }
+    zeros = this.bits.byte_alignment!(src: args.payload)
+    if not zeros {
+        return this.hl_fail()
+    }
+    // §6.10.2: opsBytes == ops_data_size[ obu_xlayer_id ][ opsID ][ i ].
+    ops_bytes = (this.bits.position ~sat- start) >> 3
+    if ops_bytes <> size {
+        return this.hl_fail()
+    }
+    return ok
+}
+
+// §5.11.5. T-layer bits occupy the low 32 bits, four per embedded
+// layer. The next eight bits preserve the signalled M-layer map.
+pri func decoder.parse_ops_mlayer_info!(payload: roslice base.u8) base.u64 {
+    var map : base.u32
+    var j : base.u32
+    var v : base.u32
+    var info : base.u64
+    map = this.bits.f!(src: args.payload, n: 8)
+    info = ((map & 255) as base.u64) << 32
+    while j < 8 {
+        if (map & ((1 as base.u32) << j)) <> 0 {
+            v = this.bits.f!(src: args.payload, n: 4)
+            info |= ((v & 15) as base.u64) << (4 * j)
+        }
+        j += 1
+    }
+    return info
+}

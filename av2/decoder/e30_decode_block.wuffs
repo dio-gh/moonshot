@@ -1,0 +1,738 @@
+// Owner: TP. §5.20.4.1 decode_block( ) with add_neighbor, update_ibc_buffers
+// and ibc_buffer_index, update_ref_mv_count, the mode-info store writes of
+// decode_block, and the TC calling sequence (e50 protocol); §6.19.4.1
+// semantics.
+//
+// Order of operations (spec order): update_ibc_buffers, IBCCoded, chroma
+// availability, add_neighbor x4 (NPos / NPosBuf / NRefFrame / NIntra /
+// NSingle), mode_info( ), palette_tokens( ), TC set_block +
+// read_block_tx_size( ) (TreeType != CHROMA_PART) + reset_block_context( )
+// (skip_flag), the YModes / MiSizes / ... store, the chroma store,
+// compute_prediction( ) (no effect for intra blocks), residual( ) (TC), the
+// IsInters / Skips / SegmentIds / ... store.
+
+pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, frame: slice base.u8,
+        r: base.u32[..= 16448], c: base.u32[..= 16448], sub_size: base.u32[..= 29]) base.status {
+    var status : base.status
+    var bw4 : base.u32[..= 64]
+    var bh4 : base.u32[..= 64]
+    var start : base.u64
+    var limit : base.u64
+    var ref_start : base.u64
+    var ref_limit : base.u64
+    var wb : slice base.u8
+    var rs : slice base.u8
+    var mark_ibc : base.bool
+    var fuse : base.bool
+
+    if args.sub_size >= BLOCK_SIZES {
+        return "#bad AV2 bitstream"
+    }
+    if args.r >= this.tile.mi_rows {
+        return "#bad AV2 bitstream"
+    }
+    if args.c >= this.tile.mi_cols {
+        return "#bad AV2 bitstream"
+    }
+    this.tile.mi_row = args.r
+    this.tile.mi_col = args.c
+    this.tile.mi_size = args.sub_size
+    bw4 = NUM_4X4_BLOCKS_WIDE[args.sub_size]
+    bh4 = NUM_4X4_BLOCKS_HIGH[args.sub_size]
+    // §6.19.4.1: bw4 <= bh4 * MaxPbAspectRatio and bh4 <= bw4 * MaxPbAspectRatio.
+    if bw4 > (bh4 * this.tile.max_pb_aspect_ratio) {
+        return "#bad AV2 bitstream"
+    }
+    if bh4 > (bw4 * this.tile.max_pb_aspect_ratio) {
+        return "#bad AV2 bitstream"
+    }
+    status = this.update_ibc_buffers!(mi_row: args.r, mi_col: args.c)
+    if not status.is_ok() {
+        return status
+    }
+    // S1: IBCCoded (MI_F0_IBC_CODED, bit 0x80 of MI_OFF_FLAGS0) is read
+    // only by e37 ibc_local, reached only from tp_intrabc_mode_info!, whose
+    // two callers (e32, e38) require use_intrabc, which is only set when
+    // this.tile.allow_intrabc (a per-frame copy of fh.allow_intrabc). Every
+    // other FLAGS0 reader masks other bits (IS_INTER, SKIP, UV_CFL,
+    // UV_SMOOTH, REGION_INTRA), and the FLAGS0 writers of e30 keep bit 0x80.
+    // In an allow_intrabc frame this code is unchanged, and ibc_local reads
+    // only positions inside the current tile's superblock-aligned area,
+    // which tp_clear_ibc_coded! cleared at the start of the same tile
+    // (unconditionally), so marks skipped in earlier non-IBC frames can
+    // never be observed. In a frame without allow_intrabc no read happens.
+    // Statuses, pixels and all read state are unchanged. Kill switch:
+    // mark_ibc = true.
+    mark_ibc = this.tile.allow_intrabc
+    if mark_ibc {
+        this.tp_mark_ibc_coded!(workbuf: args.workbuf, bw4: bw4, bh4: bh4)
+    }
+    if this.tile.has_chroma {
+        this.tile.avail_u_chroma = this.tile.is_inside_minus(
+                r: this.tile.chroma_mi_row, c: this.tile.chroma_mi_col, dr: 1, dc: 0)
+        this.tile.avail_l_chroma = this.tile.is_inside_minus(
+                r: this.tile.chroma_mi_row, c: this.tile.chroma_mi_col, dr: 0, dc: 1)
+    } else {
+        this.tile.avail_u_chroma = false
+        this.tile.avail_l_chroma = false
+    }
+    this.tp_gather_neighbors!(workbuf: args.workbuf, bw4: bw4, bh4: bh4)
+    start = this.drv.off_mv
+    limit = start ~sat+ this.drv.len_mv
+    ref_start = this.drv.off_mvref
+    ref_limit = ref_start ~sat+ this.drv.len_mvref
+    if (start > limit) or (limit > args.workbuf.length()) or (limit > ref_start) or
+            (ref_start > ref_limit) or (ref_limit > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    wb = args.workbuf[start .. limit]
+    rs = args.workbuf[ref_start .. ref_limit]
+    this.mv.begin_block!(wb: wb, mi_row: args.r, mi_col: args.c,
+            mi_size: args.sub_size, chroma_mi_size: this.tile.chroma_mi_size,
+            has_chroma: this.tile.has_chroma, skip_mode: false, seg_skip_or_globalmv: false,
+            use_intrabc: false, avail_u: this.tile.avail_u, avail_l: this.tile.avail_l,
+            plane_start: this.tile.plane_start)
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+
+    status = this.tp_mode_info!(src: args.src, workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.tp_palette_tokens!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.tile.internal_error {
+        return "#bad AV2 bitstream"
+    }
+
+    status = this.tp_tc_set_block!(workbuf: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    if this.tile.tree_type <> CHROMA_PART {
+        status = this.read_block_tx_size!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.tile.skip_flag {
+        this.coeff.reset_block_context!(bw4: bw4, bh4: bh4)
+    }
+    fuse = (this.tile.plane_start == 0) and this.tile.has_chroma and
+            (this.tile.chroma_mi_row == this.tile.mi_row) and
+            (this.tile.chroma_mi_col == this.tile.mi_col) and
+            (this.tile.chroma_mi_size == args.sub_size)
+    if this.tile.plane_start == 0 {
+        this.tp_store_luma_modes!(workbuf: args.workbuf, bw4: bw4, bh4: bh4, fuse: fuse)
+    }
+    if this.tile.has_chroma and (not fuse) {
+        this.tp_store_chroma_modes!(workbuf: args.workbuf)
+    }
+
+    if not this.tile.is_inter {
+        this.mv.set_intra_block!()
+    }
+    if this.tile.plane_start == 0 {
+        this.mv.store_block!(wb: wb, is_inter: this.tile.is_inter, y_mode_intra: this.tile.y_mode)
+    }
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    // §5.20.7.22 uses the completed MI / MV grids for split chroma.
+    if this.tile.use_intrabc {
+        status = this.tp_intrabc_prediction!(store: args.frame, workbuf: args.workbuf)
+    } else if this.tile.is_inter {
+        status = this.make_inter_prediction!(work: args.workbuf, store: args.frame)
+    }
+    if not status.is_ok() {
+        return status
+    }
+
+    status = this.residual!(src: args.src, store: args.frame, work: args.workbuf)
+    if not status.is_ok() {
+        return status
+    }
+    if this.tile.allow_intrabc {
+        this.tp_confirm_ibc!(workbuf: args.workbuf)
+    }
+
+    this.mv.end_block!(is_inter: this.tile.is_inter, bru_active: this.tile.bru_mode == BRU_ACTIVE,
+            not_chroma_part: this.tile.tree_type <> CHROMA_PART)
+    if this.tile.plane_start == 0 {
+        this.tp_store_block_flags!(workbuf: args.workbuf, bw4: bw4, bh4: bh4)
+        // §7.22. The motion field consumes the same luma mask and
+        // per-4x4 refinement results as the reconstructed prediction.
+        start = this.drv.off_refine
+        limit = start ~sat+ this.drv.len_refine
+        if (start > limit) or (limit > args.workbuf.length()) {
+            return "#short AV2 output buffer"
+        }
+        status = this.mv.store_motion_field_block!(wb: wb,
+                rs: rs, refine: args.workbuf[start .. limit],
+                mask: this.mc_pred.mask[..], luma_use_optflow_refinement: this.refine.rf_flow)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.mv.internal_error {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// The e50 set_block! call for the current block.
+pri func decoder.tp_tc_set_block!(workbuf: roslice base.u8) base.status {
+    var status : base.status
+    var cmr : base.u32
+    var cmc : base.u32
+    var cms : base.u32
+    var fsc_c : base.u32
+
+    cmr = this.tile.mi_row
+    cmc = this.tile.mi_col
+    cms = this.tile.mi_size
+    fsc_c = 0
+    if this.tile.has_chroma {
+        cmr = this.tile.chroma_mi_row
+        cmc = this.tile.chroma_mi_col
+        cms = this.tile.chroma_mi_size
+        fsc_c = this.tile.mi_get(wb: args.workbuf, row: cmr, col: cmc, field: MI_OFF_FSC_MODE)
+    }
+    status = this.coeff.set_block!(
+            mi_row: this.tile.mi_row, mi_col: this.tile.mi_col, mi_size: this.tile.mi_size,
+            is_inter: this.tile.is_inter, skip_flag: this.tile.skip_flag, lossless: this.tile.lossless,
+            fsc_mode: this.tile.fsc_mode <> 0, chroma_fsc_mode: fsc_c <> 0,
+            has_chroma: this.tile.has_chroma, plane_start: this.tile.plane_start,
+            chroma_mi_row: cmr, chroma_mi_col: cmc, chroma_mi_size: cms,
+            y_mode: this.tile.y_mode, uv_mode: this.tile.uv_mode,
+            angle_delta_y: this.tile.angle_delta_y, angle_delta_uv: this.tile.angle_delta_uv,
+            mrl_index: this.tile.mrl_index)
+    return status
+}
+
+// IBCCoded[ r + y ][ c + x ] = 1 over the current block.
+pri func decoder.tp_mark_ibc_coded!(workbuf: slice base.u8, bw4: base.u32[..= 64], bh4: base.u32[..= 64]) {
+    var y : base.u32
+    var x : base.u32
+    var o : base.u64
+    var rec : slice base.u8
+
+    y = 0
+    while (y < 64) and (y < args.bh4) {
+        x = 0
+        while (x < 64) and (x < args.bw4),
+                inv y < 64,
+        {
+            o = this.tile.mi_offset(row: this.tile.mi_row + y, col: this.tile.mi_col + x)
+            if o <= args.workbuf.length() {
+                rec = args.workbuf[o ..]
+                if rec.length() >= 64 {
+                    rec[MI_OFF_FLAGS0] |= (MI_F0_IBC_CODED as base.u8)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// add_neighbor( nRow, nCol ) of §5.20.4.1 for non-negative coordinates.
+pri func decoder.tp_add_neighbor!(nrow: base.u32, ncol: base.u32) {
+    var inside : base.bool
+    var above_sb : base.bool
+    var k : base.u32[..= 2]
+
+    inside = this.tile.is_inside(r: args.nrow, c: args.ncol)
+    if not inside {
+        return nothing
+    }
+    above_sb = (this.tile.mi_row >> this.tile.sb_log2) <> (args.nrow >> this.tile.sb_log2)
+    k = this.tile.n_num
+    if (k < 2) and (not above_sb) {
+        this.tile.n_pos[k][0] = args.nrow.min(no_more_than: 16448)
+        this.tile.n_pos[k][1] = args.ncol.min(no_more_than: 16448)
+        this.tile.n_num = k + 1
+    }
+    k = this.tile.n_num_buf
+    if k < 2 {
+        this.tile.n_pos_buf[k][0] = args.nrow.min(no_more_than: 16448)
+        this.tile.n_pos_buf[k][1] = args.ncol.min(no_more_than: 16448)
+        this.tile.n_num_buf = k + 1
+    }
+}
+
+// The NNum / NPos / NNumBuf / NPosBuf / NRefFrame / NIntra / NSingle setup of
+// decode_block.
+pri func decoder.tp_gather_neighbors!(workbuf: roslice base.u8, bw4: base.u32[..= 64], bh4: base.u32[..= 64]) {
+    var r : base.u32[..= 16448]
+    var c : base.u32[..= 16448]
+    var n : base.u32
+    var pr : base.u32
+    var pc : base.u32
+    var v : base.u32
+    var f : base.u32
+    var r0 : base.u32
+    var o : base.u64
+    var rec : roslice base.u8
+
+    this.tile.n_num = 0
+    this.tile.n_num_buf = 0
+    r = this.tile.mi_row
+    c = this.tile.mi_col
+    if (c >= 1) and (args.bh4 >= 1) {
+        this.tp_add_neighbor!(nrow: (r + args.bh4) - 1, ncol: c - 1)
+    }
+    if (r >= 1) and (args.bw4 >= 1) {
+        this.tp_add_neighbor!(nrow: r - 1, ncol: (c + args.bw4) - 1)
+    }
+    if c >= 1 {
+        this.tp_add_neighbor!(nrow: r, ncol: c - 1)
+    }
+    if r >= 1 {
+        this.tp_add_neighbor!(nrow: r - 1, ncol: c)
+    }
+    n = 0
+    while n < 2 {
+        if n >= this.tile.n_num_buf {
+            break
+        }
+        pr = this.tile.n_pos_buf[n][0]
+        pc = this.tile.n_pos_buf[n][1]
+        // S4: one MI record lookup for the three fields instead of three
+        // mi_get calls. mi_get(row: pr, col: pc) returns rec[field] exactly
+        // when mi_offset(pr, pc) <= workbuf.length() and the record slice has
+        // at least 64 bytes, else 0; the three calls used the same (pr, pc),
+        // so they share one test, and nothing is written in between. The
+        // values given to n_ref_frame / n_intra / n_single are unchanged.
+        // Default all three fields to zero
+        // when the record is unavailable.
+        r0 = 0
+        v = 0
+        f = 0
+        o = this.tile.mi_offset(row: pr, col: pc)
+        if o <= args.workbuf.length() {
+            rec = args.workbuf[o ..]
+            if rec.length() >= 64 {
+                r0 = rec[MI_OFF_REF_FRAME_0] as base.u32
+                v = rec[MI_OFF_REF_FRAME_1] as base.u32
+                f = rec[MI_OFF_FLAGS0] as base.u32
+            }
+        }
+        this.tile.n_ref_frame[n][0] = r0.min(no_more_than: 255)
+        this.tile.n_ref_frame[n][1] = v.min(no_more_than: 255)
+        this.tile.n_intra[n] = (f & MI_F0_IS_INTER) == 0
+        // NSingle = !is_inter_ref_frame( NRefFrame[ n ][ 1 ] ).
+        this.tile.n_single[n] = (v == INTRA_FRAME) or (v == NONE_REF)
+        n += 1
+    }
+}
+
+// update_ibc_buffers( miRow, miCol ) of §5.20.4.1 (also the hook named in
+// STATUS.md for TC). BruModes[ bruRow ][ bruCol ] is read from the current
+// superblock row (bruRow is always in it when SbSize is BLOCK_64X64).
+pri func decoder.update_ibc_buffers!(mi_row: base.u32, mi_col: base.u32) base.status {
+    var buf_row : base.u32
+    var buf_col : base.u32
+    var cur_row : base.u32
+    var cur_col : base.u32
+    var blk : base.u32[..= 3]
+    var i : base.u32
+
+    buf_row = args.mi_row >> (IBC_BUFFER_SIZE_LOG2 - MI_SIZE_LOG2)
+    buf_col = args.mi_col >> (IBC_BUFFER_SIZE_LOG2 - MI_SIZE_LOG2)
+    cur_row = this.tile.ibc_buffer_cur_row
+    cur_col = this.tile.ibc_buffer_cur_col
+    if (buf_row <> cur_row) or (buf_col <> cur_col) {
+        // ibc_buffer_index( IBCBufferCurRow, IBCBufferCurCol ).
+        if this.tile.sb_size == BLOCK_64X64 {
+            blk = cur_col & 3
+        } else {
+            blk = (cur_col & 1) | ((cur_row & 1) << 1)
+        }
+        this.tile.ibc_buffer_row[blk] = cur_row
+        this.tile.ibc_buffer_col[blk] = cur_col
+        this.tile.ibc_buffer_valid[blk] = 1
+        if this.tile.sb_size == BLOCK_64X64 {
+            if (this.tile.sb_bru_modes[cur_col & 1023] as base.u32) == BRU_INACTIVE {
+                i = 0
+                while i < IBC_NUM_BUFFERS {
+                    this.tile.ibc_buffer_valid[i] = 0
+                    i += 1
+                }
+            }
+        }
+        this.tile.ibc_buffer_cur_row = buf_row
+        this.tile.ibc_buffer_cur_col = buf_col
+    }
+    return ok
+}
+
+// The first per-4x4 store loop of decode_block (PlaneStart == 0): IntraJointModes,
+// YModes, AngleDeltaYs, RefFrames, MiSizes[ 0 ], TipSizes16x16, LeftMiSizes[ 0 ],
+// AboveMiSizes[ 0 ], Mi{Col,Row}{Start,End}Grid (as tile indices), MiColBase[ 0 ],
+// MiRowBase[ 0 ] (== SubPu{Col,Row}Base[ 0 ]), CompGroupIdxs, InterpFilters.
+// Mvs / SubMvs belong to the MV module. SubPuSize[ 0 ] is
+// Max_Tx_Size_Rect[ MiSizes[ 0 ] ] and is not stored.
+pri func decoder.tp_store_luma_modes!(workbuf: slice base.u8, bw4: base.u32[..= 64], bh4: base.u32[..= 64], fuse: base.bool) {
+    var tip16 : base.bool
+    var w : base.u32
+    var h : base.u32
+    var y : base.u32
+    var x : base.u32
+    var o : base.u64
+    var rec : slice base.u8
+    var ijm : base.u8
+    var ym : base.u8
+    var ady : base.u8
+    var r0 : base.u8
+    var r1 : base.u8
+    var ms : base.u8
+    var tcol : base.u8
+    var trow : base.u8
+    var rlo : base.u8
+    var rhi : base.u8
+    var clo : base.u8
+    var chi : base.u8
+    var f1 : base.u8
+    var idx : base.u32
+    var uv_smooth : base.bool
+    var uv_cfl : base.bool
+    var set0 : base.u8
+    var cms8 : base.u8
+    var cqlo : base.u8
+    var cqhi : base.u8
+    var cseg : base.u8
+    var uvm : base.u8
+    var aduv : base.u8
+
+    w = args.bw4 * 4
+    h = args.bh4 * 4
+    if this.tile.enable_tip_refinemv {
+        tip16 = (w == 256) and (h == 256)
+    } else {
+        tip16 = (w >= 16) and (h >= 16)
+    }
+    ijm = (this.tile.intra_joint_mode & 0xFF) as base.u8
+    ym = (this.tile.y_mode & 0xFF) as base.u8
+    if this.tile.is_inter and (not this.tile.use_intrabc) {
+        ym = (this.mv.y_mode & 0xFF) as base.u8
+    }
+    ady = ((this.tile.angle_delta_y + (3 as base.i32)) as base.u32) as base.u8
+    r0 = (this.tile.ref_frame[0] & 0xFF) as base.u8
+    r1 = (this.tile.ref_frame[1] & 0xFF) as base.u8
+    ms = (this.tile.mi_size & 0xFF) as base.u8
+    tcol = (this.tile.tile_col & 0xFF) as base.u8
+    trow = (this.tile.tile_row & 0xFF) as base.u8
+    rlo = (this.tile.mi_row & 0xFF) as base.u8
+    rhi = ((this.tile.mi_row >> 8) & 0xFF) as base.u8
+    clo = (this.tile.mi_col & 0xFF) as base.u8
+    chi = ((this.tile.mi_col >> 8) & 0xFF) as base.u8
+    // B4 (blk5): the per-block chroma values, the same expressions as in
+    // tp_store_chroma_modes!. Under args.fuse chroma_mi_row / chroma_mi_col
+    // equal mi_row / mi_col, so its rlo / rhi / clo / chi are the ones above.
+    if args.fuse {
+        uv_smooth = (not this.tile.is_inter) and ((this.tile.uv_mode == SMOOTH_PRED) or
+                (this.tile.uv_mode == SMOOTH_V_PRED) or (this.tile.uv_mode == SMOOTH_H_PRED))
+        uv_cfl = (not this.tile.is_inter) and (this.tile.uv_mode == UV_CFL_PRED)
+        set0 = 0
+        if uv_smooth {
+            set0 |= MI_F0_UV_SMOOTH as base.u8
+        }
+        if uv_cfl {
+            set0 |= MI_F0_UV_CFL as base.u8
+        }
+        if this.tile.region_type == INTRA_REGION {
+            set0 |= MI_F0_REGION_INTRA as base.u8
+        }
+        cms8 = (this.tile.chroma_mi_size & 0xFF) as base.u8
+        cqlo = (this.tile.current_q_index & 0xFF) as base.u8
+        cqhi = ((this.tile.current_q_index >> 8) & 0xFF) as base.u8
+        cseg = (this.tile.segment_id & 0xFF) as base.u8
+        uvm = (this.tile.uv_mode & 0xFF) as base.u8
+        aduv = ((this.tile.angle_delta_uv + (3 as base.i32)) as base.u32) as base.u8
+    }
+
+    y = 0
+    while (y < 64) and (y < args.bh4) {
+        x = 0
+        while (x < 64) and (x < args.bw4),
+                inv y < 64,
+        {
+            o = this.tile.mi_offset(row: this.tile.mi_row + y, col: this.tile.mi_col + x)
+            if o <= args.workbuf.length() {
+                rec = args.workbuf[o ..]
+                if rec.length() >= 64 {
+                    rec[MI_OFF_INTRA_JOINT_MODE] = ijm
+                    rec[MI_OFF_Y_MODE] = ym
+                    rec[MI_OFF_ANGLE_DELTA_Y] = ady
+                    rec[MI_OFF_REF_FRAME_0] = r0
+                    rec[MI_OFF_REF_FRAME_1] = r1
+                    rec[MI_OFF_MI_SIZE] = ms
+                    f1 = rec[MI_OFF_FLAGS1] & (0xFF ^ (MI_F1_TIP_SIZE16 as base.u8))
+                    if tip16 {
+                        f1 |= MI_F1_TIP_SIZE16 as base.u8
+                    }
+                    rec[MI_OFF_FLAGS1] = f1
+                    rec[MI_OFF_TILE_COL] = tcol
+                    rec[MI_OFF_TILE_ROW] = trow
+                    rec[MI_OFF_MI_ROW_BASE_0] = rlo
+                    rec[MI_OFF_MI_ROW_BASE_0 + 1] = rhi
+                    rec[MI_OFF_MI_COL_BASE_0] = clo
+                    rec[MI_OFF_MI_COL_BASE_0 + 1] = chi
+                    if this.tile.is_inter {
+                        if not this.tile.use_intrabc {
+                            rec[MI_OFF_COMP_GROUP_IDX] = (this.tile.comp_group_idx & 1) as base.u8
+                        }
+                        rec[MI_OFF_INTERP_FILTER] = (this.mv.interp_filter & 7) as base.u8
+                    }
+                    if args.fuse {
+                        // B4: the tp_store_chroma_modes! record stores.
+                        rec[MI_OFF_MI_SIZE_CHROMA] = cms8
+                        rec[MI_OFF_MI_ROW_BASE_1] = rlo
+                        rec[MI_OFF_MI_ROW_BASE_1 + 1] = rhi
+                        rec[MI_OFF_MI_COL_BASE_1] = clo
+                        rec[MI_OFF_MI_COL_BASE_1 + 1] = chi
+                        rec[MI_OFF_FLAGS0] = (rec[MI_OFF_FLAGS0] &
+                                (0xFF ^ ((MI_F0_UV_SMOOTH | MI_F0_UV_CFL | MI_F0_REGION_INTRA) as base.u8))) | set0
+                        rec[MI_OFF_CHROMA_SEGMENT_ID] = cseg
+                        rec[MI_OFF_CHROMA_Q_INDEX] = cqlo
+                        rec[MI_OFF_CHROMA_Q_INDEX + 1] = cqhi
+                        rec[MI_OFF_UV_MODE] = uvm
+                        rec[MI_OFF_ANGLE_DELTA_UV] = aduv
+                    }
+                }
+            }
+            x += 1
+        }
+        idx = this.tile.left_index(y: this.tile.mi_row + y, plane: 0)
+        if idx < 64 {
+            this.tile.left_mi_sizes[0][idx] = ms
+            if args.fuse {
+                this.tile.left_mi_sizes[1][idx] = cms8
+            }
+        }
+        y += 1
+    }
+    x = 0
+    while (x < 64) and (x < args.bw4) {
+        idx = this.tile.above_index(x: this.tile.mi_col + x, plane: 0)
+        if idx < 1088 {
+            this.tile.above_mi_sizes[0][idx] = ms
+            if args.fuse {
+                this.tile.above_mi_sizes[1][idx] = cms8
+            }
+        }
+        x += 1
+    }
+}
+
+// The HasChroma store loop of decode_block: MiSizes[ 1 ], LeftMiSizes[ 1 ],
+// AboveMiSizes[ 1 ], MiColBase[ 1 ], MiRowBase[ 1 ] (== SubPu*Base[ 1 ]),
+// UVSmooth, UVCfls, RegionTypes, ChromaSegmentIds, ChromaQIndex, plus UVMode and
+// AngleDeltaUV for later stages. SubPuSize[ 1 ] is Max_Tx_Size_Rect[ MiSizes[ 1 ] ].
+pri func decoder.tp_store_chroma_modes!(workbuf: slice base.u8) {
+    var cms : base.u32[..= 29]
+    var cw4 : base.u32[..= 64]
+    var ch4 : base.u32[..= 64]
+    var uv_smooth : base.bool
+    var uv_cfl : base.bool
+    var set0 : base.u8
+    var y : base.u32
+    var x : base.u32
+    var o : base.u64
+    var rec : slice base.u8
+    var ms : base.u8
+    var rlo : base.u8
+    var rhi : base.u8
+    var clo : base.u8
+    var chi : base.u8
+    var qlo : base.u8
+    var qhi : base.u8
+    var seg : base.u8
+    var uvm : base.u8
+    var aduv : base.u8
+    var idx : base.u32
+
+    cms = this.tile.chroma_mi_size
+    cw4 = NUM_4X4_BLOCKS_WIDE[cms]
+    ch4 = NUM_4X4_BLOCKS_HIGH[cms]
+    uv_smooth = (not this.tile.is_inter) and ((this.tile.uv_mode == SMOOTH_PRED) or
+            (this.tile.uv_mode == SMOOTH_V_PRED) or (this.tile.uv_mode == SMOOTH_H_PRED))
+    uv_cfl = (not this.tile.is_inter) and (this.tile.uv_mode == UV_CFL_PRED)
+    set0 = 0
+    if uv_smooth {
+        set0 |= MI_F0_UV_SMOOTH as base.u8
+    }
+    if uv_cfl {
+        set0 |= MI_F0_UV_CFL as base.u8
+    }
+    if this.tile.region_type == INTRA_REGION {
+        set0 |= MI_F0_REGION_INTRA as base.u8
+    }
+    ms = (cms & 0xFF) as base.u8
+    rlo = (this.tile.chroma_mi_row & 0xFF) as base.u8
+    rhi = ((this.tile.chroma_mi_row >> 8) & 0xFF) as base.u8
+    clo = (this.tile.chroma_mi_col & 0xFF) as base.u8
+    chi = ((this.tile.chroma_mi_col >> 8) & 0xFF) as base.u8
+    qlo = (this.tile.current_q_index & 0xFF) as base.u8
+    qhi = ((this.tile.current_q_index >> 8) & 0xFF) as base.u8
+    seg = (this.tile.segment_id & 0xFF) as base.u8
+    uvm = (this.tile.uv_mode & 0xFF) as base.u8
+    aduv = ((this.tile.angle_delta_uv + (3 as base.i32)) as base.u32) as base.u8
+
+    y = 0
+    while (y < 64) and (y < ch4) {
+        x = 0
+        while (x < 64) and (x < cw4),
+                inv y < 64,
+        {
+            o = this.tile.mi_offset(row: this.tile.chroma_mi_row + y, col: this.tile.chroma_mi_col + x)
+            if o <= args.workbuf.length() {
+                rec = args.workbuf[o ..]
+                if rec.length() >= 64 {
+                    rec[MI_OFF_MI_SIZE_CHROMA] = ms
+                    rec[MI_OFF_MI_ROW_BASE_1] = rlo
+                    rec[MI_OFF_MI_ROW_BASE_1 + 1] = rhi
+                    rec[MI_OFF_MI_COL_BASE_1] = clo
+                    rec[MI_OFF_MI_COL_BASE_1 + 1] = chi
+                    rec[MI_OFF_FLAGS0] = (rec[MI_OFF_FLAGS0] &
+                            (0xFF ^ ((MI_F0_UV_SMOOTH | MI_F0_UV_CFL | MI_F0_REGION_INTRA) as base.u8))) | set0
+                    rec[MI_OFF_CHROMA_SEGMENT_ID] = seg
+                    rec[MI_OFF_CHROMA_Q_INDEX] = qlo
+                    rec[MI_OFF_CHROMA_Q_INDEX + 1] = qhi
+                    rec[MI_OFF_UV_MODE] = uvm
+                    rec[MI_OFF_ANGLE_DELTA_UV] = aduv
+                }
+            }
+            x += 1
+        }
+        idx = this.tile.left_index(y: this.tile.chroma_mi_row + y, plane: 0)
+        if idx < 64 {
+            this.tile.left_mi_sizes[1][idx] = ms
+        }
+        y += 1
+    }
+    x = 0
+    while (x < 64) and (x < cw4) {
+        idx = this.tile.above_index(x: this.tile.chroma_mi_col + x, plane: 0)
+        if idx < 1088 {
+            this.tile.above_mi_sizes[1][idx] = ms
+        }
+        x += 1
+    }
+}
+
+// The last per-4x4 store loop of decode_block (PlaneStart == 0): IsInters,
+// SkipModes, Skips, CwpIdxs, FscModes, UsesMrls, UsesAmvds, UseDip,
+// UseMostProbablePrecisions, MvPrecisions, MorphPreds, SegmentIds,
+// PaletteSizes, PaletteColors, MotionModes, LumaQIndex. WarpParams belong to
+// the MV module.
+pri func decoder.tp_store_block_flags!(workbuf: slice base.u8, bw4: base.u32[..= 64], bh4: base.u32[..= 64]) {
+    var set0 : base.u8
+    var set1 : base.u8
+    var keep0 : base.u8
+    var keep1 : base.u8
+    var mrl : base.u32[..= 2]
+    var mvp : base.u8
+    var y : base.u32
+    var x : base.u32
+    var o : base.u64
+    var rec : slice base.u8
+    var i : base.u32
+    var pc : base.u32
+    var psz : base.u32[..= 8]
+    var seg : base.u8
+    var qlo : base.u8
+    var qhi : base.u8
+
+    set0 = 0
+    if this.tile.is_inter {
+        set0 |= MI_F0_IS_INTER as base.u8
+    }
+    if this.tile.skip_mode {
+        set0 |= MI_F0_SKIP_MODE as base.u8
+    }
+    if this.tile.skip_flag {
+        set0 |= MI_F0_SKIP as base.u8
+    }
+    if this.tile.use_intrabc {
+        set0 |= MI_F0_USE_INTRABC as base.u8
+    }
+    keep0 = 0xFF ^ ((MI_F0_IS_INTER | MI_F0_SKIP_MODE | MI_F0_SKIP | MI_F0_USE_INTRABC) as base.u8)
+    mrl = 0
+    if this.tile.mrl_index > 0 {
+        mrl = 1
+        if this.tile.mrl_sec_index <> 0 {
+            mrl = 2
+        }
+    }
+    set1 = (mrl << MI_F1_USES_MRL_SHIFT) as base.u8
+    if this.tile.use_amvd {
+        set1 |= MI_F1_USES_AMVD as base.u8
+    }
+    if this.tile.use_dip {
+        set1 |= MI_F1_USE_DIP as base.u8
+    }
+    if this.tile.use_most_probable_precision {
+        set1 |= MI_F1_USE_MPP as base.u8
+    }
+    if this.tile.use_intrabc and this.tile.morph_pred {
+        set1 |= MI_F1_MORPH_PRED as base.u8
+    }
+    keep1 = 0xFF ^ ((MI_F1_MORPH_PRED | MI_F1_USE_DIP | MI_F1_USES_AMVD | MI_F1_USE_MPP |
+            ((3 as base.u32) << MI_F1_USES_MRL_SHIFT)) as base.u8)
+    if this.tile.use_intrabc {
+        mvp = (this.tile.frame_mv_precision & 7) as base.u8
+    } else {
+        mvp = (this.tile.mv_precision & 7) as base.u8
+    }
+    psz = this.tile.palette_size_y
+    seg = (this.tile.segment_id & 0xFF) as base.u8
+    qlo = (this.tile.current_q_index & 0xFF) as base.u8
+    qhi = ((this.tile.current_q_index >> 8) & 0xFF) as base.u8
+
+    y = 0
+    while (y < 64) and (y < args.bh4) {
+        x = 0
+        while (x < 64) and (x < args.bw4),
+                inv y < 64,
+        {
+            o = this.tile.mi_offset(row: this.tile.mi_row + y, col: this.tile.mi_col + x)
+            if o <= args.workbuf.length() {
+                rec = args.workbuf[o ..]
+                if rec.length() >= 64 {
+                    rec[MI_OFF_FLAGS0] = (rec[MI_OFF_FLAGS0] & keep0) | set0
+                    rec[MI_OFF_FLAGS1] = (rec[MI_OFF_FLAGS1] & keep1) | set1
+                    rec[MI_OFF_CWP_IDX] = ((this.mv.cwp_idx as base.i64) + 16) as base.u8
+                    rec[MI_OFF_FSC_MODE] = (this.tile.fsc_mode & 1) as base.u8
+                    rec[MI_OFF_MV_PRECISION] = mvp
+                    rec[MI_OFF_SEGMENT_ID] = seg
+                    rec[MI_OFF_PALETTE_SIZE] = (psz & 0xFF) as base.u8
+                    i = 0
+                    while i < 8,
+                            inv x < 64,
+                            inv y < 64,
+                            inv rec.length() >= 64,
+                    {
+                        if i >= psz {
+                            break
+                        }
+                        pc = this.tile.palette_colors_y[i]
+                        rec[MI_OFF_PALETTE_COLORS + ((i as base.u64) * 2)] = (pc & 0xFF) as base.u8
+                        rec[MI_OFF_PALETTE_COLORS + ((i as base.u64) * 2) + 1] = ((pc >> 8) & 0xFF) as base.u8
+                        i += 1
+                    }
+                    rec[MI_OFF_MOTION_MODE] = (this.tile.motion_mode & 0xFF) as base.u8
+                    rec[MI_OFF_LUMA_Q_INDEX] = qlo
+                    rec[MI_OFF_LUMA_Q_INDEX + 1] = qhi
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+

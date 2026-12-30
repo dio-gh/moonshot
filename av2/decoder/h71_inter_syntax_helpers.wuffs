@@ -1,0 +1,569 @@
+// Pure helper functions of the §5.20.7 inter
+// syntax (all names prefixed syn_ so that they never collide with the MV
+// prediction processes of h40/h50), the symbol read wrappers, and the
+// §5.20.7.10 - §5.20.7.12 reference frame syntax with its §8.3.2 contexts.
+
+// §5.20.7.13 Tip_Pred_Index_To_Mode[ 2 ] (§5.20.7.6).
+pri const TIP_PRED_INDEX_TO_MODE : roarray[2] base.u32[..= 24] = [14, 16]
+
+// ---------------------------------------------------------------------------
+// Symbol wrappers (S() and L(n) of §4.10.3 / §8.2).
+// ---------------------------------------------------------------------------
+
+// S() for the CDF in pool row `row` with n symbols. An out-of-range row is an
+// internal error (sticky mv.internal_error) and reads nothing.
+pri func decoder.mv_sym!(src: roslice base.u8, row: base.u32, n: base.u32[2 ..= 8]) base.u32[..= 7] {
+    var r : base.u32[..= 2129]
+    var v : base.u32[..= 7]
+    if args.row >= CDF_ROWS {
+        this.mv.internal_error = true
+        return 0
+    }
+    r = args.row
+    v = this.sym.read_symbol!(src: args.src,
+            cdf: this.cdf.tile[r][..] as ptr array[9] base.u16, n: args.n)
+    return v
+}
+
+// S() of a boolean element.
+pri func decoder.mv_bool!(src: roslice base.u8, row: base.u32) base.bool {
+    var v : base.u32[..= 7]
+    v = this.mv_sym!(src: args.src, row: args.row, n: 2)
+    return v <> 0
+}
+
+// L(1).
+pri func decoder.mv_bit!(src: roslice base.u8) base.u32[..= 1] {
+    var v : base.u32
+    v = this.sym.read_literal!(src: args.src, n: 1)
+    return v & 1
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers on mv_state (spec functions of §5.20.7.6 - §5.20.7.19).
+// ---------------------------------------------------------------------------
+
+// Block_Width[ MiSize ] / Block_Height[ MiSize ].
+pri func mv_state.syn_bw() base.u32[..= 256] {
+    return NUM_4X4_BLOCKS_WIDE[this.mi_size] * 4
+}
+
+pri func mv_state.syn_bh() base.u32[..= 256] {
+    return NUM_4X4_BLOCKS_HIGH[this.mi_size] * 4
+}
+
+// Min( Block_Width, Block_Height ) >= 8.
+pri func mv_state.syn_large() base.bool {
+    return (NUM_4X4_BLOCKS_WIDE[this.mi_size] >= 2) and (NUM_4X4_BLOCKS_HIGH[this.mi_size] >= 2)
+}
+
+// is_thin_4xn_nx4_block( ) of §5.20.7.14.
+pri func mv_state.syn_is_thin() base.bool {
+    var w : base.u32[..= 256]
+    var h : base.u32[..= 256]
+    w = this.syn_bw()
+    h = this.syn_bh()
+    return ((w == 4) and (h >= 16)) or ((h == 4) and (w >= 16))
+}
+
+// is_comp_ref_allowed( ) of §5.20.5.9.
+pri func mv_state.syn_is_comp_ref_allowed() base.bool {
+    return this.syn_large() or this.syn_is_thin()
+}
+
+// has_nearmv( mode ) of §5.20.7.6.
+pri func mv_state.syn_has_nearmv(m: base.u32) base.bool {
+    return (args.m == NEARMV) or (args.m == NEAR_NEARMV) or (args.m == NEAR_NEWMV) or (args.m == NEW_NEARMV)
+}
+
+// has_newmv( mode ) of §5.20.7.6.
+pri func mv_state.syn_has_newmv(m: base.u32) base.bool {
+    return (args.m == NEWMV) or (args.m == NEW_NEWMV) or (args.m == NEAR_NEWMV) or
+            (args.m == NEW_NEARMV) or (args.m == WARP_NEWMV) or (args.m == JOINT_NEWMV)
+}
+
+// has_second_drl( mode ) of §5.20.7.6.
+pri func mv_state.syn_has_second_drl(m: base.u32) base.bool {
+    return ((args.m == NEAR_NEARMV) or (args.m == NEAR_NEWMV)) and (not this.skip_mode) and (not this.use_optflow)
+}
+
+// allow_amvd_mode( mode ) of §5.20.7.6.
+pri func mv_state.syn_allow_amvd_mode(m: base.u32) base.bool {
+    return this.enable_adaptive_mvd and ((args.m == NEWMV) or (args.m == NEW_NEWMV) or
+            (args.m == NEAR_NEWMV) or (args.m == NEW_NEARMV) or (args.m == JOINT_NEWMV))
+}
+
+// Abs( get_relative_dist( a, b ) ).
+pri func mv_state.syn_abs_dist(a: base.i32, b: base.i32) base.u32[..= 127] {
+    var d : base.i64[-127 ..= 127]
+    d = this.get_relative_dist(a: args.a, b: args.b) as base.i64
+    if d < 0 {
+        return (0 - d) as base.u32
+    }
+    return d as base.u32
+}
+
+// is_same_side( ) of §5.20.7.13.
+pri func mv_state.syn_is_same_side() base.bool {
+    var d0 : base.i64
+    var d1 : base.i64
+    d0 = this.fdist(r: this.ref_frame[0]) as base.i64
+    d1 = this.fdist(r: this.ref_frame[1]) as base.i64
+    return ((d0 < 0) and (d1 < 0)) or ((d0 > 0) and (d1 > 0))
+}
+
+// V1: is_scaled( refFrame, checkRestricted ) of §5.20.7.14 (h20 is_scaled)
+// without its two 64-bit divisions. The early returns are copied verbatim.
+// Then d = fw (resp. fh) satisfies 1 <= d <= 0xFFFF_FFFF and h20 computes
+// x_scale = floor( N / d ) with N = ( RefFrameWidth << 14 ) + ( d / 2 ),
+// N < 2^47 (no wrap). For integers N >= 0, d >= 1: floor( N / d ) == 16384
+// iff 16384 * d <= N < 16385 * d. Both products are < 2^47, so
+// ( x_scale <> 16384 ) == ( ( nx < fw * 16384 ) or ( nx >= fw * 16385 ) ),
+// likewise for y. The function is pure, so it returns exactly what
+// is_scaled returns for every input. Used by the syntax gates of h70 (BAWP)
+// and h71 (opfl / refinemv); h88 and k6h keep is_scaled.
+// Kill switch: make the body `return this.is_scaled(r: args.r,
+// check_restricted: args.check_restricted)` (then drop the unused vars).
+pri func mv_state.syn_is_scaled(r: base.u32, check_restricted: base.bool) base.bool {
+    var idx : base.u32[..= 15]
+    var nx : base.u64
+    var ny : base.u64
+    var fw : base.u64[..= 0xFFFF_FFFF]
+    var fh : base.u64[..= 0xFFFF_FFFF]
+
+    if args.r >= 8 {
+        return false
+    }
+    if args.check_restricted and (this.order_hints[args.r] == (0 - 1)) {
+        return true
+    }
+    idx = this.ref_frame_idx[args.r]
+    fw = this.frame_width as base.u64
+    fh = this.frame_height as base.u64
+    if (fw == 0) or (fh == 0) {
+        return false
+    }
+    nx = ((this.ref_frame_width[idx] as base.u64) << 14) + (fw / 2)
+    ny = ((this.ref_frame_height[idx] as base.u64) << 14) + (fh / 2)
+    return (nx < (fw * 16384)) or (nx >= (fw * 16385)) or (ny < (fh * 16384)) or (ny >= (fh * 16385))
+}
+
+// opfl_allowed_for_refs( RefFrame ) of §5.20.7.6.
+pri func mv_state.syn_opfl_allowed_for_refs() base.bool {
+    var d0 : base.i32[-127 ..= 127]
+    var d1 : base.i32[-127 ..= 127]
+    var a : base.bool
+    var b : base.bool
+    if this.frame_type == SWITCH_FRAME {
+        return false
+    }
+    // V1: syn_is_scaled == is_scaled (pure, see above).
+    if this.syn_is_scaled(r: this.ref_frame[0], check_restricted: true) or
+            this.syn_is_scaled(r: this.ref_frame[1], check_restricted: true) {
+        return false
+    }
+    d0 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: this.ref_frame[0]))
+    d1 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: this.ref_frame[1]))
+    a = (d0 as base.i64) <= 0
+    b = (d1 as base.i64) <= 0
+    return (a and (not b)) or ((not a) and b)
+}
+
+// is_refinemv_allowed_mode( ) of §5.20.7.17.
+pri func mv_state.syn_is_refinemv_allowed_mode() base.bool {
+    if this.skip_mode or (this.y_mode == GLOBAL_GLOBALMV) or (this.motion_mode <> SIMPLE) {
+        return false
+    }
+    if (this.opfl_refine_type == REFINE_SWITCHABLE) and this.syn_has_newmv(m: this.y_mode) and
+            (not this.use_optflow) {
+        return false
+    }
+    return true
+}
+
+// is_switchable_refinemv( ) of §5.20.7.17.
+pri func mv_state.syn_is_switchable_refinemv() base.bool {
+    if this.y_mode == NEAR_NEARMV {
+        return false
+    }
+    if (this.y_mode == JOINT_NEWMV) and this.use_optflow and (this.opfl_refine_type == REFINE_SWITCHABLE) {
+        return false
+    }
+    return true
+}
+
+// is_refinemv_allowed_reference( RefFrame ) of §5.20.7.17.
+pri func mv_state.syn_is_refinemv_allowed_reference() base.bool {
+    var d0 : base.i32[-127 ..= 127]
+    var d1 : base.i32[-127 ..= 127]
+    if this.frame_type == SWITCH_FRAME {
+        return false
+    }
+    // V1: syn_is_scaled == is_scaled (pure, see syn_is_scaled).
+    if this.syn_is_scaled(r: this.ref_frame[0], check_restricted: true) or
+            this.syn_is_scaled(r: this.ref_frame[1], check_restricted: true) {
+        return false
+    }
+    d0 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: this.ref_frame[0]))
+    d1 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: this.ref_frame[1]))
+    return (d0 <> 0) and ((d0 as base.i64) == (0 - (d1 as base.i64)))
+}
+
+// needs_interp_filter( ) of §5.20.7.6.
+pri func mv_state.syn_needs_interp_filter() base.bool {
+    var large : base.bool
+    large = this.syn_large()
+    if this.motion_mode >= LOCALWARP {
+        return false
+    } else if large and (this.y_mode == GLOBALMV) {
+        return false
+    } else if large and (this.y_mode == GLOBAL_GLOBALMV) {
+        return false
+    }
+    return true
+}
+
+// is_mvd_sign_derive_allowed( isCompound ) of §5.20.7.13.
+pri func mv_state.syn_is_mvd_sign_derive_allowed(is_compound: base.bool) base.bool {
+    if this.use_intrabc or (not this.enable_mvd_sign_derive) or (this.motion_mode <> SIMPLE) or
+            this.is_adaptive_mvd or this.skip_mode or this.allow_screen_content_tools or
+            (this.frame_mv_precision > MV_PRECISION_QUARTER_PEL) or
+            (this.mv_precision >= MV_PRECISION_QUARTER_PEL) or this.syn_has_nearmv(m: this.y_mode) {
+        return false
+    }
+    if args.is_compound {
+        return this.ref_mv_idx == 0
+    }
+    return true
+}
+
+// get_mode( refList, baseList ) of §5.20.7.19.
+pri func mv_state.syn_get_mode(ref_list: base.u32, base_list: base.u32) base.u32[..= 24] {
+    var m : base.u32[..= 24]
+    m = this.y_mode
+    if m == JOINT_NEWMV {
+        if args.ref_list == args.base_list {
+            return NEWMV
+        }
+        return NEARMV
+    } else if args.ref_list == 0 {
+        if (m == NEW_NEWMV) or (m == NEW_NEARMV) {
+            return NEWMV
+        } else if m < NEAR_NEARMV {
+            return m
+        } else if (m == NEAR_NEARMV) or (m == NEAR_NEWMV) {
+            return NEARMV
+        }
+        return GLOBALMV
+    }
+    if (m == NEW_NEWMV) or (m == NEAR_NEWMV) {
+        return NEWMV
+    } else if (m == NEAR_NEARMV) or (m == NEW_NEARMV) {
+        return NEARMV
+    }
+    return GLOBALMV
+}
+
+// check_backward( refFrame ) of §8.3.2 (comp_mode).
+pri func mv_state.syn_check_backward(r: base.u32) base.bool {
+    if args.r == TIP_FRAME {
+        return true
+    }
+    return this.is_inter_ref(r: args.r) and ((this.fdist(r: args.r) as base.i64) < 0)
+}
+
+// count_refs( frameType ) of §8.3.2 (comp_ref).
+pri func mv_state.syn_count_refs(t: base.u32) base.u32[..= 4] {
+    var c : base.u32
+    var n : base.u32
+    n = 0
+    while n < 2 {
+        if n >= this.nnum_buf {
+            break
+        }
+        if this.n_ref_frame[n][0] == args.t {
+            c ~sat+= 1
+        }
+        if this.n_ref_frame[n][1] == args.t {
+            c ~sat+= 1
+        }
+        n += 1
+    }
+    return c.min(no_more_than: 4)
+}
+
+// The ctx of comp_ref / single_ref (§8.3.2) for reference ref.
+// V2: next_count was the sum of syn_count_refs( i ) over every i with
+// r < i < Min( 8, NumTotalRefs ) (i = r ~sat+ 1 never wraps below 8, and
+// NumTotalRefs <= 7 by its type). Each NRefFrame value v (n < NNumBuf,
+// both lists) adds 1 to exactly one count_refs( i ), the one with i == v,
+// so that sum is the number of values with r < v < NumTotalRefs. It is at
+// most 4, so neither ~sat+ ever saturated. One pass over the at most 4
+// values replaces the up to 7 count_refs scans per symbol; this_count is
+// unchanged.
+pri func mv_state.syn_ref_ctx(r: base.u32) base.u32[..= 2] {
+    var this_count : base.u32[..= 4]
+    var next_count : base.u32
+    var n : base.u32
+    var v0 : base.u32[..= 255]
+    var v1 : base.u32[..= 255]
+    this_count = this.syn_count_refs(t: args.r)
+    n = 0
+    while n < 2 {
+        if n >= this.nnum_buf {
+            break
+        }
+        v0 = this.n_ref_frame[n][0]
+        v1 = this.n_ref_frame[n][1]
+        if (v0 > args.r) and (v0 < this.num_total_refs) {
+            next_count ~sat+= 1
+        }
+        if (v1 > args.r) and (v1 < this.num_total_refs) {
+            next_count ~sat+= 1
+        }
+        n += 1
+    }
+    if (this_count as base.u32) == next_count {
+        return 1
+    } else if (this_count as base.u32) < next_count {
+        return 0
+    }
+    return 2
+}
+
+// Number of NPos neighbors (§5.20.4.1) whose flags byte has `mask` set.
+pri func mv_state.syn_npos_flag_count(wb: roslice base.u8, mask: base.u32) base.u32[..= 2] {
+    var c : base.u32[..= 2]
+    var n : base.u32
+    n = 0
+    while n < 2 {
+        if n >= this.nnum {
+            break
+        }
+        if this.mi_flag(wb: args.wb, row: this.npos_row[n] as base.i32,
+                col: this.npos_col[n] as base.i32, mask: args.mask) {
+            if c < 2 {
+                c += 1
+            }
+        }
+        n += 1
+    }
+    return c
+}
+
+// ---------------------------------------------------------------------------
+// §5.20.7.10 - §5.20.7.12 reference frames.
+// ---------------------------------------------------------------------------
+
+// skip_mode_frames( ) of §5.20.7.10 -> mv.ref_frame.
+pri func mv_state.syn_skip_mode_frames!() {
+    var n : base.u32
+    var r0 : base.u32[..= 255]
+    var r1 : base.u32[..= 255]
+    n = 0
+    while n < 2 {
+        if n >= this.nnum_buf {
+            break
+        }
+        r0 = this.n_ref_frame[n][0]
+        r1 = this.n_ref_frame[n][1]
+        if r0 == TIP_FRAME {
+            this.ref_frame[0] = this.closest_past.min(no_more_than: this.closest_future)
+            this.ref_frame[1] = this.closest_past.max(no_less_than: this.closest_future)
+            return nothing
+        }
+        if this.is_inter_ref(r: r0) and this.is_inter_ref(r: r1) {
+            this.ref_frame[0] = r0
+            this.ref_frame[1] = r1
+            return nothing
+        }
+        if this.is_inter_ref(r: r0) {
+            break
+        }
+        n += 1
+    }
+    this.ref_frame[0] = this.skip_mode_frame[0]
+    this.ref_frame[1] = this.skip_mode_frame[1]
+}
+
+// read_single_ref( ) of §5.20.7.12 -> mv.ref_frame[ 0 ].
+pri func decoder.mv_read_single_ref!(src: roslice base.u8) {
+    var r : base.u32
+    var ctx : base.u32[..= 2]
+    var b : base.bool
+    r = 0
+    while r < 6 {
+        if (r + 1) >= this.mv.num_total_refs {
+            break
+        }
+        ctx = this.mv.syn_ref_ctx(r: r)
+        b = this.mv_bool!(src: args.src, row: CDF_SINGLE_REF + (ctx * 6) + r)
+        if b {
+            this.mv.ref_frame[0] = r
+            return nothing
+        }
+        r += 1
+    }
+    this.mv.ref_frame[0] = this.mv.num_total_refs ~sat- 1
+}
+
+// read_compound_ref( ) of §5.20.7.11 -> mv.ref_frame[ 0 .. 1 ]. The spec's
+// "ref--" (choose the same reference twice) is a repeat of the same ref.
+pri func decoder.mv_read_compound_ref!(src: roslice base.u8) {
+    var ntr : base.u32[..= 7]
+    var nsrc : base.u32[..= 7]
+    var r : base.u32
+    var n_found : base.u32
+    var iter : base.u32
+    var comp_ref : base.bool
+    var ctx : base.u32[..= 2]
+    var bit_type : base.u32[..= 1]
+    var a : base.bool
+    var b : base.bool
+
+    ntr = this.mv.num_total_refs
+    nsrc = this.mv.num_same_ref_compound
+    this.mv.ref_frame[0] = ntr ~sat- 1
+    this.mv.ref_frame[1] = ntr ~sat- 1
+    while iter < 16 {
+        if r >= 6 {
+            break
+        }
+        if (r + 1) >= ntr {
+            break
+        }
+        if n_found >= 2 {
+            break
+        }
+        if (n_found == 0) and (r == 2) {
+            comp_ref = true
+        } else if (n_found == 0) and ((r + 1) >= nsrc) and ((r + 1) == (ntr ~sat- 1)) {
+            comp_ref = true
+        } else {
+            ctx = this.mv.syn_ref_ctx(r: r)
+            if n_found == 0 {
+                comp_ref = this.mv_bool!(src: args.src, row: CDF_COMP_REF_0 + (ctx * 6) + r)
+            } else {
+                a = (this.mv.fdist(r: this.mv.ref_frame[0]) as base.i64) >= 0
+                b = (this.mv.fdist(r: r) as base.i64) >= 0
+                bit_type = 0
+                if (a and (not b)) or ((not a) and b) {
+                    bit_type = 1
+                }
+                comp_ref = this.mv_bool!(src: args.src,
+                        row: CDF_COMP_REF_1 + (((ctx * 2) + bit_type) * 6) + r)
+            }
+        }
+        if comp_ref {
+            this.mv.ref_frame[n_found] = r
+            n_found += 1
+            if r < nsrc {
+                // ref-- followed by the loop's ref++: try the same ref again.
+                iter += 1
+                continue
+            }
+        }
+        r += 1
+        iter += 1
+    }
+}
+
+// read_ref_frames( ) of §5.20.7.10 -> mv.ref_frame, mv.tip_mode.
+pri func decoder.mv_read_ref_frames!(src: roslice base.u8) base.status {
+    var bw4 : base.u32[..= 64]
+    var bh4 : base.u32[..= 64]
+    var ctx : base.u32
+    var n : base.u32
+    var cm : base.bool
+    var ns0 : base.bool
+    var ns1 : base.bool
+    var r00 : base.u32[..= 255]
+    var r10 : base.u32[..= 255]
+    var cb0 : base.bool
+    var cb1 : base.bool
+
+    this.mv.tip_mode = false
+    if this.mv.skip_mode {
+        this.mv.syn_skip_mode_frames!()
+        return ok
+    }
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.mv.mi_size]
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.mv.mi_size]
+    if (this.mv.tip_frame_mode <> TIP_FRAME_DISABLED) and (bw4 >= 2) and (bh4 >= 2) and
+            (this.mv.mi_size == this.mv.chroma_mi_size) {
+        ctx = 0
+        n = 0
+        while n < 2 {
+            if n >= this.mv.nnum_buf {
+                break
+            }
+            if this.mv.n_ref_frame[n][0] == TIP_FRAME {
+                ctx ~sat+= 1
+            }
+            n += 1
+        }
+        this.mv.tip_mode = this.mv_bool!(src: args.src, row: CDF_TIP_MODE + ctx.min(no_more_than: 2))
+        if this.mv.tip_mode {
+            this.mv.ref_frame[0] = TIP_FRAME
+            this.mv.ref_frame[1] = NONE_REF
+            return ok
+        }
+    }
+    if this.mv.seg_skip_or_globalmv {
+        this.mv.ref_frame[0] = this.mv.skip_seg_frame
+        this.mv.ref_frame[1] = NONE_REF
+        return ok
+    }
+    if this.mv.num_total_refs == 0 {
+        return "#bad AV2 bitstream"
+    }
+    cm = false
+    if this.mv.reference_select and this.mv.syn_is_comp_ref_allowed() {
+        // comp_mode ctx (§8.3.2).
+        ns0 = this.mv.n_single[0]
+        ns1 = this.mv.n_single[1]
+        r00 = this.mv.n_ref_frame[0][0]
+        r10 = this.mv.n_ref_frame[1][0]
+        if this.mv.nnum_buf == 2 {
+            if ns0 and ns1 {
+                ctx = 0
+                cb0 = this.mv.syn_check_backward(r: r00)
+                cb1 = this.mv.syn_check_backward(r: r10)
+                if (cb0 and (not cb1)) or ((not cb0) and cb1) {
+                    ctx = 1
+                }
+            } else if ns0 {
+                ctx = 2
+                if this.mv.syn_check_backward(r: r00) or this.mv.n_intra[0] {
+                    ctx = 3
+                }
+            } else if ns1 {
+                ctx = 2
+                if this.mv.syn_check_backward(r: r10) or this.mv.n_intra[1] {
+                    ctx = 3
+                }
+            } else {
+                ctx = 4
+            }
+        } else if this.mv.nnum_buf == 1 {
+            if ns0 {
+                ctx = 0
+                if this.mv.syn_check_backward(r: r00) {
+                    ctx = 1
+                }
+            } else {
+                ctx = 3
+            }
+        } else {
+            ctx = 1
+        }
+        cm = this.mv_bool!(src: args.src, row: CDF_COMP_MODE + ctx.min(no_more_than: 4))
+    }
+    if cm {
+        this.mv_read_compound_ref!(src: args.src)
+    } else {
+        this.mv_read_single_ref!(src: args.src)
+        this.mv.ref_frame[1] = NONE_REF
+    }
+    return ok
+}

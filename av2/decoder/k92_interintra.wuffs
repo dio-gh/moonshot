@@ -1,0 +1,108 @@
+// §5.20.7.22. The intra prediction is made first. The inter predictor
+// lives in a separate work buffer, so the destination can serve as
+// IntraPred until the final blend without an extra copy.
+pri func decoder.mc_intra!(store: slice base.u8, work: roslice base.u8, plane: base.u32[..= 2],
+        row: base.u32, col: base.u32, x: base.u32, y: base.u32,
+        sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var begin : base.u64
+    var end : base.u64
+    var dst : slice base.u8
+    var mode : base.u32
+    var r : base.u32
+    var c : base.u32
+    var lw : base.u32
+    var lh : base.u32
+    var n : base.u32
+    var rt : base.u32
+    var bl : base.u32
+    var ok1 : base.bool
+    var left : base.bool
+    var above : base.bool
+    if (this.tile.sb_size4 < 16) or (args.work.length() < this.tile.wb_len) or
+            (this.tile.mi_size >= BLOCK_SIZES) or
+            (MI_WIDTH_LOG2[this.tile.mi_size] < args.sub_x) or (MI_HEIGHT_LOG2[this.tile.mi_size] < args.sub_y) {
+        return "#bad AV2 call sequence"
+    }
+    lw = (MI_WIDTH_LOG2[this.tile.mi_size] + 2) - args.sub_x
+    lh = (MI_HEIGHT_LOG2[this.tile.mi_size] + 2) - args.sub_y
+    if (lw < 2) or (lw > 6) or (lh < 2) or (lh > 6) {
+        return "#bad AV2 bitstream"
+    }
+    begin = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane, x: 0, y: 0)
+    end = this.fs.offset(cell: this.fs.cur_cell, plane: 0, x: 0, y: 0) ~sat+ this.fs.cell_bytes
+    if args.plane < 2 {
+        end = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane + 1, x: 0, y: 0)
+    }
+    if (begin > end) or (end > args.store.length()) {
+        return "#bad AV2 call sequence"
+    }
+    dst = args.store[begin .. end]
+    mode = this.mv.interintra_mode
+    if mode == II_SMOOTH_PRED {
+        mode = INTRA_SMOOTH_PRED
+    }
+    ok1 = this.ip.set_sequence!(bit_depth: this.tile.bit_depth,
+            subsampling_x: this.tile.subsampling_x, subsampling_y: this.tile.subsampling_y,
+            sb_size_log2: this.tile.sb_log2 + 2, enable_ibp: this.seq.enable_ibp,
+            enable_intra_edge_filter: this.seq.enable_intra_edge_filter,
+            cfl_ds_filter_index: this.seq.cfl_ds_filter_index)
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    ok1 = this.ip.set_frame!(mi_cols: this.tile.mi_cols, mi_rows: this.tile.mi_rows)
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    ok1 = this.ip.set_tile!(mi_col_end: this.tile.mi_col_end, mi_row_end: this.tile.mi_row_end)
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    ok1 = this.ip.set_block!(is_inter: true, mi_row: this.tile.mi_row,
+            filter_type_above_y: this.tile.ip_smooth(work: args.work, chroma: false, above: true),
+            filter_type_left_y: this.tile.ip_smooth(work: args.work, chroma: false, above: false),
+            filter_type_above_uv: this.tile.ip_smooth(work: args.work, chroma: true, above: true),
+            filter_type_left_uv: this.tile.ip_smooth(work: args.work, chroma: true, above: false))
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    ok1 = this.ip.set_luma_mode_info!(angle_delta_y: 0, mrl_index: 0, mrl_sec_index: false,
+            use_dip: false, dip_mode: 0, dip_transpose: false)
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    left = this.tile.avail_l
+    above = this.tile.avail_u
+    if args.plane > 0 {
+        left = this.tile.avail_l_chroma
+        above = this.tile.avail_u_chroma
+        ok1 = this.ip.set_chroma_mode_info!(uv_mode: mode, angle_delta_uv: 0,
+                cfl_index: 0, cfl_alpha_u: 0, cfl_alpha_v: 0, cfl_mh_dir: 0,
+                avail_u_chroma: above, avail_l_chroma: left)
+        if not ok1 {
+            return "#bad AV2 bitstream"
+        }
+    }
+    r = (args.row & (this.tile.sb_size4 ~sat- 1)) >> args.sub_y
+    c = (args.col & (this.tile.sb_size4 ~sat- 1)) >> args.sub_x
+    n = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] >> args.sub_x
+    while rt < n {
+        if not this.tile.block_decoded_at(plane: args.plane, y1: r, x1: ((c ~sat+ n) ~sat+ rt) ~sat+ 1) {
+            break
+        }
+        rt ~sat+= 1
+    }
+    n = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] >> args.sub_y
+    while bl < n {
+        if not this.tile.block_decoded_at(plane: args.plane, y1: ((r ~sat+ n) ~sat+ bl) ~sat+ 1, x1: c) {
+            break
+        }
+        bl ~sat+= 1
+    }
+    ok1 = this.ip.predict!(dst: dst, stride: this.fs.stride[args.plane],
+            plane: args.plane, x: args.x, y: args.y, have_left: left, have_above: above,
+            num4_above_right: rt, num4_below_left: bl, mode: mode, log2w: lw, log2h: lh)
+    if not ok1 {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

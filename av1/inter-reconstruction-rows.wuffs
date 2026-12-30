@@ -1,0 +1,440 @@
+// Inter reconstruction for a single tile. Parse entropy, neighbor state,
+// motion, segmentation and filter grids on the tile owner in raster order.
+// A bounded wavefront replays immutable prediction / transform commands.
+// The caller publishes each predecessor row through one extra column
+// before reading top-right intra extensions. IntraBC is not eligible.
+pub func frame_prefix.frame_inter_row_columns() base.u32 {
+    var shift : base.u32[..= 7]
+    if (not this.coded_inter()) or (this.frame_tile_count() <> 1) or
+            ((this.sequence.bit_depth <> 8) and (this.sequence.bit_depth <> 10)) or (this.sequence.monochrome <> 0) or
+            (this.sequence.sub_x <> 1) or (this.sequence.sub_y <> 1) or
+            (not this.tile_jobs.private_cell) or (this.frame.superres_denom <> 8) or
+            this.frame.allow_intrabc {
+        return 0
+    }
+    shift = this.key_row_sb_shift() + 2
+    return (this.frame.width ~sat+ (((1 as base.u32) << shift) ~sat- 1)) >> shift
+}
+
+pub func frame_prefix.frame_inter_row_rows() base.u32 {
+    var shift : base.u32[..= 7]
+    if this.frame_inter_row_columns() == 0 {
+        return 0
+    }
+    shift = this.key_row_sb_shift() + 2
+    return (this.frame.height ~sat+ (((1 as base.u32) << shift) ~sat- 1)) >> shift
+}
+
+pub func frame_prefix.frame_inter_row_plan_len() base.u64 {
+    // The transform bound is 120 bytes per 4x4 MI in 4:2:0 (24
+    // samples at four bytes plus one 16-byte header per 16 samples).
+    // Add 40 bytes per MI for a prediction and mix OR an intra
+    // palette. A palette block has >= 4 MIs, a 64-byte header and
+    // <= 24 indices per MI (the narrowest UV map is 4 samples).
+    if this.sequence.use_128_superblock {
+        return 163840
+    }
+    return 40960
+}
+
+pub func frame_prefix.prepare_frame_inter_rows!(src: roslice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+
+    if (not this.tile_jobs.prepared) or this.tile_jobs.key_wavefront or
+            (this.tile_jobs.complete <> 0) or (args.src.length() <> this.tile_jobs.src_len) or
+            (this.frame_inter_row_columns() < 2) or (this.frame_inter_row_rows() < 2) {
+        return base."#bad call sequence"
+    }
+    offset = this.inter_layout.start ~sat+ (this.copy_decoder.tile_offsets[0] as base.u64)
+    end = offset ~sat+ (this.copy_decoder.tile_sizes[0] as base.u64)
+    if (offset >= end) or (end > args.src.length()) or (end > this.inter_layout.end) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.begin_inter_tile!(index: 0)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.copy_decoder.tile.begin_tile_decode!(src: args.src[offset .. end])
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_wavefront = true
+    this.tile_jobs.key_sealed = false
+    this.tile_jobs.key_sb_index = 0
+    return ok
+}
+
+pub func frame_prefix.parse_frame_inter_superblock!(src: roslice base.u8, workbuf: slice base.u8,
+        reference_bank: roslice base.u8, cell: slice base.u8, motion: slice base.u8, scratch: slice base.u8,
+        plan: slice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+    var metadata_end : base.u64
+    var filter_end : base.u64
+    var projection_end : base.u64
+    var cols : base.u32
+    var x : base.u32
+    var y : base.u32
+    var sb_log2 : base.u32[..= 5]
+    var work : slice base.u8
+
+    if (not this.tile_jobs.key_wavefront) or this.tile_jobs.key_sealed or
+            (args.src.length() <> this.tile_jobs.src_len) or (args.workbuf.length() <> this.tile_jobs.work_len) or
+            (args.reference_bank.length() <> this.tile_jobs.reference_len) or
+            (args.cell.length() < this.inter_layout.picture_bytes) or
+            (args.motion.length() < this.inter_layout.motion_size) or
+            (args.scratch.length() < this.frame_tile_scratch_len()) or
+            (args.plan.length() < this.frame_inter_row_plan_len()) {
+        return base."#bad call sequence"
+    }
+    cols = this.frame_inter_row_columns()
+    if (cols == 0) or (this.tile_jobs.key_sb_index >= (cols ~mod* this.frame_inter_row_rows())) {
+        return base."#bad call sequence"
+    }
+    offset = this.inter_layout.start ~sat+ (this.copy_decoder.tile_offsets[0] as base.u64)
+    end = offset ~sat+ (this.copy_decoder.tile_sizes[0] as base.u64)
+    metadata_end = this.inter_layout.restoration_table_end
+    filter_end = this.inter_layout.filter_end
+    projection_end = this.inter_layout.projection_end
+    if (offset >= end) or (end > args.src.length()) or (metadata_end > args.workbuf.length()) or
+            (filter_end > projection_end) or (projection_end > args.workbuf.length()) or
+            (projection_end <> this.inter_layout.retained_end) or (this.inter_layout.reconstruction_size > args.workbuf.length()) {
+        return "#bad AV1 bitstream"
+    }
+    sb_log2 = this.key_row_sb_shift()
+    x = (this.tile_jobs.key_sb_index % cols.max(no_less_than: 1)) ~mod<< sb_log2
+    y = (this.tile_jobs.key_sb_index / cols.max(no_less_than: 1)) ~mod<< sb_log2
+    if (x >= this.copy_decoder.tile.cols) or (y >= this.copy_decoder.tile.rows) {
+        return "#bad AV1 bitstream"
+    }
+    work = args.workbuf[.. this.inter_layout.reconstruction_size]
+    if this.inter_layout.reconstruction_size == 0 {
+        work = args.cell
+    }
+    this.copy_decoder.tile.key_plan_used = 0
+    status = this.copy_decoder.tile.decode_tile_superblock!(src: args.src[offset .. end], work: work,
+            metadata: args.workbuf[.. metadata_end], x: x & 1023, y: y.min(no_more_than: 4095), sb_log2: sb_log2,
+            references: args.reference_bank, projected: args.workbuf[filter_end .. projection_end],
+            motion: args.motion, scratch: args.scratch, plan: args.plan)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_sb_index ~sat+= 1
+    return ok
+}
+
+pub func frame_prefix.reconstruct_frame_inter_superblock!(workbuf: slice base.u8, cell: slice base.u8,
+        references: roslice base.u8, plan: roslice base.u8, column: base.u32, row: base.u32) base.status {
+    var work : slice base.u8
+    var status : base.status
+
+    if (not this.tile_jobs.key_wavefront) or (args.column >= this.frame_inter_row_columns()) or
+            (args.row >= this.frame_inter_row_rows()) or (args.plan.length() > this.frame_inter_row_plan_len()) or
+            (args.references.length() <> this.tile_jobs.reference_len) or
+            (args.workbuf.length() <> this.tile_jobs.work_len) or (args.cell.length() < this.inter_layout.picture_bytes) or
+            (this.inter_layout.reconstruction_size > args.workbuf.length()) {
+        return base."#bad argument"
+    }
+    work = args.workbuf[.. this.inter_layout.reconstruction_size]
+    if this.inter_layout.reconstruction_size == 0 {
+        work = args.cell
+    }
+    status = this.copy_decoder.tile.replay_row_superblock!(work: work, src: args.plan, references: args.references,
+            column: args.column, row: args.row)
+    return status
+}
+
+pub func frame_prefix.seal_frame_inter_rows!(src: roslice base.u8) base.status {
+    var status : base.status
+    var offset : base.u64
+    var end : base.u64
+
+    if (not this.tile_jobs.key_wavefront) or this.tile_jobs.key_sealed or
+            (this.tile_jobs.key_sb_index <> (this.frame_inter_row_columns() ~mod* this.frame_inter_row_rows())) or
+            (args.src.length() <> this.tile_jobs.src_len) {
+        return base."#bad call sequence"
+    }
+    offset = this.inter_layout.start ~sat+ (this.copy_decoder.tile_offsets[0] as base.u64)
+    end = offset ~sat+ (this.copy_decoder.tile_sizes[0] as base.u64)
+    if (offset >= end) or (end > args.src.length()) {
+        return "#bad AV1 bitstream"
+    }
+    status = this.copy_decoder.tile.finish_tile_decode!(src: args.src[offset .. end])
+    if not status.is_ok() {
+        return status
+    }
+    status = this.end_inter_entropy_tile!(index: 0)
+    if not status.is_ok() {
+        return status
+    }
+    this.tile_jobs.key_sealed = true
+    return ok
+}
+
+// Plane 3 marks an inter command. The first 16 bytes encode geometry,
+// prediction parameters and a signed motion vector biased by 2^31.
+// A compound prediction appends one more vector. Reference zero means
+// that the base predictor is ready and the intra mix needs its neighbors.
+pri func tile_decoder.record_inter_predictor!(dst: slice base.u8, x: base.u32[..= 1023], y: base.u32[..= 4095],
+        w: base.u32[..= 5], h: base.u32[..= 5], ref: base.u32[..= 7], ref2: base.u32[..= 7],
+        row: base.i32, col: base.i32, row2: base.i32, col2: base.i32, filter_x: base.u32[..= 3],
+        filter_y: base.u32[..= 3], blend: base.u32[..= 127]) base.status {
+    var dst : slice base.u8
+    var geom : base.u32
+    var info : base.u32
+    if this.key_plan_used > args.dst.length() {
+        return "#short AV1 work buffer"
+    }
+    dst = args.dst[this.key_plan_used ..]
+    if dst.length() < 16 {
+        return "#short AV1 work buffer"
+    }
+    geom = args.x | (args.y << 10) | (args.w << 22) | (args.h << 25) | (3 << 28)
+    info = args.ref | (args.ref2 << 3) | (args.filter_x << 6) | (args.filter_y << 8) | (args.blend << 10)
+    dst[.. 4].poke_u32le!(a: geom)
+    dst[4 .. 8].poke_u32le!(a: info)
+    dst[8 .. 12].poke_u32le!(a: ((args.row as base.i64) + (0x80000000 as base.i64)) as base.u32)
+    dst[12 .. 16].poke_u32le!(a: ((args.col as base.i64) + (0x80000000 as base.i64)) as base.u32)
+    if args.ref2 <> 0 {
+        if dst.length() < 24 {
+            return "#short AV1 work buffer"
+        }
+        dst[16 .. 20].poke_u32le!(a: ((args.row2 as base.i64) + (0x80000000 as base.i64)) as base.u32)
+        dst[20 .. 24].poke_u32le!(a: ((args.col2 as base.i64) + (0x80000000 as base.i64)) as base.u32)
+        this.key_plan_used ~sat+= 24
+    } else {
+        this.key_plan_used ~sat+= 16
+    }
+    return ok
+}
+
+pri func tile_decoder.replay_inter_predictor!(work: slice base.u8, references: roslice base.u8,
+        src: roslice base.u8, column: base.u32, row: base.u32) base.status {
+    var geometry : base.u32
+    var dimension : base.u32
+    var info : base.u32
+    var x : base.u32[..= 1023]
+    var y : base.u32[..= 4095]
+    var w : base.u32[..= 5]
+    var h : base.u32[..= 5]
+    var sb_side : base.u32[..= 32]
+    var sb_x : base.u32
+    var sb_y : base.u32
+    var ref : base.u32[..= 7]
+    var ref2 : base.u32[..= 7]
+    var row : base.i32
+    var col : base.i32
+    var row2 : base.i32
+    var col2 : base.i32
+    var status : base.status
+
+    if (args.src.length() < 16) or (args.references.length() == 0) {
+        return "#bad AV1 bitstream"
+    }
+    geometry = args.src.peek_u32le()
+    info = args.src[4 .. 8].peek_u32le()
+    x = geometry & 1023
+    y = (geometry >> 10) & 4095
+    dimension = (geometry >> 22) & 7
+    w = dimension.min(no_more_than: 5)
+    dimension = (geometry >> 25) & 7
+    h = dimension.min(no_more_than: 5)
+    sb_side = (1 as base.u32) << this.lossy.sb_log2
+    sb_x = args.column ~mod* sb_side
+    sb_y = args.row ~mod* sb_side
+    if (w == 0) or (h == 0) or (x < sb_x) or (y < sb_y) or (x >= this.cols) or (y >= this.rows) or
+            ((x + ((1 as base.u32) << w)) > (sb_x ~sat+ sb_side)) or
+            ((y + ((1 as base.u32) << h)) > (sb_y ~sat+ sb_side)) {
+        return "#bad AV1 bitstream"
+    }
+    ref = info & 7
+    ref2 = (info >> 3) & 7
+    if ref == 0 {
+        status = this.mix_inter_intra!(work: args.work, x: x, y: y, w: w, h: h, blend: (info >> 10) & 127)
+        return status
+    }
+    this.general_inter.warp_refs = 0
+    this.general_inter.use_local_warp = false
+    row = ((args.src[8 .. 12].peek_u32le() as base.i64) - (0x80000000 as base.i64)) as base.i32
+    col = ((args.src[12 .. 16].peek_u32le() as base.i64) - (0x80000000 as base.i64)) as base.i32
+    if ref2 <> 0 {
+        if args.src.length() < 24 {
+            return "#bad AV1 bitstream"
+        }
+        row2 = ((args.src[16 .. 20].peek_u32le() as base.i64) - (0x80000000 as base.i64)) as base.i32
+        col2 = ((args.src[20 .. 24].peek_u32le() as base.i64) - (0x80000000 as base.i64)) as base.i32
+        this.inter_block.compound_type = (info >> 10) & 1
+        status = this.predict_inter_pair!(references: args.references, work: args.work, x: x, y: y,
+                w: w, h: h, ref: ref, ref2: ref2, row: row, col: col, row2: row2, col2: col2,
+                filter_x: (info >> 6) & 3, filter_y: (info >> 8) & 3)
+    } else {
+        status = this.predict_inter_leaf!(references: args.references, work: args.work, x: x, y: y,
+                w: w, h: h, ref: ref, row: row, col: col,
+                filter_x: (info >> 6) & 3, filter_y: (info >> 8) & 3)
+    }
+    return status
+}
+
+
+// A screen-content frame may use a palette in an intra block. The entropy
+// owner retains the adaptive cache. Publish just this block's display colors
+// and visible index maps before its transforms. One map selects both U and V.
+pri func tile_decoder.record_inter_palette!(dst: slice base.u8) base.status {
+    var dst : slice base.u8
+    var colors : slice base.u8
+    var header : slice base.u8
+    var p : base.u32[..= 3]
+    var j : base.u32[..= 8]
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var size : base.u32[..= 8]
+    var row : base.u32[..= 64]
+    var pos : base.u64[..= 4096]
+    var length : base.u64
+    var info : base.u32
+    var color : base.u16
+
+    if this.key_plan_used > args.dst.length() {
+        return "#short AV1 work buffer"
+    }
+    dst = args.dst[this.key_plan_used ..]
+    if dst.length() < 64 {
+        return "#short AV1 work buffer"
+    }
+    dst[.. 4].poke_u32le!(a: 0xFFFF_FFFF)
+    header = dst[.. 16]
+    colors = dst[16 .. 64]
+    while p < 3 {
+        j = 0
+        while j < 8,
+                inv p < 3, {
+            if colors.length() < 2 {
+                return "#short AV1 work buffer"
+            }
+            color = 0
+            if j < this.lossy.palette_state.size[p.min(no_more_than: 1)] {
+                color = this.lossy.palette_state.color[p][j]
+            }
+            colors[.. 2].poke_u16le!(a: color)
+            colors = colors[2 ..]
+            j += 1
+        }
+        p += 1
+    }
+    if dst.length() < 64 {
+        return "#short AV1 work buffer"
+    }
+    dst = dst[64 ..]
+    p = 0
+    while p < 2 {
+        size = this.lossy.palette_state.size[p].min(no_more_than: 8)
+        width = 0
+        height = 0
+        if size > 0 {
+            width = this.lossy.palette_state.visible_width[p].min(no_more_than: 64)
+            height = this.lossy.palette_state.visible_height[p].min(no_more_than: 64)
+        }
+        info = size | (width << 4) | (height << 11)
+        if header.length() < 16 {
+            return "#short AV1 work buffer"
+        }
+        if p == 0 {
+            header[8 .. 12].poke_u32le!(a: info)
+        } else {
+            header[12 .. 16].poke_u32le!(a: info)
+        }
+        row = 0
+        while (row < 64) and (row < height),
+                inv p < 2, {
+            pos = (row as base.u64) << 6
+            if (width as base.u64) > dst.length() {
+                return "#short AV1 work buffer"
+            }
+            if (pos > (pos + (width as base.u64))) or ((pos + (width as base.u64)) > 4096) {
+                return "#bad AV1 bitstream"
+            }
+            dst[.. width as base.u64].copy_from_slice!(s: this.lossy.palette_state.index_map[p][pos .. pos + (width as base.u64)])
+            dst = dst[width as base.u64 ..]
+            row += 1
+        }
+        p += 1
+    }
+    length = args.dst.length() ~sat- dst.length()
+    if header.length() < 8 {
+        return "#short AV1 work buffer"
+    }
+    header[4 .. 8].poke_u32le!(a: ((length ~sat- this.key_plan_used) & 0xFFFF_FFFF) as base.u32)
+    this.key_plan_used = length
+    return ok
+}
+
+pri func tile_decoder.replay_inter_palette!(src: roslice base.u8) base.status {
+    var src : roslice base.u8
+    var colors : roslice base.u8
+    var p : base.u32[..= 3]
+    var j : base.u32[..= 8]
+    var width : base.u32[..= 64]
+    var height : base.u32[..= 64]
+    var row : base.u32[..= 64]
+    var pos : base.u64[..= 4096]
+    var info : base.u32
+
+    if args.src.length() < 64 {
+        return "#bad AV1 bitstream"
+    }
+    colors = args.src[16 .. 64]
+    src = args.src[64 ..]
+    while p < 3 {
+        j = 0
+        while j < 8,
+                inv p < 3, {
+            if colors.length() < 2 {
+                return "#bad AV1 bitstream"
+            }
+            this.lossy.palette_state.color[p][j] = colors.peek_u16le()
+            colors = colors[2 ..]
+            j += 1
+        }
+        p += 1
+    }
+    p = 0
+    while p < 2 {
+        if args.src.length() < 16 {
+            return "#bad AV1 bitstream"
+        }
+        if p == 0 {
+            info = args.src[8 .. 12].peek_u32le()
+        } else {
+            info = args.src[12 .. 16].peek_u32le()
+        }
+        if ((info & 15) > 8) or (((info >> 4) & 127) > 64) or (((info >> 11) & 127) > 64) {
+            return "#bad AV1 bitstream"
+        }
+        width = (info >> 4) & 127
+        height = (info >> 11) & 127
+        this.lossy.palette_state.size[p] = info & 15
+        this.lossy.palette_state.visible_width[p] = width
+        this.lossy.palette_state.visible_height[p] = height
+        row = 0
+        while (row < 64) and (row < height),
+                inv p < 2, {
+            pos = (row as base.u64) << 6
+            if ((width as base.u64) > src.length()) or (pos > (pos + (width as base.u64))) or
+                    ((pos + (width as base.u64)) > 4096) {
+                return "#bad AV1 bitstream"
+            }
+            this.lossy.palette_state.index_map[p][pos .. pos + (width as base.u64)].copy_from_slice!(s: src[.. width as base.u64])
+            src = src[width as base.u64 ..]
+            row += 1
+        }
+        p += 1
+    }
+    if src.length() <> 0 {
+        return "#bad AV1 bitstream"
+    }
+    return ok
+}
+

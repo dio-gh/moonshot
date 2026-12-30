@@ -1,0 +1,1655 @@
+// Owner: FH. §5.18.1 frame_header( isFirst ) and §5.18.2 frame_header_info.
+//
+// Interface (package-internal):
+//
+// decoder.parse_frame_header!(src: roslice base.u8) base.status
+//   src is exactly the payload (obuPayloadSize bytes) of the current OBU,
+//   which HL has framed into this.obu (obu_type, obu_tlayer_id,
+//   obu_mlayer_id). Accepted OBUs: tile group OBUs (is_tile_group( ):
+//   CLK, OLK, leading/regular tile group, switch, RAS) and the header-only
+//   SEF / TIP / Bridge OBUs; anything else is "#bad AV2 call sequence".
+//   this.bits is re-seeked to bit 0 of src (startBitPos of §5.19 = 0).
+//   - Header-only OBUs: frame_header( 1 ), then the §5.2.1 payload tail
+//     (trailing bits) is checked here.
+//   - Tile group OBUs: is_first_tile_group, frame_header_present_flag and,
+//     when present, frame_header( is_first_tile_group ) are read. When
+//     bru_inactive the §5.19 trailing_bits( remainingBits ) are checked here
+//     too (header_action FH_ACTION_WRAPUP).
+//   On ok, this.bits.position == this.fh.end_bit_pos is the bit just after
+//   frame_header( ) (or after the two flags). For FH_ACTION_TILES and
+//   FH_ACTION_COPY the caller (TP, decoder.decode_tile_group!) continues the
+//   §5.19 syntax from there with the same src and this.bits:
+//   tile_start_and_end_present_flag (NumTiles > 1), tg_start / tg_end
+//   (f(TileColsLog2 + TileRowsLog2)), bru_tile_active flags (use_bru),
+//   byte_alignment( ); tile data then starts at byte offset
+//   this.bits.position >> 3 of src (§5.19 headerBytes). No tile data follows
+//   for FH_ACTION_BRIDGE (tile_group_payload( 0 ), tg_start 0, tg_end
+//   NumTiles - 1) and FH_ACTION_WRAPUP (decode_frame_wrapup( ) now).
+//
+// Processes in other modules triggered by the header are recorded as
+// flags for the caller to run, in this order, after a successful return
+// (reset_qm( ) and load_sequence_header( ) are called directly):
+//  1. OUT: pending_flush (flush_implicit_output_frames( 0 / 1 ) using RefValid
+//     = pending_flush_ref_valid and OlkTUOrderHint =
+//     pending_flush_olk_tu_order_hint), then for each slot i in
+//     pending_restrict_mask (ascending): output_frame_buffers( i ) if
+//     is_frame_eligible_for_output( i ), evaluated with RefValid =
+//     pending_restrict_ref_valid and RefOrderHint = pre_restrict_order_hint
+//     except RESTRICTED_OH for slots j < i in the mask.
+//  2. HL: activate_layer_configuration_record( activate_lcr_id ) if
+//     activate_lcr.
+//  3. CDF: cdf_load / cdf_blend / cdf_init_non_coeff / cdf_init_coeff (c10).
+//  4. TP: zero_segment_ids, zero_prev_segment_ids, past_independence
+//     (PrevSegmentIds = 0), load_prev_segment_ids (+ prev_segment_ids_copy,
+//     prev_segment_ids_slot).
+//  5. MV: run_motion_field_estimation, then run_fill_tpl_mvs_sample_gap or
+//     run_setup_tip_motion_field.
+// FrameSymbolCount = 0 (§5.18.1) is left to the frame decoder (lead).
+// At the end of the frame: decoder.fh_end_of_frame! (SeenFrameHeader = 0,
+// §5.20.1) and the §7.23 header state update (c30).
+
+pri func decoder.parse_frame_header!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var t : base.u32[..= 31]
+
+    t = this.obu.obu_type
+    this.bits.seek!(position: 0)
+    this.fh.in_tile_group = (t == OBU_LEADING_TILE_GROUP) or (t == OBU_REGULAR_TILE_GROUP) or
+            (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or
+            (t == OBU_SWITCH) or (t == OBU_RAS_FRAME)
+    if this.fh.in_tile_group {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.is_first_tile_group = v <> 0
+        this.fh.frame_header_present_flag = true
+        if not this.fh.is_first_tile_group {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.frame_header_present_flag = v <> 0
+            if not this.bits.is_good() {
+                return "#truncated AV2 bitstream"
+            }
+            if (not this.obu.seen_frame_header) or (this.fh.obu_type <> t) or
+                    (this.fh.obu_tlayer_id <> this.obu.obu_tlayer_id) or
+                    (this.fh.obu_mlayer_id <> this.obu.obu_mlayer_id) or
+                    ((this.fh.tile_cols <= 1) and (this.fh.tile_rows <= 1)) {
+                return "#bad AV2 bitstream"
+            }
+        }
+        if this.fh.frame_header_present_flag {
+            status = this.fh_frame_header!(src: args.src, is_first: this.fh.is_first_tile_group)
+            if not status.is_ok() {
+                return status
+            }
+        } else {
+            this.fh.header_action = FH_ACTION_COPY
+        }
+        if not this.bits.is_good() {
+            return "#truncated AV2 bitstream"
+        }
+        this.fh.end_bit_pos = this.bits.position
+        if this.fh.bru_inactive {
+            // §5.19: the rest of the OBU is trailing_bits( remainingBits ).
+            status = this.check_payload_tail(payload: args.src, bit_pos: this.bits.position, extensible: false)
+            return status
+        }
+        return ok
+    }
+    if (t == OBU_LEADING_SEF) or (t == OBU_REGULAR_SEF) or
+            (t == OBU_LEADING_TIP) or (t == OBU_REGULAR_TIP) or (t == OBU_BRIDGE_FRAME) {
+        this.fh.is_first_tile_group = true
+        this.fh.frame_header_present_flag = true
+        status = this.fh_frame_header!(src: args.src, is_first: true)
+        if not status.is_ok() {
+            return status
+        }
+        this.fh.end_bit_pos = this.bits.position
+        status = this.check_payload_tail(payload: args.src, bit_pos: this.bits.position, extensible: false)
+        return status
+    }
+    return "#bad AV2 call sequence"
+}
+
+// frame_header( isFirst ), §5.18.1, from this.bits at its current position.
+pri func decoder.fh_frame_header!(src: roslice base.u8, is_first: base.bool) base.status {
+    var status : base.status
+    var start : base.u64
+    var n : base.u64
+    var bit : base.u32
+    var j : base.u64
+
+    if args.is_first {
+        // §6.17.1: SeenFrameHeader == 0.
+        if this.obu.seen_frame_header {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.have_frame = false
+        this.obu.seen_frame_header = true
+        this.fh.count_frame_header_for_level_constraint = true
+        start = this.bits.position
+        status = this.fh_frame_header_info!(src: args.src)
+        if status.is_ok() and (not this.bits.is_good()) {
+            status = "#truncated AV2 bitstream"
+            if this.bits.malformed {
+                status = "#bad AV2 bitstream"
+            }
+        }
+        if not status.is_ok() {
+            this.obu.seen_frame_header = false
+            return status
+        }
+        // C1 (night conform, MATRIX F8): §7.4.4 (spec l.23698) and §7.4.5
+        // (l.23715): if long_term_frame_id_bits > 0, the OrderHint of an
+        // OLK, and of a RAS frame with restricted_prediction_switch == 0,
+        // shall be less than (1 << OrderHintBits). this.fh.order_hint is
+        // that OrderHint (c30 fh_set_disp_order_hint!, its only writer for
+        // these types). Checked only after the whole header parsed with no
+        // error and no overrun, so all earlier statuses are unchanged.
+        // Kill switch: replace the "status = ..." line below with "status = ok".
+        if (this.seq.long_term_frame_id_bits > 0) and
+                ((this.fh.obu_type == OBU_OPEN_LOOP_KEY) or
+                ((this.fh.obu_type == OBU_RAS_FRAME) and (not this.fh.restricted_prediction_switch))) and
+                (this.fh.order_hint >= ((1 as base.u32) << this.seq.order_hint_bits)) {
+            status = "#bad AV2 bitstream"
+        }
+        if not status.is_ok() {
+            this.obu.seen_frame_header = false
+            return status
+        }
+        this.fh.num_frame_header_bits = this.bits.position ~sat- start
+        this.obu.first_picture_in_tu = false
+        if this.fh.is_bridge {
+            this.fh.header_action = FH_ACTION_BRIDGE
+        } else if this.fh.show_existing_frame or
+                (this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT) or
+                this.fh.bru_inactive {
+            this.fh.header_action = FH_ACTION_WRAPUP
+            this.obu.seen_frame_header = false
+            this.fh.count_frame_header_for_level_constraint = false
+        } else {
+            this.fh.header_action = FH_ACTION_TILES
+            if (this.fh.tile_cols > 1) or (this.fh.tile_rows > 1) {
+                n = (this.bits.position ~sat+ 7) >> 3
+                if n > 32768 {
+                    this.obu.seen_frame_header = false
+                    return "#AV2 limit exceeded"
+                }
+                if n > args.src.length() {
+                    this.obu.seen_frame_header = false
+                    return "#truncated AV2 bitstream"
+                }
+                this.fh.first_group_prefix[..].copy_from_slice!(s: args.src[.. n])
+            }
+        }
+        this.fh.have_frame = true
+    } else {
+        // §6.17.1. The first header starts after one bit, the copy after
+        // two. Ignore the rest of the final byte, which is not the header.
+        if not this.obu.seen_frame_header {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.count_frame_header_for_level_constraint = false
+        n = this.fh.num_frame_header_bits
+        if this.bits.bits_left(src: args.src) < n {
+            return "#truncated AV2 bitstream"
+        }
+        if n >= 262144 {
+            return "#AV2 limit exceeded"
+        }
+        j = 1
+        while (j <= n) and (j < 262144) {
+            bit = this.bits.read_bit!(src: args.src)
+            if bit <> (((this.fh.first_group_prefix[j >> 3] as base.u32) >> (7 - (j & 7))) & 1) {
+                return "#bad AV2 bitstream"
+            }
+            j += 1
+        }
+        this.fh.header_action = FH_ACTION_COPY
+    }
+    this.fh.end_bit_pos = this.bits.position
+    return ok
+}
+
+// load_sequence_header( id ), §6.17.2 (HL's decoder.load_sequence_header!;
+// decoder.seq is the active header afterwards).
+pri func decoder.fh_load_sequence_header!(id: base.u32) base.status {
+    var status : base.status
+
+    if this.drv.ra_request and this.bits.is_good() and (args.id < 16) and
+            (this.obu.seq_store_len[args.id & 15] == 0) {
+        return "#AV2 needs earlier random access"
+    }
+    status = this.load_sequence_header!(id: args.id)
+    if not status.is_ok() {
+        return status
+    }
+    return this.check_obu_layer_ids()
+}
+
+// RefValid as a bit mask.
+pri func frame_header.ref_valid_mask() base.u32 {
+    var i : base.u32[..= 16]
+    var m : base.u32
+    while i < 16 {
+        if this.ref_valid[i] <> 0 {
+            m |= (1 as base.u32) << i
+        }
+        i += 1
+    }
+    return m
+}
+
+// Per-frame defaults for values that a header path may leave unassigned.
+pri func frame_header.reset_frame_state!() {
+    var i : base.u32[..= 16]
+    var j : base.u32[..= 6]
+
+    this.show_existing_frame = false
+    this.derive_sef_order_hint = false
+    this.is_bridge = false
+    this.use_bru = false
+    this.bru_ref = 0
+    this.bru_inactive = false
+    this.restricted_prediction_switch = false
+    this.frame_is_inter = false
+    this.long_term_id = 0 - 1
+    this.num_key_ref_frames = 0
+    this.immediate_output_frame = false
+    this.implicit_output_frame = false
+    this.disable_cross_frame_cdf_init = false
+    this.frame_size_override_flag = false
+    this.signal_primary_ref_frame = false
+    this.primary_ref_frame = PRIMARY_REF_NONE
+    this.derived_primary_ref_frame = PRIMARY_REF_NONE
+    this.derived_secondary_ref_frame = PRIMARY_REF_NONE
+    this.frame_mv_precision = MV_PRECISION_ONE_PEL
+    this.mv_precision = MV_PRECISION_ONE_PEL
+    this.allow_high_precision_mv = false
+    this.use_ref_frame_mvs = false
+    this.allow_intrabc = false
+    this.allow_global_intrabc = false
+    this.allow_local_intrabc = false
+    this.allow_df_sub_pu = false
+    this.bridge_frame_overwrite_flag = false
+    this.refresh_frame_flags = 0
+    this.allowed_frames = 0xFFFF_FFFF
+    this.explicit_ref_frame_map_var = false
+    this.num_total_refs = 0
+    this.num_same_ref_compound = 0
+    this.proj_step = 1
+    this.tmvp_sample_step_minus_1 = 0
+    this.tip_interp_filter = EIGHTTAP_SHARP
+    this.tip_global_mv[0] = 0
+    this.tip_global_mv[1] = 0
+    this.tip_frame_mode = TIP_FRAME_DISABLED
+    this.opfl_refine_type = REFINE_NONE
+    this.allow_tip_hole_fill = false
+    this.tip_global_wtd_index = 0
+    this.allow_screen_content_tools = false
+    this.force_integer_mv = false
+    this.max_drl_bits_minus_1 = 0
+    this.max_bvp_drl_bits_minus_1 = 0
+    this.use_qtr_precision_mv = false
+    this.use_per_block_mv_precision = false
+    this.is_filter_switchable = false
+    this.interpolation_filter = EIGHTTAP
+    this.apply_deblocking_filter_tip = false
+    this.disable_cdf_update = false
+    this.has_both_refs = false
+    this.n_ranked = 0
+    this.num_past_refs = 0
+    this.num_future_refs = 0
+    this.closest_past = NONE_REF
+    this.closest_future = NONE_REF
+    this.furthest_future = NONE_REF
+    this.skip_seg_frame = 0
+    this.orig_closest_future = NONE_REF
+    this.orig_closest_past = NONE_REF
+    this.cdf_load = false
+    this.cdf_load_slot = 0
+    this.cdf_blend = false
+    this.cdf_blend_slot = 0
+    this.cdf_init_non_coeff = false
+    this.cdf_init_coeff = false
+    this.past_independence = false
+    this.load_prev_segment_ids = false
+    this.prev_segment_ids_copy = false
+    this.prev_segment_ids_slot = 0
+    this.zero_segment_ids = false
+    this.zero_prev_segment_ids = false
+    this.run_motion_field_estimation = false
+    this.run_fill_tpl_mvs_sample_gap = false
+    this.run_setup_tip_motion_field = false
+    this.pending_flush = 0
+    this.pending_flush_ref_valid = 0
+    this.pending_flush_olk_tu_order_hint = 0
+    this.pending_restrict_mask = 0
+    this.pending_restrict_ref_valid = 0
+    this.apply_grain = false
+    this.activate_lcr = false
+    this.activate_lcr_id = 0
+    this.found_ref = false
+    this.reuse_tile_info = false
+    this.uniform_tile_spacing_flag = false
+    this.tile_cols = 1
+    this.tile_rows = 1
+    this.tile_cols_log2 = 0
+    this.tile_rows_log2 = 0
+    this.context_update_tile_id = 0
+    // Absent for a single tile, Bridge or TIP output (§5.18.7.2).
+    this.tile_size_bytes = 0
+    this.base_q_idx = 0
+    this.delta_q_y_dc = 0
+    this.delta_q_u_dc = 0
+    this.delta_q_u_ac = 0
+    this.delta_q_v_dc = 0
+    this.delta_q_v_ac = 0
+    this.diff_uv_delta = false
+    this.using_qmatrix = false
+    this.pic_qm_num_minus_1 = 0
+    this.delta_q_present = false
+    this.delta_q_res = 0
+    this.coded_lossless = false
+    this.has_lossless_segment = false
+    this.allow_tcq = false
+    this.allow_parity_hiding = false
+    this.segmentation_enabled = false
+    this.reuse_seg_info = false
+    this.segmentation_update_map = false
+    this.segmentation_temporal_update = false
+    this.seg_id_pre_skip = false
+    this.last_active_seg_id = 0
+    this.gdf_frame_enable = false
+    this.gdf_per_block = false
+    this.cdef_frame_enable = false
+    this.cdef_on_skip_txfm_frame_enable = false
+    this.uses_lr = false
+    this.ccso_frame_flag = false
+    this.tx_mode = TX_MODE_LARGEST
+    this.reference_select = false
+    this.skip_mode_frame[0] = 0
+    this.skip_mode_frame[1] = 0
+    this.skip_mode_present = false
+    this.allow_bawp = false
+    this.allow_warpmv_mode = false
+    this.reduced_tx_set = 0
+    this.use_global_motion = false
+    i = 0
+    while i < 16 {
+        this.lossless_array[i] = 0
+        this.feature_enabled[i][0] = 0
+        this.feature_enabled[i][1] = 0
+        this.feature_enabled[i][2] = 0
+        this.feature_data[i][0] = 0
+        this.feature_data[i][1] = 0
+        this.feature_data[i][2] = 0
+        this.seg_qm_level[0][i] = 0
+        this.seg_qm_level[1][i] = 0
+        this.seg_qm_level[2][i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 7 {
+        this.ref_frame_idx[i] = 0
+        this.frame_distance[i] = 0
+        this.gm_type[i] = IDENTITY
+        j = 0
+        while j < 6,
+                inv i < 7, {
+            this.gm_params[i][j] = 0
+            this.prev_gm_params[i][j] = 0
+            j += 1
+        }
+        this.gm_params[i][2] = 0x1_0000
+        this.gm_params[i][5] = 0x1_0000
+        this.prev_gm_params[i][2] = 0x1_0000
+        this.prev_gm_params[i][5] = 0x1_0000
+        i += 1
+    }
+    i = 0
+    while i < 5 {
+        this.frame_enabled_motion_modes[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        this.apply_deblocking_filter[i] = 0
+        this.df_delta_q_present[i] = 0
+        this.df_delta_q[i] = 0
+        this.df_delta_q_var[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 3 {
+        this.frame_restoration_type[i] = RESTORE_NONE
+        this.frame_filters_on[i] = 0
+        this.temporal_pred_flag[i] = 0
+        this.rst_ref_pic_idx[i] = 0
+        this.ccso_planes[i] = 0
+        this.reuse_ccso[i] = 0
+        this.sb_reuse_ccso[i] = 0
+        i += 1
+    }
+}
+
+// frame_header_info( ), §5.18.2. The body is split into ordered parts;
+// each part returns early (with header_done) on a syntax "return".
+pri func decoder.fh_frame_header_info!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    this.fh.reset_frame_state!()
+    status = this.fh_info_start!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.fh.show_existing_frame {
+        return ok
+    }
+    status = this.fh_info_refresh!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.fh.frame_is_intra {
+        status = this.fh_info_intra!(src: args.src)
+    } else {
+        status = this.fh_info_inter!(src: args.src)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    status = this.fh_info_special!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.fh.bru_inactive or this.fh.is_bridge or
+            (this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT) {
+        return ok
+    }
+    status = this.fh_info_tail!(src: args.src)
+    return status
+}
+
+// §5.18.2 from keyFrame up to implicit_output_frame (and the whole
+// ShowExistingFrame path).
+pri func decoder.fh_info_start!(src: roslice base.u8) base.status {
+    var status : base.status
+    var t : base.u32[..= 31]
+    var i : base.u32[..= 16]
+    var allowed : base.u32
+    var v : base.u32
+    var n : base.u32[..= 32]
+    var nrf : base.u32[..= 16]
+    var idx : base.u32[..= 15]
+    var ml : base.u32[..= 7]
+    var tl : base.u32[..= 3]
+    var bits : base.u32[..= 7]
+
+    t = this.obu.obu_type
+    ml = this.obu.obu_mlayer_id
+    tl = this.obu.obu_tlayer_id
+    this.fh.obu_type = t
+    this.fh.obu_mlayer_id = ml
+    this.fh.obu_tlayer_id = tl
+    this.fh.key_frame = (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY)
+    this.fh.is_regular = (t == OBU_OPEN_LOOP_KEY) or (t == OBU_REGULAR_TILE_GROUP) or
+            (t == OBU_REGULAR_TIP) or (t == OBU_REGULAR_SEF) or (t == OBU_SWITCH) or
+            (t == OBU_RAS_FRAME) or (t == OBU_BRIDGE_FRAME)
+    // QmSeen[ i ] = 0 for i < NUM_CUSTOM_QMS (HL quantizer matrix state).
+    i = 0
+    while i < 15 {
+        this.obu.qm.qm_seen[i] = 0
+        i += 1
+    }
+    // C2 (night conform): a frame header ends the §6.12 "between coded
+    // frames" interval, exactly where QmSeen is cleared (b40 parse_qm_obu!).
+    this.obu.qm.qm_obus_since_frame = 0
+    this.fh.start_cvs = (t == OBU_CLOSED_LOOP_KEY) and this.obu.first_picture_in_tu
+    if this.fh.start_cvs {
+        this.fh.olk_encountered = false
+        i = 0
+        while i < 8 {
+            this.fh.olk_refresh[i] = 0
+            i += 1
+        }
+        this.fh.pending_flush = 1
+        this.fh.pending_flush_ref_valid = this.fh.ref_valid_mask()
+        this.fh.pending_flush_olk_tu_order_hint = this.fh.olk_tu_order_hint
+    }
+    if this.fh.olk_encountered and this.fh.is_regular and this.obu.first_picture_in_tu {
+        this.fh.pending_flush = 2
+        this.fh.pending_flush_ref_valid = this.fh.ref_valid_mask()
+        this.fh.pending_flush_olk_tu_order_hint = this.fh.olk_tu_order_hint
+        this.fh.olk_encountered = false
+        allowed = 0
+        i = 0
+        while i < 8 {
+            allowed |= this.fh.olk_refresh[i]
+            this.fh.olk_refresh[i] = 0
+            i += 1
+        }
+        i = 0
+        while i < 16 {
+            if (((allowed >> i) & 1) == 0) and ((this.fh.ref_long_term_id_var[i] as base.i64) < 0) {
+                this.fh.ref_valid[i] = 0
+            }
+            i += 1
+        }
+    }
+    // F2 (b58 layer_reentry!): a stale XLayer context re-enters here.
+    // Output every pending implicit frame first (§7.21.5), as at the end
+    // of the earlier decoding, before z40 invalidates the dropped slots.
+    if this.obu.layers.reentry_flush {
+        this.obu.layers.reentry_flush = false
+        this.fh.pending_flush = 1
+        this.fh.pending_flush_ref_valid = this.obu.layers.reentry_valid
+        this.fh.pending_flush_olk_tu_order_hint = this.fh.olk_tu_order_hint
+    }
+    this.fh.is_bridge = t == OBU_BRIDGE_FRAME
+    if this.fh.is_bridge {
+        this.fh.cur_mfh_id = 0
+    } else {
+        v = this.bits.uvlc!(src: args.src)
+        if v >= MAX_MFH_NUM {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.cur_mfh_id = v & 15
+    }
+    if this.fh.cur_mfh_id == 0 {
+        v = this.bits.uvlc!(src: args.src)
+        this.fh.seq_header_id_in_frame_header = v
+        status = this.fh_load_sequence_header!(id: v)
+    } else {
+        if this.obu.mfh.mfh_valid[this.fh.cur_mfh_id] == 0 {
+            if this.drv.ra_request and this.bits.is_good() {
+                return "#AV2 needs earlier random access"
+            }
+            return "#bad AV2 bitstream"
+        }
+        v = this.obu.mfh.mfh_seq_header_id[this.fh.cur_mfh_id] as base.u32
+        status = this.fh_load_sequence_header!(id: v)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.fh.cur_mfh_id > 0 {
+        // §6.17.2 conformance after the sequence header is loaded.
+        if (this.obu.mfh.mfh_frame_width_minus_1[this.fh.cur_mfh_id] > this.seq.max_frame_width_minus_1) or
+                (this.obu.mfh.mfh_frame_height_minus_1[this.fh.cur_mfh_id] > this.seq.max_frame_height_minus_1) {
+            return "#bad AV2 bitstream"
+        }
+        v = this.obu.mfh.mfh_mlayer_id[this.fh.cur_mfh_id] as base.u32
+        if this.seq.mlayer_dependency_map_var[ml][v & 7] == 0 {
+            return "#bad AV2 bitstream"
+        }
+        v = this.obu.mfh.mfh_tlayer_id[this.fh.cur_mfh_id] as base.u32
+        if this.seq.tlayer_dependency_map_var[ml][tl][v & 3] == 0 {
+            return "#bad AV2 bitstream"
+        }
+    }
+    if this.fh.key_frame and (this.seq.seq_lcr_id <> 0) {
+        this.fh.activate_lcr = true
+        this.fh.activate_lcr_id = this.seq.seq_lcr_id
+    }
+    this.fh.mfh_frame_width_minus_1_cur = this.seq.max_frame_width_minus_1
+    this.fh.mfh_frame_height_minus_1_cur = this.seq.max_frame_height_minus_1
+    if (this.fh.cur_mfh_id > 0) and (this.obu.mfh.mfh_frame_size_present_flag[this.fh.cur_mfh_id] <> 0) {
+        this.fh.mfh_frame_width_minus_1_cur =
+                this.obu.mfh.mfh_frame_width_minus_1[this.fh.cur_mfh_id].min(no_more_than: 0xFFFF)
+        this.fh.mfh_frame_height_minus_1_cur =
+                this.obu.mfh.mfh_frame_height_minus_1[this.fh.cur_mfh_id].min(no_more_than: 0xFFFF)
+    }
+    if this.fh.key_frame and this.obu.first_picture_in_tu {
+        this.reset_qm!()
+    }
+    nrf = this.seq.num_ref_frames
+    n = this.bits.ceil_log2(x: nrf)
+    if this.fh.is_bridge {
+        v = this.bits.f!(src: args.src, n: n)
+        if v >= nrf {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.bridge_frame_ref_idx = v & 15
+    }
+    this.fh.use_bru = false
+    this.fh.bru_inactive = false
+
+    if this.seq.single_picture_header_flag {
+        this.fh.show_existing_frame = false
+        this.fh.frame_type = KEY_FRAME
+        this.fh.frame_is_intra = true
+        this.fh.immediate_output_frame = true
+        this.fh.implicit_output_frame = false
+        return ok
+    }
+
+    this.fh.show_existing_frame = (t == OBU_LEADING_SEF) or (t == OBU_REGULAR_SEF)
+    if this.fh.show_existing_frame {
+        v = this.bits.f!(src: args.src, n: n)
+        if v >= nrf {
+            return "#bad AV2 bitstream"
+        }
+        idx = v & 15
+        this.fh.frame_to_show_map_idx = idx
+        if this.fh.ref_valid[idx] == 0 {
+            return "#missing AV2 reference frame"
+        }
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.derive_sef_order_hint = v <> 0
+        if not this.fh.derive_sef_order_hint {
+            v = this.bits.f!(src: args.src, n: this.seq.order_hint_bits)
+            this.fh.sef_order_hint = v
+            this.fh.order_hint_lsbs = v
+            status = this.fh_set_disp_order_hint!()
+            if not status.is_ok() {
+                return status
+            }
+        } else {
+            if (this.fh.ref_order_hint[idx] as base.i64) < 0 {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.order_hint = (this.fh.ref_order_hint[idx] as base.i64) as base.u32
+            // §6.17.2 conformance for derive_sef_order_hint == 1. The
+            // "not already shown" part is tracked by the output module.
+            if (this.fh.ref_implicit_output_frame[idx] <> 0) or
+                    (this.fh.ref_immediate_output_frame[idx] <> 0) {
+                return "#bad AV2 bitstream"
+            }
+        }
+        if this.fh.is_regular and this.fh.olk_encountered and (not this.obu.first_picture_in_tu) {
+            if this.fh.derive_sef_order_hint {
+                this.fh.olk_tu_order_hint = this.fh.ref_order_hint[idx]
+            } else {
+                this.fh.olk_tu_order_hint = (this.fh.order_hint & 0x3FFF_FFFF) as base.i32
+            }
+        }
+        this.fh.refresh_frame_flags = 0
+        this.fh.frame_type = this.fh.ref_frame_type[idx]
+        this.fh.frame_is_intra = (this.fh.frame_type == INTRA_ONLY_FRAME) or (this.fh.frame_type == KEY_FRAME)
+        this.fh.immediate_output_frame = true
+        status = this.fh_film_grain_config!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.fh.derive_sef_order_hint {
+            this.fh.save_grain_params!(slot: idx)
+        }
+        this.fh.tip_frame_mode = TIP_FRAME_DISABLED
+        return ok
+    }
+
+    if this.fh.is_bridge {
+        this.fh.frame_type = INTER_FRAME
+    } else if (t == OBU_SWITCH) or (t == OBU_RAS_FRAME) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.restricted_prediction_switch = v <> 0
+        this.fh.frame_type = SWITCH_FRAME
+    } else if (t == OBU_LEADING_TIP) or (t == OBU_REGULAR_TIP) {
+        this.fh.frame_type = INTER_FRAME
+    } else if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) {
+        this.fh.frame_type = KEY_FRAME
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.frame_is_inter = v <> 0
+        if this.fh.frame_is_inter {
+            this.fh.frame_type = INTER_FRAME
+        } else {
+            this.fh.frame_type = INTRA_ONLY_FRAME
+        }
+    }
+    bits = this.seq.long_term_frame_id_bits
+    // §6.4 (long_term_frame_id_bits semantics): no OBU_RAS_FRAME may be
+    // present in a coded video sequence whose long_term_frame_id_bits is 0.
+    if (t == OBU_RAS_FRAME) and (bits == 0) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.long_term_id = 0 - 1
+    if this.fh.frame_type == KEY_FRAME {
+        v = this.bits.f!(src: args.src, n: bits)
+        this.fh.long_term_id = (((v & 0x7F) as base.i64) - 1) as base.i32
+    }
+    this.fh.num_key_ref_frames = 0
+    if ((t == OBU_RAS_FRAME) or (t == OBU_OPEN_LOOP_KEY)) and (bits <> 0) {
+        v = this.bits.f!(src: args.src, n: 3)
+        this.fh.num_key_ref_frames = v & 7
+        i = 0
+        while i < 8 {
+            if i >= this.fh.num_key_ref_frames {
+                break
+            }
+            v = this.bits.f!(src: args.src, n: bits)
+            if v == ((((1 as base.u32) << bits) ~mod- 1) & 0x7F) {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.ref_long_term_id[i] = v
+            i += 1
+        }
+    }
+    if this.drv.ra_request and this.bits.is_good() and
+            ((t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME)) {
+        status = this.ra_references!()
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if (this.fh.frame_type == SWITCH_FRAME) and this.fh.restricted_prediction_switch {
+        this.fh.pending_restrict_ref_valid = this.fh.ref_valid_mask()
+        i = 0
+        while i < 16 {
+            this.fh.pre_restrict_order_hint[i] = this.fh.ref_order_hint[i]
+            if this.seq.mlayer_presence_map[this.fh.ref_mlayer_id[i]][ml] <> 0 {
+                this.fh.pending_restrict_mask |= (1 as base.u32) << i
+                this.fh.ref_order_hint[i] = RESTRICTED_OH
+            }
+            i += 1
+        }
+    }
+    if (t == OBU_RAS_FRAME) or ((t == OBU_SWITCH) and this.fh.restricted_prediction_switch) {
+        this.reset_qm!()
+    }
+    this.fh.frame_is_intra = (this.fh.frame_type == INTRA_ONLY_FRAME) or (this.fh.frame_type == KEY_FRAME)
+    if this.fh.is_bridge or (t == OBU_OPEN_LOOP_KEY) {
+        this.fh.immediate_output_frame = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.immediate_output_frame = v <> 0
+    }
+    if this.fh.is_bridge or this.fh.immediate_output_frame or this.seq.monotonic_output_order_flag {
+        this.fh.implicit_output_frame = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.implicit_output_frame = v <> 0
+    }
+    // §6.17.2: still_picture requires a shown key frame.
+    if this.seq.still_picture and ((this.fh.frame_type <> KEY_FRAME) or (not this.fh.immediate_output_frame)) {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// §5.18.2 from SbSize up to the AllowedFrames update.
+pri func decoder.fh_info_refresh!(src: roslice base.u8) base.status {
+    var status : base.status
+    var t : base.u32[..= 31]
+    var v : base.u32
+    var i : base.u32[..= 16]
+    var nrf : base.u32[..= 16]
+    var n : base.u32[..= 32]
+    var all_frames : base.u32
+    var idx : base.u32[..= 15]
+    var ml : base.u32[..= 7]
+
+    t = this.fh.obu_type
+    ml = this.fh.obu_mlayer_id
+    nrf = this.seq.num_ref_frames
+    n = this.bits.ceil_log2(x: nrf)
+    all_frames = ((1 as base.u32) << nrf) ~mod- 1
+
+    if this.seq.use_256x256_superblock {
+        if this.fh.frame_is_intra {
+            this.fh.sb_size = BLOCK_128X128
+        } else {
+            this.fh.sb_size = BLOCK_256X256
+        }
+    } else if this.seq.use_128x128_superblock {
+        this.fh.sb_size = BLOCK_128X128
+    } else {
+        this.fh.sb_size = BLOCK_64X64
+    }
+    if (this.fh.frame_type == KEY_FRAME) and this.fh.immediate_output_frame {
+        i = 0
+        while i < 7 {
+            this.fh.order_hints[i] = 0
+            i += 1
+        }
+    }
+    this.fh.disable_cross_frame_cdf_init = false
+    if this.fh.is_bridge {
+        idx = this.fh.bridge_frame_ref_idx
+        if (this.fh.ref_valid[idx] == 0) or ((this.fh.ref_order_hint[idx] as base.i64) < 0) {
+            return "#missing AV2 reference frame"
+        }
+        this.fh.primary_ref_frame = PRIMARY_REF_NONE
+        this.fh.order_hint_lsbs = this.fh.ref_order_hint_lsbs[idx]
+        this.fh.order_hint = ((this.fh.ref_order_hint[idx] as base.i64) & 0x3FFF_FFFF) as base.u32
+    } else {
+        if this.fh.frame_type == SWITCH_FRAME {
+            this.fh.frame_size_override_flag = true
+        } else if this.seq.single_picture_header_flag {
+            this.fh.frame_size_override_flag = false
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.frame_size_override_flag = v <> 0
+        }
+        v = this.bits.f!(src: args.src, n: this.seq.order_hint_bits)
+        this.fh.order_hint_lsbs = v
+        status = this.fh_set_disp_order_hint!()
+        if not status.is_ok() {
+            return status
+        }
+        if this.fh.frame_is_intra or (this.fh.frame_type == SWITCH_FRAME) {
+            this.fh.primary_ref_frame = PRIMARY_REF_NONE
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.signal_primary_ref_frame = v <> 0
+            if (t <> OBU_LEADING_TIP) and (t <> OBU_REGULAR_TIP) {
+                v = this.bits.f!(src: args.src, n: 1)
+                this.fh.disable_cross_frame_cdf_init = v <> 0
+            }
+            if this.fh.signal_primary_ref_frame {
+                v = this.bits.f!(src: args.src, n: 3)
+                this.fh.primary_ref_frame = v & 7
+            } else {
+                this.fh.primary_ref_frame = PRIMARY_REF_CHOOSE
+            }
+        }
+    }
+    this.fh.frame_mv_precision = MV_PRECISION_ONE_PEL
+    this.fh.mv_precision = MV_PRECISION_ONE_PEL
+    if this.fh.is_bridge {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.bridge_frame_overwrite_flag = v <> 0
+    }
+    if this.fh.frame_type == KEY_FRAME {
+        if (t == OBU_CLOSED_LOOP_KEY) and (this.seq.max_mlayer_id == 0) {
+            this.fh.refresh_frame_flags = all_frames
+        } else if this.seq.enable_short_refresh_frame_flags {
+            v = this.bits.f!(src: args.src, n: n)
+            if v >= nrf {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.refresh_frame_flags = (1 as base.u32) << (v & 15)
+        } else {
+            this.fh.refresh_frame_flags = this.bits.f!(src: args.src, n: nrf)
+        }
+        if (t == OBU_CLOSED_LOOP_KEY) and this.obu.first_picture_in_tu {
+            i = 0
+            while i < 16 {
+                if i >= nrf {
+                    break
+                }
+                this.fh.ref_valid[i] = 0
+                i += 1
+            }
+        }
+        if t == OBU_CLOSED_LOOP_KEY {
+            this.fh.olk_encountered = false
+            i = 0
+            while i < 8 {
+                this.fh.olk_refresh[i] = 0
+                i += 1
+            }
+        }
+        if t == OBU_OPEN_LOOP_KEY {
+            this.fh.olk_encountered = true
+            this.fh.olk_refresh[ml] = this.fh.refresh_frame_flags
+            if this.fh.implicit_output_frame {
+                this.fh.olk_tu_order_hint = (this.fh.order_hint & 0x3FFF_FFFF) as base.i32
+            }
+        }
+    } else if this.fh.is_bridge and (not this.fh.bridge_frame_overwrite_flag) {
+        this.fh.refresh_frame_flags = (1 as base.u32) << this.fh.bridge_frame_ref_idx
+    } else if (t == OBU_RAS_FRAME) and (this.seq.max_mlayer_id == 0) {
+        this.fh.refresh_frame_flags = 0
+        i = 0
+        while i < 16 {
+            if i >= nrf {
+                break
+            }
+            if (this.fh.ref_valid[i] == 0) or (not this.fh.long_term_id_in_use(id: this.fh.ref_long_term_id_var[i])) {
+                this.fh.refresh_frame_flags |= (1 as base.u32) << i
+            }
+            i += 1
+        }
+    } else if this.fh.frame_type == SWITCH_FRAME {
+        this.fh.refresh_frame_flags = this.bits.f!(src: args.src, n: nrf)
+    } else if this.seq.enable_short_refresh_frame_flags {
+        v = this.bits.f!(src: args.src, n: 1)
+        if v <> 0 {
+            v = this.bits.f!(src: args.src, n: n)
+            if v >= nrf {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.refresh_frame_flags = (1 as base.u32) << (v & 15)
+        } else {
+            this.fh.refresh_frame_flags = 0
+        }
+    } else {
+        this.fh.refresh_frame_flags = this.bits.f!(src: args.src, n: nrf)
+    }
+    // §6.17.2 refresh_frame_flags conformance.
+    if (this.fh.frame_type == INTRA_ONLY_FRAME) and (nrf > 1) and (this.fh.refresh_frame_flags == all_frames) {
+        return "#bad AV2 bitstream"
+    }
+    if not this.fh.is_regular {
+        i = 0
+        while i < 8 {
+            if (this.fh.refresh_frame_flags & this.fh.olk_refresh[i]) <> 0 {
+                return "#bad AV2 bitstream"
+            }
+            i += 1
+        }
+    }
+    if (not this.fh.immediate_output_frame) and (this.fh.refresh_frame_flags == 0) {
+        return "#bad AV2 bitstream"
+    }
+    this.fh.allowed_frames = 0xFFFF_FFFF
+    if this.fh.is_regular and this.fh.olk_encountered and (not this.obu.first_picture_in_tu) {
+        this.fh.allowed_frames = 0
+        i = 0
+        while i < 8 {
+            this.fh.allowed_frames |= this.fh.olk_refresh[i]
+            i += 1
+        }
+        this.fh.olk_refresh[ml] |= this.fh.refresh_frame_flags
+        if this.fh.immediate_output_frame or this.fh.implicit_output_frame {
+            this.fh.olk_tu_order_hint = (this.fh.order_hint & 0x3FFF_FFFF) as base.i32
+        }
+    }
+    return ok
+}
+
+// §5.18.2 FrameIsIntra branch: frame_size, screen content, intra bc.
+pri func decoder.fh_info_intra!(src: roslice base.u8) base.status {
+    var status : base.status
+    status = this.fh_frame_size!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.fh_screen_content_params!(src: args.src)
+    this.fh_intrabc_params!(src: args.src)
+    this.fh.num_total_refs = 0
+    this.fh.tip_frame_mode = TIP_FRAME_DISABLED
+    return ok
+}
+
+// §5.18.2 inter branch: reference selection, frame size, BRU, TIP and the
+// per-frame inter tool syntax.
+pri func decoder.fh_info_inter!(src: roslice base.u8) base.status {
+    var status : base.status
+    var t : base.u32[..= 31]
+    var v : base.u32
+    var i : base.u32[..= 7]
+    var n : base.u32[..= 32]
+    var nrf : base.u32[..= 16]
+    var ntr : base.u32[..= 7]
+    var slot : base.u32[..= 15]
+    var w : base.u64[..= 65536]
+    var h : base.u64[..= 65536]
+    var rw : base.u64
+    var rh : base.u64
+    var d : base.i32
+    var is_tip : base.bool
+    var p : base.u32[..= 8]
+
+    t = this.fh.obu_type
+    is_tip = (t == OBU_LEADING_TIP) or (t == OBU_REGULAR_TIP)
+    nrf = this.seq.num_ref_frames
+    n = this.bits.ceil_log2(x: nrf)
+
+    if (this.fh.frame_type == SWITCH_FRAME) or this.fh.is_bridge {
+        this.fh.explicit_ref_frame_map_var = true
+    } else if this.seq.explicit_ref_frame_map {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.explicit_ref_frame_map_var = v <> 0
+    } else {
+        this.fh.explicit_ref_frame_map_var = false
+    }
+    if this.fh.is_bridge {
+        this.fh.num_total_refs = 1
+    } else if this.fh.explicit_ref_frame_map_var {
+        v = this.bits.f!(src: args.src, n: 3)
+        if v > this.seq.active_num_ref_frames {
+            return "#bad AV2 bitstream"
+        }
+        this.fh.num_total_refs = v.min(no_more_than: 7)
+    } else {
+        this.fh_get_ref_frames!(check_res: false)
+    }
+    i = 0
+    while i < 7 {
+        if i >= this.fh.num_total_refs {
+            break
+        }
+        if this.fh.is_bridge {
+            this.fh.ref_frame_idx[i] = this.fh.bridge_frame_ref_idx
+        } else if this.fh.explicit_ref_frame_map_var {
+            v = this.bits.f!(src: args.src, n: n)
+            if v >= nrf {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.ref_frame_idx[i] = v & 15
+        }
+        i += 1
+    }
+    if this.fh.is_bridge {
+        status = this.fh_frame_size_with_bridge!(src: args.src)
+    } else if this.fh.frame_size_override_flag and (this.fh.frame_type <> SWITCH_FRAME) {
+        status = this.fh_frame_size_with_refs!(src: args.src)
+    } else {
+        status = this.fh_frame_size!(src: args.src)
+    }
+    if not status.is_ok() {
+        return status
+    }
+    if not this.fh.explicit_ref_frame_map_var {
+        this.fh_get_ref_frames!(check_res: true)
+    }
+    ntr = this.fh.num_total_refs
+    // §6.17.2 ref_frame_idx and frame size conformance.
+    w = this.fh.frame_width as base.u64
+    h = this.fh.frame_height as base.u64
+    i = 0
+    while i < 7 {
+        if i >= ntr {
+            break
+        }
+        slot = this.fh.ref_frame_idx[i]
+        if this.fh.ref_valid[slot] == 0 {
+            return "#missing AV2 reference frame"
+        }
+        if (this.fh.obu_type == OBU_RAS_FRAME) and
+                (not this.fh.long_term_id_in_use(id: this.fh.ref_long_term_id_var[slot])) {
+            return "#bad AV2 bitstream"
+        }
+        if (this.seq.mlayer_dependency_map_var[this.fh.obu_mlayer_id][this.fh.ref_mlayer_id[slot]] == 0) or
+                (this.seq.tlayer_dependency_map_var[this.fh.obu_mlayer_id][this.fh.obu_tlayer_id][this.fh.ref_tlayer_id[slot]] == 0) {
+            return "#bad AV2 bitstream"
+        }
+        if (this.fh.ref_bit_depth[slot] <> this.seq.bit_depth) or
+                (this.fh.ref_subsampling_x[slot] <> this.seq.subsampling_x) or
+                (this.fh.ref_subsampling_y[slot] <> this.seq.subsampling_y) or
+                (this.fh.ref_num_planes[slot] <> this.seq.num_planes) {
+            return "#bad AV2 bitstream"
+        }
+        rw = this.fh.ref_frame_width[slot] as base.u64
+        rh = this.fh.ref_frame_height[slot] as base.u64
+        if ((2 * w) < rw) or ((2 * h) < rh) or (w > (16 * rw)) or (h > (16 * rh)) {
+            return "#bad AV2 bitstream"
+        }
+        i += 1
+    }
+    p = this.fh.primary_ref_frame
+    if (p <> PRIMARY_REF_NONE) and (p <> PRIMARY_REF_CHOOSE) {
+        if p >= ntr {
+            return "#bad AV2 bitstream"
+        }
+        if p < 7 {
+            if (this.fh.ref_order_hint[this.fh.ref_frame_idx[p]] as base.i64) < 0 {
+                return "#bad AV2 bitstream"
+            }
+        }
+    }
+    this.fh.num_same_ref_compound = this.seq.num_same_ref_compound.min(no_more_than: ntr)
+    if this.seq.enable_bru and (this.fh.frame_type == INTER_FRAME) and (not is_tip) and (not this.fh.is_bridge) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.use_bru = v <> 0
+        if this.fh.use_bru {
+            v = this.bits.f!(src: args.src, n: this.bits.ceil_log2(x: ntr))
+            if v >= ntr {
+                return "#bad AV2 bitstream"
+            }
+            this.fh.bru_ref = v.min(no_more_than: 6)
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.bru_inactive = v <> 0
+            status = this.fh_check_bru!()
+            if not status.is_ok() {
+                return status
+            }
+        }
+    }
+    if this.fh.explicit_ref_frame_map_var {
+        i = 0
+        while i < 7 {
+            if i >= ntr {
+                break
+            }
+            this.fh.scores_distance[i] = this.fh.get_relative_dist(
+                    a: (this.fh.order_hint & 0x3FFF_FFFF) as base.i32,
+                    b: this.fh.ref_order_hint[this.fh.ref_frame_idx[i]])
+            i += 1
+        }
+    }
+    this.fh.get_past_future_cur_ref_lists!()
+    if (this.fh.frame_type == SWITCH_FRAME) or (not this.seq.enable_ref_frame_mvs) or
+            this.fh.is_bridge or this.fh.bru_inactive {
+        this.fh.use_ref_frame_mvs = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.use_ref_frame_mvs = v <> 0
+    }
+    if this.fh.use_ref_frame_mvs and (ntr > 1) and (this.fh.sb_size <> BLOCK_64X64) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.tmvp_sample_step_minus_1 = v & 1
+        this.fh.proj_step = (v & 1) + 1
+    } else {
+        this.fh.proj_step = 1
+    }
+    i = 0
+    while i < 7 {
+        if i >= ntr {
+            break
+        }
+        slot = this.fh.ref_frame_idx[i]
+        d = this.fh.get_relative_dist(
+                a: (this.fh.order_hint & 0x3FFF_FFFF) as base.i32,
+                b: this.fh.ref_order_hint[slot])
+        if (this.fh.ref_order_hint[slot] as base.i64) < 0 {
+            d = (0 - (d as base.i64)) as base.i32
+        }
+        this.fh.frame_distance[i] = d
+        this.fh.order_hints[i] = this.fh.ref_order_hint[slot]
+        i += 1
+    }
+    status = this.fh_tip_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if (this.fh.tip_frame_mode <> TIP_FRAME_AS_OUTPUT) and (not this.fh.bru_inactive) and
+            (not this.fh.is_bridge) {
+        this.fh_screen_content_params!(src: args.src)
+        this.fh_intrabc_params!(src: args.src)
+        this.fh_inter_tools!(src: args.src)
+    }
+    return ok
+}
+
+// §6.17.2 use_bru conformance (the RefCounter and order hint parts).
+pri func decoder.fh_check_bru!() base.status {
+    var i : base.u32[..= 16]
+    var slot : base.u32[..= 15]
+    var bslot : base.u32[..= 15]
+    var oh : base.i64
+
+    if not this.fh.immediate_output_frame {
+        return "#bad AV2 bitstream"
+    }
+    if this.fh.bru_ref >= this.fh.num_total_refs {
+        return "#bad AV2 bitstream"
+    }
+    bslot = this.fh.ref_frame_idx[this.fh.bru_ref]
+    if ((this.fh.ref_order_hint[bslot] as base.i64) < 0) or
+            (this.fh.ref_frame_width[bslot] <> this.fh.frame_width) or
+            (this.fh.ref_frame_height[bslot] <> this.fh.frame_height) or
+            ((this.fh.refresh_frame_flags & ((1 as base.u32) << bslot)) == 0) {
+        return "#bad AV2 bitstream"
+    }
+    oh = (this.fh.order_hint & 0x3FFF_FFFF) as base.i64
+    i = 0
+    while i < 16 {
+        if i >= this.seq.num_ref_frames {
+            break
+        }
+        if (this.fh.ref_valid[i] <> 0) and (oh < (this.fh.ref_order_hint[i] as base.i64)) {
+            return "#bad AV2 bitstream"
+        }
+        i += 1
+    }
+    i = 0
+    while i < 7 {
+        if i >= this.fh.num_total_refs {
+            break
+        }
+        if i <> this.fh.bru_ref {
+            slot = this.fh.ref_frame_idx[i]
+            if this.fh.ref_counter[slot] == this.fh.ref_counter[bslot] {
+                return "#bad AV2 bitstream"
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+// §5.18.2 TIP mode syntax (from "if ( enable_tip && ..." to the else
+// branch calling frame_opfl_refine_type).
+pri func decoder.fh_tip_params!(src: roslice base.u8) base.status {
+    var t : base.u32[..= 31]
+    var v : base.u32
+    var row : base.u32[..= 15]
+    var col : base.u32[..= 15]
+    var is_tip : base.bool
+    var uses_equal_weight : base.bool
+
+    t = this.fh.obu_type
+    is_tip = (t == OBU_LEADING_TIP) or (t == OBU_REGULAR_TIP)
+    if this.seq.enable_tip and this.fh.use_ref_frame_mvs and (this.fh.num_total_refs >= 2) and
+            (not this.fh.bru_inactive) {
+        this.fh.tip_interp_filter = EIGHTTAP_SHARP
+        this.fh.tip_global_mv[0] = 0
+        this.fh.tip_global_mv[1] = 0
+        if this.seq.enable_tip_output and is_tip {
+            this.fh.tip_frame_mode = TIP_FRAME_AS_OUTPUT
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.tip_frame_mode = v & 1
+        }
+        this.fh_frame_opfl_refine_type!(src: args.src)
+        if (this.fh.tip_frame_mode <> TIP_FRAME_DISABLED) and this.seq.enable_tip_hole_fill {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.allow_tip_hole_fill = v <> 0
+        } else {
+            this.fh.allow_tip_hole_fill = false
+        }
+        uses_equal_weight = this.seq.enable_tip_refinemv and (this.fh.num_future_refs > 0) and
+                (this.fh.num_past_refs > 0) and
+                ((this.fh.opfl_refine_type <> REFINE_NONE) or this.seq.enable_refinemv)
+        if (this.fh.tip_frame_mode == TIP_FRAME_DISABLED) or uses_equal_weight {
+            this.fh.tip_global_wtd_index = 0
+        } else {
+            v = this.bits.f!(src: args.src, n: 3)
+            this.fh.tip_global_wtd_index = v & 7
+        }
+        if this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT {
+            v = this.bits.f!(src: args.src, n: 1)
+            if v == 0 {
+                v = this.bits.f!(src: args.src, n: 4)
+                row = v & 15
+                v = this.bits.f!(src: args.src, n: 4)
+                col = v & 15
+                if row <> 0 {
+                    v = this.bits.f!(src: args.src, n: 1)
+                    if v <> 0 {
+                        this.fh.tip_global_mv[0] = (0 - (row as base.i64)) as base.i32
+                    } else {
+                        this.fh.tip_global_mv[0] = row as base.i32
+                    }
+                }
+                if col <> 0 {
+                    v = this.bits.f!(src: args.src, n: 1)
+                    if v <> 0 {
+                        this.fh.tip_global_mv[1] = (0 - (col as base.i64)) as base.i32
+                    } else {
+                        this.fh.tip_global_mv[1] = col as base.i32
+                    }
+                }
+            }
+            v = this.bits.f!(src: args.src, n: 1)
+            if v <> 0 {
+                this.fh.tip_interp_filter = EIGHTTAP_SHARP
+            } else {
+                v = this.bits.f!(src: args.src, n: 1)
+                if v <> 0 {
+                    this.fh.tip_interp_filter = EIGHTTAP
+                } else {
+                    this.fh.tip_interp_filter = EIGHTTAP_SMOOTH
+                }
+            }
+        }
+    } else {
+        this.fh.tip_frame_mode = TIP_FRAME_DISABLED
+        if (not this.fh.bru_inactive) and (not this.fh.is_bridge) {
+            this.fh_frame_opfl_refine_type!(src: args.src)
+        }
+    }
+    // §6.17.2: a TIP OBU must produce TIP_FRAME_AS_OUTPUT.
+    if is_tip and (this.fh.tip_frame_mode <> TIP_FRAME_AS_OUTPUT) {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+// §5.18.2 drl bits, MV precision, interpolation filter and motion modes.
+pri func decoder.fh_inter_tools!(src: roslice base.u8) {
+    var v : base.u32
+    var mode : base.u32[..= 5]
+    var seq_drl : base.u32[..= 4]
+
+    seq_drl = this.seq.seq_max_drl_bits_minus_1
+    this.fh.max_drl_bits_minus_1 = seq_drl
+    if this.seq.allow_frame_max_drl_bits {
+        v = this.bits.f!(src: args.src, n: 1)
+        if v <> 0 {
+            v = this.bits.ns!(src: args.src, n: MAX_REF_MV_STACK_SIZE - 2)
+            v = v.min(no_more_than: 4)
+            if v >= seq_drl {
+                v = v ~mod+ 1
+            }
+            this.fh.max_drl_bits_minus_1 = v.min(no_more_than: 5)
+        }
+    }
+    if this.fh.force_integer_mv {
+        this.fh.frame_mv_precision = MV_PRECISION_ONE_PEL
+        this.fh.use_per_block_mv_precision = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.use_qtr_precision_mv = v <> 0
+        if this.fh.use_qtr_precision_mv {
+            this.fh.frame_mv_precision = MV_PRECISION_QUARTER_PEL
+        } else {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.allow_high_precision_mv = v <> 0
+            if this.fh.allow_high_precision_mv {
+                this.fh.frame_mv_precision = MV_PRECISION_EIGHTH_PEL
+            } else {
+                this.fh.frame_mv_precision = MV_PRECISION_HALF_PEL
+            }
+        }
+        this.fh.use_per_block_mv_precision = this.seq.enable_flex_mvres
+    }
+    this.fh.mv_precision = this.fh.frame_mv_precision
+    // read_interpolation_filter( ), §5.18.5.1.
+    v = this.bits.f!(src: args.src, n: 1)
+    this.fh.is_filter_switchable = v <> 0
+    if this.fh.is_filter_switchable {
+        this.fh.interpolation_filter = SWITCHABLE
+    } else {
+        v = this.bits.f!(src: args.src, n: 2)
+        this.fh.interpolation_filter = v & 3
+    }
+    mode = INTERINTRA
+    while mode < MOTION_MODES {
+        if not this.seq.seq_frame_motion_modes_present_flag {
+            this.fh.frame_enabled_motion_modes[mode] = this.seq.seq_enabled_motion_modes[mode]
+        } else if this.seq.seq_enabled_motion_modes[mode] <> 0 {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.frame_enabled_motion_modes[mode] = (v & 1) as base.u8
+        } else {
+            this.fh.frame_enabled_motion_modes[mode] = 0
+        }
+        mode += 1
+    }
+}
+
+// §7.8.2 reselects the projection pair before §5.18.2 derives implicit
+// TIP quantizers. No spatial motion fields are needed here. Keep the
+// specified exchange order even for ties, and preserve OrigClosest*.
+// With two past references the second reference is also in the past.
+pri func frame_header.tip_quant_pair!() base.status {
+    var refs : array[7] base.u32[..= 6]
+    var i : base.u32
+    var j : base.u32
+    var t : base.u32[..= 6]
+    var n : base.u32[..= 7]
+    var before : base.u32
+    var d : base.i32
+
+    n = this.num_total_refs
+    if (this.order_hint > 0x7FFF_FFFF) or (this.num_past_refs == 0) or
+            ((this.num_past_refs == 1) and (this.num_future_refs == 0)) {
+        return "#bad AV2 bitstream"
+    }
+    while i < 7 {
+        refs[i] = i
+        i += 1
+    }
+    i = 0
+    while i < 7 {
+        if i >= n {
+            break
+        }
+        j = i + 1
+        while j < 7,
+                inv i < 7,
+        {
+            if j >= n {
+                break
+            }
+            d = this.get_relative_dist(a: this.order_hints[refs[j]], b: this.order_hints[refs[i]])
+            if (d as base.i64) < 0 {
+                t = refs[i]
+                refs[i] = refs[j]
+                refs[j] = t
+            }
+            j += 1
+        }
+        if before == i {
+            d = this.get_relative_dist(a: this.order_hints[refs[i]], b:
+                    this.order_hint.min(no_more_than: 0x7FFF_FFFF) as base.i32)
+            if (d as base.i64) < 0 {
+                before = i + 1
+            }
+        }
+        i += 1
+    }
+    if (before == 0) or (before > 7) {
+        return "#bad AV2 bitstream"
+    }
+    this.closest_past = refs[before - 1]
+    if this.num_future_refs > 0 {
+        if (before >= n) or (before >= 7) {
+            return "#bad AV2 bitstream"
+        }
+        this.closest_future = refs[before]
+    } else {
+        if before < 2 {
+            return "#bad AV2 bitstream"
+        }
+        this.closest_future = refs[before - 2]
+    }
+    return ok
+}
+
+// §5.18.2 from "if ( TipFrameMode == TIP_FRAME_AS_OUTPUT )" up to the
+// return for bru_inactive / IsBridge frames, plus the use_ref_frame_mvs
+// and TIP motion field set-up and the TIP_FRAME_AS_OUTPUT return.
+pri func decoder.fh_info_special!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var ref_idx : base.u32[..= 15]
+    var slot0 : base.u32[..= 15]
+    var slot1 : base.u32[..= 15]
+    var tip_out : base.bool
+    var q : base.u32
+
+    tip_out = this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT
+    if tip_out {
+        if this.seq.enable_tip_explicit_qp {
+            status = this.fh_quantization_params!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        if this.seq.enable_df_sub_pu {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.allow_df_sub_pu = v <> 0
+        }
+        if this.fh.allow_df_sub_pu {
+            v = this.bits.f!(src: args.src, n: 1)
+            this.fh.apply_deblocking_filter_tip = v <> 0
+        } else {
+            this.fh.apply_deblocking_filter_tip = false
+        }
+    }
+    if tip_out or this.fh.bru_inactive or this.fh.is_bridge {
+        this.fh.frame_filters_on[0] = 0
+        this.fh.frame_filters_on[1] = 0
+        this.fh.frame_filters_on[2] = 0
+        if this.fh.bru_inactive or this.fh.is_bridge {
+            if this.fh.is_bridge {
+                status = this.fh_tile_info!(src: args.src)
+                if not status.is_ok() {
+                    return status
+                }
+                ref_idx = this.fh.bridge_frame_ref_idx
+            } else {
+                ref_idx = this.fh.ref_frame_idx[this.fh.bru_ref]
+            }
+            if this.fh.ref_valid[ref_idx] == 0 {
+                return "#missing AV2 reference frame"
+            }
+            this.fh.base_q_idx = this.fh.ref_base_q_idx[ref_idx]
+            this.fh.delta_q_u_ac = this.fh.ref_delta_q_u_ac[ref_idx]
+            this.fh.delta_q_v_ac = this.fh.ref_delta_q_v_ac[ref_idx]
+            this.fh_set_primary_ref_frame_and_ctx!(load_cdfs: false)
+        } else if this.fh.apply_deblocking_filter_tip {
+            status = this.fh_tile_info!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        status = this.fh_film_grain_config!(src: args.src)
+        if not status.is_ok() {
+            return status
+        }
+        if this.fh.bru_inactive or this.fh.is_bridge {
+            this.fh_set_primary_ref_frame_and_ctx!(load_cdfs: true)
+        }
+        this.fh.zero_segment_ids = true
+        this.fh.set_default_gm_params!()
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.disable_cdf_update = v <> 0
+    }
+    if this.fh.bru_inactive or this.fh.is_bridge {
+        this.fh.apply_deblocking_filter[0] = 0
+        this.fh.apply_deblocking_filter[1] = 0
+        this.fh.cdef_frame_enable = false
+        this.fh.ccso_planes[0] = 0
+        this.fh.ccso_planes[1] = 0
+        this.fh.ccso_planes[2] = 0
+        this.fh.frame_restoration_type[0] = RESTORE_NONE
+        this.fh.frame_restoration_type[1] = RESTORE_NONE
+        this.fh.frame_restoration_type[2] = RESTORE_NONE
+        this.fh.gdf_frame_enable = false
+        this.fh.segmentation_enabled = false
+        this.fh.clear_features!()
+        if (this.fh.primary_ref_frame == PRIMARY_REF_NONE) or this.fh.disable_cross_frame_cdf_init {
+            this.fh.cdf_init_coeff = true
+        }
+        return ok
+    }
+    if this.fh.use_ref_frame_mvs {
+        this.fh.has_both_refs = (this.fh.closest_future <> NONE_REF) and (this.fh.closest_past <> NONE_REF)
+        this.fh.run_motion_field_estimation = true
+        if tip_out {
+            if not this.seq.enable_tip_explicit_qp {
+                status = this.fh.tip_quant_pair!()
+                if not status.is_ok() {
+                    return status
+                }
+                slot0 = this.fh.ref_frame_idx[this.fh.closest_past.min(no_more_than: 6)]
+                slot1 = this.fh.ref_frame_idx[this.fh.closest_future.min(no_more_than: 6)]
+                q = ((this.fh.ref_base_q_idx[slot0] + this.fh.ref_base_q_idx[slot1]) + 1) >> 1
+                this.fh.base_q_idx = q.min(no_more_than: 511)
+                this.fh.delta_q_u_ac = this.fh.round2_signed1(x:
+                        (this.fh.ref_delta_q_u_ac[slot0] as base.i64) + (this.fh.ref_delta_q_u_ac[slot1] as base.i64))
+                this.fh.delta_q_v_ac = this.fh.round2_signed1(x:
+                        (this.fh.ref_delta_q_v_ac[slot0] as base.i64) + (this.fh.ref_delta_q_v_ac[slot1] as base.i64))
+            }
+            this.fh_set_primary_ref_frame_and_ctx!(load_cdfs: true)
+            this.fh.clear_features!()
+            this.fh.zero_prev_segment_ids = true
+            this.fh.ccso_planes[0] = 0
+            this.fh.ccso_planes[1] = 0
+            this.fh.ccso_planes[2] = 0
+            if (this.fh.primary_ref_frame == PRIMARY_REF_NONE) or this.fh.disable_cross_frame_cdf_init {
+                this.fh.cdf_init_coeff = true
+            }
+        }
+        if this.fh.tip_frame_mode == TIP_FRAME_DISABLED {
+            this.fh.run_fill_tpl_mvs_sample_gap = true
+        }
+    }
+    if this.fh.tip_frame_mode <> TIP_FRAME_DISABLED {
+        this.fh.run_setup_tip_motion_field = true
+    }
+    return ok
+}
+
+// §5.18.2 from tile_info( ) to the end, for ordinary frames.
+pri func decoder.fh_info_tail!(src: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+
+    status = this.fh_tile_info!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.fh_quantization_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.fh_set_primary_ref_frame_and_ctx!(load_cdfs: true)
+    status = this.fh_segmentation_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    this.fh_setup_qm_params!(src: args.src)
+    // delta_q_params( ), §5.18.7.8.
+    this.fh.delta_q_res = 0
+    this.fh.delta_q_present = false
+    if this.fh.base_q_idx > 0 {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.delta_q_present = v <> 0
+    }
+    if this.fh.delta_q_present {
+        v = this.bits.f!(src: args.src, n: 2)
+        this.fh.delta_q_res = v & 3
+    }
+    if (this.fh.primary_ref_frame == PRIMARY_REF_NONE) or this.fh.disable_cross_frame_cdf_init {
+        this.fh.cdf_init_coeff = true
+    }
+    if this.fh.derived_primary_ref_frame <> PRIMARY_REF_NONE {
+        this.fh_load_previous_segment_ids!()
+    }
+    status = this.fh_lossless_and_qm!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    if this.fh.coded_lossless {
+        this.fh.allow_tcq = false
+    } else if this.seq.choose_tcq_per_frame {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_tcq = v <> 0
+    } else {
+        this.fh.allow_tcq = this.seq.enable_tcq
+    }
+    if this.fh.coded_lossless or (not this.seq.enable_parity_hiding) or this.fh.allow_tcq {
+        this.fh.allow_parity_hiding = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_parity_hiding = v <> 0
+    }
+    this.fh_deblocking_filter_params!(src: args.src)
+    this.fh_gdf_params!(src: args.src)
+    this.fh_cdef_params!(src: args.src)
+    status = this.fh_lr_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.fh_ccso_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    // read_tx_mode( ), §5.18.8.1.
+    if this.fh.coded_lossless {
+        this.fh.tx_mode = ONLY_4X4
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        if v <> 0 {
+            this.fh.tx_mode = TX_MODE_SELECT
+        } else {
+            this.fh.tx_mode = TX_MODE_LARGEST
+        }
+    }
+    // frame_reference_mode( ), §5.18.8.3.
+    if this.fh.frame_is_intra {
+        this.fh.reference_select = false
+    } else {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.reference_select = v <> 0
+    }
+    this.fh_skip_mode_params!(src: args.src)
+    if (not this.fh.frame_is_intra) and this.seq.enable_bawp {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_bawp = v <> 0
+    } else {
+        this.fh.allow_bawp = false
+    }
+    if (not this.fh.frame_is_intra) and (this.fh.frame_enabled_motion_modes[DELTAWARP] <> 0) {
+        v = this.bits.f!(src: args.src, n: 1)
+        this.fh.allow_warpmv_mode = v <> 0
+    } else {
+        this.fh.allow_warpmv_mode = false
+    }
+    v = this.bits.f!(src: args.src, n: 2)
+    this.fh.reduced_tx_set = v & 3
+    status = this.fh_global_motion_params!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.fh_film_grain_config!(src: args.src)
+    return status
+}

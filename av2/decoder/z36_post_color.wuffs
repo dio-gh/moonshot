@@ -1,0 +1,288 @@
+// AV2 §§7.18–7.19. CDEF reads only the deblocked source cell. CCSO
+// modifies CDEF output while reading the same original, deblocked Y.
+// Slice cell origins are resolved by frame_store before entry.
+
+// Copy the padded image (MiCols * 4 by MiRows * 4 luma), without
+// touching samples outside the current picture's coded MI grid.
+pri func decoder.post_copy!(src: roslice base.u8, dst: slice base.u8) base.status {
+    var p : base.u32
+    var w : base.u64[..= 131072]
+    var h : base.u32[..= 65536]
+    var y : base.u32
+    var offset : base.u64
+    var end : base.u64
+    var step : base.u64[..= 131072]
+
+    while (p < this.seq.num_planes) and (p < 3) {
+        w = (this.fh.mi_cols as base.u64) * 8
+        h = this.fh.mi_rows * 4
+        if p > 0 {
+            w >>= this.seq.subsampling_x
+            h >>= this.seq.subsampling_y
+        }
+        step = 2 * (this.fs.stride[p] as base.u64)
+        offset = this.fs.plane_offset[p]
+        y = 0
+        while y < h {
+            end = offset ~sat+ w
+            if (offset > end) or (end > args.src.length()) or (end > args.dst.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.dst[offset .. end].copy_from_slice!(s: args.src[offset .. end])
+            offset ~sat+= step
+            y ~sat+= 1
+        }
+        p ~sat+= 1
+    }
+    return ok
+}
+
+// The plane p part of post_copy!: the same rows, offsets and bounds
+// checks in the same order, so the same status at the same row. With
+// write_dst false only the checks run and dst is not written.
+pri func decoder.post_copy_plane!(src: roslice base.u8, dst: slice base.u8, p: base.u32[..= 2],
+        write_dst: base.bool) base.status {
+    var w : base.u64[..= 131072]
+    var h : base.u32[..= 65536]
+    var y : base.u32
+    var offset : base.u64
+    var end : base.u64
+    var step : base.u64[..= 131072]
+
+    w = (this.fh.mi_cols as base.u64) * 8
+    h = this.fh.mi_rows * 4
+    if args.p > 0 {
+        w >>= this.seq.subsampling_x
+        h >>= this.seq.subsampling_y
+    }
+    step = 2 * (this.fs.stride[args.p] as base.u64)
+    offset = this.fs.plane_offset[args.p]
+    while y < h {
+        end = offset ~sat+ w
+        if (offset > end) or (end > args.src.length()) or (end > args.dst.length()) {
+            return "#short AV2 output buffer"
+        }
+        if args.write_dst {
+            args.dst[offset .. end].copy_from_slice!(s: args.src[offset .. end])
+        }
+        offset ~sat+= step
+        y ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.post_set_cdef!() base.status {
+    var st : base.status
+    var i : base.u32
+    st = this.loopf.set_cdef_params_sync!(cdef_damping: this.fh.cdef_damping,
+            cdef_on_skip_txfm_frame_enable: this.fh.cdef_on_skip_txfm_frame_enable)
+    if not st.is_ok() {
+        return st
+    }
+    while (i < this.fh.cdef_strengths) and (i < 8) {
+        st = this.loopf.set_cdef_strength_sync!(index: i,
+                y_pri: this.fh.cdef_y_pri_strength[i], y_sec: this.fh.cdef_y_sec_strength[i],
+                uv_pri: this.fh.cdef_uv_pri_strength[i], uv_sec: this.fh.cdef_uv_sec_strength[i])
+        if not st.is_ok() {
+            return st
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.post_cdef_range!(first: base.u32, last: base.u32,
+        curr: roslice base.u8, dst: slice base.u8, wb: roslice base.u8,
+        maps: roslice base.u8) base.status {
+    var st : base.status
+    var n : base.u64[..= 0x1000_0000]
+    var u : base.u64
+    var v : base.u64
+    var o : base.u64
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    u = this.fs.plane_offset[1]
+    v = this.fs.plane_offset[2]
+    o = this.tile.wb_off_cdef
+    if (o > args.wb.length()) or (u > v) or (v > args.curr.length()) or (v > args.dst.length()) or
+            (u > args.curr.length()) or (u > args.dst.length()) or
+            (n > args.maps.length()) or ((2 * n) > args.maps.length()) {
+        return "#short AV2 output buffer"
+    }
+    st = this.loopf.cdef_frame_sync!(cur_y: args.curr[.. u], cur_u: args.curr[u .. v], cur_v: args.curr[v ..],
+            cur_stride_y: this.fs.stride[0], cur_stride_uv: this.fs.stride[1],
+            dst_y: args.dst[.. u], dst_u: args.dst[u .. v], dst_v: args.dst[v ..],
+            dst_stride_y: this.fs.stride[0], dst_stride_uv: this.fs.stride[1],
+            cdef_idx: args.wb[o ..], cdef_idx_stride: this.tile.wb_cols16,
+            skips: args.maps[2 * n ..], seg_ids: args.maps, chroma_seg_ids: args.maps[n ..],
+            mi_stride: this.tile.wb_cols4, mi_row_start: args.first, mi_row_end: args.last)
+    return st
+}
+
+// §5.20.10, §6.17 and §7.19. Only a 256x256-luma grid can be
+// referenced by another picture. Each saved plane occupies one byte
+// per 64x64 MI, with no dependency on the current grid's padded pitch.
+// The header saves the filter parameters separately. A picture may
+// inherit the flags alone, and in turn become the reference itself.
+pri func decoder.post_ccso_map!(wb: slice base.u8, slot: base.u32[..= 15],
+        p: base.u32[..= 2], save: base.bool) base.status {
+    var rows : base.u32
+    var cols : base.u32
+    var i : base.u32
+    var j : base.u32
+    var at : base.u64
+    var off : base.u64
+    var v : base.u8
+
+    if (this.fh.mi_rows > 16384) or (this.fh.mi_cols > 16384) or
+            (this.fh.ccso_luma_size_log2 <> CCSO_LUMA_SIZE_LOG2) {
+        return "#bad AV2 bitstream"
+    }
+    rows = (this.fh.mi_rows + 63) >> 6
+    cols = (this.fh.mi_cols + 63) >> 6
+    if (rows == 0) or (cols == 0) or (rows > 256) or (cols > 256) or
+            (((rows * cols) as base.u64) > this.drv.ccso_plane_bytes) {
+        return "#bad AV2 call sequence"
+    }
+    at = this.drv.off_ccso ~sat+
+            ((((args.slot as base.u64) * 3) + (args.p as base.u64)) * this.drv.ccso_plane_bytes)
+    if this.drv.off_ccso < this.tile.wb_len {
+        return "#bad AV2 call sequence"
+    }
+    while (i < rows) and (i < 256) {
+        j = 0
+        while (j < cols) and (j < 256) {
+            off = this.tile.ccso_offset(plane: args.p, i: i, j: j)
+            if (off >= this.tile.wb_len) or (off >= args.wb.length()) or (at >= args.wb.length()) {
+                return "#short AV2 output buffer"
+            }
+            if args.save {
+                v = args.wb[off]
+                args.wb[at] = v
+            } else {
+                v = args.wb[at]
+                args.wb[off] = v
+            }
+            if v > 1 {
+                return "#bad AV2 call sequence"
+            }
+            at ~sat+= 1
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.post_save_ccso!(wb: slice base.u8, slot: base.u32[..= 15]) base.status {
+    var st : base.status
+    var p : base.u32
+    if (this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT) or
+            (not this.fh.ccso_frame_flag) or (this.fh.ccso_luma_size_log2 <> CCSO_LUMA_SIZE_LOG2) {
+        return ok
+    }
+    while (p < this.seq.num_planes) and (p < 3) {
+        if this.fh.ccso_planes[p] <> 0 {
+            st = this.post_ccso_map!(wb: args.wb, slot: args.slot, p: p, save: true)
+            if not st.is_ok() {
+                return st
+            }
+        }
+        p += 1
+    }
+    return ok
+}
+
+pri func decoder.post_load_ccso!(wb: slice base.u8) base.status {
+    var st : base.status
+    var p : base.u32
+    var idx : base.u32
+    var s : base.u32[..= 15]
+    while (p < this.seq.num_planes) and (p < 3) {
+        if (this.fh.ccso_planes[p] <> 0) and (this.fh.sb_reuse_ccso[p] <> 0) {
+            idx = this.fh.ccso_ref_idx[p]
+            if (idx >= 7) or (idx >= this.fh.num_total_refs) {
+                return "#bad AV2 bitstream"
+            }
+            s = this.fh.ref_frame_idx[idx]
+            if (not this.drv.saved_seg_valid[s]) or (this.fh.saved_ccso_planes[s][p] <> 1) or
+                    (this.drv.saved_seg_rows[s] <> this.fh.mi_rows) or
+                    (this.drv.saved_seg_cols[s] <> this.fh.mi_cols) or
+                    (this.fh.saved_ccso_luma_size_log2[s][p] <> CCSO_LUMA_SIZE_LOG2) {
+                return "#missing AV2 reference frame"
+            }
+            st = this.post_ccso_map!(wb: args.wb, slot: s, p: p, save: false)
+            if not st.is_ok() {
+                return st
+            }
+        }
+        p += 1
+    }
+    return ok
+}
+
+pri func decoder.post_ccso_config!(p: base.u32[..= 2]) base.status {
+    var st : base.status
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var edges : base.u32[..= 3]
+    var bands : base.u32[..= 128]
+    st = this.loopf.set_ccso_plane_sync!(plane: args.p, enabled: true, bo_only: this.fh.ccso_bo_only[args.p] <> 0,
+            scale_idx: this.fh.ccso_scale_idx[args.p], quant_idx: this.fh.ccso_quant_idx[args.p],
+            ext_filter: this.fh.ccso_ext_filter[args.p], edge_clf: this.fh.ccso_edge_clf[args.p],
+            max_band_log2: this.fh.ccso_max_band_log2[args.p])
+    if not st.is_ok() {
+        return st
+    }
+    edges = 1
+    if this.fh.ccso_bo_only[args.p] == 0 {
+        edges = 3 - this.fh.ccso_edge_clf[args.p]
+    }
+    bands = (1 as base.u32) << this.fh.ccso_max_band_log2[args.p]
+    while (i < bands) and (i < 64) {
+        j = 0
+        while (j < edges) and (j < 3) {
+            k = 0
+            while (k < edges) and (k < 3) and (i < 64) and (j < 3) {
+                st = this.loopf.set_ccso_offset_value_sync!(plane: args.p, band: i, d0: j, d1: k,
+                        offset: this.fh.ccso_filter_offset[args.p][i][j][k] as base.i64)
+                if not st.is_ok() {
+                    return st
+                }
+                k += 1
+            }
+            j ~sat+= 1
+        }
+        i ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.post_ccso_range!(p: base.u32[..= 2], first: base.u32, last: base.u32,
+        curr: roslice base.u8, dst: slice base.u8, wb: roslice base.u8,
+        maps: roslice base.u8) base.status {
+    var st : base.status
+    var p : base.u32[..= 2]
+    var n : base.u64
+    var off : base.u64
+    var o : base.u64
+    var bru : base.u64
+    bru = POST_BRU_MAP * (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    p = args.p
+    off = this.fs.plane_offset[p]
+    n = 0
+    if p > 0 {
+        n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    }
+    o = this.tile.ccso_offset(plane: p, i: 0, j: 0)
+    if (off > args.dst.length()) or (o > args.wb.length()) or (n > args.maps.length()) or
+            (bru > args.maps.length()) {
+        return "#short AV2 output buffer"
+    }
+    st = this.loopf.ccso_plane_span_sync!(plane: p, row_lo: args.first, row_hi: args.last,
+             cur_luma: args.curr, cur_luma_stride: this.fs.stride[0],
+            dst: args.dst[off ..], dst_stride: this.fs.stride[p], ccso_blks: args.wb[o ..],
+            ccso_blks_stride: this.tile.wb_cols16, seg_ids: args.maps[n ..],
+            bru_modes: args.maps[bru ..], mi_stride: this.tile.wb_cols4)
+    return st
+}

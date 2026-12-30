@@ -1,0 +1,199 @@
+// AV2 1.0 §7.21.7.4 and §7.21.7.5. Complete all interpolation at
+// configuration time, including the low two bits of 10-bit samples.
+pri func output_grain.curve!(p: base.u32[..= 2], src: base.u32[..= 2], extra: base.u32[..= 2]) base.bool {
+    var lut : array[256] base.u8
+    var i : base.u32
+    var n : base.u32
+    var x : base.u32
+    var x0 : base.u32
+    var x1 : base.u32
+    var y0 : base.u32
+    var y1 : base.u32
+    var dx : base.u32
+    var delta : base.u32
+    var v : base.u32
+    var j : base.u32
+    var r : base.u32
+
+    n = this.model.num_points[args.src] as base.u32
+    if n == 0 {
+        while j < 1024 {
+            this.scale[args.p][j] = 0
+            j += 1
+        }
+        return true
+    }
+    if n > 14 {
+        return false
+    }
+    x0 = this.model.point_value[args.src][0] as base.u32
+    y0 = this.model.point_scaling[args.src][0] as base.u32
+    while x < 256 {
+        if x >= x0 {
+            break
+        }
+        lut[x] = (y0 & 255) as base.u8
+        x ~mod+= 1
+    }
+    i = 1
+    while i < 14 {
+        if i >= n {
+            break
+        }
+        x1 = this.model.point_value[args.src][i] as base.u32
+        y1 = this.model.point_scaling[args.src][i] as base.u32
+        dx = x1 ~sat- x0
+        if dx == 0 {
+            return false
+        }
+        delta = (y1 ~mod- y0) ~mod* ((65536 ~mod+ (dx >> 1)) / dx)
+        while x < 256 {
+            if x >= x1 {
+                break
+            }
+            v = y0 ~mod+ this.rnd(x: (x ~mod- x0) ~mod* delta, n: 16)
+            lut[x] = (v & 255) as base.u8
+            x ~mod+= 1
+        }
+        x0 = x1
+        y0 = y1
+        i ~mod+= 1
+    }
+    while x < 256 {
+        lut[x] = (y0 & 255) as base.u8
+        x ~mod+= 1
+    }
+    j = 0
+    while j < 1024 {
+        x = j >> args.extra
+        if x >= 256 {
+            break
+        }
+        v = lut[x] as base.u32
+        if (x < 255) and (args.extra > 0) {
+            r = j & 3
+            delta = (lut[x + 1] as base.u32) ~mod- v
+            v = v ~mod+ this.rnd(x: delta ~mod* r, n: args.extra)
+        }
+        this.scale[args.p][j] = (v & 255) as base.u8
+        j ~mod+= 1
+    }
+    return true
+}
+
+// §7.21.7.3. Biasing by 512 represents [-512,+511] exactly in u16.
+// A row pitch of 82 works for all three planes. The coordinates here
+// and in the sampler stay below (82,73), hence the low 13 address bits
+// suffice, including the outer three samples used by the AR taps.
+pri func output_grain.template!(p: base.u32[..= 2], sx: base.u32[..= 1], sy: base.u32[..= 1], depth: base.u32[8 ..= 10]) {
+    var r : base.u32
+    var shift : base.u32
+    var w : base.u32
+    var h : base.u32
+    var x : base.u32
+    var y : base.u32
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var a : base.u32
+    var b : base.u32
+    var lag : base.u32
+    var pos : base.u32
+    var coeff : base.u32
+    var s : base.u32
+    var v : base.u32
+    var l : base.u32
+    var limit : base.u32
+
+    w = 82
+    h = 73
+    if args.sx <> 0 {
+        w = 44
+    }
+    if args.sy <> 0 {
+        h = 38
+    }
+    r = this.seed
+    if args.p == 1 {
+        r ^= 0xB524
+    } else if args.p == 2 {
+        r ^= 0x49D8
+    }
+    shift = (12 - args.depth) + ((this.model.grain_scale_shift as base.u32) & 3)
+    while y < 73 {
+        if y >= h {
+            break
+        }
+        x = 0
+        while x < 82 {
+            if x >= w {
+                break
+            }
+            r = this.step(r: r)
+            v = (OUTPUT_GAUSSIAN_PLUS_2048[(r >> 5) & 2047] as base.u32) ~mod- 2048
+            v = 512 ~mod+ this.rnd(x: v, n: shift & 15)
+            this.grain[args.p][((y ~mod* 82) ~mod+ x) & 8191] = (v & 1023) as base.u16
+            x ~mod+= 1
+        }
+        y ~mod+= 1
+    }
+    lag = (this.model.ar_coeff_lag as base.u32) & 3
+    shift = 6 + ((this.model.ar_coeff_shift_minus_6 as base.u32) & 3)
+    limit = (1 as base.u32) << (args.depth - 1)
+    y = 3
+    while y < 73 {
+        if y >= h {
+            break
+        }
+        x = 3
+        while x < 79 {
+            if (x + 3) >= w {
+                break
+            }
+            a = (y ~mod* 82) ~mod+ x
+            pos = 0
+            s = 0
+            i = 0
+            while i < 4 {
+                if i > lag {
+                    break
+                }
+                b = (a ~mod+ (i * 82)) ~mod- (lag ~mod* 83)
+                j = 0
+                while j < 7 {
+                    if (j > (lag ~mod* 2)) or ((i == lag) and (j >= lag)) {
+                        break
+                    }
+                    coeff = (this.model.ar_coeffs_plus_128[args.p][pos.min(no_more_than: 24)] as base.u32) ~mod- 128
+                    v = (this.grain[args.p][(b ~mod+ j) & 8191] as base.u32) ~mod- 512
+                    s ~mod+= coeff ~mod* v
+                    pos ~mod+= 1
+                    j ~mod+= 1
+                }
+                i ~mod+= 1
+            }
+            if (args.p <> 0) and this.enabled[0] {
+                k = ((((y ~mod- 3) ~mod<< args.sy) ~mod+ 3) ~mod* 82) ~mod+ (((x ~mod- 3) ~mod<< args.sx) ~mod+ 3)
+                l = this.grain[0][k & 8191] as base.u32
+                if args.sx <> 0 {
+                    l ~mod+= this.grain[0][(k ~mod+ 1) & 8191] as base.u32
+                }
+                if args.sy <> 0 {
+                    l ~mod+= this.grain[0][(k ~mod+ 82) & 8191] as base.u32
+                    if args.sx <> 0 {
+                        l ~mod+= this.grain[0][(k ~mod+ 83) & 8191] as base.u32
+                    }
+                }
+                l = this.rnd(x: l, n: args.sx + args.sy) ~mod- 512
+                coeff = (this.model.ar_coeffs_plus_128[args.p][pos.min(no_more_than: 24)] as base.u32) ~mod- 128
+                s ~mod+= coeff ~mod* l
+            }
+            v = (this.grain[args.p][a & 8191] as base.u32) ~mod+ this.rnd(x: s, n: shift & 15)
+            v = this.clamp(x: v, lo: 512 ~mod- limit, hi: 511 ~mod+ limit)
+            this.grain[args.p][a & 8191] = (v & 1023) as base.u16
+            x ~mod+= 1
+        }
+        y ~mod+= 1
+    }
+}
+

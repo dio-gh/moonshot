@@ -275,7 +275,7 @@ const struct classic_codec classic_rv20 = {rv20_open, rv20_inspect, m4_decode, m
 #include <windows.h>
 #include "group.h"
 
-enum { M4_INPUT_LIMIT = 4 * 1024 * 1024, M4_GROUP_LIMIT = 36 * 1024 * 1024 };
+enum { M4_GROUP_LIMIT = 36 * 1024 * 1024 };
 
 struct m4_job {
   struct m4_state* state;
@@ -293,6 +293,7 @@ struct m4_group {
   struct m4_state* primary;
   struct m4_job jobs[M4_B_SLOTS];
   uint8_t* spare;
+  size_t input_limit;
   uint32_t expected;
   bool indexed, disable;
 };
@@ -342,8 +343,9 @@ void m4_group_close(struct m4_group* g) {
   free(g);
 }
 
-struct m4_group* m4_group_open(void* decoder, const struct classic_config* config, bool indexed) {
+struct m4_group* m4_group_open(void* decoder, const struct classic_config* stream, size_t input_limit) {
   struct m4_state* s = decoder;
+  if (!input_limit || input_limit > M4_INPUT_LIMIT) return NULL;
   if (!s->width || (uint64_t)s->width * s->height > 3840 * 2160) return NULL;
   uint64_t lane = (uint64_t)sizeof__wuffs_mpeg4__decoder() + sizeof(*s) + s->surface_size +
       (s->visible ? s->visible_size : 0) + M4_INPUT_LIMIT;
@@ -352,15 +354,22 @@ struct m4_group* m4_group_open(void* decoder, const struct classic_config* confi
   if (!g) return NULL;
   g->primary = s;
   g->expected = M4_PICTURE | M4_CODED | (wuffs_mpeg4__decoder__flags(s->decoder) & M4_PACKED);
-  g->indexed = indexed;
+  g->indexed = stream == NULL;
+  g->input_limit = input_limit;
+  const struct classic_config empty = {0};
   for (unsigned i = 0; i < M4_B_SLOTS; ++i) {
     void* state = NULL;
-    if (m4_open(&state, config)) {
+    if (m4_open(&state, stream ? stream : &empty)) {
       m4_group_close(g);
       return NULL;
     }
     struct m4_state* w = state;
     g->jobs[i].state = w;
+    // Indexed playback can enter after a mid-GOP seek. The live header
+    // includes the current layer and both anchor times for direct B motion.
+    // A fresh worker plus a replay of the most recent anchor cannot recover
+    // that state. The snapshot borrows no packet, map or picture.
+    if (g->indexed) memcpy(w->decoder, s->decoder, sizeof__wuffs_mpeg4__decoder());
     w->width = s->width;
     w->height = s->height;
     w->visible_size = s->visible_size;
@@ -380,7 +389,7 @@ bool m4_group_follow(struct m4_group* g, const uint8_t* src, size_t size) {
 
 bool m4_group_retain(struct m4_group* g, unsigned slot, const uint8_t* src, size_t size) {
   struct m4_state* s = g->primary;
-  if (g->disable || s->refs < 2 || size > M4_INPUT_LIMIT || slot >= M4_B_SLOTS) return false;
+  if (g->disable || s->refs < 2 || size > g->input_limit || slot >= M4_B_SLOTS) return false;
   // Delay all picture and thread pool allocations until the first B.
   if (!g->spare) {
     g->spare = malloc(s->map_size);
@@ -389,7 +398,7 @@ bool m4_group_retain(struct m4_group* g, unsigned slot, const uint8_t* src, size
       struct m4_job* j = &g->jobs[i];
       j->state->work = malloc(s->surface_size);
       if (s->visible) j->state->visible = malloc(s->visible_size);
-      j->input = malloc(M4_INPUT_LIMIT);
+      j->input = malloc(g->input_limit);
       j->token = CreateThreadpoolWork(m4_b_decode, j, NULL);
       if (!j->state->work || (s->visible && !j->state->visible) || !j->input || !j->token)
         return false;
@@ -465,6 +474,7 @@ struct m4_wave {
   struct m4_lane lanes[M4_WAVE];
   struct m4_lane *order[M4_WAVE], *older, *newer;
   unsigned head, count;
+  size_t input_limit;
   HANDLE wake;
   bool indexed;
 };
@@ -579,10 +589,11 @@ const char* m4_wave_close(struct m4_wave* q, bool cancel) {
   return error;
 }
 
-struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed) {
+struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed, size_t input_limit) {
   struct m4_state* s = decoder;
+  if (!input_limit || input_limit > M4_INPUT_LIMIT) return NULL;
   if (s->visible || s->surface_size < 3 * 1024 * 1024) return NULL;
-  if (delayed ? (s->refs != 2 || delayed->i420 != s->newer) : s->refs != 1) return NULL;
+  if (!s->refs || s->refs > 2 || (delayed && (s->refs != 2 || delayed->i420 != s->newer))) return NULL;
   uint64_t lane = (uint64_t)sizeof__wuffs_mpeg4__decoder() + M4_INPUT_LIMIT +
       s->surface_size + s->map_size;
   if (lane * M4_WAVE + sizeof(struct m4_wave) > M4_WAVE_BYTES) return NULL;
@@ -590,11 +601,12 @@ struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed
   if (!q) return NULL;
   q->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
   q->indexed = !delayed;
+  q->input_limit = input_limit;
   for (unsigned i = 0; i < M4_WAVE; i++) {
     struct m4_lane* j = &q->lanes[i];
     j->wake = q->wake;
     j->state = wuffs_mpeg4__decoder__alloc();
-    j->input = malloc(M4_INPUT_LIMIT);
+    j->input = malloc(q->input_limit);
     if (i >= 3) j->image = malloc(s->surface_size);
     if (i) j->map = malloc(s->map_size);
     j->token = CreateThreadpoolWork(m4_lane_decode, j, NULL);
@@ -611,11 +623,13 @@ struct m4_wave* m4_wave_open(void* decoder, const struct vp9_play_frame* delayed
   q->newer->map = m4_lane_move(&s->map);
   q->lanes[1].image = m4_lane_move(&s->older);
   q->lanes[2].image = m4_lane_move(&s->work);
-  if (delayed) {
-    // The stream already owns the two references for its first B.
-    // The future one has not yet been delivered in presentation order.
+  if (s->refs == 2) {
+    // Both streaming and a mid-GOP seek may have two live references.
     q->older = &q->lanes[1];
     q->older->holds = 1;
+  }
+  if (delayed) {
+    // Only streaming passes an anchor still owed in display order.
     q->newer->out.frame = *delayed;
     q->newer->awaiting = true;
     ++q->newer->holds;
@@ -627,7 +641,7 @@ const char* m4_wave_decode(struct m4_wave* q, const uint8_t* src, size_t size, b
                            struct vp9_play_frame* f) {
   struct m4_state* s = q->s;
   struct m4_lane* j = m4_idle(q);
-  if (!j || !size || size > M4_INPUT_LIMIT) return "Invalid MPEG-4 decode window";
+  if (!j || !size || size > q->input_limit) return "Invalid MPEG-4 decode window";
   const char* err = q->indexed ? m4_scan(s, src, size)
       : wuffs_mpeg4__decoder__scan_unit(s->decoder,
           wuffs_base__make_slice_u8((uint8_t*)src, size)).repr;

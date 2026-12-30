@@ -1,0 +1,167 @@
+// AV2 §7.13.3.7–14. Optional optical flow is computed from full-sample
+// bilinear predictions. The reconstruction then uses the prescaled vectors
+// for each subregion, with independent tap restrictions and signed blending.
+pri func decoder.rf_write!(store: slice base.u8, work: slice base.u8,
+        x: base.u32[..= 65792], y: base.u32[..= 65792], w: base.u32, h: base.u32,
+        i: base.u32, j: base.u32, prescaled: base.bool, area: base.bool) base.status {
+    var status : base.status
+    status = this.rf_filter!(store: args.store, x: args.x, y: args.y, w: args.w, h: args.h,
+            search: false, trial: false, area: args.area, prescaled: args.prescaled, i: args.i, j: args.j)
+    if not status.is_ok() {
+        return status
+    }
+    if this.fh.allow_df_sub_pu and (not this.refine.rf_build) and
+            ((args.w <> ((NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * MI_SIZE) >> this.refine.rf_sub_x)) or
+            (args.h <> ((NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * MI_SIZE) >> this.refine.rf_sub_y))) {
+        status = this.post_mark_subpu!(wb: args.work, plane: this.refine.rf_plane, x: args.x, y: args.y,
+                w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.mc_write!(store: args.store, plane: this.refine.rf_plane, sub_x: this.refine.rf_sub_x,
+            sub_y: this.refine.rf_sub_y, x: args.x, y: args.y, w: args.w, h: args.h,
+            compound: this.refine.rf_compound)
+    return status
+}
+
+pri func decoder.rf_region!(store: slice base.u8, work: slice base.u8,
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32, i: base.u32, j: base.u32) base.status {
+    var status : base.status
+    var plane : base.u32[..= 2]
+    var area : base.bool
+    var flow : base.bool
+    var set_area : base.bool
+    var sw : base.u32
+    var sh : base.u32
+    var yy : base.u32
+    var xx : base.u32
+    var px : base.u32
+    var py : base.u32
+    if (args.w < 1) or (args.h < 1) or (args.w > 256) or (args.h > 256) or
+            (args.i > 255) or (args.j > 255) or (args.x > 65536) or (args.y > 65536) {
+        return "#bad AV2 bitstream"
+    }
+    if ((args.j + args.w) > ((256 as base.u32) >> this.refine.rf_sub_x)) or
+            ((args.i + args.h) > ((256 as base.u32) >> this.refine.rf_sub_y)) {
+        return "#bad AV2 bitstream"
+    }
+    plane = this.refine.rf_plane
+    flow = this.refine.rf_flow and ((plane == 0) or ((not this.refine.rf_tip) and (not this.refine.rf_build)))
+    if this.refine.rf_use {
+        area = this.refine.refinemv_use_ref_area(tip_pred: this.refine.rf_tip, plane: plane,
+                use_search: this.refine.rf_search, luma_use_optflow: this.refine.rf_flow) <> 0
+    } else if this.refine.rf_build {
+        area = (plane > 0) and this.mv.enable_tip_refinemv and (this.mv.num_future_refs > 0) and
+                (this.mv.num_past_refs > 0) and (this.refine.rf_flow or (this.mv.tip_interp_filter == EIGHTTAP_SHARP))
+    }
+    if area {
+        status = this.rf_area!(x: args.x, y: args.y, w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    status = this.rf_find!(store: args.store, x: args.x, y: args.y, w: args.w, h: args.h, i: args.i, j: args.j)
+    if not status.is_ok() {
+        return status
+    }
+    if this.refine.chroma_needs_ref_area(plane: plane, use_optflow: flow, luma_use_optflow: this.refine.rf_flow,
+            tip_pred: this.refine.rf_tip, from_build_tip: this.refine.rf_build, use_ref_area: area) <> 0 {
+        status = this.rf_area!(x: args.x, y: args.y, w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+        area = true
+    }
+    if not flow {
+        status = this.rf_write!(store: args.store, work: args.work, x: args.x, y: args.y, w: args.w, h: args.h,
+                i: args.i, j: args.j, prescaled: (plane > 0) and this.refine.rf_flow, area: area)
+        return status
+    }
+    if not this.refine.rf_compound {
+        return "#bad AV2 bitstream"
+    }
+    if plane == 0 {
+        status = this.refine.opfl_init_block!(i: args.i, j: args.j, w: args.w, h: args.h,
+                mv0_row: this.refine.rf_mv[0][0], mv0_col: this.refine.rf_mv[0][1],
+                mv1_row: this.refine.rf_mv[1][0], mv1_col: this.refine.rf_mv[1][1])
+        if not status.is_ok() {
+            return status
+        }
+        status = this.rf_filter!(store: args.store, x: args.x, y: args.y, w: args.w, h: args.h,
+                search: false, trial: true, area: area, prescaled: false, i: args.i, j: args.j)
+        if not status.is_ok() {
+            return status
+        }
+        if this.refine.rf_tip or this.refine.rf_build {
+            status = this.refine.opfl_sad_check!(pred0: this.mc_pred.pixels[0][..], pred1: this.mc_pred.pixels[1][..],
+                    stride: args.w, w: args.w, h: args.h)
+            if not status.is_ok() {
+                return status
+            }
+            if this.refine.opfl_skip() <> 0 {
+                status = this.rf_write!(store: args.store, work: args.work, x: args.x, y: args.y, w: args.w,
+                        h: args.h, i: args.i, j: args.j, prescaled: false, area: area)
+                return status
+            }
+        }
+    }
+    status = this.refine.opfl_layout!(plane: plane, w: args.w, h: args.h, tip_pred: this.refine.rf_tip,
+            from_build_tip: this.refine.rf_build, use_refinemv: this.refine.rf_use, use_ref_area: area)
+    if not status.is_ok() {
+        return status
+    }
+    if plane == 0 {
+        status = this.refine.opfl_compute!(pred0: this.mc_pred.pixels[0][..], pred1: this.mc_pred.pixels[1][..],
+                stride: args.w, opt_x: args.j, opt_y: args.i, w: args.w, h: args.h, n: this.refine.opfl_luma_n(),
+                dist0: this.refine.rf_dist[0], dist1: this.refine.rf_dist[1],
+                mv0_row: this.refine.rf_mv[0][0], mv0_col: this.refine.rf_mv[0][1],
+                mv1_row: this.refine.rf_mv[1][0], mv1_col: this.refine.rf_mv[1][1])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.refine.opfl_block_ref_area() <> 0 {
+        status = this.rf_area!(x: args.x, y: args.y, w: args.w, h: args.h)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    sw = this.refine.opfl_sub_w()
+    sh = this.refine.opfl_sub_h()
+    if (sw == 0) or (sh == 0) or (sw > 8) or (sh > 8) {
+        return "#bad AV2 call sequence"
+    }
+    set_area = this.refine.opfl_set_ref_area() <> 0
+    area = this.refine.opfl_subblock_use_ref_area() <> 0
+    while yy < args.h {
+        if (yy >= 256) or ((yy ~sat+ sh) > args.h) {
+            return "#bad AV2 bitstream"
+        }
+        xx = 0
+        while xx < args.w {
+            if (xx >= 256) or ((xx ~sat+ sw) > args.w) {
+                return "#bad AV2 bitstream"
+            }
+            px = args.x ~sat+ xx
+            py = args.y ~sat+ yy
+            if (px > 65792) or (py > 65792) {
+                return "#bad AV2 bitstream"
+            }
+            if set_area {
+                status = this.rf_area!(x: px, y: py, w: sw, h: sh)
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            status = this.rf_write!(store: args.store, work: args.work, x: px, y: py, w: sw, h: sh,
+                    i: args.i ~sat+ yy, j: args.j ~sat+ xx, prescaled: true, area: area)
+            if not status.is_ok() {
+                return status
+            }
+            xx ~sat+= sw
+        }
+        yy ~sat+= sh
+    }
+    return ok
+}

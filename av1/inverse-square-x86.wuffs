@@ -258,7 +258,8 @@ pri func inverse_dct.transform_tiles_x86_avx2!(coeffs: ptr array[1024] base.i32,
                     t6 = util.make_m256i_zeroes()
                     t7 = util.make_m256i_zeroes()
                 }
-                // Transpose an 8 by 8 tile into bit-reversed frequency order.
+                // Transpose an 8 by 8 tile. Identity axes keep natural
+                // frequency order. Butterfly axes use bit-reversed order.
                 a0 = t0._mm256_unpacklo_epi32(b: t1)
                 a1 = t0._mm256_unpackhi_epi32(b: t1)
                 a2 = t2._mm256_unpacklo_epi32(b: t3)
@@ -275,21 +276,32 @@ pri func inverse_dct.transform_tiles_x86_avx2!(coeffs: ptr array[1024] base.i32,
                 t5 = a4._mm256_unpackhi_epi64(b: a6)
                 t6 = a5._mm256_unpacklo_epi64(b: a7)
                 t7 = a5._mm256_unpackhi_epi64(b: a7)
-                frequency = IDCT_BIT_REVERSE[i] >> reverse_shift
-                v[(frequency + (eighth * 0)) & 63] = t0._mm256_permute2x128_si256(b: t4, imm8: 32)
-                v[(frequency + (eighth * 4)) & 63] = t1._mm256_permute2x128_si256(b: t5, imm8: 32)
-                v[(frequency + (eighth * 2)) & 63] = t2._mm256_permute2x128_si256(b: t6, imm8: 32)
-                v[(frequency + (eighth * 6)) & 63] = t3._mm256_permute2x128_si256(b: t7, imm8: 32)
-                v[(frequency + (eighth * 1)) & 63] = t0._mm256_permute2x128_si256(b: t4, imm8: 49)
-                v[(frequency + (eighth * 5)) & 63] = t1._mm256_permute2x128_si256(b: t5, imm8: 49)
-                v[(frequency + (eighth * 3)) & 63] = t2._mm256_permute2x128_si256(b: t6, imm8: 49)
-                v[(frequency + (eighth * 7)) & 63] = t3._mm256_permute2x128_si256(b: t7, imm8: 49)
+                if kind == 3 {
+                    v[i + 0] = t0._mm256_permute2x128_si256(b: t4, imm8: 32)
+                    v[i + 1] = t1._mm256_permute2x128_si256(b: t5, imm8: 32)
+                    v[i + 2] = t2._mm256_permute2x128_si256(b: t6, imm8: 32)
+                    v[i + 3] = t3._mm256_permute2x128_si256(b: t7, imm8: 32)
+                    v[i + 4] = t0._mm256_permute2x128_si256(b: t4, imm8: 49)
+                    v[i + 5] = t1._mm256_permute2x128_si256(b: t5, imm8: 49)
+                    v[i + 6] = t2._mm256_permute2x128_si256(b: t6, imm8: 49)
+                    v[i + 7] = t3._mm256_permute2x128_si256(b: t7, imm8: 49)
+                } else {
+                    frequency = IDCT_BIT_REVERSE[i] >> reverse_shift
+                    v[(frequency + (eighth * 0)) & 63] = t0._mm256_permute2x128_si256(b: t4, imm8: 32)
+                    v[(frequency + (eighth * 4)) & 63] = t1._mm256_permute2x128_si256(b: t5, imm8: 32)
+                    v[(frequency + (eighth * 2)) & 63] = t2._mm256_permute2x128_si256(b: t6, imm8: 32)
+                    v[(frequency + (eighth * 6)) & 63] = t3._mm256_permute2x128_si256(b: t7, imm8: 32)
+                    v[(frequency + (eighth * 1)) & 63] = t0._mm256_permute2x128_si256(b: t4, imm8: 49)
+                    v[(frequency + (eighth * 5)) & 63] = t1._mm256_permute2x128_si256(b: t5, imm8: 49)
+                    v[(frequency + (eighth * 3)) & 63] = t2._mm256_permute2x128_si256(b: t6, imm8: 49)
+                    v[(frequency + (eighth * 7)) & 63] = t3._mm256_permute2x128_si256(b: t7, imm8: 49)
+                }
                 i += 8
             }
-            // The 10-bit row pass uses signed 18-bit butterflies. Stay
-            // on this narrow path only if every intermediate fits in
-            // signed 16 bits. Check the original magnitudes as well as
-            // their sum, so hostile 32-bit inputs cannot wrap the sum.
+            // The 10-bit row pass uses signed 18-bit butterflies. Require
+            // signed 16-bit butterfly intermediates and identity inputs.
+            // Identity products and rounded results stay in 32-bit lanes.
+            // Check magnitudes as well as the sum to catch wraparound.
             if (phase == 0) and ((args.limit > 32768) or args.scale) {
                 i = 0
                 sum = util.make_m256i_zeroes()
@@ -2081,6 +2093,22 @@ pri func inverse_dct.transform_tiles_x86_avx2!(coeffs: ptr array[1024] base.i32,
                             v[32] = packed._mm256_unpackhi_epi16(b: packed)._mm256_srai_epi32(imm8: 16)
                         }
                     }
+                }
+            } else if kind == 3 {
+                // AV1 §7.13 identity. Signed pack clips arbitrary 8-bit row
+                // inputs and the preceding pass's column inputs. The 10-bit
+                // row guard already proves the pack lossless on those rows.
+                // Each repeated pair is multiplied by [scale, 0]. The largest
+                // magnitude is 32768 * 16384 before rounding, well within i32.
+                c = util.make_m256i_repeat_u32(a: INVERSE_IDENTITY_SCALE[reverse_shift])
+                i = 0
+                while (i < size) and (i < 64),
+                        inv group <= 56,
+                        inv phase < 2, {
+                    x = v[i]._mm256_packs_epi32(b: v[i])
+                    x = x._mm256_unpacklo_epi16(b: x)
+                    v[i] = x._mm256_madd_epi16(b: c)._mm256_add_epi32(b: bias)._mm256_srai_epi32(imm8: 12)
+                    i += 1
                 }
             } else if size == 8 {
                 // ADST8 pair table 10.

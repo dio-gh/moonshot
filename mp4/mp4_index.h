@@ -83,6 +83,7 @@ typedef struct {
 
 typedef struct {
   uint32_t id, codec, timescale;
+  char name[128], language[4];
   uint64_t config_offset;
   size_t config_size;
   int64_t edit_start;
@@ -216,6 +217,8 @@ mp4_index* mp4_index_open_live(FILE* f, const char** refusal, bool (*live)(void*
                                bool* stopped);
 void mp4_index_free(mp4_index* index);
 uint32_t mp4_index_timescale(const mp4_index* index);
+// The payload of the unique top-level ftyp, for brand-dependent transports.
+bool mp4_index_file_type(const mp4_index* index, uint64_t* offset, uint64_t* size);
 size_t mp4_index_track_count(const mp4_index* index);
 bool mp4_index_track(const mp4_index* index, size_t track, mp4_track_info* info);
 // The sound description of a track's primary sample description.
@@ -237,6 +240,19 @@ bool mp4_index_edit(const mp4_index* index, size_t track, size_t i, mp4_edit* ed
 // Sample description number (one-based) of a track.
 bool mp4_index_description(const mp4_index* index, size_t track, uint32_t number,
                            mp4_description* description);
+
+#if defined(MP4_INDEX_AV2)
+// For a verified direct pasp only. Spacing was parsed by Wuffs at
+// index construction and belongs to the indicated description.
+bool mp4_index_av2_spacing(const mp4_index* index, size_t track, uint32_t number,
+                           uint32_t* horizontal, uint32_t* vertical);
+
+// Draft AV2 transport only. Visit direct visual sample entry children.
+// The payloads borrow immutable storage until mp4_index_free. A false
+// return from visit stops the walk and rejects this entry.
+bool mp4_index_av2_boxes(const mp4_index* index, size_t track, uint32_t number,
+                         bool (*visit)(void*, uint32_t, const uint8_t*, size_t), void* context);
+#endif
 
 // Cursor lifetime must end before its index is freed. Each cursor advances
 // independently in track-local decode order: the sample table's samples,

@@ -1,0 +1,147 @@
+// §7.12.2.3–4. A corner's geometric position and the position of its
+// neighbor record differ at superblock boundaries and on the second pass.
+
+pri func mv_state.stack_corner!(wb: roslice base.u8, dr: base.i32[-1 ..= 63],
+        dc: base.i32[-1 ..= 63], adjust: base.u32[..= 1]) {
+    var r : base.i32[-1 ..= 16446]
+    var c : base.i32[-1 ..= 16446]
+    var x : base.i32
+    var delta : base.i32[-1 ..= 64]
+    var i : base.u32
+    var j : base.u32[..= 1]
+    var ref : base.u32
+    var px : base.u32[..= 16384]
+    var py : base.u32[..= 16384]
+
+    i = this.corners_found
+    if i >= 3 {
+        return nothing
+    }
+    r = (this.mi_row as base.i32) + args.dr
+    c = (this.mi_col as base.i32) + args.dc
+    delta = args.dc + (args.adjust as base.i32)
+    x = (this.mi_col as base.i32) + delta
+    if this.on_sb_border() {
+        if (delta == 0) and (NUM_4X4_BLOCKS_WIDE[this.mi_size] <= 2) {
+            return nothing
+        }
+        if (args.dr as base.i64) < 0 {
+            if (delta as base.i64) < 0 {
+                x = (((this.mi_col & 0x3FFE) as base.i64) - 2) as base.i32
+            } else {
+                x = ((this.mi_col & 0x3FFE) +
+                        ((this.limit_pos(v: delta as base.i64) as base.u32) & 0x3FFE)) as base.i32
+            }
+        }
+    }
+    if (not this.is_inside(r: r, c: x)) or (not this.mi_is_inter(wb: args.wb, row: r, col: x)) {
+        return nothing
+    }
+    ref = this.mi_ref(wb: args.wb, row: r, col: x, list: 0)
+    if ref == MV_REF_UNWRITTEN {
+        return nothing
+    }
+    if ref <> this.ref_frame[0] {
+        if this.mi_ref(wb: args.wb, row: r, col: x, list: 1) <> this.ref_frame[0] {
+            return nothing
+        }
+        j = 1
+    }
+    if ((r as base.i64) >= 16384) or ((c as base.i64) >= 16384) {
+        return nothing
+    }
+    px = this.stack_edge(pos: (c as base.i64) + 1)
+    py = this.stack_edge(pos: (r as base.i64) + 1)
+    if this.mi_byte(wb: args.wb, row: r, col: x, field: MVS_MOTION_MODE) >= LOCALWARP {
+        if j <> 0 {
+            return nothing
+        }
+        this.load_warp_params!(wb: args.wb, row: r, col: x)
+        this.get_warp_mv_xy_pos!(pos_row: py, pos_col: px)
+        this.corner_mvs[i][0] = this.t_mv[0]
+        this.corner_mvs[i][1] = this.t_mv[1]
+    } else {
+        this.corner_mvs[i][0] = this.mi_mv(wb: args.wb, row: r, col: x, field: MVS_SUB_MVS, list: j, comp: 0)
+        this.corner_mvs[i][1] = this.mi_mv(wb: args.wb, row: r, col: x, field: MVS_SUB_MVS, list: j, comp: 1)
+    }
+    this.corner_pts[i][0] = (py * 4) as base.i32
+    this.corner_pts[i][1] = (px * 4) as base.i32
+    this.corners_found = i + 1
+}
+
+pri func mv_state.stack_edge(pos: base.i64) base.u32[..= 16384] {
+    if (args.pos < 0) or (args.pos > 16384) {
+        return 0
+    }
+    return args.pos as base.u32
+}
+
+pri func mv_state.stack_corners!(wb: roslice base.u8, adjust: base.u32[..= 1]) {
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var i : base.u32
+    var j : base.u32
+    var equal : base.bool
+    var sx : base.i64[0 ..= 2048]
+    var sy : base.i64[0 ..= 2048]
+    var x0 : base.i64[0 ..= 65536]
+    var y0 : base.i64[0 ..= 65536]
+    var v : base.i64
+    var d : base.i64[-0x1_0000_0000 ..= 0x1_0000_0000]
+    var tx : base.i64
+    var ty : base.i64
+
+    w = NUM_4X4_BLOCKS_WIDE[this.mi_size]
+    h = NUM_4X4_BLOCKS_HIGH[this.mi_size]
+    this.corners_found = 0
+    this.stack_corner!(wb: args.wb, dr: -1, dc: -1, adjust: args.adjust)
+    this.stack_corner!(wb: args.wb, dr: -1, dc: (w ~sat- 1) as base.i32, adjust: args.adjust)
+    this.stack_corner!(wb: args.wb, dr: (h ~sat- 1) as base.i32, dc: -1, adjust: 0)
+    if this.corners_found <> 3 {
+        return nothing
+    }
+    equal = true
+    i = 0
+    while i < 3 {
+        j = 0
+        while j < 2,
+                inv i < 3,
+        {
+            if this.corner_mvs[i][j] <> this.corner_mvs[0][j] {
+                equal = false
+            }
+            v = ((this.corner_pts[i][j] as base.i64) * 8) + (this.corner_mvs[i][j] as base.i64)
+            if v < 0 {
+                return nothing
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if equal {
+        return nothing
+    }
+    // Corner coordinates are separated by exactly the block dimensions,
+    // a power of two no larger than 256. The low 13 bits of every refPt
+    // are zero, so the slope divisions are exact even for negative values.
+    sx = ((2048 as base.u32) >> MI_WIDTH_LOG2[this.mi_size]) as base.i64
+    sy = ((2048 as base.u32) >> MI_HEIGHT_LOG2[this.mi_size]) as base.i64
+    x0 = (this.mi_col as base.i64) * 4
+    y0 = (this.mi_row as base.i64) * 4
+    d = (this.corner_mvs[1][1] as base.i64) - (this.corner_mvs[0][1] as base.i64)
+    this.t_params[2] = this.limit_i32(v: 65536 + (d * sx))
+    d = (this.corner_mvs[1][0] as base.i64) - (this.corner_mvs[0][0] as base.i64)
+    this.t_params[4] = this.limit_i32(v: d * sx)
+    d = (this.corner_mvs[2][1] as base.i64) - (this.corner_mvs[0][1] as base.i64)
+    this.t_params[3] = this.limit_i32(v: d * sy)
+    d = (this.corner_mvs[2][0] as base.i64) - (this.corner_mvs[0][0] as base.i64)
+    this.t_params[5] = this.limit_i32(v: 65536 + (d * sy))
+    tx = (((this.corner_mvs[0][1] as base.i64) * 8192) -
+            (((this.t_params[2] as base.i64) - 65536) * x0)) - ((this.t_params[3] as base.i64) * y0)
+    ty = (((this.corner_mvs[0][0] as base.i64) * 8192) - ((this.t_params[4] as base.i64) * x0)) -
+            (((this.t_params[5] as base.i64) - 65536) * y0)
+    this.reduce_warp_model!()
+    this.t_params[0] = this.limit_translation(v: tx) as base.i32
+    this.t_params[1] = this.limit_translation(v: ty) as base.i32
+    this.stack_warp_add!()
+}

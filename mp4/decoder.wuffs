@@ -14,6 +14,56 @@ pub struct decoder?(
 pub func decoder.box_type() base.u32 {
     return this.last_type
 }
+
+// ISO media header (mdhd). Return a packed three-letter language tag,
+// or zero for an absent, invalid or legacy numeric QuickTime code.
+pub func decoder.track_language(src: roslice base.u8) base.u32 {
+    var code : base.u32
+    var a : base.u32
+    var b : base.u32
+    var c : base.u32
+    if args.src.length() < 24 {
+        return 0
+    }
+    if args.src[0] == 0 {
+        code = args.src[20 .. 22].peek_u16be() as base.u32
+    } else if (args.src[0] == 1) and (args.src.length() >= 36) {
+        code = args.src[32 .. 34].peek_u16be() as base.u32
+    } else {
+        return 0
+    }
+    a = code >> 10
+    b = (code >> 5) & 31
+    c = code & 31
+    if (a == 0) or (a > 26) or (b == 0) or (b > 26) or (c == 0) or (c > 26) {
+        return 0
+    }
+    return ((a + 96) << 16) | ((b + 96) << 8) | (c + 96)
+}
+
+// Track-local udta/name, or the handler name as a fallback. Return the
+// bounded text length and starting position within the supplied payload.
+pub func decoder.track_text(src: roslice base.u8, handler: base.bool) base.u32 {
+    var at : base.u64
+    var i : base.u64
+    if args.handler {
+        if args.src.length() <= 24 {
+            return 0
+        }
+        if args.src[0] <> 0 {
+            return 0
+        }
+        at = 24
+    }
+    i = at
+    while (i < args.src.length()) and ((i ~sat- at) < 127) {
+        if args.src[i] == 0 {
+            break
+        }
+        i ~sat+= 1
+    }
+    return (((at & 255) as base.u32) << 8) | (((i ~sat- at) & 127) as base.u32)
+}
 pub func decoder.box_offset() base.u64 {
     return this.last_offset
 }
@@ -417,6 +467,46 @@ pub func run_reader.has_composition_offset() base.u32 {
 }
 
 pub func run_reader.composition_offset() base.i64 {
+    return this.fields.signed(value: this.last_offset)
+}
+
+// ISO/IEC 14496-12, 8.8.8.2. The compatibility accessor above follows
+// older muxers. Strict callers also validate the FullBox before use.
+pub func run_reader.iso_layout(src: roslice base.u8) base.u32 {
+    var per : base.u64
+    var header : base.u64
+    if args.src.length() < 8 {
+        return 0
+    }
+    if (args.src[0] > 1) or ((this.run_flags & 0xFF_F0FA) <> 0) or
+            ((this.run_flags & 0x0404) == 0x0404) {
+        return 0
+    }
+    header = 8 + (((this.run_flags & 1) as base.u64) * 4) + ((this.run_flags & 4) as base.u64)
+    if (this.run_flags & 0x0100) <> 0 {
+        per ~sat+= 4
+    }
+    if (this.run_flags & 0x0200) <> 0 {
+        per ~sat+= 4
+    }
+    if (this.run_flags & 0x0400) <> 0 {
+        per ~sat+= 4
+    }
+    if (this.run_flags & 0x0800) <> 0 {
+        per ~sat+= 4
+    }
+    if args.src.length() == (header ~sat+ ((this.run_count as base.u64) ~mod* per)) {
+        return 1
+    }
+    return 0
+}
+
+pub func run_reader.iso_composition_offset(src: roslice base.u8) base.i64 {
+    if args.src.length() > 0 {
+        if args.src[0] == 0 {
+            return this.last_offset as base.i64
+        }
+    }
     return this.fields.signed(value: this.last_offset)
 }
 

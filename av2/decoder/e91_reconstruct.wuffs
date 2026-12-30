@@ -1,0 +1,166 @@
+// AV2 §5.20.7.24 and §7.14.2–6. The coefficient parser uses signed
+// Quant entries. The transform workspace uses explicit two's-complement
+// arithmetic to keep rounding and clipping portable across C compilers.
+pri func decoder.dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24]) base.status {
+    var id : base.u32[..= 15]
+    var active : base.bool
+    var index : base.u32
+    var dc : base.i64
+    var ac : base.i64
+    var dc_q : base.u32
+    var ac_q : base.u32
+    var qf : base.u32[..= 15]
+    var qs : base.u32[..= 15]
+    var nq : base.u64[..= 192]
+    var n : base.u64
+    var bits : base.u32
+    var fine : base.bool
+    var tw : base.u32[..= 32]
+    var th : base.u32[..= 32]
+    var nr : base.u32[..= 32]
+    var nc : base.u32[..= 32]
+    var r : base.u32[..= 32]
+    var rb : base.u32[..= 992]
+    var j : base.u32[..= 32]
+
+    if (args.plane <> this.coeff.cur_plane) or (args.tx_sz <> this.coeff.cur_tx_sz) or
+            (this.coeff.eob == 0) or (this.tile.segment_id >= this.seq.max_segments) {
+        return "#bad AV2 call sequence"
+    }
+    id = this.tile.segment_id
+    active = this.fh.segmentation_enabled and (this.fh.feature_enabled[id][SEG_LVL_ALT_Q] <> 0)
+    index = this.recon.get_qindex(ignore_delta_q: false, seg_alt_q_active: active,
+            seg_alt_q_data: this.fh.feature_data[id][SEG_LVL_ALT_Q], base_q_idx: this.fh.base_q_idx,
+            delta_q_present: this.fh.delta_q_present, current_q_index: this.tile.current_q_index, max_q: this.seq.max_q)
+    if args.plane == 0 {
+        dc = (this.seq.base_y_dc_delta_q_var as base.i64) + (this.fh.delta_q_y_dc as base.i64)
+        qf = this.fh.qm_y[0]
+    } else if args.plane == 1 {
+        dc = (this.seq.base_uv_dc_delta_q_var as base.i64) + (this.fh.delta_q_u_dc as base.i64)
+        ac = (this.seq.base_uv_ac_delta_q_var as base.i64) + (this.fh.delta_q_u_ac as base.i64)
+        qf = this.fh.qm_u[0]
+    } else {
+        dc = (this.seq.base_uv_dc_delta_q_var as base.i64) + (this.fh.delta_q_v_dc as base.i64)
+        ac = (this.seq.base_uv_ac_delta_q_var as base.i64) + (this.fh.delta_q_v_ac as base.i64)
+        qf = this.fh.qm_v[0]
+    }
+    // A sequence delta is -23..8 and a frame delta is -64..63.
+    if (dc < (0 - 87)) or (dc > 71) or (ac < (0 - 87)) or (ac > 71) {
+        return "#bad AV2 bitstream"
+    }
+    dc_q = this.recon.get_q(qindex: index, delta: dc as base.i32, max_q: this.seq.max_q)
+    ac_q = this.recon.get_q(qindex: index, delta: ac as base.i32, max_q: this.seq.max_q)
+    qs = this.fh.seg_qm_level[args.plane][id]
+    // Z3: the matrices are copied to the decoder field dq_qm, not to a
+    // local array, so nothing is zeroed on every call. dq_qm is read only
+    // through user_qm: this.dq_qm[.. nq] below. nq is 0 (an empty slice,
+    // so no element can be read) unless the three copies here ran in this
+    // call. Each copies exactly 64 bytes (the source user_qm[qs][t][plane]
+    // is an array[64] and each destination is 64 bytes long), so together
+    // they write all of dq_qm[0 .. 192) before nq = 192. Stale contents are
+    // never read. Only dequant! uses dq_qm. Revert Z3: restore the local
+    // "var qm : array[192] base.u8" and replace "this.dq_qm[" by "qm[".
+    if this.fh.using_qmatrix and (qs < NUM_CUSTOM_QMS) and (TX_WIDTH[args.tx_sz] <= 8) and (TX_HEIGHT[args.tx_sz] <= 8) {
+        if this.obu.qm.qm_data_present[qs] <> 0 {
+            n = this.dq_qm[..64].copy_from_slice!(s: this.obu.qm.user_qm[qs][0][args.plane][..])
+            n = this.dq_qm[64 .. 128].copy_from_slice!(s: this.obu.qm.user_qm[qs][1][args.plane][..])
+            n = this.dq_qm[128 ..].copy_from_slice!(s: this.obu.qm.user_qm[qs][2][args.plane][..])
+            if n <> 64 {
+                return "#bad AV2 call sequence"
+            }
+            nq = 192
+        }
+    }
+    this.recon.set_frame!(bit_depth: this.seq.bit_depth, allow_tcq: this.fh.allow_tcq,
+            using_qmatrix: this.fh.using_qmatrix, enable_fsc: this.seq.enable_fsc, enable_inter_ddt: this.seq.enable_inter_ddt)
+    this.recon.set_block!(lossless: this.coeff.lossless, is_inter: this.coeff.is_inter,
+            use_intrabc: this.tile.use_intrabc, fsc_mode: this.coeff.fsc_mode, y_mode: this.coeff.y_mode,
+            uv_mode: this.coeff.uv_mode, angle_delta_y: this.tile.angle_delta_y, mrl_index: this.coeff.mrl_index,
+            use_dpcm_y: this.tile.use_dpcm_y, use_dpcm_uv: this.tile.use_dpcm_uv)
+    // BD2: coeffs! leaves every nonzero Quant[ row * tw + col ] with
+    // row < nz_rows and col < nz_cols (e70; Quant is all zero after its lazy
+    // clear and only the general pass-2 path, which grows the box, or the
+    // FSC path, which sets the full box, store values that may be nonzero).
+    // inv_recon.dequant! reads recon.quant only inside the nr x nc box (dq
+    // is 0 elsewhere, as for a zero Quant), so only the box is copied; the
+    // stale recon.quant entries outside it are never read (recon.quant has
+    // no other reader). The old code copied all tw * th entries.
+    // Kill switch (BD2 and the BD3 box): nr = th and nc = tw.
+    tw = TX_WIDTH[args.tx_sz].min(no_more_than: 32)
+    th = TX_HEIGHT[args.tx_sz].min(no_more_than: 32)
+    nr = this.coeff.nz_rows.min(no_more_than: th)
+    nc = this.coeff.nz_cols.min(no_more_than: tw)
+    r = 0
+    while r < 32 {
+        if r >= nr {
+            break
+        }
+        rb = r * tw
+        r += 1
+        j = 0
+        while j < 32 {
+            if j >= nc {
+                break
+            }
+            bits = ((this.coeff.quant[rb + j] as base.i64) + 0x8000_0000) as base.u32
+            this.recon.quant[rb + j] = bits ^ 0x8000_0000
+            j += 1
+        }
+    }
+    fine = this.recon.dequant!(plane: args.plane, tx_sz: args.tx_sz, tx_type: this.coeff.plane_tx_type[args.plane],
+            dc_q: dc_q, ac_q: ac_q, qm_level_frame: qf, qm_level_seg: qs, user_qm: this.dq_qm[..nq],
+            nz_rows: nr, nz_cols: nc)
+    if not fine {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}
+
+pri func decoder.save_dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], eob: base.u32) base.status {
+    // All-zero CCTX planes still contribute to the coupled transform.
+    if args.eob == 0 {
+        this.recon.reset_coeffs!(tx_sz: args.tx_sz)
+    }
+    this.recon.save_dequant!(plane: args.plane, tx_sz: args.tx_sz)
+    return ok
+}
+
+pri func decoder.get_dequant!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], cctx_type: base.u32[..= 6]) base.status {
+    this.recon.get_dequant!(plane: args.plane, tx_sz: args.tx_sz, cctx_type: args.cctx_type)
+    return ok
+}
+
+pri func decoder.reconstruct!(store: slice base.u8, plane: base.u32[..= 2],
+        x: base.u32, y: base.u32, tx_sz: base.u32[..= 24]) base.status {
+    var dst : slice base.u8
+    var off : base.u64
+    var size : base.u64
+    var stride : base.u32[..= 65536]
+    var rows : base.u32[..= 65536]
+    var fine : base.bool
+    if (not this.fs.writing) or (args.plane >= this.seq.num_planes) {
+        return "#bad AV2 call sequence"
+    }
+    stride = this.fs.stride[args.plane]
+    rows = this.fs.rows[args.plane]
+    if ((args.x ~sat+ TX_WIDTH[args.tx_sz]) > stride) or ((args.y ~sat+ TX_HEIGHT[args.tx_sz]) > rows) {
+        return "#bad AV2 bitstream"
+    }
+    off = this.fs.offset(cell: this.fs.cur_cell, plane: args.plane, x: 0, y: 0)
+    size = ((stride as base.u64) * (rows as base.u64)) * 2
+    if off > args.store.length() {
+        return "#bad AV2 call sequence"
+    }
+    dst = args.store[off ..]
+    if size > dst.length() {
+        return "#bad AV2 call sequence"
+    }
+    fine = this.recon.reconstruct_u16!(dst: dst[..size], stride: stride as base.u64,
+            x: args.x as base.u64, y: args.y as base.u64, plane: args.plane, tx_sz: args.tx_sz,
+            tx_type: this.coeff.plane_tx_type[args.plane], sec_tx_type: this.coeff.sec_tx_type,
+            stx_set: this.coeff.most_probable_stx_set)
+    if not fine {
+        return "#bad AV2 bitstream"
+    }
+    return ok
+}

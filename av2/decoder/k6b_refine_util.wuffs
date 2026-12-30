@@ -1,0 +1,462 @@
+// AV2 1.0 refinement module: configuration, arithmetic helpers, caller
+// buffer accessors, getters and the small spec predicates. See
+// k6a_refine_state.wuffs for the signed arithmetic convention.
+
+// ---------------------------------------------------------------------------
+// Configuration.
+
+// configure? sets the frame-level values used by the refinement processes
+// and resets all per-block state.
+//  - bit_depth: BitDepth (8 ..= 12).
+//  - subsampling_x, subsampling_y: SubsamplingX, SubsamplingY (0 or 1).
+//  - tip_frame_as_output: TipFrameMode == TIP_FRAME_AS_OUTPUT (used by the
+//    §7.13.3.8 sadThresh).
+// RefineMvs and OpflMvs are reset to zero vectors and MvDeltas to zero.
+pri func refine_ctx.configure!(bit_depth: base.u32, subsampling_x: base.u32,
+        subsampling_y: base.u32, tip_frame_as_output: base.bool) base.status {
+    this.configured = false
+    this.reset_block_state!()
+    if args.bit_depth < 8 {
+        return "#refine bad argument"
+    }
+    if args.bit_depth > 12 {
+        return "#refine bad argument"
+    }
+    if args.subsampling_x > 1 {
+        return "#refine bad argument"
+    }
+    if args.subsampling_y > 1 {
+        return "#refine bad argument"
+    }
+    this.bd8 = args.bit_depth - 8
+    this.max_sample = (0xFFF as base.u32) >> (4 - this.bd8)
+    this.sub_x = args.subsampling_x
+    this.sub_y = args.subsampling_y
+    this.tip_as_output = args.tip_frame_as_output
+    // The private context is part of the caller's zeroed decoder.
+    // Always install a target, including the portable implementation.
+    choose get_sad = [get_sad_sse42, get_sad]
+    this.configured = true
+    return ok
+}
+
+// reset_block_state! clears the search, decision and opfl state and resets
+// the block relative MV arrays to zero vectors.
+pri func refine_ctx.reset_block_state!() {
+    var k : base.u32[..= 16384]
+
+    this.s_state = 0
+    this.s_idx = 0
+    this.s_probes = 0
+    this.oi_valid = false
+    this.l_valid = false
+    this.o_have_skip = false
+    this.o_skip = false
+    this.ms_valid = false
+    this.o_solved = 0
+    this.o_singular = 0
+    this.o_zero_dist = false
+    this.ra_valid[0] = 0
+    this.ra_valid[1] = 0
+    k = 0
+    while k < 16384 {
+        this.refine_mvs[k] = 0x8000_0000
+        this.opfl_mvs[k] = 0x8000_0000
+        this.mv_deltas[k] = 16
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signed conversion helpers.
+
+// bias_i32 returns v + 2^31.
+pri func refine_ctx.bias_i32(v: base.i32) base.u64[..= 0xFFFF_FFFF] {
+    return ((args.v as base.i64) + 0x8000_0000) as base.u64
+}
+
+// unbias_i32 returns b - 2^31 as a signed value.
+pri func refine_ctx.unbias_i32(b: base.u32) base.i32 {
+    return ((args.b as base.i64) - 0x8000_0000) as base.i32
+}
+
+// mv_ok reports whether a biased (v + 2^31) motion vector component has
+// |v| <= 2^24, the range accepted by this module (conforming motion vectors
+// are within [MV_LOW + 1, MV_UPP - 1] = [-65535, 65535]).
+pri func refine_ctx.mv_ok(b: base.u64) base.bool {
+    return (args.b >= 0x7F00_0000) and (args.b <= 0x8100_0000)
+}
+
+// msb64 is GetMsb( x ) of §4.8 (FloorLog2, with GetMsb( 0 ) = 0).
+pri func refine_ctx.msb64(x: base.u64) base.u32[..= 63] {
+    var n : base.u32
+    var v : base.u64
+
+    v = args.x
+    if v >= 0x1_0000_0000 {
+        v >>= 32
+        n ~mod+= 32
+    }
+    if v >= 0x1_0000 {
+        v >>= 16
+        n ~mod+= 16
+    }
+    if v >= 0x100 {
+        v >>= 8
+        n ~mod+= 8
+    }
+    if v >= 0x10 {
+        v >>= 4
+        n ~mod+= 4
+    }
+    if v >= 0x4 {
+        v >>= 2
+        n ~mod+= 2
+    }
+    if v >= 0x2 {
+        n ~mod+= 1
+    }
+    return n.min(no_more_than: 63)
+}
+
+// round2 is Round2( x, n ) of §4.8 for x >= 0. Round2( x, n ) <= x, so the
+// final clamp is exact.
+pri func refine_ctx.round2(x: base.u64[..= 0x4000_0000_0000_0000], n: base.u32[..= 62]) base.u64[..= 0x4000_0000_0000_0000] {
+    var half : base.u64[..= 0x4000_0000_0000_0000]
+    var r : base.u64
+
+    half = ((1 as base.u64) << args.n) >> 1
+    r = (args.x + half) >> args.n
+    return r.min(no_more_than: args.x)
+}
+
+// ---------------------------------------------------------------------------
+// Caller buffer accessors.
+
+// rd_clip1 returns Clip1( v ) (§4.8) of the little-endian signed 32-bit
+// element k of s. Out of bounds elements read as 0 (unreachable after the
+// size validation done by every public entry point).
+pri func refine_ctx.rd_clip1(s: roslice base.u8, k: base.u64) base.u32[..= 4095] {
+    var j : base.u64
+    var raw : base.u32
+    var p : roslice base.u8
+
+    if args.k >= 0x1000_0000_0000_0000 {
+        return 0
+    }
+    j = args.k * 4
+    if j > args.s.length() {
+        return 0
+    }
+    p = args.s[j ..]
+    if p.length() < 4 {
+        return 0
+    }
+    // Clip1 maps every signed negative prediction to zero.
+    raw = p.peek_u32le()
+    raw &= (raw >> 31) ~mod- 1
+    return raw.min(no_more_than: this.max_sample)
+}
+
+// rd_b32 returns the little-endian signed 32-bit element k of s as v + 2^31
+// (offset binary: the two's complement bits with bit 31 inverted). Out of
+// bounds elements read as 0 (that is, 2^31).
+pri func refine_ctx.rd_b32(s: roslice base.u8, k: base.u64) base.u32 {
+    var j : base.u64
+    var raw : base.u32
+
+    if args.k >= 0x1000_0000_0000_0000 {
+        return 0x8000_0000
+    }
+    j = args.k * 4
+    if (j < args.s.length()) and ((j + 1) < args.s.length()) and
+            ((j + 2) < args.s.length()) and ((j + 3) < args.s.length()) {
+        raw = (args.s[j] as base.u32) |
+                ((args.s[j + 1] as base.u32) << 8) |
+                ((args.s[j + 2] as base.u32) << 16) |
+                ((args.s[j + 3] as base.u32) << 24)
+        return raw ^ 0x8000_0000
+    }
+    return 0x8000_0000
+}
+
+// wr16! stores v as the 16-bit little-endian element k of s.
+pri func refine_ctx.wr16!(s: slice base.u8, k: base.u64, v: base.u32[..= 0xFFFF]) {
+    var j : base.u64
+
+    if args.k >= 0x4000_0000_0000_0000 {
+        return nothing
+    }
+    j = args.k * 2
+    if (j < args.s.length()) and ((j + 1) < args.s.length()) {
+        args.s[j] = (args.v & 0xFF) as base.u8
+        args.s[j + 1] = (args.v >> 8) as base.u8
+    }
+}
+
+// buf_ok reports whether a buffer of n bytes with elem_bytes-byte elements
+// and the given stride (in elements, at most 0x100_0000) covers w x h
+// elements (w, h >= 1).
+pri func refine_ctx.buf_ok(n: base.u64, stride: base.u32, w: base.u32, h: base.u32, elem_bytes: base.u32[..= 4]) base.bool {
+    var need : base.u64
+
+    if args.stride > 0x100_0000 {
+        return false
+    }
+    if args.w < 1 {
+        return false
+    }
+    if args.h < 1 {
+        return false
+    }
+    if args.w > args.stride {
+        return false
+    }
+    if args.h > 0x1_0000 {
+        return false
+    }
+    need = (((args.h - 1) as base.u64) * (args.stride as base.u64)) + (args.w as base.u64)
+    return (need * (args.elem_bytes as base.u64)) <= args.n
+}
+
+// grid_index returns the index of [ row4 ][ col4 ][ list ][ comp ] in the
+// block relative MV arrays, where row4 = i >> (2 - subY) and col4 = j >>
+// (2 - subX) with the subsampling of plane (0 for luma). Returns 0xFFFF
+// when out of range.
+pri func refine_ctx.grid_index(i: base.u32, j: base.u32, plane: base.u32, list: base.u32, comp: base.u32) base.u32[..= 0xFFFF] {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var r : base.u32
+    var c : base.u32
+
+    if args.list > 1 {
+        return 0xFFFF
+    }
+    if args.comp > 1 {
+        return 0xFFFF
+    }
+    if args.plane > 2 {
+        return 0xFFFF
+    }
+    if args.plane > 0 {
+        sx = this.sub_x
+        sy = this.sub_y
+    }
+    r = args.i >> (2 - sy)
+    c = args.j >> (2 - sx)
+    if r >= 64 {
+        return 0xFFFF
+    }
+    if c >= 64 {
+        return 0xFFFF
+    }
+    return (((r * 64) + c) * 4) + (args.list * 2) + args.comp
+}
+
+// ---------------------------------------------------------------------------
+// Getters for the block relative arrays. Each takes the offset (i, j) of
+// the (sub)block within the inter block in samples of the given plane, as
+// the spec's lookups do, and returns 0 for out of range arguments.
+
+// refine_mv returns RefineMvs[ i >> (2 - subY) ][ j >> (2 - subX) ][ list ]
+// [ comp ] (§7.13.3.3: chroma uses the luma refined vectors; luma passes
+// plane 0 and the luma offsets).
+pri func refine_ctx.refine_mv(i: base.u32, j: base.u32, plane: base.u32, list: base.u32, comp: base.u32) base.i32 {
+    var k : base.u32[..= 0xFFFF]
+
+    k = this.grid_index(i: args.i, j: args.j, plane: args.plane, list: args.list, comp: args.comp)
+    if k >= 16384 {
+        return 0
+    }
+    return this.unbias_i32(b: this.refine_mvs[k])
+}
+
+// opfl_mv returns OpflMvs[ i >> (2 - subY) ][ j >> (2 - subX) ][ list ]
+// [ comp ] in 1/16 sample units. This is prepare_optflow_transl( plane,
+// list, j, i ) of §7.13.3.8 and the chroma lookup of §7.13.3.7.
+pri func refine_ctx.opfl_mv(i: base.u32, j: base.u32, plane: base.u32, list: base.u32, comp: base.u32) base.i32 {
+    var k : base.u32[..= 0xFFFF]
+
+    k = this.grid_index(i: args.i, j: args.j, plane: args.plane, list: args.list, comp: args.comp)
+    if k >= 16384 {
+        return 0
+    }
+    return this.unbias_i32(b: this.opfl_mvs[k])
+}
+
+// mv_delta returns MvDeltas[ row4 ][ col4 ][ list ][ comp ] (row4, col4 in
+// 4x4 luma units relative to the block), in [-16, 16].
+pri func refine_ctx.mv_delta(row4: base.u32, col4: base.u32, list: base.u32, comp: base.u32) base.i32 {
+    var k : base.u32[..= 0xFFFF]
+    var d : base.u32[..= 0xFF]
+
+    if args.row4 >= 64 {
+        return 0
+    }
+    if args.col4 >= 64 {
+        return 0
+    }
+    k = this.grid_index(i: args.row4 * 4, j: args.col4 * 4, plane: 0, list: args.list, comp: args.comp)
+    if k >= 16384 {
+        return 0
+    }
+    d = this.mv_deltas[k] as base.u32
+    return this.unbias_i32(b: (d + 0x8000_0000) - 16)
+}
+
+// opfl_solved_blocks / opfl_singular_blocks / opfl_zero_distance report
+// what the last opfl_compute? did (diagnostics).
+pri func refine_ctx.opfl_solved_blocks() base.u32 {
+    return this.o_solved
+}
+
+pri func refine_ctx.opfl_singular_blocks() base.u32 {
+    return this.o_singular
+}
+
+pri func refine_ctx.opfl_zero_distance() base.u32[..= 1] {
+    if this.o_zero_dist {
+        return 1
+    }
+    return 0
+}
+
+// The generator used for this package cannot emit a zero value of type
+// base.bool, which every pub func result needs, so the public predicates
+// below return base.u32 1 (true) or 0 (false).
+
+// ---------------------------------------------------------------------------
+// Spec predicates (pure). Distances are get_relative_dist( ) results.
+
+// relative_dist is get_relative_dist( a, b ) of §5.18.3.1 with
+// RESTRICTED_OH = -1.
+pri func refine_ctx.relative_dist(a: base.i32, b: base.i32) base.i32 {
+    var ab : base.u64[..= 0xFFFF_FFFF]
+    var bb : base.u64[..= 0xFFFF_FFFF]
+    var t : base.u64
+
+    ab = this.bias_i32(v: args.a)
+    bb = this.bias_i32(v: args.b)
+    // RESTRICTED_OH (-1) biased is 0x7FFF_FFFF.
+    if (ab == 0x7FFF_FFFF) and (bb == 0x7FFF_FFFF) {
+        return 0
+    } else if ab == 0x7FFF_FFFF {
+        return 127
+    } else if bb == 0x7FFF_FFFF {
+        return -127
+    }
+    // a - b + 2^32 (always positive), then Clip3( -127, 127, . ).
+    t = (ab + 0x1_0000_0000) - bb
+    t = t.max(no_less_than: 0x1_0000_0000 - 127).min(no_more_than: 0x1_0000_0000 + 127)
+    return (((t - 0x8000_0000) as base.i64) - 0x8000_0000) as base.i32
+}
+
+// opfl_allowed_for_refs is §5.20.7 opfl_allowed_for_refs( refFrames ):
+// d0 = get_relative_dist( OrderHint, OrderHints[ refFrames[ 0 ] ] ) and d1
+// likewise; scaled0 / scaled1 are is_scaled( refFrames[ i ], 1 ).
+pri func refine_ctx.opfl_allowed_for_refs(switch_frame: base.bool,
+        scaled0: base.bool, scaled1: base.bool, d0: base.i32, d1: base.i32) base.u32[..= 1] {
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+
+    if args.switch_frame or args.scaled0 or args.scaled1 {
+        return 0
+    }
+    // d <= 0 is (d + 2^31) <= 2^31; the result is (d0 <= 0) ^ (d1 <= 0).
+    b0 = this.bias_i32(v: args.d0)
+    b1 = this.bias_i32(v: args.d1)
+    if b0 <= 0x8000_0000 {
+        if b1 > 0x8000_0000 {
+            return 1
+        }
+        return 0
+    }
+    if b1 <= 0x8000_0000 {
+        return 1
+    }
+    return 0
+}
+
+// refinemv_allowed_reference is §5.20.7.17 is_refinemv_allowed_reference(
+// refFrames ): d0 != 0 && d0 == -d1.
+pri func refine_ctx.refinemv_allowed_reference(switch_frame: base.bool,
+        scaled0: base.bool, scaled1: base.bool, d0: base.i32, d1: base.i32) base.u32[..= 1] {
+    var b0 : base.u64[..= 0xFFFF_FFFF]
+    var b1 : base.u64[..= 0xFFFF_FFFF]
+
+    if args.switch_frame or args.scaled0 or args.scaled1 {
+        return 0
+    }
+    b0 = this.bias_i32(v: args.d0)
+    b1 = this.bias_i32(v: args.d1)
+    // d0 == -d1 is (d0 + 2^31) + (d1 + 2^31) == 2^32.
+    if (b0 <> 0x8000_0000) and ((b0 + b1) == 0x1_0000_0000) {
+        return 1
+    }
+    return 0
+}
+
+// tip_size_is_16x16 is the tipSize choice of §7.13.3.1 for a TIP block:
+// w_luma = w << subX, h_luma = h << subY. When it returns true, tipSize is
+// BLOCK_16X16 and LumaUseOptflowRefinement is forced to 0.
+pri func refine_ctx.tip_size_is_16x16(enable_tip_refinemv: base.bool, w_luma: base.u32, h_luma: base.u32) base.u32[..= 1] {
+    if args.enable_tip_refinemv {
+        if (args.w_luma == 256) and (args.h_luma == 256) {
+            return 1
+        }
+        return 0
+    }
+    if (args.w_luma >= 16) and (args.h_luma >= 16) {
+        return 1
+    }
+    return 0
+}
+
+// tip_luma_use_optflow is LumaUseOptflowRefinement of §7.13.3.1 for a TIP
+// block (tipPred == 1):
+//   opfl_refine_type != REFINE_NONE && Tip_Weighting_Factor[ .. ] ==
+//   CWP_EQUAL && opfl_allowed_for_refs( refFrames ) && enable_tip_refinemv,
+// and 0 when tipSize is BLOCK_16X16.
+pri func refine_ctx.tip_luma_use_optflow(opfl_refine_not_none: base.bool, tip_weight_is_equal: base.bool,
+        opfl_allowed: base.bool, enable_tip_refinemv: base.bool, w_luma: base.u32, h_luma: base.u32) base.u32[..= 1] {
+    var t16 : base.u32[..= 1]
+
+    t16 = this.tip_size_is_16x16(enable_tip_refinemv: args.enable_tip_refinemv, w_luma: args.w_luma, h_luma: args.h_luma)
+    if t16 == 1 {
+        return 0
+    }
+    if args.opfl_refine_not_none and args.tip_weight_is_equal and args.opfl_allowed and args.enable_tip_refinemv {
+        return 1
+    }
+    return 0
+}
+
+// refinemv_use_ref_area is useRefArea of §7.13.3.3 (predict refine mv).
+pri func refine_ctx.refinemv_use_ref_area(tip_pred: base.bool, plane: base.u32, use_search: base.bool,
+        luma_use_optflow: base.bool) base.u32[..= 1] {
+    if args.tip_pred {
+        if args.plane == 0 {
+            if args.use_search {
+                return 1
+            }
+            return 0
+        }
+        if args.use_search or args.luma_use_optflow {
+            return 1
+        }
+        return 0
+    }
+    return 1
+}
+
+// chroma_needs_ref_area is the §7.13.3.7 condition under which predict
+// block calls get_ref_area( plane, x, y, w, h, mvs, refFrames ) for a
+// chroma block before predicting it (and then sets useRefArea = 1).
+pri func refine_ctx.chroma_needs_ref_area(plane: base.u32, use_optflow: base.bool, luma_use_optflow: base.bool,
+        tip_pred: base.bool, from_build_tip: base.bool, use_ref_area: base.bool) base.u32[..= 1] {
+    if (args.plane > 0) and (not args.use_optflow) and args.luma_use_optflow and
+            (args.tip_pred or args.from_build_tip) and (not args.use_ref_area) {
+        return 1
+    }
+    return 0
+}

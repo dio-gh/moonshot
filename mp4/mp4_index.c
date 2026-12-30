@@ -48,6 +48,9 @@ typedef struct {
   uint32_t type, data_reference;
   uint32_t width, height, sar_num, sar_den, object_type;
   span config;
+#if defined(MP4_INDEX_AV2)
+  span av2_children;
+#endif
   bool colour, full_range;
   uint16_t primaries, transfer, matrix;
   mp4_sound sound;
@@ -56,6 +59,7 @@ typedef struct {
 
 typedef struct {
   uint32_t id, scale, codec, handler;
+  char name[128], language[4];
   uint32_t width, height, sar_num, sar_den, object_type;
   span config, stts, ctts, stsc, stsz, offsets, stss, stps, elst;
   uint32_t offset_width;
@@ -86,6 +90,15 @@ typedef struct {
   uint64_t fragment_samples;
 } track;
 
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+// The AV2 binding uses ISO composition offsets and sync signalling.
+// Retain the compatibility rules for existing tracks and callers.
+static bool
+iso_av2(const track* t) {
+  return t && (t->codec == TAG('a','v','0','2') || t->codec == TAG('a','u','0','2'));
+}
+#endif
+
 typedef struct {
   uint64_t start, end;
 } file_span;
@@ -115,6 +128,8 @@ struct mp4_index {
   int32_t movie_display[9];
   uint8_t* data;
   uint64_t file_size, metadata_start;
+  file_span file_type;
+  bool duplicate_file_type;
   size_t metadata_size;
   file_span* mdats;
   size_t num_mdats, mdats_capacity;
@@ -370,13 +385,13 @@ visual_extras(movie* m, span children, entry_info* e) {
   }
 }
 
-// Read the av1C or vpcC configuration and an optional colour description of an
-// av01 or vp09 entry. The av1C payload is the AV1CodecConfigurationRecord,
+// Read the direct configuration child and the optional colour description.
+// The av1C payload is the AV1CodecConfigurationRecord,
 // byte for byte the Matroska CodecPrivate. The vpcC payload keeps its version 1
 // FullBox header. Any irregularity leaves the configuration empty, so the
 // track stays indexed but is not decodable, as for an unknown entry.
 static void
-av1_vp9_entry(movie* m, span children, bool av1, entry_info* e) {
+visual_config_entry(movie* m, span children, uint32_t child, entry_info* e) {
   wuffs_mp4__entry_fields reader, colour;
   if (!entry_fields(&reader) || !entry_fields(&colour)) {
     return;
@@ -388,11 +403,14 @@ av1_vp9_entry(movie* m, span children, bool av1, entry_info* e) {
     if (!next_box(m, &children, &b)) {
       return;
     }
-    if (b.type == (av1 ? TAG('a','v','1','C') : TAG('v','p','c','C'))) {
+    if (b.type == child) {
       if (config.start) {
         return;
       }
       config = b.payload;
+    } else if ((child == TAG('a','v','2','C') || child == TAG('a','u','2','C')) &&
+               (b.type == TAG('a','v','2','C') || b.type == TAG('a','u','2','C'))) {
+      return;
     } else if (b.type == TAG('c','o','l','r') && !coloured) {
       // The first ISO nclx or QuickTime nclc description (index.wuffs).
       coloured = !wuffs_mp4__entry_fields__colour(&colour, payload_slice(m->data, b.payload)).repr;
@@ -405,8 +423,11 @@ av1_vp9_entry(movie* m, span children, bool av1, entry_info* e) {
   // An empty av1C, which FFmpeg writes to a fragmented movie whose encoder
   // gave no sequence header in advance, leaves it to the samples, as FFmpeg
   // reads it: the entry stays decodable with a configuration of 0 bytes.
-  if (!(av1 ? (!length(config) || wuffs_mp4__entry_fields__av1c_ok(&reader, record))
-            : wuffs_mp4__entry_fields__vpcc_ok(&reader, record))) {
+  // For draft av02 and au02 this is just a location. The AV2 transport
+  // validates the brand and configuration before accepting any samples.
+  if ((child == TAG('a','v','1','C') && length(config) &&
+       !wuffs_mp4__entry_fields__av1c_ok(&reader, record)) ||
+      (child == TAG('v','p','c','C') && !wuffs_mp4__entry_fields__vpcc_ok(&reader, record))) {
     return;
   }
   e->config = config;
@@ -519,7 +540,13 @@ sample_entry(movie* m, box b, entry_info* e, bool video) {
   if (video && length(children) >= 78) {
     children.start += 78;
     if (av1 || b.type == TAG('v','p','0','9') || b.type == TAG('v','p','0','8')) {
-      av1_vp9_entry(m, children, av1, e);
+      visual_config_entry(m, children, av1 ? TAG('a','v','1','C') : TAG('v','p','c','C'), e);
+    } else if (b.type == TAG('a','v','0','2') || b.type == TAG('a','u','0','2')) {
+#if defined(MP4_INDEX_AV2)
+      e->av2_children = children;
+#endif
+      visual_config_entry(m, children, b.type == TAG('a','v','0','2') ?
+                          TAG('a','v','2','C') : TAG('a','u','2','C'), e);
     } else if (b.type == TAG('m','p','4','v')) {
       span esds;
       if (find_box(m, children, TAG('e','s','d','s'), &esds) && esds.start &&
@@ -544,9 +571,16 @@ sample_entry(movie* m, box b, entry_info* e, bool video) {
   return true;
 }
 
+static bool
+av2_entry_type(uint32_t type) {
+  return type == TAG('a','v','0','2') || type == TAG('a','u','0','2');
+}
+
 // Read every sample description. Like FFmpeg, keep the samples of every
 // description when a later one has the entry type of the first, and else
 // only those of the first: FFmpeg skips a description of another type.
+// Both AV2 entries have the same codec, with different configuration
+// placement. Preserve switches and let the transport select per sample.
 static bool
 description(movie* m, span stsd, track* t) {
   wuffs_mp4__header_box reader;
@@ -570,7 +604,8 @@ description(movie* m, span stsd, track* t) {
                       t->handler == TAG('v','i','d','e') || t->handler == TAG('p','i','c','t'))) {
       return false;
     }
-    if (i && t->entries[i].type == t->entries[0].type) {
+    if (i && (t->entries[i].type == t->entries[0].type ||
+              (av2_entry_type(t->entries[0].type) && av2_entry_type(t->entries[i].type)))) {
       t->selected = -1;
     }
   }
@@ -770,6 +805,28 @@ roll_distance(movie* m, span stbl) {
   return (int32_t)wuffs_mp4__roll_group__distance(&group);
 }
 
+static void
+track_labels(movie* m, span trak, span mdia, span mdhd, track* t) {
+  uint32_t lang = wuffs_mp4__decoder__track_language(&m->decoder, payload_slice(m->data, mdhd));
+  t->language[0] = (char)(lang >> 16);
+  t->language[1] = (char)(lang >> 8);
+  t->language[2] = (char)lang;
+  t->language[3] = 0;
+  span udta, name;
+  bool named = find_box(m, trak, TAG('u','d','t','a'), &udta) && udta.start &&
+               find_box(m, udta, TAG('n','a','m','e'), &name) && length(name);
+  if (!named && (!find_box(m, mdia, TAG('h','d','l','r'), &name) || !name.start)) return;
+  wuffs_base__slice_u8 src = payload_slice(m->data, name);
+  uint32_t bounds = wuffs_mp4__decoder__track_text(&m->decoder, src, !named);
+  unsigned at = bounds >> 8, n = bounds & 255;
+  if (at > src.len || n > src.len - at || n >= sizeof t->name) return;
+  memcpy(t->name, src.ptr + at, n);
+  t->name[n] = 0;
+  if (!named && (!strcmp(t->name, "VideoHandler") || !strcmp(t->name, "SoundHandler") ||
+                 !strcmp(t->name, "Core Media Video") || !strcmp(t->name, "Core Media Audio") ||
+                 !strcmp(t->name, "Video") || !strcmp(t->name, "Audio"))) t->name[0] = 0;
+}
+
 static bool
 read_track(movie* m, span trak, track* t) {
   span tkhd, mdia, mdhd, minf, stbl, co64, stz2, stsd, edts;
@@ -798,6 +855,7 @@ read_track(movie* m, span trak, track* t) {
       (!!t->stsz.start == !!stz2.start)) {
     return false;
   }
+  track_labels(m, trak, mdia, mdhd, t);
   int32_t own[9];
   display_matrix(m, tkhd, true, own);
   compose_display(own, m->movie_display, t->display);
@@ -969,6 +1027,19 @@ cursor_init(mp4_cursor* c) {
   c->count = wuffs_mp4__sample_sizes__count(&c->sizes);
   c->stts_total = run_total(&c->decode.t);
   c->ctts_total = t->ctts.start ? run_total(&c->compose.t) : 0;
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+  if (iso_av2(t)) {
+    if (c->stts_total != c->count || (t->ctts.start && c->ctts_total != c->count)) return false;
+    uint32_t previous = 0;
+    for (uint32_t i = 0; i < c->sync.count; ++i) {
+      uint32_t sample = entry(&c->sync, i, 0);
+      if (sample <= previous || sample > c->count) return false;
+      previous = sample;
+    }
+    // A QuickTime partial sync sample does not make an AV2 closed key.
+    c->partial.count = 0;
+  }
+#endif
   uint64_t stts_used = c->stts_total < c->count ? c->stts_total : c->count;
   uint64_t ctts_used = c->ctts_total < c->count ? c->ctts_total : c->count;
   c->tts_count = stts_used > ctts_used ? stts_used : ctts_used;
@@ -1090,6 +1161,10 @@ table_next(mp4_cursor* c, mp4_sample* sample, bool* keep) {
     }
     // Signed in either version, as FFmpeg and QuickTime read it.
     composition = signed32(c->compose.value);
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+    if (iso_av2(c->t) && !wuffs_mp4__box_table__version(&c->compose.t.reader))
+      composition = c->compose.value;
+#endif
   }
   // As FFmpeg's mov_build_index: without stss every sample is a sync
   // sample. Entries match in order, and one out of order or repeated stops
@@ -1112,6 +1187,9 @@ table_next(mp4_cursor* c, mp4_sample* sample, bool* keep) {
   } else if (c->t->stss.start && !c->sync.count && !c->partial.count &&
              (c->t->handler == TAG('s','o','u','n') || !c->sample_no)) {
     sync = true;
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+    if (iso_av2(c->t)) sync = false;
+#endif
   }
   if (c->dts > INT64_MAX - duration ||
       (composition > 0 && c->dts > INT64_MAX - composition) ||
@@ -1168,6 +1246,10 @@ run_next(mp4_cursor* c, mp4_sample* sample) {
   uint32_t size = wuffs_mp4__run_reader__size(&c->reader);
   uint32_t duration = wuffs_mp4__run_reader__duration(&c->reader);
   int64_t composition = wuffs_mp4__run_reader__composition_offset(&c->reader);
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+  if (iso_av2(c->t))
+    composition = wuffs_mp4__run_reader__iso_composition_offset(&c->reader, c->run_src);
+#endif
   if (!size || !inside_mdat(m, c->position, size) || c->dts > INT64_MAX - duration ||
       (composition > 0 && c->dts > INT64_MAX - composition) ||
       (composition < 0 && c->dts < INT64_MIN - composition)) {
@@ -1185,6 +1267,10 @@ run_next(mp4_cursor* c, mp4_sample* sample) {
       .discard = c->run_previous != INT64_MIN && c->run_previous >= c->dts,
       .chunk = UINT32_MAX,
   };
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+  if (iso_av2(c->t))
+    sample->sync = !(wuffs_mp4__run_reader__flags(&c->reader) & 0x10000);
+#endif
   c->run_left--;
   c->position += size;
   c->dts += duration;
@@ -1283,6 +1369,10 @@ load_metadata(movie* m, FILE* f) {
                          wuffs_mp4__decoder__box_end(&m->decoder)};
     MS_TRACE(ISO_BOX, wuffs_mp4__decoder__box_type(&m->decoder), offset, payload.start, payload.end);
     switch (wuffs_mp4__decoder__box_type(&m->decoder)) {
+      case TAG('f','t','y','p'):
+        if (m->file_type.start) m->duplicate_file_type = true;
+        m->file_type = payload;
+        break;
       case TAG('m','o','o','v'):
         if (moov.start) {
           return false;
@@ -1873,6 +1963,9 @@ read_trun(movie* m, const uint8_t* data, span payload, track* t, uint64_t* next_
     return false;
   }
   uint32_t count = wuffs_mp4__run_reader__sample_count(&reader);
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+  if (iso_av2(t) && !wuffs_mp4__run_reader__iso_layout(&reader, src)) return false;
+#endif
   uint64_t position = *next_data;
   if (wuffs_mp4__run_reader__has_data_offset(&reader)) {
     // As FFmpeg, add the signed offset in unsigned arithmetic. A sample
@@ -1900,6 +1993,9 @@ read_trun(movie* m, const uint8_t* data, span payload, track* t, uint64_t* next_
     uint32_t size = wuffs_mp4__run_reader__size(&reader);
     uint32_t duration = wuffs_mp4__run_reader__duration(&reader);
     int64_t composition = wuffs_mp4__run_reader__composition_offset(&reader);
+#if defined(MP4_INDEX_AV2) && defined(MP4_INDEX_ISO_TIMING)
+    if (iso_av2(t)) composition = wuffs_mp4__run_reader__iso_composition_offset(&reader, src);
+#endif
     if (!size || position > UINT64_MAX - size || dts > INT64_MAX - duration) {
       return false;
     }
@@ -1910,12 +2006,12 @@ read_trun(movie* m, const uint8_t* data, span payload, track* t, uint64_t* next_
     }
     position += size;
     if (t) {
-      int64_t pts = dts + composition;
       if ((composition > 0 && dts > INT64_MAX - composition) ||
-          (composition < 0 && dts < INT64_MIN - composition) ||
-          pts > INT64_MAX - duration) {
+          (composition < 0 && dts < INT64_MIN - composition)) {
         return false;
       }
+      int64_t pts = dts + composition;
+      if (pts > INT64_MAX - duration) return false;
       if (pts + duration > end) {
         end = pts + duration;
       }
@@ -2142,6 +2238,16 @@ mp4_index_timescale(const mp4_index* index) {
   return index->timescale;
 }
 
+bool
+mp4_index_file_type(const mp4_index* index, uint64_t* offset, uint64_t* size) {
+  if (!index || !offset || !size || !index->file_type.start || index->duplicate_file_type) {
+    return false;
+  }
+  *offset = index->file_type.start;
+  *size = index->file_type.end - *offset;
+  return true;
+}
+
 size_t
 mp4_index_track_count(const mp4_index* index) {
   return index->num_tracks;
@@ -2199,6 +2305,8 @@ mp4_index_track(const mp4_index* index, size_t i, mp4_track_info* info) {
   };
 
   memcpy(info->display, t->display, sizeof(info->display));
+  memcpy(info->name, t->name, sizeof info->name);
+  memcpy(info->language, t->language, sizeof info->language);
   return true;
 }
 
@@ -2266,6 +2374,49 @@ mp4_index_description(const mp4_index* index, size_t i, uint32_t number,
   };
   return true;
 }
+
+#if defined(MP4_INDEX_AV2)
+bool
+mp4_index_av2_spacing(const mp4_index* index, size_t i, uint32_t number,
+                      uint32_t* horizontal, uint32_t* vertical) {
+  if (!index || !horizontal || !vertical || i >= index->num_tracks ||
+      !number || number > index->tracks[i].num_entries) return false;
+  const entry_info* e = &index->tracks[i].entries[number - 1];
+  if (!av2_entry_type(e->type) || !e->sar_num || !e->sar_den) return false;
+  *horizontal = e->sar_num;
+  *vertical = e->sar_den;
+  return true;
+}
+
+// The AV2 binding allows additional boxes on either side of av2C/au2C.
+// Retain the individual description, even after the cursor selects a
+// different one. A local box reader makes inspection cursor-independent.
+bool
+mp4_index_av2_boxes(const mp4_index* index, size_t i, uint32_t number,
+                    bool (*visit)(void*, uint32_t, const uint8_t*, size_t), void* context) {
+  if (!index || !visit || i >= index->num_tracks || !number ||
+      number > index->tracks[i].num_entries) return false;
+  const entry_info* e = &index->tracks[i].entries[number - 1];
+  if (!av2_entry_type(e->type) || !length(e->config)) return false;
+  span children = e->av2_children;
+  if (!length(children) || children.end > index->metadata_size) return false;
+  wuffs_mp4__decoder reader;
+  if (wuffs_mp4__decoder__initialize(&reader, sizeof reader, WUFFS_VERSION, 0).repr) return false;
+  while (length(children)) {
+    wuffs_base__io_buffer io = wuffs_base__ptr_u8__reader(
+        index->data + children.start, length(children), true);
+    io.meta.pos = children.start;
+    if (wuffs_mp4__decoder__read_header(&reader, &io, children.end, false).repr) return false;
+    uint64_t start = wuffs_mp4__decoder__payload_offset(&reader);
+    uint64_t end = wuffs_mp4__decoder__box_end(&reader);
+    if (start <= children.start || end < start || end > children.end ||
+        !visit(context, wuffs_mp4__decoder__box_type(&reader),
+               index->data + (size_t)start, (size_t)(end - start))) return false;
+    children.start = (size_t)end;
+  }
+  return true;
+}
+#endif
 
 // ---- Several edits
 //

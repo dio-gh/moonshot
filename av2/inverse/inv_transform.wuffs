@@ -1,0 +1,1227 @@
+// AV2 1.0 §7.15 "Inverse transform process": secondary transform (§7.15.3),
+// 2D inverse transform (§7.15.4, §7.15.4.1) and the 1D transforms (§7.15.2).
+// See inv_recon.wuffs for the number representation and the overflow bounds.
+
+// ---------------------------------------------------------------------------
+// Small pure helpers.
+// ---------------------------------------------------------------------------
+
+// wide_angle_mapping( mode, w, h, pAngle ) of §5.20.7.29, returning only the
+// mode. lgw and lgh are log2 of Tx_Width and Tx_Height; pa is pAngle + 10.
+pri func inv_recon.wide_angle_mode(mode: base.u32[..= 12], lgw: base.u32[..= 6], lgh: base.u32[..= 6], pa: base.u32) base.u32[..= 12] {
+	var d : base.u32[..= 6]
+
+	// pAngle < T is pa < T + 10; pAngle > 270 - T is pa > 280 - T.
+	if args.lgh > args.lgw {
+		d = args.lgh - args.lgw
+		if ((d == 1) and (args.pa < (WAIP_WH_RATIO_2_THRES + 10))) or
+			((d == 2) and (args.pa < (WAIP_WH_RATIO_4_THRES + 10))) or
+			((d == 3) and (args.pa < (WAIP_WH_RATIO_8_THRES + 10))) or
+			((d == 4) and (args.pa < (WAIP_WH_RATIO_16_THRES + 10))) {
+			return INV_D203_PRED
+		}
+	} else if args.lgw > args.lgh {
+		d = args.lgw - args.lgh
+		if ((d == 1) and (args.pa > (280 - WAIP_WH_RATIO_2_THRES))) or
+			((d == 2) and (args.pa > (280 - WAIP_WH_RATIO_4_THRES))) or
+			((d == 3) and (args.pa > (280 - WAIP_WH_RATIO_8_THRES))) or
+			((d == 4) and (args.pa > (280 - WAIP_WH_RATIO_16_THRES))) {
+			return INV_D45_PRED
+		}
+	}
+	return args.mode
+}
+
+// get_transform_1d_type( dir, sz ) of §7.15.4.1 given
+// t = Transform_1d_Type[ PlaneTxType ][ dir ] and lg = log2( sz ).
+pri func inv_recon.tx1d_type(t: base.u32[..= 3], lg: base.u32[..= 5], use_ddt: base.bool) base.u32[..= 5] {
+	if args.use_ddt and (args.lg <> 2) {
+		if args.t == INV_T1D_ADST {
+			return INV_T1D_DDTX
+		} else if args.t == INV_T1D_FDST {
+			return INV_T1D_FDDT
+		}
+	}
+	return args.t
+}
+
+// get_identity_scale( log2Sz ) of §7.15.4.1.
+pri func inv_recon.identity_scale(lg: base.u32[..= 6]) base.u32 {
+	if args.lg == 2 {
+		return 128
+	} else if args.lg == 3 {
+		return 181
+	} else if args.lg == 4 {
+		return 256
+	}
+	return 362
+}
+
+// R1, R2: kern[ koff ] = Kernel[ 0 ][ 0 ] of the Dct_Kernel that
+// tx1d_matrix! uses for a (1 << lg)-point DCT: Dct_Kernel4 for lg <= 2
+// (mat4!), Dct_Kernel8 for lg == 3, Dct_Kernel16 for lg == 4 and
+// Dct_Kernel32 otherwise (dct_even_odd!; lg 6 maps like lg 5, matching the
+// Min( 5, log2 ) sizes of adjTxSz).
+pri func inv_recon.dct_k0(lg: base.u32[..= 6]) base.u32 {
+	if args.lg <= 2 {
+		return this.kern[INV_KOFF_DCT4]
+	} else if args.lg == 3 {
+		return this.kern[INV_KOFF_DCT8]
+	} else if args.lg == 4 {
+		return this.kern[INV_KOFF_DCT16]
+	}
+	return this.kern[INV_KOFF_DCT32]
+}
+
+// R2: the constant Residual of a DCT_DCT, non-lossless block whose Dequant
+// is 0 except possibly Dequant[ 0 ][ 0 ], with no secondary transform and no
+// DPCM, given dct_flat (proof in reconstruct_u16!). This is matrix_2d!'s
+// own arithmetic: the rect scaling of Dequant[ 0 ][ 0 ], the row-0 output
+// r (every row output is r) and then the column-0 output for input r.
+pri func inv_recon.dc_residual(tx_sz: base.u32[..= 24]) base.u32 {
+	var lgw : base.u32[..= 6]
+	var lgh : base.u32[..= 6]
+	var row_shift : base.u32[..= 13]
+	var col_shift : base.u32[..= 13]
+	var lg_row : base.u32[..= 19]
+	var lg_col : base.u32[..= 12]
+	var v : base.u32
+
+	lgw = INV_TX_WIDTH_LOG2[args.tx_sz]
+	lgh = INV_TX_HEIGHT_LOG2[args.tx_sz]
+	row_shift = INV_TRANSFORM_SHIFT[args.tx_sz * 2]
+	col_shift = INV_TRANSFORM_SHIFT[(args.tx_sz * 2) + 1]
+	lg_row = this.bit_depth + 7
+	lg_col = this.bit_depth
+	v = this.dqbuf[0]
+	if (((lgw + lgh) & 1) <> 0) and (v <> 0) {
+		// Round2( Dequant[ 0 ][ 0 ] * 2896, 12 ), as in matrix_2d!.
+		v = this.round2(v: v ~mod* 2896, s: 12)
+	}
+	v = this.clip_signed(v: this.round2(v: this.dct_k0(lg: lgw) ~mod* v, s: row_shift), lg: lg_row)
+	return this.clip_signed(v: this.round2(v: this.dct_k0(lg: lgh) ~mod* v, s: col_shift), lg: lg_col)
+}
+
+// ---------------------------------------------------------------------------
+// §7.15.3 Secondary transform process.
+// ---------------------------------------------------------------------------
+
+// Modifies Dequant (this.dqbuf). sec_tx_type is 1 ..= 3 (0 is a no-op); stx_set is
+// most_probable_stx_set; tx_type is PlaneTxType. Uses YMode, AngleDeltaY,
+// MrlIndex and is_inter from set_block!.
+pri func inv_recon.secondary!(tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], sec_tx_type: base.u32[..= 3], stx_set: base.u32) base.bool {
+	var lgw : base.u32[..= 6]
+	var lgh : base.u32[..= 6]
+	var bwl : base.u32[..= 5]
+	var bhl : base.u32[..= 5]
+	var w : base.u32[..= 32]
+	var h : base.u32[..= 32]
+	var large : base.bool
+	var n : base.u32[..= 32]
+	var mode : base.u32[..= 12]
+	var pa : base.u32[..= 255]
+	var kbase : base.u32[..= 6]
+	var kernel : base.u32[..= 13]
+	var stx1 : base.u32[..= 2]
+	var transpose : base.bool
+	var x : base.u32
+	var yp : base.u32
+	var y : base.u32
+	var s : base.u32
+	var c : base.u32[..= 32]
+	var k : base.u32[..= 1023]
+	var t : roslice base.u8
+	var off : base.u64
+	var cnt : base.u64
+	var i : base.u32[..= 48]
+	var j : base.u32[..= 32]
+	var kb : base.u32[..= 1488]
+	var xv : base.u32
+	var v : base.u32
+	var pos : base.u32[..= 63]
+	var px : base.u32[..= 7]
+	var py : base.u32[..= 7]
+	var lg : base.u32[..= 19]
+
+	if args.sec_tx_type == 0 {
+		return true
+	}
+	// dqbuf is modified below (see inv_recon.dq_mirror).
+	this.dq_mirror = 0
+	// BD3: and so is the zero region of inv_recon.dq_nz_tag.
+	this.dq_nz_tag = 0
+	stx1 =args.sec_tx_type.min(no_more_than: 3) ~sat- 1
+	lg = this.bit_depth + 7
+
+	// Block dimensions and n.
+	lgw = INV_TX_WIDTH_LOG2[args.tx_sz]
+	lgh = INV_TX_HEIGHT_LOG2[args.tx_sz]
+	bwl = lgw.min(no_more_than: 5)
+	bhl = lgh.min(no_more_than: 5)
+	w = (1 as base.u32) << bwl
+	h = (1 as base.u32) << bhl
+	large = (w >= 8) and (h >= 8)
+	if not large {
+		n = IST_4X4_HEIGHT
+	} else if (args.tx_sz == INV_TX_8X8) or (args.tx_type == ADST_ADST) {
+		n = IST_8X8_HEIGHT_RED
+	} else {
+		n = IST_8X8_HEIGHT
+	}
+
+	// kernel and transpose.
+	mode = this.y_mode
+	if (mode >= INV_V_PRED) and (mode <= INV_D67_PRED) {
+		pa = INV_MODE_TO_ANGLE[mode] + (this.angle_delta_y_plus3 * ANGLE_STEP) +
+			INV_MRL_INDEX_TO_DELTA_PLUS1[this.mrl_index]
+		// pa = pAngle + 3 * MAX_ANGLE_DELTA + 1 = pAngle + 10.
+		mode = this.wide_angle_mode(mode: mode, lgw: lgw, lgh: lgh, pa: pa)
+	}
+	// Inv_Most_Probable_Stx_Mapping* have INTRA_MODES - 1 rows; PAETH_PRED
+	// (the last mode) never uses a secondary transform (§5.20.8.2).
+	if this.is_inter {
+		kbase = 0
+	} else if (args.tx_type == ADST_ADST) and (lgw >= 3) and (lgh >= 3) {
+		kbase = INV_STX_MAPPING_ADST[(mode.min(no_more_than: 11) * 4) + (args.stx_set & 3)]
+	} else {
+		kbase = INV_STX_MAPPING[(mode.min(no_more_than: 11) * 7) + args.stx_set.min(no_more_than: 6)]
+	}
+	kernel = kbase
+	if args.tx_type == ADST_ADST {
+		kernel = kbase + 7
+	}
+	transpose = (mode == INV_H_PRED) or (mode == INV_D157_PRED) or
+		(mode == INV_D67_PRED) or (mode == INV_SMOOTH_H_PRED)
+
+	// coefs[ i ] from the first n positions of get_scan( txSz, TX_CLASS_2D )
+	// (§5.20.7.30, up-right diagonal). yp is y + 1 so that y = -1 is
+	// representable.
+	x = 0
+	yp = 1
+	while c < 32 {
+		if c >= n {
+			break
+		}
+		y = yp ~sat- 1
+		k = ((y & 31) * 32) + (x & 31)
+		this.coefs[c] = this.dqbuf[k]
+		this.dqbuf[k] = 0
+		x ~sat+= 1
+		yp ~sat-= 1
+		if (yp == 0) or (x >= w) {
+			x ~sat+= 1
+			s = x.min(no_more_than: h ~sat- yp)
+			x ~sat-= s
+			yp ~sat+= s
+		}
+		c += 1
+	}
+
+	if large {
+		// Ist_8x8_Kernel[ kernel ][ sec_tx_type - 1 ] is 32 x 48.
+		t = INV_IST_8X8_KERNEL[..]
+		off = ((((kernel.min(no_more_than: 10) * 3) + stx1) as base.u64) * 1536)
+		cnt = 0
+		if off <= t.length() {
+			cnt = this.ist_k[..].copy_from_slice!(s: t[off ..])
+		}
+		if cnt < 1536 {
+			return false
+		}
+		// Stx_Scan_Map[ kernel ][ sec_tx_type - 1 ] is 48 entries.
+		t = INV_STX_SCAN_MAP[..]
+		off = ((((kernel.min(no_more_than: 10) * 3) + stx1) as base.u64) * 48)
+		cnt = 0
+		if off <= t.length() {
+			cnt = this.ist_map[..].copy_from_slice!(s: t[off ..])
+		}
+		if cnt < 48 {
+			return false
+		}
+
+		i = 0
+		while i < 48 {
+			this.acc[i] = 0
+			i += 1
+		}
+		j = 0
+		while j < 32 {
+			if j >= n {
+				break
+			}
+			xv = this.coefs[j]
+			kb = j * 48
+			j += 1
+			if xv <> 0 {
+				i = 0
+				while i < 48 {
+					this.acc[i] ~mod+= xv ~mod* (((this.ist_k[kb + i] as base.u32) ^ 0x80) ~mod- 0x80)
+					i += 1
+				}
+			}
+		}
+		// R6 (DZ, inv_recon.dq_dr / dq_dc): the loop below stores only at
+		// row px or py and column py or px, both <= 7; the scan loop above
+		// stored only zeros. So the dirty box grows to at least 8 x 8.
+		this.dq_dr = this.dq_dr.max(no_less_than: 8)
+		this.dq_dc = this.dq_dc.max(no_less_than: 8)
+		i = 0
+		while i < 48 {
+			v = this.clip_signed(v: this.round2signed(v: this.acc[i], s: 7), lg: lg)
+			pos = INV_STX_SCAN_ORDER_8X8[(this.ist_map[i] as base.u32) & 63]
+			px = pos & 7
+			py = pos >> 3
+			if transpose {
+				this.dqbuf[(px * 32) + py] = v
+			} else {
+				this.dqbuf[(py * 32) + px] = v
+			}
+			i += 1
+		}
+
+	} else {
+		// Ist_4x4_Kernel[ kernel ][ sec_tx_type - 1 ] is 8 x 16.
+		t = INV_IST_4X4_KERNEL[..]
+		off = ((((kernel * 3) + stx1) as base.u64) * 128)
+		cnt = 0
+		if off <= t.length() {
+			cnt = this.ist_k[..].copy_from_slice!(s: t[off ..])
+		}
+		if cnt < 128 {
+			return false
+		}
+
+		i = 0
+		while i < 16 {
+			this.acc[i] = 0
+			i += 1
+		}
+		j = 0
+		while j < 8 {
+			xv = this.coefs[j]
+			kb = j * 16
+			j += 1
+			if xv <> 0 {
+				i = 0
+				while i < 16 {
+					this.acc[i] ~mod+= xv ~mod* (((this.ist_k[kb + i] as base.u32) ^ 0x80) ~mod- 0x80)
+					i += 1
+				}
+			}
+		}
+		// R6 (DZ): px = pos & 3 and py = pos >> 2 with pos <= 15
+		// (INV_STX_SCAN_ORDER_4X4 is [..= 15]): every store below is at a row
+		// and a column <= 3. So the dirty box grows to at least 4 x 4.
+		this.dq_dr = this.dq_dr.max(no_less_than: 4)
+		this.dq_dc = this.dq_dc.max(no_less_than: 4)
+		i = 0
+		while i < 16 {
+			v = this.clip_signed(v: this.round2signed(v: this.acc[i], s: 7), lg: lg)
+			pos = INV_STX_SCAN_ORDER_4X4[i]
+			px = pos & 3
+			py = pos >> 2
+			if transpose {
+				this.dqbuf[(px * 32) + py] = v
+			} else {
+				this.dqbuf[(py * 32) + px] = v
+			}
+			i += 1
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// §7.15.4 2D inverse transform process.
+// ---------------------------------------------------------------------------
+
+// Reads this.dequant, writes the full Tx_Width x Tx_Height this.residual.
+pri func inv_recon.inverse_2d!(plane: base.u32[..= 2], tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15]) {
+	var lgw : base.u32[..= 6]
+	var lgh : base.u32[..= 6]
+	var alw : base.u32[..= 5]
+	var alh : base.u32[..= 5]
+	var w : base.u32[..= 32]
+	var h : base.u32[..= 32]
+	var shift : base.u32[..= 1]
+	var i : base.u32[..= 64]
+	var j : base.u32[..= 64]
+	var rq : base.u32[..= 992]
+	var rb : base.u32[..= 1984]
+	var rd : base.u32[..= 4032]
+	var use_dpcm : base.bool
+	var mode : base.u32[..= 13]
+	var r : base.u32
+
+	lgw = INV_TX_WIDTH_LOG2[args.tx_sz]
+	lgh = INV_TX_HEIGHT_LOG2[args.tx_sz]
+	// adjTxSz = Adjusted_Tx_Size[ txSz ] has log2 sizes Min( 5, log2 ).
+	alw = lgw.min(no_more_than: 5)
+	alh = lgh.min(no_more_than: 5)
+	w = (1 as base.u32) << alw
+	h = (1 as base.u32) << alh
+
+	if this.lossless and (args.tx_type == IDTX) {
+		// pels = w * h <= 1024, so shift = (pels > 256).
+		if (alw + alh) > 8 {
+			shift = 1
+		}
+		// Residual[ i ][ j ] = Dequant[ i ][ j ] >> ( 3 - shift ).
+		i = 0
+		while i < 32 {
+			if i >= h {
+				break
+			}
+			rq = i * 32
+			rd = i * 64
+			i += 1
+			j = 0
+			while j < 32 {
+				if j >= w {
+					break
+				}
+				this.residual[rd + j] = this.asr(v: this.dqbuf[rq + j], s: 3 - shift)
+				j += 1
+			}
+		}
+	} else {
+		this.matrix_2d!(tx_sz: args.tx_sz, tx_type: args.tx_type, lgw: lgw, lgh: lgh, alw: alw, alh: alh)
+	}
+
+	// DPCM cumulative sum.
+	if args.plane == 0 {
+		use_dpcm = this.use_dpcm_y
+		mode = this.y_mode
+	} else {
+		use_dpcm = this.use_dpcm_uv
+		mode = this.uv_mode
+	}
+	if use_dpcm {
+		if mode == INV_V_PRED {
+			// Residual[ i ][ j ] += Residual[ i - 1 ][ j ], i = 1 .. h - 1.
+			i = 0
+			while i < 31 {
+				if (i + 1) >= h {
+					break
+				}
+				rb = i * 64
+				i += 1
+				j = 0
+				while j < 32 {
+					if j >= w {
+						break
+					}
+					this.residual[rb + 64 + j] ~mod+= this.residual[rb + j]
+					j += 1
+				}
+			}
+		} else {
+			// Residual[ i ][ j ] += Residual[ i ][ j - 1 ], j = 1 .. w - 1.
+			i = 0
+			while i < 32 {
+				if i >= h {
+					break
+				}
+				rb = i * 64
+				i += 1
+				j = 0
+				while j < 31 {
+					if (j + 1) >= w {
+						break
+					}
+					this.residual[rb + j + 1] ~mod+= this.residual[rb + j]
+					j += 1
+				}
+			}
+		}
+	}
+
+	// Expansion by sample duplication when adjTxSz != txSz (64-point sides).
+	if lgw > 5 {
+		// w == 32, Tx_Width == 64. j runs from w - 1 down to 0.
+		i = 0
+		while i < 32 {
+			if i >= h {
+				break
+			}
+			rb = i * 64
+			i += 1
+			j = 32
+			while j > 0 {
+				j -= 1
+				r = this.residual[rb + j.min(no_more_than: 31)]
+				this.residual[rb + (j.min(no_more_than: 31) * 2)] = r
+				this.residual[rb + (j.min(no_more_than: 31) * 2) + 1] = r
+			}
+		}
+	}
+	if lgh > 5 {
+		// h == 32, Tx_Height == 64. i runs from h - 1 down to 0, over
+		// w2 = Tx_Width columns.
+		i = 32
+		while i > 0 {
+			i -= 1
+			this.dup_row!(src: i.min(no_more_than: 31), w2: (1 as base.u32) << lgw)
+		}
+	}
+}
+
+// Residual[ 2 * src ][ j ] = Residual[ 2 * src + 1 ][ j ] = Residual[ src ][ j ]
+// for j < w2.
+pri func inv_recon.dup_row!(src: base.u32[..= 31], w2: base.u32[..= 64]) {
+	var j : base.u32[..= 64]
+	var rs : base.u32[..= 1984]
+	var r0 : base.u32[..= 3968]
+	var r : base.u32
+
+	rs = args.src * 64
+	r0 = args.src * 128
+	while j < 64 {
+		if j >= args.w2 {
+			break
+		}
+		r = this.residual[rs + j]
+		this.residual[r0 + j] = r
+		this.residual[r0 + 64 + j] = r
+		j += 1
+	}
+}
+
+// inter[ r ][ j ] = 0 for j < w.
+pri func inv_recon.zero_inter_row!(r: base.u32[..= 31], w: base.u32[..= 32]) {
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+
+	rb = args.r * 32
+	while j < 32 {
+		if j >= args.w {
+			break
+		}
+		this.inter[rb + j] = 0
+		j += 1
+	}
+}
+
+// §7.15.4.1 2D matrix transform process. lgw and lgh are log2 of the txSz
+// dimensions, alw and alh those of adjTxSz.
+//
+// Work reduction (bit-exact; this.inter is private scratch, read only here):
+//   * rcnt is 1 + the index of the last row with a nonzero row-transform
+//     input. Rows at or past rcnt are all-zero rows whose spec intermediate
+//     values are 0 (every 1D transform maps zero input to zero output), so
+//     they are never written to this.inter nor gathered: the column input
+//     tin[ rcnt .. h ) is zeroed once (tx1d! never writes tin). All-zero
+//     rows below rcnt are zero-filled when the next nonzero row is found.
+//   * same records that every intermediate row i < rcnt is constant over
+//     j < w (zero rows trivially are). Then every column has the identical
+//     input vector (rows >= rcnt contribute 0 to every column), and tx1d!
+//     is a deterministic function of tin, its arguments, this.lossless and
+//     this.kern (acc and eo are re-initialized on every call), so only
+//     column 0 is transformed and its residual is replicated across the
+//     row. This covers the common DC-only DCT block.
+pri func inv_recon.matrix_2d!(tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15], lgw: base.u32[..= 6], lgh: base.u32[..= 6], alw: base.u32[..= 5], alh: base.u32[..= 5]) {
+	var w : base.u32[..= 32]
+	var h : base.u32[..= 32]
+	var row_shift : base.u32[..= 13]
+	var col_shift : base.u32[..= 13]
+	var use_ddt : base.bool
+	var row_type : base.u32[..= 5]
+	var col_type : base.u32[..= 5]
+	var rect : base.bool
+	var nz : base.bool
+	var same : base.bool
+	var rcnt : base.u32[..= 32]
+	var ncols : base.u32[..= 32]
+	var nin : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var ci : base.u32[..= 31]
+	var j : base.u32[..= 32]
+	var rb : base.u32[..= 992]
+	var rd : base.u32[..= 1984]
+	var cj : base.u32[..= 31]
+	var v : base.u32
+	var t0 : base.u32
+	var lg_row : base.u32[..= 19]
+	var lg_col : base.u32[..= 12]
+	var rmax : base.u32[..= 32]
+	var cmax : base.u32[..= 32]
+	var c1 : base.u32[..= 32]
+	var k0 : base.u32
+
+	w = (1 as base.u32) << args.alw
+	h = (1 as base.u32) << args.alh
+	row_shift = INV_TRANSFORM_SHIFT[args.tx_sz * 2]
+	col_shift = INV_TRANSFORM_SHIFT[(args.tx_sz * 2) + 1]
+	use_ddt = this.enable_inter_ddt and (not this.use_intrabc) and this.is_inter
+	row_type = this.tx1d_type(t: INV_TRANSFORM_1D_TYPE[args.tx_type * 2], lg: args.alw, use_ddt: use_ddt)
+	col_type = this.tx1d_type(t: INV_TRANSFORM_1D_TYPE[(args.tx_type * 2) + 1], lg: args.alh, use_ddt: use_ddt)
+	// Abs( log2W - log2H ) is odd exactly when log2W + log2H is odd.
+	rect = ((args.lgw + args.lgh) & 1) <> 0
+	lg_row = this.bit_depth + 7
+	lg_col = this.bit_depth
+
+	// BD3: when dq_nz_tag matches, Dequant[ i ][ j ] == 0 for i >= rmax or
+	// j >= cmax (i < h, j < w). Rows at or past rmax then have nin == 0 and
+	// change nothing (no inter write, rcnt and same unchanged), so the row
+	// loop stops at rmax. In a row, tin[ cmax .. w ) would be stored as 0;
+	// those zeros are stored once here instead (nothing else writes tin
+	// before the column pass), so every row transform sees the same tin
+	// and nin as before. Kill switch: drop the if below (rmax = h,
+	// cmax = w).
+	rmax = h
+	cmax = w
+	if this.dq_nz_tag == (1 + args.tx_sz) {
+		rmax = this.dq_nz_rows.min(no_more_than: h)
+		cmax = this.dq_nz_cols.min(no_more_than: w)
+	}
+	// R8: DZ (inv_recon.dq_dr / dq_dc) says Dequant[ i ][ j ] == 0 for
+	// i >= dq_dr or j >= dq_dc. After the lowering below, an entry at
+	// i >= rmax or j >= cmax is past the BD3 box (or the block) or past the
+	// dirty box, so it is 0 and the BD3 argument above holds unchanged.
+	// This bounds the work after get_dequant! (CCTX, which clears the tag)
+	// and after secondary!. Kill switch: dz_ok in inv_recon.set_frame!.
+	if this.dz_ok {
+		rmax = rmax.min(no_more_than: this.dq_dr)
+		cmax = cmax.min(no_more_than: this.dq_dc)
+	}
+	j = cmax
+	while j < 32 {
+		if j >= w {
+			break
+		}
+		this.tin[j] = 0
+		j += 1
+	}
+
+	// Row transforms, i = 0 .. Min( h, 32 ) - 1 (h <= 32 here).
+	same = true
+	while i < 32 {
+		if i >= rmax {
+			break
+		}
+		rb = i * 32
+		ci = i
+		i += 1
+		// nin is 1 + the index of the last nonzero tin entry (0: none).
+		nin = 0
+		j = 0
+		while j < 32 {
+			if j >= cmax {
+				break
+			}
+			v = this.dqbuf[rb + j]
+			if rect and (v <> 0) {
+				// Round2( Dequant[ i ][ j ] * 2896, 12 ).
+				v = this.round2(v: v ~mod* 2896, s: 12)
+			}
+			this.tin[j] = v
+			j += 1
+			if v <> 0 {
+				nin = j
+			}
+		}
+		if nin > 0 {
+			// Rows rcnt .. ci - 1 are all-zero rows: their intermediate
+			// values are 0 (every 1D transform maps zero input to zero).
+			while rcnt < 32 {
+				if rcnt >= ci {
+					break
+				}
+				this.zero_inter_row!(r: rcnt, w: w)
+				rcnt += 1
+			}
+			rcnt = i
+			this.tx1d_n!(lg: args.alw, typ: row_type, shift: row_shift, clip_lg: lg_row, wht_shift: 3, id_lg: args.lgw, nin: nin)
+			t0 = this.tout[0]
+			j = 0
+			while j < 32 {
+				if j >= w {
+					break
+				}
+				v = this.tout[j]
+				this.inter[rb + j] = v
+				if v <> t0 {
+					same = false
+				}
+				j += 1
+			}
+		}
+	}
+
+	// The column inputs from rows at or past rcnt are 0 for every column.
+	i = rcnt
+	while i < 32 {
+		if i >= h {
+			break
+		}
+		this.tin[i] = 0
+		i += 1
+	}
+
+	// Column transforms, j = 0 .. w - 1 (only j = 0 when same).
+	ncols = w
+	if same {
+		ncols = 1
+	}
+	// R10: rcnt == 1 means only row 0 had a nonzero row input, so this call
+	// wrote inter[ 0 ][ j ] for every j < w. With DCT columns the loop below
+	// would, for each column cj < w (not same, so ncols == w), gather
+	// tin[ 0 ] = v = inter[ 0 ][ cj ] (tin[ 1 .. h ) is 0, stored above) with
+	// nin = 1 if v <> 0. For v <> 0, tx1d_n! (not lossless; col_type is DCT,
+	// not IDT) calls tx1d_matrix!, which takes its R1 branch (dct_flat, DCT,
+	// nin == 1, lg == alh >= 2) and stores tout[ i ] = a for i < 1 << alh == h,
+	// a = clip_signed( round2( dct_k0( alh ) ~mod* v, col_shift ), lg_col )
+	// (~mod* commutes), so Residual[ i ][ cj ] = a for i < h. For v == 0 it
+	// stores 0, which is the same expression (round2( 0, s ) == 0 and
+	// clip_signed( 0, lg ) == 0, see R2). Here a is computed once per column
+	// into row 0 and rows 1 .. h - 1 copy row 0 (the copy never writes row 0:
+	// rd >= 64 > j). So Residual gets the same value at every i < h, j < w and
+	// no other entry changes; ncols = 0 then makes the loop below a no-op and
+	// same is false, so the replication after it is skipped as before. Only
+	// the scratch tin[ 0 ] and tout keep other values: their only readers (the
+	// 1D transforms, called only from matrix_2d!, and matrix_2d! itself) write
+	// every entry they read earlier in the same call. Kill switch: c1 = 0.
+	c1 = rcnt
+	if (c1 == 1) and (not same) and this.dct_flat and (col_type == INV_T1D_DCT) and (not this.lossless) and (args.alh >= 2) {
+		k0 = this.dct_k0(lg: args.alh)
+		j = 0
+		while j < 32 {
+			if j >= w {
+				break
+			}
+			this.residual[j] = this.clip_signed(v: this.round2(v: this.inter[j] ~mod* k0, s: col_shift), lg: lg_col)
+			j += 1
+		}
+		i = 1
+		while i < 32 {
+			if i >= h {
+				break
+			}
+			rd = i * 64
+			i += 1
+			j = 0
+			while j < 32 {
+				if j >= w {
+					break
+				}
+				v = this.residual[j]
+				this.residual[rd + j] = v
+				j += 1
+			}
+		}
+		ncols = 0
+	}
+	j = 0
+	while j < 32 {
+		if j >= ncols {
+			break
+		}
+		cj = j
+		j += 1
+		// tin[ nin .. h ) is zero: gathered zeros below rcnt, then the
+		// zeros stored above.
+		nin = 0
+		i = 0
+		while i < 32 {
+			if i >= rcnt {
+				break
+			}
+			v = this.inter[(i * 32) + cj]
+			this.tin[i] = v
+			i += 1
+			if v <> 0 {
+				nin = i
+			}
+		}
+		nz = nin > 0
+		if nz {
+			this.tx1d_n!(lg: args.alh, typ: col_type, shift: col_shift, clip_lg: lg_col, wht_shift: 0, id_lg: args.lgh, nin: nin)
+		}
+		i = 0
+		while i < 32 {
+			if i >= h {
+				break
+			}
+			if nz {
+				this.residual[(i * 64) + cj] = this.tout[i]
+			} else {
+				this.residual[(i * 64) + cj] = 0
+			}
+			i += 1
+		}
+	}
+	if same {
+		// Every column equals column 0.
+		i = 0
+		while i < 32 {
+			if i >= h {
+				break
+			}
+			rd = i * 64
+			i += 1
+			v = this.residual[rd]
+			j = 1
+			while j < 32 {
+				if j >= w {
+					break
+				}
+				this.residual[rd + j] = v
+				j += 1
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// §7.15.2 1D transforms: this.tin[ 0 .. n ) to this.tout[ 0 .. n ),
+// n = 1 << lg.
+// ---------------------------------------------------------------------------
+
+// Dispatches to the Inverse WHT (Lossless), inverse identity (IDT) or 1d
+// inverse transform process. clip_lg is BitDepth + ( colTx ? 0 : 7 ).
+// wht_shift is 3 for rows and 0 for columns. id_lg is the txSz log2 size
+// passed to get_identity_scale.
+pri func inv_recon.tx1d!(lg: base.u32[..= 5], typ: base.u32[..= 5], shift: base.u32[..= 13], clip_lg: base.u32[..= 19], wht_shift: base.u32[..= 3], id_lg: base.u32[..= 6]) {
+	this.tx1d_n!(lg: args.lg, typ: args.typ, shift: args.shift, clip_lg: args.clip_lg, wht_shift: args.wht_shift, id_lg: args.id_lg, nin: 32)
+}
+
+// As tx1d!, given that tin[ j ] == 0 for nin <= j < n. The matrix sums then
+// stop at j = nin (the skipped terms are Kernel[ j ][ i ] * 0 = 0, and the
+// sums already skip zero inputs). WHT and IDT read all inputs as before.
+pri func inv_recon.tx1d_n!(lg: base.u32[..= 5], typ: base.u32[..= 5], shift: base.u32[..= 13], clip_lg: base.u32[..= 19], wht_shift: base.u32[..= 3], id_lg: base.u32[..= 6], nin: base.u32[..= 32]) {
+	var n : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var scale : base.u32
+
+	n = (1 as base.u32) << args.lg
+
+	if this.lossless {
+		// §7.15.2.2. Lossless non-IDTX blocks are 4x4 (§5.20.7.29); for any
+		// other (non-conforming) size the remaining outputs are zero.
+		this.wht!(shift: args.wht_shift)
+		i = 4
+		while i < 32 {
+			this.tout[i] = 0
+			i += 1
+		}
+	} else if args.typ == INV_T1D_IDT {
+		// §7.15.2.3.
+		scale = this.identity_scale(lg: args.id_lg)
+		while i < 32 {
+			if i >= n {
+				break
+			}
+			this.tout[i] = this.clip_signed(v: this.round2(v: this.tin[i] ~mod* scale, s: args.shift), lg: args.clip_lg)
+			i += 1
+		}
+	} else {
+		this.tx1d_matrix!(lg: args.lg, typ: args.typ, shift: args.shift, clip_lg: args.clip_lg, nin: args.nin)
+	}
+}
+
+// §7.15.2.1 1d inverse transform process for a non-identity typ, given
+// tin[ j ] == 0 for nin <= j < n.
+pri func inv_recon.tx1d_matrix!(lg: base.u32[..= 5], typ: base.u32[..= 5], shift: base.u32[..= 13], clip_lg: base.u32[..= 19], nin: base.u32[..= 32]) {
+	var n : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var koff : base.u32[..= 2096]
+	var flip : base.bool
+	var a : base.u32
+	var sn : base.u32[..= 32]
+
+	n = (1 as base.u32) << args.lg
+
+	// R1: a DCT whose only (possibly) nonzero input is tin[ 0 ]: nin == 1,
+	// so tin[ j ] == 0 for 1 <= j < n by the caller's contract (lg >= 2, so
+	// n >= 4 and that covers every entry mat4! reads). The general path
+	// below then sums only the j == 0 term: mat4! (lg 2) sets
+	// acc[ i ] = kern[ koff + i ] * tin[ 0 ] for i < 4; dct_even_odd! (lg 3,
+	// 4, 5) adds it only into the even bank, so with O[ i ] == 0 both
+	// acc[ i ] and acc[ n - 1 - i ] are kern[ koff + i ] * tin[ 0 ] for
+	// i < n / 2. koff is the Dct_Kernel that dct_k0 reads. R0 (dct_flat)
+	// says kern[ koff + m ] == kern[ koff ] for every m < N, so every
+	// acc[ i ] (i < n) is dct_k0 * tin[ 0 ], flip is false for DCT, and every
+	// tout[ i ] (i < n) equals a below; tout is the only output. acc and eo
+	// are left stale: their readers (mat*!, dct_even_odd!, the loop below,
+	// secondary!) all write every entry they read earlier in the same call.
+	// Kill switch: dct_flat in load_tables!.
+	if this.dct_flat and (args.typ == INV_T1D_DCT) and (args.nin == 1) and (args.lg >= 2) {
+		a = this.clip_signed(v: this.round2(v: this.dct_k0(lg: args.lg) ~mod* this.tin[0], s: args.shift), lg: args.clip_lg)
+		while i < 32 {
+			if i >= n {
+				break
+			}
+			this.tout[i] = a
+			i += 1
+		}
+	} else {
+		// s = sum over j of Kernel[ j ][ i ] * src[ j ].
+		if args.lg <= 2 {
+			n = 4
+			if args.typ == INV_T1D_DCT {
+				koff = INV_KOFF_DCT4
+			} else if args.typ == INV_T1D_ADST {
+				koff = INV_KOFF_ADST4
+			} else {
+				koff = INV_KOFF_FDST4
+			}
+			this.mat4!(koff: koff)
+		} else if args.typ == INV_T1D_DCT {
+			// Dct_Kernel8/16/32 (sz == 32 always uses Dct_Kernel32).
+			this.dct_even_odd!(lg: args.lg, nin: args.nin)
+		} else if args.lg == 3 {
+			if args.typ == INV_T1D_ADST {
+				koff = INV_KOFF_ADST8
+			} else if args.typ == INV_T1D_FDST {
+				koff = INV_KOFF_FDST8
+			} else {
+				koff = INV_KOFF_DDTX8
+				flip = (args.typ == INV_T1D_FDDT)
+			}
+			this.mat8!(koff: koff, nin: args.nin)
+		} else if args.lg == 4 {
+			if args.typ == INV_T1D_ADST {
+				koff = INV_KOFF_ADST16
+			} else if args.typ == INV_T1D_FDST {
+				koff = INV_KOFF_FDST16
+			} else {
+				koff = INV_KOFF_DDTX16
+				flip = (args.typ == INV_T1D_FDDT)
+			}
+			this.mat16!(koff: koff, nin: args.nin)
+		} else {
+			// sz == 32 always uses Dct_Kernel32.
+			this.mat32!(nin: args.nin)
+		}
+
+		// result[ i ] = Clip3( ..., Round2( s, shift ) ). FDDT reads
+		// Ddtx_Kernel[ j ][ n - 1 - i ], i.e. the DDTX sums in reverse order.
+		// R5: without flip the loop below sets tout[ i ] from acc[ i ] for
+		// i = 0, 1, .., n - 1 in order (n <= 32); the constant-count loops
+		// (4, 8, 16, 32, taken when sn == n is that constant) do the same
+		// statements in the same order. n is 4 (lg <= 2) or 1 << lg here,
+		// but any other n just takes the original loop. Kill switch:
+		// sn = 0.
+		sn = n
+		if flip {
+			sn = 0
+		}
+		i = 0
+		if sn == 4 {
+			while i < 4 {
+				this.tout[i] = this.clip_signed(v: this.round2(v: this.acc[i], s: args.shift), lg: args.clip_lg)
+				i += 1
+			}
+		} else if sn == 8 {
+			while i < 8 {
+				this.tout[i] = this.clip_signed(v: this.round2(v: this.acc[i], s: args.shift), lg: args.clip_lg)
+				i += 1
+			}
+		} else if sn == 16 {
+			while i < 16 {
+				this.tout[i] = this.clip_signed(v: this.round2(v: this.acc[i], s: args.shift), lg: args.clip_lg)
+				i += 1
+			}
+		} else if sn == 32 {
+			while i < 32 {
+				this.tout[i] = this.clip_signed(v: this.round2(v: this.acc[i], s: args.shift), lg: args.clip_lg)
+				i += 1
+			}
+		} else {
+			while i < 32 {
+				if i >= n {
+					break
+				}
+				if flip {
+					// i < n, so (n - 1) - i is in [0, n - 1].
+					a = this.acc[((n ~mod- 1) ~mod- i) & 31]
+				} else {
+					a = this.acc[i]
+				}
+				this.tout[i] = this.clip_signed(v: this.round2(v: a, s: args.shift), lg: args.clip_lg)
+				i += 1
+			}
+		}
+	}
+}
+
+// §7.15.2.2 Inverse Walsh-Hadamard transform process on tin[ 0 .. 4 ).
+pri func inv_recon.wht!(shift: base.u32[..= 3]) {
+	var a : base.u32
+	var b : base.u32
+	var c : base.u32
+	var d : base.u32
+	var e : base.u32
+
+	a = this.asr(v: this.tin[0], s: args.shift)
+	c = this.asr(v: this.tin[1], s: args.shift)
+	d = this.asr(v: this.tin[2], s: args.shift)
+	b = this.asr(v: this.tin[3], s: args.shift)
+	a ~mod+= c
+	d ~mod-= b
+	e = this.asr(v: a ~mod- d, s: 1)
+	b = e ~mod- b
+	c = e ~mod- c
+	a ~mod-= b
+	d ~mod+= c
+	this.tout[0] = a
+	this.tout[1] = b
+	this.tout[2] = c
+	this.tout[3] = d
+}
+
+// The same sums as mat8!/mat16!/mat32! for Dct_Kernel8/16/32, using the
+// kernel symmetry Kernel[ j ][ N - 1 - i ] = (-1)^j * Kernel[ j ][ i ]
+// (asserted for the spec tables during table generation, check
+// 'dct_sym'): with E[ i ] the even-j and O[ i ] the odd-j partial sums for
+// i < N / 2, s[ i ] = E[ i ] + O[ i ] and s[ N - 1 - i ] = E[ i ] - O[ i ].
+// Integer addition is associative, so this is bit-exact and halves the
+// multiplications. lg is 3, 4 or 5 (anything else is treated as 5).
+// tin[ j ] == 0 for nin <= j < N, so the sums stop at j = nin. Only the
+// half used entries of each eo partial-sum bank are cleared.
+pri func inv_recon.dct_even_odd!(lg: base.u32[..= 5], nin: base.u32[..= 32]) {
+	var n : base.u32[..= 32]
+	var half : base.u32[..= 16]
+	var koff : base.u32[..= 336]
+	var i : base.u32
+	var j : base.u32[..= 32]
+	var kb : base.u32[..= 1328]
+	var ob : base.u32[..= 16]
+	var xv : base.u32
+	var e : base.u32
+	var o : base.u32
+	var sp : base.u32[..= 16]
+
+	if args.lg == 3 {
+		koff = INV_KOFF_DCT8
+		n = 8
+	} else if args.lg == 4 {
+		koff = INV_KOFF_DCT16
+		n = 16
+	} else {
+		koff = INV_KOFF_DCT32
+		n = 32
+	}
+	half = n >> 1
+	// R4: each of the three loops below over i < half (clear, multiply-add,
+	// butterfly) also exists with the constant trip count 4, 8 or 16 when
+	// sp == half is that constant. "while i < 16 { if i >= half { break }
+	// B; i += 1 }" runs B for i = 0, 1, .., half - 1 in order (half <= 16),
+	// and so does "while i < half_constant { B; i += 1 }" with the same B:
+	// the same statements in the same order, so every write and value is
+	// unchanged. The last else keeps the original loop. Kill switch:
+	// sp = 0 (every loop then takes the original form).
+	sp = half
+	if sp == 4 {
+		while i < 4 {
+			this.eo[i] = 0
+			this.eo[16 + i] = 0
+			i += 1
+		}
+	} else if sp == 8 {
+		while i < 8 {
+			this.eo[i] = 0
+			this.eo[16 + i] = 0
+			i += 1
+		}
+	} else if sp == 16 {
+		while i < 16 {
+			this.eo[i] = 0
+			this.eo[16 + i] = 0
+			i += 1
+		}
+	} else {
+		while i < 16 {
+			if i >= half {
+				break
+			}
+			this.eo[i] = 0
+			this.eo[16 + i] = 0
+			i += 1
+		}
+	}
+	while j < 32 {
+		if (j >= n) or (j >= args.nin) {
+			break
+		}
+		xv = this.tin[j]
+		// Row j of an n-point kernel starts at koff + j * n <= 336 + 31 * 32.
+		kb = koff + (j * n)
+		ob = (j & 1) * 16
+		j += 1
+		if xv <> 0 {
+			i = 0
+			if sp == 4 {
+				while i < 4 {
+					this.eo[ob + i] ~mod+= this.kern[kb + i] ~mod* xv
+					i += 1
+				}
+			} else if sp == 8 {
+				while i < 8 {
+					this.eo[ob + i] ~mod+= this.kern[kb + i] ~mod* xv
+					i += 1
+				}
+			} else if sp == 16 {
+				while i < 16 {
+					this.eo[ob + i] ~mod+= this.kern[kb + i] ~mod* xv
+					i += 1
+				}
+			} else {
+				while i < 16 {
+					if i >= half {
+						break
+					}
+					this.eo[ob + i] ~mod+= this.kern[kb + i] ~mod* xv
+					i += 1
+				}
+			}
+		}
+	}
+	i = 0
+	if sp == 4 {
+		while i < 4 {
+			e = this.eo[i]
+			o = this.eo[16 + i]
+			this.acc[i] = e ~mod+ o
+			this.acc[((n ~mod- 1) ~mod- i) & 31] = e ~mod- o
+			i += 1
+		}
+	} else if sp == 8 {
+		while i < 8 {
+			e = this.eo[i]
+			o = this.eo[16 + i]
+			this.acc[i] = e ~mod+ o
+			this.acc[((n ~mod- 1) ~mod- i) & 31] = e ~mod- o
+			i += 1
+		}
+	} else if sp == 16 {
+		while i < 16 {
+			e = this.eo[i]
+			o = this.eo[16 + i]
+			this.acc[i] = e ~mod+ o
+			this.acc[((n ~mod- 1) ~mod- i) & 31] = e ~mod- o
+			i += 1
+		}
+	} else {
+		while i < 16 {
+			if i >= half {
+				break
+			}
+			e = this.eo[i]
+			o = this.eo[16 + i]
+			this.acc[i] = e ~mod+ o
+			this.acc[((n ~mod- 1) ~mod- i) & 31] = e ~mod- o
+			i += 1
+		}
+	}
+}
+
+// acc[ i ] = sum over j of kern[ koff + j * N + i ] * tin[ j ], for the
+// N-point kernel at koff. Zero inputs are skipped (exact: they add zero);
+// for mat8!/mat16!/mat32! this includes every j >= nin (tin[ j ] == 0
+// there by the caller's contract).
+
+pri func inv_recon.mat4!(koff: base.u32[..= 2336]) {
+	var i : base.u32
+	var j : base.u32
+	var kb : base.u32[..= 2348]
+	var xv : base.u32
+
+	while i < 4 {
+		this.acc[i] = 0
+		i += 1
+	}
+	while j < 4 {
+		xv = this.tin[j]
+		kb = args.koff + (j * 4)
+		j += 1
+		if xv <> 0 {
+			i = 0
+			while i < 4 {
+				this.acc[i] ~mod+= this.kern[kb + i] ~mod* xv
+				i += 1
+			}
+		}
+	}
+}
+
+pri func inv_recon.mat8!(koff: base.u32[..= 2288], nin: base.u32[..= 32]) {
+	var i : base.u32
+	var j : base.u32
+	var kb : base.u32[..= 2344]
+	var xv : base.u32
+
+	while i < 8 {
+		this.acc[i] = 0
+		i += 1
+	}
+	while j < 8 {
+		if j >= args.nin {
+			break
+		}
+		xv = this.tin[j]
+		kb = args.koff + (j * 8)
+		j += 1
+		if xv <> 0 {
+			i = 0
+			while i < 8 {
+				this.acc[i] ~mod+= this.kern[kb + i] ~mod* xv
+				i += 1
+			}
+		}
+	}
+}
+
+pri func inv_recon.mat16!(koff: base.u32[..= 2096], nin: base.u32[..= 32]) {
+	var i : base.u32
+	var j : base.u32
+	var kb : base.u32[..= 2336]
+	var xv : base.u32
+
+	while i < 16 {
+		this.acc[i] = 0
+		i += 1
+	}
+	while j < 16 {
+		if j >= args.nin {
+			break
+		}
+		xv = this.tin[j]
+		kb = args.koff + (j * 16)
+		j += 1
+		if xv <> 0 {
+			i = 0
+			while i < 16 {
+				this.acc[i] ~mod+= this.kern[kb + i] ~mod* xv
+				i += 1
+			}
+		}
+	}
+}
+
+pri func inv_recon.mat32!(nin: base.u32[..= 32]) {
+	var i : base.u32
+	var j : base.u32
+	var kb : base.u32[..= 1328]
+	var xv : base.u32
+
+	while i < 32 {
+		this.acc[i] = 0
+		i += 1
+	}
+	while j < 32 {
+		if j >= args.nin {
+			break
+		}
+		xv = this.tin[j]
+		kb = INV_KOFF_DCT32 + (j * 32)
+		j += 1
+		if xv <> 0 {
+			i = 0
+			while i < 32 {
+				this.acc[i] ~mod+= this.kern[kb + i] ~mod* xv
+				i += 1
+			}
+		}
+	}
+}

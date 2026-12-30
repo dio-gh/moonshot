@@ -1,0 +1,179 @@
+// AV2 output adapter. The caller passes the displayed crop's
+// geometry and packs crop and grain into consecutive little-endian u16
+// planes. Finish after all grain stripes, then borrow the first 'bytes'
+// bytes through the player's native-frame callback. The workspace must
+// be disjoint from all reference cells and from any queued output frame.
+pub struct player_layout?(
+    layout : base.u32,
+    depth : base.u32,
+    offsets : array[3] base.u64,
+    pitches : array[3] base.u64,
+    stage : base.u64,
+    bytes : base.u64,
+    capacity : base.u64,
+    ready : base.bool,
+)
+
+pub func player_layout.prepare!(width: base.u32, height: base.u32,
+        planes: base.u32, sub_x: base.u32, sub_y: base.u32, depth: base.u32) base.status {
+    var sx : base.u32
+    var sy : base.u32
+    var y : base.u64
+    var uv : base.u64
+    var cw : base.u64
+
+    this.ready = false
+    this.capacity = 0
+    this.bytes = 0
+    if (args.width == 0) or (args.height == 0) or
+            ((args.planes <> 1) and (args.planes <> 3)) or
+            (args.sub_x > 1) or (args.sub_y > args.sub_x) {
+        return "#bad AV2 bitstream"
+    }
+    if (args.depth <> 8) and (args.depth <> 10) {
+        return "#unsupported AV2 feature"
+    }
+    // Same limits as vp9_play_valid_dimensions. The store itself needs
+    // a separate resource check against its padded coded dimensions.
+    y = (args.width as base.u64) * (args.height as base.u64)
+    if (args.width > 8192) or (args.height > 8192) or (y > (8192 * 4320)) {
+        return "#AV2 limit exceeded"
+    }
+    sx = args.sub_x
+    sy = args.sub_y
+    if args.planes == 1 {
+        sx = 1
+        sy = 1
+    }
+    this.layout = 2 - ((sx & 1) + (sy & 1))
+    this.depth = args.depth
+    cw = ((args.width as base.u64) + (sx as base.u64)) >> (sx & 1)
+    uv = cw ~mod* (((args.height as base.u64) + (sy as base.u64)) >> (sy & 1))
+    this.offsets[0] = 0
+    this.offsets[1] = y ~mod* 2
+    this.offsets[2] = (y ~mod+ uv) ~mod* 2
+    this.pitches[0] = (args.width as base.u64) * 2
+    this.pitches[1] = cw ~mod* 2
+    this.pitches[2] = this.pitches[1]
+    this.bytes = y ~mod+ (uv ~mod* 2)
+    this.stage = this.bytes ~mod* 2
+    if args.planes == 1 {
+        this.stage = y ~mod* 2
+    }
+    if args.depth == 10 {
+        this.bytes = this.bytes ~mod* 2
+    }
+    this.capacity = this.stage.max(no_less_than: this.bytes)
+    this.ready = true
+    return ok
+}
+
+// Query byte geometry explicitly. Plane offsets refer to the little-endian
+// u16 image before finish, while output_len describes the final host image.
+pub func player_layout.workspace_len() base.u64 {
+    return this.capacity
+}
+
+pub func player_layout.output_len() base.u64 {
+    return this.bytes
+}
+
+pub func player_layout.host_layout() base.u32 {
+    return this.layout
+}
+
+pub func player_layout.stage_pitch(plane: base.u32) base.u64 {
+    if (args.plane > 2) or (not this.ready) {
+        return 0
+    }
+    if this.offsets[args.plane] >= this.stage {
+        return 0
+    }
+    return this.pitches[args.plane]
+}
+
+pub func player_layout.stage_offset(plane: base.u32) base.u64 {
+    if (args.plane > 2) or (not this.ready) {
+        return this.capacity
+    }
+    if this.offsets[args.plane] >= this.stage {
+        return this.capacity
+    }
+    return this.offsets[args.plane]
+}
+
+pub func player_layout.finish!(pixels: slice base.u8) base.status {
+    var read : base.u64
+    var written : base.u64
+    var n : base.u64
+    var v : base.u64
+    var fill : base.u64
+    var src : roslice base.u8
+    var dst : slice base.u8
+
+    if not this.ready {
+        return "#bad AV2 call sequence"
+    }
+    if args.pixels.length() < this.capacity {
+        return "#short AV2 output buffer"
+    }
+    this.ready = false
+    if this.depth == 8 {
+        // All cropped/grained samples have already been clipped to 8 bits.
+        // Reading a whole word before writing it keeps the in-place pass
+        // forward-only. No second workspace or full-frame temporary.
+        n = this.stage >> 1
+        while n >= 4 {
+            if (read > args.pixels.length()) or (written > args.pixels.length()) {
+                return "#short AV2 output buffer"
+            }
+            src = args.pixels[read ..]
+            dst = args.pixels[written ..]
+            if (src.length() < 8) or (dst.length() < 4) {
+                return "#short AV2 output buffer"
+            }
+            v = src.peek_u64le() & 0x00FF00FF00FF00FF
+            v = (v | (v >> 8)) & 0x0000FFFF0000FFFF
+            v |= v >> 16
+            dst.poke_u32le!(a: (v & 0xFFFFFFFF) as base.u32)
+            read ~mod+= 8
+            written ~mod+= 4
+            n ~mod-= 4
+        }
+        while n > 0 {
+            if (read >= args.pixels.length()) or (written >= args.pixels.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.pixels[written] = args.pixels[read]
+            read ~mod+= 2
+            written ~mod+= 1
+            n ~mod-= 1
+        }
+        fill = 0x8080808080808080
+    } else {
+        written = this.stage
+        fill = 0x0200020002000200
+    }
+    // Monochrome gets a pair of neutral chroma planes in host layout 0.
+    // The neutral code is 1 << (depth - 1), independent of colour range.
+    if (written > this.bytes) or (this.bytes > args.pixels.length()) {
+        return "#bad AV2 call sequence"
+    }
+    while written < this.bytes {
+        if (written > args.pixels.length()) or (this.bytes > args.pixels.length()) {
+            return "#short AV2 output buffer"
+        }
+        dst = args.pixels[written .. this.bytes]
+        if dst.length() >= 8 {
+            dst.poke_u64le!(a: fill)
+            written ~mod+= 8
+        } else if dst.length() > 0 {
+            dst[0] = (fill & 255) as base.u8
+            fill >>= 8
+            written ~mod+= 1
+        } else {
+            return "#bad AV2 call sequence"
+        }
+    }
+    return ok
+}

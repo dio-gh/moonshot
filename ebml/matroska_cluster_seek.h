@@ -53,6 +53,10 @@ struct matroska_cluster_walk* matroska_cluster_walk_begin(
     FILE* input, uint64_t scale, bool (*live)(void*), void* context, enum matroska_walk_mode mode,
     void (*observe)(void*, const struct matroska_cluster_map*), void* observer);
 void matroska_cluster_walk_step(struct matroska_cluster_walk* walk, uint64_t through);
+// Offer a raw refill from an independent same-file handle. No-op unless
+// the walk already reached this exact offset and needs a full refill.
+bool matroska_cluster_walk_offer(struct matroska_cluster_walk* walk, FILE* source,
+                                  uint64_t offset, const uint8_t* bytes, size_t size);
 // Advance the same walk past the watermark of another reader. Unlike
 // the lifetime callback, yielding at a header leaves the walk resumable.
 // Returns true only at EOF or permanent refusal. Finish still owns cleanup.

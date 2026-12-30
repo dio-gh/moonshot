@@ -1,0 +1,689 @@
+// Owner: HL. Quantizer matrix OBU (§5.13, §5.4.11, §6.12, §6.4.11),
+// reset_qm( ) (§5.18.2, used by FH), film grain OBU (§5.14, §5.18.10.2,
+// §6.13, §6.17.10.2) and buffer removal timing OBU (§5.12, §6.11).
+
+// §5.13 / §5.4.11 state, at decoder.obu.qm. Arrays are indexed by the
+// quantizer matrix level (0 ..= NUM_CUSTOM_QMS - 1 = 14).
+//
+// UserQm layout (for RX): UserQm[ level ][ t ][ plane ][ i ][ j ] is
+// user_qm[ level ][ t ][ plane ][ (i * 8) + j ], i.e. a row stride of 8 for
+// every t. t indexes Fundamental_Tx_Size = { TX_8X8, TX_8X4, TX_4X8 }
+// (§5.4.11): t = 0 is 8 wide x 8 high, t = 1 is 8 wide x 4 high, t = 2 is
+// 4 wide x 8 high; i is the row (< height) and j the column (< width).
+// plane is 0 (Y), 1 (U), 2 (V). Entries are 1 ..= 255 when
+// qm_data_present[ level ] is 1.
+pri struct qm_store(
+    // Syntax elements of the most recent quantizer_matrix_obu( ).
+    qm_bit_map : base.u32[..= 0x7FFF],
+    qm_chroma_info_present_flag : base.bool,
+    // C2 (night conform): quantizer_matrix_obu( )s accepted since the last
+    // frame header (c20 fh_info_start! resets it next to QmSeen), for the
+    // §6.12 "between coded frames" rules (spec l.20103-20104).
+    qm_obus_since_frame : base.u32,
+    // QmProtected, QmSeen, QmDataPresent, QmNumPlanes (0 ..= 3),
+    // QmMLayerId and QmTLayerId (255 represents -1).
+    qm_protected : array[15] base.u8,
+    qm_seen : array[15] base.u8,
+    qm_data_present : array[15] base.u8,
+    qm_num_planes : array[15] base.u8,
+    qm_mlayer_id : array[15] base.u8,
+    qm_tlayer_id : array[15] base.u8,
+    // qm_is_default_flag per level, for the most recent OBU that set it.
+    qm_is_default_flag : array[15] base.u8,
+    user_qm : array[15] array[3] array[3] array[64] base.u8,
+)
+
+// §5.14 film grain models, at decoder.obu.fg. Struct of arrays indexed by
+// the model slot i < MAX_FILM_GRAIN (save_grain_model( i ), §6.13).
+// Field names are the film_grain_model( ) syntax element names
+// (§5.18.10.2); point_*_value hold the accumulated values; ar_coeffs_*
+// hold the values after subtracting (1 << (bitsCoef - 1)).
+pri struct film_grain_store(
+    fgm_update_flags : base.u32[..= 255],
+    fgm_chroma_idc : base.u32[..= 3],
+    // FilmGrainPresent[ i ], FgmTLayerId[ i ], FgmMLayerId[ i ],
+    // FgmChromaIdc[ i ].
+    film_grain_present : array[8] base.u8,
+    fgm_tlayer_id : array[8] base.u8,
+    fgm_mlayer_id : array[8] base.u8,
+    fgm_chroma_idc_of : array[8] base.u8,
+    chroma_scaling_from_luma : array[8] base.u8,
+    num_y_points : array[8] base.u8,
+    point_y_value : array[8] array[16] base.u16,
+    point_y_scaling : array[8] array[16] base.u16,
+    num_cb_points : array[8] base.u8,
+    point_cb_value : array[8] array[16] base.u16,
+    point_cb_scaling : array[8] array[16] base.u16,
+    num_cr_points : array[8] base.u8,
+    point_cr_value : array[8] array[16] base.u16,
+    point_cr_scaling : array[8] array[16] base.u16,
+    grain_scaling_minus_8 : array[8] base.u8,
+    ar_coeff_lag : array[8] base.u8,
+    bits_per_ar_coeff_y_minus_5 : array[8] base.u8,
+    bits_per_ar_coeff_cb_minus_5 : array[8] base.u8,
+    bits_per_ar_coeff_cr_minus_5 : array[8] base.u8,
+    // numPosLuma <= 24, numPosChroma <= 25.
+    ar_coeffs_y : array[8] array[24] base.i32,
+    ar_coeffs_cb : array[8] array[25] base.i32,
+    ar_coeffs_cr : array[8] array[25] base.i32,
+    ar_coeff_shift_minus_6 : array[8] base.u8,
+    grain_scale_shift : array[8] base.u8,
+    cb_mult : array[8] base.u16,
+    cb_luma_mult : array[8] base.u16,
+    cb_offset : array[8] base.u16,
+    cr_mult : array[8] base.u16,
+    cr_luma_mult : array[8] base.u16,
+    cr_offset : array[8] base.u16,
+    overlap_flag : array[8] base.u8,
+    clip_to_restricted_range : array[8] base.u8,
+    fg_mc_identity : array[8] base.u8,
+    film_grain_block_size : array[8] base.u8,
+
+    // §5.12 buffer_removal_timing_obu( ) of the most recent OBU.
+    br_ops_dependent_flag : base.bool,
+    br_ops_id : base.u32[..= 15],
+    br_ops_cnt : array[16] base.u8,
+    br_decoder_model_present_op_flag : array[16] array[8] base.u8,
+    br_time_op : array[16] array[8] base.u32,
+    br_time : base.u32,
+)
+
+// §5.13 quantizer_matrix_obu( ).
+pri func decoder.parse_qm_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var num_planes : base.u32[..= 3]
+    var level : base.u32
+    var t : base.u32
+    var plane : base.u32
+    var seen : base.u32
+
+    // C2 (night conform): QmSeen before this OBU updates it, as a mask.
+    level = 0
+    while level < 15 {
+        if this.obu.qm.qm_seen[level] <> 0 {
+            seen |= (1 as base.u32) << level
+        }
+        level += 1
+    }
+    this.bits.seek!(position: 0)
+    v = this.bits.f!(src: args.payload, n: 15)
+    this.obu.qm.qm_bit_map = v & 0x7FFF
+    this.obu.qm.qm_chroma_info_present_flag = this.bits.flag!(src: args.payload)
+    num_planes = 1
+    if this.obu.qm.qm_chroma_info_present_flag {
+        num_planes = 3
+    }
+    if this.obu.qm.qm_bit_map == 0 {
+        level = 0
+        while level < 15 {
+            this.obu.qm.qm_protected[level] = 1
+            this.obu.qm.qm_num_planes[level] = num_planes as base.u8
+            this.obu.qm.qm_data_present[level] = 0
+            this.obu.qm.qm_mlayer_id[level] = 255
+            this.obu.qm.qm_tlayer_id[level] = 255
+            level += 1
+        }
+    } else {
+        level = 0
+        while level < 15 {
+            if (this.obu.qm.qm_bit_map & ((1 as base.u32) << level)) <> 0 {
+                this.obu.qm.qm_seen[level] = 1
+                this.obu.qm.qm_protected[level] = 1
+                this.obu.qm.qm_num_planes[level] = num_planes as base.u8
+                this.obu.qm.qm_mlayer_id[level] = this.obu.obu_mlayer_id as base.u8
+                this.obu.qm.qm_tlayer_id[level] = this.obu.obu_tlayer_id as base.u8
+                this.obu.qm.qm_data_present[level] = 1
+                v = this.bits.f!(src: args.payload, n: 1)
+                this.obu.qm.qm_is_default_flag[level] = (v & 1) as base.u8
+                if v <> 0 {
+                    this.obu.qm.qm_data_present[level] = 0
+                } else {
+                    t = 0
+                    while t < 3,
+                            inv level < 15, {
+                        plane = 0
+                        while plane < 3,
+                                inv level < 15,
+                                inv t < 3, {
+                            if plane >= num_planes {
+                                break
+                            }
+                            status = this.parse_user_defined_qm!(payload: args.payload, level: level, t: t, plane: plane)
+                            if not status.is_ok() {
+                                return status
+                            }
+                            plane += 1
+                        }
+                        t += 1
+                    }
+                }
+            }
+            level += 1
+        }
+    }
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    status = this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: false)
+    if not status.is_ok() {
+        return status
+    }
+    // C2 (night conform, MATRIX F8): §6.12 (spec l.20103) only the first
+    // QM OBU between coded frames may have qm_bit_map == 0, and (l.20104)
+    // no level may be specified twice between coded frames. QmSeen (set
+    // only at l.4999, cleared at each frame_header_info( ), l.5875-5877)
+    // holds the levels already specified. Checked only after the OBU
+    // passed every baseline check, so all earlier statuses are unchanged.
+    // Kill switch: replace the "status = ..." line below with "status = ok".
+    if ((this.obu.qm.qm_obus_since_frame > 0) and (this.obu.qm.qm_bit_map == 0)) or
+            ((this.obu.qm.qm_bit_map & seen) <> 0) {
+        status = "#bad AV2 bitstream"
+    }
+    this.obu.qm.qm_obus_since_frame ~sat+= 1
+    return status
+}
+
+// §5.4.11 user_defined_qm( level, t, plane ) with the §6.4.11 constraints.
+// The (row, col) of each 2D scan position is computed with the diagonal
+// walk of get_scan( txSz, TX_CLASS_2D ) (§5.20.7.30); for these sizes
+// Adjusted_Tx_Size is the identity, so get_tx_row_col returns (y, x).
+pri func decoder.parse_user_defined_qm!(payload: roslice base.u8, level: base.u32[..= 14], t: base.u32[..= 2], plane: base.u32[..= 2]) base.status {
+    var w : base.u32[..= 8]
+    var h : base.u32[..= 8]
+    var i : base.u32
+    var r : base.u32
+    var cc : base.u32
+    var flag : base.bool
+    var symmetric : base.bool
+    var x : base.u32
+    var y : base.u32
+    var nx : base.u32
+    var ny : base.u32
+    var s : base.u32[..= 9]
+    var c : base.u32
+    var quant : base.u32[..= 255]
+    var coef_repeat : base.bool
+    var delta : base.i64
+    var q2 : base.u32[..= 255]
+    var row : base.u32[..= 7]
+    var col : base.u32[..= 7]
+
+    // Fundamental_Tx_Size[ 3 ] = { TX_8X8, TX_8X4, TX_4X8 }; Tx_Width /
+    // Tx_Height (all_tables.h) of those sizes.
+    w = 8
+    h = 8
+    if args.t == 1 {
+        h = 4
+    } else if args.t == 2 {
+        w = 4
+    }
+    if args.plane > 0 {
+        flag = this.bits.flag!(src: args.payload)
+        if flag {
+            // qm_copy_from_previous_plane.
+            i = 0
+            while i < 64,
+                    inv args.plane > 0,
+            {
+                this.obu.qm.user_qm[args.level][args.t][args.plane][i] =
+                    this.obu.qm.user_qm[args.level][args.t][args.plane - 1][i]
+                i += 1
+            }
+            return ok
+        }
+    }
+    symmetric = false
+    if args.t == 0 {
+        symmetric = this.bits.flag!(src: args.payload)
+    } else if args.t == 2 {
+        flag = this.bits.flag!(src: args.payload)
+        if flag {
+            // qm_4x8_is_transpose_of_8x4: [ i ][ j ] = 8x4 [ j ][ i ],
+            // i < 8 (height), j < 4 (width).
+            r = 0
+            while r < 8 {
+                cc = 0
+                while cc < 4,
+                        inv r < 8, {
+                    this.obu.qm.user_qm[args.level][2][args.plane][(r * 8) + cc] =
+                        this.obu.qm.user_qm[args.level][1][args.plane][(cc * 8) + r]
+                    cc += 1
+                }
+                r += 1
+            }
+            return ok
+        }
+    }
+    quant = 32
+    coef_repeat = false
+    x = 0
+    y = 0
+    c = 0
+    while c < 64 {
+        if c >= (w * h) {
+            break
+        }
+        if (x > 7) or (y > 7) {
+            return "#bad AV2 bitstream"
+        }
+        row = y
+        col = x
+        if (args.t == 0) and symmetric and (col > row) {
+            quant = this.obu.qm.user_qm[args.level][0][args.plane][(col * 8) + row] as base.u32
+            this.obu.qm.user_qm[args.level][0][args.plane][(row * 8) + col] = quant as base.u8
+        } else if coef_repeat {
+            this.obu.qm.user_qm[args.level][args.t][args.plane][(row * 8) + col] = quant as base.u8
+        } else {
+            delta = this.bits.svlc!(src: args.payload)
+            // §6.4.11: -128 <= quant_delta <= 127.
+            if (delta < (0 - 128)) or (delta > 127) {
+                if this.bits.overrun {
+                    return "#truncated AV2 bitstream"
+                }
+                return "#bad AV2 bitstream"
+            }
+            q2 = (((quant as base.i64) + delta + 256) as base.u32) & 255
+            if q2 == 0 {
+                coef_repeat = true
+            } else {
+                quant = q2
+            }
+            this.obu.qm.user_qm[args.level][args.t][args.plane][(row * 8) + col] = quant as base.u8
+        }
+        // Next position of the 2D diagonal scan (§5.20.7.30): x += 1,
+        // y -= 1, and if ( y < 0 || x >= w ) { x += 1; s = Min( x,
+        // h - 1 - y ); x -= s; y += s }, written for unsigned x, y.
+        if (y == 0) or ((x + 1) >= w) {
+            nx = x + 2
+            // h - 1 - (y - 1).
+            s = h ~sat- y
+            if nx < s {
+                s = nx
+            }
+            ny = (y + s) ~sat- 1
+            nx = nx ~sat- s
+        } else {
+            nx = x + 1
+            ny = y ~sat- 1
+        }
+        x = nx
+        y = ny
+        c += 1
+    }
+    return ok
+}
+
+// reset_qm( ) of §5.18.2 (spec lines 7210-7225), called by FH at a key
+// frame with FirstPictureInTU (and at the other §7.3.8.9 reset points).
+// obu_type / obu_mlayer_id are those of the current OBU; NumPlanes is
+// that of the active sequence header.
+pri func decoder.reset_qm!() {
+    var level : base.u32
+    var needs_reset : base.bool
+    var ml : base.u32
+
+    level = 0
+    while level < 15 {
+        needs_reset = true
+        if (this.obu.obu_type == OBU_SWITCH) or (this.obu.obu_type == OBU_RAS_FRAME) {
+            ml = this.obu.qm.qm_mlayer_id[level] as base.u32
+            // L3: qm_num_planes == 0 only in the zero-initialized state (every
+            // write stores 1 or 3), i.e. a level never established, which is
+            // QmMLayerId == -1 (l.7213; reset at RAS start, l.23604, l.23710).
+            if (ml < 8) and (this.obu.qm.qm_num_planes[level] <> 0) {
+                needs_reset = this.seq.mlayer_presence_map[ml][this.obu.obu_mlayer_id] <> 0
+            }
+        }
+        if (this.obu.qm.qm_protected[level] == 0) and needs_reset {
+            this.obu.qm.qm_data_present[level] = 0
+            this.obu.qm.qm_num_planes[level] = this.seq.num_planes as base.u8
+            this.obu.qm.qm_mlayer_id[level] = 255
+            this.obu.qm.qm_tlayer_id[level] = 255
+        }
+        level += 1
+    }
+}
+
+// §5.14 film_grain_obu( ) with the §6.13 constraints.
+pri func decoder.parse_film_grain_obu!(payload: roslice base.u8) base.status {
+    var status : base.status
+    var v : base.u32
+    var i : base.u32
+    var monochrome : base.bool
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+
+    this.bits.seek!(position: 0)
+    v = this.bits.f!(src: args.payload, n: 8)
+    // §6.13: fgm_update_flags != 0.
+    if (v & 255) == 0 {
+        return "#bad AV2 bitstream"
+    }
+    this.obu.fg.fgm_update_flags = v & 255
+    v = this.bits.uvlc!(src: args.payload)
+    // §6.13: fgm_chroma_idc <= 3.
+    if v > 3 {
+        if this.bits.overrun {
+            return "#truncated AV2 bitstream"
+        }
+        return "#bad AV2 bitstream"
+    }
+    this.obu.fg.fgm_chroma_idc = v
+    if v == CHROMA_FORMAT_444 {
+        sub_x = 0
+        sub_y = 0
+    } else if v == CHROMA_FORMAT_422 {
+        sub_x = 1
+        sub_y = 0
+    } else {
+        sub_x = 1
+        sub_y = 1
+    }
+    monochrome = v == CHROMA_FORMAT_400
+    i = 0
+    while i < 8 {
+        if (this.obu.fg.fgm_update_flags & ((1 as base.u32) << i)) <> 0 {
+            status = this.parse_film_grain_model!(payload: args.payload, slot: i, monochrome: monochrome, sub_x: sub_x, sub_y: sub_y)
+            if not status.is_ok() {
+                return status
+            }
+            this.obu.fg.film_grain_present[i] = 1
+            this.obu.fg.fgm_tlayer_id[i] = this.obu.obu_tlayer_id as base.u8
+            this.obu.fg.fgm_mlayer_id[i] = this.obu.obu_mlayer_id as base.u8
+            this.obu.fg.fgm_chroma_idc_of[i] = (this.obu.fg.fgm_chroma_idc & 3) as base.u8
+        }
+        i += 1
+    }
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    return this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: false)
+}
+
+// Reads point values / scalings for one component (§5.18.10.2). which is
+// 0 (y), 1 (cb) or 2 (cr). Returns false on a §6.17.10.2 violation.
+pri func decoder.parse_fg_points!(payload: roslice base.u8, slot: base.u32[..= 7], which: base.u32[..= 2], num: base.u32[..= 15]) base.bool {
+    var v : base.u32
+    var bits_incr : base.u32[..= 8]
+    var bits_scal : base.u32[..= 8]
+    var i : base.u32
+    var value : base.u32
+    var prev : base.u32
+
+    if args.num == 0 {
+        return true
+    }
+    v = this.bits.f!(src: args.payload, n: 3)
+    bits_incr = (v & 7) + 1
+    v = this.bits.f!(src: args.payload, n: 2)
+    bits_scal = (v & 3) + 5
+    i = 0
+    while i < 16 {
+        if i >= args.num {
+            break
+        }
+        value = this.bits.f!(src: args.payload, n: bits_incr)
+        if i > 0 {
+            value ~mod+= prev
+            // point_*_value[ i ] > point_*_value[ i - 1 ] and < 256.
+            if (value <= prev) or (value >= 256) {
+                return false
+            }
+        }
+        if value > 255 {
+            return false
+        }
+        prev = value
+        v = this.bits.f!(src: args.payload, n: bits_scal)
+        if args.which == 0 {
+            this.obu.fg.point_y_value[args.slot][i] = (value & 0xFF) as base.u16
+            this.obu.fg.point_y_scaling[args.slot][i] = (v & 0xFF) as base.u16
+        } else if args.which == 1 {
+            this.obu.fg.point_cb_value[args.slot][i] = (value & 0xFF) as base.u16
+            this.obu.fg.point_cb_scaling[args.slot][i] = (v & 0xFF) as base.u16
+        } else {
+            this.obu.fg.point_cr_value[args.slot][i] = (value & 0xFF) as base.u16
+            this.obu.fg.point_cr_scaling[args.slot][i] = (v & 0xFF) as base.u16
+        }
+        i += 1
+    }
+    return true
+}
+
+// Reads n auto-regressive coefficients for one component (§5.18.10.2).
+pri func decoder.parse_fg_ar_coeffs!(payload: roslice base.u8, slot: base.u32[..= 7], which: base.u32[..= 2], n: base.u32[..= 25], bits_coef: base.u32[5 ..= 8]) {
+    var i : base.u32
+    var v : base.u32
+    var a : base.i32
+
+    i = 0
+    while i < 25 {
+        if i >= args.n {
+            break
+        }
+        v = this.bits.f!(src: args.payload, n: args.bits_coef)
+        a = ((v & 0xFF) as base.i32) - (((1 as base.u32) << (args.bits_coef - 1)) as base.i32)
+        if args.which == 0 {
+            if i < 24 {
+                this.obu.fg.ar_coeffs_y[args.slot][i] = a
+            }
+        } else if args.which == 1 {
+            this.obu.fg.ar_coeffs_cb[args.slot][i] = a
+        } else {
+            this.obu.fg.ar_coeffs_cr[args.slot][i] = a
+        }
+        i += 1
+    }
+}
+
+// §5.18.10.2 film_grain_model( monochrome, subX, subY ) followed by
+// save_grain_model( slot ).
+pri func decoder.parse_film_grain_model!(payload: roslice base.u8, slot: base.u32[..= 7], monochrome: base.bool, sub_x: base.u32[..= 1], sub_y: base.u32[..= 1]) base.status {
+    var v : base.u32
+    var csfl : base.bool
+    var ny : base.u32[..= 15]
+    var ncb : base.u32[..= 15]
+    var ncr : base.u32[..= 15]
+    var good : base.bool
+    var lag : base.u32[..= 3]
+    var num_pos_luma : base.u32[..= 24]
+    var num_pos_chroma : base.u32[..= 25]
+    var i : base.u32
+
+    i = 0
+    while i < 16 {
+        this.obu.fg.point_y_value[args.slot][i] = 0
+        this.obu.fg.point_y_scaling[args.slot][i] = 0
+        this.obu.fg.point_cb_value[args.slot][i] = 0
+        this.obu.fg.point_cb_scaling[args.slot][i] = 0
+        this.obu.fg.point_cr_value[args.slot][i] = 0
+        this.obu.fg.point_cr_scaling[args.slot][i] = 0
+        i += 1
+    }
+    i = 0
+    while i < 25 {
+        if i < 24 {
+            this.obu.fg.ar_coeffs_y[args.slot][i] = 0
+        }
+        this.obu.fg.ar_coeffs_cb[args.slot][i] = 0
+        this.obu.fg.ar_coeffs_cr[args.slot][i] = 0
+        i += 1
+    }
+    csfl = false
+    if not args.monochrome {
+        csfl = this.bits.flag!(src: args.payload)
+    }
+    this.obu.fg.chroma_scaling_from_luma[args.slot] = 0
+    if csfl {
+        this.obu.fg.chroma_scaling_from_luma[args.slot] = 1
+    }
+    v = this.bits.f!(src: args.payload, n: 4)
+    ny = v & 15
+    // §6.17.10.2: num_y_points <= 14.
+    if ny > 14 {
+        return "#bad AV2 bitstream"
+    }
+    this.obu.fg.num_y_points[args.slot] = ny as base.u8
+    good = this.parse_fg_points!(payload: args.payload, slot: args.slot, which: 0, num: ny)
+    if not good {
+        return "#bad AV2 bitstream"
+    }
+    ncb = 0
+    ncr = 0
+    if (not args.monochrome) and (not csfl) {
+        v = this.bits.f!(src: args.payload, n: 4)
+        ncb = v & 15
+        if ncb > 14 {
+            return "#bad AV2 bitstream"
+        }
+        good = this.parse_fg_points!(payload: args.payload, slot: args.slot, which: 1, num: ncb)
+        if not good {
+            return "#bad AV2 bitstream"
+        }
+        v = this.bits.f!(src: args.payload, n: 4)
+        ncr = v & 15
+        if ncr > 14 {
+            return "#bad AV2 bitstream"
+        }
+        good = this.parse_fg_points!(payload: args.payload, slot: args.slot, which: 2, num: ncr)
+        if not good {
+            return "#bad AV2 bitstream"
+        }
+    }
+    // §6.17.10.2: for 4:2:0, both chroma components or neither.
+    if (args.sub_x == 1) and (args.sub_y == 1) and
+            (((ncb == 0) and (ncr <> 0)) or ((ncb <> 0) and (ncr == 0))) {
+        return "#bad AV2 bitstream"
+    }
+    this.obu.fg.num_cb_points[args.slot] = ncb as base.u8
+    this.obu.fg.num_cr_points[args.slot] = ncr as base.u8
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.fg.grain_scaling_minus_8[args.slot] = (v & 3) as base.u8
+    v = this.bits.f!(src: args.payload, n: 2)
+    lag = v & 3
+    this.obu.fg.ar_coeff_lag[args.slot] = lag as base.u8
+    num_pos_luma = 2 * lag * (lag + 1)
+    this.obu.fg.bits_per_ar_coeff_y_minus_5[args.slot] = 0
+    this.obu.fg.bits_per_ar_coeff_cb_minus_5[args.slot] = 0
+    this.obu.fg.bits_per_ar_coeff_cr_minus_5[args.slot] = 0
+    if ny > 0 {
+        v = this.bits.f!(src: args.payload, n: 2)
+        this.obu.fg.bits_per_ar_coeff_y_minus_5[args.slot] = (v & 3) as base.u8
+        num_pos_chroma = num_pos_luma + 1
+        this.parse_fg_ar_coeffs!(payload: args.payload, slot: args.slot, which: 0, n: num_pos_luma, bits_coef: (v & 3) + 5)
+    } else {
+        num_pos_chroma = num_pos_luma
+    }
+    if csfl or (ncb > 0) {
+        v = this.bits.f!(src: args.payload, n: 2)
+        this.obu.fg.bits_per_ar_coeff_cb_minus_5[args.slot] = (v & 3) as base.u8
+        this.parse_fg_ar_coeffs!(payload: args.payload, slot: args.slot, which: 1, n: num_pos_chroma, bits_coef: (v & 3) + 5)
+    }
+    if csfl or (ncr > 0) {
+        v = this.bits.f!(src: args.payload, n: 2)
+        this.obu.fg.bits_per_ar_coeff_cr_minus_5[args.slot] = (v & 3) as base.u8
+        this.parse_fg_ar_coeffs!(payload: args.payload, slot: args.slot, which: 2, n: num_pos_chroma, bits_coef: (v & 3) + 5)
+    }
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.fg.ar_coeff_shift_minus_6[args.slot] = (v & 3) as base.u8
+    v = this.bits.f!(src: args.payload, n: 2)
+    this.obu.fg.grain_scale_shift[args.slot] = (v & 3) as base.u8
+    this.obu.fg.cb_mult[args.slot] = 0
+    this.obu.fg.cb_luma_mult[args.slot] = 0
+    this.obu.fg.cb_offset[args.slot] = 0
+    this.obu.fg.cr_mult[args.slot] = 0
+    this.obu.fg.cr_luma_mult[args.slot] = 0
+    this.obu.fg.cr_offset[args.slot] = 0
+    if ncb > 0 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.fg.cb_mult[args.slot] = (v & 0xFF) as base.u16
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.fg.cb_luma_mult[args.slot] = (v & 0xFF) as base.u16
+        v = this.bits.f!(src: args.payload, n: 9)
+        this.obu.fg.cb_offset[args.slot] = (v & 0x1FF) as base.u16
+    }
+    if ncr > 0 {
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.fg.cr_mult[args.slot] = (v & 0xFF) as base.u16
+        v = this.bits.f!(src: args.payload, n: 8)
+        this.obu.fg.cr_luma_mult[args.slot] = (v & 0xFF) as base.u16
+        v = this.bits.f!(src: args.payload, n: 9)
+        this.obu.fg.cr_offset[args.slot] = (v & 0x1FF) as base.u16
+    }
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.fg.overlap_flag[args.slot] = (v & 1) as base.u8
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.fg.clip_to_restricted_range[args.slot] = (v & 1) as base.u8
+    this.obu.fg.fg_mc_identity[args.slot] = 0
+    if (v & 1) <> 0 {
+        v = this.bits.f!(src: args.payload, n: 1)
+        this.obu.fg.fg_mc_identity[args.slot] = (v & 1) as base.u8
+    }
+    v = this.bits.f!(src: args.payload, n: 1)
+    this.obu.fg.film_grain_block_size[args.slot] = (v & 1) as base.u8
+    return ok
+}
+
+// §5.12 buffer_removal_timing_obu( ), §6.11. br_ops_cnt must match the
+// ops_cnt of the referenced operating point set when one was received.
+pri func decoder.parse_brt_obu!(payload: roslice base.u8) base.status {
+    var v : base.u32
+    var id : base.u32[..= 15]
+    var cnt : base.u32[..= 7]
+    var i : base.u32
+
+    this.bits.seek!(position: 0)
+    this.obu.fg.br_ops_dependent_flag = this.bits.flag!(src: args.payload)
+    if this.obu.fg.br_ops_dependent_flag {
+        v = this.bits.f!(src: args.payload, n: 4)
+        id = v & 15
+        this.obu.fg.br_ops_id = id
+        v = this.bits.f!(src: args.payload, n: 3)
+        cnt = v & 7
+        // §6.11: br_ops_cnt[ br_ops_id ] == ops_cnt[ obu_xlayer_id ][ br_ops_id ].
+        // Checked only against a received (nonzero) count.
+        if (this.obu.ops.ops_cnt[this.obu.obu_xlayer_id][id] <> 0) and
+                ((this.obu.ops.ops_cnt[this.obu.obu_xlayer_id][id] as base.u32) <> cnt) {
+            return this.hl_fail()
+        }
+        this.obu.fg.br_ops_cnt[id] = cnt as base.u8
+        i = 0
+        while i < 8 {
+            this.obu.fg.br_decoder_model_present_op_flag[id][i] = 0
+            this.obu.fg.br_time_op[id][i] = 0
+            if i < cnt {
+                v = this.bits.f!(src: args.payload, n: 1)
+                if v <> 0 {
+                    this.obu.fg.br_decoder_model_present_op_flag[id][i] = 1
+                    v = this.bits.rg!(src: args.payload, n: 4)
+                    // §4.11.10: rg( ) never returns a negative value.
+                    if v == 0xFFFF_FFFF {
+                        return "#bad AV2 bitstream"
+                    }
+                    this.obu.fg.br_time_op[id][i] = v
+                }
+            }
+            i += 1
+        }
+    } else {
+        v = this.bits.rg!(src: args.payload, n: 4)
+        if v == 0xFFFF_FFFF {
+            return "#bad AV2 bitstream"
+        }
+        this.obu.fg.br_time = v
+    }
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    return this.check_payload_tail(payload: args.payload, bit_pos: this.bits.position, extensible: false)
+}

@@ -1,0 +1,441 @@
+// Owner: TP. Luma palette syntax: palette_mode_info (§5.20.8.1) with
+// get_palette_cache, palette_tokens (§5.20.8.4) and
+// get_palette_color_context (§5.20.8.5); semantics §6.19.8.1, §6.19.8.3-4,
+// CDF selection §8.3.2 (Table 8.1).
+
+// §5.20.8.5 Palette_Color_Hash_Multipliers[ PALETTE_NUM_NEIGHBORS ]
+// (all_tables.h).
+pri const PALETTE_COLOR_HASH_MULTIPLIERS : roarray[3] base.u32[..= 2] = [1, 2, 2]
+
+// §8.3.2 Palette_Color_Context[ PALETTE_MAX_COLOR_CONTEXT_HASH + 1 ]
+// (all_tables.h): -1 entries are stored as 0xFF.
+pri const PALETTE_COLOR_CONTEXT : roarray[9] base.u8 = [
+    0xFF, 0xFF, 0, 0xFF, 0xFF, 4, 3, 2, 1,
+]
+
+// Table 8.1 (§8.3.2): CDF pool row of TilePaletteSize<n>YColorCdf[ 0 ] for
+// PaletteSizeY n (d10 CDF_PALETTE_SIZE_<n>_Y_COLOR).
+pri const TP_PALETTE_Y_COLOR_ROW : roarray[9] base.u32[..= 1099] = [
+    0, 0, 1069, 1074, 1079, 1084, 1089, 1094, 1099,
+]
+
+// get_palette_cache( ) of §5.20.8.1: fills this.tile.palette_cache and
+// returns cacheN.
+pri func decoder.tp_get_palette_cache!(workbuf: roslice base.u8) base.u32[..= 16] {
+    var r : base.u32
+    var c : base.u32
+    var above_n : base.u32[..= 8]
+    var left_n : base.u32[..= 8]
+    var above_idx : base.u32[..= 8]
+    var n : base.u32[..= 16]
+    var v : base.u32
+    var k : base.u64[..= 7]
+
+    r = this.tile.mi_row
+    c = this.tile.mi_col
+    above_n = 0
+    if ((r * 4) % 64) <> 0 {
+        v = this.tile.mi_get(wb: args.workbuf, row: r ~sat- 1, col: c, field: MI_OFF_PALETTE_SIZE)
+        above_n = v.min(no_more_than: 8)
+    }
+    left_n = 0
+    if this.tile.avail_l {
+        v = this.tile.mi_get(wb: args.workbuf, row: r, col: c ~sat- 1, field: MI_OFF_PALETTE_SIZE)
+        left_n = v.min(no_more_than: 8)
+    }
+    above_idx = 0
+    n = 0
+    while above_idx < 8 {
+        if above_idx < above_n {
+            k = (above_idx & 7) as base.u64
+            v = this.tile.mi_get16(wb: args.workbuf, row: r ~sat- 1, col: c,
+                    field: MI_OFF_PALETTE_COLORS + (k * 2))
+            if n < 16 {
+                this.tile.palette_cache[n] = v & 4095
+            }
+            if n < 16 {
+                n += 1
+            }
+        }
+        if above_idx < left_n {
+            k = (above_idx & 7) as base.u64
+            v = this.tile.mi_get16(wb: args.workbuf, row: r, col: c ~sat- 1,
+                    field: MI_OFF_PALETTE_COLORS + (k * 2))
+            if n < 16 {
+                this.tile.palette_cache[n] = v & 4095
+            }
+            if n < 16 {
+                n += 1
+            }
+        }
+        above_idx += 1
+    }
+    return n
+}
+
+// §5.20.8.1 palette_mode_info( ).
+pri func decoder.tp_palette_mode_info!(src: roslice base.u8, workbuf: slice base.u8) base.status {
+    var v : base.u32
+    var psize : base.u32[..= 8]
+    var cache_n : base.u32[..= 16]
+    var idx : base.u32[..= 8]
+    var i : base.u32
+    var bd : base.u32[..= 12]
+    var maxv : base.u32[..= 4095]
+    var bits : base.u32[..= 32]
+    var min_bits : base.u32[..= 12]
+    var x : base.u32
+    var prev : base.u32[..= 4095]
+    var range : base.u32
+    var cl : base.u32[..= 32]
+    var a : base.u32
+    var b : base.u32
+    var t : base.u32[..= 4095]
+
+    if (this.tile.plane_start <> 0) or (this.tile.y_mode <> DC_PRED) {
+        return ok
+    }
+    v = this.tp_s!(src: args.src, row: CDF_PALETTE_Y_MODE, n: CDF_PALETTE_Y_MODE_N)
+    if v == 0 {
+        return ok
+    }
+    v = this.tp_s!(src: args.src, row: CDF_PALETTE_Y_SIZE, n: CDF_PALETTE_Y_SIZE_N)
+    psize = v.min(no_more_than: 6) + 2
+    this.tile.palette_size_y = psize
+    cache_n = this.tp_get_palette_cache!(workbuf: args.workbuf)
+    bd = this.tile.bit_depth
+    maxv = ((1 as base.u32) << bd) - 1
+    idx = 0
+    i = 0
+    while (i < 16) and (i < cache_n) and (idx < psize) and (idx < 8),
+            inv psize <= 8,
+    {
+        v = this.tp_l!(src: args.src, n: 1)
+        if v <> 0 {
+            if (i < 16) and (idx < 8) {
+                this.tile.palette_colors_y[idx] = this.tile.palette_cache[i]
+            }
+            idx += 1
+        }
+        i += 1
+    }
+    if (idx < 8) and (idx < psize) {
+        v = this.tp_l!(src: args.src, n: bd)
+        if idx < 8 {
+            this.tile.palette_colors_y[idx] = v & 4095
+        }
+        idx += 1
+    }
+    bits = 0
+    if (idx < 8) and (idx < psize) {
+        min_bits = bd ~sat- 3
+        v = this.tp_l!(src: args.src, n: 2)
+        bits = min_bits + (v & 3)
+    }
+    while (idx < 8) and (idx < psize),
+            inv psize <= 8,
+    {
+        v = this.tp_l!(src: args.src, n: bits)
+        prev = 0
+        if (idx >= 1) and (idx <= 8) {
+            prev = this.tile.palette_colors_y[idx - 1]
+        }
+        // Clip1( palette_colors_y[ idx - 1 ] + palette_delta_y + 1 ).
+        x = prev + ((v & 0xFFFF) + 1)
+        if x > maxv {
+            x = maxv
+        }
+        t = x.min(no_more_than: 4095)
+        if idx < 8 {
+            this.tile.palette_colors_y[idx] = t
+        }
+        range = maxv ~sat- t
+        cl = this.bits.ceil_log2(x: range)
+        bits = bits.min(no_more_than: cl)
+        idx += 1
+    }
+    // sort( palette_colors_y, 0, PaletteSizeY - 1 ): insertion sort.
+    i = 1
+    while i < 8 {
+        if i >= psize {
+            break
+        }
+        a = i
+        while a > 0,
+                inv i < 8,
+        {
+            b = a - 1
+            if (a >= 8) or (b >= 8) {
+                break
+            }
+            if this.tile.palette_colors_y[b] <= this.tile.palette_colors_y[a] {
+                break
+            }
+            t = this.tile.palette_colors_y[b]
+            this.tile.palette_colors_y[b] = this.tile.palette_colors_y[a]
+            this.tile.palette_colors_y[a] = t
+            a = b
+        }
+        i += 1
+    }
+    return ok
+}
+
+// §5.20.8.5 get_palette_color_context( ColorMapY, r, c, n ): sets
+// this.tile.color_order and this.tile.color_context_hash.
+pri func decoder.tp_get_palette_color_context!(r: base.u32[..= 63], c: base.u32[..= 63], n: base.u32[..= 8]) {
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    var nb : base.u32[..= 7]
+    var left : base.u32
+    var max_score : base.u32[..= 5]
+    var score : base.u32
+    var max_idx : base.u32[..= 7]
+    var max_order : base.u32[..= 7]
+    var s : base.u32[..= 5]
+    var hash : base.u32
+
+    i = 0
+    while i < 8 {
+        this.tile.pal_scores[i] = 0
+        this.tile.color_order[i] = i
+        i += 1
+    }
+    left = 0xFF
+    if args.c > 0 {
+        nb = (this.tile.color_map_y[(args.r * 64) + (args.c - 1)] & 7) as base.u32
+        left = nb
+        this.tile.pal_scores[nb] = 2
+    }
+    if (args.r > 0) and (args.c > 0) {
+        nb = (this.tile.color_map_y[((args.r - 1) * 64) + (args.c - 1)] & 7) as base.u32
+        score = this.tile.pal_scores[nb] + 1
+        this.tile.pal_scores[nb] = score.min(no_more_than: 5)
+    }
+    if args.r > 0 {
+        nb = (this.tile.color_map_y[((args.r - 1) * 64) + args.c] & 7) as base.u32
+        score = this.tile.pal_scores[nb] + 2
+        this.tile.pal_scores[nb] = score.min(no_more_than: 5)
+    }
+    i = 0
+    while i < 3 {
+        max_score = this.tile.pal_scores[i]
+        max_idx = i
+        j = i + 1
+        while j < 8,
+                inv i < 3,
+        {
+            if j >= args.n {
+                break
+            }
+            if this.tile.pal_scores[j] > max_score {
+                max_score = this.tile.pal_scores[j]
+                max_idx = j
+            } else if (this.tile.pal_scores[j] > 0) and (this.tile.pal_scores[j] == max_score) and
+                    (args.c > 0) and (j == left) {
+                max_score = this.tile.pal_scores[j]
+                max_idx = j
+            }
+            j += 1
+        }
+        if max_idx <> i {
+            max_score = this.tile.pal_scores[max_idx]
+            max_order = this.tile.color_order[max_idx]
+            k = max_idx
+            while (k > 0) and (k > i),
+                    inv i < 3,
+            {
+                if k >= 8 {
+                    break
+                }
+                this.tile.pal_scores[k] = this.tile.pal_scores[k - 1]
+                this.tile.color_order[k] = this.tile.color_order[k - 1]
+                k -= 1
+            }
+            this.tile.pal_scores[i] = max_score
+            this.tile.color_order[i] = max_order
+        }
+        i += 1
+    }
+    hash = 0
+    i = 0
+    while i < 3 {
+        s = this.tile.pal_scores[i].min(no_more_than: 5)
+        hash ~sat+= s * PALETTE_COLOR_HASH_MULTIPLIERS[i]
+        i += 1
+    }
+    this.tile.color_context_hash = hash.min(no_more_than: 8)
+}
+
+// §5.20.8.4 palette_tokens( ) (luma only).
+pri func decoder.tp_palette_tokens!(src: roslice base.u8) base.status {
+    var bw : base.u32[..= 256]
+    var bh : base.u32[..= 256]
+    var bw64 : base.u32[..= 64]
+    var bh64 : base.u32[..= 64]
+    var t : base.u32
+    var t64 : base.u32[..= 64]
+    var t256 : base.u32[..= 256]
+    var onh : base.u32[..= 64]
+    var onw : base.u32[..= 64]
+    var outer : base.u32[..= 64]
+    var inner : base.u32[..= 64]
+    var i : base.u32
+    var j : base.u32
+    var r : base.u32[..= 63]
+    var c : base.u32[..= 63]
+    var irow : base.u32[..= 3]
+    var prev_ir : base.u32[..= 3]
+    var v : base.u32
+    var n : base.u32[..= 8]
+    var ctx : base.u32
+    var dir : base.bool
+    var val : base.u8
+    var nm1 : base.u32[..= 63]
+
+    if (this.tile.plane_start <> 0) or (this.tile.palette_size_y == 0) {
+        return ok
+    }
+    bw = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * 4
+    bh = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * 4
+    if bw > 64 {
+        return "#bad AV2 bitstream"
+    }
+    if bh > 64 {
+        return "#bad AV2 bitstream"
+    }
+    bw64 = bw.min(no_more_than: 64)
+    bh64 = bh.min(no_more_than: 64)
+    n = this.tile.palette_size_y.max(no_less_than: 2)
+
+    t = this.tile.mi_rows ~sat- this.tile.mi_row
+    t64 = t.min(no_more_than: 64)
+    t256 = t64 * 4
+    if t256 > bh64 {
+        t256 = bh64
+    }
+    onh = t256.min(no_more_than: 64)
+    t = this.tile.mi_cols ~sat- this.tile.mi_col
+    t64 = t.min(no_more_than: 64)
+    t256 = t64 * 4
+    if t256 > bw64 {
+        t256 = bw64
+    }
+    onw = t256.min(no_more_than: 64)
+    if (onh < 1) or (onw < 1) {
+        return "#bad AV2 bitstream"
+    }
+
+    this.tile.palette_direction = 0
+    if (bw64 < 64) and (bh64 < 64) {
+        v = this.tp_l!(src: args.src, n: 1)
+        this.tile.palette_direction = v & 1
+    }
+    dir = this.tile.palette_direction <> 0
+    prev_ir = PALETTE_ROW_FLAG_CONTEXTS - 1
+    if dir {
+        outer = onw
+        inner = onh
+    } else {
+        inner = onw
+        outer = onh
+    }
+    i = 0
+    while i < 64,
+            inv n >= 2,
+    {
+        if i >= outer {
+            break
+        }
+        v = this.tp_s!(src: args.src, row: CDF_IDENTITY_ROW_Y + prev_ir, n: CDF_IDENTITY_ROW_Y_N)
+        irow = v & 3
+        // §6.19.8.3: identity_row_y == 2 requires i > 0.
+        if (irow == 2) and (i == 0) {
+            return "#bad AV2 bitstream"
+        }
+        j = 0
+        while j < 64,
+                inv i < 64,
+                inv n >= 2,
+        {
+            if j >= inner {
+                break
+            }
+            if dir {
+                c = i
+                r = j
+            } else {
+                r = i
+                c = j
+            }
+            if irow == 2 {
+                if dir {
+                    val = this.tile.color_map_y[(r * 64) + (c ~sat- 1)]
+                } else {
+                    val = this.tile.color_map_y[((r ~sat- 1) * 64) + c]
+                }
+                this.tile.color_map_y[(r * 64) + c] = val
+            } else if (irow == 1) and (j > 0) {
+                if dir {
+                    val = this.tile.color_map_y[((r ~sat- 1) * 64) + c]
+                } else {
+                    val = this.tile.color_map_y[(r * 64) + (c ~sat- 1)]
+                }
+                this.tile.color_map_y[(r * 64) + c] = val
+            } else if (r == 0) and (c == 0) {
+                v = this.sym.read_ns!(src: args.src, n: n)
+                this.tile.color_map_y[0] = (v & 7) as base.u8
+            } else {
+                this.tp_get_palette_color_context!(r: r, c: c, n: n)
+                ctx = PALETTE_COLOR_CONTEXT[this.tile.color_context_hash] as base.u32
+                if ctx >= PALETTE_COLOR_CONTEXTS {
+                    return "#bad AV2 bitstream"
+                }
+                v = this.tp_s!(src: args.src, row: TP_PALETTE_Y_COLOR_ROW[n] + ctx, n: n)
+                this.tile.color_map_y[(r * 64) + c] = (this.tile.color_order[v & 7] & 7) as base.u8
+            }
+            j += 1
+        }
+        prev_ir = irow
+        i += 1
+    }
+    // Extend to the off-screen columns, then rows.
+    nm1 = onw ~sat- 1
+    i = 0
+    while i < 64 {
+        if i >= onh {
+            break
+        }
+        j = onw
+        while j < 64,
+                inv i < 64,
+        {
+            if j >= bw64 {
+                break
+            }
+            this.tile.color_map_y[(i * 64) + j] = this.tile.color_map_y[(i * 64) + nm1]
+            j += 1
+        }
+        i += 1
+    }
+    nm1 = onh ~sat- 1
+    i = onh
+    while i < 64 {
+        if i >= bh64 {
+            break
+        }
+        j = 0
+        while j < 64,
+                inv i < 64,
+        {
+            if j >= bw64 {
+                break
+            }
+            this.tile.color_map_y[(i * 64) + j] = this.tile.color_map_y[(nm1 * 64) + j]
+            j += 1
+        }
+        i += 1
+    }
+    return ok
+}

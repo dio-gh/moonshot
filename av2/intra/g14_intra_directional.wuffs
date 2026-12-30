@@ -1,0 +1,252 @@
+// AV2 intra prediction: §7.13.2.8 Single directional prediction process.
+//
+// Signed positions are evaluated without signed shifts. For
+// 90 < pAngle < 180 the spec computes idx = ( j << 6 ) - ( i + 1 +
+// mrlIndex ) * dx, base = idx >> 6 and shift = ( idx >> 1 ) & 0x1F with two's
+// complement (flooring) shifts. Here u = idx + 2**19 is non-negative (as
+// ( i + 1 + mrlIndex ) * dx <= 67 * 4096 < 2**19), 2**19 is a multiple of
+// 64, so q = u >> 6 equals base + 8192 and ( u >> 1 ) & 0x1F equals shift
+// exactly. Edge array indices are clamped to the array, which is a no-op for
+// every position the spec reads.
+
+pri const INTRA_POS_BIAS : base.u32 = 0x8_0000
+pri const INTRA_POS_BIAS_Q : base.u32 = 0x2000
+
+// Writes the w x h prediction for pAngle p into pred[out]. idif is
+// enableIdif (plane == 0).
+pri func intra_predictor.single_directional!(
+        p: base.u32[..= 269],
+        w: base.u32[..= 64],
+        h: base.u32[..= 64],
+        mrl: base.u32[..= 3],
+        idif: base.bool,
+        out: base.u32[..= 4096]) {
+    var mb : base.u32[..= 133]
+    var lim : base.u32[..= 134]
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 8128]
+    var j : base.u32[..= 64]
+    var t : base.u64
+    var dx : base.u32[..= 4096]
+    var dy : base.u32[..= 4096]
+    var ia : base.u32[..= 0x4_4000]
+    var b0 : base.u32[..= 0x1100]
+    var sh : base.u32[..= 31]
+    var q : base.u32
+    var u : base.u32
+    var k4 : base.u32[..= 156]
+    var k2 : base.u32[..= 158]
+    var v : base.u32[..= 0xFFFF]
+    var fillv : base.u16
+
+    mb = ((args.w + args.h) ~sat- 1) + (args.mrl * 2)
+    lim = mb
+    if args.idif {
+        lim = mb + 1
+        // minBase = -( 1 + mrlIndex ), maxBase = w + h - 1 + ( mrlIndex << 1 ).
+        if (args.p > 90) and (args.p < 180) {
+            this.left[args.h + 16] = this.left[args.h + 15]
+            this.above[args.w + 16] = this.above[args.w + 15]
+            this.left[args.h + 17] = this.left[args.h + 15]
+            this.above[args.w + 17] = this.above[args.w + 15]
+        } else {
+            this.left[mb + 17] = this.left[mb + 16]
+            this.above[mb + 17] = this.above[mb + 16]
+            this.left[mb + 18] = this.left[mb + 16]
+            this.above[mb + 18] = this.above[mb + 16]
+        }
+        this.left[14 - args.mrl] = this.left[15 - args.mrl]
+        this.above[14 - args.mrl] = this.above[15 - args.mrl]
+    }
+
+    if args.p < 90 {
+        t = INTRA_DR_INTRA_DERIVATIVE[args.p] as base.u64
+        dx = t.min(no_more_than: 4096) as base.u32
+        fillv = this.above[mb + 16]
+        while (i < args.h) and (i < 64) {
+            ni = i + 1
+            rb = args.out + (i * 64)
+            ia = (i + 1 + args.mrl) * dx
+            b0 = ia >> 6
+            sh = (ia >> 1) & 0x1F
+            j = 0
+            while (j < args.w) and (j < 64) {
+                q = b0 + j
+                if q < lim {
+                    if args.idif {
+                        q = q + 15
+                        k4 = q.min(no_more_than: 156)
+                        v = this.tap4_above(k: k4, sh: sh)
+                    } else {
+                        q = q + 16
+                        k2 = q.min(no_more_than: 158)
+                        v = this.tap2_above(k: k2, sh: sh)
+                    }
+                    this.pred[rb + j] = v as base.u16
+                } else {
+                    this.pred[rb + j] = fillv
+                }
+                j += 1
+            }
+            i = ni
+        }
+
+    } else if (args.p > 90) and (args.p < 180) {
+        t = INTRA_DR_INTRA_DERIVATIVE[180 - args.p] as base.u64
+        dx = t.min(no_more_than: 4096) as base.u32
+        t = INTRA_DR_INTRA_DERIVATIVE[args.p - 90] as base.u64
+        dy = t.min(no_more_than: 4096) as base.u32
+        while (i < args.h) and (i < 64) {
+            ni = i + 1
+            rb = args.out + (i * 64)
+            ia = (i + 1 + args.mrl) * dx
+            j = 0
+            while (j < args.w) and (j < 64) {
+                u = ((j * 64) + INTRA_POS_BIAS) - ia
+                q = u >> 6
+                if (q + 1 + args.mrl) >= INTRA_POS_BIAS_Q {
+                    // base >= -( 1 + mrlIndex ): interpolate AboveRow.
+                    sh = (u >> 1) & 0x1F
+                    if args.idif {
+                        q = q ~sat- (INTRA_POS_BIAS_Q - 15)
+                        k4 = q.min(no_more_than: 156)
+                        v = this.tap4_above(k: k4, sh: sh)
+                    } else {
+                        q = q ~sat- (INTRA_POS_BIAS_Q - 16)
+                        k2 = q.min(no_more_than: 158)
+                        v = this.tap2_above(k: k2, sh: sh)
+                    }
+                } else {
+                    // idx = ( i << 6 ) - ( j + 1 + mrlIndex ) * dy: LeftCol.
+                    u = ((i * 64) + INTRA_POS_BIAS) - ((j + 1 + args.mrl) * dy)
+                    q = u >> 6
+                    sh = (u >> 1) & 0x1F
+                    if args.idif {
+                        q = q ~sat- (INTRA_POS_BIAS_Q - 15)
+                        k4 = q.min(no_more_than: 156)
+                        v = this.tap4_left(k: k4, sh: sh)
+                    } else {
+                        q = q ~sat- (INTRA_POS_BIAS_Q - 16)
+                        k2 = q.min(no_more_than: 158)
+                        v = this.tap2_left(k: k2, sh: sh)
+                    }
+                }
+                this.pred[rb + j] = v as base.u16
+                j += 1
+            }
+            i = ni
+        }
+
+    } else if args.p > 180 {
+        t = INTRA_DR_INTRA_DERIVATIVE[270 - args.p] as base.u64
+        dy = t.min(no_more_than: 4096) as base.u32
+        fillv = this.left[mb + 16]
+        while (i < args.h) and (i < 64) {
+            ni = i + 1
+            rb = args.out + (i * 64)
+            j = 0
+            while (j < args.w) and (j < 64) {
+                ia = (j + 1 + args.mrl) * dy
+                q = (ia >> 6) + i
+                if q < lim {
+                    sh = (ia >> 1) & 0x1F
+                    if args.idif {
+                        q = q + 15
+                        k4 = q.min(no_more_than: 156)
+                        v = this.tap4_left(k: k4, sh: sh)
+                    } else {
+                        q = q + 16
+                        k2 = q.min(no_more_than: 158)
+                        v = this.tap2_left(k: k2, sh: sh)
+                    }
+                    this.pred[rb + j] = v as base.u16
+                } else {
+                    this.pred[rb + j] = fillv
+                }
+                j += 1
+            }
+            i = ni
+        }
+
+    } else if args.p == 90 {
+        while (i < args.h) and (i < 64) {
+            ni = i + 1
+            rb = args.out + (i * 64)
+            j = 0
+            while (j < args.w) and (j < 64) {
+                this.pred[rb + j] = this.above[j + 16]
+                j += 1
+            }
+            i = ni
+        }
+
+    } else {
+        // pAngle == 180.
+        while (i < args.h) and (i < 64) {
+            ni = i + 1
+            rb = args.out + (i * 64)
+            fillv = this.left[i + 16]
+            j = 0
+            while (j < args.w) and (j < 64) {
+                this.pred[rb + j] = fillv
+                j += 1
+            }
+            i = ni
+        }
+    }
+}
+
+// Clip1( Round2( s, n ) ) for signed s and 1 <= n.
+pri func intra_predictor.clip_round(s: base.i64[-0x100_0000_0000 ..= 0x100_0000_0000], n: base.u32[1 ..= 31]) base.u32[..= 4095] {
+    var t : base.i64
+    var u : base.u64
+    t = args.s + (((1 as base.u64) << (args.n - 1)) as base.i64)
+    if t <= 0 {
+        return 0
+    }
+    u = (t as base.u64) >> args.n
+    u = u.min(no_more_than: this.max_sample as base.u64)
+    return u as base.u32
+}
+
+// enableIdif interpolation: Clip1( Round2( sum over t of
+// Dr_Interp_Filter[ shift ][ t ] * AboveRow[ base + t - 1 ], 7 ) ) where
+// k is the array index of AboveRow[ base - 1 ].
+pri func intra_predictor.tap4_above(k: base.u32[..= 156], sh: base.u32[..= 31]) base.u32[..= 4095] {
+    var fi : base.u32[..= 124]
+    var s : base.i64
+    fi = args.sh * 4
+    s = ((INTRA_DR_INTERP_FILTER[fi] as base.i64) * (this.above[args.k] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 1] as base.i64) * (this.above[args.k + 1] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 2] as base.i64) * (this.above[args.k + 2] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 3] as base.i64) * (this.above[args.k + 3] as base.i64))
+    return this.clip_round(s: s, n: 7)
+}
+
+pri func intra_predictor.tap4_left(k: base.u32[..= 156], sh: base.u32[..= 31]) base.u32[..= 4095] {
+    var fi : base.u32[..= 124]
+    var s : base.i64
+    fi = args.sh * 4
+    s = ((INTRA_DR_INTERP_FILTER[fi] as base.i64) * (this.left[args.k] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 1] as base.i64) * (this.left[args.k + 1] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 2] as base.i64) * (this.left[args.k + 2] as base.i64)) +
+        ((INTRA_DR_INTERP_FILTER[fi + 3] as base.i64) * (this.left[args.k + 3] as base.i64))
+    return this.clip_round(s: s, n: 7)
+}
+
+// Round2( AboveRow[ base ] * ( 32 - shift ) + AboveRow[ base + 1 ] * shift, 5 )
+// where k is the array index of AboveRow[ base ].
+pri func intra_predictor.tap2_above(k: base.u32[..= 158], sh: base.u32[..= 31]) base.u32[..= 0xFFFF] {
+    var s : base.u32
+    s = (((this.above[args.k] as base.u32) * (32 - args.sh)) +
+        ((this.above[args.k + 1] as base.u32) * args.sh) + 16) >> 5
+    return s.min(no_more_than: 0xFFFF)
+}
+
+pri func intra_predictor.tap2_left(k: base.u32[..= 158], sh: base.u32[..= 31]) base.u32[..= 0xFFFF] {
+    var s : base.u32
+    s = (((this.left[args.k] as base.u32) * (32 - args.sh)) +
+        ((this.left[args.k + 1] as base.u32) * args.sh) + 16) >> 5
+    return s.min(no_more_than: 0xFFFF)
+}

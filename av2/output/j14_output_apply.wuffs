@@ -1,0 +1,109 @@
+// Apply a half-open range of whole luma stripe numbers. Plane 1 and
+// plane 2 require the unmodified cropped luma and must happen before
+// plane 0. Byte pitches may differ between planes. The width and height
+// in prepare refer to the displayed crop. The source samples are already
+// reconstructed at the declared bit depth, stored as little-endian u16.
+pub func output_grain.apply!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
+        luma: roslice base.u8, y_pitch: base.u64, first: base.u32, end: base.u32) base.status {
+    var p : base.u32
+    var w : base.u32
+    var h : base.u32
+    var sx : base.u32
+    var sy : base.u32
+    var bw : base.u32
+    var bh : base.u32
+    var y : base.u32
+    var x : base.u32
+    var k : base.u32
+    var r : base.u32
+    var r_up : base.u32
+    var u : base.u32
+    var west : base.u32
+    var north : base.u32
+    var cur : base.u32
+    var corner : base.u32
+    var valid : base.bool
+    var span : base.u64
+
+    if (args.plane >= this.planes) or (args.plane > 2) or (args.first > args.end) or
+            (args.end > this.stripe_count()) or (args.end > 4096) {
+        return "#bad AV2 call sequence"
+    }
+    p = args.plane
+    if (args.first == args.end) or (not this.enabled[p]) {
+        return ok
+    }
+    if p <> 0 {
+        sx = this.sub_x & 1
+        sy = this.sub_y & 1
+    }
+    w = (this.width ~mod+ sx) >> (sx & 1)
+    h = (this.height ~mod+ sy) >> (sy & 1)
+    if (w == 0) or (w > 65536) or (h == 0) or (h > 65536) or
+            ((this.size <> 16) and (this.size <> 32)) {
+        return "#bad AV2 call sequence"
+    }
+    span = (w as base.u64) * 2
+    if (args.pitch < span) or (args.pitch > 0xFFFFFFFF) {
+        return "#short AV2 output buffer"
+    }
+    if args.dst.length() < ((((h - 1) as base.u64) * args.pitch) + span) {
+        return "#short AV2 output buffer"
+    }
+    if p > 0 {
+        span = (this.width as base.u64) * 2
+        if (args.y_pitch < span) or (args.y_pitch > 0xFFFFFFFF) {
+            return "#short AV2 output buffer"
+        }
+        if (this.height == 0) or (this.height > 65536) {
+            return "#bad AV2 call sequence"
+        }
+        if args.luma.length() < ((((this.height - 1) as base.u64) * args.y_pitch) + span) {
+            return "#short AV2 output buffer"
+        }
+    }
+
+    bw = this.size >> (sx & 1)
+    bh = this.size >> (sy & 1)
+    k = args.first
+    while k < 4096 {
+        if k >= args.end {
+            break
+        }
+        y = k ~mod* this.size
+        r = this.stripe_seed(y: y)
+        if this.overlap and (k > 0) {
+            r_up = this.stripe_seed(y: y ~mod- this.size)
+        }
+        x = 0
+        west = 0
+        corner = 0
+        while x < 65536 {
+            if x >= w {
+                break
+            }
+            u = this.patch(seed: r, sx: sx & 1, sy: sy & 1)
+            cur = u & 8191
+            r = u >> 16
+            north = 0
+            if this.overlap and (k > 0) {
+                u = this.patch(seed: r_up, sx: sx & 1, sy: sy & 1)
+                north = (u & 8191) ~mod+ (bh ~mod* 82)
+                r_up = u >> 16
+            }
+            valid = this.block!(p: p.min(no_more_than: 2), sx: sx & 1, sy: sy & 1, dst: args.dst,
+                    pitch: args.pitch, luma: args.luma, y_pitch: args.y_pitch,
+                    x: x, y: y >> (sy & 1), width: w, height: h,
+                    cur: cur, west: west, north: north, corner: corner)
+            if not valid {
+                return "#short AV2 output buffer"
+            }
+            west = cur ~mod+ bw
+            corner = north ~mod+ bw
+            x ~mod+= bw
+        }
+        k ~mod+= 1
+    }
+    return ok
+}
+

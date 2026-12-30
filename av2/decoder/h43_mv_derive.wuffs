@@ -1,0 +1,251 @@
+// §7.12.2.14–18. Derived and single-reference scratch queues have
+// independent comparison budgets and stay in producer order.
+pri func mv_state.stack_sub_mv!(wb: roslice base.u8, row: base.i32, col: base.i32,
+        src: base.u32[..= 1], dst: base.u32[..= 1], use_global: base.bool) {
+    var r : base.u32
+    var m : base.u32
+    var s : base.u32
+    if args.use_global {
+        r = this.mi_ref(wb: args.wb, row: args.row, col: args.col, list: args.src)
+        m = this.mi_byte(wb: args.wb, row: args.row, col: args.col, field: MVS_YMODE)
+        s = this.mi_size_at(wb: args.wb, row: args.row, col: args.col)
+        if (r <> TIP_FRAME) and this.mf_is_global_mv_cand(mode: m, size: s, r: r) {
+            this.t_cand_mvs[args.dst][0] = this.global_mvs[args.dst][0]
+            this.t_cand_mvs[args.dst][1] = this.global_mvs[args.dst][1]
+            return nothing
+        }
+    }
+    this.t_cand_mvs[args.dst][0] = this.mi_mv(wb: args.wb, row: args.row, col: args.col,
+            field: MVS_SUB_MVS, list: args.src, comp: 0)
+    this.t_cand_mvs[args.dst][1] = this.mi_mv(wb: args.wb, row: args.row, col: args.col,
+            field: MVS_SUB_MVS, list: args.src, comp: 1)
+}
+
+// V3: stack_sub_mv! for the record offset o == this.rec(row: row, col: col)
+// of the candidate. Same body; each mi_X(row: args.row, col: args.col)
+// read is its rec_X(o: args.o) twin (h44), which returns the same value
+// (see the V3 comment in h44). The stores between the reads go to
+// t_cand_mvs only, which neither wb nor rec( ) depends on. So it writes
+// exactly what stack_sub_mv!(row: row, col: col) writes. Callers: h44
+// stack_single / stack_point and stack_derived_pair below; stack_derived_tip
+// (TIP only) keeps stack_sub_mv!.
+// V11: read the candidate's YMode first; RefFrame and MiSize only when
+// the global test can pass. Proof: mf_is_global_mv_cand (h88:57-68)
+// returns false, before it uses size or r, whenever mode is neither
+// GLOBALMV nor GLOBAL_GLOBALMV, so then `(r <> TIP_FRAME) and
+// mf_is_global_mv_cand(...)` is false whatever r and s hold. rec_ref,
+// rec_byte and rec_size (h44) are pure reads of the roslice wb at o and
+// nothing is written between them, so their order does not matter, and
+// r / s are read only by that test. So for any other mode the skipped
+// reads change nothing: the same rec_mv stores to t_cand_mvs follow. For
+// GLOBALMV / GLOBAL_GLOBALMV the same three reads and the same test run.
+// Kill switch: `v11 = false`.
+pri func mv_state.stack_sub_mv_o!(wb: roslice base.u8, o: base.u64,
+        src: base.u32[..= 1], dst: base.u32[..= 1], use_global: base.bool) {
+    var r : base.u32
+    var m : base.u32
+    var s : base.u32
+    var v11 : base.bool
+    v11 = true
+    if args.use_global {
+        m = this.rec_byte(wb: args.wb, o: args.o, field: MVS_YMODE)
+        if (not v11) or (m == GLOBALMV) or (m == GLOBAL_GLOBALMV) {
+            r = this.rec_ref(wb: args.wb, o: args.o, list: args.src)
+            s = this.rec_size(wb: args.wb, o: args.o)
+            if (r <> TIP_FRAME) and this.mf_is_global_mv_cand(mode: m, size: s, r: r) {
+                this.t_cand_mvs[args.dst][0] = this.global_mvs[args.dst][0]
+                this.t_cand_mvs[args.dst][1] = this.global_mvs[args.dst][1]
+                return nothing
+            }
+        }
+    }
+    this.t_cand_mvs[args.dst][0] = this.rec_mv(wb: args.wb, o: args.o,
+            field: MVS_SUB_MVS, list: args.src, comp: 0)
+    this.t_cand_mvs[args.dst][1] = this.rec_mv(wb: args.wb, o: args.o,
+            field: MVS_SUB_MVS, list: args.src, comp: 1)
+}
+
+pri func mv_state.stack_derived_add!(both: base.bool) {
+    var i : base.u32
+    var n : base.u32
+    n = this.derived_mv_count
+    if (n >= 4) and args.both {
+        return nothing
+    }
+    if this.derived_prune_count < MAX_DR_PR_NUM {
+        i = 0
+        while i < 4 {
+            if i >= n {
+                break
+            }
+            if this.derived_prune_count < 65535 {
+                this.derived_prune_count += 1
+            }
+            if (this.derived_stack_mv[i][0][0] == this.t_cand_mvs[0][0]) and
+                    (this.derived_stack_mv[i][0][1] == this.t_cand_mvs[0][1]) and
+                    ((not args.both) or ((this.derived_stack_mv[i][1][0] == this.t_cand_mvs[1][0]) and
+                    (this.derived_stack_mv[i][1][1] == this.t_cand_mvs[1][1]))) {
+                return nothing
+            }
+            i += 1
+        }
+    }
+    if n < 4 {
+        this.derived_stack_mv[n][0][0] = this.t_cand_mvs[0][0]
+        this.derived_stack_mv[n][0][1] = this.t_cand_mvs[0][1]
+        if args.both {
+            this.derived_stack_mv[n][1][0] = this.t_cand_mvs[1][0]
+            this.derived_stack_mv[n][1][1] = this.t_cand_mvs[1][1]
+        }
+        this.derived_mv_count = n + 1
+    }
+}
+
+// Input is a single vector in t_cand_mvs[0]. A trajectory can derive
+// either or both lists. The probe leaves scratch unchanged on failure.
+pri func mv_state.stack_trajectory!(wb: roslice base.u8, ref: base.u32, both: base.bool) base.bool {
+    var x : base.u32
+    var y : base.u32
+    var k : base.u32
+    var d : base.i64[-0x1_0000_0000 ..= 0x1_0000_0000]
+    var m : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    if (not this.enable_mv_traj) or (not this.use_ref_frame_mvs) {
+        return false
+    }
+    y = this.mi_row >> 1
+    x = this.mi_col >> 1
+    if (not this.traj_valid(wb: args.wb, src: args.ref, y8: y, x8: x)) or
+            (not this.traj_valid(wb: args.wb, src: this.ref_frame[0], y8: y, x8: x)) or
+            (args.both and (not this.traj_valid(wb: args.wb, src: this.ref_frame[1], y8: y, x8: x))) {
+        return false
+    }
+    k = 0
+    while k < 2 {
+        d = (this.t_cand_mvs[0][k] as base.i64) -
+                (this.traj_mv(wb: args.wb, src: args.ref, y8: y, x8: x, comp: k) as base.i64)
+        m = this.traj_mv(wb: args.wb, src: this.ref_frame[0], y8: y, x8: x, comp: k) as base.i64
+        this.t_cand_mvs[0][k] = this.clip_mv(v: d + m)
+        if args.both {
+            m = this.traj_mv(wb: args.wb, src: this.ref_frame[1], y8: y, x8: x, comp: k) as base.i64
+            this.t_cand_mvs[1][k] = this.clip_mv(v: d + m)
+        }
+        k += 1
+    }
+    return true
+}
+
+pri func mv_state.stack_derived_single!(wb: roslice base.u8, ref: base.u32) {
+    var a : base.i64[-0x8000_0000 ..= 0x8000_0000]
+    var b : base.i64[-0x8000_0000 ..= 0x8000_0000]
+    var projected : base.bool
+    projected = this.stack_trajectory!(wb: args.wb, ref: args.ref, both: false)
+    if not projected {
+        a = this.fdist(r: this.ref_frame[0]) as base.i64
+        b = this.fdist(r: args.ref) as base.i64
+        if (a < 0) and (b < 0) {
+            a = 0 - a
+            b = 0 - b
+        } else if (a <= 0) or (b <= 0) {
+            return nothing
+        }
+        this.get_mv_projection!(mv0: this.t_cand_mvs[0][0], mv1: this.t_cand_mvs[0][1],
+                numerator: this.limit_i32(v: a), denominator: this.limit_i32(v: b))
+        this.t_cand_mvs[0][0] = this.t_mv[0]
+        this.t_cand_mvs[0][1] = this.t_mv[1]
+    }
+    this.stack_derived_add!(both: false)
+}
+
+pri func mv_state.stack_derived_tip!(wb: roslice base.u8, row: base.i32, col: base.i32) {
+    var y : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var x : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    this.stack_sub_mv!(wb: args.wb, row: args.row, col: args.col, src: 0, dst: 0, use_global: false)
+    this.stack_sub_mv!(wb: args.wb, row: args.row, col: args.col, src: 1, dst: 1, use_global: false)
+    this.get_tip_offsets!()
+    y = this.t_cand_mvs[0][0] as base.i64
+    x = this.t_cand_mvs[0][1] as base.i64
+    this.get_mv_projection!(mv0: this.limit_i32(v: y - (this.t_cand_mvs[1][0] as base.i64)),
+            mv1: this.limit_i32(v: x - (this.t_cand_mvs[1][1] as base.i64)),
+            numerator: this.t_tip_past_offset, denominator: this.t_tip_ref_offset)
+    this.t_cand_mvs[0][0] = this.clip_mv(v: y - (this.t_mv[0] as base.i64))
+    this.t_cand_mvs[0][1] = this.clip_mv(v: x - (this.t_mv[1] as base.i64))
+    this.stack_derived_add!(both: false)
+}
+
+// V3: o is this.rec(row, col) of the candidate (was row: / col:, used only
+// by the stack_sub_mv! calls, now stack_sub_mv_o!). Only caller: h44
+// stack_point.
+pri func mv_state.stack_derived_pair!(wb: roslice base.u8, o: base.u64, a: base.u32, b: base.u32) {
+    var k : base.u32
+    var r : base.u32
+    var src : base.u32[..= 1]
+    var dst : base.u32[..= 1]
+    var other : base.u32[..= 1]
+    var valid : base.bool
+    if this.enable_mv_traj and this.use_ref_frame_mvs and (this.ref_frame[0] <> this.ref_frame[1]) {
+        k = 0
+        while k < 2 {
+            r = args.a
+            if k <> 0 {
+                r = args.b
+            }
+            if r < TIP_FRAME {
+                this.stack_sub_mv_o!(wb: args.wb, o: args.o, src: k, dst: 0, use_global: false)
+                valid = this.stack_trajectory!(wb: args.wb, ref: r, both: true)
+                if valid {
+                    this.stack_derived_add!(both: true)
+                }
+            }
+            k += 1
+        }
+    }
+    if (args.a == this.ref_frame[0]) or (args.b == this.ref_frame[0]) {
+        dst = 0
+    } else if (args.a == this.ref_frame[1]) or (args.b == this.ref_frame[1]) {
+        dst = 1
+    } else {
+        return nothing
+    }
+    other = dst ^ 1
+    r = this.ref_frame[dst]
+    if args.a <> r {
+        src = 1
+    }
+    this.stack_sub_mv_o!(wb: args.wb, o: args.o, src: src, dst: dst, use_global: true)
+    k = 0
+    while k < 4 {
+        if (k >= this.single_mv_count) or (this.derived_mv_count >= 4) {
+            break
+        }
+        if this.single_ref_frame[k] == this.ref_frame[other] {
+            this.t_cand_mvs[other][0] = this.single_mv[k][0]
+            this.t_cand_mvs[other][1] = this.single_mv[k][1]
+            this.stack_derived_add!(both: true)
+            break
+        }
+        k += 1
+    }
+    if this.single_prune_count < MAX_DR_PR_NUM {
+        k = 0
+        while k < 4 {
+            if k >= this.single_mv_count {
+                break
+            }
+            if this.single_prune_count < 65535 {
+                this.single_prune_count += 1
+            }
+            if (this.single_ref_frame[k] == r) and (this.single_mv[k][0] == this.t_cand_mvs[dst][0]) and
+                    (this.single_mv[k][1] == this.t_cand_mvs[dst][1]) {
+                return nothing
+            }
+            k += 1
+        }
+    }
+    k = this.single_mv_count
+    if k < 4 {
+        this.single_ref_frame[k] = r.min(no_more_than: 255)
+        this.single_mv[k][0] = this.t_cand_mvs[dst][0]
+        this.single_mv[k][1] = this.t_cand_mvs[dst][1]
+        this.single_mv_count = k + 1
+    }
+}

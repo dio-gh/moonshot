@@ -1,0 +1,160 @@
+// AV2 §7.21 to native planes. Input is one restored picture,
+// before display cropping and grain. Strides are in u16 samples, like
+// frame_store and the loop filters. The workspace is caller owned and
+// must be disjoint from all decoder cells and pending output pictures.
+pub struct output_frame?(
+    with_grain : base.bool,
+    ready : base.bool,
+    complete : base.bool,
+) + (
+    crop : output_crop,
+    grain : output_grain,
+    layout : player_layout,
+)
+
+// Resolve picture geometry and grain separately. For mixed show-existing
+// the picture belongs to the reference, the grain model to the current
+// frame. Copy the resolved model to grain.model before requesting grain.
+pub func output_frame.prepare!(src_width: base.u32, src_height: base.u32,
+        left: base.u32, top: base.u32, width: base.u32, height: base.u32,
+        sub_x: base.u32, sub_y: base.u32, depth: base.u32, planes: base.u32,
+        with_grain: base.bool, seed: base.u16) base.status {
+    var st : base.status
+
+    this.ready = false
+    this.complete = false
+    st = this.crop.prepare!(src_width: args.src_width, src_height: args.src_height,
+            left: args.left, top: args.top, width: args.width, height: args.height,
+            sub_x: args.sub_x, sub_y: args.sub_y, depth: args.depth, planes: args.planes)
+    if not st.is_ok() {
+        return st
+    }
+    st = this.layout.prepare!(width: args.width, height: args.height, planes: args.planes,
+            sub_x: args.sub_x, sub_y: args.sub_y, depth: args.depth)
+    if not st.is_ok() {
+        return st
+    }
+    this.with_grain = args.with_grain
+    if args.with_grain {
+        st = this.grain.prepare!(width: args.width, height: args.height,
+                sub_x: args.sub_x, sub_y: args.sub_y, depth: args.depth,
+                planes: args.planes, seed: args.seed)
+        if not st.is_ok() {
+            return st
+        }
+    }
+    this.ready = true
+    return ok
+}
+
+pub func output_frame.workspace_len() base.u64 {
+    if not this.ready {
+        return 0
+    }
+    return this.layout.workspace_len()
+}
+
+pub func output_frame.output_len() base.u64 {
+    if (not this.ready) and (not this.complete) {
+        return 0
+    }
+    return this.layout.output_len()
+}
+
+pub func output_frame.host_layout() base.u32 {
+    return this.layout.host_layout()
+}
+
+// Copy to a bounded plane in the staging area before applying any grain.
+// The caller may pass empty chroma slices for monochrome.
+pri func output_frame.copy_plane!(pixels: slice base.u8, plane: base.u32,
+        src: roslice base.u8, stride: base.u32) base.status {
+    var st : base.status
+    var offset : base.u64
+    var n : base.u64
+    var dst : slice base.u8
+
+    offset = this.layout.stage_offset(plane: args.plane)
+    n = this.crop.plane_len(plane: args.plane)
+    if offset > args.pixels.length() {
+        return "#short AV2 output buffer"
+    }
+    dst = args.pixels[offset ..]
+    if n > dst.length() {
+        return "#short AV2 output buffer"
+    }
+    st = this.crop.copy!(plane: args.plane, dst: dst[.. n],
+            pitch: this.layout.stage_pitch(plane: args.plane),
+            src: args.src, src_pitch: (args.stride as base.u64) * 2)
+    return st
+}
+
+// Write one picture. Use a fresh prepare per event, including rewrites
+// of the same pixels with a different seed. Only the first output_len()
+// bytes are publishable, and only if the entire operation succeeds.
+pub func output_frame.write!(pixels: slice base.u8,
+        y: roslice base.u8, y_stride: base.u32,
+        cb: roslice base.u8, cb_stride: base.u32,
+        cr: roslice base.u8, cr_stride: base.u32) base.status {
+    var st : base.status
+    var p : base.u32
+    var n : base.u64
+    var offset : base.u64
+    var dst : slice base.u8
+    var luma : roslice base.u8
+
+    if not this.ready {
+        return "#bad AV2 call sequence"
+    }
+    if this.layout.workspace_len() > args.pixels.length() {
+        return "#short AV2 output buffer"
+    }
+    st = this.copy_plane!(pixels: args.pixels, plane: 0, src: args.y, stride: args.y_stride)
+    if not st.is_ok() {
+        return st
+    }
+    if this.crop.planes == 3 {
+        st = this.copy_plane!(pixels: args.pixels, plane: 1, src: args.cb, stride: args.cb_stride)
+        if not st.is_ok() {
+            return st
+        }
+        st = this.copy_plane!(pixels: args.pixels, plane: 2, src: args.cr, stride: args.cr_stride)
+        if not st.is_ok() {
+            return st
+        }
+    }
+    if this.with_grain {
+        // Chroma scaling reads the original cropped Y. Synthesize Y last.
+        n = this.crop.plane_len(plane: 0)
+        if n > args.pixels.length() {
+            return "#short AV2 output buffer"
+        }
+        luma = args.pixels[.. n]
+        p = this.crop.planes
+        while p > 0 {
+            p -= 1
+            if p == 0 {
+                luma = luma[.. 0]
+            }
+            offset = this.layout.stage_offset(plane: p)
+            n = this.crop.plane_len(plane: p)
+            if offset > args.pixels.length() {
+                return "#short AV2 output buffer"
+            }
+            dst = args.pixels[offset ..]
+            if n > dst.length() {
+                return "#short AV2 output buffer"
+            }
+            st = this.grain.apply!(plane: p, dst: dst[.. n], pitch: this.layout.stage_pitch(plane: p),
+                    luma: luma, y_pitch: this.layout.stage_pitch(plane: 0),
+                    first: 0, end: this.grain.stripe_count())
+            if not st.is_ok() {
+                return st
+            }
+        }
+    }
+    st = this.layout.finish!(pixels: args.pixels)
+    this.complete = st.is_ok()
+    this.ready = false
+    return st
+}

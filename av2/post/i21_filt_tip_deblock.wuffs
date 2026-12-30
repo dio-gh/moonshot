@@ -1,0 +1,196 @@
+// AV2 1.0 §7.16 Deblocking filter for TIP process.
+//
+// This reuses the §7.17.3 filter maximum width, §7.17.7.2 filter choice and
+// §7.17.7.1 sample filtering implementations of i20_filt_deblock.wuffs.
+// The thresholds come from the frame-level base_q_idx (and, for chroma,
+// DeltaQ{U,V}Ac + BaseUVAcDeltaQ) given to set_deblock_params?.
+
+// max_width_pos is maxWidthPos of §7.17.3.
+pri func filt_loop_filter.max_width_pos(pl: base.u32[..= 2], filter_size: base.u32[..= 0xFF]) base.u32[..= 8] {
+    if args.filter_size <= 4 {
+        return 1
+    } else if args.filter_size == 8 {
+        return 3
+    } else if args.filter_size == 16 {
+        if args.pl <> 0 {
+            return 4
+        }
+        return 6
+    }
+    if args.pl <> 0 {
+        return 4
+    }
+    return 8
+}
+
+// max_width_neg is maxWidthNeg of §7.17.3.
+pri func filt_loop_filter.max_width_neg(pl: base.u32[..= 2], max_pos: base.u32[..= 8], sb_edge: base.bool) base.u32[..= 8] {
+    if args.sb_edge {
+        if args.pl <> 0 {
+            return args.max_pos.min(no_more_than: 2)
+        }
+        return args.max_pos.min(no_more_than: 6)
+    }
+    return args.max_pos
+}
+
+// tip_deblock_plane? applies §7.16 to one plane (call it for plane = 0 ..
+// NumPlanes - 1).
+//  - samples, stride: CurrFrame[ plane ] (modified in place).
+//  - tip_block_size: Block_Width[ tipSize ] in luma samples, i.e. 8 when
+//    enable_tip_refinemv && TipInterpFilter == EIGHTTAP_SHARP (BLOCK_8X8)
+//    and 16 otherwise (BLOCK_16X16).
+// set_frame_geometry?, set_tiles? and set_deblock_params? must have been
+// called; apply_deblocking_filter is not consulted by §7.16.
+pub func filt_loop_filter.tip_deblock_plane?(plane: base.u32, samples: slice base.u8, stride: base.u32,
+        tip_block_size: base.u32) {
+    var status : base.status
+    status = this.tip_deblock_plane_sync!(plane: args.plane, samples: args.samples,
+            stride: args.stride, tip_block_size: args.tip_block_size)
+    return status
+}
+
+pri func filt_loop_filter.tip_deblock_plane_sync!(plane: base.u32, samples: slice base.u8, stride: base.u32,
+        tip_block_size: base.u32) base.status {
+    var pl : base.u32[..= 2]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var pw : base.u32[..= 0x1_0000]
+    var ph : base.u32[..= 0x1_0000]
+    var delta_b : base.u32[..= 2048]
+    var bfl_b : base.u32[..= 4096]
+    var t : base.u32[..= 4096]
+    var li : base.u32[..= 599]
+    var q_thr : base.u32[..= 0xFFFF]
+    var side : base.u32[..= 0xFFFF]
+    var tbs : base.u32[..= 16]
+    var sw : base.u32[..= 16]
+    var sh : base.u32[..= 16]
+    var x : base.u32
+    var y : base.u32
+    var mi : base.u32
+    var edge : base.bool
+    var max_pos : base.u32[..= 8]
+    var max_neg : base.u32[..= 8]
+    var width : base.u32[..= 8]
+    var pos : base.u64
+    var st : base.u64
+    var i : base.u32
+    var max_val : base.u32[..= 0xFFFF]
+
+    if (not this.have_geometry) or (not this.have_tiles) or (not this.have_deblock) {
+        return "#filt not configured"
+    }
+    if args.plane >= this.num_planes {
+        return "#filt bad argument"
+    }
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    if (args.tip_block_size <> 8) and (args.tip_block_size <> 16) {
+        return "#filt bad argument"
+    }
+    if args.stride > 0x10_0000 {
+        return "#filt bad argument"
+    }
+    pl = args.plane
+    if pl > 0 {
+        sub_x = this.sub_x
+        sub_y = this.sub_y
+    }
+    pw = (this.mi_cols * 4) >> sub_x
+    ph = (this.mi_rows * 4) >> sub_y
+    if not this.plane_size_ok(n: args.samples.length(), stride: args.stride, w: pw, h: ph) {
+        return "#filt buffer too small"
+    }
+    st = args.stride as base.u64
+    max_val = ((1 as base.u32) << (this.bd8 + 8)) - 1
+
+    // baseFilterLevel, then qThr and side as in §7.17.5. The lookup index
+    // is baseFilterLevel + FILT_LVL_BIAS clamped to the table: below -128
+    // and above 471 both outputs are constant (get_q clips to [1, MaxQ] and
+    // qInd clips to [0, MAX_SIDE_TABLE - 1]), so the clamp is exact.
+    delta_b = 1024
+    if pl == 1 {
+        delta_b = this.df_delta_u_biased
+    } else if pl == 2 {
+        delta_b = this.df_delta_v_biased
+    }
+    bfl_b = this.base_q_idx + delta_b
+    li = 0
+    if bfl_b > 896 {
+        t = bfl_b - 896
+        li = t.min(no_more_than: 599)
+    }
+    q_thr = this.lut_q_thr[li] as base.u32
+    side = this.lut_side[li] as base.u32
+
+    tbs = args.tip_block_size.min(no_more_than: 16)
+    sw = tbs >> sub_x
+    sh = tbs >> sub_y
+
+    // Vertical edges.
+    y = 0
+    while y < ph {
+        x = sw
+        while x < pw {
+            // is_vert_tile_edge( x, subX ).
+            mi = (x ~mod<< sub_x) >> 2
+            edge = (this.col_start_of[mi & 16383] as base.u32) == mi
+            if (not this.no_lf_across_tiles) or (not edge) {
+                max_pos = this.max_width_pos(pl: pl, filter_size: sw)
+                max_neg = this.max_width_neg(pl: pl, max_pos: max_pos, sb_edge: edge)
+                pos = ((y as base.u64) ~mod* st) ~mod+ (x as base.u64)
+                width = this.filter_choice!(samples: args.samples, pos: pos, step: 1, line: st,
+                        q_thr: q_thr, side_thr: side, max_neg: max_neg, max_pos: max_pos)
+                if width > 0 {
+                    i = 0
+                    while i < 4 {
+                        this.sample_filter!(samples: args.samples, pos: pos, step: 1,
+                                q_thr: q_thr, max_neg: width.min(no_more_than: max_neg),
+                                max_pos: width.min(no_more_than: max_pos),
+                                prev_lossless: false, curr_lossless: false, max_val: max_val)
+                        pos ~mod+= st
+                        i += 1
+                    }
+                }
+            }
+            x ~mod+= sw
+        }
+        y ~mod+= 4
+    }
+
+    // Horizontal edges.
+    x = 0
+    while x < pw {
+        y = sh
+        while y < ph {
+            // is_horz_tile_edge( y, subY ).
+            mi = (y ~mod<< sub_y) >> 2
+            edge = (this.row_start_of[mi & 16383] as base.u32) == mi
+            if (not this.no_lf_across_tiles) or (not edge) {
+                // horz64Edge.
+                edge = ((y ~mod<< sub_y) & 63) == 0
+                max_pos = this.max_width_pos(pl: pl, filter_size: sh)
+                max_neg = this.max_width_neg(pl: pl, max_pos: max_pos, sb_edge: edge)
+                pos = ((y as base.u64) ~mod* st) ~mod+ (x as base.u64)
+                width = this.filter_choice!(samples: args.samples, pos: pos, step: st, line: 1,
+                        q_thr: q_thr, side_thr: side, max_neg: max_neg, max_pos: max_pos)
+                if width > 0 {
+                    i = 0
+                    while i < 4 {
+                        this.sample_filter!(samples: args.samples, pos: pos, step: st,
+                                q_thr: q_thr, max_neg: width.min(no_more_than: max_neg),
+                                max_pos: width.min(no_more_than: max_pos),
+                                prev_lossless: false, curr_lossless: false, max_val: max_val)
+                        pos ~mod+= 1
+                        i += 1
+                    }
+                }
+            }
+            y ~mod+= sh
+        }
+        x ~mod+= 4
+    }
+    return ok
+}

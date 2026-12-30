@@ -1,0 +1,636 @@
+// AV2 §7.17–§7.20. The work maps are borrowed from the TIP cell on
+// non-TIP pictures. A cell holds at least 32 bytes per padded MI and this
+// layout requires at most 28. No allocation, no extra frame lifetime.
+//
+// Map unit = wb_rows4 * wb_cols4 bytes. Offsets in units:
+// 0/1 segment IDs, 2 skips, 3 regions, 4 LrTxSkip (unpadded), 5 MiSizes,
+// 6 Q, 8/10 row and column bases, 12 TxSizes, 13/15 TxRow/ColBase,
+// 17 SubPuSize, 18/20 SubPuRowBase and SubPuColBase. 5..22 are
+// reused for the next plane. 27 records BRU modes at SB origins.
+// Work maps never overlap samples.
+// PM1 (post-night): when both chroma planes are deblocked and the cell
+// holds 27 units, plane 2's TxSizes / TxRowBase / TxColBase go to units
+// 22 / 23 / 25 during the plane 1 pass (see post_continue!).
+
+pri const POST_BRU_MAP : base.u64 = 27
+
+// §5.20.2.1 assigns BruModes only at superblock origins. Deblocking
+// rounds down to the containing superblock and CCSO grid spacing is
+// always a multiple of the superblock size. Never read unassigned MI
+// bytes or allocate a second map for paired chroma.
+pri func decoder.post_bru_modes!(wb: roslice base.u8, modes: slice base.u8) base.status {
+    var sb : base.u32[..= 64]
+    var r : base.u32
+    var c : base.u32
+    var pos : base.u64
+    var v : base.u32
+    sb = this.tile.sb_size4
+    if (sb < 16) or (this.tile.mi_cols > this.tile.wb_cols4) or (this.tile.mi_rows > this.tile.wb_rows4) {
+        return "#bad AV2 call sequence"
+    }
+    while r < this.tile.mi_rows {
+        c = 0
+        while c < this.tile.mi_cols {
+            if (r >= 16384) or (c >= 16384) {
+                return "#bad AV2 call sequence"
+            }
+            pos = ((r as base.u64) * (this.tile.wb_cols4 as base.u64)) + (c as base.u64)
+            if pos >= args.modes.length() {
+                return "#short AV2 output buffer"
+            }
+            v = this.tile.mi_get(wb: args.wb, row: r, col: c, field: MI_OFF_BRU_MODE)
+            if v > BRU_ACTIVE {
+                return "#bad AV2 bitstream"
+            }
+            args.modes[pos] = v as base.u8
+            c ~sat+= sb
+        }
+        r ~sat+= sb
+    }
+    return ok
+}
+
+// §7.13.3.15. Call only if the predicted region differs in size from
+// the whole PU. Coordinates and dimensions are in plane samples. A
+// subunit fits within a superblock; each MI records distances to its
+// base so even a 16K-MI-wide picture needs only a byte per coordinate.
+pri func decoder.post_mark_subpu!(wb: slice base.u8, plane: base.u32[..= 2],
+        x: base.u32, y: base.u32, w: base.u32, h: base.u32) base.status {
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var top : base.u32
+    var left : base.u32
+    var nr : base.u32
+    var nc : base.u32
+    var r : base.u32
+    var c : base.u32
+    var tag : base.u64[..= 60]
+    var tx : base.u32
+    var off : base.u64
+    if not this.fh.allow_df_sub_pu {
+        return ok
+    }
+    if args.plane >= this.seq.num_planes {
+        return "#bad AV2 call sequence"
+    }
+    tag = MI_OFF_SUBPU_Y
+    if args.plane > 0 {
+        sx = this.seq.subsampling_x
+        sy = this.seq.subsampling_y
+        tag = MI_OFF_SUBPU_C
+    }
+    tx = this.coeff.find_tx_size(w: args.w, h: args.h)
+    if tx >= 25 {
+        return "#unsupported AV2 feature"
+    }
+    top = args.y >> (2 - sy)
+    left = args.x >> (2 - sx)
+    nr = args.h >> (2 - sy)
+    nc = args.w >> (2 - sx)
+    if (nr > 64) or (nc > 64) or ((top + nr) > this.tile.wb_rows4) or ((left + nc) > this.tile.wb_cols4) {
+        return "#bad AV2 bitstream"
+    }
+    while (r < nr) and (r < 64) {
+        c = 0
+        while (c < nc) and (c < 64),
+                inv r < 64,
+        {
+            off = this.tile.mi_offset(row: top ~sat+ r, col: left ~sat+ c) ~sat+ tag
+            if (off >= args.wb.length()) or ((off ~sat+ 1) >= args.wb.length()) or
+                    ((off ~sat+ 2) >= args.wb.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.wb[off] = ((tx & 31) + 1) as base.u8
+            args.wb[off ~sat+ 1] = r as base.u8
+            args.wb[off ~sat+ 2] = c as base.u8
+            c ~sat+= 1
+        }
+        r ~sat+= 1
+    }
+    return ok
+}
+
+pri func decoder.post_geometry!(maps: slice base.u8) base.status {
+    var status : base.status
+    var sb : base.u32[..= 8]
+    var i : base.u32
+    var off : base.u64
+    var col : slice base.u8
+    var row : slice base.u8
+    var mask : base.u32
+
+    if args.maps.length() < 260 {
+        return "#short AV2 output buffer"
+    }
+    if this.fh.sb_size == BLOCK_256X256 {
+        sb = 8
+    } else if this.fh.sb_size == BLOCK_128X128 {
+        sb = 7
+    } else if this.fh.sb_size == BLOCK_64X64 {
+        sb = 6
+    } else {
+        return "#bad AV2 bitstream"
+    }
+    status = this.loopf.set_frame_geometry_sync!(mi_rows: this.fh.mi_rows, mi_cols: this.fh.mi_cols,
+            subsampling_x: this.seq.subsampling_x, subsampling_y: this.seq.subsampling_y,
+            num_planes: this.seq.num_planes, bit_depth: this.seq.bit_depth, sb_size_log2: sb,
+            disable_loopfilters_across_tiles: this.seq.disable_loopfilters_across_tiles,
+            use_bru: this.fh.use_bru)
+    if not status.is_ok() {
+        return status
+    }
+    while i <= 64 {
+        off = (i as base.u64) * 2
+        if (off > args.maps.length()) or ((off + 130) > args.maps.length()) {
+            return "#short AV2 output buffer"
+        }
+        col = args.maps[off ..]
+        row = args.maps[off + 130 ..]
+        if (col.length() < 2) or (row.length() < 2) {
+            return "#short AV2 output buffer"
+        }
+        col.poke_u16le!(a: this.fh.mi_col_starts[i] as base.u16)
+        row.poke_u16le!(a: this.fh.mi_row_starts[i] as base.u16)
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        if this.fh.lossless_array[i] <> 0 {
+            mask |= (1 as base.u32) << i
+        }
+        this.loopf.set_segment_lossless!(segment_id: i, lossless: this.fh.lossless_array[i] <> 0)
+        i += 1
+    }
+    // The public nested setter intentionally does nothing before its C
+    // initialization. A missed setup must never silently filter lossless MI.
+    if this.loopf.lossless_mask <> mask {
+        return "#bad AV2 call sequence"
+    }
+    if args.maps.length() < 260 {
+        return "#short AV2 output buffer"
+    }
+    status = this.loopf.set_tiles_sync!(col_starts: args.maps[.. 130], tile_cols: this.fh.tile_cols,
+            row_starts: args.maps[130 .. 260], tile_rows: this.fh.tile_rows)
+    return status
+}
+
+// Read interleaved records in raster order. Convert origin flags to
+// absolute bases by carrying the last marked column to the right and
+// the last marked row down, including transforms split within a block.
+// PS1: TxRowBase carry at the first row r > 0 of a span, from the
+// read-only records alone. The serial pass writes, at MI (q, c) of its
+// unit, Y(q) = q if q == 0 or (record (q, c) byte k) & 64 <> 0, else
+// Y(q - 1) read back from the row above. Every such value is < 16384 (the
+// pass fails at r >= 16384 before writing), so the "& 16383" of the read
+// is the identity and Y(r - 1) is the largest q <= r - 1 that is 0 or has
+// the mark: what this scan returns. i is the record index of (r, c) and
+// k the record byte (MI_OFF_TC_LF_TX_SIZE + plane). The caller has
+// checked wb.length() >= 64n, so the record bytes read here (index < i)
+// are in range and the "off >= length" exit is never taken.
+pri func decoder.post_maps_above(wb: roslice base.u8, i: base.u64, r: base.u32, k: base.u64) base.u32 {
+    var rr : base.u32
+    var j : base.u64
+    var w : base.u64
+    var off : base.u64
+
+    w = this.tile.wb_cols4 as base.u64
+    if (args.r < 1) or (args.i < w) {
+        return 0
+    }
+    rr = args.r ~mod- 1
+    j = args.i ~mod- w
+    while rr > 0 {
+        off = (j ~mod* 64) ~mod+ args.k
+        if off >= args.wb.length() {
+            return rr
+        }
+        if ((args.wb[off] as base.u32) & 64) <> 0 {
+            return rr
+        }
+        rr ~mod-= 1
+        j ~mod-= w
+    }
+    return 0
+}
+
+// PS1: post_maps_span! restricted to MI rows [row_start, min(row_end,
+// wb_rows4)) of the padded grid. Row independence (proof): MI i = r * W +
+// c (W = wb_cols4) writes only map bytes owned by i: k * n + i for units
+// k in { 0, 1, 2, 3, 5, 12, 17, 22 }, k * n + 2i and + 1 for units
+// { 6, 8, 10, 13, 15, 18, 20, 23, 25 }, and 4n + r * mi_cols + c with
+// r < mi_rows <= wb_rows4 and c < mi_cols <= wb_cols4 (so inside
+// [ 4n, 5n ) and distinct per MI). It reads its own record (roslice,
+// never written here), r, c, receiver fields (never written here), the
+// column carries x / x2 (reset at c == 0, so local to the row), and,
+// for TxRowBase (units 13 and 23), the value written at (r - 1, c) by
+// the same call. Only that last read crosses rows: at r == row_start > 0
+// it is replaced by post_maps_above, which returns the same value from
+// the records alone (its tests on z and the slice length are kept, so
+// the statuses and the silent unit-23 guard are unchanged). Hence spans
+// write disjoint bytes, read no byte another span writes, and the union
+// of spans over a partition of the rows writes exactly the serial bytes.
+// With row_start = 0 the code path is the old body: the replacement
+// needs r == row_start > 0 and never runs. The receiver is never
+// written, so spans may run concurrently on one decoder.
+pri func decoder.post_maps_span!(wb: roslice base.u8, maps: slice base.u8, plane: base.u32[..= 2],
+        need_db: base.bool, tx2: base.bool, row_start: base.u32, row_end: base.u32) base.status {
+    var n : base.u64[..= 0x1000_0000]
+    var iend : base.u64
+    var i : base.u64
+    var off : base.u64
+    var r : base.u32
+    var c : base.u32
+    var x : base.u32[..= 16384]
+    var x2 : base.u32[..= 16384]
+    var tx_p2 : base.u32
+    var y : base.u32[..= 16384]
+    var sub_x : base.u32[..= 16384]
+    var sub_y : base.u32[..= 16384]
+    var rec : roslice base.u8
+    var flags : base.u32
+    var tx : base.u32
+    var b : base.u64[..= 1]
+    var z : base.u64
+    var s : slice base.u8
+    var above : slice base.u8
+
+    if args.plane > 0 {
+        b = 1
+    }
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    if (args.maps.length() < (22 * n)) or (args.wb.length() < (64 * n)) {
+        return "#short AV2 output buffer"
+    }
+    // PS1: start at (row_start, 0); stop before row min(row_end, wb_rows4).
+    // iend <= n. With row_start = 0 and row_end >= wb_rows4 this is the old
+    // loop (i, r and c start at 0, iend = n).
+    if args.row_start >= this.tile.wb_rows4 {
+        return ok
+    }
+    r = args.row_start
+    i = (r as base.u64) * (this.tile.wb_cols4 as base.u64)
+    iend = n
+    if args.row_end < this.tile.wb_rows4 {
+        iend = (args.row_end as base.u64) * (this.tile.wb_cols4 as base.u64)
+    }
+    while (i < iend) and (i < 0x1000_0000) {
+        off = i * 64
+        if off > args.wb.length() {
+            return "#short AV2 output buffer"
+        }
+        rec = args.wb[off ..]
+        if (rec.length() < 64) or (i >= args.maps.length()) or ((i + n) >= args.maps.length()) or
+                ((i + (2 * n)) >= args.maps.length()) or ((i + (3 * n)) >= args.maps.length()) or
+                ((i + (5 * n)) >= args.maps.length()) or ((i + (12 * n)) >= args.maps.length()) {
+            return "#short AV2 output buffer"
+        }
+        if args.plane == 0 {
+            flags = rec[MI_OFF_FLAGS0] as base.u32
+            args.maps[i] = rec[MI_OFF_SEGMENT_ID]
+            args.maps[i + n] = rec[MI_OFF_CHROMA_SEGMENT_ID]
+            args.maps[i + (2 * n)] = ((flags & MI_F0_SKIP) >> 2) as base.u8
+            args.maps[i + (3 * n)] = (1 ^ ((flags & MI_F0_REGION_INTRA) >> 6)) as base.u8
+            if (r < this.fh.mi_rows) and (c < this.fh.mi_cols) {
+                z = (4 * n) + ((r as base.u64) * (this.fh.mi_cols as base.u64)) + (c as base.u64)
+                if z >= args.maps.length() {
+                    return "#short AV2 output buffer"
+                }
+                args.maps[z] = ((rec[MI_OFF_TC_LF_TX_SIZE] as base.u32) >> 7) as base.u8
+            }
+        }
+        if args.need_db {
+            args.maps[i + (5 * n)] = rec[MI_OFF_MI_SIZE + b]
+            // §5.20.5 defaults with §7.13.3.15 overrides.
+            if this.fh.allow_df_sub_pu and (r < this.fh.mi_rows) and (c < this.fh.mi_cols) {
+                if (i + (17 * n)) >= args.maps.length() {
+                    return "#short AV2 output buffer"
+                }
+                tx = rec[MI_OFF_SUBPU_Y + (3 * b)] as base.u32
+                if tx == 0 {
+                    z = rec[MI_OFF_MI_SIZE + b] as base.u64
+                    if z >= 30 {
+                        return "#bad AV2 bitstream"
+                    }
+                    args.maps[i + (17 * n)] = MAX_TX_SIZE_RECT[z] as base.u8
+                    sub_y = (rec[MI_OFF_MI_ROW_BASE_0 + (4 * b)] as base.u32) |
+                            (((rec[MI_OFF_MI_ROW_BASE_0 + (4 * b) + 1] as base.u32) & 63) << 8)
+                    sub_x = (rec[MI_OFF_MI_COL_BASE_0 + (4 * b)] as base.u32) |
+                            (((rec[MI_OFF_MI_COL_BASE_0 + (4 * b) + 1] as base.u32) & 63) << 8)
+                } else {
+                    if tx > 25 {
+                        return "#bad AV2 call sequence"
+                    }
+                    args.maps[i + (17 * n)] = (tx - 1) as base.u8
+                    if (r > 16383) or (c > 16383) {
+                        return "#bad AV2 bitstream"
+                    }
+                    sub_y = r ~sat- (rec[MI_OFF_SUBPU_Y + (3 * b) + 1] as base.u32)
+                    sub_x = c ~sat- (rec[MI_OFF_SUBPU_Y + (3 * b) + 2] as base.u32)
+                }
+                z = (18 * n) + (2 * i)
+                if (z >= args.maps.length()) or ((z + 1) >= args.maps.length()) {
+                    return "#short AV2 output buffer"
+                }
+                args.maps[z] = (sub_y & 255) as base.u8
+                args.maps[z + 1] = (sub_y >> 8) as base.u8
+                z = (20 * n) + (2 * i)
+                if (z >= args.maps.length()) or ((z + 1) >= args.maps.length()) {
+                    return "#short AV2 output buffer"
+                }
+                args.maps[z] = (sub_x & 255) as base.u8
+                args.maps[z + 1] = (sub_x >> 8) as base.u8
+            }
+            z = (6 * n) + (2 * i)
+            if (z >= args.maps.length()) or ((z + 1) >= args.maps.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.maps[z] = rec[MI_OFF_LUMA_Q_INDEX + (2 * b)]
+            args.maps[z + 1] = rec[MI_OFF_LUMA_Q_INDEX + (2 * b) + 1]
+            z = (8 * n) + (2 * i)
+            if (z >= args.maps.length()) or ((z + 1) >= args.maps.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.maps[z] = rec[MI_OFF_MI_ROW_BASE_0 + (4 * b)]
+            args.maps[z + 1] = rec[MI_OFF_MI_ROW_BASE_0 + (4 * b) + 1]
+            z = (10 * n) + (2 * i)
+            if (z >= args.maps.length()) or ((z + 1) >= args.maps.length()) {
+                return "#short AV2 output buffer"
+            }
+            args.maps[z] = rec[MI_OFF_MI_COL_BASE_0 + (4 * b)]
+            args.maps[z + 1] = rec[MI_OFF_MI_COL_BASE_0 + (4 * b) + 1]
+            tx = rec[MI_OFF_TC_LF_TX_SIZE + (args.plane as base.u64)] as base.u32
+            args.maps[i + (12 * n)] = (tx & 31) as base.u8
+            if args.tx2 {
+                tx_p2 = rec[MI_OFF_TC_LF_TX_SIZE + 2] as base.u32
+            }
+            if (r >= 16384) or (c >= 16384) {
+                return "#bad AV2 bitstream"
+            }
+            y = r
+            if ((tx & 64) == 0) and (r > 0) {
+                z = ((13 * n) + (2 * i)) ~sat- (2 * (this.tile.wb_cols4 as base.u64))
+                if z > args.maps.length() {
+                    return "#short AV2 output buffer"
+                }
+                above = args.maps[z ..]
+                if above.length() < 2 {
+                    return "#short AV2 output buffer"
+                }
+                if r == args.row_start {
+                    // PS1: first span row (r > 0), see post_maps_above.
+                    y = this.post_maps_above(wb: args.wb, i: i, r: r,
+                            k: MI_OFF_TC_LF_TX_SIZE + (args.plane as base.u64)) & 16383
+                } else {
+                    y = (above.peek_u16le() as base.u32) & 16383
+                }
+            }
+            if ((tx & 32) <> 0) or (c == 0) {
+                x = c
+            }
+            z = (13 * n) + (2 * i)
+            if z > args.maps.length() {
+                return "#short AV2 output buffer"
+            }
+            s = args.maps[z ..]
+            if s.length() < 2 {
+                return "#short AV2 output buffer"
+            }
+            s.poke_u16le!(a: y as base.u16)
+            z = (15 * n) + (2 * i)
+            if z > args.maps.length() {
+                return "#short AV2 output buffer"
+            }
+            s = args.maps[z ..]
+            if s.length() < 2 {
+                return "#short AV2 output buffer"
+            }
+            s.poke_u16le!(a: x as base.u16)
+            if args.tx2 {
+                // PM1 (post-night): plane 2's units 22, 23 and 25, by the
+                // steps above for units 12, 13 and 15 with plane 2's tx and
+                // its own column carry x2 (plane 2's own pass starts x at 0
+                // too). The error test repeats the one above (same
+                // condition and status, so never reached here); the stores
+                // are guarded silently and stay inside [ 22n, 27n ), which
+                // the caller checks and nothing above reads.
+                if (r >= 16384) or (c >= 16384) {
+                    return "#bad AV2 bitstream"
+                }
+                y = r
+                if ((tx_p2 & 64) == 0) and (r > 0) {
+                    z = ((23 * n) + (2 * i)) ~sat- (2 * (this.tile.wb_cols4 as base.u64))
+                    if z <= args.maps.length() {
+                        above = args.maps[z ..]
+                        if above.length() >= 2 {
+                            if r == args.row_start {
+                                // PS1: first span row (r > 0). The guards
+                                // above passed, so serial row r - 1 wrote
+                                // this position (same z test) by the pure
+                                // recurrence: post_maps_above, byte 38.
+                                y = this.post_maps_above(wb: args.wb, i: i, r: r,
+                                        k: MI_OFF_TC_LF_TX_SIZE + 2) & 16383
+                            } else {
+                                y = (above.peek_u16le() as base.u32) & 16383
+                            }
+                        }
+                    }
+                }
+                if ((tx_p2 & 32) <> 0) or (c == 0) {
+                    x2 = c
+                }
+                z = (22 * n) + i
+                if z < args.maps.length() {
+                    args.maps[z] = (tx_p2 & 31) as base.u8
+                }
+                z = (23 * n) + (2 * i)
+                if z <= args.maps.length() {
+                    s = args.maps[z ..]
+                    if s.length() >= 2 {
+                        s.poke_u16le!(a: y as base.u16)
+                    }
+                }
+                z = (25 * n) + (2 * i)
+                if z <= args.maps.length() {
+                    s = args.maps[z ..]
+                    if s.length() >= 2 {
+                        s.poke_u16le!(a: x2 as base.u16)
+                    }
+                }
+            }
+        }
+        c ~sat+= 1
+        if c == this.tile.wb_cols4 {
+            r ~sat+= 1
+            c = 0
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.post_set_db!(mask: base.u32) base.status {
+    var st : base.status
+    var i : base.u32
+    st = this.loopf.set_deblock_params_sync!(apply_mask: args.mask,
+            df_delta_q_0: this.fh.df_delta_q_var[0] as base.i64,
+            df_delta_q_1: this.fh.df_delta_q_var[1] as base.i64,
+            df_delta_q_2: this.fh.df_delta_q_var[2] as base.i64,
+            df_delta_q_3: this.fh.df_delta_q_var[3] as base.i64,
+            allow_df_sub_pu: this.fh.allow_df_sub_pu, frame_is_intra: this.fh.frame_is_intra, enable_sdp: this.seq.enable_sdp,
+            base_q_idx: this.fh.base_q_idx, delta_q_present: this.fh.delta_q_present,
+            delta_q_u_ac: this.fh.delta_q_u_ac as base.i64, delta_q_v_ac: this.fh.delta_q_v_ac as base.i64,
+            base_uv_ac_delta_q: this.seq.base_uv_ac_delta_q_var as base.i64)
+    if not st.is_ok() {
+        return st
+    }
+    while i < 16 {
+        st = this.loopf.set_segment_alt_q_sync!(segment_id: i,
+                active: this.fh.segmentation_enabled and (this.fh.feature_enabled[i][0] <> 0),
+                data: this.fh.feature_data[i][0] as base.i64)
+        if not st.is_ok() {
+            return st
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.post_db_range!(maps: roslice base.u8, store: slice base.u8,
+        p: base.u32[..= 2], axis: base.u32[..= 1], pair: base.bool,
+        first: base.u32, last: base.u32) base.status {
+    var st : base.status
+    var p : base.u32[..= 2]
+    var pair : base.bool
+    var r0 : base.u32
+    var r1 : base.u32
+    var c0 : base.u32
+    var c1 : base.u32
+    var n : base.u64[..= 0x1000_0000]
+    var off : base.u64
+    var s : slice base.u8
+    var seg : roslice base.u8
+    var txs : roslice base.u8
+    var txr : roslice base.u8
+    var txc : roslice base.u8
+
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    if args.maps.length() < ((POST_BRU_MAP + 1) * n) {
+        return "#short AV2 output buffer"
+    }
+    p = args.p
+    pair = args.pair
+    r1 = this.fh.mi_rows
+    c1 = this.fh.mi_cols
+    if args.axis == 0 {
+        r0 = args.first
+        r1 = args.last
+    } else {
+        c0 = args.first
+        c1 = args.last
+    }
+    if (n > args.maps.length()) or ((2 * n) > args.maps.length()) or ((3 * n) > args.maps.length()) or
+            ((5 * n) > args.maps.length()) or ((6 * n) > args.maps.length()) or ((8 * n) > args.maps.length()) or
+            ((10 * n) > args.maps.length()) or ((12 * n) > args.maps.length()) or
+            ((13 * n) > args.maps.length()) or ((15 * n) > args.maps.length()) or ((17 * n) > args.maps.length()) or
+            ((18 * n) > args.maps.length()) or ((20 * n) > args.maps.length()) or ((POST_BRU_MAP * n) > args.maps.length()) {
+        return "#short AV2 output buffer"
+    }
+    if p > 0 {
+        seg = args.maps[n ..]
+    } else {
+        seg = args.maps
+    }
+    txs = args.maps[12 * n ..]
+    txr = args.maps[13 * n ..]
+    txc = args.maps[15 * n ..]
+    if (p == 2) and pair and ((22 * n) <= args.maps.length()) and
+            ((23 * n) <= args.maps.length()) and ((25 * n) <= args.maps.length()) {
+        // PM1: plane 2's transform maps, made by post_maps_span! for plane 1. The
+        // length tests always pass (pair needs L >= 27n), and every
+        // slice still covers its grid (deblock validation passes).
+        txs = args.maps[22 * n ..]
+        txr = args.maps[23 * n ..]
+        txc = args.maps[25 * n ..]
+    }
+    off = this.fs.offset(cell: this.fs.cur_cell, plane: p, x: 0, y: 0)
+    if off > args.store.length() {
+        return "#short AV2 output buffer"
+    }
+    s = args.store[off ..]
+    st = this.loopf.deblock_plane_span_sync!(plane: p, pass: args.axis,
+            mi_row_start: r0, mi_row_end: r1, mi_col_start: c0, mi_col_end: c1,
+            samples: s, stride: this.fs.stride[p],
+            seg_ids: seg, q_index: args.maps[6 * n ..], skips: args.maps[2 * n ..],
+            region_types: args.maps[3 * n ..], mi_sizes: args.maps[5 * n ..],
+            mi_row_base: args.maps[8 * n ..], mi_col_base: args.maps[10 * n ..],
+            sub_pu_row_base: args.maps[18 * n ..], sub_pu_col_base: args.maps[20 * n ..],
+            sub_pu_size: args.maps[17 * n ..], bru_modes: args.maps[POST_BRU_MAP * n ..], mi_stride: this.tile.wb_cols4,
+            tx_sizes: txs, tx_row_base: txr,
+            tx_col_base: txc, tx_stride: this.tile.wb_cols4)
+    return st
+}
+
+pri func decoder.drv_postfilter_frame!(store: slice base.u8, workbuf: slice base.u8) base.status {
+    var st : base.status
+    var mask : base.u32
+    var a : base.u64
+    var b : base.u64
+    var maps : slice base.u8
+    var later : base.bool
+    var n : base.u64[..= 0x1000_0000]
+    var i : base.u32
+
+    if (not this.tile.frame_tiles_done) or (not this.fs.writing) or
+            (this.tile.mi_cols <> this.fh.mi_cols) or (this.tile.mi_rows <> this.fh.mi_rows) {
+        return "#bad AV2 call sequence"
+    }
+    while i < 4 {
+        mask |= ((this.fh.apply_deblocking_filter[i] as base.u32) & 1) << i
+        i += 1
+    }
+    later = this.fh.cdef_frame_enable or this.fh.ccso_frame_flag or this.fh.uses_lr or this.fh.gdf_frame_enable
+    if (mask == 0) and (not later) {
+        return ok
+    }
+    // AS_REFERENCE samples are dead after the last tile. AS_OUTPUT has
+    // its own deblocking process and never supplies a regular MI grid.
+    if this.fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT {
+        return "#unsupported AV2 feature"
+    }
+    a = this.fs.offset(cell: FS_CELL_TIP, plane: 0, x: 0, y: 0)
+    b = this.fs.offset(cell: FS_CELL_SPARE, plane: 0, x: 0, y: 0)
+    if (a > b) or (b > args.store.length()) or (args.workbuf.length() < this.tile.wb_len) {
+        return "#short AV2 output buffer"
+    }
+    maps = args.store[a .. b]
+    st = this.post_geometry!(maps: maps)
+    if not st.is_ok() {
+        return st
+    }
+    // BRU modes are per superblock. The owner initializes their
+    // separate unit exactly once, before the first map or edge pass.
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    if this.fh.use_bru {
+        if ((POST_BRU_MAP * n) > maps.length()) or (((POST_BRU_MAP + 1) * n) > maps.length()) or
+                (args.workbuf.length() < (64 * n)) {
+            return "#short AV2 output buffer"
+        }
+        st = this.post_bru_modes!(wb: args.workbuf, modes: maps[POST_BRU_MAP * n ..])
+        if not st.is_ok() {
+            return st
+        }
+    }
+    this.pf.mask = mask
+    this.pf.later = later
+    this.pf.a = a
+    this.pf.b = b
+    this.pf.u = this.fs.offset(cell: this.fs.cur_cell, plane: 0, x: 0, y: 0)
+    this.pf.v = this.fs.offset(cell: FS_CELL_CDEF, plane: 0, x: 0, y: 0)
+    this.pf.w = this.fs.offset(cell: FS_CELL_LR, plane: 0, x: 0, y: 0)
+    this.pf.stage = 0
+    this.pf.pair = false
+    this.pf.pending = false
+    this.pf.mapping = false
+    st = this.post_continue!(store: args.store, wb: args.workbuf)
+    return st
+}

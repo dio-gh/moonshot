@@ -1,0 +1,353 @@
+// AV2 §§7.2, 7.21 and 7.23. The frame controller owns the sequence,
+// frame header and reference transitions. The sink owns output buffers.
+// The caller initializes out and order before their first use. Neither
+// cells nor header records can change while output is pending.
+//
+// At each flush or restriction point, drain the previous output before
+// changing reference validity. Then call drv_output_begin! after the
+// FrameCounter update. For each refreshed slot in ascending order call
+// drv_output_before_refresh!, drain, update the slot and its metadata,
+// then call drv_output_refresh!. Finally call drv_output_show! and drain.
+// Layer policy is applied after normative output ordering.
+
+pri func decoder.drv_output_begin!() base.status {
+    var st : base.status
+    var i : base.u32
+    if this.fs.writing or (this.fs.pending_output <> 0) or (not this.seq.valid) {
+        return "#bad AV2 call sequence"
+    }
+    if this.fh.activate_lcr {
+        return "#bad AV2 call sequence"
+    }
+    st = this.order.begin!(frame_counter: this.fh.frame_counter as base.u64,
+            order_hint: this.fh.order_hint as base.u64, layer: this.fh.obu_mlayer_id,
+            max_layer: this.seq.max_mlayer_id, num_refs: this.seq.num_ref_frames)
+    if not st.is_ok() {
+        return st
+    }
+    while i < 16 {
+        if this.fh.ref_valid[i] == 0 {
+            st = this.order.invalidate!(slot: i)
+            if not st.is_ok() {
+                return st
+            }
+        } else if (this.fh.ref_order_hint[i] as base.i64) < 0 {
+            st = this.order.mark_restricted!(slot: i)
+            if not st.is_ok() {
+                return st
+            }
+        }
+        i += 1
+    }
+    return ok
+}
+
+pri func decoder.drv_output_capture!() base.status {
+    var st : base.status
+    if this.order.count == 0 {
+        return ok
+    }
+    if this.dm_enabled {
+        // F1 H5: normative §7.21 outputs, before the application filter.
+        this.dm_outputs!()
+    }
+    st = this.filter_layer_outputs!()
+    if (not st.is_ok()) or (this.order.count == 0) {
+        return st
+    }
+    if this.drv.ra_prefix {
+        st = this.ra_capture!()
+        return st
+    }
+    st = this.fs.queue_output!(count: this.order.count, pictures: this.order.picture_slot[..],
+            grains: this.order.grain_slot[..])
+    return st
+}
+
+pri func decoder.drv_output_before_refresh!(slot: base.u32[..= 15]) base.status {
+    var st : base.status
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    st = this.order.before_refresh!(slot: args.slot)
+    if not st.is_ok() {
+        return st
+    }
+    st = this.drv_output_capture!()
+    return st
+}
+
+pri func decoder.drv_output_refresh!(slot: base.u32[..= 15]) base.status {
+    var st : base.status
+    var valid : base.bool
+    var hint : base.u64
+    var restricted : base.bool
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    valid = this.fh.ref_valid[args.slot] <> 0
+    if valid and (this.fs.output_cell(slot: args.slot) >= FS_CELLS) {
+        return "#missing AV2 reference frame"
+    }
+    restricted = (this.fh.ref_order_hint[args.slot] as base.i64) < 0
+    if not restricted {
+        hint = (((this.fh.ref_order_hint[args.slot] as base.i64) + 0x8000_0000) & 0x7FFF_FFFF) as base.u64
+    }
+    this.obu.layers.ref_tag[args.slot] = this.obu.layers.current_tag
+    this.obu.layers.ref_colour[args.slot] = this.obu.layers.current_colour
+    this.obu.layers.ref_sar[args.slot] = this.obu.layers.current_sar
+    st = this.order.store!(slot: args.slot, frame_counter: this.fh.ref_counter[args.slot] as base.u64,
+            order_hint: hint, layer: this.fh.ref_mlayer_id[args.slot],
+            max_layer: this.seq.max_mlayer_id, valid: valid, restricted: restricted,
+            implicit: this.fh.ref_implicit_output_frame[args.slot] <> 0,
+            immediate: this.fh.ref_immediate_output_frame[args.slot] <> 0)
+    if st.is_ok() and this.obu.layers.reentry_stale {
+        this.layer_slot_refreshed!(slot: args.slot)
+    }
+    if this.dm_enabled and st.is_ok() {
+        // F1 H6 per slot (E.6.2 update_ref_buffers).
+        this.dm_refresh_slot!(slot: args.slot, valid: valid)
+    }
+    return st
+}
+
+pri func decoder.drv_output_show!() base.status {
+    var st : base.status
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    if this.fh.show_existing_frame {
+        st = this.order.show_existing!(slot: this.fh.frame_to_show_map_idx,
+                derive_order_hint: this.fh.derive_sef_order_hint)
+    } else if this.fh.immediate_output_frame {
+        if not this.fs.current_valid {
+            return "#bad AV2 call sequence"
+        }
+        st = this.order.show_current!()
+    } else {
+        return ok
+    }
+    if not st.is_ok() {
+        return st
+    }
+    st = this.drv_output_capture!()
+    return st
+}
+
+pri func decoder.drv_output_flush!(limit: base.bool, olk_order_hint: base.u64) base.status {
+    var st : base.status
+    if this.fs.writing or (this.fs.pending_output <> 0) {
+        return "#bad AV2 call sequence"
+    }
+    st = this.order.flush!(limit: args.limit, olk_order_hint: args.olk_order_hint)
+    if not st.is_ok() {
+        return st
+    }
+    st = this.drv_output_capture!()
+    return st
+}
+
+// One-shot API for decode_closed_key! only.
+pri func decoder.drv_queue_current!() base.status {
+    var st : base.status
+    if (not this.drv.last_valid) or (not this.fs.current_valid) or (this.order.refs <> 0) or
+            this.fh.show_existing_frame or (not this.fh.immediate_output_frame) {
+        return "#bad AV2 call sequence"
+    }
+    st = this.drv_output_begin!()
+    if not st.is_ok() {
+        return st
+    }
+    st = this.drv_output_show!()
+    return st
+}
+
+// c80 has already checked the syntax ranges. Isolate conversion from its
+// uniform signed bank. Adding 2^31 makes the mask operand nonnegative
+// without changing any of the low 16 bits.
+pri func frame_header.fg_byte(bank: base.u32[..= 17], field: base.u32[..= 179]) base.u8 {
+    return (((this.fg_bank[args.bank][args.field] as base.i64) + 0x8000_0000) & 255) as base.u8
+}
+
+pri func frame_header.fg_word(bank: base.u32[..= 17], field: base.u32[..= 179]) base.u16 {
+    return (((this.fg_bank[args.bank][args.field] as base.i64) + 0x8000_0000) & 0xFFFF) as base.u16
+}
+
+pri func frame_header.fg_tap(bank: base.u32[..= 17], field: base.u32[..= 179]) base.u8 {
+    return (((this.fg_bank[args.bank][args.field] as base.i64) + 0x8000_0080) & 255) as base.u8
+}
+
+// The signed auto-regressive coefficients in c80 do not depend on the
+// bit width used for transmission. The synthesis table uses a +128 bias.
+pri func decoder.drv_output_model!(bank: base.u32[..= 17]) {
+    var i : base.u32
+    var b : base.u32[..= 17]
+    b = args.bank
+    this.out.grain.model.chroma_scaling_from_luma = this.fh.fg_bank[b][FG_CHROMA_SCALING_FROM_LUMA] <> 0
+    this.out.grain.model.grain_scaling_minus_8 = this.fh.fg_byte(bank: b, field: FG_GRAIN_SCALING_MINUS_8)
+    this.out.grain.model.ar_coeff_lag = this.fh.fg_byte(bank: b, field: FG_AR_COEFF_LAG)
+    this.out.grain.model.ar_coeff_shift_minus_6 = this.fh.fg_byte(bank: b, field: FG_AR_COEFF_SHIFT_MINUS_6)
+    this.out.grain.model.grain_scale_shift = this.fh.fg_byte(bank: b, field: FG_GRAIN_SCALE_SHIFT)
+    this.out.grain.model.overlap_flag = this.fh.fg_bank[b][FG_OVERLAP_FLAG] <> 0
+    this.out.grain.model.clip_to_restricted_range = this.fh.fg_bank[b][FG_CLIP_TO_RESTRICTED_RANGE] <> 0
+    this.out.grain.model.fg_mc_identity = this.fh.fg_bank[b][FG_FG_MC_IDENTITY] <> 0
+    this.out.grain.model.film_grain_block_size = this.fh.fg_byte(bank: b, field: FG_FILM_GRAIN_BLOCK_SIZE)
+    this.out.grain.model.num_points[0] = this.fh.fg_byte(bank: b, field: FG_NUM_Y_POINTS)
+    this.out.grain.model.num_points[1] = this.fh.fg_byte(bank: b, field: FG_NUM_CB_POINTS)
+    this.out.grain.model.mult[1] = this.fh.fg_byte(bank: b, field: FG_CB_MULT)
+    this.out.grain.model.luma_mult[1] = this.fh.fg_byte(bank: b, field: FG_CB_LUMA_MULT)
+    this.out.grain.model.offset[1] = this.fh.fg_word(bank: b, field: FG_CB_OFFSET)
+    this.out.grain.model.num_points[2] = this.fh.fg_byte(bank: b, field: FG_NUM_CR_POINTS)
+    this.out.grain.model.mult[2] = this.fh.fg_byte(bank: b, field: FG_CR_MULT)
+    this.out.grain.model.luma_mult[2] = this.fh.fg_byte(bank: b, field: FG_CR_LUMA_MULT)
+    this.out.grain.model.offset[2] = this.fh.fg_word(bank: b, field: FG_CR_OFFSET)
+    while i < 14 {
+        this.out.grain.model.point_value[0][i] = this.fh.fg_byte(bank: b, field: FG_POINT_Y_VALUE + i)
+        this.out.grain.model.point_scaling[0][i] = this.fh.fg_byte(bank: b, field: FG_POINT_Y_SCALING + i)
+        this.out.grain.model.point_value[1][i] = this.fh.fg_byte(bank: b, field: FG_POINT_CB_VALUE + i)
+        this.out.grain.model.point_scaling[1][i] = this.fh.fg_byte(bank: b, field: FG_POINT_CB_SCALING + i)
+        this.out.grain.model.point_value[2][i] = this.fh.fg_byte(bank: b, field: FG_POINT_CR_VALUE + i)
+        this.out.grain.model.point_scaling[2][i] = this.fh.fg_byte(bank: b, field: FG_POINT_CR_SCALING + i)
+        i += 1
+    }
+    i = 0
+    while i < 25 {
+        if i < 24 {
+            this.out.grain.model.ar_coeffs_plus_128[0][i] =
+                    this.fh.fg_tap(bank: b, field: FG_AR_COEFFS_Y + i)
+        }
+        this.out.grain.model.ar_coeffs_plus_128[1][i] =
+                this.fh.fg_tap(bank: b, field: FG_AR_COEFFS_CB + i)
+        this.out.grain.model.ar_coeffs_plus_128[2][i] =
+                this.fh.fg_tap(bank: b, field: FG_AR_COEFFS_CR + i)
+        i += 1
+    }
+}
+
+// Read the next geometry from the picture slot, even in a mixed SEF.
+// Only the seed and resolved model follow the grain slot.
+pri func decoder.prepare_output!() base.status {
+    var p : base.u32
+    var g : base.u32
+    var bank : base.u32[..= 17]
+    var st : base.status
+    var grain : base.bool
+    var seed : base.u16
+    var w : base.u32
+    var h : base.u32
+    var sx : base.u32
+    var sy : base.u32
+    var depth : base.u32
+    var planes : base.u32
+    var left : base.u32
+    var top : base.u32
+    var width : base.u32
+    var height : base.u32
+
+    if this.drv.ra_count <> 0 {
+        st = this.ra_prepare!()
+        return st
+    }
+    p = this.fs.next_picture_slot()
+    g = this.fs.next_grain_slot()
+    if this.fs.writing or (p > 16) or (g > 16) or ((g <> p) and (g <> 16)) {
+        return "#bad AV2 call sequence"
+    }
+    if this.fs.output_cell(slot: p) >= FS_CELLS {
+        return "#missing AV2 reference frame"
+    }
+    if p < 16 {
+        w = this.fh.ref_frame_width[p]
+        h = this.fh.ref_frame_height[p]
+        sx = this.fh.ref_subsampling_x[p]
+        sy = this.fh.ref_subsampling_y[p]
+        planes = this.fh.ref_num_planes[p]
+        depth = this.fh.ref_bit_depth[p]
+        left = this.fh.ref_crop_left[p]
+        top = this.fh.ref_crop_top[p]
+        width = this.fh.ref_crop_width[p]
+        height = this.fh.ref_crop_height[p]
+        grain = this.fh.ref_film_grain_present[p] <> 0
+    } else {
+        w = this.fh.frame_width
+        h = this.fh.frame_height
+        sx = this.seq.subsampling_x
+        sy = this.seq.subsampling_y
+        planes = this.seq.num_planes
+        depth = this.seq.bit_depth
+        left = this.fh.crop_left
+        top = this.fh.crop_top
+        width = this.fh.crop_width
+        height = this.fh.crop_height
+        grain = this.seq.film_grain_params_present
+    }
+    if (sx <> this.fs.subsampling_x) or (sy <> this.fs.subsampling_y) or
+            (w > this.fs.alloc_width) or (h > this.fs.alloc_height) {
+        return "#bad AV2 call sequence"
+    }
+    bank = FG_BANK_CUR
+    if g < 16 {
+        bank = g
+    }
+    grain = grain and (this.fh.fg_bank[bank][FG_APPLY_GRAIN] <> 0)
+    if grain {
+        this.drv_output_model!(bank: bank)
+        seed = this.fh.fg_word(bank: bank, field: FG_GRAIN_SEED)
+    }
+    st = this.out.prepare!(src_width: w, src_height: h, left: left, top: top,
+            width: width, height: height, sub_x: sx, sub_y: sy, depth: depth,
+            planes: planes, with_grain: grain, seed: seed)
+    return st
+}
+
+// The caller provides disjoint storage. Preflight every slice before
+// invoking the output context so a short buffer can be retried safely.
+pri func decoder.write_output!(store: roslice base.u8, pixels: slice base.u8) base.status {
+    var st : base.status
+    var cell : base.u32
+    var a : base.u64
+    var b : base.u64
+    var c : base.u64
+    var end : base.u64
+
+    if this.fs.writing or (this.fs.pending_output == 0) or (not this.out.ready) {
+        return "#bad AV2 call sequence"
+    }
+    if this.drv.ra_count <> 0 {
+        if (this.fs.output_cursor >= 8) or (this.fs.output_cursor >= this.drv.ra_count) {
+            return "#bad AV2 call sequence"
+        }
+        a = this.drv.ra_offset[this.fs.output_cursor]
+    } else {
+        cell = this.fs.output_cell(slot: this.fs.next_picture_slot())
+    }
+    if this.drv.ra_count == 0 {
+        if cell >= FS_CELLS {
+            return "#missing AV2 reference frame"
+        }
+        a = this.fs.offset(cell: cell, plane: 0, x: 0, y: 0)
+    }
+    b = a ~sat+ this.fs.plane_offset[1]
+    c = a ~sat+ this.fs.plane_offset[2]
+    end = a ~sat+ this.fs.cell_bytes
+    if (a > b) or (b > c) or (c > end) or (end > args.store.length()) or
+            (b > args.store.length()) or (c > args.store.length()) or
+            (this.fs.store_len() > args.store.length()) or (this.out.workspace_len() > args.pixels.length()) {
+        return "#short AV2 output buffer"
+    }
+    st = this.out.write!(pixels: args.pixels,
+            y: args.store[a .. b], y_stride: this.fs.stride[0],
+            cb: args.store[b .. c], cb_stride: this.fs.stride[1],
+            cr: args.store[c .. end], cr_stride: this.fs.stride[2])
+    if not st.is_ok() {
+        return st
+    }
+    st = this.fs.consume_output!()
+    if st.is_ok() and (this.fs.pending_output == 0) and (this.drv.ra_count <> 0) {
+        this.drv.ra_count = 0
+        this.drv.ra_spilled = 0
+        this.fs.ra_pinned = 0
+    }
+    return st
+}
+

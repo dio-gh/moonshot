@@ -206,7 +206,7 @@ struct event_key {
 };
 
 bool same_event(const event_key& a, const event_key& b, bool same_index = true) {
-  // Physical ASS packets keep their identity when earlier events arrive.
+  // Physical text packets keep their identity when earlier events arrive.
   if (a.source_offset != b.source_offset) return false;
   if (!same_index) {
     // Fallback: any raster of the same event, at any box size or time state.
@@ -2242,7 +2242,11 @@ event_key make_key(const sub_track* track, uint32_t index, const sub_event* e) {
   k.source_offset = e->source_offset;
   k.start_ns = e->start_ns;
   k.end_ns = e->end_ns;
-  k.read_order = e->read_order;
+  // A serial confirmation replaces a provisional Matroska text offset
+  // with its true ordinal. Layout uses the current ordinal, but the
+  // identical glyphs must stay drawable on the confirmation frame.
+  k.read_order = e->source_offset && (track->codec == SUB_CODEC_SRT ||
+                 track->codec == SUB_CODEC_WEBVTT) ? 0 : e->read_order;
   k.layer = e->layer;
   k.run_count = e->run_count;
   k.bitmap_count = e->bitmap_count;

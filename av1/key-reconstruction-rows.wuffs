@@ -107,7 +107,7 @@ pub func frame_prefix.parse_frame_key_superblock!(src: roslice base.u8, workbuf:
     this.copy_decoder.tile.key_plan_used = 0
     status = this.copy_decoder.tile.decode_tile_superblock!(src: args.src[offset .. end], work: work, metadata: work,
             x: x & 1023, y: y.min(no_more_than: 4095), sb_log2: sb_log2, references: args.src[.. 0],
-            projected: args.src[.. 0], motion: args.workbuf[.. 0], scratch: args.plan)
+            projected: args.src[.. 0], motion: args.workbuf[.. 0], scratch: args.plan, plan: args.plan[.. 0])
     if not status.is_ok() {
         return status
     }
@@ -134,8 +134,8 @@ pub func frame_prefix.reconstruct_frame_key_superblock!(workbuf: slice base.u8, 
     if picture_size > args.workbuf.length() {
         return "#short AV1 work buffer"
     }
-    status = this.copy_decoder.tile.replay_key_superblock!(work: args.workbuf[.. picture_size],
-            src: args.plan, column: args.column, row: args.row)
+    status = this.copy_decoder.tile.replay_row_superblock!(work: args.workbuf[.. picture_size],
+            src: args.plan, references: args.plan[.. 0], column: args.column, row: args.row)
     return status
 }
 
@@ -167,6 +167,8 @@ pub func frame_prefix.seal_frame_key_rows!(src: roslice base.u8) base.status {
 }
 
 // The caller joins every worker and supplies its total of successful jobs.
+// Both intra and inter rows share the plan byte counter and completion
+// protocol. Keep these two entry point names for existing callers.
 pub func frame_prefix.commit_frame_key_rows!(completed: base.u32) base.status {
     if (not this.tile_jobs.key_wavefront) or (not this.tile_jobs.key_sealed) or
             (args.completed <> this.tile_jobs.key_sb_index) or (this.tile_jobs.complete <> 0) {
@@ -179,10 +181,13 @@ pub func frame_prefix.commit_frame_key_rows!(completed: base.u32) base.status {
 // Four little-endian words carry transform geometry and coefficient flags,
 // coding-block geometry, directional modes, and filter/transform/CfL data.
 // Both MI positions take 10 bits for X and 12 bits for Y (up to 4095).
-// The horizontal ADST flag uses bit 26 of the modes word.
+// The horizontal ADST flag uses bit 26 of the modes word. Bit 27
+// marks an inter residual. For that kind there is no intra mode,
+// only a transform type and the lossless flag in the filter word.
+// Plane 3 is reserved for prediction and palette records in inter rows.
 // A varied transform appends its capped coefficient grid. A DC fast path
 // appends only the DC coefficient, and a zero transform has no payload.
-pri func tile_decoder.record_key_transform!(dst: slice base.u8,
+pri func tile_decoder.record_row_transform!(dst: slice base.u8,
         x: base.u32[..= 1023], y: base.u32[..= 4095], tx_w: base.u32[..= 4], tx_h: base.u32[..= 4],
         plane: base.u32[..= 2], tx_type: base.u32, nonzero: base.bool, varied: base.bool,
         horizontal_adst: base.bool) base.status {
@@ -197,6 +202,9 @@ pri func tile_decoder.record_key_transform!(dst: slice base.u8,
     var biased : base.i64
     var dst : slice base.u8
 
+    if this.inter_tx.active and (not args.nonzero) {
+        return ok
+    }
     geometry = args.x | (args.y << 10) | (args.tx_w << 22) | (args.tx_h << 25) | (args.plane << 28)
     if args.nonzero {
         coeffs = 1
@@ -224,6 +232,11 @@ pri func tile_decoder.record_key_transform!(dst: slice base.u8,
             (((this.lossy.cfl_cdfs.alpha_v + (16 as base.i32)) as base.u32) << 13)
     if this.lossy.lossless {
         filter |= 1 << 19
+    }
+    if this.inter_tx.active {
+        block = 0
+        modes = 1 << 27
+        filter &= (1 << 19) | (15 << 3)
     }
     pos = this.key_plan_used
     if pos > args.dst.length() {
@@ -256,11 +269,12 @@ pri func tile_decoder.record_key_transform!(dst: slice base.u8,
     return ok
 }
 
-pri func tile_decoder.replay_key_superblock!(work: slice base.u8, src: roslice base.u8,
+pri func tile_decoder.replay_row_superblock!(work: slice base.u8, src: roslice base.u8, references: roslice base.u8,
         column: base.u32, row: base.u32) base.status {
     var geometry : base.u32
     var block : base.u32
     var previous_block : base.u32
+    var palette : base.bool
     var modes : base.u32
     var filter : base.u32
     var x : base.u32[..= 1023]
@@ -295,6 +309,41 @@ pri func tile_decoder.replay_key_superblock!(work: slice base.u8, src: roslice b
         }
         geometry = src.peek_u32le()
         block = src[4 .. 8].peek_u32le()
+        if geometry == 0xFFFF_FFFF {
+            if (not this.palette) or (args.references.length() == 0) or (block < 64) or
+                    ((block as base.u64) > src.length()) {
+                return "#bad AV1 bitstream"
+            }
+            status = this.replay_inter_palette!(src: src[.. block as base.u64])
+            if not status.is_ok() {
+                return status
+            }
+            if (block as base.u64) > src.length() {
+                return "#bad AV1 bitstream"
+            }
+            palette = true
+            src = src[block as base.u64 ..]
+            continue
+        }
+        if ((geometry >> 28) & 3) == 3 {
+            status = this.replay_inter_predictor!(work: args.work, references: args.references,
+                    src: src, column: args.column, row: args.row)
+            if not status.is_ok() {
+                return status
+            }
+            if ((block >> 3) & 7) == 0 {
+                if src.length() < 16 {
+                    return "#bad AV1 bitstream"
+                }
+                src = src[16 ..]
+            } else {
+                if src.length() < 24 {
+                    return "#bad AV1 bitstream"
+                }
+                src = src[24 ..]
+            }
+            continue
+        }
         modes = src[8 .. 12].peek_u32le()
         filter = src[12 .. 16].peek_u32le()
         src = src[16 ..]
@@ -325,7 +374,11 @@ pri func tile_decoder.replay_key_superblock!(work: slice base.u8, src: roslice b
                 ((y + h) > (sb_y ~sat+ (sb_side >> sub))) {
             return "#bad AV1 bitstream"
         }
-        if block <> previous_block {
+        if ((modes & (1 << 27)) == 0) and (block <> previous_block) {
+            if not palette {
+                this.lossy.palette_state.clear_current!()
+            }
+            palette = false
             this.lossy.block_x = block & 1023
             this.lossy.block_y = (block >> 10) & 4095
             word = (block >> 22) & 7
@@ -394,9 +447,17 @@ pri func tile_decoder.replay_key_superblock!(work: slice base.u8, src: roslice b
         }
         cols = this.cols >> sub
         rows = this.rows >> sub
-        status = this.reconstruct_color_dc!(work: args.work, x: x, y: y, w: w, h: h,
-                cols: cols, rows: rows, plane: plane, residual: dc,
-                horizontal_adst: (modes & (1 << 26)) <> 0, varied_residual: varied)
+        if (modes & (1 << 27)) <> 0 {
+            if args.references.length() == 0 {
+                return "#bad AV1 bitstream"
+            }
+            status = this.add_inter_tx_residual!(work: args.work, x: x, y: y, w: w, h: h,
+                    cols: cols, rows: rows, plane: plane, residual: dc, varied_residual: varied)
+        } else {
+            status = this.reconstruct_color_dc!(work: args.work, x: x, y: y, w: w, h: h,
+                    cols: cols, rows: rows, plane: plane, residual: dc,
+                    horizontal_adst: (modes & (1 << 26)) <> 0, varied_residual: varied)
+        }
         if not status.is_ok() {
             return status
         }

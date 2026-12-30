@@ -44,11 +44,13 @@ typedef struct {
 #endif
   // Keep the worker's layout stable for tools linking a combined build.
   struct classic_reverse* classic;
+  struct av2_reverse* av2;
 } video_reverse_cache;
 
 bool video_reverse_cache_active(const video_reverse_cache* cache);
 void video_reverse_cache_clear(video_reverse_cache* cache);
 bool video_index_is_av1(const struct video_index* index);
+bool video_index_is_av2(const struct video_index* index);
 bool video_index_fast_preview(const struct video_index* index);
 bool video_index_nal_preview(const struct video_index* index);
 // A short ASCII description of the indexed track, such as its codec.
@@ -91,6 +93,9 @@ bool video_seek_finish(FILE* source, struct video_seek_table* table, vp9_play_co
 bool video_seek_interleave(FILE* source, struct video_seek_table* table,
                            vp9_play_continue live, void* context);
 void video_seek_progress(void* table, uint64_t through);
+// Count worker only. AC-3 replay can run from a published checkpoint
+// independently of the count worker, even with an incomplete directory.
+void video_seek_ac3_survey(struct video_seek_table* table, bool active);
 #ifdef WUFFS_VIEWER_CLASSIC
 // Use the classic or HEVC MKV index pass as the sequential reader. Finish the
 // directory on the original handle even when the alternate open fails.
@@ -105,7 +110,7 @@ bool video_seek_scan_position(struct video_seek_table* table, uint64_t* through,
 struct matroska_observer;
 // Count worker only. Use an independent handle on the same input. Finish
 // consumes the observer even on cancellation. NULL means build normally.
-struct matroska_observer* video_seek_survey(FILE* source, const struct video_seek_table* table,
+struct matroska_observer* video_seek_survey(FILE* source, struct video_seek_table* table,
                                             vp9_play_continue live, void* context);
 struct video_index* video_seek_survey_finish(struct matroska_observer* observer);
 struct matroska_cluster_map;
@@ -127,6 +132,10 @@ void video_seek_retain(struct video_seek_table* table);
 void video_seek_release(struct video_seek_table* table);
 // Called when the foreground decoder is cancelled, superseded or closed.
 void video_seek_resume_index(struct video_seek_table* table);
+// Target has advanced under its playback clock, or paused at the requested frame.
+void video_seek_motion(struct video_seek_table* table);
+// Optional work may yield to a foreground Cue seek. Never waits for a lock.
+bool video_seek_priority_pending(struct video_seek_table* table);
 // The first picture's time, and the end time (INT64_MIN when unknown).
 void video_seek_span(const struct video_seek_table* table, int64_t* first_pts, int64_t* end_pts);
 // Before the index, the Cues are the keyframe table: the time of the nearest
@@ -217,6 +226,13 @@ static inline bool video_seek_finish(FILE* source, struct video_seek_table* tabl
 static inline void video_seek_retain(struct video_seek_table* table) { (void)table; }
 static inline void video_seek_release(struct video_seek_table* table) { (void)table; }
 static inline void video_seek_resume_index(struct video_seek_table* table) { (void)table; }
+static inline void video_seek_motion(struct video_seek_table* table) { (void)table; }
+static inline bool video_seek_priority_pending(struct video_seek_table* table) {
+  (void)table; return false;
+}
+static inline void video_seek_ac3_survey(struct video_seek_table* table, bool active) {
+  (void)table; (void)active;
+}
 static inline bool video_seek_adjacent_cue(const struct video_seek_table* table, int64_t pts,
                                            bool next, int64_t* time_ns) {
   (void)table, (void)pts, (void)next, (void)time_ns;

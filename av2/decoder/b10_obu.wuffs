@@ -1,0 +1,443 @@
+// Owner: HL. OBU framing (§5.2, §6.2, Annex B) and high-level OBU state.
+//
+// Entry points (all decoder methods, see also b30/b40/b50/b60):
+//   decoder.next_obu!(src)           Annex B: frame the next
+//                                    leb128-length-prefixed OBU of src.
+//   decoder.frame_single_obu!(src)   src is exactly one OBU (sz given by a
+//                                    container, §6.2.1).
+//   decoder.parse_obu_payload!(src)  parse the current OBU if it is one of
+//                                    the HL-owned types (b30).
+// After a successful framing call, the current OBU is described by
+// decoder.obu.{obu_type, obu_tlayer_id, obu_mlayer_id, obu_xlayer_id,
+// obu_header_extension_flag, obu_start, payload_start, payload_end}, byte
+// offsets into the src slice that was framed. The payload is
+// src[payload_start .. payload_end] (obuPayloadSize bytes).
+
+pri status "@end of AV2 OBUs"
+
+// §5.7 multi_frame_header_obu( ) storage, §6.7. Struct of arrays indexed by
+// mfhId = mfh_id_minus_1 + 1, which is 1 ..= MAX_MFH_NUM - 1 (§6.7); index 0
+// is never written. Lives at decoder.obu.mfh. Field names are the spec's.
+pri struct multi_frame_header(
+    // 1 once multi_frame_header_obu( ) with this mfhId was parsed.
+    mfh_valid : array[16] base.u8,
+    // MfhSeqHeaderId[ mfhId ], MfhTLayerId[ mfhId ], MfhMLayerId[ mfhId ].
+    mfh_seq_header_id : array[16] base.u8,
+    mfh_tlayer_id : array[16] base.u8,
+    mfh_mlayer_id : array[16] base.u8,
+    mfh_frame_size_present_flag : array[16] base.u8,
+    // mfh_frame_width_bits_minus_1 and mfh_frame_height_bits_minus_1 are
+    // not arrays in the spec; kept per mfhId here for completeness.
+    mfh_frame_width_bits_minus_1 : array[16] base.u8,
+    mfh_frame_height_bits_minus_1 : array[16] base.u8,
+    mfh_frame_width_minus_1 : array[16] base.u32,
+    mfh_frame_height_minus_1 : array[16] base.u32,
+    mfh_deblocking_filter_update : array[16] base.u8,
+    // mfh_apply_deblocking_filter[ mfhId ][ i ], i < 4.
+    mfh_apply_deblocking_filter : array[16] array[4] base.u8,
+    mfh_seg_info_present_flag : array[16] base.u8,
+    mfh_ext_seg_flag : array[16] base.u8,
+    mfh_allow_seg_info_change : array[16] base.u8,
+    // MfhFeatureEnabled[ mfhId ][ i ][ j ] and MfhFeatureData[ mfhId ][ i ][ j ],
+    // i < MAX_SEGMENTS, j < SEG_LVL_MAX (clipped per §5.4.9).
+    mfh_feature_enabled : array[16] array[16] array[3] base.u8,
+    mfh_feature_data : array[16] array[16] array[3] base.i32,
+)
+
+pri struct obu_state(
+    // ---- current OBU (set by decoder.next_obu! / frame_single_obu!) ----
+    // Byte offset in the src slice of the next OBU's Annex B length field.
+    cursor : base.u64,
+    // Byte offsets into the framed src slice:
+    // obu_start <= payload_start <= payload_end <= src.length().
+    obu_start : base.u64,
+    payload_start : base.u64,
+    payload_end : base.u64,
+    // True once next_obu!/frame_single_obu! succeeded for the current OBU.
+    have_obu : base.bool,
+    obu_header_extension_flag : base.bool,
+    obu_type : base.u32[..= 31],
+    obu_tlayer_id : base.u32[..= 3],
+    obu_mlayer_id : base.u32[..= 7],
+    obu_xlayer_id : base.u32[..= 31],
+
+    // ---- §5.2.1 / §5.5 state shared with FH ----
+    // FirstPictureInTU (set to 1 by a temporal delimiter; FH clears it).
+    first_picture_in_tu : base.bool,
+    // SeenFrameHeader (cleared by a temporal delimiter; owned by FH).
+    seen_frame_header : base.bool,
+
+    // ---- §5.4.1 save_sequence_header / §6.17.2 load_sequence_header ----
+    // The payload bytes (up to the end of the sequence header syntax) of
+    // the last valid sequence header received for each seq_header_id. The
+    // stored bytes are re-parsed into decoder.seq on activation.
+    seq_store_len : array[16] base.u32[..= 1024],
+    // The active header stays valid until activation, even if its saved
+    // slot is replaced. A dirty bit cannot wrap after repeated writes.
+    active_seq_stale : base.bool,
+    // obu_xlayer_id of the OBU that carried each stored sequence header.
+    seq_store_xlayer_id : array[16] base.u8,
+
+    // ---- §5.6 multistream_decoder_operation_obu( ), §6.6 ----
+    msdo_seen : base.bool,
+    num_streams_minus_2 : base.u32[..= 2],
+    multistream_profile_idc : base.u32[..= 31],
+    multistream_level_idx : base.u32[..= 31],
+    multistream_tier : base.u32[..= 1],
+    multistream_even_allocation_flag : base.bool,
+    multistream_large_picture_idc : base.u32[..= 7],
+    sub_xlayer_id : array[4] base.u8,
+    sub_stream_max_profile : array[4] base.u8,
+    sub_stream_max_level : array[4] base.u8,
+    sub_stream_max_tier : array[4] base.u8,
+    multistream_doh_constraint_flag : base.bool,
+
+    // ---- §7.4.1 random access state ----
+    // MultiStreamDecoderMode: updated only at random access points.
+    multi_stream_decoder_mode : base.bool,
+    // Set when an OBU_MSDO was seen in the current temporal unit.
+    msdo_in_tu : base.bool,
+    // isRandomAccessPoint for the current temporal unit (set as soon as a
+    // CLK, OLK or RAS OBU is framed).
+    is_random_access_point : base.bool,
+
+    // ---- §7.3 ordering state machine (b30) ----
+    // Position within the temporal unit (TU_STATE_* in b30).
+    tu_state : base.u32,
+    // obu_xlayer_id of the current coded extended layer unit, 32 if none.
+    tu_xlayer_id : base.u32[..= 32],
+    // Number of OBUs framed since the last temporal delimiter.
+    tu_obu_count : base.u32,
+    // Highest ordering rank seen in the current global prefix / extended
+    // layer unit, and the current obu_mlayer_id of frame-unit OBUs.
+    tu_rank : base.u32,
+    tu_mlayer_id : base.u32[..= 7],
+    // Enables the §7.3.7 temporal unit structure checks (default off).
+    strict_order : base.bool,
+    // Scratch for the multi-frame header parser.
+    mfh_tmp_seq_header_id : base.u32,
+    hl_kind : base.u32[..= 7],
+    ci_rap_applied : base.bool,
+    active_seq_slot : base.u32[..= 15],
+    // Selected extended layer (sub-bitstream extraction, Annex F): OBUs of
+    // other non-global extended layers are reported by obu_is_dropped().
+    target_xlayer_id : base.u32[..= 30],
+    extract_xlayer : base.bool,
+    target_locked : base.bool,
+) + (
+    layers : layer_selection,
+    mfh : multi_frame_header,
+    lcr : lcr_store,
+    atlas : atlas_store,
+    ops : ops_store,
+    ci : ci_store,
+    md : metadata_store,
+    // §5.13 quantizer matrices (b40).
+    qm : qm_store,
+    // §5.14 film grain models (b40).
+    fg : film_grain_store,
+    // Scratch sequence header used to validate a received header before it
+    // is saved (so the active decoder.seq is never clobbered).
+    rx_seq : sequence_header,
+    seq_store : array[16] array[1024] base.u8,
+)
+
+// The Annex B (§B.2) length-delimited framing: reads num_bytes_in_obu
+// (leb128, §4.11.6) at obu.cursor, then frames open_bitstream_unit( sz ).
+// Returns "@end of AV2 OBUs" when obu.cursor == src.length().
+pri func decoder.next_obu!(src: roslice base.u8) base.status {
+    var status : base.status
+    var pos : base.u64
+    var size : base.u64
+
+    this.obu.have_obu = false
+    pos = this.obu.cursor
+    if pos >= args.src.length() {
+        if pos == args.src.length() {
+            return "@end of AV2 OBUs"
+        }
+        return "#bad AV2 call sequence"
+    }
+    // §4.11.6 leb128(): at most 8 bytes, the 8th without continuation bit,
+    // value <= (1 << 32) - 1. Padded encodings are legal.
+    this.bits.seek!(position: 0)
+    size = this.bits.leb128!(src: args.src[pos ..])
+    if this.bits.overrun {
+        return "#truncated AV2 bitstream"
+    }
+    if this.bits.malformed {
+        return "#bad AV2 bitstream"
+    }
+    pos ~sat+= this.bits.leb128_bytes as base.u64
+    if size > (args.src.length() ~sat- pos) {
+        return "#truncated AV2 bitstream"
+    }
+    status = this.frame_obu_at!(src: args.src, start: pos, size: size)
+    if not status.is_ok() {
+        return status
+    }
+    this.obu.cursor = pos ~sat+ size
+    return ok
+}
+
+// Frames src as exactly one OBU: sz = src.length() (§6.2.1), for
+// containers that carry OBU sizes out of band.
+pri func decoder.frame_single_obu!(src: roslice base.u8) base.status {
+    var status : base.status
+
+    this.obu.have_obu = false
+    status = this.frame_obu_at!(src: args.src, start: 0, size: args.src.length())
+    if not status.is_ok() {
+        return status
+    }
+    this.obu.cursor = args.src.length()
+    return ok
+}
+
+// Resets the framing cursor to the start of a new src slice.
+pri func decoder.rewind_obus!() {
+    this.obu.cursor = 0
+    this.obu.have_obu = false
+}
+
+// §5.2.2 obu_header( ) and the §6.2.2 header constraints for the OBU of
+// sz = size bytes at src[start ..].
+pri func decoder.frame_obu_at!(src: roslice base.u8, start: base.u64, size: base.u64) base.status {
+    var status : base.status
+    var hdr : base.u32
+    var ext : base.u32
+    var t : base.u32[..= 31]
+    var tl : base.u32[..= 3]
+    var ml : base.u32[..= 7]
+    var xl : base.u32[..= 31]
+    var hlen : base.u64
+
+    if (args.start > args.src.length()) or (args.size > (args.src.length() ~sat- args.start)) {
+        return "#bad AV2 call sequence"
+    }
+    if args.size < 1 {
+        // sz covers at least the one-byte obu_header( ).
+        return "#bad AV2 bitstream"
+    }
+    if args.start >= args.src.length() {
+        return "#truncated AV2 bitstream"
+    }
+    hdr = args.src[args.start] as base.u32
+    t = (hdr >> 2) & 31
+    tl = hdr & 3
+    hlen = 1
+    ml = 0
+    if (hdr & 0x80) <> 0 {
+        if args.size < 2 {
+            return "#bad AV2 bitstream"
+        }
+        hlen = args.start ~sat+ 1
+        if hlen >= args.src.length() {
+            return "#truncated AV2 bitstream"
+        }
+        ext = args.src[hlen] as base.u32
+        ml = (ext >> 5) & 7
+        xl = ext & 31
+        hlen = 2
+    } else if (t == OBU_MSDO) or (t == OBU_TEMPORAL_DELIMITER) {
+        xl = GLOBAL_XLAYER_ID
+    } else {
+        xl = 0
+    }
+
+    // §6.2.2 constraints. Reserved types (0, 26..31) are exempt: they are
+    // ignored entirely (§5.3, §6.2.2).
+    if (t <> 0) and (t <= OBU_PADDING) {
+        if xl == GLOBAL_XLAYER_ID {
+            if (tl <> 0) or (ml <> 0) {
+                return "#bad AV2 bitstream"
+            }
+            if (t <> OBU_TEMPORAL_DELIMITER) and (t <> OBU_BUFFER_REMOVAL_TIMING) and
+                    (t <> OBU_METADATA_SHORT) and (t <> OBU_METADATA_GROUP) and
+                    (t <> OBU_LAYER_CONFIGURATION_RECORD) and (t <> OBU_ATLAS_SEGMENT) and
+                    (t <> OBU_OPERATING_POINT_SET) and (t <> OBU_MSDO) and (t <> OBU_PADDING) {
+                return "#bad AV2 bitstream"
+            }
+        } else if (t == OBU_MSDO) or (t == OBU_TEMPORAL_DELIMITER) {
+            return "#bad AV2 bitstream"
+        }
+        if (t == OBU_SEQUENCE_HEADER) or (t == OBU_TEMPORAL_DELIMITER) or
+                (t == OBU_LAYER_CONFIGURATION_RECORD) or (t == OBU_OPERATING_POINT_SET) or
+                (t == OBU_ATLAS_SEGMENT) {
+            if (tl <> 0) or (ml <> 0) {
+                return "#bad AV2 bitstream"
+            }
+        }
+        if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or
+                (t == OBU_SWITCH) or (t == OBU_RAS_FRAME) {
+            if tl <> 0 {
+                return "#bad AV2 bitstream"
+            }
+        }
+    }
+
+    this.obu.obu_header_extension_flag = (hdr & 0x80) <> 0
+    this.obu.obu_type = t
+    this.obu.obu_tlayer_id = tl
+    this.obu.obu_mlayer_id = ml
+    this.obu.obu_xlayer_id = xl
+    this.obu.obu_start = args.start
+    this.obu.payload_start = args.start ~sat+ hlen
+    this.obu.payload_end = args.start ~sat+ args.size
+    status = this.track_obu_order!()
+    this.obu.have_obu = status.is_ok()
+    return status
+}
+
+// ---- accessors for the current OBU ----
+
+pri func decoder.obu_type() base.u32 {
+    return this.obu.obu_type
+}
+
+pri func decoder.obu_tlayer_id() base.u32 {
+    return this.obu.obu_tlayer_id
+}
+
+pri func decoder.obu_mlayer_id() base.u32 {
+    return this.obu.obu_mlayer_id
+}
+
+pri func decoder.obu_xlayer_id() base.u32 {
+    return this.obu.obu_xlayer_id
+}
+
+// Header length in bytes (1 or 2).
+pri func decoder.obu_header_length() base.u64 {
+    return this.obu.payload_start ~sat- this.obu.obu_start
+}
+
+pri func decoder.obu_payload_start() base.u64 {
+    return this.obu.payload_start
+}
+
+pri func decoder.obu_payload_end() base.u64 {
+    return this.obu.payload_end
+}
+
+// obuPayloadSize of §5.2.1.
+pri func decoder.obu_payload_size() base.u64 {
+    return this.obu.payload_end ~sat- this.obu.payload_start
+}
+
+// is_tile_group( ) of §5.2.1.
+pri func decoder.obu_is_tile_group() base.bool {
+    var t : base.u32
+
+    t = this.obu.obu_type
+    return (t == OBU_LEADING_TILE_GROUP) or (t == OBU_REGULAR_TILE_GROUP) or
+        (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or
+        (t == OBU_SWITCH) or (t == OBU_RAS_FRAME)
+}
+
+// is_sef( ) || is_tip_frame( ) || obu_type == OBU_BRIDGE_FRAME: OBUs that
+// carry frame_header( 1 ) only (§5.2.1).
+pri func decoder.obu_is_frame_header_only() base.bool {
+    var t : base.u32
+
+    t = this.obu.obu_type
+    return (t == OBU_LEADING_SEF) or (t == OBU_REGULAR_SEF) or
+        (t == OBU_LEADING_TIP) or (t == OBU_REGULAR_TIP) or (t == OBU_BRIDGE_FRAME)
+}
+
+// True for the OBU types parsed by FH / TP rather than by
+// decoder.parse_obu_payload!.
+pri func decoder.obu_is_frame_data() base.bool {
+    return this.obu_is_tile_group() or this.obu_is_frame_header_only()
+}
+
+// is_extensible_obu( ) of §5.2.1.
+pri func decoder.obu_is_extensible() base.bool {
+    var t : base.u32
+
+    t = this.obu.obu_type
+    return (t == OBU_SEQUENCE_HEADER) or (t == OBU_MULTI_FRAME_HEADER) or
+        (t == OBU_LAYER_CONFIGURATION_RECORD) or (t == OBU_CONTENT_INTERPRETATION) or
+        (t == OBU_OPERATING_POINT_SET) or (t == OBU_ATLAS_SEGMENT)
+}
+
+// True for reserved obu_type values (0 and 26..31), which are ignored.
+pri func decoder.obu_is_reserved() base.bool {
+    return (this.obu.obu_type == 0) or (this.obu.obu_type > OBU_PADDING)
+}
+
+// §5.2.1 tail: checks the bits after the parsed payload syntax. payload is
+// the whole OBU payload (obuPayloadSize bytes) and bit_pos the
+// get_position( ) - startPosition value after the payload syntax. For
+// extensible OBUs, obu_extension_flag is read; extension data (flag 1) is
+// ignored per §6.2.1. Otherwise trailing_bits( remainingPayloadBits ) must
+// be a one bit followed by zero bits up to the end of the payload (§6.2.3).
+// Returns ok, "#bad AV2 bitstream" or "#truncated AV2 bitstream".
+pri func decoder.check_payload_tail(payload: roslice base.u8, bit_pos: base.u64, extensible: base.bool) base.status {
+    var total : base.u64
+    var pos : base.u64
+    var byte_index : base.u64
+    var bit : base.u32
+    var rest : base.u32
+
+    if args.payload.length() == 0 {
+        if args.bit_pos == 0 {
+            return ok
+        }
+        return "#truncated AV2 bitstream"
+    }
+    if args.payload.length() >= 0x1000_0000_0000_0000 {
+        return "#bad AV2 bitstream"
+    }
+    total = args.payload.length() * 8
+    pos = args.bit_pos
+    if pos >= total {
+        // Either the syntax overran the payload or no bit is left for the
+        // obu_extension_flag / trailing_one_bit (nbBits must be > 0).
+        if pos > total {
+            return "#truncated AV2 bitstream"
+        }
+        return "#bad AV2 bitstream"
+    }
+    byte_index = pos >> 3
+    if byte_index >= args.payload.length() {
+        return "#bad AV2 bitstream"
+    }
+    bit = ((args.payload[byte_index] as base.u32) >> (7 - ((pos & 7) as base.u32))) & 1
+    if args.extensible {
+        if bit <> 0 {
+            // §6.2.1 requires zero in conforming streams. A decoder
+            // ignores extension data, while strict validation reports it.
+            if this.obu.strict_order {
+                return "#bad AV2 bitstream"
+            }
+            return ok
+        }
+        pos ~sat+= 1
+        if pos >= total {
+            return "#bad AV2 bitstream"
+        }
+        byte_index = pos >> 3
+        if byte_index >= args.payload.length() {
+            return "#bad AV2 bitstream"
+        }
+        bit = ((args.payload[byte_index] as base.u32) >> (7 - ((pos & 7) as base.u32))) & 1
+    }
+    // trailing_one_bit.
+    if bit <> 1 {
+        return "#bad AV2 bitstream"
+    }
+    // trailing_zero_bit: the rest of this byte, then whole bytes.
+    rest = (args.payload[byte_index] as base.u32) & ((0xFF as base.u32) >> (((pos & 7) as base.u32) + 1))
+    if rest <> 0 {
+        return "#bad AV2 bitstream"
+    }
+    byte_index ~sat+= 1
+    while byte_index < args.payload.length() {
+        if args.payload[byte_index] <> 0 {
+            return "#bad AV2 bitstream"
+        }
+        byte_index ~sat+= 1
+    }
+    return ok
+}

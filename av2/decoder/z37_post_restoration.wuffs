@@ -1,0 +1,627 @@
+// AV2 §7.20. Below, row and column are always luma MI coordinates.
+// Read only CurrFrame and CdefFrame, including un-restored luma when
+// chroma requires cross filtering. Only the destination is writable.
+// Inactive planes retain their initial copy of CdefFrame.
+
+// §7.20.1. A restricted entry in the first pair is skipped, never
+// replaced by the third or any later reference. Widen before abs.
+pri func frame_header.gdf_max_dist() base.u32 {
+    var i : base.u32
+    var x : base.i64
+    var d : base.u32
+    while (i < 2) and (i < this.num_total_refs) {
+        if this.order_hints[i] <> RESTRICTED_OH {
+            x = this.frame_distance[i] as base.i64
+            if x < 0 {
+                x = (0 as base.i64) - x
+            }
+            if (x >= 0) and (x <= 0x8000_0000) {
+                d = d.max(no_less_than: x as base.u32)
+            }
+        }
+        i += 1
+    }
+    return d
+}
+
+pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: base.u32,
+        p: base.u32[..= 2], curr: roslice base.u8, cdef: roslice base.u8,
+        dst: slice base.u8, maps: roslice base.u8, wb: roslice base.u8) base.status {
+    var st : base.status
+    var u : base.u32
+    var r : base.u32
+    var c : base.u32
+    var i : base.u32
+    var j : base.u32
+    var a : base.u32[..= 0xFFFF]
+    var v : base.i64
+    var n : base.u64[..= 0x1000_0000]
+    var o : base.u64
+    var q : base.u64
+    var off : base.u64
+    var t : base.u32
+    var tap_count : base.u32[..= 18]
+    var taps : array[576] base.u8
+    var classes : base.u32
+    var coef : roslice base.u8
+    var gdf : base.bool
+    var enabled : base.bool
+    var step : base.u32[..= 256]
+    var idx : base.u32
+    var seg : base.u32
+    var qc : base.u32
+    var scale : base.u32
+    var dist : base.u32
+    // P13c. The GdfBlks grid indices (stripe_row * 4) / step and (c * 4) /
+    // step are taken from caches instead of two divisions per MI. step is a
+    // local fixed for the whole loop. gi is srow / step for srow = gi_key,
+    // valid once gi_ok. gj is recomputed as cx / step unless gj_lo <= cx <
+    // gj_hi, where after each recomputation gj_lo = gj * step <= cx and
+    // gj_hi = gj_lo + step (both < 2^17, cx = c * 4 < 2^16 and step <= 256,
+    // so no u32 wrap). Hence gj * step <= cx < (gj + 1) * step whenever the
+    // cache is used, which means gj = cx / step. Initially gj_lo = gj_hi = 0,
+    // so the first use recomputes. Same values, same order of checks.
+    var srow : base.u32
+    var cx : base.u32
+    var gi : base.u32
+    var gj : base.u32
+    var gi_key : base.u32
+    var gi_ok : base.bool
+    var gj_lo : base.u32
+    var gj_hi : base.u32
+    var bypass_ok : base.bool
+    // L1: runs of GDF-only luma blocks, see the run block in the loop.
+    var run_g : base.bool
+    var c2 : base.u32
+    var ran : base.bool
+    // L1b: runs of luma non-separable Wiener blocks without GDF.
+    var run_ns : base.bool
+    var shift : base.u32[..= 6]
+
+    if (args.p == 0) and this.fh.gdf_frame_enable {
+        qc = this.fh.gdf_pic_qc_idx
+        scale = this.fh.gdf_pic_scale_idx
+        if not this.fh.frame_is_intra {
+            dist = this.fh.gdf_max_dist()
+        }
+    }
+    st = this.lr[args.lane].configure!(mi_cols: this.fh.mi_cols, mi_rows: this.fh.mi_rows, depth: this.seq.bit_depth,
+            base_q_idx: this.fh.base_q_idx, plane: args.p,
+            sub_x: this.seq.subsampling_x, sub_y: this.seq.subsampling_y,
+            cfl_ds_filter_index: this.seq.cfl_ds_filter_index, frame_is_intra: this.fh.frame_is_intra,
+            max_dist: dist, gdf_pic_qc_idx: qc, gdf_pic_scale_idx: scale)
+    if not st.is_ok() {
+        return st
+    }
+    st = this.lr[args.lane].set_luma_stride!(stride: this.fs.stride[0])
+    if not st.is_ok() {
+        return st
+    }
+    // P13a: every apply! below (until this function returns; the next pass
+    // calls configure! again, which revokes this) passes curr[ off .. ],
+    // cdef[ off .. ], curr and cdef with the same off, and nothing writes
+    // their contents in this loop: the only writer is apply! into dst, and
+    // z35 drv_postfilter_frame! passes curr, cdef and dst (restored) as the disjoint
+    // store subslices [ u, v ), [ v, w ) and [ w, a ). maps and wb are not
+    // written either. So patch reuse (i71 reuse_check) may assume fixed
+    // sources.
+    this.lr[args.lane].allow_reuse!()
+    // P14 bypass skip. post_restore! copied CdefFrame plane p to dst over
+    // the plane rectangle (post_copy_plane! with write_dst, p is active).
+    // With post_lr_split( ) no write of another plane reaches plane p, and
+    // each apply! writes only its own block, so a block's dst samples still
+    // hold that copy when it is reached. For a bypassed block (none of pc,
+    // ns, gdf in apply!) apply! writes gather_patch!( radius 0 ) values:
+    // its rows y0 .. y0 + h - 1 lie in [ sy, ey ] and inside the block's
+    // stripe [ stripe_lo, stripe_hi ] (stripe_lo = n - 8 <= 4 * row and
+    // 4 * row + 3 <= n + 55, because 4 * row - top + 8 = 64q + r with r a
+    // multiple of 4, r <= 60; chroma halves both bounds), its columns lie
+    // in [ sx, ex ], so each value is cdef[ y ][ x ] & max_sample at its own
+    // position. post_range_ok( ) shows every such sample is <= max_sample
+    // (max_sample = 2^BitDepth - 1, BitDepth 8 or 10), so the values equal
+    // the copy already in dst. apply!'s checks for that case (ready after
+    // position!, cdef and dst lengths >= plane_len, r_type <= 2, no PC on
+    // chroma) are tested below, so a skipped call is one that would have
+    // returned ok. Skipping also skips gather_patch!, which leaves patch and
+    // its P13a record unchanged together; reuse stays keyed on x adjacency.
+    bypass_ok = this.pf.bypass_ok
+    // L1 kill switch: replace the right-hand side by false to form no runs.
+    // (Configuration only: it depends on no row.)
+    run_g = this.lr[args.lane].run_gdf_cfg_ok()
+    // L1b kill switch: replace true by false to form no NS runs (a
+    // constant: it depends on no row).
+    run_ns = true
+    n = (this.tile.wb_rows4 as base.u64) * (this.tile.wb_cols4 as base.u64)
+    off = this.fs.plane_offset[args.p]
+    u = RESTORATION_TILESIZE_MAX
+    if this.fh.frame_restoration_type[args.p] <> RESTORE_NONE {
+        u = this.fh.loop_restoration_size[args.p]
+    }
+    // Unit syntax already uses little-endian i16. Expand the signed frame
+    // coefficients once per plane to that same representation.
+    if this.fh.frame_filters_on[args.p] <> 0 {
+        tap_count = 18
+        if args.p == 0 {
+            tap_count = 16
+            classes = this.fh.num_filter_classes_idx
+        }
+        while i < 16 {
+            j = 0
+            while (j < tap_count) and (j < 18) and (i < 16) {
+                v = this.fh.frame_lr_wiener_ns[args.p][i][j] as base.i64
+                if v < 0 {
+                    v += 65536
+                }
+                if (v < 0) or (v > 65535) {
+                    return "#bad AV2 bitstream"
+                }
+                a = v as base.u32
+                idx = ((i * tap_count) + j) * 2
+                if idx > 574 {
+                    return "#bad AV2 bitstream"
+                }
+                taps[idx] = (a & 255) as base.u8
+                taps[idx + 1] = (a >> 8) as base.u8
+                j += 1
+            }
+            i ~sat+= 1
+        }
+    }
+    step = this.fh.gdf_blk_size
+    shift = MI_WIDTH_LOG2[this.fh.sb_size].min(no_more_than: 6)
+    r = args.first
+    while (r < args.last) and (r < this.fh.mi_rows) and (r < 16384) {
+        c = 0
+        while (c < this.fh.mi_cols) and (c < 16384) and (r < 16384) {
+            st = this.lr[args.lane].position!(row: r, col: c,
+                    mi_row_start: this.loopf.row_start_of[r] as base.u32,
+                    mi_row_end: this.loopf.row_end_of[r] as base.u32,
+                    mi_col_start: this.loopf.col_start_of[c] as base.u32,
+                    mi_col_end: this.loopf.col_end_of[c] as base.u32,
+                    unit_size: u, disable_across_tiles: this.seq.disable_loopfilters_across_tiles)
+            if not st.is_ok() {
+                return st
+            }
+            // §7.20.1 uses stripeRow, not the current row. A stripe
+            // starts eight luma samples above its nominal boundary.
+            if this.fh.use_bru {
+                if this.tile.mi_get(wb: args.wb, row: (this.lr[args.lane].stripe_row() >> shift) ~mod<< shift,
+                        col: (c >> shift) ~mod<< shift, field: MI_OFF_BRU_MODE) <> BRU_ACTIVE {
+                    c += 1
+                    continue
+                }
+            }
+            q = ((r as base.u64) * (this.tile.wb_cols4 as base.u64)) + (c as base.u64)
+            if args.p > 0 {
+                q ~sat+= n
+            }
+            if q >= args.maps.length() {
+                return "#short AV2 output buffer"
+            }
+            seg = args.maps[q] as base.u32
+            if seg >= 16 {
+                return "#bad AV2 bitstream"
+            }
+            enabled = this.fh.lossless_array[seg] == 0
+            t = RESTORE_NONE
+            coef = taps[..]
+            if enabled and (this.fh.frame_restoration_type[args.p] <> RESTORE_NONE) {
+                o = this.tile.lr_unit_offset(plane: args.p, unit_row: this.lr[args.lane].get_unit_row(), unit_col: this.lr[args.lane].get_unit_col())
+                if (o >= args.wb.length()) or ((o ~sat+ LR_REC_BYTES) > args.wb.length()) {
+                    return "#short AV2 output buffer"
+                }
+                t = args.wb[o] as base.u32
+                if (t == RESTORE_WIENER_NONSEP) and (this.fh.frame_filters_on[args.p] == 0) {
+                    q = o ~sat+ 4
+                    o ~sat+= LR_REC_BYTES
+                    if (q > o) or (o > args.wb.length()) {
+                        return "#short AV2 output buffer"
+                    }
+                    coef = args.wb[q .. o]
+                }
+            }
+            gdf = (args.p == 0) and this.fh.gdf_frame_enable
+            if gdf and this.fh.gdf_per_block {
+                if step == 0 {
+                    return "#bad AV2 bitstream"
+                }
+                // P13c: gi = srow / step and gj = cx / step from caches, see
+                // the comment at gi_key.
+                srow = this.lr[args.lane].stripe_row() ~mod* 4
+                if (not gi_ok) or (srow <> gi_key) {
+                    gi_ok = true
+                    gi = srow / step
+                    gi_key = srow
+                }
+                cx = c * 4
+                if (cx < gj_lo) or (cx >= gj_hi) {
+                    gj = cx / step
+                    gj_lo = gj ~mod* step
+                    gj_hi = gj_lo ~mod+ step
+                }
+                o = this.tile.grid16_offset(base_off: this.tile.wb_off_gdf, i: gi, j: gj)
+                if o >= args.wb.length() {
+                    return "#short AV2 output buffer"
+                }
+                gdf = args.wb[o] <> 0
+            }
+            if (off > args.curr.length()) or (off > args.cdef.length()) or
+                    (off > args.dst.length()) or ((4 * n) > args.maps.length()) {
+                return "#short AV2 output buffer"
+            }
+            if bypass_ok and (t <= 2) and ((args.p == 0) or (t <> RESTORE_PC_WIENER)) and
+                    ((not enabled) or ((t == RESTORE_NONE) and (not gdf))) and
+                    ((args.cdef.length() ~sat- off) >= this.lr[args.lane].plane_len) and
+                    ((args.dst.length() ~sat- off) >= this.lr[args.lane].plane_len) {
+                // P14: bypassed block, dst already holds its output.
+                c += 1
+                continue
+            }
+            // L1: MI c is about to reach apply! with r_type RESTORE_NONE,
+            // enabled and use_gdf (luma). post_lr_run_end returns c2 such
+            // that every MI c' in ( c, c2 ) of this row would reach that same
+            // apply! call, with no error status before it, after a position!
+            // that differs only in col (proof there). apply_run_gdf! then
+            // either does exactly what the apply! calls for MIs c .. c2 - 1
+            // do (all ok, same writes in the same order, proof in i75) and
+            // returns true, so the loop resumes at MI c2 of the same row, or
+            // returns false having changed nothing, and apply! runs for MI c
+            // as before. The run never leaves row r. Of the loop's own
+            // state only the P13c caches carry over, and they stay valid:
+            // gi is keyed on srow, and gj_lo and gj_hi still describe gj.
+            // run_g only selects whether a run is tried, so clearing it
+            // after a refusal changes no result.
+            if run_g and (args.p == 0) and enabled and gdf and (t == RESTORE_NONE) {
+                c2 = this.post_lr_run_end(lane: args.lane, r: r, c: c, u: u, gi: gi, maps: args.maps, wb: args.wb)
+                if c2 >= (c ~mod+ 2) {
+                    ran = this.lr[args.lane].apply_run_gdf!(curr: args.curr[off ..], cdef: args.cdef[off ..],
+                            dst: args.dst[off ..], r_type: t, enabled: enabled, use_gdf: gdf,
+                            count: c2 ~mod- c)
+                    if ran {
+                        c = c2
+                        continue
+                    }
+                    // A refused run is not tried again in this call (speed
+                    // only: every MI still takes an exact path).
+                    run_g = false
+                }
+            }
+            // L1b: MI c is about to reach apply! with r_type 2 (NS), enabled,
+            // use_gdf false and classes 0 (luma), disjoint from the L1 case
+            // (t == RESTORE_NONE). post_lr_run_end_ns returns c2 such that
+            // every MI c' in ( c, c2 ) of this row would reach the same
+            // apply! call (same coef: same unit record, or the frame taps),
+            // with no error status before it (proof there). apply_run_ns!
+            // then either does exactly what the apply! calls for MIs c ..
+            // c2 - 1 do and returns true (proof in i73), or returns false
+            // having changed nothing, and apply! runs for MI c as before.
+            // The P13c caches stay valid as in L1; run_ns is speed only.
+            if run_ns and (args.p == 0) and enabled and (not gdf) and
+                    (t == RESTORE_WIENER_NONSEP) and (classes == 0) {
+                c2 = this.post_lr_run_end_ns(lane: args.lane, r: r, c: c, u: u, gi: gi, maps: args.maps, wb: args.wb)
+                if c2 >= (c ~mod+ 2) {
+                    ran = this.lr[args.lane].apply_run_ns!(curr: args.curr[off ..], cdef: args.cdef[off ..],
+                            dst: args.dst[off ..], coefficients: coef, num_filter_classes_idx: classes,
+                            r_type: t, enabled: enabled, use_gdf: gdf, count: c2 ~mod- c)
+                    if ran {
+                        c = c2
+                        continue
+                    }
+                    // A refused run is not tried again in this call.
+                    run_ns = false
+                }
+            }
+            st = this.lr[args.lane].apply!(curr: args.curr[off ..], cdef: args.cdef[off ..], dst: args.dst[off ..],
+                    luma_curr: args.curr, luma_cdef: args.cdef, skip: args.maps[4 * n ..],
+                    coefficients: coef, num_filter_classes_idx: classes, r_type: t,
+                    enabled: enabled, use_gdf: gdf)
+            if not st.is_ok() {
+                return st
+            }
+            c += 1
+        }
+        r ~sat+= 1
+    }
+    return ok
+}
+
+// L1: the end c2 of a run for decoder.post_lr_plane! (plane 0 only). On
+// entry MI c of row r has passed position!, the map, unit and GdfBlks
+// lookups and the offset checks, with enabled, t = RESTORE_NONE and gdf
+// true (so p == 0 and gdf_frame_enable), gi its GdfBlks row index when
+// gdf_per_block, and is not bypassed (P14 needs not gdf). For each c' =
+// c + 1, c + 2, .. (c' < c + 16, c' < 16384) that the loop accepts, the
+// loop body of post_lr_plane! for MI c' would reach apply! with the same
+// arguments (r_type 0, enabled, use_gdf; coef stays taps) and no error:
+//  - c' < col_end_of[ c ] and col_start_of[ c' ], col_end_of[ c' ] equal
+//    those of c: position! gets the arguments of MI c except col, with
+//    mi_col_start <= c < c' < mi_col_end, so it succeeds and sets the same
+//    fields except x and unit_col (the row checks passed for c).
+//  - The map index (p == 0, no plane shift) is inside maps, seg < 16 and
+//    lossless_array[ seg ] == 0 (enabled).
+//  - With frame restoration on, the unit record at unit_col_at( c' ) (the
+//    unit_col of that position!) is inside wb with type RESTORE_NONE.
+//  - With gdf_per_block (step <> 0 there, as for c), gi is unchanged (same
+//    row, so the same stripe_row and P13c key) and the GdfBlks byte at
+//    (gi, (c' * 4) / step) is inside wb and non-zero; else gdf is true.
+//  - The offset checks do not depend on c', and P14 fails (gdf).
+// The first c' that fails any test is returned; the loop body then runs
+// for it as before (same checks, same statuses, same order).
+pri func decoder.post_lr_run_end(lane: base.u32[..= 15], r: base.u32, c: base.u32, u: base.u32, gi: base.u32,
+        maps: roslice base.u8, wb: roslice base.u8) base.u32 {
+    var c2 : base.u32
+    var cend : base.u32
+    var cs : base.u32
+    var ce : base.u32
+    var q : base.u64
+    var seg : base.u32
+    var o : base.u64
+    var t2 : base.u32
+    var step : base.u32[..= 256]
+    var gj : base.u32
+    var join : base.bool
+
+    if (args.c >= 16383) or (not this.fh.gdf_frame_enable) {
+        return args.c
+    }
+    cs = this.loopf.col_start_of[args.c] as base.u32
+    ce = this.loopf.col_end_of[args.c] as base.u32
+    cend = args.c + 16
+    // §7.20.1. The next superblock must test its own BruModes entry,
+    // even if its filter, segment, restoration unit and tile all agree.
+    if this.fh.use_bru {
+        cend = cend.min(no_more_than: (args.c | (this.tile.sb_size4 ~sat- 1)) ~sat+ 1)
+    }
+    step = this.fh.gdf_blk_size
+    c2 = args.c + 1
+    while (c2 < ce) and (c2 < cend) and (c2 < 16384) {
+        join = ((this.loopf.col_start_of[c2] as base.u32) == cs) and
+                ((this.loopf.col_end_of[c2] as base.u32) == ce)
+        if join {
+            join = false
+            q = ((args.r as base.u64) ~mod* (this.tile.wb_cols4 as base.u64)) ~mod+ (c2 as base.u64)
+            if q < args.maps.length() {
+                seg = args.maps[q] as base.u32
+                if seg < 16 {
+                    join = this.fh.lossless_array[seg] == 0
+                }
+            }
+        }
+        if join and (this.fh.frame_restoration_type[0] <> RESTORE_NONE) {
+            o = this.tile.lr_unit_offset(plane: 0, unit_row: this.lr[args.lane].get_unit_row(),
+                    unit_col: this.lr[args.lane].unit_col_at(col: c2, mi_col_start: cs, mi_col_end: ce, unit_size: args.u))
+            t2 = 0xFFFF_FFFF
+            if (o < args.wb.length()) and ((o ~sat+ LR_REC_BYTES) <= args.wb.length()) {
+                t2 = args.wb[o] as base.u32
+            }
+            join = t2 == RESTORE_NONE
+        }
+        if join and this.fh.gdf_per_block {
+            join = false
+            if step <> 0 {
+                gj = (c2 * 4) / step
+                o = this.tile.grid16_offset(base_off: this.tile.wb_off_gdf, i: args.gi, j: gj)
+                if o < args.wb.length() {
+                    join = args.wb[o] <> 0
+                }
+            }
+        }
+        if not join {
+            break
+        }
+        c2 += 1
+    }
+    return c2
+}
+
+// L1b: the end c2 of an NS run for decoder.post_lr_plane! (plane 0 only).
+// On entry MI c of row r has passed position!, the map, unit and GdfBlks
+// lookups and the offset checks, with enabled, t = RESTORE_WIENER_NONSEP
+// (so frame restoration is on and the unit record at get_unit_col( ) is
+// inside wb), gdf false, classes 0, and gi its GdfBlks row index when
+// gdf_frame_enable and gdf_per_block (then step <> 0, as for c). It is not
+// bypassed (P14 needs t == RESTORE_NONE or not enabled). For each c' =
+// c + 1, c + 2, .. (c' < c + 16, c' < 16384) that the loop accepts, the
+// loop body of post_lr_plane! for MI c' would reach apply! with the same
+// arguments as MI c and no error:
+//  - position! succeeds and sets the same fields except x and unit_col,
+//    exactly as in post_lr_run_end (same column tests).
+//  - The map index is inside maps, seg < 16, lossless_array[ seg ] == 0.
+//  - unit_col_at( c' ) (its unit_col) equals MI c's unit_col and unit_row
+//    is row-only, so lr_unit_offset gives the same o: the same range test
+//    passes, t = wb[ o ] = 2, and coef is the same (wb[ o + 4 .. o +
+//    LR_REC_BYTES ] with the same checks, or the unchanged frame taps).
+//  - With gdf_frame_enable (then gdf_per_block, else MI c had gdf true and
+//    this returns c), gi is unchanged (same row) and the GdfBlks byte at
+//    (gi, (c' * 4) / step) is inside wb and zero, so gdf is false; without
+//    gdf_frame_enable gdf is false.
+//  - The offset checks do not depend on c', P14 fails (enabled, t = 2) and
+//    the L1 block needs t == RESTORE_NONE.
+// The first c' that fails any test is returned; the loop body then runs
+// for it as before (same checks, same statuses, same order).
+pri func decoder.post_lr_run_end_ns(lane: base.u32[..= 15], r: base.u32, c: base.u32, u: base.u32, gi: base.u32,
+        maps: roslice base.u8, wb: roslice base.u8) base.u32 {
+    var c2 : base.u32
+    var cend : base.u32
+    var cs : base.u32
+    var ce : base.u32
+    var q : base.u64
+    var seg : base.u32
+    var o : base.u64
+    var uc : base.u32
+    var uc2 : base.u32
+    var step : base.u32[..= 256]
+    var gj : base.u32
+    var join : base.bool
+
+    if (args.c >= 16383) or (this.fh.frame_restoration_type[0] == RESTORE_NONE) or
+            (this.fh.gdf_frame_enable and (not this.fh.gdf_per_block)) {
+        return args.c
+    }
+    cs = this.loopf.col_start_of[args.c] as base.u32
+    ce = this.loopf.col_end_of[args.c] as base.u32
+    uc = this.lr[args.lane].get_unit_col()
+    cend = args.c + 16
+    // §7.20.1. Re-enter the outer loop at the next BruModes boundary.
+    if this.fh.use_bru {
+        cend = cend.min(no_more_than: (args.c | (this.tile.sb_size4 ~sat- 1)) ~sat+ 1)
+    }
+    step = this.fh.gdf_blk_size
+    c2 = args.c + 1
+    while (c2 < ce) and (c2 < cend) and (c2 < 16384) {
+        join = ((this.loopf.col_start_of[c2] as base.u32) == cs) and
+                ((this.loopf.col_end_of[c2] as base.u32) == ce)
+        if join {
+            join = false
+            q = ((args.r as base.u64) ~mod* (this.tile.wb_cols4 as base.u64)) ~mod+ (c2 as base.u64)
+            if q < args.maps.length() {
+                seg = args.maps[q] as base.u32
+                if seg < 16 {
+                    join = this.fh.lossless_array[seg] == 0
+                }
+            }
+        }
+        if join {
+            uc2 = this.lr[args.lane].unit_col_at(col: c2, mi_col_start: cs, mi_col_end: ce, unit_size: args.u)
+            join = uc2 == uc
+        }
+        if join and this.fh.gdf_frame_enable {
+            join = false
+            if step <> 0 {
+                gj = (c2 * 4) / step
+                o = this.tile.grid16_offset(base_off: this.tile.wb_off_gdf, i: args.gi, j: gj)
+                if o < args.wb.length() {
+                    join = args.wb[o] == 0
+                }
+            }
+        }
+        if not join {
+            break
+        }
+        c2 += 1
+    }
+    return c2
+}
+
+// P14. True when every sample of plane p of src over the post_copy_plane!
+// rectangle (same w, h, step and offset expressions) is <= 2^BitDepth - 1,
+// for BitDepth 8 or 10. The samples are u16 LE, so OR-ing 8-byte words
+// keeps each sample's bits in its own 16-bit lane. False (never skip) for
+// any other depth or when a row is not inside src.
+pri func decoder.post_range_ok(src: roslice base.u8, p: base.u32[..= 2]) base.bool {
+    var w : base.u64[..= 131072]
+    var h : base.u32[..= 65536]
+    var y : base.u32
+    var offset : base.u64
+    var end : base.u64
+    var step : base.u64[..= 131072]
+    var row : roslice base.u8
+    var acc : base.u64
+    var mask : base.u64
+
+    if this.seq.bit_depth == 8 {
+        mask = 0xFF00_FF00_FF00_FF00
+    } else if this.seq.bit_depth == 10 {
+        mask = 0xFC00_FC00_FC00_FC00
+    } else {
+        return false
+    }
+    w = (this.fh.mi_cols as base.u64) * 8
+    h = this.fh.mi_rows * 4
+    if args.p > 0 {
+        w >>= this.seq.subsampling_x
+        h >>= this.seq.subsampling_y
+    }
+    step = 2 * (this.fs.stride[args.p] as base.u64)
+    offset = this.fs.plane_offset[args.p]
+    while y < h {
+        end = offset ~sat+ w
+        if (offset > end) or (end > args.src.length()) {
+            return false
+        }
+        row = args.src[offset .. end]
+        while row.length() >= 8 {
+            acc |= row.peek_u64le()
+            row = row[8 ..]
+        }
+        while row.length() >= 2 {
+            acc |= row.peek_u16le() as base.u64
+            row = row[2 ..]
+        }
+        offset ~sat+= step
+        y ~sat+= 1
+    }
+    return (acc & mask) == 0
+}
+
+// True when post_lr_plane! for plane p writes LrFrame plane p.
+pri func decoder.post_lr_active(p: base.u32[..= 2]) base.bool {
+    return (this.fh.frame_restoration_type[args.p] <> RESTORE_NONE) or ((args.p == 0) and this.fh.gdf_frame_enable)
+}
+
+// True when every LrFrame write of post_lr_plane! for plane q stays in
+// the q region of the cell: its rows < (MiRows * 4) >> subY <= rows[q]
+// and columns < (MiCols * 4) >> subX <= stride[q], with the same
+// subsampling as the frame store layout. Then an inactive plane of
+// LrFrame is never written after its CdefFrame copy, so it can be
+// copied to CurrFrame directly from CdefFrame (post_restore_out!).
+pri func decoder.post_lr_split() base.bool {
+    return (((this.fh.mi_rows as base.u64) * 4) <= (this.fs.rows[0] as base.u64)) and
+            (((this.fh.mi_cols as base.u64) * 4) <= (this.fs.stride[0] as base.u64)) and
+            (this.seq.subsampling_x == this.fs.subsampling_x) and
+            (this.seq.subsampling_y == this.fs.subsampling_y)
+}
+
+pri func decoder.post_restore!(cdef: roslice base.u8, dst: slice base.u8) base.status {
+    var p : base.u32
+    var st : base.status
+    var split : base.bool
+    var wr : base.bool
+    // post_copy!( cdef, dst ) plane by plane. With split, an inactive
+    // plane keeps only the bounds checks (post_restore_out! copies it
+    // from cdef instead).
+    split = this.post_lr_split()
+    while (p < this.seq.num_planes) and (p < 3) {
+        wr = true
+        if split {
+            wr = this.post_lr_active(p: p)
+        }
+        st = this.post_copy_plane!(src: args.cdef, dst: args.dst, p: p, write_dst: wr)
+        if not st.is_ok() {
+            return st
+        }
+        p += 1
+    }
+    return ok
+}
+
+// post_copy!( restored, curr ) after post_restore!. With split, an
+// inactive plane of restored still equals cdef over the copied rows
+// (nothing wrote it, see post_lr_split), so it is read from cdef. cdef
+// and restored are both exactly one cell long, and post_restore! has
+// already passed the same checks for this plane against cdef, so the
+// checks and statuses are those of post_copy!( restored, curr ).
+pri func decoder.post_restore_out!(cdef: roslice base.u8, restored: roslice base.u8,
+        curr: slice base.u8) base.status {
+    var p : base.u32
+    var st : base.status
+    var split : base.bool
+    var direct : base.bool
+    split = this.post_lr_split()
+    while (p < this.seq.num_planes) and (p < 3) {
+        direct = false
+        if split {
+            direct = not this.post_lr_active(p: p)
+        }
+        if direct {
+            st = this.post_copy_plane!(src: args.cdef, dst: args.curr, p: p, write_dst: true)
+        } else {
+            st = this.post_copy_plane!(src: args.restored, dst: args.curr, p: p, write_dst: true)
+        }
+        if not st.is_ok() {
+            return st
+        }
+        p += 1
+    }
+    return ok
+}

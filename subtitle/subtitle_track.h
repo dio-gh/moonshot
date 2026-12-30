@@ -102,8 +102,8 @@ enum { SUB_CLIP_NONE, SUB_CLIP_RECT, SUB_CLIP_VECTOR };
 
 struct sub_event {
   int64_t start_ns, end_ns;  // end_ns == INT64_MAX: until the next event (PGS)
-  uint64_t source_offset;   // Matroska ASS tie-breaker when ReadOrder is duplicated.
-  int64_t read_order;        // ASS ReadOrder, else the arrival index
+  uint64_t source_offset;   // Matroska text identity and ASS ReadOrder tie-breaker.
+  int64_t read_order;        // ASS ReadOrder, else physical order (offset or arrival index)
   int32_t layer;
   // Text layout (all in script coordinates, PlayResX x PlayResY).
   int alignment;  // numpad 1..9
@@ -221,9 +221,9 @@ struct sub_pending_block {
 void sub_track_prepare_block(struct sub_track* track, const uint8_t* data, size_t size,
                              int64_t pts_ns, int64_t duration_ns, struct sub_pending_block* block);
 bool sub_track_commit_block(struct sub_track* track, struct sub_pending_block* block);
-// Under the same lock as commit. Drop provisional ASS packets that
+// Under the same lock as commit. Drop provisional text packets that
 // the authoritative scan did not confirm at these physical offsets.
-void sub_track_retract_ass(struct sub_track* track, const uint64_t* offsets, uint32_t count);
+void sub_track_retract_text(struct sub_track* track, const uint64_t* offsets, uint32_t count);
 
 // Parse a whole sidecar file (.srt or .ass/.ssa, UTF-8 with optional BOM,
 // or UTF-16 with BOM). Returns NULL when nothing parses.

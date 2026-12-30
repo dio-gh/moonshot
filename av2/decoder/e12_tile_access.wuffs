@@ -1,0 +1,148 @@
+// Owner: TP. Symbol access helpers and the frame parameter snapshot.
+//
+// All S() syntax elements of the tile syntax go through decoder.tp_s! with a
+// row of the CDF pool (d10: this.cdf.tile, CDF_<NAME> + flattened context)
+// and the symbol count CDF_<NAME>_N. L(n) goes through decoder.tp_l!.
+
+// S(): §8.3.1 read_symbol( cdf ) for pool row `row` with `n` symbols. An
+// out-of-range row is an internal error (sticky this.tile.internal_error,
+// reported as "#bad AV2 bitstream" at the end of the block).
+pri func decoder.tp_s!(src: roslice base.u8, row: base.u32, n: base.u32[2 ..= 8]) base.u32[..= 7] {
+    var r : base.u32[..= 2129]
+    var sym : base.u32[..= 7]
+    if args.row >= CDF_ROWS {
+        this.tile.internal_error = true
+        return 0
+    }
+    r = args.row
+    sym = this.sym.read_symbol!(src: args.src,
+            cdf: this.cdf.tile[r][..] as ptr array[9] base.u16, n: args.n)
+    return sym
+}
+
+// L(n): §8.2.5 read_literal( n ).
+pri func decoder.tp_l!(src: roslice base.u8, n: base.u32[..= 32]) base.u32 {
+    var v : base.u32
+    v = this.sym.read_literal!(src: args.src, n: args.n)
+    return v
+}
+
+// Takes the snapshot of sequence / frame header values used by the tile
+// syntax (field names follow the spec, see tile_state). Called by
+// decode_tile_group! for every tile group.
+pri func decoder.tp_load_params!() base.status {
+    var i : base.u32
+    var j : base.u32
+
+    if not this.seq.valid {
+        return "#bad AV2 call sequence"
+    }
+    this.tile.mi_rows = this.fh.mi_rows
+    this.tile.mi_cols = this.fh.mi_cols
+    if (this.tile.mi_rows < 1) or (this.tile.mi_cols < 1) {
+        return "#bad AV2 call sequence"
+    }
+    this.tile.sb_size = this.fh.sb_size
+    if (this.tile.sb_size <> BLOCK_64X64) and (this.tile.sb_size <> BLOCK_128X128) and
+            (this.tile.sb_size <> BLOCK_256X256) {
+        return "#bad AV2 bitstream"
+    }
+    this.tile.sb_size4 = NUM_4X4_BLOCKS_WIDE[this.tile.sb_size]
+    this.tile.sb_log2 = MI_WIDTH_LOG2[this.tile.sb_size]
+    this.tile.frame_is_intra = this.fh.frame_is_intra
+    this.tile.num_planes = this.seq.num_planes
+    this.tile.subsampling_x = this.seq.subsampling_x
+    this.tile.subsampling_y = this.seq.subsampling_y
+    this.tile.bit_depth = this.seq.bit_depth
+    this.tile.enable_sdp = this.seq.enable_sdp
+    this.tile.enable_extended_sdp = this.seq.enable_extended_sdp
+    this.tile.enable_ext_partitions = this.seq.enable_ext_partitions
+    this.tile.enable_uneven_4way_partitions = this.seq.enable_uneven_4way_partitions
+    this.tile.max_pb_aspect_ratio = this.seq.max_pb_aspect_ratio
+    this.tile.allow_intrabc = this.fh.allow_intrabc
+    this.tile.allow_screen_content_tools = this.fh.allow_screen_content_tools
+    this.tile.enable_bawp = this.seq.enable_bawp
+    this.tile.force_integer_mv = this.fh.force_integer_mv
+    this.tile.segmentation_enabled = this.fh.segmentation_enabled
+    this.tile.segmentation_update_map = this.fh.segmentation_update_map
+    this.tile.segmentation_temporal_update = this.fh.segmentation_temporal_update
+    this.tile.seg_id_pre_skip = this.fh.seg_id_pre_skip
+    this.tile.has_lossless_segment = this.fh.has_lossless_segment
+    this.tile.enable_ext_seg = this.seq.enable_ext_seg
+    this.tile.last_active_seg_id = this.fh.last_active_seg_id
+    i = 0
+    while i < 16 {
+        this.tile.lossless_array[i] = this.fh.lossless_array[i]
+        j = 0
+        while j < 3,
+                inv i < 16,
+        {
+            this.tile.feature_enabled[i][j] = this.fh.feature_enabled[i][j]
+            j += 1
+        }
+        i += 1
+    }
+    this.tile.delta_q_present = this.fh.delta_q_present
+    this.tile.delta_q_res = this.fh.delta_q_res
+    this.tile.base_q_idx = this.fh.base_q_idx.min(no_more_than: 351)
+    this.tile.max_q = this.seq.max_q
+    this.tile.cdef_frame_enable = this.fh.cdef_frame_enable
+    this.tile.cdef_on_skip_txfm_frame_enable = this.fh.cdef_on_skip_txfm_frame_enable
+    this.tile.cdef_strengths = this.fh.cdef_strengths
+    // §5.18.7.12 clears every plane on a coded-lossless frame and
+    // returns before setting CcsoLumaSizeLog2. No per-block symbol
+    // can exist unless the current frame has CCSO enabled.
+    this.tile.enable_ccso = this.seq.enable_ccso and this.fh.ccso_frame_flag
+    this.tile.ccso_luma_size_log2 = this.fh.ccso_luma_size_log2
+    this.tile.gdf_frame_enable = this.fh.gdf_frame_enable
+    this.tile.gdf_per_block = this.fh.gdf_per_block
+    this.tile.gdf_blk_size = this.fh.gdf_blk_size
+    i = 0
+    while i < 3 {
+        this.tile.ccso_planes[i] = this.fh.ccso_planes[i]
+        this.tile.sb_reuse_ccso[i] = this.fh.sb_reuse_ccso[i]
+        this.tile.frame_restoration_type[i] = this.fh.frame_restoration_type[i]
+        this.tile.loop_restoration_size[i] = this.fh.loop_restoration_size[i]
+        this.tile.frame_filters_on[i] = this.fh.frame_filters_on[i]
+        i += 1
+    }
+    this.tile.enable_cfl_intra = this.seq.enable_cfl_intra
+    this.tile.enable_mhccp = this.seq.enable_mhccp
+    this.tile.enable_dip = this.seq.enable_dip
+    this.tile.enable_mrls = this.seq.enable_mrls
+    this.tile.enable_idtx_intra = this.seq.enable_idtx_intra
+    this.tile.skip_mode_present = this.fh.skip_mode_present
+    this.tile.use_bru = this.fh.use_bru
+    this.tile.bru_inactive = this.fh.bru_inactive
+    this.tile.is_bridge = this.fh.is_bridge
+    this.tile.bru_ref = this.fh.bru_ref
+    this.tile.tile_cols = this.fh.tile_cols
+    this.tile.tile_rows = this.fh.tile_rows
+    this.tile.tile_cols_log2 = this.fh.tile_cols_log2
+    this.tile.tile_rows_log2 = this.fh.tile_rows_log2
+    i = 0
+    while i < 65 {
+        this.tile.mi_row_starts[i] = this.fh.mi_row_starts[i]
+        this.tile.mi_col_starts[i] = this.fh.mi_col_starts[i]
+        i += 1
+    }
+    this.tile.tile_size_bytes = this.fh.tile_size_bytes
+    this.tile.context_update_tile_id = this.fh.context_update_tile_id
+    this.tile.disable_cdf_update = this.fh.disable_cdf_update
+    this.tile.enable_refmvbank = this.seq.enable_refmvbank
+    this.tile.enable_tip_refinemv = this.seq.enable_tip_refinemv
+    this.tile.frame_mv_precision = this.fh.frame_mv_precision
+    this.tile.max_bvp_drl_bits_minus_1 = this.fh.max_bvp_drl_bits_minus_1
+    if (this.tile.tile_cols < 1) or (this.tile.tile_rows < 1) {
+        return "#bad AV2 bitstream"
+    }
+    this.tile.setup_workbuf!()
+    this.tile.params_loaded = true
+    return ok
+}
+
+// Bytes of workbuf needed for the current frame (valid after the frame's
+// parameters were loaded by decode_tile_group!/tp_load_params!).
+pri func decoder.tile_workbuf_len() base.u64 {
+    return this.tile.workbuf_len_for(mi_rows: this.tile.mi_rows, mi_cols: this.tile.mi_cols)
+}

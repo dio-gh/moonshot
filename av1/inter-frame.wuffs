@@ -698,15 +698,50 @@ pri func frame_prefix.prepare_inter_filter_levels!() {
     }
 }
 
-pri func frame_prefix.decode_inter_tile!(src: roslice base.u8, workbuf: slice base.u8,
-        references: roslice base.u8, scratch: slice base.u8, cell: slice base.u8,
-        saved: slice base.u8, index: base.u32[..= MAX_TILE_INDEX]) base.status {
+pri func frame_prefix.begin_inter_tile!(index: base.u32[..= MAX_TILE_INDEX]) base.status {
     var status : base.status
     var sb_log2 : base.u32[..= 5]
     var columns : base.u32
     var rows : base.u32
     var x : base.u32
     var y : base.u32
+
+    sb_log2 = this.inter_layout.sb_log2
+    x = this.frame.tile_x(index: args.index, edge: 0, sb_log2: sb_log2)
+    y = this.frame.tile_y(index: args.index, edge: 0, sb_log2: sb_log2)
+    columns = this.frame.tile_x(index: args.index, edge: 1, sb_log2: sb_log2)
+    rows = this.frame.tile_y(index: args.index, edge: 1, sb_log2: sb_log2)
+    columns = columns.min(no_more_than: this.inter_layout.width_mi) ~sat- x
+    rows = rows.min(no_more_than: this.inter_layout.height_mi) ~sat- y
+    if (columns == 0) or (rows == 0) {
+        return "#bad AV1 bitstream"
+    }
+    if (columns > 1024) or (rows > 4096) {
+        return "#unsupported AV1 feature"
+    }
+    this.copy_decoder.tile.cols = columns.min(no_more_than: 1024)
+    this.copy_decoder.tile.rows = rows.min(no_more_than: 4096)
+    this.copy_decoder.tile.lossy.tile_col = x
+    this.copy_decoder.tile.lossy.tile_row = y
+    status = this.begin_inter_entropy_tile!(index: args.index)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.copy_decoder.tile.mv_candidates.begin!(cols: this.copy_decoder.tile.cols,
+            rows: this.copy_decoder.tile.rows, frame_x: x.min(no_more_than: 16383),
+            frame_y: y.min(no_more_than: 16383), frame_cols: this.inter_layout.width_mi,
+            frame_rows: this.inter_layout.height_mi, sign_bias: this.inter_layout.sign_bias)
+    if not status.is_ok() {
+        return status
+    }
+    this.copy_decoder.tile.mv_candidates.set_global_references!(mask: this.copy_decoder.tile.general_inter.nontrans_global)
+    return ok
+}
+
+pri func frame_prefix.decode_inter_tile!(src: roslice base.u8, workbuf: slice base.u8,
+        references: roslice base.u8, scratch: slice base.u8, cell: slice base.u8,
+        saved: slice base.u8, index: base.u32[..= MAX_TILE_INDEX]) base.status {
+    var status : base.status
     var start : base.u64
     var end : base.u64
     var group_end : base.u64
@@ -730,41 +765,16 @@ pri func frame_prefix.decode_inter_tile!(src: roslice base.u8, workbuf: slice ba
             (projection_end > args.workbuf.length()) {
         return "#short AV1 work buffer"
     }
-    sb_log2 = this.inter_layout.sb_log2
-    x = this.frame.tile_x(index: args.index, edge: 0, sb_log2: sb_log2)
-    y = this.frame.tile_y(index: args.index, edge: 0, sb_log2: sb_log2)
-    columns = this.frame.tile_x(index: args.index, edge: 1, sb_log2: sb_log2)
-    rows = this.frame.tile_y(index: args.index, edge: 1, sb_log2: sb_log2)
-    columns = columns.min(no_more_than: this.inter_layout.width_mi) ~sat- x
-    rows = rows.min(no_more_than: this.inter_layout.height_mi) ~sat- y
-    if (columns == 0) or (rows == 0) {
-        return "#bad AV1 bitstream"
-    }
     start = this.inter_layout.start ~sat+ (this.copy_decoder.tile_offsets[args.index] as base.u64)
     end = start ~sat+ (this.copy_decoder.tile_sizes[args.index] as base.u64)
     group_end = this.inter_layout.end
     if (start >= end) or (end > group_end) or (end > args.src.length()) {
         return "#bad AV1 bitstream"
     }
-    if (columns > 1024) or (rows > 4096) {
-        return "#unsupported AV1 feature"
-    }
-    this.copy_decoder.tile.cols = columns.min(no_more_than: 1024)
-    this.copy_decoder.tile.rows = rows.min(no_more_than: 4096)
-    this.copy_decoder.tile.lossy.tile_col = x
-    this.copy_decoder.tile.lossy.tile_row = y
-    status = this.begin_inter_entropy_tile!(index: args.index)
+    status = this.begin_inter_tile!(index: args.index)
     if not status.is_ok() {
         return status
     }
-    status = this.copy_decoder.tile.mv_candidates.begin!(cols: this.copy_decoder.tile.cols,
-            rows: this.copy_decoder.tile.rows, frame_x: x.min(no_more_than: 16383),
-            frame_y: y.min(no_more_than: 16383), frame_cols: this.inter_layout.width_mi,
-            frame_rows: this.inter_layout.height_mi, sign_bias: this.inter_layout.sign_bias)
-    if not status.is_ok() {
-        return status
-    }
-    this.copy_decoder.tile.mv_candidates.set_global_references!(mask: this.copy_decoder.tile.general_inter.nontrans_global)
     // A compact layout omits retained motion. It also omits the initial
     // picture if no out-of-place filter needs to consume it.
     motion = args.workbuf[projection_end .. retained_end]

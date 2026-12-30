@@ -1,0 +1,178 @@
+// AV2 1.0 §§7.13.3.19–22. One instance per reference on an active
+// prediction worker. Coordinates are absolute plane samples. A local
+// warp also supplies a SubMvs entry for every 8x8 luma section.
+pub struct inter_warp?(
+    tx : base.i64[-0x2000_0000 ..= 0x2000_0000],
+    ty : base.i64[-0x2000_0000 ..= 0x2000_0000],
+    xx : base.i64[-0x2_0000 ..= 0x2_0000],
+    xy : base.i64[-0x2_0000 ..= 0x2_0000],
+    yx : base.i64[-0x2_0000 ..= 0x2_0000],
+    yy : base.i64[-0x2_0000 ..= 0x2_0000],
+    alpha : base.i64[-32768 ..= 32768],
+    beta : base.i64[-32768 ..= 32768],
+    gamma : base.i64[-32768 ..= 32768],
+    delta : base.i64[-32768 ..= 32768],
+    ready : base.bool,
+    valid : base.bool,
+    scaled : base.bool,
+    sx : base.u32[..= 1],
+    sy : base.u32[..= 1],
+    scale : array[2] base.u32[..= 32768],
+    low : array[2] base.i32[-0x10_0000 ..= 0x10_0000],
+    high : array[2] base.i32[-0x10_0000 ..= 0x10_0000],
+    limit : array[2] base.u32[..= 65535],
+    first : array[2] base.u32[..= 65535],
+    last : array[2] base.u32[..= 65535],
+    bound : base.bool,
+) + (
+    tmp : array[15] array[8] base.u32,
+)
+
+pri func inter_warp.round_signed(v: base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000],
+        n: base.u32[1 ..= 32]) base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000] {
+    var bias : base.u64[..= 0x8000_0000]
+    bias = ((1 as base.u64) << args.n) >> 1
+    if args.v < 0 {
+        return 0 - (((((0 - args.v) as base.u64) + bias) >> args.n) as base.i64)
+    }
+    return (((args.v as base.u64) + bias) >> args.n) as base.i64
+}
+
+pri func inter_warp.shear(v: base.i64) base.i64[-32768 ..= 32768] {
+    var v : base.i64[-32768 ..= 32735]
+    if args.v < (0 - 32768) {
+        return -32768
+    }
+    if args.v > 32735 {
+        return 32704
+    }
+    v = args.v
+    if v < 0 {
+        return 0 - (((32 - v) / 64) * 64)
+    }
+    return ((v + 32) / 64) * 64
+}
+
+pri func inter_warp.mag(v: base.i64[-32768 ..= 32768]) base.i64[0 ..= 32768] {
+    if args.v < 0 {
+        return 0 - args.v
+    }
+    return args.v
+}
+
+// Bind the six coefficients in warpParams order. A non-shearable
+// transformation is legal, and selects §7.13.3.20 without a fallback
+// to bilinear or ordinary sub-pel interpolation.
+pub func inter_warp.model!(tx: base.i32, ty: base.i32, xx: base.i32, xy: base.i32,
+        yx: base.i32, yy: base.i32) base.status {
+    var st : base.status
+    st = this.set_model!(tx: args.tx, ty: args.ty, xx: args.xx, xy: args.xy, yx: args.yx, yy: args.yy)
+    return st
+}
+
+// Embedded decoders enter through the private operations. Each operation
+// establishes or checks its own state before consulting the scratch fields.
+pri func inter_warp.set_model!(tx: base.i32, ty: base.i32, xx: base.i32, xy: base.i32,
+        yx: base.i32, yy: base.i32) base.status {
+    var v : base.i64
+    var d : base.u32
+    var n : base.u32[..= 17]
+    var f : base.u32
+    var fac : base.i64[0 ..= 65535]
+    var gamma : base.i64
+    var correction : base.i64[-0x4000_0000_0000_0000 ..= 0x4000_0000_0000_0000]
+    this.ready = false
+    this.valid = false
+    v = args.tx as base.i64
+    if (v < (0 - 0x2000_0000)) or (v > 0x2000_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.tx = v
+    v = args.ty as base.i64
+    if (v < (0 - 0x2000_0000)) or (v > 0x2000_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.ty = v
+    v = args.xx as base.i64
+    if (v < 1) or (v > 0x2_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.xx = v
+    d = v as base.u32
+    v = args.xy as base.i64
+    if (v < (0 - 0x2_0000)) or (v > 0x2_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.xy = v
+    v = args.yx as base.i64
+    if (v < (0 - 0x2_0000)) or (v > 0x2_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.yx = v
+    v = args.yy as base.i64
+    if (v < (0 - 0x2_0000)) or (v > 0x2_0000) {
+        return "#bad AV2 prediction"
+    }
+    this.yy = v
+    // Resolve the positive divisor xx. Rounding can select the final
+    // LUT entry when d is just below the next power of two.
+    while n < 17 {
+        if (d >> n) <= 1 {
+            break
+        }
+        n += 1
+    }
+    f = d ~mod- ((1 as base.u32) << n)
+    if n > 7 {
+        f = (f ~mod+ ((1 as base.u32) << (n - 8))) >> (n - 7)
+    } else {
+        f = f ~mod<< (7 - n)
+    }
+    if f > 128 {
+        return "#bad AV2 prediction"
+    }
+    fac = MC_DIVISOR[f] as base.i64
+    gamma = this.round_signed(v: this.yx * 65536 * fac, n: n + 9)
+    correction = this.round_signed(v: this.xy * this.yx * fac, n: n + 9)
+    this.alpha = this.shear(v: this.xx - 65536)
+    this.beta = this.shear(v: this.xy)
+    this.gamma = this.shear(v: gamma)
+    this.delta = this.shear(v: (this.yy - correction) - 65536)
+    this.valid = ((((4 * this.mag(v: this.alpha)) + (7 * this.mag(v: this.beta))) < 196608) and
+            (((4 * this.mag(v: this.gamma)) + (4 * this.mag(v: this.delta))) < 196608))
+    this.ready = true
+    return ok
+}
+
+pub func inter_warp.shear_valid() base.u32 {
+    if this.valid {
+        return 1
+    }
+    return 0
+}
+
+// §7.13.3.19. Call for local luma even if skipPred is true, including
+// the non-warp prediction branch of §7.13.3.14. Replication across the
+// four SubMvs cells and choice of reference list belong to the caller.
+pub func inter_warp.sub_mv(x: base.u32, y: base.u32, row: base.bool) base.i32 {
+    var dx : base.i64[0 ..= 0x2_0004]
+    var dy : base.i64[0 ..= 0x2_0004]
+    var d : base.i64
+    if (args.x > 0x1_FFFF) or (args.y > 0x1_FFFF) {
+        return 0
+    }
+    dx = (args.x as base.i64) + 4
+    dy = (args.y as base.i64) + 4
+    if args.row {
+        d = this.round_signed(v: (this.yx * dx) + ((this.yy - 65536) * dy) + this.ty, n: 13)
+    } else {
+        d = this.round_signed(v: ((this.xx - 65536) * dx) + (this.xy * dy) + this.tx, n: 13)
+    }
+    if d < (0 - 65535) {
+        return -65535
+    }
+    if d > 65535 {
+        return 65535
+    }
+    return d as base.i32
+}

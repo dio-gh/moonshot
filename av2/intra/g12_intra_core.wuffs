@@ -1,0 +1,561 @@
+// AV2 intra prediction, §7.13.2 - §7.13.8: state, configuration and the
+// integer helpers shared by the prediction processes.
+//
+// Interface summary:
+//  - Sample planes are caller buffers of type "slice base.u8" that hold
+//    little-endian 16-bit samples (native high bit depth; 8-bit content uses
+//    the same layout). A stride is counted in samples, so sample (x, y) is at
+//    byte offset 2 * (y * stride + x).
+//  - The caller signals sequence, frame, tile and block parameters through
+//    the set_* methods, then calls predict! (§7.13.2.1 predict_intra) and,
+//    for UV_CFL_PRED, predict_cfl! (§7.13.5 predict_chroma_from_luma).
+//  - Every method validates its arguments and returns false (writing
+//    nothing) when they are out of range or the buffers are too small.
+
+pri struct intra_predictor(
+    // Sequence parameters (§5.5, §6.4).
+    bit_depth : base.u32[..= 12],
+    max_sample : base.u32[..= 4095],
+    half_sample : base.u32[..= 2048],
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    // Log2 of Block_Height[ SbSize ] (luma samples).
+    sb_log2 : base.u32[..= 8],
+    // cfl_ds_filter_index with the value 3 already mapped to 0.
+    cfl_filter : base.u32[..= 2],
+    enable_ibp : base.bool,
+    enable_edge_filter : base.bool,
+
+    // Frame and tile parameters.
+    mi_cols : base.u32[..= 0x4000],
+    mi_rows : base.u32[..= 0x4000],
+    mi_col_end : base.u32[..= 0x4000],
+    mi_row_end : base.u32[..= 0x4000],
+
+    // Block parameters.
+    is_inter : base.bool,
+    mi_row : base.u32[..= 0x4000],
+    // Results of get_filter_type_above / get_filter_type_left
+    // (§7.13.2.15, §7.13.2.16), already combined with AvailU / AvailL.
+    filter_above_y : base.bool,
+    filter_left_y : base.bool,
+    filter_above_uv : base.bool,
+    filter_left_uv : base.bool,
+    // AngleDeltaY + MAX_ANGLE_DELTA and AngleDeltaUV + MAX_ANGLE_DELTA.
+    angle_delta_y : base.u32[..= 6],
+    angle_delta_uv : base.u32[..= 6],
+    mrl_index : base.u32[..= 3],
+    mrl_sec : base.bool,
+    use_dip : base.bool,
+    dip_mode : base.u32[..= 5],
+    dip_transpose : base.bool,
+    uv_mode : base.u32[..= 13],
+    cfl_index : base.u32[..= 2],
+    // CflAlphaU + 16 and CflAlphaV + 16.
+    cfl_alpha_u : base.u32[..= 32],
+    cfl_alpha_v : base.u32[..= 32],
+    cfl_mh_dir : base.u32[..= 2],
+    avail_u_chroma : base.bool,
+    avail_l_chroma : base.bool,
+
+    // Inputs of the last chroma predict! call, used by the CflRef capture of
+    // §7.13.2.1 which predict_cfl! performs for CFL_MULTI.
+    saved_valid : base.bool,
+    saved_plane : base.u32[..= 2],
+    saved_x : base.u32[..= 0x1_0000],
+    saved_y : base.u32[..= 0x1_0000],
+    saved_log2w : base.u32[..= 6],
+    saved_log2h : base.u32[..= 6],
+    saved_have_left : base.bool,
+    saved_have_above : base.bool,
+    saved_px_top_right : base.u32[..= 256],
+    saved_px_bot_left : base.u32[..= 256],
+
+    // CflAbove, CflLeft, CflRefWidth and CflRefHeight of §7.13.2.1.
+    mh_ca : base.u32[..= 2],
+    mh_cl : base.u32[..= 2],
+    mh_ref_w : base.u32[..= 128],
+    mh_ref_h : base.u32[..= 128],
+
+    // Outputs of resolve_divisor! (§7.13.3.22).
+    rd_shift : base.u32[..= 40],
+    rd_factor : base.u32[..= 0xFFFF],
+    // Outputs of division_scale_shift! (§7.13.8).
+    ds_scale : base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000],
+    ds_shift : base.u32[..= 63],
+
+    // 1 + the clamped angle whose IBP weights are in ibp_w, or 0.
+    ibp_key : base.u32,
+
+    // AboveRow, LeftCol, AboveSecRow and LeftSecCol; element k of the spec
+    // array is at index k + INTRA_EDGE_OFFSET.
+    above : array[160] base.u16,
+    left : array[160] base.u16,
+    above_sec : array[160] base.u16,
+    left_sec : array[160] base.u16,
+    edge : array[160] base.u16,
+
+    // Two 64x64 prediction planes with row stride 64: pred at 0 and the
+    // second prediction (pred2 / secondPred) at 4096.
+    pred : array[8192] base.u16,
+    ibp_w : array[256] base.u16,
+
+    dip_f : array[11] base.u16,
+    dip_out : array[64] base.u16,
+    dip_h : array[512] base.u16,
+
+    // lumaAbove, lumaLeft and samples of §7.13.5.
+    cfl_above : array[64] base.u16,
+    cfl_left : array[64] base.u16,
+    cfl_samples : array[64] base.u16,
+    // CflRef[ 0 ] and CflRef[ 1 ] with row stride 128.
+    cfl_ref0 : array[16384] base.u16,
+    cfl_ref1 : array[16384] base.u16,
+    // The matrix c[ 3 ][ 4 ] of §7.13.8 (row stride 4) and params.
+    gc : array[12] base.i64,
+    gp : array[3] base.i64,
+)
+
+// ---------------------------------------------------------------------------
+// Configuration.
+
+// Sequence level parameters. bit_depth is BitDepth (8 ..= 12), sb_size_log2
+// is log2(Block_Height[ SbSize ]) (6 ..= 8). The subsampling pair must be
+// 4:4:4 (0, 0), 4:2:2 (1, 0) or 4:2:0 (1, 1).
+pri func intra_predictor.set_sequence!(
+        bit_depth: base.u32,
+        subsampling_x: base.u32,
+        subsampling_y: base.u32,
+        sb_size_log2: base.u32,
+        enable_ibp: base.bool,
+        enable_intra_edge_filter: base.bool,
+        cfl_ds_filter_index: base.u32) base.bool {
+    if args.bit_depth < 8 {
+        return false
+    }
+    if args.bit_depth > 12 {
+        return false
+    }
+    if args.subsampling_x > 1 {
+        return false
+    }
+    if args.subsampling_y > args.subsampling_x {
+        return false
+    }
+    if args.sb_size_log2 < 6 {
+        return false
+    }
+    if args.sb_size_log2 > 8 {
+        return false
+    }
+    if args.cfl_ds_filter_index > 3 {
+        return false
+    }
+    this.bit_depth = args.bit_depth
+    this.max_sample = ((1 as base.u32) << args.bit_depth) - 1
+    this.half_sample = (1 as base.u32) << (args.bit_depth - 1)
+    this.sub_x = args.subsampling_x
+    if args.subsampling_y > 0 {
+        this.sub_y = 1
+    } else {
+        this.sub_y = 0
+    }
+    this.sb_log2 = args.sb_size_log2
+    if args.cfl_ds_filter_index == 3 {
+        this.cfl_filter = 0
+    } else {
+        this.cfl_filter = args.cfl_ds_filter_index
+    }
+    this.enable_ibp = args.enable_ibp
+    this.enable_edge_filter = args.enable_intra_edge_filter
+    this.saved_valid = false
+    return true
+}
+
+// MiCols and MiRows of the current frame (1 ..= 0x4000 each).
+pri func intra_predictor.set_frame!(mi_cols: base.u32, mi_rows: base.u32) base.bool {
+    if (args.mi_cols < 1) or (args.mi_rows < 1) {
+        return false
+    }
+    if args.mi_cols > 0x4000 {
+        return false
+    }
+    if args.mi_rows > 0x4000 {
+        return false
+    }
+    this.mi_cols = args.mi_cols
+    this.mi_rows = args.mi_rows
+    this.mi_col_end = args.mi_cols
+    this.mi_row_end = args.mi_rows
+    return true
+}
+
+// MiColEnd and MiRowEnd of the current tile (used by §7.13.2.1 CflRef).
+pri func intra_predictor.set_tile!(mi_col_end: base.u32, mi_row_end: base.u32) base.bool {
+    if args.mi_col_end > 0x4000 {
+        return false
+    }
+    if args.mi_row_end > 0x4000 {
+        return false
+    }
+    this.mi_col_end = args.mi_col_end
+    this.mi_row_end = args.mi_row_end
+    return true
+}
+
+// Per block: is_inter, MiRow, and the four filter types of §7.13.2.15 /
+// §7.13.2.16 (each already false when the neighbour is unavailable).
+pri func intra_predictor.set_block!(
+        is_inter: base.bool,
+        mi_row: base.u32,
+        filter_type_above_y: base.bool,
+        filter_type_left_y: base.bool,
+        filter_type_above_uv: base.bool,
+        filter_type_left_uv: base.bool) base.bool {
+    if args.mi_row > 0x4000 {
+        return false
+    }
+    this.is_inter = args.is_inter
+    this.mi_row = args.mi_row
+    this.filter_above_y = args.filter_type_above_y
+    this.filter_left_y = args.filter_type_left_y
+    this.filter_above_uv = args.filter_type_above_uv
+    this.filter_left_uv = args.filter_type_left_uv
+    return true
+}
+
+// Luma mode info: AngleDeltaY (-3 ..= 3), mrl_index (0 ..= 3),
+// mrl_sec_index, use_dip, dip_mode (0 ..= 5) and dip_transpose.
+pri func intra_predictor.set_luma_mode_info!(
+        angle_delta_y: base.i32,
+        mrl_index: base.u32,
+        mrl_sec_index: base.bool,
+        use_dip: base.bool,
+        dip_mode: base.u32,
+        dip_transpose: base.bool) base.bool {
+    if (args.angle_delta_y < -3) or (args.angle_delta_y > (3 as base.i32)) {
+        return false
+    }
+    if args.mrl_index > 3 {
+        return false
+    }
+    if args.dip_mode > 5 {
+        return false
+    }
+    this.angle_delta_y = this.delta_code(d: args.angle_delta_y)
+    this.mrl_index = args.mrl_index
+    this.mrl_sec = args.mrl_sec_index
+    this.use_dip = args.use_dip
+    this.dip_mode = args.dip_mode
+    this.dip_transpose = args.dip_transpose
+    return true
+}
+
+// Chroma mode info: UVMode (0 ..= 13), AngleDeltaUV (-3 ..= 3), cfl_index
+// (0 ..= 2), CflAlphaU / CflAlphaV (-16 ..= 16), cfl_mh_dir (0 ..= 2),
+// AvailUChroma and AvailLChroma.
+pri func intra_predictor.set_chroma_mode_info!(
+        uv_mode: base.u32,
+        angle_delta_uv: base.i32,
+        cfl_index: base.u32,
+        cfl_alpha_u: base.i32,
+        cfl_alpha_v: base.i32,
+        cfl_mh_dir: base.u32,
+        avail_u_chroma: base.bool,
+        avail_l_chroma: base.bool) base.bool {
+    if args.uv_mode > 13 {
+        return false
+    }
+    if (args.angle_delta_uv < -3) or (args.angle_delta_uv > (3 as base.i32)) {
+        return false
+    }
+    if args.cfl_index > 2 {
+        return false
+    }
+    if (args.cfl_alpha_u < -16) or (args.cfl_alpha_u > (16 as base.i32)) {
+        return false
+    }
+    if (args.cfl_alpha_v < -16) or (args.cfl_alpha_v > (16 as base.i32)) {
+        return false
+    }
+    if args.cfl_mh_dir > 2 {
+        return false
+    }
+    this.uv_mode = args.uv_mode
+    this.angle_delta_uv = this.delta_code(d: args.angle_delta_uv)
+    this.cfl_index = args.cfl_index
+    this.cfl_alpha_u = this.alpha_code(a: args.cfl_alpha_u)
+    this.cfl_alpha_v = this.alpha_code(a: args.cfl_alpha_v)
+    this.cfl_mh_dir = args.cfl_mh_dir
+    this.avail_u_chroma = args.avail_u_chroma
+    this.avail_l_chroma = args.avail_l_chroma
+    return true
+}
+
+pri func intra_predictor.delta_code(d: base.i32) base.u32[..= 6] {
+    var u : base.u32
+    if args.d <= -3 {
+        return 0
+    } else if args.d >= (3 as base.i32) {
+        return 6
+    }
+    u = ((args.d as base.i64) + (3 as base.i64)) as base.u32
+    return u.min(no_more_than: 6)
+}
+
+pri func intra_predictor.alpha_code(a: base.i32) base.u32[..= 32] {
+    var u : base.u32
+    if args.a <= -16 {
+        return 0
+    } else if args.a >= (16 as base.i32) {
+        return 32
+    }
+    u = ((args.a as base.i64) + (16 as base.i64)) as base.u32
+    return u.min(no_more_than: 32)
+}
+
+// is_smooth( ) of §7.13.2.15 for a luma mode, provided for callers that
+// derive the filter types passed to set_block!.
+pri func intra_predictor.is_smooth_mode(mode: base.u32) base.bool {
+    return (args.mode == INTRA_SMOOTH_PRED) or
+        (args.mode == INTRA_SMOOTH_V_PRED) or
+        (args.mode == INTRA_SMOOTH_H_PRED)
+}
+
+// is_directional_mode( ) of §5.20.7.31.
+pri func intra_predictor.is_directional_mode(mode: base.u32) base.bool {
+    return (args.mode >= INTRA_V_PRED) and (args.mode <= INTRA_D67_PRED)
+}
+
+// ---------------------------------------------------------------------------
+// Sample access.
+
+// The sample at column x, row y of a plane, or 0 when it lies outside buf.
+pri func intra_predictor.ld(buf: roslice base.u8, stride: base.u32[..= 0x10_0000], x: base.u32, y: base.u32) base.u32[..= 0xFFFF] {
+    var cx : base.u32[..= 0x3_FFFF]
+    var cy : base.u32[..= 0x3_FFFF]
+    var k : base.u64
+    var t : roslice base.u8
+    cx = args.x.min(no_more_than: 0x3_FFFF)
+    cy = args.y.min(no_more_than: 0x3_FFFF)
+    k = (((cy as base.u64) * (args.stride as base.u64)) + (cx as base.u64)) * 2
+    if k > args.buf.length() {
+        return 0
+    }
+    t = args.buf[k ..]
+    if t.length() < 2 {
+        return 0
+    }
+    return t.peek_u16le() as base.u32
+}
+
+// Check both dimensions: a tall buffer must not make a short row read
+// samples from the next row. No padding is required on the final row.
+pri func intra_predictor.plane_fits(buf_len: base.u64, stride: base.u32[..= 0x10_0000],
+        width: base.u32[..= 0x2_0080], height: base.u32[..= 0x2_0080]) base.bool {
+    var need : base.u64
+    if (args.width == 0) or (args.height == 0) or (args.width > args.stride) {
+        return false
+    }
+    need = (((args.height - 1) as base.u64) * (args.stride as base.u64)) + (args.width as base.u64)
+    return need <= (args.buf_len / 2)
+}
+
+// Whether the w x h block at (x, y) lies inside a plane buffer.
+pri func intra_predictor.fits(buf_len: base.u64, stride: base.u32[..= 0x10_0000], x: base.u32[..= 0x1_0000], y: base.u32[..= 0x1_0000], w: base.u32[..= 64], h: base.u32[..= 64]) base.bool {
+    return this.plane_fits(buf_len: args.buf_len, stride: args.stride,
+            width: args.x + args.w, height: args.y + args.h)
+}
+
+// Copies the w x h prediction plane starting at pred[src] (row stride 64)
+// into the destination plane at (x, y).
+pri func intra_predictor.store!(dst: slice base.u8, stride: base.u32[..= 0x10_0000], x: base.u32[..= 0x1_0000], y: base.u32[..= 0x1_0000], w: base.u32[..= 64], h: base.u32[..= 64], src: base.u32[..= 4096]) base.bool {
+    var i : base.u32[..= 64]
+    var ni : base.u32[..= 64]
+    var rb : base.u32[..= 8128]
+    var j : base.u32[..= 64]
+    var k : base.u64
+    var row : slice base.u8
+    var nxt : slice base.u8
+    var quads : base.bool
+    var quad : base.u64
+    // G2 kill switch: quads = false.
+    quads = true
+    while (i < args.h) and (i < 64) {
+        ni = i + 1
+        rb = args.src + (i * 64)
+        k = (((((args.y + i) as base.u64) * (args.stride as base.u64)) + (args.x as base.u64)) * 2)
+        if k > args.dst.length() {
+            return false
+        }
+        row = args.dst[k ..]
+        j = 0
+        // G2: four samples per poke_u64le!. A quad is written only when
+        // j < w ~sat- 3, that is j + 4 <= w (so j + 3 < w, and j + 3 < 64
+        // as j < 61), and at least 8 bytes remain in row. (For w < 4 the
+        // bound is 0 and no quad is written.) The per-sample loop would pass
+        // its row.length() >= 2 test at j, j + 1, j + 2 and j + 3 (the
+        // lengths are L, L - 2, L - 4 and L - 6 with L >= 8) and poke the
+        // same four u16 values, little-endian, into the same 8 bytes, which
+        // is what poke_u64le! of the quad writes. When the quad loop stops,
+        // row and j are exactly what the per-sample loop would hold at
+        // sample j, and that unchanged loop continues from there. So the
+        // bytes written, any early "return false" and the partial writes
+        // before it are identical. Nothing else is read or written here.
+        if quads {
+            while (j < (args.w ~sat- 3)) and (j < 61) {
+                if row.length() < 8 {
+                    break
+                }
+                quad = (((this.pred[rb + j] as base.u64) |
+                        ((this.pred[(rb + j) + 1] as base.u64) << 16)) |
+                        ((this.pred[(rb + j) + 2] as base.u64) << 32)) |
+                        ((this.pred[(rb + j) + 3] as base.u64) << 48)
+                nxt = row[8 ..]
+                row.poke_u64le!(a: quad)
+                row = nxt
+                j += 4
+            }
+        }
+        while (j < args.w) and (j < 64) {
+            if row.length() < 2 {
+                return false
+            }
+            nxt = row[2 ..]
+            row.poke_u16le!(a: this.pred[rb + j])
+            row = nxt
+            j += 1
+        }
+        i = ni
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic helpers (§4.8).
+
+// FloorLog2( x ) for x >= 1 and GetMsb( x ) (0 for x == 0).
+pri func intra_predictor.msb(x: base.u64) base.u32[..= 63] {
+    var n : base.u32
+    var x : base.u64
+    x = args.x
+    if x >= 0x1_0000_0000 {
+        x >>= 32
+        n ~mod+= 32
+    }
+    if x >= 0x1_0000 {
+        x >>= 16
+        n ~mod+= 16
+    }
+    if x >= 0x100 {
+        x >>= 8
+        n ~mod+= 8
+    }
+    if x >= 0x10 {
+        x >>= 4
+        n ~mod+= 4
+    }
+    if x >= 0x4 {
+        x >>= 2
+        n ~mod+= 2
+    }
+    if x >= 0x2 {
+        n ~mod+= 1
+    }
+    return n.min(no_more_than: 63)
+}
+
+// CeilLog2( x ) of §4.8.
+pri func intra_predictor.ceil_log2(x: base.u64) base.u32[..= 64] {
+    var n : base.u32[..= 63]
+    if args.x < 2 {
+        return 0
+    }
+    n = this.msb(x: args.x)
+    if (args.x & (((1 as base.u64) << n) ~mod- 1)) == 0 {
+        return n
+    }
+    return n + 1
+}
+
+// Round2( x, n ) for unsigned x.
+pri func intra_predictor.round2(x: base.u64, n: base.u32[..= 63]) base.u64 {
+    if args.n == 0 {
+        return args.x
+    }
+    return (args.x ~sat+ ((1 as base.u64) << (args.n - 1))) >> args.n
+}
+
+// Clamps a signed value into the range used for the MHCCP fixed point
+// arithmetic (§7.13.6 - §7.13.8); conforming values never reach the bounds.
+pri func intra_predictor.cl61(x: base.i64) base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000] {
+    var u : base.u64
+    if args.x < -0x2000_0000_0000_0000 {
+        return -0x2000_0000_0000_0000
+    } else if args.x < 0 {
+        return args.x
+    }
+    u = args.x as base.u64
+    return u.min(no_more_than: 0x2000_0000_0000_0000) as base.i64
+}
+
+// x >> n with sign extension (§4.6) for |x| <= 2**61.
+pri func intra_predictor.asr(x: base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000], n: base.u32[..= 63]) base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000] {
+    var m : base.u64
+    if args.x >= 0 {
+        m = (args.x as base.u64) >> args.n
+        return m as base.i64
+    }
+    m = ((-1 - args.x) as base.u64) >> args.n
+    return -1 - (m as base.i64)
+}
+
+// Round2Signed( x, n ) of §4.8 for |x| <= 2**61.
+pri func intra_predictor.round2_signed(x: base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000], n: base.u32[..= 63]) base.i64[-0x2000_0000_0000_0000 ..= 0x2000_0000_0000_0000] {
+    var m : base.u64
+    if args.x >= 0 {
+        m = this.round2(x: args.x as base.u64, n: args.n)
+        m = m.min(no_more_than: 0x2000_0000_0000_0000)
+        return m as base.i64
+    }
+    m = this.round2(x: (0 - args.x) as base.u64, n: args.n)
+    m = m.min(no_more_than: 0x2000_0000_0000_0000)
+    return 0 - (m as base.i64)
+}
+
+// Clip1( x ) of §4.8 for a signed value.
+pri func intra_predictor.clip1(x: base.i64) base.u32[..= 4095] {
+    var u : base.u64
+    if args.x <= 0 {
+        return 0
+    }
+    u = args.x as base.u64
+    u = u.min(no_more_than: this.max_sample as base.u64)
+    return u as base.u32
+}
+
+// §7.13.3.22 resolve_divisor( d ) for 1 <= d < 2**32: sets rd_shift
+// (divShift) and rd_factor (divFactor).
+pri func intra_predictor.resolve_divisor!(d: base.u32) {
+    var n : base.u32[..= 63]
+    var e : base.u64
+    var f : base.u64
+    var fi : base.u64[..= 128]
+    n = this.msb(x: args.d as base.u64)
+    n = n.min(no_more_than: 31)
+    e = (args.d as base.u64) ~mod- ((1 as base.u64) << n)
+    if n > 7 {
+        f = this.round2(x: e, n: n - 7)
+    } else {
+        f = e ~mod<< (7 - n)
+    }
+    fi = f.min(no_more_than: 128)
+    this.rd_shift = n + 9
+    this.rd_factor = INTRA_DIV_LUT[fi] as base.u32
+}
+
+// approx_divide( num, den ) of §7.13.2.11 for 1 <= den.
+pri func intra_predictor.approx_divide!(num: base.u32, den: base.u32) base.u64 {
+    this.resolve_divisor!(d: args.den)
+    return this.round2(x: (args.num as base.u64) * (this.rd_factor as base.u64), n: this.rd_shift)
+}

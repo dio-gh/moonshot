@@ -192,6 +192,9 @@ struct ebml_element {
 };
 
 struct ebml_stream {
+#ifdef EBML_INTERLEAVED
+  struct interleave_ticket shared;
+#endif
   // Read this buffer directly when passing a bounded payload to Wuffs.
   wuffs_base__io_buffer src;
   FILE* file;
@@ -225,6 +228,9 @@ static bool ebml_stream_init(struct ebml_stream* stream, FILE* file,
     fputs(EBML_STREAM_TOOL_NAME ": invalid input or chunk size\n", stderr);
     return false;
   }
+#ifdef EBML_INTERLEAVED
+  stream->shared = (struct interleave_ticket){0};
+#endif
   stream->file = file;
   stream->read_large = NULL;
   stream->large_context = NULL;
@@ -278,6 +284,24 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
   }
   size_t n;
   uint8_t* dst = wuffs_base__io_buffer__writer_pointer(src);
+#ifdef EBML_INTERLEAVED
+  uint64_t pos = src->meta.pos + src->meta.wi;
+  bool share = available <= INTERLEAVE_READ && !stream->read_large &&
+               interleave_eligible(stream->file, &stream->shared);
+  if (share && !ferror(stream->file) && !feof(stream->file) &&
+      interleave_copy(&stream->shared, pos, dst, available, false)) {
+    // Keep the FILE cursor and the parser budget identical to a full read.
+    if (file_seek(stream->file, (file_offset_t)(pos + available), SEEK_SET)) {
+      interleave_end(stream->shared.epoch);
+      stream->io_error = true;
+      return false;
+    }
+    if (stream->read_budget) *stream->read_budget -= available;
+    src->meta.wi += available;
+    MS_TRACE(EBML_SHARED_HIT, pos, available, 0, 0);
+    return true;
+  }
+#endif
   MS_TRACE(EBML_READ, src->meta.pos + src->meta.wi, available, stream->read_large != NULL,
            stream->read_budget ? *stream->read_budget : UINT64_MAX);
   if (stream->read_large) {
@@ -291,6 +315,9 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
   }
   if (stream->read_budget) *stream->read_budget -= n;
   src->meta.wi += n;
+#ifdef EBML_INTERLEAVED
+  if (share && (n != available || ferror(stream->file))) interleave_end(stream->shared.epoch);
+#endif
   if (ferror(stream->file)) {
     perror(EBML_STREAM_TOOL_NAME ": read input");
     MS_TRACE(EBML_READ_FAILED, src->meta.pos + src->meta.wi - n, available, 0, n);
@@ -298,6 +325,10 @@ static bool ebml_stream_refill(struct ebml_stream* stream) {
     return false;
   }
   src->meta.closed = feof(stream->file) != 0;
+#ifdef EBML_INTERLEAVED
+  if (share && n == INTERLEAVE_READ && interleave_copy(&stream->shared, pos, dst, n, true))
+    MS_TRACE(EBML_SHARED_WRITE, pos, n, 0, 0);
+#endif
   MS_TRACE(EBML_READ_DONE, src->meta.pos + src->meta.wi - n, n, available, src->meta.closed);
   return true;
 }

@@ -1,0 +1,348 @@
+// Owner: TC. Pure derivations used by the transform and coefficient syntax:
+// scans (§5.20.7.30), tx class (§8.3.2 get_tx_class), transform sets
+// (§5.20.8.3), compute_tx_type (§5.20.7.29), wide_angle_mapping
+// (§5.20.7.29), find_tx_size / set_tx_size (§5.20.6.3), get_tx_size
+// (§5.20.7.25), get_plane_residual_size (§5.20.7.26), is_cctx_allowed
+// (§5.20.7.27).
+
+// Builds the TX_CLASS_2D scans of §5.20.7.30 get_scan for every adjusted
+// transform size (w, h <= 32) into scan_2d at SCAN_2D_OFFSET[ txSz ].
+// The spec's signed y is tracked as y1 == y + 1 (y1 == 0 means y < 0).
+pri func coeff_state.init_scans!() {
+    var t : base.u32
+    var tx : base.u32[..= 24]
+    var w : base.u32[..= 64]
+    var h : base.u32[..= 64]
+    var n : base.u32
+    var off : base.u32[..= 3472]
+    var c : base.u32
+    var x : base.u32
+    var y1 : base.u32
+    var s : base.u32
+
+    t = 0
+    while t < 25 {
+        tx = t
+        if ADJUSTED_TX_SIZE[tx] == tx {
+            w = TX_WIDTH[tx]
+            h = TX_HEIGHT[tx]
+            n = w * h
+            off = SCAN_2D_OFFSET[tx]
+            x = 0
+            y1 = 1
+            c = 0
+            while c < 1024 {
+                if c >= n {
+                    break
+                }
+                this.scan_2d[off + c] = ((((y1 ~mod- 1) ~mod* w) ~mod+ x) & 1023) as base.u16
+                x ~mod+= 1
+                y1 ~mod-= 1
+                if (y1 == 0) or (x >= w) {
+                    x ~mod+= 1
+                    s = x.min(no_more_than: h ~mod- y1)
+                    x ~mod-= s
+                    y1 ~mod+= s
+                }
+                c += 1
+            }
+        }
+        t ~sat+= 1
+    }
+    this.scans_ready = true
+}
+
+// Raster position (row * Min(32, w) + col) of scan index c for txSz and
+// txClass, as get_scan( txSz, txClass )[ c ] of §5.20.7.30. c < 1024.
+pri func coeff_state.scan_pos(tx_sz: base.u32[..= 24], tx_class: base.u32[..= 2],
+        c: base.u32[..= 1023]) base.u32[..= 1023] {
+    var adj : base.u32[..= 20]
+    var bwl : base.u32[..= 6]
+    var bhl : base.u32[..= 6]
+    if args.tx_class == TX_CLASS_2D {
+        return (this.scan_2d[SCAN_2D_OFFSET[args.tx_sz] + args.c] as base.u32) & 1023
+    } else if args.tx_class == TX_CLASS_VERT {
+        // out[ c ] = y * w + x in raster order.
+        return args.c
+    }
+    // TX_CLASS_HORIZ: column by column, out[ x * h + y ] = y * w + x.
+    adj = ADJUSTED_TX_SIZE[args.tx_sz]
+    bwl = TX_WIDTH_LOG2[adj]
+    bhl = TX_HEIGHT_LOG2[adj]
+    return (((args.c & ((((1 as base.u32) << bhl) ~mod- 1) & 63)) << bwl) +
+            (args.c >> bhl)) & 1023
+}
+
+// get_tx_class( txType ) of §8.3.2 (coeff_br).
+pri func coeff_state.get_tx_class(tx_type: base.u32) base.u32[..= 2] {
+    if (args.tx_type == V_DCT) or (args.tx_type == V_ADST) or (args.tx_type == V_FLIPADST) {
+        return TX_CLASS_VERT
+    } else if (args.tx_type == H_DCT) or (args.tx_type == H_ADST) or (args.tx_type == H_FLIPADST) {
+        return TX_CLASS_HORIZ
+    }
+    return TX_CLASS_2D
+}
+
+// get_tx_set( txSz, plane ) of §5.20.8.3.
+pri func coeff_state.get_tx_set(tx_sz: base.u32[..= 24], plane: base.u32[..= 2]) base.u32[..= 8] {
+    var sqr : base.u32[..= 4]
+    var sqr_up : base.u32[..= 4]
+    var reduced : base.u32[..= 3]
+    sqr = TX_SIZE_SQR[args.tx_sz]
+    sqr_up = TX_SIZE_SQR_UP[args.tx_sz]
+    if sqr_up > TX_32X32 {
+        if sqr >= TX_32X32 {
+            return TX_SET_DCTONLY
+        }
+        if TX_WIDTH[args.tx_sz] > TX_HEIGHT[args.tx_sz] {
+            return TX_SET_WIDE_64
+        }
+        return TX_SET_HIGH_64
+    }
+    if (sqr_up == TX_32X32) and (sqr <> TX_32X32) {
+        if TX_WIDTH[args.tx_sz] > TX_HEIGHT[args.tx_sz] {
+            return TX_SET_WIDE_32
+        }
+        return TX_SET_HIGH_32
+    }
+    if (not this.is_inter) and (sqr_up == TX_32X32) {
+        return TX_SET_DCTONLY
+    }
+    if args.plane == 0 {
+        reduced = this.reduced_tx_set
+    } else if this.enable_chroma_dctonly {
+        reduced = 1
+    } else {
+        reduced = 0
+    }
+    if (sqr_up == TX_32X32) or (reduced == 1) {
+        if this.is_inter {
+            return TX_SET_DCT_IDTX
+        }
+        return TX_SET_INTRA_2
+    } else if reduced == 2 {
+        return TX_SET_DCT_IDTX
+    } else if reduced == 3 {
+        if this.is_inter {
+            return TX_SET_DCT_IDTX_IDDCT
+        }
+        return TX_SET_INTRA_2
+    }
+    if this.is_inter {
+        if sqr == TX_16X16 {
+            return TX_SET_INTER_2
+        }
+        return TX_SET_INTER_1
+    }
+    return TX_SET_INTRA_1
+}
+
+// is_tx_type_in_set( txSet, txType ) of §5.20.7.29.
+pri func coeff_state.is_tx_type_in_set(tx_set: base.u32[..= 8], tx_type: base.u32[..= 15]) base.bool {
+    if this.is_inter {
+        return TX_TYPE_IN_SET_INTER[args.tx_set][args.tx_type] <> 0
+    }
+    if args.tx_set >= 7 {
+        return false
+    }
+    return TX_TYPE_IN_SET_INTRA[args.tx_set][args.tx_type] <> 0
+}
+
+// wide_angle_mapping( mode, w, h, pAngle ) of §5.20.7.29, mode result only
+// (callers discard the angle). p_angle is pAngle as a signed value.
+pri func coeff_state.wide_angle_mode(mode: base.u32[..= 13], w: base.u32[..= 64], h: base.u32[..= 64],
+        p_angle: base.i64) base.u32[..= 13] {
+    var w2 : base.u32[..= 64]
+    var h2 : base.u32[..= 64]
+    w2 = args.w
+    h2 = args.h
+    if ((h2 == (2 * w2)) and (args.p_angle < (WAIP_WH_RATIO_2_THRES as base.i64))) or
+            ((h2 == (4 * w2)) and (args.p_angle < (WAIP_WH_RATIO_4_THRES as base.i64))) or
+            ((h2 == (8 * w2)) and (args.p_angle < (WAIP_WH_RATIO_8_THRES as base.i64))) or
+            ((h2 == (16 * w2)) and (args.p_angle < (WAIP_WH_RATIO_16_THRES as base.i64))) {
+        return D203_PRED
+    } else if ((w2 == (2 * h2)) and (args.p_angle > (270 - (WAIP_WH_RATIO_2_THRES as base.i64)))) or
+            ((w2 == (4 * h2)) and (args.p_angle > (270 - (WAIP_WH_RATIO_4_THRES as base.i64)))) or
+            ((w2 == (8 * h2)) and (args.p_angle > (270 - (WAIP_WH_RATIO_8_THRES as base.i64)))) or
+            ((w2 == (16 * h2)) and (args.p_angle > (270 - (WAIP_WH_RATIO_16_THRES as base.i64)))) {
+        return D45_PRED
+    }
+    return args.mode
+}
+
+// is_directional_mode( mode ) of §5.20.7.31.
+pri func coeff_state.is_directional_mode(mode: base.u32) base.bool {
+    return (args.mode >= V_PRED) and (args.mode <= D67_PRED)
+}
+
+// The intra direction after wide angle mapping used by transform_type
+// (§5.20.8.2, luma: YMode, AngleDeltaY and MrlIndex) for txSz.
+pri func coeff_state.luma_intra_dir(tx_sz: base.u32[..= 24]) base.u32[..= 13] {
+    var mode : base.u32[..= 12]
+    var p_angle : base.i64
+    mode = this.y_mode.min(no_more_than: 12)
+    if not this.is_directional_mode(mode: mode) {
+        return mode
+    }
+    p_angle = ((MODE_TO_ANGLE[mode] as base.i64) +
+            (((this.angle_delta_y_plus_3 as base.i64) - 3) * 3)) +
+            ((MRL_INDEX_TO_DELTA_PLUS_1[this.mrl_index] as base.i64) - 1)
+    return this.wide_angle_mode(mode: mode, w: TX_WIDTH[args.tx_sz],
+            h: TX_HEIGHT[args.tx_sz], p_angle: p_angle)
+}
+
+// compute_tx_type( plane, txSz, blockX, blockY ) of §5.20.7.29. blockX and
+// blockY are in 4x4 units of the plane.
+pri func coeff_state.compute_tx_type(plane: base.u32[..= 2], tx_sz: base.u32[..= 24],
+        block_x: base.u32, block_y: base.u32) base.u32[..= 15] {
+    var fsc : base.bool
+    var x4 : base.u32
+    var y4 : base.u32
+    var tx_set : base.u32[..= 8]
+    var tx_type : base.u32[..= 15]
+    var mode : base.u32[..= 13]
+    var p_angle : base.i64
+
+    if this.lossless and (args.plane == 0) and this.fsc_mode {
+        return IDTX
+    }
+    // x4 = Max( MiCol, blockX << SubsamplingX ), y4 likewise.
+    x4 = args.block_x ~mod<< this.subsampling_x
+    x4 = x4.max(no_less_than: this.mi_col)
+    y4 = args.block_y ~mod<< this.subsampling_y
+    y4 = y4.max(no_less_than: this.mi_row)
+    if this.lossless {
+        if not this.is_inter {
+            fsc = this.fsc_mode
+            if this.plane_start <> 0 {
+                fsc = this.chroma_fsc_mode
+            }
+            if fsc {
+                return IDTX
+            }
+            return DCT_DCT
+        }
+        if args.tx_sz <> TX_4X4 {
+            return IDTX
+        }
+        if args.plane > 0 {
+            if (this.luma_tx_sizes[this.blk_index(row: y4, col: x4)] as base.u32) <> TX_4X4 {
+                return IDTX
+            }
+            if (not this.frame_is_intra) and (this.mi_row == this.chroma_mi_row) and
+                    (this.mi_col == this.chroma_mi_col) {
+                return (this.tx_types[this.blk_index(row: y4, col: x4)] as base.u32) & 15
+            }
+            return (this.tx_types[this.blk_index(row: this.mi_row, col: this.mi_col)] as base.u32) & 15
+        }
+    }
+    tx_set = this.get_tx_set(tx_sz: args.tx_sz, plane: args.plane)
+    if args.plane == 0 {
+        return (this.tx_types[this.blk_index(row: args.block_y, col: args.block_x)] as base.u32) & 15
+    }
+    if this.enable_chroma_dctonly {
+        return DCT_DCT
+    }
+    if this.is_inter {
+        tx_type = (this.tx_types[this.blk_index(row: y4, col: x4)] as base.u32) & 15
+        if not this.is_tx_type_in_set(tx_set: tx_set, tx_type: tx_type) {
+            return DCT_DCT
+        }
+        return tx_type
+    }
+    if this.is_directional_mode(mode: this.uv_mode) {
+        p_angle = (MODE_TO_ANGLE[this.uv_mode.min(no_more_than: 12)] as base.i64) +
+                (((this.angle_delta_uv_plus_3 as base.i64) - 3) * 3)
+        mode = this.wide_angle_mode(mode: this.uv_mode, w: TX_WIDTH[args.tx_sz],
+                h: TX_HEIGHT[args.tx_sz], p_angle: p_angle)
+        tx_type = MODE_TO_TXFM[mode]
+    } else {
+        tx_type = MODE_TO_TXFM[this.uv_mode]
+    }
+    if not this.is_tx_type_in_set(tx_set: tx_set, tx_type: tx_type) {
+        return DCT_DCT
+    }
+    return tx_type
+}
+
+// find_tx_size( w, h ) of §5.20.6.3. Returns TX_INVALID (255) if none.
+pri func coeff_state.find_tx_size(w: base.u32, h: base.u32) base.u32 {
+    var t : base.u32
+    t = 0
+    while t < 25 {
+        if (TX_WIDTH[t] == args.w) and (TX_HEIGHT[t] == args.h) {
+            return t
+        }
+        t += 1
+    }
+    return TX_INVALID
+}
+
+// set_tx_size( row, col, h4, w4, mid, scanOrder ) of §5.20.6.3 into the
+// block-local arrays. Returns the sub transform size, or TX_INVALID (a
+// conformance violation that the caller reports).
+pri func coeff_state.set_tx_size!(row: base.u32, col: base.u32, h4: base.u32, w4: base.u32,
+        mid: base.u32[..= 1], scan_order: base.u32[..= 1]) base.u32 {
+    var sub : base.u32
+    var sub8 : base.u8
+    var flags : base.u8
+    var i : base.u32
+    var j : base.u32
+    var idx : base.u32[..= 4095]
+
+    sub = this.find_tx_size(w: args.w4 ~mod<< 2, h: args.h4 ~mod<< 2)
+    if sub >= 25 {
+        return TX_INVALID
+    }
+    sub8 = (sub & 31) as base.u8
+    flags = ((args.mid | (args.scan_order << 1)) & 3) as base.u8
+    i = 0
+    while i < 64 {
+        if i >= args.h4 {
+            break
+        }
+        j = 0
+        while j < 64 {
+            if j >= args.w4 {
+                break
+            }
+            idx = this.blk_index(row: args.row ~mod+ i, col: args.col ~mod+ j)
+            this.luma_tx_sizes[idx] = sub8
+            this.luma_tx_flags[idx] = flags
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    return sub
+}
+
+// get_plane_residual_size( subsize, plane ) of §5.20.7.26.
+pri func coeff_state.get_plane_residual_size(subsize: base.u32[..= 29], plane: base.u32[..= 2]) base.u32[..= 29] {
+    if args.plane == 0 {
+        return SUBSAMPLED_SIZE[args.subsize][0]
+    }
+    return SUBSAMPLED_SIZE[args.subsize][(this.subsampling_x * 2) + this.subsampling_y]
+}
+
+// get_tx_size( plane, txSz ) of §5.20.7.25.
+pri func coeff_state.get_tx_size(plane: base.u32[..= 2], tx_sz: base.u32[..= 24]) base.u32[..= 24] {
+    var sz : base.u32[..= 29]
+    if args.plane == 0 {
+        return args.tx_sz
+    }
+    sz = this.get_plane_residual_size(subsize: this.chroma_mi_size, plane: args.plane)
+    return MAX_TX_SIZE_RECT[sz]
+}
+
+// is_cctx_allowed( ) of §5.20.7.27.
+pri func coeff_state.is_cctx_allowed() base.bool {
+    var sz : base.u32[..= 29]
+    if (not this.enable_cctx) or this.lossless {
+        return false
+    }
+    if (this.subsampling_x <> 0) and (this.subsampling_y <> 0) {
+        return true
+    }
+    sz = this.get_plane_residual_size(subsize: this.chroma_mi_size, plane: 1)
+    return (NUM_4X4_BLOCKS_WIDE[sz] < 8) or (NUM_4X4_BLOCKS_HIGH[sz] < 8)
+}

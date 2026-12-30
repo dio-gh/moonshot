@@ -1,0 +1,189 @@
+// AV2 1.0 §7.20.2. Clip at the active tile or frame first, then admit
+// exactly two deblocked rows outside the stripe. The packed source
+// extents are checked once in apply. Only valid sample bits participate.
+pri func lr_filter.sample(curr: roslice base.u8, cdef: roslice base.u8,
+        x: base.u32, y: base.u32, sx: base.u32[..= 1], sy: base.u32[..= 1]) base.u32 {
+    var x : base.u32
+    var y : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var stride : base.u32
+    var off : base.u64
+    var src : roslice base.u8
+    stride = this.luma_stride >> args.sx
+    x = args.x.max(no_less_than: this.sx >> args.sx)
+    x = x.min(no_more_than: this.ex >> args.sx)
+    y = args.y.max(no_less_than: this.sy >> args.sy)
+    y = y.min(no_more_than: this.ey >> args.sy)
+    lo = this.stripe_lo >> args.sy
+    hi = this.stripe_hi >> args.sy
+    if y < lo {
+        y = y.max(no_less_than: lo ~sat- 2)
+        src = args.curr
+    } else if y > hi {
+        y = y.min(no_more_than: hi ~sat+ 2)
+        src = args.curr
+    } else {
+        src = args.cdef
+    }
+    off = (((y as base.u64) ~mod* (stride as base.u64)) ~mod+ (x as base.u64)) ~mod* 2
+    if off <= src.length() {
+        src = src[off ..]
+        if src.length() >= 2 {
+            return (src.peek_u16le() as base.u32) & this.max_sample
+        }
+    }
+    return 0
+}
+
+// §7.20.3 get_luma_sample. x and y are already non-negative.
+// Negative coordinates saturate to zero before subsampling expansion.
+pri func lr_filter.luma(curr: roslice base.u8, cdef: roslice base.u8,
+        x: base.u32, y: base.u32) base.u32 {
+    var x : base.u32
+    var y : base.u32
+    var a : base.u32
+    var b : base.u32
+    x = args.x ~mod<< (this.sub_x & 1)
+    y = args.y ~mod<< (this.sub_y & 1)
+    x = x.max(no_less_than: this.sx)
+    x = x.min(no_more_than: this.ex ~sat- this.sub_x)
+    y = y.min(no_more_than: ((this.mi_rows ~mod* 4) ~sat- 1) ~sat- this.sub_y)
+    a = this.sample(curr: args.curr, cdef: args.cdef, x: x, y: y, sx: 0, sy: 0)
+    if (this.sub_x == 0) or (this.sub_y == 0) or (this.cfl > 1) {
+        return a
+    }
+    b = this.sample(curr: args.curr, cdef: args.cdef, x: x, y: y ~mod+ 1, sx: 0, sy: 0)
+    a ~mod+= b
+    if this.cfl == 1 {
+        return a >> 1
+    }
+    a ~mod+= this.sample(curr: args.curr, cdef: args.cdef, x: x ~mod+ 1, y: y, sx: 0, sy: 0)
+    a ~mod+= this.sample(curr: args.curr, cdef: args.cdef, x: x ~mod+ 1, y: y ~mod+ 1, sx: 0, sy: 0)
+    return a >> 2
+}
+
+// Store one dense patch per block. A 6-pixel halo suffices even for
+// GDF. Smaller Wiener and chroma supports touch only their own rows.
+//
+// P13a: for cross, when reuse_check( 1 ) holds, columns [ j0, js ) of each
+// row are shifted in from (i, j + w) and only [ js, jend ) are evaluated,
+// js = jend - w (proof at reuse_check in i71). jend is the old per-row
+// bound w + 6 + radius; with j < 16 also required, the columns are those
+// below min( jend, 16 ) as before. The non-cross form writes patch without
+// a record, so it invalidates slot 0.
+pri func lr_filter.gather!(curr: roslice base.u8, cdef: roslice base.u8,
+        radius: base.u32[..= 6], cross: base.bool) {
+    var i : base.u32
+    var j : base.u32
+    var x : base.u32
+    var y : base.u32
+    var k : base.u32
+    var j0 : base.u32[..= 6]
+    var js : base.u32
+    var jend : base.u32
+    var sh : base.u32
+    j0 = 6 - args.radius
+    jend = (this.w ~mod+ 6) ~mod+ args.radius
+    jend = jend.min(no_more_than: 16)
+    js = j0
+    if args.cross and (args.radius > 0) and this.reuse_check(slot: 1, radius: args.radius) and
+            (jend >= (this.w ~mod+ j0)) {
+        sh = this.w
+        js = jend ~mod- sh
+    }
+    i = 6 - args.radius
+    while i < 16 {
+        if i >= ((this.h ~mod+ 6) ~mod+ args.radius) {
+            break
+        }
+        y = (this.y ~mod+ i) ~sat- 6
+        j = j0
+        while j < 16 {
+            if j >= js {
+                break
+            }
+            k = (i ~mod<< 4) ~mod+ j
+            this.cross[k & 255] = this.cross[(k ~mod+ sh) & 255]
+            j += 1
+        }
+        j = js
+        while j < 16 {
+            if j >= jend {
+                break
+            }
+            x = (this.x ~mod+ j) ~sat- 6
+            k = (i ~mod<< 4) ~mod+ j
+            if args.cross {
+                this.cross[k & 255] = this.luma(curr: args.curr, cdef: args.cdef, x: x, y: y)
+            } else {
+                this.patch[k & 255] = this.sample(curr: args.curr, cdef: args.cdef, x: x, y: y,
+                        sx: this.sub_x & 1, sy: this.sub_y & 1)
+            }
+            j += 1
+        }
+        i ~sat+= 1
+    }
+    if not args.cross {
+        this.rk_ok[0] = 0
+    } else if args.radius > 0 {
+        this.reuse_record!(slot: 1, radius: args.radius)
+    } else {
+        this.rk_ok[1] = 0
+    }
+}
+
+// §7.20.3 Wiener_Ns_Config_Y and §7.20.4 Pc_Wiener_Config. Symmetric
+// taps have identical coefficients. Use one offset dy*16 + dx per pair.
+// The first 12 pairs plus the centre also cover PC Wiener.
+pri const LR_Y : roarray[16] base.u32 = [
+        16, 1, 32, 2, 17, 15, 33, 31, 18, 14, 48, 3, 64, 4, 51, 45,
+]
+
+// §7.20.3 Wiener_Ns_Config_Uv. Keep the two luma weights distinct.
+// Offsets are encoded modulo 256 to permit direct masked patch access.
+pri const LR_UV : roarray[12] base.u32 = [
+        16, 240, 1, 255, 17, 239, 241, 15, 32, 224, 2, 254,
+]
+
+pri func lr_filter.wiener(p: base.u32, pc: base.bool) base.u32 {
+    var i : base.u32
+    var m : base.u32
+    var d : base.u32
+    var v : base.u32
+    var sum : base.u32
+    m = this.patch[args.p & 255]
+    sum = m ~mod<< 7
+    if this.plane == 0 {
+        while i < 16 {
+            if args.pc and (i == 12) {
+                sum ~mod+= m ~mod* this.weights[12]
+                break
+            }
+            d = LR_Y[i]
+            v = this.patch[(args.p ~mod- d) & 255] ~mod+ this.patch[(args.p ~mod+ d) & 255]
+            if not args.pc {
+                v ~mod-= m ~mod* 2
+            }
+            sum ~mod+= v ~mod* this.weights[i]
+            i += 1
+        }
+    } else {
+        while i < 12 {
+            d = (args.p ~mod+ LR_UV[i]) & 255
+            v = this.patch[d & 255] ~mod- m
+            sum ~mod+= v ~mod* this.weights[i >> 1]
+            if this.weights[i + 6] <> 0 {
+                v = this.cross[d & 255] ~mod- this.cross[args.p & 255]
+                sum ~mod+= v ~mod* this.weights[i + 6]
+            }
+            i += 1
+        }
+    }
+    // Negative results are clipped to zero after the specified Round2.
+    sum ~mod+= 64
+    if sum >= 0x80000000 {
+        return 0
+    }
+    return this.clip1(v: sum >> 7)
+}

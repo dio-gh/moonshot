@@ -1,0 +1,166 @@
+// AV2 1.0 §7.20.5. Gdf_Coords expressed as dy*16 + dx in the patch.
+pri const LR_GDF_COORDS : roarray[18] base.u32 = [
+        96, 80, 64, 48, 33, 32, 31, 18, 17, 16, 15, 14, 6, 5, 4, 3, 2, 1,
+]
+
+// One 4x4 curvature sum for each of the four directions of each 2x2
+// group. The specification's grad_sum rectangle has origin (-1,-1)
+// relative to the group, one sample in from the outer gradient halo.
+//
+// P10. Group g (gy = g >> 1, gx = g & 1) sums rows 5 + 2gy ..= 8 + 2gy and
+// columns 5 + 2gx ..= 8 + 2gx of the patch. Those four windows tile the 6x6
+// square at rows and columns 5 ..= 10 with 2x2 quads: quad (a, b) holds
+// rows 5 + 2a, 6 + 2a and columns 5 + 2b, 6 + 2b, and group g is the sum of
+// quads (gy, gx), (gy, gx + 1), (gy + 1, gx) and (gy + 1, gx + 1). Each
+// curve value is computed once for the square (36 positions instead of 64)
+// and the quad sums are added modulo 2^32, where order does not matter.
+pri func lr_filter.gdf_gradients!() {
+    var q : array[64] base.u32
+    var r : base.u32
+    var c : base.u32
+    var p : base.u32
+    var qi : base.u32[..= 15]
+    var g : base.u32
+    var a : base.u32
+    var d : base.u32
+    var dq : base.u32
+    while r < 6 {
+        c = 0
+        while c < 6 {
+            p = (85 ~mod+ (r ~mod* 16)) ~mod+ c
+            qi = (((r >> 1) ~mod* 3) ~mod+ (c >> 1)) & 15
+            q[qi] ~mod+= this.curve(p: p, d: 16)
+            q[(16 ~mod+ qi) & 63] ~mod+= this.curve(p: p, d: 1)
+            q[(32 ~mod+ qi) & 63] ~mod+= this.curve(p: p, d: 17)
+            q[(48 ~mod+ qi) & 63] ~mod+= this.curve(p: p, d: 15)
+            c += 1
+        }
+        r ~sat+= 1
+    }
+    while g < 4 {
+        a = ((g >> 1) ~mod* 3) ~mod+ (g & 1)
+        d = 0
+        while d < 4 {
+            dq = d ~mod* 16
+            this.gradient[((g ~mod* 4) ~mod+ d) & 15] =
+                    (q[(dq ~mod+ a) & 63] ~mod+ q[(dq ~mod+ (a ~mod+ 1)) & 63]) ~mod+
+                    (q[(dq ~mod+ (a ~mod+ 3)) & 63] ~mod+ q[(dq ~mod+ (a ~mod+ 4)) & 63])
+            d += 1
+        }
+        g ~sat+= 1
+    }
+}
+
+pri func lr_filter.gdf_diff(v: base.u32, alpha: base.u32) base.u32 {
+    var a : base.u32
+    a = this.abs(v: args.v)
+    if this.depth == 8 {
+        a = a ~mod<< 2
+    }
+    a = a.min(no_more_than: args.alpha)
+    if args.v >= 0x80000000 {
+        return 0 ~mod- a
+    }
+    return a
+}
+
+pri func lr_filter.gdf(p: base.u32, g: base.u32[..= 3], restored: base.u32) base.u32 {
+    var cls : base.u32
+    var off : base.u32
+    var qset : base.u32
+    var k : base.u32
+    var idx : base.u32
+    var slot : base.u32
+    var d : base.u32
+    var alpha : base.u32
+    var comb : base.u32
+    var m : base.u32
+    var s : array[3] base.u32
+    var v : base.u32
+    var scale : base.u32
+    var pos : base.u32
+    var err : base.u32
+    off = args.g * 4
+    if this.gradient[off] <= this.gradient[off + 1] {
+        cls = 1
+    }
+    if this.gradient[off + 2] <= this.gradient[off + 3] {
+        cls |= 2
+    }
+    qset = (this.gdf_ref ~mod* 6) ~mod+ this.gdf_qp
+    m = this.patch[args.p & 255]
+    while k < 22 {
+        slot = (k << 2) ~mod+ cls
+        idx = (qset ~mod* 88) ~mod+ slot
+        if idx >= 3168 {
+            return 0xFFFFFFFF
+        }
+        alpha = LR_GDF_ALPHA[idx] as base.u32
+        if k < 18 {
+            d = LR_GDF_COORDS[k]
+            comb = this.gdf_diff(v: this.patch[(args.p ~mod- d) & 255] ~mod- m, alpha: alpha)
+            comb ~mod+= this.gdf_diff(v: this.patch[(args.p ~mod+ d) & 255] ~mod- m, alpha: alpha)
+            if comb >= 0x80000000 {
+                comb = comb.max(no_less_than: 0xFFFFFE00)
+            } else {
+                comb = comb.min(no_more_than: 511)
+            }
+        } else {
+            v = this.gradient[(off ~mod+ (k - 18)) & 15]
+            if this.depth == 8 {
+                v = v >> 2
+            } else {
+                v = v >> 4
+            }
+            comb = v.min(no_more_than: alpha)
+        }
+        idx = (qset ~mod* 264) ~mod+ slot
+        if idx >= 9328 {
+            return 0xFFFFFFFF
+        }
+        s[0] ~mod+= comb ~mod* ((LR_GDF_WEIGHT_PLUS_32768[idx] as base.u32) ~mod- 32768)
+        s[1] ~mod+= comb ~mod* ((LR_GDF_WEIGHT_PLUS_32768[idx + 88] as base.u32) ~mod- 32768)
+        s[2] ~mod+= comb ~mod* ((LR_GDF_WEIGHT_PLUS_32768[idx + 176] as base.u32) ~mod- 32768)
+        k += 1
+    }
+    scale = 5
+    if this.gdf_ref == 0 {
+        scale = 8
+    }
+    k = 0
+    while k < 3 {
+        idx = (qset ~mod* 3) ~mod+ k
+        if idx >= 108 {
+            return 0xFFFFFFFF
+        }
+        v = (LR_GDF_BIAS_PLUS_32768[idx] as base.u32) ~mod- 32768
+        v = this.signed_round(v: (s[k] ~mod+ v) ~mod* scale, bits: 15)
+        v ~mod+= scale
+        if v >= 0x80000000 {
+            v = 0
+        }
+        v = v.min(no_more_than: (scale ~mod* 2) ~mod- 1)
+        pos = ((pos ~mod* scale) ~mod* 2) ~mod+ v
+        k += 1
+    }
+    if this.gdf_ref == 0 {
+        idx = (qset ~mod* 4096) ~mod+ pos
+        if idx >= 24576 {
+            return 0xFFFFFFFF
+        }
+        err = (LR_GDF_INTRA_ERROR_PLUS_128[idx] as base.u32) ~mod- 128
+    } else {
+        idx = ((qset ~mod- 6) ~mod* 1000) ~mod+ pos
+        if idx >= 30000 {
+            return 0xFFFFFFFF
+        }
+        err = (LR_GDF_INTER_ERROR_PLUS_128[idx] as base.u32) ~mod- 128
+    }
+    err ~mod*= this.gdf_scale
+    if this.depth == 8 {
+        err = this.signed_round(v: err, bits: 4)
+    } else {
+        err = this.signed_round(v: err, bits: 2)
+    }
+    return this.clip1(v: args.restored ~mod+ err)
+}

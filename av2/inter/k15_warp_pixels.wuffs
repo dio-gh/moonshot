@@ -1,0 +1,183 @@
+// AV2 1.0 §§7.13.3.19–20. One kernel for both separable filters.
+// Only the unscaled eight-tap kernel needs a shear-dependent phase.
+// In its two axes r and c are relative to the projected 8x8 center.
+pri func inter_warp.phase(frac: base.u32[..= 65535], r: base.i64[-7 ..= 7],
+        c: base.i64[-4 ..= 3], vertical: base.bool) base.u32[..= 448] {
+    var v : base.i64
+    if args.vertical {
+        v = (args.frac as base.i64) + (args.c * this.gamma) + (args.r * this.delta)
+    } else {
+        v = (args.frac as base.i64) + (args.c * this.alpha) + (args.r * this.beta)
+    }
+    // setup_shear ensures that even the extremes round inside 0..448.
+    if v < (0 - 196608) {
+        return 0
+    } else if v > 262143 {
+        return 448
+    }
+    return ((v + 197120) as base.u32) >> 10
+}
+
+pri func inter_warp.section!(src: roslice base.u8, stride: base.u32,
+        x: base.u32[..= 65535], y: base.u32[..= 65535], compound: base.bool,
+        n: base.u32[4 ..= 8], dst: slice base.u8, pitch: base.u32[..= 1024]) base.status {
+    var cx : base.i64[0 ..= 0x2_0010]
+    var cy : base.i64[0 ..= 0x2_0010]
+    var sx : base.u64
+    var sy : base.u64
+    var dx : base.u32[..= 0x2_0000]
+    var dy : base.u32[..= 0x2_0000]
+    var q : base.u64
+    var taps : base.u32[..= 8]
+    var border : base.u32
+    var rows : base.u32
+    var j : base.u32
+    var i : base.u32
+    var t : base.u32[..= 8]
+    var y : base.u32
+    var x : base.u32
+    var off : base.u64
+    var frac : base.u32[..= 65535]
+    var phase : base.u32[..= 448]
+    var dot : base.u32
+    var weight : base.u32
+    var r : roslice base.u8
+    var o : slice base.u8
+    var v : base.u32
+    cx = ((args.x + (args.n >> 1)) << this.sx) as base.i64
+    cy = ((args.y + (args.n >> 1)) << this.sy) as base.i64
+    sx = this.start(proj: (this.xx * cx) + (this.xy * cy) + this.tx, axis: 0, sub: this.sx, n: args.n)
+    sy = this.start(proj: (this.yx * cx) + (this.yy * cy) + this.ty, axis: 1, sub: this.sy, n: args.n)
+    if this.scaled {
+        dx = ((this.scale[0] + 8) >> 4) << 6
+        dy = ((this.scale[1] + 8) >> 4) << 6
+    } else {
+        dx = 65536
+        dy = 65536
+    }
+    if args.n == 4 {
+        taps = 6
+        border = 2
+    } else {
+        taps = 8
+        border = 3
+    }
+    rows = taps + ((((sy & 65535) + ((dy * (args.n - 1)) as base.u64)) >> 16) as base.u32)
+    if rows > 15 {
+        return "#bad AV2 prediction"
+    }
+    while j < 15 {
+        if j >= rows {
+            break
+        }
+        y = (((sy >> 16) & 0xFFFF_FFFF) as base.u32) ~mod+ j
+        y = y ~sat- (0x8000_0000 ~mod+ border)
+        y = y.max(no_less_than: this.first[1])
+        y = y.min(no_more_than: this.last[1])
+        off = (y as base.u64) * (args.stride as base.u64)
+        if off > args.src.length() {
+            return "#bad AV2 prediction"
+        }
+        r = args.src[off ..]
+        q = sx
+        i = 0
+        while i < 8 {
+            if i >= args.n {
+                break
+            }
+            frac = (q & 65535) as base.u32
+            if args.n == 4 {
+                phase = (frac + 512) >> 10
+            } else {
+                phase = this.phase(frac: frac, r: ((j.min(no_more_than: 14)) as base.i64) - 7, c: (i as base.i64) - 4, vertical: false)
+            }
+            dot = 0
+            t = 0
+            while t < 8 {
+                if args.n == 4 {
+                    if (t >= 6) or (phase > 64) {
+                        break
+                    }
+                    weight = MC_EXT[phase][t]
+                } else {
+                    weight = MC_WARP[phase][t]
+                }
+                x = (((q >> 16) & 0xFFFF_FFFF) as base.u32) ~mod+ t
+                x = x ~sat- (0x8000_0000 ~mod+ border)
+                x = x.max(no_less_than: this.first[0])
+                x = x.min(no_more_than: this.last[0])
+                off = (x as base.u64) * 2
+                if (off >= r.length()) or ((off + 1) >= r.length()) {
+                    return "#bad AV2 prediction"
+                }
+                v = r[off] as base.u32
+                v |= (r[off + 1] as base.u32) << 8
+                dot ~mod+= v ~mod* weight
+                t += 1
+            }
+            this.tmp[j.min(no_more_than: 14)][i & 7] = (((dot ~mod+ 4) ^ 0x8000_0000) >> 3) ~mod- 0x1000_0000
+            q ~mod+= dx as base.u64
+            i ~sat+= 1
+        }
+        j ~sat+= 1
+    }
+    q = sy
+    j = 0
+    while j < 8 {
+        if j >= args.n {
+            break
+        }
+        off = (j as base.u64) * (args.pitch as base.u64)
+        if off > args.dst.length() {
+            return "#bad AV2 prediction"
+        }
+        o = args.dst[off ..]
+        y = (((q >> 16) ~mod- (sy >> 16)) & 0xFFFF_FFFF) as base.u32
+        if y > 7 {
+            return "#bad AV2 prediction"
+        }
+        frac = (q & 65535) as base.u32
+        i = 0
+        while i < 8 {
+            if i >= args.n {
+                break
+            }
+            if args.n == 4 {
+                phase = (frac + 512) >> 10
+            } else {
+                phase = this.phase(frac: frac, r: ((j & 7) as base.i64) - 4, c: (i as base.i64) - 4, vertical: true)
+            }
+            dot = 0
+            t = 0
+            while t < 8 {
+                if args.n == 4 {
+                    if (t >= 6) or (phase > 64) {
+                        break
+                    }
+                    weight = MC_EXT[phase][t]
+                } else {
+                    weight = MC_WARP[phase][t]
+                }
+                dot ~mod+= this.tmp[(y & 7) + t][i & 7] ~mod* weight
+                t += 1
+            }
+            if args.compound {
+                dot = (((dot ~mod+ 64) ^ 0x8000_0000) >> 7) ~mod- 0x0100_0000
+            } else {
+                dot = (((dot ~mod+ 1024) ^ 0x8000_0000) >> 11) ~mod- 0x0010_0000
+            }
+            if o.length() < 4 {
+                return "#bad AV2 prediction"
+            }
+            o.poke_u32le!(a: dot)
+            if o.length() < 4 {
+                return "#bad AV2 prediction"
+            }
+            o = o[4 ..]
+            i ~sat+= 1
+        }
+        q ~mod+= dy as base.u64
+        j ~sat+= 1
+    }
+    return ok
+}

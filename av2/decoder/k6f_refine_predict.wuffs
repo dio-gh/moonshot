@@ -1,0 +1,392 @@
+// AV2 §7.13.3.3–8. Share the planar prediction arrays with the usual
+// translational path. A search pair is consumed before producing the next
+// candidate. The final pair overwrites it only after the optical-flow solve.
+
+pri func decoder.rf_area!(x: base.u32, y: base.u32, w: base.u32, h: base.u32) base.status {
+    var status : base.status
+    var li : base.u32[..= 2]
+    var slot : base.u32[..= 15]
+    while li < 2 {
+        if (li == 1) and (not this.refine.rf_compound) {
+            break
+        }
+        if this.refine.rf_ref[li] >= 7 {
+            return "#bad AV2 bitstream"
+        }
+        slot = this.fh.ref_frame_idx[this.refine.rf_ref[li]]
+        status = this.refine.ref_area_single!(list: li, plane: this.refine.rf_plane, x: args.x,
+                y: args.y, w: args.w, h: args.h, mv_row: this.refine.rf_mv[li][0],
+                mv_col: this.refine.rf_mv[li][1], ref_frame_width: this.fh.ref_frame_width[slot],
+                ref_frame_height: this.fh.ref_frame_height[slot], frame_width: this.fh.frame_width,
+                frame_height: this.fh.frame_height, ref_mi_cols: this.fh.ref_mi_cols[slot],
+                ref_mi_rows: this.fh.ref_mi_rows[slot])
+        if not status.is_ok() {
+            return status
+        }
+        li += 1
+    }
+    return ok
+}
+
+// §7.13.3.13–14. The search interpolates outside the unexpanded block
+// (including negative x,y). Only reference taps are clipped, never the
+// input to motion_vector_scaling. Trial predictions use single-reference
+// rounding. Actual compound predictions carry Q4 up to mc_write.
+pri func decoder.rf_filter!(store: roslice base.u8, x: base.u32[..= 65792], y: base.u32[..= 65792],
+        w: base.u32, h: base.u32, search: base.bool, trial: base.bool, area: base.bool,
+        prescaled: base.bool, i: base.u32, j: base.u32) base.status {
+    var status : base.status
+    var li : base.u32[..= 2]
+    var slot : base.u32[..= 15]
+    var cell : base.u32[..= 16]
+    var plane : base.u32[..= 2]
+    var off : base.u64
+    var stride : base.u32[..= 65536]
+    var first_x : base.u32
+    var first_y : base.u32
+    var last_x : base.u32
+    var last_y : base.u32
+    var pos_x : base.i32
+    var pos_y : base.i32
+    var mv_row : base.i32
+    var mv_col : base.i32
+    var x : base.i32
+    var y : base.i32
+    var step_x : base.u32
+    var step_y : base.u32
+    var interp : base.u32
+    var w : base.u32
+    var h : base.u32
+
+    var unit : base.bool
+    var ux : base.i64
+    var uy : base.i64
+    var base_index : base.u32[..= 0xFFFF]
+    var index : base.u32[..= 16383]
+
+    plane = this.refine.rf_plane
+    pos_x = args.x as base.i32
+    pos_y = args.y as base.i32
+    w = args.w
+    h = args.h
+    if args.search {
+        pos_x = ((args.x as base.i64) - 2) as base.i32
+        pos_y = ((args.y as base.i64) - 2) as base.i32
+        w = this.refine.search_region_w()
+        h = this.refine.search_region_h()
+    }
+    interp = EIGHTTAP_SHARP
+    if args.trial {
+        interp = BILINEAR
+    } else if this.refine.rf_build {
+        interp = this.mv.tip_interp_filter
+    }
+    // Both reference lists and components share the same grid cell.
+    // Motion is immutable over this loop. Each list has a two-word pair.
+    if args.prescaled and (not args.search) {
+        base_index = this.refine.grid_index(i: args.i, j: args.j, plane: plane, list: 0, comp: 0)
+    }
+    while li < 2 {
+        if (li == 1) and (not this.refine.rf_compound) {
+            break
+        }
+        if this.refine.rf_ref[li] >= 7 {
+            return "#bad AV2 bitstream"
+        }
+        slot = this.fh.ref_frame_idx[this.refine.rf_ref[li]]
+        cell = this.fs.ref_cell[slot]
+        if (cell == this.fs.cur_cell) or (((this.fs.valid_slots >> slot) & 1) == 0) or (this.fh.ref_valid[slot] == 0) {
+            return "#bad AV2 bitstream"
+        }
+        stride = this.fs.stride[plane]
+        first_x = 0
+        first_y = 0
+        last_x = (this.fh.ref_mi_cols[slot] * MI_SIZE) >> this.refine.rf_sub_x
+        last_y = (this.fh.ref_mi_rows[slot] * MI_SIZE) >> this.refine.rf_sub_y
+        if (last_x == 0) or (last_x > stride) or (last_y == 0) or (last_y > this.fs.rows[plane]) {
+            return "#bad AV2 bitstream"
+        }
+        if args.area {
+            if (this.refine.ref_area_valid(list: li) == 0) or
+                    (this.refine.ref_last_x(list: li) >= last_x) or (this.refine.ref_last_y(list: li) >= last_y) {
+                return "#bad AV2 call sequence"
+            }
+            first_x = this.refine.ref_first_x(list: li)
+            first_y = this.refine.ref_first_y(list: li)
+            last_x = this.refine.ref_last_x(list: li)
+            last_y = this.refine.ref_last_y(list: li)
+        } else {
+            last_x -= 1
+            last_y -= 1
+        }
+        off = this.fs.offset(cell: cell, plane: plane, x: 0, y: 0)
+        if off > args.store.length() {
+            return "#bad AV2 call sequence"
+        }
+        if args.search {
+            mv_row = this.refine.search_try_mv(list: li, comp: 0)
+            mv_col = this.refine.search_try_mv(list: li, comp: 1)
+        } else if args.prescaled {
+            if base_index <= 16380 {
+                index = base_index + (li * 2)
+                mv_row = this.refine.unbias_i32(b: this.refine.opfl_mvs[index])
+                mv_col = this.refine.unbias_i32(b: this.refine.opfl_mvs[index + 1])
+            } else {
+                mv_row = 0
+                mv_col = 0
+            }
+        } else {
+            mv_row = this.refine.rf_mv[li][0]
+            mv_col = this.refine.rf_mv[li][1]
+        }
+        // A search may start two pixels outside the frame. Only use
+        // unit_start on nonnegative positions and validated extents.
+        // On any out-of-range origin, repeat the normal calls in order
+        // to retain their first error and partial-state semantics.
+        unit = false
+        if (not args.search) and (args.x <= 65536) and (args.y <= 65536) and
+                (this.fh.frame_width >= 1) and (this.fh.frame_width <= 65536) and
+                (this.fh.frame_height >= 1) and (this.fh.frame_height <= 65536) and
+                (this.fh.ref_frame_width[slot] == this.fh.frame_width) and
+                (this.fh.ref_frame_height[slot] == this.fh.frame_height) {
+            ux = this.refine.unit_start(pos: args.x, mv: mv_col, sub: this.refine.rf_sub_x, prescaled: args.prescaled)
+            uy = this.refine.unit_start(pos: args.y, mv: mv_row, sub: this.refine.rf_sub_y, prescaled: args.prescaled)
+            if (ux >= -0x7FFF_FFFF) and (ux <= 0x7FFF_FFFF) and
+                    (uy >= -0x7FFF_FFFF) and (uy <= 0x7FFF_FFFF) {
+                unit = true
+                x = ux as base.i32
+                y = uy as base.i32
+                step_x = 1024
+                step_y = 1024
+                // scale_axis leaves the second axis in the receiver.
+                this.mc.axis_origin = y
+                this.mc.axis_increment = 1024
+            }
+        }
+        if not unit {
+            status = this.mc.scale_axis!(ref_extent: this.fh.ref_frame_width[slot], extent: this.fh.frame_width,
+                    position: pos_x, mv: mv_col, subsampled: this.refine.rf_sub_x <> 0, prescaled: args.prescaled)
+            if not status.is_ok() {
+                return status
+            }
+            x = this.mc.origin()
+            step_x = this.mc.step()
+            status = this.mc.scale_axis!(ref_extent: this.fh.ref_frame_height[slot], extent: this.fh.frame_height,
+                    position: pos_y, mv: mv_row, subsampled: this.refine.rf_sub_y <> 0, prescaled: args.prescaled)
+            if not status.is_ok() {
+                return status
+            }
+            y = this.mc.origin()
+            step_y = this.mc.step()
+        }
+        this.mc_pred.start_x[li] = ((((x as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+        this.mc_pred.start_y[li] = ((((y as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+        status = this.mc.predict!(src: args.store[off ..], stride: stride * 2,
+                first_x: first_x, first_y: first_y, last_x: last_x, last_y: last_y, x: x, y: y,
+                step_x: step_x, step_y: step_y, w: w, h: h, interp: interp,
+                compound: this.refine.rf_compound and (not args.trial), dst: this.mc_pred.pixels[li][..])
+        if not status.is_ok() {
+            return status
+        }
+        li += 1
+    }
+    return ok
+}
+
+// P9 shared-window refinemv search. A probe predicts the (w + 4) x (h + 4)
+// region at (x - 2, y - 2) with candMvs offset by whole samples: list 0 by
+// (+dy, +dx) * 8, list 1 by (-dy, -dx) * 8, |dx|, |dy| <= 2 (1/8 sample
+// units, luma). With ref and current extents equal, scale_axis has ratio
+// 16384 and origin 64 * (16 * pos + 2 * mv + 8) - 480 in Q10, step 1024. A
+// probe's origin is then the wide origin at (x - 4, y - 4) with candMvs plus
+// exactly (2 + dy, 2 + dx) whole samples (list 1: (2 - dy, 2 - dx)). The
+// subpel phase is unchanged, and every tap and row clamp acts on absolute
+// reference positions inside a bound (ref area) that no probe changes. So
+// each probe prediction is a window of one wide prediction, sample for
+// sample, at the same bilinear single-reference rounding. All error
+// conditions of the probe path are probe independent and are evaluated
+// here with the same statuses. x, y <= 65536 keeps every position within
+// scale_axis bounds for both forms.
+pri func decoder.rf_search_shift_ok() base.bool {
+    var li : base.u32[..= 2]
+    var slot : base.u32[..= 15]
+    if not this.refine.rf_compound {
+        return false
+    }
+    while li < 2 {
+        if this.refine.rf_ref[li] >= 7 {
+            return false
+        }
+        slot = this.fh.ref_frame_idx[this.refine.rf_ref[li]]
+        if (this.fh.ref_frame_width[slot] <> this.fh.frame_width) or
+                (this.fh.ref_frame_height[slot] <> this.fh.frame_height) {
+            return false
+        }
+        li += 1
+    }
+    return true
+}
+
+pri func decoder.rf_search_wide!(store: roslice base.u8, x: base.u32[..= 65536], y: base.u32[..= 65536],
+        w: base.u32, h: base.u32) base.status {
+    var status : base.status
+    var li : base.u32[..= 2]
+    var slot : base.u32[..= 15]
+    var cell : base.u32[..= 16]
+    var plane : base.u32[..= 2]
+    var off : base.u64
+    var stride : base.u32[..= 65536]
+    var first_x : base.u32
+    var first_y : base.u32
+    var last_x : base.u32
+    var last_y : base.u32
+    var pos_x : base.i32
+    var pos_y : base.i32
+    var x : base.i32
+    var y : base.i32
+    var step_x : base.u32
+    var step_y : base.u32
+
+    plane = this.refine.rf_plane
+    pos_x = ((args.x as base.i64) - 4) as base.i32
+    pos_y = ((args.y as base.i64) - 4) as base.i32
+    while li < 2 {
+        if this.refine.rf_ref[li] >= 7 {
+            return "#bad AV2 bitstream"
+        }
+        slot = this.fh.ref_frame_idx[this.refine.rf_ref[li]]
+        cell = this.fs.ref_cell[slot]
+        if (cell == this.fs.cur_cell) or (((this.fs.valid_slots >> slot) & 1) == 0) or (this.fh.ref_valid[slot] == 0) {
+            return "#bad AV2 bitstream"
+        }
+        stride = this.fs.stride[plane]
+        last_x = (this.fh.ref_mi_cols[slot] * MI_SIZE) >> this.refine.rf_sub_x
+        last_y = (this.fh.ref_mi_rows[slot] * MI_SIZE) >> this.refine.rf_sub_y
+        if (last_x == 0) or (last_x > stride) or (last_y == 0) or (last_y > this.fs.rows[plane]) {
+            return "#bad AV2 bitstream"
+        }
+        if (this.refine.ref_area_valid(list: li) == 0) or
+                (this.refine.ref_last_x(list: li) >= last_x) or (this.refine.ref_last_y(list: li) >= last_y) {
+            return "#bad AV2 call sequence"
+        }
+        first_x = this.refine.ref_first_x(list: li)
+        first_y = this.refine.ref_first_y(list: li)
+        last_x = this.refine.ref_last_x(list: li)
+        last_y = this.refine.ref_last_y(list: li)
+        off = this.fs.offset(cell: cell, plane: plane, x: 0, y: 0)
+        if off > args.store.length() {
+            return "#bad AV2 call sequence"
+        }
+        status = this.mc.scale_axis!(ref_extent: this.fh.ref_frame_width[slot], extent: this.fh.frame_width,
+                position: pos_x, mv: this.refine.rf_mv[li][1], subsampled: this.refine.rf_sub_x <> 0, prescaled: false)
+        if not status.is_ok() {
+            return status
+        }
+        x = this.mc.origin()
+        step_x = this.mc.step()
+        status = this.mc.scale_axis!(ref_extent: this.fh.ref_frame_height[slot], extent: this.fh.frame_height,
+                position: pos_y, mv: this.refine.rf_mv[li][0], subsampled: this.refine.rf_sub_y <> 0, prescaled: false)
+        if not status.is_ok() {
+            return status
+        }
+        y = this.mc.origin()
+        step_y = this.mc.step()
+        this.mc_pred.start_x[li] = ((((x as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+        this.mc_pred.start_y[li] = ((((y as base.i64) + 0x8000_0000) as base.u32) >> 10) ~mod- 0x20_0000
+        status = this.mc.predict!(src: args.store[off ..], stride: stride * 2,
+                first_x: first_x, first_y: first_y, last_x: last_x, last_y: last_y, x: x, y: y,
+                step_x: step_x, step_y: step_y, w: args.w, h: args.h, interp: BILINEAR,
+                compound: false, dst: this.mc_pred.pixels[li][..])
+        if not status.is_ok() {
+            return status
+        }
+        li += 1
+    }
+    return ok
+}
+
+pri func decoder.rf_find!(store: roslice base.u8, x: base.u32[..= 65792], y: base.u32[..= 65792],
+        w: base.u32, h: base.u32, i: base.u32, j: base.u32) base.status {
+    var status : base.status
+    var n : base.u32[..= 25]
+    var li : base.u32[..= 2]
+    var bw : base.u32[..= 136]
+    var ux : base.u32[..= 4]
+    var uy : base.u32[..= 4]
+    var o0 : base.u64
+    var o1 : base.u64
+    if this.refine.rf_plane == 0 {
+        if this.refine.rf_search {
+            status = this.refine.search_begin!(mv0_row: this.refine.rf_mv[0][0], mv0_col: this.refine.rf_mv[0][1],
+                    mv1_row: this.refine.rf_mv[1][0], mv1_col: this.refine.rf_mv[1][1], w: args.w, h: args.h,
+                    tip_pred: this.refine.rf_tip, switchable_refinemv: this.mv.syn_is_switchable_refinemv())
+            if not status.is_ok() {
+                return status
+            }
+            if (this.refine.search_state() == 1) and this.rf_search_shift_ok() and
+                    (args.x <= 65536) and (args.y <= 65536) {
+                // Shared-window search (P9). See rf_search_wide!.
+                bw = this.refine.search_wide_w()
+                status = this.rf_search_wide!(store: args.store, x: args.x, y: args.y,
+                        w: bw, h: this.refine.search_wide_h())
+                if not status.is_ok() {
+                    return status
+                }
+                while this.refine.search_state() == 1 {
+                    if n >= 25 {
+                        return "#bad AV2 call sequence"
+                    }
+                    n += 1
+                    ux = this.refine.search_try_dx2()
+                    uy = this.refine.search_try_dy2()
+                    // List 0 moves by (+dy, +dx), list 1 by (-dy, -dx).
+                    o0 = (((uy as base.u64) * (bw as base.u64)) + (ux as base.u64)) * 4
+                    o1 = ((((4 - uy) as base.u64) * (bw as base.u64)) + ((4 - ux) as base.u64)) * 4
+                    if o0 > 262144 {
+                        return "#bad AV2 call sequence"
+                    }
+                    if o1 > 262144 {
+                        return "#bad AV2 call sequence"
+                    }
+                    status = this.refine.search_feed!(pred0: this.mc_pred.pixels[0][o0 ..],
+                            pred1: this.mc_pred.pixels[1][o1 ..], stride: bw)
+                    if not status.is_ok() {
+                        return status
+                    }
+                }
+            }
+            while this.refine.search_state() == 1 {
+                if n >= 25 {
+                    return "#bad AV2 call sequence"
+                }
+                n += 1
+                status = this.rf_filter!(store: args.store, x: args.x, y: args.y, w: args.w, h: args.h,
+                        search: true, trial: true, area: true, prescaled: false, i: args.i, j: args.j)
+                if not status.is_ok() {
+                    return status
+                }
+                status = this.refine.search_feed!(pred0: this.mc_pred.pixels[0][..], pred1: this.mc_pred.pixels[1][..],
+                        stride: this.refine.search_region_w())
+                if not status.is_ok() {
+                    return status
+                }
+            }
+            status = this.refine.refine_mvs_from_search!(i: args.i, j: args.j, w: args.w, h: args.h)
+        } else {
+            status = this.refine.set_refine_mvs!(i: args.i, j: args.j, w: args.w, h: args.h,
+                    mv0_row: this.refine.rf_mv[0][0], mv0_col: this.refine.rf_mv[0][1],
+                    mv1_row: this.refine.rf_mv[1][0], mv1_col: this.refine.rf_mv[1][1], dx: 0, dy: 0)
+        }
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.refine.rf_use {
+        while li < 2 {
+            this.refine.rf_mv[li][0] = this.refine.refine_mv(i: args.i, j: args.j, plane: this.refine.rf_plane, list: li, comp: 0)
+            this.refine.rf_mv[li][1] = this.refine.refine_mv(i: args.i, j: args.j, plane: this.refine.rf_plane, list: li, comp: 1)
+            li += 1
+        }
+    }
+    return ok
+}

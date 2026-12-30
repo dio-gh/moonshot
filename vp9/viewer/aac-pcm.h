@@ -563,6 +563,10 @@ uint32_t aac_pcm_speakers(void);
 // A playback producer owns one ring or preview cache across all its loops.
 // Keep the original layout there, including across default endpoint changes.
 void aac_pcm_pin_worker_speakers(void);
+#ifdef WUFFS_VIEWER_WAVE
+void aac_pcm_pin_analysis_speakers(void);
+bool aac_pcm_analysis_worker(void);
+#endif
 
 #ifdef AAC_PCM_IMPLEMENTATION
 #ifndef COBJMACROS
@@ -617,6 +621,18 @@ static uint32_t aac_pcm_endpoint_speakers(void) {
 
 static __declspec(thread) bool aac_pcm_worker;
 static __declspec(thread) uint32_t aac_pcm_worker_mask;
+
+#ifdef WUFFS_VIEWER_WAVE
+// Only the dedicated analysis worker calls this. Never query or alter
+// a render device, including for a new layout in a chained stream.
+static __declspec(thread) bool aac_pcm_analysis;
+void aac_pcm_pin_analysis_speakers(void) {
+  aac_pcm_worker = true;
+  aac_pcm_worker_mask = 0x3FFFF;
+  aac_pcm_analysis = true;
+}
+bool aac_pcm_analysis_worker(void) { return aac_pcm_analysis; }
+#endif
 
 void aac_pcm_pin_worker_speakers(void) {
   aac_pcm_worker = true;
@@ -745,6 +761,9 @@ static inline const char* aac_pcm_output_for_speakers(struct aac_pcm_output* out
   bool mix = matrix && !matrix->identity;
   bool through = mix && aac_pcm_passes_through(channels, matrix->layout, speakers);
   if (through) mix = false;
+#ifdef WUFFS_VIEWER_WAVE
+  if (mix && aac_pcm_analysis_worker()) return "Waveform source layout cannot pass through.";
+#endif
   if (!channels || channels > AAC_PCM_MAX_CHANNELS ||
       (!mix && channels > AAC_PCM_MAX_OUTPUT_CHANNELS)) {
     return "Unsupported audio channel count.";

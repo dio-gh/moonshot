@@ -1,0 +1,468 @@
+// Owner: FH. Frame header (§5.18, §6.17), reference bookkeeping (§7.7, §7.8,
+// header-state part of §7.23) and film grain parameters (§5.18.10).
+//
+// Naming (STATUS.md rule 2): syntax elements keep their spec names; spec
+// CamelCase variables are snake_case. A variable whose snake_case spelling
+// collides with a syntax element gets the suffix "_var" (DfDeltaQ ->
+// df_delta_q_var). Flags are base.bool, flag arrays base.u8 (0 or 1).
+// "NONE" (§7.8 ClosestPast etc.) is stored as NONE_REF (255, a30).
+// RESTRICTED_OH (-1) order hints are stored as base.i32 -1.
+//
+// Files: c10 (this struct, constants), c20 (frame_header entry and
+// frame_header_info), c30 (§7.7, §7.8, order hints, primary ref choice,
+// §7.23 save/load), c40 (tile info), c50 (frame size, screen content,
+// intra bc, optical flow, quantization, segmentation, QM, lossless), c60
+// (deblocking, GDF, CDEF, LR, CCSO params), c70 (skip mode, global motion,
+// subexp descriptors), c80 (film grain config, grain parameter banks).
+//
+// See the "Interface" comment in c20 for the contract with other modules.
+
+// header_action values (what the caller does after parse_frame_header!).
+// FH_ACTION_TILES: tile group OBU; the §5.19 syntax after frame_header( )
+//   (bru_inactive check, tile_start_and_end_present_flag, ...) and the tile
+//   data follow at this.bits.position (TileNum = 0 for a first tile group).
+// FH_ACTION_BRIDGE: IsBridge; run tile_group_payload( 0 ) with tg_start 0
+//   and tg_end NumTiles - 1 (no tile data bytes), then wrapup.
+// FH_ACTION_WRAPUP: ShowExistingFrame, TIP_FRAME_AS_OUTPUT or bru_inactive;
+//   run decode_frame_wrapup( ) now (no tile data). For a tile group OBU
+//   with bru_inactive the rest of the OBU is trailing_bits (§5.19).
+// FH_ACTION_COPY: a later tile group OBU of the current frame (header copy
+//   skipped or no header present); tile group syntax follows as for TILES.
+pri const FH_ACTION_TILES : base.u32 = 0
+pri const FH_ACTION_BRIDGE : base.u32 = 1
+pri const FH_ACTION_WRAPUP : base.u32 = 2
+pri const FH_ACTION_COPY : base.u32 = 3
+
+// Bank indices of the film grain parameter store fg_bank (c80):
+// 0 ..= 16 save_grain_params( i ) slots i = 0 ..= NUM_REF_FRAMES (16),
+// 17 the current frame (film_grain_config + load_grain_model). The film
+// grain models of film grain OBUs (§5.14) are HL's (decoder.obu.fg).
+pri const FG_BANK_SAVED0 : base.u32 = 0
+pri const FG_BANK_CUR : base.u32 = 17
+pri const FG_BANKS : base.u32 = 18
+
+// Layout of one fg_bank row (base.i32 entries). Names are the syntax
+// elements of §5.18.10.1 / §5.18.10.2.
+pri const FG_APPLY_GRAIN : base.u32 = 0
+pri const FG_GRAIN_SEED : base.u32 = 1
+pri const FG_FGM_ID : base.u32 = 2
+pri const FG_CHROMA_SCALING_FROM_LUMA : base.u32 = 3
+pri const FG_NUM_Y_POINTS : base.u32 = 4
+pri const FG_POINT_Y_VALUE : base.u32 = 5  // [14]
+pri const FG_POINT_Y_SCALING : base.u32 = 19  // [14]
+pri const FG_NUM_CB_POINTS : base.u32 = 33
+pri const FG_POINT_CB_VALUE : base.u32 = 34  // [14]
+pri const FG_POINT_CB_SCALING : base.u32 = 48  // [14]
+pri const FG_NUM_CR_POINTS : base.u32 = 62
+pri const FG_POINT_CR_VALUE : base.u32 = 63  // [14]
+pri const FG_POINT_CR_SCALING : base.u32 = 77  // [14]
+pri const FG_GRAIN_SCALING_MINUS_8 : base.u32 = 91
+pri const FG_AR_COEFF_LAG : base.u32 = 92
+pri const FG_AR_COEFFS_Y : base.u32 = 93  // [24]
+pri const FG_AR_COEFFS_CB : base.u32 = 117  // [25]
+pri const FG_AR_COEFFS_CR : base.u32 = 142  // [25]
+pri const FG_AR_COEFF_SHIFT_MINUS_6 : base.u32 = 167
+pri const FG_GRAIN_SCALE_SHIFT : base.u32 = 168
+pri const FG_CB_MULT : base.u32 = 169
+pri const FG_CB_LUMA_MULT : base.u32 = 170
+pri const FG_CB_OFFSET : base.u32 = 171
+pri const FG_CR_MULT : base.u32 = 172
+pri const FG_CR_LUMA_MULT : base.u32 = 173
+pri const FG_CR_OFFSET : base.u32 = 174
+pri const FG_OVERLAP_FLAG : base.u32 = 175
+pri const FG_CLIP_TO_RESTRICTED_RANGE : base.u32 = 176
+pri const FG_FG_MC_IDENTITY : base.u32 = 177
+pri const FG_FILM_GRAIN_BLOCK_SIZE : base.u32 = 178
+pri const FG_LEN : base.u32 = 180
+
+pri struct frame_header(
+    // ---- bookkeeping (not spec variables) ----
+    // A frame header was parsed successfully for the current frame.
+    have_frame : base.bool,
+    header_action : base.u32[..= 3],
+    // Bit offset (in the src given to parse_frame_header!) just after the
+    // frame header.
+    end_bit_pos : base.u64,
+
+    // ---- §5.18.1 ----
+    // SeenFrameHeader and FirstPictureInTU are HL's decoder.obu
+    // seen_frame_header / first_picture_in_tu (shared state, §5.2.1).
+    count_frame_header_for_level_constraint : base.bool,
+    num_frame_header_bits : base.u64,
+    // §6.17.1. Retain the checked first group prefix only for multi-tile
+    // frames. The framing bit is excluded when comparing another group.
+    first_group_prefix : array[32768] base.u8,
+    // §5.19 is_first_tile_group / frame_header_present_flag of the tile
+    // group OBU given to parse_frame_header! (true for header-only OBUs).
+    is_first_tile_group : base.bool,
+    frame_header_present_flag : base.bool,
+    // The OBU was a tile group OBU (§5.2.1 is_tile_group( )).
+    in_tile_group : base.bool,
+
+    // OBU header values of the OBU carrying the frame header.
+    obu_type : base.u32[..= 31],
+    obu_tlayer_id : base.u32[..= 3],
+    obu_mlayer_id : base.u32[..= 7],
+
+    // ---- §5.18.2 ----
+    key_frame : base.bool,
+    is_regular : base.bool,
+    start_cvs : base.bool,
+    olk_encountered : base.bool,
+    // OlkRefresh[ mlayer ] (refresh_frame_flags bit masks).
+    olk_refresh : array[8] base.u32,
+    olk_tu_order_hint : base.i32,
+    is_bridge : base.bool,
+    cur_mfh_id : base.u32[..= 15],
+    seq_header_id_in_frame_header : base.u32,
+    // Default frame size (mfh_frame_*_minus_1[ cur_mfh_id ] as used by
+    // frame_size( )).
+    mfh_frame_width_minus_1_cur : base.u32[..= 0xFFFF],
+    mfh_frame_height_minus_1_cur : base.u32[..= 0xFFFF],
+    bridge_frame_ref_idx : base.u32[..= 15],
+    use_bru : base.bool,
+    bru_ref : base.u32[..= 6],
+    bru_inactive : base.bool,
+    show_existing_frame : base.bool,
+    frame_to_show_map_idx : base.u32[..= 15],
+    derive_sef_order_hint : base.bool,
+    sef_order_hint : base.u32,
+    restricted_prediction_switch : base.bool,
+    frame_is_inter : base.bool,
+    frame_type : base.u32[..= 3],
+    long_term_id : base.i32,
+    num_key_ref_frames : base.u32[..= 7],
+    ref_long_term_id : array[8] base.u32,
+    frame_is_intra : base.bool,
+    immediate_output_frame : base.bool,
+    implicit_output_frame : base.bool,
+    sb_size : base.u32[..= 18],
+    disable_cross_frame_cdf_init : base.bool,
+    frame_size_override_flag : base.bool,
+    order_hint : base.u32,
+    order_hint_lsbs : base.u32,
+    signal_primary_ref_frame : base.bool,
+    primary_ref_frame : base.u32[..= 8],
+    frame_mv_precision : base.u32[..= 7],
+    mv_precision : base.u32[..= 7],
+    allow_high_precision_mv : base.bool,
+    use_ref_frame_mvs : base.bool,
+    allow_intrabc : base.bool,
+    allow_global_intrabc : base.bool,
+    allow_local_intrabc : base.bool,
+    allow_df_sub_pu : base.bool,
+    bridge_frame_overwrite_flag : base.bool,
+    refresh_frame_flags : base.u32,
+    // AllowedFrames (-1 is stored as 0xFFFF_FFFF).
+    allowed_frames : base.u32,
+    explicit_ref_frame_map_var : base.bool,
+    num_total_refs : base.u32[..= 7],
+    ref_frame_idx : array[7] base.u32[..= 15],
+    num_same_ref_compound : base.u32[..= 3],
+    proj_step : base.u32[..= 2],
+    tmvp_sample_step_minus_1 : base.u32[..= 1],
+    // FrameDistance[ i ], OrderHints[ i ] for i < REFS_PER_FRAME.
+    frame_distance : array[7] base.i32,
+    order_hints : array[7] base.i32,
+    tip_interp_filter : base.u32[..= 4],
+    tip_global_mv : array[2] base.i32,
+    tip_frame_mode : base.u32[..= 2],
+    opfl_refine_type : base.u32[..= 3],
+    allow_tip_hole_fill : base.bool,
+    tip_global_wtd_index : base.u32[..= 7],
+    allow_screen_content_tools : base.bool,
+    force_integer_mv : base.bool,
+    max_drl_bits_minus_1 : base.u32[..= 5],
+    max_bvp_drl_bits_minus_1 : base.u32[..= 3],
+    use_qtr_precision_mv : base.bool,
+    use_per_block_mv_precision : base.bool,
+    is_filter_switchable : base.bool,
+    interpolation_filter : base.u32[..= 4],
+    // frame_enabled_motion_modes[ mode ], mode < MOTION_MODES.
+    frame_enabled_motion_modes : array[5] base.u8,
+    apply_deblocking_filter_tip : base.bool,
+    disable_cdf_update : base.bool,
+    has_both_refs : base.bool,
+
+    // ---- §7.7 / §7.8 ----
+    // Scores* arrays of §7.7 (NRanked <= NUM_REF_FRAMES entries).
+    n_ranked : base.u32[..= 16],
+    // mapOrderHint / mapBaseQIdx of §7.7 (scratch).
+    map_order_hint : array[16] base.i32,
+    map_base_q_idx : array[16] base.u32[..= 511],
+    scores_index : array[16] base.u32[..= 15],
+    scores_score : array[16] base.i32,
+    scores_order_hint : array[16] base.i32,
+    scores_distance : array[16] base.i32,
+    scores_base_q_idx : array[16] base.u32,
+    scores_layer : array[16] base.u32,
+    num_past_refs : base.u32[..= 7],
+    num_future_refs : base.u32[..= 7],
+    closest_past : base.u32,
+    closest_future : base.u32,
+    furthest_future : base.u32,
+    skip_seg_frame : base.u32,
+    orig_closest_future : base.u32,
+    orig_closest_past : base.u32,
+
+    // ---- primary reference / context set-up (set_primary_ref_frame_and_ctx)
+    derived_primary_ref_frame : base.u32[..= 8],
+    derived_secondary_ref_frame : base.u32[..= 8],
+    // Actions for other modules, in this order (see c20 "Interface"):
+    // CDF: if cdf_load, load_cdfs( cdf_load_slot ) and if cdf_blend
+    // blend_cdfs( cdf_blend_slot ); else if cdf_init_non_coeff,
+    // init_non_coeff_cdfs( ). Then if cdf_init_coeff, init_coeff_cdfs( )
+    // with base_q_idx.
+    cdf_load : base.bool,
+    cdf_load_slot : base.u32[..= 15],
+    cdf_blend : base.bool,
+    cdf_blend_slot : base.u32[..= 15],
+    cdf_init_non_coeff : base.bool,
+    cdf_init_coeff : base.bool,
+    // setup_past_independence( ) was invoked (TP: PrevSegmentIds = 0).
+    past_independence : base.bool,
+    // load_previous_segment_ids( ) from slot prev_segment_ids_slot
+    // (TP; the spec's conditions on segmentation_enabled and RefMiRows /
+    // RefMiCols are evaluated by FH into prev_segment_ids_copy).
+    load_prev_segment_ids : base.bool,
+    prev_segment_ids_copy : base.bool,
+    prev_segment_ids_slot : base.u32[..= 15],
+    // SegmentIds[ ][ ] = 0 (TIP output / bru_inactive / bridge paths).
+    zero_segment_ids : base.bool,
+    // PrevSegmentIds[ ][ ] = 0 (TIP output path).
+    zero_prev_segment_ids : base.bool,
+    // MV module processes requested by the header (§7.9, §7.10).
+    run_motion_field_estimation : base.bool,
+    run_fill_tpl_mvs_sample_gap : base.bool,
+    run_setup_tip_motion_field : base.bool,
+    // PrevGmParams[ ref ][ i ].
+    prev_gm_params : array[7] array[6] base.i32,
+
+    // ---- deferred output actions (OUT module; see c20 "Interface") ----
+    // 0: none, 1: flush_implicit_output_frames( 0 ), 2: ...( 1 ).
+    pending_flush : base.u32[..= 2],
+    // RefValid bit mask in effect when the flush was invoked.
+    pending_flush_ref_valid : base.u32,
+    pending_flush_olk_tu_order_hint : base.i32,
+    // Slots i (ascending) for which the restricted switch loop called
+    // output_frame_buffers( i ) when is_frame_eligible_for_output( i ).
+    pending_restrict_mask : base.u32,
+    pending_restrict_ref_valid : base.u32,
+    // RefOrderHint[ i ] before RESTRICTED_OH was assigned.
+    pre_restrict_order_hint : array[16] base.i32,
+    // reset_qm( ) is called directly (HL's decoder.reset_qm!).
+    // activate_layer_configuration_record( id ) request (HL), 0 = none.
+    activate_lcr : base.bool,
+    activate_lcr_id : base.u32[..= 7],
+
+    // ---- §5.18.4 frame size ----
+    frame_width : base.u32[..= 65536],
+    frame_height : base.u32[..= 65536],
+    frame_width_minus_1 : base.u32,
+    frame_height_minus_1 : base.u32,
+    found_ref : base.bool,
+    mi_cols : base.u32[..= 16384],
+    mi_rows : base.u32[..= 16384],
+    crop_left : base.u32,
+    crop_top : base.u32,
+    crop_width : base.u32,
+    crop_height : base.u32,
+
+    // ---- §5.18.7.2 tile info ----
+    reuse_tile_info : base.bool,
+    uniform_tile_spacing_flag : base.bool,
+    // Frame superblock grid (sbCols / sbRows of tile_info, SbSize units).
+    sb_cols : base.u32,
+    sb_rows : base.u32,
+    // sbColStarts / sbRowStarts and sbShift2 of tile_info (c40 scratch).
+    sb_col_starts : array[65] base.u32[..= 16384],
+    sb_row_starts : array[65] base.u32[..= 16384],
+    tile_sb_shift : base.u32[..= 6],
+    tile_cols : base.u32[..= 64],
+    tile_rows : base.u32[..= 64],
+    tile_cols_log2 : base.u32[..= 6],
+    tile_rows_log2 : base.u32[..= 6],
+    // MiColStarts[ i ] for i <= TileCols, MiRowStarts[ i ] for i <= TileRows.
+    mi_col_starts : array[65] base.u32[..= 16384],
+    mi_row_starts : array[65] base.u32[..= 16384],
+    context_update_tile_id : base.u32[..= 4095],
+    tile_size_bytes : base.u32[..= 4],
+
+    // ---- §5.18.6 quantization ----
+    base_q_idx : base.u32[..= 511],
+    // DeltaQYDc etc. (read_delta_q is su(7)).
+    delta_q_y_dc : base.i32[-64 ..= 63],
+    delta_q_u_dc : base.i32[-64 ..= 63],
+    delta_q_u_ac : base.i32[-64 ..= 63],
+    delta_q_v_dc : base.i32[-64 ..= 63],
+    delta_q_v_ac : base.i32[-64 ..= 63],
+    diff_uv_delta : base.bool,
+    using_qmatrix : base.bool,
+    pic_qm_num_minus_1 : base.u32[..= 3],
+    qm_y : array[4] base.u32[..= 15],
+    qm_u : array[4] base.u32[..= 15],
+    qm_v : array[4] base.u32[..= 15],
+    // SegQMLevel[ plane ][ segmentId ].
+    seg_qm_level : array[3] array[16] base.u32[..= 15],
+    delta_q_present : base.bool,
+    delta_q_res : base.u32[..= 3],
+    coded_lossless : base.bool,
+    has_lossless_segment : base.bool,
+    lossless_array : array[16] base.u8,
+    allow_tcq : base.bool,
+    allow_parity_hiding : base.bool,
+
+    // ---- §5.18.7.1 segmentation ----
+    segmentation_enabled : base.bool,
+    reuse_seg_info : base.bool,
+    segmentation_update_map : base.bool,
+    segmentation_temporal_update : base.bool,
+    // FeatureEnabled[ i ][ j ] and FeatureData[ i ][ j ].
+    feature_enabled : array[16] array[3] base.u8,
+    feature_data : array[16] array[3] base.i32,
+    seg_id_pre_skip : base.bool,
+    last_active_seg_id : base.u32[..= 15],
+
+    // ---- §5.18.5.2 deblocking ----
+    apply_deblocking_filter : array[4] base.u8,
+    df_delta_q_present : array[4] base.u8,
+    df_delta_q : array[4] base.u32,
+    // DfDeltaQ[ i ].
+    df_delta_q_var : array[4] base.i32,
+
+    // ---- §5.18.7.9 GDF ----
+    gdf_frame_enable : base.bool,
+    gdf_blk_size : base.u32[..= 256],
+    gdf_per_block : base.bool,
+    gdf_pic_qc_idx : base.u32[..= 3],
+    gdf_pic_scale_idx : base.u32[..= 3],
+    gdf_pix_scale : base.u32[..= 4],
+
+    // ---- §5.18.7.10 CDEF ----
+    cdef_frame_enable : base.bool,
+    cdef_damping : base.u32[..= 6],
+    cdef_strengths : base.u32[..= 8],
+    cdef_on_skip_txfm_frame_enable : base.bool,
+    cdef_y_pri_strength : array[8] base.u32[..= 15],
+    cdef_y_sec_strength : array[8] base.u32[..= 4],
+    cdef_uv_pri_strength : array[8] base.u32[..= 15],
+    cdef_uv_sec_strength : array[8] base.u32[..= 4],
+
+    // ---- §5.18.7.11 loop restoration ----
+    frame_restoration_type : array[3] base.u32[..= 3],
+    uses_lr : base.bool,
+    frame_filters_on : array[3] base.u8,
+    temporal_pred_flag : array[3] base.u8,
+    // rst_ref_pic_idx as read for each plane.
+    rst_ref_pic_idx : array[3] base.u32[..= 7],
+    num_filter_classes : base.u32[..= 16],
+    num_filter_classes_idx : base.u32[..= 7],
+    // SubclassLookup is Pc_Wiener_Sub_Classify2[ subclass_lookup_set ]
+    // [ num_filter_classes_idx ] (§5.18.7.11).
+    subclass_lookup_set : base.u32[..= 3],
+    loop_restoration_size : array[3] base.u32[..= 512],
+    // FrameLrWienerNs[ plane ][ class ][ coeff ].
+    frame_lr_wiener_ns : array[3] array[16] array[18] base.i8,
+    // Slot 0 of RefLrWienerNs[ plane ][ c ] while reading frame filters
+    // (§5.20.10.6 with readFrameFilters = 1; tiles reset the bank).
+    lr_bank0 : array[18] base.i8,
+
+    // ---- §5.18.7.12 CCSO ----
+    ccso_frame_flag : base.bool,
+    ccso_luma_size_log2 : base.u32[..= 8],
+    ccso_planes : array[3] base.u8,
+    reuse_ccso : array[3] base.u8,
+    sb_reuse_ccso : array[3] base.u8,
+    ccso_ref_idx : array[3] base.u32[..= 7],
+    ccso_bo_only : array[3] base.u8,
+    ccso_scale_idx : array[3] base.u32[..= 3],
+    ccso_quant_idx : array[3] base.u32[..= 3],
+    ccso_ext_filter : array[3] base.u32[..= 7],
+    ccso_edge_clf : array[3] base.u32[..= 1],
+    ccso_max_band_log2 : array[3] base.u32[..= 7],
+    // CcsoFilterOffset[ plane ][ band ][ d0 ][ d1 ].
+    ccso_filter_offset : array[3] array[64] array[3] array[3] base.i8,
+
+    // ---- §5.18.8 ----
+    tx_mode : base.u32[..= 2],
+    reference_select : base.bool,
+    skip_mode_frame : array[2] base.u32[..= 1],
+    skip_mode_present : base.bool,
+    allow_bawp : base.bool,
+    allow_warpmv_mode : base.bool,
+    reduced_tx_set : base.u32[..= 3],
+
+    // ---- §5.18.9 global motion ----
+    use_global_motion : base.bool,
+    gm_type : array[7] base.u32[..= 3],
+    gm_params : array[7] array[6] base.i32,
+
+    // ---- §5.18.10 film grain (c80) ----
+    // The current frame's film_grain_config( ) and loaded model are
+    // fg_bank[ FG_BANK_CUR ]; apply_grain mirrors its FG_APPLY_GRAIN entry.
+    apply_grain : base.bool,
+
+    // ---- per reference slot state (§7.23), i < NUM_REF_FRAMES ----
+    // FrameCounter of §7.23; frame_counter_started is false before the
+    // first invocation.
+    frame_counter : base.u32,
+    frame_counter_started : base.bool,
+    ref_valid : array[16] base.u8,
+    ref_frame_type : array[16] base.u32[..= 3],
+    ref_frame_width : array[16] base.u32[..= 65536],
+    ref_frame_height : array[16] base.u32[..= 65536],
+    ref_crop_width : array[16] base.u32,
+    ref_crop_height : array[16] base.u32,
+    ref_crop_left : array[16] base.u32,
+    ref_crop_top : array[16] base.u32,
+    ref_mi_cols : array[16] base.u32[..= 16384],
+    ref_mi_rows : array[16] base.u32[..= 16384],
+    ref_subsampling_x : array[16] base.u32[..= 1],
+    ref_subsampling_y : array[16] base.u32[..= 1],
+    // RefLongTermId[ i ] (suffix _var: the syntax element ref_long_term_id
+    // above has the same snake_case name).
+    ref_long_term_id_var : array[16] base.i32,
+    ref_output_order : array[16] base.u64,
+    ref_bit_depth : array[16] base.u32[..= 10],
+    ref_num_planes : array[16] base.u32[..= 3],
+    ref_film_grain_present : array[16] base.u8,
+    // RefImplicitOutputFrame ever written for the slot (§7.21.4 note).
+    ref_implicit_output_written : array[16] base.u8,
+    ref_implicit_output_frame : array[16] base.u8,
+    ref_immediate_output_frame : array[16] base.u8,
+    ref_order_hint : array[16] base.i32,
+    ref_order_hint_lsbs : array[16] base.u32,
+    ref_base_q_idx : array[16] base.u32[..= 511],
+    ref_delta_q_u_ac : array[16] base.i32[-64 ..= 63],
+    ref_delta_q_v_ac : array[16] base.i32[-64 ..= 63],
+    ref_frame_filters_on : array[16] array[3] base.u8,
+    ref_num_filter_classes : array[16] base.u32[..= 16],
+    ref_counter : array[16] base.u32,
+    ref_num_total_refs : array[16] base.u32[..= 7],
+    ref_tlayer_id : array[16] base.u32[..= 3],
+    ref_mlayer_id : array[16] base.u32[..= 7],
+    saved_order_hints : array[16] array[7] base.i32,
+    saved_gm_params : array[16] array[7] array[6] base.i32,
+    // RefFrameLrWienerNs[ i ][ plane ][ class ][ coeff ].
+    ref_frame_lr_wiener_ns : array[16] array[3] array[16] array[18] base.i8,
+    // save_ccso_params( i, plane ) storage (CcsoBlks is TP/LF owned).
+    saved_ccso_luma_size_log2 : array[16] array[3] base.u32[..= 8],
+    saved_ccso_planes : array[16] array[3] base.u8,
+    saved_ccso_scale_idx : array[16] array[3] base.u32[..= 3],
+    saved_ccso_bo_only : array[16] array[3] base.u8,
+    saved_ccso_quant_idx : array[16] array[3] base.u32[..= 3],
+    saved_ccso_ext_filter : array[16] array[3] base.u32[..= 7],
+    saved_ccso_max_band_log2 : array[16] array[3] base.u32[..= 7],
+    saved_ccso_edge_clf : array[16] array[3] base.u32[..= 1],
+    saved_ccso_filter_offset : array[16] array[3] array[64] array[3] array[3] base.i8,
+
+    // ---- film grain parameter banks (layout FG_*, banks FG_BANK_*) ----
+    fg_bank : array[18] array[180] base.i32,
+)
+
+// SeenFrameHeader = 0 at the end of tile_group_payload (§5.20.1); TP (or
+// the frame driver) calls this after the last tile of a frame. The
+// temporal delimiter part (§5.5) is done by HL.
+pri func decoder.fh_end_of_frame!() {
+    this.obu.seen_frame_header = false
+}

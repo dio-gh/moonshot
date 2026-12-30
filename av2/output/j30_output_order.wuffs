@@ -1,0 +1,304 @@
+// AV2 1.0 §7.21.1 and §7.21.3–6. One context per extended-layer
+// stream. Slots 0..15 are references and 16 names the current frame.
+// A batch holds at most 16 distinct implicit frames and one explicit
+// invocation. Consume the batch before changing any referenced slot.
+// An application may suppress individual outputs based on layer policy.
+pub struct output_order?(
+    count : base.u32,
+    picture_slot : array[17] base.u8,
+    grain_slot : array[17] base.u8,
+    refs : base.u32,
+    layers : base.u64,
+    now_hint : base.u64,
+    now_identity : base.u64,
+    now_output : base.bool,
+    written : array[16] base.bool,
+    valid : array[16] base.bool,
+    restricted : array[16] base.bool,
+    implicit : array[16] base.bool,
+    immediate : array[16] base.bool,
+    shown : array[16] base.bool,
+    identity : array[16] base.u64,
+    hint : array[16] base.u64,
+    layer : array[16] base.u64,
+    stored_order : array[16] base.u64,
+)
+
+// The caller supplies unwrapped OrderHint, the current FrameCounter,
+// max_mlayer_id and NumRefFrames. Reserve headroom for embedded layers
+// and 16 successor checks. Reference records survive a new invocation.
+pub func output_order.begin!(frame_counter: base.u64, order_hint: base.u64,
+        layer: base.u32, max_layer: base.u32, num_refs: base.u32) base.status {
+    this.count = 0
+    this.refs = 0
+    if (args.layer > args.max_layer) or (args.max_layer > 7) or
+            (args.num_refs == 0) or (args.num_refs > 16) {
+        return "#bad AV2 bitstream"
+    }
+    if args.order_hint > 0x1FFFFFFFFFFFFFFC {
+        return "#AV2 limit exceeded"
+    }
+    this.layers = (args.max_layer as base.u64) + 1
+    this.now_hint = 8 ~mod+ ((args.order_hint ~mod* this.layers) ~mod+ (args.layer as base.u64))
+    this.now_identity = args.frame_counter
+    this.now_output = false
+    this.refs = args.num_refs
+    return ok
+}
+
+// After consuming any batch from before_refresh, record the corresponding
+// §7.23 update. Multiple writes of one FrameCounter share output history.
+// restricted denotes RESTRICTED_OH, for which a numeric hint is unused.
+pub func output_order.store!(slot: base.u32, frame_counter: base.u64,
+        order_hint: base.u64, layer: base.u32, max_layer: base.u32,
+        valid: base.bool, restricted: base.bool, implicit: base.bool, immediate: base.bool) base.status {
+    var i : base.u32
+    var emitted : base.bool
+
+    if (this.refs == 0) or (args.slot >= 16) {
+        return "#bad AV2 call sequence"
+    }
+    if (args.layer > args.max_layer) or (args.max_layer > 7) {
+        return "#bad AV2 bitstream"
+    }
+    if args.order_hint > 0x1FFFFFFFFFFFFFFC {
+        return "#AV2 limit exceeded"
+    }
+    emitted = this.now_output and (args.frame_counter == this.now_identity)
+    while i < 16 {
+        if this.written[i] and this.shown[i] and (this.identity[i] == args.frame_counter) {
+            emitted = true
+        }
+        i += 1
+    }
+    if args.slot >= 16 {
+        return "#bad AV2 call sequence"
+    }
+    this.written[args.slot] = true
+    this.valid[args.slot] = args.valid
+    this.restricted[args.slot] = args.restricted
+    this.implicit[args.slot] = args.implicit
+    this.immediate[args.slot] = args.immediate
+    this.shown[args.slot] = emitted
+    this.identity[args.slot] = args.frame_counter
+    this.hint[args.slot] = args.order_hint
+    this.layer[args.slot] = args.layer as base.u64
+    this.stored_order[args.slot] = (args.order_hint ~mod* ((args.max_layer as base.u64) + 1)) ~mod+ (args.layer as base.u64)
+    return ok
+}
+
+pub func output_order.invalidate!(slot: base.u32) base.status {
+    if args.slot >= 16 {
+        return "#bad AV2 call sequence"
+    }
+    this.valid[args.slot] = false
+    return ok
+}
+
+// §5.18.1 restricted prediction switch. First drain the affected
+// eligible slot via before_refresh. Its stored ordering stays intact.
+pub func output_order.mark_restricted!(slot: base.u32) base.status {
+    if args.slot >= 16 {
+        return "#bad AV2 call sequence"
+    }
+    this.restricted[args.slot] = true
+    return ok
+}
+
+pri func output_order.eligible(slot: base.u32[..= 15]) base.bool {
+    return this.written[args.slot] and this.valid[args.slot] and this.implicit[args.slot] and
+            (not this.shown[args.slot]) and (not this.restricted[args.slot])
+}
+
+pri func output_order.order(slot: base.u32[..= 15]) base.u64 {
+    // Bias dynamic orderings by eight, preserving signed RESTRICTED_OH
+    // (-1) for explicit SEF. Restricted slots are never implicit outputs.
+    if this.restricted[args.slot] {
+        return (8 ~mod- this.layers) ~mod+ this.layer[args.slot]
+    }
+    return 8 ~mod+ ((this.hint[args.slot] ~mod* this.layers) ~mod+ this.layer[args.slot])
+}
+
+// A mixed SEF uses stored pixels and current grain. It does not consume
+// the original frame's eligibility. A normal invocation consumes aliases.
+pri func output_order.emit!(slot: base.u32[..= 16], mixed: base.bool) base.bool {
+    var i : base.u32
+    var id : base.u64
+    var n : base.u32
+
+    n = this.count
+    if n >= 17 {
+        return false
+    }
+    this.picture_slot[n] = args.slot as base.u8
+    this.grain_slot[n] = args.slot as base.u8
+    this.count = n + 1
+    if args.mixed {
+        this.grain_slot[n] = 16
+        return true
+    }
+    id = this.now_identity
+    if args.slot < 16 {
+        id = this.identity[args.slot]
+    }
+    if id == this.now_identity {
+        this.now_output = true
+    }
+    while i < 16 {
+        if this.written[i] and (this.identity[i] == id) {
+            this.shown[i] = true
+        }
+        i += 1
+    }
+    return true
+}
+
+// §7.21.6 selects the first strictly lower ordering. §7.21.3 then
+// continues through consecutive occupied orderings, including ties.
+pri func output_order.buffers!(slot: base.u32[..= 16], mixed: base.bool) base.status {
+    var key : base.u64
+    var first : base.u64
+    var choice : base.u32
+    var i : base.u32
+    var k : base.u32
+    var did : base.bool
+    var added : base.bool
+
+    key = this.now_hint
+    if (args.slot < 16) and (not args.mixed) {
+        key = this.order(slot: args.slot)
+    }
+    while k < 16 {
+        choice = 16
+        first = key
+        i = 0
+        while i < 16 {
+            if i >= this.refs {
+                break
+            }
+            if this.eligible(slot: i) and (this.order(slot: i) < first) {
+                choice = i
+                first = this.order(slot: i)
+            }
+            i += 1
+        }
+        if choice >= 16 {
+            break
+        }
+        added = this.emit!(slot: choice, mixed: false)
+        if not added {
+            return "#bad AV2 call sequence"
+        }
+        k ~mod+= 1
+    }
+    added = this.emit!(slot: args.slot, mixed: args.mixed)
+    if not added {
+        return "#bad AV2 call sequence"
+    }
+
+    k = 0
+    while k < 16 {
+        if k >= this.refs {
+            break
+        }
+        key ~mod+= 1
+        i = 0
+        did = false
+        while i < 16 {
+            if i >= this.refs {
+                break
+            }
+            if this.eligible(slot: i) and (this.order(slot: i) == key) {
+                added = this.emit!(slot: i, mixed: false)
+                if not added {
+                    return "#bad AV2 call sequence"
+                }
+                did = true
+            }
+            i ~mod+= 1
+        }
+        if not did {
+            break
+        }
+        k ~mod+= 1
+    }
+    return ok
+}
+
+// Invoke before overwriting a reference in §7.23.
+pub func output_order.before_refresh!(slot: base.u32) base.status {
+    var result : base.status
+    this.count = 0
+    if (this.refs == 0) or (args.slot >= 16) {
+        return "#bad AV2 call sequence"
+    }
+    if this.eligible(slot: args.slot) {
+        result = this.buffers!(slot: args.slot, mixed: false)
+        return result
+    }
+    return ok
+}
+
+pub func output_order.show_current!() base.status {
+    var result : base.status
+    this.count = 0
+    if this.refs == 0 {
+        return "#bad AV2 call sequence"
+    }
+    if this.now_output {
+        return ok
+    }
+    result = this.buffers!(slot: 16, mixed: false)
+    return result
+}
+
+pub func output_order.show_existing!(slot: base.u32, derive_order_hint: base.bool) base.status {
+    var result : base.status
+    this.count = 0
+    if (this.refs == 0) or (args.slot >= this.refs) or (args.slot >= 16) {
+        return "#bad AV2 call sequence"
+    }
+    if (not this.written[args.slot]) or (not this.valid[args.slot]) {
+        return "#missing AV2 reference frame"
+    }
+    if args.derive_order_hint and (this.shown[args.slot] or this.implicit[args.slot] or
+            this.immediate[args.slot]) {
+        return "#bad AV2 bitstream"
+    }
+    result = this.buffers!(slot: args.slot, mixed: not args.derive_order_hint)
+    return result
+}
+
+// §7.21.5 scans all 16 entries, including references recorded under a
+// different embedded-layer limit. The last equal minimum wins the tie.
+pub func output_order.flush!(limit: base.bool, olk_order_hint: base.u64) base.status {
+    var first : base.u64
+    var choice : base.u32
+    var i : base.u32
+    var k : base.u32
+    var added : base.bool
+
+    this.count = 0
+    while k < 16 {
+        i = 0
+        choice = 16
+        while i < 16 {
+            if this.eligible(slot: i) and ((choice == 16) or (this.stored_order[i] <= first)) and
+                    ((not args.limit) or (this.hint[i] < args.olk_order_hint)) {
+                choice = i
+                first = this.stored_order[i]
+            }
+            i += 1
+        }
+        if choice >= 16 {
+            break
+        }
+        added = this.emit!(slot: choice, mixed: false)
+        if not added {
+            return "#bad AV2 call sequence"
+        }
+        k ~mod+= 1
+    }
+    return ok
+}
+

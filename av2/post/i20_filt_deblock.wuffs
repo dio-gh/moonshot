@@ -1,0 +1,1307 @@
+// AV2 1.0 §7.17 Deblocking filter process.
+//
+// Arithmetic notes. Wuffs has no signed shifts, so the signed quantities of
+// §7.17.7 (deltaM2, diffNeg, diffPos) are carried as a sign flag plus an
+// unsigned magnitude, and Round2 of a negative value -v is computed exactly
+// as -((v + 2^(n-1) - 1) >> n) (floor division). Sample positions are u64
+// element indices built with modular arithmetic: all true values are far
+// below 2^40 for validated geometry, so the modular forms are exact, and any
+// index that would be negative wraps to a huge value that the bounds-checked
+// accessors treat as out of range.
+//
+// The signed setter inputs and side threshold sum are i64. This keeps
+// comparisons against positive u32 literals signed in the C backend.
+
+// set_deblock_params? records the frame header values used by §7.17.
+//  - apply_mask: bit i is apply_deblocking_filter[ i ] (§5.18.5.2).
+//  - df_delta_q_0 .. 3: DfDeltaQ[ 0 .. 3 ] after the §5.18.5.2 derivation,
+//    each in [-16, 15].
+//  - allow_df_sub_pu, frame_is_intra (FrameIsIntra), enable_sdp.
+//  - base_q_idx (<= MaxQ) and delta_q_present.
+//  - delta_q_u_ac, delta_q_v_ac, base_uv_ac_delta_q: DeltaQUAc, DeltaQVAc
+//    and BaseUVAcDeltaQ, each in [-512, 511].
+// set_frame_geometry? must be called first (the strength lookup depends on
+// BitDepth and MaxQ).
+pub func filt_loop_filter.set_deblock_params?(
+        apply_mask: base.u32,
+        df_delta_q_0: base.i64, df_delta_q_1: base.i64,
+        df_delta_q_2: base.i64, df_delta_q_3: base.i64,
+        allow_df_sub_pu: base.bool, frame_is_intra: base.bool, enable_sdp: base.bool,
+        base_q_idx: base.u32, delta_q_present: base.bool,
+        delta_q_u_ac: base.i64, delta_q_v_ac: base.i64, base_uv_ac_delta_q: base.i64) {
+    var status : base.status
+    status = this.set_deblock_params_sync!(apply_mask: args.apply_mask,
+            df_delta_q_0: args.df_delta_q_0, df_delta_q_1: args.df_delta_q_1,
+            df_delta_q_2: args.df_delta_q_2, df_delta_q_3: args.df_delta_q_3,
+            allow_df_sub_pu: args.allow_df_sub_pu, frame_is_intra: args.frame_is_intra,
+            enable_sdp: args.enable_sdp, base_q_idx: args.base_q_idx,
+            delta_q_present: args.delta_q_present, delta_q_u_ac: args.delta_q_u_ac,
+            delta_q_v_ac: args.delta_q_v_ac, base_uv_ac_delta_q: args.base_uv_ac_delta_q)
+    return status
+}
+
+pri func filt_loop_filter.set_deblock_params_sync!(
+        apply_mask: base.u32,
+        df_delta_q_0: base.i64, df_delta_q_1: base.i64,
+        df_delta_q_2: base.i64, df_delta_q_3: base.i64,
+        allow_df_sub_pu: base.bool, frame_is_intra: base.bool, enable_sdp: base.bool,
+        base_q_idx: base.u32, delta_q_present: base.bool,
+        delta_q_u_ac: base.i64, delta_q_v_ac: base.i64, base_uv_ac_delta_q: base.i64) base.status {
+    var du : base.i64[-1024 ..= 1022]
+    var dv : base.i64[-1024 ..= 1022]
+
+    this.have_deblock = false
+    if not this.have_geometry {
+        return "#filt not configured"
+    }
+    if args.apply_mask > 15 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_0 < -16 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_0 > 15 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_1 < -16 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_1 > 15 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_2 < -16 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_2 > 15 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_3 < -16 {
+        return "#filt bad argument"
+    }
+    if args.df_delta_q_3 > 15 {
+        return "#filt bad argument"
+    }
+    if args.base_q_idx > this.max_q {
+        return "#filt bad argument"
+    }
+    if args.delta_q_u_ac < -512 {
+        return "#filt bad argument"
+    }
+    if args.delta_q_u_ac > 511 {
+        return "#filt bad argument"
+    }
+    if args.delta_q_v_ac < -512 {
+        return "#filt bad argument"
+    }
+    if args.delta_q_v_ac > 511 {
+        return "#filt bad argument"
+    }
+    if args.base_uv_ac_delta_q < -512 {
+        return "#filt bad argument"
+    }
+    if args.base_uv_ac_delta_q > 511 {
+        return "#filt bad argument"
+    }
+    this.df_apply = args.apply_mask
+    this.df_delta_q_biased[0] = (args.df_delta_q_0 + 16) as base.u8
+    this.df_delta_q_biased[1] = (args.df_delta_q_1 + 16) as base.u8
+    this.df_delta_q_biased[2] = (args.df_delta_q_2 + 16) as base.u8
+    this.df_delta_q_biased[3] = (args.df_delta_q_3 + 16) as base.u8
+    this.allow_df_sub_pu = args.allow_df_sub_pu
+    this.frame_is_intra = args.frame_is_intra
+    this.enable_sdp = args.enable_sdp
+    this.base_q_idx = args.base_q_idx.min(no_more_than: 351)
+    this.delta_q_present = args.delta_q_present
+    du = args.delta_q_u_ac + args.base_uv_ac_delta_q
+    dv = args.delta_q_v_ac + args.base_uv_ac_delta_q
+    this.df_delta_u_biased = (du + 1024) as base.u32
+    this.df_delta_v_biased = (dv + 1024) as base.u32
+    this.build_df_lut!()
+    this.have_deblock = true
+    return ok
+}
+
+// set_segment_alt_q? records seg_feature_active_idx( segment_id,
+// SEG_LVL_ALT_Q ) and FeatureData[ segment_id ][ SEG_LVL_ALT_Q ] (in
+// [-1023, 1023]) for get_qindex( ) (§7.14.2) as used by §7.17.6.
+// set_frame_geometry? clears all segments to inactive.
+pub func filt_loop_filter.set_segment_alt_q?(segment_id: base.u32, active: base.bool, data: base.i64) {
+    var status : base.status
+    status = this.set_segment_alt_q_sync!(segment_id: args.segment_id, active: args.active,
+            data: args.data)
+    return status
+}
+
+pri func filt_loop_filter.set_segment_alt_q_sync!(segment_id: base.u32, active: base.bool, data: base.i64) base.status {
+    if args.segment_id >= 16 {
+        return "#filt bad argument"
+    }
+    if args.data < -1023 {
+        return "#filt bad argument"
+    }
+    if args.data > 1023 {
+        return "#filt bad argument"
+    }
+    this.seg_alt_q_biased[args.segment_id] = (args.data + 1024) as base.u16
+    if args.active {
+        this.seg_alt_q_mask |= (1 as base.u32) << args.segment_id
+    } else {
+        this.seg_alt_q_mask &= 0xFFFF_FFFF ^ ((1 as base.u32) << args.segment_id)
+    }
+    return ok
+}
+
+// build_df_lut! tabulates the §7.17.5 outputs as a function of lvl:
+//   qThr = Round2( get_q( lvl, 0 ), QUANT_TABLE_BITS ) >> 6
+//   qInd = Clip3( 0, MAX_SIDE_TABLE - 1, lvl - 24 * (BitDepth - 8) )
+//   side = Max( Side_Thresholds[ qInd ] + (1 << (12 - BitDepth)), 0 ) >>
+//          ( 13 - BitDepth )
+// for lvl = li - FILT_LVL_BIAS, li in [0, FILT_LVL_COUNT).
+pri func filt_loop_filter.build_df_lut!() {
+    var li : base.u32
+    var t : base.u32[..= 1000]
+    var q : base.u32[..= 351]
+    var g : base.u32[..= 0x4000_0000]
+    var qt : base.u32[..= 0x20_0001]
+    var m : base.u32[..= 23]
+    var e : base.u32[..= 14]
+    var bd_off : base.u32[..= 96]
+    var q_ind : base.u32[..= 295]
+    var add : base.u32[..= 16]
+    var sti : base.i64[-40000 ..= 40000]
+    var side : base.u32[..= 40000]
+
+    bd_off = 24 * this.bd8
+    add = (1 as base.u32) << (4 - this.bd8)
+    li = 0
+    while li < 600 {
+        // get_q( lvl, 0 ) of §7.14.2.
+        if li == 128 {
+            g = FILT_AC_QLOOKUP[0] as base.u32
+        } else {
+            q = 1
+            if li > 128 {
+                t = li - 128
+                q = t.min(no_more_than: this.max_q)
+                if q < 1 {
+                    q = 1
+                }
+            }
+            if q < 25 {
+                g = FILT_AC_QLOOKUP[q] as base.u32
+            } else {
+                m = (q - 1) % 24
+                e = (q - 1) / 24
+                g = (FILT_AC_QLOOKUP[m + 1] as base.u32) << e
+            }
+        }
+        // Round2( g, QUANT_TABLE_BITS ) >> 6 == (g + 4) >> 9.
+        qt = (g + 4) >> 9
+        this.lut_q_thr[li] = qt.min(no_more_than: 0xFFFF) as base.u16
+
+        // qInd and side.
+        q_ind = 0
+        if li >= (128 + bd_off) {
+            t = li - (128 + bd_off)
+            q_ind = t.min(no_more_than: 295)
+        }
+        sti = (FILT_SIDE_THRESHOLDS[q_ind] as base.i64) + (add as base.i64)
+        side = 0
+        if sti > 0 {
+            side = (sti as base.u32) >> (5 - this.bd8)
+        }
+        this.lut_side[li] = side as base.u16
+        li += 1
+    }
+}
+
+// df_lvl_index implements §7.17.6 (with get_qindex( 0, segment ) of §7.14.2
+// and CurrentQIndex = qindex) and returns lvlSeg + FILT_LVL_BIAS.
+//  - qindex: LumaQIndex or ChromaQIndex at the position.
+//  - segment: SegmentIds or ChromaSegmentIds at the position.
+//  - delta_b: delta + 1024 where delta is 0, DeltaQUAc + BaseUVAcDeltaQ or
+//    DeltaQVAc + BaseUVAcDeltaQ for plane 0, 1 or 2.
+//  - df_b: DfDeltaQ[ i ] + 16.
+pri func filt_loop_filter.df_lvl_index(qindex: base.u32[..= 0xFFFF], segment: base.u32[..= 0xFF],
+        delta_b: base.u32[..= 2048], df_b: base.u32[..= 31]) base.u32[..= 599] {
+    var cur : base.u32[..= 351]
+    var qi : base.u32[..= 351]
+    var qc : base.u32[..= 351]
+    var b : base.u32[..= 0xFFFF]
+    var b2 : base.u32[..= 2047]
+    var s : base.u32[..= 4096]
+    var t : base.u32[..= 4096]
+
+    cur = args.qindex.min(no_more_than: this.max_q)
+    // get_qindex( 0, segment ).
+    if ((this.seg_alt_q_mask >> (args.segment & 15)) & 1) <> 0 {
+        b = this.seg_alt_q_biased[args.segment & 15] as base.u32
+        b2 = b.min(no_more_than: 2047)
+        if this.delta_q_present {
+            s = cur + b2
+        } else {
+            s = this.base_q_idx + b2
+        }
+        qi = 0
+        if s > 1024 {
+            t = s - 1024
+            qi = t.min(no_more_than: this.max_q)
+        }
+    } else if this.delta_q_present {
+        qi = cur
+    } else {
+        qi = this.base_q_idx.min(no_more_than: this.max_q)
+    }
+    // q_clamped( qindex2, delta ).
+    if (qi == 0) and (args.delta_b <= 1024) {
+        qc = 0
+    } else {
+        s = qi + args.delta_b
+        qc = 1
+        if s > 1024 {
+            t = s - 1024
+            qc = t.min(no_more_than: this.max_q)
+            if qc < 1 {
+                qc = 1
+            }
+        }
+    }
+    // lvlSeg = qc + DF_DELTA_SCALE * DfDeltaQ[ i ], biased by 128.
+    return qc + (8 * args.df_b)
+}
+
+// tx_dim returns Tx_Width[ tx ] (pass 0) or Tx_Height[ tx ] (pass 1).
+pri func filt_loop_filter.tx_dim(pass: base.u32[..= 1], tx: base.u32[..= 0xFF]) base.u32[..= 0xFF] {
+    if args.tx >= 25 {
+        return 0
+    }
+    if args.pass == 0 {
+        return FILT_TX_WIDTH[args.tx] as base.u32
+    }
+    return FILT_TX_HEIGHT[args.tx] as base.u32
+}
+
+// max_size_tx and max_size_is_sub implement filt_max_size( pass, isTxEdge,
+// txSz, subPuSize ) of §7.17.2, returning its txSz and isSubPuEdge outputs.
+pri func filt_loop_filter.max_size_tx(pass: base.u32[..= 1], is_tx_edge: base.bool,
+        tx: base.u32[..= 0xFF], sub_pu: base.u32[..= 0xFF]) base.u32[..= 0xFF] {
+    var a : base.u32[..= 0xFF]
+    var b : base.u32[..= 0xFF]
+    a = this.tx_dim(pass: args.pass, tx: args.tx)
+    b = this.tx_dim(pass: args.pass, tx: args.sub_pu)
+    if a < b {
+        return args.tx
+    } else if (not args.is_tx_edge) and (a == 8) {
+        return FILT_TX_4X4
+    } else if (not args.is_tx_edge) and (a == 16) and (b == 16) {
+        return FILT_TX_8X8
+    }
+    return args.sub_pu
+}
+
+pri func filt_loop_filter.max_size_is_sub(pass: base.u32[..= 1],
+        tx: base.u32[..= 0xFF], sub_pu: base.u32[..= 0xFF]) base.bool {
+    var a : base.u32[..= 0xFF]
+    var b : base.u32[..= 0xFF]
+    a = this.tx_dim(pass: args.pass, tx: args.tx)
+    b = this.tx_dim(pass: args.pass, tx: args.sub_pu)
+    return a >= b
+}
+
+// deblock_plane? applies §7.17.1 to one plane: the vertical-edge pass
+// (pass 0) and then the horizontal-edge pass (pass 1), each only when
+// apply_deblocking_filter[ plane == 0 ? pass : plane + 1 ] is set. Calling
+// it for plane = 0 .. NumPlanes - 1 in order is the whole §7.17 process.
+//
+//  - samples, stride: CurrFrame[ plane ] (modified in place).
+//  - seg_ids: SegmentIds (plane 0) or ChromaSegmentIds (plane > 0), u8.
+//  - q_index: LumaQIndex (plane 0) or ChromaQIndex (plane > 0), u16.
+//  - skips: Skips, u8.
+//  - region_types: RegionTypes, u8 (read only when plane > 0).
+//  - mi_sizes: MiSizes[ plane > 0 ], u8.
+//  - mi_row_base, mi_col_base: MiRowBase / MiColBase[ plane > 0 ], u16.
+//  - sub_pu_row_base, sub_pu_col_base: SubPuRowBase / SubPuColBase
+//    [ plane > 0 ], u16, and sub_pu_size: SubPuSize[ plane > 0 ], u8 (read
+//    only when allow_df_sub_pu is set; may be empty otherwise).
+//  - bru_modes: BruModes, u8 (read only when use_bru; may be empty
+//    otherwise).
+//  - mi_stride: element stride of all the MI grids above.
+//  - tx_sizes: DeblockingTxSizes[ plane ], u8, and tx_row_base,
+//    tx_col_base: TxRowBase / TxColBase[ plane ], u16. These are indexed
+//    [ row >> subY ][ col >> subX ] with element stride tx_stride.
+pub func filt_loop_filter.deblock_plane?(plane: base.u32,
+        samples: slice base.u8, stride: base.u32,
+        seg_ids: roslice base.u8, q_index: roslice base.u8, skips: roslice base.u8,
+        region_types: roslice base.u8, mi_sizes: roslice base.u8,
+        mi_row_base: roslice base.u8, mi_col_base: roslice base.u8,
+        sub_pu_row_base: roslice base.u8, sub_pu_col_base: roslice base.u8,
+        sub_pu_size: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32,
+        tx_sizes: roslice base.u8, tx_row_base: roslice base.u8, tx_col_base: roslice base.u8,
+        tx_stride: base.u32) {
+    var status : base.status
+    status = this.deblock_plane_sync!(plane: args.plane, samples: args.samples,
+            stride: args.stride, seg_ids: args.seg_ids, q_index: args.q_index, skips: args.skips,
+            region_types: args.region_types, mi_sizes: args.mi_sizes,
+            mi_row_base: args.mi_row_base, mi_col_base: args.mi_col_base,
+            sub_pu_row_base: args.sub_pu_row_base, sub_pu_col_base: args.sub_pu_col_base,
+            sub_pu_size: args.sub_pu_size, bru_modes: args.bru_modes, mi_stride: args.mi_stride,
+            tx_sizes: args.tx_sizes, tx_row_base: args.tx_row_base, tx_col_base: args.tx_col_base,
+            tx_stride: args.tx_stride)
+    return status
+}
+
+pri func filt_loop_filter.deblock_plane_sync!(plane: base.u32,
+        samples: slice base.u8, stride: base.u32,
+        seg_ids: roslice base.u8, q_index: roslice base.u8, skips: roslice base.u8,
+        region_types: roslice base.u8, mi_sizes: roslice base.u8,
+        mi_row_base: roslice base.u8, mi_col_base: roslice base.u8,
+        sub_pu_row_base: roslice base.u8, sub_pu_col_base: roslice base.u8,
+        sub_pu_size: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32,
+        tx_sizes: roslice base.u8, tx_row_base: roslice base.u8, tx_col_base: roslice base.u8,
+        tx_stride: base.u32) base.status {
+    var status : base.status
+
+    // DB1 (post-night): the frame entry point is pass 0 and then pass 1,
+    // each over all MI rows and columns, through deblock_plane_span_sync!.
+    // Proof: the span function runs the old validation verbatim (pure
+    // reads of the receiver and of argument lengths; pass 0 writes only
+    // samples, so the second validation gives ok again), then the old
+    // deblock_pass! call with mi_row_end = MiRows and mi_col_end = MiCols,
+    // which is the old full loop. An error can only come from the first
+    // validation, before any write, exactly as before.
+    status = this.deblock_plane_span_sync!(plane: args.plane, pass: 0,
+            mi_row_start: 0, mi_row_end: this.mi_rows, mi_col_start: 0, mi_col_end: this.mi_cols,
+            samples: args.samples, stride: args.stride,
+            seg_ids: args.seg_ids, q_index: args.q_index, skips: args.skips,
+            region_types: args.region_types, mi_sizes: args.mi_sizes,
+            mi_row_base: args.mi_row_base, mi_col_base: args.mi_col_base,
+            sub_pu_row_base: args.sub_pu_row_base, sub_pu_col_base: args.sub_pu_col_base,
+            sub_pu_size: args.sub_pu_size, bru_modes: args.bru_modes, mi_stride: args.mi_stride,
+            tx_sizes: args.tx_sizes, tx_row_base: args.tx_row_base, tx_col_base: args.tx_col_base,
+            tx_stride: args.tx_stride)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.deblock_plane_span_sync!(plane: args.plane, pass: 1,
+            mi_row_start: 0, mi_row_end: this.mi_rows, mi_col_start: 0, mi_col_end: this.mi_cols,
+            samples: args.samples, stride: args.stride,
+            seg_ids: args.seg_ids, q_index: args.q_index, skips: args.skips,
+            region_types: args.region_types, mi_sizes: args.mi_sizes,
+            mi_row_base: args.mi_row_base, mi_col_base: args.mi_col_base,
+            sub_pu_row_base: args.sub_pu_row_base, sub_pu_col_base: args.sub_pu_col_base,
+            sub_pu_size: args.sub_pu_size, bru_modes: args.bru_modes, mi_stride: args.mi_stride,
+            tx_sizes: args.tx_sizes, tx_row_base: args.tx_row_base, tx_col_base: args.tx_col_base,
+            tx_stride: args.tx_stride)
+    return status
+}
+
+// deblock_plane_span_sync! (DB1) validates exactly like deblock_plane? and
+// then runs one pass (0: vertical edges, 1: horizontal edges) of §7.17.1,
+// when apply_deblocking_filter[ plane == 0 ? pass : plane + 1 ] is set, for
+// the luma MI rows [ mi_row_start, mi_row_end ) and the luma MI columns
+// [ mi_col_start, mi_col_end ), both clipped to MiRows / MiCols. The starts
+// must be multiples of 1 << subY and 1 << subX (even values always are) so
+// that the visited positions are those of §7.17.1. An empty span only
+// validates. See deblock_pass! for which spans are independent. After DB0
+// a pass writes only samples, never the receiver.
+pri func filt_loop_filter.deblock_plane_span_sync!(plane: base.u32, pass: base.u32,
+        mi_row_start: base.u32, mi_row_end: base.u32,
+        mi_col_start: base.u32, mi_col_end: base.u32,
+        samples: slice base.u8, stride: base.u32,
+        seg_ids: roslice base.u8, q_index: roslice base.u8, skips: roslice base.u8,
+        region_types: roslice base.u8, mi_sizes: roslice base.u8,
+        mi_row_base: roslice base.u8, mi_col_base: roslice base.u8,
+        sub_pu_row_base: roslice base.u8, sub_pu_col_base: roslice base.u8,
+        sub_pu_size: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u32,
+        tx_sizes: roslice base.u8, tx_row_base: roslice base.u8, tx_col_base: roslice base.u8,
+        tx_stride: base.u32) base.status {
+    var pl : base.u32[..= 2]
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var pw : base.u32[..= 0x1_0000]
+    var ph : base.u32[..= 0x1_0000]
+    var tx_rows : base.u32[..= 16384]
+    var tx_cols : base.u32[..= 16384]
+    var grid_rows : base.u32[..= 0x1_0000]
+    var grid_cols : base.u32[..= 0x1_0000]
+    var mask : base.u32[..= 63]
+    var ps : base.u32[..= 1]
+    var df_i : base.u32[..= 3]
+
+    if (not this.have_geometry) or (not this.have_tiles) or (not this.have_deblock) {
+        return "#filt not configured"
+    }
+    if args.plane >= this.num_planes {
+        return "#filt bad argument"
+    }
+    if args.plane > 2 {
+        return "#filt bad argument"
+    }
+    pl = args.plane
+    if pl > 0 {
+        sub_x = this.sub_x
+        sub_y = this.sub_y
+    }
+    if (args.stride > 0x10_0000) or (args.mi_stride > 0x10_0000) or (args.tx_stride > 0x10_0000) {
+        return "#filt bad argument"
+    }
+    pw = (this.mi_cols * 4) >> sub_x
+    ph = (this.mi_rows * 4) >> sub_y
+    if not this.plane_size_ok(n: args.samples.length(), stride: args.stride, w: pw, h: ph) {
+        return "#filt buffer too small"
+    }
+    // §7.17.2 uses the bottom-right MI of a chroma prediction block,
+    // including blocks that extend beyond the right or bottom edge.
+    if pl > 0 {
+        mask = ((1 as base.u32) << this.sb_mi_log2) - 1
+    }
+    grid_rows = (this.mi_rows + mask) & (0xFFFF_FFFF ^ mask)
+    grid_cols = (this.mi_cols + mask) & (0xFFFF_FFFF ^ mask)
+    if (not this.grid_size_ok(n: args.seg_ids.length(), stride: args.mi_stride, rows: grid_rows, cols: grid_cols, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.q_index.length(), stride: args.mi_stride, rows: grid_rows, cols: grid_cols, elem_bytes: 2)) or
+            (not this.grid_size_ok(n: args.skips.length(), stride: args.mi_stride, rows: grid_rows, cols: grid_cols, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.mi_sizes.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.mi_row_base.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 2)) or
+            (not this.grid_size_ok(n: args.mi_col_base.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 2)) {
+        return "#filt buffer too small"
+    }
+    if (pl > 0) and (not this.grid_size_ok(n: args.region_types.length(), stride: args.mi_stride, rows: grid_rows, cols: grid_cols, elem_bytes: 1)) {
+        return "#filt buffer too small"
+    }
+    if this.allow_df_sub_pu and (
+            (not this.grid_size_ok(n: args.sub_pu_row_base.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 2)) or
+            (not this.grid_size_ok(n: args.sub_pu_col_base.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 2)) or
+            (not this.grid_size_ok(n: args.sub_pu_size.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1))) {
+        return "#filt buffer too small"
+    }
+    if this.use_bru and (not this.grid_size_ok(n: args.bru_modes.length(), stride: args.mi_stride, rows: this.mi_rows, cols: this.mi_cols, elem_bytes: 1)) {
+        return "#filt buffer too small"
+    }
+    tx_rows = this.mi_rows >> sub_y
+    tx_cols = this.mi_cols >> sub_x
+    if (not this.grid_size_ok(n: args.tx_sizes.length(), stride: args.tx_stride, rows: tx_rows, cols: tx_cols, elem_bytes: 1)) or
+            (not this.grid_size_ok(n: args.tx_row_base.length(), stride: args.tx_stride, rows: tx_rows, cols: tx_cols, elem_bytes: 2)) or
+            (not this.grid_size_ok(n: args.tx_col_base.length(), stride: args.tx_stride, rows: tx_rows, cols: tx_cols, elem_bytes: 2)) {
+        return "#filt buffer too small"
+    }
+
+    if args.pass > 1 {
+        return "#filt bad argument"
+    }
+    ps = args.pass
+    // §7.17.1: apply_deblocking_filter[ plane == 0 ? pass : plane + 1 ].
+    if pl == 0 {
+        df_i = ps
+    } else {
+        df_i = pl + 1
+    }
+    if ((this.df_apply >> df_i) & 1) <> 0 {
+        this.deblock_pass!(pl: pl, pass: ps, df_i: df_i,
+                mi_row_start: args.mi_row_start, mi_row_end: args.mi_row_end,
+                mi_col_start: args.mi_col_start, mi_col_end: args.mi_col_end,
+                samples: args.samples, stride: args.stride as base.u64,
+                seg_ids: args.seg_ids, q_index: args.q_index, skips: args.skips,
+                region_types: args.region_types, mi_sizes: args.mi_sizes,
+                mi_row_base: args.mi_row_base, mi_col_base: args.mi_col_base,
+                sub_pu_row_base: args.sub_pu_row_base, sub_pu_col_base: args.sub_pu_col_base,
+                sub_pu_size: args.sub_pu_size, bru_modes: args.bru_modes,
+                mi_stride: args.mi_stride as base.u64,
+                tx_sizes: args.tx_sizes, tx_row_base: args.tx_row_base, tx_col_base: args.tx_col_base,
+                tx_stride: args.tx_stride as base.u64)
+    }
+    return ok
+}
+
+// deblock_pass! runs the §7.17.1 row / col loops for one (plane, pass) and
+// performs §7.17.2 for every position inline, for the luma MI rows row with
+// mi_row_start <= row < mi_row_end (row stepping by 1 << subY from
+// mi_row_start) and the luma MI columns col with mi_col_start <= col <
+// Min( mi_col_end, MiCols ) (col stepping by 1 << subX from mi_col_start).
+// deblock_plane_sync! passes 0, MiRows, 0 and MiCols, which is exactly the
+// §7.17.1 loop.
+//
+// Span contract for the host scheduler. The
+// starts must be multiples of 1 << subY and 1 << subX for the loops to
+// visit the §7.17.1 positions. Let xP = (4 * col) >> subX and yP = (4 *
+// row) >> subY for a visited position. After DB0 the receiver is only read.
+//  - pass 0 (vertical edges) at (row, col) reads and writes only sample
+//    rows [ yP, yP + 4 ), at element indices pos + k with -8 <= k < 8
+//    around xP >= 4, so at most the columns [ 0, pw + 4 ) of those rows
+//    and the columns [ stride - 4, stride ) of the sample row above them
+//    (a left wrap). Disjoint MI row ranges of pass 0 are therefore
+//    independent when stride >= pw + 8; otherwise run pass 0 as one span.
+//  - pass 1 (horizontal edges) at (row, col) reads and writes only the
+//    sample columns [ xP, xP + 4 ), on rows within [ yP - 8, yP + 8 ).
+//    Disjoint MI column ranges of pass 1 (each over all rows, in order) are
+//    therefore always independent, once all of pass 0 of the plane is done.
+//  - planes run one after another (a luma pass 1 near the bottom may touch
+//    rows below the plane).
+pri func filt_loop_filter.deblock_pass!(pl: base.u32[..= 2], pass: base.u32[..= 1], df_i: base.u32[..= 3],
+        mi_row_start: base.u32, mi_row_end: base.u32,
+        mi_col_start: base.u32, mi_col_end: base.u32,
+        samples: slice base.u8, stride: base.u64,
+        seg_ids: roslice base.u8, q_index: roslice base.u8, skips: roslice base.u8,
+        region_types: roslice base.u8, mi_sizes: roslice base.u8,
+        mi_row_base: roslice base.u8, mi_col_base: roslice base.u8,
+        sub_pu_row_base: roslice base.u8, sub_pu_col_base: roslice base.u8,
+        sub_pu_size: roslice base.u8, bru_modes: roslice base.u8, mi_stride: base.u64,
+        tx_sizes: roslice base.u8, tx_row_base: roslice base.u8, tx_col_base: roslice base.u8,
+        tx_stride: base.u64) {
+    var sub_x : base.u32[..= 1]
+    var sub_y : base.u32[..= 1]
+    var row_step : base.u32[..= 2]
+    var col_step : base.u32[..= 2]
+    var dx : base.u32[..= 1]
+    var dy : base.u32[..= 1]
+    var delta_b : base.u32[..= 2048]
+    var df_b : base.u32[..= 31]
+    var sbs : base.u32[..= 6]
+    var pw : base.u32
+    var ph : base.u32
+    var max_val : base.u32[..= 0xFFFF]
+
+    var next_row : base.u32
+    var next_col : base.u32
+    var row : base.u32
+    var col : base.u32
+    var row2 : base.u32
+    var col2 : base.u32
+    var prev_row : base.u32
+    var prev_col : base.u32
+    var cur_i : base.u64
+    var prev_i : base.u64
+    var cur_t : base.u64
+    var prev_t : base.u64
+    var cur2_i : base.u64
+
+    var v : base.u32[..= 0xFFFF]
+    var w : base.u32[..= 0xFFFF]
+    var tile_vert_edge : base.bool
+    var tile_horz_edge : base.bool
+    var sb_edge : base.bool
+    var x_p : base.u32
+    var y_p : base.u32
+    var is_sub_pu_edge : base.bool
+    var sub_pu_sz : base.u32[..= 0xFF]
+    var prev_sub_pu_sz : base.u32[..= 0xFF]
+    var curr_lossless : base.bool
+    var prev_lossless : base.bool
+    var mi_size : base.u32[..= 28]
+    var base_row : base.u32[..= 0xFFFF]
+    var base_col : base.u32[..= 0xFFFF]
+    var tx_sz : base.u32[..= 0xFF]
+    var prev_tx_sz : base.u32[..= 0xFF]
+    var t0 : base.u32[..= 0xFF]
+    var skip : base.bool
+    var is_block_edge : base.bool
+    var is_tx_edge : base.bool
+    var li : base.u32[..= 599]
+    var curr_q : base.u32[..= 0xFFFF]
+    var curr_side : base.u32[..= 0xFFFF]
+    var prev_q : base.u32[..= 0xFFFF]
+    var prev_side : base.u32[..= 0xFFFF]
+    var filter_size : base.u32[..= 0xFF]
+    var q_thr : base.u32[..= 0xFFFF]
+    var side : base.u32[..= 0xFFFF]
+    var max_pos : base.u32[..= 8]
+    var max_neg : base.u32[..= 8]
+    var width : base.u32[..= 8]
+    var pos : base.u64
+    var step : base.u64
+    var line : base.u64
+    var i : base.u32
+    var col_lim : base.u32
+    var win_on : base.bool
+    var e0 : base.u64
+    var e1 : base.u64
+    var m0 : base.u64
+    var m1 : base.u64
+    var lanes : base.u64
+
+    if args.pl > 0 {
+        sub_x = this.sub_x
+        sub_y = this.sub_y
+    }
+    row_step = (1 as base.u32) << sub_y
+    col_step = (1 as base.u32) << sub_x
+    if args.pass == 0 {
+        dx = 1
+        step = 1
+        line = args.stride
+    } else {
+        dy = 1
+        step = args.stride
+        line = 1
+    }
+    delta_b = 1024
+    if args.pl == 1 {
+        delta_b = this.df_delta_u_biased
+    } else if args.pl == 2 {
+        delta_b = this.df_delta_v_biased
+    }
+    v = this.df_delta_q_biased[args.df_i] as base.u32
+    df_b = v.min(no_more_than: 31)
+    sbs = this.sb_mi_log2
+    pw = (this.mi_cols ~mod* 4) >> sub_x
+    ph = (this.mi_rows ~mod* 4) >> sub_y
+    max_val = ((1 as base.u32) << (this.bd8 + 8)) - 1
+    col_lim = args.mi_col_end.min(no_more_than: this.mi_cols)
+    // DB2 kill switch: "win_on = false" disables the window skip below.
+    win_on = (not this.allow_df_sub_pu) or (col_step == 1)
+
+    next_row = args.mi_row_start
+    while (next_row < args.mi_row_end) and (next_row < this.mi_rows) {
+        row = next_row
+        next_row ~mod+= row_step
+        next_col = args.mi_col_start
+        while next_col < col_lim {
+            col = next_col
+            next_col ~mod+= col_step
+
+            // DB2 (post-night): window skip. Let p_j = col + j * col_step
+            // for j = 0 .. 3, all visited by this loop (p_3 < col_lim). For
+            // p_j the code below reads TxColBase / TxRowBase at cur_t =
+            // e1 + j and prev_t = e0 + j, because (col + j * 2^subX) >> subX
+            // = (col >> subX) + j and col >= col_step (pass 0) or row >=
+            // row_step (pass 1) keeps prev in range without wrapping, and
+            // (when allow_df_sub_pu, which needs col_step == 1 here) the
+            // sub-PU bases at cur_i = m1 + j and prev_i = m0 + j. win_diff
+            // lane j is zero only if all those rd16 pairs are in bounds and
+            // equal, that is isTxEdge and isSubPuEdge are false at p_j, so
+            // the code below would reach a continue at p_j before any write
+            // (every earlier continue is write-free too, and no local
+            // carries over between positions). Skipping the leading zero
+            // lanes is therefore exact; a nonzero lane 0 falls through.
+            if win_on and ((col ~mod+ (3 * col_step)) < col_lim) and
+                    ((args.pass == 1) or (col >= col_step)) and
+                    ((args.pass == 0) or (row >= row_step)) {
+                e1 = (((row >> sub_y) as base.u64) ~mod* args.tx_stride) ~mod+ ((col >> sub_x) as base.u64)
+                m1 = ((row as base.u64) ~mod* args.mi_stride) ~mod+ (col as base.u64)
+                e0 = e1 ~mod- 1
+                m0 = m1 ~mod- 1
+                if args.pass == 1 {
+                    e0 = ((((row ~mod- row_step) >> sub_y) as base.u64) ~mod* args.tx_stride) ~mod+ ((col >> sub_x) as base.u64)
+                    m0 = (((row ~mod- row_step) as base.u64) ~mod* args.mi_stride) ~mod+ (col as base.u64)
+                }
+                lanes = this.win_diff(s: args.tx_col_base, i0: e0, i1: e1)
+                lanes |= this.win_diff(s: args.tx_row_base, i0: e0, i1: e1)
+                if this.allow_df_sub_pu {
+                    lanes |= this.win_diff(s: args.sub_pu_col_base, i0: m0, i1: m1)
+                    lanes |= this.win_diff(s: args.sub_pu_row_base, i0: m0, i1: m1)
+                }
+                if lanes == 0 {
+                    next_col = col ~mod+ (4 * col_step)
+                    continue
+                }
+                if (lanes & 0xFFFF) == 0 {
+                    if (lanes & 0xFFFF_FFFF) <> 0 {
+                        next_col = col ~mod+ col_step
+                    } else if (lanes & 0xFFFF_FFFF_FFFF) <> 0 {
+                        next_col = col ~mod+ (2 * col_step)
+                    } else {
+                        next_col = col ~mod+ (3 * col_step)
+                    }
+                    continue
+                }
+            }
+
+            // §7.17.2. BRU: the superblock containing (row, col) must be
+            // BRU_ACTIVE.
+            if this.use_bru {
+                v = this.rd8(s: args.bru_modes,
+                        i: ((((row >> sbs) ~mod<< sbs) as base.u64) ~mod* args.mi_stride) ~mod+
+                        (((col >> sbs) ~mod<< sbs) as base.u64))
+                if v <> FILT_BRU_ACTIVE {
+                    continue
+                }
+            }
+
+            // Tile and 64-row edges (MiColStartGrid / MiRowStartGrid).
+            tile_vert_edge = false
+            tile_horz_edge = false
+            if args.pass == 0 {
+                tile_vert_edge = (this.col_start_of[col & 16383] as base.u32) == col
+            } else {
+                tile_horz_edge = (this.row_start_of[row & 16383] as base.u32) == row
+            }
+            sb_edge = tile_vert_edge or ((args.pass == 1) and ((row & 15) == 0))
+            if this.no_lf_across_tiles and (tile_vert_edge or tile_horz_edge) {
+                continue
+            }
+            // onScreen.
+            if (args.pass == 0) and (col == 0) {
+                continue
+            }
+            if (args.pass == 1) and (row == 0) {
+                continue
+            }
+
+            x_p = (col ~mod* 4) >> sub_x
+            y_p = (row ~mod* 4) >> sub_y
+            prev_row = row ~mod- (dy << sub_y)
+            prev_col = col ~mod- (dx << sub_x)
+            cur_i = ((row as base.u64) ~mod* args.mi_stride) ~mod+ (col as base.u64)
+            prev_i = ((prev_row as base.u64) ~mod* args.mi_stride) ~mod+ (prev_col as base.u64)
+
+            // isSubPuEdge.
+            is_sub_pu_edge = false
+            sub_pu_sz = 0
+            prev_sub_pu_sz = 0
+            if this.allow_df_sub_pu {
+                v = this.rd16(s: args.sub_pu_col_base, i: cur_i)
+                w = this.rd16(s: args.sub_pu_col_base, i: prev_i)
+                is_sub_pu_edge = v <> w
+                v = this.rd16(s: args.sub_pu_row_base, i: cur_i)
+                w = this.rd16(s: args.sub_pu_row_base, i: prev_i)
+                is_sub_pu_edge = is_sub_pu_edge or (v <> w)
+            }
+
+            // isTxEdge from TxColBase / TxRowBase, indexed [ row >> subY ]
+            // [ col >> subX ].
+            cur_t = (((row >> sub_y) as base.u64) ~mod* args.tx_stride) ~mod+ ((col >> sub_x) as base.u64)
+            prev_t = (((prev_row >> sub_y) as base.u64) ~mod* args.tx_stride) ~mod+ ((prev_col >> sub_x) as base.u64)
+            v = this.rd16(s: args.tx_col_base, i: cur_t)
+            w = this.rd16(s: args.tx_col_base, i: prev_t)
+            is_tx_edge = v <> w
+            v = this.rd16(s: args.tx_row_base, i: cur_t)
+            w = this.rd16(s: args.tx_row_base, i: prev_t)
+            is_tx_edge = is_tx_edge or (v <> w)
+
+            // applyFilter is 0 when neither isTxEdge nor isSubPuEdge holds.
+            // The sub-PU adjustment below can only clear isSubPuEdge, and
+            // everything else in between is a pure read, so this test can
+            // be made early: most MI positions stop here.
+            if (not is_tx_edge) and (not is_sub_pu_edge) {
+                continue
+            }
+
+            // SubPuSize (pure reads, deferred past the early exit above).
+            if this.allow_df_sub_pu {
+                sub_pu_sz = this.rd8(s: args.sub_pu_size, i: cur_i)
+                prev_sub_pu_sz = this.rd8(s: args.sub_pu_size, i: prev_i)
+            }
+
+            // DeblockingTxSizes.
+            tx_sz = this.rd8(s: args.tx_sizes, i: cur_t)
+            prev_tx_sz = this.rd8(s: args.tx_sizes, i: prev_t)
+
+            // currLossless / prevLossless.
+            v = this.rd8(s: args.seg_ids, i: cur_i)
+            curr_lossless = this.is_lossless(s: v)
+            v = this.rd8(s: args.seg_ids, i: prev_i)
+            prev_lossless = this.is_lossless(s: v)
+
+            // MiSize, baseRow, baseCol, baseX, baseY.
+            v = this.rd8(s: args.mi_sizes, i: cur_i)
+            mi_size = v.min(no_more_than: 28)
+            base_row = this.rd16(s: args.mi_row_base, i: cur_i)
+            base_col = this.rd16(s: args.mi_col_base, i: cur_i)
+
+            // Chroma reads the bottom-right mode info of the block.
+            row2 = row
+            col2 = col
+            if args.pl > 0 {
+                row2 = ((base_row as base.u32) ~mod+ (FILT_NUM_4X4_BLOCKS_HIGH[mi_size] as base.u32)) ~mod- 1
+                col2 = ((base_col as base.u32) ~mod+ (FILT_NUM_4X4_BLOCKS_WIDE[mi_size] as base.u32)) ~mod- 1
+            }
+            cur2_i = ((row2 as base.u64) ~mod* args.mi_stride) ~mod+ (col2 as base.u64)
+            v = this.rd8(s: args.skips, i: cur2_i)
+            skip = v <> 0
+            if args.pl > 0 {
+                v = this.rd8(s: args.region_types, i: cur2_i)
+                if (v == FILT_INTRA_REGION) or (this.frame_is_intra and this.enable_sdp) {
+                    skip = false
+                }
+            }
+
+            // isBlockEdge (xR == 0 or yR == 0).
+            if args.pass == 0 {
+                is_block_edge = x_p == (((base_col as base.u32) * 4) >> sub_x)
+            } else {
+                is_block_edge = y_p == (((base_row as base.u32) * 4) >> sub_y)
+            }
+
+            // Sub-PU size adjustment.
+            if is_sub_pu_edge {
+                t0 = tx_sz
+                tx_sz = this.max_size_tx(pass: args.pass, is_tx_edge: is_tx_edge, tx: t0, sub_pu: sub_pu_sz)
+                is_sub_pu_edge = this.max_size_is_sub(pass: args.pass, tx: t0, sub_pu: sub_pu_sz)
+                t0 = prev_tx_sz
+                prev_tx_sz = this.max_size_tx(pass: args.pass, is_tx_edge: is_tx_edge, tx: t0, sub_pu: prev_sub_pu_sz)
+                if is_block_edge {
+                    is_sub_pu_edge = false
+                }
+            }
+
+            // §7.17.5 for (row, col) (adjusted for chroma) and (prevRow,
+            // prevCol).
+            v = this.rd16(s: args.q_index, i: cur2_i)
+            w = this.rd8(s: args.seg_ids, i: cur2_i)
+            li = this.df_lvl_index(qindex: v, segment: w.min(no_more_than: 0xFF), delta_b: delta_b, df_b: df_b)
+            curr_q = this.lut_q_thr[li] as base.u32
+            curr_side = this.lut_side[li] as base.u32
+            v = this.rd16(s: args.q_index, i: prev_i)
+            w = this.rd8(s: args.seg_ids, i: prev_i)
+            li = this.df_lvl_index(qindex: v, segment: w.min(no_more_than: 0xFF), delta_b: delta_b, df_b: df_b)
+            prev_q = this.lut_q_thr[li] as base.u32
+            prev_side = this.lut_side[li] as base.u32
+
+            // applyFilter.
+            if (not is_tx_edge) and (not is_sub_pu_edge) {
+                continue
+            }
+            if ((curr_q == 0) or (curr_side == 0)) and ((prev_q == 0) or (prev_side == 0)) {
+                continue
+            }
+            if (not is_block_edge) and skip and (not is_sub_pu_edge) {
+                continue
+            }
+
+            // §7.17.4 filter size, clipped at the frame edge.
+            filter_size = this.tx_dim(pass: args.pass, tx: prev_tx_sz)
+            filter_size = filter_size.min(no_more_than: this.tx_dim(pass: args.pass, tx: tx_sz))
+            if args.pl == 0 {
+                if ((x_p ~mod+ (dx * 16)) > pw) or ((y_p ~mod+ (dy * 16)) > ph) {
+                    filter_size = filter_size.min(no_more_than: 16)
+                }
+            } else {
+                if ((x_p ~mod+ (dx * 8)) > pw) or ((y_p ~mod+ (dy * 8)) > ph) {
+                    filter_size = filter_size.min(no_more_than: 8)
+                }
+            }
+
+            // qThr and side.
+            if (curr_q <> 0) and (prev_q <> 0) {
+                q_thr = (curr_q + prev_q + 1) >> 1
+            } else {
+                q_thr = curr_q.max(no_less_than: prev_q)
+            }
+            if (curr_side <> 0) and (prev_side <> 0) {
+                side = (curr_side + prev_side + 1) >> 1
+            } else {
+                side = curr_side.max(no_less_than: prev_side)
+            }
+            if is_sub_pu_edge and (not is_tx_edge) {
+                q_thr = q_thr >> 3
+                side = side >> 3
+            }
+            if prev_lossless and curr_lossless {
+                continue
+            }
+
+            // §7.17.3 filter maximum width.
+            if filter_size <= 4 {
+                max_pos = 1
+            } else if filter_size == 8 {
+                max_pos = 3
+            } else if filter_size == 16 {
+                max_pos = 6
+                if args.pl <> 0 {
+                    max_pos = 4
+                }
+            } else {
+                max_pos = 8
+                if args.pl <> 0 {
+                    max_pos = 4
+                }
+            }
+            max_neg = max_pos
+            if sb_edge {
+                if args.pl <> 0 {
+                    max_neg = max_pos.min(no_more_than: 2)
+                } else {
+                    max_neg = max_pos.min(no_more_than: 6)
+                }
+            }
+
+            // §7.17.7.2 filter choice, then §7.17.7.1 on MI_SIZE lines.
+            pos = ((y_p as base.u64) ~mod* args.stride) ~mod+ (x_p as base.u64)
+            width = this.filter_choice!(samples: args.samples, pos: pos, step: step, line: line,
+                    q_thr: q_thr, side_thr: side, max_neg: max_neg, max_pos: max_pos)
+            if width == 0 {
+                continue
+            }
+            i = 0
+            while i < 4 {
+                this.sample_filter!(samples: args.samples, pos: pos, step: step,
+                        q_thr: q_thr, max_neg: width.min(no_more_than: max_neg),
+                        max_pos: width.min(no_more_than: max_pos),
+                        prev_lossless: prev_lossless, curr_lossless: curr_lossless, max_val: max_val)
+                pos ~mod+= line
+                i += 1
+            }
+        }
+    }
+}
+
+// win_diff (DB2) returns the four 16-bit lanes rd16( s, i0 + j ) ^ rd16( s,
+// i1 + j ) for j = 0 .. 3, lane j in bits 16 * j .. 16 * j + 15, when all
+// eight elements are in bounds (then rd16 reads exactly these bytes), and
+// all ones otherwise. A zero lane j therefore means that both rd16 values
+// are in bounds and equal.
+pri func filt_loop_filter.win_diff(s: roslice base.u8, i0: base.u64, i1: base.u64) base.u64 {
+    var j0 : base.u64
+    var j1 : base.u64
+    var t0 : roslice base.u8
+    var t1 : roslice base.u8
+
+    if (args.i0 >= 0x4000_0000_0000_0000) or (args.i1 >= 0x4000_0000_0000_0000) {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    j0 = args.i0 ~mod* 2
+    j1 = args.i1 ~mod* 2
+    if j0 <= args.s.length() {
+        t0 = args.s[j0 ..]
+    }
+    if j1 <= args.s.length() {
+        t1 = args.s[j1 ..]
+    }
+    if t0.length() >= 8 {
+        if t1.length() >= 8 {
+            return t0.peek_u64le() ^ t1.peek_u64le()
+        }
+    }
+    return 0xFFFF_FFFF_FFFF_FFFF
+}
+
+// abs_diff returns |a - b|.
+pri func filt_loop_filter.abs_diff(a: base.u32[..= 0x10_0000], b: base.u32[..= 0x10_0000]) base.u32[..= 0x10_0000] {
+    if args.a >= args.b {
+        return args.a - args.b
+    }
+    if args.b >= args.a {
+        return args.b - args.a
+    }
+    return 0
+}
+
+// filter_choice! implements §7.17.7.2 for the edge sample at element index
+// pos, with step the index offset between successive samples across the
+// edge (dx, dy) and line the offset between successive lines along the edge
+// (dy, dx). count is MI_SIZE (lines 0 and 3 are examined).
+pri func filt_loop_filter.filter_choice!(samples: slice base.u8, pos: base.u64, step: base.u64, line: base.u64,
+        q_thr: base.u32[..= 0xFFFF], side_thr: base.u32[..= 0xFFFF],
+        max_neg: base.u32[..= 8], max_pos: base.u32[..= 8]) base.u32[..= 8] {
+    var n_pos : base.u32[..= 8]
+    var n_neg : base.u32[..= 8]
+    var d : base.u32[..= 8]
+    var pos2 : base.u64
+    var v : base.u32[..= 0xFFFF]
+    var s0 : base.u32[..= 0xFFFF]
+    var s1 : base.u32[..= 0xFFFF]
+    var s2 : base.u32[..= 0xFFFF]
+    var sm1 : base.u32[..= 0xFFFF]
+    var sm2 : base.u32[..= 0xFFFF]
+    var sm3 : base.u32[..= 0xFFFF]
+    var t0 : base.u32[..= 0xFFFF]
+    var t1 : base.u32[..= 0xFFFF]
+    var t2 : base.u32[..= 0xFFFF]
+    var tm1 : base.u32[..= 0xFFFF]
+    var tm2 : base.u32[..= 0xFFFF]
+    var tm3 : base.u32[..= 0xFFFF]
+    var ds : base.u32[..= 0x10_0000]
+    var dt : base.u32[..= 0x10_0000]
+    var sd_m2 : base.u32[..= 0x10_0000]
+    var sd_m1 : base.u32[..= 0x10_0000]
+    var sd_0 : base.u32[..= 0x10_0000]
+    var sd_1 : base.u32[..= 0x10_0000]
+    var side2 : base.u32[..= 0xFFFF]
+    var end_thr : base.u32[..= 0x3_FFFF]
+    var transition : base.u32[..= 0x200_0000]
+    var prev_dist : base.u32[..= 8]
+    var k : base.u32[..= 3]
+    var dist : base.u32[..= 8]
+    var dist2 : base.u32[..= 7]
+    var dist2m1 : base.u32[..= 6]
+    var q_thr4 : base.u32[..= 0x100_0000]
+    var end_thr4 : base.u32[..= 0x10_0000]
+    var a : base.u32[..= 0xFFFF]
+    var b : base.u32[..= 0xFFFF]
+    var sv : array[16] base.u16
+    var tv : array[16] base.u16
+
+    if (args.q_thr == 0) or (args.side_thr == 0) {
+        return 0
+    }
+    // maxSamplesPos / maxSamplesNeg = Clip3( 3, 8, maxWidth + 1 ).
+    if args.max_pos >= 7 {
+        n_pos = 8
+    } else if args.max_pos <= 2 {
+        n_pos = 3
+    } else {
+        n_pos = args.max_pos + 1
+    }
+    if args.max_neg >= 7 {
+        n_neg = 8
+    } else if args.max_neg <= 2 {
+        n_neg = 3
+    } else {
+        n_neg = args.max_neg + 1
+    }
+
+    // s[ dist ] (line 0) and t[ dist ] (line count - 1) at [8 + dist].
+    //
+    // DB0 (post-night): sv / tv are locals instead of this.fc_s / fc_t.
+    // Every entry read below is written earlier in the same call (both
+    // callers pass max_pos 1, 3, 4, 6 or 8, never 2, so s[3] is read only
+    // when n_pos >= 4), so all values are unchanged, and deblocking no
+    // longer writes the receiver (fc_s / fc_t are read nowhere else).
+    // DB3 (post-night): the first three samples on each side (n_pos and
+    // n_neg are always >= 3) are read here, the others only after the early
+    // returns, which use s[-3 .. 2] and t[-3 .. 2] only. px_get! only reads,
+    // so a subset of the same samples is read and every result is the same.
+    pos2 = args.pos ~mod+ (args.line ~mod* 3)
+    d = 0
+    while d < 3 {
+        v = this.px_get!(s: args.samples, i: args.pos ~mod+ ((d as base.u64) ~mod* args.step))
+        sv[8 + d] = v as base.u16
+        v = this.px_get!(s: args.samples, i: pos2 ~mod+ ((d as base.u64) ~mod* args.step))
+        tv[8 + d] = v as base.u16
+        v = this.px_get!(s: args.samples, i: args.pos ~mod- (((d + 1) as base.u64) ~mod* args.step))
+        sv[7 - d] = v as base.u16
+        v = this.px_get!(s: args.samples, i: pos2 ~mod- (((d + 1) as base.u64) ~mod* args.step))
+        tv[7 - d] = v as base.u16
+        d += 1
+    }
+    sm3 = sv[5] as base.u32
+    sm2 = sv[6] as base.u32
+    sm1 = sv[7] as base.u32
+    s0 = sv[8] as base.u32
+    s1 = sv[9] as base.u32
+    s2 = sv[10] as base.u32
+    tm3 = tv[5] as base.u32
+    tm2 = tv[6] as base.u32
+    tm1 = tv[7] as base.u32
+    t0 = tv[8] as base.u32
+    t1 = tv[9] as base.u32
+    t2 = tv[10] as base.u32
+
+    // secondDeriv[ -2 .. 1 ].
+    ds = this.abs_diff(a: sm3 + sm1, b: sm2 * 2)
+    dt = this.abs_diff(a: tm3 + tm1, b: tm2 * 2)
+    sd_m2 = (ds + dt + 1) >> 1
+    ds = this.abs_diff(a: sm2 + s0, b: sm1 * 2)
+    dt = this.abs_diff(a: tm2 + t0, b: tm1 * 2)
+    sd_m1 = (ds + dt + 1) >> 1
+    ds = this.abs_diff(a: sm1 + s1, b: s0 * 2)
+    dt = this.abs_diff(a: tm1 + t1, b: t0 * 2)
+    sd_0 = (ds + dt + 1) >> 1
+    ds = this.abs_diff(a: s0 + s2, b: s1 * 2)
+    dt = this.abs_diff(a: t0 + t2, b: t1 * 2)
+    sd_1 = (ds + dt + 1) >> 1
+
+    if (sd_m2 > args.side_thr) or (sd_1 > args.side_thr) {
+        return 0
+    }
+    if args.max_pos == 1 {
+        return 1
+    }
+    side2 = args.side_thr >> 2
+    if (sd_m2 > side2) or (sd_1 > side2) {
+        return 1
+    }
+    if (sd_m1 + sd_0) > (args.q_thr * 4) {
+        return 1
+    }
+    side2 = args.side_thr >> 3
+    if (sd_m2 > side2) or (sd_1 > side2) {
+        return 2
+    }
+    if (sd_m1 + sd_0) > (args.q_thr * 3) {
+        return 2
+    }
+    // DB3: the remaining samples, d = 3 .. n_pos - 1 and 3 .. n_neg - 1.
+    d = 3
+    while d < 8 {
+        if d >= n_pos {
+            break
+        }
+        v = this.px_get!(s: args.samples, i: args.pos ~mod+ ((d as base.u64) ~mod* args.step))
+        sv[8 + d] = v as base.u16
+        v = this.px_get!(s: args.samples, i: pos2 ~mod+ ((d as base.u64) ~mod* args.step))
+        tv[8 + d] = v as base.u16
+        d += 1
+    }
+    d = 3
+    while d < 8 {
+        if d >= n_neg {
+            break
+        }
+        v = this.px_get!(s: args.samples, i: args.pos ~mod- (((d + 1) as base.u64) ~mod* args.step))
+        sv[7 - d] = v as base.u16
+        v = this.px_get!(s: args.samples, i: pos2 ~mod- (((d + 1) as base.u64) ~mod* args.step))
+        tv[7 - d] = v as base.u16
+        d += 1
+    }
+    end_thr = (args.side_thr * 3) >> 4
+    if args.max_neg > 2 {
+        // |s[-1] - s[-4] - 3 * (s[-1] - s[-2])| = |3 s[-2] - (2 s[-1] + s[-4])|.
+        a = sv[4] as base.u32
+        ds = this.abs_diff(a: sm2 * 3, b: (sm1 * 2) + a)
+        a = tv[4] as base.u32
+        dt = this.abs_diff(a: tm2 * 3, b: (tm1 * 2) + a)
+        if ((ds + dt + 1) >> 1) > end_thr {
+            return 2
+        }
+    }
+    // |s[0] - s[3] - 3 * (s[0] - s[1])| = |3 s[1] - (2 s[0] + s[3])|.
+    a = sv[11] as base.u32
+    ds = this.abs_diff(a: s1 * 3, b: (s0 * 2) + a)
+    a = tv[11] as base.u32
+    dt = this.abs_diff(a: t1 * 3, b: (t0 * 2) + a)
+    if ((ds + dt + 1) >> 1) > end_thr {
+        return 2
+    }
+    if args.max_pos == 3 {
+        return 3
+    }
+    transition = (sd_m1 + sd_0) << 4
+    prev_dist = 3
+    // dist = 4, 6, 8 for k = 0, 1, 2.
+    k = 0
+    while k < 3 {
+        dist = 4 + (2 * k)
+        if dist > args.max_pos {
+            break
+        }
+        q_thr4 = args.q_thr * (FILT_Q_FIRST[2 * k] as base.u32)
+        end_thr4 = (args.side_thr * dist) >> 4
+        if transition > q_thr4 {
+            return prev_dist
+        }
+        // dist2 = Min( 7, dist ).
+        if k < 2 {
+            dist2 = 4 + (2 * k)
+            dist2m1 = 3 + (2 * k)
+        } else {
+            dist2 = 7
+            dist2m1 = 6
+        }
+        if args.max_neg >= dist2 {
+            // |s[-1] - s[-d-1] - d * (s[-1] - s[-2])|
+            //   = |d s[-2] - ((d - 1) s[-1] + s[-d-1])| with d = dist2.
+            a = sv[7 - dist2] as base.u32
+            b = tv[7 - dist2] as base.u32
+            ds = this.abs_diff(a: sm2 * dist2, b: (sm1 * dist2m1) + a)
+            dt = this.abs_diff(a: tm2 * dist2, b: (tm1 * dist2m1) + b)
+            if ((ds + dt + 1) >> 1) > end_thr4 {
+                return prev_dist
+            }
+        }
+        // |s[0] - s[d] - d * (s[0] - s[1])| = |d s[1] - ((d - 1) s[0] + s[d])|.
+        a = sv[8 + dist2] as base.u32
+        b = tv[8 + dist2] as base.u32
+        ds = this.abs_diff(a: s1 * dist2, b: (s0 * dist2m1) + a)
+        dt = this.abs_diff(a: t1 * dist2, b: (t0 * dist2m1) + b)
+        if ((ds + dt + 1) >> 1) > end_thr4 {
+            return prev_dist
+        }
+        prev_dist = dist
+        k += 1
+    }
+    return args.max_pos
+}
+
+// sample_filter! implements §7.17.7.1 for one line through the edge sample
+// at element index pos (step as in filter_choice!). max_neg <= max_pos
+// always holds for the values §7.17.2 passes, so width = maxWidthPos.
+pri func filt_loop_filter.sample_filter!(samples: slice base.u8, pos: base.u64, step: base.u64,
+        q_thr: base.u32[..= 0xFFFF], max_neg: base.u32[..= 8], max_pos: base.u32[..= 8],
+        prev_lossless: base.bool, curr_lossless: base.bool, max_val: base.u32[..= 0xFFFF]) {
+    var width : base.u32[..= 8]
+    var mn : base.u32[..= 8]
+    var q0 : base.u32[..= 0xFFFF]
+    var q1 : base.u32[..= 0xFFFF]
+    var p0 : base.u32[..= 0xFFFF]
+    var p1 : base.u32[..= 0xFFFF]
+    var a : base.u32[..= 0x4_0000]
+    var b : base.u32[..= 0x4_0000]
+    var neg : base.bool
+    var mag : base.u32[..= 0x10_0000]
+    var mag1 : base.u32[..= 0x4_0000]
+    var clamp : base.u32[..= 0x100_0000]
+    var m_neg : base.u32[..= 0x1000_0000]
+    var m_pos : base.u32[..= 0x1000_0000]
+    var i : base.u32[..= 8]
+    var vn : base.u32[..= 0x8000_0000]
+    var vp : base.u32[..= 0x8000_0000]
+    var dn : base.u32[..= 0x10_0000]
+    var dp : base.u32[..= 0x10_0000]
+    var idx : base.u64
+    var cur : base.u32[..= 0xFFFF]
+    var r : base.u32[..= 0x20_0000]
+
+    width = args.max_pos.max(no_less_than: args.max_neg)
+    mn = args.max_neg.min(no_more_than: width)
+    if width < 1 {
+        return nothing
+    }
+    q0 = this.px_get!(s: args.samples, i: args.pos)
+    q1 = this.px_get!(s: args.samples, i: args.pos ~mod+ args.step)
+    p0 = this.px_get!(s: args.samples, i: args.pos ~mod- args.step)
+    p1 = this.px_get!(s: args.samples, i: args.pos ~mod- (args.step ~mod* 2))
+
+    // deltaM2 = 4 * (p1 - q1 + 3 * (q0 - p0)), clipped to +/- qThrClamp.
+    clamp = args.q_thr * (FILT_Q_THRESH_MULTS[width - 1] as base.u32)
+    a = p1 + (q0 * 3)
+    b = q1 + (p0 * 3)
+    neg = a < b
+    mag = this.abs_diff(a: a, b: b)
+    mag1 = mag.min(no_more_than: 0x4_0000)
+    mag = mag1 * 4
+    mag = mag.min(no_more_than: clamp)
+    // deltaM2Neg / deltaM2Pos magnitudes.
+    m_neg = 0
+    if mn >= 1 {
+        m_neg = mag * (FILT_W_MULT[mn - 1] as base.u32)
+    }
+    m_pos = mag * (FILT_W_MULT[width - 1] as base.u32)
+
+    i = 0
+    while i < 8 {
+        if width <= i {
+            break
+        }
+        // diffPos = Round2( deltaM2Pos * (maxWidthPos - i), 3 + DF_SHIFT ).
+        vp = m_pos * (width - i)
+        if not args.curr_lossless {
+            idx = args.pos ~mod+ ((i as base.u64) ~mod* args.step)
+            cur = this.px_get!(s: args.samples, i: idx)
+            if not neg {
+                dp = (vp + 1024) >> 11
+                if cur > dp {
+                    r = cur - dp
+                    cur = r.min(no_more_than: args.max_val)
+                } else {
+                    cur = 0
+                }
+            } else {
+                dp = (vp + 1023) >> 11
+                r = cur + dp
+                cur = r.min(no_more_than: args.max_val)
+            }
+            this.px_put!(s: args.samples, i: idx, v: cur)
+        }
+        if (mn > i) and (not args.prev_lossless) {
+            // diffNeg = Round2( deltaM2Neg * (maxWidthNeg - i), 3 + DF_SHIFT ).
+            vn = m_neg * (mn - i)
+            idx = args.pos ~mod- (((i + 1) as base.u64) ~mod* args.step)
+            cur = this.px_get!(s: args.samples, i: idx)
+            if not neg {
+                dn = (vn + 1024) >> 11
+                r = cur + dn
+                cur = r.min(no_more_than: args.max_val)
+            } else {
+                dn = (vn + 1023) >> 11
+                if cur > dn {
+                    r = cur - dn
+                    cur = r.min(no_more_than: args.max_val)
+                } else {
+                    cur = 0
+                }
+            }
+            this.px_put!(s: args.samples, i: idx, v: cur)
+        }
+        i += 1
+    }
+}

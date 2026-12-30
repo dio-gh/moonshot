@@ -1,0 +1,180 @@
+// AV2 1.0 motion vector refinement (refinemv) and optical flow refinement
+// (opfl): §7.13.3.3 - §7.13.3.12, with the parts of §7.13.3.1, §7.13.3.2,
+// §7.13.3.7, §7.13.3.8, §7.13.3.14, §7.13.3.17, §7.10.6 and §7.22 that they
+// depend on. k6f and k6g connect the refinement and prediction stages.
+//
+// Signed arithmetic convention used throughout the k6*_refine files:
+//   This module never compares a signed Wuffs value with a literal and never
+//   uses min / max / shifts on signed values. Signed quantities are carried
+//   either
+//    - "biased": an unsigned value v + B for a fixed B (B = 2^31 for motion
+//      vectors and 32-bit samples, 0x8000 for the 16-bit opfl scratch, 16 for
+//      MvDeltas, 2^40 / 2^50 for scaled positions), so that sign tests and
+//      clipping are plain unsigned comparisons and a right shift of a biased
+//      value (bias a multiple of 2^s) is the exact floor shift of the signed
+//      value; or
+//    - "sign-magnitude": an unsigned magnitude plus a bool, for products and
+//      Round2Signed.
+//   Signed Wuffs types appear only at the public API boundary (base.i32 /
+//   base.i64 arguments and results), converted with bias_i32 / unbias_i32.
+//
+// Every "exact clamp" (.min / .max on a value whose mathematical range is
+// already inside the clamp) is annotated with the bound that makes it a
+// no-op; they exist only to give the Wuffs prover the range.
+
+pub status "#refine bad argument"
+pub status "#refine bad state"
+pub status "#refine buffer too small"
+pub status "#refine not configured"
+pub status "#refine unsupported"
+
+// §7.13.3.22 Div_Lut[ DIV_LUT_NUM ] (DIV_LUT_NUM = 129), spec/spec.txt
+// lines 28194-28204.
+pri const REFINE_DIV_LUT : roarray[129] base.u16 = [
+        512, 508, 504, 500, 496, 493, 489, 485, 482, 478, 475, 471, 468, 465, 462,
+        458, 455, 452, 449, 446, 443, 440, 437, 434, 431, 428, 426, 423, 420, 417,
+        415, 412, 410, 407, 405, 402, 400, 397, 395, 392, 390, 388, 386, 383, 381,
+        379, 377, 374, 372, 370, 368, 366, 364, 362, 360, 358, 356, 354, 352, 350,
+        349, 347, 345, 343, 341, 340, 338, 336, 334, 333, 331, 329, 328, 326, 324,
+        323, 321, 320, 318, 317, 315, 314, 312, 311, 309, 308, 306, 305, 303, 302,
+        301, 299, 298, 297, 295, 294, 293, 291, 290, 289, 287, 286, 285, 284, 282,
+        281, 280, 279, 278, 277, 275, 274, 273, 272, 271, 270, 269, 267, 266, 265,
+        264, 263, 262, 261, 260, 259, 258, 257, 256,
+]
+
+// §7.13.3.6 Refinemv_Neighbors[ 24 ][ 2 ] = { tryDy, tryDx }, stored as
+// tryDy + 2 and tryDx + 2 (spec/spec.txt lines 27194-27199).
+pri const REFINE_NEIGHBOR_DY2 : roarray[24] base.u8 = [
+        0, 0, 0, 0, 0, 1,
+        1, 1, 1, 1, 2, 2,
+        2, 2, 3, 3, 3, 3,
+        3, 4, 4, 4, 4, 4,
+]
+
+pri const REFINE_NEIGHBOR_DX2 : roarray[24] base.u8 = [
+        0, 1, 2, 3, 4, 0,
+        1, 2, 3, 4, 0, 1,
+        3, 4, 0, 1, 2, 3,
+        4, 0, 1, 2, 3, 4,
+]
+
+// Search states (refine_ctx.s_state).
+pri const REFINE_SEARCH_IDLE : base.u32 = 0
+pri const REFINE_SEARCH_RUNNING : base.u32 = 1
+pri const REFINE_SEARCH_DONE : base.u32 = 2
+
+// Index of the "centre" probe (offset 0, 0) in refine_ctx.s_idx.
+pri const REFINE_SEARCH_CENTRE : base.u32 = 24
+
+// Saturation used for |divide_and_round_array| results (§7.13.3.12). Any
+// magnitude >= 9 is clipped to OPFL_MV_DELTA_LIMIT (16) after the multiply
+// by |dist| <= 2, so saturating at 2^20 never changes mvDelta.
+pri const REFINE_SOL_SAT : base.u64 = 0x10_0000
+
+pri struct refine_ctx?(
+    // ---- Configuration (configure?).
+    configured : base.bool,
+    // BitDepth - 8 and (1 << BitDepth) - 1.
+    bd8 : base.u32[..= 4],
+    max_sample : base.u32[..= 4095],
+    // SubsamplingX, SubsamplingY.
+    sub_x : base.u32[..= 1],
+    sub_y : base.u32[..= 1],
+    // TipFrameMode == TIP_FRAME_AS_OUTPUT.
+    tip_as_output : base.bool,
+
+    // ---- Block relative motion vector arrays, indexed
+    // [ row4 ][ col4 ][ list ][ comp ] = ((row4 * 64 + col4) * 4 + list * 2 +
+    // comp) with row4, col4 in 4x4 luma units relative to the top-left of
+    // the inter block (so blocks up to 256x256).
+    // RefineMvs (§7.13.3.2 / §7.13.3.3), 1/8 sample, biased by 2^31.
+    refine_mvs : array[16384] base.u32,
+    // OpflMvs (§7.13.3.7 / §7.13.3.12), 1/16 sample, biased by 2^31.
+    opfl_mvs : array[16384] base.u32,
+    // MvDeltas (§7.13.3.7 / §7.13.3.12), biased by 16 (values 0 ..= 32).
+    mv_deltas : array[16384] base.u8,
+
+    // Region (block relative luma samples) last initialized by
+    // opfl_init_block?; opfl_compute? must stay inside it.
+    oi_valid : base.bool,
+    oi_i : base.u32[..= 256],
+    oi_j : base.u32[..= 256],
+    oi_end_i : base.u32[..= 256],
+    oi_end_j : base.u32[..= 256],
+
+    // ---- §7.13.3.17 motion vector scaling outputs (last call).
+    // startX / startY biased by 2^50; stepX / stepY are positive.
+    ms_valid : base.bool,
+    ms_start_x_b : base.u64,
+    ms_start_y_b : base.u64,
+    ms_step_x : base.u32,
+    ms_step_y : base.u32,
+
+    // ---- §7.13.3.5 reference area per refList: RefFirstX, RefLastX,
+    // RefFirstY, RefLastY (all in [0, lastX] or [0, lastY]).
+    ra_valid : array[2] base.u8,
+    ra_first_x : array[2] base.u32,
+    ra_last_x : array[2] base.u32,
+    ra_first_y : array[2] base.u32,
+    ra_last_y : array[2] base.u32,
+
+    // ---- §7.13.3.6 search state machine.
+    s_state : base.u32[..= 2],
+    // Next probe: 0 ..= 23 index into Refinemv_Neighbors, 24 = centre.
+    s_idx : base.u32[..= 24],
+    s_allow_centre : base.bool,
+    // Expanded region size (w + 4, h + 4).
+    s_w : base.u32[..= 132],
+    s_h : base.u32[..= 132],
+    // th = (w * h) << 1 of the expanded region.
+    s_th : base.u64,
+    s_best_sad : base.u64,
+    // bestDy + 2, bestDx + 2.
+    s_best_dy2 : base.u32[..= 4],
+    s_best_dx2 : base.u32[..= 4],
+    // candMvs[ list ][ comp ] at [ list * 2 + comp ], biased by 2^31.
+    s_cand : array[4] base.u32,
+    // Number of SADs consumed (diagnostics, 0 ..= 25).
+    s_probes : base.u32[..= 25],
+
+    // ---- §7.13.3.8 decisions.
+    o_have_skip : base.bool,
+    o_skip : base.bool,
+    l_valid : base.bool,
+    l_luma_n : base.u32[..= 8],
+    l_sw : base.u32[..= 8],
+    l_sh : base.u32[..= 8],
+    l_block_ref_area : base.bool,
+    l_set_ref_area : base.bool,
+    l_sub_use_ref_area : base.bool,
+
+    // ---- §7.13.3.10 / §7.13.3.11 scratch for one 16x16 gradient unit,
+    // row stride 16, values biased by 0x8000. Sized 512 so that the
+    // (ib + i) * 16 + (jb + j) indices of §7.13.3.12 are provably in bounds.
+    o_tmp : array[512] base.u16,
+    o_pd : array[512] base.u16,
+    o_gx : array[512] base.u16,
+    o_gy : array[512] base.u16,
+    // Diagnostics of the last opfl_compute?: n x n blocks solved and blocks
+    // left unchanged because det <= 0.
+    o_solved : base.u32,
+    o_singular : base.u32,
+    // True when the last opfl_compute? returned early because a scaled
+    // distance was 0 (§7.13.3.9 "terminates immediately").
+    o_zero_dist : base.bool,
+
+    // Current §7.13.3.2 / §7.13.3.3 subregion. RefineMvs and OpflMvs
+    // above are persistent from luma to both chroma planes.
+    rf_ref : array[2] base.u32[..= 7],
+    rf_mv : array[2] array[2] base.i32,
+    rf_dist : array[2] base.i32,
+    rf_tip : base.bool,
+    rf_build : base.bool,
+    rf_compound : base.bool,
+    rf_use : base.bool,
+    rf_flow : base.bool,
+    rf_search : base.bool,
+    rf_sub_x : base.u32[..= 1],
+    rf_sub_y : base.u32[..= 1],
+    rf_plane : base.u32[..= 2],
+)

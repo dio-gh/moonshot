@@ -49,6 +49,8 @@ struct audio_seek_history* audio_seek_history_open(FILE* file, unsigned kind, ui
                                                    size_t bytes);
 void audio_seek_save(struct audio_seek_history* h, struct audio_seek_point point,
                      const void* decoder);
+// A read-ahead hint only. Thinning can change the answer before resume.
+bool audio_seek_indexed(struct audio_seek_history* h, int64_t ready_ns);
 bool audio_seek_resume(struct audio_seek_history* h, struct audio_seek_point* point, void* decoder);
 struct matroska_cluster_map;
 // Borrow a stamped map from the video session or share a separately
@@ -211,38 +213,56 @@ struct mp3_seek_table* aac_history_mp3(FILE* file, struct mp3_seek_table** own) 
 }
 
 // One table per pinned session, bounded even when track selection changes.
-// Thin by swapping storage slots rather than moving decoder objects.
-enum { AUDIO_POINT_COUNT = 4096, AUDIO_POINT_BYTES = 16 * 1024 * 1024 };
+// Large decoder states include scratch arrays for every channel, coding
+// tool and output sample. Skip only all-zero pieces. Restoring even unused
+// bytes keeps this independent of the Wuffs layout and bitstream profile.
+// A 16 MiB arena holds fewer than 65536 pieces. Links are one-based.
+enum { AUDIO_POINT_COUNT = 4096, AUDIO_POINT_BYTES = 16 * 1024 * 1024,
+       AUDIO_PIECE_BYTES = 256 };
+struct audio_seek_piece {
+  uint16_t next, block;
+  uint8_t data[AUDIO_PIECE_BYTES];
+};
+struct audio_seek_slot {
+  uint16_t first, last, pieces;
+};
 struct audio_seek_history {
   SRWLOCK lock;
-  unsigned kind, count, limit;
+  unsigned kind, count, required, available;
+  uint16_t spare, issued;
   uint64_t track, spacing;
   size_t bytes;
   struct audio_seek_point points[AUDIO_POINT_COUNT];
-  unsigned slot[AUDIO_POINT_COUNT];
+  struct audio_seek_slot slot[AUDIO_POINT_COUNT];
 };
 
 struct audio_seek_history* audio_seek_history_open(FILE* file, unsigned kind, uint64_t track,
                                                    size_t bytes) {
   struct aac_history_pool* pool = aac_scope.pool;
   if (!file || file != aac_scope.file || !pool) return NULL;
-  size_t limit = bytes ? (AUDIO_POINT_BYTES - sizeof(struct audio_seek_history)) / bytes
-                       : AUDIO_POINT_COUNT;
-  if (limit > AUDIO_POINT_COUNT) limit = AUDIO_POINT_COUNT;
-  if (limit < 2) return NULL;
+  size_t budget = AUDIO_POINT_BYTES - sizeof(struct audio_seek_history);
+  if (bytes > budget / 2) return NULL;
+  // Keep the existing flat allocation for small states and positions.
+  unsigned required = bytes > budget / AUDIO_POINT_COUNT
+      ? (unsigned)((bytes + AUDIO_PIECE_BYTES - 1) / AUDIO_PIECE_BYTES) : 0;
+  unsigned available = (unsigned)(budget / sizeof(struct audio_seek_piece));
+  if (required * 2 > available) return NULL;
   AcquireSRWLockExclusive(&pool->lock);
   struct audio_seek_history* h = pool->sound;
   if (!h) {
-    h = malloc(sizeof *h + bytes * limit);
+    h = malloc(sizeof *h + (required ? budget : bytes * AUDIO_POINT_COUNT));
     if (h) {
       InitializeSRWLock(&h->lock);
       h->kind = kind;
       h->count = 0;
-      h->limit = (unsigned)limit;
+      h->required = required;
+      h->available = available;
+      h->spare = h->issued = 0;
       h->track = track;
       h->spacing = UINT64_C(1000000000);
       h->bytes = bytes;
-      for (unsigned i = 0; i < limit; ++i) h->slot[i] = i;
+      for (unsigned i = 0; i < AUDIO_POINT_COUNT; ++i)
+        h->slot[i] = (struct audio_seek_slot){(uint16_t)i, 0, 0};
       pool->sound = h;
     }
   }
@@ -262,20 +282,61 @@ void audio_seek_save(struct audio_seek_history* h, struct audio_seek_point point
       return;
     }
   }
-  if (h->count == h->limit) {
+  struct audio_seek_piece* arena = (struct audio_seek_piece*)(h + 1);
+  // Reserve for an incompressible snapshot before touching the decoder.
+  // Unlink dropped chains in O(1) each. Never compact the arena under
+  // the lock. Thinning can repeat when only small states were evicted.
+  while (h->count == AUDIO_POINT_COUNT || h->available < h->required) {
     unsigned kept = 0;
-    for (unsigned i = 1; i < h->count; i += 2) {
-      unsigned slot = h->slot[kept];
-      h->slot[kept] = h->slot[i];
-      h->slot[i] = slot;
-      h->points[kept++] = h->points[i];
+    for (unsigned i = 0; i < h->count; i += 2) {
+      struct audio_seek_slot drop = h->slot[i];
+      if (drop.pieces) {
+        arena[drop.last - 1].next = h->spare;
+        h->spare = drop.first;
+        h->available += drop.pieces;
+      }
+      if (i + 1 < h->count) {
+        struct audio_seek_slot slot = h->slot[kept];
+        h->slot[kept] = h->slot[i + 1];
+        h->slot[i + 1] = slot;
+        h->points[kept++] = h->points[i + 1];
+      }
     }
     h->count = kept;
     if (h->spacing <= UINT64_MAX / 2) h->spacing *= 2;
   }
-  if (h->bytes) memcpy((uint8_t*)(h + 1) + h->slot[h->count] * h->bytes, decoder, h->bytes);
+  struct audio_seek_slot* slot = &h->slot[h->count];
+  if (h->required) {
+    static const uint8_t zero[AUDIO_PIECE_BYTES] = {0};
+    *slot = (struct audio_seek_slot){0};
+    for (size_t i = 0; i < h->bytes; i += AUDIO_PIECE_BYTES) {
+      size_t n = h->bytes - i < AUDIO_PIECE_BYTES ? h->bytes - i : AUDIO_PIECE_BYTES;
+      const uint8_t* src = (const uint8_t*)decoder + i;
+      if (!memcmp(src, zero, n)) continue;
+      uint16_t id = h->spare ? h->spare : ++h->issued;
+      struct audio_seek_piece* piece = &arena[id - 1];
+      if (h->spare) h->spare = piece->next;
+      piece->next = slot->first;
+      piece->block = (uint16_t)(i / AUDIO_PIECE_BYTES);
+      memcpy(piece->data, src, n);
+      if (!slot->pieces) slot->last = id;
+      slot->first = id;
+      ++slot->pieces;
+      --h->available;
+    }
+  } else if (h->bytes) {
+    memcpy((uint8_t*)(h + 1) + slot->first * h->bytes, decoder, h->bytes);
+  }
   h->points[h->count++] = point;
   ReleaseSRWLockExclusive(&h->lock);
+}
+
+bool audio_seek_indexed(struct audio_seek_history* h, int64_t ready_ns) {
+  if (!h) return false;
+  AcquireSRWLockShared(&h->lock);
+  bool known = h->count && h->points[0].ready_ns <= ready_ns;
+  ReleaseSRWLockShared(&h->lock);
+  return known;
 }
 
 bool audio_seek_resume(struct audio_seek_history* h, struct audio_seek_point* point, void* decoder) {
@@ -290,7 +351,20 @@ bool audio_seek_resume(struct audio_seek_history* h, struct audio_seek_point* po
   bool use = lo && h->points[lo - 1].offset > point->offset;
   if (use) {
     *point = h->points[lo - 1];
-    if (h->bytes) memcpy(decoder, (uint8_t*)(h + 1) + h->slot[lo - 1] * h->bytes, h->bytes);
+    uint16_t id = h->slot[lo - 1].first;
+    if (h->required) {
+      const struct audio_seek_piece* arena = (const struct audio_seek_piece*)(h + 1);
+      memset(decoder, 0, h->bytes);
+      while (id) {
+        const struct audio_seek_piece* piece = &arena[id - 1];
+        size_t i = (size_t)piece->block * AUDIO_PIECE_BYTES;
+        size_t n = h->bytes - i < AUDIO_PIECE_BYTES ? h->bytes - i : AUDIO_PIECE_BYTES;
+        memcpy((uint8_t*)decoder + i, piece->data, n);
+        id = piece->next;
+      }
+    } else if (h->bytes) {
+      memcpy(decoder, (uint8_t*)(h + 1) + id * h->bytes, h->bytes);
+    }
   }
   ReleaseSRWLockShared(&h->lock);
   return use;

@@ -1,0 +1,697 @@
+// §7.22 Motion field motion vector storage process (spec.txt
+// 31647-31895), the decode_block selection of its mvMethod (§5.20.4.1),
+// get_tip_cand / store_refined_mvs / opfl_allowed_for_refs helpers, and the
+// per-frame loading of MV inputs from the frame header.
+//
+// ---- External block refinement data (produced by the k module) ----
+// §7.22 reads arrays computed by the inter sample prediction process
+// (§7.13.3): Mask (wedge mask), RefineMvs and MvDeltas (refinemv / optical
+// flow / TIP refinement). They are passed in caller-owned buffers:
+//   mask:   Mask[ i ][ j ] (u8) of the current block at byte
+//           i * Block_Width[ bSize ] + j.
+//   refine: per 4x4 luma unit (i4, j4) of the current block (i4, j4 < 64) a
+//           32-byte record at ((i4 * 64) + j4) * 32 holding little-endian
+//           i32 RefineMvs[ i4 ][ j4 ][ list ][ comp ] at +0 + list*8 +
+//           comp*4 and MvDeltas[ i4 ][ j4 ][ list ][ comp ] at +16 + list*8 +
+//           comp*4 (MVS_REFINE_LEN bytes in total).
+// When a path needs one of these and the buffer is too short, the process
+// returns "#short AV2 output buffer".
+
+pri const MVS_REFINE_LEN : base.u64 = 131072
+
+// Reads one i32 of the refine buffer (see above).
+pri func mv_state.mf_refine_i32(refine: roslice base.u8, i4: base.u32[..= 63], j4: base.u32[..= 63],
+        field: base.u64[..= 28]) base.i32 {
+    var o : base.u64
+    o = ((((args.i4 as base.u64) * 64) + (args.j4 as base.u64)) * 32) + args.field
+    return this.peek_i32(wb: args.refine, off: o)
+}
+
+// store_refined_mvs( ) of §5.20.4.1 (CWP_EQUAL == 8).
+pri func mv_state.mf_store_refined_mvs() base.bool {
+    if TIP_WEIGHTING_FACTOR[this.tip_global_wtd_index] <> 8 {
+        return false
+    }
+    return this.enable_tip_refinemv and (this.num_future_refs > 0) and (this.num_past_refs > 0)
+}
+
+// opfl_allowed_for_refs( refFrames ) of §5.20.7.6.
+pri func mv_state.mf_opfl_allowed_for_refs(r0: base.u32, r1: base.u32) base.bool {
+    var d0 : base.i32[-127 ..= 127]
+    var d1 : base.i32[-127 ..= 127]
+    if this.frame_type == SWITCH_FRAME {
+        return false
+    }
+    if this.is_scaled(r: args.r0, check_restricted: true) or this.is_scaled(r: args.r1, check_restricted: true) {
+        return false
+    }
+    d0 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: args.r0))
+    d1 = this.get_relative_dist(a: this.order_hint, b: this.oh(r: args.r1))
+    if (d0 as base.i64) <= 0 {
+        return (d1 as base.i64) > 0
+    }
+    return (d1 as base.i64) <= 0
+}
+
+// is_global_mv_cand( candMode, candSize, candRef ) of §7.13.3.24.
+pri func mv_state.mf_is_global_mv_cand(mode: base.u32, size: base.u32, r: base.u32) base.bool {
+    var s : base.u32[..= 28]
+    s = args.size.min(no_more_than: 28)
+    if (args.mode <> GLOBALMV) and (args.mode <> GLOBAL_GLOBALMV) {
+        return false
+    }
+    if this.gmtype(r: args.r) <= IDENTITY {
+        return false
+    }
+    // Min( Block_Width, Block_Height ) >= 8.
+    return (NUM_4X4_BLOCKS_WIDE[s] >= 2) and (NUM_4X4_BLOCKS_HIGH[s] >= 2)
+}
+
+// get_tip_cand( candRow, candCol ) of §7.22 -> this.t_cand_mvs.
+pri func mv_state.mf_get_tip_cand!(wb: roslice base.u8, cand_row: base.u32, cand_col: base.u32) {
+    var row : base.i32[..= 16383]
+    var col : base.i32[..= 16383]
+    var base_row : base.u32[..= 0xFFFF]
+    var base_col : base.u32[..= 0xFFFF]
+    var shift : base.u32[..= 2]
+    var d : base.u32[..= 0xFFFF]
+    var cr : base.u32
+    var cc : base.u32
+    var x8 : base.u32
+    var y8 : base.u32
+    var m0 : base.i32
+    var m1 : base.i32
+    var list : base.u32
+    var comp : base.u32
+    var v : base.i64
+
+    row = (args.cand_row.min(no_more_than: 16383)) as base.i32
+    col = (args.cand_col.min(no_more_than: 16383)) as base.i32
+    base_row = this.mi_row_base(wb: args.wb, row: row, col: col)
+    base_col = this.mi_col_base(wb: args.wb, row: row, col: col)
+    shift = 1
+    if this.mi_flag(wb: args.wb, row: row, col: col, mask: MVS_FLAG_TIP_SIZE_16X16) {
+        shift = 2
+    }
+    d = (args.cand_row ~mod- base_row) & 0xFFFF
+    cr = base_row + ((d >> shift) << shift)
+    d = (args.cand_col ~mod- base_col) & 0xFFFF
+    cc = base_col + ((d >> shift) << shift)
+    x8 = cc >> 1
+    x8 = x8.min(no_more_than: (this.mi_cols >> 1) ~sat- 1)
+    y8 = cr >> 1
+    y8 = y8.min(no_more_than: (this.mi_rows >> 1) ~sat- 1)
+    this.t_cand_mvs[0][0] = 0
+    this.t_cand_mvs[0][1] = 0
+    this.t_cand_mvs[1][0] = 0
+    this.t_cand_mvs[1][1] = 0
+    if this.mf_valid(wb: args.wb, y8: y8, x8: x8) {
+        this.get_tip_offsets!()
+        m0 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 0)
+        m1 = this.mf_mv(wb: args.wb, y8: y8, x8: x8, comp: 1)
+        this.get_mv_projection!(mv0: m0, mv1: m1, numerator: this.t_tip_past_offset, denominator: this.t_tip_ref_offset)
+        this.t_cand_mvs[0][0] = this.t_mv[0]
+        this.t_cand_mvs[0][1] = this.t_mv[1]
+        this.get_mv_projection!(mv0: m0, mv1: m1, numerator: this.t_tip_future_offset, denominator: this.t_tip_ref_offset)
+        this.t_cand_mvs[1][0] = this.t_mv[0]
+        this.t_cand_mvs[1][1] = this.t_mv[1]
+    }
+    row = (cr.min(no_more_than: 16383)) as base.i32
+    col = (cc.min(no_more_than: 16383)) as base.i32
+    list = 0
+    while list < 2 {
+        comp = 0
+        while comp < 2,
+                inv list < 2,
+        {
+            v = (this.t_cand_mvs[list][comp] as base.i64) +
+                    (this.mi_mv(wb: args.wb, row: row, col: col, field: MVS_MVS, list: 0, comp: comp) as base.i64)
+            this.t_cand_mvs[list][comp] = this.clip_mv(v: v)
+            comp += 1
+        }
+        list += 1
+    }
+}
+
+// One list of the §7.22 motion vector selection for the 8x8 unit (i8, j8)
+// of the block at (r, c). Result in this.t_mv.
+pri func mv_state.mf_list_mv!(wb: roslice base.u8, refine: roslice base.u8, list: base.u32[..= 1],
+        ref_idx: base.u32[..= 7], i8: base.u32[..= 31], j8: base.u32[..= 31], row: base.u32[..= 16447],
+        col: base.u32[..= 16447], n: base.u32, tip_pred: base.bool, mv_method: base.u32[..= 2],
+        b_size: base.u32[..= 28]) base.status {
+    var ri : base.i32[..= 16447]
+    var ci : base.i32[..= 16447]
+    var v0 : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var v1 : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+    var w0 : base.i64
+    var w1 : base.i64
+    var t0 : base.i64[-0x4_0000_0000 ..= 0x4_0000_0000]
+    var t1 : base.i64[-0x4_0000_0000 ..= 0x4_0000_0000]
+    var a : base.u32
+    var b : base.u32
+    var r : base.i64[-0x6000_0000_0000_0000 ..= 0x6000_0000_0000_0000]
+    var i : base.u32
+    var fo : base.u64[..= 24]
+    var q : base.i64[-0x8000_0000 ..= 0x7FFF_FFFF]
+
+    ri = args.row as base.i32
+    ci = args.col as base.i32
+    if args.mv_method > 0 {
+        if this.use_refinemv or args.tip_pred {
+            if args.refine.length() < MVS_REFINE_LEN {
+                return "#short AV2 output buffer"
+            }
+            fo = (args.list as base.u64) * 8
+            v0 = this.mf_refine_i32(refine: args.refine, i4: args.i8 * 2, j4: args.j8 * 2, field: fo) as base.i64
+            v1 = this.mf_refine_i32(refine: args.refine, i4: args.i8 * 2, j4: args.j8 * 2, field: fo + 4) as base.i64
+        } else {
+            v0 = this.mi_mv(wb: args.wb, row: ri, col: ci, field: MVS_MVS, list: args.list, comp: 0) as base.i64
+            v1 = this.mi_mv(wb: args.wb, row: ri, col: ci, field: MVS_MVS, list: args.list, comp: 1) as base.i64
+        }
+        w0 = v0
+        w1 = v1
+        if args.mv_method == 1 {
+            if args.refine.length() < MVS_REFINE_LEN {
+                return "#short AV2 output buffer"
+            }
+            fo = 16 + ((args.list as base.u64) * 8)
+            if (args.n == 4) and (not args.tip_pred) {
+                t0 = 0
+                t1 = 0
+                a = 0
+                while a < 2 {
+                    b = 0
+                    while b < 2,
+                            inv a < 2,
+                    {
+                        q = this.mf_refine_i32(refine: args.refine, i4: a, j4: b, field: fo) as base.i64
+                        t0 = this.mf_partial(v: t0) + q
+                        q = this.mf_refine_i32(refine: args.refine, i4: a, j4: b, field: fo + 4) as base.i64
+                        t1 = this.mf_partial(v: t1) + q
+                        b += 1
+                    }
+                    a += 1
+                }
+                r = this.round2signed(x: t0, n: 3)
+                w0 = v0 + (this.limit_i32(v: r) as base.i64)
+                r = this.round2signed(x: t1, n: 3)
+                w1 = v1 + (this.limit_i32(v: r) as base.i64)
+            } else {
+                t0 = this.mf_refine_i32(refine: args.refine, i4: args.i8 * 2, j4: args.j8 * 2, field: fo) as base.i64
+                t1 = this.mf_refine_i32(refine: args.refine, i4: args.i8 * 2, j4: args.j8 * 2, field: fo + 4) as base.i64
+                r = this.round2signed(x: t0, n: 1)
+                w0 = v0 + (this.limit_i32(v: r) as base.i64)
+                r = this.round2signed(x: t1, n: 1)
+                w1 = v1 + (this.limit_i32(v: r) as base.i64)
+            }
+        }
+        this.t_mv[0] = this.limit_i32(v: w0)
+        this.t_mv[1] = this.limit_i32(v: w1)
+        return ok
+    }
+    if args.tip_pred {
+        this.mf_get_tip_cand!(wb: args.wb, cand_row: args.row, cand_col: args.col)
+        this.t_mv[0] = this.t_cand_mvs[args.list][0]
+        this.t_mv[1] = this.t_cand_mvs[args.list][1]
+    } else if (this.motion_mode >= LOCALWARP) and (not this.force_integer_mv) {
+        i = 0
+        while i < 6 {
+            this.t_params[i] = this.local_warp_params[args.list][i]
+            i += 1
+        }
+        this.get_sub_block_warp_mv!(x: args.col * 4, y: args.row * 4)
+    } else if this.mf_is_global_mv_cand(mode: this.y_mode, size: args.b_size, r: args.ref_idx) and
+            (not this.force_integer_mv) {
+        i = 0
+        while i < 6 {
+            this.t_params[i] = this.gm_params[args.ref_idx][i]
+            i += 1
+        }
+        this.get_sub_block_warp_mv!(x: args.col * 4, y: args.row * 4)
+    } else {
+        this.t_mv[0] = this.mi_mv(wb: args.wb, row: ri, col: ci, field: MVS_MVS, list: args.list, comp: 0)
+        this.t_mv[1] = this.mi_mv(wb: args.wb, row: ri, col: ci, field: MVS_MVS, list: args.list, comp: 1)
+    }
+    return ok
+}
+
+// §7.22 motion field motion vector storage process for the block at (r, c)
+// of size b_size: writes MfRefFrames / MfMvs into the current frame's
+// reference store cell (rs, cell this.cur_cell). Block state used:
+// compound_type, use_refinemv, motion_mode, y_mode, local_warp_params, and
+// RefFrames / Mvs of region A (wb).
+pri func mv_state.motion_field_mv_storage!(wb: roslice base.u8, rs: slice base.u8, refine: roslice base.u8,
+        mask: roslice base.u8, r: base.u32, c: base.u32, b_size: base.u32, mv_method: base.u32[..= 2]) base.status {
+    var bs : base.u32[..= 28]
+    var bw4f : base.u32[..= 64]
+    var bh4f : base.u32[..= 64]
+    var n : base.u32
+    var bw4 : base.u32[..= 64]
+    var bh4 : base.u32[..= 64]
+    var rr : base.u32[..= 16383]
+    var cc : base.u32[..= 16383]
+    var ref0 : base.u32[..= 255]
+    var ref1 : base.u32[..= 255]
+    var is_wedge : base.bool
+    var tip_pred : base.bool
+    var h8n : base.u32[..= 32]
+    var w8n : base.u32[..= 32]
+    var i8 : base.u32
+    var j8 : base.u32
+    var allow0 : base.bool
+    var allow1 : base.bool
+    var count0 : base.u32[..= 64]
+    var count1 : base.u32[..= 64]
+    var i : base.u32
+    var j : base.u32
+    var stride : base.u64[..= 256]
+    var m : base.u32[..= 255]
+    var x8 : base.u32
+    var y8 : base.u32
+    var row : base.u32[..= 16447]
+    var col : base.u32[..= 16447]
+    var list : base.u32
+    var ref_idx : base.u32[..= 255]
+    var refs0 : base.u32[..= 255]
+    var refs1 : base.u32[..= 255]
+    var f00 : base.i32[-2047 ..= 2047]
+    var f01 : base.i32[-2047 ..= 2047]
+    var f10 : base.i32[-2047 ..= 2047]
+    var f11 : base.i32[-2047 ..= 2047]
+    var g0 : base.i32[-2047 ..= 2047]
+    var g1 : base.i32[-2047 ..= 2047]
+    var r0n : base.u32[..= 255]
+    var r1n : base.u32[..= 255]
+    var o0 : base.i32
+    var o1 : base.i32
+    var d0 : base.i32[-127 ..= 127]
+    var d1 : base.i32[-127 ..= 127]
+    var sw : base.bool
+    var status : base.status
+    var o : base.u64
+    var cm : base.i32[-127 ..= 127]
+    var uniform : base.bool
+    var first : roslice base.u8
+    var rec : slice base.u8
+    var copied : base.u64
+
+    if not this.enable_ref_frame_mvs {
+        return ok
+    }
+    if (not this.configured) or (args.r >= this.mi_rows) or (args.c >= this.mi_cols) or (args.b_size > 28) or
+            this.internal_error {
+        return "#bad AV2 call sequence"
+    }
+    if (args.wb.length() < (this.mf_base + ((this.mi_cols as base.u64) * (this.mi_rows as base.u64) * (MVS_MF_BYTES >> 2)))) or
+            (args.rs.length() < (this.ref_cell_bytes * (MVS_NUM_CELLS as base.u64))) {
+        return "#short AV2 output buffer"
+    }
+    bs = args.b_size
+    bw4f = NUM_4X4_BLOCKS_WIDE[bs]
+    bh4f = NUM_4X4_BLOCKS_HIGH[bs]
+    n = 8
+    if (bw4f <= 2) and (bh4f <= 2) and (this.tip_frame_mode <> TIP_FRAME_AS_OUTPUT) {
+        n = 4
+    }
+    rr = args.r.min(no_more_than: 16383)
+    cc = args.c.min(no_more_than: 16383)
+    bw4 = bw4f.min(no_more_than: this.mi_cols ~sat- cc)
+    bh4 = bh4f.min(no_more_than: this.mi_rows ~sat- rr)
+    ref0 = this.mi_ref(wb: args.wb, row: rr as base.i32, col: cc as base.i32, list: 0)
+    ref1 = this.mi_ref(wb: args.wb, row: rr as base.i32, col: cc as base.i32, list: 1)
+    is_wedge = (ref0 < 8) and (ref1 < 8) and (ref0 <> TIP_FRAME) and (this.compound_type == COMPOUND_WEDGE)
+    tip_pred = ref0 == TIP_FRAME
+    if tip_pred {
+        ref0 = this.closest_past
+        ref1 = this.closest_future
+    }
+    if (tip_pred or (this.tip_frame_mode == TIP_FRAME_AS_OUTPUT)) and
+            (TIP_WEIGHTING_FACTOR[this.tip_global_wtd_index] == 16) {
+        ref1 = NONE_REF
+    }
+    stride = (bw4f as base.u64) * 4
+    if is_wedge and (args.mask.length() < (stride * ((bh4f as base.u64) * 4))) {
+        return "#short AV2 output buffer"
+    }
+    // §7.22. The only other caller is TIP output, explicitly excluded.
+    // For ordinary translation store_block! wrote a common MV per used
+    // list throughout this block. Only SUB_MVS can subsequently change,
+    // and mf_list_mv! reads MVS_MVS here. No per-position mask, warp,
+    // refinement or TIP vector participates. A repeated list projection
+    // also leaves the same last t_mv scratch value. Both inactive lists
+    // visit no vector at all. Preserve clipped right and bottom bounds.
+    uniform = (args.mv_method == 0) and (not is_wedge) and (not tip_pred) and
+            (this.tip_frame_mode <> TIP_FRAME_AS_OUTPUT) and (this.motion_mode < LOCALWARP) and
+            (this.y_mode <> GLOBALMV) and (this.y_mode <> GLOBAL_GLOBALMV) and
+            (this.mi_row == args.r) and (this.mi_col == args.c) and (this.mi_size == bs)
+    h8n = (bh4 + 1) >> 1
+    w8n = (bw4 + 1) >> 1
+    i8 = 0
+    while i8 < 32 {
+        if i8 >= h8n {
+            break
+        }
+        j8 = 0
+        while j8 < 32,
+                inv i8 < 32,
+        {
+            if j8 >= w8n {
+                break
+            }
+            allow0 = true
+            allow1 = true
+            if is_wedge {
+                count0 = 0
+                count1 = 0
+                i = 0
+                while i < 8,
+                        inv i8 < 32,
+                        inv j8 < 32,
+                {
+                    j = 0
+                    while j < 8,
+                            inv i8 < 32,
+                            inv j8 < 32,
+                            inv i < 8,
+                    {
+                        o = ((((i8 * 8) + i) as base.u64) * stride) + (((j8 * 8) + j) as base.u64)
+                        m = this.peek8(wb: args.mask, off: o)
+                        if (m > 60) and (count0 < 64) {
+                            count0 += 1
+                        }
+                        if (m < 4) and (count1 < 64) {
+                            count1 += 1
+                        }
+                        j += 1
+                    }
+                    i += 1
+                }
+                if count0 >= 60 {
+                    allow1 = false
+                } else if count1 >= 60 {
+                    allow0 = false
+                }
+            }
+            x8 = (cc >> 1) + j8
+            y8 = (rr >> 1) + i8
+            row = rr + (i8 * 2)
+            col = cc + (j8 * 2)
+            if uniform and (first.length() >= 6) {
+                o = this.saved_off(slot: 16, y8: y8, x8: x8)
+                if o < args.rs.length() {
+                    rec = args.rs[o ..]
+                    if (rec.length() >= 6) and (first.length() >= 6) {
+                        copied = rec[.. 6].copy_from_slice!(s: first[.. 6])
+                        if copied <> 6 {
+                            return "#bad AV2 call sequence"
+                        }
+                        j8 += 1
+                        continue
+                    }
+                }
+            }
+            refs0 = NONE_REF
+            refs1 = NONE_REF
+            f00 = 0
+            f01 = 0
+            f10 = 0
+            f11 = 0
+            list = 0
+            while list < 2,
+                    inv i8 < 32,
+                    inv j8 < 32,
+            {
+                ref_idx = ref0
+                if list == 1 {
+                    ref_idx = ref1
+                }
+                if ref_idx < 8 {
+                    status = this.mf_list_mv!(wb: args.wb, refine: args.refine, list: list, ref_idx: ref_idx,
+                            i8: i8, j8: j8, row: row, col: col, n: n, tip_pred: tip_pred,
+                            mv_method: args.mv_method, b_size: bs)
+                    if not status.is_ok() {
+                        return status
+                    }
+                    if ((this.t_mv[0] as base.i64) <= 2047) and ((this.t_mv[0] as base.i64) >= (0 - 2047)) and
+                            ((this.t_mv[1] as base.i64) <= 2047) and ((this.t_mv[1] as base.i64) >= (0 - 2047)) {
+                        g0 = this.limit_component(v: this.t_mv[0] as base.i64)
+                        g1 = this.limit_component(v: this.t_mv[1] as base.i64)
+                        if (list == 0) and allow0 {
+                            f00 = g0
+                            f01 = g1
+                            refs0 = ref_idx
+                        } else if (list == 1) and allow1 {
+                            f10 = g0
+                            f11 = g1
+                            refs1 = ref_idx
+                        }
+                    }
+                }
+                list += 1
+            }
+            r0n = refs0
+            r1n = refs1
+            if (r0n <> NONE_REF) and (r1n == NONE_REF) {
+                refs1 = r0n
+                f10 = f00
+                f11 = f01
+            } else if (r1n <> NONE_REF) and (r0n == NONE_REF) {
+                refs0 = r1n
+                f00 = f10
+                f01 = f11
+            } else if (r0n <> NONE_REF) and (r1n <> NONE_REF) {
+                o0 = this.oh(r: r0n)
+                o1 = this.oh(r: r1n)
+                d0 = this.get_relative_dist(a: o0, b: this.order_hint)
+                d1 = this.get_relative_dist(a: o1, b: this.order_hint)
+                if (((d0 as base.i64) < 0) and ((d1 as base.i64) < 0)) or
+                        (((d0 as base.i64) > 0) and ((d1 as base.i64) > 0)) {
+                    sw = (this.get_relative_dist(a: o0, b: o1) as base.i64) < 0
+                } else {
+                    sw = ((d0 as base.i64) > 0) and ((d1 as base.i64) < 0)
+                }
+                if sw {
+                    refs0 = r1n
+                    refs1 = r0n
+                    g0 = f00
+                    g1 = f01
+                    f00 = f10
+                    f01 = f11
+                    f10 = g0
+                    f11 = g1
+                }
+            }
+            o = this.saved_off(slot: 16, y8: y8, x8: x8)
+            if o <> 0xFFFF_FFFF_FFFF_FFFF {
+                this.poke8!(wb: args.rs, off: o, v: refs0)
+                this.poke8!(wb: args.rs, off: o ~sat+ 1, v: refs1)
+                cm = this.compression_mv(v: f00)
+                this.poke8!(wb: args.rs, off: o ~sat+ 2, v: (((cm as base.i64) + 256) as base.u32) & 0xFF)
+                cm = this.compression_mv(v: f01)
+                this.poke8!(wb: args.rs, off: o ~sat+ 3, v: (((cm as base.i64) + 256) as base.u32) & 0xFF)
+                cm = this.compression_mv(v: f10)
+                this.poke8!(wb: args.rs, off: o ~sat+ 4, v: (((cm as base.i64) + 256) as base.u32) & 0xFF)
+                cm = this.compression_mv(v: f11)
+                this.poke8!(wb: args.rs, off: o ~sat+ 5, v: (((cm as base.i64) + 256) as base.u32) & 0xFF)
+                if uniform and (i8 == 0) and (j8 == 0) and (o < args.rs.length()) {
+                    first = args.rs[o ..]
+                }
+            }
+            j8 += 1
+        }
+        i8 += 1
+    }
+    return ok
+}
+
+// The §5.20.4.1 decode_block tail for PlaneStart == 0: selects mvMethod and
+// runs §7.22 for the current block (this.mi_row, mi_col, mi_size). Call for
+// every block (intra blocks too) after the k module predicted the block;
+// luma_use_optflow_refinement is the k module's LumaUseOptflowRefinement.
+pri func mv_state.store_motion_field_block!(wb: roslice base.u8, rs: slice base.u8, refine: roslice base.u8,
+        mask: roslice base.u8, luma_use_optflow_refinement: base.bool) base.status {
+    var is_comp : base.bool
+    var m : base.u32[..= 2]
+    var status : base.status
+
+    is_comp = this.is_inter_ref(r: this.ref_frame[1])
+    m = 0
+    if is_comp and this.mf_opfl_allowed_for_refs(r0: this.ref_frame[0], r1: this.ref_frame[1]) and this.use_optflow {
+        m = 1
+    } else if is_comp and (this.compound_type == COMPOUND_AVERAGE) and this.use_refinemv {
+        m = 2
+    } else if this.ref_frame[0] == TIP_FRAME {
+        if this.mf_store_refined_mvs() {
+            m = 2
+            if args.luma_use_optflow_refinement {
+                m = 1
+            }
+        }
+    }
+    status = this.motion_field_mv_storage!(wb: args.wb, rs: args.rs, refine: args.refine, mask: args.mask,
+            r: this.mi_row, c: this.mi_col, b_size: this.mi_size, mv_method: m)
+    return status
+}
+
+// Copies the per-frame MV inputs from the frame header (and the per-slot
+// reference data that FH keeps for §7.23) into this.mv. Call after the
+// uncompressed header, before mv.begin_frame!.
+pri func decoder.mv_load_frame!() base.status {
+    var i : base.u32
+    var j : base.u32
+
+    if not this.mv.configured {
+        return "#bad AV2 call sequence"
+    }
+    this.mv.frame_type = this.fh.frame_type
+    this.mv.frame_is_intra = this.fh.frame_is_intra
+    // §5.18. A sequence configured for 256x256 superblocks uses 128x128
+    // on intra frames. Reset on every header, including the next inter.
+    this.mv.sb_size = this.fh.sb_size
+    this.mv.order_hint = (this.fh.order_hint.min(no_more_than: 0x7FFF_FFFF)) as base.i32
+    i = 0
+    while i < 8 {
+        if i < 7 {
+            this.mv.order_hints[i] = this.fh.order_hints[i]
+            this.mv.frame_distance[i] = this.fh.frame_distance[i]
+            this.mv.ref_frame_idx[i] = this.fh.ref_frame_idx[i]
+            this.mv.gm_type[i] = this.fh.gm_type[i]
+            j = 0
+            while j < 6,
+                    inv i < 7,
+            {
+                this.mv.gm_params[i][j] = this.fh.gm_params[i][j]
+                j += 1
+            }
+        } else {
+            // TIP_FRAME: no order hint / distance / global motion of its own.
+            this.mv.order_hints[7] = 0 - 1
+            this.mv.frame_distance[7] = 0
+            this.mv.ref_frame_idx[7] = 0
+            this.mv.gm_type[7] = IDENTITY
+            j = 0
+            while j < 6 {
+                this.mv.gm_params[7][j] = DEFAULT_WARP_PARAMS[j]
+                j += 1
+            }
+        }
+        i ~sat+= 1
+    }
+    this.mv.num_total_refs = this.fh.num_total_refs
+    this.mv.num_same_ref_compound = this.fh.num_same_ref_compound
+    this.mv.num_past_refs = this.fh.num_past_refs
+    this.mv.num_future_refs = this.fh.num_future_refs
+    this.mv.closest_past = this.fh.closest_past.min(no_more_than: 255)
+    this.mv.closest_future = this.fh.closest_future.min(no_more_than: 255)
+    this.mv.orig_closest_past = this.fh.orig_closest_past.min(no_more_than: 255)
+    this.mv.orig_closest_future = this.fh.orig_closest_future.min(no_more_than: 255)
+    this.mv.furthest_future = this.fh.furthest_future.min(no_more_than: 255)
+    this.mv.skip_seg_frame = this.fh.skip_seg_frame.min(no_more_than: 7)
+    this.mv.skip_mode_frame[0] = this.fh.skip_mode_frame[0]
+    this.mv.skip_mode_frame[1] = this.fh.skip_mode_frame[1]
+    this.mv.force_integer_mv = this.fh.force_integer_mv
+    this.mv.allow_screen_content_tools = this.fh.allow_screen_content_tools
+    this.mv.allow_intrabc = this.fh.allow_intrabc
+    this.mv.frame_mv_precision = this.fh.frame_mv_precision.min(no_more_than: 6)
+    this.mv.use_per_block_mv_precision = this.fh.use_per_block_mv_precision
+    this.mv.max_drl_bits_minus_1 = this.fh.max_drl_bits_minus_1.min(no_more_than: 4)
+    this.mv.max_bvp_drl_bits_minus_1 = this.fh.max_bvp_drl_bits_minus_1
+    this.mv.use_ref_frame_mvs = this.fh.use_ref_frame_mvs
+    this.mv.proj_step = this.fh.proj_step.max(no_less_than: 1)
+    this.mv.tip_frame_mode = this.fh.tip_frame_mode
+    this.mv.tip_global_wtd_index = this.fh.tip_global_wtd_index
+    this.mv.tip_global_mv[0] = this.fh.tip_global_mv[0]
+    this.mv.tip_global_mv[1] = this.fh.tip_global_mv[1]
+    this.mv.tip_interp_filter = this.fh.tip_interp_filter
+    this.mv.allow_tip_hole_fill = this.fh.allow_tip_hole_fill
+    this.mv.opfl_refine_type = this.fh.opfl_refine_type
+    this.mv.interpolation_filter = this.fh.interpolation_filter
+    i = 0
+    while i < 5 {
+        this.mv.frame_enabled_motion_modes[i] = this.fh.frame_enabled_motion_modes[i]
+        i += 1
+    }
+    this.mv.allow_warpmv_mode = this.fh.allow_warpmv_mode
+    this.mv.reference_select = this.fh.reference_select
+    this.mv.allow_bawp = this.fh.allow_bawp
+    this.mv.use_bru = this.fh.use_bru
+    this.mv.bru_ref = this.fh.bru_ref
+    this.mv.frame_width = this.fh.frame_width
+    this.mv.frame_height = this.fh.frame_height
+    // Per reference slot (§7.23 values kept by FH).
+    i = 0
+    while i < 16 {
+        this.mv.ref_frame_width[i] = this.fh.ref_frame_width[i]
+        this.mv.ref_frame_height[i] = this.fh.ref_frame_height[i]
+        this.mv.ref_frame_type[i] = this.fh.ref_frame_type[i]
+        this.mv.ref_order_hint[i] = this.fh.ref_order_hint[i]
+        this.mv.ref_num_total_refs[i] = this.fh.ref_num_total_refs[i]
+        this.mv.ref_mi_rows[i] = this.fh.ref_mi_rows[i]
+        this.mv.ref_mi_cols[i] = this.fh.ref_mi_cols[i]
+        j = 0
+        while j < 8,
+                inv i < 16,
+        {
+            if j < 7 {
+                this.mv.saved_order_hints[i][j] = this.fh.saved_order_hints[i][j]
+            } else {
+                this.mv.saved_order_hints[i][7] = 0 - 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return ok
+}
+
+// The frame-header-triggered MV processes (§5.18 lines 6441-6480): §7.9
+// motion field estimation, §7.10.5 fill_tpl_mvs_sample_gap, §7.10 setup TIP
+// motion field. Call after mv_load_frame! and mv.begin_frame!.
+pri func decoder.mv_frame_motion_fields!(wb: slice base.u8, rs: roslice base.u8) base.status {
+    var status : base.status
+
+    if this.fh.run_motion_field_estimation {
+        status = this.mv.motion_field_estimation!(wb: args.wb, rs: args.rs)
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if this.fh.run_fill_tpl_mvs_sample_gap {
+        this.mv.fill_tpl_mvs_sample_gap!(wb: args.wb)
+    }
+    if this.fh.run_setup_tip_motion_field {
+        status = this.mv.setup_tip_motion_field!(wb: args.wb)
+        if not status.is_ok() {
+            return status
+        }
+        // The frame driver invokes §7.10.6 after both frame stores are ready.
+    }
+    return ok
+}
+
+// At most three signed i32 deltas precede the current addition.
+pri func mv_state.mf_partial(v: base.i64) base.i64[-0x3_0000_0000 ..= 0x3_0000_0000] {
+    var u : base.u64
+    if args.v < (0 - 0x3_0000_0000) {
+        return -0x3_0000_0000
+    } else if args.v >= 0 {
+        u = args.v as base.u64
+        return u.min(no_more_than: 0x3_0000_0000) as base.i64
+    }
+    return args.v
+}
+
+// The driver supplies the dedicated MV work and reference-store partitions.
+pri func decoder.mv_start!(wb: slice base.u8, rs: roslice base.u8) base.status {
+    var status : base.status
+    status = this.mv_load_frame!()
+    if not status.is_ok() {
+        return status
+    }
+    status = this.mv.begin_frame!(wb: args.wb, rs: args.rs, mi_rows: this.fh.mi_rows, mi_cols: this.fh.mi_cols)
+    if not status.is_ok() {
+        return status
+    }
+    status = this.mv_frame_motion_fields!(wb: args.wb, rs: args.rs)
+    return status
+}
