@@ -135,6 +135,7 @@ typedef struct {
   unsigned planes;    // 3 with separate colour planes, else 1.
   int32_t cur_poc;
   uint64_t refs;      // Slots read by the picture.
+  bool metadata_ref;  // A list entry has no pixels or motion data.
   uint8_t* data;
   size_t size, capacity;
   slice_job* slices;
@@ -305,6 +306,7 @@ struct h264_host {
   int64_t unit_pts;
   uint64_t unit_tag;
   uint64_t preroll;
+  bool preroll_b, preroll_conflict;
   uint32_t unit_recovery;  // The access unit's recovery point SEI (sei.wuffs), or 0.
 
   // Strict mode (h264_host_set_strict) after a start at a non-IDR I picture.
@@ -1106,6 +1108,11 @@ static void compute_poc(h264_host* h, slot_info* cur) {
 
 // ---------------- Gaps in frame_num (clause 8.2.5.2)
 
+static const char* preroll_conflict(h264_host* h) {
+  h->preroll_conflict = true;
+  return "H.264 preroll needs an omitted reference picture.";
+}
+
 static const char* fill_frame_num_gap(h264_host* h) {
   uint32_t max = h->max_frame_num;
   uint32_t fn = h->cur_frame_num;
@@ -1127,6 +1134,7 @@ static const char* fill_frame_num_gap(h264_host* h) {
         }
       }
     }
+    if (source != NO_SLOT && h->slot[source].metadata_only) return preroll_conflict(h);
     sliding_window(h, unused, NO_SLOT);
     int s = find_free_slot(h);
     if (s == NO_SLOT) return "No free H.264 picture slot.";
@@ -2292,6 +2300,7 @@ static picture_job* new_job(h264_host* h) {
     j->size = 0;
     j->nslices = 0;
     j->refs = 0;
+    j->metadata_ref = false;
     j->error = NULL;
   }
   UNLOCK(&h->lock);
@@ -2466,6 +2475,9 @@ static const char* start_picture(h264_host* h, unsigned nal_type, unsigned nal_r
 // Hand the picture to a worker, or decode it here without workers.
 static const char* dispatch(h264_host* h) {
   picture_job* j = h->job;
+  // The lists also cover the colocated picture for direct prediction.
+  // Never start a job that might touch omitted pixels or motion data.
+  if (j->metadata_ref) return preroll_conflict(h);
   h->job = NULL;
   LOCK(&h->lock);
   for (unsigned s = 0; s < SLOTS_MAX; ++s) {
@@ -2553,7 +2565,12 @@ static const char* finish_picture(h264_host* h) {
     cur->waiting = true;
   }
   h->cur = NO_SLOT;
-  bool candidate = h->preroll && !h->strict && !h->cur_nal_ref_idc && !h->cur_idr &&
+  // Some B pictures are marked solely for disposable B pictures. Retain
+  // all marking and list construction. Every job requiring pixels must
+  // pass dispatch, and all omitted references must expire before display.
+  bool trial = h->preroll_b && h->preroll == UINT64_MAX && h->cur_nal_ref_idc &&
+               h->unit_type == 'B' && h->bit_depth == 8 && h->chroma_format == 1;
+  bool candidate = h->preroll && !h->strict && (!h->cur_nal_ref_idc || trial) && !h->cur_idr &&
                    !cur->interlaced && h->planes == 1;
   const char* error = candidate ? NULL : dispatch(h);
   while (!first_field && (count_waiting(h) > h->reorder || count_stored(h) > h->dpb_frames)) {
@@ -2564,8 +2581,10 @@ static const char* finish_picture(h264_host* h) {
   // immediate bump. UINT64_MAX discards this unit wherever it emerges.
   if (!candidate) return error;
   if (h->preroll == UINT64_MAX || (cur->held && h->queue_count + h->rq_count <= h->preroll)) {
-    for (unsigned i = 0; i < h->job->nslices; ++i)
-      if (h->job->slices[i].nal_ref_idc) return dispatch(h);
+    for (unsigned i = 0; i < h->job->nslices; ++i) {
+      const slice_job* s = &h->job->slices[i];
+      if (trial ? (!s->nal_ref_idc || s->type != 1) : s->nal_ref_idc != 0) return dispatch(h);
+    }
     cur->metadata_only = true;
     LOCK(&h->lock);
     --cur->decoding;
@@ -2653,6 +2672,7 @@ static const char* add_slice(h264_host* h, const uint8_t* nal, size_t size) {
         s->fpoc[l][i][0] = ri->top;
         s->fpoc[l][i][1] = ri->bottom;
         j->refs |= (uint64_t)1 << (r & 63);
+        if (ri->metadata_only) j->metadata_ref = true;
       }
     }
     s->mbaff = wuffs_h264__decoder__slice_mbaff(d) != 0;
@@ -2984,15 +3004,18 @@ const char* h264_host_begin_unit(h264_host* h, int64_t pts, uint64_t tag) {
   h->unit_pts = pts;
   h->unit_tag = tag;
   h->preroll = 0;
+  h->preroll_b = false;
   h->unit_recovery = 0;
   return NULL;
 }
 
 void h264_host_preroll(h264_host* h, uint64_t n) { h->preroll = n; }
+void h264_host_preroll_b(h264_host* h) { h->preroll_b = true; }
+bool h264_host_preroll_conflict(const h264_host* h) { return h->preroll_conflict; }
 
 bool h264_host_preroll_pending(const h264_host* h) {
   for (unsigned i = 0; i < h->nslots; ++i) {
-    if (h->slot[i].metadata_only && h->slot[i].waiting) return true;
+    if (h->slot[i].metadata_only && (h->slot[i].waiting || any_ref(&h->slot[i]))) return true;
   }
   for (unsigned i = 0; i < h->queue_count; ++i) {
     if (h->slot[h->queue[(h->queue_head + i) % SLOTS_MAX]].metadata_only) return true;
@@ -3281,6 +3304,7 @@ void h264_host_release(h264_host* h, const h264_picture* p) {
 void h264_host_reset(h264_host* h) {
   wait_all_jobs(h);
   take_error(h);
+  h->preroll_b = h->preroll_conflict = false;
   for (unsigned i = 0; i < h->nslots; ++i) {
     unsigned held = h->slot[i].held;
     memset(&h->slot[i], 0, sizeof(h->slot[i]));

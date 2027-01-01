@@ -480,6 +480,9 @@ static int usage(FILE* output, int status) {
     MessageBoxW(NULL, L"Open a file with O or drop a video or audio file onto the window.\n"
         L"Space pauses. Tap comma or period to step, or hold to play.\n"
         L"G seeks. L toggles looping. R toggles fractional refresh matching.\n"
+#ifdef VIEWER_VIDEO_TRACKS
+        L"V cycles video tracks. B cycles coded views. Hold Shift to go back.\n"
+#endif
         L"A cycles audio tracks. S cycles subtitles.\n"
         L"Up, Down or the mouse wheel adjust volume. M toggles mute.\n--no-settings skips loading and saving mute, volume and loop.\n"
         L"I shows frame information. D opens diagnostics. E saves a PNG.\n\n"
@@ -512,6 +515,9 @@ static int usage(FILE* output, int status) {
         "Press O to open a video or audio file, or drop one onto the window.\n"
         "Space pauses or resumes. Tap , or . to step while paused, or hold to play.\n"
         "G seeks. L toggles looping. R toggles fractional refresh matching.\n"
+#ifdef VIEWER_VIDEO_TRACKS
+        "V cycles video tracks. B cycles coded views. Hold Shift to go back.\n"
+#endif
         "A cycles audio tracks. S cycles subtitles.\n"
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
         "Audio levels appear above the timeline. --no-waveform hides them.\n"
@@ -1059,9 +1065,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   MS_TRACE(PLAYER_START, threads, ahead, count, probe);
 #if defined(__clang__)
-  MS_TRACE(BUILD_CLANG, 0, 3, 1, __clang_major__);
+  MS_TRACE(BUILD_CLANG, 0, 3, 2, __clang_major__);
 #elif defined(_MSC_VER)
-  MS_TRACE(BUILD_MSVC, 0, 3, 1, _MSC_VER);
+  MS_TRACE(BUILD_MSVC, 0, 3, 2, _MSC_VER);
 #endif
   MS_TRACE(PLAYER_OPTIONS, strict_seek, exact_aac_seek, force_gdi, match_refresh);
 #ifdef WUFFS_VIEWER_MKV_AUDIO

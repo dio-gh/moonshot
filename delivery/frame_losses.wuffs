@@ -1,0 +1,167 @@
+// One counter per playback session. The window thread
+// owns it, including while the diagnostics overlay is hidden.
+pub struct counter?(
+    wall_us : base.u64,
+    elapsed_us : base.u64,
+    playing : base.bool,
+    visible : base.bool,
+    total : base.u64,
+    recent : base.u64,
+    buckets : array[2000] base.u64,
+
+    // Consecutive successful Present IDs on one flip chain. Copies of
+    // the same picture (controls, resizing, priming) share an ordinal.
+    chain : base.u32,
+    latest : base.u32,
+    kept : base.u32,
+    picture : base.u64,
+    submissions : array[16] base.u64,
+    displayed : base.u64,
+    last_id : base.u32,
+    refresh : base.u32,
+    partial : base.bool,
+)
+
+// Keep the window (now - 2 s, now] at millisecond resolution. Accumulate
+// active time before rounding so repeated pauses don't drift. A long
+// suspension clears at most one ring. No allocation or per-drop loop.
+pub func counter.advance!(wall_us: base.u64, playing: base.bool, visible: base.bool) {
+    var before : base.u64
+    var after : base.u64
+    var slot : base.u64
+    if args.wall_us > this.wall_us {
+        if this.playing {
+            before = this.elapsed_us / 1000
+            this.elapsed_us ~sat+= args.wall_us ~sat- this.wall_us
+            after = this.elapsed_us / 1000
+            if this.recent <> 0 {
+                before = before.max(no_less_than: after ~sat- 2000)
+                while before < after {
+                    before ~sat+= 1
+                    slot = before % 2000
+                    this.recent ~sat-= this.buckets[slot]
+                    this.buckets[slot] = 0
+                }
+            }
+        }
+        this.wall_us = args.wall_us
+    }
+    // Let late reports retire pending flips during a pause. Never carry
+    // the old comparisons across a resume, seek or hidden interval.
+    if (not args.visible) or (args.playing and (not this.visible)) {
+        this.discontinuity!()
+    }
+    this.playing = args.playing
+    this.visible = args.visible and args.playing
+}
+
+pub func counter.omit!(count: base.u64) {
+    var slot : base.u64
+    var added : base.u64
+    if this.visible and (args.count <> 0) {
+        slot = (this.elapsed_us / 1000) % 2000
+        added = (this.total ~sat+ args.count) ~sat- this.total
+        this.total ~sat+= added
+        this.recent ~sat+= added
+        this.buckets[slot] ~sat+= added
+    }
+}
+
+// The newest selection wins each tick. For intentional high-rate
+// downsampling, charge only whole missed display periods between the
+// first and last due timestamps. Allow for millisecond PTS rounding.
+pub func counter.coalesced!(replaced: base.u64, span_ns: base.u64, period_ns: base.u64) {
+    var losses : base.u64
+    losses = args.replaced
+    if args.period_ns > 0 {
+        losses = losses.min(no_more_than: (args.span_ns ~sat- 1100000) / args.period_ns)
+    }
+    this.omit!(count: losses)
+}
+
+pub func counter.discontinuity!() {
+    if this.picture > this.displayed {
+        this.partial = true
+    }
+    this.chain = 0
+    this.kept = 0
+    this.picture = 0
+    this.displayed = 0
+    this.last_id = 0
+}
+
+pub func counter.submit!(chain: base.u32, id: base.u32, moving: base.bool) {
+    if not this.visible {
+        return nothing
+    }
+    if (args.chain == 0) or (args.id == 0) {
+        // GDI or a successful Present without an ID.
+        this.discontinuity!()
+        this.partial = this.partial or args.moving
+        return nothing
+    }
+    if (this.chain <> args.chain) or ((args.id ~mod- this.latest) <> 1) {
+        this.discontinuity!()
+    }
+    this.chain = args.chain
+    this.latest = args.id
+    if this.kept < 16 {
+        this.kept ~sat+= 1
+    }
+    if args.moving {
+        this.picture ~sat+= 1
+    }
+    this.submissions[args.id & 15] = this.picture
+}
+
+// DXGI statistics sample the most recent frame, not the entire history.
+// Only charge the deficit that cannot fit between two reported refreshes.
+// An unobserved ID by itself says nothing about whether it was displayed.
+pub func counter.report!(chain: base.u32, id: base.u32, refresh: base.u32) {
+    var current : base.u64
+    var pictures : base.u64
+    var slots : base.u32
+    if (this.chain <> args.chain) or ((this.latest ~mod- args.id) >= this.kept) {
+        return nothing
+    }
+    if args.id == this.last_id {
+        return nothing
+    }
+    if (this.last_id <> 0) and ((args.id ~mod- this.last_id) > 0x7FFF_FFFF) {
+        this.discontinuity!()
+        return nothing
+    }
+    current = this.submissions[args.id & 15]
+    pictures = current ~sat- this.displayed
+    if pictures > 1 {
+        slots = args.refresh ~mod- this.refresh
+        if (not this.visible) or (this.last_id == 0) or (slots == 0) or
+                (slots > 0x7FFF_FFFF) or ((args.id ~mod- this.last_id) > 16) {
+            this.partial = true
+        } else {
+            this.omit!(count: pictures ~sat- (slots as base.u64))
+            if slots > 1 {
+                this.partial = true
+            }
+        }
+    }
+    this.displayed = current
+    this.refresh = args.refresh
+    this.last_id = args.id
+}
+
+pub func counter.incomplete() base.u32 {
+    if this.partial or ((this.picture ~sat- this.displayed) > 3) or
+            ((not this.visible) and (this.picture > this.displayed)) {
+        return 1
+    }
+    return 0
+}
+
+pub func counter.session_count() base.u64 {
+    return this.total
+}
+
+pub func counter.window_count() base.u64 {
+    return this.recent
+}

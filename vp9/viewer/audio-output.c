@@ -282,6 +282,26 @@ static FILE* history_source(struct audio_history* h) {
   return source;
 }
 
+#ifdef WUFFS_VIEWER_WAVE
+struct audio_history* audio_output_wave_session(const wchar_t* path, uint64_t id) {
+  struct audio_history* h = current_history;
+  if (!h || !path || h->id != id || wcscmp(path, h->path) ||
+      !InterlockedCompareExchangePointer(&h->anchor, NULL, NULL)) return NULL;
+  InterlockedIncrement(&h->references);
+  return h;
+}
+
+FILE* audio_output_wave_open(struct audio_history* history) {
+  // Only ReOpenFile on the pinned anchor can access verified checkpoints.
+  // In particular, do not attach a foreground seek's provisional Cue plan.
+  return history_source(history);
+}
+
+void audio_output_wave_release(struct audio_history* history) {
+  release_history(history);
+}
+#endif
+
 void audio_output_prepare_scan(struct audio_history** slot, const wchar_t* path, uint64_t id) {
   release_history(*slot);
   *slot = retain_history(path, id);

@@ -16,6 +16,7 @@ enum classic_kind {
   CLASSIC_VC1,
   CLASSIC_BINK,
   CLASSIC_RV20,
+  CLASSIC_I420,  // Uncompressed planar 4:2:0 (I420 or YV12).
 };
 
 struct classic_config {
@@ -77,5 +78,6 @@ extern const struct classic_codec classic_vp6;
 extern const struct classic_codec classic_vc1;
 extern const struct classic_codec classic_bink;
 extern const struct classic_codec classic_rv20;
+extern const struct classic_codec classic_i420;
 
 #endif

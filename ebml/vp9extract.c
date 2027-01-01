@@ -37,6 +37,9 @@ typedef char command_char;
 #define WUFFS_CONFIG__MODULES
 #define WUFFS_CONFIG__MODULE__EBML
 #include "../vp9/viewer/vp9play.h"
+#ifdef WUFFS_VIEWER_IVF
+#include "../ivf/ivf.h"
+#endif
 #ifdef WUFFS_VIEWER_MP4_VIDEO
 // MP4 files and bookmarks take the sample-table path in mp4-video.c.
 #include "../vp9/viewer/mp4-video.h"
@@ -45,6 +48,20 @@ typedef char command_char;
 // The probe also selects AVC and HEVC tracks, which play through avc-play.c.
 #define VIEWER_SELECTS_AVC 1
 #include "viewer_select.h"
+#ifdef _WIN32
+static __declspec(thread) struct video_request video_request;
+#else
+static _Thread_local struct video_request video_request;
+#endif
+
+void viewer_video_bind(struct video_request request) {
+  video_request = request;
+}
+
+struct video_request viewer_video_request(void) {
+  return video_request;
+}
+
 #ifdef WUFFS_VIEWER_CLASSIC
 #include "matroska_classic.h"
 #include "../avi/avi.h"
@@ -274,6 +291,7 @@ struct extractor {
   bool selected_av2;
 #ifdef VIEWER_SELECTS_AVC
   bool consider_avc;
+  struct video_choices* catalog;
   bool selected_avc;
   bool selected_hevc;
   bool selected_classic;
@@ -647,6 +665,9 @@ static bool finish_track(struct extractor* extractor) {
   // Standalone tools still select by codec and ordinal in TrackEntry order.
   if (track->type != 1) return true;
   if (!track->disabled) extractor->saw_enabled_video = true;
+#ifdef VIEWER_SELECTS_AVC
+  if (!viewer_video_accept(track->number)) return true;
+#endif
   if (!track->supported_codec) {
 #ifdef WUFFS_VIEWER_AV1
     extractor->saw_unknown_video = true;
@@ -654,9 +675,14 @@ static bool finish_track(struct extractor* extractor) {
     return true;
   }
   unsigned rank = 2u * track->disabled + track->nondefault;
-  if (extractor->selected_track && rank >= extractor->selected_rank) {
-    return true;
-  }
+  bool better = !extractor->selected_track || rank < extractor->selected_rank;
+#ifdef VIEWER_SELECTS_AVC
+  bool catalog = extractor->catalog && !track->disabled &&
+                 extractor->catalog->count < VIDEO_CHOICE_LIMIT;
+  if (!better && !catalog) return true;
+#else
+  if (!better) return true;
+#endif
 #ifdef VIDEO_INDEX_OPTION
   // Count matching video tracks in TrackEntry order. Audio and video
   // encoded with a different codec do not consume an index.
@@ -697,9 +723,16 @@ static bool finish_track(struct extractor* extractor) {
 #endif
   }
 
+#ifdef VIEWER_SELECTS_AVC
+  if (catalog) video_choice_add(extractor->catalog, track->number, NULL);
+  if (!better) return true;  // Probe only. Keep the highest ranked track.
+#endif
   extractor->selected_track = track->number;
   extractor->selected_rank = rank;
   extractor->fallback = rank != 0;
+#ifdef VIEWER_SELECTS_AVC
+  if (extractor->catalog) extractor->fallback = true;
+#endif
   extractor->track_scale = track->time_scale < 0.01 ? 1.0 : track->time_scale;
   extractor->codec_delay = track->codec_delay;
 #ifdef WUFFS_VP9_VIEWER
@@ -1689,6 +1722,36 @@ enum vp9_video_result viewer_detect_codec(FILE* source, bool* is_av1,
 }
 
 #ifdef VIEWER_SELECTS_AVC
+void viewer_video_catalog(FILE* source, struct video_choices* tracks,
+                          vp9_play_continue keep_going, void* context) {
+  if (tracks->count < 2) return;
+  struct video_choices result = {0};
+  struct extractor e = {.probe = true, .consider_avc = true, .catalog = &result,
+                        .keep_going = keep_going, .context = context};
+  fpos_t position;
+  bool ok = false;
+  if (source && !fgetpos(source, &position) && !fseek(source, 0, SEEK_SET)) {
+    ok = extract(&e, source, EBML_DEFAULT_CHUNK_SIZE);
+    release_extractor(&e);
+    if (fsetpos(source, &position)) ok = false;
+  }
+  bool selected = false;
+  for (unsigned i = 0; ok && i < result.count; ++i) {
+    if (result.tracks[i].id == e.selected_track) {
+      result.selected = i;
+      selected = true;
+    }
+    for (unsigned j = 0; j < tracks->count; ++j) {
+      if (result.tracks[i].id == tracks->tracks[j].id) {
+        result.tracks[i] = tracks->tracks[j];
+        break;
+      }
+    }
+  }
+  if (selected) *tracks = result;
+  else tracks->count = 0;
+}
+
 enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choice* choice,
     vp9_play_continue keep_going, void* context) {
   fpos_t position;
@@ -1734,6 +1797,10 @@ static enum vp9_video_result extract_video_at(FILE* source, bool want_av1, uint6
   if (mp4_video_source(source)) {
     return mp4_video_extract(source, want_av1, packet, located, keep_going, context, metadata);
   }
+#endif
+#ifdef WUFFS_VIEWER_IVF
+  if (!cluster && !read_budget && ivf_probe(source, NULL) != IVF_NONE)
+    return ivf_extract(source, want_av1, NULL, 0, packet, located, keep_going, context, metadata);
 #endif
   struct extractor extractor = {0};
   extractor.want_av1 = want_av1;
@@ -1809,6 +1876,11 @@ enum vp9_video_result av1_play_extract_located(FILE* source, vp9_play_located_pa
 static enum vp9_video_result extract_from(FILE* source, bool want_av1, const struct vp9_packet_location* location,
     uint64_t packet_number, vp9_play_packet packet, vp9_play_located_packet located,
     vp9_play_continue keep_going, void* context) {
+#ifdef WUFFS_VIEWER_IVF
+  if (location && location->ivf)
+    return ivf_extract(source, want_av1, location, packet_number, packet, located,
+                       keep_going, context, NULL);
+#endif
 #ifdef WUFFS_VIEWER_MP4_VIDEO
   if (location && location->mp4) {
     return mp4_video_extract_from(source, want_av1, location, packet_number, packet, located,

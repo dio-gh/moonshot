@@ -9,12 +9,19 @@
 struct av2_selection {
   enum av2_carrier_kind kind;
   uint64_t track;
+  uint32_t view;  // 0 selects the first texture. Otherwise one-based.
 };
 struct av2_reverse;
 enum av2_direction { AV2_FORWARD, AV2_PRIME, AV2_REVERSE };
 
 enum vp9_video_result av2_play_index(FILE* file, struct av2_selection selected,
     struct av2_carrier** out, vp9_play_continue live, void* context, const char** detail);
+// Optional extraction for an application with a specific operating point.
+// View numbers always refer to the unfiltered textures. Omitted layers
+// never silently select another view. NULL retains the complete XLayer.
+enum vp9_video_result av2_play_index_point(FILE* file, struct av2_selection selected,
+    const struct av2_point* point, struct av2_carrier** out, vp9_play_continue live,
+    void* context, const char** detail);
 bool av2_play_describe(const struct av2_carrier* index, char* text, size_t capacity);
 bool av2_play_at(const struct av2_carrier* index, int64_t pts, uint64_t* frame);
 bool av2_play_interval(const struct av2_carrier* index, uint64_t frame, int64_t* pts, int64_t* end);

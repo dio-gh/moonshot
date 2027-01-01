@@ -15,7 +15,7 @@ pri func decoder.decode_step!(src: roslice base.u8, store: slice base.u8,
         workbuf: slice base.u8) base.status {
     var status : base.status
     var closed : base.status
-    if this.drv.failed or this.pf.pending or (this.fs.pending_output <> 0) {
+    if this.drv.failed or this.pq.pending or this.pf.pending or (this.fs.pending_output <> 0) {
         return "#bad AV2 call sequence"
     }
     if not this.drv.stream {
@@ -35,6 +35,24 @@ pri func decoder.decode_step!(src: roslice base.u8, store: slice base.u8,
         return "#bad AV2 call sequence"
     }
     status = this.drv_step!(src: args.src, store: args.store, workbuf: args.workbuf)
+    if status == "@AV2 prefilter pending" {
+        return status
+    }
+    // A parser failure can leave an incomplete final descriptor.
+    // Drop that job and drain the already complete prefix first.
+    if status.is_error() and this.pq.record and (this.pq.jobs <> 0) {
+        this.pq.jobs -= 1
+        if this.pq.jobs < 32 {
+            this.pq.used = this.pq.starts[this.pq.jobs]
+        }
+        this.pq.record = false
+    }
+    if status.is_error() and (this.pq.jobs <> 0) {
+        // Already parsed jobs precede this parser error in bitstream order.
+        this.pq.deferred = status
+        this.pq.pending = true
+        return "@AV2 prefilter pending"
+    }
     if (not status.is_ok()) and (status <> "@end of AV2 OBUs") and
             (status <> "@AV2 postfilter pending") and (status <> "@AV2 expand buffers") {
         if this.drv.ra_prefix and (status == "#missing AV2 reference frame") {
@@ -69,7 +87,7 @@ pri func decoder.drv_step!(src: roslice base.u8, store: slice base.u8,
         status = this.drv_restrict!()
         return status
     }
-    if this.drv.phase == DRV_FETCH {
+    if (this.drv.phase == DRV_FETCH) and (not this.pq.resume) {
         if this.dm_enabled {
             // F1 H3 (F3 F1-M1): start of this OBU incl. its obu_length
             // field. Packets rewind the cursor (z41), so never reuse the
@@ -123,6 +141,9 @@ pri func decoder.drv_step!(src: roslice base.u8, store: slice base.u8,
         if this.dm_enabled {
             // F1 H3: count only OBUs that stay in the decoded sub-bitstream.
             this.dm_count_obu!()
+            if this.obu_is_frame_data() {
+                this.dm_suffix!(src: args.src)
+            }
         }
         if (this.obu.hl_kind == HL_KIND_HANDLED) or (this.obu.hl_kind == HL_KIND_IGNORED) {
             return ok

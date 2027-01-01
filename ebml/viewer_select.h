@@ -5,6 +5,7 @@
 // Implemented by vp9extract.c when built with WUFFS_VP9_VIEWER,
 // WUFFS_VIEWER_AV1 and WUFFS_VIEWER_AVC.
 #include "../vp9/viewer/vp9play.h"
+#include "../vp9/viewer/video-track.h"
 
 enum viewer_video_codec {
   VIEWER_VIDEO_VP9,
@@ -28,6 +29,11 @@ struct viewer_video_choice {
 // found only through the SeekHead, is a VP9_VIDEO_ERROR here.
 enum vp9_video_result viewer_detect_video(FILE* source, struct viewer_video_choice* choice,
     vp9_play_continue keep_going, void* context);
+
+// Filter a multi-track survey with the packet reader's exact packaging
+// checks, retaining names and the initial default in TrackEntry order.
+void viewer_video_catalog(FILE* source, struct video_choices* tracks,
+                          vp9_play_continue keep_going, void* context);
 
 // The default audio and subtitle tracks by language (mkv-audio.c and
 // subtitle-index.c include it alone).

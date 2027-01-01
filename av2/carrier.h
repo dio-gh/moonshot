@@ -14,12 +14,24 @@ struct av2_event {
   bool sync;
 };
 
+// Annex F. Set 16 means no selection at that scope. A selected
+// global point and local point are intersected inside each XLayer.
+struct av2_point {
+  uint32_t global_set, global_index, local_set, local_index;
+};
+
 // Immutable after publication. An index borrows no FILE* or caller buffers.
-// Each admitted temporal unit represents one presentation event. Decode
-// from rows[rows[i].anchor].decode_ordinal for an arbitrary display rank i.
+// Each selected texture in a temporal unit represents one presentation
+// event. Decode all packets from rows[rows[i].anchor].decode_ordinal.
 struct av2_carrier {
   const struct av2_event* rows;      // Sorted by presentation time.
-  const uint32_t* display_ordinal;    // Coded rank -> presentation rank.
+  const uint32_t* display_ordinal;    // Coded rank -> unfiltered presentation rank.
+  uint32_t units;                    // Packet count, including other layers.
+  uint32_t view, views;              // One-based selected texture and total.
+  uint32_t xlayer, mlayer, view_type, view_id;
+  bool layered;
+  bool primary;                      // Direct ISO children apply to this layer.
+  struct av2_point point;
   uint32_t count, width, height;    // Nominal bounds from container/sequence.
   uint32_t max_width, max_height;   // First coded sequence maximum.
   uint32_t primaries, transfer, matrix, full_range;

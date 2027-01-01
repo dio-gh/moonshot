@@ -110,6 +110,9 @@ pri struct decoder_model(
     pending_bits : base.u64,
     last_bit_arrival : base.u64,
     sr_last_rap : base.u64,
+    sr_prev_rap : base.u64,
+    prev_rap_frac : base.u64,
+    first_rap_brt : base.u32,
     prev_removal : base.u64,
     prev_time_to_decode : base.u64,
     removal : base.u64,
@@ -123,6 +126,7 @@ pri struct decoder_model(
     // E.5.7 presentation. epoch counts random access points in decoding
     // order; anchor_rel is the presentation offset of the point itself.
     epoch : base.u32,
+    first_rap_fpt : base.u64,
     anchor_rel : array[16] base.u64,
     anchor_known : array[16] base.bool,
     have_output : base.bool,
@@ -315,6 +319,10 @@ pri func decoder_model.reset_model!() {
     this.pending_bits = 0
     this.last_bit_arrival = 0
     this.sr_last_rap = 0
+    this.sr_prev_rap = 0
+    this.prev_rap_frac = 0
+    this.first_rap_brt = 0
+    this.first_rap_fpt = 0
     this.prev_removal = 0
     this.prev_time_to_decode = 0
     this.removal = 0
@@ -345,6 +353,20 @@ pri func decoder_model.add_bytes!(n: base.u64) {
 // luma is luma_samples( ) of the frame.
 pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
         brt: base.u32, brt_present: base.bool, luma: base.u64) base.status {
+    var status : base.status
+    status = this.start_frame_in_tu!(show_existing: args.show_existing, kind: args.kind,
+            same_rap: false, brt: args.brt, brt_present: args.brt_present, luma: args.luma)
+    return status
+}
+
+// §7.4.1 and E.5.4: frames within one access TU share PrevRap.
+// The first DFG in that TU establishes the anchor for later TUs.
+pri func decoder_model.start_frame_in_tu!(show_existing: base.bool, kind: base.u32, same_rap: base.bool,
+        brt: base.u32, brt_present: base.bool, luma: base.u64) base.status {
+    var origin : base.u64
+    var origin_frac : base.u64
+    var ticks : base.u32
+    var new_rap : base.bool
     var i : base.u32
     var t : base.u64
     var sr : base.u64
@@ -376,6 +398,13 @@ pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
         return ok
     }
     first = (this.dfg_count == 0)
+    new_rap = (args.kind == DM_KIND_RAP) and (not args.same_rap)
+    origin = this.sr_last_rap
+    origin_frac = this.rap_frac
+    if args.same_rap {
+        origin = this.sr_prev_rap
+        origin_frac = this.prev_rap_frac
+    }
     this.dfg_count ~sat+= 1
     bits = this.pending_bits
     this.pending_bits = 0
@@ -423,8 +452,15 @@ pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
             sr = this.decoder_delay
         } else {
             // E.5.4: PrevRap is the last random access point before i.
-            span = this.mul_div!(a: args.brt as base.u64, b: this.dec_ct, d: 1)
-            sr = this.sr_last_rap ~sat+ span
+            ticks = args.brt
+            if args.same_rap {
+                // §6.11: two frames at a RAP both use the preceding
+                // RAP as origin. On entry E.5.4 sets DFG 0's removal
+                // to decoder_delay, so use the difference in offsets.
+                ticks ~sat-= this.first_rap_brt
+            }
+            span = this.mul_div!(a: ticks as base.u64, b: this.dec_ct, d: 1)
+            sr = origin ~sat+ span
         }
     }
 
@@ -439,7 +475,7 @@ pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
         }
         // E.7.2 at a random access point: DecoderBufferDelay <=
         // ceil( ( ScheduledRemoval[ i ] - LastBitArrival[ i - 1 ] ) * 90000 ).
-        if args.kind == DM_KIND_RAP {
+        if new_rap {
             span = sr ~sat- this.last_bit_arrival
             if (span ~sat+ this.time_scale) <= this.decoder_delay {
                 this.flag!(code: DM_DECODER_BUFFER_DELAY)
@@ -451,12 +487,20 @@ pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
     if first {
         this.sched_offset = 0
     } else {
-        this.sched_offset = sr ~sat- this.sr_last_rap
-        if frac > this.rap_frac {
+        this.sched_offset = sr ~sat- origin
+        if frac > origin_frac {
             this.sched_offset ~sat+= 1
         }
     }
-    if first or (args.kind == DM_KIND_RAP) {
+    if first or new_rap {
+        this.sr_prev_rap = origin
+        this.prev_rap_frac = origin_frac
+        this.first_rap_brt = 0
+        if first {
+            this.sr_prev_rap = sr
+            this.prev_rap_frac = frac
+            this.first_rap_brt = args.brt
+        }
         this.sr_last_rap = sr
         this.rap_frac = frac
     }
@@ -534,8 +578,16 @@ pri func decoder_model.start_frame!(show_existing: base.bool, kind: base.u32,
     }
 
     // A random access point opens a new presentation epoch.
-    if args.kind == DM_KIND_RAP {
+    if new_rap {
+        if first {
+            // E.5.7: initial presentation is the zero offset. Other
+            // outputs of the first access TU share that origin.
+            this.anchor_known[0] = true
+        }
         this.epoch ~mod+= 1
+        if this.epoch == 16 {
+            this.first_rap_fpt = 0
+        }
         this.anchor_known[this.epoch & 15] = false
     }
     if c < 18 {
@@ -632,6 +684,7 @@ pri func decoder_model.output_frame!(map_idx: base.u32, ref_valid: base.bool, im
     var k : base.u32
     var e : base.u32
     var base_e : base.u32
+    var ticks : base.u64
     var rel : base.u64
     var span : base.u64
     var need : base.u64
@@ -668,6 +721,11 @@ pri func decoder_model.output_frame!(map_idx: base.u32, ref_valid: base.bool, im
     rel = this.last_rel
     if not this.have_output {
         rel = 0
+        if (k == DM_KIND_RAP) and (e == 1) and args.fpt_present {
+            // §6.16.11 and E.5.7: entry at a later access TU can
+            // carry offsets from a RAP outside the current model.
+            this.first_rap_fpt = args.fpt
+        }
     } else if this.equal_interval {
         if not args.same_tu {
             rel = this.last_rel ~sat+ this.ticks_per_picture
@@ -682,13 +740,20 @@ pri func decoder_model.output_frame!(map_idx: base.u32, ref_valid: base.bool, im
             base_e = e ~mod- 1
         }
         if this.anchor_known[base_e & 15] {
-            span = this.mul_div!(a: args.fpt, b: this.disp_ct, d: 1)
+            ticks = args.fpt
+            if base_e == 0 {
+                if ticks < this.first_rap_fpt {
+                    this.flag!(code: DM_UNTRACKED)
+                }
+                ticks ~sat-= this.first_rap_fpt
+            }
+            span = this.mul_div!(a: ticks, b: this.disp_ct, d: 1)
             rel = this.anchor_rel[base_e & 15] ~sat+ span
         } else {
             this.flag!(code: DM_UNTRACKED)
         }
     }
-    if (k == DM_KIND_RAP) or (not this.have_output) {
+    if ((k == DM_KIND_RAP) and (not this.anchor_known[e & 15])) or (not this.have_output) {
         this.anchor_rel[e & 15] = rel
         this.anchor_known[e & 15] = true
     }

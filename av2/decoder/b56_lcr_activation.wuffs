@@ -17,6 +17,7 @@ pri const LAYER_RIGHT : base.u32 = 12
 pri const LAYER_TOP : base.u32 = 13
 pri const LAYER_BOTTOM : base.u32 = 14
 pri const LAYER_X_MAP : base.u32 = 15
+pri const LAYER_VIEWS : base.u32 = 17 // 4 words, 2 (type, explicit ID) pairs each
 pri const LAYER_READY : base.u32 = 1
 pri const LAYER_EMBEDDED : base.u32 = 2
 pri const LAYER_REP : base.u32 = 4
@@ -57,7 +58,7 @@ pri func decoder.capture_lcr!(id: base.u32[..= 7], x: base.u32[..= 31], g: base.
         body = this.obu.lcr.lcr_global_payload_present_flag[args.id] <> 0
         ptl = this.obu.lcr.lcr_seq_profile_tier_level_info_present_flag[args.id] <> 0
     }
-    while i < 17 {
+    while i < 21 {
         this.obu.layers.lcr[row][i] = 0
         i += 1
     }
@@ -106,6 +107,9 @@ pri func decoder.capture_lcr!(id: base.u32[..= 7], x: base.u32[..= 31], g: base.
             bit = (1 as base.u32) << i
             if (m & bit) <> 0 {
                 t |= ((this.obu.lcr.lcr_tlayer_map[g][x][i] as base.u32) & 15) << (4 * i)
+                this.obu.layers.lcr[row][LAYER_VIEWS + (i >> 1)] |=
+                        ((this.obu.lcr.lcr_view_type[g][x][i] as base.u32) |
+                        ((this.obu.lcr.lcr_view_id[g][x][i] as base.u32) << 8)) << (16 * (i & 1))
                 if this.obu.lcr.lcr_layer_type[g][x][i] <> 0 {
                     aux |= bit
                     kind = 255
@@ -146,7 +150,7 @@ pri func decoder.bind_lcr!(slot: base.u32[..= 15]) {
                 src = (32 * id) + x
             }
         }
-        while i < 17 {
+        while i < 21 {
             this.obu.layers.lcr[dst][i] = this.obu.layers.lcr[src][i]
             i += 1
         }
@@ -318,8 +322,11 @@ pri func decoder.filter_layer_outputs!() base.status {
         if p > 16 {
             return "#bad AV2 call sequence"
         }
+        // §7.21.1. A mixed show-existing event presents a reference
+        // at the current OBU's order and layer. Keep its sample storage
+        // in picture_slot, but use the event's tag and interpretation.
         tag = this.obu.layers.current_tag
-        if p < 16 {
+        if (p < 16) and (this.order.grain_slot[i] <> 16) {
             tag = this.obu.layers.ref_tag[p]
         }
         if ((tag & 0x1_0000) <> 0) and
@@ -338,7 +345,7 @@ pri func decoder.filter_layer_outputs!() base.status {
         this.obu.layers.output_tag[n] = tag
         this.obu.layers.output_colour[n] = this.obu.layers.current_colour
         this.obu.layers.output_sar[n] = this.obu.layers.current_sar
-        if p < 16 {
+        if (p < 16) and (this.order.grain_slot[i] <> 16) {
             this.obu.layers.output_colour[n] = this.obu.layers.ref_colour[p]
             this.obu.layers.output_sar[n] = this.obu.layers.ref_sar[p]
         }
@@ -356,4 +363,218 @@ pri func decoder.next_layer_tag() base.u32 {
         return 0xFFFF_FFFF
     }
     return this.obu.layers.output_tag[this.fs.output_cursor]
+}
+
+// §§7.3.6, 7.3.8.1. Receiving an SH does not activate it. Track each
+// XLayer's IDs independently. A restart needs the referenced SH and,
+// for an indirect reference, its MFH in the current TU. Full syntax and
+// conformance checks remain with the frame decoder.
+pri struct sequence_route(
+    received : base.u32,
+    known : base.u32,
+    current : base.u32,
+    valid : base.u32,
+    indirect : array[16] base.u8,
+    active : base.u32[..= 15],
+    restart : base.bool,
+) + (
+    bits : bit_reader,
+)
+
+pri func sequence_route.begin_unit!() {
+    this.received = 0
+    this.current = 0
+    this.restart = false
+}
+
+pri func sequence_route.receive!(id: base.u32[..= 15]) {
+    this.received |= (1 as base.u32) << args.id
+    this.known |= this.received
+}
+
+// §5.7 and the common frame header prefix in the first CLK tile group.
+pri func sequence_route.resolve!(payload: roslice base.u8, mfh: base.bool) base.status {
+    var id : base.u32
+    var mfh_id : base.u32
+    var bit : base.u32
+
+    this.bits.seek!(position: 0)
+    if args.mfh {
+        id = this.bits.uvlc!(src: args.payload)
+        mfh_id = this.bits.uvlc!(src: args.payload)
+        if not this.bits.is_good() {
+            return "#truncated AV2 bitstream"
+        }
+        if (id >= 16) or (mfh_id >= 15) {
+            return "#bad AV2 bitstream"
+        }
+        mfh_id += 1
+        this.indirect[mfh_id] = id as base.u8
+        this.current |= (1 as base.u32) << mfh_id
+        this.valid |= this.current
+        return ok
+    }
+    id = this.bits.f!(src: args.payload, n: 1)
+    if id == 0 {
+        return "#bad AV2 bitstream"
+    }
+    mfh_id = this.bits.uvlc!(src: args.payload)
+    if mfh_id == 0 {
+        id = this.bits.uvlc!(src: args.payload)
+    } else if mfh_id < 16 {
+        bit = (1 as base.u32) << mfh_id
+        if (this.valid & bit) == 0 {
+            return "#AV2 needs earlier random access"
+        }
+        id = this.indirect[mfh_id] as base.u32
+    } else {
+        return "#bad AV2 bitstream"
+    }
+    if not this.bits.is_good() {
+        return "#truncated AV2 bitstream"
+    }
+    if id >= 16 {
+        return "#bad AV2 bitstream"
+    }
+    if (this.known & ((1 as base.u32) << id)) == 0 {
+        return "#AV2 needs earlier random access"
+    }
+    this.active = id
+    // Keep an earlier anchor if a saved SH or MFH would be lost at
+    // this point. It may still be needed by a future closed key.
+    this.restart = (this.received == this.known) and (this.current == this.valid)
+    return ok
+}
+
+// Inspect one OBU of the opening TU, in a fresh strict-order context.
+// §7.3.6 guarantees exactly one output per coded MLayer in each XLayer
+// unit, even if some of its frames are hidden. Count each pair once in
+// coding order. The host can poll for cancellation between OBUs.
+pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status {
+    var status : base.status
+    var t : base.u32
+    var x : base.u32[..= 31]
+    var m : base.u32[..= 7]
+    var bit : base.u32
+    var row : base.u32[..= 271]
+    var flags : base.u32
+    var i : base.u32
+    var view : base.u32
+    var first : base.bool
+    var a : base.u64
+    var b : base.u64
+    var id : base.u32[..= 15]
+    var len : base.u32[..= 1024]
+
+    status = this.next_obu!(src: args.src)
+    if not status.is_ok() {
+        return status
+    }
+    t = this.obu.obu_type
+    x = this.obu.obu_xlayer_id
+    if (t == 0) or (t >= OBU_PADDING) {
+        return ok
+    }
+    if (x < GLOBAL_XLAYER_ID) and (x <> this.obu.layers.scan_x) {
+        // §7.3.7. Local LCR IDs have scope within a single extended
+        // layer. Reuse their storage after moving to the next XLayer.
+        while i < 8 {
+            this.obu.layers.lcr[(32 * i) + 31][LAYER_FLAGS] = 0
+            i += 1
+        }
+        this.obu.layers.scan_x = x
+        this.obu.layers.scan_m = 0
+        this.obu.layers.scan_header = false
+        this.obu.layers.scan_closed = false
+        this.obu.layers.scan_route.begin_unit!()
+        this.obu.layers.scan_route.known = 0
+        this.obu.layers.scan_route.valid = 0
+    }
+    if t == OBU_LAYER_CONFIGURATION_RECORD {
+        status = this.parse_obu_payload!(src: args.src)
+        return status
+    }
+    if t == OBU_SEQUENCE_HEADER {
+        if this.obu.layers.scan_header {
+            this.obu.layers.scan_alternates = true
+        }
+        this.obu.layers.scan_header = true
+        status = this.parse_obu_payload!(src: args.src)
+        if status.is_ok() {
+            this.obu.layers.scan_route.receive!(id: this.obu.rx_seq.seq_header_id)
+        }
+        return status
+    }
+    if (this.obu.layers.scan_m == 0) and ((t == OBU_MULTI_FRAME_HEADER) or (t == OBU_CLOSED_LOOP_KEY)) {
+        a = this.obu.payload_start
+        b = this.obu.payload_end
+        if (a > b) or (b > args.src.length()) {
+            return "#bad AV2 call sequence"
+        }
+        status = this.obu.layers.scan_route.resolve!(payload: args.src[a .. b], mfh: t == OBU_MULTI_FRAME_HEADER)
+        if (not status.is_ok()) or (t == OBU_MULTI_FRAME_HEADER) {
+            return status
+        }
+        id = this.obu.layers.scan_route.active
+        len = this.obu.seq_store_len[id]
+        if (len == 0) or (this.obu.seq_store_xlayer_id[id] <> (x as base.u8)) {
+            return "#bad AV2 bitstream"
+        }
+        status = this.obu.rx_seq.parse!(src: this.obu.seq_store[id][.. len])
+        if not status.is_ok() {
+            return status
+        }
+    }
+    if not this.obu_is_frame_data() {
+        return ok
+    }
+    m = this.obu.obu_mlayer_id
+    bit = (1 as base.u32) << m
+    if this.obu.layers.scan_m == 0 {
+        this.obu.layers.scan_closed = this.obu.layers.scan_header and (t == OBU_CLOSED_LOOP_KEY)
+    }
+    if (this.obu.layers.scan_m & bit) <> 0 {
+        return ok
+    }
+    this.obu.layers.scan_m |= bit
+    first = not this.obu.layers.scan_first
+    this.obu.layers.scan_first = true
+    if not this.obu.layers.scan_closed {
+        return ok
+    }
+    if this.obu.rx_seq.seq_lcr_id <> 0 {
+        row = 256 + this.obu.rx_seq.seq_header_id
+        flags = this.obu.layers.lcr[row][LAYER_FLAGS]
+        if (flags & LAYER_READY) == 0 {
+            return "#bad AV2 bitstream"
+        }
+        if (flags & LAYER_EMBEDDED) <> 0 {
+            if (this.obu.layers.lcr[row][LAYER_M_MAP] & bit) == 0 {
+                return "#bad AV2 bitstream"
+            }
+            if (this.obu.layers.lcr[row][LAYER_AUX] & bit) <> 0 {
+                return ok
+            }
+            view = (this.obu.layers.lcr[row][LAYER_VIEWS + (m >> 1)] >> (16 * (m & 1))) & 0xFFFF
+            if (view & 255) > VIEW_EXPLICIT {
+                view = 0
+            }
+        }
+    }
+    this.obu.layers.scan_count ~sat+= 1
+    if this.obu.layers.scan_count == args.wanted {
+        this.obu.layers.scan_tag = x | (m << 5)
+        this.obu.layers.scan_view = view
+        this.obu.layers.scan_primary = first and (m == 0)
+        this.obu.layers.scan_multiple = this.obu.rx_seq.seq_max_mlayer_cnt > 1
+        this.obu.layers.scan_presence = bit
+        i = 0
+        while i < 8 {
+            if (i < m) and (this.obu.rx_seq.mlayer_presence_map[m][i] <> 0) {
+                this.obu.layers.scan_presence |= (1 as base.u32) << i
+            }
+            i += 1
+        }
+    }
+    return ok
 }

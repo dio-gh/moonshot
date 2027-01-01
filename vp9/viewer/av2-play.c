@@ -37,7 +37,7 @@ static av2_result av2_status(wuffs_base__status st, const char** detail) {
   return VP9_VIDEO_ERROR;
 }
 
-static av2_result av2_init(wuffs_av2__decoder* d, const char** detail) {
+static av2_result av2_init(wuffs_av2__decoder* d, const struct av2_carrier* ix, const char** detail) {
   memset(d, 0, sizeof *d);
   INIT(output_frame, &d->private_data.f_out);
   INIT(output_order, &d->private_data.f_order);
@@ -49,6 +49,14 @@ static av2_result av2_init(wuffs_av2__decoder* d, const char** detail) {
   INIT(lr_filter, &d->private_data.f_lr);
 #endif
   wuffs_av2__decoder__set_strict_obu_order(d, true);
+  if (ix->layered) {
+    // XLayers have independent reference state. MLayers within the
+    // chosen context can share references, so filter only at output.
+    CHECK(wuffs_av2__decoder__select_xlayer(d, ix->xlayer));
+    CHECK(wuffs_av2__decoder__select_operating_point(d, ix->point.global_set,
+          ix->point.global_index, ix->point.local_set, ix->point.local_index));
+    CHECK(wuffs_av2__decoder__select_layer_output(d, 1u << ix->mlayer, false));
+  }
   return VP9_VIDEO_COMPLETE;
 }
 
@@ -61,7 +69,15 @@ bool av2_play_describe(const struct av2_carrier* ix, char* text, size_t capacity
   const char* name = !ix->assumed_rate ? "AV2" :
                      (ix->kind == AV2_IVF ? "AV2 (IVF cadence inferred)" :
                                             "AV2 (30 fps assumed)");
-  int n = snprintf(text, capacity, "%s", name);
+  int n;
+  if (ix->layered) {
+    const char* type = ix->view_type == 1 ? " center" : ix->view_type == 2 ? " left" :
+                       ix->view_type == 3 ? " right" : "";
+    char id[16] = {0};
+    if (ix->view_type == 4) snprintf(id, sizeof id, " ID %u", ix->view_id);
+    n = snprintf(text, capacity, "%s %u/%u X%u M%u%s%s", name, ix->view, ix->views,
+                 ix->xlayer, ix->mlayer, type, id);
+  } else n = snprintf(text, capacity, "%s", name);
   return n > 0 && (size_t)n < capacity;
 }
 
@@ -129,11 +145,12 @@ static av2_result av2_validate(const struct av2_carrier* ix, vp9_play_continue l
     if (!(i & 4095) && !av2_allowed(live, context)) INVALID("AV2 request superseded.");
     const struct av2_event* row = &ix->rows[i];
     if (row->sync) reset = i;
-    if (row->decode_ordinal >= ix->count || ix->display_ordinal[row->decode_ordinal] != i ||
+    if (row->decode_ordinal >= ix->units ||
+        (!ix->layered && ix->display_ordinal[row->decode_ordinal] != i) ||
         row->anchor != reset || row->decode_ordinal < ix->rows[reset].decode_ordinal ||
         row->pts >= row->limit || (i && ix->rows[i - 1].pts > row->pts))
       INVALID("Inconsistent AV2 sample timeline.");
-    if (row->sync && row->decode_ordinal != i)
+    if (row->sync && ix->display_ordinal[row->decode_ordinal] != row->decode_ordinal)
       UNSUPPORTED("AV2 leading pictures at a restart are not yet supported.");
   }
   return VP9_VIDEO_COMPLETE;
@@ -141,10 +158,17 @@ static av2_result av2_validate(const struct av2_carrier* ix, vp9_play_continue l
 
 av2_result av2_play_index(FILE* file, struct av2_selection selected,
     struct av2_carrier** out, vp9_play_continue live, void* context, const char** detail) {
+  return av2_play_index_point(file, selected, NULL, out, live, context, detail);
+}
+
+av2_result av2_play_index_point(FILE* file, struct av2_selection selected,
+    const struct av2_point* point, struct av2_carrier** out, vp9_play_continue live,
+    void* context, const char** detail) {
   *out = NULL;
   if (!av2_allowed(live, context)) INVALID("AV2 request superseded.");
   struct av2_carrier* ix = NULL;
-  av2_result r = av2_carrier_open(file, selected.kind, selected.track, &ix, live, context, detail);
+  av2_result r = ac_open_view(file, selected.kind, selected.track, selected.view, point,
+                              &ix, live, context, detail);
   if (r == VP9_VIDEO_COMPLETE) r = av2_validate(ix, live, context, detail);
   if (r == VP9_VIDEO_COMPLETE) {
     MS_TRACE(AV2_INDEX, selected.kind, ix->count, ix->packet_bytes, ix->reordered);
@@ -177,6 +201,8 @@ struct av2_reverse {
   // changes even if the caller switches indexes without clearing its cache.
   struct video_file_stamp stamp;
   uint64_t track, offset;
+  uint32_t view;
+  struct av2_point point;
   enum av2_carrier_kind kind;
 };
 
@@ -264,14 +290,18 @@ static av2_result av2_buffers(struct av2_job* job, uint64_t store, uint64_t work
 
 static av2_result av2_begin(struct av2_job* job, wuffs_base__slice_u8 src, const char** detail) {
   wuffs_av2__decoder* d = &job->d;
-  av2_result result = av2_init(d, detail);
+  av2_result result = av2_init(d, job->ix, detail);
   if (result != VP9_VIDEO_COMPLETE) return result;
-  CHECK(wuffs_av2__decoder__inspect_temporal_unit(d, src));
+  const struct av2_carrier_reader* reader = job->reader;
+  uint32_t id = reader->route.private_impl.f_active;
+  if (id >= 16 || !reader->restart || !reader->header_end[id])
+    UNSUPPORTED("AV2 restart requires earlier sequence metadata.");
+  CHECK(wuffs_av2__decoder__inspect_layout(d, src, reader->header_end[id]));
   uint64_t store = d->private_data.f_drv.private_impl.f_peak_store;
   uint64_t work = d->private_data.f_drv.private_impl.f_peak_work;
   result = av2_buffers(job, store, work, detail);
   if (result != VP9_VIDEO_COMPLETE) return result;
-  return av2_init(d, detail);
+  return av2_init(d, job->ix, detail);
 }
 
 // Read metadata from the pending output. A later coded picture can change
@@ -283,8 +313,8 @@ static av2_result av2_metadata(struct av2_job* job, uint32_t ordinal,
   const struct av2_carrier* ix = job->ix;
   uint32_t layer = wuffs_av2__decoder__next_layer_tag(d);
   uint32_t colour = wuffs_av2__decoder__next_layer_colour(d);
-  if ((layer & ~0x300u) || colour > 0x01FFFFFFu)
-    UNSUPPORTED("AV2 needs an X0/M0 texture output.");
+  if ((layer & ~0x300u) != (ix->xlayer | (ix->mlayer << 5)) || colour > 0x01FFFFFFu)
+    UNSUPPORTED("AV2 output is not the selected texture.");
   if (ix->kind == AV2_ISO) {
     uint32_t ci[4];
     if (wuffs_av2__decoder__next_layer_colour_conflict(d) ||
@@ -415,7 +445,7 @@ static wuffs_base__status av2_step(struct av2_job* job, wuffs_base__slice_u8 src
 
 // Packets are never concatenated. Keep the current packet immutable until
 // the decoder has consumed all OBUs and drained the previous output batch.
-// Each carrier event owns one visible position. Arrival and presentation
+// Each selected event owns one visible position. Arrival and presentation
 // may differ. AV2 §6.17.2 explicitly permits non-linear order hints.
 static av2_result av2_decode(FILE* file, struct av2_job* job, const char** detail) {
   const struct av2_carrier* ix = job->ix;
@@ -426,7 +456,7 @@ static av2_result av2_decode(FILE* file, struct av2_job* job, const char** detai
   av2_result r = av2_carrier_begin(file, ix, first, &job->reader, detail);
   if (r != VP9_VIDEO_COMPLETE) return r;
   MS_TRACE(AV2_RESTART, first, job->target, ix->rows[ordinal].pos, job->direction);
-  for (uint32_t input = first; input < ix->count; input++) {
+  for (uint32_t input = first; input < ix->units; input++) {
     if (!av2_live(job)) INVALID("AV2 request superseded.");
     const uint8_t* bytes = NULL;
     size_t size = 0;
@@ -443,7 +473,7 @@ static av2_result av2_decode(FILE* file, struct av2_job* job, const char** detai
       r = av2_begin(job, src, detail);
       if (r != VP9_VIDEO_COMPLETE) return r;
     }
-    const bool last = input + 1 == ix->count;
+    const bool last = input + 1 == ix->units;
     for (;;) {
       if (!av2_live(job)) INVALID("AV2 request superseded.");
       wuffs_base__status st = av2_step(job, src, last);
@@ -477,9 +507,6 @@ static av2_result av2_decode(FILE* file, struct av2_job* job, const char** detai
         if (r != VP9_VIDEO_COMPLETE) return r;
         continue;
       }
-      const wuffs_av2__sequence_header* seq = &d->private_data.f_seq;
-      if (seq->private_impl.f_valid && seq->private_impl.f_seq_max_mlayer_cnt != 1)
-        UNSUPPORTED("AV2 multilayer presentation is not supported.");
       while (d->private_data.f_fs.private_impl.f_pending_output) {
         if (job->group_end && ordinal >= job->group_end)
           INVALID("Unexpected AV2 group output.");
@@ -515,6 +542,8 @@ static av2_result av2_fill(FILE* file, struct av2_job* job, struct av2_reverse**
   *cache = job->saved = g;
   g->kind = job->ix->kind;
   g->track = job->ix->track;
+  g->view = job->ix->view;
+  g->point = job->ix->point;
   g->offset = job->ix->rows[job->target].pos;
   return av2_decode_from(file, job, detail);
 }
@@ -523,7 +552,12 @@ static av2_result av2_backwards(FILE* file, struct av2_job* job, struct av2_reve
                                 bool loop, const char** detail) {
   const struct av2_carrier* ix = job->ix;
   struct av2_reverse* g = *cache;
-  if (g && (ix->track != g->track || ix->kind != g->kind || !same_file(file, &g->stamp)))
+  if (g && (ix->track != g->track || ix->view != g->view ||
+            ix->point.global_set != g->point.global_set ||
+            ix->point.global_index != g->point.global_index ||
+            ix->point.local_set != g->point.local_set ||
+            ix->point.local_index != g->point.local_index ||
+            ix->kind != g->kind || !same_file(file, &g->stamp)))
     av2_play_clear(cache);
   for (;;) {
     if (!av2_live(job)) INVALID("AV2 request superseded.");

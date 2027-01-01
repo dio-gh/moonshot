@@ -18,6 +18,7 @@
 
 #include "avi.h"
 #include "../classic/container.h"
+#include "../vp9/viewer/video-track.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -633,7 +634,7 @@ enum vp9_video_result classic_avi_extract(FILE* file, struct classic_track* trac
     result = VP9_VIDEO_NO_TRACK;
     for (size_t i = 0; i < r->index->track_count; ++i) {
       avi_track* t = r->index->tracks + i;
-      if (!t->video || t->disabled) continue;
+      if (!t->video || t->disabled || !viewer_video_accept(i + 1)) continue;
       result = VP9_VIDEO_UNSUPPORTED;
       if (!t->codec) continue;
       uint64_t duration = wuffs_avi__time_ns(1, t->scale, t->rate);

@@ -247,7 +247,7 @@ enum vp9_video_result classic_asf_extract(FILE* file, struct classic_track* trac
   result = VP9_VIDEO_NO_TRACK;
   for (uint32_t i = 0; i < ASF(stream_count)(d); ++i) {
     uint32_t id = ASF(stream_number)(d, i);
-    if (ASF(kind)(d, id) != WUFFS_ASF__VIDEO) continue;
+    if (ASF(kind)(d, id) != WUFFS_ASF__VIDEO || !viewer_video_accept(id)) continue;
     result = VP9_VIDEO_UNSUPPORTED;
     avi_track t = {0};
     if (!describe(&m, id, &t, true) || !t.codec || !vp9_play_valid_dimensions(t.width, t.height))
@@ -291,6 +291,11 @@ enum audio_decode_result classic_asf_audio(FILE* file, uint64_t requested, struc
   for (uint32_t i = 0; i < ASF(stream_count)(d); ++i) {
     uint32_t id = ASF(stream_number)(d, i);
     avi_track t = {0};
+    if (choices && ASF(kind)(d, id) == WUFFS_ASF__VIDEO && describe(&m, id, &t, true) &&
+        t.codec && vp9_play_valid_dimensions(t.width, t.height)) {
+      choices->video_present = true;
+      video_choice_add(&choices->video, id, NULL);
+    }
     if (ASF(kind)(d, id) != WUFFS_ASF__AUDIO || !describe(&m, id, &t, false)) continue;
     const wchar_t* label = classic_sound_label(t.wave_tag, t.bits, t.channels,
                                                t.block_align, t.sample_rate);

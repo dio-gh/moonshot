@@ -36,7 +36,9 @@ pri func decoder.enable_decoder_model!(ops_global: base.bool, ops_id: base.u32, 
     this.dm_last_end = 0
     this.dm_obu_bytes = 0
     this.dm_pending_bytes = 0
+    this.dm_suffix_bytes = 0
     this.dm_tu = 0
+    this.dm_rap_in_tu = false
     this.dm_tp_seen = this.obu.md.temporal_point_count
     this.dm_fpt = 0
     this.dm_fpt_present = false
@@ -150,6 +152,19 @@ pri func decoder.dm_count_obu!() {
     // The type test keeps a dm_skip left over from an earlier OBU (route
     // layer not called for reserved / padding OBUs) from applying.
     t = this.obu.obu_type
+    if this.dm_suffix_bytes <> 0 {
+        // The normal parser has now validated a previously counted OBU.
+        this.dm_suffix_bytes ~sat-= this.dm_obu_bytes
+        this.dm_obu_bytes = 0
+        this.dm_tp_seen = this.obu.md.temporal_point_count
+        return nothing
+    }
+    if ((t == OBU_METADATA_SHORT) or (t == OBU_METADATA_GROUP)) and this.obu.md.metadata_is_suffix {
+        // A packet boundary split the frame from its suffix. The model
+        // cannot revise an already completed DFG. Leave no verdict.
+        this.dm_state = DM_STATE_LIMIT
+        return nothing
+    }
     if this.obu.layers.dm_skip and (this.dm_ops_id < 16) and
             ((t == OBU_SEQUENCE_HEADER) or (t == OBU_LAYER_CONFIGURATION_RECORD) or
             (t == OBU_ATLAS_SEGMENT) or (t == OBU_OPERATING_POINT_SET) or
@@ -180,10 +195,72 @@ pri func decoder.dm_count_obu!() {
     }
 }
 
+// §§7.3.3–4, E.3. The last coded OBU may have suffix metadata in
+// the same frame unit. Include its bytes and any temporal point before
+// wrapup, without consuming the OBU or disturbing metadata state.
+// The frame parser re-seeks bits before use. The normal OBU parser
+// remains responsible for complete validation and metadata dispatch.
+pri func decoder.dm_suffix!(src: roslice base.u8) {
+    var pos : base.u64
+    var size : base.u64
+    var last : base.u64
+    var h : base.u32
+    var ext : base.u32
+    var t : base.u32
+    var flags : base.u32
+    var value : base.u64
+    var body : roslice base.u8
+    pos = this.obu.payload_end
+    while pos < args.src.length() {
+        this.bits.seek!(position: 0)
+        size = this.bits.leb128!(src: args.src[pos ..])
+        pos ~sat+= this.bits.leb128_bytes as base.u64
+        last = pos ~sat+ size
+        if (not this.bits.is_good()) or (last > args.src.length()) or
+                (pos >= args.src.length()) or (pos >= last) {
+            break
+        }
+        h = args.src[pos] as base.u32
+        t = (h >> 2) & 31
+        if (t == 0) or (t >= OBU_PADDING) {
+            pos = last
+            continue
+        }
+        if (t <> OBU_METADATA_SHORT) and (t <> OBU_METADATA_GROUP) {
+            break
+        }
+        body = args.src[pos .. last]
+        this.bits.seek!(position: 8)
+        ext = 0
+        if h >= 128 {
+            ext = this.bits.f!(src: body, n: 8)
+        }
+        flags = this.bits.f!(src: body, n: 8)
+        if ((flags & 128) == 0) or ((h & 3) <> this.obu.obu_tlayer_id) or
+                ((ext >> 5) <> this.obu.obu_mlayer_id) or ((ext & 31) <> this.obu.obu_xlayer_id) {
+            break
+        }
+        if (t == OBU_METADATA_SHORT) and ((flags & 8) == 0) {
+            value = this.bits.leb128!(src: body)
+            if value == (METADATA_TYPE_TEMPORAL_POINT_INFO as base.u64) {
+                value = this.bits.leb128!(src: body)
+                if this.bits.is_good() {
+                    this.dm_fpt = value
+                    this.dm_fpt_present = true
+                }
+            }
+        }
+        this.dm_suffix_bytes = last ~sat- this.obu.payload_end
+        pos = last
+    }
+    this.dm_pending_bytes ~sat+= this.dm_suffix_bytes
+}
+
 // At begin_temporal_unit!: a new TU (same_tu of E.5.7 / E.7.6) and no
 // frame_presentation_time yet in it.
 pri func decoder.dm_new_tu!() {
     this.dm_tu ~mod+= 1
+    this.dm_rap_in_tu = false
     this.dm_fpt_present = false
 }
 
@@ -532,10 +609,12 @@ pri func decoder.dm_input(k: base.u32) base.u32 {
     } else if args.k == 13 {
         return this.obu.layers.local_index
     } else if args.k == 14 {
-        if this.obu.layers.op_pending {
-            return 0
+        // Compare effective profile, level and tier. An OPS may omit
+        // the PTL when the sequence defaults give the same values.
+        if this.obu.layers.op_pending or (this.obu.layers.op_parameters == 0) {
+            return (this.seq.seq_profile_idc << 11) | (this.seq.seq_level_idx << 6) | (this.seq.seq_tier << 5)
         }
-        return this.obu.layers.op_parameters
+        return this.obu.layers.op_parameters & 0xFFE0
     }
     id = this.dm_ops_id & 15
     op = this.dm_op_index
@@ -557,9 +636,16 @@ pri func decoder.dm_input(k: base.u32) base.u32 {
         return this.obu.ops.ops_encoder_buffer_delay[g][id][op]
     } else if args.k == 19 {
         return this.obu.ops.ops_low_delay[g][id][op] as base.u32
-    } else if args.k == 20 {
-        return this.obu.ops.ops_idd_present[g][id][op] as base.u32
-    } else if args.k == 21 {
+    } else if args.k <= 21 {
+        // E.5.7: record only overrides of the initial display delay.
+        // Spelling out the sequence value leaves the model unchanged.
+        if (this.obu.ops.ops_idd_present[g][id][op] == 0) or
+                ((this.obu.ops.ops_idd_minus_1[g][id][op] as base.u32) == this.seq.seq_initial_display_delay_minus_1) {
+            return 0
+        }
+        if args.k == 20 {
+            return 1
+        }
         return this.obu.ops.ops_idd_minus_1[g][id][op] as base.u32
     } else if args.k == 22 {
         return x
@@ -625,11 +711,17 @@ pri func decoder.dm_start_frame!() {
     if (this.dm_state == DM_STATE_OFF) or (this.dm_state > DM_STATE_NOT_APPLICABLE) {
         return nothing
     }
+    t = this.fh.obu_type
     if this.dm_state == DM_STATE_WAITING {
         this.dm_remember_seq!()
         this.dm_configure!()
-    } else if this.fh.start_cvs and (not this.fh.show_existing_frame) and
+    } else if (not this.fh.show_existing_frame) and
+            (this.fh.start_cvs or ((this.dm_ops_id < 16) and (not this.dm_rap_in_tu) and
+            ((t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME)))) and
             (this.dm_seq_changed() or (not this.dm_ci_consistent())) {
+        // E.1, E.3: the selected OPS can also update or withdraw its
+        // model parameters at a RAP within the same CVS. Repeated
+        // effective values keep the previous timing origins.
         // R3 O6: CI timing values that differ from the configured ones at
         // a new CVS are new model parameters too (l.18837-18856).
         // A new CVS whose SH changes the model inputs re-initializes the
@@ -646,9 +738,11 @@ pri func decoder.dm_start_frame!() {
         }
         return nothing
     }
-    t = this.fh.obu_type
     kind = DM_KIND_ORDINARY
-    if (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME) {
+    // §§7.3.6, 7.4.1: one RAP per temporal unit of this extended
+    // layer, even when separate embedded layers carry their own keys.
+    // Only selected OBUs reach this hook. The first key can be hidden.
+    if this.dm_rap_in_tu or (t == OBU_CLOSED_LOOP_KEY) or (t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME) {
         kind = DM_KIND_RAP
     } else if not this.fh.is_regular {
         kind = DM_KIND_LEADING
@@ -673,11 +767,13 @@ pri func decoder.dm_start_frame!() {
         this.dm_res.add_bytes!(n: this.dm_pending_bytes)
     }
     this.dm_pending_bytes = 0
-    status = this.dm.start_frame!(show_existing: this.fh.show_existing_frame, kind: kind as base.u32,
+    status = this.dm.start_frame_in_tu!(show_existing: this.fh.show_existing_frame,
+            kind: kind as base.u32, same_rap: this.dm_rap_in_tu,
             brt: this.dm_brt, brt_present: this.dm_brt_present, luma: luma)
     this.dm_latch!(status: status)
     if this.dm_res_ok {
-        status = this.dm_res.start_frame!(show_existing: this.fh.show_existing_frame, kind: kind as base.u32,
+        status = this.dm_res.start_frame_in_tu!(show_existing: this.fh.show_existing_frame,
+                kind: kind as base.u32, same_rap: this.dm_rap_in_tu,
                 brt: 0, brt_present: false, luma: luma)
         if not status.is_ok() {
             this.dm_res_ok = false
@@ -704,6 +800,7 @@ pri func decoder.dm_start_frame!() {
         }
     }
     if not this.fh.show_existing_frame {
+        this.dm_rap_in_tu = kind == DM_KIND_RAP
         this.dm_brt_present = false
         this.dm_cur_kind = kind
         this.dm_cur_tu = this.dm_tu
@@ -815,6 +912,8 @@ pri func decoder.dm_outputs!() {
             knd = DM_KIND_ORDINARY
             if explicit and (this.fh.obu_type == OBU_LEADING_SEF) {
                 knd = DM_KIND_LEADING
+            } else if explicit and this.dm_rap_in_tu {
+                knd = DM_KIND_RAP
             }
         }
         same = this.dm_have_out and (this.dm_last_tu == tu)

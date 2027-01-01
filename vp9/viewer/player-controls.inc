@@ -674,7 +674,7 @@ static void control_hint(struct playback* play, HDC canvas, RECT seek, POINT poi
   int height = MulDiv(22, dpi, 96), gap = max(1, MulDiv(3, dpi, 96));
   RECT space = seek;
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-  space.top -= control_wave_extent(play, seek.top, dpi);
+  if (control_wave_active(play, seek)) space.top -= control_wave_extent(play, seek.top, dpi);
 #endif
   int bottom = space.top - gap, limit = seek.right - seek.left;
   if (bottom < height || limit <= 2 * gap) {
@@ -1012,7 +1012,7 @@ static int draw_strip(struct playback* play, HDC canvas, RECT area, int dpi,
   int x = -1;
   RECT rail = l.seek;
 #if defined(WUFFS_VP9_VIEWER_NATIVE_AUDIO) && defined(WUFFS_VIEWER_WAVE)
-  // The graph follows panel visibility, independent of the current hit.
+  // Keep the prepared graph cached when the pointer leaves the rail.
   RECT graph = control_wave_box(play, &l, dpi);
   if (cache) cache->wave.visible = !IsRectEmpty(&graph);
   if (cache && cache->wave.visible) control_wave_draw(play, canvas, graph, t, &cache->wave);

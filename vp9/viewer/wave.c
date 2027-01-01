@@ -27,10 +27,39 @@
 
 enum {
   LIMIT = 65536, RUNS = 4096, PACKET = 4096, HINTS = 2048,
-  HOP = 1024, CELLS = 4096, BANDS = 96, REFERENCE = 2048
+  HOP = 1024, CELLS = 4096, BANDS = 96, REFERENCE = 2048, OVERVIEW = 256
 };
 
 struct interval { int64_t lo, hi; };
+
+struct wave_level {
+  uint16_t rms[8], peak[8];
+  uint8_t coverage;
+};
+
+#ifdef WUFFS_VIEWER_WAVE_FFT
+struct wave_color {
+  void* plan;
+  uint8_t (*bands)[BANDS];
+};
+
+static void drop_color(struct wave_color* p) {
+  if (!p) return;
+  wave_fft_destroy(p->plan);
+  free(p->bands);
+  free(p);
+}
+
+static struct wave_color* make_color(unsigned channels) {
+  struct wave_color* p = calloc(1, sizeof *p);
+  if (!p) return NULL;
+  p->plan = wave_fft_probe_create(channels);
+  p->bands = calloc(OVERVIEW * channels, sizeof *p->bands);
+  if (p->plan && p->bands) return p;
+  drop_color(p);
+  return NULL;
+}
+#endif
 
 // One scale per channel and time cell, no gain shared between channels.
 // A 16-bit linear quantizer resolves much smaller features than the display.
@@ -69,6 +98,11 @@ struct wave {
   uint8_t* levels;  // 4 bytes sample count + 10 bytes per actual channel.
   struct spectrum* grid;
   uint8_t* hints;  // Provisional amplitude only. Never enters the sequential scan.
+  struct wave_level overview[OVERVIEW];
+  unsigned intervals, sampled, spacing;
+#ifdef WUFFS_VIEWER_WAVE_FFT
+  struct wave_color* color;
+#endif
 };
 
 // ns * 48000 / 1e9 with halves away from zero and no overflowing multiply.
@@ -103,6 +137,13 @@ bool wave_set_bounds(struct wave* w, int64_t lo, int64_t hi) {
     w->count = (size_t)((hi - lo + w->span - 1) / w->span);
     w->cell_span = (hi - lo + CELLS - 1) / CELLS;
     if (w->cell_span < HOP) w->cell_span = HOP;
+    // At least half a second between probes. Short clips finish quickly
+    // enough that a second pass would only add start-up cost.
+    if (hi - lo >= 12 * 48000) {
+      w->intervals = 16;
+      while (w->intervals < OVERVIEW && hi - lo >= (int64_t)w->intervals * 48000)
+        w->intervals *= 2;
+    }
   }
   bool ok = w->lo == lo && w->hi == hi;
   ReleaseSRWLockExclusive(&w->writer);
@@ -123,6 +164,9 @@ static void drop_scan(struct scan_state* s) {
 
 void wave_release(struct wave* w) {
   if (w && !InterlockedDecrement(&w->references)) {
+#ifdef WUFFS_VIEWER_WAVE_FFT
+    drop_color(w->color);
+#endif
     free(w->levels);
     free(w->hints);
     free(w->grid);
@@ -174,10 +218,13 @@ static bool allocate_scan(struct wave* w, unsigned channels) {
     free(grid);
     return false;
   }
+  // A coarse snapshot may already be visible to the display.
+  AcquireSRWLockExclusive(&w->result);
   w->levels = levels;
   w->grid = grid;
   w->scan = s;
   w->channels = channels;
+  ReleaseSRWLockExclusive(&w->result);
   return true;
 }
 
@@ -304,7 +351,9 @@ static bool scan_spectrum(struct wave* w, int64_t a, int64_t b, const int16_t* p
 void wave_seal(struct wave* w) {
   if (!w) return;
   AcquireSRWLockExclusive(&w->writer);
-  if (!InterlockedExchange(&w->sealed, 1) && w->scan && !wave_cancelled(w)) {
+  bool first = !InterlockedExchange(&w->sealed, 1);
+  if (first) wave_overview_clear(w);
+  if (first && w->scan && !wave_cancelled(w)) {
     if (w->scan->cursor > w->scan->emitted && drain(w)) {
       InterlockedIncrement64(&w->epoch);
     }
@@ -472,6 +521,145 @@ static uint16_t root(uint64_t value) {
   return (uint16_t)n;
 }
 
+static void band_ratios(const double energy[BANDS], uint8_t band[BANDS]) {
+  double total = 0;
+  for (unsigned k = 0; k < BANDS; k++) total += energy[k];
+  if (!(total > 0)) return;
+  double factor = 255.0 / total, carry = 0;
+  unsigned previous = 0;
+  for (unsigned k = 0; k < BANDS; k++) {
+    carry += energy[k];
+    unsigned current = (unsigned)(carry * factor + 0.5);
+    band[k] = (uint8_t)(current - previous);
+    previous = current;
+  }
+}
+
+unsigned wave_overview_intervals(struct wave* w) {
+  return wave_cancelled(w) ? 0 : w->intervals;
+}
+
+bool wave_overview_target(struct wave* w, unsigned slot, int64_t* pts) {
+  if (!pts || !slot || slot >= wave_overview_intervals(w)) return false;
+  // The slot is interior by at least 24000 ticks, even at signed limits.
+  int64_t at = w->lo + (w->hi - w->lo) * slot / w->intervals;
+  *pts = (at / 3) * 62500 + (at % 3) * 62500 / 3;
+  return true;
+}
+
+bool wave_overview_sample(struct wave* w, unsigned slot, int64_t pts, unsigned channels,
+                          const int16_t* pcm, size_t frames) {
+  int64_t target;
+  if (!pcm || !frames || frames > 48000 || pts == INT64_MIN || !channels || channels > 8 ||
+      !wave_overview_target(w, slot, &target)) return false;
+  int64_t offset = tick(target) - tick(pts);
+  if (offset < 0 || (uint64_t)offset >= frames) return false;
+  // Take only the packet containing the probe. Never substitute a
+  // decoder's first output or preroll when a seek misses the interval.
+  if (frames > HOP) {
+    size_t skip = (size_t)offset > HOP / 2 ? (size_t)offset - HOP / 2 : 0;
+    if (skip > frames - HOP) skip = frames - HOP;
+    pcm += skip * channels;
+    frames = HOP;
+  }
+  uint8_t sums[80] = {0};
+  if (!wuffs_wavetally__add_s16(wuffs_base__make_slice_u8(sums, 10 * channels),
+      wuffs_base__make_slice_u8((uint8_t*)pcm, frames * channels * 2), channels)) return false;
+  struct wave_level level = {0};
+  for (unsigned c = 0; c < channels; c++) {
+    uint64_t sum;
+    memcpy(&sum, sums + c*10, 8);
+    level.rms[c] = root(sum / frames);
+    memcpy(&level.peak[c], sums + c*10 + 8, 2);
+    // Keep near-silent dither from setting the provisional reference.
+    if (level.peak[c] <= 8 && level.rms[c] <= 3) level.peak[c] = level.rms[c] = 0;
+  }
+  uint64_t weight = frames * 255 * w->intervals / (uint64_t)(w->hi - w->lo);
+  level.coverage = (uint8_t)(weight ? weight : 1);
+  // The only writer here is the scan worker, before its sequential pass.
+  if (wave_cancelled(w) || InterlockedCompareExchange(&w->sealed, 0, 0)) return false;
+  if (w->sampled && w->sampled != channels) return false;
+#ifdef WUFFS_VIEWER_WAVE_FFT
+  struct wave_color* fresh = !w->sampled ? make_color(channels) : NULL;
+  struct wave_color* color = fresh ? fresh : w->color;
+  uint8_t shade[8][BANDS] = {0};
+  double energy[8][BANDS];
+  if (color && wave_fft_probe(color->plan, pcm, (unsigned)frames, energy)) {
+    for (unsigned c = 0; c < channels; ++c) {
+      if (level.peak[c]) band_ratios(energy[c], shade[c]);
+    }
+  }
+#endif
+  AcquireSRWLockExclusive(&w->result);
+  bool ok = !w->levels && (!w->sampled || w->sampled == channels) &&
+            !InterlockedCompareExchange(&w->sealed, 0, 0) && !wave_cancelled(w);
+  if (ok) {
+#ifdef WUFFS_VIEWER_WAVE_FFT
+    if (color) {
+      w->color = color;
+      fresh = NULL;
+      memcpy(color->bands + slot * channels, shade, channels * sizeof *shade);
+    }
+#endif
+    w->overview[slot] = level;
+    w->sampled = channels;
+    // Narrow the buckets only at the end of a bisection level. A slow
+    // drive can still give an overview if it cannot finish the last pass.
+    unsigned step = w->intervals - slot;
+    if (!w->spacing) w->spacing = w->intervals / 16;
+    if (!(step & (step - 1)) && step < w->spacing) w->spacing = step;
+    InterlockedIncrement64(&w->epoch);
+  }
+  ReleaseSRWLockExclusive(&w->result);
+#ifdef WUFFS_VIEWER_WAVE_FFT
+  drop_color(fresh);
+#endif
+  return ok;
+}
+
+void wave_overview_clear(struct wave* w) {
+  if (!w) return;
+  AcquireSRWLockExclusive(&w->result);
+#ifdef WUFFS_VIEWER_WAVE_FFT
+  struct wave_color* old = w->color;
+  w->color = NULL;
+#endif
+  if (w->spacing) {
+    // Preserve the channel count so even an aborted first packet can
+    // publish a blank view to invalidate an already cached preview.
+    memset(w->overview, 0, sizeof w->overview);
+    w->spacing = 0;
+    InterlockedIncrement64(&w->epoch);
+  }
+  ReleaseSRWLockExclusive(&w->result);
+#ifdef WUFFS_VIEWER_WAVE_FFT
+  drop_color(old);
+#endif
+}
+
+static void coarse(const struct wave* w, size_t x, size_t width, struct wave_bin* b, bool color) {
+  if (!w->spacing || (w->channels && w->sampled != w->channels)) return;
+  // Prefer an already measured midpoint of the next, finer subdivision.
+  // Never extrapolate beyond half a coarse interval or invent a spectrum.
+  unsigned step = w->spacing > 1 ? w->spacing / 2 : 1;
+  for (; step <= w->spacing; step *= 2) {
+    size_t slot = ((2*x + 1) * w->intervals + step*width) / (2*step*width) * step;
+    if (!slot || slot >= w->intervals) continue;
+    const struct wave_level* level = w->overview + slot;
+    if (!level->coverage) continue;
+    memcpy(b->rms, level->rms, sizeof b->rms);
+    memcpy(b->peak, level->peak, sizeof b->peak);
+#ifdef WUFFS_VIEWER_WAVE_FFT
+    if (color && w->color)
+      memcpy(b->band, w->color->bands + slot * w->sampled, w->sampled * sizeof *b->band);
+#else
+    (void)color;
+#endif
+    b->coverage = (uint8_t)((level->coverage + step - 1) / step);
+    return;
+  }
+}
+
 // The output intervals and broadband fields are identical to the original
 // waveform. Each pixel covers one or more complete sample groups.
 static void envelope(const struct wave* w, size_t x, size_t width, struct wave_bin* out,
@@ -518,10 +706,12 @@ bool wave_reference(void* token, unsigned* reference) {
   for (size_t x = 0; x < n; x++) {
     struct wave_bin b = {0};
     int64_t lo, hi;
-    envelope(w, x, n, &b, &lo, &hi, false);
+    if (w->levels) envelope(w, x, n, &b, &lo, &hi, false);
+    if (!b.coverage && w->sampled) coarse(w, x, n, &b, false);
     if (!b.coverage) continue;
     unsigned value = 0;
-    for (unsigned c = 0; c < w->channels; c++) {
+    unsigned channels = w->channels ? w->channels : w->sampled;
+    for (unsigned c = 0; c < channels; c++) {
       value += (unsigned)(3.0*sqrt(2.0*b.rms[c])+sqrt(2.0*b.peak[c])+0.5);
     }
     if (value) {
@@ -561,17 +751,7 @@ static void colors(const struct wave* w, int64_t a, int64_t b, struct wave_bin* 
       }
       at = next;
     }
-    double total = 0;
-    for (unsigned k = 0; k < BANDS; k++) total += sum[k];
-    if (total <= 0) continue;
-    double factor = 255.0 / total, carry = 0;
-    unsigned previous = 0;
-    for (unsigned k = 0; k < BANDS; k++) {
-      carry += sum[k];
-      unsigned current = (unsigned)(carry*factor + 0.5);
-      out->band[c][k] = (uint8_t)(current-previous);
-      previous = current;
-    }
+    band_ratios(sum, out->band[c]);
   }
 }
 
@@ -580,17 +760,20 @@ bool wave_view(void* token, int64_t lo_ns, int64_t hi_ns, size_t width,
   struct wave* w = token;
   if (!out || !channels || !width || width > LIMIT || !wave_epoch(w) ||
       !TryAcquireSRWLockShared(&w->result)) return false;
-  if (tick(lo_ns) != w->lo || tick(hi_ns) != w->hi || !w->levels) {
+  if (tick(lo_ns) != w->lo || tick(hi_ns) != w->hi || (!w->levels && !w->sampled)) {
     ReleaseSRWLockShared(&w->result);
     return false;
   }
-  *channels = w->channels;
+  *channels = w->channels ? w->channels : w->sampled;
   memset(out, 0, sizeof *out * width);
   for (size_t x = 0; x < width; x++) {
     int64_t a, b;
-    envelope(w, x, width, out+x, &a, &b, false);
-    if (out[x].coverage) colors(w, a, b, out+x);
-    else if (w->hints) envelope(w, x, width, out+x, &a, &b, true);
+    if (w->levels) {
+      envelope(w, x, width, out+x, &a, &b, false);
+      if (out[x].coverage) colors(w, a, b, out+x);
+      else if (w->hints) envelope(w, x, width, out+x, &a, &b, true);
+    }
+    if (!out[x].coverage && w->sampled) coarse(w, x, width, out+x, true);
   }
   ReleaseSRWLockShared(&w->result);
   return true;

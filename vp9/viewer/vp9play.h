@@ -115,6 +115,7 @@ enum {
   VP9_PLAY_CODEC_WMV2 = 14,
   VP9_PLAY_CODEC_WMV3 = 15,
   VP9_PLAY_CODEC_AV2 = 16,
+  VP9_PLAY_CODEC_I420 = 17,
 };
 
 static inline bool vp9_play_valid_frame_dimensions(const struct vp9_play_frame* f) {
@@ -154,6 +155,8 @@ struct vp9_track_metadata {
   int8_t orient[4];
   // Nonzero only for an AVIF primary item with known spatial extents.
   uint32_t item_width, item_height;
+  // Optional static message on failure during extraction.
+  const char* extraction_error;
 };
 
 struct vp9_video_timing {
@@ -280,6 +283,9 @@ struct vp9_packet_location {
   uint64_t delay_ticks;
   // Keep these last: the WebM demuxer initializes the fields above in order.
   bool mp4;
+  // IVF uses the record prefix position in offset, the zero-based record
+  // ordinal in sample and track 1. Its time base comes from the file header.
+  bool ivf;
   uint64_t sample;
 };
 typedef bool (*vp9_play_located_packet)(void*, uint8_t*, size_t, uint64_t, int64_t,

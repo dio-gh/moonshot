@@ -308,6 +308,25 @@ static const char* collect(struct scan* s, FILE* file, uint8_t* buffer, vp9_play
           if (base + pos >= TS_PROBE) return "Missing transport program map.";
           continue;
         }
+        if (s->choices) {
+          struct video_choices* tracks = &s->choices->video;
+          unsigned preferred = wuffs_mp4__transport__video_pid(s->reader);
+          if (!preferred) preferred = wuffs_mp4__transport__mpeg_video_pid(s->reader);
+          for (unsigned i = 0; i < VIDEO_CHOICE_LIMIT; ++i) {
+            unsigned id = wuffs_mp4__transport__picture_pid(s->reader, i);
+            if (!id) break;
+            video_choice_add(tracks, id, NULL);
+          }
+          bool found = false;
+          for (unsigned i = 0; i < tracks->count; ++i) {
+            if (tracks->tracks[i].id == preferred) {
+              tracks->selected = i;
+              found = true;
+            }
+          }
+          if (!found) tracks->count = 0;
+          s->choices->video_present = found;
+        }
         s->pid = s->audio ? wuffs_mp4__transport__audio_pid(s->reader)
                 : s->mpeg ? wuffs_mp4__transport__mpeg_video_pid(s->reader)
                           : wuffs_mp4__transport__video_pid(s->reader);
@@ -430,8 +449,19 @@ enum audio_decode_result classic_transport_next(struct ts_audio* audio, struct s
   return AUDIO_DECODE_COMPLETE;
 }
 
+static void choose_video(wuffs_mp4__transport* reader) {
+#ifdef VIEWER_VIDEO_TRACKS
+  uint64_t id = viewer_video_request().track;
+  // An out-of-range request must not alias a valid PID or the default.
+  wuffs_mp4__transport__choose_video(reader, id < 8191 ? (uint32_t)id : 8191);
+#else
+  (void)reader;
+#endif
+}
+
 static const char* scan_source(struct scan* s, FILE* file, vp9_play_continue live, void* context) {
   s->reader = wuffs_mp4__transport__alloc();
+  if (s->reader && !s->audio) choose_video(s->reader);
   uint8_t* buffer = malloc(204 * TS_BATCH);
   const char* error = s->reader && buffer ? collect(s, file, buffer, live, context)
                                          : "Cannot allocate transport scanner.";
@@ -473,6 +503,7 @@ struct ts_video* classic_mpeg_begin(FILE* file, vp9_play_continue live, void* co
     return NULL;
   }
   v->scan.mpeg = true;
+  choose_video(v->scan.reader);
   v->file = file;
   v->live = live;
   v->context = context;

@@ -89,7 +89,7 @@ static void wf_weights(wf_plan* p, unsigned off, unsigned n, unsigned rate) {
     double f = (double)k * (double)rate / (double)n;
     double hi = wf_blend(f, 420, 660);
     double mid = wf_blend(f, 70, 145);
-    double share = rate == 48000 ? hi : rate == 3000 ? mid - hi : 1 - mid;
+    double share = n == WF_HOP ? 1 : rate == 48000 ? hi : rate == 3000 ? mid - hi : 1 - mid;
     // Stop subsonic DC leakage and exclude the ultrasonic range.
     share *= wf_blend(f, 13, 19) * (1 - wf_blend(f, 20500, 21500));
     double gain = share / (2 * (double)n * squares * 32768.0 * 32768.0);
@@ -290,5 +290,39 @@ bool wave_fft_step(void* owner, const int16_t* pcm, unsigned frames, double ener
     wf_transform(p, ch, WF_N, WF_M, energy);
     wf_transform(p, ch, WF_N + WF_M, WF_L, energy);
   }
+  return true;
+}
+
+// A probe has neither past nor future samples for the streaming bands.
+// One packed transform covers every frequency, with 46.875 Hz spacing.
+// A private plan keeps the original butterfly, weights and log grid while
+// avoiding any packet-to-packet state or frequency-dependent delay.
+void* wave_fft_probe_create(unsigned channels) {
+  wf_plan* p = wave_fft_create(channels);
+  if (p) {
+    wf_weights(p, 0, WF_HOP, 48000);
+    memcpy(p->window + WF_HOP, p->window, WF_HOP * sizeof(float));
+  }
+  return p;
+}
+
+bool wave_fft_probe(void* owner, const int16_t* pcm, unsigned frames, double energy[8][96]) {
+  wf_plan* p = owner;
+  if (!p || !pcm || frames < 256 || frames > WF_HOP || !energy) return false;
+  // Stretch the taper to the measured packet, then zero-pad. Subtract
+  // the mean so even an offset in a quiet signal cannot mimic bass.
+  for (unsigned j = 0; j < frames; ++j)
+    p->window[j] = p->window[WF_HOP + j * WF_HOP / frames];
+  for (unsigned c = 0; c < p->channels; ++c) {
+    float* x = p->stream[c].x;
+    int32_t sum = 0;
+    for (unsigned j = 0; j < frames; ++j) sum += pcm[j * p->channels + c];
+    float mean = (float)sum / (float)frames;
+    for (unsigned j = 0; j < frames; ++j) x[j] = pcm[j * p->channels + c] - mean;
+    memset(x + frames, 0, (WF_HOP - frames) * sizeof(float));
+  }
+  memset(energy, 0, 8 * 96 * sizeof(double));
+  for (unsigned c = 0; c < p->channels; c += 2)
+    wf_transform(p, c, 0, WF_HOP, energy);
   return true;
 }

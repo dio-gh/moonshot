@@ -6,6 +6,9 @@
 #include "moon-trace.h"
 #include "chapter-play.h"
 #include "media-prefix.h"
+#ifdef WUFFS_VIEWER_IVF
+#include "../../ivf/ivf.h"
+#endif
 #ifdef WUFFS_VIEWER_TS
 #include "../../classic/transport.h"
 #endif
@@ -48,6 +51,9 @@ struct selected_video {
 
 #ifdef WUFFS_VIEWER_CLASSIC
 static classic_extract_fn* classic_source(FILE* file) {
+#ifdef WUFFS_VIEWER_IVF
+  if (ivf_probe(file, NULL) == IVF_CLASSIC) return ivf_classic;
+#endif
   if (avi_source(file)) return classic_avi_extract;
   if (mp4_video_source(file)) return classic_iso_extract;
 #ifdef WUFFS_VIEWER_FLV
@@ -126,15 +132,72 @@ struct video_index {
   struct hidden_set discards;
 };
 
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+static bool iso_codec(const mp4_track_info* track, enum codec* codec) {
+#ifdef WUFFS_VIEWER_AV2
+  if (track->codec == MP4_TAG('a','v','0','2') || track->codec == MP4_TAG('a','u','0','2')) {
+    *codec = CODEC_AV2;
+    return true;
+  }
+#endif
+#ifdef WUFFS_VIEWER_CLASSIC
+  if (classic_iso_codec(track)) {
+    *codec = CODEC_CLASSIC;
+    return true;
+  }
+#endif
+#ifdef WUFFS_VIEWER_AVC
+  if (avc_play_supported_mp4(track->codec)) {
+    *codec = CODEC_NAL;
+    return true;
+  }
+#endif
+#ifdef WUFFS_VIEWER_MP4_VIDEO
+  bool av1;
+  if (mp4_video_supported(track, &av1)) {
+    *codec = av1 ? CODEC_AV1 : CODEC_VP9;
+    return true;
+  }
+#endif
+  (void)track;
+  (void)codec;
+  return false;
+}
+
+bool video_iso_supported(const mp4_track_info* track) {
+  enum codec codec;
+  return track && track->handler == MP4_TAG('v','i','d','e') && iso_codec(track, &codec);
+}
+#endif
+
 // start receives the MP4 presentation start (mp4-video.h) of an AV1 or VP9
 // track: pictures timed before it are hidden. Otherwise INT64_MIN. discards
 // receives the pictures of its samples marked discard, also hidden.
 static enum vp9_video_result detect(FILE* source, struct selected_video* selection, int64_t* start,
     struct hidden_set* discards, vp9_play_continue live, void* context, const char** detail) {
   *selection = (struct selected_video){0};
+#if defined(VIEWER_VIDEO_TRACKS) && defined(WUFFS_VIEWER_AV2)
+  selection->av2.view = viewer_video_request().view;
+#endif
   enum codec* codec = &selection->codec;
   *start = INT64_MIN;
   *discards = (struct hidden_set){0};
+#ifdef WUFFS_VIEWER_IVF
+  switch (ivf_probe(source, detail)) {
+    case IVF_INVALID: return VP9_VIDEO_ERROR;
+    case IVF_UNKNOWN: return VP9_VIDEO_UNSUPPORTED;
+    case IVF_AV2:
+      selection->av2.kind = AV2_IVF;
+      *codec = CODEC_AV2;
+      return VP9_VIDEO_COMPLETE;
+    case IVF_AV1: *codec = CODEC_AV1; return VP9_VIDEO_COMPLETE;
+    case IVF_VP9: *codec = CODEC_VP9; return VP9_VIDEO_COMPLETE;
+    case IVF_H264:
+    case IVF_HEVC: *codec = CODEC_NAL; return VP9_VIDEO_COMPLETE;
+    case IVF_CLASSIC: *codec = CODEC_CLASSIC; return VP9_VIDEO_COMPLETE;
+    case IVF_NONE: break;
+  }
+#endif
 #ifdef WUFFS_VIEWER_MP4_AUDIO
   if (mp4_audio_detect(source)) {
     if (live && !live(context)) return VP9_VIDEO_ERROR;
@@ -150,38 +213,23 @@ static enum vp9_video_result detect(FILE* source, struct selected_video* selecti
       mp4_track_info track;
       if (!mp4_index_track(mp4, i, &track) || track.handler != MP4_TAG('v','i','d','e')) continue;
       video = true;
+      if (!viewer_video_accept(track.id) || !iso_codec(&track, codec)) continue;
+      decodable = true;
       MS_TRACE(VIDEO_ISO_TRACK, track.id, track.codec, track.timescale, track.descriptions);
 #ifdef WUFFS_VIEWER_AV2
-      if (track.codec == MP4_TAG('a','v','0','2') || track.codec == MP4_TAG('a','u','0','2')) {
-        *codec = CODEC_AV2;
-        selection->av2 = (struct av2_selection){AV2_ISO, track.id};
-        decodable = true;
-        break;
-      }
-#endif
-#ifdef WUFFS_VIEWER_CLASSIC
-      if (classic_iso_codec(&track)) {
-        *codec = CODEC_CLASSIC;
-        decodable = true;
-      }
-#endif
-#ifdef WUFFS_VIEWER_AVC
-      if (avc_play_supported_mp4(track.codec)) {
-        *codec = CODEC_NAL;
-        decodable = true;
+      if (*codec == CODEC_AV2) {
+        selection->av2.kind = AV2_ISO;
+        selection->av2.track = track.id;
       }
 #endif
 #ifdef WUFFS_VIEWER_MP4_VIDEO
-      bool av1;
-      if (mp4_video_supported(&track, &av1)) {
-        *codec = av1 ? CODEC_AV1 : CODEC_VP9;
+      if (*codec == CODEC_AV1 || *codec == CODEC_VP9) {
         *start = mp4_video_presentation_start(&track, mp4_index_timescale(mp4));
         if (!mp4_video_discarded(mp4, i, &discards->frames, &discards->count)) {
           mp4_index_free(mp4);
           *detail = "Could not read the MP4 video sample table.";
           return VP9_VIDEO_ERROR;
         }
-        decodable = true;
       }
 #endif
     }
@@ -257,7 +305,8 @@ static enum vp9_video_result detect(FILE* source, struct selected_video* selecti
 #ifdef WUFFS_VIEWER_AV2
     if (choice.codec == VIEWER_VIDEO_AV2) {
       *codec = CODEC_AV2;
-      selection->av2 = (struct av2_selection){AV2_MKV, choice.track};
+      selection->av2.kind = AV2_MKV;
+      selection->av2.track = choice.track;
     }
 #endif
 #ifdef WUFFS_VIEWER_CLASSIC
@@ -339,6 +388,23 @@ bool video_index_is_av2(const struct video_index* index) {
   (void)index;
   return false;
 #endif
+}
+
+struct video_views video_index_views(const struct video_index* index) {
+  struct video_views views = {0};
+#ifdef WUFFS_VIEWER_AV2
+  if (index && index->av2) {
+    const struct av2_carrier* carrier = index->av2;
+    views.count = carrier->views;
+    views.selected = carrier->view;
+    if (carrier->view_type == 1) views.name = L"Center";
+    if (carrier->view_type == 2) views.name = L"Left";
+    if (carrier->view_type == 3) views.name = L"Right";
+  }
+#else
+  (void)index;
+#endif
+  return views;
 }
 
 bool video_index_nal_preview(const struct video_index* index) {

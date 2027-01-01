@@ -282,6 +282,7 @@ static void catch_up_clock(struct playback* play, double now, int64_t media_ns, 
       catchup_delta(key_pts, next_pts, &gain) && gain >= minimum_gain &&
       catchup_delta(key_pts, media_ns, &to_key) && to_key <= 0) {
     uint64_t omitted = catchup_omitted(timing.count, target_cycle - cycle, newest, target);
+    wuffs_delivery__counter__omit(&play->losses, omitted);
     c->jumped_frames += min(omitted, UINT64_MAX - c->jumped_frames);
     ++c->jumps;
     uint64_t stop_cycle = play->stop_cycle;

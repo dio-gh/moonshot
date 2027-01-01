@@ -33,6 +33,13 @@ bool wave_append_s16(void* token, int64_t start_ns, uint32_t rate,
 // interval union or the sequential filter bank.
 void wave_hint_s16(struct wave* w, int64_t start_ns, unsigned channels,
                    const int16_t* pcm, unsigned frames);
+// The overview samples selected-track audio at successive interval centers.
+// Levels and spectral proportions approximate that coarse interval only.
+unsigned wave_overview_intervals(struct wave* w);
+bool wave_overview_target(struct wave* w, unsigned slot, int64_t* pts);
+bool wave_overview_sample(struct wave* w, unsigned slot, int64_t pts, unsigned channels,
+                          const int16_t* pcm, size_t frames);
+void wave_overview_clear(struct wave* w);
 void wave_seal(struct wave*);
 
 // Epoch zero means no data. False at a nonzero epoch means retry later.

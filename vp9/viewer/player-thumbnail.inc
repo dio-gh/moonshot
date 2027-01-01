@@ -201,7 +201,7 @@ struct thumbnail_job {
   struct video_index* index;
   uint64_t anchor, next, last;
   int64_t first, end;
-  bool progressive, have_draft, following, single;
+  bool progressive, guide, have_draft, following, single;
   unsigned neighbors;
   bool automatic, idle, skipped, sent_exact, published, starved;
   unsigned hover_threads;
@@ -1037,6 +1037,13 @@ static void thumbnail_plan(struct thumbnail_job* job, uint64_t source_pixels) {
   job->deadline = GetTickCount64() + THUMBNAIL_REFINE_MS;
   job->anchor = job->next = key;
   if (video_index_nal_preview(index)) {
+    // On a sparse AVC rail, adjacent pictures usually occupy the same
+    // cell. Keep the decoder's reference-only preroll through the exact
+    // target. A long wait can still use the verified restart as a draft.
+    if (!job->plan.points && video_index_fast_preview(index)) {
+      job->guide = job->frame - key >= 64;
+      return;
+    }
     if (!job->plan.room) return;
     // On a long walk, asking for every output disables the decoder's fast
     // reference-only preroll. Give an immediate verified draft, then
@@ -1049,6 +1056,7 @@ static void thumbnail_plan(struct thumbnail_job* job, uint64_t source_pixels) {
       if (!video_index_restart_offset(index, job->first, &b) || a != b) return;
 #endif
       job->next = from;
+      job->guide = true;
     }
   }
   job->progressive = true;
@@ -1638,7 +1646,7 @@ static void thumbnail_decode(struct thumbnail_job* job, struct video_seek_table*
       else if (index) {
         unsigned threads = thumbnail_hover_threads(job);
         MS_TRACE(THUMB_REFINE, job->serial, job->frame, threads, job->single);
-        if (job->progressive && job->next != job->anchor && !job->have_draft) {
+        if (job->guide && !job->have_draft && (job->progressive || threads > 1)) {
           MS_TRACE(THUMB_GUIDE, job->serial, job->anchor, job->next, job->frame);
           video_webm_sample(file, min(threads, 4u), index, job->anchor,
                             thumbnail_guide, thumbnail_live, job, &detail);
@@ -1735,6 +1743,9 @@ static unsigned __stdcall thumbnail_thread(void* opaque) {
     }
     uint64_t source_pixels = worker->source_pixels;
     struct video_seek_table* table = job.index ? NULL : play->seek_table;
+#ifdef VIEWER_SWITCH_VIDEO
+    viewer_video_bind(play->video_request);
+#endif
     video_index_retain(job.index);
     video_seek_retain(table);
     wmemcpy(path, play->path, wcslen(play->path) + 1);
@@ -3152,12 +3163,20 @@ static void thumbnail_adopt(struct thumbnail_worker* worker, const struct video_
 #endif
 }
 
+static bool thumbnail_sparse_avc(const struct playback* play,
+                                 const struct thumbnail_worker* worker) {
+  const struct thumbnail_grid* grid = &worker->grid;
+  return grid->map.count > 64 && grid->frames > thumbnail_density(&grid->map) * grid->map.count &&
+         worker->source_pixels > 1280 * 720 && worker->source_pixels <= 1920 * 1080 &&
+         video_index_nal_preview(play->index) && video_index_fast_preview(play->index);
+}
+
 // The first hover may already have capture if button-down beat its paint.
-// Keep that request immediate. On a dense NAL timeline allow the usual
-// restart and helpers only with headroom, after settling on later moves.
+// Keep that request immediate. Allow the usual restart and helpers only
+// with headroom, after settling on later moves.
 static bool thumbnail_drag_limited(const struct playback* play,
                                  const struct thumbnail_worker* worker, ULONGLONG now) {
-  return play->controls_seek && (!worker->grid.map.points ||
+  return play->controls_seek && ((!worker->grid.map.points && !thumbnail_sparse_avc(play, worker)) ||
       worker->source_pixels > 3840 * 2160 || !video_index_nal_preview(play->index) ||
       // Only a sequence of moves needs a settle interval. A settled
       // earlier hover can still be visible on a new button-down.
@@ -3312,7 +3331,9 @@ static const struct thumbnail_image* thumbnail_request(struct playback* play, in
         // A captured pointer gets the extra guide read only with a
         // helper budget. Retry failures with the target alone.
         if (worker->failures || (play->controls_seek && worker->hover_threads == 1) ||
-            (!worker->plan.points && video_index_fast_preview(index))) worker->plan.count = 0;
+            (!worker->plan.points && video_index_fast_preview(index) &&
+             (worker->hover_threads == 1 || !thumbnail_sparse_avc(play, worker))))
+          worker->plan.count = 0;
         worker->plan.room = grid->filled < grid->limit ?
             min(grid->limit - grid->filled, grid->map.count - grid->covered) : 0;
       }

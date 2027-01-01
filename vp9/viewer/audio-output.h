@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "video-track.h"
 
 struct audio_output;
 struct video_index;
@@ -92,6 +93,7 @@ struct audio_choices {
   // From the same survey. Only attach text to an unambiguous video.
   bool video_present;
   char video_name[128];
+  struct video_choices video;
 };
 
 struct audio_output* audio_output_start(const wchar_t* path, audio_decode_pcm decode);
@@ -133,6 +135,13 @@ bool vp9_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* f
 // The UI reserves one reference for the extent worker under the media
 // mutex. Pass a NULL path to discard an unclaimed reference.
 struct audio_history;
+#ifdef WUFFS_VIEWER_WAVE
+// Match an existing pinned playback session on the UI thread. A successful
+// worker open has its own cursor. Unbind before starting continuous analysis.
+struct audio_history* audio_output_wave_session(const wchar_t* path, uint64_t id);
+FILE* audio_output_wave_open(struct audio_history* history);
+void audio_output_wave_release(struct audio_history* history);
+#endif
 void audio_output_prepare_scan(struct audio_history** slot, const wchar_t* path, uint64_t id);
 // Takes ownership of that reference. A NULL history keeps the caller's FILE.
 bool audio_output_scan_track(struct audio_history* history, FILE* file, uint64_t id,

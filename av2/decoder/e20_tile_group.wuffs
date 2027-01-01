@@ -36,80 +36,93 @@ pri func decoder.decode_tile_group!(src: roslice base.u8, workbuf: slice base.u8
     var tile_col : base.u32[..= 63]
     var ok_exit : base.bool
 
-    status = this.tp_load_params!()
-    if not status.is_ok() {
-        return status
-    }
-    this.tile.frame_tiles_done = false
-    this.tile.internal_error = false
-    // §5.19 returns before tile_group_payload when the *whole frame*
-    // is inactive. The frame driver handles that copy and frame wrapup.
-    if this.tile.bru_inactive {
-        return "#bad AV2 call sequence"
-    }
-    if (this.tile.workbuf_len_for(mi_rows: this.tile.mi_rows, mi_cols: this.tile.mi_cols)) >
-            args.workbuf.length() {
-        return "#short AV2 output buffer"
-    }
-    num_tiles = this.tile.tile_cols * this.tile.tile_rows
-    this.tile.num_tiles = num_tiles
-    flag = 0
-    if (num_tiles > 1) and (not this.tile.is_bridge) {
-        flag = this.bits.f!(src: args.src, n: 1)
-    }
-    if (num_tiles == 1) or (flag == 0) {
-        this.tile.tg_start = 0
-        v = num_tiles ~sat- 1
-        this.tile.tg_end = v.min(no_more_than: 4095)
-    } else {
-        tile_bits = this.tile.tile_cols_log2 + this.tile.tile_rows_log2
-        v = this.bits.f!(src: args.src, n: tile_bits)
-        this.tile.tg_start = v.min(no_more_than: 4095)
-        v = this.bits.f!(src: args.src, n: tile_bits)
-        this.tile.tg_end = v.min(no_more_than: 4095)
-    }
-    // §6.18 conformance: tg_start == the next tile, tg_end >= tg_start,
-    // tg_end < NumTiles.
-    if (this.tile.tg_end < this.tile.tg_start) or (this.tile.tg_end >= num_tiles) {
-        return "#bad AV2 bitstream"
-    }
-    if this.tile.tg_start <> this.tile.next_tile_num {
-        return "#bad AV2 bitstream"
-    }
-    if this.tile.use_bru and (not this.tile.is_bridge) {
-        if num_tiles > 1 {
-            tile_num = this.tile.tg_start
-            while tile_num <= this.tile.tg_end,
-                    inv num_tiles <= 4096,
-            {
-                if tile_num >= 4096 {
-                    break
-                }
-                v = this.bits.f!(src: args.src, n: 1)
-                this.tile.bru_tile_actives[tile_num] = (v & 1) as base.u8
-                tile_num ~sat+= 1
-            }
-        } else {
-            this.tile.bru_tile_actives[0] = 1
-        }
-    }
-    if this.tile.is_bridge {
-        // §5.18.1 directly invokes tile_group_payload(0). Its OBU
-        // trailing bits were consumed by the frame header parser.
-        data = args.src[.. 0]
-    } else {
-        aligned = this.bits.byte_alignment!(src: args.src)
-        if this.bits.overrun {
-            return "#truncated AV2 bitstream"
-        }
-        if not aligned {
-            return "#bad AV2 bitstream"
-        }
-        pos = this.bits.get_position() >> 3
+    if this.pq.resume {
+        pos = this.pq.pos
         if pos > args.src.length() {
             return "#truncated AV2 bitstream"
         }
         data = args.src[pos ..]
+        num_tiles = 1
+    } else {
+        status = this.tp_load_params!()
+        if not status.is_ok() {
+            return status
+        }
+        this.tile.frame_tiles_done = false
+        this.tile.internal_error = false
+        // §5.19 returns before tile_group_payload when the *whole frame*
+        // is inactive. The frame driver handles that copy and frame wrapup.
+        if this.tile.bru_inactive {
+            return "#bad AV2 call sequence"
+        }
+        if (this.tile.workbuf_len_for(mi_rows: this.tile.mi_rows, mi_cols: this.tile.mi_cols)) >
+                args.workbuf.length() {
+            return "#short AV2 output buffer"
+        }
+        num_tiles = this.tile.tile_cols * this.tile.tile_rows
+        this.tile.num_tiles = num_tiles
+        flag = 0
+        if (num_tiles > 1) and (not this.tile.is_bridge) {
+            flag = this.bits.f!(src: args.src, n: 1)
+        }
+        if (num_tiles == 1) or (flag == 0) {
+            this.tile.tg_start = 0
+            v = num_tiles ~sat- 1
+            this.tile.tg_end = v.min(no_more_than: 4095)
+        } else {
+            tile_bits = this.tile.tile_cols_log2 + this.tile.tile_rows_log2
+            v = this.bits.f!(src: args.src, n: tile_bits)
+            this.tile.tg_start = v.min(no_more_than: 4095)
+            v = this.bits.f!(src: args.src, n: tile_bits)
+            this.tile.tg_end = v.min(no_more_than: 4095)
+        }
+        // §6.18 conformance: tg_start == the next tile, tg_end >= tg_start,
+        // tg_end < NumTiles.
+        if (this.tile.tg_end < this.tile.tg_start) or (this.tile.tg_end >= num_tiles) {
+            return "#bad AV2 bitstream"
+        }
+        if this.tile.tg_start <> this.tile.next_tile_num {
+            return "#bad AV2 bitstream"
+        }
+        if this.tile.use_bru and (not this.tile.is_bridge) {
+            if num_tiles > 1 {
+                tile_num = this.tile.tg_start
+                while tile_num <= this.tile.tg_end,
+                        inv num_tiles <= 4096,
+                {
+                    if tile_num >= 4096 {
+                        break
+                    }
+                    v = this.bits.f!(src: args.src, n: 1)
+                    this.tile.bru_tile_actives[tile_num] = (v & 1) as base.u8
+                    tile_num ~sat+= 1
+                }
+            } else {
+                this.tile.bru_tile_actives[0] = 1
+            }
+        }
+        if this.tile.is_bridge {
+            // §5.18.1 directly invokes tile_group_payload(0). Its OBU
+            // trailing bits were consumed by the frame header parser.
+            data = args.src[.. 0]
+        } else {
+            aligned = this.bits.byte_alignment!(src: args.src)
+            if this.bits.overrun {
+                return "#truncated AV2 bitstream"
+            }
+            if not aligned {
+                return "#bad AV2 bitstream"
+            }
+            pos = this.bits.get_position() >> 3
+            if pos > args.src.length() {
+                return "#truncated AV2 bitstream"
+            }
+            data = args.src[pos ..]
+        }
+        this.pq.pos = pos
+        this.pq.active = this.pq.enabled and (this.fs.cell_bytes >= 1048576) and (num_tiles == 1) and (not this.tile.frame_is_intra) and
+                (not this.tile.allow_intrabc) and (not this.tile.is_bridge) and (not this.tile.use_bru) and
+                (this.tile.subsampling_x == 1) and (this.tile.subsampling_y == 1)
     }
 
     tile_num = this.tile.tg_start
@@ -139,33 +152,45 @@ pri func decoder.decode_tile_group!(src: roslice base.u8, workbuf: slice base.u8
         if (tile_row >= this.tile.tile_rows) or (tile_col >= this.tile.tile_cols) {
             return "#bad AV2 bitstream"
         }
-        this.tile.tile_row = tile_row
-        this.tile.tile_col = tile_col
-        this.tile.mi_row_start = this.tile.mi_row_starts[tile_row]
-        this.tile.mi_row_end = this.tile.mi_row_starts[tile_row + 1]
-        this.tile.mi_col_start = this.tile.mi_col_starts[tile_col]
-        this.tile.mi_col_end = this.tile.mi_col_starts[tile_col + 1]
-        if (this.tile.mi_row_end <= this.tile.mi_row_start) or
-                (this.tile.mi_col_end <= this.tile.mi_col_start) or
-                (this.tile.mi_row_end > this.tile.mi_rows) or
-                (this.tile.mi_col_end > this.tile.mi_cols) {
-            return "#bad AV2 bitstream"
+        if not this.pq.resume {
+            this.tile.tile_row = tile_row
+            this.tile.tile_col = tile_col
+            this.tile.mi_row_start = this.tile.mi_row_starts[tile_row]
+            this.tile.mi_row_end = this.tile.mi_row_starts[tile_row + 1]
+            this.tile.mi_col_start = this.tile.mi_col_starts[tile_col]
+            this.tile.mi_col_end = this.tile.mi_col_starts[tile_col + 1]
+            if (this.tile.mi_row_end <= this.tile.mi_row_start) or
+                    (this.tile.mi_col_end <= this.tile.mi_col_start) or
+                    (this.tile.mi_row_end > this.tile.mi_rows) or
+                    (this.tile.mi_col_end > this.tile.mi_cols) {
+                return "#bad AV2 bitstream"
+            }
+            // MAX_TILE_WIDTH (§3) bounds the above context arrays.
+            if (this.tile.mi_col_end - this.tile.mi_col_start) > 1024 {
+                return "#AV2 limit exceeded"
+            }
+            this.tile.bru_tile_active = false
+            if this.tile.use_bru {
+                this.tile.bru_tile_active = this.tile.bru_tile_actives[tile_num] <> 0
+            }
+            this.tp_clear_ibc_coded!(workbuf: args.workbuf)
+            this.tile.current_q_index = this.tile.base_q_idx
+            if not this.tile.is_bridge {
+                this.sym.init!(src: tile, disable_cdf_update: this.tile.disable_cdf_update)
+                this.cdf.begin_tile!()
+            }
         }
-        // MAX_TILE_WIDTH (§3) bounds the above context arrays.
-        if (this.tile.mi_col_end - this.tile.mi_col_start) > 1024 {
-            return "#AV2 limit exceeded"
+        if this.pq.resume and this.pq.ending {
+            this.pq.resume = false
+            this.pq.ending = false
+        } else {
+            status = this.tp_decode_tile!(src: tile, workbuf: args.workbuf, frame: args.frame)
+            if status.is_ok() and (this.pq.jobs <> 0) {
+                this.pq.pending = true
+                this.pq.ending = true
+                return "@AV2 prefilter pending"
+            }
         }
-        this.tile.bru_tile_active = false
-        if this.tile.use_bru {
-            this.tile.bru_tile_active = this.tile.bru_tile_actives[tile_num] <> 0
-        }
-        this.tp_clear_ibc_coded!(workbuf: args.workbuf)
-        this.tile.current_q_index = this.tile.base_q_idx
-        if not this.tile.is_bridge {
-            this.sym.init!(src: tile, disable_cdf_update: this.tile.disable_cdf_update)
-            this.cdf.begin_tile!()
-        }
-        status = this.tp_decode_tile!(src: tile, workbuf: args.workbuf, frame: args.frame)
         if not status.is_ok() {
             return status
         }
@@ -278,79 +303,92 @@ pri func decoder.tp_decode_tile!(src: roslice base.u8, workbuf: slice base.u8, f
         return "#short AV2 output buffer"
     }
     wb = args.workbuf[first .. limit]
-    this.mv.begin_tile!(mi_row_start: this.tile.mi_row_start, mi_row_end: this.tile.mi_row_end,
-            mi_col_start: this.tile.mi_col_start, mi_col_end: this.tile.mi_col_end)
-    this.tp_clear_above_context!()
-    plane = 0
-    while plane < 3 {
-        is_c = 0
-        if plane > 0 {
-            is_c = 1
-        }
-        cls = 0
-        // The Wiener NS history reads and writes class zero only.
-        while cls < 1,
-                inv plane < 3,
-        {
-            i = 0
-            while i < 18,
-                    inv plane < 3,
-                    inv cls < 16,
-            {
-                this.tile.ref_lr_wiener_ns[plane][cls][0][i] = WIENER_NS_TAPS_MIN[is_c][i] +
-                        ((((1 as base.u32) << WIENER_NS_TAPS_K[is_c][i]) >> 1) as base.i32)
-                i += 1
+    if not this.pq.resume {
+        this.mv.begin_tile!(mi_row_start: this.tile.mi_row_start, mi_row_end: this.tile.mi_row_end,
+                mi_col_start: this.tile.mi_col_start, mi_col_end: this.tile.mi_col_end)
+        this.tp_clear_above_context!()
+        plane = 0
+        while plane < 3 {
+            is_c = 0
+            if plane > 0 {
+                is_c = 1
             }
-            this.tile.wiener_ns_ptr[plane][cls] = 0
-            this.tile.wiener_ns_bank_size[plane][cls] = 0
-            cls += 1
+            cls = 0
+            // The Wiener NS history reads and writes class zero only.
+            while cls < 1,
+                    inv plane < 3,
+            {
+                i = 0
+                while i < 18,
+                        inv plane < 3,
+                        inv cls < 16,
+                {
+                    this.tile.ref_lr_wiener_ns[plane][cls][0][i] = WIENER_NS_TAPS_MIN[is_c][i] +
+                            ((((1 as base.u32) << WIENER_NS_TAPS_K[is_c][i]) >> 1) as base.i32)
+                    i += 1
+                }
+                this.tile.wiener_ns_ptr[plane][cls] = 0
+                this.tile.wiener_ns_bank_size[plane][cls] = 0
+                cls += 1
+            }
+            plane += 1
         }
-        plane += 1
     }
     sb4 = this.tile.sb_size4
     if sb4 < 16 {
         return "#bad AV2 bitstream"
     }
     r = this.tile.mi_row_start
+    if this.pq.resume {
+        r = this.pq.r
+    }
     while r < this.tile.mi_row_end {
         if r >= 16384 {
             return "#bad AV2 bitstream"
         }
-        this.tp_clear_left_context!(r: r)
-        i = 0
-        while i < 4 {
-            this.tile.ibc_buffer_valid[i] = 0
-            i += 1
+        if this.pq.resume {
+            c = this.pq.c
+        } else {
+            this.tp_clear_left_context!(r: r)
+            i = 0
+            while i < 4 {
+                this.tile.ibc_buffer_valid[i] = 0
+                i += 1
+            }
+            this.tile.ibc_buffer_cur_row = r >> (IBC_BUFFER_SIZE_LOG2 - MI_SIZE_LOG2)
+            this.tile.ibc_buffer_cur_col = 0
+            c = this.tile.mi_col_start
         }
-        this.tile.ibc_buffer_cur_row = r >> (IBC_BUFFER_SIZE_LOG2 - MI_SIZE_LOG2)
-        this.tile.ibc_buffer_cur_col = 0
-        c = this.tile.mi_col_start
         while c < this.tile.mi_col_end {
             if c >= 16384 {
                 return "#bad AV2 bitstream"
             }
-            this.mv.start_sb!(wb: wb, row: r, col: c)
-            this.tile.read_deltas = this.tile.delta_q_present
-            this.tp_clear_cdef!(workbuf: args.workbuf, r: r, c: c)
-            this.tp_clear_block_decoded_flags!(r: r, c: c)
-            if this.tile.is_bridge {
-                this.tile.bru_mode = BRU_INACTIVE
-            } else if this.tile.bru_tile_active {
-                v = this.tp_s!(src: args.src, row: CDF_BRU_MODE, n: CDF_BRU_MODE_N)
-                this.tile.bru_mode = v.min(no_more_than: 2)
-            } else if this.tile.use_bru {
-                this.tile.bru_mode = BRU_INACTIVE
-            } else {
-                this.tile.bru_mode = BRU_ACTIVE
+            if not this.pq.resume {
+                this.pq.r = r
+                this.pq.c = c
+                this.mv.start_sb!(wb: wb, row: r, col: c)
+                this.tile.read_deltas = this.tile.delta_q_present
+                this.tp_clear_cdef!(workbuf: args.workbuf, r: r, c: c)
+                this.tp_clear_block_decoded_flags!(r: r, c: c)
+                if this.tile.is_bridge {
+                    this.tile.bru_mode = BRU_INACTIVE
+                } else if this.tile.bru_tile_active {
+                    v = this.tp_s!(src: args.src, row: CDF_BRU_MODE, n: CDF_BRU_MODE_N)
+                    this.tile.bru_mode = v.min(no_more_than: 2)
+                } else if this.tile.use_bru {
+                    this.tile.bru_mode = BRU_INACTIVE
+                } else {
+                    this.tile.bru_mode = BRU_ACTIVE
+                }
+                // BruModes[ r ][ c ] is kept in the MI record of the superblock
+                // origin (reserved byte 56).
+                this.tile.mi_put!(wb: args.workbuf, row: r, col: c, field: MI_OFF_BRU_MODE, value: this.tile.bru_mode)
+                this.tile.sb_bru_modes[(c >> 4) & 1023] = (this.tile.bru_mode & 3) as base.u8
+                this.tile.region_type = MIXED_REGION
+                this.tile.tree_type = SHARED_PART
+                this.tile.plane_start = 0
+                this.tile.plane_end = this.tile.num_planes
             }
-            // BruModes[ r ][ c ] is kept in the MI record of the superblock
-            // origin (reserved byte 56).
-            this.tile.mi_put!(wb: args.workbuf, row: r, col: c, field: MI_OFF_BRU_MODE, value: this.tile.bru_mode)
-            this.tile.sb_bru_modes[(c >> 4) & 1023] = (this.tile.bru_mode & 3) as base.u8
-            this.tile.region_type = MIXED_REGION
-            this.tile.tree_type = SHARED_PART
-            this.tile.plane_start = 0
-            this.tile.plane_end = this.tile.num_planes
             status = this.tp_decode_partition!(src: args.src, workbuf: args.workbuf, frame: args.frame,
                     r: r, c: c, esdp: this.tile.enable_extended_sdp and (not this.tile.frame_is_intra))
             if not status.is_ok() {

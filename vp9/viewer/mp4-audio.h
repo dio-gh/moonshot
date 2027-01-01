@@ -20,9 +20,21 @@ void mp4_audio_choices(FILE* source, struct audio_choices* choices);
 size_t mp4_audio_choices_with_chapters(FILE* source, struct audio_choices* choices,
                                        struct mp4_chapter_mark* marks, size_t capacity,
                                        audio_continue live, void* context);
+// The combined player supplies its video router. Audio-only tools need
+// neither a copy of the codec list nor a link to the video adapters.
+bool video_iso_supported(const mp4_track_info* track);
+size_t mp4_audio_survey(FILE* source, struct audio_choices* choices,
+                        struct mp4_chapter_mark* marks, size_t capacity,
+                        audio_continue live, void* context, bool (*video)(const mp4_track_info*));
 enum audio_decode_result mp4_play_native_track_from(
     FILE*, uint64_t id, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
 bool mp4_scan_native_track(FILE*, uint64_t id, audio_continue, void*, int64_t* first, int64_t* end);
+#ifdef WUFFS_VIEWER_WAVE
+// Disposable amplitude estimate only. Noise and dither phase may be local.
+// Never use for playback, seek checkpoints or final waveform bins.
+enum audio_decode_result mp4_wave_probe(
+    FILE*, uint64_t, int64_t, audio_emit_pcm, audio_continue, void*, const char**);
+#endif
 
 // Decode the first supported AAC-LC track into the viewer's 48 kHz S16
 // callback. Accepted tracks use 1024-sample access units (or 960 with

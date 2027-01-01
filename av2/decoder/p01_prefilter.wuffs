@@ -1,0 +1,770 @@
+// §5.20.4, §§7.13–7.14, §7.22. Parse in order and defer only
+// blocks whose prediction never consumes same-picture pixels. The
+// caller supplies one zeroed decoder per lane, used exclusively by
+// prefilter_execute!, initializing mc as in the serial decoder.
+//
+// A batch freezes the parser, input, reference cells, motion grid and
+// descriptors in the spare cell. Each worker writes only its disjoint
+// current-picture rectangle, that block’s sub-PU marks and, for motion
+// refinement, the corresponding 8×8 motion-field entries. No commit
+// occurs until all jobs and postfilters have returned successfully.
+// The caller must join every batch before resuming the parser.
+pri status "@AV2 prefilter pending"
+
+pri struct prequeue(
+    enabled : base.bool,
+    worker : base.bool,
+    active : base.bool,
+    pending : base.bool,
+    resume : base.bool,
+    record : base.bool,
+    ending : base.bool,
+    sdp : base.bool,
+    deferred : base.status,
+    pos : base.u64,
+    r : base.u32,
+    c : base.u32,
+    steps : base.u32,
+    jobs : base.u32[..= 32],
+    starts : array[32] base.u32[..= 1048576],
+    used : base.u32[..= 1048576],
+    left : array[32] base.u32[..= 16448],
+    top : array[32] base.u32[..= 16448],
+    right : array[32] base.u32[..= 16512],
+    bottom : array[32] base.u32[..= 16512],
+) + (
+    // Worker-only scratch (§7.22), never the master queue.
+    records : array[131072] base.u8,
+)
+
+// Enabling is optional. Stay serial on small images, unsupported
+// layouts and when provision of private receivers fails.
+pri func decoder.prefilter_ready() base.bool {
+    return this.pf.parallel and (not this.pq.enabled) and this.drv.stream and
+            (not this.drv.failed) and (not this.drv.frame_open) and (not this.pf.pending) and
+            this.fs.configured and (not this.fs.writing) and (this.fs.cell_bytes >= 1048576) and
+            (this.seq.subsampling_x == 1) and (this.seq.subsampling_y == 1)
+}
+
+pri func decoder.prefilter_enable!() base.status {
+    if not this.prefilter_ready() {
+        return "#bad AV2 call sequence"
+    }
+    this.pq.enabled = true
+    return ok
+}
+
+pri func decoder.prefilter_count() base.u32 {
+    if this.pq.pending {
+        return this.pq.jobs
+    }
+    return 0
+}
+
+pri func decoder.prefilter_len(job: base.u32) base.u32 {
+    var start : base.u32
+    var end : base.u32
+    if (not this.pq.pending) or (args.job >= 32) or (args.job >= this.pq.jobs) {
+        return 0
+    }
+    start = this.pq.starts[args.job]
+    end = this.pq.used
+    if (args.job < 31) and ((args.job + 1) < this.pq.jobs) {
+        end = this.pq.starts[args.job + 1]
+    }
+    return end ~sat- start
+}
+
+// z20 places the spare cell strictly after the pool, CDEF, LR and TIP.
+// The stage is reclaimed before the regular postfilter sequence.
+pri func decoder.prefilter_copy!(dst: slice base.u8, job: base.u32, store: roslice base.u8) base.status {
+    var off : base.u64
+    var start : base.u64
+    var size : base.u64
+    var n : base.u64
+    var data : roslice base.u8
+    size = this.prefilter_len(job: args.job) as base.u64
+    if (size < 512) or (size > args.dst.length()) or (args.job >= 32) {
+        return "#bad AV2 call sequence"
+    }
+    start = this.pq.starts[args.job] as base.u64
+    if (size > 1048576) or ((start + size) > 1048576) {
+        return "#bad AV2 call sequence"
+    }
+    off = this.fs.offset(cell: FS_CELL_SPARE, plane: 0, x: 0, y: 0)
+    off ~sat+= start
+    if (this.fs.cell_bytes < 1048576) or (off > args.store.length()) {
+        return "#short AV2 output buffer"
+    }
+    data = args.store[off ..]
+    if size > data.length() {
+        return "#bad AV2 call sequence"
+    }
+    n = args.dst.copy_from_slice!(s: data[.. size])
+    if n <> size {
+        return "#bad AV2 call sequence"
+    }
+    return ok
+}
+
+// A job failure is checked before any subsequent parser failure. Its
+// partial destination is never a reference and is never published.
+pri func decoder.prefilter_join!(src: roslice base.u8, store: slice base.u8,
+        workbuf: slice base.u8, result: base.status) base.status {
+    var st : base.status
+    var closed : base.status
+    if (not this.pq.pending) or this.drv.failed or (this.pq.jobs == 0) {
+        return "#bad AV2 call sequence"
+    }
+    st = args.result
+    if st.is_ok() {
+        st = this.pq.deferred
+    }
+    this.pq.pending = false
+    this.pq.jobs = 0
+    this.pq.used = 0
+    if (not st.is_ok()) or (this.drv.input_len <> args.src.length()) or
+            (this.drv.stream_store_len <> args.store.length()) or
+            (this.drv.stream_work_len <> args.workbuf.length()) {
+        if this.drv.ra_prefix and (st == "#missing AV2 reference frame") {
+            st = "#AV2 needs earlier random access"
+        }
+        this.drv.failed = true
+        if this.fs.writing {
+            closed = this.fs.finish_cell!(complete: false)
+            if not closed.is_ok() {
+                return closed
+            }
+        }
+        if not st.is_error() {
+            return "#bad AV2 call sequence"
+        }
+        return st
+    }
+    this.pq.resume = true
+    st = this.decode_step!(src: args.src, store: args.store, workbuf: args.workbuf)
+    return st
+}
+
+// The mode parser reads neighboring SubMvs written by store_block!
+// before scheduling. Refined vectors from rf_export! are different
+// data. They feed only the current block’s §7.22 computation, whose
+// saved cell is unavailable to other blocks until reference refresh.
+// §7.22 can advance immediately only when it does not depend on a
+// reconstructed wedge mask or refined vector. §7.13 must neither read
+// current-picture samples nor consult a changing split-chroma grid.
+pri func decoder.pq_independent() base.bool {
+    if (not this.tile.is_inter) or this.tile.use_intrabc or this.tile.allow_intrabc or
+            this.tile.lossless or (this.tile.plane_start <> 0) {
+        return false
+    }
+    if this.tile.has_chroma and ((this.tile.mi_size <> this.tile.chroma_mi_size) or
+            (this.tile.mi_row <> this.tile.chroma_mi_row) or
+            (this.tile.mi_col <> this.tile.chroma_mi_col) or
+            (((this.tile.mi_row | this.tile.mi_col) & 1) <> 0)) {
+        return false
+    }
+    if this.mv.use_bawp or this.mv.inter_intra or (this.mv.ref_frame[0] >= TIP_FRAME) {
+        return false
+    }
+    if (((this.tile.mi_row | this.tile.mi_col | NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] |
+            NUM_4X4_BLOCKS_HIGH[this.tile.mi_size]) & 1) <> 0) {
+        return false
+    }
+    return (this.mv.ref_frame[1] == NONE_REF) or
+            ((this.mv.ref_frame[1] < TIP_FRAME) and (this.mv.compound_type == COMPOUND_AVERAGE))
+}
+
+// A record consists of a 512 byte prediction descriptor followed by
+// zero or more 64 byte transform headers and their active DQ rectangles.
+// 4:2:0, ≤16384 luma samples and ≥16 samples per transform bound the
+// descriptor plus matrices by 512 + 16384*3/2*(64/16 + 4) = 197120 bytes.
+pri func decoder.pq_record!(store: slice base.u8) base.status {
+    var off : base.u64
+    var i : base.u32
+    var x : base.u32[..= 16448]
+    var y : base.u32[..= 16448]
+    var x1 : base.u32[..= 16512]
+    var y1 : base.u32[..= 16512]
+    var st : base.status
+    if (this.pq.jobs >= 32) or (this.pq.used > 851456) {
+        return "#bad AV2 call sequence"
+    }
+    this.pq.starts[this.pq.jobs] = this.pq.used
+    x = this.tile.mi_col
+    y = this.tile.mi_row
+    x1 = x + NUM_4X4_BLOCKS_WIDE[this.tile.mi_size]
+    y1 = y + NUM_4X4_BLOCKS_HIGH[this.tile.mi_size]
+    if ((x | y | x1 | y1) & 1) <> 0 {
+        return "#bad AV2 call sequence"
+    }
+    // Validate independence before any worker is given write access.
+    // Dividing even MI coordinates by two keeps the rectangles
+    // disjoint for subsampled prediction and 8x8 motion-field writes.
+    while (i < 32) and (i < this.pq.jobs) {
+        if (x < this.pq.right[i]) and (this.pq.left[i] < x1) and
+                (y < this.pq.bottom[i]) and (this.pq.top[i] < y1) {
+            return "#bad AV2 bitstream"
+        }
+        i += 1
+    }
+    if this.pq.jobs >= 32 {
+        return "#bad AV2 call sequence"
+    }
+    this.pq.left[this.pq.jobs] = x
+    this.pq.top[this.pq.jobs] = y
+    this.pq.right[this.pq.jobs] = x1
+    this.pq.bottom[this.pq.jobs] = y1
+    off = this.fs.offset(cell: FS_CELL_SPARE, plane: 0, x: 0, y: 0)
+    off ~sat+= this.pq.used as base.u64
+    if (this.fs.cell_bytes < 1048576) or (off > args.store.length()) {
+        return "#short AV2 output buffer"
+    }
+    st = this.pq_pack!(d: args.store[off ..])
+    if not st.is_ok() {
+        return st
+    }
+    if (this.pq.jobs >= 32) or (this.pq.used > 851456) {
+        return "#bad AV2 call sequence"
+    }
+    this.pq.used += 512
+    this.pq.jobs += 1
+    this.pq.record = true
+    return ok
+}
+
+pri func decoder.pq_tensor!(store: slice base.u8, plane: base.u32[..= 2], x: base.u32, y: base.u32, tx_sz: base.u32[..= 24]) base.status {
+    var w : base.u32[..= 32]
+    var h : base.u32[..= 32]
+    var n : base.u32[..= 4096]
+    var next : base.u32
+    var r : base.u32
+    var c : base.u32
+    var row : base.u32[..= 992]
+    var dst : slice base.u8
+    var st : base.status
+
+    var x : base.u32
+    var y : base.u32
+    var unit : base.u32[..= 4]
+    var off : base.u64
+    unit = 4
+    if args.plane > 0 {
+        unit = 2
+    }
+    x = this.tile.mi_col * unit
+    y = this.tile.mi_row * unit
+    if (args.x < x) or (args.y < y) or
+            ((args.x ~sat+ TX_WIDTH[args.tx_sz]) > (x + (NUM_4X4_BLOCKS_WIDE[this.tile.mi_size] * unit))) or
+            ((args.y ~sat+ TX_HEIGHT[args.tx_sz]) > (y + (NUM_4X4_BLOCKS_HIGH[this.tile.mi_size] * unit))) {
+        return "#bad AV2 bitstream"
+    }
+    w = TX_WIDTH[args.tx_sz].min(no_more_than: 32)
+    h = TX_HEIGHT[args.tx_sz].min(no_more_than: 32)
+    n = 4 * (w * h)
+    if (this.pq.used + 64 + n) > 1048576 {
+        return "#bad AV2 call sequence"
+    }
+    off = this.fs.offset(cell: FS_CELL_SPARE, plane: 0, x: 0, y: 0)
+    off ~sat+= this.pq.used as base.u64
+    if (this.fs.cell_bytes < 1048576) or (off > args.store.length()) {
+        return "#short AV2 output buffer"
+    }
+    dst = args.store[off ..]
+    st = this.pq_pack_tensor!(d: dst, plane: args.plane, x: args.x, y: args.y, tx_sz: args.tx_sz)
+    if not st.is_ok() {
+        return st
+    }
+    if dst.length() < 64 {
+        return "#bad AV2 call sequence"
+    }
+    dst = dst[64 ..]
+    while r < 32 {
+        if r >= h {
+            break
+        }
+        row = r * 32
+        c = 0
+        while c < 32 {
+            if c >= w {
+                break
+            }
+            if dst.length() < 4 {
+                return "#bad AV2 call sequence"
+            }
+            dst.poke_u32le!(a: this.recon.dqbuf[row + c])
+            if dst.length() < 4 {
+                return "#bad AV2 call sequence"
+            }
+            dst = dst[4 ..]
+            c += 1
+        }
+        r ~sat+= 1
+    }
+    next = this.pq.used + 64 + n
+    this.pq.used = next.min(no_more_than: 1048576)
+    return ok
+}
+
+pri func decoder.prefilter_execute!(src: roslice base.u8, store: slice base.u8, work: slice base.u8) base.status {
+    var rid : base.u32[..= 255]
+    var i : base.u32
+    var slot : base.u32[..= 15]
+    var a : base.u64
+    var b : base.u64
+    var off : base.u64
+    var d : base.u64
+    var st : base.status
+    var data : roslice base.u8
+    var w : base.u32[..= 32]
+    var h : base.u32[..= 32]
+    var r : base.u32
+    var c : base.u32
+    var row : base.u32[..= 992]
+    var p : base.u32[..= 2]
+    var tx : base.u32[..= 24]
+    var x : base.u32
+    var y : base.u32
+
+    if this.drv.used or this.pq.enabled or (args.src.length() < 512) or (args.src.length() > 197120) {
+        return "#bad AV2 call sequence"
+    }
+    st = this.pq_unpack!(s: args.src)
+    if not st.is_ok() {
+        return st
+    }
+    this.fs.writing = true
+    this.fs.configured = true
+    this.tile.is_inter = true
+    this.tile.chroma_mi_row = this.tile.mi_row
+    this.tile.chroma_mi_col = this.tile.mi_col
+    this.tile.chroma_mi_size = this.tile.mi_size
+    this.tile.bit_depth = this.seq.bit_depth
+    this.tile.subsampling_x = 1
+    this.tile.subsampling_y = 1
+    if not this.pq_independent() {
+        return "#bad AV2 call sequence"
+    }
+    this.pq.worker = true
+    this.seq.subsampling_x = 1
+    this.seq.subsampling_y = 1
+    this.mv.configured = true
+    this.mv.mi_row = this.tile.mi_row.min(no_more_than: 16383)
+    this.mv.mi_col = this.tile.mi_col.min(no_more_than: 16383)
+    this.mv.mi_size = this.tile.mi_size.min(no_more_than: 28)
+    this.mv.mi_rows = this.fh.mi_rows
+    this.mv.mi_cols = this.fh.mi_cols
+    this.mv.frame_width = this.fh.frame_width
+    this.mv.frame_height = this.fh.frame_height
+    while i < 2 {
+        rid = this.mv.ref_frame[i]
+        if rid < 7 {
+            slot = this.fh.ref_frame_idx[rid]
+            this.mv.ref_frame_idx[rid] = slot
+            this.mv.ref_frame_width[slot] = this.fh.ref_frame_width[slot]
+            this.mv.ref_frame_height[slot] = this.fh.ref_frame_height[slot]
+        }
+        i += 1
+    }
+    st = this.make_inter_prediction!(work: args.work, store: args.store)
+    if not st.is_ok() {
+        return st
+    }
+    if args.src.length() < 512 {
+        return "#bad AV2 call sequence"
+    }
+    data = args.src[512 ..]
+    this.recon.bit_depth = this.seq.bit_depth
+    this.recon.is_inter = true
+    while data.length() > 0 {
+        if data.length() < 64 {
+            return "#bad AV2 call sequence"
+        }
+        p = data[0].min(no_more_than: 2) as base.u32
+        tx = data[1].min(no_more_than: 24) as base.u32
+        x = data[4 .. 8].peek_u32le()
+        y = data[8 .. 12].peek_u32le()
+        st = this.pq_unpack_tensor!(s: data, plane: p)
+        if not st.is_ok() {
+            return st
+        }
+        if data.length() < 64 {
+            return "#bad AV2 call sequence"
+        }
+        data = data[64 ..]
+        w = TX_WIDTH[tx].min(no_more_than: 32)
+        h = TX_HEIGHT[tx].min(no_more_than: 32)
+        r = 0
+        while r < 32 {
+            if r >= h {
+                break
+            }
+            row = r * 32
+            c = 0
+            while c < 32 {
+                if c >= w {
+                    break
+                }
+                if data.length() < 4 {
+                    return "#bad AV2 call sequence"
+                }
+                this.recon.dqbuf[row + c] = data.peek_u32le()
+                data = data[4 ..]
+                c += 1
+            }
+            r ~sat+= 1
+        }
+        st = this.reconstruct!(store: args.store, plane: p, x: x, y: y, tx_sz: tx)
+        if not st.is_ok() {
+            return st
+        }
+    }
+    if this.mv.use_refinemv or this.mv.use_optflow {
+        a = this.drv.off_mv
+        b = a ~sat+ this.drv.len_mv
+        off = this.drv.off_mvref
+        d = off ~sat+ this.drv.len_mvref
+        if (a > b) or (b > off) or (off > d) or (b > args.work.length()) or (d > args.work.length()) {
+            return "#short AV2 output buffer"
+        }
+        st = this.mv.store_motion_field_block!(wb: args.work[a .. b], rs: args.work[off .. d],
+                refine: this.pq.records[.. 131072], mask: this.mc_pred.mask[..],
+                luma_use_optflow_refinement: this.refine.rf_flow)
+        return st
+    }
+    return ok
+}
+
+// Explicit little-endian wire format. Fields used only for a valid
+// reference index are both copied and consumed under that guard.
+// Other syntax paths remain on the parser, including split chroma,
+// masked compound, inter-intra, BAWP, TIP and intra block copy.
+pri func decoder.pq_pack!(d: slice base.u8) base.status {
+    var ref : base.u32[..= 255]
+    var slot : base.u32[..= 15]
+    if args.d.length() < 512 {
+        return "#bad AV2 call sequence"
+    }
+    args.d[0 .. 4].poke_u32le!(a: this.tile.mi_row)
+    args.d[4 .. 8].poke_u32le!(a: this.tile.mi_col)
+    args.d[8 .. 12].poke_u32le!(a: this.tile.mi_size)
+    args.d[12] = 0
+    if this.tile.has_chroma {
+        args.d[12] = 1
+    }
+    args.d[13 .. 17].poke_u32le!(a: this.seq.bit_depth)
+    args.d[17 .. 21].poke_u32le!(a: this.seq.num_planes)
+    args.d[21] = 0
+    if this.seq.enable_imp_msk_bld {
+        args.d[21] = 1
+    }
+    args.d[22 .. 26].poke_u32le!(a: this.fh.num_total_refs)
+    args.d[26 .. 30].poke_u32le!(a: this.fh.frame_width)
+    args.d[30 .. 34].poke_u32le!(a: this.fh.frame_height)
+    args.d[34 .. 38].poke_u32le!(a: this.fh.mi_cols)
+    args.d[38 .. 42].poke_u32le!(a: this.fh.mi_rows)
+    args.d[42 .. 46].poke_u32le!(a: this.fs.pool_refs)
+    args.d[46 .. 50].poke_u32le!(a: this.fs.valid_slots)
+    args.d[50 .. 54].poke_u32le!(a: this.fs.cur_cell)
+    args.d[54 .. 58].poke_u32le!(a: this.mv.motion_mode)
+    args.d[58 .. 62].poke_u32le!(a: this.mv.interp_filter)
+    args.d[62 .. 66].poke_u32le!(a: this.mv.y_mode)
+    args.d[66 .. 70].poke_u32le!(a: this.mv.compound_type)
+    args.d[70 .. 74].poke_u32le!(a: ((this.mv.cwp_idx as base.i64) + 4) as base.u32)
+    args.d[74 .. 82].poke_u64le!(a: this.fs.cell_bytes)
+    args.d[82 .. 86].poke_u32le!(a: this.fs.stride[0])
+    args.d[86 .. 90].poke_u32le!(a: this.fs.rows[0])
+    args.d[90 .. 98].poke_u64le!(a: this.fs.plane_offset[0])
+    args.d[98 .. 102].poke_u32le!(a: this.fs.stride[1])
+    args.d[102 .. 106].poke_u32le!(a: this.fs.rows[1])
+    args.d[106 .. 114].poke_u64le!(a: this.fs.plane_offset[1])
+    args.d[114 .. 118].poke_u32le!(a: this.fs.stride[2])
+    args.d[118 .. 122].poke_u32le!(a: this.fs.rows[2])
+    args.d[122 .. 130].poke_u64le!(a: this.fs.plane_offset[2])
+    args.d[130 .. 134].poke_u32le!(a: this.mv.ref_frame[0])
+    args.d[134 .. 138].poke_u32le!(a: ((this.mv.block_mvs[0][0] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[138 .. 142].poke_u32le!(a: ((this.mv.block_mvs[0][1] as base.i64) + 0x8000_0000) as base.u32)
+    ref = this.mv.ref_frame[0]
+    if ref < 7 {
+        args.d[142 .. 146].poke_u32le!(a: this.fh.ref_frame_idx[ref])
+        slot = this.fh.ref_frame_idx[ref]
+        args.d[146 .. 150].poke_u32le!(a: this.fs.ref_cell[slot])
+        args.d[150 .. 154].poke_u32le!(a: this.fh.ref_frame_width[slot])
+        args.d[154 .. 158].poke_u32le!(a: this.fh.ref_frame_height[slot])
+        args.d[158 .. 162].poke_u32le!(a: this.fh.ref_mi_cols[slot])
+        args.d[162 .. 166].poke_u32le!(a: this.fh.ref_mi_rows[slot])
+        args.d[166] = this.fh.ref_valid[slot]
+        args.d[167 .. 171].poke_u32le!(a: ((this.mv.order_hints[ref] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[171 .. 175].poke_u32le!(a: this.fh.gm_type[ref])
+        args.d[175 .. 179].poke_u32le!(a: ((this.fh.gm_params[ref][0] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[179 .. 183].poke_u32le!(a: ((this.fh.gm_params[ref][1] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[183 .. 187].poke_u32le!(a: ((this.fh.gm_params[ref][2] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[187 .. 191].poke_u32le!(a: ((this.fh.gm_params[ref][3] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[191 .. 195].poke_u32le!(a: ((this.fh.gm_params[ref][4] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[195 .. 199].poke_u32le!(a: ((this.fh.gm_params[ref][5] as base.i64) + 0x8000_0000) as base.u32)
+    }
+    args.d[199] = 0
+    if this.mv.local_warp_valid[0] {
+        args.d[199] = 1
+    }
+    args.d[200 .. 204].poke_u32le!(a: ((this.mv.local_warp_params[0][0] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[204 .. 208].poke_u32le!(a: ((this.mv.local_warp_params[0][1] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[208 .. 212].poke_u32le!(a: ((this.mv.local_warp_params[0][2] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[212 .. 216].poke_u32le!(a: ((this.mv.local_warp_params[0][3] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[216 .. 220].poke_u32le!(a: ((this.mv.local_warp_params[0][4] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[220 .. 224].poke_u32le!(a: ((this.mv.local_warp_params[0][5] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[224 .. 228].poke_u32le!(a: this.mv.ref_frame[1])
+    args.d[228 .. 232].poke_u32le!(a: ((this.mv.block_mvs[1][0] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[232 .. 236].poke_u32le!(a: ((this.mv.block_mvs[1][1] as base.i64) + 0x8000_0000) as base.u32)
+    ref = this.mv.ref_frame[1]
+    if ref < 7 {
+        args.d[236 .. 240].poke_u32le!(a: this.fh.ref_frame_idx[ref])
+        slot = this.fh.ref_frame_idx[ref]
+        args.d[240 .. 244].poke_u32le!(a: this.fs.ref_cell[slot])
+        args.d[244 .. 248].poke_u32le!(a: this.fh.ref_frame_width[slot])
+        args.d[248 .. 252].poke_u32le!(a: this.fh.ref_frame_height[slot])
+        args.d[252 .. 256].poke_u32le!(a: this.fh.ref_mi_cols[slot])
+        args.d[256 .. 260].poke_u32le!(a: this.fh.ref_mi_rows[slot])
+        args.d[260] = this.fh.ref_valid[slot]
+        args.d[261 .. 265].poke_u32le!(a: ((this.mv.order_hints[ref] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[265 .. 269].poke_u32le!(a: this.fh.gm_type[ref])
+        args.d[269 .. 273].poke_u32le!(a: ((this.fh.gm_params[ref][0] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[273 .. 277].poke_u32le!(a: ((this.fh.gm_params[ref][1] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[277 .. 281].poke_u32le!(a: ((this.fh.gm_params[ref][2] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[281 .. 285].poke_u32le!(a: ((this.fh.gm_params[ref][3] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[285 .. 289].poke_u32le!(a: ((this.fh.gm_params[ref][4] as base.i64) + 0x8000_0000) as base.u32)
+        args.d[289 .. 293].poke_u32le!(a: ((this.fh.gm_params[ref][5] as base.i64) + 0x8000_0000) as base.u32)
+    }
+    args.d[293] = 0
+    if this.mv.local_warp_valid[1] {
+        args.d[293] = 1
+    }
+    args.d[294 .. 298].poke_u32le!(a: ((this.mv.local_warp_params[1][0] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[298 .. 302].poke_u32le!(a: ((this.mv.local_warp_params[1][1] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[302 .. 306].poke_u32le!(a: ((this.mv.local_warp_params[1][2] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[306 .. 310].poke_u32le!(a: ((this.mv.local_warp_params[1][3] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[310 .. 314].poke_u32le!(a: ((this.mv.local_warp_params[1][4] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[314 .. 318].poke_u32le!(a: ((this.mv.local_warp_params[1][5] as base.i64) + 0x8000_0000) as base.u32)
+    args.d[318] = 0
+    if this.fh.allow_df_sub_pu {
+        args.d[318] = 1
+    }
+    args.d[319] = 0
+    if this.fh.force_integer_mv {
+        args.d[319] = 1
+    }
+    args.d[320] = 0
+    if this.mv.use_refinemv {
+        args.d[320] = 1
+    }
+    args.d[321] = 0
+    if this.mv.use_optflow {
+        args.d[321] = 1
+    }
+    args.d[322] = 0
+    if this.mv.enable_ref_frame_mvs {
+        args.d[322] = 1
+    }
+    args.d[323 .. 327].poke_u32le!(a: ((this.mv.order_hint as base.i64) + 0x8000_0000) as base.u32)
+    args.d[327 .. 331].poke_u32le!(a: this.mv.frame_type)
+    args.d[331 .. 335].poke_u32le!(a: this.mv.opfl_refine_type)
+    args.d[335 .. 339].poke_u32le!(a: this.mv.cur_cell)
+    args.d[339 .. 343].poke_u32le!(a: this.tile.wb_cols4)
+    args.d[343 .. 347].poke_u32le!(a: this.tile.wb_rows4)
+    args.d[347 .. 355].poke_u64le!(a: this.mv.ref_cell_bytes)
+    args.d[355 .. 363].poke_u64le!(a: this.mv.mf_base)
+    args.d[363 .. 371].poke_u64le!(a: this.drv.off_mv)
+    args.d[371 .. 379].poke_u64le!(a: this.drv.len_mv)
+    args.d[379 .. 387].poke_u64le!(a: this.drv.off_mvref)
+    args.d[387 .. 395].poke_u64le!(a: this.drv.len_mvref)
+    return ok
+}
+
+
+pri func decoder.pq_unpack!(s: roslice base.u8) base.status {
+    var ref : base.u32[..= 255]
+    var slot : base.u32[..= 15]
+    if args.s.length() < 512 {
+        return "#bad AV2 call sequence"
+    }
+    this.tile.mi_row = args.s[0 .. 4].peek_u32le().min(no_more_than: 16448)
+    this.tile.mi_col = args.s[4 .. 8].peek_u32le().min(no_more_than: 16448)
+    this.tile.mi_size = args.s[8 .. 12].peek_u32le().min(no_more_than: 28)
+    this.tile.has_chroma = args.s[12] <> 0
+    this.seq.bit_depth = args.s[13 .. 17].peek_u32le().min(no_more_than: 10)
+    this.seq.num_planes = args.s[17 .. 21].peek_u32le().min(no_more_than: 3)
+    this.seq.enable_imp_msk_bld = args.s[21] <> 0
+    this.fh.num_total_refs = args.s[22 .. 26].peek_u32le().min(no_more_than: 7)
+    this.fh.frame_width = args.s[26 .. 30].peek_u32le().min(no_more_than: 65536)
+    this.fh.frame_height = args.s[30 .. 34].peek_u32le().min(no_more_than: 65536)
+    this.fh.mi_cols = args.s[34 .. 38].peek_u32le().min(no_more_than: 16384)
+    this.fh.mi_rows = args.s[38 .. 42].peek_u32le().min(no_more_than: 16384)
+    this.fs.pool_refs = args.s[42 .. 46].peek_u32le().min(no_more_than: 16)
+    this.fs.valid_slots = args.s[46 .. 50].peek_u32le()
+    this.fs.cur_cell = args.s[50 .. 54].peek_u32le().min(no_more_than: 16)
+    this.mv.motion_mode = args.s[54 .. 58].peek_u32le().min(no_more_than: 4)
+    this.mv.interp_filter = args.s[58 .. 62].peek_u32le().min(no_more_than: 4)
+    this.mv.y_mode = args.s[62 .. 66].peek_u32le().min(no_more_than: 24)
+    this.mv.compound_type = args.s[66 .. 70].peek_u32le().min(no_more_than: 3)
+    this.mv.cwp_idx = ((args.s[70 .. 74].peek_u32le().min(no_more_than: 24) as base.i64) - 4) as base.i32
+    this.fs.cell_bytes = args.s[74 .. 82].peek_u64le().min(no_more_than: 0x6_0000_0000)
+    this.fs.stride[0] = args.s[82 .. 86].peek_u32le().min(no_more_than: 65536)
+    this.fs.rows[0] = args.s[86 .. 90].peek_u32le().min(no_more_than: 65536)
+    this.fs.plane_offset[0] = args.s[90 .. 98].peek_u64le().min(no_more_than: 0x6_0000_0000)
+    this.fs.stride[1] = args.s[98 .. 102].peek_u32le().min(no_more_than: 65536)
+    this.fs.rows[1] = args.s[102 .. 106].peek_u32le().min(no_more_than: 65536)
+    this.fs.plane_offset[1] = args.s[106 .. 114].peek_u64le().min(no_more_than: 0x6_0000_0000)
+    this.fs.stride[2] = args.s[114 .. 118].peek_u32le().min(no_more_than: 65536)
+    this.fs.rows[2] = args.s[118 .. 122].peek_u32le().min(no_more_than: 65536)
+    this.fs.plane_offset[2] = args.s[122 .. 130].peek_u64le().min(no_more_than: 0x6_0000_0000)
+    this.mv.ref_frame[0] = args.s[130 .. 134].peek_u32le().min(no_more_than: 255)
+    this.mv.block_mvs[0][0] = ((args.s[134 .. 138].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.block_mvs[0][1] = ((args.s[138 .. 142].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    ref = this.mv.ref_frame[0]
+    if ref < 7 {
+        this.fh.ref_frame_idx[ref] = args.s[142 .. 146].peek_u32le().min(no_more_than: 15)
+        slot = this.fh.ref_frame_idx[ref]
+        this.fs.ref_cell[slot] = args.s[146 .. 150].peek_u32le().min(no_more_than: 16)
+        this.fh.ref_frame_width[slot] = args.s[150 .. 154].peek_u32le().min(no_more_than: 65536)
+        this.fh.ref_frame_height[slot] = args.s[154 .. 158].peek_u32le().min(no_more_than: 65536)
+        this.fh.ref_mi_cols[slot] = args.s[158 .. 162].peek_u32le().min(no_more_than: 16384)
+        this.fh.ref_mi_rows[slot] = args.s[162 .. 166].peek_u32le().min(no_more_than: 16384)
+        this.fh.ref_valid[slot] = args.s[166]
+        this.mv.order_hints[ref] = ((args.s[167 .. 171].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_type[ref] = args.s[171 .. 175].peek_u32le().min(no_more_than: 3)
+        this.fh.gm_params[ref][0] = ((args.s[175 .. 179].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][1] = ((args.s[179 .. 183].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][2] = ((args.s[183 .. 187].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][3] = ((args.s[187 .. 191].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][4] = ((args.s[191 .. 195].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][5] = ((args.s[195 .. 199].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    }
+    this.mv.local_warp_valid[0] = args.s[199] <> 0
+    this.mv.local_warp_params[0][0] = ((args.s[200 .. 204].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[0][1] = ((args.s[204 .. 208].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[0][2] = ((args.s[208 .. 212].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[0][3] = ((args.s[212 .. 216].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[0][4] = ((args.s[216 .. 220].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[0][5] = ((args.s[220 .. 224].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.ref_frame[1] = args.s[224 .. 228].peek_u32le().min(no_more_than: 255)
+    this.mv.block_mvs[1][0] = ((args.s[228 .. 232].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.block_mvs[1][1] = ((args.s[232 .. 236].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    ref = this.mv.ref_frame[1]
+    if ref < 7 {
+        this.fh.ref_frame_idx[ref] = args.s[236 .. 240].peek_u32le().min(no_more_than: 15)
+        slot = this.fh.ref_frame_idx[ref]
+        this.fs.ref_cell[slot] = args.s[240 .. 244].peek_u32le().min(no_more_than: 16)
+        this.fh.ref_frame_width[slot] = args.s[244 .. 248].peek_u32le().min(no_more_than: 65536)
+        this.fh.ref_frame_height[slot] = args.s[248 .. 252].peek_u32le().min(no_more_than: 65536)
+        this.fh.ref_mi_cols[slot] = args.s[252 .. 256].peek_u32le().min(no_more_than: 16384)
+        this.fh.ref_mi_rows[slot] = args.s[256 .. 260].peek_u32le().min(no_more_than: 16384)
+        this.fh.ref_valid[slot] = args.s[260]
+        this.mv.order_hints[ref] = ((args.s[261 .. 265].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_type[ref] = args.s[265 .. 269].peek_u32le().min(no_more_than: 3)
+        this.fh.gm_params[ref][0] = ((args.s[269 .. 273].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][1] = ((args.s[273 .. 277].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][2] = ((args.s[277 .. 281].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][3] = ((args.s[281 .. 285].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][4] = ((args.s[285 .. 289].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+        this.fh.gm_params[ref][5] = ((args.s[289 .. 293].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    }
+    this.mv.local_warp_valid[1] = args.s[293] <> 0
+    this.mv.local_warp_params[1][0] = ((args.s[294 .. 298].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[1][1] = ((args.s[298 .. 302].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[1][2] = ((args.s[302 .. 306].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[1][3] = ((args.s[306 .. 310].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[1][4] = ((args.s[310 .. 314].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.local_warp_params[1][5] = ((args.s[314 .. 318].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.fh.allow_df_sub_pu = args.s[318] <> 0
+    this.fh.force_integer_mv = args.s[319] <> 0
+    this.mv.use_refinemv = args.s[320] <> 0
+    this.mv.use_optflow = args.s[321] <> 0
+    this.mv.enable_ref_frame_mvs = args.s[322] <> 0
+    this.mv.order_hint = ((args.s[323 .. 327].peek_u32le() as base.i64) - 0x8000_0000) as base.i32
+    this.mv.frame_type = args.s[327 .. 331].peek_u32le().min(no_more_than: 3)
+    this.mv.opfl_refine_type = args.s[331 .. 335].peek_u32le().min(no_more_than: 3)
+    this.mv.cur_cell = args.s[335 .. 339].peek_u32le().min(no_more_than: 16)
+    this.tile.wb_cols4 = args.s[339 .. 343].peek_u32le().min(no_more_than: 16384)
+    this.tile.wb_rows4 = args.s[343 .. 347].peek_u32le().min(no_more_than: 16384)
+    this.mv.ref_cell_bytes = args.s[347 .. 355].peek_u64le().min(no_more_than: 0x1_0000_0000)
+    this.mv.mf_base = args.s[355 .. 363].peek_u64le().min(no_more_than: 0x10_0000_0000)
+    this.drv.off_mv = args.s[363 .. 371].peek_u64le()
+    this.drv.len_mv = args.s[371 .. 379].peek_u64le()
+    this.drv.off_mvref = args.s[379 .. 387].peek_u64le()
+    this.drv.len_mvref = args.s[387 .. 395].peek_u64le()
+    return ok
+}
+
+pri func decoder.pq_pack_tensor!(d: slice base.u8, plane: base.u32[..= 2], x: base.u32, y: base.u32, tx_sz: base.u32[..= 24]) base.status {
+    if args.d.length() < 64 {
+        return "#bad AV2 call sequence"
+    }
+    args.d[0] = args.plane as base.u8
+    args.d[1] = args.tx_sz as base.u8
+    args.d[4 .. 8].poke_u32le!(a: args.x)
+    args.d[8 .. 12].poke_u32le!(a: args.y)
+    args.d[12 .. 16].poke_u32le!(a: this.coeff.plane_tx_type[args.plane])
+    args.d[16 .. 20].poke_u32le!(a: this.coeff.sec_tx_type)
+    args.d[20 .. 24].poke_u32le!(a: this.coeff.most_probable_stx_set)
+    args.d[24 .. 28].poke_u32le!(a: this.recon.dq_nz_tag)
+    args.d[28 .. 32].poke_u32le!(a: this.recon.dq_nz_rows)
+    args.d[32 .. 36].poke_u32le!(a: this.recon.dq_nz_cols)
+    args.d[36 .. 40].poke_u32le!(a: this.recon.y_mode)
+    args.d[40 .. 44].poke_u32le!(a: this.recon.uv_mode)
+    args.d[44 .. 48].poke_u32le!(a: this.recon.angle_delta_y_plus3)
+    args.d[48 .. 52].poke_u32le!(a: this.recon.mrl_index)
+    args.d[52] = 0
+    if this.recon.fsc_mode {
+        args.d[52] = 1
+    }
+    args.d[53] = 0
+    if this.recon.use_dpcm_y {
+        args.d[53] = 1
+    }
+    args.d[54] = 0
+    if this.recon.use_dpcm_uv {
+        args.d[54] = 1
+    }
+    args.d[55] = 0
+    if this.recon.allow_tcq {
+        args.d[55] = 1
+    }
+    args.d[56] = 0
+    if this.recon.using_qmatrix {
+        args.d[56] = 1
+    }
+    args.d[57] = 0
+    if this.recon.enable_fsc {
+        args.d[57] = 1
+    }
+    args.d[58] = 0
+    if this.recon.enable_inter_ddt {
+        args.d[58] = 1
+    }
+    return ok
+}
+
+
+pri func decoder.pq_unpack_tensor!(s: roslice base.u8, plane: base.u32[..= 2]) base.status {
+    if args.s.length() < 64 {
+        return "#bad AV2 call sequence"
+    }
+    this.coeff.plane_tx_type[args.plane] = args.s[12 .. 16].peek_u32le().min(no_more_than: 15)
+    this.coeff.sec_tx_type = args.s[16 .. 20].peek_u32le().min(no_more_than: 3)
+    this.coeff.most_probable_stx_set = args.s[20 .. 24].peek_u32le().min(no_more_than: 6)
+    this.recon.dq_nz_tag = args.s[24 .. 28].peek_u32le().min(no_more_than: 25)
+    this.recon.dq_nz_rows = args.s[28 .. 32].peek_u32le().min(no_more_than: 32)
+    this.recon.dq_nz_cols = args.s[32 .. 36].peek_u32le().min(no_more_than: 32)
+    this.recon.y_mode = args.s[36 .. 40].peek_u32le().min(no_more_than: 12)
+    this.recon.uv_mode = args.s[40 .. 44].peek_u32le().min(no_more_than: 13)
+    this.recon.angle_delta_y_plus3 = args.s[44 .. 48].peek_u32le().min(no_more_than: 6)
+    this.recon.mrl_index = args.s[48 .. 52].peek_u32le().min(no_more_than: 3)
+    this.recon.fsc_mode = args.s[52] <> 0
+    this.recon.use_dpcm_y = args.s[53] <> 0
+    this.recon.use_dpcm_uv = args.s[54] <> 0
+    this.recon.allow_tcq = args.s[55] <> 0
+    this.recon.using_qmatrix = args.s[56] <> 0
+    this.recon.enable_fsc = args.s[57] <> 0
+    this.recon.enable_inter_ddt = args.s[58] <> 0
+    return ok
+}

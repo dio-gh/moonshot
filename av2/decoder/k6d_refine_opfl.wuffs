@@ -287,6 +287,8 @@ pri func refine_ctx.opfl_compute!(pred0: roslice base.u8, pred1: roslice base.u8
     var c4 : base.u32[..= 63]
     var t : base.u32
 
+    var packed : base.bool
+
     this.o_solved = 0
     this.o_singular = 0
     this.o_zero_dist = false
@@ -402,10 +404,18 @@ pri func refine_ctx.opfl_compute!(pred0: roslice base.u8, pred1: roslice base.u8
             tw = t.min(no_more_than: 16)
             tjj = tj
             tj += 16
-            this.opfl_fill!(p0: args.pred0, p1: args.pred1,
-                    base: ((tii as base.u64) * st) + (tjj as base.u64), stride: st,
-                    th: th, tw: tw, d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n)
-            this.opfl_grad!(th: th, tw: tw)
+            packed = false
+            if nn == 8 {
+                packed = this.opfl_sums!(p0: args.pred0, p1: args.pred1,
+                        base: ((tii as base.u64) * st) + (tjj as base.u64), stride: st,
+                        th: th, tw: tw, d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n)
+            }
+            if not packed {
+                this.opfl_fill!(p0: args.pred0, p1: args.pred1,
+                        base: ((tii as base.u64) * st) + (tjj as base.u64), stride: st,
+                        th: th, tw: tw, d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n)
+                this.opfl_grad!(th: th, tw: tw)
+            }
             ib = 0
             while ib < 16 {
                 if th <= ib {
@@ -422,7 +432,7 @@ pri func refine_ctx.opfl_compute!(pred0: roslice base.u8, pred1: roslice base.u8
                     jb += nn
                     r4 = this.cell(a: oy, b: tii, c: ibb)
                     c4 = this.cell(a: ox, b: tjj, c: jbb)
-                    this.opfl_solve!(ib: ibb, jb: jbb, n: nn, dst: (r4 * 64) + c4,
+                    this.opfl_solve!(ib: ibb, jb: jbb, n: nn, packed: packed, dst: (r4 * 64) + c4,
                             d0m: d0m, d0n: d0n, d1m: d1m, d1n: d1n,
                             m0: b0, m1: b1, m2: b2, m3: b3)
                 }
@@ -628,7 +638,7 @@ pri func refine_ctx.opfl_grad!(th: base.u32[..= 16], tw: base.u32[..= 16]) {
 // opfl_solve! handles the n x n block at (ib, jb) of the current gradient
 // unit and writes the OpflMvs / MvDeltas entry dst (= row4 * 64 + col4).
 // m0 .. m3 are mvs[ list ][ comp ] biased by 2^31 (validated with mv_ok).
-pri func refine_ctx.opfl_solve!(ib: base.u32[..= 15], jb: base.u32[..= 15], n: base.u32[..= 8],
+pri func refine_ctx.opfl_solve!(ib: base.u32[..= 15], jb: base.u32[..= 15], n: base.u32[..= 8], packed: base.bool,
         dst: base.u32[..= 4095], d0m: base.u32[..= 2], d0n: base.bool, d1m: base.u32[..= 2], d1n: base.bool,
         m0: base.u64, m1: base.u64, m2: base.u64, m3: base.u64) {
     var i : base.u32[..= 8]
@@ -691,67 +701,93 @@ pri func refine_ctx.opfl_solve!(ib: base.u32[..= 15], jb: base.u32[..= 15], n: b
     var res1 : base.u64[..= 0x30_0000]
     var o : base.u32[..= 16380]
     var dl : base.u32[..= 32]
+    var group : base.u32[..= 3]
+    var word : base.u32
 
-    // Statistics: su2, sv2, suv, suw, svw (signed sums kept as separate
-    // positive and negative parts; all far below 2^64, so ~mod+ is exact).
-    i = 0
-    while i < 8 {
-        if i >= args.n {
-            break
+    if args.packed {
+        group = ((args.ib >> 3) * 2) + (args.jb >> 3)
+        su2 = this.o_sums[group][0] as base.u64
+        sv2 = this.o_sums[group][1] as base.u64
+        word = this.o_sums[group][2]
+        if word < 0x8000_0000 {
+            suv_p = word as base.u64
+        } else {
+            suv_n = (0 ~mod- word) as base.u64
         }
-        ii = i
-        i += 1
-        j = 0
-        while j < 8 {
-            if j >= args.n {
+        word = this.o_sums[group][3]
+        if word < 0x8000_0000 {
+            suw_p = word as base.u64
+        } else {
+            suw_n = (0 ~mod- word) as base.u64
+        }
+        word = this.o_sums[group][4]
+        if word < 0x8000_0000 {
+            svw_p = word as base.u64
+        } else {
+            svw_n = (0 ~mod- word) as base.u64
+        }
+    } else {
+        // Statistics: su2, sv2, suv, suw, svw (signed sums kept as separate
+        // positive and negative parts; all far below 2^64, so ~mod+ is exact).
+        i = 0
+        while i < 8 {
+            if i >= args.n {
                 break
             }
-            jj = j
-            j += 1
-            k = ((args.ib + ii) * 16) + (args.jb + jj)
-            g = this.o_gx[k] as base.u32
-            if g >= 0x8000 {
-                um = g - 0x8000
-                un = false
-            } else {
-                um = 0x8000 - g
-                un = true
-            }
-            g = this.o_gy[k] as base.u32
-            if g >= 0x8000 {
-                vm = g - 0x8000
-                vn = false
-            } else {
-                vm = 0x8000 - g
-                vn = true
-            }
-            g = this.o_pd[k] as base.u32
-            if g >= 0x8000 {
-                wm = g - 0x8000
-                wn = false
-            } else {
-                wm = 0x8000 - g
-                wn = true
-            }
-            su2 ~mod+= (um * um) as base.u64
-            sv2 ~mod+= (vm * vm) as base.u64
-            p = (um * vm) as base.u64
-            if (un and (not vn)) or (vn and (not un)) {
-                suv_n ~mod+= p
-            } else {
-                suv_p ~mod+= p
-            }
-            p = (um * wm) as base.u64
-            if (un and (not wn)) or (wn and (not un)) {
-                suw_n ~mod+= p
-            } else {
-                suw_p ~mod+= p
-            }
-            p = (vm * wm) as base.u64
-            if (vn and (not wn)) or (wn and (not vn)) {
-                svw_n ~mod+= p
-            } else {
-                svw_p ~mod+= p
+            ii = i
+            i += 1
+            j = 0
+            while j < 8 {
+                if j >= args.n {
+                    break
+                }
+                jj = j
+                j += 1
+                k = ((args.ib + ii) * 16) + (args.jb + jj)
+                g = this.o_gx[k] as base.u32
+                if g >= 0x8000 {
+                    um = g - 0x8000
+                    un = false
+                } else {
+                    um = 0x8000 - g
+                    un = true
+                }
+                g = this.o_gy[k] as base.u32
+                if g >= 0x8000 {
+                    vm = g - 0x8000
+                    vn = false
+                } else {
+                    vm = 0x8000 - g
+                    vn = true
+                }
+                g = this.o_pd[k] as base.u32
+                if g >= 0x8000 {
+                    wm = g - 0x8000
+                    wn = false
+                } else {
+                    wm = 0x8000 - g
+                    wn = true
+                }
+                su2 ~mod+= (um * um) as base.u64
+                sv2 ~mod+= (vm * vm) as base.u64
+                p = (um * vm) as base.u64
+                if (un and (not vn)) or (vn and (not un)) {
+                    suv_n ~mod+= p
+                } else {
+                    suv_p ~mod+= p
+                }
+                p = (um * wm) as base.u64
+                if (un and (not wn)) or (wn and (not un)) {
+                    suw_n ~mod+= p
+                } else {
+                    suw_p ~mod+= p
+                }
+                p = (vm * wm) as base.u64
+                if (vn and (not wn)) or (wn and (not vn)) {
+                    svw_n ~mod+= p
+                } else {
+                    svw_p ~mod+= p
+                }
             }
         }
     }

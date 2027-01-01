@@ -1,0 +1,174 @@
+// DKIF version 0. Header length is in bytes including the fixed prefix.
+// The count is advisory (sometimes a duration, sometimes unfinalized).
+// Use physical file bounds, including for the last record.
+
+pub status "#short IVF header"
+pub status "#unsupported IVF version"
+pub status "#invalid IVF header size"
+pub status "#invalid IVF time base"
+pub status "#short IVF record"
+pub status "#empty IVF record"
+
+pub func signature(src: roslice base.u8) base.bool {
+    if args.src.length() >= 4 {
+        return args.src.peek_u32be() == 'DKIF'be
+    }
+    return false
+}
+
+pub struct reader?(
+    first : base.u32,
+    tag : base.u32,
+    width : base.u32,
+    height : base.u32,
+    rate : base.u32,
+    scale : base.u32,
+    count : base.u32,
+    size : base.u32,
+    timestamp : base.u64,
+)
+
+pub func reader.start!(src: roslice base.u8) base.status {
+    var i : base.u64[..= 4]
+    var c : base.u32
+
+    if args.src.length() < 32 {
+        return "#short IVF header"
+    }
+    if (args.src.peek_u32be() <> 'DKIF'be) or (args.src[4 .. 6].peek_u16le() <> 0) {
+        return "#unsupported IVF version"
+    }
+    this.first = args.src[6 .. 8].peek_u16le() as base.u32
+    if this.first < 32 {
+        return "#invalid IVF header size"
+    }
+    // Normalize ASCII letters only. Preserve padding, punctuation and digits.
+    this.tag = 0
+    while i < 4,
+            inv args.src.length() >= 32,
+    {
+        c = args.src[8 + i] as base.u32
+        if (c >= 'a') and (c <= 'z') {
+            c &= 0xDF
+        }
+        this.tag = (this.tag ~mod<< 8) | c
+        i += 1
+    }
+    if (this.tag == 'VP08'be) or (this.tag == 'VP8 'be) or (this.tag == 0x5650_3800) {
+        this.tag = 'VP80'be
+    }
+    this.width = args.src[12 .. 14].peek_u16le() as base.u32
+    this.height = args.src[14 .. 16].peek_u16le() as base.u32
+    this.rate = args.src[16 .. 20].peek_u32le()
+    this.scale = args.src[20 .. 24].peek_u32le()
+    this.count = args.src[24 .. 28].peek_u32le()
+    if (this.scale == 0) or (this.rate == 0) {
+        return "#invalid IVF time base"
+    }
+    return ok
+}
+
+// Only the 12-byte prefix must be resident. Remaining includes the prefix.
+pub func reader.record!(src: roslice base.u8, remaining: base.u64) base.status {
+    if args.src.length() < 12 {
+        return "#short IVF record"
+    }
+    this.size = args.src.peek_u32le()
+    if this.size == 0 {
+        return "#empty IVF record"
+    }
+    if (12 + (this.size as base.u64)) > args.remaining {
+        return "#short IVF record"
+    }
+    this.timestamp = args.src[4 .. 12].peek_u64le()
+    return ok
+}
+
+pub const AV1 : base.u32 = 1
+pub const AV2 : base.u32 = 2
+pub const VP9 : base.u32 = 3
+pub const AVC : base.u32 = 4
+pub const HEVC : base.u32 = 5
+pub const VP6 : base.u32 = 6
+pub const VP6F : base.u32 = 7
+pub const RAW_420 : base.u32 = 8
+
+// Use the other video hosts' existing FourCC table for classic codecs.
+// Only recognize short tags with an explicit space or NUL suffix.
+pub func reader.codec() base.u32 {
+    var t : base.u32
+    t = this.tag
+    if (t == 'AV01'be) or (t == 'AV1 'be) or (t == 0x4156_3100) {
+        return AV1
+    }
+    if (t == 'AV02'be) or (t == 'AV2 'be) or (t == 0x4156_3200) {
+        return AV2
+    }
+    if (t == 'VP90'be) or (t == 'VP09'be) or (t == 'VP9 'be) or (t == 0x5650_3900) {
+        return VP9
+    }
+    if (t == 'H264'be) or (t == 'X264'be) or (t == 'AVC1'be) or (t == 'AVC3'be) {
+        return AVC
+    }
+    if (t == 'HEVC'be) or (t == 'H265'be) or (t == 'X265'be) or
+            (t == 'HVC1'be) or (t == 'HEV1'be) {
+        return HEVC
+    }
+    if (t == 'VP60'be) or (t == 'VP61'be) or (t == 'VP62'be) {
+        return VP6
+    }
+    if t == 'VP6F'be {
+        return VP6F
+    }
+    if (t == 'I420'be) or (t == 'YV12'be) {
+        return RAW_420
+    }
+    return 0
+}
+
+// Some older writers labeled a compressed VP8 frame with its input
+// pixel format. Never override an actual tightly packed raw record.
+// For a size mismatch require the complete RFC 6386 section 9.1 key
+// prefix, an in-bounds first partition and both dimensions. The VP8
+// decoder must still accept the bitstream.
+pub func mislabeled_vp8(src: roslice base.u8, tag: base.u32,
+        width: base.u32, height: base.u32) base.bool {
+    var raw : base.u64
+    var frame : base.u32
+    var first : base.u32
+    if (args.tag <> 'I420'be) or (args.width == 0) or (args.height == 0) or
+            (args.width > 0x3FFF) or (args.height > 0x3FFF) or (args.src.length() < 12) {
+        return false
+    }
+    raw = (args.width * args.height) as base.u64
+    raw += (2 * ((args.width + 1) / 2) * ((args.height + 1) / 2)) as base.u64
+    if args.src.length() == raw {
+        return false
+    }
+    frame = args.src.peek_u32le() & 0xFF_FFFF
+    first = frame >> 5
+    return ((frame & 0x19) == 0x10) and (first <> 0) and
+            ((10 + (first as base.u64)) < args.src.length()) and
+            (args.src[3 .. 6].peek_u24be_as_u32() == 0x9D_012A) and
+            ((args.src[6 .. 8].peek_u16le() as base.u32) == args.width) and
+            ((args.src[8 .. 10].peek_u16le() as base.u32) == args.height)
+}
+
+// Accept precisely the zeros required to align a completed file to a
+// word boundary. Require independent confirmation from the count. Never
+// use it to bypass a complete record prefix, even an empty one.
+pub func padding(src: roslice base.u8, length: base.u64, records: base.u64, declared: base.u32) base.bool {
+    var i : base.u64
+    if (args.records == 0) or (args.records <> (args.declared as base.u64)) or
+            (args.src.length() == 0) or (args.src.length() >= 8) or
+            ((args.length & 3) <> 0) or (((args.length & 7) <> 0) and (args.src.length() >= 4)) {
+        return false
+    }
+    while i < args.src.length() {
+        if args.src[i] <> 0 {
+            return false
+        }
+        i ~sat+= 1
+    }
+    return true
+}

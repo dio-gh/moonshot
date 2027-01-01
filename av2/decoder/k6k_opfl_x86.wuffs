@@ -1,0 +1,236 @@
+// §7.13.3.10–12. For 8×8 optical flow blocks, compute the five sums
+// directly. One call covers the complete gradient unit (up to 16×16).
+// This path has its own scratch and never writes a motion vector. If
+// unavailable the caller recomputes the whole unit using scalar scratch.
+pri func refine_ctx.opfl_sums!(p0: roslice base.u8, p1: roslice base.u8,
+        base: base.u64[..= 0x1_0000_0000], stride: base.u64[..= 0x100_0000],
+        th: base.u32[..= 16], tw: base.u32[..= 16],
+        d0m: base.u32[..= 2], d0n: base.bool, d1m: base.u32[..= 2], d1n: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func refine_ctx.opfl_sums_sse42!(p0: roslice base.u8, p1: roslice base.u8,
+        base: base.u64[..= 0x1_0000_0000], stride: base.u64[..= 0x100_0000],
+        th: base.u32[..= 16], tw: base.u32[..= 16],
+        d0m: base.u32[..= 2], d0n: base.bool, d1m: base.u32[..= 2], d1n: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var u : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var limit : base.x86_m128i
+    var pack : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var pd : base.x86_m128i
+    var tmp : base.x86_m128i
+    var bias : base.x86_m128i
+    var taps : base.x86_m128i
+    var doubled : base.x86_m128i
+    var left : base.x86_m128i
+    var right : base.x86_m128i
+    var vertical : base.x86_m128i
+    var gx : base.x86_m128i
+    var gy : base.x86_m128i
+    var xx : base.x86_m128i
+    var yy : base.x86_m128i
+    var xy : base.x86_m128i
+    var xp : base.x86_m128i
+    var yp : base.x86_m128i
+    var row : slice base.u8
+    var diff : slice base.u8
+    var near : roslice base.u8
+    var far : roslice base.u8
+    var i : base.u32[..= 16]
+    var j : base.u32[..= 16]
+    var r : base.u32[..= 16]
+    var k : base.u32[..= 15]
+    var pos : base.u64
+    var src0 : roslice base.u8
+    var src1 : roslice base.u8
+    var x : base.u32[..= 616]
+    var y : base.u32[..= 496]
+    var p1 : base.u32[..= 620]
+    var p2 : base.u32[..= 620]
+    var n1 : base.u32[..= 620]
+    var n2 : base.u32[..= 620]
+    var last : base.u32[..= 15]
+    var group : base.u32[..= 3]
+
+    if ((args.tw <> 8) and (args.tw <> 16)) or ((args.th <> 8) and (args.th <> 16)) or
+            (args.d0m == 0) or (args.d1m == 0) or ((args.d0m + args.d1m) > 3) or ((this.bd8 & 1) <> 0) {
+        return false
+    }
+    zero = u.make_m128i_zeroes()
+    limit = u.make_m128i_repeat_u32(a: this.max_sample)
+    pack = u.make_m128i_multiple_u64(a00: 0x0D0C_0908_0504_0100, a01: 0xFFFF_FFFF_FFFF_FFFF)
+    // Signed clipping precedes narrowing. Both differences fit in
+    // 16 bits even before scaling (3 × 4095 at most). For 10/12 bits,
+    // add half minus the sign bit and use an exactly divisible bias.
+    while (i < args.th) and (i < 16) {
+        pos = (args.base + ((i as base.u64) * args.stride)) * 4
+        if (pos > args.p0.length()) or (pos > args.p1.length()) {
+            return false
+        }
+        src0 = args.p0[pos ..]
+        src1 = args.p1[pos ..]
+        j = 0
+        while (j < args.tw) and (j <= 8), inv i < 16, {
+            if (src0.length() < 32) or (src1.length() < 32) {
+                return false
+            }
+            a = u.make_m128i_slice128(a: src0)._mm_max_epi32(b: zero)._mm_min_epi32(b: limit)
+            b = u.make_m128i_slice128(a: src0[16 .. 32])._mm_max_epi32(b: zero)._mm_min_epi32(b: limit)
+            c = u.make_m128i_slice128(a: src1)._mm_max_epi32(b: zero)._mm_min_epi32(b: limit)
+            d = u.make_m128i_slice128(a: src1[16 .. 32])._mm_max_epi32(b: zero)._mm_min_epi32(b: limit)
+            a = a._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: b._mm_shuffle_epi8(b: pack))
+            b = c._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: d._mm_shuffle_epi8(b: pack))
+            pd = a._mm_sub_epi16(b: b)
+            if args.d0m == 2 {
+                a = a._mm_add_epi16(b: a)
+            }
+            if args.d1m == 2 {
+                b = b._mm_add_epi16(b: b)
+            }
+            if args.d0n {
+                a = zero._mm_sub_epi16(b: a)
+            }
+            if args.d1n {
+                b = zero._mm_sub_epi16(b: b)
+            }
+            tmp = a._mm_sub_epi16(b: b)
+            if this.bd8 == 2 {
+                bias = u.make_m128i_repeat_u16(a: 0x8002)
+                a = u.make_m128i_repeat_u16(a: 8192)
+                tmp = tmp._mm_add_epi16(b: bias)._mm_sub_epi16(b: tmp._mm_srli_epi16(imm8: 15))._mm_srli_epi16(imm8: 2)._mm_sub_epi16(b: a)
+                pd = pd._mm_add_epi16(b: bias)._mm_sub_epi16(b: pd._mm_srli_epi16(imm8: 15))._mm_srli_epi16(imm8: 2)._mm_sub_epi16(b: a)
+            } else if this.bd8 == 4 {
+                bias = u.make_m128i_repeat_u16(a: 0x8008)
+                a = u.make_m128i_repeat_u16(a: 2048)
+                tmp = tmp._mm_add_epi16(b: bias)._mm_sub_epi16(b: tmp._mm_srli_epi16(imm8: 15))._mm_srli_epi16(imm8: 4)._mm_sub_epi16(b: a)
+                pd = pd._mm_add_epi16(b: bias)._mm_sub_epi16(b: pd._mm_srli_epi16(imm8: 15))._mm_srli_epi16(imm8: 4)._mm_sub_epi16(b: a)
+            }
+            // Store exactly the current row and repeat its two edge
+            // values twice, the horizontal clamp in §7.13.3.11.
+            x = (i * 40) + (j * 2)
+            y = (i * 32) + (j * 2)
+            row = this.o_vtmp[x ..]
+            diff = this.o_vpd[y ..]
+            if (row.length() < 24) or (diff.length() < 16) {
+                return false
+            }
+            tmp.store_slice128!(a: row[4 .. 20])
+            pd.store_slice128!(a: diff)
+            if j == 0 {
+                row.poke_u32le!(a: (tmp._mm_extract_epi16(imm8: 0) as base.u32) * 65537)
+            }
+            if (j + 8) == args.tw {
+                if row.length() < 24 {
+                    return false
+                }
+                row[20 .. 24].poke_u32le!(a: (tmp._mm_extract_epi16(imm8: 7) as base.u32) * 65537)
+            }
+            j += 8
+            src0 = src0[32 ..]
+            src1 = src1[32 ..]
+        }
+        i += 1
+    }
+    // Differences fit in signed 16 bits. Form the signed dot product
+    // 42*d1 - 5*d2 in 32 bits, doubling the weights at either edge.
+    // The bias (2^23) vanishes after shifting by seven and extracting
+    // the low word. Subtract the sign for ties away from zero.
+    taps = u.make_m128i_repeat_u32(a: 0xFFFB_002A)
+    doubled = taps._mm_add_epi16(b: taps)
+    bias = u.make_m128i_repeat_u32(a: 0x0080_0040)
+    last = args.th.max(no_less_than: 1) - 1
+    i = 0
+    while (i < args.th) and (i <= 8) {
+        j = 0
+        while (j < args.tw) and (j <= 8), inv i <= 8, {
+            xx = zero
+            yy = zero
+            xy = zero
+            xp = zero
+            yp = zero
+            left = taps
+            right = taps
+            if j == 0 {
+                left = taps._mm_blend_epi16(b: doubled, imm8: 3)
+            }
+            if (j + 8) == args.tw {
+                right = taps._mm_blend_epi16(b: doubled, imm8: 192)
+            }
+            r = 0
+            while r < 8, inv i <= 8, inv j <= 8, {
+                k = i + r
+                x = (k * 40) + (j * 2)
+                y = (k * 32) + (j * 2)
+                row = this.o_vtmp[x ..]
+                diff = this.o_vpd[y ..]
+                if (row.length() < 24) or (diff.length() < 16) {
+                    return false
+                }
+                a = u.make_m128i_slice128(a: row[6 .. 22])._mm_sub_epi16(b: u.make_m128i_slice128(a: row[2 .. 18]))
+                b = u.make_m128i_slice128(a: row[8 .. 24])._mm_sub_epi16(b: u.make_m128i_slice128(a: row))
+                c = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: left)
+                d = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: right)
+                c = c._mm_add_epi32(b: bias)._mm_sub_epi32(b: c._mm_srli_epi32(imm8: 31))._mm_srli_epi32(imm8: 7)
+                d = d._mm_add_epi32(b: bias)._mm_sub_epi32(b: d._mm_srli_epi32(imm8: 31))._mm_srli_epi32(imm8: 7)
+                gx = c._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: d._mm_shuffle_epi8(b: pack))
+                p1 = (((k ~sat- 1) * 40) + (j * 2)) + 4
+                p2 = (((k ~sat- 2) * 40) + (j * 2)) + 4
+                n1 = k + 1
+                n2 = k + 2
+                n1 = ((n1.min(no_more_than: last) * 40) + (j * 2)) + 4
+                n2 = ((n2.min(no_more_than: last) * 40) + (j * 2)) + 4
+                vertical = taps
+                if (k == 0) or (k == last) {
+                    vertical = doubled
+                }
+                near = this.o_vtmp[n1 ..]
+                far = this.o_vtmp[p1 ..]
+                if (near.length() < 16) or (far.length() < 16) {
+                    return false
+                }
+                a = u.make_m128i_slice128(a: near)._mm_sub_epi16(b: u.make_m128i_slice128(a: far))
+                near = this.o_vtmp[n2 ..]
+                far = this.o_vtmp[p2 ..]
+                if (near.length() < 16) or (far.length() < 16) {
+                    return false
+                }
+                b = u.make_m128i_slice128(a: near)._mm_sub_epi16(b: u.make_m128i_slice128(a: far))
+                c = a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: vertical)
+                d = a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: vertical)
+                c = c._mm_add_epi32(b: bias)._mm_sub_epi32(b: c._mm_srli_epi32(imm8: 31))._mm_srli_epi32(imm8: 7)
+                d = d._mm_add_epi32(b: bias)._mm_sub_epi32(b: d._mm_srli_epi32(imm8: 31))._mm_srli_epi32(imm8: 7)
+                gy = c._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: d._mm_shuffle_epi8(b: pack))
+                pd = u.make_m128i_slice128(a: diff)
+                xx = xx._mm_add_epi32(b: gx._mm_madd_epi16(b: gx))
+                yy = yy._mm_add_epi32(b: gy._mm_madd_epi16(b: gy))
+                xy = xy._mm_add_epi32(b: gx._mm_madd_epi16(b: gy))
+                xp = xp._mm_add_epi32(b: gx._mm_madd_epi16(b: pd))
+                yp = yp._mm_add_epi32(b: gy._mm_madd_epi16(b: pd))
+                r += 1
+            }
+            // Every partial sum is bounded by 64 × 1128² < 2^27.
+            group = (i >> 2) + (j >> 3)
+            xx = xx._mm_add_epi32(b: xx._mm_srli_si128(imm8: 8))
+            yy = yy._mm_add_epi32(b: yy._mm_srli_si128(imm8: 8))
+            xy = xy._mm_add_epi32(b: xy._mm_srli_si128(imm8: 8))
+            xp = xp._mm_add_epi32(b: xp._mm_srli_si128(imm8: 8))
+            yp = yp._mm_add_epi32(b: yp._mm_srli_si128(imm8: 8))
+            this.o_sums[group][0] = xx._mm_add_epi32(b: xx._mm_srli_si128(imm8: 4)).truncate_u32()
+            this.o_sums[group][1] = yy._mm_add_epi32(b: yy._mm_srli_si128(imm8: 4)).truncate_u32()
+            this.o_sums[group][2] = xy._mm_add_epi32(b: xy._mm_srli_si128(imm8: 4)).truncate_u32()
+            this.o_sums[group][3] = xp._mm_add_epi32(b: xp._mm_srli_si128(imm8: 4)).truncate_u32()
+            this.o_sums[group][4] = yp._mm_add_epi32(b: yp._mm_srli_si128(imm8: 4)).truncate_u32()
+            j += 8
+        }
+        i += 8
+    }
+    return true
+}

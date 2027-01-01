@@ -211,15 +211,49 @@ static int64_t pts_ns(int64_t ticks) {
   return (ticks / 90000) * 1000000000 + (ticks % 90000) * 1000000000 / 90000;
 }
 
+// A program stream need not have a map. Offer only streams with a
+// sequence header in the bounded probe, including a split header.
+static void program_videos(FILE* file, struct video_choices* tracks,
+                           audio_continue live, void* context) {
+  struct packets* r = start(file);
+  if (!r) return;
+  uint8_t prefix[16][4], used[16] = {0};
+  unsigned first = 0;
+  while (r->base + r->pos < PROBE_BYTES && (!live || live(context))) {
+    struct span s = {0};
+    const uint8_t* data;
+    int id = next(r, &s, &data);
+    if (id <= 0) break;
+    if ((id & 0xF0) != 0xE0) continue;
+    if (!first) first = (unsigned)id;
+    unsigned n = (unsigned)id & 15;
+    if (used[n] == sizeof prefix[n]) continue;
+    size_t take = sizeof prefix[n] - used[n];
+    if (take > s.length) take = s.length;
+    memcpy(prefix[n] + used[n], data, take);
+    used[n] += (uint8_t)take;
+    if (used[n] == sizeof prefix[n] && wuffs_mp4__program_packet__mpeg_video(
+            r->parser, wuffs_base__make_slice_u8(prefix[n], sizeof prefix[n]))) {
+      if (first == (unsigned)id) tracks->selected = tracks->count;
+      video_choice_add(tracks, (unsigned)id, NULL);
+    }
+  }
+  finish(r);
+}
+
 // A program stream carries the elementary audio continuously. The initial
 // PTS is the origin. Subsequent frame times follow from the sample count.
 // Choose the first MPEG audio stream unless a specific PES ID was requested.
 enum audio_decode_result classic_program_audio(FILE* file, uint64_t id,
     struct sound_stream* stream, struct audio_choices* choices, audio_continue live,
     void* context, const char** detail) {
-  struct packets* r = start(file);
   *detail = NULL;
-  if (choices) *choices = (struct audio_choices){0};
+  if (choices) {
+    *choices = (struct audio_choices){0};
+    program_videos(file, &choices->video, live, context);
+    choices->video_present = choices->video.count > 0;
+  }
+  struct packets* r = start(file);
   if (stream) *stream = (struct sound_stream){0};
   enum audio_decode_result result = AUDIO_DECODE_NO_TRACK;
   wuffs_mp3__decoder* d = wuffs_mp3__decoder__alloc();
@@ -369,6 +403,11 @@ enum vp9_video_result classic_program_extract(FILE* file, struct classic_track* 
       }
       if (id) {
         if ((id & 0xF0) != 0xE0) continue;
+#ifdef WUFFS_VIEWER_TS
+        if (!ts && !viewer_video_accept((unsigned)id)) continue;
+#else
+        if (!viewer_video_accept((unsigned)id)) continue;
+#endif
         if (!video) video = id;
         if (id != video) continue;
         s.stream = offset + len;

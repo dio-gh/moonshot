@@ -26,6 +26,9 @@
 #include "../../ebml/viewer_select.h"
 #include "hdr-video.h"
 #include "player-stage.h"
+#ifdef WUFFS_VIEWER_IVF
+#include "../../ivf/ivf.h"
+#endif
 #ifdef WUFFS_VIEWER_SUBTITLES
 // Keep the demuxer usable without a renderer or a subtitle index.
 static __declspec(thread) avc_text_source text_source;
@@ -40,6 +43,7 @@ void avc_bind_text_source(avc_text_source source) {
 enum {
   SAMPLE_LIMIT = 16 * 1024 * 1024,
   MAX_THREADS = 12,
+  B_TRIAL_SAMPLES = 288,  // 256 display pictures plus reorder and worker lead.
   WINDOW_BYTES = 192 * 1024 * 1024,
   WINDOW_PICTURES = 120,
   OPENING_PACKETS = 256,
@@ -63,7 +67,7 @@ struct avc_description {
   unsigned length_width;
 };
 
-enum avc_container { AVC_MP4, AVC_MATROSKA, AVC_PROGRAM, AVC_FLV };
+enum avc_container { AVC_MP4, AVC_MATROSKA, AVC_PROGRAM, AVC_FLV, AVC_IVF };
 
 // Restart check verdicts for a file session (checked_restart and the Cue
 // path), keyed by restart sample (indexed) or block offset (Cues). A
@@ -146,6 +150,7 @@ struct avc_play_index {
   // earlier, so that the leading pictures of an open GOP, which the
   // container's order cannot place, have their references.
   volatile LONG by_output;
+  volatile LONG keep_reference_b;  // A previous walk needed a reference B picture.
   // A Matroska track's ContentEncoding, which each reader undoes with its
   // own matroska_content.h decoder. Zero (no encoding) for MP4.
   struct matroska_codec_track content;
@@ -317,6 +322,7 @@ struct sps_probe {
   bool found;
   bool inband;
   unsigned phase;
+  bool allow_aud;
 };
 
 static const char* probe_nal(void* context, uint8_t* nal, size_t size) {
@@ -328,8 +334,9 @@ static const char* probe_nal(void* context, uint8_t* nal, size_t size) {
     const char* error = hevc_probe_nal(nal, size, &type, &first);
     if (error) return error;
     if (p->inband) {
-      // Empty hvcC bypasses the normal framing declaration only for
-      // an Annex B VPS, SPS, PPS and IRAP in the very first sample.
+      // Require in-band VPS, SPS, PPS and IRAP at a fresh start. An
+      // Annex B record in IVF can begin with an access unit delimiter.
+      if (p->allow_aud && !p->phase && type == 35) return NULL;
       if (p->phase == 0 && type != 32) return "Missing in-band HEVC VPS.";
       if (p->phase < 3 && type == 32 + p->phase) ++p->phase;
       if (type <= 31 && p->phase < 4) {
@@ -377,7 +384,7 @@ static int64_t ticks_ns(uint64_t ticks, uint32_t scale) {
 static size_t find_track(const mp4_index* mp4) {
   for (size_t i = 0; i < mp4_index_track_count(mp4); ++i) {
     mp4_track_info t;
-    if (mp4_index_track(mp4, i, &t) &&
+    if (mp4_index_track(mp4, i, &t) && viewer_video_accept(t.id) &&
         t.handler == MP4_TAG('v','i','d','e') && avc_play_supported_mp4(t.codec)) return i;
   }
   return SIZE_MAX;
@@ -605,14 +612,20 @@ static const char* sample_payload(const struct avc_play_index* idx,
     struct matroska_frame_decoder* content, uint8_t* sample, size_t span,
     const uint8_t** frame, size_t* total);
 
+// For in-band configuration the AVC path accepts empty Matroska
+// CodecPrivate, while HEVC uses the empty hev1 configuration rules.
+static bool matroska_config(const struct avc_play_index* idx) {
+  return idx->container == AVC_IVF ? !idx->hevc : idx->container != AVC_MP4;
+}
+
 // The SPS gives the picture size and the reverse window budget. An avc3/hev1 MP4
 // or a Matroska track may carry its parameter sets in the samples only.
 static const char* probe_picture(struct avc_play_index* idx, FILE* source) {
   struct sps_probe probe = {.info = &idx->sps, .hevc = idx->hevc,
-                            .inband = !idx->config_size};
+                            .inband = !idx->config_size, .allow_aud = idx->container == AVC_IVF};
   const struct avc_description* active =
       idx->sample_count ? sample_description(idx, idx->samples[0].description) : NULL;
-  visit_config(idx->hevc, idx->container != AVC_MP4,
+  visit_config(idx->hevc, matroska_config(idx),
                active ? active->config : idx->config, active ? active->config_size : idx->config_size,
                NULL, probe_nal, &probe);
   if (!probe.found && idx->sample_count) {
@@ -684,6 +697,7 @@ struct late_choice {
 
 static bool late_track(void* opaque, const struct matroska_codec_track* track) {
   struct late_choice* c = opaque;
+  if (!viewer_video_accept(track->number)) return true;
   unsigned rank = 2u * !track->enabled + !track->flag_default;
   if (!c->first[rank]) c->first[rank] = track->number;
   return true;
@@ -954,6 +968,59 @@ static const char* finish_packet_index(struct packet_build* b, FILE* source) {
 
 #include "avc-program.inc"
 
+#ifdef WUFFS_VIEWER_IVF
+static enum ivf_codec ivf_nal_codec(FILE* source) {
+  enum ivf_codec codec = ivf_probe(source, NULL);
+  return codec == IVF_HEVC || codec == IVF_H264 ? codec : IVF_NONE;
+}
+
+// One Annex B access unit per record. IVF has neither decoder
+// configuration nor sync flags. Only advertise random access at an
+// IDR/IRAP carrying its own parameter sets. Non-sync packets still go
+// through the ordinary sample and decoder checks during playback.
+static bool ivf_nal_sync(bool hevc, const struct ivf_packet* p) {
+  h264_sps_info info;
+  struct sps_probe probe = {.info = &info, .hevc = hevc, .inband = true, .allow_aud = true};
+  return !visit_sample(hevc, false, p->bytes, p->length, 0, probe_nal, &probe) &&
+         probe.found && probe.phase == 4;
+}
+
+static bool ivf_nal_index_packet(void* opaque, const struct ivf_packet* p) {
+  struct packet_build* b = opaque;
+  if (!p->length || p->length > SAMPLE_LIMIT) {
+    b->error = "Invalid or oversized IVF AVC/HEVC access unit.";
+    return false;
+  }
+  bool sync = ivf_nal_sync(b->idx->hevc, p);
+  if (!b->idx->sample_count && !sync) {
+    b->error = "IVF requires an initial Annex B AVC/HEVC access point with parameter sets.";
+    return false;
+  }
+  b->default_duration = b->idx->sample_count ? 0 : p->tick_ns;
+  return append_packet(b, p->position, p->pts_ns, (uint32_t)p->length, sync);
+}
+
+static enum vp9_video_result build_ivf_nal_index(FILE* source, enum ivf_codec codec,
+    struct avc_play_index* idx, uint32_t limit, vp9_play_continue live, void* context,
+    const char** detail) {
+  idx->container = AVC_IVF;
+  idx->track = 1;
+  idx->hevc = codec == IVF_HEVC;
+  struct packet_build b = {.idx = idx, .sample_limit = limit < (1u << 22) ? limit : (1u << 22),
+                           .keep_going = live, .context = context};
+  enum vp9_video_result result = ivf_read(source, codec, ivf_nal_index_packet, index_live, &b, detail);
+  if (result == VP9_VIDEO_COMPLETE) {
+    const char* error = b.error ? b.error : finish_packet_index(&b, source);
+    if (error) {
+      *detail = error;
+      result = VP9_VIDEO_ERROR;
+    }
+  }
+  free(b.syncs);
+  return result;
+}
+#endif
+
 #ifdef WUFFS_VIEWER_FLV
 #include "../../classic/flv.h"
 
@@ -1063,6 +1130,9 @@ enum vp9_video_result avc_play_build_bounded_index(FILE* source, struct avc_play
   idx->stamp = stamp;
   bool cancelled = false;
   const char* error = NULL;
+#ifdef WUFFS_VIEWER_IVF
+  enum ivf_codec ivf_nal = ivf_nal_codec(source);
+#endif
   enum vp9_video_result result = matroska_source(source)
       ? build_matroska_index(source, idx, matroska_limit, keep_going, context, &cancelled, &error,
                              progress, observer)
@@ -1071,6 +1141,10 @@ enum vp9_video_result avc_play_build_bounded_index(FILE* source, struct avc_play
 #ifdef WUFFS_VIEWER_FLV
       : classic_flv_source(source)
       ? build_flv_index(source, idx, matroska_limit, keep_going, context, &error)
+#endif
+#ifdef WUFFS_VIEWER_IVF
+      : ivf_nal != IVF_NONE
+      ? build_ivf_nal_index(source, ivf_nal, idx, matroska_limit, keep_going, context, &error)
 #endif
       : build_mp4_index(source, idx, keep_going, context, &cancelled, &error);
   if (result == VP9_VIDEO_COMPLETE && !cancelled && !same_file(source, &idx->stamp)) {
@@ -1127,6 +1201,7 @@ bool avc_play_index_describe(const struct avc_play_index* idx, char* text, size_
                    idx->sps.width, idx->sps.height,
                    idx->container == AVC_MATROSKA ? "Matroska" :
                    idx->container == AVC_FLV ? "FLV" :
+                   idx->container == AVC_IVF ? "IVF" :
                    idx->transport_stride ? "MPEG-TS" : idx->container == AVC_PROGRAM ? "MPEG-PS" : "MP4",
                    (unsigned long long)idx->track);
   return n > 0 && (size_t)n < capacity;
@@ -1294,6 +1369,7 @@ struct avc_run {
   hevc_host* hevc;
   bool is_hevc;  // Also true for HEVC restart checks, which need no decoder.
   bool inband_avc;
+  bool ivf_stream;
   // Out-of-band HEVC SEI applies at the start of each coded sequence.
   struct hdr_latch config_latch;
   bool configuring;
@@ -1312,6 +1388,7 @@ struct avc_run {
   bool by_output;
   bool shown;
   bool reordered_preroll, retry_preroll;
+  bool trial_b, retry_b;
   bool single_picture;
   uint32_t last_render_width, last_render_height;
   bool started;
@@ -1657,7 +1734,8 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
     // A run without an index numbers pictures as they leave the decoder. That
     // agrees with the index only in its order: by time, then decode order.
     if (r->started && (p->pts < r->last_pts || (p->pts == r->last_pts && p->tag < r->last_tag))) {
-      r->error = "AVC/HEVC output order disagrees with the Matroska timestamps.";
+      r->error = r->ivf_stream ? "AVC/HEVC output order disagrees with the IVF timestamps." :
+                                "AVC/HEVC output order disagrees with the Matroska timestamps.";
       return false;
     }
     r->last_pts = p->pts;
@@ -1678,6 +1756,8 @@ static bool emit(struct avc_run* r, const h264_picture* p, bool shared_storage) 
   if (d != r->expect) {
     r->error = idx && idx->container == AVC_MATROSKA
         ? "AVC/HEVC output order disagrees with the Matroska timestamps."
+        : idx && idx->container == AVC_IVF
+        ? "AVC/HEVC output order disagrees with the IVF timestamps."
         : "AVC/HEVC output order disagrees with the MP4 composition times.";
     return false;
   }
@@ -2081,7 +2161,7 @@ static const char* feed_sample(struct avc_run* r, int64_t pts, uint64_t tag,
     if (!r->checking) error = hevc_host_begin_unit(r->hevc, pts, tag);
     if (!error && r->single_picture) hevc_host_single_picture(r->hevc);
     if (!error && preroll) hevc_host_preroll(r->hevc, preroll);
-    if (!error) error = visit_sample(true, !r->idx || r->idx->container == AVC_MATROSKA,
+    if (!error) error = visit_sample(true, r->idx ? r->idx->container == AVC_MATROSKA : !r->ivf_stream,
                                      data, size, width, feed_nal, r);
     if (!error && !r->checking) {
       unit_end(r, tag);
@@ -2100,6 +2180,13 @@ static const char* feed_sample(struct avc_run* r, int64_t pts, uint64_t tag,
     }
     error = h264_host_begin_unit(r->host, pts, tag);
     if (!error && preroll) h264_host_preroll(r->host, preroll);
+    // On long indexed AVC walks, try omitting B pictures used only by
+    // discarded pictures. Keep a normal tail near the target. List checks
+    // before dispatch and the DPB gate before emit are the proof.
+    if (!error && preroll == UINT64_MAX && r->trial_b && !r->by_output &&
+        tag < r->idx->sample_count && r->idx->samples[tag].display < r->first &&
+        r->first - r->idx->samples[tag].display > 16)
+      h264_host_preroll_b(r->host);
     if (!error) error = visit_sample(false, false, data, size, width, feed_nal, r);
     if (!error) unit_end(r, tag);
     if (!error) error = h264_host_end_unit(r->host);
@@ -2452,14 +2539,27 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     r->expect = r->base;
   }
   if (recover) r->reordered_preroll = false;
+  // Bound the *whole* walk, not just its prefix. A reference marked
+  // early can stay live until the last picture and force a late retry.
+  r->trial_b = !idx->hevc && idx->container == AVC_MP4 && !avc_play_skip_nonref &&
+               idx->sample_count == idx->timing.count && r->reordered_preroll &&
+               r->first > r->base && r->first - r->base >= 64 && r->first - r->base <= 256 &&
+               !InterlockedCompareExchange((volatile LONG*)&idx->keep_reference_b, 0, 0);
   bool gap = false;
   // The configuration of the restart sample's description.
   const struct avc_description* active = sample_description(idx, idx->samples[restart].description);
   uint32_t description = idx->samples[restart].description;
   unsigned width = active ? active->length_width : idx->length_width;
   const char* error = active ? configure(r, false, active->config, active->config_size)
-                             : configure(r, idx->container != AVC_MP4, idx->config, idx->config_size);
+                             : configure(r, matroska_config(idx), idx->config, idx->config_size);
   for (uint32_t i = restart; !error && i < idx->sample_count && alive(r); ++i) {
+    // Bound actual input as well as display distance. No speculative
+    // packet or read-ahead beyond this window before the first output.
+    bool trial = r->trial_b && !r->shown;
+    if (trial && i - restart >= B_TRIAL_SAMPLES) {
+      r->retry_preroll = r->retry_b = r->stopped = true;
+      break;
+    }
     const sample_entry* s = &idx->samples[i];
     if (preview_tail && (i - restart > 16 || s->description != description)) {
       r->retry_preroll = r->stopped = true;
@@ -2476,6 +2576,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
     }
     uint8_t* sample;
     uint32_t end = r->checking || recover || i == restart ? i + 1 : idx->sample_count;
+    if (trial && end - restart > B_TRIAL_SAMPLES) end = restart + B_TRIAL_SAMPLES;
     // Let the first reference start immediately. Group only known
     // preroll on a direct, unedited timeline. A change of sample
     // description or a composition time at/after the target ends a run.
@@ -2641,6 +2742,14 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct avc_run*
   if (ended && !gap) {
     error = finish_decoder(r);
     if (!error && !r->error && !r->stopped && r->skipped_count) pass_skipped(r, UINT64_MAX);
+  }
+  if (r->trial_b && !r->shown) {
+    if (error && h264_host_preroll_conflict(r->host)) {
+      // If withdrawn before replay this is an ordinary stopped request.
+      error = NULL;
+      r->retry_preroll = r->retry_b = r->stopped = true;
+    }
+    if (r->retry_preroll) InterlockedExchange((volatile LONG*)&idx->keep_reference_b, 1);
   }
   close_decoder(r);
   free(own.data);
@@ -2808,6 +2917,48 @@ static enum vp9_video_result run_flv(FILE* source, unsigned threads, struct avc_
   if (!error && (r->stopped || !r->started || r->expect != s.blocks)) {
     error = "FLV stream ended before all pictures were presented.";
   }
+  if (error) *detail = error;
+  return error ? VP9_VIDEO_ERROR : VP9_VIDEO_COMPLETE;
+}
+#endif
+
+#ifdef WUFFS_VIEWER_IVF
+static bool ivf_nal_live(void* opaque) {
+  return alive(((struct stream_state*)opaque)->run);
+}
+
+static bool ivf_nal_stream_packet(void* opaque, const struct ivf_packet* p) {
+  struct stream_state* s = opaque;
+  struct avc_run* r = s->run;
+  if (!p->length || p->length > SAMPLE_LIMIT || s->blocks >= (1u << 22)) {
+    s->error = "IVF AVC/HEVC access unit or count exceeds the packet budget.";
+    return false;
+  }
+  if (!s->blocks && !ivf_nal_sync(r->is_hevc, p)) {
+    s->error = "IVF requires an initial Annex B AVC/HEVC access point with parameter sets.";
+    return false;
+  }
+  s->error = feed_sample(r, p->pts_ns, s->blocks++, p->bytes, p->length, 0);
+  return !s->error && take_outputs(r);
+}
+
+static enum vp9_video_result run_ivf_nal(FILE* source, enum ivf_codec codec, unsigned threads,
+                                        struct avc_run* r, const char** detail) {
+  struct stream_state s = {.run = r};
+  if (!r->display || !open_decoder(r, threads, codec == IVF_HEVC)) {
+    *detail = "Cannot start IVF AVC/HEVC playback.";
+    return VP9_VIDEO_ERROR;
+  }
+  r->ivf_stream = true;
+  const char* error = NULL;
+  enum vp9_video_result result = ivf_read(source, codec, ivf_nal_stream_packet, ivf_nal_live, &s, &error);
+  if (s.error) error = s.error;
+  if (result == VP9_VIDEO_COMPLETE && !error && !r->error && !r->stopped) error = finish_decoder(r);
+  close_decoder(r);
+  free(r->packed);
+  if (r->error) error = r->error;
+  if (!error && (result != VP9_VIDEO_COMPLETE || r->stopped || !r->started || r->expect != s.blocks))
+    error = "IVF stream ended before all AVC/HEVC pictures were presented.";
   if (error) *detail = error;
   return error ? VP9_VIDEO_ERROR : VP9_VIDEO_COMPLETE;
 }
@@ -3047,6 +3198,13 @@ static enum vp9_video_result play_from(FILE* source, unsigned threads, bool sing
       struct avc_run r = {.display = display, .keep_going = keep_going, .context = context};
       return run_stream(source, threads, &r, detail);
     }
+#ifdef WUFFS_VIEWER_IVF
+    enum ivf_codec codec = ivf_nal_codec(source);
+    if (codec != IVF_NONE) {
+      struct avc_run r = {.display = display, .keep_going = keep_going, .context = context};
+      return run_ivf_nal(source, codec, threads, &r, detail);
+    }
+#endif
     enum vp9_video_result result = avc_play_build_index(source, &own, keep_going, context, detail);
     if (result != VP9_VIDEO_COMPLETE) return result;
     idx = own;
@@ -3055,10 +3213,14 @@ static enum vp9_video_result play_from(FILE* source, unsigned threads, bool sing
                       .context = context, .first = first, .reordered_preroll = first != 0,
                       .single_picture = single_picture};
   enum vp9_video_result result = run(source, threads, &r, detail);
-  if (r.retry_preroll && (!keep_going || keep_going(context))) {
+  // A dependency conflict disables the B trial for the index. Keep the
+  // ordinary disposable-picture optimization on that retry. An output
+  // order disagreement can still request the final conservative pass.
+  for (unsigned pass = 0; pass < 2 && r.retry_preroll && (!keep_going || keep_going(context)); ++pass) {
     MS_TRACE(NAL_REPLAY, first, threads, r.outputs, result);
+    bool retry_b = r.retry_b;
     r = (struct avc_run){.idx = idx, .display = display, .keep_going = keep_going,
-                         .context = context, .first = first};
+                         .context = context, .first = first, .reordered_preroll = retry_b};
     *detail = NULL;
     result = run(source, threads, &r, detail);
   }

@@ -5,6 +5,8 @@
 #include "wave-feed.h"
 
 #ifdef WUFFS_VIEWER_MP4_AUDIO
+#include "aac-history.h"
+#include "mp4-audio.h"
 void aac_pcm_pin_analysis_speakers(void);
 #endif
 
@@ -19,6 +21,10 @@ struct wave_scan {
   struct wave_feed* feed;
   uint64_t frames;
   unsigned hints;
+  unsigned preview_layout;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  struct audio_history* history;
+#endif
 };
 
 static SRWLOCK wave_scan_lock = SRWLOCK_INIT;
@@ -27,6 +33,9 @@ static bool wave_scan_working;
 
 static void wave_scan_drop(struct wave_scan* scan) {
   if (!InterlockedDecrement(&scan->references)) {
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    audio_output_wave_release(scan->history);
+#endif
     wave_feed_drop(scan->feed);
     wave_release(scan->owner);
     CloseHandle(scan->changed);
@@ -60,6 +69,8 @@ static bool wave_scan_pcm(void* token, const int16_t* pcm, size_t frames, unsign
   if (!pcm || !channels || channels > 8 || pts == INT64_MIN ||
       (scan->expected > 2 && channels != scan->expected) ||
       (scan->layout && scan->layout != layout)) return false;
+  if (!scan->layout && scan->preview_layout && scan->preview_layout != layout)
+    wave_overview_clear(scan->owner);
   if (!wave_append_s16(scan->owner, pts, 48000, channels, pcm, frames)) return false;
   if (!scan->layout) {
     scan->layout = layout;
@@ -78,10 +89,111 @@ static bool wave_scan_pcm(void* token, const int16_t* pcm, size_t frames, unsign
   return true;
 }
 
+struct wave_probe {
+  struct wave_scan* scan;
+  uint64_t until;
+  unsigned slot, calls, frames;
+  int64_t target;
+  bool found, exhausted, paused;
+};
+
+// Opus checkpoints can be a second apart. Allow a block either side of
+// that boundary, but never decode an arbitrary prefix for an overview.
+enum { WAVE_PROBE_LIMIT = 60000 };
+
+// Check for pressure without parking inside a speculative seek. The outer
+// loop can resume a paused probe only after the decoder has unwound.
+static bool wave_probe_live(void* token) {
+  struct wave_probe* p = token;
+  if (p->found || p->exhausted) return false;
+  struct wave_scan* s = p->scan;
+  if (InterlockedCompareExchange(&s->stopped, 0, 0) || wave_cancelled(s->owner)) p->exhausted = true;
+  else if (!InterlockedCompareExchange(&s->allowed, 0, 0)) p->exhausted = p->paused = true;
+  else if (++p->calls > 16384 || GetTickCount64() >= p->until) p->exhausted = true;
+  return !p->exhausted;
+}
+
+static bool wave_probe_pcm(void* token, const int16_t* pcm, size_t frames, unsigned layout,
+                           int64_t pts) {
+  struct wave_probe* p = token;
+  struct wave_scan* s = p->scan;
+  if (!wave_probe_live(p)) return false;
+  if (!frames) return true;
+  unsigned channels = audio_pcm_channels(layout);
+  if (!pcm || !channels || channels > 8 || pts == INT64_MIN || frames > WAVE_PROBE_LIMIT - p->frames ||
+      (s->expected > 2 && channels != s->expected) ||
+      (s->preview_layout && layout != s->preview_layout)) {
+    p->exhausted = true;
+    return false;
+  }
+  p->frames += (unsigned)frames;
+  s->preview_layout = layout;
+  p->found = wave_overview_sample(s->owner, p->slot, pts, channels, pcm, frames);
+  return !p->found && pts < p->target;
+}
+
+static void wave_scan_overview(struct wave_scan* scan, FILE* file, unsigned intervals) {
+  // Finish each bisection level before halving the spacing. The number of
+  // seeks, the amount of emitted preroll and the elapsed budget are bounded.
+  uint64_t left = 16 + intervals / 2;
+  unsigned tries = 0, hits = 0, misses = 0, pauses = 0;
+  enum audio_decode_result (*decode)(FILE*, uint64_t, int64_t, audio_emit_pcm,
+                                      audio_continue, void*, const char**) = vp9_play_native_track_from;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (mp4_audio_detect(file)) decode = mp4_wave_probe;
+#endif
+  for (unsigned step = intervals / 2; step; step /= 2) {
+    for (unsigned slot = step; slot < intervals; slot += 2 * step) {
+    retry:
+      if (!left || !wave_scan_live(scan)) goto done;
+      uint64_t now = GetTickCount64();
+      struct wave_probe p = {.scan = scan, .slot = slot, .until = now + (left < 47 ? left : 47)};
+      if (!wave_overview_target(scan->owner, slot, &p.target) || _fseeki64(file, 0, SEEK_SET))
+        goto done;
+      const char* detail = NULL;
+      ++tries;
+      enum audio_decode_result status = decode(
+          file, scan->track, p.target, wave_probe_pcm, wave_probe_live, &p, &detail);
+      uint64_t took = GetTickCount64() - now;
+      left = took < left ? left - took : 0;
+      if (p.found) {
+        ++hits;
+      } else if (p.paused) {
+        // Waiting for queue headroom is free. Repeated decoder restarts
+        // are not. Retain the completed levels even under sustained seeking.
+        if (++pauses > 8) goto done;
+        goto retry;
+      } else if (p.exhausted || status == AUDIO_DECODE_ERROR || status == AUDIO_DECODE_NO_TRACK ||
+                 ++misses >= 8) {
+        goto done;
+      }
+    }
+  }
+done:
+  MOONSHOT_STAGE(169, scan->track, intervals, tries, hits, wave_epoch(scan->owner));
+}
+
 static void wave_scan_file(struct wave_scan* scan) {
   if (!wave_scan_live(scan)) return;
-  FILE* file = vp9_open_source(scan->path);
+  unsigned intervals = wave_overview_intervals(scan->owner);
+  FILE* file = NULL;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (intervals) file = audio_output_wave_open(scan->history);
+#endif
+  if (!file) file = vp9_open_source(scan->path);
   if (!file) return;
+  if (intervals) {
+    wave_scan_overview(scan, file, intervals);
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+    aac_history_unbind();
+#endif
+    clearerr(file);
+    if (_fseeki64(file, 0, SEEK_SET)) {
+      fclose(file);
+      wave_overview_clear(scan->owner);
+      return;
+    }
+  }
   const char* detail = NULL;
   // This handle has no playback history or provisional seek binding.
   // Decode from the origin to preserve overlap, trim and noise state.
@@ -93,6 +205,8 @@ static void wave_scan_file(struct wave_scan* scan) {
   fclose(file);
   if (status == AUDIO_DECODE_COMPLETE && scan->layout && wave_scan_live(scan))
     wave_seal(scan->owner);
+  else
+    wave_overview_clear(scan->owner);
   MOONSHOT_STAGE(167, scan->track, status, scan->frames, scan->hints, wave_epoch(scan->owner));
 }
 
@@ -138,6 +252,9 @@ static struct wave_scan* wave_scan_start(struct wave* owner, const wchar_t* path
   }
   scan->track = track;
   scan->expected = expected_source_channels;
+#ifdef WUFFS_VIEWER_MP4_AUDIO
+  if (wave_overview_intervals(owner)) scan->history = audio_output_wave_session(path, track);
+#endif
   scan->feed = calloc(1, sizeof *scan->feed);
   if (scan->feed) scan->feed->references = 1;
   scan->allowed = 1;

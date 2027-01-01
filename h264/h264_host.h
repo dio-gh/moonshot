@@ -143,7 +143,13 @@ const char* h264_host_begin_unit(h264_host* host, int64_t pts, uint64_t tag);
 // this unit if among the next n outputs. Eligible non-reference frames can
 // then return order and timing only (all plane pointers NULL).
 void h264_host_preroll(h264_host* host, uint64_t n);
-// True if a picture still waiting for output has no reconstructed pixels.
+// Optional after preroll(UINT64_MAX) on an indexed, replayable walk.
+// Defer proof of unused reference B pictures to subsequent list construction
+// and marking. On a conflict, discard the host and retry without this call.
+// Require !preroll_pending before accepting the first visible output.
+void h264_host_preroll_b(h264_host* host);
+bool h264_host_preroll_conflict(const h264_host* host);
+// True if any picture awaiting output or marked for reference lacks pixels.
 bool h264_host_preroll_pending(const h264_host* host);
 const char* h264_host_nal(h264_host* host, const uint8_t* nal, size_t size);
 const char* h264_host_end_unit(h264_host* host);

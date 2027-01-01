@@ -37,6 +37,14 @@ static void control_wave_close(struct control_wave* w) {
   memset(w, 0, sizeof *w);
 }
 
+// Capture keeps a scrub alive even when the pointer leaves the client.
+// Moving over a transport button or dragging volume doesn't scrub.
+static bool control_wave_active(const struct playback* play, RECT seek) {
+  POINT pointer = {play->controls_x, play->controls_y};
+  return play->controls_seek ||
+         (play->controls_hover && !play->controls_volume && PtInRect(&seek, pointer));
+}
+
 // The graph belongs to the panel, but uses its own transparent layer.
 // Reserve its height even while the worker is preparing the first bins,
 // so the preview card doesn't jump when data arrives. The seek hit area
@@ -54,6 +62,7 @@ static int control_wave_extent(const struct playback* play, int top, int dpi) {
 }
 
 static RECT control_wave_box(struct playback* play, const struct control_layout* l, int dpi) {
+  if (!control_wave_active(play, l->seek)) return (RECT){0};
   int height = control_wave_extent(play, l->seek.top, dpi);
   if (!height || !play->wave || l->seek.right - l->seek.left <= 2) return (RECT){0};
   return (RECT){l->seek.left + 1, l->seek.top - height, l->seek.right - 1, l->seek.top};

@@ -24,6 +24,7 @@ struct vp9_present_statistics {
   uint32_t sync_refresh;
   int64_t sync_qpc;
   uint32_t swap_chain_generation;
+  bool disjoint;  // A failed statistics call breaks delivery comparisons.
 };
 
 // A late report can arrive just after another Present. Only continue a

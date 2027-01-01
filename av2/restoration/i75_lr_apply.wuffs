@@ -174,6 +174,9 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
 // The remaining per-sample part is unchanged (gdf_finish holds the bias
 // and error-table tail verbatim).
 pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bool, ns: base.bool) base.status {
+    var packed : base.bool
+    var slot : base.u32[..= 16]
+    var sums : roslice base.u8
     var gcls : array[4] base.u32
     var gbad : array[4] base.u32
     var gs0 : array[4] base.u32
@@ -294,7 +297,39 @@ pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bo
     // output loop then skips (i >= h or j >= w), changes no value, write or
     // status. Groups with gbad are skipped: the output loop never reads
     // their slots.
+    // A successful vector call fills the first 16 sums of each
+    // scratch channel in raster order. Combining the common terms
+    // afterwards is exact modulo 2^32 as above. No partial result
+    // reaches the output. The scalar path ignores all scratch.
+    this.gdf_cl[0] = gcls[0]
+    this.gdf_cl[1] = gcls[1]
+    this.gdf_cl[2] = gcls[2]
+    this.gdf_cl[3] = gcls[3]
+    packed = this.gdf_block!()
     g = 0
+    if packed {
+        g = 4
+        while slot < 16 {
+            si = slot
+            slot += 1
+            gq = ((si >> 2) & 2) | ((si >> 1) & 1)
+            sums = this.gdf_ps[0][si * 4 ..]
+            if sums.length() < 4 {
+                return "#bad AV2 bitstream"
+            }
+            ss0[si] = gs0[gq] ~mod+ sums.peek_u32le()
+            sums = this.gdf_ps[1][si * 4 ..]
+            if sums.length() < 4 {
+                return "#bad AV2 bitstream"
+            }
+            ss1[si] = gs1[gq] ~mod+ sums.peek_u32le()
+            sums = this.gdf_ps[2][si * 4 ..]
+            if sums.length() < 4 {
+                return "#bad AV2 bitstream"
+            }
+            ss2[si] = gs2[gq] ~mod+ sums.peek_u32le()
+        }
+    }
     while g < 4 {
         gq = g & 3
         g += 1

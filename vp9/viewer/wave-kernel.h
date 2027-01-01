@@ -20,4 +20,9 @@ void wave_fft_destroy(void*);
 void wave_fft_reset(void*);
 unsigned wave_fft_delay_samples(unsigned band);
 bool wave_fft_step(void*, const int16_t* pcm, unsigned frames, double energy[8][96]);
+
+// Separate single-window plan for approximate colors. Full-rate relative
+// powers only. Never pass this plan to wave_fft_step or reuse a scan plan.
+void* wave_fft_probe_create(unsigned channels);
+bool wave_fft_probe(void*, const int16_t* pcm, unsigned frames, double energy[8][96]);
 #endif

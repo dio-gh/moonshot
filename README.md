@@ -18,7 +18,7 @@ can briefly disturb frame cadence or stretch the previous picture.
 ## Formats
 
 - **Containers** include WebM and Matroska (`.webm`, `.mkv`, `.mka`), MP4,
-  QuickTime, 3GP, AVI, MPEG program and transport streams, ASF (including
+  QuickTime, 3GP, AVI, IVF, MPEG program and transport streams, ASF (including
   WMV and WMA), FLV, RealMedia and Bink 1 (BIKi).
 - **Audio files** include Ogg Vorbis, WAV, AU, FLAC, Monkey's Audio (APE),
   MP2, MP3, AAC (ADTS and LOAS/LATM), AMR-NB, AMR-WB, AC-3 and E-AC-3.
@@ -37,9 +37,18 @@ can briefly disturb frame cadence or stretch the previous picture.
   down to stereo when needed.
 - **Subtitles** include SRT/UTF-8, SSA/ASS, WebVTT and PGS.
 
-AV2 playback is experimental. It supports selected single-layer videos in
-Matroska and MP4. Complex streams may exceed the available CPU time even
-with multiple cores. Support varies by container, profile and track configuration.
+IVF playback supports VP8, VP9, AV1, AV2 and selected other video formats,
+including H.264 and HEVC with in-band Annex B parameter sets. Moonshot can
+also read tightly packed 8-bit I420 and YV12 pictures in IVF. The reader
+uses the timestamps in the file. It cannot infer arbitrary missing timing
+or join split pictures across records.
+
+AV2 playback is experimental. Moonshot can read selected elementary
+streams and AV2 video in Matroska, MP4 and IVF. It displays one view at
+a time, including on supported layered streams. Complex streams may exceed
+the available CPU time even with multiple cores. Support varies by container,
+profile and track configuration. For timing and other restrictions, see
+[Alpha limitations](#alpha-limitations).
 
 ## Build
 
@@ -89,10 +98,11 @@ line shows the selected tracks, names when available, track counts and
 remaining and elapsed time. The mouse wheel adjusts the volume. Volume
 controls are disabled when no audio is available.
 
-Audio levels appear above the timeline whenever the controls are visible.
-Move the pointer over the timeline to see a preview above the waveform.
-Moonshot fills in the graph in the background. Use `--no-waveform` to skip
-that extra work.
+Hover over the timeline or drag the scrubber to see the audio waveform.
+The picture preview appears above the graph. On supported recordings,
+Moonshot first samples short sections across the track to sketch the
+waveform. As it analyzes the full track in the background, measured audio
+levels replace the estimates. Use `--no-waveform` to skip that extra work.
 
 Run `Moonshot.exe [FILE]`, press **O** to open a file, or drop a file onto the
 window. Each picture fits within two thirds of the display, keeping its
@@ -118,15 +128,26 @@ Moonshot uses the file's default flags, then the first available subtitle.
 | 0 to 9 | Jump to 0% to 90% of the duration |
 | G | Go to a position |
 | L | Toggle looping |
+| V / Shift+V | Next or previous video track |
+| B / Shift+B | Next or previous coded view in supported AV2 video |
 | A | Cycle audio tracks when alternatives are available |
 | S | Cycle subtitle tracks |
-| I | Toggle frame information |
+| I | Toggle frame information and dropped frame counts |
 | D | Open diagnostics |
 | E | Export the current picture as PNG |
 | R | Toggle fractional refresh-rate matching |
 | Alt+Enter | Toggle full screen |
 | O | Open a file |
 | Esc or Q | Close |
+
+With just one video track, **V** and **Shift+V** also switch views.
+An ordered edition fixes the video selection. Switching tracks can pause
+playback briefly.
+
+Press **I** to see how many frames Moonshot detected as dropped in this
+session and in the last two seconds of playback. Pausing freezes that
+interval. Windows can provide incomplete display statistics, so the count
+can be lower than the number of frames you missed.
 
 Moonshot remembers your volume, mute and loop settings. It starts at
 100% volume, unmuted and looping on the first launch. Changing the
@@ -246,6 +267,22 @@ Some audio, video and colour conversion paths can saturate a single CPU
 core. Seeking in long recordings can
 require an index of the whole file. MPEG program streams containing AVC
 need an explicit stream map, in-band random access and timestamps.
+
+AV2 playback needs a complete timeline and an initial random access point.
+Moonshot cannot play leading pictures that need an earlier restart or MP4
+edits that require hidden preroll. Some bundled IVF records lack individual
+picture timestamps. Moonshot can infer a regular cadence in limited cases
+and labels it in the track description.
+
+AV2 view selection displays a single coded picture at a time. Moonshot
+does not composite auxiliary alpha or depth layers or assemble an atlas.
+Conflicting colour metadata and some colour primaries, transfer functions
+and matrices are unsupported. Identity colour requires full-range 4:4:4.
+The player limits AV2 input to 16 MiB per temporal unit and allows up to
+3 GiB per decode job for reference storage and working buffers. A file
+may exceed these limits even when its picture dimensions fit.
+AV2 tiles can be at most 4096 pixels wide. In raw AV2 streams, Moonshot
+may miss timing information in metadata units larger than 64 KiB.
 
 The HEVC decoder targets Main and Main 10, with support for some 4:4:4
 streams. It decodes the base layer. Enhancement layers, screen content

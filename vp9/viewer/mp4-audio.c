@@ -910,24 +910,32 @@ static const wchar_t* choose_format(mp4_index* index, size_t number, struct mp4_
 size_t mp4_audio_choices_with_chapters(FILE* file, struct audio_choices* choices,
                                        struct mp4_chapter_mark* marks, size_t capacity,
                                        audio_continue live, void* context) {
+  return mp4_audio_survey(file, choices, marks, capacity, live, context, NULL);
+}
+
+size_t mp4_audio_survey(FILE* file, struct audio_choices* choices,
+                        struct mp4_chapter_mark* marks, size_t capacity,
+                        audio_continue live, void* context, bool (*video)(const mp4_track_info*)) {
   *choices = (struct audio_choices){0};
   int64_t here = _ftelli64(file);
   mp4_index* index = here >= 0 && mp4_audio_detect(file) ?
       mp4_index_open_live(file, NULL, live, context, NULL) : NULL;
   uint8_t config[MAX_CONFIG_BYTES];
-  for (size_t n = 0; index && n < mp4_index_track_count(index) &&
-       choices->count < AUDIO_CHOICE_LIMIT; ++n) {
+  for (size_t n = 0; index && n < mp4_index_track_count(index); ++n) {
     if (live && !live(context)) break;
     struct mp4_audio_track track = {.movie_scale = mp4_index_timescale(index)};
     mp4_sound sound = {0};
     bool recognized = false;
     if (!mp4_index_track(index, n, &track.info)) continue;
     if (track.info.handler == MP4_TAG('v','i','d','e')) {
+      if (video && video(&track.info))
+        video_choice_add(&choices->video, track.info.id, track.info.name);
       if (choices->video_present) choices->video_name[0] = 0;
       else memcpy(choices->video_name, track.info.name, sizeof choices->video_name);
       choices->video_present = true;
       continue;
     }
+    if (choices->count >= AUDIO_CHOICE_LIMIT) continue;
     const wchar_t* label = choose_format(index, n, &track, &sound, config, &recognized);
     if (label) {
       struct audio_choice* choice = &choices->tracks[choices->count++];
@@ -1142,7 +1150,7 @@ static enum lc_check lc_guard_step(struct lc_guard* g, struct aac_pcm_decoder* d
 // establish overlap, noise or other state.
 static enum audio_decode_result run_audio(
     FILE* source, uint64_t id, int64_t skip_before_ns, audio_emit_pcm emit, audio_continue keep_going,
-    void* context, int64_t* first, int64_t* end, const char** detail) {
+    void* context, int64_t* first, int64_t* end, const char** detail, bool probe) {
   const LONG generation = InterlockedCompareExchange(&mp4_missing_state, 0, 0) & ~1L;
   if (keep_going && !keep_going(context)) return AUDIO_DECODE_STOPPED;
   if (!mp4_audio_detect(source)) return AUDIO_DECODE_NO_TRACK;
@@ -1326,21 +1334,21 @@ planned:
   // At 48 kHz one media tick is one output sample and no resampler can
   // mix a preceding good sample into a missing interval. Implicit SBR
   // must already have been ruled out by the first intact access unit.
-  const bool recover = mp4_audio_recover_zeros && scan && !edited && !track.info.fragmented &&
+  const bool recover = !probe && mp4_audio_recover_zeros && scan && !edited && !track.info.fragmented &&
                        track.info.descriptions == 1 && track.ticks == 1 &&
                        track.rate == AAC_PCM_SAMPLE_RATE && frame_samples == 1024 &&
                        format->core_rate == track.rate && format->core_channels == format->channels &&
                        !aac_pcm_resampling(&resampled) && (index ? hevc_movie(index) : cached->hevc);
-  struct audio_seek_history* ac3_history = track.ac3 && !edited
+  struct audio_seek_history* ac3_history = !probe && track.ac3 && !edited
       ? audio_seek_history_open(source, AUDIO_POINT_AC3_MP4, number, sizeof__wuffs_ac3__decoder())
       : NULL;
   uint64_t ac3_resume = 0;
   bool in_gap = false;
   struct lc_prefix prefix = {0};
-  if (scan) decoder.token = aac_history_track(source, AAC_HISTORY_MP4, number);
+  if (scan && !probe) decoder.token = aac_history_track(source, AAC_HISTORY_MP4, number);
   if (aac && (edited || !scan)) skip_end = INT64_MIN;
   uint64_t next_media = 0;
-  bool keep_prefix = !track.ac3 && !track.truehd &&
+  bool keep_prefix = !probe && !track.ac3 && !track.truehd &&
                      aac_pcm_seek_prefix(format, resampled.origin_ns, skip_end);
   const uint64_t token = decoder.token;
   uint64_t resume = packets && !keep_prefix && skip_end != INT64_MIN
@@ -1363,18 +1371,31 @@ planned:
     // the first presented packet (including a mid-frame edit). Skip only
     // the interior of a long run, with two whole packets for LC overlap.
     uint64_t to = i == layout.lead + 1 ? resume : i == 1 ? layout.lead : 0;
-    if (scan && packets && to > i + AAC_PCM_SEEK_PREFIX_UNITS && decoder.units && !in_gap) {
+    if (scan && packets && to > i + (probe ? 2 : AAC_PCM_SEEK_PREFIX_UNITS) &&
+        decoder.units && !in_gap) {
       lc_guard_close(&guard);
       i = to - 2;
       if (i > layout.lead) presented = (i - layout.lead) * frame_samples - layout.lead_skip;
       prefix.count = decoder.pending = 0;
       uint32_t state;
-      unknown_noise = !token || !aac_history_step(token, i - 1, true, &state);
-      if (!unknown_noise) wuffs_aac__decoder__restore_pns_state(decoder.decoder, state);
+      // An amplitude probe warms the overlap locally and deliberately
+      // keeps the decoder's own noise phase, with no history token.
+      if (!probe) {
+        unknown_noise = !token || !aac_history_step(token, i - 1, true, &state);
+        if (!unknown_noise) wuffs_aac__decoder__restore_pns_state(decoder.decoder, state);
+      }
       // Never publish speculative noise states to another seek.
       decoder.token = unknown_noise ? 0 : token;
       overlap_end = to;
       MS_TRACE(AUDIO_MP4_LC_JUMP, i, to, presented, unknown_noise);
+    }
+    // The same isolated amplitude probe can warm AC-3 overlap locally.
+    // No approximate dither state can reach ac3_history.
+    if (probe && track.ac3 && !edited && packets && i == layout.lead + 1 && resume > i + 2) {
+      i = resume - 2;
+      presented = (i - layout.lead) * frame_samples - layout.lead_skip;
+      resampled.active = false;
+      skipped = true;
     }
     // Keep the actual first presentation and its format checks. A saved
     // decoder includes the dither generator and overlap after the last
@@ -1598,6 +1619,10 @@ planned:
         // resampler and the origin callback, even on a late first draw.
         if ((unknown_noise && (status.repr || before != wuffs_aac__decoder__pns_state(decoder.decoder))) ||
             (i < overlap_end && !wuffs_aac__decoder__all_channels_present(decoder.decoder))) {
+          if (probe) {
+            result = AUDIO_DECODE_STOPPED;
+            goto done;
+          }
           lc_guard_close(&guard);
           status = open_decoder(&track, config, &decoder);
           if (status.repr) {
@@ -1754,7 +1779,7 @@ enum audio_decode_result mp4_play_native_audio(
     *detail = "No MP4 audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, 0, INT64_MIN, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, 0, INT64_MIN, emit, keep_going, context, NULL, NULL, detail, false);
 }
 
 enum audio_decode_result mp4_play_native_audio_from(
@@ -1772,8 +1797,18 @@ enum audio_decode_result mp4_play_native_track_from(
     *detail = "No MP4 audio sink.";
     return AUDIO_DECODE_ERROR;
   }
-  return run_audio(source, id, start_ns, emit, keep_going, context, NULL, NULL, detail);
+  return run_audio(source, id, start_ns, emit, keep_going, context, NULL, NULL, detail, false);
 }
+
+#ifdef WUFFS_VIEWER_WAVE
+enum audio_decode_result mp4_wave_probe(
+    FILE* source, uint64_t id, int64_t target, audio_emit_pcm emit, audio_continue keep_going,
+    void* context, const char** detail) {
+  if (!emit || !detail || !keep_going || target == INT64_MIN) return AUDIO_DECODE_ERROR;
+  *detail = NULL;
+  return run_audio(source, id, target, emit, keep_going, context, NULL, NULL, detail, true);
+}
+#endif
 
 bool mp4_scan_native_audio(FILE* source, audio_continue keep_going, void* context,
                            int64_t* first, int64_t* end) {
@@ -1785,7 +1820,7 @@ bool mp4_scan_native_track(FILE* source, uint64_t id, audio_continue keep_going,
   const char* detail = NULL;
   int64_t a, b;
   if (!first || !end ||
-      run_audio(source, id, INT64_MIN, NULL, keep_going, context, &a, &b, &detail) !=
+      run_audio(source, id, INT64_MIN, NULL, keep_going, context, &a, &b, &detail, false) !=
           AUDIO_DECODE_COMPLETE) {
     return false;
   }

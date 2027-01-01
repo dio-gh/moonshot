@@ -6,6 +6,9 @@
 #include "../../ebml/matroska_cluster_seek.h"
 #include "../../ebml/matroska_content.h"
 #include "../../ebml/viewer_language.h"
+#ifdef VIEWER_VIDEO_TRACKS
+#include "../../ebml/viewer_select.h"
+#endif
 #include "../../opus/native_opus.h"
 #include "../../opus/opus_speaker_layout.h"
 
@@ -315,6 +318,7 @@ static bool survey_track(void* context, const struct matroska_codec_track* track
     if (choices->video_present) choices->video_name[0] = 0;
     else memcpy(choices->video_name, track->name, sizeof choices->video_name);
     choices->video_present = true;
+    video_choice_add(&choices->video, track->number, track->name);
     return true;
   }
   if (track->type == 17 && track->codec == MATROSKA_SUBTITLE) {
@@ -953,6 +957,10 @@ bool mkv_audio_choices_with_chapters(FILE* file, struct audio_choices* choices,
   *choices = (struct audio_choices){0};
   select_track(file, &track, 0, &catalog);
   if (!catalog.ok) *choices = (struct audio_choices){0};
+#ifdef VIEWER_VIDEO_TRACKS
+  else if (choices->video.count > 1)
+    viewer_video_catalog(file, &choices->video, live, context);
+#endif
   if (!catalog.ok && chapters) {
     free(chapters->bytes);
     *chapters = (struct matroska_chapter_data){0};

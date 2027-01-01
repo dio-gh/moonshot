@@ -2,6 +2,7 @@
 #define MOONSHOT_VIDEO_PLAY_H
 
 #include "vp9play.h"
+#include "video-track.h"
 #if defined(WUFFS_VIEWER_AV1) || defined(WUFFS_AV1_EXTRACT)
 #include "av1-play.h"
 #define VIEWER_HAS_AV1 1
@@ -51,6 +52,11 @@ bool video_reverse_cache_active(const video_reverse_cache* cache);
 void video_reverse_cache_clear(video_reverse_cache* cache);
 bool video_index_is_av1(const struct video_index* index);
 bool video_index_is_av2(const struct video_index* index);
+struct video_views {
+  uint32_t selected, count;
+  const wchar_t* name;
+};
+struct video_views video_index_views(const struct video_index* index);
 bool video_index_fast_preview(const struct video_index* index);
 bool video_index_nal_preview(const struct video_index* index);
 // A short ASCII description of the indexed track, such as its codec.

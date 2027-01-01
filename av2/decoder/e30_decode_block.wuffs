@@ -21,7 +21,6 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
     var ref_start : base.u64
     var ref_limit : base.u64
     var wb : slice base.u8
-    var rs : slice base.u8
     var mark_ibc : base.bool
     var fuse : base.bool
 
@@ -86,7 +85,6 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
         return "#short AV2 output buffer"
     }
     wb = args.workbuf[start .. limit]
-    rs = args.workbuf[ref_start .. ref_limit]
     this.mv.begin_block!(wb: wb, mi_row: args.r, mi_col: args.c,
             mi_size: args.sub_size, chroma_mi_size: this.tile.chroma_mi_size,
             has_chroma: this.tile.has_chroma, skip_mode: false, seg_skip_or_globalmv: false,
@@ -99,6 +97,11 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
     status = this.tp_mode_info!(src: args.src, workbuf: args.workbuf)
     if not status.is_ok() {
         return status
+    }
+    // §6.19.4.1. Both the final segment and is_inter are known here.
+    // Intra block copy sets is_inter even in an intra frame.
+    if (not this.tile.is_inter) and this.tile.seg_feature_active(feature: SEG_LVL_SKIP) {
+        return "#bad AV2 bitstream"
     }
     status = this.tp_palette_tokens!(src: args.src)
     if not status.is_ok() {
@@ -141,9 +144,47 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
     if this.mv.internal_error {
         return "#bad AV2 bitstream"
     }
+    // Drain before a same-picture dependency, or before the next
+    // descriptor might exceed the fixed record area. The mode and
+    // motion grid are already complete for this leaf.
+    if this.pq.active and (this.pq.jobs <> 0) {
+        if (this.pq.jobs == 32) or (not this.pq_independent()) or (this.pq.used > 851456) {
+            this.pq.pending = true
+            return "@AV2 prefilter pending"
+        }
+    }
+    status = this.tp_finish_block!(src: args.src, workbuf: args.workbuf, frame: args.frame)
+    return status
+}
+
+pri func decoder.tp_finish_block!(src: roslice base.u8, workbuf: slice base.u8, frame: slice base.u8) base.status {
+    var status : base.status
+    var bw4 : base.u32[..= 64]
+    var bh4 : base.u32[..= 64]
+    var start : base.u64
+    var limit : base.u64
+    var ref_start : base.u64
+    var ref_limit : base.u64
+    var wb : slice base.u8
+    var rs : slice base.u8
+
+    start = this.drv.off_mv
+    limit = start ~sat+ this.drv.len_mv
+    ref_start = this.drv.off_mvref
+    ref_limit = ref_start ~sat+ this.drv.len_mvref
+    if (start > limit) or (limit > args.workbuf.length()) or (limit > ref_start) or
+            (ref_start > ref_limit) or (ref_limit > args.workbuf.length()) {
+        return "#short AV2 output buffer"
+    }
+    wb = args.workbuf[start .. limit]
+    rs = args.workbuf[ref_start .. ref_limit]
+    bw4 = NUM_4X4_BLOCKS_WIDE[this.tile.mi_size]
+    bh4 = NUM_4X4_BLOCKS_HIGH[this.tile.mi_size]
     // §5.20.7.22 uses the completed MI / MV grids for split chroma.
     if this.tile.use_intrabc {
         status = this.tp_intrabc_prediction!(store: args.frame, workbuf: args.workbuf)
+    } else if this.pq.active and ((bw4 * bh4) >= 16) and ((bw4 * bh4) <= 1024) and this.pq_independent() {
+        status = this.pq_record!(store: args.frame)
     } else if this.tile.is_inter {
         status = this.make_inter_prediction!(work: args.workbuf, store: args.frame)
     }
@@ -152,6 +193,7 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
     }
 
     status = this.residual!(src: args.src, store: args.frame, work: args.workbuf)
+
     if not status.is_ok() {
         return status
     }
@@ -170,12 +212,15 @@ pri func decoder.tp_decode_block!(src: roslice base.u8, workbuf: slice base.u8, 
         if (start > limit) or (limit > args.workbuf.length()) {
             return "#short AV2 output buffer"
         }
-        status = this.mv.store_motion_field_block!(wb: wb,
-                rs: rs, refine: args.workbuf[start .. limit],
-                mask: this.mc_pred.mask[..], luma_use_optflow_refinement: this.refine.rf_flow)
-        if not status.is_ok() {
-            return status
+        if (not this.pq.record) or ((not this.mv.use_optflow) and (not this.mv.use_refinemv)) {
+            status = this.mv.store_motion_field_block!(wb: wb,
+                    rs: rs, refine: args.workbuf[start .. limit],
+                    mask: this.mc_pred.mask[..], luma_use_optflow_refinement: this.refine.rf_flow)
+            if not status.is_ok() {
+                return status
+            }
         }
+        this.pq.record = false
     }
     if this.mv.internal_error {
         return "#bad AV2 bitstream"

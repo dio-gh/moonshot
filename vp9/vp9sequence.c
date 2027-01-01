@@ -200,6 +200,7 @@ struct vp9_play_index {
   size_t point_count;
   size_t point_capacity;
   bool nonmonotone;
+  bool hidden_start;
 };
 
 static uint64_t packet_signature(const uint8_t* input, size_t length) {
@@ -1071,7 +1072,8 @@ static enum vp9_video_result play_stream_with_history(
   if (result == VP9_VIDEO_NO_TRACK) {
     *detail = "No VP9 video track found.";
   } else if (result == VP9_VIDEO_ERROR && !*detail) {
-    *detail = "WebM extraction stopped or failed (see console).";
+    *detail = sequence->metadata.extraction_error ? sequence->metadata.extraction_error
+                                                  : "WebM extraction stopped or failed (see console).";
   }
   release_sequence(sequence);
   return result;
@@ -1162,12 +1164,21 @@ static bool count_located_packet(void* context, uint8_t* input, size_t length,
       scan->error = "Expected a VP9 frame prefix.";
       return false;
     }
-    if (scan->index && (prefix & 0xFE) == 0x82) {
+    // At the start of an IVF stream a hidden intra-only frame can
+    // initialize references for the first visible picture. It is not
+    // a general reset: later intra-only frames may retain old slots.
+    bool intra_start = !packet_number && !i && location && location->ivf &&
+                       (prefix & 0xFE) == 0x84 && (next & 0x80);
+    if (scan->index && ((prefix & 0xFE) == 0x82 || intra_start)) {
       wuffs_vp9first__lossy_header header;
       status = wuffs_vp9first__lossy_header__initialize(
-          &header, sizeof header, WUFFS_VERSION, WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED);
-      if (!status.repr) status = wuffs_vp9first__lossy_header__decode(
-          &header, wuffs_base__make_slice_u8(input + start, (size_t)size));
+          &header, sizeof header, WUFFS_VERSION,
+          intra_start ? 0 : WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED);
+      if (!status.repr) {
+        wuffs_base__slice_u8 frame = wuffs_base__make_slice_u8(input + start, (size_t)size);
+        status = intra_start ? wuffs_vp9first__lossy_header__decode_inter(&header, frame, 0, 0)
+                             : wuffs_vp9first__lossy_header__decode(&header, frame);
+      }
       if (status.repr) {
         scan->error = wuffs_base__status__message(&status);
         return false;
@@ -1188,6 +1199,7 @@ static bool count_located_packet(void* context, uint8_t* input, size_t length,
         scan->error = "VP9 seek-point index exceeds memory budget or allocation failed.";
         return false;
       }
+      if (intra_start) scan->index->hidden_start = true;
     }
     if (prefix & 0x0A) {
       if (scan->count == UINT64_MAX) {
@@ -1244,7 +1256,8 @@ static enum vp9_video_result scan_video(FILE* source, struct vp9_video_timing* t
     *detail = NULL;
     return VP9_VIDEO_COMPLETE;
   }
-  *detail = scan.error ? scan.error : (result == VP9_VIDEO_NO_TRACK
+  *detail = scan.error ? scan.error : scan.metadata.extraction_error
+      ? scan.metadata.extraction_error : (result == VP9_VIDEO_NO_TRACK
       ? "No VP9 video track found." : "WebM presentation-count scan stopped or failed.");
   return result == VP9_VIDEO_COMPLETE ? VP9_VIDEO_ERROR : result;
 }
@@ -1373,16 +1386,17 @@ bool vp9_play_index_frame_at_time(const struct vp9_play_index* index, int64_t ti
 bool vp9_play_index_adjacent_keyframe(const struct vp9_play_index* index,
     uint64_t current_frame, bool next, uint64_t* frame) {
   if (!index || current_frame >= index->timing.count || !frame) return false;
-  // The VP9 seek points are actual shown keyframes, including keys within a
-  // superframe. They are ordered by display index, independent of timestamps.
+  // Skip the hidden origin, if present. The remaining points are shown
+  // keyframes ordered by display index, independent of timestamps.
   const uint64_t boundary = current_frame + next;
-  size_t lo = 0, hi = index->point_count;
+  size_t first = index->hidden_start ? 1 : 0;
+  size_t lo = first, hi = index->point_count;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
     if (index->points[mid].picture < boundary) lo = mid + 1;
     else hi = mid;
   }
-  if (next ? lo == index->point_count : lo == 0) return false;
+  if (next ? lo == index->point_count : lo == first) return false;
   *frame = index->points[next ? lo : lo - 1].picture;
   return true;
 }

@@ -482,6 +482,9 @@ typedef struct {
   int slots[SEQUENCE_SLOTS];
 #ifdef WUFFS_AV1_PLAYER
   struct av1_bridge* player;
+#ifdef WUFFS_VIEWER_IVF
+  byte_buffer annex_packet;
+#endif
   const char* error;
   bool scan;
   bool preroll;  // Header belongs to the invisible prefix of an indexed seek.
@@ -1190,6 +1193,10 @@ static bool sequence_packet(sequence_host* host, wuffs_base__slice_u8 packet,
     size_t end = 0;
     uint32_t kind = 0;
     const char* error = sequence_obu(&framer, packet, start, &end, &kind);
+#if defined(WUFFS_AV1_PLAYER) && defined(WUFFS_VIEWER_IVF)
+    if (!error && start && kind == OBU_TEMPORAL_DELIMITER && host->player->location.ivf)
+      error = "An IVF record cannot time multiple AV1 temporal units.";
+#endif
     bool extended = !error && wuffs_av1__obu_framer__has_extension(&framer);
     uint32_t layer = extended ? wuffs_av1__obu_framer__extension(&framer) : 0;
     if (!error && host->explicit_op) {

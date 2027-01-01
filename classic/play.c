@@ -105,6 +105,11 @@ bool classic_index_describe(const struct classic_index* idx, char* text, size_t 
     case CLASSIC_MPEG2: name = "MPEG-1/2"; break;
     case CLASSIC_UTVIDEO: name = "Ut Video"; break;
     case CLASSIC_VP6: name = "VP6"; break;
+#ifdef WUFFS_VIEWER_IVF
+    case CLASSIC_I420:
+      name = idx->track.fourcc == MP4_TAG('Y','V','1','2') ? "YV12" : "I420";
+      break;
+#endif
 #ifdef WUFFS_VIEWER_BINK
     case CLASSIC_BINK: name = "Bink"; break;
 #endif
@@ -275,6 +280,9 @@ static bool configure(struct player* p, void** inspector) {
 #endif
 #ifdef WUFFS_VIEWER_VP6
     case CLASSIC_VP6: p->codec = &classic_vp6; p->kind = VP9_PLAY_CODEC_VP6; break;
+#endif
+#ifdef WUFFS_VIEWER_IVF
+    case CLASSIC_I420: p->codec = &classic_i420; p->kind = VP9_PLAY_CODEC_I420; break;
 #endif
 #ifdef WUFFS_VIEWER_VC1
     case CLASSIC_VC1:

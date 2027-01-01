@@ -22,7 +22,7 @@ static bool video_av2_group_drained(const wuffs_av2__decoder* d) {
 static bool video_av2_independent(const struct av2_carrier* ix, uint32_t first_ordinal) {
   // ac_order already rejects presentation intervals crossing an anchor.
   // Leave description-dependent ISO timing and reordered input serial.
-  if (!ix || !ix->rows || !ix->display_ordinal || first_ordinal >= ix->count ||
+  if (!ix || ix->layered || !ix->rows || !ix->display_ordinal || first_ordinal >= ix->count ||
       ix->reordered || (ix->kind != AV2_MKV && ix->kind != AV2_IVF &&
       ix->kind != AV2_OBU && ix->kind != AV2_LE32)) return false;
   const struct av2_event* row = &ix->rows[first_ordinal];

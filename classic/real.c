@@ -313,7 +313,11 @@ enum vp9_video_result classic_real_extract(FILE* file, struct classic_track* tra
   m->context = context;
   enum vp9_video_result result = VP9_VIDEO_ERROR;
   if (!track || !open_movie(m, WUFFS_REAL__RV20)) goto done;
-  int step = next(m, 0);
+  uint64_t requested = 0;
+#ifdef VIEWER_VIDEO_TRACKS
+  requested = viewer_video_request().track;
+#endif
+  int step = next(m, requested);
   if (step < 0) goto done;
   if (!step) {
     result = VP9_VIDEO_NO_TRACK;
@@ -388,9 +392,35 @@ static bool deinterleave(struct movie* m, struct sound_stream* out) {
   return !step && !row && out->count;
 }
 
+// An adaptive descriptor can describe variants outside this DATA section.
+// Catalogue physical video streams only, in first-packet order, within a
+// bounded prefix. Do not fetch a variant or interpret adaptation rules.
+static void real_videos(FILE* file, struct video_choices* tracks,
+                        audio_continue live, void* context) {
+  struct movie* m = calloc(1, sizeof(*m));
+  if (!m) return;
+  m->file = file;
+  m->live = live;
+  m->context = context;
+  if (open_movie(m, WUFFS_REAL__RV20) && m->count > 1) {
+    uint64_t limit = m->position + 1024 * 1024;
+    if (m->end > limit) m->end = limit;
+    if (m->remaining > 512) m->remaining = 512;
+    while (tracks->count < m->count && next(m, 0) == 1) {
+      video_choice_add(tracks, m->selected->number + 1, NULL);
+      m->selected = NULL;
+    }
+  }
+  free(m);
+}
+
 enum audio_decode_result classic_real_audio(FILE* file, uint64_t requested, struct sound_stream* stream,
     struct audio_choices* choices, audio_continue live, void* context, const char** detail) {
-  if (choices) *choices = (struct audio_choices){0};
+  if (choices) {
+    *choices = (struct audio_choices){0};
+    real_videos(file, &choices->video, live, context);
+    choices->video_present = choices->video.count > 0;
+  }
   struct movie* m = calloc(1, sizeof(*m));
   if (!m) return AUDIO_DECODE_ERROR;
   m->file = file;

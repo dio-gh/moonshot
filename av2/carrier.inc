@@ -1,6 +1,9 @@
 // Include after the Wuffs AV2 implementation. A reader borrows an
 // immutable directory, never a shared FILE cursor or mutable parser.
 #include "carrier.h"
+#ifdef WUFFS_VIEWER_IVF
+#include "../ivf/ivf.h"
+#endif
 #include "video-file.h"
 #include "mp4_time.h"
 #include "matroska_content.h"
@@ -34,10 +37,12 @@ struct ac_index {
   struct av2_carrier pub;
   struct video_file_stamp stamp;
   struct av2_event* events;
+  struct av2_event* pictures;       // Present only for a sparse selection.
   struct ac_slot* samples;
   uint32_t* display;
   uint32_t capacity;
   uint32_t descriptions;
+  uint32_t timing_layers;           // CI inheritance for the opening sequence.
   size_t max_input;
   struct ac_desc* desc;
   struct matroska_codec_track mkv;
@@ -52,6 +57,11 @@ struct ac_index {
 
 struct av2_carrier_reader {
   const struct ac_index* index;
+  struct ac_index* opening;         // Only the private, unpublished index.
+  wuffs_av2__decoder* points;       // Optional index-only OPS state.
+  wuffs_av2__sequence_route route;
+  wuffs_av2__sequence_header headers[16];
+  uint64_t header_end[16];
   FILE* file;
   struct matroska_frame_decoder frame;
   wuffs_av2__transport transport;
@@ -62,6 +72,8 @@ struct av2_carrier_reader {
   uint64_t position;
   uint32_t max_width, max_height;
   bool failed;
+  bool selected;
+  bool restart;
 };
 
 typedef enum vp9_video_result ac_status;
@@ -107,6 +119,7 @@ void av2_carrier_free(struct av2_carrier* index) {
   struct ac_index* ix = (struct ac_index*)index;
   if (!ix) return;
   free(ix->events);
+  free(ix->pictures);
   free(ix->samples);
   free(ix->display);
   for (uint32_t j = 0; j < ix->descriptions; j++) free(ix->desc[j].config);
@@ -255,15 +268,151 @@ static void ac_group_setup(struct ac_index* ix, wuffs_base__slice_u8 first) {
   ix->group_length = header.len;
 }
 
-static bool ac_raw_start(wuffs_base__slice_u8 packet, uint64_t remaining) {
+static bool ac_raw_start(FILE* file, uint64_t base, wuffs_base__slice_u8 packet, uint64_t remaining) {
   wuffs_av2__transport t;
+  if (remaining > AC_PACKET) remaining = AC_PACKET;
+  if (packet.len > remaining) packet.len = (size_t)remaining;
   if (wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr ||
       wuffs_av2__transport__prefix(&t,packet,remaining).repr || t.private_impl.f_kind != 2)
     return false;
   uint64_t end = t.private_impl.f_end;
   if (end >= packet.len || wuffs_av2__transport__next(&t,packet,0).repr) return false;
-  return !wuffs_av2__transport__prefix(&t,AC_U8(packet.ptr+end,packet.len-end),remaining-end).repr &&
-         t.private_impl.f_kind == 1;
+  // Only extend the initial probe after a delimiter and a recognized prefix.
+  // Skip by validated extent, never beyond the first record or TU budget.
+  // Even dense chains of tiny padding OBUs get at most 4 KiB of extra reads.
+  uint8_t more[256];
+  unsigned refills = 16;
+  uint32_t layer = 31;
+  for (;;) {
+    if (end >= remaining) return false;
+    base += end;
+    remaining -= end;
+    if (end >= packet.len) packet.len = 0;
+    else packet = AC_U8(packet.ptr + end,packet.len - end);
+    if (packet.len < 11 && packet.len < remaining && t.private_impl.f_kind != 2) {
+      size_t take = remaining < sizeof more ? (size_t)remaining : sizeof more;
+      if (!refills || !ac_seek(file,base) || fread(more,1,take,file) != take) return false;
+      refills--;
+      packet = AC_U8(more,take);
+    }
+    if (wuffs_av2__transport__prefix(&t,packet,remaining).repr) return false;
+    // Section 7.3.6. Local padding starts a coded extended layer unit.
+    // Its following padding and configuration must name that same layer.
+    if (layer != 31 && layer != t.private_impl.f_xlayer) return false;
+    if (t.private_impl.f_kind == 1 || t.private_impl.f_kind == 16 ||
+        t.private_impl.f_kind == 17 || t.private_impl.f_kind == 18 ||
+        t.private_impl.f_kind == 20) return true;
+    if (!wuffs_av2__transport__leading_prefix(&t,packet)) return false;
+    layer = t.private_impl.f_xlayer;
+    end = t.private_impl.f_end;
+  }
+}
+
+// §7.3.6. A layer's coded non-output pictures must be followed by one
+// output in the same TU. Enumerate coded textures, not layer capacity,
+// auxiliary data or all possible combinations of layer identifiers.
+static ac_status ac_views(struct ac_index* ix, wuffs_base__slice_u8 packet,
+                          vp9_play_continue live, void* context, const char** detail) {
+  wuffs_av2__transport t;
+  AC_INIT(transport,&t);
+  if (ix->pub.view == 1 && wuffs_av2__transport__group_unit(&t,packet,true)) {
+    ix->pub.views = 1;
+    ix->pub.primary = true;
+    return VP9_VIDEO_COMPLETE;
+  }
+  wuffs_av2__decoder* d = calloc(1,sizeof *d);
+  if (!d) return ac_fail(detail,"Cannot allocate AV2 layer inspector.");
+  wuffs_av2__decoder__set_strict_obu_order(d,true);
+  ac_status status = VP9_VIDEO_COMPLETE;
+  for (;;) {
+    if (!ac_live(live,context)) {
+      status = ac_fail(detail,"AV2 request superseded.");
+      break;
+    }
+    wuffs_base__status st = wuffs_av2__decoder__scan_view(d,packet,ix->pub.view);
+    if (st.repr == wuffs_av2__note__end_of_av2_obus) {
+      const wuffs_av2__layer_selection* s = &d->private_data.f_obu.private_data.f_layers;
+      ix->pub.views = s->private_impl.f_scan_count;
+      if (ix->pub.view > ix->pub.views) {
+        status = ac_limit(detail,"No such AV2 texture at the initial restart.");
+        break;
+      }
+      ix->pub.xlayer = s->private_impl.f_scan_tag & 31;
+      ix->pub.mlayer = s->private_impl.f_scan_tag >> 5;
+      ix->pub.view_type = s->private_impl.f_scan_view & 255;
+      ix->pub.view_id = s->private_impl.f_scan_view >> 8;
+      ix->pub.primary = s->private_impl.f_scan_primary;
+      ix->timing_layers = s->private_impl.f_scan_presence;
+      ix->pub.layered = ix->pub.layered || ix->pub.xlayer || ix->pub.mlayer || ix->pub.views > 1 ||
+          wuffs_av2__decoder__observed_xlayers(d) != 1 ||
+          s->private_impl.f_scan_alternates || s->private_impl.f_scan_multiple;
+      break;
+    }
+    if (st.repr) {
+      status = ac_syntax(detail,st);
+      break;
+    }
+  }
+  free(d);
+  return status;
+}
+
+// Untimed Annex B needs to know which clock to inspect before indexing.
+// The common delimiter plus X0 sequence prefix needs no extra packet read.
+static ac_status ac_raw_views(struct ac_window* w, struct ac_index* ix,
+                              uint64_t start, uint64_t limit,
+                              vp9_play_continue live, void* context, const char** detail) {
+  wuffs_av2__transport t;
+  AC_INIT(transport,&t);
+  uint64_t pos = start;
+  bool layered = false;
+  while (pos < limit) {
+    AC_POLL();
+    AC_PARSE(wuffs_av2__transport__prefix(&t,ac_peek(w,pos,10),limit-pos));
+    if (pos != start && t.private_impl.f_kind == 2) break;
+    if (t.private_impl.f_kind != 2 &&
+        (t.private_impl.f_xlayer || t.private_impl.f_mlayer || t.private_impl.f_kind == 16))
+      layered = true;
+    pos += t.private_impl.f_end;
+    if (pos-start > AC_PACKET) return ac_limit(detail,"AV2 temporal unit too large.");
+  }
+  if (!layered) return VP9_VIDEO_COMPLETE;
+  size_t size = (size_t)(pos-start);
+  uint8_t* data = malloc(size);
+  if (!data) return ac_fail(detail,"Cannot read the AV2 opening unit.");
+  ac_status status = VP9_VIDEO_COMPLETE;
+  for (size_t at = 0; at < size; ) {
+    size_t take = size-at < AC_WINDOW ? size-at : AC_WINDOW;
+    wuffs_base__slice_u8 chunk = ac_peek(w,start+at,take);
+    if (chunk.len != take || !ac_live(live,context)) {
+      status = ac_fail(detail,"AV2 opening unit interrupted or truncated.");
+      break;
+    }
+    memcpy(data+at,chunk.ptr,take);
+    at += take;
+  }
+  if (status == VP9_VIDEO_COMPLETE)
+    status = ac_views(ix,AC_U8(data,size),live,context,detail);
+  free(data);
+  return status;
+}
+
+static enum av2_carrier_kind ac_probe(FILE* file, uint8_t* head, size_t n, uint64_t size) {
+  wuffs_av2__transport t;
+#ifdef WUFFS_VIEWER_IVF
+  struct ivf_header h;
+  const char* ignored;
+  enum ivf_codec codec = ivf_header_parse(head,n,&h,&ignored);
+  if (codec != IVF_NONE) return codec == IVF_AV2 ? AV2_IVF : AV2_NONE;
+#else
+  if (!wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
+      !wuffs_av2__transport__ivf(&t,AC_U8(head,n)).repr) return AV2_IVF;
+#endif
+  if (ac_raw_start(file,0,AC_U8(head,n),size)) return AV2_OBU;
+  if (n > 4 && !wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
+      !wuffs_av2__transport__record(&t,AC_U8(head,4),size,false).repr &&
+      ac_raw_start(file,4,AC_U8(head+4,n-4),t.private_impl.f_end-4)) return AV2_LE32;
+  return AV2_NONE;
 }
 
 enum av2_carrier_kind av2_carrier_probe(FILE* file) {
@@ -272,38 +421,42 @@ enum av2_carrier_kind av2_carrier_probe(FILE* file) {
   if (!file || fgetpos(file,&old) || !file_stamp(file,&stamp) || !ac_seek(file,0)) return AV2_NONE;
   uint8_t head[96];
   size_t n = stamp.size < sizeof head ? (size_t)stamp.size : sizeof head;
-  bool okay = fread(head,1,n,file) == n;
-  if (fsetpos(file,&old) || !okay) return AV2_NONE;
-  wuffs_av2__transport t;
-  if (!wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
-      !wuffs_av2__transport__ivf(&t,AC_U8(head,n)).repr) return AV2_IVF;
-  if (ac_raw_start(AC_U8(head,n),stamp.size)) return AV2_OBU;
-  if (n > 4 && !wuffs_av2__transport__initialize(&t,sizeof t,WUFFS_VERSION,0).repr &&
-      !wuffs_av2__transport__record(&t,AC_U8(head,4),stamp.size,false).repr &&
-      ac_raw_start(AC_U8(head+4,n-4),t.private_impl.f_end-4)) return AV2_LE32;
-  return AV2_NONE;
+  enum av2_carrier_kind kind = fread(head,1,n,file) == n ? ac_probe(file,head,n,stamp.size) : AV2_NONE;
+  return fsetpos(file,&old) ? AV2_NONE : kind;
 }
 
 static bool ac_timestamp(uint64_t index, uint32_t scale, uint32_t rate, int64_t* out) {
+#ifdef WUFFS_VIEWER_IVF
+  return ivf_nanoseconds(index,scale,rate,out);
+#else
   if (!scale || index > (uint64_t)INT64_MAX / scale) return false;
   return mp4_time_ns((int64_t)(index * scale), rate, -1, 0, 1, out);
+#endif
 }
 
-// Time raw single-layer streams without interpreting compressed pictures.
-// Â§6.3.4 and Annex E define DispCT and the constant-picture period.
-// Â§6.16.11 offsets are relative to a random access point, not deltas.
+// Time a selected raw texture without interpreting compressed pictures.
+// §6.4.12 and Annex E define DispCT and the constant-picture period.
+// §6.16.11 offsets are relative to a random access point, not deltas.
 // Keep the original display clock until converting an absolute span.
 // This retains fractional ns, including for e.g. 24000/1001 fps.
+struct ac_interpretation {
+  uint32_t source;  // MLayer ID + 1. Zero means no established CI.
+  uint32_t rate, tick;
+  uint64_t period;
+};
+
 struct ac_clock {
-  uint32_t rate, tick, span_rate;
+  struct ac_interpretation active;
+  uint32_t span_rate;
   uint64_t span_step;
-  uint64_t period, elapsed, offset;
+  uint64_t elapsed, offset;
   int64_t base, rap, earlier;
   bool timed;
 };
 
 static ac_status ac_metadata(struct ac_window* w, uint64_t pos, uint64_t n, uint32_t kind,
-                             struct ac_clock* clock, bool* ci, bool* point, const char** detail) {
+                             struct ac_clock* clock, struct ac_interpretation* ci,
+                             bool* point, const char** detail) {
   // A temporal point is a small metadata_short OBU. Large unrelated
   // payloads (e.g. ICC profiles) remain for normal decode validation.
   if (n > AC_WINDOW) {
@@ -338,24 +491,32 @@ static ac_status ac_metadata(struct ac_window* w, uint64_t pos, uint64_t n, uint
   } else {
     AC_PARSE(wuffs_av2__decoder__parse_ci_obu(d,payload));
 #define AC_CI(field) d->private_data.f_obu.private_data.f_ci.private_impl.f_##field[0]
-    *ci = true;
-    clock->rate = AC_CI(time_scale);
-    clock->tick = AC_CI(num_units_in_display_tick);
-    clock->period = AC_CI(equal_picture_interval) ?
-      (AC_CI(num_ticks_per_picture_minus_1) + UINT64_C(1)) * clock->tick : 0;
+    uint32_t source = t.private_impl.f_mlayer + 1;
+    if (source >= ci->source) {
+      ci->source = source;
+      ci->rate = AC_CI(time_scale);
+      ci->tick = AC_CI(num_units_in_display_tick);
+      ci->period = AC_CI(equal_picture_interval) ?
+        (AC_CI(num_ticks_per_picture_minus_1) + UINT64_C(1)) * ci->tick : 0;
+    }
 #undef AC_CI
   }
   return VP9_VIDEO_COMPLETE;
 }
 
-static bool ac_schedule(struct ac_clock* c, struct ac_index* ix, bool ci,
+static bool ac_schedule(struct ac_clock* c, struct ac_index* ix,
+                        const struct ac_interpretation* ci, bool key,
                         bool rap, bool leading, bool point, int64_t* pts, int64_t* end) {
   const struct av2_event* prev = ix->pub.count ? &ix->events[ix->pub.count-1] : NULL;
-  // Â§7.3.8.11 resets the interpretation at a closed or open loop key.
-  if (rap && !ci) c->rate = 0;
-  bool variable = c->rate && !c->period && point;
-  uint32_t rate = c->rate;
-  uint64_t step = c->period;
+  // §§6.14, 7.3.8.11. Among the selected layer and its eligible lower
+  // layers, the highest established CI wins even if it has no timing.
+  // A lower repeat cannot replace it. Only CLK/OLK reset all layers.
+  // A random access switch also anchors later offsets (§7.4.1, E.5.7)
+  // but keeps the active interpretation during sequential decoding.
+  if (key || ci->source >= c->active.source) c->active = *ci;
+  uint32_t rate = c->active.rate;
+  uint64_t step = c->active.period;
+  bool variable = rate && !step && point;
   if (!variable && (!rate || !step)) {
     rate = 30;
     step = 1;
@@ -363,7 +524,7 @@ static bool ac_schedule(struct ac_clock* c, struct ac_index* ix, bool ci,
   }
   if (variable) {
     int64_t offset;
-    if (!ac_timestamp(c->offset,c->tick,rate,&offset)) return false;
+    if (!ac_timestamp(c->offset,c->active.tick,rate,&offset)) return false;
     int64_t origin = leading ? c->earlier : c->rap;
     if (offset > INT64_MAX-origin) return false;
     *pts = prev ? origin+offset : 0;
@@ -399,19 +560,35 @@ static bool ac_schedule(struct ac_clock* c, struct ac_index* ix, bool ci,
 // IVF packetization is independent of temporal units. Certain writers
 // put several temporal delimiters in a single IVF record, using timestamps
 // that do not identify the intervening display instants. For those files
-// only, require the advertised timebase to describe the entire sample span
-// and use it to reconstruct a constant cadence. Do not infer this for VFR.
+// only, a record's timestamp identifies a shown instant. Earlier coded
+// pictures still held in reference slots can appear without their own
+// record, including at the end. Check every stamped prefix before using
+// one tick per picture. Single-unit files keep their explicit timestamps.
 static ac_status ac_raw(struct ac_window* window, struct ac_index* ix,
                         vp9_play_continue live, void* context, const char** detail) {
   wuffs_av2__transport tp;
   AC_INIT(transport,&tp);
-  uint64_t cursor = 0, origin = 0, last = 0;
+  uint64_t cursor = 0, origin = 0, last = 0, step = 1;
   uint32_t scale = 1, rate = 30;
   bool ivf = ix->pub.kind == AV2_IVF;
   bool framed = ivf || ix->pub.kind == AV2_LE32;
   struct ac_clock clock = {0};
   bool aggregate = false, irregular = false;
+#ifdef WUFFS_VIEWER_IVF
+  struct ivf_header h = {0};
+  uint32_t records = 0;
+#endif
   if (ivf) {
+#ifdef WUFFS_VIEWER_IVF
+    wuffs_base__slice_u8 bytes = ac_peek(window,0,32);
+    if (ivf_header_parse(bytes.ptr,bytes.len,&h,detail) != IVF_AV2)
+      return ac_fail(detail,*detail ? *detail : "Expected an AV2 IVF file.");
+    ix->pub.width = h.width;
+    ix->pub.height = h.height;
+    scale = h.scale;
+    rate = h.rate;
+    cursor = h.first;
+#else
     AC_PARSE(wuffs_av2__transport__ivf(&tp,ac_peek(window,0,32)));
     ix->pub.width = tp.private_impl.f_width;
     ix->pub.height = tp.private_impl.f_height;
@@ -419,6 +596,7 @@ static ac_status ac_raw(struct ac_window* window, struct ac_index* ix,
     rate = tp.private_impl.f_rate;
     if (!rate || !scale) return ac_limit(detail,"IVF has an invalid time base.");
     cursor = 32;
+#endif
   }
   while (cursor < window->size) {
     AC_POLL();
@@ -426,33 +604,56 @@ static ac_status ac_raw(struct ac_window* window, struct ac_index* ix,
     uint64_t stamp = ix->pub.count;
     uint32_t before = ix->pub.count;
     if (framed) {
-      AC_PARSE(wuffs_av2__transport__record(&tp,ac_peek(window,cursor,ivf?12:4),
-                                           window->size - cursor,ivf));
-      record_end = cursor + tp.private_impl.f_end;
-      cursor += tp.private_impl.f_payload;
+#ifdef WUFFS_VIEWER_IVF
       if (ivf) {
-        stamp = tp.private_impl.f_timestamp;
+        uint32_t size;
+        wuffs_base__slice_u8 bytes = ac_peek(window,cursor,12);
+        if (bytes.len < 12 && bytes.len == window->size - cursor &&
+            ivf_padding(bytes.ptr,bytes.len,window->size,records,&h)) break;
+        if (!ivf_record_parse(bytes.ptr,bytes.len,window->size-cursor,&size,&stamp,detail))
+          return VP9_VIDEO_ERROR;
+        ++records;
+        cursor += 12;
+        record_end = cursor + size;
+      } else
+#endif
+      {
+        AC_PARSE(wuffs_av2__transport__record(&tp,ac_peek(window,cursor,ivf?12:4),
+                                             window->size - cursor,ivf));
+        record_end = cursor + tp.private_impl.f_end;
+        cursor += tp.private_impl.f_payload;
+        if (ivf) stamp = tp.private_impl.f_timestamp;
+      }
+      if (ivf) {
         if (!before) origin = stamp;
         else if (stamp <= last) irregular = true;
+        else step = stamp - last;
         last = stamp;
       }
     }
     while (cursor < record_end) {
       uint64_t begin = cursor;
+      if (!ivf && !ix->pub.count) {
+        ac_status choose = ac_raw_views(window,ix,cursor,record_end,live,context,detail);
+        if (choose != VP9_VIDEO_COMPLETE) return choose;
+      }
       uint32_t first = 0;
       bool header = false;
-      bool ci = false, rap = false, leading = false, point = false;
+      struct ac_interpretation ci = {0};
+      bool key = false, rap = false, leading = false, point = false;
       while (cursor < record_end) {
         AC_POLL();
         AC_PARSE(wuffs_av2__transport__prefix(&tp,ac_peek(window,cursor,10),record_end-cursor));
         if (tp.private_impl.f_kind == 2) {
           if (cursor != begin) break;
         } else if (cursor == begin) return ac_fail(detail,"Missing AV2 temporal delimiter.");
-        if (!ivf) {
+        if (!ivf && (tp.private_impl.f_xlayer == ix->pub.xlayer || tp.private_impl.f_xlayer == 31)) {
           uint32_t k = tp.private_impl.f_kind;
-          rap |= k == 4 || k == 5;
+          key |= k == 4 || k == 5;
+          rap |= key || k == 21;
           leading |= k == 6 || k == 11 || k == 13;
-          if (k == 24 || k == 8) {
+          if ((k == 24 && ((1u << tp.private_impl.f_mlayer) & ix->timing_layers)) ||
+              (k == 8 && (tp.private_impl.f_mlayer == ix->pub.mlayer || tp.private_impl.f_xlayer == 31))) {
             ac_status m = ac_metadata(window,cursor,tp.private_impl.f_end,k,
                                       &clock,&ci,&point,detail);
             if (m != VP9_VIDEO_COMPLETE) return m;
@@ -468,22 +669,37 @@ static ac_status ac_raw(struct ac_window* window, struct ac_index* ix,
       if (!first) return ac_limit(detail,"No supported coded AV2 frame in temporal unit.");
       int64_t pts, end;
       if (!ivf) {
-        if (!ac_schedule(&clock,ix,ci,rap,leading,point,&pts,&end))
+        if (!ac_schedule(&clock,ix,&ci,key,rap,leading,point,&pts,&end))
           return ac_limit(detail,"Ambiguous or out-of-range AV2 presentation time.");
-      } else if (!ac_timestamp(stamp,scale,rate,&pts) || !ac_timestamp(stamp+1,scale,rate,&end))
+      } else if (stamp == UINT64_MAX || !ac_timestamp(stamp,scale,rate,&pts) ||
+                 !ac_timestamp(stamp+1,scale,rate,&end))
         return ac_limit(detail,"AV2 timestamp overflow.");
       ac_status s = ac_add(ix,begin,cursor-begin,pts,end,header && first==1,0,false,detail);
       if (s != VP9_VIDEO_COMPLETE) return s;
       ++stamp;
     }
     aggregate |= ix->pub.count - before > 1;
+    if (ivf) {
+      // The decoder has 16 reference slots (NUM_REF_FRAMES). No more
+      // than that many already-coded pictures can still await display.
+      uint64_t latest = ix->pub.count - 1;
+      uint64_t displayed = last - origin;
+      if (last < origin || displayed > latest || latest - displayed > 16) irregular = true;
+    }
   }
   if (!ivf && ix->pub.count == 1 && !clock.timed) {
     // A single variable-rate picture defines an instant, not its duration.
     ix->pub.assumed_rate = true;
   }
+  if (ivf && !aggregate && !ix->pub.reordered && step > 1) {
+    // At EOF extend the last interval in ticks before rounding. A
+    // high-resolution timestamp clock need not tick at the frame rate.
+    if (step > UINT64_MAX - last ||
+        !ac_timestamp(last+step,scale,rate,&ix->events[ix->pub.count-1].limit))
+      return ac_limit(detail,"AV2 timestamp overflow.");
+  }
   if (ivf && aggregate) {
-    if (irregular || last < origin || last - origin != ix->pub.count-1)
+    if (irregular || origin > UINT64_MAX - ix->pub.count)
       return ac_limit(detail,"Ambiguous multi-unit IVF time base.");
     ix->pub.reordered = false;
     ix->pub.assumed_rate = true;
@@ -655,16 +871,16 @@ bool av2_carrier_colour(const struct av2_carrier* index, uint32_t presentation_r
                         uint32_t packed_colour, uint32_t layer_tag, uint32_t out[4]) {
   if (!index || !out || presentation_rank >= index->count) return false;
   if (index->kind != AV2_ISO) return true;
-  // Direct ISO children apply to the first texture. This route selects
-  // X0/M0 only. Reject an absent output, an auxiliary plane or another
-  // layer instead of borrowing the base layer's colour information.
-  if ((layer_tag & ~0x300u) || packed_colour > 0x01FFFFFFu) return false;
+  // Direct ISO children apply only to the first embedded layer in
+  // the first extended layer (§3.2.3). Other layers use their own CICP.
+  if ((layer_tag & ~0x300u) != (index->xlayer | (index->mlayer << 5)) ||
+      packed_colour > 0x01FFFFFFu) return false;
   const struct ac_index* ix = (const struct ac_index*)index;
-  uint32_t rank = ix->events[presentation_rank].decode_ordinal;
+  uint32_t rank = index->rows[presentation_rank].decode_ordinal;
   const wuffs_av2__entry* e = &ix->desc[ix->samples[rank].desc].metadata;
   uint32_t p = packed_colour & 255, t = (packed_colour>>8)&255;
   uint32_t m = (packed_colour>>16)&255, f = packed_colour>>24;
-  if (e->private_impl.f_has_nclx) {
+  if (index->primary && e->private_impl.f_has_nclx) {
     // Draft 3.2.3.1: unspecified (2) permits the container to supply
     // a value, while full range has no such unspecified exception.
     if (wuffs_av2__entry__check_colour(e,p,t,m,f).repr) return false;
@@ -693,8 +909,9 @@ bool av2_carrier_aspect(const struct av2_carrier* index, uint32_t presentation_r
   }
   // The direct pasp applies only to this sample description. Never use
   // the primary description when the active one specifies no spacing.
+  if (!index->primary) return true;
   const struct ac_index* ix = (const struct ac_index*)index;
-  uint32_t rank = ix->events[presentation_rank].decode_ordinal;
+  uint32_t rank = index->rows[presentation_rank].decode_ordinal;
   const struct ac_desc* d = &ix->desc[ix->samples[rank].desc];
   if (d->sar_num) {
     if (*num && ((uint64_t)*num * d->sar_den != (uint64_t)*den * d->sar_num)) return false;
@@ -843,19 +1060,16 @@ static ac_status ac_iso(mp4_index* movie, struct ac_index* ix, uint64_t id,
 }
 
 static ac_status ac_sequence(struct av2_carrier_reader* r, const struct ac_slot* slot,
-                             wuffs_base__slice_u8 payload, const char** detail) {
+                             const wuffs_av2__sequence_header* seq, const char** detail) {
   const struct ac_index* ix = r->index;
-  wuffs_av2__sequence_header seq = {0};
-  AC_PARSE(wuffs_av2__sequence_header__parse(&seq,payload));
-#define AC_H(name) seq.private_impl.f_##name
+#define AC_H(name) seq->private_impl.f_##name
   if (!AC_H(valid)) return ac_fail(detail,"Invalid AV2 sequence header.");
-  if (AC_H(seq_max_mlayer_cnt) != 1) return ac_limit(detail,"Multiple AV2 embedded layers.");
   r->max_width = 1u + AC_H(max_frame_width_minus_1);
   r->max_height = 1u + AC_H(max_frame_height_minus_1);
   if (ix->pub.kind == AV2_ISO) {
     const wuffs_av2__entry* e = &ix->desc[slot->desc].metadata;
-    AC_PARSE(wuffs_av2__entry__check_sequence(e,AC_H(seq_profile_idc),AC_H(seq_level_idx),
-        AC_H(seq_tier),AC_H(num_planes),AC_H(bit_depth)));
+    AC_PARSE(wuffs_av2__entry__check_layer_sequence(e,AC_H(seq_profile_idc),AC_H(seq_level_idx),
+        AC_H(seq_tier),AC_H(num_planes),AC_H(bit_depth),ix->pub.primary));
     // Colour comes from the effective output, including any activated
     // LCR/OPS. It cannot be inferred from this sequence header alone.
     AC_PARSE(wuffs_av2__carrier_timing__sequence(&r->timing,slot->desc+1,AC_H(seq_profile_idc),
@@ -871,8 +1085,21 @@ static ac_status ac_unit(struct av2_carrier_reader* r, const struct av2_event* r
                          const struct ac_slot* slot, const uint8_t* body, size_t n,
                          vp9_play_continue live, void* context, const char** detail) {
   wuffs_av2__transport* t = &r->transport;
+  const struct av2_carrier* ix = &r->index->pub;
   uint32_t first = 0;
-  bool header = false;
+  wuffs_av2__sequence_route__begin_unit(&r->route);
+  bool coded = false;
+  uint32_t first_kept = 0;
+  r->selected = false;
+  r->restart = false;
+  if (r->opening && (ix->point.global_set < 16 || ix->point.local_set < 16)) {
+    r->points = calloc(1,sizeof *r->points);
+    if (!r->points) return ac_fail(detail,"Cannot allocate AV2 operating point inspector.");
+    wuffs_av2__decoder__set_strict_obu_order(r->points,true);
+    AC_PARSE(wuffs_av2__decoder__select_xlayer(r->points,ix->xlayer));
+    AC_PARSE(wuffs_av2__decoder__select_operating_point(r->points,
+        ix->point.global_set,ix->point.global_index,ix->point.local_set,ix->point.local_index));
+  }
   for (size_t pos = 0; pos < n; ) {
     AC_POLL();
     AC_PARSE(wuffs_av2__transport__next(t,AC_U8(body,n),pos));
@@ -881,23 +1108,62 @@ static ac_status ac_unit(struct av2_carrier_reader* r, const struct av2_event* r
     unsigned k = t->private_impl.f_kind;
     if (end <= pos || end > n || start > end) return ac_fail(detail,"Invalid AV2 OBU extent.");
     if ((!pos) != (k == 2)) return ac_limit(detail,"Expected a single delimited AV2 unit.");
-    if (t->private_impl.f_xlayer != 0 && t->private_impl.f_xlayer != 31)
-      return ac_limit(detail,"Multiple AV2 extended layers.");
-    if (k == 1) {
-      if (header || first) return ac_limit(detail,"Multiple active AV2 sequence headers.");
-      ac_status s = ac_sequence(r,slot,AC_U8(body+start,end-start),detail);
-      if (s != VP9_VIDEO_COMPLETE) return s;
-      header = true;
+    uint32_t type = wuffs_av2__transport__coded_type(t);
+    if (r->points) {
+      uint64_t header_start = t->private_impl.f_header;
+      if (header_start >= end) return ac_fail(detail,"Invalid AV2 OBU header.");
+      AC_PARSE(wuffs_av2__decoder__scan_operating_point(r->points,
+          AC_U8(body+header_start,end-header_start)));
     }
-    if (!first) first = wuffs_av2__transport__coded_type(t);
+    coded |= type != 0;
+    if (t->private_impl.f_xlayer != ix->xlayer) {
+      pos = (size_t)end;
+      continue;
+    }
+    if (k == 1) {
+      if (first) return ac_fail(detail,"Misplaced AV2 sequence header.");
+      wuffs_av2__sequence_header seq = {0};
+      AC_PARSE(wuffs_av2__sequence_header__parse(&seq,AC_U8(body+start,end-start)));
+      uint32_t id = seq.private_impl.f_seq_header_id;
+      if (id >= 16 || !seq.private_impl.f_valid) return ac_fail(detail,"Invalid AV2 sequence header.");
+      r->headers[id] = seq;
+      r->header_end[id] = end;
+      wuffs_av2__sequence_route__receive(&r->route,id);
+    } else if (k == 3 || (!first && type == 1)) {
+      AC_PARSE(wuffs_av2__sequence_route__resolve(&r->route,AC_U8(body+start,end-start),k==3));
+    }
+    // A non-key cannot activate another sequence. A repeated copy of
+    // the current one can still accompany a new ISO sample description.
+    if (!first && type && (type == 1 || (ix->kind == AV2_ISO && r->max_width &&
+        r->timing.private_impl.f_description != slot->desc+1))) {
+      uint32_t id = r->route.private_impl.f_active;
+      if (id >= 16) return ac_fail(detail,"Invalid active AV2 sequence header.");
+      if (ix->kind == AV2_ISO && !(r->route.private_impl.f_received & (1u << id)) &&
+          (row->sync || r->timing.private_impl.f_description != slot->desc+1))
+        return ac_fail(detail,"AV2 restart requires earlier sequence metadata.");
+      ac_status s = ac_sequence(r,slot,&r->headers[id],detail);
+      if (s != VP9_VIDEO_COMPLETE) return s;
+    }
+    if (!first) first = type;
+    if (type && (!r->points || wuffs_av2__decoder__point_includes_frame(r->points))) {
+      if (!first_kept) first_kept = type;
+      if (t->private_impl.f_mlayer == ix->mlayer) r->selected = true;
+    }
     pos = (size_t)end;
   }
-  if (!first) return ac_limit(detail,"No supported coded AV2 frame in temporal unit.");
-  if (row->sync && first != 1) return ac_fail(detail,"AV2 restart does not start with a closed key.");
-  if (row->sync && !header && !r->max_width)
+  if (!coded) return ac_limit(detail,"No supported coded AV2 frame in temporal unit.");
+  if (!ix->layered && !r->selected) return ac_limit(detail,"Missing selected AV2 layer.");
+  if (row->sync && first != 1 && (!ix->layered || ix->kind == AV2_ISO) && first)
+    return ac_fail(detail,"AV2 restart does not start with a closed key.");
+  if (row->sync && first && !r->max_width)
     return ac_limit(detail,"AV2 restart requires earlier sequence metadata.");
+  r->restart = row->sync && r->route.private_impl.f_restart && first == 1 && first_kept == 1;
   if (r->index->pub.kind == AV2_ISO) {
-    AC_PARSE(wuffs_av2__carrier_timing__accept(&r->timing,slot->desc+1,row->sync,!slot->shifted));
+    // ISO §3.3.5 covers the coded X layers present in this sample.
+    // An absent X needs no local header and cannot be a view restart.
+    // Still validate description continuity and the sample clock.
+    bool local_sync = row->sync && first != 0;
+    AC_PARSE(wuffs_av2__carrier_timing__accept(&r->timing,slot->desc+1,local_sync,!slot->shifted));
   }
   return VP9_VIDEO_COMPLETE;
 }
@@ -905,6 +1171,7 @@ static ac_status ac_unit(struct av2_carrier_reader* r, const struct av2_event* r
 void av2_carrier_end(struct av2_carrier_reader* r) {
   if (!r) return;
   matroska_frame_decoder_free(&r->frame);
+  free(r->points);
   free(r->packet);
   free(r->input);
   free(r);
@@ -940,8 +1207,8 @@ ac_status av2_carrier_begin(FILE* file, const struct av2_carrier* index,
   if (!detail || !out) return VP9_VIDEO_ERROR;
   *out = NULL;
   *detail = NULL;
-  if (!index || first_decode >= index->count ||
-      !index->rows[index->display_ordinal[first_decode]].sync)
+  if (!index || first_decode >= index->units ||
+      !((const struct ac_index*)index)->events[index->display_ordinal[first_decode]].sync)
     return ac_fail(detail,"Invalid AV2 restart position.");
   if (!av2_carrier_same_file(file,index)) return ac_fail(detail,"AV2 source changed.");
   struct av2_carrier_reader* r = calloc(1,sizeof *r);
@@ -959,7 +1226,7 @@ ac_status av2_carrier_read(struct av2_carrier_reader* r, uint32_t decode, const 
   *bytes = NULL;
   *size = 0;
   *detail = NULL;
-  if (!r || r->failed || decode != r->next || decode >= r->index->pub.count)
+  if (!r || r->failed || decode != r->next || decode >= r->index->pub.units)
     return ac_fail(detail,"Invalid AV2 decode cursor.");
   r->failed = true;
   AC_POLL();
@@ -991,6 +1258,10 @@ ac_status av2_carrier_read(struct av2_carrier_reader* r, uint32_t decode, const 
     if (err) return ac_fail(detail,err);
   }
   if (!body || !len || len > ix->pub.packet_bytes) return ac_fail(detail,"Invalid AV2 packet size.");
+  if (r->opening && !ix->pub.views) {
+    ac_status choose = ac_views(r->opening,AC_U8(body,len),live,context,detail);
+    if (choose != VP9_VIDEO_COMPLETE) return choose;
+  }
   ac_status status = ac_unit(r,row,slot,body,len,live,context,detail);
   if (status != VP9_VIDEO_COMPLETE) return status;
   AC_POLL();
@@ -1001,18 +1272,62 @@ ac_status av2_carrier_read(struct av2_carrier_reader* r, uint32_t decode, const 
   return VP9_VIDEO_COMPLETE;
 }
 
-ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t track,
-                            struct av2_carrier** out, vp9_play_continue live, void* context,
-                            const char** detail) {
+// Retain the complete coded directory. Even an unselected layer may
+// refresh a reference used later. Only compact presentation events.
+static ac_status ac_pictures(struct ac_index* ix, struct av2_carrier_reader* r,
+                             vp9_play_continue live, void* context, const char** detail) {
+  const uint32_t units = ix->pub.units;
+  struct av2_event* pictures = calloc(units,sizeof *pictures);
+  if (!pictures) return ac_fail(detail,"Cannot allocate AV2 layer timeline.");
+  ix->pictures = pictures;
+  for (uint32_t d = 0; d < units; d++) {
+    if (d) {
+      const uint8_t* packet = NULL;
+      size_t size = 0;
+      ac_status s = av2_carrier_read(r,d,&packet,&size,live,context,detail);
+      if (s != VP9_VIDEO_COMPLETE) return s;
+    }
+    if (r->selected) {
+      uint32_t p = ix->display[d];
+      pictures[p] = ix->events[p];
+      pictures[p].sync = r->restart;
+    }
+  }
+  if (!pictures[0].sync) return ac_limit(detail,"AV2 view has no initial reset.");
+  uint32_t count = 0, anchor = 0;
+  for (uint32_t i = 0; i < units; i++) {
+    if (!(i & 1023)) AC_POLL();
+    if (pictures[i].limit <= pictures[i].pts) continue;
+    if (pictures[i].sync) anchor = count;
+    if (count) pictures[count-1].limit = pictures[i].pts;
+    pictures[count] = pictures[i];
+    pictures[count++].anchor = anchor;
+  }
+  pictures[count-1].limit = ix->events[units-1].limit;
+  ix->pub.count = count;
+  ix->pub.rows = pictures;
+  return VP9_VIDEO_COMPLETE;
+}
+
+static ac_status ac_open_view(FILE* file, enum av2_carrier_kind kind, uint64_t track, uint32_t view,
+                              const struct av2_point* point, struct av2_carrier** out,
+                              vp9_play_continue live, void* context, const char** detail) {
   if (!out || !detail) return VP9_VIDEO_ERROR;
   *out = NULL;
   *detail = NULL;
   AC_POLL();
   if (kind < AV2_ISO || kind > AV2_LE32 || (kind >= AV2_IVF && track))
     return ac_limit(detail,"Unsupported AV2 carrier or track.");
+  if (point && (point->global_set > 16 || point->local_set > 16 ||
+                point->global_index > 6 || point->local_index > 6))
+    return ac_limit(detail,"Invalid AV2 operating point selection.");
   struct ac_index* ix = calloc(1,sizeof *ix);
   if (!ix) return ac_fail(detail,"Cannot allocate AV2 index.");
   ix->pub.kind = kind;
+  ix->pub.view = view ? view : 1;
+  ix->pub.point = point ? *point : (struct av2_point){16,0,16,0};
+  ix->pub.layered = ix->pub.point.global_set < 16 || ix->pub.point.local_set < 16;
+  ix->timing_layers = 1;
   ix->pub.primaries = ix->pub.transfer = ix->pub.matrix = 2;
   ix->pub.sar_num = ix->pub.sar_den = 1;
   ix->pub.display[0] = ix->pub.display[4] = 65536;
@@ -1042,6 +1357,7 @@ ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t trac
       free(window);
     }
   }
+  ix->pub.units = ix->pub.count;
   if (status == VP9_VIDEO_COMPLETE) status = ac_order(ix,live,context,detail);
   if (status == VP9_VIDEO_COMPLETE) {
     struct av2_carrier_reader* r = NULL;
@@ -1049,9 +1365,11 @@ ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t trac
     if (status == VP9_VIDEO_COMPLETE) {
       const uint8_t* packet = NULL;
       size_t size = 0;
+      r->opening = ix;
       status = av2_carrier_read(r,0,&packet,&size,live,context,detail);
+      r->opening = NULL;
       if (status == VP9_VIDEO_COMPLETE) {
-        ac_group_setup(ix,AC_U8(packet,size));
+        if (!ix->pub.layered) ac_group_setup(ix,AC_U8(packet,size));
         ix->pub.max_width = r->max_width;
         ix->pub.max_height = r->max_height;
         if (!ix->pub.width) ix->pub.width = r->max_width;
@@ -1060,6 +1378,7 @@ ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t trac
           ix->first = r->timing;
           ix->have_first = true;
         }
+        if (ix->pub.layered) status = ac_pictures(ix,r,live,context,detail);
       }
     }
     av2_carrier_end(r);
@@ -1069,6 +1388,12 @@ ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t trac
   if (status == VP9_VIDEO_COMPLETE) *out = &ix->pub;
   else av2_carrier_free(&ix->pub);
   return status;
+}
+
+ac_status av2_carrier_open(FILE* file, enum av2_carrier_kind kind, uint64_t track,
+                            struct av2_carrier** out, vp9_play_continue live, void* context,
+                            const char** detail) {
+  return ac_open_view(file,kind,track,0,NULL,out,live,context,detail);
 }
 #undef AC_PARSE
 #undef AC_INIT

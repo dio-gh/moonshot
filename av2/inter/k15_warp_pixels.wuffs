@@ -42,6 +42,7 @@ pri func inter_warp.section!(src: roslice base.u8, stride: base.u32,
     var dot : base.u32
     var weight : base.u32
     var r : roslice base.u8
+    var p : roslice base.u8
     var o : slice base.u8
     var v : base.u32
     cx = ((args.x + (args.n >> 1)) << this.sx) as base.i64
@@ -91,29 +92,72 @@ pri func inter_warp.section!(src: roslice base.u8, stride: base.u32,
             } else {
                 phase = this.phase(frac: frac, r: ((j.min(no_more_than: 14)) as base.i64) - 7, c: (i as base.i64) - 4, vertical: false)
             }
-            dot = 0
-            t = 0
-            while t < 8 {
-                if args.n == 4 {
-                    if (t >= 6) or (phase > 64) {
-                        break
-                    }
-                    weight = MC_EXT[phase][t]
-                } else {
-                    weight = MC_WARP[phase][t]
-                }
-                x = (((q >> 16) & 0xFFFF_FFFF) as base.u32) ~mod+ t
-                x = x ~sat- (0x8000_0000 ~mod+ border)
-                x = x.max(no_less_than: this.first[0])
-                x = x.min(no_more_than: this.last[0])
-                off = (x as base.u64) * 2
-                if (off >= r.length()) or ((off + 1) >= r.length()) {
+            // For an interior tap window the horizontal clamps are
+            // identities. Check the first and last column before doing
+            // one contiguous read per tap. Subtract the bias only after
+            // checking it, so negative coordinates keep the edge path.
+            x = ((q >> 16) & 0xFFFF_FFFF) as base.u32
+            if (args.n == 8) and (x >= 0x8000_0003) and
+                    ((x ~sat- 0x8000_0003) >= this.first[0]) and
+                    (((x ~sat- 0x8000_0003) + 7) <= this.last[0]) {
+                off = ((x ~sat- 0x8000_0003) as base.u64) * 2
+                if off > r.length() {
                     return "#bad AV2 prediction"
                 }
-                v = r[off] as base.u32
-                v |= (r[off + 1] as base.u32) << 8
-                dot ~mod+= v ~mod* weight
-                t += 1
+                p = r[off ..]
+                if p.length() < 16 {
+                    return "#bad AV2 prediction"
+                }
+                dot = (p[0 .. 2].peek_u16le() as base.u32) ~mod* MC_WARP[phase][0]
+                dot ~mod+= (p[2 .. 4].peek_u16le() as base.u32) ~mod* MC_WARP[phase][1]
+                dot ~mod+= (p[4 .. 6].peek_u16le() as base.u32) ~mod* MC_WARP[phase][2]
+                dot ~mod+= (p[6 .. 8].peek_u16le() as base.u32) ~mod* MC_WARP[phase][3]
+                dot ~mod+= (p[8 .. 10].peek_u16le() as base.u32) ~mod* MC_WARP[phase][4]
+                dot ~mod+= (p[10 .. 12].peek_u16le() as base.u32) ~mod* MC_WARP[phase][5]
+                dot ~mod+= (p[12 .. 14].peek_u16le() as base.u32) ~mod* MC_WARP[phase][6]
+                dot ~mod+= (p[14 .. 16].peek_u16le() as base.u32) ~mod* MC_WARP[phase][7]
+            } else if (args.n == 4) and (phase <= 64) and (x >= 0x8000_0002) and
+                    ((x ~sat- 0x8000_0002) >= this.first[0]) and
+                    (((x ~sat- 0x8000_0002) + 5) <= this.last[0]) {
+                off = ((x ~sat- 0x8000_0002) as base.u64) * 2
+                if off > r.length() {
+                    return "#bad AV2 prediction"
+                }
+                p = r[off ..]
+                if p.length() < 12 {
+                    return "#bad AV2 prediction"
+                }
+                dot = (p[0 .. 2].peek_u16le() as base.u32) ~mod* MC_EXT[phase][0]
+                dot ~mod+= (p[2 .. 4].peek_u16le() as base.u32) ~mod* MC_EXT[phase][1]
+                dot ~mod+= (p[4 .. 6].peek_u16le() as base.u32) ~mod* MC_EXT[phase][2]
+                dot ~mod+= (p[6 .. 8].peek_u16le() as base.u32) ~mod* MC_EXT[phase][3]
+                dot ~mod+= (p[8 .. 10].peek_u16le() as base.u32) ~mod* MC_EXT[phase][4]
+                dot ~mod+= (p[10 .. 12].peek_u16le() as base.u32) ~mod* MC_EXT[phase][5]
+            } else {
+                dot = 0
+                t = 0
+                while t < 8 {
+                    if args.n == 4 {
+                        if (t >= 6) or (phase > 64) {
+                            break
+                        }
+                        weight = MC_EXT[phase][t]
+                    } else {
+                        weight = MC_WARP[phase][t]
+                    }
+                    x = (((q >> 16) & 0xFFFF_FFFF) as base.u32) ~mod+ t
+                    x = x ~sat- (0x8000_0000 ~mod+ border)
+                    x = x.max(no_less_than: this.first[0])
+                    x = x.min(no_more_than: this.last[0])
+                    off = (x as base.u64) * 2
+                    if (off >= r.length()) or ((off + 1) >= r.length()) {
+                        return "#bad AV2 prediction"
+                    }
+                    v = r[off] as base.u32
+                    v |= (r[off + 1] as base.u32) << 8
+                    dot ~mod+= v ~mod* weight
+                    t += 1
+                }
             }
             this.tmp[j.min(no_more_than: 14)][i & 7] = (((dot ~mod+ 4) ^ 0x8000_0000) >> 3) ~mod- 0x1000_0000
             q ~mod+= dx as base.u64

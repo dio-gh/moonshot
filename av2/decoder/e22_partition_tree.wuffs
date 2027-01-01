@@ -107,11 +107,40 @@ pri func decoder.tp_decode_partition!(src: roslice base.u8, workbuf: slice base.
     var steps : base.u32
     var nstage : base.u32
 
-    this.tile.ps_sp = 0
-    status = this.tp_ps_push!(r: args.r, c: args.c, bsize: this.tile.sb_size, parent: BLOCK_INVALID,
-            coff: false, hasc: true, esdp: args.esdp)
-    if not status.is_ok() {
-        return status
+    // Resume after the leaf’s mode symbols. The saved partition
+    // stack and step bound are still live. The SDP chroma continuation
+    // also restores the tree and region on its way out.
+    if this.pq.resume {
+        if this.tile.ps_sp == 0 {
+            return "#bad AV2 call sequence"
+        }
+        i = this.tile.ps_sp - 1
+        steps = this.pq.steps
+        this.pq.resume = false
+        status = this.tp_finish_block!(src: args.src, workbuf: args.workbuf, frame: args.frame)
+        if not status.is_ok() {
+            return status
+        }
+        if this.pq.sdp {
+            this.pq.sdp = false
+            this.tile.tree_type = SHARED_PART
+            this.tile.plane_start = 0
+            this.tile.plane_end = this.tile.num_planes
+            this.tile.region_type = MIXED_REGION
+        } else {
+            status = this.tp_partition_leave!(src: args.src, workbuf: args.workbuf, frame: args.frame, i: i)
+            if not status.is_ok() {
+                return status
+            }
+        }
+        this.tile.ps_sp = i as base.u32
+    } else {
+        this.tile.ps_sp = 0
+        status = this.tp_ps_push!(r: args.r, c: args.c, bsize: this.tile.sb_size, parent: BLOCK_INVALID,
+                coff: false, hasc: true, esdp: args.esdp)
+        if not status.is_ok() {
+            return status
+        }
     }
     while this.tile.ps_sp > 0 {
         // Each superblock has at most (256 / 4)^2 blocks; bound the work.
@@ -119,6 +148,7 @@ pri func decoder.tp_decode_partition!(src: roslice base.u8, workbuf: slice base.
         if steps > 0x10_0000 {
             return "#bad AV2 bitstream"
         }
+        this.pq.steps = steps
         i = this.tile.ps_sp - 1
         stage = this.tile.ps_stage[i]
         r = this.tile.ps_r[i]
@@ -549,6 +579,9 @@ pri func decoder.tp_partition_leave!(src: roslice base.u8, workbuf: slice base.u
         this.tile.avail_l = this.tile.is_inside_minus(r: r, c: c, dr: 0, dc: 1)
         status = this.tp_decode_block!(src: args.src, workbuf: args.workbuf, frame: args.frame,
                 r: r, c: c, sub_size: bsize)
+        if status == "@AV2 prefilter pending" {
+            this.pq.sdp = true
+        }
         if not status.is_ok() {
             return status
         }

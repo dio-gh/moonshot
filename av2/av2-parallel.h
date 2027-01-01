@@ -21,6 +21,8 @@ struct av2_parallel {
   CONDITION_VARIABLE ready, done;
   struct av2_helper helpers[AV2_LANE_LIMIT - 1];
   unsigned requested, created;
+  struct av2_inter_lane* inter_lanes;
+  bool inter_disabled;
   bool stopping;
   // Only touched under lock. A claimed job holds a lease on context
   // until its callback returns and it retires under the same lock.
@@ -155,6 +157,70 @@ static wuffs_base__status av2_parallel_join(struct av2_parallel* p,
   return cancelled ? wuffs_base__make_status(av2_parallel_cancelled) : result;
 }
 
+// Prediction and reconstruction jobs share the existing pool with
+// postfilters. Only the owner advances entropy and frame state. Each
+// lane owns a decoder for scratch and a single bounded packet. See
+// p01_prefilter.wuffs for the descriptor size and independence checks.
+struct av2_inter_lane {
+  wuffs_av2__decoder receiver;
+  uint8_t bytes[197120];
+};
+struct av2_inter_batch {
+  struct av2_inter_lane* lanes;
+  wuffs_av2__decoder* owner;
+  wuffs_base__slice_u8 dst, work;
+};
+
+static wuffs_base__status av2_inter_task(void* p, unsigned lane, unsigned job) {
+  struct av2_inter_batch* b = (struct av2_inter_batch*)p;
+  struct av2_inter_lane* w = &b->lanes[lane];
+  size_t n = wuffs_av2__decoder__prefilter_len(b->owner, job);
+  if (!n || n > sizeof w->bytes)
+    return wuffs_base__make_status(wuffs_av2__error__bad_av2_call_sequence);
+  wuffs_base__slice_u8 bytes = wuffs_base__make_slice_u8(w->bytes, n);
+  wuffs_base__status st = wuffs_av2__decoder__prefilter_copy(b->owner, bytes, job, b->dst);
+  if (st.repr) return st;
+  return wuffs_av2__decoder__prefilter_execute(&w->receiver, bytes, b->dst, b->work);
+}
+
+// Provision before opting in, so allocation failure can leave ordinary
+// serial block processing and parallel postfiltering available.
+static bool av2_inter_init(struct av2_parallel* p) {
+  if (p->inter_lanes) return true;
+  if (p->requested > AV2_LANE_LIMIT) return false;
+  struct av2_inter_lane* lanes = (struct av2_inter_lane*)calloc(p->requested, sizeof(*lanes));
+  if (!lanes) return false;
+  for (unsigned i = 0; i < p->requested; ++i) {
+    wuffs_av2__inter_filter* mc = &lanes[i].receiver.private_data.f_mc;
+    if (wuffs_av2__inter_filter__initialize(mc, sizeof *mc, WUFFS_VERSION, 0).repr) {
+      free(lanes);
+      return false;
+    }
+  }
+  p->inter_lanes = lanes;
+  return true;
+}
+
+static wuffs_base__status av2_inter_release(struct av2_parallel* p,
+    wuffs_av2__decoder* d, wuffs_base__slice_u8 src, wuffs_base__slice_u8 dst,
+    wuffs_base__slice_u8 work, bool (*keep_going)(void*), void* context) {
+  unsigned n = wuffs_av2__decoder__prefilter_count(d);
+  wuffs_base__status st = wuffs_base__make_status(NULL);
+  struct av2_inter_batch batch = { p->inter_lanes, d, dst, work };
+  if (!n || n > 32 || !batch.lanes) {
+    st = wuffs_base__make_status(wuffs_av2__error__bad_av2_call_sequence);
+  } else if (keep_going && !keep_going(context)) {
+    st = wuffs_base__make_status(av2_parallel_cancelled);
+  } else if (n == 1) {
+    st = av2_inter_task(&batch, 0, 0);
+  } else if (av2_parallel_submit(p, n, av2_inter_task, &batch)) {
+    st = av2_parallel_join(p, keep_going, context);
+  } else {
+    st = wuffs_base__make_status(wuffs_av2__error__bad_av2_call_sequence);
+  }
+  return wuffs_av2__decoder__prefilter_join(d, src, dst, work, st);
+}
+
 static void av2_parallel_destroy(struct av2_parallel* p) {
   if (!p) return;
   AcquireSRWLockExclusive(&p->lock);
@@ -167,6 +233,7 @@ static void av2_parallel_destroy(struct av2_parallel* p) {
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
   }
+  free(p->inter_lanes);
   free(p);
 }
 
@@ -197,7 +264,18 @@ static wuffs_base__status av2_parallel_step(
     wuffs_base__status st = wuffs_av2__decoder__post_enable(d);
     if (st.repr) return st;
   }
+  if (p && !p->inter_disabled && wuffs_av2__decoder__prefilter_ready(d)) {
+    if (av2_inter_init(p)) {
+      wuffs_base__status st = wuffs_av2__decoder__prefilter_enable(d);
+      if (st.repr) return st;
+    } else {
+      p->inter_disabled = true;
+    }
+  }
   wuffs_base__status result = wuffs_av2__decoder__feed_step(d, src, store, work, last);
+  while (result.repr == wuffs_av2__note__av2_prefilter_pending) {
+    result = av2_inter_release(p, d, src, store, work, keep_going, context);
+  }
   while (result.repr == wuffs_av2__note__av2_postfilter_pending) {
     struct av2_parallel_post batch = { d, store, work };
     unsigned count = d->private_data.f_pf.private_impl.f_jobs;

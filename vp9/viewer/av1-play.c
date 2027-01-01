@@ -55,6 +55,7 @@ struct av1_play_index {
   size_t capacity;
   size_t anchor_count;
   size_t anchor_capacity;
+  bool annex_b;
 };
 
 struct av1_reverse_cache {
@@ -257,7 +258,7 @@ static const char* on_header(sequence_host* host, uint64_t packet, int64_t pts, 
   if (b->track.item_width && (b->track.item_width != w || b->track.item_height != h)) {
     return "AVIF item dimensions disagree with the AV1 picture.";
   }
-  if (b->shown) return "Multiple shown pictures in one WebM packet are unsupported.";
+  if (b->shown) return "Multiple shown pictures in one AV1 packet are unsupported.";
   b->shown = true;
   struct av1_play_index* idx = b->scan;
 #ifdef BRIDGE_PREROLL
@@ -500,6 +501,9 @@ static void discard_av1_host(sequence_host* host) {
   free(host->reader);
   free(host->sequence.data);
   free(host->key_input.data);
+#ifdef WUFFS_VIEWER_IVF
+  free(host->annex_packet.data);
+#endif
   free(host->work.data);
 #ifdef BRIDGE_GRAIN
   free(host->display.data);
@@ -572,6 +576,39 @@ static bool take_pending_seek(sequence_host* h, struct av1_bridge* b) {
   return use;
 }
 
+#ifdef WUFFS_VIEWER_IVF
+// Some writers wrap an entire Annex B temporal unit in a record. Give
+// ordinary AV1 priority. Only change framing at the very first record,
+// after its low-overhead OBU prefix fails and a full nested Annex B
+// parse succeeds. Indexed seeks reuse this decision, even for small
+// records that would be ambiguous in isolation.
+static bool av1_ivf_packet(sequence_host* host, wuffs_base__slice_u8* input, uint64_t packet) {
+  struct av1_bridge* b = host->player;
+  if (!packet && !b->seek) {
+    wuffs_av1__obu_framer framer;
+    init_framer(&framer);
+    if (!wuffs_av1__obu_framer__next(&framer, *input, 0).repr) return true;
+  } else if (b->seek ? !b->seek->annex_b : !host->annex_packet.data) {
+    return true;
+  }
+  if (!reserve_bytes(&host->annex_packet, input->len)) {
+    b->error = "Cannot allocate the AV1 Annex B packet buffer.";
+    return false;
+  }
+  wuffs_base__slice_u8 dst = wuffs_base__make_slice_u8(host->annex_packet.data, input->len);
+  wuffs_av1__annex_b_reader adapter;
+  if (wuffs_av1__annex_b_reader__initialize(&adapter, sizeof adapter, WUFFS_VERSION, 0).repr ||
+      wuffs_av1__annex_b_reader__record(&adapter, *input, dst, !packet).repr) {
+    b->error = "Invalid AV1 temporal unit in IVF.";
+    return false;
+  }
+  if (b->scan) b->scan->annex_b = true;
+  *input = wuffs_base__make_slice_u8(dst.ptr,
+      (size_t)wuffs_av1__annex_b_reader__packet_size(&adapter));
+  return true;
+}
+#endif
+
 static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t packet,
                            int64_t pts, const struct vp9_packet_location* location) {
   sequence_host* host = opaque;
@@ -616,7 +653,11 @@ static bool process_packet(void* opaque, uint8_t* data, size_t size, uint64_t pa
   b->header_seen = b->shown = b->inband = false;
   b->cost_count = 0;
   double begin = picture_costs_file ? picture_costs_now() : 0;
-  bool okay = sequence_packet(host, wuffs_base__make_slice_u8(data, size), packet, pts, false);
+  wuffs_base__slice_u8 input = wuffs_base__make_slice_u8(data, size);
+#ifdef WUFFS_VIEWER_IVF
+  if (location->ivf && !av1_ivf_packet(host, &input, packet)) return false;
+#endif
+  bool okay = sequence_packet(host, input, packet, pts, false);
   if (picture_costs_file) {
     b->cost_types[b->cost_count] = 0;
     picture_costs_note('a', b->cost_count ? b->cost_types : "-", size, picture_costs_now() - begin);
@@ -702,6 +743,7 @@ static enum vp9_video_result run(FILE* source, unsigned threads, struct av1_brid
   }
   if (b->error) *detail = b->error;
   else if (host.error) *detail = host.error;
+  else if (b->track.extraction_error) *detail = b->track.extraction_error;
   else if (result == VP9_VIDEO_NO_TRACK) *detail = "No AV1 video track.";
 #ifdef BRIDGE_RECOVERY
   if (result == VP9_VIDEO_COMPLETE && host.recovery_slots) {

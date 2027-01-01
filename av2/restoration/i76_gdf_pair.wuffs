@@ -1,7 +1,7 @@
-// AV2 §7.20. GDF pair tables for the wide luma stripe kernel.
+// AV2 §7.20. GDF pair tables for the luma stripe and single-block kernels.
 // The selector for a tap is the two-byte offset 2*class. The selector
 // for a weight pair is the four-byte offset 4*class.
-// A failed table lookup always disables apply_run_gdf! via run_gdf_cfg_ok.
+// A failed table lookup always disables both paths via run_gdf_cfg_ok.
 pri func lr_filter.gdf_pair_setup!() {
     var p : base.u32[..= 9]
     var j : base.u32[..= 8]
@@ -14,6 +14,7 @@ pri func lr_filter.gdf_pair_setup!() {
     var d : base.u32[..= 32]
     var w : base.u64
 
+    choose gdf_block = [gdf_block_sse42, gdf_block]
     choose gdf_pair = [gdf_pair_sse42, gdf_pair]
     if this.run_gdf_cfg_ok() {
         while p < 9 {
@@ -103,7 +104,7 @@ pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) ba
     var c2 : base.u32[..= 3]
     var c3 : base.u32[..= 3]
     var px : base.u32[..= 296]
-    var i : base.u32[..= 1262]
+    var i : base.u64[..= 1262]
     var j : base.u32[..= 8]
     var k : base.u32[..= 9]
     var kk : base.u32[..= 16]
@@ -140,7 +141,9 @@ pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) ba
             wmask1 = v.make_m128i_multiple_u32(
                     a00: 0x03020100 + (c2 * 0x04040404), a01: 0x03020100 + (c2 * 0x04040404),
                     a02: 0x03020100 + (c3 * 0x04040404), a03: 0x03020100 + (c3 * 0x04040404))
-            i = 486 + px
+            // Use one address-sized index for the eight adjacent samples.
+            // This lets the compiler combine their loads on x86-64.
+            i = (486 + px) as base.u64
             center = v.make_m128i_multiple_u16(
                     a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
                     a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
@@ -165,13 +168,13 @@ pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) ba
                 e = LRR_GDF_E[kk + 0].min(no_more_than: 480)
                 a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 0])._mm_shuffle_epi8(b: amask)
                 lo = zero._mm_sub_epi16(b: a)
-                i = (486 - e) + px
+                i = ((486 - e) + px) as base.u64
                 l = v.make_m128i_multiple_u16(
                         a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
                         a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
                         a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
                         a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
-                i = (486 + e) + px
+                i = ((486 + e) + px) as base.u64
                 r = v.make_m128i_multiple_u16(
                         a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
                         a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
@@ -183,13 +186,13 @@ pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) ba
                 e = LRR_GDF_E[kk + 1].min(no_more_than: 480)
                 a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 1])._mm_shuffle_epi8(b: amask)
                 lo = zero._mm_sub_epi16(b: a)
-                i = (486 - e) + px
+                i = ((486 - e) + px) as base.u64
                 l = v.make_m128i_multiple_u16(
                         a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
                         a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
                         a04: this.gdf_patch[i + 4], a05: this.gdf_patch[i + 5],
                         a06: this.gdf_patch[i + 6], a07: this.gdf_patch[i + 7])
-                i = (486 + e) + px
+                i = ((486 + e) + px) as base.u64
                 r = v.make_m128i_multiple_u16(
                         a00: this.gdf_patch[i + 0], a01: this.gdf_patch[i + 1],
                         a02: this.gdf_patch[i + 2], a03: this.gdf_patch[i + 3],
@@ -242,6 +245,213 @@ pri func lr_filter.gdf_pair_sse42!(hq: base.u32[..= 1], nc: base.u32[..= 64]) ba
             }
             s21.store_slice128!(a: out)
         }
+    }
+    return true
+}
+
+// §7.20.5, first 18 terms for a single luma MI, including when a
+// Wiener filter supplies the restored value. The 16x16 patch contains
+// the original masked samples. The Wiener result is used only later.
+pri func lr_filter.gdf_block!() base.bool,
+        choosy,
+{
+    return false
+}
+
+// Each vector holds two rows of four samples. One class per 2x2 group
+// means the weights are identical for the two rows. The packed tables
+// use the same pairs of taps as the longer luma runs.
+pri func lr_filter.gdf_block_sse42!() base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var zero : base.x86_m128i
+    var mn : base.x86_m128i
+    var mx : base.x86_m128i
+    var center : base.x86_m128i
+    var amask : base.x86_m128i
+    var wmask : base.x86_m128i
+    var a : base.x86_m128i
+    var lo : base.x86_m128i
+    var l : base.x86_m128i
+    var r : base.x86_m128i
+    var d0 : base.x86_m128i
+    var d1 : base.x86_m128i
+    var dl : base.x86_m128i
+    var dh : base.x86_m128i
+    var wt : base.x86_m128i
+    var s00 : base.x86_m128i
+    var s01 : base.x86_m128i
+    var s10 : base.x86_m128i
+    var s11 : base.x86_m128i
+    var s20 : base.x86_m128i
+    var s21 : base.x86_m128i
+    var low : base.x86_m128i
+    var high : base.x86_m128i
+    var pack : base.x86_m128i
+    var row : base.u32[..= 2]
+    var ir : base.u32[..= 1]
+    var c0 : base.u32[..= 3]
+    var c1 : base.u32[..= 3]
+    var idx : base.u32[..= 134]
+    var i : base.u64[..= 230]
+    var j : base.u32[..= 8]
+    var k : base.u32[..= 9]
+    var kk : base.u32[..= 16]
+    var e : base.u32[..= 96]
+    var off : base.u32[..= 32]
+    var out : slice base.u8
+
+    if (this.w <> 4) or (this.h <> 4) or (not this.run_gdf_cfg_ok()) {
+        return false
+    }
+    // At radius 6, gather_patch wrote the entire 16x16 patch. Keep
+    // the low word of each masked u32 sample. Packed differences are
+    // scaled by four at 8 bits, so magnitudes never exceed 1023.
+    // Restricting alpha to 1023 thus leaves each difference unchanged.
+    pack = v.make_m128i_single_u64(a: 0x0D0C_0908_0504_0100)
+    zero = v.make_m128i_zeroes()
+    mn = v.make_m128i_repeat_u16(a: 0xFE00)
+    mx = v.make_m128i_repeat_u16(a: 511)
+    while row < 2 {
+        ir = row
+        row += 1
+        c0 = this.gdf_cl[ir * 2] & 3
+        c1 = this.gdf_cl[(ir * 2) + 1] & 3
+        amask = v.make_m128i_multiple_u32(
+                a00: 0x01000100 + (c0 * 0x02020202), a01: 0x01000100 + (c1 * 0x02020202),
+                a02: 0x01000100 + (c0 * 0x02020202), a03: 0x01000100 + (c1 * 0x02020202))
+        wmask = v.make_m128i_multiple_u32(
+                a00: 0x03020100 + (c0 * 0x04040404), a01: 0x03020100 + (c0 * 0x04040404),
+                a02: 0x03020100 + (c1 * 0x04040404), a03: 0x03020100 + (c1 * 0x04040404))
+        idx = 102 + (ir * 32)
+        i = idx as base.u64
+        low = v.make_m128i_multiple_u32(
+                a00: this.patch[i + 0], a01: this.patch[i + 1],
+                a02: this.patch[i + 2], a03: this.patch[i + 3])
+        high = v.make_m128i_multiple_u32(
+                a00: this.patch[i + 16], a01: this.patch[i + 17],
+                a02: this.patch[i + 18], a03: this.patch[i + 19])
+        center = low._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: high._mm_shuffle_epi8(b: pack))
+
+        s00 = zero
+        s01 = zero
+        s10 = zero
+        s11 = zero
+        s20 = zero
+        s21 = zero
+        // The largest source index is 134 + 96 + 16 + 3 = 249.
+        // Each clipped pair fits a signed word. Two signed products
+        // of [-512, 511] and any i16 weight fit a signed dword.
+        k = 0
+        while k < 9 {
+            j = k
+            k += 1
+            kk = j * 2
+            e = LR_GDF_COORDS[kk + 0].min(no_more_than: 96)
+            a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 0])._mm_shuffle_epi8(b: amask)
+            a = a._mm_min_epu16(b: v.make_m128i_repeat_u16(a: 1023))
+            lo = zero._mm_sub_epi16(b: a)
+            i = ((102 - e) + (ir * 32)) as base.u64
+            low = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 0], a01: this.patch[i + 1],
+                    a02: this.patch[i + 2], a03: this.patch[i + 3])
+            high = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 16], a01: this.patch[i + 17],
+                    a02: this.patch[i + 18], a03: this.patch[i + 19])
+            l = low._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: high._mm_shuffle_epi8(b: pack))
+            i = (idx + e) as base.u64
+            low = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 0], a01: this.patch[i + 1],
+                    a02: this.patch[i + 2], a03: this.patch[i + 3])
+            high = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 16], a01: this.patch[i + 17],
+                    a02: this.patch[i + 18], a03: this.patch[i + 19])
+            r = low._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: high._mm_shuffle_epi8(b: pack))
+            l = l._mm_sub_epi16(b: center)
+            r = r._mm_sub_epi16(b: center)
+            if this.depth == 8 {
+                l = l._mm_slli_epi16(imm8: 2)
+                r = r._mm_slli_epi16(imm8: 2)
+            }
+            l = l._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+            r = r._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+            d0 = l._mm_add_epi16(b: r)._mm_max_epi16(b: mn)._mm_min_epi16(b: mx)
+            e = LR_GDF_COORDS[kk + 1].min(no_more_than: 96)
+            a = v.make_m128i_single_u64(a: this.gdf_pa[kk + 1])._mm_shuffle_epi8(b: amask)
+            a = a._mm_min_epu16(b: v.make_m128i_repeat_u16(a: 1023))
+            lo = zero._mm_sub_epi16(b: a)
+            i = ((102 - e) + (ir * 32)) as base.u64
+            low = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 0], a01: this.patch[i + 1],
+                    a02: this.patch[i + 2], a03: this.patch[i + 3])
+            high = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 16], a01: this.patch[i + 17],
+                    a02: this.patch[i + 18], a03: this.patch[i + 19])
+            l = low._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: high._mm_shuffle_epi8(b: pack))
+            i = (idx + e) as base.u64
+            low = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 0], a01: this.patch[i + 1],
+                    a02: this.patch[i + 2], a03: this.patch[i + 3])
+            high = v.make_m128i_multiple_u32(
+                    a00: this.patch[i + 16], a01: this.patch[i + 17],
+                    a02: this.patch[i + 18], a03: this.patch[i + 19])
+            r = low._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: high._mm_shuffle_epi8(b: pack))
+            l = l._mm_sub_epi16(b: center)
+            r = r._mm_sub_epi16(b: center)
+            if this.depth == 8 {
+                l = l._mm_slli_epi16(imm8: 2)
+                r = r._mm_slli_epi16(imm8: 2)
+            }
+            l = l._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+            r = r._mm_max_epi16(b: lo)._mm_min_epi16(b: a)
+            d1 = l._mm_add_epi16(b: r)._mm_max_epi16(b: mn)._mm_min_epi16(b: mx)
+            dl = d0._mm_unpacklo_epi16(b: d1)
+            dh = d0._mm_unpackhi_epi16(b: d1)
+            wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][0][0], a01: this.gdf_pw[j][0][1])
+            wt = wt._mm_shuffle_epi8(b: wmask)
+            s00 = s00._mm_add_epi32(b: dl._mm_madd_epi16(b: wt))
+            s01 = s01._mm_add_epi32(b: dh._mm_madd_epi16(b: wt))
+            wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][1][0], a01: this.gdf_pw[j][1][1])
+            wt = wt._mm_shuffle_epi8(b: wmask)
+            s10 = s10._mm_add_epi32(b: dl._mm_madd_epi16(b: wt))
+            s11 = s11._mm_add_epi32(b: dh._mm_madd_epi16(b: wt))
+            wt = v.make_m128i_multiple_u64(a00: this.gdf_pw[j][2][0], a01: this.gdf_pw[j][2][1])
+            wt = wt._mm_shuffle_epi8(b: wmask)
+            s20 = s20._mm_add_epi32(b: dl._mm_madd_epi16(b: wt))
+            s21 = s21._mm_add_epi32(b: dh._mm_madd_epi16(b: wt))
+        }
+        off = ir * 32
+        out = this.gdf_ps[0][off ..]
+        if out.length() < 16 {
+            return false
+        }
+        s00.store_slice128!(a: out)
+        out = this.gdf_ps[0][off + 16 ..]
+        if out.length() < 16 {
+            return false
+        }
+        s01.store_slice128!(a: out)
+        out = this.gdf_ps[1][off ..]
+        if out.length() < 16 {
+            return false
+        }
+        s10.store_slice128!(a: out)
+        out = this.gdf_ps[1][off + 16 ..]
+        if out.length() < 16 {
+            return false
+        }
+        s11.store_slice128!(a: out)
+        out = this.gdf_ps[2][off ..]
+        if out.length() < 16 {
+            return false
+        }
+        s20.store_slice128!(a: out)
+        out = this.gdf_ps[2][off + 16 ..]
+        if out.length() < 16 {
+            return false
+        }
+        s21.store_slice128!(a: out)
     }
     return true
 }

@@ -36,8 +36,8 @@ static void record_cost_locked(struct playback* play, struct decode_job* job, ui
 #ifdef VIEWER_HAS_AV1
 // The eight-picture throughput gate looks backwards. After a burst
 // consumes its headroom it can still discard every intervening picture.
-// If no motion is queued, budget one conversion per two source periods
-// (at most 30/s), at most 1/16 of the unfilled time at recent peak cost.
+// If no motion is queued, normally budget one conversion per two source
+// periods (at most 30/s), at most 1/16 of the gap at recent peak cost.
 // The deep-queue path has its own reserve and debt accounting below.
 static bool retain_motion_locked(const struct playback* play, const struct decode_job* job,
                                  const struct vp9_play_frame* frame, int64_t entered,
@@ -50,11 +50,26 @@ static bool retain_motion_locked(const struct playback* play, const struct decod
       video_av1_bursts(frame, play->ahead, job->reverse) ||
       !(play->skip_clock_speed > 0) || end <= pts) return false;
   double elapsed = (double)(entered - job->last_publish) / play->counter_frequency;
-  if (elapsed < 1.0 / 30 || elapsed * 1e9 * play->skip_clock_speed < 2 * ((double)end - pts))
-    return false;
+  double media = elapsed * 1e9 * play->skip_clock_speed;
+  double period = (double)end - pts;
+  double factor = 16;
+  if (elapsed < 1.0 / 30 || media < 2 * period) {
+    // At high rates a burst can exhaust a whole display interval while
+    // the average decoder still looks fast. Require a real omission just
+    // before this picture and four late decisions in the last sixteen.
+    // Budget one conversion per source period, up to 1/8 of the gap.
+    if (elapsed < 1.0 / 120 || media < period || period > 25000000 ||
+        play->uncapped || play->forward_target || job->cycle || frame->missing ||
+        !play->have_decoder_position || play->decoder_position != play->last_skipped_index ||
+        !frame->index || frame->index - 1 != play->last_skipped_index) return false;
+    unsigned late = 0;
+    for (unsigned bits = job->recovery.recent_skips; bits; bits &= bits - 1) ++late;
+    if (late < 4) return false;
+    factor = 8;
+  }
   for (unsigned i = 0; i < 16; ++i) {
     double cost = job->convert_recent[i];
-    if (!(cost > 0 && cost * 16 <= elapsed)) return false;
+    if (!(cost > 0 && cost * factor <= elapsed)) return false;
   }
   MS_TRACE(CATCHUP_RETAIN, job->generation, frame->index, job->last_publish, entered);
   return true;
@@ -177,6 +192,7 @@ static bool skip_late_picture_locked(struct playback* play, struct decode_job* j
   if (!play->skip_clock_valid || !play->index || now - play->skip_clock_at > 0.1 ||
       !video_index_frame_interval(play->index, index, &pts, &end)) {
 #ifdef VIEWER_HAS_AV1
+    job->recovery.recent_skips = 0;
     job->recovery.omitted = 0;
     job->recovery.first_at = 0;
 #endif
@@ -187,6 +203,10 @@ static bool skip_late_picture_locked(struct playback* play, struct decode_job* j
                               play->skip_clock_at, play->skip_clock_speed, now, pts, end);
 #ifdef VIEWER_HAS_AV1
   if (keep_late_av1_locked(play, job, frame, now, pts, end, skip)) return false;
+  if (job->restart_pending || play->seek_serial != job->seek_serial)
+    job->recovery.recent_skips = 0;
+  else
+    job->recovery.recent_skips = (uint16_t)((job->recovery.recent_skips << 1) | skip);
   if (skip && retain_motion_locked(play, job, frame, entered, pts, end)) return false;
 #endif
   if (!skip) return false;

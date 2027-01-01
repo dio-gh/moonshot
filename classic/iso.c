@@ -3,6 +3,7 @@
 #include "container.h"
 #include "../mp4/mp4_time.h"
 #include "../vp9/viewer/video-orient.h"
+#include "../vp9/viewer/video-track.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +207,7 @@ enum vp9_video_result classic_iso_extract_from(FILE* file, struct classic_track*
   size_t i = 0;
   for (; i < mp4_index_track_count(index); ++i) {
     if (!mp4_index_track(index, i, &t)) goto done;
+    if (!viewer_video_accept(t.id)) continue;
     video |= t.handler == MP4_TAG('v','i','d','e');
     track->codec = classic_iso_codec(&t);
     if (track->codec) break;

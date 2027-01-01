@@ -87,12 +87,19 @@ static void wave_maintain(struct playback* play) {
   if (!vp9_wave_requested || !play->path[0] || play->uncapped ||
       (!play->controls_audio && !play->wave_worker) ||
       (play->wave_tried && !play->wave_worker)) return;
-  bool show = !play->fullscreen || play->controls_hover || play->controls_seek || play->controls_volume;
   // Ticks can arrive far faster than the rail can redraw. Stop polling
   // window state and the playback lock when the last update has landed.
   uint64_t now = GetTickCount64();
   if (now < play->wave_due) return;
   play->wave_due = now + 16;
+  // Scanning is independent of hover. A hidden graph must not trigger
+  // repaints of a paused picture when the audio worker publishes bins.
+  bool show = play->controls_seek;
+  if (!show && play->controls_hover && !play->controls_volume) {
+    RECT client;
+    show = GetClientRect(play->window, &client) &&
+           control_wave_active(play, control_layout(play, client).seek);
+  }
   if (play->wave_worker && InterlockedCompareExchange(&play->wave_worker->done, 0, 0) &&
       (!show || (wave_epoch(play->wave) == play->wave_drawn && !control_wave_animating(play))))
     return;

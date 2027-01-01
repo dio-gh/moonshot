@@ -104,11 +104,15 @@ void avi_audio_choices(FILE* file, struct audio_choices* choices, audio_continue
   size_t selected = select_audio(index, 0);
   for (size_t i = 0; i < index->track_count; ++i) {
     const avi_track* t = &index->tracks[i];
+    if (t->video && !t->disabled && t->codec && t->count && t->scale && t->rate) {
+      choices->video_present = true;
+      video_choice_add(&choices->video, i + 1, NULL);
+    }
     const wchar_t* codec = supported(t);
     if (!codec) continue;
     if (choices->count == AUDIO_CHOICE_LIMIT) {
       choices->incomplete = true;
-      break;
+      continue;
     }
     if (selected == i) choices->selected = choices->count;
     choices->tracks[choices->count++] = (struct audio_choice){

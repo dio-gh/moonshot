@@ -4,6 +4,7 @@
 #include "mp4-video.h"
 #include "moon-trace.h"
 #include "video-orient.h"
+#include "video-track.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,8 @@ bool mp4_video_supported(const mp4_track_info* track, bool* is_av1) {
 size_t mp4_video_select(const mp4_index* index, bool* is_av1) {
   for (size_t i = 0; index && i < mp4_index_track_count(index); ++i) {
     mp4_track_info track;
-    if (mp4_index_track(index, i, &track) && mp4_video_supported(&track, is_av1)) return i;
+    if (mp4_index_track(index, i, &track) && viewer_video_accept(track.id) &&
+        mp4_video_supported(&track, is_av1)) return i;
   }
   return SIZE_MAX;
 }

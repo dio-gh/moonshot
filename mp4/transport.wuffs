@@ -1,5 +1,5 @@
 // ITU-T H.222.0 (08/2023), 2.4.3–2.4.4. Select the first program
-// described by a current PAT and its first AVC and MPEG audio streams.
+// described by a current PAT. By default prefer its first AVC video.
 // The host supplies individual packets. A positive sync probe is only a
 // routing hint, never a substitute for validating the tables and PES.
 
@@ -25,6 +25,9 @@ pub struct transport?(
     map_pid : base.u32,
     video : base.u32,
     motion : base.u32,
+    requested : base.u32,
+    requested_type : base.u32,
+    picture_count : base.u32,
     sound : base.u32,
     audio_type : base.u32,
     mapped : base.bool,
@@ -32,6 +35,7 @@ pub struct transport?(
     stamp : base.u64,
 ) + (
     tables : array[2] array[1024] base.u8,
+    pictures : array[64] base.u32,
     pes : program_packet,
 )
 
@@ -43,11 +47,39 @@ pub func transport.have_map() base.u32 {
 }
 
 pub func transport.video_pid() base.u32 {
+    if this.requested <> 0 {
+        if this.requested_type == 27 {
+            return this.requested
+        }
+        return 0
+    }
     return this.video
+}
+
+// Configure an explicit PID before the first PAT. The same choice must
+// remain in every current PMT, with the same codec, throughout a scan.
+pub func transport.choose_video!(pid: base.u32) {
+    if not this.mapped {
+        this.requested = args.pid
+    }
+}
+
+// Only report entries from a validated current map.
+pub func transport.picture_pid(index: base.u32) base.u32 {
+    if this.mapped and (args.index < this.picture_count) and (args.index < 64) {
+        return this.pictures[args.index]
+    }
+    return 0
 }
 
 // Keep AVC selection stable if the program has both kinds of video.
 pub func transport.mpeg_video_pid() base.u32 {
+    if this.requested <> 0 {
+        if (this.requested_type == 1) or (this.requested_type == 2) {
+            return this.requested
+        }
+        return 0
+    }
     if this.video <> 0 {
         return 0
     }
@@ -112,6 +144,7 @@ pri func transport.section!(src: roslice base.u8, kind: base.u32[..= 1]) base.bo
     var skip : base.u64
     var video : base.u32
     var motion : base.u32
+    var chosen : base.u32
     var sound : base.u32
     var audio_type : base.u32
     if args.src.length() < 12 {
@@ -171,6 +204,16 @@ pri func transport.section!(src: roslice base.u8, kind: base.u32[..= 1]) base.bo
         if ((fmt == 1) or (fmt == 2)) and (motion == 0) {
             motion = pid
         }
+        if (not this.mapped) and (this.picture_count < 64) and ((fmt == 27) or (fmt == 1) or (fmt == 2)) {
+            this.pictures[this.picture_count] = pid
+            this.picture_count += 1
+        }
+        if pid == this.requested {
+            if (chosen <> 0) or ((fmt <> 27) and (fmt <> 1) and (fmt <> 2)) {
+                return false
+            }
+            chosen = fmt
+        }
         if ((fmt == 3) or (fmt == 4) or (fmt == 15)) and (sound == 0) {
             sound = pid
             audio_type = fmt
@@ -183,12 +226,16 @@ pri func transport.section!(src: roslice base.u8, kind: base.u32[..= 1]) base.bo
     if (motion <> 0) and ((motion == video) or (motion == sound)) {
         return false
     }
+    if (this.requested <> 0) and ((chosen == 0) or (this.mapped and (chosen <> this.requested_type))) {
+        return false
+    }
     if this.mapped and ((this.video <> video) or (this.motion <> motion) or (this.sound <> sound) or (this.audio_type <> audio_type)) {
         return false
     }
     this.mapped = true
     this.video = video
     this.motion = motion
+    this.requested_type = chosen
     this.sound = sound
     this.audio_type = audio_type
     return true

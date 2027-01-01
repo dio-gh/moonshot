@@ -960,6 +960,7 @@ bool flip_presenter::prerolled() const {
 bool flip_presenter::statistics(vp9_present_statistics* stats) {
   DXGI_FRAME_STATISTICS sample{};
   const HRESULT hr = swap_chain_->GetFrameStatistics(&sample);
+  stats->disjoint = FAILED(hr);
   if (FAILED(hr) || !sample.PresentCount || sample.PresentCount == last_statistics_ ||
       !sample.SyncQPCTime.QuadPart) {
     if (ms_trace_enabled()) {
@@ -1005,7 +1006,7 @@ bool flip_presenter::statistics(vp9_present_statistics* stats) {
   }
   last_statistics_ = sample.PresentCount;
   *stats = {sample.PresentCount, sample.PresentRefreshCount, sample.SyncRefreshCount,
-            sample.SyncQPCTime.QuadPart, 0};
+            sample.SyncQPCTime.QuadPart, 0, false};
   return true;
 }
 
