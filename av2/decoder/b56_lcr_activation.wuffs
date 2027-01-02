@@ -392,7 +392,7 @@ pri func sequence_route.receive!(id: base.u32[..= 15]) {
     this.known |= this.received
 }
 
-// §5.7 and the common frame header prefix in the first CLK tile group.
+// §5.7 and the common frame header prefix in the first access tile group.
 pri func sequence_route.resolve!(payload: roslice base.u8, mfh: base.bool) base.status {
     var id : base.u32
     var mfh_id : base.u32
@@ -446,11 +446,14 @@ pri func sequence_route.resolve!(payload: roslice base.u8, mfh: base.bool) base.
     return ok
 }
 
-// Inspect one OBU of the opening TU, in a fresh strict-order context.
+// Inspect one OBU of an access TU, in a fresh strict-order context.
+// §7.4.6 allows another XLayer to start later. Keep the global syntax
+// and skip layers whose textures were already enumerated at entry.
 // §7.3.6 guarantees exactly one output per coded MLayer in each XLayer
 // unit, even if some of its frames are hidden. Count each pair once in
 // coding order. The host can poll for cancellation between OBUs.
-pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status {
+pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32,
+        skip: base.u32, allow_open: base.bool) base.status {
     var status : base.status
     var t : base.u32
     var x : base.u32[..= 31]
@@ -461,6 +464,7 @@ pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status 
     var i : base.u32
     var view : base.u32
     var first : base.bool
+    var access : base.bool
     var a : base.u64
     var b : base.u64
     var id : base.u32[..= 15]
@@ -473,6 +477,9 @@ pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status 
     t = this.obu.obu_type
     x = this.obu.obu_xlayer_id
     if (t == 0) or (t >= OBU_PADDING) {
+        return ok
+    }
+    if ((args.skip >> x) & 1) <> 0 {
         return ok
     }
     if (x < GLOBAL_XLAYER_ID) and (x <> this.obu.layers.scan_x) {
@@ -505,7 +512,9 @@ pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status 
         }
         return status
     }
-    if (this.obu.layers.scan_m == 0) and ((t == OBU_MULTI_FRAME_HEADER) or (t == OBU_CLOSED_LOOP_KEY)) {
+    access = (t == OBU_CLOSED_LOOP_KEY) or
+            (args.allow_open and ((t == OBU_OPEN_LOOP_KEY) or (t == OBU_RAS_FRAME)))
+    if (this.obu.layers.scan_m == 0) and ((t == OBU_MULTI_FRAME_HEADER) or access) {
         a = this.obu.payload_start
         b = this.obu.payload_end
         if (a > b) or (b > args.src.length()) {
@@ -531,7 +540,7 @@ pri func decoder.scan_view!(src: roslice base.u8, wanted: base.u32) base.status 
     m = this.obu.obu_mlayer_id
     bit = (1 as base.u32) << m
     if this.obu.layers.scan_m == 0 {
-        this.obu.layers.scan_closed = this.obu.layers.scan_header and (t == OBU_CLOSED_LOOP_KEY)
+        this.obu.layers.scan_closed = this.obu.layers.scan_header and access
     }
     if (this.obu.layers.scan_m & bit) <> 0 {
         return ok

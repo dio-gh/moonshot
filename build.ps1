@@ -170,10 +170,12 @@ $cSources = @('vp9/viewer/vp9viewer.c', 'vp9/viewer/av2-play.c', 'vp9/viewer/vp9
 $objects = @()
 foreach ($source in $cSources) {
     $object = Join-Path $out "viewer-$([IO.Path]::GetFileNameWithoutExtension($source)).obj"
-    # AV1, HEVC and MPEG video use intrinsics behind runtime dispatch. Never
+    # AV1, AV2, HEVC and MPEG video use intrinsics behind runtime dispatch. Never
     # raise the minimum instruction set for the whole viewer.
     $arch = @()
-    if ($source -in $av1Sources) { $arch = @('-O3', '-include', (Join-Path $av1 'av1_arch.h')) }
+    if (($source -in $av1Sources) -or ($source -eq 'vp9/viewer/av2-play.c')) {
+        $arch = @('-O3', '-include', (Join-Path $av1 'av1_arch.h'))
+    }
     elseif ($source -in @('hevc/hevc_host.c', 'mpeg2/mpeg2.c', 'mpeg4/mpeg4.c')) { $arch = @('-O3') }
     Invoke-Checked "Compiling $source" { clang @cOptions @arch -c (Join-Path $PSScriptRoot $source) -o $object }
     $objects += $object

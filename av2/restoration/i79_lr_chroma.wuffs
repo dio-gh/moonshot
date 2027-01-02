@@ -1,0 +1,218 @@
+// AV2 1.0 §7.20.2–3. Return a byte offset for a row of samples,
+// with the low bit selecting CurrFrame instead of CdefFrame.
+// Plane offsets are even. The caller has checked the horizontal
+// support so only the vertical clamps of sample() can bind.
+pri func lr_filter.uv_row(x: base.u32, y: base.u32, sx: base.u32[..= 1], sy: base.u32[..= 1]) base.u64 {
+    var y : base.u32
+    var lo : base.u32
+    var hi : base.u32
+    var off : base.u64
+    var curr : base.u64
+    y = args.y.max(no_less_than: this.sy >> args.sy)
+    y = y.min(no_more_than: this.ey >> args.sy)
+    lo = this.stripe_lo >> args.sy
+    hi = this.stripe_hi >> args.sy
+    if y < lo {
+        y = y.max(no_less_than: lo ~sat- 2)
+        curr = 1
+    } else if y > hi {
+        y = y.min(no_more_than: hi ~sat+ 2)
+        curr = 1
+    }
+    off = (y as base.u64) ~mod* ((this.luma_stride >> args.sx) as base.u64)
+    return ((off ~mod+ (args.x as base.u64)) ~mod* 2) | curr
+}
+
+// A successful call supplies exactly w by h outputs in filtered.
+// It leaves the scalar gather cache alone. A false return writes
+// no output and the caller gathers the original neighbourhood.
+pri func lr_filter.filter_chroma!(curr: roslice base.u8, cdef: roslice base.u8,
+        luma_curr: roslice base.u8, luma_cdef: roslice base.u8, cross: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func lr_filter.filter_chroma_sse42!(curr: roslice base.u8, cdef: roslice base.u8,
+        luma_curr: roslice base.u8, luma_cdef: roslice base.u8, cross: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var rows : array[8] base.x86_m128i
+    var sum : array[4] base.x86_m128i
+    var wt : array[6] base.x86_m128i
+    var mask : base.x86_m128i
+    var pack : base.x86_m128i
+    var center : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var c : base.x86_m128i
+    var d : base.x86_m128i
+    var f : base.x86_m128i
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32[..= 3]
+    var pass : base.u32
+    var x : base.u32
+    var y : base.u32
+    var sx : base.u32[..= 1]
+    var sy : base.u32[..= 1]
+    var ax : base.u32[..= 1]
+    var ay : base.u32[..= 1]
+    var prev : roslice base.u8
+    var next : roslice base.u8
+    var src : roslice base.u8
+    var off : base.u64
+    var q : base.u32
+    var scale : base.bool
+    var luma : base.bool
+
+    sx = this.sub_x & 1
+    sy = this.sub_y & 1
+    // Eight samples from x-2 .. x+5 cover either two or four outputs.
+    // Tile and frame boundaries are multiples of four luma samples,
+    // so the corresponding luma pairs are inside the same boundaries.
+    if (this.x < ((this.sx >> sx) ~sat+ 2)) or
+            ((this.x ~sat+ 5) > (this.ex >> sx)) or
+            (this.max_sample > 1023) or ((this.w <> 2) and (this.w <> 4)) or
+            ((this.h <> 2) and (this.h <> 4)) {
+        return false
+    }
+    pack = v.make_m128i_single_u64(a: 0x0D0C_0908_0504_0100)
+    mask = v.make_m128i_repeat_u16(a: (this.max_sample & 0xFFFF) as base.u16)
+    while pass < 2 {
+        luma = pass == 1
+        pass += 1
+        prev = args.curr
+        next = args.cdef
+        ax = sx
+        ay = sy
+        x = this.x ~mod- 2
+        scale = false
+        if luma {
+            if not args.cross {
+                break
+            }
+            prev = args.luma_curr
+            next = args.luma_cdef
+            x ~mod<<= sx
+            ax = 0
+            ay = 0
+            scale = (sx == 1) and (sy == 1) and (this.cfl <= 1)
+        }
+        // Each row is filtered at most once per pass. The second
+        // luma row, when needed, is clamped independently.
+        i = 0
+        while (i < 8) and (i < (this.h ~mod+ 4)) {
+            y = (this.y ~mod+ i) ~sat- 2
+            if luma {
+                y ~mod<<= sy
+                y = y.min(no_more_than: ((this.mi_rows ~mod* 4) ~sat- 1) ~sat- sy)
+            }
+            off = this.uv_row(x: x, y: y, sx: ax, sy: ay)
+            src = next
+            if (off & 1) <> 0 {
+                src = prev
+                off ~mod-= 1
+            }
+            if off > src.length() {
+                return false
+            }
+            src = src[off ..]
+            if src.length() < 16 {
+                return false
+            }
+            a = v.make_m128i_slice128(a: src)._mm_and_si128(b: mask)
+            if luma and (sx == 1) {
+                src = src[16 ..]
+                if src.length() < 16 {
+                    return false
+                }
+                b = v.make_m128i_slice128(a: src)._mm_and_si128(b: mask)
+                if scale {
+                    off = this.uv_row(x: x, y: y ~mod+ 1, sx: 0, sy: 0)
+                    src = next
+                    if (off & 1) <> 0 {
+                        src = prev
+                        off ~mod-= 1
+                    }
+                    if off > src.length() {
+                        return false
+                    }
+                    src = src[off ..]
+                    if src.length() < 16 {
+                        return false
+                    }
+                    a = a._mm_add_epi16(b: v.make_m128i_slice128(a: src)._mm_and_si128(b: mask))
+                    src = src[16 ..]
+                    if src.length() < 16 {
+                        return false
+                    }
+                    b = b._mm_add_epi16(b: v.make_m128i_slice128(a: src)._mm_and_si128(b: mask))
+                    if this.cfl == 0 {
+                        // Four 10-bit samples sum to at most 4092.
+                        f = v.make_m128i_repeat_u16(a: 1)
+                        a = a._mm_madd_epi16(b: f)._mm_srli_epi32(imm8: 2)
+                        b = b._mm_madd_epi16(b: f)._mm_srli_epi32(imm8: 2)
+                    } else {
+                        a = a._mm_srli_epi16(imm8: 1)
+                        b = b._mm_srli_epi16(imm8: 1)
+                    }
+                }
+                a = a._mm_shuffle_epi8(b: pack)._mm_unpacklo_epi64(b: b._mm_shuffle_epi8(b: pack))
+            }
+            rows[i] = a
+            i += 1
+        }
+        // LR_UV pairs share a coefficient for chroma but have
+        // independent signed weights in the cross-luma pass.
+        j = 0
+        while j < 6 {
+            q = this.weights[j] & 0xFFFF
+            q |= q ~mod<< 16
+            if luma {
+                q = (this.weights[6 + (j * 2)] & 0xFFFF) | (this.weights[7 + (j * 2)] ~mod<< 16)
+            }
+            wt[j] = v.make_m128i_repeat_u32(a: q)
+            j += 1
+        }
+        i = 0
+        while (i < this.h) and (i < 4) {
+            k = i
+            i += 1
+            a = rows[k + 1]
+            b = rows[k + 2]
+            c = rows[k + 3]
+            center = b._mm_srli_si128(imm8: 4)
+            if not luma {
+                d = center._mm_unpacklo_epi16(b: v.make_m128i_repeat_u16(a: 1))
+                sum[k] = d._mm_madd_epi16(b: v.make_m128i_repeat_u32(a: 0x0040_0080))
+            }
+            // Pair order is down/up, right/left, down-right/up-left,
+            // up-right/down-left, then the two distance-two pairs.
+            // Each difference fits [-1023,1023], so every signed
+            // multiply-add fits i32. Accumulation is modulo 2^32.
+            center = center._mm_unpacklo_epi16(b: center)
+            d = c._mm_srli_si128(imm8: 4)._mm_unpacklo_epi16(b: a._mm_srli_si128(imm8: 4))
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[0]))
+            d = b._mm_srli_si128(imm8: 6)._mm_unpacklo_epi16(b: b._mm_srli_si128(imm8: 2))
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[1]))
+            d = c._mm_srli_si128(imm8: 6)._mm_unpacklo_epi16(b: a._mm_srli_si128(imm8: 2))
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[2]))
+            d = a._mm_srli_si128(imm8: 6)._mm_unpacklo_epi16(b: c._mm_srli_si128(imm8: 2))
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[3]))
+            d = rows[k + 4]._mm_srli_si128(imm8: 4)._mm_unpacklo_epi16(b: rows[k]._mm_srli_si128(imm8: 4))
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[4]))
+            d = b._mm_srli_si128(imm8: 8)._mm_unpacklo_epi16(b: b)
+            sum[k] = sum[k]._mm_add_epi32(b: d._mm_sub_epi16(b: center)._mm_madd_epi16(b: wt[5]))
+        }
+    }
+    i = 0
+    while (i < this.h) and (i < 4) {
+        d = sum[i]._mm_max_epi32(b: v.make_m128i_zeroes())._mm_srli_epi32(imm8: 7)
+        d = d._mm_min_epi32(b: v.make_m128i_repeat_u32(a: this.max_sample))
+        this.filtered[i] = d._mm_shuffle_epi8(b: pack).truncate_u64()
+        i += 1
+    }
+    return true
+}

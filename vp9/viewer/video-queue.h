@@ -49,6 +49,13 @@ static inline bool video_av1_bursts(const struct vp9_play_frame* f, unsigned ahe
          (uint64_t)f->width * f->height > 4096u * 2160;
 }
 
+// Even at HD, an AV2 pyramid can require six decodes for one output.
+// Share only the ordinary burst budget. AV1 native loans, larger grants
+// and extended seek priming depend on different decoder behavior.
+static inline bool video_av2_bursts(const struct vp9_play_frame* f, unsigned ahead, bool reverse) {
+  return !ahead && !reverse && f->depth && f->codec == VP9_PLAY_CODEC_AV2;
+}
+
 // Fast AV1 can deliver several pictures at once after a long hidden run.
 // Wait for at most a sixth of a second of successors and bound the extra
 // wall-clock wait by the same amount. Always allow a full queue to drain.

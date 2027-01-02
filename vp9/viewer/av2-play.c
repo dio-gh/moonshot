@@ -5,7 +5,21 @@
 #define WUFFS_IMPLEMENTATION
 #define WUFFS_CONFIG__MODULES
 #define WUFFS_CONFIG__MODULE__AV2
+// The pinned Wuffs AVX2 test checks CPU features. Also require Windows
+// support for AVX2 before installing AV2 function pointers.
+#include "wuffs-base.c"
+#if defined(_WIN32) && defined(WUFFS_PRIVATE_IMPL__CPU_ARCH__X86_64_V3)
+#include <windows.h>
+#if defined(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+#define wuffs_base__cpu_arch__have_x86_avx2() \
+  (IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) && (wuffs_base__cpu_arch__have_x86_avx2)())
+#else
+#define wuffs_base__cpu_arch__have_x86_avx2() false
+#endif
+#endif
 #include "wuffs-av2.c"
+#undef wuffs_base__cpu_arch__have_x86_avx2
+
 #include "av2-play.h"
 #include "hdr-video.h"
 #include "moon-trace.h"
@@ -49,6 +63,7 @@ static av2_result av2_init(wuffs_av2__decoder* d, const struct av2_carrier* ix, 
   INIT(lr_filter, &d->private_data.f_lr);
 #endif
   wuffs_av2__decoder__set_strict_obu_order(d, true);
+  wuffs_av2__decoder__ignore_obu_extensions(d);
   if (ix->layered) {
     // XLayers have independent reference state. MLayers within the
     // chosen context can share references, so filter only at output.
@@ -146,7 +161,7 @@ static av2_result av2_validate(const struct av2_carrier* ix, vp9_play_continue l
     const struct av2_event* row = &ix->rows[i];
     if (row->sync) reset = i;
     if (row->decode_ordinal >= ix->units ||
-        (!ix->layered && ix->display_ordinal[row->decode_ordinal] != i) ||
+        (ix->count == ix->units && ix->display_ordinal[row->decode_ordinal] != i) ||
         row->anchor != reset || row->decode_ordinal < ix->rows[reset].decode_ordinal ||
         row->pts >= row->limit || (i && ix->rows[i - 1].pts > row->pts))
       INVALID("Inconsistent AV2 sample timeline.");
@@ -301,7 +316,10 @@ static av2_result av2_begin(struct av2_job* job, wuffs_base__slice_u8 src, const
   uint64_t work = d->private_data.f_drv.private_impl.f_peak_work;
   result = av2_buffers(job, store, work, detail);
   if (result != VP9_VIDEO_COMPLETE) return result;
-  return av2_init(d, job->ix, detail);
+  result = av2_init(d, job->ix, detail);
+  if (result != VP9_VIDEO_COMPLETE) return result;
+  if (reader->open_entry) CHECK(wuffs_av2__decoder__start_random_access(d));
+  return VP9_VIDEO_COMPLETE;
 }
 
 // Read metadata from the pending output. A later coded picture can change

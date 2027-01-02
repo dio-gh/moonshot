@@ -38,7 +38,6 @@ pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: rosl
     var far : base.x86_m128i
     var width : base.u32[..= 8]
     var y : base.u32[..= 12]
-    var x : base.u32[..= 5]
     var row : base.u32[..= 8]
     var group : base.u32[..= 3]
     var dir : base.u32[..= 7]
@@ -47,6 +46,8 @@ pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: rosl
     var oy : base.u32
     var ox : base.u32
     var off : base.u32[..= 24]
+    var first : base.u32[..= 1]
+    var last : base.u32[..= 3]
     var shift : base.u32[..= 31]
     var p : base.u64
     var u : roslice base.u8
@@ -72,32 +73,37 @@ pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: rosl
     while (y < 12) and (y < (args.h + 4)) {
         p = (((args.y0 ~sat- 2) as base.u64) ~mod+ (y as base.u64)) ~mod* args.src_stride
         p = (p ~mod+ ((args.x0 ~sat- 2) as base.u64)) ~mod* 2
-        x = 0
-        while x < 5, inv y < 12, {
-            if p > args.src.length() {
+        // The aligned and shifted views together span width + 4
+        // samples. Check that extent once per plane and row. The outside
+        // two views already contain every sample needed by the range test.
+        if p > args.src.length() {
+            return false
+        }
+        u = args.src[p ..]
+        if args.pair {
+            if p > args.src2.length() {
                 return false
             }
-            u = args.src[p ..]
-            if args.pair {
-                if p > args.src2.length() {
-                    return false
-                }
-                t = args.src2[p ..]
-                if (u.length() < 8) or (t.length() < 8) {
-                    return false
-                }
-                a = v.make_m128i_multiple_u64(a00: u.peek_u64le(), a01: t.peek_u64le())
-            } else {
-                if u.length() < 16 {
-                    return false
-                }
-                a = v.make_m128i_slice128(a: u)
+            t = args.src2[p ..]
+            if (u.length() < 16) or (t.length() < 16) {
+                return false
             }
-            w[(5 * y) + x] = a
-            check = check._mm_or_si128(b: a)
-            p ~mod+= 2
-            x += 1
+            w[(5 * y) + 0] = v.make_m128i_multiple_u64(a00: u[0 .. 8].peek_u64le(), a01: t[0 .. 8].peek_u64le())
+            w[(5 * y) + 1] = v.make_m128i_multiple_u64(a00: u[2 .. 10].peek_u64le(), a01: t[2 .. 10].peek_u64le())
+            w[(5 * y) + 2] = v.make_m128i_multiple_u64(a00: u[4 .. 12].peek_u64le(), a01: t[4 .. 12].peek_u64le())
+            w[(5 * y) + 3] = v.make_m128i_multiple_u64(a00: u[6 .. 14].peek_u64le(), a01: t[6 .. 14].peek_u64le())
+            w[(5 * y) + 4] = v.make_m128i_multiple_u64(a00: u[8 .. 16].peek_u64le(), a01: t[8 .. 16].peek_u64le())
+        } else {
+            if u.length() < 24 {
+                return false
+            }
+            w[(5 * y) + 0] = v.make_m128i_slice128(a: u[0 .. 16])
+            w[(5 * y) + 1] = v.make_m128i_slice128(a: u[2 .. 18])
+            w[(5 * y) + 2] = v.make_m128i_slice128(a: u[4 .. 20])
+            w[(5 * y) + 3] = v.make_m128i_slice128(a: u[6 .. 22])
+            w[(5 * y) + 4] = v.make_m128i_slice128(a: u[8 .. 24])
         }
+        check = check._mm_or_si128(b: w[5 * y]._mm_or_si128(b: w[(5 * y) + 4]))
         y += 1
     }
     check = check._mm_srli_epi16(imm8: 12)
@@ -127,13 +133,26 @@ pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: rosl
         }
         group += 1
     }
+    // AV2 §7.18.3. A zero threshold contributes zero. If only one
+    // strength is active, its nonnegative weights sum to 12 in either
+    // primary tap pattern or in the two secondary directions together.
+    // Each constrained difference is between zero and the actual
+    // difference. Dividing by 16 and rounding therefore cannot pass
+    // either integer extremum, even when the unused taps are omitted.
+    if args.pstr == 0 {
+        first = 1
+    }
+    last = 3
+    if args.sstr == 0 {
+        last = 1
+    }
     while (row < 8) and (row < args.h) {
         center = w[(5 * row) + 12]
         lo = center
         hi = center
         sum = zero
-        group = 0
-        while group < 3, inv row < 8, {
+        group = first
+        while (group < 3) and (group < last), inv row < 8, {
             if group == 0 {
                 shift = args.pri_adj
                 limit = v.make_m128i_repeat_u16(a: args.pstr as base.u16)
@@ -146,7 +165,7 @@ pri func filt_loop_filter.cdef_inner_x86_sse42!(src: roslice base.u8, src2: rosl
                 off = offsets[(2 * group) + k]
                 a = w[(5 * row) + off]
                 b = w[(5 * row) + (24 - off)]
-                // Both extrema cover every tap, including zero-strength taps.
+                // When both strengths are active, all taps contribute to the bounds.
                 lo = lo._mm_min_epi16(b: a._mm_min_epi16(b: b))
                 hi = hi._mm_max_epi16(b: a._mm_max_epi16(b: b))
                 da = a._mm_sub_epi16(b: center)

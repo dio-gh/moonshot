@@ -63,7 +63,18 @@ pub func output_crop.plane_len(plane: base.u32) base.u64 {
 // both extents before touching the destination, allowing short final padding.
 pub func output_crop.copy!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
         src: roslice base.u8, src_pitch: base.u64) base.status {
+    var st : base.status
+    st = this.copy_rows!(plane: args.plane, dst: args.dst, pitch: args.pitch,
+            src: args.src, src_pitch: args.src_pitch, pack: false)
+    return st
+}
+
+// For direct 8-bit display, take each little-endian word's low byte
+// while cropping. Source bounds are identical for either output width.
+pri func output_crop.copy_rows!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
+        src: roslice base.u8, src_pitch: base.u64, pack: base.bool) base.status {
     var bytes : base.u64
+    var write_bytes : base.u64
     var rows : base.u64
     var a : base.u64
     var b : base.u64
@@ -80,13 +91,18 @@ pub func output_crop.copy!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
             (this.top[args.plane] > 65535) or (this.left[args.plane] > 65535) {
         return "#bad AV2 call sequence"
     }
-    if (args.pitch > 0xFFFFFFFF) or (args.pitch < bytes) or (args.src_pitch > 0xFFFFFFFF) or
+    write_bytes = bytes
+    if args.pack {
+        write_bytes >>= 1
+        choose pack_row = [pack_row_sse42, pack_row]
+    }
+    if (args.pitch > 0xFFFFFFFF) or (args.pitch < write_bytes) or (args.src_pitch > 0xFFFFFFFF) or
             (args.src_pitch < ((this.src_width[args.plane] as base.u64) * 2)) {
         return "#short AV2 output buffer"
     }
     a = ((this.top[args.plane] as base.u64) ~mod* args.src_pitch) ~mod+ ((this.left[args.plane] as base.u64) * 2)
     if (args.src.length() < ((a ~mod+ ((rows ~mod- 1) ~mod* args.src_pitch)) ~mod+ bytes)) or
-            (args.dst.length() < (((rows ~mod- 1) ~mod* args.pitch) ~mod+ bytes)) {
+            (args.dst.length() < (((rows ~mod- 1) ~mod* args.pitch) ~mod+ write_bytes)) {
         return "#short AV2 output buffer"
     }
     while rows > 0 {
@@ -95,17 +111,76 @@ pub func output_crop.copy!(plane: base.u32, dst: slice base.u8, pitch: base.u64,
         }
         part = args.src[a ..]
         target = args.dst[b ..]
-        if bytes > part.length() {
+        if (bytes > part.length()) or (write_bytes > target.length()) {
             return "#short AV2 output buffer"
         }
-        n = target.copy_from_slice!(s: part[.. bytes])
-        if n <> bytes {
-            return "#short AV2 output buffer"
+        if args.pack {
+            this.pack_row!(dst: target[.. write_bytes], src: part[.. bytes])
+        } else {
+            n = target.copy_from_slice!(s: part[.. bytes])
+            if n <> bytes {
+                return "#short AV2 output buffer"
+            }
         }
         a ~mod+= args.src_pitch
         b ~mod+= args.pitch
         rows ~mod-= 1
     }
     return ok
+}
+
+pri func output_crop.pack_row!(dst: slice base.u8, src: roslice base.u8),
+        choosy,
+{
+    var src : roslice base.u8
+    var dst : slice base.u8
+    var word : base.u64
+    var out : slice base.u8
+
+    src = args.src
+    dst = args.dst
+    while (src.length() >= 8) and (dst.length() >= 4) {
+        word = src.peek_u64le() & 0x00FF_00FF_00FF_00FF
+        word = (word | (word >> 8)) & 0x0000_FFFF_0000_FFFF
+        out = dst[.. 4]
+        src = src[8 ..]
+        dst = dst[4 ..]
+        out.poke_u32le!(a: ((word | (word >> 16)) & 0xFFFF_FFFF) as base.u32)
+    }
+    while (src.length() >= 2) and (dst.length() >= 1) {
+        dst[0] = src[0]
+        src = src[2 ..]
+        dst = dst[1 ..]
+    }
+}
+
+pri func output_crop.pack_row_sse42!(dst: slice base.u8, src: roslice base.u8),
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var low : base.x86_m128i
+    var first : base.x86_m128i
+    var last : base.x86_m128i
+    var out : slice base.u8
+    var src : roslice base.u8
+    var dst : slice base.u8
+
+    src = args.src
+    dst = args.dst
+    // Mask before the saturating pack, even for samples outside 0..255.
+    low = v.make_m128i_repeat_u16(a: 255)
+    while (src.length() >= 32) and (dst.length() >= 16) {
+        first = v.make_m128i_slice128(a: src)._mm_and_si128(b: low)
+        last = v.make_m128i_slice128(a: src[16 .. 32])._mm_and_si128(b: low)
+        out = dst[.. 16]
+        src = src[32 ..]
+        dst = dst[16 ..]
+        first._mm_packus_epi16(b: last).store_slice128!(a: out)
+    }
+    while (src.length() >= 2) and (dst.length() >= 1) {
+        dst[0] = src[0]
+        src = src[2 ..]
+        dst = dst[1 ..]
+    }
 }
 

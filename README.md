@@ -140,7 +140,10 @@ Moonshot uses the file's default flags, then the first available subtitle.
 | O | Open a file |
 | Esc or Q | Close |
 
-With just one video track, **V** and **Shift+V** also switch views.
+When opening AV2 video, Moonshot may show the first picture while it
+prepares the next few. If the track has several views, press **B** or
+**Shift+B** to switch between them. The status line shows the selected
+view. With just one video track, **V** and **Shift+V** also switch views.
 An ordered edition fixes the video selection. Switching tracks can pause
 playback briefly.
 
@@ -268,11 +271,17 @@ core. Seeking in long recordings can
 require an index of the whole file. MPEG program streams containing AVC
 need an explicit stream map, in-band random access and timestamps.
 
-AV2 playback needs a complete timeline and an initial random access point.
-Moonshot cannot play leading pictures that need an earlier restart or MP4
-edits that require hidden preroll. Some bundled IVF records lack individual
-picture timestamps. Moonshot can infer a regular cadence in limited cases
-and labels it in the track description.
+AV2 playback needs a usable timeline and a starting point for the selected
+view. In raw AV2 and IVF files, a view can begin later than other views.
+Moonshot can start at an open-loop key frame and skip leading pictures
+that need earlier data. Playback still requires the sequence header and
+any long-term references the remaining pictures use. MP4 sync samples
+require a closed key frame. MP4 edits that require hidden preroll are
+unsupported.
+
+Some bundled IVF records lack individual picture timestamps. Moonshot
+can infer a regular cadence in limited cases and labels it in the track
+description.
 
 AV2 view selection displays a single coded picture at a time. Moonshot
 does not composite auxiliary alpha or depth layers or assemble an atlas.
@@ -281,8 +290,9 @@ and matrices are unsupported. Identity colour requires full-range 4:4:4.
 The player limits AV2 input to 16 MiB per temporal unit and allows up to
 3 GiB per decode job for reference storage and working buffers. A file
 may exceed these limits even when its picture dimensions fit.
-AV2 tiles can be at most 4096 pixels wide. In raw AV2 streams, Moonshot
-may miss timing information in metadata units larger than 64 KiB.
+AV2 tiles can exceed 4096 pixels in width when the stream's level and
+tier allow it. In raw AV2 streams, Moonshot may miss timing information
+in metadata units larger than 64 KiB.
 
 The HEVC decoder targets Main and Main 10, with support for some 4:4:4
 streams. It decodes the base layer. Enhancement layers, screen content

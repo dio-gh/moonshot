@@ -547,6 +547,7 @@ pri func inv_recon.matrix_2d!(tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15]
 	var cmax : base.u32[..= 32]
 	var c1 : base.u32[..= 32]
 	var k0 : base.u32
+	var done : base.bool
 
 	w = (1 as base.u32) << args.alw
 	h = (1 as base.u32) << args.alh
@@ -648,6 +649,19 @@ pri func inv_recon.matrix_2d!(tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15]
 		}
 	}
 
+	// Columns outside this path keep the constant-row and one-row
+	// shortcuts below. The row loop above has initialized the full
+	// rectangle [0, rcnt) by [0, w), including intervening zero rows.
+	// Identity rows preserve every zero column beyond cmax. In a
+	// 32-point pass with over eight input rows and half or more of
+	// the columns known empty, retain the per-column zero shortcut.
+	if (not same) and (rcnt > 1) and (not this.lossless) and (col_type <> INV_T1D_IDT) and
+			this.tables_ok and (args.alh >= 2) and (col_shift >= 6) and
+			((row_type <> INV_T1D_IDT) or (args.alh < 5) or (rcnt <= 8) or ((cmax * 2) > w)) and
+			((args.alw >= 3) or ((args.alw == 2) and (args.alh == 2))) {
+		done = this.columns!(w: w, h: h, count: rcnt, typ: col_type, shift: col_shift)
+	}
+
 	// The column inputs from rows at or past rcnt are 0 for every column.
 	i = rcnt
 	while i < 32 {
@@ -660,7 +674,9 @@ pri func inv_recon.matrix_2d!(tx_sz: base.u32[..= 24], tx_type: base.u32[..= 15]
 
 	// Column transforms, j = 0 .. w - 1 (only j = 0 when same).
 	ncols = w
-	if same {
+	if done {
+		ncols = 0
+	} else if same {
 		ncols = 1
 	}
 	// R10: rcnt == 1 means only row 0 had a nonzero row input, so this call
@@ -1224,4 +1240,191 @@ pri func inv_recon.mat32!(nin: base.u32[..= 32]) {
 			}
 		}
 	}
+}
+
+// §7.15.2.1 and §7.15.4.1. Eight contiguous columns share each
+// coefficient. The accumulators run across a row of inter, avoiding
+// a gather and one matrix invocation for each column. The inner loops
+// have constant bounds so the target compiler can keep them in vectors.
+pri func inv_recon.columns!(w: base.u32[..= 32], h: base.u32[..= 32], count: base.u32[..= 32],
+		typ: base.u32[..= 5], shift: base.u32[6 ..= 13]) base.bool,
+		choosy,
+{
+	return false
+}
+
+pri func inv_recon.columns_avx2!(w: base.u32[..= 32], h: base.u32[..= 32], count: base.u32[..= 32],
+		typ: base.u32[..= 5], shift: base.u32[6 ..= 13]) base.bool,
+		choose cpu_arch >= x86_avx2,
+{
+	var even : array[8] base.u32
+	var odd : array[8] base.u32
+	var share : base.bool
+	var flip : base.bool
+	var koff : base.u32[..= 2096]
+	var x : base.u32[..= 32]
+	var i : base.u32[..= 32]
+	var j : base.u32[..= 8]
+	var r : base.u32[..= 32]
+	var limit : base.u32[..= 32]
+	var kb : base.u32[..= 3119]
+	var src : base.u32[..= 1016]
+	var dst : base.u32[..= 2008]
+	var mirror : base.u32[..= 31]
+	var a : base.u32
+	var b : base.u32
+	var c : base.u32
+	var d : base.u32
+	var bias : base.u32
+	var lo : base.u32
+	var hi : base.u32
+	var rnd : base.u32
+
+	// Unsigned order after adding the sign bit modulo 2^32 is
+	// signed order. Keep that bias after rounding and during
+	// clipping, then subtract it exactly once for the final store.
+	bias = (0x8000_0000 as base.u32) >> args.shift
+	lo = bias - ((1 as base.u32) << this.bit_depth)
+	hi = (bias + ((1 as base.u32) << this.bit_depth)) - 1
+	rnd = 0x8000_0000 + ((1 as base.u32) << (args.shift - 1))
+
+	// For DCT, K[r][h - 1 - i] = (-1)^r * K[r][i]. The even
+	// and odd row sums give both outputs. A 32-point matrix always
+	// uses DCT32. Only the 8- and 16-point FDDT reverse DDTX.
+	share = (args.typ == INV_T1D_DCT) or (args.h == 32)
+	if args.h == 32 {
+		koff = INV_KOFF_DCT32
+	} else if args.h == 16 {
+		if share {
+			koff = INV_KOFF_DCT16
+		} else if args.typ == INV_T1D_ADST {
+			koff = INV_KOFF_ADST16
+		} else if args.typ == INV_T1D_FDST {
+			koff = INV_KOFF_FDST16
+		} else {
+			koff = INV_KOFF_DDTX16
+			flip = args.typ == INV_T1D_FDDT
+		}
+	} else if args.h == 8 {
+		if share {
+			koff = INV_KOFF_DCT8
+		} else if args.typ == INV_T1D_ADST {
+			koff = INV_KOFF_ADST8
+		} else if args.typ == INV_T1D_FDST {
+			koff = INV_KOFF_FDST8
+		} else {
+			koff = INV_KOFF_DDTX8
+			flip = args.typ == INV_T1D_FDDT
+		}
+	} else if share {
+		koff = INV_KOFF_DCT4
+	} else if args.typ == INV_T1D_ADST {
+		koff = INV_KOFF_ADST4
+	} else {
+		koff = INV_KOFF_FDST4
+	}
+	// A 4x4 block needs just the four coefficients for each
+	// output row. Rows 0 and 1 are present, including zero-filled
+	// intermediate rows. Read rows 2 and 3 only when present too.
+	if args.w == 4 {
+		while i < 4 {
+			a = this.kern[koff + i]
+			b = this.kern[koff + 4 + i]
+			c = this.kern[koff + 8 + i]
+			d = this.kern[koff + 12 + i]
+			j = 0
+			while j < 4, inv i < 4, {
+				even[j] = (a ~mod* this.inter[j]) ~mod+ (b ~mod* this.inter[32 + j])
+				j += 1
+			}
+			if args.count >= 3 {
+				j = 0
+				while j < 4, inv i < 4, {
+					even[j] ~mod+= c ~mod* this.inter[64 + j]
+					j += 1
+				}
+			}
+			if args.count == 4 {
+				j = 0
+				while j < 4, inv i < 4, {
+					even[j] ~mod+= d ~mod* this.inter[96 + j]
+					j += 1
+				}
+			}
+			j = 0
+			while j < 4, inv i < 4, {
+				a = (even[j] ~mod+ rnd) >> args.shift
+				this.residual[(i * 64) + j] = a.max(no_less_than: lo).min(no_more_than: hi) ~mod- bias
+				j += 1
+			}
+			i += 1
+		}
+		return true
+	}
+	limit = args.h
+	if share {
+		limit = args.h >> 1
+	}
+	// Remaining widths are 8, 16 and 32. For each stripe
+	// the column sum stops at count, since every omitted input is
+	// zero. Products and accumulation are modulo 2^32 as in tx1d_n.
+	while (x < args.w) and (x <= 24) {
+		i = 0
+		while (i < limit) and (i < 32), inv x <= 24, {
+			j = 0
+			while j < 8, inv i < 32, inv x <= 24, {
+				even[j] = 0
+				odd[j] = 0
+				j += 1
+			}
+			r = 0
+			while (r <= 30) and ((r + 1) < args.count), inv i < 32, inv x <= 24, {
+				kb = koff + (r * args.h) + i
+				src = (r * 32) + x
+				a = this.kern[kb]
+				b = this.kern[kb + args.h]
+				j = 0
+				while j < 8, inv r <= 30, inv i < 32, inv x <= 24, inv src <= 984, {
+					even[j] ~mod+= a ~mod* this.inter[src + j]
+					odd[j] ~mod+= b ~mod* this.inter[src + 32 + j]
+					j += 1
+				}
+				r += 2
+			}
+			if (r < args.count) and (r < 32) {
+				a = this.kern[koff + (r * args.h) + i]
+				src = (r * 32) + x
+				j = 0
+				while j < 8, inv i < 32, inv x <= 24, {
+					even[j] ~mod+= a ~mod* this.inter[src + j]
+					j += 1
+				}
+			}
+			mirror = (args.h ~sat- 1) ~sat- i
+			dst = (i * 64) + x
+			if flip {
+				dst = (mirror * 64) + x
+			}
+			j = 0
+			while j < 8, inv i < 32, inv x <= 24, {
+				a = even[j] ~mod+ odd[j]
+				a = (a ~mod+ rnd) >> args.shift
+				this.residual[dst + j] = a.max(no_less_than: lo).min(no_more_than: hi) ~mod- bias
+				j += 1
+			}
+			if share {
+				dst = (mirror * 64) + x
+				j = 0
+				while j < 8, inv i < 32, inv x <= 24, {
+					a = even[j] ~mod- odd[j]
+					a = (a ~mod+ rnd) >> args.shift
+					this.residual[dst + j] = a.max(no_less_than: lo).min(no_more_than: hi) ~mod- bias
+					j += 1
+				}
+			}
+			i += 1
+		}
+		x += 8
+	}
+	return true
 }

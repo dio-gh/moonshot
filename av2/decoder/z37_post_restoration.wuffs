@@ -70,7 +70,7 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
     var gj_lo : base.u32
     var gj_hi : base.u32
     var bypass_ok : base.bool
-    // L1: runs of GDF-only luma blocks, see the run block in the loop.
+    // L1: runs of GDF luma blocks, optionally with Wiener.
     var run_g : base.bool
     var c2 : base.u32
     var ran : base.bool
@@ -257,7 +257,7 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
                 c += 1
                 continue
             }
-            // L1: MI c is about to reach apply! with r_type RESTORE_NONE,
+            // L1: MI c is about to reach apply! with a valid filter type,
             // enabled and use_gdf (luma). post_lr_run_end returns c2 such
             // that every MI c' in ( c, c2 ) of this row would reach that same
             // apply! call, with no error status before it, after a position!
@@ -265,17 +265,29 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
             // either does exactly what the apply! calls for MIs c .. c2 - 1
             // do (all ok, same writes in the same order, proof in i75) and
             // returns true, so the loop resumes at MI c2 of the same row, or
-            // returns false having changed nothing, and apply! runs for MI c
+            // returns false without writing dst, and apply! runs for MI c
             // as before. The run never leaves row r. Of the loop's own
             // state only the P13c caches carry over, and they stay valid:
             // gi is keyed on srow, and gj_lo and gj_hi still describe gj.
             // run_g only selects whether a run is tried, so clearing it
             // after a refusal changes no result.
-            if run_g and (args.p == 0) and enabled and gdf and (t == RESTORE_NONE) {
-                c2 = this.post_lr_run_end(lane: args.lane, r: r, c: c, u: u, gi: gi, maps: args.maps, wb: args.wb)
+            // A mixed run must stop before the next BRU lookup.
+            // If tile and frame disagree on the superblock size,
+            // leave each Wiener MI to the original single-MI loop.
+            if run_g and (args.p == 0) and enabled and gdf and (t <= 2) and
+                    ((t == RESTORE_NONE) or (not this.fh.use_bru) or
+                    (this.tile.sb_size4 == ((1 as base.u32) << shift))) {
+                c2 = this.post_lr_run_end(lane: args.lane, r: r, c: c, u: u, gi: gi,
+                        r_type: t, maps: args.maps, wb: args.wb)
+                // Keep mixed runs on the eight-sample GDF path.
+                // Leave a trailing odd MI for the next iteration.
+                if (t <> RESTORE_NONE) and (((c2 ~mod- c) & 1) <> 0) {
+                    c2 ~sat-= 1
+                }
                 if c2 >= (c ~mod+ 2) {
                     ran = this.lr[args.lane].apply_run_gdf!(curr: args.curr[off ..], cdef: args.cdef[off ..],
-                            dst: args.dst[off ..], r_type: t, enabled: enabled, use_gdf: gdf,
+                            dst: args.dst[off ..], skip: args.maps[4 * n ..], coefficients: coef, classes: classes,
+                            r_type: t, enabled: enabled, use_gdf: gdf,
                             count: c2 ~mod- c)
                     if ran {
                         c = c2
@@ -288,7 +300,7 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
             }
             // L1b: MI c is about to reach apply! with r_type 2 (NS), enabled,
             // use_gdf false and classes 0 (luma), disjoint from the L1 case
-            // (t == RESTORE_NONE). post_lr_run_end_ns returns c2 such that
+            // (gdf enabled). post_lr_run_end_ns returns c2 such that
             // every MI c' in ( c, c2 ) of this row would reach the same
             // apply! call (same coef: same unit record, or the frame taps),
             // with no error status before it (proof there). apply_run_ns!
@@ -327,12 +339,12 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
 
 // L1: the end c2 of a run for decoder.post_lr_plane! (plane 0 only). On
 // entry MI c of row r has passed position!, the map, unit and GdfBlks
-// lookups and the offset checks, with enabled, t = RESTORE_NONE and gdf
+// lookups and the offset checks, with enabled, t = r_type and gdf
 // true (so p == 0 and gdf_frame_enable), gi its GdfBlks row index when
 // gdf_per_block, and is not bypassed (P14 needs not gdf). For each c' =
 // c + 1, c + 2, .. (c' < c + 16, c' < 16384) that the loop accepts, the
 // loop body of post_lr_plane! for MI c' would reach apply! with the same
-// arguments (r_type 0, enabled, use_gdf; coef stays taps) and no error:
+// arguments (same r_type, enabled, use_gdf and coefficients) and no error:
 //  - c' < col_end_of[ c ] and col_start_of[ c' ], col_end_of[ c' ] equal
 //    those of c: position! gets the arguments of MI c except col, with
 //    mi_col_start <= c < c' < mi_col_end, so it succeeds and sets the same
@@ -340,7 +352,9 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
 //  - The map index (p == 0, no plane shift) is inside maps, seg < 16 and
 //    lossless_array[ seg ] == 0 (enabled).
 //  - With frame restoration on, the unit record at unit_col_at( c' ) (the
-//    unit_col of that position!) is inside wb with type RESTORE_NONE.
+//    unit_col of that position!) is inside wb with unchanged type.
+//    A Wiener run also requires the same unit column, hence the same
+//    record, byte range and coefficients whether unit or frame based.
 //  - With gdf_per_block (step <> 0 there, as for c), gi is unchanged (same
 //    row, so the same stripe_row and P13c key) and the GdfBlks byte at
 //    (gi, (c' * 4) / step) is inside wb and non-zero; else gdf is true.
@@ -348,7 +362,7 @@ pri func decoder.post_lr_range!(lane: base.u32[..= 15], first: base.u32, last: b
 // The first c' that fails any test is returned; the loop body then runs
 // for it as before (same checks, same statuses, same order).
 pri func decoder.post_lr_run_end(lane: base.u32[..= 15], r: base.u32, c: base.u32, u: base.u32, gi: base.u32,
-        maps: roslice base.u8, wb: roslice base.u8) base.u32 {
+        r_type: base.u32, maps: roslice base.u8, wb: roslice base.u8) base.u32 {
     var c2 : base.u32
     var cend : base.u32
     var cs : base.u32
@@ -357,6 +371,7 @@ pri func decoder.post_lr_run_end(lane: base.u32[..= 15], r: base.u32, c: base.u3
     var seg : base.u32
     var o : base.u64
     var t2 : base.u32
+    var uc : base.u32
     var step : base.u32[..= 256]
     var gj : base.u32
     var join : base.bool
@@ -388,13 +403,16 @@ pri func decoder.post_lr_run_end(lane: base.u32[..= 15], r: base.u32, c: base.u3
             }
         }
         if join and (this.fh.frame_restoration_type[0] <> RESTORE_NONE) {
-            o = this.tile.lr_unit_offset(plane: 0, unit_row: this.lr[args.lane].get_unit_row(),
-                    unit_col: this.lr[args.lane].unit_col_at(col: c2, mi_col_start: cs, mi_col_end: ce, unit_size: args.u))
+            uc = this.lr[args.lane].unit_col_at(col: c2, mi_col_start: cs, mi_col_end: ce, unit_size: args.u)
+            if (args.r_type <> RESTORE_NONE) and (uc <> this.lr[args.lane].get_unit_col()) {
+                break
+            }
+            o = this.tile.lr_unit_offset(plane: 0, unit_row: this.lr[args.lane].get_unit_row(), unit_col: uc)
             t2 = 0xFFFF_FFFF
             if (o < args.wb.length()) and ((o ~sat+ LR_REC_BYTES) <= args.wb.length()) {
                 t2 = args.wb[o] as base.u32
             }
-            join = t2 == RESTORE_NONE
+            join = t2 == args.r_type
         }
         if join and this.fh.gdf_per_block {
             join = false
@@ -436,7 +454,7 @@ pri func decoder.post_lr_run_end(lane: base.u32[..= 15], r: base.u32, c: base.u3
 //    (gi, (c' * 4) / step) is inside wb and zero, so gdf is false; without
 //    gdf_frame_enable gdf is false.
 //  - The offset checks do not depend on c', P14 fails (enabled, t = 2) and
-//    the L1 block needs t == RESTORE_NONE.
+//    the L1 block needs gdf enabled.
 // The first c' that fails any test is returned; the loop body then runs
 // for it as before (same checks, same statuses, same order).
 pri func decoder.post_lr_run_end_ns(lane: base.u32[..= 15], r: base.u32, c: base.u32, u: base.u32, gi: base.u32,

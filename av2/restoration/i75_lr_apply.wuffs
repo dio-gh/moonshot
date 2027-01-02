@@ -20,6 +20,8 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
     var ns : base.bool
     var gdf : base.bool
     var valid : base.bool
+    var filtered : base.bool
+    var classify : base.bool
     var cross : base.bool
     var radius : base.u32
     var cls : base.u32
@@ -62,11 +64,17 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
         radius = 2
     }
     // Even when the block is bypassed, copy its CDEF samples.
-    this.gather_patch!(curr: args.curr, cdef: args.cdef, radius: radius.min(no_more_than: 6))
-    if pc or (ns and (args.num_filter_classes_idx > 0)) {
-        if (this.plane <> 0) or (args.skip.length() < count) {
-            return "#bad AV2 bitstream"
-        }
+    if (this.plane == 0) or (not ns) {
+        this.gather_patch!(curr: args.curr, cdef: args.cdef, radius: radius.min(no_more_than: 6))
+    }
+    classify = pc or (ns and (args.num_filter_classes_idx > 0))
+    if classify and ((this.plane <> 0) or (args.skip.length() < count)) {
+        return "#bad AV2 bitstream"
+    }
+    if classify or gdf {
+        this.calc_curves!(classify: classify, gdf: gdf)
+    }
+    if classify {
         this.classify!(skip: args.skip)
     }
     if pc {
@@ -114,12 +122,23 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
             if (args.luma_curr.length() < required) or (args.luma_cdef.length() < required) {
                 return "#bad AV2 bitstream"
             }
-            this.gather!(curr: args.luma_curr, cdef: args.luma_cdef, radius: 2, cross: true)
+        }
+        if this.plane <> 0 {
+            filtered = this.filter_chroma!(curr: args.curr, cdef: args.cdef,
+                    luma_curr: args.luma_curr, luma_cdef: args.luma_cdef, cross: cross)
+            if not filtered {
+                this.gather_patch!(curr: args.curr, cdef: args.cdef, radius: 2)
+                if cross {
+                    this.gather!(curr: args.luma_curr, cdef: args.luma_cdef, radius: 2, cross: true)
+                }
+            }
         }
     }
+    if (pc or ns) and (this.plane == 0) {
+        filtered = this.filter_luma!(pc: pc)
+    }
     if gdf {
-        this.gdf_gradients!()
-        st = this.gdf_output!(dst: args.dst, stride: stride, pc: pc, ns: ns)
+        st = this.gdf_output!(dst: args.dst, stride: stride, pc: pc, ns: ns, filtered: filtered)
         return st
     }
     i = 0
@@ -133,13 +152,23 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
             return "#bad AV2 bitstream"
         }
         d = args.dst[off ..]
+        if filtered and (this.w == 2) and (d.length() >= 4) {
+            d.poke_u32le!(a: (this.filtered[i & 3] & 0xFFFF_FFFF) as base.u32)
+            i += 1
+            continue
+        }
+        if filtered and (this.w == 4) and (d.length() >= 8) {
+            d.poke_u64le!(a: this.filtered[i & 3])
+            i += 1
+            continue
+        }
         j = 0
         while j < 4 {
             if j >= this.w {
                 break
             }
             p = (102 ~mod+ (i ~mod* 16)) ~mod+ j
-            v = this.patch[p & 255]
+            v = this.sample_at(p: p & 255)
             if pc or ns {
                 v = this.wiener(p: p, pc: pc)
             }
@@ -173,7 +202,7 @@ pub func lr_filter.apply!(curr: roslice base.u8, cdef: roslice base.u8,
 // in which case gdf( ) returns 0xFFFF_FFFF for every sample of the group.
 // The remaining per-sample part is unchanged (gdf_finish holds the bias
 // and error-table tail verbatim).
-pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bool, ns: base.bool) base.status {
+pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bool, ns: base.bool, filtered: base.bool) base.status {
     var packed : base.bool
     var slot : base.u32[..= 16]
     var sums : roslice base.u8
@@ -341,8 +370,8 @@ pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bo
             while r2 < 2 {
                 p0 = pa ~mod+ (r2 ~mod* 16)
                 p1 = p0 ~mod+ 1
-                m0 = 0x10_0000 ~mod- (this.patch[p0 & 255] ~mod<< sh)
-                m1 = 0x10_0000 ~mod- (this.patch[p1 & 255] ~mod<< sh)
+                m0 = 0x10_0000 ~mod- (this.sample_at(p: p0 & 255) ~mod<< sh)
+                m1 = 0x10_0000 ~mod- (this.sample_at(p: p1 & 255) ~mod<< sh)
                 s0 = gs0[gq]
                 s1 = gs1[gq]
                 s2 = gs2[gq]
@@ -361,10 +390,10 @@ pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bo
                     w0 = this.gdf_tw0[t]
                     w1 = this.gdf_tw1[t]
                     w2 = this.gdf_tw2[t]
-                    c1 = (this.patch[(p0 ~mod- d) & 255] ~mod<< sh) ~mod+ m0
+                    c1 = (this.sample_at(p: (p0 ~mod- d) & 255) ~mod<< sh) ~mod+ m0
                     c1 = c1.max(no_less_than: lo)
                     c1 = c1.min(no_more_than: hi)
-                    c2 = (this.patch[(p0 ~mod+ d) & 255] ~mod<< sh) ~mod+ m0
+                    c2 = (this.sample_at(p: (p0 ~mod+ d) & 255) ~mod<< sh) ~mod+ m0
                     c2 = c2.max(no_less_than: lo)
                     c2 = c2.min(no_more_than: hi)
                     comb = c1 ~mod+ c2
@@ -374,10 +403,10 @@ pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bo
                     s0 ~mod+= comb ~mod* w0
                     s1 ~mod+= comb ~mod* w1
                     s2 ~mod+= comb ~mod* w2
-                    c1 = (this.patch[(p1 ~mod- d) & 255] ~mod<< sh) ~mod+ m1
+                    c1 = (this.sample_at(p: (p1 ~mod- d) & 255) ~mod<< sh) ~mod+ m1
                     c1 = c1.max(no_less_than: lo)
                     c1 = c1.min(no_more_than: hi)
-                    c2 = (this.patch[(p1 ~mod+ d) & 255] ~mod<< sh) ~mod+ m1
+                    c2 = (this.sample_at(p: (p1 ~mod+ d) & 255) ~mod<< sh) ~mod+ m1
                     c2 = c2.max(no_less_than: lo)
                     c2 = c2.min(no_more_than: hi)
                     comb = c1 ~mod+ c2
@@ -418,9 +447,12 @@ pri func lr_filter.gdf_output!(dst: slice base.u8, stride: base.u32, pc: base.bo
                 break
             }
             p = (102 ~mod+ (i ~mod* 16)) ~mod+ j
-            v = this.patch[p & 255]
-            if args.pc or args.ns {
+            if args.filtered {
+                v = ((this.filtered[i & 3] >> ((j & 3) * 16)) & 0xFFFF) as base.u32
+            } else if args.pc or args.ns {
                 v = this.wiener(p: p, pc: args.pc)
+            } else {
+                v = this.sample_at(p: p & 255)
             }
             // v = gdf( p, g, v ).
             gq = ((i & 2) | (j >> 1)) & 3
@@ -545,6 +577,55 @@ pri func lr_filter.gather_patch!(curr: roslice base.u8, cdef: roslice base.u8, r
     var src : roslice base.u8
     var s : roslice base.u8
 
+    // Four u16 words per read. For luma with horizontal room
+    // gather the complete 16-word rows, masking each sample.
+    // The full-precision edge path below still covers all clamps.
+    var first : base.u32[..= 2]
+    var mask4 : base.u64
+    var packed : slice base.u8
+    first = 2
+    if args.radius == 6 {
+        first = 0
+    }
+    if (this.plane == 0) and (args.radius >= 3) and (this.x >= (this.sx ~sat+ 6)) and
+            ((this.x ~sat+ 9) <= this.ex) {
+        this.rk_ok[0] = 0
+        mask4 = (this.max_sample as base.u64) ~mod* 0x0001_0001_0001_0001
+        i = first
+        while (i < 16) and (i < (16 - first)) {
+            y = (this.y ~mod+ i) ~sat- 6
+            y = y.max(no_less_than: this.sy)
+            y = y.min(no_more_than: this.ey)
+            if y < this.stripe_lo {
+                y = y.max(no_less_than: this.stripe_lo ~sat- 2)
+                src = args.curr
+            } else if y > this.stripe_hi {
+                y = y.min(no_more_than: this.stripe_hi ~sat+ 2)
+                src = args.curr
+            } else {
+                src = args.cdef
+            }
+            rowoff = (y as base.u64) ~mod* (this.luma_stride as base.u64)
+            off = (rowoff ~mod+ ((this.x ~mod- 6) as base.u64)) ~mod* 2
+            if off > src.length() {
+                break
+            }
+            s = src[off ..]
+            packed = this.patch[i * 32 ..]
+            if (s.length() < 32) or (packed.length() < 32) {
+                break
+            }
+            packed[.. 8].poke_u64le!(a: s[.. 8].peek_u64le() & mask4)
+            packed[8 .. 16].poke_u64le!(a: s[8 .. 16].peek_u64le() & mask4)
+            packed[16 .. 24].poke_u64le!(a: s[16 .. 24].peek_u64le() & mask4)
+            packed[24 .. 32].poke_u64le!(a: s[24 .. 32].peek_u64le() & mask4)
+            i += 1
+        }
+        if i == (16 - first) {
+            return nothing
+        }
+    }
+
     sxb = this.sub_x & 1
     syb = this.sub_y & 1
     stride = this.luma_stride >> sxb
@@ -589,7 +670,7 @@ pri func lr_filter.gather_patch!(curr: roslice base.u8, cdef: roslice base.u8, r
                 break
             }
             k = (i ~mod<< 4) ~mod+ j
-            this.patch[k & 255] = this.patch[(k ~mod+ sh) & 255]
+            this.set_sample!(p: k & 255, v: this.sample_at(p: (k ~mod+ sh) & 255))
             j += 1
         }
         // With this.x <= 0xFFFF_0000 nothing below wraps in u32, so for
@@ -619,7 +700,7 @@ pri func lr_filter.gather_patch!(curr: roslice base.u8, cdef: roslice base.u8, r
                     s = s[2 ..]
                 }
                 k = (i ~mod<< 4) ~mod+ j
-                this.patch[k & 255] = v
+                this.set_sample!(p: k & 255, v: v)
                 j += 1
             }
         } else {
@@ -640,7 +721,7 @@ pri func lr_filter.gather_patch!(curr: roslice base.u8, cdef: roslice base.u8, r
                     }
                 }
                 k = (i ~mod<< 4) ~mod+ j
-                this.patch[k & 255] = v
+                this.set_sample!(p: k & 255, v: v)
                 j += 1
             }
         }
@@ -730,19 +811,76 @@ pri func lr_filter.run_gdf_cfg_ok() base.bool {
     return qset >= 6
 }
 
+// Obtain a single MI's pre-GDF luma output without touching dst.
+// As in apply!, classify on the original samples before selecting
+// the weights. Radius four covers both Wiener shapes and the 6x6
+// feature box. GDF itself always uses the radius-six run patch.
+pri func lr_filter.mixed_wiener!(curr: roslice base.u8, cdef: roslice base.u8,
+        skip: roslice base.u8, coefficients: roslice base.u8,
+        classes: base.u32, pc: base.bool) base.bool {
+    var cls : base.u32
+    var off : base.u64
+    var i : base.u32
+    var v : base.u32
+    var cf : roslice base.u8
+    var valid : base.bool
+    this.gather_patch!(curr: args.curr, cdef: args.cdef, radius: 4)
+    if args.pc or (args.classes <> 0) {
+        if args.skip.length() < ((this.mi_cols as base.u64) ~mod* (this.mi_rows as base.u64)) {
+            return false
+        }
+        this.calc_curves!(classify: true, gdf: false)
+        this.classify!(skip: args.skip)
+    }
+    if args.pc {
+        valid = this.pc_weights!()
+        if not valid {
+            return false
+        }
+    } else {
+        if args.classes > 7 {
+            return false
+        }
+        if args.classes <> 0 {
+            cls = ((this.pc_index & 3) << 11) | ((args.classes & 7) << 8) | (this.pc_class & 255)
+            cls = LR_PC_WIENER_SUB_CLASSIFY2[cls & 8191] as base.u32
+        }
+        off = (cls as base.u64) ~mod* 32
+        if off > args.coefficients.length() {
+            return false
+        }
+        cf = args.coefficients[off ..]
+        while i < 16 {
+            if cf.length() < 2 {
+                return false
+            }
+            v = cf.peek_u16le() as base.u32
+            if v >= 32768 {
+                v |= 0xFFFF0000
+            }
+            this.weights[i] = v
+            cf = cf[2 ..]
+            i += 1
+        }
+    }
+    valid = this.filter_luma!(pc: args.pc)
+    return valid
+}
+
 // L1 (proof). apply_run_gdf! replaces count >= 2 calls position!( r, c + b )
 // then apply!( A ), b = 0 .. count - 1, made by z37 for consecutive MIs of
 // one MI row, all in the tile column of MI c, after position!( r, c )
-// (this call's state) and with the same apply! arguments A: r_type 0,
-// enabled, use_gdf (post_lr_run_end in z37 checks this).
+// (this call's state) and with the same apply! arguments A including
+// restoration type and coefficients (post_lr_run_end checks this).
 //  (1) Each of those position! calls succeeds and sets the fields of this
 //      call except x = (c + b) * 4 = this.x + 4 b (and unit_col, which apply!
 //      does not read), with pc_class = 0 and ready = true: its arguments
 //      differ only in col, and the tile column (hence mi_col_start,
 //      mi_col_end, sx, ex) is the same.
 //  (2) No such apply! can fail when the prechecks below pass: ready; cdef,
-//      dst, curr >= plane_len; r_type 0 <= 2 and plane 0; no classify!, PC
-//      or NS (r_type 0); gdf_output! has no gbad group and gdf_finish
+//      dst, curr >= plane_len; r_type <= 2 and plane 0; mixed_wiener!
+//      checks all PC/NS requirements when enabled. gdf_output! has
+//      no gbad group and gdf_finish
 //      returns clip1( .. ) <= max_sample <= 1023 (run_gdf_cfg_ok); and its
 //      dst checks hold because every sample offset is at most that of the
 //      run's last sample (row y + 3, column x + 4 count - 1), which is
@@ -761,18 +899,24 @@ pri func lr_filter.run_gdf_cfg_ok() base.bool {
 //      classes, k >= 18 sums, the P11 / P13b k < 18 terms and the gdf_finish
 //      tail are evaluated by the same expressions (sums modulo 2^32 in any
 //      order; signed_round, the zero clamp and clip1 in a branchless form
-//      that is equal for every u32 value). Restored is the patch centre.
+//      that is equal for every u32 value). Restored is the patch centre
+//      or the saved mixed_wiener! output, which reads the same samples
+//      at radius four as the radius-six gather in apply!.
 //  (5) The writes are those of the count apply! calls in their order (each
 //      guard below holds by (2)). Afterwards ready is false, as after the
-//      last apply!. patch, cross and their P13a records are not written,
-//      and the records are cleared, so a later gather re-reads everything
+//      last apply!. Both reuse records are cleared, so a later gather
+//      re-reads everything
 //      (exact by P13a). gradient, weights and pc_class are rewritten by any
 //      later apply! before being read, and position! rewrites the rest.
-//  (6) Any precheck failure returns false before anything is written, and
-//      z37 then calls apply! for MI c as before.
+//  (6) Failure touches only scratch or a valid gather cache. The MI x
+//      and initial pc_class are restored before returning. z37 then
+//      calls apply! for MI c as before, with dst still unchanged.
 pri func lr_filter.apply_run_gdf!(curr: roslice base.u8, cdef: roslice base.u8, dst: slice base.u8,
+        skip: roslice base.u8, coefficients: roslice base.u8, classes: base.u32,
         r_type: base.u32, enabled: base.bool, use_gdf: base.bool, count: base.u32) base.bool {
     var wp : array[1280] base.u32
+    var origin : base.u32
+    var valid : base.bool
     // L1v: wps = wp << sh as u16; mc = 0x4000 - centre; cs = sum of cb16.
     var paired : base.bool
     var gidx : base.u32[..= 63]
@@ -934,7 +1078,7 @@ pri func lr_filter.apply_run_gdf!(curr: roslice base.u8, cdef: roslice base.u8, 
 
     // L1 prechecks, see (2) and (6) above.
     if (not this.ready) or (this.plane <> 0) or (not args.enabled) or (not args.use_gdf) or
-            (args.r_type <> 0) or (args.count < 2) or (args.count > 16) or
+            (args.r_type > 2) or (args.count < 2) or (args.count > 16) or
             (this.w <> 4) or (this.h <> 4) or (this.x > 0xFFFF) or (this.y > 0xFFFF) or
             (this.max_sample > 1023) or (not this.run_gdf_cfg_ok()) {
         return false
@@ -1036,6 +1180,37 @@ pri func lr_filter.apply_run_gdf!(curr: roslice base.u8, cdef: roslice base.u8, 
         ws0[gq] = a0 ~mod* 512
         ws1[gq] = a1 ~mod* 512
         ws2[gq] = a2 ~mod* 512
+    }
+
+    // Keep pre-GDF output separate from the original sample patch.
+    // No GDF classification or difference ever uses a Wiener result.
+    if args.r_type <> 0 {
+        origin = this.x
+        b = 0
+        while (b < n) and (b < 16) {
+            bq = b
+            b += 1
+            this.x = origin ~mod+ (bq * 4)
+            valid = this.mixed_wiener!(curr: args.curr, cdef: args.cdef,
+                    skip: args.skip, coefficients: args.coefficients,
+                    classes: args.classes, pc: args.r_type == 1)
+            this.x = origin
+            this.pc_class = 0
+            if not valid {
+                return false
+            }
+            i = 0
+            while i < 4 {
+                ir = i
+                i += 1
+                j = 0
+                while j < 4 {
+                    jw = j
+                    j += 1
+                    ov[((ir * 64) + (bq * 4)) + jw] = ((this.filtered[ir] >> (jw * 16)) & 0xFFFF) as base.u32
+                }
+            }
+        }
     }
 
     // (3) The wide patch: rows 0 .. 15, columns 0 .. ncw - 1 (row stride 80).
@@ -1457,7 +1632,11 @@ pri func lr_filter.apply_run_gdf!(curr: roslice base.u8, cdef: roslice base.u8, 
                 mk = (0 as base.u32) ~mod- sg
                 er = (((er ^ mk) ~mod+ sg) ~mod+ rh) >> rbits
                 er = (er ^ mk) ~mod+ sg
-                v = wp[cbr + xq] ~mod+ er
+                v = wp[cbr + xq]
+                if args.r_type <> 0 {
+                    v = ov[(ir * 64) + xq]
+                }
+                v ~mod+= er
                 v = v.min(no_more_than: mask) & ((v >> 31) ~mod- 1)
                 ov[(ir * 64) + xq] = v
             }

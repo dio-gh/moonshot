@@ -927,7 +927,8 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
 #ifdef VIEWER_HAS_AV1
   else {
     limit = av1_queue_limit(cells * 4, play->ahead);
-    if (video_av1_bursts(frame, play->ahead, job->reverse)) {
+    bool av2 = !play->uncapped && video_av2_bursts(frame, play->ahead, job->reverse);
+    if (av2 || video_av1_bursts(frame, play->ahead, job->reverse)) {
       if (!play->slots && !job->queue_budget && decode_current(job)) {
         // The initial snapshot caps any later grant. Each extension also
         // needs fresh memory evidence and a safe physical ring layout.
@@ -936,8 +937,9 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
             ? video_av1_budget(memory.ullAvailPhys, memory.ullAvailPageFile, play->queue)
             : VIDEO_DEFAULT_QUEUE_BYTES;
 #ifdef _WIN64
-        job->opening_reserve = video_av1_reserve_budget(memory.ullAvailPhys, memory.ullAvailPageFile);
-        if (job->seek_serial && job->seek_serial == play->playing_seek && job->restart_pending &&
+        if (!av2)
+          job->opening_reserve = video_av1_reserve_budget(memory.ullAvailPhys, memory.ullAvailPageFile);
+        if (!av2 && job->seek_serial && job->seek_serial == play->playing_seek && job->restart_pending &&
             job->last_exit && job->first_index == index && frame->depth == 8 &&
             frame->bytes > (32u << 20) && play->index) {
           int64_t pts, end;
@@ -949,11 +951,12 @@ static bool enqueue_frame(void* context, const struct vp9_play_frame* frame) {
         }
 #endif
       }
-      if (job->queue_budget > VIDEO_BURST_QUEUE_BYTES && !(index % 64)) {
+      size_t fallback = av2 ? VIDEO_DEFAULT_QUEUE_BYTES : VIDEO_BURST_QUEUE_BYTES;
+      if (job->queue_budget > fallback && !(index % 64)) {
         MEMORYSTATUSEX available = {.dwLength = sizeof available};
         uint64_t floor = UINT64_C(4) * job->queue_budget;
         if (!GlobalMemoryStatusEx(&available) || available.ullAvailPhys < floor ||
-            available.ullAvailPageFile < floor) job->queue_budget = VIDEO_BURST_QUEUE_BYTES;
+            available.ullAvailPageFile < floor) job->queue_budget = fallback;
       }
       if (job->queue_budget) budget = job->queue_budget;
       limit = video_av1_burst_limit(cells * 4, budget, limit);
@@ -2972,10 +2975,10 @@ static void title_update(struct playback* play) {
     if (length && play->filename[length - 1] >= 0xD800 &&
         play->filename[length - 1] <= 0xDBFF) --length;
     const wchar_t* separator = play->filename[length] ? L"…" : L"";
-    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.3.2-alpha)",
+    swprintf(title, sizeof title / sizeof *title, L"%.*ls%ls — Moonshot (0.3.3-alpha)",
              length, play->filename, separator);
   } else {
-    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.3.2-alpha)");
+    swprintf(title, sizeof title / sizeof *title, L"Moonshot (0.3.3-alpha)");
   }
   if (wcscmp(title, play->title)) {
     wmemcpy(play->title, title, wcslen(title) + 1);
@@ -5035,8 +5038,26 @@ static void toggle_loop(struct playback* play) {
     notice(play, L"Could not save loop setting");
 }
 
+// Display the opening AV2 picture while the decoder builds its first
+// reference pyramid. Keep the usual four pictures (including that first
+// one) before starting playback. A user command takes precedence.
+static bool opening_av2_locked(const struct playback* play, const struct bitmap* frame) {
+  return play->first_picture_pending && !play->paused && !play->resume_wait &&
+         !play->pending_step && play->seek_serial == play->opening_seek_serial &&
+         !frame->cycle && !frame->index &&
+         video_av2_bursts(&frame->av1, play->ahead, play->decode_reverse);
+}
+
 static void finish_first_picture(struct playback* play, double now) {
   if (!play->first_picture_pending || !play->visible.pixels) return;
+  if (play->visible.av1.codec == VP9_PLAY_CODEC_AV2) {
+    EnterCriticalSection(&play->mutex);
+    bool filling = opening_av2_locked(play, &play->visible) &&
+        play->ready + 1 < play->prime_count && !play->producer_waiting &&
+        !play->finished && !play->completed_cycles;
+    LeaveCriticalSection(&play->mutex);
+    if (filling) return;
+  }
 #ifdef WUFFS_VP9_VIEWER_NATIVE_AUDIO
   // Hold the first picture, for up to a second after it reached the screen,
   // until the default audio route is known. Otherwise a silent clock starts,
@@ -5839,7 +5860,8 @@ static void advance(struct playback* play) {
       play->ready >= play->prime_count || play->producer_waiting || play->finished || play->completed_cycles;
   MS_TRACE(TICK_QUEUE, play->decoder_generation, play->ready, play->slots, play->prime_count);
   MS_TRACE(TICK_ADVANCE, play->seek_serial, play->pending_step, can_present, play->finished);
-  if (!play->visible.pixels && !play->pending_step && play->ready && primed) {
+  if (!play->visible.pixels && !play->pending_step && play->ready &&
+      (primed || opening_av2_locked(play, &play->queue[play->first]))) {
     play->queue[play->first].presentation_ns = play->queue[play->first].timestamp_ns;
     show_queued(play);
     selected = true;

@@ -1,0 +1,204 @@
+// §7.20.3, a run sharing one set of non-separable luma weights.
+// See apply_run_ns for the run, patch and destination preconditions.
+// A true result supplies four rows of nc samples in gdf_ps[0].
+// No scratch from a failed attempt is used by the scalar path.
+pri func lr_filter.filter_run!(nc: base.u32[..= 64]) base.bool,
+        choosy,
+{
+    return false
+}
+
+// Each lane uses the same centre as the scalar kernel. Every tap
+// subtracts twice that centre from the sum of its symmetric pair.
+// The difference is in [-2046,2046], and the two signed products
+// in each multiply-add fit i32. The accumulator adds modulo 2^32.
+// End the last vector exactly at nc, repeating the overlapping
+// lanes when needed. This keeps all inputs inside the gathered halo.
+pri func lr_filter.filter_run_avx2!(nc: base.u32[..= 64]) base.bool,
+        choose cpu_arch >= x86_avx2,
+{
+    var v : base.x86_sse42_utility
+    var u : base.x86_avx2_utility
+    var a : base.x86_m256i
+    var b : base.x86_m256i
+    var m : base.x86_m256i
+    var bias : base.x86_m256i
+    var lo : base.x86_m256i
+    var hi : base.x86_m256i
+    var wt : array[8] base.x86_m256i
+    var limit : base.x86_m128i
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32[..= 14]
+    var x : base.u32
+    var start : base.u32[..= 48]
+    var p : base.u32[..= 304]
+    var l : base.u32[..= 320]
+    var r : base.u32[..= 320]
+    var t : base.u64[..= 1110]
+    var q : base.u32
+    var ir : base.u32[..= 3]
+    var out : slice base.u8
+
+    if args.nc < 16 {
+        return false
+    }
+    limit = v.make_m128i_repeat_u16(a: (this.max_sample & 0xFFFF) as base.u16)
+    bias = u.make_m256i_repeat_u32(a: 0x0040_0080)
+    while j < 8 {
+        k = j * 2
+        q = (this.weights[k] & 0xFFFF) | (this.weights[k + 1] ~mod<< 16)
+        wt[j] = u.make_m256i_repeat_u32(a: q)
+        j += 1
+    }
+    while i < 4 {
+        ir = i
+        i += 1
+        x = 0
+        while (x < args.nc) and (x < 64) {
+            start = x.min(no_more_than: args.nc ~sat- 16)
+            p = (ir * 80) + start
+            t = (p + 486) as base.u64
+            assert t <= (t + 16) via "a <= (a + b): 0 <= b"()
+            m = u.make_m256i_slice_u16lex16(a: this.gdf_patch[t .. t + 16])
+            a = u.make_m256i_repeat_u16(a: 1)
+            lo = m._mm256_unpacklo_epi16(b: a)._mm256_madd_epi16(b: bias)
+            hi = m._mm256_unpackhi_epi16(b: a)._mm256_madd_epi16(b: bias)
+            m = m._mm256_slli_epi16(imm8: 1)
+            j = 0
+            while j < 8 {
+                k = j * 2
+                l = LRR_NS_D[k].min(no_more_than: 320)
+                r = LRR_NS_D[k + 1].min(no_more_than: 320)
+                t = (p + (486 - l)) as base.u64
+                assert t <= (t + 16) via "a <= (a + b): 0 <= b"()
+                a = u.make_m256i_slice_u16lex16(a: this.gdf_patch[t .. t + 16])
+                t = ((p + 486) + l) as base.u64
+                assert t <= (t + 16) via "a <= (a + b): 0 <= b"()
+                a = a._mm256_add_epi16(b: u.make_m256i_slice_u16lex16(a: this.gdf_patch[t .. t + 16]))
+                a = a._mm256_sub_epi16(b: m)
+                t = (p + (486 - r)) as base.u64
+                assert t <= (t + 16) via "a <= (a + b): 0 <= b"()
+                b = u.make_m256i_slice_u16lex16(a: this.gdf_patch[t .. t + 16])
+                t = ((p + 486) + r) as base.u64
+                assert t <= (t + 16) via "a <= (a + b): 0 <= b"()
+                b = b._mm256_add_epi16(b: u.make_m256i_slice_u16lex16(a: this.gdf_patch[t .. t + 16]))
+                b = b._mm256_sub_epi16(b: m)
+                lo = lo._mm256_add_epi32(b: a._mm256_unpacklo_epi16(b: b)._mm256_madd_epi16(b: wt[j]))
+                hi = hi._mm256_add_epi32(b: a._mm256_unpackhi_epi16(b: b)._mm256_madd_epi16(b: wt[j]))
+                j += 1
+            }
+            out = this.gdf_ps[0][(ir * 128) + (start * 2) ..]
+            if out.length() < 32 {
+                return false
+            }
+            // Signed saturation before Clip1 preserves every
+            // in-range result. Packing reverses the lane unpack.
+            a = lo._mm256_srai_epi32(imm8: 7)._mm256_packs_epi32(b: hi._mm256_srai_epi32(imm8: 7))
+            a._mm256_castsi256_si128()._mm_max_epi16(b: v.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: out)
+            out = this.gdf_ps[0][(ir * 128) + ((start * 2) + 16) ..]
+            if out.length() < 16 {
+                return false
+            }
+            a._mm256_extracti128_si256(imm8: 1)._mm_max_epi16(b: v.make_m128i_zeroes())._mm_min_epi16(b: limit).store_slice128!(a: out)
+            x ~sat+= 16
+        }
+    }
+    return true
+}
+
+// Each lane uses the same centre as the scalar kernel. Every tap
+// subtracts twice that centre from the sum of its symmetric pair.
+// The difference is in [-2046,2046], and the two signed products
+// in each multiply-add fit i32. The accumulator adds modulo 2^32.
+// End the last vector exactly at nc, repeating the overlapping
+// lanes when needed. This keeps all inputs inside the gathered halo.
+pri func lr_filter.filter_run_sse42!(nc: base.u32[..= 64]) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var m : base.x86_m128i
+    var bias : base.x86_m128i
+    var lo : base.x86_m128i
+    var hi : base.x86_m128i
+    var wt : array[8] base.x86_m128i
+    var limit : base.x86_m128i
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32[..= 14]
+    var x : base.u32
+    var start : base.u32[..= 56]
+    var p : base.u32[..= 304]
+    var l : base.u32[..= 320]
+    var r : base.u32[..= 320]
+    var t : base.u64[..= 1110]
+    var q : base.u32
+    var ir : base.u32[..= 3]
+    var out : slice base.u8
+
+    if args.nc < 8 {
+        return false
+    }
+    limit = v.make_m128i_repeat_u32(a: this.max_sample)
+    bias = v.make_m128i_repeat_u32(a: 0x0040_0080)
+    while j < 8 {
+        k = j * 2
+        q = (this.weights[k] & 0xFFFF) | (this.weights[k + 1] ~mod<< 16)
+        wt[j] = v.make_m128i_repeat_u32(a: q)
+        j += 1
+    }
+    while i < 4 {
+        ir = i
+        i += 1
+        x = 0
+        while (x < args.nc) and (x < 64) {
+            start = x.min(no_more_than: args.nc ~sat- 8)
+            p = (ir * 80) + start
+            t = (p + 486) as base.u64
+            assert t <= (t + 8) via "a <= (a + b): 0 <= b"()
+            m = v.make_m128i_slice_u16lex8(a: this.gdf_patch[t .. t + 8])
+            a = v.make_m128i_repeat_u16(a: 1)
+            lo = m._mm_unpacklo_epi16(b: a)._mm_madd_epi16(b: bias)
+            hi = m._mm_unpackhi_epi16(b: a)._mm_madd_epi16(b: bias)
+            m = m._mm_slli_epi16(imm8: 1)
+            j = 0
+            while j < 8 {
+                k = j * 2
+                l = LRR_NS_D[k].min(no_more_than: 320)
+                r = LRR_NS_D[k + 1].min(no_more_than: 320)
+                t = (p + (486 - l)) as base.u64
+                assert t <= (t + 8) via "a <= (a + b): 0 <= b"()
+                a = v.make_m128i_slice_u16lex8(a: this.gdf_patch[t .. t + 8])
+                t = ((p + 486) + l) as base.u64
+                assert t <= (t + 8) via "a <= (a + b): 0 <= b"()
+                a = a._mm_add_epi16(b: v.make_m128i_slice_u16lex8(a: this.gdf_patch[t .. t + 8]))
+                a = a._mm_sub_epi16(b: m)
+                t = (p + (486 - r)) as base.u64
+                assert t <= (t + 8) via "a <= (a + b): 0 <= b"()
+                b = v.make_m128i_slice_u16lex8(a: this.gdf_patch[t .. t + 8])
+                t = ((p + 486) + r) as base.u64
+                assert t <= (t + 8) via "a <= (a + b): 0 <= b"()
+                b = b._mm_add_epi16(b: v.make_m128i_slice_u16lex8(a: this.gdf_patch[t .. t + 8]))
+                b = b._mm_sub_epi16(b: m)
+                lo = lo._mm_add_epi32(b: a._mm_unpacklo_epi16(b: b)._mm_madd_epi16(b: wt[j]))
+                hi = hi._mm_add_epi32(b: a._mm_unpackhi_epi16(b: b)._mm_madd_epi16(b: wt[j]))
+                j += 1
+            }
+            out = this.gdf_ps[0][(ir * 128) + (start * 2) ..]
+            if out.length() < 16 {
+                return false
+            }
+            lo = lo._mm_max_epi32(b: v.make_m128i_zeroes())._mm_srli_epi32(imm8: 7)
+            hi = hi._mm_max_epi32(b: v.make_m128i_zeroes())._mm_srli_epi32(imm8: 7)
+            a = lo._mm_min_epi32(b: limit)
+            b = hi._mm_min_epi32(b: limit)
+            m = v.make_m128i_single_u64(a: 0x0D0C_0908_0504_0100)
+            a = a._mm_shuffle_epi8(b: m)._mm_unpacklo_epi64(b: b._mm_shuffle_epi8(b: m))
+            a.store_slice128!(a: out)
+            x ~sat+= 8
+        }
+    }
+    return true
+}

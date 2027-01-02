@@ -1,0 +1,201 @@
+// AV2 1.0 §7.20.3–5. The PC box and the GDF windows use the
+// same six rows and columns. Compute the directional curvatures once
+// when both tools are active.
+pri func lr_filter.calc_curves!(classify: base.bool, gdf: base.bool),
+        choosy,
+{
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32
+    if args.classify {
+        this.features[0] = 0
+        this.features[1] = 0
+        this.features[2] = 0
+        this.features[3] = 0
+        while i < 6 {
+            j = 0
+            while j < 6 {
+                k = (85 ~mod+ (i ~mod* 16)) ~mod+ j
+                this.features[1] ~mod+= this.curve(p: k, d: 16)
+                this.features[2] ~mod+= this.curve(p: k, d: 15)
+                this.features[3] ~mod+= this.curve(p: k, d: 17)
+                j += 1
+            }
+            i ~sat+= 1
+        }
+    }
+    if args.gdf {
+        this.gdf_gradients!()
+    }
+}
+
+pri func lr_filter.calc_curves_sse42!(classify: base.bool, gdf: base.bool),
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var above : base.x86_m128i
+    var row : base.x86_m128i
+    var below : base.x86_m128i
+    var twice : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var sums : array[12] base.x86_m128i
+    var i : base.u32
+    var j : base.u32
+    var d : base.u32[..= 3]
+    var g : base.u32[..= 8]
+    var s : roslice base.u8
+    var f : base.u32
+    var all : base.x86_m128i
+    var ones : base.x86_m128i
+    var pair : base.x86_m128i
+
+    // Eight samples from columns 4..11 cover all neighbors of
+    // columns 5..10. Only the low six result lanes participate.
+    i = 0
+    while i < 8 {
+        s = this.patch[(i * 32) + 136 ..]
+        if s.length() < 16 {
+            return nothing
+        }
+        below = v.make_m128i_slice128(a: s)
+        if i >= 2 {
+            // Sum pairs of rows into three bands. Each absolute
+            // curvature is at most 2 * 1023, so all six rows together
+            // still fit a signed 16-bit lane.
+            g = ((i - 2) >> 1) * 4
+            twice = row._mm_srli_si128(imm8: 2)._mm_slli_epi16(imm8: 1)
+            a = above._mm_add_epi16(b: below)._mm_srli_si128(imm8: 2)
+            sums[g] = sums[g]._mm_add_epi16(b: a._mm_sub_epi16(b: twice)._mm_abs_epi16())
+            if args.gdf {
+                a = row._mm_add_epi16(b: row._mm_srli_si128(imm8: 4))
+                sums[g + 1] = sums[g + 1]._mm_add_epi16(b: a._mm_sub_epi16(b: twice)._mm_abs_epi16())
+            }
+            a = above._mm_add_epi16(b: below._mm_srli_si128(imm8: 4))
+            sums[g + 2] = sums[g + 2]._mm_add_epi16(b: a._mm_sub_epi16(b: twice)._mm_abs_epi16())
+            a = below._mm_add_epi16(b: above._mm_srli_si128(imm8: 4))
+            sums[g + 3] = sums[g + 3]._mm_add_epi16(b: a._mm_sub_epi16(b: twice)._mm_abs_epi16())
+        }
+        above = row
+        row = below
+        i += 1
+    }
+    ones = v.make_m128i_repeat_u16(a: 1)
+    this.features[0] = 0
+    while j < 4 {
+        d = j
+        j += 1
+        if args.classify and (d <> 1) {
+            all = sums[d]._mm_add_epi16(b: sums[d + 4])._mm_add_epi16(b: sums[d + 8])
+            pair = all._mm_madd_epi16(b: ones)
+            f = pair.truncate_u32() ~mod+ pair._mm_extract_epi32(imm8: 1)
+            f ~mod+= pair._mm_extract_epi32(imm8: 2)
+            // PC order is vertical, anti-diagonal, diagonal.
+            if d == 0 {
+                this.features[1] = f
+            } else if d == 2 {
+                this.features[3] = f
+            } else {
+                this.features[2] = f
+            }
+        }
+        if args.gdf {
+            a = sums[d]._mm_add_epi16(b: sums[d + 4])._mm_madd_epi16(b: ones)
+            b = sums[d + 4]._mm_add_epi16(b: sums[d + 8])._mm_madd_epi16(b: ones)
+            a = a._mm_add_epi32(b: a._mm_srli_si128(imm8: 4))
+            b = b._mm_add_epi32(b: b._mm_srli_si128(imm8: 4))
+            this.gradient[d] = a.truncate_u32()
+            this.gradient[d + 4] = a._mm_extract_epi32(imm8: 1)
+            this.gradient[d + 8] = b.truncate_u32()
+            this.gradient[d + 12] = b._mm_extract_epi32(imm8: 1)
+        }
+    }
+}
+
+pri func lr_filter.four(p: base.u32[..= 252]) base.u64 {
+    var s : roslice base.u8
+    s = this.patch[args.p * 2 ..]
+    if s.length() >= 8 {
+        return s.peek_u64le()
+    }
+    return 0
+}
+
+// True if filtered contains all four rows. Otherwise the caller
+// uses the original scalar wiener with the same patch and weights.
+pri func lr_filter.filter_luma!(pc: base.bool) base.bool,
+        choosy,
+{
+    return false
+}
+
+pri func lr_filter.filter_luma_sse42!(pc: base.bool) base.bool,
+        choose cpu_arch >= x86_sse42,
+{
+    var v : base.x86_sse42_utility
+    var center : base.x86_m128i
+    var twice : base.x86_m128i
+    var a : base.x86_m128i
+    var b : base.x86_m128i
+    var sum : base.x86_m128i
+    var w : array[8] base.x86_m128i
+    var limit : base.x86_m128i
+    var pack : base.x86_m128i
+    var cw : base.x86_m128i
+    var i : base.u32
+    var j : base.u32
+    var k : base.u32[..= 14]
+    var count : base.u32[..= 8]
+    var p : base.u32[..= 48]
+    var l : base.u32[..= 64]
+    var r : base.u32[..= 64]
+    var q : base.u32
+    var bias : base.u32
+
+    if (this.w <> 4) or (this.h <> 4) or (this.max_sample > 1023) {
+        return false
+    }
+    count = 8
+    bias = 128
+    if args.pc {
+        count = 6
+        bias ~mod+= this.weights[12]
+    }
+    cw = v.make_m128i_repeat_u32(a: bias)
+    limit = v.make_m128i_repeat_u32(a: this.max_sample)
+    pack = v.make_m128i_single_u64(a: 0x0D0C_0908_0504_0100)
+    while (j < count) and (j < 8) {
+        k = j * 2
+        q = (this.weights[k] & 0xFFFF) | (this.weights[k + 1] ~mod<< 16)
+        w[j] = v.make_m128i_repeat_u32(a: q)
+        j += 1
+    }
+    while i < 4 {
+        p = i * 16
+        center = v.make_m128i_single_u64(a: this.four(p: p + 102))
+        if not args.pc {
+            twice = center._mm_slli_epi16(imm8: 1)
+        }
+        sum = center._mm_unpacklo_epi16(b: v.make_m128i_zeroes())._mm_mullo_epi32(b: cw)
+        sum = sum._mm_add_epi32(b: v.make_m128i_repeat_u32(a: 64))
+        // Pair symmetric samples, then multiply adjacent taps.
+        // Each (a + b) or (a + b - 2m) fits [-2046,2046].
+        // Even two products with arbitrary i16 taps fit an i32.
+        j = 0
+        while (j < count) and (j < 8) {
+            k = j * 2
+            l = LR_Y[k].min(no_more_than: 64)
+            r = LR_Y[k + 1].min(no_more_than: 64)
+            a = v.make_m128i_multiple_u64(a00: this.four(p: p + (102 - l)), a01: this.four(p: p + (102 - r)))
+            b = v.make_m128i_multiple_u64(a00: this.four(p: (p + 102) + l), a01: this.four(p: (p + 102) + r))
+            a = a._mm_add_epi16(b: b)._mm_sub_epi16(b: twice._mm_unpacklo_epi64(b: twice))
+            a = a._mm_unpacklo_epi16(b: a._mm_srli_si128(imm8: 8))
+            sum = sum._mm_add_epi32(b: a._mm_madd_epi16(b: w[j]))
+            j += 1
+        }
+        sum = sum._mm_max_epi32(b: v.make_m128i_zeroes())._mm_srli_epi32(imm8: 7)
+        this.filtered[i & 3] = sum._mm_min_epi32(b: limit)._mm_shuffle_epi8(b: pack).truncate_u64()
+        i ~sat+= 1
+    }
+    return true
+}

@@ -15,8 +15,8 @@ pri const LR_PC_NORMALIZER : roarray[4] base.u32 = [
 
 pri func lr_filter.curve(p: base.u32, d: base.u32) base.u32 {
     var v : base.u32
-    v = this.patch[(args.p ~mod- args.d) & 255] ~mod+ this.patch[(args.p ~mod+ args.d) & 255]
-    return this.abs(v: v ~mod- (this.patch[args.p & 255] ~mod* 2))
+    v = this.sample_at(p: (args.p ~mod- args.d) & 255) ~mod+ this.sample_at(p: (args.p ~mod+ args.d) & 255)
+    return this.abs(v: v ~mod- (this.sample_at(p: args.p & 255) ~mod* 2))
 }
 
 pri func lr_filter.tx_skip(skip: roslice base.u8, x: base.u32, y: base.u32) base.u32 {
@@ -60,32 +60,33 @@ pri func lr_filter.pc_value(i: base.u32[..= 3], skip: base.u32) base.u32 {
 // Its last x is at most BlockEndX+1 because the MI and tile widths are
 // multiples of four. The feature cap at BlockEndX+2 cannot bind here.
 pri func lr_filter.classify!(skip: roslice base.u8) {
-    var f : array[4] base.u32
     var i : base.u32
-    var j : base.u32
-    var k : base.u32
-    var x : base.u32
     var y : base.u32
     var s : base.u32
     var v : base.u32
     var lut : base.u32
-    while i < 6 {
-        y = (this.y ~mod+ i) ~sat- 1
-        j = 0
-        while j < 6 {
-            x = (this.x ~mod+ j) ~sat- 1
-            k = (85 ~mod+ (i ~mod* 16)) ~mod+ j
-            f[1] ~mod+= this.curve(p: k, d: 16)
-            f[2] ~mod+= this.curve(p: k, d: 15)
-            f[3] ~mod+= this.curve(p: k, d: 17)
-            s ~mod+= this.tx_skip(skip: args.skip, x: x, y: y)
-            j += 1
+    // Luma x and y are multiples of four. After the skip map clamps,
+    // coordinates x..x+3 stay in one MI, as do y..y+3. This gives
+    // multiplicities 1,4,1 in each direction, even at a clamped edge.
+    while i < 3 {
+        y = this.y
+        if i == 0 {
+            y ~sat-= 1
+        } else if i == 2 {
+            y ~mod+= 4
         }
-        i ~sat+= 1
+        v = this.tx_skip(skip: args.skip, x: this.x ~sat- 1, y: y)
+        v ~mod+= this.tx_skip(skip: args.skip, x: this.x, y: y) ~mod* 4
+        v ~mod+= this.tx_skip(skip: args.skip, x: this.x ~mod+ 4, y: y)
+        if i == 1 {
+            v ~mod*= 4
+        }
+        s ~mod+= v
+        i += 1
     }
     i = 0
     while i < 4 {
-        v = f[i] ~mod* LR_PC_NORMALIZER[i]
+        v = this.features[i] ~mod* LR_PC_NORMALIZER[i]
         if this.depth == 10 {
             v = (v ~mod+ 2) >> 2
         }
@@ -177,9 +178,9 @@ pri const LRR_NS_D : roarray[16] base.u32 = [
 pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, dst: slice base.u8,
         coefficients: roslice base.u8, num_filter_classes_idx: base.u32, r_type: base.u32,
         enabled: base.bool, use_gdf: base.bool, count: base.u32) base.bool {
-    var wp : array[1280] base.u32
+    var packed : base.bool
+    var result : roslice base.u8
     var acc : array[256] base.u32
-    var wt : array[16] base.u32
     var n : base.u32[..= 16]
     var nc : base.u32[..= 64]
     var ncw : base.u32[..= 76]
@@ -263,7 +264,7 @@ pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, d
         if v >= 32768 {
             v |= 0xFFFF0000
         }
-        wt[tq] = v
+        this.weights[tq] = v
         tsum ~mod+= v
         cf = cf[2 ..]
     }
@@ -313,7 +314,7 @@ pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, d
                     v = (s.peek_u16le() as base.u32) & mask
                     s = s[2 ..]
                 }
-                wp[rb + jq] = v
+                this.gdf_patch[rb + jq] = (v & 0xFFFF) as base.u16
             }
         } else {
             j = 0
@@ -331,47 +332,52 @@ pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, d
                         v = (s.peek_u16le() as base.u32) & mask
                     }
                 }
-                wp[rb + jq] = v
+                this.gdf_patch[rb + jq] = (v & 0xFFFF) as base.u16
             }
         }
     }
 
-    // (5) acc[ 64 i + xq ] starts at (m << 7) - (2 m) tsum, m the centre
-    // wp[ (80 i + 486) + xq ].
-    i = 0
-    while i < 4 {
-        ir = i
-        i += 1
-        ro = ir * 64
-        cbr = (ir * 80) + 486
-        xc = 0
-        while (xc < nc) and (xc < 64) {
-            xq = xc
-            xc += 1
-            m = wp[cbr + xq]
-            acc[ro + xq] = (m ~mod<< 7) ~mod- ((m ~mod* 2) ~mod* tsum)
-        }
-    }
-    // (5) Then each tap adds (a + b) w over the run, a stride-1 column loop
-    // per (tap, row): a = wp[ ce - d ] at am + xq, b = wp[ ce + d ] at ap + xq.
-    j = 0
-    while j < 16 {
-        tq = j
-        j += 1
-        dl = LRR_NS_D[tq].min(no_more_than: 320)
-        w = wt[tq]
+    // wp uses the same u16 scratch as GDF. The two runs are
+    // mutually exclusive and the input values are at most 1023.
+    packed = this.filter_run!(nc: nc)
+    if not packed {
+        // (5) acc[ 64 i + xq ] starts at (m << 7) - (2 m) tsum, m the centre
+        // wp[ (80 i + 486) + xq ].
         i = 0
         while i < 4 {
             ir = i
             i += 1
             ro = ir * 64
-            am = (486 - dl) + (ir * 80)
-            ap = (486 + dl) + (ir * 80)
+            cbr = (ir * 80) + 486
             xc = 0
             while (xc < nc) and (xc < 64) {
                 xq = xc
                 xc += 1
-                acc[ro + xq] ~mod+= (wp[am + xq] ~mod+ wp[ap + xq]) ~mod* w
+                m = this.gdf_patch[cbr + xq] as base.u32
+                acc[ro + xq] = (m ~mod<< 7) ~mod- ((m ~mod* 2) ~mod* tsum)
+            }
+        }
+        // (5) Then each tap adds (a + b) w over the run, a stride-1 column loop
+        // per (tap, row): a = wp[ ce - d ] at am + xq, b = wp[ ce + d ] at ap + xq.
+        j = 0
+        while j < 16 {
+            tq = j
+            j += 1
+            dl = LRR_NS_D[tq].min(no_more_than: 320)
+            w = this.weights[tq]
+            i = 0
+            while i < 4 {
+                ir = i
+                i += 1
+                ro = ir * 64
+                am = (486 - dl) + (ir * 80)
+                ap = (486 + dl) + (ir * 80)
+                xc = 0
+                while (xc < nc) and (xc < 64) {
+                    xq = xc
+                    xc += 1
+                    acc[ro + xq] ~mod+= ((this.gdf_patch[am + xq] as base.u32) ~mod+ (this.gdf_patch[ap + xq] as base.u32)) ~mod* w
+                }
             }
         }
     }
@@ -390,6 +396,13 @@ pri func lr_filter.apply_run_ns!(curr: roslice base.u8, cdef: roslice base.u8, d
             boff = ((boff ~mod* (stride as base.u64)) ~mod+ ((this.x ~mod+ (bq * 4)) as base.u64)) ~mod* 2
             if boff <= args.dst.length() {
                 dd = args.dst[boff ..]
+                if packed {
+                    result = this.gdf_ps[0][(ir * 128) + (bq * 8) ..]
+                    if (result.length() >= 8) and (dd.length() >= 8) {
+                        dd.poke_u64le!(a: result.peek_u64le())
+                    }
+                    continue
+                }
                 j = 0
                 while j < 4 {
                     jw = j

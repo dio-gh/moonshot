@@ -1065,9 +1065,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   MS_TRACE(PLAYER_START, threads, ahead, count, probe);
 #if defined(__clang__)
-  MS_TRACE(BUILD_CLANG, 0, 3, 2, __clang_major__);
+  MS_TRACE(BUILD_CLANG, 0, 3, 3, __clang_major__);
 #elif defined(_MSC_VER)
-  MS_TRACE(BUILD_MSVC, 0, 3, 2, _MSC_VER);
+  MS_TRACE(BUILD_MSVC, 0, 3, 3, _MSC_VER);
 #endif
   MS_TRACE(PLAYER_OPTIONS, strict_seek, exact_aac_seek, force_gdi, match_refresh);
 #ifdef WUFFS_VIEWER_MKV_AUDIO

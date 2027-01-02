@@ -65,17 +65,24 @@ pub func output_frame.host_layout() base.u32 {
     return this.layout.host_layout()
 }
 
-// Copy to a bounded plane in the staging area before applying any grain.
+// Copy to a bounded plane in the staging area or directly to the host.
 // The caller may pass empty chroma slices for monochrome.
 pri func output_frame.copy_plane!(pixels: slice base.u8, plane: base.u32,
-        src: roslice base.u8, stride: base.u32) base.status {
+        src: roslice base.u8, stride: base.u32, pack: base.bool) base.status {
     var st : base.status
     var offset : base.u64
     var n : base.u64
+    var pitch : base.u64
     var dst : slice base.u8
 
     offset = this.layout.stage_offset(plane: args.plane)
+    pitch = this.layout.stage_pitch(plane: args.plane)
     n = this.crop.plane_len(plane: args.plane)
+    if args.pack {
+        offset >>= 1
+        pitch >>= 1
+        n >>= 1
+    }
     if offset > args.pixels.length() {
         return "#short AV2 output buffer"
     }
@@ -83,9 +90,8 @@ pri func output_frame.copy_plane!(pixels: slice base.u8, plane: base.u32,
     if n > dst.length() {
         return "#short AV2 output buffer"
     }
-    st = this.crop.copy!(plane: args.plane, dst: dst[.. n],
-            pitch: this.layout.stage_pitch(plane: args.plane),
-            src: args.src, src_pitch: (args.stride as base.u64) * 2)
+    st = this.crop.copy_rows!(plane: args.plane, dst: dst[.. n], pitch: pitch,
+            src: args.src, src_pitch: (args.stride as base.u64) * 2, pack: args.pack)
     return st
 }
 
@@ -102,6 +108,7 @@ pub func output_frame.write!(pixels: slice base.u8,
     var offset : base.u64
     var dst : slice base.u8
     var luma : roslice base.u8
+    var pack : base.bool
 
     if not this.ready {
         return "#bad AV2 call sequence"
@@ -109,16 +116,19 @@ pub func output_frame.write!(pixels: slice base.u8,
     if this.layout.workspace_len() > args.pixels.length() {
         return "#short AV2 output buffer"
     }
-    st = this.copy_plane!(pixels: args.pixels, plane: 0, src: args.y, stride: args.y_stride)
+    // Grain needs the staged u16 planes. Monochrome needs neutral chroma
+    // from finish! and 10-bit output keeps both bytes of each word.
+    pack = (this.crop.depth == 8) and (not this.with_grain) and (this.crop.planes == 3)
+    st = this.copy_plane!(pixels: args.pixels, plane: 0, src: args.y, stride: args.y_stride, pack: pack)
     if not st.is_ok() {
         return st
     }
     if this.crop.planes == 3 {
-        st = this.copy_plane!(pixels: args.pixels, plane: 1, src: args.cb, stride: args.cb_stride)
+        st = this.copy_plane!(pixels: args.pixels, plane: 1, src: args.cb, stride: args.cb_stride, pack: pack)
         if not st.is_ok() {
             return st
         }
-        st = this.copy_plane!(pixels: args.pixels, plane: 2, src: args.cr, stride: args.cr_stride)
+        st = this.copy_plane!(pixels: args.pixels, plane: 2, src: args.cr, stride: args.cr_stride, pack: pack)
         if not st.is_ok() {
             return st
         }
@@ -153,7 +163,11 @@ pub func output_frame.write!(pixels: slice base.u8,
             }
         }
     }
-    st = this.layout.finish!(pixels: args.pixels)
+    if pack {
+        this.layout.ready = false
+    } else {
+        st = this.layout.finish!(pixels: args.pixels)
+    }
     this.complete = st.is_ok()
     this.ready = false
     return st
